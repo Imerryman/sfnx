@@ -39,8 +39,32 @@ constexpr int qhead_hi(int n, int c) { return run_lo(NQH, n, c + 1); }
 // the most query heads a card owns: what the merge's buffers and grids are sized for
 constexpr int QH_CARD_MAX = (NQH + NCARD - 1) / NCARD;
 // The FF width in whole 32-value blocks, dealt as the heads are: card c's slice [ff_lo, ff_hi). Flash-Next on three
-// cards: 224, 224, 192; the 35B: 192, 160, 160
+// cards: 224, 224, 192; the 35B: 192, 160, 160.
+// FNX_FF_BLOCKS=a,b,... (one count per card, summing to FF / 32): the build's own count deals the FF blocks by those
+// weights instead, so cards of unequal VRAM hold expert slices in proportion (2 x 32 GB + 2 x 16 GB: 7,7,3,3). Only
+// the experts' FF width moves: heads, K/V positions and the vocabulary stay even. Other counts keep the even rule, so
+// the written-out two- and three-card checks below hold in every build
+#ifdef FNX_FF_BLOCKS
+constexpr int FF_BLOCKS_W[] = {FNX_FF_BLOCKS};
+static_assert(sizeof(FF_BLOCKS_W) / sizeof(FF_BLOCKS_W[0]) == NCARD, "FNX_FF_BLOCKS: one count per card");
+constexpr bool ff_blocks_ok() {
+    int s = 0;
+    for (int c = 0; c < NCARD; ++c) {
+        if (FF_BLOCKS_W[c] < 1) return false;
+        s += FF_BLOCKS_W[c];
+    }
+    return s == FF / 32;
+}
+static_assert(ff_blocks_ok(), "FNX_FF_BLOCKS: every card at least one block, the counts summing to FF / 32");
+constexpr int ff_lo(int n, int c) {
+    if (n != NCARD) return 32 * run_lo(FF / 32, n, c);
+    int s = 0;
+    for (int i = 0; i < c && i < NCARD; ++i) s += FF_BLOCKS_W[i];
+    return 32 * s;
+}
+#else
 constexpr int ff_lo(int n, int c) { return 32 * run_lo(FF / 32, n, c); }
+#endif
 constexpr int ff_hi(int n, int c) { return ff_lo(n, c + 1); }
 
 namespace split_check {

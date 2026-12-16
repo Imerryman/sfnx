@@ -92,7 +92,16 @@ static_assert(ncard_ok(NCARD), "FNX_NCARD: 2, 3, 4, 6 or 8 cards (card_split.hpp
 // the widest FF slice a card gets: FF in whole 32-value blocks, the first cards one block wider when they do not divide
 // evenly (card_split.hpp's ff_lo / ff_hi, checked against this in Model::Model): what the down kernels' per-card
 // buffers are sized for. 320 on two cards, 224 on three, 160 on four, 128 on six, 96 on eight
+#ifdef FNX_FF_BLOCKS
+constexpr int ff_card_max() {
+    int m = 0;
+    for (int c = 0; c < NCARD; ++c) m = ff_hi(NCARD, c) - ff_lo(NCARD, c) > m ? ff_hi(NCARD, c) - ff_lo(NCARD, c) : m;
+    return m;
+}
+constexpr int FF_CARD_MAX = ff_card_max();   // FNX_FF_BLOCKS: the widest weighted slice
+#else
 constexpr int FF_CARD_MAX = (FF + 32 * NCARD - 1) / (32 * NCARD) * 32;
+#endif
 // the shared expert's FF slice on a card, at most, for its fused path inside the routed launches (dense.cuh)
 constexpr int SH_MAXF = FF_CARD_MAX > 256 ? FF_CARD_MAX : 256;
 
