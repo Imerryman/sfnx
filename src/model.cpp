@@ -2426,8 +2426,9 @@ void Model::choose_residency() {
         std::vector<int> order((size_t) NL * NEXP);
         for (int i = 0; i < NL * NEXP; ++i) order[(size_t) i] = i;
         std::stable_sort(order.begin(), order.end(), [&](int a, int b) { return score[(size_t) a] < score[(size_t) b]; });
-        if ((int) ram_extra.size() != NCARD) {
-            ram_extra.assign(NCARD, 0);
+        if ((int) ram_extra.size() != NCARD) ram_extra.assign(NCARD, 0);
+        if (!ram_extra_env) {   // once: the engine's VRAM-short rounds add to these and place again
+            ram_extra_env = true;
             // FNX_EXPERT_RAM_EXTRA=a,b,..: that many more of the coldest experts in RAM on each card, beyond
             // FNX_EXPERT_RAM_GIB - frees each card its own amount of VRAM for the K/V pool (a K/V page costs every card
             // the same bytes, an expert slot does not), so the pool can be sized up front without emptying the big cards
@@ -2439,7 +2440,7 @@ void Model::choose_residency() {
                     if (end == s || v < 0 || v > NL * NEXP || (c + 1 < NCARD ? *end != ',' : *end != 0))
                         throw std::runtime_error(std::string("fnx: FNX_EXPERT_RAM_EXTRA: ") + std::to_string(NCARD) +
                                                  " comma-separated counts (0 or more), not '" + ex + "'");
-                    ram_extra[(size_t) c] = (int) v;
+                    ram_extra[(size_t) c] += (int) v;
                     s = end + 1;
                 }
             }

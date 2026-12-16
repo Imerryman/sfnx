@@ -389,6 +389,7 @@ struct Model {
     // (a 32 GB card beside 16 GB ones, FNX_FF_BLOCKS) keeps experts the short cards stream
     std::vector<std::vector<std::vector<char>>> resident;
 #endif
+    bool ram_extra_env = false;   // FNX_EXPERT_RAM_EXTRA read into ram_extra (model.cpp)
     std::vector<int> ram_extra = std::vector<int>(NCARD, 0);   // each card's more of the coldest in RAM than FNX_EXPERT_RAM_GIB's (the engine, VRAM short)
     // the arena (the default; FNX_ARENA=0: none): every expert resident at the start, the largest pool's slots in the
     // engine's arena and lent to the K/V pool coldest first as it grows (score: the profile's, per byte; higher is hotter)
