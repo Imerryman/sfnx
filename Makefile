@@ -88,9 +88,9 @@ NVFLAGS += -DFNX_NCARD=$(FNX_NCARD) -DFNX_ARCH=$(ARCH)
 # FNX_FF_BLOCKS=7,7,3,3: weighted FF slices for cards of unequal VRAM (src/card_split.hpp); unset = even
 FNX_FF_BLOCKS ?=
 override FNX_FF_BLOCKS := $(strip $(FNX_FF_BLOCKS))
-# nvcc splits option values on commas: escape them (g++ lines below take them as they are)
+# nvcc splits option values on commas: escape them (\\, as the recipe shell leaves nvcc \,; the g++ lines below take plain commas)
 comma := ,
-NVFLAGS += $(if $(FNX_FF_BLOCKS),-DFNX_FF_BLOCKS=$(subst $(comma),\$(comma),$(FNX_FF_BLOCKS)))
+NVFLAGS += $(if $(FNX_FF_BLOCKS),-DFNX_FF_BLOCKS=$(subst $(comma),\\$(comma),$(FNX_FF_BLOCKS)))
 # the model (src/model.hpp): 35b (Qwen4-35B-A3B, prod: Flash-Next's architecture at smaller shapes, the same
 # engine), fnx (Qwen3.8-Flash-Next: serve/sfnx-fnx.json and its variants) or 27b (Qwen3.8-27B: src/s27_*,
 # bin/s27_run). build/model holds it as build/ncard holds the count; the 27B is built for two, three or four cards
