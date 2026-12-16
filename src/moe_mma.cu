@@ -11,6 +11,12 @@
 #include <string>
 
 #include "ggml.h"
+// the i-quants' grids and tables (moe_mma.cuh's IQ tiles), as __device__ arrays
+#define GGML_COMMON_DECL_CUDA
+#define GGML_COMMON_IMPL_CUDA
+#include "ggml-common.h"
+
+#include "xs_units.hpp"
 
 namespace fnx {
 
@@ -44,6 +50,12 @@ void moe_mma(const DW& A, size_t sa, const BigJob* jobs, const int* njobs, int n
         case T_Q6_K: mma_launch<GGML_TYPE_Q6_K>(w, jobs, njobs, njobs_cap, x, out, s); break;
         case T_Q5_KS: mma_launch<T_Q5_KS>(w, jobs, njobs, njobs_cap, x, out, s); break;
         case T_Q6_KS: mma_launch<T_Q6_KS>(w, jobs, njobs, njobs_cap, x, out, s); break;
+        case T_IQ3_XXS: mma_launch<GGML_TYPE_IQ3_XXS>(w, jobs, njobs, njobs_cap, x, out, s); break;
+        case T_IQ2_S: mma_launch<GGML_TYPE_IQ2_S>(w, jobs, njobs, njobs_cap, x, out, s); break;
+        case T_IQ4_XS: mma_launch<GGML_TYPE_IQ4_XS>(w, jobs, njobs, njobs_cap, x, out, s); break;
+        case T_IQ4_NL: mma_launch<GGML_TYPE_IQ4_NL>(w, jobs, njobs, njobs_cap, x, out, s); break;
+        case T_Q5_0: mma_launch<GGML_TYPE_Q5_0>(w, jobs, njobs, njobs_cap, x, out, s); break;
+        case T_Q2_0S: mma_launch<T_Q2_0S>(w, jobs, njobs, njobs_cap, x, out, s); break;
         case T_MXFP4: mma_launch<T_MXFP4>(w, jobs, njobs, njobs_cap, x, out, s); break;
         default: throw std::runtime_error("moe_mma: expert type " + std::to_string(A.type) + " not handled");
     }

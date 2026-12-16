@@ -324,6 +324,58 @@ template <> struct MmTile<GGML_TYPE_Q8_0> {
     }
 };
 
+// The i-quants and the other 32-wide down types of Unsloth's UD-IQ4_XS (src/xs_units.hpp's decoders): each value made
+// in f32 as llama.cpp's CUDA dequantize_iq3_xxs / iq2_s / iq4_xs / iq4_nl / q5_0 / q2_0 make it for the cuBLAS product,
+// rounded once to f16. A thread's 32 columns are 32-value sub-block c = (k0 % 256) / 32 + u of a 256-value block, or
+// 32-column block k0 / 32 + u.
+__device__ __forceinline__ void mm_put32(const float* x, bool live, int u, __half* sw) {
+    const int r = threadIdx.x / MM_TPR;
+    __half2 y[16];
+    if (live) {
+#pragma unroll
+        for (int l = 0; l < 16; ++l) y[l] = __floats2half2_rn(x[2 * l], x[2 * l + 1]);
+    } else {
+#pragma unroll
+        for (int l = 0; l < 16; ++l) y[l] = __float2half2_rn(0.f);
+    }
+    mm_store8(sw + r * MM_LD + u * 32, y);
+    mm_store8(sw + r * MM_LD + u * 32 + 16, y + 8);
+}
+// the thread's row and unit, its block's bytes (row_a apart, `bytes` a block), and whether it has a unit this step
+__device__ __forceinline__ const uint8_t* mm_unit(const char* we, size_t row_a, int nrows, int row0, int k0, int kc, int qk, int bytes,
+                                                  bool& live, bool& item) {
+    const int r = threadIdx.x / MM_TPR, u = threadIdx.x % MM_TPR, row = row0 + r;
+    item = u * 32 < kc;
+    live = item && row < nrows;
+    const int blk = qk == 32 ? k0 / 32 + u : k0 / qk;
+    return (const uint8_t*) we + (size_t) row * row_a + (size_t) blk * bytes;
+}
+
+// ggml-common.h's tables as the device holds them (moe_mma.cu includes it with the CUDA tables)
+__device__ __forceinline__ IqTabs mm_tabs() { return IqTabs{iq3xxs_grid, iq2s_grid, ksigns_iq2xs, kvalues_iq4nl}; }
+// a unit type of xs_units.hpp: fetch loads the thread's unit (sub-block c of a QK = 256 block, or block k0 / 32 + u),
+// put decodes it and stores its 32 values
+template <class U, int QK, int BYTES> struct MmTileX {
+    U v;
+    bool live, item;
+    __device__ __forceinline__ void fetch(const char* we, size_t row_a, int nrows, int row0, int k0, int kc) {
+        const uint8_t* b = mm_unit(we, row_a, nrows, row0, k0, kc, QK, BYTES, live, item);
+        if (live) xs_load(v, b, QK == 32 ? 0 : (k0 % 256) / 32 + threadIdx.x % MM_TPR);
+    }
+    __device__ __forceinline__ void put(int, int, __half* sw) const {
+        if (!item) return;
+        float x[32];
+        if (live) xs_decode(v, mm_tabs(), x);
+        mm_put32(x, live, threadIdx.x % MM_TPR, sw);
+    }
+};
+template <> struct MmTile<GGML_TYPE_IQ3_XXS> : MmTileX<XIq3xxs, 256, 98> {};
+template <> struct MmTile<GGML_TYPE_IQ2_S> : MmTileX<XIq2s, 256, 82> {};
+template <> struct MmTile<GGML_TYPE_IQ4_XS> : MmTileX<XIq4xs, 256, 136> {};
+template <> struct MmTile<GGML_TYPE_IQ4_NL> : MmTileX<XIq4nl, 32, 18> {};
+template <> struct MmTile<GGML_TYPE_Q5_0> : MmTileX<XQ50, 32, 22> {};
+template <> struct MmTile<T_Q2_0S> : MmTileX<XQ2s, 32, Q2S_BLOCK_BYTES> {};
+
 // MXFP4 (Nano's routed experts): 17 bytes a block, the e8m0 scale then 16 bytes (byte l: value l low nibble, value
 // l + 16 high). An e2m1 value is exact in f16 and the scale 2^(e - 128) (llama.cpp's e8m0 times 0.5) is a power of
 // two, so the product is exact where it stays a normal f16

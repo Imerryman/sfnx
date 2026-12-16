@@ -13,9 +13,14 @@ __device__ __forceinline__ const char* moe_expert(const MoeW& w, int e) { return
 //            value = D q - M
 //   T_Q6_KS: f16 d, int8 sc[2] (values 0..15, 16..31), ql[16] (as Q5_KS's qs), u32 qh[2] (word h, byte b, bits
 //            2w..2w+1: bits 4..5 of value 16 h + 4 w + b); value = d sc (q - 32)
-constexpr ggml_type QT_Q5_KS = (ggml_type) T_Q5_KS, QT_Q6_KS = (ggml_type) T_Q6_KS;
+// and the loader's Q2_0 down matrices split into their 32-column halves (quant_host.hpp q2s_block), 10 bytes:
+//   T_Q2_0S: f16 d (the Q2_0 block's, both halves the same), qs[8] (value l: bits 2 (l % 4) of byte l / 4, code c);
+//            value = (c - 1) d, as ggml's dequantize_row_q2_0
+constexpr ggml_type QT_Q5_KS = (ggml_type) T_Q5_KS, QT_Q6_KS = (ggml_type) T_Q6_KS, QT_Q2_0S = (ggml_type) T_Q2_0S;
 static_assert(GGML_TYPE_COUNT <= (int) T_Q5_KS, "ggml's types reach the repacked layouts' numbers");
 template <ggml_type type> constexpr bool is_ks() { return type == QT_Q5_KS || type == QT_Q6_KS; }
+// a repacked layout (down matrices only, 32 columns a block, no ggml type traits)
+template <ggml_type type> constexpr bool is_repack() { return is_ks<type>() || type == QT_Q2_0S; }
 
 // bit k of the low 4 bits of t to bit 4 of byte k
 __device__ __forceinline__ uint32_t ks_spread4(uint32_t t) {

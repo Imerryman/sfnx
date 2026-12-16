@@ -235,7 +235,7 @@ __device__ __forceinline__ void job_store(const float* tmp, int n, bool live, in
     }
 }
 
-#include "moe_w.cuh"
+#include "moe_w.cuh"   // (moe_types.hpp and xs_units.hpp: included by kernels.cu at file scope)
 
 // a repacked block's dot with one q8_1 block, as llama.cpp's K-quant vec_dots: integer dots, the scales after
 template <ggml_type type>
@@ -269,6 +269,15 @@ __device__ __forceinline__ float ks_dot(const char* blk, const block_q8_1* y) {
         return d * (d8 * (float) (s0 * sc0 + s1 * sc1));
     }
 }
+// a T_Q2_0S block's dot with one q8_1 block, as ggml's vec_dot_q2_0_q8_1 does its half of a Q2_0 block (the same
+// 16-bit loads and code table: xs_units.hpp xs_q2s_sumi), then d2 * d8 * sumi
+__device__ __forceinline__ float q2s_dot(const char* blk, const block_q8_1* y) {
+    const uint16_t* b = reinterpret_cast<const uint16_t*>(blk);
+    const float d2 = __half2float(__ushort_as_half(b[0]));
+    const int sumi = xs_q2s_sumi(b + 1, reinterpret_cast<const int*>(y->qs));
+    const float d8 = __low2float(y->ds);
+    return d2 * d8 * sumi;
+}
 
 // one thread's dot of U columns of a weight row (its unit `u`) with one q8_1 activation row
 template <ggml_type type, int U>
@@ -276,6 +285,9 @@ __device__ __forceinline__ float unit_dot(const char* wrow, int u, const block_q
     if constexpr (is_ks<type>()) {
         static_assert(U == 32, "a repacked block is the unit");
         return ks_dot<type>(wrow + (size_t) u * KS_BLOCK_BYTES, y + u);
+    } else if constexpr (type == QT_Q2_0S) {
+        static_assert(U == 32, "a repacked block is the unit");
+        return q2s_dot(wrow + (size_t) u * Q2S_BLOCK_BYTES, y + u);
     } else {
         constexpr int qk = ggml_cuda_type_traits<type>::qk, qi = ggml_cuda_type_traits<type>::qi, vdr = vdr_of<type>();
         float s = 0.f;
@@ -385,9 +397,18 @@ __global__ void __launch_bounds__(DN_THREADS) k_moe_down(MoeW w, const Job* __re
     }
 }
 
+// the kernels compiled per type: gate|up for moe_types.hpp's gate|up types and the draft layer's Q4_0 (model.cpp
+// mtp experts); down for 32-column blocks (a wider block never fits a unit: those launches threw before any kernel)
+template <ggml_type type> constexpr bool gu_compiled() {
+    return !is_repack<type>() && (moe_gu_type_ok((uint32_t) type) || type == GGML_TYPE_Q4_0);
+}
+template <ggml_type type> constexpr bool dn_compiled() {
+    if constexpr (is_repack<type>()) return true;
+    else return ggml_cuda_type_traits<type>::qk == 32;
+}
 template <ggml_type type> constexpr int per_block_of() { return ggml_cuda_type_traits<type>::qi / vdr_of<type>(); }
 template <ggml_type type> constexpr bool unit_ok(int U) {
-    if constexpr (is_ks<type>()) return U == 32;
+    if constexpr (is_repack<type>()) return U == 32;
     else return U % ggml_cuda_type_traits<type>::qk == 0;
 }
 
@@ -466,14 +487,18 @@ template <ggml_type TA>
 void moe_launch_big(bool down, const MoeW& w, const BigJob* jobs, const int* njobs, int njobs_cap, const void* in, float* out,
                     cudaStream_t s) {
     if (down) {
-        if (!unit_ok<TA>(DN_U) || w.ncols / DN_U > DN_MAXB)
-            throw std::runtime_error("moe_down: shape or type does not fit the units");
-        const int rpb = DN_THREADS / (w.ncols / DN_U);
-        k_moe_down_big<TA><<<dim3((w.nrows + rpb - 1) / rpb, njobs_cap), DN_THREADS, 0, s>>>(w, jobs, njobs, (const float*) in, out);
+        if constexpr (!dn_compiled<TA>()) {
+            throw std::runtime_error("moe_down: type " + std::to_string((int) TA) + " has no down kernel (blocks wider than a unit)");
+        } else {
+            if (!unit_ok<TA>(DN_U) || w.ncols / DN_U > DN_MAXB)
+                throw std::runtime_error("moe_down: shape or type does not fit the units");
+            const int rpb = DN_THREADS / (w.ncols / DN_U);
+            k_moe_down_big<TA><<<dim3((w.nrows + rpb - 1) / rpb, njobs_cap), DN_THREADS, 0, s>>>(w, jobs, njobs, (const float*) in, out);
+        }
         return;
     }
-    if constexpr (is_ks<TA>()) {
-        throw std::runtime_error("moe gate|up: the repacked K-quant layouts are down matrices only");
+    if constexpr (!gu_compiled<TA>()) {
+        throw std::runtime_error("moe gate|up: type " + std::to_string((int) TA) + " has no gate|up kernel (src/moe_types.hpp)");
     } else {
         const int G = moe_g<TA>(w.ncols);
 #define FNX_MB(g)                                                                                                        \
@@ -518,17 +543,21 @@ template <ggml_type TA>
 void moe_launch(bool down, const MoeW& w, const Job* jobs, const int* njobs, int njobs_max, const void* in, float* out,
                 cudaStream_t s, int T) {
     if (down) {
-        if (!unit_ok<TA>(DN_U) || w.ncols / DN_U > DN_MAXB)
-            throw std::runtime_error("moe_down: shape or type does not fit the units");
-        const int rpb = DN_THREADS / (w.ncols / DN_U), nh = njobs_max * (w.ncols / DN_U);   // njobs_max: the window's pairs
-        const dim3 grid((w.nrows + rpb - 1) / rpb, njobs_max);
-        const size_t smem = sizeof(float) * T * DN_THREADS;
-        if (T > 8) {
-            if (njobs_max > MAXT * TOPK) throw std::runtime_error("moe_down: more pairs than g_moe_hq holds");
-            k_moe_h<<<(nh + 7) / 8, 256, 0, s>>>((const float*) in, w.ncols, njobs_max);
-            k_moe_down<TA, true><<<grid, DN_THREADS, smem, s>>>(w, jobs, njobs, (const float*) in, out);
+        if constexpr (!dn_compiled<TA>()) {
+            throw std::runtime_error("moe_down: type " + std::to_string((int) TA) + " has no down kernel (blocks wider than a unit)");
         } else {
-            k_moe_down<TA, false><<<grid, DN_THREADS, smem, s>>>(w, jobs, njobs, (const float*) in, out);
+            if (!unit_ok<TA>(DN_U) || w.ncols / DN_U > DN_MAXB)
+                throw std::runtime_error("moe_down: shape or type does not fit the units");
+            const int rpb = DN_THREADS / (w.ncols / DN_U), nh = njobs_max * (w.ncols / DN_U);   // njobs_max: the window's pairs
+            const dim3 grid((w.nrows + rpb - 1) / rpb, njobs_max);
+            const size_t smem = sizeof(float) * T * DN_THREADS;
+            if (T > 8) {
+                if (njobs_max > MAXT * TOPK) throw std::runtime_error("moe_down: more pairs than g_moe_hq holds");
+                k_moe_h<<<(nh + 7) / 8, 256, 0, s>>>((const float*) in, w.ncols, njobs_max);
+                k_moe_down<TA, true><<<grid, DN_THREADS, smem, s>>>(w, jobs, njobs, (const float*) in, out);
+            } else {
+                k_moe_down<TA, false><<<grid, DN_THREADS, smem, s>>>(w, jobs, njobs, (const float*) in, out);
+            }
         }
         return;
     }
@@ -536,8 +565,8 @@ void moe_launch(bool down, const MoeW& w, const Job* jobs, const int* njobs, int
     // others, never used, were 192 of the file's kernels). Q4_K's gate|up has a kernel of its own (moe_q4k.cuh)
     if constexpr (TA == GGML_TYPE_Q4_K) {
         throw std::runtime_error("moe gate|up: Q4_K runs gu_q4k_launch");
-    } else if constexpr (is_ks<TA>()) {
-        throw std::runtime_error("moe gate|up: the repacked K-quant layouts are down matrices only");
+    } else if constexpr (!gu_compiled<TA>()) {
+        throw std::runtime_error("moe gate|up: type " + std::to_string((int) TA) + " has no gate|up kernel (src/moe_types.hpp)");
     } else {
         if (moe_g<TA>(w.ncols) != 32) throw std::runtime_error("moe gate|up: only 32 lanes a row are compiled (rows of N columns)");
         const dim3 grid((w.nrows + MMVQ_THREADS / 32 - 1) / (MMVQ_THREADS / 32), njobs_max);
