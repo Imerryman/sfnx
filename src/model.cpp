@@ -2351,7 +2351,8 @@ Model::Model(const std::string& path, Load how, Store* store, const std::string*
     for (int c = 0; c < NCARD; ++c)
         th.emplace_back([&, c] {
             try {
-                load_card(st, cards[c], resident, arena ? &score : nullptr, how == Load::HOLD ? store : nullptr,
+                static const std::vector<std::vector<char>> all_in;   // no ExpertCache
+                load_card(st, cards[c], resident.empty() ? all_in : resident[(size_t) c], arena ? &score : nullptr, how == Load::HOLD ? store : nullptr,
                           how == Load::HOLD || !resident.empty());
             } catch (const std::exception& e) {
                 errs[c] = e.what();
@@ -2425,17 +2426,25 @@ void Model::choose_residency() {
         std::vector<int> order((size_t) NL * NEXP);
         for (int i = 0; i < NL * NEXP; ++i) order[(size_t) i] = i;
         std::stable_sort(order.begin(), order.end(), [&](int a, int b) { return score[(size_t) a] < score[(size_t) b]; });
-        resident.assign(NL, std::vector<char>(NEXP, 1));
-        double moved = 0;
-        int n = 0, extra = 0;
-        for (int i : order) {
-            if (moved >= want && extra++ >= ram_extra) break;
-            resident[(size_t) (i / NEXP)][(size_t) (i % NEXP)] = 0;
-            moved += bytes[(size_t) (i / NEXP)];
-            ++n;
+        if ((int) ram_extra.size() != NCARD) ram_extra.assign(NCARD, 0);
+        resident.assign(NCARD, std::vector<std::vector<char>>(NL, std::vector<char>(NEXP, 1)));
+        bool same = true;
+        for (int c = 0; c < NCARD; ++c) same = same && ram_extra[(size_t) c] == ram_extra[0];
+        for (int c = 0; c < NCARD; ++c) {
+            double moved = 0;
+            int n = 0, extra = 0;
+            for (int i : order) {
+                if (moved >= want && extra++ >= ram_extra[(size_t) c]) break;
+                resident[(size_t) c][(size_t) (i / NEXP)][(size_t) (i % NEXP)] = 0;
+                moved += bytes[(size_t) (i / NEXP)];
+                ++n;
+            }
+            if (same && c) continue;   // every card the same: one line, as before
+            const std::string who = same ? "" : "card " + std::to_string(c) + ": ";
+            std::fprintf(stderr, "fnx: %s%d of %d routed experts (%.1f GiB) in RAM, ranked by %s%s\n", who.c_str(), n, NL * NEXP,
+                         moved / (1ull << 30), prof,
+                         ram_extra[(size_t) c] ? (" (" + std::to_string(ram_extra[(size_t) c]) + " of them because VRAM was short)").c_str() : "");
         }
-        std::fprintf(stderr, "fnx: %d of %d routed experts (%.1f GiB) in RAM, ranked by %s%s\n", n, NL * NEXP, moved / (1ull << 30), prof,
-                     ram_extra ? (" (" + std::to_string(ram_extra) + " of them because VRAM was short)").c_str() : "");
     }
 }
 
@@ -2470,7 +2479,7 @@ void Model::place_experts() {
             }
         } else {
             const std::vector<const char*> hgu = c.ec_host_gu, hdn = c.ec_host_dn;
-            up.expert_cache(resident, hgu, hdn, arena ? &score : nullptr);
+            up.expert_cache(resident[(size_t) (&c - cards.data())], hgu, hdn, arena ? &score : nullptr);
         }
         c.expert_bytes = c.bytes - before;
     });

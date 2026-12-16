@@ -377,11 +377,19 @@ struct Model {
     double yarn_factor = 0;   // the GGUF's own YaRN (rope.scaling.type yarn): its factor, 0 for none
     int yarn_orig = 0;        // and its original_context_length, 0 when it names none (choose_rope, src/rope.hpp)
     int vocab = 0;
-    // [NL][NEXP]: the routed experts in VRAM at the start (empty: all, no ExpertCache). FNX_EXPERT_RAM_GIB=G (default 3;
-    // off: no cache) leaves the coldest G GiB of them (whole experts, all cards' slices) out, ranked by
-    // FNX_EXPERT_PROFILE (FNX_ROUTE_COUNT's tallies; default data/expert-routes.bin)
+#if FNX_NANO
+    // [NL][NEXP]: the routed experts in VRAM at the start (empty: all, no ExpertCache), one set for every card (Nano's
+    // loader, model.cpp). FNX_EXPERT_RAM_GIB=G leaves the coldest G GiB of them out, ranked by FNX_EXPERT_PROFILE
     std::vector<std::vector<char>> resident;
-    int ram_extra = 0;                   // more of the coldest in RAM than FNX_EXPERT_RAM_GIB's (the engine, VRAM short)
+#else
+    // [NCARD][NL][NEXP]: each card's routed experts (its slices of them) in VRAM at the start (empty: all, no
+    // ExpertCache). FNX_EXPERT_RAM_GIB=G (default 3; off: no cache) leaves the coldest G GiB of them (whole experts) out
+    // on every card, ranked by FNX_EXPERT_PROFILE (FNX_ROUTE_COUNT's tallies; default data/expert-routes.bin). One
+    // ranking for every card, so a card's RAM set holds every card's with less ram_extra: a card with VRAM to spare
+    // (a 32 GB card beside 16 GB ones, FNX_FF_BLOCKS) keeps experts the short cards stream
+    std::vector<std::vector<std::vector<char>>> resident;
+#endif
+    std::vector<int> ram_extra = std::vector<int>(NCARD, 0);   // each card's more of the coldest in RAM than FNX_EXPERT_RAM_GIB's (the engine, VRAM short)
     // the arena (the default; FNX_ARENA=0: none): every expert resident at the start, the largest pool's slots in the
     // engine's arena and lent to the K/V pool coldest first as it grows (score: the profile's, per byte; higher is hotter)
     bool arena = false;

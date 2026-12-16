@@ -161,7 +161,7 @@ int main(int argc, char** argv) {
                     if (replace) {
                         const auto tp = std::chrono::steady_clock::now();
                         m.free_experts();
-                        m.ram_extra = 0;   // new settings: an engine finds VRAM short again if it still is
+                        m.ram_extra.assign(NCARD, 0);   // new settings: an engine finds VRAM short again if it still is
                         m.place_experts();
                         replace = false;
                         std::printf("fnx_lab: experts placed again in %.1f s\n",

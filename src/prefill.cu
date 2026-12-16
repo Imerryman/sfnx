@@ -845,7 +845,7 @@ size_t Engine::pf_stage_bytes(int c) const {
     size_t most = 0;
     for (int l = 0; l < NL; ++l) {
         size_t n = 0;
-        for (int e = 0; e < NEXP; ++e) n += m_.resident[(size_t) l][(size_t) e] ? 0 : 1;
+        for (int e = 0; e < NEXP; ++e) n += m_.resident[(size_t) c][(size_t) l][(size_t) e] ? 0 : 1;
         most = std::max(most, n * (w.L[(size_t) l].gu_e_stride + w.L[(size_t) l].down_e_stride));
     }
     const long long stage_mib = env_int("FNX_PF_STAGE_MIB", 384);
@@ -918,7 +918,10 @@ void Engine::prefill(const std::vector<int>& tokens, int after) {
         pf_seq_reset(0);
     }
     // a prompt shorter than FNX_PF_STAGE_ROWS reads the experts in RAM in place, a chunk at a time
-    const bool staging = pf_[0]->stage[0] && (int) tokens.size() >= pf_[0]->stage_rows;
+    // per-card residency: a card with every expert in a slot has no stage, its copy lists stay empty (n_ram 0)
+    bool any_stage = false;
+    for (const Pf* p : pf_) any_stage = any_stage || p->stage[0];
+    const bool staging = any_stage && (int) tokens.size() >= pf_[0]->stage_rows;
     int K = PF_PASS;
     for (const Pf* p : pf_) K = std::min(K, p->pass);
     for (int k = 0; k < 2 * K; ++k)
