@@ -1603,6 +1603,7 @@ extern "C" int fnx_run_cmd(fnx::Model* model, int argc, char** argv) {
 int main(int argc, char** argv) {
     try {
         if (!args_ok(argc, argv)) return 2;   // before the model's minutes of loading
+        fnx::set_split_context((int) fnx::env_int("FNX_MAX_CTX", 4096), (int) fnx::env_int("FNX_LANES", 1), true);
         fnx::Model m(argv[1]);
         return fnx_run_cmd(&m, argc, argv);
     } catch (const std::exception& e) {

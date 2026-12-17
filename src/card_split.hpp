@@ -38,34 +38,49 @@ constexpr int qhead_lo(int n, int c) { return run_lo(NQH, n, c); }
 constexpr int qhead_hi(int n, int c) { return run_lo(NQH, n, c + 1); }
 // the most query heads a card owns: what the merge's buffers and grids are sized for
 constexpr int QH_CARD_MAX = (NQH + NCARD - 1) / NCARD;
-// The FF width in whole 32-value blocks, dealt as the heads are: card c's slice [ff_lo, ff_hi). Flash-Next on three
-// cards: 224, 224, 192; the 35B: 192, 160, 160.
-// FNX_FF_BLOCKS=a,b,... (one count per card, summing to FF / 32): the build's own count deals the FF blocks by those
-// weights instead, so cards of unequal VRAM hold expert slices in proportion (2 x 32 GB + 2 x 16 GB: 7,7,3,3). Only
-// the experts' FF width moves: heads, K/V positions and the vocabulary stay even. Other counts keep the even rule, so
-// the written-out two- and three-card checks below hold in every build
+// The FF width in whole 32-value blocks, dealt as the heads are: card c's even slice [ff_lo, ff_hi). Flash-Next on
+// three cards: 224, 224, 192; the 35B: 192, 160, 160. This is the rule the checks below hold; the split a load uses is
+// chosen at load (Model, src/ff_split.hpp): FNX_FF_BLOCKS=a,b,... or auto in the environment, else the build's
+// default below. Only the experts' FF width moves: heads, K/V positions and the vocabulary stay even
+constexpr int ff_lo(int n, int c) { return 32 * run_lo(FF / 32, n, c); }
+constexpr int ff_hi(int n, int c) { return ff_lo(n, c + 1); }
+constexpr int FF_BLOCKS = FF / 32;
+// The widest slice a card may take, in blocks: what the down kernels' per-card buffers are sized for (model.hpp's
+// FF_CARD_MAX). make FNX_FF_MAX_BLOCKS=n; by default 12 (Flash-Next on four cards: 7,7,3,3 and 9,9,1,1 both fit),
+// at least the even slice and at most what leaves every other card one block. Wider costs the down kernel shared
+// memory (moe.cuh's DN_MAXB), never results
+constexpr int ff_even_max(int n) { return (FF_BLOCKS + n - 1) / n; }
+#ifdef FNX_FF_MAX_BLOCKS
+constexpr int FF_MAX_BLOCKS = FNX_FF_MAX_BLOCKS;
+#elif FNX_27B
+constexpr int FF_MAX_BLOCKS = ff_even_max(NCARD);   // no routed experts: the even split only
+#else
+constexpr int FF_MAX_BLOCKS = 12 < ff_even_max(NCARD) ? ff_even_max(NCARD) : 12 > FF_BLOCKS - NCARD + 1 ? FF_BLOCKS - NCARD + 1 : 12;
+#endif
+static_assert(FF_MAX_BLOCKS >= ff_even_max(NCARD) && FF_MAX_BLOCKS <= FF_BLOCKS - NCARD + 1,
+              "FNX_FF_MAX_BLOCKS: from the even slice (FF / 32 / NCARD, rounded up) to FF / 32 - (NCARD - 1)");
+// The build's default split, in blocks a card. make FNX_FF_BLOCKS=a,b,... (one count per card, summing to FF / 32,
+// each 1 to FF_MAX_BLOCKS): cards of unequal VRAM hold expert slices in proportion (2 x 32 GB + 2 x 16 GB: 7,7,3,3).
+// Unset: the even rule. make FNX_FF_AUTO=1 makes auto the default instead (Model; src/ff_split.hpp)
 #ifdef FNX_FF_BLOCKS
 constexpr int FF_BLOCKS_W[] = {FNX_FF_BLOCKS};
 static_assert(sizeof(FF_BLOCKS_W) / sizeof(FF_BLOCKS_W[0]) == NCARD, "FNX_FF_BLOCKS: one count per card");
 constexpr bool ff_blocks_ok() {
     int s = 0;
     for (int c = 0; c < NCARD; ++c) {
-        if (FF_BLOCKS_W[c] < 1) return false;
+        if (FF_BLOCKS_W[c] < 1 || FF_BLOCKS_W[c] > FF_MAX_BLOCKS) return false;
         s += FF_BLOCKS_W[c];
     }
-    return s == FF / 32;
+    return s == FF_BLOCKS;
 }
-static_assert(ff_blocks_ok(), "FNX_FF_BLOCKS: every card at least one block, the counts summing to FF / 32");
-constexpr int ff_lo(int n, int c) {
-    if (n != NCARD) return 32 * run_lo(FF / 32, n, c);
-    int s = 0;
-    for (int i = 0; i < c && i < NCARD; ++i) s += FF_BLOCKS_W[i];
-    return 32 * s;
-}
+static_assert(ff_blocks_ok(), "FNX_FF_BLOCKS: every card 1 to FF_MAX_BLOCKS blocks (FNX_FF_MAX_BLOCKS), the counts summing to FF / 32");
+constexpr int ff_default_blocks(int c) { return FF_BLOCKS_W[c]; }
 #else
-constexpr int ff_lo(int n, int c) { return 32 * run_lo(FF / 32, n, c); }
+constexpr int ff_default_blocks(int c) { return (ff_hi(NCARD, c) - ff_lo(NCARD, c)) / 32; }
 #endif
-constexpr int ff_hi(int n, int c) { return ff_lo(n, c + 1); }
+#if defined(FNX_FF_AUTO) && defined(FNX_FF_BLOCKS)
+#error "FNX_FF_AUTO and FNX_FF_BLOCKS are both set: one default split"
+#endif
 
 namespace split_check {
 // the two- and three-card splits the lab's bases (and prod's logits) are made with, written out: the rule above must

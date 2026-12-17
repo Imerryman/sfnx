@@ -29,6 +29,7 @@
 #include <string>
 #include <vector>
 
+#include "../src/env.hpp"
 #include "../src/model.hpp"
 #include "../src/store.hpp"
 #include "lab_proto.hpp"
@@ -111,6 +112,8 @@ int main(int argc, char** argv) {
         mp = std::make_unique<fnx::Model>(model_path, fnx::Load::ATTACH, &store, &image);
     } else {
         model_path = argv[1];
+        // the engines its commands make: fnx_run's FNX_MAX_CTX and FNX_LANES (an auto FF split budgets for them)
+        fnx::set_split_context((int) fnx::env_int("FNX_MAX_CTX", 4096), (int) fnx::env_int("FNX_LANES", 1), true);
         mp = std::make_unique<fnx::Model>(model_path);
     }
     fnx::Model& m = *mp;

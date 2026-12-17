@@ -1094,6 +1094,7 @@ int main(int argc, char** argv) {
     std::optional<fnx::Mtp> mtp;
     std::optional<fnx::Engine> e;
     try {
+        fnx::set_split_context(a.max_ctx, a.batch, true);   // what the auto FF split budgets for (FNX_FF_BLOCKS=auto)
         m.emplace(a.gguf.c_str());
         mtp.emplace(*m, a.mtp_dir, a.draft_vocab);
         e.emplace(*m, a.max_ctx, a.batch);

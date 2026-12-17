@@ -288,8 +288,9 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
     }
     // the prompt path's buffers now, so the arena below is sized from what is left after them
     prefill_alloc();
-    // FNX_ARENA: the pool's own pages are those, or as many as every card's free VRAM holds beside the arena pool's
-    // slots and FNX_ARENA_RESERVE_MIB, or FNX_ARENA_BASE_PAGES; the slots follow the own pages in the same allocation,
+    // FNX_ARENA: the pool's own pages are as many as every card's free VRAM holds beside the arena pool's slots and
+    // FNX_ARENA_RESERVE_MIB (FNX_ARENA_OWN_CAP=ctx: at most the context's and the lanes' blocks, the old rule), or
+    // FNX_ARENA_BASE_PAGES; the slots follow the own pages in the same allocation,
     // and the pool grows into them (lent coldest first) up to where every card keeps 2 MAXT TOPK slots. The buffers
     // above and the draft layer (an Mtp is made before its Engine) are already allocated, so the reserve is only what
     // comes later: the window graphs captured at first use (with batched drafts a verify graph per row total), cuBLAS's
@@ -334,6 +335,12 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
             m.place_experts();
         }
         prefill_stages();
+        // the own pool is every page the tightest card holds past its slots and the reserve; FNX_ARENA_OWN_CAP=ctx
+        // caps it at the context's pages and the lanes' blocks, as before
+        const char* own_cap = std::getenv("FNX_ARENA_OWN_CAP");
+        if (own_cap && std::strcmp(own_cap, "ctx") && std::strcmp(own_cap, "vram"))
+            throw std::runtime_error(std::string("FNX_ARENA_OWN_CAP: ctx or vram (the default), not '") + own_cap + "'");
+        if (!own_cap || !std::strcmp(own_cap, "vram")) n_pages = INT32_MAX;
         for (int c = 0; c < NCARD; ++c) {
             const ExpertCache& ec = m.cards[c].ec;
             if (ec.arena_pool < 0) throw std::runtime_error("FNX_ARENA: card " + std::to_string(c) + " has no arena pool");
@@ -425,8 +432,10 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
                           (double) ec.n[p] * ec.slot_bytes[p] / (1ull << 30));
             per += buf;
         }
-        std::fprintf(stderr, "fnx: arena: the K/V pool's own %d pages (%d positions), up to %d (%d positions) by lending the slots of %s\n",
-                     arena_base_, arena_base_ * KVP_POS, arena_cap_, arena_cap_ * KVP_POS, per.c_str());
+        char split[96] = "";
+        if (m_.split_pages >= 0) std::snprintf(split, sizeof split, " (the auto FF split expected ~%d)", m_.split_pages);
+        std::fprintf(stderr, "fnx: arena: the K/V pool's own %d pages (%d positions)%s, up to %d (%d positions) by lending the slots of %s\n",
+                     arena_base_, arena_base_ * KVP_POS, split, arena_cap_, arena_cap_ * KVP_POS, per.c_str());
     }
     if (std::getenv("FNX_RING_TAG_START")) {
         const long long v = env_int("FNX_RING_TAG_START", 0);

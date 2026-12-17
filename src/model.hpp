@@ -89,19 +89,9 @@ constexpr int PLE_LAYER = 1, PLE_ORDERS = 3, PLE_HEADS = 16, PLE_DIM = N / PLE_H
 namespace fnx {
 
 static_assert(ncard_ok(NCARD), "FNX_NCARD: 2, 3, 4, 6 or 8 cards (card_split.hpp, ncard_ok)");
-// the widest FF slice a card gets: FF in whole 32-value blocks, the first cards one block wider when they do not divide
-// evenly (card_split.hpp's ff_lo / ff_hi, checked against this in Model::Model): what the down kernels' per-card
-// buffers are sized for. 320 on two cards, 224 on three, 160 on four, 128 on six, 96 on eight
-#ifdef FNX_FF_BLOCKS
-constexpr int ff_card_max() {
-    int m = 0;
-    for (int c = 0; c < NCARD; ++c) m = ff_hi(NCARD, c) - ff_lo(NCARD, c) > m ? ff_hi(NCARD, c) - ff_lo(NCARD, c) : m;
-    return m;
-}
-constexpr int FF_CARD_MAX = ff_card_max();   // FNX_FF_BLOCKS: the widest weighted slice
-#else
-constexpr int FF_CARD_MAX = (FF + 32 * NCARD - 1) / (32 * NCARD) * 32;
-#endif
+// the widest FF slice a card may get (card_split.hpp's FF_MAX_BLOCKS; the split itself is chosen at load, Model::Model
+// checks it against this): what the down kernels' per-card buffers are sized for. 384 by default
+constexpr int FF_CARD_MAX = 32 * FF_MAX_BLOCKS;
 // the shared expert's FF slice on a card, at most, for its fused path inside the routed launches (dense.cuh)
 constexpr int SH_MAXF = FF_CARD_MAX > 256 ? FF_CARD_MAX : 256;
 
@@ -360,6 +350,10 @@ struct Store;
 // tools/fnx_lab.cpp: the holder's memory already mapped by the Store, its cards' tables from image, the experts placed
 // here by this process's settings)
 enum class Load { PLAIN, HOLD, ATTACH };
+// What the engine a Model is loaded for will hold, for the auto FF split's budget (FNX_FF_BLOCKS=auto; src/ff_split.hpp):
+// its context, lanes and whether a draft layer loads beside it. Set before the Model is made (bin/sfnx does, from its
+// arguments); unset, the environment's FNX_MAX_CTX (else 262144) and FNX_LANES (else 1), a draft layer counted
+void set_split_context(int max_ctx, int lanes, bool mtp);
 struct Model {
     Gguf g;
     std::vector<CardW> cards;
@@ -395,6 +389,10 @@ struct Model {
     // engine's arena and lent to the K/V pool coldest first as it grows (score: the profile's, per byte; higher is hotter)
     bool arena = false;
     std::vector<double> score;           // [NL * NEXP]
+    // the split's blocks a card (cards[c].ff0 / 32 to ff1 / 32), and the auto split's expected own K/V pages (the
+    // tightest card's room in pages; -1: not an auto split), which the engine's arena line prints beside its own
+    std::vector<int> ff_blocks;
+    int split_pages = -1;
     explicit Model(const std::string& gguf_first_shard, Load how = Load::PLAIN, Store* store = nullptr, const std::string* image = nullptr);
     // the residency and arena settings (FNX_EXPERT_RAM_GIB, FNX_ARENA, FNX_EXPERT_PROFILE) read again
     void choose_residency();
@@ -405,6 +403,9 @@ struct Model {
     std::string image() const;          // HOLD: the cards' tables for a worker
     // ATTACH: the holder's tables, every address in them moved to where store mapped the holder's memory
     void restore(const std::string& image, const Store& store);
+
+private:
+    std::vector<int> pick_ff_split(Load how);   // FNX_FF_BLOCKS (a list or auto), else the build's default (Model::Model)
 };
 
 }  // namespace fnx
