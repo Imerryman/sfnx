@@ -76,7 +76,7 @@ inline SplitEnv split_env(int max_ctx, int lanes, bool mtp) {
 inline double split_page_bytes(bool q8) {
     const double rows = 48.0 / NCARD * 4, row = (double) NKVH * HD;
     const double halves = q8 ? rows * row / 2 + rows * row / 32 : rows * row;
-    return (double) (NL / 4 + 1) * (2 * halves + 48.0 * 128) * 2;
+    return (double) (NL / 4 + 1) * (2 * halves + 48.0 / NCARD * 128) * 2;   // QSA's keys: the card's own blocks'
 }
 
 // Engine::lane_block_pages: a lane's recurrent states, conv histories and QSA rings, in pages (the most any card needs)

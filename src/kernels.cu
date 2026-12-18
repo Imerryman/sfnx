@@ -1274,41 +1274,65 @@ int qsa_ring = 2048;
 int qsa_ring_rows() { return qsa_ring; }
 void set_prompt_rows(int rows) { qsa_ring = std::max(2048, 2 * rows); }
 
+size_t qsax_in_words() { return (size_t) 2 * NCARD * MAXT * QSA_TOP; }
+size_t qsax_flag_words() { return (size_t) 2 * NCARD * MAXT; }
+size_t qsax_own_words() { return (size_t) MAXT * QSA_TOP; }
+size_t qsax_keys_halves(int max_pools) { return (size_t) (max_pools + QSC_KEYS) * QSA_DIM; }
+int qsa_own_ld(int max_pools) { return max_pools / NCARD + 1; }
+
+// FNX_QSA_DENSE=1 (for comparisons): no selection, every row attends every position (every card alike: no lists sent)
+static bool qsa_dense_only() {
+    static const bool v = env_flag("FNX_QSA_DENSE");
+    return v;
+}
+
 void qsa_index(const float* y, const float* qn, const float* kn, uint16_t* ring, uint16_t* pooled, const KvPages& g, float* q, const int* pos0, int T,
-               float eps, Rope base, void* st) {
+               float eps, Rope base, int card, void* st) {
     cudaStream_t s = (cudaStream_t) st;
     if (T + QSA_POOL - 1 > qsa_ring) throw std::runtime_error("qsa_index: more rows than the raw-key ring holds");
     __half* r = reinterpret_cast<__half*>(ring);
     __half* pl = reinterpret_cast<__half*>(pooled);
     k_idx_prep<<<dim3(T, QSA_HEADS + 1), QSA_DIM, 0, s>>>(y, qn, r, qsa_ring, q, pos0, eps, base);
-    k_idx_pool<<<T, QSA_DIM, 0, s>>>(r, qsa_ring, kn, pl, g, pos0, eps, base);
+    k_idx_pool<<<T, QSA_DIM, 0, s>>>(r, qsa_ring, kn, pl, g, pos0, eps, base, card);
     ck_launch("qsa_index");
 }
 
-void qsa_select(const float* q, const uint16_t* pooled, const KvPages& g, float* scores, int* cells, int* n_cells, int max_pools, const int* pos0, int T,
-                int card, void* st) {
+void qsa_gather(const uint16_t* pooled, const KvPages& g, const QsaX& qx, const int* pos0, int T, const unsigned* tag, int call, void* st) {
     cudaStream_t s = (cudaStream_t) st;
-    const __half* pl = reinterpret_cast<const __half*>(pooled);
-    k_idx_score_tc<<<dim3((max_pools + QSC_KEYS - 1) / QSC_KEYS, (T + QSC_ROWS - 1) / QSC_ROWS), 256, 0, s>>>(q, pl, g, scores, max_pools,
+    k_idx_gather<<<64, 256, 0, s>>>(reinterpret_cast<const __half*>(pooled), g, qx, pos0, T, tag, call);
+    k_idx_gather_wait<<<1, 32, 0, s>>>(qx, pos0, T, tag, call);
+    ck_launch("qsa_gather");
+}
+
+void qsa_select(const float* q, const QsaX& qx, float* scores, int* cells, int* n_cells, int max_pools, const int* pos0, int T, int card, void* st) {
+    cudaStream_t s = (cudaStream_t) st;
+    const __half* keys = reinterpret_cast<const __half*>(qx.keys);
+    k_idx_score_tc<<<dim3((max_pools + QSC_KEYS - 1) / QSC_KEYS, (T + QSC_ROWS - 1) / QSC_ROWS), 256, 0, s>>>(q, keys, scores, max_pools,
                                                                                                          pos0, T);
     k_idx_select<<<T, QSA_SEL_THREADS, 0, s>>>(scores, cells, n_cells, max_pools, pos0, card, LaneRows{});
     ck_launch("qsa_select");
 }
 
-void qsa_select_lanes(const float* q, const uint16_t* pooled, const KvPages& g, float* scores, int* cells, int* n_cells, int max_pools,
-                      const LaneRows& lr, int T, int card, void* st) {
+void qsa_pick_begin(const float* q, const uint16_t* pooled, const KvPages& g, float* ls, int max_pools, const int* pos0, const LaneRows& lr,
+                    int T, const QsaX& qx, const unsigned* tag, int call, void* st) {
+    if (qsa_dense_only()) return;
     cudaStream_t s = (cudaStream_t) st;
-    if (!lr.pos || !lr.pt) throw std::runtime_error("qsa_select_lanes: no lane rows");
-    static const bool dense_only = env_flag("FNX_QSA_DENSE");
-    if (dense_only) {
+    if (lr.pos && !lr.pt) throw std::runtime_error("qsa_pick_begin: lane rows without page tables");
+    const int ld = qsa_own_ld(max_pools);
+    k_idx_score_own<<<dim3((ld + 255) / 256, T), 256, 0, s>>>(q, reinterpret_cast<const __half*>(pooled), g, ls, ld, pos0, lr, qx.card);
+    k_idx_pick_send<<<T, QSA_SEL_THREADS, 0, s>>>(ls, ld, qx, pos0, lr, tag, call);
+    ck_launch("qsa_pick_begin");
+}
+
+void qsa_pick_end(int* cells, int* n_cells, const int* pos0, const LaneRows& lr, int T, const QsaX& qx, const unsigned* tag, int call, void* st) {
+    cudaStream_t s = (cudaStream_t) st;
+    if (qsa_dense_only()) {
         cudaMemsetAsync(n_cells, 0xff, (size_t) T * sizeof(int), s);   // checked by ck_launch below
-        ck_launch("qsa_select_lanes");
+        ck_launch("qsa_pick_end");
         return;
     }
-    const __half* pl = reinterpret_cast<const __half*>(pooled);
-    k_idx_score<<<dim3((max_pools + 255) / 256, T), 256, 0, s>>>(q, pl, g, scores, max_pools, nullptr, lr);
-    k_idx_select<<<T, QSA_SEL_THREADS, 0, s>>>(scores, cells, n_cells, max_pools, nullptr, card, lr);
-    ck_launch("qsa_select_lanes");
+    k_idx_pick_merge<<<T, QSA_SEL_THREADS, 0, s>>>(qx, cells, n_cells, pos0, lr, tag, call);
+    ck_launch("qsa_pick_end");
 }
 int qsa_rows() { return QSA_ROWS; }
 
@@ -1339,25 +1363,17 @@ void qsa_proj(const uint16_t* wq, const uint16_t* wk, const float* x, float* y, 
     ck_launch("qsa proj");
 }
 
-void qsa(const uint16_t* wq, const uint16_t* wk, const float* x, float* y, const float* qn, const float* kn, uint16_t* ring,
-         uint16_t* pooled, const KvPages& g, float* q, float* scores, int* cells, int* n_cells, int max_pools, const int* pos0, int T, float eps,
-         Rope base, int card, void* st) {
+void qsa_head(const uint16_t* wq, const uint16_t* wk, const float* x, float* y, const float* qn, const float* kn, uint16_t* ring,
+              uint16_t* pooled, const KvPages& g, float* q, float* ls, int max_pools, const int* pos0, int T, float eps, Rope base,
+              const QsaX& qx, const unsigned* tag, int call, void* st) {
     cudaStream_t s = (cudaStream_t) st;
     if (wq) qsa_proj(wq, wk, x, y, T, st);
     __half* r = reinterpret_cast<__half*>(ring);
     __half* pl = reinterpret_cast<__half*>(pooled);
     if (T + QSA_POOL > qsa_ring) throw std::runtime_error("qsa: the ring is shorter than a window and a block");
-    k_idx_prep_pool<<<dim3(T, QSA_HEADS + 2), QSA_DIM, 0, s>>>(y, qn, kn, r, qsa_ring, q, pl, g, pos0, eps, base);
-    // FNX_QSA_DENSE=1 (for comparisons): no selection, every row attends every position
-    static const bool dense_only = env_flag("FNX_QSA_DENSE");
-    if (dense_only) {
-        cudaMemsetAsync(n_cells, 0xff, (size_t) T * sizeof(int), s);   // checked by ck_launch below
-        ck_launch("qsa");
-        return;
-    }
-    k_idx_score<<<dim3((max_pools + 255) / 256, T), 256, 0, s>>>(q, pl, g, scores, max_pools, pos0, LaneRows{});
-    k_idx_select<<<T, QSA_SEL_THREADS, 0, s>>>(scores, cells, n_cells, max_pools, pos0, card, LaneRows{});
-    ck_launch("qsa");
+    k_idx_prep_pool<<<dim3(T, QSA_HEADS + 2), QSA_DIM, 0, s>>>(y, qn, kn, r, qsa_ring, q, pl, g, pos0, eps, base, qx.card);
+    ck_launch("qsa_head");
+    qsa_pick_begin(q, pooled, g, ls, max_pools, pos0, LaneRows{}, T, qx, tag, call, st);
 }
 
 size_t attn_scratch_floats(int) { return (size_t) ATT_ROWS * NQH * ATT_SPLITS * (HD + 2) + (size_t) ATT_ROWS * NQH * (HD + 2); }

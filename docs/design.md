@@ -14,7 +14,10 @@ third of **every** layer:
 - **Recurrent (Gated DeltaNet) layers.** 16 value heads per card.
 - **Attention.** The K/V cache is split by position: blocks of 4 positions dealt to cards 0, 1, 2 in turn, a third
   each. Every card attends over its own positions and the partial results merge. Thirds rather than halves for card 2
-  read 30k tokens 2.5% faster.
+  read 30k tokens 2.5% faster. A block's QSA key (the indexer's pooled key) lives with its positions, on one card:
+  in decode each card scores its own blocks, sends the others its 512 highest, and merges the lists into the same
+  selection one card would make over every key ([src/qsa.cuh](../src/qsa.cuh)); the prompt path, with many rows to
+  score, copies every card's keys onto every card for the chunk's scores instead.
 - **Output head.** A third of the vocabulary per card.
 - **Copied on every card.** The hyper-connection mixes, the router, the embeddings.
 
