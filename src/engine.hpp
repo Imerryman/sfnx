@@ -188,6 +188,10 @@ public:
     double last_card_ms[NCARD] = {};   // each card's (a card that starts first waits at the first ring sum for the others)
     double last_launch_ms = 0.0; // the host time of the last window's uploads and graph launches (verify, step, verify_rows)
     double last_capture_ms = 0.0;   // the last verify_rows()'s graph capture (0: its layout's graph was cached)
+    // graph captures since the engine was made (a window or draft call whose size and lanes had no graph held): one
+    // lane's windows (verify), batched windows (step, verify_rows), draft-layer windows, and their host time in all
+    unsigned long long captures_solo = 0, captures_batched = 0, captures_draft = 0;
+    double captures_ms = 0.0;
 
 private:
     Model& m_;

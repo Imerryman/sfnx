@@ -585,8 +585,11 @@ struct Server {
         sl.idle_since = std::chrono::steady_clock::now();
         int busy = 0;
         for (const Slot& o : slots) busy += o.decoding;
-        std::fprintf(stderr, "sfnx: slot %d done: %d tokens in %.0f ms (%s), %d slots decoding%s\n", i, sl.produced, ms, fnx::finish_name(f), busy,
-                     dec ? (", drafts " + std::to_string(sl.bl.accepted) + " of " + std::to_string(sl.bl.offered)).c_str() : "");
+        std::fprintf(stderr, "sfnx: slot %d done: %d tokens in %.0f ms (%s), %d slots decoding%s; graph captures so far %llu solo, %llu batched, "
+                             "%llu draft, %.0f ms\n",
+                     i, sl.produced, ms, fnx::finish_name(f), busy,
+                     dec ? (", drafts " + std::to_string(sl.bl.accepted) + " of " + std::to_string(sl.bl.offered)).c_str() : "", e.captures_solo,
+                     e.captures_batched, e.captures_draft, e.captures_ms);
         save_routes();
     }
 
@@ -843,10 +846,11 @@ struct Server {
         const fnx::Finish f = s.generate(r.max_new, r.s, [&](int t) { say("T " + std::to_string(t)); }, &in.stop_now, st);
         done_line(st, f);
         std::fprintf(stderr, "sfnx: slot %d: prompt %d tokens = %d reused + %d read in %.0f ms, %d generated in %.0f ms (%.1f tok/s), "
-                             "drafts %ld of %ld, %d rounds (%d with lookup drafts, %.2f ms a round)\n",
+                             "drafts %ld of %ld, %d rounds (%d with lookup drafts, %.2f ms a round); graph captures so far %llu solo, "
+                             "%llu batched, %llu draft, %.0f ms\n",
                      slot, st.prompt_tokens, st.reused, st.prompt_tokens - st.reused, st.prompt_ms, st.generated, st.decode_ms,
                      st.generated * 1000.0 / std::max(1.0, st.decode_ms), st.drafts_accepted, st.drafts_offered, st.rounds, st.lookup_rounds,
-                     st.decode_ms / std::max(1, st.rounds));
+                     st.decode_ms / std::max(1, st.rounds), e.captures_solo, e.captures_batched, e.captures_draft, e.captures_ms);
         slots[(size_t) slot].idle_since = std::chrono::steady_clock::now();
         save_routes();
     }
