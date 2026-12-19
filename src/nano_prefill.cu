@@ -55,7 +55,7 @@ void Engine::nano_prompt_pass(const std::vector<int>& a, const std::vector<int>&
         unsigned* herr = reinterpret_cast<unsigned*>(hc + 2 * PF_GROUPS);
         std::fill(herr, herr + NCARD, 0u);
     }
-    for (int c = 0; c < NCARD; ++c) {   // the twin reads the current lane's pages, states and histories
+    for (int c = 0; c < NCARD && nk == 2; ++c) {   // the twin reads the current lane's pages, states and histories
         CardBuf& o = *cb_[c];
         CardBuf& t = *cbh_[c];
         t.pool = o.pool;
@@ -77,7 +77,7 @@ void Engine::nano_prompt_pass(const std::vector<int>& a, const std::vector<int>&
     const auto t1 = std::chrono::steady_clock::now();
     for (int c = 0; c < NCARD; ++c) {
         cb_[c]->rows = CA;
-        cbh_[c]->rows = CB;
+        if (nk == 2) cbh_[c]->rows = CB;
     }
     nano_layers(
         CA, CB, false,
@@ -126,7 +126,7 @@ void Engine::prefill(const std::vector<int>& tokens, int after) {
     const int base = pos_;
     // passes of two NANO_PFR-row chunks; the last pass's rows split evenly (a lone chunk under two windows' rows). With
     // FNX_NANO_STAGES=1, lone chunks: the stage marks time one chunk's stages without the other's beside them
-    const bool lone = env_int("FNX_NANO_STAGES", 0) == 1;
+    const bool lone = env_int("FNX_NANO_STAGES", 0) == 1 || cbh_.empty();   // (no twins: FNX_NANO_TWINS=0)
     for (size_t i = 0, e = 0; i < nt; i = e) {
         const size_t left = nt - i;
         size_t ca, cb;

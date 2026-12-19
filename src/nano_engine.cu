@@ -441,8 +441,12 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
         for (int c = 0; c < NCARD; ++c) devs.push_back(m.cards[(size_t) c].dev);
         for (const std::string& line : peer_report(probe_peer_stores(devs), NCARD)) std::fprintf(stderr, "%s\n", line.c_str());
     }
-    // a prompt pass's second chunk: its own rows, scratch, stream and ring (none in a pipeline stage: no prompt path)
-    for (int c = 0; c < NCARD && !pipe_stage(); ++c) {
+    // a prompt pass's second chunk: its own rows, scratch, stream and ring (none in a pipeline stage: no prompt path).
+    // FNX_NANO_TWINS=0: none either, a pass reads one chunk (~1 GiB a card less: the full model on four cards, two of
+    // them 16 GB, leaves the K/V pool too little beside the twins)
+    const long long twins = env_int("FNX_NANO_TWINS", 1);
+    if (twins != 0 && twins != 1) throw std::runtime_error("FNX_NANO_TWINS: 0 or 1, got " + std::to_string(twins));
+    for (int c = 0; c < NCARD && !pipe_stage() && twins == 1; ++c) {
         CardBuf* t = new CardBuf();
         own([t] { delete t; });   // after alloc_rows' own releases (they run in reverse)
         t->dev = m.cards[(size_t) c].dev;
