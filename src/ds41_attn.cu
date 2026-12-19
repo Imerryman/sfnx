@@ -1,0 +1,535 @@
+#include "ds41_attn.hpp"
+#include <atomic>
+#include <cmath>
+#include <climits>
+#include <stdexcept>
+#include <string>
+
+namespace fnx::ds41_attn {
+namespace {
+// Initialized once per device, outside capture. Identical F32 frequencies in every
+// launch avoid a device pow approximation being amplified at million-token positions.
+__constant__ float frequencies[64];
+std::atomic<bool> initialized[64]{};
+void need(bool b, const char* s) {
+    if (!b)
+        throw std::runtime_error(s);
+}
+void ck(cudaError_t e) {
+    if (e != cudaSuccess)
+        throw std::runtime_error(cudaGetErrorString(e));
+}
+void launched() {
+    ck(cudaGetLastError());
+}
+int device() {
+    int d = -1;
+    ck(cudaGetDevice(&d));
+    need(d >= 0 && d < 64, "ds41 attention: unsupported device ordinal");
+    return d;
+}
+void ready() {
+    need(initialized[device()].load(std::memory_order_acquire), "ds41 attention: call init() before capture or launch");
+}
+void shape(int T) {
+    need(T > 0 && T <= 8192, "ds41 attention: rows must be 1..8192");
+}
+void ratio_ok(int r) {
+    need(r == 1 || r == 2, "ds41 attention: ratio must be 1 or 2");
+}
+void groups_ok(int g) {
+    need(g >= 1 && g <= 8, "ds41 attention: whole output groups, 1..8");
+}
+__device__ float sum(float v) {
+    __shared__ float s[256];
+    int t = threadIdx.x;
+    s[t] = v;
+    __syncthreads();
+    for (int d = blockDim.x / 2; d; d /= 2) {
+        if (t < d)
+            s[t] += s[t + d];
+        __syncthreads();
+    }
+    float result = s[0];
+    __syncthreads();
+    return result;
+}
+__device__ float e4(unsigned c) {
+    int e = c >> 3, m = c & 7;
+    return e ? ldexpf(1 + float(m) / 8, e - 7) : ldexpf(float(m), -9);
+}
+__device__ float e2(unsigned c) {
+    const float v[8] = {0, .5, 1, 1.5, 2, 3, 4, 6};
+    return (c & 8) ? -v[c & 7] : v[c & 7];
+}
+__device__ unsigned code(float x, bool fp4) {
+    float a = fabsf(x);
+    unsigned lo = 0, hi = fp4 ? 7 : 126;
+    while (lo < hi) {
+        unsigned m = (lo + hi) / 2;
+        if ((fp4 ? e2(m) : e4(m)) < a)
+            lo = m + 1;
+        else
+            hi = m;
+    }
+    unsigned c = lo;
+    if (lo) {
+        float dl = fabsf(a - (fp4 ? e2(lo - 1) : e4(lo - 1))), dh = fabsf(a - (fp4 ? e2(lo) : e4(lo)));
+        if (dl < dh || (dl == dh && !((lo - 1) & 1)))
+            c = lo - 1;
+    }
+    return c | (signbit(x) ? (fp4 ? 8 : 128) : 0);
+}
+__device__ float decode(unsigned c, bool fp4) {
+    return fp4 ? e2(c) : ((c & 128) ? -e4(c & 127) : e4(c));
+}
+__device__ float scale(const float* x, int n, Grid g) {
+    bool fp4 = g != Grid::WindowFP8, es = g == Grid::CompressedFP4;
+    float a = es ? 6 * ldexpf(1.f, -9) : (fp4 ? 6 * ldexpf(1.f, -126) : 1e-4f);
+    for (int i = 0; i < n; ++i)
+        a = fmaxf(a, fabsf(x[i]));
+    return es ? decode(code(a / 6, false), false) : exp2f(ceilf(log2f(a / (fp4 ? 6 : 448))));
+}
+__device__ void rotate(float* x, int width, int pos, bool yarn, bool inv) {
+    for (int i = threadIdx.x; i < 32; i += blockDim.x) {
+        float f = frequencies[(yarn ? 32 : 0) + i];
+        float angle = float(pos) * f, c = cosf(angle), s = sinf(angle) * (inv ? -1 : 1), a = x[width - 64 + 2 * i],
+              b = x[width - 63 + 2 * i];
+        x[width - 64 + 2 * i] = a * c - b * s;
+        x[width - 63 + 2 * i] = a * s + b * c;
+    }
+}
+__device__ void pack_c(const float* x, Compressed* y) {
+    for (int b = threadIdx.x; b < 32; b += blockDim.x) {
+        float s = scale(x + 16 * b, 16, Grid::CompressedFP4);
+        y->scale[b] = code(s, false);
+        for (int i = 0; i < 16; i += 2)
+            y->code[8 * b + i / 2] = code(x[16 * b + i] / s, true) | (code(x[16 * b + i + 1] / s, true) << 4);
+    }
+}
+__device__ void pack_k(const float* x, IndexKey* y) {
+    for (int b = threadIdx.x; b < 4; b += blockDim.x) {
+        float s = scale(x + 32 * b, 32, Grid::IndexFP4);
+        y->scale[b] = int(log2f(s)) + 127;
+        for (int i = 0; i < 32; i += 2)
+            y->code[16 * b + i / 2] = code(x[32 * b + i] / s, true) | (code(x[32 * b + i + 1] / s, true) << 4);
+    }
+}
+__device__ float load(const Compressed* x, int d) {
+    return e2((x->code[d / 2] >> (4 * (d & 1))) & 15) * e4(x->scale[d / 16]);
+}
+__device__ float load(const IndexKey* x, int d) {
+    return e2((x->code[d / 2] >> (4 * (d & 1))) & 15) * ldexpf(1.f, int(x->scale[d / 32]) - 127);
+}
+__device__ float load(const Window* x, int d) {
+    return ldexpf(decode(x->code[d], false), x->scale[d / 32]);
+}
+__global__ void k_linear(const float* x, const float* w, float* y, int in, int out) {
+    int o = blockIdx.x * blockDim.x + threadIdx.x, t = blockIdx.y;
+    if (o >= out)
+        return;
+    float v = 0;
+    for (int i = 0; i < in; ++i)
+        v += x[size_t(t) * in + i] * w[size_t(o) * in + i];
+    y[size_t(t) * out + o] = v;
+}
+__global__ void k_rms(float* x, const float* norm, int n, float eps) {
+    x += size_t(blockIdx.x) * n;
+    float ss = 0;
+    for (int i = threadIdx.x; i < n; i += blockDim.x)
+        ss += x[i] * x[i];
+    float r = rsqrtf(sum(ss) / n + eps);
+    for (int i = threadIdx.x; i < n; i += blockDim.x)
+        x[i] *= r * norm[i];
+}
+__global__ void k_rope(float* x, const Row* rows, int n, int heads, bool yarn, bool inverse) {
+    rotate(x + (size_t(blockIdx.x) * heads + blockIdx.y) * n, n, rows[blockIdx.x].pos, yarn, inverse);
+}
+__global__ void k_round(float* x, int n, Grid g) {
+    int b = blockIdx.x * blockDim.x + threadIdx.x, bs = g == Grid::CompressedFP4 ? 16 : 32;
+    if (b >= n / bs)
+        return;
+    x += size_t(blockIdx.y) * n + b * bs;
+    float s = scale(x, bs, g);
+    bool fp4 = g != Grid::WindowFP8;
+    for (int i = 0; i < bs; ++i)
+        x[i] = decode(code(x[i] / s, fp4), fp4) * s;
+}
+__global__ void k_window(float* x, const Row* rows, int slots, bool yarn) {
+    int t = blockIdx.x;
+    __shared__ float v[512];
+    for (int i = threadIdx.x; i < 512; i += blockDim.x)
+        v[i] = x[size_t(t) * 512 + i];
+    __syncthreads();
+    rotate(v, 512, rows[t].pos, yarn, false);
+    __syncthreads();
+    Window* dst = rows[t].ring + rows[t].pos % slots;
+    for (int b = threadIdx.x; b < 16; b += blockDim.x) {
+        float s = scale(v + b * 32, 32, Grid::WindowFP8);
+        dst->scale[b] = int(log2f(s));
+        for (int i = 0; i < 32; ++i) {
+            unsigned c = code(v[b * 32 + i] / s, false);
+            dst->code[b * 32 + i] = c;
+            x[size_t(t) * 512 + b * 32 + i] = decode(c, false) * s;
+        }
+    }
+}
+__global__ void k_raw(const float* a, const float* g, const Row* rows, int slots, int ratio) {
+    int t = blockIdx.x;
+    Row r = rows[t];
+    size_t o = size_t(r.pos % slots) * 512;
+    for (int d = threadIdx.x; d < 512; d += blockDim.x) {
+        r.raw_a[o + d] = a[size_t(t) * 512 + d];
+        if (ratio == 2)
+            r.raw_g[o + d] = g[size_t(t) * 512 + d];
+    }
+}
+__global__ void k_compress(const Row* rows, const float* norm, float* latent, int slots, int ratio) {
+    int t = blockIdx.x;
+    Row r = rows[t];
+    float v[4], ss = 0;
+    bool complete = (r.pos + 1) % ratio == 0;
+    for (int k = 0; k < 4; ++k) {
+        int d = threadIdx.x + 128 * k;
+        float a = r.raw_a[size_t(r.pos % slots) * 512 + d];
+        if (ratio == 2 && complete) {
+            size_t prev = size_t((r.pos - 1) % slots) * 512 + d, cur = size_t(r.pos % slots) * 512 + d;
+            float g0 = r.raw_g[prev], g1 = r.raw_g[cur], m = fmaxf(g0, g1), w0 = expf(g0 - m), w1 = expf(g1 - m);
+            a = (r.raw_a[prev] * w0 + a * w1) / (w0 + w1);
+        }
+        v[k] = complete ? a : 0;
+        ss += v[k] * v[k];
+    }
+    float s = rsqrtf(sum(ss) / 512 + 1e-20f);
+    for (int k = 0; k < 4; ++k) {
+        int d = threadIdx.x + 128 * k;
+        latent[size_t(t) * 512 + d] = v[k] * s * norm[d];
+    }
+}
+__global__ void k_cstore(const float* latent, const Row* rows, int ratio) {
+    int t = blockIdx.x;
+    Row r = rows[t];
+    if ((r.pos + 1) % ratio)
+        return;
+    int j = r.pos / ratio;
+    __shared__ float v[512];
+    for (int d = threadIdx.x; d < 512; d += blockDim.x)
+        v[d] = latent[size_t(t) * 512 + d];
+    __syncthreads();
+    rotate(v, 512, j * ratio, true, false);
+    __syncthreads();
+    pack_c(v, r.compressed[j / PAGE] + j % PAGE);
+}
+__global__ void k_kstore(const float* key, const Row* rows, int ratio) {
+    int t = blockIdx.x;
+    Row r = rows[t];
+    if ((r.pos + 1) % ratio)
+        return;
+    int j = r.pos / ratio;
+    __shared__ float v[128];
+    v[threadIdx.x] = key[size_t(t) * 128 + threadIdx.x];
+    __syncthreads();
+    rotate(v, 128, j * ratio, true, false);
+    __syncthreads();
+    pack_k(v, r.keys[j / PAGE] + j % PAGE);
+}
+__global__ void k_scores(const float* qi, const float* w, const Row* rows, int ratio, const int* entries,
+                         const int* counts, float* scores, int stride) {
+    int t = blockIdx.y, c = blockIdx.x;
+    if (c >= stride)
+        return;
+    int j = entries ? entries[size_t(t) * stride + c] : c;
+    bool valid = j >= 0 && j < (rows[t].pos + 1) / ratio && (!counts || c < counts[t]);
+    if (!valid) {
+        if (!threadIdx.x)
+            scores[size_t(t) * stride + c] = -INFINITY;
+        return;
+    }
+    const IndexKey* key = rows[t].keys[j / PAGE] + j % PAGE;
+    float total = 0;
+    for (int h = 0; h < 32; ++h) {
+        float p = qi[(size_t(t) * 32 + h) * 128 + threadIdx.x] * load(key, threadIdx.x);
+        float dot = sum(p);
+        if (!threadIdx.x)
+            total += w[size_t(t) * 32 + h] * fmaxf(dot, 0.f);
+    }
+    if (!threadIdx.x)
+        scores[size_t(t) * stride + c] = total;
+}
+__device__ unsigned long long order(float s, int id) {
+    if (s == -INFINITY || id < 0)
+        return 0;
+    unsigned u = __float_as_uint(s == 0 ? 0.f : s);
+    u = (u & 0x80000000u) ? ~u : u ^ 0x80000000u;
+    return (static_cast<unsigned long long>(u) << 32) | unsigned(INT_MAX - id);
+}
+// Cache 8192 ordering keys in 64 KiB dynamic shared memory. Bigger lists stream
+// through the same radix threshold; memory is bounded independent of context.
+__global__ void k_top(const float* scores, const int* ids, const int* n, int stride, int k, int* out) {
+    extern __shared__ unsigned long long cache[];
+    __shared__ int reduce[256], chosen[2048], used;
+    int t = blockIdx.x, tid = threadIdx.x, N = n[t], valid = 0;
+    scores += size_t(t) * stride;
+    if (ids)
+        ids += size_t(t) * stride;
+    for (int j = tid; j < N; j += 256) {
+        auto key = order(scores[j], ids ? ids[j] : j);
+        if (j < 8192)
+            cache[j] = key;
+        valid += key != 0;
+    }
+    reduce[tid] = valid;
+    __syncthreads();
+    for (int d = 128; d; d /= 2) {
+        if (tid < d)
+            reduce[tid] += reduce[tid + d];
+        __syncthreads();
+    }
+    int want = min(k, reduce[0]);
+    __syncthreads();
+    unsigned long long prefix = 0;
+    for (int bit = 63; bit >= 0; --bit) {
+        unsigned long long trial = prefix | (1ull << bit);
+        int count = 0;
+        for (int j = tid; j < N; j += 256) {
+            auto key = j < 8192 ? cache[j] : order(scores[j], ids ? ids[j] : j);
+            count += key >= trial;
+        }
+        reduce[tid] = count;
+        __syncthreads();
+        for (int d = 128; d; d /= 2) {
+            if (tid < d)
+                reduce[tid] += reduce[tid + d];
+            __syncthreads();
+        }
+        if (reduce[0] >= want && want)
+            prefix = trial;
+        __syncthreads();
+    }
+    for (int j = tid; j < 2048; j += 256)
+        chosen[j] = INT_MAX;
+    if (!tid)
+        used = 0;
+    __syncthreads();
+    for (int j = tid; j < N; j += 256) {
+        auto key = j < 8192 ? cache[j] : order(scores[j], ids ? ids[j] : j);
+        if (want && key >= prefix) {
+            int dst = atomicAdd(&used, 1);
+            if (dst < k)
+                chosen[dst] = ids ? ids[j] : j;
+        }
+    }
+    __syncthreads();
+    int padded = 1;
+    while (padded < k)
+        padded *= 2;
+    for (int sz = 2; sz <= padded; sz *= 2)
+        for (int step = sz / 2; step; step /= 2) {
+            for (int j = tid; j < padded; j += 256) {
+                int other = j ^ step;
+                if (other > j) {
+                    int a = chosen[j], b = chosen[other];
+                    if ((a > b) == ((j & sz) == 0)) {
+                        chosen[j] = b;
+                        chosen[other] = a;
+                    }
+                }
+            }
+            __syncthreads();
+        }
+    for (int j = tid; j < k; j += 256)
+        out[size_t(t) * k + j] = chosen[j] == INT_MAX ? -1 : chosen[j];
+}
+__global__ void k_candidates(const float* scores, const Row* rows, float* bs, int* nb, int stride, int blocks) {
+    int t = blockIdx.y, b = blockIdx.x * blockDim.x + threadIdx.x, n = rows[t].pos + 1, N = (n + 7) / 8;
+    if (b >= blocks)
+        return;
+    float s = -INFINITY;
+    for (int j = b * 8; j < min(n, (b + 1) * 8); ++j)
+        s = fmaxf(s, scores[size_t(t) * stride + j]);
+    if (b == N - 1)
+        s = INFINITY;
+    bs[size_t(t) * blocks + b] = s;
+    if (!b)
+        nb[t] = N;
+}
+__global__ void k_expand(const int* blocks, const Row* rows, int* entries, int* counts) {
+    int t = blockIdx.x, n = rows[t].pos + 1;
+    // Preserve fixed eight slots per block, including the newest partial block.
+    for (int j = threadIdx.x; j < CAND * 8; j += blockDim.x) {
+        int b = blocks[size_t(t) * CAND + j / 8], id = b * 8 + j % 8;
+        entries[size_t(t) * CAND * 8 + j] = (b >= 0 && id < n) ? id : -1;
+    }
+    if (!threadIdx.x)
+        counts[t] = CAND * 8;
+}
+__global__ void k_attn(const float* q, const float* sinks, const Row* rows, int slots, int ratio, const int* sel,
+                       float* part, int heads) {
+    int t = blockIdx.x, h = blockIdx.y, split = blockIdx.z, d = threadIdx.x;
+    Row r = rows[t];
+    float acc[4] = {}, qv[4];
+    for (int k = 0; k < 4; ++k)
+        qv[k] = q[(size_t(t) * heads + h) * 512 + d + 128 * k];
+    float m = -INFINITY, den = 0;
+    int first = max(0, r.pos - 127), nw = r.pos - first + 1;
+    for (int j = split; j < nw + (ratio ? 512 : 0); j += SPLIT) {
+        int id = j < nw ? first + j : sel[size_t(t) * 512 + j - nw];
+        if (j >= nw && (id < 0 || id >= (r.pos + 1) / ratio))
+            continue;
+        float v[4], dot = 0;
+        for (int k = 0; k < 4; ++k) {
+            int e = d + 128 * k;
+            v[k] = j < nw ? load(r.ring + id % slots, e) : load(r.compressed[id / PAGE] + id % PAGE, e);
+            dot += qv[k] * v[k];
+        }
+        float s = sum(dot) * 0.04419417382415922f, nm = fmaxf(m, s), old = expf(m - nm), w = expf(s - nm);
+        den = den * old + w;
+        for (int k = 0; k < 4; ++k)
+            acc[k] = acc[k] * old + w * v[k];
+        m = nm;
+    }
+    float* dst = part + ((size_t(t) * heads + h) * SPLIT + split) * 514;
+    for (int k = 0; k < 4; ++k)
+        dst[d + 128 * k] = acc[k];
+    if (!d) {
+        dst[512] = m;
+        dst[513] = den;
+    }
+    (void)sinks;
+}
+__global__ void k_merge(const float* part, const float* sinks, float* out, int heads) {
+    int t = blockIdx.x, h = blockIdx.y, d = threadIdx.x;
+    const float* p = part + (size_t(t) * heads + h) * SPLIT * 514;
+    float m = sinks[h];
+    for (int j = 0; j < SPLIT; ++j)
+        m = fmaxf(m, p[j * 514 + 512]);
+    float den = expf(sinks[h] - m), acc[4] = {};
+    for (int j = 0; j < SPLIT; ++j) {
+        float w = expf(p[j * 514 + 512] - m);
+        den += w * p[j * 514 + 513];
+        for (int k = 0; k < 4; ++k)
+            acc[k] += w * p[j * 514 + d + 128 * k];
+    }
+    for (int k = 0; k < 4; ++k)
+        out[(size_t(t) * heads + h) * 512 + d + 128 * k] = acc[k] / den;
+}
+} // namespace
+void init() {
+    int d = device();
+    float f[64];
+    for (int kind = 0; kind < 2; ++kind)
+        for (int i = 0; i < 32; ++i) {
+            float v = 1 / std::pow(kind ? 160000.f : 10000.f, float(2 * i) / 64);
+            float ramp = std::fmin(1.f, std::fmax(0.f, float(i - 15) / 10));
+            f[kind * 32 + i] = kind ? v * (1 - ramp) + v / 16 * ramp : v;
+        }
+    ck(cudaMemcpyToSymbol(frequencies, f, sizeof(f)));
+    ck(cudaFuncSetAttribute(k_top, cudaFuncAttributeMaxDynamicSharedMemorySize, 65536));
+    initialized[d].store(true, std::memory_order_release);
+}
+void linear(const float* x, const float* w, float* y, int in, int out, int T, cudaStream_t s) {
+    shape(T);
+    need(in > 0 && out > 0, "ds41 linear geometry");
+    k_linear<<<dim3((out + 127) / 128, T), 128, 0, s>>>(x, w, y, in, out);
+    launched();
+}
+void rms(float* x, const float* w, int n, int T, float eps, cudaStream_t s) {
+    shape(T);
+    need(n > 0 && eps > 0, "ds41 rms geometry");
+    k_rms<<<T, 256, 0, s>>>(x, w, n, eps);
+    launched();
+}
+void rope(float* x, const Row* rows, int n, int heads, int T, bool yarn, bool inv, cudaStream_t s) {
+    shape(T);
+    need((n == 128 || n == 512) && heads > 0 && heads <= 64, "ds41 rope geometry");
+    ready();
+    k_rope<<<dim3(T, heads), 32, 0, s>>>(x, rows, n, heads, yarn, inv);
+    launched();
+}
+void round(float* x, int n, int T, Grid g, cudaStream_t s) {
+    shape(T);
+    need(n > 0 && n % 32 == 0, "ds41 grid geometry");
+    k_round<<<dim3((n / 16 + 127) / 128, T), 128, 0, s>>>(x, n, g);
+    launched();
+}
+void q_lora(const float* x, const float* a, const float* w, const float* b, float* qr, float* q, const Row* rows,
+            int in, int rank, int groups, int T, bool yarn, cudaStream_t s) {
+    groups_ok(groups);
+    ready();
+    linear(x, a, qr, in, rank, T, s);
+    rms(qr, w, rank, T, 1e-20f, s);
+    linear(qr, b, q, rank, groups * 4096, T, s);
+    rope(q, rows, 512, groups * 8, T, yarn, false, s);
+}
+void window_store(float* x, const Row* rows, int slots, int T, bool yarn, cudaStream_t s) {
+    shape(T);
+    need(slots >= 256, "ds41 window: reserve at least 256 slots and bound lane chunk span");
+    ready();
+    k_window<<<T, 128, 0, s>>>(x, rows, slots, yarn);
+    launched();
+}
+void compress(const float* a, const float* g, const float* norm, float* latent, const Row* rows, int slots, int ratio,
+              int T, cudaStream_t s) {
+    shape(T);
+    ratio_ok(ratio);
+    need(slots >= 256 && (ratio == 1 || g), "ds41 compressor ring/gate");
+    k_raw<<<T, 128, 0, s>>>(a, g, rows, slots, ratio);
+    k_compress<<<T, 128, 0, s>>>(rows, norm, latent, slots, ratio);
+    launched();
+}
+void compressed_store(const float* x, const Row* r, int ratio, int T, cudaStream_t s) {
+    shape(T);
+    ratio_ok(ratio);
+    ready();
+    k_cstore<<<T, 128, 0, s>>>(x, r, ratio);
+    launched();
+}
+void key_store(const float* x, const Row* r, int ratio, int T, cudaStream_t s) {
+    shape(T);
+    ratio_ok(ratio);
+    ready();
+    k_kstore<<<T, 128, 0, s>>>(x, r, ratio);
+    launched();
+}
+void index_scores(const float* q, const float* w, const Row* r, int ratio, const int* ids, const int* n, float* scores,
+                  int stride, int T, cudaStream_t s) {
+    shape(T);
+    ratio_ok(ratio);
+    need(stride > 0, "ds41 score stride");
+    k_scores<<<dim3(stride, T), 128, 0, s>>>(q, w, r, ratio, ids, n, scores, stride);
+    launched();
+}
+void top(const float* scores, const int* ids, const int* n, int stride, int k, int* out, int T, cudaStream_t s) {
+    shape(T);
+    need(k > 0 && k <= 2048 && stride > 0, "ds41 top geometry");
+    ready();
+    k_top<<<T, 256, 65536, s>>>(scores, ids, n, stride, k, out);
+    launched();
+}
+void candidate_scores(const float* scores, const Row* rows, float* bs, int* n, int stride, int blocks, int T,
+                      cudaStream_t s) {
+    shape(T);
+    need(blocks > 0 && stride >= blocks * 8, "ds41 candidate score capacity");
+    k_candidates<<<dim3((blocks + 127) / 128, T), 128, 0, s>>>(scores, rows, bs, n, stride, blocks);
+    launched();
+}
+void candidate_expand(const int* blocks, const Row* r, int* ids, int* n, int T, cudaStream_t s) {
+    shape(T);
+    k_expand<<<T, 128, 0, s>>>(blocks, r, ids, n);
+    launched();
+}
+void attention(const float* q, const float* sink, const Row* r, int slots, int ratio, const int* sel, float* part,
+               float* out, int groups, int T, cudaStream_t s) {
+    shape(T);
+    groups_ok(groups);
+    need(slots >= 256 && ratio >= 0 && ratio <= 2 && (!ratio || sel), "ds41 attention storage/ratio");
+    k_attn<<<dim3(T, groups * 8, SPLIT), 128, 0, s>>>(q, sink, r, slots, ratio, sel, part, groups * 8);
+    k_merge<<<dim3(T, groups * 8), 128, 0, s>>>(part, sink, out, groups * 8);
+    launched();
+}
+void output_input(float* out, const Row* r, int groups, int T, bool yarn, cudaStream_t s) {
+    groups_ok(groups);
+    rope(out, r, 512, groups * 8, T, yarn, true, s);
+    round(out, groups * 4096, T, Grid::WindowFP8, s);
+}
+} // namespace fnx::ds41_attn
