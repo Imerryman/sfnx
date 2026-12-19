@@ -749,7 +749,7 @@ void Engine::nano_layers(int TA, int TB, bool lanes, const GdnFn& gdn, bool dump
     int call = 0, T = TA, half = -1;
     // stage marks: the pass's last chunk's (one chunk's marks a stage list)
     auto mk = [&](int c) { return half == 0 ? -1 : c; };
-    int c0 = 0, c1 = NCARD;   // the cards of the pipeline stage being enqueued (every card without stages)
+    int c0 = 0, c1 = NCARD, dcard = 0;   // pipeline stages: the stage's cards; the one the dumps read (every card, card 0, without)
     auto each = [&](auto&& f) {
         for (int k = 0; k < nk; ++k) {
             T = k ? TB : TA;
@@ -764,7 +764,7 @@ void Engine::nano_layers(int TA, int TB, bool lanes, const GdnFn& gdn, bool dump
         half = -1;
     };
     // a window's sums: the kernel ring (no host, within a graph); a prompt chunk's: the copy engines', which leaves the
-    // SMs to the other chunk's compute. The ring is the card's stage's (a stage of one card has nothing to sum)
+    // SMs to the other chunk's compute. The ring is the card's pipeline stage's (a stage of one card has nothing to sum)
     auto ring = [&](int c, CardBuf& b, int width) {
         (void) c;
         if (b.snc < 2) return;
@@ -776,7 +776,6 @@ void Engine::nano_layers(int TA, int TB, bool lanes, const GdnFn& gdn, bool dump
         pf_ring_run(b.pfr, b.dev, b.spos, b.bo, T, ++b.pfr.seq, b.err, b.st, width, NANO_BO, b.snc);
         ck(cudaGetLastError(), "prompt ring");
     };
-    int dcard = 0;   // the card the dumps read: the stage's first
     auto dd = [&](const std::string& name, int layer, const float* p, int n) {
         if (dumps) dump_dev(name, layer, p, T, n, dcard);
     };
@@ -798,117 +797,124 @@ void Engine::nano_layers(int TA, int TB, bool lanes, const GdnFn& gdn, bool dump
         p.u2 = pffn && nano_moe(pl) ? b.lato : nullptr;
         return p;
     };
-    // pipeline stages (pipe.hpp; ds41 WP5): stage by stage, each on its own cards. A later stage's cards start from the
-    // rows the stage before hands on (its last block's pending write folded into the streams) through the link at the
-    // window's slot (a prompt chunk's: pf_links_ at its slot, its number by value, cap_seq_); without stages this is one
-    // stage of every card and block, the window as it always was
+    // ---- pipeline stages (pipe.hpp; ds41 WP5): stages [s0, s1), each on its own cards. A stage starts from the token
+    // embeddings (stage 0) or from the rows the stage before hands on, its last block's pending write folded into the
+    // streams (a window's: links_ at its slot, its number on the card; a prompt chunk's: pf_links_ at its slot, its number
+    // by value, cap_seq_). Without stages: one stage of every card and block, the window as it always was
     const std::vector<PipeLink>& links = head ? links_ : pf_links_;
     auto seqp = [&](CardBuf& b) -> const int* { return cap_seq_ ? nullptr : b.pipe_seq; };
-    stage_marks().k = 0;
-    for (int s = std::max(0, s_from); s < std::min(nstages(), s_to); ++s) {
-        const Stage& sg = stage(s);
-        c0 = sg.c0, c1 = sg.c0 + sg.nc, dcard = sg.c0;
+    const int s0 = std::max(0, s_from), s1 = std::min(nstages(), s_to);
+    auto stage_in = [&](int s) {
+        c0 = stage(s).c0, c1 = stage(s).c0 + stage(s).nc, dcard = c0;
         pl = -1, pffn = false;
         each([&](int c, CardBuf& b, const CardW&) {
             stage_mark(mk(c), b, "start");
-            if (s > 0) {
-                pipe_recv(links[(size_t) s - 1], cap_slot_, nano_pipe_row(b), T, seqp(b), cap_seq_, b.err, b.st);
-                stage_mark(mk(c), b, "pipe receive");
-            } else {
-                nano_streams_init(b.R, b.Rs, T, b.st);
-            }
+            if (s > 0) pipe_recv(links[(size_t) s - 1], cap_slot_, nano_pipe_row(b), T, seqp(b), cap_seq_, b.err, b.st);
+            else nano_streams_init(b.R, b.Rs, T, b.st);
+            if (s > 0) stage_mark(mk(c), b, "pipe receive");
         });
-        for (int l = sg.lo; l < sg.hi; ++l) {
-            const bool moe = nano_moe(l), ffn = !nano_noffn(l);
-            each([&](int c, CardBuf& b, const CardW& w) {
-                const LayerW& L = w.L[(size_t) l];
-                const Write p = pending(b, w);
-                const NanoRead r0{L.hc + HCW_ATTN_READ, L.attn_norm, b.x, b.xq, b.xtq, b.xtd};
-                const NanoRead r1 = moe ? NanoRead{L.hc + HCW_MOE_READ, L.pre_exp_norm, b.sx, b.sq, b.stq, b.std_} : NanoRead{};
-                nano_hc(b.Rs, p.mix, p.wr, b.bo, NANO_BO, p.u2, r0, r1, moe ? 2 : 1, T, eps, b.st);
-                stage_mark(mk(c), b, "streams");
-                if (moe) {   // the routed experts on st2 beside the mixer: they read the MoE read, write bo's latent part
-                    side_begin(b, T);
-                    routed_partial(b, w, L, l, !head, m_.expert_scale, T, mk(c));
-                    side_end(b, T);
-                }
-                // a prompt pass's second chunk: its mixer once the first chunk's has run (that wrote the state and history
-                // it reads, the K/V before its rows); the first chunk marks it
-                cudaEvent_t pass_ev = half >= 0 ? cb_[c]->pass_ev[(size_t) l] : nullptr;
-                if (nano_mqa(l)) {
-                    if (half == 1) ck(cudaStreamWaitEvent(b.st, pass_ev, 0), "pass wait");
-                    if (half == 1) stage_mark(mk(c), b, "pass wait");
-                    mqa_partial(b, w, L, nano_slot(l), b.ctl, rows_of(b), m_.eps_ln, T, mk(c));
-                    if (half == 0) ck(cudaEventRecord(pass_ev, b.st), "pass mark");
-                    stage_mark(mk(c), b, "mqa");
-                } else {
-                    mv(b, L.g_in, b.xq, b.gin, L.g_in.n_out, T);
-                    stage_mark(mk(c), b, "gdp in");
-                    if (half == 1) ck(cudaStreamWaitEvent(b.st, pass_ev, 0), "pass wait");
-                    if (half == 1) stage_mark(mk(c), b, "pass wait");
-                    gdn(b, w, L, l);
-                    if (half == 0) ck(cudaEventRecord(pass_ev, b.st), "pass mark");
-                    stage_mark(mk(c), b, "gdp core");
-                    mv(b, L.g_out, b.xq, b.bo, NANO_BO, T);
-                    stage_mark(mk(c), b, "gdp out");
-                }
-                if (moe) {
-                    side_join(b, T);
-                    stage_mark(mk(c), b, "routed experts (wait)");
-                }
-                ring(c, b, moe ? NANO_BO : N);
-                stage_mark(mk(c), b, "ring");
-            });
-            ++call;
-            dd("attn_out", l, cb_[dcard]->bo, NANO_BO);
-            pl = l, pffn = false;
-            if (!ffn) continue;
-            each([&](int c, CardBuf& b, const CardW& w) {
-                const LayerW& L = w.L[(size_t) l];
-                const Write p = pending(b, w);
-                const NanoRead r0{L.hc + HCW_FFN_READ, L.ffn_norm, b.x, b.xq, b.xtq, b.xtd};
-                nano_hc(b.Rs, p.mix, p.wr, b.bo, NANO_BO, p.u2, r0, NanoRead{}, 1, T, eps, b.st);
-                stage_mark(mk(c), b, "streams");
-                if (moe) {   // latent_up on st2 beside the shared expert: it reads the summed latent, writes lato
-                    side_begin(b, T);
-                    latent_up(b, L, T, eps);
-                    side_end(b, T);
-                    ffn_slice(b, L.sh_up, L.sh_dn, T);
-                    stage_mark(mk(c), b, "shared expert");
-                    side_join(b, T);
-                    stage_mark(mk(c), b, "latent up (wait)");
-                } else {
-                    ffn_slice(b, L.d_up, L.d_dn, T);
-                    stage_mark(mk(c), b, "dense ffn");
-                }
-                ring(c, b, N);
-                stage_mark(mk(c), b, "ring");
-            });
-            ++call;
-            dd("ffn_out", l, cb_[dcard]->bo, NANO_BO);
-            pl = l, pffn = true;
-        }
-        if (s + 1 < nstages()) {   // the stage after runs on: each card (every card holds the same streams) folds the
-                                   // pending write in and hands its share of the rows on
-            each([&](int c, CardBuf& b, const CardW& w) {
-                const Write p = pending(b, w);
-                if (p.mix) nano_hc(b.Rs, p.mix, p.wr, b.bo, NANO_BO, p.u2, NanoRead{}, NanoRead{}, 0, T, eps, b.st);
-                pipe_send(links[(size_t) s], cap_slot_, nano_pipe_row(b), b.spos, T, seqp(b), cap_seq_, b.pipe_cnt, b.st);
-                stage_mark(mk(c), b, "pipe send");
-            });
-            continue;
-        }
+    };
+    // a stage's end before the next: each card (every card holds the same streams) folds the pending write in and
+    // hands its share of the rows on
+    auto stage_out = [&](int s) {
         each([&](int c, CardBuf& b, const CardW& w) {
             const Write p = pending(b, w);
-            const NanoRead r0{w.hc_head, w.out_norm, b.hfin, b.xq, b.xtq, b.xtd};
-            nano_hc(b.Rs, p.mix, p.wr, b.bo, NANO_BO, p.u2, r0, NanoRead{}, 1, T, eps, b.st);
-            if (!head) return;
-            mv(b, w.out, b.xq, b.head_logits, w.v1 - w.v0, T);
-            argmax(b.head_logits, w.v1 - w.v0, T, w.v0, b.best_v, b.best_i, b.am_keys, b.err, b.st);
-            stage_mark(mk(c), b, "head");
+            if (p.mix) nano_hc(b.Rs, p.mix, p.wr, b.bo, NANO_BO, p.u2, NanoRead{}, NanoRead{}, 0, T, eps, b.st);
+            pipe_send(links[(size_t) s], cap_slot_, nano_pipe_row(b), b.spos, T, seqp(b), cap_seq_, b.pipe_cnt, b.st);
+            stage_mark(mk(c), b, "pipe send");
         });
-        dd("result_norm", -1, cb_[dcard]->hfin, N);
+    };
+    // ---- end pipeline stages
+    stage_marks().k = 0;
+    stage_in(s0);
+    for (int l = stage(s0).lo; l < stage(s1 - 1).hi; ++l) {
+        if (l > stage(s0).lo && l == stage(layer_stage(l)).lo) {   // pipeline stages: the next stage's first block
+            stage_out(layer_stage(l) - 1);
+            stage_in(layer_stage(l));
+        }
+        const bool moe = nano_moe(l), ffn = !nano_noffn(l);
+        each([&](int c, CardBuf& b, const CardW& w) {
+            const LayerW& L = w.L[(size_t) l];
+            const Write p = pending(b, w);
+            const NanoRead r0{L.hc + HCW_ATTN_READ, L.attn_norm, b.x, b.xq, b.xtq, b.xtd};
+            const NanoRead r1 = moe ? NanoRead{L.hc + HCW_MOE_READ, L.pre_exp_norm, b.sx, b.sq, b.stq, b.std_} : NanoRead{};
+            nano_hc(b.Rs, p.mix, p.wr, b.bo, NANO_BO, p.u2, r0, r1, moe ? 2 : 1, T, eps, b.st);
+            stage_mark(mk(c), b, "streams");
+            if (moe) {   // the routed experts on st2 beside the mixer: they read the MoE read, write bo's latent part
+                side_begin(b, T);
+                routed_partial(b, w, L, l, !head, m_.expert_scale, T, mk(c));
+                side_end(b, T);
+            }
+            // a prompt pass's second chunk: its mixer once the first chunk's has run (that wrote the state and history it
+            // reads, the K/V before its rows); the first chunk marks it
+            cudaEvent_t pass_ev = half >= 0 ? cb_[c]->pass_ev[(size_t) l] : nullptr;
+            if (nano_mqa(l)) {
+                if (half == 1) ck(cudaStreamWaitEvent(b.st, pass_ev, 0), "pass wait");
+                if (half == 1) stage_mark(mk(c), b, "pass wait");
+                mqa_partial(b, w, L, nano_slot(l), b.ctl, rows_of(b), m_.eps_ln, T, mk(c));
+                if (half == 0) ck(cudaEventRecord(pass_ev, b.st), "pass mark");
+                stage_mark(mk(c), b, "mqa");
+            } else {
+                mv(b, L.g_in, b.xq, b.gin, L.g_in.n_out, T);
+                stage_mark(mk(c), b, "gdp in");
+                if (half == 1) ck(cudaStreamWaitEvent(b.st, pass_ev, 0), "pass wait");
+                if (half == 1) stage_mark(mk(c), b, "pass wait");
+                gdn(b, w, L, l);
+                if (half == 0) ck(cudaEventRecord(pass_ev, b.st), "pass mark");
+                stage_mark(mk(c), b, "gdp core");
+                mv(b, L.g_out, b.xq, b.bo, NANO_BO, T);
+                stage_mark(mk(c), b, "gdp out");
+            }
+            if (moe) {
+                side_join(b, T);
+                stage_mark(mk(c), b, "routed experts (wait)");
+            }
+            ring(c, b, moe ? NANO_BO : N);
+            stage_mark(mk(c), b, "ring");
+        });
+        ++call;
+        dd("attn_out", l, cb_[dcard]->bo, NANO_BO);
+        pl = l, pffn = false;
+        if (!ffn) continue;
+        each([&](int c, CardBuf& b, const CardW& w) {
+            const LayerW& L = w.L[(size_t) l];
+            const Write p = pending(b, w);
+            const NanoRead r0{L.hc + HCW_FFN_READ, L.ffn_norm, b.x, b.xq, b.xtq, b.xtd};
+            nano_hc(b.Rs, p.mix, p.wr, b.bo, NANO_BO, p.u2, r0, NanoRead{}, 1, T, eps, b.st);
+            stage_mark(mk(c), b, "streams");
+            if (moe) {   // latent_up on st2 beside the shared expert: it reads the summed latent, writes lato
+                side_begin(b, T);
+                latent_up(b, L, T, eps);
+                side_end(b, T);
+                ffn_slice(b, L.sh_up, L.sh_dn, T);
+                stage_mark(mk(c), b, "shared expert");
+                side_join(b, T);
+                stage_mark(mk(c), b, "latent up (wait)");
+            } else {
+                ffn_slice(b, L.d_up, L.d_dn, T);
+                stage_mark(mk(c), b, "dense ffn");
+            }
+            ring(c, b, N);
+            stage_mark(mk(c), b, "ring");
+        });
+        ++call;
+        dd("ffn_out", l, cb_[dcard]->bo, NANO_BO);
+        pl = l, pffn = true;
     }
+    if (s1 < nstages()) {   // pipeline stages: the stages after run on later (a prompt chunk's part, nano_prompt_staged)
+        stage_out(s1 - 1);
+        return;
+    }
+    each([&](int c, CardBuf& b, const CardW& w) {
+        const Write p = pending(b, w);
+        const NanoRead r0{w.hc_head, w.out_norm, b.hfin, b.xq, b.xtq, b.xtd};
+        nano_hc(b.Rs, p.mix, p.wr, b.bo, NANO_BO, p.u2, r0, NanoRead{}, 1, T, eps, b.st);
+        if (!head) return;
+        mv(b, w.out, b.xq, b.head_logits, w.v1 - w.v0, T);
+        argmax(b.head_logits, w.v1 - w.v0, T, w.v0, b.best_v, b.best_i, b.am_keys, b.err, b.st);
+        stage_mark(mk(c), b, "head");
+    });
+    dd("result_norm", -1, cb_[dcard]->hfin, N);
 }
 
 // every card's work for one window of T rows of the current lane, in stream order (captured into a graph unless dumping)
