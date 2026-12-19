@@ -208,6 +208,20 @@ its contract's programs and tests, and refuses every other program by name.
   window size so alternating groups do not capture again. `FNX_NANO_TWINS=0` drops the prompt path's twin buffers
   (~1 GiB a card: the whole model on four cards with two of 16 GB). `FNX_PROBE_STAGES=k,..` makes `bin/nano_probe`
   print each split's weights a card.
+- **The CPU expert tier** (ds41 WP6, `src/nano_tier.hpp`; off unless `FNX_CPU_POOL=1`, which needs `FNX_EXPERT_RAM_GIB`):
+  the experts placed in RAM are computed by the CPU pool where they sit (a block-major NUMA arena, one part a node),
+  not copied into VRAM on a miss. Placement ranks experts by smoothed decode share per byte (Maya's queue,
+  `src/expert_tier.hpp`); each window's cold experts go to the pool as one entry each with every row that picked them;
+  card 0 adds the pool's part before the block's sum, and a block with no cold pick never waits; between windows heat
+  admission swaps a hot cold expert in for its block's coldest resident. Prompts read through windows (no prompt path),
+  and there are no per-card host copies. `FNX_CPU_POOL_THREADS` (a part's threads; default its node's cores less one),
+  `FNX_CPU_POOL_NODES=a,b` (the arena's parts; default every node the process may use), `FNX_CPU_POOL_WAIT_MS` (card 0's
+  wait for an answer, default 1000), `FNX_CPU_POOL_CALIB=0` (skip the load-time calibration), `FNX_TIER_ADMIT=0` (no
+  swaps), `FNX_TIER_INFLIGHT` (swaps at once and spare slots a card, default 8), `FNX_TIER_MARGIN` / `_PLUS` / `_DECAY`
+  / `_DECAY_ROWS` (the rule: in when heat > 1.25 x out's + 1, heat x 0.9 every 256 rows), `FNX_TIER_COPY_IDLE=1` (swap
+  copies only between windows). The `sfnx: slot N: cpu tier: ...` line after each request gives the hit rate, the calls
+  to the pool and the CPU-exposed ms a window by block. `data/expert-routes-ds41.bin` is ds41's profile in the same
+  format (Maya's Q4 pack profile after our Aider run; `-seed`: Maya's seed profile).
 
 ## Engine settings
 

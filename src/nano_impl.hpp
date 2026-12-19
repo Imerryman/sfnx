@@ -14,8 +14,11 @@
 #include "nano_ring.cuh"
 #include "pf_ring_plan.hpp"
 #include "owned.hpp"
+#include "tier_dev.hpp"   // ds41 WP6: the CPU tier's error bits
 
 namespace fnx {
+
+struct TierCard;   // ds41 WP6: a card's CPU expert tier state (src/nano_tier.cu)
 
 // a lane's state on one card: its page table, the GDP states and conv histories; the engine's current-lane pointers in
 // CardBuf are a copy of the lane's (Engine::use_lane)
@@ -152,6 +155,9 @@ struct CardBuf {
     unsigned* pipe_cnt = nullptr;
     unsigned* pipe_flags = nullptr;
     float* pipe_rows = nullptr;
+    // ---- ds41 WP6: the CPU expert tier (FNX_CPU_POOL=1, src/nano_tier.hpp): set on the engine's cards (not the twins)
+    TierCard* tier = nullptr;
+    // ---- end ds41 WP6
 };
 
 // what engine_common.cu reads of this model (engine_parts.hpp says what each is)
@@ -175,6 +181,10 @@ inline const char* window_error(unsigned err, bool draft) {
     if (err & 2u) return "a ring sum met a NaN or inf (or a value past fp16's range)";
     if (err & 16u) return draft ? "the draft layer's logits hold a NaN or inf" : "the head's logits hold a NaN or inf";
     if (err & 128u) return "the rows from the pipeline's stage before did not come (FNX_LAYERS, FNX_PIPE_SHM)";
+    // ---- ds41 WP6: the CPU expert tier's calls (src/tier_dev.hpp)
+    if (err & tier::ERR_TIMEOUT) return "the CPU expert pool did not answer a call within FNX_CPU_POOL_WAIT_MS";
+    if (err & tier::ERR_ABORT) return "the CPU expert pool refused a call (its arena and the cards' tables disagree, or it stopped)";
+    // ---- end ds41 WP6
     if (err) return "an error bit no message names";
     return nullptr;
 }

@@ -32,6 +32,7 @@ enum class BatchDrafts { off, lookup, mtp };
 BatchDrafts batch_drafts();
 #if FNX_NANO
 void nano_stage_report();   // FNX_NANO_STAGES=1: the last window's time by stage (nano_engine.cu)
+struct NanoTier;            // ds41 WP6: the CPU expert tier (src/nano_tier.hpp)
 #endif
 // FNX_RING_F32: decode's sums between cards as fp32 (true) or fp16 pairs; fp16 pairs by default.
 // Read at each call (an Engine reads it when it is made; the lab's identity records reads it too); not 0 or 1 throws
@@ -118,6 +119,11 @@ public:
     std::vector<unsigned long long> probe_counts() const;
     // with FNX_ROUTE_TRACE=M: decode's picks in order, layer << 16 | expert (a window's layers run 0 .. NL - 1)
     std::vector<unsigned> route_trace(size_t from = 0) const;   // the picks from index `from` on
+#if FNX_NANO
+    // ds41 WP6: with the CPU expert tier (FNX_CPU_POOL=1) its line: hit rate, calls to the pool, the CPU-exposed time a
+    // window by block, admission's swaps, since the last call (since_last) or the engine's start; "" when the tier is off
+    std::string tier_line(bool since_last = true);
+#endif
     void use_lane(int i);
     int lane() const { return cur_; }
     int lanes() const { return (int) lanes_.size(); }
@@ -365,6 +371,10 @@ private:
     // sums cross the cards while the other computes
     void nano_prompt_pass(const std::vector<int>& a, const std::vector<int>& b);
     std::vector<CardBuf*> cbh_;   // each card's twin buffers for a pass's second chunk
+    // ---- ds41 WP6: the CPU expert tier (src/nano_tier.cu): set when the model's cold experts are in its arena
+    std::shared_ptr<NanoTier> tier_;
+    void tier_prefill(const std::vector<int>& tokens, int after);   // a prompt through windows (the tier has no prompt path)
+    // ---- end ds41 WP6
 #endif
 };
 

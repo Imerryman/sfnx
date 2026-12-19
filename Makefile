@@ -233,6 +233,16 @@ bin/cpu_pool_bench: tools/cpu_pool_bench.cpp $(CPU_POOL_DEP)
 TIER_DEP := src/expert_tier.cpp src/expert_tier.hpp src/tier_dev.hpp src/env.hpp
 bin/tier_test: tools/tier_test.cpp tools/ref_tokens.hpp $(TIER_DEP) $(CPU_POOL_DEP) data/expert-routes-ds41.bin data/expert-routes-ds41-seed.bin
 	mkdir -p bin && g++-14 $(CPU_POOL_FLAGS) -DFNX_DIR='"$(CURDIR)"' -o $@ tools/tier_test.cpp src/expert_tier.cpp src/cpu_pool.cpp src/numa_arena.cpp
+# the engine's objects of the pool and the policy: g++ with the pool's own flags (its AVX2 kernels, no contraction)
+build/cpu_pool.o: src/cpu_pool.cpp $(CPU_POOL_DEP) $(STAMPS)
+	@mkdir -p build
+	g++-14 $(CPU_POOL_FLAGS) -fPIC -MD -MF build/cpu_pool.d -c -o $@ src/cpu_pool.cpp
+build/numa_arena.o: src/numa_arena.cpp src/numa_arena.hpp $(STAMPS)
+	@mkdir -p build
+	g++-14 $(CPU_POOL_FLAGS) -fPIC -MD -MF build/numa_arena.d -c -o $@ src/numa_arena.cpp
+build/expert_tier.o: $(TIER_DEP) $(STAMPS)
+	@mkdir -p build
+	g++-14 -O2 -std=c++17 -Wall -fPIC -MD -MF build/expert_tier.d -c -o $@ src/expert_tier.cpp
 # ---- end ds41 (WP6)
 
 # one object per source in build/ (headers tracked by nvcc's own dependency files), so a change recompiles only the
@@ -244,6 +254,8 @@ KERN_OBJ := $(foreach p,$(KPARTS),build/kernels_p$(p).o)
 # nano_prefill.cu with its kernels; everything else links shared
 ENG_MODEL := $(if $(filter 1,$(FNX_27B)),s27_,$(if $(filter 1,$(FNX_NANO)),nano_,))
 ENG_EXTRA := $(if $(filter 1,$(FNX_NANO)),build/nano_kernels.o build/nano_model.o,)
+# ds41 (WP6): Nano's engine with its CPU expert tier (src/nano_tier.cu; off unless FNX_CPU_POOL=1) and the pool it drives
+ENG_EXTRA += $(if $(filter 1,$(FNX_NANO)),build/nano_tier.o build/cpu_pool.o build/numa_arena.o build/expert_tier.o,)
 ENG_OBJ := build/gguf.o build/model.o build/ple_io.o build/store.o $(KERN_OBJ) build/moe_mma.o build/$(ENG_MODEL)engine.o build/engine_common.o build/peer_probe.o build/$(ENG_MODEL)prefill.o build/session.o build/batch.o $(ENG_EXTRA)
 PIC := -Xcompiler -fPIC
 build/kernels_p%.o: src/kernels.cu $(STAMPS)
