@@ -143,7 +143,7 @@ endif
 nano: $(NANO_BIN) bin/sfnx bin/sfnx-vision bin/fnx_run
 # what a ds41 build makes: its loader contract's programs and the model-free CPU tests. The engine (bin/sfnx, fnx_run,
 # the lab) does not exist yet: every other goal is refused by name, and the bare make makes the contract's programs
-DS41_BIN := bin/ds41_probe bin/ds41_contract_test
+DS41_BIN := bin/ds41_probe bin/ds41_contract_test bin/ds41_load_test
 DS41_GOALS := ds41 $(DS41_BIN) bin/gguf_test bin/sfnx_input_test bin/rope_test
 # ds41 WP8 attention goals begin
 DS41_BIN += bin/ds41_top_test bin/ds41_attn_test
@@ -190,6 +190,9 @@ bin/nano_contract_test: tools/nano_contract_test.cpp src/nano_layout.hpp $(NANO_
 DS41_SRC := src/ds41_model.cpp src/ds41_model.hpp src/gguf_layout.hpp src/gguf.cpp src/gguf.hpp build/model build/ncard
 bin/ds41_probe: tools/ds41_probe.cpp $(DS41_SRC)
 	mkdir -p bin && g++-14 -O2 -std=c++17 -Wall $(MODEL_DEFS) -DFNX_NCARD=$(FNX_NCARD) -o $@ tools/ds41_probe.cpp src/ds41_model.cpp src/gguf.cpp
+# ds41 WP9a: CUDA is linked only by the stage loader; contract tools remain CPU-only.
+bin/ds41_load_test: tools/ds41_load_test.cpp $(DS41_SRC) src/numa_arena.cpp src/numa_arena.hpp src/quant_host.hpp src/ds41_attn.hpp
+	mkdir -p bin && g++-14 -O2 -std=c++17 -Wall -Wextra -pthread $(MODEL_DEFS) -DFNX_NCARD=$(FNX_NCARD) -DFNX_DS41_LOADER -I$(CUDA)/include -o $@ tools/ds41_load_test.cpp src/ds41_model.cpp src/gguf.cpp src/numa_arena.cpp -L$(CUDA)/lib64 -Wl,-rpath,$(CUDA)/lib64 -lcudart
 bin/ds41_contract_test: tools/ds41_contract_test.cpp src/model.hpp src/card_split.hpp src/ple_io.hpp $(DS41_SRC) $(wildcard data/ds41-layout/*.txt)
 	mkdir -p bin && g++-14 -O2 -std=c++17 -Wall $(MODEL_DEFS) -DFNX_NCARD=$(FNX_NCARD) -DFNX_DIR='"$(CURDIR)"' -o $@ tools/ds41_contract_test.cpp src/ds41_model.cpp src/gguf.cpp
 bin/sfnx_input_test: tools/sfnx_input_test.cpp tools/sfnx_input.hpp
