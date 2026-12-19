@@ -318,3 +318,12 @@ $(LU)/build/bin/libmtmd.so:
 	    -DCMAKE_C_COMPILER=gcc-14 -DCMAKE_CXX_COMPILER=g++-14 -DCMAKE_CUDA_HOST_COMPILER=g++-14 \
 	    -DCMAKE_CUDA_COMPILER=$(NVCC)
 	cmake --build $(LU)/build --target mtmd llama
+
+# ds41 CPU reference: independent of FNX_MODEL and all CUDA objects.
+DS41_REF_FLAGS = -O3 -std=c++17 -Wall -Wextra -Wno-misleading-indentation -ffp-contract=off -I$(GG)/include -I$(GG)/src
+bin/ds41_ref_test: tools/ds41_ref_test.cpp src/ds41_ref.hpp
+	mkdir -p bin
+	g++-14 $(DS41_REF_FLAGS) -fopenmp -march=haswell -o $@ $< -L$(LLAMA)/build/bin -Wl,-rpath,$(LLAMA)/build/bin -lggml-cpu -lggml-base -pthread
+bin/ds41_ref: tools/ds41_ref.cpp src/ds41_ref.hpp
+	mkdir -p bin
+	g++-14 $(DS41_REF_FLAGS) -fopenmp -march=haswell -o $@ $< -L$(LLAMA)/build/bin -Wl,-rpath,$(LLAMA)/build/bin -lggml-base -pthread
