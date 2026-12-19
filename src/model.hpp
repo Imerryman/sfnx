@@ -388,7 +388,10 @@ struct Model {
     double yarn_factor = 0;   // the GGUF's own YaRN (rope.scaling.type yarn): its factor, 0 for none
     int yarn_orig = 0;        // and its original_context_length, 0 when it names none (choose_rope, src/rope.hpp)
     int vocab = 0;
-#if FNX_NANO
+#if FNX_DS41
+    // Common resident set within each stage; WP9a LoadPlan owns the loader copy.
+    std::vector<std::vector<char>> resident;
+#elif FNX_NANO
     // [NL][NEXP]: the routed experts in VRAM at the start (empty: all, no ExpertCache), one set for every card (Nano's
     // loader, model.cpp). FNX_EXPERT_RAM_GIB=G leaves the coldest G GiB of them out, ranked by FNX_EXPERT_PROFILE
     std::vector<std::vector<char>> resident;

@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <map>
 #include <set>
 #include <stdexcept>
@@ -891,3 +892,404 @@ Plan plan(const Layout& main, const Layout* engram, const Layout* dspark, const 
 }
 
 }  // namespace fnx::ds41
+
+// WP9a: the same contract drives allocation sizes and file slices; no engine dependency.
+namespace fnx {
+namespace {
+int ds41_context = 32768, ds41_lanes = 6;
+}
+void set_split_context(int context, int lanes, bool mtp) {
+    if (context < 1 || context > (1 << 20) || lanes < 1 || lanes > 6 || mtp)
+        throw std::runtime_error("ds41: invalid split context, lanes, or draft requested before WP11");
+    ds41_context = context;
+    ds41_lanes = lanes;
+}
+}  // namespace fnx
+namespace fnx::ds41 {
+namespace {
+Slice slice_of(const Tensor& t, const Want& w, const CardPlan& c, int expert = -1) {
+    Slice s;
+    s.name = t.name;
+    s.layer = w.layer;
+    s.expert = expert;
+    s.rows = (int)t.ne[1];
+    s.cols = (int)t.ne[0];
+    if (w.share == Share::VOCAB) {
+        s.r0 = c.v0;
+        s.rows = c.v1 - c.v0;
+    }
+    if (w.share == Share::GROUP) {
+        if (t.name.find("attn_output_b.") != std::string::npos) {
+            s.c0 = c.g0 * OLR;
+            s.cols = (c.g1 - c.g0) * OLR;
+        } else {
+            const int unit = (int)t.ne[1] / NGRP;
+            s.r0 = c.g0 * unit;
+            s.rows = (c.g1 - c.g0) * unit;
+        }
+    }
+    if (w.share == Share::FFB || w.share == Share::EXPERT) {
+        if (t.name.find("ffn_down_") != std::string::npos) {
+            s.c0 = c.fb0 * 32;
+            s.cols = (c.fb1 - c.fb0) * 32;
+        } else {
+            s.r0 = c.fb0 * 32;
+            s.rows = (c.fb1 - c.fb0) * 32;
+        }
+    }
+    const TypeInfo ti = type_info(t.type);
+    s.bytes = (size_t)s.rows * s.cols / ti.block * ti.bytes;
+    return s;
+}
+}  // namespace
+LoadPlan load_plan(const Plan& p, const Gguf& g, int context, int lanes, const std::vector<ExpertId>& ranked) {
+    if (!context) context = ds41_context;
+    if (!lanes) lanes = ds41_lanes;
+    if (context < 1 || context > p.ctx_train || lanes < 1 || lanes > 6)
+        throw std::runtime_error("ds41 load: context outside trained range or lanes outside 1..6");
+    LoadPlan out;
+    out.model = p;
+    out.context = context;
+    out.lanes = lanes;
+    out.resident.assign(NL, std::vector<char>(NEXP, 0));
+    out.memory.resize(p.cards.size());
+    out.slices.resize(p.cards.size());
+    Contract ct;
+    ct.add("output.weight", Ty::DENSE, {N, VOCAB}, Share::VOCAB, -1);
+    ct.add("output_norm.weight", Ty::F32, {N}, Share::COPY, -1);
+    for (int l = 0; l < NL; ++l) block_tensors(ct, name_of(l, ""), p.blocks[l], l, false);
+    for (size_t k = 0; k < p.cards.size(); ++k) {
+        const auto& c = p.cards[k];
+        const auto& st = p.stages[c.stage];
+        auto& m = out.memory[k];
+        for (const auto& [name, w] : ct.w) {
+            if (w.share == Share::EXPERT || (w.layer < 0 ? !st.head : w.layer < st.lo || w.layer >= st.hi)) continue;
+            const Tensor* t = g.find(name);
+            if (!t) continue;  // only the contract's optional VL bias
+            auto s = slice_of(*t, w, c);
+            m.weights += s.bytes;
+            const auto pad = [](size_t bytes) { return (256 - bytes % 256) % 256; };
+            m.padding += t->type == T_Q8_0 ? pad(s.bytes / 34 * 32) + pad(s.bytes / 34 * 2) : pad(s.bytes);
+            out.slices[k].push_back(s);
+        }
+        // Packed pages are replicated within each stage, including sources received across the stage boundary.
+        std::set<int> sources(st.rows_from.begin(), st.rows_from.end());
+        for (int l = st.lo; l < st.hi; ++l)
+            if (p.blocks[l].kv_own) sources.insert(l);
+        for (int l : sources) {
+            const size_t rows = ((size_t)context + p.blocks[l].ratio - 1) / p.blocks[l].ratio;
+            const size_t pages = (rows + 255) / 256;
+            m.pages += (size_t)lanes * pages * (256 * (288 + 68) + 2 * sizeof(void*));
+        }
+        m.rings = (size_t)lanes * (st.hi - st.lo) * 256 * 544;
+        for (int l = st.lo; l < st.hi; ++l)
+            if (p.blocks[l].kv_own) m.rings += (size_t)lanes * 256 * HD * 4 * (p.blocks[l].ratio > 1 ? 2 : 1);
+        // Concrete buffer reservations for WP9/WP10: twin 4096-row residuals, q/attention, FF and ring workspace.
+        const size_t rows = 4096, heads = (c.g1 - c.g0) * GRP_H, ff = (c.fb1 - c.fb0) * 32;
+        m.staging = 2 * 256ull * 1024 * 1024;
+        m.scratch = 2 * rows * D * 4 + rows * (heads * HD * 2 + QLR + N * 4 + ff * 3) * 4;
+        // Tile attention to 128 queries and index scores to 16384 entries (WP8).
+        m.scratch += 128 * heads * 8 * 514 * 4 + 128 * 16384 * 4;
+        // Twin prompt ring partials and double-buffered pipeline residuals.
+        m.rings += 2 * rows * N * 4 + 2 * 16 * D * 4;
+        if (st.head) m.scratch += rows * (c.v1 - c.v0) * 4;
+        for (size_t bytes : {m.pages, m.rings, m.staging, m.scratch}) m.padding += (256 - bytes % 256) % 256;
+        out.model.cards[k].keep = m.pages + m.rings + m.staging + m.scratch + m.padding;
+        if (m.weights != c.dense()) throw std::runtime_error("ds41: dense allocation disagrees with contract");
+    }
+    std::vector<ExpertId> order = ranked;
+    std::vector<std::vector<char>> seen(NL, std::vector<char>(NEXP, 0));
+    for (const auto& id : order) {
+        if (id.layer < 0 || id.layer >= NL || id.expert < 0 || id.expert >= NEXP || seen[id.layer][id.expert]++)
+            throw std::runtime_error("ds41 rank: invalid or duplicate layer/expert");
+    }
+    for (int e = 0; e < NEXP; ++e)
+        for (int l = 0; l < NL; ++l)
+            if (!seen[l][e]) order.push_back({l, e});
+    std::vector<size_t> extra(p.cards.size(), 0);
+    if (const char* text = std::getenv("FNX_EXPERT_RAM_EXTRA")) {
+        const char* at = text;
+        for (size_t k = 0; k < extra.size(); ++k) {
+            char* end = nullptr;
+            long v = std::strtol(at, &end, 10);
+            if (end == at || v < 0 || v > NL * NEXP || (k + 1 == extra.size() ? *end != 0 : *end != ','))
+                throw std::runtime_error("ds41 FNX_EXPERT_RAM_EXTRA: one nonnegative count per logical card");
+            extra[k] = (size_t)v;
+            at = end + 1;
+        }
+    }
+    for (size_t si = 0; si < p.stages.size(); ++si) {
+        const auto& st = p.stages[si];
+        size_t count = (size_t)st.experts;
+        for (int k = st.card0; k < st.card0 + st.ncard; ++k) {
+            const size_t fixed = out.memory[k].total();
+            const auto& c = p.cards[k];
+            if (fixed >= c.usable) throw std::runtime_error("ds41 load: fixed buffers exceed usable VRAM");
+            const size_t room = (c.usable - fixed) / c.expert;
+            out.model.cards[k].room = (int64_t)room;
+            count = std::min(count, room > extra[k] ? room - extra[k] : 0);
+        }
+        out.model.stages[si].resident = (int64_t)count;
+        for (const auto& id : order)
+            if (id.layer >= st.lo && id.layer < st.hi && count) {
+                out.resident[id.layer][id.expert] = 1;
+                --count;
+            }
+        for (int k = st.card0; k < st.card0 + st.ncard; ++k) {
+            // A resident slot is gate | up | down, each in Nano's native MXFP4 row/column slice layout.
+            const char* matrices[] = {"ffn_gate_exps.weight", "ffn_up_exps.weight", "ffn_down_exps.weight"};
+            for (int l = st.lo; l < st.hi; ++l)
+                for (int e = 0; e < NEXP; ++e)
+                    if (out.resident[l][e]) {
+                        for (const char* matrix : matrices) {
+                            const auto name = name_of(l, matrix);
+                            auto s = slice_of(g.t(name), ct.w.at(name), p.cards[k], e);
+                            out.memory[k].experts += s.bytes;
+                            out.slices[k].push_back(s);
+                        }
+                    }
+        }
+    }
+    return out;
+}
+EngramView::EngramView(const Plan& p, const Gguf& main, const Gguf* donor) {
+    if (p.engram.from == Role::ENGRAM && !donor) throw std::runtime_error("ds41 Engram donor missing");
+    const Gguf& file = p.engram.from == Role::MAIN ? main : *donor;
+    for (int l = 0; l < EG_LAYERS; ++l) {
+        tables[l] = &file.t(p.engram.per_layer ? table_name(l) : TABLE_ALL);
+        const auto& t = *tables[l];
+        if (t.type != p.engram.type || t.ne[0] != EG_DIM) throw std::runtime_error("ds41 Engram type/width mismatch");
+        for (int h = 0; h < EG_COLS; ++h) {
+            const int i = l * EG_COLS + h;
+            offsets[i] = p.eg_off.at(i) - (p.engram.per_layer ? p.eg_off.at(l * EG_COLS) : 0);
+            sizes[i] = p.eg_vocab.at(i);
+            if (offsets[i] < 0 || sizes[i] < 1 || offsets[i] + sizes[i] > t.ne[1])
+                throw std::runtime_error("ds41 Engram offset exceeds mapped table");
+        }
+    }
+}
+const uint8_t* EngramView::row(int layer, int head, int64_t index) const {
+    if (layer < 0 || layer >= EG_LAYERS || head < 0 || head >= EG_COLS) throw std::runtime_error("ds41 Engram layer/head out of range");
+    const int i = layer * EG_COLS + head;
+    if (index < 0 || index >= sizes[i]) throw std::runtime_error("ds41 Engram row out of range");
+    return tables[layer]->data + (offsets[i] + index) * tables[layer]->row_bytes();
+}
+std::vector<ColdRange> cold_ranges(const LoadPlan& p, const Gguf& g, int stage) {
+    const auto& st = p.model.stages.at(stage);
+    std::vector<ColdRange> out;
+    const char* names[] = {"ffn_gate_exps.weight", "ffn_up_exps.weight", "ffn_down_exps.weight"};
+    for (int l = st.lo; l < st.hi; ++l)
+        for (int e = 0; e < NEXP; ++e)
+            if (!p.resident[l][e]) {
+                for (int m = 0; m < 3; ++m) {
+                    const auto& t = g.t(name_of(l, names[m]));
+                    const size_t bytes = t.nbytes / NEXP;
+                    out.push_back({l, e, m, t.shard, t.offset + (size_t)e * bytes, bytes});
+                }
+            }
+    return out;
+}
+}  // namespace fnx::ds41
+
+#ifdef FNX_DS41_LOADER
+#include <cuda_runtime.h>
+#include "ds41_attn.hpp"
+static_assert(sizeof(fnx::ds41_attn::Window) == 544 && sizeof(fnx::ds41_attn::Compressed) == 288 && sizeof(fnx::ds41_attn::IndexKey) == 68);
+#include "quant_host.hpp"
+#include <cstring>
+namespace fnx::ds41 {
+namespace {
+void gpu_check(cudaError_t e, const char* what) {
+    if (e != cudaSuccess) throw std::runtime_error(std::string(what) + ": " + cudaGetErrorString(e));
+}
+std::vector<uint8_t> file_slice(const Gguf& g, const Slice& s) {
+    const auto& t = g.t(s.name);
+    const auto ti = type_info(t.type);
+    if (s.r0 < 0 || s.rows < 1 || s.r0 + s.rows > t.ne[1] || s.c0 < 0 || s.cols < 1 || s.c0 + s.cols > t.ne[0] || s.c0 % ti.block ||
+        s.cols % ti.block || s.expert < -1 || s.expert >= t.ne[2])
+        throw std::runtime_error("ds41 invalid tensor slice: " + s.name);
+    const size_t rb = (size_t)s.cols / ti.block * ti.bytes;
+    const size_t cb = (size_t)s.c0 / ti.block * ti.bytes;
+    const size_t eb = t.ne[1] * t.row_bytes();
+    std::vector<uint8_t> h(s.bytes);
+    for (int r = 0; r < s.rows; ++r)
+        std::memcpy(h.data() + (size_t)r * rb, t.data + (s.expert < 0 ? 0 : (size_t)s.expert * eb) + (s.r0 + r) * t.row_bytes() + cb, rb);
+    return h;
+}
+void* alloc(LoadedCard& c, size_t bytes, const void* h = nullptr) {
+    const size_t rounded = (bytes + 255) / 256 * 256;
+    if (rounded > c.memory.total() - c.used) throw std::runtime_error("ds41 arena plan exhausted");
+    void* p = (uint8_t*)c.arena + c.used;
+    c.used += rounded;
+    if (h) gpu_check(cudaMemcpy(p, h, bytes, cudaMemcpyHostToDevice), "ds41 upload");
+    return p;
+}
+uint64_t checksum(const uint8_t* p, size_t n) {
+    uint64_t h = 14695981039346656037ull;
+    for (size_t i = 0; i < n; ++i) {
+        h ^= p[i];
+        h *= 1099511628211ull;
+    }
+    return h;
+}
+}  // namespace
+CardLoader::CardLoader(const LoadPlan& p, const Gguf& g, int stage, const std::vector<int>& devices) {
+    const auto& st = p.model.stages.at(stage);
+    if ((int)devices.size() != st.ncard) throw std::runtime_error("ds41 load: stage device count mismatch");
+    std::set<int> unique(devices.begin(), devices.end());
+    if (unique.size() != devices.size()) throw std::runtime_error("ds41 load: duplicate device");
+    try {
+        cards.reserve(devices.size());
+        for (int i = 0; i < st.ncard; ++i) {
+            cards.emplace_back();
+            auto& c = cards.back();
+            c.logical = st.card0 + i;
+            c.device = devices[i];
+            c.memory = p.memory[c.logical];
+            c.slot_of.assign(NL * NEXP, -1);
+            gpu_check(cudaSetDevice(c.device), "ds41 device");
+            size_t total = 0;
+            gpu_check(cudaMemGetInfo(&c.free_before, &total), "ds41 free before");
+            if (c.memory.total() > c.free_before) throw std::runtime_error("ds41 load: plan exceeds free device memory");
+            gpu_check(cudaMalloc(&c.arena, c.memory.total()), "ds41 card arena");
+            c.allocations.push_back(c.arena);
+            for (const auto& s : p.slices[c.logical]) {
+                const auto& t = g.t(s.name);
+                auto h = file_slice(g, s);
+                DeviceTensor dt;
+                dt.slice = s;
+                dt.type = t.type;
+                if (t.type == T_Q8_0) {
+                    const size_t blocks = h.size() / 34;
+                    std::vector<uint8_t> q(blocks * 32), d(blocks * 2);
+                    for (size_t b = 0; b < blocks; ++b) {
+                        std::memcpy(d.data() + b * 2, h.data() + b * 34, 2);
+                        std::memcpy(q.data() + b * 32, h.data() + b * 34 + 2, 32);
+                    }
+                    dt.q = alloc(c, q.size(), q.data());
+                    dt.d = alloc(c, d.size(), d.data());
+                } else {
+                    if (t.type == T_BF16) {
+                        for (size_t b = 0; b < h.size(); b += 2) {
+                            uint16_t v;
+                            std::memcpy(&v, h.data() + b, 2);
+                            uint32_t bits = (uint32_t)v << 16;
+                            float x;
+                            std::memcpy(&x, &bits, 4);
+                            if (!std::isfinite(x)) throw std::runtime_error("ds41 BF16 nonfinite: " + s.name);
+                            v = f32_to_f16(x);
+                            if ((v & 0x7c00u) == 0x7c00u) throw std::runtime_error("ds41 BF16 outside F16 range: " + s.name);
+                            std::memcpy(h.data() + b, &v, 2);
+                        }
+                        dt.type = T_F16;
+                    }
+                    dt.p = alloc(c, h.size(), h.data());
+                }
+                if (s.expert >= 0) {
+                    if (s.name.find("ffn_gate_exps.") != std::string::npos) {
+                        c.slot_of[s.layer * NEXP + s.expert] = (int)c.experts.size();
+                        c.experts.push_back({s.layer, s.expert, dt.p, nullptr});
+                    } else {
+                        auto& slot = c.experts.back();
+                        if (slot.layer != s.layer || slot.expert != s.expert) throw std::runtime_error("ds41 slot order mismatch");
+                        if (s.name.find("ffn_up_exps.") != std::string::npos && (uint8_t*)slot.gu + s.bytes != dt.p)
+                            throw std::runtime_error("ds41 gate/up slot is not contiguous");
+                        if (s.name.find("ffn_down_exps.") != std::string::npos) slot.down = dt.p;
+                    }
+                }
+                c.tensors.push_back(dt);
+            }
+            if (c.memory.pages) c.pages = alloc(c, c.memory.pages);
+            c.rings = alloc(c, c.memory.rings);
+            c.staging = alloc(c, c.memory.staging);
+            c.scratch = alloc(c, c.memory.scratch);
+            if (c.used != c.memory.total()) throw std::runtime_error("ds41 arena allocation total differs from plan");
+            gpu_check(cudaDeviceSynchronize(), "ds41 sync");
+            gpu_check(cudaMemGetInfo(&c.free_after, &total), "ds41 free after");
+        }
+    } catch (...) {
+        release();
+        throw;
+    }
+}
+void CardLoader::release() noexcept {
+    for (auto& c : cards) {
+        if (cudaSetDevice(c.device) != cudaSuccess) {
+            std::fprintf(stderr, "ds41: cannot select device on release\n");
+            continue;
+        }
+        for (void* p : c.allocations)
+            if (cudaFree(p) != cudaSuccess) std::fprintf(stderr, "ds41: cudaFree failed\n");
+        c.allocations.clear();
+    }
+}
+CardLoader::~CardLoader() { release(); }
+void CardLoader::verify(const Gguf& g) const {
+    for (const auto& c : cards) {
+        gpu_check(cudaSetDevice(c.device), "ds41 verify device");
+        size_t samples = 0;
+        for (const auto& dt : c.tensors) {
+            // Check first, middle and final rows against freshly sliced mmap bytes. Q8 codes/scales are reinterleaved.
+            const auto& s = dt.slice;
+            auto expected = file_slice(g, s);
+            const auto ti = type_info(dt.type);
+            const size_t rb = (size_t)s.cols / ti.block * ti.bytes;
+            if (g.t(s.name).type == T_BF16)
+                for (size_t b = 0; b < expected.size(); b += 2) {
+                    uint16_t v;
+                    std::memcpy(&v, expected.data() + b, 2);
+                    uint32_t bits = (uint32_t)v << 16;
+                    float x;
+                    std::memcpy(&x, &bits, 4);
+                    v = f32_to_f16(x);
+                    std::memcpy(expected.data() + b, &v, 2);
+                }
+            for (int r : {0, s.rows / 2, s.rows - 1}) {
+                std::vector<uint8_t> h(rb);
+                if (dt.type == T_Q8_0) {
+                    const size_t blocks = rb / 34, off = (size_t)r * blocks;
+                    std::vector<uint8_t> q(blocks * 32), d(blocks * 2);
+                    gpu_check(cudaMemcpy(q.data(), (uint8_t*)dt.q + off * 32, q.size(), cudaMemcpyDeviceToHost), "ds41 check codes");
+                    gpu_check(cudaMemcpy(d.data(), (uint8_t*)dt.d + off * 2, d.size(), cudaMemcpyDeviceToHost), "ds41 check scales");
+                    for (size_t b = 0; b < blocks; ++b) {
+                        std::memcpy(h.data() + b * 34, d.data() + b * 2, 2);
+                        std::memcpy(h.data() + b * 34 + 2, q.data() + b * 32, 32);
+                    }
+                } else
+                    gpu_check(cudaMemcpy(h.data(), (uint8_t*)dt.p + (size_t)r * rb, rb, cudaMemcpyDeviceToHost), "ds41 check native");
+                if (checksum(h.data(), rb) != checksum(expected.data() + (size_t)r * rb, rb))
+                    throw std::runtime_error("ds41 checksum mismatch: " + s.name + " expert " + std::to_string(s.expert));
+                ++samples;
+            }
+        }
+        std::printf("card %d device %d: %zu tensors, %zu row checks PASS\n", c.logical, c.device, c.tensors.size(), samples);
+    }
+}
+std::unique_ptr<cpu::NumaArena> fill_cold(const LoadPlan& p, const Gguf& g, int stage, const std::vector<int>& nodes) {
+    const auto& st = p.model.stages.at(stage);
+    std::vector<int> slots(NL, 0);
+    for (int l = st.lo; l < st.hi; ++l)
+        for (int e = 0; e < NEXP; ++e)
+            if (!p.resident[l][e]) ++slots[l];
+    cpu::ExpertShape shape;
+    shape.k_in = N;
+    shape.ff = FF;
+    shape.n_out = N;
+    shape.nexp = NEXP;
+    auto arena = std::make_unique<cpu::NumaArena>(shape, nodes, slots);
+    for (int l = st.lo; l < st.hi; ++l) {
+        const auto& gate = g.t(name_of(l, "ffn_gate_exps.weight"));
+        const auto& up = g.t(name_of(l, "ffn_up_exps.weight"));
+        const auto& down = g.t(name_of(l, "ffn_down_exps.weight"));
+        int slot = 0;
+        for (int e = 0; e < NEXP; ++e)
+            if (!p.resident[l][e]) {
+                arena->fill(l, slot, gate.data + e * (gate.nbytes / NEXP), up.data + e * (up.nbytes / NEXP),
+                            down.data + e * (down.nbytes / NEXP));
+                arena->set_slot(l, e, slot++);
+            }
+    }
+    return arena;
+}
+}  // namespace fnx::ds41
+#endif

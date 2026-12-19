@@ -17,8 +17,8 @@
 //   DSpark (its own GGUF): 3 window-only blocks with 128 experts (3 a token) drafting blocks of 5, fed the stream means
 //   entering layers 37-39; it runs with the trunk's embeddings and head.
 //
-// Nothing here runs on a card: it is the contract the loader holds the files to, checked on the CPU (bin/ds41_probe on
-// the real files, bin/ds41_contract_test on the layouts in data/ds41-layout), and the plan of the stages and cards.
+// The CPU contract is checked by ds41_probe and ds41_contract_test. The stage loader below uploads the checked
+// slices; ds41_load_test copies samples back against the mapped files and reports the allocation plan.
 #pragma once
 
 #include <cstddef>
@@ -171,4 +171,85 @@ Plan plan(const Layout& main, const Layout* engram, const Layout* dspark, const 
 // the build's counts: one stage of node0's four cards, or two of four and two
 constexpr bool ncard_ok(int n) { return n == 4 || n == 6; }
 
+}  // namespace fnx::ds41
+
+namespace fnx::ds41 {
+// WP6 supplies a total order of (layer, expert), hottest share per byte first.
+// Empty uses expert-major, then layer order to spread slots across all layers.
+struct ExpertId {
+    int layer, expert;
+};
+struct Slice {
+    std::string name;
+    int layer = -1, expert = -1;
+    int r0 = 0, rows = 0, c0 = 0, cols = 0;
+    size_t bytes = 0;
+};
+struct Memory {
+    size_t weights = 0, experts = 0, pages = 0, rings = 0, staging = 0, scratch = 0, padding = 0;
+    size_t total() const { return weights + experts + pages + rings + staging + scratch + padding; }
+};
+struct LoadPlan {
+    Plan model;
+    int context = 0, lanes = 0;
+    std::vector<Memory> memory;
+    std::vector<std::vector<Slice>> slices;
+    std::vector<std::vector<char>> resident;  // [NL][NEXP], common to every card of a stage
+};
+LoadPlan load_plan(const Plan&, const Gguf&, int context = 0, int lanes = 0, const std::vector<ExpertId>& ranked = {});
+// Borrowed mappings: the Gguf objects must outlive this view. No table pages are faulted at construction.
+struct EngramView {
+    explicit EngramView(const Plan&, const Gguf& main, const Gguf* donor);
+    const uint8_t* row(int layer, int head, int64_t index) const;
+    const Tensor* tables[EG_LAYERS] = {};
+    int64_t offsets[EG_LAYERS * EG_COLS] = {}, sizes[EG_LAYERS * EG_COLS] = {};
+};
+struct ColdRange {
+    int layer, expert, matrix, shard;
+    uint64_t offset;
+    size_t bytes;
+};
+std::vector<ColdRange> cold_ranges(const LoadPlan&, const Gguf&, int stage);
+}  // namespace fnx::ds41
+
+#include "numa_arena.hpp"
+#include <memory>
+namespace fnx::ds41 {
+struct DeviceTensor {
+    Slice slice;
+    uint32_t type = 0;
+    void* p = nullptr;  // native F32/F16/MXFP4 (BF16 converted to F16); null for Q8_0
+    void* q = nullptr;  // Nano's split Q8_0: codes, then separate f16 scales
+    void* d = nullptr;
+};
+struct DeviceExpert {
+    int layer, expert;
+    void* gu;    // gate | up, contiguous MXFP4 rows (same slice width)
+    void* down;  // MXFP4 column slice, row-major [N][local FF/32][17]
+};
+struct LoadedCard {
+    int logical = 0, device = 0;
+    Memory memory;
+    size_t free_before = 0, free_after = 0;
+    void *pages = nullptr, *rings = nullptr, *staging = nullptr, *scratch = nullptr;
+    std::vector<DeviceTensor> tensors;
+    std::vector<DeviceExpert> experts;
+    std::vector<int> slot_of;  // [NL*NEXP], -1 for cold or another stage
+    void* arena = nullptr;
+    size_t used = 0;
+    std::vector<void*> allocations;
+};
+class CardLoader {
+   public:
+    CardLoader(const LoadPlan&, const Gguf&, int stage, const std::vector<int>& devices);
+    ~CardLoader();
+    CardLoader(const CardLoader&) = delete;
+    CardLoader& operator=(const CardLoader&) = delete;
+    void verify(const Gguf&) const;
+    std::vector<LoadedCard> cards;
+
+   private:
+    void release() noexcept;
+};
+std::unique_ptr<cpu::NumaArena> fill_cold(const LoadPlan&, const Gguf&, int stage, const std::vector<int>& nodes);
 }  // namespace fnx::ds41
