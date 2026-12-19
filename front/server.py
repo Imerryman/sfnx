@@ -2986,8 +2986,8 @@ class Service:
             notes += 1
         if not notes:
             return None
-        if self.profile.output == "mistral":   # its notes join the user turn before them: no turn of their own
-            return None
+        if self.profile.output in ("mistral", "deepseek"):   # their notes join the user turn before them: no turn of
+            return None                                       # their own (DeepSeek's template merges user turns)
         im_start = self.tok.encode(IM_START, parse_special=True)[0]
         starts = [i for i, t in enumerate(ids) if t == im_start]
         # each note opens one turn, and the reply's header opens the last
@@ -5099,6 +5099,9 @@ MODEL_CARD_SAMPLING = {
     # both sets are the one it ships
     "nano": {"thinking": {"temperature": 1.0, "min_p": 0.005},
              "instruct": {"temperature": 1.0, "min_p": 0.005}},
+    # DeepSeek-V4.1-Flash (the GGUF's general.sampling: temp 1.0, top_p 1.0; the model's inference/generate.py samples
+    # at temperature 1.0 in both modes)
+    "deepseek": {"thinking": {"temperature": 1.0}, "instruct": {"temperature": 1.0}},
 }
 
 
