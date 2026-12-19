@@ -44,7 +44,11 @@ class EngineLimits(unittest.TestCase):
                                         "and front/engine_limits.py ENGINE_IDS together")
         m_eos, m_turn, q_eos, q_turn = found[0]
         ids = lambda s: {int(x) for x in s.split(",")}
-        self.assertEqual(engine_limits.ENGINE_IDS, {"qwen": (ids(q_eos), int(q_turn)), "mistral": (ids(m_eos), int(m_turn))})
+        # "deepseek" (DeepSeek-V4.1) is left out: the engine built for it (FNX_MODEL=ds41) does not exist yet, so there
+        # is no EOS/TURN in tools/sfnx.cpp to read it from.  Its ids come from data/tokenizer-ds41 and front/test_ds41_pack.py
+        # checks the pack against them; adding the C++ side means adding an entry here beside it.
+        self.assertEqual({k: v for k, v in engine_limits.ENGINE_IDS.items() if k != "deepseek"},
+                         {"qwen": (ids(q_eos), int(q_turn)), "mistral": (ids(m_eos), int(m_turn))})
         self.assertEqual(engine_limits.EOS_IDS, ids(q_eos))
 
     def test_penalty_window_cap(self):

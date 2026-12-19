@@ -18,6 +18,8 @@ PRE_SOURCE = {
     "qwen4": "llama.cpp a274a3948 src/llama-vocab.cpp (\"qwen4\": LLAMA_VOCAB_PRE_TYPE_QWEN35 with ignore_merges)",
     "tekken-num3": "the model's tokenizer.json tekken pattern (quoted at llama.cpp src/llama-vocab.cpp LLAMA_VOCAB_PRE_TYPE_TEKKEN) "
                    "with LLAMA_VOCAB_PRE_TYPE_TEKKEN_NUM3's three-digit groups",
+    "joyai-llm": "the model's tokenizer.json pre_tokenizer: a Sequence of three Split steps (isolated, invert=false) "
+                 "and a ByteLevel with use_regex=false; all three transcribed, none merged into one alternation",
 }
 
 
