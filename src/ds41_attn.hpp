@@ -1,0 +1,78 @@
+// DeepSeek attention, SPEC-DS41 sections 4 and 14. All pointers are device pointers.
+#pragma once
+#include <cuda_runtime.h>
+#include <cstddef>
+#include <cstdint>
+
+namespace fnx::ds41_attn {
+constexpr int HD = 512, ID = 128, TOP = 512, CAND = 2048, PAGE = 256, SPLIT = 8;
+// E2M1 nibbles (adjacent even/odd values), followed by unsigned scale codes.
+struct Compressed {
+    uint8_t code[256], scale[32];
+};
+struct IndexKey {
+    uint8_t code[64], scale[4];
+};
+// Window E4M3 codes plus signed base-2 exponents, one per 32 values.
+struct Window {
+    uint8_t code[512];
+    int16_t scale[16];
+};
+static_assert(sizeof(Compressed) == 288 && sizeof(IndexKey) == 68 && sizeof(Window) == 544);
+// A descriptor per query; descriptors of one lane share storage. Page table indices
+// are compressed-row indices / PAGE, independent of the window position.
+// ring_slots >= 128 + maximum simultaneous lane rows (256 for decode).
+// Raw compressor rings preserve speculative half-groups without mutable state.
+struct Row {
+    int pos;
+    Window* ring;
+    float *raw_a, *raw_g; // [ring_slots][512], source layers only
+    Compressed* const* compressed;
+    IndexKey* const* keys;
+};
+enum class Grid { WindowFP8, CompressedFP4, IndexFP4 };
+// Allocate everything and call init() on EACH device before graph capture.
+void init();
+// F32 row-major weight interfaces: WP9 may instead use WP7's quantized GEMMs,
+// then rms/rope/round below. b is the card's consecutive output groups.
+void linear(const float* x, const float* w, float* y, int in, int out, int rows, cudaStream_t);
+void rms(float* x, const float* norm, int width, int rows, float eps, cudaStream_t);
+void rope(float* x, const Row* rows, int width, int heads, int T, bool yarn, bool inverse, cudaStream_t);
+void round(float* x, int width, int rows, Grid, cudaStream_t);
+void q_lora(const float* x, const float* a, const float* norm, const float* b, float* qr, float* q, const Row*, int in,
+            int rank, int groups, int T, bool yarn, cudaStream_t);
+// x is normalized unrotated K/V, modified to rotated/rounded values and stored.
+void window_store(float* x, const Row*, int ring_slots, int T, bool yarn, cudaStream_t);
+// a/g are projected F32 rows. First scatter all raw projections, then pool complete
+// groups (ratio 1/2), normalize into latent [T][512], incomplete rows zero.
+// Feed the unrotated latent to Wk; compressed_store rotates a private copy.
+void compress(const float* a, const float* g, const float* norm, float* latent, const Row*, int ring_slots, int ratio,
+              int T, cudaStream_t);
+void compressed_store(const float* latent, const Row*, int ratio, int T, cudaStream_t);
+// key [T][128] is normalized Wk @ unrotated latent; completed rows only.
+void key_store(const float* key, const Row*, int ratio, int T, cudaStream_t);
+// qi already rotated and IndexFP4 rounded, weights already divided by 64.
+// Optional entries [T][stride] maps candidate-local columns to GLOBAL row ids;
+// counts[T] bounds entries; null entries means score every visible row up to stride.
+// Scores beyond visibility/count are -inf. Reuse the same entries for top().
+void index_scores(const float* qi, const float* weights, const Row*, int ratio, const int* entries, const int* counts,
+                  float* scores, int stride, int T, cudaStream_t);
+// Top min(k,visible finite-or-positive-infinite scores), ties lower GLOBAL id;
+// output [T][k] in global position order, padded -1. n[T] <= stride.
+void top(const float* scores, const int* ids, const int* n, int stride, int k, int* selected, int T, cudaStream_t);
+// Layer 20: block maxima, newest visible block forced +inf; scratch [T][blocks].
+// blocks >= ceil(max visible/8), nblocks[T] is produced for top(k=2048).
+void candidate_scores(const float* scores, const Row*, float* blockscores, int* nblocks, int stride, int blocks, int T,
+                      cudaStream_t);
+// Expand sorted top-2048 blocks to global entries [T][16384], counts[T].
+void candidate_expand(const int* blocks, const Row*, int* entries, int* counts, int T, cudaStream_t);
+constexpr size_t part_floats(int T, int groups) {
+    return size_t(T) * groups * 8 * SPLIT * (HD + 2);
+}
+// q/out [T][groups*8][512], sinks [groups*8], selected [T][512] padded -1.
+// ratio=0 ignores compressed data. part holds part_floats(T,groups).
+void attention(const float* q, const float* sinks, const Row*, int ring_slots, int ratio, const int* selected,
+               float* part, float* out, int groups, int T, cudaStream_t);
+// Inverse rope + explicit FP8 grid leaves contiguous [T][groups][4096] for Wo_a.
+void output_input(float* out, const Row*, int groups, int T, bool yarn, cudaStream_t);
+} // namespace fnx::ds41_attn
