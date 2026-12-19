@@ -1,0 +1,161 @@
+// The cold experts' home in RAM, for the CPU expert pool (src/cpu_pool.hpp) and the prompt path's streaming: a
+// block-major arena on each NUMA node, and the box's nodes and cores as this process may use them.
+//
+// Each cold expert's FF width is split across the parts (one part a NUMA node): part p holds FF blocks [b0(p), b1(p))
+// of every cold expert, for all three matrices, so every expert's computation reads both memory controllers and each
+// part computes gate / up and a down partial over its own blocks (h never crosses QPI). In a part, a layer's bytes
+// are [matrix][FF block][cold slot][unit]: a unit is one FF block (32 values) of one expert, k_in x 17 bytes for gate
+// and up (32 rows of k_in / 32 MXFP4 blocks, the GGUF's rows as they are) and n_out x 17 for down (every output row's
+// block of those 32 inputs, so a [32, n_out] MXFP4 matrix of its own). The pool reads whole units; a card's FF range
+// of every cold slot of a layer is one span per matrix per part, for the prompt path's copies.
+//
+// Placement: mmap, explicit 2 MB pages when the kernel's pool has room (else MADV_HUGEPAGE where THP allows it), then
+// mbind(MPOL_PREFERRED, node) and a first touch from threads on the node's own CPUs, so the pages land there even
+// where mbind is refused (a container without CAP_SYS_NICE: Docker's seccomp refuses mbind and move_pages). Preferred,
+// not bound: a full node lends pages rather than the kernel ending the process. placement() reports where the pages
+// are (move_pages, else /proc/self/numa_maps).
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+#include <string>
+#include <vector>
+
+namespace fnx::cpu {
+
+// ---------------------------------------------------------------- the box
+struct Core {
+    std::vector<int> cpus;   // the logical CPUs of one physical core this process may run on, the lowest first
+};
+struct Topology {
+    std::vector<int> nodes;                  // NUMA nodes with a CPU this process may run on, ascending
+    std::vector<std::vector<Core>> cores;    // cores[i]: node nodes[i]'s physical cores, by their first CPU
+    std::vector<int> mems;                   // the nodes this process may take memory from (Mems_allowed_list)
+    bool has_node(int node) const;
+    const std::vector<Core>& node_cores(int node) const;   // throws when the process may run on none of its CPUs
+    bool mem_ok(int node) const;                           // memory from it is allowed
+};
+Topology topology();   // sysfs and sched_getaffinity; throws when sysfs says nothing usable
+std::vector<int> parse_cpulist(const std::string& s);   // "0-3,8,10-11" -> 0 1 2 3 8 10 11; throws on anything else
+
+// the calling thread on one logical CPU (false: refused)
+bool pin_self(int cpu);
+
+// ---------------------------------------------------------------- memory on a node
+struct AllocOpts {
+    bool hugetlb = true;      // explicit 2 MB pages when the kernel's pool has room for the whole mapping
+    bool thp = true;          // else MADV_HUGEPAGE (transparent huge pages in "madvise" mode)
+    int touch_threads = 0;    // first-touch threads on the node's CPUs (0: one a core, at most 16)
+};
+struct NodeMem {
+    void* p = nullptr;
+    size_t bytes = 0;        // mapped (a multiple of 2 MB)
+    int node = -1;
+    bool hugetlb = false;    // explicit 2 MB pages
+    bool thp = false;        // MADV_HUGEPAGE accepted
+    bool mbind = false;      // mbind(MPOL_PREFERRED) accepted; else the first touch alone placed the pages
+    std::string mbind_err;   // why not
+};
+// `bytes` of zeroed memory on NUMA node `node`, placed as the header says; throws when it cannot be mapped or the
+// process may not take memory from the node
+NodeMem node_alloc(size_t bytes, int node, const AllocOpts& o = {});
+void node_free(NodeMem& m);
+
+// where a range's pages are: `samples` pages spread over it (move_pages' query), else the mapping's per-node page
+// counts in /proc/self/numa_maps; checked false (with `method` saying why) when neither can be read
+struct Placement {
+    bool checked = false;
+    std::string method;          // "move_pages", "numa_maps" or what failed
+    size_t pages = 0;            // counted
+    size_t on_node = 0;          // on the expected node
+    size_t elsewhere = 0;        // on another node
+    size_t absent = 0;           // not faulted in
+    size_t huge_bytes = 0;       // backed by huge pages (smaps AnonHugePages + hugetlb)
+    std::string detail;          // the per-node counts as read
+    bool ok() const { return checked && pages > 0 && on_node == pages; }
+};
+Placement placement(const void* p, size_t bytes, int node, size_t samples = 65536);
+
+// ---------------------------------------------------------------- expert shapes
+enum class Act : uint8_t {
+    SWIGLU,   // silu(min(g, L)) * clamp(u, -L, L) (DeepSeek: L = the layer's swiglu clamp; L <= 0: no clamp)
+    RELU2,    // relu(c tanh(u / c))^2 on up alone (Nano: c = 16; c <= 0: relu(u)^2)
+};
+struct ExpertShape {
+    int k_in = 0;       // the input width: gate / up's columns (5120 DeepSeek, 768 Nano's latent)
+    int ff = 0;         // the FF width (2304, 4096)
+    int n_out = 0;      // down's rows (5120, 768)
+    int nexp = 0;       // experts a layer (the ids a request may name)
+    bool gated = true;  // gate and up (SwiGLU) or up alone
+    Act act = Act::SWIGLU;
+    // MXFP4 everywhere: 32 values a block, 17 bytes (an E8M0 scale, 16 bytes of codes)
+    int kb() const { return k_in / 32; }
+    int nb() const { return ff / 32; }
+    size_t row_bytes_in() const { return (size_t) kb() * 17; }   // a gate / up row
+    size_t row_bytes_ff() const { return (size_t) nb() * 17; }   // a down row (GGUF layout)
+    void check() const;   // throws naming every problem: widths in whole blocks, n_out in 8-row groups, ...
+};
+
+// ---------------------------------------------------------------- the arena
+class NumaArena {
+public:
+    static constexpr int GATE = 0, UP = 1, DOWN = 2;
+    // part_nodes: each part's NUMA node (a node may repeat, to run the parts' code on a box or container with one
+    // node); slots[l]: layer l's cold slots (0 for a layer with none)
+    NumaArena(const ExpertShape& s, const std::vector<int>& part_nodes, const std::vector<int>& slots,
+              const AllocOpts& o = {});
+    ~NumaArena();
+    NumaArena(const NumaArena&) = delete;
+    NumaArena& operator=(const NumaArena&) = delete;
+
+    const ExpertShape& shape() const { return s_; }
+    int parts() const { return (int) part_.size(); }
+    int node(int p) const { return part_[(size_t) p].mem.node; }
+    int layers() const { return (int) slots_.size(); }
+    int slots(int l) const { return slots_[(size_t) l]; }
+    int b0(int p) const { return part_[(size_t) p].b0; }   // part p's FF blocks [b0, b1)
+    int b1(int p) const { return part_[(size_t) p].b1; }
+    int nbp(int p) const { return b1(p) - b0(p); }
+    bool has(int m) const { return m != GATE || s_.gated; }
+    size_t unit_bytes(int m) const { return m == DOWN ? (size_t) s_.n_out * 17 : (size_t) s_.k_in * 17; }
+    // the unit of matrix m, part p's local FF block b (0 .. nbp(p) - 1), cold slot s of layer l
+    const uint8_t* unit(int p, int l, int m, int b, int s) const;
+    uint8_t* unit(int p, int l, int m, int b, int s);
+    // bytes from a slot's block b to its block b + 1 in part p (slots(l) units)
+    size_t block_stride(int l, int m) const { return (size_t) slots_[(size_t) l] * unit_bytes(m); }
+    // a layer's span of matrix m in part p: blocks [0, nbp(p)) of every slot (the prompt path's copies)
+    const uint8_t* span(int p, int l, int m) const { return unit(p, l, m, 0, 0); }
+    size_t span_bytes(int p, int l, int m) const { return (size_t) nbp(p) * block_stride(l, m); }
+
+    // one expert's matrices, in the GGUF's layout (gate / up: ff rows of k_in / 32 blocks; down: n_out rows of
+    // ff / 32 blocks; gate null when the shape has none), into slot s of layer l, every part (or part p alone: a
+    // loader thread on the part's node writes its own memory)
+    void fill(int l, int s, const void* gate, const void* up, const void* down);
+    void fill_part(int p, int l, int s, const void* gate, const void* up, const void* down);
+
+    // which expert each cold slot holds: -1 none. The pool reads it for each request, so a layer's table may change
+    // only while no request of that layer is in flight (between windows, as the tier flips the cards' tables)
+    int slot_of(int l, int e) const { return slot_of_[(size_t) l][(size_t) e]; }
+    int expert_of(int l, int s) const { return expert_of_[(size_t) l][(size_t) s]; }
+    void set_slot(int l, int e, int s);   // s -1 clears; throws when s holds another expert
+
+    const NodeMem& mem(int p) const { return part_[(size_t) p].mem; }
+    size_t part_bytes(int p) const { return part_[(size_t) p].used; }
+    Placement placement(int p, size_t samples = 65536) const;
+    std::string describe() const;   // each part: node, blocks, bytes, page kind, mbind
+
+private:
+    struct Part {
+        NodeMem mem;
+        int b0 = 0, b1 = 0;
+        size_t used = 0;
+        std::vector<size_t> layer_off;   // [layer]
+    };
+    ExpertShape s_;
+    std::vector<int> slots_;
+    std::vector<Part> part_;
+    std::vector<std::vector<int>> slot_of_, expert_of_;
+    size_t mat_off(int p, int l, int m) const;
+};
+
+}  // namespace fnx::cpu
