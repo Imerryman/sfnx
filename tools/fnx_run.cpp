@@ -21,6 +21,7 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <deque>
 #include <fstream>
 #include <random>
 #include <sstream>
@@ -1042,7 +1043,10 @@ static bool args_ok(int argc, char** argv) {
 // GGUF), N tokens a lane (fewer if a lane stops: FNX_BDECODE_EOS=0 decodes through the stop tokens), prod's sampling with
 // fixed seeds (FNX_BDECODE_SEED + lane), FNX_BDECODE_K draft-layer drafts at most (default 3) and 15 lookup drafts.
 // Each lane's prompt read first (the prompt path), then windows until every lane is done; no warm-up. The context:
-// FNX_MAX_CTX, at least the longest prompt and N
+// FNX_MAX_CTX, at least the longest prompt and N. Pipeline stages (FNX_STAGES; ds41 WP5): FNX_PIPE_GROUPS=G lane groups
+// (default 2 with stages and two lanes or more, else 1; the run's lanes dealt in order), each group's windows launched and settled apart
+// (BatchDecoder::launch / settle) in turn, so one group's window runs on a later stage while the next group's runs on the
+// stage before
 static int lanes_decode(fnx::Model& m, const fnx::Mtp& mtp, int n, const std::vector<std::string>& runs) {
     const int K = (int) fnx::env_int("FNX_BDECODE_K", 3);
     if (n < 1 || K < 1 || K + 1 > fnx::MAXT) { std::fprintf(stderr, "lanes_decode: N >= 1, FNX_BDECODE_K 1..%d\n", fnx::MAXT - 1); return 2; }
@@ -1089,6 +1093,75 @@ static int lanes_decode(fnx::Model& m, const fnx::Mtp& mtp, int n, const std::ve
         const double read_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - tr).count();
         std::vector<int> got((size_t) nl, 0);
         std::vector<bool> ended((size_t) nl, false);
+        // ---- pipeline stages (ds41 WP5): lane groups interleaved. Rates by the wall clock from the first launch: every lane
+        // in (until the first lane stops) and overall
+        const int G = (int) fnx::env_int("FNX_PIPE_GROUPS", fnx::staged() ? std::min(2, nl) : 1);
+        if (G < 1 || G > nl || G > fnx::stage_slots()) {
+            std::fprintf(stderr, "lanes_decode: FNX_PIPE_GROUPS 1..%d (at most the run's %d lanes and FNX_STAGE_SLOTS, %d)\n",
+                         std::min(nl, fnx::stage_slots()), nl, fnx::stage_slots());
+            return 2;
+        }
+        if (G > 1) {
+            std::vector<std::vector<int>> grp((size_t) G);
+            for (int r = 0; r < nl; ++r) grp[(size_t) ((long) r * G / nl)].push_back(r);
+            struct Fly {
+                int g = 0;
+                std::vector<int> idx;   // its lanes' places in the run
+                fnx::BatchDecoder::Pending p;
+            };
+            std::deque<Fly> fly;
+            const auto tp = std::chrono::steady_clock::now();
+            auto since = [&] { return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tp).count(); };
+            auto launch_g = [&](int g) {
+                Fly f;
+                f.g = g;
+                std::vector<fnx::BatchLane*> ls;
+                for (int r : grp[(size_t) g])
+                    if (!ended[(size_t) r] && got[(size_t) r] < n) {
+                        ls.push_back(&bl[(size_t) r]);
+                        f.idx.push_back(r);
+                    }
+                if (ls.empty()) return;
+                fnx::BatchDecoder::fit(ls);
+                f.p = dec.launch(ls);
+                fly.push_back(std::move(f));
+            };
+            for (int g = 0; g < G; ++g) launch_g(g);
+            bool all_in = true;
+            long tok_all = 0, windows = 0, rows = 0;
+            double t_all = 0, wait_ms = 0;
+            while (!fly.empty()) {
+                Fly f = std::move(fly.front());
+                fly.pop_front();
+                std::vector<int> limit;
+                for (int r : f.idx) limit.push_back(n - got[(size_t) r]);
+                long emitted = 0;
+                const auto out = dec.settle(f.p, limit, [&](int i, int) { ++got[(size_t) f.idx[(size_t) i]], ++emitted; });
+                ++windows, rows += dec.last_rows, wait_ms += dec.last_verify_ms;
+                for (size_t i = 0; i < out.size(); ++i)
+                    if (out[i].eos) ended[(size_t) f.idx[i]] = true;
+                if (all_in) {
+                    tok_all += emitted;
+                    bool every = true;
+                    for (int r = 0; r < nl; ++r) every = every && !ended[(size_t) r] && got[(size_t) r] < n;
+                    if (!every) all_in = false, t_all = since();
+                }
+                launch_g(f.g);
+            }
+            const double wall = since();
+            if (all_in) t_all = wall;
+            long tokens = 0, offered = 0, accepted = 0;
+            for (int r = 0; r < nl; ++r) tokens += got[(size_t) r], offered += bl[(size_t) r].offered, accepted += bl[(size_t) r].accepted;
+            std::printf("lanes_decode %s (%d lanes, %d groups interleaved): prompts read in %.1f s; every lane in: %.1f tok/s (%ld tokens in %.0f ms); "
+                        "overall %ld tokens in %.0f ms, %.1f tok/s, %ld windows, %.2f rows a window, %.2f ms a window waiting for results, "
+                        "drafts %ld of %ld\n",
+                        run.c_str(), nl, G, read_s, t_all > 0 ? tok_all * 1000.0 / t_all : 0.0, tok_all, t_all, tokens, wall,
+                        wall > 0 ? tokens * 1000.0 / wall : 0.0, windows, windows ? (double) rows / windows : 0.0, windows ? wait_ms / windows : 0.0,
+                        accepted, offered);
+            std::fflush(stdout);
+            continue;
+        }
+        // ---- end pipeline stages
         int windows = 0, rows = 0, full = 0, full_rows = 0;
         long lane_windows = 0, full_tokens = 0;   // the windows each lane was in, summed; the tokens of windows with every lane
         double ms = 0, verify_ms = 0, full_ms = 0, full_verify = 0, full_draft = 0, full_capture = 0;
@@ -1446,6 +1519,18 @@ extern "C" int fnx_run_cmd(fnx::Model* model, int argc, char** argv) {
             std::printf("lane %d: %zu of %d tokens as alone\n", r, same, n);
             bad += same < (size_t) n;
         }
+        // ds41 WP5: FNX_LANES_OUT=FILE: each lane's tokens alone, a line a lane, to hold two builds' (4 cards; 4+2 stages)
+        // against each other
+        if (const char* lo = std::getenv("FNX_LANES_OUT")) {
+            std::FILE* f = std::fopen(lo, "w");
+            if (!f) { std::perror(lo); return 1; }
+            for (int r = 0; r < L; ++r) {
+                std::fprintf(f, "lane %d:", r);
+                for (int t : alone[(size_t) r]) std::fprintf(f, " %d", t);
+                std::fprintf(f, "\n");
+            }
+            std::fclose(f);
+        }
         return bad ? 1 : 0;
     } else if (mode == "bench_step") {
         // what a window costs by its rows, at a context of C tokens of the prompt (read through the prompt path) on every
@@ -1591,6 +1676,27 @@ extern "C" int fnx_run_cmd(fnx::Model* model, int argc, char** argv) {
         }
         std::printf("generated:");
         for (int t : gen) std::printf(" %d", t);
+        // ds41 WP5: FNX_GEN_LGR=FILE: the prompt and these tokens as an .lgr of no logits (K 0), the teacher-forced
+        // continuation `logits` reads, so two builds' logits compare on the same tokens without a llama.cpp reference
+        if (const char* lg = std::getenv("FNX_GEN_LGR")) {
+            std::FILE* f = std::fopen(lg, "wb");
+            if (!f) { std::perror(lg); return 1; }
+            const uint32_t k0 = 0;
+            const int32_t np = (int32_t) toks.size(), ns = (int32_t) gen.size();
+            const float lse = 0.f;
+            bool ok = std::fwrite("LGR1", 1, 4, f) == 4 && std::fwrite(&k0, 4, 1, f) == 1 && std::fwrite(&np, 4, 1, f) == 1;
+            for (int t : toks) {
+                const int32_t v = t;
+                ok = ok && std::fwrite(&v, 4, 1, f) == 1;
+            }
+            ok = ok && std::fwrite(&ns, 4, 1, f) == 1;
+            for (int t : gen) {
+                const int32_t v = t;
+                ok = ok && std::fwrite(&v, 4, 1, f) == 1 && std::fwrite(&lse, 4, 1, f) == 1;
+            }
+            ok = std::fclose(f) == 0 && ok;
+            if (!ok) { std::fprintf(stderr, "gen: cannot write %s\n", lg); return 1; }
+        }
         std::printf("\n%d single-row windows: %.2f ms each, %.1f tok/s\n", n - 1, ms / (n - 1), (n - 1) * 1000.0 / ms);
         std::printf("  p10/p50/p90 ms: wall %.2f/%.2f/%.2f  embed %.2f/%.2f/%.2f  gpu %.2f/%.2f/%.2f\n", pct(wall, .1),
                     pct(wall, .5), pct(wall, .9), pct(emb, .1), pct(emb, .5), pct(emb, .9), pct(gpu, .1), pct(gpu, .5),

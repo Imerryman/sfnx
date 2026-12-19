@@ -111,28 +111,74 @@ int BatchDecoder::draft_one(BatchLane& L, int T, bool from_main, int src_row, co
     return d;
 }
 
-std::vector<BatchDecoder::Emitted> BatchDecoder::window(const std::vector<BatchLane*>& lanes, const std::vector<int>& limit,
-                                                        const std::function<void(int, int)>& emit) {
-    const auto t0 = std::chrono::steady_clock::now();
+// the window's rows from its lanes as they stand (window, launch); limit: each lane's room (window's; null: launch's,
+// checked when it settles)
+void BatchDecoder::prepare(const std::vector<BatchLane*>& lanes, const std::vector<int>* limit, Pending& p) const {
     const int n = (int) lanes.size();
-    if (n < 1 || (int) limit.size() != n) throw std::runtime_error("batch decoder: one lane or more, a limit each");
-    std::vector<int> ids, counts, rows, r0;
+    if (n < 1 || (limit && (int) limit->size() != n)) throw std::runtime_error("batch decoder: one lane or more, a limit each");
+    p.lanes = lanes;
     for (int i = 0; i < n; ++i) {
         const BatchLane& L = *lanes[(size_t) i];
-        if (L.ctx.empty() || limit[(size_t) i] < 1) throw std::runtime_error("batch decoder: a lane without its next token or room for one");
+        if (L.ctx.empty() || (limit && (*limit)[(size_t) i] < 1)) throw std::runtime_error("batch decoder: a lane without its next token or room for one");
         if (L.qs.size() != L.drafts.size()) throw std::runtime_error("batch decoder: a lane's drafts without their distributions");
-        ids.push_back(L.lane);
-        counts.push_back(L.rows());
-        r0.push_back((int) rows.size());
-        rows.push_back(L.ctx.back());
-        rows.insert(rows.end(), L.drafts.begin(), L.drafts.end());
+        p.ids.push_back(L.lane);
+        p.counts.push_back(L.rows());
+        p.r0.push_back((int) p.rows.size());
+        p.rows.push_back(L.ctx.back());
+        p.rows.insert(p.rows.end(), L.drafts.begin(), L.drafts.end());
     }
-    const int T = (int) rows.size();
+}
+
+std::vector<BatchDecoder::Emitted> BatchDecoder::window(const std::vector<BatchLane*>& lanes, const std::vector<int>& limit,
+                                                        const std::function<void(int, int)>& emit) {
+    Pending p;
+    p.t0 = std::chrono::steady_clock::now();
+    prepare(lanes, &limit, p);
+    const int T = (int) p.rows.size();
     const auto tv = std::chrono::steady_clock::now();
-    const std::vector<int> o = e_.verify_rows(ids, counts, rows);
+    const std::vector<int> o = e_.verify_rows(p.ids, p.counts, p.rows);
     last_verify_ms = ms_since(tv);
     last_rows = T;
     if (e_.last_capture_ms > 0.0) capture_ms_ = 0.8 * capture_ms_ + 0.2 * e_.last_capture_ms;
+    return settle_rows(p, o, limit, emit, [&](const std::vector<int>& keep) { e_.commit_rows(keep); });
+}
+
+// ---- pipeline stages (ds41 WP5): a window launched and settled apart (Engine::launch_rows / finish / commit_rows)
+BatchDecoder::Pending BatchDecoder::launch(const std::vector<BatchLane*>& lanes) {
+    Pending p;
+    p.t0 = std::chrono::steady_clock::now();
+    prepare(lanes, nullptr, p);
+    p.t = e_.launch_rows(p.ids, p.counts, p.rows);
+    return p;
+}
+
+std::vector<BatchDecoder::Emitted> BatchDecoder::settle(Pending& p, const std::vector<int>& limit, const std::function<void(int, int)>& emit) {
+    if (!p.t) throw std::runtime_error("batch decoder: settle a window launch() made");
+    if (limit.size() != p.lanes.size()) throw std::runtime_error("batch decoder: a limit each lane");
+    for (int x : limit)
+        if (x < 1) throw std::runtime_error("batch decoder: a lane without room for a token");
+    const auto tv = std::chrono::steady_clock::now();
+    const std::vector<int> o = e_.finish(p.t);
+    last_verify_ms = ms_since(tv);   // the wait for its results
+    last_rows = (int) p.rows.size();
+    if (e_.last_capture_ms > 0.0) capture_ms_ = 0.8 * capture_ms_ + 0.2 * e_.last_capture_ms;
+    const Engine::Ticket t = p.t;
+    p.t = 0;
+    return settle_rows(p, o, limit, emit, [&](const std::vector<int>& keep) { e_.commit_rows(t, keep); });
+}
+// ---- end pipeline stages
+
+// after the window ran (each row's greedy token o): each lane's tokens accepted and emitted, the rows kept committed
+// (commit), the drafts for the lanes still going (window's text from here on, unchanged)
+std::vector<BatchDecoder::Emitted> BatchDecoder::settle_rows(const Pending& pw, const std::vector<int>& o, const std::vector<int>& limit,
+                                                             const std::function<void(int, int)>& emit,
+                                                             const std::function<void(const std::vector<int>&)>& commit) {
+    const std::vector<BatchLane*>& lanes = pw.lanes;
+    const std::vector<int>& counts = pw.counts;
+    const std::vector<int>& rows = pw.rows;
+    const std::vector<int>& r0 = pw.r0;
+    const auto t0 = pw.t0;
+    const int n = (int) lanes.size(), T = (int) rows.size();
     bool sample = false, pen = false;
     for (const BatchLane* L : lanes) {
         sample = sample || L->s.temperature > 0.f;
@@ -239,7 +285,7 @@ std::vector<BatchDecoder::Emitted> BatchDecoder::window(const std::vector<BatchL
         L.chain = false;
         if (!out[(size_t) i].eos && used < limit[(size_t) i]) going.push_back(i);
     }
-    e_.commit_rows(keep);
+    commit(keep);
     const int was = e_.lane();
     const auto td = std::chrono::steady_clock::now();
     last_calls = 0;
