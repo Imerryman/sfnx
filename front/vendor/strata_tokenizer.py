@@ -77,14 +77,55 @@ TEKKEN_NUM3_PATTERN = (
     r"|\s+"
 )
 
-# The pre-tokenizers this module implements (a pack's tokenizer.json "pre") -> (pattern, ignore_merges).  `qwen4` (the
-# 35B) is `qwen35`'s pattern with llama.cpp's ignore_merges (src/llama-vocab.cpp, a274a3948): a pre-token that is
-# itself a vocabulary entry is that one token, whatever the merges would make of it.  llama.cpp sets ignore_merges for
-# `tekken-num3` too.
+# DeepSeek-V4.1's pre-tokenizer (`joyai-llm`, the name its GGUF gives it; Maya names the same thing `deepseek3`).  The
+# oracle's `pre_tokenizer` is not one regex but a `Sequence` of three `Split ... isolated, invert=false` steps, then a
+# ByteLevel with `use_regex=false` (so no fourth pattern).  All three are transcribed from it verbatim.
+#
+# THEY CANNOT BE MERGED INTO ONE ALTERNATION.  A later step sees each piece of the earlier ones on its own, and that is
+# what decides the pieces:
+#   * a letter run stops at an isolated character: `abc一def` is three pre-tokens to the oracle and two to one regex with
+#     the CJK class as another alternative, whose `[\p{L}\p{M}]+` walks straight into the Han character;
+#   * so does a punctuation run: `。・` is two, because `[\p{P}\p{S}]+` there would cross the isolated `・`;
+#   * `(?!\S)` is tried against the end of the PIECE: "a  一" gives `[a, "  "]` to the oracle (the run ends its piece) and
+#     `[a, " ", " "]` to one regex, where the second space is followed by a `\S`.
+# So each step runs over the pieces the one before it left, keeping what it did not match as a piece of its own.
+JOYAI_DIGITS_PATTERN = r"\p{N}{1,3}"
+JOYAI_CJK_PATTERN = r"[\u4e00-\u9fa5\u3040-\u309f\u30a0-\u30ff]+"
+JOYAI_LETTERS_PATTERN = (
+    r"""[!"#$%&'()*+,\-./:;<=>?@\[\\\]^_`{|}~][A-Za-z]+"""
+    r"|[^\r\n\p{L}\p{P}\p{S}]?[\p{L}\p{M}]+"
+    r"| ?[\p{P}\p{S}]+[\r\n]*"
+    r"|\s*[\r\n]+"
+    r"|\s+(?!\S)"
+    r"|\s+"
+)
+
+
+def split_isolated(text: str, pat) -> list[str]:
+    """`text` cut at every match of `pat`, keeping the matches AND the gaps between them as pieces, empty ones dropped
+    (tokenizers' `Split ... isolated, invert=false`)."""
+    out, pos = [], 0
+    for m in pat.finditer(text):
+        if m.start() > pos:
+            out.append(text[pos:m.start()])
+        out.append(m.group(0))
+        pos = m.end()
+    if pos < len(text):
+        out.append(text[pos:])
+    return out
+
+
+# The pre-tokenizers this module implements (a pack's tokenizer.json "pre") -> (pattern or patterns, ignore_merges).
+# `qwen4` (the 35B) is `qwen35`'s pattern with llama.cpp's ignore_merges (src/llama-vocab.cpp, a274a3948): a pre-token
+# that is itself a vocabulary entry is that one token, whatever the merges would make of it.  llama.cpp sets
+# ignore_merges for `tekken-num3` too.  A tuple of patterns is a Sequence of Split steps (joyai-llm, above): each runs
+# over the pieces the one before left.  The oracle's model section (BPE, no continuing_subword_prefix, no
+# end_of_word_suffix, byte_fallback false) says nothing about whole-piece tokens, so `joyai-llm` merges normally.
 PRE = {
     "qwen35": (QWEN35_PATTERN, False),
     "qwen4": (QWEN35_PATTERN, True),
     "tekken-num3": (TEKKEN_NUM3_PATTERN, True),
+    "joyai-llm": ((JOYAI_DIGITS_PATTERN, JOYAI_CJK_PATTERN, JOYAI_LETTERS_PATTERN), False),
 }
 
 
@@ -94,6 +135,8 @@ class Tokenizer:
             raise ValueError("pre-tokenizer %r is not implemented here (%s)" % (pre, ", ".join(sorted(PRE))))
         self.pre = pre
         self.pattern, self.ignore_merges = PRE[pre]
+        # a Sequence of Split steps (joyai-llm) compiles to one regex per step; a single pattern keeps `self._re`
+        self.seq = None if isinstance(self.pattern, str) else [regex.compile(p) for p in self.pattern]
         self.tokens = tokens
         self.token_types = token_types
         self.ids = {t: i for i, t in enumerate(tokens)}
@@ -111,7 +154,7 @@ class Tokenizer:
             if parts[0] not in self.ids or parts[1] not in self.ids:
                 raise ValueError("merge %d names a token outside the vocabulary: %r" % (i, m))
             self.ranks[(parts[0], parts[1])] = i
-        self._re = regex.compile(self.pattern)
+        self._re = None if self.seq else regex.compile(self.pattern)
 
         # The literals matched directly instead of being run through BPE.  GGUF token types: 3 = CONTROL,
         # 4 = USER_DEFINED.  The two classes behave DIFFERENTLY and llama.cpp's own tokenizer settled which:
@@ -222,12 +265,21 @@ class Tokenizer:
 
     PIECE_CACHE_MAX = 200_000    # pre-tokenizer pieces remembered (an agent resends its whole history every turn)
 
+    def _pieces(self, text: str) -> list[str]:
+        """The pre-tokenizer's pieces of `text`: one pattern's matches, or a Sequence of Split steps run in order."""
+        if self._re is not None:
+            return self._re.findall(text)
+        pieces = [text]
+        for pat in self.seq:
+            pieces = [q for p in pieces for q in split_isolated(p, pat)]
+        return pieces
+
     def _encode_plain(self, text: str) -> list[int]:
         out: list[int] = []
         # A piece's ids depend on the piece alone, so repeated pieces (most of a resent conversation) are looked up
         # instead of merged again.  The ids are the ones _bpe gives: this only skips the work.
         cache = self._piece_ids
-        for piece in self._re.findall(text):
+        for piece in self._pieces(text):
             got = cache.get(piece)
             if got is None:
                 mapped = "".join(BYTE_TO_UNICODE[b] for b in piece.encode("utf-8"))
