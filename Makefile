@@ -301,3 +301,6 @@ DS41_REF_FLAGS = -O3 -std=c++17 -Wall -Wextra -Wno-misleading-indentation -ffp-c
 bin/ds41_ref_test: tools/ds41_ref_test.cpp src/ds41_ref.hpp
 	mkdir -p bin
 	g++-14 $(DS41_REF_FLAGS) -fopenmp -march=haswell -o $@ $< -L$(LLAMA)/build/bin -Wl,-rpath,$(LLAMA)/build/bin -lggml-cpu -lggml-base -pthread
+bin/ds41_ref: tools/ds41_ref.cpp src/ds41_ref.hpp
+	mkdir -p bin
+	g++-14 $(DS41_REF_FLAGS) -fopenmp -march=haswell -o $@ $< -L$(LLAMA)/build/bin -Wl,-rpath,$(LLAMA)/build/bin -lggml-base -pthread
