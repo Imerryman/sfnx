@@ -199,15 +199,23 @@ its contract's programs and tests, and refuses every other program by name.
   reference tools link `llama.cpp-nano/`. Its tokenizer is llama.cpp's, so a prompt is `llama-tokenize -m MODEL
   --ids -p TEXT` through `tools/ids_prompt.py`: `ref/nano1.bin` (21 tokens of plain text, no chat template),
   `ref/nano_edit1.bin` (a code edit in its chat template, 641 tokens) and `ref/nano_long6k.bin` (5,999 tokens). The checks: [docs/verification.md](verification.md#mistral-5-nano).
-- **The pipeline prototype** (this branch, `src/pipe.hpp`; decode windows only, never run on hardware yet): `FNX_LAYERS=lo,hi`
-  loads and runs blocks `[lo, hi)` (the head and the draft block on the last stage), and `FNX_PIPE_SHM` names the
-  `/dev/shm` file through which a stage's card 0 hands each window's three streams (its last block's pending write
-  folded in) to the next stage's cards. A stage has no prompt path, batched `step()` or saved states.
-  `tools/fnx_pipe.cpp` (the lab's replay driver, on branch nano-pipe) replays a run recorded with `FNX_REC=FILE` (`bin/fnx_run MODEL lanes_decode DRAFT N RUN...`
-  records batched decoding) on both stages, lane groups interleaved; `FNX_GRAPH_SLOTS=1..4` keeps that many graphs a
-  window size so alternating groups do not capture again. `FNX_NANO_TWINS=0` drops the prompt path's twin buffers
-  (~1 GiB a card: the whole model on four cards with two of 16 GB). `FNX_PROBE_STAGES=k,..` makes `bin/nano_probe`
-  print each split's weights a card.
+- **Pipeline stages** (`src/pipe.hpp`, `src/engine_stages.cu`; Nano's engine, and ds41's to come; off by default, not
+  yet run on the box's six cards): `FNX_STAGES=0-3:0-30,4-5:30-40` (stage by stage, cards `a-b` : blocks `lo-hi`, hi not
+  included) runs one process's cards as stages, each stage's blocks split over its own cards with its own ring, a
+  window's rows (its three streams, the last block's pending write folded in) handed from one stage to the next
+  through page-locked host memory both map (no peer access crosses the box's sockets), each sending card its share of
+  the rows. The first stage embeds the tokens, the last runs the head and the draft block. Batched windows launch and
+  finish apart (`Engine::launch_rows` / `finish` / `commit_rows(ticket)`; `BatchDecoder::launch` / `settle`), so one
+  lane group's window runs on the later stage while the next group's runs on the stage before: `FNX_STAGE_SLOTS=1..4`
+  windows in flight (default 2 with stages; each slot holds a window's snapshots, logits and head read on every card),
+  `fnx_run lanes_decode` with `FNX_PIPE_GROUPS=G` lane groups (default 2 with stages). Prompt chunks run stage by
+  stage, the first stage on the next chunk while the later ones read this one. A Nano stage takes two cards or more
+  (its attention holds eight query heads a card). `FNX_GRAPH_SLOTS=1..4` keeps that many graphs a window size (default
+  one more than the windows in flight with stages, 1 without) so alternating groups do not capture again. `FNX_NANO_TWINS=0` drops the prompt path's twin
+  buffers (~1 GiB a card: the whole model on four cards with two of 16 GB; with stages there are none).
+  `FNX_PROBE_STAGES=k,..` makes `bin/nano_probe` print each split's weights a card. This replaces the two-process
+  prototype (`FNX_LAYERS`, `FNX_PIPE_SHM`, refused now); its replay driver `tools/fnx_pipe.cpp` stays on branch nano-pipe
+  and still replays runs recorded here with `FNX_REC=FILE`.
 
 ## Engine settings
 
