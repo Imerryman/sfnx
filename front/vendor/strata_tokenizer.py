@@ -368,8 +368,17 @@ class Tokenizer:
             for ch in self.tokens[i]:
                 v = UNICODE_TO_BYTE.get(ch)
                 if v is None:
-                    raise KeyError("token %d contains a character outside the byte alphabet: %r" % (i, ch))
-                raw.append(v)
+                    # An added token spells TEXT rather than byte-mapped bytes: DeepSeek's `｜DSML｜` and `<｜User｜>` use
+                    # U+FF5C and `<｜begin▁of▁sentence｜>` uses U+2581, none of which the byte-level alphabet has a
+                    # character for.  What the model wrote when it emits one is that text, so its bytes are its UTF-8
+                    # bytes (the same thing its ASCII literals like `<think>` already map to).  A token outside the
+                    # alphabet that is not one of the pack's literals (types 3 and 4) is a pack that was not read
+                    # byte-level, and stays an error.
+                    if self.tokens[i] not in self.special_tokens:
+                        raise KeyError("token %d contains a character outside the byte alphabet: %r" % (i, ch))
+                    raw += ch.encode("utf-8")
+                else:
+                    raw.append(v)
             b = cache[i] = bytes(raw)
         return b
 
