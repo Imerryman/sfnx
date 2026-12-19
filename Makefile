@@ -134,8 +134,8 @@ NANO_GOALS := nano $(NANO_BIN) bin/sfnx bin/sfnx-vision bin/fnx_run bin/gguf_tes
 # ds41 (WP3): the CPU expert pool's programs are model-free; a Nano build makes them too (window 0 runs Nano's experts on
 # the pool)
 NANO_GOALS += bin/cpu_pool_test bin/cpu_pool_bench
-# ds41 (WP6): the expert tier's CPU test, model-free as the pool's
-NANO_GOALS += bin/tier_test
+# ds41 (WP6): the expert tier's CPU test, model-free as the pool's, and its kernels' test on a card (no model file)
+NANO_GOALS += bin/tier_test bin/tier_kern_test
 $(if $(and $(filter 0,$(FNX_NANO)),$(filter $(NANO_BIN),$(MAKECMDGOALS))),$(error $(filter $(NANO_BIN),$(MAKECMDGOALS)): make FNX_MODEL=nano))
 $(if $(and $(filter 1,$(FNX_NANO)),$(filter-out $(NANO_GOALS) build/%,$(MAKECMDGOALS))),$(error FNX_MODEL=nano builds $(NANO_GOALS), not $(filter-out $(NANO_GOALS) build/%,$(MAKECMDGOALS))))
 ifeq ($(FNX_NANO),1)
@@ -243,6 +243,10 @@ build/numa_arena.o: src/numa_arena.cpp src/numa_arena.hpp $(STAMPS)
 build/expert_tier.o: $(TIER_DEP) $(STAMPS)
 	@mkdir -p build
 	g++-14 -O2 -std=c++17 -Wall -fPIC -MD -MF build/expert_tier.d -c -o $@ src/expert_tier.cpp
+# the calls' kernels (src/tier_kernels.cuh) on a card against the real pool and service: a test window's, no model file
+bin/tier_kern_test: build/tool_tier_kern_test.o build/cpu_pool.o build/numa_arena.o
+	@mkdir -p bin
+	$(NVCC) $(NVFLAGS) -o $@ $^ -lpthread
 # ---- end ds41 (WP6)
 
 # one object per source in build/ (headers tracked by nvcc's own dependency files), so a change recompiles only the
