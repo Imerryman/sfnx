@@ -1,0 +1,284 @@
+// The CPU expert pool's speed (src/cpu_pool.hpp): a call's time and an expert's at 1, 2, 4, 8 and 16 rows an expert,
+// for DeepSeek's shape (5120 -> 2304 -> 5120, SwiGLU) and Nano's (768 -> 4096 -> 768, relu^2), on an arena of experts
+// large enough that each call's weights come from RAM; then calibrate() (what WP6's placement reads) and the mailbox's
+// round trip (FakeDevice publishing, MbService answering). It loads every socket's memory bandwidth and spins every
+// core it is given: run it only with the box to itself (a test window: remote.sh --kind bench), never beside prod.
+//   bin/cpu_pool_bench [--shape ds41|nano|both] [--rows 1,2,4,8,16] [--experts 1,2,4,6,8] [--slots N] [--nodes 0,1]
+//                      [--threads N] [--reps N] [--spin-us N] [--gu-split N] [--dn-rows N] [--pf N] [--no-calib]
+//                      [--no-mailbox]
+//   --nodes: the arena's parts (default: every node this process may take memory from and run on)
+//   --threads: threads a part (default: one a physical core; part 0's count includes the calling thread)
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <memory>
+#include <stdexcept>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include "../src/cpu_mailbox.hpp"
+#include "../src/cpu_mx_ref.hpp"
+#include "../src/cpu_pool.hpp"
+#include "../src/numa_arena.hpp"
+
+using namespace fnx::cpu;
+
+namespace {
+
+double now_us() { return std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
+uint64_t now_ns() {
+    return (uint64_t) std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
+std::vector<int> int_list(const std::string& s) {
+    std::vector<int> v;
+    size_t a = 0;
+    while (a <= s.size()) {
+        const size_t b = s.find(',', a);
+        const std::string t = s.substr(a, b == std::string::npos ? std::string::npos : b - a);
+        if (t.empty() || t.find_first_not_of("0123456789") != std::string::npos) throw std::runtime_error("not a list of numbers: '" + s + "'");
+        v.push_back(std::atoi(t.c_str()));
+        if (b == std::string::npos) break;
+        a = b + 1;
+    }
+    return v;
+}
+
+struct Args {
+    std::string shape = "both";
+    std::vector<int> rows = {1, 2, 4, 8, 16}, experts = {1, 2, 4, 6, 8}, nodes;
+    int slots = 0, threads = 0, reps = 40, spin_us = 20000, gu_split = 0, dn_rows = 0, pf = 512;
+    bool calib = true, mailbox = true;
+};
+
+Args parse(int argc, char** argv) {
+    Args a;
+    for (int i = 1; i < argc; ++i) {
+        const std::string k = argv[i];
+        auto val = [&]() -> std::string {
+            if (i + 1 >= argc) throw std::runtime_error(k + " needs a value");
+            return argv[++i];
+        };
+        auto num = [&]() {
+            const std::string v = val();
+            if (v.empty() || v.find_first_not_of("0123456789") != std::string::npos) throw std::runtime_error(k + ": '" + v + "' is not a number");
+            return std::atoi(v.c_str());
+        };
+        if (k == "--shape") a.shape = val();
+        else if (k == "--rows") a.rows = int_list(val());
+        else if (k == "--experts") a.experts = int_list(val());
+        else if (k == "--nodes") a.nodes = int_list(val());
+        else if (k == "--slots") a.slots = num();
+        else if (k == "--threads") a.threads = num();
+        else if (k == "--reps") a.reps = num();
+        else if (k == "--spin-us") a.spin_us = num();
+        else if (k == "--gu-split") a.gu_split = num();
+        else if (k == "--dn-rows") a.dn_rows = num();
+        else if (k == "--pf") a.pf = num();
+        else if (k == "--no-calib") a.calib = false;
+        else if (k == "--no-mailbox") a.mailbox = false;
+        else throw std::runtime_error("unknown argument " + k + " (usage at the top of tools/cpu_pool_bench.cpp)");
+    }
+    if (a.shape != "ds41" && a.shape != "nano" && a.shape != "both") throw std::runtime_error("--shape ds41, nano or both");
+    if (a.reps < 3) throw std::runtime_error("--reps: at least 3");
+    for (int r : a.rows)
+        if (r < 1 || r > MB_ENT_ROWS) throw std::runtime_error("--rows: 1 .. 16");
+    for (int e : a.experts)
+        if (e < 1) throw std::runtime_error("--experts: at least 1");
+    return a;
+}
+
+void rand_bytes(std::vector<uint8_t>& v, size_t blocks, uint32_t& st) {
+    v.resize(blocks * 17);
+    for (size_t b = 0; b < blocks; ++b) {
+        uint8_t* p = v.data() + b * 17;
+        for (int j = 0; j < 17; ++j) {
+            st = st * 1664525u + 1013904223u;
+            p[j] = (uint8_t) (st >> 24);
+        }
+        p[0] = (uint8_t) (118 + (p[0] % 6));   // scales like a trained expert's
+    }
+}
+
+void bench_shape(const char* name, const ExpertShape& s, float lim, const Args& a, const std::vector<int>& nodes) {
+    const int emax = *std::max_element(a.experts.begin(), a.experts.end());
+    const double per_expert = (double) ((s.gated ? 2 : 1) * (size_t) s.ff * s.row_bytes_in() + (size_t) s.n_out * s.row_bytes_ff());
+    // slots: the largest call's experts many times over, and well past every socket's L3 (46 MB here)
+    const int slots = a.slots ? a.slots : std::max(4 * emax, (int) std::ceil(1.5e9 / per_expert));
+    std::printf("\n== %s: %.1f MB an expert, %d cold slots (%.2f GB), parts on nodes", name, per_expert / 1e6, slots, slots * per_expert / 1e9);
+    for (int n : nodes) std::printf(" %d", n);
+    std::printf("\n");
+    NumaArena A(s, nodes, {slots});
+    {
+        uint32_t st = 7;
+        std::vector<uint8_t> g, u, d;
+        if (s.gated) rand_bytes(g, (size_t) s.ff * s.kb(), st);
+        rand_bytes(u, (size_t) s.ff * s.kb(), st);
+        rand_bytes(d, (size_t) s.n_out * s.nb(), st);
+        const double t0 = now_us();
+        for (int sl = 0; sl < slots; ++sl) A.fill(0, sl, s.gated ? g.data() : nullptr, u.data(), d.data());
+        for (int sl = 0; sl < slots && sl < s.nexp; ++sl) A.set_slot(0, sl, sl);
+        std::printf("filled in %.2f s\n%s", (now_us() - t0) / 1e6, A.describe().c_str());
+    }
+    for (int p = 0; p < A.parts(); ++p) {
+        const Placement pl = A.placement(p);
+        std::printf("part %d pages: %s, %s, %zu MiB on huge pages\n", p, pl.checked ? pl.detail.c_str() : "not checked", pl.method.c_str(), pl.huge_bytes >> 20);
+    }
+    const Topology topo = topology();
+    PoolOpts po;
+    po.threads = a.threads;
+    po.spin_us = a.spin_us;
+    po.gu_split = a.gu_split;
+    po.dn_rows = a.dn_rows;
+    po.pf = a.pf;
+    po.caller_cpu = topo.node_cores(A.node(0))[0].cpus[0];
+    pin_self(po.caller_cpu);
+    CpuPool pool(A, po);
+    std::printf("%s", pool.describe().c_str());
+    // a fixed input: MB_ROWS q8_1 rows
+    const size_t qr = (size_t) s.kb() * 36;
+    std::vector<uint8_t> xq(MB_ROWS * qr);
+    std::vector<float> x((size_t) s.k_in);
+    uint32_t st = 99;
+    for (int t = 0; t < MB_ROWS; ++t) {
+        for (float& v : x) {
+            st = st * 1664525u + 1013904223u;
+            v = ((float) (st >> 8) / 16777216.0f - 0.5f) * 4.0f;
+        }
+        ref::q81_row(x.data(), s.k_in, xq.data() + (size_t) t * qr);
+    }
+    std::vector<float> out((size_t) A.parts() * MB_ROWS * s.n_out);
+    std::vector<MbEnt> ent((size_t) emax);
+    std::vector<int> slot((size_t) emax);
+    size_t rot = 0;
+    auto call = [&](int rows, int ne) {
+        for (int i = 0; i < ne; ++i) {
+            MbEnt& e = ent[(size_t) i];
+            e.expert = i;
+            e.n = rows;
+            for (int k = 0; k < rows; ++k) {
+                e.row[k] = (uint8_t) k;
+                e.w[k] = 1.0f / (float) ne;
+            }
+            slot[(size_t) i] = (int) (rot++ % (size_t) slots);
+        }
+        Batch b;
+        b.layer = 0;
+        b.nrows = rows;
+        b.xq = xq.data();
+        b.xq_row = qr;
+        b.ent = ent.data();
+        b.slot = slot.data();
+        b.nent = ne;
+        b.lim = lim;
+        for (int p = 0; p < A.parts(); ++p) b.out[p] = out.data() + (size_t) p * MB_ROWS * s.n_out;
+        b.out_stride = (size_t) s.n_out;
+        const double t0 = now_us();
+        pool.run(b);
+        return now_us() - t0;
+    };
+    for (const double t0 = now_us(); now_us() - t0 < 300000.0;) call(1, emax);   // the clocks ramped, the pages warm
+    std::printf("%5s %7s %10s %10s %10s %12s %8s\n", "rows", "experts", "call p50", "call p10", "call p90", "expert p50", "GB/s");
+    for (int r : a.rows)
+        for (int ne : a.experts) {
+            std::vector<double> t;
+            for (int k = 0; k < a.reps; ++k) t.push_back(call(r, ne));
+            std::sort(t.begin(), t.end());
+            const double p50 = t[t.size() / 2], p10 = t[t.size() / 10], p90 = t[t.size() * 9 / 10];
+            std::printf("%5d %7d %8.1fus %8.1fus %8.1fus %10.1fus %8.1f\n", r, ne, p50, p10, p90, p50 / ne, per_expert * ne / (p50 * 1e-6) / 1e9);
+        }
+    if (a.calib) {
+        CalibOpts co;
+        co.rows = a.rows;
+        co.experts = a.experts;
+        co.reps = std::max(5, a.reps / 4);
+        const Calib c = calibrate(pool, 0, lim, co);
+        std::printf("calibration: %s", c.report().c_str());
+    }
+    if (a.mailbox) {
+        // the round trip a card sees: publish (1 expert, 1 row), the service's poll, the pool, the answer
+        MbLayout L;
+        L.k_in = s.k_in;
+        L.n_out = s.n_out;
+        L.parts = A.parts();
+        L.max_ent = 64;
+        L.slots = 8;
+        void* mem = std::aligned_alloc(64, (L.bytes() + 63) / 64 * 64);
+        if (!mem) throw std::runtime_error("aligned_alloc");
+        std::memset(mem, 0, (L.bytes() + 63) / 64 * 64);
+        {
+            SvcOpts so;
+            so.cpu = po.caller_cpu;
+            so.lim = {lim};
+            MbService svc(pool, {{mem, L}}, so);
+            const FakeDevice dev{L, mem};
+            for (int r : {1, 4})
+                for (int ne : {1, 4}) {
+                    std::vector<double> t;
+                    for (int k = 0; k < a.reps + 10; ++k) {
+                        const uint32_t seq = 64 + (uint32_t) (rot % 1000000);
+                        const int held = std::min(slots, s.nexp);   // experts 0 .. held - 1 have slots
+                        const int first = (int) (rot % (size_t) (held - ne + 1));
+                        rot += (size_t) ne;
+                        for (int i = 0; i < ne; ++i) {
+                            MbEnt& e = ent[(size_t) i];
+                            e.expert = first + i;
+                            e.n = r;
+                            for (int q = 0; q < r; ++q) {
+                                e.row[q] = (uint8_t) q;
+                                e.w[q] = 0.25f;
+                            }
+                        }
+                        const double t0 = now_us();
+                        dev.publish(seq, 0, r, xq.data(), ent.data(), ne);
+                        const FakeDevice::Wait w = dev.wait(seq, 2000000000ull, now_ns);
+                        const double us = now_us() - t0;
+                        if (w != FakeDevice::DONE) throw std::runtime_error("mailbox round trip: no answer for seq " + std::to_string(seq));
+                        if (k >= 10) t.push_back(us);
+                    }
+                    std::sort(t.begin(), t.end());
+                    std::printf("mailbox round trip, %d row(s) x %d expert(s): p50 %.1f us, p10 %.1f us, p90 %.1f us\n", r, ne, t[t.size() / 2],
+                                t[t.size() / 10], t[t.size() * 9 / 10]);
+                }
+        }
+        std::free(mem);
+    }
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+    try {
+        const Args a = parse(argc, argv);
+        const Topology topo = topology();
+        std::vector<int> nodes = a.nodes;
+        if (nodes.empty())
+            for (int n : topo.nodes)
+                if (topo.mem_ok(n)) nodes.push_back(n);
+        if (nodes.empty()) throw std::runtime_error("no node to put the arena on");
+        ExpertShape ds;
+        ds.k_in = 5120;
+        ds.ff = 2304;
+        ds.n_out = 5120;
+        ds.nexp = 384;
+        ds.gated = true;
+        ds.act = Act::SWIGLU;
+        ExpertShape nano;
+        nano.k_in = 768;
+        nano.ff = 4096;
+        nano.n_out = 768;
+        nano.nexp = 512;
+        nano.gated = false;
+        nano.act = Act::RELU2;
+        if (a.shape != "nano") bench_shape("DeepSeek 5120-2304-5120 MXFP4", ds, 10.0f, a, nodes);
+        if (a.shape != "ds41") bench_shape("Nano 768-4096-768 MXFP4", nano, 16.0f, a, nodes);
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "cpu_pool_bench: %s\n", e.what());
+        return 1;
+    }
+    return 0;
+}
