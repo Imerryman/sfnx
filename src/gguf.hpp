@@ -3,8 +3,8 @@
 // sequential pieces by a Stager first.
 #pragma once
 
-#ifndef FNX_27B
-#error "FNX_27B is unset: build through the Makefile (make FNX_MODEL=fnx, 35b, 27b or nano)"
+#if !defined(FNX_27B) || !defined(FNX_DS41)
+#error "FNX_27B or FNX_DS41 is unset: build through the Makefile (make FNX_MODEL=fnx, 35b, 27b, nano or ds41)"
 #endif
 
 #include <atomic>
@@ -54,6 +54,10 @@ struct Tensor {
 class Gguf {
 public:
     explicit Gguf(const std::string& first_shard);   // finds the other "-0000N-of-0000M" shards beside it
+    // ds41: exactly these files, in this order (some of a split set's shards, or files of different sets): the first
+    // one's metadata is the set's, and a tensor name in two of the files is refused, naming both. Which shards a set
+    // may lack is the model's contract to judge (src/ds41_model.hpp), from shard_split()
+    explicit Gguf(const std::vector<std::string>& files);
     ~Gguf();
     const Tensor& t(const std::string& name) const;          // throws when missing
     const Tensor* find(const std::string& name) const;
@@ -72,8 +76,10 @@ public:
     const std::map<std::string, double>& float_keys() const { return floats_; }
     const std::map<std::string, std::string>& str_keys() const { return strs_; }
     const std::map<std::string, std::vector<int64_t>>& int_array_keys() const { return int_arrays_; }
+    // the first shard's float arrays (f32 or f64 elements), kept as doubles: ds41's per-layer SwiGLU clamps
+    const std::map<std::string, std::vector<double>>& float_array_keys() const { return float_arrays_; }
     const std::set<std::string>& all_keys() const { return keys_; }
-#if FNX_27B || FNX_NANO
+#if FNX_27B || FNX_NANO || FNX_DS41
     const std::vector<std::string>& tokens() const;   // tokenizer.ggml.tokens (throws when missing)
 #endif
     const std::map<std::string, Tensor>& tensors() const { return tensors_; }
@@ -81,21 +87,34 @@ public:
     const std::string& shard_path(int s) const { return maps_[(size_t) s].path; }
     size_t shard_size(int s) const { return maps_[(size_t) s].size; }
     const uint8_t* shard_base(int s) const { return (const uint8_t*) maps_[(size_t) s].base; }
+    // a file's place in its split set, from its own split.* keys; a file without them is a set of one
+    struct Split {
+        int64_t no = 0, count = 1, tensors = 0;   // split.no (0-based), split.count, split.tensors.count
+        int held = 0;                            // the tensors this file holds
+    };
+    const Split& shard_split(int s) const { return maps_[(size_t) s].split; }
 
 private:
-    struct Map { void* base = nullptr; size_t size = 0; int fd = -1; std::string path; };
+    struct Map { void* base = nullptr; size_t size = 0; int fd = -1; std::string path; Split split; };
     std::vector<Map> maps_;
     std::map<std::string, Tensor> tensors_;
     std::map<std::string, int64_t> ints_;
     std::map<std::string, double> floats_;
     std::map<std::string, std::vector<int64_t>> int_arrays_;
+    std::map<std::string, std::vector<double>> float_arrays_;
     std::map<std::string, std::string> strs_;
-#if FNX_27B || FNX_NANO
+#if FNX_27B || FNX_NANO || FNX_DS41
     std::map<std::string, std::vector<std::string>> str_arrays_;
 #endif
     std::set<std::string> keys_;
-    void load_shard(const std::string& path, bool meta);
+    // unique: a tensor name already read from another file is refused (the explicit file set); the shard constructor
+    // keeps its old reading, the later file's tensor
+    void load_shard(const std::string& path, bool meta, bool unique = false);
 };
+
+// the shards of first_shard's split set that are on the disk, in order ("-0000N-of-0000M" names; a file not named so
+// is a set of one): for a set some of whose shards come from elsewhere (src/ds41_model.hpp's file roles)
+std::vector<std::string> split_shards_present(const std::string& first_shard);
 
 // Reads groups of tensors (a layer's, say) into host buffers ahead of the threads that slice them, in the order they
 // use them: each group's file ranges in 16 MiB pieces by several threads at once, the pieces wholly in the page cache

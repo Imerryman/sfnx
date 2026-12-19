@@ -97,7 +97,8 @@ $(if $(and $(filter 27b,$(FNX_MODEL)),$(filter-out 2 3 4,$(FNX_NCARD))),$(error 
 FNX_27B := $(if $(filter 27b,$(FNX_MODEL)),1,0)
 FNX_35B := $(if $(filter 35b,$(FNX_MODEL)),1,0)
 FNX_NANO := $(if $(filter nano,$(FNX_MODEL)),1,0)
-MODEL_DEFS := -DFNX_27B=$(FNX_27B) -DFNX_35B=$(FNX_35B) -DFNX_NANO=$(FNX_NANO)
+FNX_DS41 := $(if $(filter ds41,$(FNX_MODEL)),1,0)
+MODEL_DEFS := -DFNX_27B=$(FNX_27B) -DFNX_35B=$(FNX_35B) -DFNX_NANO=$(FNX_NANO) -DFNX_DS41=$(FNX_DS41)
 NVFLAGS += $(MODEL_DEFS)
 # the 27B's own programs (make FNX_MODEL=27b), and the lab, which holds Flash-Next or the 35B (the 27B loads plain); refused
 # before the stamps below, which a refused make must leave as they were
@@ -140,7 +141,7 @@ bin/ple_test: tools/ple_test.cpp tools/ref_tokens.hpp src/ple_io.cpp src/ple_io.
 bin/stage_test: tools/stage_test.cpp src/gguf.cpp src/gguf.hpp build/model
 	mkdir -p bin && g++-14 -O2 -std=c++17 $(MODEL_DEFS) -o $@ tools/stage_test.cpp src/gguf.cpp -lpthread
 # Nano's loader contract on the CPU: a real file (nano_probe) and the downloaded files' layouts, whole and broken (nano_contract_test)
-NANO_SRC := src/nano_model.cpp src/nano_model.hpp src/gguf.cpp src/gguf.hpp build/model
+NANO_SRC := src/nano_model.cpp src/nano_model.hpp src/gguf_layout.hpp src/gguf.cpp src/gguf.hpp build/model
 bin/nano_probe: tools/nano_probe.cpp $(NANO_SRC) build/ncard
 	mkdir -p bin && g++-14 -O2 -std=c++17 -Wall $(MODEL_DEFS) -DFNX_NCARD=$(FNX_NCARD) -o $@ tools/nano_probe.cpp src/nano_model.cpp src/gguf.cpp
 bin/nano_contract_test: tools/nano_contract_test.cpp src/nano_layout.hpp $(NANO_SRC) $(wildcard data/nano-layout/*.txt)

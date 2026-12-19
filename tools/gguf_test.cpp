@@ -1,6 +1,8 @@
 // Host-only test of the GGUF reader's header checks: writes tiny GGUF files, one valid and several malformed, and
 // expects the valid one to load and each malformed one to be refused with a message naming the tensor; and the rotary
-// scaling a model's keys come to (model_rope), each llama.cpp reading of them followed or refused.
+// scaling a model's keys come to (model_rope), each llama.cpp reading of them followed or refused; and ds41's file
+// sets: float arrays kept, files given one by one with each one's split keys, a tensor in two files refused, the
+// shards of a set on the disk found.
 // make bin/gguf_test && bin/gguf_test [DIR [MODEL.gguf ...]]   (DIR for the files, default /tmp; each MODEL, a real
 // model's first shard, must load too, with a rotary sFNX follows: only its headers are read)
 #include "../src/gguf.hpp"
@@ -34,10 +36,19 @@ struct Kv {
     }
     void u32(const std::string& k, uint32_t v) { key(k, 4); put(&v, 4); }
     void f32(const std::string& k, float v) { key(k, 6); put(&v, 4); }
+    void u16(const std::string& k, uint16_t v) { key(k, 2); put(&v, 2); }
+    // an array of n elements of element type et, each es bytes from p
+    void arr(const std::string& k, uint32_t et, const void* p, uint64_t n, size_t es) {
+        key(k, 9);
+        put(&et, 4);
+        put(&n, 8);
+        put(p, n * es);
+    }
 };
 
-// one F32 tensor "w" with the given n_dims and sizes, its data at offset 0 of the data section, data_bytes of data
-std::vector<uint8_t> make(uint32_t n_dims, const std::vector<uint64_t>& ne, uint64_t data_bytes, uint64_t offset = 0, const Kv& kv = {}) {
+// one F32 tensor ("w" unless named) with the given n_dims and sizes, its data at offset 0 of the data section, data_bytes of data
+std::vector<uint8_t> make(uint32_t n_dims, const std::vector<uint64_t>& ne, uint64_t data_bytes, uint64_t offset = 0, const Kv& kv = {},
+                          const std::string& name = "w") {
     std::vector<uint8_t> b;
     auto put = [&](const void* p, size_t n) { b.insert(b.end(), (const uint8_t*) p, (const uint8_t*) p + n); };
     auto u32 = [&](uint32_t v) { put(&v, 4); };
@@ -47,7 +58,6 @@ std::vector<uint8_t> make(uint32_t n_dims, const std::vector<uint64_t>& ne, uint
     u64(1);             // tensors
     u64(kv.n);          // metadata keys
     put(kv.b.data(), kv.b.size());
-    const std::string name = "w";
     u64(name.size());
     put(name.data(), name.size());
     u32(n_dims);
@@ -171,6 +181,73 @@ int main(int argc, char** argv) {
             failures += !ok;
             std::remove(path.c_str());
         }
+    }
+
+    {   // ds41: float arrays kept (f32 and f64 elements), integer arrays as before
+        Kv kv;
+        const float clamp[3] = {10.0f, 10.0f, 7.5f};
+        const double wide[2] = {1e-20, 3.0};
+        const int32_t ids[4] = {0, 5, 2, 99091};
+        kv.arr("a.swiglu_clamp_exp", 6, clamp, 3, 4);
+        kv.arr("a.wide", 12, wide, 2, 8);
+        kv.arr("a.token_map", 5, ids, 4, 4);
+        const std::string path = write(dir, "float_arrays", make(2, {8, 3}, 8 * 3 * 4, 0, kv));
+        try {
+            fnx::Gguf g(path);
+            const auto& fa = g.float_array_keys();
+            const bool ok = fa.count("a.swiglu_clamp_exp") && fa.at("a.swiglu_clamp_exp") == std::vector<double>{10.0, 10.0, 7.5} && fa.count("a.wide") &&
+                            fa.at("a.wide") == std::vector<double>{1e-20, 3.0} && g.ia("a.token_map") == std::vector<int64_t>{0, 5, 2, 99091} &&
+                            !g.int_array_keys().count("a.swiglu_clamp_exp") && g.has_key("a.wide");
+            std::printf("%s float_arrays: f32 and f64 arrays kept as doubles, integer arrays apart\n", ok ? "ok  " : "FAIL");
+            failures += !ok;
+        } catch (const std::runtime_error& e) {
+            std::printf("FAIL float_arrays: %s\n", e.what());
+            ++failures;
+        }
+        std::remove(path.c_str());
+    }
+
+    {   // ds41: an explicit file set (shards 1 and 3 of a set of 3, as our Q4 set lacks one), each file's split keys, the
+        // first file's metadata; a tensor in two of the files refused, naming both; the set's shards on the disk found
+        auto shard = [&](const std::string& tag, uint16_t no, const std::string& tensor, bool meta) {
+            Kv kv;
+            if (meta) kv.str("general.architecture", "x");
+            kv.u16("split.no", no);
+            kv.u16("split.count", 3);
+            kv.u32("split.tensors.count", 3);
+            return write(dir, tag, make(1, {8}, 32, 0, kv, tensor));
+        };
+        const std::string a = shard("set-00001-of-00003", 0, "t0", true), c = shard("set-00003-of-00003", 2, "t2", false);
+        const std::string dup = shard("dup-00002-of-00003", 1, "t0", false);
+        const std::string loose = write(dir, "loose", make(1, {8}, 32, 0, {}, "t9"));
+        try {
+            fnx::Gguf g(std::vector<std::string>{a, c, loose});
+            const auto& s0 = g.shard_split(0);
+            const auto& s1 = g.shard_split(1);
+            const auto& s2 = g.shard_split(2);
+            const bool ok = g.shards() == 3 && g.s("general.architecture") == "x" && g.find("t0") && g.find("t2") && g.find("t9") &&
+                            g.t("t2").shard == 1 && s0.no == 0 && s0.count == 3 && s0.tensors == 3 && s0.held == 1 && s1.no == 2 &&
+                            s1.held == 1 && s2.no == 0 && s2.count == 1 && s2.tensors == 1 && s2.held == 1 && !g.has_key("split.foo");
+            std::printf("%s file_set: shards 1 and 3 of 3 and a loose file, each one's split keys read back\n", ok ? "ok  " : "FAIL");
+            failures += !ok;
+        } catch (const std::runtime_error& e) {
+            std::printf("FAIL file_set: %s\n", e.what());
+            ++failures;
+        }
+        try {
+            fnx::Gguf g(std::vector<std::string>{a, dup});
+            std::printf("FAIL file_set_dup: loaded\n");
+            ++failures;
+        } catch (const std::runtime_error& e) {
+            const bool ok = std::strstr(e.what(), "tensor t0 is in both") && std::strstr(e.what(), a.c_str()) && std::strstr(e.what(), dup.c_str());
+            std::printf("%s file_set_dup: %s\n", ok ? "ok  " : "FAIL", e.what());
+            failures += !ok;
+        }
+        const std::vector<std::string> present = fnx::split_shards_present(a);
+        const bool found = present == std::vector<std::string>{a, c} && fnx::split_shards_present(loose) == std::vector<std::string>{loose};
+        std::printf("%s split_shards_present: %zu of 3 shards on the disk\n", found ? "ok  " : "FAIL", present.size());
+        failures += !found;
+        for (const std::string& f : {a, c, dup, loose}) std::remove(f.c_str());
     }
 
     expect_refused(dir, "dims0", make(0, {}, 64), "0 dimensions");
