@@ -8,6 +8,9 @@
 //                      [--no-mailbox]
 //   --nodes: the arena's parts (default: every node this process may take memory from and run on)
 //   --threads: threads a part (default: one a physical core; part 0's count includes the calling thread)
+#include <pthread.h>
+#include <sched.h>
+
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -210,6 +213,21 @@ void bench_shape(const char* name, const ExpertShape& s, float lim, const Args& 
         void* mem = std::aligned_alloc(64, (L.bytes() + 63) / 64 * 64);
         if (!mem) throw std::runtime_error("aligned_alloc");
         std::memset(mem, 0, (L.bytes() + 63) / 64 * 64);
+        // the fake device spins on its answers as the service spins on requests: this thread moves off the service's
+        // CPU (where the two would take turns at the scheduler's pace) to that core's SMT sibling, which no worker
+        // takes unless --threads asks for more threads than the part has cores; with no sibling, any other CPU
+        const Core& c0 = topo.node_cores(A.node(0))[0];
+        if (c0.cpus.size() > 1) {
+            pin_self(c0.cpus[1]);
+        } else {
+            cpu_set_t cs;
+            CPU_ZERO(&cs);
+            for (const auto& nc : topo.cores)
+                for (const Core& c : nc)
+                    for (int cpu : c.cpus)
+                        if (cpu != po.caller_cpu) CPU_SET(cpu, &cs);
+            pthread_setaffinity_np(pthread_self(), sizeof cs, &cs);
+        }
         {
             SvcOpts so;
             so.cpu = po.caller_cpu;
