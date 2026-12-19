@@ -23,6 +23,7 @@
 #include <vector>
 
 #include "gguf.hpp"
+#include "gguf_layout.hpp"
 
 namespace fnx::nano {
 
@@ -42,20 +43,10 @@ struct Block {
 };
 
 // What the contract reads of a file: its metadata and its tensors' types and shapes (never their data). From a GGUF
-// (layout_of), or from tools/gguf_layout.py's text (src/nano_layout.hpp)
-struct TensorDesc {
-    uint32_t type = 0;
-    int64_t ne[4] = {1, 1, 1, 1};
-};
-struct Layout {
-    std::set<std::string> keys;   // every metadata key, those whose values are not kept here too
-    std::map<std::string, int64_t> ints;
-    std::map<std::string, double> floats;
-    std::map<std::string, std::string> strs;
-    std::map<std::string, std::vector<int64_t>> arrays;
-    std::map<std::string, TensorDesc> tensors;
-};
-Layout layout_of(const Gguf& g);
+// (layout_of), or from tools/gguf_layout.py's text (src/nano_layout.hpp); shared with ds41's (src/gguf_layout.hpp)
+using fnx::TensorDesc;
+using fnx::Layout;
+using fnx::layout_of;
 
 // One card's share, by card_split.hpp's rule (runs of whole units, the first cards one more when they do not divide):
 // GDP heads [gh0, gh1); query heads [q0, q1) (their output projection; every card attends over its own positions);

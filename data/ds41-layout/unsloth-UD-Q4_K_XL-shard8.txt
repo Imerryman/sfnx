@@ -1,0 +1,2 @@
+f 7 9 1043 1
+t per_layer_token_embd.weight Q8_0 256 768022850

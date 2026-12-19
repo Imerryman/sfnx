@@ -1,0 +1,174 @@
+// DeepSeek-V4.1-Flash-1214 (GGUF architecture "deepseek41", its draft "dflash"; make FNX_MODEL=ds41): its shapes, the
+// attention layout of its blocks as the GGUF gives it, the tensors the engine is written for and the files they come
+// from, and what each card holds. The model as the official code computes it (deepseek-ai/DeepSeek-V4.1-Flash-1214,
+// inference/model.py and engram.py):
+//
+//   40 blocks on a residual of 4 streams of N (hyper-connections: each sublayer reads a mix of the streams from 24
+//   numbers of the RMS-normed 20480-vector, their 4x4 part made doubly stochastic by 20 Sinkhorn rounds).
+//   Attention: 64 query heads over one 512-wide row a token that is both K and V (its last 64 dims rotary), a q LoRA of
+//   1280, a learned sink a head, the output through 8 groups of a rank-1024 LoRA (8 heads a group). Every block
+//   attends to a raw window of 128; blocks 2-39 also to at most 512 compressed rows an indexer (32 heads x 128) picks:
+//   2:1 pooled rows made at the K/V sources 2, 8 and 14 (read by 2-19), a row a token made at 20 (read by 20-39). The
+//   index sources 2, 8, 14, 20, 24, 28, 32 and 36 pick for themselves and the blocks after them; 20 also keeps 2048
+//   candidate blocks of 8 rows, within which 24-36 pick.
+//   MoE: 384 MXFP4 experts, 6 a token by sqrt(softplus) scores plus a bias, their weights normalized and x1.5, SwiGLU
+//   clamped at 10; one shared expert. Engram (the GGUF's ple.* keys) before blocks 1 and 14: 24 rows of 256 a token
+//   from hashed 2- to 4-grams of compressed token ids, projected to 4 keys and a value, gated a stream.
+//   DSpark (its own GGUF): 3 window-only blocks with 128 experts (3 a token) drafting blocks of 5, fed the stream means
+//   entering layers 37-39; it runs with the trunk's embeddings and head.
+//
+// Nothing here runs on a card: it is the contract the loader holds the files to, checked on the CPU (bin/ds41_probe on
+// the real files, bin/ds41_contract_test on the layouts in data/ds41-layout), and the plan of the stages and cards.
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+#include <string>
+#include <vector>
+
+#include "gguf.hpp"
+#include "gguf_layout.hpp"
+
+namespace fnx::ds41 {
+
+constexpr int N = 5120, HC = 4, D = N * HC, VOCAB = 129280, NL = 40;
+constexpr int NQH = 64, HD = 512, NROPE = 64, QLR = 1280;     // query heads over one K=V row of 512 (its last 64 rotary); q LoRA rank
+constexpr int NGRP = 8, GRP_H = NQH / NGRP, OLR = 1024;       // the output LoRA's groups (8 heads each) and rank
+constexpr int WIN = 128;                                      // the raw window
+constexpr int NEXP = 384, TOPK = 6, FF = 2304, FFB = FF / 32;  // experts, picks a token, the experts' (and shared expert's) FF, its 32-value blocks
+constexpr int IDX_H = 32, IDX_D = 128, IDX_TOP = 512;         // the indexer: heads, key width, rows picked
+constexpr int CAND_TOP = 2048, CAND_BLOCK = 8;                // the candidate source's blocks kept, rows a block
+constexpr int HC_MIX = (2 + HC) * HC, SINKHORN = 20;          // a sublayer's mixing numbers (pre 4, post 4, comb 16); Sinkhorn rounds
+constexpr int EG_LAYERS = 2, EG_NGRAM = 4, EG_HEADS = 8;      // Engram: its layers, n-grams up to 4 (orders 2-4), heads an order
+constexpr int EG_COLS = (EG_NGRAM - 1) * EG_HEADS, EG_DIM = 256;   // 24 rows of 256 a token a layer
+constexpr int EG_IDS = 99092;                                 // compressed token ids (engram.token_map's range)
+constexpr int64_t EG_PRIME_FROM = 16000000;                   // engram.vocab_size: the head sizes are the primes from here
+constexpr int DS_BLOCKS = 3, DS_BLOCK = 5, DS_NEXP = 128, DS_TOPK = 3, DS_MARKOV = 256, DS_NOISE = 128799;
+constexpr int NRATIO = NL + DS_BLOCKS;                        // compress_ratios: the trunk's and DSpark's blocks
+constexpr int64_t EXPERT_BYTES = 3LL * N * FF / 32 * 17;      // one routed expert (gate, up, down) in MXFP4: 18.8 MB
+static_assert(FF % 32 == 0 && NQH % NGRP == 0 && NQH * HD / NGRP == 4096, "the shapes the splits are written for");
+
+// A block's attention, from the GGUF's compress_ratios and source layers: it reads the compressed rows (and index
+// keys) of the latest K/V source at or below it and attends over the picks of the latest index source (the official
+// SharedAttentionRuntime)
+struct Block {
+    int ratio = 0;           // 0: the raw window only (rope theta 10000); 2: plus 2:1 pooled rows; 1: plus a row a token (2 and 1: theta 160000 with YaRN)
+    int kv_src = -1;         // the block whose compressed rows it reads
+    int idx_src = -1;        // the block whose picks it attends over
+    bool kv_own = false;     // kv_src is itself: it runs the compressor (gated when ratio 2) and makes the index keys
+    bool idx_own = false;    // idx_src is itself: it scores its own picks
+    bool cand_src = false;   // keeps the candidate blocks (layer 20)
+    bool cand_use = false;   // picks only within the candidate source's blocks (24, 28, 32, 36)
+    int engram = -1;         // the Engram table read before it: 0 layer 1's, 1 layer 14's; -1 none
+};
+
+// The files and what each brings. main: the GGUF, a split set of which some shards may be absent when their tensors
+// come from another file (our Q4 set lacks shard 8, its Engram table). engram: the Engram table's file, a donor (a
+// split set whose other shards hold another quant's weights, never read). dspark: the draft's GGUF (architecture
+// dflash), its tensors its own (block names restart at 0)
+enum class Role : uint8_t { MAIN, ENGRAM, DSPARK };
+struct RoleInfo {
+    Role role = Role::MAIN;
+    std::vector<FileDesc> files;
+    std::vector<int> absent;   // shard numbers (1-based, as file names count them) of the set not given
+    int64_t missing = 0;       // the set's tensors not in the files given
+    size_t tensors = 0, bytes = 0;
+};
+
+// The Engram table: Maya's two per-layer tables (blk.1 / blk.14.engram_embd, each layer's rows from 0; the Engram
+// file) or Unsloth's one table of both layers' rows back to back (per_layer_token_embd, the GGUF's global head
+// offsets; the main set's shard 8, or that shard as the Engram file). Rows are read from the disk and dequantized on
+// the host (Q6_K: 210 bytes a row, Q8_0: 272)
+struct EngramTable {
+    Role from = Role::ENGRAM;
+    bool per_layer = true;
+    uint32_t type = 0;                  // both per-layer tables' (the contract refuses two formats)
+    int64_t rows[EG_LAYERS] = {0, 0};   // each layer's rows (per_layer), or both in rows[0]
+    size_t bytes = 0;
+};
+
+// The box (PLAN §3): six V100s, PCI bus order; cards 0-1 32 GB and 2-3 16 GB on node0, 4-5 16 GB on node1. Peer access
+// only within a socket, so six cards are two stages
+struct Card {
+    int dev = 0, node = 0;
+    size_t vram = 0;
+};
+std::vector<Card> box_cards();
+
+// A stage of the pipeline: its cards (the box's, in order) and its first layer; it runs to the next stage's first
+// layer, the last to NL and the head
+struct StageSpec {
+    int cards = 0, lo = 0;
+};
+// FNX_NCARD=4: one stage, node0's four cards; 6: node0's four run layers [0, l0), node1's two [l0, NL) and the head
+std::vector<StageSpec> stages_for(int ncard, int l0);
+constexpr int L0_DEFAULT = 27;   // the map's first split (the probe prints 25-30; the first window measures)
+
+// What a card would keep beside the weights until the engine measures its own (the map's §6.6 estimates, GB): decode
+// buffers 0.6, the prompt path 1.8 on a 32 GB card and 1.5 on a 16 GB one (1.9 on a later stage's: the head's buffers),
+// the K/V pool 1.0 (0.6 on a later stage, which keeps only layer 20's compressed rows), the arena's reserve 0.5; of a
+// card's memory 31.2 GiB (32 GB) / 15.2 GiB (16 GB) are usable past the CUDA context, cuBLAS and the graphs
+size_t usable_vram(const Card& c);
+size_t keep_estimate(const Card& c, bool later_stage);
+
+// One card's share. Attention by output group (its query heads' q_b rows, its groups' o_a rows and o_b columns), the
+// shared expert and every resident routed expert by 32-value FF block, the vocabulary on the last stage's cards; the
+// rest of a layer (the K/V row, the compressor and indexer, the router, the norms and the mixes) copied to every card
+// of the stage. The FF blocks follow each card's room for experts (choose_ff_split's rule (b), src/ff_split.hpp on the
+// prod line: blocks in proportion to the memory past the fixed weights, as a stage's experts never all fit)
+struct CardPlan {
+    int dev = 0, node = 0, stage = 0;
+    int g0 = 0, g1 = 0;       // output groups [g0, g1): query heads [GRP_H g0, GRP_H g1)
+    int fb0 = 0, fb1 = 0;     // FF blocks [fb0, fb1)
+    int v0 = 0, v1 = 0;       // output rows (0, 0 off the last stage)
+    size_t vram = 0, usable = 0, keep = 0;
+    size_t copied = 0;        // the stage's copied tensors (the Engram projections among them)
+    size_t sliced = 0;        // its slices: attention groups and the shared expert's blocks
+    size_t head = 0;          // the output rows and norm
+    size_t expert = 0;        // one routed expert's slice here
+    int64_t room = 0;         // routed experts whose slices fit beside the weights and keep
+    size_t dense() const { return copied + sliced + head; }
+};
+struct StagePlan {
+    int lo = 0, hi = 0, card0 = 0, ncard = 0;
+    bool head = false;
+    // what crosses with the rows from the stage before: the compressed rows and index keys of K/V sources before lo
+    // that its blocks read, the picks of index sources before lo its blocks attend over, and the candidate blocks
+    std::vector<int> rows_from, picks_from;
+    bool candidates = false;
+    int64_t experts = 0;      // its layers' routed experts
+    int64_t resident = 0;     // those in VRAM: the fewest its cards have room for (an expert runs on the GPU only when every card holds its slice)
+};
+
+struct Plan {
+    std::vector<Block> blocks;     // the trunk's
+    std::vector<int> ratios;       // compress_ratios: the trunk's blocks, then DSpark's
+    float eps = 0, hc_eps = 0;     // the RMS norms' (1e-20: statistics in f32), the hyper-connections' Sinkhorn
+    float expert_scale = 0;
+    std::vector<float> clamp_exp, clamp_shexp;   // SwiGLU clamps a block, routed and shared
+    double rope_base = 0, crope_base = 0;        // window-only blocks' theta; compressed blocks' (with YaRN)
+    double yarn_factor = 0, yarn_beta_fast = 0, yarn_beta_slow = 0;
+    int yarn_orig = 0, ctx_train = 0;
+    // Engram: 4 multipliers a layer, 24 head sizes (primes) and offsets (into both tables back to back) a layer
+    std::vector<int64_t> eg_mult, eg_vocab, eg_off;
+    int eg_pad_token = 0;          // engram.pad_token_id (2, not the tokenizer's pad 1): its compressed id pads the n-grams
+    EngramTable engram;
+    std::vector<RoleInfo> roles;   // the files given, main first
+    bool dspark = false;
+    size_t dspark_dense = 0, dspark_experts = 0;   // its weights (placed by WP11)
+    std::vector<StagePlan> stages;
+    std::vector<CardPlan> cards;
+    std::string pattern() const;   // a letter a block: . window only, K K/V and index source, C also the candidate source, I index source, r reads its sources'
+    std::string ratio_row() const; // compress_ratios, a digit a block
+};
+
+// The plan for the files and stages; throws one std::runtime_error listing every way they differ from what the ds41
+// engine is written for: a key it does not read or a value it is not written for, a tensor missing, of another type
+// or shape, or one it does not know, a file set missing what no other file gives, an Engram table that is not the one
+// the main GGUF's hash describes, a DSpark of another checkpoint, a card count or stage it cannot run
+Plan plan(const Layout& main, const Layout* engram, const Layout* dspark, const std::vector<StageSpec>& stages);
+
+// the build's counts: one stage of node0's four cards, or two of four and two
+constexpr bool ncard_ok(int n) { return n == 4 || n == 6; }
+
+}  // namespace fnx::ds41
