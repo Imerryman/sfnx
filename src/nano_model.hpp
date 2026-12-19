@@ -79,6 +79,10 @@ struct Plan {
     std::vector<CardSplit> cards;
     size_t copied_bytes = 0;           // what every card holds whole (included in each card's bytes)
     size_t draft_bytes = 0;            // the draft block on one card (not in the cards' bytes)
+    // the cards' bytes by where they belong: each trunk block's on each card ([block][card]) and the rest (the head:
+    // output.weight's rows, its norm and read), for a pipeline stage's share (src/pipe.hpp; tools/nano_probe)
+    std::vector<std::vector<size_t>> block_bytes;
+    std::vector<size_t> head_bytes;
     std::string pattern() const;       // the blocks as llama.cpp's hybrid pattern spells them: G/A then -/E
 };
 

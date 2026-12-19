@@ -3,14 +3,20 @@
 // hold. With a draft GGUF of its own (Unsloth ships the draft block apart), its output head and embeddings must be
 // the main GGUF's byte for byte, as the draft runs with the trunk's.
 //   make FNX_MODEL=nano bin/nano_probe && bin/nano_probe MODEL.gguf [DRAFT.gguf]
+// FNX_PROBE_STAGES=k[,k...]: also a two-stage pipeline's shares (src/pipe.hpp) for each split k: stage 1 blocks [0, k)
+// on the first count of FNX_PROBE_STAGE_CARDS (default 4,2), stage 2 blocks [k, NL), the head and the draft block on the
+// second, each card's weights (the K/V pool and the row buffers come on top)
 #include "../src/gguf.hpp"
 #include "../src/nano_model.hpp"
 
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <memory>
+#include <sstream>
 #include <stdexcept>
 #include <string>
+#include <vector>
 
 using namespace fnx;
 using namespace fnx::nano;
@@ -71,6 +77,47 @@ int main(int argc, char** argv) {
             std::printf("  card %zu: GDP heads %d-%d, query heads %d-%d, experts' FF %d-%d, dense FF %d-%d, vocab %d-%d: "
                         "%.2f GiB\n", s, c.gh0, c.gh1 - 1, c.q0, c.q1 - 1, c.fe0, c.fe1 - 1, c.fd0, c.fd1 - 1, c.v0,
                         c.v1 - 1, gib(c.bytes));
+        }
+        if (const char* ks = std::getenv("FNX_PROBE_STAGES")) {
+            int n1 = 4, n2 = 2;
+            if (const char* cs = std::getenv("FNX_PROBE_STAGE_CARDS"))
+                if (std::sscanf(cs, "%d,%d", &n1, &n2) != 2) throw std::runtime_error("FNX_PROBE_STAGE_CARDS: two card counts, a,b");
+            const Plan p1 = plan(main, dg ? &draft : nullptr, n1), p2 = plan(main, dg ? &draft : nullptr, n2);
+            const int nb = (int) p.blocks.size();
+            std::printf("  pipeline stages: stage 1 = blocks [0, k) on %d cards, stage 2 = blocks [k, %d), the head%s on %d cards "
+                        "(weights; the K/V pool and row buffers come on top)\n", n1, nb, p.draft != Draft::NONE ? " and the draft block" : "", n2);
+            std::stringstream in(ks);
+            for (std::string w; std::getline(in, w, ',');) {
+                const int k = std::atoi(w.c_str());
+                if (k < 1 || k >= nb) throw std::runtime_error("FNX_PROBE_STAGES: splits in 1.." + std::to_string(nb - 1) + ", not '" + w + "'");
+                auto kinds = [&](int lo, int hi) {
+                    int moe = 0, dense = 0, none = 0, mqa = 0;
+                    for (int l = lo; l < hi; ++l) {
+                        const Block& b = p.blocks[(size_t) l];
+                        moe += b.ffn == Ffn::MOE, dense += b.ffn == Ffn::DENSE, none += b.ffn == Ffn::NONE, mqa += b.mixer == Mixer::MQA;
+                    }
+                    char t[96];
+                    std::snprintf(t, sizeof t, "%2d blocks (%2d MoE, %d dense, %d none; %d MQA)", hi - lo, moe, dense, none, mqa);
+                    return std::string(t);
+                };
+                std::string c1, c2;
+                for (int c = 0; c < n1; ++c) {
+                    size_t b = 0;
+                    for (int l = 0; l < k; ++l) b += p1.block_bytes[(size_t) l][(size_t) c];
+                    char t[16];
+                    std::snprintf(t, sizeof t, " %.2f", gib(b));
+                    c1 += t;
+                }
+                for (int c = 0; c < n2; ++c) {
+                    size_t b = p2.head_bytes[(size_t) c] + p2.draft_bytes;
+                    for (int l = k; l < nb; ++l) b += p2.block_bytes[(size_t) l][(size_t) c];
+                    char t[16];
+                    std::snprintf(t, sizeof t, " %.2f", gib(b));
+                    c2 += t;
+                }
+                std::printf("  k=%d: stage 1 %s, GiB a card%s | stage 2 %s + head%s, GiB a card%s\n", k, kinds(0, k).c_str(), c1.c_str(),
+                            kinds(k, nb).c_str(), p.draft != Draft::NONE ? " + draft" : "", c2.c_str());
+            }
         }
         std::printf("nano: ok\n");
         return 0;

@@ -1,5 +1,6 @@
 #include "nano_model.hpp"
 
+#include <cstdio>
 #include <cstring>
 #include <stdexcept>
 
@@ -435,6 +436,8 @@ Plan plan(const Layout& main, const Layout* draft_file, int ncard) {
         cs.v0 = vs * s, cs.v1 = vs * (s + 1) < VOCAB ? vs * (s + 1) : VOCAB;
         p.cards.push_back(cs);
     }
+    p.block_bytes.assign(p.blocks.size(), std::vector<size_t>((size_t) ncard, 0));
+    p.head_bytes.assign((size_t) ncard, 0);
     for (const auto& [name, want] : c.w) {
         const Layout& from = (p.draft == Draft::FILE && want.draft) ? *draft_file : main;
         auto it = from.tensors.find(name);
@@ -444,7 +447,13 @@ Plan plan(const Layout& main, const Layout* draft_file, int ncard) {
             p.draft_bytes += card_bytes(it->second, want.share, p.cards[0]);
             continue;
         }
-        for (CardSplit& cs : p.cards) cs.bytes += card_bytes(it->second, want.share, cs);
+        int blk = -1, at = 0;
+        const bool in_block = std::sscanf(name.c_str(), "blk.%d.%n", &blk, &at) == 1 && at > 0 && blk >= 0 && blk < (int) p.blocks.size();
+        for (size_t k = 0; k < p.cards.size(); ++k) {
+            const size_t b = card_bytes(it->second, want.share, p.cards[k]);
+            p.cards[k].bytes += b;
+            (in_block ? p.block_bytes[(size_t) blk][k] : p.head_bytes[k]) += b;
+        }
     }
     return p;
 }
