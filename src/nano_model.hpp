@@ -80,7 +80,13 @@ struct Plan {
 // The plan for a main GGUF and, when its draft block is a file of its own, that file's layout; throws one
 // std::runtime_error listing every way they differ from what the Nano engine is written for (a shape, a type, a key,
 // a tensor missing or one it does not know) and a card count it cannot split over
-Plan plan(const Layout& main, const Layout* draft, int ncard);
+// Pipeline stages (src/pipe.hpp; ds41 WP5): each stage's cards and first block, in order; a card's split is then its
+// stage's (its blocks over the stage's cards), the vocabulary the last stage's, and its bytes its stage's blocks' (and
+// the head's on the last stage). Empty: one stage of every card and block
+struct StageCards {
+    int cards = 0, lo = 0;
+};
+Plan plan(const Layout& main, const Layout* draft, int ncard, const std::vector<StageCards>& stages = {});
 
 // card_split.hpp's count rule for this model: 2, 3, 4, 6 or 8, and every card at least a GDP head, a query head and a
 // 32-value block of each FF width

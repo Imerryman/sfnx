@@ -1,0 +1,165 @@
+// The pipeline stages' hand-off on the cards (ds41 WP5; pipe.hpp's PipeLink): a window's rows from the last layer of one
+// stage to the first of the next, through page-locked host memory both stages' cards map. Generalized from the
+// two-process prototype's kernels (branch nano-pipe, nano_engine.cu: the fenced copy, the release of a window number at
+// system scope, the acquire spin with a timeout): here one process, a link of slots in its own mapped memory, every
+// card of the sending stage storing its share of the rows over its own link with a flag of its own, and a row's payload
+// the model's.
+//
+// A row's payload (PipeRow): up to PIPE_PIECES pieces back to back, each a device array of rows (bytes a row, a row
+// stride), 16-byte multiples and aligned. Nano's is one piece, its three streams; ds41's (WP9) its four streams, then
+// per query layer 20's candidate block ids and the latest index source's top-512 ids, then the source-20 K/V records the
+// window completed (WP8's integration contract). Prompt chunks cross the same way through a link of their own (bigger
+// rows; the hand-off number passed by value, as a chunk runs uncaptured).
+#pragma once
+
+#include <cuda_runtime.h>
+
+#include <cstdint>
+#include <cstring>
+#include <stdexcept>
+#include <string>
+
+#include "pipe.hpp"
+
+namespace fnx {
+
+constexpr int PIPE_PIECES = 6;
+struct PipeRow {
+    char* p[PIPE_PIECES] = {};
+    int bytes[PIPE_PIECES] = {};
+    long long stride[PIPE_PIECES] = {};   // bytes from a row to the next
+    int n = 0;
+    int row_bytes() const {
+        int s = 0;
+        for (int i = 0; i < n; ++i) s += bytes[i];
+        return s;
+    }
+    void add(void* ptr, int b, long long st) {
+        if (n == PIPE_PIECES) throw std::runtime_error("pipe: more than " + std::to_string(PIPE_PIECES) + " pieces a row");
+        if (b <= 0 || b % 16 || st % 16 || ((uintptr_t) ptr & 15u))
+            throw std::runtime_error("pipe: a row piece of " + std::to_string(b) + " bytes, stride " + std::to_string(st) + ": 16-byte multiples, aligned");
+        p[n] = (char*) ptr, bytes[n] = b, stride[n] = st;
+        ++n;
+    }
+};
+
+constexpr int PIPE_BLOCKS = 64;
+
+// word w (16 bytes) of row r's payload: its piece's address
+__device__ __forceinline__ uint4* pipe_word(const PipeRow& pr, int r, int w) {
+    int off = w * 16, k = 0;
+    while (k + 1 < pr.n && off >= pr.bytes[k]) off -= pr.bytes[k++];
+    return (uint4*) (pr.p[k] + (long long) r * pr.stride[k] + off);
+}
+
+// the sending stage's card: rows [r0, r1) of the window from its pieces into the slot's rows, then (the last block to be
+// through, every block's stores fenced at system scope before it counts) its flag = the window's hand-off number, a
+// release at system scope. seqp: the number in device memory (a window's graph), else seq
+static __global__ void __launch_bounds__(256) k_pipe_send(PipeRow src, char* rows, int row_bytes, unsigned* flag, const int* seqp, unsigned seq,
+                                                          int r0, int r1, unsigned* count) {
+    const unsigned s = seqp ? (unsigned) *seqp : seq;
+    const int rw = row_bytes / 16, nw = (r1 - r0) * rw;
+    for (int e = blockIdx.x * blockDim.x + threadIdx.x; e < nw; e += gridDim.x * blockDim.x) {
+        const int r = r0 + e / rw, w = e % rw;
+        *(uint4*) (rows + (size_t) r * row_bytes + (size_t) w * 16) = *pipe_word(src, r, w);
+    }
+    __threadfence_system();
+    __syncthreads();
+    if (threadIdx.x == 0 && atomicAdd(count, 1u) + 1u == gridDim.x) {
+        *count = 0u;
+        __threadfence_system();
+        asm volatile("st.release.sys.u32 [%0], %1;" ::"l"(flag), "r"(s) : "memory");
+    }
+}
+
+// the receiving stage's card: once every sending card's flag holds the window's number (an acquire at system scope by
+// each block's first thread, carried to the block by the barrier), all T rows of the slot into its pieces. A flag that
+// does not come in PIPE_WAIT_S sets PIPE_ERR and leaves the pieces as they were (the window runs to its end and the
+// engine throws)
+static __global__ void __launch_bounds__(256) k_pipe_recv(const unsigned* flags, int senders, const char* rows, int row_bytes, PipeRow dst,
+                                                          const int* seqp, unsigned seq, int T, unsigned* err) {
+    __shared__ int ok;
+    const unsigned s = seqp ? (unsigned) *seqp : seq;
+    if (threadIdx.x == 0) {
+        unsigned long long t0, t;
+        asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t0));
+        ok = 1;
+        for (int k = 0; k < senders && ok; ++k) {
+            const unsigned* f = flags + (size_t) k * PIPE_FLAG_WORDS;
+            for (;;) {
+                unsigned v;
+                asm volatile("ld.acquire.sys.u32 %0, [%1];" : "=r"(v) : "l"(f) : "memory");
+                if (v == s) break;
+                asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t));
+                if (t - t0 > PIPE_WAIT_S * 1000000000ull) {
+                    atomicOr(err, PIPE_ERR);
+                    ok = 0;
+                    break;
+                }
+                __nanosleep(128);
+            }
+        }
+    }
+    __syncthreads();
+    if (!ok) return;
+    const int rw = row_bytes / 16, nw = T * rw;
+    for (int e = blockIdx.x * blockDim.x + threadIdx.x; e < nw; e += gridDim.x * blockDim.x) {
+        const int r = e / rw, w = e % rw;
+        *pipe_word(dst, r, w) = __ldcv((const uint4*) (rows + (size_t) r * row_bytes + (size_t) w * 16));
+    }
+}
+
+// card k of the sending stage's ring (of `senders`): its rows of a window of T, rows [k T / senders, (k + 1) T / senders)
+inline int pipe_share_lo(int T, int k, int senders) { return (int) ((long long) T * k / senders); }
+
+// the launches (on stream st; checked). link slot `slot`; count: the card's own block counter (device, zeroed)
+inline void pipe_send(const PipeLink& L, int slot, const PipeRow& src, int k, int T, const int* seqp, unsigned seq, unsigned* count, cudaStream_t st) {
+    if (src.row_bytes() != L.row_bytes || T < 1 || T > L.rows_max || k < 0 || k >= L.senders || slot < 0 || slot >= L.slots)
+        throw std::runtime_error("pipe send: a row of " + std::to_string(src.row_bytes()) + " bytes (the link's " + std::to_string(L.row_bytes) + "), " +
+                                 std::to_string(T) + " rows (at most " + std::to_string(L.rows_max) + "), card " + std::to_string(k) + " of " +
+                                 std::to_string(L.senders) + ", slot " + std::to_string(slot));
+    k_pipe_send<<<PIPE_BLOCKS, 256, 0, st>>>(src, L.slot_rows(slot), L.row_bytes, L.slot_flags(slot) + (size_t) k * PIPE_FLAG_WORDS, seqp, seq,
+                                            pipe_share_lo(T, k, L.senders), pipe_share_lo(T, k + 1, L.senders), count);
+    const cudaError_t e = cudaGetLastError();
+    if (e != cudaSuccess) throw std::runtime_error(std::string("pipe send: ") + cudaGetErrorString(e));
+}
+inline void pipe_recv(const PipeLink& L, int slot, const PipeRow& dst, int T, const int* seqp, unsigned seq, unsigned* err, cudaStream_t st) {
+    if (dst.row_bytes() != L.row_bytes || T < 1 || T > L.rows_max || slot < 0 || slot >= L.slots)
+        throw std::runtime_error("pipe receive: a row of " + std::to_string(dst.row_bytes()) + " bytes (the link's " + std::to_string(L.row_bytes) +
+                                 "), " + std::to_string(T) + " rows (at most " + std::to_string(L.rows_max) + "), slot " + std::to_string(slot));
+    k_pipe_recv<<<PIPE_BLOCKS, 256, 0, st>>>(L.slot_flags(slot), L.senders, L.slot_rows(slot), L.row_bytes, dst, seqp, seq, T, err);
+    const cudaError_t e = cudaGetLastError();
+    if (e != cudaSuccess) throw std::runtime_error(std::string("pipe receive: ") + cudaGetErrorString(e));
+}
+
+// a link's memory: page-locked, mapped, portable (every card reads and writes it in place at the host's address, UVA),
+// flags zeroed (a number is never 0: the engine's hand-off numbers start at 1). own_pinned_fn takes each allocation
+// (the engine's owned list frees it)
+template <typename Own> PipeLink pipe_link_alloc(int slots, int rows_max, int row_bytes, int senders, Own own_pinned_fn) {
+    if (slots < 1 || rows_max < 1 || row_bytes < 16 || row_bytes % 16 || senders < 1)
+        throw std::runtime_error("pipe link: " + std::to_string(slots) + " slots of " + std::to_string(rows_max) + " rows of " + std::to_string(row_bytes) +
+                                 " bytes from " + std::to_string(senders) + " cards");
+    PipeLink L;
+    L.slots = slots, L.rows_max = rows_max, L.row_bytes = row_bytes, L.senders = senders;
+    auto get = [&](size_t bytes) {
+        void* p = nullptr;
+        const cudaError_t e = cudaHostAlloc(&p, bytes, cudaHostAllocPortable | cudaHostAllocMapped);
+        if (e != cudaSuccess) {
+            cudaGetLastError();
+            throw std::runtime_error("pipe link: page-locked mapped host memory for " + std::to_string(bytes >> 20) + " MiB: " + cudaGetErrorString(e));
+        }
+        own_pinned_fn(p);
+        void* dp = nullptr;
+        if (cudaHostGetDevicePointer(&dp, p, 0) != cudaSuccess || dp != p) {
+            cudaGetLastError();
+            throw std::runtime_error("pipe link: mapped host memory has another address on the cards (no UVA)");
+        }
+        std::memset(p, 0, bytes);
+        return (char*) p;
+    };
+    L.rows = get((size_t) slots * L.slot_bytes());
+    L.flags = (unsigned*) get((size_t) slots * senders * PIPE_FLAG_WORDS * sizeof(unsigned));
+    return L;
+}
+
+}  // namespace fnx

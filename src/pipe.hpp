@@ -1,11 +1,20 @@
-// The pipeline prototype (12-18, Mistral 5 Nano 12-19): one process runs blocks [lo, hi) of the model on its cards and
-// hands each window's rows to the process that runs the blocks after them, through page-locked host memory both map
-// (cards on two sockets have no peer access on this box). FNX_LAYERS=lo,hi turns it on; FNX_PIPE_SHM names the shared
-// file (a /dev/shm path). The first stage (lo 0) embeds the tokens; the last (hi NL) runs the head and the draft layer.
-// A row crosses as the model's residual with the last block's pending write folded in (Nano: its three streams).
-// Decode windows only (verify, verify_rows): no prompt path (prefill refuses; a driver reads prompts through windows),
-// no batched step(), no saved states. tools/fnx_pipe.cpp drives both stages through a run the engine recorded (FNX_REC).
-// This branch's stages are Nano's (nano_engine.cu); Flash-Next's prototype is branch pipe-proto.
+// Pipeline stages (FNX_STAGES; ds41 WP5): one process runs its cards as stages of consecutive cards, each stage the
+// consecutive layers [lo, hi) split over its own cards (a ring of peer sums inside the stage), and a window's rows cross
+// from one stage to the next through page-locked host memory both stages' cards map (the box's two sockets share no
+// peer access: node0's four V100s are one stage, node1's two the next). The first stage embeds the tokens; the last runs
+// the head, and the draft layer beside it. Batched windows launch and finish apart (Engine::launch_rows, finish), so
+// one lane group's window runs on a later stage while the next group's runs on the stage before.
+//
+//   FNX_STAGES=0-3:0-27,4-5:27-40   stage by stage, cards a-b (both included; or one card, a) : layers lo-hi (hi not
+//                                   included). The stages take every card and every layer in order.
+//
+// Unset, or one stage of every card and layer, is the engine as it always was: every card one ring, every layer on every
+// card, nothing below changes a window. Stages are an engine's to implement (Nano's; ds41's): the other models'
+// engines run one stage and refuse the setting. The hand-off (pipe.cuh) carries a model-defined payload a row (Nano's:
+// its three streams; ds41's: its four, the candidate and top-512 ids and the cross-stage K/V rows, WP8).
+//
+// This replaces the two-process prototype (FNX_LAYERS and FNX_PIPE_SHM, branch nano-pipe's tools/fnx_pipe.cpp). Its
+// recorder (FNX_REC) stays: recordings made here still replay there.
 #pragma once
 
 #include <cstdio>
@@ -18,59 +27,181 @@
 
 namespace fnx {
 
-struct PipeRange {
-    int lo = 0, hi = NL;
-    bool on = false;   // FNX_LAYERS given
+// ---- the stage table
+constexpr int PIPE_MAX_STAGES = 4;
+// the engines that run stages; the others refuse FNX_STAGES (their layers and rings are one stage's)
+#if FNX_NANO || FNX_DS41
+constexpr bool STAGES_IMPLEMENTED = true;
+#else
+constexpr bool STAGES_IMPLEMENTED = false;
+#endif
+
+struct Stage {
+    int c0 = 0, nc = 0;   // its cards [c0, c0 + nc)
+    int lo = 0, hi = 0;   // its layers [lo, hi)
 };
 
-// FNX_LAYERS=lo,hi (0 <= lo < hi <= NL), read once
-inline const PipeRange& pipe_range() {
-    static const PipeRange r = [] {
-        PipeRange p;
-        const char* s = std::getenv("FNX_LAYERS");
-        if (!s) return p;
-#if !FNX_NANO
-        throw std::runtime_error("FNX_LAYERS: this branch's pipeline stages are Nano's (make FNX_MODEL=nano); Flash-Next's prototype is branch pipe-proto");
-#endif
-        int lo = -1, hi = -1, n = 0;
-        if (std::sscanf(s, "%d,%d%n", &lo, &hi, &n) != 2 || s[n] || lo < 0 || hi <= lo || hi > NL)
-            throw std::runtime_error(std::string("FNX_LAYERS: lo,hi with 0 <= lo < hi <= ") + std::to_string(NL) + ", not '" + s + "'");
-        p.lo = lo, p.hi = hi, p.on = true;
+struct StageTable {
+    int n = 1;                       // stages; 1: the engine as it always was
+    Stage st[PIPE_MAX_STAGES];
+    std::vector<int> of;             // card -> its stage
+    int draft = 0;                   // the stage the draft layer runs on: the last (it reads the head's read)
+    bool on() const { return n > 1; }
+    const Stage& of_card(int c) const { return st[of[(size_t) c]]; }
+};
+
+// one stage of every card and layer
+inline StageTable one_stage(int ncard, int nl) {
+    StageTable t;
+    t.st[0] = {0, ncard, 0, nl};
+    t.of.assign((size_t) ncard, 0);
+    return t;
+}
+
+// FNX_STAGES's text for ncard cards and nl layers; throws one std::runtime_error naming what is wrong. Pure (the CPU
+// test, tools/pipe_sched_test.cpp, holds it to the format)
+inline StageTable parse_stages(const std::string& spec, int ncard, int nl) {
+    const std::string at = "FNX_STAGES='" + spec + "': ";
+    auto bad = [&](const std::string& m) {
+        return std::runtime_error(at + m + " (cards a-b:layers lo-hi, stage by stage, e.g. 0-3:0-27,4-5:27-40)");
+    };
+    StageTable t;
+    t.n = 0;
+    size_t i = 0;
+    auto num = [&](int& v) {
+        if (i >= spec.size() || spec[i] < '0' || spec[i] > '9') return false;
+        long x = 0;
+        while (i < spec.size() && spec[i] >= '0' && spec[i] <= '9') {
+            x = x * 10 + (spec[i++] - '0');
+            if (x > 1000000) return false;
+        }
+        v = (int) x;
+        return true;
+    };
+    for (;;) {
+        const std::string sn = "stage " + std::to_string(t.n);
+        if (t.n == PIPE_MAX_STAGES) throw bad("more than " + std::to_string(PIPE_MAX_STAGES) + " stages");
+        int a = -1, b = -1, lo = -1, hi = -1;
+        if (!num(a)) throw bad(sn + ": no first card");
+        b = a;
+        if (i < spec.size() && spec[i] == '-') {
+            ++i;
+            if (!num(b)) throw bad(sn + ": no last card after '-'");
+        }
+        if (i >= spec.size() || spec[i] != ':') throw bad(sn + ": no ':' after its cards");
+        ++i;
+        if (!num(lo) || i >= spec.size() || spec[i] != '-') throw bad(sn + ": its layers are not lo-hi");
+        ++i;
+        if (!num(hi)) throw bad(sn + ": its layers are not lo-hi");
+        const int c0 = t.n ? t.st[t.n - 1].c0 + t.st[t.n - 1].nc : 0, l0 = t.n ? t.st[t.n - 1].hi : 0;
+        if (a != c0) throw bad(sn + " starts at card " + std::to_string(a) + ", not " + std::to_string(c0));
+        if (b < a) throw bad(sn + ": cards " + std::to_string(a) + "-" + std::to_string(b) + " run backwards");
+        if (b >= ncard) throw bad(sn + ": card " + std::to_string(b) + " is past the build's " + std::to_string(ncard) + " cards");
+        if (lo != l0) throw bad(sn + " starts at layer " + std::to_string(lo) + ", not " + std::to_string(l0));
+        if (hi <= lo) throw bad(sn + ": no layers (" + std::to_string(lo) + "-" + std::to_string(hi) + ")");
+        if (hi > nl) throw bad(sn + ": layer " + std::to_string(hi) + " is past the model's " + std::to_string(nl));
+        t.st[t.n++] = {a, b - a + 1, lo, hi};
+        if (i == spec.size()) break;
+        if (spec[i] != ',') throw bad("'" + std::string(1, spec[i]) + "' where a ',' or the end belongs");
+        ++i;
+    }
+    const Stage& e = t.st[t.n - 1];
+    if (e.c0 + e.nc != ncard) throw bad("the stages take cards 0-" + std::to_string(e.c0 + e.nc - 1) + " of the build's " + std::to_string(ncard));
+    if (e.hi != nl) throw bad("the stages run layers 0-" + std::to_string(e.hi) + " of the model's " + std::to_string(nl));
+    t.of.assign((size_t) ncard, 0);
+    for (int s = 0; s < t.n; ++s)
+        for (int c = t.st[s].c0; c < t.st[s].c0 + t.st[s].nc; ++c) t.of[(size_t) c] = s;
+    t.draft = t.n - 1;
+    return t;
+}
+
+// a model's table when FNX_STAGES is unset (ds41 at six cards: its two sockets, ds41::stages_for); empty: one stage.
+// Set it before stages() is first read (the model's loader, before the Engine)
+inline std::string& stages_default() {
+    static std::string spec;
+    return spec;
+}
+
+// the build's table: FNX_STAGES read once (else stages_default(), else one stage); an engine that runs no stages refuses it
+inline const StageTable& stages() {
+    static const StageTable t = [] {
+        for (const char* old : {"FNX_LAYERS", "FNX_PIPE_SHM"})
+            if (std::getenv(old))
+                throw std::runtime_error(std::string(old) + " is the two-process prototype's (branch nano-pipe); this engine's stages are FNX_STAGES (src/pipe.hpp)");
+        const char* e = std::getenv("FNX_STAGES");
+        const std::string s = e ? std::string(e) : stages_default();
+        if (s.empty()) return one_stage(NCARD, NL);
+        StageTable p = parse_stages(s, NCARD, NL);
+        if (p.on() && !STAGES_IMPLEMENTED)
+            throw std::runtime_error("FNX_STAGES: this model's engine runs one stage (pipeline stages are Nano's and ds41's)");
         return p;
     }();
-    return r;
+    return t;
 }
-inline bool pipe_on() { return pipe_range().on; }
-inline bool pipe_has(int l) { return l >= pipe_range().lo && l < pipe_range().hi; }
-inline bool pipe_first() { return pipe_range().lo == 0; }
-inline bool pipe_last() { return pipe_range().hi == NL; }
-inline int pipe_layers() { return pipe_range().hi - pipe_range().lo; }
-// a stage of a pipeline of two or more (FNX_LAYERS=0,NL is the whole model in one process: no hand-off)
-inline bool pipe_stage() { return pipe_on() && !(pipe_first() && pipe_last()); }
 
-constexpr int PIPE_SLOTS = 4;          // windows in flight between two stages, at most (fnx_pipe: lane groups <= 4)
+// card roles (one stage: every card holds every layer, embeds, and runs the head and the draft layer)
+inline bool staged() { return stages().on(); }
+inline int nstages() { return stages().n; }
+inline const Stage& stage(int s) { return stages().st[s]; }
+inline int stage_of(int c) { return stages().of[(size_t) c]; }
+inline int stage_cards(int c) { return stages().of_card(c).nc; }      // the cards of its stage's ring
+inline int stage_pos(int c) { return c - stages().of_card(c).c0; }    // its place in that ring
+inline int stage_next(int c) {                                         // the card after it in that ring
+    const Stage& s = stages().of_card(c);
+    return s.c0 + (c - s.c0 + 1) % s.nc;
+}
+inline bool card_has(int c, int l) {                                   // layer l runs on card c
+    const Stage& s = stages().of_card(c);
+    return l >= s.lo && l < s.hi;
+}
+inline bool card_embeds(int c) { return stage_of(c) == 0; }
+inline bool card_head(int c) { return stage_of(c) == stages().n - 1; }
+inline bool card_drafts(int c) { return stage_of(c) == stages().draft; }
+inline int layer_stage(int l) {
+    for (int s = 0; s < stages().n; ++s)
+        if (l < stages().st[s].hi) return s;
+    return stages().n - 1;
+}
+
+// ---- windows in flight
+constexpr int PIPE_SLOTS = 4;          // batched windows launched and not yet committed, at most (lane groups)
 constexpr unsigned PIPE_ERR = 128u;    // a window's error bit: the rows from the stage before did not come
 constexpr int PIPE_WAIT_S = 20;        // how long a stage's cards wait for them
-// a row as it crosses: Nano's three streams of N (nano_kernels.hpp's NANO_ROW), Flash-Next's four of N (D)
-#if FNX_NANO
-constexpr int PIPE_ROW = nano::NSTREAM * N;
-#else
-constexpr int PIPE_ROW = D;
-#endif
 
-// the shared file's layout (zeroed before either stage maps it)
-struct PipeShm {
-    unsigned flag[PIPE_SLOTS][32];               // a slot's window number once its rows are in (128 bytes apart)
-    unsigned long long sync[16][16];             // the drivers' (tools/fnx_pipe.cpp)
-    float rows[PIPE_SLOTS][MAXT * PIPE_ROW];     // the rows, MAXT of PIPE_ROW floats a slot
+// FNX_STAGE_SLOTS: windows in flight at once, 1..PIPE_SLOTS; by default two with stages (two lane groups: one on each
+// stage), one without. Each slot holds a window's outputs on the cards (its rows' snapshots for the commit, the head's
+// logits and read for the sampler and the draft layer) until its commit, so a slot costs memory on every card
+inline int stage_slots() {
+    static const int n = [] {
+        const char* s = std::getenv("FNX_STAGE_SLOTS");
+        const int def = staged() ? 2 : 1;
+        if (!s) return def;
+        char* end = nullptr;
+        const long v = std::strtol(s, &end, 10);
+        if (end == s || *end || v < 1 || v > PIPE_SLOTS)
+            throw std::runtime_error(std::string("FNX_STAGE_SLOTS: 1..") + std::to_string(PIPE_SLOTS) + ", not '" + s + "'");
+        if (v > 1 && !staged()) throw std::runtime_error("FNX_STAGE_SLOTS: windows in flight need pipeline stages (FNX_STAGES)");
+        return (int) v;
+    }();
+    return n;
+}
+
+// a link from a stage to the next, in page-locked host memory every card maps: `slots` slots of rows_max rows of
+// row_bytes each, and per slot a flag word for each card of the sending stage (128 bytes apart). A window's rows go in
+// its slot; each sending card stores its share of the rows and then its flag (the window's hand-off number), a release
+// at system scope; the receiving cards wait for every flag (acquire) before reading. pipe.cuh holds the kernels
+constexpr int PIPE_FLAG_WORDS = 32;
+struct PipeLink {
+    char* rows = nullptr;          // [slots][rows_max][row_bytes]
+    unsigned* flags = nullptr;     // [slots][senders][PIPE_FLAG_WORDS]
+    int slots = 0, rows_max = 0, row_bytes = 0, senders = 0;
+    size_t slot_bytes() const { return (size_t) rows_max * (size_t) row_bytes; }
+    char* slot_rows(int s) const { return rows + (size_t) s * slot_bytes(); }
+    unsigned* slot_flags(int s) const { return flags + (size_t) s * (size_t) senders * PIPE_FLAG_WORDS; }
 };
 
-// the process's shared memory: FNX_PIPE_SHM mapped and registered with the CUDA runtime (portable, mapped) at the first
-// call; its host address, which the cards use too (UVA). engine_common.cu
-PipeShm* pipe_shm();
-
 // FNX_REC=FILE: every engine call that changes its state, one a line with its arguments (and a window's greedy tokens),
-// appended (engine_common.cu); tools/fnx_pipe.cpp replays them. rec_ints: a list as "n v1 .. vn"
+// appended (engine_common.cu). rec_ints: a list as "n v1 .. vn"
 bool rec_on();
 std::string rec_ints(const std::vector<int>& v);
 void rec_line(const std::string& s);

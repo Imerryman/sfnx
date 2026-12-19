@@ -100,14 +100,17 @@ static __global__ void k_pfr_out(const __half2* __restrict__ ag, float2* __restr
 // copy into the next card is followed by a flag there; the step after waits on this card's flag (stream memory
 // operations: no SM time, no host). Both files' ring shapes run it: Flash-Next's PfRing and the 27B's Pf, which holds
 // the same buffers and takes its sequence number and copy-engine stream from itself rather than from the caller. Nano's
-// sums are W wide in rows S apart; its ring's buffers hold rows of W.
+// sums are W wide in rows S apart; its ring's buffers hold rows of W. n: the ring's cards (NCARD unless given: a pipeline
+// stage's ring, pipe.hpp, is its stage's cards, g the card's place among them; the flags keep the NCARD layout)
 template <typename Ring>
-inline void pf_ring_run(const Ring& r, int dev, int g, float* x, int C, unsigned seq, unsigned* err, cudaStream_t s, int W = N, int S = N) {
+inline void pf_ring_run(const Ring& r, int dev, int g, float* x, int C, unsigned seq, unsigned* err, cudaStream_t s, int W = N, int S = N,
+                        int n = NCARD) {
     if (r.plan.empty() || r.plan.front().part != g) throw std::runtime_error("prefill: the ring's plan is not card " + std::to_string(g) + "'s");
     if (W < 2 || W % 2 || S < W || S % 2) throw std::runtime_error("prefill: a ring sum of rows " + std::to_string(W) + " wide, " + std::to_string(S) + " apart");
+    if (n < 2 || n > NCARD || pf_ring_steps(n) > PF_RING_STEPS) throw std::runtime_error("prefill: a ring of " + std::to_string(n) + " cards");
     const int w2 = W / 2, s2 = S / 2;
     const int set = (int) (seq & 1u);
-    auto r0 = [&](int k) { return k * C / NCARD; };
+    auto r0 = [&](int k) { return k * C / n; };
     auto rows = [&](int k) { return r0(k + 1) - r0(k); };
     CUstream cs = (CUstream) s;
     auto signal = [&](int step) {

@@ -821,16 +821,24 @@ void free_mtp_cards(std::vector<MtpCard>& cards) {
 
 #if FNX_NANO
 // Mistral 5 Nano's blocks: stage group l is block l's tensors (blk.40, the draft block, is the Mtp's), group NL the head's.
-// A pipeline stage (pipe.hpp, FNX_LAYERS) reads its own blocks, and the head only on the last stage (other groups empty)
+// With pipeline stages (pipe.hpp, FNX_STAGES) a card reads its own stage's blocks, and the head on the last stage, and
+// gives the other groups back as they come (Stager::done)
 std::vector<Stager::Group> nano_groups(const Gguf& g) {
     std::vector<Stager::Group> gs(NL + 1);
     for (const auto& kv : g.tensors()) {
         int l = -1, n = 0;
-        if (std::sscanf(kv.first.c_str(), "blk.%d.%n", &l, &n) == 1 && n > 0 && l >= 0 && l < NL && pipe_has(l))
-            gs[(size_t) l].names.push_back(kv.first);
+        if (std::sscanf(kv.first.c_str(), "blk.%d.%n", &l, &n) == 1 && n > 0 && l >= 0 && l < NL) gs[(size_t) l].names.push_back(kv.first);
     }
-    if (pipe_last()) gs[NL].names = {"hc_head_read.weight", "output_norm.weight", "output.weight"};
+    gs[NL].names = {"hc_head_read.weight", "output_norm.weight", "output.weight"};
     return gs;
+}
+
+// the pipeline's stages as nano::plan takes them (each stage's cards and first block); none without stages
+std::vector<nano::StageCards> nano_stage_cards() {
+    std::vector<nano::StageCards> v;
+    if (staged())
+        for (int s = 0; s < nstages(); ++s) v.push_back({stage(s).nc, stage(s).lo});
+    return v;
 }
 
 // a card's blocks, as nano_kernels.hpp reads them (nano::plan checked every tensor's type and shape against the
@@ -1015,7 +1023,7 @@ void nano_load_card(Stager& st, CardW& c, const std::vector<std::vector<char>>& 
         c.ec_host_dn.assign((size_t) NL * NEXP, nullptr);
     }
     for (int l = 0; l < NL; ++l) {
-        if (!pipe_has(l)) {   // another pipeline stage's block: nothing of it here (its group is empty)
+        if (!card_has(c.dev, l)) {   // another pipeline stage's block: nothing of it here (card c.dev is card c)
             st.done(l);
             continue;
         }
@@ -1027,8 +1035,15 @@ void nano_load_card(Stager& st, CardW& c, const std::vector<std::vector<char>>& 
                         host ? &c.ec_host_dn[(size_t) l * NEXP] : nullptr);
         st.done(l);
     }
-    if (!resident.empty()) up.expert_cache(resident, c.ec_host_gu, c.ec_host_dn, nullptr);
-    if (pipe_last()) {   // the head: the last pipeline stage's (every stage's without one)
+    if (!resident.empty() && staged()) {   // pipeline stages: the card's slots for its own stage's blocks' experts
+        std::vector<std::vector<char>> mine = resident;
+        for (int l = 0; l < NL; ++l)
+            if (!card_has(c.dev, l)) std::fill(mine[(size_t) l].begin(), mine[(size_t) l].end(), 0);
+        up.expert_cache(mine, c.ec_host_gu, c.ec_host_dn, nullptr);
+    } else if (!resident.empty()) {
+        up.expert_cache(resident, c.ec_host_gu, c.ec_host_dn, nullptr);
+    }
+    if (card_head(c.dev)) {   // the head: the last pipeline stage's (every card's without stages)
         c.hc_head = up.put<float>(nano_f32v(st.t(NL, "hc_head_read.weight"), 3), 12);
         c.out_norm = up.f32(st.t(NL, "output_norm.weight"), N);
         c.out = up.dense(up.rows(st.t(NL, "output.weight"), range(c.v0, c.v1)));
@@ -1055,7 +1070,7 @@ Model::Model(const std::string& path, Load how, Store* store, const std::string*
     // no n-gram table
     for (const char* v : {"FNX_ARENA", "FNX_NGRAM", "FNX_NGRAM_CACHE_MIB", "FNX_NGRAM_THREADS"})
         if (std::getenv(v)) throw std::runtime_error(std::string("nano: ") + v + " is set, and Nano has no arena and no n-gram table");
-    plan = nano::plan(nano::layout_of(g), nullptr, NCARD);
+    plan = nano::plan(nano::layout_of(g), nullptr, NCARD, nano_stage_cards());
     {   // the engine's blocks are compiled (model.hpp's nano_mqa, nano_dense, nano_noffn): a file of another pattern is refused
         nano::Plan compiled;
         for (int l = 0; l < NL; ++l)
@@ -1099,7 +1114,9 @@ Model::Model(const std::string& path, Load how, Store* store, const std::string*
         cw.ff0 = s.fe0, cw.ff1 = s.fe1;
         cw.fd0 = s.fd0, cw.fd1 = s.fd1;
         cw.v0 = s.v0, cw.v1 = s.v1;
-        if (cw.nq > NANO_NQ_MAX) throw std::runtime_error("nano: card " + std::to_string(c) + " holds " + std::to_string(cw.nq) + " query heads, the attention takes " + std::to_string(NANO_NQ_MAX));
+        if (cw.nq > NANO_NQ_MAX)
+            throw std::runtime_error("nano: card " + std::to_string(c) + " holds " + std::to_string(cw.nq) + " query heads, the attention takes " +
+                                     std::to_string(NANO_NQ_MAX) + (staged() ? " (a pipeline stage of Nano takes two cards or more: FNX_STAGES)" : ""));
     }
     choose_residency();
     const auto t0 = std::chrono::steady_clock::now();
@@ -1131,8 +1148,6 @@ Model::Model(const std::string& path, Load how, Store* store, const std::string*
 void Model::choose_residency() {
     resident.clear();
     const char* ram_s = std::getenv("FNX_EXPERT_RAM_GIB");
-    if (ram_s && pipe_stage())
-        throw std::runtime_error("nano: FNX_LAYERS: a pipeline stage holds every routed expert of its blocks in VRAM (FNX_EXPERT_RAM_GIB unset)");
     if (!ram_s) {
         if (std::getenv("FNX_EXPERT_PROFILE")) throw std::runtime_error("nano: FNX_EXPERT_PROFILE is set without FNX_EXPERT_RAM_GIB, which it ranks for");
         return;
@@ -1207,7 +1222,7 @@ Mtp::Mtp(const Model& m, const std::string& dir, const std::string& vocab_file) 
     } else {
         own = std::make_unique<Gguf>(dir);
         const nano::Layout dl = nano::layout_of(*own);
-        const nano::Plan p = nano::plan(nano::layout_of(m.g), &dl, NCARD);
+        const nano::Plan p = nano::plan(nano::layout_of(m.g), &dl, NCARD, nano_stage_cards());
         if (p.draft != nano::Draft::FILE) throw std::runtime_error("mtp: " + dir + " is not a draft GGUF of this model");
         // the same checkpoint's: the draft GGUF carries the embeddings and the head it was trained with, byte for byte
         // the main GGUF's (a draft block of another release or fine-tune loads with the same shapes and drafts poorly)
@@ -1227,12 +1242,19 @@ Mtp::Mtp(const Model& m, const std::string& dir, const std::string& vocab_file) 
     const std::string blk = "blk." + std::to_string(m.plan.draft_block) + ".";
     const Tensor& out_w = m.g.t("output.weight");
     cards.resize(NCARD);
-    const int step = ((int) vocab.size() + NCARD - 1) / NCARD;
+    // the draft block on its pipeline stage's cards (the last's, beside the head whose read it takes; every card without
+    // stages), the draft head's vocabulary over them; the other cards hold none of it
+    const Stage& ds = stage(stages().draft);
+    const int step = ((int) vocab.size() + ds.nc - 1) / ds.nc;
     std::vector<std::thread> th;
     std::vector<std::string> errs(NCARD);
     for (int c = 0; c < NCARD; ++c) {
-        cards[c].dv0 = std::min((int) vocab.size(), c * step);
-        cards[c].dv1 = std::min((int) vocab.size(), (c + 1) * step);
+        if (!card_drafts(c)) {
+            cards[c].dev = m.cards[(size_t) c].dev;
+            continue;
+        }
+        cards[c].dv0 = std::min((int) vocab.size(), (c - ds.c0) * step);
+        cards[c].dv1 = std::min((int) vocab.size(), (c - ds.c0 + 1) * step);
         th.emplace_back([&, c] {
             try {
                 MtpCard& mc = cards[c];
