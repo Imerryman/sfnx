@@ -364,22 +364,20 @@ class Tokenizer:
         if b is None:
             if i < 0 or i >= len(self.tokens):
                 raise IndexError("token id %d is outside the vocabulary (%d)" % (i, len(self.tokens)))
-            raw = bytearray()
-            for ch in self.tokens[i]:
-                v = UNICODE_TO_BYTE.get(ch)
-                if v is None:
-                    # An added token spells TEXT rather than byte-mapped bytes: DeepSeek's `｜DSML｜` and `<｜User｜>` use
-                    # U+FF5C and `<｜begin▁of▁sentence｜>` uses U+2581, none of which the byte-level alphabet has a
-                    # character for.  What the model wrote when it emits one is that text, so its bytes are its UTF-8
-                    # bytes (the same thing its ASCII literals like `<think>` already map to).  A token outside the
-                    # alphabet that is not one of the pack's literals (types 3 and 4) is a pack that was not read
-                    # byte-level, and stays an error.
-                    if self.tokens[i] not in self.special_tokens:
-                        raise KeyError("token %d contains a character outside the byte alphabet: %r" % (i, ch))
-                    raw += ch.encode("utf-8")
-                else:
-                    raw.append(v)
-            b = cache[i] = bytes(raw)
+            token = self.tokens[i]
+            outside = [ch for ch in token if ch not in UNICODE_TO_BYTE]
+            if not outside:
+                b = bytes(UNICODE_TO_BYTE[ch] for ch in token)
+            elif token in self.special_tokens:
+                # An added token may spell TEXT rather than byte-mapped bytes: DeepSeek's `｜DSML｜` and `<｜User｜>`
+                # use U+FF5C, `<｜begin▁of▁sentence｜>` U+2581, none of which the byte-level alphabet has.  What the
+                # model wrote when it emits one is that text: its UTF-8, all of it, as HF tokenizers' ByteLevel decoder
+                # reads a token with any character outside the alphabet.
+                b = token.encode("utf-8")
+            else:
+                # any other token outside the alphabet is a pack that was not read byte-level
+                raise KeyError("token %d contains a character outside the byte alphabet: %r" % (i, outside[0]))
+            cache[i] = b
         return b
 
     def decode(self, ids: list[int], errors: str = "replace") -> str:
