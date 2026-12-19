@@ -131,6 +131,9 @@ $(if $(and $(filter 1,$(FNX_27B)),$(filter $(FNX_BIN),$(MAKECMDGOALS))),$(error 
 # name, and the bare make makes the contract's programs, the engine and the encoder
 NANO_BIN := bin/nano_probe bin/nano_contract_test bin/nano_top_test
 NANO_GOALS := nano $(NANO_BIN) bin/sfnx bin/sfnx-vision bin/fnx_run bin/gguf_test bin/sfnx_input_test bin/rope_test ref/fnx_logref ref/fnx_ref
+# ds41 (WP3): the CPU expert pool's programs are model-free; a Nano build makes them too (window 0 runs Nano's experts on
+# the pool)
+NANO_GOALS += bin/cpu_pool_test bin/cpu_pool_bench
 $(if $(and $(filter 0,$(FNX_NANO)),$(filter $(NANO_BIN),$(MAKECMDGOALS))),$(error $(filter $(NANO_BIN),$(MAKECMDGOALS)): make FNX_MODEL=nano))
 $(if $(and $(filter 1,$(FNX_NANO)),$(filter-out $(NANO_GOALS) build/%,$(MAKECMDGOALS))),$(error FNX_MODEL=nano builds $(NANO_GOALS), not $(filter-out $(NANO_GOALS) build/%,$(MAKECMDGOALS))))
 ifeq ($(FNX_NANO),1)
@@ -205,6 +208,21 @@ bin/ff_split_test: tools/ff_split_test.cpp src/ff_split.hpp src/card_split.hpp s
 	mkdir -p bin && g++-14 -O2 -std=c++17 -Wall $(CPU_DEFS) -o $@ tools/ff_split_test.cpp
 bin/split_plan: tools/split_plan.cpp src/ff_split.hpp src/ff_split_gguf.hpp src/card_split.hpp src/model.hpp src/gguf.cpp src/gguf.hpp src/ple_io.hpp build/ncard build/model
 	mkdir -p bin && g++-14 -O2 -std=c++17 -Wall $(CPU_DEFS) -o $@ tools/split_plan.cpp src/gguf.cpp
+# ---- ds41 (WP3): the CPU expert pool on the CPU alone (g++, no CUDA): src/cpu_pool.*, src/numa_arena.*. Its kernels are
+# Broadwell's AVX2 tier; fp-contract off keeps every product and sum where src/cpu_mx_ref.hpp states them (the test holds
+# the kernels to it bit for bit). The test's dequant reference is ggml's MXFP4 to_float, compiled from $(LLAMA)'s
+# ggml-quants.c. bin/cpu_pool_bench loads both sockets' memory bandwidth: a test window's, never beside prod
+CPU_POOL_DEP := src/cpu_pool.cpp src/cpu_pool.hpp src/cpu_mx.inc src/cpu_mx_ref.hpp src/cpu_mailbox.hpp src/numa_arena.cpp \
+                src/numa_arena.hpp src/env.hpp
+CPU_POOL_FLAGS := -O2 -std=c++17 -Wall -mavx2 -mfma -mf16c -ffp-contract=off -pthread
+build/ggml_quants_ref.o: $(GG)/src/ggml-quants.c
+	@mkdir -p build
+	gcc-14 -O2 -std=c11 -c -o $@ $< -I$(GG)/include -I$(GG)/src -I$(GG)/src/ggml-cpu
+bin/cpu_pool_test: tools/cpu_pool_test.cpp $(CPU_POOL_DEP) build/ggml_quants_ref.o
+	mkdir -p bin && g++-14 $(CPU_POOL_FLAGS) -o $@ tools/cpu_pool_test.cpp src/cpu_pool.cpp src/numa_arena.cpp build/ggml_quants_ref.o
+bin/cpu_pool_bench: tools/cpu_pool_bench.cpp $(CPU_POOL_DEP)
+	mkdir -p bin && g++-14 $(CPU_POOL_FLAGS) -o $@ tools/cpu_pool_bench.cpp src/cpu_pool.cpp src/numa_arena.cpp
+# ---- end ds41 (WP3)
 
 # one object per source in build/ (headers tracked by nvcc's own dependency files), so a change recompiles only the
 # objects it touches; every engine program and the lab's library link the same objects (position independent).
