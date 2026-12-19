@@ -125,6 +125,14 @@ nano: $(NANO_BIN) bin/sfnx bin/sfnx-vision bin/fnx_run
 # the lab) does not exist yet: every other goal is refused by name, and the bare make makes the contract's programs
 DS41_BIN := bin/ds41_probe bin/ds41_contract_test
 DS41_GOALS := ds41 $(DS41_BIN) bin/gguf_test bin/sfnx_input_test bin/rope_test
+# ---- ds41 WP7 (kernels I): their unit test on one card, against the CPU reference (src/ds41_ref.hpp) and at the FF
+# slices of ds41::plan's cards for the build's count (tools/ds41_kern_test.cu)
+DS41_BIN += bin/ds41_kern_test
+DS41_GOALS += bin/ds41_kern_test
+bin/ds41_kern_test: build/tool_ds41_kern_test.o build/ds41_kernels.o build/ds41_model.o build/gguf.o
+	@mkdir -p bin
+	$(NVCC) $(NVFLAGS) -o $@ $^
+# ---- ds41 WP7 end
 $(if $(and $(filter 0,$(FNX_DS41)),$(filter $(DS41_BIN),$(MAKECMDGOALS))),$(error $(filter $(DS41_BIN),$(MAKECMDGOALS)): make FNX_MODEL=ds41))
 $(if $(and $(filter 1,$(FNX_DS41)),$(filter-out $(DS41_GOALS) build/%,$(MAKECMDGOALS))),$(error FNX_MODEL=ds41 builds $(DS41_GOALS) (its loader contract: the engine is not written yet), not $(filter-out $(DS41_GOALS) build/%,$(MAKECMDGOALS))))
 ifeq ($(FNX_DS41),1)
