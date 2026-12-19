@@ -95,6 +95,18 @@ constexpr int K2[2][2] = {{0, 12}, {12, 12}};
 constexpr int V2[2][12] = {{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11}, {12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23}};
 constexpr int F2[2][2] = {{0, 2048}, {2048, 4096}};
 constexpr int Q2[2][2] = {{0, 8}, {8, 16}};
+#elif FNX_DS41
+// ds41: no recurrent heads; its 8 attention output groups stand in (one "value head" a "key head": 3 / 3 / 2 on three
+// cards); FF the experts' 2304 (24 blocks a card on three); 64 query heads. Its stages run on four cards (2 groups and
+// 16 heads a card) and two (4 and 32), its FF blocks weighted by each card's room (src/ds41_model.cpp)
+constexpr int K3[3][2] = {{0, 3}, {3, 3}, {6, 2}};
+constexpr int V3[3][3] = {{0, 1, 2}, {3, 4, 5}, {6, 7, -1}};
+constexpr int F3[3][2] = {{0, 768}, {768, 1536}, {1536, 2304}};
+constexpr int Q3[3][2] = {{0, 22}, {22, 43}, {43, 64}};
+constexpr int K2[2][2] = {{0, 4}, {4, 4}};
+constexpr int V2[2][4] = {{0, 1, 2, 3}, {4, 5, 6, 7}};
+constexpr int F2[2][2] = {{0, 1152}, {1152, 2304}};
+constexpr int Q2[2][2] = {{0, 32}, {32, 64}};
 #elif FNX_35B
 constexpr int K3[3][2] = {{0, 6}, {5, 6}, {11, 5}};
 constexpr int V3[3][11] = {{0, 1, 2, 3, 4, 5, 16, 17, 18, 19, 20},

@@ -292,22 +292,6 @@ size_t card_bytes(const TensorDesc& t, Share sh, const CardSplit& s) {
 
 }  // namespace
 
-Layout layout_of(const Gguf& g) {
-    Layout L;
-    L.keys = g.all_keys();
-    L.ints = g.int_keys();
-    L.floats = g.float_keys();
-    L.strs = g.str_keys();
-    L.arrays = g.int_array_keys();
-    for (const auto& [name, t] : g.tensors()) {
-        TensorDesc d;
-        d.type = t.type;
-        for (int k = 0; k < 4; ++k) d.ne[k] = t.ne[k];
-        L.tensors[name] = d;
-    }
-    return L;
-}
-
 std::string Plan::pattern() const {
     std::string s;
     for (const Block& b : blocks) {

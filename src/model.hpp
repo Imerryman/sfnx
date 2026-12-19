@@ -23,11 +23,11 @@ namespace fnx {
 constexpr int NCARD = FNX_NCARD;
 // the model a build is for (make FNX_MODEL=27b: Qwen3.8-27B, dense, src/s27.*; the default: Flash-Next). Unset is a
 // build made outside the Makefile, as with FNX_NCARD
-#if !defined(FNX_27B) || !defined(FNX_35B) || !defined(FNX_NANO)
-#error "FNX_27B, FNX_35B or FNX_NANO is unset: build through the Makefile (make FNX_MODEL=fnx, 35b, 27b or nano)"
+#if !defined(FNX_27B) || !defined(FNX_35B) || !defined(FNX_NANO) || !defined(FNX_DS41)
+#error "FNX_27B, FNX_35B, FNX_NANO or FNX_DS41 is unset: build through the Makefile (make FNX_MODEL=fnx, 35b, 27b, nano or ds41)"
 #endif
-#if FNX_27B + FNX_35B + FNX_NANO > 1
-#error "more than one of FNX_27B, FNX_35B and FNX_NANO is set"
+#if FNX_27B + FNX_35B + FNX_NANO + FNX_DS41 > 1
+#error "more than one of FNX_27B, FNX_35B, FNX_NANO and FNX_DS41 is set"
 #endif
 #if FNX_NANO
 }  // namespace fnx
@@ -67,6 +67,21 @@ constexpr int N = 2048, HC = 4, D = N * HC, LR = 256;
 constexpr int NL = 40, NEXP = 256, TOPK = 8, FF = 512, FF_SH = 512;
 constexpr int NKH = 16, NVH = 32, HS = 128;            // recurrent: key heads, value heads, head size
 constexpr int NQH = 16, NKVH = 2, HD = 256, NROT = 64; // attention
+#elif FNX_DS41
+}  // namespace fnx
+#include "ds41_model.hpp"
+namespace fnx {
+// DeepSeek-V4.1-Flash (src/ds41_model.hpp holds its shapes, its loader's contract and its stage plan; no engine yet, so
+// the build makes the contract's programs): the names the shared code reads, in ds41's terms. It has no recurrent
+// mixer: its 8 attention output groups stand in as NKH / NVH, so card_split.hpp's rule deals them as ds41 splits them.
+// HC, D and LR are the shared hyper-connection kernels' (four streams of N, as the 27B's; ds41's mixes are its own,
+// with Sinkhorn); NKVH, HD and NROT the shared attention kernels', never launched: ds41's one K=V row is 512 wide
+// (ds41::HD), its own kernels'
+constexpr int N = ds41::N, HC = ds41::HC, D = N * HC, LR = 320;
+constexpr int NL = ds41::NL, NEXP = ds41::NEXP, TOPK = ds41::TOPK, FF = ds41::FF, FF_SH = ds41::FF;
+constexpr int NKH = ds41::NGRP, NVH = ds41::NGRP, HS = 128;
+constexpr int NQH = ds41::NQH, NKVH = 2, HD = 256, NROT = 64;
+static_assert(D == ds41::D, "four streams of N");
 #else
 constexpr int N = 2560, HC = 4, D = N * HC, LR = 320;
 constexpr int NL = 48, NEXP = 512, TOPK = 10, FF = 640, FF_SH = 640;
@@ -97,6 +112,8 @@ constexpr int SH_MAXF = FF_CARD_MAX > 256 ? FF_CARD_MAX : 256;
 
 #if FNX_NANO
 inline bool is_attn(int l) { return nano_mqa(l); }
+#elif FNX_DS41
+inline bool is_attn(int) { return true; }   // every block attends (the window, and from block 2 compressed rows)
 #else
 inline bool is_attn(int l) { return (l + 1) % 4 == 0; }
 #endif
