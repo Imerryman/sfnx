@@ -142,6 +142,17 @@ class Pack(Bounded):
                     self.assertEqual(tok.encode(item["text"], parse_special=True), item["ids"])
                     self.assertEqual(tok.decode(item["ids"], errors="strict"), item["text"])
 
+    def test_the_serve_config(self):
+        """serve/sfnx-ds41.json: keys the front end takes, the main file's first shard, this pack, six cards."""
+        from front.server import check_config_keys, engine_args, read_config
+        cfg = read_config(ROOT / "serve/sfnx-ds41.json")
+        check_config_keys(cfg, "serve/sfnx-ds41.json")
+        args = engine_args(cfg)
+        self.assertTrue(args[args.index("--native") + 1].endswith(
+            "/DeepSeek-1214-UD-Q4_K_XL/UD-Q4_K_XL/DeepSeek-V4.1-Flash-1214-UD-Q4_K_XL-00001-of-00009.gguf"))
+        self.assertEqual((cfg["tokenizer"], cfg["gpu"]), ("data/tokenizer-ds41", [0, 1, 2, 3, 4, 5]))
+        self.assertIs(template_profile(ChatTemplate(ROOT / cfg["tokenizer"] / "chat_template.jinja")), DS41)
+
     def test_the_template_caps(self):
         caps = pack()[1].caps
         for key in ("supports_tools", "supports_tool_calls", "supports_parallel_tool_calls", "supports_system_role"):
