@@ -178,6 +178,15 @@ its contract's programs and tests, and refuses every other program by name.
   reference tools link `llama.cpp-nano/`. Its tokenizer is llama.cpp's, so a prompt is `llama-tokenize -m MODEL
   --ids -p TEXT` through `tools/ids_prompt.py`: `ref/nano1.bin` (21 tokens of plain text, no chat template),
   `ref/nano_edit1.bin` (a code edit in its chat template, 641 tokens) and `ref/nano_long6k.bin` (5,999 tokens). The checks: [docs/verification.md](verification.md#mistral-5-nano).
+- **The pipeline prototype** (this branch, `src/pipe.hpp`; decode windows only, never run on hardware yet): `FNX_LAYERS=lo,hi`
+  loads and runs blocks `[lo, hi)` (the head and the draft block on the last stage), and `FNX_PIPE_SHM` names the
+  `/dev/shm` file through which a stage's card 0 hands each window's three streams (its last block's pending write
+  folded in) to the next stage's cards. A stage has no prompt path, batched `step()` or saved states.
+  `tools/fnx_pipe.cpp` (the lab's replay driver, on branch nano-pipe) replays a run recorded with `FNX_REC=FILE` (`bin/fnx_run MODEL lanes_decode DRAFT N RUN...`
+  records batched decoding) on both stages, lane groups interleaved; `FNX_GRAPH_SLOTS=1..4` keeps that many graphs a
+  window size so alternating groups do not capture again. `FNX_NANO_TWINS=0` drops the prompt path's twin buffers
+  (~1 GiB a card: the whole model on four cards with two of 16 GB). `FNX_PROBE_STAGES=k,..` makes `bin/nano_probe`
+  print each split's weights a card.
 
 ## Engine settings
 
