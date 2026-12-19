@@ -4,6 +4,7 @@
 //   - whole batches at DeepSeek's shape (5120 -> 2304 -> 5120, SwiGLU clamped at 10) and Nano's (768 -> 4096 -> 768,
 //     relu(16 tanh(x/16))^2), on one part and on two, bit for bit against the scalar reference at 1, 2, 4, 8 and 18
 //     threads, every gate / up split and several down bands, with the entries in other orders;
+//   - batches back to back through an oversubscribed pool, workers sleeping or spinning between them (the handoff);
 //   - the same batches against the f32 math of the dequantized weights (ggml's MXFP4 to_float, $LLAMA's
 //     ggml-quants.c): the tolerance;
 //   - the mailbox through FakeDevice: sequence numbers over slots and tags, self-answered calls, two stages at once,
@@ -532,6 +533,35 @@ void test_batches(const Model& M, NumaArena& A, const std::vector<TB>& bs, const
     }
 }
 
+// back-to-back batches through one pool with more threads than the box has CPUs, its workers sleeping after every
+// batch (spin 0) and spinning (spin 20 ms): every handoff from a batch to the next (the generation, the ticket, the
+// sleepers' wake) under preemption, a worker waking late for a batch already done included; each result bit for bit
+void test_back_to_back(const Model& M, NumaArena& A, const std::vector<TB>& bs, const std::vector<Out>& want) {
+    const size_t no = (size_t) M.s.n_out;
+    const std::string tag = std::string(M.name) + ", " + std::to_string(A.parts()) + " part(s), back to back";
+    const int pick[4] = {0, 1, 0, 4};   // the small batches: 1 row x 1 expert, 2 x 2, 1 x 1, 6 rows x 8 one-row experts
+    for (int spin : {0, 20000}) {
+        PoolOpts po;
+        po.threads = 18;
+        po.spin_us = spin;
+        CpuPool pool(A, po);
+        int bad = 0, runs = 0;
+        for (int k = 0; k < 600; ++k) {
+            const int i = pick[k % 4];
+            const TB& b = bs[(size_t) i];
+            std::vector<int> id(b.ent.size());
+            for (size_t q = 0; q < id.size(); ++q) id[q] = (int) q;
+            const Out got = run_pool(pool, M, b, id);
+            ++runs;
+            std::string why;
+            if (!compare(got, want[(size_t) i], A.parts(), no, why) && bad++ < 3)
+                fail(tag + ", workers spinning " + std::to_string(spin) + " us, batch " + std::to_string(k) + ": " + why);
+        }
+        if (!bad)
+            ok(tag + ": " + std::to_string(runs) + " batches bit for bit, 18 threads a part, workers spinning " + std::to_string(spin) + " us");
+    }
+}
+
 // ---------------------------------------------------------------- the f32 math of the dequantized weights
 double act_f64(Act a, double lim, double g, double u) {
     if (a == Act::SWIGLU) {
@@ -870,6 +900,14 @@ void test_calibration(NumaArena& A, float lim) {
 int main(int argc, char** argv) {
     (void) argc;
     (void) argv;
+    // a hang (a lost wake, a job never claimed) fails the test rather than holding the shared build lock: the whole
+    // test takes about a minute on a busy box
+    std::thread([] {
+        std::this_thread::sleep_for(std::chrono::seconds(900));
+        std::printf("FAIL: cpu_pool_test still running after 900 s (a hang?)\n");
+        std::fflush(stdout);
+        std::_Exit(2);
+    }).detach();
     try {
         const Topology topo = topology();
         std::printf("cpu_pool_test: CPUs on nodes");
@@ -912,6 +950,7 @@ int main(int argc, char** argv) {
                 for (const TB& b : bs) want.push_back(reference(*M, *A, b));
                 const std::vector<int> th = parts == 1 ? std::vector<int>{1, 2, 4, 8, 18} : std::vector<int>{1, 2, 4, 9};
                 test_batches(*M, *A, bs, want, th);
+                if (M == &mnano && parts == 2) test_back_to_back(*M, *A, bs, want);
                 if (parts == 2) {
                     std::vector<Out> got;
                     {

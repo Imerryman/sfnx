@@ -296,7 +296,7 @@ void CpuPool::worker(int p, int cpu) {
 // generation changed, so it never takes a job of this one (Maya's ds4_pool.hpp design, MIT)
 void CpuPool::work(int p, uint32_t g) {
     Part& Q = *part_[(size_t) p];
-    const int n = Q.njobs.load(std::memory_order_relaxed);
+    const int n = Q.njobs.load(std::memory_order_acquire);
     int local = 0;
     for (;;) {
         uint64_t t = Q.ticket.load(std::memory_order_acquire);
@@ -311,6 +311,13 @@ void CpuPool::work(int p, uint32_t g) {
 }
 
 uint32_t CpuPool::run(const Batch& b) {
+    // one batch at a time: the pool holds one batch's plan and counters (Maya #1421: two callers at once mixed their
+    // batches). A second caller is a bug in the caller, so it throws rather than waits
+    if (busy_.exchange(true, std::memory_order_acquire)) throw std::logic_error("CpuPool::run: called from two threads at once");
+    struct Idle {
+        std::atomic<bool>& f;
+        ~Idle() { f.store(false, std::memory_order_release); }
+    } idle{busy_};
     const ExpertShape& s = a_.shape();
     Plan& P = *plan_;
     auto bad = [](const std::string& m) { throw std::runtime_error("CpuPool::run: " + m); };
@@ -382,10 +389,15 @@ uint32_t CpuPool::run(const Batch& b) {
     const uint32_t g = gen_;
     for (int p = 0; p < parts(); ++p) {
         Part& Q = *part_[(size_t) p];
-        Q.njobs.store(P.jobs[p], std::memory_order_relaxed);
+        // the ticket first, to this generation with no job left (Maya's ds4_pool.hpp start(), MIT): a worker that woke
+        // late for the last batch (it read the old gen, then stalled) and reads the new job count below then finds a
+        // ticket of another generation and takes nothing. Stored after the count, the old ticket (its last batch's
+        // count) could pass the new count's bound, and that worker run a job of this plan under the old generation
+        Q.ticket.store((uint64_t) g << 32 | 0x7fffffffu, std::memory_order_seq_cst);
         Q.done.store(0, std::memory_order_relaxed);
         Q.prep.store(0, std::memory_order_relaxed);
-        Q.ticket.store((uint64_t) g << 32, std::memory_order_relaxed);
+        Q.njobs.store(P.jobs[p], std::memory_order_release);   // (work() reads it with acquire: then the ticket above too)
+        Q.ticket.store((uint64_t) g << 32, std::memory_order_release);
         Q.gen.store(g, std::memory_order_release);
     }
     // (the store above, then the sleepers' count: a worker going to sleep counts itself first, then rereads gen)
@@ -397,7 +409,12 @@ uint32_t CpuPool::run(const Batch& b) {
             Q.cv.notify_all();
         }
     }
+    // the caller's jobs in the workers' rounding (to nearest, no flush to zero), whatever its own MXCSR, so the bits
+    // never depend on which thread ran a job
+    const unsigned csr = _mm_getcsr();
+    fp_default();
     work(0, g);
+    _mm_setcsr(csr);
     for (int p = 0; p < parts(); ++p) {
         Part& Q = *part_[(size_t) p];
         spin_until(Q.done, P.jobs[p]);

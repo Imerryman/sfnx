@@ -52,7 +52,7 @@ struct PoolOpts {
     // each part's CPUs, in pinning order (tests; WP6 to keep cores for other threads); empty: the node's cores, then
     // their SMT siblings when threads asks for more
     std::vector<std::vector<int>> cpus;
-    int caller_cpu = -1;   // the CPU run()'s thread is pinned to (MbService's): no part-0 worker is put on its core
+    int caller_cpu = -1;   // the CPU run()'s thread is pinned to (MbService's): no part-0 worker is put on that CPU
     int spin_us = 20000;   // an idle worker spins this long after its last job, then sleeps
     int gu_split = 0;      // gate / up jobs an FF block: 1, 2 or 4 (0: 2 when a batch has 2 entries or fewer, else 1)
     int dn_rows = 0;       // output rows a down job: a multiple of 8 (0: n_out over 32 jobs, at least 64)
@@ -71,7 +71,8 @@ public:
     CpuPool& operator=(const CpuPool&) = delete;
 
     // computes the batch (the calling thread works in part 0; one batch at a time) and returns the mask of window
-    // rows written. Throws on a malformed batch (the mailbox service checks requests before they get here)
+    // rows written. Throws on a malformed batch (the mailbox service checks requests before they get here), and
+    // std::logic_error when another thread is in run() already
     uint32_t run(const Batch& b);
     const NumaArena& arena() const { return a_; }
     int parts() const { return (int) part_.size(); }
@@ -96,6 +97,7 @@ private:
     Last last_;
     uint32_t gen_ = 0;
     std::atomic<bool> quit_{false};
+    std::atomic<bool> busy_{false};   // run() in progress
     void worker(int p, int cpu);
     void work(int p, uint32_t gen);
     void job(int p, int j);
