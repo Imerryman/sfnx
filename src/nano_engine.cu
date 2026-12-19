@@ -8,6 +8,7 @@
 #include "env.hpp"
 #include "peer_probe.hpp"
 #include "pf_common.cuh"
+#include "pipe.hpp"
 
 #include <cuda_runtime.h>
 
@@ -216,6 +217,68 @@ void latent_up(CardBuf& b, const LayerW& L, int T, float eps) {
     mv(b, L.lat_up, b.latq, b.lato, N, T);
 }
 
+// the pipeline prototype's hand-off (pipe.hpp). The sending stage's card 0 after its last block, that block's pending
+// write folded into the streams (nano_hc without a read, the same arithmetic the next block's read would do first): each
+// row's three streams into the window's slot of the shared host memory; the last block to finish (each block's stores
+// fenced at system scope before it counts) stores the window's number in the slot's flag, a release at system scope
+__global__ void nano_pipe_send_k(const float* Rs, float* rows, unsigned* flags, const int* seq, int T, unsigned* count) {
+    const unsigned s = (unsigned) *seq;
+    float4* dst = (float4*) (rows + (size_t) (s % PIPE_SLOTS) * MAXT * PIPE_ROW);
+    const float4* src = (const float4*) Rs;
+    const int n4 = T * PIPE_ROW / 4;
+    for (int e = blockIdx.x * blockDim.x + threadIdx.x; e < n4; e += gridDim.x * blockDim.x) dst[e] = src[e];
+    __threadfence_system();
+    __syncthreads();
+    if (threadIdx.x == 0 && atomicAdd(count, 1u) + 1u == gridDim.x) {
+        *count = 0u;
+        __threadfence_system();
+        unsigned* f = flags + (s % PIPE_SLOTS) * 32;
+        asm volatile("st.release.sys.u32 [%0], %1;" ::"l"(f), "r"(s) : "memory");
+    }
+}
+// the receiving stage's cards before their first block: the window's rows from its slot once its flag holds the window's
+// number (an acquire at system scope), into the streams; a flag that does not come in PIPE_WAIT_S sets PIPE_ERR and
+// leaves the streams as they were (the window runs to its end, verify throws)
+__global__ void nano_pipe_recv_k(const unsigned* flags, const float* rows, float* Rs, const int* seq, int T, unsigned* err) {
+    __shared__ int ok;
+    const unsigned s = (unsigned) *seq;
+    if (threadIdx.x == 0) {
+        const unsigned* f = flags + (s % PIPE_SLOTS) * 32;
+        unsigned long long t0, t;
+        asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t0));
+        ok = 0;
+        for (;;) {
+            unsigned v;
+            asm volatile("ld.acquire.sys.u32 %0, [%1];" : "=r"(v) : "l"(f) : "memory");
+            if (v == s) {
+                ok = 1;
+                break;
+            }
+            asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t));
+            if (t - t0 > PIPE_WAIT_S * 1000000000ull) {
+                atomicOr(err, PIPE_ERR);
+                break;
+            }
+            __nanosleep(128);
+        }
+    }
+    __syncthreads();
+    if (!ok) return;
+    const float4* src = (const float4*) (rows + (size_t) (s % PIPE_SLOTS) * MAXT * PIPE_ROW);
+    float4* dst = (float4*) Rs;
+    const int n4 = T * PIPE_ROW / 4;
+    for (int e = blockIdx.x * blockDim.x + threadIdx.x; e < n4; e += gridDim.x * blockDim.x) dst[e] = __ldcv(src + e);
+}
+static_assert(PIPE_ROW == NANO_ROW && PIPE_ROW % 4 == 0, "the hand-off carries a window row's three streams, in float4s");
+void nano_pipe_send(CardBuf& b, int T) {
+    nano_pipe_send_k<<<64, 256, 0, b.st>>>(b.Rs, b.pipe_rows, b.pipe_flags, b.pipe_seq, T, b.pipe_cnt);
+    ck(cudaGetLastError(), "pipe send");
+}
+void nano_pipe_recv(CardBuf& b, int T) {
+    nano_pipe_recv_k<<<64, 256, 0, b.st>>>(b.pipe_flags, b.pipe_rows, b.Rs, b.pipe_seq, T, b.err);
+    ck(cudaGetLastError(), "pipe receive");
+}
+
 // a card's row buffers (NANO_PFR rows: a window's or a prompt chunk's), its streams, scratch and ring buffers: the
 // engine's own set and, for a prompt pass's second chunk, its twin (cbh_)
 void alloc_rows(CardBuf* b, const CardW& w, int max_ctx, int c) {
@@ -361,11 +424,11 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
         b->hsnap.assign(NL, nullptr);
         const size_t snap_floats = (size_t) (MAXT - 1) * state_floats(w);
         int n_rec = 0;
-        for (int l = 0; l < NL; ++l) n_rec += is_attn(l) ? 0 : 1;
+        for (int l = 0; l < NL; ++l) n_rec += is_attn(l) || !pipe_has(l) ? 0 : 1;   // a pipeline stage's GDP blocks (pipe.hpp)
         b->snap_block = dalloc<float>(snap_floats * n_rec);
         b->snap_block_bytes = snap_floats * n_rec * sizeof(float);
         for (int l = 0, k = 0; l < NL; ++l)
-            if (!is_attn(l)) {
+            if (!is_attn(l) && pipe_has(l)) {
                 b->S[l] = dalloc<float>(state_floats(w));
                 b->chist[l] = dalloc<float>((size_t) 2 * 3 * w.conv_ch());
                 b->snap[l] = b->snap_block + snap_floats * k++;
@@ -378,7 +441,8 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
         for (int c = 0; c < NCARD; ++c) devs.push_back(m.cards[(size_t) c].dev);
         for (const std::string& line : peer_report(probe_peer_stores(devs), NCARD)) std::fprintf(stderr, "%s\n", line.c_str());
     }
-    for (int c = 0; c < NCARD; ++c) {   // a prompt pass's second chunk: its own rows, scratch, stream and ring
+    // a prompt pass's second chunk: its own rows, scratch, stream and ring (none in a pipeline stage: no prompt path)
+    for (int c = 0; c < NCARD && !pipe_stage(); ++c) {
         CardBuf* t = new CardBuf();
         own([t] { delete t; });   // after alloc_rows' own releases (they run in reverse)
         t->dev = m.cards[(size_t) c].dev;
@@ -390,10 +454,12 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
         ck(cudaSetDevice(cb_[0]->dev), "cudaSetDevice");
         unsigned* rc = dalloc<unsigned>((size_t) 2 * NL * NEXP);
         ck(cudaMemset(rc, 0, (size_t) 2 * NL * NEXP * sizeof(unsigned)), "route counts");
-        cb_[0]->route_cnt = cbh_[0]->route_cnt = rc;
+        cb_[0]->route_cnt = rc;
+        if (!cbh_.empty()) cbh_[0]->route_cnt = rc;
     }
     for (int c = 0; c < NCARD; ++c)
         for (auto* set : {&cb_, &cbh_}) {
+            if (set->empty()) continue;   // a pipeline stage's twins (none)
             CardBuf& b = *(*set)[c];
             const CardBuf& n = *(*set)[(c + 1) % NCARD];
             b.r3.next_in = n.r3.in;
@@ -406,7 +472,22 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
             b.pfr.next_dev = n.dev;
             b.pfr.plan = pf_ring_plan(NCARD, c);
         }
-    prefill_alloc();
+    // a pipeline stage's hand-off (pipe.hpp): its window number and block count on each card, the shared slots at the
+    // address every card uses (UVA); no prompt path
+    if (pipe_stage()) {
+        PipeShm* ps = pipe_shm();
+        for (CardBuf* b : cb_) {
+            ck(cudaSetDevice(b->dev), "cudaSetDevice");
+            b->pipe_seq = dalloc<int>(1);
+            b->pipe_cnt = dalloc<unsigned>(1);
+            b->pipe_flags = &ps->flag[0][0];
+            b->pipe_rows = &ps->rows[0][0];
+        }
+        std::fprintf(stderr, "nano: pipeline stage: blocks %d..%d%s%s, hand-off through %s\n", pipe_range().lo, pipe_range().hi - 1,
+                     pipe_first() ? ", embeds the tokens" : "", pipe_last() ? ", runs the head (and the draft block)" : "", std::getenv("FNX_PIPE_SHM"));
+    } else {
+        prefill_alloc();
+    }
     // the K/V pool: as many pages as every card's free VRAM holds beside FNX_KV_RESERVE_MIB (default 1024), at least the
     // whole context and the extra lanes' blocks. A page: NANO_PP positions of the eight MQA blocks and the draft block,
     // K, V and the indexer's key, f16 (every card holds all of it: 11.5 KB a position)
@@ -456,6 +537,7 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
     }
     lanes_.emplace_back();
     for (int i = n_pages; i-- > 0;) free_pages_.push_back(i);   // taken from the back: low pages first
+    if (rec_on()) rec_line("E " + std::to_string(max_ctx) + " " + std::to_string(lanes));
 }
 
 // the ring words' 16-bit tags (s27_ring3.cuh) wrap every 256 tags: every card idle, every buffer zeroed each time the
@@ -546,7 +628,7 @@ int Engine::lane_block_pages() const {
         const CardW& w = m_.cards[(size_t) c];
         size_t bytes = 256 * 64;   // alignment
         for (int l = 0; l < NL; ++l)
-            if (!is_attn(l)) bytes += state_floats(w) * 4 + (size_t) 2 * 3 * w.conv_ch() * 4 + 512;
+            if (!is_attn(l) && pipe_has(l)) bytes += state_floats(w) * 4 + (size_t) 2 * 3 * w.conv_ch() * 4 + 512;
         const size_t page = NANO_PAGE * sizeof(__half);
         n = std::max(n, (int) ((bytes + page - 1) / page));
     }
@@ -587,13 +669,14 @@ int Engine::add_lane() {
         L.S.assign(NL, nullptr);
         L.chist.assign(NL, nullptr);
         for (int l = 0; l < NL; ++l)
-            if (!is_attn(l)) {
+            if (!is_attn(l) && pipe_has(l)) {
                 L.S[l] = (float*) take(state_floats(w) * 4);
                 L.chist[l] = (float*) take((size_t) 2 * 3 * w.conv_ch() * 4);
             }
         L.ctl = dalloc<int>(2);
         b.lanes.push_back(L);
     }
+    if (rec_on()) rec_line("A " + std::to_string((int) lanes_.size() - 1));
     return (int) lanes_.size() - 1;
 }
 
@@ -624,7 +707,7 @@ std::vector<std::pair<char*, size_t>> state_pieces(CardBuf& b, const CardW& w, b
                                                    const std::vector<int>& pages) {
     std::vector<std::pair<char*, size_t>> v;
     for (int l = 0; l < NL; ++l)
-        if (!is_attn(l)) {
+        if (!is_attn(l) && pipe_has(l)) {
             v.emplace_back((char*) b.S[l], state_floats(w) * sizeof(float));
             v.emplace_back((char*) (b.chist[l] + (size_t) hist_half * 3 * w.conv_ch()), (size_t) 3 * w.conv_ch() * sizeof(float));
         }
@@ -684,7 +767,7 @@ void Engine::nano_layers(int TA, int TB, bool lanes, const GdnFn& gdn, bool dump
         if (dumps) dump_dev(name, layer, p, T, n);
     };
     auto rows_of = [&](CardBuf& b) {
-        const int* const* lr = b.lane_rows[(size_t) T];
+        const int* const* lr = b.lane_rows[gtab_];   // the batched window's graph slot (engine_common.cu graph_pick)
         return lanes ? LaneRows{lr, lr + MAXT} : LaneRows{};
     };
     int pl = -1;        // the block whose write is pending
@@ -701,12 +784,17 @@ void Engine::nano_layers(int TA, int TB, bool lanes, const GdnFn& gdn, bool dump
         p.u2 = pffn && nano_moe(pl) ? b.lato : nullptr;
         return p;
     };
+    // a pipeline stage (pipe.hpp): its blocks only, the streams from the stage before (its last pending write folded in)
+    const int lo = pipe_range().lo, hi = pipe_range().hi;
+    if ((lo > 0 || hi < NL) && (!head || TB)) throw std::runtime_error("nano_layers: a pipeline stage runs windows only (no prompt path)");
     stage_marks().k = 0;
     each([&](int c, CardBuf& b, const CardW&) {
         stage_mark(mk(c), b, "start");
-        nano_streams_init(b.R, b.Rs, T, b.st);
+        if (lo > 0) nano_pipe_recv(b, T);
+        else nano_streams_init(b.R, b.Rs, T, b.st);
+        if (lo > 0) stage_mark(mk(c), b, "pipe receive");
     });
-    for (int l = 0; l < NL; ++l) {
+    for (int l = lo; l < hi; ++l) {
         const bool moe = nano_moe(l), ffn = !nano_noffn(l);
         each([&](int c, CardBuf& b, const CardW& w) {
             const LayerW& L = w.L[(size_t) l];
@@ -776,6 +864,16 @@ void Engine::nano_layers(int TA, int TB, bool lanes, const GdnFn& gdn, bool dump
         dd("ffn_out", l, cb_[0]->bo, NANO_BO);
         pl = l, pffn = true;
     }
+    if (hi < NL) {   // the stage after runs the rest and the head: card 0 (every card holds the same streams) folds the
+                     // pending write in and hands the streams on
+        CardBuf& b = *cb_[0];
+        ck(cudaSetDevice(b.dev), "set");
+        const Write p = pending(b, m_.cards[0]);
+        if (p.mix) nano_hc(b.Rs, p.mix, p.wr, b.bo, NANO_BO, p.u2, NanoRead{}, NanoRead{}, 0, T, eps, b.st);
+        nano_pipe_send(b, T);
+        stage_mark(mk(0), b, "pipe send");
+        return;
+    }
     each([&](int c, CardBuf& b, const CardW& w) {
         const Write p = pending(b, w);
         const NanoRead r0{w.hc_head, w.out_norm, b.hfin, b.xq, b.xtq, b.xtd};
@@ -806,8 +904,8 @@ void Engine::enqueue_batch(const std::vector<int>& lanes) {
     enqueue_layers(
         T, true,
         [&](CardBuf& b, const CardW& w, const LayerW& L, int l) {
-            float** rec = b.lane_gdn[(size_t) T];
-            const GdnLanes gl{rec + (size_t) l * MAXT, rec + (size_t) (NL + l) * MAXT, b.lane_rows[(size_t) T]};
+            float** rec = b.lane_gdn[gtab_];
+            const GdnLanes gl{rec + (size_t) l * MAXT, rec + (size_t) (NL + l) * MAXT, b.lane_rows[gtab_]};
             gdp_core_lanes(b.gin, L.conv, L.dt_bias, L.ssm_a, L.ssm_norm, b.xq, b.xtq, b.xtd, gl, w.ngh, T, m_.eps, b.st);
         },
         false);
@@ -822,10 +920,10 @@ void Engine::enqueue_rows(const std::vector<int>& lanes, const std::vector<int>&
     enqueue_layers(
         sg.T, true,
         [&](CardBuf& b, const CardW& w, const LayerW& L, int l) {
-            float** rec = b.lane_gdn[(size_t) sg.T];
+            float** rec = b.lane_gdn[gtab_];
             for (const RowGroup& g : sg.groups) {
-                const GdnLanes gl{rec + (size_t) l * MAXT + g.s0, rec + (size_t) (NL + l) * MAXT + g.s0, b.seg_ctl[(size_t) sg.T] + g.s0,
-                                  b.seg_row0[(size_t) sg.T] + g.s0, b.snap[(size_t) l], b.hsnap[(size_t) l]};
+                const GdnLanes gl{rec + (size_t) l * MAXT + g.s0, rec + (size_t) (NL + l) * MAXT + g.s0, b.seg_ctl[gtab_] + g.s0,
+                                  b.seg_row0[gtab_] + g.s0, b.snap[(size_t) l], b.hsnap[(size_t) l]};
                 gdp_core_segs(b.gin, L.conv, L.dt_bias, L.ssm_a, L.ssm_norm, b.xq, b.xtq, b.xtd, gl, g.n, g.count, w.ngh, m_.eps, b.st);
             }
         },
@@ -833,6 +931,8 @@ void Engine::enqueue_rows(const std::vector<int>& lanes, const std::vector<int>&
 }
 
 void Engine::mtp_attach(const Mtp& mtp) {
+    if (rec_on()) rec_line("M");
+    if (pipe_stage() && !pipe_last()) throw std::runtime_error("mtp_attach: the draft block runs on the pipeline's last stage");
     if (mtp.cards.size() != (size_t) NCARD) throw std::runtime_error("mtp_attach: the draft block is not on every card");
     mtp_ = &mtp;
     for (int c = 0; c < NCARD; ++c) {

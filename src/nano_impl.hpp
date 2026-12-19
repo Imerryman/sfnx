@@ -103,9 +103,14 @@ struct CardBuf {
     struct GraphSlot {
         cudaGraphExec_t exec = nullptr;
         std::vector<int> key;
+        unsigned long long used = 0;   // when it last ran (engine_common.cu graph_pick: the least recently run)
     };
-    std::vector<GraphSlot> win_graphs = std::vector<GraphSlot>(MAXT + 1), mtp_graphs = std::vector<GraphSlot>(MAXT + 1),
-                           batch_graphs = std::vector<GraphSlot>(MAXT + 1);
+    // GSLOTS slots a size, [s * (MAXT + 1) + T] (engine_common.cu graph_slot): FNX_GRAPH_SLOTS of them used (default 1, one
+    // graph a size at [T]), so windows that alternate between lane sets (the pipeline prototype's lane groups) keep a
+    // graph each; a batched slot's lane tables below are indexed alike
+    static constexpr int GSLOTS = 4;
+    std::vector<GraphSlot> win_graphs = std::vector<GraphSlot>((MAXT + 1) * GSLOTS), mtp_graphs = std::vector<GraphSlot>((MAXT + 1) * GSLOTS),
+                           batch_graphs = std::vector<GraphSlot>((MAXT + 1) * GSLOTS);
     std::vector<std::vector<GraphSlot>> mtp_lane_graphs;   // FNX_DRAFT_GRAPHS=1: [lane][T] (engine_impl.hpp)
     // a prompt pass of two chunks (Engine::nano_layers): this set's mixer of layer l done
     std::vector<cudaEvent_t> pass_ev;
@@ -121,11 +126,11 @@ struct CardBuf {
         unsigned seq = 0;
     } pfr;
     int rows = 0;   // a prompt pass's chunk on this set: its rows
-    std::vector<const int**> lane_rows = std::vector<const int**>(MAXT + 1, nullptr);
-    std::vector<float**> lane_gdn = std::vector<float**>(MAXT + 1, nullptr);
+    std::vector<const int**> lane_rows = std::vector<const int**>((MAXT + 1) * GSLOTS, nullptr);
+    std::vector<float**> lane_gdn = std::vector<float**>((MAXT + 1) * GSLOTS, nullptr);
     int* row_pos = nullptr;
-    std::vector<const int**> seg_ctl = std::vector<const int**>(MAXT + 1, nullptr);
-    std::vector<int*> seg_row0 = std::vector<int*>(MAXT + 1, nullptr);
+    std::vector<const int**> seg_ctl = std::vector<const int**>((MAXT + 1) * GSLOTS, nullptr);
+    std::vector<int*> seg_row0 = std::vector<int*>((MAXT + 1) * GSLOTS, nullptr);
     CopyJob* rows_commit_jobs = nullptr;
     CopyJob* commit_jobs = nullptr;
     cudaEvent_t commit_ev = nullptr, rows_commit_ev = nullptr;
@@ -141,6 +146,12 @@ struct CardBuf {
     // step's h)
     float *mtp_cat = nullptr, *mtp_x = nullptr, *mtp_res = nullptr, *mtp_out = nullptr;
     void* mtp_catq = nullptr;
+    // the pipeline prototype (pipe.hpp): this window's number (uploaded with ctl), the hand-off's block count (card 0 of
+    // a stage that sends), the shared slots' flags and rows as this card addresses them
+    int* pipe_seq = nullptr;
+    unsigned* pipe_cnt = nullptr;
+    unsigned* pipe_flags = nullptr;
+    float* pipe_rows = nullptr;
 };
 
 // what engine_common.cu reads of this model (engine_parts.hpp says what each is)
@@ -163,6 +174,7 @@ inline const char* window_error(unsigned err, bool draft) {
     if (err & 1u) return "a ring sum timed out";
     if (err & 2u) return "a ring sum met a NaN or inf (or a value past fp16's range)";
     if (err & 16u) return draft ? "the draft layer's logits hold a NaN or inf" : "the head's logits hold a NaN or inf";
+    if (err & 128u) return "the rows from the pipeline's stage before did not come (FNX_LAYERS, FNX_PIPE_SHM)";
     if (err) return "an error bit no message names";
     return nullptr;
 }

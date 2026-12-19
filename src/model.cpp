@@ -8,6 +8,7 @@
 #include "store.hpp"
 #if FNX_NANO
 #include "nano_kernels.hpp"
+#include "pipe.hpp"
 #endif
 
 #include <cuda_runtime.h>
@@ -796,14 +797,16 @@ void free_mtp_cards(std::vector<MtpCard>& cards) {
 }
 
 #if FNX_NANO
-// Mistral 5 Nano's blocks: stage group l is block l's tensors (blk.40, the draft block, is the Mtp's), group NL the head's
+// Mistral 5 Nano's blocks: stage group l is block l's tensors (blk.40, the draft block, is the Mtp's), group NL the head's.
+// A pipeline stage (pipe.hpp, FNX_LAYERS) reads its own blocks, and the head only on the last stage (other groups empty)
 std::vector<Stager::Group> nano_groups(const Gguf& g) {
     std::vector<Stager::Group> gs(NL + 1);
     for (const auto& kv : g.tensors()) {
         int l = -1, n = 0;
-        if (std::sscanf(kv.first.c_str(), "blk.%d.%n", &l, &n) == 1 && n > 0 && l >= 0 && l < NL) gs[(size_t) l].names.push_back(kv.first);
+        if (std::sscanf(kv.first.c_str(), "blk.%d.%n", &l, &n) == 1 && n > 0 && l >= 0 && l < NL && pipe_has(l))
+            gs[(size_t) l].names.push_back(kv.first);
     }
-    gs[NL].names = {"hc_head_read.weight", "output_norm.weight", "output.weight"};
+    if (pipe_last()) gs[NL].names = {"hc_head_read.weight", "output_norm.weight", "output.weight"};
     return gs;
 }
 
@@ -989,6 +992,10 @@ void nano_load_card(Stager& st, CardW& c, const std::vector<std::vector<char>>& 
         c.ec_host_dn.assign((size_t) NL * NEXP, nullptr);
     }
     for (int l = 0; l < NL; ++l) {
+        if (!pipe_has(l)) {   // another pipeline stage's block: nothing of it here (its group is empty)
+            st.done(l);
+            continue;
+        }
         const std::string blk = "blk." + std::to_string(l) + ".";
         const bool host = !resident.empty() && nano_moe(l);
         nano_load_block(up, [&](const std::string& n) -> const Tensor& { return st.t(l, blk + n); }, c, s, c.L[(size_t) l], nano_mqa(l),
@@ -998,10 +1005,12 @@ void nano_load_card(Stager& st, CardW& c, const std::vector<std::vector<char>>& 
         st.done(l);
     }
     if (!resident.empty()) up.expert_cache(resident, c.ec_host_gu, c.ec_host_dn, nullptr);
-    c.hc_head = up.put<float>(nano_f32v(st.t(NL, "hc_head_read.weight"), 3), 12);
-    c.out_norm = up.f32(st.t(NL, "output_norm.weight"), N);
-    c.out = up.dense(up.rows(st.t(NL, "output.weight"), range(c.v0, c.v1)));
-    nano_q8(c.out, c.v1 - c.v0, N, "output.weight's rows");
+    if (pipe_last()) {   // the head: the last pipeline stage's (every stage's without one)
+        c.hc_head = up.put<float>(nano_f32v(st.t(NL, "hc_head_read.weight"), 3), 12);
+        c.out_norm = up.f32(st.t(NL, "output_norm.weight"), N);
+        c.out = up.dense(up.rows(st.t(NL, "output.weight"), range(c.v0, c.v1)));
+        nano_q8(c.out, c.v1 - c.v0, N, "output.weight's rows");
+    }
     st.done(NL);
 }
 
@@ -1099,6 +1108,8 @@ Model::Model(const std::string& path, Load how, Store* store, const std::string*
 void Model::choose_residency() {
     resident.clear();
     const char* ram_s = std::getenv("FNX_EXPERT_RAM_GIB");
+    if (ram_s && pipe_stage())
+        throw std::runtime_error("nano: FNX_LAYERS: a pipeline stage holds every routed expert of its blocks in VRAM (FNX_EXPERT_RAM_GIB unset)");
     if (!ram_s) {
         if (std::getenv("FNX_EXPERT_PROFILE")) throw std::runtime_error("nano: FNX_EXPERT_PROFILE is set without FNX_EXPERT_RAM_GIB, which it ranks for");
         return;

@@ -148,6 +148,9 @@ public:
     // verify_rows needs its commit_rows. The draft layer reads none of the rows (draft() after the commit: from_main,
     // from the lane's first row). Needs the current lane committed
     std::vector<int> verify_rows(const std::vector<int>& lanes, const std::vector<int>& counts, const std::vector<int>& tokens);
+    // the pipeline prototype (pipe.hpp, FNX_LAYERS): the number the next window's hand-off carries (the stage before
+    // writes its rows under it, this stage waits for it); both stages give every window the same number, from 1 up
+    void pipe_next(unsigned seq);
     void commit_rows(const std::vector<int>& keep);
     // the row counts of each verify_rows() graph held for these lanes in this order (one graph a row total): a window
     // with one of these layouts runs without a capture (last_capture_ms: the cost of one without)
@@ -269,6 +272,7 @@ private:
         unsigned* mtp_tk_err;
         void* commit_jobs;     // per card: commit()'s CopyJobs
         void* rows_commit_jobs;   // per card: commit_rows()'s, room for MAXT lanes
+        int* pipe_seq;            // the next window's hand-off number (pipe_next)
     } h_{};
     struct TopHost {             // top_tokens()'s page-locked copies
         int *pen_tok = nullptr, *pen_cnt = nullptr, *pen_n = nullptr;
@@ -305,6 +309,7 @@ private:
     void enqueue(int T, bool dumps);
     void enqueue_batch(const std::vector<int>& lanes);   // step()'s window: one row per lane
     void enqueue_rows(const std::vector<int>& lanes, const std::vector<int>& counts);   // verify_rows()'s
+    size_t gtab_ = 0;   // the batch_graphs slot (and its lane tables) the batched window being captured uses
     struct RowsWindow {          // verify_rows()'s window until its commit_rows()
         std::vector<int> lanes, counts, tokens;
     } rows_pending_;

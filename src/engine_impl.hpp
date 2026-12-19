@@ -87,25 +87,30 @@ struct CardBuf {
     // ~8-14 MB each a card: one per lane or per set of lanes does not fit beside 262k of K/V)
     struct GraphSlot {
         cudaGraphExec_t exec = nullptr;
-        std::vector<int> key;   // the lane(s) it was captured for
+        std::vector<int> key;
+        unsigned long long used = 0;   // when it last ran (engine_common.cu graph_pick: the least recently run)   // the lane(s) it was captured for
     };
-    std::vector<GraphSlot> win_graphs = std::vector<GraphSlot>(MAXT + 1), mtp_graphs = std::vector<GraphSlot>(MAXT + 1),
-                           batch_graphs = std::vector<GraphSlot>(MAXT + 1);
+    // GSLOTS slots a size, [s * (MAXT + 1) + T] (engine_common.cu graph_slot): FNX_GRAPH_SLOTS of them used (default 1, one
+    // graph a size at [T]), so windows that alternate between lane sets (the pipeline prototype's lane groups) keep a
+    // graph each; a batched slot's lane tables below are indexed alike
+    static constexpr int GSLOTS = 4;
+    std::vector<GraphSlot> win_graphs = std::vector<GraphSlot>((MAXT + 1) * GSLOTS), mtp_graphs = std::vector<GraphSlot>((MAXT + 1) * GSLOTS),
+                           batch_graphs = std::vector<GraphSlot>((MAXT + 1) * GSLOTS);
     // FNX_DRAFT_GRAPHS=1: the draft layer's graphs one per lane and size ([lane][T], made as each lane first drafts at
     // that size), in place of mtp_graphs: a batched window drafts lane after lane, and mtp_graphs[T] was captured again
     // for every lane. A draft graph is one layer and the draft head, a small part of a window's (docs/config.md)
     std::vector<std::vector<GraphSlot>> mtp_lane_graphs;
     // batch_graphs[T]'s lane rows (LaneRows): [MAXT] each row's lane's ctl, then [MAXT] its page table; written when
     // the graph is captured, read by it
-    std::vector<const int**> lane_rows = std::vector<const int**>(MAXT + 1, nullptr);
+    std::vector<const int**> lane_rows = std::vector<const int**>((MAXT + 1) * GSLOTS, nullptr);
     // and its rows' recurrent state then conv history per layer (GdnLanes): [NL][MAXT] S, then [NL][MAXT] hist
-    std::vector<float**> lane_gdn = std::vector<float**>(MAXT + 1, nullptr);
+    std::vector<float**> lane_gdn = std::vector<float**>((MAXT + 1) * GSLOTS, nullptr);
     // a verify_rows() graph's (in batch_graphs[T], its key telling it from step()'s): lane_rows' positions point into
     // row_pos (each row's position, written every window), lane_gdn holds the lanes' (segments') pointers in segment
     // order, seg_ctl each segment's lane ctl, seg_row0 its first window row
     int* row_pos = nullptr;
-    std::vector<const int**> seg_ctl = std::vector<const int**>(MAXT + 1, nullptr);
-    std::vector<int*> seg_row0 = std::vector<int*>(MAXT + 1, nullptr);
+    std::vector<const int**> seg_ctl = std::vector<const int**>((MAXT + 1) * GSLOTS, nullptr);
+    std::vector<int*> seg_row0 = std::vector<int*>((MAXT + 1) * GSLOTS, nullptr);
     CopyJob* rows_commit_jobs = nullptr;   // commit_rows()'s copies
     // the draft layer: token embeddings in, its normed inputs, fc outputs, source rows, residual, K/V, head
     uint16_t *mtp_kc = nullptr, *mtp_vc = nullptr;   // f16
@@ -130,6 +135,12 @@ struct CardBuf {
     float* probe_logits = nullptr;
     int* probe_guess = nullptr;
     unsigned long long* probe_cnt = nullptr;
+    // the pipeline prototype (pipe.hpp): this window's number (uploaded with ctl), the hand-off's block count (card 0 of
+    // a stage that sends), the shared slots' flags and rows as this card addresses them
+    int* pipe_seq = nullptr;
+    unsigned* pipe_cnt = nullptr;
+    unsigned* pipe_flags = nullptr;
+    float* pipe_rows = nullptr;
 };
 
 // what engine_common.cu reads of this model (engine_parts.hpp says what each is)

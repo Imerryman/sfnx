@@ -8,6 +8,7 @@
 #include "engine.hpp"
 #include "engine_parts.hpp"
 #include "env.hpp"
+#include "pipe.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -116,6 +117,8 @@ void Engine::nano_prompt_pass(const std::vector<int>& a, const std::vector<int>&
 }
 
 void Engine::prefill(const std::vector<int>& tokens, int after) {
+    if (rec_on()) rec_line("F " + std::to_string(after) + " " + rec_ints(tokens));
+    if (pipe_stage()) throw std::runtime_error("prefill: not in a pipeline stage (FNX_LAYERS): read prompts through windows");
     if (!pending_.empty() || !rows_pending_.lanes.empty()) throw std::runtime_error("prefill: a window is not committed");
     const size_t nt = tokens.size();
     if (pos_ + (int) nt > max_ctx_) throw Refused("prefill: context full");
