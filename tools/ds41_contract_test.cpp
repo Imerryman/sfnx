@@ -1,0 +1,294 @@
+// ds41's loader contract (src/ds41_model.cpp) on the CPU, against the layouts of the files we run (data/ds41-layout:
+// Unsloth's UD-Q4_K_XL without its shard 8, Maya's Engram tables from her XS-IQ1_S set's shards 4-5, Unsloth's DSpark;
+// and the shard 8 we do not keep, Unsloth's Engram table), on four cards and on four plus two, and against those layouts
+// broken one way at a time, each refused with its own reason. It also holds src/model.hpp's ds41 names and card_split.hpp's tables to the build: their static_asserts
+// compile here.
+//   make FNX_MODEL=ds41 FNX_NCARD=4 bin/ds41_contract_test && bin/ds41_contract_test
+#include "../src/ds41_model.hpp"
+#include "../src/gguf_layout.hpp"
+#include "../src/model.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <functional>
+#include <stdexcept>
+#include <string>
+
+// fnx's shared names (src/model.hpp) and ds41's overlap (NL, N, ...): ds41's are the test's, fnx's are named
+using namespace fnx::ds41;
+using fnx::FileDesc;
+using fnx::Layout;
+using fnx::TensorDesc;
+using fnx::read_layout;
+using fnx::T_IQ4_NL;
+using fnx::T_MXFP4;
+using fnx::T_Q4_K;
+using fnx::T_Q6_K;
+using fnx::T_Q8_0;
+
+static_assert(fnx::N == fnx::ds41::N && fnx::NL == fnx::ds41::NL && fnx::NEXP == fnx::ds41::NEXP && fnx::TOPK == fnx::ds41::TOPK &&
+                  fnx::FF == fnx::ds41::FF && fnx::NQH == fnx::ds41::NQH && fnx::NVH == fnx::ds41::NGRP,
+              "src/model.hpp's ds41 names are ds41's");
+static_assert(fnx::ds41::ncard_ok(fnx::NCARD), "the Makefile builds ds41 for 4 or 6 cards");
+
+namespace {
+
+int fails = 0, checks = 0;
+void failed(const std::string& what) {
+    std::printf("FAIL: %s\n", what.c_str());
+    ++fails;
+}
+
+const std::string DIR = std::string(FNX_DIR) + "/data/ds41-layout/";
+// the official SharedAttentionRuntime's layout of the 40 blocks (config.json compress_ratios, kv_source_layer_ids,
+// index_source_layer_ids, candidate_source_layer_id), in the plan's letters
+const std::string PAT = "..KrrrrrKrrrrrKrrrrrCrrrIrrrIrrrIrrrIrrr";
+const std::string RATIOS = "0022222222222222222211111111111111111111000";
+const char* const TABLE_ALL = "per_layer_token_embd.weight";
+
+// Unsloth's shard 8 of the UD-Q4_K_XL set, which we do not keep (209 GB): its layout from the first MB of the file on
+// the Hub, one tensor, both Engram tables' rows back to back (data/ds41-layout/unsloth-UD-Q4_K_XL-shard8.txt)
+Layout shard8;
+void add_shard8(Layout& m) {
+    for (const auto& [name, t] : shard8.tensors) m.tensors[name] = t;
+    m.files.insert(m.files.end(), shard8.files.begin(), shard8.files.end());
+}
+
+// the plan's stages and cards: runs that join and cover each stage's groups and FF blocks, the vocabulary over the
+// last stage, every card some room, a stage's resident experts its tightest card's
+void sound(const std::string& name, const Plan& p, size_t nstage) {
+    if (p.pattern() != PAT) failed(name + ": pattern " + p.pattern());
+    if (p.ratio_row() != RATIOS) failed(name + ": compress ratios " + p.ratio_row());
+    if (p.stages.size() != nstage) failed(name + ": " + std::to_string(p.stages.size()) + " stages");
+    size_t k = 0;
+    int lo = 0;
+    for (const StagePlan& s : p.stages) {
+        if (s.lo != lo || s.hi <= s.lo || (int) k != s.card0) failed(name + ": the stages' layers or cards do not join");
+        lo = s.hi;
+        int g = 0, fb = 0, v = 0;
+        int64_t least = s.experts;
+        for (int c = 0; c < s.ncard; ++c, ++k) {
+            const CardPlan& cp = p.cards[k];
+            if (cp.g0 != g || cp.fb0 != fb || cp.v0 != v || cp.g1 <= cp.g0 || cp.fb1 <= cp.fb0) failed(name + ": a card's runs do not join");
+            g = cp.g1, fb = cp.fb1, v = cp.v1;
+            if (cp.room <= 0 || cp.expert == 0 || cp.dense() == 0) failed(name + ": card " + std::to_string(cp.dev) + " has no room for experts");
+            least = std::min(least, cp.room);
+        }
+        if (g != NGRP || fb != FFB || v != (s.head ? VOCAB : 0)) failed(name + ": the runs do not cover a stage");
+        if (s.resident != least || s.resident <= 0) failed(name + ": a stage's resident experts");
+    }
+    if (lo != NL || k != p.cards.size()) failed(name + ": the stages do not cover the model");
+}
+
+Plan passes(const std::string& name, const Layout& m, const Layout* e, const Layout* d, const std::vector<StageSpec>& st) {
+    ++checks;
+    try {
+        Plan p = plan(m, e, d, st);
+        sound(name, p, st.size());
+        return p;
+    } catch (const std::exception& x) {
+        failed(name + ": refused: " + x.what());
+        return Plan{};
+    }
+}
+
+void refused(const std::string& name, const Layout& m, const Layout* e, const Layout* d, const std::vector<StageSpec>& st,
+             const std::string& want) {
+    ++checks;
+    try {
+        plan(m, e, d, st);
+        failed(name + ": passed, want '" + want + "'");
+    } catch (const std::exception& x) {
+        if (std::string(x.what()).find(want) == std::string::npos) failed(name + ": refused without '" + want + "': " + x.what());
+    }
+}
+
+}  // namespace
+
+int main() {
+    try {
+        const Layout us = read_layout(DIR + "unsloth-UD-Q4_K_XL.txt");
+        const Layout me = read_layout(DIR + "maya-engram-Q6_K.txt");
+        const Layout ds = read_layout(DIR + "dspark-BF16.txt");
+        shard8 = read_layout(DIR + "unsloth-UD-Q4_K_XL-shard8.txt");
+        const auto one = stages_for(4, 0), two = stages_for(6, L0_DEFAULT);
+        // what the main set lacks: shard 8 of 9 holds the one tensor shards 1-7 and 9 do not, the Engram table
+        ++checks;
+        if (shard8.tensors.size() != 1 || !shard8.tensors.count(TABLE_ALL) || shard8.tensors.at(TABLE_ALL).type != T_Q8_0 ||
+            shard8.files.size() != 1 || shard8.files[0].no != 7 || shard8.files[0].count != 9 || shard8.files[0].tensors != 1043 ||
+            us.tensors.size() + 1 != 1043 || us.tensors.count(TABLE_ALL))
+            failed("shard 8's layout: the Engram table alone, the one tensor the main set lacks");
+
+        // the three files, on four cards and on four plus two; DSpark is optional
+        const Plan p4 = passes("the three files on 4 cards", us, &me, &ds, one);
+        const Plan p6 = passes("the three files on 4+2 cards", us, &me, &ds, two);
+        passes("without DSpark on 4 cards", us, &me, nullptr, one);
+        passes("without DSpark on 4+2 cards", us, &me, nullptr, two);
+        for (int l0 = 1; l0 < NL; ++l0) passes("4+2 cards from layer " + std::to_string(l0), us, &me, &ds, stages_for(6, l0));
+        // Unsloth's whole set (shard 8's table in it) alone, and shard 8 given as the Engram file
+        Layout full = us;
+        add_shard8(full);
+        passes("Unsloth's whole set", full, nullptr, &ds, two);
+        passes("shard 8 as the Engram file", us, &shard8, &ds, two);
+
+        // the plan as the map has it: Maya's per-layer Q6_K tables; S0's FF blocks 26/26/10/10 by room (its 32 GB cards
+        // hold more of each expert), S1's 36/36; the head's rows on S1's two cards, half each; what S1 takes from S0
+        if (p6.engram.from != Role::ENGRAM || !p6.engram.per_layer || p6.engram.type != T_Q6_K || p6.engram.rows[0] != 384006168 ||
+            p6.engram.rows[1] != 384016682)
+            failed("the Engram table: Maya's per-layer Q6_K tables");
+        const int want_fb[6] = {26, 26, 10, 10, 36, 36};
+        for (size_t k = 0; k < p6.cards.size() && k < 6; ++k)
+            if (p6.cards[k].fb1 - p6.cards[k].fb0 != want_fb[k] || p6.cards[k].g1 - p6.cards[k].g0 != (k < 4 ? 2 : 4))
+                failed("4+2 cards: card " + std::to_string(k) + " has " + std::to_string(p6.cards[k].fb1 - p6.cards[k].fb0) + " FF blocks");
+        if (p6.stages.size() == 2 && (p6.stages[1].rows_from != std::vector<int>{20} || p6.stages[1].picks_from != std::vector<int>{24} ||
+                                      !p6.stages[1].candidates || p6.cards[4].v1 != VOCAB / 2))
+            failed("4+2 cards from layer 27: what crosses the stages");
+        const Plan p28 = plan(us, &me, &ds, stages_for(6, 28));
+        if (!p28.stages[1].picks_from.empty() || p28.stages[1].rows_from != std::vector<int>{20}) failed("from layer 28: no picks cross");
+        // the weights a card holds, against the dumps' sums (map §6.6): S0's 32 GB cards 1.84 GB of dense weights and the
+        // Engram projections, S1's 1.35 GB and the head's half (0.35); an expert's slice 18.8 MB x blocks / 72
+        if (p6.cards.size() == 6) {
+            auto near = [](size_t b, double gb) { return std::abs((double) b / 1e9 - gb) < 0.05 * gb; };
+            if (!near(p6.cards[0].dense(), 1.84 + 0.33) || !near(p6.cards[4].dense(), 1.35 + 0.35) || p6.cards[4].expert != 9400320 ||
+                p6.cards[0].expert != 6789120)
+                failed("4+2 cards: card bytes " + std::to_string(p6.cards[0].dense()) + ", " + std::to_string(p6.cards[4].dense()) + ", " +
+                       std::to_string(p6.cards[0].expert) + ", " + std::to_string(p6.cards[4].expert));
+        }
+        if (p4.cards.size() == 4 && (p4.cards[0].fb1 - p4.cards[0].fb0 <= p4.cards[2].fb1 - p4.cards[2].fb0 || p4.cards[3].v1 != VOCAB))
+            failed("4 cards: the 32 GB cards' FF share, or the head over all four");
+        if (p6.clamp_exp.size() != (size_t) NL || p6.clamp_exp[0] != 10.0f || p6.eg_vocab.size() != 48 || p6.eg_off.size() != 48 ||
+            p6.eg_off[24] != 384006168 || p6.eps != 1e-20f || p6.crope_base != 160000 || p6.dspark_experts == 0)
+            failed("the plan's constants");
+
+        // broken one way at a time
+        auto broken = [&](const std::string& name, const std::function<void(Layout&, Layout&, Layout&)>& f, const std::string& msg,
+                          std::vector<StageSpec> st = {}) {
+            Layout m = us, e = me, d = ds;
+            f(m, e, d);
+            refused(name, m, &e, &d, st.empty() ? stages_for(6, L0_DEFAULT) : st, msg);
+        };
+        broken("a Q4_K expert tensor", [](Layout& m, Layout&, Layout&) { m.tensors["blk.4.ffn_up_exps.weight"].type = T_Q4_K; },
+               "main: blk.4.ffn_up_exps.weight is Q4_K, want MXFP4");
+        broken("no compressor gate at layer 8", [](Layout& m, Layout&, Layout&) { m.tensors.erase("blk.8.attn_compressor_gate.weight"); },
+               "main: no tensor blk.8.attn_compressor_gate.weight");
+        broken("a compressor where none runs", [](Layout& m, Layout&, Layout&) { m.tensors["blk.3.attn_compressor_kv.weight"] = {T_Q8_0, {5120, 512, 1, 1}}; },
+               "main: tensor blk.3.attn_compressor_kv.weight (Q8_0 [5120, 512]) is not one the engine knows");
+        broken("a key the engine does not read", [](Layout& m, Layout&, Layout&) {
+                   m.keys.insert("deepseek41.attention.logit_softcapping");
+                   m.floats["deepseek41.attention.logit_softcapping"] = 30;
+               }, "deepseek41.attention.logit_softcapping: a key the engine does not read");
+        broken("K/V sources moved", [](Layout& m, Layout&, Layout&) { m.arrays["deepseek41.attention.kv_source_layers"][2] = 15; },
+               "deepseek41.attention.kv_source_layers = [2, 8, 15, 20], want [2, 8, 14, 20]");
+        broken("eight experts a token", [](Layout& m, Layout&, Layout&) { m.ints["deepseek41.expert_used_count"] = 8; },
+               "deepseek41.expert_used_count = 8, want 6");
+        broken("compress_ratios of 40 values", [](Layout& m, Layout&, Layout&) { m.arrays["deepseek41.attention.compress_ratios"].resize(40); },
+               "deepseek41.attention.compress_ratios: 40 values, want 43");
+        broken("a token_map id past the compressed ids", [](Layout& m, Layout&, Layout&) { m.sums["deepseek41.engram.token_map"].max = 99092; },
+               "deepseek41.engram.token_map: ids 0 to 99092, want them in 0 to 99091");
+        broken("a token_map that skips ids", [](Layout& m, Layout&, Layout&) { m.sums["deepseek41.engram.token_map"].distinct = 99000; },
+               "deepseek41.engram.token_map: 99000 distinct ids, want every one of the 99092");
+        broken("a DSpark of other target layers", [](Layout&, Layout&, Layout& d) { d.arrays["dflash.target_layers"] = {36, 37, 38}; },
+               "DSpark: dflash.target_layers = [36, 37, 38], the main GGUF's dspark.target_layers [37, 38, 39]");
+        broken("a DSpark of another tokenizer", [](Layout&, Layout&, Layout& d) { d.sums["tokenizer.ggml.tokens"].hash ^= 1; },
+               "DSpark: tokenizer.ggml.tokens are not the main GGUF's");
+        broken("a DSpark of another filler token", [](Layout&, Layout&, Layout& d) { d.ints["tokenizer.ggml.mask_token_id"] = 128798; },
+               "DSpark: tokenizer.ggml.mask_token_id = 128798, the main GGUF's deepseek41.dspark.noise_token_id 128799");
+        broken("a DSpark of other blocks", [](Layout&, Layout&, Layout& d) { d.ints["dflash.block_size"] = 4; },
+               "DSpark: dflash.block_size = 4, the main GGUF's deepseek41.dspark.block_size 5");
+        broken("a DSpark without its confidence head", [](Layout&, Layout&, Layout& d) { d.tensors.erase("conf_proj.weight"); },
+               "DSpark: no tensor conf_proj.weight");
+        broken("a DSpark of another architecture", [](Layout&, Layout&, Layout& d) { d.strs["general.architecture"] = "deepseek41"; },
+               "DSpark: general.architecture is 'deepseek41', want 'dflash'");
+        broken("shard 8 and the Engram file both", [](Layout& m, Layout&, Layout&) { add_shard8(m); },
+               "the Engram table comes from both the main set (per_layer_token_embd.weight) and the Engram file");
+        broken("5 cards", [](Layout&, Layout&, Layout&) {}, "FNX_NCARD=5", {{5, 0}});
+        broken("4+3 cards", [](Layout&, Layout&, Layout&) {}, "FNX_NCARD=7", {{4, 0}, {3, 27}});
+        broken("a second stage from layer 40", [](Layout&, Layout&, Layout&) {}, "stage 2 has 2 cards from layer 40", {{4, 0}, {2, 40}});
+        broken("node1's two cards first", [](Layout&, Layout&, Layout&) {}, "stage 1 has 2 cards from layer 0", {{2, 0}, {4, 27}});
+        broken("Engram rows of another model", [](Layout&, Layout& e, Layout&) { e.tensors["blk.14.engram_embd.weight"].ne[1] = 384016681; },
+               "Engram file: blk.14.engram_embd.weight has 384016681 rows, the main GGUF's heads of layer 14 span 384016682");
+        broken("an Engram table the host cannot dequantize", [](Layout&, Layout& e, Layout&) { e.tensors["blk.1.engram_embd.weight"].type = T_IQ4_NL; },
+               "Engram file: blk.1.engram_embd.weight is IQ4_NL, want Q6_K or Q8_0");
+        broken("Engram tables of two formats", [](Layout&, Layout& e, Layout&) { e.tensors["blk.14.engram_embd.weight"].type = T_Q8_0; },
+               "Engram file: blk.1.engram_embd.weight is Q6_K, blk.14.engram_embd.weight Q8_0: the host reads both tables' rows in one format");
+        broken("an Engram file with other weights", [](Layout&, Layout& e, Layout&) { e.tensors["blk.3.ffn_up_exps.weight"] = {T_MXFP4, {5120, 2304, 384, 1}}; },
+               "Engram file: tensor blk.3.ffn_up_exps.weight (MXFP4 [5120, 2304, 384]) is not an Engram table");
+        broken("a table in the main set and the Engram file", [](Layout& m, Layout& e, Layout&) { m.tensors["blk.1.engram_embd.weight"] = e.tensors["blk.1.engram_embd.weight"]; },
+               "tensor blk.1.engram_embd.weight is in both the main set and the Engram file");
+        broken("Engram head sizes not the official primes", [](Layout& m, Layout&, Layout&) { m.arrays["deepseek41.ple.head_vocab_sizes"][5] += 1; },
+               "deepseek41.ple.head_vocab_sizes = [16000057, 16000079, 16000081, 16000097, 16000121, 16000130,");
+        broken("Engram heads offset per layer", [](Layout& m, Layout&, Layout&) {
+                   auto& o = m.arrays["deepseek41.ple.head_offsets"];
+                   for (size_t i = 24; i < o.size(); ++i) o[i] -= 384006168;
+               }, "deepseek41.ple.head_offsets[24] = 0, want 384006168");
+        broken("other hash multipliers", [](Layout& m, Layout&, Layout&) { m.arrays["deepseek41.ple.layer_multipliers"][7] += 2; },
+               "deepseek41.ple.layer_multipliers = [");
+        broken("the tokenizer's pad as Engram's", [](Layout& m, Layout&, Layout&) { m.ints["deepseek41.engram.pad_token_id"] = 1; },
+               "deepseek41.engram.pad_token_id = 1, want 2");
+        broken("hash-routed layers", [](Layout& m, Layout&, Layout&) { m.ints["deepseek41.hash_layer_count"] = 3; },
+               "deepseek41.hash_layer_count = 3, want 0");
+        broken("sigmoid scores", [](Layout& m, Layout&, Layout&) { m.ints["deepseek41.expert_gating_func"] = 2; },
+               "deepseek41.expert_gating_func = 2, want 4");
+        broken("another YaRN", [](Layout& m, Layout&, Layout&) { m.floats["deepseek41.rope.scaling.factor"] = 8; },
+               "deepseek41.rope.scaling.factor = 8, want 16");
+        broken("a clamp short", [](Layout& m, Layout&, Layout&) { m.float_arrays["deepseek41.swiglu_clamp_exp"].pop_back(); },
+               "deepseek41.swiglu_clamp_exp: 39 values, want one a block (40");
+        broken("a clamp of 0", [](Layout& m, Layout&, Layout&) { m.float_arrays["deepseek41.swiglu_clamp_shexp"][9] = 0; },
+               "deepseek41.swiglu_clamp_shexp[9] = 0, want a positive clamp");
+        broken("a compressor of another ratio", [](Layout& m, Layout&, Layout&) { m.arrays["deepseek41.attention.compress_ratios"][20] = 4; },
+               "deepseek41.attention.compress_ratios = [0, 0, 2,");
+        broken("another architecture", [](Layout& m, Layout&, Layout&) { m.strs["general.architecture"] = "deepseek4"; },
+               "general.architecture is 'deepseek4', want 'deepseek41'");
+        broken("a router in Q8_0", [](Layout& m, Layout&, Layout&) { m.tensors["blk.30.ffn_gate_inp.weight"].type = T_Q8_0; },
+               "main: blk.30.ffn_gate_inp.weight is Q8_0, want F32");
+        broken("an output head of another vocabulary", [](Layout& m, Layout&, Layout&) { m.tensors["output.weight"].ne[1] = 129024; },
+               "main: output.weight is [5120, 129024], want [5120, 129280]");
+        broken("shard 2 absent too", [](Layout& m, Layout&, Layout&) {
+                   for (int l = 0; l < 7; ++l)
+                       for (const char* t : {"ffn_gate_exps", "ffn_down_exps", "ffn_up_exps"}) m.tensors.erase("blk." + std::to_string(l) + "." + t + ".weight");
+                   m.tensors["blk.6.ffn_up_exps.weight"] = {T_MXFP4, {5120, 2304, 384, 1}};   // shard 3's
+                   m.files.erase(m.files.begin() + 1);
+               }, "main: shard 2 and 8 of 9 absent (21 tensors): only the Engram table");
+        broken("the metadata shard not first", [](Layout& m, Layout&, Layout&) { std::swap(m.files[0], m.files[1]); },
+               "main: the first file is shard 2 of 9: shard 1, which holds the metadata, comes first");
+        broken("a shard given twice", [](Layout& m, Layout&, Layout&) { m.files[2] = m.files[1]; },
+               "main: shard 2 of 9 given twice");
+        broken("a layout without its files", [](Layout& m, Layout&, Layout&) { m.files.clear(); },
+               "main: the layout lists no files");
+        broken("no tokenizer hash", [](Layout& m, Layout&, Layout&) { m.sums.erase("tokenizer.ggml.tokens"); },
+               "tokenizer.ggml.tokens: no length and hash");
+        refused("the main set alone", us, nullptr, &ds, stages_for(6, L0_DEFAULT),
+                "main: shard 8 of 9 absent (1 tensor) and no Engram file: only the Engram table may come from another file");
+        refused("the main set alone, no table", us, nullptr, nullptr, stages_for(4, 0), "no Engram table: the main set lacks per_layer_token_embd.weight");
+        {
+            Layout bad = full;
+            bad.tensors.erase("blk.5.ffn_up_exps.weight");
+            refused("the whole set short a tensor", bad, nullptr, nullptr, stages_for(4, 0), "main: no tensor blk.5.ffn_up_exps.weight");
+        }
+
+        // the layout reader: a value cut short, past its range or followed by text, and a key or tensor twice, are refused
+        for (const char* text : {"kv a floats 1.0 x", "kv a floats 1e999", "kv a ihash 3 0 2 3 zz", "kv a ihash 3 0 2 3 0123456789abcdef9",
+                                 "kv a shash 3", "f 0 9 1043", "f 0 9 1043 1 2", "t x Q8_0 1 2\nt x Q8_0 1 2", "kv a int 1\nkv a int 2"}) {
+            const std::string f = std::string(FNX_DIR) + "/bin/ds41_layout_bad.txt";
+            std::FILE* o = std::fopen(f.c_str(), "w");
+            if (!o) throw std::runtime_error("cannot write " + f);
+            std::fprintf(o, "%s\n", text);
+            std::fclose(o);
+            try {
+                read_layout(f);
+                failed(std::string("layout text read: ") + text);
+            } catch (const std::runtime_error&) {
+            }
+            ++checks;
+        }
+    } catch (const std::exception& e) {
+        failed(std::string("threw: ") + e.what());
+    }
+    if (fails) {
+        std::printf("ds41_contract_test: %d failed\n", fails);
+        return 1;
+    }
+    std::printf("ds41_contract_test: ok (%d checks)\n", checks);
+    return 0;
+}

@@ -2,7 +2,8 @@
 #   make            the engine and the picture encoder (bin/sfnx, bin/sfnx-vision; llama.cpp's libraries first if missing)
 #                   for Qwen4-35B-A3B; FNX_MODEL=fnx for Qwen3.8-Flash-Next, FNX_MODEL=27b for Qwen3.8-27B;
 #                   FNX_MODEL=nano for Mistral 5 Nano (bin/sfnx, bin/sfnx-vision, bin/fnx_run and its contract's
-#                   programs; the Qwen layers' programs are refused)
+#                   programs; the Qwen layers' programs are refused); FNX_MODEL=ds41 for DeepSeek-V4.1-Flash at
+#                   FNX_NCARD=4 or 6 (its loader contract's programs only: the engine is not written yet)
 #   make install    the systemd unit (serve/sfnx.service.in for this checkout and user, port 8080), enabled at boot;
 #                   CONFIG=path runs that config instead of serve/sfnx.json (it may live outside the checkout)
 #   make test-bin   the test programs (bin/fnx_run, bin/batch_test, bin/cache_test, bin/sample_test, bin/gguf_test,
@@ -89,11 +90,13 @@ NVFLAGS += -DFNX_NCARD=$(FNX_NCARD) -DFNX_ARCH=$(ARCH)
 # engine), fnx (Qwen3.8-Flash-Next: serve/sfnx-fnx.json and its variants) or 27b (Qwen3.8-27B: src/s27_*,
 # bin/s27_run). build/model holds it as build/ncard holds the count; the 27B is built for two, three or four cards
 # (src/s27_attn.cuh: every card reads as many KV heads), other counts refused. nano (Mistral 5 Nano: src/nano_*,
-# the goals below)
+# the goals below). ds41 (DeepSeek-V4.1-Flash: src/ds41_*, the goals below) on four cards (one stage, node0's) or six
+# (two stages: node0's four, node1's two; the sockets share no peer access)
 FNX_MODEL ?= 35b
 override FNX_MODEL := $(strip $(FNX_MODEL))
-$(if $(filter fnx 35b 27b nano,$(FNX_MODEL)),,$(error FNX_MODEL: fnx, 35b, 27b or nano, not '$(FNX_MODEL)'))
+$(if $(filter fnx 35b 27b nano ds41,$(FNX_MODEL)),,$(error FNX_MODEL: fnx, 35b, 27b, nano or ds41, not '$(FNX_MODEL)'))
 $(if $(and $(filter 27b,$(FNX_MODEL)),$(filter-out 2 3 4,$(FNX_NCARD))),$(error FNX_MODEL=27b: two, three or four cards (its K/V heads are placed for those), not FNX_NCARD=$(FNX_NCARD)))
+$(if $(and $(filter ds41,$(FNX_MODEL)),$(filter-out 4 6,$(FNX_NCARD))),$(error FNX_MODEL=ds41: four cards (one stage, node0's) or six (two stages: node0's four and node1's two), not FNX_NCARD=$(FNX_NCARD)))
 FNX_27B := $(if $(filter 27b,$(FNX_MODEL)),1,0)
 FNX_35B := $(if $(filter 35b,$(FNX_MODEL)),1,0)
 FNX_NANO := $(if $(filter nano,$(FNX_MODEL)),1,0)
@@ -118,6 +121,17 @@ ifeq ($(FNX_NANO),1)
 endif
 .PHONY: nano
 nano: $(NANO_BIN) bin/sfnx bin/sfnx-vision bin/fnx_run
+# what a ds41 build makes: its loader contract's programs and the model-free CPU tests. The engine (bin/sfnx, fnx_run,
+# the lab) does not exist yet: every other goal is refused by name, and the bare make makes the contract's programs
+DS41_BIN := bin/ds41_probe bin/ds41_contract_test
+DS41_GOALS := ds41 $(DS41_BIN) bin/gguf_test bin/sfnx_input_test bin/rope_test
+$(if $(and $(filter 0,$(FNX_DS41)),$(filter $(DS41_BIN),$(MAKECMDGOALS))),$(error $(filter $(DS41_BIN),$(MAKECMDGOALS)): make FNX_MODEL=ds41))
+$(if $(and $(filter 1,$(FNX_DS41)),$(filter-out $(DS41_GOALS) build/%,$(MAKECMDGOALS))),$(error FNX_MODEL=ds41 builds $(DS41_GOALS) (its loader contract: the engine is not written yet), not $(filter-out $(DS41_GOALS) build/%,$(MAKECMDGOALS))))
+ifeq ($(FNX_DS41),1)
+.DEFAULT_GOAL := ds41
+endif
+.PHONY: ds41
+ds41: $(DS41_BIN)
 # the stamps, written with make's own $(file) (4.2 and later), not a shell, so no setting's text runs as one; and only
 # when their text changes, as a rewritten stamp rebuilds everything. stamp(file,text)
 stamp = $(if $(and $(findstring x$(2)x,x$(file <$(1))x),$(findstring x$(file <$(1))x,x$(2)x)),,$(file >$(1),$(2)))
@@ -146,6 +160,14 @@ bin/nano_probe: tools/nano_probe.cpp $(NANO_SRC) build/ncard
 	mkdir -p bin && g++-14 -O2 -std=c++17 -Wall $(MODEL_DEFS) -DFNX_NCARD=$(FNX_NCARD) -o $@ tools/nano_probe.cpp src/nano_model.cpp src/gguf.cpp
 bin/nano_contract_test: tools/nano_contract_test.cpp src/nano_layout.hpp $(NANO_SRC) $(wildcard data/nano-layout/*.txt)
 	mkdir -p bin && g++-14 -O2 -std=c++17 -Wall $(MODEL_DEFS) -DFNX_DIR='"$(CURDIR)"' -o $@ tools/nano_contract_test.cpp src/nano_model.cpp src/gguf.cpp
+# DeepSeek-V4.1-Flash's loader contract on the CPU: the real files (ds41_probe: their headers, the plan for the build's
+# cards) and their layouts, whole and broken (ds41_contract_test; it also holds src/model.hpp's ds41 names and
+# card_split.hpp's tables to the build)
+DS41_SRC := src/ds41_model.cpp src/ds41_model.hpp src/gguf_layout.hpp src/gguf.cpp src/gguf.hpp build/model build/ncard
+bin/ds41_probe: tools/ds41_probe.cpp $(DS41_SRC)
+	mkdir -p bin && g++-14 -O2 -std=c++17 -Wall $(MODEL_DEFS) -DFNX_NCARD=$(FNX_NCARD) -o $@ tools/ds41_probe.cpp src/ds41_model.cpp src/gguf.cpp
+bin/ds41_contract_test: tools/ds41_contract_test.cpp src/model.hpp src/card_split.hpp src/ple_io.hpp $(DS41_SRC) $(wildcard data/ds41-layout/*.txt)
+	mkdir -p bin && g++-14 -O2 -std=c++17 -Wall $(MODEL_DEFS) -DFNX_NCARD=$(FNX_NCARD) -DFNX_DIR='"$(CURDIR)"' -o $@ tools/ds41_contract_test.cpp src/ds41_model.cpp src/gguf.cpp
 bin/sfnx_input_test: tools/sfnx_input_test.cpp tools/sfnx_input.hpp
 	mkdir -p bin && g++-14 -O2 -std=c++17 -Wall -pthread -o $@ tools/sfnx_input_test.cpp
 # the batched drafts' row plan, on the CPU alone

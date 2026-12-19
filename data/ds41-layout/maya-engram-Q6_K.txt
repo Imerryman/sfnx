@@ -1,0 +1,4 @@
+f 3 5 1044 1
+f 4 5 1044 1
+t blk.1.engram_embd.weight Q6_K 256 384006168
+t blk.14.engram_embd.weight Q6_K 256 384016682
