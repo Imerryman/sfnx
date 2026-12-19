@@ -1,0 +1,215 @@
+// CPU-only GGUF reference. No engine loader or CUDA dependency.
+// Run through remote.sh --kind long; see --help for file formats and controls.
+#include "../src/ds41_ref.hpp"
+#include "gguf.h"
+#include <omp.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <sys/resource.h>
+#include <fcntl.h>
+#include <unistd.h>
+#include <chrono>
+#include <cstdio>
+#include <fstream>
+#include <map>
+#include <memory>
+#include <set>
+#include <string>
+using namespace fnx::ds41_ref;
+using Batch=std::vector<Vec>;
+constexpr int D=5120;
+// SPEC section 14: F32 dequantized-weight oracle by default; optionally simulate
+// model.py:181-207 FP8 GEMM inputs. The four explicit attention grids always apply.
+static bool fp8_gemm_inputs=false;
+struct Tensor {
+    int type;std::array<int64_t,4> ne;const uint8_t* data;size_t bytes;
+    size_t row_bytes()const{auto q=quant(type);return size_t(ne[0]/q.block)*q.bytes;}
+    Vec row(int64_t r)const{require(r>=0&&r<ne[1]*ne[2]*ne[3],"tensor row range");Vec y(ne[0]);dequant(type,data+r*row_bytes(),y.data(),y.size());return y;}
+};
+struct File {
+    int fd=-1;void* base=MAP_FAILED;size_t bytes=0;gguf_context* meta=nullptr;
+    explicit File(const std::string& path){
+        meta=gguf_init_from_file(path.c_str(),{true,nullptr});if(!meta)throw std::runtime_error("GGUF header: "+path);
+        fd=open(path.c_str(),O_RDONLY);if(fd<0)throw std::runtime_error("open: "+path);struct stat st{};require(fstat(fd,&st)==0,"fstat");bytes=st.st_size;
+        base=mmap(nullptr,bytes,PROT_READ,MAP_PRIVATE,fd,0);require(base!=MAP_FAILED,"mmap");
+        // Main matrices are read by contiguous output-row bands. Allow readahead;
+        // only the random Engram table lookups should disable it. Layer release
+        // bounds resident model pages to about one layer, below the 40 GB cap.
+        int advice=path.find("Engram-Q6_K")!=std::string::npos?MADV_RANDOM:MADV_NORMAL;
+        require(madvise(base,bytes,advice)==0,"madvise access pattern");
+    }
+    ~File(){if(base!=MAP_FAILED)munmap(base,bytes);if(fd>=0)close(fd);if(meta)gguf_free(meta);}
+};
+struct Weights {
+    std::vector<std::unique_ptr<File>> files;std::map<std::string,Tensor> tensors;
+    void add(const std::string& path){
+        auto f=std::make_unique<File>(path);auto* g=f->meta;
+        for(int64_t i=0;i<gguf_get_n_tensors(g);++i){size_t off=gguf_get_data_offset(g)+gguf_get_tensor_offset(g,i),bytes=gguf_get_tensor_size(g,i);
+            require(off<=f->bytes&&bytes<=f->bytes-off,"tensor outside mapping");Tensor t{int(gguf_get_tensor_type(g,i)),{},static_cast<const uint8_t*>(f->base)+off,bytes};
+            std::copy_n(gguf_get_tensor_ne(g,i),4,t.ne.begin());std::string name=gguf_get_tensor_name(g,i);
+            require(tensors.emplace(name,t).second,"duplicate tensor across shards");
+        }files.push_back(std::move(f));
+    }
+    const Tensor& at(const std::string& name)const{auto i=tensors.find(name);if(i==tensors.end())throw std::runtime_error("missing tensor: "+name);return i->second;}
+    Vec small(const std::string& name)const{auto& t=at(name);size_t n=t.ne[0]*t.ne[1]*t.ne[2]*t.ne[3];require(n<1000000,"small tensor too large");Vec v(n);dequant(t.type,t.data,v.data(),n);return v;}
+    std::vector<uint64_t> array(const std::string& key)const{
+        auto* g=files.front()->meta;int64_t i=gguf_find_key(g,key.c_str());require(i>=0,"missing metadata array");require(gguf_get_kv_type(g,i)==GGUF_TYPE_ARRAY,"expected array");
+        size_t n=gguf_get_arr_n(g,i);auto type=gguf_get_arr_type(g,i);auto* p=static_cast<const uint8_t*>(gguf_get_arr_data(g,i));std::vector<uint64_t> v(n);
+        require(type==GGUF_TYPE_UINT64||type==GGUF_TYPE_INT64||type==GGUF_TYPE_INT32||type==GGUF_TYPE_UINT32,"metadata array integer type");
+        for(size_t j=0;j<n;++j){if(type==GGUF_TYPE_UINT64||type==GGUF_TYPE_INT64)std::memcpy(&v[j],p+8*j,8);else{uint32_t u;std::memcpy(&u,p+4*j,4);v[j]=u;}}return v;
+    }
+    void release()const{for(auto& f:files)require(madvise(f->base,f->bytes,MADV_DONTNEED)==0,"madvise release");}
+};
+// Decode each weight row once for all rows in this call. Parallelize output rows;
+// SIMD reduction changes only the F32 summation order, never the weight values.
+static Batch mm(const Tensor& t,const Batch& input,int expert=0,int group=0,int groups=1,bool round_input=true){
+    Batch rounded; if(fp8_gemm_inputs && round_input && (t.type==8||t.type==39)){rounded=input;for(auto& row:rounded)round_activation(row.data(),int(row.size()),Round::WindowFP8);}
+    const Batch& x=rounded.empty()?input:rounded;
+    require(!x.empty(),"empty matrix batch");require(groups>0,"matrix groups");quant(t.type);int in=t.ne[0],out=t.ne[1]/groups;require(in%quant(t.type).block==0,"matrix block width");
+    require(t.ne[1]%groups==0&&expert>=0&&expert<t.ne[2]&&group>=0&&group<groups,"matrix slice shape");
+    const uint8_t* first=t.data+(size_t(expert)*t.ne[1]+group*out)*t.row_bytes();
+    return batch_linear(t.type,first,in,out,x);
+}
+static void norm(Batch& x,const Vec& w){for(auto& r:x){require(r.size()==w.size(),"norm width");rmsnorm(r.data(),w.data(),int(w.size()));}}
+struct LayerState {WindowRing ring;Compressor compressor;Vec compressed,keys;explicit LayerState(int r):compressor(r?r:1){} };
+struct Model {
+    Weights w;std::vector<LayerState> state;std::vector<uint64_t> token_map,multipliers,primes,offsets;
+    std::vector<int> history;int position=0;std::string dump;std::set<int> dump_positions;
+    Model(const std::string& root){
+        const std::string main=root+"/DeepSeek-1214-UD-Q4_K_XL/UD-Q4_K_XL/DeepSeek-V4.1-Flash-1214-UD-Q4_K_XL-";
+        for(int n:{1,2,3,4,5,6,7,9}){char s[64];std::snprintf(s,sizeof(s),"%05d-of-00009.gguf",n);w.add(main+s);}
+        const std::string engram=root+"/Engram-Q6_K-1214/DeepSeek-V4.1-Flash-1214-Maya-XS-IQ1_S-";
+        for(int n:{4,5}){char s[64];std::snprintf(s,sizeof(s),"%05d-of-00005.gguf",n);w.add(engram+s);}
+        token_map=w.array("deepseek41.engram.token_map");multipliers=w.array("deepseek41.ple.layer_multipliers");primes=w.array("deepseek41.ple.head_vocab_sizes");offsets=w.array("deepseek41.ple.head_offsets");
+        require(token_map.size()==129280&&multipliers.size()==8&&primes.size()==48&&offsets.size()==48,"Engram metadata geometry");
+        auto ratios=w.array("deepseek41.attention.compress_ratios");require(ratios.size()==43,"compress ratio count");
+        for(int l=0;l<43;++l)require(ratios[l]==uint64_t(l<2||l>=40?0:l<20?2:1),"compress ratio geometry");
+        require(w.array("deepseek41.attention.kv_source_layers")==std::vector<uint64_t>({2,8,14,20}),"KV source layers");
+        require(w.array("deepseek41.attention.indexer.source_layers")==std::vector<uint64_t>({2,8,14,20,24,28,32,36}),"index source layers");
+        require(offsets[24]==0||offsets[24]==384006168,"unsupported Engram table base");
+        for(const char* key:{"deepseek41.swiglu_clamp_exp","deepseek41.swiglu_clamp_shexp"}){
+            auto* g=w.files.front()->meta;int64_t id=gguf_find_key(g,key);require(id>=0,"missing SwiGLU clamps");
+            require(gguf_get_kv_type(g,id)==GGUF_TYPE_ARRAY && gguf_get_arr_type(g,id)==GGUF_TYPE_FLOAT32 && gguf_get_arr_n(g,id)==40,"SwiGLU clamp array");
+            auto* v=static_cast<const float*>(gguf_get_arr_data(g,id));for(int l=0;l<40;++l)require(v[l]==10,"unsupported SwiGLU clamp");}
+        // This harness has fixed geometry. Reject a mismatched tensor before any
+        // parallel operation or fixed-offset head/stream slice can touch it.
+        auto shape=[&](const std::string& name,int64_t in,int64_t out=1,int64_t experts=1){
+            const auto& t=w.at(name);require(t.ne==std::array<int64_t,4>{in,out,experts,1},("tensor shape: "+name).c_str());quant(t.type);
+        };
+        shape("token_embd.weight",D,129280);shape("output.weight",D,129280);shape("output_norm.weight",D);
+        for(uint64_t id:token_map)require(id<99092,"Engram token map range");
+        for(uint64_t prime:primes)require(prime>0,"Engram modulus");
+        for(int l=0;l<40;++l){std::string b="blk."+std::to_string(l)+".";
+            shape(b+"attn_q_a.weight",D,1280);shape(b+"attn_q_a_norm.weight",1280);shape(b+"attn_q_b.weight",1280,32768);
+            shape(b+"attn_kv.weight",D,512);shape(b+"attn_kv_a_norm.weight",512);shape(b+"attn_sinks.weight",64);
+            shape(b+"attn_output_a.weight",4096,8192);shape(b+"attn_output_b.weight",8192,D);
+            shape(b+"attn_norm.weight",D);shape(b+"ffn_norm.weight",D);shape(b+"ffn_gate_inp.weight",D,384);shape(b+"exp_probs_b.bias",384);
+            for(const char* kind:{"attn","ffn"}){std::string h=b+"hc_"+kind;shape(h+"_fn.weight",4*D,24);shape(h+"_base.weight",24);shape(h+"_scale.weight",3);}
+            for(const char* kind:{"gate","up"}){shape(b+"ffn_"+kind+"_shexp.weight",D,2304);shape(b+"ffn_"+kind+"_exps.weight",D,2304,384);}
+            shape(b+"ffn_down_shexp.weight",2304,D);shape(b+"ffn_down_exps.weight",2304,D,384);
+            if(l==2||l==8||l==14||l==20){shape(b+"attn_compressor_kv.weight",D,512);shape(b+"attn_compressor_norm.weight",512);
+                if(l<20)shape(b+"attn_compressor_gate.weight",D,512);shape(b+"indexer.attn_k.weight",512,128);shape(b+"indexer.k_norm.weight",128);}
+            if(l==2||l==8||l==14||l==20||l==24||l==28||l==32||l==36){shape(b+"indexer.attn_q_b.weight",1280,4096);shape(b+"indexer.proj.weight",D,32);}
+            if(l==1||l==14){shape(b+"engram_kv.weight",6144,25600);shape(b+"engram_gate.weight",D,4);shape(b+"engram_embd.weight",256,l==1?384006168:384016682);}
+        }
+        for(int l=0;l<40;++l)state.emplace_back(l<2?0:l<20?2:1);
+        std::fprintf(stderr,"mapped %zu tensors in %zu files\n",w.tensors.size(),w.files.size());
+    }
+    Batch project(const std::string& name,const Batch& x){
+        // model.py:181-207,444-448,516-517,1011: these matrices are F32/BF16
+        // in the checkpoint despite Q8_0 storage in this GGUF.
+        bool fp8=name!="output.weight" && name.find("attn_compressor_")==std::string::npos && name.find("indexer.attn_k.")==std::string::npos && name.find("indexer.proj.")==std::string::npos;
+        return mm(w.at(name),x,0,0,1,fp8);
+    }
+    void dump_rows(const Batch& X,int layer,int start){if(dump.empty())return;for(size_t r=0;r<X.size();++r)if(dump_positions.count(start+int(r))){
+        std::string path=dump+"-l"+std::to_string(layer)+"-p"+std::to_string(start+r)+".bin";std::ofstream f(path,std::ios::binary);require(bool(f),"open dump");
+        std::string name="residual";uint32_t len=name.size(),nd=2;int64_t ne[]={D,4};f.write(reinterpret_cast<char*>(&len),4);f.write(name.data(),len);f.write(reinterpret_cast<char*>(&nd),4);f.write(reinterpret_cast<char*>(ne),16);f.write(reinterpret_cast<const char*>(X[r].data()),4*X[r].size());require(bool(f),"write dump");}}
+    void engram(Batch& X,int layer,int start){int e=layer==1?0:1;std::string b="blk."+std::to_string(layer)+".";Batch rows(X.size(),Vec(6144));
+        const Tensor& table=w.at(b+"engram_embd.weight");require(table.type==14&&table.ne[0]==256,"Engram table format");
+        for(size_t r=0;r<X.size();++r){std::array<uint64_t,4> ids{};int p=start+r;for(int k=0;k<4;++k)ids[k]=token_map[k<=p?history[p-k]:2];
+            uint64_t base=e?offsets[24]:0;
+            auto hash=engram_hash(ids,multipliers.data()+4*e,primes.data()+24*e,offsets.data()+24*e);
+            for(int j=0;j<24;++j){uint64_t row=hash[j]-base;Vec v=table.row(row);std::copy(v.begin(),v.end(),rows[r].begin()+256*j);}}
+        auto kv=project(b+"engram_kv.weight",rows);Vec gate=w.small(b+"engram_gate.weight");
+        for(size_t r=0;r<X.size();++r)engram_gate(X[r],kv[r].data(),kv[r].data()+4*D,gate.data());
+    }
+    std::vector<HCMix> mixes(const Batch& X,const std::string& b,const std::string& kind){
+        auto m=project(b+"hc_"+kind+"_fn.weight",X);Vec scale=w.small(b+"hc_"+kind+"_scale.weight"),base=w.small(b+"hc_"+kind+"_base.weight");std::vector<HCMix> a(X.size());
+        for(size_t r=0;r<X.size();++r){float z=1/std::sqrt(dot(X[r].data(),X[r].data(),4*D)/(4*D)+1e-20f);for(float& v:m[r])v*=z;a[r]=hc_split_sinkhorn(m[r].data(),scale.data(),base.data());}return a;
+    }
+    Batch forward(const std::vector<int>& tokens,bool all_logits=true){
+        require(!tokens.empty(),"empty forward");int start=position;history.insert(history.end(),tokens.begin(),tokens.end());Batch X;
+        for(int t:tokens){require(t>=0&&t<129280,"token range");Vec e=w.at("token_embd.weight").row(t),x(4*D);for(int k=0;k<4;++k)std::copy(e.begin(),e.end(),x.begin()+k*D);X.push_back(std::move(x));}
+        std::vector<std::array<float,4>> pre(X.size(),{1,0,0,0});std::vector<std::vector<int>> picks(X.size());std::vector<std::vector<bool>> candidates(X.size());int owner=-1;
+        for(int l=0;l<40;++l){auto begin=std::chrono::steady_clock::now();std::string b="blk."+std::to_string(l)+".";bool compressed=l>=2;
+            // model.py:1262-1270: Engram precedes this block; carry the previous FFN pre.
+            if(l==1||l==14)engram(X,l,start);auto a=mixes(X,b,"attn");Batch x(X.size());for(size_t r=0;r<X.size();++r)x[r]=hc_pre(X[r],pre[r]);norm(x,w.small(b+"attn_norm.weight"));
+            auto qr=project(b+"attn_q_a.weight",x);norm(qr,w.small(b+"attn_q_a_norm.weight"));auto q=project(b+"attn_q_b.weight",qr);
+            auto kv=project(b+"attn_kv.weight",x);norm(kv,w.small(b+"attn_kv_a_norm.weight"));
+            // model.py:1169-1183: only source layers append; consumers reuse their rows/picks.
+            bool producer=l==2||l==8||l==14||l==20;bool index=producer||l==24||l==28||l==32||l==36;
+            Batch cv,cg,iq,iw;Vec cn;if(producer){owner=l;cv=project(b+"attn_compressor_kv.weight",x);cn=w.small(b+"attn_compressor_norm.weight");if(l<20)cg=project(b+"attn_compressor_gate.weight",x);}
+            if(index){iq=project(b+"indexer.attn_q_b.weight",qr);iw=project(b+"indexer.proj.weight",x);}
+            Batch o(X.size(),Vec(32768));Vec sinks=w.small(b+"attn_sinks.weight");
+            // Preserve per-position causality even when projections are batched: write one
+            // ring row, complete its pool, select visible blocks, then attend before advancing.
+            for(size_t r=0;r<X.size();++r){int p=start+r;
+                rope(kv[r].data()+448,p,compressed);round_activation(kv[r].data(),512,Round::WindowFP8);state[l].ring.append(p,kv[r].data());
+                if(producer){Vec c=state[l].compressor.append(p,cv[r].data(),l<20?cg[r].data():nullptr,cn.data());if(!c.empty()){
+                    // model.py:537-549,752-759: index keys see the UNROTATED latent.
+                    Batch key=project(b+"indexer.attn_k.weight",{c});norm(key,w.small(b+"indexer.k_norm.weight"));int cp=(int(state[l].compressed.size())/512)*(l<20?2:1);
+                    rope(key[0].data()+64,cp,true);round_activation(key[0].data(),128,Round::IndexFP4);state[l].keys.insert(state[l].keys.end(),key[0].begin(),key[0].end());
+                    rope(c.data()+448,cp,true);round_activation(c.data(),512,Round::CompressedFP4);state[l].compressed.insert(state[l].compressed.end(),c.begin(),c.end());}}
+                if(index){int n=compressed_visible(p,l<20?2:1);for(int h=0;h<32;++h)rope(iq[r].data()+h*128+64,p,true);round_activation(iq[r].data(),4096,Round::IndexFP4);for(float& v:iw[r])v/=64;
+                    Vec scores=indexer_score(iq[r].data(),iw[r].data(),state[owner].keys.data(),n);if(l==20)candidates[r]=select_candidate_blocks(scores);picks[r]=indexer_topk(scores,l>20?&candidates[r]:nullptr);}
+                auto rows=state[l].ring.rows(p);if(compressed)for(int j:picks[r])rows.push_back(state[owner].compressed.data()+size_t(j)*512);
+                #pragma omp parallel for schedule(static)
+                for(int h=0;h<64;++h){float* query=q[r].data()+h*512;rope(query+448,p,compressed);Vec out=sparse_attn(query,rows,sinks[h]);rope(out.data()+448,p,compressed,true);std::copy(out.begin(),out.end(),o[r].begin()+h*512);}
+                round_activation(o[r].data(),32768,Round::WindowFP8);
+            }
+            // model.py:784-791: eight block-diagonal 4096 -> 1024 projections.
+            Batch z(X.size(),Vec(8192));for(int g=0;g<8;++g){Batch og;for(auto& row:o)og.emplace_back(row.begin()+g*4096,row.begin()+(g+1)*4096);auto zg=mm(w.at(b+"attn_output_a.weight"),og,0,g,8);for(size_t r=0;r<X.size();++r)std::copy(zg[r].begin(),zg[r].end(),z[r].begin()+g*1024);}
+            auto y=project(b+"attn_output_b.weight",z);for(size_t r=0;r<X.size();++r)X[r]=hc_post(y[r],X[r],a[r]);
+            // Attention produces the pre used by this FFN; this FFN produces next layer's.
+            auto f=mixes(X,b,"ffn");for(size_t r=0;r<X.size();++r)x[r]=hc_pre(X[r],a[r].pre);norm(x,w.small(b+"ffn_norm.weight"));
+            auto logits=project(b+"ffn_gate_inp.weight",x);Vec bias=w.small(b+"exp_probs_b.bias");std::vector<Routing> routes;for(auto& row:logits)routes.push_back(router(row,bias.data()));
+            auto gate=project(b+"ffn_gate_shexp.weight",x),up=project(b+"ffn_up_shexp.weight",x);for(size_t r=0;r<X.size();++r)swiglu(gate[r].data(),up[r].data(),2304);y=project(b+"ffn_down_shexp.weight",gate);
+            // model.py:888-906: group all rows by expert so each weight row is read once.
+            for(int e=0;e<384;++e){std::vector<int> rr;Vec weights;Batch ex;
+                for(size_t r=0;r<X.size();++r)for(size_t k=0;k<routes[r].ids.size();++k)if(routes[r].ids[k]==e){rr.push_back(r);weights.push_back(routes[r].weights[k]);ex.push_back(x[r]);}
+                if(ex.empty())continue;auto eg=mm(w.at(b+"ffn_gate_exps.weight"),ex,e),eu=mm(w.at(b+"ffn_up_exps.weight"),ex,e);
+                for(size_t r=0;r<ex.size();++r)swiglu(eg[r].data(),eu[r].data(),2304,weights[r]);auto ey=mm(w.at(b+"ffn_down_exps.weight"),eg,e);
+                for(size_t r=0;r<rr.size();++r)for(int i=0;i<D;++i)y[rr[r]][i]+=ey[r][i];
+            }
+            for(size_t r=0;r<X.size();++r){X[r]=hc_post(y[r],X[r],f[r]);pre[r]=f[r].pre;}
+            dump_rows(X,l,start);w.release();double sec=std::chrono::duration<double>(std::chrono::steady_clock::now()-begin).count();std::fprintf(stderr,"position %d rows %zu layer %d %.3fs\n",start,X.size(),l,sec);
+        }
+        Batch h;for(size_t r=0;r<X.size();++r)if(all_logits||r+1==X.size())h.push_back(hc_pre(X[r],pre[r]));norm(h,w.small("output_norm.weight"));auto logits=project("output.weight",h);w.release();position+=tokens.size();return logits;
+    }
+};
+template<class T>static void write(std::ofstream& f,T v){f.write(reinterpret_cast<const char*>(&v),sizeof(v));require(bool(f),"output write");}
+static std::vector<int> read_prompt(const std::string& path){std::ifstream f(path,std::ios::binary);require(bool(f),"open prompt");uint32_t n=0,nd=0;f.read(reinterpret_cast<char*>(&n),4);require(n==6,"prompt name length");char name[6];f.read(name,6);require(std::string(name,6)=="tokens","prompt record name");f.read(reinterpret_cast<char*>(&nd),4);require(nd==1,"prompt rank");int64_t count=0;f.read(reinterpret_cast<char*>(&count),8);require(count>0&&count<=1048576,"prompt size");Vec x(count);f.read(reinterpret_cast<char*>(x.data()),4*count);require(bool(f),"truncated prompt");std::vector<int> ids;for(float v:x){require(std::isfinite(v)&&v>=0&&v<129280&&v==std::floor(v),"prompt token");ids.push_back(int(v));}return ids;}
+struct Lgr {std::ofstream f;std::streampos steps_at;int steps=0;
+    Lgr(const std::string& path,const std::vector<int>& prompt):f(path,std::ios::binary){require(bool(f),"open lgr");f.write("LGR1",4);write<uint32_t>(f,64);write<int32_t>(f,prompt.size());for(int i:prompt)write<int32_t>(f,i);steps_at=f.tellp();write<int32_t>(f,0);}
+    void append(const Vec& logits,int taken){auto ids=topk(logits,64);require(ids.size()==64,"lgr vocabulary");float mx=logits[ids[0]],sum=0;for(float v:logits){require(std::isfinite(v),"nonfinite logits");sum+=std::exp(v-mx);}write<int32_t>(f,taken);write<float>(f,mx+std::log(sum));for(int i:ids){write<int32_t>(f,i);write<float>(f,logits[i]);}++steps;auto end=f.tellp();f.seekp(steps_at);write<int32_t>(f,steps);f.seekp(end);f.flush();}
+};
+int main(int argc,char** argv){try{
+    if(argc<4){std::fprintf(stderr,"usage: ds41_ref MODELS_ROOT PROMPT.bin OUT.lgr [--decode N] [--teacher IDS.bin] [--batch N] [--threads N] [--gemm-activation f32|fp8] [--dump PREFIX --positions P,P,...]\nDefault: teacher-forced logits for each prompt position. --teacher scores a continuation; --decode generates greedily. Dumps use refio records.\n");return 2;}
+    int decode=0,batch=1024,threads=18;std::string teacher,dump;std::set<int> positions;
+    for(int i=4;i<argc;++i){std::string arg=argv[i];require(i+1<argc,"missing option value");std::string value=argv[++i];if(arg=="--decode")decode=std::stoi(value);else if(arg=="--batch")batch=std::stoi(value);else if(arg=="--threads")threads=std::stoi(value);else if(arg=="--gemm-activation"){require(value=="f32"||value=="fp8","GEMM activation mode");fp8_gemm_inputs=value=="fp8";}else if(arg=="--teacher")teacher=value;else if(arg=="--dump")dump=value;else if(arg=="--positions"){size_t at=0;do{size_t end=value.find(',',at);positions.insert(std::stoi(value.substr(at,end-at)));if(end==std::string::npos)break;at=end+1;}while(true);}else throw std::runtime_error("unknown option: "+arg);}
+    require(decode>=0&&batch>0&&batch<=4096&&threads>0&&threads<=18,"invalid run limits");require(!(decode&&!teacher.empty()),"choose decode or teacher");omp_set_num_threads(threads);
+    auto begin=std::chrono::steady_clock::now();auto ids=read_prompt(argv[2]);Model model(argv[1]);model.dump=dump;model.dump_positions=positions;Lgr out(argv[3],ids);Vec last;
+    auto work=ids;std::vector<int> expected;int prefix=0;bool mismatch=false;
+    // A causal batched pass has the same conditional logits as one-token decode.
+    // Equality to every teacher token proves greedy equality up to the first mismatch.
+    if(!teacher.empty()){expected=read_prompt(teacher);work.insert(work.end(),expected.begin(),expected.end()-1);}
+    for(size_t at=0;at<work.size();at+=batch){size_t end=std::min(work.size(),at+batch);auto logits=model.forward(std::vector<int>(work.begin()+at,work.begin()+end),!decode);last=logits.back();
+        if(!decode)for(size_t r=0;r<logits.size();++r){size_t p=at+r;
+            if(expected.empty())out.append(logits[r],p+1<ids.size()?ids[p+1]:topk(logits[r],1)[0]);
+            else if(p+1>=ids.size()){size_t j=p+1-ids.size();auto top=topk(logits[r],2);out.append(logits[r],expected[j]);
+                if(!mismatch){if(top[0]==expected[j])++prefix;else{mismatch=true;std::fprintf(stderr,"first difference %zu expected %d got %d top2_gap %.9g expected_gap %.9g\n",j,expected[j],top[0],logits[r][top[0]]-logits[r][top[1]],logits[r][top[0]]-logits[r][expected[j]]);}}}}
+    }
+    if(!expected.empty())std::fprintf(stderr,"matched greedy prefix %d / %zu (batched teacher-forced comparison)\n",prefix,expected.size());
+    for(int j=0;j<decode;++j){auto top=topk(last,2);int token=top[0];out.append(last,token);std::printf("%d\n",token);std::fflush(stdout);std::fprintf(stderr,"decode %d id %d top2_gap %.9g\n",j,token,last[top[0]]-last[top[1]]);if(token==1)break;if(j+1<decode)last=model.forward({token},false).back();}
+    struct rusage usage{};getrusage(RUSAGE_SELF,&usage);std::fprintf(stderr,"elapsed %.3fs peak_RSS_KiB %ld steps %d\n",std::chrono::duration<double>(std::chrono::steady_clock::now()-begin).count(),usage.ru_maxrss,out.steps);std::fprintf(stderr,"cpu_user_s %.3f cpu_system_s %.3f major_faults %ld\n",usage.ru_utime.tv_sec+usage.ru_utime.tv_usec/1e6,usage.ru_stime.tv_sec+usage.ru_stime.tv_usec/1e6,usage.ru_majflt);return 0;
+}catch(const std::exception& e){std::fprintf(stderr,"ds41_ref: %s\n",e.what());return 1;}}
