@@ -125,6 +125,10 @@ nano: $(NANO_BIN) bin/sfnx bin/sfnx-vision bin/fnx_run
 # the lab) does not exist yet: every other goal is refused by name, and the bare make makes the contract's programs
 DS41_BIN := bin/ds41_probe bin/ds41_contract_test
 DS41_GOALS := ds41 $(DS41_BIN) bin/gguf_test bin/sfnx_input_test bin/rope_test
+# ds41 WP8 attention goals begin
+DS41_BIN += bin/ds41_top_test bin/ds41_attn_test
+DS41_GOALS += bin/ds41_top_test bin/ds41_attn_test
+# ds41 WP8 attention goals end
 $(if $(and $(filter 0,$(FNX_DS41)),$(filter $(DS41_BIN),$(MAKECMDGOALS))),$(error $(filter $(DS41_BIN),$(MAKECMDGOALS)): make FNX_MODEL=ds41))
 $(if $(and $(filter 1,$(FNX_DS41)),$(filter-out $(DS41_GOALS) build/%,$(MAKECMDGOALS))),$(error FNX_MODEL=ds41 builds $(DS41_GOALS) (its loader contract: the engine is not written yet), not $(filter-out $(DS41_GOALS) build/%,$(MAKECMDGOALS))))
 ifeq ($(FNX_DS41),1)
@@ -327,3 +331,14 @@ bin/ds41_ref_test: tools/ds41_ref_test.cpp src/ds41_ref.hpp
 bin/ds41_ref: tools/ds41_ref.cpp src/ds41_ref.hpp
 	mkdir -p bin
 	g++-14 $(DS41_REF_FLAGS) -fopenmp -march=haswell -o $@ $< -L$(LLAMA)/build/bin -Wl,-rpath,$(LLAMA)/build/bin -lggml-base -pthread
+
+# ds41 WP8 attention rules begin
+DS41_ATTN_FLAGS = $(filter-out --use_fast_math,$(NVFLAGS)) --fmad=false -Xcompiler=-Wall,-Wextra
+# Keep the model grids outside fast-math for the engine object as well as the tests.
+build/ds41_attn.o: src/ds41_attn.cu src/ds41_attn.hpp $(STAMPS)
+	mkdir -p build
+	$(NVCC) $(DS41_ATTN_FLAGS) $(PIC) -MD -MF build/ds41_attn.d -c -o $@ $<
+bin/ds41_top_test bin/ds41_attn_test: bin/%: tools/%.cu tools/ds41_attn_test_util.hpp src/ds41_attn.hpp src/ds41_ref.hpp build/ds41_attn.o $(STAMPS)
+	mkdir -p bin
+	$(NVCC) $(DS41_ATTN_FLAGS) -o $@ $< build/ds41_attn.o
+# ds41 WP8 attention rules end
