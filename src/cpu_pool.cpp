@@ -108,6 +108,7 @@ struct CpuPool::Part {
     std::atomic<int>* gu_done = nullptr;       // [max_ent]: an entry's gate / up jobs done
     std::atomic<int>* band_cnt = nullptr;      // [n_out / 8]: a band's down jobs done
     std::atomic<uint8_t>* blk_cnt = nullptr;   // [max_ent][nbp]: an FF block's gate / up jobs done (gu_split > 1)
+    ~Part() { node_free(mem); }   // (a later part's allocation failing in the constructor; node_free runs once)
 };
 
 struct CpuPool::Plan {
@@ -662,6 +663,12 @@ Calib calibrate(CpuPool& pool, int layer, float lim, const CalibOpts& o) {
             for (size_t i = 0; i < tx.size(); ++i) sxy += (tx[i] - mx_) * (ty[i] - my), sxx += (tx[i] - mx_) * (tx[i] - mx_);
             slope[r] = sxy / sxx;
             icpt[r] = my - slope[r] * mx_;
+            if (icpt[r] < 0) {   // a fixed cost below 0 is noise: the fit with a >= 0 is then the one through the origin
+                double s0 = 0, q0 = 0;
+                for (size_t i = 0; i < tx.size(); ++i) s0 += tx[i] * ty[i], q0 += tx[i] * tx[i];
+                slope[r] = s0 / q0;
+                icpt[r] = 0;
+            }
         }
         have[r] = true;
     }

@@ -889,7 +889,7 @@ void test_calibration(NumaArena& A, float lim) {
     co.reps = 3;
     co.warm_ms = 5;
     const Calib c = calibrate(pool, 0, lim, co);
-    bool good = std::isfinite(c.call_us) && c.gbps > 0 && c.points.size() == 4;
+    bool good = std::isfinite(c.call_us) && c.call_us >= 0 && c.gbps > 0 && c.points.size() == 4;
     for (int r = 1; r <= MB_ENT_ROWS; ++r) good = good && std::isfinite(c.expert_us[r]) && c.expert_us[r] > 0;
     if (!good) fail("calibration: " + c.report());
     else ok("calibration runs (numbers from a busy shared box, not a measurement): " + c.report());

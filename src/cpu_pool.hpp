@@ -115,7 +115,7 @@ struct CalibOpts {
 };
 struct Calib {
     int layer = -1;
-    double call_us = 0;            // a call's fixed cost: the intercept of time against entries, rows 1
+    double call_us = 0;            // a call's fixed cost: the intercept of time against entries at the fewest rows (>= 0)
     double expert_us[MB_ENT_ROWS + 1] = {};   // an expert's cost by its rows (1 .. 16; rows not measured interpolated)
     double gbps = 0;               // weight bytes a second at 1 row, the most entries measured
     // the medians measured: (rows, entries, microseconds)
