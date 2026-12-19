@@ -122,6 +122,15 @@ class ChatTemplate:
                 except ValueError:
                     return False
                 return got == calls and all(reply in prompt for reply in replies)
+            # DeepSeek's DSML: a message's calls as one <｜DSML｜ calls> block, read back by its output parser (the tool
+            # instructions' own example block names $TOOL_NAME, never a probe function)
+            blocks = [b for b in re.findall(re.escape(D_CALLS) + "(.*?)" + re.escape(D_CALLS_END), prompt, re.S)
+                      if "strata_caps_call_" in b]
+            if blocks:
+                p = DsmlOutputParser(thinking=False)
+                evs = p.feed("".join(D_CALLS + b + D_CALLS_END for b in blocks)) + p.finish()
+                got = [{"name": e.call.name, "arguments": e.call.arguments} for e in evs if e.kind == "tool_call"]
+                return got == calls and all(reply in prompt for reply in replies)
             # Instructions include example XML and literal tag names, which are not model output. Parse only
             # complete calls to our probe functions, using the same body parser as OutputParser.
             bodies = re.findall(r"<tool_call>\s*(<function=strata_caps_call_\d+>.*?</function>)\s*</tool_call>",
@@ -136,7 +145,8 @@ class ChatTemplate:
         history = [user, {"role": "assistant", "content": "strata_caps_answer",
                           "reasoning_content": "strata_caps_reasoning"}, user]
         return {"supports_tools": all(s in tool_prompt for s in ("strata_caps_call_0", "strata_caps_description")) and (
-                    all(s in tool_prompt for s in ("<tool_call>", "<function=")) or "[AVAILABLE_TOOLS]" in tool_prompt),
+                    all(s in tool_prompt for s in ("<tool_call>", "<function=")) or "[AVAILABLE_TOOLS]" in tool_prompt
+                    or D_CALLS in tool_prompt),
                 "supports_tool_calls": calls_supported(1),
                 "supports_system_role": "strata_caps_system" in render(
                     [{"role": "system", "content": "strata_caps_system"}, user]),
@@ -212,7 +222,8 @@ class TemplateProfile:
                                   # (right after a quote) is the model quoting the tag
     tool_response_wrap: bool      # a user turn that is all <tool_response>...</tool_response> is a tool result here
     model_card: str               # MODEL_CARD_SAMPLING's family
-    # the format's output: "qwen" (OutputParser, forced_call) or "mistral" (MistralOutputParser, forced_call_mistral)
+    # the format's output: "qwen" (OutputParser, forced_call), "mistral" (MistralOutputParser, forced_call_mistral) or
+    # "deepseek" (DsmlOutputParser, forced_call_dsml)
     output: str = "qwen"
     stop_tokens: tuple[str, ...] = ("<|endoftext|>", "<|im_end|>")   # end the reply (the engine's EOS)
     turn_token: str = "<|im_start|>"   # opens each message: the engine checkpoints where the last one starts
@@ -276,16 +287,19 @@ NANO = TemplateProfile("nano", {"low": "low", "medium": "high", "high": "high", 
                        output="mistral", stop_tokens=("</s>",), turn_token="[INST]",
                        specials=(("bos_token", "<s>"), ("eos_token", "</s>")), nested_tools=True, no_thinking="low",
                        image_pad="[IMG]", image_start=None, image_end="[IMG_END]")
-# DeepSeek-V4.1-Flash (data/tokenizer-ds41): `<think>` written right after `<｜Assistant｜>` with no newline anywhere
-# around it, the effort a numeric budget the template reads as `Reasoning Effort: n` (its own map: low/minimal 50,
-# medium/high/xhigh 75, max 100, and `none` the same 75 with the thinking off), and reasoning from earlier turns
-# dropped unless the request declares tools.  The client's xhigh is the template's `max`: EFFORT folds a client's "max"
-# into xhigh, so this is the only way a request reaches the 100 budget, and it is what Anthropic's largest thinking
-# budget maps to.  A client's medium is its `high` for the same reason: the template gives both 75, and its own map has
-# no level between low (50) and that.
+# DeepSeek-V4.1-Flash (data/tokenizer-ds41, whose template is the model's chat_template.jinja / encoding.py format):
+# `<think>` right after `<｜Assistant｜>` while thinking and `</think>` there with it off (the template's "chat" mode,
+# which it takes as enable_thinking=false), the answer right after the model's own `</think>` with no line break (so no
+# quoted-tag tell, #537), and the reasoning from before the last question dropped unless the request declares tools
+# (the template's drop_thinking, on by default).  The effort is a budget the template writes as `Reasoning Effort: n`:
+# a client's low is its low (50), medium and high its high (75: it has no level between), xhigh its max (100).  EFFORT
+# folds a client's "max" into xhigh, so that is the only way to 100 (the template's own map gives xhigh 75, as
+# DeepSeek's API does; Nano's profile makes the same choice).  call_gap is 0 because the two newlines the template puts
+# between `</think>` (or the answer) and a call block are part of forced_call_dsml's opener: run() writes it after
+# `</think>` with the thinking off, where the thinking ended and after the budget's wrap-up alike.
 DS41 = TemplateProfile("deepseek", {"low": "low", "medium": "high", "high": "high", "xhigh": "max"}, "off",
                        "<｜Assistant｜><think>", "<｜Assistant｜></think>",
-                       "</think>", f"\n\n{_WRAP_UP}</think>", 2, False, False, "deepseek",
+                       "</think>", f"\n\n{_WRAP_UP}</think>", 0, False, False, "deepseek",
                        output="deepseek", stop_tokens=("<｜end▁of▁sentence｜>",), turn_token="<｜User｜>",
                        image_pad="<｜deepseek_image｜>", image_start=None, image_end=None)
 PROFILES = (QWEN38, QWEN4, NANO, DS41)
@@ -411,7 +425,12 @@ VISION_TAGS = {"<|vision_start|>": "\U000F0E03", "<|image_pad|>": "\U000F0E04", 
 # writes the tool-result markers around a tool message itself; only the text inside a message is marked.
 TOOL_LITERAL_TAGS = {"</tool_call>": "\U000F0E07", "<tool_call>": "\U000F0E08", "<tool_response>": "\U000F0E09",
                      "</tool_response>": "\U000F0E0A"}
-LITERAL_TAGS = {**THINK_TAGS, **VISION_TAGS, **TOOL_LITERAL_TAGS}
+# DeepSeek-V4.1 (data/tokenizer-ds41): its call markup token `｜DSML｜` and the `<dsml:` / `</dsml:` pieces are type 4 as
+# well (ids 128825, 128840, 128841), so a tool result quoting a call (a file that documents the format) handed the model
+# real markup.  The model's own encoder (encoding.py tokenize_prompt) reads the text of every message as text, the
+# assistant's too, so unlike `</tool_call>` an assistant message keeps none: its calls are written from "tool_calls".
+DSML_TAGS = {"｜DSML｜": "\U000F0E0B", "<dsml:": "\U000F0E0C", "</dsml:": "\U000F0E0D"}
+LITERAL_TAGS = {**THINK_TAGS, **VISION_TAGS, **TOOL_LITERAL_TAGS, **DSML_TAGS}
 THINK_MARKS = {v: k for k, v in LITERAL_TAGS.items()}
 CONTROL_MARK0 = 0xF0E10      # the control tokens' marks start here, clear of the two sets above
 
@@ -1661,43 +1680,46 @@ class MistralOutputParser(OutputParser):
 
 
 # ------------------------------------------------------------------------------------------------ DeepSeek's DSML calls
-# DeepSeek-V4.1 writes its calls in DSML: the markup is ONE vocabulary token (`｜DSML｜`, id 128825) inside tag names
-# that are plain text, so the model emits `<`, `｜DSML｜`, ` calls`, `>` as separate tokens and the sampler can cut a
-# tag anywhere.  The template's own spelling (data/tokenizer-ds41/chat_template.jinja; encoding_README.md, "Tool
-# calling") is:
+# DeepSeek-V4.1 writes its calls in DSML (its encoding_README.md "Tool calling", encoding.py's parse_tool_calls, and the
+# chat template, which writes a message's calls back the same way):
 #
+#   ...the answer, then two newlines
 #   <｜DSML｜ calls>
-#   <｜DSML｜ invoke name="search::lookup">
-#   <｜DSML｜ parameter name="q" string="true">a value</｜DSML｜ parameter>
-#   <｜DSML｜ parameter name="k" string="false">5</｜DSML｜ parameter>
+#   <｜DSML｜ invoke name="get_weather">
+#   <｜DSML｜ parameter name="city" string="true">Oslo</｜DSML｜ parameter>
+#   <｜DSML｜ parameter name="days" string="false">3</｜DSML｜ parameter>
 #   </｜DSML｜ invoke>
 #   </｜DSML｜ calls>
 #
-# `string="true"` says the value is a raw string, `string="false"` that it is JSON.  V4 spelled these tags without the
-# leading space (`<｜DSML｜tool_calls>`); only V4.1's spelling is here - a reply in the other one is a model that was
-# not trained on this template.  Nothing around a value is stripped: the template writes none, and stripping one would
-# make the streamed arguments and the whole ones disagree.
+# and the end of the turn.  `｜DSML｜` is one token (128825) and the rest of each tag ordinary text, so the sampler's
+# pieces may cut a tag anywhere.  `string="true"`: the value is the raw text; `string="false"`: it is JSON.  Nothing
+# around a value belongs to the markup.  V4 spelled the tags without the space (`<｜DSML｜tool_calls>`): only V4.1's
+# spelling is read.
 D_MARK = "｜DSML｜"
-D_CALLS = "<" + D_MARK + " calls>"
-D_CALLS_END = "</" + D_MARK + " calls>"
-D_INVOKE = "<" + D_MARK + " invoke name=\""
-D_INVOKE_END = "</" + D_MARK + " invoke>"
-D_PARAM = "<" + D_MARK + " parameter name=\""
-D_PARAM_END = "</" + D_MARK + " parameter>"
-D_NAME_MAX = 256                # a name longer than this is text that looked like a call
-_D_INVOKE_HEAD = re.compile(r'([^"\n]*)"[ \t]*>')          # matched on what follows `<｜DSML｜ invoke name="`
-_D_PARAM_HEAD = re.compile(r'([^"\n]*)"(?:[ \t]+string="(true|false)")?[ \t]*>')   # likewise after its `name="`
-_D_HEAD_MAX = 4096              # an invoke or parameter header longer than this never closes: text, not a call
+D_CALLS, D_CALLS_END = "<" + D_MARK + " calls>", "</" + D_MARK + " calls>"
+D_INVOKE, D_INVOKE_END = "<" + D_MARK + ' invoke name="', "</" + D_MARK + " invoke>"
+D_PARAM, D_PARAM_END = "<" + D_MARK + ' parameter name="', "</" + D_MARK + " parameter>"
+D_PARAM_TAG = "<" + D_MARK + " parameter"
+D_FOLLOW = (D_PARAM_TAG, D_INVOKE_END, D_CALLS_END)   # what may follow a value's end: the next parameter, the invoke's
+                                                       # end, or (that left out) the block's
+D_GAP = "\n\n"                  # what the template writes between the answer (or `</think>`) and a block
+D_HEAD_MAX = 256                # a header with more than this before its `>` is text, not a call
+_D_SPACE = " \t\r\n"            # what the markup may sit between: the template writes one newline
+# a header after its `name="`, through its `>`: a name holds no quote, angle bracket or line break
+_D_INVOKE_HEAD = re.compile(r'([^"<>\n]+)"[ \t]*>')
+_D_PARAM_HEAD = re.compile(r'([^"<>\n]+)"(?:[ \t]+string="(true|false)")?[ \t]*>')
 
 
 def json_body(s: str) -> str:
-    """`s` as the body of a JSON string, its own quotes left off, so pieces of a raw parameter can go out as they come."""
+    """`s` as the body of a JSON string, its quotes left off: pieces of a raw value can go out as they come."""
     return json.dumps(s, ensure_ascii=False)[1:-1]
 
 
 def forced_call_dsml(tool_choice, tools: list[dict] | None) -> str | None:
-    """forced_call for DSML: the block opener and the invoke header of the call the reply must make.  "required" with
-    more than one tool stops inside the name's quotes, so the model may pick any tool but must call one."""
+    """forced_call for DSML: the block's opener and the header of the call the reply must make, after the two newlines
+    the template writes before a block (the profile's call_gap is 0: run() writes this right after `</think>`, wherever
+    it writes it).  "required" with more than one tool stops inside the name's quotes: the model picks the tool and
+    must call one.  A name no header can carry (a quote, an angle bracket or a line break in it) acts as "auto"."""
     kind, name = tool_choice_of(tool_choice)
     names = {t.get("name") for t in tools or [] if isinstance(t, dict)}
     if kind in ("auto", "none"):
@@ -1705,286 +1727,347 @@ def forced_call_dsml(tool_choice, tools: list[dict] | None) -> str | None:
     if kind == "required" and len(names) == 1:
         kind, name = "named", next(iter(names))
     if kind == "required" and names:
-        return D_CALLS + "\n" + D_INVOKE
-    if kind == "named" and name in names:
-        return D_CALLS + "\n" + D_INVOKE + name + "\">\n"
+        return D_GAP + D_CALLS + "\n" + D_INVOKE
+    if kind == "named" and name in names and isinstance(name, str) and _D_INVOKE_HEAD.fullmatch(name + '">') \
+            and name == name.strip():
+        return D_GAP + D_CALLS + "\n" + D_INVOKE + name + '">\n'
     print(f"[sfnx] tool_choice {json.dumps(tool_choice)[:200]} is not supported here (or names no tool of the "
           "request): the model decides, as with \"auto\"", flush=True)
     return None
 
 
 def dsml_value(text: str, is_string: bool | None, declared: str | None):
-    """A parameter's text as its value: raw for `string=\"true\"`; JSON for `string=\"false\"`, for a parameter the tool's
-    schema says is not a string, and (neither said) whenever it parses as JSON - else the text itself."""
-    if is_string is True or declared == "string":
+    """A parameter's text as its value: the raw text for `string="true"`, JSON for `string="false"` (text that does not
+    parse stays text, as parse_tool_call keeps it).  A tag without `string=` (not the template's form) goes by the tool's
+    schema: raw for a string parameter, else JSON when it parses."""
+    if is_string or (is_string is None and declared == "string"):
         return text
     try:
         return json.loads(text)
-    except ValueError:
+    except (ValueError, RecursionError):
         return text
 
 
 class DsmlOutputParser(OutputParser):
-    """OutputParser's events and counters for DeepSeek's DSML.  The thinking ends at `</think>`; the answer runs until
-    a `<｜DSML｜ calls>` block, whose invokes are read one after another.  A call is announced (`tool_start`) once its
-    name passes `_callable`, and its arguments go out as JSON while the model writes them: a `string="true"` parameter
-    piece by piece, everything else whole when its tag closes.  Anything that opens like markup and is not - an
-    undeclared name, a header that never closes, junk between the tags - is content (`unread`); a call the output ended
-    inside stays unfinished, as elsewhere (#211).  An invoke that is not a call of a declared tool ends its block and
-    goes back as text, but the answer after it is read again for a block: the template writes one block per call, so a
-    model that copies that writes two."""
+    """OutputParser's events and counters for DeepSeek's DSML calls.
+
+    The generation prompt ends `<｜Assistant｜><think>` or `<｜Assistant｜></think>`, so a reply is its reasoning up to
+    `</think>` and then the answer, or the answer alone.  The answer runs until a `<｜DSML｜ calls>` block, whose invokes
+    are read one after another; the newlines before a block and after it are not the answer's.  An opener inside a code
+    fence or inline code is a quoted example and stays text (#1058).
+
+    A call is announced (`tool_start`, with stream_tools) once its header names a tool `_callable` takes, and its
+    arguments go out as JSON while the model writes them: a raw string piece by piece, a JSON value whole when its tag
+    closes; `tool_call` follows at `</｜DSML｜ invoke>`.  A value ends at the first `</｜DSML｜ parameter>` that the next
+    parameter (or the invoke's end) follows, so a value may hold that tag itself: a file that documents the format, as
+    #210 for the XML form.
+
+    What opens like markup and is not - junk where an invoke or a parameter belongs, a header that never closes - goes
+    back as text (`unread`), and the answer goes on from there; an announced call cannot be taken back, and stays
+    unfinished (#211): its markup hidden and its JSON open, as when the output ends inside it.  An invoke of a tool the
+    request did not declare is text, but the block goes on: a declared call after it is still a call.
+
+    A block written before `</think>` ends the thinking: its call is an act (as in Mistral's format).  If it is no call
+    after all, and none of it was announced, its text goes back to the reasoning and the thinking goes on.
+
+    feed() always ends: each pass of its loop consumes text, or changes state on the way to one that does, so the passes
+    are bounded by the text held; past that bound it raises instead of spinning (`steps` counts them, for the tests)."""
     think_end = THINK_END
 
     def __init__(self, thinking: bool = True, tools: list[dict] | None = None, stream_tools: bool = False,
                  declared_only: bool = False, quoted_think_end: bool = False):
         super().__init__(thinking, tools, stream_tools, declared_only, False)
-        self.cname = None               # the call being read
-        self.scall = None               # ... announced as tool_start, and its id is the final event's
-        self.cargs: dict = {}           # its arguments so far
-        self.cfirst = True              # its next parameter is the first one
-        self.cstream = None             # a `string="true"` parameter being streamed: its name, or None
-        self.cval = ""                  # its raw text so far: pieces of it went out as tool_args, the rest is added
-                                        # when its tag closes (the JSON never holds it twice)
-        self.pname = self.pstr = None   # the parameter whose value is being read, and whether it is a raw string
-        self.raw = ""                   # markup consumed since the reply opened, for when it turns out to be text
-        self.inblock = False            # in "block": a forced call's opener is the only block that opens off-stream
+        self.steps = 0                  # passes of feed()'s loop, every feed together
+        self.raw = ""                   # markup of the open block that may still go back as text
+        self.back = "content"           # where text that goes back goes: the reasoning, for a block the thinking
+                                        # opened, until one of its calls is announced or made
+        self.made = 0                   # calls the open block has made
+        self._clear_call()
 
-    # ------------------------------------------------------------------ one call's JSON
-    def _text(self, kind: str, s: str) -> list[Event]:
-        return [Event(kind, self._track(s))] if s else []
+    def _clear_call(self):
+        self.cname, self.scall = None, None   # the invoke being read, and its tool_start's call (id) once announced
+        self.cargs, self.cfirst = {}, True    # its arguments, and whether no member of their JSON went out yet
+        self.pname = self.pstr = None         # the parameter being read, and its string="..." (None: not said)
+        self.pstream, self.pval = False, []   # whether its value goes out piece by piece, and its text so far
+
+    # ------------------------------------------------------------------ events
+    def _emit(self, out: list[Event], kind: str, s: str) -> None:
+        if s:
+            out.append(Event(kind, self._track(s)))
 
     def _args(self, out: list[Event], s: str) -> None:
-        if self.stream_tools and self.scall is not None and s:
+        if self.scall is not None and s:
             out.append(Event("tool_args", s, call=self.scall))
 
-    def _member(self, out: list[Event], pname: str, value_json: str) -> None:
-        """One whole parameter as JSON: `"name": value`, with the comma the previous ones ask for."""
-        self._args(out, ("" if self.cfirst else ",") + '"' + json_body(pname) + '":' + value_json)
-        self.cfirst = False
+    def _keep(self, s: str) -> None:
+        """Markup read inside an invoke: it goes back as text if the invoke turns out to be none, unless announced."""
+        if self.scall is None:
+            self.raw += s
 
-    def _not_call(self, out: list[Event], raw: str) -> None:
-        """A call the model wrote badly is content: what it held (`raw`: the block's opener and this invoke's header)
-        goes back as text (`unread`), and its block is over with it - as elsewhere, what opened like a call and is not
-        one is text and the answer goes on after it, read again for a block of its own (`lead`).  An announced one
-        cannot be taken back: its JSON is closed and the call left unfinished (#211), and `finish` hides its markup,
-        as the other formats do; a bail in mid-stream shows it, so nothing the model wrote is swallowed here."""
-        self.unread += 1
-        if self.scall is not None:
-            self._args(out, ('"' if self.cstream else "") + "}")
-        if raw:
-            out.append(Event("content", raw))     # the markup of a call that was none: never the code fence's business
-        self.cname, self.scall, self.cargs, self.raw = None, None, {}, ""
-        self.cstream, self.cval, self.cfirst = None, "", True
-        self.state, self.inblock, self.lead = "content", False, True
-        self.pname, self.pstr = None, None
+    def _quoted(self, before: str) -> bool:
+        """An opener after `before` sits inside a code fence or inline code (the text so far decides, so streamed and
+        whole outputs agree)."""
+        snap = (self.fence, self.line, self.ticks)
+        self._track(before)
+        quoted = self._in_code()
+        self.fence, self.line, self.ticks = snap
+        return quoted
 
-    def _close_invoke(self, out: list[Event]) -> None:
-        """`</｜DSML｜ invoke>`: the call is whole."""
-        self._args(out, "}")
-        call = ToolCall(name=self.cname, arguments=dict(self.cargs))
-        if self.scall is not None:
-            call.id = self.scall.id
-        out.append(Event("tool_call", call=call))
-        self.cname, self.scall, self.cargs, self.raw = None, None, {}, ""
-        self.cfirst, self.cstream = True, None
+    def _declared(self, pname: str):
+        """The JSON type the call's tool declares for `pname`, or None."""
+        params = (self.schemas.get(self.cname) or {}).get("parameters")
+        props = params.get("properties") if isinstance(params, dict) else None
+        spec = props.get(pname) if isinstance(props, dict) else None
+        return spec.get("type") if isinstance(spec, dict) else None
+
+    @staticmethod
+    def _head(rest: str, pattern):
+        """A tag's header after its `name="` -> (match, characters through its `>`); None while it may still close;
+        False when it cannot: a `<` or a line break before any `>`, more than D_HEAD_MAX characters, or a `>` that
+        closes no header of the form.  The same text decides the same way however it was cut."""
+        gt = rest.find(">")
+        if gt < 0:
+            return False if len(rest) > D_HEAD_MAX or "<" in rest or "\n" in rest else None
+        m = pattern.fullmatch(rest[:gt + 1]) if gt <= D_HEAD_MAX else None
+        return (m, gt + 1) if m else False
 
     # ------------------------------------------------------------------ the stream
     def feed(self, delta: str) -> list[Event]:
         self.buf += delta
         out: list[Event] = []
-        while True:
-            if self.state == "reasoning":
-                i, c = self.buf.find(THINK_END), self.buf.find(D_CALLS)
-                if i < 0 and c < 0:
-                    keep = self._hold(self.buf, (THINK_END, D_CALLS))
-                    out += self._text("reasoning", self.buf[:len(self.buf) - keep])
-                    self.buf = self.buf[len(self.buf) - keep:]
-                    return out
-                if c >= 0 and (i < 0 or c < i):        # a call written before `</think>` ends the thinking: an act
-                    out += self._text("reasoning", self.buf[:c])
-                    self.buf = self.buf[c:]
-                    self.state = "content"
-                    continue
-                out += self._text("reasoning", self.buf[:i])
-                self.buf = self.buf[i + len(THINK_END):]
+        for _ in range(4 * len(self.buf) + 16):
+            self.steps += 1
+            st = self.state
+            if not (self._reasoning(out) if st == "reasoning" else self._content(out) if st == "content" else
+                    self._calls(out) if st == "calls" else self._params(out) if st == "params" else
+                    self._value(out) if st == "value" else self._skip(out)):
+                return out
+        raise RuntimeError(f"DsmlOutputParser: no progress in state {self.state!r} on {self.buf[:80]!r}")
+
+    def _reasoning(self, out: list[Event]) -> bool:
+        buf = self.buf
+        i, c = buf.find(THINK_END), buf.find(D_CALLS)
+        if c >= 0 and (i < 0 or c < i):            # a block before `</think>`
+            if self._quoted(buf[:c]):
+                self._emit(out, "reasoning", buf[:c + len(D_CALLS)])
+            else:
+                self._emit(out, "reasoning", buf[:c])
+                self.raw, self.back, self.made, self.state = D_CALLS, "reasoning", 0, "calls"
+            self.buf = buf[c + len(D_CALLS):]
+            return True
+        if i >= 0:
+            self._emit(out, "reasoning", buf[:i])
+            self.buf = buf[i + len(THINK_END):]
+            self.state, self.lead = "content", True
+            self.fence, self.line, self.ticks = "", "", 0     # the answer's own text starts here
+            return True
+        keep = self._hold(buf, (THINK_END, D_CALLS))
+        self._emit(out, "reasoning", buf[:len(buf) - keep])
+        self.buf = buf[len(buf) - keep:]
+        return False
+
+    def _content(self, out: list[Event]) -> bool:
+        if self.lead:                              # the newlines right after `</think>` or a block
+            stripped = self.buf.lstrip("\n")
+            if not stripped:
+                self.buf = ""
+                return False
+            self.buf, self.lead = stripped, False
+        buf = self.buf
+        i = buf.find(D_CALLS)
+        if i < 0:
+            # a partial opener is held, and the newlines before it: they are the template's gap if a block follows
+            j = len(buf) - self._hold(buf, (D_CALLS,))
+            while j > 0 and buf[j - 1] == "\n":
+                j -= 1
+            self._emit(out, "content", buf[:j])
+            self.buf = buf[j:]
+            return False
+        if self._quoted(buf[:i]):
+            self._emit(out, "content", buf[:i + len(D_CALLS)])
+        else:
+            text = buf[:i].rstrip("\n")
+            self._emit(out, "content", text)
+            self.raw, self.back, self.made, self.state = buf[len(text):i + len(D_CALLS)], "content", 0, "calls"
+        self.buf = buf[i + len(D_CALLS):]
+        return True
+
+    def _calls(self, out: list[Event]) -> bool:
+        """Inside a block: an invoke, the block's end, or junk (the block is over)."""
+        buf = self.buf
+        s = buf.lstrip(_D_SPACE)
+        if not s:
+            return False
+        ws = len(buf) - len(s)
+        if s.startswith(D_INVOKE):
+            head = self._head(s[len(D_INVOKE):], _D_INVOKE_HEAD)
+            if head is None:
+                return False
+            if head is False:                      # a header that cannot close: the block is text from here
+                return self._abandon(out)
+            m, used = head
+            name, n = m.group(1).strip(), ws + len(D_INVOKE) + used
+            text, self.buf = buf[:n], buf[n:]
+            if not self._callable(name):           # not a call: its text goes back, and the block goes on after it
+                self.unread += 1
+                self._emit(out, self.back, self.raw + text)
+                self.raw, self.state = "", "skip"
+                return True
+            self.raw += text
+            self.cname, self.cargs, self.cfirst, self.state = name, {}, True, "params"
+            if self.stream_tools:
+                self.scall = ToolCall(name=name, arguments={})
+                self.raw, self.back = "", "content"     # announced: an act, whose markup is never shown (#211)
+                out.append(Event("tool_start", call=self.scall))
+                self._args(out, "{")
+            return True
+        if s.startswith(D_CALLS_END):
+            n = ws + len(D_CALLS_END)
+            text, self.buf = buf[:n], buf[n:]
+            if self.made:
                 self.state, self.lead = "content", True
-                self.fence, self.line, self.ticks = "", "", 0
-            elif self.state == "content":
-                if self.lead:
-                    stripped = self.buf.lstrip("\n")
-                    if not stripped:
-                        self.buf = ""
-                        return out
-                    self.buf, self.lead = stripped, False
-                i = self.buf.find(D_CALLS)
-                if i < 0:
-                    j = len(self.buf) - self._hold(self.buf, (D_CALLS,))
-                    while j > 0 and self.buf[j - 1] == "\n":
-                        j -= 1
-                    out += self._text("content", self.buf[:j])
-                    self.buf = self.buf[j:]
-                    return out
-                snap = (self.fence, self.line, self.ticks)      # an opener inside code is a quoted example (#1058)
-                self._track(self.buf[:i])
-                quoted = self._in_code()
-                self.fence, self.line, self.ticks = snap
-                if quoted:
-                    out += self._text("content", self.buf[:i + len(D_CALLS)])
-                    self.buf = self.buf[i + len(D_CALLS):]
-                    continue
-                if self.buf[:i].strip():
-                    out += self._text("content", self.buf[:i].rstrip("\n"))
-                self.buf = self.buf[i + len(D_CALLS):]
-                self.raw, self.state, self.inblock = D_CALLS, "block", True
-                continue                       # into "block" above: falling through would read the block's own
-                                               # markup once more as prose, and give it back to the client
-            elif self.state == "block":                # inside `<｜DSML｜ calls>`: an invoke, or the block's end
-                self.inblock = True                    # whose opener this is: False only for a forced call's, which
-                                                       # the server wrote before the reply began
-                s = self.buf.lstrip(" \t\r\n")        # only what the block's own markup may sit behind: a partial tag
-                                                       # must be found in the unsliced buffer (the tests feed one
-                                                       # character at a time, so spaces arrive alone)
-                if not s:
-                    return out
-                at = len(self.buf) - len(s)
-                if s.startswith(D_CALLS_END):
-                    if self.raw:                        # a block with no call in it: its markup is content
-                        out.append(Event("content", self.raw))
-                    self.buf = self.buf[at + len(D_CALLS_END):]
-                    self.raw, self.state, self.lead = "", "content", True
-                    continue
-                if not s.startswith(D_INVOKE):
-                    if D_INVOKE.startswith(s):
-                        return out                     # may still become one: held like a partial tag
-                    if self.inblock and D_CALLS_END.startswith(s):
-                        return out                     # inside a block, its end may still arrive; after a failed one
-                    if s[0] != "<":                    # the block holds text before its next markup: `xy` is neither
-                        out += self._text("content", s[:1])   # an invoke nor its end and no tag starts with anything
-                        self.buf = self.buf[at + 1:]          # else, so one character goes out and the rest waits
-                        continue                             # (`<｜DSML｜ calls>xy` once read the same way twice: the
-                        # markup that is none of these ends the attempt: its opener goes back as text (an invoke is
-                        # emitted where it is read, so nothing else was held), and the answer looks for a block of its
-                        # own - `</｜DSML｜ c` is prose that goes out as it came
-                    out.append(Event("content", self.raw + self.buf))
-                    self.buf, self.raw, self.state = "", "", "content"
-                    self.lead, self.unread = True, 1
-                    continue
-                rest = s[len(D_INVOKE):]
-                m = _D_INVOKE_HEAD.match(rest)
-                if not m:
-                    if "\n" in rest or len(rest) > D_NAME_MAX:
-                        self._not_call(out, self.raw + self.buf)     # a header that never closed: text
-                        self.buf = ""
-                        continue
-                    return out                         # the name is still arriving
-                name = m.group(1).strip()
-                cut = at + len(D_INVOKE) + m.end()     # everything through the header's `>`
-                if not name or len(name) > D_NAME_MAX or not self._callable(name):
-                    out.append(Event("content", self.raw + self.buf[:cut]))  # this invoke is text, and so is its
-                    self.raw, self.state, self.lead = "", "content", True    # block: what follows looks for a block of
-                    self.unread += 1                                         # its own, from its first character
-                    self.buf = self.buf[cut:]
-                    continue
-                self.raw += self.buf[:cut]           # its header joins the block's opener: all of it is text if
-                self.buf = self.buf[cut:]            # one of its parameters turns out not to be one
-                self.cname, self.cargs, self.cfirst = name, {}, True
-                if self.stream_tools:
-                    self.scall = ToolCall(name=name, arguments={})
-                    out.append(Event("tool_start", call=self.scall))
-                    self._args(out, "{")
-                    self.state = "params"
-                    continue                           # into "params" above: falling through would read this
-                                                       # invoke's own parameters as junk and hand them back
-            elif self.state == "params":              # inside one invoke: its parameters or its end
-                s = self.buf.lstrip(" \t\r\n")        # as in "block": a partial tag is looked for in self.buf
-                if not s:
-                    return out
-                at = len(self.buf) - len(s)
-                if s.startswith(D_INVOKE_END):
-                    self.buf = self.buf[at + len(D_INVOKE_END):]
-                    self._close_invoke(out)
-                    self.state = "block"               # the block stays open: another invoke may follow it
-                    continue
-                if not s.startswith(D_PARAM):
-                    if D_PARAM.startswith(s) or D_INVOKE_END.startswith(s):
-                        return out                     # may still become one: held like a partial tag
-                    self._not_call(out, self.raw + self.buf)           # junk between the parameters: the markup it
-                    self.buf = ""                                      # held and what came since is text, all of it
-                    continue                                           # read by now
+            else:                                  # a block that made no call: all of it is text
+                self.unread += bool(self.raw)      # (an invoke it held was counted where it went back)
+                self._emit(out, self.back, self.raw + text)
+                self.raw, self.state = "", self.back
+            return True
+        if D_INVOKE.startswith(s) or D_CALLS_END.startswith(s):
+            return False                           # a tag on its way
+        return self._abandon(out)                  # junk: the block is over (its end left out, if it made calls)
 
-                head = self._param_head(s[len(D_PARAM):])
-                if head is None:
-                    return out
-                if head is False:                      # a parameter header that never closes: text, as above
-                    self._not_call(out, self.raw + self.buf)
-                    self.buf = ""
-                    continue
+    def _params(self, out: list[Event]) -> bool:
+        """Inside an invoke: a parameter, the invoke's end (or the block's, the invoke's left out), or junk."""
+        buf = self.buf
+        s = buf.lstrip(_D_SPACE)
+        if not s:
+            return False
+        ws = len(buf) - len(s)
+        if s.startswith(D_PARAM):
+            head = self._head(s[len(D_PARAM):], _D_PARAM_HEAD)
+            if head is None:
+                return False
+            if head is False:
+                return self._abandon(out)
+            m, used = head
+            n = ws + len(D_PARAM) + used
+            self._keep(buf[:n])
+            self.buf = buf[n:]
+            self.pname, self.pstr = m.group(1), None if m.group(2) is None else m.group(2) == "true"
+            raw_string = self.pstr or (self.pstr is None and self._declared(self.pname) == "string")
+            self.pstream, self.pval, self.state = self.scall is not None and bool(raw_string), [], "value"
+            if self.pstream:
+                self._args(out, ("" if self.cfirst else ",") + '"' + json_body(self.pname) + '":"')
+                self.cfirst = False
+            return True
+        for tag in (D_INVOKE_END, D_CALLS_END):
+            if s.startswith(tag):
+                self.buf = buf[ws + len(tag):]
+                self._close_invoke(out)
+                self.state = "calls" if tag == D_INVOKE_END else "content"
+                self.lead = tag == D_CALLS_END
+                return True
+        if any(t.startswith(s) for t in (D_PARAM, D_INVOKE_END, D_CALLS_END)):
+            return False
+        return self._abandon(out)
 
-                pname, is_string, used = head
-                cut = at + len(D_PARAM) + used
-                # the parameter's header joins what waits: its value only becomes an argument when its tag closes
-                self.raw += self.buf[:cut]
-                self.buf, self.pname, self.pstr = self.buf[cut:], pname, is_string
-                self.state = "value"
-                continue                               # into "value" above (as above: never fall through a state)
-            else:                                      # "value": one parameter's text, up to its closing tag
-                # what `raw` holds ends with this parameter's header: the value itself is read from here on, so a bail
-                # from here emits the value's text separately and `raw` goes back to the block's opener alone
-                end = self.buf.find(D_PARAM_END)
-                if end < 0:                            # the value is still arriving
-                    if not (self.stream_tools and self.scall is not None and self.pstr is True):
-                        return out                     # anything else goes out whole, once its tag closes
-                    keep = self._hold(self.buf, (D_PARAM_END,))
-                    piece, self.buf = self.buf[:len(self.buf) - keep], self.buf[len(self.buf) - keep:]
-                    if piece:
-                        if self.cstream is None:
-                            self._args(out, ("" if self.cfirst else ",") + '"' + json_body(self.pname) + '":"')
-                            self.cfirst, self.cstream = False, self.pname
-                        self._args(out, json_body(piece))
-                        self.cval += piece
-                    return out
-                text, self.buf = self.buf[:end], self.buf[end + len(D_PARAM_END):]
-                pname, is_string, self.state = self.pname, self.pstr, "params"
-                props = ((self.schemas.get(self.cname) or {}).get("parameters") or {}).get("properties") or {}
-                declared = (props.get(pname) or {}).get("type")
-                if self.cstream is not None:           # its pieces went out already: close the string, keep the text
-                    self._args(out, '"')
-                    self.cargs[pname] = self.cval + text
-                    self.cstream, self.cval = None, ""
-                else:
-                    self.cargs[pname] = dsml_value(text, is_string, declared)
-                    if is_string is True or (is_string is None and declared == "string"):
-                        self._member(out, pname, '"' + json_body(text) + '"')
-                    else:
-                        self._member(out, pname, json.dumps(self.cargs[pname], ensure_ascii=False))
-        return out
+    def _value(self, out: list[Event]) -> bool:
+        """A parameter's value, up to the `</｜DSML｜ parameter>` that a tag follows."""
+        buf = self.buf
+        at = buf.find(D_PARAM_END)
+        if at < 0:
+            keep = self._hold(buf, (D_PARAM_END,))
+            self._take(out, buf[:len(buf) - keep])
+            self.buf = buf[len(buf) - keep:]
+            return False
+        self._take(out, buf[:at])
+        after = buf[at + len(D_PARAM_END):]
+        follow = after.lstrip(_D_SPACE)
+        if follow.startswith(D_FOLLOW):
+            self._keep(D_PARAM_END)
+            self.buf = after
+            self._end_param(out)
+            self.state = "params"
+            return True
+        if not follow or any(t.startswith(follow) for t in D_FOLLOW):
+            self.buf = buf[at:]                    # the tag waits for what follows it
+            return False
+        self._take(out, D_PARAM_END)               # the tag inside the value (#210): part of it
+        self.buf = after
+        return True
 
-    def _param_head(self, rest: str):
-        """`rest` (after `<｜DSML｜ parameter `) -> (name, string?, characters used through the `>`); None while the
-        header is still arriving; False when it is not a parameter."""
-        m = _D_PARAM_HEAD.match(rest)
-        if m:
-            return m.group(1), (None if m.group(2) is None else m.group(2) == "true"), m.end()
-        return None if len(rest) < _D_HEAD_MAX and ">" not in rest else False
+    def _skip(self, out: list[Event]) -> bool:
+        """An invoke that is not a call: text up to its end, then the block goes on."""
+        buf = self.buf
+        at = buf.find(D_INVOKE_END)
+        if at < 0:
+            keep = self._hold(buf, (D_INVOKE_END,))
+            self._emit(out, self.back, buf[:len(buf) - keep])
+            self.buf = buf[len(buf) - keep:]
+            return False
+        n = at + len(D_INVOKE_END)
+        self._emit(out, self.back, buf[:n])
+        self.buf, self.state = buf[n:], "calls"
+        return True
+
+    # ------------------------------------------------------------------ one call
+    def _take(self, out: list[Event], s: str) -> None:
+        if s:
+            self.pval.append(s)
+            self._keep(s)
+            if self.pstream:
+                self._args(out, json_body(s))
+
+    def _end_param(self, out: list[Event]) -> None:
+        text = "".join(self.pval)
+        if self.pstream:                           # its pieces went out already: close the string
+            self._args(out, '"')
+            self.cargs[self.pname] = text
+        else:
+            value = self.cargs[self.pname] = dsml_value(text, self.pstr, self._declared(self.pname))
+            if self.scall is not None:             # announced: the whole member, once its tag closed
+                self._args(out, ("" if self.cfirst else ",") + '"' + json_body(self.pname) + '":'
+                           + json.dumps(value, ensure_ascii=False))
+                self.cfirst = False
+        self.pname = self.pstr = None
+        self.pstream, self.pval = False, []
+
+    def _close_invoke(self, out: list[Event]) -> None:
+        self._args(out, "}")
+        call = ToolCall(name=self.cname, arguments=dict(self.cargs))
+        if self.scall is not None:
+            call.id = self.scall.id
+        out.append(Event("tool_call", call=call))
+        self.made += 1
+        self.raw, self.back = "", "content"        # a call was made: the thinking that opened the block is over
+        self._clear_call()
+
+    def _abandon(self, out: list[Event]) -> bool:
+        """The block, or the invoke being read, is no markup: what it held goes back as text - or, announced, stays
+        unfinished with its markup hidden (#211) - and what follows is read where the text went."""
+        shown = self.scall is None and bool(self.raw)
+        self.unread += self.scall is not None or shown
+        if shown:
+            self._emit(out, self.back, self.raw)
+        # text after markup that went back is kept as written; after hidden markup (an announced call, or a block
+        # whose calls were made) the answer starts as after a block, its leading newlines dropped
+        self.lead = not shown
+        self.raw, self.state = "", self.back
+        self._clear_call()
+        return True
 
     def finish(self, reason: str | None = None) -> list[Event]:
-        """End of generation: what is held goes out as text; a call the output ended inside stays unfinished when it
-        was announced (no "tool_call" follows it, #211), else its markup is text."""
-        out = []
-        if self.state in ("block", "params", "value"):
-            # An announced call keeps its markup hidden and only closes its JSON, as the other formats do at the end
-            # of a stream (#211) - except inside a `string="true"` parameter, whose pieces went out as tool_args
-            # already: there the markup is shown, so none of what the model wrote is lost either way.
-            # An announced call hides what it held back, as the other formats do at the end of a stream (#211): its
-            # arguments are already out as tool_args, member by member.  The exception is a `string="true"` parameter
-            # cut in half - its raw text went out as tool_args and lands in no closed JSON, so showing the markup is
-            # the only way none of what the model wrote is lost.
-            hide = self.scall is not None and not (self.cstream is not None and self.state == "value")
-            raw = "" if hide else self.raw + self.buf
-            self.buf = ""
-            self._not_call(out, raw)
-            return out
-        if self.buf:
-            out.append(Event("reasoning" if self.state == "reasoning" else "content", self.buf))
-            self.buf = ""
+        """End of generation: what is held goes out as text.  A call the output ended inside stays unfinished when it
+        was announced (no tool_call follows it, #211), else its markup is text; a block whose calls were made and only
+        its end is missing loses nothing."""
+        out: list[Event] = []
+        st = self.state
+        if st in ("reasoning", "content"):
+            self._emit(out, st, self.buf)
+        elif st == "skip":
+            self._emit(out, self.back, self.buf)
+        elif self.scall is None and not (st == "calls" and self.made):
+            self.unread += bool(self.raw)
+            self._emit(out, self.back, self.raw + self.buf)
+        self.buf, self.raw, self.state = "", "", "content"
+        self._clear_call()
         return out
