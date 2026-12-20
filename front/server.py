@@ -1867,6 +1867,138 @@ class StrataEngine:
                 self.progress_ms, self.reused = 0, 0
 
 
+class StagedEngine(StrataEngine):
+    """One supervised pair. An unexpected exit ends the pair; systemd restarts the front."""
+
+    def __init__(self, exe, args, cwd=None, log=None, env=None, lazy=False, stage=None, port=None, lib_dirs=None):
+        self.stage_cfg, self.stage_port = stage, port
+        self.stage_proc = self.stage_log = self.stage_pump = None
+        self.proc = self.pump = self.log = None
+        self.pair_failed = None
+        self.pair_stop = threading.Event()
+        self.pair_watch = None
+        self.pipe_path = Path(f"/dev/shm/sfnx-pipe-{port}")
+        spawn = (exe, list(args), cwd, log, env, False, stage, port, lib_dirs)
+        if lazy:
+            super().__init__(exe, args, cwd, log, env, True)
+            self.spawn = spawn
+            return
+        try:
+            # A stage may still be waiting on the previous header after a crash. Remove it before either child
+            # starts, and require a fresh uint64 id too (PipeChan::attach checks it before mapping).
+            self.pipe_path.unlink(missing_ok=True)
+            pair_env = {"FNX_PIPE_SHM": str(self.pipe_path), "FNX_PIPE_ID": str(uuid.uuid4().int & ((1 << 64) - 1) or 1)}
+            last_env = child_env({**stage, "lib_dirs": lib_dirs})
+            # The stage loads its weights before PK_ENGINE supplies these settings. Its auto FF planner needs
+            # the same page/state budget as sfnx's Args (262144 positions, one lane when flags are absent).
+            budget = {name: str(args[args.index(flag) + 1]) if flag in args else default
+                      for name, flag, default in (("FNX_MAX_CTX", "--max-context", "262144"),
+                                                  ("FNX_LANES", "--batch", "1"))}
+            last_env.update(pair_env, **budget, FNX_LAYERS=f"{stage['split']},48")
+            last_env.update(CUDA_DEVICE_ORDER="PCI_BUS_ID",
+                            CUDA_VISIBLE_DEVICES=",".join(map(str, gpu_list(stage))))
+            first_env = dict(env or os.environ)
+            first_env.update(pair_env, **budget, FNX_LAYERS=f"0,{stage['split']}")
+            # The stage has its own environment; the engine's FNX_* settings must never leak into it.
+            self.stage_log = open(log, "a", encoding="utf-8") if log else None
+            stage_exe = str(Path(cwd or ".") / stage["exe"])
+            cpus = stage_cpus(stage.get("cpus"))
+            affinity = None
+            if cpus and hasattr(os, "sched_getaffinity"):
+                allowed = cpus & os.sched_getaffinity(0)
+                if allowed:
+                    def affinity():
+                        try:
+                            os.sched_setaffinity(0, allowed)
+                        except PermissionError:
+                            os.write(2, b"requested cpus denied by container; using container cpus\n")
+                else:
+                    print("[sfnx stage] requested cpus outside container affinity; using container cpus", file=sys.stderr)
+            self.stage_proc = popen([stage_exe, *stage_args(stage)], cwd=cwd, env=last_env,
+                                    stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                    text=True, encoding="utf-8", bufsize=1, preexec_fn=affinity)
+            self.stage_pump = threading.Thread(target=self._stage_output, daemon=True)
+            self.stage_pump.start()
+            self.pair_watch = threading.Thread(target=self._watch_pair, daemon=True)
+            self.pair_watch.start()
+            super().__init__(exe, args, cwd, log, first_env)
+            self.spawn = spawn
+            if self.pair_failed:
+                raise EngineDied(self.pair_failed)
+        except BaseException:
+            self.close()
+            raise
+
+    def _stage_output(self):
+        for line in self.stage_proc.stdout:
+            target = self.stage_log or sys.stderr
+            target.write("[stage] " + line)
+            target.flush()
+
+    def _watch_pair(self):
+        while not self.pair_stop.wait(0.05):
+            for name, proc in (("stage", self.stage_proc), ("engine", self.proc)):
+                if proc is not None and proc.poll() is not None:
+                    if not self.pair_failed:
+                        self.pair_failed = f"{name} exited (code {proc.returncode}); stopping the staged pair"
+                        print(f"[sfnx] {self.pair_failed}", file=sys.stderr, flush=True)
+                    for other in (self.proc, self.stage_proc):
+                        if other is not None and other.poll() is None:
+                            try:
+                                other.terminate()
+                            except ProcessLookupError:
+                                pass
+                    break
+
+    def alive(self):
+        return (not self.pair_failed and self.stage_proc is not None and self.stage_proc.poll() is None
+                and super().alive())
+
+    def restart(self, tries=3):
+        if self.pair_failed:
+            raise EngineDied(self.pair_failed)
+        info, spawn = dict(self.info), self.spawn
+        self.starting = True
+        try:
+            # A failed load may have already lost one child. Only the unit supervisor retries a failed pair.
+            self.close()
+            self.__init__(*spawn)
+        except Exception as e:
+            self.pair_failed = f"staged pair restart failed: {e}"
+            raise
+        finally:
+            self.starting = False
+            if "slot_cv" in self.__dict__:
+                with self.slot_cv:
+                    self.slot_cv.notify_all()
+        self.info = {**info, **self.info}
+
+    def close(self):
+        self.pair_stop.set()
+        if self.pair_watch is not None:
+            self.pair_watch.join(timeout=2)
+        try:
+            super().close()
+        finally:
+            proc = self.stage_proc
+            if proc is not None:
+                if proc.poll() is None:
+                    proc.terminate()
+                try:
+                    proc.wait(timeout=ENGINE_TERM_WAIT_S)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait(timeout=ENGINE_KILL_WAIT_S)
+                if self.stage_pump is not None:
+                    self.stage_pump.join(timeout=2)
+                proc.stdout.close()
+                self.stage_proc = None
+            if self.stage_log is not None:
+                self.stage_log.close()
+                self.stage_log = None
+            self.pipe_path.unlink(missing_ok=True)
+
+
 IMAGE_URL_MAX = 32 << 20        # an image URL is read up to this (the web app attaches pictures of up to 20 MB)
 
 
@@ -4877,7 +5009,7 @@ def checkout_paths(cfg: dict) -> None:
 # or a key of Strata's that sFNX does not have, would otherwise be ignored without a word.
 CONFIG_KEYS = frozenset((
     # the engine: its program, arguments, environment, cards and log
-    "exe", "args", "cwd", "env", "lib_dirs", "log", "gpu", "parallel", "engine_silence_s", "vision",
+    "exe", "args", "cwd", "env", "lib_dirs", "log", "gpu", "parallel", "engine_silence_s", "vision", "stage",
     # the server
     "tokenizer", "model_name", "host", "port", "api_key", "allowed_hosts", "api_monitor",
     # requests
@@ -4892,6 +5024,75 @@ VISION_KEYS = frozenset(("exe", "cpu_exe", "mmproj", "model", "gpu", "threads", 
                          "cuda_device"))
 
 
+STAGE_KEYS = frozenset(("exe", "gpu", "split", "args", "env", "cpus"))
+
+
+def stage_cpus(value):
+    if value is None:
+        return set()
+    try:
+        if not isinstance(value, str) or not value:
+            raise ValueError
+        cpus = set()
+        for part in value.split(","):
+            ends = part.split("-")
+            if len(ends) > 2 or any(not x.isdigit() for x in ends):
+                raise ValueError
+            lo, hi = int(ends[0]), int(ends[-1])
+            if hi < lo or hi > 1048575:
+                raise ValueError
+            cpus.update(range(lo, hi + 1))
+        return cpus
+    except ValueError:
+        raise SystemExit('[sfnx] stage.cpus: expected a CPU list such as "18-26,54-62"') from None
+
+
+def stage_args(stage):
+    # sfnx_stage takes positional MODEL [DRAFT_DIR [DRAFT_VOCAB]], unlike sfnx --serve.
+    args = stage.get("args")
+    if not isinstance(args, list) or any(not isinstance(x, str) for x in args):
+        raise SystemExit("[sfnx] stage.args must be a list of strings")
+    opts = {}
+    for i in range(0, len(args), 2):
+        if args[i] not in ("--native", "--mtp", "--draft-vocab") or i + 1 == len(args) or args[i] in opts:
+            raise SystemExit("[sfnx] stage.args: expected --native MODEL [--mtp DIR [--draft-vocab FILE]]")
+        opts[args[i]] = args[i + 1]
+    if not opts.get("--native"):
+        raise SystemExit("[sfnx] stage.args needs --native (the same model as the engine)")
+    out = [opts["--native"]]
+    if "--mtp" in opts or "--draft-vocab" in opts:
+        out.append(opts.get("--mtp", "data/mtp-rt"))
+    if "--draft-vocab" in opts:
+        out.append(opts["--draft-vocab"])
+    return out
+
+
+def check_stage(cfg):
+    if "stage" not in cfg:
+        return
+    stage = cfg["stage"]
+    split = stage.get("split")
+    if isinstance(split, bool) or not isinstance(split, int) or not 1 <= split <= 47:
+        raise SystemExit("[sfnx] stage.split must be a whole number in 1..47")
+    cwd = Path(cfg.get("cwd") or ".")
+    if not isinstance(stage.get("exe"), str) or not (cwd / stage["exe"]).is_file():
+        raise SystemExit("[sfnx] missing stage.exe (the last stage's executable)")
+    try:
+        first, last = gpu_list(cfg), gpu_list(stage)
+    except (TypeError, ValueError):
+        raise SystemExit("[sfnx] stage.gpu and gpu must name GPU numbers") from None
+    if not first or not last or set(first) & set(last) or any(x < 0 for x in first + last):
+        raise SystemExit("[sfnx] stage.gpu must be present and disjoint from the engine's gpu")
+    model = stage_args(stage)[0]
+    args = cfg.get("args", [])
+    if "--native" not in args[:-1] or (cwd / model).resolve() != (cwd / args[args.index("--native") + 1]).resolve():
+        raise SystemExit("[sfnx] stage.args must use the same model as the engine (--native)")
+    env = stage.get("env", {})
+    if not isinstance(env, dict):
+        raise SystemExit("[sfnx] stage.env must be an object")
+    stage_cpus(stage.get("cpus"))
+
+
 def check_config_keys(cfg: dict, path) -> None:
     """SystemExit naming every key of the run config (and of its "vision" section) that sFNX does not read."""
     unknown = sorted(set(cfg) - CONFIG_KEYS)
@@ -4900,6 +5101,11 @@ def check_config_keys(cfg: dict, path) -> None:
         unknown += [f"vision.{k}" for k in sorted(set(vision) - VISION_KEYS)]
     elif vision is not None:
         raise SystemExit(f'[sfnx] {path}: "vision" must be an object (the picture encoder\'s settings)')
+    if "stage" in cfg:
+        stage = cfg["stage"]
+        if not isinstance(stage, dict):
+            raise SystemExit(f'[sfnx] {path}: "stage" must be an object')
+        unknown += [f"stage.{k}" for k in sorted(set(stage) - STAGE_KEYS)]
     if unknown:
         raise SystemExit(f"[sfnx] {path}: unknown config key(s) {', '.join(unknown)}; sFNX reads "
                          f"{', '.join(sorted(CONFIG_KEYS))} (docs/config.md)")
@@ -4931,6 +5137,7 @@ def check_config(path) -> None:
         if k not in cfg:
             raise SystemExit(f'[sfnx] {path}: no "{k}" (the engine to run and its arguments)')
     args = engine_args(cfg)
+    check_stage(cfg)
     try:
         sampling_defaults_from_config(cfg)
         engine_silence_s(cfg)
@@ -5293,7 +5500,13 @@ def main(argv=None) -> int:
             silence = engine_silence_s(cfg)             # #481: checked before the (minutes-long) start
         except ValueError as e:
             raise SystemExit(f"[sfnx] config {e}")
-        engine = StrataEngine(exe, engine_args(cfg), cwd=cfg.get("cwd"), log=cfg.get("log"), env=env)
+        if "stage" in cfg:
+            check_stage(cfg)
+            env.update(CUDA_DEVICE_ORDER="PCI_BUS_ID", CUDA_VISIBLE_DEVICES=",".join(map(str, gpu_list(cfg))))
+            engine = StagedEngine(exe, engine_args(cfg), cwd=cfg.get("cwd"), log=cfg.get("log"), env=env,
+                                  stage=cfg["stage"], port=a.port, lib_dirs=cfg.get("lib_dirs"))
+        else:
+            engine = StrataEngine(exe, engine_args(cfg), cwd=cfg.get("cwd"), log=cfg.get("log"), env=env)
         engine.eos, engine.TURN_ID = ENGINE_IDS[profile.output]
         if engine.info.get("turn") != engine.TURN_ID:   # an engine built for another model than the pack's template
             engine.close()
@@ -5417,6 +5630,8 @@ def main(argv=None) -> int:
     interrupted = False
     try:
         while True:
+            if getattr(engine, "pair_failed", None):
+                raise EngineDied(engine.pair_failed)
             time.sleep(1)
     except KeyboardInterrupt:
         interrupted = True
