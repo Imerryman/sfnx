@@ -83,13 +83,23 @@ __device__ unsigned code(float x, bool fp4) {
 __device__ float decode(unsigned c, bool fp4) {
     return fp4 ? e2(c) : ((c & 128) ? -e4(c & 127) : e4(c));
 }
-// ceil(log2 p), exact. log2f is specified to ~1 ulp rather than exact, and int() and
-// ceilf() then fall on the wrong side of an exact power of two -- which is where the
-// grids' amax lands (amax/448 or amax/6 at 2^k). One bit-exact ilogbf settles it:
-// floor(log2 p) is the answer only when p is that power of two.
+// ceil(log2 p), exact: kernel.py:22-33 (fast_log2_ceil) reads the exponent field, and ilogbf
+// reads the same one. log2f is specified to ~1 ulp rather than exact, and int()/ceilf() then
+// fall on the wrong side of a power of two -- twice over: at p == 2^k itself, and for the p up to
+// 33 floats above 2^k whose log2 rounds back to exactly k (measured; the band is empty for |k|<=4,
+// widest at |k|=126 where the index grid lives). One bit-exact ilogbf settles both: floor(log2 p)
+// is the answer only when p is that power of two. p is never subnormal here -- the floors in
+// scale() keep it >= 2^-126, the smallest normal -- so this matches the field rule outright.
 __device__ int log2_ceil(float p) {
     int e = ilogbf(p); // INT_MAX for inf and INT_MIN for 0/NaN: ldexpf(1,e) reproduces p
     return p == ldexpf(1.f, e) ? e : e + 1;
+}
+// The exponent goes to storage as an E8M0 byte (IndexKey, biased 127) or an int16 (Window), and
+// every finite grid lands inside [-127,128]. A non-finite amax is already outside the grid's
+// domain; saturating keeps the stored scale defined instead of wrapping into a plausible other one.
+__device__ int scale_exp(float s) {
+    int k = log2_ceil(s);
+    return k < -127 ? -127 : k > 128 ? 128 : k;
 }
 __device__ float scale(const float* x, int n, Grid g) {
     bool fp4 = g != Grid::WindowFP8, es = g == Grid::CompressedFP4;
@@ -119,7 +129,7 @@ __device__ void pack_c(const float* x, Compressed* y) {
 __device__ void pack_k(const float* x, IndexKey* y) {
     for (int b = threadIdx.x; b < 4; b += blockDim.x) {
         float s = scale(x + 32 * b, 32, Grid::IndexFP4);
-        y->scale[b] = log2_ceil(s) + 127; // s is exactly a power of two
+        y->scale[b] = unsigned(scale_exp(s) + 127); // s is exactly a power of two
         for (int i = 0; i < 32; i += 2)
             y->code[16 * b + i / 2] = code(x[32 * b + i] / s, true) | (code(x[32 * b + i + 1] / s, true) << 4);
     }
@@ -175,7 +185,7 @@ __global__ void k_window(float* x, const Row* rows, int slots, bool yarn) {
     Window* dst = rows[t].ring + rows[t].pos % slots;
     for (int b = threadIdx.x; b < 16; b += blockDim.x) {
         float s = scale(v + b * 32, 32, Grid::WindowFP8);
-        dst->scale[b] = log2_ceil(s); // s is exactly a power of two
+        dst->scale[b] = scale_exp(s); // s is exactly a power of two
         for (int i = 0; i < 32; ++i) {
             unsigned c = code(v[b * 32 + i] / s, false);
             dst->code[b * 32 + i] = c;
