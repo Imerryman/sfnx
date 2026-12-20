@@ -148,13 +148,21 @@ inline float round_grid(float x,bool fp4) {
         if(err<best || (err==best && !(c&1))){best=err;value=v;code=c;} }
     (void)code;return std::copysign(value,x);
 }
+// kernel.py:22-33 takes ceil(log2) from the exponent field, which is exact for normal p.
+// std::exp2(std::ceil(std::log2(p))) in F32 is not: log2 rounds back to exactly k while it stays
+// under half an ulp of k, so it keeps the scale 2^k for p up to 33 floats above 2^k at |k|=126
+// (where the index grid works; the band is empty for |k|<=4) and then clamps amax at 6*2^k.
+// frexp reads the same exponent field, agrees with the device's ilogbf everywhere, and leaves no
+// libm rounding to chase between hosts. The amax floors keep p >= 2^-126, so p is normal and
+// finite: the field's zero exponent (subnormal p, which kernel.py answers with 2^-126) cannot come.
+inline int log2_ceil(float p){int e;return std::frexp(p,&e)==0.5f?e-1:e;}
 enum class Round { WindowFP8, CompressedFP4, IndexFP4 };
 inline void round_activation(float* x,int n,Round kind) {
     bool fp4=kind!=Round::WindowFP8, e4scale=kind==Round::CompressedFP4; int block=e4scale?16:32;
     require(n%block==0,"activation block shape");
     for(int j=0;j<n;j+=block){float a=fp4?(e4scale?6*std::ldexp(1.f,-9):6*std::ldexp(1.f,-126)):1e-4f;
         for(int i=0;i<block;++i)a=std::max(a,std::abs(x[j+i]));
-        float s=e4scale?round_grid(a/6,false):std::exp2(std::ceil(std::log2(a/(fp4?6:448))));
+        float s=e4scale?round_grid(a/6,false):std::ldexp(1.f,log2_ceil(a/(fp4?6:448)));
         for(int i=0;i<block;++i)x[j+i]=round_grid(std::clamp(x[j+i]/s,fp4?-6.f:-448.f,fp4?6.f:448.f),fp4)*s;
     }
 }

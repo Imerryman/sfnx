@@ -83,12 +83,31 @@ __device__ unsigned code(float x, bool fp4) {
 __device__ float decode(unsigned c, bool fp4) {
     return fp4 ? e2(c) : ((c & 128) ? -e4(c & 127) : e4(c));
 }
+// ceil(log2 p), exact: kernel.py:22-33 (fast_log2_ceil) reads the exponent field, and ilogbf
+// reads the same one. log2f is specified to ~1 ulp rather than exact, and int()/ceilf() then
+// fall on the wrong side of a power of two -- twice over: at p == 2^k itself, and for the p up to
+// 33 floats above 2^k whose log2 rounds back to exactly k (measured; the band is empty for |k|<=4,
+// widest at |k|=126 where the index grid lives). One bit-exact ilogbf settles both: floor(log2 p)
+// is the answer only when p is that power of two. p is never subnormal here -- the floors in
+// scale() keep it >= 2^-126, the smallest normal -- so this matches the field rule outright.
+__device__ int log2_ceil(float p) {
+    int e = ilogbf(p); // INT_MAX for inf and INT_MIN for 0/NaN: ldexpf(1,e) reproduces p
+    return p == ldexpf(1.f, e) ? e : e + 1;
+}
+// The exponent goes to storage as an E8M0 byte (IndexKey, biased 127) or an int16 (Window), and
+// every finite grid lands inside [-127,128]. A non-finite amax is already outside the grid's
+// domain; saturating keeps the stored scale defined instead of wrapping into a plausible other one.
+__device__ int scale_exp(float s) {
+    int k = log2_ceil(s);
+    return k < -127 ? -127 : k > 128 ? 128 : k;
+}
 __device__ float scale(const float* x, int n, Grid g) {
     bool fp4 = g != Grid::WindowFP8, es = g == Grid::CompressedFP4;
     float a = es ? 6 * ldexpf(1.f, -9) : (fp4 ? 6 * ldexpf(1.f, -126) : 1e-4f);
     for (int i = 0; i < n; ++i)
         a = fmaxf(a, fabsf(x[i]));
-    return es ? decode(code(a / 6, false), false) : exp2f(ceilf(log2f(a / (fp4 ? 6 : 448))));
+    // A too-high scale halves the whole block against the value written back to x.
+    return es ? decode(code(a / 6, false), false) : ldexpf(1.f, log2_ceil(a / (fp4 ? 6 : 448)));
 }
 __device__ void rotate(float* x, int width, int pos, bool yarn, bool inv) {
     for (int i = threadIdx.x; i < 32; i += blockDim.x) {
@@ -110,7 +129,7 @@ __device__ void pack_c(const float* x, Compressed* y) {
 __device__ void pack_k(const float* x, IndexKey* y) {
     for (int b = threadIdx.x; b < 4; b += blockDim.x) {
         float s = scale(x + 32 * b, 32, Grid::IndexFP4);
-        y->scale[b] = int(log2f(s)) + 127;
+        y->scale[b] = unsigned(scale_exp(s) + 127); // s is exactly a power of two
         for (int i = 0; i < 32; i += 2)
             y->code[16 * b + i / 2] = code(x[32 * b + i] / s, true) | (code(x[32 * b + i + 1] / s, true) << 4);
     }
@@ -166,7 +185,7 @@ __global__ void k_window(float* x, const Row* rows, int slots, bool yarn) {
     Window* dst = rows[t].ring + rows[t].pos % slots;
     for (int b = threadIdx.x; b < 16; b += blockDim.x) {
         float s = scale(v + b * 32, 32, Grid::WindowFP8);
-        dst->scale[b] = int(log2f(s));
+        dst->scale[b] = scale_exp(s); // s is exactly a power of two
         for (int i = 0; i < 32; ++i) {
             unsigned c = code(v[b * 32 + i] / s, false);
             dst->code[b * 32 + i] = c;
@@ -341,13 +360,17 @@ __global__ void k_top(const float* scores, const int* ids, const int* n, int str
         out[size_t(t) * k + j] = chosen[j] == INT_MAX ? -1 : chosen[j];
 }
 __global__ void k_candidates(const float* scores, const Row* rows, float* bs, int* nb, int stride, int blocks) {
-    int t = blockIdx.y, b = blockIdx.x * blockDim.x + threadIdx.x, n = rows[t].pos + 1, N = (n + 7) / 8;
+    int t = blockIdx.y, b = blockIdx.x * blockDim.x + threadIdx.x, n = rows[t].pos + 1;
     if (b >= blocks)
         return;
+    // top() reads nb[t] <= stride elements per row of bs, and pos lives only on the
+    // device, so an under-sized blocks (below ceil(visible/8)) clamps the list to what
+    // fits: the newest blocks drop out instead of nb[t] running past every bs row.
+    int nblk = (n + 7) / 8, N = nblk < blocks ? nblk : blocks;
     float s = -INFINITY;
     for (int j = b * 8; j < min(n, (b + 1) * 8); ++j)
         s = fmaxf(s, scores[size_t(t) * stride + j]);
-    if (b == N - 1)
+    if (b == N - 1 && N == nblk) // the newest visible block, and only while it is in the list
         s = INFINITY;
     bs[size_t(t) * blocks + b] = s;
     if (!b)
@@ -372,9 +395,13 @@ __global__ void k_attn(const float* q, const float* sinks, const Row* rows, int 
         qv[k] = q[(size_t(t) * heads + h) * 512 + d + 128 * k];
     float m = -INFINITY, den = 0;
     int first = max(0, r.pos - 127), nw = r.pos - first + 1;
+    // Window-only layers pass ratio 0. Take the compressed visibility by hand: the
+    // division is loop-invariant, so nvcc hoists it above the short-circuit and hardware
+    // divides 0 without trapping (an unspecified bound then admits rows to attend).
+    int vis = ratio ? (r.pos + 1) / ratio : 0;
     for (int j = split; j < nw + (ratio ? 512 : 0); j += SPLIT) {
         int id = j < nw ? first + j : sel[size_t(t) * 512 + j - nw];
-        if (j >= nw && (id < 0 || id >= (r.pos + 1) / ratio))
+        if (j >= nw && (id < 0 || id >= vis))
             continue;
         float v[4], dot = 0;
         for (int k = 0; k < 4; ++k) {
