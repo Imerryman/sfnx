@@ -323,6 +323,7 @@ bin/fnx_run bin/sample_test bin/cache_test bin/lanes_test bin/batch_test bin/nan
 # model's code (gguf, model) to the library
 LAB_OBJ := $(KERN_OBJ) build/moe_mma.o build/engine.o build/engine_common.o build/peer_probe.o build/prefill.o build/session.o build/batch.o build/pic/tool_fnx_run.o
 LAB_OBJ += build/engine_stages.o   # ds41 (WP5)
+LAB_OBJ += build/seq_state.o       # shared host state accounting/destruction must resolve inside the lab too
 build/pic/tool_fnx_run.o: tools/fnx_run.cpp $(STAMPS)
 	@mkdir -p build/pic
 	$(NVCC) $(NVFLAGS) -Xcompiler -fPIC -DFNX_LAB_LIB -MD -MF build/pic/tool_fnx_run.d -c -o $@ $<
