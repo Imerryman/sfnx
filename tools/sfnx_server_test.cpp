@@ -42,8 +42,8 @@ int main() {
             Fixture f; f.launch(); if(quit) { std::istringstream commands("QUIT\n"); f.input.run(commands); } else f.input.eof=true;
             f.server->run(); f.idle(); check(f.engine.commits.size()==2,"QUIT/EOF did not commit both groups");
         }
-        { Fixture f; f.launch(); f.engine.histories[0].resize(190); f.engine.histories[1].resize(190);
-          f.engine.available=0; f.engine.queried_pending.clear(); f.server->decode_step(); f.idle();
+        { Fixture f; f.engine.histories[0].resize(190); f.engine.histories[1].resize(190);
+          f.engine.available=0; f.launch(); f.engine.queried_pending.clear(); f.server->decode_step(); f.idle();
           check(std::find(f.engine.queried_pending.begin(),f.engine.queried_pending.end(),1)!=f.engine.queried_pending.end(),"shortage not tested with other group in flight");
           check(f.engine.commits==std::vector<int>({1,2}),"shortage relaunched or failed to drain other group"); }
         { Capture output; Fixture f; f.launch(); f.engine.eos=true; f.engine.after_settle=[&]{f.input.bstop_upto[0]=1;};

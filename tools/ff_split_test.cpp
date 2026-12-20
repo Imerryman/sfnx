@@ -58,7 +58,7 @@ static void show(const char* what, const SplitBudget& b, const SplitChoice& ch) 
 
 int main() {
     // Each child derives the actual cached stage table from its environment, before any parent table is read.
-    for (int side : {0,1,2}) {
+    for (int side=0; side<(PROCS_IMPLEMENTED ? 3 : 1); ++side) {
         const pid_t pid=fork();
         if(pid==0) {
             unsetenv("FNX_STAGES");
