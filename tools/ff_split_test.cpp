@@ -63,8 +63,11 @@ int main() {
         if(pid==0) {
             unsetenv("FNX_STAGES");
             unsetenv("FNX_LAYERS");
-            setenv("FNX_PIPE_SHM","/dev/shm/ff_split_config_test",1);
-            if(side) setenv("FNX_LAYERS",(side==1 ? "0,34" : "34,"+std::to_string(NL)).c_str(),1);
+            unsetenv("FNX_PIPE_SHM");
+            if(side) {
+                setenv("FNX_PIPE_SHM","/dev/shm/ff_split_config_test",1);
+                setenv("FNX_LAYERS",(side==1 ? "0,34" : "34,"+std::to_string(NL)).c_str(),1);
+            }
             const auto e=split_env(8192,6,true);
             const bool ok=e.max_ctx==8192 && e.lanes==6 && e.layer_lo==(side==2 ? 34 : 0) &&
                 e.layer_hi==(side==1 ? 34 : NL) && e.head==(side!=1);
