@@ -692,6 +692,10 @@ Calib calibrate(CpuPool& pool, int layer, float lim, const CalibOpts& o) {
 }
 
 // ---------------------------------------------------------------- the mailbox service
+namespace {
+constexpr int STOP_QUIET_US = 20000;   // stop()'s last sweeps end after this long with nothing found
+}
+
 MbService::MbService(CpuPool& pool, const std::vector<Box>& boxes, const SvcOpts& o) : pool_(pool), box_(boxes), o_(o) {
     const NumaArena& A = pool.arena();
     const ExpertShape& s = A.shape();
@@ -756,7 +760,8 @@ void MbService::answer_abort(int bi, int s, uint32_t seq, uint32_t err) {
     ++st_.aborted;
 }
 
-void MbService::abort_all(uint32_t err) {
+int MbService::abort_all(uint32_t err) {
+    int n = 0;
     for (size_t bi = 0; bi < box_.size(); ++bi) {
         const MbLayout& L = box_[bi].layout;
         for (int s = 0; s < L.slots; ++s) {
@@ -764,8 +769,10 @@ void MbService::abort_all(uint32_t err) {
             if (seq == seen_[bi][(size_t) s]) continue;
             seen_[bi][(size_t) s] = seq;
             answer_abort((int) bi, s, seq, err);
+            ++n;
         }
     }
+    return n;
 }
 
 bool MbService::serve(int bi, int s, uint32_t seq) {
@@ -887,7 +894,15 @@ void MbService::loop() {
             _mm_pause();
         }
     }
-    abort_all(MB_ERR_STOP);
+    // the last sweeps, until STOP_QUIET_US pass with nothing found: a card answered aborted runs on to its window's
+    // end and publishes its next block's call a fraction of a millisecond later, and that one is answered too, so the
+    // window ends at once rather than waiting out its limit at every block
+    auto quiet_from = std::chrono::steady_clock::now();
+    for (;;) {
+        if (abort_all(MB_ERR_STOP) > 0) quiet_from = std::chrono::steady_clock::now();
+        else if (std::chrono::steady_clock::now() - quiet_from > std::chrono::microseconds(STOP_QUIET_US)) break;
+        std::this_thread::sleep_for(std::chrono::microseconds(50));
+    }
 }
 
 // ---------------------------------------------------------------- the kernels alone

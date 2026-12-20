@@ -140,13 +140,16 @@ public:
         MbLayout layout;
     };
     // one thread polling every box (a stage each) and computing their requests on the pool, one at a time. Start it
-    // before the cards publish: a request already in a slot when it starts is taken as answered
+    // before the cards publish: a request already in a slot when it starts is taken as answered and is never answered
+    // (its card waits out its limit). One service a pool: a second one would find run() busy (MB_ERR_POOL)
     MbService(CpuPool& pool, const std::vector<Box>& boxes, const SvcOpts& o);
     ~MbService();   // stop()
     MbService(const MbService&) = delete;
     MbService& operator=(const MbService&) = delete;
-    // ends the thread; every request published and not answered gets seq ^ MB_ABORT (MB_ERR_STOP), so no card is
-    // left waiting out its limit
+    // ends the thread: before it exits it sweeps every slot until 20 ms pass with nothing found, each request
+    // published and not answered getting seq ^ MB_ABORT (MB_ERR_STOP), so a card stopped mid-window gets its later
+    // blocks' calls answered too. Stop it when no card publishes (the engine's cards idle) all the same: a request
+    // published after the last sweep is never answered, and its card waits out its limit
     void stop();
     // answers every published, unanswered request with seq ^ MB_ABORT and `err` (the engine's own failure path); the
     // thread keeps serving new ones
@@ -183,7 +186,7 @@ private:
     void loop();
     bool serve(int bi, int s, uint32_t seq);
     void answer_abort(int bi, int s, uint32_t seq, uint32_t err);
-    void abort_all(uint32_t err);
+    int abort_all(uint32_t err);   // the requests it answered
 };
 
 // ---------------------------------------------------------------- the kernels alone, for tools/cpu_pool_test.cpp
