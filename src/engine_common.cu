@@ -101,7 +101,7 @@ size_t graph_pick(std::vector<CardBuf::GraphSlot>& v, int T, const std::vector<i
     static const int n = [] {
         const long long k = env_int("FNX_GRAPH_SLOTS", 1);
         if (k < 1 || k > CardBuf::GSLOTS) throw std::runtime_error("FNX_GRAPH_SLOTS: 1.." + std::to_string(CardBuf::GSLOTS) + ", got " + std::to_string(k));
-        if (!FNX_NANO && k != 1) throw std::runtime_error("FNX_GRAPH_SLOTS: more than one slot a size is Nano's on this branch (its layers read a slot's lane tables)");
+        if (!FNX_NANO && !FNX_DS41 && k != 1) throw std::runtime_error("FNX_GRAPH_SLOTS: more than one slot a size is Nano's on this branch (its layers read a slot's lane tables)");
         return (int) k;
     }();
     static unsigned long long clock = 0;
@@ -356,7 +356,7 @@ void Engine::warm_graphs() {
     const int was = cur_;
     std::vector<int> lanes;
     for (int i = 0; i < (int) lanes_.size(); ++i) lanes.push_back(i);
-    const int tok = 248045;   // any token: every lane is reset after
+    const int tok = FNX_DS41 ? 0 : 248045;   // any token: every lane is reset after
     use_lane(0);
     reset();
     // the prompt path's buffers (and cuBLAS's) with a read of two chunks, every lane's rotary table
@@ -1113,17 +1113,26 @@ double rope_scale() {
 }
 
 bool ring_f32() {
+#if FNX_DS41
+    if (env_int("FNX_RING_F32", 1) != 1) throw std::runtime_error("ds41: FNX_RING_F32 must be 1 (stage sums are F32)");
+    return true;
+#else
     // fp16 pairs by default on every count: fp32 costs ~30% of one request's decode on two cards. fp32's KL is lower
     // (two cards' code prompt 5.73e-4 against fp16's 7.48e-4, a bar of 6.06e-4, so fp16 is over it there; three cards
     // 4.38e-4 against 5.75e-4, both within)
     const long long v = env_int("FNX_RING_F32", 0);
     if (v != 0 && v != 1) throw std::runtime_error("FNX_RING_F32: 0 or 1, got " + std::to_string(v));
     return v == 1;
+#endif
 }
 
 BatchDrafts batch_drafts() {
     static const BatchDrafts mode = [] {
         const char* e = std::getenv("FNX_BATCH_DRAFTS");
+#if FNX_DS41
+        if (!e) return BatchDrafts::lookup;
+        if (!std::strcmp(e, "1")) throw std::runtime_error("ds41: no MTP head; FNX_BATCH_DRAFTS=lookup or 0 (DSpark is WP11)");
+#endif
         if (!e || !std::strcmp(e, "1")) return BatchDrafts::mtp;
         if (!std::strcmp(e, "0")) return BatchDrafts::off;
         if (!std::strcmp(e, "lookup")) return BatchDrafts::lookup;

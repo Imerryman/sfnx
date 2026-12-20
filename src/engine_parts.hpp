@@ -19,6 +19,8 @@
 #include "s27_impl.hpp"
 #elif FNX_NANO
 #include "nano_impl.hpp"
+#elif FNX_DS41
+#include "ds41_impl.hpp"
 #else
 #include "engine_impl.hpp"
 #endif

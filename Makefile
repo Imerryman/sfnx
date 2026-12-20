@@ -141,8 +141,7 @@ ifeq ($(FNX_NANO),1)
 endif
 .PHONY: nano
 nano: $(NANO_BIN) bin/sfnx bin/sfnx-vision bin/fnx_run
-# what a ds41 build makes: its loader contract's programs and the model-free CPU tests. The engine (bin/sfnx, fnx_run,
-# the lab) does not exist yet: every other goal is refused by name, and the bare make makes the contract's programs
+# ds41's contract, Engine and model-free checks; the Qwen lab is refused.
 DS41_BIN := bin/ds41_probe bin/ds41_contract_test bin/ds41_load_test
 DS41_GOALS := ds41 $(DS41_BIN) bin/gguf_test bin/sfnx_input_test bin/rope_test
 # ds41 WP8 attention goals begin
@@ -157,13 +156,21 @@ bin/ds41_kern_test: build/tool_ds41_kern_test.o build/ds41_kernels.o build/ds41_
 	@mkdir -p bin
 	$(NVCC) $(NVFLAGS) -o $@ $^
 # ---- ds41 WP7 end
+# ds41 WP9: shared dense projections and sampler, independent of the model load.
+DS41_GOALS += bin/ds41_dense_test bin/ds41_ring_test bin/topk_test
+DS41_GOALS += bin/ds41_ref bin/ds41_ref_test bin/cpu_pool_test bin/cpu_pool_bench
+DS41_GOALS += bin/fnx_run bin/sfnx
+$(if $(and $(filter 0,$(FNX_DS41)),$(filter bin/ds41_dense_test bin/ds41_ring_test,$(MAKECMDGOALS))),$(error ds41 engine checks: make FNX_MODEL=ds41))
+bin/ds41_ring_test: build/tool_ds41_ring_test.o build/peer_probe.o
+	@mkdir -p bin
+	$(NVCC) $(NVFLAGS) -o $@ $^
 $(if $(and $(filter 0,$(FNX_DS41)),$(filter $(DS41_BIN),$(MAKECMDGOALS))),$(error $(filter $(DS41_BIN),$(MAKECMDGOALS)): make FNX_MODEL=ds41))
-$(if $(and $(filter 1,$(FNX_DS41)),$(filter-out $(DS41_GOALS) build/%,$(MAKECMDGOALS))),$(error FNX_MODEL=ds41 builds $(DS41_GOALS) (its loader contract: the engine is not written yet), not $(filter-out $(DS41_GOALS) build/%,$(MAKECMDGOALS))))
+$(if $(and $(filter 1,$(FNX_DS41)),$(filter-out $(DS41_GOALS) build/%,$(MAKECMDGOALS))),$(error FNX_MODEL=ds41 builds $(DS41_GOALS), not $(filter-out $(DS41_GOALS) build/%,$(MAKECMDGOALS))))
 ifeq ($(FNX_DS41),1)
 .DEFAULT_GOAL := ds41
 endif
 .PHONY: ds41
-ds41: $(DS41_BIN)
+ds41: $(DS41_BIN) bin/sfnx bin/fnx_run
 # the stamps, written with make's own $(file) (4.2 and later), not a shell, so no setting's text runs as one; and only
 # when their text changes, as a rewritten stamp rebuilds everything. stamp(file,text)
 stamp = $(if $(and $(findstring x$(2)x,x$(file <$(1))x),$(findstring x$(file <$(1))x,x$(2)x)),,$(file >$(1),$(2)))
@@ -244,12 +251,18 @@ bin/cpu_pool_bench: tools/cpu_pool_bench.cpp $(CPU_POOL_DEP)
 # kernels.cu compiles as KPARTS objects in parallel (make -j), each with its share of the launchers (FNX_KPART)
 KPARTS := 0 1 2 3 4 5 6 7 8
 KERN_OBJ := $(foreach p,$(KPARTS),build/kernels_p$(p).o)
+bin/ds41_dense_test: build/tool_ds41_dense_test.o $(KERN_OBJ)
+	@mkdir -p bin
+	$(NVCC) $(NVFLAGS) -o $@ $^
 # the 27B's Engine (engine.hpp's interface) is its own: s27_engine.cu and its prompt path, Nano's nano_engine.cu and
 # nano_prefill.cu with its kernels; everything else links shared
-ENG_MODEL := $(if $(filter 1,$(FNX_27B)),s27_,$(if $(filter 1,$(FNX_NANO)),nano_,))
-ENG_EXTRA := $(if $(filter 1,$(FNX_NANO)),build/nano_kernels.o build/nano_model.o,)
-ENG_OBJ := build/gguf.o build/model.o build/ple_io.o build/store.o $(KERN_OBJ) build/moe_mma.o build/$(ENG_MODEL)engine.o build/engine_common.o build/peer_probe.o build/$(ENG_MODEL)prefill.o build/session.o build/batch.o $(ENG_EXTRA)
+ENG_MODEL := $(if $(filter 1,$(FNX_27B)),s27_,$(if $(filter 1,$(FNX_NANO)),nano_,$(if $(filter 1,$(FNX_DS41)),ds41_,)))
+ENG_EXTRA := $(if $(filter 1,$(FNX_NANO)),build/nano_kernels.o build/nano_model.o,) $(if $(filter 1,$(FNX_DS41)),build/ds41_kernels.o build/ds41_attn.o build/ds41_model_loader.o build/numa_arena.o,)
+ENG_OBJ := build/gguf.o $(if $(filter 1,$(FNX_DS41)),build/ds41_engine_model.o,build/model.o) build/ple_io.o build/store.o $(KERN_OBJ) build/moe_mma.o build/$(ENG_MODEL)engine.o build/engine_common.o build/peer_probe.o build/$(ENG_MODEL)prefill.o build/session.o build/batch.o $(ENG_EXTRA)
 PIC := -Xcompiler -fPIC
+build/ds41_model_loader.o: src/ds41_model.cpp $(STAMPS)
+	@mkdir -p build
+	$(NVCC) $(NVFLAGS) $(PIC) -DFNX_DS41_LOADER -MD -MF build/ds41_model_loader.d -c -o $@ $<
 build/kernels_p%.o: src/kernels.cu $(STAMPS)
 	@mkdir -p build
 	$(NVCC) $(NVFLAGS) $(PIC) -DFNX_KPART=$* -MD -MF build/kernels_p$*.d -c -o $@ $<

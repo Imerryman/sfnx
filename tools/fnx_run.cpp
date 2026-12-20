@@ -41,6 +41,9 @@
 #include <stdexcept>
 
 #include "../src/engine.hpp"
+#if FNX_DS41
+#include "../src/ds41_runtime.hpp"
+#endif
 #include "batch_check.hpp"
 #include "ref_tokens.hpp"
 #include "../src/env.hpp"
@@ -1017,7 +1020,7 @@ static bool args_ok(int argc, char** argv) {
     const std::string mode = argc >= 3 ? argv[2] : "";
     const bool plain = mode == "check" || mode == "gen" || mode == "rows" || mode == "bench" || mode == "bench_step" || mode == "mtp" ||
                        mode == "spec" || mode == "logits" || mode == "lanes_greedy" || mode == "prompt" || mode == "lanes_decode";
-#if FNX_NANO
+#if FNX_NANO || FNX_DS41
     // the lab modes read Flash-Next's prompts, draft vocabulary, stop tokens and references
     if (lab_mode(mode) && mode != "compare") {
         std::fprintf(stderr, "fnx_run: %s is Flash-Next's (its prompts, draft vocabulary, stop tokens and references); a Nano build "
@@ -1418,7 +1421,11 @@ extern "C" int fnx_run_cmd(fnx::Model* model, int argc, char** argv) {
         };
         std::vector<int> alone_lanes{0}, together;
         while ((int) alone_lanes.size() < L) alone_lanes.push_back(e.add_lane());
+#if FNX_DS41
+        together=alone_lanes;
+#else
         while ((int) together.size() < L) together.push_back(e.add_lane());
+#endif
         std::vector<std::vector<int>> alone((size_t) L);
         for (int r = 0; r < L; ++r) {
             e.use_lane(alone_lanes[(size_t) r]);
@@ -1430,6 +1437,9 @@ extern "C" int fnx_run_cmd(fnx::Model* model, int argc, char** argv) {
         std::vector<int> x((size_t) L);
         for (int r = 0; r < L; ++r) {
             e.use_lane(together[(size_t) r]);
+#if FNX_DS41
+            e.reset();
+#endif
             const std::vector<int> p = rotated(r);
             e.prefill(std::vector<int>(p.begin(), p.end() - 1));
             x[(size_t) r] = p.back();
@@ -1602,8 +1612,22 @@ extern "C" int fnx_run_cmd(fnx::Model* model, int argc, char** argv) {
 #ifndef FNX_LAB_LIB
 int main(int argc, char** argv) {
     try {
+#if FNX_DS41
+        if(argc>=3 && std::string(argv[2])=="compare") {
+            if(argc!=5)throw std::runtime_error("ds41 compare: MODEL compare REF.lgr OTHER.lgr");
+            Lgr a,b;
+            if(!load_lgr(argv[3],a)||!load_lgr(argv[4],b))throw std::runtime_error("compare: cannot read both LGR files");
+            std::printf("%s vs %s: %s\n",argv[3],argv[4],lgr_compare(a,b).str().c_str());
+            return 0;
+        }
+        if(argc>=3 && std::string(argv[2])=="range") {
+            if(argc!=6)throw std::runtime_error("ds41 range: MODEL range PROMPT.bin DUMP_PREFIX HI");
+            size_t n=0;int hi=std::stoi(argv[5],&n);if(argv[5][n])throw std::runtime_error("ds41 range: invalid HI");
+            return fnx::ds41::prefix_run(argv[1],ref_tokens(argv[3]),argv[4],hi);
+        }
+#endif
         if (!args_ok(argc, argv)) return 2;   // before the model's minutes of loading
-        fnx::set_split_context((int) fnx::env_int("FNX_MAX_CTX", 4096), (int) fnx::env_int("FNX_LANES", 1), true);
+        fnx::set_split_context((int) fnx::env_int("FNX_MAX_CTX", 4096), (int) fnx::env_int("FNX_LANES", 1), !FNX_DS41);
         fnx::Model m(argv[1]);
         return fnx_run_cmd(&m, argc, argv);
     } catch (const std::exception& e) {

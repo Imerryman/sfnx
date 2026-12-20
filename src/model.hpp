@@ -71,8 +71,8 @@ constexpr int NQH = 16, NKVH = 2, HD = 256, NROT = 64; // attention
 }  // namespace fnx
 #include "ds41_model.hpp"
 namespace fnx {
-// DeepSeek-V4.1-Flash (src/ds41_model.hpp holds its shapes, its loader's contract and its stage plan; no engine yet, so
-// the build makes the contract's programs): the names the shared code reads, in ds41's terms. It has no recurrent
+// DeepSeek-V4.1-Flash (src/ds41_model.hpp holds its shapes, loader and stage plan): the names the shared code reads.
+// It has no recurrent
 // mixer: its 8 attention output groups stand in as NKH / NVH, so card_split.hpp's rule deals them as ds41 splits them.
 // HC, D and LR are the shared hyper-connection kernels' (four streams of N, as the 27B's; ds41's mixes are its own,
 // with Sinkhorn); NKVH, HD and NROT the shared attention kernels', never launched: ds41's one K=V row is 512 wide
@@ -391,6 +391,7 @@ struct Model {
 #if FNX_DS41
     // Common resident set within each stage; WP9a LoadPlan owns the loader copy.
     std::vector<std::vector<char>> resident;
+    std::shared_ptr<ds41::Runtime> ds41_rt;
 #elif FNX_NANO
     // [NL][NEXP]: the routed experts in VRAM at the start (empty: all, no ExpertCache), one set for every card (Nano's
     // loader, model.cpp). FNX_EXPERT_RAM_GIB=G leaves the coldest G GiB of them out, ranked by FNX_EXPERT_PROFILE

@@ -942,6 +942,37 @@ Slice slice_of(const Tensor& t, const Want& w, const CardPlan& c, int expert = -
     return s;
 }
 }  // namespace
+Plan prefix_plan(const Plan& base, const Gguf& g, int hi) {
+    if (hi < 1 || hi > NL) throw std::runtime_error("ds41 prefix: hi outside 1..40");
+    Plan p = base;
+    p.stages.resize(1);
+    auto& st = p.stages[0];
+    st = StagePlan{};
+    st.hi = hi; st.ncard = 2; st.head = hi == NL; st.experts = int64_t(hi) * NEXP;
+    p.cards.resize(2);
+    Contract ct;
+    ct.add("output.weight", Ty::DENSE, {N, VOCAB}, Share::VOCAB, -1);
+    ct.add("output_norm.weight", Ty::F32, {N}, Share::COPY, -1);
+    for (int l = 0; l < hi; ++l) block_tensors(ct, name_of(l, ""), p.blocks[l], l, false);
+    for (int k = 0; k < 2; ++k) {
+        auto& c = p.cards[k]; c = CardPlan{};
+        c.dev = k; c.node = 1; c.vram = size_t(16) << 30;
+        c.usable = usable_vram({k, 1, c.vram});
+        c.g0 = 4*k; c.g1 = 4*(k+1); c.fb0 = 36*k; c.fb1 = 36*(k+1);
+        if (st.head) { c.v0 = k*VOCAB/2; c.v1 = (k+1)*VOCAB/2; }
+        for (const auto& [name, w] : ct.w) {
+            if (w.layer < 0 && !st.head) continue;
+            const auto* t = g.find(name); if (!t) continue;
+            const auto s = slice_of(*t, w, c);
+            if (w.share == Share::EXPERT) continue;
+            if (w.layer < 0) c.head += s.bytes;
+            else if (w.share == Share::COPY) c.copied += s.bytes;
+            else c.sliced += s.bytes;
+        }
+        c.expert = size_t(EXPERT_BYTES)/2;
+    }
+    return p;
+}
 LoadPlan load_plan(const Plan& p, const Gguf& g, int context, int lanes, const std::vector<ExpertId>& ranked) {
     if (!context) context = ds41_context;
     if (!lanes) lanes = ds41_lanes;

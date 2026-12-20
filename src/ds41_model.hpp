@@ -30,6 +30,7 @@
 #include "gguf_layout.hpp"
 
 namespace fnx::ds41 {
+struct Runtime;
 
 constexpr int N = 5120, HC = 4, D = N * HC, VOCAB = 129280, NL = 40;
 constexpr int NQH = 64, HD = 512, NROPE = 64, QLR = 1280;     // query heads over one K=V row of 512 (its last 64 rotary); q LoRA rank
@@ -197,6 +198,9 @@ struct LoadPlan {
     std::vector<std::vector<char>> resident;  // [NL][NEXP], common to every card of a stage
 };
 LoadPlan load_plan(const Plan&, const Gguf&, int context = 0, int lanes = 0, const std::vector<ExpertId>& ranked = {});
+// Diagnostic prefix on two physical cards. It retains the checked model contract,
+// but recomputes every byte count for this split before the ordinary loader runs.
+Plan prefix_plan(const Plan&, const Gguf&, int hi);
 // Borrowed mappings: the Gguf objects must outlive this view. No table pages are faulted at construction.
 struct EngramView {
     explicit EngramView(const Plan&, const Gguf& main, const Gguf* donor);

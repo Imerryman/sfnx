@@ -1,0 +1,129 @@
+// The initial prompt path uses ordinary windows. WP10 can replace this without
+// changing lane state, packed pages, commits or the stage-local layer loop.
+#include "engine_parts.hpp"
+#include "env.hpp"
+#include "quant_host.hpp"
+#include <algorithm>
+#include <cstring>
+#include <fstream>
+#include <cstdio>
+
+namespace fnx {
+Engine::Engine(Model& m,int max_ctx,int lanes):m_(m),max_ctx_(max_ctx){
+    (void)ring_f32();
+    const auto& rt=*m.ds41_rt;
+    if(max_ctx<1||max_ctx>rt.plan.context||lanes<1||lanes>rt.plan.lanes)
+        throw std::runtime_error("ds41: Engine context/lanes exceed the loader plan");
+    for(const char* key:{"FNX_ARENA","FNX_KV8","FNX_ROPE_SCALE","FNX_ROUTE_COUNT","FNX_ROUTE_TRACE","FNX_PREFETCH_PROBE"})
+        if(std::getenv(key))throw std::runtime_error(std::string("ds41: unsupported setting ")+key);
+    if(int(m.cards.size())!=NCARD)throw std::runtime_error("ds41: stage card count differs from shared Engine build");
+    for(int c=0;c<NCARD;++c){auto* b=new CardBuf;cb_.push_back(b);ds41_buffers(*b,*m.ds41_rt,m.g,c);m.cards[c].ec=b->ec;}
+    ds41_connect(cb_);lanes_.emplace_back();
+    for(int i=cb_[0]->n_pages;i-->0;)free_pages_.push_back(i);
+    for(auto* b:cb_){ck(cudaSetDevice(b->dev),"ds41 device");ck(cudaDeviceSynchronize(),"ds41 init sync");}
+}
+void Engine::clear_rings(){
+    for(auto* b:cb_){ck(cudaSetDevice(b->dev),"ds41 device");ck(cudaDeviceSynchronize(),"ds41 clear sync");}
+    for(auto* b:cb_){ck(cudaSetDevice(b->dev),"ds41 device");ck(cudaMemset(b->ring.in,0,ds41::ring_in_words(b->ring.count)*8),"ds41 clear reduce");ck(cudaMemset(b->ring.ag,0,ds41::ring_ag_words()*8),"ds41 clear gather");}
+}
+void Engine::tags_room(unsigned n){if(tag_max_+n+1>=TAG_END){clear_rings();tag_max_=1;}}
+void Engine::pf_clear_ring(int){}
+void Engine::pf_seq_reset(unsigned){}
+void Engine::prefill_alloc(){}
+void Engine::arena_reclaim(double){}
+void Engine::arena_churn(){}
+std::vector<int> Engine::arena_lent()const{return {};}
+std::vector<unsigned long long> Engine::probe_counts()const{return {};}
+std::vector<unsigned> Engine::route_counts()const{return {};}
+std::vector<unsigned> Engine::route_trace(size_t)const{return {};}
+int Engine::lane_block_pages()const{return 0;}
+int Engine::add_lane(){
+    if(!pending_.empty()||!rows_pending_.lanes.empty())throw std::runtime_error("ds41 add_lane: uncommitted window");
+    int n=int(lanes_.size());if(n>=m_.ds41_rt->plan.lanes)throw Refused("ds41: all preallocated lanes are in use");
+    lanes_.emplace_back();return n;
+}
+void Engine::ensure_pages(int n){ensure_pages_of(cur_,n);}
+void Engine::ensure_pages_of(int lane,int n){
+    if(n<0||n>max_ctx_)throw Refused("ds41: context full");
+    auto& L=lanes_.at(lane);const int want=(n+255)/256;
+    if(want-int(L.pages.size())>int(free_pages_.size()))throw Refused("ds41: logical page pool full");
+    while(int(L.pages.size())<want){L.pages.push_back(free_pages_.back());free_pages_.pop_back();}
+}
+std::vector<int> Engine::graph_key(const std::vector<int>& lanes)const{return lanes;}
+void Engine::enqueue(int T,bool dumps){
+    ds41_layers(cb_,T,false,0,dumps?std::function<void(int,const float*,int)>([&](int l,const float* p,int n){dump_dev("residual",l,p,T,n);}):std::function<void(int,const float*,int)>{});
+}
+void Engine::enqueue_batch(const std::vector<int>& lanes){ds41_layers(cb_,int(lanes.size()),true,gtab_);}
+void Engine::enqueue_rows(const std::vector<int>&,const std::vector<int>& counts){int T=0;for(int n:counts)T+=n;ds41_layers(cb_,T,true,gtab_);}
+void Engine::mtp_attach(const Mtp&){throw std::runtime_error("ds41: DSpark attachment is WP11");}
+void Engine::mtp_enqueue(int){throw std::runtime_error("ds41: no MTP head");}
+bool Engine::ngram_late()const{return false;}
+bool Engine::ngram_reads_ahead()const{return false;}
+void Engine::ngram_prefetch(const std::vector<int>&)const{}
+void Engine::embed_tokens_into(int,int,int,const std::function<int(int)>&){throw std::runtime_error("ds41: no late Engram path");}
+void Engine::rows_upload_tokens(CardBuf&,int){throw std::runtime_error("ds41: no late Engram path");}
+void Engine::ngram_rows_late(int,int,const std::function<int(int)>&,unsigned){throw std::runtime_error("ds41: no late Engram path");}
+void Engine::embed_rows(int p0,int T,const std::function<int(int)>& tok,float* emb,float* ple)const{
+    for(int t=0;t<T;++t)embed_token(tok(p0+t),p0+t,emb+size_t(t)*N);
+    if(!ple)throw std::runtime_error("ds41: Engram rows missing");
+    ds41::engram_rows(*m_.ds41_rt,m_.g,p0,T,tok,ple);
+}
+void Engine::embed_into(int r,int T,int p0,const std::function<int(int)>& tok,const char*){
+    if(!h_.ple)h_.ple=halloc<float>(MAXT*2*6144);
+    embed_rows(p0,T,tok,h_.R0+size_t(r)*N,h_.ple+size_t(r)*2*6144);
+}
+void Engine::rows_upload(CardBuf& b,int T){
+    ck(cudaMemcpyAsync(b.R,h_.R0,size_t(T)*N*4,cudaMemcpyHostToDevice,b.st),"ds41 embeddings");
+    ck(cudaMemcpyAsync(b.ple_rows,h_.ple,size_t(T)*2*6144*4,cudaMemcpyHostToDevice,b.st),"ds41 Engram rows");
+}
+void Engine::prefill(const std::vector<int>& tokens,int after){
+    if(mtp_)throw std::runtime_error("ds41: no MTP prompt path");
+    (void)after;
+    if(!pending_.empty()||!rows_pending_.lanes.empty())throw std::runtime_error("ds41 prefill: uncommitted window");
+    if(pos_+int(tokens.size())>max_ctx_)throw Refused("ds41 prefill: context full");
+    for(size_t i=0;i<tokens.size();i+=MAXT){size_t end=std::min(i+MAXT,tokens.size());window(std::vector<int>(tokens.begin()+i,tokens.begin()+end));if(on_prefill_chunk)on_prefill_chunk(int(end));}
+}
+std::vector<std::pair<char*,size_t>> state_pieces(CardBuf& b,const CardW&,bool mtp,int pos,bool kv,unsigned,const std::vector<int>&){
+    if(mtp)throw std::runtime_error("ds41: no MTP state");
+    ck(cudaSetDevice(b.dev),"ds41 state device");
+    std::vector<std::pair<char*,size_t>> out;const auto& p=b.runtime->plan.model;
+    for(int l=0;l<NL;++l){
+        if(b.active.window[l])out.emplace_back((char*)b.active.window[l],256*sizeof(ds41_attn::Window));
+        if(b.active.raw_a[l])out.emplace_back((char*)b.active.raw_a[l],256*512*4);
+        if(b.active.raw_g[l])out.emplace_back((char*)b.active.raw_g[l],256*512*4);
+        if(kv&&b.active.pages[l]){
+            const int np=(pos+p.blocks[l].ratio*256-1)/(p.blocks[l].ratio*256);
+            if(np){ds41_attn::Compressed* v=nullptr;ds41_attn::IndexKey* k=nullptr;
+                ck(cudaMemcpy(&v,b.active.pages[l],sizeof(v),cudaMemcpyDeviceToHost),"ds41 state pages");ck(cudaMemcpy(&k,b.active.keys[l],sizeof(k),cudaMemcpyDeviceToHost),"ds41 state keys");
+                out.emplace_back((char*)v,size_t(np)*256*sizeof(*v));out.emplace_back((char*)k,size_t(np)*256*sizeof(*k));
+            }
+        }
+    }
+    return out;
+}
+}
+
+namespace fnx::ds41 {
+int prefix_run(const std::string& model,const std::vector<int>& tokens,const std::string& prefix,int hi){
+    if(hi<1||hi>NL)throw std::runtime_error("ds41 prefix: HI must be in 1..40");
+    if(tokens.empty()||tokens.size()>256)throw std::runtime_error("ds41 prefix: prompt must hold 1..256 tokens");
+    Gguf g(split_shards_present(model));auto rt=make_runtime(g,hi);
+    std::vector<CardBuf*> cards;
+    struct Cleanup {std::vector<CardBuf*>& c;~Cleanup(){for(auto* b:c){cudaSetDevice(b->dev);cudaDeviceSynchronize();}auto o=take_owned();for(auto i=o.rbegin();i!=o.rend();++i)(*i)();for(auto* b:c)delete b;}} cleanup{cards};
+    for(int k=0;k<2;++k){auto* b=new CardBuf;cards.push_back(b);ds41_buffers(*b,*rt,g,k);}ds41_connect(cards);
+    const auto& te=g.t("token_embd.weight");
+    for(size_t start=0;start<tokens.size();start+=MAXT){int T=int(std::min<size_t>(MAXT,tokens.size()-start));std::vector<float> emb(size_t(T)*N),eg(size_t(T)*2*6144);
+        for(int t=0;t<T;++t){int id=tokens[start+t];if(id<0||id>=VOCAB)throw std::runtime_error("ds41 prefix: invalid token");Tensor row=te;row.ne[1]=row.ne[2]=row.ne[3]=1;row.data=te.data+size_t(id)*te.row_bytes();row.nbytes=row.row_bytes();auto x=dequant(row);std::copy(x.begin(),x.end(),emb.begin()+size_t(t)*N);}
+        engram_rows(*rt,g,int(start),T,[&](int p){return tokens.at(p);},eg.data());int ctl[2]={int(start),int(start/MAXT+2)};
+        for(auto* b:cards){ck(cudaSetDevice(b->dev),"prefix device");ck(cudaMemcpyAsync(b->R,emb.data(),emb.size()*4,cudaMemcpyHostToDevice,b->st),"prefix embeddings");ck(cudaMemcpyAsync(b->ple_rows,eg.data(),eg.size()*4,cudaMemcpyHostToDevice,b->st),"prefix Engram");ck(cudaMemcpyAsync(b->ctl,ctl,8,cudaMemcpyHostToDevice,b->st),"prefix ctl");}
+        ds41_layers(cards,T,false,0,[&](int l,const float* p,int width){
+            // Every peer's write has been enqueued before waiting on the lead.
+            ck(cudaSetDevice(cards[0]->dev),"prefix dump device");ck(cudaStreamSynchronize(cards[0]->st),"prefix dump sync");std::vector<float> v(size_t(T)*width);ck(cudaMemcpy(v.data(),p,v.size()*4,cudaMemcpyDeviceToHost),"prefix dump");
+            for(int t=0;t<T;++t){std::ofstream f(prefix+"-l"+std::to_string(l)+"-p"+std::to_string(start+t)+".bin",std::ios::binary);uint32_t len=8,nd=2;int64_t shape[2]={N,HC};f.write((char*)&len,4);f.write("residual",8);f.write((char*)&nd,4);f.write((char*)shape,16);f.write((char*)(v.data()+size_t(t)*width),width*4);if(!f)throw std::runtime_error("prefix dump write failed");}
+        });
+        for(auto* b:cards){ck(cudaSetDevice(b->dev),"prefix device");ck(cudaStreamSynchronize(b->st),"prefix sync");unsigned e=0;ck(cudaMemcpy(&e,b->err,4,cudaMemcpyDeviceToHost),"prefix error");if(const char* s=window_error(e,false))throw std::runtime_error(s);}
+    }
+    for(auto* b:cards)std::printf("ds41 prefix card %d: %zu cold expert slices copied\n",b->logical,b->diagnostic_copies);
+    std::printf("ds41 prefix [0,%d): %zu tokens, two physical peers, cold=copy PASS (comparison is separate)\n",hi,tokens.size());return 0;
+}
+}

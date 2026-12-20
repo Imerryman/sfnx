@@ -47,9 +47,7 @@ refused "FNX_MODEL=nano builds" FNX_MODEL=nano lab
 refused "FNX_MODEL=nano builds" FNX_MODEL=nano test-bin
 refused "make FNX_MODEL=nano" FNX_MODEL=35b bin/nano_probe
 refused "make FNX_MODEL=nano" FNX_MODEL=fnx bin/nano_top_test
-# a ds41 build makes its contract's programs alone (no engine yet), and they are refused in the other builds
-refused "FNX_MODEL=ds41 builds" FNX_MODEL=ds41 FNX_NCARD=4 bin/sfnx
-refused "FNX_MODEL=ds41 builds" FNX_MODEL=ds41 FNX_NCARD=6 bin/fnx_run
+# ds41's shared Engine and range checker build at both counts; the Qwen lab is refused
 refused "FNX_MODEL=ds41 builds" FNX_MODEL=ds41 FNX_NCARD=6 lab
 refused "make FNX_MODEL=ds41" FNX_MODEL=fnx bin/ds41_probe
 refused "make FNX_MODEL=ds41" FNX_MODEL=35b bin/ds41_contract_test
