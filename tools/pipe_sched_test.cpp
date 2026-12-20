@@ -373,6 +373,14 @@ struct Sim {
 };
 
 int main() {
+#if FNX_DS41
+    // ds41 WP9d: exercise the compiled engine's card roles with its actual six-card table.
+    if(fnx::NCARD==6){
+        fnx::stages_default()="0-3:0-27,4-5:27-40";
+        if(!fnx::STAGES_IMPLEMENTED || !fnx::staged() || fnx::stage_pos(4)!=0 || fnx::stage_next(5)!=4 ||
+           fnx::card_has(3,27) || !fnx::card_has(4,27) || fnx::card_head(3) || !fnx::card_head(4))fail("ds41 4+2 card roles");
+    }
+#endif
     table_tests();
     rule_tests();
     long windows = 0, clears = 0, drafts = 0, runs = 0;

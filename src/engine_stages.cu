@@ -84,6 +84,9 @@ void Engine::stages_init() {
     slot_host_.assign((size_t) ns, SlotHost{});
     for (SlotHost& h : slot_host_) {
         h.R0 = halloc<float>((size_t) MAXT * ROW_W);
+#if FNX_DS41
+        h.ple = halloc<float>((size_t) MAXT * 2 * 6144); // ds41 WP9d
+#endif
         h.ctl = halloc<int>(2);
         h.seq = halloc<int>(1);
         h.bv = halloc<float>((size_t) NCARD * MAXT);
@@ -140,6 +143,9 @@ Engine::StageWin& Engine::stage_launch(StageKind kind, const std::vector<int>& l
     arena_churn();
     const auto t0 = std::chrono::steady_clock::now();
     SlotHost& H = slot_host_[(size_t) slot];
+#if FNX_DS41
+    h_.ple = H.ple; // ds41 WP9d: select this ticket's Engram rows
+#endif
     h_.R0 = H.R0;   // the model's embed_into writes the rows here; stage 0's part uploads them
     StageWin w;
     w.kind = kind, w.slot = slot, w.lanes = lanes, w.counts = counts, w.tokens = tokens, w.t0 = t0;
@@ -328,6 +334,9 @@ void Engine::stage_part(StageWin& w, int s) {
     const Stage& st = stage(s);
     SlotHost& H = slot_host_[(size_t) w.slot];
     const int T = (int) w.tokens.size();
+#if FNX_DS41
+    h_.ple = H.ple; // ds41 WP9d: select this ticket's Engram rows
+#endif
     h_.R0 = H.R0;
     auto part = [&](int c) {
         CardBuf& b = *cb_[c];

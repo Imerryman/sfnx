@@ -3,6 +3,7 @@
 #include "engine_parts.hpp"
 #include "env.hpp"
 #include "quant_host.hpp"
+#include "pipe.cuh"
 #include <algorithm>
 #include <cstring>
 #include <fstream>
@@ -17,11 +18,20 @@ Engine::Engine(Model& m,int max_ctx,int lanes):m_(m),max_ctx_(max_ctx){
     for(const char* key:{"FNX_ARENA","FNX_KV8","FNX_ROPE_SCALE","FNX_ROUTE_COUNT","FNX_ROUTE_TRACE","FNX_PREFETCH_PROBE"})
         if(std::getenv(key))throw std::runtime_error(std::string("ds41: unsupported setting ")+key);
     if(int(m.cards.size())!=NCARD)throw std::runtime_error("ds41: stage card count differs from shared Engine build");
-    // ds41 INT3: pipe.hpp accepts FNX_STAGES for ds41 (WP5), but this engine does not define FNX_MODEL_STAGES yet, so
-    // engine_stages.cu holds only stubs: refuse here, before any window, instead of at the first verify
-    if(staged())throw std::runtime_error("ds41: FNX_STAGES needs ds41's stage adapter (FNX_MODEL_STAGES), not in this build");
     for(int c=0;c<NCARD;++c){auto* b=new CardBuf;cb_.push_back(b);ds41_buffers(*b,*m.ds41_rt,m.g,c);m.cards[c].ec=b->ec;}
     ds41_connect(cb_);lanes_.emplace_back();
+    // ds41 WP9d: scratch is stream ordered; head outputs survive until their ticket commits.
+    if(staged()){
+        for(int c=0;c<NCARD;++c){auto& b=*cb_[c];ck(cudaSetDevice(b.dev),"ds41 slots");
+            b.pipe_seq=dalloc<int>(1);b.pipe_cnt=dalloc<unsigned>(1);b.pipe_records=dalloc<char>(MAXT*368);
+            b.slots.resize(stage_slots());
+            for(int k=0;k<stage_slots();++k){auto& o=b.slots[k];o.snap=b.snap;o.hsnap=b.hsnap;
+                if(!k){o.hfin=b.hfin;o.head_logits=b.head_logits;o.best_v=b.best_v;o.best_i=b.best_i;o.ev0=b.ev0;o.ev1=b.ev1;}
+                else {o.hfin=dalloc<float>(MAXT*N);o.head_logits=dalloc<float>(size_t(MAXT)*std::max(1,m.cards[c].v1-m.cards[c].v0));o.best_v=dalloc<float>(MAXT);o.best_i=dalloc<int>(MAXT);
+                    for(auto e:{&o.ev0,&o.ev1}){ck(cudaEventCreate(e),"ds41 slot event");own_event(*e);}}
+            }
+        }stages_init();
+    }
     // ---- ds41 WP11b: opt-in, on the head stage's first card.
     if(const char* path=std::getenv("FNX_DSPARK")){
         Gguf ds(path);
@@ -36,6 +46,7 @@ Engine::Engine(Model& m,int max_ctx,int lanes):m_(m),max_ctx_(max_ctx){
     for(auto* b:cb_){ck(cudaSetDevice(b->dev),"ds41 device");ck(cudaDeviceSynchronize(),"ds41 init sync");}
 }
 void Engine::clear_rings(){
+    stage_drain();
     for(auto* b:cb_){ck(cudaSetDevice(b->dev),"ds41 device");ck(cudaDeviceSynchronize(),"ds41 clear sync");}
     for(auto* b:cb_){ck(cudaSetDevice(b->dev),"ds41 device");ck(cudaMemset(b->ring.in,0,ds41::ring_in_words(b->ring.count)*8),"ds41 clear reduce");ck(cudaMemset(b->ring.ag,0,ds41::ring_ag_words()*8),"ds41 clear gather");}
 }
@@ -51,7 +62,7 @@ std::vector<unsigned> Engine::route_counts()const{return {};}
 std::vector<unsigned> Engine::route_trace(size_t)const{return {};}
 int Engine::lane_block_pages()const{return 0;}
 int Engine::add_lane(){
-    if(!pending_.empty()||!rows_pending_.lanes.empty())throw std::runtime_error("ds41 add_lane: uncommitted window");
+    if(!pending_.empty()||!rows_pending_.lanes.empty()||sync_rows_||stage_busy())throw std::runtime_error("ds41 add_lane: uncommitted window");
     int n=int(lanes_.size());if(n>=m_.ds41_rt->plan.lanes)throw Refused("ds41: all preallocated lanes are in use");
     lanes_.emplace_back();return n;
 }
@@ -64,10 +75,10 @@ void Engine::ensure_pages_of(int lane,int n){
 }
 std::vector<int> Engine::graph_key(const std::vector<int>& lanes)const{return lanes;}
 void Engine::enqueue(int T,bool dumps){
-    ds41_layers(cb_,T,false,0,dumps?std::function<void(int,const float*,int)>([&](int l,const float* p,int n){dump_dev("residual",l,p,T,n);}):std::function<void(int,const float*,int)>{});
+    ds41_layers(cb_,T,false,0,dumps?std::function<void(int,const float*,int)>([&](int l,const float* p,int n){dump_dev("residual",l,p,T,n,stage(layer_stage(l)).c0);}):std::function<void(int,const float*,int)>{},staged()?&links_:nullptr,cap_slot_);
 }
-void Engine::enqueue_batch(const std::vector<int>& lanes){ds41_layers(cb_,int(lanes.size()),true,gtab_);}
-void Engine::enqueue_rows(const std::vector<int>&,const std::vector<int>& counts){int T=0;for(int n:counts)T+=n;ds41_layers(cb_,T,true,gtab_);}
+void Engine::enqueue_batch(const std::vector<int>& lanes){ds41_layers(cb_,int(lanes.size()),true,gtab_,{},staged()?&links_:nullptr,cap_slot_);}
+void Engine::enqueue_rows(const std::vector<int>&,const std::vector<int>& counts){int T=0;for(int n:counts)T+=n;ds41_layers(cb_,T,true,gtab_,{},staged()?&links_:nullptr,cap_slot_);}
 void Engine::mtp_attach(const Mtp&){throw std::runtime_error("ds41: DSpark attachment is WP11");}
 void Engine::mtp_enqueue(int){throw std::runtime_error("ds41: no MTP head");}
 bool Engine::ngram_late()const{return false;}
@@ -92,7 +103,7 @@ void Engine::rows_upload(CardBuf& b,int T){
 void Engine::prefill(const std::vector<int>& tokens,int after){
     if(mtp_)throw std::runtime_error("ds41: no MTP prompt path");
     (void)after;
-    if(!pending_.empty()||!rows_pending_.lanes.empty())throw std::runtime_error("ds41 prefill: uncommitted window");
+    if(!pending_.empty()||!rows_pending_.lanes.empty()||sync_rows_||stage_busy())throw std::runtime_error("ds41 prefill: uncommitted window");
     if(pos_+int(tokens.size())>max_ctx_)throw Refused("ds41 prefill: context full");
     for(size_t i=0;i<tokens.size();i+=MAXT){size_t end=std::min(i+MAXT,tokens.size());window(std::vector<int>(tokens.begin()+i,tokens.begin()+end));if(on_prefill_chunk)on_prefill_chunk(int(end));}
 }
@@ -125,17 +136,22 @@ int prefix_run(const std::string& model,const std::vector<int>& tokens,const std
     Gguf g(split_shards_present(model));auto rt=make_runtime(g,hi);
     std::vector<CardBuf*> cards;
     struct Cleanup {std::vector<CardBuf*>& c;~Cleanup(){for(auto* b:c){cudaSetDevice(b->dev);cudaDeviceSynchronize();}auto o=take_owned();for(auto i=o.rbegin();i!=o.rend();++i)(*i)();for(auto* b:c)delete b;}} cleanup{cards};
-    for(int k=0;k<2;++k){auto* b=new CardBuf;cards.push_back(b);ds41_buffers(*b,*rt,g,k);}ds41_connect(cards);
+    for(int k=0;k<int(rt->plan.model.cards.size());++k){auto* b=new CardBuf;cards.push_back(b);ds41_buffers(*b,*rt,g,k);
+        if(rt->plan.model.stages.size()>1){b->pipe_seq=dalloc<int>(1);b->pipe_cnt=dalloc<unsigned>(1);b->pipe_records=dalloc<char>(MAXT*368);}
+    }ds41_connect(cards);
+    std::vector<PipeLink> links;
+    if(rt->plan.model.stages.size()>1)links.push_back(pipe_link_alloc(1,MAXT,PIPE_ROW_BYTES,1,[](void* p){own_pinned(p);}));
     const auto& te=g.t("token_embd.weight");
     for(size_t start=0;start<tokens.size();start+=MAXT){int T=int(std::min<size_t>(MAXT,tokens.size()-start));std::vector<float> emb(size_t(T)*N),eg(size_t(T)*2*6144);
         for(int t=0;t<T;++t){int id=tokens[start+t];if(id<0||id>=VOCAB)throw std::runtime_error("ds41 prefix: invalid token");Tensor row=te;row.ne[1]=row.ne[2]=row.ne[3]=1;row.data=te.data+size_t(id)*te.row_bytes();row.nbytes=row.row_bytes();auto x=dequant(row);std::copy(x.begin(),x.end(),emb.begin()+size_t(t)*N);}
         engram_rows(*rt,g,int(start),T,[&](int p){return tokens.at(p);},eg.data());int ctl[2]={int(start),int(start/MAXT+2)};
-        for(auto* b:cards){ck(cudaSetDevice(b->dev),"prefix device");ck(cudaMemcpyAsync(b->R,emb.data(),emb.size()*4,cudaMemcpyHostToDevice,b->st),"prefix embeddings");ck(cudaMemcpyAsync(b->ple_rows,eg.data(),eg.size()*4,cudaMemcpyHostToDevice,b->st),"prefix Engram");ck(cudaMemcpyAsync(b->ctl,ctl,8,cudaMemcpyHostToDevice,b->st),"prefix ctl");}
+        for(auto* b:cards){ck(cudaSetDevice(b->dev),"prefix device");ck(cudaMemcpyAsync(b->R,emb.data(),emb.size()*4,cudaMemcpyHostToDevice,b->st),"prefix embeddings");ck(cudaMemcpyAsync(b->ple_rows,eg.data(),eg.size()*4,cudaMemcpyHostToDevice,b->st),"prefix Engram");ck(cudaMemcpyAsync(b->ctl,ctl,8,cudaMemcpyHostToDevice,b->st),"prefix ctl");if(b->pipe_seq)ck(cudaMemcpyAsync(b->pipe_seq,ctl+1,4,cudaMemcpyHostToDevice,b->st),"prefix seq");}
         ds41_layers(cards,T,false,0,[&](int l,const float* p,int width){
             // Every peer's write has been enqueued before waiting on the lead.
-            ck(cudaSetDevice(cards[0]->dev),"prefix dump device");ck(cudaStreamSynchronize(cards[0]->st),"prefix dump sync");std::vector<float> v(size_t(T)*width);ck(cudaMemcpy(v.data(),p,v.size()*4,cudaMemcpyDeviceToHost),"prefix dump");
+            auto* lead=cards[rt->plan.model.stages.size()>1 && l>=rt->plan.model.stages[1].lo?1:0];
+            ck(cudaSetDevice(lead->dev),"prefix dump device");ck(cudaStreamSynchronize(lead->st),"prefix dump sync");std::vector<float> v(size_t(T)*width);ck(cudaMemcpy(v.data(),p,v.size()*4,cudaMemcpyDeviceToHost),"prefix dump");
             for(int t=0;t<T;++t){std::ofstream f(prefix+"-l"+std::to_string(l)+"-p"+std::to_string(start+t)+".bin",std::ios::binary);uint32_t len=8,nd=2;int64_t shape[2]={N,HC};f.write((char*)&len,4);f.write("residual",8);f.write((char*)&nd,4);f.write((char*)shape,16);f.write((char*)(v.data()+size_t(t)*width),width*4);if(!f)throw std::runtime_error("prefix dump write failed");}
-        });
+        },links.empty()?nullptr:&links);
         for(auto* b:cards){ck(cudaSetDevice(b->dev),"prefix device");ck(cudaStreamSynchronize(b->st),"prefix sync");unsigned e=0;ck(cudaMemcpy(&e,b->err,4,cudaMemcpyDeviceToHost),"prefix error");if(const char* s=window_error(e,false))throw std::runtime_error(s);}
     }
     for(auto* b:cards){
@@ -145,6 +161,6 @@ int prefix_run(const std::string& model,const std::vector<int>& tokens,const std
     }
     {std::ifstream st("/proc/self/status");std::string line;while(std::getline(st,line))if(line.rfind("VmHWM:",0)==0||line.rfind("VmRSS:",0)==0)std::printf("ds41 prefix %s\n",line.c_str());}
     const char* mode=rt->mode==Backing::RING?"ring":rt->mode==Backing::FULL?"full":"sync";
-    std::printf("ds41 prefix [0,%d): %zu tokens, two physical peers, cold=copy backing=%s PASS (comparison is separate)\n",hi,tokens.size(),mode);return 0;
+    std::printf("ds41 prefix [0,%d): %zu tokens, %zu physical cards, %zu stages, cold=copy backing=%s PASS (comparison is separate)\n",hi,tokens.size(),cards.size(),rt->plan.model.stages.size(),mode);return 0;
 }
 }

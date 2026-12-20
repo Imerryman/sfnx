@@ -3,6 +3,7 @@
 #include "ds41_runtime.hpp"
 #include "quant_host.hpp"
 #include "env.hpp"
+#include "pipe.cuh"
 #include <algorithm>
 #include <cstring>
 #include <fstream>
@@ -69,7 +70,7 @@ void cache_backing(CardBuf& b,int l,int T){
 }
 }
 void ds41_buffers(CardBuf& b,ds41::Runtime& rt,const Gguf& g,int k){
-    auto& lc=rt.loader->cards.at(k);const auto& cp=rt.plan.model.cards.at(k);const auto& sp=rt.plan.model.stages.at(0);
+    auto& lc=rt.loader->cards.at(k);const auto& cp=rt.plan.model.cards.at(k);const auto& sp=rt.plan.model.stages.at(cp.stage);
     b.dev=lc.device;b.logical=k;b.runtime=&rt;b.mapping=&g;b.groups=cp.g1-cp.g0;b.ffs=(cp.fb1-cp.fb0)*32;b.stride=std::max(rt.plan.context,16384);
     ck(cudaSetDevice(b.dev),"ds41 device");ds41_attn::init();
     ck(cudaStreamCreateWithFlags(&b.st,cudaStreamNonBlocking),"ds41 stream");own_stream(b.st);
@@ -87,10 +88,12 @@ void ds41_buffers(CardBuf& b,ds41::Runtime& rt,const Gguf& g,int k){
     ck(cudaMemset(lc.rings,0,lc.memory.rings),"ds41 rings clear");ck(cudaMemset(lc.pages,0,lc.memory.pages),"ds41 pages clear");
     b.R=scratch.take<float>(MAXT*N);b.res=scratch.take<float>(MAXT*D);b.mix=scratch.take<float>(MAXT*ds41::HC_MIX);
     b.x=scratch.take<float>(MAXT*N);b.bo=scratch.take<float>(MAXT*N);b.hfin=scratch.take<float>(MAXT*N);
-    b.xq=scratch.take<char>(MAXT*q8_1_bytes(N));b.tmpq=scratch.take<char>(MAXT*q8_1_bytes(6144));
+    // A one-card range has eight output groups (8192 input columns for Wo_b).
+    const int tmp_cols=std::max(6144,b.groups*1024);
+    b.xq=scratch.take<char>(MAXT*q8_1_bytes(N));b.tmpq=scratch.take<char>(MAXT*q8_1_bytes(tmp_cols));
     b.tq=scratch.take<int8_t>(MAXT*N);b.td=scratch.take<float>(MAXT*N/32);
-    b.tmp_tq=scratch.take<int8_t>(MAXT*6144);b.tmp_td=scratch.take<float>(MAXT*6144/32);
-    q8_twin(b.xq,MAXT*q8_1_bytes(N),b.tq,b.td);q8_twin(b.tmpq,MAXT*q8_1_bytes(6144),b.tmp_tq,b.tmp_td);
+    b.tmp_tq=scratch.take<int8_t>(MAXT*tmp_cols);b.tmp_td=scratch.take<float>(MAXT*tmp_cols/32);
+    q8_twin(b.xq,MAXT*q8_1_bytes(N),b.tq,b.td);q8_twin(b.tmpq,MAXT*q8_1_bytes(tmp_cols),b.tmp_tq,b.tmp_td);
     const void* xq=b.xq;const void* tmpq=b.tmpq;own([xq,tmpq]{q8_untwin(xq);q8_untwin(tmpq);});
     b.ple_rows=scratch.take<float>(MAXT*2*6144);b.egkv=scratch.take<float>(MAXT*5*N);
     b.hc_scratch=scratch.take<float>(ds41::hc_scratch_floats(MAXT));ds41::hc_prepare(b.hc_scratch);
@@ -110,17 +113,20 @@ void ds41_buffers(CardBuf& b,ds41::Runtime& rt,const Gguf& g,int k){
     for(int lane=0;lane<rt.plan.lanes;++lane){
         LaneDev L;L.meta.index=lane;L.pt=dalloc<int>(b.n_pages);L.ctl=dalloc<int>(2);L.gpu=dalloc<DsLane>(1);
         for(int l=sp.lo;l<sp.hi;++l){L.meta.window[l]=rings.take<ds41_attn::Window>(256);
-            if(rt.plan.model.blocks[l].kv_own){L.meta.raw_a[l]=rings.take<float>(256*512);if(rt.plan.model.blocks[l].ratio==2)L.meta.raw_g[l]=rings.take<float>(256*512);
-                const int np=(rt.plan.context+rt.plan.model.blocks[l].ratio*256-1)/(rt.plan.model.blocks[l].ratio*256);
-                auto* vals=pages.take<ds41_attn::Compressed>(size_t(np)*256);auto* keys=pages.take<ds41_attn::IndexKey>(size_t(np)*256);
-                L.meta.pages[l]=pages.take<ds41_attn::Compressed*>(np);L.meta.keys[l]=pages.take<ds41_attn::IndexKey*>(np);
-                std::vector<ds41_attn::Compressed*> vp(np);std::vector<ds41_attn::IndexKey*> kp(np);for(int j=0;j<np;++j){vp[j]=vals+j*256;kp[j]=keys+j*256;}upload(L.meta.pages[l],vp);upload(L.meta.keys[l],kp);
-            }
+            if(rt.plan.model.blocks[l].kv_own){L.meta.raw_a[l]=rings.take<float>(256*512);if(rt.plan.model.blocks[l].ratio==2)L.meta.raw_g[l]=rings.take<float>(256*512);}
+        }
+        std::set<int> sources(sp.rows_from.begin(),sp.rows_from.end());
+        for(int l=sp.lo;l<sp.hi;++l)if(rt.plan.model.blocks[l].kv_own)sources.insert(l);
+        for(int l:sources){
+            const int np=(rt.plan.context+rt.plan.model.blocks[l].ratio*256-1)/(rt.plan.model.blocks[l].ratio*256);
+            auto* vals=pages.take<ds41_attn::Compressed>(size_t(np)*256);auto* keys=pages.take<ds41_attn::IndexKey>(size_t(np)*256);
+            L.meta.pages[l]=pages.take<ds41_attn::Compressed*>(np);L.meta.keys[l]=pages.take<ds41_attn::IndexKey*>(np);
+            std::vector<ds41_attn::Compressed*> vp(np);std::vector<ds41_attn::IndexKey*> kp(np);for(int j=0;j<np;++j){vp[j]=vals+j*256;kp[j]=keys+j*256;}upload(L.meta.pages[l],vp);upload(L.meta.keys[l],kp);
         }
         ck(cudaMemcpy(L.gpu,&L.meta,sizeof(DsLane),cudaMemcpyHostToDevice),"ds41 lane meta");b.lanes.push_back(L);
     }
     card_lane(b,b.lanes[0]);
-    b.ring.card=k;b.ring.count=sp.ncard;b.ring.err=b.err;
+    b.ring.card=k-sp.card0;b.ring.count=sp.ncard;b.ring.err=b.err;
     b.ring.in=rings.take<unsigned long long>(ds41::ring_in_words(sp.ncard));b.ring.ag=rings.take<unsigned long long>(ds41::ring_ag_words());
     auto& ec=b.ec;const int hot=int(lc.experts.size()),cold=MAXT*TOPK;
     ec.n_slots=hot+cold;ec.n_pools=1;ec.s0[0]=hot;ec.n[0]=cold;ec.slot_bytes[0]=cp.expert;ec.dn_off[0]=size_t(2)*b.ffs*N/32*17;
@@ -133,11 +139,14 @@ void ds41_buffers(CardBuf& b,ds41::Runtime& rt,const Gguf& g,int k){
     std::fprintf(stderr,"ds41 card %d: %d groups, %d FF, %d hot + %d copy slots, scratch %zu MiB left\n",k,b.groups,b.ffs,hot,cold,scratch.left>>20);
 }
 void ds41_connect(std::vector<CardBuf*>& b){
-    const int n=int(b.size());std::vector<int> dev;
-    for(int k=0;k<n;++k){ck(cudaSetDevice(b[k]->dev),"ds41 device");dev.push_back(b[k]->dev);for(int j=0;j<n;++j)if(j!=k){auto e=cudaDeviceEnablePeerAccess(b[j]->dev,0);if(e!=cudaSuccess&&e!=cudaErrorPeerAccessAlreadyEnabled)ck(e,"ds41 peer enable");cudaGetLastError();}
-        b[k]->ring.next_in=b[(k+1)%n]->ring.in;b[k]->ring.next_ag=b[(k+1)%n]->ring.ag;
+    const auto& p=b[0]->runtime->plan.model;
+    for(const auto& sp:p.stages){std::vector<int> dev;
+        for(int k=sp.card0;k<sp.card0+sp.ncard;++k){ck(cudaSetDevice(b[k]->dev),"ds41 device");dev.push_back(b[k]->dev);
+            for(int j=sp.card0;j<sp.card0+sp.ncard;++j)if(j!=k){auto e=cudaDeviceEnablePeerAccess(b[j]->dev,0);if(e!=cudaSuccess&&e!=cudaErrorPeerAccessAlreadyEnabled)ck(e,"ds41 peer enable");cudaGetLastError();}
+            int next=sp.card0+(k-sp.card0+1)%sp.ncard;b[k]->ring.next_in=b[next]->ring.in;b[k]->ring.next_ag=b[next]->ring.ag;
+        }
+        if(sp.ncard>1)for(const auto& s:peer_report(probe_peer_stores(dev),sp.ncard))std::fprintf(stderr,"%s\n",s.c_str());
     }
-    for(const auto& s:peer_report(probe_peer_stores(dev),n))std::fprintf(stderr,"%s\n",s.c_str());
 }
 cudaError_t reset_hists(CardBuf& b){
     if(b.block)b.block->reset(b.active.index);
@@ -148,10 +157,37 @@ cudaError_t reset_hists(CardBuf& b){
     }
     return cudaSuccess;
 }
-void ds41_layers(std::vector<CardBuf*>& cards,int T,bool batched,size_t table,const std::function<void(int,const float*,int)>& dump){
-    const auto& p=cards[0]->runtime->plan.model;const auto& sp=p.stages[0];
+// ds41 WP9d: copy only the newly completed source-20 records. Every receiver
+// installs all rows before any indexer/attention consumer can read its pages.
+__global__ void pipe_records(char* records,const int* ctl,DsLane* solo,const int*const* lanes,int T,int ratio,bool receive){
+    int t=blockIdx.x;if(t>=T)return;
+    DsLane* m=lanes?(DsLane*)lanes[2*MAXT+t]:solo;
+    int pos=lanes?*lanes[t]:ctl[0]+t;
+    if((pos+1)%ratio)return;
+    int j=(pos+1)/ratio-1;
+    char* v=(char*)(m->pages[20][j/256]+j%256);char* k=(char*)(m->keys[20][j/256]+j%256);
+    for(int i=threadIdx.x;i<356;i+=blockDim.x){char* q=i<288?v+i:k+i-288;
+        if(receive)*q=records[t*368+i];else records[t*368+i]=*q;
+    }
+}
+PipeRow ds41_pipe_row(CardBuf& b){PipeRow r;r.add(b.res,D*4,D*4);r.add(b.mix,16,ds41::HC_MIX*4);
+    r.add(b.blocks,8192,8192);r.add(b.sel,2048,2048);r.add(b.pipe_records,368,368);return r;}
+void ds41_layers(std::vector<CardBuf*>& cards,int T,bool batched,size_t table,const std::function<void(int,const float*,int)>& dump,const std::vector<PipeLink>* links,int slot){
+    const auto& p=cards[0]->runtime->plan.model;
+    if(links && cards.size()==p.cards.size()){for(const auto& sp:p.stages){
+        std::vector<CardBuf*> group(cards.begin()+sp.card0,cards.begin()+sp.card0+sp.ncard);
+        ds41_layers(group,T,batched,table,dump,links,slot);
+    }return;}
+    const auto& sp=p.stages[p.cards[cards[0]->logical].stage];
+    const int si=p.cards[cards[0]->logical].stage;
     auto each=[&](auto f){for(auto* b:cards){ck(cudaSetDevice(b->dev),"ds41 device");f(*b);}};
-    each([&](CardBuf& b){ck(cudaMemsetAsync(b.err,0,4,b.st),"ds41 errors");ds41::hc_init(b.R,b.res,b.mix,T,b.st);});
+    each([&](CardBuf& b){ck(cudaMemsetAsync(b.err,0,4,b.st),"ds41 errors");if(!si)ds41::hc_init(b.R,b.res,b.mix,T,b.st);
+        else {if(!links)throw std::runtime_error("ds41: missing stage link");
+            pipe_recv(links->at(si-1),slot,ds41_pipe_row(b),T,b.pipe_seq,0,b.err,b.st);
+            pipe_records<<<T,128,0,b.st>>>(b.pipe_records,b.ctl,b.current,batched?b.lane_rows[table]:nullptr,T,p.blocks[20].ratio,true);
+            descriptors<<<1,32,0,b.st>>>(b.desc,b.counts,b.ctl,b.current,batched?b.lane_rows[table]:nullptr,sp.lo,20,p.blocks[20].ratio,T);
+            ds41_attn::candidate_expand(b.blocks,b.desc,b.entries,b.nblocks,T,b.st);
+        }});
     bool pending=false;
     for(int l=sp.lo;l<sp.hi;++l){const auto& bl=p.blocks[l];std::string base="blk."+std::to_string(l)+".";
         each([&](CardBuf& b){
@@ -205,6 +241,10 @@ void ds41_layers(std::vector<CardBuf*>& cards,int T,bool batched,size_t table,co
         seed_descriptors<<<1,MAXT,0,b.st>>>(b.block->seed_rows,b.ctl,b.current,batched?b.lane_rows[table]:nullptr,T);
         b.block->seed(T);
     }});
-    each([&](CardBuf& b){if(sp.head){ds41::head_collapse(b.res,b.mix,{pending?b.bo:nullptr,N},{fweight(b,"output_norm.weight"),b.hfin,b.xq,b.tq,b.td},b.hc_scratch,b.err,T,p.eps,b.st);const auto& c=p.cards[b.logical];q8s_gemv(qweight(weight(b,"output.weight")),c.v1-c.v0,N,b.xq,b.head_logits,c.v1-c.v0,T,b.st);argmax(b.head_logits,c.v1-c.v0,T,c.v0,b.best_v,b.best_i,b.am_keys,b.err,b.st);}else if(pending)ds41::hc_boundary(b.res,b.mix,{b.bo,N},{},{},nullptr,b.hc_scratch,b.err,T,p.eps,p.hc_eps,b.st);});
+    each([&](CardBuf& b){if(sp.head){ds41::head_collapse(b.res,b.mix,{pending?b.bo:nullptr,N},{fweight(b,"output_norm.weight"),b.hfin,b.xq,b.tq,b.td},b.hc_scratch,b.err,T,p.eps,b.st);const auto& c=p.cards[b.logical];q8s_gemv(qweight(weight(b,"output.weight")),c.v1-c.v0,N,b.xq,b.head_logits,c.v1-c.v0,T,b.st);argmax(b.head_logits,c.v1-c.v0,T,c.v0,b.best_v,b.best_i,b.am_keys,b.err,b.st);}else {
+        if(pending)ds41::hc_boundary(b.res,b.mix,{b.bo,N},{},{},nullptr,b.hc_scratch,b.err,T,p.eps,p.hc_eps,b.st);
+        if(links && si+1<int(p.stages.size())){pipe_records<<<T,128,0,b.st>>>(b.pipe_records,b.ctl,b.current,batched?b.lane_rows[table]:nullptr,T,p.blocks[20].ratio,false);
+            pipe_send(links->at(si),slot,ds41_pipe_row(b),b.ring.card,T,b.pipe_seq,0,b.pipe_cnt,b.st);}
+    }});
 }
 }

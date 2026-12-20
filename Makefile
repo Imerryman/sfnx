@@ -178,7 +178,7 @@ bin/ds41_dspark_test: build/tool_ds41_dspark_test.o build/ds41_dspark.o build/ds
 	@mkdir -p bin
 	$(NVCC) $(NVFLAGS) -Xcompiler -fopenmp -o $@ $^ -lgomp -lpthread
 # ---- ds41 WP11 end
-DS41_GOALS += bin/pipe_sched_test   # ds41 (WP5): the pipeline stages' scheduling, model-free
+DS41_GOALS += bin/pipe_sched_test bin/pf_ring_plan_test   # ds41 (WP5): the pipeline stages' scheduling, model-free
 # ds41 (WP6): the expert tier's CPU test
 DS41_GOALS += bin/tier_test bin/tier_kern_test
 $(if $(and $(filter 0,$(FNX_DS41)),$(filter $(DS41_BIN),$(MAKECMDGOALS))),$(error $(filter $(DS41_BIN),$(MAKECMDGOALS)): make FNX_MODEL=ds41))

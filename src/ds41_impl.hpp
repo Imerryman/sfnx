@@ -11,6 +11,9 @@
 #include <vector>
 #include <map>
 namespace fnx {
+// ds41 WP9d: shared ticket scheduling and stage output slots.
+#define FNX_MODEL_STAGES 1
+struct PipeLink;
 struct DsLane {
     int index=0;
     ds41_attn::Window* window[NL] = {};
@@ -48,6 +51,15 @@ struct CardBuf {
     ExpertCache ec;
     ds41::Runtime* runtime=nullptr; const Gguf* mapping=nullptr;
     int logical=0,groups=0,ffs=0,stride=0;
+    unsigned* pipe_cnt=nullptr;
+    char* pipe_records=nullptr;
+    struct SlotBufs {
+        float *hfin=nullptr,*head_logits=nullptr,*best_v=nullptr;
+        int* best_i=nullptr;
+        std::vector<float*> snap,hsnap;
+        cudaEvent_t ev0=nullptr,ev1=nullptr;
+    };
+    std::vector<SlotBufs> slots;
     size_t diagnostic_copies=0;
     std::map<std::string,const ds41::DeviceTensor*> weights;
     std::vector<LaneDev> lanes;
@@ -69,6 +81,11 @@ struct CardBuf {
     std::vector<int*> seg_row0=std::vector<int*>((MAXT+1)*GSLOTS);
 };
 constexpr int ROW_W=N,LANE_ROW_COLS=3,HIST_JOBS=0;
+// HC streams + lagged pre[4] + candidate blocks + latest picks + packed source-20 row/key, padded.
+constexpr int PIPE_ROW_BYTES=D*4+16+2048*4+512*4+368;
+inline void card_slot(CardBuf& b,int s){const auto& o=b.slots.at(s);
+    b.hfin=o.hfin;b.head_logits=o.head_logits;b.best_v=o.best_v;b.best_i=o.best_i;b.snap=o.snap;b.hsnap=o.hsnap;
+}
 inline void lane_row_extra(const int** p,int r,const LaneDev& l){p[2*MAXT+r]=(const int*)l.gpu;}
 inline void card_lane(CardBuf& b,const LaneDev& l){b.pt=l.pt;b.current=l.gpu;b.active=l.meta;b.S=l.S;b.chist=l.chist;}
 cudaError_t reset_hists(CardBuf&);
@@ -81,13 +98,15 @@ inline const char* window_error(unsigned e,bool){
     if(e&1)return "ds41 P2P sum timed out";
     if(e&2)return "ds41 P2P sum saw nonfinite values";
     if(e&4)return "ds41 hyper-connection barrier timed out";
+    if(e&128)return "ds41 stage hand-off timed out";
     if(e&16)return "ds41 logits contain nonfinite values";
     return e?"ds41 unknown device error":nullptr;
 }
 std::vector<std::pair<char*,size_t>> state_pieces(CardBuf&,const CardW&,bool,int,bool,unsigned,const std::vector<int>&);
 // The same stage-local loop is used by the shared Engine and the bounded checker.
 void ds41_layers(std::vector<CardBuf*>&,int T,bool batched,size_t table,
-                 const std::function<void(int,const float*,int)>& dump={});
+                 const std::function<void(int,const float*,int)>& dump={},
+                 const std::vector<PipeLink>* links=nullptr,int slot=0);
 void ds41_buffers(CardBuf&,ds41::Runtime&,const Gguf&,int logical);
 void ds41_connect(std::vector<CardBuf*>&);
 }

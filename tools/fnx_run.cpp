@@ -1055,12 +1055,12 @@ static int lanes_decode(fnx::Model& m, const fnx::Mtp* mtp, int n, const std::ve
     const int LK = (int) fnx::env_int("FNX_BDECODE_LK", 15);
     if (n < 1 || K < 1 || K + 1 > fnx::MAXT) { std::fprintf(stderr, "lanes_decode: N >= 1, FNX_BDECODE_K 1..%d\n", fnx::MAXT - 1); return 2; }
     if (fnx::batch_drafts() == fnx::BatchDrafts::off) { std::fprintf(stderr, "lanes_decode: FNX_BATCH_DRAFTS is 0\n"); return 2; }
-#if FNX_DS41
-    const int turn=128803;
-    std::vector<int> eos{1};
-#elif FNX_NANO
+#if FNX_NANO
     const int turn = 3;                   // [INST]
     std::vector<int> eos{2};              // </s>
+#elif FNX_DS41
+    const int turn = 128803;              // <｜User｜>
+    std::vector<int> eos{1};              // <｜end▁of▁sentence｜>
 #else
     const int turn = 248045;
     std::vector<int> eos{248044, 248046};
@@ -1225,17 +1225,21 @@ extern "C" int fnx_run_cmd(fnx::Model* model, int argc, char** argv) {
     // FNX_MAX_CTX: the context the engine allocates for (default 4096); FNX_LANES: lanes the K/V pool has room for
     std::optional<fnx::Mtp> mtp_mode;   // mode mtp's draft layer, made before the engine
     if (mode == "mtp" && argc >= 7) mtp_mode.emplace(m, argv[3], argc > 7 ? argv[7] : "");
-    // lanes_decode's draft layer (FNX_DRAFT_VOCAB: Flash-Next's draft vocabulary; Nano's draft head reads the whole one),
-    // before its engines
     if (mode == "lanes_decode") {
         if (argc < 6) { std::fprintf(stderr, "lanes_decode needs DRAFT N RUN [RUN...]\n"); return 2; }
-        const char* dv = std::getenv("FNX_DRAFT_VOCAB");
-#if !FNX_DS41
-        mtp_mode.emplace(m, argv[3], dv ? dv : (FNX_NANO ? "" : FNX_DIR "/data/draft_vocab_en.bin"));
+        const fnx::Mtp* mtp = nullptr;
+#if FNX_DS41
+        const std::string draft = argv[3];
+        if (draft != "none" && draft != "lookup")
+            throw std::runtime_error("ds41 lanes_decode: DRAFT must be none or lookup");
+        if (draft == "lookup" && fnx::batch_drafts() != fnx::BatchDrafts::lookup)
+            throw std::runtime_error("ds41 lanes_decode: DRAFT=lookup needs FNX_BATCH_DRAFTS=lookup");
 #else
-        (void)dv;
+        const char* dv = std::getenv("FNX_DRAFT_VOCAB");
+        mtp_mode.emplace(m, argv[3], dv ? dv : (FNX_NANO ? "" : FNX_DIR "/data/draft_vocab_en.bin"));
+        mtp = &*mtp_mode;
 #endif
-        return lanes_decode(m, mtp_mode ? &*mtp_mode : nullptr, std::atoi(argv[4]), std::vector<std::string>(argv + 5, argv + argc));
+        return lanes_decode(m, mtp, std::atoi(argv[4]), std::vector<std::string>(argv + 5, argv + argc));
     }
     fnx::Engine e(m, (int) fnx::env_int("FNX_MAX_CTX", 4096),
                   (int) fnx::env_int("FNX_LANES", 1));

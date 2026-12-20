@@ -71,6 +71,8 @@ static __global__ void sum(StageRing r, float* x, int T, const unsigned* tagp, i
 // Call numbers are the layer's 2*l and 2*l+1. Tags are nonzero and <=
 // 0xffffff; clear both sets with all peers idle before restarting the tag.
 inline void stage_sum(const StageRing& r, float* x, int T, const unsigned* tag, int call, cudaStream_t st) {
+    // ds41 WP9d: one-card stages need no collective (pair3 range check).
+    if(r.count==1 && r.card==0 && T>=1 && T<=MAXT)return;
     if ((r.count != 2 && r.count != 4) || r.card < 0 || r.card >= r.count || T < 1 || T > MAXT ||
         call < 0 || call >= 255 || !r.in || !r.ag || !r.next_in || !r.next_ag || !r.err || !tag || !x)
         throw std::runtime_error("ds41 stage ring: invalid geometry or buffers");

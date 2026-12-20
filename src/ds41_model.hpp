@@ -201,7 +201,7 @@ struct LoadPlan {
 LoadPlan load_plan(const Plan&, const Gguf&, int context = 0, int lanes = 0, const std::vector<ExpertId>& ranked = {});
 // Diagnostic prefix on two physical cards. It retains the checked model contract,
 // but recomputes every byte count for this split before the ordinary loader runs.
-Plan prefix_plan(const Plan&, const Gguf&, int hi);
+Plan prefix_plan(const Plan&, const Gguf&, int hi, int cut=0, bool one=false);
 // Borrowed mappings: the Gguf objects must outlive this view. No table pages are faulted at construction.
 struct EngramView {
     explicit EngramView(const Plan&, const Gguf& main, const Gguf* donor);
@@ -246,6 +246,7 @@ struct LoadedCard {
 };
 class CardLoader {
    public:
+    // ds41 WP9d: stage=-1 loads every stage in logical card order.
     CardLoader(const LoadPlan&, const Gguf&, int stage, const std::vector<int>& devices);
     ~CardLoader();
     CardLoader(const CardLoader&) = delete;

@@ -1,6 +1,7 @@
 #include "ds41_runtime.hpp"
 #include "quant_host.hpp"
 #include "env.hpp"
+#include "pipe.hpp"
 #include <cuda_runtime.h>
 #include <fcntl.h>
 #include <pthread.h>
@@ -148,7 +149,7 @@ struct ColdStager {
     const Tensor* mats[NL][3] = {};
 
     ColdStager(const Gguf& gg, const LoadPlan& p, int entries, int threads, size_t pc_budget) : g(gg), budget(pc_budget) {
-        for (int l = 0; l < p.model.stages[0].hi; ++l)
+        for (int l = 0; l < p.model.stages.back().hi; ++l)
             for (int m = 0; m < 3; ++m)
                 mats[l][m] = &g.t("blk." + std::to_string(l) + ".ffn_" + (m == 0 ? "gate" : m == 1 ? "up" : "down") + "_exps.weight");
         for (int s = 0; s < g.shards(); ++s) fds.push_back(::open(g.shard_path(s).c_str(), O_RDONLY | O_CLOEXEC));
@@ -317,7 +318,7 @@ void print_budget(const Runtime& r, const Gguf& g, size_t pc_budget, bool droppe
         }
     }
     if (!r.stager) {
-        size_t nc = 0; for (int l = 0; l < r.plan.model.stages[0].hi; ++l) for (int e = 0; e < NEXP; ++e) nc += !r.plan.resident[l][e];
+        size_t nc = 0; for (int l = 0; l < r.plan.model.stages.back().hi; ++l) for (int e = 0; e < NEXP; ++e) nc += !r.plan.resident[l][e];
         for (const auto& c : cards) pinned += c.expert * (r.mode == Backing::FULL ? nc : size_t(MAXT * TOPK));
     }
     std::set<const Tensor*> tabs; size_t engram = 0;
@@ -365,9 +366,19 @@ std::shared_ptr<Runtime> make_runtime(const Gguf& g, int prefix) {
     // ds41 WP11b: validate the draft contract against this trunk before upload.
     std::unique_ptr<Gguf> ds;Layout dl;
     if(const char* path=std::getenv("FNX_DSPARK")){ds=std::make_unique<Gguf>(path);dl=layout_of(*ds);}
-    auto p=plan(ml,&el,ds?&dl:nullptr,stages_for(4,L0_DEFAULT));
-    if (prefix) p=prefix_plan(p,g,prefix);
-    else if (NCARD != 4) throw std::runtime_error("ds41: six-card execution needs WP5's stage transport; use four cards or the two-card prefix checker");
+    // ds41 WP9d: the loader and shared scheduler use exactly the same cut.
+    int cut=L0_DEFAULT;
+    if(!prefix){
+        stages_default()=NCARD==6?"0-3:0-27,4-5:27-40":"";
+        const auto& t=stages();
+        if(NCARD==6){
+            if(t.n!=2||t.st[0].nc!=4||t.st[1].nc!=2||t.st[0].hi<21)
+                throw std::runtime_error("ds41: six cards need 4+2 stages with L0 in 21..39 (source-20 transport)");
+            cut=t.st[0].hi;
+        }else if(NCARD!=4||t.on())throw std::runtime_error("ds41: full Engine supports four cards or six as 4+2 stages");
+    }
+    auto p=plan(ml,&el,ds?&dl:nullptr,stages_for(prefix?4:NCARD,cut));
+    if (prefix) p=prefix_plan(p,g,prefix,int(env_int("FNX_DS41_RANGE_CUT",0)),env_int("FNX_DS41_RANGE_ONE",0)!=0);
     // Pinned mappings and graph executables consume VRAM outside the loader arena.
     for (auto& c:p.cards) c.usable -= size_t(prefix?256:1024)<<20;
     // ds41 WP11b: reserve the whole drafter (head/embedding included) before
@@ -378,7 +389,7 @@ std::shared_ptr<Runtime> make_runtime(const Gguf& g, int prefix) {
     const int n=int(p.cards.size());
     r->host_gu.resize(n,std::vector<const char*>(NL*NEXP)); r->host_dn=r->host_gu;
     size_t nc=0;
-    for (int l=0;l<p.stages[0].hi;++l) for(int e=0;e<NEXP;++e) nc+=!r->plan.resident[l][e];
+    for (int l=0;l<p.stages.back().hi;++l) for(int e=0;e<NEXP;++e) nc+=!r->plan.resident[l][e];
     // ring: the same number of entries on every card (every card misses the same experts), at least a layer's most
     // distinct misses, at most the cold set
     size_t per_slice=0; for (const auto& c:p.cards) per_slice+=c.expert;
@@ -405,7 +416,7 @@ std::shared_ptr<Runtime> make_runtime(const Gguf& g, int prefix) {
         r->backing.push_back(h);
         if (r->mode==Backing::FULL) {
             size_t i=0;
-            for(int l=0;l<p.stages[0].hi;++l)for(int e=0;e<NEXP;++e)if(!r->plan.resident[l][e]) {
+            for(int l=p.stages[c.stage].lo;l<p.stages[c.stage].hi;++l)for(int e=0;e<NEXP;++e)if(!r->plan.resident[l][e]) {
                 char* at=(char*)h+i++*c.expert; expert_slice(g,c,l,e,at,at+gu);
                 r->host_gu[k][l*NEXP+e]=at; r->host_dn[k][l*NEXP+e]=at+gu;
             }
@@ -415,7 +426,7 @@ std::shared_ptr<Runtime> make_runtime(const Gguf& g, int prefix) {
     // The load's reads fault the weights' pages in from this thread: prefer the cards' node while it runs.
     std::set<int> nodes; for(int k=0;k<n;++k)nodes.insert(device_node(k));
     const bool pref = nodes.size()==1 && *nodes.begin()>=0 && prefer_node(*nodes.begin());
-    r->loader=std::make_unique<CardLoader>(r->plan,g,0,devices);
+    r->loader=std::make_unique<CardLoader>(r->plan,g,-1,devices);
     if (pref) prefer_node(-1);
     // Everything uploaded is in VRAM; what the run reads again (cold slices, embedding rows) faults back on demand.
     if (drop_loaded) for(int sh=0;sh<g.shards();++sh){

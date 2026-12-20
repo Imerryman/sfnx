@@ -359,6 +359,9 @@ private:
         double embed_ms = 0, capture_ms = 0, launch_ms = 0;
     };
     struct SlotHost {                          // a slot's page-locked inputs and results
+#if FNX_DS41
+        float* ple = nullptr;                  // ds41 WP9d: Engram inputs survive another group's launch
+#endif
         float* R0 = nullptr;                   // its rows' embeddings, MAXT rows of ROW_W
         int* ctl = nullptr;                    // [2]
         int* seq = nullptr;                    // its hand-off number

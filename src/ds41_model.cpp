@@ -975,26 +975,30 @@ Slice slice_of(const Tensor& t, const Want& w, const CardPlan& c, int expert = -
     return s;
 }
 }  // namespace
-Plan prefix_plan(const Plan& base, const Gguf& g, int hi) {
+Plan prefix_plan(const Plan& base, const Gguf& g, int hi, int cut, bool one) {
+    if(cut && (cut<21 || cut>=hi))throw std::runtime_error("ds41 range stages: cut must be in 21..HI-1");
     if (hi < 1 || hi > NL) throw std::runtime_error("ds41 prefix: hi outside 1..40");
     Plan p = base;
     p.stages.resize(1);
     auto& st = p.stages[0];
     st = StagePlan{};
-    st.hi = hi; st.ncard = 2; st.head = hi == NL; st.experts = int64_t(hi) * NEXP;
-    p.cards.resize(2);
+    st.hi = cut?cut:hi; st.ncard = (one||cut)?1:2; st.head = !cut && hi == NL; st.experts = int64_t(st.hi) * NEXP;
+    if(cut){StagePlan tail;tail.lo=cut;tail.hi=hi;tail.card0=1;tail.ncard=1;tail.head=hi==NL;tail.experts=int64_t(hi-cut)*NEXP;
+        tail.rows_from={20};tail.picks_from={p.blocks[cut].idx_src};tail.candidates=true;p.stages.push_back(tail);}
+    p.cards.resize(one&&!cut?1:2);
     Contract ct;
     ct.add("output.weight", Ty::DENSE, {N, VOCAB}, Share::VOCAB, -1);
     ct.add("output_norm.weight", Ty::F32, {N}, Share::COPY, -1);
     for (int l = 0; l < hi; ++l) block_tensors(ct, name_of(l, ""), p.blocks[l], l, false);
-    for (int k = 0; k < 2; ++k) {
-        auto& c = p.cards[k]; c = CardPlan{};
+    for (int k = 0; k < int(p.cards.size()); ++k) {
+        const auto& range=p.stages[cut?k:0];
+        auto& c = p.cards[k]; c = CardPlan{};c.stage=cut?k:0;
         c.dev = k; c.node = 1; c.vram = size_t(16) << 30;
         c.usable = usable_vram({k, 1, c.vram});
-        c.g0 = 4*k; c.g1 = 4*(k+1); c.fb0 = 36*k; c.fb1 = 36*(k+1);
-        if (st.head) { c.v0 = k*VOCAB/2; c.v1 = (k+1)*VOCAB/2; }
+        c.g0 = range.ncard==1?0:4*k; c.g1 = range.ncard==1?8:4*(k+1); c.fb0 = range.ncard==1?0:36*k; c.fb1 = range.ncard==1?72:36*(k+1);
+        if (range.head) { c.v0 = range.ncard==1?0:k*VOCAB/2; c.v1 = range.ncard==1?VOCAB:(k+1)*VOCAB/2; }
         for (const auto& [name, w] : ct.w) {
-            if (w.layer < 0 && !st.head) continue;
+            if (w.layer < 0 ? !range.head : w.layer<range.lo || w.layer>=range.hi) continue;
             const auto* t = g.find(name); if (!t) continue;
             const auto s = slice_of(*t, w, c);
             if (w.share == Share::EXPERT) continue;
@@ -1002,7 +1006,7 @@ Plan prefix_plan(const Plan& base, const Gguf& g, int hi) {
             else if (w.share == Share::COPY) c.copied += s.bytes;
             else c.sliced += s.bytes;
         }
-        c.expert = size_t(EXPERT_BYTES)/2;
+        c.expert = size_t(EXPERT_BYTES)/range.ncard;
     }
     return p;
 }
@@ -1206,16 +1210,18 @@ uint64_t checksum(const uint8_t* p, size_t n) {
 }
 }  // namespace
 CardLoader::CardLoader(const LoadPlan& p, const Gguf& g, int stage, const std::vector<int>& devices) {
-    const auto& st = p.model.stages.at(stage);
-    if ((int)devices.size() != st.ncard) throw std::runtime_error("ds41 load: stage device count mismatch");
+    // ds41 WP9d: -1 loads both in-process stages in logical card order.
+    const int card0=stage<0?0:p.model.stages.at(stage).card0;
+    const int ncard=stage<0?int(p.model.cards.size()):p.model.stages.at(stage).ncard;
+    if ((int)devices.size() != ncard) throw std::runtime_error("ds41 load: stage device count mismatch");
     std::set<int> unique(devices.begin(), devices.end());
     if (unique.size() != devices.size()) throw std::runtime_error("ds41 load: duplicate device");
     try {
         cards.reserve(devices.size());
-        for (int i = 0; i < st.ncard; ++i) {
+        for (int i = 0; i < ncard; ++i) {
             cards.emplace_back();
             auto& c = cards.back();
-            c.logical = st.card0 + i;
+            c.logical = card0 + i;
             c.device = devices[i];
             c.memory = p.memory[c.logical];
             c.slot_of.assign(NL * NEXP, -1);
