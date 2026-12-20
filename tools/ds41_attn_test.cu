@@ -15,6 +15,34 @@ void grids() {
         close(dx.get(), want, 0, 0, "activation grid exact");
     }
 }
+// Each grid's scale is a power of two set by amax/448 or amax/6, so an amax of exactly
+// den*2^k sits on the step: ceil(log2) must keep 2^k there and take 2^(k+1) one float
+// above it. The sweep crosses each grid's own floor (1e-4, 6*2^-9, 6*2^-126).
+void grids_boundaries() {
+    struct Kind {
+        da::Grid g;
+        dr::Round r;
+        float den;
+        int block, low, high;
+    };
+    for (Kind k : {Kind{da::Grid::WindowFP8, dr::Round::WindowFP8, 448.f, 32, -23, 4},
+                   Kind{da::Grid::CompressedFP4, dr::Round::CompressedFP4, 6.f, 16, -11, 4},
+                   Kind{da::Grid::IndexFP4, dr::Round::IndexFP4, 6.f, 32, -127, 4}}) {
+        std::vector<float> x;
+        for (int e = k.low; e <= k.high; ++e) {
+            float top = std::ldexp(k.den, e);
+            for (float amax : {std::nextafter(top, 0.f), top, std::nextafter(top, INFINITY)})
+                for (int sgn : {-1, 1}) // amax comes from |x|, and the sign must not matter
+                    for (int i = 0; i < k.block; ++i)
+                        x.push_back(i ? sgn * amax * float(i) / float(2 * k.block) : sgn * amax);
+        }
+        auto want = x;
+        dr::round_activation(want.data(), int(want.size()), k.r);
+        Buf<float> dx(x);
+        da::round(dx.p, int(x.size()), 1, k.g, 0);
+        close(dx.get(), want, 0, 0, "grid scale on and beside powers of two");
+    }
+}
 void projections() {
     constexpr int T = 3, in = 37, rank = 1280, heads = 8;
     auto x = randoms(T * in, .1), a = randoms(rank * in, .1), b = randoms(heads * 512 * rank, .1);
@@ -215,6 +243,23 @@ void caches_and_attention(int ratio) {
             require(std::equal(expect.begin(), expect.end(), pp.begin() + t * 512), "score to selection");
         }
     }
+    // A non-null counts[] is how a tiled caller bounds its own candidate list: columns at
+    // or past counts[t] score -inf, the rest match an unbounded call bit for bit.
+    da::index_scores(diq.p, diw.p, irr.p, ratio, nullptr, nullptr, scores.p, STRIDE, IT, 0);
+    auto full = scores.get();
+    std::vector<int> lim = {0, 25, STRIDE - 3}; // one empty lane, one cut short, one past visibility
+    Buf<int> dlim(lim);
+    da::index_scores(diq.p, diw.p, irr.p, ratio, nullptr, dlim.p, scores.p, STRIDE, IT, 0);
+    auto cut = scores.get();
+    int bounded = 0;
+    for (int t = 0; t < IT; ++t)
+        for (int j = 0; j < STRIDE; ++j) {
+            float got = cut[size_t(t) * STRIDE + j], all = full[size_t(t) * STRIDE + j];
+            require(j < lim[t] ? got == all : got == -INFINITY, "index scores bounded by counts");
+            bounded += j >= lim[t] && all > -INFINITY;
+        }
+    require(bounded > 0, "counts bound must cut scored columns");
+    std::cout << "index scores bounded by counts (" << bounded << " columns dropped) PASS\n";
     // Decode, a mixed six-row window, and a prompt tile share the same descriptor API.
     for (int T : {1, 3, 6, 129}) {
         int groups = T == 1 ? 4 : (T == 6 ? 2 : 1), heads = groups * 8;
@@ -312,6 +357,103 @@ void caches_and_attention(int ratio) {
         check(cudaStreamDestroy(stream));
     }
 }
+// A selection shipped between layers can name a compressed row the query may not see: a
+// shorter lane's visibility, or a half-group that has not completed. Every record under
+// 300 here holds a real row, so an id at or past (pos+1)/ratio must change nothing; with
+// the guard read as > the kernel would attend a later row and the answer would move.
+void stale_selection(int ratio) {
+    constexpr int P = 300, SLOTS = 512, NP = 2, TQ = 3, heads = 8;
+    Buf<da::Window> ring(SLOTS);
+    Buf<float> raw_a(SLOTS * 512), raw_g(SLOTS * 512);
+    Buf<da::Compressed> c(NP * 256);
+    Buf<da::IndexKey> key(NP * 256);
+    std::vector<da::Compressed*> cp(NP);
+    std::vector<da::IndexKey*> kp(NP);
+    for (int j = 0; j < NP; ++j) {
+        cp[j] = c.p + j * 256;
+        kp[j] = key.p + j * 256;
+    }
+    Buf<da::Compressed*> dc(cp);
+    Buf<da::IndexKey*> dk(kp);
+    std::vector<da::Row> rows(P);
+    for (int p = 0; p < P; ++p)
+        rows[p] = {p, ring.p, raw_a.p, raw_g.p, dc.p, dk.p};
+    Buf<da::Row> rr(rows);
+    auto a = randoms(P * 512), g = randoms(P * 512, 3), win = randoms(P * 512);
+    std::vector<float> norm(512, 1), latent(P * 512);
+    dr::Compressor cpu(ratio);
+    for (int p = 0; p < P; ++p) {
+        auto v = cpu.append(p, a.data() + p * 512, g.data() + p * 512, norm.data());
+        if (!v.empty())
+            std::copy(v.begin(), v.end(), latent.begin() + p * 512);
+    }
+    Buf<float> aa(a), gg(g), nn(norm), lat(latent), ww(win);
+    // P < SLOTS: one launch writes each ring slot and each record once, so every row of
+    // the lane exists while a query at an earlier position sees only part of it.
+    da::compress(aa.p, gg.p, nn.p, lat.p, rr.p, SLOTS, ratio, P, 0);
+    da::compressed_store(lat.p, rr.p, ratio, P, 0);
+    da::window_store(ww.p, rr.p, SLOTS, P, true, 0);
+    const int qp[TQ] = {127, 200, 299};
+    std::vector<da::Row> query(TQ);
+    std::vector<int> select(TQ * 512, -1);
+    for (int t = 0; t < TQ; ++t) {
+        int n = (qp[t] + 1) / ratio, w = 0;
+        query[t] = rows[qp[t]];
+        for (int j = 0; j < std::min(n, 40); ++j)
+            select[t * 512 + w++] = j;
+        select[t * 512 + w++] = n - 1; // the newest visible record stays in
+        select[t * 512 + w++] = n;      // the first invisible one: >= must skip it
+        select[t * 512 + w++] = n + 7;  // a real later row this query may not read
+        select[t * 512 + w] = 500;      // an untouched page slot inside the pages
+    }
+    Buf<da::Row> rq(query);
+    Buf<int> se(select);
+    auto q = randoms(TQ * heads * 512, .2);
+    std::vector<float> sink(heads);
+    for (int h = 0; h < heads; ++h)
+        sink[h] = h == 0 ? 2.f : float(h - 4); // near the row scores, so rows still carry weight
+    Buf<float> dq(q), ds(sink), part(da::part_floats(TQ, 1)), out(TQ * heads * 512);
+    da::attention(dq.p, ds.p, rq.p, SLOTS, ratio, se.p, part.p, out.p, 1, TQ, 0);
+    auto got = out.get();
+    auto hist = ring.get();
+    auto gc = c.get();
+    auto oracle = [&](bool mask) {
+        std::vector<float> want;
+        for (int t = 0; t < TQ; ++t) {
+            int p = qp[t], n = (p + 1) / ratio;
+            std::vector<dr::Vec> storage;
+            for (int j = std::max(0, p - 127); j <= p; ++j) {
+                storage.emplace_back(512);
+                for (int d = 0; d < 512; ++d)
+                    storage.back()[d] = unpack(hist[j], d);
+            }
+            for (int j = 0; j < 512; ++j) {
+                int id = select[t * 512 + j];
+                if (id < 0 || (mask && id >= n))
+                    continue;
+                storage.emplace_back(512);
+                for (int d = 0; d < 512; ++d)
+                    storage.back()[d] = unpack(gc[id], d);
+            }
+            std::vector<const float*> ptr;
+            for (auto& v : storage)
+                ptr.push_back(v.data());
+            for (int h = 0; h < heads; ++h) {
+                auto o = dr::sparse_attn(q.data() + (t * heads + h) * 512, ptr, sink[h]);
+                want.insert(want.end(), o.begin(), o.end());
+            }
+        }
+        return want;
+    };
+    close(got, oracle(true), 3e-6, 2e-5, "selected rows past visibility ignored");
+    // Teeth: reading those same ids unmasked has to move the answer, or the check is empty.
+    auto loose = oracle(false);
+    float mx = 0;
+    for (size_t i = 0; i < got.size(); ++i)
+        mx = std::max(mx, std::abs(got[i] - loose[i]));
+    require(mx > 1e-5f, "stale rows must change the answer once read");
+    std::cout << "reading stale selections would move output by " << mx << " (ratio " << ratio << ")\n";
+}
 void wrap_and_replay() {
     constexpr int P = 260, S = 256;
     auto a = randoms(P * 512), g = randoms(P * 512, 2), w = randoms(P * 512);
@@ -382,10 +524,13 @@ int main() {
         require(rejected, "uninitialized frequency table must fail before launch");
         da::init();
         grids();
+        grids_boundaries();
         projections();
         wrap_and_replay();
         caches_and_attention(1);
         caches_and_attention(2);
+        stale_selection(1);
+        stale_selection(2);
         check(cudaDeviceSynchronize());
         std::cout << "ds41_attn_test: PASS\n";
         return 0;

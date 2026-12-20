@@ -79,11 +79,58 @@ void test_candidates() {
     }
     std::cout << "candidate top-2048: ties, forced newest, partial blocks PASS\n";
 }
+// A caller that sizes blocks below ceil(visible/8) must lose the newest blocks, not hand
+// top() a row count larger than its stride (blocks=2048 for a lane at pos 300000 read
+// ~35k floats past every row of bs). The clamped list still selects normally.
+void test_candidates_clamped() {
+    constexpr int T = 2, STRIDE = 32768, B = 3000;
+    auto s = randoms(STRIDE * T);
+    std::vector<da::Row> rows(T);
+    rows[0].pos = STRIDE - 1; // 4096 blocks needed, only B were reserved
+    rows[1].pos = 8 * B - 9;  // 2999 blocks: the newest one still fits
+    Buf<da::Row> rr(rows);
+    Buf<float> ss(s), bs(B * T);
+    Buf<int> nb(T), out(T * 2048);
+    da::candidate_scores(ss.p, rr.p, bs.p, nb.p, STRIDE, B, T, 0);
+    da::top(bs.p, nullptr, nb.p, B, 2048, out.p, T, 0); // n[t] must stay inside each bs row
+    check(cudaDeviceSynchronize());
+    auto gb = bs.get();
+    auto gn = nb.get();
+    auto got = out.get();
+    for (int t = 0; t < T; ++t) {
+        int n = rows[t].pos + 1, need = (n + 7) / 8, keep = std::min(need, B);
+        require(gn[t] == keep, "candidate count clamped to blocks");
+        std::vector<float> block(B, -INFINITY);
+        for (int b = 0; b < B; ++b)
+            for (int j = 8 * b; j < std::min(n, 8 * b + 8); ++j)
+                block[b] = std::max(block[b], s[t * STRIDE + j]);
+        if (need <= B)
+            block[need - 1] = INFINITY; // pinned only while the newest block is in the list
+        for (int b = 0; b < keep; ++b)
+            require(gb[size_t(t) * B + b] == block[b], "clamped candidate maxima");
+        std::vector<int> idx(keep);
+        std::iota(idx.begin(), idx.end(), 0);
+        std::sort(idx.begin(), idx.end(), [&](int a, int b) {
+            return block[a] > block[b] || (block[a] == block[b] && a < b);
+        });
+        std::vector<int> want;
+        for (int b : idx)
+            if (block[b] > -INFINITY && want.size() < 2048)
+                want.push_back(b);
+        std::sort(want.begin(), want.end());
+        want.resize(2048, -1);
+        require(std::equal(want.begin(), want.end(), got.begin() + t * 2048), "clamped candidate selection");
+        bool newest = std::binary_search(got.begin() + t * 2048, got.begin() + t * 2048 + 2048, need - 1);
+        require(newest == (need <= B), "newest block pinned only when it fits");
+    }
+    std::cout << "candidate blocks: under-sized list clamped in bounds PASS\n";
+}
 int main() {
     try {
         da::init();
         test_top();
         test_candidates();
+        test_candidates_clamped();
         check(cudaDeviceSynchronize());
         std::cout << "ds41_top_test: PASS\n";
         return 0;
