@@ -11,6 +11,7 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -60,7 +61,18 @@ int child(const std::string& path, uint64_t id) {
                 usleep(1500 * 1000);
                 continue;
             }
-            if (!m.w.empty() && (m.w[0] & 1)) {
+            if (kind == PK_COMMIT_ROWS) {
+                const auto keep = m.get_list();
+                m.done();
+                PipeMsg o;
+                o.put_list(keep);
+                ch.reply(PK_TOKENS, num, o);
+            } else if (kind == PK_WINDOW && !m.w.empty() && m.w[0] == 2) {
+                const int wk = m.get(), seq = m.get();
+                const auto lanes = m.get_list(), counts = m.get_list(), tokens = m.get_list();
+                m.done();
+                ch.reply(PK_TOKENS, num, pipe_window(wk, (unsigned) seq, lanes, counts, tokens));
+            } else if (!m.w.empty() && (m.w[0] & 1)) {
                 PipeMsg o;
                 for (size_t i = m.w.size(); i-- > 0;) o.w.push_back(m.w[i] + 1);
                 ch.reply(PK_TOKENS, num, o);
@@ -96,7 +108,7 @@ int main() {
             const int n = (int) (rng() % 3 == 0 ? rng() % 60000 : rng() % 40);
             for (int i = 0; i < n; ++i) m.w.push_back((int32_t) rng());
             words += n;
-            const uint64_t num = r->post(PK_WINDOW, m);
+            const uint64_t num = r->post(800, m);
             if (n && (m.w[0] & 1)) {
                 PipeMsg o = r->wait(num, PK_TOKENS);
                 bool same = o.w.size() == m.w.size();
@@ -111,12 +123,36 @@ int main() {
             PipeMsg m;
             m.put(2 * i + 1);
             m.put(100 + i);
-            n3[i] = r->post(PK_WINDOW, m);
+            n3[i] = r->post(800, m);
         }
         for (int i : {2, 0, 1}) {
             PipeMsg o = r->wait(n3[i], PK_TOKENS);
             check(o.w.size() == 2 && o.w[0] == 101 + i && o.w[1] == 2 * i + 2, "an answer waited for out of order is its own");
         }
+        // Real command encoders and the worker's counted-list decoder, through both rings.
+        // MAXT one-row lanes, then draft windows with every possible number of lanes and
+        // MAXT rows in all; the list length must precede every keep count.
+        for (int nl = 1; nl <= MAXT; ++nl) {
+            std::vector<int> lanes((size_t) nl), counts((size_t) nl, 1);
+            for (int i = 0; i < nl; ++i) lanes[(size_t) i] = i;
+            counts.back() += MAXT - nl;
+            std::vector<int> tokens((size_t) MAXT);
+            for (int i = 0; i < MAXT; ++i) tokens[(size_t) i] = 1000 + i;
+            const PipeMsg w = pipe_window(2, (unsigned) nl, lanes, counts, tokens);
+            check(w.w.size() == (size_t) (5 + 2 * nl + MAXT), "window size includes three length words");
+            PipeMsg out = r->wait(r->post(PK_WINDOW, w), PK_TOKENS);
+            check(out.w == w.w, "maximum-row window round trip with " + std::to_string(nl) + " lanes");
+            for (int accepted : {0, 1, 2, MAXT}) {
+                auto keep = counts;
+                for (int& k : keep) k = std::min(k, accepted);
+                const PipeMsg c = pipe_commit_rows(keep);
+                check(c.w.size() == (size_t) nl + 1, "commit size includes the lane count");
+                PipeMsg back = r->wait(r->post(PK_COMMIT_ROWS, c), PK_TOKENS);
+                check(back.get_list() == keep, "commit round trip with " + std::to_string(nl) + " lanes");
+                back.done();
+            }
+        }
+        std::printf("window/commit payloads: 1..%d lanes, %d rows including drafts, zero/one/multiple/all accepted: ok\n", MAXT, MAXT);
         r->chan.wait([&] { return pipe_ld(&r->chan.hdr()->done) >= r->chan.posted(); }, "the child's last command", 30);
         r->post(PK_STOP, PipeMsg{});
         int st = 0;
@@ -137,7 +173,7 @@ int main() {
         try {
             PipeMsg q;
             q.put(3);
-            (void) r->wait(r->post(PK_WINDOW, q), PK_TOKENS, 30);
+            (void) r->wait(r->post(800, q), PK_TOKENS, 30);
         } catch (const std::exception& e) {
             threw = std::strstr(e.what(), "the test's reason, command 1") != nullptr;
             if (!threw) std::printf("  (it said: %s)\n", e.what());
@@ -160,7 +196,7 @@ int main() {
             r->post(901, q);
             PipeMsg a;
             a.put(5);
-            (void) r->wait(r->post(PK_WINDOW, a), PK_TOKENS, 0.5);
+            (void) r->wait(r->post(800, a), PK_TOKENS, 0.5);
         } catch (const std::exception& e) {
             late = std::strstr(e.what(), "0 s waiting for") != nullptr || std::strstr(e.what(), "waiting for") != nullptr;
         }
@@ -172,7 +208,7 @@ int main() {
         try {
             PipeMsg q;
             q.put(7);
-            (void) r->wait(r->post(PK_WINDOW, q), PK_TOKENS, 30);
+            (void) r->wait(r->post(800, q), PK_TOKENS, 30);
         } catch (const std::exception& e) {
             gone = std::strstr(e.what(), "is gone") != nullptr;
             if (!gone) std::printf("  (it said: %s)\n", e.what());

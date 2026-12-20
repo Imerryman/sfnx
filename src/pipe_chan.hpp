@@ -120,6 +120,22 @@ struct PipeMsg {
     }
 };
 
+// A commit carries a counted list, just as the stage worker's get_list expects. At most MAXT lanes
+// can share a window; the length word is in addition to their keep counts (draft rows included).
+inline PipeMsg pipe_commit_rows(const std::vector<int>& keep) {
+    PipeMsg m;
+    m.put_list(keep);
+    return m;
+}
+
+inline PipeMsg pipe_window(int kind, unsigned seq, const std::vector<int>& lanes, const std::vector<int>& counts,
+                           const std::vector<int>& tokens) {
+    PipeMsg m;
+    m.put(kind), m.put((int) seq);
+    m.put_list(lanes), m.put_list(counts), m.put_list(tokens);
+    return m;
+}
+
 // what both processes' builds must agree on (each fills it from its own constants; the first's goes in the header)
 struct PipeLayout {
     int32_t d = 0, maxt = 0, nl = 0, row_bytes = 0;      // compile-time: the row, the window, the layers

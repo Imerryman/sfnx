@@ -489,12 +489,7 @@ void Engine::stage_part(StageWin& w, int s) {
             if (o.id && o.id < w.id && o.finished)
                 throw std::runtime_error("pipe: window " + std::to_string(w.id) + " would go to the last stage's process before window " + std::to_string(o.id) +
                                          " is committed (with two processes, commit a window before finishing the next)");
-        PipeMsg m;
-        m.put((int) w.kind);
-        m.put((int) w.seq);
-        m.put_list(w.lanes);
-        m.put_list(w.counts);
-        m.put_list(w.tokens);
+        PipeMsg m = pipe_window((int) w.kind, w.seq, w.lanes, w.counts, w.tokens);
         w.cmd = remote_->post(PK_WINDOW, m);
         return;
     }
@@ -701,7 +696,7 @@ void Engine::stage_commit(StageWin& w, const std::vector<int>& keep) {
     sched_->committed(w.id);
     if (sync_rows_ == w.id) sync_rows_ = 0;
     w = StageWin{};
-    if (remote_next()) remote_post(PK_COMMIT_ROWS, keep);   // ds41 WP5b: the last stage's process commits alike
+    if (remote_next()) remote_->post(PK_COMMIT_ROWS, pipe_commit_rows(keep));   // ds41 WP5b: the last stage's process commits alike
     if (rec_on()) rec_line("K " + rec_ints(keep));
 }
 
