@@ -186,6 +186,17 @@ CpuPool::CpuPool(const NumaArena& a, const PoolOpts& o) : a_(a), o_(o), plan_(st
         for (int c : list)
             if (std::find(allowed.begin(), allowed.end(), c) == allowed.end())
                 throw std::runtime_error("CpuPool: part " + std::to_string(p) + ": CPU " + std::to_string(c) + " is not one this process may run on");
+        if (!o.cpus.empty()) {   // the caller's CPUs: one off the part's node runs its workers across QPI from the part's memory
+            std::vector<int> on;
+            if (topo.has_node(pt->node))
+                for (const Core& c : topo.node_cores(pt->node)) on.insert(on.end(), c.cpus.begin(), c.cpus.end());
+            std::string off;
+            for (int c : list)
+                if (std::find(on.begin(), on.end(), c) == on.end()) off += " " + std::to_string(c);
+            if (!off.empty())
+                std::fprintf(stderr, "CpuPool: part %d (node %d): CPU(s)%s are not the node's: those workers read the part's memory across QPI\n", p,
+                             pt->node, off.c_str());
+        }
         list.erase(std::remove(list.begin(), list.end(), o.caller_cpu), list.end());
         pt->nthreads = o.threads > 0 ? o.threads : std::max(1, cores);
         const int nw = pt->nthreads - (p == 0 ? 1 : 0);
@@ -213,6 +224,17 @@ CpuPool::CpuPool(const NumaArena& a, const PoolOpts& o) : a_(a), o_(o), plan_(st
         for (size_t i = 0; i < (size_t) s.n_out / 8; ++i) new (&pt->band_cnt[i]) std::atomic<int>(0);
         for (size_t i = 0; i < E * nb; ++i) new (&pt->blk_cnt[i]) std::atomic<uint8_t>(0);
         part_.push_back(std::move(pt));
+    }
+    // where each part's arena pages are, once: a part read across QPI loses about half its bandwidth, and nothing else
+    // would show it (mbind refused, a first touch that could not pin, memory the node could not give)
+    for (int p = 0; p < P; ++p) {
+        if (a.part_bytes(p) == 0) continue;
+        const Placement pm = a.placement(p, 4096);
+        if (!pm.checked)
+            std::fprintf(stderr, "CpuPool: part %d (node %d): where its arena's pages are could not be checked (%s)\n", p, a.node(p), pm.method.c_str());
+        else if (!pm.ok())
+            std::fprintf(stderr, "CpuPool: part %d (node %d): %zu of %zu sampled arena pages on its node, %zu elsewhere, %zu not faulted in (%s: %s)\n", p,
+                         a.node(p), pm.on_node, pm.pages, pm.elsewhere, pm.absent, pm.method.c_str(), pm.detail.c_str());
     }
     Plan& pl = *plan_;
     pl.lpt.resize((size_t) o.max_ent);
@@ -267,7 +289,8 @@ std::string CpuPool::describe() const {
 }
 
 void CpuPool::worker(int p, int cpu) {
-    pin_self(cpu);   // (checked against the process's CPUs in the constructor)
+    // (checked against the process's CPUs in the constructor; a refusal leaves the worker wherever the kernel runs it)
+    if (!pin_self(cpu)) std::fprintf(stderr, "CpuPool: part %d: a worker could not pin itself to CPU %d\n", p, cpu);
     fp_default();
     Part& Q = *part_[(size_t) p];
     uint32_t seen = 0;
