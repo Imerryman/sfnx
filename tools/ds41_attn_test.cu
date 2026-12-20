@@ -16,8 +16,16 @@ void grids() {
     }
 }
 // Each grid's scale is a power of two set by amax/448 or amax/6, so an amax of exactly
-// den*2^k sits on the step: ceil(log2) must keep 2^k there and take 2^(k+1) one float
-// above it. The sweep crosses each grid's own floor (1e-4, 6*2^-9, 6*2^-126).
+// den*2^k sits on the step: ceil(log2) must keep 2^k there and take 2^(k+1) above it. That step
+// is not one float wide: a F32 log2 rounds back to exactly k for p up to 33 floats above 2^k
+// (empty for |k| <= 4), while kernel.py:22-27's exponent-field rule steps at the first float, so
+// the sweep crosses den*2^k from both sides at 1 and 34 ulps and again mid-octave. The grids' own
+// floors (1e-4, 6*2^-9, 6*2^-126) fall inside it.
+static float uplus(float x, int n) {
+    while (n-- > 0)
+        x = std::nextafter(x, INFINITY);
+    return x;
+}
 void grids_boundaries() {
     struct Kind {
         da::Grid g;
@@ -31,7 +39,7 @@ void grids_boundaries() {
         std::vector<float> x;
         for (int e = k.low; e <= k.high; ++e) {
             float top = std::ldexp(k.den, e);
-            for (float amax : {std::nextafter(top, 0.f), top, std::nextafter(top, INFINITY)})
+            for (float amax : {std::nextafter(top, 0.f), top, uplus(top, 1), uplus(top, 34), 1.5f * top})
                 for (int sgn : {-1, 1}) // amax comes from |x|, and the sign must not matter
                     for (int i = 0; i < k.block; ++i)
                         x.push_back(i ? sgn * amax * float(i) / float(2 * k.block) : sgn * amax);
