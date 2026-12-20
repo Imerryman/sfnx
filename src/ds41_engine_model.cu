@@ -1,12 +1,26 @@
 #include "ds41_runtime.hpp"
 #include "quant_host.hpp"
+#include "env.hpp"
 #include <cuda_runtime.h>
+#include <fcntl.h>
+#include <pthread.h>
+#include <sched.h>
+#include <sys/mman.h>
+#include <sys/syscall.h>
+#include <unistd.h>
 #include <algorithm>
+#include <atomic>
+#include <cctype>
+#include <condition_variable>
 #include <cstring>
 #include <cstdio>
 #include <fstream>
+#include <list>
+#include <mutex>
+#include <set>
 #include <sstream>
 #include <stdexcept>
+#include <thread>
 
 namespace fnx::ds41 {
 namespace {
@@ -19,8 +33,252 @@ std::vector<std::string> paths(const char* text) {
     while (std::getline(f,x,',')) { if (x.empty()) throw std::runtime_error("ds41: empty donor path"); out.push_back(x); }
     return out;
 }
+constexpr size_t MiB = size_t(1) << 20;
+constexpr int MPOL_DEFAULT_ = 0, MPOL_PREFERRED_ = 1;
+// the NUMA node of a CUDA device's PCI function (sysfs), -1 when it does not say
+int device_node(int dev) {
+    char bus[64] = {};
+    if (cudaDeviceGetPCIBusId(bus, sizeof bus, dev) != cudaSuccess) return -1;
+    unsigned dom = 0, b = 0, d = 0, f = 0;
+    if (std::sscanf(bus, "%x:%x:%x.%x", &dom, &b, &d, &f) != 4) return -1;
+    char id[32]; std::snprintf(id, sizeof id, "%04x:%02x:%02x.%x", dom & 0xffffu, b, d, f);
+    std::ifstream in(std::string("/sys/bus/pci/devices/") + id + "/numa_node"); int n = -1;
+    return (in >> n) ? n : -1;
 }
-Runtime::~Runtime() { for (void* p : backing) cudaFreeHost(p); }
+// the calling thread's memory policy: preferred `node` (page cache it faults in lands there), or the default for -1.
+// Docker's seccomp refuses set_mempolicy without CAP_SYS_NICE; the caller reports that and relies on the CPUs.
+bool prefer_node(int node) {
+    unsigned long mask[4] = {0, 0, 0, 0};
+    if (node < 0) return syscall(SYS_set_mempolicy, MPOL_DEFAULT_, nullptr, 0) == 0;
+    mask[node / 64] = 1ul << (node % 64);
+    return syscall(SYS_set_mempolicy, MPOL_PREFERRED_, mask, 256) == 0;
+}
+// the calling thread on node `node`'s CPUs that this process may use (false: none, or refused)
+bool run_on_node(int node) {
+    try {
+        const auto topo = cpu::topology();
+        if (node < 0 || !topo.has_node(node)) return false;
+        cpu_set_t set; CPU_ZERO(&set); int n = 0;
+        for (const auto& c : topo.node_cores(node)) for (int x : c.cpus) { CPU_SET(x, &set); ++n; }
+        return n && pthread_setaffinity_np(pthread_self(), sizeof set, &set) == 0;
+    } catch (const std::exception&) { return false; }
+}
+// a file range's pages out of this process's mapping and out of the page cache (whole pages inside the range only:
+// the neighbours' partial pages stay). The mapping is PROT_READ/MAP_SHARED, so a later read simply faults them back
+void drop_range(const Gguf& g, int shard, int fd, uint64_t off, size_t bytes) {
+    const uint64_t pg = uint64_t(sysconf(_SC_PAGESIZE)), a = (off + pg - 1) / pg * pg, b = (off + bytes) / pg * pg;
+    if (b <= a) return;
+    madvise((void*)(g.shard_base(shard) + a), size_t(b - a), MADV_DONTNEED);
+    posix_fadvise(fd, off_t(a), off_t(b - a), POSIX_FADV_DONTNEED);
+}
+
+// A few threads that copy one host step's slices (the host node's own thread only waits: it is the driver's, on any
+// CPU and policy). Each thread runs on its card's node and prefers it for the pages it faults in.
+class Pool {
+   public:
+    Pool(int n, int node) {
+        for (int i = 0; i < n; ++i) th_.emplace_back([this, node] {
+            const bool cpus = run_on_node(node), mem = prefer_node(node);
+            { std::lock_guard<std::mutex> lk(m_); cpus_ok_ += cpus; mem_ok_ += mem; ++ready_; }
+            ready_cv_.notify_all();
+            work();
+        });
+        std::unique_lock<std::mutex> lk(m_); ready_cv_.wait(lk, [&] { return ready_ == (int)th_.size(); });
+    }
+    ~Pool() { { std::lock_guard<std::mutex> lk(m_); stop_ = true; } cv_.notify_all(); for (auto& t : th_) t.join(); }
+    void run(int n, const std::function<void(int)>& f) {
+        if (n <= 0) return;
+        { std::lock_guard<std::mutex> lk(m_); job_ = &f; count_ = n; next_ = 0; left_ = n; ++gen_; }
+        cv_.notify_all();
+        std::unique_lock<std::mutex> lk(m_); done_cv_.wait(lk, [&] { return left_ == 0; }); job_ = nullptr;
+    }
+    int threads() const { return (int)th_.size(); }
+    int cpus_ok() const { return cpus_ok_; }
+    int mem_ok() const { return mem_ok_; }
+
+   private:
+    void work() {
+        unsigned seen = 0;
+        for (;;) {
+            std::unique_lock<std::mutex> lk(m_);
+            cv_.wait(lk, [&] { return stop_ || (gen_ != seen && next_ < count_); });
+            if (stop_) return;
+            seen = gen_;
+            while (next_ < count_) {
+                const int i = next_++; const auto* f = job_;
+                lk.unlock(); (*f)(i); lk.lock();
+                if (--left_ == 0) done_cv_.notify_all();
+            }
+        }
+    }
+    std::vector<std::thread> th_;
+    std::mutex m_; std::condition_variable cv_, done_cv_, ready_cv_;
+    const std::function<void(int)>* job_ = nullptr;
+    int count_ = 0, next_ = 0, left_ = 0, ready_ = 0, cpus_ok_ = 0, mem_ok_ = 0; unsigned gen_ = 0; bool stop_ = false;
+};
+}  // namespace
+
+// WP9c: the bounded cold backing (FNX_DS41_BACKING=ring). One slab a card, `entries` slices of the card's expert size,
+// on the card's NUMA node, pinned and mapped for every device (cudaHostRegister: the copy kernel reads it as it read
+// WP9b's cudaHostAlloc backing). A slab entry keeps its slice until CLOCK-like reuse needs it, so a miss of a slice
+// still in the slab skips the read. A host step never overwrites an entry its own list uses, and the stream runs it
+// after the previous layer's copy has read the slab, so `entries` >= MAXT*TOPK (a layer's most distinct misses) is
+// always enough. The bytes copied are expert_slice's, the same as the full backing's: only the backing changes.
+struct ColdStager {
+    struct Card;
+    struct Arg { ColdStager* s; int card, layer; };
+    struct Card {
+        int node = -1; size_t entry = 0, dn_off = 0; const CardPlan* plan = nullptr;
+        cpu::NodeMem mem; char* slab = nullptr; bool registered = false, host_alloc = false;
+        int entries = 0, hand = 0; unsigned epoch = 0;
+        std::vector<int> tag; std::vector<unsigned> stamp; std::vector<int> where;
+        int* list = nullptr;                          // pinned: the planned copy list, fetched before the host step
+        const char** tab_gu = nullptr; const char** tab_dn = nullptr;   // pinned [NL*NEXP]: refreshed rows go up
+        std::unique_ptr<Pool> pool;
+        Arg args[NL];
+        std::atomic<unsigned long long> listed{0}, staged{0}, reused{0};
+        std::string fault;
+    };
+    const Gguf& g;
+    std::vector<std::unique_ptr<Card>> cards;
+    // page cache of the slices read: whole experts (gate, up, down of one layer's expert e, every card's part), least
+    // recently read dropped past `budget` bytes (0: never dropped)
+    std::mutex pc_m; size_t budget = 0, cached = 0; std::list<int> lru; std::vector<std::list<int>::iterator> lru_at;
+    std::vector<char> in_lru; std::vector<int> fds; std::atomic<unsigned long long> dropped{0};
+    const Tensor* mats[NL][3] = {};
+
+    ColdStager(const Gguf& gg, const LoadPlan& p, int entries, int threads, size_t pc_budget) : g(gg), budget(pc_budget) {
+        for (int l = 0; l < p.model.stages[0].hi; ++l)
+            for (int m = 0; m < 3; ++m)
+                mats[l][m] = &g.t("blk." + std::to_string(l) + ".ffn_" + (m == 0 ? "gate" : m == 1 ? "up" : "down") + "_exps.weight");
+        for (int s = 0; s < g.shards(); ++s) fds.push_back(::open(g.shard_path(s).c_str(), O_RDONLY | O_CLOEXEC));
+        lru_at.resize(size_t(NL) * NEXP); in_lru.assign(size_t(NL) * NEXP, 0);
+        for (size_t k = 0; k < p.model.cards.size(); ++k) {
+            auto c = std::make_unique<Card>();
+            const auto& cp = p.model.cards[k];
+            c->plan = &cp; c->entry = cp.expert; c->dn_off = 2 * size_t(cp.fb1 - cp.fb0) * 32 * N / 32 * 17;
+            c->node = device_node(int(k)); c->entries = entries;
+            const size_t bytes = c->entry * size_t(entries);
+            if (c->node >= 0) {
+                try {
+                    cpu::AllocOpts o; o.hugetlb = false;   // leave the box's explicit huge page pool alone
+                    c->mem = cpu::node_alloc(bytes, c->node, o); c->slab = (char*)c->mem.p;
+                } catch (const std::exception& e) {
+                    std::fprintf(stderr, "ds41 ring card %zu: node %d slab refused (%s); unplaced pinned memory\n", k, c->node, e.what());
+                }
+            }
+            if (c->slab) {
+                check(cudaHostRegister(c->slab, c->mem.bytes, cudaHostRegisterPortable | cudaHostRegisterMapped), "ds41 ring slab register");
+                c->registered = true;
+                void* d = nullptr; check(cudaHostGetDevicePointer(&d, c->slab, 0), "ds41 ring slab device pointer");
+                if (d != c->slab) throw std::runtime_error("ds41 ring: the slab's device address differs from its host address");
+            } else {
+                void* h = nullptr; check(cudaHostAlloc(&h, bytes, cudaHostAllocPortable | cudaHostAllocMapped), "ds41 ring slab");
+                c->slab = (char*)h; c->host_alloc = true;
+            }
+            c->tag.assign(entries, -1); c->stamp.assign(entries, 0); c->where.assign(size_t(NL) * NEXP, -1);
+            void* h = nullptr;
+            check(cudaHostAlloc(&h, (MAXT * TOPK + 1) * sizeof(int), cudaHostAllocPortable), "ds41 ring list"); c->list = (int*)h;
+            check(cudaHostAlloc(&h, size_t(NL) * NEXP * sizeof(char*), cudaHostAllocPortable), "ds41 ring table"); c->tab_gu = (const char**)h;
+            check(cudaHostAlloc(&h, size_t(NL) * NEXP * sizeof(char*), cudaHostAllocPortable), "ds41 ring table"); c->tab_dn = (const char**)h;
+            std::fill(c->tab_gu, c->tab_gu + size_t(NL) * NEXP, nullptr); std::fill(c->tab_dn, c->tab_dn + size_t(NL) * NEXP, nullptr);
+            c->pool = std::make_unique<Pool>(threads, c->node);
+            for (int l = 0; l < NL; ++l) c->args[l] = {this, int(k), l};
+            cards.push_back(std::move(c));
+        }
+    }
+    ~ColdStager() {
+        for (auto& c : cards) {
+            c->pool.reset();
+            if (c->registered) { cudaHostUnregister(c->slab); cpu::node_free(c->mem); }
+            if (c->host_alloc) cudaFreeHost(c->slab);
+            cudaFreeHost(c->list); cudaFreeHost((void*)c->tab_gu); cudaFreeHost((void*)c->tab_dn);
+        }
+        for (int fd : fds) if (fd >= 0) ::close(fd);
+    }
+    size_t expert_file_bytes(int l) const {
+        size_t b = 0; for (int m = 0; m < 3; ++m) b += size_t(mats[l][m]->ne[1]) * mats[l][m]->row_bytes(); return b;
+    }
+    void drop_expert(int gi) {
+        const int l = gi / NEXP, e = gi % NEXP;
+        for (int m = 0; m < 3; ++m) {
+            const Tensor& t = *mats[l][m]; const size_t eb = size_t(t.ne[1]) * t.row_bytes();
+            const uint64_t off = uint64_t(t.data - g.shard_base(t.shard)) + uint64_t(e) * eb;
+            if (fds[size_t(t.shard)] >= 0) drop_range(g, t.shard, fds[size_t(t.shard)], off, eb);
+        }
+        ++dropped;
+    }
+    void touch(const std::vector<int>& read) {
+        std::vector<int> out;
+        {
+            std::lock_guard<std::mutex> lk(pc_m);
+            for (int gi : read) {
+                if (in_lru[size_t(gi)]) { lru.splice(lru.begin(), lru, lru_at[size_t(gi)]); continue; }
+                lru.push_front(gi); lru_at[size_t(gi)] = lru.begin(); in_lru[size_t(gi)] = 1; cached += expert_file_bytes(gi / NEXP);
+            }
+            while (budget && cached > budget && lru.size() > read.size()) {
+                const int v = lru.back(); lru.pop_back(); in_lru[size_t(v)] = 0; cached -= expert_file_bytes(v / NEXP); out.push_back(v);
+            }
+        }
+        for (int v : out) drop_expert(v);
+    }
+    // the host step (a host node: no CUDA calls here)
+    void stage(int k, int l) {
+        Card& c = *cards[size_t(k)];
+        const int n = c.list[0];
+        if (n < 0 || n > MAXT * TOPK) { std::fprintf(stderr, "ds41 ring card %d layer %d: copy list of %d\n", k, l, n); std::abort(); }
+        if (n == 0) return;
+        if (n > c.entries) { std::fprintf(stderr, "ds41 ring card %d: %d misses, slab of %d\n", k, n, c.entries); std::abort(); }
+        const unsigned ep = ++c.epoch;
+        for (int i = 0; i < n; ++i) {
+            const int gi = c.list[1 + i];
+            if (gi < l * NEXP || gi >= (l + 1) * NEXP) { std::fprintf(stderr, "ds41 ring card %d layer %d: listed expert %d\n", k, l, gi); std::abort(); }
+            if (const int j = c.where[size_t(gi)]; j >= 0) c.stamp[size_t(j)] = ep;
+        }
+        std::vector<std::pair<int, int>> todo;   // (slab entry, expert id)
+        for (int i = 0; i < n; ++i) {
+            const int gi = c.list[1 + i];
+            int j = c.where[size_t(gi)];
+            if (j < 0) {
+                while (c.stamp[size_t(c.hand)] == ep) c.hand = (c.hand + 1) % c.entries;
+                j = c.hand; c.hand = (c.hand + 1) % c.entries;
+                if (c.tag[size_t(j)] >= 0) c.where[size_t(c.tag[size_t(j)])] = -1;
+                c.tag[size_t(j)] = gi; c.where[size_t(gi)] = j; c.stamp[size_t(j)] = ep;
+                todo.emplace_back(j, gi);
+            }
+            char* at = c.slab + size_t(j) * c.entry;
+            c.tab_gu[gi] = at; c.tab_dn[gi] = at + c.dn_off;
+        }
+        c.pool->run(int(todo.size()), [&](int i) {
+            const auto [j, gi] = todo[size_t(i)];
+            char* at = c.slab + size_t(j) * c.entry;
+            expert_slice(g, *c.plan, l, gi % NEXP, at, at + c.dn_off);
+        });
+        c.listed += unsigned(n); c.staged += todo.size(); c.reused += unsigned(n) - todo.size();
+        std::vector<int> read; read.reserve(todo.size()); for (auto& t : todo) read.push_back(t.second);
+        touch(read);
+    }
+    static void CUDART_CB host_step(void* a) { auto* x = (Arg*)a; x->s->stage(x->card, x->layer); }
+};
+
+Runtime::~Runtime() { stager.reset(); for (void* p : backing) cudaFreeHost(p); }
+
+void stage_misses(Runtime& r, int k, int l, const int* list, const char** host_gu, const char** host_dn, void* stv) {
+    if (r.mode != Backing::RING) return;
+    auto& c = *r.stager->cards.at(size_t(k)); auto st = (cudaStream_t)stv;
+    check(cudaMemcpyAsync(c.list, list, (MAXT * TOPK + 1) * sizeof(int), cudaMemcpyDeviceToHost, st), "ds41 ring list");
+    check(cudaLaunchHostFunc(st, ColdStager::host_step, &c.args[l]), "ds41 ring host step");
+    check(cudaMemcpyAsync((void*)(host_gu + size_t(l) * NEXP), c.tab_gu + size_t(l) * NEXP, NEXP * sizeof(char*), cudaMemcpyHostToDevice, st), "ds41 ring table gu");
+    check(cudaMemcpyAsync((void*)(host_dn + size_t(l) * NEXP), c.tab_dn + size_t(l) * NEXP, NEXP * sizeof(char*), cudaMemcpyHostToDevice, st), "ds41 ring table down");
+}
+StageStats stage_stats(const Runtime& r, int k) {
+    StageStats s;
+    if (!r.stager) return s;
+    const auto& c = *r.stager->cards.at(size_t(k));
+    s.listed = c.listed; s.staged = c.staged; s.reused = c.reused; s.dropped = r.stager->dropped;
+    return s;
+}
+
 void expert_slice(const Gguf& g, const CardPlan& c, int l, int e, char* gu, char* dn) {
     const int ff = (c.fb1-c.fb0)*32;
     for (int m=0; m<3; ++m) {
@@ -33,10 +291,75 @@ void expert_slice(const Gguf& g, const CardPlan& c, int l, int e, char* gu, char
             std::memcpy(dst+size_t(r)*rb,p+size_t(r+(m<2?c.fb0*32:0))*t.row_bytes()+(m<2?0:size_t(c.fb0)*17),rb);
     }
 }
+namespace {
+size_t meminfo_kib(const char* key) {
+    std::ifstream mem("/proc/meminfo"); std::string line; const size_t n = std::strlen(key);
+    while (std::getline(mem, line)) if (line.compare(0, n, key) == 0) { std::istringstream v(line.substr(n)); size_t kib = 0; if (v >> kib) return kib; }
+    return 0;
+}
+// WP9c: what the load holds and may hold, host and device
+void print_budget(const Runtime& r, const Gguf& g, size_t pc_budget, bool dropped_loaded, const std::string& cg) {
+    const auto& cards = r.plan.model.cards;
+    const char* mode = r.mode == Backing::RING ? "ring" : r.mode == Backing::FULL ? "full" : "sync";
+    size_t pinned = 0;
+    if (r.stager) {
+        for (size_t k = 0; k < r.stager->cards.size(); ++k) {
+            const auto& c = *r.stager->cards[k];
+            const size_t b = c.registered ? c.mem.bytes : c.entry * size_t(c.entries); pinned += b;
+            std::string place = "unplaced (cudaHostAlloc)";
+            if (c.registered) {
+                const auto pl = cpu::placement(c.slab, c.mem.bytes, c.node, 4096);
+                place = "node " + std::to_string(c.node) + (c.mem.mbind ? " mbind" : " first touch (mbind: " + c.mem.mbind_err + ")") +
+                        ", " + (pl.checked ? std::to_string(pl.on_node) + "/" + std::to_string(pl.pages) + " sampled pages there" : "placement " + pl.method);
+            }
+            std::fprintf(stderr, "ds41 budget: card %zu ring slab %zu MiB = %d slices x %.1f MB, %s; %d copy threads (on node CPUs %d, node policy %d)\n",
+                         k, b / MiB, c.entries, c.entry / 1e6, place.c_str(), c.pool->threads(), c.pool->cpus_ok(), c.pool->mem_ok());
+        }
+    }
+    if (!r.stager) {
+        size_t nc = 0; for (int l = 0; l < r.plan.model.stages[0].hi; ++l) for (int e = 0; e < NEXP; ++e) nc += !r.plan.resident[l][e];
+        for (const auto& c : cards) pinned += c.expert * (r.mode == Backing::FULL ? nc : size_t(MAXT * TOPK));
+    }
+    std::set<const Tensor*> tabs; size_t engram = 0;
+    for (const auto* t : r.engram->tables) if (t && tabs.insert(t).second) engram += t->nbytes;
+    const size_t emb = g.t("token_embd.weight").nbytes;
+    std::fprintf(stderr, "ds41 budget: host pinned %zu MiB (%s backing)\n", pinned / MiB, mode);
+    std::fprintf(stderr, "ds41 budget: host page cache: cold experts %s, token embedding <= %zu MiB and Engram rows <= %zu MiB "
+                         "(read on demand); loaded weights' pages %s\n",
+                 r.mode != Backing::RING ? "read once at load (full) / per window (sync), not tracked"
+                     : pc_budget ? ("<= " + std::to_string(pc_budget / MiB) + " MiB (FNX_DS41_PAGECACHE_MIB, least recently read dropped)").c_str()
+                                 : "not dropped (FNX_DS41_PAGECACHE_MIB=0)",
+                 emb / MiB, engram / MiB, dropped_loaded ? "dropped after the load (FNX_DS41_DROP_LOADED=0 keeps them)" : "kept (FNX_DS41_DROP_LOADED=0)");
+    const size_t pc_est = (r.mode == Backing::RING ? pc_budget : 0);
+    std::fprintf(stderr, "ds41 budget: host total pinned + tracked page cache <= %zu MiB; MemAvailable %zu MiB, cgroup memory.max %s\n",
+                 (pinned + pc_est) / MiB, meminfo_kib("MemAvailable:") / 1024, cg.c_str());
+    for (size_t k = 0; k < r.loader->cards.size(); ++k) {
+        const auto& lc = r.loader->cards[k]; const auto& m = lc.memory; size_t freev = 0, total = 0;
+        cudaSetDevice(lc.device); cudaMemGetInfo(&freev, &total);
+        std::fprintf(stderr, "ds41 budget: card %zu VRAM (device %d, node %d): weights %zu + %zu resident experts %zu + K/V pages %zu + rings %zu + "
+                             "staging %zu + scratch %zu + padding %zu = %zu MiB of usable %zu; free now %zu of %zu MiB\n",
+                     k, lc.device, device_node(lc.device), m.weights / MiB, lc.experts.size(), m.experts / MiB, m.pages / MiB, m.rings / MiB,
+                     m.staging / MiB, m.scratch / MiB, m.padding / MiB, m.total() / MiB, cards[k].usable / MiB, freev / MiB, total / MiB);
+    }
+}
+}  // namespace
 std::shared_ptr<Runtime> make_runtime(const Gguf& g, int prefix) {
     const char* cold = std::getenv("FNX_DS41_COLD");
     if (!cold || std::string(cold)!="copy") throw std::runtime_error("ds41: set FNX_DS41_COLD=copy (CPU pool integration is separate)");
-    auto r = std::make_shared<Runtime>(); r->bounded = prefix != 0;
+    auto r = std::make_shared<Runtime>();
+    const char* bm = std::getenv("FNX_DS41_BACKING"); const std::string mode = bm ? bm : "ring";
+    if (mode == "ring") r->mode = Backing::RING;
+    else if (mode == "full") r->mode = Backing::FULL;
+    else if (mode == "sync") {
+        if (!prefix) throw std::runtime_error("ds41: FNX_DS41_BACKING=sync is the prefix checker's (host syncs cannot be captured)");
+        r->mode = Backing::SYNC;
+    } else throw std::runtime_error("ds41: FNX_DS41_BACKING must be ring, full or sync");
+    r->bounded = r->mode == Backing::SYNC;
+    const long long slab_mib = env_int("FNX_DS41_SLAB_MIB", 4096), pc_mib = env_int("FNX_DS41_PAGECACHE_MIB", 16384);
+    const long long threads = env_int("FNX_DS41_STAGE_THREADS", 4);
+    if (slab_mib < 0 || pc_mib < 0 || threads < 1 || threads > 64)
+        throw std::runtime_error("ds41: FNX_DS41_SLAB_MIB and FNX_DS41_PAGECACHE_MIB must be >= 0, FNX_DS41_STAGE_THREADS 1..64");
+    const bool drop_loaded = env_int("FNX_DS41_DROP_LOADED", 1) != 0;
     r->donor = std::make_unique<Gguf>(paths(std::getenv("FNX_DS41_ENGRAM")));
     auto ml=layout_of(g), el=layout_of(*r->donor);
     auto p=plan(ml,&el,nullptr,stages_for(4,L0_DEFAULT));
@@ -48,31 +371,33 @@ std::shared_ptr<Runtime> make_runtime(const Gguf& g, int prefix) {
     r->engram=std::make_unique<EngramView>(r->plan.model,g,r->donor.get());
     const int n=int(p.cards.size());
     r->host_gu.resize(n,std::vector<const char*>(NL*NEXP)); r->host_dn=r->host_gu;
+    size_t nc=0;
+    for (int l=0;l<p.stages[0].hi;++l) for(int e=0;e<NEXP;++e) nc+=!r->plan.resident[l][e];
+    // ring: the same number of entries on every card (every card misses the same experts), at least a layer's most
+    // distinct misses, at most the cold set
+    size_t per_slice=0; for (const auto& c:p.cards) per_slice+=c.expert;
+    size_t entries=std::max<size_t>(MAXT*TOPK,(size_t(slab_mib)*MiB)/per_slice);
+    entries=std::min(entries,std::max<size_t>(nc,1));
+    if (r->mode==Backing::RING && size_t(slab_mib)*MiB<per_slice*std::min<size_t>(MAXT*TOPK,std::max<size_t>(nc,1)))
+        std::fprintf(stderr,"ds41: FNX_DS41_SLAB_MIB %lld is below a layer's misses; the slab holds %zu slices\n",slab_mib,entries);
     size_t total=0;
-    for (int k=0;k<n;++k) {
-        size_t nc=0;
-        for (int l=0;l<p.stages[0].hi;++l) for(int e=0;e<NEXP;++e) nc+=!r->plan.resident[l][e];
-        total+=p.cards[k].expert*(prefix?MAXT*TOPK:nc);
-    }
+    for (int k=0;k<n;++k)
+        total+=p.cards[k].expert*(r->mode==Backing::FULL?nc:r->mode==Backing::SYNC?size_t(MAXT*TOPK):entries);
     // Refuse before populating a cold arena that cannot fit the job's cgroup.
     std::ifstream cap("/sys/fs/cgroup/memory.max"); std::string s; cap>>s;
     if (!s.empty() && s!="max" && total+(size_t(3)<<30)>std::stoull(s))
-        throw std::runtime_error("ds41: native cold backing exceeds cgroup memory; prefix diagnostics use bounded backing");
-    std::ifstream mem("/proc/meminfo");std::string line;
-    while(std::getline(mem,line))if(line.compare(0,13,"MemAvailable:")==0){
-        std::istringstream value(line.substr(13));size_t kib=0;
-        if(!(value>>kib)||total+(size_t(3)<<30)>kib*1024)
-            throw std::runtime_error("ds41: insufficient MemAvailable for native cold backing and 3 GiB reserve");
-        break;
-    }
-    std::fprintf(stderr,"ds41: %s cold backing %zu MiB, cgroup memory.max %s\n",prefix?"bounded":"stable",total>>20,s.c_str());
-    for(int k=0;k<n;++k) {
+        throw std::runtime_error("ds41: pinned cold backing exceeds cgroup memory (FNX_DS41_BACKING=ring bounds it)");
+    if (total+(size_t(3)<<30)>meminfo_kib("MemAvailable:")*1024)
+        throw std::runtime_error("ds41: insufficient MemAvailable for pinned cold backing and 3 GiB reserve");
+    std::fprintf(stderr,"ds41: %s cold backing %zu MiB pinned (%zu cold slices a card), cgroup memory.max %s\n",mode.c_str(),total>>20,nc,s.c_str());
+    if (r->mode==Backing::RING) {
+        r->stager=std::make_unique<ColdStager>(g,r->plan,int(entries),int(threads),size_t(pc_mib)*MiB);
+    } else for(int k=0;k<n;++k) {
         const auto& c=p.cards[k]; const size_t gu=2*size_t(c.fb1-c.fb0)*32*N/32*17;
-        size_t nc=0; for(int l=0;l<p.stages[0].hi;++l)for(int e=0;e<NEXP;++e)nc+=!r->plan.resident[l][e];
-        const size_t bytes=c.expert*(prefix?MAXT*TOPK:nc);
+        const size_t bytes=c.expert*(r->mode==Backing::SYNC?MAXT*TOPK:nc);
         void* h=nullptr; check(cudaHostAlloc(&h,bytes,cudaHostAllocPortable|cudaHostAllocMapped),"ds41 cold backing");
         r->backing.push_back(h);
-        if (!prefix) {
+        if (r->mode==Backing::FULL) {
             size_t i=0;
             for(int l=0;l<p.stages[0].hi;++l)for(int e=0;e<NEXP;++e)if(!r->plan.resident[l][e]) {
                 char* at=(char*)h+i++*c.expert; expert_slice(g,c,l,e,at,at+gu);
@@ -81,7 +406,19 @@ std::shared_ptr<Runtime> make_runtime(const Gguf& g, int prefix) {
         }
     }
     std::vector<int> devices(n); for(int k=0;k<n;++k)devices[k]=k;
+    // The load's reads fault the weights' pages in from this thread: prefer the cards' node while it runs.
+    std::set<int> nodes; for(int k=0;k<n;++k)nodes.insert(device_node(k));
+    const bool pref = nodes.size()==1 && *nodes.begin()>=0 && prefer_node(*nodes.begin());
     r->loader=std::make_unique<CardLoader>(r->plan,g,0,devices);
+    if (pref) prefer_node(-1);
+    // Everything uploaded is in VRAM; what the run reads again (cold slices, embedding rows) faults back on demand.
+    if (drop_loaded) for(int sh=0;sh<g.shards();++sh){
+        const int fd=::open(g.shard_path(sh).c_str(),O_RDONLY|O_CLOEXEC);
+        if(fd>=0){drop_range(g,sh,fd,0,g.shard_size(sh));::close(fd);}
+    }
+    std::fprintf(stderr,"ds41: loaded with the cards' node %s for the load's page cache\n",
+                 pref?("preferred (node "+std::to_string(*nodes.begin())+")").c_str():"not set (refused or cards on several nodes)");
+    print_budget(*r,g,r->mode==Backing::RING?size_t(pc_mib)*MiB:0,drop_loaded,s);
     return r;
 }
 void engram_rows(const Runtime& r,const Gguf& g,int p0,int T,const std::function<int(int)>& tok,float* out) {

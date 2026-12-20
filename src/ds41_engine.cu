@@ -181,7 +181,8 @@ void ds41_layers(std::vector<CardBuf*>& cards,int T,bool batched,size_t table,co
             ds41::shared_expert({b.sh_q,(uint16_t*)b.sh_d},qweight(weight(b,base+"ffn_down_shexp.weight")),b.ffs,b.xq,p.clamp_shexp[l],b.shgu,b.shhq,b.shout,N,T,b.st2);ck(cudaEventRecord(b.join,b.st2),"ds41 shared done");
             ds41::route({fweight(b,base+"ffn_gate_inp.weight"),fweight(b,base+"exp_probs_b.bias"),p.expert_scale,nullptr},b.x,{b.lg,b.topi,b.topw,b.jobs,b.njobs,b.gmask,b.ncpu,b.counter},nullptr,T,b.st);
         });
-        each([&](CardBuf& b){cache_backing(b,l,T);cache_plan_topi(b.topi,T*TOPK,l,b.ec,b.cache_list,b.st);moe_cache(l,b.ec.dn_off[0],b.ec.slot_bytes[0]-b.ec.dn_off[0],b.ec,b.cache_list,b.st);
+        each([&](CardBuf& b){cache_backing(b,l,T);cache_plan_topi(b.topi,T*TOPK,l,b.ec,b.cache_list,b.st);
+            ds41::stage_misses(*b.runtime,b.logical,l,b.cache_list,(const char**)b.ec.host_gu,(const char**)b.ec.host_dn,b.st);moe_cache(l,b.ec.dn_off[0],b.ec.slot_bytes[0]-b.ec.dn_off[0],b.ec,b.cache_list,b.st);
             ds41::experts_gu({nullptr,0,b.ec.ep_gu+l*NEXP},b.ffs,b.jobs,b.njobs,T*TOPK,b.xq,b.topw,p.clamp_exp[l],b.gu,b.ehq,T,b.st);
             ds41::experts_down({nullptr,0,b.ec.ep_dn+l*NEXP},b.ffs,b.jobs,b.njobs,T*TOPK,b.ehq,b.part,N,T,b.st);
             ck(cudaStreamWaitEvent(b.st,b.join,0),"ds41 shared join");ds41::moe_combine(b.part,N,b.gmask,b.shout,N,b.bo,N,T,b.st);ds41::stage_sum(b.ring,b.bo,T,(unsigned*)(b.ctl+1),2*l+1,b.st);

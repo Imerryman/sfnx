@@ -126,7 +126,13 @@ int prefix_run(const std::string& model,const std::vector<int>& tokens,const std
         });
         for(auto* b:cards){ck(cudaSetDevice(b->dev),"prefix device");ck(cudaStreamSynchronize(b->st),"prefix sync");unsigned e=0;ck(cudaMemcpy(&e,b->err,4,cudaMemcpyDeviceToHost),"prefix error");if(const char* s=window_error(e,false))throw std::runtime_error(s);}
     }
-    for(auto* b:cards)std::printf("ds41 prefix card %d: %zu cold expert slices copied\n",b->logical,b->diagnostic_copies);
-    std::printf("ds41 prefix [0,%d): %zu tokens, two physical peers, cold=copy PASS (comparison is separate)\n",hi,tokens.size());return 0;
+    for(auto* b:cards){
+        if(rt->mode==Backing::RING){const auto s=stage_stats(*rt,b->logical);
+            std::printf("ds41 prefix card %d: %llu cold expert slices copied (ring: %llu read from the mapping, %llu still in the slab; %llu experts' file pages dropped)\n",b->logical,s.listed,s.staged,s.reused,s.dropped);}
+        else std::printf("ds41 prefix card %d: %zu cold expert slices copied\n",b->logical,b->diagnostic_copies);
+    }
+    {std::ifstream st("/proc/self/status");std::string line;while(std::getline(st,line))if(line.rfind("VmHWM:",0)==0||line.rfind("VmRSS:",0)==0)std::printf("ds41 prefix %s\n",line.c_str());}
+    const char* mode=rt->mode==Backing::RING?"ring":rt->mode==Backing::FULL?"full":"sync";
+    std::printf("ds41 prefix [0,%d): %zu tokens, two physical peers, cold=copy backing=%s PASS (comparison is separate)\n",hi,tokens.size(),mode);return 0;
 }
 }
