@@ -363,15 +363,17 @@ __global__ void k_expand(const int* blocks, const Row* rows, int* entries, int* 
     if (!threadIdx.x)
         counts[t] = CAND * 8;
 }
+// ds41 WP11: ahead > 0 also reads the ring's rows at positions pos + 1 .. pos + ahead (DSpark's block rows, which every
+// query of the block sees: get_dspark_topk_idxs); the trunk passes 0
 __global__ void k_attn(const float* q, const float* sinks, const Row* rows, int slots, int ratio, const int* sel,
-                       float* part, int heads) {
+                       float* part, int heads, int ahead) {
     int t = blockIdx.x, h = blockIdx.y, split = blockIdx.z, d = threadIdx.x;
     Row r = rows[t];
     float acc[4] = {}, qv[4];
     for (int k = 0; k < 4; ++k)
         qv[k] = q[(size_t(t) * heads + h) * 512 + d + 128 * k];
     float m = -INFINITY, den = 0;
-    int first = max(0, r.pos - 127), nw = r.pos - first + 1;
+    int first = max(0, r.pos - 127), nw = r.pos + ahead - first + 1;
     for (int j = split; j < nw + (ratio ? 512 : 0); j += SPLIT) {
         int id = j < nw ? first + j : sel[size_t(t) * 512 + j - nw];
         if (j >= nw && (id < 0 || id >= (r.pos + 1) / ratio))
@@ -523,7 +525,17 @@ void attention(const float* q, const float* sink, const Row* r, int slots, int r
     shape(T);
     groups_ok(groups);
     need(slots >= 256 && ratio >= 0 && ratio <= 2 && (!ratio || sel), "ds41 attention storage/ratio");
-    k_attn<<<dim3(T, groups * 8, SPLIT), 128, 0, s>>>(q, sink, r, slots, ratio, sel, part, groups * 8);
+    k_attn<<<dim3(T, groups * 8, SPLIT), 128, 0, s>>>(q, sink, r, slots, ratio, sel, part, groups * 8, 0);
+    k_merge<<<dim3(T, groups * 8), 128, 0, s>>>(part, sink, out, groups * 8);
+    launched();
+}
+// ds41 WP11 (DSpark): the window ending at each row's pos plus `ahead` ring rows after it, no compressed rows
+void attention_window(const float* q, const float* sink, const Row* r, int slots, int ahead, float* part, float* out, int groups,
+                      int T, cudaStream_t s) {
+    shape(T);
+    groups_ok(groups);
+    need(ahead >= 0 && slots >= 256 && 128 + ahead <= slots, "ds41 attention_window: the window and its rows ahead in the ring");
+    k_attn<<<dim3(T, groups * 8, SPLIT), 128, 0, s>>>(q, sink, r, slots, 0, nullptr, part, groups * 8, ahead);
     k_merge<<<dim3(T, groups * 8), 128, 0, s>>>(part, sink, out, groups * 8);
     launched();
 }

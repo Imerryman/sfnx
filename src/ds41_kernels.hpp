@@ -121,8 +121,11 @@ struct Publish {
     int call = 0;                    // 0 .. 63: this FFN's call in the window
     int layer = 0;
 };
-inline int route_jobs_cap(int T) { return T * TOPK; }
-void route(const RouteW& w, const float* x, const RouteOut& o, const Publish* pub, int T, cudaStream_t st);
+inline int route_jobs_cap(int T, int topk = TOPK) { return T * topk; }
+// ds41 WP11: nexp / topk 384 / 6 (the trunk's) or 128 / 3 (DSpark's, ds41::DS_NEXP / DS_TOPK): the same kernels, templated;
+// logits [T][nexp], topi / topw [T][topk], picks t * topk + k, route_jobs_cap(T, topk) jobs
+void route(const RouteW& w, const float* x, const RouteOut& o, const Publish* pub, int T, cudaStream_t st, int nexp = NEXP,
+           int topk = TOPK);
 
 // ---------------------------------------------------------------- the routed experts (SPEC 6.2-6.3) on a card's FF slice
 // MXFP4 rows as the GGUF holds them (17 bytes a 32-value block): gate|up stacked [2 ffs][N / 32] (gate rows, then up
@@ -141,7 +144,8 @@ void experts_gu(const MxExperts& gu, int ffs, const Job* jobs, const int* njobs,
 void experts_down(const MxExperts& dn, int ffs, const Job* jobs, const int* njobs, int njobs_cap, const void* hq, float* part, int ps,
                   int T, cudaStream_t st);
 // out[t] = sh[t] + sum over row t's picks on the cards (gmask), in pick order (sh null: 0). Rows at their strides
-void moe_combine(const float* part, int ps, const unsigned* gmask, const float* sh, int shs, float* out, int os, int T, cudaStream_t st);
+void moe_combine(const float* part, int ps, const unsigned* gmask, const float* sh, int shs, float* out, int os, int T, cudaStream_t st,
+                 int topk = TOPK);   // ds41 WP11: topk 6 (the trunk's) or 3 (DSpark's)
 
 // ---------------------------------------------------------------- the shared expert (SPEC 6.2), Q8_0 in the split layout
 // The card's FF slice of gate|up stacked (gu: 2 ffs rows of N) and down (dn: N rows of ffs), Q8S as the loader keeps
@@ -151,6 +155,14 @@ void moe_combine(const float* part, int ps, const unsigned* gmask, const float* 
 // then its scratch is its own, not the routed experts' gu_f32 / hq)
 void shared_expert(const Q8S& gu, const Q8S& dn, int ffs, const void* xq, float lim, float* gu_f32, void* hq, float* out, int os, int T,
                    cudaStream_t st);
+
+// ---------------------------------------------------------------- ds41 WP11: dense Q8_0 projections
+// y[t][g nout + o] = W[g nout + o] . x[t][g K .. (g + 1) K) for groups g (a block-diagonal matrix: the output LoRA's
+// wo_a; groups 1: a plain projection): W's groups x nout rows of K in the split layout (Q8S, as the loader keeps dense
+// Q8_0), x a window's q8_1 rows (row t's blocks at stride xs), y f32 rows at stride ys. Each weight row is read once
+// for up to 32 rows (more: once a chunk of 32); a row's result does not depend on T. DSpark's projections and the
+// trunk's head on its rows (src/ds41_dspark.cu)
+void dense(const Q8S& w, int K, int nout, int groups, const void* xq, int xs, float* y, int ys, int T, cudaStream_t st);
 
 // ---------------------------------------------------------------- q8_1 rows
 // q8_1 rows of n (a multiple of 32) from f32 rows at stride xs (and the split twin when tq is not null)
