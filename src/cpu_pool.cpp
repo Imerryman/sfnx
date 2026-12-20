@@ -276,6 +276,13 @@ CpuPool::~CpuPool() {
 
 int CpuPool::threads(int p) const { return part_[(size_t) p]->nthreads; }
 
+bool CpuPool::claim_service() {
+    bool free_ = false;
+    return svc_claimed_.compare_exchange_strong(free_, true);   // false: another service owns this pool already
+}
+
+void CpuPool::release_service() { svc_claimed_.store(false); }
+
 std::string CpuPool::describe() const {
     std::ostringstream os;
     for (int p = 0; p < parts(); ++p) {
@@ -740,10 +747,20 @@ MbService::MbService(CpuPool& pool, const std::vector<Box>& boxes, const SvcOpts
     if (o_.lim.size() != 1 && o_.lim.size() != (size_t) A.layers())
         throw std::runtime_error("MbService: the activation's clamp for one layer or every layer (" + std::to_string(o_.lim.size()) + " given)");
     if (o_.idle_us < 0 || o_.nap_us < 1) throw std::runtime_error("MbService: idle_us / nap_us");
-    th_ = std::thread([this] { loop(); });
+    if (!pool_.claim_service())
+        throw std::runtime_error("MbService: this pool already has a service: one thread polls every stage's box, so pass them all to one service");
+    try {
+        th_ = std::thread([this] { loop(); });
+    } catch (...) {
+        pool_.release_service();   // no thread running: the pool is free for a service that did start
+        throw;
+    }
 }
 
-MbService::~MbService() { stop(); }
+MbService::~MbService() {
+    stop();
+    pool_.release_service();
+}
 
 void MbService::stop() {
     quit_.store(true);
@@ -844,7 +861,7 @@ bool MbService::serve(int bi, int s, uint32_t seq) {
         slots_[(size_t) i] = sl;
         rows += e.n;
     }
-    if (rows > pool_.max_rows()) return refuse(MB_ERR_NENT);
+    if (rows > pool_.max_rows()) return refuse(MB_ERR_LIMIT);   // its own reason: the entry count itself was legal
     MbRespHead* a = L.resp(base, s);
     uint32_t mask = 0;
     if (nent > 0) {
@@ -898,7 +915,15 @@ void MbService::loop() {
                 const uint32_t seq = __atomic_load_n(&L.req(box_[bi].base, s)->seq, __ATOMIC_ACQUIRE);
                 if (seq == seen_[bi][(size_t) s]) continue;
                 seen_[bi][(size_t) s] = seq;   // (before serving: a request is answered once)
-                serve((int) bi, s, seq);
+                // serve() checks and allocates nothing that the constructor did not size, so this catches only what no
+                // reason code was written for (a lock refusing, a bug). Answered with a reason rather than ending the
+                // process, which is what an exception reaching the thread's top would do, and the thread keeps serving
+                try {
+                    serve((int) bi, s, seq);
+                } catch (const std::exception& ex) {
+                    std::fprintf(stderr, "cpu pool: request %u (box %d slot %d): %s\n", seq, (int) bi, s, ex.what());
+                    answer_abort((int) bi, s, seq, MB_ERR_POOL);
+                }
                 any = true;
             }
         }

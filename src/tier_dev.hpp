@@ -102,6 +102,7 @@ struct FakeCard {
             __atomic_store_n(&L.resp(base, L.slot_of(seq))->seq, seq, __ATOMIC_RELEASE);
             return 0;
         }
+        cpu::mb_fit(L, T, ne);   // the bound the publish kernel checks too: past it the request runs out of its slot
         cpu::MbReqHead* r = L.req(base, L.slot_of(seq));
         cpu::MbEnt* E = L.ent(r);
         for (int i = 0; i < ne; ++i) E[i] = cpu::MbEnt{};

@@ -14,6 +14,7 @@
 //   - the mailbox through FakeDevice: sequence numbers over slots and tags, self-answered calls, two stages at once,
 //     every refusal, the card's timeout, the service held, stopped and aborted, a slot republished while its call is
 //     still being computed, and MB_ERR_POOL when another thread holds the pool;
+//   - the pool's own refusals: a second service over it, and entry rows past PoolOpts::max_rows (MB_ERR_LIMIT);
 //   - calibration runs and gives numbers (their values are the bench's, in a test window).
 // What the box cannot show (one NUMA node, mbind or move_pages refused) is printed as NOT CHECKED. Exits 1 after
 // reporting every failure.
@@ -1245,6 +1246,78 @@ void test_pool_busy(const Model& M, NumaArena& A, const std::vector<TB>& bs, con
     }
 }
 
+// The two refusals that are the pool's own rather than the request's: a second mailbox service over it (its thread would
+// only ever find run() busy, so MB_ERR_POOL at random where one message says the same thing), and a request whose
+// counts are all legal but whose entry rows go past PoolOpts::max_rows (MB_ERR_LIMIT, so a card can tell "too big for
+// this pool" from "more entries than the slot holds")
+void test_pool_refuse(const Model& M, NumaArena& A, const std::vector<TB>& bs, const std::vector<Out>& want) {
+    const std::string tag = std::string(M.name) + ", the pool's own refusals";
+    PoolOpts po;
+    po.threads = 4;
+    po.spin_us = 2000;
+    CpuPool pool(A, po);
+    MbLayout L;
+    L.k_in = M.s.k_in;
+    L.n_out = M.s.n_out;
+    L.parts = A.parts();
+    L.max_ent = 64;
+    L.slots = 8;
+    SvcOpts so;
+    so.lim = {M.lim};
+    so.idle_us = 20000;
+    so.nap_us = 20;
+    Mem mm(L.bytes());
+    MbService svc(pool, {{mm.p, L}}, so);
+    const FakeDevice dev{L, mm.p};
+    {   // a second service over the same pool is refused, and the first keeps serving
+        Mem m2(L.bytes());
+        bool threw = false;
+        std::string msg;
+        try {
+            MbService svc2(pool, {{m2.p, L}}, so);
+        } catch (const std::exception& e) {
+            threw = true;
+            msg = e.what();
+        }
+        if (!threw)
+            fail(tag + ": a second service over one pool was accepted (its thread would answer MB_ERR_POOL at random)");
+        else if (msg.find("service") == std::string::npos)
+            fail(tag + ": the second service was refused for something else: " + msg);
+        std::string why;
+        if (!call_ok(dev, 64, M, A, bs[0], want[0], why))
+            fail(tag + ", the first service after the refusal: " + why);
+        else if (threw)
+            ok(tag + ": a second service over the same pool is refused (" + msg + "), the first keeps serving");
+    }
+    {   // entry rows past the pool's own limit: its reason, and the same batch fits a pool with room
+        PoolOpts tight;
+        tight.threads = 4;
+        tight.spin_us = 2000;
+        tight.max_rows = 4;
+        CpuPool small(A, tight);
+        Mem ms(L.bytes());
+        MbService s2(small, {{ms.p, L}}, so);
+        const FakeDevice d2{L, ms.p};
+        const TB& big = bs[3];
+        int rows = 0;
+        for (const MbEnt& e : big.ent) rows += e.n;
+        d2.publish(64, big.layer, big.T, big.xq.data(), big.ent.data(), (int) big.ent.size());
+        uint32_t err = 0;
+        const FakeDevice::Wait w = d2.wait(64, 5000000000ull, now_ns, &err);
+        if (w != FakeDevice::ABORTED || err != MB_ERR_LIMIT)
+            fail(tag + ": " + std::to_string(rows) + " entry rows on a pool of max_rows 4: " +
+                 (w == FakeDevice::DONE ? "computed anyway" : w == FakeDevice::TIMEOUT ? "timed out" : "err " + std::to_string(err)) +
+                 ", want MB_ERR_LIMIT");
+        else {
+            std::string why;
+            if (!call_ok(dev, 72, M, A, big, want[3], why)) fail(tag + ", the same batch on a pool with room: " + why);
+            else
+                ok(tag + ": " + std::to_string(rows) +
+                   " entry rows refused MB_ERR_LIMIT by a pool of max_rows 4, the same batch served bit for bit by one with room");
+        }
+    }
+}
+
 void test_calibration(NumaArena& A, float lim) {
     PoolOpts po;
     po.threads = 4;
@@ -1335,6 +1408,7 @@ int main(int argc, char** argv) {
                     test_tolerance(*M, *A, bs, got, 0.03, 0.02);
                     test_mailbox(*M, *A, bs, want);
                     test_pool_busy(*M, *A, bs, want);   // MB_ERR_POOL and the pool's claim coming back
+                    test_pool_refuse(*M, *A, bs, want);   // a second service over one pool; entry rows past max_rows
                 }
                 if (M == &mnano && parts == 1) test_calibration(*A, M->lim);
             }

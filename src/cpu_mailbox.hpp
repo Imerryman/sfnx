@@ -31,6 +31,8 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 
 #ifndef FNX_HD
 #ifdef __CUDACC__
@@ -63,8 +65,9 @@ enum MbErr : uint32_t {
     MB_ERR_ENTRY = 7,    // an entry's row count outside 1 .. MB_ENT_ROWS, a row past nrows, or a row twice
     MB_ERR_WEIGHT = 8,   // a routing weight that is not finite
     MB_ERR_STOP = 9,     // the service stopped (or the engine aborted the calls in flight) before computing it
-    MB_ERR_POOL = 10,    // the pool failed (an exception in the host code: its message is on stderr)
+    MB_ERR_POOL = 10,    // the pool refused or failed: another thread held run(), or the host code threw (its message is on stderr)
     MB_ERR_STALE = 11,   // the slot held another call by the time its copy was made (its card gave up on this one)
+    MB_ERR_LIMIT = 12,   // a request of legal counts and more entry rows than the pool holds (PoolOpts::max_rows)
 };
 
 // one cold expert and the window rows that picked it
@@ -135,6 +138,21 @@ struct MbLayout {
 };
 
 #if !defined(__CUDA_ARCH__)
+// What a call must fit into before anything is written to its slot: MB_ROWS rows at most, no more entries than the
+// layout holds, and a layout that says what it holds. A device that writes past either runs past the slot into what
+// follows (the host would then read that as part of the request), so every publisher checks these first: FakeDevice and
+// FakeCard below do, and the cards' publish kernel must too. Loud rather than a clamp: a caller that trips this has a
+// mailbox too small for the windows it publishes.
+inline void mb_fit(const MbLayout& L, int nrows, int nent) {
+    if (!L.ok() || nrows < 1 || nrows > MB_ROWS || nent < 0 || nent > L.max_ent) {
+        std::fprintf(stderr,
+                     "mailbox: a call of %d rows and %d entries does not fit a slot (at most %d rows, %d entries; layout %s: "
+                     "k_in %d n_out %d parts %d max_ent %d slots %d)\n",
+                     nrows, nent, MB_ROWS, L.max_ent, L.ok() ? "ok" : "invalid", L.k_in, L.n_out, L.parts, L.max_ent, L.slots);
+        std::abort();
+    }
+}
+
 // The device's side of the protocol on the host, for the tests (and as its plain statement): what WP6's publish and
 // wait kernels do, with x86's ordering (stores are not reordered with stores, loads not with loads) where the cards
 // use __threadfence_system and ld.acquire.sys.
@@ -146,6 +164,7 @@ struct FakeDevice {
 
     // step 2: the request of call `seq` (its slot's previous answer must have been read)
     void publish(uint32_t seq, int layer, int nrows, const void* q8_rows, const MbEnt* ents, int nent) const {
+        mb_fit(L, nrows, nent);
         MbReqHead* r = L.req(base, L.slot_of(seq));
         r->layer = (uint16_t) layer;
         r->nrows = (uint16_t) nrows;

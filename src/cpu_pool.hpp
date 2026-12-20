@@ -79,6 +79,11 @@ public:
     int max_rows() const { return o_.max_rows; }
     int max_ent() const { return o_.max_ent; }
     int threads(int p) const;
+    // one mailbox service a pool (MbService's thread is run()'s only caller by design): claimed when a service starts and
+    // given back when it dies. A second service over one pool would only find run() busy and answer MB_ERR_POOL at
+    // random, so the pool refuses it here, where the fault shows as one message instead of sporadic refusals.
+    bool claim_service();
+    void release_service();
     std::string describe() const;   // each part's node and pinned CPUs
     // the last batch: jobs and the microseconds from run()'s start to the last part done
     struct Last {
@@ -98,6 +103,7 @@ private:
     uint32_t gen_ = 0;
     std::atomic<bool> quit_{false};
     std::atomic<bool> busy_{false};   // run() in progress
+    std::atomic<bool> svc_claimed_{false};   // an MbService owns this pool
     void worker(int p, int cpu);
     void work(int p, uint32_t gen);
     void job(int p, int j);
@@ -141,7 +147,8 @@ public:
     };
     // one thread polling every box (a stage each) and computing their requests on the pool, one at a time. Start it
     // before the cards publish: a request already in a slot when it starts is taken as answered and is never answered
-    // (its card waits out its limit). One service a pool: a second one would find run() busy (MB_ERR_POOL)
+    // (its card waits out its limit). One service a pool: the pool refuses a second one (CpuPool::claim_service), since
+    // its thread would only find run() busy and answer MB_ERR_POOL at random
     MbService(CpuPool& pool, const std::vector<Box>& boxes, const SvcOpts& o);
     ~MbService();   // stop()
     MbService(const MbService&) = delete;
