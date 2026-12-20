@@ -213,6 +213,8 @@ void Engine::nano_prompt_staged(const std::vector<int>& tokens, int after) {
     }
 }
 // ---- end pipeline stages
+// ds41 WP5b: two processes are Flash-Next's (pipe.hpp refuses FNX_LAYERS here): its prompt link's pass size, never asked
+int Engine::pf_pass() const { return 1; }
 
 void Engine::prefill(const std::vector<int>& tokens, int after) {
     if (rec_on()) rec_line("F " + std::to_string(after) + " " + rec_ints(tokens));
