@@ -59,6 +59,7 @@ enum PipeKind : uint32_t {
     PK_DRAFTED,
     PK_TOPS,
     PK_FLOATS,
+    PK_SAVED,          // save_state: the last process's byte count
     PK_READY,          // the last's engine made: its pool's context pages, a lane's block pages, its prompt chunk rows
 };
 

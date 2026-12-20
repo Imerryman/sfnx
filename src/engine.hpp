@@ -198,6 +198,7 @@ public:
         std::vector<size_t> bytes;    // per card
         // ds41 WP5b: two processes (pipe.hpp FNX_LAYERS): the last stage's copy, kept there under this id until freed
         uint64_t remote_id = 0;
+        size_t remote_bytes = 0;
         std::shared_ptr<PipeRemote> remote;
         size_t total() const;
         SeqState() = default;
@@ -206,6 +207,7 @@ public:
         ~SeqState();
     };
     std::shared_ptr<SeqState> save_state(bool kv);
+    void stop_remote();   // served process: acknowledge the last stage's stop before _Exit
     // the engine at the state's end: a kv state replaces everything; a checkpoint needs the engine's own K/V to hold
     // the state's tokens already (its history must start with them)
     void load_state(const SeqState& s);

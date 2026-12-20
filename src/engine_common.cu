@@ -487,8 +487,16 @@ std::vector<int> Engine::window(const std::vector<int>& tokens) {
     return out;
 }
 
+void Engine::stop_remote() {
+    if (!remote_next()) return;
+    if (!pending_.empty() || !rows_pending_.lanes.empty() || sync_rows_ || stage_busy())
+        throw std::runtime_error("stop_remote: a window is not committed");
+    const uint64_t n = remote_->post(PK_STOP, PipeMsg{});
+    remote_->chan.wait([&] { return pipe_ld(&remote_->chan.hdr()->done) >= n; }, "last stage stop", 60);
+}
+
 size_t Engine::SeqState::total() const {
-    size_t t = 0;
+    size_t t = remote_bytes;
     for (size_t b : bytes) t += b;
     return t;
 }
@@ -612,9 +620,11 @@ std::shared_ptr<Engine::SeqState> Engine::save_state(bool kv) {
         PipeMsg m;
         m.put_u64(remote_->next_id + 1);
         m.put((int) kv);
-        remote_->post(PK_SAVE, m);
         s->remote_id = ++remote_->next_id;
         s->remote = remote_;
+        PipeMsg saved = remote_->call(PK_SAVE, m, PK_SAVED);
+        s->remote_bytes = saved.get_u64();
+        saved.done();
     }
     return s;
 }

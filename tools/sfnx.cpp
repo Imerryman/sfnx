@@ -46,6 +46,7 @@
 #include "../src/env.hpp"
 #include "../src/session.hpp"
 #include "sfnx_input.hpp"
+#include "serve_sched.hpp"
 
 namespace {
 
@@ -405,6 +406,53 @@ struct Server {
     int reading = -1;   // the slot whose prompt is being read (its lane is never parked for room)
     std::unique_ptr<fnx::BatchDecoder> dec;   // FNX_BATCH_DRAFTS: the batched windows carry drafts
 
+    sfnx::ServeSched<fnx::BatchDecoder::Pending> pipe;
+    std::vector<std::pair<int, fnx::Finish>> pipe_done;
+
+    void settle_pipe(fnx::BatchDecoder::Pending& p, const std::vector<int>& rows) {
+        std::vector<int> limit;
+        for (int i : rows) limit.push_back(slots[(size_t) i].max_new - slots[(size_t) i].produced);
+        const auto got = dec->settle(p, limit, [&](int r, int tok) {
+            Slot& sl = slots[(size_t) rows[(size_t) r]];
+            say("BT " + std::to_string(rows[(size_t) r]) + " " + std::to_string(tok));
+            ++sl.produced;
+        });
+        for (size_t r = 0; r < rows.size(); ++r) {
+            const int i = rows[r];
+            const Slot& sl = slots[(size_t) i];
+            if (slot_stopped(i) || got[r].eos || sl.produced >= sl.max_new)
+                pipe_done.emplace_back(i, slot_stopped(i) ? fnx::Finish::cancel : got[r].eos ? fnx::Finish::stop : fnx::Finish::length);
+        }
+    }
+
+    void drain_pipe() {
+        pipe.drain([&](auto& p, const auto& rows) { settle_pipe(p, rows); });
+        // finish_slot reads route counters too: only after every window is committed.
+        const auto done = std::move(pipe_done);
+        pipe_done.clear();
+        for (const auto& d : done) finish_slot(d.first, d.second);
+    }
+
+    fnx::BatchDecoder::Pending launch_pipe(const std::vector<int>& rows) {
+        std::vector<fnx::BatchLane*> ls;
+        for (int i : rows) { ls.push_back(&slots[(size_t) i].bl); ++slots[(size_t) i].rounds; }
+        return dec->launch(ls);
+    }
+
+    bool pipe_ready(const std::vector<int>& rows) {
+        if (!pipe_done.empty()) return false;
+        std::vector<fnx::BatchLane*> ls;
+        for (int i : rows) ls.push_back(&slots[(size_t) i].bl);
+        fnx::BatchDecoder::fit(ls);
+        int want = 0;
+        for (int i : rows) {
+            const Slot& sl = slots[(size_t) i];
+            want += std::max(0, pages_for(e.lane_pos(sl.lane) + sl.bl.rows()) - e.lane_pages(sl.lane));
+        }
+        // A shortage goes through the ordinary admission/parking path after a drain.
+        return want <= e.free_pages();
+    }
+
     // slot i's request is ended by BSTOP <i>, or by a STOP that came while it was the latest request line (STOP acts on
     // the latest request, which here decodes in a slot)
     bool slot_stopped(int i) const {
@@ -415,6 +463,7 @@ struct Server {
     // free pool pages until `need` are free: the idle lanes' conversations to host memory, least recently used first
     // (never slot `keep`'s); false when the idle lanes do not hold enough
     bool make_room(int need, int keep) {
+        drain_pipe();
         while (e.free_pages() < need) {
             int k = -1;
             for (int i = 0; i < (int) slots.size(); ++i) {
@@ -441,6 +490,7 @@ struct Server {
         bool lent = false;
         for (int v : e.arena_lent()) lent = lent || v > 0;
         if (!lent) return;
+        drain_pipe();
         const int was = e.lane();
         for (int i = 0; i < (int) slots.size(); ++i) {
             Slot& s = slots[(size_t) i];
@@ -595,6 +645,20 @@ struct Server {
 
     // one window for every decoding slot: a row each
     void decode_step() {
+        if (!pipe.empty()) {
+            bool stopped = false;
+            for (int i = 0; i < (int) slots.size(); ++i)
+                stopped = stopped || ((slots[(size_t) i].decoding || slots[(size_t) i].paused) && slot_stopped(i));
+            if (stopped) drain_pipe();
+            else {
+                bool ready = true;
+                pipe.step([&](auto& p, const auto& rows) { settle_pipe(p, rows); },
+                          [&](const auto& rows) { return ready = pipe_ready(rows); },
+                          [&](const auto& rows) { return launch_pipe(rows); });
+                if (!ready || !pipe_done.empty()) drain_pipe();
+                return;
+            }
+        }
         for (int i = 0; i < (int) slots.size(); ++i)
             if (slots[(size_t) i].paused && slot_stopped(i)) {
                 slots[(size_t) i].paused = false;
@@ -674,26 +738,17 @@ struct Server {
                 ls.push_back(&slots[(size_t) i].bl);
                 limit.push_back(slots[(size_t) i].max_new - slots[(size_t) i].produced);
             }
+            if (fnx::staged() && fnx::stage_slots() >= 2 && ls.size() >= 2) {
+                pipe.start(rows, [&](const auto& group) { return launch_pipe(group); });
+                return;
+            }
             for (int i : rows) ++slots[(size_t) i].rounds;
             auto emit = [&](int r, int tok) {
                 say("BT " + std::to_string(rows[(size_t) r]) + " " + std::to_string(tok));
                 ++slots[(size_t) rows[(size_t) r]].produced;
             };
             std::vector<fnx::BatchDecoder::Emitted> got;
-            if (fnx::staged() && ls.size() >= 2) {
-                // ds41 WP5b: pipeline stages (FNX_LAYERS's two processes, FNX_STAGES): two lane groups, the second's window
-                // on the first stage while the first's is on the last
-                const long h = (long) (ls.size() + 1) / 2;
-                const std::vector<fnx::BatchLane*> g1(ls.begin(), ls.begin() + h), g2(ls.begin() + h, ls.end());
-                const std::vector<int> l1(limit.begin(), limit.begin() + h), l2(limit.begin() + h, limit.end());
-                fnx::BatchDecoder::Pending p1 = dec->launch(g1);
-                fnx::BatchDecoder::Pending p2 = dec->launch(g2);
-                got = dec->settle(p1, l1, emit);
-                const std::vector<fnx::BatchDecoder::Emitted> got2 = dec->settle(p2, l2, [&](int r, int tok) { emit((int) h + r, tok); });
-                got.insert(got.end(), got2.begin(), got2.end());
-            } else {
-                got = dec->window(ls, limit, emit);
-            }
+            got = dec->window(ls, limit, emit);
             for (size_t r = 0; r < rows.size(); ++r) {
                 const int i = rows[r];
                 if (got[r].eos) finish_slot(i, fnx::Finish::stop);
@@ -747,6 +802,7 @@ struct Server {
             if (!any_decoding()) return;
             try {
                 decode_step();
+                drain_pipe();   // the next prompt chunk/checkpoint may call Engine
             } catch (const fnx::Refused& ex) {
                 throw std::runtime_error(std::string("a decoding window during a prompt read: ") + ex.what());
             }
@@ -755,6 +811,7 @@ struct Server {
 
     // the idle slot whose lane holds the longest prefix of the prompt (prefer on a tie; -1: no idle slot)
     int best_slot(const std::vector<int>& ids, int prefer) {
+        drain_pipe();
         int best = -1;
         size_t best_n = 0;
         const int was = e.lane();
@@ -806,6 +863,7 @@ struct Server {
     }
 
     void solo(const GenReq& r) {
+        drain_pipe();
         const Running running(in, r.seq);
         yield_said = false;
         int slot = best_slot(r.ids, 0);
@@ -871,6 +929,7 @@ struct Server {
     }
 
     void admit(const GenReq& r) {
+        drain_pipe();
         if (r.slot < 0 || r.slot >= (int) slots.size() || !slots[(size_t) r.slot].free()) {
             say("ERR BGEN: no such free slot " + std::to_string(r.slot) + " (--batch " + std::to_string(slots.size()) + ")");
             return;
@@ -910,6 +969,7 @@ struct Server {
                 return;
             }
             decode_step();
+            drain_pipe();
         }
         // best_slot only considers idle lanes. If a decoding lane holds nearly the same sequence, clone its committed
         // state instead of re-reading the whole prompt beside it. The server is single-threaded here, so no window is
@@ -1025,13 +1085,13 @@ struct Server {
             // requests first; the decoding slots' window when none is waiting
             upkeep();
             if (!in.next(line, seq, !any_decoding(), std::chrono::duration_cast<std::chrono::milliseconds>(UPKEEP))) {
-                if (in.closed()) return;
+                if (in.closed()) { drain_pipe(); return; }
                 decode_step();
                 continue;
             }
             if (line.empty()) continue;
             const std::string cmd = line.substr(0, line.find(' '));
-            if (cmd == "QUIT") return;
+            if (cmd == "QUIT") { drain_pipe(); return; }
             if (cmd != "GEN" && cmd != "BGEN" && cmd != "GENI" && cmd != "BGENI") {
                 say("ERR " + cmd + ": not supported by sfnx");
                 continue;
@@ -1145,6 +1205,13 @@ int main(int argc, char** argv) {
         } catch (const std::exception& ex) {
             fail(ex);
         }
+    } catch (const std::exception& ex) {
+        fail(ex);
+    }
+    // _Exit skips PipeFirst's destructor. Stop its worker explicitly after sessions
+    // have dropped their saved states and run() has drained every window.
+    if (fnx::remote_next()) try {
+        e->stop_remote();
     } catch (const std::exception& ex) {
         fail(ex);
     }

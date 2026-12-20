@@ -12,7 +12,7 @@
 #include <string>
 #include <vector>
 
-#include "../src/ff_split.hpp"
+#include "../src/ff_split_gguf.hpp"
 #include "../src/model.hpp"   // card_split.hpp: this build's split settings
 
 using namespace fnx;
@@ -55,6 +55,39 @@ static void show(const char* what, const SplitBudget& b, const SplitChoice& ch) 
 }
 
 int main() {
+    {
+        std::map<std::string, Tensor> tensors;
+        auto add = [&](const std::string& name, size_t bytes) { Tensor t; t.nbytes = bytes; tensors.emplace(name, t); };
+        for (int l = 0; l < NL; ++l) {
+            const std::string p = "blk." + std::to_string(l) + ".";
+            add(p + "ffn_up_exps.weight", 100 * FF_BLOCKS);
+            add(p + "ffn_up_shexp.weight", 10 * FF_BLOCKS);
+            add(p + "attn_q.weight", 200 * NCARD);
+            add(p + "attn_norm.weight", 20);
+        }
+        add("output.weight", 300 * NCARD);
+        add("output_hc_norm.weight", 10);
+        add("output_hc_down.weight", 10);
+        add("output_hc_up.weight", 10);
+        add("blk." + std::to_string(NL) + ".ffn_up_exps.weight", 17 * FF_BLOCKS);
+        SplitEnv full;
+        full.ram_gib = 0;
+        full.block_buf_mib = 0;
+        full.overhead_mib = 0;
+        SplitEnv first = full, last = full;
+        first.layer_hi = last.layer_lo = 34;
+        first.head = false;
+        const std::vector<double> avail(NCARD, 1e12);
+        const auto a = ff_split_budget(tensors, avail, first), b = ff_split_budget(tensors, avail, last), all = ff_split_budget(tensors, avail, full);
+        check(a.b.block_experts == 3400 && b.b.block_experts == (NL - 34) * 100, "each process budgets only its experts");
+        check(a.experts_full + b.experts_full == all.experts_full, "process experts partition the full model");
+        check(a.dense == 34 * 220 && b.dense == (NL - 34) * 220 + 330, "only last process budgets the head");
+        check(a.b.block_other == 340 && b.b.block_other == all.b.block_other - 340, "only last process budgets draft experts");
+        check(split_lane_block_pages(first) < split_lane_block_pages(full) && split_lane_block_pages(last) < split_lane_block_pages(full),
+              "lane state reserve follows owned layers");
+        std::puts("process FF budgets: owned experts/dense/shared, head/draft only last, local lane states: ok");
+    }
+
     // 1. lists
     {
         const auto v = parse_ff_blocks("8,8,2,2", 4, 20, 12);

@@ -235,8 +235,11 @@ its contract's programs and tests, and refuses every other program by name.
   order (lanes, windows, commits, prompt reads in its chunks, saved states kept under ids, images' cells), and waits
   for what only the last has (the head's tokens, `top_tokens`, `last_logits`, the draft layer's tokens). Two lane groups
   interleave as with `FNX_STAGES` (`FNX_STAGE_SLOTS`, default 2 on the first, 1 on the last); a window is committed before
-  the next is finished. Each process's FF split is given (`FNX_FF_BLOCKS=6,6,4,4` and `10,10`; `auto` is refused), the
-  arena is off (each pool holds the context's pages; the first gives up any the last's lacks), `FNX_PF_ROWS` the same
+  the next is finished. The server keeps both groups in flight across decode steps, draining before prompt chunks,
+  parking, cancellation and shutdown. Saved states report the last process's bytes back to the first, so
+  `--conversation-cache-mib` counts both halves, including the memory held on node1.
+  Each process can use `FNX_FF_BLOCKS=auto`, which budgets its owned layers and the head and draft experts only on
+  the last process. The arena is off (each pool holds the context's pages; the first gives up any the last's lacks), `FNX_PF_ROWS` the same
   on both. `FNX_PIPE_WAIT_S` (default 1800) bounds the waits for the other process to load. Unset, a build is the one it
   always was.
 

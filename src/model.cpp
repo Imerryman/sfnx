@@ -2222,8 +2222,6 @@ std::vector<int> Model::pick_ff_split(Load how) {
         std::fprintf(stderr, "fnx: FF split %s (FNX_FF_BLOCKS)\n", blocks_str(v).c_str());
         return v;
     }
-    if (procs())   // ds41 WP5b: the auto split budgets every layer's experts on these cards
-        throw std::runtime_error("FNX_FF_BLOCKS=auto: not with two processes (FNX_LAYERS): give each process its split (e.g. 6,6,4,4 and 10,10)");
     std::vector<double> avail(NCARD);
     for (int c = 0; c < NCARD; ++c) {
         ck(cudaSetDevice(c), "cudaSetDevice");

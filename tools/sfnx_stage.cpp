@@ -205,6 +205,9 @@ int main(int argc, char** argv) {
                     const int kv = c.get();
                     c.done();
                     states[id] = eng().save_state(kv != 0);
+                    fnx::PipeMsg saved;
+                    saved.put_u64(states[id]->total());
+                    r->chan.reply(fnx::PK_SAVED, num, saved);
                     break;
                 }
                 case fnx::PK_LOAD: {

@@ -1,3 +1,4 @@
+#include "serve_sched.hpp"
 // The pipeline stages' scheduling (src/pipe_sched.hpp) and stage table (src/pipe.hpp), on the CPU alone (ds41 WP5):
 //   1. FNX_STAGES's text: the tables a build takes (4+2 on six cards, 1+1 on two, 2+2 on four, one stage) and every
 //      way of getting it wrong, each refused with its own message;
@@ -372,7 +373,60 @@ struct Sim {
     }
 };
 
+// Exercise the same persistent queue used by sfnx, with an Engine double that refuses
+// duplicate lane ownership, state calls with windows pending, and settlement out of order.
+static void served_steps() {
+    for (int lanes : {2, 4, 6}) {
+        sfnx::ServeSched<int> q;
+        std::vector<int> pending, busy(6, 0), trace;
+        int serial = 0, settled = 0;
+        auto launch = [&](const std::vector<int>& rows) {
+            if (pending.size() >= 2) throw std::runtime_error("served: too many windows");
+            for (int r : rows) if (busy.at(r)++) throw std::runtime_error("served: lane already pending");
+            pending.push_back(++serial);
+            trace.push_back(serial);
+            return serial;
+        };
+        auto settle = [&](int p, const std::vector<int>& rows) {
+            if (pending.empty() || pending.front() != p) throw std::runtime_error("served: settle order");
+            pending.erase(pending.begin());
+            for (int r : rows) if (--busy.at(r)) throw std::runtime_error("served: lane ownership");
+            trace.push_back(-p);
+            ++settled;
+        };
+        std::vector<int> rows;
+        for (int i = 0; i < lanes; ++i) rows.push_back(i);
+        q.start(rows, launch);
+        for (int step = 0; step < 200; ++step) {
+            q.step(settle, [](const auto&) { return true; }, launch);
+            if (pending.size() != 2) throw std::runtime_error("served: lost overlap across steps");
+            // A prompt chunk, checkpoint, park/load/reset, cancellation, or stop is a barrier.
+            if (step % 7 == 0) {
+                q.drain(settle);
+                if (!pending.empty() || !q.empty()) throw std::runtime_error("served: state call before settle");
+                for (int b : busy) if (b) throw std::runtime_error("served: barrier retained a lane");
+                q.start(rows, launch);
+            }
+        }
+        q.drain(settle);
+        if (serial != settled || trace.size() < 4 || trace[0] != 1 || trace[1] != 2 || trace[2] != -1 || trace[3] != 3)
+            throw std::runtime_error("served: launch A B, settle A, launch A successor");
+        // A page shortage or terminal group prevents its successor; the caller drains
+        // the other group before parking or rebuilding groups with newly admitted lanes.
+        q.start(rows, launch);
+        q.step(settle, [](const auto&) { return false; }, launch);
+        if (pending.size() != 1) throw std::runtime_error("served: relaunched a stopped group");
+        q.drain(settle);
+        rows.pop_back();
+        q.start(rows, launch);
+        q.drain(settle);
+        if (serial != settled) throw std::runtime_error("served: stop left a window");
+    }
+    std::puts("served steps: persistent 2/4/6-lane groups, prompt/park/state/cancel/stop barriers and page shortage: ok");
+}
+
 int main() {
+    served_steps();
     table_tests();
     rule_tests();
     long windows = 0, clears = 0, drafts = 0, runs = 0;
