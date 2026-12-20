@@ -3,6 +3,7 @@
 
 #include <chrono>
 #include <cstdint>
+#include <exception>
 #include <functional>
 #include <memory>
 #include <stdexcept>
@@ -35,6 +36,7 @@ BatchDrafts batch_drafts();
 #if FNX_NANO
 void nano_stage_report();   // FNX_NANO_STAGES=1: the last window's time by stage (nano_engine.cu)
 #endif
+struct PipeRemote;          // ds41 WP5b: the channel between two processes' stages (pipe_remote.hpp)
 // FNX_RING_F32: decode's sums between cards as fp32 (true) or fp16 pairs; fp16 pairs by default.
 // Read at each call (an Engine reads it when it is made; the lab's identity records reads it too); not 0 or 1 throws
 bool ring_f32();
@@ -166,6 +168,13 @@ public:
     std::vector<int> finish(Ticket t);
     void commit_rows(Ticket t, const std::vector<int>& keep);
     int in_flight() const;   // windows launched and not yet committed
+    // ---- ds41 WP5b: the last stage's process (tools/sfnx_stage.cpp) as it carries out the first's calls: the next
+    // window's hand-off number (its window must be the one the first numbered so), and a prompt read in the first's
+    // chunks (pass by pass, each chunk's rows) with each chunk's rows from the prompt link
+    void pipe_expect(unsigned seq) { expect_seq_ = seq; }
+    std::vector<int> pipe_ready() const { return {ready_pages_, lane_block_pages(), pf_c_}; }   // PK_READY's numbers
+    void prefill_in(const std::vector<int>& tokens, int after, const std::vector<std::vector<int>>& passes);
+    // ---- end ds41 WP5b
     // ---- end pipeline stages
     // the row counts of each verify_rows() graph held for these lanes in this order (one graph a row total): a window
     // with one of these layouts runs without a capture (last_capture_ms: the cost of one without)
@@ -187,6 +196,9 @@ public:
         bool kv = false;
         std::vector<void*> host;      // per card
         std::vector<size_t> bytes;    // per card
+        // ds41 WP5b: two processes (pipe.hpp FNX_LAYERS): the last stage's copy, kept there under this id until freed
+        uint64_t remote_id = 0;
+        std::shared_ptr<PipeRemote> remote;
         size_t total() const;
         SeqState() = default;
         SeqState(const SeqState&) = delete;
@@ -343,6 +355,8 @@ private:
         int ctl[2] = {0, 0};                   // [0] its position (a verify's), [1] its ring tag
         std::vector<int> lane_ctl, row_pos;    // its uploads: each lane's position and tag, each row's position
         unsigned seq = 0;                      // its hand-off number
+        uint64_t cmd = 0;                      // ds41 WP5b: its command to the last stage's process (0: not posted yet)
+        std::exception_ptr late_err;           // a verify's n-gram rows failed after its launch: rethrown at its finish
         bool finished = false;
         std::vector<int> out;                  // each row's greedy token, once finished
         std::chrono::steady_clock::time_point t0;
@@ -379,6 +393,18 @@ private:
     void stage_commit(StageWin& w, const std::vector<int>& keep);   // a rows window's commit (commit_rows' copies) and its release
     StageWin& stage_win(Ticket t);
     bool stage_busy() const { return sched_ && sched_->in_flight() > 0; }
+    // ---- ds41 WP5b: two processes (pipe.hpp FNX_LAYERS, pipe_remote.hpp): the channel, the window number the last
+    // stage's worker expects next, the first's calls carried to the last (remote_post)
+    std::shared_ptr<PipeRemote> remote_;
+    unsigned expect_seq_ = 0;
+    void remote_open();                         // the file made (first) or taken over (last), the links, hello / ready
+    void remote_ready(int ctx_pages);           // the first waits for the last's engine; each process's context pages
+    int lanes_param_ = 1;                       // the Engine's lanes argument (the last's engine is made with the same)
+    int ready_pages_ = 0;                       // the last's engine: its pool's context pages (PK_READY)
+    int pf_pass() const;                        // the prompt path's chunks a pass, at most (prefill.cu; its link's size)
+    void remote_post(uint32_t kind, const std::vector<int>& words = {});
+    bool mtp_here() const { return mtp_ && !remote_next(); }   // the draft layer's cards and state are this process's
+    // ---- end ds41 WP5b
     // ---- end pipeline stages
     void mtp_enqueue(int T);
     const Mtp* mtp_ = nullptr;

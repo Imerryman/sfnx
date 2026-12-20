@@ -1,0 +1,200 @@
+// pipe_chan_test: the two processes' channel (src/pipe_chan.hpp, src/pipe_remote.hpp; ds41 WP5b) between two real
+// processes on the CPU alone (no cards):
+//   1. order and contents: thousands of commands of random sizes (the rings wrap many times, records padded at their
+//      ends), some answered, every answer the command's payload transformed, checked in order;
+//   2. results waited for out of their commands' order (PipeRemote keeps the early ones);
+//   3. the other process stopping on an error: the waiter's exception carries its reason;
+//   4. the other process gone (killed): the waiter's exception says so; a wait with a deadline that passes throws;
+//   5. a stale pair: a process with another FNX_PIPE_ID does not attach.
+// A step limit (alarm) turns a hang into a failure. Exit 0 when all pass.
+#include <signal.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <random>
+#include <string>
+#include <vector>
+
+#include "../src/pipe_remote.hpp"
+
+using namespace fnx;
+
+namespace {
+
+int fails = 0;
+void check(bool ok, const std::string& what) {
+    if (!ok) {
+        std::printf("FAIL: %s\n", what.c_str());
+        ++fails;
+    }
+}
+
+PipeLayout small_layout() {
+    PipeLayout L;
+    L.d = 64, L.maxt = 4, L.nl = 2, L.row_bytes = 256;
+    L.win_slots = 4, L.win_senders = 2, L.pf_slots = 4, L.pf_rows = 8;
+    L.cmd_bytes = 1 << 20, L.res_bytes = 1 << 20;
+    return L;
+}
+
+// the last stage's side: answers every command whose first word is odd with the payload reversed and plus one; kind
+// 900 fails with a reason; kind 901 sleeps a while (the first's deadline test)
+int child(const std::string& path, uint64_t id) {
+    try {
+        PipeChan ch;
+        ch.attach(path, id, 30);
+        for (;;) {
+            uint32_t kind = 0;
+            uint64_t num = 0;
+            PipeMsg m;
+            ch.next_cmd(kind, num, m);
+            if (kind == PK_STOP) return 0;
+            if (kind == 900) {
+                ch.fail("the test's reason, command " + std::to_string(num));
+                return 1;
+            }
+            if (kind == 901) {
+                usleep(1500 * 1000);
+                continue;
+            }
+            if (!m.w.empty() && (m.w[0] & 1)) {
+                PipeMsg o;
+                for (size_t i = m.w.size(); i-- > 0;) o.w.push_back(m.w[i] + 1);
+                ch.reply(PK_TOKENS, num, o);
+            }
+            pipe_st(&ch.hdr()->done, num);
+        }
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "child: %s\n", e.what());
+        return 2;
+    }
+}
+
+pid_t spawn(const std::string& path, uint64_t id) {
+    const pid_t p = fork();
+    if (p == 0) _exit(child(path, id));
+    return p;
+}
+
+}  // namespace
+
+int main() {
+    alarm(240);   // the step limit: a hang is a failure
+    const std::string path = "/dev/shm/pipe_chan_test." + std::to_string(getpid());
+    // ---- 1 and 2
+    {
+        auto r = std::make_shared<PipeRemote>();
+        r->chan.create(path, small_layout(), 7);
+        const pid_t kid = spawn(path, 7);
+        std::mt19937 rng(12345);
+        long answered = 0, words = 0;
+        for (int k = 0; k < 6000; ++k) {
+            PipeMsg m;
+            const int n = (int) (rng() % 3 == 0 ? rng() % 60000 : rng() % 40);
+            for (int i = 0; i < n; ++i) m.w.push_back((int32_t) rng());
+            words += n;
+            const uint64_t num = r->post(PK_WINDOW, m);
+            if (n && (m.w[0] & 1)) {
+                PipeMsg o = r->wait(num, PK_TOKENS);
+                bool same = o.w.size() == m.w.size();
+                for (size_t i = 0; same && i < m.w.size(); ++i) same = o.w[i] == m.w[m.w.size() - 1 - i] + 1;
+                check(same, "command " + std::to_string(num) + "'s answer is its payload reversed plus one");
+                ++answered;
+            }
+        }
+        // out of order: three answered commands, waited for 3, 1, 2
+        uint64_t n3[3];
+        for (int i = 0; i < 3; ++i) {
+            PipeMsg m;
+            m.put(2 * i + 1);
+            m.put(100 + i);
+            n3[i] = r->post(PK_WINDOW, m);
+        }
+        for (int i : {2, 0, 1}) {
+            PipeMsg o = r->wait(n3[i], PK_TOKENS);
+            check(o.w.size() == 2 && o.w[0] == 101 + i && o.w[1] == 2 * i + 2, "an answer waited for out of order is its own");
+        }
+        r->chan.wait([&] { return pipe_ld(&r->chan.hdr()->done) >= r->chan.posted(); }, "the child's last command", 30);
+        r->post(PK_STOP, PipeMsg{});
+        int st = 0;
+        waitpid(kid, &st, 0);
+        check(WIFEXITED(st) && WEXITSTATUS(st) == 0, "the child stops when told");
+        std::printf("order: %d commands (%ld words, %ld answered; the 1 MiB rings wrapped ~%ld times), out-of-order waits: %s\n", 6000 + 3, words,
+                    answered, words * 4 / (1 << 20), fails ? "FAIL" : "ok");
+    }
+    // ---- 3: the other process stops on an error
+    {
+        auto r = std::make_shared<PipeRemote>();
+        r->chan.create(path, small_layout(), 8);
+        const pid_t kid = spawn(path, 8);
+        PipeMsg m;
+        m.put(1);
+        r->post(900, m);
+        bool threw = false;
+        try {
+            PipeMsg q;
+            q.put(3);
+            (void) r->wait(r->post(PK_WINDOW, q), PK_TOKENS, 30);
+        } catch (const std::exception& e) {
+            threw = std::strstr(e.what(), "the test's reason, command 1") != nullptr;
+            if (!threw) std::printf("  (it said: %s)\n", e.what());
+        }
+        check(threw, "the waiter throws with the other process's reason");
+        int st = 0;
+        waitpid(kid, &st, 0);
+        std::printf("the other process's error reaches the waiter: %s\n", threw ? "ok" : "FAIL");
+    }
+    // ---- 4: the other process gone; a deadline that passes
+    {
+        auto r = std::make_shared<PipeRemote>();
+        r->chan.create(path, small_layout(), 9);
+        const pid_t kid = spawn(path, 9);
+        r->chan.wait([&] { return __atomic_load_n(&r->chan.hdr()->pid[1], __ATOMIC_ACQUIRE) != 0; }, "the child to attach", 30);
+        bool late = false;
+        try {
+            PipeMsg q;
+            q.put(901);
+            r->post(901, q);
+            PipeMsg a;
+            a.put(5);
+            (void) r->wait(r->post(PK_WINDOW, a), PK_TOKENS, 0.5);
+        } catch (const std::exception& e) {
+            late = std::strstr(e.what(), "0 s waiting for") != nullptr || std::strstr(e.what(), "waiting for") != nullptr;
+        }
+        check(late, "a wait past its deadline throws");
+        kill(kid, SIGKILL);
+        int st = 0;
+        waitpid(kid, &st, 0);
+        bool gone = false;
+        try {
+            PipeMsg q;
+            q.put(7);
+            (void) r->wait(r->post(PK_WINDOW, q), PK_TOKENS, 30);
+        } catch (const std::exception& e) {
+            gone = std::strstr(e.what(), "is gone") != nullptr;
+            if (!gone) std::printf("  (it said: %s)\n", e.what());
+        }
+        check(gone, "the waiter throws when the other process is gone");
+        std::printf("a deadline passes: %s; the other process killed: %s\n", late ? "ok" : "FAIL", gone ? "ok" : "FAIL");
+    }
+    // ---- 5: another pair's id does not attach
+    {
+        PipeChan a;
+        a.create(path, small_layout(), 10);
+        bool refused = false;
+        try {
+            PipeChan b;
+            b.attach(path, 11, 1);
+        } catch (const std::exception&) {
+            refused = true;
+        }
+        check(refused, "a process of another pair does not attach");
+        std::printf("another pair's id: %s\n", refused ? "ok" : "FAIL");
+    }
+    unlink(path.c_str());
+    std::printf(fails ? "pipe_chan_test: %d failure(s)\n" : "pipe_chan_test: ok\n", fails);
+    return fails ? 1 : 0;
+}

@@ -12,6 +12,12 @@
 #include "model.hpp"
 #include "owned.hpp"
 
+// ---- ds41 WP5b: this engine runs as one stage of two processes (pipe.hpp FNX_LAYERS; engine_stages.cu reads
+// card_slot, CardBuf's slots and hand-off members, PIPE_ROW_BYTES below). Never two stages in one process: its kernels
+// take the card count at compile time (pipe.hpp refuses FNX_STAGES for it)
+#define FNX_MODEL_STAGES 1
+// ---- end ds41 WP5b
+
 namespace fnx {
 
 // a lane's state on one card: its page table, recurrent states and histories, QSA raw-key rings; the engine's
@@ -136,12 +142,22 @@ struct CardBuf {
     float* probe_logits = nullptr;
     int* probe_guess = nullptr;
     unsigned long long* probe_cnt = nullptr;
-    // the pipeline prototype (pipe.hpp): this window's number (uploaded with ctl), the hand-off's block count (card 0 of
-    // a stage that sends), the shared slots' flags and rows as this card addresses them
+    // ---- ds41 WP5b: as one stage of two processes (pipe.hpp FNX_LAYERS): the card's stage (every card of the process
+    // is in it: its rings are the build's), its layers [lo, hi); a window's outputs a slot each (stage_slots(); slot 0's
+    // are the buffers above), which card_slot points the buffers above at: the recurrent snapshots and the PLE history's
+    // (the first stage keeps two windows in flight, each until its commit), the head's logits and best (the last stage);
+    // the hand-off's window number (uploaded with ctl) and the send kernel's block count
+    int sidx = 0, spos = 0, snc = NCARD, lo = 0, hi = NL;
+    struct SlotBufs {
+        float *head_logits = nullptr, *best_v = nullptr, *ple_hsnap = nullptr;
+        int* best_i = nullptr;
+        std::vector<float*> snap, hsnap;
+        cudaEvent_t ev0 = nullptr, ev1 = nullptr;
+    };
+    std::vector<SlotBufs> slots;
     int* pipe_seq = nullptr;
     unsigned* pipe_cnt = nullptr;
-    unsigned* pipe_flags = nullptr;
-    float* pipe_rows = nullptr;
+    // ---- end ds41 WP5b
 };
 
 // what engine_common.cu reads of this model (engine_parts.hpp says what each is)
@@ -171,6 +187,15 @@ constexpr bool MTP_HEAD_EVERY_ROW = true;
 // a lane's recurrent state on a card, floats a layer
 inline size_t state_floats(const CardW& w) { return (size_t) w.nv() * HS * HS; }
 inline unsigned* err_word(CardBuf& b) { return b.ring.err; }
+// ---- ds41 WP5b: a window row's payload across the two processes (its HC streams, pipe.cuh), and the card's window
+// outputs pointed at slot s's
+constexpr int PIPE_ROW_BYTES = D * (int) sizeof(float);
+inline void card_slot(CardBuf& b, int s) {
+    const CardBuf::SlotBufs& o = b.slots[(size_t) s];
+    b.head_logits = o.head_logits, b.best_v = o.best_v, b.best_i = o.best_i, b.ple_hsnap = o.ple_hsnap;
+    b.snap = o.snap, b.hsnap = o.hsnap;
+}
+// ---- end ds41 WP5b
 inline const char* window_error(unsigned err, bool draft) {
     if (err & 1u) return "a ring sum timed out";
     if (err & 2u) return "a ring sum met a NaN or inf (or, on the fp16 ring, a value past its range)";
@@ -182,6 +207,7 @@ inline const char* window_error(unsigned err, bool draft) {
         return m.c_str();
     }
     if (err & 64u) return "the host's n-gram rows failed after the window started (FNX_NGRAM=disk)";
+    if (err & 128u) return "the rows from the first stage's process did not come (FNX_LAYERS, FNX_PIPE_SHM)";
     if (err) return "an error bit no message names";
     return nullptr;
 }

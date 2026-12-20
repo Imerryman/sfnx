@@ -24,12 +24,15 @@
 #include "pipe_sched.hpp"
 #if FNX_MODEL_STAGES
 #include "pipe.cuh"
+#include "pipe_remote.hpp"   // ds41 WP5b
 #endif
 
 #include <cuda_runtime.h>
 
 #include <algorithm>
 #include <chrono>
+#include <cstdlib>
+#include <cstring>
 #include <stdexcept>
 #include <string>
 
@@ -91,9 +94,136 @@ void Engine::stages_init() {
         h.err = halloc<unsigned>(NCARD);
     }
     links_.clear();
+    if (procs()) {   // ds41 WP5b: two processes: the links are the shared file's
+        remote_open();
+        links_.push_back(remote_->win);
+        pf_links_.assign(1, remote_->pf);
+        return;
+    }
     for (int s = 0; s + 1 < nstages(); ++s)
         links_.push_back(pipe_link_alloc(ns, MAXT, PIPE_ROW_BYTES, stage(s).nc, [](void* p) { own_pinned(p); }));
 }
+
+// ---- ds41 WP5b: two processes (pipe.hpp FNX_LAYERS). The first stage's process lays out the shared file with its first
+// engine and keeps it (pipe_first_remote) for every engine after; the last's took it over before making its first
+// engine (tools/sfnx_stage.cpp). Each process registers the whole file with CUDA once (page-locked, mapped at the same
+// address on every card); the links are in it. Each engine the first makes waits until the last is through with the
+// engine before, starts the links' flags and counters again (a flag left from the engine before could hold a number a
+// window of this one has), and sends its settings (PK_ENGINE): the last makes its engine with them (PK_READY, waited for
+// by remote_ready at the end of this engine's constructor)
+static std::shared_ptr<PipeRemote>& pipe_first_remote() {
+    static std::shared_ptr<PipeRemote> r;
+    return r;
+}
+void Engine::remote_open() {
+    const char* path = std::getenv("FNX_PIPE_SHM");
+    const char* idv = std::getenv("FNX_PIPE_ID");
+    const uint64_t id = idv ? std::strtoull(idv, nullptr, 10) : 0;
+    if (remote_next()) {
+        std::shared_ptr<PipeRemote>& fr = pipe_first_remote();
+        if (!fr) {
+            PipeLayout L;
+            L.d = D, L.maxt = MAXT, L.nl = NL, L.row_bytes = PIPE_ROW_BYTES;
+            L.win_slots = PIPE_SLOTS, L.win_senders = NCARD;
+            L.pf_slots = std::max(4, 2 * pf_pass());   // up to a pass of chunks ahead of the last stage
+            L.pf_rows = pf_c_;
+            L.cmd_bytes = (int64_t) 8 << 20;
+            // the biggest result: last_logits of a window (MAXT rows of the vocabulary), twice over for the ring
+            L.res_bytes = std::max<int64_t>((int64_t) 16 << 20, ((int64_t) MAXT * m_.vocab * 4 + 4096) * 2 / 8 * 8 + 8);
+            fr = std::make_shared<PipeRemote>();
+            fr->chan.create(path, L, id);
+            // the process's end: the last stage's process stops too (run before the static above goes)
+            std::atexit([] {
+                if (std::shared_ptr<PipeRemote>& r = pipe_first_remote()) try {
+                        r->post(PK_STOP, PipeMsg{});
+                    } catch (...) {
+                    }
+            });
+        }
+        remote_ = fr;
+    } else {
+        remote_ = pipe_remote_handoff();
+        if (!remote_) throw std::runtime_error("FNX_LAYERS: the last stage's engine is made by tools/sfnx_stage.cpp (it takes the shared file over first)");
+    }
+    PipeChan& ch = remote_->chan;
+    PipeHdr* h = ch.hdr();
+    const PipeLayout& L = h->lay;
+    if (L.d != D || L.maxt != MAXT || L.nl != NL || L.row_bytes != PIPE_ROW_BYTES || L.win_slots != PIPE_SLOTS)
+        throw std::runtime_error("FNX_PIPE_SHM: the other stage's build is another model's or version's (row " + std::to_string(L.d) + ", window " +
+                                 std::to_string(L.maxt) + ", layers " + std::to_string(L.nl) + ")");
+    if (L.pf_rows < pf_c_ && remote_next())
+        throw std::runtime_error("FNX_PF_ROWS: this engine's prompt chunks are " + std::to_string(pf_c_) + " rows, the link's " + std::to_string(L.pf_rows) +
+                                 " (one setting for every engine of the process)");
+    if (L.pf_rows > pf_c_ && remote_prev())
+        throw std::runtime_error("FNX_PF_ROWS: the first stage's prompt chunks are " + std::to_string(L.pf_rows) + " rows, this engine's " +
+                                 std::to_string(pf_c_) + " (give both the same)");
+    if (!remote_->registered) {
+        const cudaError_t e = cudaHostRegister(ch.base(), ch.bytes(), cudaHostRegisterPortable | cudaHostRegisterMapped);
+        if (e != cudaSuccess) {
+            cudaGetLastError();
+            throw std::runtime_error(std::string("FNX_PIPE_SHM: registering the shared file with CUDA (") + std::to_string(ch.bytes() >> 20) + " MiB): " +
+                                     cudaGetErrorString(e));
+        }
+        void* dp = nullptr;
+        if (cudaHostGetDevicePointer(&dp, ch.base(), 0) != cudaSuccess || dp != (void*) ch.base()) {
+            cudaGetLastError();
+            throw std::runtime_error("FNX_PIPE_SHM: the shared file has another address on the cards (no UVA)");
+        }
+        remote_->registered = true;
+        PipeLink& w = remote_->win;
+        w.rows = ch.base() + h->win_rows_off, w.flags = (unsigned*) (ch.base() + h->win_flags_off);
+        w.slots = L.win_slots, w.rows_max = L.maxt, w.row_bytes = L.row_bytes, w.senders = L.win_senders;
+        PipeLink& f = remote_->pf;
+        f.rows = ch.base() + h->pf_rows_off, f.flags = (unsigned*) (ch.base() + h->pf_flags_off);
+        f.slots = L.pf_slots, f.rows_max = L.pf_rows, f.row_bytes = L.row_bytes, f.senders = L.win_senders;
+    }
+    remote_->pf_seq = 0;   // the last's worker does the same at PK_ENGINE
+    if (remote_next()) {
+        ch.wait([&] { return pipe_ld(&h->done) >= ch.posted(); }, "the last stage's process to finish the engine before", (double) env_int("FNX_PIPE_WAIT_S", 1800));
+        std::memset((void*) remote_->win.flags, 0, (size_t) L.win_slots * L.win_senders * PIPE_FLAG_WORDS * sizeof(unsigned));
+        std::memset((void*) remote_->pf.flags, 0, (size_t) L.pf_slots * L.win_senders * PIPE_FLAG_WORDS * sizeof(unsigned));
+        pipe_st(&h->win_read, 0);
+        pipe_st(&h->pf_read, 0);
+        __atomic_thread_fence(__ATOMIC_SEQ_CST);
+        PipeMsg m;
+        m.put(max_ctx_), m.put(lanes_param_), m.put(local_stage().hi), m.put(pf_c_);
+        remote_->ready_cmd = remote_->post(PK_ENGINE, m);
+    }
+    std::fprintf(stderr, "fnx: pipeline stage %d of two processes: layers %d..%d%s%s, through %s (%.0f MiB)\n", stages().local, local_stage().lo,
+                 local_stage().hi - 1, remote_next() ? ", embeds the tokens" : "", remote_prev() ? ", runs the head and the draft layer" : "", path,
+                 ch.bytes() / 1048576.0);
+}
+
+// the first of two processes: the last's engine made (FNX_PIPE_WAIT_S, default 1800: at the first engine it loads its
+// model meanwhile), and its pool's context pages at least this one's (else this pool gives up the difference: both take
+// a lane's pages alike, so the last never runs short first). The last's engine: its numbers for the worker's PK_READY
+void Engine::remote_ready(int ctx_pages) {
+    if (!procs()) return;
+    if (remote_prev()) {
+        ready_pages_ = ctx_pages;
+        return;
+    }
+    const long long wait_s = env_int("FNX_PIPE_WAIT_S", 1800);
+    std::fprintf(stderr, "fnx: pipeline: waiting for the last stage's engine (FNX_PIPE_WAIT_S %lld)\n", wait_s);
+    PipeMsg r = remote_->wait(remote_->ready_cmd, PK_READY, (double) wait_s);
+    const int last_pages = r.get(), last_block = r.get(), last_pf = r.get();
+    r.done();
+    if (last_pf < pf_c_) throw std::runtime_error("FNX_PF_ROWS: the last stage's prompt chunks are " + std::to_string(last_pf) + " rows, this engine's " + std::to_string(pf_c_));
+    if (last_pages < ctx_pages) {
+        const int cut = std::min((int) free_pages_.size(), ctx_pages - last_pages);
+        free_pages_.erase(free_pages_.begin(), free_pages_.begin() + cut);   // the highest: low pages go first
+        std::fprintf(stderr, "fnx: pipeline: the last stage's pool holds %d context pages, this one %d: %d given up here\n", last_pages, ctx_pages, cut);
+    }
+    std::fprintf(stderr, "fnx: pipeline: the last stage's engine is ready (process %d; a lane's block %d pages there, %d here)\n",
+                 remote_->chan.hdr()->pid[1], last_block, lane_block_pages());
+}
+
+void Engine::remote_post(uint32_t kind, const std::vector<int>& words) {
+    PipeMsg m;
+    m.w.assign(words.begin(), words.end());
+    remote_->post(kind, m);
+}
+// ---- end ds41 WP5b
 
 void Engine::stage_select(int slot) {
     for (CardBuf* b : cb_) card_slot(*b, slot);
@@ -118,7 +248,6 @@ Engine::StageWin& Engine::stage_launch(StageKind kind, const std::vector<int>& l
         T = (int) tokens.size();
         if (T < 1 || T > MAXT) throw std::runtime_error("window: 1..MAXT tokens");
         if (pos_ + T > max_ctx_) throw std::runtime_error("window: context full");
-        if (ngram_late()) throw std::runtime_error("verify: the n-gram rows read after the launch have no stage path");
         counts = {T};
     } else {
         if (kind == SW_STEP) {
@@ -146,7 +275,10 @@ Engine::StageWin& Engine::stage_launch(StageKind kind, const std::vector<int>& l
     if (kind == SW_VERIFY) {
         ensure_pages(pos_ + T);
         const int h0 = (int) history_.size();
-        embed_into(0, T, pos_, [&](int q) -> int { return q < h0 ? history_[(size_t) q] : tokens[(size_t) (q - h0)]; }, nullptr);
+        const std::function<int(int)> tok_at = [&](int q) -> int { return q < h0 ? history_[(size_t) q] : tokens[(size_t) (q - h0)]; };
+        if (remote_prev()) {   // ds41 WP5b: the rows come in from the first stage's process
+        } else if (ngram_late()) embed_tokens_into(0, T, pos_, tok_at);   // the n-gram rows after the launch (stage_part)
+        else embed_into(0, T, pos_, tok_at, nullptr);
         w.ctl[0] = pos_;
         w.ctl[1] = (int) take_tags(1);   // a ring clear drains the windows in flight first (the model's clear_rings)
     } else {
@@ -167,8 +299,9 @@ Engine::StageWin& Engine::stage_launch(StageKind kind, const std::vector<int>& l
                 ensure_pages_of(lanes[i], L.pos + k);
                 const std::vector<int>& h = L.history;
                 const int h0 = (int) h.size();
-                embed_into(r, k, L.pos, [&](int q) -> int { return q < h0 ? h[(size_t) q] : tokens[(size_t) (r + q - h0)]; },
-                           kind == SW_STEP ? "step" : "verify_rows");
+                if (!remote_prev())   // ds41 WP5b: the last of two processes takes its rows from the first's
+                    embed_into(r, k, L.pos, [&](int q) -> int { return q < h0 ? h[(size_t) q] : tokens[(size_t) (r + q - h0)]; },
+                               kind == SW_STEP ? "step" : "verify_rows");
                 // the lane's recurrent history half flips, as a window of its own would
                 tags[(size_t) i] = L.tag + 1u;
                 w.lane_ctl[(size_t) 2 * i] = L.pos;
@@ -188,6 +321,16 @@ Engine::StageWin& Engine::stage_launch(StageKind kind, const std::vector<int>& l
         w.ctl[1] = (int) ring_tag();   // a ring clear drains the windows in flight first
     }
     w.embed_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    // ---- ds41 WP5b: the last of two processes numbers the window as the first did (it runs every window the first
+    // sends it, in order; a window the first dropped before sending leaves a gap)
+    if (remote_prev() && expect_seq_) {
+        if (expect_seq_ <= pipe_seq_)
+            throw std::runtime_error(what + ": the first stage's window " + std::to_string(expect_seq_) + " after this one's " + std::to_string(pipe_seq_) +
+                                     " (the two processes are out of step)");
+        pipe_seq_ = expect_seq_ - 1;
+        expect_seq_ = 0;
+    }
+    // ---- end ds41 WP5b
     w.seq = ++pipe_seq_;
     H.ctl[0] = w.ctl[0];
     H.ctl[1] = w.ctl[1];
@@ -213,6 +356,7 @@ Engine::StageWin& Engine::stage_launch(StageKind kind, const std::vector<int>& l
     w.gi = graph_pick(win ? cb_[0]->win_graphs : cb_[0]->batch_graphs, T, key, hit, &busy);
     cap_slot_ = slot;
     cap_seq_ = 0;
+    if (dump && win && procs()) throw std::runtime_error("FNX_DUMP: not with two processes (FNX_LAYERS): dump a one-process build");
     if (dump && win) {
         // dumping waits on the cards between layers: every stage's part at once, uncaptured
         stage_select(slot);
@@ -318,6 +462,13 @@ Engine::StageWin& Engine::stage_launch(StageKind kind, const std::vector<int>& l
     w.id = sched_->launch(lanes);
     wins_[(size_t) slot] = std::move(w);
     StageWin& W = wins_[(size_t) slot];
+    // ds41 WP5b: the first of two processes writes the window's link slot (its number's) once the last has read the
+    // window that used it before
+    if (remote_next()) {
+        const PipeHdr* hh = remote_->chan.hdr();
+        const uint64_t need = W.seq > (unsigned) remote_->win.slots ? W.seq - (unsigned) remote_->win.slots : 0;
+        remote_->chan.wait([&] { return pipe_ld(&hh->win_read) >= need; }, "a free window slot in the link");
+    }
     const auto l0 = std::chrono::steady_clock::now();
     stage_part(W, 0);
     W.launch_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - l0).count();
@@ -326,15 +477,44 @@ Engine::StageWin& Engine::stage_launch(StageKind kind, const std::vector<int>& l
 
 void Engine::stage_part(StageWin& w, int s) {
     const Stage& st = stage(s);
+    // ---- ds41 WP5b: another process's stage. Before this one's: its rows come in through the link (the first stage's
+    // process sent them). After it: the window goes to the last stage's process, numbered as here
+    if (st.remote) {
+        if (s < stages().local) return;
+        // the last stage's process runs a window at a time: every window before this one committed first
+        for (const StageWin& o : wins_)
+            if (o.id && o.id < w.id && o.finished)
+                throw std::runtime_error("pipe: window " + std::to_string(w.id) + " would go to the last stage's process before window " + std::to_string(o.id) +
+                                         " is committed (with two processes, commit a window before finishing the next)");
+        PipeMsg m;
+        m.put((int) w.kind);
+        m.put((int) w.seq);
+        m.put_list(w.lanes);
+        m.put_list(w.counts);
+        m.put_list(w.tokens);
+        w.cmd = remote_->post(PK_WINDOW, m);
+        return;
+    }
+    // ---- end ds41 WP5b
     SlotHost& H = slot_host_[(size_t) w.slot];
     const int T = (int) w.tokens.size();
     h_.R0 = H.R0;
+    // FNX_NGRAM=disk on a verify: the token rows up, the n-gram rows read after the launch (verify's late path)
+    const bool late = s == 0 && w.kind == SW_VERIFY && ngram_late();
+    const unsigned tag = (unsigned) w.ctl[1];
+    if (late) {
+        std::fill(H.err, H.err + NCARD, 0u);
+        __atomic_store_n(h_.ngram_flag, ~tag, __ATOMIC_RELEASE);
+    }
     auto part = [&](int c) {
         CardBuf& b = *cb_[c];
         ck(cudaSetDevice(b.dev), "set");
         card_slot(b, w.slot);
         ck(cudaEventRecord(b.slots[(size_t) w.slot].ev0, b.st), "event");
-        if (s == 0) rows_upload(b, T);
+        if (s == 0) {
+            if (late) rows_upload_tokens(b, T);
+            else rows_upload(b, T);
+        }
         ck(cudaMemcpyAsync(b.ctl, H.ctl, 2 * sizeof(int), cudaMemcpyHostToDevice, b.st), "ctl");
         ck(cudaMemcpyAsync(b.pipe_seq, H.seq, sizeof(int), cudaMemcpyHostToDevice, b.st), "pipe seq");
         if (w.kind != SW_VERIFY)
@@ -350,12 +530,23 @@ void Engine::stage_part(StageWin& w, int s) {
         ck(cudaEventRecord(b.slots[(size_t) w.slot].ev1, b.st), "event");
         card_slot(b, out_slot_);   // between calls the outputs top_tokens and draft read: the window finished last
     };
-    if (par_launch()) {
-        on_cards([&](int c) {
-            if (stage_of(c) == s) part(c);
-        });
-    } else {
-        for (int c = st.c0; c < st.c0 + st.nc; ++c) part(c);
+    try {
+        if (par_launch()) {
+            on_cards([&](int c) {
+                if (stage_of(c) == s) part(c);
+            });
+        } else {
+            for (int c = st.c0; c < st.c0 + st.nc; ++c) part(c);
+        }
+        if (late) {
+            const int h0 = (int) history_.size();
+            ngram_rows_late(T, w.ctl[0], [&](int q) -> int { return q < h0 ? history_[(size_t) q] : w.tokens[(size_t) (q - h0)]; }, tag);
+        }
+    } catch (...) {
+        if (!late) throw;
+        // the cards' wait for the rows aborted (an error bit; they run to the window's end); rethrown at its finish
+        w.late_err = std::current_exception();
+        __atomic_store_n(h_.ngram_flag, tag ^ NGRAM_ABORT, __ATOMIC_RELEASE);
     }
 }
 
@@ -380,15 +571,37 @@ std::vector<int> Engine::stage_finish(StageWin& w) {
     out_slot_ = w.slot;
     stage_select(w.slot);
     const char* name = w.kind == SW_VERIFY ? "window" : w.kind == SW_STEP ? "step" : "verify_rows";
+    if (w.late_err) {   // the host's n-gram rows failed after the launch: that failure, with what the cards said besides
+        const std::exception_ptr le = w.late_err;
+        w.late_err = nullptr;
+        if (const char* e = window_error(err & ~64u, false)) {
+            try {
+                std::rethrow_exception(le);
+            } catch (const std::exception& x) {
+                throw std::runtime_error(std::string(x.what()) + "; and in the same window: " + e);
+            }
+        }
+        std::rethrow_exception(le);
+    }
     if (const char* e = window_error(err, false)) throw std::runtime_error(std::string(name) + ": " + e);
     const int T = (int) w.tokens.size();
     std::vector<int> out((size_t) T);
-    for (int t = 0; t < T; ++t) {
-        int best = -1;
-        for (int c = 0; c < NCARD; ++c)
-            if (card_head(c) && (best < 0 || H.bv[(size_t) c * MAXT + t] > H.bv[(size_t) best * MAXT + t])) best = c;
-        out[(size_t) t] = H.bi[(size_t) best * MAXT + t];
+    if (remote_next()) {   // ds41 WP5b: the head is the last stage's process's: its tokens
+        if (!w.cmd) throw std::logic_error("pipe: a finished window never went to the last stage");
+        PipeMsg r = remote_->wait(w.cmd, PK_TOKENS);
+        out = r.get_list();
+        r.done();
+        if ((int) out.size() != T) throw std::runtime_error(std::string(name) + ": the last stage gave " + std::to_string(out.size()) + " tokens for " + std::to_string(T) + " rows");
+    } else {
+        for (int t = 0; t < T; ++t) {
+            int best = -1;
+            for (int c = 0; c < NCARD; ++c)
+                if (card_head(c) && (best < 0 || H.bv[(size_t) c * MAXT + t] > H.bv[(size_t) best * MAXT + t])) best = c;
+            out[(size_t) t] = H.bi[(size_t) best * MAXT + t];
+        }
     }
+    // ds41 WP5b: the last of two processes has read the window's rows: the first may write its link slot again
+    if (remote_prev()) remote_->chan.set_read(&remote_->chan.hdr()->win_read, w.seq);
     w.out = out;
     last_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - w.t0).count();
     last_embed_ms = w.embed_ms;
@@ -485,6 +698,7 @@ void Engine::stage_commit(StageWin& w, const std::vector<int>& keep) {
     sched_->committed(w.id);
     if (sync_rows_ == w.id) sync_rows_ = 0;
     w = StageWin{};
+    if (remote_next()) remote_post(PK_COMMIT_ROWS, keep);   // ds41 WP5b: the last stage's process commits alike
     if (rec_on()) rec_line("K " + rec_ints(keep));
 }
 
@@ -499,6 +713,9 @@ std::vector<int> Engine::stage_finish(StageWin&) { no_stages(); }
 void Engine::stage_drain() {}
 void Engine::stage_commit(StageWin&, const std::vector<int>&) { no_stages(); }
 Engine::StageWin& Engine::stage_win(Ticket) { no_stages(); }
+void Engine::remote_open() { no_stages(); }
+void Engine::remote_ready(int) {}
+void Engine::remote_post(uint32_t, const std::vector<int>&) { no_stages(); }
 
 #endif
 

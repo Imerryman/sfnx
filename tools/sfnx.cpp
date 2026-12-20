@@ -675,10 +675,25 @@ struct Server {
                 limit.push_back(slots[(size_t) i].max_new - slots[(size_t) i].produced);
             }
             for (int i : rows) ++slots[(size_t) i].rounds;
-            const auto got = dec->window(ls, limit, [&](int r, int tok) {
+            auto emit = [&](int r, int tok) {
                 say("BT " + std::to_string(rows[(size_t) r]) + " " + std::to_string(tok));
                 ++slots[(size_t) rows[(size_t) r]].produced;
-            });
+            };
+            std::vector<fnx::BatchDecoder::Emitted> got;
+            if (fnx::staged() && ls.size() >= 2) {
+                // ds41 WP5b: pipeline stages (FNX_LAYERS's two processes, FNX_STAGES): two lane groups, the second's window
+                // on the first stage while the first's is on the last
+                const long h = (long) (ls.size() + 1) / 2;
+                const std::vector<fnx::BatchLane*> g1(ls.begin(), ls.begin() + h), g2(ls.begin() + h, ls.end());
+                const std::vector<int> l1(limit.begin(), limit.begin() + h), l2(limit.begin() + h, limit.end());
+                fnx::BatchDecoder::Pending p1 = dec->launch(g1);
+                fnx::BatchDecoder::Pending p2 = dec->launch(g2);
+                got = dec->settle(p1, l1, emit);
+                const std::vector<fnx::BatchDecoder::Emitted> got2 = dec->settle(p2, l2, [&](int r, int tok) { emit((int) h + r, tok); });
+                got.insert(got.end(), got2.begin(), got2.end());
+            } else {
+                got = dec->window(ls, limit, emit);
+            }
             for (size_t r = 0; r < rows.size(); ++r) {
                 const int i = rows[r];
                 if (got[r].eos) finish_slot(i, fnx::Finish::stop);

@@ -213,9 +213,23 @@ its contract's programs and tests, and refuses every other program by name.
   (its attention holds eight query heads a card). `FNX_GRAPH_SLOTS=1..4` keeps that many graphs a window size (default
   one more than the windows in flight with stages, 1 without) so alternating groups do not capture again. `FNX_NANO_TWINS=0` drops the prompt path's twin
   buffers (~1 GiB a card: the whole model on four cards with two of 16 GB; with stages there are none).
-  `FNX_PROBE_STAGES=k,..` makes `bin/nano_probe` print each split's weights a card. This replaces the two-process
-  prototype (`FNX_LAYERS`, `FNX_PIPE_SHM`, refused now); its replay driver `tools/fnx_pipe.cpp` stays on branch nano-pipe
-  and still replays runs recorded here with `FNX_REC=FILE`.
+  `FNX_PROBE_STAGES=k,..` makes `bin/nano_probe` print each split's weights a card. The two-process prototype's replay
+  driver `tools/fnx_pipe.cpp` stays on branch nano-pipe and still replays runs recorded here with `FNX_REC=FILE`.
+- **Two processes** (ds41 WP5b; `src/pipe.hpp`, `src/pipe_chan.hpp`, `tools/sfnx_stage.cpp`; Flash-Next's engine, the
+  35B's too; off by default, not yet run on the box's six cards): Flash-Next's kernels take the card count at compile
+  time, so its 4+2 runs as two processes, each a build of its own card count running one stage on all its cards.
+  `FNX_LAYERS=0,34` on the first (sfnx or fnx_run as always: it embeds, and its engine carries every call over) and
+  `FNX_LAYERS=34,48` on the last (`bin/sfnx_stage MODEL [DRAFT_DIR]`, built with its own `FNX_NCARD`: the head and
+  the draft layer), the same `FNX_PIPE_SHM=PATH` (the file both map: the windows' and prompt chunks' rows, the command
+  and result rings; ~0.7 GB at prompt chunks of 4,096 rows, so a container needs `--shm-size`) and `FNX_PIPE_ID`. The
+  first's engine sends each window's rows (the last layer's pending write folded in) through the file, its calls in
+  order (lanes, windows, commits, prompt reads in its chunks, saved states kept under ids, images' cells), and waits
+  for what only the last has (the head's tokens, `top_tokens`, `last_logits`, the draft layer's tokens). Two lane groups
+  interleave as with `FNX_STAGES` (`FNX_STAGE_SLOTS`, default 2 on the first, 1 on the last); a window is committed before
+  the next is finished. Each process's FF split is given (`FNX_FF_BLOCKS=6,6,4,4` and `10,10`; `auto` is refused), the
+  arena is off (each pool holds the context's pages; the first gives up any the last's lacks), `FNX_PF_ROWS` the same
+  on both. `FNX_PIPE_WAIT_S` (default 1800) bounds the waits for the other process to load. Unset, a build is the one it
+  always was.
 
 ## Engine settings
 

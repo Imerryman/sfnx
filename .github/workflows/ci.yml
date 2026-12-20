@@ -109,6 +109,8 @@ jobs:
       - run: bin/pf_ring_plan_test
         if: matrix.model != 'ds41'
       - run: bin/pipe_sched_test   # ds41 WP5: the pipeline stages' table and their windows' scheduling
+      - run: bin/pipe_chan_test    # ds41 WP5b: the two processes' channel, between two processes (no cards)
+        if: matrix.model != 'nano' && matrix.model != 'ds41'
       - run: bin/rope_test
       - run: bin/card_check_test
         if: matrix.model != 'nano' && matrix.model != 'ds41'

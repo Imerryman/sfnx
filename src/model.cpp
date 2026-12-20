@@ -12,8 +12,8 @@
 #include "store.hpp"
 #if FNX_NANO
 #include "nano_kernels.hpp"
-#include "pipe.hpp"
 #endif
+#include "pipe.hpp"   // ds41 WP5 (Nano's stages), WP5b (Flash-Next's two processes)
 
 #include <cuda_runtime.h>
 
@@ -164,10 +164,12 @@ std::vector<Stager::Group> stage_groups(const Gguf& g) {
     std::vector<Stager::Group> gs(NL + 1 + DRAFT);
     for (const auto& kv : g.tensors()) {
         int l = -1, n = 0;
-        if (std::sscanf(kv.first.c_str(), "blk.%d.%n", &l, &n) == 1 && n > 0 && l >= 0 && l < NL + DRAFT)
+        // ds41 WP5b: one stage of two processes reads its own layers (and the draft layer only with the head)
+        if (std::sscanf(kv.first.c_str(), "blk.%d.%n", &l, &n) == 1 && n > 0 && l >= 0 && l < NL + DRAFT && (l < NL ? proc_has(l) : !remote_next()))
             gs[(size_t) (l < NL ? l : NL + 1)].names.push_back(kv.first);
     }
-    gs[NL].names = {"output_hc_norm.weight", "output_hc_down.weight", "output_hc_up.weight", "output.weight"};
+    if (!remote_next())   // ds41 WP5b: the head is the last stage's
+        gs[NL].names = {"output_hc_norm.weight", "output_hc_down.weight", "output_hc_up.weight", "output.weight"};
 #endif
     gs[NL].cached = true;
     return gs;
@@ -1428,6 +1430,10 @@ void load_card(Stager& st, CardW& c, const std::vector<std::vector<char>>& resid
     std::vector<const char*> hgu(host_experts ? (size_t) NL * NEXP : 0), hdn(hgu.size());   // the experts' host copies
     for (int l = 0; l < NL; ++l) {
         LayerW& w = c.L[l];
+        if (!proc_has(l)) {   // ds41 WP5b: the other process's layer: nothing of it here (its group is empty)
+            st.done(l);
+            continue;
+        }
         const char** hg = host_experts ? hgu.data() + (size_t) l * NEXP : nullptr;
         const char** hd = host_experts ? hdn.data() + (size_t) l * NEXP : nullptr;
         const std::string blk = "blk." + std::to_string(l) + ".";
@@ -1551,10 +1557,12 @@ void load_card(Stager& st, CardW& c, const std::vector<std::vector<char>>& resid
         }
         st.done(l);
     }
-    c.head_norm = up.f32(st.t(NL, "output_hc_norm.weight"), D);
-    c.head_down = up.hc_mat(st.t(NL, "output_hc_down.weight"), LR, D);
-    c.head_up = up.hc_mat(st.t(NL, "output_hc_up.weight"), D, LR);
-    c.out = up.drows(st.t(NL, "output.weight"), N, range(c.v0, c.v1));
+    if (!remote_next()) {   // ds41 WP5b: the head is the last stage's
+        c.head_norm = up.f32(st.t(NL, "output_hc_norm.weight"), D);
+        c.head_down = up.hc_mat(st.t(NL, "output_hc_down.weight"), LR, D);
+        c.head_up = up.hc_mat(st.t(NL, "output_hc_up.weight"), D, LR);
+        c.out = up.drows(st.t(NL, "output.weight"), N, range(c.v0, c.v1));
+    }
     st.done(NL);
     if (!resident.empty()) {   // tracked, so the engine can place them again with more in RAM (Engine: VRAM short)
         const size_t before = c.bytes;
@@ -2032,6 +2040,7 @@ Mtp::Mtp(const Model& m, const std::string& dir, const std::string& vocab_file) 
         for (int id2 : vocab)
             if (id2 < 0 || id2 >= m.vocab) throw std::runtime_error("mtp: " + vf + " holds a token outside the vocabulary");
     }
+    if (remote_next()) return;   // ds41 WP5b: the draft layer is the last stage's process's (its tokens come back from there)
 #if FNX_35B
     const MtpFiles files(m.g);
 #else
@@ -2213,6 +2222,8 @@ std::vector<int> Model::pick_ff_split(Load how) {
         std::fprintf(stderr, "fnx: FF split %s (FNX_FF_BLOCKS)\n", blocks_str(v).c_str());
         return v;
     }
+    if (procs())   // ds41 WP5b: the auto split budgets every layer's experts on these cards
+        throw std::runtime_error("FNX_FF_BLOCKS=auto: not with two processes (FNX_LAYERS): give each process its split (e.g. 6,6,4,4 and 10,10)");
     std::vector<double> avail(NCARD);
     for (int c = 0; c < NCARD; ++c) {
         ck(cudaSetDevice(c), "cudaSetDevice");
@@ -2351,7 +2362,7 @@ Model::Model(const std::string& path, Load how, Store* store, const std::string*
         const PleRows::Mode mode = PleRows::mode_from_env();
         const auto t0 = std::chrono::steady_clock::now();
         std::vector<const Tensor*> lock{tok_embd};
-        if (mode == PleRows::Mode::RAM) lock.push_back(ple_table);
+        if (mode == PleRows::Mode::RAM && proc_has(PLE_LAYER)) lock.push_back(ple_table);   // ds41 WP5b: layer 1's process
         size_t bytes = 0;
         std::string names;
         for (const Tensor* t : lock) {
@@ -2535,6 +2546,10 @@ void Model::choose_residency() {
     if (arena_s && std::strcmp(arena_s, "0") && std::strcmp(arena_s, "1"))
         throw std::runtime_error(std::string("fnx: FNX_ARENA: 0 or 1, not '") + arena_s + "'");
     arena = !arena_s || !std::strcmp(arena_s, "1");
+    if (procs()) {   // ds41 WP5b: two processes keep their pools alike: no arena lending pages (each pool holds the context's)
+        if (arena_s && !std::strcmp(arena_s, "1")) throw std::runtime_error("fnx: FNX_ARENA=1: not with two processes (FNX_LAYERS)");
+        arena = false;
+    }
     const bool cache = !(ram_s && !std::strcmp(ram_s, "off"));
 #if FNX_35B
     // the 35B's experts fit in three cards' VRAM with room to spare (~11 GiB a card at Q8_0, ~7 at UD-Q4_K_XL): none in RAM
@@ -2581,6 +2596,8 @@ void Model::choose_residency() {
         std::vector<int> order((size_t) NL * NEXP);
         for (int i = 0; i < NL * NEXP; ++i) order[(size_t) i] = i;
         std::stable_sort(order.begin(), order.end(), [&](int a, int b) { return score[(size_t) a] < score[(size_t) b]; });
+        // ds41 WP5b: one stage of two processes ranks its own layers' experts (the others hold none here)
+        if (procs()) order.erase(std::remove_if(order.begin(), order.end(), [](int i) { return !proc_has(i / NEXP); }), order.end());
         if ((int) ram_extra.size() != NCARD) ram_extra.assign(NCARD, 0);
         if (!ram_extra_env) {   // once: the engine's VRAM-short rounds add to these and place again
             ram_extra_env = true;
@@ -2614,9 +2631,12 @@ void Model::choose_residency() {
                 auto it = std::find(kinds.begin(), kinds.end(), k);
                 if (it == kinds.end()) kinds.push_back(k), group_n.push_back(0), it = kinds.end() - 1;
                 group_of[(size_t) l] = (int) (it - kinds.begin());
-                group_n[(size_t) group_of[(size_t) l]] += NEXP;
+                if (proc_has(l)) group_n[(size_t) group_of[(size_t) l]] += NEXP;   // ds41 WP5b: its own layers'
             }
         }
+        for (int l = 0; l < NL; ++l)   // ds41 WP5b: another process's layer keeps no expert here
+            if (!proc_has(l))
+                for (int c = 0; c < NCARD; ++c) std::fill(resident[(size_t) c][(size_t) l].begin(), resident[(size_t) c][(size_t) l].end(), 0);
         bool same = true;
         for (int c = 0; c < NCARD; ++c) same = same && ram_extra[(size_t) c] == ram_extra[0];
         for (int c = 0; c < NCARD; ++c) {

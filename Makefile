@@ -210,6 +210,19 @@ bin/pipe_gpu_test: build/tool_pipe_gpu_test.o
 	@mkdir -p bin
 	$(NVCC) $(NVFLAGS) -o $@ $^
 # ---- end ds41 (WP5)
+# ---- ds41 (WP5b): two processes (src/pipe.hpp FNX_LAYERS): the last stage's process (Flash-Next's engine, a build of
+# its own card count), the channel between the processes on the CPU (two processes, no cards), and the hand-off and
+# channel between two processes on real cards without a model (pair3's two: one card each)
+bin/pipe_chan_test: tools/pipe_chan_test.cpp src/pipe_chan.hpp src/pipe_remote.hpp src/pipe.hpp src/model.hpp src/card_split.hpp src/gguf.hpp build/ncard build/model
+	mkdir -p bin && g++-14 -O2 -std=c++17 -Wall $(CPU_DEFS) -o $@ tools/pipe_chan_test.cpp -lpthread
+bin/pipe2_gpu_test: build/tool_pipe2_gpu_test.o
+	@mkdir -p bin
+	$(NVCC) $(NVFLAGS) -o $@ $^
+test-bin: bin/pipe_chan_test
+ifeq ($(FNX_27B)$(FNX_NANO)$(FNX_DS41),000)
+test-bin: bin/sfnx_stage
+endif
+# ---- end ds41 (WP5b)
 # YaRN's band, angles and magnitude against ggml's, on the CPU alone
 bin/rope_test: tools/rope_test.cpp src/rope.hpp
 	mkdir -p bin && g++-14 -O2 -std=c++17 -Wall -o $@ tools/rope_test.cpp
@@ -280,6 +293,10 @@ bin/kbench bin/s27_probe bin/s27_ring_test bin/moe_mma_bench bin/topk_test bin/q
 	@mkdir -p bin
 	$(NVCC) $(NVFLAGS) -o $@ $^
 bin/sfnx: build/tool_sfnx.o $(ENG_OBJ)
+	@mkdir -p bin
+	$(NVCC) $(NVFLAGS) -o $@ $^ -lcublas -lcuda -lpthread
+# ds41 (WP5b): the last stage's process of two (tools/sfnx_stage.cpp; Flash-Next's engine)
+bin/sfnx_stage: build/tool_sfnx_stage.o $(ENG_OBJ)
 	@mkdir -p bin
 	$(NVCC) $(NVFLAGS) -o $@ $^ -lcublas -lcuda -lpthread
 bin/fnx_run bin/sample_test bin/cache_test bin/lanes_test bin/batch_test bin/nano_top_test: bin/%: build/tool_%.o $(ENG_OBJ)

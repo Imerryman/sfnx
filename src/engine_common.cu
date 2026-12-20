@@ -2,6 +2,7 @@
 #include "engine_parts.hpp"
 #include "env.hpp"
 #include "pipe.hpp"
+#include "pipe_remote.hpp"   // ds41 WP5b
 #include "xs_units.hpp"
 
 #include <cuda_runtime.h>
@@ -275,6 +276,7 @@ void Engine::use_lane(int i) {
     history_ = std::move(now.history);
     now.history.clear();
     for (CardBuf* b : cb_) card_lane(*b, b->lanes[(size_t) i]);
+    if (remote_next()) remote_post(PK_USE_LANE, {i});   // ds41 WP5b: the last stage's process alike
 }
 
 void Engine::set_images(const std::vector<Image>& images) {
@@ -284,6 +286,12 @@ void Engine::set_images(const std::vector<Image>& images) {
         if (im.nx < 1 || im.ny < 1 || im.n != im.nx * im.ny) throw std::runtime_error("set_images: an image's cells are not its grid");
         if (im.cell < end || im.cell + im.n > max_ctx_) throw std::runtime_error("set_images: images out of order or past the context");
         end = im.cell + im.n;
+    }
+    // ds41 WP5b: the last stage's process takes the images' cells too (its attention layers rotate by them; no rows)
+    if (remote_next()) {
+        std::vector<int> w{(int) images.size()};
+        for (const Image& im : images) w.insert(w.end(), {im.cell, im.n, im.nx, im.ny});
+        remote_post(PK_IMAGES, w);
     }
     LaneHost& L = lanes_[(size_t) cur_];
     const bool same = L.images.size() == images.size() &&
@@ -396,6 +404,12 @@ std::vector<std::function<void()>> take_owned() {
 // every card idle, the window graphs destroyed, then what the engine made released, newest first (errors ignored: a
 // destructor must not throw, and the process may be on its way out)
 Engine::~Engine() {
+    if (remote_ && remote_next()) {   // ds41 WP5b: the last stage's process lets its engine go too
+        try {
+            remote_post(PK_END);
+        } catch (...) {   // the other process is gone
+        }
+    }
     for (CardBuf* b : cb_) {
         cudaSetDevice(b->dev);
         cudaDeviceSynchronize();
@@ -481,6 +495,14 @@ size_t Engine::SeqState::total() const {
 
 Engine::SeqState::~SeqState() {
     for (void* p : host) std::free(p);
+    if (remote && remote_id) {   // ds41 WP5b: the last stage's copy freed there too
+        try {
+            PipeMsg m;
+            m.put_u64(remote_id);
+            remote->post(PK_DROP, m);
+        } catch (...) {   // the other process is gone: nothing to free there
+        }
+    }
 }
 
 void stage_copy(CardBuf& b, const std::vector<std::pair<char*, size_t>>& pieces, char* host, size_t total, bool to_host) {
@@ -573,7 +595,7 @@ std::shared_ptr<Engine::SeqState> Engine::save_state(bool kv) {
     const unsigned half = (tag_ + 1u) & 1u;
     std::vector<std::vector<std::pair<char*, size_t>>> pieces(NCARD);
     for (int c = 0; c < NCARD; ++c) {
-        pieces[(size_t) c] = state_pieces(*cb_[c], m_.cards[c], mtp_ != nullptr, pos_, kv, half, lanes_[(size_t) cur_].pages);
+        pieces[(size_t) c] = state_pieces(*cb_[c], m_.cards[c], mtp_here(), pos_, kv, half, lanes_[(size_t) cur_].pages);
         size_t n = 0;
         for (const auto& p : pieces[(size_t) c]) n += p.second;
         s->host[c] = std::aligned_alloc(4096, (n + 4095) / 4096 * 4096);
@@ -586,6 +608,14 @@ std::shared_ptr<Engine::SeqState> Engine::save_state(bool kv) {
         ck(cudaSetDevice(cb_[c]->dev), "set");
         stage_copy(*cb_[c], pieces[(size_t) c], (char*) s->host[c], s->bytes[c], true);
     });
+    if (remote_next()) {   // ds41 WP5b: the last stage's process keeps its layers' part under an id (freed with s)
+        PipeMsg m;
+        m.put_u64(remote_->next_id + 1);
+        m.put((int) kv);
+        remote_->post(PK_SAVE, m);
+        s->remote_id = ++remote_->next_id;
+        s->remote = remote_;
+    }
     return s;
 }
 
@@ -596,11 +626,13 @@ void Engine::load_state(const SeqState& s) {
     if (!s.kv && (history_.size() < s.tokens.size() || !std::equal(s.tokens.begin(), s.tokens.end(), history_.begin())))
         throw std::runtime_error("load_state: a checkpoint of another sequence (the engine does not hold its K/V)");
     const int pos = (int) s.tokens.size();
+    if (remote_next() && (!s.remote_id || s.remote != remote_))
+        throw std::runtime_error("load_state: a state saved without this engine's last stage (FNX_LAYERS)");
     if (s.kv) ensure_pages(pos);
     const unsigned half = (tag_ + 1u) & 1u;
     std::vector<std::vector<std::pair<char*, size_t>>> pieces(NCARD);
     for (int c = 0; c < NCARD; ++c) {
-        pieces[(size_t) c] = state_pieces(*cb_[c], m_.cards[c], mtp_ != nullptr, pos, s.kv, half, lanes_[(size_t) cur_].pages);
+        pieces[(size_t) c] = state_pieces(*cb_[c], m_.cards[c], mtp_here(), pos, s.kv, half, lanes_[(size_t) cur_].pages);
         size_t n = 0;
         for (const auto& p : pieces[(size_t) c]) n += p.second;
         if (n != s.bytes[c]) throw std::runtime_error("load_state: a state saved with another layout");
@@ -619,6 +651,11 @@ void Engine::load_state(const SeqState& s) {
         free_pages_.insert(free_pages_.end(), L.pages.begin() + (long) keep, L.pages.end());
         L.pages.resize(keep);
         std::sort(free_pages_.begin(), free_pages_.end(), std::greater<int>());
+    }
+    if (remote_next()) {   // ds41 WP5b: the last stage's process loads its part (kept under the state's id)
+        PipeMsg m;
+        m.put_u64(s.remote_id);
+        remote_->post(PK_LOAD, m);
     }
 }
 
@@ -641,6 +678,7 @@ void Engine::reset() {
     history_.clear();
     pos_ = 0;
     set_images({});
+    if (remote_next()) remote_post(PK_RESET);   // ds41 WP5b: the last stage's process alike
 }
 
 void Engine::commit(int n) {
@@ -695,10 +733,19 @@ void Engine::commit(int n) {
         *sw = StageWin{};
         sync_verify_ = 0;
     }
+    if (remote_next()) remote_post(PK_COMMIT, {n});   // ds41 WP5b: the last stage's process alike
     if (rec_on()) rec_line("C " + std::to_string(n));
 }
 
 std::vector<float> Engine::last_logits(int T) const {
+    if (remote_next()) {   // ds41 WP5b: the head is the last stage's process's
+        PipeMsg m;
+        m.put(T);
+        PipeMsg r = remote_->call(PK_LOGITS, m, PK_FLOATS);
+        std::vector<float> out = r.get_floats();
+        r.done();
+        return out;
+    }
     const int vocab = m_.cards[NCARD - 1].v1;
     std::vector<float> out((size_t) T * vocab);
     for (int c = 0; c < NCARD; ++c) {
@@ -717,6 +764,24 @@ std::vector<std::vector<std::pair<float, int>>> Engine::top_tokens(int T, const 
     if (rec_on()) rec_line("P " + std::to_string(T));
     if (T < 1 || T > MAXT) throw std::runtime_error("top_tokens: 1..MAXT rows");
     if (!pen.rows.empty() && (int) pen.rows.size() != T) throw std::runtime_error("top_tokens: one penalty list per row");
+    if (remote_next()) {   // ds41 WP5b: the head is the last stage's process's: its candidates, the penalties sent along
+        PipeMsg m;
+        m.put(T);
+        m.put((int) pen.rows.size());
+        for (const Penalties::Row& r : pen.rows) {
+            m.put_f(r.repeat), m.put_f(r.freq), m.put_f(r.present);
+            m.put((int) r.counts.size());
+            for (const auto& tc : r.counts) m.put(tc.first), m.put(tc.second);
+        }
+        PipeMsg r = remote_->call(PK_TOP, m, PK_TOPS);
+        std::vector<std::vector<std::pair<float, int>>> out((size_t) r.get());
+        for (auto& row : out) {
+            row.resize((size_t) r.get());
+            for (auto& vt : row) vt.first = r.get_f(), vt.second = r.get();
+        }
+        r.done();
+        return out;
+    }
     if (!tk_.pen_tok) {
         tk_.pen_tok = halloc<int>((size_t) MAXT * PEN_CAP);
         tk_.pen_cnt = halloc<int>((size_t) MAXT * PEN_CAP);
@@ -1408,6 +1473,32 @@ int Engine::draft(int T, bool from_main, int src_row, const std::vector<int>& to
     if (!mtp_) throw std::runtime_error("draft: no draft layer attached");
     if (!h_.R0) throw std::runtime_error("draft: no window has run (it drafts from a window's rows)");
     if (src_row < 0 || src_row + T > MAXT) throw std::runtime_error("draft: source rows out of range");
+    if (remote_next()) {   // ds41 WP5b: the draft layer is the last stage's process's; the pages its cells take, here too
+        if (T < 1 || (int) tokens.size() != T) throw std::runtime_error("draft: 1..MAXT rows, one token each");
+        if (pos0 < 0 || pos0 + T > max_ctx_) throw std::runtime_error("draft: cells out of the context");
+        ensure_pages(pos0 + T);
+        const auto t0 = std::chrono::steady_clock::now();
+        PipeMsg m;
+        m.put(T), m.put((int) from_main), m.put(src_row), m.put_list(tokens), m.put(pos0), m.put((int) cands);
+        m.put(pen ? 1 : 0);
+        if (pen) {
+            m.put_f(pen->repeat), m.put_f(pen->freq), m.put_f(pen->present);
+            m.put((int) pen->counts.size());
+            for (const auto& tc : pen->counts) m.put(tc.first), m.put(tc.second);
+        }
+        PipeMsg r = remote_->call(PK_DRAFT, m, PK_DRAFTED);
+        const int tok = r.get();
+        last_draft_gpu_ms = r.get_f();
+        last_draft_cands.clear();
+        const int nc = r.get();
+        for (int k = 0; k < nc; ++k) {
+            const float v = r.get_f();
+            last_draft_cands.emplace_back(v, r.get());
+        }
+        r.done();
+        last_draft_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        return tok;
+    }
     std::vector<const float*> src;
     for (int c = 0; c < NCARD; ++c)   // pipeline stages: the draft layer is its stage's cards' (the others hold no source)
         src.push_back(card_drafts(c) ? draft_src(*cb_[c], from_main) + (size_t) src_row * ROW_W : nullptr);

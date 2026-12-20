@@ -5,6 +5,8 @@
 #include "engine_parts.hpp"
 #include "env.hpp"
 #include "peer_probe.hpp"
+#include "pipe.cuh"          // ds41 WP5b
+#include "pipe_remote.hpp"   // ds41 WP5b
 
 #include <cuda_runtime.h>
 #include <unistd.h>
@@ -78,6 +80,39 @@ __global__ void ngram_wait_copy_k(const volatile unsigned* flag, const int* ctl,
 }
 }  // namespace
 
+// ---- ds41 WP5b: the hand-off between two processes' stages (pipe.hpp FNX_LAYERS, pipe.cuh). The first stage's cards
+// after its last layer: the pending FFN write folded into R exactly as the next layer's hc read folds it (hc.cuh rprime,
+// the same arithmetic: R + bo 2 sigmoid(inj / HC) by one fma), then each card sends its share of the rows; the last
+// stage's cards take all the rows into R before their first layer, which reads them with nothing pending. Windows pass
+// the number in device memory (a graph's), prompt chunks by value
+namespace {
+__device__ __forceinline__ float pipe_sigm(float x) { return 1.0f / (1.0f + __expf(-x)); }
+__global__ void k_pipe_fold(float* R, const float* bo, const float* inj) {
+    const int t = blockIdx.y;
+    for (int e = blockIdx.x * blockDim.x + threadIdx.x; e < D; e += gridDim.x * blockDim.x) {
+        const int c = e / N, i = e % N;
+        float r = R[(size_t) t * D + e];
+        r = fmaf(bo[(size_t) t * N + i], 2.0f * pipe_sigm(inj[t * HC + c] / (float) HC), r);
+        R[(size_t) t * D + e] = r;
+    }
+}
+PipeRow pipe_rows_of(float* R) {
+    PipeRow r;
+    r.add(R, D * (int) sizeof(float), (long long) D * (long long) sizeof(float));
+    return r;
+}
+}  // namespace
+void pipe_out(float* R, const float* bo, const float* inj, int T, const PipeLink& L, int c, const int* seqp, unsigned seq, unsigned* count,
+              cudaStream_t st) {
+    k_pipe_fold<<<dim3((D + 255) / 256, T), 256, 0, st>>>(R, bo, inj);
+    ck(cudaGetLastError(), "pipe fold");
+    pipe_send(L, PIPE_BY_NUMBER, pipe_rows_of(R), c, T, seqp, seq, count, st);
+}
+void pipe_in(float* R, int T, const PipeLink& L, const int* seqp, unsigned seq, unsigned* err, cudaStream_t st) {
+    pipe_recv(L, PIPE_BY_NUMBER, pipe_rows_of(R), T, seqp, seq, err, st);
+}
+// ---- end ds41 WP5b
+
 Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
     // the 27B build's settings: this Flash-Next engine has none of what they set, so one given is a mistake, not a
     // run of the default
@@ -122,6 +157,8 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
     hc1_rows();   // FNX_HC1 checked now, not at the first hc read (inside a graph capture)
     pf_jobs_ = pf_c_ * TOPK / PF_JOB + NEXP;   // jobs of up to PF_JOB pairs per expert, at most
     set_prompt_rows(pf_c_);
+    lanes_param_ = std::max(lanes, 1);   // ds41 WP5b: the last of two processes makes its engine with the same
+    if (procs() && m.arena) throw std::runtime_error("FNX_ARENA: not with two processes (FNX_LAYERS): each pool must hold the context's pages");
     const int extra_pages = (std::max(lanes, 1) - 1) * lane_block_pages();
     // the paged K/V pool: pages for the whole context (one more for the block a position past the last one needs)
     // and the extra lanes' blocks. Int8 rows: the context's pages as many as fit in their f16 bytes (the smallest ratio
@@ -247,10 +284,11 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
         b->qsa_ncells = dalloc<int>(MAXT);
         const size_t snap_floats = (size_t) (MAXT - 1) * w.nv() * HS * HS;
         int n_rec = 0;
-        for (int l = 0; l < NL; ++l) n_rec += is_attn(l) ? 0 : 1;
+        for (int l = 0; l < NL; ++l) n_rec += is_attn(l) || !card_has(c, l) ? 0 : 1;
         b->snap_block = dalloc<float>(snap_floats * n_rec);
         b->snap_block_bytes = snap_floats * n_rec * sizeof(float);
         for (int l = 0, k = 0; l < NL; ++l) {
+            if (!card_has(c, l)) continue;   // ds41 WP5b: the other process's layer
             if (is_attn(l)) {
                 b->qsa_ring[l] = dalloc<uint16_t>((size_t) qsa_ring_rows() * 128);
             } else {
@@ -262,6 +300,43 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
         }
         b->ple_hist = dalloc<float>((size_t) 9 * D);
         b->ple_hsnap = dalloc<float>((size_t) MAXT * 9 * D);
+        // ---- ds41 WP5b: as one stage of two processes: the card's stage (all of this process's cards), and a window's
+        // outputs a slot each (slot 0: the buffers above; FNX_STAGE_SLOTS, two on the first stage's process)
+        b->sidx = staged() ? stage_of(c) : 0;
+        b->spos = c, b->snc = NCARD;
+        b->lo = staged() ? stages().of_card(c).lo : 0, b->hi = staged() ? stages().of_card(c).hi : NL;
+        b->slots.resize((size_t) stage_slots());
+        for (int sl = 0; sl < stage_slots(); ++sl) {
+            CardBuf::SlotBufs& o = b->slots[(size_t) sl];
+            if (sl == 0) {
+                o.head_logits = b->head_logits, o.best_v = b->best_v, o.best_i = b->best_i, o.ple_hsnap = b->ple_hsnap;
+                o.snap = b->snap, o.hsnap = b->hsnap;
+            } else {
+                o.head_logits = dalloc<float>((size_t) MAXT * (w.v1 - w.v0));
+                o.best_v = dalloc<float>(MAXT);
+                o.best_i = dalloc<int>(MAXT);
+                o.ple_hsnap = dalloc<float>((size_t) MAXT * 9 * D);
+                o.snap.assign(NL, nullptr);
+                o.hsnap.assign(NL, nullptr);
+                float* blk = dalloc<float>(snap_floats * n_rec);
+                for (int l = 0, k = 0; l < NL; ++l)
+                    if (!is_attn(l) && card_has(c, l)) {
+                        o.snap[l] = blk + snap_floats * k++;
+                        o.hsnap[l] = dalloc<float>((size_t) MAXT * 3 * w.conv_ch());
+                    }
+            }
+            ck(cudaEventCreate(&o.ev0), "event");
+            own_event(o.ev0);
+            ck(cudaEventCreate(&o.ev1), "event");
+            own_event(o.ev1);
+        }
+        if (procs()) {
+            b->pipe_seq = dalloc<int>(1);
+            ck(cudaMemset(b->pipe_seq, 0, sizeof(int)), "pipe seq");
+            b->pipe_cnt = dalloc<unsigned>(1);
+            ck(cudaMemset(b->pipe_cnt, 0, sizeof(unsigned)), "pipe count");
+        }
+        // ---- end ds41 WP5b
         b->ctl = dalloc<int>(2);
         b->ring.card = c;
         // sized for fp32 words (two per pair); fp16 pairs use the first half of each slot row's room
@@ -306,6 +381,9 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
     }
     // the prompt path's buffers now, so the arena below is sized from what is left after them
     prefill_alloc();
+    // ds41 WP5b: as one stage of two processes: the scheduler, the shared file and its links (the first stage's process
+    // lays it out now, its prompt link sized by its passes, so the last's makes its engine meanwhile)
+    stages_init();
     // FNX_ARENA: the pool's own pages are as many as every card's free VRAM holds beside the arena pool's slots and
     // FNX_ARENA_RESERVE_MIB (FNX_ARENA_OWN_CAP=ctx: at most the context's and the lanes' blocks, the old rule), or
     // FNX_ARENA_BASE_PAGES; the slots follow the own pages in the same allocation,
@@ -461,6 +539,7 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
             throw std::runtime_error("FNX_RING_TAG_START: want 1.." + std::to_string(TAG_END - 1) + ", got " + std::to_string(v));
         tag_max_ = (unsigned) v;
     }
+    remote_ready(ctx_pages);   // ds41 WP5b: the first of two processes waits for the last's engine
 }
 
 void Engine::clear_rings() {
@@ -749,7 +828,8 @@ int Engine::lane_block_pages() const {
         const CardW& w = m_.cards[c];
         size_t bytes = (size_t) 9 * D * 4 + ring_bytes + 256 * 64;   // the PLE history, the draft layer's ring, alignment
         for (int l = 0; l < NL; ++l)
-            bytes += is_attn(l) ? ring_bytes : (size_t) w.nv() * HS * HS * 4 + (size_t) 2 * 3 * w.conv_ch() * 4;
+            if (proc_has(l))   // ds41 WP5b: one stage of two processes carries its own layers' states
+                bytes += is_attn(l) ? ring_bytes : (size_t) w.nv() * HS * HS * 4 + (size_t) 2 * 3 * w.conv_ch() * 4;
         const size_t page = kvp_page(c) * sizeof(uint16_t);
         n = std::max(n, (int) ((bytes + page - 1) / page));
     }
@@ -801,6 +881,7 @@ int Engine::add_lane() {
         L.chist.assign(NL, nullptr);
         L.ring.assign(NL, nullptr);
         for (int l = 0; l < NL; ++l) {
+            if (!proc_has(l)) continue;   // ds41 WP5b: the other process's layer
             if (is_attn(l)) {
                 L.ring[l] = (uint16_t*) take(ring_bytes);
             } else {
@@ -813,6 +894,7 @@ int Engine::add_lane() {
         L.ctl = dalloc<int>(2);
         b.lanes.push_back(L);
     }
+    if (remote_next()) remote_post(PK_ADD_LANE);   // ds41 WP5b: the last stage's process alike
     return (int) lanes_.size() - 1;
 }
 
@@ -832,8 +914,8 @@ void Engine::rows_upload(CardBuf& b, int T) {
 
 // decode's last cold n-gram read (the last draft's rows, known only when the draft layer ends) cost prose2 0.45 ms a
 // round on this box's NVMe before the window started; read behind layer 0 instead
-bool Engine::ngram_late() const { return m_.ple_rows->mode() == PleRows::Mode::DISK; }
-bool Engine::ngram_reads_ahead() const { return m_.ple_rows->reads_ahead(); }
+bool Engine::ngram_late() const { return proc_has(PLE_LAYER) && m_.ple_rows->mode() == PleRows::Mode::DISK; }
+bool Engine::ngram_reads_ahead() const { return proc_has(PLE_LAYER) && m_.ple_rows->reads_ahead(); }
 
 void Engine::embed_tokens_into(int r, int k, int p0, const std::function<int(int)>& tok_at) {
     if (!h_.ngram_late) throw std::runtime_error("embed_tokens_into: the n-gram rows' mapped buffers were never made");
@@ -1060,8 +1142,11 @@ void Engine::enqueue(int T, bool dumps) {
         if (dumps) dump_dev(name, layer, p, T, n);
     };
     const bool late = ngram_late();
-    for (int l = 0; l < NL; ++l) {
-        const bool pending = l > 0;
+    // ds41 WP5b: one stage of two processes: its layers; the rows in from the first stage's process, or out to the last's
+    const int lo = procs() ? local_stage().lo : 0, hi = procs() ? local_stage().hi : NL;
+    if (remote_prev()) each([&](int, CardBuf& b, const CardW&) { pipe_in(b.R, T, remote_->win, b.pipe_seq, 0, err_word(b), b.st); });
+    for (int l = lo; l < hi; ++l) {
+        const bool pending = l > lo;
         // ---- attention half
         each([&](int c, CardBuf& b, const CardW& w) {
             const LayerW& L = w.L[l];
@@ -1111,6 +1196,10 @@ void Engine::enqueue(int T, bool dumps) {
         dd("R_pending", l, cb_[0]->R, D);
         dd("inj_ffn", l, cb_[0]->inj_f, HC);
     }
+    if (remote_next()) {   // ds41 WP5b: the head is the last stage's process's
+        each([&](int c, CardBuf& b, const CardW&) { pipe_out(b.R, b.bo_f, b.inj_f, T, remote_->win, c, b.pipe_seq, 0, b.pipe_cnt, b.st); });
+        return;
+    }
     // ---- head: the final mixer (no injection) with the last write folded in, then this card's vocabulary
     each([&](int c, CardBuf& b, const CardW& w) {
         hc_read(b.R, b.bo_f, b.inj_f, w.head_norm, w.head_down, w.head_up, nullptr, false, eps, b.mixed, b.inj_a, b.hcs, b.ring.err, T, b.st, b.xq);
@@ -1133,10 +1222,13 @@ void Engine::enqueue_batch(const std::vector<int>& lanes) {
             f(c, *cb_[c], m_.cards[c]);
         }
     };
-    for (int l = 0; l < NL; ++l) {
+    // ds41 WP5b: one stage of two processes: its layers; the rows in from the first stage's process, or out to the last's
+    const int lo = procs() ? local_stage().lo : 0, hi = procs() ? local_stage().hi : NL;
+    if (remote_prev()) each([&](int, CardBuf& b, const CardW&) { pipe_in(b.R, T, remote_->win, b.pipe_seq, 0, err_word(b), b.st); });
+    for (int l = lo; l < hi; ++l) {
         each([&](int c, CardBuf& b, const CardW& w) {
             const LayerW& L = w.L[l];
-            bool apply = l > 0;
+            bool apply = l > lo;
             if (l == PLE_LAYER) {
                 hc_write(b.R, b.bo_f, b.inj_f, T, b.st);
                 apply = false;
@@ -1196,6 +1288,10 @@ void Engine::enqueue_batch(const std::vector<int>& lanes) {
         each([&](int, CardBuf& b, const CardW& w) { ffn_half(T, call, b, w, w.L[l], b.R, b.ctl); });
         ++call;
     }
+    if (remote_next()) {   // ds41 WP5b: the head is the last stage's process's
+        each([&](int c, CardBuf& b, const CardW&) { pipe_out(b.R, b.bo_f, b.inj_f, T, remote_->win, c, b.pipe_seq, 0, b.pipe_cnt, b.st); });
+        return;
+    }
     each([&](int, CardBuf& b, const CardW& w) {
         hc_read(b.R, b.bo_f, b.inj_f, w.head_norm, w.head_down, w.head_up, nullptr, false, eps, b.mixed, b.inj_a, b.hcs, b.ring.err, T, b.st, b.xq);
         dense(w.out, b.mixed, b.xq, b.head_logits, b, T);
@@ -1218,10 +1314,13 @@ void Engine::enqueue_rows(const std::vector<int>& lanes, const std::vector<int>&
             f(c, *cb_[c], m_.cards[c]);
         }
     };
-    for (int l = 0; l < NL; ++l) {
+    // ds41 WP5b: one stage of two processes: its layers; the rows in from the first stage's process, or out to the last's
+    const int lo = procs() ? local_stage().lo : 0, hi = procs() ? local_stage().hi : NL;
+    if (remote_prev()) each([&](int, CardBuf& b, const CardW&) { pipe_in(b.R, T, remote_->win, b.pipe_seq, 0, err_word(b), b.st); });
+    for (int l = lo; l < hi; ++l) {
         each([&](int c, CardBuf& b, const CardW& w) {
             const LayerW& L = w.L[l];
-            bool apply = l > 0;
+            bool apply = l > lo;
             if (l == PLE_LAYER) {
                 hc_write(b.R, b.bo_f, b.inj_f, T, b.st);
                 apply = false;
@@ -1288,6 +1387,10 @@ void Engine::enqueue_rows(const std::vector<int>& lanes, const std::vector<int>&
         each([&](int, CardBuf& b, const CardW& w) { ffn_half(T, call, b, w, w.L[l], b.R, b.ctl); });
         ++call;
     }
+    if (remote_next()) {   // ds41 WP5b: the head is the last stage's process's
+        each([&](int c, CardBuf& b, const CardW&) { pipe_out(b.R, b.bo_f, b.inj_f, T, remote_->win, c, b.pipe_seq, 0, b.pipe_cnt, b.st); });
+        return;
+    }
     each([&](int, CardBuf& b, const CardW& w) {
         hc_read(b.R, b.bo_f, b.inj_f, w.head_norm, w.head_down, w.head_up, nullptr, false, eps, b.mixed, b.inj_a, b.hcs, b.ring.err, T, b.st, b.xq);
         dense(w.out, b.mixed, b.xq, b.head_logits, b, T);
@@ -1300,6 +1403,10 @@ void Engine::enqueue_rows(const std::vector<int>& lanes, const std::vector<int>&
 namespace fnx {
 
 void Engine::mtp_attach(const Mtp& mtp) {
+    if (remote_next()) {   // ds41 WP5b: the draft layer is the last stage's process's (its Mtp here holds nothing)
+        mtp_ = &mtp;
+        return;
+    }
     if (mtp.cards.size() != (size_t) NCARD) throw std::runtime_error("mtp_attach: the draft layer is not on every card");
     mtp_ = &mtp;
     for (int c = 0; c < NCARD; ++c) {

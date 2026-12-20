@@ -13,8 +13,18 @@
 // engines run one stage and refuse the setting. The hand-off (pipe.cuh) carries a model-defined payload a row (Nano's:
 // its three streams; ds41's: its four, the candidate and top-512 ids and the cross-stage K/V rows, WP8).
 //
-// This replaces the two-process prototype (FNX_LAYERS and FNX_PIPE_SHM, branch nano-pipe's tools/fnx_pipe.cpp). Its
-// recorder (FNX_REC) stays: recordings made here still replay there.
+// Two processes (ds41 WP5b): Flash-Next's engine bakes its card count into its kernels (its K/V layout, rings, QSA
+// exchange), so its 4+2 runs as two processes, each a build of its own card count running one stage of the table on all
+// of its cards, the other stage remote:
+//   FNX_LAYERS=lo,hi   this process's layers on every one of its cards; a remote stage runs [0, lo) before it (its rows
+//                      come in through the link), or [hi, NL) after it (its rows go out, and that process runs the head
+//                      and the draft layer)
+//   FNX_PIPE_SHM=PATH  the file both processes map: the hand-off links and the command and result rings (pipe_chan.hpp)
+// The first stage's process is the engine its caller drives (sfnx, fnx_run): every call that changes state is carried
+// out on the last stage's process too (tools/sfnx_stage.cpp), and what only the last stage has (the head's tokens,
+// logits and candidates, the draft layer's tokens) comes back. Each process's rings stay its own card count's, so
+// nothing per card count changes: with FNX_LAYERS unset a build is the one it always was. The recorder (FNX_REC) stays:
+// recordings made here still replay on branch nano-pipe's tools/fnx_pipe.cpp.
 #pragma once
 
 #include <cstdio>
@@ -35,10 +45,18 @@ constexpr bool STAGES_IMPLEMENTED = true;
 #else
 constexpr bool STAGES_IMPLEMENTED = false;
 #endif
+// ---- ds41 WP5b: the engines that run as one stage of two processes (FNX_LAYERS): Flash-Next's (fnx, 35b)
+#if !FNX_NANO && !FNX_DS41 && !FNX_27B
+constexpr bool PROCS_IMPLEMENTED = true;
+#else
+constexpr bool PROCS_IMPLEMENTED = false;
+#endif
+// ---- end ds41 WP5b
 
 struct Stage {
     int c0 = 0, nc = 0;   // its cards [c0, c0 + nc)
     int lo = 0, hi = 0;   // its layers [lo, hi)
+    bool remote = false;  // ds41 WP5b: another process's stage (no cards here; nc 0)
 };
 
 struct StageTable {
@@ -46,7 +64,9 @@ struct StageTable {
     Stage st[PIPE_MAX_STAGES];
     std::vector<int> of;             // card -> its stage
     int draft = 0;                   // the stage the draft layer runs on: the last (it reads the head's read)
+    int local = 0;                   // ds41 WP5b: with a remote stage, the one stage this process's cards run
     bool on() const { return n > 1; }
+    bool remote() const { return st[0].remote || st[n - 1].remote; }
     const Stage& of_card(int c) const { return st[of[(size_t) c]]; }
 };
 
@@ -115,6 +135,29 @@ inline StageTable parse_stages(const std::string& spec, int ncard, int nl) {
     return t;
 }
 
+// ---- ds41 WP5b: FNX_LAYERS's table: this process's stage on every one of its cards, a remote stage before (lo > 0)
+// and/or after (hi < nl). Two processes only: lo = 0 (the first, its rows go out) or hi = nl (the last, its rows come in)
+inline StageTable parse_layers(const std::string& spec, int ncard, int nl) {
+    const std::string at = "FNX_LAYERS='" + spec + "': ";
+    int lo = -1, hi = -1;
+    char tail = 0;
+    if (std::sscanf(spec.c_str(), "%d,%d%c", &lo, &hi, &tail) != 2)
+        throw std::runtime_error(at + "want lo,hi (this process's layers, e.g. 0,34 on the first stage's, 34,48 on the last's)");
+    if (lo < 0 || hi > nl || hi <= lo) throw std::runtime_error(at + "the layers are 0.." + std::to_string(nl) + " and hi > lo");
+    if (lo > 0 && hi < nl)
+        throw std::runtime_error(at + "two processes: one runs layers from 0, the other to " + std::to_string(nl) + " (and the head)");
+    StageTable t;
+    t.n = 0;
+    if (lo > 0) t.st[t.n++] = {0, 0, 0, lo, true};
+    t.local = t.n;
+    t.st[t.n++] = {0, ncard, lo, hi, false};
+    if (hi < nl) t.st[t.n++] = {ncard, 0, hi, nl, true};
+    t.of.assign((size_t) ncard, t.local);
+    t.draft = t.n - 1;
+    return t;
+}
+// ---- end ds41 WP5b
+
 // a model's table when FNX_STAGES is unset (ds41 at six cards: its two sockets, ds41::stages_for); empty: one stage.
 // Set it before stages() is first read (the model's loader, before the Engine)
 inline std::string& stages_default() {
@@ -125,9 +168,19 @@ inline std::string& stages_default() {
 // the build's table: FNX_STAGES read once (else stages_default(), else one stage); an engine that runs no stages refuses it
 inline const StageTable& stages() {
     static const StageTable t = [] {
-        for (const char* old : {"FNX_LAYERS", "FNX_PIPE_SHM"})
-            if (std::getenv(old))
-                throw std::runtime_error(std::string(old) + " is the two-process prototype's (branch nano-pipe); this engine's stages are FNX_STAGES (src/pipe.hpp)");
+        // ---- ds41 WP5b: two processes (FNX_LAYERS, FNX_PIPE_SHM), Flash-Next's engine
+        const char* layers = std::getenv("FNX_LAYERS");
+        const char* shm = std::getenv("FNX_PIPE_SHM");
+        if (layers || shm) {
+            if (!PROCS_IMPLEMENTED)
+                throw std::runtime_error("FNX_LAYERS / FNX_PIPE_SHM: this model's stages run in one process (FNX_STAGES, src/pipe.hpp)");
+            if (std::getenv("FNX_STAGES")) throw std::runtime_error("FNX_LAYERS and FNX_STAGES: one or the other");
+            if (!layers || !shm || !*shm) throw std::runtime_error("FNX_LAYERS and FNX_PIPE_SHM go together (src/pipe.hpp)");
+            StageTable p = parse_layers(layers, NCARD, NL);
+            if (!p.on()) throw std::runtime_error(std::string("FNX_LAYERS=") + layers + ": every layer, so no second process (unset it)");
+            return p;
+        }
+        // ---- end ds41 WP5b
         const char* e = std::getenv("FNX_STAGES");
         const std::string s = e ? std::string(e) : stages_default();
         if (s.empty()) return one_stage(NCARD, NL);
@@ -162,6 +215,15 @@ inline int layer_stage(int l) {
         if (l < stages().st[s].hi) return s;
     return stages().n - 1;
 }
+// ---- ds41 WP5b: two processes. procs(): FNX_LAYERS's table; remote_next(): this process's rows go on to the next
+// process's stage (the first stage's: it sends, and the head's tokens come back); remote_prev(): they come in from the
+// process before (the last stage's)
+inline bool procs() { return stages().remote(); }
+inline bool remote_next() { return procs() && stages().local < stages().n - 1; }
+inline bool remote_prev() { return procs() && stages().local > 0; }
+inline const Stage& local_stage() { return stages().st[stages().local]; }
+inline bool proc_has(int l) { return !procs() || (l >= local_stage().lo && l < local_stage().hi); }   // layer l is this process's
+// ---- end ds41 WP5b
 
 // ---- windows in flight
 constexpr int PIPE_SLOTS = 4;          // batched windows launched and not yet committed, at most (lane groups)
@@ -174,13 +236,14 @@ constexpr int PIPE_WAIT_S = 20;        // how long a stage's cards wait for them
 inline int stage_slots() {
     static const int n = [] {
         const char* s = std::getenv("FNX_STAGE_SLOTS");
-        const int def = staged() ? 2 : 1;
+        const int def = staged() && !remote_prev() ? 2 : 1;   // the last of two processes runs a window at a time
         if (!s) return def;
         char* end = nullptr;
         const long v = std::strtol(s, &end, 10);
         if (end == s || *end || v < 1 || v > PIPE_SLOTS)
             throw std::runtime_error(std::string("FNX_STAGE_SLOTS: 1..") + std::to_string(PIPE_SLOTS) + ", not '" + s + "'");
         if (v > 1 && !staged()) throw std::runtime_error("FNX_STAGE_SLOTS: windows in flight need pipeline stages (FNX_STAGES)");
+        if (v > 1 && remote_prev()) throw std::runtime_error("FNX_STAGE_SLOTS: the last of two processes runs one window at a time");
         return (int) v;
     }();
     return n;

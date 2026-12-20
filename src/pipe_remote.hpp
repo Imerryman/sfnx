@@ -1,0 +1,64 @@
+// The first stage's process's end of the channel to the last's (ds41 WP5b, pipe.hpp FNX_LAYERS, pipe_chan.hpp), and
+// the last's: the shared file, the hand-off links laid in it, posts from any thread (a saved state freed on another
+// thread drops the last stage's copy), results by their command's number (a window finished out of its launch order
+// finds its own).
+#pragma once
+
+#include <memory>
+#include <mutex>
+#include <string>
+#include <unordered_map>
+
+#include "pipe.hpp"
+#include "pipe_chan.hpp"
+
+namespace fnx {
+
+struct PipeRemote {
+    PipeChan chan;
+    PipeLink win, pf;            // the windows' and the prompt chunks' links, in the file
+    bool registered = false;     // the file registered with CUDA (once a process)
+    uint64_t ready_cmd = 0;      // the first: the current engine's PK_ENGINE (its PK_READY)
+    std::mutex mu;
+    std::unordered_map<uint64_t, std::pair<uint32_t, PipeMsg>> early;   // results read while waiting for an earlier one's
+    uint64_t next_id = 0;        // saved states' ids (the first stage's)
+    unsigned pf_seq = 0;         // prompt chunks' hand-off numbers, from 1 (both processes count them alike)
+
+    uint64_t post(uint32_t kind, const PipeMsg& m) {
+        std::lock_guard<std::mutex> g(mu);
+        return chan.post(kind, m);
+    }
+    // command num's result (the engine's thread alone waits)
+    PipeMsg wait(uint64_t num, uint32_t want, double timeout_s = 0) {
+        uint32_t kind = 0;
+        PipeMsg m;
+        auto it = early.find(num);
+        if (it != early.end()) {
+            kind = it->second.first;
+            m = std::move(it->second.second);
+            early.erase(it);
+        } else {
+            for (;;) {
+                uint64_t n = 0;
+                chan.take_result(kind, n, m, timeout_s);
+                if (n == num) break;
+                if (n > chan.posted() || early.count(n)) throw std::runtime_error("pipe: a result for command " + std::to_string(n) + " unasked");
+                early.emplace(n, std::make_pair(kind, std::move(m)));
+                m = PipeMsg{};
+            }
+        }
+        if (kind != want)
+            throw std::runtime_error("pipe: command " + std::to_string(num) + "'s result is of kind " + std::to_string(kind) + ", not " + std::to_string(want));
+        return m;
+    }
+    PipeMsg call(uint32_t kind, const PipeMsg& m, uint32_t want) { return wait(post(kind, m), want); }
+};
+
+// the last stage's process hands its end to the Engine it makes (tools/sfnx_stage.cpp, before the Engine); the first
+// stage's Engine makes its own
+inline std::shared_ptr<PipeRemote>& pipe_remote_handoff() {
+    static std::shared_ptr<PipeRemote> r;
+    return r;
+}
+
+}  // namespace fnx
