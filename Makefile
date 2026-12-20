@@ -157,6 +157,15 @@ bin/ds41_kern_test: build/tool_ds41_kern_test.o build/ds41_kernels.o build/ds41_
 	@mkdir -p bin
 	$(NVCC) $(NVFLAGS) -o $@ $^
 # ---- ds41 WP7 end
+# ---- ds41 WP11 (DSpark): its draft forward on one card against the CPU reference (src/ds41_ref.hpp's dspark::, run
+# with OpenMP for the real weights' reference passes) (tools/ds41_dspark_test.cu)
+DS41_BIN += bin/ds41_dspark_test
+DS41_GOALS += bin/ds41_dspark_test bin/ds41_ref bin/ds41_ref_test   # the CPU reference is model-free: a ds41 build may make it too
+build/tool_ds41_dspark_test.o: NVFLAGS += -Xcompiler -fopenmp
+bin/ds41_dspark_test: build/tool_ds41_dspark_test.o build/ds41_dspark.o build/ds41_kernels.o build/ds41_attn.o build/gguf.o
+	@mkdir -p bin
+	$(NVCC) $(NVFLAGS) -Xcompiler -fopenmp -o $@ $^ -lgomp -lpthread
+# ---- ds41 WP11 end
 $(if $(and $(filter 0,$(FNX_DS41)),$(filter $(DS41_BIN),$(MAKECMDGOALS))),$(error $(filter $(DS41_BIN),$(MAKECMDGOALS)): make FNX_MODEL=ds41))
 $(if $(and $(filter 1,$(FNX_DS41)),$(filter-out $(DS41_GOALS) build/%,$(MAKECMDGOALS))),$(error FNX_MODEL=ds41 builds $(DS41_GOALS) (its loader contract: the engine is not written yet), not $(filter-out $(DS41_GOALS) build/%,$(MAKECMDGOALS))))
 ifeq ($(FNX_DS41),1)
