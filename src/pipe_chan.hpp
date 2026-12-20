@@ -267,8 +267,9 @@ public:
         if (pid > 0 && ::kill(pid, 0) != 0 && errno == ESRCH)
             throw std::runtime_error("pipeline stage " + std::to_string(1 - me_) + "'s process " + std::to_string(pid) + " is gone");
     }
-    // spin, then sleep, until done(); the other process checked every ~20 ms; what: for the messages; timeout_s > 0: at
-    // most that long
+    // until done(): a spin, then yielding the core for the first 50 ms (a window's answer comes within that: a sleep's
+    // wake-up would add ~50 us to every round trip), then 20 us sleeps (an idle process); the other process checked every
+    // ~20 ms; what: for the messages; timeout_s > 0: at most that long
     template <typename F> void wait(F done, const char* what, double timeout_s = 0) const {
         for (int i = 0; i < 4096; ++i) {
             if (done()) return;
@@ -289,7 +290,8 @@ public:
                 if (timeout_s > 0 && std::chrono::duration<double>(now - t0).count() > timeout_s)
                     throw std::runtime_error(std::string("pipe: ") + std::to_string((int) timeout_s) + " s waiting for " + what);
             }
-            std::this_thread::sleep_for(std::chrono::microseconds(20));
+            if (now - t0 < std::chrono::milliseconds(50)) std::this_thread::yield();
+            else std::this_thread::sleep_for(std::chrono::microseconds(20));
         }
     }
 
