@@ -767,7 +767,7 @@ void Engine::ensure_pages_of(int lane, int n_pos) {
     // all the pages or none: a lane holding pages its device page table lacks would write K/V through stale entries
     if (need - (int) had > (int) free_pages_.size())
         throw Refused("the K/V pool is full (" + std::to_string(n_pos) + " positions on this lane, " + std::to_string(need - (int) had) +
-                      " more pages wanted, " + std::to_string(free_pages_.size()) + " free)");
+                      " more pages wanted, " + std::to_string(free_pages_.size()) + " free; raise FNX_MAX_CTX for the shared pool)");
     while ((int) L.pages.size() < need) {
         L.pages.push_back(free_pages_.back());
         free_pages_.pop_back();
@@ -1244,8 +1244,8 @@ void Engine::enqueue_batch(const std::vector<int>& lanes) {
                 const int nv = w.nv();
                 gemv_f32(L.ab, b.mixed, b.ab, 2 * nv, N, T, b.st);
                 dense(L.qkvz, b.mixed, b.xq, b.qkvz, b, T);
-                float** rec = b.lane_gdn[(size_t) T];
-                const GdnLanes gl{rec + (size_t) l * MAXT, rec + (size_t) (NL + l) * MAXT, b.lane_rows[(size_t) T]};
+                float** rec = b.lane_gdn[gtab_];
+                const GdnLanes gl{rec + (size_t) l * MAXT, rec + (size_t) (NL + l) * MAXT, b.lane_rows[gtab_]};
                 gdn_core_lanes(b.qkvz, b.ab, L.conv, L.dt_bias, L.ssm_a, L.ssm_norm, b.xq, b.gdn_scratch, w.nk, nv, w.vmap, gl, T, eps, b.st, y32_for(L, b));
                 dense(L.ssm_out, y32_for(L, b), b.xq, b.bo_a, b, T);
             } else {
@@ -1264,7 +1264,7 @@ void Engine::enqueue_batch(const std::vector<int>& lanes) {
                 }
                 // every row's selection and attention partials at once, each on its lane's position and pages; the
                 // other cards' lists come in while the K/V rows are written
-                const LaneRows lr{b.lane_rows[(size_t) T], b.lane_rows[(size_t) T] + MAXT};
+                const LaneRows lr{b.lane_rows[gtab_], b.lane_rows[gtab_] + MAXT};
                 const unsigned* tag = (const unsigned*) (b.ctl + 1);
                 qsa_pick_begin(b.qsa_q, b.qsa_pooled[l], b.pg, b.qsa_scores, mp, nullptr, lr, T, b.qx, tag, 128 + l, b.st);
                 for (int r = 0; r < T; ++r) {
@@ -1338,10 +1338,10 @@ void Engine::enqueue_rows(const std::vector<int>& lanes, const std::vector<int>&
                 const int nv = w.nv();
                 gemv_f32(L.ab, b.mixed, b.ab, 2 * nv, N, T, b.st);
                 dense(L.qkvz, b.mixed, b.xq, b.qkvz, b, T);
-                float** rec = b.lane_gdn[(size_t) T];
+                float** rec = b.lane_gdn[gtab_];
                 for (const RowGroup& g : sg.groups) {
-                    const GdnLanes gl{rec + (size_t) l * MAXT + g.s0, rec + (size_t) (NL + l) * MAXT + g.s0, b.seg_ctl[(size_t) T] + g.s0,
-                                      b.seg_row0[(size_t) T] + g.s0, b.snap[l], b.hsnap[l]};
+                    const GdnLanes gl{rec + (size_t) l * MAXT + g.s0, rec + (size_t) (NL + l) * MAXT + g.s0, b.seg_ctl[gtab_] + g.s0,
+                                      b.seg_row0[gtab_] + g.s0, b.snap[l], b.hsnap[l]};
                     gdn_core_segs(b.qkvz, b.ab, L.conv, L.dt_bias, L.ssm_a, L.ssm_norm, b.xq, b.gdn_scratch, w.nk, nv, w.vmap, gl, g.n,
                                   g.count, eps, b.st, y32_for(L, b));
                 }
@@ -1362,7 +1362,7 @@ void Engine::enqueue_rows(const std::vector<int>& lanes, const std::vector<int>&
                     qsa_index(b.qsa_y + r * qsa_rows(), L.idx_qn, L.idx_kn, LD.ring[l], b.qsa_pooled[l], pg, b.qsa_q + r * 512, LD.ctl, k, eps,
                               rope_of(LD.mrope), b.att_ring.card, b.st);
                 }
-                const LaneRows lr{b.lane_rows[(size_t) T], b.lane_rows[(size_t) T] + MAXT};
+                const LaneRows lr{b.lane_rows[gtab_], b.lane_rows[gtab_] + MAXT};
                 const unsigned* tag = (const unsigned*) (b.ctl + 1);
                 qsa_pick_begin(b.qsa_q, b.qsa_pooled[l], b.pg, b.qsa_scores, mp, nullptr, lr, T, b.qx, tag, 128 + l, b.st);
                 for (int i = 0; i < nl; ++i) {   // the K/V rows while the other cards' lists come in

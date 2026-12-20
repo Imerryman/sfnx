@@ -86,16 +86,16 @@ constexpr size_t STAGE_BYTES = (size_t) 32 << 20;
 // into, an empty one or else the least recently run. FNX_GRAPH_SLOTS slots a size (1..GSLOTS, default 1: one graph a
 // size, at [T] as before; with pipeline stages one more than the windows in flight, stage_slots()), so windows that
 // alternate between lane sets (lane groups) keep a graph each instead of capturing again. A batched window's lane
-// tables are its slot's (Engine::gtab_), which Nano's and ds41's layers read; the other models' read [T], so they take
-// one slot a size. busy (pipeline stages): the slots of windows in flight, whose graphs and lane tables are not to be
+// tables are its slot's (Engine::gtab_). The 27B's layers still read [T], so it takes one slot a size.
+// busy (pipeline stages): the slots of windows in flight, whose graphs and lane tables are not to be
 // captured over
 size_t graph_slot(int T, int s) { return (size_t) s * (MAXT + 1) + (size_t) T; }
 size_t graph_pick(std::vector<CardBuf::GraphSlot>& v, int T, const std::vector<int>& key, bool& hit, const std::vector<size_t>* busy) {
     static const int n = [] {
         const long long k = env_int("FNX_GRAPH_SLOTS", staged() ? std::min(CardBuf::GSLOTS, stage_slots() + 1) : 1);
         if (k < 1 || k > CardBuf::GSLOTS) throw std::runtime_error("FNX_GRAPH_SLOTS: 1.." + std::to_string(CardBuf::GSLOTS) + ", got " + std::to_string(k));
-        if (!STAGES_IMPLEMENTED && k != 1)
-            throw std::runtime_error("FNX_GRAPH_SLOTS: more than one slot a size needs layers that read a slot's lane tables (Nano's, ds41's)");
+        if (!STAGES_IMPLEMENTED && !PROCS_IMPLEMENTED && k != 1)
+            throw std::runtime_error("FNX_GRAPH_SLOTS: more than one slot a size needs layers that read a slot's lane tables (Flash-Next's, Nano's, ds41's)");
         return (int) k;
     }();
     static unsigned long long clock = 0;
