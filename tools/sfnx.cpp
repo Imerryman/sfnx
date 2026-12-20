@@ -590,6 +590,9 @@ struct Server {
                      i, sl.produced, ms, fnx::finish_name(f), busy,
                      dec ? (", drafts " + std::to_string(sl.bl.accepted) + " of " + std::to_string(sl.bl.offered)).c_str() : "", e.captures_solo,
                      e.captures_batched, e.captures_draft, e.captures_ms);
+#if FNX_NANO   // ds41 WP6: the CPU expert tier's hit rate and exposed time since the last line (the decoding slots share windows)
+        if (const std::string t = e.tier_line(true); !t.empty()) std::fprintf(stderr, "sfnx: slot %d: %s\n", i, t.c_str());
+#endif
         save_routes();
     }
 
@@ -851,6 +854,9 @@ struct Server {
                      slot, st.prompt_tokens, st.reused, st.prompt_tokens - st.reused, st.prompt_ms, st.generated, st.decode_ms,
                      st.generated * 1000.0 / std::max(1.0, st.decode_ms), st.drafts_accepted, st.drafts_offered, st.rounds, st.lookup_rounds,
                      st.decode_ms / std::max(1, st.rounds), e.captures_solo, e.captures_batched, e.captures_draft, e.captures_ms);
+#if FNX_NANO   // ds41 WP6: the CPU expert tier's hit rate and exposed time over this request (its prompt windows and decode)
+        if (const std::string t = e.tier_line(true); !t.empty()) std::fprintf(stderr, "sfnx: slot %d: %s\n", slot, t.c_str());
+#endif
         slots[(size_t) slot].idle_since = std::chrono::steady_clock::now();
         save_routes();
     }

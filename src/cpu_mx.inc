@@ -177,17 +177,25 @@ inline __m256 act8(Act a, float lim, __m256 g, __m256 u) {
     return _mm256_mul_ps(r, r);
 }
 
-// one h block (32 f32) as int8 values, the f32 scale and -12 x their sum (src/cpu_mx_ref.hpp quant_h)
+// one h block (32 f32) as int8 values, the f32 scale and -12 x their sum (src/cpu_mx_ref.hpp quant_h). Two rules keep
+// it the twin's for the h a sane expert never makes (a corrupt one, or an earlier overflow):
+//   a NaN reads as 0, in amax too (the twin's `a > amax ? a : amax` skips one, which a maxps tree cannot: a NaN in one
+//   operand returns the other, so it would vanish or stand depending on the lane it landed in);
+//   the rounded value saturates to the int8 range before cvtps_epi32, whose answer for an infinite quotient and for a
+//   NaN is 0x80000000 and whose saturating packs turn both into -128, where the twin's clamp gives +127.
+// amax below H_AMAX_MIN (all zero, denormal, or a NaN) is the zero block: dd would flush to 0, so nothing divides by
+// it and the bits do not depend on the worker's flush-to-zero flag. Finite h of any sane scale keeps every bit it had.
 inline void quant32(const float* h, int8_t* q, float* d, int32_t* c) {
     const __m256 sign = _mm256_set1_ps(-0.0f);
     const __m256 v0 = _mm256_loadu_ps(h), v1 = _mm256_loadu_ps(h + 8), v2 = _mm256_loadu_ps(h + 16), v3 = _mm256_loadu_ps(h + 24);
-    const __m256 m = _mm256_max_ps(_mm256_max_ps(_mm256_andnot_ps(sign, v0), _mm256_andnot_ps(sign, v1)),
-                                   _mm256_max_ps(_mm256_andnot_ps(sign, v2), _mm256_andnot_ps(sign, v3)));
+    // |v| with a NaN read as 0
+    auto mag = [&](const __m256 v) { return _mm256_and_ps(_mm256_andnot_ps(sign, v), _mm256_cmp_ps(v, v, _CMP_EQ_OQ)); };
+    const __m256 m = _mm256_max_ps(_mm256_max_ps(mag(v0), mag(v1)), _mm256_max_ps(mag(v2), mag(v3)));
     __m128 m2 = _mm_max_ps(_mm256_castps256_ps128(m), _mm256_extractf128_ps(m, 1));
     m2 = _mm_max_ps(m2, _mm_movehl_ps(m2, m2));
     m2 = _mm_max_ss(m2, _mm_shuffle_ps(m2, m2, 1));
     const float amax = _mm_cvtss_f32(m2);
-    if (amax == 0.0f) {
+    if (!(amax >= ref::H_AMAX_MIN)) {   // all zero, denormal, or a NaN block
         std::memset(q, 0, 32);
         *d = 0.0f;
         *c = 0;
@@ -195,13 +203,16 @@ inline void quant32(const float* h, int8_t* q, float* d, int32_t* c) {
     }
     const float dd = amax / 127.0f;
     const __m256 vd = _mm256_set1_ps(dd), half = _mm256_set1_ps(0.5f), one = _mm256_set1_ps(1.0f);
+    const __m256 n128 = _mm256_set1_ps(-128.0f), p127 = _mm256_set1_ps(127.0f);
     // round half away from zero (std::round): the truncation, plus the sign's 1 where the dropped part is >= 1/2
     auto rnd = [&](__m256 v) {
         const __m256 y = _mm256_div_ps(v, vd);
         const __m256 t = _mm256_round_ps(y, _MM_FROUND_TO_ZERO | _MM_FROUND_NO_EXC);
         const __m256 f = _mm256_andnot_ps(sign, _mm256_sub_ps(y, t));
         const __m256 adj = _mm256_and_ps(_mm256_cmp_ps(f, half, _CMP_GE_OQ), _mm256_or_ps(_mm256_and_ps(y, sign), one));
-        return _mm256_cvtps_epi32(_mm256_add_ps(t, adj));
+        const __m256 r = _mm256_add_ps(t, adj);   // still a float: infinite for an infinite h, NaN for its own
+        const __m256 s = _mm256_and_ps(r, _mm256_cmp_ps(r, r, _CMP_EQ_OQ));   // a NaN to 0
+        return _mm256_cvtps_epi32(_mm256_min_ps(_mm256_max_ps(s, n128), p127));
     };
     const __m256i q0 = rnd(v0), q1 = rnd(v1), q2 = rnd(v2), q3 = rnd(v3);
     const __m256i pk = _mm256_permutevar8x32_epi32(_mm256_packs_epi16(_mm256_packs_epi32(q0, q1), _mm256_packs_epi32(q2, q3)),

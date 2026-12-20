@@ -137,6 +137,8 @@ NANO_GOALS += bin/cpu_pool_test bin/cpu_pool_bench
 # ds41 (WP5): the pipeline stages' CPU checks (src/pipe.hpp, src/pipe_sched.hpp, the prompt ring per stage) and their GPU
 # check without a model (tools/pipe_gpu_test.cu: the hand-off and a stage's ring on two cards)
 NANO_GOALS += bin/pipe_sched_test bin/pf_ring_plan_test bin/pipe_gpu_test
+# ds41 (WP6): the expert tier's CPU test, model-free as the pool's, and its kernels' test on a card (no model file)
+NANO_GOALS += bin/tier_test bin/tier_kern_test
 $(if $(and $(filter 0,$(FNX_NANO)),$(filter $(NANO_BIN),$(MAKECMDGOALS))),$(error $(filter $(NANO_BIN),$(MAKECMDGOALS)): make FNX_MODEL=nano))
 $(if $(and $(filter 1,$(FNX_NANO)),$(filter-out $(NANO_GOALS) build/%,$(MAKECMDGOALS))),$(error FNX_MODEL=nano builds $(NANO_GOALS), not $(filter-out $(NANO_GOALS) build/%,$(MAKECMDGOALS))))
 ifeq ($(FNX_NANO),1)
@@ -177,6 +179,8 @@ bin/ds41_dspark_test: build/tool_ds41_dspark_test.o build/ds41_dspark.o build/ds
 	$(NVCC) $(NVFLAGS) -Xcompiler -fopenmp -o $@ $^ -lgomp -lpthread
 # ---- ds41 WP11 end
 DS41_GOALS += bin/pipe_sched_test   # ds41 (WP5): the pipeline stages' scheduling, model-free
+# ds41 (WP6): the expert tier's CPU test
+DS41_GOALS += bin/tier_test
 $(if $(and $(filter 0,$(FNX_DS41)),$(filter $(DS41_BIN),$(MAKECMDGOALS))),$(error $(filter $(DS41_BIN),$(MAKECMDGOALS)): make FNX_MODEL=ds41))
 $(if $(and $(filter 1,$(FNX_DS41)),$(filter-out $(DS41_GOALS) build/%,$(MAKECMDGOALS))),$(error FNX_MODEL=ds41 builds $(DS41_GOALS), not $(filter-out $(DS41_GOALS) build/%,$(MAKECMDGOALS))))
 ifeq ($(FNX_DS41),1)
@@ -268,6 +272,27 @@ bin/cpu_pool_test: tools/cpu_pool_test.cpp $(CPU_POOL_DEP) build/ggml_quants_ref
 bin/cpu_pool_bench: tools/cpu_pool_bench.cpp $(CPU_POOL_DEP)
 	mkdir -p bin && g++-14 $(CPU_POOL_FLAGS) -o $@ tools/cpu_pool_bench.cpp src/cpu_pool.cpp src/numa_arena.cpp
 # ---- end ds41 (WP3)
+# ---- ds41 (WP6): the expert tier. Its policy (src/expert_tier.*: placement by route share per byte, heat admission) and
+# the cards' side of the mailbox (src/tier_dev.hpp, the kernels' own functions), tested on the CPU with the pool and
+# Maya's profiles (data/expert-routes-ds41*.bin); Nano's engine links them with the pool (src/nano_tier.cu, FNX_CPU_POOL=1)
+TIER_DEP := src/expert_tier.cpp src/expert_tier.hpp src/tier_dev.hpp src/env.hpp
+bin/tier_test: tools/tier_test.cpp tools/ref_tokens.hpp $(TIER_DEP) $(CPU_POOL_DEP) data/expert-routes-ds41.bin data/expert-routes-ds41-seed.bin
+	mkdir -p bin && g++-14 $(CPU_POOL_FLAGS) -DFNX_DIR='"$(CURDIR)"' -o $@ tools/tier_test.cpp src/expert_tier.cpp src/cpu_pool.cpp src/numa_arena.cpp
+# the engine's objects of the pool and the policy: g++ with the pool's own flags (its AVX2 kernels, no contraction)
+build/cpu_pool.o: src/cpu_pool.cpp $(CPU_POOL_DEP) $(STAMPS)
+	@mkdir -p build
+	g++-14 $(CPU_POOL_FLAGS) -fPIC -MD -MF build/cpu_pool.d -c -o $@ src/cpu_pool.cpp
+build/numa_arena.o: src/numa_arena.cpp src/numa_arena.hpp $(STAMPS)
+	@mkdir -p build
+	g++-14 $(CPU_POOL_FLAGS) -fPIC -MD -MF build/numa_arena.d -c -o $@ src/numa_arena.cpp
+build/expert_tier.o: $(TIER_DEP) $(STAMPS)
+	@mkdir -p build
+	g++-14 -O2 -std=c++17 -Wall -fPIC -MD -MF build/expert_tier.d -c -o $@ src/expert_tier.cpp
+# the calls' kernels (src/tier_kernels.cuh) on a card against the real pool and service: a test window's, no model file
+bin/tier_kern_test: build/tool_tier_kern_test.o build/cpu_pool.o build/numa_arena.o
+	@mkdir -p bin
+	$(NVCC) $(NVFLAGS) -o $@ $^ -lpthread
+# ---- end ds41 (WP6)
 
 # one object per source in build/ (headers tracked by nvcc's own dependency files), so a change recompiles only the
 # objects it touches; every engine program and the lab's library link the same objects (position independent).
@@ -281,6 +306,8 @@ bin/ds41_dense_test: build/tool_ds41_dense_test.o $(KERN_OBJ)
 # nano_prefill.cu with its kernels; everything else links shared
 ENG_MODEL := $(if $(filter 1,$(FNX_27B)),s27_,$(if $(filter 1,$(FNX_NANO)),nano_,$(if $(filter 1,$(FNX_DS41)),ds41_,)))
 ENG_EXTRA := $(if $(filter 1,$(FNX_NANO)),build/nano_kernels.o build/nano_model.o,) $(if $(filter 1,$(FNX_DS41)),build/ds41_kernels.o build/ds41_attn.o build/ds41_model_loader.o build/numa_arena.o,)
+# ds41 (WP6): Nano's engine with its CPU expert tier (src/nano_tier.cu; off unless FNX_CPU_POOL=1) and the pool it drives
+ENG_EXTRA += $(if $(filter 1,$(FNX_NANO)),build/nano_tier.o build/cpu_pool.o build/numa_arena.o build/expert_tier.o,)
 ENG_OBJ := build/gguf.o $(if $(filter 1,$(FNX_DS41)),build/ds41_engine_model.o,build/model.o) build/ple_io.o build/store.o $(KERN_OBJ) build/moe_mma.o build/$(ENG_MODEL)engine.o build/engine_common.o build/peer_probe.o build/$(ENG_MODEL)prefill.o build/session.o build/batch.o $(ENG_EXTRA)
 ENG_OBJ += build/engine_stages.o   # ds41 (WP5): the pipeline stages' windows (a model without stages compiles its stubs)
 PIC := -Xcompiler -fPIC

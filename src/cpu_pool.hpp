@@ -79,6 +79,11 @@ public:
     int max_rows() const { return o_.max_rows; }
     int max_ent() const { return o_.max_ent; }
     int threads(int p) const;
+    // one mailbox service a pool (MbService's thread is run()'s only caller by design): claimed when a service starts and
+    // given back when it dies. A second service over one pool would only find run() busy and answer MB_ERR_POOL at
+    // random, so the pool refuses it here, where the fault shows as one message instead of sporadic refusals.
+    bool claim_service();
+    void release_service();
     std::string describe() const;   // each part's node and pinned CPUs
     // the last batch: jobs and the microseconds from run()'s start to the last part done
     struct Last {
@@ -98,6 +103,7 @@ private:
     uint32_t gen_ = 0;
     std::atomic<bool> quit_{false};
     std::atomic<bool> busy_{false};   // run() in progress
+    std::atomic<bool> svc_claimed_{false};   // an MbService owns this pool
     void worker(int p, int cpu);
     void work(int p, uint32_t gen);
     void job(int p, int j);
@@ -140,13 +146,17 @@ public:
         MbLayout layout;
     };
     // one thread polling every box (a stage each) and computing their requests on the pool, one at a time. Start it
-    // before the cards publish: a request already in a slot when it starts is taken as answered
+    // before the cards publish: a request already in a slot when it starts is taken as answered and is never answered
+    // (its card waits out its limit). One service a pool: the pool refuses a second one (CpuPool::claim_service), since
+    // its thread would only find run() busy and answer MB_ERR_POOL at random
     MbService(CpuPool& pool, const std::vector<Box>& boxes, const SvcOpts& o);
     ~MbService();   // stop()
     MbService(const MbService&) = delete;
     MbService& operator=(const MbService&) = delete;
-    // ends the thread; every request published and not answered gets seq ^ MB_ABORT (MB_ERR_STOP), so no card is
-    // left waiting out its limit
+    // ends the thread: before it exits it sweeps every slot until 20 ms pass with nothing found, each request
+    // published and not answered getting seq ^ MB_ABORT (MB_ERR_STOP), so a card stopped mid-window gets its later
+    // blocks' calls answered too. Stop it when no card publishes (the engine's cards idle) all the same: a request
+    // published after the last sweep is never answered, and its card waits out its limit
     void stop();
     // answers every published, unanswered request with seq ^ MB_ABORT and `err` (the engine's own failure path); the
     // thread keeps serving new ones
@@ -176,10 +186,14 @@ private:
     Stats st_;
     std::vector<int> slots_;
     std::vector<uint8_t> seen_exp_;
+    // the request being served, copied out of its slot before anything reads it (serve(): a card that gave up on a
+    // call may write that slot's next call while this one is computed), sized at start for every box's largest
+    std::vector<MbEnt> ent_copy_;
+    std::vector<uint8_t> q8_copy_;
     void loop();
     bool serve(int bi, int s, uint32_t seq);
     void answer_abort(int bi, int s, uint32_t seq, uint32_t err);
-    void abort_all(uint32_t err);
+    int abort_all(uint32_t err);   // the requests it answered
 };
 
 // ---------------------------------------------------------------- the kernels alone, for tools/cpu_pool_test.cpp

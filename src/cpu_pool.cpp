@@ -186,6 +186,17 @@ CpuPool::CpuPool(const NumaArena& a, const PoolOpts& o) : a_(a), o_(o), plan_(st
         for (int c : list)
             if (std::find(allowed.begin(), allowed.end(), c) == allowed.end())
                 throw std::runtime_error("CpuPool: part " + std::to_string(p) + ": CPU " + std::to_string(c) + " is not one this process may run on");
+        if (!o.cpus.empty()) {   // the caller's CPUs: one off the part's node runs its workers across QPI from the part's memory
+            std::vector<int> on;
+            if (topo.has_node(pt->node))
+                for (const Core& c : topo.node_cores(pt->node)) on.insert(on.end(), c.cpus.begin(), c.cpus.end());
+            std::string off;
+            for (int c : list)
+                if (std::find(on.begin(), on.end(), c) == on.end()) off += " " + std::to_string(c);
+            if (!off.empty())
+                std::fprintf(stderr, "CpuPool: part %d (node %d): CPU(s)%s are not the node's: those workers read the part's memory across QPI\n", p,
+                             pt->node, off.c_str());
+        }
         list.erase(std::remove(list.begin(), list.end(), o.caller_cpu), list.end());
         pt->nthreads = o.threads > 0 ? o.threads : std::max(1, cores);
         const int nw = pt->nthreads - (p == 0 ? 1 : 0);
@@ -213,6 +224,17 @@ CpuPool::CpuPool(const NumaArena& a, const PoolOpts& o) : a_(a), o_(o), plan_(st
         for (size_t i = 0; i < (size_t) s.n_out / 8; ++i) new (&pt->band_cnt[i]) std::atomic<int>(0);
         for (size_t i = 0; i < E * nb; ++i) new (&pt->blk_cnt[i]) std::atomic<uint8_t>(0);
         part_.push_back(std::move(pt));
+    }
+    // where each part's arena pages are, once: a part read across QPI loses about half its bandwidth, and nothing else
+    // would show it (mbind refused, a first touch that could not pin, memory the node could not give)
+    for (int p = 0; p < P; ++p) {
+        if (a.part_bytes(p) == 0) continue;
+        const Placement pm = a.placement(p, 4096);
+        if (!pm.checked)
+            std::fprintf(stderr, "CpuPool: part %d (node %d): where its arena's pages are could not be checked (%s)\n", p, a.node(p), pm.method.c_str());
+        else if (!pm.ok())
+            std::fprintf(stderr, "CpuPool: part %d (node %d): %zu of %zu sampled arena pages on its node, %zu elsewhere, %zu not faulted in (%s: %s)\n", p,
+                         a.node(p), pm.on_node, pm.pages, pm.elsewhere, pm.absent, pm.method.c_str(), pm.detail.c_str());
     }
     Plan& pl = *plan_;
     pl.lpt.resize((size_t) o.max_ent);
@@ -254,6 +276,13 @@ CpuPool::~CpuPool() {
 
 int CpuPool::threads(int p) const { return part_[(size_t) p]->nthreads; }
 
+bool CpuPool::claim_service() {
+    bool free_ = false;
+    return svc_claimed_.compare_exchange_strong(free_, true);   // false: another service owns this pool already
+}
+
+void CpuPool::release_service() { svc_claimed_.store(false); }
+
 std::string CpuPool::describe() const {
     std::ostringstream os;
     for (int p = 0; p < parts(); ++p) {
@@ -267,7 +296,8 @@ std::string CpuPool::describe() const {
 }
 
 void CpuPool::worker(int p, int cpu) {
-    pin_self(cpu);   // (checked against the process's CPUs in the constructor)
+    // (checked against the process's CPUs in the constructor; a refusal leaves the worker wherever the kernel runs it)
+    if (!pin_self(cpu)) std::fprintf(stderr, "CpuPool: part %d: a worker could not pin itself to CPU %d\n", p, cpu);
     fp_default();
     Part& Q = *part_[(size_t) p];
     uint32_t seen = 0;
@@ -692,6 +722,10 @@ Calib calibrate(CpuPool& pool, int layer, float lim, const CalibOpts& o) {
 }
 
 // ---------------------------------------------------------------- the mailbox service
+namespace {
+constexpr int STOP_QUIET_US = 20000;   // stop()'s last sweeps end after this long with nothing found
+}
+
 MbService::MbService(CpuPool& pool, const std::vector<Box>& boxes, const SvcOpts& o) : pool_(pool), box_(boxes), o_(o) {
     const NumaArena& A = pool.arena();
     const ExpertShape& s = A.shape();
@@ -704,14 +738,29 @@ MbService::MbService(CpuPool& pool, const std::vector<Box>& boxes, const SvcOpts
         if (L.parts != pool.parts()) throw std::runtime_error(w + std::to_string(L.parts) + " parts, the pool has " + std::to_string(pool.parts()));
         seen_.emplace_back((size_t) L.slots, 0u);
         for (int sl = 0; sl < L.slots; ++sl) seen_.back()[(size_t) sl] = __atomic_load_n(&L.req(box_[i].base, sl)->seq, __ATOMIC_ACQUIRE);
+        ent_copy_.resize(std::max(ent_copy_.size(), (size_t) L.max_ent));
+        q8_copy_.resize(std::max(q8_copy_.size(), (size_t) MB_ROWS * L.q8_row()));
     }
+    // the per-request tables at their largest now: serve() allocates nothing
+    slots_.resize(std::max<size_t>(1, ent_copy_.size()));
+    seen_exp_.assign((size_t) s.nexp, 0);
     if (o_.lim.size() != 1 && o_.lim.size() != (size_t) A.layers())
         throw std::runtime_error("MbService: the activation's clamp for one layer or every layer (" + std::to_string(o_.lim.size()) + " given)");
     if (o_.idle_us < 0 || o_.nap_us < 1) throw std::runtime_error("MbService: idle_us / nap_us");
-    th_ = std::thread([this] { loop(); });
+    if (!pool_.claim_service())
+        throw std::runtime_error("MbService: this pool already has a service: one thread polls every stage's box, so pass them all to one service");
+    try {
+        th_ = std::thread([this] { loop(); });
+    } catch (...) {
+        pool_.release_service();   // no thread running: the pool is free for a service that did start
+        throw;
+    }
 }
 
-MbService::~MbService() { stop(); }
+MbService::~MbService() {
+    stop();
+    pool_.release_service();
+}
 
 void MbService::stop() {
     quit_.store(true);
@@ -751,7 +800,8 @@ void MbService::answer_abort(int bi, int s, uint32_t seq, uint32_t err) {
     ++st_.aborted;
 }
 
-void MbService::abort_all(uint32_t err) {
+int MbService::abort_all(uint32_t err) {
+    int n = 0;
     for (size_t bi = 0; bi < box_.size(); ++bi) {
         const MbLayout& L = box_[bi].layout;
         for (int s = 0; s < L.slots; ++s) {
@@ -759,8 +809,10 @@ void MbService::abort_all(uint32_t err) {
             if (seq == seen_[bi][(size_t) s]) continue;
             seen_[bi][(size_t) s] = seq;
             answer_abort((int) bi, s, seq, err);
+            ++n;
         }
     }
+    return n;
 }
 
 bool MbService::serve(int bi, int s, uint32_t seq) {
@@ -775,14 +827,23 @@ bool MbService::serve(int bi, int s, uint32_t seq) {
         return false;
     };
     if (seq == 0 || seq >= MB_SEQ_END || L.slot_of(seq) != s) return refuse(MB_ERR_SEQ);
-    const int layer = r->layer, nrows = r->nrows, nent = r->nent;
+    // the request into the service's own memory before anything reads it (the head first, its counts bounding the rest),
+    // then the slot's seq again: a card that gave up on this call may be writing the slot's next call, and after these
+    // copies nothing reads the live slot (everything below checks and computes the copies); a slot republished by now
+    // leaves a copy that may be torn, and its call is one its card no longer waits for
+    MbReqHead h;
+    std::memcpy(&h, r, sizeof h);
+    const int layer = h.layer, nrows = h.nrows, nent = h.nent;
     if (layer >= A.layers() || A.slots(layer) == 0) return refuse(MB_ERR_LAYER);
     if (nrows < 1 || nrows > MB_ROWS) return refuse(MB_ERR_ROWS);
     if (nent > L.max_ent || nent > pool_.max_ent()) return refuse(MB_ERR_NENT);
-    const MbEnt* ent = L.ent(r);
-    slots_.resize((size_t) std::max(nent, 1));
+    std::memcpy(ent_copy_.data(), L.ent(r), (size_t) nent * sizeof(MbEnt));
+    std::memcpy(q8_copy_.data(), L.q8(r), (size_t) nrows * L.q8_row());
+    std::atomic_thread_fence(std::memory_order_acquire);
+    if (__atomic_load_n(&r->seq, __ATOMIC_RELAXED) != seq) return refuse(MB_ERR_STALE);
+    const MbEnt* ent = ent_copy_.data();
     std::vector<uint8_t>& seen = seen_exp_;
-    seen.assign((size_t) sh.nexp, 0);
+    std::fill(seen.begin(), seen.end(), 0);
     int rows = 0;
     for (int i = 0; i < nent; ++i) {
         const MbEnt& e = ent[i];
@@ -800,14 +861,14 @@ bool MbService::serve(int bi, int s, uint32_t seq) {
         slots_[(size_t) i] = sl;
         rows += e.n;
     }
-    if (rows > pool_.max_rows()) return refuse(MB_ERR_NENT);
+    if (rows > pool_.max_rows()) return refuse(MB_ERR_LIMIT);   // its own reason: the entry count itself was legal
     MbRespHead* a = L.resp(base, s);
     uint32_t mask = 0;
     if (nent > 0) {
         Batch b;
         b.layer = layer;
         b.nrows = nrows;
-        b.xq = L.q8(r);
+        b.xq = q8_copy_.data();
         b.xq_row = L.q8_row();
         b.ent = ent;
         b.slot = slots_.data();
@@ -854,7 +915,15 @@ void MbService::loop() {
                 const uint32_t seq = __atomic_load_n(&L.req(box_[bi].base, s)->seq, __ATOMIC_ACQUIRE);
                 if (seq == seen_[bi][(size_t) s]) continue;
                 seen_[bi][(size_t) s] = seq;   // (before serving: a request is answered once)
-                serve((int) bi, s, seq);
+                // serve() checks and allocates nothing that the constructor did not size, so this catches only what no
+                // reason code was written for (a lock refusing, a bug). Answered with a reason rather than ending the
+                // process, which is what an exception reaching the thread's top would do, and the thread keeps serving
+                try {
+                    serve((int) bi, s, seq);
+                } catch (const std::exception& ex) {
+                    std::fprintf(stderr, "cpu pool: request %u (box %d slot %d): %s\n", seq, (int) bi, s, ex.what());
+                    answer_abort((int) bi, s, seq, MB_ERR_POOL);
+                }
                 any = true;
             }
         }
@@ -873,7 +942,15 @@ void MbService::loop() {
             _mm_pause();
         }
     }
-    abort_all(MB_ERR_STOP);
+    // the last sweeps, until STOP_QUIET_US pass with nothing found: a card answered aborted runs on to its window's
+    // end and publishes its next block's call a fraction of a millisecond later, and that one is answered too, so the
+    // window ends at once rather than waiting out its limit at every block
+    auto quiet_from = std::chrono::steady_clock::now();
+    for (;;) {
+        if (abort_all(MB_ERR_STOP) > 0) quiet_from = std::chrono::steady_clock::now();
+        else if (std::chrono::steady_clock::now() - quiet_from > std::chrono::microseconds(STOP_QUIET_US)) break;
+        std::this_thread::sleep_for(std::chrono::microseconds(50));
+    }
 }
 
 // ---------------------------------------------------------------- the kernels alone

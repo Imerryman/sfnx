@@ -225,6 +225,13 @@ void Engine::prefill(const std::vector<int>& tokens, int after) {
         nano_prompt_staged(tokens, after);
         return;
     }
+    // ---- ds41 WP6: with the CPU expert tier the prompt reads through windows (its cold experts are the pool's; the prompt
+    // path's chunks would read them in place from host copies the tier does not keep: ds41's piece streaming is WP10's)
+    if (tier_) {
+        tier_prefill(tokens, after);
+        return;
+    }
+    // ---- end ds41 WP6
     const int base = pos_;
     // passes of two NANO_PFR-row chunks; the last pass's rows split evenly (a lone chunk under two windows' rows). With
     // FNX_NANO_STAGES=1, lone chunks: the stage marks time one chunk's stages without the other's beside them

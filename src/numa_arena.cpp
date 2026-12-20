@@ -9,6 +9,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cstdio>
 #include <cstring>
 #include <fstream>
@@ -232,9 +233,10 @@ NodeMem node_alloc(size_t bytes, int node, const AllocOpts& o) {
     nt = std::max(1, std::min<int>(nt, (int) (m.bytes / HUGE_2M)));
     std::vector<std::thread> th;
     const size_t chunks = m.bytes / HUGE_2M;
+    std::atomic<int> unpinned{0};   // first-touch threads that could not pin themselves to the node's CPUs
     for (int i = 0; i < nt; ++i)
         th.emplace_back([&, i] {
-            if (!touch.empty()) pin_self(touch[(size_t) i % touch.size()]);
+            if (!touch.empty() && !pin_self(touch[(size_t) i % touch.size()])) unpinned.fetch_add(1);
             const size_t c0 = chunks * (size_t) i / (size_t) nt, c1 = chunks * (size_t) (i + 1) / (size_t) nt;
             char* a = (char*) p + c0 * HUGE_2M;
             const size_t n = (c1 - c0) * HUGE_2M;
@@ -243,6 +245,14 @@ NodeMem node_alloc(size_t bytes, int node, const AllocOpts& o) {
             for (size_t off = 0; off < n; off += 4096) ((volatile char*) a)[off] = 0;
         });
     for (auto& t : th) t.join();
+    // without mbind the first touch is what places the pages: say so when it could not run on the node (a part whose
+    // memory sits on the other socket reads it across QPI at about half the bandwidth; placement() tells where it is)
+    if (!m.mbind && touch.empty())
+        std::fprintf(stderr, "numa arena: node %d: mbind refused (%s) and no CPU of the node is this process's: its %zu MiB land where the "
+                             "kernel puts them\n", node, m.mbind_err.c_str(), m.bytes >> 20);
+    else if (!m.mbind && unpinned.load())
+        std::fprintf(stderr, "numa arena: node %d: mbind refused (%s) and %d of %d first-touch threads could not pin to the node's CPUs: some of "
+                             "its %zu MiB may be on another node\n", node, m.mbind_err.c_str(), unpinned.load(), nt, m.bytes >> 20);
     return m;
 }
 

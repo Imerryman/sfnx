@@ -13,6 +13,12 @@
 
 namespace fnx {
 
+#if FNX_NANO
+namespace cpu {
+class NumaArena;   // ds41 WP6: the CPU expert tier's arena (src/numa_arena.hpp)
+}
+#endif
+
 // the cards every layer is split across: 3 (the box), or 2, 4, 6 or 8 (make FNX_NCARD=n; card_split.hpp says why
 // those). The splits by card (key and value heads, FF width) follow one rule (card_split.hpp), checked there against
 // the two- and three-card tables. The Makefile passes the count to every object that sees this header: a default here
@@ -396,6 +402,9 @@ struct Model {
     // [NL][NEXP]: the routed experts in VRAM at the start (empty: all, no ExpertCache), one set for every card (Nano's
     // loader, model.cpp). FNX_EXPERT_RAM_GIB=G leaves the coldest G GiB of them out, ranked by FNX_EXPERT_PROFILE
     std::vector<std::vector<char>> resident;
+    // ds41 WP6: with the CPU expert tier (FNX_CPU_POOL=1, src/nano_tier.hpp) the cold experts' arena (resident's 0s),
+    // the CPU pool computes them; the cards hold only the residents (and admission's spare slots)
+    std::shared_ptr<cpu::NumaArena> cold;
 #else
     // [NCARD][NL][NEXP]: each card's routed experts (its slices of them) in VRAM at the start (empty: all, no
     // ExpertCache). FNX_EXPERT_RAM_GIB=G (default 3; off: no cache) leaves the coldest G GiB of them (whole experts) out
