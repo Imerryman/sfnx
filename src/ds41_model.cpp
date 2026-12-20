@@ -33,13 +33,15 @@ std::string table_name(int l) { return name_of(EG_LAYER[l], "engram_embd.weight"
 // the types a role takes: norms, the router, biases, sinks, the stream mixes and the Engram gate in f32; the matrices
 // in Q8_0 or a 16-bit or f32 copy of the checkpoint (Unsloth's UD-Q4_K_XL: Q8_0; DSpark: BF16); the routed experts as
 // DeepSeek ships them; the Engram table in a format whose rows the host dequantizes
-enum class Ty : uint8_t { F32, DENSE, MXFP4, TABLE };
+// (ds41 WP11: DSpark's Markov head, BF16 as the checkpoint ships it: the draft head reads its rows as BF16)
+enum class Ty : uint8_t { F32, DENSE, MXFP4, TABLE, BF16 };
 bool type_ok(Ty want, uint32_t t) {
     switch (want) {
         case Ty::F32: return t == T_F32;
         case Ty::DENSE: return t == T_Q8_0 || t == T_F16 || t == T_BF16 || t == T_F32;
         case Ty::MXFP4: return t == T_MXFP4;
         case Ty::TABLE: return t == T_Q6_K || t == T_Q8_0;
+        case Ty::BF16: return t == T_BF16;
     }
     return false;
 }
@@ -49,6 +51,7 @@ const char* ty_name(Ty t) {
         case Ty::DENSE: return "Q8_0, F16, BF16 or F32";
         case Ty::MXFP4: return "MXFP4";
         case Ty::TABLE: return "Q6_K or Q8_0";
+        case Ty::BF16: return "BF16";
     }
     return "?";
 }
@@ -537,12 +540,42 @@ RoleInfo files_of(const Layout& L, Role role, const std::string& who, Errs& e) {
     return r;
 }
 
-// DSpark's keys: its own (dflash.*), the main GGUF's where both carry one, and the main GGUF's dspark.* constants
-void dspark_keys(const Layout& D, const Layout& M, Errs& e) {
+// DSpark's keys: its own (dflash.*), the main GGUF's where both carry one, and the main GGUF's dspark.* constants.
+// ds41 WP11: every dflash.* key is also pinned to the value the draft forward is written for (src/ds41_dspark.hpp and
+// the official DSparkBlock / forward_spec, model.py:1022-1159, 1277-1285), so a wrong value is named against the engine's
+// even when the main GGUF carries the same one; the tokenizer's scalars must be the main GGUF's too
+void dspark_keys(const Layout& D, const Layout& M, Errs& e, Plan& p) {
     const char* who = "DSpark: ";
     unknown_keys(D, Q, KNOWN_DS_KEYS, sizeof KNOWN_DS_KEYS / sizeof *KNOWN_DS_KEYS, who, e);
     arch_is(D, "dflash", who, e);
     Errs d;
+    {   // ds41 WP11: the pinned values
+        const int ratios[DS_BLOCKS] = {0, 0, 0};
+        key_is(D, Q + "context_length", 1 << 20, "the trained context, the trunk's", d);
+        f32_is(D, Q + "rope.freq_base", 10000, "its blocks' theta: window only, plain (no YaRN)", d);
+        f32_is(D, Q + "attention.layer_norm_rms_epsilon", 1e-20, "every RMS norm's, the trunk's", d);
+        key_is(D, Q + "expert_count", DS_NEXP, "DSpark's routed experts: its router is compiled for 128", d);
+        key_is(D, Q + "expert_used_count", DS_TOPK, "DSpark's experts a token: its router picks 3", d);
+        f32_is(D, Q + "expert_weights_scale", 1.5, "the chosen experts' weights after normalizing", d);
+        array_is(D, Q + "attention.compress_ratios", ratios, "DSpark's blocks attend to the window alone", d);
+        f32_is(D, Q + "hyper_connection.epsilon", 1e-6, "the Sinkhorn rounds' eps", d);
+        key_is(D, Q + "block_size", DS_BLOCK, "drafts a block: the anchor and 4 noise tokens", d);
+        array_is(D, Q + "target_layers", DS_TARGETS, "the trunk blocks whose input streams feed fc", d);
+        key_is(D, "tokenizer.ggml.mask_token_id", DS_NOISE, "the block's noise token, <|System|>'s id", d);
+        for (const char* k : {"tokenizer.ggml.bos_token_id", "tokenizer.ggml.eos_token_id", "tokenizer.ggml.padding_token_id",
+                              "tokenizer.ggml.add_bos_token", "tokenizer.ggml.add_eos_token"})
+            same_int(D, k, M, k, "the trunk's tokenizer", d);
+        for (const char* k : {"tokenizer.ggml.model", "tokenizer.ggml.pre"}) {
+            auto ds = D.strs.find(k), ms = M.strs.find(k);
+            if (ms == M.strs.end()) continue;
+            if (ds == D.strs.end())
+                d.add(std::string(k) + ": missing (want the main GGUF's '" + ms->second + "')");
+            else if (ds->second != ms->second)
+                d.add(std::string(k) + " is '" + ds->second + "', the main GGUF's '" + ms->second + "' (the trunk's tokenizer)");
+        }
+        if (auto t = D.sums.find("tokenizer.ggml.tokens"); t != D.sums.end() && t->second.n != VOCAB)
+            d.add("tokenizer.ggml.tokens: " + std::to_string(t->second.n) + " tokens, want the vocabulary's " + std::to_string(VOCAB));
+    }
     key_is(D, Q + "block_count", DS_BLOCKS, "DSpark's blocks: compress_ratios' last 3", d);
     same_int(D, Q + "context_length", M, P + "context_length", "the trained context", d);
     key_is(D, Q + "embedding_length", N, "a residual stream's width", d);
@@ -563,8 +596,8 @@ void dspark_keys(const Layout& D, const Layout& M, Errs& e) {
     same_f32(D, Q + "expert_weights_scale", M, P + "expert_weights_scale", "the chosen experts' weights after normalizing", d);
     key_is(D, Q + "expert_weights_norm", 1, "the chosen experts' weights normalized", d);
     key_is(D, Q + "expert_gating_func", 4, "sqrt(softplus) scores", d);
-    per_block_floats(D, Q + "swiglu_clamp_exp", DS_BLOCKS, "the routed experts' SwiGLU clamp", d);
-    per_block_floats(D, Q + "swiglu_clamp_shexp", DS_BLOCKS, "the shared expert's SwiGLU clamp", d);
+    p.ds_clamp_exp = per_block_floats(D, Q + "swiglu_clamp_exp", DS_BLOCKS, "the routed experts' SwiGLU clamp", d);
+    p.ds_clamp_shexp = per_block_floats(D, Q + "swiglu_clamp_shexp", DS_BLOCKS, "the shared expert's SwiGLU clamp", d);
     key_is(D, Q + "attention.output_group_count", NGRP, "the output LoRA's groups", d);
     key_is(D, Q + "attention.output_lora_rank", OLR, "the output LoRA's rank", d);
     if (auto r = M.arrays.find(P + "attention.compress_ratios"); r != M.arrays.end() && (int) r->second.size() == NRATIO)
@@ -598,8 +631,8 @@ void dspark_contract(Contract& c) {
     c.add("fc.weight", Ty::DENSE, {(int64_t) (sizeof DS_TARGETS / sizeof *DS_TARGETS) * N, N}, Share::COPY, -1);
     c.add("enc.output_norm.weight", Ty::F32, {N}, Share::COPY, -1);
     c.add("output_norm.weight", Ty::F32, {N}, Share::COPY, -1);
-    c.add("markov_w1.weight", Ty::DENSE, {DS_MARKOV, VOCAB}, Share::COPY, -1);
-    c.add("markov_w2.weight", Ty::DENSE, {DS_MARKOV, VOCAB}, Share::COPY, -1);
+    c.add("markov_w1.weight", Ty::BF16, {DS_MARKOV, VOCAB}, Share::COPY, -1);   // ds41 WP11: rows of 256 a token (the rank)
+    c.add("markov_w2.weight", Ty::BF16, {DS_MARKOV, VOCAB}, Share::COPY, -1);
     c.add("conf_proj.weight", Ty::F32, {N + DS_MARKOV, 1}, Share::COPY, -1);
 }
 
@@ -797,7 +830,7 @@ Plan plan(const Layout& main, const Layout* engram, const Layout* dspark, const 
     }
 
     if (dspark) {
-        dspark_keys(*dspark, main, e);
+        dspark_keys(*dspark, main, e, p);
         RoleInfo di = files_of(*dspark, Role::DSPARK, "DSpark", e);
         if (di.missing != 0 || !di.absent.empty()) e.add("DSpark: shard " + shard_list(di.absent, dspark->files.empty() ? 0 : dspark->files[0].count) + " absent");
         Contract dc;

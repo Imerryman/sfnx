@@ -200,6 +200,80 @@ int main() {
                "DSpark: no tensor conf_proj.weight");
         broken("a DSpark of another architecture", [](Layout&, Layout&, Layout& d) { d.strs["general.architecture"] = "deepseek41"; },
                "DSpark: general.architecture is 'deepseek41', want 'dflash'");
+        // ds41 WP11: every dflash.* key pinned to the draft forward's value (even where the main GGUF says the same), its
+        // tensors' types and shapes, the trunk's tokenizer
+        {
+            using LF = std::function<void(Layout&, Layout&, Layout&)>;
+            auto dk = [](const char* k, int64_t v) -> LF { return [k, v](Layout&, Layout&, Layout& d) { d.ints[std::string("dflash.") + k] = v; }; };
+            auto dkm = [](const char* k, int64_t v) -> LF {   // the main GGUF's dspark.* constant changed alike: only the pin names it
+                return [k, v](Layout& m, Layout&, Layout& d) {
+                    d.ints[std::string("dflash.") + k] = v;
+                    m.ints[std::string("deepseek41.dspark.") + k] = v;
+                };
+            };
+            broken("a DSpark key the engine does not read", [](Layout&, Layout&, Layout& d) {
+                       d.keys.insert("dflash.attention.logit_softcapping");
+                       d.floats["dflash.attention.logit_softcapping"] = 30;
+                   }, "DSpark: dflash.attention.logit_softcapping: a key the engine does not read");
+            broken("a DSpark of four blocks", dk("block_count", 4), "DSpark: dflash.block_count = 4, want 3");
+            broken("a DSpark of 64 experts", dk("expert_count", 64), "DSpark: dflash.expert_count = 64, want 128");
+            broken("a DSpark of top-4 experts", dk("expert_used_count", 4), "DSpark: dflash.expert_used_count = 4, want 3");
+            broken("a DSpark of 64 experts, the main GGUF's too", dkm("expert_count", 64), "DSpark: dflash.expert_count = 64, want 128");
+            broken("a DSpark of blocks of 6, the main GGUF's too", dkm("block_size", 6), "DSpark: dflash.block_size = 6, want 5");
+            broken("a DSpark of two shared experts", dk("expert_shared_count", 2), "DSpark: dflash.expert_shared_count = 2, want 1");
+            broken("a DSpark of another window", dk("attention.sliding_window", 256), "DSpark: dflash.attention.sliding_window = 256, want 128");
+            broken("a DSpark of another q LoRA", dk("attention.q_lora_rank", 1024), "DSpark: dflash.attention.q_lora_rank = 1024, want 1280");
+            broken("a DSpark of two streams", dk("hyper_connection.count", 2), "DSpark: dflash.hyper_connection.count = 2, want 4");
+            broken("a DSpark of two passes", dk("hyper_connection.single_pass", 0), "DSpark: dflash.hyper_connection.single_pass = 0, want 1");
+            broken("a DSpark not sampled from its anchor", dk("sample_from_anchor", 0), "DSpark: dflash.sample_from_anchor = 0, want 1");
+            broken("a DSpark without its confidence key", dk("has_confidence_head", 0), "DSpark: dflash.has_confidence_head = 0, want 1");
+            broken("a DSpark of sigmoid scores", dk("expert_gating_func", 2), "DSpark: dflash.expert_gating_func = 2, want 4");
+            broken("a DSpark of compressed blocks", [](Layout&, Layout&, Layout& d) { d.arrays["dflash.attention.compress_ratios"] = {0, 0, 2}; },
+                   "DSpark: dflash.attention.compress_ratios = [0, 0, 2], want [0, 0, 0]");
+            broken("a DSpark of YaRN's theta", [](Layout&, Layout&, Layout& d) { d.floats["dflash.rope.freq_base"] = 160000; },
+                   "DSpark: dflash.rope.freq_base = 160000, want 10000");
+            broken("a DSpark of another expert scale", [](Layout&, Layout&, Layout& d) { d.floats["dflash.expert_weights_scale"] = 2.5; },
+                   "DSpark: dflash.expert_weights_scale = 2.5, want 1.5");
+            broken("a DSpark of other target layers, the main GGUF's too", [](Layout& m, Layout&, Layout& d) {
+                       d.arrays["dflash.target_layers"] = {36, 37, 38};
+                       m.arrays["deepseek41.dspark.target_layers"] = {36, 37, 38};
+                   }, "DSpark: dflash.target_layers = [36, 37, 38], want [37, 38, 39]");
+            broken("a DSpark without its noise token", [](Layout&, Layout&, Layout& d) { d.ints.erase("tokenizer.ggml.mask_token_id"); },
+                   "DSpark: tokenizer.ggml.mask_token_id: missing (want the integer 128799");
+            broken("a DSpark clamp short", [](Layout&, Layout&, Layout& d) { d.float_arrays["dflash.swiglu_clamp_exp"].pop_back(); },
+                   "DSpark: dflash.swiglu_clamp_exp: 2 values, want one a block (3");
+            broken("a DSpark of another end token", [](Layout&, Layout&, Layout& d) { d.ints["tokenizer.ggml.eos_token_id"] = 2; },
+                   "DSpark: tokenizer.ggml.eos_token_id = 2, the main GGUF's tokenizer.ggml.eos_token_id 1");
+            broken("a DSpark of another pre-tokenizer", [](Layout&, Layout&, Layout& d) { d.strs["tokenizer.ggml.pre"] = "deepseek-v3"; },
+                   "DSpark: tokenizer.ggml.pre is 'deepseek-v3', the main GGUF's 'joyai-llm'");
+            broken("a DSpark of a shorter vocabulary", [](Layout&, Layout&, Layout& d) { d.sums["tokenizer.ggml.tokens"].n = 129024; },
+                   "DSpark: tokenizer.ggml.tokens: 129024 tokens, want the vocabulary's 129280");
+            broken("a DSpark Markov head of rank 128", [](Layout&, Layout&, Layout& d) { d.tensors["markov_w1.weight"].ne[0] = 128; },
+                   "DSpark: markov_w1.weight is [128, 129280], want [256, 129280]");
+            broken("a DSpark Markov head in Q8_0", [](Layout&, Layout&, Layout& d) { d.tensors["markov_w2.weight"].type = T_Q8_0; },
+                   "DSpark: markov_w2.weight is Q8_0, want BF16");
+            broken("a DSpark of Q8_0 experts", [](Layout&, Layout&, Layout& d) { d.tensors["blk.1.ffn_gate_exps.weight"].type = T_Q8_0; },
+                   "DSpark: blk.1.ffn_gate_exps.weight is Q8_0, want MXFP4");
+            broken("a DSpark router of 64 experts", [](Layout&, Layout&, Layout& d) { d.tensors["blk.2.ffn_gate_inp.weight"].ne[1] = 64; },
+                   "DSpark: blk.2.ffn_gate_inp.weight is [5120, 64], want [5120, 128]");
+            broken("a DSpark of 384 experts' tensors", [](Layout&, Layout&, Layout& d) { d.tensors["blk.0.ffn_down_exps.weight"].ne[2] = 384; },
+                   "DSpark: blk.0.ffn_down_exps.weight is [2304, 5120, 384], want [2304, 5120, 128]");
+            broken("a DSpark fed four layers", [](Layout&, Layout&, Layout& d) { d.tensors["fc.weight"].ne[0] = 20480; },
+                   "DSpark: fc.weight is [20480, 5120], want [15360, 5120]");
+            broken("a DSpark confidence head without the Markov part", [](Layout&, Layout&, Layout& d) { d.tensors["conf_proj.weight"].ne[0] = 5120; },
+                   "DSpark: conf_proj.weight is [5120], want [5376]");
+            broken("a DSpark confidence head in BF16", [](Layout&, Layout&, Layout& d) { d.tensors["conf_proj.weight"].type = fnx::T_BF16; },
+                   "DSpark: conf_proj.weight is BF16, want F32");
+            broken("a DSpark block with a compressor", [](Layout&, Layout&, Layout& d) { d.tensors["blk.0.attn_compressor_kv.weight"] = {fnx::T_BF16, {5120, 512, 1, 1}}; },
+                   "DSpark: tensor blk.0.attn_compressor_kv.weight (BF16 [5120, 512]) is not one the engine knows");
+            broken("a DSpark of a fourth block's tensor", [](Layout&, Layout&, Layout& d) { d.tensors["blk.3.attn_norm.weight"] = {fnx::T_F32, {5120, 1, 1, 1}}; },
+                   "DSpark: tensor blk.3.attn_norm.weight (F32 [5120]) is not one the engine knows");
+            broken("a DSpark without fc", [](Layout&, Layout&, Layout& d) { d.tensors.erase("fc.weight"); }, "DSpark: no tensor fc.weight");
+            broken("a DSpark without its draft norm", [](Layout&, Layout&, Layout& d) { d.tensors.erase("output_norm.weight"); },
+                   "DSpark: no tensor output_norm.weight");
+        }
+        if (p6.ds_clamp_exp != std::vector<float>{10, 10, 10} || p6.ds_clamp_shexp != std::vector<float>{10, 10, 10})
+            failed("DSpark's SwiGLU clamps in the plan");
         broken("shard 8 and the Engram file both", [](Layout& m, Layout&, Layout&) { add_shard8(m); },
                "the Engram table comes from both the main set (per_layer_token_embd.weight) and the Engram file");
         broken("5 cards", [](Layout&, Layout&, Layout&) {}, "FNX_NCARD=5", {{5, 0}});
