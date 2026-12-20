@@ -71,8 +71,8 @@ the same front hooks. Without `stage`, the engine command and environment follow
 Staged K/V pages contain only local attention layers (and the last process's draft layer). Both fixed pools use
 the position count allowed by the larger stage layout. Auto FF placement reserves the complete expanded pool
 and local lane blocks before placing experts; `FNX_KV_MIN_POSITIONS` cannot lower that fixed allocation's reserve.
-At split 34, context 262144 and six lanes, the page budget is about 781K positions shared across the lanes
-(about 130K each at equal lengths), subject to model load/fit validation. Six simultaneous 262K contexts still
+At split 34, context 262144 and six lanes, the int8 page budget is about 781K positions shared across the lanes
+(about 130K each at equal lengths; f16 about 425K aggregate), subject to model load/fit validation. Six simultaneous 262K contexts still
 require two-process arena lending, which is disabled. The host conversation cache does not increase live GPU room.
 
 The front end's own environment (names kept from Strata): `STRATA_API_KEY` and `STRATA_ALLOWED_HOSTS` (as the config's

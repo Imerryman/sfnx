@@ -300,3 +300,76 @@ def test_stage_uses_common_library_dirs_with_its_own_env(setup):
             assert env['LD_LIBRARY_PATH'].split(os.pathsep)[0] == str(lib)
     finally:
         engine.close()
+
+
+@pytest.mark.parametrize('side', ['engine', 'stage'])
+def test_death_before_watcher_tick_is_fatal_to_restart(setup, side):
+    import threading
+    root, port, cfg = setup
+    release = threading.Event()
+    with patch.object(S.StagedEngine, '_watch_pair', lambda self: release.wait(5)):
+        engine = launch(cfg, port)
+    try:
+        victim = engine.proc if side == 'engine' else engine.stage_proc
+        victim.kill()
+        victim.wait(timeout=2)
+        assert engine.pair_failed is None  # prove the watcher has not reported the death
+        assert not engine.alive()
+        with pytest.raises(S.EngineDied, match='stopping the staged pair'):
+            engine.restart()
+    finally:
+        release.set()
+        engine.close()
+
+
+def test_deliberate_reload_preserves_waiters_synchronization(setup):
+    import threading
+    root, port, cfg = setup
+    engine = launch(cfg, port)
+    cv, ctl, lengths = engine.slot_cv, engine.ctl, engine.wait_lens
+    old_gen = engine.gen
+    ready, woke = threading.Event(), threading.Event()
+    engine.waiting = 1
+    lengths.append([42])
+    def waiter():
+        with cv:
+            ready.set()
+            if cv.wait_for(lambda: engine.gen > old_gen, timeout=5):
+                woke.set()
+    thread = threading.Thread(target=waiter)
+    thread.start()
+    assert ready.wait(2)
+    try:
+        engine.close()
+        engine.restart()
+        assert engine.slot_cv is cv and engine.ctl is ctl and engine.wait_lens is lengths
+        assert engine.waiting == 1 and lengths == [[42]]
+        assert woke.wait(2)
+    finally:
+        thread.join(timeout=6)
+        engine.close()
+
+
+@pytest.mark.parametrize('key,first,last', [('FNX_PF_ROWS', '4096', '2048'), ('FNX_KV8', '1', '0')])
+def test_stage_page_layout_settings_must_match(setup, key, first, last):
+    root, port, cfg = setup
+    cfg['env'][key] = first
+    cfg['stage']['env'][key] = last
+    with pytest.raises(SystemExit, match=key):
+        S.check_stage(cfg)
+    with patch.object(S, 'popen') as spawn:
+        with pytest.raises(ValueError, match=key):
+            launch(cfg, port)
+        spawn.assert_not_called()
+
+
+def test_stage_missing_draft_flags_uses_first_process_files(setup):
+    root, port, cfg = setup
+    cfg['args'] += ['--mtp', 'custom-draft', '--draft-vocab', 'custom-vocab']
+    cfg['stage']['args'] = ['--native', 'model.gguf']
+    engine = launch(cfg, port)
+    try:
+        last = json.loads((root / 'stage.json').read_text())
+        assert last['argv'] == ['model.gguf', 'custom-draft', 'custom-vocab']
+    finally:
+        engine.close()
