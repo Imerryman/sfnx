@@ -83,12 +83,21 @@ __device__ unsigned code(float x, bool fp4) {
 __device__ float decode(unsigned c, bool fp4) {
     return fp4 ? e2(c) : ((c & 128) ? -e4(c & 127) : e4(c));
 }
+// ceil(log2 p), exact. log2f is specified to ~1 ulp rather than exact, and int() and
+// ceilf() then fall on the wrong side of an exact power of two -- which is where the
+// grids' amax lands (amax/448 or amax/6 at 2^k). One bit-exact ilogbf settles it:
+// floor(log2 p) is the answer only when p is that power of two.
+__device__ int log2_ceil(float p) {
+    int e = ilogbf(p); // INT_MAX for inf and INT_MIN for 0/NaN: ldexpf(1,e) reproduces p
+    return p == ldexpf(1.f, e) ? e : e + 1;
+}
 __device__ float scale(const float* x, int n, Grid g) {
     bool fp4 = g != Grid::WindowFP8, es = g == Grid::CompressedFP4;
     float a = es ? 6 * ldexpf(1.f, -9) : (fp4 ? 6 * ldexpf(1.f, -126) : 1e-4f);
     for (int i = 0; i < n; ++i)
         a = fmaxf(a, fabsf(x[i]));
-    return es ? decode(code(a / 6, false), false) : exp2f(ceilf(log2f(a / (fp4 ? 6 : 448))));
+    // A too-high scale halves the whole block against the value written back to x.
+    return es ? decode(code(a / 6, false), false) : ldexpf(1.f, log2_ceil(a / (fp4 ? 6 : 448)));
 }
 __device__ void rotate(float* x, int width, int pos, bool yarn, bool inv) {
     for (int i = threadIdx.x; i < 32; i += blockDim.x) {
@@ -110,7 +119,7 @@ __device__ void pack_c(const float* x, Compressed* y) {
 __device__ void pack_k(const float* x, IndexKey* y) {
     for (int b = threadIdx.x; b < 4; b += blockDim.x) {
         float s = scale(x + 32 * b, 32, Grid::IndexFP4);
-        y->scale[b] = int(log2f(s)) + 127;
+        y->scale[b] = log2_ceil(s) + 127; // s is exactly a power of two
         for (int i = 0; i < 32; i += 2)
             y->code[16 * b + i / 2] = code(x[32 * b + i] / s, true) | (code(x[32 * b + i + 1] / s, true) << 4);
     }
@@ -166,7 +175,7 @@ __global__ void k_window(float* x, const Row* rows, int slots, bool yarn) {
     Window* dst = rows[t].ring + rows[t].pos % slots;
     for (int b = threadIdx.x; b < 16; b += blockDim.x) {
         float s = scale(v + b * 32, 32, Grid::WindowFP8);
-        dst->scale[b] = int(log2f(s));
+        dst->scale[b] = log2_ceil(s); // s is exactly a power of two
         for (int i = 0; i < 32; ++i) {
             unsigned c = code(v[b * 32 + i] / s, false);
             dst->code[b * 32 + i] = c;
