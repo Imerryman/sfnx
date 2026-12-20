@@ -36,19 +36,18 @@ class EngineLimits(unittest.TestCase):
         self.check("PARALLEL_MAX", "tools/sfnx_input.hpp", r"constexpr int MAX_SLOTS = (\d+);")
 
     def test_engine_ids(self):
-        # sfnx.cpp's #if FNX_NANO block: Mistral's EOS and turn token, then (#else) Qwen's
-        found = re.findall(r"#if FNX_NANO\nconst std::vector<int> EOS\{([\d, ]+)\};[^\n]*\nconstexpr int TURN = (\d+);[^\n]*\n"
+        # sfnx.cpp mirrors all three tokenizer families.
+        found = re.findall(r"#if FNX_DS41\nconst std::vector<int> EOS\{([\d, ]+)\};[^\n]*\nconstexpr int TURN = (\d+);[^\n]*\n"
+                           r"#elif FNX_NANO\nconst std::vector<int> EOS\{([\d, ]+)\};[^\n]*\nconstexpr int TURN = (\d+);[^\n]*\n"
                            r"#else\nconst std::vector<int> EOS\{([\d, ]+)\};\nconstexpr int TURN = (\d+);\n#endif",
                            (FNX / "tools/sfnx.cpp").read_text(encoding="utf-8"))
         self.assertEqual(len(found), 1, "tools/sfnx.cpp: its EOS and TURN block changed: update test_engine_limits.py "
                                         "and front/engine_limits.py ENGINE_IDS together")
-        m_eos, m_turn, q_eos, q_turn = found[0]
+        d_eos, d_turn, m_eos, m_turn, q_eos, q_turn = found[0]
         ids = lambda s: {int(x) for x in s.split(",")}
-        # "deepseek" (DeepSeek-V4.1) is left out: the engine built for it (FNX_MODEL=ds41) does not exist yet, so there
-        # is no EOS/TURN in tools/sfnx.cpp to read it from.  Its ids come from data/tokenizer-ds41 and front/test_ds41_pack.py
-        # checks the pack against them; adding the C++ side means adding an entry here beside it.
-        self.assertEqual({k: v for k, v in engine_limits.ENGINE_IDS.items() if k != "deepseek"},
-                         {"qwen": (ids(q_eos), int(q_turn)), "mistral": (ids(m_eos), int(m_turn))})
+        self.assertEqual(engine_limits.ENGINE_IDS,
+                         {"qwen": (ids(q_eos), int(q_turn)), "mistral": (ids(m_eos), int(m_turn)),
+                          "deepseek": (ids(d_eos), int(d_turn))})
         self.assertEqual(engine_limits.EOS_IDS, ids(q_eos))
 
     def test_penalty_window_cap(self):

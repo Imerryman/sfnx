@@ -1050,11 +1050,15 @@ static bool args_ok(int argc, char** argv) {
 // (default 2 with stages and two lanes or more, else 1; the run's lanes dealt in order), each group's windows launched and settled apart
 // (BatchDecoder::launch / settle) in turn, so one group's window runs on a later stage while the next group's runs on the
 // stage before
-static int lanes_decode(fnx::Model& m, const fnx::Mtp& mtp, int n, const std::vector<std::string>& runs) {
+static int lanes_decode(fnx::Model& m, const fnx::Mtp* mtp, int n, const std::vector<std::string>& runs) {
     const int K = (int) fnx::env_int("FNX_BDECODE_K", 3);
+    const int LK = (int) fnx::env_int("FNX_BDECODE_LK", 15);
     if (n < 1 || K < 1 || K + 1 > fnx::MAXT) { std::fprintf(stderr, "lanes_decode: N >= 1, FNX_BDECODE_K 1..%d\n", fnx::MAXT - 1); return 2; }
     if (fnx::batch_drafts() == fnx::BatchDrafts::off) { std::fprintf(stderr, "lanes_decode: FNX_BATCH_DRAFTS is 0\n"); return 2; }
-#if FNX_NANO
+#if FNX_DS41
+    const int turn=128803;
+    std::vector<int> eos{1};
+#elif FNX_NANO
     const int turn = 3;                   // [INST]
     std::vector<int> eos{2};              // </s>
 #else
@@ -1076,19 +1080,19 @@ static int lanes_decode(fnx::Model& m, const fnx::Mtp& mtp, int n, const std::ve
         const int nl = (int) prompts.size();
         if (nl < 1 || nl > fnx::MAXT) { std::fprintf(stderr, "lanes_decode: a run of 1..%d prompts, not '%s'\n", fnx::MAXT, run.c_str()); return 2; }
         fnx::Engine e(m, env_ctx((int) longest + n + 256), nl);
-        e.mtp_attach(mtp);
+        if(mtp)e.mtp_attach(*mtp);
         std::vector<int> lanes{0};
         while ((int) lanes.size() < nl) lanes.push_back(e.add_lane());
         fnx::Sampling s;
-        s.temperature = 0.6f, s.top_p = 0.95f, s.pen_present = 1.0f;
-        fnx::BatchDecoder dec(e, K, 15, eos, fnx::batch_drafts());
+        s.temperature = float(fnx::env_num("FNX_BDECODE_TEMP",0.6)), s.top_p = 0.95f, s.pen_present = 1.0f;
+        fnx::BatchDecoder dec(e, K, LK, eos, fnx::batch_drafts());
         const int seed0 = (int) fnx::env_int("FNX_BDECODE_SEED", 1000);   // lane r's sampling seed: seed0 + r
         std::vector<fnx::BatchLane> bl((size_t) nl);
         const auto tr = std::chrono::steady_clock::now();
         for (int r = 0; r < nl; ++r) {
             e.use_lane(lanes[(size_t) r]);
             e.reset();
-            fnx::Session sess(e, K, 15, eos, turn, 0, lanes[(size_t) r]);
+            fnx::Session sess(e, K, LK, eos, turn, 0, lanes[(size_t) r]);
             fnx::GenStats st;
             sess.read(prompts[(size_t) r], st);
             bl[(size_t) r].start(lanes[(size_t) r], s, std::mt19937_64(seed0 + r), prompts[(size_t) r]);
@@ -1226,8 +1230,12 @@ extern "C" int fnx_run_cmd(fnx::Model* model, int argc, char** argv) {
     if (mode == "lanes_decode") {
         if (argc < 6) { std::fprintf(stderr, "lanes_decode needs DRAFT N RUN [RUN...]\n"); return 2; }
         const char* dv = std::getenv("FNX_DRAFT_VOCAB");
+#if !FNX_DS41
         mtp_mode.emplace(m, argv[3], dv ? dv : (FNX_NANO ? "" : FNX_DIR "/data/draft_vocab_en.bin"));
-        return lanes_decode(m, *mtp_mode, std::atoi(argv[4]), std::vector<std::string>(argv + 5, argv + argc));
+#else
+        (void)dv;
+#endif
+        return lanes_decode(m, mtp_mode ? &*mtp_mode : nullptr, std::atoi(argv[4]), std::vector<std::string>(argv + 5, argv + argc));
     }
     fnx::Engine e(m, (int) fnx::env_int("FNX_MAX_CTX", 4096),
                   (int) fnx::env_int("FNX_LANES", 1));

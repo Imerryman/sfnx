@@ -1,5 +1,6 @@
 // fnx engine: runs windows of up to MAXT token rows through the model on all the cards (NCARD) at once.
 #pragma once
+#include "block_source.hpp"
 
 #include <chrono>
 #include <cstdint>
@@ -30,7 +31,7 @@ struct CardPool;
 // FNX_BATCH_DRAFTS: what a batched window carries besides each lane's next token: nothing (0: one row a lane,
 // Engine::step), the lanes' n-gram lookup drafts (lookup), or those and the draft layer's chain, the draft layer then
 // reading every batched row (1 or unset). Read once; a value it does not know throws
-enum class BatchDrafts { off, lookup, mtp };
+enum class BatchDrafts { off, lookup, mtp, block };
 BatchDrafts batch_drafts();
 #if FNX_NANO
 void nano_stage_report();   // FNX_NANO_STAGES=1: the last window's time by stage (nano_engine.cu)
@@ -101,6 +102,8 @@ public:
     // the draft head's TOPK_N highest (penalized) logits for that token into last_draft_cands as top_tokens() gives them
     int draft(int T, bool from_main, int src_row, const std::vector<int>& tokens, int pos0, const Penalties::Row* pen = nullptr,
               bool cands = false);
+    // ds41 WP11b: one block pass for several conversations; deterministic proposals.
+    std::vector<BlockDraft> draft_block(const std::vector<int>& lanes, const std::vector<int>& anchors);
     std::vector<std::pair<float, int>> last_draft_cands;
     double last_draft_ms = 0.0;       // wall time of the last draft()
     double last_draft_gpu_ms = 0.0;   // its graph's GPU time (the slowest card)
@@ -218,6 +221,7 @@ public:
     double captures_ms = 0.0;
 
 private:
+    std::shared_ptr<BlockSource> block_source_; // ds41 WP11b; another family may attach its block source
     Model& m_;
     int max_ctx_, pos_ = 0;
     // the rotary's constants, YaRN's included when scaled, set at construction (before any graph capture: they ride

@@ -44,8 +44,8 @@
 
 namespace fnx::cpu {
 
-constexpr int MB_ROWS = 16;       // window rows a request carries at most (model.hpp's MAXT)
-constexpr int MB_ENT_ROWS = 16;   // window rows an entry has at most: one expert's rows in a window
+constexpr int MB_ROWS = 32;       // ds41 WP11b: six block lanes carry 30 rows
+constexpr int MB_ENT_ROWS = 32;   // window rows an entry has at most: one expert's rows in a window
 constexpr int MB_MAX_PARTS = 4;   // partial outputs a row (the pool's NUMA parts)
 // resp.seq = seq ^ MB_ABORT: the host refused or could not compute the request. Requests number 1 .. MB_SEQ_END - 1
 // (tags stay below 2^24, so tag x 64 + call stays below 2^30): seq ^ MB_ABORT is never a request's seq, and 0 is
@@ -77,7 +77,7 @@ struct MbEnt {
     uint8_t row[MB_ENT_ROWS];    // window rows (indexes into the request's q8_1 rows), distinct
     float w[MB_ENT_ROWS];        // their routing weights (applied after the expert's down, as the VRAM experts' are)
 };
-static_assert(sizeof(MbEnt) == 88, "MbEnt: the device writes it field by field at these offsets");
+static_assert(sizeof(MbEnt) == 168, "MbEnt: the device writes it field by field at these offsets");
 
 struct MbReqHead {   // a request's first 64 bytes
     uint32_t seq;      // written last by the device

@@ -22,6 +22,16 @@ Engine::Engine(Model& m,int max_ctx,int lanes):m_(m),max_ctx_(max_ctx){
     if(staged())throw std::runtime_error("ds41: FNX_STAGES needs ds41's stage adapter (FNX_MODEL_STAGES), not in this build");
     for(int c=0;c<NCARD;++c){auto* b=new CardBuf;cb_.push_back(b);ds41_buffers(*b,*m.ds41_rt,m.g,c);m.cards[c].ec=b->ec;}
     ds41_connect(cb_);lanes_.emplace_back();
+    // ---- ds41 WP11b: opt-in, on the head stage's first card.
+    if(const char* path=std::getenv("FNX_DSPARK")){
+        Gguf ds(path);
+        auto& b=*cb_.at(stage(stages().draft).c0);
+        ck(cudaSetDevice(b.dev),"DSpark head device");
+        auto source=std::make_shared<ds41::DsBlockSource>(ds,m.g,b.dev,rt.plan.lanes,b.st);
+        b.block=source.get();block_source_=std::move(source);
+    }
+    if(batch_drafts()==BatchDrafts::block&&!block_source_)throw std::runtime_error("FNX_BATCH_DRAFTS=block needs FNX_DSPARK=GGUF");
+    // ---- end ds41 WP11b
     for(int i=cb_[0]->n_pages;i-->0;)free_pages_.push_back(i);
     for(auto* b:cb_){ck(cudaSetDevice(b->dev),"ds41 device");ck(cudaDeviceSynchronize(),"ds41 init sync");}
 }
@@ -102,6 +112,8 @@ std::vector<std::pair<char*,size_t>> state_pieces(CardBuf& b,const CardW&,bool m
             }
         }
     }
+    // ds41 WP11b: rings are lane state, including checkpoints and parked states.
+    if(b.block)out.emplace_back((char*)(b.block->rings+b.active.index*ds41::DS_BLOCKS*ds41::DS_RING),ds41::DS_BLOCKS*ds41::DS_RING*sizeof(ds41_attn::Window));
     return out;
 }
 }

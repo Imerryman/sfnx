@@ -53,7 +53,11 @@ using sfnx::Input;
 using sfnx::MAX_SLOTS;
 using sfnx::Running;
 // the reply's end and the token that opens each message (the turn checkpoints): front/engine_limits.py ENGINE_IDS
-#if FNX_NANO
+// ---- ds41 WP11b: block/lookup drafts have no MTP attachment.
+#if FNX_DS41
+const std::vector<int> EOS{1};
+constexpr int TURN = 128803;
+#elif FNX_NANO
 const std::vector<int> EOS{2};   // </s>
 constexpr int TURN = 3;          // [INST]
 #else
@@ -105,7 +109,11 @@ Args parse_args(int argc, char** argv) {
         else throw std::runtime_error("unknown argument " + k);
     }
     if (!serve) throw std::runtime_error("sfnx runs as --serve");
+#if FNX_DS41
+    if(a.gguf.empty())throw std::runtime_error("--native is required");
+#else
     if (a.gguf.empty() || a.mtp_dir.empty()) throw std::runtime_error("--native and --mtp are required");
+#endif
     if (a.batch < 1 || a.batch > MAX_SLOTS) throw std::runtime_error("--batch must be 1.." + std::to_string(MAX_SLOTS));
     fnx::rope_scale();   // a bad scale stops here, not after the minute of loading (the context's limit needs the model)
     return a;
@@ -1102,9 +1110,11 @@ int main(int argc, char** argv) {
     try {
         fnx::set_split_context(a.max_ctx, a.batch, true);   // what the auto FF split budgets for (FNX_FF_BLOCKS=auto)
         m.emplace(a.gguf.c_str());
+#if !FNX_DS41
         mtp.emplace(*m, a.mtp_dir, a.draft_vocab);
+#endif
         e.emplace(*m, a.max_ctx, a.batch);
-        e->mtp_attach(*mtp);
+        if(mtp)e->mtp_attach(*mtp);
     } catch (const std::exception& ex) {
         fail(ex);
     }

@@ -46,6 +46,7 @@ void BatchLane::start(int lane_, const Sampling& s_, const std::mt19937_64& rng_
     drafts.clear();
     qs.clear();
     chain = false;
+    block = false;
     chains = 0;
     shadow = -1;
     shadow_q = Dist{};
@@ -255,7 +256,7 @@ std::vector<BatchDecoder::Emitted> BatchDecoder::settle_rows(const Pending& pw, 
                 break;
             }
         }
-        if (!L.drafts.empty()) {   // draft position j was reached if every draft before it stood
+        if (!L.block && !L.drafts.empty()) {   // draft position j was reached if every draft before it stood
             std::vector<double>& tr = L.chain ? L.tried : L.lk_tried;
             std::vector<double>& sd = L.chain ? L.stood : L.lk_stood;
             const int acc = a - 1;
@@ -276,6 +277,8 @@ std::vector<BatchDecoder::Emitted> BatchDecoder::settle_rows(const Pending& pw, 
         }
         keep[(size_t) i] = used;
         out[(size_t) i].n = used;
+        // ds41 WP11b: acceptance per round for the code-prompt window.
+        if(trace_)std::fprintf(stderr,"batch acceptance: lane %d source %s offered %zu accepted %d tokens %d\n",L.lane,L.block?"block":L.chain?"chain":"lookup",L.drafts.size(),used-1,used);
         L.offered += (long) L.drafts.size();
         L.accepted += used - 1;
         got[(size_t) i].assign(oi.begin(), oi.begin() + used);
@@ -302,6 +305,17 @@ void BatchDecoder::draft_next(const std::vector<BatchLane*>& lanes, const std::v
                               const std::vector<std::vector<int>>& got) {
     if (going.empty()) return;
     const bool mtp = mode_ == BatchDrafts::mtp;
+    // ---- ds41 WP11b: one pass for all continuing conversations.
+    std::vector<BlockDraft> blocks;
+    std::vector<bool> use_block(going.size(),false);
+    if(mode_==BatchDrafts::block){
+        std::vector<int> ids,anchors;
+        for(int i:going){ids.push_back(lanes[i]->lane);anchors.push_back(lanes[i]->ctx.back());}
+        blocks=e_.draft_block(ids,anchors);++last_calls;
+        if(blocks.size()!=going.size())throw std::runtime_error("block source: missing lane");
+    }
+    const float confidence=float(env_num("FNX_BLOCK_CONF",0.7));
+    // ---- end ds41 WP11b
     std::vector<std::vector<int>> look(going.size());
     std::vector<int> chain_room(going.size());
     std::vector<RowOffer> offers(going.size());
@@ -318,6 +332,15 @@ void BatchDecoder::draft_next(const std::vector<BatchLane*>& lanes, const std::v
                                    std::to_string(e_.lane_pages(L.lane)) + " pages of " + std::to_string(KVP_POS) + " positions");
         chain_room[g] = std::min({K_, page_room, ctx_room});
         RowOffer& of = offers[g];
+        L.block=false;
+        if(!blocks.empty()){
+            auto br=block_reach(blocks[g],confidence,std::min(K_,ctx_room));
+            const int lk=std::min({int(look[g].size()),MAXT-1,ctx_room});
+            auto lr=reach_of(L.lk_tried,L.lk_stood,lk);
+            if(block_expected(br)>block_expected(lr)){
+                use_block[g]=true;of.avail=int(br.size());of.reach=std::move(br);continue;
+            }
+        }
         if (!look[g].empty() || !mtp) {
             of.avail = std::min({(int) look[g].size(), MAXT - 1, ctx_room});
             of.reach = reach_of(L.lk_tried, L.lk_stood, of.avail);
@@ -329,7 +352,7 @@ void BatchDecoder::draft_next(const std::vector<BatchLane*>& lanes, const std::v
         }
     }
     const int ng = (int) going.size();
-    const double base = cost_.round_ms + cost_.rows_ms(ng) + (mtp ? cost_.call_ms * ng : 0.0);
+    const double base = cost_.round_ms + cost_.rows_ms(ng) + (mtp ? cost_.call_ms * ng : blocks.empty() ? 0.0 : e_.last_draft_ms);
     std::vector<int> plan;
     if (fixed_ >= 0) {
         for (const RowOffer& of : offers) plan.push_back(std::min(fixed_, of.avail));
@@ -370,6 +393,11 @@ void BatchDecoder::draft_next(const std::vector<BatchLane*>& lanes, const std::v
         const int i = going[g];
         BatchLane& L = *lanes[(size_t) i];
         const int used = (int) got[(size_t) i].size(), d = plan[g];
+        if(use_block[g]){
+            L.block=true;L.drafts.clear();
+            for(int j=0;j<d;++j)L.drafts.push_back(blocks[g][j].token);
+            L.qs.assign(size_t(d),Dist{});continue;
+        }
         if (!mtp) {
             L.drafts.assign(look[g].begin(), look[g].begin() + d);
             L.qs.assign((size_t) d, Dist{});

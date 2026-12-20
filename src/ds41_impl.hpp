@@ -6,11 +6,13 @@
 #include "ds41_attn.hpp"
 #include "ds41_ring.cuh"
 #include "owned.hpp"
+#include "ds41_block.hpp"
 #include <cuda_fp16.h>
 #include <vector>
 #include <map>
 namespace fnx {
 struct DsLane {
+    int index=0;
     ds41_attn::Window* window[NL] = {};
     float *raw_a[NL] = {}, *raw_g[NL] = {};
     ds41_attn::Compressed** pages[NL] = {};
@@ -22,6 +24,8 @@ struct LaneDev {
     DsLane meta; DsLane* gpu=nullptr;
 };
 struct CardBuf {
+    // ds41 WP11b: head card only; Engine owns the lifetime.
+    ds41::DsBlockSource* block=nullptr;
     int dev=0,n_pages=0;
     cudaStream_t st=nullptr,st2=nullptr;
     cudaEvent_t ev0=nullptr,ev1=nullptr,fork=nullptr,join=nullptr,commit_ev=nullptr,rows_commit_ev=nullptr;

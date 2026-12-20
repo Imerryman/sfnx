@@ -164,7 +164,7 @@ bin/ds41_kern_test: build/tool_ds41_kern_test.o build/ds41_kernels.o build/ds41_
 # ds41 WP9: shared dense projections and sampler, independent of the model load.
 DS41_GOALS += bin/ds41_dense_test bin/ds41_ring_test bin/topk_test
 DS41_GOALS += bin/ds41_ref bin/ds41_ref_test bin/cpu_pool_test bin/cpu_pool_bench
-DS41_GOALS += bin/fnx_run bin/sfnx
+DS41_GOALS += bin/fnx_run bin/sfnx bin/sample_test bin/block_source_test
 $(if $(and $(filter 0,$(FNX_DS41)),$(filter bin/ds41_dense_test bin/ds41_ring_test,$(MAKECMDGOALS))),$(error ds41 engine checks: make FNX_MODEL=ds41))
 bin/ds41_ring_test: build/tool_ds41_ring_test.o build/peer_probe.o
 	@mkdir -p bin
@@ -174,13 +174,13 @@ bin/ds41_ring_test: build/tool_ds41_ring_test.o build/peer_probe.o
 DS41_BIN += bin/ds41_dspark_test
 DS41_GOALS += bin/ds41_dspark_test bin/ds41_ref bin/ds41_ref_test   # the CPU reference is model-free: a ds41 build may make it too
 build/tool_ds41_dspark_test.o: NVFLAGS += -Xcompiler -fopenmp
-bin/ds41_dspark_test: build/tool_ds41_dspark_test.o build/ds41_dspark.o build/ds41_kernels.o build/ds41_attn.o build/gguf.o
+bin/ds41_dspark_test: build/tool_ds41_dspark_test.o build/ds41_dspark.o build/ds41_block.o build/ds41_kernels.o build/ds41_attn.o build/gguf.o $(addprefix build/kernels_p,$(addsuffix .o,0 1 2 3 4 5 6 7 8))
 	@mkdir -p bin
 	$(NVCC) $(NVFLAGS) -Xcompiler -fopenmp -o $@ $^ -lgomp -lpthread
 # ---- ds41 WP11 end
 DS41_GOALS += bin/pipe_sched_test   # ds41 (WP5): the pipeline stages' scheduling, model-free
 # ds41 (WP6): the expert tier's CPU test
-DS41_GOALS += bin/tier_test
+DS41_GOALS += bin/tier_test bin/tier_kern_test
 $(if $(and $(filter 0,$(FNX_DS41)),$(filter $(DS41_BIN),$(MAKECMDGOALS))),$(error $(filter $(DS41_BIN),$(MAKECMDGOALS)): make FNX_MODEL=ds41))
 $(if $(and $(filter 1,$(FNX_DS41)),$(filter-out $(DS41_GOALS) build/%,$(MAKECMDGOALS))),$(error FNX_MODEL=ds41 builds $(DS41_GOALS), not $(filter-out $(DS41_GOALS) build/%,$(MAKECMDGOALS))))
 ifeq ($(FNX_DS41),1)
@@ -305,7 +305,7 @@ bin/ds41_dense_test: build/tool_ds41_dense_test.o $(KERN_OBJ)
 # the 27B's Engine (engine.hpp's interface) is its own: s27_engine.cu and its prompt path, Nano's nano_engine.cu and
 # nano_prefill.cu with its kernels; everything else links shared
 ENG_MODEL := $(if $(filter 1,$(FNX_27B)),s27_,$(if $(filter 1,$(FNX_NANO)),nano_,$(if $(filter 1,$(FNX_DS41)),ds41_,)))
-ENG_EXTRA := $(if $(filter 1,$(FNX_NANO)),build/nano_kernels.o build/nano_model.o,) $(if $(filter 1,$(FNX_DS41)),build/ds41_kernels.o build/ds41_attn.o build/ds41_model_loader.o build/numa_arena.o,)
+ENG_EXTRA := $(if $(filter 1,$(FNX_NANO)),build/nano_kernels.o build/nano_model.o,) $(if $(filter 1,$(FNX_DS41)),build/ds41_kernels.o build/ds41_attn.o build/ds41_dspark.o build/ds41_block.o build/ds41_model_loader.o build/numa_arena.o,)
 # ds41 (WP6): Nano's engine with its CPU expert tier (src/nano_tier.cu; off unless FNX_CPU_POOL=1) and the pool it drives
 ENG_EXTRA += $(if $(filter 1,$(FNX_NANO)),build/nano_tier.o build/cpu_pool.o build/numa_arena.o build/expert_tier.o,)
 ENG_OBJ := build/gguf.o $(if $(filter 1,$(FNX_DS41)),build/ds41_engine_model.o,build/model.o) build/ple_io.o build/store.o $(KERN_OBJ) build/moe_mma.o build/$(ENG_MODEL)engine.o build/engine_common.o build/peer_probe.o build/$(ENG_MODEL)prefill.o build/session.o build/batch.o $(ENG_EXTRA)
@@ -465,3 +465,9 @@ bin/ds41_top_test bin/ds41_attn_test: bin/%: tools/%.cu tools/ds41_attn_test_uti
 	mkdir -p bin
 	$(NVCC) $(DS41_ATTN_FLAGS) -o $@ $< build/ds41_attn.o
 # ds41 WP8 attention rules end
+
+# ---- ds41 WP11b
+bin/block_source_test: tools/block_source_test.cpp src/block_source.hpp
+	mkdir -p bin
+	g++-14 -O2 -std=c++17 -Wall -Wextra -o $@ $<
+# ---- end ds41 WP11b

@@ -51,6 +51,14 @@ __device__ __forceinline__ uint32_t ld_acquire_sys(const uint32_t* p) {
 // packed). Every pick counts towards its expert's heat. With a cold pick: the request (head, entries, rows), a system
 // fence, req.seq; without: resp.seq = seq and nothing else
 __global__ void __launch_bounds__(PUB_THREADS) k_tier_publish(CallDev c, const int* topi, const float* topw, int T, const uint8_t* xq) {
+    // ds41 WP11b: reject before touching shared arrays or mailbox storage.
+    if(T<1||T>cpu::MB_ROWS||c.k<1||T*c.k>PUB_THREADS||!c.L.ok()){
+        if(threadIdx.x==0){
+            *c.nent=-1;
+            if(c.stats)atomicExch(&c.stats[S_LAST_ERR],(unsigned long long)cpu::MB_ERR_ROWS);
+        }
+        return;
+    }
     __shared__ int ex[PUB_THREADS], first[PUB_THREADS];
     __shared__ __align__(16) cpu::MbEnt ent[PUB_THREADS];
     __shared__ int s_ne, s_cold;
@@ -80,6 +88,10 @@ __global__ void __launch_bounds__(PUB_THREADS) k_tier_publish(CallDev c, const i
     }
     __syncthreads();
     const int ne = s_ne;
+    if(ne>c.L.max_ent){
+        if(i==0){*c.nent=-1;if(c.stats)atomicExch(&c.stats[S_LAST_ERR],(unsigned long long)cpu::MB_ERR_ENTRY);}
+        return;
+    }
     const uint32_t seq = call_seq((uint32_t) c.ctl[1], c.call);
     const int slot = c.L.slot_of(seq);
     if (i == 0) {
@@ -102,7 +114,7 @@ __global__ void __launch_bounds__(PUB_THREADS) k_tier_publish(CallDev c, const i
         return;
     }
     cpu::MbReqHead* r = c.L.req(c.box, slot);
-    const unsigned long long* es = (const unsigned long long*) ent;   // entries: 88 bytes, 11 words each
+    const unsigned long long* es = (const unsigned long long*) ent;   // entries: sizeof(MbEnt), in 8-byte words
     unsigned long long* ed = (unsigned long long*) c.L.ent(r);
     for (int w = i; w < ne * (int) (sizeof(cpu::MbEnt) / 8); w += blockDim.x) ed[w] = es[w];
     const int4* xs = (const int4*) xq;                                 // rows: 16-byte words (q8_row % 16 == 0)
@@ -127,6 +139,7 @@ __global__ void __launch_bounds__(PUB_THREADS) k_tier_publish(CallDev c, const i
 __global__ void __launch_bounds__(WAIT_THREADS) k_tier_wait_add(CallDev c, int T, float* out, int os, unsigned* err, unsigned long long limit_ns) {
     __shared__ int st;
     __shared__ uint32_t rows;
+    if (*c.nent < 0) { if(threadIdx.x==0)atomicOr(err,ERR_ABORT);return; }
     if (*c.nent == 0) return;
     const uint32_t seq = call_seq((uint32_t) c.ctl[1], c.call);
     cpu::MbRespHead* a = c.L.resp(c.box, c.L.slot_of(seq));

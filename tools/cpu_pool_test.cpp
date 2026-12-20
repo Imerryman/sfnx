@@ -1031,7 +1031,7 @@ void test_mailbox(const Model& M, NumaArena& A, const std::vector<TB>& bs, const
         };
         expect_abort("layer past the arena's", MB_ERR_LAYER, [&](TB&, int& l, int&, int&) { l = A.layers(); });
         expect_abort("0 rows", MB_ERR_ROWS, [&](TB&, int&, int& t, int&) { t = 0; });
-        expect_abort("17 rows", MB_ERR_ROWS, [&](TB&, int&, int& t, int&) { t = 17; });
+        expect_abort("past MB_ROWS", MB_ERR_ROWS, [&](TB&, int&, int& t, int&) { t = MB_ROWS+1; });
         expect_abort("more entries than the slot holds", MB_ERR_NENT, [&](TB&, int&, int&, int& ne) { ne = L.max_ent + 1; });
         expect_abort("expert id past the layer's", MB_ERR_EXPERT, [&](TB& b, int&, int&, int&) { b.ent[0].expert = M.s.nexp; });
         expect_abort("one expert twice", MB_ERR_EXPERT, [&](TB& b, int&, int&, int&) { b.ent[1].expert = b.ent[0].expert; });
@@ -1043,7 +1043,7 @@ void test_mailbox(const Model& M, NumaArena& A, const std::vector<TB>& bs, const
                 }
         });
         expect_abort("an entry of 0 rows", MB_ERR_ENTRY, [&](TB& b, int&, int&, int&) { b.ent[0].n = 0; });
-        expect_abort("an entry of 17 rows", MB_ERR_ENTRY, [&](TB& b, int&, int&, int&) { b.ent[0].n = 17; });
+        expect_abort("an entry past MB_ENT_ROWS", MB_ERR_ENTRY, [&](TB& b, int&, int&, int&) { b.ent[0].n = MB_ENT_ROWS+1; });
         expect_abort("a row past the window's", MB_ERR_ENTRY, [&](TB& b, int&, int&, int&) { b.ent[0].row[0] = (uint8_t) b.T; });
         expect_abort("a row twice", MB_ERR_ENTRY, [&](TB& b, int&, int&, int&) {
             b.ent[0].n = 2;

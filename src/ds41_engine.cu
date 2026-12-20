@@ -28,6 +28,13 @@ __global__ void descriptors(ds41_attn::Row* out,int* counts,const int* ctl,DsLan
     if(source>=0){r.raw_a=m->raw_a[source];r.raw_g=m->raw_g[source];r.compressed=m->pages[source];r.keys=m->keys[source];}
     out[t]=r;if(ratio)counts[t]=(pos+1)/ratio;
 }
+// ---- ds41 WP11b
+__global__ void seed_descriptors(ds41::DsSeedRow* rows,const int* ctl,DsLane* solo,const int*const* lanes,int T){
+    int t=threadIdx.x;if(t>=T)return;
+    DsLane* m=lanes?(DsLane*)lanes[2*MAXT+t]:solo;
+    rows[t]={m->index,lanes?*lanes[t]:ctl[0]+t};
+}
+// ---- end ds41 WP11b
 __global__ void scale32(float* x,int T){int i=blockIdx.x*blockDim.x+threadIdx.x;if(i<T*32)x[i]*=1.f/64;}
 const ds41::DeviceTensor& weight(CardBuf& b,const std::string& name){auto i=b.weights.find(name);if(i==b.weights.end())throw std::runtime_error("ds41: missing device tensor "+name);return *i->second;}
 const float* fweight(CardBuf& b,const std::string& name){const auto& w=weight(b,name);if(w.type!=T_F32)throw std::runtime_error("ds41: expected F32 "+name);return (const float*)w.p;}
@@ -41,9 +48,9 @@ void project(CardBuf& b,const std::string& name,const float* x,float* y,int T,in
     q8s_gemv(q,out,in,input,y,ys?ys:out,T,b.st);
 }
 ds41::HcMix mixw(CardBuf& b,const std::string& base,const char* kind){std::string n=base+"hc_"+kind;return {fweight(b,n+"_fn.weight"),fweight(b,n+"_scale.weight"),fweight(b,n+"_base.weight")};}
-void boundary(CardBuf& b,const std::string& base,const char* kind,bool pending,int T){
+void boundary(CardBuf& b,const std::string& base,const char* kind,bool pending,int T,float* tap=nullptr){
     const auto& p=b.runtime->plan.model;
-    ds41::hc_boundary(b.res,b.mix,{pending?b.bo:nullptr,N},mixw(b,base,kind),{fweight(b,base+kind+"_norm.weight"),b.x,b.xq,b.tq,b.td},nullptr,b.hc_scratch,b.err,T,p.eps,p.hc_eps,b.st);
+    ds41::hc_boundary(b.res,b.mix,{pending?b.bo:nullptr,N},mixw(b,base,kind),{fweight(b,base+kind+"_norm.weight"),b.x,b.xq,b.tq,b.td},tap,b.hc_scratch,b.err,T,p.eps,p.hc_eps,b.st);
 }
 void cache_backing(CardBuf& b,int l,int T){
     auto& rt=*b.runtime;if(!rt.bounded)return;
@@ -101,7 +108,7 @@ void ds41_buffers(CardBuf& b,ds41::Runtime& rt,const Gguf& g,int k){
     b.head_logits=scratch.take<float>(MAXT*std::max(1,cp.v1-cp.v0));b.best_v=dalloc<float>(MAXT);b.best_i=dalloc<int>(MAXT);b.am_keys=dalloc<unsigned long long>(MAXT);
     b.ctl=dalloc<int>(2);b.row_pos=dalloc<int>(MAXT);b.n_pages=(rt.plan.context+255)/256*rt.plan.lanes;
     for(int lane=0;lane<rt.plan.lanes;++lane){
-        LaneDev L;L.pt=dalloc<int>(b.n_pages);L.ctl=dalloc<int>(2);L.gpu=dalloc<DsLane>(1);
+        LaneDev L;L.meta.index=lane;L.pt=dalloc<int>(b.n_pages);L.ctl=dalloc<int>(2);L.gpu=dalloc<DsLane>(1);
         for(int l=sp.lo;l<sp.hi;++l){L.meta.window[l]=rings.take<ds41_attn::Window>(256);
             if(rt.plan.model.blocks[l].kv_own){L.meta.raw_a[l]=rings.take<float>(256*512);if(rt.plan.model.blocks[l].ratio==2)L.meta.raw_g[l]=rings.take<float>(256*512);
                 const int np=(rt.plan.context+rt.plan.model.blocks[l].ratio*256-1)/(rt.plan.model.blocks[l].ratio*256);
@@ -133,6 +140,7 @@ void ds41_connect(std::vector<CardBuf*>& b){
     for(const auto& s:peer_report(probe_peer_stores(dev),n))std::fprintf(stderr,"%s\n",s.c_str());
 }
 cudaError_t reset_hists(CardBuf& b){
+    if(b.block)b.block->reset(b.active.index);
     for(int l=0;l<NL;++l){
         if(b.active.window[l]){auto e=cudaMemsetAsync(b.active.window[l],0,256*sizeof(ds41_attn::Window),b.st);if(e!=cudaSuccess)return e;}
         if(b.active.raw_a[l]){auto e=cudaMemsetAsync(b.active.raw_a[l],0,256*512*4,b.st);if(e!=cudaSuccess)return e;}
@@ -149,7 +157,10 @@ void ds41_layers(std::vector<CardBuf*>& cards,int T,bool batched,size_t table,co
         each([&](CardBuf& b){
             descriptors<<<1,32,0,b.st>>>(b.desc,b.counts,b.ctl,b.current,batched?b.lane_rows[table]:nullptr,l,bl.kv_src,bl.ratio,T);
             if(bl.engram>=0){project(b,base+"engram_kv.weight",b.ple_rows+bl.engram*6144,b.egkv,T,2*6144);ds41::engram_gate(b.res,b.mix,{pending?b.bo:nullptr,N},b.egkv,5*N,fweight(b,base+"engram_gate.weight"),T,p.eps,b.st);}
-            boundary(b,base,"attn",pending&&bl.engram<0,T);
+            // ds41 WP11b: hc_boundary emits the stream mean after the pending write.
+            float* tap=b.block&&l>=ds41::DS_TARGET0?b.block->tap:nullptr;
+            boundary(b,base,"attn",pending&&bl.engram<0,T,tap);
+            if(tap)ck(cudaMemcpy2DAsync(b.block->taps+(l-ds41::DS_TARGET0)*N,ds41::DS_TAP_W*4,tap,N*4,N*4,T,cudaMemcpyDeviceToDevice,b.st),"DSpark taps");
             project(b,base+"attn_q_a.weight",b.x,b.qr,T);ds41_attn::rms(b.qr,fweight(b,base+"attn_q_a_norm.weight"),1280,T,p.eps,b.st);
             project(b,base+"attn_q_b.weight",b.qr,b.q,T);ds41_attn::rope(b.q,b.desc,512,b.groups*8,T,bl.ratio!=0,false,b.st);
             project(b,base+"attn_kv.weight",b.x,b.kv,T);ds41_attn::rms(b.kv,fweight(b,base+"attn_kv_a_norm.weight"),512,T,p.eps,b.st);ds41_attn::window_store(b.kv,b.desc,256,T,bl.ratio!=0,b.st);
@@ -189,6 +200,11 @@ void ds41_layers(std::vector<CardBuf*>& cards,int T,bool batched,size_t table,co
         });pending=true;
         if(dump){each([&](CardBuf& b){ds41::hc_boundary(b.res,b.mix,{b.bo,N},{},{},nullptr,b.hc_scratch,b.err,T,p.eps,p.hc_eps,b.st);});pending=false;dump(l,cards[0]->res,D);}
     }
+    // ds41 WP11b: all rows, including rejected verify rows, reseed their positions.
+    each([&](CardBuf& b){if(b.block){
+        seed_descriptors<<<1,MAXT,0,b.st>>>(b.block->seed_rows,b.ctl,b.current,batched?b.lane_rows[table]:nullptr,T);
+        b.block->seed(T);
+    }});
     each([&](CardBuf& b){if(sp.head){ds41::head_collapse(b.res,b.mix,{pending?b.bo:nullptr,N},{fweight(b,"output_norm.weight"),b.hfin,b.xq,b.tq,b.td},b.hc_scratch,b.err,T,p.eps,b.st);const auto& c=p.cards[b.logical];q8s_gemv(qweight(weight(b,"output.weight")),c.v1-c.v0,N,b.xq,b.head_logits,c.v1-c.v0,T,b.st);argmax(b.head_logits,c.v1-c.v0,T,c.v0,b.best_v,b.best_i,b.am_keys,b.err,b.st);}else if(pending)ds41::hc_boundary(b.res,b.mix,{b.bo,N},{},{},nullptr,b.hc_scratch,b.err,T,p.eps,p.hc_eps,b.st);});
 }
 }

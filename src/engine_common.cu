@@ -393,8 +393,24 @@ std::vector<std::function<void()>> take_owned() {
     return std::move(owned_list());
 }
 
-// every card idle, the window graphs destroyed, then what the engine made released, newest first (errors ignored: a
-// destructor must not throw, and the process may be on its way out)
+// ---- ds41 WP11b: model-independent block-source dispatch
+std::vector<BlockDraft> Engine::draft_block(const std::vector<int>& lanes,const std::vector<int>& anchors) {
+    if(!block_source_)throw std::runtime_error("draft_block: no block source attached");
+    if(lanes.empty()||lanes.size()!=anchors.size())throw std::runtime_error("draft_block: lanes and anchors differ");
+    std::vector<BlockRequest> rq;
+    for(size_t i=0;i<lanes.size();++i){
+        if(lanes[i]<0||lanes[i]>=int(lanes_.size()))throw std::runtime_error("draft_block: invalid lane");
+        const int p=lane_pos(lanes[i]);
+        if(p<1)throw std::runtime_error("draft_block: lane has no seeded position");
+        rq.push_back({lanes[i],p-1,anchors[i]});
+    }
+    const auto t0=std::chrono::steady_clock::now();
+    auto out=block_source_->draft(rq);
+    last_draft_ms=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-t0).count();
+    return out;
+}
+// ---- end ds41 WP11b
+// Every card idle before releasing graphs, block source and owned allocations.
 Engine::~Engine() {
     for (CardBuf* b : cb_) {
         cudaSetDevice(b->dev);
@@ -406,6 +422,7 @@ Engine::~Engine() {
             for (CardBuf::GraphSlot& s : lane)
                 if (s.exec) cudaGraphExecDestroy(s.exec);
     }
+    block_source_.reset();
     std::vector<std::function<void()>> o = take_owned();
     for (auto it = o.rbegin(); it != o.rend(); ++it) (*it)();
     cudaGetLastError();
@@ -1108,12 +1125,13 @@ BatchDrafts batch_drafts() {
         const char* e = std::getenv("FNX_BATCH_DRAFTS");
 #if FNX_DS41
         if (!e) return BatchDrafts::lookup;
-        if (!std::strcmp(e, "1")) throw std::runtime_error("ds41: no MTP head; FNX_BATCH_DRAFTS=lookup or 0 (DSpark is WP11)");
+        if (!std::strcmp(e, "1")) return BatchDrafts::block;
 #endif
         if (!e || !std::strcmp(e, "1")) return BatchDrafts::mtp;
+        if (!std::strcmp(e, "block")) return BatchDrafts::block;
         if (!std::strcmp(e, "0")) return BatchDrafts::off;
         if (!std::strcmp(e, "lookup")) return BatchDrafts::lookup;
-        throw std::runtime_error(std::string("FNX_BATCH_DRAFTS: 0, lookup or 1, not '") + e + "'");
+        throw std::runtime_error(std::string("FNX_BATCH_DRAFTS: 0, lookup, block or 1, not '") + e + "'");
     }();
     return mode;
 }

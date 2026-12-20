@@ -64,7 +64,8 @@ struct Rng {
     int below(int n) { return (int) (u32() % (uint32_t) n); }
 };
 
-constexpr int NLAY = 3, COLD = 24, CAND = 48, K = 10, NE = 512, OS = 800;   // OS: the rows' stride (floats)
+constexpr int NLAY = 3, COLD = 24, CAND = 48, NE = 512, OS = 800;   // OS: the rows' stride (floats)
+int K=10; // --dspark exercises 30/32 rows at top-3; Nano stays at 16 rows/top-10.
 const int LAYER_ID[NLAY] = {4, 9, 37};                                       // the model's layer numbers (the calls)
 
 struct Src {
@@ -338,13 +339,25 @@ void run() {
     const std::string tag = "tier kernels (Nano's experts, parts on nodes " + std::to_string(nodes[0]) + " and " + std::to_string(nodes[1]) + ")";
     (void) node;
 
+    // ds41 WP11b: invalid row counts fail before any input or mailbox read.
+    for(int invalid:{0,cpu::MB_ROWS+1}){
+        auto call=W.call[0];
+        tier::k_tier_publish<<<1,tier::PUB_THREADS,0,st>>>(call,nullptr,nullptr,invalid,nullptr);
+        tier::k_tier_wait_add<<<1,tier::WAIT_THREADS,0,st>>>(call,invalid,nullptr,OS,W.err,LIMIT);
+        ck(cudaStreamSynchronize(st),"publish bound");unsigned e=0;
+        ck(cudaMemcpy(&e,W.err,4,cudaMemcpyDeviceToHost),"publish bound error");
+        if(e!=tier::ERR_ABORT)fail("device publisher bounds");
+        ck(cudaMemset(W.err,0,4),"clear bound error");
+    }
+    ok("device publisher rejects 0 and 33 rows before reading inputs");
+
     // 1. windows launched directly: rows bit for bit, counters
     {
         int bad = 0, self = 0;
         Want total;
         uint32_t tagn = 1;
         for (int w = 0; w < 24; ++w, ++tagn) {
-            const int T = w % 6 == 5 ? MB_ROWS : 1 + r.below(8);
+            const int T = w % 6 == 5 ? (K==3?30:16) : 1 + r.below(8);
             const uint32_t vram_only = w % 4 == 3 ? 2u : 0u;   // now and then a layer with no cold pick
             const Win v = make_win(W, r, T, vram_only);
             const Want wt = expect(W, v);
@@ -477,11 +490,12 @@ void run() {
         };
         const auto one = time_calls(1, 0u, 101, 4000, true);
         const auto self = time_calls(1, 7u, 101, 5000, false);
-        const auto full = time_calls(MB_ROWS, 0u, 41, 6000, false);
+        const int full_rows=K==3?32:16;
+        const auto full = time_calls(full_rows, 0u, 41, 6000, false);
         err_of(W);
         std::printf("   timing a call (publish, the pool, wait and add; median / p90): one cold expert of one row %.3f / %.3f ms; answered itself "
-                    "%.3f / %.3f ms; a 16-row window's (~%d cold experts) %.3f / %.3f ms\n",
-                    one.first, one.second, self.first, self.second, COLD * 3 / 4, full.first, full.second);
+                    "%.3f / %.3f ms; a %d-row window's (~%d cold experts) %.3f / %.3f ms\n",
+                    one.first, one.second, self.first, self.second, full_rows, COLD * 3 / 4, full.first, full.second);
     }
     const MbService::Stats sv = W.svc->stats();
     std::printf("   the service: %llu requests, %llu refused, slowest %.2f ms\n", (unsigned long long) sv.requests, (unsigned long long) sv.aborted,
@@ -493,7 +507,9 @@ void run() {
 
 }  // namespace
 
-int main() {
+int main(int argc,char** argv) {
+    if(argc==2&&std::string(argv[1])=="--dspark")K=3;
+    else if(argc!=1){std::printf("usage: tier_kern_test [--dspark]\n");return 2;}
     try {
         int n = 0;
         if (cudaGetDeviceCount(&n) != cudaSuccess || n < 1) {

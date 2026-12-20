@@ -19,6 +19,7 @@
 // card's drafts against the acceptance run's F32 drafts, equal wherever that run's top-2 gap is wide.
 // Each bar is stated where it is checked, from the numerics. Exit 0 when every check passes.
 #include "../src/ds41_dspark.hpp"
+#include "../src/ds41_block.hpp"
 #include "../src/gguf.hpp"
 #pragma nv_diag_suppress 550   // ds41_ref.hpp's round_grid sets a code it never reads (its (void) quiets g++, not nvcc)
 #include "../src/ds41_ref.hpp"
@@ -830,6 +831,43 @@ void stages(const K::DsparkW& gw, const P::Weights& w, Card& c, const std::vecto
     }
 }
 
+// ds41 WP11b: the engine adapter versus the direct WP11a forward on identical taps.
+void block_adapter(const K::DsparkW& gw,Card& c,const std::vector<Lane>& lanes,
+                   const std::function<const float*(int,int)>& tap,cudaStream_t st){
+    K::DsBlockSource source(gw,0,int(lanes.size()),st);
+    for(size_t l=0;l<lanes.size();++l){
+        for(int p=std::max(0,lanes[l].pos-127);p<=lanes[l].pos;){
+            int T=std::min(K::DS_SEED_ROWS,lanes[l].pos-p+1);
+            std::vector<K::DsSeedRow> sr;std::vector<float> tv;
+            for(int t=0;t<T;++t){sr.push_back({int(l),p+t});const float* x=tap(int(l),p+t);tv.insert(tv.end(),x,x+K::DS_TAP_W);}
+            cu(cudaMemcpyAsync(source.seed_rows,sr.data(),sr.size()*sizeof(sr[0]),cudaMemcpyHostToDevice,st),"adapter rows");
+            cu(cudaMemcpyAsync(source.taps,tv.data(),tv.size()*4,cudaMemcpyHostToDevice,st),"adapter taps");
+            source.seed(T);cu(cudaStreamSynchronize(st),"adapter seed");p+=T;
+        }
+    }
+    for(int L=1;L<=int(lanes.size());++L){
+        std::vector<fnx::BlockRequest> rq;std::vector<int> use;
+        for(int l=L-1;l>=0;--l){rq.push_back({l,lanes[l].pos,lanes[l].anchor});use.push_back(l);}
+        for(int replay=0;replay<2;++replay){
+            if(replay)std::reverse(rq.begin(),rq.end());
+            auto shifted=lanes;use.clear();
+            for(auto& request:rq){
+                if(replay)request.anchor=(request.anchor+17)%VOCAB;
+                shifted[request.lane].anchor=request.anchor;use.push_back(request.lane);
+            }
+            card_pass(gw,c,shifted,use,st);const auto direct=pass_out(c,L);
+            auto out=source.draft(rq);
+            for(int l=0;l<L;++l)for(int j=0;j<BLK;++j){
+                const auto& row=out[l][j];int r=l*BLK+j;
+                check(row.token==direct.drafts[r],"block adapter token");
+                check(row.acceptance==fnx::block_acceptance(direct.conf[r]),"block adapter confidence");
+                check(row.candidates.size()==fnx::TOPK_N&&row.candidates[0].second==row.token,"block adapter candidates");
+            }
+        }
+    }
+    std::printf("  block adapter: seeded taps, counts 1..%zu, reversed lanes and two graph replays PASS\n",lanes.size());
+}
+
 void part2(const K::DsparkW& gw, const P::Weights& w, Card& c, cudaStream_t st) {
     std::printf("part 2: the real weights, random taps, against the reference on the card's weights and q8_1 rows\n");
     const std::vector<Lane> lanes = {{3, 0}, {126, 0}, {127, 0}, {128, 0}, {700, 0}, {2000, 0}};
@@ -879,6 +917,7 @@ void part2(const K::DsparkW& gw, const P::Weights& w, Card& c, cudaStream_t st) 
             print_drafts("card", g, 6);
         }
     }
+    block_adapter(gw,c,L6,tap,st);
     cb.done();
     print_spread("h", tally.h);
     print_spread("biased logits", tally.logits);
@@ -965,6 +1004,7 @@ void part3(const std::string& path, const K::DsparkW& gw, const P::Weights& w, C
     };
     RefRings ref0;
     seed(gw, w, c, lanes, tap, ref0, st);
+    block_adapter(gw,c,lanes,tap,st);
     const RefRings ref = card_rings(c, ref0);
     std::vector<int> use;
     for (int l = 0; l < n; ++l) use.push_back(l);

@@ -362,11 +362,17 @@ std::shared_ptr<Runtime> make_runtime(const Gguf& g, int prefix) {
     const bool drop_loaded = env_int("FNX_DS41_DROP_LOADED", 1) != 0;
     r->donor = std::make_unique<Gguf>(paths(std::getenv("FNX_DS41_ENGRAM")));
     auto ml=layout_of(g), el=layout_of(*r->donor);
-    auto p=plan(ml,&el,nullptr,stages_for(4,L0_DEFAULT));
+    // ds41 WP11b: validate the draft contract against this trunk before upload.
+    std::unique_ptr<Gguf> ds;Layout dl;
+    if(const char* path=std::getenv("FNX_DSPARK")){ds=std::make_unique<Gguf>(path);dl=layout_of(*ds);}
+    auto p=plan(ml,&el,ds?&dl:nullptr,stages_for(4,L0_DEFAULT));
     if (prefix) p=prefix_plan(p,g,prefix);
     else if (NCARD != 4) throw std::runtime_error("ds41: six-card execution needs WP5's stage transport; use four cards or the two-card prefix checker");
     // Pinned mappings and graph executables consume VRAM outside the loader arena.
     for (auto& c:p.cards) c.usable -= size_t(prefix?256:1024)<<20;
+    // ds41 WP11b: reserve the whole drafter (head/embedding included) before
+    // placing trunk experts. The opt-in source loads on the head stage's lead.
+    if(std::getenv("FNX_DSPARK"))p.cards.at(p.stages.back().card0).usable-=size_t(11)<<30;
     r->plan=load_plan(p,g,prefix?256:0,prefix?1:0);
     r->engram=std::make_unique<EngramView>(r->plan.model,g,r->donor.get());
     const int n=int(p.cards.size());

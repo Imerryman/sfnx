@@ -11,8 +11,7 @@ PARALLEL_MAX = 8
 EOS_IDS = {248044, 248046}
 # the EOS and turn token of the engine built for each output format (TemplateProfile.output): tools/sfnx.cpp EOS and
 # TURN, Qwen's or (FNX_NANO) Mistral's </s> and [INST].  "deepseek" is DeepSeek-V4.1's: data/tokenizer-ds41 numbers
-# <｜end▁of▁sentence｜> 1 and <｜User｜> 128803, and the engine built for it (FNX_MODEL=ds41, WP1) has not landed yet, so
-# test_engine_limits.py checks only the two entries whose C++ side exists.
+# <｜end▁of▁sentence｜> 1 and <｜User｜> 128803 (FNX_MODEL=ds41).
 ENGINE_IDS = {"qwen": (EOS_IDS, 248045), "mistral": ({2}, 3), "deepseek": ({1}, 128803)}
 # src/engine.hpp Engine::PEN_CAP: the longest penalty window
 PENALTY_LAST_N_MAX = 4096
