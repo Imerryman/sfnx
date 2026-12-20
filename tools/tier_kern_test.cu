@@ -252,18 +252,19 @@ void run() {
     World W;
     Rng r(11);
     W.s.check();
+    // the arena's two parts on two NUMA nodes when the process may use two (a window's container), else both on one
     const Topology topo = topology();
-    int node = -1;
+    std::vector<int> nodes;
     for (int n : topo.nodes)
-        if (topo.mem_ok(n)) {
-            node = n;
-            break;
-        }
-    if (node < 0) throw std::runtime_error("no NUMA node this process may use");
+        if (topo.mem_ok(n)) nodes.push_back(n);
+    if (nodes.empty()) throw std::runtime_error("no NUMA node this process may use");
+    if (nodes.size() == 1) nodes.push_back(nodes[0]);
+    nodes.resize(2);
+    const int node = nodes[0];
     W.cand.resize(NLAY);
     W.cold.assign(NLAY, std::vector<char>(NE, 0));
     W.src.assign(NLAY, std::vector<Src>(NE));
-    W.A = std::make_unique<NumaArena>(W.s, std::vector<int>{node, node}, std::vector<int>(NLAY, COLD));
+    W.A = std::make_unique<NumaArena>(W.s, nodes, std::vector<int>(NLAY, COLD));
     for (int l = 0; l < NLAY; ++l) {
         std::vector<int> ids(NE - 1);   // NE - 1 is kept out: the "lacking" expert
         for (int e = 0; e < NE - 1; ++e) ids[(size_t) e] = e;
@@ -334,7 +335,8 @@ void run() {
     cudaStream_t st;
     ck(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking), "stream");
     const unsigned long long LIMIT = 2000000000ull;
-    const std::string tag = "tier kernels (Nano's experts, 2 parts on node " + std::to_string(node) + ")";
+    const std::string tag = "tier kernels (Nano's experts, parts on nodes " + std::to_string(nodes[0]) + " and " + std::to_string(nodes[1]) + ")";
+    (void) node;
 
     // 1. windows launched directly: rows bit for bit, counters
     {
