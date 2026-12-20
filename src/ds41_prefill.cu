@@ -2,6 +2,7 @@
 // changing lane state, packed pages, commits or the stage-local layer loop.
 #include "engine_parts.hpp"
 #include "env.hpp"
+#include "ds41_tier.hpp"
 #include "quant_host.hpp"
 #include "pipe.cuh"
 #include <algorithm>
@@ -50,12 +51,16 @@ void Engine::clear_rings(){
     for(auto* b:cb_){ck(cudaSetDevice(b->dev),"ds41 device");ck(cudaDeviceSynchronize(),"ds41 clear sync");}
     for(auto* b:cb_){ck(cudaSetDevice(b->dev),"ds41 device");ck(cudaMemset(b->ring.in,0,ds41::ring_in_words(b->ring.count)*8),"ds41 clear reduce");ck(cudaMemset(b->ring.ag,0,ds41::ring_ag_words()*8),"ds41 clear gather");}
 }
-void Engine::tags_room(unsigned n){if(tag_max_+n+1>=TAG_END){clear_rings();tag_max_=1;}}
+void Engine::tags_room(unsigned n){if(tag_max_+n+1>=TAG_END){clear_rings();ds41::pool_restart(*m_.ds41_rt);tag_max_=1;}}
 void Engine::pf_clear_ring(int){}
 void Engine::pf_seq_reset(unsigned){}
 void Engine::prefill_alloc(){}
 void Engine::arena_reclaim(double){}
-void Engine::arena_churn(){}
+void Engine::arena_churn(){
+    // Apply residency changes only after every stage has committed its windows.
+    if(!stage_busy())ds41::pool_tick(*m_.ds41_rt);
+}
+std::string Engine::tier_line(bool delta){return ds41::pool_stats(*m_.ds41_rt,delta);}
 std::vector<int> Engine::arena_lent()const{return {};}
 std::vector<unsigned long long> Engine::probe_counts()const{return {};}
 std::vector<unsigned> Engine::route_counts()const{return {};}
@@ -142,7 +147,7 @@ int prefix_run(const std::string& model,const std::vector<int>& tokens,const std
     std::vector<PipeLink> links;
     if(rt->plan.model.stages.size()>1)links.push_back(pipe_link_alloc(1,MAXT,PIPE_ROW_BYTES,1,[](void* p){own_pinned(p);}));
     const auto& te=g.t("token_embd.weight");
-    for(size_t start=0;start<tokens.size();start+=MAXT){int T=int(std::min<size_t>(MAXT,tokens.size()-start));std::vector<float> emb(size_t(T)*N),eg(size_t(T)*2*6144);
+    for(size_t start=0;start<tokens.size();start+=MAXT){pool_tick(*rt);int T=int(std::min<size_t>(MAXT,tokens.size()-start));std::vector<float> emb(size_t(T)*N),eg(size_t(T)*2*6144);
         for(int t=0;t<T;++t){int id=tokens[start+t];if(id<0||id>=VOCAB)throw std::runtime_error("ds41 prefix: invalid token");Tensor row=te;row.ne[1]=row.ne[2]=row.ne[3]=1;row.data=te.data+size_t(id)*te.row_bytes();row.nbytes=row.row_bytes();auto x=dequant(row);std::copy(x.begin(),x.end(),emb.begin()+size_t(t)*N);}
         engram_rows(*rt,g,int(start),T,[&](int p){return tokens.at(p);},eg.data());int ctl[2]={int(start),int(start/MAXT+2)};
         for(auto* b:cards){ck(cudaSetDevice(b->dev),"prefix device");ck(cudaMemcpyAsync(b->R,emb.data(),emb.size()*4,cudaMemcpyHostToDevice,b->st),"prefix embeddings");ck(cudaMemcpyAsync(b->ple_rows,eg.data(),eg.size()*4,cudaMemcpyHostToDevice,b->st),"prefix Engram");ck(cudaMemcpyAsync(b->ctl,ctl,8,cudaMemcpyHostToDevice,b->st),"prefix ctl");if(b->pipe_seq)ck(cudaMemcpyAsync(b->pipe_seq,ctl+1,4,cudaMemcpyHostToDevice,b->st),"prefix seq");}
@@ -154,13 +159,15 @@ int prefix_run(const std::string& model,const std::vector<int>& tokens,const std
         },links.empty()?nullptr:&links);
         for(auto* b:cards){ck(cudaSetDevice(b->dev),"prefix device");ck(cudaStreamSynchronize(b->st),"prefix sync");unsigned e=0;ck(cudaMemcpy(&e,b->err,4,cudaMemcpyDeviceToHost),"prefix error");if(const char* s=window_error(e,false))throw std::runtime_error(s);}
     }
+    if(rt->cpu_tier)std::fprintf(stderr,"%s\n",pool_stats(*rt,false).c_str());
     for(auto* b:cards){
+        if(rt->cpu_tier)continue;
         if(rt->mode==Backing::RING){const auto s=stage_stats(*rt,b->logical);
             std::printf("ds41 prefix card %d: %llu cold expert slices copied (ring: %llu read from the mapping, %llu still in the slab; %llu experts' file pages dropped)\n",b->logical,s.listed,s.staged,s.reused,s.dropped);}
         else std::printf("ds41 prefix card %d: %zu cold expert slices copied\n",b->logical,b->diagnostic_copies);
     }
     {std::ifstream st("/proc/self/status");std::string line;while(std::getline(st,line))if(line.rfind("VmHWM:",0)==0||line.rfind("VmRSS:",0)==0)std::printf("ds41 prefix %s\n",line.c_str());}
     const char* mode=rt->mode==Backing::RING?"ring":rt->mode==Backing::FULL?"full":"sync";
-    std::printf("ds41 prefix [0,%d): %zu tokens, %zu physical cards, %zu stages, cold=copy backing=%s PASS (comparison is separate)\n",hi,tokens.size(),cards.size(),rt->plan.model.stages.size(),mode);return 0;
+    std::printf("ds41 prefix [0,%d): %zu tokens, %zu physical cards, %zu stages, cold=%s backing=%s PASS (comparison is separate)\n",hi,tokens.size(),cards.size(),rt->plan.model.stages.size(),rt->cpu_tier?"pool":"copy",mode);return 0;
 }
 }

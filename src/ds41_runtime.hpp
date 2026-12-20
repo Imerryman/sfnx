@@ -12,12 +12,14 @@ namespace fnx::ds41 {
 //   full: WP9b's stable backing: every cold slice pinned before the load ((15360 - resident) x 18.8 MB on four cards).
 //   sync: WP9b's prefix diagnostic: one window's slab refilled by host syncs. Uncaptured runs only (the checker).
 enum class Backing { RING, FULL, SYNC };
+struct CpuTier;
 struct ColdStager;   // ds41_engine_model.cu
 struct Runtime {
     std::unique_ptr<Gguf> donor;
     LoadPlan plan;
     std::unique_ptr<EngramView> engram;
     std::unique_ptr<CardLoader> loader;
+    std::shared_ptr<CpuTier> cpu_tier; // ds41 WP6b
     Backing mode = Backing::RING;
     bool bounded = false;   // mode == SYNC: cache_backing refills `backing` from the host between layers
     // Native MXFP4 backing (full and sync). Sync reuses one window's slab; full keeps the complete cold set at stable

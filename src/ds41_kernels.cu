@@ -695,6 +695,7 @@ __device__ __forceinline__ bool load_job(const FfnArgs& a, Job& jb) {
         for (int s = 0; s < jb.n; ++s) jb.y[s] = jb.out[s] = ji * JOB_ROWS + s;
     }
     __syncthreads();
+    if(a.ep && !a.ep[jb.w])return false; // ds41 WP6b: cold table entries have no GPU work
     return true;
 }
 

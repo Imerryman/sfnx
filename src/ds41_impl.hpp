@@ -99,6 +99,8 @@ inline const char* window_error(unsigned e,bool){
     if(e&2)return "ds41 P2P sum saw nonfinite values";
     if(e&4)return "ds41 hyper-connection barrier timed out";
     if(e&128)return "ds41 stage hand-off timed out";
+    if(e&(1u<<12))return "ds41 CPU pool timed out";
+    if(e&(1u<<13))return "ds41 CPU pool aborted request";
     if(e&16)return "ds41 logits contain nonfinite values";
     return e?"ds41 unknown device error":nullptr;
 }

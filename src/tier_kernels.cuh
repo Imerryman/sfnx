@@ -52,7 +52,7 @@ __device__ __forceinline__ uint32_t ld_acquire_sys(const uint32_t* p) {
 // fence, req.seq; without: resp.seq = seq and nothing else
 __global__ void __launch_bounds__(PUB_THREADS) k_tier_publish(CallDev c, const int* topi, const float* topw, int T, const uint8_t* xq) {
     // ds41 WP11b: reject before touching shared arrays or mailbox storage.
-    if(T<1||T>cpu::MB_ROWS||c.k<1||T*c.k>PUB_THREADS||!c.L.ok()){
+    if(T<1||T>cpu::MB_ROWS||c.k<1||c.k>32||T*c.k>PUB_THREADS||!c.L.ok()){
         if(threadIdx.x==0){
             *c.nent=-1;
             if(c.stats)atomicExch(&c.stats[S_LAST_ERR],(unsigned long long)cpu::MB_ERR_ROWS);
@@ -139,7 +139,10 @@ __global__ void __launch_bounds__(PUB_THREADS) k_tier_publish(CallDev c, const i
 __global__ void __launch_bounds__(WAIT_THREADS) k_tier_wait_add(CallDev c, int T, float* out, int os, unsigned* err, unsigned long long limit_ns) {
     __shared__ int st;
     __shared__ uint32_t rows;
-    if (*c.nent < 0) { if(threadIdx.x==0)atomicOr(err,ERR_ABORT);return; }
+    if (*c.nent < 0 || T<1 || T>cpu::MB_ROWS) {
+        if(threadIdx.x==0&&blockIdx.x==0)atomicOr(err,ERR_ABORT);
+        return;
+    }
     if (*c.nent == 0) return;
     const uint32_t seq = call_seq((uint32_t) c.ctl[1], c.call);
     cpu::MbRespHead* a = c.L.resp(c.box, c.L.slot_of(seq));

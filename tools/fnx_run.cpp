@@ -1243,6 +1243,15 @@ extern "C" int fnx_run_cmd(fnx::Model* model, int argc, char** argv) {
     }
     fnx::Engine e(m, (int) fnx::env_int("FNX_MAX_CTX", 4096),
                   (int) fnx::env_int("FNX_LANES", 1));
+#if FNX_DS41 // ds41 WP6b: lab commands get the same request counters as the serving path
+    struct PoolReport {
+        fnx::Engine& engine;
+        ~PoolReport() noexcept {
+            try { const auto line=engine.tier_line(false);if(!line.empty())std::fprintf(stderr,"%s\n",line.c_str()); }
+            catch(const std::exception& ex) { std::fprintf(stderr,"ds41 pool stats failed: %s\n",ex.what()); }
+        }
+    } pool_report{e};
+#endif
     if (mode == "logits") {
         if (argc < 7) { std::fprintf(stderr, "logits needs PROMPT.bin CONT.lgr T OUT.lgr\n"); return 2; }
         return run_logits(m, e, argv[3], argv[4], std::atoi(argv[5]), argv[6],

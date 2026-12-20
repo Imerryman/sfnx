@@ -160,6 +160,10 @@ DS41_GOALS += bin/ds41_kern_test
 bin/ds41_kern_test: build/tool_ds41_kern_test.o build/ds41_kernels.o build/ds41_model.o build/gguf.o
 	@mkdir -p bin
 	$(NVCC) $(NVFLAGS) -o $@ $^
+# ds41 WP6b: model-free bounds on the device publisher/wait.
+bin/ds41_pool_bounds_test: build/tool_ds41_pool_bounds_test.o
+	@mkdir -p bin
+	$(NVCC) $(NVFLAGS) -o $@ $^
 # ---- ds41 WP7 end
 # ds41 WP9: shared dense projections and sampler, independent of the model load.
 DS41_GOALS += bin/ds41_dense_test bin/ds41_ring_test bin/topk_test
@@ -180,7 +184,7 @@ bin/ds41_dspark_test: build/tool_ds41_dspark_test.o build/ds41_dspark.o build/ds
 # ---- ds41 WP11 end
 DS41_GOALS += bin/pipe_sched_test bin/pf_ring_plan_test   # ds41 (WP5): the pipeline stages' scheduling, model-free
 # ds41 (WP6): the expert tier's CPU test
-DS41_GOALS += bin/tier_test bin/tier_kern_test
+DS41_GOALS += bin/tier_test bin/tier_kern_test bin/ds41_pool_bounds_test bin/batch_plan_test
 $(if $(and $(filter 0,$(FNX_DS41)),$(filter $(DS41_BIN),$(MAKECMDGOALS))),$(error $(filter $(DS41_BIN),$(MAKECMDGOALS)): make FNX_MODEL=ds41))
 $(if $(and $(filter 1,$(FNX_DS41)),$(filter-out $(DS41_GOALS) build/%,$(MAKECMDGOALS))),$(error FNX_MODEL=ds41 builds $(DS41_GOALS), not $(filter-out $(DS41_GOALS) build/%,$(MAKECMDGOALS))))
 ifeq ($(FNX_DS41),1)
@@ -306,6 +310,8 @@ bin/ds41_dense_test: build/tool_ds41_dense_test.o $(KERN_OBJ)
 # nano_prefill.cu with its kernels; everything else links shared
 ENG_MODEL := $(if $(filter 1,$(FNX_27B)),s27_,$(if $(filter 1,$(FNX_NANO)),nano_,$(if $(filter 1,$(FNX_DS41)),ds41_,)))
 ENG_EXTRA := $(if $(filter 1,$(FNX_NANO)),build/nano_kernels.o build/nano_model.o,) $(if $(filter 1,$(FNX_DS41)),build/ds41_kernels.o build/ds41_attn.o build/ds41_dspark.o build/ds41_block.o build/ds41_model_loader.o build/numa_arena.o,)
+# ds41 WP6b: the DeepSeek pool adapter and its shared CPU policy/pool.
+ENG_EXTRA += $(if $(filter 1,$(FNX_DS41)),build/ds41_tier.o build/cpu_pool.o build/expert_tier.o,)
 # ds41 (WP6): Nano's engine with its CPU expert tier (src/nano_tier.cu; off unless FNX_CPU_POOL=1) and the pool it drives
 ENG_EXTRA += $(if $(filter 1,$(FNX_NANO)),build/nano_tier.o build/cpu_pool.o build/numa_arena.o build/expert_tier.o,)
 ENG_OBJ := build/gguf.o $(if $(filter 1,$(FNX_DS41)),build/ds41_engine_model.o,build/model.o) build/ple_io.o build/store.o $(KERN_OBJ) build/moe_mma.o build/$(ENG_MODEL)engine.o build/engine_common.o build/peer_probe.o build/$(ENG_MODEL)prefill.o build/session.o build/batch.o $(ENG_EXTRA)

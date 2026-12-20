@@ -389,3 +389,21 @@ toolkit outside the library path, `"lib_dirs"`.
   `GET /metrics` is the Monitor tab's JSON.
 - A request's `strata_prefix`, `strata_tune` and `experimental_speed_projection` are not read.
 - An engine that crashes is started again by the next request; there is no other loading or unloading.
+
+<!-- ds41 WP6b: pool adapter -->
+DeepSeek's CPU tier (`src/ds41_tier.cu`) is enabled with `FNX_CPU_POOL=1` and
+`FNX_DS41_COLD=pool` (or with the latter unset). `FNX_DS41_COLD=copy` always selects
+the copy fallback. The loader ranks residency from `data/expert-routes-ds41.bin`
+(`FNX_EXPERT_ROUTES` overrides that path), using smoothed decode share per byte.
+Cold experts fill one NUMA arena from the read-only GGUF; its default parts are
+all allowed CPU/memory nodes, or `FNX_CPU_POOL_NODES=0,1`. All stage mailboxes use
+one service and one pool. `FNX_CPU_POOL_WAIT_MS` defaults to 2000 (range 1–2000).
+The batch planner caps each window's total lanes and drafts at 16 rows; larger
+plans use later windows. The ds41 loop and WP7 publisher both check this bound.
+Heat admission runs between windows, with ds41 defaults `FNX_TIER_MARGIN=2` and
+`FNX_TIER_PLUS=4`; `FNX_TIER_ADMIT=0` disables it. Promotion reads the arena and
+demotion reads VRAM. Copies and table changes complete before the next window;
+admission is currently synchronous and has no measured performance claim.
+Request completion logs per-layer hit percentage and CPU-exposed milliseconds
+since the previous log. Concurrent requests share those window counters.
+<!-- ds41 WP6b end -->

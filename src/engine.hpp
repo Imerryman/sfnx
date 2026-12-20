@@ -124,7 +124,7 @@ public:
     std::vector<unsigned long long> probe_counts() const;
     // with FNX_ROUTE_TRACE=M: decode's picks in order, layer << 16 | expert (a window's layers run 0 .. NL - 1)
     std::vector<unsigned> route_trace(size_t from = 0) const;   // the picks from index `from` on
-#if FNX_NANO
+#if FNX_NANO || FNX_DS41
     // ds41 WP6: with the CPU expert tier (FNX_CPU_POOL=1) its line: hit rate, calls to the pool, the CPU-exposed time a
     // window by block, admission's swaps, since the last call (since_last) or the engine's start; "" when the tier is off
     std::string tier_line(bool since_last = true);

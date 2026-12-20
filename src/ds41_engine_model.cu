@@ -2,6 +2,7 @@
 #include "quant_host.hpp"
 #include "env.hpp"
 #include "pipe.hpp"
+#include "ds41_tier.hpp"
 #include <cuda_runtime.h>
 #include <fcntl.h>
 #include <pthread.h>
@@ -301,8 +302,8 @@ size_t meminfo_kib(const char* key) {
 // WP9c: what the load holds and may hold, host and device
 void print_budget(const Runtime& r, const Gguf& g, size_t pc_budget, bool dropped_loaded, const std::string& cg) {
     const auto& cards = r.plan.model.cards;
-    const char* mode = r.mode == Backing::RING ? "ring" : r.mode == Backing::FULL ? "full" : "sync";
-    size_t pinned = 0;
+    const char* mode = r.cpu_tier ? "pool mailbox" : r.mode == Backing::RING ? "ring" : r.mode == Backing::FULL ? "full" : "sync";
+    size_t pinned = pool_mailbox_bytes(r); // ds41 WP6b: the pool has mailboxes instead of copy slabs
     if (r.stager) {
         for (size_t k = 0; k < r.stager->cards.size(); ++k) {
             const auto& c = *r.stager->cards[k];
@@ -317,7 +318,7 @@ void print_budget(const Runtime& r, const Gguf& g, size_t pc_budget, bool droppe
                          k, b / MiB, c.entries, c.entry / 1e6, place.c_str(), c.pool->threads(), c.pool->cpus_ok(), c.pool->mem_ok());
         }
     }
-    if (!r.stager) {
+    if (!r.stager && !r.cpu_tier) {
         size_t nc = 0; for (int l = 0; l < r.plan.model.stages.back().hi; ++l) for (int e = 0; e < NEXP; ++e) nc += !r.plan.resident[l][e];
         for (const auto& c : cards) pinned += c.expert * (r.mode == Backing::FULL ? nc : size_t(MAXT * TOPK));
     }
@@ -327,7 +328,7 @@ void print_budget(const Runtime& r, const Gguf& g, size_t pc_budget, bool droppe
     std::fprintf(stderr, "ds41 budget: host pinned %zu MiB (%s backing)\n", pinned / MiB, mode);
     std::fprintf(stderr, "ds41 budget: host page cache: cold experts %s, token embedding <= %zu MiB and Engram rows <= %zu MiB "
                          "(read on demand); loaded weights' pages %s\n",
-                 r.mode != Backing::RING ? "read once at load (full) / per window (sync), not tracked"
+                 r.cpu_tier ? "read at load into the NUMA arena; no decode file reads" : r.mode != Backing::RING ? "read once at load (full) / per window (sync), not tracked"
                      : pc_budget ? ("<= " + std::to_string(pc_budget / MiB) + " MiB (FNX_DS41_PAGECACHE_MIB, least recently read dropped)").c_str()
                                  : "not dropped (FNX_DS41_PAGECACHE_MIB=0)",
                  emb / MiB, engram / MiB, dropped_loaded ? "dropped after the load (FNX_DS41_DROP_LOADED=0 keeps them)" : "kept (FNX_DS41_DROP_LOADED=0)");
@@ -346,7 +347,8 @@ void print_budget(const Runtime& r, const Gguf& g, size_t pc_budget, bool droppe
 }  // namespace
 std::shared_ptr<Runtime> make_runtime(const Gguf& g, int prefix) {
     const char* cold = std::getenv("FNX_DS41_COLD");
-    if (!cold || std::string(cold)!="copy") throw std::runtime_error("ds41: set FNX_DS41_COLD=copy (CPU pool integration is separate)");
+    const bool cpu_pool = pool_enabled();
+    if (!cpu_pool && (!cold || std::string(cold)!="copy")) throw std::runtime_error("ds41: set FNX_DS41_COLD=copy or FNX_CPU_POOL=1");
     auto r = std::make_shared<Runtime>();
     const char* bm = std::getenv("FNX_DS41_BACKING"); const std::string mode = bm ? bm : "ring";
     if (mode == "ring") r->mode = Backing::RING;
@@ -383,8 +385,13 @@ std::shared_ptr<Runtime> make_runtime(const Gguf& g, int prefix) {
     for (auto& c:p.cards) c.usable -= size_t(prefix?256:1024)<<20;
     // ds41 WP11b: reserve the whole drafter (head/embedding included) before
     // placing trunk experts. The opt-in source loads on the head stage's lead.
-    if(std::getenv("FNX_DSPARK"))p.cards.at(p.stages.back().card0).usable-=size_t(11)<<30;
-    r->plan=load_plan(p,g,prefix?256:0,prefix?1:0);
+    if(ds){
+        auto& lead=p.cards.at(p.stages.back().card0);
+        constexpr size_t reserve=size_t(11)<<30;
+        if(lead.usable<reserve)throw std::runtime_error("ds41: head-stage lead lacks the 11 GiB DSpark reserve");
+        lead.usable-=reserve;
+    }
+    r->plan=load_plan(p,g,prefix?256:0,prefix?1:0,cpu_pool?pool_rank(p):std::vector<ExpertId>{});
     r->engram=std::make_unique<EngramView>(r->plan.model,g,r->donor.get());
     const int n=int(p.cards.size());
     r->host_gu.resize(n,std::vector<const char*>(NL*NEXP)); r->host_dn=r->host_gu;
@@ -400,6 +407,7 @@ std::shared_ptr<Runtime> make_runtime(const Gguf& g, int prefix) {
     size_t total=0;
     for (int k=0;k<n;++k)
         total+=p.cards[k].expert*(r->mode==Backing::FULL?nc:r->mode==Backing::SYNC?size_t(MAXT*TOPK):entries);
+    if(cpu_pool)total=0;
     // Refuse before populating a cold arena that cannot fit the job's cgroup.
     std::ifstream cap("/sys/fs/cgroup/memory.max"); std::string s; cap>>s;
     if (!s.empty() && s!="max" && total+(size_t(3)<<30)>std::stoull(s))
@@ -407,7 +415,9 @@ std::shared_ptr<Runtime> make_runtime(const Gguf& g, int prefix) {
     if (total+(size_t(3)<<30)>meminfo_kib("MemAvailable:")*1024)
         throw std::runtime_error("ds41: insufficient MemAvailable for pinned cold backing and 3 GiB reserve");
     std::fprintf(stderr,"ds41: %s cold backing %zu MiB pinned (%zu cold slices a card), cgroup memory.max %s\n",mode.c_str(),total>>20,nc,s.c_str());
-    if (r->mode==Backing::RING) {
+    if (cpu_pool) {
+        r->cpu_tier=pool_load(*r,g);
+    } else if (r->mode==Backing::RING) {
         r->stager=std::make_unique<ColdStager>(g,r->plan,int(entries),int(threads),size_t(pc_mib)*MiB);
     } else for(int k=0;k<n;++k) {
         const auto& c=p.cards[k]; const size_t gu=2*size_t(c.fb1-c.fb0)*32*N/32*17;
@@ -435,7 +445,7 @@ std::shared_ptr<Runtime> make_runtime(const Gguf& g, int prefix) {
     }
     std::fprintf(stderr,"ds41: loaded with the cards' node %s for the load's page cache\n",
                  pref?("preferred (node "+std::to_string(*nodes.begin())+")").c_str():"not set (refused or cards on several nodes)");
-    print_budget(*r,g,r->mode==Backing::RING?size_t(pc_mib)*MiB:0,drop_loaded,s);
+    print_budget(*r,g,!cpu_pool&&r->mode==Backing::RING?size_t(pc_mib)*MiB:0,drop_loaded,s);
     return r;
 }
 void engram_rows(const Runtime& r,const Gguf& g,int p0,int T,const std::function<int(int)>& tok,float* out) {
