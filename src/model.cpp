@@ -2249,8 +2249,9 @@ std::vector<int> Model::pick_ff_split(Load how) {
         for (int c = 0; c < NCARD; ++c) {
             const double short_b = cost.b.kv_min - ch.room[(size_t) c] + 64.0 * 1048576.0;
             if (short_b <= 0) continue;
-            const double slice = cost.experts_full / FF_BLOCKS * ch.blocks[(size_t) c] / ((double) NL * NEXP);
-            const int n = (int) std::min<double>(NL * NEXP, std::ceil(short_b / slice));
+            const int experts = (se.layer_hi - se.layer_lo) * NEXP;
+            const double slice = cost.experts_full / FF_BLOCKS * ch.blocks[(size_t) c] / experts;
+            const int n = (int) std::min<double>(experts, std::ceil(short_b / slice));
             ram_extra[(size_t) c] += n;
             which += (which.empty() ? "" : ", ") + std::to_string(c) + " (" + std::to_string(n) + ")";
         }

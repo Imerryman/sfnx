@@ -3,6 +3,9 @@
 #pragma once
 #include <algorithm>
 #include <cstddef>
+#include <cstdint>
+#include <utility>
+#include <vector>
 #include "model.hpp"
 
 namespace fnx {
@@ -45,5 +48,28 @@ inline int kv_lane_pages(size_t page, int ring_rows, int lo, int hi) {
         most = std::max(most, (int) ((bytes + page - 1) / page));
     }
     return most;
+}
+
+// The save/restore spans, shared with the model-free layout check. Unowned layers have null device pointers;
+// exclude them before even forming an offset into their convolution histories.
+template<class Card, class Weights>
+std::vector<std::pair<char*, size_t>> kv_state_pieces(const KvLayerSlots& layout, Card& b, const Weights& w,
+        bool mtp, int pos, bool kv, unsigned hist_half, const std::vector<int>& pages, int ring_rows, int page_pos) {
+    std::vector<std::pair<char*, size_t>> v;
+    const size_t ring_bytes = (size_t) ring_rows * 128 * sizeof(uint16_t);
+    for (int l = layout.lo; l < layout.hi; ++l) {
+        if (is_attn(l)) {
+            v.emplace_back((char*) b.qsa_ring[l], ring_bytes);
+        } else {
+            v.emplace_back((char*) b.S[l], (size_t) w.nv() * HS * HS * sizeof(float));
+            v.emplace_back((char*) (b.chist[l] + (size_t) hist_half * 3 * w.conv_ch()), (size_t) 3 * w.conv_ch() * sizeof(float));
+        }
+    }
+    v.emplace_back((char*) b.ple_hist, (size_t) 9 * D * sizeof(float));
+    if (mtp) v.emplace_back((char*) b.mtp_qsa_ring, ring_bytes);
+    if (kv)
+        for (int i = 0; i <= pos / page_pos && i < (int) pages.size(); ++i)
+            v.emplace_back((char*) (b.pool + (size_t) pages[(size_t) i] * b.pg.page), b.pg.page * sizeof(uint16_t));
+    return v;
 }
 }  // namespace fnx

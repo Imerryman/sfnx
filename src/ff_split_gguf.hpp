@@ -14,6 +14,7 @@
 #include "gguf.hpp"
 #include "model.hpp"
 #include "pipe.hpp"
+#include "kv_capacity.hpp"
 
 #include <cstdlib>
 #include <cstring>
@@ -87,19 +88,13 @@ inline double split_page_bytes(bool q8) {
     return (double) (NL / 4 + 1) * (2 * halves + 48.0 / NCARD * 128) * 2;   // QSA's keys: the card's own blocks'
 }
 
+inline double split_process_page_bytes(const SplitEnv& e) {
+    return split_page_bytes(e.q8) / (NL / 4 + 1) * KvLayerSlots{e.layer_lo, e.layer_hi, e.head}.count();
+}
+
 // Engine::lane_block_pages: a lane's recurrent states, conv histories and QSA rings, in pages (the most any card needs)
 inline int split_lane_block_pages(const SplitEnv& e) {
-    const double ring = (double) std::max(2048, 2 * e.pf_rows) * 128 * 2, page = split_page_bytes(e.q8);
-    int most = 0;
-    for (int c = 0; c < NCARD; ++c) {
-        int nv = 0;
-        for (int v = 0; v < NVH; ++v) nv += vhead_card(NCARD, v) == c;
-        const double conv_ch = (double) (2 * khead_count(NCARD, c) + nv) * HS;
-        double b = 9.0 * D * 4 + ring + 256 * 64;
-        for (int l = e.layer_lo; l < e.layer_hi; ++l) b += is_attn(l) ? ring : (double) nv * HS * HS * 4 + 2.0 * 3 * conv_ch * 4;
-        most = std::max(most, (int) ((b + page - 1) / page));
-    }
-    return most;
+    return kv_lane_pages((size_t) split_process_page_bytes(e), std::max(2048, 2 * e.pf_rows), e.layer_lo, e.layer_hi);
 }
 
 struct SplitCost {
@@ -169,9 +164,18 @@ inline SplitCost ff_split_budget(const std::map<std::string, Tensor>& tensors, c
     b.block_other = block_shexp + mtp_block + (e.block_buf_mib >= 0 ? e.block_buf_mib * MiB : pf_block);
     out.dense = copied + split / NCARD;
     b.fixed.assign(avail.size(), out.dense + e.overhead_mib * MiB);
-    out.page_bytes = split_page_bytes(e.q8);
+    out.page_bytes = split_process_page_bytes(e);
     const long long pos = e.kv_min_positions >= 0 ? e.kv_min_positions : e.max_ctx;
-    out.kv_min_pages = (int) (pos / 192 + 2) + (e.lanes - 1) * split_lane_block_pages(e);
+    int ctx_pages = (int) (pos / 192 + 2);
+    if (e.layer_lo != 0 || e.layer_hi != NL) {
+        // Staged engines have no arena: they allocate the whole expanded pool before serving. A smaller
+        // FNX_KV_MIN_POSITIONS cannot shrink that allocation. The full-model f16 budget sets the position
+        // count through the larger process's slot count; only local slots consume VRAM here.
+        const double slot = split_page_bytes(e.q8) / (NL / 4 + 1);
+        const double ratio = split_page_bytes(false) / (kv_pipeline_slots(e.layer_lo, e.layer_hi) * slot);
+        ctx_pages = std::max(ctx_pages, kv_context_pages(e.max_ctx, 192, ratio));
+    }
+    out.kv_min_pages = ctx_pages + (e.lanes - 1) * split_lane_block_pages(e);
     b.kv_min = out.kv_min_pages * out.page_bytes;
     return out;
 }

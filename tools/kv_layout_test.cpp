@@ -6,6 +6,46 @@
 
 namespace {
 void check(bool ok) { if (!ok) throw std::runtime_error("kv_layout_test: layout mismatch"); }
+
+// Only local layers have buffers, as in an actual staged engine. Call the production span builder directly.
+void saved_spans(const fnx::KvLayerSlots& layout) {
+    using namespace fnx;
+    struct Weights { int nv() const { return 1; } int conv_ch() const { return 1; } } w;
+    struct Card {
+        std::vector<uint16_t*> qsa_ring = std::vector<uint16_t*>(NL, nullptr);
+        std::vector<float*> S = std::vector<float*>(NL, nullptr), chist = std::vector<float*>(NL, nullptr);
+        float* ple_hist;
+        uint16_t *mtp_qsa_ring, *pool;
+        struct { size_t page = 128; } pg;
+    } b;
+    std::vector<uint16_t> ring(2048 * 128), pool(4 * b.pg.page);
+    std::vector<float> core(HS * HS), conv(6), ple(9 * D);
+    b.ple_hist = ple.data();
+    b.mtp_qsa_ring = layout.draft ? ring.data() : nullptr;
+    b.pool = pool.data();
+    for (int l = layout.lo; l < layout.hi; ++l) {
+        if (is_attn(l)) b.qsa_ring[l] = ring.data();
+        else { b.S[l] = core.data(); b.chist[l] = conv.data(); }
+    }
+    for (bool kv : {false, true}) for (unsigned half : {0u, 1u}) {
+        const auto spans = kv_state_pieces(layout, b, w, layout.draft, 193, kv, half, {2, 0, 3}, 2048, 192);
+        size_t at = 0;
+        auto expect = [&](void* p, size_t bytes) {
+            check(at < spans.size() && spans[at].first == p && spans[at].second == bytes);
+            ++at;
+        };
+        for (int l = 0; l < NL; ++l) {
+            if (l < layout.lo || l >= layout.hi) continue;
+            if (is_attn(l)) expect(ring.data(), ring.size() * 2);
+            else { expect(core.data(), core.size() * 4); expect(conv.data() + 3 * half, 12); }
+        }
+        expect(ple.data(), ple.size() * 4);
+        if (layout.draft) expect(ring.data(), ring.size() * 2);
+        if (kv) { expect(pool.data() + 2 * b.pg.page, b.pg.page * 2); expect(pool.data(), b.pg.page * 2); }
+        check(at == spans.size());
+        for (const auto& span : spans) check(span.first != nullptr && span.second > 0);
+    }
+}
 }
 int main() {
     using namespace fnx;
@@ -14,11 +54,13 @@ int main() {
         int all = 1;
         for (int l = 0; l < NL; ++l) all += is_attn(l);
         check(full.count() == all);
+        saved_spans(full);
         for (int cut = 1; cut < NL; ++cut) {
             const KvLayerSlots first{0, cut, false}, last{cut, NL, true};
             check(kv_pipeline_slots(first.lo, first.hi) == kv_pipeline_slots(last.lo, last.hi));
             check(kv_pipeline_slots(first.lo, first.hi) == std::max(first.count(), last.count()));
             for (const auto k : {first, last}) {
+                saved_spans(k);
                 for (bool q8 : {false, true}) {
                     const size_t rows = 48 / NCARD * 4, width = NKVH * HD;
                     const size_t half = q8 ? rows * width / 2 + rows * width / 32 : rows * width;
@@ -61,6 +103,6 @@ int main() {
         check(kv_context_pages(262144, 192, (double) fp16 / (q8 / 13 * 8)) == 4072);
         for (int l = 0; l < NL; ++l) check(full.slot(l) == (is_attn(l) ? l / 4 : -1));
 #endif
-        std::puts("kv_layout_test: OK (every layer cut, f16/q8, shuffled pages, draft slot)");
+        std::puts("kv_layout_test: OK (every layer cut, f16/q8, shuffled pages, draft slot, local saved-state spans)");
     } catch (const std::exception& e) { std::fprintf(stderr, "%s\n", e.what()); return 1; }
 }

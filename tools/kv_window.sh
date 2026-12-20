@@ -9,10 +9,16 @@ export FNX_MAX_CTX=262144 FNX_PAR_LAUNCH=1 FNX_DRAFT_GRAPHS=1 FNX_PF_PASS=2 FNX_
 export FNX_PIPE_SHM=/dev/shm/sfnx-kv-window
 prlimit --as=4294967296 timeout 300 python3 - <<'PY'
 from pathlib import Path
+import struct
 p = Path('ref/long64.bin').read_bytes()
-assert p and len(p) % 4 == 0
+# ref_tokens reads a named f32 tokens record, not a raw array. Repeat its payload and write a fresh shape.
+assert len(p) >= 22 and p[:10] == struct.pack('<I', 6) + b'tokens'
+rank, count = struct.unpack_from('<Iq', p, 10)
+assert rank == 1 and count > 0 and len(p) == 22 + 4 * count
+payload = p[22:]
 for n in (65536, 24576):
-    Path(f'out/kv-window/prompt-{n}.bin').write_bytes((p * ((n*4 + len(p)-1)//len(p)))[:n*4])
+    tokens = (payload * ((n + count - 1) // count))[:n * 4]
+    Path(f'out/kv-window/prompt-{n}.bin').write_bytes(p[:10] + struct.pack('<Iq', 1, n) + tokens)
 PY
 for spec in 2:65536 6:24576; do
     lanes=${spec%:*} rows=${spec#*:}

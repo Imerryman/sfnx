@@ -83,10 +83,49 @@ int main() {
         check(a.experts_full + b.experts_full == all.experts_full, "process experts partition the full model");
         check(a.dense == 34 * 220 && b.dense == (NL - 34) * 220 + 330, "only last process budgets the head");
         check(a.b.block_other == 340 && b.b.block_other == all.b.block_other - 340, "only last process budgets draft experts");
-        check(split_lane_block_pages(first) < split_lane_block_pages(full) && split_lane_block_pages(last) < split_lane_block_pages(full),
-              "lane state reserve follows owned layers");
+        check(a.page_bytes < all.page_bytes && b.page_bytes < all.page_bytes, "process pages hold only owned attention and draft slots");
         std::puts("process FF budgets: owned experts/dense/shared, head/draft only last, local lane states: ok");
     }
+
+    // Freeze the integration contract against the engine's independently measured CPU capacity report.
+    // A smaller page buys more positions, so reserving only max_ctx / 192 compact pages underestimates VRAM.
+#if !FNX_35B && !FNX_27B && !FNX_NANO && !FNX_DS41
+    {
+        const std::map<std::string, Tensor> empty;
+        const std::vector<double> avail(NCARD, 1e12);
+        SplitEnv full;
+        full.lanes = 6;
+        const auto base = ff_split_budget(empty, avail, full);
+        if (NCARD == 4) {
+            check(base.page_bytes == 718848 && base.kv_min_pages == 1367 + 5 * 81,
+                  "stages off retain the original auto planner minimum");
+        }
+        for (bool q8 : {false, true}) {
+            SplitEnv first = full, last = full;
+            first.layer_hi = last.layer_lo = 34;
+            first.head = false;
+            first.q8 = last.q8 = q8;
+            for (auto stage : {first, last}) {
+                const auto cost = ff_split_budget(empty, avail, stage);
+                const int ctx = cost.kv_min_pages - 5 * split_lane_block_pages(stage);
+                check(ctx == (q8 ? 4072 : 2221), "both stage ranges reserve the expanded f16/q8 context pool");
+                stage.kv_min_positions = 0;
+                check(ff_split_budget(empty, avail, stage).b.kv_min == cost.b.kv_min,
+                      "a smaller minimum cannot underbudget a fixed staged allocation");
+                stage.kv_min_positions = 1048576;
+                check(ff_split_budget(empty, avail, stage).kv_min_pages == 5463 + 5 * split_lane_block_pages(stage),
+                      "a larger explicit minimum is retained");
+            }
+            const auto a = ff_split_budget(empty, avail, first), b = ff_split_budget(empty, avail, last);
+            if (q8 && NCARD == 4)
+                check(a.page_bytes == 442368 && a.kv_min_pages == 4542 && a.b.kv_min == 4542.0 * 442368,
+                      "four-card first process reserves all 4072 context and five 94-page lane blocks");
+            if (q8 && NCARD == 2)
+                check(b.page_bytes == 552960 && b.kv_min_pages == 4327 && b.b.kv_min == 4327.0 * 552960,
+                      "two-card last process reserves all 4072 context and five 51-page lane blocks");
+        }
+    }
+#endif
 
     // 1. lists
     {

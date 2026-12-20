@@ -1000,24 +1000,7 @@ void Engine::ple_dequant(int p0, int T, const std::function<int(int)>& tok_at_ce
 // a sequence's device state on one card, in a fixed order: (pointer, bytes) pieces
 std::vector<std::pair<char*, size_t>> state_pieces(CardBuf& b, const CardW& w, bool mtp, int pos, bool kv, unsigned hist_half,
                                                    const std::vector<int>& pages) {
-    std::vector<std::pair<char*, size_t>> v;
-    const size_t ring_bytes = (size_t) qsa_ring_rows() * 128 * sizeof(uint16_t);
-    for (int l = 0; l < NL; ++l) {
-        if (!proc_has(l)) continue;   // the remote layers have no state buffers in this process
-        if (is_attn(l)) {
-            v.emplace_back((char*) b.qsa_ring[l], ring_bytes);
-        } else {
-            v.emplace_back((char*) b.S[l], (size_t) w.nv() * HS * HS * sizeof(float));
-            v.emplace_back((char*) (b.chist[l] + (size_t) hist_half * 3 * w.conv_ch()), (size_t) 3 * w.conv_ch() * sizeof(float));
-        }
-    }
-    v.emplace_back((char*) b.ple_hist, (size_t) 9 * D * sizeof(float));
-    if (mtp) v.emplace_back((char*) b.mtp_qsa_ring, ring_bytes);
-    // the pages holding positions 0 .. pos (every layer's K/V rows and pooled keys, the draft layer's too)
-    if (kv)
-        for (int i = 0; i <= pos / KVP_POS && i < (int) pages.size(); ++i)
-            v.emplace_back((char*) (b.pool + (size_t) pages[(size_t) i] * b.pg.page), b.pg.page * sizeof(uint16_t));
-    return v;
+    return kv_state_pieces(kv_layers(), b, w, mtp, pos, kv, hist_half, pages, qsa_ring_rows(), KVP_POS);
 }
 
 // where the recurrent core writes its output as f32 for ssm_out, null when ssm_out reads q8_1: the same pointer goes

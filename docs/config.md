@@ -39,7 +39,7 @@ Engine arguments in the JSON: `--native` (the model's first shard), `--mtp` (the
 (lanes), `--conversation-cache-mib`, `--vision`.
 
 The front end reads these keys and stops at start on any other, naming it: `exe`, `args`, `cwd`, `env`, `lib_dirs`,
-`log`, `gpu` (the cards, as `CUDA_VISIBLE_DEVICES`), `parallel`, `engine_silence_s`, `vision`, `tokenizer`,
+`log`, `gpu` (the cards, as `CUDA_VISIBLE_DEVICES`), `parallel`, `engine_silence_s`, `vision`, `stage`, `tokenizer`,
 `model_name`, `host`, `port`, `api_key`, `allowed_hosts`, `api_monitor`, `sampling`, `reasoning_effort`,
 `reasoning_budget_tokens`, `reasoning_close_retry`, `answer_room`, `fit_max_tokens`, `repeat_stop_tokens`,
 `anthropic_thinking`, `giveway_new_tokens`, `capture`. The `vision` section takes `exe`, `cpu_exe`, `mmproj`, `model`, `gpu`, `threads`, `max_tokens`,
@@ -58,6 +58,22 @@ its record (a full queue drops it, counted); a new file starts each UTC hour, a 
 with long-distance matching (an agent conversation resends its history every turn), and the oldest files go once the
 total passes `max_gib`. The directory is the server user's only (0700, files 0600): prompts hold what clients sent.
 Needs Python 3.14 (`compression.zstd`). A malformed `capture` stops the start.
+
+`stage` starts and supervises a Flash-Next 4+2 pair. It takes `exe` (the two-card `bin/sfnx_stage_f2`), disjoint
+`gpu` numbers, `split` (1..47), `args` (`--native MODEL [--mtp DIR [--draft-vocab FILE]]`), its own `env`, and optional
+`cpus` (for example `18-26,54-62`). Both processes must name the same model. The front starts the stage first,
+translates its arguments to the worker's positional form, and sets matching fresh `FNX_PIPE_ID` and
+`/dev/shm/sfnx-pipe-PORT` paths. It sets `FNX_LAYERS=0,split` / `split,48` and the effective context and lane count
+on both loaders; each retains its own GPU list and environment. Health requires both children and engine READY.
+An unexpected child exit ends the pair and front; the unit supervisor restarts it. Request capture works through
+the same front hooks. Without `stage`, the engine command and environment follow the existing path.
+
+Staged K/V pages contain only local attention layers (and the last process's draft layer). Both fixed pools use
+the position count allowed by the larger stage layout. Auto FF placement reserves the complete expanded pool
+and local lane blocks before placing experts; `FNX_KV_MIN_POSITIONS` cannot lower that fixed allocation's reserve.
+At split 34, context 262144 and six lanes, the page budget is about 781K positions shared across the lanes
+(about 130K each at equal lengths), subject to model load/fit validation. Six simultaneous 262K contexts still
+require two-process arena lending, which is disabled. The host conversation cache does not increase live GPU room.
 
 The front end's own environment (names kept from Strata): `STRATA_API_KEY` and `STRATA_ALLOWED_HOSTS` (as the config's
 keys), `STRATA_DEBUG=1` (each reply's raw text in the journal; the unit sets it), `STRATA_LITERAL_STOP=0` (a stop token
