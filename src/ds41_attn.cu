@@ -376,9 +376,13 @@ __global__ void k_attn(const float* q, const float* sinks, const Row* rows, int 
         qv[k] = q[(size_t(t) * heads + h) * 512 + d + 128 * k];
     float m = -INFINITY, den = 0;
     int first = max(0, r.pos - 127), nw = r.pos - first + 1;
+    // Window-only layers pass ratio 0. Take the compressed visibility by hand: the
+    // division is loop-invariant, so nvcc hoists it above the short-circuit and hardware
+    // divides 0 without trapping (an unspecified bound then admits rows to attend).
+    int vis = ratio ? (r.pos + 1) / ratio : 0;
     for (int j = split; j < nw + (ratio ? 512 : 0); j += SPLIT) {
         int id = j < nw ? first + j : sel[size_t(t) * 512 + j - nw];
-        if (j >= nw && (id < 0 || id >= (r.pos + 1) / ratio))
+        if (j >= nw && (id < 0 || id >= vis))
             continue;
         float v[4], dot = 0;
         for (int k = 0; k < 4; ++k) {
