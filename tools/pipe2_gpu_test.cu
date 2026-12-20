@@ -46,7 +46,8 @@ PipeLayout layout() {
 }
 
 // row t of window k: (k 131 + t 17 + e) mod 1000 (integers: every sum exact in fp32)
-__global__ void k_fill(float* R, int k, int T) {
+__global__ void k_fill(float* R, int k, int T, const int* seq = nullptr) {
+    if (seq) k = *seq;
     const int t = blockIdx.y;
     if (t >= T) return;
     for (int e = blockIdx.x * blockDim.x + threadIdx.x; e < DT; e += gridDim.x * blockDim.x) R[(size_t) t * DT + e] = (float) ((k * 131 + t * 17 + e) % 1000);
@@ -186,20 +187,31 @@ int main() {
                 ++fails;
             }
         };
-        // ---- 1: windows, two in flight
+        // ---- 1: windows, two in flight, a captured graph per output slot and row count.
+        // The graph reads the changing number from its slot's device table, as Engine does.
+        cudaGraphExec_t graphs[2][WT + 1]{};
         std::vector<double> rt;
         uint64_t prev_cmd = 0;
         int prev_k = 0, prev_T = 0;
         std::chrono::steady_clock::time_point prev_t;
         const auto w0 = std::chrono::steady_clock::now();
         for (int k = 1; k <= NWIN; ++k) {
-            const int T = 1 + k % WT;
+            const int T = 1 + ((k - 1) / 2) % WT;
             // the link slot of window k once the second has read window k - slots
             if (k > sd.win.slots) ch.wait([&] { return pipe_ld(&h->win_read) >= (uint64_t) (k - sd.win.slots); }, "a free window slot", 60);
             float* r = R[k & 1];
             ckx(cudaMemcpyAsync(seq[k & 1], &k, 4, cudaMemcpyHostToDevice, st), "seq");
-            k_fill<<<dim3(4, T), 256, 0, st>>>(r, k, T);
-            pipe_send(sd.win, PIPE_BY_NUMBER, rows_of(r), 0, T, seq[k & 1], 0, cnt, st);
+            cudaGraphExec_t& exec = graphs[k & 1][T];
+            if (!exec) {
+                ckx(cudaStreamBeginCapture(st, cudaStreamCaptureModeRelaxed), "begin window capture");
+                k_fill<<<dim3(4, T), 256, 0, st>>>(r, 0, T, seq[k & 1]);
+                pipe_send(sd.win, PIPE_BY_NUMBER, rows_of(r), 0, T, seq[k & 1], 0, cnt, st);
+                cudaGraph_t graph;
+                ckx(cudaStreamEndCapture(st, &graph), "end window capture");
+                ckx(cudaGraphInstantiate(&exec, graph, 0), "instantiate window");
+                ckx(cudaGraphDestroy(graph), "destroy window graph");
+            }
+            ckx(cudaGraphLaunch(exec, st), "launch window graph");
             PipeMsg m;
             m.put(k), m.put(T);
             const auto t = std::chrono::steady_clock::now();
@@ -224,9 +236,13 @@ int main() {
         }
         const double wall = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - w0).count();
         std::sort(rt.begin(), rt.end());
-        std::printf("windows: %d of 1-%d rows of %d KiB, two in flight, through %d link slots: every row's sum as written; %.1f ms in all, "
+        std::printf("windows: %d of 1-%d rows of %d KiB, two in flight with captured slot graphs, through %d link slots: every row's sum as written; %.1f ms in all, "
                     "result after post median %.0f us (p90 %.0f)\n",
                     NWIN, WT, DT * 4 / 1024, sd.win.slots, wall, rt[rt.size() / 2], rt[rt.size() * 9 / 10]);
+        ckx(cudaStreamSynchronize(st), "windows done");
+        for (auto& slot : graphs)
+            for (cudaGraphExec_t exec : slot)
+                if (exec) ckx(cudaGraphExecDestroy(exec), "destroy window executable");
         // ---- 2: prompt chunks, numbers by value
         for (int k = 1; k <= NCHUNK; ++k) {
             const int T = k % 3 ? PF_ROWS : 1 + k % PF_ROWS;
