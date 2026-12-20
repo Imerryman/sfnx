@@ -52,7 +52,7 @@ __device__ __forceinline__ uint32_t ld_acquire_sys(const uint32_t* p) {
 // fence, req.seq; without: resp.seq = seq and nothing else
 __global__ void __launch_bounds__(PUB_THREADS) k_tier_publish(CallDev c, const int* topi, const float* topw, int T, const uint8_t* xq) {
     // ds41 WP11b: reject before touching shared arrays or mailbox storage.
-    if(T<1||T>cpu::MB_ROWS||c.k<1||c.k>32||T*c.k>PUB_THREADS||!c.L.ok()){
+    if(T<1||T>cpu::MB_ROWS||c.k<1||c.k>32||T*c.k>PUB_THREADS||!c.L.ok()||T*c.k>c.L.max_ent){
         if(threadIdx.x==0){
             *c.nent=-1;
             if(c.stats)atomicExch(&c.stats[S_LAST_ERR],(unsigned long long)cpu::MB_ERR_ROWS);
