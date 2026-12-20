@@ -1060,6 +1060,14 @@ LoadPlan load_plan(const Plan& p, const Gguf& g, int context, int lanes, const s
             out.model.cards[k].room = (int64_t)room;
             count = std::min(count, room > extra[k] ? room - extra[k] : 0);
         }
+        // ds41 WP9c: a diagnostic cap on a stage's resident experts, so a short prefix still misses (the full-pin
+        // backing comparison on pair3, whose cold set must fit its memory cap)
+        if (const char* cap = std::getenv("FNX_DS41_RESIDENT_MAX")) {
+            char* end = nullptr;
+            const long v = std::strtol(cap, &end, 10);
+            if (end == cap || *end || v < 0) throw std::runtime_error("ds41 FNX_DS41_RESIDENT_MAX: a nonnegative count");
+            count = std::min(count, (size_t)v);
+        }
         out.model.stages[si].resident = (int64_t)count;
         for (const auto& id : order)
             if (id.layer >= st.lo && id.layer < st.hi && count) {
