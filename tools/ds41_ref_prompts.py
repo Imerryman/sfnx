@@ -28,6 +28,8 @@ def main():
     ap.add_argument("--out", type=Path, default=Path("ref"))
     ap.add_argument("--long-source", type=Path, help="also save 2048 plain-code tokens for CPU throughput validation")
     ap.add_argument("--nonce", default="3d6b7a9c12e84f50a1b2c3d4e5f67890")
+    ap.add_argument("--names", default="intervals,ttl-cache",
+                    help="tasks to write (ds41 WP11: all five smoke tasks); an existing manifest's other entries are kept")
     a = ap.parse_args()
     # Read the literal task data without importing or executing the benchmark harness.
     module = ast.parse(a.tasks.read_text())
@@ -40,8 +42,15 @@ def main():
     rows = [json.loads(line) for line in a.smoke.read_text().splitlines()]
     manifest = {"original_nonce_recovered": False, "replacement_nonce": a.nonce, "tasks_source": str(a.tasks), "tasks": {}}
     a.out.mkdir(parents=True, exist_ok=True)
+    old = a.out / "ds41_prompts.json"
+    if old.exists():
+        kept = json.loads(old.read_text())
+        if kept.get("replacement_nonce") != a.nonce:
+            raise ValueError("the existing manifest used another nonce")
+        manifest = kept
+    names = a.names.split(",")
     for name, task, _ in tasks:
-        if name not in ("intervals", "ttl-cache"):
+        if name not in names:
             continue
         matches = [r for r in rows if r.get("task") == name]
         if len(matches) != 3:
