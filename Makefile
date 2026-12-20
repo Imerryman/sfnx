@@ -137,7 +137,7 @@ NANO_GOALS += bin/cpu_pool_test bin/cpu_pool_bench
 # ds41 (WP5): the pipeline stages' CPU checks (src/pipe.hpp, src/pipe_sched.hpp, the prompt ring per stage) and their GPU
 # check without a model (tools/pipe_gpu_test.cu: the hand-off and a stage's ring on two cards)
 NANO_GOALS += bin/pipe_sched_test bin/pf_ring_plan_test bin/pipe_gpu_test
-NANO_GOALS += bin/kv_layout_test
+NANO_GOALS += bin/kv_layout_test bin/sfnx_server_test
 $(if $(and $(filter 0,$(FNX_NANO)),$(filter $(NANO_BIN),$(MAKECMDGOALS))),$(error $(filter $(NANO_BIN),$(MAKECMDGOALS)): make FNX_MODEL=nano))
 $(if $(and $(filter 1,$(FNX_NANO)),$(filter-out $(NANO_GOALS) build/%,$(MAKECMDGOALS))),$(error FNX_MODEL=nano builds $(NANO_GOALS), not $(filter-out $(NANO_GOALS) build/%,$(MAKECMDGOALS))))
 ifeq ($(FNX_NANO),1)
@@ -150,7 +150,7 @@ nano: $(NANO_BIN) bin/sfnx bin/sfnx-vision bin/fnx_run
 DS41_BIN := bin/ds41_probe bin/ds41_contract_test
 DS41_GOALS := ds41 $(DS41_BIN) bin/gguf_test bin/sfnx_input_test bin/rope_test
 DS41_GOALS += bin/pipe_sched_test   # ds41 (WP5): the pipeline stages' scheduling, model-free
-DS41_GOALS += bin/kv_layout_test
+DS41_GOALS += bin/kv_layout_test bin/sfnx_server_test
 $(if $(and $(filter 0,$(FNX_DS41)),$(filter $(DS41_BIN),$(MAKECMDGOALS))),$(error $(filter $(DS41_BIN),$(MAKECMDGOALS)): make FNX_MODEL=ds41))
 $(if $(and $(filter 1,$(FNX_DS41)),$(filter-out $(DS41_GOALS) build/%,$(MAKECMDGOALS))),$(error FNX_MODEL=ds41 builds $(DS41_GOALS) (its loader contract: the engine is not written yet), not $(filter-out $(DS41_GOALS) build/%,$(MAKECMDGOALS))))
 ifeq ($(FNX_DS41),1)
@@ -217,6 +217,14 @@ bin/pipe_gpu_test: build/tool_pipe_gpu_test.o
 # channel between two processes on real cards without a model (pair3's two: one card each)
 bin/pipe_chan_test: tools/pipe_chan_test.cpp src/pipe_chan.hpp src/pipe_remote.hpp src/pipe.hpp src/model.hpp src/card_split.hpp src/gguf.hpp build/ncard build/model
 	mkdir -p bin && g++-14 -O2 -std=c++17 -Wall $(CPU_DEFS) -o $@ tools/pipe_chan_test.cpp -lpthread
+
+# Real served control flow with instrumented Engine/Session operations; no CUDA headers or model.
+bin/sfnx_server_test: tools/sfnx_server_test.cpp tools/sfnx.cpp tools/sfnx_server_fake.hpp tools/sfnx_input.hpp tools/serve_sched.hpp src/env.hpp
+	mkdir -p bin && g++-14 -O2 -std=c++17 -Wall -pthread -o $@ tools/sfnx_server_test.cpp
+bin/pipe_state_test: tools/pipe_state_test.cpp src/seq_state.cpp src/engine.hpp src/pipe_state.hpp src/pipe_chan.hpp src/pipe_remote.hpp build/ncard build/model
+	mkdir -p bin && g++-14 -O2 -std=c++17 -Wall -I$(CUDA)/include $(CPU_DEFS) -pthread -o $@ tools/pipe_state_test.cpp src/seq_state.cpp
+test-bin: bin/sfnx_server_test bin/pipe_state_test
+
 bin/pipe2_gpu_test: build/tool_pipe2_gpu_test.o
 	@mkdir -p bin
 	$(NVCC) $(NVFLAGS) -o $@ $^
@@ -239,8 +247,8 @@ bin/split_plan: tools/split_plan.cpp src/ff_split.hpp src/ff_split_gguf.hpp src/
 	mkdir -p bin && g++-14 -O2 -std=c++17 -Wall $(CPU_DEFS) -o $@ tools/split_plan.cpp src/gguf.cpp
 bin/kv_capacity: tools/kv_capacity.cpp src/kv_capacity.hpp src/kernels.hpp src/model.hpp src/card_split.hpp build/ncard build/model
 	mkdir -p bin && g++-14 -O2 -std=c++17 -Wall -I$(CUDA)/include $(CPU_DEFS) -o $@ tools/kv_capacity.cpp
-bin/kv_layout_test: tools/kv_layout_test.cpp src/kv_capacity.hpp src/model.hpp src/card_split.hpp build/ncard build/model
-	mkdir -p bin && g++-14 -O2 -std=c++17 -Wall $(CPU_DEFS) -o $@ tools/kv_layout_test.cpp
+bin/kv_layout_test: tools/kv_layout_test.cpp src/kv_capacity.hpp src/kernels.hpp src/model.hpp src/card_split.hpp build/ncard build/model
+	mkdir -p bin && g++-14 -O2 -std=c++17 -Wall -I$(CUDA)/include $(CPU_DEFS) -o $@ tools/kv_layout_test.cpp
 # ---- ds41 (WP3): the CPU expert pool on the CPU alone (g++, no CUDA): src/cpu_pool.*, src/numa_arena.*. Its kernels are
 # Broadwell's AVX2 tier; fp-contract off keeps every product and sum where src/cpu_mx_ref.hpp states them (the test holds
 # the kernels to it bit for bit). The test's dequant reference is ggml's MXFP4 to_float, compiled from $(LLAMA)'s
@@ -267,6 +275,7 @@ KERN_OBJ := $(foreach p,$(KPARTS),build/kernels_p$(p).o)
 ENG_MODEL := $(if $(filter 1,$(FNX_27B)),s27_,$(if $(filter 1,$(FNX_NANO)),nano_,))
 ENG_EXTRA := $(if $(filter 1,$(FNX_NANO)),build/nano_kernels.o build/nano_model.o,)
 ENG_OBJ := build/gguf.o build/model.o build/ple_io.o build/store.o $(KERN_OBJ) build/moe_mma.o build/$(ENG_MODEL)engine.o build/engine_common.o build/peer_probe.o build/$(ENG_MODEL)prefill.o build/session.o build/batch.o $(ENG_EXTRA)
+ENG_OBJ += build/seq_state.o
 ENG_OBJ += build/engine_stages.o   # ds41 (WP5): the pipeline stages' windows (a model without stages compiles its stubs)
 PIC := -Xcompiler -fPIC
 build/kernels_p%.o: src/kernels.cu $(STAMPS)
@@ -333,7 +342,7 @@ lab: bin/fnx_lab bin/fnx_hold build/libfnx_lab.so
 # (tools/lab_proto.hpp). A new hash names a new stamp file, which rebuilds both objects. A count other than 3 joins the
 # hash (a two-card worker refuses a three-card holder); three cards' hash is the sources' alone, so prod's holder
 # stamp follows only the loader's code
-LOADER_SRC := src/model.cpp src/model.hpp src/ple_io.cpp src/ple_io.hpp src/card_split.hpp src/ff_split.hpp src/ff_split_gguf.hpp src/kv_capacity.hpp src/gguf.cpp src/gguf.hpp src/store.cpp src/store.hpp tools/lab_proto.hpp
+LOADER_SRC := src/model.cpp src/model.hpp src/ple_io.cpp src/ple_io.hpp src/card_split.hpp src/ff_split.hpp src/ff_split_gguf.hpp src/kv_capacity.hpp src/pipe_chan.hpp src/pipe_state.hpp src/gguf.cpp src/gguf.hpp src/store.cpp src/store.hpp tools/lab_proto.hpp
 $(if $(filter-out $(wildcard $(LOADER_SRC)),$(LOADER_SRC)),$(error loader sources missing: $(filter-out $(wildcard $(LOADER_SRC)),$(LOADER_SRC))))
 LOADER_REV := $(shell { cat $(LOADER_SRC); [ $(FNX_NCARD) = 3 ] || echo ncard $(FNX_NCARD); } | sha1sum | cut -c1-16)
 build/loader_rev.$(LOADER_REV):

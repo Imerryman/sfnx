@@ -1395,6 +1395,7 @@ void Engine::mtp_attach(const Mtp& mtp) {
         mtp_ = &mtp;
         return;
     }
+    const int draft_slot = kv_layers().draft_slot();   // reject an absent slot before allocating any draft buffers
     if (mtp.cards.size() != (size_t) NCARD) throw std::runtime_error("mtp_attach: the draft layer is not on every card");
     mtp_ = &mtp;
     for (int c = 0; c < NCARD; ++c) {
@@ -1409,7 +1410,7 @@ void Engine::mtp_attach(const Mtp& mtp) {
         b.mtp_hn = dalloc<float>((size_t) MAXT * D);
         b.mtp_h2 = dalloc<float>((size_t) MAXT * D);
         b.mtp_R = dalloc<float>((size_t) MAXT * D);
-        b.mtp_kc = b.pool + (size_t) (kv_layers().count() - 1) * kvp_slot(c);   // the draft layer: the pool's last slot
+        b.mtp_kc = b.pool + (size_t) draft_slot * kvp_slot(c);   // the draft layer: the pool's last slot
         b.mtp_vc = b.mtp_kc + kvp_rows_halves(c, kv_q8());
         b.lanes[0].mtp_ring = dalloc<uint16_t>((size_t) qsa_ring_rows() * 128);   // lanes after 0 carry theirs in their blocks
         b.mtp_qsa_ring = b.lanes[(size_t) cur_].mtp_ring;

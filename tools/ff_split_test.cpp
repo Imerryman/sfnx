@@ -8,6 +8,8 @@
 //      VRAM for anything still gives every card a block, the maximum holds.
 // Exit 0 when all pass; each failure printed.
 #include <cmath>
+#include <unistd.h>
+#include <sys/wait.h>
 #include <cstdio>
 #include <string>
 #include <vector>
@@ -55,6 +57,22 @@ static void show(const char* what, const SplitBudget& b, const SplitChoice& ch) 
 }
 
 int main() {
+    // Each child derives the actual cached stage table from its environment, before any parent table is read.
+    for (int side : {0,1,2}) {
+        const pid_t pid=fork();
+        if(pid==0) {
+            unsetenv("FNX_STAGES");
+            unsetenv("FNX_LAYERS");
+            setenv("FNX_PIPE_SHM","/dev/shm/ff_split_config_test",1);
+            if(side) setenv("FNX_LAYERS",(side==1 ? "0,34" : "34,"+std::to_string(NL)).c_str(),1);
+            const auto e=split_env(8192,6,true);
+            const bool ok=e.max_ctx==8192 && e.lanes==6 && e.layer_lo==(side==2 ? 34 : 0) &&
+                e.layer_hi==(side==1 ? 34 : NL) && e.head==(side!=1);
+            _exit(ok ? 0 : 1);
+        }
+        int status=0;
+        check(pid>0 && waitpid(pid,&status,0)==pid && WIFEXITED(status) && WEXITSTATUS(status)==0,"split_env derives real process layer/head ownership");
+    }
     {
         std::map<std::string, Tensor> tensors;
         auto add = [&](const std::string& name, size_t bytes) { Tensor t; t.nbytes = bytes; tensors.emplace(name, t); };

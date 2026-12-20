@@ -28,6 +28,7 @@
 #include "../src/model.hpp"
 #include "../src/pipe.hpp"
 #include "../src/pipe_remote.hpp"
+#include "../src/pipe_state.hpp"
 
 #if FNX_27B || FNX_NANO || FNX_DS41
 #error "sfnx_stage: Flash-Next's engine (fnx, 35b) only"
@@ -201,13 +202,7 @@ int main(int argc, char** argv) {
                     break;
                 }
                 case fnx::PK_SAVE: {
-                    const uint64_t id = c.get_u64();
-                    const int kv = c.get();
-                    c.done();
-                    states[id] = eng().save_state(kv != 0);
-                    fnx::PipeMsg saved;
-                    saved.put_u64(states[id]->total());
-                    r->chan.reply(fnx::PK_SAVED, num, saved);
+                    fnx::pipe_save_reply(*r, num, c, states, [&](bool kv) { return eng().save_state(kv); });
                     break;
                 }
                 case fnx::PK_LOAD: {

@@ -422,7 +422,7 @@ static void served_steps() {
         q.drain(settle);
         if (serial != settled) throw std::runtime_error("served: stop left a window");
     }
-    std::puts("served steps: persistent 2/4/6-lane groups, prompt/park/state/cancel/stop barriers and page shortage: ok");
+    std::puts("served queue: persistent 2/4/6-lane groups, explicit drains and shortage: ok (real Server boundaries: sfnx_server_test)");
 }
 
 int main() {

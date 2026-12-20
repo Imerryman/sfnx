@@ -1,5 +1,6 @@
 // Page addressing for every possible two-process cut, both row formats, and shuffled per-lane tables. CPU only.
 #include "../src/kv_capacity.hpp"
+#include "../src/kernels.hpp"
 #include <cstdio>
 #include <stdexcept>
 #include <vector>
@@ -54,11 +55,22 @@ int main() {
         int all = 1;
         for (int l = 0; l < NL; ++l) all += is_attn(l);
         check(full.count() == all);
+#if !FNX_NANO && !FNX_DS41 && !FNX_27B
+        check(full.count() == KVP_SLOTS);
+        for (bool q8 : {false, true}) for (int c=0;c<NCARD;++c) {
+            check(kvp_page(c,q8) == kvp_page(0,q8));
+            check(kvp_page(c,q8) == (size_t) full.count() * kvp_slot(c,q8));
+        }
+#endif
         saved_spans(full);
         for (int cut = 1; cut < NL; ++cut) {
             const KvLayerSlots first{0, cut, false}, last{cut, NL, true};
             check(kv_pipeline_slots(first.lo, first.hi) == kv_pipeline_slots(last.lo, last.hi));
             check(kv_pipeline_slots(first.lo, first.hi) == std::max(first.count(), last.count()));
+            bool refused=false;
+            try { (void) first.draft_slot(); } catch(const std::runtime_error&) { refused=true; }
+            check(refused);
+            check(last.draft_slot()==last.count()-1);
             for (const auto k : {first, last}) {
                 saved_spans(k);
                 for (bool q8 : {false, true}) {

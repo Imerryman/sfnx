@@ -1,0 +1,54 @@
+// Include the production Server itself. Only model/Engine/Session/BatchDecoder execution is instrumented.
+#define SFNX_SERVER_TEST
+#include "sfnx.cpp"
+#include <unistd.h>
+
+static void check(bool ok,const char* message) { if(!ok) throw std::runtime_error(message); }
+struct Capture {
+    FILE* file=std::tmpfile(); int saved=dup(STDOUT_FILENO);
+    Capture() { std::fflush(stdout); dup2(fileno(file),STDOUT_FILENO); }
+    std::string read() { std::fflush(stdout); std::rewind(file); std::string out; char b[512]; while(std::fgets(b,sizeof b,file)) out+=b; return out; }
+    ~Capture() { std::fflush(stdout); dup2(saved,STDOUT_FILENO); close(saved); std::fclose(file); }
+};
+struct Fixture {
+    Args args;
+    fnx::Model model;
+    fnx::Engine engine;
+    Input input;
+    std::unique_ptr<Server> server;
+    Fixture() {
+        args.batch=3;
+        server=std::make_unique<Server>(args,model,engine,input);
+        for(int i=0;i<2;++i) {
+            auto& sl=server->slots[i]; sl.decoding=true; sl.seq=i+1; sl.max_new=100; sl.produced=1;
+            sl.bl.lane=sl.lane; sl.t0=std::chrono::steady_clock::now();
+        }
+        engine.histories[2]={11,12};
+    }
+    void launch() { server->decode_step(); check(engine.tickets.size()==2,"real Server did not launch both groups"); }
+    void idle() { engine.idle("test: state/checkpoint after Server boundary"); check(server->pipe.empty(),"Server left FIFO pending"); }
+};
+int main() {
+    try {
+        { Fixture f; f.launch(); check(f.server->best_slot({11,12,13},2)==2,"prefix selection"); f.idle(); }
+        { Fixture f; f.launch(); f.engine.available=0; check(f.server->make_room(1,-1),"park did not make room"); f.idle(); check(f.engine.parks==1,"real idle session not parked"); }
+        { Fixture f; f.launch(); f.engine.lent=true; f.server->slots[2].idle_since=std::chrono::steady_clock::now()-IDLE_PARK;
+          f.server->upkeep(); f.idle(); check(f.engine.reclaims==1 && f.engine.parks==1,"arena upkeep did not park/reclaim"); }
+        { Fixture f; f.launch(); f.server->progress(2,3)(10,20); f.idle(); check(f.engine.commits.size()==3,"prompt progress should settle/relaunch then drain"); }
+        { Fixture f; f.launch(); GenReq r; r.slot=2; r.seq=3; r.max_new=1; r.ids={11,12,13}; f.server->admit(r); f.idle(); }
+        { Fixture f; f.launch(); GenReq r; r.seq=3; r.max_new=1; r.ids={11,12,13}; f.server->solo(r); f.idle(); }
+        { Fixture f; f.launch(); f.input.bstop_upto[0]=1; f.server->decode_step(); f.idle(); check(!f.server->slots[0].decoding,"BSTOP not finished"); }
+        for(bool quit:{false,true}) {
+            Fixture f; f.launch(); if(quit) { std::istringstream commands("QUIT\n"); f.input.run(commands); } else f.input.eof=true;
+            f.server->run(); f.idle(); check(f.engine.commits.size()==2,"QUIT/EOF did not commit both groups");
+        }
+        { Fixture f; f.launch(); f.engine.histories[0].resize(190); f.engine.histories[1].resize(190);
+          f.engine.available=0; f.engine.queried_pending.clear(); f.server->decode_step(); f.idle();
+          check(std::find(f.engine.queried_pending.begin(),f.engine.queried_pending.end(),1)!=f.engine.queried_pending.end(),"shortage not tested with other group in flight");
+          check(f.engine.commits==std::vector<int>({1,2}),"shortage relaunched or failed to drain other group"); }
+        { Capture output; Fixture f; f.launch(); f.engine.eos=true; f.engine.after_settle=[&]{f.input.bstop_upto[0]=1;};
+          f.server->decode_step(); f.idle(); check(!f.server->slots[0].decoding,"terminal group not finished");
+          check(output.read().find("BDONE 0 2 stop ")!=std::string::npos,"EOS must precede concurrent cancellation as on sequential path"); }
+        std::puts("sfnx_server_test: real Server prefix/park/arena/prompt/admission/solo/BSTOP/QUIT/EOF and shortage-with-peer barriers: ok");
+    } catch(const std::exception& ex) { std::fprintf(stderr,"sfnx_server_test: %s\n",ex.what()); return 1; }
+}

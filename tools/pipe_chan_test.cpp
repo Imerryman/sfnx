@@ -229,6 +229,10 @@ int main() {
         }
         check(refused, "a process of another pair does not attach");
         std::printf("another pair's id: %s\n", refused ? "ok" : "FAIL");
+        a.hdr()->version = PIPE_SHM_VERSION - 1;
+        bool mixed=false;
+        try { PipeChan old; old.attach(path,10,1); } catch(const std::exception&) { mixed=true; }
+        check(mixed,"mixed protocol versions must not attach");
     }
     unlink(path.c_str());
     std::printf(fails ? "pipe_chan_test: %d failure(s)\n" : "pipe_chan_test: ok\n", fails);

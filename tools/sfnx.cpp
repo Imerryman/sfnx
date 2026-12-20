@@ -41,10 +41,14 @@
 #include <thread>
 #include <vector>
 
+#ifdef SFNX_SERVER_TEST
+#include "sfnx_server_fake.hpp"
+#else
 #include "../src/batch.hpp"
 #include "../src/engine.hpp"
-#include "../src/env.hpp"
 #include "../src/session.hpp"
+#endif
+#include "../src/env.hpp"
 #include "sfnx_input.hpp"
 #include "serve_sched.hpp"
 
@@ -420,8 +424,9 @@ struct Server {
         for (size_t r = 0; r < rows.size(); ++r) {
             const int i = rows[r];
             const Slot& sl = slots[(size_t) i];
-            if (slot_stopped(i) || got[r].eos || sl.produced >= sl.max_new)
-                pipe_done.emplace_back(i, slot_stopped(i) ? fnx::Finish::cancel : got[r].eos ? fnx::Finish::stop : fnx::Finish::length);
+            if (got[r].eos) pipe_done.emplace_back(i, fnx::Finish::stop);
+            else if (sl.produced >= sl.max_new || slot_stopped(i))
+                pipe_done.emplace_back(i, slot_stopped(i) ? fnx::Finish::cancel : fnx::Finish::length);
         }
     }
 
@@ -1153,6 +1158,7 @@ void check_test_prompt() {
 
 }  // namespace
 
+#ifndef SFNX_SERVER_TEST
 int main(int argc, char** argv) {
     Args a;
     try {
@@ -1218,3 +1224,5 @@ int main(int argc, char** argv) {
     std::fflush(stdout);
     std::_Exit(0);
 }
+
+#endif

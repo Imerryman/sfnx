@@ -5,6 +5,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <utility>
+#include <stdexcept>
 #include <vector>
 #include "model.hpp"
 
@@ -16,6 +17,10 @@ struct KvLayerSlots {
         int n = draft;
         for (int l = lo; l < hi; ++l) n += is_attn(l);
         return std::max(1, n); // even a stage with only recurrent layers needs pages for its lane blocks
+    }
+    int draft_slot() const {
+        if (!draft) throw std::runtime_error("mtp_attach: this process owns no draft K/V slot");
+        return count() - 1;
     }
     int slot(int layer) const {
         if (layer < lo || layer >= hi || !is_attn(layer)) return -1;

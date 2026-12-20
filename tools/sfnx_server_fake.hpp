@@ -1,0 +1,111 @@
+// Instrumented backend for sfnx_server_test only. The Server, stdin parser and FIFO are production code.
+#pragma once
+#include <map>
+#include <deque>
+namespace fnx {
+constexpr int N = 8, MAXT = 16, KVP_POS = 192;
+inline double rope_scale() { return 1; }
+inline bool staged() { return true; }
+inline int stage_slots() { return 2; }
+enum class BatchDrafts { off, lookup, mtp };
+inline BatchDrafts batch_drafts() { return BatchDrafts::mtp; }
+struct Refused : std::runtime_error { using std::runtime_error::runtime_error; };
+struct Model { int vocab = 300000, ple_image = 0; };
+struct Sampling {
+    float temperature=0, top_p=1, min_p=0, pen_repeat=1, pen_freq=0, pen_present=0;
+    int top_k=0, pen_last_n=64;
+    std::optional<uint64_t> seed;
+};
+enum class Finish { stop, length, cancel };
+inline const char* finish_name(Finish f) { return f==Finish::stop ? "stop" : f==Finish::cancel ? "cancel" : "length"; }
+struct GenStats {
+    int prompt_tokens=0, reused=0, generated=0, rounds=0, lookup_rounds=0;
+    double prompt_ms=0, decode_ms=0;
+    long drafts_accepted=0, drafts_offered=0;
+};
+struct Engine {
+    static constexpr int PEN_CAP=4096, IMAGE_TOK=1<<30;
+    struct Image { int cell,n,nx,ny; const float* rows; };
+    struct Penalties { struct Row {}; std::vector<Row> rows; };
+    struct SeqState { std::vector<int> tokens; };
+    std::vector<std::vector<int>> histories{{}};
+    std::vector<int> pages{1};
+    std::deque<int> tickets;
+    std::vector<int> commits, queried_pending;
+    std::vector<std::string> actions;
+    std::function<void()> after_settle;
+    int current=0, available=100, serial=0, parks=0, reclaims=0;
+    bool lent=false, eos=false;
+    unsigned long long captures_solo=0,captures_batched=0,captures_draft=0;
+    double captures_ms=0;
+    std::function<void(int,int)> on_pool_short;
+    void idle(const std::string& op) {
+        if (!tickets.empty()) throw std::runtime_error(op + ": pending window at state access");
+        actions.push_back(op);
+    }
+    int add_lane() { idle("add_lane"); histories.emplace_back(); pages.push_back(1); return histories.size()-1; }
+    int lane() const { return current; }
+    void use_lane(int i) { idle("use_lane"); current=i; }
+    const std::vector<int>& history() { idle("history"); return histories.at(current); }
+    const std::vector<int>& lane_history(int i) { idle("lane_history"); return histories.at(i); }
+    int lane_pos(int i) const { return histories.at(i).size(); }
+    int lane_pages(int i) const { return pages.at(i); }
+    int free_pages() { queried_pending.push_back(tickets.size()); return available; }
+    std::vector<int> arena_lent() const { return {lent ? 1 : 0}; }
+    void arena_reclaim() { idle("arena_reclaim"); ++reclaims; }
+    void warm_graphs() { idle("warm"); }
+    std::vector<unsigned> route_trace(size_t) { idle("route_trace"); return {}; }
+    std::vector<unsigned> route_counts() { idle("route_counts"); return {}; }
+    std::vector<int> step(const std::vector<int>& lanes,const std::vector<int>&) {
+        idle("step"); for (int i:lanes) histories[i].push_back(17); return std::vector<int>(lanes.size(),17);
+    }
+    std::vector<std::vector<std::pair<float,int>>> top_tokens(int n,const Penalties&) { idle("top"); return std::vector<std::vector<std::pair<float,int>>>(n,{{1,17}}); }
+};
+inline bool penalizes(const Sampling&) { return false; }
+inline void check_sampling(const Sampling&) {}
+inline Engine::Penalties::Row penalty_row(const std::vector<int>&,const Sampling&) { return {}; }
+inline int sample_token(const std::vector<std::pair<float,int>>& v,const Sampling&,std::mt19937_64&) { return v.front().second; }
+struct ReadHints { int keep=-1; bool cache=true; std::vector<Engine::Image> images; };
+struct CacheStats { int checkpoints=0,parked=0; size_t bytes=0; long evictions=0; };
+struct ConvCache { size_t budget=0; };
+struct Session {
+    Engine& e; int id;
+    Session(Engine& e,int,int,std::vector<int>,int,std::shared_ptr<ConvCache>,int id):e(e),id(id) {}
+    void park() { e.idle("park"); ++e.parks; e.available+=e.pages[id]; e.pages[id]=0; e.histories[id].clear(); }
+    std::shared_ptr<Engine::SeqState> unload() { e.idle("unload"); auto s=std::make_shared<Engine::SeqState>(); s->tokens=e.histories[id]; park(); return s; }
+    void reload(const Engine::SeqState& s) { e.idle("reload"); e.histories[id]=s.tokens; }
+    void clone_from(const Session&,size_t) { e.idle("clone"); }
+    size_t checkpoint_within(size_t) const { return 0; }
+    CacheStats cache_stats() const { return {}; }
+    void read(const std::vector<int>& ids,GenStats& st,const std::function<void(int,int)>& progress,const ReadHints&) {
+        e.idle("read-start"); if(progress) progress(ids.size(),ids.size()); e.idle("read-checkpoint"); st.prompt_tokens=ids.size();
+    }
+    Finish generate(int,const Sampling&,const std::function<void(int)>&,const std::atomic<bool>*,GenStats&) { e.idle("generate"); return Finish::length; }
+};
+struct BatchLane {
+    int lane=-1; long accepted=0,offered=0;
+    std::vector<int> ctx,drafts;
+    int rows() const { return 1+drafts.size(); }
+    void cut(int n) { if ((int)drafts.size()>=n) drafts.resize(n-1); }
+    void start(int i,const Sampling&,const std::mt19937_64&,std::vector<int> v) { lane=i; ctx=std::move(v); }
+};
+struct BatchDecoder {
+    Engine& e;
+    BatchDecoder(Engine& e,int,int,std::vector<int>,BatchDrafts):e(e) {}
+    struct Pending { int ticket; std::vector<BatchLane*> lanes; };
+    struct Emitted { int n; bool eos; };
+    static void fit(const std::vector<BatchLane*>&) {}
+    Pending launch(const std::vector<BatchLane*>& lanes) {
+        if(e.tickets.size()==2) throw std::runtime_error("too many pending groups");
+        int id=++e.serial; e.tickets.push_back(id); return {id,lanes};
+    }
+    std::vector<Emitted> settle(Pending& p,const std::vector<int>&,const std::function<void(int,int)>& emit) {
+        if(e.tickets.empty() || e.tickets.front()!=p.ticket) throw std::runtime_error("non-FIFO commit");
+        e.tickets.pop_front(); e.commits.push_back(p.ticket);
+        for(size_t i=0;i<p.lanes.size();++i) { e.histories[p.lanes[i]->lane].push_back(17); emit(i,17); }
+        if(e.after_settle) e.after_settle();
+        return std::vector<Emitted>(p.lanes.size(),{1,e.eos});
+    }
+    std::vector<Emitted> window(const std::vector<BatchLane*>& lanes,const std::vector<int>& lim,const std::function<void(int,int)>& emit) { auto p=launch(lanes); return settle(p,lim,emit); }
+};
+} // namespace fnx

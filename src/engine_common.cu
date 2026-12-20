@@ -1,5 +1,6 @@
 // The parts of the Engine (engine.hpp) that do not depend on the model, for every model's build: see engine_parts.hpp.
 #include "engine_parts.hpp"
+#include "pipe_state.hpp"
 #include "env.hpp"
 #include "pipe.hpp"
 #include "pipe_remote.hpp"   // ds41 WP5b
@@ -495,24 +496,6 @@ void Engine::stop_remote() {
     remote_->chan.wait([&] { return pipe_ld(&remote_->chan.hdr()->done) >= n; }, "last stage stop", 60);
 }
 
-size_t Engine::SeqState::total() const {
-    size_t t = remote_bytes;
-    for (size_t b : bytes) t += b;
-    return t;
-}
-
-Engine::SeqState::~SeqState() {
-    for (void* p : host) std::free(p);
-    if (remote && remote_id) {   // ds41 WP5b: the last stage's copy freed there too
-        try {
-            PipeMsg m;
-            m.put_u64(remote_id);
-            remote->post(PK_DROP, m);
-        } catch (...) {   // the other process is gone: nothing to free there
-        }
-    }
-}
-
 void stage_copy(CardBuf& b, const std::vector<std::pair<char*, size_t>>& pieces, char* host, size_t total, bool to_host) {
     if (!b.stage[0]) {
         for (int k = 0; k < 2; ++k) {
@@ -617,14 +600,7 @@ std::shared_ptr<Engine::SeqState> Engine::save_state(bool kv) {
         stage_copy(*cb_[c], pieces[(size_t) c], (char*) s->host[c], s->bytes[c], true);
     });
     if (remote_next()) {   // ds41 WP5b: the last stage's process keeps its layers' part under an id (freed with s)
-        PipeMsg m;
-        m.put_u64(remote_->next_id + 1);
-        m.put((int) kv);
-        s->remote_id = ++remote_->next_id;
-        s->remote = remote_;
-        PipeMsg saved = remote_->call(PK_SAVE, m, PK_SAVED);
-        s->remote_bytes = saved.get_u64();
-        saved.done();
+        pipe_save_remote(remote_, *s, kv);
     }
     return s;
 }

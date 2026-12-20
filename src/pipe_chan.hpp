@@ -31,7 +31,7 @@
 namespace fnx {
 
 constexpr uint64_t PIPE_SHM_MAGIC = 0x3270'6970'786e'6673ull;   // "sfnxpip2", little-endian
-constexpr uint32_t PIPE_SHM_VERSION = 1;
+constexpr uint32_t PIPE_SHM_VERSION = 2;
 
 // the command and result kinds (tools/sfnx_stage.cpp carries the commands out)
 enum PipeKind : uint32_t {
@@ -59,8 +59,8 @@ enum PipeKind : uint32_t {
     PK_DRAFTED,
     PK_TOPS,
     PK_FLOATS,
-    PK_SAVED,          // save_state: the last process's byte count
-    PK_READY,          // the last's engine made: its pool's context pages, a lane's block pages, its prompt chunk rows
+    PK_READY = 68,     // preserve the original result ordinal
+    PK_SAVED = 69,     // save_state: the last process's byte count (version 2)
 };
 
 // a message's payload: 32-bit words (ints, and floats by their bits)
