@@ -64,6 +64,7 @@ from front.frontend import (LATE_NOTE, ChatTemplate, Event, OutputParser, anthro
 
 
 from front.bounded_text import BoundedText  # noqa: E402
+from front.capture import RequestCapture  # noqa: E402
 from front.engine_limits import (CTX_SLACK, ENGINE_IDS, EOS_IDS, PARALLEL_MAX, PENALTY_LAST_N_DEFAULT,  # noqa: E402
                                  PENALTY_LAST_N_MAX, SEED_MAX, TOP_K_MAX)
 
@@ -2417,6 +2418,7 @@ class Service:
         # default: this box serves its LAN without an API key by choice, and the journal holds raw replies already;
         # "api_monitor": false (or --no-api-monitor) keeps nothing
         self.api_monitor = True
+        self.capture: RequestCapture | None = None      # config "capture": finished requests' tokens, off by default
         self.api_requests = collections.deque(maxlen=100)  # bounded I/O in memory; no headers or API keys
         self.request_trace = threading.local()
         self.history = collections.deque(maxlen=500)    # the last finished requests, newest last (GET /metrics)
@@ -3393,6 +3395,10 @@ class Service:
                                 "drafts_accepted": last.get("drafts_accepted")})
                             if trace is not None:               # the request details' timings, as the table has them
                                 trace["engine"] = dict(self.history[-1])
+                            if self.capture is not None:        # config "capture": queued for its writer, not written here
+                                self.capture.record(dict(self.history[-1], v=1, model=self.model, prompt=ids,
+                                                         out=raw_ids, sampling=sampling, max_new=max_new,
+                                                         live=len(self.live_reqs)))
                             t = self.totals
                             t["requests"] += 1
                             t["prompt_tokens"] += seen
@@ -4878,7 +4884,9 @@ CONFIG_KEYS = frozenset((
     "sampling", "reasoning_effort", "reasoning_budget_tokens", "reasoning_close_retry", "answer_room",
     "fit_max_tokens", "repeat_stop_tokens", "anthropic_thinking",
     # admission
-    "giveway_new_tokens"))
+    "giveway_new_tokens",
+    # offline: each finished request's prompt and output tokens to a directory (front/capture.py)
+    "capture"))
 # the "vision" section's keys (Vision.reader_args, vision_env and the CPU fallback read them)
 VISION_KEYS = frozenset(("exe", "cpu_exe", "mmproj", "model", "gpu", "threads", "max_tokens", "min_tokens",
                          "cuda_device"))
@@ -5313,6 +5321,13 @@ def main(argv=None) -> int:
     svc.answer_room = cfg.get("answer_room") is not False
     svc.reasoning_close_retry = cfg.get("reasoning_close_retry") is True    # #1053: opt-in, off by default
     StrataEngine.giveway_new = cfg.get("giveway_new_tokens") is True          # #656 by tokens to read: opt-in, off by default
+    try:                                                # each finished request's tokens to a directory: opt-in
+        svc.capture = RequestCapture.from_config(cfg.get("capture"))
+    except (ValueError, OSError) as e:
+        raise SystemExit(f"[sfnx] config {e}")
+    if svc.capture is not None:
+        print(f"[sfnx] capture: each finished request's prompt and output tokens go to {svc.capture.dir} "
+              f"(at most {svc.capture.max_bytes / (1 << 30):g} GiB; the oldest hours go first)", flush=True)
     if cfg.get("reasoning_effort") is not None:         # #1641: the thinking level of requests that name none
         try:
             svc.config_effort = clean_shared_defaults({"reasoning_effort": cfg["reasoning_effort"]}).get("reasoning_effort")
