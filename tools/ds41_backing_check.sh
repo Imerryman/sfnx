@@ -31,7 +31,8 @@ same() {   # same A B HI: every dump of A has a byte-identical dump of B
     local a=$1 b=$2 hi=$3 n=0 d=0 miss=0 first=""
     for f in "$a"-l*-p*.bin; do
         [ -e "$f" ] || { echo "$a: no dumps"; return 1; }
-        local rest=${f#"$a"-l} l=${rest%%-p*}
+        local rest=${f#"$a"-l}
+        local l=${rest%%-p*}
         [ "$l" -lt "$hi" ] || continue
         local g="$b-l$rest"; n=$((n + 1))
         if [ ! -e "$g" ]; then miss=$((miss + 1)); [ -n "$first" ] || first="$g missing"
