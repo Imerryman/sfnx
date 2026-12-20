@@ -61,7 +61,10 @@ void index_scores(const float* qi, const float* weights, const Row*, int ratio, 
 // output [T][k] in global position order, padded -1. n[T] <= stride.
 void top(const float* scores, const int* ids, const int* n, int stride, int k, int* selected, int T, cudaStream_t);
 // Layer 20: block maxima, newest visible block forced +inf; scratch [T][blocks].
-// blocks >= ceil(max visible/8), nblocks[T] is produced for top(k=2048).
+// need(): the caller sizes blocks >= ceil(max visible/8). pos is device-side, so nothing
+// here can check it: a smaller list is clamped to blocks (nb[T] = blocks, the newest
+// blocks drop out and the +inf pin is skipped), which drops candidates but never hands
+// top() a row count past its stride. nblocks[T] <= blocks feeds top(k=2048).
 void candidate_scores(const float* scores, const Row*, float* blockscores, int* nblocks, int stride, int blocks, int T,
                       cudaStream_t);
 // Expand sorted top-2048 blocks to global entries [T][16384], counts[T].

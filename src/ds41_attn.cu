@@ -341,13 +341,17 @@ __global__ void k_top(const float* scores, const int* ids, const int* n, int str
         out[size_t(t) * k + j] = chosen[j] == INT_MAX ? -1 : chosen[j];
 }
 __global__ void k_candidates(const float* scores, const Row* rows, float* bs, int* nb, int stride, int blocks) {
-    int t = blockIdx.y, b = blockIdx.x * blockDim.x + threadIdx.x, n = rows[t].pos + 1, N = (n + 7) / 8;
+    int t = blockIdx.y, b = blockIdx.x * blockDim.x + threadIdx.x, n = rows[t].pos + 1;
     if (b >= blocks)
         return;
+    // top() reads nb[t] <= stride elements per row of bs, and pos lives only on the
+    // device, so an under-sized blocks (below ceil(visible/8)) clamps the list to what
+    // fits: the newest blocks drop out instead of nb[t] running past every bs row.
+    int nblk = (n + 7) / 8, N = nblk < blocks ? nblk : blocks;
     float s = -INFINITY;
     for (int j = b * 8; j < min(n, (b + 1) * 8); ++j)
         s = fmaxf(s, scores[size_t(t) * stride + j]);
-    if (b == N - 1)
+    if (b == N - 1 && N == nblk) // the newest visible block, and only while it is in the list
         s = INFINITY;
     bs[size_t(t) * blocks + b] = s;
     if (!b)
