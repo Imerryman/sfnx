@@ -111,9 +111,19 @@ void Engine::stages_init() {
 // engine before, starts the links' flags and counters again (a flag left from the engine before could hold a number a
 // window of this one has), and sends its settings (PK_ENGINE): the last makes its engine with them (PK_READY, waited for
 // by remote_ready at the end of this engine's constructor)
+// the process's end (or a library's unload: a function's static, not atexit) stops the last stage's process too
+struct PipeFirst {
+    std::shared_ptr<PipeRemote> r;
+    ~PipeFirst() {
+        if (r) try {
+                r->post(PK_STOP, PipeMsg{});
+            } catch (...) {
+            }
+    }
+};
 static std::shared_ptr<PipeRemote>& pipe_first_remote() {
-    static std::shared_ptr<PipeRemote> r;
-    return r;
+    static PipeFirst f;
+    return f.r;
 }
 void Engine::remote_open() {
     const char* path = std::getenv("FNX_PIPE_SHM");
@@ -132,13 +142,6 @@ void Engine::remote_open() {
             L.res_bytes = std::max<int64_t>((int64_t) 16 << 20, ((int64_t) MAXT * m_.vocab * 4 + 4096) * 2 / 8 * 8 + 8);
             fr = std::make_shared<PipeRemote>();
             fr->chan.create(path, L, id);
-            // the process's end: the last stage's process stops too (run before the static above goes)
-            std::atexit([] {
-                if (std::shared_ptr<PipeRemote>& r = pipe_first_remote()) try {
-                        r->post(PK_STOP, PipeMsg{});
-                    } catch (...) {
-                    }
-            });
         }
         remote_ = fr;
     } else {
