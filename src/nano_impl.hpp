@@ -15,6 +15,10 @@
 #include "pf_ring_plan.hpp"
 #include "owned.hpp"
 
+// ds41 WP5: this model's engine runs pipeline stages (pipe.hpp; engine_stages.cu reads card_slot, CardBuf's slots and
+// hand-off members, PIPE_ROW_BYTES below)
+#define FNX_MODEL_STAGES 1
+
 namespace fnx {
 
 // a lane's state on one card: its page table, the GDP states and conv histories; the engine's current-lane pointers in
@@ -146,12 +150,23 @@ struct CardBuf {
     // step's h)
     float *mtp_cat = nullptr, *mtp_x = nullptr, *mtp_res = nullptr, *mtp_out = nullptr;
     void* mtp_catq = nullptr;
-    // the pipeline prototype (pipe.hpp): this window's number (uploaded with ctl), the hand-off's block count (card 0 of
-    // a stage that sends), the shared slots' flags and rows as this card addresses them
+    // ---- pipeline stages (pipe.hpp; ds41 WP5): the card's stage, its place in the stage's ring and the ring's cards
+    // (the window ring and the prompt ring are the stage's), the stage's layers [lo, hi); a window's outputs a slot each
+    // (stage_slots(); slot 0's are the buffers above, the others a window's rows), which card_slot points the buffers
+    // above at; the hand-off's window number (uploaded with ctl) and the send kernel's block count; the prompt path's
+    // chunk done on this card (by its link slot)
+    int sidx = 0, spos = 0, snc = NCARD, lo = 0, hi = NL;
+    struct SlotBufs {
+        float *hfin = nullptr, *head_logits = nullptr, *best_v = nullptr;
+        int* best_i = nullptr;
+        std::vector<float*> snap, hsnap;
+        cudaEvent_t ev0 = nullptr, ev1 = nullptr;
+    };
+    std::vector<SlotBufs> slots;
     int* pipe_seq = nullptr;
     unsigned* pipe_cnt = nullptr;
-    unsigned* pipe_flags = nullptr;
-    float* pipe_rows = nullptr;
+    cudaEvent_t pf_ev[2] = {nullptr, nullptr};
+    // ---- end pipeline stages
 };
 
 // what engine_common.cu reads of this model (engine_parts.hpp says what each is)
@@ -169,12 +184,21 @@ inline int hist_jobs(CopyJob*, const CardBuf&, const LaneDev*, size_t) { return 
 inline const float* draft_src(const CardBuf& b, bool from_main) { return from_main ? b.hfin : b.mtp_out; }
 constexpr bool MTP_HEAD_EVERY_ROW = false;
 inline unsigned* err_word(CardBuf& b) { return b.err; }
+// ---- pipeline stages (ds41 WP5): a window row's payload across stages (its three streams, pipe.cuh), and the card's
+// window outputs pointed at slot s's
+constexpr int PIPE_ROW_BYTES = NANO_ROW * (int) sizeof(float);
+inline void card_slot(CardBuf& b, int s) {
+    const CardBuf::SlotBufs& o = b.slots[(size_t) s];
+    b.hfin = o.hfin, b.head_logits = o.head_logits, b.best_v = o.best_v, b.best_i = o.best_i;
+    b.snap = o.snap, b.hsnap = o.hsnap;
+}
+// ---- end pipeline stages
 inline size_t state_floats(const CardW& w) { return (size_t) w.ngh * GK_ * GV; }
 inline const char* window_error(unsigned err, bool draft) {
     if (err & 1u) return "a ring sum timed out";
     if (err & 2u) return "a ring sum met a NaN or inf (or a value past fp16's range)";
     if (err & 16u) return draft ? "the draft layer's logits hold a NaN or inf" : "the head's logits hold a NaN or inf";
-    if (err & 128u) return "the rows from the pipeline's stage before did not come (FNX_LAYERS, FNX_PIPE_SHM)";
+    if (err & 128u) return "the rows from the pipeline's stage before did not come (FNX_STAGES)";
     if (err) return "an error bit no message names";
     return nullptr;
 }

@@ -8,6 +8,7 @@
 #include "env.hpp"
 #include "peer_probe.hpp"
 #include "pf_common.cuh"
+#include "pipe.cuh"
 #include "pipe.hpp"
 
 #include <cuda_runtime.h>
@@ -67,7 +68,9 @@ void sum_cards(CardBuf& b, int width, int T, const int* ctl, int call) {
     if (width < 1 || width > NANO_RW || width > NANO_BO || T < 1 || T > NANO_PFR)
         throw std::runtime_error("sum_cards: width " + std::to_string(width) + " or rows " + std::to_string(T) + " out of range");
     ring_call_check(call, "sum_cards");
-    k_nano_ring<<<NR_BLOCKS, 256, 0, b.st>>>(b.r3, b.bo, width, NANO_BO, T, (const unsigned*) (ctl + 1), call);
+    // the card's ring: its pipeline stage's cards (every card without stages); a stage of one card has nothing to sum
+    if (b.snc < 2) return;
+    nano_ring_launch(b.snc, b.r3, b.bo, width, NANO_BO, T, (const unsigned*) (ctl + 1), call, b.st);
     ck(cudaGetLastError(), "nano ring");
 }
 
@@ -217,67 +220,15 @@ void latent_up(CardBuf& b, const LayerW& L, int T, float eps) {
     mv(b, L.lat_up, b.latq, b.lato, N, T);
 }
 
-// the pipeline prototype's hand-off (pipe.hpp). The sending stage's card 0 after its last block, that block's pending
-// write folded into the streams (nano_hc without a read, the same arithmetic the next block's read would do first): each
-// row's three streams into the window's slot of the shared host memory; the last block to finish (each block's stores
-// fenced at system scope before it counts) stores the window's number in the slot's flag, a release at system scope
-__global__ void nano_pipe_send_k(const float* Rs, float* rows, unsigned* flags, const int* seq, int T, unsigned* count) {
-    const unsigned s = (unsigned) *seq;
-    float4* dst = (float4*) (rows + (size_t) (s % PIPE_SLOTS) * MAXT * PIPE_ROW);
-    const float4* src = (const float4*) Rs;
-    const int n4 = T * PIPE_ROW / 4;
-    for (int e = blockIdx.x * blockDim.x + threadIdx.x; e < n4; e += gridDim.x * blockDim.x) dst[e] = src[e];
-    __threadfence_system();
-    __syncthreads();
-    if (threadIdx.x == 0 && atomicAdd(count, 1u) + 1u == gridDim.x) {
-        *count = 0u;
-        __threadfence_system();
-        unsigned* f = flags + (s % PIPE_SLOTS) * 32;
-        asm volatile("st.release.sys.u32 [%0], %1;" ::"l"(f), "r"(s) : "memory");
-    }
+// ---- pipeline stages (ds41 WP5): the hand-off's payload (pipe.cuh), a row's three streams with the last block's pending
+// write folded in (nano_hc without a read: the same arithmetic the next block's read would do first)
+PipeRow nano_pipe_row(CardBuf& b) {
+    PipeRow r;
+    r.add(b.Rs, NANO_ROW * (int) sizeof(float), (long long) NANO_ROW * sizeof(float));
+    return r;
 }
-// the receiving stage's cards before their first block: the window's rows from its slot once its flag holds the window's
-// number (an acquire at system scope), into the streams; a flag that does not come in PIPE_WAIT_S sets PIPE_ERR and
-// leaves the streams as they were (the window runs to its end, verify throws)
-__global__ void nano_pipe_recv_k(const unsigned* flags, const float* rows, float* Rs, const int* seq, int T, unsigned* err) {
-    __shared__ int ok;
-    const unsigned s = (unsigned) *seq;
-    if (threadIdx.x == 0) {
-        const unsigned* f = flags + (s % PIPE_SLOTS) * 32;
-        unsigned long long t0, t;
-        asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t0));
-        ok = 0;
-        for (;;) {
-            unsigned v;
-            asm volatile("ld.acquire.sys.u32 %0, [%1];" : "=r"(v) : "l"(f) : "memory");
-            if (v == s) {
-                ok = 1;
-                break;
-            }
-            asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t));
-            if (t - t0 > PIPE_WAIT_S * 1000000000ull) {
-                atomicOr(err, PIPE_ERR);
-                break;
-            }
-            __nanosleep(128);
-        }
-    }
-    __syncthreads();
-    if (!ok) return;
-    const float4* src = (const float4*) (rows + (size_t) (s % PIPE_SLOTS) * MAXT * PIPE_ROW);
-    float4* dst = (float4*) Rs;
-    const int n4 = T * PIPE_ROW / 4;
-    for (int e = blockIdx.x * blockDim.x + threadIdx.x; e < n4; e += gridDim.x * blockDim.x) dst[e] = __ldcv(src + e);
-}
-static_assert(PIPE_ROW == NANO_ROW && PIPE_ROW % 4 == 0, "the hand-off carries a window row's three streams, in float4s");
-void nano_pipe_send(CardBuf& b, int T) {
-    nano_pipe_send_k<<<64, 256, 0, b.st>>>(b.Rs, b.pipe_rows, b.pipe_flags, b.pipe_seq, T, b.pipe_cnt);
-    ck(cudaGetLastError(), "pipe send");
-}
-void nano_pipe_recv(CardBuf& b, int T) {
-    nano_pipe_recv_k<<<64, 256, 0, b.st>>>(b.pipe_flags, b.pipe_rows, b.Rs, b.pipe_seq, T, b.err);
-    ck(cudaGetLastError(), "pipe receive");
-}
+static_assert(PIPE_ROW_BYTES == NANO_ROW * (int) sizeof(float), "a window row crosses as its three streams");
+// ---- end pipeline stages
 
 // a card's row buffers (NANO_PFR rows: a window's or a prompt chunk's), its streams, scratch and ring buffers: the
 // engine's own set and, for a prompt pass's second chunk, its twin (cbh_)
@@ -344,12 +295,13 @@ void alloc_rows(CardBuf* b, const CardW& w, int max_ctx, int c) {
             ck(cudaEventCreateWithFlags(&e, cudaEventDisableTiming), "event");
             own_event(e);
         }
-        {   // zeroed flags: a wait passes on any flag at or past its number
+        const int nc = stage_cards(c);   // the card's ring: its pipeline stage's cards (every card without stages)
+        if (nc > 1) {   // zeroed flags: a wait passes on any flag at or past its number
             CardBuf::PfRing& r = b->pfr;
-            const size_t share = (size_t) (NANO_PFR + NCARD - 1) / NCARD * NANO_BO;
+            const size_t share = (size_t) (NANO_PFR + nc - 1) / nc * NANO_BO;
             r.send = dalloc<__half>(share);
             for (int k = 0; k < 2; ++k) {
-                for (int h = 0; h < NCARD - 1; ++h) r.in[h][k] = dalloc<__half>(share);
+                for (int h = 0; h < nc - 1; ++h) r.in[h][k] = dalloc<__half>(share);
                 r.ag[k] = dalloc<__half>((size_t) NANO_PFR * NANO_BO);
             }
             r.flags = dalloc<unsigned>(2 * PF_RING_STEPS);
@@ -380,9 +332,11 @@ void alloc_rows(CardBuf* b, const CardW& w, int max_ctx, int c) {
             const size_t ws = (size_t) 8 << 20;
             ckb(cublasSetWorkspace(b->blas, dalloc<uint8_t>(ws), ws), "workspace");
         }
-        b->r3.card = c;
-        b->r3.in = dalloc<unsigned long long>(nr_in_words());
-        b->r3.ag = dalloc<unsigned long long>(nr_ag_words());
+        b->r3.card = stage_pos(c);
+        if (nc > 1) {
+            b->r3.in = dalloc<unsigned long long>(nr_in_words(nc));
+            b->r3.ag = dalloc<unsigned long long>(nr_ag_words());
+        }
         b->r3.err = b->err;
 }
 
@@ -406,15 +360,18 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
         const CardW& w = m.cards[(size_t) c];
         CardBuf* b = new CardBuf();
         b->dev = w.dev;
+        // its place in the pipeline's stage table (pipe.hpp; without FNX_STAGES one stage of every card and block)
+        const Stage& sg = stages().of_card(c);
+        b->sidx = stage_of(c), b->spos = stage_pos(c), b->snc = sg.nc, b->lo = sg.lo, b->hi = sg.hi;
         ck(cudaSetDevice(w.dev), "cudaSetDevice");
-        for (int p = 0; p < NCARD; ++p)
+        for (int p = sg.c0; p < sg.c0 + sg.nc; ++p)   // its ring's cards: the stage's (no peer access crosses the sockets)
             if (p != c) {
                 const cudaError_t e = cudaDeviceEnablePeerAccess(p, 0);
                 if (e != cudaSuccess && e != cudaErrorPeerAccessAlreadyEnabled) ck(e, "peer access");
                 cudaGetLastError();
             }
         alloc_rows(b, w, max_ctx, c);
-        b->head_logits = dalloc<float>((size_t) MAXT * (w.v1 - w.v0));
+        b->head_logits = dalloc<float>((size_t) MAXT * std::max(1, w.v1 - w.v0));   // (no vocabulary off the head's stage)
         b->best_v = dalloc<float>(MAXT);
         b->best_i = dalloc<int>(MAXT);
         b->am_keys = dalloc<unsigned long long>(MAXT);
@@ -424,11 +381,11 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
         b->hsnap.assign(NL, nullptr);
         const size_t snap_floats = (size_t) (MAXT - 1) * state_floats(w);
         int n_rec = 0;
-        for (int l = 0; l < NL; ++l) n_rec += is_attn(l) || !pipe_has(l) ? 0 : 1;   // a pipeline stage's GDP blocks (pipe.hpp)
+        for (int l = 0; l < NL; ++l) n_rec += is_attn(l) || !card_has(c, l) ? 0 : 1;   // its pipeline stage's GDP blocks (pipe.hpp)
         b->snap_block = dalloc<float>(snap_floats * n_rec);
         b->snap_block_bytes = snap_floats * n_rec * sizeof(float);
         for (int l = 0, k = 0; l < NL; ++l)
-            if (!is_attn(l) && pipe_has(l)) {
+            if (!is_attn(l) && card_has(c, l)) {
                 b->S[l] = dalloc<float>(state_floats(w));
                 b->chist[l] = dalloc<float>((size_t) 2 * 3 * w.conv_ch());
                 b->snap[l] = b->snap_block + snap_floats * k++;
@@ -436,17 +393,20 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
             }
         cb_.push_back(b);
     }
-    {   // every link carries a probe's stores before the ring's (src/peer_probe.hpp)
+    for (int s = 0; s < nstages(); ++s) {   // every link carries a probe's stores before the ring's (src/peer_probe.hpp): each stage's
+        const Stage& sg = stage(s);
+        if (sg.nc < 2) continue;   // a stage of one card has no ring
         std::vector<int> devs;
-        for (int c = 0; c < NCARD; ++c) devs.push_back(m.cards[(size_t) c].dev);
-        for (const std::string& line : peer_report(probe_peer_stores(devs), NCARD)) std::fprintf(stderr, "%s\n", line.c_str());
+        for (int c = sg.c0; c < sg.c0 + sg.nc; ++c) devs.push_back(m.cards[(size_t) c].dev);
+        for (const std::string& line : peer_report(probe_peer_stores(devs), sg.nc)) std::fprintf(stderr, "%s\n", line.c_str());
     }
-    // a prompt pass's second chunk: its own rows, scratch, stream and ring (none in a pipeline stage: no prompt path).
+    // a prompt pass's second chunk: its own rows, scratch, stream and ring (none with pipeline stages: a stage reads a chunk
+    // while the stage after reads the chunk before).
     // FNX_NANO_TWINS=0: none either, a pass reads one chunk (~1 GiB a card less: the full model on four cards, two of
     // them 16 GB, leaves the K/V pool too little beside the twins)
     const long long twins = env_int("FNX_NANO_TWINS", 1);
     if (twins != 0 && twins != 1) throw std::runtime_error("FNX_NANO_TWINS: 0 or 1, got " + std::to_string(twins));
-    for (int c = 0; c < NCARD && !pipe_stage() && twins == 1; ++c) {
+    for (int c = 0; c < NCARD && !staged() && twins == 1; ++c) {
         CardBuf* t = new CardBuf();
         own([t] { delete t; });   // after alloc_rows' own releases (they run in reverse)
         t->dev = m.cards[(size_t) c].dev;
@@ -454,44 +414,83 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
         alloc_rows(t, m.cards[(size_t) c], max_ctx, c);
         cbh_.push_back(t);
     }
-    if (env_flag("FNX_ROUTE_COUNT")) {   // card 0's picks, both sets' (a pass's second chunk counts on its twin)
-        ck(cudaSetDevice(cb_[0]->dev), "cudaSetDevice");
-        unsigned* rc = dalloc<unsigned>((size_t) 2 * NL * NEXP);
-        ck(cudaMemset(rc, 0, (size_t) 2 * NL * NEXP * sizeof(unsigned)), "route counts");
-        cb_[0]->route_cnt = rc;
-        if (!cbh_.empty()) cbh_[0]->route_cnt = rc;
-    }
-    for (int c = 0; c < NCARD; ++c)
+    // card 0's picks, both sets' (a pass's second chunk counts on its twin); with pipeline stages each stage's first card's
+    if (env_flag("FNX_ROUTE_COUNT"))
+        for (int s = 0; s < nstages(); ++s) {
+            const int c = stage(s).c0;
+            ck(cudaSetDevice(cb_[c]->dev), "cudaSetDevice");
+            unsigned* rc = dalloc<unsigned>((size_t) 2 * NL * NEXP);
+            ck(cudaMemset(rc, 0, (size_t) 2 * NL * NEXP * sizeof(unsigned)), "route counts");
+            cb_[c]->route_cnt = rc;
+            if (!cbh_.empty()) cbh_[c]->route_cnt = rc;
+        }
+    for (int c = 0; c < NCARD; ++c)   // each ring: the card's stage's, the next card the stage's next (every card's without stages)
         for (auto* set : {&cb_, &cbh_}) {
-            if (set->empty()) continue;   // a pipeline stage's twins (none)
+            if (set->empty()) continue;   // no twins
             CardBuf& b = *(*set)[c];
-            const CardBuf& n = *(*set)[(c + 1) % NCARD];
+            if (b.snc < 2) continue;      // a stage of one card: no ring
+            const CardBuf& n = *(*set)[stage_next(c)];
             b.r3.next_in = n.r3.in;
             b.r3.next_ag = n.r3.ag;
             for (int k = 0; k < 2; ++k) {
-                for (int h = 0; h < NCARD - 1; ++h) b.pfr.nin[h][k] = n.pfr.in[h][k];
+                for (int h = 0; h < b.snc - 1; ++h) b.pfr.nin[h][k] = n.pfr.in[h][k];
                 b.pfr.nag[k] = n.pfr.ag[k];
             }
             b.pfr.nflags = n.pfr.flags;
             b.pfr.next_dev = n.dev;
-            b.pfr.plan = pf_ring_plan(NCARD, c);
+            b.pfr.plan = pf_ring_plan(b.snc, b.spos);
         }
-    // a pipeline stage's hand-off (pipe.hpp): its window number and block count on each card, the shared slots at the
-    // address every card uses (UVA); no prompt path
-    if (pipe_stage()) {
-        PipeShm* ps = pipe_shm();
-        for (CardBuf* b : cb_) {
+    // ---- pipeline stages (pipe.hpp; ds41 WP5): the hand-off's number and block count on each card, the prompt path's
+    // chunk events; a window's outputs a slot each (slot 0's: the buffers above), before the K/V pool takes what is left;
+    // the links between the stages (windows' rows: stages_init; prompt chunks': two slots of a chunk's rows)
+    if (staged()) {
+        const int ns = stage_slots();
+        for (int c = 0; c < NCARD; ++c) {
+            CardBuf* b = cb_[c];
+            const CardW& w = m.cards[(size_t) c];
             ck(cudaSetDevice(b->dev), "cudaSetDevice");
             b->pipe_seq = dalloc<int>(1);
             b->pipe_cnt = dalloc<unsigned>(1);
-            b->pipe_flags = &ps->flag[0][0];
-            b->pipe_rows = &ps->rows[0][0];
+            for (cudaEvent_t& e : b->pf_ev) {
+                ck(cudaEventCreateWithFlags(&e, cudaEventDisableTiming), "event");
+                own_event(e);
+            }
+            b->slots.resize((size_t) ns);
+            for (int k = 0; k < ns; ++k) {
+                CardBuf::SlotBufs& o = b->slots[(size_t) k];
+                if (k == 0) {
+                    o.hfin = b->hfin, o.head_logits = b->head_logits, o.best_v = b->best_v, o.best_i = b->best_i;
+                    o.snap = b->snap, o.hsnap = b->hsnap, o.ev0 = b->ev0, o.ev1 = b->ev1;
+                    continue;
+                }
+                o.hfin = dalloc<float>((size_t) MAXT * N);
+                o.head_logits = dalloc<float>((size_t) MAXT * std::max(1, w.v1 - w.v0));
+                o.best_v = dalloc<float>(MAXT);
+                o.best_i = dalloc<int>(MAXT);
+                o.snap.assign(NL, nullptr);
+                o.hsnap.assign(NL, nullptr);
+                for (int l = 0; l < NL; ++l)
+                    if (!is_attn(l) && card_has(c, l)) {
+                        o.snap[(size_t) l] = dalloc<float>((size_t) (MAXT - 1) * state_floats(w));
+                        o.hsnap[(size_t) l] = dalloc<float>((size_t) MAXT * 3 * w.conv_ch());
+                    }
+                for (cudaEvent_t* e : {&o.ev0, &o.ev1}) {
+                    ck(cudaEventCreate(e), "event");
+                    own_event(*e);
+                }
+            }
         }
-        std::fprintf(stderr, "nano: pipeline stage: blocks %d..%d%s%s, hand-off through %s\n", pipe_range().lo, pipe_range().hi - 1,
-                     pipe_first() ? ", embeds the tokens" : "", pipe_last() ? ", runs the head (and the draft block)" : "", std::getenv("FNX_PIPE_SHM"));
-    } else {
-        prefill_alloc();
+        pf_links_.clear();
+        for (int s = 0; s + 1 < nstages(); ++s)
+            pf_links_.push_back(pipe_link_alloc(2, NANO_PFR, PIPE_ROW_BYTES, stage(s).nc, [](void* p) { own_pinned(p); }));
+        stages_init();
+        for (int s = 0; s < nstages(); ++s)
+            std::fprintf(stderr, "nano: pipeline stage %d: cards %d-%d, blocks %d-%d%s%s\n", s, stage(s).c0, stage(s).c0 + stage(s).nc - 1, stage(s).lo,
+                         stage(s).hi - 1, s == 0 ? ", embeds the tokens" : "", s == nstages() - 1 ? ", runs the head and the draft block" : "");
+        std::fprintf(stderr, "nano: %d windows in flight at most (FNX_STAGE_SLOTS), the hand-off through page-locked host memory\n", ns);
     }
+    // ---- end pipeline stages
+    prefill_alloc();
     // the K/V pool: as many pages as every card's free VRAM holds beside FNX_KV_RESERVE_MIB (default 1024), at least the
     // whole context and the extra lanes' blocks. A page: NANO_PP positions of the eight MQA blocks and the draft block,
     // K, V and the indexer's key, f16 (every card holds all of it: 11.5 KB a position)
@@ -547,13 +546,15 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
 // the ring words' 16-bit tags (s27_ring3.cuh) wrap every 256 tags: every card idle, every buffer zeroed each time the
 // tags cross a multiple of 128, so no word left in a slot is 256 tags old
 void Engine::clear_rings() {
+    if (staged()) stage_drain();   // pipeline stages: every window in flight through every stage first (engine_stages.cu)
     for (CardBuf* b : cb_) {
         ck(cudaSetDevice(b->dev), "set");
         ck(cudaDeviceSynchronize(), "ring clear sync");
     }
     for (CardBuf* b : cb_) {
+        if (b->snc < 2) continue;   // a stage of one card: no ring
         ck(cudaSetDevice(b->dev), "set");
-        ck(cudaMemset(b->r3.in, 0, nr_in_words() * 8), "ring clear");
+        ck(cudaMemset(b->r3.in, 0, nr_in_words(b->snc) * 8), "ring clear");
         ck(cudaMemset(b->r3.ag, 0, nr_ag_words() * 8), "ring clear");
     }
     for (CardBuf* b : cb_) {
@@ -614,11 +615,15 @@ void Engine::ensure_pages_of(int lane, int n_pos) {
 // no routed-expert tallies yet
 std::vector<unsigned long long> Engine::probe_counts() const { return {}; }
 std::vector<unsigned> Engine::route_counts() const {
-    const CardBuf& b = *cb_[0];
-    if (!b.route_cnt) return {};
-    std::vector<unsigned> v((size_t) 2 * NL * NEXP);
-    ck(cudaSetDevice(b.dev), "set");
-    ck(cudaMemcpy(v.data(), b.route_cnt, v.size() * sizeof(unsigned), cudaMemcpyDeviceToHost), "route counts");
+    if (!cb_[0]->route_cnt) return {};
+    std::vector<unsigned> v((size_t) 2 * NL * NEXP, 0u);
+    for (int s = 0; s < nstages(); ++s) {   // each pipeline stage's first card counts its blocks' (card 0 every block's)
+        const CardBuf& b = *cb_[stage(s).c0];
+        std::vector<unsigned> one(v.size());
+        ck(cudaSetDevice(b.dev), "set");
+        ck(cudaMemcpy(one.data(), b.route_cnt, one.size() * sizeof(unsigned), cudaMemcpyDeviceToHost), "route counts");
+        for (size_t i = 0; i < v.size(); ++i) v[i] += one[i];
+    }
     return v;
 }
 std::vector<unsigned> Engine::route_trace(size_t) const { return {}; }
@@ -632,7 +637,7 @@ int Engine::lane_block_pages() const {
         const CardW& w = m_.cards[(size_t) c];
         size_t bytes = 256 * 64;   // alignment
         for (int l = 0; l < NL; ++l)
-            if (!is_attn(l) && pipe_has(l)) bytes += state_floats(w) * 4 + (size_t) 2 * 3 * w.conv_ch() * 4 + 512;
+            if (!is_attn(l) && card_has(c, l)) bytes += state_floats(w) * 4 + (size_t) 2 * 3 * w.conv_ch() * 4 + 512;
         const size_t page = NANO_PAGE * sizeof(__half);
         n = std::max(n, (int) ((bytes + page - 1) / page));
     }
@@ -640,7 +645,7 @@ int Engine::lane_block_pages() const {
 }
 
 int Engine::add_lane() {
-    if (!pending_.empty() || !rows_pending_.lanes.empty()) throw std::runtime_error("add_lane: a window is not committed");
+    if (!pending_.empty() || !rows_pending_.lanes.empty() || sync_rows_ || stage_busy()) throw std::runtime_error("add_lane: a window is not committed");
     const int n = lane_block_pages();
     std::vector<int> fr(free_pages_);
     std::sort(fr.begin(), fr.end());
@@ -673,7 +678,7 @@ int Engine::add_lane() {
         L.S.assign(NL, nullptr);
         L.chist.assign(NL, nullptr);
         for (int l = 0; l < NL; ++l)
-            if (!is_attn(l) && pipe_has(l)) {
+            if (!is_attn(l) && card_has(c, l)) {
                 L.S[l] = (float*) take(state_floats(w) * 4);
                 L.chist[l] = (float*) take((size_t) 2 * 3 * w.conv_ch() * 4);
             }
@@ -711,7 +716,7 @@ std::vector<std::pair<char*, size_t>> state_pieces(CardBuf& b, const CardW& w, b
                                                    const std::vector<int>& pages) {
     std::vector<std::pair<char*, size_t>> v;
     for (int l = 0; l < NL; ++l)
-        if (!is_attn(l) && pipe_has(l)) {
+        if (!is_attn(l) && l >= b.lo && l < b.hi) {   // its pipeline stage's GDP blocks (every one without stages)
             v.emplace_back((char*) b.S[l], state_floats(w) * sizeof(float));
             v.emplace_back((char*) (b.chist[l] + (size_t) hist_half * 3 * w.conv_ch()), (size_t) 3 * w.conv_ch() * sizeof(float));
         }
@@ -734,21 +739,23 @@ void Engine::enqueue_layers(int T, bool lanes, const GdnFn& gdn, bool dumps) { n
 // and TB on the twins (cbh_), enqueued step by step in turn, each set summing over its own ring: one chunk's sum
 // crosses the cards while the other computes. On each card the second chunk's mixer of a layer follows the first's
 // (pass_ev: it reads the state, history and K/V that one leaves).
-void Engine::nano_layers(int TA, int TB, bool lanes, const GdnFn& gdn, bool dumps, bool head) {
+void Engine::nano_layers(int TA, int TB, bool lanes, const GdnFn& gdn, bool dumps, bool head, int s_from, int s_to) {
     if (TA < 1 || TA > (lanes ? MAXT : NANO_PFR) || (head && TA > MAXT) || TB < 0 || TB > NANO_PFR || (TB && (lanes || head || dumps)))
         throw std::runtime_error("nano_layers: " + std::to_string(TA) + (TB ? " + " + std::to_string(TB) : std::string()) + " rows" +
                                  (head ? " with the head" : ""));
+    if (TB && staged()) throw std::runtime_error("nano_layers: with pipeline stages a pass reads one chunk (no twins)");
     const float eps = m_.eps;
     const int nk = TB ? 2 : 1;
     int call = 0, T = TA, half = -1;
     // stage marks: the pass's last chunk's (one chunk's marks a stage list)
     auto mk = [&](int c) { return half == 0 ? -1 : c; };
+    int c0 = 0, c1 = NCARD, dcard = 0;   // pipeline stages: the stage's cards; the one the dumps read (every card, card 0, without)
     auto each = [&](auto&& f) {
         for (int k = 0; k < nk; ++k) {
             T = k ? TB : TA;
             half = nk == 1 ? -1 : k;
             std::vector<CardBuf*>& set = k ? cbh_ : cb_;
-            for (int c = 0; c < NCARD; ++c) {
+            for (int c = c0; c < c1; ++c) {
                 ck(cudaSetDevice(set[c]->dev), "set");
                 f(c, *set[c], m_.cards[(size_t) c]);
             }
@@ -757,18 +764,20 @@ void Engine::nano_layers(int TA, int TB, bool lanes, const GdnFn& gdn, bool dump
         half = -1;
     };
     // a window's sums: the kernel ring (no host, within a graph); a prompt chunk's: the copy engines', which leaves the
-    // SMs to the other chunk's compute
+    // SMs to the other chunk's compute. The ring is the card's pipeline stage's (a stage of one card has nothing to sum)
     auto ring = [&](int c, CardBuf& b, int width) {
+        (void) c;
+        if (b.snc < 2) return;
         if (head) {
             sum_cards(b, width, T, b.ctl, call);
             return;
         }
         if (b.pfr.seq == UINT32_MAX) throw std::runtime_error("nano_layers: the prompt ring's sequence numbers ran out");
-        pf_ring_run(b.pfr, b.dev, c, b.bo, T, ++b.pfr.seq, b.err, b.st, width, NANO_BO);
+        pf_ring_run(b.pfr, b.dev, b.spos, b.bo, T, ++b.pfr.seq, b.err, b.st, width, NANO_BO, b.snc);
         ck(cudaGetLastError(), "prompt ring");
     };
     auto dd = [&](const std::string& name, int layer, const float* p, int n) {
-        if (dumps) dump_dev(name, layer, p, T, n);
+        if (dumps) dump_dev(name, layer, p, T, n, dcard);
     };
     auto rows_of = [&](CardBuf& b) {
         const int* const* lr = b.lane_rows[gtab_];   // the batched window's graph slot (engine_common.cu graph_pick)
@@ -788,17 +797,41 @@ void Engine::nano_layers(int TA, int TB, bool lanes, const GdnFn& gdn, bool dump
         p.u2 = pffn && nano_moe(pl) ? b.lato : nullptr;
         return p;
     };
-    // a pipeline stage (pipe.hpp): its blocks only, the streams from the stage before (its last pending write folded in)
-    const int lo = pipe_range().lo, hi = pipe_range().hi;
-    if ((lo > 0 || hi < NL) && (!head || TB)) throw std::runtime_error("nano_layers: a pipeline stage runs windows only (no prompt path)");
+    // ---- pipeline stages (pipe.hpp; ds41 WP5): stages [s0, s1), each on its own cards. A stage starts from the token
+    // embeddings (stage 0) or from the rows the stage before hands on, its last block's pending write folded into the
+    // streams (a window's: links_ at its slot, its number on the card; a prompt chunk's: pf_links_ at its slot, its number
+    // by value, cap_seq_). Without stages: one stage of every card and block, the window as it always was
+    const std::vector<PipeLink>& links = head ? links_ : pf_links_;
+    auto seqp = [&](CardBuf& b) -> const int* { return cap_seq_ ? nullptr : b.pipe_seq; };
+    const int s0 = std::max(0, s_from), s1 = std::min(nstages(), s_to);
+    auto stage_in = [&](int s) {
+        c0 = stage(s).c0, c1 = stage(s).c0 + stage(s).nc, dcard = c0;
+        pl = -1, pffn = false;
+        each([&](int c, CardBuf& b, const CardW&) {
+            stage_mark(mk(c), b, "start");
+            if (s > 0) pipe_recv(links[(size_t) s - 1], cap_slot_, nano_pipe_row(b), T, seqp(b), cap_seq_, b.err, b.st);
+            else nano_streams_init(b.R, b.Rs, T, b.st);
+            if (s > 0) stage_mark(mk(c), b, "pipe receive");
+        });
+    };
+    // a stage's end before the next: each card (every card holds the same streams) folds the pending write in and
+    // hands its share of the rows on
+    auto stage_out = [&](int s) {
+        each([&](int c, CardBuf& b, const CardW& w) {
+            const Write p = pending(b, w);
+            if (p.mix) nano_hc(b.Rs, p.mix, p.wr, b.bo, NANO_BO, p.u2, NanoRead{}, NanoRead{}, 0, T, eps, b.st);
+            pipe_send(links[(size_t) s], cap_slot_, nano_pipe_row(b), b.spos, T, seqp(b), cap_seq_, b.pipe_cnt, b.st);
+            stage_mark(mk(c), b, "pipe send");
+        });
+    };
+    // ---- end pipeline stages
     stage_marks().k = 0;
-    each([&](int c, CardBuf& b, const CardW&) {
-        stage_mark(mk(c), b, "start");
-        if (lo > 0) nano_pipe_recv(b, T);
-        else nano_streams_init(b.R, b.Rs, T, b.st);
-        if (lo > 0) stage_mark(mk(c), b, "pipe receive");
-    });
-    for (int l = lo; l < hi; ++l) {
+    stage_in(s0);
+    for (int l = stage(s0).lo; l < stage(s1 - 1).hi; ++l) {
+        if (l > stage(s0).lo && l == stage(layer_stage(l)).lo) {   // pipeline stages: the next stage's first block
+            stage_out(layer_stage(l) - 1);
+            stage_in(layer_stage(l));
+        }
         const bool moe = nano_moe(l), ffn = !nano_noffn(l);
         each([&](int c, CardBuf& b, const CardW& w) {
             const LayerW& L = w.L[(size_t) l];
@@ -840,7 +873,7 @@ void Engine::nano_layers(int TA, int TB, bool lanes, const GdnFn& gdn, bool dump
             stage_mark(mk(c), b, "ring");
         });
         ++call;
-        dd("attn_out", l, cb_[0]->bo, NANO_BO);
+        dd("attn_out", l, cb_[dcard]->bo, NANO_BO);
         pl = l, pffn = false;
         if (!ffn) continue;
         each([&](int c, CardBuf& b, const CardW& w) {
@@ -865,17 +898,11 @@ void Engine::nano_layers(int TA, int TB, bool lanes, const GdnFn& gdn, bool dump
             stage_mark(mk(c), b, "ring");
         });
         ++call;
-        dd("ffn_out", l, cb_[0]->bo, NANO_BO);
+        dd("ffn_out", l, cb_[dcard]->bo, NANO_BO);
         pl = l, pffn = true;
     }
-    if (hi < NL) {   // the stage after runs the rest and the head: card 0 (every card holds the same streams) folds the
-                     // pending write in and hands the streams on
-        CardBuf& b = *cb_[0];
-        ck(cudaSetDevice(b.dev), "set");
-        const Write p = pending(b, m_.cards[0]);
-        if (p.mix) nano_hc(b.Rs, p.mix, p.wr, b.bo, NANO_BO, p.u2, NanoRead{}, NanoRead{}, 0, T, eps, b.st);
-        nano_pipe_send(b, T);
-        stage_mark(mk(0), b, "pipe send");
+    if (s1 < nstages()) {   // pipeline stages: the stages after run on later (a prompt chunk's part, nano_prompt_staged)
+        stage_out(s1 - 1);
         return;
     }
     each([&](int c, CardBuf& b, const CardW& w) {
@@ -887,7 +914,7 @@ void Engine::nano_layers(int TA, int TB, bool lanes, const GdnFn& gdn, bool dump
         argmax(b.head_logits, w.v1 - w.v0, T, w.v0, b.best_v, b.best_i, b.am_keys, b.err, b.st);
         stage_mark(mk(c), b, "head");
     });
-    dd("result_norm", -1, cb_[0]->hfin, N);
+    dd("result_norm", -1, cb_[dcard]->hfin, N);
 }
 
 // every card's work for one window of T rows of the current lane, in stream order (captured into a graph unless dumping)
@@ -936,10 +963,10 @@ void Engine::enqueue_rows(const std::vector<int>& lanes, const std::vector<int>&
 
 void Engine::mtp_attach(const Mtp& mtp) {
     if (rec_on()) rec_line("M");
-    if (pipe_stage() && !pipe_last()) throw std::runtime_error("mtp_attach: the draft block runs on the pipeline's last stage");
     if (mtp.cards.size() != (size_t) NCARD) throw std::runtime_error("mtp_attach: the draft block is not on every card");
     mtp_ = &mtp;
     for (int c = 0; c < NCARD; ++c) {
+        if (!card_drafts(c)) continue;   // pipeline stages: the draft block is the last stage's cards' (it reads the head's read)
         CardBuf& b = *cb_[c];
         const MtpCard& mc = mtp.cards[c];
         ck(cudaSetDevice(b.dev), "set");
@@ -988,6 +1015,7 @@ void Engine::mtp_enqueue(int T) {
     const float eps = m_.eps;
     auto each = [&](auto&& f) {
         for (int c = 0; c < NCARD; ++c) {
+            if (!card_drafts(c)) continue;   // pipeline stages: the draft block's stage
             ck(cudaSetDevice(cb_[c]->dev), "set");
             f(c, *cb_[c], m_.cards[(size_t) c], mtp_->cards[(size_t) c]);
         }

@@ -17,6 +17,9 @@ Engine::Engine(Model& m,int max_ctx,int lanes):m_(m),max_ctx_(max_ctx){
     for(const char* key:{"FNX_ARENA","FNX_KV8","FNX_ROPE_SCALE","FNX_ROUTE_COUNT","FNX_ROUTE_TRACE","FNX_PREFETCH_PROBE"})
         if(std::getenv(key))throw std::runtime_error(std::string("ds41: unsupported setting ")+key);
     if(int(m.cards.size())!=NCARD)throw std::runtime_error("ds41: stage card count differs from shared Engine build");
+    // ds41 INT3: pipe.hpp accepts FNX_STAGES for ds41 (WP5), but this engine does not define FNX_MODEL_STAGES yet, so
+    // engine_stages.cu holds only stubs: refuse here, before any window, instead of at the first verify
+    if(staged())throw std::runtime_error("ds41: FNX_STAGES needs ds41's stage adapter (FNX_MODEL_STAGES), not in this build");
     for(int c=0;c<NCARD;++c){auto* b=new CardBuf;cb_.push_back(b);ds41_buffers(*b,*m.ds41_rt,m.g,c);m.cards[c].ec=b->ec;}
     ds41_connect(cb_);lanes_.emplace_back();
     for(int i=cb_[0]->n_pages;i-->0;)free_pages_.push_back(i);

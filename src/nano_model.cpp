@@ -301,11 +301,27 @@ std::string Plan::pattern() const {
     return s;
 }
 
-Plan plan(const Layout& main, const Layout* draft_file, int ncard) {
+Plan plan(const Layout& main, const Layout* draft_file, int ncard, const std::vector<StageCards>& stages) {
     Errs e;
     Plan p;
     if (!ncard_ok(ncard))
         e.add("FNX_NCARD=" + std::to_string(ncard) + ": Nano splits over 2, 3, 4, 6 or 8 cards");
+    // ---- pipeline stages (ds41 WP5): the cards each stage's blocks split over, and its first block (one stage of every
+    // card and block by default)
+    const std::vector<StageCards> stg = stages.empty() ? std::vector<StageCards>{{ncard, 0}} : stages;
+    {
+        int sum = 0;
+        for (size_t si = 0; si < stg.size(); ++si) {
+            const int n = stg[si].cards;
+            sum += n;
+            if (n < 1 || GH < n || NQH < n || FFE / 32 < n || FFD / 32 < n)
+                e.add("a pipeline stage of " + std::to_string(n) + " cards: Nano's blocks split over 1 to " + std::to_string(NQH) + " cards a stage");
+            if ((si == 0 && stg[si].lo != 0) || (si > 0 && stg[si].lo <= stg[si - 1].lo))
+                e.add("pipeline stage " + std::to_string(si) + " starts at block " + std::to_string(stg[si].lo) + ": the stages run blocks in order from 0");
+        }
+        if (sum != ncard) e.add("the pipeline stages take " + std::to_string(sum) + " cards of FNX_NCARD=" + std::to_string(ncard));
+    }
+    // ---- end pipeline stages
     model_keys(main, e);
     p.eps_rms = (float) positive_float(main, P + "attention.layer_norm_rms_epsilon", e);
     p.eps_ln = (float) positive_float(main, P + "attention.layer_norm_epsilon", e);
@@ -409,16 +425,22 @@ Plan plan(const Layout& main, const Layout* draft_file, int ncard) {
     }
     if (!e.v.empty()) fail(e);
 
-    // the split and what each card holds
-    for (int s = 0; s < ncard; ++s) {
-        CardSplit cs;
-        cs.gh0 = run_lo(GH, ncard, s), cs.gh1 = run_lo(GH, ncard, s + 1);
-        cs.q0 = run_lo(NQH, ncard, s), cs.q1 = run_lo(NQH, ncard, s + 1);
-        cs.fe0 = 32 * run_lo(FFE / 32, ncard, s), cs.fe1 = 32 * run_lo(FFE / 32, ncard, s + 1);
-        cs.fd0 = 32 * run_lo(FFD / 32, ncard, s), cs.fd1 = 32 * run_lo(FFD / 32, ncard, s + 1);
-        const int vs = (VOCAB + ncard - 1) / ncard;
-        cs.v0 = vs * s, cs.v1 = vs * (s + 1) < VOCAB ? vs * (s + 1) : VOCAB;
-        p.cards.push_back(cs);
+    // the split and what each card holds: each card's share of its pipeline stage's blocks (n cards, the card at k of
+    // them; one stage: every card at its own place), the vocabulary over the last stage's cards
+    for (size_t si = 0; si < stg.size(); ++si) {
+        const int n = stg[si].cards;
+        for (int s = 0; s < n; ++s) {
+            CardSplit cs;
+            cs.gh0 = run_lo(GH, n, s), cs.gh1 = run_lo(GH, n, s + 1);
+            cs.q0 = run_lo(NQH, n, s), cs.q1 = run_lo(NQH, n, s + 1);
+            cs.fe0 = 32 * run_lo(FFE / 32, n, s), cs.fe1 = 32 * run_lo(FFE / 32, n, s + 1);
+            cs.fd0 = 32 * run_lo(FFD / 32, n, s), cs.fd1 = 32 * run_lo(FFD / 32, n, s + 1);
+            if (si + 1 == stg.size()) {
+                const int vs = (VOCAB + n - 1) / n;
+                cs.v0 = vs * s, cs.v1 = vs * (s + 1) < VOCAB ? vs * (s + 1) : VOCAB;
+            }
+            p.cards.push_back(cs);
+        }
     }
     p.block_bytes.assign(p.blocks.size(), std::vector<size_t>((size_t) ncard, 0));
     p.head_bytes.assign((size_t) ncard, 0);
@@ -438,6 +460,20 @@ Plan plan(const Layout& main, const Layout* draft_file, int ncard) {
             p.cards[k].bytes += b;
             (in_block ? p.block_bytes[(size_t) blk][k] : p.head_bytes[k]) += b;
         }
+    }
+    if (stg.size() > 1) {   // pipeline stages: a card holds its stage's blocks, and the head on the last stage
+        const int nb = (int) p.blocks.size();
+        for (size_t si = 0, k = 0; si < stg.size(); ++si) {
+            const int lo = stg[si].lo, hi = si + 1 < stg.size() ? stg[si + 1].lo : nb;
+            if (hi > nb || lo >= hi) e.add("pipeline stage " + std::to_string(si) + ": blocks " + std::to_string(lo) + "-" + std::to_string(hi - 1) +
+                                           " of the file's " + std::to_string(nb));
+            for (int s = 0; s < stg[si].cards; ++s, ++k) {
+                size_t b = si + 1 == stg.size() ? p.head_bytes[k] : 0;
+                for (int l = lo; l < hi && l < nb; ++l) b += p.block_bytes[(size_t) l][k];
+                p.cards[k].bytes = b;
+            }
+        }
+        if (!e.v.empty()) fail(e);
     }
     return p;
 }

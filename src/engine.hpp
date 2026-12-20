@@ -12,6 +12,8 @@
 
 #include "kernels.hpp"
 #include "model.hpp"
+#include "pipe.hpp"
+#include "pipe_sched.hpp"
 
 namespace fnx {
 
@@ -148,10 +150,23 @@ public:
     // verify_rows needs its commit_rows. The draft layer reads none of the rows (draft() after the commit: from_main,
     // from the lane's first row). Needs the current lane committed
     std::vector<int> verify_rows(const std::vector<int>& lanes, const std::vector<int>& counts, const std::vector<int>& tokens);
-    // the pipeline prototype (pipe.hpp, FNX_LAYERS): the number the next window's hand-off carries (the stage before
-    // writes its rows under it, this stage waits for it); both stages give every window the same number, from 1 up
-    void pipe_next(unsigned seq);
     void commit_rows(const std::vector<int>& keep);
+    // ---- pipeline stages (pipe.hpp, FNX_STAGES; ds41 WP5): a batched window launched and finished apart.
+    // launch_rows puts its rows in as verify_rows does and starts it on the first stage; finish(t) runs it through the
+    // later stages (after what the host put on them since: the draft layer's calls for the window finished before) and
+    // returns each row's greedy token, the rows' logits and head read then staying for top_tokens() and draft() until
+    // the next finish; commit_rows(t, keep) as commit_rows(keep). Windows of distinct lanes may be in flight together,
+    // up to stage_slots() (FNX_STAGE_SLOTS), each finished and committed before its lanes go in another: one lane
+    // group's window runs on a later stage while the next group's runs on the stage before. Without stages launch_rows
+    // runs the whole window (verify_rows) and finish hands its tokens back: one at a time. While a window is in flight
+    // the engine takes no verify, step, prefill, reset, saved state or warm_graphs; use_lane, top_tokens and draft (for
+    // the window finished last, before its slot goes to another launch) are fine
+    using Ticket = unsigned;
+    Ticket launch_rows(const std::vector<int>& lanes, const std::vector<int>& counts, const std::vector<int>& tokens);
+    std::vector<int> finish(Ticket t);
+    void commit_rows(Ticket t, const std::vector<int>& keep);
+    int in_flight() const;   // windows launched and not yet committed
+    // ---- end pipeline stages
     // the row counts of each verify_rows() graph held for these lanes in this order (one graph a row total): a window
     // with one of these layouts runs without a capture (last_capture_ms: the cost of one without)
     std::vector<std::vector<int>> held_layouts(const std::vector<int>& lanes) const;
@@ -272,7 +287,6 @@ private:
         unsigned* mtp_tk_err;
         void* commit_jobs;     // per card: commit()'s CopyJobs
         void* rows_commit_jobs;   // per card: commit_rows()'s, room for MAXT lanes
-        int* pipe_seq;            // the next window's hand-off number (pipe_next)
     } h_{};
     struct TopHost {             // top_tokens()'s page-locked copies
         int *pen_tok = nullptr, *pen_cnt = nullptr, *pen_n = nullptr;
@@ -308,7 +322,8 @@ private:
         }
         return false;
     }
-    void dump_dev(const std::string& name, int layer, const float* p, int T, int n);
+    // card: the one to read p from (a pipeline stage's first card holds its layers' values; 0 without stages)
+    void dump_dev(const std::string& name, int layer, const float* p, int T, int n, int card = 0);
     void enqueue(int T, bool dumps);
     void enqueue_batch(const std::vector<int>& lanes);   // step()'s window: one row per lane
     void enqueue_rows(const std::vector<int>& lanes, const std::vector<int>& counts);   // verify_rows()'s
@@ -316,6 +331,55 @@ private:
     struct RowsWindow {          // verify_rows()'s window until its commit_rows()
         std::vector<int> lanes, counts, tokens;
     } rows_pending_;
+    // ---- pipeline stages (engine_stages.cu, pipe.hpp; ds41 WP5): with stages every window goes through these, the
+    // single-window calls (verify, step, verify_rows) a window launched and finished at once
+    enum StageKind { SW_VERIFY, SW_STEP, SW_ROWS };
+    struct StageWin {                          // a window from its launch to its commit
+        Ticket id = 0;                         // 0: the slot is free
+        StageKind kind = SW_ROWS;
+        int slot = 0;
+        std::vector<int> lanes, counts, tokens;
+        size_t gi = 0;                         // its graph's place (win_graphs for a verify, batch_graphs else)
+        int ctl[2] = {0, 0};                   // [0] its position (a verify's), [1] its ring tag
+        std::vector<int> lane_ctl, row_pos;    // its uploads: each lane's position and tag, each row's position
+        unsigned seq = 0;                      // its hand-off number
+        bool finished = false;
+        std::vector<int> out;                  // each row's greedy token, once finished
+        std::chrono::steady_clock::time_point t0;
+        double embed_ms = 0, capture_ms = 0, launch_ms = 0;
+    };
+    struct SlotHost {                          // a slot's page-locked inputs and results
+        float* R0 = nullptr;                   // its rows' embeddings, MAXT rows of ROW_W
+        int* ctl = nullptr;                    // [2]
+        int* seq = nullptr;                    // its hand-off number
+        float* bv = nullptr;                   // [NCARD][MAXT] each row's best logit and token on each card
+        int* bi = nullptr;
+        unsigned* err = nullptr;               // [NCARD] each card's error word
+    };
+    std::unique_ptr<PipeSched> sched_;         // tickets, their lanes and slots (null without stages)
+    std::vector<StageWin> wins_;               // [stage_slots()]: the window in each slot
+    std::vector<SlotHost> slot_host_;          // [stage_slots()]
+    std::vector<PipeLink> links_;              // [stage s to s + 1]: windows' rows
+    std::vector<PipeLink> pf_links_;           // the same for prompt chunks (the model's prompt path fills it)
+    unsigned pipe_seq_ = 0;                    // hand-off numbers, from 1 (a prompt chunk takes one too)
+    int out_slot_ = 0;                         // the slot whose outputs top_tokens and draft read: the window finished last
+    int cap_slot_ = 0;                         // the slot of the window being enqueued: its outputs, its link slot
+    unsigned cap_seq_ = 0;                     // a prompt chunk's hand-off number (by value); 0: a window's (the card's pipe_seq)
+    Ticket sync_rows_ = 0;                     // verify_rows' window, until its commit_rows
+    Ticket sync_verify_ = 0;                   // verify's window, until its commit
+    Ticket solo_t_ = 0, solo_n_ = 0;           // without stages: launch_rows' window (verify_rows run whole), tickets made
+    bool solo_done_ = false;
+    std::vector<int> solo_out_;
+    void stages_init();                        // the scheduler, links and slots' host buffers (the model's Engine ctor)
+    void stage_select(int slot);               // every card's window outputs pointed at slot's (the model's card_slot)
+    StageWin& stage_launch(StageKind kind, const std::vector<int>& lanes, const std::vector<int>& counts, const std::vector<int>& tokens);
+    void stage_part(StageWin& w, int s);       // stage s's part of w on its cards: uploads, graph launch, downloads
+    std::vector<int> stage_finish(StageWin& w);   // its later stages' parts (and earlier windows' due), wait, its tokens
+    void stage_drain();                        // every window's parts enqueued and done: every card idle (a ring clear)
+    void stage_commit(StageWin& w, const std::vector<int>& keep);   // a rows window's commit (commit_rows' copies) and its release
+    StageWin& stage_win(Ticket t);
+    bool stage_busy() const { return sched_ && sched_->in_flight() > 0; }
+    // ---- end pipeline stages
     void mtp_enqueue(int T);
     const Mtp* mtp_ = nullptr;
     std::vector<Pf*> pf_;
@@ -359,11 +423,14 @@ private:
     void enqueue_layers(int T, bool lanes, const GdnFn& gdn, bool dumps);
 #endif
 #if FNX_NANO
-    // TA rows on cb_ (a window, or a prompt chunk); with TB, a second prompt chunk of TB rows on the twins (cbh_)
-    void nano_layers(int TA, int TB, bool lanes, const GdnFn& gdn, bool dumps, bool head);
+    // TA rows on cb_ (a window, or a prompt chunk); with TB, a second prompt chunk of TB rows on the twins (cbh_).
+    // Pipeline stages (pipe.hpp): the parts of stages [s_from, s_to) only (a prompt chunk's stage by stage)
+    void nano_layers(int TA, int TB, bool lanes, const GdnFn& gdn, bool dumps, bool head, int s_from = 0, int s_to = PIPE_MAX_STAGES);
     // nano_prefill.cu: a prompt pass at pos_, committed: one chunk of up to NANO_PFR rows, or two (b non-empty) whose
     // sums cross the cards while the other computes
     void nano_prompt_pass(const std::vector<int>& a, const std::vector<int>& b);
+    // nano_prefill.cu, with pipeline stages: the prompt in chunks of NANO_PFR rows, each stage on its own chunk
+    void nano_prompt_staged(const std::vector<int>& tokens, int after);
     std::vector<CardBuf*> cbh_;   // each card's twin buffers for a pass's second chunk
 #endif
 };
