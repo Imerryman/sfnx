@@ -4,16 +4,22 @@
 //   - whole batches at DeepSeek's shape (5120 -> 2304 -> 5120, SwiGLU clamped at 10) and Nano's (768 -> 4096 -> 768,
 //     relu(16 tanh(x/16))^2), on one part and on two, bit for bit against the scalar reference at 1, 2, 4, 8 and 18
 //     threads, every gate / up split and several down bands, with the entries in other orders;
-//   - batches back to back through an oversubscribed pool, workers sleeping or spinning between them (the handoff);
+//   - batches back to back through an oversubscribed pool, workers sleeping or spinning between them (the handoff), both
+//     shapes' and both part counts;
+//   - the CPUs a caller pins (PoolOpts::cpus, PoolOpts::caller_cpu): one list a part, a short list wrapping over, a
+//     caller CPU no part lists, and what they refuse (a wrong count of lists, a CPU off this process's affinity, a part
+//     left with no CPU once the caller's is taken off its list);
 //   - the same batches against the f32 math of the dequantized weights (ggml's MXFP4 to_float, $LLAMA's
 //     ggml-quants.c): the tolerance;
 //   - the mailbox through FakeDevice: sequence numbers over slots and tags, self-answered calls, two stages at once,
-//     every refusal, the card's timeout, the service held, stopped and aborted;
+//     every refusal, the card's timeout, the service held, stopped and aborted, a slot republished while its call is
+//     still being computed, and MB_ERR_POOL when another thread holds the pool;
 //   - calibration runs and gives numbers (their values are the bench's, in a test window).
 // What the box cannot show (one NUMA node, mbind or move_pages refused) is printed as NOT CHECKED. Exits 1 after
 // reporting every failure.
 //   bin/cpu_pool_test
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -21,6 +27,7 @@
 #include <cstring>
 #include <limits>
 #include <memory>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -588,7 +595,7 @@ void test_batches(const Model& M, NumaArena& A, const std::vector<TB>& bs, const
 // back-to-back batches through one pool with more threads than the box has CPUs, its workers sleeping after every
 // batch (spin 0) and spinning (spin 20 ms): every handoff from a batch to the next (the generation, the ticket, the
 // sleepers' wake) under preemption, a worker waking late for a batch already done included; each result bit for bit
-void test_back_to_back(const Model& M, NumaArena& A, const std::vector<TB>& bs, const std::vector<Out>& want) {
+void test_back_to_back(const Model& M, NumaArena& A, const std::vector<TB>& bs, const std::vector<Out>& want, int rounds) {
     const size_t no = (size_t) M.s.n_out;
     const std::string tag = std::string(M.name) + ", " + std::to_string(A.parts()) + " part(s), back to back";
     const int pick[4] = {0, 1, 0, 4};   // the small batches: 1 row x 1 expert, 2 x 2, 1 x 1, 6 rows x 8 one-row experts
@@ -598,7 +605,7 @@ void test_back_to_back(const Model& M, NumaArena& A, const std::vector<TB>& bs, 
         po.spin_us = spin;
         CpuPool pool(A, po);
         int bad = 0, runs = 0;
-        for (int k = 0; k < 600; ++k) {
+        for (int k = 0; k < rounds; ++k) {
             const int i = pick[k % 4];
             const TB& b = bs[(size_t) i];
             std::vector<int> id(b.ent.size());
@@ -611,6 +618,186 @@ void test_back_to_back(const Model& M, NumaArena& A, const std::vector<TB>& bs, 
         }
         if (!bad)
             ok(tag + ": " + std::to_string(runs) + " batches bit for bit, 18 threads a part, workers spinning " + std::to_string(spin) + " us");
+    }
+}
+
+// part p's worker CPUs as CpuPool::describe() lists them ("... 3 threads, workers on CPUs 18 19 20")
+std::vector<int> described_cpus(const std::string& desc, int p) {
+    const std::string head = "part " + std::to_string(p) + ":", key = "workers on CPUs";
+    std::istringstream is(desc);
+    for (std::string line; std::getline(is, line);)
+        if (line.rfind(head, 0) == 0) {
+            const size_t k = line.find(key);
+            if (k == std::string::npos) return {};
+            std::vector<int> v;
+            for (std::istringstream ns(line.substr(k + key.size())); ns.peek() != EOF;) {
+                int c;
+                ns >> c;
+                if (ns.fail()) break;
+                v.push_back(c);
+            }
+            return v;
+        }
+    return {};
+}
+
+// the CPUs the caller hands the pool (PoolOpts::cpus, PoolOpts::caller_cpu), the knobs WP6 uses to keep cores for the
+// engine's own threads: one list a part, the caller's CPU taken off part 0's list before its workers are pinned, and
+// the wrap when a list holds fewer CPUs than the pool has workers. What they refuse is part of the contract too: a
+// count of lists that is not the arena's, a CPU this process may not run on, and a part left with no CPU at all.
+// Every pool built this way still computes the batches bit for bit
+void test_pool_cpus(const Model& M, NumaArena& A, const std::vector<TB>& bs, const std::vector<Out>& want) {
+    const size_t no = (size_t) M.s.n_out;
+    const int P = A.parts();
+    const std::string tag = std::string(M.name) + ", " + std::to_string(P) + " part(s), the caller's CPUs";
+    const Topology topo = topology();
+    const int node = A.node(0);
+    bool one_node = true;
+    for (int p = 1; p < P; ++p) one_node = one_node && A.node(p) == node;
+    std::vector<int> cs;   // the part's node's CPUs this process may run on
+    if (topo.has_node(node))
+        for (const Core& c : topo.node_cores(node))
+            for (int cpu : c.cpus) cs.push_back(cpu);
+    if (!one_node) {   // (the lists below come from one node: parts on another would read across QPI by design here)
+        not_checked(tag + ": its parts sit on " + std::to_string(A.parts()) + " different nodes (one list a part needs one node)");
+        return;
+    }
+    if ((int) cs.size() < 3 * P + 2) {
+        not_checked(tag + ": " + std::to_string(cs.size()) + " usable CPU(s) on node " + std::to_string(node));
+        return;
+    }
+    int bad = 0, runs = 0;
+    auto check = [&](CpuPool& pool, const std::string& what) {
+        for (size_t i = 0; i < bs.size() && i < 2; ++i) {
+            std::vector<int> id(bs[i].ent.size());
+            for (size_t k = 0; k < id.size(); ++k) id[k] = (int) k;
+            const Out got = run_pool(pool, M, bs[i], id);
+            ++runs;
+            std::string why;
+            if (!compare(got, want[i], P, no, why) && bad++ < 3) fail(tag + ", " + what + ", " + bs[i].what + ": " + why);
+        }
+    };
+    auto build = [&](const PoolOpts& po, const std::string& what) {
+        try {
+            return std::make_unique<CpuPool>(A, po);
+        } catch (const std::exception& e) {
+            if (bad++ < 3) fail(tag + ", " + what + ": the pool refused its own CPU lists: " + e.what());
+            return std::unique_ptr<CpuPool>();
+        }
+    };
+    auto want_cpus = [&](const std::vector<int>& got, const std::vector<int>& exp, const std::string& what) {
+        if (got != exp && bad++ < 3)
+            fail(tag + ", " + what + ": workers on " + [&] {
+                std::string o;
+                for (int c : got) o += " " + std::to_string(c);
+                return o.empty() ? "(none)" : o;
+            }() + ", want" + [&] {
+                std::string o;
+                for (int c : exp) o += " " + std::to_string(c);
+                return o;
+            }());
+    };
+    {   // one list a part, part 0's first CPU shared with the caller: its workers get the rest of the list, in order
+        PoolOpts po;
+        po.spin_us = 2000;
+        const int per = (int) cs.size() / P;
+        for (int p = 0; p < P; ++p)
+            po.cpus.push_back(std::vector<int>(cs.begin() + (long) (p * per), cs.begin() + (long) (p * per + per)));
+        po.caller_cpu = po.cpus[0][0];
+        if (auto pool = build(po, "one list a part")) {
+            if (pool->threads(0) != per) fail(tag + ", one list a part: " + std::to_string(pool->threads(0)) + " threads, want " + std::to_string(per));
+            std::vector<int> exp(po.cpus[0].begin() + 1, po.cpus[0].end());   // the caller's CPU is off the workers'
+            for (int p = 0; p < P; ++p) want_cpus(described_cpus(pool->describe(), p), p ? po.cpus[(size_t) p] : exp, "one list a part");
+            check(*pool, "one list a part");
+        }
+    }
+    {   // fewer CPUs in the list than workers: they wrap over it (after the caller's CPU is taken off), so a box can run
+        // more threads than it has cores for this pool without the constructor inventing CPUs
+        PoolOpts po;
+        po.spin_us = 2000;
+        po.threads = 4;
+        po.caller_cpu = cs[0];
+        for (int p = 0; p < P; ++p)
+            po.cpus.push_back(std::vector<int>{cs[(size_t) p], cs[(size_t) (P + p)], cs[(size_t) (2 * P + p)]});
+        if (auto pool = build(po, "a short list")) {
+            if (pool->threads(0) != 4) fail(tag + ", a short list: " + std::to_string(pool->threads(0)) + " threads, want 4");
+            const std::vector<int> exp{cs[(size_t) P], cs[(size_t) (2 * P)], cs[(size_t) P]};   // 3 workers over 2 CPUs
+            want_cpus(described_cpus(pool->describe(), 0), exp, "a short list");
+            for (int p = 1; p < P; ++p)
+                want_cpus(described_cpus(pool->describe(), p),
+                          std::vector<int>{cs[(size_t) p], cs[(size_t) (P + p)], cs[(size_t) (2 * P + p)], cs[(size_t) p]},
+                          "a short list, part " + std::to_string(p));
+            check(*pool, "a short list");
+        }
+    }
+    {   // a caller CPU no part lists (the engine keeping a core of its own): the caller still counts as one of part 0's
+        // threads, so part 0 pins one fewer worker and no CPU of a list is lost to it
+        PoolOpts po;
+        po.spin_us = 2000;
+        po.caller_cpu = cs.back();
+        for (int p = 0; p < P; ++p) po.cpus.push_back(std::vector<int>{cs[(size_t) (P + p)], cs[(size_t) (2 * P + p)]});
+        if (auto pool = build(po, "a caller CPU off the lists")) {
+            const std::vector<int> exp0(po.cpus[0].begin(), po.cpus[0].end() - 1);   // part 0: threads - 1 workers
+            want_cpus(described_cpus(pool->describe(), 0), exp0, "a caller CPU off the lists");
+            for (int p = 1; p < P; ++p)
+                want_cpus(described_cpus(pool->describe(), p), po.cpus[(size_t) p], "a caller CPU off the lists, part " + std::to_string(p));
+            check(*pool, "a caller CPU off the lists");
+        }
+    }
+    {   // what they refuse
+        int off = -1;   // a CPU this process may not run on
+        std::vector<int> all;
+        for (const auto& n : topo.cores)
+            for (const Core& c : n) all.insert(all.end(), c.cpus.begin(), c.cpus.end());
+        for (int i = 0; i < 8192 && off < 0; ++i)
+            if (std::find(all.begin(), all.end(), i) == all.end()) off = i;
+        const std::vector<int> one{cs[0]};
+        struct No {
+            const char* what;
+            PoolOpts o;
+        };
+        std::vector<No> no;
+        for (size_t n : {(size_t) P + 1, (size_t) P > 1 ? (size_t) P - 1 : (size_t) P + 3}) {
+            No x{""};
+            x.o.spin_us = 2000;
+            x.o.cpus = std::vector<std::vector<int>>(n, one);
+            x.what = n < (size_t) P ? "fewer CPU lists than parts" : "more CPU lists than parts";
+            no.push_back(x);
+        }
+        if (off >= 0) {
+            No x{"a CPU this process may not run on"};
+            x.o.spin_us = 2000;
+            x.o.cpus = std::vector<std::vector<int>>((size_t) P, one);
+            x.o.cpus[0].push_back(off);
+            no.push_back(x);
+        } else {
+            not_checked(tag + ": a CPU outside this process's affinity (none found below 8192)");
+        }
+        {
+            No x{"part 0 left with no CPU for its workers once the caller's is taken off"};
+            x.o.spin_us = 2000;
+            x.o.threads = 2;
+            x.o.caller_cpu = cs[0];
+            x.o.cpus = std::vector<std::vector<int>>((size_t) P, one);   // part 0's only CPU is the caller's
+            no.push_back(x);
+        }
+        int refused = 0;
+        for (const No& x : no) {
+            try {
+                CpuPool pool(A, x.o);
+                if (bad++ < 3) fail(tag + ": " + x.what + " was accepted");
+            } catch (const std::exception& e) {
+                ++refused;
+                const std::string m = e.what();
+                if (m.find("CPU") == std::string::npos && bad++ < 3)
+                    fail(tag + ": " + x.what + ": refused for something else: " + m);
+            }
+        }
+        if (!bad)
+            ok(tag + ": " + std::to_string(runs) +
+               " batches bit for bit over lists given by hand (one a part, a short list wrapping, a caller CPU no part "
+               "lists), " +
+               std::to_string(refused) + " bad lists refused");
     }
 }
 
@@ -720,11 +907,11 @@ struct Mem {
     ~Mem() { std::free(p); }
 };
 
-// one call through the mailbox: publish, wait, check against the reference
-bool call_ok(const FakeDevice& dev, uint32_t seq, const Model& M, const NumaArena& A, const TB& b, const Out& want, std::string& why) {
-    dev.publish(seq, b.layer, b.T, b.xq.data(), b.ent.data(), (int) b.ent.size());
+// the answer to a published call, checked against the reference (its rows bit for bit, its mask exact)
+bool answer_ok(const FakeDevice& dev, uint32_t seq, const Model& M, const NumaArena& A, const TB& b, const Out& want, std::string& why,
+               uint64_t timeout_ns = 5000000000ull) {
     uint32_t err = 0;
-    const FakeDevice::Wait w = dev.wait(seq, 5000000000ull, now_ns, &err);
+    const FakeDevice::Wait w = dev.wait(seq, timeout_ns, now_ns, &err);
     if (w != FakeDevice::DONE) {
         why = "seq " + std::to_string(seq) + ": " + (w == FakeDevice::ABORTED ? "aborted, err " + std::to_string(err) : std::string("timed out"));
         return false;
@@ -746,6 +933,12 @@ bool call_ok(const FakeDevice& dev, uint32_t seq, const Model& M, const NumaAren
                 for (size_t i = 0; i < no; ++i) std::memcpy(&dst[i], &SENTINEL, 4);
         }
     return compare(got, want, A.parts(), no, why);
+}
+
+// one call through the mailbox: publish, wait, check against the reference
+bool call_ok(const FakeDevice& dev, uint32_t seq, const Model& M, const NumaArena& A, const TB& b, const Out& want, std::string& why) {
+    dev.publish(seq, b.layer, b.T, b.xq.data(), b.ent.data(), (int) b.ent.size());
+    return answer_ok(dev, seq, M, A, b, want, why);
 }
 
 void test_mailbox(const Model& M, NumaArena& A, const std::vector<TB>& bs, const std::vector<Out>& want) {
@@ -898,6 +1091,52 @@ void test_mailbox(const Model& M, NumaArena& A, const std::vector<TB>& bs, const
         if (w != FakeDevice::DONE) fail(tag + ": held service let go: the call was not answered");
         else ok(tag + ": held service: the card timed out, then the late answer came once the service was let go");
     }
+    {   // a card that gave up on a call republishes its slot while the service may still be computing the abandoned one:
+        // its body is overwritten (16 rows an entry, every one past any window, the q8 bytes 0x7f) and the slot's next
+        // call published. The service computes only the copy it made, so the new call comes back bit for bit at every
+        // point of the race and the thread goes on serving (what used to read and write out of bounds here)
+        Mem mm(L.bytes());
+        MbService svc(pool, {{mm.p, L}}, so);
+        const FakeDevice dev{L, mm.p};
+        const TB& big = bs[3];   // 16 rows, 6 experts: the longest computation a request can ask for
+        const TB& nxt = bs[1];
+        int bad = 0, served = 0;
+        for (int rep = 0; rep < 4 && !bad; ++rep) {
+            const uint32_t sa = 96 + 16 * (uint32_t) rep;   // a call and its successor share slot sa % slots
+            svc.hold(true);
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+            dev.publish(sa, big.layer, big.T, big.xq.data(), big.ent.data(), (int) big.ent.size());
+            svc.hold(false);
+            std::this_thread::sleep_for(std::chrono::microseconds(300 * rep * rep));   // before, during and after its copy
+            MbReqHead* r = L.req(mm.p, L.slot_of(sa));
+            MbEnt* E = L.ent(r);
+            for (int i = 0; i < L.max_ent; ++i) {
+                E[i].expert = i;
+                E[i].n = MB_ENT_ROWS;
+                for (int k = 0; k < MB_ENT_ROWS; ++k) E[i].row[k] = 255, E[i].w[k] = 3.0f;
+            }
+            std::memset(L.q8(r), 0x7f, (size_t) MB_ROWS * L.q8_row());
+            r->nrows = MB_ROWS;
+            r->nent = (uint16_t) L.max_ent;
+            const uint32_t sb = sa + 8;
+            dev.publish(sb, nxt.layer, nxt.T, nxt.xq.data(), nxt.ent.data(), (int) nxt.ent.size());
+            std::string why;
+            if (!answer_ok(dev, sb, M, A, nxt, want[1], why)) {
+                if (bad++ < 3)
+                    fail(tag + ", a slot republished while its call was in flight (try " + std::to_string(rep) + "): " + why);
+                continue;
+            }
+            ++served;
+        }
+        if (!bad) {
+            std::string why;
+            if (!call_ok(dev, 96 + 16 * 4 + 8, M, A, bs[2], want[2], why))
+                fail(tag + ", the call after a republished slot: " + why);
+            else
+                ok(tag + ": an abandoned call's slot rewritten with garbage and its next call published, " + std::to_string(served) +
+                       " times bit for bit; the service went on serving");
+        }
+    }
     {   // stopped and aborted with calls pending: the card sees seq ^ MB_ABORT, not its limit
         const TB& g = bs[0];
         Mem mm(L.bytes());
@@ -927,6 +1166,82 @@ void test_mailbox(const Model& M, NumaArena& A, const std::vector<TB>& bs, const
         if (w != FakeDevice::ABORTED || err != MB_ERR_STOP) fail(tag + ": abort_pending: the pending call was not aborted");
         else if (!next_ok) fail(tag + ": abort_pending: the next call: " + why);
         else ok(tag + ": abort_pending: the pending call aborted, the next one served");
+    }
+}
+
+// MB_ERR_POOL, the one refusal the request itself cannot cause: another thread holds run(). The service answers the
+// card with the reason instead of letting it wait, and gives the pool back (a second service over the same pool is the
+// way WP6 could reach this by accident; src/cpu_pool.hpp refuses that at the constructor now, so the hog here is a
+// caller thread)
+void test_pool_busy(const Model& M, NumaArena& A, const std::vector<TB>& bs, const std::vector<Out>& want) {
+    const size_t no = (size_t) M.s.n_out;
+    const std::string tag = std::string(M.name) + ", the pool held busy";
+    PoolOpts po;
+    po.threads = 4;
+    po.spin_us = 2000;
+    CpuPool pool(A, po);
+    MbLayout L;
+    L.k_in = M.s.k_in;
+    L.n_out = M.s.n_out;
+    L.parts = A.parts();
+    L.max_ent = 64;
+    L.slots = 8;
+    SvcOpts so;
+    so.lim = {M.lim};
+    so.idle_us = 20000;
+    so.nap_us = 20;
+    Mem mm(L.bytes());
+    MbService svc(pool, {{mm.p, L}}, so);
+    const FakeDevice dev{L, mm.p};
+    // the hog: a caller thread holding run() batch after batch, its own buffers reused every time. A batch of eight
+    // experts keeps run() held for milliseconds, which is what the card's request then finds
+    const TB& hogb = bs[4];
+    const TB& req = bs[1];
+    Out hout;
+    hout.v.assign((size_t) pool.parts() * MB_ROWS * no, 0.0f);
+    Batch bt{};
+    bt.layer = hogb.layer;
+    bt.nrows = hogb.T;
+    bt.xq = hogb.xq.data();
+    bt.xq_row = (size_t) M.s.kb() * 36;
+    bt.ent = hogb.ent.data();
+    bt.slot = hogb.slot.data();
+    bt.nent = (int) hogb.ent.size();
+    bt.lim = M.lim;
+    for (int p = 0; p < pool.parts(); ++p) bt.out[p] = hout.v.data() + (size_t) p * MB_ROWS * no;
+    bt.out_stride = no;
+    std::atomic<bool> stop_hog{false};
+    long hogs = 0, tries = 0;
+    std::thread hog([&] {
+        while (!stop_hog.load(std::memory_order_relaxed))
+            try {
+                pool.run(bt);
+                ++hogs;
+            } catch (const std::logic_error&) {   // the service won the pool this time: try again
+                ++tries;
+            }
+    });
+    int pool_errs = 0, answered = 0, other = 0;
+    for (uint32_t seq = 128; seq < 160; ++seq) {   // slots 0 .. 7, four times over, each answer read before the next
+        dev.publish(seq, req.layer, req.T, req.xq.data(), req.ent.data(), (int) req.ent.size());
+        uint32_t err = 0;
+        const FakeDevice::Wait w = dev.wait(seq, 5000000000ull, now_ns, &err);
+        if (w == FakeDevice::ABORTED && err == MB_ERR_POOL) ++pool_errs;
+        else if (w == FakeDevice::DONE) ++answered;
+        else if (++other <= 3)
+            fail(tag + ": seq " + std::to_string(seq) + ": " + (w == FakeDevice::TIMEOUT ? "timed out" : "aborted with err " + std::to_string(err)));
+    }
+    stop_hog.store(true);
+    hog.join();
+    tries += hogs;
+    if (!pool_errs)
+        fail(tag + ": all " + std::to_string(answered) + " calls found the pool free: MB_ERR_POOL never reached the card");
+    else {
+        std::string why;
+        if (!call_ok(dev, 160, M, A, bs[0], want[0], why)) fail(tag + ", the call after the pool came free: " + why);
+        else
+            ok(tag + ": " + std::to_string(pool_errs) + " of 32 calls answered MB_ERR_POOL while another thread held run() (its " +
+               std::to_string(tries) + " batches ran or found the service there); the next call computed bit for bit");
     }
 }
 
@@ -1002,7 +1317,9 @@ int main(int argc, char** argv) {
                 for (const TB& b : bs) want.push_back(reference(*M, *A, b));
                 const std::vector<int> th = parts == 1 ? std::vector<int>{1, 2, 4, 8, 18} : std::vector<int>{1, 2, 4, 9};
                 test_batches(*M, *A, bs, want, th);
-                if (M == &mnano && parts == 2) test_back_to_back(*M, *A, bs, want);
+                test_pool_cpus(*M, *A, bs, want);   // PoolOpts::cpus and caller_cpu, the knobs WP6 pins by hand
+                if (parts == 2)   // DeepSeek's too: its job counts are ~10x Nano's, so a far wider stall for the handoff race
+                    test_back_to_back(*M, *A, bs, want, M == &mds ? 200 : 600);
                 if (parts == 2) {
                     std::vector<Out> got;
                     {
@@ -1017,6 +1334,7 @@ int main(int argc, char** argv) {
                     }
                     test_tolerance(*M, *A, bs, got, 0.03, 0.02);
                     test_mailbox(*M, *A, bs, want);
+                    test_pool_busy(*M, *A, bs, want);   // MB_ERR_POOL and the pool's claim coming back
                 }
                 if (M == &mnano && parts == 1) test_calibration(*A, M->lim);
             }
