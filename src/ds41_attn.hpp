@@ -76,6 +76,11 @@ constexpr size_t part_floats(int T, int groups) {
 // ratio=0 ignores compressed data. part holds part_floats(T,groups).
 void attention(const float* q, const float* sinks, const Row*, int ring_slots, int ratio, const int* selected,
                float* part, float* out, int groups, int T, cudaStream_t);
+// ds41 WP11 (DSpark, SPEC 10.4): window-only attention where each row's pos is its lane's last main position and the
+// ring also holds the lane's block rows at pos + 1 .. pos + ahead: every row attends to ring positions
+// max(0, pos - 127) .. pos + ahead (the block's rows unmasked) and its head's sink. part as attention()'s.
+void attention_window(const float* q, const float* sinks, const Row*, int ring_slots, int ahead, float* part, float* out,
+                      int groups, int T, cudaStream_t);
 // Inverse rope + explicit FP8 grid leaves contiguous [T][groups][4096] for Wo_a.
 void output_input(float* out, const Row*, int groups, int T, bool yarn, cudaStream_t);
 } // namespace fnx::ds41_attn

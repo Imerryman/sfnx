@@ -367,9 +367,15 @@ __global__ void __launch_bounds__(EG_THREADS) k_engram(float* R, const float* mi
 // ---------------------------------------------------------------- the router
 // 4 logit rows a block, two warps a row (8 rows a block was 48 blocks: 24 us at one row for the 7.9 MB of weights)
 constexpr int RT_THREADS = 256, RT_WPR = 2, RT_ROWS = RT_THREADS / 32 / RT_WPR;
-constexpr int RT_BLOCKS = NEXP / RT_ROWS, RT_NC = N / 4 / 32 / RT_WPR;          // 96 blocks; 20 float4 of weights a lane
-constexpr int RT_PICKS = TMAX * TOPK, RT_CHUNKS = TMAX / JOB_ROWS;
-static_assert(NEXP % RT_ROWS == 0 && N % (4 * 32 * RT_WPR) == 0 && NEXP % 32 == 0, "the router's rows and lanes");
+constexpr int RT_NC = N / 4 / 32 / RT_WPR;                                        // 20 float4 of weights a lane
+constexpr int RT_CHUNKS = TMAX / JOB_ROWS;
+static_assert(N % (4 * 32 * RT_WPR) == 0, "the router's lanes");
+// ds41 WP11: the router's kernels are templated on the experts (NE) and picks a row (TK): the trunk's 384 / 6 and
+// DSpark's 128 / 3 (route's nexp, topk); a grid of NE / RT_ROWS blocks (96 for the trunk's, 32 for DSpark's)
+template <int NE, int TK> struct RtShape {
+    static constexpr int BLOCKS = NE / RT_ROWS, PICKS = TMAX * TK;
+    static_assert(NE % RT_ROWS == 0 && NE % 32 == 0 && NE / 32 <= 32 && TK >= 1 && TK <= 32, "the router's rows, lanes and picks");
+};
 static_assert(TMAX % JOB_ROWS == 0, "an expert's picks in whole jobs");
 
 struct RouteArgs {
@@ -399,33 +405,35 @@ __device__ __forceinline__ float sqrt_softplus(float l) { return __fsqrt_rn(l > 
 
 // the last block: the selection (a warp a row), the picks' places among their expert's picks (in pick order), the jobs
 // and the entries, the request
+template <int NE, int TK>
 __device__ void route_block(const RouteArgs& a) {
-    __shared__ int ex[RT_PICKS];          // the picks' experts, t * TOPK + k
+    constexpr int RT_PICKS = RtShape<NE, TK>::PICKS;
+    __shared__ int ex[RT_PICKS];          // the picks' experts, t * TK + k
     __shared__ float pw[RT_PICKS];        // their weights
     __shared__ int rank[RT_PICKS];        // the pick's place among its expert's picks
-    __shared__ int cnt[NEXP];             // picks of each expert
-    __shared__ int jof[NEXP][RT_CHUNKS];  // the job of each JOB_ROWS of an expert's picks (in VRAM), [0]: its entry (cold)
+    __shared__ int cnt[NE];               // picks of each expert
+    __shared__ int jof[NE][RT_CHUNKS];    // the job of each JOB_ROWS of an expert's picks (in VRAM), [0]: its entry (cold)
     __shared__ int nj, ne;
     __shared__ uint32_t seq;
-    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, T = a.T, P = T * TOPK;
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, T = a.T, P = T * TK;
     for (int t = warp; t < T; t += RT_THREADS / 32) {
-        float s[NEXP / 32], v[NEXP / 32];
+        float s[NE / 32], v[NE / 32];
 #pragma unroll
-        for (int i = 0; i < NEXP / 32; ++i) {
+        for (int i = 0; i < NE / 32; ++i) {
             const int e = lane + 32 * i;
-            s[i] = sqrt_softplus(__ldcg(a.logits + (size_t) t * NEXP + e));
+            s[i] = sqrt_softplus(__ldcg(a.logits + (size_t) t * NE + e));
             v[i] = s[i] + a.bias[e];
         }
         unsigned taken = 0;
-        int ids[TOPK];
-        float sv[TOPK];
+        int ids[TK];
+        float sv[TK];
 #pragma unroll 1
-        for (int k = 0; k < TOPK; ++k) {
+        for (int k = 0; k < TK; ++k) {
             float bv = 0.0f, bs = 0.0f;
-            int bi = NEXP;
+            int bi = NE;
 #pragma unroll
-            for (int i = 0; i < NEXP / 32; ++i)
-                if (!(taken >> i & 1u) && (bi == NEXP || v[i] > bv)) bv = v[i], bs = s[i], bi = lane + 32 * i;
+            for (int i = 0; i < NE / 32; ++i)
+                if (!(taken >> i & 1u) && (bi == NE || v[i] > bv)) bv = v[i], bs = s[i], bi = lane + 32 * i;
 #pragma unroll
             for (int o = 16; o; o >>= 1) {
                 const float ov = __shfl_xor_sync(FULL, bv, o), os = __shfl_xor_sync(FULL, bs, o);
@@ -438,9 +446,9 @@ __device__ void route_block(const RouteArgs& a) {
         }
         if (lane == 0) {
             float sum = 1e-20f;
-            for (int k = 0; k < TOPK; ++k) sum += sv[k];
-            for (int k = 0; k < TOPK; ++k) {
-                const int p = t * TOPK + k;
+            for (int k = 0; k < TK; ++k) sum += sv[k];
+            for (int k = 0; k < TK; ++k) {
+                const int p = t * TK + k;
                 const float w = __fdiv_rn(sv[k], sum) * a.scale;
                 a.topi[p] = ids[k];
                 a.topw[p] = w;
@@ -449,7 +457,7 @@ __device__ void route_block(const RouteArgs& a) {
             }
         }
     }
-    for (int i = tid; i < NEXP; i += RT_THREADS) cnt[i] = 0;
+    for (int i = tid; i < NE; i += RT_THREADS) cnt[i] = 0;
     if (tid == 0) seq = a.base ? *a.tag * 64u + (uint32_t) a.call : 0u;
     __syncthreads();
     // each pick's place among its expert's picks: 32 picks at a time in order, an expert's picks in one step by match
@@ -491,7 +499,7 @@ __device__ void route_block(const RouteArgs& a) {
     const bool publish = req && ne > 0;
     bool wrote = false;   // this thread wrote some of the request
     for (int p = tid; p < P; p += RT_THREADS) {
-        const int e = ex[p], r = rank[p], t = p / TOPK;
+        const int e = ex[p], r = rank[p], t = p / TK;
         if (in_vram(a.slot_of, e)) {
             Job& jb = a.jobs[jof[e][r / JOB_ROWS]];
             const int s = r % JOB_ROWS;
@@ -514,8 +522,8 @@ __device__ void route_block(const RouteArgs& a) {
     }
     for (int t = tid; t < T; t += RT_THREADS) {
         unsigned m = 0;
-        for (int k = 0; k < TOPK; ++k)
-            if (in_vram(a.slot_of, ex[t * TOPK + k])) m |= 1u << k;
+        for (int k = 0; k < TK; ++k)
+            if (in_vram(a.slot_of, ex[t * TK + k])) m |= 1u << k;
         a.gmask[t] = m;
     }
     if (tid == 0) {
@@ -541,6 +549,7 @@ __device__ void route_block(const RouteArgs& a) {
     if (tid == 0) *a.counter = 0u;
 }
 
+template <int NE, int TK>
 __global__ void __launch_bounds__(RT_THREADS) k_route(RouteArgs a) {
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, rw = warp / RT_WPR, hf = warp % RT_WPR, T = a.T;
     // the request's q8_1 rows of x: this block's share of them into the call's slot (whether or not a cold expert
@@ -584,7 +593,7 @@ __global__ void __launch_bounds__(RT_THREADS) k_route(RouteArgs a) {
     __syncthreads();
     for (int i = tid; i < T * RT_ROWS; i += RT_THREADS) {
         const int t = i / RT_ROWS, r = i % RT_ROWS;
-        a.logits[(size_t) t * NEXP + blockIdx.x * RT_ROWS + r] = rsum[t][r * RT_WPR] + rsum[t][r * RT_WPR + 1];
+        a.logits[(size_t) t * NE + blockIdx.x * RT_ROWS + r] = rsum[t][r * RT_WPR] + rsum[t][r * RT_WPR + 1];
     }
     __shared__ bool last;
     if (wrote) __threadfence_system();
@@ -594,7 +603,7 @@ __global__ void __launch_bounds__(RT_THREADS) k_route(RouteArgs a) {
     __syncthreads();
     if (!last) return;
     __threadfence();
-    route_block(a);
+    route_block<NE, TK>(a);
 }
 
 // ---------------------------------------------------------------- the experts' gate|up, h, and down
@@ -791,14 +800,60 @@ __global__ void __launch_bounds__(DN_THREADS) k_ffn_down(FfnArgs a, int gs, int 
     }
 }
 
+// ---------------------------------------------------------------- ds41 WP11: dense Q8_0 projections
+// gate|up's structure (k_ffn_gu) for any K and output count, over groups: block (16 output rows, group, a chunk of up to
+// TT window rows), two rows a warp, a lane a K block in turn, each weight block decoded once for the chunk's rows and each
+// activation block once for both rows. A row's sum: each lane's blocks in order, then the warp's tree: the same bits
+// at any T, chunk or grid
+constexpr int DE_THREADS = 256, DE_RPW = 2, DE_ROWS = DE_THREADS / 32 * DE_RPW;
+template <int TT>
+__global__ void __launch_bounds__(DE_THREADS) k_dense(const int8_t* wq, const uint16_t* wd, int kb, int nout, const block_q8_1* x, int xs,
+                                                      float* y, int ys, int T) {
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = blockIdx.y, t0 = blockIdx.z * TT, n = min(TT, T - t0);
+    const int o0 = blockIdx.x * DE_ROWS + warp * DE_RPW;
+    if (o0 >= nout) return;
+    const int nr = min(DE_RPW, nout - o0);
+    float acc[DE_RPW][TT];
+#pragma unroll
+    for (int r = 0; r < DE_RPW; ++r)
+#pragma unroll
+        for (int j = 0; j < TT; ++j) acc[r][j] = 0.0f;
+    const size_t K = (size_t) kb * 32, row0 = (size_t) g * nout + o0;
+#pragma unroll 1
+    for (int b = lane; b < kb; b += 32) {
+        WBlk w[DE_RPW];
+#pragma unroll
+        for (int r = 0; r < DE_RPW; ++r) {
+            const size_t row = row0 + (r < nr ? r : 0);
+            w[r] = q8_blk(wq + row * K + (size_t) b * 32, wd + row * kb + b);
+        }
+#pragma unroll
+        for (int j = 0; j < TT; ++j)
+            if (j < n) {
+                const YBlk yb = y_blk(x + (size_t) (t0 + j) * xs + (size_t) g * kb + b);
+#pragma unroll
+                for (int r = 0; r < DE_RPW; ++r) acc[r][j] += blk_dot(w[r], yb);
+            }
+    }
+#pragma unroll
+    for (int r = 0; r < DE_RPW; ++r)
+#pragma unroll
+        for (int j = 0; j < TT; ++j)
+            if (j < n) {
+                const float v = wsum(acc[r][j]);
+                if (lane == 0 && r < nr) y[(size_t) (t0 + j) * ys + (size_t) g * nout + o0 + r] = v;
+            }
+}
+
+template <int TK>   // ds41 WP11: the picks a row (the trunk's 6, DSpark's 3)
 __global__ void k_combine(const float* part, int ps, const unsigned* gmask, const float* sh, int shs, float* out, int os) {
     const int t = blockIdx.y;
     const unsigned m = gmask[t];
     for (int o = blockIdx.x * blockDim.x + threadIdx.x; o < N; o += gridDim.x * blockDim.x) {
         float acc = sh ? sh[(size_t) t * shs + o] : 0.0f;
 #pragma unroll
-        for (int k = 0; k < TOPK; ++k)
-            if (m >> k & 1u) acc += part[((size_t) t * TOPK + k) * ps + o];
+        for (int k = 0; k < TK; ++k)
+            if (m >> k & 1u) acc += part[((size_t) t * TK + k) * ps + o];
         out[(size_t) t * os + o] = acc;
     }
 }
@@ -929,8 +984,10 @@ void engram_gate(float* R, const float* mix, const HcWrite& w, const float* kv, 
     ck("engram_gate");
 }
 
-void route(const RouteW& w, const float* x, const RouteOut& o, const Publish* pub, int T, cudaStream_t st) {
+void route(const RouteW& w, const float* x, const RouteOut& o, const Publish* pub, int T, cudaStream_t st, int nexp, int topk) {
     need_rows(T, "route");
+    need((nexp == NEXP && topk == TOPK) || (nexp == DS_NEXP && topk == DS_TOPK),
+         "route: " + std::to_string(nexp) + " experts, top " + std::to_string(topk) + " (compiled: the trunk's 384 / 6, DSpark's 128 / 3)");
     need(w.W && w.bias && x && o.logits && o.topi && o.topw && o.jobs && o.njobs && o.gmask && o.ncpu && o.counter, "route: its arguments");
     RouteArgs a{w.W, x, w.bias, w.scale, w.slot_of, o.logits, o.topi, o.topw, o.jobs, o.njobs, o.gmask, o.ncpu, o.counter,
                 nullptr, cpu::MbLayout{}, nullptr, nullptr, 0, 0, T};
@@ -938,7 +995,7 @@ void route(const RouteW& w, const float* x, const RouteOut& o, const Publish* pu
         const cpu::MbLayout& L = pub->L;
         need(pub->base && pub->xq && pub->tag, "route: the request's mailbox, rows and tag");
         need(L.ok() && L.k_in == N && L.n_out == N, "route: a mailbox laid out for N-wide experts");
-        need(L.max_ent >= std::min(T * TOPK, NEXP), "route: a mailbox of " + std::to_string(L.max_ent) + " entries for " + std::to_string(T) + " rows");
+        need(L.max_ent >= std::min(T * topk, nexp), "route: a mailbox of " + std::to_string(L.max_ent) + " entries for " + std::to_string(T) + " rows");
         need(T <= cpu::MB_ROWS, "route: a request carries " + std::to_string(cpu::MB_ROWS) + " rows, not " + std::to_string(T));
         need(pub->call >= 0 && pub->call < 64 && pub->layer >= 0 && pub->layer < 65536, "route: the call (0..63) and layer");
         need(L.q8_row() % 16 == 0 && L.q8_off() % 16 == 0 && L.slot_bytes() % 16 == 0 && (size_t) pub->xq % 16 == 0 && (size_t) pub->base % 16 == 0,
@@ -950,7 +1007,8 @@ void route(const RouteW& w, const float* x, const RouteOut& o, const Publish* pu
         a.call = pub->call;
         a.layer = pub->layer;
     }
-    k_route<<<RT_BLOCKS, RT_THREADS, 0, st>>>(a);
+    if (nexp == NEXP) k_route<NEXP, TOPK><<<RtShape<NEXP, TOPK>::BLOCKS, RT_THREADS, 0, st>>>(a);
+    else k_route<DS_NEXP, DS_TOPK><<<RtShape<DS_NEXP, DS_TOPK>::BLOCKS, RT_THREADS, 0, st>>>(a);
     ck("route");
 }
 
@@ -976,10 +1034,12 @@ void experts_down(const MxExperts& dn, int ffs, const Job* jobs, const int* njob
     ck("experts_down");
 }
 
-void moe_combine(const float* part, int ps, const unsigned* gmask, const float* sh, int shs, float* out, int os, int T, cudaStream_t st) {
+void moe_combine(const float* part, int ps, const unsigned* gmask, const float* sh, int shs, float* out, int os, int T, cudaStream_t st,
+                 int topk) {
     need_rows(T, "moe_combine");
-    need(part && gmask && out && ps >= N && os >= N && (!sh || shs >= N), "moe_combine: its arguments");
-    k_combine<<<dim3(N / 256, T), 256, 0, st>>>(part, ps, gmask, sh, shs, out, os);
+    need(part && gmask && out && ps >= N && os >= N && (!sh || shs >= N) && (topk == TOPK || topk == DS_TOPK), "moe_combine: its arguments");
+    if (topk == TOPK) k_combine<TOPK><<<dim3(N / 256, T), 256, 0, st>>>(part, ps, gmask, sh, shs, out, os);
+    else k_combine<DS_TOPK><<<dim3(N / 256, T), 256, 0, st>>>(part, ps, gmask, sh, shs, out, os);
     ck("moe_combine");
 }
 
@@ -995,6 +1055,25 @@ void shared_expert(const Q8S& gu, const Q8S& dn, int ffs, const void* xq, float 
     a.qd = dn.d;
     ffn_launch<W_Q8>(true, a, njobs, st);
     ck("shared_expert");
+}
+
+void dense(const Q8S& w, int K, int nout, int groups, const void* xq, int xs, float* y, int ys, int T, cudaStream_t st) {
+    need_rows(T, "dense");
+    need(w.q && w.d && xq && y && K >= 32 && K % 32 == 0 && nout >= 1 && groups >= 1, "dense: Q8_0 rows in the split layout, rows and outputs");
+    need(xs >= groups * (K / 32) && ys >= groups * nout, "dense: the rows' strides");
+    need((size_t) w.q % 16 == 0, "dense: the int8 rows 16-byte aligned");
+    const int tt = T <= 1 ? 1 : T <= 2 ? 2 : T <= 4 ? 4 : T <= 8 ? 8 : T <= 16 ? 16 : 32;
+    const dim3 grid((nout + DE_ROWS - 1) / DE_ROWS, groups, (T + tt - 1) / tt);
+    const block_q8_1* x = (const block_q8_1*) xq;
+    switch (tt) {
+        case 1: k_dense<1><<<grid, DE_THREADS, 0, st>>>(w.q, w.d, K / 32, nout, x, xs, y, ys, T); break;
+        case 2: k_dense<2><<<grid, DE_THREADS, 0, st>>>(w.q, w.d, K / 32, nout, x, xs, y, ys, T); break;
+        case 4: k_dense<4><<<grid, DE_THREADS, 0, st>>>(w.q, w.d, K / 32, nout, x, xs, y, ys, T); break;
+        case 8: k_dense<8><<<grid, DE_THREADS, 0, st>>>(w.q, w.d, K / 32, nout, x, xs, y, ys, T); break;
+        case 16: k_dense<16><<<grid, DE_THREADS, 0, st>>>(w.q, w.d, K / 32, nout, x, xs, y, ys, T); break;
+        default: k_dense<32><<<grid, DE_THREADS, 0, st>>>(w.q, w.d, K / 32, nout, x, xs, y, ys, T); break;
+    }
+    ck("dense");
 }
 
 void quantize_rows(const float* x, int xs, int n, void* q, int8_t* tq, float* td, int T, cudaStream_t st) {

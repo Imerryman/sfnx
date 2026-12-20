@@ -157,6 +157,7 @@ struct Plan {
     std::vector<RoleInfo> roles;   // the files given, main first
     bool dspark = false;
     size_t dspark_dense = 0, dspark_experts = 0;   // its weights (placed by WP11)
+    std::vector<float> ds_clamp_exp, ds_clamp_shexp;   // ds41 WP11: DSpark's SwiGLU clamps a block, routed and shared
     std::vector<StagePlan> stages;
     std::vector<CardPlan> cards;
     std::string pattern() const;   // a letter a block: . window only, K K/V and index source, C also the candidate source, I index source, r reads its sources'

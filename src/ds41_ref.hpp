@@ -260,4 +260,356 @@ inline void engram_gate(Vec& X,const float* keys,const float* value,const float*
 inline Vec head(const Vec& X,const std::array<float,4>& pre,const float* norm,const float* output,int vocab=129280) {
     Vec h=hc_pre(X,pre);rmsnorm(h.data(),norm,int(h.size()));return linear(h,output,vocab);
 }
+
+// ---------------------------------------------------------------- DSpark, the block drafter (ds41 WP11)
+// SPEC-DS41 section 10, from the official inference/model.py:1022-1159 (DSparkAttention, DSparkMarkovHead,
+// DSparkConfidenceHead, DSparkBlock), 1210-1216 (its blocks share the trunk's embedding and head) and 1277-1285
+// (forward_spec). Batched over draft rounds (a round: one lane's block of 5 rows), every weight row decoded once for all
+// rounds' rows, as the CPU harness's trunk does. F32 as the rest of this file; with Weights::q8 it also rounds every
+// quantized GEMM's input to q8_1 as the card does (src/ds41_kernels.cu, q8_put), the GPU test's exact emulation.
+namespace dspark {
+constexpr int BLOCKS = 3, BLOCK = 5, NOISE = 128799, RANK = 256, NEXP = 128, TOPK = 3, TAPS = 3, TARGET0 = 37;
+constexpr int DIM = 5120, HDIM = 512, HEADS = 64, QLR = 1280, GROUPS = 8, OLR = 1024, FF = 2304, VOCAB = 129280, WIN = 128;
+
+// a matrix as the GGUF stores it: ggml type, ne0 (values a row), ne1 (rows), ne2 (experts)
+struct Mat {
+    int type = 0, in = 0, out = 0, n = 1;
+    const void* data = nullptr;
+    size_t row_bytes() const { const Quant q = quant(type); return size_t(in / q.block) * size_t(q.bytes); }
+    const uint8_t* row(int expert, int r) const {
+        return static_cast<const uint8_t*>(data) + (size_t(expert) * size_t(out) + size_t(r)) * row_bytes();
+    }
+};
+// x times rows [r0, r0 + rows) of expert e's matrix
+inline std::vector<Vec> mat_rows(const Mat& m, const std::vector<Vec>& x, int e = 0, int r0 = 0, int rows = -1) {
+    if (rows < 0) rows = m.out - r0;
+    require(m.data && e >= 0 && e < m.n && r0 >= 0 && rows > 0 && r0 + rows <= m.out, "DSpark matrix slice");
+    return batch_linear(m.type, m.row(e, r0), m.in, rows, x);
+}
+// f32 to f16 bits, to nearest even (as __float2half), subnormals and overflow included
+inline uint16_t half_bits(float f) {
+    uint32_t x; std::memcpy(&x, &f, 4);
+    const uint32_t sign = (x >> 16) & 0x8000u, exp = (x >> 23) & 0xffu;
+    uint32_t mant = x & 0x7fffffu;
+    if (exp == 255) return uint16_t(sign | 0x7c00u | (mant ? 0x200u : 0u));
+    const int e = int(exp) - 112;   // f16's biased exponent
+    if (e >= 31) return uint16_t(sign | 0x7c00u);
+    if (e <= 0) {
+        if (e < -10) return uint16_t(sign);
+        mant |= 0x800000u;
+        const int shift = 14 - e;
+        uint32_t h = mant >> shift;
+        const uint32_t rem = mant & ((1u << shift) - 1u), half = 1u << (shift - 1);
+        if (rem > half || (rem == half && (h & 1u))) ++h;
+        return uint16_t(sign | h);
+    }
+    uint32_t h = sign | (uint32_t(e) << 10) | (mant >> 13);
+    const uint32_t rem = mant & 0x1fffu;
+    if (rem > 0x1000u || (rem == 0x1000u && (h & 1u))) ++h;
+    return uint16_t(h);
+}
+// the card's q8_1 rows read back: per 32 values d = amax / 127, q = round(v / d), the value q * f16(d)
+inline void q8_roundtrip(float* x, int n) {
+    require(n % 32 == 0, "q8_1 rows of whole blocks");
+    for (int j = 0; j < n; j += 32) {
+        float amax = 0;
+        for (int i = 0; i < 32; ++i) amax = std::max(amax, std::abs(x[j + i]));
+        const float d = amax / 127.0f, dh = f16(half_bits(d));
+        for (int i = 0; i < 32; ++i) x[j + i] = amax == 0.0f ? 0.0f : std::round(x[j + i] / d) * dh;
+    }
+}
+template <class F> inline void par_for(int n, F f) {
+#ifdef _OPENMP
+#pragma omp parallel for schedule(dynamic, 1)
+#endif
+    for (int i = 0; i < n; ++i) f(i);
+}
+
+struct Block {
+    Vec attn_norm, q_a_norm, kv_norm, sinks, ffn_norm, router, bias;
+    Vec hc_attn_fn, hc_attn_scale, hc_attn_base, hc_ffn_fn, hc_ffn_scale, hc_ffn_base;
+    Mat q_a, q_b, kv, o_a, o_b, sh_gate, sh_up, sh_down, gate, up, down;
+    float lim_exp = 10, lim_sh = 10;
+};
+struct Weights {
+    Block blk[BLOCKS];
+    Mat fc, markov_w1, markov_w2;   // fc: main_proj [5120][15360]; the Markov head's embed and head [129280][256]
+    Mat head, embd;                 // the trunk's output.weight and token_embd (model.py:1210-1216)
+    Vec enc_norm, out_norm, conf;   // main_norm, mtp.2.norm, the confidence head's proj [5376]
+    float scale = 1.5f;             // the routed weights after normalizing
+    bool q8 = false;                // round every quantized GEMM's input to q8_1, as the card does
+};
+// a quantized GEMM as the card runs it: its input rows rounded to q8_1 first (Weights::q8)
+inline std::vector<Vec> mm(const Weights& w, const Mat& m, const std::vector<Vec>& x, int e = 0, int r0 = 0, int rows = -1) {
+    if (!w.q8) return mat_rows(m, x, e, r0, rows);
+    std::vector<Vec> q = x;
+    for (Vec& r : q) q8_roundtrip(r.data(), int(r.size()));
+    return mat_rows(m, q, e, r0, rows);
+}
+
+// SPEC 10.3, model.py:1131-1133, 1046-1049: every main position's row m = rmsnorm(main_proj t, main_norm), t the
+// stream means entering the target layers 37, 38, 39 side by side [rows][3 x 5120]; shared by the three blocks
+inline std::vector<Vec> main_rows(const Weights& w, const std::vector<Vec>& taps) {
+    for (const Vec& t : taps) require(t.size() == size_t(TAPS * DIM), "DSpark taps: 3 x 5120 a row");
+    std::vector<Vec> m = mm(w, w.fc, taps);
+    for (Vec& r : m) rmsnorm(r.data(), w.enc_norm.data(), DIM);
+    return m;
+}
+// block b's ring row of each main row at its position: fp8round32(rope_pos(kv_norm(wkv m))), theta 10000 plain
+inline std::vector<Vec> ring_rows(const Weights& w, int b, const std::vector<Vec>& m, const std::vector<int>& pos) {
+    require(m.size() == pos.size(), "DSpark ring rows: a position a row");
+    std::vector<Vec> kv = mm(w, w.blk[b].kv, m);
+    for (size_t r = 0; r < kv.size(); ++r) {
+        rmsnorm(kv[r].data(), w.blk[b].kv_norm.data(), HDIM);
+        rope(kv[r].data() + HDIM - 64, pos[r], false);
+        round_activation(kv[r].data(), HDIM, ds41_ref::Round::WindowFP8);
+    }
+    return kv;
+}
+
+// a round: one lane's block. pos: its last main position (seeded); anchor: the trunk's token at pos + 1; each block's
+// ring rows for positions max(0, pos - 127) .. pos (any order: attention is over the set)
+struct Round {
+    int pos = 0, anchor = 0;
+    std::array<std::vector<const float*>, BLOCKS> ring;
+};
+struct Draft {
+    std::array<int, BLOCK> token{};    // o_1 .. o_5, the drafts for positions pos + 2 .. pos + 6
+    std::array<float, BLOCK> conf{};   // confidence logits: sigmoid is the predicted acceptance of token[i]
+    std::array<float, BLOCK> gap{};    // each step's top-2 gap of the biased logits (near ties)
+    std::vector<Vec> hidden;           // the rows' h = hc_pre(X, pre) after block 2 (keep_hidden)
+    std::vector<Vec> logits;           // the rows' logits, the Markov bias added (keep_hidden)
+    std::array<std::array<std::array<int, TOPK>, BLOCK>, BLOCKS> picks{};   // each block's picks a row, the router's order
+    std::array<std::array<float, BLOCK>, BLOCKS> pick_gap{};                // its last pick's biased score less the next's
+    std::array<std::vector<Vec>, BLOCKS> x_attn, y_ffn;   // each block's rows after its attention's write, its FFN output (keep_hidden)
+};
+
+// MoE.forward (model.py:891-906) with DSpark's Gate (128 experts, top 3, sqrt-softplus, normalized, x scale)
+inline std::vector<Vec> moe(const Weights& w, const Block& L, const std::vector<Vec>& x, std::vector<std::array<int, TOPK>>* picks = nullptr,
+                            std::vector<float>* gaps = nullptr) {
+    const int T = int(x.size());
+    std::vector<Routing> routes(static_cast<size_t>(T));
+    if (picks) picks->assign(size_t(T), {});
+    if (gaps) gaps->assign(size_t(T), 0.0f);
+    par_for(T, [&](int t) {
+        const Vec lg = linear(x[size_t(t)], L.router.data(), NEXP);
+        routes[size_t(t)] = router(lg, L.bias.data(), TOPK, w.scale);
+        if (picks)
+            for (int k = 0; k < TOPK; ++k) (*picks)[size_t(t)][size_t(k)] = routes[size_t(t)].ids[size_t(k)];
+        if (gaps) {
+            Vec sel(static_cast<size_t>(NEXP));
+            for (int i = 0; i < NEXP; ++i) sel[size_t(i)] = std::sqrt(lg[size_t(i)] > 20 ? lg[size_t(i)] : std::log1p(std::exp(lg[size_t(i)]))) + L.bias[size_t(i)];
+            const std::vector<int> ids = topk(sel, TOPK + 1);
+            (*gaps)[size_t(t)] = sel[size_t(ids[TOPK - 1])] - sel[size_t(ids[TOPK])];
+        }
+    });
+    std::vector<Vec> g = mm(w, L.sh_gate, x), u = mm(w, L.sh_up, x);
+    for (int t = 0; t < T; ++t) swiglu(g[size_t(t)].data(), u[size_t(t)].data(), FF, 1.0f, L.lim_sh);
+    std::vector<Vec> y = mm(w, L.sh_down, g);
+    for (int e = 0; e < NEXP; ++e) {
+        std::vector<int> rr;
+        Vec wt;
+        std::vector<Vec> ex;
+        for (int t = 0; t < T; ++t)
+            for (size_t k = 0; k < routes[size_t(t)].ids.size(); ++k)
+                if (routes[size_t(t)].ids[k] == e) rr.push_back(t), wt.push_back(routes[size_t(t)].weights[k]), ex.push_back(x[size_t(t)]);
+        if (ex.empty()) continue;
+        std::vector<Vec> eg = mm(w, L.gate, ex, e), eu = mm(w, L.up, ex, e);
+        for (size_t j = 0; j < ex.size(); ++j) swiglu(eg[j].data(), eu[j].data(), FF, wt[j], L.lim_exp);
+        std::vector<Vec> ey = mm(w, L.down, eg, e);
+        for (size_t j = 0; j < rr.size(); ++j)
+            for (int i = 0; i < DIM; ++i) y[size_t(rr[j])][size_t(i)] += ey[j][size_t(i)];
+    }
+    return y;
+}
+
+// The draft's state between steps: each row's four streams X, the pre its next read collapses with, its position
+struct State {
+    std::vector<Vec> X;
+    std::vector<std::array<float, 4>> pre;
+    std::vector<int> pos;
+};
+// forward_embed (model.py:1131-1138): [anchor, noise x 4] at positions pos + 1 .. pos + 5, each row's embedding in the
+// 4 streams, pre one-hot (make_identity_pre_mix)
+inline State embed(const Weights& w, const std::vector<Round>& rounds) {
+    const int R = int(rounds.size()), T = R * BLOCK;
+    require(R > 0, "DSpark: no rounds");
+    for (const Round& r : rounds) {
+        require(r.pos >= 0 && r.anchor >= 0 && r.anchor < VOCAB, "DSpark round: position and anchor");
+        for (int b = 0; b < BLOCKS; ++b) require(int(r.ring[size_t(b)].size()) == std::min(WIN, r.pos + 1), "DSpark round: its ring rows");
+    }
+    State s;
+    s.X.assign(size_t(T), Vec(size_t(4 * DIM)));
+    s.pre.assign(size_t(T), {1, 0, 0, 0});
+    s.pos.assign(size_t(T), 0);
+    Vec noise(DIM), y(DIM);
+    dequant(w.embd.type, w.embd.row(0, NOISE), noise.data(), DIM);
+    for (int r = 0; r < R; ++r) {
+        dequant(w.embd.type, w.embd.row(0, rounds[size_t(r)].anchor), y.data(), DIM);
+        for (int i = 0; i < BLOCK; ++i) {
+            const Vec& e = i ? noise : y;
+            for (int k = 0; k < 4; ++k) std::copy(e.begin(), e.end(), s.X[size_t(r * BLOCK + i)].begin() + k * DIM);
+            s.pos[size_t(r * BLOCK + i)] = rounds[size_t(r)].pos + 1 + i;
+        }
+    }
+    return s;
+}
+// the attention sublayer (DSparkAttention, model.py:1060-1077, inside Block.forward's hyper-connections): from the
+// block's input rows s.X and the previous FFN's pre, its output y and this sublayer's mixes a (a.pre: the FFN's read;
+// a.post / a.comb: the write of y). Every query attends to its round's ring rows and all 5 block rows
+struct AttnOut {
+    std::vector<Vec> y;
+    std::vector<HCMix> a;
+};
+inline AttnOut attention(const Weights& w, int b, const std::vector<Round>& rounds, const State& s) {
+    const Block& L = w.blk[b];
+    const int T = int(s.X.size());
+    require(T == int(rounds.size()) * BLOCK && int(s.pre.size()) == T && int(s.pos.size()) == T, "DSpark attention: a state of the rounds' rows");
+    AttnOut out;
+    out.a.resize(size_t(T));
+    std::vector<Vec> x(static_cast<size_t>(T));
+    par_for(T, [&](int t) {
+        out.a[size_t(t)] = hc_mixes(s.X[size_t(t)], L.hc_attn_fn.data(), L.hc_attn_scale.data(), L.hc_attn_base.data());
+        x[size_t(t)] = hc_pre(s.X[size_t(t)], s.pre[size_t(t)]);
+        rmsnorm(x[size_t(t)].data(), L.attn_norm.data(), DIM);
+    });
+    std::vector<Vec> qr = mm(w, L.q_a, x);
+    for (Vec& v : qr) rmsnorm(v.data(), L.q_a_norm.data(), QLR);
+    std::vector<Vec> q = mm(w, L.q_b, qr), kv = mm(w, L.kv, x);
+    for (int t = 0; t < T; ++t) {
+        rmsnorm(kv[size_t(t)].data(), L.kv_norm.data(), HDIM);
+        rope(kv[size_t(t)].data() + HDIM - 64, s.pos[size_t(t)], false);
+        round_activation(kv[size_t(t)].data(), HDIM, ds41_ref::Round::WindowFP8);
+    }
+    std::vector<Vec> o(size_t(T), Vec(size_t(HEADS * HDIM)));
+    par_for(T * HEADS, [&](int th) {
+        const int t = th / HEADS, h = th % HEADS, r = t / BLOCK;
+        float* qh = q[size_t(t)].data() + size_t(h) * HDIM;
+        rope(qh + HDIM - 64, s.pos[size_t(t)], false);
+        std::vector<const float*> rows = rounds[size_t(r)].ring[size_t(b)];
+        for (int j = 0; j < BLOCK; ++j) rows.push_back(kv[size_t(r * BLOCK + j)].data());
+        Vec oh = sparse_attn(qh, rows, L.sinks[size_t(h)]);
+        rope(oh.data() + HDIM - 64, s.pos[size_t(t)], false, true);
+        std::copy(oh.begin(), oh.end(), o[size_t(t)].begin() + size_t(h) * HDIM);
+    });
+    for (Vec& v : o) round_activation(v.data(), HEADS * HDIM, ds41_ref::Round::WindowFP8);
+    std::vector<Vec> z(size_t(T), Vec(size_t(GROUPS * OLR)));
+    for (int g = 0; g < GROUPS; ++g) {
+        std::vector<Vec> og(static_cast<size_t>(T));
+        for (int t = 0; t < T; ++t) og[size_t(t)].assign(o[size_t(t)].begin() + g * 4096, o[size_t(t)].begin() + (g + 1) * 4096);
+        std::vector<Vec> zg = mm(w, L.o_a, og, 0, g * OLR, OLR);
+        for (int t = 0; t < T; ++t) std::copy(zg[size_t(t)].begin(), zg[size_t(t)].end(), z[size_t(t)].begin() + g * OLR);
+    }
+    out.y = mm(w, L.o_b, z);
+    return out;
+}
+// the FFN sublayer (MoE.forward, model.py:891-906): from the rows after the attention's write X and that attention's
+// pre, its output y, its mixes f (f.pre: the next block's read), the picks and their margins
+struct FfnOut {
+    std::vector<Vec> y;
+    std::vector<HCMix> f;
+    std::vector<std::array<int, TOPK>> picks;
+    std::vector<float> gap;
+};
+inline FfnOut ffn(const Weights& w, int b, const std::vector<Vec>& X, const std::vector<std::array<float, 4>>& pre) {
+    const Block& L = w.blk[b];
+    const int T = int(X.size());
+    FfnOut out;
+    out.f.resize(size_t(T));
+    std::vector<Vec> x(static_cast<size_t>(T));
+    par_for(T, [&](int t) {
+        out.f[size_t(t)] = hc_mixes(X[size_t(t)], L.hc_ffn_fn.data(), L.hc_ffn_scale.data(), L.hc_ffn_base.data());
+        x[size_t(t)] = hc_pre(X[size_t(t)], pre[size_t(t)]);
+        rmsnorm(x[size_t(t)].data(), L.ffn_norm.data(), DIM);
+    });
+    out.y = moe(w, L, x, &out.picks, &out.gap);
+    return out;
+}
+// what a block leaves for a test: its rows after its attention's write, its FFN output, its picks and their margins
+struct BlockTrace {
+    std::vector<Vec> x_attn, y_ffn;
+    std::vector<std::array<int, TOPK>> picks;
+    std::vector<float> gap;
+};
+// one DSpark block (Block.forward, model.py:970-996): s.X becomes the rows after the FFN's write, s.pre that FFN's pre
+inline BlockTrace block(const Weights& w, int b, const std::vector<Round>& rounds, State& s) {
+    const int T = int(s.X.size());
+    AttnOut at = attention(w, b, rounds, s);
+    for (int t = 0; t < T; ++t) s.X[size_t(t)] = hc_post(at.y[size_t(t)], s.X[size_t(t)], at.a[size_t(t)]);
+    std::vector<std::array<float, 4>> pa(static_cast<size_t>(T));
+    for (int t = 0; t < T; ++t) pa[size_t(t)] = at.a[size_t(t)].pre;
+    FfnOut ff = ffn(w, b, s.X, pa);
+    BlockTrace tr;
+    tr.x_attn = s.X;
+    for (int t = 0; t < T; ++t) {
+        s.X[size_t(t)] = hc_post(ff.y[size_t(t)], s.X[size_t(t)], ff.f[size_t(t)]);
+        s.pre[size_t(t)] = ff.f[size_t(t)].pre;
+    }
+    tr.y_ffn = std::move(ff.y);
+    tr.picks = std::move(ff.picks);
+    tr.gap = std::move(ff.gap);
+    return tr;
+}
+// forward_head (model.py:1140-1159): h = hc_pre(X, the last FFN's pre); logits = head(rmsnorm(h, mtp.2.norm)); token by
+// token the Markov bias of the previous token added before the argmax (temperature 0); confidence = proj([h; embed])
+inline std::vector<Draft> head(const Weights& w, const std::vector<Round>& rounds, const State& s, bool keep_hidden = false) {
+    const int R = int(rounds.size()), T = R * BLOCK;
+    require(int(s.X.size()) == T, "DSpark head: a state of the rounds' rows");
+    std::vector<Vec> h(static_cast<size_t>(T)), xn(static_cast<size_t>(T));
+    for (int t = 0; t < T; ++t) {
+        h[size_t(t)] = hc_pre(s.X[size_t(t)], s.pre[size_t(t)]);
+        xn[size_t(t)] = h[size_t(t)];
+        rmsnorm(xn[size_t(t)].data(), w.out_norm.data(), DIM);
+    }
+    std::vector<Vec> logits = mm(w, w.head, xn);
+    std::vector<Draft> out(static_cast<size_t>(R));
+    std::vector<int> cur(static_cast<size_t>(R));
+    for (int r = 0; r < R; ++r) cur[size_t(r)] = rounds[size_t(r)].anchor;
+    for (int i = 0; i < BLOCK; ++i) {
+        std::vector<Vec> e(static_cast<size_t>(R), Vec(static_cast<size_t>(RANK)));
+        for (int r = 0; r < R; ++r) dequant(w.markov_w1.type, w.markov_w1.row(0, cur[size_t(r)]), e[size_t(r)].data(), RANK);
+        const std::vector<Vec> bias = mat_rows(w.markov_w2, e);   // unquantized on the card too
+        for (int r = 0; r < R; ++r) {
+            const int t = r * BLOCK + i;
+            Vec& zl = logits[size_t(t)];
+            int best = 0;
+            float b1 = -INFINITY, b2 = -INFINITY;
+            for (int v = 0; v < VOCAB; ++v) {
+                const float sv = zl[size_t(v)] += bias[size_t(r)][size_t(v)];
+                if (sv > b1) b2 = b1, b1 = sv, best = v;
+                else if (sv > b2) b2 = sv;
+            }
+            out[size_t(r)].token[size_t(i)] = best;
+            out[size_t(r)].gap[size_t(i)] = b1 - b2;
+            out[size_t(r)].conf[size_t(i)] = dot(w.conf.data(), h[size_t(t)].data(), DIM) + dot(w.conf.data() + DIM, e[size_t(r)].data(), RANK);
+            cur[size_t(r)] = best;
+        }
+    }
+    if (keep_hidden)
+        for (int r = 0; r < R; ++r) {
+            out[size_t(r)].hidden.assign(h.begin() + r * BLOCK, h.begin() + (r + 1) * BLOCK);
+            out[size_t(r)].logits.assign(logits.begin() + r * BLOCK, logits.begin() + (r + 1) * BLOCK);
+        }
+    return out;
+}
+// forward_spec at start_pos > 0 for a batch of rounds: embed, the three blocks, the head
+inline std::vector<Draft> draft(const Weights& w, const std::vector<Round>& rounds, bool keep_hidden = false) {
+    State s = embed(w, rounds);
+    std::array<BlockTrace, BLOCKS> tr;
+    for (int b = 0; b < BLOCKS; ++b) tr[size_t(b)] = block(w, b, rounds, s);
+    std::vector<Draft> out = head(w, rounds, s, keep_hidden);
+    for (size_t r = 0; r < out.size(); ++r)
+        for (int b = 0; b < BLOCKS; ++b) {
+            for (int i = 0; i < BLOCK; ++i) {
+                out[r].picks[size_t(b)][size_t(i)] = tr[size_t(b)].picks[r * BLOCK + size_t(i)];
+                out[r].pick_gap[size_t(b)][size_t(i)] = tr[size_t(b)].gap[r * BLOCK + size_t(i)];
+            }
+            if (keep_hidden) {
+                out[r].x_attn[size_t(b)].assign(tr[size_t(b)].x_attn.begin() + r * BLOCK, tr[size_t(b)].x_attn.begin() + (r + 1) * BLOCK);
+                out[r].y_ffn[size_t(b)].assign(tr[size_t(b)].y_ffn.begin() + r * BLOCK, tr[size_t(b)].y_ffn.begin() + (r + 1) * BLOCK);
+            }
+        }
+    return out;
+}
+} // namespace dspark
 } // namespace fnx::ds41_ref
