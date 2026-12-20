@@ -704,7 +704,12 @@ MbService::MbService(CpuPool& pool, const std::vector<Box>& boxes, const SvcOpts
         if (L.parts != pool.parts()) throw std::runtime_error(w + std::to_string(L.parts) + " parts, the pool has " + std::to_string(pool.parts()));
         seen_.emplace_back((size_t) L.slots, 0u);
         for (int sl = 0; sl < L.slots; ++sl) seen_.back()[(size_t) sl] = __atomic_load_n(&L.req(box_[i].base, sl)->seq, __ATOMIC_ACQUIRE);
+        ent_copy_.resize(std::max(ent_copy_.size(), (size_t) L.max_ent));
+        q8_copy_.resize(std::max(q8_copy_.size(), (size_t) MB_ROWS * L.q8_row()));
     }
+    // the per-request tables at their largest now: serve() allocates nothing
+    slots_.resize(std::max<size_t>(1, ent_copy_.size()));
+    seen_exp_.assign((size_t) s.nexp, 0);
     if (o_.lim.size() != 1 && o_.lim.size() != (size_t) A.layers())
         throw std::runtime_error("MbService: the activation's clamp for one layer or every layer (" + std::to_string(o_.lim.size()) + " given)");
     if (o_.idle_us < 0 || o_.nap_us < 1) throw std::runtime_error("MbService: idle_us / nap_us");
@@ -775,14 +780,23 @@ bool MbService::serve(int bi, int s, uint32_t seq) {
         return false;
     };
     if (seq == 0 || seq >= MB_SEQ_END || L.slot_of(seq) != s) return refuse(MB_ERR_SEQ);
-    const int layer = r->layer, nrows = r->nrows, nent = r->nent;
+    // the request into the service's own memory before anything reads it (the head first, its counts bounding the rest),
+    // then the slot's seq again: a card that gave up on this call may be writing the slot's next call, and after these
+    // copies nothing reads the live slot (everything below checks and computes the copies); a slot republished by now
+    // leaves a copy that may be torn, and its call is one its card no longer waits for
+    MbReqHead h;
+    std::memcpy(&h, r, sizeof h);
+    const int layer = h.layer, nrows = h.nrows, nent = h.nent;
     if (layer >= A.layers() || A.slots(layer) == 0) return refuse(MB_ERR_LAYER);
     if (nrows < 1 || nrows > MB_ROWS) return refuse(MB_ERR_ROWS);
     if (nent > L.max_ent || nent > pool_.max_ent()) return refuse(MB_ERR_NENT);
-    const MbEnt* ent = L.ent(r);
-    slots_.resize((size_t) std::max(nent, 1));
+    std::memcpy(ent_copy_.data(), L.ent(r), (size_t) nent * sizeof(MbEnt));
+    std::memcpy(q8_copy_.data(), L.q8(r), (size_t) nrows * L.q8_row());
+    std::atomic_thread_fence(std::memory_order_acquire);
+    if (__atomic_load_n(&r->seq, __ATOMIC_RELAXED) != seq) return refuse(MB_ERR_STALE);
+    const MbEnt* ent = ent_copy_.data();
     std::vector<uint8_t>& seen = seen_exp_;
-    seen.assign((size_t) sh.nexp, 0);
+    std::fill(seen.begin(), seen.end(), 0);
     int rows = 0;
     for (int i = 0; i < nent; ++i) {
         const MbEnt& e = ent[i];
@@ -807,7 +821,7 @@ bool MbService::serve(int bi, int s, uint32_t seq) {
         Batch b;
         b.layer = layer;
         b.nrows = nrows;
-        b.xq = L.q8(r);
+        b.xq = q8_copy_.data();
         b.xq_row = L.q8_row();
         b.ent = ent;
         b.slot = slots_.data();

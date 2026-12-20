@@ -176,6 +176,10 @@ private:
     Stats st_;
     std::vector<int> slots_;
     std::vector<uint8_t> seen_exp_;
+    // the request being served, copied out of its slot before anything reads it (serve(): a card that gave up on a
+    // call may write that slot's next call while this one is computed), sized at start for every box's largest
+    std::vector<MbEnt> ent_copy_;
+    std::vector<uint8_t> q8_copy_;
     void loop();
     bool serve(int bi, int s, uint32_t seq);
     void answer_abort(int bi, int s, uint32_t seq, uint32_t err);

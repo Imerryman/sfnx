@@ -599,6 +599,101 @@ void test_mailbox() {
             const int st2 = card.wait(seq, 5000000000ull, now_ns);
             check(st == -1 && st2 == tier::W_DONE, tag + ": held past the limit, the call is answered once the service goes on");
         }
+        {   // a card that gave up on a call republishes its slot while the service may still be computing the abandoned
+            // one: its body is overwritten with garbage (16 rows a entry, each row 255, past any window), then the slot's
+            // next call is published. The service computes copies only (cpu_mailbox.hpp), so nothing is read out of
+            // bounds, and the next call's rows come back bit for bit; the abandoned call is computed from its copy or
+            // refused, its answer never read
+            int bad = 0, served = 0;
+            std::vector<float> ref_b((size_t) 2 * MB_ROWS * L.part_row());
+            for (int rep = 0; rep < 6; ++rep) {
+                const int l = rep % NLAY, TA = MB_ROWS;
+                std::vector<int> ea((size_t) TA * K);
+                std::vector<float> wa((size_t) TA * K, 0.2f);
+                for (int row = 0; row < TA; ++row)   // every pick cold: the longest computation a window can ask
+                    for (int j = 0; j < K; ++j) ea[(size_t) row * K + j] = cand[(size_t) l][(size_t) ((row + j) % COLD)];
+                std::vector<uint8_t> qa((size_t) TA * L.q8_row());
+                std::vector<float> xf((size_t) s.k_in);
+                for (int row = 0; row < TA; ++row) {
+                    for (float& v : xf) v = r.normal();
+                    ref::q81_row(xf.data(), s.k_in, qa.data() + (size_t) row * L.q8_row());
+                }
+                auto cold = [&](int e) { return cold_of[(size_t) l][(size_t) e] != 0; };
+                const uint32_t sa = tier::call_seq(300 + 2 * (uint32_t) rep, l);
+                card.publish(sa, l, TA, ea.data(), wa.data(), cold, qa.data());
+                std::this_thread::sleep_for(std::chrono::microseconds(400 * rep));   // before, while and after its copy
+                MbReqHead* rq = L.req(box, L.slot_of(sa));
+                MbEnt* E = L.ent(rq);
+                for (int i = 0; i < L.max_ent; ++i) {
+                    E[i].expert = r.below(s.nexp);
+                    E[i].n = MB_ENT_ROWS;
+                    for (int k = 0; k < MB_ENT_ROWS; ++k) E[i].row[k] = 255, E[i].w[k] = 3.0f;
+                }
+                std::memset(L.q8(rq), 0x7f, (size_t) MB_ROWS * L.q8_row());
+                rq->nrows = MB_ROWS;
+                rq->nent = (uint16_t) L.max_ent;
+                // the slot's next call: a window of 1..8 rows, cold and VRAM picks
+                const int TB = 1 + r.below(8);
+                std::vector<int> eb((size_t) TB * K);
+                std::vector<float> wb((size_t) TB * K);
+                for (int row = 0; row < TB; ++row)
+                    for (int j = 0; j < K;) {
+                        const int e = cand[(size_t) l][(size_t) r.below(CAND)];
+                        bool dup = false;
+                        for (int q = 0; q < j; ++q) dup = dup || eb[(size_t) row * K + q] == e;
+                        if (dup) continue;
+                        eb[(size_t) row * K + j] = e;
+                        wb[(size_t) row * K + j] = 0.05f + 0.4f * r.uni();
+                        ++j;
+                    }
+                std::vector<uint8_t> qb((size_t) TB * L.q8_row());
+                for (int row = 0; row < TB; ++row) {
+                    for (float& v : xf) v = r.normal();
+                    ref::q81_row(xf.data(), s.k_in, qb.data() + (size_t) row * L.q8_row());
+                }
+                const uint32_t sb = tier::call_seq(301 + 2 * (uint32_t) rep, l);
+                const int ne = card.publish(sb, l, TB, eb.data(), wb.data(), cold, qb.data());
+                const int st = card.wait(sb, 20000000000ull, now_ns);
+                if (st != tier::W_DONE) {
+                    if (bad++ < 3) fail(tag + ": the republished slot's call " + std::to_string(sb) + " was not answered (" + std::to_string(st) + ")");
+                    continue;
+                }
+                if (ne == 0) continue;
+                // the plain grouping of B's picks and the reference's parts
+                std::vector<MbEnt> want;
+                std::map<int, int> at;
+                for (int i = 0; i < TB * K; ++i) {
+                    if (!cold(eb[(size_t) i])) continue;
+                    auto it = at.find(eb[(size_t) i]);
+                    if (it == at.end()) {
+                        it = at.emplace(eb[(size_t) i], (int) want.size()).first;
+                        want.push_back(MbEnt{});
+                        want.back().expert = eb[(size_t) i];
+                    }
+                    MbEnt& W = want[(size_t) it->second];
+                    W.row[W.n] = (uint8_t) (i / K);
+                    W.w[W.n] = wb[(size_t) i];
+                    ++W.n;
+                }
+                std::vector<ref::Expert> rex;
+                for (const MbEnt& W : want) {
+                    const Src& x = src[(size_t) l][(size_t) W.expert];
+                    rex.push_back(ref::Expert{nullptr, x.up.data(), x.down.data()});
+                }
+                float* outs[2] = {ref_b.data(), ref_b.data() + (size_t) MB_ROWS * L.part_row()};
+                const uint32_t mask = ref::batch(s, lim, 2, b0, b1, qb.data(), L.q8_row(), want.data(), (int) want.size(), rex.data(), outs, L.part_row());
+                MbRespHead* a = L.resp(box, L.slot_of(sb));
+                bool same = a->rows == mask;
+                for (int pp = 0; pp < 2 && same; ++pp)
+                    for (int row = 0; row < TB && same; ++row)
+                        if (mask >> row & 1) same = std::memcmp(L.part(a, pp, row), outs[pp] + (size_t) row * L.part_row(), (size_t) s.n_out * 4) == 0;
+                if (!same && bad++ < 3) fail(tag + ": the republished slot's call " + std::to_string(sb) + " came back wrong");
+                served += same;
+            }
+            check(!bad, tag + ": a call abandoned and its slot rewritten with garbage (rows 255) while the service may compute it, 6 times at 0 to 2 "
+                              "ms: the slot's next call answered bit for bit each time (" + std::to_string(served) + " with cold experts), nothing "
+                              "read out of bounds");
+        }
         {   // the card's table says cold, the arena has no copy: refused (MB_ERR_COLD), the next call served
             const uint32_t seq = one_call(102, 2, true);
             const int st = card.wait(seq, 5000000000ull, now_ns, &err);

@@ -19,9 +19,14 @@
 //      means resp.rows and the parts are there (part p of row t for every row in resp.rows, rows not in it untouched);
 //      seq ^ MB_ABORT means the host refused it (resp.err says why: the window must throw); no answer in the card's
 //      wait limit is an error bit too.
-// The host (MbService, cpu_pool.hpp) polls req.seq of every slot with acquire loads, computes the entries on its
-// NUMA parts' pools, writes resp.rows / resp.err, then release-stores resp.seq. The pool's workers write the parts
-// before the service thread takes their done counts (acquire), so the parts are visible before resp.seq.
+// The host (MbService, cpu_pool.hpp) polls req.seq of every slot with acquire loads, copies the request (head,
+// entries, rows) into its own memory and checks and computes that copy on its NUMA parts' pools, writes resp.rows /
+// resp.err, then release-stores resp.seq. The pool's workers write the parts before the service thread takes their
+// done counts (acquire), so the parts are visible before resp.seq.
+// A card that gave up on a call (its wait limit) may publish that slot's next call at once, even while the service
+// still computes the abandoned one: the service never reads the live slot after its copy, so the abandoned call's
+// computation stays within its own copy (and its answer, under the old seq, is never read); a call whose slot was
+// republished before its copy was made is answered seq ^ MB_ABORT with MB_ERR_STALE.
 #pragma once
 
 #include <cstddef>
@@ -59,6 +64,7 @@ enum MbErr : uint32_t {
     MB_ERR_WEIGHT = 8,   // a routing weight that is not finite
     MB_ERR_STOP = 9,     // the service stopped (or the engine aborted the calls in flight) before computing it
     MB_ERR_POOL = 10,    // the pool failed (an exception in the host code: its message is on stderr)
+    MB_ERR_STALE = 11,   // the slot held another call by the time its copy was made (its card gave up on this one)
 };
 
 // one cold expert and the window rows that picked it
