@@ -19,6 +19,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -151,16 +152,18 @@ void test_kernels() {
             if (!bad) ok(std::string("activation ") + k.name + ": AVX2 = twin on " + std::to_string(n) + " values");
         }
     }
-    {   // h blocks: random, zero, exact ties (round half away from zero), one large value
+    {   // h blocks: random, zero, exact ties (round half away from zero), one large value, and the values outside that
+        // (non-finite, denormal), which both twins define as saturating to the int8 range with a NaN read as 0
         int bad = 0, n = 0;
-        auto one = [&](const float* h, const char* what) {
+        auto one = [&](const float* h, const std::string& what) {
             int8_t q1[32], q2[32];
             float d1, d2;
             int32_t c1, c2;
             kern::quant32(h, q1, &d1, &c1);
             ref::quant_h(h, q2, &d2, &c2);
             ++n;
-            if ((std::memcmp(q1, q2, 32) || std::memcmp(&d1, &d2, 4) || c1 != c2) && bad++ < 3) fail(std::string("h block (") + what + "): AVX2 and twin differ");
+            if ((std::memcmp(q1, q2, 32) || std::memcmp(&d1, &d2, 4) || c1 != c2) && bad++ < 3)
+                fail("h block (" + what + "): AVX2 and twin differ");
         };
         float h[32];
         for (int k = 0; k < 2000; ++k) {
@@ -183,7 +186,56 @@ void test_kernels() {
         for (float& v : h) v = r.sym();
         h[5] = -1e6f;
         one(h, "one large value");
-        if (!bad) ok("h blocks: AVX2 = twin on " + std::to_string(n) + " blocks (ties away from zero)");
+        {   // outside what sane weights show: a non-finite or denormal h, where the kernel's cvtps_epi32 (0x80000000,
+            // packed to -128) and the twin's cast of an out-of-range value would part company. Every lane position, so a
+            // maxps tree that loses or keeps a NaN depending on where it landed shows, and the scales that flush to 0.
+            auto bits = [](uint32_t b) {
+                float f;
+                std::memcpy(&f, &b, 4);
+                return f;
+            };
+            for (int j = 0; j < 32; ++j)
+                for (float nv : {INFINITY, -INFINITY, std::nanf("x"), bits(0x7fc00001u)}) {
+                    for (float& v : h) v = r.normal();
+                    h[(size_t) j] = nv;
+                    one(h, "a non-finite value in lane " + std::to_string(j));
+                }
+            for (float& v : h) v = INFINITY;
+            one(h, "every value +inf");
+            for (float& v : h) v = -INFINITY;
+            one(h, "every value -inf");
+            for (float& v : h) v = std::nanf("y");
+            one(h, "every value a NaN");
+            for (float& v : h) v = r.normal();
+            h[7] = INFINITY;
+            h[19] = std::nanf("z");
+            h[31] = -INFINITY;
+            one(h, "inf, a NaN and -inf together");
+            for (float& v : h) v = r.sym() * 3.0e38f;   // the whole block near FLT_MAX: dd stays finite
+            one(h, "values near FLT_MAX");
+            for (float& v : h) v = r.sym();
+            h[3] = std::numeric_limits<float>::max();
+            h[20] = -std::numeric_limits<float>::max();
+            one(h, "FLT_MAX and its negative");
+            for (float& v : h) v = -0.0f;
+            one(h, "signed zeros");
+            for (uint32_t hi : {1u, 0x8000u, 0x7fffffu}) {   // the largest denormal is 0x7fffff
+                for (int j = 0; j < 32; ++j) h[j] = bits(1u + (hi - 1u) * (uint32_t) j / 31u);
+                one(h, "a denormal block (amax to " + std::to_string(hi) + ")");
+                for (int j = 0; j < 32; ++j) h[j] = -bits(1u + (hi - 1u) * (uint32_t) j / 31u);
+                one(h, "a negative denormal block");
+            }
+            for (float& v : h) v = r.normal();
+            for (int j = 0; j < 32; j += 3) h[j] = bits(0x7fffffu);
+            one(h, "denormals among normals");
+            for (int j = 0; j < 32; ++j) h[j] = bits(1u + (uint32_t) j * 4u);
+            h[0] = ref::H_AMAX_MIN;
+            h[9] = -ref::H_AMAX_MIN;   // the smallest normal amax: its scale amax / 127 is itself denormal
+            one(h, "the smallest normal amax (a denormal scale)");
+        }
+        if (!bad)
+            ok("h blocks: AVX2 = twin on " + std::to_string(n) +
+               " blocks (ties away from zero; a non-finite or denormal h saturates to the int8 range and a NaN reads as 0 both twins)");
     }
     {   // q8_1 rows' scales and sums, extremes and f16 subnormal scales included
         const int kb = 160;
