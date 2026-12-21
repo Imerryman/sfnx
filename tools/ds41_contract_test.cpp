@@ -1470,6 +1470,22 @@ void test_frozen_routes() {
     setenv("FNX_TIER_ADMIT", "0", 1);
     reject([] { solo_routes_option(false); }, "missing pool");
     expect(solo_routes_option(true), "route observation enabled");
+    // Mirror the slot state at Server::solo's first readback. Even with
+    // a free lane, a progress callback could otherwise add foreign rows.
+    struct RouteSlot { bool decoding = false, paused = false; };
+    std::array<RouteSlot, 6> slots{};
+    const bool enabled = solo_routes_option(true);
+    expect(idle_text_prompt(enabled, false, slots), "exclusive GEN should record routes");
+    expect(!idle_text_prompt(enabled, true, slots), "GENI should bypass routes");
+    expect(!idle_text_prompt(false, false, slots), "disabled route observation");
+    for (size_t other = 0; other < slots.size(); ++other) {
+        slots[other].decoding = true;
+        expect(!idle_text_prompt(enabled, false, slots), "free GEN slot with foreign decoder");
+        slots[other] = {false, true};
+        expect(!idle_text_prompt(enabled, false, slots), "free GEN slot with paused decoder");
+        slots[other] = {};
+    }
+    expect(idle_text_prompt(enabled, false, slots), "route observation after drain");
     unsetenv(opt);
     unsetenv("FNX_TIER_ADMIT");
 

@@ -912,8 +912,9 @@ struct Server {
         }
         fnx::GenStats st;
 #if FNX_DS41
-        // A GEN is exclusive. Never ascribe other slots' batched picks to an individual request.
-        const bool observe = solo_routes && !images;
+        // GEN can take a free slot while progress() advances other decoders.
+        // Snapshot Model-wide counters only when none can run or resume.
+        const bool observe = fnx::ds41::idle_text_prompt(solo_routes, images, slots);
         fnx::ds41::RouteSnapshot start, split;
         if (observe) start = e.frozen_routes();
 #endif
