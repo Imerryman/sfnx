@@ -168,7 +168,7 @@ bin/ds41_pool_bounds_test: build/tool_ds41_pool_bounds_test.o
 # ds41 WP9: shared dense projections and sampler, independent of the model load.
 DS41_GOALS += bin/ds41_dense_test bin/ds41_ring_test bin/topk_test
 DS41_GOALS += bin/ds41_ref bin/ds41_ref_test bin/cpu_pool_test bin/cpu_pool_bench
-DS41_GOALS += bin/fnx_run bin/sfnx bin/sample_test bin/block_source_test
+DS41_GOALS += bin/fnx_run bin/sfnx bin/sample_test bin/block_source_test bin/ds41_session_test
 $(if $(and $(filter 0,$(FNX_DS41)),$(filter bin/ds41_dense_test bin/ds41_ring_test,$(MAKECMDGOALS))),$(error ds41 engine checks: make FNX_MODEL=ds41))
 bin/ds41_ring_test: build/tool_ds41_ring_test.o build/peer_probe.o
 	@mkdir -p bin
@@ -476,4 +476,8 @@ bin/ds41_top_test bin/ds41_attn_test: bin/%: tools/%.cu tools/ds41_attn_test_uti
 bin/block_source_test: tools/block_source_test.cpp src/block_source.hpp
 	mkdir -p bin
 	g++-14 -O2 -std=c++17 -Wall -Wextra -o $@ $<
+# The real Session with a scripted Engine, using CUDA headers for types only.
+bin/ds41_session_test: tools/ds41_session_test.cpp src/session.cpp $(wildcard src/*.hpp) $(STAMPS)
+	mkdir -p bin
+	g++-14 -O1 -std=c++17 -Wall -Wextra -pthread $(CPU_DEFS) -I$(CUDA)/include -o $@ $(filter %.cpp,$^)
 # ---- end ds41 WP11b
