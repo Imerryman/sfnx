@@ -55,3 +55,25 @@ stage totals when tracing is enabled. Use a quiescent report boundary for
 matched CPU and GPU intervals. A mailbox restart drops the old ring and
 increments `epoch`, which scopes tag reuse. Record any restart, omitted
 calls and trace-on overhead when interpreting native results.
+
+## Prefill and verification phase timing
+
+Set `FNX_DS41_PHASE_TIMING=1` alongside `FNX_DS41_CPU_TRACE_CALLS=1..4096`
+and the DS41 CPU pool. This lab diagnostic applies to `lanes_decode` and
+`lanes_decode_sequence`. It defaults to 0. The phase report uses the completed
+prefill windows and the existing end-of-run drain as counter boundaries.
+The existing cumulative tier reports still provide the current Engine's
+GPU totals, the current service epoch's CPU totals and the Model's
+cumulative admission activity.
+
+Verification timing covers the target rows window in synchronous and grouped
+decode. It separates host launch, settlement and time between those calls.
+A grouped ticket can wait while the host processes other tickets. Settlement
+can submit later stages and wait for results. Capture misses have their own
+totals. Device intervals come from the existing per-card work-stream events,
+from before uploads through result and error downloads. They include in-stream
+waits and use the longest card interval on each stage for each window. Stage
+intervals can overlap. CPU mailbox time, GPU poll time and the device intervals
+describe different observations and cannot be combined into a critical-path
+partition. Publication-to-service queue delay and active kernel-only time
+are unavailable.
