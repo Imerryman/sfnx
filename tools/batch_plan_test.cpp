@@ -26,12 +26,12 @@ double rate(const std::vector<fnx::RowOffer>& L, const std::vector<int>& d, doub
     return tok / ms;
 }
 
-double best_rate(const std::vector<fnx::RowOffer>& L, double base, const fnx::RowCost& c) {
+double best_rate(const std::vector<fnx::RowOffer>& L, int max_rows, const std::function<double(const std::vector<int>&)>& score) {
     std::vector<int> d(L.size(), 0);
     double best = 0.0;
     std::function<void(size_t, int)> go = [&](size_t i, int left) {
         if (i == L.size()) {
-            best = std::max(best, rate(L, d, base, c));
+            best = std::max(best, score(d));
             return;
         }
         for (int k = 0; k <= std::min(L[i].avail, left); ++k) {
@@ -40,12 +40,73 @@ double best_rate(const std::vector<fnx::RowOffer>& L, double base, const fnx::Ro
         }
         d[i] = 0;
     };
-    go(0, ROWS - (int) L.size());
+    go(0, max_rows - (int) L.size());
     return best;
+}
+
+void verify_profile() {
+    // Synthetic times include a width cliff and a cheaper wider window. The oracle indexes the total
+    // directly and enumerates feasible splits, independently of the planner's marginal costs and DP.
+    constexpr int widths = 8;
+    const std::vector<double> times{10, 13, 11, 50, 51, 52, 55, 72};
+    const fnx::RowCost c = fnx::RowCost::from_verify_profile("10,13,11,50,51,52,55,72", widths);
+    const fnx::RowOffer offer{5, {.75, .56, .42, .315, .236}, false, false};
+    const fnx::RowCost legacy;
+    const auto legacy_plan = fnx::plan_rows({offer}, widths, legacy.round_ms, legacy);
+    if (legacy_plan != std::vector<int>{FNX_27B ? 5 : 4} ||
+        fnx::plan_rows({offer}, widths, c.round_ms, c) != std::vector<int>{2})
+        throw std::runtime_error("profile must change the plan while the default keeps its legacy choice");
+    for (int n = 1; n <= 4; ++n)
+        for (int budget = n; budget <= widths; ++budget) {
+            std::vector<fnx::RowOffer> lanes((size_t) n, offer);
+            for (int i = 1; i < n; ++i) {
+                lanes[i].chain = i % 2 == 1;
+                lanes[i].avail -= i;
+                for (double& x : lanes[i].reach) x *= 1.0 - 0.15 * i;
+            }
+            constexpr double draft_ms = 2.0;
+            auto score = [&](const std::vector<int>& d) {
+                double tokens = n, calls = draft_ms;
+                int width = n;
+                for (int i = 0; i < n; ++i) {
+                    for (int j = 0; j < d[i]; ++j) tokens += lanes[i].reach[j];
+                    if (lanes[i].chain) calls += std::max(0, d[i] - 1) * c.chain_ms;
+                    width += d[i];
+                }
+                return tokens / (times.at(width - 1) + calls);
+            };
+            const double base = c.round_ms + c.rows_ms(n) + draft_ms;
+            const auto d = fnx::plan_rows(lanes, budget, base, c);
+            int rows = n;
+            for (int i = 0; i < n; ++i) {
+                if (d[i] < 0 || d[i] > lanes[i].avail) throw std::runtime_error("profile plan exceeded an offer");
+                rows += d[i];
+            }
+            if (rows > budget || std::abs(score(d) - best_rate(lanes, budget, score)) > 1e-12 ||
+                std::abs(fnx::plan_rate(lanes, d, base, c, 0.0) - score(d)) > 1e-12)
+                throw std::runtime_error("verify profile disagrees with exhaustive width-cost oracle");
+        }
+    // Three rows are the cheapest per expected token with a capture. A held one-row graph wins
+    // when only the wider layout pays a sufficiently large capture charge.
+    if (fnx::choose_rows({offer}, widths, c.round_ms, c, {{1}}, 0.0) != std::vector<int>{2} ||
+        fnx::choose_rows({offer}, widths, c.round_ms, c, {{1}}, 20.0) != std::vector<int>{0})
+        throw std::runtime_error("verify profile lost capture pricing");
+    for (const char* bad : {"", "1,2", "1,2,3,4", "1,2,3,", "1,,3", "1,2x,3", "1, 2,3",
+                            "1,NaN,3", "1,INF,3", "1,1e400,3", "1,1e-400,3", "1,0,3", "1,-2,3",
+                            "1,0.0001,3", "1,60001,3"}) {
+        try {
+            fnx::RowCost::from_verify_profile(bad, 3);
+        } catch (const std::runtime_error&) {
+            continue;
+        }
+        throw std::runtime_error(std::string("accepted malformed verify profile: ") + bad);
+    }
+    std::puts("nonlinear verify profile, legacy parity, held layout and invalid tables: PASS");
 }
 }  // namespace
 
 int main() {
+    verify_profile();
     std::mt19937_64 rng(12345);
     std::uniform_real_distribution<double> u(0.0, 1.0);
     const fnx::RowCost c;
@@ -74,7 +135,8 @@ int main() {
             std::printf("case %d: %d rows\n", it, rows);
             ++fails;
         }
-        const double got = rate(L, d, base, c), best = best_rate(L, base, c);
+        const auto score = [&](const std::vector<int>& split) { return rate(L, split, base, c); };
+        const double got = score(d), best = best_rate(L, ROWS, score);
         if (got < best * (1.0 - 1e-9)) {
             std::printf("case %d (%d lanes): %.6f tokens/ms, the best split %.6f\n", it, n, got, best);
             ++fails;

@@ -409,3 +409,23 @@ since the previous log. Concurrent requests share those window counters.
 <!-- ds41 WP6b end -->
 
 For the optional DeepSeek block draft, see [DS41 DSpark placement](ds41-opt-dspark-placement.md) for `FNX_DSPARK`, `FNX_DSPARK_DEVICE` and the six-card memory budget.
+
+### DS41 batched draft experiments
+
+- `FNX_DS41_BATCH_VERIFY_MS` accepts 16 comma-separated decimal numbers for total warm target verification
+  wall time in milliseconds, ordered by window width 1 through 16. A width counts every lane's anchor and
+  all proposed rows. Use values from 0.001 to 60000 ms inclusive. A missing width or invalid value fails
+  decoder setup. Unset the variable for the existing planner. `FNX_BATCH_FIXED` bypasses dynamic planning.
+- `FNX_DS41_BATCH_CLIP_OUTPUT=1` bounds greedy block and lookup offers by the lane's remaining output after
+  reserving an anchor row. The grouped lab driver supplies each active lane's own remaining output at launch.
+  A launch with unknown limits keeps its original proposals until settlement. Leave the variable unset to
+  use the original offer lengths.
+  With clipping and `FNX_BDECODE_TEMP=0`, `lanes_decode block` caps of one or two tokens are anchor-only
+  controls. Their completion reports that DSpark had no eligible proposal budget.
+
+Build a verify table for the actual DS41 checkpoint and quantization, stage split, expert residency, context
+range, and representative lane layouts and ticket overlap. Use warm capture hits. The planner assumes that
+layouts with the same total width have the same target verification cost. It still prices the observed block
+draft wall time and amortized target capture separately. This profile omits the borrowed recurrent-layout surcharge
+and has no separate planning, commit, or queue-delay terms. Width-one and width-six proxies alone leave this table
+incomplete. Keep the calibration conditions and measurements with the table when replaying it.

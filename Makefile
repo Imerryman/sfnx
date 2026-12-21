@@ -250,7 +250,7 @@ bin/ds41_migration_gpu_test: build/tool_ds41_migration_gpu_test.o build/ds41_mod
 bin/sfnx_input_test: tools/sfnx_input_test.cpp tools/sfnx_input.hpp
 	mkdir -p bin && g++-14 -O2 -std=c++17 -Wall -pthread -o $@ tools/sfnx_input_test.cpp
 # the batched drafts' row plan, on the CPU alone
-bin/batch_plan_test: tools/batch_plan_test.cpp src/batch_plan.hpp build/model
+bin/batch_plan_test: tools/batch_plan_test.cpp src/batch_plan.hpp src/env.hpp build/model
 	mkdir -p bin && g++-14 -O2 -std=c++17 -Wall $(MODEL_DEFS) -o $@ tools/batch_plan_test.cpp
 # the prompt path's ring plan against the two- and three-card sequences, and every supported count's sum, on the CPU
 bin/pf_ring_plan_test: tools/pf_ring_plan_test.cpp src/pf_ring_plan.hpp src/pipe.hpp src/card_split.hpp src/model.hpp src/gguf.hpp build/ncard build/model
@@ -492,8 +492,8 @@ bin/ds41_top_test bin/ds41_attn_test: bin/%: tools/%.cu tools/ds41_attn_test_uti
 bin/block_source_test: tools/block_source_test.cpp src/block_source.hpp
 	mkdir -p bin
 	g++-14 -O2 -std=c++17 -Wall -Wextra -o $@ $<
-# The real Session with a scripted Engine, using CUDA headers for types only.
-bin/ds41_session_test: tools/ds41_session_test.cpp src/session.cpp $(wildcard src/*.hpp) $(STAMPS)
+# The real Session and BatchDecoder with a deterministic Engine, using CUDA headers for types only.
+bin/ds41_session_test: tools/ds41_session_test.cpp tools/lanes_decode_report.hpp src/session.cpp src/batch.cpp $(wildcard src/*.hpp) $(STAMPS)
 	mkdir -p bin
 	g++-14 -O1 -std=c++17 -Wall -Wextra -pthread $(CPU_DEFS) -I$(CUDA)/include -o $@ $(filter %.cpp,$^)
 # ---- end ds41 WP11b

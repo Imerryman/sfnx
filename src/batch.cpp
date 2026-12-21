@@ -19,6 +19,11 @@ double ms_since(std::chrono::steady_clock::time_point t0) {
 std::vector<int> tail(const std::vector<int>& v, int n) {
     return std::vector<int>(v.size() > (size_t) n ? v.end() - n : v.begin(), v.end());
 }
+void check_limit(const std::vector<BatchLane*>& lanes, const std::vector<int>& limit) {
+    if (limit.size() != lanes.size()) throw std::runtime_error("batch decoder: a limit each lane");
+    for (int x : limit)
+        if (x < 1) throw std::runtime_error("batch decoder: a lane without room for a token");
+}
 // reach[j]: the chance that drafts 0 .. j all stand, from the decayed counts. A position never reached yet (its counts
 // still the prior's: tried exactly 1) follows the trend of the two before it, q_last * min(1, q_last / q_before):
 // a lane whose drafts all stand (a code edit) is not held short by the prior until something drafts that deep, and one
@@ -78,9 +83,25 @@ BatchDecoder::BatchDecoder(Engine& e, int K, int lookup_k, std::vector<int> eos,
     if (horizon < 1 || horizon > 1000) throw std::runtime_error("FNX_BATCH_HORIZON: 1 to 1000 windows");
     horizon_ = (double) horizon;
     trace_ = env_int("FNX_BATCH_TRACE", 0) != 0;
+#if FNX_DS41
+    if (const char* profile = std::getenv("FNX_DS41_BATCH_VERIFY_MS"))
+        cost_ = RowCost::from_verify_profile(profile, MAXT);
+    clip_output_ = env_flag("FNX_DS41_BATCH_CLIP_OUTPUT");
+#endif
 }
 
 bool BatchDecoder::is_eos(int t) const { return std::find(eos_.begin(), eos_.end(), t) != eos_.end(); }
+
+void BatchDecoder::clip_to_output(const std::vector<BatchLane*>& lanes, const std::vector<int>& remaining) const {
+    for (size_t i = 0; i < lanes.size(); ++i)
+        if (clips_output(lanes[i]->s)) lanes[i]->cut(remaining[i]);
+}
+
+void BatchDecoder::fit(const std::vector<BatchLane*>& lanes, const std::vector<int>& remaining) const {
+    check_limit(lanes, remaining);
+    if (clip_output_) clip_to_output(lanes, remaining);
+    fit(lanes);
+}
 
 void BatchDecoder::fit(const std::vector<BatchLane*>& lanes) {
     if ((int) lanes.size() > MAXT) throw std::runtime_error("batch decoder: more lanes than a window's rows");
@@ -112,16 +133,18 @@ int BatchDecoder::draft_one(BatchLane& L, int T, bool from_main, int src_row, co
     return d;
 }
 
-// the window's rows from its lanes as they stand (window, launch); limit: each lane's room (window's; null: launch's,
-// checked when it settles)
+// The window's rows from its lanes, with a final cap check if the caller knows each lane's remaining output.
 void BatchDecoder::prepare(const std::vector<BatchLane*>& lanes, const std::vector<int>* limit, Pending& p) const {
-    const int n = (int) lanes.size();
-    if (n < 1 || (limit && (int) limit->size() != n)) throw std::runtime_error("batch decoder: one lane or more, a limit each");
+    if (lanes.empty()) throw std::runtime_error("batch decoder: one lane or more");
+    if (limit) check_limit(lanes, *limit);
+    for (const BatchLane* L : lanes) {
+        if (L->ctx.empty()) throw std::runtime_error("batch decoder: a lane without its next token");
+        if (L->qs.size() != L->drafts.size()) throw std::runtime_error("batch decoder: a lane's drafts without their distributions");
+    }
+    if (limit && clip_output_) clip_to_output(lanes, *limit);
     p.lanes = lanes;
-    for (int i = 0; i < n; ++i) {
-        const BatchLane& L = *lanes[(size_t) i];
-        if (L.ctx.empty() || (limit && (*limit)[(size_t) i] < 1)) throw std::runtime_error("batch decoder: a lane without its next token or room for one");
-        if (L.qs.size() != L.drafts.size()) throw std::runtime_error("batch decoder: a lane's drafts without their distributions");
+    for (const BatchLane* lane : lanes) {
+        const BatchLane& L = *lane;
         p.ids.push_back(L.lane);
         p.counts.push_back(L.rows());
         p.r0.push_back((int) p.rows.size());
@@ -145,19 +168,17 @@ std::vector<BatchDecoder::Emitted> BatchDecoder::window(const std::vector<BatchL
 }
 
 // ---- pipeline stages (ds41 WP5): a window launched and settled apart (Engine::launch_rows / finish / commit_rows)
-BatchDecoder::Pending BatchDecoder::launch(const std::vector<BatchLane*>& lanes) {
+BatchDecoder::Pending BatchDecoder::launch(const std::vector<BatchLane*>& lanes, const std::vector<int>& remaining) {
     Pending p;
     p.t0 = std::chrono::steady_clock::now();
-    prepare(lanes, nullptr, p);
+    prepare(lanes, remaining.empty() ? nullptr : &remaining, p);
     p.t = e_.launch_rows(p.ids, p.counts, p.rows);
     return p;
 }
 
 std::vector<BatchDecoder::Emitted> BatchDecoder::settle(Pending& p, const std::vector<int>& limit, const std::function<void(int, int)>& emit) {
     if (!p.t) throw std::runtime_error("batch decoder: settle a window launch() made");
-    if (limit.size() != p.lanes.size()) throw std::runtime_error("batch decoder: a limit each lane");
-    for (int x : limit)
-        if (x < 1) throw std::runtime_error("batch decoder: a lane without room for a token");
+    check_limit(p.lanes, limit);
     const auto tv = std::chrono::steady_clock::now();
     const std::vector<int> o = e_.finish(p.t);
     last_verify_ms = ms_since(tv);   // the wait for its results
@@ -292,7 +313,7 @@ std::vector<BatchDecoder::Emitted> BatchDecoder::settle_rows(const Pending& pw, 
     const int was = e_.lane();
     const auto td = std::chrono::steady_clock::now();
     last_calls = 0;
-    draft_next(lanes, going, r0, got);
+    draft_next(lanes, going, r0, got, limit);
     last_draft_ms = ms_since(td);
     e_.use_lane(was);
     last_ms = ms_since(t0);
@@ -302,7 +323,7 @@ std::vector<BatchDecoder::Emitted> BatchDecoder::settle_rows(const Pending& pw, 
 // the drafts of the lanes still going for their next window: their lookups, the plan, then per lane the draft layer
 // (it reads the lane's kept rows either way, so its cells stay current) and its chain where no lookup stands
 void BatchDecoder::draft_next(const std::vector<BatchLane*>& lanes, const std::vector<int>& going, const std::vector<int>& r0,
-                              const std::vector<std::vector<int>>& got) {
+                              const std::vector<std::vector<int>>& got, const std::vector<int>& limit) {
     if (going.empty()) return;
     const bool mtp = mode_ == BatchDrafts::mtp;
     // ---- ds41 WP11b: one pass for all continuing conversations.
@@ -320,29 +341,33 @@ void BatchDecoder::draft_next(const std::vector<BatchLane*>& lanes, const std::v
     std::vector<int> chain_room(going.size());
     std::vector<RowOffer> offers(going.size());
     for (size_t g = 0; g < going.size(); ++g) {
-        BatchLane& L = *lanes[(size_t) going[g]];
-        look[g] = lookup_drafts(L.ctx, LK_, -1);
+        const size_t i = (size_t) going[g];
+        BatchLane& L = *lanes[i];
+        // The last emitted token is the next window's anchor. It already counts toward the cap, and its
+        // verification can produce one further token. Only the remaining slots after that can use drafts.
+        const int draft_room = clips_output(L.s) ? limit[i] - (int) got[i].size() - 1 : MAXT - 1;
+        look[g] = lookup_drafts(L.ctx, std::min(LK_, draft_room), -1);
         // a chain's draft j writes the draft layer's cell at the lane's position - 1 + j: within the pages the lane holds
         // (taking a page here could find the pool empty; the next window's own pages come before it runs). Either way
         // the window's rows take positions pos .. pos + drafts, inside the context (as Session::generate clamps them)
-        const int pos = e_.lane_pos(L.lane), ctx_room = std::max(0, e_.max_ctx() - pos - 1);
+        const int pos = e_.lane_pos(L.lane), row_room = std::min(draft_room, std::max(0, e_.max_ctx() - pos - 1));
         const int page_room = e_.lane_pages(L.lane) * KVP_POS - pos;
         if (page_room < 0)
             throw std::logic_error("batch: lane " + std::to_string(L.lane) + " at position " + std::to_string(pos) + " holds " +
                                    std::to_string(e_.lane_pages(L.lane)) + " pages of " + std::to_string(KVP_POS) + " positions");
-        chain_room[g] = std::min({K_, page_room, ctx_room});
+        chain_room[g] = std::min({K_, page_room, row_room});
         RowOffer& of = offers[g];
         L.block=false;
         if(!blocks.empty()){
-            auto br=block_reach(blocks[g],confidence,std::min(K_,ctx_room));
-            const int lk=std::min({int(look[g].size()),MAXT-1,ctx_room});
+            auto br=block_reach(blocks[g],confidence,std::min(K_,row_room));
+            const int lk=std::min(int(look[g].size()),row_room);
             auto lr=reach_of(L.lk_tried,L.lk_stood,lk);
             if(block_expected(br)>block_expected(lr)){
                 use_block[g]=true;of.avail=int(br.size());of.reach=std::move(br);continue;
             }
         }
         if (!look[g].empty() || !mtp) {
-            of.avail = std::min({(int) look[g].size(), MAXT - 1, ctx_room});
+            of.avail = std::min((int) look[g].size(), row_room);
             of.reach = reach_of(L.lk_tried, L.lk_stood, of.avail);
         } else {
             of.avail = chain_room[g];

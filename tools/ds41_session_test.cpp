@@ -1,8 +1,11 @@
-// Run the real DS41 Session against deterministic windows, with no model load or GPU.
-#include "../src/session.hpp"
+// Run the real DS41 Session and BatchDecoder against deterministic windows, with no model load or GPU.
+#include "../src/batch.hpp"
+#include "lanes_decode_report.hpp"
 
 #include <cstdio>
 #include <cstdlib>
+#include <deque>
+#include <map>
 
 #if !FNX_DS41
 #error "build this test with FNX_MODEL=ds41"
@@ -38,7 +41,17 @@ struct Script {
     std::optional<BlockDraft> block;
     size_t verified = 0;
     int block_calls = 0;
+    bool empty_block = false;
 } script;
+
+struct BatchWindow {
+    std::vector<int> lanes, counts, rows;
+    bool finished = false;
+};
+std::map<Engine::Ticket, BatchWindow> pending;
+Engine::Ticket next_ticket = 0;
+std::vector<std::vector<int>> block_lanes;
+constexpr int eos = 99;
 
 void require(bool ok, const char* message) {
     if (!ok) throw std::runtime_error(std::string(script.name) + ": " + message);
@@ -52,10 +65,18 @@ Gguf::Gguf(const std::string&) {}
 Gguf::~Gguf() = default;
 PleRows::~PleRows() = default;
 Model::Model(const std::string& path, Load, Store*, const std::string*) : g(path) {}
-Engine::Engine(Model& model, int context, int) : m_(model), max_ctx_(context) {}
+Engine::Engine(Model& model, int context, int lanes) : m_(model), max_ctx_(context) {
+    lanes_.resize((size_t) lanes);
+    for (auto& lane : lanes_) lane.pages.push_back(0);
+}
 Engine::~Engine() = default;
 
-void Engine::use_lane(int lane) { require(lane == 0, "unexpected lane"); }
+void Engine::use_lane(int lane) {
+    require(lane >= 0 && (size_t) lane < lanes_.size(), "unexpected lane");
+    lanes_[cur_].pos = pos_;
+    pos_ = lanes_[lane].pos;
+    cur_ = lane;
+}
 void Engine::set_images(const std::vector<Image>& images) { require(images.empty(), "unexpected images"); }
 void Engine::reset() {
     require(pending_.empty(), "reset with an uncommitted window");
@@ -89,10 +110,61 @@ void Engine::commit(int n) {
 
 BatchDrafts batch_drafts() { return script.block ? BatchDrafts::block : BatchDrafts::lookup; }
 std::vector<BlockDraft> Engine::draft_block(const std::vector<int>& lanes, const std::vector<int>& anchors) {
-    require(script.block && lanes == std::vector<int>{0} && anchors == std::vector<int>{12}, "unexpected block request");
-    ++script.block_calls;
-    return {*script.block};
+    if (script.block) {
+        require(lanes == std::vector<int>{0} && anchors == std::vector<int>{12}, "unexpected block request");
+        ++script.block_calls;
+        return {*script.block};
+    }
+    block_lanes.push_back(lanes);
+    std::vector<BlockDraft> out(lanes.size());
+    if (script.empty_block) return out;
+    for (size_t i = 0; i < lanes.size(); ++i)
+        for (int j = 1; j <= 5; ++j) out[i].push_back({anchors[i] + j, 1.f, {}});
+    return out;
 }
+
+Engine::Ticket Engine::launch_rows(const std::vector<int>& lanes, const std::vector<int>& counts, const std::vector<int>& rows) {
+    require(!lanes.empty() && lanes.size() == counts.size() && rows.size() <= MAXT, "invalid verify shape");
+    size_t total = 0;
+    for (size_t i = 0; i < lanes.size(); ++i) {
+        require(counts[i] > 0 && lane_pos(lanes[i]) + counts[i] <= max_ctx_, "invalid verify count");
+        total += counts[i];
+        for (const auto& window : pending)
+            require(std::find(window.second.lanes.begin(), window.second.lanes.end(), lanes[i]) == window.second.lanes.end(),
+                    "lane already in flight");
+    }
+    require(total == rows.size(), "row counts disagree with packed rows");
+    pending.emplace(++next_ticket, BatchWindow{lanes, counts, rows});
+    return next_ticket;
+}
+
+std::vector<int> Engine::finish(Ticket t) {
+    BatchWindow& w = pending.at(t);
+    require(!w.finished, "ticket finished twice");
+    w.finished = true;
+    std::vector<int> out;
+    for (int token : w.rows) out.push_back(token == 200 ? eos : token + 1);
+    return out;
+}
+
+void Engine::commit_rows(Ticket t, const std::vector<int>& keep) {
+    const BatchWindow& w = pending.at(t);
+    require(w.finished && keep.size() == w.lanes.size(), "commit without matching finish");
+    for (size_t i = 0; i < keep.size(); ++i) {
+        require(keep[i] > 0 && keep[i] <= w.counts[i], "commit exceeds verified rows");
+        int& pos = w.lanes[i] == cur_ ? pos_ : lanes_[w.lanes[i]].pos;
+        pos += keep[i];
+    }
+    pending.erase(t);
+}
+
+std::vector<int> Engine::verify_rows(const std::vector<int>& lanes, const std::vector<int>& counts, const std::vector<int>& rows) {
+    require(pending.empty(), "unexpected synchronous verify during flight");
+    return finish(launch_rows(lanes, counts, rows));
+}
+
+void Engine::commit_rows(const std::vector<int>& keep) { commit_rows(next_ticket, keep); }
+std::vector<std::vector<int>> Engine::held_layouts(const std::vector<int>&) const { return {}; }
 
 bool Engine::ngram_reads_ahead() const { return false; }
 void Engine::ngram_prefetch(const std::vector<int>&) const { throw std::logic_error("unexpected n-gram prefetch"); }
@@ -114,8 +186,6 @@ namespace {
 const std::vector<int> prompt{20, 21, 30, 31, 32, 33, 10, 11, 12, 20, 21, 22, 10, 11};
 const Window initial{{11}, {12}};
 const Window rejected_lookup{{12, 20, 21, 22}, {30, 41, 42, 43}};
-constexpr int eos = 99;
-
 bool run(const char* name, GenStats& stats, std::vector<Window> windows, const Expected& expected,
          const Options& opts = {}) {
     script = {name, std::move(windows), opts.block};
@@ -154,12 +224,257 @@ bool run(const char* name, GenStats& stats, std::vector<Window> windows, const E
     std::printf("%s: PASS\n", name);
     return true;
 }
+
+void set_batch_clip(bool enabled) {
+    require((enabled ? setenv("FNX_DS41_BATCH_CLIP_OUTPUT", "1", 1) : unsetenv("FNX_DS41_BATCH_CLIP_OUTPUT")) == 0,
+            "could not configure clip mode");
+}
+
+void seed_drafts(BatchLane& lane) {
+    for (int j = 1; j <= 5; ++j) lane.drafts.push_back(lane.ctx.back() + j);
+    lane.qs.resize(lane.drafts.size());
+}
+
+struct BatchResult {
+    std::vector<std::vector<int>> output;
+    std::vector<int> proposed_rows;
+    int verified = 0;
+    long offered = 0, accepted = 0;
+};
+
+BatchResult run_batch(bool clip, bool grouped) {
+    script = {clip ? "clipped block offers" : "legacy block offers", {}, {}};
+    block_lanes.clear();
+    set_batch_clip(clip);
+    Model model("");
+    Engine engine(model, 64, 5);
+    BatchDecoder dec(engine, 5, 0, {eos}, BatchDrafts::block);
+    std::vector<BatchLane> b(5);
+    for (int i = 0; i < 5; ++i) b[i].start(i, {}, {}, {100 + i * 100});
+    BatchResult r;
+    r.output.resize(5);
+    const std::vector<int> first_ids{0, 1, 2, 3};
+    const std::vector<int> first_limits{2, 9, 5, 1};
+    const std::vector<int> next_ids{0, 2};
+    const std::vector<int> next_limits{1, 4};
+    auto step = [&](const std::vector<int>& ids, const std::vector<int>& limits) {
+        std::vector<BatchLane*> ls;
+        for (int i : ids) ls.push_back(&b[i]);
+        auto emit = [&](int i, int t) { r.output[ids[i]].push_back(t); };
+        if (!grouped) return dec.window(ls, limits, emit);
+        auto p = dec.launch(ls, limits);
+        return dec.settle(p, limits, emit);
+    };
+    BatchDecoder::Pending other;
+    if (grouped) {
+        seed_drafts(b[4]);
+        other = dec.launch({&b[4]}, {2});
+        require(other.counts == std::vector<int>{clip ? 2 : 6}, "launch ignored its group's output budget");
+    }
+    const auto first = step(first_ids, first_limits);
+    r.verified += dec.last_rows;
+    require(first[1].eos && first[3].n == first_limits[3], "mixed EOS/length finish was lost");
+    require(block_lanes == std::vector<std::vector<int>>{next_ids}, "finished lanes entered the next draft block");
+    require(b[1].drafts.empty() && b[3].drafts.empty(), "finished lanes retained drafts");
+    for (int i : next_ids) r.proposed_rows.push_back(b[i].rows());
+    if (grouped) {
+        dec.settle(other, {2}, [&](int, int t) { r.output[4].push_back(t); });
+        require(engine.lane_pos(4) == 2 && r.output[4] == std::vector<int>{501, 502}, "wrong pending-group commit");
+    }
+    step(next_ids, next_limits);
+    r.verified += dec.last_rows;
+    for (int i : first_ids) {
+        require(engine.lane_pos(i) == (int) r.output[i].size(), "commit disagrees with emitted prefix");
+        r.offered += b[i].offered;
+        r.accepted += b[i].accepted;
+    }
+    require(pending.empty(), "orphaned ticket");
+    return r;
+}
+
+void batch_budgets() {
+    for (bool grouped : {false, true}) {
+        const BatchResult legacy = run_batch(false, grouped), clipped = run_batch(true, grouped);
+        const std::vector<std::vector<int>> expected{{101, 102}, {eos}, {301, 302, 303, 304, 305}, {401},
+                                                      grouped ? std::vector<int>{501, 502} : std::vector<int>{}};
+        require(clipped.output == expected && clipped.output == legacy.output, "cap clipping changed greedy IDs");
+        require(legacy.proposed_rows == std::vector<int>{6, 6} && clipped.proposed_rows == std::vector<int>{1, 4},
+                "block offers did not reserve the anchor");
+        require(legacy.verified == 16 && clipped.verified == 9 && legacy.offered == 10 && clipped.offered == 3 &&
+                legacy.accepted == 3 && clipped.accepted == 3, "verify or commit accounting disagrees with the plans");
+    }
+    script.name = "lookup, row fit, and late budget";
+    set_batch_clip(true);
+    Model model("");
+    Engine engine(model, 64, 3);
+    BatchDecoder dec(engine, 5, 5, {eos}, BatchDrafts::lookup);
+    std::vector<BatchLane> b(3);
+    const std::vector<int> lookup_ctx{80, 81, 82, 83, 84, 85, 86, 87, 80, 81};
+    b[0].start(0, {}, {}, lookup_ctx);
+    dec.window({&b[0]}, {3}, [](int, int) {});
+    require(b[0].drafts == std::vector<int>{83}, "lookup offer exceeds the next window's remaining output");
+    b[0].start(0, {}, {}, {100});
+    b[1].start(1, {}, {}, {300});
+    b[2].start(2, {}, {}, {400});
+    for (auto& lane : b) seed_drafts(lane);
+    bool rejected = false;
+    try {
+        dec.launch({&b[0]}, {0});
+    } catch (const std::runtime_error&) {
+        rejected = true;
+    }
+    require(rejected && pending.empty() && b[0].rows() == 6, "zero-budget launch modified pending work");
+    auto unknown = dec.launch({&b[0]});
+    require(unknown.counts == std::vector<int>{6}, "unknown budget changed the original launch");
+    dec.settle(unknown, {1}, [](int, int) {});
+    seed_drafts(b[0]);
+    b[2].s.temperature = 0.6f;
+    require(!dec.clips_output(b[2].s), "sampled lane acquired an anchor-only waiver");
+    dec.fit({&b[0], &b[1], &b[2]}, {1, 6, 1});
+    require(b[0].rows() == 1 && b[1].rows() == 6 && b[2].rows() == 6, "fit clipped after sharing, or clipped sampled drafts");
+    for (const auto& lane : b) require(lane.drafts.size() == lane.qs.size(), "fit lost draft/distribution alignment");
+    std::puts("batch budgets: synchronous/grouped greedy IDs, EOS, block/lookup offers, zero/late cap and fit PASS");
+}
+
+void check_lane_report(const DsparkLaneReport& report, bool error, bool anchor_control) {
+    auto close_file = [](std::FILE* file) { std::fclose(file); };
+    std::unique_ptr<std::FILE, decltype(close_file)> text(std::tmpfile(), close_file);
+    require(bool(text), "could not capture lanes_decode report");
+    bool rejected = false;
+    try {
+        report.report(text.get());
+    } catch (const std::runtime_error& e) {
+        require(std::string(e.what()) == "ds41 lanes_decode: no DSpark proposals reached target verification",
+                "unexpected lanes_decode error");
+        rejected = true;
+    }
+    require(rejected == error, "wrong zero-proposal result");
+    std::rewind(text.get());
+    std::string output;
+    char line[256];
+    while (std::fgets(line, sizeof line, text.get())) output += line;
+    require((output.find("DSpark not exercised: no eligible proposal budget") != std::string::npos) == anchor_control,
+            "wrong scope for block report");
+    if (!error && !anchor_control)
+        require(output.find("1 proposals verified; committed prefix histogram 0=0 1=1") != std::string::npos,
+                "missing verified proposal and committed prefix");
+}
+
+void run_lane_report(int cap, bool grouped, bool clip, bool empty_block, bool all_eos = false) {
+    script = {"lanes_decode DSpark report", {}, {}};
+    script.empty_block = empty_block;
+    set_batch_clip(clip);
+    Model model("");
+    constexpr int count = 3;
+    Engine engine(model, 64, count);
+    BatchDecoder dec(engine, 5, 0, {eos}, BatchDrafts::block);
+    const Sampling greedy;
+    DsparkLaneReport report(count, 5, dec.clips_output(greedy));
+    std::vector<BatchLane> lanes(count);
+    std::vector<std::vector<int>> output(count);
+    for (int i = 0; i < count; ++i) lanes[i].start(i, greedy, {}, {all_eos ? 200 : 100 + 100 * i});
+
+    struct Flight {
+        int group;
+        std::vector<int> idx, limits;
+        std::vector<BatchLane*> lanes;
+        BatchDecoder::Pending ticket;
+    };
+    const std::vector<std::vector<int>> groups = grouped ? std::vector<std::vector<int>>{{0, 1}, {2}} :
+                                                            std::vector<std::vector<int>>{{0, 1, 2}};
+    std::deque<Flight> fly;
+    auto start = [&](int group) {
+        Flight f{};
+        f.group = group;
+        for (int i : groups[group]) {
+            const int left = cap - (int) output[i].size();
+            if (left > 0 && (output[i].empty() || output[i].back() != eos)) {
+                f.idx.push_back(i);
+                f.limits.push_back(left);
+                f.lanes.push_back(&lanes[i]);
+            }
+        }
+        if (f.lanes.empty()) return;
+        dec.fit(f.lanes, f.limits);
+        for (size_t i = 0; i < f.idx.size(); ++i) report.record_offer(f.idx[i], *f.lanes[i], f.limits[i]);
+        if (grouped) f.ticket = dec.launch(f.lanes, f.limits);
+        fly.push_back(std::move(f));
+    };
+    for (int i = 0; i < (int) groups.size(); ++i) start(i);
+    require(pending.size() == (grouped ? 2u : 0u), "fixture did not launch concurrent groups");
+    int rows = 0;
+    while (!fly.empty()) {
+        Flight f = std::move(fly.front());
+        fly.pop_front();
+        const auto emit = [&](int i, int token) { output[f.idx[i]].push_back(token); };
+        const auto out = grouped ? dec.settle(f.ticket, f.limits, emit) : dec.window(f.lanes, f.limits, emit);
+        rows += dec.last_rows;
+        for (size_t i = 0; i < out.size(); ++i) report.record_prefix(f.idx[i], out[i].n);
+        start(f.group);
+    }
+    require(pending.empty() && output[1] == std::vector<int>{eos}, "finished lane or queued window lost");
+    const bool anchor_control = clip && cap <= 2;
+    for (int i : {0, 2}) {
+        require(output[i].size() == (size_t) (all_eos ? 1 : cap), "wrong short-cap output length");
+        for (int j = 0; j < (int) output[i].size(); ++j)
+            require(output[i][j] == (all_eos ? eos : 101 + 100 * i + j), "wrong lanes_decode IDs");
+    }
+    if (anchor_control) require(rows == 2 * cap + 1, "short-cap run verified extra rows");
+    check_lane_report(report, !anchor_control && (cap == 1 || empty_block || all_eos), anchor_control);
+}
+
+void lane_report_controls() {
+    for (bool grouped : {false, true}) {
+        run_lane_report(1, grouped, true, false);
+        run_lane_report(2, grouped, true, false);
+        run_lane_report(3, grouped, true, true);
+        run_lane_report(3, grouped, true, false);
+        run_lane_report(3, grouped, true, false, true);
+        run_lane_report(1, grouped, false, false);
+    }
+    script.name = "lanes_decode report absent budget or invalid shape";
+    BatchLane lane;
+    DsparkLaneReport unknown(1, 5, true), pending_report(1, 5, true), oversize(1, 5, true);
+    unknown.record_offer(0, lane, std::nullopt);
+    unknown.record_prefix(0, 1);
+    check_lane_report(unknown, true, false);
+    pending_report.record_offer(0, lane, 1);
+    check_lane_report(pending_report, true, false);
+    lane.drafts = {1};
+    oversize.record_offer(0, lane, 1);
+    oversize.record_prefix(0, 1);
+    check_lane_report(oversize, true, false);
+    std::puts("lanes_decode DSpark report: sync/grouped short-cap controls, eligible zero offers and verified prefix PASS");
+}
+
+void batch_verify_profile() {
+    script.name = "DS41 dynamic planner environment";
+    set_batch_clip(false);
+    require(unsetenv("FNX_BATCH_FIXED") == 0, "could not enable dynamic planning");
+    Model model("");
+    Engine engine(model, 64);
+    auto rows = [&] {
+        BatchDecoder dec(engine, 5, 0, {eos}, BatchDrafts::block);
+        BatchLane lane;
+        lane.start(0, {}, {}, {100});
+        dec.window({&lane}, {20}, [](int, int) {});
+        return lane.rows();
+    };
+    require(rows() == 6, "default dynamic planner changed");
+    require(setenv("FNX_DS41_BATCH_VERIFY_MS", "10,13,11,50,51,52,55,72,80,82,84,86,88,90,92,94", 1) == 0,
+            "could not set verify profile");
+    require(rows() == 3, "DS41 verify profile did not reach the dynamic planner");
+    require(unsetenv("FNX_DS41_BATCH_VERIFY_MS") == 0, "could not clear verify profile");
+    std::puts("DS41 environment selects the nonlinear dynamic planner: PASS");
+}
 }  // namespace
 
 int main() {
     try {
         if (setenv("FNX_BLOCK_CONF", "0.7", 1) != 0) throw std::runtime_error("cannot set test block threshold");
         int failures = 0;
+        require(unsetenv("FNX_DS41_BATCH_VERIFY_MS") == 0 && setenv("FNX_BATCH_FIXED", "5", 1) == 0,
+                "could not configure batch test");
         GenStats stats;
         failures += !run("first lookup round, all drafts rejected at length", stats,
                          {initial, rejected_lookup}, {{12, 30}, Finish::length, 1});
@@ -208,6 +523,9 @@ int main() {
         cancel.cancel_after_first = true;
         failures += !run("cancel after first emit, before lookup verify", stats,
                          {initial}, {{12}, Finish::cancel, 0}, cancel);
+        batch_budgets();
+        lane_report_controls();
+        batch_verify_profile();
         return failures ? 1 : 0;
     } catch (const std::exception& e) {
         std::fprintf(stderr, "ds41_session_test fixture: %s\n", e.what());
