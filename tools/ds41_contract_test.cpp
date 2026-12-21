@@ -6,6 +6,8 @@
 //   make FNX_MODEL=ds41 FNX_NCARD=4 bin/ds41_contract_test && bin/ds41_contract_test
 #include "../src/ds41_model.hpp"
 #include "../src/ds41_engram_readers.hpp"
+#include "../src/pipe.hpp"
+#include "../src/pipe_sched.hpp"
 #include "../src/gguf_layout.hpp"
 #include "../src/model.hpp"
 
@@ -269,69 +271,141 @@ void test_shared_load(Plan p4, Plan p6) {
     }
 }
 
-void test_engram_readers(const Plan& p) {
-    // Both supported table types, with a distinct nonzero row per (layer, head, reduced hash).
-    struct Tables {
-        fnx::Tensor rows[EG_LAYERS];
-        const fnx::Tensor* tables[EG_LAYERS] = {&rows[0], &rows[1]};
-        std::vector<uint8_t> bytes[EG_LAYERS];
-        const uint8_t* row(int e, int h, int64_t idx) const {
-            return bytes[e].data() + (h * 29 + idx % 29) * rows[e].row_bytes();
-        }
-    } view;
-    for (int e = 0; e < 2; ++e) {
-        auto& v = view.rows[e];
-        v.type = e == 0 ? T_Q6_K : T_Q8_0;
-        v.ne[0] = EG_DIM;
-        v.nbytes = v.row_bytes();
-        auto& b = view.bytes[e];
-        b.resize(EG_COLS * 29 * v.nbytes);
-        for (size_t i = 0; i < b.size(); ++i) b[i] = uint8_t(79*i + i/113);
-        for (size_t i = 0; i < b.size(); i += (e == 0 ? 210 : 34)) {
-            const size_t j = i + (e == 0 ? 208 : 0);
-            b[j] = 0;
-            b[j + 1] = 0x38;
-        }
+// Real read-only GGUF mappings with a compact vocabulary per head. Use the production
+// view for both address calculations, including layer-relative donor offsets.
+void write_engram(const std::string& path, Plan& p, uint32_t type) {
+    const bool split = type == T_Q6_K;
+    p.engram.type = type;
+    p.engram.per_layer = split;
+    p.engram.from = split ? Role::ENGRAM : Role::MAIN;
+    const int tensors = split ? EG_LAYERS : 1;
+    for (int i = 0; i < EG_LAYERS * EG_COLS; ++i) {
+        p.eg_vocab.at(i) = 29;
+        p.eg_off.at(i) = i * 29;
     }
-    std::vector<int64_t> map(VOCAB);
-    for (int i = 0; i < VOCAB; ++i) map[i] = (i * 31) % EG_IDS;
-    const auto token = [](int pos) { return pos % 3 == 1 ? VOCAB - 1 : (pos * 971) % VOCAB; };
-    auto rejects = [](const auto& run, const char* message) {
+    std::ofstream out(path, std::ios::binary);
+    auto put = [&](auto v) { out.write(reinterpret_cast<const char*>(&v), sizeof(v)); };
+    auto name = [&](const std::string& text) { put(uint64_t(text.size())); out.write(text.data(), text.size()); };
+    put(uint32_t{0x46554747});
+    put(uint32_t{3});
+    put(uint64_t(tensors));
+    put(uint64_t{1});
+    name("deepseek41.engram.token_map");
+    put(uint32_t{9});  // GGUF array of int32
+    put(uint32_t{5});
+    put(uint64_t{VOCAB});
+    for (int i = 0; i < VOCAB; ++i) put(int32_t((i * 31) % EG_IDS));
+    const size_t rows = EG_LAYERS * EG_COLS * 29 / tensors;
+    const size_t bytes = rows * (split ? 210 : 34 * (EG_DIM / 32));
+    for (int t = 0; t < tensors; ++t) {
+        name(split ? (t ? "blk.14.engram_embd.weight" : "blk.1.engram_embd.weight") : TABLE_ALL);
+        put(uint32_t{2});
+        put(uint64_t{EG_DIM});
+        put(uint64_t(rows));
+        put(type);
+        put(uint64_t(bytes * t));
+    }
+    while (out && size_t(out.tellp()) % 32) out.put(0);
+    std::vector<uint8_t> data(bytes * tensors);
+    for (size_t i = 0; i < data.size(); ++i) data[i] = uint8_t(79*i + i/113);
+    for (size_t i = split ? 208 : 0; i < data.size(); i += split ? 210 : 34) {
+        data[i] = 0;
+        data[i + 1] = 0x38;
+    }
+    out.write(reinterpret_cast<const char*>(data.data()), data.size());
+    out.close();
+    if (!out) throw std::runtime_error("cannot write Engram fixture");
+}
+
+void test_engram_readers(Plan p) {
+    const auto expect = [](bool ok, const char* msg) { ++checks; if (!ok) failed(msg); };
+    const auto rejects = [](const auto& run, const char* message) {
         ++checks;
         try { run(); } catch (const std::runtime_error& e) { if (std::strstr(e.what(), message)) return; }
         failed(message);
     };
-    rejects([] { engram_reader_count(-1); }, "0..16");
-    rejects([] { engram_reader_count(17); }, "0..16");
+    const int limit = std::numeric_limits<int>::max();
+    rejects([&] { fnx::checked_row_count({1, limit, limit, 3}, 2, "verify_rows"); }, "at most MAXT");
+    rejects([] { fnx::checked_row_count({}, 0, "verify_rows"); }, "at most MAXT");
+    rejects([] { fnx::checked_row_count({1, 0}, 1, "verify_rows"); }, "no rows");
+    rejects([] { fnx::checked_row_count({2, 1}, 2, "verify_rows"); }, "at most MAXT");
+    expect(fnx::checked_row_count({1, fnx::MAXT - 1}, fnx::MAXT, "verify_rows") == fnx::MAXT, "full window");
+    fnx::PipeSched sched(2, 2);
+    rejects([&] { sched.next_slot({3, 3}); }, "lane twice");
+    expect(sched.in_flight() == 0 && sched.next_slot({3, 1}) == 0, "duplicate lane changed scheduler");
     rejects([] { EngramReaders bad(1, {}); }, "invalid Engram reader setup");
-    for (int n : {1, 4, 16}) {
-        EngramReaders pool(n, map);
-        float unused = 0;
-        rejects([&] { pool.gather(p, view, 0, 1, [](int) { return VOCAB; }, &unused); }, "token out of range");
-        rejects([&] { pool.gather(p, view, 0, fnx::MAXT + 1, token, &unused); }, "invalid Engram window");
-        // A failed read must drain before returning and leave the same pool usable.
-        fnx::Tensor broken;
-        broken.type = 9999;
-        view.tables[0] = &broken;
-        std::vector<float> scratch(EG_LAYERS * EG_COLS * EG_DIM);
-        rejects([&] { pool.gather(p, view, 0, 1, token, scratch.data()); }, "unknown ggml type");
-        view.tables[0] = &view.rows[0];
-        for (int width : {1, 6, fnx::MAXT, 3}) {
-            const int pos = width == 6 ? 98 : 0;
-            std::vector<float> got(width * EG_LAYERS * EG_COLS * EG_DIM + 2, -1.f), ref = got;
-            pool.gather(p, view, pos, width, token, got.data()+1);
-            size_t k = 1;
-            for (int t = pos; t < pos + width; ++t) for (int e = 0; e < EG_LAYERS; ++e)
-                for (int h = 0; h < EG_COLS; ++h) {
-                    uint64_t hash = 0;
-                    for (int j = 0; j < h/EG_HEADS+2; ++j)
-                        hash ^= uint64_t(map[t >= j ? token(t-j) : p.eg_pad_token]) * uint64_t(p.eg_mult[e*4+j]);
-                    auto v = view.rows[e];
-                    v.data = view.row(e, h, int64_t(hash % uint64_t(p.eg_vocab[e*EG_COLS+h])));
-                    for (float f : fnx::dequant(v)) ref[k++] = f;
-                }
-            ++checks;
-            if (std::memcmp(got.data(), ref.data(), ref.size()*sizeof(float))) failed("Engram reader row or guard differs");
+    // Fail a thread creation after an actual helper was started. The constructor must join it.
+    int started = 0, finished = 0;
+    rejects([&] {
+        EngramReaders broken(3, std::vector<int64_t>(VOCAB), [&](auto run) {
+            if (started++) throw std::runtime_error("injected spawn failure");
+            return std::thread([run, &finished] { run(); ++finished; });
+        });
+    }, "injected spawn failure");
+    expect(started == 2 && finished == 1, "reader constructor rollback");
+
+    const char* count = "FNX_DS41_ENGRAM_READERS";
+    const char* trace = "FNX_DS41_ENGRAM_TRACE";
+    unsetenv(trace);
+    for (auto bad : {"-1", "17"}) {
+        setenv(count, bad, 1);
+        rejects([] { engram_options(); }, "0..16");
+    }
+    unsetenv(count);
+    setenv(trace, "2", 1);
+    rejects([] { engram_options(); }, "0 or 1");
+    setenv(trace, "1", 1);
+    expect(engram_options().readers == 0 && engram_options().trace, "trace without readers");
+    unsetenv(trace);
+    const auto defaults = engram_options();
+    expect(defaults.readers == 0 && !defaults.trace, "default reader options");
+    const auto token = [](int pos) { return pos % 3 == 1 ? VOCAB - 1 : (pos * 971) % VOCAB; };
+    constexpr int stride = EG_LAYERS * EG_COLS * EG_DIM;
+    for (uint32_t type : {T_Q6_K, T_Q8_0}) {
+        SharedFixture file;
+        write_engram(file.path, p, type);
+        const fnx::Gguf g(file.path);
+        const EngramView view(p, g, &g);
+        auto baseline = make_engram_readers(defaults, g);
+        expect(!baseline, "default path created readers");
+        rejects([&] { view.row(-1, 0, 0); }, "layer/head");
+        rejects([&] { view.row(0, EG_COLS, 0); }, "layer/head");
+        rejects([&] { view.row(0, 0, -1); }, "row out of range");
+        rejects([&] { view.row(1, EG_COLS - 1, 29); }, "row out of range");
+        Plan past = p;
+        ++past.eg_off.back();
+        rejects([&] { EngramView bad(past, g, &g); }, "offset exceeds");
+        for (int n : {0, 1, 4, 16}) {
+            setenv(count, std::to_string(n).c_str(), 1);
+            const auto options = engram_options();
+            unsetenv(count);
+            auto pool = make_engram_readers(options, g);
+            expect(!options.trace && (pool ? pool->readers() : 0) == n, "reader routing");
+            std::vector<float> scratch(fnx::MAXT * stride);
+            const auto invalid = [&](int pos, int width) {
+                rejects([&] { gather_engram_rows(pool.get(), p, view, g, pos, width, token, scratch.data()); }, "invalid Engram window");
+            };
+            invalid(-1, 1);
+            invalid(limit - 1, 2);
+            invalid(0, 0);
+            invalid(0, fnx::MAXT + 1);
+            rejects([&] { gather_engram_rows(pool.get(), p, view, g, 0, 1, token, nullptr); }, "invalid Engram window");
+            rejects([&] { gather_engram_rows(pool.get(), p, view, g, 0, 1, [](int) { return VOCAB; }, scratch.data()); }, "token out of range");
+            // A supported row size with an unsupported host decoder fails inside read(), after dispatch.
+            auto wrong = view;
+            auto tensor = *view.tables[0];
+            tensor.type = fnx::T_Q4_0;
+            wrong.tables[0] = &tensor;
+            rejects([&] { gather_engram_rows(pool.get(), p, wrong, g, 0, 1, token, scratch.data()); }, "not dequantized");
+            // Keep the pool and mappings alive across independent output and history lifetimes.
+            for (int width : {1, 6, fnx::MAXT, 3}) {
+                const int pos = width == 6 ? 98 : 0;
+                std::vector<float> got(width * stride + 2, -1.f), ref = got;
+                gather_engram_rows(baseline.get(), p, view, g, pos, width, token, ref.data()+1);
+                gather_engram_rows(pool.get(), p, view, g, pos, width, token, got.data()+1);
+                expect(ref.front() == -1.f && ref.back() == -1.f &&
+                           std::memcmp(got.data(), ref.data(), ref.size()*sizeof(float)) == 0, "Engram serial parity or guard");
+            }
         }
     }
 }

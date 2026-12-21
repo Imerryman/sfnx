@@ -137,14 +137,11 @@ Engine::StageWin& Engine::stage_launch(StageKind kind, const std::vector<int>& l
             if (nl < 1 || nl > MAXT || (int) tokens.size() != nl) throw std::runtime_error("step: 1..MAXT lanes, a token each");
             counts.assign((size_t) nl, 1);
         } else {
-            if (nl < 1 || (int) counts_in.size() != nl) throw std::runtime_error("verify_rows: one lane or more, a row count each");
+            if (lanes.empty() || counts_in.size() != lanes.size()) throw std::runtime_error("verify_rows: one lane or more, a row count each");
+            if (lanes.size() > MAXT) throw std::runtime_error(what + ": at most MAXT rows in all, a token each");
             counts = counts_in;
         }
-        for (int k : counts) {
-            if (k < 1) throw std::runtime_error(what + ": a lane with no rows");
-            T += k;
-        }
-        if (T > MAXT || (int) tokens.size() != T) throw std::runtime_error(what + ": at most MAXT rows in all, a token each");
+        T = checked_row_count(counts, tokens.size(), what);
         for (int i = 0; i < nl; ++i)
             if (lanes[i] < 0 || lanes[i] >= (int) lanes_.size()) throw std::runtime_error(what + ": no lane " + std::to_string(lanes[i]));
     }

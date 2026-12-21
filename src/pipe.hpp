@@ -27,6 +27,18 @@
 
 namespace fnx {
 
+// Prevent a wrapped row count from reaching row_segs or indexing a MAXT-sized input slot.
+inline int checked_row_count(const std::vector<int>& counts, size_t tokens, const std::string& what) {
+    int rows = 0;
+    for (int k : counts) {
+        if (k < 1) throw std::runtime_error(what + ": a lane with no rows");
+        if (k > MAXT - rows) throw std::runtime_error(what + ": at most MAXT rows in all, a token each");
+        rows += k;
+    }
+    if (!rows || tokens != size_t(rows)) throw std::runtime_error(what + ": at most MAXT rows in all, a token each");
+    return rows;
+}
+
 // ---- the stage table
 constexpr int PIPE_MAX_STAGES = 4;
 // the engines that run stages; the others refuse FNX_STAGES (their layers and rings are one stage's)
