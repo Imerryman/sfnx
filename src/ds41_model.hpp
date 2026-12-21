@@ -21,8 +21,10 @@
 // slices; ds41_load_test copies samples back against the mapped files and reports the allocation plan.
 #pragma once
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -186,6 +188,7 @@ struct Slice {
     int layer = -1, expert = -1;
     int r0 = 0, rows = 0, c0 = 0, cols = 0;
     size_t bytes = 0;
+    bool stack_shared_up = false;  // a Q8_0 shared gate followed by its up slice
 };
 struct Memory {
     size_t weights = 0, experts = 0, pages = 0, rings = 0, staging = 0, scratch = 0, padding = 0;
@@ -227,6 +230,11 @@ struct DeviceTensor {
     void* q = nullptr;  // Nano's split Q8_0: codes, then separate f16 scales
     void* d = nullptr;
 };
+// The allocator reserves arena space and the uploader consumes host bytes before it returns.
+// Both named views borrow the same pair of code/scale planes, with gate rows first.
+std::array<DeviceTensor, 2> load_shared_q8(const Tensor& gate, const Slice& gs, const Tensor& up, const Slice& us,
+                                          const std::function<void*(size_t)>& reserve,
+                                          const std::function<void(void*, const void*, size_t)>& upload);
 struct DeviceExpert {
     int layer, expert;
     void* gu;    // gate | up, contiguous MXFP4 rows (same slice width)

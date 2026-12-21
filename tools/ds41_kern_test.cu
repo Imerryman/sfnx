@@ -1049,12 +1049,50 @@ struct CardShared {
     }
 };
 
+struct LoadedSharedGu {
+    Dev<uint8_t> arena;
+    fnx::Q8S gu;
+    LoadedSharedGu(const Shared& sh, int fb0, int fb1) {
+        const int rows = 32 * (fb1 - fb0);
+        const size_t bytes = size_t(rows) * QB * sizeof(Q80);
+        arena.alloc(2 * bytes);
+        size_t used = 0;
+        auto tensor = [](const char* name, const std::vector<uint8_t>& data) {
+            fnx::Tensor t;
+            t.name = name;
+            t.type = fnx::T_Q8_0;
+            t.ne[0] = N;
+            t.ne[1] = FF;
+            t.n_dims = 2;
+            t.data = data.data();
+            t.nbytes = data.size();
+            return t;
+        };
+        const auto gate = tensor("blk.0.ffn_gate_shexp.weight", sh.gate);
+        const auto up = tensor("blk.0.ffn_up_shexp.weight", sh.up);
+        const K::Slice gs{gate.name, 0, -1, 32 * fb0, rows, 0, N, bytes, true};
+        const K::Slice us{up.name, 0, -1, 32 * fb0, rows, 0, N, bytes};
+        const auto views = K::load_shared_q8(gate, gs, up, us, [&](size_t n) {
+            if (n > arena.n - used) throw std::runtime_error("shared stack exceeded the old weight budget");
+            used += n;
+            return arena.p + used - n;
+        }, [](void* dst, const void* src, size_t n) {
+            cu(cudaMemcpy(dst, src, n, cudaMemcpyHostToDevice), "upload shared stack");
+        });
+        gu = {static_cast<int8_t*>(views[0].q), static_cast<uint16_t*>(views[0].d)};
+    }
+};
+
 void test_shared(Rng& g, const Shared& sh, const std::vector<int>& shapes_fb, const std::vector<Card>& cards) {
     std::printf("shared expert (shared_expert) on the plan's FF slices\n");
     for (int ci : shapes_fb) {
         const Card& cd = cards[ci];
         const int ffs = 32 * (cd.fb1 - cd.fb0), nb = ffs / 32;
         CardShared cs(sh, cd.fb0, cd.fb1);
+        LoadedSharedGu loaded(sh, cd.fb0, cd.fb1);
+        const size_t codes = size_t(ffs) * N, scales = codes / 32;
+        Dev<int8_t> old_q(2 * codes);
+        Dev<uint16_t> old_d(2 * scales);
         for (int T : ROWS) {
             std::vector<float> x((size_t) T * N);
             for (float& v : x) v = g.normal();
@@ -1064,11 +1102,27 @@ void test_shared(Rng& g, const Shared& sh, const std::vector<int>& shapes_fb, co
             Dev<float> GU((size_t) T * 2 * ffs);
             X.put(x);
             K::quantize_rows(X.p, N, N, XQ.p, nullptr, nullptr, T, 0);
-            K::shared_expert(cs.gu, cs.dn, ffs, XQ.p, LIM, GU.p, HQ.p, O.p, os, T, 0);
-            cu(cudaDeviceSynchronize(), "shared_expert");
+            // Reproduce the old window's four copies from the independently split gate and up slices.
+            for (size_t m = 0; m < 2; ++m) {
+                cu(cudaMemcpyAsync(old_q.p + m * codes, cs.gu.q + m * codes, codes, cudaMemcpyDeviceToDevice, 0), "old shared codes");
+                cu(cudaMemcpyAsync(old_d.p + m * scales, cs.gu.d + m * scales, scales * sizeof(uint16_t), cudaMemcpyDeviceToDevice, 0),
+                   "old shared scales");
+            }
+            K::shared_expert({old_q.p, old_d.p}, cs.dn, ffs, XQ.p, LIM, GU.p, HQ.p, O.p, os, T, 0);
+            cu(cudaDeviceSynchronize(), "old shared expert");
+            const auto old_gu = GU.get();
+            const auto old_hq = HQ.get();
+            const auto old_out = O.get();
+            cu(cudaMemset(GU.p, 0xa5, GU.n * sizeof(float)), "reset shared intermediates");
+            cu(cudaMemset(HQ.p, 0xa5, HQ.n * sizeof(Q81)), "reset shared activations");
+            cu(cudaMemset(O.p, 0, O.n * sizeof(float)), "reset shared outputs");
+            K::shared_expert(loaded.gu, cs.dn, ffs, XQ.p, LIM, GU.p, HQ.p, O.p, os, T, 0);
+            cu(cudaDeviceSynchronize(), "loaded shared expert");
             const auto xq = XQ.get();
             const auto hq = HQ.get();
             const auto out = O.get();
+            check(same_bytes(old_gu, GU.get()) && same_bytes(old_hq, hq) && same_bytes(old_out, out),
+                  "loaded shared expert matches the old restack bitwise, ffs=" + std::to_string(ffs) + " T=" + std::to_string(T));
             PickBars pb("shared ffs=" + std::to_string(ffs) + " T=" + std::to_string(T));
             for (int t : picks_to_check(T))
                 pick_check(pb, sh.fg.data(), sh.fu.data(), sh.fd.data(), 32 * cd.fb0, ffs, &xq[(size_t) t * QB], row_of(x, t, N), 1.0,
@@ -1170,6 +1224,7 @@ void test_graph(Rng& g, const std::vector<Expert>& xs, const Shared& sh, const s
     const RouterW rw = router_w(g);
     CardExperts ce(xs, cards[0].fb0, cards[0].fb1);
     CardShared cs(sh, cards[0].fb0, cards[0].fb1);
+    LoadedSharedGu loaded(sh, cards[0].fb0, cards[0].fb1);
     Mailbox mb(64);
     std::vector<int> slot(NEXP);
     for (int e = 0; e < NEXP; ++e) slot[e] = g.uni(0, 1) < 0.3f ? -1 : e;
@@ -1201,7 +1256,7 @@ void test_graph(Rng& g, const std::vector<Expert>& xs, const Shared& sh, const s
         K::Publish pub;
         pub.base = mb.base, pub.L = mb.L, pub.xq = XQ.p, pub.tag = TG.p, pub.call = 2, pub.layer = 2;
         K::route(K::RouteW{W.p, B.p, SCALE, SL.p}, X.p, K::RouteOut{L.p, TI.p, TW.p, J.p, NJ.p, GM.p, NC.p, CT.p}, &pub, T, s);
-        K::shared_expert(cs.gu, cs.dn, ffs, XQ.p, LIM, GU.p, SHQ.p, SO.p, N, T, s);
+        K::shared_expert(loaded.gu, cs.dn, ffs, XQ.p, LIM, GU.p, SHQ.p, SO.p, N, T, s);
         K::experts_gu(K::MxExperts{nullptr, 0, ce.ep_gu.p}, ffs, J.p, NJ.p, K::route_jobs_cap(T), XQ.p, TW.p, LIM, GU.p, HQ.p, T, s);
         K::experts_down(K::MxExperts{nullptr, 0, ce.ep_dn.p}, ffs, J.p, NJ.p, K::route_jobs_cap(T), HQ.p, P.p, N, T, s);
         K::moe_combine(P.p, N, GM.p, SO.p, N, O.p, N, T, s);

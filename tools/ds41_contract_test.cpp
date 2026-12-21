@@ -11,9 +11,12 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
+#include <fstream>
 #include <functional>
 #include <stdexcept>
 #include <string>
+#include <unistd.h>
 
 // fnx's shared names (src/model.hpp) and ds41's overlap (NL, N, ...): ds41's are the test's, fnx's are named
 using namespace fnx::ds41;
@@ -104,6 +107,130 @@ void refused(const std::string& name, const Layout& m, const Layout* e, const La
     }
 }
 
+// Model-width mapped rows. Each tensor, row and block has its own code/scale pattern.
+struct SharedFixture {
+    static constexpr int layers[] = {0, L0_DEFAULT, 2};
+    std::string path;
+    SharedFixture() {
+        char name[] = "/tmp/ds41-shared-XXXXXX";
+        const int fd = mkstemp(name);
+        if (fd < 0) throw std::runtime_error("cannot create shared expert fixture");
+        close(fd);
+        path = name;
+    }
+    ~SharedFixture() { std::remove(path.c_str()); }
+
+    static std::string tensor_name(int i) {
+        return "blk." + std::to_string(layers[i / 2]) + (i % 2 ? ".ffn_up_shexp.weight" : ".ffn_gate_shexp.weight");
+    }
+    void write() const {
+        std::ofstream out(path, std::ios::binary);
+        auto put = [&](auto v) { out.write(reinterpret_cast<const char*>(&v), sizeof(v)); };
+        put(uint32_t{0x46554747});  // GGUF
+        put(uint32_t{3});
+        put(uint64_t{6});
+        put(uint64_t{0});
+        size_t offset = 0;
+        size_t bytes[6] = {};
+        for (int i = 0; i < 6; ++i) {
+            const auto name = tensor_name(i);
+            put(uint64_t{name.size()});
+            out.write(name.data(), name.size());
+            put(uint32_t{2});
+            put(uint64_t{N});
+            put(uint64_t{FF});
+            put(uint32_t{i == 5 ? fnx::T_F16 : T_Q8_0});
+            put(uint64_t{offset});
+            bytes[i] = size_t(N) * FF / 32 * (i == 5 ? 64 : 34);
+            offset += bytes[i];
+        }
+        while (out && size_t(out.tellp()) % 32) out.put(0);
+        for (int i = 0; i < 5; ++i) {
+            uint8_t row[N / 32 * 34];
+            for (int r = 0; r < FF; ++r) {
+                for (int b = 0; b < N / 32; ++b) {
+                    row[b * 34] = uint8_t(19 * r + 11 * b);
+                    row[b * 34 + 1] = 0x28 + i;
+                    for (int q = 0; q < 32; ++q) row[b * 34 + 2 + q] = uint8_t(37 * i + 3 * r + 7 * b + 5 * q);
+                }
+                out.write(reinterpret_cast<const char*>(row), sizeof(row));
+            }
+        }
+        out.seekp(bytes[5] - 1, std::ios::cur);
+        out.put(0);
+        out.close();
+        if (!out) throw std::runtime_error("cannot write shared expert fixture");
+    }
+};
+
+void test_shared_load(Plan p4, Plan p6) {
+    SharedFixture fixture;
+    fixture.write();
+    const fnx::Gguf g(fixture.path);
+    for (Plan* p : {&p4, &p6}) {
+        for (auto& stage : p->stages) stage.experts = 0;
+        for (auto& c : p->cards) {
+            const auto& st = p->stages[c.stage];
+            c.copied = c.sliced = c.head = 0;
+            for (int i = 0; i < 6; ++i)
+                if (const int l = SharedFixture::layers[i / 2]; st.lo <= l && l < st.hi)
+                    c.sliced += g.t(SharedFixture::tensor_name(i)).row_bytes() * 32 * (c.fb1 - c.fb0);
+        }
+        const auto load = load_plan(*p, g, 256, 1);
+        for (size_t k = 0; k < p->cards.size(); ++k) {
+            const auto& c = p->cards[k];
+            const auto& st = p->stages[c.stage];
+            const auto& slices = load.slices[k];
+            const size_t code_bytes = size_t(c.fb1 - c.fb0) * 32 * N, scale_bytes = code_bytes / 16;
+            std::string label = "shared load " + std::to_string(p->cards.size()) + " cards, card " + std::to_string(k);
+            for (int i = 0; i < 6; i += 2) {
+                const int l = SharedFixture::layers[i / 2];
+                const auto gate = SharedFixture::tensor_name(i), up = SharedFixture::tensor_name(i + 1);
+                auto gs = std::find_if(slices.begin(), slices.end(), [&](const Slice& s) { return s.name == gate; });
+                auto us = std::find_if(slices.begin(), slices.end(), [&](const Slice& s) { return s.name == up; });
+                ++checks;
+                if (l < st.lo || l >= st.hi) {
+                    if (gs != slices.end() || us != slices.end()) failed(label + ": loaded another stage's pair");
+                    continue;
+                }
+                const bool packed = i != 4;
+                if (gs == slices.end() || us == slices.end() || us->stack_shared_up || gs->stack_shared_up != packed ||
+                    (packed && gs + 1 != us)) {
+                    failed(label + ": pair plan for layer " + std::to_string(l));
+                    continue;
+                }
+                if (!packed) continue;
+
+                // Stand in for the card arena and the synchronous H2D writes. Check both named views and
+                // the bytes the gate base exposes to the kernel against the original interleaved GGUF.
+                std::vector<uint8_t> arena(2 * (code_bytes + scale_bytes));
+                size_t used = 0;
+                const auto gu = load_shared_q8(g.t(gate), *gs, g.t(up), *us, [&](size_t n) {
+                    if (n > arena.size() - used) throw std::runtime_error("shared load exceeded original allocation");
+                    used += n;
+                    return arena.data() + used - n;
+                }, [](void* dst, const void* src, size_t n) { std::memcpy(dst, src, n); });
+                if (used != arena.size() || gu[0].q != arena.data() || gu[0].d != arena.data() + 2 * code_bytes ||
+                    gu[1].q != arena.data() + code_bytes || gu[1].d != arena.data() + 2 * code_bytes + scale_bytes)
+                    failed(label + ": arena accounting or view offsets");
+                for (int m = 0; m < 2; ++m) {
+                    const auto& t = g.t(m == 0 ? gate : up);
+                    const auto& v = gu[m];
+                    bool equal = v.slice.name == t.name && v.slice.r0 == c.fb0 * 32 &&
+                                 v.slice.rows == (c.fb1 - c.fb0) * 32 && v.slice.cols == N && v.type == T_Q8_0 && !v.p;
+                    const auto* src = t.data + size_t(c.fb0) * 32 * t.row_bytes();
+                    const auto* q = static_cast<const uint8_t*>(v.q);
+                    const auto* d = static_cast<const uint8_t*>(v.d);
+                    for (size_t b = 0; equal && b < code_bytes / 32; ++b)
+                        equal = std::memcmp(q + 32 * b, src + 34 * b + 2, 32) == 0 &&
+                                std::memcmp(d + 2 * b, src + 34 * b, 2) == 0;
+                    if (!equal) failed(label + ": changed logical bytes or slice of " + t.name);
+                }
+            }
+        }
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -123,6 +250,7 @@ int main() {
         // the three files, on four cards and on four plus two; DSpark is optional
         const Plan p4 = passes("the three files on 4 cards", us, &me, &ds, one);
         const Plan p6 = passes("the three files on 4+2 cards", us, &me, &ds, two);
+        test_shared_load(p4, p6);
         passes("without DSpark on 4 cards", us, &me, nullptr, one);
         passes("without DSpark on 4+2 cards", us, &me, nullptr, two);
         for (int l0 = 1; l0 < NL; ++l0) passes("4+2 cards from layer " + std::to_string(l0), us, &me, &ds, stages_for(6, l0));
