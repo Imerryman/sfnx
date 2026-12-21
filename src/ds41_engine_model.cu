@@ -1,6 +1,7 @@
 #include "ds41_runtime.hpp"
 #include "ds41_engram_readers.hpp"
 #include "ds41_routed_tiles.hpp"
+#include "ds41_index_warp.hpp"
 #include <chrono>
 #include <sys/resource.h>
 #include "quant_host.hpp"
@@ -355,6 +356,7 @@ std::shared_ptr<Runtime> make_runtime(const Gguf& g, int prefix) {
     const bool cpu_pool = pool_enabled();
     // Also guard direct callers that supply an already constructed Gguf.
     const int tile = routed_tile_from_env(cpu_pool && !prefix);
+    const bool index_warp = ds41_attn::index_warp_option();
     const auto staging = device_staging_plan(std::getenv("FNX_DS41_OMIT_DEVICE_STAGING"), cpu_pool && !prefix,
                                              std::getenv("FNX_DS41_PREFILL"));
     if (!cpu_pool && (!cold || std::string(cold)!="copy")) throw std::runtime_error("ds41: set FNX_DS41_COLD=copy or FNX_CPU_POOL=1");
@@ -362,6 +364,8 @@ std::shared_ptr<Runtime> make_runtime(const Gguf& g, int prefix) {
     const auto options = engram_options();
     r->trace_engram = options.trace;
     r->routed_tile = tile;
+    r->index_warp = index_warp;
+    if (index_warp) std::fprintf(stderr, "ds41 indexer: one warp per score, four warps per block\n");
     if (r->routed_tile) std::fprintf(stderr, "ds41 routed: target MXFP4 tile %d, full job retained\n", r->routed_tile);
     const char* bm = std::getenv("FNX_DS41_BACKING"); const std::string mode = bm ? bm : "ring";
     if (mode == "ring") r->mode = Backing::RING;
