@@ -66,6 +66,7 @@ public:
     // between windows: the swaps to start now (each layer at most one in flight, inflight at once); their experts are
     // held until finish() or cancel()
     std::vector<Swap> tick();
+    void tick(std::vector<Swap>& out);  // caller can reserve min(layers(), opts.inflight) and reuse it
     void finish(const Swap& s);   // the swap happened: in is resident, out is not
     void cancel(const Swap& s);   // it did not: both as they were
     bool resident(int l, int e) const { return res_[(size_t) l][(size_t) e] != 0; }

@@ -130,7 +130,13 @@ void Admission::window(const uint32_t* cnt, int rows) {
 
 std::vector<Swap> Admission::tick() {
     std::vector<Swap> out;
-    if (nl_ == 0) return out;
+    tick(out);
+    return out;
+}
+
+void Admission::tick(std::vector<Swap>& out) {
+    out.clear();
+    if (nl_ == 0) return;
     for (int k = 0; k < nl_ && inflight_ < o_.inflight; ++k) {
         const int l = (next_ + k) % nl_;
         if (!swappable_[(size_t) l] || layer_busy_[(size_t) l]) continue;
@@ -150,7 +156,6 @@ std::vector<Swap> Admission::tick() {
         ++started;
     }
     next_ = (next_ + 1) % nl_;
-    return out;
 }
 
 void Admission::finish(const Swap& s) {
