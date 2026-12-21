@@ -425,6 +425,8 @@ std::shared_ptr<Runtime> make_runtime(const Gguf& g, int prefix) {
         std::fprintf(stderr, "ds41 DSpark plan: CUDA %d, taps CUDA %d, weights %zu B, buffers %zu B, graph/allocator allowance %zu B, reserve %zu B\n",
                      d.owner, d.tap_card, d.weights, d.buffers, DS_GRAPH_MARGIN, d.reserve());
     r->engram=std::make_unique<EngramView>(r->plan.model,g,r->donor.get());
+    if (const auto bytes = advise_engram(options, r->plan.model, *r->engram, *r->donor))
+        std::fprintf(stderr, "ds41 Engram: MADV_RANDOM on %d donor tables, %zu interior bytes\n", EG_LAYERS, bytes);
     r->engram_readers = make_engram_readers(options, g);
     if (r->engram_readers) {
         std::fprintf(stderr, "ds41 Engram: %d readers including caller, mapped rows, cached token map\n", options.readers);
