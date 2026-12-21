@@ -23,6 +23,7 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <cerrno>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -35,10 +36,13 @@
 #include <string>
 #include <thread>
 #include <vector>
+#include <sched.h>
+#include <sys/mman.h>
 
 #include "../src/cpu_mailbox.hpp"
 #include "../src/cpu_mx_ref.hpp"
 #include "../src/cpu_pool.hpp"
+#include "../src/ds41_cold_alloc.hpp"
 #include "../src/ds41_tier_report.hpp"
 #include "../src/ds41_phase_report.hpp"
 #include "../src/numa_arena.hpp"
@@ -325,8 +329,8 @@ Model make_model(const char* name, const ExpertShape& s, float lim, int layers, 
     return M;
 }
 
-std::unique_ptr<NumaArena> make_arena(const Model& M, const std::vector<int>& nodes) {
-    auto A = std::make_unique<NumaArena>(M.s, nodes, std::vector<int>((size_t) M.layers, M.slots));
+std::unique_ptr<NumaArena> make_arena(const Model& M, const std::vector<int>& nodes, const AllocOpts& opts = {}) {
+    auto A = std::make_unique<NumaArena>(M.s, nodes, std::vector<int>((size_t) M.layers, M.slots), opts);
     for (int l = 0; l < M.layers; ++l)
         for (int sl = 0; sl < M.slots; ++sl) {
             const Src& x = M.of(l, sl);
@@ -388,6 +392,72 @@ void test_slots(NumaArena& A) {
     A.set_slot(0, e0, 0);
     if (A.slot_of(0, e0) != 0 || A.slot_of(0, e1) != 1) fail("set_slot: back");
     ok("slot table: give, refuse, clear, move");
+}
+
+void test_paced_touch(int node) {
+    const auto partial = placement_status({1, 0, -ENOENT, -EBUSY, -EFAULT, -EBUSY}, 1);
+    if (partial.checked || partial.ok() || partial.pages != 6 || partial.on_node != 1 || partial.elsewhere != 1 ||
+        partial.absent != 1 || partial.unknown != 3 || partial.detail.find("err" + std::to_string(EBUSY) + "=2 ") == std::string::npos)
+        fail("mixed page statuses or raw error histogram");
+    const auto errors = placement_status({-EFAULT, -EACCES, -1, std::numeric_limits<int>::min()}, 0);
+    if (errors.checked || errors.ok() || errors.unknown != 4 || errors.absent) fail("all page errors");
+    const auto absent = placement_status({-ENOENT, -ENOENT}, 0);
+    if (!absent.checked || absent.ok() || absent.absent != 2 || absent.unknown) fail("confirmed absence");
+    if (!placement_status({1, 1}, 1).ok() || placement_status({}, 1).checked || placement_status({0, 1}, 1).ok())
+        fail("local, empty or remote status");
+    if (!fails) ok("move_pages status accounting: local, remote, absent, unknown and raw errors");
+    using fnx::ds41::cold_alloc_options;
+    const char* var = "FNX_DS41_PACED_TOUCH";
+    const bool had = std::getenv(var) != nullptr;
+    const std::string prev = had ? std::getenv(var) : "";
+    unsetenv(var);
+    if (cold_alloc_options().paced_parts || AllocOpts{}.paced_parts) fail("paced by default");
+    setenv(var, "0", 1);
+    if (cold_alloc_options().paced_parts) fail("paced when disabled");
+    for (const char* v : {"", "1x", "2", "-1"}) {
+        setenv(var, v, 1);
+        bool refused = false;
+        try { (void) cold_alloc_options(); } catch (const std::runtime_error&) { refused = true; }
+        if (!refused) fail("paced accepted an invalid flag");
+    }
+    setenv(var, "1", 1);
+    AllocOpts opts = cold_alloc_options();
+    if (had) setenv(var, prev.c_str(), 1);
+    else unsetenv(var);
+    if (!opts.paced_parts) fail("paced flag ignored");
+    opts.hugetlb = false;
+    opts.thp = false;
+    cpu_set_t before{}, after{};
+    if (sched_getaffinity(0, sizeof before, &before)) fail("affinity before paced allocation");
+    // Three blocks divided 2+1. Only the first part has a second, short step.
+    ExpertShape shape{512, 96, 512, 1300};
+    {
+        NumaArena a(shape, {node, node}, {0, 1300}, opts);
+        if (a.mem(0).bytes <= (64u << 20) || a.mem(1).bytes >= (64u << 20)) fail("paced test geometry");
+        for (int p : {0, 1}) {
+            const NodeMem& m = a.mem(p);
+            std::vector<unsigned char> pages(m.bytes / 4096);
+            if (mincore(m.p, m.bytes, pages.data())) fail("paced mincore");
+            if (std::any_of(pages.begin(), pages.end(), [](unsigned char v) { return !(v & 1); }))
+                fail("paced skipped pages");
+            const auto* bytes = (const unsigned char*) m.p;
+            if (std::any_of(bytes, bytes + m.bytes, [](unsigned char v) { return v != 0; })) fail("paced not zeroed");
+        }
+    }
+    bool refused = false;
+    try { NumaArena bad(shape, {node, -1}, {1}, opts); } catch (const std::runtime_error&) { refused = true; }
+    if (!refused) fail("paced accepted a bad second part");
+    const Model m = make_model("paced", shape, 10.0f, 2, 4, 771);
+    for (int parts : {1, 2, 3}) {
+        auto a = make_arena(m, std::vector<int>((size_t) parts, node), opts);
+        test_arena(m, *a);
+        test_slots(*a);
+    }
+    shape.ff = 160;
+    const Model m4 = make_model("paced four", shape, 10.0f, 2, 4, 772);
+    test_arena(m4, *make_arena(m4, {node, node, node, node}, opts));
+    if (sched_getaffinity(0, sizeof after, &after) || !CPU_EQUAL(&before, &after)) fail("paced changed caller affinity");
+    if (!fails) ok("paced first touch: flags, uneven multi-step residency, zero fill, bad node, reuse, caller affinity");
 }
 
 void test_placement(const NumaArena& A, const char* what) {
@@ -1609,6 +1679,8 @@ int main(int argc, char** argv) {
             test_service_trace(node);
             return fails ? 1 : 0;
         }
+        test_paced_touch(node);
+        if (argc == 2 && std::strcmp(argv[1], "--paced-touch") == 0) return fails ? 1 : 0;
         test_kernels();
 
         ExpertShape ds;

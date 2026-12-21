@@ -233,7 +233,9 @@ CpuPool::CpuPool(const NumaArena& a, const PoolOpts& o) : a_(a), o_(o), plan_(st
         if (a.part_bytes(p) == 0) continue;
         const Placement pm = a.placement(p, 4096);
         if (!pm.checked)
-            std::fprintf(stderr, "CpuPool: part %d (node %d): where its arena's pages are could not be checked (%s)\n", p, a.node(p), pm.method.c_str());
+            std::fprintf(stderr, "CpuPool: part %d (node %d): placement incomplete, %zu local, %zu elsewhere, "
+                                 "%zu absent, %zu unknown (%s: %s)\n", p, a.node(p), pm.on_node, pm.elsewhere,
+                         pm.absent, pm.unknown, pm.method.c_str(), pm.detail.c_str());
         else if (!pm.ok())
             std::fprintf(stderr, "CpuPool: part %d (node %d): %zu of %zu sampled arena pages on its node, %zu elsewhere, %zu not faulted in (%s: %s)\n", p,
                          a.node(p), pm.on_node, pm.pages, pm.elsewhere, pm.absent, pm.method.c_str(), pm.detail.c_str());

@@ -1365,6 +1365,8 @@ void require_shared_q8_stack(const LoadedCard& card, const DeviceTensor& gate, c
 }  // namespace fnx::ds41
 
 #ifdef FNX_DS41_LOADER
+#include <chrono>
+#include "ds41_cold_alloc.hpp"
 #include <cuda_runtime.h>
 #include "ds41_attn.hpp"
 static_assert(sizeof(fnx::ds41_attn::Window) == 544 && sizeof(fnx::ds41_attn::Compressed) == 288 && sizeof(fnx::ds41_attn::IndexKey) == 68);
@@ -1543,7 +1545,20 @@ std::unique_ptr<cpu::NumaArena> fill_cold(const LoadPlan& p, const Gguf& g, int 
     shape.ff = FF;
     shape.n_out = N;
     shape.nexp = NEXP;
-    auto arena = std::make_unique<cpu::NumaArena>(shape, nodes, slots);
+    const auto options = cold_alloc_options();
+    using Clock = std::chrono::steady_clock;
+    const auto start = options.paced_parts ? Clock::now() : Clock::time_point{};
+    auto arena = std::make_unique<cpu::NumaArena>(shape, nodes, slots, options);
+    if (options.paced_parts) {
+        const double elapsed = std::chrono::duration<double>(Clock::now() - start).count();
+        std::fprintf(stderr, "ds41: paced cold arena, %d parts, 64 MiB steps, allocation %.3f s\n", arena->parts(), elapsed);
+        for (int i = 0; i < arena->parts(); ++i) {
+            const auto pm = arena->placement(i, 4096);
+            std::fprintf(stderr, "ds41: paced part %d node %d before fill: checked=%d pages=%zu local=%zu remote=%zu "
+                                 "absent=%zu unknown=%zu (%s: %s)\n", i, arena->node(i), (int) pm.checked, pm.pages, pm.on_node,
+                         pm.elsewhere, pm.absent, pm.unknown, pm.method.c_str(), pm.detail.c_str());
+        }
+    }
     for (int l = st.lo; l < st.hi; ++l) {
         const auto& gate = g.t(name_of(l, "ffn_gate_exps.weight"));
         const auto& up = g.t(name_of(l, "ffn_up_exps.weight"));
