@@ -8,7 +8,10 @@
 
 #include <algorithm>
 #include <stdexcept>
+#include <string>
 #include <vector>
+
+#include "env.hpp"
 
 namespace fnx {
 
@@ -29,12 +32,39 @@ struct RowCost {
     double round_ms = 10.8, row_lo = 1.5, row_hi = 1.8, call_ms = 0.7, chain_ms = 0.6, group_ms = 0.8;
 #endif
     int knee = 8;
-    double row(int t) const { return t <= knee ? row_lo : row_hi; }   // the window's t'th row (t >= 2)
+    // Warm target verify wall ms, one total for each width 1..max_rows. The planner needs a positive total
+    // for each width. Marginal costs may be negative because width is priced after the lanes are combined.
+    static RowCost from_verify_profile(const std::string& values, int max_rows) {
+        if (max_rows < 1) throw std::runtime_error("row cost profile: no supported widths");
+        RowCost c;
+        size_t start = 0;
+        for (int width = 1; width <= max_rows; ++width) {
+            const size_t end = values.find(',', start);
+            double ms = 0.0;
+            if ((end == std::string::npos) != (width == max_rows) ||
+                !parse_number(values.substr(start, end - start).c_str(), ms) || ms < 0.001 || ms > 60000.0)
+                throw std::runtime_error("FNX_DS41_BATCH_VERIFY_MS: expected " + std::to_string(max_rows) +
+                                         " comma-separated verify times in [0.001, 60000] ms, one per width");
+            c.verify_ms_.push_back(ms);
+            if (end != std::string::npos) start = end + 1;
+        }
+        c.round_ms = c.verify_ms_.front();
+        c.group_ms = 0.0;   // the legacy surcharge prices recurrent-layer groups
+        return c;
+    }
+    double row(int t) const {   // the window's t'th row (t >= 2)
+        if (!verify_ms_.empty()) return verify_ms_.at(t - 1) - verify_ms_.at(t - 2);
+        return t <= knee ? row_lo : row_hi;
+    }
     double rows_ms(int T) const {   // rows 2 .. T
+        if (!verify_ms_.empty() && T > 1) return verify_ms_.at(T - 1) - round_ms;
         double ms = 0.0;
         for (int t = 2; t <= T; ++t) ms += row(t);
         return ms;
     }
+
+private:
+    std::vector<double> verify_ms_;
 };
 
 // a lane's drafts on offer: up to avail; reach[j] the chance that drafts 0 .. j all stand (non-increasing in j); chain:

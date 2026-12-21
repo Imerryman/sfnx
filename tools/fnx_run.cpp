@@ -1146,6 +1146,7 @@ static int lanes_decode(fnx::Model& m, const fnx::Mtp* mtp, int n, const std::ve
             struct Fly {
                 int g = 0;
                 std::vector<int> idx;   // its lanes' places in the run
+                std::vector<int> limit; // their remaining output at launch
                 fnx::BatchDecoder::Pending p;
             };
             std::deque<Fly> fly;
@@ -1159,11 +1160,12 @@ static int lanes_decode(fnx::Model& m, const fnx::Mtp* mtp, int n, const std::ve
                     if (!ended[(size_t) r] && got[(size_t) r] < n) {
                         ls.push_back(&bl[(size_t) r]);
                         f.idx.push_back(r);
+                        f.limit.push_back(n - got[(size_t) r]);
                     }
                 if (ls.empty()) return;
-                fnx::BatchDecoder::fit(ls);
+                dec.fit(ls, f.limit);
                 if (require_block) for (int r : f.idx) record_offer(r);
-                f.p = dec.launch(ls);
+                f.p = dec.launch(ls, f.limit);
                 fly.push_back(std::move(f));
             };
             for (int g = 0; g < G; ++g) launch_g(g);
@@ -1173,10 +1175,8 @@ static int lanes_decode(fnx::Model& m, const fnx::Mtp* mtp, int n, const std::ve
             while (!fly.empty()) {
                 Fly f = std::move(fly.front());
                 fly.pop_front();
-                std::vector<int> limit;
-                for (int r : f.idx) limit.push_back(n - got[(size_t) r]);
                 long emitted = 0;
-                const auto out = dec.settle(f.p, limit, [&](int i, int) { ++got[(size_t) f.idx[(size_t) i]], ++emitted; });
+                const auto out = dec.settle(f.p, f.limit, [&](int i, int) { ++got[(size_t) f.idx[(size_t) i]], ++emitted; });
                 ++windows, rows += dec.last_rows, wait_ms += dec.last_verify_ms;
                 draft_ms += dec.last_draft_ms;
                 for (size_t i = 0; i < out.size(); ++i) {
@@ -1220,7 +1220,7 @@ static int lanes_decode(fnx::Model& m, const fnx::Mtp* mtp, int n, const std::ve
                     limit.push_back(n - got[(size_t) r]);
                 }
             if (ls.empty()) break;
-            fnx::BatchDecoder::fit(ls);
+            dec.fit(ls, limit);
             if (require_block) for (int r : idx) record_offer(r);
             long emitted = 0;
             const auto out = dec.window(ls, limit, [&](int i, int) { ++got[(size_t) idx[(size_t) i]], ++emitted; });
