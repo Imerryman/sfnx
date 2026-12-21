@@ -390,6 +390,69 @@ struct PairDecoder {
     }
 };
 
+void test_admission_progress() {
+    const auto expect = [](bool ok, const char* what) { ++checks; if (!ok) failed(what); };
+    const char* key = "FNX_DS41_ADMIT_STRIDE";
+    unsetenv(key);
+    expect(admission_stride(true) == 1 && admission_stride(false) == 1, "admission default");
+    for (bool pair : {false, true}) {
+        for (const char* v : {"1", "2", "0", "", "-1", "3", "2x", "4294967298"}) {
+            setenv(key, v, 1);
+            const int want = !std::strcmp(v, "1") ? 1 : pair && !std::strcmp(v, "2") ? 2 : 0;
+            try {
+                const int got = admission_stride(pair);
+                expect(want && want == got, "admission switch");
+            } catch (const std::runtime_error&) { expect(!want, "valid admission stride refused"); }
+        }
+    }
+    unsetenv(key);
+    std::vector<PairSlot> slots(6);
+    int stopped = -1;
+    using namespace std::chrono;
+    AdmissionProgress pace;
+    const steady_clock::time_point start{};
+    auto skip = [&](int done, int dt) {
+        return pace.defer(done, 97, start + milliseconds(dt), slots, [&](int i) { return i == stopped; });
+    };
+    expect(!skip(16, 20), "first progress skipped");
+    pace.served(start);
+    expect(skip(32, 299) && !skip(48, 299), "deferred twice");
+    pace.served(start);
+    expect(!skip(64, 300), "late progress skipped");
+    pace.served(start);
+    expect(!skip(96, 12), "final progress skipped");
+    pace.served(start);
+    stopped = 4;
+    expect(!skip(32, 10), "cancelled slot skipped");
+    stopped = -1;
+    pace.served(start);
+    slots[2].sat_out = 1;
+    expect(!skip(32, 10), "waiting slot skipped");
+    slots[2].sat_out = 0;
+    pace.served(start);
+    slots[3].bl.s.temperature = 0.2f;
+    expect(!skip(32, 10), "sampling slot skipped");
+    slots[3].bl.s.temperature = 0;
+    for (auto& s : slots) s.decoding = false;
+    pace.served(start);
+    expect(!skip(32, 10), "no live slots");
+    slots[1].decoding = true;
+    slots[5].paused = true;
+    pace.served(start);
+    expect(!skip(32, 10), "paused slot skipped");
+    slots[5].paused = false;
+    for (int body = 1; body <= 257; ++body) {
+        AdmissionProgress read;
+        const int chunks = (body + 15) / 16;
+        for (int chunk = 1; chunk <= chunks; ++chunk) {
+            const auto now = start + milliseconds(120 * chunk);
+            const bool defer = read.defer(std::min(16 * chunk, body), body + 1, now, slots, [](int) { return false; });
+            expect(defer == (chunk < chunks && chunk % 2 == 0), "admission cadence or final partial chunk");
+            if (!defer) read.served(now);
+        }
+    }
+}
+
 void test_paired_server() {
     const auto expect = [](bool ok, const char* what) { ++checks; if (!ok) failed(what); };
     const char* key = "FNX_DS41_SERVER_PAIR";
@@ -468,6 +531,11 @@ void test_paired_server() {
         expect(dec.order.empty() && seen.empty() && done.empty(), "fallback changed state");
         expect(step() && !engine.in_flight() && dec.order == "FFLLSS", "ticket lifecycle");
         expect(done == std::vector<int>({4,1}) && (int) seen.size() == n+1, "EOS and cap accounting");
+        std::vector<int> order{4,3,3};
+        if (n >= 5) order.push_back(0);
+        order.insert(order.end(), {1,5});
+        if (n == 6) order.push_back(2);
+        expect(seen == order, "paired slot parity or emission order");
         for (int i = 0; i < 6; ++i) {
             const bool ran = std::find(ids.begin(), ids.end(), i) != ids.end();
             const auto& s = slots[i];
@@ -867,6 +935,7 @@ int main() {
         test_routed_tiles();
         test_index_warp();
         test_paired_server();
+        test_admission_progress();
         test_device_staging(fnx::NCARD == 4 ? p4 : p6, us);
         test_draft_placement(p6, us, plan(us, &me, nullptr, two));
         test_shared_load(p4, p6);

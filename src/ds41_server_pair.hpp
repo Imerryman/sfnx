@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cstddef>
 #include <stdexcept>
 #include <type_traits>
@@ -17,6 +18,44 @@ inline bool paired_server_option() {
     if (flag != 0 && flag != 1) throw std::runtime_error("FNX_DS41_SERVER_PAIR: expected 0 or 1");
     return flag == 1;
 }
+
+inline int admission_stride(bool pair) {
+    const auto value = env_int("FNX_DS41_ADMIT_STRIDE", 1);
+    if (value != 1 && value != 2) throw std::runtime_error("FNX_DS41_ADMIT_STRIDE: expected 1 or 2");
+    if (value == 2 && !pair) throw std::runtime_error("FNX_DS41_ADMIT_STRIDE=2 needs FNX_DS41_SERVER_PAIR=1");
+    return (int) value;
+}
+
+// Per BGEN prompt read. Only the optional decode callback can be deferred. Always report PP and
+// handle the reader's interrupts first. A single extension costs at most one more prefill chunk.
+// The time threshold is a decision at a chunk boundary, not a bound on response gaps.
+class AdmissionProgress {
+    using Clock = std::chrono::steady_clock;
+    Clock::time_point last_{};
+    bool recent_ = false;
+public:
+    void served(Clock::time_point now) {
+        last_ = now;
+        recent_ = true;
+    }
+
+    template <class Slots, class Stopped>
+    bool defer(int done, int total, Clock::time_point now, const Slots& slots, Stopped stopped) {
+        const bool eligible = recent_ && done > 0 && total > 1 && done < total - 1 && now >= last_ &&
+                              now - last_ < std::chrono::milliseconds(300);
+        recent_ = false;
+        if (!eligible) return false;
+        bool active = false;
+        for (int i = 0; i < (int) slots.size(); ++i) {
+            const auto& s = slots[(size_t) i];
+            if (s.paused) return false;
+            if (!s.decoding) continue;
+            if (s.sat_out || s.bl.s.temperature != 0 || stopped(i)) return false;
+            active = true;
+        }
+        return active;
+    }
+};
 
 inline void require_pair_support(bool block, int slots, int stages, int tickets) {
     if (!block || slots < 4 || slots > 6 || stages != 2 || tickets < 2)
