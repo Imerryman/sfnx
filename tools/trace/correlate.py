@@ -2,6 +2,7 @@
 """Join a bounded CUDA capture with the overnight harness's host telemetry."""
 
 import argparse
+from itertools import islice
 from bisect import bisect_right
 from collections import Counter, defaultdict
 from contextlib import ExitStack
@@ -31,6 +32,17 @@ LINE_LIMIT = 1 << 20
 HOST_LIMIT = 64 << 20
 HOST_FILE_LIMIT = 32 << 20
 RECEIPT_LIMIT = 256 << 10
+CASE_LIMIT = 2 << 20
+HOST_ROWS = 16_384
+REQUEST_SERIES = 256
+RESOURCE_SAMPLES = 2400  # overnight observer's collection ceiling
+OBSERVER_ERRORS = 256
+RESOURCE_POINTS = 260_000
+RESOURCE_SERIES = 128
+CUDA_ROWS = 1_000_000
+PERFETTO_TRACKS = 512
+EXPORT_BYTES = 512 << 20
+MAX_GPU_DEVICES = 8
 
 
 def opaque(value):
@@ -119,7 +131,6 @@ class Clock:
         if len(anchors) < 2 or points[0] != "start" or points[-1] != "stop" or any(
                 point != "sample" for point in points[1:-1]):
             raise ValueError("capture lacks ordered start/sample/stop clock anchors")
-        self.cupti = []
         self.mono = []
         self.wall_mono = []
         self.utc = []
@@ -135,15 +146,14 @@ class Clock:
             cupti, lo, hi, utc, wall_lo, wall_hi = values
             if not lo <= cupti <= hi <= wall_lo <= wall_hi:
                 raise ValueError("CUPTI timestamp outside its CLOCK_MONOTONIC bracket")
-            if lo <= previous_hi or (self.mono and cupti <= self.cupti[-1]):
+            if lo <= previous_hi or (self.mono and cupti <= self.mono[-1]):
                 raise ValueError("non-increasing monotonic clock anchors")
             self.bracket_ns = max(self.bracket_ns, hi - lo, wall_hi - wall_lo)
             if self.bracket_ns > 1_000_000:
                 raise ValueError("clock bracket too wide")
             midpoint = (lo + hi) // 2
             self.offset_error_ns = max(self.offset_error_ns, abs(cupti - midpoint))
-            self.cupti.append(cupti)
-            self.mono.append(midpoint)
+            self.mono.append(cupti)
             self.wall_mono.append((wall_lo + wall_hi) // 2)
             self.utc.append(utc)
             wall_errors.append((wall_hi - wall_lo + 1) // 2)
@@ -155,7 +165,6 @@ class Clock:
             1000 + wall_errors[i] + wall_errors[i + 1] + (self.wall_mono[i + 1] - self.wall_mono[i]) // 1000
         ]
         self.end = self.mono[-1]
-        self.end_cupti = self.cupti[-1]
 
     @staticmethod
     def interpolate(x, axis, values):
@@ -169,10 +178,6 @@ class Clock:
         if not first <= self.mono[0] < deadline:
             raise ValueError("capture started outside its enable budget")
         self.end = min(deadline, self.mono[-1])
-        self.end_cupti = self.interpolate(self.end, self.mono, self.cupti)
-
-    def monotonic(self, stamp):
-        return self.interpolate(stamp, self.cupti, self.mono)
 
     def wall(self, mono):
         if not self.wall_mono[0] <= mono <= self.wall_mono[-1]:
@@ -217,7 +222,7 @@ def scan_capture(path, pid, start_ticks, source):
     rows = jsonl(path, RAW_LIMIT, faults=faults)
     header = next(rows, {})
     if (header.get("kind"), header.get("schema"), header.get("pid"), header.get("start_ticks"),
-        header.get("source")) != ("header", 2, pid, start_ticks, source):
+        header.get("source")) != ("header", 3, pid, start_ticks, source):
         raise ValueError("capture header does not match the sealed native identity and source")
     header_valid = (
         all(uint(header.get(key), minimum=1, maximum=maximum) for key, maximum in
@@ -226,6 +231,7 @@ def scan_capture(path, pid, start_ticks, source):
         header["queue_limit"] <= header["client_buffer_count"] and
         header["file_limit_bytes"] >= path.stat().st_size and
         all(uint(header.get(key)) and header[key] == 28 for key in ("cupti_header_api", "cupti_runtime_api")) and
+        isinstance(header.get("trace_id"), str) and re.fullmatch(r"[0-9a-f]{32}", header["trace_id"]) and
         header.get("timestamp_clock") == "CLOCK_MONOTONIC" and header.get("timestamp_unit") == "ns" and
         header.get("tid_type") == "linux_gettid" and header.get("cuda_graph_mode") == "node_activity" and
         header.get("graph_id_scope") == "native_process"
@@ -233,7 +239,7 @@ def scan_capture(path, pid, start_ticks, source):
     if not header_valid:
         faults["invalid_header_metadata"] += 1
     anchors = []
-    footer, status, setup, budget, buffers = {}, {}, {}, {}, {}
+    footer, status, setup, budget, buffers, ack = {}, {}, {}, {}, {}, {}
     armed = False
     activity_count = 0
     for row in rows:
@@ -255,6 +261,8 @@ def scan_capture(path, pid, start_ticks, source):
             setup = row
         elif kind == "budget" and not budget:
             budget = row
+        elif kind == "start_ack" and not ack:
+            ack = row
         elif (kind == "buffer_limit" and isinstance(row.get("attribute"), str) and
               row["attribute"] in {"device_bytes", "device_pool_limit", "device_preallocate"} and
               row["attribute"] not in buffers and uint(row.get("value"), minimum=1) and uint(row.get("status"))):
@@ -286,16 +294,35 @@ def scan_capture(path, pid, start_ticks, source):
                    (reason == "BYTE_LIMIT" and not footer["capped"]) or
                    (footer["capped"] and reason in {"STOP", "DURATION"})):
         faults["invalid_footer"] += 1
-    partial_path = path.with_name(f"partial.{pid}.json")
-    if partial_path.exists():
-        try:
-            receipt, _ = bounded_object(partial_path, RECEIPT_LIMIT)
-            if (receipt.get("status"), receipt.get("pid"), receipt.get("start_ticks")) != ("PARTIAL", pid, start_ticks):
-                raise ValueError("mismatched partial receipt")
-            reason = opaque(receipt.get("reason")) or "INVALID_PARTIAL_RECEIPT"
-        except (ValueError, OSError):
-            reason = "INVALID_PARTIAL_RECEIPT"
-        faults["partial_receipt"] += 1
+    terminal = {}
+    terminal_path = path.with_name(f"terminal.{pid}.json")
+    try:
+        terminal, _ = bounded_object(terminal_path, RECEIPT_LIMIT)
+        if (not uint(terminal.get("pid"), minimum=1) or not uint(terminal.get("start_ticks"), minimum=1) or
+            (terminal.get("schema"), terminal.get("pid"), terminal.get("start_ticks"), terminal.get("source"),
+             terminal.get("trace_id"), terminal.get("trace_file")) != (
+                 3, pid, start_ticks, source, header.get("trace_id"), path.name)):
+            raise ValueError("mismatched terminal receipt identity")
+        final_reason = opaque(terminal.get("reason"))
+        terminal_size = terminal.get("trace_bytes")
+        if terminal_size is not None and (not uint(terminal_size, minimum=1) or terminal_size != path.stat().st_size):
+            raise ValueError("mismatched terminal receipt size")
+        if terminal.get("status") == "PARTIAL" and final_reason:
+            faults["partial_terminal_receipt"] += 1
+            reason = final_reason
+        elif (terminal.get("status") != "FINALIZED" or terminal_size is None or
+              final_reason not in {"STOP", "DURATION"} or final_reason != reason):
+            raise ValueError("invalid finalization receipt")
+    except FileNotFoundError:
+        faults["missing_terminal_receipt"] += 1
+    except (ValueError, OSError):
+        terminal = {}
+        faults["invalid_terminal_receipt"] += 1
+
+    if clock and (ack.get("deadline_mono_ns") != budget.get("deadline_mono_ns") or
+                  not uint(ack.get("published_mono_ns"), minimum=clock.mono[0],
+                           maximum=min(clock.end, budget["deadline_mono_ns"] - 1))):
+        faults["invalid_or_missing_start_ack"] += 1
     configured = set(buffers) == {"device_bytes", "device_pool_limit", "device_preallocate"} and all(
         row["status"] == 0 for row in buffers.values())
     complete = bool(clock and armed and configured and reason in {"STOP", "DURATION"} and
@@ -305,6 +332,7 @@ def scan_capture(path, pid, start_ticks, source):
         "complete": complete, "clock_error": clock_error, "activity_status": status, "buffer_settings": buffers,
         "reason": reason, "loss": loss, "input_faults": faults, "raw_activity_count": activity_count,
         "capped": footer.get("capped") is True, "clock_anchors": anchors, "budget": budget,
+        "start_ack": ack, "terminal_ack": terminal,
         "captured_interval_mono_ns": [clock.mono[0], clock.end] if clock else None,
         "utc_discontinuities": clock.utc_steps if clock else None,
         "max_clock_bracket_ns": clock.bracket_ns if clock else None,
@@ -428,7 +456,7 @@ def sse(rows):
 
 
 def case_data(path):
-    row, _ = bounded_object(path, HOST_FILE_LIMIT)
+    row, _ = bounded_object(path, CASE_LIMIT)
     requests = row["http"]["requests"]
     yield from sse(requests)
     stats = row.get("native_timing", {})
@@ -459,19 +487,34 @@ def case_data(path):
 
 def host_data(args, native, context):
     directory = args.host_dir
-    records = list(protocol(directory / "protocol-events.jsonl"))
+    yield from protocol(directory / "protocol-events.jsonl")
     for row in host_rows(directory / "phase-events.jsonl"):
         if row.get("native_pid") not in (None, native["pid"]):
             raise ValueError("phase record belongs to a different native process")
         if phase := opaque(row.get("phase")):
-            records.append(point(phase, row["monotonic_ns"], phase=phase, utc_ns=observed_utc(row.get("utc"))))
+            yield point(phase, row["monotonic_ns"], phase=phase, utc_ns=observed_utc(row.get("utc")))
     if args.frames:
-        records.extend(normalized(args.frames, context))
+        yield from normalized(args.frames, context)
     if args.sse:
-        records.extend(sse(host_rows(args.sse, ordered=False)))
+        yield from sse(host_rows(args.sse, ordered=False))
     for case in args.case:
-        records.extend(case_data(case))
-    return sorted(records, key=lambda row: row["start_mono_ns"])
+        yield from case_data(case)
+
+
+def collect_host(rows, faults):
+    collected = []
+    owners = set()
+    for index, row in enumerate(rows):
+        if index == HOST_ROWS:
+            faults["host_row_cap"] += 1
+            break
+        if owner := row.get("request_id"):
+            if owner not in owners and len(owners) == REQUEST_SERIES:
+                faults["request_series_cap"] += 1
+                continue
+            owners.add(owner)
+        collected.append(row)
+    return collected
 
 
 def cuda_rows(path, clock, hosts, pid, filtered):
@@ -495,12 +538,11 @@ def cuda_rows(path, clock, hosts, pid, filtered):
         if not start or end < start:
             filtered[f"{kind}.invalid_time"] += 1
             continue
-        if end < clock.cupti[0] or start > clock.end_cupti:
+        if end < clock.mono[0] or start > clock.end:
             filtered[f"{kind}.outside_interval"] += 1
             continue
-        lo, hi = max(start, clock.cupti[0]), min(end, clock.end_cupti)
-        mono, end_mono = clock.monotonic(lo), clock.monotonic(hi)
-        clipped = lo != start or hi != end
+        mono, end_mono = max(start, clock.mono[0]), min(end, clock.end)
+        clipped = mono != start or end_mono != end
         i = bisect_right(phase_stamps, mono) - 1
         # Graph node IDs are uint64. Keep their full precision in browser-based tools.
         if "graph_node_id" in row:
@@ -515,10 +557,10 @@ def cuda_rows(path, clock, hosts, pid, filtered):
         # Even if its clipped projection fits one window, ownership is unavailable.
         if not clipped:
             overlaps = [window for window in bindings.get(tuple(row.get(key) for key in keys), ())
-                        if window["start_mono_ns"] < end_mono and mono < window["end_mono_ns"]]
+                        if window["start_mono_ns"] < end and start < window["end_mono_ns"]]
             if len(overlaps) == 1:
                 window = overlaps[0]
-                if window["start_mono_ns"] <= mono and end_mono <= window["end_mono_ns"]:
+                if window["start_mono_ns"] <= start and end <= window["end_mono_ns"]:
                     row.update({key: window[key] for key in (*IDENTITY, "request_ids") if key in window})
         yield row | {"start_mono_ns": mono, "end_mono_ns": end_mono,
                      "utc_ns": clock.wall(mono), "clipped_to_capture": clipped,
@@ -529,13 +571,19 @@ GPU_FIELDS = ("gpu_pct", "memory_activity_pct", "memory_used_bytes", "memory_tot
               "temp_c", "sm_mhz", "mem_mhz", "clock_event_bits", "pcie_tx_kib_s", "pcie_rx_kib_s")
 GPU_ERRORS = {"util": ("gpu_pct", "memory_activity_pct"), "memory": ("memory_used_bytes", "memory_total_bytes"),
               "power": ("power_mw",), "temperature": ("temp_c",)}
+OBSERVER_FIELDS = {"native", "frontend", "native-identity", "cpu_cgroup", "memory_cgroup", "gpus",
+                   "host_numa_allocations", "native_resident_numa_bytes", "live-owners",
+                   "phase-event", "observer", "observer-start", "observer-stop", "observer-limit",
+                   "frontend-identity", "nvml"}
+NUMA_NODES = tuple(str(node) for node in range(8))
 
 
 def error_text(value):
     return value[:256] if isinstance(value, str) else str(value) if uint(value) else "unavailable"
 
 
-def resources(path, native, devices):
+def resources(path, native, devices, faults):
+    labels = {uuid: f"gpu{i}" for i, uuid in enumerate(devices)}
     for row in host_rows(path):
         stamp = row["monotonic_ns"]
         if row.get("native_pid") not in (None, native["pid"]):
@@ -563,38 +611,77 @@ def resources(path, native, devices):
                     value = int(value)
                 add(f"cgroup.{key}", value, errors.get(section))
         for node, value in row.get("native_resident_numa_bytes", {}).items():
-            if opaque(node):
+            if node in NUMA_NODES:
                 add(f"numa.{node}.bytes", value, errors.get("native_resident_numa_bytes"))
+            else:
+                faults["unknown_numa_node"] += 1
         cards = {}
         for card in row.get("gpus", []):
             uuid = opaque(card.get("uuid"))
-            if not uuid or uuid in cards:
-                raise ValueError("invalid or repeated telemetry GPU UUID")
+            if uuid not in labels:
+                faults["unknown_gpu_uuid"] += 1
+                continue
+            if uuid in cards:
+                faults["repeated_gpu_uuid"] += 1
+                continue
             cards[uuid] = card
-        for uuid in dict.fromkeys([*devices, *cards]):
-            label = f"gpu{devices.index(uuid)}" if uuid in devices else uuid
+        for uuid, label in labels.items():
             card = cards.get(uuid, {})
-            failures = {field: value for key, value in card.get("unavailable", {}).items()
-                        for field in GPU_ERRORS.get(key, (key,)) if opaque(field)}
+            failures = {}
+            for key, value in card.get("unavailable", {}).items():
+                fields = GPU_ERRORS.get(key, (key,))
+                for field in fields:
+                    if field in GPU_FIELDS:
+                        failures[field] = value
+                    else:
+                        faults["unknown_resource_metric"] += 1
+            periods = card.get("resolution_ns", {})
+            unknown = sum(key not in GPU_FIELDS for key in periods) + sum(
+                key not in (*GPU_FIELDS, "uuid", "unavailable", "resolution_ns") for key in card)
+            if unknown:
+                faults["unknown_resource_metric"] += unknown
             for key in GPU_FIELDS:
-                add(f"{label}.{key}", card.get(key), failures.get(key) or errors.get("gpus"),
-                    card.get("resolution_ns", {}).get(key))
-            unavailable.update({f"{label}.{key}": error_text(value) for key, value in failures.items()
-                                if key not in GPU_FIELDS})
-        errors = {f"observer.{key}": error_text(value) for key, value in errors.items() if opaque(key)}
+                add(f"{label}.{key}", card.get(key), failures.get(key) or errors.get("gpus"), periods.get(key))
+        for key, value in errors.items():
+            if key in OBSERVER_FIELDS:
+                unavailable[f"observer.{key}"] = error_text(value)
+            else:
+                faults["unknown_observer_metric"] += 1
         yield point("resource sample", stamp, kind="resource", phase=opaque(row.get("phase")),
-                    utc_ns=observed_utc(row.get("utc")), metrics=metrics, unavailable=unavailable | errors,
+                    utc_ns=observed_utc(row.get("utc")), metrics=metrics, unavailable=unavailable,
                     resolution_ns=resolution)
 
 
-def observer_errors(path, native):
+def observer_errors(path, native, faults):
     for row in host_rows(path):
         if row.get("native_pid") not in (None, native["pid"]):
             raise ValueError("observer error belongs to a different native process")
-        key = opaque(row.get("where")) or "unknown"
+        key = opaque(row.get("where"))
+        if key not in OBSERVER_FIELDS:
+            faults["unknown_observer_metric"] += 1
+            key = "unknown"
         yield point("observer error", row["monotonic_ns"], kind="resource",
                     utc_ns=observed_utc(row.get("utc")), metrics={}, resolution_ns={},
                     unavailable={f"observer.{key}": error_text(row.get("error"))})
+
+
+def collect_resources(samples, errors, faults):
+    collected = []
+    series = set()
+    points = 0
+    for rows, limit in ((samples, RESOURCE_SAMPLES), (errors, OBSERVER_ERRORS)):
+        for index, row in enumerate(rows):
+            if index == limit:
+                faults["resource_row_cap"] += 1
+                break
+            names = row["metrics"].keys() | row["unavailable"].keys()
+            points += len(names)
+            if points > RESOURCE_POINTS or len(series | names) > RESOURCE_SERIES:
+                faults["resource_expansion_cap"] += 1
+                return collected
+            series.update(names)
+            collected.append(row)
+    return collected
 
 
 CSV_FIELDS = ("kind", "name", "run", "arm", "native_pid", "start_mono_ns", "end_mono_ns", "utc_ns",
@@ -604,28 +691,53 @@ CSV_FIELDS = ("kind", "name", "run", "arm", "native_pid", "start_mono_ns", "end_
               "original_start_cupti_ns", "original_end_cupti_ns", "clipped_to_capture", "capture_health")
 
 
+class ExportLimit(Exception):
+    pass
+
+
+class BoundedOutput:
+    def __init__(self, file, export):
+        self.file, self.export = file, export
+
+    def write(self, text):
+        size = len(text.encode("utf-8"))
+        if self.export.limit_enabled and self.export.byte_count + size > EXPORT_BYTES:
+            raise ExportLimit
+        self.export.byte_count += size
+        return self.file.write(text)
+
+
 class Export:
     def __init__(self, files, out, origin, context):
-        self.jsonl = files.enter_context((out / "timeline.jsonl").open("x"))
-        self.csv = csv.DictWriter(files.enter_context((out / "timeline.csv").open("x", newline="")),
-                                  fieldnames=CSV_FIELDS, extrasaction="ignore")
+        self.byte_count = 0
+        self.limit_enabled = True
+
+        def stream(name):
+            return BoundedOutput(files.enter_context((out / name).open("x", newline="", encoding="utf-8")), self)
+
+        self.jsonl = stream("timeline.jsonl")
+        self.csv = csv.DictWriter(stream("timeline.csv"), fieldnames=CSV_FIELDS, extrasaction="ignore")
         self.csv.writeheader()
-        self.resource_csv = csv.writer(files.enter_context((out / "resources.csv").open("x", newline="")))
+        self.resource_csv = csv.writer(stream("resources.csv"))
         self.resource_csv.writerow(("run", "arm", "native_pid", "monotonic_ns", "metric", "value", "unavailable", "resolution_ns"))
-        self.trace = files.enter_context((out / "perfetto.json").open("x"))
+        self.trace = stream("perfetto.json")
         self.trace.write('{"displayTimeUnit":"ms","traceEvents":[\n')
         self.origin, self.context = origin, context
         self.tracks = {}
+        self.track_overflow = 0
         self.first = True
 
     def event(self, value):
-        if not self.first:
-            self.trace.write(",\n")
+        self.trace.write(("" if self.first else ",\n") + json.dumps(value, separators=(",", ":"), allow_nan=False))
         self.first = False
-        self.trace.write(json.dumps(value, separators=(",", ":"), allow_nan=False))
 
     def track(self, label):
         if label not in self.tracks:
+            if len(self.tracks) >= PERFETTO_TRACKS - 1 and label != "Other tracks":
+                self.track_overflow += 1
+                label = "Other tracks"
+                if label in self.tracks:
+                    return self.tracks[label]
             track = len(self.tracks) + 1
             self.tracks[label] = track
             self.event({"ph": "M", "name": "thread_name", "pid": 1, "tid": track, "args": {"name": label}})
@@ -792,55 +904,63 @@ def waterfall(path, records, health):
 
 def pressure(path, samples, health):
     # Points show actual observations and leave a visible gap for missing samples.
-    names = sorted({name for row in samples for name in row["metrics"] | row["unavailable"]})
-    body = []
+    series = defaultdict(list)
+    for row in samples:
+        for key, value in row["metrics"].items():
+            series[key].append((row["start_mono_ns"], value, None))
+        for key, reason in row["unavailable"].items():
+            series[key].append((row["start_mono_ns"], None, reason))
     start = min((row["start_mono_ns"] for row in samples), default=0)
     span = max((row["start_mono_ns"] for row in samples), default=0) - start or 1
-    for i, name in enumerate(names):
-        y = 77 + 29 * i
-        values = [row["metrics"].get(name) for row in samples]
-        observed = [v for v in values if v is not None]
-        scale = max(max(observed, default=0), 1)
-        body.append(f'<text x="20" y="{y + 12}" font-size="11">{escape(name)}</text>\n')
-        label = f"max {max(observed):.4g}" if observed else "unavailable"
-        body.append(f'<text x="350" y="{y + 12}" font-size="11">{label}</text>\n')
-        for row, value in zip(samples, values):
-            x = 450 + 670 * (row["start_mono_ns"] - start) / span
-            if value is None:
-                if reason := row["unavailable"].get(name):
-                    body.append(f'<circle cx="{x:.1f}" cy="{y + 20}" r="1.7" fill="#f5ba67">'
-                                f'<title>{escape(reason)}</title></circle>\n')
-                continue
-            at = y + 18 - 18 * value / scale
-            body.append(f'<circle cx="{x:.1f}" cy="{at:.1f}" r="1.7" fill="#54c7d4">'
-                        f'<title>{value:.6g}</title></circle>\n')
+
+    def elements():
+        for i, (name, points) in enumerate(sorted(series.items())):
+            y = 77 + 29 * i
+            peak = max((value for _, value, _ in points if value is not None), default=None)
+            scale = max(peak if peak is not None else 1, 1)
+            label = f"max {peak:.4g}" if peak is not None else "unavailable"
+            yield f'<text x="20" y="{y + 12}" font-size="11">{escape(name)}</text>\n'
+            yield f'<text x="350" y="{y + 12}" font-size="11">{label}</text>\n'
+            for stamp, value, reason in points:
+                x = 450 + 670 * (stamp - start) / span
+                if value is None:
+                    yield (f'<circle cx="{x:.1f}" cy="{y + 20}" r="1.7" fill="#f5ba67">'
+                           f'<title>{escape(reason)}</title></circle>\n')
+                else:
+                    at = y + 18 - 18 * value / scale
+                    yield (f'<circle cx="{x:.1f}" cy="{at:.1f}" r="1.7" fill="#54c7d4">'
+                           f'<title>{value:.6g}</title></circle>\n')
+
     note = f"{len(samples)} observer samples over {span / 1e9:.3f} s. Gold marks unavailable samples. Rows use independent scales."
-    if not names:
+    if not series:
         note = "Resource samples are unavailable."
-    svg(path, "Resource pressure", note, 1150, 85 + 29 * len(names), body, health=health)
+    svg(path, "Resource pressure", note, 1150, 85 + 29 * len(series), elements(), health=health)
 
 
 def counter_chart(path, records, health):
     rows = [row for row in records if row["kind"] == "counter" or "accepted" in row]
     values = Counter(row["accepted_length"] for row in rows if "accepted_length" in row)
     body = []
-    for i, (key, count) in enumerate(sorted(values.items())):
+    bins = sorted(values.items())[:128]
+    for i, (key, count) in enumerate(bins):
         y = 75 + 24 * i
         body.append(f'<text x="20" y="{y + 13}" font-size="12">Accepted length {key}</text>'
                     f'<rect x="255" y="{y}" width="{700 * count / max(values.values()):.1f}" height="16" '
                     f'fill="#54c7d4"/><text x="980" y="{y + 13}" font-size="12">{count}</text>\n')
-    metrics = [(row, key, row[key]) for row in rows for key in COUNTERS
-               if key in row and key != "accepted_length"]
+    metrics = list(islice(((row, key, row[key]) for row in rows for key in COUNTERS
+                           if key in row and key != "accepted_length"), 151))
     for i, (row, key, value) in enumerate(metrics[:150]):
         label = row.get("request_id") or row.get("window_id") or row["name"]
-        y = 93 + 24 * len(values) + 19 * i
+        y = 93 + 24 * len(bins) + 19 * i
         body.append(f'<text x="20" y="{y}" font-size="12">{escape(str(label))} · {escape(key)} '
                     f'· {value:.6g}</text>\n')
     note = "Accepted-length distribution from explicit pass counters." if values else (
         "Per-pass accepted lengths unavailable. Available native counters are listed below.")
+    if len(values) > len(bins):
+        note += " First 128 bins shown. See the CSV for all values."
     if len(metrics) > 150:
         note += " First 150 values shown. See the CSV for all values."
-    svg(path, "Admission and speculation", note, 1150, 106 + 24 * len(values) + 19 * min(150, len(metrics)), body, health=health)
+    svg(path, "Admission and speculation", note, 1150, 106 + 24 * len(bins) + 19 * min(150, len(metrics)), body, health=health)
 
 
 def report(args):
@@ -857,8 +977,11 @@ def report(args):
                "launch_receipt_sha256": receipt_sha}
     identity = file_identity(args.capture)
     header, clock, health = scan_capture(args.capture, pid, start_ticks, args.source)
-    hosts = host_data(args, native, context)
-    samples = sorted([*resources(paths[3], native, args.device_uuid), *observer_errors(paths[4], native)],
+    faults = health["input_faults"]
+    hosts = sorted(collect_host(host_data(args, native, context), faults),
+                   key=lambda row: row["start_mono_ns"])
+    samples = sorted(collect_resources(resources(paths[3], native, args.device_uuid, faults),
+                                       observer_errors(paths[4], native, faults), faults),
                      key=lambda row: row["start_mono_ns"])
     args.out.mkdir()
     observed_times = [row["start_mono_ns"] for row in (*hosts, *samples)]
@@ -869,31 +992,45 @@ def report(args):
     swimlane = Swimlane(clock.mono[0], clock.end, devices) if clock else None
     with ExitStack() as files:
         output = Export(files, args.out, origin, context)
-        for row in hosts + samples:
-            if swimlane:
-                swimlane.add(row)
-            utc = row.get("utc_ns")
-            if utc is None and clock:
-                utc = clock.wall(row["start_mono_ns"])
-            output.add(row | {"utc_ns": utc})
-        if clock:
-            for row in cuda_rows(args.capture, clock, hosts, pid, filtered):
-                kind = row["kind"]
-                counts[kind] += 1
-                duration = row["end_mono_ns"] - row["start_mono_ns"]
-                durations[kind] += duration
-                if row["clipped_to_capture"]:
-                    clipped[kind] += 1
-                elif kind in API or duration > 0:
-                    covered[kind] += 1
-                    if kind == "kernel":
-                        kernel_devices.add(row["device"])
-                if kind in GPU:
-                    activity_devices.add(row["device"])
-                    graph = "graph_observed" if row.get("graph_node_id") or row.get("graph_id") else "graph_unavailable"
-                    gpu_graph[f"gpu{row['device']}.{kind}.{graph}"] += 1
-                swimlane.add(row)
-                output.add(row)
+        try:
+            for row in (*hosts, *samples):
+                if swimlane:
+                    swimlane.add(row)
+                utc = row.get("utc_ns")
+                if utc is None and clock:
+                    utc = clock.wall(row["start_mono_ns"])
+                output.add(row | {"utc_ns": utc})
+            if clock:
+                for index, row in enumerate(cuda_rows(args.capture, clock, hosts, pid, filtered)):
+                    if index == CUDA_ROWS:
+                        faults["cuda_row_cap"] += 1
+                        break
+                    kind = row["kind"]
+                    if kind in GPU and row["device"] >= devices:
+                        faults["unexpected_activity_device"] += 1
+                        if len(activity_devices) < MAX_GPU_DEVICES:
+                            activity_devices.add(row["device"])
+                        continue
+                    output.add(row)
+                    counts[kind] += 1
+                    duration = row["end_mono_ns"] - row["start_mono_ns"]
+                    durations[kind] += duration
+                    if row["clipped_to_capture"]:
+                        clipped[kind] += 1
+                    elif kind in API or duration > 0:
+                        covered[kind] += 1
+                        if kind == "kernel":
+                            kernel_devices.add(row["device"])
+                    if kind in GPU:
+                        graph = "graph_observed" if row.get("graph_node_id") or row.get("graph_id") else "graph_unavailable"
+                        gpu_graph[f"gpu{row['device']}.{kind}.{graph}"] += 1
+                    swimlane.add(row)
+        except ExportLimit:
+            faults["export_byte_cap"] += 1
+        if output.track_overflow:
+            faults["perfetto_track_cap"] += output.track_overflow
+        # Leave room for one bounded health record and structurally complete outputs.
+        output.limit_enabled = False
         missing = sorted((API | set(args.expect_activity)) - set(covered))
         if not covered["memcpy"] and not covered["peer_copy"]:
             missing.append("memcpy_or_peer_copy")
@@ -941,7 +1078,7 @@ def main():
                      help="repeat in sealed logical CUDA order")
     cli.add_argument("--expect-activity", action="append", default=[], choices=sorted(GPU | API))
     args = cli.parse_args()
-    if (not all([args.run, args.arm, args.source, *args.device_uuid]) or not 1 <= len(args.device_uuid) <= 64 or
+    if (not all([args.run, args.arm, args.source, *args.device_uuid]) or not 1 <= len(args.device_uuid) <= MAX_GPU_DEVICES or
             len(set(args.device_uuid)) != len(args.device_uuid)):
         cli.error("expected opaque run/arm/source IDs and at least one unique expected CUDA UUID")
     try:

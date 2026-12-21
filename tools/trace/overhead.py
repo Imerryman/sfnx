@@ -54,11 +54,11 @@ def compare(off, on, health):
         if (arm.get("native_drain_complete") is not True or type(arm.get("native_drained_ns")) is not int or
                 arm["native_drained_ns"] < max(lane["ended_ns"] for lane in lanes)):
             raise ValueError("missing completed native drain after the measured client window")
-    anchors = health["clock_anchors"]
     interval = health.get("captured_interval_mono_ns")
-    captured = bool(health["complete"] and interval and len(anchors) >= 2 and
-                    min(lane["started_ns"] for lane in b) >= max(anchors[0]["mono_after_ns"], interval[0]) and
-                    on["native_drained_ns"] <= min(anchors[-1]["mono_before_ns"], interval[1]))
+    ack_time = health.get("start_ack", {}).get("published_mono_ns")
+    captured = bool(health["complete"] and interval and type(ack_time) is int and
+                    min(lane["started_ns"] for lane in b) >= max(ack_time, interval[0]) and
+                    on["native_drained_ns"] <= interval[1])
     lanes = []
     for index, (x, y) in enumerate(zip(a, b)):
         if not digest(x.get("output_sha256")) or any(x.get(key) != y.get(key) for key in LANE_MATCH):

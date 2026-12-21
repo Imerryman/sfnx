@@ -6,6 +6,7 @@
 #include <fstream>
 #include <iterator>
 #include <string>
+#include <string_view>
 #include <sys/syscall.h>
 
 static CUpti_BuffersCallbackRequestFunc request;
@@ -16,16 +17,44 @@ static unsigned returned;
 static const char* scenario;
 static std::atomic<bool> stall_write{false}, writer_in_write{false}, release_flush{false}, callbacks_done{false};
 static std::atomic<unsigned> enabled_count{0};
+static std::atomic<bool> close_entered{false}, release_close{false};
 
-static bool is(const char* name) { return std::strcmp(scenario, name) == 0; }
+static bool is(const char* name) { return scenario && std::strcmp(scenario, name) == 0; }
 
 // Stall an actual recorder output write, while allowing the separate control receipt.
 extern "C" ssize_t write(int fd, const void* data, size_t size) {
-    if (stall_write.load() && capture && fd == capture->fd) {
-        writer_in_write = true;
-        while (stall_write.load()) std::this_thread::sleep_for(1ms);
+    if (capture && fd == capture->fd && !capture->writer_done_ns) {
+        std::string_view line(static_cast<const char*>(data), size);
+        if ((is("slow_writer_ack") && line.find("\"point\":\"start\"") != line.npos) ||
+            (is("late_ack_write") && line.find("\"kind\":\"start_ack\"") != line.npos))
+            std::this_thread::sleep_for(140ms);
+        if (stall_write.load()) {
+            writer_in_write = true;
+            while (stall_write.load()) std::this_thread::sleep_for(1ms);
+        }
     }
     return syscall(SYS_write, fd, data, size);
+}
+
+extern "C" ssize_t read(int fd, void* data, size_t size) {
+    ssize_t n = syscall(SYS_read, fd, data, size);
+    if (n > 0 && is("late_stop") && std::string_view(static_cast<const char*>(data), n).find(
+            "SFNX-CUDA-TRACE/2 stop ") == 0) std::this_thread::sleep_for(140ms);
+    return n;
+}
+
+extern "C" int close(int fd) {
+    if (capture && fd == capture->fd && capture->end_reason &&
+        (is("slow_close") || is("close_timeout") || is("close_error")) && !close_entered.exchange(true)) {
+        if (!is("close_error")) {
+            while (!release_close) std::this_thread::sleep_for(1ms);
+        } else {
+            assert(syscall(SYS_close, fd) == 0);
+            errno = EIO;
+            return -1;
+        }
+    }
+    return syscall(SYS_close, fd);
 }
 
 CUptiResult CUPTIAPI cuptiGetVersion(uint32_t* version) {
@@ -68,6 +97,7 @@ CUptiResult CUPTIAPI cuptiActivityEnable(CUpti_ActivityKind) {
 CUptiResult CUPTIAPI cuptiActivityDisable(CUpti_ActivityKind) { return CUPTI_SUCCESS; }
 
 CUptiResult CUPTIAPI cuptiGetTimestamp(uint64_t* stamp) {
+    if (is("slow_anchor")) std::this_thread::sleep_for(20ms);
     *stamp = timestamp();
     return CUPTI_SUCCESS;
 }
@@ -78,7 +108,7 @@ CUptiResult CUPTIAPI cuptiGetCallbackName(CUpti_CallbackDomain, CUpti_CallbackId
 
 CUptiResult CUPTIAPI cuptiActivityGetNumDroppedRecords(CUcontext context, uint32_t stream, size_t* dropped) {
     assert(!context && !stream && callbacks_done);
-    *dropped = 4;
+    *dropped = is("cap") || is("backpressure") || is("writer_stall") ? 4 : 0;
     return CUPTI_SUCCESS;
 }
 
@@ -151,7 +181,7 @@ int main(int argc, char** argv) {
     scenario = argv[2];
     const std::string dir = argv[1], pid = std::to_string(getpid());
     const std::string output = dir + "/cuda." + pid + ".jsonl";
-    const std::string partial = dir + "/partial." + pid + ".json";
+    const std::string terminal = dir + "/terminal." + pid + ".json";
     uint64_t ticks = process_start_ticks();
     const std::string prefix = "SFNX-CUDA-TRACE/2 ";
     const std::string identity = " " + pid + " " + std::to_string(ticks) + "\n";
@@ -192,15 +222,51 @@ int main(int argc, char** argv) {
     }
     marker(dir, "start", prefix + "start" + identity);
     if (is("bad_stop")) {
-        wait_for(output, "\"point\":\"start\"");
+        wait_for(output, "\"kind\":\"start_ack\"");
         marker(dir, "stop", prefix + "stop " + pid + " " + std::to_string(ticks + 1) + "\n");
         wait_for(output, "INVALID_MARKER");
     } else if (is("valid_stop")) {
-        wait_for(output, "\"point\":\"start\"");
+        wait_for(output, "\"kind\":\"start_ack\"");
         marker(dir, "stop", prefix + "stop" + identity);
         wait_for(output, "\"reason\":\"STOP\"");
+    } else if (is("late_stop")) {
+        wait_for(output, "\"kind\":\"start_ack\"");
+        marker(dir, "stop", prefix + "stop" + identity);
+        wait_for(terminal, "\"reason\":\"DURATION\"");
+    } else if (is("slow_anchor") || is("slow_writer_ack") || is("late_ack_write")) {
+        if (is("late_ack_write")) {
+            auto data = wait_for(output, "\"kind\":\"start_ack\"");
+            auto ack = data.find("\"kind\":\"start_ack\"");
+            std::string field = "\"deadline_mono_ns\":";
+            uint64_t deadline = std::stoull(data.substr(data.find(field, ack) + field.size()));
+            // The mock parent performs the prescribed deadline check before dispatch.
+            bool would_dispatch = nanos(CLOCK_MONOTONIC) < deadline;
+            assert(!would_dispatch);
+        }
+        wait_for(terminal, "\"reason\":\"CAPTURE_TIMEOUT\"");
+        assert(!capture->start_ack_ns);
+        if (!is("late_ack_write"))
+            assert(slurp(output).find("\"kind\":\"start_ack\"") == std::string::npos);
+    } else if (is("slow_close") || is("close_timeout") || is("close_error")) {
+        auto data = wait_for(output, "\"kind\":\"footer\"");
+        assert(data.find("\"reason\":\"DURATION\"") != std::string::npos);
+        if (is("slow_close")) {
+            assert(access(terminal.c_str(), F_OK) != 0);
+            assert(!capture->writer_done_ns);
+            release_close = true;
+            wait_for(terminal, "\"status\":\"FINALIZED\"");
+        } else {
+            auto receipt = wait_for(terminal, is("close_error") ? "IO_ERROR" : "WRITER_TIMEOUT");
+            assert(receipt.find("\"status\":\"PARTIAL\"") != std::string::npos);
+            release_close = true;
+            if (is("close_timeout")) {
+                for (int i = 0; i < 50 && !capture->writer_done_ns; ++i) std::this_thread::sleep_for(1ms);
+                assert(capture->writer_done_ns);
+                assert(slurp(terminal) == receipt);
+            }
+        }
     } else if (is("flush_stall")) {
-        wait_for(partial, "FLUSH_TIMEOUT");
+        wait_for(terminal, "FLUSH_TIMEOUT");
         assert(!capture->flush_done_ns && !callbacks_done);
         wait_for(output, "FLUSH_TIMEOUT");
         release_flush = true;
@@ -208,7 +274,7 @@ int main(int argc, char** argv) {
         auto limit = Clock::now() + 100ms;
         while (!callbacks_done && Clock::now() < limit) std::this_thread::sleep_for(1ms);
         if (is("writer_stall")) {
-            wait_for(partial, "WRITER_TIMEOUT");
+            wait_for(terminal, "WRITER_TIMEOUT");
         } else {
             // Capture duration was 80 ms. Allow the flush worker to start on a busy CI VM.
             for (int i = 0; !callbacks_done && i < 50; ++i) std::this_thread::sleep_for(1ms);

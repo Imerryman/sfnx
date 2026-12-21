@@ -14,6 +14,7 @@
 
 #include <dirent.h>
 #include <fcntl.h>
+#include <sys/random.h>
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
@@ -79,12 +80,16 @@ struct Recorder {
     // Single producer (arm, then collect) and single consumer (writer).
     char notes[note_limit][640]{};
     std::atomic<unsigned> published{0};
+    uint64_t note_deadlines[note_limit]{};
+    std::atomic<uint64_t> start_ack_ns{0};
     std::atomic<const char*> end_reason{nullptr};
     std::atomic<uint64_t> writer_done_ns{0}, flush_done_ns{0};
     std::atomic<uint64_t> dropped{0}, drop_errors{0}, flush_errors{0}, disable_errors{0};
     int dir = -1, fd = -1, pid = 0, duration_ms = 0;
     uint64_t start_ticks = 0;
-    char filename[64], partial[64];
+    char filename[64], terminal[64], trace_id[33];
+    const char* footer_reason = nullptr;
+    bool writer_clean = false;
     Clock::time_point arm_deadline;
     // Writer-owned after it starts.
     size_t bytes = 0, records = 0;
@@ -119,6 +124,33 @@ void note(const char* fmt, ...) {
     else c.published.store(i + 1, std::memory_order_release);
 }
 
+bool write_line(const char* line, size_t length, bool activity, uint64_t deadline = 0) {
+    auto& c = *capture;
+    if (c.fd < 0 || c.io_failed) return false;
+    if (activity && (c.capped || c.bytes + length > file_limit - footer_reserve)) {
+        c.capped = true;
+        ++c.discarded;
+        return false;
+    }
+    if (c.bytes + length > file_limit) {
+        c.io_failed = true;
+        return false;
+    }
+    for (size_t offset = 0; offset < length;) {
+        if (!offset && deadline && nanos(CLOCK_MONOTONIC) >= deadline) return false;
+        ssize_t n = write(c.fd, line + offset, length - offset);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) {
+            c.io_failed = true;
+            return false;
+        }
+        offset += n;
+        c.bytes += n;
+    }
+    if (activity) ++c.records;
+    return true;
+}
+
 __attribute__((format(printf, 2, 3)))
 void emit(bool activity, const char* fmt, ...) {
     auto& c = *capture;
@@ -132,26 +164,7 @@ void emit(bool activity, const char* fmt, ...) {
         c.io_failed = true;
         return;
     }
-    if (activity && (c.capped || c.bytes + length > file_limit - footer_reserve)) {
-        c.capped = true;
-        ++c.discarded;
-        return;
-    }
-    if (c.bytes + length > file_limit) {
-        c.io_failed = true;
-        return;
-    }
-    for (int offset = 0; offset < length;) {
-        ssize_t n = write(c.fd, line + offset, length - offset);
-        if (n < 0 && errno == EINTR) continue;
-        if (n <= 0) {
-            c.io_failed = true;
-            return;
-        }
-        offset += n;
-        c.bytes += n;
-    }
-    if (activity) ++c.records;
+    write_line(line, static_cast<size_t>(length), activity);
 }
 
 void CUPTIAPI request_buffer(uint8_t** buffer, size_t* size, size_t* max_records) {
@@ -360,21 +373,52 @@ bool clock_anchor(const char* point) {
     return best != UINT64_MAX && !c.io_failed;
 }
 
+// Keep the start clock observation distinct from authorization to dispatch. The
+// writer checks the deadline again when its output actually reaches this note.
+void write_start_ack(uint64_t deadline) {
+    auto& c = *capture;
+    uint64_t now = nanos(CLOCK_MONOTONIC);
+    if (!now || now >= deadline || c.end_reason.load(std::memory_order_acquire)) return;
+    char line[160];
+    int length = std::snprintf(line, sizeof line,
+                               "{\"kind\":\"start_ack\",\"published_mono_ns\":%llu,\"deadline_mono_ns\":%llu}\n",
+                               (unsigned long long)now, (unsigned long long)deadline);
+    if (length > 0 && size_t(length) < sizeof line && write_line(line, size_t(length), false, deadline) &&
+        nanos(CLOCK_MONOTONIC) < deadline) c.start_ack_ns = now;
+}
+
+bool queue_start_ack(uint64_t deadline) {
+    auto& c = *capture;
+    unsigned i = c.published.load(std::memory_order_relaxed);
+    if (i == note_limit) return false;
+    if (nanos(CLOCK_MONOTONIC) >= deadline) return false;
+    c.note_deadlines[i] = deadline;
+    c.published.store(i + 1, std::memory_order_release);
+    return true;
+}
+
 void writer_footer(const char* reason) {
     auto& c = *capture;
+    bool normally_stopped = !std::strcmp(reason, "STOP") || !std::strcmp(reason, "DURATION");
+    c.footer_reason = c.capped && normally_stopped ? "BYTE_LIMIT" : reason;
+    unsigned outstanding = __builtin_popcount(c.used.load());
     emit(false, "{\"kind\":\"footer\",\"reason\":\"%s\",\"activity_records\":%zu,"
                 "\"cupti_dropped\":%llu,\"buffer_exhaustion\":%llu,\"queue_dropped_buffers\":%llu,"
                 "\"queue_dropped_bytes\":%llu,\"discarded\":%llu,\"incomplete\":%llu,"
                 "\"unknown_kinds\":%llu,\"read_errors\":%llu,\"drop_query_errors\":%llu,"
                 "\"flush_errors\":%llu,\"disable_errors\":%llu,\"outstanding_buffers\":%u,\"capped\":%s}\n",
-         c.capped && (!std::strcmp(reason, "STOP") || !std::strcmp(reason, "DURATION")) ? "BYTE_LIMIT" : reason,
-         c.records, (unsigned long long)c.dropped.load(), (unsigned long long)c.buffer_misses.load(),
+         c.footer_reason, c.records, (unsigned long long)c.dropped.load(), (unsigned long long)c.buffer_misses.load(),
          (unsigned long long)c.queue_losses.load(), (unsigned long long)c.queue_loss_bytes.load(),
          (unsigned long long)c.discarded, (unsigned long long)c.incomplete, (unsigned long long)c.unknown,
          (unsigned long long)c.read_errors, (unsigned long long)c.drop_errors.load(),
          (unsigned long long)c.flush_errors.load(), (unsigned long long)c.disable_errors.load(),
-         unsigned(__builtin_popcount(c.used.load())), c.capped ? "true" : "false");
-    close(c.fd);
+         outstanding, c.capped ? "true" : "false");
+    c.writer_clean = normally_stopped && !c.capped && !c.dropped && !c.buffer_misses && !c.queue_losses &&
+                     !c.discarded && !c.incomplete && !c.unknown && !c.read_errors && !c.drop_errors &&
+                     !c.flush_errors && !c.disable_errors && !outstanding;
+    // Linux releases the descriptor even on close failure. A successful write
+    // of the footer alone is never evidence of successful finalization.
+    if (close(c.fd) != 0) c.io_failed = true;
     c.writer_done_ns.store(nanos(CLOCK_MONOTONIC), std::memory_order_release);
 }
 
@@ -384,7 +428,11 @@ void writer() {
     for (;;) {
         const char* stop = c.end_reason.load(std::memory_order_acquire);
         unsigned published = c.published.load(std::memory_order_acquire);
-        while (consumed < published) emit(false, "%s", c.notes[consumed++]);
+        while (consumed < published) {
+            if (c.note_deadlines[consumed]) write_start_ack(c.note_deadlines[consumed]);
+            else emit(false, "%s", c.notes[consumed]);
+            ++consumed;
+        }
         uint32_t ready = c.ready.exchange(0, std::memory_order_acquire);
         if (ready) {
             while (ready) {
@@ -401,24 +449,33 @@ void writer() {
     }
 }
 
-void report_partial(const char* reason) {
+void terminal_ack(const char* status, const char* reason, bool closed) {
     auto& c = *capture;
-    // The control thread cannot wait for the CUPTI worker or activity writer. This
-    // independent receipt is also authoritative if either later produces a footer.
-    int fd = openat(c.dir, c.partial, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
-    if (fd >= 0) {
-        char line[256];
-        int length = std::snprintf(line, sizeof line,
-                                   "{\"status\":\"PARTIAL\",\"reason\":\"%s\",\"pid\":%d,\"start_ticks\":%llu}\n",
-                                   reason, c.pid, (unsigned long long)c.start_ticks);
-        for (int offset = 0; offset < length;) {
-            ssize_t n = write(fd, line + offset, length - offset);
-            if (n < 0 && errno == EINTR) continue;
-            if (n <= 0) break;
-            offset += n;
-        }
-        close(fd);
+    // Publish a fully written, closed receipt once. On an I/O failure the
+    // outer controller sees no terminal acknowledgement and marks it partial.
+    constexpr const char* temporary = ".terminal.tmp";
+    int fd = openat(c.dir, temporary, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+    if (fd < 0) return;
+    char bytes[32] = "null";
+    if (closed) std::snprintf(bytes, sizeof bytes, "%zu", c.bytes);
+    char line[640];
+    int length = std::snprintf(line, sizeof line,
+                               "{\"schema\":3,\"status\":\"%s\",\"reason\":\"%s\",\"pid\":%d,"
+                               "\"start_ticks\":%llu,\"source\":\"%s\",\"trace_id\":\"%s\","
+                               "\"trace_file\":\"%s\",\"trace_bytes\":%s}\n",
+                               status, reason, c.pid, (unsigned long long)c.start_ticks, SFNX_TRACE_SOURCE,
+                               c.trace_id, c.filename, bytes);
+    int offset = 0;
+    while (length > 0 && size_t(length) < sizeof line && offset < length) {
+        ssize_t n = write(fd, line + offset, length - offset);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) break;
+        offset += n;
     }
+    if (close(fd) == 0 && length > 0 && offset == length &&
+        linkat(c.dir, temporary, c.dir, c.terminal, 0) != 0)
+        std::fprintf(stderr, "sfnx CUDA capture: could not publish terminal receipt for pid %d\n", c.pid);
+    unlinkat(c.dir, temporary, 0);
 }
 
 void finish(const char* reason) {
@@ -428,8 +485,9 @@ void finish(const char* reason) {
     uint64_t deadline = nanos(CLOCK_MONOTONIC) + std::chrono::duration_cast<std::chrono::nanoseconds>(writer_wait).count();
     while (!c.writer_done_ns && nanos(CLOCK_MONOTONIC) < deadline) std::this_thread::sleep_for(5ms);
     uint64_t done = c.writer_done_ns.load(std::memory_order_acquire);
-    if (!done || done > deadline) report_partial("WRITER_TIMEOUT");
-    else if (c.io_failed) report_partial("IO_ERROR");
+    if (!done || done > deadline) terminal_ack("PARTIAL", "WRITER_TIMEOUT", false);
+    else if (c.io_failed) terminal_ack("PARTIAL", "IO_ERROR", false);
+    else terminal_ack(c.writer_clean ? "FINALIZED" : "PARTIAL", c.footer_reason, true);
     close(c.dir);
 }
 
@@ -491,11 +549,14 @@ void collect() {
          (unsigned long long)first_enable, (unsigned long long)deadline);
     if (all_enabled && nanos(CLOCK_MONOTONIC) >= deadline) reason = "ENABLE_DEADLINE";
     else if (all_enabled && !clock_anchor("start")) reason = "CLOCK_ERROR";
+    else if (all_enabled && !queue_start_ack(deadline)) reason = "CAPTURE_TIMEOUT";
     else if (all_enabled) {
         uint64_t next_anchor = nanos(CLOCK_MONOTONIC) + 500000000;
         while (!c.capped && !c.io_failed && nanos(CLOCK_MONOTONIC) < deadline) {
             Marker stop = read_marker("stop");
-            if (!known_entries(true) || read_marker("start") != Marker::valid || stop == Marker::invalid) {
+            bool valid = known_entries(true) && read_marker("start") == Marker::valid && stop != Marker::invalid;
+            if (nanos(CLOCK_MONOTONIC) >= deadline) break;
+            if (!valid) {
                 reason = "INVALID_MARKER";
                 break;
             }
@@ -512,6 +573,7 @@ void collect() {
             }
             std::this_thread::sleep_for(5ms);
         }
+        if (!c.start_ack_ns && !std::strcmp(reason, "DURATION")) reason = "CAPTURE_TIMEOUT";
         if (c.capped) reason = "BYTE_LIMIT";
         if (c.io_failed) reason = "IO_ERROR";
         if (!clock_anchor("stop")) reason = "CLOCK_ERROR";
@@ -520,13 +582,11 @@ void collect() {
     try {
         std::thread(flush, enabled).detach();
     } catch (...) {
-        report_partial("FLUSH_WORKER_FAILED");
         return finish("FLUSH_WORKER_FAILED");
     }
     while (!c.flush_done_ns && nanos(CLOCK_MONOTONIC) < expires) std::this_thread::sleep_for(5ms);
     uint64_t done = c.flush_done_ns.load(std::memory_order_acquire);
     if (!done || done > expires) {
-        report_partial("FLUSH_TIMEOUT");
         return finish("FLUSH_TIMEOUT");
     }
     finish(reason);
@@ -614,7 +674,13 @@ int arm() {
     c.start_ticks = start_ticks;
     c.duration_ms = static_cast<int>(ms);
     std::snprintf(c.filename, sizeof c.filename, "cuda.%d.jsonl", c.pid);
-    std::snprintf(c.partial, sizeof c.partial, "partial.%d.json", c.pid);
+    std::snprintf(c.terminal, sizeof c.terminal, "terminal.%d.json", c.pid);
+    unsigned char random[16];
+    if (getrandom(random, sizeof random, GRND_NONBLOCK) != static_cast<ssize_t>(sizeof random)) {
+        close(dir);
+        return 0;
+    }
+    for (unsigned i = 0; i < sizeof random; ++i) std::snprintf(c.trace_id + 2 * i, 3, "%02x", unsigned(random[i]));
     c.fd = openat(dir, c.filename, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0600);
     if (c.fd < 0) {
         close(dir);
@@ -622,12 +688,12 @@ int arm() {
     }
     uint32_t version = 0;
     CUptiResult status = cuptiGetVersion(&version);
-    note("{\"kind\":\"header\",\"schema\":2,\"pid\":%d,\"start_ticks\":%llu,\"source\":\"%s\","
+    note("{\"kind\":\"header\",\"schema\":3,\"pid\":%d,\"start_ticks\":%llu,\"source\":\"%s\",\"trace_id\":\"%s\","
          "\"cupti_header_api\":%u,\"cupti_runtime_api\":%u,\"max_ms\":%d,\"file_limit_bytes\":%zu,"
          "\"client_buffer_bytes\":%zu,\"client_buffer_count\":%u,\"queue_limit\":%u,"
          "\"timestamp_clock\":\"CLOCK_MONOTONIC\",\"timestamp_unit\":\"ns\",\"tid_type\":\"linux_gettid\","
          "\"cuda_graph_mode\":\"node_activity\",\"graph_id_scope\":\"native_process\"}\n",
-         c.pid, (unsigned long long)start_ticks, SFNX_TRACE_SOURCE, CUPTI_API_VERSION, version,
+         c.pid, (unsigned long long)start_ticks, SFNX_TRACE_SOURCE, c.trace_id, CUPTI_API_VERSION, version,
          c.duration_ms, file_limit, buffer_size, buffer_count, queue_limit);
     bool clean = known_entries(false);
     auto timestamp_status = cuptiActivityRegisterTimestampCallback(trace_timestamp);
@@ -645,8 +711,8 @@ int arm() {
     try {
         std::thread(writer).detach();
     } catch (...) {
-        report_partial("SETUP_FAILED");
         close(c.fd);
+        terminal_ack("PARTIAL", "SETUP_FAILED", false);
         close(c.dir);
         return 0;
     }

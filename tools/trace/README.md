@@ -37,6 +37,29 @@ native binary, workload and CUDA ordinal-to-UUID order. Keep the toolchain
 library and capture evidence in the private handoff. The tracer checks the
 runtime CUPTI Activity API version against the header version.
 
+### Verify the sealed library in the exact runtime image
+
+After the active benchmark lease restores, use the staged payload directory
+as the working directory and the already installed runtime image. This
+CPU-only check grants no GPU device access and pulls no image.
+
+```sh
+sha256sum -c SHA256SUMS
+trace_runtime=sha256:08191631914678879d05f1951e050226d05f172ad5ef955cf669947c552414a7
+docker image inspect "$trace_runtime" --format '{{.Id}}'
+docker run --pull=never --rm --runtime=runc --network=none --cap-drop=ALL \
+  --security-opt=no-new-privileges --memory=512m --memory-swap=512m --cpus=1 \
+  --user "$(id -u):$(id -g)" -e NVIDIA_VISIBLE_DEVICES=void \
+  --mount "type=bind,src=$PWD,dst=/sealed-trace,readonly" --entrypoint /bin/sh \
+  "$trace_runtime" -ec '
+    test ! -e /dev/nvidiactl
+    linkage=$(ldd -r /sealed-trace/libcupti_capture.so 2>&1)
+    printf "%s\n" "$linkage"
+    printf "%s\n" "$linkage" | grep -F "libcupti.so.12 => /sealed-trace/libcupti.so.12"
+    if printf "%s\n" "$linkage" | grep -E "not found|undefined symbol"; then exit 1; fi
+  '
+```
+
 ## Capture interface
 
 The controller owns readiness, process identity, the benchmark and teardown.
@@ -63,21 +86,27 @@ trace-off.
 
 1. Use the pinned launch receipt with the actual native PID, start ticks
    and executable identity. Wait for native READY and the ordinary warmup.
-   Require the schema-2 header and `armed` record in `cuda.<pid>.jsonl`.
+   Require the schema-3 header and `armed` record in `cuda.<pid>.jsonl`.
    Match PID and start ticks against the receipt in the same PID namespace.
 2. Atomically publish the regular file `start` with mode `0600`, owned by
    the native UID, in the private output directory. Its exact ASCII content
    is `SFNX-CUDA-TRACE/2 start PID START_TICKS\n`. Substitute the decimal
    native PID and start ticks, including the final newline. Stage content
    outside the fresh directory on the same filesystem and rename it into
-   place. Wait for the first `clock` row whose point is `start` before
-   dispatching the profile request. Let the normal request path finish.
+   place. Wait for `kind=start_ack` in the verified trace. Match its
+   `deadline_mono_ns` to the capture budget. Immediately before sending
+   the profile request, read `CLOCK_MONOTONIC` in the native time namespace
+   and require `published_mono_ns <= now < deadline_mono_ns`. A delayed write
+   can make an acknowledgement visible after expiry. Treat that as a missed
+   capture interval and skip dispatch. Let the normal request path finish
+   if it was dispatched in time.
 3. After client DONE and the existing native drain, publish the same form
    of file at `stop`, with `stop` in the body. Keep both markers in place
-   until the capture footer is available. The recorder rejects stale,
+   until the capture terminal acknowledgement is available. A visible raw
+   footer alone does not authorize teardown. The recorder rejects stale,
    unknown, oversized, mistimed or mismatched markers, including a stop
-   before start. `ARM_TIMEOUT`, `INVALID_MARKER` and `SETUP_FAILED` are
-   distinct terminal reasons.
+   before start. `ARM_TIMEOUT`, `CAPTURE_TIMEOUT`, `INVALID_MARKER` and
+   `SETUP_FAILED` are distinct terminal reasons.
 
 Start with 6 seconds. The budget begins at the first activity enable and
 has a 15-second maximum. The analyzer clips display and coverage at that
@@ -93,13 +122,18 @@ internal memory.
 
 The raw JSONL hard cap is 128 MiB. The control path waits at most two
 seconds for CUPTI disable and forced flush, then up to two seconds for
-the writer. A stall publishes a separate `partial.<pid>.json` receipt.
-That receipt takes precedence over a footer. The recorder remains resident
-until the process exits. It does not synchronize CUDA or signal the engine.
-A stalled driver or filesystem can also prevent a receipt from reaching
-disk. The parent should record PARTIAL on missing acknowledgement or
-footer by its outer deadline and use its existing request and teardown
-path. Treat any loss, truncation or missing expected coverage as partial.
+the writer. The controller waits for the atomically published
+`terminal.<pid>.json`. Match its schema, native PID and start ticks,
+source, capture ID and trace basename to the raw header and launch
+receipt. A `FINALIZED` acknowledgement has the final trace byte count
+and follows successful trace descriptor close. A `PARTIAL`
+acknowledgement reports the bounded terminal failure. Preserve the
+terminal file alongside the raw trace at its original basename.
+The recorder remains resident until the process exits and leaves CUDA
+synchronization and engine lifecycle to the caller. A stalled driver
+or filesystem can prevent terminal evidence from reaching disk.
+The outer deadline then governs the parent’s PARTIAL receipt and existing
+teardown path. Any loss, truncation or missing expected coverage is partial.
 
 The graph view comes from graph and node IDs on kernel, regular copy,
 peer-copy and memset activities, plus runtime/driver calls such as
@@ -139,7 +173,14 @@ driver API activity. Additional classes can be required with
 Whole activities inside the verified interval qualify for coverage.
 Clipped events can still appear in the timeline. The summary reports
 filtered and clipped counts and missing classes and device ordinals.
-Input line lengths, launch receipts and aggregate host inputs are bounded.
+Input line lengths, launch receipts, per-case input and aggregate host
+inputs are bounded. Host expansion stops at 16,384 records or 256 request
+series. Resource exports are limited to the expected GPU list of up to
+eight cards, 2,400 observer samples, 256 observer errors, 128 series and
+260,000 points. Unexpected GPU UUIDs and novel resource labels are counted
+without creating tracks. Perfetto has up to 512 tracks and the streamed
+CSV, JSONL and Perfetto bodies share a 512 MiB output cap. Expansion limits
+report partial evidence with explicit loss metadata.
 
 The new output directory contains `timeline.jsonl`, `timeline.csv`,
 `resources.csv`, `perfetto.json`, a summary and standalone waterfall,
@@ -152,8 +193,9 @@ Per-expert job timings and precise mailbox spans are unavailable.
 
 The recorder configures CUPTI to use nanoseconds from `CLOCK_MONOTONIC`
 and verifies system thread IDs. Linux IDs are in the native PID namespace.
-The analyzer checks strictly increasing CUPTI/host anchors, bracket
-width and offset. Wall clock anchors use `CLOCK_REALTIME` independently.
+The analyzer validates CUPTI against the host clock brackets and uses the
+raw monotonic timestamps for clipping and ownership. Wall clock anchors
+use `CLOCK_REALTIME` independently.
 Segments with detected UTC steps are left unmapped. GPU buffer delivery
 order can differ from activity timestamps.
 

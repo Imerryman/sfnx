@@ -8,7 +8,8 @@ if [[ -n ${TRACE_CUDA_INCLUDE:-} ]]; then
     "${CXX:-g++}" -std=c++17 -O2 -Wall -Wextra -Werror -pthread \
         -I"$TRACE_CUDA_INCLUDE" "$trace_dir/fixtures/mock_capture.cpp" -o "$stage/mock-capture"
     for case in cap backpressure writer_stall flush_stall enable_deadline late valid_stop bad_stop \
-        wrong_pid wrong_ticks oversized unknown premature_stop stale setup_failed bad_mode symlink wrong_exe; do
+        wrong_pid wrong_ticks oversized unknown premature_stop stale setup_failed bad_mode symlink wrong_exe \
+        slow_anchor slow_writer_ack late_ack_write late_stop slow_close close_error close_timeout; do
         mkdir -m 700 "$stage/$case"
         exe="$stage/mock-capture"
         path="$stage/$case"

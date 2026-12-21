@@ -1,6 +1,8 @@
 """CPU fixtures for evidence validation and export. No model or CUDA device."""
 
 import csv
+import contextlib
+import io
 from hashlib import sha256
 import json
 from pathlib import Path
@@ -8,14 +10,17 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 from xml.etree import ElementTree
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import correlate  # noqa: E402
 from correlate import API, GPU, HOST_LIMIT, LINE_LIMIT, LOSS, RECEIPT_LIMIT, Clock  # noqa: E402
 from overhead import MATCH, compare  # noqa: E402
 
 
 SOURCE = "0123456789abcdef"
+TRACE_ID = "0123456789abcdef" * 2
 BASE = 10_000_000_000
 WALL = 1_800_000_000_000_000_000
 
@@ -75,7 +80,7 @@ class TraceFixture(unittest.TestCase):
                       graph_id=10, graph_node_id=2**63 + 1)
         api = dict(start_ns=BASE + 200, end_ns=BASE + 240, api_pid=22, correlation=8, tid=25, cbid=2, result=0)
         self.rows = [
-            dict(kind="header", schema=2, pid=22, start_ticks=4, source=SOURCE, cupti_header_api=28,
+            dict(kind="header", schema=3, pid=22, start_ticks=4, source=SOURCE, trace_id=TRACE_ID, cupti_header_api=28,
                  cupti_runtime_api=28, max_ms=6, file_limit_bytes=128 << 20, client_buffer_count=16,
                  client_buffer_bytes=1 << 20, queue_limit=8, timestamp_clock="CLOCK_MONOTONIC",
                  timestamp_unit="ns", tid_type="linux_gettid", cuda_graph_mode="node_activity",
@@ -87,6 +92,7 @@ class TraceFixture(unittest.TestCase):
             *(dict(kind="activity_status", activity=kind, status=0) for kind in sorted(GPU | API)),
             dict(kind="budget", first_enable_mono_ns=BASE - 30, deadline_mono_ns=BASE - 30 + 6_000_000),
             anchor("start", 0),
+            dict(kind="start_ack", published_mono_ns=BASE + 30, deadline_mono_ns=BASE - 30 + 6_000_000),
             dict(kind="kernel", name="target", **common),
             dict(kind="kernel", name="stage-two", **(common | {"device": 1, "start_ns": BASE + 300})),
             dict(kind="peer_copy", bytes=32, src_device=0, dst_device=1, src_context=9, dst_context=10,
@@ -98,21 +104,37 @@ class TraceFixture(unittest.TestCase):
             dict(kind="footer", reason="STOP", activity_records=6, capped=False, **dict.fromkeys(LOSS, 0)),
         ]
 
-    def run_export(self, expected, *, trailer=b"", extra=()):
+    def run_export(self, expected, *, trailer=b"", extra=(), terminal=True, terminal_fields=None, limits=None):
         if not self.capture.exists():
             write(self.capture, self.rows)
         if trailer:
             with self.capture.open("ab") as file:
                 file.write(trailer)
+        if terminal:
+            footer = self.rows[-1]
+            reason = footer.get("reason", "STOP")
+            receipt = dict(schema=3, status="FINALIZED" if reason in ("STOP", "DURATION") else "PARTIAL",
+                           reason=reason, pid=22, start_ticks=4, source=SOURCE, trace_id=TRACE_ID,
+                           trace_file=self.capture.name, trace_bytes=self.capture.stat().st_size)
+            write(self.root / "terminal.22.json", [receipt | (terminal_fields or {})])
         out = self.root / "out"
-        result = subprocess.run(
-            [sys.executable, str(Path(__file__).resolve().parents[1] / "correlate.py"),
-             "--capture", str(self.capture), "--host-dir", str(self.root), "--frames", str(self.frames),
-             "--out", str(out), "--run", "diag", "--arm", "profile", "--source", SOURCE,
-             "--device-uuid", "GPU-zero", "--device-uuid", "GPU-one", *extra], text=True, capture_output=True,
-        )
-        self.assertEqual(result.returncode, expected, result.stderr)
-        return out if expected != 1 else result.stderr
+        command = ["--capture", str(self.capture), "--host-dir", str(self.root), "--frames", str(self.frames),
+                   "--out", str(out), "--run", "diag", "--arm", "profile", "--source", SOURCE,
+                   "--device-uuid", "GPU-zero", "--device-uuid", "GPU-one", *extra]
+        if limits:
+            with patch.multiple(correlate, **limits), patch.object(sys, "argv", ["correlate.py", *command]):
+                stderr = io.StringIO()
+                with contextlib.redirect_stderr(stderr):
+                    status = correlate.main()
+                self.assertEqual(status, expected, stderr.getvalue())
+        else:
+            result = subprocess.run(
+                [sys.executable, str(Path(__file__).resolve().parents[1] / "correlate.py"), *command],
+                text=True, capture_output=True,
+            )
+            self.assertEqual(result.returncode, expected, result.stderr)
+            stderr = io.StringIO(result.stderr)
+        return out if expected != 1 else stderr.getvalue()
 
     def result(self, expected, **kwargs):
         return json.loads((self.run_export(expected, **kwargs) / "summary.json").read_text())
@@ -233,7 +255,7 @@ class TraceFixture(unittest.TestCase):
 
     def test_wall_step_and_backwards_anchors(self):
         clock = Clock([anchor("start", 0), anchor("sample", 1000), anchor("stop", 2000, wall_extra=10_000_000)])
-        self.assertEqual(clock.monotonic(BASE + 1100), BASE + 1100)
+        self.assertEqual(clock.mono[:2], [BASE, BASE + 1000])
         self.assertEqual(clock.wall(BASE + 500), WALL + 500)
         self.assertIsNone(clock.wall(BASE + 1500))
         self.assertEqual(clock.utc_steps, [1])
@@ -248,9 +270,88 @@ class TraceFixture(unittest.TestCase):
         self.rows[0].update(timestamp_unit="us", tid_type="pthread_self")
         self.assertEqual(self.result(2)["clock_error"], "monotonic clock or Linux TID setup unverified")
 
-    def test_independent_flush_stall_receipt_overrides_healthy_footer(self):
-        write(self.root / "partial.22.json", [dict(status="PARTIAL", reason="FLUSH_TIMEOUT", pid=22, start_ticks=4)])
-        self.assertEqual(self.result(2)["reason"], "FLUSH_TIMEOUT")
+    def test_finalization_required_after_healthy_footer(self):
+        result = self.result(2, terminal=False)
+        self.assertIn("missing_terminal_receipt", result["input_faults"])
+        self.assertEqual(result["reason"], "STOP")
+
+    def test_terminal_identity_and_exact_trace_size(self):
+        result = self.result(2, terminal_fields={"trace_id": "0" * 32, "trace_bytes": 123})
+        self.assertIn("invalid_terminal_receipt", result["input_faults"])
+
+    def test_independent_flush_stall_overrides_healthy_footer(self):
+        result = self.result(2, terminal_fields={"status": "PARTIAL", "reason": "FLUSH_TIMEOUT"})
+        self.assertEqual(result["reason"], "FLUSH_TIMEOUT")
+
+    def test_partial_after_visible_footer_and_no_writer_close(self):
+        result = self.result(2, terminal_fields={"status": "PARTIAL", "reason": "WRITER_TIMEOUT", "trace_bytes": None})
+        self.assertEqual(result["reason"], "WRITER_TIMEOUT")
+        self.assertIn("partial_terminal_receipt", result["input_faults"])
+
+    def test_ack_after_budget_is_invalid(self):
+        ack = next(row for row in self.rows if row["kind"] == "start_ack")
+        ack["published_mono_ns"] = ack["deadline_mono_ns"]
+        self.assertIn("invalid_or_missing_start_ack", self.result(2)["input_faults"])
+
+    def test_raw_time_does_not_shift_submillisecond_crossings_into_window(self):
+        first = next(row for row in self.rows if row.get("point") == "start")
+        first.update(mono_before_ns=BASE - 10, mono_after_ns=BASE + 400_000,
+                     utc_mono_before_ns=BASE + 400_020, utc_mono_after_ns=BASE + 400_040)
+        last = next(row for row in self.rows if row.get("point") == "stop")
+        last.clear()
+        last.update(anchor("stop", 2_000_000))
+        last.update(mono_before_ns=BASE + 1_600_000, mono_after_ns=BASE + 2_000_010)
+        window = self.window | {"monotonic_ns": BASE + 500_000, "end_monotonic_ns": BASE + 1_500_000}
+        write(self.frames, [window])
+        target = next(row for row in self.rows if row.get("name") == "target")
+        target.update(start_ns=BASE + 450_000, end_ns=BASE + 1_550_000)
+        out = self.run_export(0)
+        rows = [json.loads(line) for line in (out / "timeline.jsonl").read_text().splitlines()]
+        record = next(row for row in rows if row.get("name") == "target")
+        self.assertEqual((record["start_mono_ns"], record["end_mono_ns"]),
+                         (BASE + 450_000, BASE + 1_550_000))
+        self.assertNotIn("request_ids", record)
+
+    def test_short_resource_rows_hit_sample_limit_before_expansion(self):
+        write(self.root / "samples.jsonl", [
+            dict(native_pid=22, monotonic_ns=BASE + i) for i in range(8)
+        ])
+        result = self.result(2, limits={"RESOURCE_SAMPLES": 3})
+        self.assertEqual(result["input_faults"]["resource_row_cap"], 1)
+        rows = (self.root / "out" / "resources.csv").read_text().splitlines()
+        self.assertLess(len(rows), 110)
+
+    def test_unknown_gpu_and_novel_metrics_do_not_create_series(self):
+        write(self.root / "samples.jsonl", [dict(
+            native_pid=22, monotonic_ns=BASE + 100,
+            gpus=[{"uuid": f"GPU-novel-{i}", "gpu_pct": 99} for i in range(500)] + [
+                {"uuid": "GPU-zero", "unavailable": {f"unknown-{i}": 5 for i in range(500)}}],
+            errors={f"unknown-{i}": "unavailable" for i in range(500)},
+        )])
+        result = self.result(2)
+        self.assertEqual(result["input_faults"]["unknown_gpu_uuid"], 500)
+        self.assertEqual(result["input_faults"]["unknown_resource_metric"], 500)
+        self.assertEqual(result["input_faults"]["unknown_observer_metric"], 500)
+        svg = (self.root / "out" / "pressure.svg").read_text()
+        self.assertNotIn("GPU-novel", svg)
+        self.assertNotIn("unknown-499", svg)
+
+    def test_expanded_resource_point_and_series_caps(self):
+        for key, limit in (("RESOURCE_POINTS", 10), ("RESOURCE_SERIES", 4)):
+            faults = correlate.Counter()
+            data = correlate.resources(self.root / "samples.jsonl", {"pid": 22, "start_ticks": 4},
+                                       ["GPU-zero", "GPU-one"], faults)
+            with patch.object(correlate, key, limit):
+                rows = correlate.collect_resources(data, iter(()), faults)
+            self.assertEqual(rows, [])
+            self.assertEqual(faults["resource_expansion_cap"], 1)
+
+    def test_streamed_export_byte_cap_preserves_health_and_valid_perfetto(self):
+        out = self.run_export(2, limits={"EXPORT_BYTES": 2500})
+        summary = json.loads((out / "summary.json").read_text())
+        self.assertEqual(summary["input_faults"]["export_byte_cap"], 1)
+        perfetto = json.loads((out / "perfetto.json").read_text())
+        self.assertIn("capture_health", perfetto["traceEvents"][-1]["args"])
 
     def test_paired_overhead_and_native_drain(self):
         health = self.result(0)
