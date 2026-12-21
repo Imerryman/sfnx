@@ -407,3 +407,5 @@ admission is currently synchronous and has no measured performance claim.
 Request completion logs per-layer hit percentage and CPU-exposed milliseconds
 since the previous log. Concurrent requests share those window counters.
 <!-- ds41 WP6b end -->
+
+For the optional DeepSeek block draft, see [DS41 DSpark placement](ds41-opt-dspark-placement.md) for `FNX_DSPARK`, `FNX_DSPARK_DEVICE` and the six-card memory budget.

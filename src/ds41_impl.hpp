@@ -74,7 +74,10 @@ struct LaneDev {
 };
 struct CardBuf {
     // ds41 WP11b: head card only; Engine owns the lifetime.
-    ds41::DsBlockSource* block=nullptr;
+    ds41::DsBlockSource* draft_state = nullptr;  // owner card only, for reset and state copies on this card's stream
+    ds41::DsBlockSource* draft_seed = nullptr;   // head lead only, for the graph's tap capture and seed
+    float *draft_taps = nullptr, *draft_tap = nullptr;
+    ds41::DsSeedRow* draft_rows = nullptr;
     int dev=0,n_pages=0;
     cudaStream_t st=nullptr,st2=nullptr;
     cudaEvent_t ev0=nullptr,ev1=nullptr,fork=nullptr,join=nullptr,commit_ev=nullptr,rows_commit_ev=nullptr;

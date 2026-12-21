@@ -1,11 +1,13 @@
 #include "ds41_model.hpp"
 
 #include <algorithm>
+#include <charconv>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <map>
+#include <limits>
 #include <set>
 #include <stdexcept>
 
@@ -853,6 +855,22 @@ Plan plan(const Layout& main, const Layout* engram, const Layout* dspark, const 
         for (const auto& [name, t] : engram->tensors) p.engram.bytes += nbytes(t);
     if (dspark)
         for (const auto& [name, t] : dspark->tensors) (t.type == T_MXFP4 ? p.dspark_experts : p.dspark_dense) += nbytes(t);
+    if (dspark) {
+        Contract dc;
+        dspark_contract(dc);
+        for (const auto& [name, want] : dc.w) {
+            if (want.optional) continue;  // text-only DSpark does not upload the VL bias
+            const auto& t = dspark->tensors.at(name);
+            p.dspark_device_weights += want.ty == Ty::DENSE ? size_t(t.ne[0] / 32) * t.ne[1] * 34
+                                                           : std::max<size_t>(256, nbytes(t));
+        }
+        for (const char* name : {"output.weight", "token_embd.weight"}) {
+            const auto& t = main.tensors.at(name);
+            // The probe also describes trunks of other types. Only the runtime placement requires Q8_0.
+            if (t.type != T_Q8_0) { p.dspark_device_weights = 0; break; }
+            p.dspark_device_weights += nbytes(t);
+        }
+    }
 
     // the stages and cards: groups evenly, FF blocks by room, the vocabulary over the last stage
     const std::vector<Card> box = box_cards();
@@ -942,9 +960,10 @@ void set_split_context(int context, int lanes, bool mtp) {
 }  // namespace fnx
 namespace fnx::ds41 {
 namespace {
-Slice slice_of(const Tensor& t, const Want& w, const CardPlan& c, int expert = -1) {
+template<class TensorMeta>
+Slice slice_of(const std::string& name, const TensorMeta& t, const Want& w, const CardPlan& c, int expert = -1) {
     Slice s;
-    s.name = t.name;
+    s.name = name;
     s.layer = w.layer;
     s.expert = expert;
     s.rows = (int)t.ne[1];
@@ -954,7 +973,7 @@ Slice slice_of(const Tensor& t, const Want& w, const CardPlan& c, int expert = -
         s.rows = c.v1 - c.v0;
     }
     if (w.share == Share::GROUP) {
-        if (t.name.find("attn_output_b.") != std::string::npos) {
+        if (name.find("attn_output_b.") != std::string::npos) {
             s.c0 = c.g0 * OLR;
             s.cols = (c.g1 - c.g0) * OLR;
         } else {
@@ -964,7 +983,7 @@ Slice slice_of(const Tensor& t, const Want& w, const CardPlan& c, int expert = -
         }
     }
     if (w.share == Share::FFB || w.share == Share::EXPERT) {
-        if (t.name.find("ffn_down_") != std::string::npos) {
+        if (name.find("ffn_down_") != std::string::npos) {
             s.c0 = c.fb0 * 32;
             s.cols = (c.fb1 - c.fb0) * 32;
         } else {
@@ -1002,7 +1021,7 @@ Plan prefix_plan(const Plan& base, const Gguf& g, int hi, int cut, bool one) {
         for (const auto& [name, w] : ct.w) {
             if (w.layer < 0 ? !range.head : w.layer<range.lo || w.layer>=range.hi) continue;
             const auto* t = g.find(name); if (!t) continue;
-            const auto s = slice_of(*t, w, c);
+            const auto s = slice_of(name, *t, w, c);
             if (w.share == Share::EXPERT) continue;
             if (w.layer < 0) c.head += s.bytes;
             else if (w.share == Share::COPY) c.copied += s.bytes;
@@ -1012,13 +1031,55 @@ Plan prefix_plan(const Plan& base, const Gguf& g, int hi, int cut, bool one) {
     }
     return p;
 }
+int dspark_owner(const char* setting, bool enabled, int ncard, int head_lead) {
+    if (!setting) return enabled ? head_lead : -1;
+    if (!enabled) throw std::runtime_error("ds41: FNX_DSPARK_DEVICE requires FNX_DSPARK");
+    int owner = -1;
+    const char* end = setting + std::strlen(setting);
+    const auto result = std::from_chars(setting, end, owner);
+    if (result.ec != std::errc{} || result.ptr != end || *setting == '-' || owner < 0 || owner >= ncard)
+        throw std::runtime_error("ds41: FNX_DSPARK_DEVICE must be a logical device in the target card set (0.." + std::to_string(ncard - 1) + ")");
+    return owner;
+}
+
+size_t dspark_buffer_bytes(int lanes, size_t scratch_bytes) {
+    if (lanes < 1 || lanes > DS_LANES) throw std::runtime_error("DSpark: 1..6 lanes");
+    const size_t rings = size_t(lanes) * DS_BLOCKS * (DS_RING * DS_WINDOW_BYTES + sizeof(void*));
+    const size_t inputs = DS_SEED_ROWS * ((DS_TAP_W + N) * sizeof(float) + 2 * sizeof(int)) + DS_LANES * 3 * sizeof(int);
+    const size_t outputs = DS_ROWS * (66 * sizeof(int) + 68 * sizeof(float));  // 64 candidates, token/confidence and penalties
+    const size_t fixed = rings + inputs + outputs;
+    if (scratch_bytes > std::numeric_limits<size_t>::max() - fixed) throw std::runtime_error("DSpark: buffer size overflow");
+    return scratch_bytes + fixed;
+}
+
+DraftPlacement dspark_placement(const Plan& p, int owner, int lanes, size_t scratch_bytes) {
+    if (owner == -1) return {};
+    if (owner < 0 || owner >= int(p.cards.size()) || p.cards[owner].dev != owner || !p.dspark || !p.dspark_device_weights || !scratch_bytes)
+        throw std::runtime_error("ds41: invalid DSpark placement or weights (DSpark needs a Q8_0 target head and embedding)");
+    const auto& head = p.stages.back();
+    if (!head.head || head.lo > DS_TARGET0) throw std::runtime_error("ds41: DSpark needs layers 37..39 on the head stage");
+    DraftPlacement draft{owner, head.card0, p.dspark_device_weights, dspark_buffer_bytes(lanes, scratch_bytes)};
+    const size_t usable = p.cards[owner].usable;
+    if (draft.weights >= usable || draft.buffers >= usable - draft.weights || DS_GRAPH_MARGIN >= usable - draft.weights - draft.buffers)
+        throw std::runtime_error("ds41: DSpark reserve exceeds usable VRAM on logical CUDA " + std::to_string(owner));
+    return draft;
+}
+
 LoadPlan load_plan(const Plan& p, const Gguf& g, int context, int lanes, const std::vector<ExpertId>& ranked) {
+    return load_plan(p, layout_of(g), context, lanes, ranked);
+}
+
+LoadPlan load_plan(const Plan& base, const Layout& g, int context, int lanes, const std::vector<ExpertId>& ranked,
+                   int draft_owner, size_t draft_scratch) {
     if (!context) context = ds41_context;
     if (!lanes) lanes = ds41_lanes;
-    if (context < 1 || context > p.ctx_train || lanes < 1 || lanes > 6)
+    if (context < 1 || context > base.ctx_train || lanes < 1 || lanes > 6)
         throw std::runtime_error("ds41 load: context outside trained range or lanes outside 1..6");
     LoadPlan out;
-    out.model = p;
+    out.model = base;
+    auto& p = out.model;
+    out.draft = dspark_placement(base, draft_owner, lanes, draft_scratch);
+    if (out.draft.enabled()) p.cards[draft_owner].usable -= out.draft.reserve();
     out.context = context;
     out.lanes = lanes;
     out.resident.assign(NL, std::vector<char>(NEXP, 0));
@@ -1028,37 +1089,40 @@ LoadPlan load_plan(const Plan& p, const Gguf& g, int context, int lanes, const s
     ct.add("output.weight", Ty::DENSE, {N, VOCAB}, Share::VOCAB, -1);
     ct.add("output_norm.weight", Ty::F32, {N}, Share::COPY, -1);
     for (int l = 0; l < NL; ++l) block_tensors(ct, name_of(l, ""), p.blocks[l], l, false);
-    for (size_t k = 0; k < p.cards.size(); ++k) {
-        const auto& c = p.cards[k];
+    auto tensor = [&](const std::string& name) -> const TensorDesc* {
+        auto it = g.tensors.find(name);
+        return it == g.tensors.end() ? nullptr : &it->second;
+    };
+    auto fixed = [&](const CardPlan& c, std::vector<Slice>* slices) {
         const auto& st = p.stages[c.stage];
-        auto& m = out.memory[k];
-        auto add_dense = [&](const Tensor& t, const Want& w, bool stack_shared_up = false) {
-            auto s = slice_of(t, w, c);
+        Memory m;
+        auto add_dense = [&](const std::string& name, const TensorDesc& t, const Want& w, bool stack_shared_up = false) {
+            auto s = slice_of(name, t, w, c);
             s.stack_shared_up = stack_shared_up;
             m.weights += s.bytes;
             const auto pad = [](size_t bytes) { return (256 - bytes % 256) % 256; };
             m.padding += t.type == T_Q8_0 ? pad(s.bytes / 34 * 32) + pad(s.bytes / 34 * 2) : pad(s.bytes);
-            out.slices[k].push_back(std::move(s));
+            if (slices) slices->push_back(std::move(s));
         };
         for (const auto& [name, w] : ct.w) {
             if (w.share == Share::EXPERT || (w.layer < 0 ? !st.head : w.layer < st.lo || w.layer >= st.hi)) continue;
-            const Tensor* t = g.find(name);
+            const auto* t = tensor(name);
             if (!t) continue;  // only the contract's optional VL bias
             if (w.share == Share::FFB && t->type == T_Q8_0) {
                 const auto gate_name = name_of(w.layer, SHARED_GATE), up_name = name_of(w.layer, SHARED_UP);
                 if (name == gate_name) {
-                    const Tensor* up = g.find(up_name);
+                    const auto* up = tensor(up_name);
                     if (up && up->type == T_Q8_0) {
-                        add_dense(*t, w, true);
-                        add_dense(*up, ct.w.at(up_name));
+                        add_dense(name, *t, w, true);
+                        add_dense(up_name, *up, ct.w.at(up_name));
                         continue;
                     }
                 } else if (name == up_name) {
-                    const Tensor* gate = g.find(gate_name);
+                    const auto* gate = tensor(gate_name);
                     if (gate && gate->type == T_Q8_0) continue;
                 }
             }
-            add_dense(*t, w);
+            add_dense(name, *t, w);
         }
         // Packed pages are replicated within each stage, including sources received across the stage boundary.
         std::set<int> sources(st.rows_from.begin(), st.rows_from.end());
@@ -1082,7 +1146,34 @@ LoadPlan load_plan(const Plan& p, const Gguf& g, int context, int lanes, const s
         m.rings += 2 * rows * N * 4 + 2 * 16 * D * 4;
         if (st.head) m.scratch += rows * (c.v1 - c.v0) * 4;
         for (size_t bytes : {m.pages, m.rings, m.staging, m.scratch}) m.padding += (256 - bytes % 256) % 256;
-        out.model.cards[k].keep = m.pages + m.rings + m.staging + m.scratch + m.padding;
+        return m;
+    };
+    if (out.draft.enabled() && draft_owner != out.draft.tap_card) {
+        // Reuse the FF apportionment on the owner's stage with its real fixed bytes at this context and lane count.
+        // Shared weights, FF scratch and routed weights all grow with the number of blocks assigned below.
+        const auto& st = p.stages[p.cards[draft_owner].stage];
+        std::vector<double> room;
+        for (int k = st.card0; k < st.card0 + st.ncard; ++k) {
+            auto c = p.cards[k];
+            c.fb1 = c.fb0;
+            room.push_back(double(c.usable) - double(fixed(c, nullptr).total()));
+        }
+        const auto blocks = ff_blocks(room, FFB);
+        int first = 0;
+        for (int i = 0; i < st.ncard; ++i) {
+            auto& c = p.cards[st.card0 + i];
+            const int previous = c.fb1 - c.fb0;
+            c.fb0 = first;
+            c.fb1 = first += blocks[i];
+            c.expert = c.expert / previous * blocks[i];
+            c.sliced = fixed(c, nullptr).weights - c.copied - c.head;
+        }
+    }
+    for (size_t k = 0; k < p.cards.size(); ++k) {
+        auto& c = p.cards[k];
+        auto& m = out.memory[k];
+        m = fixed(c, &out.slices[k]);
+        c.keep = m.total() - m.weights;
         if (m.weights != c.dense()) throw std::runtime_error("ds41: dense allocation disagrees with contract");
     }
     std::vector<ExpertId> order = ranked;
@@ -1112,7 +1203,7 @@ LoadPlan load_plan(const Plan& p, const Gguf& g, int context, int lanes, const s
         for (int k = st.card0; k < st.card0 + st.ncard; ++k) {
             const size_t fixed = out.memory[k].total();
             const auto& c = p.cards[k];
-            if (fixed >= c.usable) throw std::runtime_error("ds41 load: fixed buffers exceed usable VRAM");
+            if (fixed >= c.usable) throw std::runtime_error("ds41 load: fixed buffers exceed usable VRAM on logical CUDA " + std::to_string(c.dev));
             const size_t room = (c.usable - fixed) / c.expert;
             out.model.cards[k].room = (int64_t)room;
             count = std::min(count, room > extra[k] ? room - extra[k] : 0);
@@ -1139,7 +1230,7 @@ LoadPlan load_plan(const Plan& p, const Gguf& g, int context, int lanes, const s
                     if (out.resident[l][e]) {
                         for (const char* matrix : matrices) {
                             const auto name = name_of(l, matrix);
-                            auto s = slice_of(g.t(name), ct.w.at(name), p.cards[k], e);
+                            auto s = slice_of(name, g.tensors.at(name), ct.w.at(name), p.cards[k], e);
                             out.memory[k].experts += s.bytes;
                             out.slices[k].push_back(s);
                         }

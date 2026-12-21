@@ -459,17 +459,20 @@ void q8_rows(const Tensor& t, int64_t r0, int64_t r1, uint8_t* out) {
 
 void* DsparkDev::dev(size_t b) {
     void* p = nullptr;
-    cu(cudaMalloc(&p, std::max<size_t>(b, 256)), "allocating DSpark's weights");
-    allocs_.push_back(p);
+    b = std::max<size_t>(b, 256);
+    cu(cudaMalloc(&p, b), "allocating DSpark's weights");
+    std::shared_ptr<void> allocation(p, [device = device_](void* q) {
+        if (cudaSetDevice(device) == cudaSuccess) cudaFree(q);
+    });
+    allocs_.push_back(std::move(allocation));
     bytes += b;
     return p;
 }
 
-DsparkDev::~DsparkDev() {
-    for (void* p : allocs_) cudaFree(p);
-}
+DsparkDev::~DsparkDev() = default;
 
 DsparkDev::DsparkDev(const Gguf& ds, const Gguf& main, bool keep_q8) {
+    cu(cudaGetDevice(&device_), "selecting DSpark weight owner");
     auto shape_is = [&](const Tensor& t, int64_t a, int64_t b, int64_t c) {
         need(t.ne[0] == a && t.ne[1] == b && t.ne[2] == c && t.ne[3] == 1, t.name + ": not the shape DSpark's loader is written for");
     };

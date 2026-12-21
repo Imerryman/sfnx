@@ -3,6 +3,7 @@
 #include "env.hpp"
 #include "pipe.hpp"
 #include "ds41_tier.hpp"
+#include "ds41_dspark.hpp"
 #include <cuda_runtime.h>
 #include <fcntl.h>
 #include <pthread.h>
@@ -365,9 +366,9 @@ std::shared_ptr<Runtime> make_runtime(const Gguf& g, int prefix) {
     const bool drop_loaded = env_int("FNX_DS41_DROP_LOADED", 1) != 0;
     r->donor = std::make_unique<Gguf>(paths(std::getenv("FNX_DS41_ENGRAM")));
     auto ml=layout_of(g), el=layout_of(*r->donor);
-    // ds41 WP11b: validate the draft contract against this trunk before upload.
-    std::unique_ptr<Gguf> ds;Layout dl;
-    if(const char* path=std::getenv("FNX_DSPARK")){ds=std::make_unique<Gguf>(path);dl=layout_of(*ds);}
+    const char* draft_path = std::getenv("FNX_DSPARK");
+    const char* draft_device = std::getenv("FNX_DSPARK_DEVICE");
+    if (prefix && (draft_path || draft_device)) throw std::runtime_error("ds41: the prefix checker has no DSpark source");
     // ds41 WP9d: the loader and shared scheduler use exactly the same cut.
     int cut=L0_DEFAULT;
     if(!prefix){
@@ -379,34 +380,54 @@ std::shared_ptr<Runtime> make_runtime(const Gguf& g, int prefix) {
             cut=t.st[0].hi;
         }else if(NCARD!=4||t.on())throw std::runtime_error("ds41: full Engine supports four cards or six as 4+2 stages");
     }
-    auto p=plan(ml,&el,ds?&dl:nullptr,stages_for(prefix?4:NCARD,cut));
-    if (prefix) p=prefix_plan(p,g,prefix,int(env_int("FNX_DS41_RANGE_CUT",0)),env_int("FNX_DS41_RANGE_ONE",0)!=0);
-    // Pinned mappings and graph executables consume VRAM outside the loader arena.
-    for (auto& c:p.cards) c.usable -= size_t(prefix?256:1024)<<20;
-    // ds41 WP11b: reserve the whole drafter (head/embedding included) before
-    // placing trunk experts. The opt-in source loads on the head stage's lead.
-    if(ds){
-        auto& lead=p.cards.at(p.stages.back().card0);
-        constexpr size_t reserve=size_t(11)<<30;
-        if(lead.usable<reserve)throw std::runtime_error("ds41: head-stage lead lacks the 11 GiB DSpark reserve");
-        lead.usable-=reserve;
+    const int owner = dspark_owner(draft_device, draft_path != nullptr, NCARD, NCARD == 6 ? 4 : 0);
+    Layout dl;
+    if (draft_path) {
+        r->draft_model = std::make_unique<Gguf>(draft_path);
+        dl = layout_of(*r->draft_model);
     }
-    r->plan=load_plan(p,g,prefix?256:0,prefix?1:0,cpu_pool?pool_rank(p):std::vector<ExpertId>{});
+    auto p=plan(ml,&el,r->draft_model?&dl:nullptr,stages_for(prefix?4:NCARD,cut));
+    if (prefix) p=prefix_plan(p,g,prefix,int(env_int("FNX_DS41_RANGE_CUT",0)),env_int("FNX_DS41_RANGE_ONE",0)!=0);
+    if (owner >= 0) {
+        int visible = 0;
+        check(cudaGetDeviceCount(&visible), "DSpark visible devices");
+        if (visible < int(p.cards.size())) throw std::runtime_error("ds41: DSpark needs the complete target CUDA device set");
+        for (auto& c : p.cards) {
+            size_t free = 0, total = 0;
+            check(cudaSetDevice(c.dev), "DSpark preflight device");
+            check(cudaMemGetInfo(&free, &total), "DSpark preflight memory");
+            if ((total > (size_t(20) << 30)) != (c.vram > (size_t(20) << 30)))
+                throw std::runtime_error("ds41: unexpected VRAM capacity class on logical CUDA " + std::to_string(c.dev) + "; keep the target device order");
+            c.usable = std::min(c.usable, free);
+        }
+    }
+    // Pinned mappings and graph executables consume VRAM outside the loader arena.
+    const size_t target_headroom = size_t(prefix ? 256 : 1024) << 20;
+    for (auto& c : p.cards) {
+        if (c.usable <= target_headroom) throw std::runtime_error("ds41: insufficient target headroom on logical CUDA " + std::to_string(c.dev));
+        c.usable -= target_headroom;
+    }
+    r->plan=load_plan(p,ml,prefix?256:0,prefix?1:0,cpu_pool?pool_rank(p):std::vector<ExpertId>{},
+                      owner,owner>=0?dspark_scratch_bytes():0);
+    if (const auto& d = r->plan.draft; d.enabled())
+        std::fprintf(stderr, "ds41 DSpark plan: CUDA %d, taps CUDA %d, weights %zu B, buffers %zu B, graph/allocator allowance %zu B, reserve %zu B\n",
+                     d.owner, d.tap_card, d.weights, d.buffers, DS_GRAPH_MARGIN, d.reserve());
     r->engram=std::make_unique<EngramView>(r->plan.model,g,r->donor.get());
-    const int n=int(p.cards.size());
+    const auto& cards = r->plan.model.cards;
+    const int n=int(cards.size());
     r->host_gu.resize(n,std::vector<const char*>(NL*NEXP)); r->host_dn=r->host_gu;
     size_t nc=0;
     for (int l=0;l<p.stages.back().hi;++l) for(int e=0;e<NEXP;++e) nc+=!r->plan.resident[l][e];
     // ring: the same number of entries on every card (every card misses the same experts), at least a layer's most
     // distinct misses, at most the cold set
-    size_t per_slice=0; for (const auto& c:p.cards) per_slice+=c.expert;
+    size_t per_slice=0; for (const auto& c:cards) per_slice+=c.expert;
     size_t entries=std::max<size_t>(MAXT*TOPK,(size_t(slab_mib)*MiB)/per_slice);
     entries=std::min(entries,std::max<size_t>(nc,1));
     if (r->mode==Backing::RING && size_t(slab_mib)*MiB<per_slice*std::min<size_t>(MAXT*TOPK,std::max<size_t>(nc,1)))
         std::fprintf(stderr,"ds41: FNX_DS41_SLAB_MIB %lld is below a layer's misses; the slab holds %zu slices\n",slab_mib,entries);
     size_t total=0;
     for (int k=0;k<n;++k)
-        total+=p.cards[k].expert*(r->mode==Backing::FULL?nc:r->mode==Backing::SYNC?size_t(MAXT*TOPK):entries);
+        total+=cards[k].expert*(r->mode==Backing::FULL?nc:r->mode==Backing::SYNC?size_t(MAXT*TOPK):entries);
     if(cpu_pool)total=0;
     // Refuse before populating a cold arena that cannot fit the job's cgroup.
     std::ifstream cap("/sys/fs/cgroup/memory.max"); std::string s; cap>>s;
@@ -420,7 +441,7 @@ std::shared_ptr<Runtime> make_runtime(const Gguf& g, int prefix) {
     } else if (r->mode==Backing::RING) {
         r->stager=std::make_unique<ColdStager>(g,r->plan,int(entries),int(threads),size_t(pc_mib)*MiB);
     } else for(int k=0;k<n;++k) {
-        const auto& c=p.cards[k]; const size_t gu=2*size_t(c.fb1-c.fb0)*32*N/32*17;
+        const auto& c=cards[k]; const size_t gu=2*size_t(c.fb1-c.fb0)*32*N/32*17;
         const size_t bytes=c.expert*(r->mode==Backing::SYNC?MAXT*TOPK:nc);
         void* h=nullptr; check(cudaHostAlloc(&h,bytes,cudaHostAllocPortable|cudaHostAllocMapped),"ds41 cold backing");
         r->backing.push_back(h);

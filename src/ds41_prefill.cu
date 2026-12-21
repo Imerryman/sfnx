@@ -14,6 +14,8 @@ namespace fnx {
 Engine::Engine(Model& m,int max_ctx,int lanes):m_(m),max_ctx_(max_ctx){
     (void)ring_f32();
     const auto& rt=*m.ds41_rt;
+    if (batch_drafts() == BatchDrafts::block && !rt.plan.draft.enabled())
+        throw std::runtime_error("FNX_BATCH_DRAFTS=block needs FNX_DSPARK=GGUF");
     if(max_ctx<1||max_ctx>rt.plan.context||lanes<1||lanes>rt.plan.lanes)
         throw std::runtime_error("ds41: Engine context/lanes exceed the loader plan");
     for(const char* key:{"FNX_ARENA","FNX_KV8","FNX_ROPE_SCALE","FNX_ROUTE_COUNT","FNX_ROUTE_TRACE","FNX_PREFETCH_PROBE"})
@@ -33,16 +35,20 @@ Engine::Engine(Model& m,int max_ctx,int lanes):m_(m),max_ctx_(max_ctx){
             }
         }stages_init();
     }
-    // ---- ds41 WP11b: opt-in, on the head stage's first card.
-    if(const char* path=std::getenv("FNX_DSPARK")){
-        Gguf ds(path);
-        auto& b=*cb_.at(stage(stages().draft).c0);
-        ck(cudaSetDevice(b.dev),"DSpark head device");
-        auto source=std::make_shared<ds41::DsBlockSource>(ds,m.g,b.dev,rt.plan.lanes,b.st);
-        b.block=source.get();block_source_=std::move(source);
+    if (const auto& d = rt.plan.draft; d.enabled()) {
+        auto& owner = *cb_.at(d.owner);
+        auto& head = *cb_.at(d.tap_card);
+        if (owner.dev != d.owner || !rt.draft_model) throw std::runtime_error("ds41: draft upload disagrees with placement");
+        auto source = std::make_shared<ds41::DsBlockSource>(*rt.draft_model, m.g, d, rt.plan.lanes, owner.st);
+        source->attach_taps(head.dev, head.st);
+        if (d.owner == d.tap_card) {
+            head.draft_taps = source->taps;
+            head.draft_tap = source->tap;
+            head.draft_rows = source->seed_rows;
+        }
+        owner.draft_state = head.draft_seed = source.get();
+        block_source_ = std::move(source);
     }
-    if(batch_drafts()==BatchDrafts::block&&!block_source_)throw std::runtime_error("FNX_BATCH_DRAFTS=block needs FNX_DSPARK=GGUF");
-    // ---- end ds41 WP11b
     for(int i=cb_[0]->n_pages;i-->0;)free_pages_.push_back(i);
     for(auto* b:cb_){ck(cudaSetDevice(b->dev),"ds41 device");ck(cudaDeviceSynchronize(),"ds41 init sync");}
 }
@@ -134,8 +140,8 @@ std::vector<std::pair<char*,size_t>> state_pieces(CardBuf& b,const CardW&,bool m
             }
         }
     }
-    // ds41 WP11b: rings are lane state, including checkpoints and parked states.
-    if(b.block)out.emplace_back((char*)(b.block->rings+b.active.index*ds41::DS_BLOCKS*ds41::DS_RING),ds41::DS_BLOCKS*ds41::DS_RING*sizeof(ds41_attn::Window));
+    // Rings belong to the owner's state pieces, so the existing checkpoint and parked-lane copy runs on their device.
+    if (b.draft_state) out.push_back(b.draft_state->lane_state(b.active.index));
     return out;
 }
 }

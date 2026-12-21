@@ -16,6 +16,7 @@ struct CpuTier;
 struct ColdStager;   // ds41_engine_model.cu
 struct Runtime {
     std::unique_ptr<Gguf> donor;
+    std::unique_ptr<Gguf> draft_model;   // this validated mapping is also the one uploaded by Engine
     LoadPlan plan;
     std::unique_ptr<EngramView> engram;
     std::unique_ptr<CardLoader> loader;

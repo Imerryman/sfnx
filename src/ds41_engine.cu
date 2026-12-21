@@ -89,6 +89,13 @@ void ds41_buffers(CardBuf& b,ds41::Runtime& rt,const Gguf& g,int k){
     ck(cudaStreamCreateWithFlags(&b.st2,cudaStreamNonBlocking),"ds41 side stream");own_stream(b.st2);
     for(auto e:{&b.ev0,&b.ev1,&b.fork,&b.join}){ck(cudaEventCreate(e),"ds41 event");own_event(*e);}
     Bump scratch{(char*)lc.scratch,lc.memory.scratch},rings{(char*)lc.rings,lc.memory.rings},pages{(char*)lc.pages,lc.memory.pages};
+    const auto& draft = rt.plan.draft;
+    if (draft.enabled() && k == draft.tap_card && k != draft.owner) {
+        // The remote path's source buffers come from the head card's already budgeted target scratch arena.
+        b.draft_taps = scratch.take<float>(MAXT * ds41::DS_TAP_W);
+        b.draft_tap = scratch.take<float>(MAXT * N);
+        b.draft_rows = scratch.take<ds41::DsSeedRow>(MAXT);
+    }
     ck(cudaMemset(lc.rings,0,lc.memory.rings),"ds41 rings clear");ck(cudaMemset(lc.pages,0,lc.memory.pages),"ds41 pages clear");
     b.R=scratch.take<float>(MAXT*N);b.res=scratch.take<float>(MAXT*D);b.mix=scratch.take<float>(MAXT*ds41::HC_MIX);
     b.x=scratch.take<float>(MAXT*N);b.bo=scratch.take<float>(MAXT*N);b.hfin=scratch.take<float>(MAXT*N);
@@ -153,7 +160,7 @@ void ds41_connect(std::vector<CardBuf*>& b){
     }
 }
 cudaError_t reset_hists(CardBuf& b){
-    if(b.block)b.block->reset(b.active.index);
+    if (b.draft_state) b.draft_state->reset(b.active.index, b.st);
     for(int l=0;l<NL;++l){
         if(b.active.window[l]){auto e=cudaMemsetAsync(b.active.window[l],0,256*sizeof(ds41_attn::Window),b.st);if(e!=cudaSuccess)return e;}
         if(b.active.raw_a[l]){auto e=cudaMemsetAsync(b.active.raw_a[l],0,256*512*4,b.st);if(e!=cudaSuccess)return e;}
@@ -199,9 +206,9 @@ void ds41_layers(std::vector<CardBuf*>& cards,int T,bool batched,size_t table,co
             descriptors<<<1,32,0,b.st>>>(b.desc,b.counts,b.ctl,b.current,batched?b.lane_rows[table]:nullptr,l,bl.kv_src,bl.ratio,T);
             if(bl.engram>=0){project(b,base+"engram_kv.weight",b.ple_rows+bl.engram*6144,b.egkv,T,2*6144);ds41::engram_gate(b.res,b.mix,{pending?b.bo:nullptr,N},b.egkv,5*N,fweight(b,base+"engram_gate.weight"),T,p.eps,b.st);}
             // ds41 WP11b: hc_boundary emits the stream mean after the pending write.
-            float* tap=b.block&&l>=ds41::DS_TARGET0?b.block->tap:nullptr;
+            float* tap=b.draft_seed&&l>=ds41::DS_TARGET0?b.draft_tap:nullptr;
             boundary(b,base,"attn",pending&&bl.engram<0,T,tap);
-            if(tap)ck(cudaMemcpy2DAsync(b.block->taps+(l-ds41::DS_TARGET0)*N,ds41::DS_TAP_W*4,tap,N*4,N*4,T,cudaMemcpyDeviceToDevice,b.st),"DSpark taps");
+            if(tap)ck(cudaMemcpy2DAsync(b.draft_taps+(l-ds41::DS_TARGET0)*N,ds41::DS_TAP_W*4,tap,N*4,N*4,T,cudaMemcpyDeviceToDevice,b.st),"DSpark taps");
             project(b,base+"attn_q_a.weight",b.x,b.qr,T);ds41_attn::rms(b.qr,fweight(b,base+"attn_q_a_norm.weight"),1280,T,p.eps,b.st);
             project(b,base+"attn_q_b.weight",b.qr,b.q,T);ds41_attn::rope(b.q,b.desc,512,b.groups*8,T,bl.ratio!=0,false,b.st);
             project(b,base+"attn_kv.weight",b.x,b.kv,T);ds41_attn::rms(b.kv,fweight(b,base+"attn_kv_a_norm.weight"),512,T,p.eps,b.st);ds41_attn::window_store(b.kv,b.desc,256,T,bl.ratio!=0,b.st);
@@ -248,9 +255,9 @@ void ds41_layers(std::vector<CardBuf*>& cards,int T,bool batched,size_t table,co
         if(dump){each([&](CardBuf& b){ds41::hc_boundary(b.res,b.mix,{b.bo,N},{},{},nullptr,b.hc_scratch,b.err,T,p.eps,p.hc_eps,b.st);});pending=false;dump(l,cards[0]->res,D);}
     }
     // ds41 WP11b: all rows, including rejected verify rows, reseed their positions.
-    each([&](CardBuf& b){if(b.block){
-        seed_descriptors<<<1,MAXT,0,b.st>>>(b.block->seed_rows,b.ctl,b.current,batched?b.lane_rows[table]:nullptr,T);
-        b.block->seed(T);
+    each([&](CardBuf& b){if(b.draft_seed){
+        seed_descriptors<<<1,MAXT,0,b.st>>>(b.draft_rows,b.ctl,b.current,batched?b.lane_rows[table]:nullptr,T);
+        b.draft_seed->seed_from_trunk(T, b.draft_taps, b.draft_rows);
     }});
     each([&](CardBuf& b){if(sp.head){ds41::head_collapse(b.res,b.mix,{pending?b.bo:nullptr,N},{fweight(b,"output_norm.weight"),b.hfin,b.xq,b.tq,b.td},b.hc_scratch,b.err,T,p.eps,b.st);const auto& c=p.cards[b.logical];q8s_gemv(qweight(weight(b,"output.weight")),c.v1-c.v0,N,b.xq,b.head_logits,c.v1-c.v0,T,b.st);argmax(b.head_logits,c.v1-c.v0,T,c.v0,b.best_v,b.best_i,b.am_keys,b.err,b.st);}else {
         if(pending)ds41::hc_boundary(b.res,b.mix,{b.bo,N},{},{},nullptr,b.hc_scratch,b.err,T,p.eps,p.hc_eps,b.st);

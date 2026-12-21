@@ -15,6 +15,7 @@
 #include <cstring>
 #include <fstream>
 #include <functional>
+#include <limits>
 #include <stdexcept>
 #include <string>
 #include <unistd.h>
@@ -267,6 +268,72 @@ void test_shared_load(Plan p4, Plan p6) {
     }
 }
 
+void test_draft_placement(Plan p, const Layout& main, const Plan& no_draft) {
+    const auto expect = [](bool ok, const char* msg) { ++checks; if (!ok) failed(msg); };
+    const auto refuses = [&](const auto& f, const char* msg) {
+        bool rejected = false;
+        try { f(); } catch (const std::runtime_error& e) { rejected = std::strstr(e.what(), msg) != nullptr; }
+        expect(rejected, msg);
+    };
+    expect(dspark_owner(nullptr, false, 6, 4) == -1 && dspark_owner(nullptr, true, 6, 4) == 4 &&
+               dspark_owner(nullptr, true, 4, 0) == 0, "default DSpark placement");
+    for (const char* bad : {"", "6", "-0", "-1", "+1", " 0", "0a", "3 ", "999999999999999999999"})
+        refuses([&] { dspark_owner(bad, true, 6, 4); }, "logical device in the target card set");
+    refuses([&] { dspark_owner("4", true, 4, 0); }, "logical device in the target card set");
+    refuses([&] { dspark_owner("0", false, 6, 4); }, "requires FNX_DSPARK");
+    // Only the small work buffers depend on lane count. Use a synthetic scratch size in this CPU planner test;
+    // the CUDA build obtains the scratch size from the same walk that carves its scratch.
+    constexpr size_t scratch = 72 << 20;
+    for (auto& c : p.cards) c.usable -= size_t(1) << 30;
+    auto unconfigured = no_draft;
+    for (auto& c : unconfigured.cards) c.usable -= size_t(1) << 30;
+    const auto off = load_plan(unconfigured, main, 4096, 6);
+    const auto without_owner = load_plan(p, main, 4096, 6);
+    expect(!off.draft.enabled() && off.resident == without_owner.resident, "draft-off residency");
+    expect(p.dspark_device_weights == 9378217216ull, "DSpark allocation bytes after Q8 conversion and minimum allocations");
+    for (int k = 0; k < 6; ++k)
+        expect(off.memory[k].total() == without_owner.memory[k].total() &&
+                   off.model.cards[k].fb1 == without_owner.model.cards[k].fb1, "draft-off arena sizing");
+    for (const char* setting : {"0", "1", "4"}) {
+        const int owner = dspark_owner(setting, true, 6, 4);
+        const auto load = load_plan(p, main, 4096, 6, {}, owner, scratch);
+        const auto& d = load.draft;
+        expect(d.owner == owner && d.tap_card == 4 && d.weights == p.dspark_device_weights, "owner and tap identities in allocation plan");
+        expect(load.model.stages[0].hi == 27 && load.model.stages[1].lo == 27, "draft placement preserves stage cut");
+        for (int k = 0; k < 6; ++k) {
+            const auto& c = load.model.cards[k];
+            expect(load.memory[k].total() + (k == owner ? d.reserve() : 0) <= p.cards[k].usable, "combined draft/target VRAM bound");
+            expect(c.usable == p.cards[k].usable - (k == owner ? d.reserve() : 0), "reserve taken only on allocation owner");
+        }
+        if (owner == 4) {
+            expect(load.model.cards[4].fb1 == off.model.cards[4].fb1 && load.model.stages[1].resident < off.model.stages[1].resident,
+                   "head lead control keeps its original FF split");
+        } else {
+            const auto& c = load.model.cards[owner];
+            expect(c.fb1 - c.fb0 < 26 && load.model.cards[3].fb1 == FFB && load.model.cards[4].fb1 == 36 &&
+                       load.model.stages[1].resident == off.model.stages[1].resident, "rebalance only the owner's stage");
+        }
+        const auto short_load = load_plan(p, main, 1024, 1, {}, owner, scratch);
+        expect(d.buffers - short_load.draft.buffers == 5 * DS_BLOCKS * (DS_RING * DS_WINDOW_BYTES + sizeof(void*)) &&
+                   load.memory[owner].pages > short_load.memory[owner].pages, "draft rings scale by lane and target pages by context");
+    }
+    auto tight = p;
+    const auto d = dspark_placement(tight, 4, 6, scratch);
+    tight.cards[4].usable = d.reserve();
+    refuses([&] { load_plan(tight, main, 4096, 6, {}, 4, scratch); }, "reserve exceeds usable VRAM");
+    const size_t fixed = off.memory[4].total() - off.memory[4].experts;
+    tight.cards[4].usable = d.reserve() + fixed;
+    refuses([&] { load_plan(tight, main, 4096, 6, {}, 4, scratch); }, "fixed buffers exceed usable VRAM on logical CUDA 4");
+    ++tight.cards[4].usable;
+    const auto boundary = load_plan(tight, main, 4096, 6, {}, 4, scratch);
+    expect(boundary.memory[4].total() == fixed && boundary.model.stages[1].resident == 0, "one byte past fixed budget fits without experts");
+    refuses([&] { dspark_placement(p, 6, 6, scratch); }, "invalid DSpark placement");
+    refuses([&] { dspark_placement(p, 0, 6, std::numeric_limits<size_t>::max()); }, "buffer size overflow");
+    refuses([&] { dspark_placement(unconfigured, 0, 6, scratch); }, "invalid DSpark placement");
+    p.stages.back().lo = 38;
+    refuses([&] { dspark_placement(p, 0, 6, scratch); }, "layers 37..39 on the head stage");
+}
+
 }  // namespace
 
 int main() {
@@ -286,6 +353,7 @@ int main() {
         // the three files, on four cards and on four plus two; DSpark is optional
         const Plan p4 = passes("the three files on 4 cards", us, &me, &ds, one);
         const Plan p6 = passes("the three files on 4+2 cards", us, &me, &ds, two);
+        test_draft_placement(p6, us, plan(us, &me, nullptr, two));
         test_shared_load(p4, p6);
         passes("without DSpark on 4 cards", us, &me, nullptr, one);
         passes("without DSpark on 4+2 cards", us, &me, nullptr, two);
