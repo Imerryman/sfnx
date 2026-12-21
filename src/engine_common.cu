@@ -325,6 +325,9 @@ void Engine::set_images(const std::vector<Image>& images) {
 
 void Engine::warm_graphs() {
     if (stage_busy()) throw std::runtime_error("warm_graphs: a window is in flight");
+#if FNX_DS41
+    ds41::PoolWarmup admission(*m_.ds41_rt);
+#endif
     const int was = cur_;
     std::vector<int> lanes;
     for (int i = 0; i < (int) lanes_.size(); ++i) lanes.push_back(i);
@@ -362,6 +365,9 @@ void Engine::warm_graphs() {
         reset();
     }
     use_lane(was);
+#if FNX_DS41
+    admission.finish();
+#endif
 }
 
 std::vector<long> Engine::free_vram_mib() const {
