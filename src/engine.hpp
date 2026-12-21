@@ -136,6 +136,9 @@ public:
     std::string tier_line(bool since_last = true);
 #endif
 #if FNX_DS41
+    // DS41 paired server only. After the prompt's first stage has been queued,
+    // optionally launch disjoint decoder rows. Drain them in on_prefill_chunk.
+    std::function<void(int)> on_prefill_submitted;
     // Lab callers sample only after all expert-counter writers have completed.
     ds41::PoolPhaseSnapshot pool_phase_snapshot() const;
     void trace_verify(ds41::VerifyTiming* timing) { verify_timing_ = timing; }

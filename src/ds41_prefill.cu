@@ -129,7 +129,28 @@ void Engine::prefill(const std::vector<int>& tokens,int after){
         ~PrefillPhase() { active = previous; }
     } phase{admission_prefill_};
     admission_prefill_ = true;
-    for(size_t i=0;i<tokens.size();i+=MAXT){size_t end=std::min(i+MAXT,tokens.size());window(std::vector<int>(tokens.begin()+i,tokens.begin()+end));if(on_prefill_chunk)on_prefill_chunk(int(end));}
+    for(size_t i=0;i<tokens.size();i+=MAXT){
+        const size_t end=std::min(i+MAXT,tokens.size());
+        const std::vector<int> chunk(tokens.begin()+i,tokens.begin()+end);
+        if (!on_prefill_submitted) {
+            window(chunk);
+        } else {
+            if (!staged() || !on_prefill_chunk) throw std::runtime_error("ds41 overlap: missing stages or chunk callback");
+            // This is window(chunk) split at the first-stage submission. Keep
+            // SW_VERIFY and the ordinary prefix history and graph keys intact.
+            auto& prompt = stage_launch(SW_VERIFY, {}, {}, chunk);
+            try {
+                on_prefill_submitted(int(chunk.size()));
+                stage_finish(prompt);
+                commit(int(chunk.size()));
+            } catch (const Refused& ex) {
+                // After launch neither ticket can be abandoned as a recoverable read error.
+                throw std::runtime_error(std::string("ds41 overlap: in-flight refusal: ") + ex.what());
+            }
+        }
+        if(on_prefill_chunk)on_prefill_chunk(int(end));
+        if (on_prefill_submitted && stage_busy()) throw std::runtime_error("ds41 overlap: chunk left a ticket outstanding");
+    }
 }
 std::vector<std::pair<char*,size_t>> state_pieces(CardBuf& b,const CardW&,bool mtp,int pos,bool kv,unsigned,const std::vector<int>&){
     if(mtp)throw std::runtime_error("ds41: no MTP state");
