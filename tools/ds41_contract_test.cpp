@@ -359,6 +359,7 @@ struct PairSlot {
 struct PairDecoder {
     PairEngine& e;
     std::string order;
+    std::vector<std::vector<int>> launches;
     struct Pending { unsigned ticket; std::vector<int> limits; };
     struct Result { bool eos; };
     void fit(const std::vector<PairLane*>& lanes, const std::vector<int>& limits) {
@@ -368,6 +369,7 @@ struct PairDecoder {
     Pending launch(const std::vector<PairLane*>& lanes, const std::vector<int>& limits) {
         std::vector<int> ids;
         for (auto* l : lanes) ids.push_back(l->lane);
+        launches.push_back(ids);
         order += "L";
         return {e.pipe.launch(ids), limits};
     }
@@ -395,6 +397,11 @@ void test_admission_progress() {
     const char* key = "FNX_DS41_ADMIT_STRIDE";
     unsetenv(key);
     expect(admission_stride(true) == 1 && admission_stride(false) == 1, "admission default");
+    for (int stride : {1, 2}) {
+        expect(pace_admission(stride, 0, false) == (stride == 2), "BGEN pace");
+        expect(!pace_admission(stride, 0, true), "BGENI pace");
+        expect(!pace_admission(stride, -1, false) && !pace_admission(stride, -1, true), "solo pace");
+    }
     for (bool pair : {false, true}) {
         for (const char* v : {"1", "2", "0", "", "-1", "3", "2x", "4294967298"}) {
             setenv(key, v, 1);
@@ -415,6 +422,14 @@ void test_admission_progress() {
         return pace.defer(done, 97, start + milliseconds(dt), slots, [&](int i) { return i == stopped; });
     };
     expect(!skip(16, 20), "first progress skipped");
+    const auto end = steady_clock::time_point::max();
+    const auto live = [](int) { return false; };
+    pace.served(steady_clock::time_point::min());
+    expect(!pace.defer(16, 97, end, slots, live), "elapsed clock range overflow");
+    pace.served(end - milliseconds(299));
+    expect(pace.defer(16, 97, end, slots, live), "threshold addition overflow");
+    pace.served(end);
+    expect(!skip(16, 100), "clock regression");
     pace.served(start);
     expect(skip(32, 299) && !skip(48, 299), "deferred twice");
     pace.served(start);
@@ -480,7 +495,7 @@ void test_paired_server() {
 
     for (int n : {3,4,5,6}) {
         PairEngine engine;
-        PairDecoder dec{engine, {}};
+        PairDecoder dec{engine, {}, {}};
         std::vector<PairSlot> slots(6);
         std::vector<int> ids{4,1,3,5,0,2};
         ids.resize(n);
@@ -530,6 +545,11 @@ void test_paired_server() {
         ids[1] = 1;
         expect(dec.order.empty() && seen.empty() && done.empty(), "fallback changed state");
         expect(step() && !engine.in_flight() && dec.order == "FFLLSS", "ticket lifecycle");
+        // Input slots 4,1,3,5,0,2 map to native lanes 1,4,2,0,5,3.
+        std::vector<std::vector<int>> groups{{1,2}, {4,0}};
+        if (n >= 5) groups[0].push_back(5);
+        if (n == 6) groups[1].push_back(3);
+        expect(dec.launches == groups, "wrong membership of paired tickets");
         expect(done == std::vector<int>({4,1}) && (int) seen.size() == n+1, "EOS and cap accounting");
         std::vector<int> order{4,3,3};
         if (n >= 5) order.push_back(0);

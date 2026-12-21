@@ -26,6 +26,11 @@ inline int admission_stride(bool pair) {
     return (int) value;
 }
 
+// Use the wire command's image flag even when the embeddings file was empty.
+inline bool pace_admission(int stride, int slot, bool images) {
+    return stride == 2 && slot >= 0 && !images;
+}
+
 // Per BGEN prompt read. Only the optional decode callback can be deferred. Always report PP and
 // handle the reader's interrupts first. A single extension costs at most one more prefill chunk.
 // The time threshold is a decision at a chunk boundary, not a bound on response gaps.
@@ -41,8 +46,9 @@ public:
 
     template <class Slots, class Stopped>
     bool defer(int done, int total, Clock::time_point now, const Slots& slots, Stopped stopped) {
+        constexpr auto limit = std::chrono::ceil<Clock::duration>(std::chrono::milliseconds(300));
         const bool eligible = recent_ && done > 0 && total > 1 && done < total - 1 && now >= last_ &&
-                              now - last_ < std::chrono::milliseconds(300);
+                              (last_ > Clock::time_point::max() - limit || now < last_ + limit);
         recent_ = false;
         if (!eligible) return false;
         bool active = false;

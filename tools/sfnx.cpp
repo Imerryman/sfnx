@@ -768,9 +768,10 @@ struct Server {
     // a prompt read's progress for request seq: PP, the end of the read on STOP, on BYIELD or BSTOP for this slot (a
     // batch read; slot -1, a solo read, ends on a BYIELD it can give way to), the decoding slots' windows. A decoding
     // window that finds no room is no failure of the read's request: it ends the engine, as it does outside a read
-    std::function<void(int, int)> progress(int slot, long seq) {
+    std::function<void(int, int)> progress(int slot, long seq, [[maybe_unused]] bool images = false) {
 #if FNX_DS41
-        return [this, slot, seq, pace = fnx::ds41::AdmissionProgress{}](int done, int total) mutable {
+        const bool paced = fnx::ds41::pace_admission(admit_stride, slot, images);
+        return [this, slot, seq, paced, pace = fnx::ds41::AdmissionProgress{}](int done, int total) mutable {
 #else
         return [this, slot, seq](int done, int total) {
 #endif
@@ -779,7 +780,6 @@ struct Server {
             if (slot >= 0 ? in.yielded(slot, seq) || in.bstopped(slot, seq) : solo_yield_to(seq) >= 0) throw Interrupted{done};
             if (!any_decoding()) return;
 #if FNX_DS41
-            const bool paced = admit_stride == 2 && slot >= 0;
             if (paced && pace.defer(done, total, std::chrono::steady_clock::now(), slots,
                                     [&](int i) { return slot_stopped(i); })) {
                 std::fprintf(stderr, "sfnx: slot %d deferred decode at prompt row %d of %d\n", slot, done, total);
@@ -917,7 +917,7 @@ struct Server {
         save_routes();
     }
 
-    void admit(const GenReq& r) {
+    void admit(const GenReq& r, bool images) {
         if (r.slot < 0 || r.slot >= (int) slots.size() || !slots[(size_t) r.slot].free()) {
             say("ERR BGEN: no such free slot " + std::to_string(r.slot) + " (--batch " + std::to_string(slots.size()) + ")");
             return;
@@ -1003,7 +1003,7 @@ struct Server {
                                  i, donor_tokens, e.free_pages());
                 }
             }
-            s.read(r.ids, st, progress(i, r.seq), r.hints);
+            s.read(r.ids, st, progress(i, r.seq, images), r.hints);
             st.prompt_ms += clone_ms;   // the copy is part of this request's prompt cost (0 when no clone ran)
             reading = -1;
         } catch (const Interrupted& it) {
@@ -1104,7 +1104,7 @@ struct Server {
                 say(std::string("ERR ") + ex.what());
                 continue;
             }
-            if (batch) admit(r);
+            if (batch) admit(r, images);
             else solo(r);
         }
     }
