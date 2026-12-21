@@ -10,15 +10,18 @@ import threading
 import time
 import unittest
 from typing import Any
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from cases import CANCEL, MAYA, ORIGINAL, PLANS, RECOVERY, RETRIEVAL, encode, sha
-from client import endpoint, freeze, request, save
+from client import endpoint, exchange, freeze, request, run, save
 from evidence import compare, load_collection, probe, read, verified_cancel
 from grade import Observations, evaluate, extract, grade
-from native import CAPTURE_FILES, CHECKPOINT
+from loopback import origin_url, process_start_ticks, verify_peer
+from native import CAPTURE_FILES, CHECKPOINT, RECOVERY_PEER_FIELDS
 from sse import Stream, capture, decode_rate
 
+FIXTURE_ORIGIN = ("127.0.0.1", 3921)
 MODEL = "deepseek-v4.1-flash-1214-ud-q4_k_xl"
 VALID = b"""def merge_intervals(intervals):
     out = []
@@ -127,6 +130,7 @@ class Workload(unittest.TestCase):
     def test_loopback_only(self):
         self.assertEqual(endpoint("http://127.0.0.1:3921"), ("127.0.0.1", 3921))
         self.assertEqual(endpoint("http://[::1]:3921/"), ("::1", 3921))
+        self.assertEqual(origin_url(endpoint("http://[0:0:0:0:0:0:0:1]:03921/")), "http://[::1]:3921")
         for bad in (
             "http://localhost:3921",
             "http://192.168.2.7:3921",
@@ -170,6 +174,159 @@ class Framing(unittest.TestCase):
         self.assertEqual(kind, "client-disconnected")
         self.assertNotIn(b"[DONE]", data)
         self.assertIsNone(stream.result["usage"])
+
+    def test_recovery_post_requires_actual_accepted_socket_owner(self):
+        posts = []
+
+        class Stub(http.server.BaseHTTPRequestHandler):
+            def do_POST(self):
+                posts.append(self.path)
+                self.send_response(200)
+                self.end_headers()
+
+            def log_message(self, *args):
+                pass
+
+        with http.server.ThreadingHTTPServer(("127.0.0.1", 0), Stub) as stub:
+            thread = threading.Thread(target=stub.serve_forever, kwargs={"poll_interval": 0.02})
+            thread.start()
+            try:
+                origin = ("127.0.0.1", stub.server_address[1])
+                own_pid = os.getpid()
+                from_pid = os.getppid()
+                lease = dict(
+                    http_origin=origin_url(origin),
+                    frontend_pid=own_pid,
+                    frontend_start_ticks=process_start_ticks(own_pid),
+                    model_pid=own_pid,
+                    model_start_ticks=process_start_ticks(own_pid),
+                )
+                wrong = lease | {
+                    "frontend_pid": from_pid,
+                    "frontend_start_ticks": process_start_ticks(from_pid),
+                }
+                with self.assertRaises((TimeoutError, PermissionError)):
+                    with exchange(
+                        origin,
+                        "/v1/chat/completions",
+                        time.monotonic_ns() + 180_000_000,
+                        b"{}",
+                        lambda sock, deadline: verify_peer(sock, wrong, deadline),
+                    ):
+                        self.fail("POST reached an unrelated frontend")
+                self.assertEqual(posts, [])
+                with exchange(
+                    origin,
+                    "/v1/chat/completions",
+                    time.monotonic_ns() + 1_000_000_000,
+                    b"{}",
+                    lambda sock, deadline: verify_peer(sock, lease, deadline),
+                ) as (response, _):
+                    self.assertEqual(response.status, 200)
+                    response.read()
+                self.assertEqual(posts, ["/v1/chat/completions"])
+            finally:
+                stub.shutdown()
+                thread.join()
+
+    def test_raw_and_leased_recovery_use_distinct_capture_paths(self):
+        posts = []
+
+        class Stub(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                if self.path == "/health":
+                    body = encode(
+                        {
+                            "service": "sfnx",
+                            "status": "ok",
+                            "loaded": True,
+                            "model": MODEL,
+                            "max_context": 4096,
+                        }
+                    )
+                else:
+                    body = encode({"data": [{"id": MODEL, "meta": {"n_ctx": 4096, "thinking_off": True}}]})
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_POST(self):
+                posts.append(self.path)
+                self.rfile.read(int(self.headers["Content-Length"]))
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.end_headers()
+                self.wfile.write(wire(RECOVERY))
+
+            def log_message(self, *args):
+                pass
+
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            http.server.ThreadingHTTPServer(("127.0.0.1", 0), Stub) as stub,
+        ):
+            thread = threading.Thread(target=stub.serve_forever, kwargs={"poll_interval": 0.02})
+            thread.start()
+            try:
+                out = Path(tmp) / "raw"
+                args = SimpleNamespace(
+                    base_url=origin_url(("127.0.0.1", stub.server_address[1])),
+                    deadline_ns=time.monotonic_ns() + 2_000_000_000,
+                    scenario="marker-after-cancel",
+                    model=MODEL,
+                    context=4096,
+                    out=out,
+                    raw_recovery=False,
+                    seed_run=None,
+                    repeat_run=None,
+                    cancel_run=None,
+                    native=None,
+                    oracle=None,
+                    receipt=None,
+                    lease=None,
+                )
+                with self.assertRaisesRegex(ValueError, "leased recovery requires"):
+                    run(args)
+                self.assertEqual(posts, [])
+                args.raw_recovery = True
+                self.assertEqual(run(args), 0)
+                self.assertEqual(posts, ["/v1/chat/completions"])
+                self.assertEqual(read(out / "plan.json")["recovery"]["mode"], "raw-diagnostic")
+                self.assertEqual(probe(out)["status"], "UNVERIFIED")
+                fixture = NativeFixture(Path(tmp), "cancel")
+                fixture.lease["http_origin"] = args.base_url
+                args.seed_run, _, key = fixture.capture("cache-seed", RETRIEVAL, 1000, creation=CHECKPOINT)
+                args.repeat_run, _, _ = fixture.capture(
+                    "cache-repeat", RETRIEVAL, 2000, cached=CHECKPOINT, origin=key
+                )
+                args.cancel_run, _, _ = fixture.capture("cancel", "first", 4000)
+                args.receipt, args.native = fixture.seal()
+                args.oracle = fixture.oracle_path
+                args.lease = Path(tmp) / "active.json"
+                args.deadline_ns = time.monotonic_ns() + 2_000_000_000
+                save(
+                    args.lease,
+                    {
+                        "schema": 2,
+                        "status": "active",
+                        "lease": fixture.lease,
+                        "valid_from_ns": 100,
+                        "valid_until_ns": args.deadline_ns,
+                        "last_drained": fixture.cancel_frontier(),
+                    },
+                )
+                args.raw_recovery = False
+                args.out = Path(tmp) / "leased"
+                self.assertEqual(run(args), 0)
+                plan = read(args.out / "plan.json")
+                self.assertEqual(plan["recovery"]["cancel_fence"], fixture.cancel_frontier())
+                item = plan["groups"][0][0]
+                peer = read(args.out / item["path"] / "result.json")["http_peer"]
+                self.assertEqual(peer, {key: fixture.lease[key] for key in RECOVERY_PEER_FIELDS})
+                self.assertEqual(posts, ["/v1/chat/completions", "/v1/chat/completions"])
+            finally:
+                stub.shutdown()
+                thread.join()
 
     def test_socket_deadline_with_trickled_headers_retains_error(self):
         class Slow(http.server.BaseHTTPRequestHandler):
@@ -384,13 +541,17 @@ class NativeFixture:
         self.arm = arm
         self.oracle_path = Path(os.environ["DS41_FIXTURE_ORACLE"])
         self.oracle = read(self.oracle_path)
-        self.lease = dict(
+        self.lease: dict[str, Any] = dict(
             lease_id="fixture-lease",
             epoch="fixture-epoch",
             model=MODEL,
             context=4096,
             boot_id=Path("/proc/sys/kernel/random/boot_id").read_text().strip(),
-            model_pid=235,
+            model_pid=os.getpid(),
+            model_start_ticks=process_start_ticks(os.getpid()),
+            frontend_pid=os.getpid(),
+            frontend_start_ticks=process_start_ticks(os.getpid()),
+            http_origin=origin_url(FIXTURE_ORIGIN),
             profile_sha256="a" * 64,
         )
         self.tapes = {source: bytearray() for source in ("commands", "ipc", "checkpoint", "batch")}
@@ -456,21 +617,41 @@ class NativeFixture:
         creation=None,
         origin=None,
         transition=False,
+        batch=None,
         cancel_count=5,
         slot=0,
         lane=0,
     ):
         run = self.root / scenario
+        recovery = None
+        if scenario.endswith("-after-cancel"):
+            recovery = {"mode": "leased", "cancel_fence": self.cancel_frontier()}
         plan = (
             read(run / "plan.json")
             if run.exists()
-            else freeze(run, MODEL, scenario, self.lease["context"], lease=self.lease)
+            else freeze(
+                run,
+                MODEL,
+                scenario,
+                self.lease["context"],
+                lease=self.lease,
+                http_origin=self.lease["http_origin"],
+                recovery=recovery,
+            )
         )
         item = plan["groups"][0][lane]
         path = run / item["path"]
         rid = f"http-{scenario}" + (f"-{lane}" if lane else "")
         ids = self.oracle["input_ids"][item["prompt_sha256"]]
-        result = http_fixture(path, item, wire(text, cached=cached, prompt=len(ids), rid=rid), start)
+        result = http_fixture(
+            path,
+            item,
+            wire(text, cached=cached, prompt=len(ids), rid=rid, produced=1 if batch == "declined" else 3),
+            start,
+        )
+        if recovery:
+            result["http_peer"] = {key: self.lease[key] for key in RECOVERY_PEER_FIELDS}
+            save(path / "result.json", result)
         save(run / "summary.json", {"status": "captured"})
         prior = self.captures.get(scenario, {}).get("lanes", {})
         self.captures[scenario] = {
@@ -497,15 +678,18 @@ class NativeFixture:
         bound = (rid, "native-" + scenario, start, slot)
         join = self.event("join", start + 1, bound, previous_join=None)
         options = "seed=42 " + ("" if item["checkpoint_writes"] else "ckpt=0 ")
+        op = f"BGEN {slot}" if batch else "GEN"
         gen = self.event(
             "command",
             start + 2,
             bound,
             source="commands",
-            raw=f"GEN {item['cap']} {options}" + ",".join(map(str, ids)),
+            raw=f"{op} {item['cap']} {options}" + ",".join(map(str, ids)),
         )
         targets = list(range(7, 7 + cancel_count)) if item["disconnect"] else [4, 5, 1]
-        first_count = 1 if transition else len(targets)
+        if batch == "declined":
+            targets = [1]
+        first_count = 1 if transition or batch else len(targets)
         first_refs = [
             self.event("target", start + 3 + i, bound, source="ipc", raw=f"T {tok}")
             for i, tok in enumerate(targets[:first_count])
@@ -514,7 +698,9 @@ class NativeFixture:
         if item["disconnect"]:
             stop = self.event("stop", result["disconnect_ns"] + 1, bound, source="commands", raw="STOP")
         finish = "cancel" if item["disconnect"] or transition else "stop"
-        terminal_ns = result["disconnect_ns"] + 3 if item["disconnect"] else start + 102
+        if batch == "admitted":
+            finish = "length"
+        terminal_ns = result["disconnect_ns"] + 3 if item["disconnect"] else start + (5 if batch else 102)
         done = self.event(
             "done",
             terminal_ns,
@@ -560,6 +746,24 @@ class NativeFixture:
                     batch_done=done,
                 )
             )
+        elif batch:
+            next_bound = bound
+            admitted = batch == "admitted"
+            admission = self.event(
+                "admission", start + 6, bound, source="ipc", raw=f"BADM {slot} {int(admitted)}"
+            )
+            legs[0]["admission"] = admission
+            done = admission
+            if admitted:
+                legs[0]["targets"] += [
+                    self.event("target", start + 140 + offset, bound, source="ipc", raw=f"BT {slot} {tok}")
+                    for offset, tok in enumerate(targets[1:])
+                ]
+                done = self.event(
+                    "batch-done", start + 150, bound, source="ipc", raw=f"BDONE {slot} 3 stop 2.0 0 0 2"
+                )
+                legs[0]["batch_done"] = done
+                terminal_ns = start + 150
         else:
             next_bound = bound
         row = dict(
@@ -578,8 +782,34 @@ class NativeFixture:
         self.requests[rid] = row
         return run, rid, bound
 
+    def cancel_frontier(self):
+        rid = "http-cancel"
+        ref = self.requests[rid]["fence"]
+        event = next(event for event in self.events if event["id"] == ref)
+        return {"phase": "cancel", "http_id": rid, "fence_ref": ref, "fence_ns": event["monotonic_ns"]}
+
+    def add_batch_window(self, tick, *owners):
+        ref = self.event(
+            "batch-window",
+            tick,
+            source="batch",
+            raw=encode({"owners": owners, "monotonic_ns": tick, "epoch": self.lease["epoch"]}).decode(),
+        )
+        self.batch_windows = [ref]
+        return ref
+
     def seal(self):
         assert self.first is not None
+        for source in ("commands", "ipc"):
+            original = self.tapes[source]
+            ordered = bytearray()
+            observations = [event for event in self.events if event.get("source") == source]
+            for event in sorted(observations, key=lambda event: event["monotonic_ns"]):
+                begin, end = event["range"]
+                new_begin = len(ordered)
+                ordered.extend(original[begin:end])
+                event["range"] = [new_begin, len(ordered)]
+            self.tapes[source] = ordered
         events = b"".join(encode(event) + b"\n" for event in self.events)
         tapes = {}
         for name, content in (("events", events), *self.tapes.items()):
@@ -627,39 +857,80 @@ class NativeFixture:
 
 
 class NativeProof(unittest.TestCase):
+    def authorize_fixture(self, f, seed, repeat, cancel, origin=FIXTURE_ORIGIN, active_changes=None):
+        receipt, native = f.seal()
+        live = f.root / "live.json"
+        deadline = time.monotonic_ns() + 5_000_000_000
+        save(
+            live,
+            dict(
+                schema=2,
+                status="active",
+                lease=f.lease,
+                valid_from_ns=100,
+                valid_until_ns=deadline + 1_000_000_000,
+                last_drained=f.cancel_frontier(),
+            )
+            | (active_changes or {}),
+        )
+        return verified_cancel(
+            seed, repeat, cancel, native, f.oracle_path, receipt, live, origin, MODEL, 4096, deadline
+        )
+
     def test_fence_and_exact_native_cancel_count_in_current_lease(self):
         for count in (4, 5):
             with self.subTest(count=count), tempfile.TemporaryDirectory() as tmp:
                 f = NativeFixture(Path(tmp), "cancel")
-                f.capture("cache-seed", RETRIEVAL, 1000, creation=CHECKPOINT)
-                run, rid, _ = f.capture("cancel", "first", 2000, cancel_count=count)
-                receipt, native = f.seal()
-                live = f.root / "live.json"
-                now = time.monotonic_ns()
-                deadline = now + 5_000_000_000
-                active = dict(
-                    schema=2,
-                    status="active",
-                    lease=f.lease,
-                    valid_from_ns=now - 1,
-                    valid_until_ns=deadline + 1_000_000_000,
-                )
-                save(live, active)
-                args = (run, native, f.oracle_path, receipt, live, MODEL, 4096, deadline)
+                seed, _, key = f.capture("cache-seed", RETRIEVAL, 1000, creation=CHECKPOINT)
+                repeat, _, _ = f.capture("cache-repeat", RETRIEVAL, 2000, cached=CHECKPOINT, origin=key)
+                cancel, rid, _ = f.capture("cancel", "first", 4000, cancel_count=count)
                 if count == 4:
                     with self.assertRaisesRegex(ValueError, "exactly five"):
-                        verified_cancel(*args)
+                        self.authorize_fixture(f, seed, repeat, cancel)
                 else:
-                    self.assertEqual(verified_cancel(*args), f.lease)
-                    save(live, active | {"lease": f.lease | {"epoch": "another-epoch"}})
-                    with self.assertRaisesRegex(ValueError, "another lease"):
-                        verified_cancel(*args)
-                    save(live, active)
+                    self.assertEqual(
+                        self.authorize_fixture(f, seed, repeat, cancel), (f.lease, f.cancel_frontier())
+                    )
                     fence = next(event for event in f.events if event["id"] == f.requests[rid]["fence"])
                     fence["owner"] = "wrong-native-owner"
-                    f.seal()
                     with self.assertRaisesRegex(ValueError, "UNVERIFIED"):
-                        verified_cancel(*args)
+                        self.authorize_fixture(f, seed, repeat, cancel)
+
+    def test_recovery_rejects_wrong_origin_pid_missing_repeat_and_stale_phase(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            f = NativeFixture(Path(tmp), "cancel")
+            seed, _, key = f.capture("cache-seed", RETRIEVAL, 1000, creation=CHECKPOINT)
+            cancel, _, _ = f.capture("cancel", "first", 4000)
+            with self.assertRaisesRegex(ValueError, "seed, repeat and cancel only"):
+                self.authorize_fixture(f, seed, seed, cancel)
+            repeat, _, _ = f.capture("cache-repeat", RETRIEVAL, 2000, cached=CHECKPOINT, origin=key)
+            with self.assertRaisesRegex(ValueError, "POST origin"):
+                self.authorize_fixture(f, seed, repeat, cancel, ("127.0.0.1", 3922))
+            for key in ("model_pid", "frontend_pid"):
+                with self.subTest(pid=key), self.assertRaisesRegex(ValueError, "another lease"):
+                    self.authorize_fixture(
+                        f,
+                        seed,
+                        repeat,
+                        cancel,
+                        active_changes={"lease": f.lease | {key: int(f.lease[key]) + 1}},
+                    )
+            last_drained = f.cancel_frontier() | {"phase": "cache-repeat"}
+            with self.assertRaisesRegex(ValueError, "not the current lease phase"):
+                self.authorize_fixture(f, seed, repeat, cancel, active_changes={"last_drained": last_drained})
+            with self.assertRaisesRegex(ValueError, "predates the current active lease"):
+                self.authorize_fixture(f, seed, repeat, cancel, active_changes={"valid_from_ns": 1001})
+            with self.assertRaisesRegex(ValueError, "differs from the leased HTTP origin or phase"):
+                self.authorize_fixture(f, seed, seed, cancel)
+
+    def test_cancel_cannot_precede_repeat_fence(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            f = NativeFixture(Path(tmp), "cancel")
+            seed, _, key = f.capture("cache-seed", RETRIEVAL, 1000, creation=CHECKPOINT)
+            repeat, _, _ = f.capture("cache-repeat", RETRIEVAL, 4000, cached=CHECKPOINT, origin=key)
+            cancel, _, _ = f.capture("cancel", "first", 2000)
+            with self.assertRaisesRegex(ValueError, "predates the repeat fence"):
+                self.authorize_fixture(f, seed, repeat, cancel)
 
     def test_joined_gen_bgen_and_observed_native_metrics(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -683,29 +954,50 @@ class NativeProof(unittest.TestCase):
             f.requests[rid]["generations"][1]["join"] = "absent"
             self.assertEqual(probe(run, collection=f.collection())["status"], "UNVERIFIED")
 
-    def test_parallel_requires_observed_batch_window(self):
+    def test_two_overlapping_gen_legs_are_not_native_batch(self):
         with tempfile.TemporaryDirectory() as tmp:
             f = NativeFixture(Path(tmp), "quality")
             run, _, first = f.capture("lanes-2", "code", 1000, lane=0, slot=0)
             _, _, second = f.capture("lanes-2", "code", 1001, lane=1, slot=1)
-            self.assertEqual(probe(run, collection=f.collection())["status"], "UNVERIFIED")
-            tick = 1010
-            ref = f.event(
-                "batch-window",
-                tick,
-                source="batch",
-                raw=encode(
-                    {"owners": [first, second], "monotonic_ns": tick, "epoch": f.lease["epoch"]}
-                ).decode(),
-            )
-            f.batch_windows = [ref]
+            f.add_batch_window(1010, first, second)
             verdict = probe(run, collection=f.collection())
-            self.assertEqual(verdict["status"], "PASS")
-            self.assertEqual(verdict["native_batch_window"]["ref"], ref)
+            self.assertEqual(verdict["status"], "UNVERIFIED")
+            self.assertIsNone(verdict["native_batch_window"])
+            self.assertEqual(
+                [row["native_generation_modes"] for row in verdict["requests"]], [["GEN"], ["GEN"]]
+            )
             (group,) = verdict["native_group_metrics"]
             self.assertEqual(group["native_target_count"], 6)
             self.assertAlmostEqual(group["native_common_span_decode_tps"], 4e9 / 3)
             self.assertEqual(group["native_jain_decode_fairness"], 1.0)
+
+    def test_batch_window_requires_each_admission_and_strict_time_bounds(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            f = NativeFixture(Path(tmp), "quality")
+            run, _, first = f.capture("lanes-2", "code", 1000, lane=0, slot=0, batch="admitted")
+            _, _, second = f.capture("lanes-2", "code", 1010, lane=1, slot=1, batch="admitted")
+            self.assertIsNone(probe(run, collection=f.collection())["native_batch_window"])
+            for tick in (1015, 1016, 1150, 1151):
+                f.add_batch_window(tick, first, second)
+                with self.subTest(tick=tick):
+                    self.assertEqual(probe(run, collection=f.collection())["status"], "UNVERIFIED")
+            ref = f.add_batch_window(1130, first, second)
+            verdict = probe(run, collection=f.collection())
+            self.assertEqual(verdict["status"], "PASS")
+            self.assertEqual(verdict["native_batch_window"]["ref"], ref)
+            self.assertEqual(
+                [row["native_generation_modes"] for row in verdict["requests"]],
+                [["BGEN+BADM+BDONE"], ["BGEN+BADM+BDONE"]],
+            )
+        for kind in (None, "declined"):
+            with self.subTest(second_kind=kind), tempfile.TemporaryDirectory() as tmp:
+                f = NativeFixture(Path(tmp), "quality")
+                run, _, first = f.capture("lanes-2", "code", 1000, lane=0, slot=0, batch="admitted")
+                _, _, second = f.capture("lanes-2", "code", 1010, lane=1, slot=1, batch=kind)
+                f.add_batch_window(1020, first, second)
+                verdict = probe(run, collection=f.collection())
+                self.assertEqual(verdict["status"], "UNVERIFIED")
+                self.assertIsNone(verdict["native_batch_window"])
 
     def test_complete_warm_and_cancelled_epochs(self):
         for arm in ("seed-no-cancel", "cancel"):

@@ -5,7 +5,6 @@ import argparse
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, suppress
 import http.client
-import ipaddress
 import json
 import os
 from pathlib import Path
@@ -13,9 +12,10 @@ import socket
 from statistics import mean
 import threading
 import time
-from urllib.parse import urlsplit
 
 from cases import BASE, BUDGET_S, PLANS, encode, sha
+from loopback import endpoint as endpoint, origin_url, verify_peer
+from native import RECOVERY_PEER_FIELDS
 from sse import Stream, capture, decode_rate, seconds
 
 
@@ -23,26 +23,6 @@ def save(path, value):
     with path.with_suffix(path.suffix + ".tmp").open("xb") as out:
         out.write(encode(value) + b"\n")
     path.with_suffix(path.suffix + ".tmp").replace(path)
-
-
-def endpoint(url: str) -> tuple[str, int]:
-    parts = urlsplit(url)
-    if (
-        parts.scheme != "http"
-        or parts.path not in ("", "/")
-        or parts.query
-        or parts.fragment
-        or parts.username is not None
-        or parts.password is not None
-        or parts.port is None
-        or not parts.hostname
-        or "%" in parts.hostname
-        or not ipaddress.ip_address(parts.hostname).is_loopback
-    ):
-        raise ValueError("use an explicit numeric loopback HTTP origin with a port")
-    if not parts.port:
-        raise ValueError("port must be nonzero")
-    return parts.hostname, parts.port
 
 
 def remaining(deadline_ns):
@@ -53,7 +33,7 @@ def remaining(deadline_ns):
 
 
 @contextmanager
-def exchange(origin: tuple[str, int], path, deadline_ns, body=None):
+def exchange(origin: tuple[str, int], path, deadline_ns, body=None, authorize=None):
     connection = http.client.HTTPConnection(*origin, timeout=remaining(deadline_ns))
     try:
         connection.connect()
@@ -74,6 +54,8 @@ def exchange(origin: tuple[str, int], path, deadline_ns, body=None):
                 if body is not None:
                     headers["Content-Type"] = "application/json"
                     headers["Accept"] = "text/event-stream"
+                if authorize is not None:
+                    authorize(sock, deadline_ns)
                 connection.request("GET" if body is None else "POST", path, body, headers)
                 with connection.getresponse() as response:
                     yield response, abort
@@ -115,7 +97,7 @@ def preflight(origin, model, context, out, deadline_ns):
                     raise ValueError("loaded Model/context or thinking support differs from the caller's pin")
 
 
-def request(origin, call, item, directory, deadline_ns, ready):
+def request(origin, call, item, directory, deadline_ns, ready, authorize=None):
     stream = Stream(item["model"], call.cap)
     result = stream.result
     result.update(index=item["index"], status="request-error", native_status="UNVERIFIED")
@@ -127,7 +109,11 @@ def request(origin, call, item, directory, deadline_ns, ready):
             ready.wait(timeout=min(5, remaining(deadline_ns)))
             result["started_ns"] = time.monotonic_ns()
             body = (directory / "request.json").read_bytes()
-            with exchange(origin, "/v1/chat/completions", deadline_ns, body) as (
+
+            def bind(sock, cutoff):
+                result["http_peer"] = authorize(sock, cutoff)
+
+            with exchange(origin, "/v1/chat/completions", deadline_ns, body, bind if authorize else None) as (
                 response,
                 disconnect,
             ):
@@ -203,7 +189,7 @@ def summarize(results):
     return summary
 
 
-def freeze(out, model, scenario, context=None, deadline_ns=None, lease=None):
+def freeze(out, model, scenario, context=None, deadline_ns=None, lease=None, http_origin=None, recovery=None):
     out.mkdir(mode=0o700)
     plan = {
         "scenario": scenario,
@@ -216,6 +202,10 @@ def freeze(out, model, scenario, context=None, deadline_ns=None, lease=None):
     }
     if lease is not None:
         plan["lease"] = lease
+    if http_origin is not None:
+        plan["http_origin"] = http_origin
+    if recovery is not None:
+        plan["recovery"] = recovery
     for group, calls in enumerate(PLANS[scenario]):
         items = []
         for lane, call in enumerate(calls):
@@ -251,21 +241,48 @@ def freeze(out, model, scenario, context=None, deadline_ns=None, lease=None):
 def run(args):
     origin = endpoint(args.base_url)
     remaining(args.deadline_ns)
-    lease = None
+    lease = recovery = authorize = None
     if args.scenario.endswith("-after-cancel"):
-        from evidence import verified_cancel
+        if args.raw_recovery:
+            recovery = {"mode": "raw-diagnostic"}
+        else:
+            from evidence import active_recovery_lease, verified_cancel
 
-        lease = verified_cancel(
-            args.cancel_run,
-            args.native,
-            args.oracle,
-            args.receipt,
-            args.lease,
-            args.model,
-            args.context,
-            args.deadline_ns,
-        )
-    plan = freeze(args.out, args.model, args.scenario, args.context, args.deadline_ns, lease)
+            lease, frontier = verified_cancel(
+                args.seed_run,
+                args.repeat_run,
+                args.cancel_run,
+                args.native,
+                args.oracle,
+                args.receipt,
+                args.lease,
+                origin,
+                args.model,
+                args.context,
+                args.deadline_ns,
+            )
+            recovery = {"mode": "leased", "cancel_fence": frontier}
+
+            def authorize(sock, cutoff):
+                active, receipt = active_recovery_lease(args.lease, origin, args.model, args.context, cutoff)
+                if active != lease or receipt.get("last_drained") != frontier:
+                    raise ValueError("recovery lease or drained cancel phase changed before POST")
+                verify_peer(sock, active, cutoff)
+                current, receipt = active_recovery_lease(args.lease, origin, args.model, args.context, cutoff)
+                if current != lease or receipt.get("last_drained") != frontier:
+                    raise ValueError("recovery lease or drained cancel phase changed before POST")
+                return {key: active[key] for key in RECOVERY_PEER_FIELDS}
+
+    plan = freeze(
+        args.out,
+        args.model,
+        args.scenario,
+        args.context,
+        args.deadline_ns,
+        lease,
+        origin_url(origin),
+        recovery,
+    )
     try:
         preflight(origin, args.model, args.context, args.out, args.deadline_ns)
     except (
@@ -328,12 +345,19 @@ def main():
     parser.add_argument("--base-url")
     parser.add_argument("--context", type=int)
     parser.add_argument("--deadline-ns", type=int, help="absolute time.monotonic_ns() on this host")
+    parser.add_argument("--seed-run", type=Path)
+    parser.add_argument("--repeat-run", type=Path)
     parser.add_argument("--cancel-run", type=Path)
     parser.add_argument("--native", type=Path)
     parser.add_argument("--oracle", type=Path)
     parser.add_argument("--receipt", type=Path)
     parser.add_argument("--lease", type=Path)
+    parser.add_argument(
+        "--raw-recovery", action="store_true", help="capture an unqualified after-cancel diagnostic"
+    )
     args = parser.parse_args()
+    if args.raw_recovery and not args.scenario.endswith("-after-cancel"):
+        parser.error("--raw-recovery applies only to after-cancel scenarios")
     if not args.model.strip():
         parser.error("model ID is required")
     os.umask(0o077)

@@ -107,7 +107,8 @@ capture marker-warm
 capture cache-seed
 capture cache-repeat
 capture cancel
-capture marker-after-cancel --cancel-run "$OUT/cancel" \
+capture marker-after-cancel --seed-run "$OUT/cache-seed" \
+    --repeat-run "$OUT/cache-repeat" --cancel-run "$OUT/cancel" \
     --native "$OUT/native.json" --oracle "$ORACLE" \
     --receipt "$OUT/collection.json" --lease "$ACTIVE_LEASE"
 ```
@@ -123,17 +124,27 @@ must carry `ckpt=0` for calls that disable writes. Such calls can still read an
 existing checkpoint or a live prefix.
 
 The cancel phase closes on the first visible SSE event, reproducing the R5
-trigger. The after-cancel request requires a parent collection receipt covering
-the cancel capture and a current active lease receipt. The verifier joins the
-raw STOP or BSTOP, DONE/BDONE counts and the drained fence to the same cancelled
-generation. It requires exactly five observed target frames across the joined
-HTTP owner and binds the current lease, epoch, Model PID, boot ID, Model ID,
-profile and context before sending the next request. The recovery marker is
-always the exact string `RECOVER-LIME-284`. Every additional character fails
-the marker check. For the fallback, repeat the corresponding fresh-Model
-sequences with `ledger-cold`, `ledger-warm` and `ledger-after-cancel`. The
-verifier checks ordered fences and verifies any observed positive warm reuse
-against a source and shared prefix in the same arm.
+trigger. Leased recovery requires a passing seed and repeat, with their fences
+ordered before the cancel. The parent’s sealed pre-recovery collection covers
+these three phases in the same epoch and canonical HTTP origin. The verifier
+joins STOP or BSTOP, five observed target frames, DONE/BDONE and the drained
+cancel fence to the same owner. The active receipt must name that fence as
+its current drained phase. Immediately before sending recovery POST bytes,
+the client checks the active receipt again and verifies the accepted TCP
+socket belongs to the leased frontend PID. It also checks that the frontend
+and Model process start ticks still match the lease. A shared Model alias and
+context are insufficient to bind the destination.
+
+The recovery marker is always the exact string `RECOVER-LIME-284`. Every
+additional character fails the marker check. For the fallback, repeat the
+corresponding fresh-Model sequences with `ledger-cold`, `ledger-warm` and
+`ledger-after-cancel`. The verifier checks any observed positive warm reuse
+against a source and shared prefix in the same arm. If lease qualification
+is unavailable, the parent can explicitly collect a raw diagnostic with
+`capture marker-after-cancel --raw-recovery` or the ledger equivalent.
+This mode is recorded as `raw-diagnostic` in the capture plan and leaves
+leased recovery unverified. The existing raw interval-pair and lanes-1
+capture commands also remain available.
 
 Use the exact sealed oracle shipped with the packet. To reproduce it, run the
 pinned Python dependencies on CPU CI and a read-only checkout at
@@ -184,10 +195,19 @@ functionally graded without native qualification.
   epochs. The warm arm excludes any cancel capture.
 
 **Active lease receipt** (`--lease`) has `schema: 2`, `status: "active"`,
-`lease`, `valid_from_ns` and `valid_until_ns`. It comes from the parent’s
-currently held lease. Its interval must include the current time and the
-requested cutoff. The after-cancel client retains its lease identity in the
-capture plan for later verification.
+`lease`, `valid_from_ns`, `valid_until_ns` and `last_drained`. The validity
+interval starts with the lease and includes the seed and requested recovery
+cutoff. The `last_drained` record contains `phase: "cancel"`, `http_id`,
+`fence_ref` and `fence_ns` for the current cancel owner. For leased recovery
+all three identity objects (active receipt, collection receipt and native
+sidecar) also carry canonical numeric `http_origin`, `frontend_pid`,
+`frontend_start_ticks` and `model_start_ticks`. Use the PIDs as visible to
+the client, with process start ticks from field 22 of `/proc/<pid>/stat`.
+The client must be able to read the frontend’s Linux procfs socket table and
+file descriptors for qualified recovery. It records the canonical POST
+origin in the plan and the observed peer binding in the lane result. The
+parent provides the active receipt for the same lease and controls concurrent
+access to that endpoint.
 
 **Native sidecar** (`--native`) has `schema: 2`, the identical `lease`,
 and `requests` keyed by actual HTTP response ID. Each request has
@@ -222,8 +242,12 @@ Checkpoints and batch membership use the following observed parent traces.
 - A `batch-window` references a raw JSONL record in `batch` with `epoch`,
   `monotonic_ns` and the full `owners` array of
   `[http_id, owner, generation, slot]` for the same observed decode window.
-  The participating generations must be live at that instant and occupy
-  distinct slots.
+  Every participant must have its own observed `BGEN`, `BADM <slot> 1` and
+  `BDONE <slot> ...` with a positive batch-round count. The window timestamp
+  must be strictly between that participant’s BADM and BDONE, and all slots
+  must be distinct. The protocol comes from `tools/sfnx.cpp` lines 7–20,
+  583–590, 688–708 and 992–1005 at the source pin. The verifier reports the
+  observed generation modes even when a group window remains unverified.
 
 Native per-stream rate uses `(observed_target_count - 1) /
 (last_target_time - first_target_time)`, including EOS when emitted as a

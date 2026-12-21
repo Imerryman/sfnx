@@ -5,6 +5,7 @@ import json
 from typing import Any
 
 from cases import BASE, DS41_EOS, USER, sha
+from loopback import endpoint, origin_url
 from sse import decode_rate
 
 ORACLE_SHA256 = "ec946ebddeaf0e92192fec94698e44a126757574d54a552c316dc4bf269f72bf"
@@ -62,6 +63,26 @@ def identity(lease):
         and isinstance(fields["profile_sha256"], str)
         and len(fields["profile_sha256"]) == 64,
         "incomplete leased Model identity",
+    )
+    return fields
+
+
+RECOVERY_PEER_FIELDS = (
+    "http_origin",
+    "frontend_pid",
+    "frontend_start_ticks",
+    "model_pid",
+    "model_start_ticks",
+)
+
+
+def recovery_identity(lease):
+    fields = identity(lease) | {key: lease[key] for key in RECOVERY_PEER_FIELDS}
+    require(
+        isinstance(fields["http_origin"], str)
+        and fields["http_origin"] == origin_url(endpoint(fields["http_origin"]))
+        and all(integer(fields[key]) and fields[key] > 0 for key in RECOVERY_PEER_FIELDS[1:]),
+        "recovery lease lacks a canonical HTTP origin and process identities",
     )
     return fields
 
@@ -129,6 +150,14 @@ class Collection:
                 )
                 refs.add((source, start))
             self.events[key] = event
+
+    def recovery_lease(self):
+        bound = recovery_identity(self.receipt["lease"])
+        require(
+            recovery_identity(self.sidecar["lease"]) == bound,
+            "receipt and sidecar recovery origins or PIDs differ",
+        )
+        return bound
 
     def captured(self, run, plan, item, result):
         require(
@@ -305,6 +334,8 @@ class Collection:
         produced, prompt, cached = int(done[0]), int(done[1]), int(done[7])
         finish = done[4]
         terminal = admitted
+        batch_admission = None
+        batch_rounds = 0
         if shift:
             admission = self.get(leg["admission"], "admission", bound)
             admission_frame = self.raw(admission, "ipc").split()
@@ -329,6 +360,13 @@ class Collection:
                     and admission["range"][0] < terminal["range"][0],
                     "missing raw BDONE for this slot",
                 )
+                require(
+                    admitted["monotonic_ns"] <= admission["monotonic_ns"] <= terminal["monotonic_ns"],
+                    "BGEN admission and BDONE times are out of order",
+                )
+                batch_admission = admission
+                batch_rounds = int(batch[7])
+                agree(batch_rounds >= 0, "BDONE reports a negative batch-window count")
                 produced, finish = int(batch[2]), batch[3]
             else:
                 require(
@@ -366,6 +404,8 @@ class Collection:
             "finish": finish,
             "stop": leg.get("stop"),
             "op": op,
+            "batch_admission": batch_admission,
+            "batch_rounds": batch_rounds,
         }
 
     def match(self, run, plan, item, result, visible, reasoning) -> dict[str, Any]:

@@ -9,7 +9,16 @@ from time import monotonic_ns
 from typing import Any
 
 from cases import BASE, PLANS, encode, sha
-from native import CHECKPOINT, Collection, MissingEvidence, identity, integer, require
+from loopback import origin_url
+from native import (
+    CHECKPOINT,
+    RECOVERY_PEER_FIELDS,
+    Collection,
+    MissingEvidence,
+    integer,
+    recovery_identity,
+    require,
+)
 from sse import replay, seconds
 
 
@@ -121,8 +130,27 @@ def verify_row(run, plan, item, collection, reason):
             ):
                 collection.fresh(scenario, result["id"], result["started_ns"])
             if scenario.endswith("-after-cancel"):
-                require(plan.get("lease") is not None, "after-cancel capture lacks current lease binding")
-            checked.update(native_status="PASS", native=native, native_decode_tps=native["native_decode_tps"])
+                lease = collection.recovery_lease()
+                require(
+                    plan.get("recovery", {}).get("mode") == "leased"
+                    and recovery_identity(plan["lease"]) == lease
+                    and plan["http_origin"] == lease["http_origin"]
+                    and result.get("http_peer") == {key: lease[key] for key in RECOVERY_PEER_FIELDS},
+                    "after-cancel capture lacks an observed leased POST peer binding",
+                )
+            checked.update(
+                native_status="PASS",
+                native=native,
+                native_decode_tps=native["native_decode_tps"],
+                native_generation_modes=[
+                    "GEN"
+                    if leg["op"] == "GEN"
+                    else "BGEN+BADM+BDONE"
+                    if leg["batch_admission"] is not None
+                    else "BGEN admission only"
+                    for leg in native["generations"]
+                ],
+            )
         except (OSError, MissingEvidence, KeyError, TypeError, IndexError) as error:
             checked["native_reason"] = f"required observed evidence unavailable: {error}"
         except ValueError as error:
@@ -131,38 +159,103 @@ def verify_row(run, plan, item, collection, reason):
     return checked
 
 
-def verified_cancel(run, native_path, oracle_path, receipt_path, lease_path, model, context, deadline_ns):
-    require(
-        all((run, native_path, oracle_path, receipt_path, lease_path)),
-        "after-cancel requires --cancel-run, --native, --oracle, --receipt and --lease",
-    )
-    lease_receipt = read(lease_path)
-    lease = identity(lease_receipt["lease"])
+def active_recovery_lease(path, origin, model, context, deadline_ns):
+    receipt = read(path)
+    lease = recovery_identity(receipt["lease"])
     now = monotonic_ns()
     require(
-        lease_receipt["schema"] == 2
-        and lease_receipt["status"] == "active"
-        and all(integer(lease_receipt[key]) for key in ("valid_from_ns", "valid_until_ns"))
+        receipt["schema"] == 2
+        and receipt["status"] == "active"
+        and all(integer(receipt[key]) for key in ("valid_from_ns", "valid_until_ns"))
         and lease["boot_id"] == Path("/proc/sys/kernel/random/boot_id").read_text().strip()
-        and lease_receipt["valid_from_ns"] <= now < deadline_ns <= lease_receipt["valid_until_ns"]
+        and receipt["valid_from_ns"] <= now < deadline_ns <= receipt["valid_until_ns"]
         and (lease["model"], lease["context"]) == (model, context),
         "current parent lease is inactive or mismatched",
     )
+    require(lease["http_origin"] == origin_url(origin), "POST origin differs from the active lease origin")
+    return lease, receipt
+
+
+def cancel_frontier(row):
+    return {
+        "phase": "cancel",
+        "http_id": row["id"],
+        "fence_ref": row["native"]["fence_ref"],
+        "fence_ns": row["native"]["fence_ns"],
+    }
+
+
+def phase_at_origin(run, phase, lease):
+    plan = validated_plan(run)
+    require(
+        plan["scenario"] == phase and plan.get("http_origin") == lease["http_origin"],
+        f"{phase} capture differs from the leased HTTP origin or phase",
+    )
+    return plan
+
+
+def verified_cancel(
+    seed_run,
+    repeat_run,
+    cancel_run,
+    native_path,
+    oracle_path,
+    receipt_path,
+    lease_path,
+    origin,
+    model,
+    context,
+    deadline_ns,
+):
+    require(
+        all((seed_run, repeat_run, cancel_run, native_path, oracle_path, receipt_path, lease_path)),
+        "leased recovery requires seed, repeat, cancel, native, oracle, collection and active lease receipts",
+    )
+    lease, active = active_recovery_lease(lease_path, origin, model, context, deadline_ns)
     collection, error = load_collection(receipt_path, native_path, oracle_path)
     require(collection is not None, error)
     assert collection is not None
     require(
-        collection.lease == lease and collection.receipt["collected_ns"] <= now,
+        collection.recovery_lease() == lease and collection.receipt["collected_ns"] <= monotonic_ns(),
         "cancel receipt is from another lease or a future collection",
     )
-    plan = validated_plan(run)
-    require(plan["scenario"] == "cancel", "wrong prior cancel scenario")
-    row = verify_row(run, plan, plan["groups"][0][0], collection, None)
     require(
-        row["status"] == "PASS" and row["native"]["fence_ns"] <= now,
+        set(collection.receipt["captures"]) == {"cache-seed", "cache-repeat", "cancel"},
+        "active cancel phase requires a collection of seed, repeat and cancel only",
+    )
+    for run, phase in ((seed_run, "cache-seed"), (repeat_run, "cache-repeat"), (cancel_run, "cancel")):
+        phase_at_origin(run, phase, lease)
+    seed = prior_pass(seed_run, "cache-seed", collection)
+    repeat = prior_pass(repeat_run, "cache-repeat", collection, seed_run=seed_run)
+    require(
+        seed is not None and repeat is not None,
+        "passing seed and repeat receipts with ordered fences required",
+    )
+    assert seed is not None and repeat is not None
+    require(active["valid_from_ns"] <= seed["started_ns"], "seed phase predates the current active lease")
+    plan = validated_plan(cancel_run)
+    row = verify_row(cancel_run, plan, plan["groups"][0][0], collection, None)
+    require(
+        row["status"] == "PASS",
         f"prior cancel proof {row['status']}: {row.get('native_reason') or row.get('reason')}",
     )
-    return lease
+    require(repeat["native"]["fence_ns"] <= row["started_ns"], "cancel predates the repeat fence")
+    frontier = cancel_frontier(row)
+    require(frontier == active.get("last_drained"), "cancel fence is not the current lease phase")
+    require(
+        {seed["id"], repeat["id"], row["id"]} == collection.sidecar["requests"].keys(),
+        "collection contains owners outside the seed, repeat and cancel sequence",
+    )
+    return lease, frontier
+
+
+def prior_pass(run, scenario, collection, **kwargs):
+    if collection is None or run is None:
+        return None
+    verdict = probe(run, collection=collection, **kwargs)
+    if verdict["scenario"] == scenario and verdict["status"] == "PASS":
+        return verdict["requests"][0]
+    return None
 
 
 def same_checkpoint(created, reused):
@@ -267,7 +360,11 @@ def batch_window(collection, rows):
                 row["id"]: {
                     tuple(leg["owner"])
                     for leg in row["native"]["generations"]
-                    if leg["command_ns"] <= tick <= leg["terminal"]["monotonic_ns"]
+                    if leg["op"] == "BGEN"
+                    and leg["batch_admission"] is not None
+                    and leg["batch_rounds"] > 0
+                    and leg["terminal"]["kind"] == "batch-done"
+                    and leg["batch_admission"]["monotonic_ns"] < tick < leg["terminal"]["monotonic_ns"]
                 }
                 for row in rows
             }
@@ -286,18 +383,26 @@ def probe(
     plan = validated_plan(run)
     scenario = plan["scenario"]
 
-    def passed(prior, expected_scenario, **kwargs):
-        if collection is None or prior is None:
-            return None
-        verdict = probe(prior, collection=collection, **kwargs)
-        if verdict["scenario"] == expected_scenario and verdict["status"] == "PASS":
-            return verdict["requests"][0]
-        return None
-
     warm = scenario.endswith(("-warm", "-after-cancel"))
-    seed = passed(seed_run, "cache-seed") if warm or scenario == "cache-repeat" else None
-    repeat = passed(repeat_run, "cache-repeat", seed_run=seed_run) if warm and seed else None
-    cancelled = passed(cancel_run, "cancel") if scenario.endswith("-after-cancel") else None
+    seed = prior_pass(seed_run, "cache-seed", collection) if warm or scenario == "cache-repeat" else None
+    repeat = prior_pass(repeat_run, "cache-repeat", collection, seed_run=seed_run) if warm and seed else None
+    cancelled = prior_pass(cancel_run, "cancel", collection) if scenario.endswith("-after-cancel") else None
+    if cancelled is not None:
+        try:
+            lease = collection.recovery_lease()
+            for prior, phase in (
+                (seed_run, "cache-seed"),
+                (repeat_run, "cache-repeat"),
+                (cancel_run, "cancel"),
+            ):
+                require(prior is not None, f"missing {phase} capture for leased recovery")
+                phase_at_origin(prior, phase, lease)
+            require(
+                plan["recovery"]["cancel_fence"] == cancel_frontier(cancelled),
+                "recovery plan refers to a different cancel fence",
+            )
+        except (MissingEvidence, KeyError, TypeError, ValueError, OSError):
+            cancelled = None
     groups = []
     checked = []
     batch = None
