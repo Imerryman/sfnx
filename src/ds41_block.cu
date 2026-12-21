@@ -1,4 +1,5 @@
 #include "ds41_block.hpp"
+#include "graph_capture.hpp"
 #include "kernels.hpp"
 #include <algorithm>
 #include <cstdio>
@@ -69,18 +70,26 @@ DsBlockSource::~DsBlockSource() {
     int caller = device_;
     cudaGetDevice(&caller);
     RestoreDevice restore{caller};
-    if (tap_stream_ && cudaSetDevice(tap_device_) == cudaSuccess) {
-        cudaStreamSynchronize(tap_stream_);
-        if (taps_ready_) cudaEventDestroy(taps_ready_);
+    auto tap_status = cudaSuccess;
+    if (tap_stream_) {
+        tap_status = cudaSetDevice(tap_device_);
+        if (tap_status == cudaSuccess) tap_status = cudaStreamSynchronize(tap_stream_);
+        if (tap_status == cudaSuccess && taps_ready_) cudaEventDestroy(taps_ready_);
     }
-    if (cudaSetDevice(device_) == cudaSuccess) {
-        cudaStreamSynchronize(remote_draft_stream_ ? remote_draft_stream_ : stream_);
-        for (auto g : graphs_) if (g) cudaGraphExecDestroy(g);
-        if (remote_draft_stream_) cudaStreamDestroy(remote_draft_stream_);
-        if (seed_done_) cudaEventDestroy(seed_done_);
-        if (seed_stream_) cudaStreamDestroy(seed_stream_);
-        if (pinned_) cudaFreeHost(pinned_);
+    auto owner_status = cudaSetDevice(device_);
+    if (owner_status == cudaSuccess) owner_status = cudaStreamSynchronize(remote_draft_stream_ ? remote_draft_stream_ : stream_);
+    if (owner_status == cudaSuccess) {
+        for (auto& graph : graphs_) {
+            const auto status = destroy_graph_exec(graph);
+            if (owner_status == cudaSuccess) owner_status = status;
+        }
     }
+    if (tap_status != cudaSuccess) cuda_cleanup_fatal("cannot drain DSpark tap stream", tap_status);
+    if (owner_status != cudaSuccess) cuda_cleanup_fatal("cannot retire DSpark graphs", owner_status);
+    if (remote_draft_stream_) cudaStreamDestroy(remote_draft_stream_);
+    if (seed_done_) cudaEventDestroy(seed_done_);
+    if (seed_stream_) cudaStreamDestroy(seed_stream_);
+    if (pinned_) cudaFreeHost(pinned_);
     allocations_.clear();
     weights_.reset();
 }
@@ -163,19 +172,12 @@ std::vector<BlockDraft> DsBlockSource::draft(const std::vector<BlockRequest>& re
     const bool first = !graphs_[L];
     if(first){
         check(cudaStreamSynchronize(draft_stream),"DSpark capture sync");
-        check(cudaStreamBeginCapture(draft_stream,cudaStreamCaptureModeThreadLocal),"DSpark capture");
-        try {
-            check(cudaMemsetAsync(scratch_.err,0,4,draft_stream),"DSpark errors");
-            dspark_draft(w_,lanes,reqs_,L,tokens_,confidence_,scratch_,draft_stream);
-            top_tokens(scratch_.logits,VOCAB,L*DS_BLOCK,0,zero_,zero_,zero_,1,pen_,values_,indices_,scratch_.err,draft_stream);
-        } catch (...) {
-            cudaGraph_t failed = nullptr;
-            cudaStreamEndCapture(draft_stream, &failed);
-            if (failed) cudaGraphDestroy(failed);
-            throw;
-        }
-        cudaGraph_t graph=nullptr;check(cudaStreamEndCapture(draft_stream,&graph),"DSpark capture end");
-        auto result=cudaGraphInstantiate(&graphs_[L],graph,nullptr,nullptr,0);cudaGraphDestroy(graph);check(result,"DSpark graph");
+        GraphCapture<1> capture;
+        capture.begin(0, device_, draft_stream, cudaStreamCaptureModeThreadLocal);
+        check(cudaMemsetAsync(scratch_.err,0,4,draft_stream),"DSpark errors");
+        dspark_draft(w_,lanes,reqs_,L,tokens_,confidence_,scratch_,draft_stream);
+        top_tokens(scratch_.logits,VOCAB,L*DS_BLOCK,0,zero_,zero_,zero_,1,pen_,values_,indices_,scratch_.err,draft_stream);
+        capture.install(0, graphs_[L]);
     }
     check(cudaGraphLaunch(graphs_[L],draft_stream),"DSpark launch");
     check(cudaMemcpyAsync(ids.data(),tokens_,ids.size()*4,cudaMemcpyDeviceToHost,draft_stream),"DSpark tokens");

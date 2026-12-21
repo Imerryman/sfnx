@@ -1,6 +1,7 @@
 // The parts of the Engine (engine.hpp) that do not depend on the model, for every model's build: see engine_parts.hpp.
 #include "engine_parts.hpp"
 #include "env.hpp"
+#include "graph_capture.hpp"
 #include "pipe.hpp"
 #include "xs_units.hpp"
 
@@ -122,23 +123,6 @@ size_t graph_pick(std::vector<CardBuf::GraphSlot>& v, int T, const std::vector<i
     return at;
 }
 size_t graph_pick(std::vector<CardBuf::GraphSlot>& v, int T, const std::vector<int>& key, bool& hit) { return graph_pick(v, T, key, hit, nullptr); }
-
-void install_graph(CardBuf::GraphSlot& s, cudaGraph_t g, const std::vector<int>& key) {
-    if (s.exec) {
-        cudaGraphExecUpdateResultInfo info{};
-        if (cudaGraphExecUpdate(s.exec, g, &info) == cudaSuccess) {
-            s.key = key;
-            ck(cudaGraphDestroy(g), "graph destroy");
-            return;
-        }
-        cudaGetLastError();   // a different shape: a new executable in its place
-        ck(cudaGraphExecDestroy(s.exec), "graph exec destroy");
-        s.exec = nullptr;
-    }
-    ck(cudaGraphInstantiate(&s.exec, g, 0), "instantiate");
-    s.key = key;
-    ck(cudaGraphDestroy(g), "graph destroy");
-}
 
 // FNX_PAR_LAUNCH=1: step() and verify_rows() upload, launch and download on every card at once (CardPool), as verify()
 // does, the graph captured before the uploads when the layout has none. Off (0, the default): one card after another,
@@ -418,16 +402,23 @@ std::vector<BlockDraft> Engine::draft_block(const std::vector<int>& lanes,const 
 // ---- end ds41 WP11b
 // Every card idle before releasing graphs, block source and owned allocations.
 Engine::~Engine() {
+    cudaError_t first = cudaSuccess;
+    auto remember = [&](cudaError_t status) {
+        if (first == cudaSuccess) first = status;
+    };
     for (CardBuf* b : cb_) {
-        cudaSetDevice(b->dev);
-        cudaDeviceSynchronize();
+        auto status = cudaSetDevice(b->dev);
+        if (status == cudaSuccess) status = cudaDeviceSynchronize();
+        remember(status);
+        if (status != cudaSuccess) continue;
         for (auto* slots : {&b->win_graphs, &b->mtp_graphs, &b->batch_graphs})
             for (CardBuf::GraphSlot& s : *slots)
-                if (s.exec) cudaGraphExecDestroy(s.exec);
+                remember(destroy_graph_exec(s.exec));
         for (std::vector<CardBuf::GraphSlot>& lane : b->mtp_lane_graphs)
             for (CardBuf::GraphSlot& s : lane)
-                if (s.exec) cudaGraphExecDestroy(s.exec);
+                remember(destroy_graph_exec(s.exec));
     }
+    if (first != cudaSuccess) cuda_cleanup_fatal("cannot retire Engine graphs", first);
     block_source_.reset();
     std::vector<std::function<void()>> o = take_owned();
     for (auto it = o.rbegin(); it != o.rend(); ++it) (*it)();
@@ -871,14 +862,15 @@ std::vector<int> Engine::verify(const std::vector<int>& tokens) {
         const size_t gi = graph_pick(cb_[0]->win_graphs, T, key, hit);
         if (!hit) {   // capturing queues no work
             const auto tc = std::chrono::steady_clock::now();
-            each([&](int, CardBuf& b, const CardW&) {
-                ck(cudaStreamBeginCapture(b.st, cudaStreamCaptureModeRelaxed), "begin capture");
+            GraphCapture<NCARD> capture;
+            each([&](int c, CardBuf& b, const CardW&) {
+                capture.begin(c, b.dev, b.st);
             });
             enqueue(T, false);
-            each([&](int, CardBuf& b, const CardW&) {
-                cudaGraph_t g;
-                ck(cudaStreamEndCapture(b.st, &g), "end capture");
-                install_graph(b.win_graphs[gi], g, key);
+            each([&](int c, CardBuf& b, const CardW&) {
+                auto& graph = b.win_graphs[gi];
+                capture.install(c, graph.exec);
+                graph.key = key;
             });
             ++captures_solo;
             captures_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tc).count();
@@ -1031,7 +1023,8 @@ std::vector<int> Engine::step(const std::vector<int>& lanes, const std::vector<i
     if (!bhit) {
         const auto tc = std::chrono::steady_clock::now();
         gtab_ = bgi;
-        each([&](int, CardBuf& b, const CardW&) {
+        GraphCapture<NCARD> capture;
+        each([&](int c, CardBuf& b, const CardW&) {
             if (!b.lane_rows[bgi]) b.lane_rows[bgi] = dalloc<const int*>((size_t) LANE_ROW_COLS * MAXT);
             std::vector<const int*> rows((size_t) LANE_ROW_COLS * MAXT, nullptr);
             for (int r = 0; r < T; ++r) {
@@ -1049,13 +1042,13 @@ std::vector<int> Engine::step(const std::vector<int>& lanes, const std::vector<i
                     gdn[(size_t) (NL + l) * MAXT + r] = b.lanes[(size_t) lanes[r]].chist[(size_t) l];
                 }
             ck(cudaMemcpy(b.lane_gdn[bgi], gdn.data(), gdn.size() * sizeof(float*), cudaMemcpyHostToDevice), "lane recurrent rows");
-            ck(cudaStreamBeginCapture(b.st, cudaStreamCaptureModeRelaxed), "begin capture");
+            capture.begin(c, b.dev, b.st);
         });
         enqueue_batch(lanes);
-        each([&](int, CardBuf& b, const CardW&) {
-            cudaGraph_t g;
-            ck(cudaStreamEndCapture(b.st, &g), "end capture");
-            install_graph(b.batch_graphs[bgi], g, bkey);
+        each([&](int c, CardBuf& b, const CardW&) {
+            auto& graph = b.batch_graphs[bgi];
+            capture.install(c, graph.exec);
+            graph.key = bkey;
         });
         ++captures_batched;
         captures_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tc).count();
@@ -1259,7 +1252,8 @@ std::vector<int> Engine::verify_rows(const std::vector<int>& lanes, const std::v
     if (!hit) {
         const auto tc = std::chrono::steady_clock::now();
         gtab_ = gi;
-        each([&](int, CardBuf& b, const CardW&) {
+        GraphCapture<NCARD> capture;
+        each([&](int c, CardBuf& b, const CardW&) {
             if (!b.lane_rows[gi]) b.lane_rows[gi] = dalloc<const int*>((size_t) LANE_ROW_COLS * MAXT);
             std::vector<const int*> rows((size_t) LANE_ROW_COLS * MAXT, nullptr);
             for (int r = 0; r < T; ++r) {
@@ -1288,13 +1282,13 @@ std::vector<int> Engine::verify_rows(const std::vector<int>& lanes, const std::v
             ck(cudaMemcpy(b.lane_gdn[gi], gdn.data(), gdn.size() * sizeof(float*), cudaMemcpyHostToDevice), "lane recurrent rows");
             ck(cudaMemcpy(b.seg_ctl[gi], sctl.data(), sctl.size() * sizeof(const int*), cudaMemcpyHostToDevice), "segment ctl");
             ck(cudaMemcpy(b.seg_row0[gi], srow0.data(), srow0.size() * sizeof(int), cudaMemcpyHostToDevice), "segment rows");
-            ck(cudaStreamBeginCapture(b.st, cudaStreamCaptureModeRelaxed), "begin capture");
+            capture.begin(c, b.dev, b.st);
         });
         enqueue_rows(lanes, counts);
-        each([&](int, CardBuf& b, const CardW&) {
-            cudaGraph_t g;
-            ck(cudaStreamEndCapture(b.st, &g), "end capture");
-            install_graph(b.batch_graphs[gi], g, key);
+        each([&](int c, CardBuf& b, const CardW&) {
+            auto& graph = b.batch_graphs[gi];
+            capture.install(c, graph.exec);
+            graph.key = key;
         });
         last_capture_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tc).count();
         ++captures_batched;
@@ -1508,18 +1502,18 @@ int Engine::draft_rows(const std::vector<const float*>& src, int T, const std::v
     }
     if (!hit) {   // capturing queues no work
         const auto tc = std::chrono::steady_clock::now();
+        GraphCapture<NCARD> capture;
         for (int c = 0; c < NCARD; ++c) {
             if (!card_drafts(c)) continue;   // pipeline stages: the draft layer is its stage's cards'
             ck(cudaSetDevice(cb_[c]->dev), "set");
-            ck(cudaStreamBeginCapture(cb_[c]->st, cudaStreamCaptureModeRelaxed), "begin capture");
+            capture.begin(c, cb_[c]->dev, cb_[c]->st);
         }
         mtp_enqueue(T);
         for (size_t c = 0; c < cb_.size(); ++c) {
             if (!card_drafts((int) c)) continue;
             ck(cudaSetDevice(cb_[c]->dev), "set");
-            cudaGraph_t g;
-            ck(cudaStreamEndCapture(cb_[c]->st, &g), "end capture");
-            install_graph(*gs[c], g, key);
+            capture.install(c, gs[c]->exec);
+            gs[c]->key = key;
         }
         ++captures_draft;
         captures_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tc).count();

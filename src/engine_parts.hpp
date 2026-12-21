@@ -45,9 +45,6 @@ namespace fnx {
 
 void ck(cudaError_t e, const char* what);
 float h2f(uint16_t h);   // an fp16 bit pattern's value
-// a graph just captured into its slot: the slot's executable updated in place when it has one (the same kernels with
-// other pointers: no new memory), else instantiated; key: what it was captured for
-void install_graph(CardBuf::GraphSlot& s, cudaGraph_t g, const std::vector<int>& key);
 // MemAvailable from /proc/meminfo, in MiB (-1 if unreadable): what a failed page-locked allocation had to work with
 long host_available_mib();
 

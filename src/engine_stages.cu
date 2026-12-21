@@ -20,6 +20,7 @@
 // PIPE_ROW_BYTES) gets the code; the others' builds compile stubs, never reached (pipe.hpp refuses FNX_STAGES for them).
 #include "engine_parts.hpp"
 #include "env.hpp"
+#include "graph_capture.hpp"
 #include "pipe.hpp"
 #include "pipe_sched.hpp"
 #if FNX_MODEL_STAGES
@@ -252,6 +253,7 @@ Engine::StageWin& Engine::stage_launch(StageKind kind, const std::vector<int>& l
         const auto tc = std::chrono::steady_clock::now();
         gtab_ = w.gi;
         const RowSegs sg = row_segs(counts);
+        GraphCapture<NCARD> capture;
         for (int c = 0; c < NCARD; ++c) {
             CardBuf& b = *cb_[c];
             ck(cudaSetDevice(b.dev), "set");
@@ -305,16 +307,17 @@ Engine::StageWin& Engine::stage_launch(StageKind kind, const std::vector<int>& l
                 ck(cudaMemcpy(b.seg_ctl[gi], sctl.data(), sctl.size() * sizeof(const int*), cudaMemcpyHostToDevice), "segment ctl");
                 ck(cudaMemcpy(b.seg_row0[gi], srow0.data(), srow0.size() * sizeof(int), cudaMemcpyHostToDevice), "segment rows");
             }
-            ck(cudaStreamBeginCapture(b.st, cudaStreamCaptureModeRelaxed), "begin capture");
+            capture.begin(c, b.dev, b.st);
         }
         if (kind == SW_VERIFY) enqueue(T, false);
         else if (kind == SW_STEP) enqueue_batch(lanes);
         else enqueue_rows(lanes, counts);
-        for (CardBuf* b : cb_) {
-            ck(cudaSetDevice(b->dev), "set");
-            cudaGraph_t g;
-            ck(cudaStreamEndCapture(b->st, &g), "end capture");
-            install_graph((win ? b->win_graphs : b->batch_graphs)[w.gi], g, key);
+        for (int c = 0; c < NCARD; ++c) {
+            CardBuf& b = *cb_[c];
+            ck(cudaSetDevice(b.dev), "set");
+            auto& graph = (win ? b.win_graphs : b.batch_graphs)[w.gi];
+            capture.install(c, graph.exec);
+            graph.key = key;
         }
         w.capture_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tc).count();
         (win ? captures_solo : captures_batched) += 1;
