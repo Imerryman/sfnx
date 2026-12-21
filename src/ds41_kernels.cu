@@ -755,7 +755,7 @@ __global__ void __launch_bounds__(H_THREADS) k_ffn_h(FfnArgs a) {
 }
 
 // down: block (rpb output rows, job): the job's h rows in shared memory (dynamic: TT x the slice's blocks), then groups
-// of gs lanes (gs >= the slice's blocks where it can: 8, 16 or 32) each four output rows at a time, a lane a K block,
+// of gs lanes (gs >= the slice's blocks where it can: 8, 16 or 32) each two (tiled) or four output rows at a time, a lane a K block,
 // every weight block decoded once for the job's rows; a group's sum in a fixed tree. rpb (32, 64 or 128) by the
 // launch's jobs: few jobs (a one-row window, the shared expert) take more, smaller blocks
 constexpr int DN_THREADS = 256, DN_WARPS = DN_THREADS / 32, DN_RPG = 4;
@@ -772,29 +772,31 @@ __global__ void __launch_bounds__(DN_THREADS) k_ffn_down(FfnArgs a, int gs, int 
     }
     __syncthreads();
     // a warp's groups all start below rpb or all past it, and take as many passes: rpb is a multiple of 4 x 4 groups
+    // A smaller output group limits the live decoded weights as well as accumulators.
+    constexpr int outputs = Tiled ? 2 : DN_RPG;
     const int gpw = 32 / gs, grp = lane / gs, gl = lane % gs;
-    for (int rr = (warp * gpw + grp) * DN_RPG; rr < rpb; rr += DN_WARPS * gpw * DN_RPG) {
+    for (int rr = (warp * gpw + grp) * outputs; rr < rpb; rr += DN_WARPS * gpw * outputs) {
         const int row = blockIdx.x * rpb + rr;
         for (JobPass<TT, Tiled> pass; pass.valid(n); pass.advance()) {
-            float acc[DN_RPG][TT];
+            float acc[outputs][TT];
 #pragma unroll
-            for (int r = 0; r < DN_RPG; ++r)
+            for (int r = 0; r < outputs; ++r)
 #pragma unroll
                 for (int j = 0; j < TT; ++j) acc[r][j] = 0.0f;
             for (int u = gl; u < nb; u += gs) {
-                WBlk w[DN_RPG];
+                WBlk w[outputs];
 #pragma unroll
-                for (int r = 0; r < DN_RPG; ++r) w[r] = w_blk<KIND>(a, jb.w, row + r, a.ffs, u);
+                for (int r = 0; r < outputs; ++r) w[r] = w_blk<KIND>(a, jb.w, row + r, a.ffs, u);
 #pragma unroll
                 for (int j = 0; j < TT; ++j)
                     if (pass.row(j) < n) {
                         const YBlk y = y_blk(&hs[pass.row(j) * nb + u]);
 #pragma unroll
-                        for (int r = 0; r < DN_RPG; ++r) acc[r][j] += blk_dot(w[r], y);
+                        for (int r = 0; r < outputs; ++r) acc[r][j] += blk_dot(w[r], y);
                     }
             }
 #pragma unroll
-            for (int r = 0; r < DN_RPG; ++r)
+            for (int r = 0; r < outputs; ++r)
 #pragma unroll
                 for (int j = 0; j < TT; ++j)
                     if (pass.row(j) < n) {
