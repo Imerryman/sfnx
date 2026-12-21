@@ -36,7 +36,34 @@ void test_top() {
     }
     std::cout << "top-512: empty, short, ties, infinities, mapped ids, >8192 PASS\n";
 }
-void test_candidates() {
+// Exercise both branches within one grid, with full candidate capacity, holes,
+// permutations, trailing masks and valid entries across the shared cache boundary.
+void test_masked_prefix() {
+    constexpr int N = 16384, T = 11;
+    const int valid[T] = {0,1,255,511,512,513,2048,2049,8192,8193,N};
+    std::vector<int> count(T, N), ids(N*T, -1);
+    std::vector<float> scores(N*T, -INFINITY);
+    for (int t = 0; t < T; ++t)
+        for (int j = 0; j < valid[t]; ++j) {
+            ids[t*N+j] = t == 2 ? valid[t]-1-j : j;
+            scores[t*N+j] = j % 7;
+        }
+    scores[3*N+253] = -INFINITY;
+    ids[5*N+3] = -1;
+    scores[7*N+2048] = INFINITY;
+    scores[8*N+8191] = -0.f;
+    Buf<float> ds(scores);
+    Buf<int> dn(count), di(ids);
+    for (bool mapped : {false, true})
+        for (int k : {512, 2048}) {
+            Buf<int> baseline(T*k), candidate(T*k);
+            da::top(ds.p, mapped ? di.p : nullptr, dn.p, N, k, baseline.p, T, 0);
+            da::top(ds.p, mapped ? di.p : nullptr, dn.p, N, k, candidate.p, T, 0, true);
+            require(candidate.get() == baseline.get(), "padded prefix parity");
+        }
+}
+
+void test_candidates(bool prefix) {
     constexpr int N = 18008, B = N / 8, T = 2;
     auto s = randoms(N * T);
     for (int j = 0; j < N; ++j)
@@ -53,7 +80,7 @@ void test_candidates() {
     check(cudaStreamCreate(&st));
     check(cudaStreamBeginCapture(st, cudaStreamCaptureModeGlobal));
     da::candidate_scores(ss.p, rr.p, bs.p, nb.p, N, B, T, st);
-    da::top(bs.p, nullptr, nb.p, B, 2048, out.p, T, st);
+    da::top(bs.p, nullptr, nb.p, B, 2048, out.p, T, st, prefix);
     da::candidate_expand(out.p, rr.p, entries.p, counts.p, T, st);
     check(cudaStreamEndCapture(st, &graph));
     check(cudaGraphInstantiate(&exec, graph, 0));
@@ -129,7 +156,9 @@ int main() {
     try {
         da::init();
         test_top();
-        test_candidates();
+        test_masked_prefix();
+        test_candidates(false);
+        test_candidates(true);
         test_candidates_clamped();
         check(cudaDeviceSynchronize());
         std::cout << "ds41_top_test: PASS\n";

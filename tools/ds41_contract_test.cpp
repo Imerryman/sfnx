@@ -8,6 +8,7 @@
 #include "../src/ds41_engram_readers.hpp"
 #include "../src/ds41_routed_tiles.hpp"
 #include "../src/ds41_index_warp.hpp"
+#include "../src/ds41_index_prefix.hpp"
 #include "../src/ds41_server_pair.hpp"
 #include "../src/pipe.hpp"
 #include "../src/pipe_sched.hpp"
@@ -565,6 +566,90 @@ void test_paired_server() {
     }
 }
 
+void test_index_prefix() {
+    using fnx::ds41_attn::TopExtent;
+    const char* key = "FNX_DS41_INDEX_PREFIX";
+    unsetenv(key);
+    ++checks;
+    if (fnx::ds41_attn::index_prefix_option()) failed("prefix default");
+    for (const char* v : {"", "0", "1", "2", "-1", " 1", "1x", "4294967297"}) {
+        setenv(key, v, 1);
+        ++checks;
+        const bool enabled = !std::strcmp(v, "1");
+        const bool ok = enabled || !std::strcmp(v, "0");
+        try {
+            if (fnx::ds41_attn::index_prefix_option() != enabled || !ok) failed("prefix acceptance");
+        } catch (const std::runtime_error& e) {
+            if (ok || !std::strstr(e.what(), key)) failed("prefix refusal");
+        }
+    }
+    unsetenv(key);
+
+    // Exercise the per-thread prefix proof and model its block reductions.
+    // A dense identity prefix is the only shape that can bypass the ordinary sort.
+    using Item = std::pair<int, int>; // score, global id
+    auto verify = [&](const std::vector<Item>& input, int k) {
+        TopExtent parts[256], span;
+        std::vector<Item> valid;
+        int expected_end = 0;
+        bool dense = true;
+        for (int j = 0; j < (int) input.size(); ++j) {
+            const auto [score, id] = input[j];
+            const bool live = score >= 0 && id >= 0;
+            parts[j % 256].visit(j, id, live);
+            if (live) {
+                expected_end = j + 1;
+                dense = dense && j == (int) valid.size() && id == j;
+                valid.push_back(input[j]);
+            }
+        }
+        for (const auto& part : parts) {
+            span.end = std::max(span.end, part.end);
+            span.identity = span.identity && part.identity;
+        }
+        const bool direct = span.direct((int) valid.size(), k);
+        ++checks;
+        if (span.end != expected_end || direct != (dense && (int) valid.size() <= k)) failed("invalid top extent");
+        auto select = [k](std::vector<Item> v) {
+            std::sort(v.begin(), v.end(), [](Item a, Item b) {
+                return a.first > b.first || (a.first == b.first && a.second < b.second);
+            });
+            std::vector<int> ids;
+            for (auto [score, id] : v)
+                if (score >= 0 && id >= 0 && (int) ids.size() < k) ids.push_back(id);
+            std::sort(ids.begin(), ids.end());
+            ids.resize(k, -1);
+            return ids;
+        };
+        std::vector<int> actual(k, -1);
+        if (direct) {
+            for (int j = 0; j < span.end; ++j) actual[j] = j;
+        } else {
+            actual = select(std::vector<Item>(input.begin(), input.begin() + span.end));
+        }
+        ++checks;
+        if (actual != select(valid)) failed("prefix changed selected IDs");
+    };
+    for (int mask = 0; mask < 256; ++mask) {
+        std::vector<Item> v;
+        for (int j = 0; j < 8; ++j) v.emplace_back((mask >> j) & 1 ? j % 3 : -1, j);
+        for (int k : {1, 3, 8}) verify(v, k);
+    }
+    for (int size : {0, 1, 7, 255, 256, 257, 511, 512, 513, 2047, 2048, 2049, 8191, 8192, 8193, 16383, 16384}) {
+        for (int k : {512, 2048}) {
+            std::vector<Item> v(16384, {-1, -1});
+            for (int j = 0; j < size; ++j) v[j] = {j % 11, j};
+            verify(v, k);
+            if (size > 1) {
+                std::swap(v[0], v[size - 1]);
+                verify(v, k);
+                v[size / 2].second = -1;
+                verify(v, k);
+            }
+        }
+    }
+}
+
 void test_index_warp() {
     const char* key = "FNX_DS41_INDEX_WARP";
     for (const char* value : {"", "0", "1", "2", "1x", "4294967297", "-1", " 1"}) {
@@ -954,6 +1039,7 @@ int main() {
         test_engram_readers(p6);
         test_routed_tiles();
         test_index_warp();
+        test_index_prefix();
         test_paired_server();
         test_admission_progress();
         test_device_staging(fnx::NCARD == 4 ? p4 : p6, us);

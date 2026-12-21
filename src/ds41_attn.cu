@@ -1,5 +1,6 @@
 #include "ds41_attn.hpp"
 #include "ds41_index_warp.hpp"
+#include "ds41_index_prefix.hpp"
 #include <atomic>
 #include <cmath>
 #include <climits>
@@ -314,9 +315,11 @@ __device__ unsigned long long order(float s, int id) {
 }
 // Cache 8192 ordering keys in 64 KiB dynamic shared memory. Bigger lists stream
 // through the same radix threshold; memory is bounded independent of context.
+template <bool Trim>
 __global__ void k_top(const float* scores, const int* ids, const int* n, int stride, int k, int* out) {
     extern __shared__ unsigned long long cache[];
     __shared__ int reduce[256], chosen[2048], used;
+    TopExtent extent;
     int t = blockIdx.x, tid = threadIdx.x, N = n[t], valid = 0;
     scores += size_t(t) * stride;
     if (ids)
@@ -326,15 +329,35 @@ __global__ void k_top(const float* scores, const int* ids, const int* n, int str
         if (j < 8192)
             cache[j] = key;
         valid += key != 0;
+        if constexpr (Trim) extent.visit(j, ids ? ids[j] : j, key != 0);
     }
     reduce[tid] = valid;
-    __syncthreads();
+    if constexpr (Trim) {
+        // Reuse the first 256 entries of the later sort buffer. The block
+        // vote is also the barrier publishing these and the valid counts.
+        chosen[tid] = extent.end;
+        extent.identity = __syncthreads_and(extent.identity);
+    } else {
+        __syncthreads();
+    }
     for (int d = 128; d; d /= 2) {
-        if (tid < d)
+        if (tid < d) {
             reduce[tid] += reduce[tid + d];
+            if constexpr (Trim) chosen[tid] = max(chosen[tid], chosen[tid + d]);
+        }
         __syncthreads();
     }
     int want = min(k, reduce[0]);
+    if constexpr (Trim) {
+        // The suffix consists entirely of zero keys. A positive radix
+        // trial never counts them, including in the non-identity case.
+        N = extent.end = chosen[0];
+        if (extent.direct(reduce[0], k)) {
+            for (int j = tid; j < k; j += 256)
+                out[size_t(t) * k + j] = j < N ? j : -1;
+            return;
+        }
+    }
     __syncthreads();
     unsigned long long prefix = 0;
     for (int bit = 63; bit >= 0; --bit) {
@@ -483,7 +506,8 @@ void init() {
             f[kind * 32 + i] = kind ? v * (1 - ramp) + v / 16 * ramp : v;
         }
     ck(cudaMemcpyToSymbol(frequencies, f, sizeof(f)));
-    ck(cudaFuncSetAttribute(k_top, cudaFuncAttributeMaxDynamicSharedMemorySize, 65536));
+    ck(cudaFuncSetAttribute(k_top<false>, cudaFuncAttributeMaxDynamicSharedMemorySize, 65536));
+    ck(cudaFuncSetAttribute(k_top<true>, cudaFuncAttributeMaxDynamicSharedMemorySize, 65536));
     initialized[d].store(true, std::memory_order_release);
 }
 void linear(const float* x, const float* w, float* y, int in, int out, int T, cudaStream_t s) {
@@ -561,11 +585,12 @@ void index_scores(const float* q, const float* w, const Row* r, int ratio, const
         k_scores<<<dim3(stride, T), 128, 0, s>>>(q, w, r, ratio, ids, n, scores, stride);
     launched();
 }
-void top(const float* scores, const int* ids, const int* n, int stride, int k, int* out, int T, cudaStream_t s) {
+void top(const float* scores, const int* ids, const int* n, int stride, int k, int* out, int T, cudaStream_t s, bool prefix) {
     shape(T);
     need(k > 0 && k <= 2048 && stride > 0, "ds41 top geometry");
     ready();
-    k_top<<<T, 256, 65536, s>>>(scores, ids, n, stride, k, out);
+    if (prefix) k_top<true><<<T, 256, 65536, s>>>(scores, ids, n, stride, k, out);
+    else k_top<false><<<T, 256, 65536, s>>>(scores, ids, n, stride, k, out);
     launched();
 }
 void candidate_scores(const float* scores, const Row* rows, float* bs, int* n, int stride, int blocks, int T,
