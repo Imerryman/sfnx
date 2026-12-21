@@ -3,6 +3,7 @@
 #include "engine_parts.hpp"
 #include "env.hpp"
 #include "ds41_tier.hpp"
+#include "ds41_prompt_pipeline.hpp"
 #include "ds41_routed_tiles.hpp"
 #include "ds41_phase_report.hpp"
 #include "quant_host.hpp"
@@ -133,7 +134,42 @@ void Engine::prefill(const std::vector<int>& tokens,int after){
     } phase{admission_prefill_};
     admission_prefill_ = true;
     const int width=m_.ds41_rt->prompt_rows;
-    for(size_t i=0;i<tokens.size();){
+    const auto& rt=*m_.ds41_rt;
+    const int chain=ds41::chained_windows(rt.prompt_pipeline, bool(on_prefill_chunk),
+                                          bool(on_prefill_submitted), bool(dump), tokens.size(), width);
+    if (chain) {
+        if (!rt.cpu_tier || !sched_ || sched_->stages()!=2 || sched_->slots()<2 || stage_busy())
+            throw std::runtime_error("ds41: invalid prompt pipeline configuration");
+        // Refuse insufficient pages and clear any nearly exhausted tag space
+        // before launch. A full commit advances host history without rollback
+        // copies. Each stage sees this lane's writes in stream order.
+        ensure_pages(pos_+int(tokens.size()));
+        tags_room(unsigned(chain)+3u);
+        auto launch = [&](int n) {
+            const auto start=tokens.begin()+n*width;
+            const StageKind kind=n?SW_PROMPT_NEXT:(width==ds41::WIDE_PROMPT?SW_PROMPT32:SW_VERIFY);
+            return stage_launch(kind, {}, {}, std::vector<int>(start,start+width)).id;
+        };
+        auto submit = [&](Ticket t) {
+            for(const auto& p:sched_->due(t)) stage_part(stage_win(p.first),p.second);
+        };
+        auto settle = [&](Ticket t) {
+            auto& w=stage_win(t);
+            if (w.kind!=SW_VERIFY || w.ctl[0]!=pos_ || w.tokens.size()!=size_t(width))
+                throw std::runtime_error("ds41: prompt pipeline out of order");
+            stage_finish(w);
+            commit(width);
+        };
+        try {
+            ds41::prompt_chain(chain,launch,submit,settle);
+        } catch(const Refused& e) {
+            throw std::runtime_error(std::string("ds41: prompt pipeline failed: ")+e.what());
+        }
+        if (stage_busy() || !pending_.empty()) throw std::runtime_error("ds41: unfinished prompt pipeline");
+        std::fprintf(stderr,"ds41 prompt pipeline: full_windows=%d width=%d successors=%d tail=%zu\n",
+                     chain,width,chain-1,tokens.size()-size_t(chain)*width);
+    }
+    for(size_t i=size_t(chain)*width;i<tokens.size();){
         const size_t end=i+ds41::prompt_chunk(tokens.size()-i,width);
         const std::vector<int> chunk(tokens.begin()+i,tokens.begin()+end);
         if (chunk.size() == ds41::WIDE_PROMPT) {

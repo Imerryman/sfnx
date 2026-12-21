@@ -252,6 +252,12 @@ void Session::read(const std::vector<int>& prompt, GenStats& st, const std::func
     for (size_t end : cps) {
         if (end > pos) {
             std::vector<int> seg(prompt.begin() + pos, prompt.begin() + end);
+#if FNX_DS41
+            // A submission hook requires a callable boundary even if it
+            // declines this chunk and the caller omitted progress.
+            if (!progress && !e_.on_prefill_submitted) e_.on_prefill_chunk = nullptr;
+            else
+#endif
             e_.on_prefill_chunk = [&, pos](int done) {
                 if (progress) progress((int) pos + done, n);
             };

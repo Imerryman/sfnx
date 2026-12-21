@@ -364,6 +364,7 @@ private:
     enum StageKind { SW_VERIFY, SW_STEP, SW_ROWS
 #if FNX_DS41
         , SW_PROMPT32   // private prefill entry, stored and settled as SW_VERIFY
+        , SW_PROMPT_NEXT   // adjacent full window in a non-interruptible prompt segment
 #endif
     };
     struct StageWin {                          // a window from its launch to its commit

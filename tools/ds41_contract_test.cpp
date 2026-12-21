@@ -12,6 +12,7 @@
 #include "../src/ds41_score_grid.hpp"
 #include "../src/ds41_attn_tree.hpp"
 #include "../src/ds41_prefill_plan.hpp"
+#include "../src/ds41_prompt_pipeline.hpp"
 #include "../src/ds41_server_pair.hpp"
 #include "../src/ds41_admit_overlap.hpp"
 #include "../src/pipe.hpp"
@@ -711,6 +712,114 @@ void test_paired_server() {
     }
 }
 
+void test_prompt_pipeline() {
+    auto require = [](bool ok, const char* why) { ++checks; if (!ok) failed(why); };
+    auto refuse = [&](auto action) {
+        bool rejected = false;
+        try { action(); } catch (const std::runtime_error&) { rejected = true; }
+        require(rejected, "prompt chain should be refused");
+    };
+    const char* mode = "FNX_DS41_PROMPT_PIPELINE";
+    unsetenv(mode);
+    unsetenv("FNX_TIER_ADMIT");
+    unsetenv("FNX_DS41_PREFILL");
+    unsetenv("FNX_DS41_ADMIT_OVERLAP");
+    unsetenv("FNX_GRAPH_SLOTS");
+    require(!prompt_pipeline_option(false), "default chain disabled");
+    setenv(mode, "0", 1);
+    require(!prompt_pipeline_option(false), "explicit chain disabled");
+    for (auto value : {"", "-1", "2", "1x"}) {
+        setenv(mode, value, 1);
+        refuse([] { prompt_pipeline_option(true); });
+    }
+    setenv(mode, "1", 1);
+    refuse([] { prompt_pipeline_option(true); });
+    setenv("FNX_TIER_ADMIT", "0", 1);
+    refuse([] { prompt_pipeline_option(false); });
+    for (auto setting : {"FNX_GRAPH_SLOTS","FNX_DS41_ADMIT_OVERLAP","FNX_DS41_PREFILL","FNX_TIER_ADMIT"}) {
+        setenv(setting, "1", 1);
+        refuse([] { prompt_pipeline_option(true); });
+        unsetenv(setting);
+    }
+    setenv("FNX_TIER_ADMIT", "0", 1);
+    setenv("FNX_GRAPH_SLOTS", "2", 1);
+    require(prompt_pipeline_option(true), "two graph buckets");
+    if (fnx::NCARD == 6) {
+        unsetenv("FNX_STAGES");
+        unsetenv("FNX_STAGE_SLOTS");
+        require(fnx::stages_default().empty(), "expected a fresh stage default");
+        for (auto width : {"16", "32"}) {
+            setenv("FNX_DS41_PROMPT_ROWS", width, 1);
+            require(prompt_width_option(true) == std::atoi(width), "prompt width before loader");
+            const auto& t = prompt_stage_table(prompt_pipeline_option(true));
+            require(&t == &fnx::stages() && fnx::nstages() == 2 && fnx::stage_slots() == 2 &&
+                    t.st[0].c0 == 0 && t.st[0].nc == 4 && t.st[0].lo == 0 && t.st[0].hi == 27 &&
+                    t.st[1].c0 == 4 && t.st[1].nc == 2 && t.st[1].lo == 27 && t.st[1].hi == 40,
+                    "unset FNX_STAGES must initialize and retain the 4+2 table before validation");
+        }
+        unsetenv("FNX_DS41_PROMPT_ROWS");
+        std::puts("DS41 prompt loader default 4+2 and two slots at widths 16/32: PASS");
+    }
+    unsetenv(mode);
+    unsetenv("FNX_GRAPH_SLOTS");
+    unsetenv("FNX_TIER_ADMIT");
+    for (int width : {16,32}) {
+        require(!chained_windows(false,false,false,false,2047,width), "off chain");
+        require(!chained_windows(true,true,false,false,2047,width), "progress bypass");
+        require(!chained_windows(true,false,true,false,2047,width), "admission bypass");
+        require(!chained_windows(true,false,false,true,2047,width), "dump bypass");
+        for (int n : {0,width,2*width-1,2*width,2*width+1,3*width,2047}) {
+            const int count = chained_windows(true,false,false,false,n,width);
+            require(count == (n < 2*width ? 0 : n/width), "chain tail");
+            if (!count) continue;
+            fnx::PipeSched pipe(2,2);
+            std::vector<int> history{1,2,3,4,5}, previous;
+            int next=0, finished=0, issued=0;
+            auto launch = [&](int i) {
+                require(i == next++ && finished == std::max(0,i-1), "chain depth");
+                std::vector<int> tokens(width);
+                for (int j=0;j<width;++j) tokens[j]=6+i*width+j;
+                const auto* prefix=i?&previous:nullptr;
+                for (int pos=0;pos<5+(i+1)*width;++pos)
+                    if (prompt_input(history,prefix,tokens,pos)!=pos+1) failed("chain history across tile seam");
+                const unsigned pred = i?pipe.tickets().front().id:0;
+                if (i) {
+                    require(issued==i, "first stage would run before earlier ticket submitted");
+                    refuse([&] { pipe.launch({3}); });
+                    refuse([&] { pipe.prompt_slot(pred,4); });
+                    refuse([&] { pipe.prompt_slot(pred+1,3); });
+                }
+                previous=tokens;
+                auto id=i?pipe.prompt_successor(pred,3):pipe.launch({3});
+                require(pipe.get(id).slot==i%2 && pipe.get(id).lanes==std::vector<int>{3}, "chain slot and lane");
+                refuse([&] { pipe.prompt_slot(id,3); });
+                return id;
+            };
+            auto submit = [&](unsigned t) {
+                require(t==unsigned(++issued) && finished==issued-1, "submit out of order");
+                require(pipe.due(t)==std::vector<fnx::PipeSched::Part>{{t,1}}, "stage submission");
+            };
+            auto finish = [&](unsigned t) {
+                require(int(t)==++finished && next==std::min(count,finished+1), "settle out of order");
+                require(pipe.due(t).empty(), "late submission");
+                pipe.finished(t);
+                refuse([&] { pipe.prompt_slot(t,3); });
+                pipe.committed(t);
+                for(int j=0;j<width;++j) history.push_back(6+(finished-1)*width+j);
+            };
+            prompt_chain(count, launch, submit, finish);
+            require(finished==count && !pipe.in_flight() && int(history.size())==5+count*width,"chain drain");
+        }
+    }
+    for (auto shape : {std::pair{2,1},std::pair{3,2},std::pair{2,2}}) {
+        fnx::PipeSched pipe(shape.first,shape.second);
+        auto id=pipe.launch(shape==std::pair{2,2}?std::vector<int>{0,1}:std::vector<int>{0});
+        pipe.due(id);
+        refuse([&] { pipe.prompt_successor(id,0); });
+        require(pipe.in_flight()==1,"refused continuation changed queue");
+    }
+}
+
 void test_prompt_width() {
     auto expect = [](bool ok, const char* why) { ++checks; if (!ok) failed(why); };
     auto refuse = [&](auto action) {
@@ -1358,6 +1467,7 @@ int main() {
         test_index_prefix();
         test_score_grid();
         test_prompt_width();
+        test_prompt_pipeline();
         test_attn_tree();
         test_paired_server();
         test_admission_progress();

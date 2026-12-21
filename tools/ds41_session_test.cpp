@@ -1,5 +1,7 @@
 // Run the real DS41 Session and BatchDecoder against deterministic windows, with no model load or GPU.
 #include "../src/batch.hpp"
+#include "../src/ds41_admit_overlap.hpp"
+#include "../src/ds41_prompt_pipeline.hpp"
 #include "../src/ds41_verify_timing.hpp"
 #include "lanes_decode_report.hpp"
 
@@ -86,6 +88,23 @@ void Engine::reset() {
 }
 
 void Engine::prefill(const std::vector<int>& tokens, int) {
+    if (on_prefill_submitted) {
+        // The real Session supplies the callback. Script a submission hook
+        // that drains no decoder ticket, including the final short chunk.
+        require(bool(on_prefill_chunk), "submission without a chunk boundary");
+        const bool pipeline = ds41::prompt_pipeline_option(true);
+        require(!ds41::chained_windows(pipeline, bool(on_prefill_chunk), true, false, tokens.size(), MAXT),
+                "submission must bypass prompt chaining");
+        for (size_t i = 0; i < tokens.size();) {
+            const int n = ds41::prompt_chunk(tokens.size() - i, MAXT);
+            on_prefill_submitted(n);
+            history_.insert(history_.end(), tokens.begin() + i, tokens.begin() + i + n);
+            pos_ += n;
+            i += n;
+            on_prefill_chunk(int(i));
+        }
+        return;
+    }
     history_.insert(history_.end(), tokens.begin(), tokens.end());
     pos_ += (int) tokens.size();
 }
@@ -181,6 +200,35 @@ std::vector<std::vector<std::pair<float, int>>> Engine::top_tokens(int, const Pe
 }  // namespace fnx
 
 namespace {
+void test_declined_prompt_submission() {
+    script.name = "submission hook without user progress";
+    for (const char* name : {"FNX_GRAPH_SLOTS", "FNX_DS41_PREFILL", "FNX_DS41_ADMIT_OVERLAP"})
+        unsetenv(name);
+    setenv("FNX_TIER_ADMIT", "0", 1);
+    for (auto flag : {"0", "1"}) {
+        setenv("FNX_DS41_PROMPT_PIPELINE", flag, 1);
+        Model model("");
+        Engine engine(model, 64);
+        Session session(engine, 3, 3, {eos});
+        GenStats stats;
+        std::vector<int> chunks;
+        const std::vector<int> input(2 * MAXT + 4, 7); // 16 + 16 + 3 and the seed
+        {
+            ds41::ScopedPromptHook hook(engine.on_prefill_submitted, true, false,
+                                        [&](int n) { chunks.push_back(n); });
+            session.read(input, stats);
+            require(!engine.on_prefill_chunk, "stale Session callback after read");
+        }
+        require(!engine.on_prefill_submitted && chunks == std::vector<int>({MAXT, MAXT, 3}),
+                "expected two whole chunks and the short tail");
+        require(engine.pos() == int(input.size()) - 1 && engine.history() == std::vector<int>(input.begin(), input.end()-1)
+                && stats.reused == 0 && stats.prompt_tokens == int(input.size()), "wrong body after declined submission");
+    }
+    unsetenv("FNX_DS41_PROMPT_PIPELINE");
+    unsetenv("FNX_TIER_ADMIT");
+    std::puts("DS41 Session::read with no progress, declining hook, pipeline 0 and 1: PASS");
+}
+
 // Emitting 12 from the initial verify completes the repeated 10, 11, 12 suffix.
 // lookup then offers the three earlier successors 20, 21, 22 on the next window.
 // Accepting 20, 21 and predicting 30 then matches the opening 20, 21, 30.
@@ -512,6 +560,7 @@ void batch_verify_profile() {
 int main() {
     try {
         if (setenv("FNX_BLOCK_CONF", "0.7", 1) != 0) throw std::runtime_error("cannot set test block threshold");
+        test_declined_prompt_submission();
         int failures = 0;
         require(unsetenv("FNX_DS41_BATCH_VERIFY_MS") == 0 && setenv("FNX_BATCH_FIXED", "5", 1) == 0,
                 "could not configure batch test");

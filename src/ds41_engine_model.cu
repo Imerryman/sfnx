@@ -1,3 +1,4 @@
+#include "ds41_prompt_pipeline.hpp"
 #include "ds41_runtime.hpp"
 #include "ds41_engram_readers.hpp"
 #include "ds41_routed_tiles.hpp"
@@ -360,6 +361,7 @@ std::shared_ptr<Runtime> make_runtime(const Gguf& g, int prefix) {
     const bool cpu_pool = pool_enabled();
     // Also guard direct callers that supply an already constructed Gguf.
     const int prompt_rows = prompt_width_option(NCARD == 6 && cpu_pool && !prefix);
+    const bool pipeline = prompt_pipeline_option(NCARD == 6 && cpu_pool && !prefix);
     const bool pack8 = pack8_option(cpu_pool && !prefix, std::getenv("FNX_DS41_PREFILL"));
     const int tile = routed_tile_from_env(cpu_pool && !prefix);
     const bool index_prefix = ds41_attn::index_prefix_option();
@@ -373,6 +375,7 @@ std::shared_ptr<Runtime> make_runtime(const Gguf& g, int prefix) {
     const auto options = engram_options();
     r->trace_engram = options.trace;
     r->prompt_rows = prompt_rows;
+    r->prompt_pipeline = pipeline;
     r->routed_tile = tile;
     r->index_warp = index_warp;
     r->index_prefix = index_prefix;
@@ -404,8 +407,7 @@ std::shared_ptr<Runtime> make_runtime(const Gguf& g, int prefix) {
     // ds41 WP9d: the loader and shared scheduler use exactly the same cut.
     int cut=L0_DEFAULT;
     if(!prefix){
-        stages_default()=NCARD==6?"0-3:0-27,4-5:27-40":"";
-        const auto& t=stages();
+        const auto& t=prompt_stage_table(pipeline);
         if(NCARD==6){
             if(t.n!=2||t.st[0].nc!=4||t.st[1].nc!=2||t.st[0].hi<21)
                 throw std::runtime_error("ds41: six cards need 4+2 stages with L0 in 21..39 (source-20 transport)");
