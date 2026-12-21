@@ -493,7 +493,7 @@ bin/block_source_test: tools/block_source_test.cpp src/block_source.hpp
 	mkdir -p bin
 	g++-14 -O2 -std=c++17 -Wall -Wextra -o $@ $<
 # The real Session and BatchDecoder with a deterministic Engine, using CUDA headers for types only.
-bin/ds41_session_test: tools/ds41_session_test.cpp src/session.cpp src/batch.cpp $(wildcard src/*.hpp) $(STAMPS)
+bin/ds41_session_test: tools/ds41_session_test.cpp tools/lanes_decode_report.hpp src/session.cpp src/batch.cpp $(wildcard src/*.hpp) $(STAMPS)
 	mkdir -p bin
 	g++-14 -O1 -std=c++17 -Wall -Wextra -pthread $(CPU_DEFS) -I$(CUDA)/include -o $@ $(filter %.cpp,$^)
 # ---- end ds41 WP11b

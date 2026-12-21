@@ -94,7 +94,7 @@ bool BatchDecoder::is_eos(int t) const { return std::find(eos_.begin(), eos_.end
 
 void BatchDecoder::clip_to_output(const std::vector<BatchLane*>& lanes, const std::vector<int>& remaining) const {
     for (size_t i = 0; i < lanes.size(); ++i)
-        if (lanes[i]->s.temperature <= 0.f) lanes[i]->cut(remaining[i]);
+        if (clips_output(lanes[i]->s)) lanes[i]->cut(remaining[i]);
 }
 
 void BatchDecoder::fit(const std::vector<BatchLane*>& lanes, const std::vector<int>& remaining) const {
@@ -345,7 +345,7 @@ void BatchDecoder::draft_next(const std::vector<BatchLane*>& lanes, const std::v
         BatchLane& L = *lanes[i];
         // The last emitted token is the next window's anchor. It already counts toward the cap, and its
         // verification can produce one further token. Only the remaining slots after that can use drafts.
-        const int draft_room = clip_output_ && L.s.temperature <= 0.f ? limit[i] - (int) got[i].size() - 1 : MAXT - 1;
+        const int draft_room = clips_output(L.s) ? limit[i] - (int) got[i].size() - 1 : MAXT - 1;
         look[g] = lookup_drafts(L.ctx, std::min(LK_, draft_room), -1);
         // a chain's draft j writes the draft layer's cell at the lane's position - 1 + j: within the pages the lane holds
         // (taking a page here could find the pool empty; the next window's own pages come before it runs). Either way

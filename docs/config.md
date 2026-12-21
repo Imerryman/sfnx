@@ -420,6 +420,8 @@ For the optional DeepSeek block draft, see [DS41 DSpark placement](ds41-opt-dspa
   reserving an anchor row. The grouped lab driver supplies each active lane's own remaining output at launch.
   A launch with unknown limits keeps its original proposals until settlement. Leave the variable unset to
   use the original offer lengths.
+  With clipping and `FNX_BDECODE_TEMP=0`, `lanes_decode block` caps of one or two tokens are anchor-only
+  controls. Their completion reports that DSpark had no eligible proposal budget.
 
 Build a verify table for the actual DS41 checkpoint and quantization, stage split, expert residency, context
 range, and representative lane layouts and ticket overlap. Use warm capture hits. The planner assumes that

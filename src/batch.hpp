@@ -46,6 +46,7 @@ public:
     // With output clipping enabled, apply each active lane's remaining output before sharing the rows.
     // The caller leaves out lanes that have reached their budget, ended or been cancelled.
     void fit(const std::vector<BatchLane*>& lanes, const std::vector<int>& remaining) const;
+    bool clips_output(const Sampling& s) const { return clip_output_ && s.temperature <= 0.f; }
     struct Emitted {
         int n = 0;          // tokens emitted
         bool eos = false;   // the last ended the reply

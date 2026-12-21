@@ -46,6 +46,7 @@
 #include "../src/ds41_runtime.hpp"
 #endif
 #include "batch_check.hpp"
+#include "lanes_decode_report.hpp"
 #include "ref_tokens.hpp"
 #include "../src/env.hpp"
 
@@ -1112,25 +1113,9 @@ static int lanes_decode(fnx::Model& m, const fnx::Mtp* mtp, int n, const std::ve
         const double read_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - tr).count();
         std::vector<int> got((size_t) nl, 0);
         std::vector<bool> ended((size_t) nl, false);
-        std::vector<int> block_offered((size_t) nl), block_in_window((size_t) nl);
-        std::vector<std::vector<long>> block_prefixes((size_t) nl, std::vector<long>(fnx::MAXT));
-        auto record_offer = [&](int r) {
-            const auto& lane = bl[(size_t) r];
-            block_in_window[(size_t) r] = lane.block ? lane.rows() - 1 : 0;
-            block_offered[(size_t) r] += block_in_window[(size_t) r];
-        };
-        auto record_prefix = [&](int r, int emitted) {
-            if (block_in_window[(size_t) r]) ++block_prefixes[(size_t) r][(size_t) (emitted - 1)];
-        };
-        auto report_block = [&] {
-            long total = 0;
-            for (int r = 0; r < nl; ++r) {
-                total += block_offered[(size_t) r];
-                std::printf("DSpark lane %d: %d proposals verified; committed prefix histogram", r, block_offered[(size_t) r]);
-                for (int k = 0; k <= K; ++k) std::printf(" %d=%ld", k, block_prefixes[(size_t) r][(size_t) k]);
-                std::putchar('\n');
-            }
-            if (!total) throw std::runtime_error("ds41 lanes_decode: no DSpark proposals reached target verification");
+        fnx::DsparkLaneReport block_report(nl, K, dec.clips_output(s));
+        auto record_offers = [&](const std::vector<int>& idx, const std::vector<int>& limits) {
+            for (size_t i = 0; i < idx.size(); ++i) block_report.record_offer(idx[i], bl[(size_t) idx[i]], limits[i]);
         };
         // ---- pipeline stages (ds41 WP5): lane groups interleaved. Rates by the wall clock from the first launch: every lane
         // in (until the first lane stops) and overall
@@ -1164,7 +1149,7 @@ static int lanes_decode(fnx::Model& m, const fnx::Mtp* mtp, int n, const std::ve
                     }
                 if (ls.empty()) return;
                 dec.fit(ls, f.limit);
-                if (require_block) for (int r : f.idx) record_offer(r);
+                if (require_block) record_offers(f.idx, f.limit);
                 f.p = dec.launch(ls, f.limit);
                 fly.push_back(std::move(f));
             };
@@ -1180,7 +1165,7 @@ static int lanes_decode(fnx::Model& m, const fnx::Mtp* mtp, int n, const std::ve
                 ++windows, rows += dec.last_rows, wait_ms += dec.last_verify_ms;
                 draft_ms += dec.last_draft_ms;
                 for (size_t i = 0; i < out.size(); ++i) {
-                    if (require_block) record_prefix(f.idx[i], out[i].n);
+                    if (require_block) block_report.record_prefix(f.idx[i], out[i].n);
                     if (out[i].eos) ended[(size_t) f.idx[i]] = true;
                 }
                 if (all_in) {
@@ -1201,7 +1186,7 @@ static int lanes_decode(fnx::Model& m, const fnx::Mtp* mtp, int n, const std::ve
                         run.c_str(), nl, G, read_s, t_all > 0 ? tok_all * 1000.0 / t_all : 0.0, tok_all, t_all, tokens, wall,
                         wall > 0 ? tokens * 1000.0 / wall : 0.0, windows, windows ? (double) rows / windows : 0.0, windows ? wait_ms / windows : 0.0,
                         windows ? draft_ms / windows : 0.0, tokens ? wall / tokens : 0.0, accepted, offered);
-            if (require_block) report_block();
+            if (require_block) block_report.report();
             std::fflush(stdout);
             continue;
         }
@@ -1221,7 +1206,7 @@ static int lanes_decode(fnx::Model& m, const fnx::Mtp* mtp, int n, const std::ve
                 }
             if (ls.empty()) break;
             dec.fit(ls, limit);
-            if (require_block) for (int r : idx) record_offer(r);
+            if (require_block) record_offers(idx, limit);
             long emitted = 0;
             const auto out = dec.window(ls, limit, [&](int i, int) { ++got[(size_t) idx[(size_t) i]], ++emitted; });
             ms += dec.last_ms;
@@ -1235,7 +1220,7 @@ static int lanes_decode(fnx::Model& m, const fnx::Mtp* mtp, int n, const std::ve
                 if (e.last_capture_ms > 0) ++full_captures, full_capture += e.last_capture_ms;
             }
             for (size_t i = 0; i < out.size(); ++i) {
-                if (require_block) record_prefix(idx[i], out[i].n);
+                if (require_block) block_report.record_prefix(idx[i], out[i].n);
                 if (out[i].eos) ended[(size_t) idx[i]] = true;
             }
         }
@@ -1251,7 +1236,7 @@ static int lanes_decode(fnx::Model& m, const fnx::Mtp* mtp, int n, const std::ve
                         "rest %.2f ms; graph captures in %ld of %d windows, %.2f ms each\n",
                         run.c_str(), nl, full_verify / full, full_draft / full, (double) full_calls / full,
                         (full_ms - full_verify - full_draft) / full, full_captures, full, full_captures ? full_capture / full_captures : 0.0);
-        if (require_block) report_block();
+        if (require_block) block_report.report();
         std::fflush(stdout);
     }
     return 0;
