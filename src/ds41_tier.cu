@@ -134,12 +134,14 @@ std::shared_ptr<CpuTier> pool_load(Runtime& rt,const Gguf& g,bool pack8){
     std::fprintf(stderr,"ds41 pool: %s\n",t->arena->describe().c_str());
     auto po=cpu::PoolOpts::from_env();po.caller_cpu=topo.node_cores(nodes[0])[0].cpus[0];
     if(!std::getenv("FNX_CPU_POOL_THREADS"))po.threads=std::max(1,int(topo.node_cores(nodes[0]).size())-1);
-    po.max_rows=MAXT*TOPK;po.max_ent=std::min(NEXP,MAXT*TOPK);
+    static_assert(WIDE_PROMPT <= cpu::MB_ROWS && WIDE_PROMPT <= cpu::MB_ENT_ROWS);
+    po.max_rows=rt.prompt_rows*TOPK;po.max_ent=std::min(NEXP,po.max_rows);
     t->pool=std::make_unique<cpu::CpuPool>(*t->arena,po);t->so.cpu=po.caller_cpu;t->so.lim.assign(rt.plan.model.clamp_exp.begin(),rt.plan.model.clamp_exp.end());
     const auto ms=env_int("FNX_CPU_POOL_WAIT_MS",2000);if(ms<1||ms>2000)throw std::runtime_error("FNX_CPU_POOL_WAIT_MS: 1..2000");t->limit=ms*1000000ull;
     t->cards.resize(rt.plan.model.cards.size());
     t->stage.resize(rt.plan.model.stages.size());
-    for(auto& s:t->stage){s.L={N,N,t->arena->parts(),std::min(NEXP,MAXT*TOPK),64};if(MAXT>cpu::MB_ROWS||!s.L.ok())throw std::runtime_error("ds41 pool: mailbox smaller than window");ck(cudaHostAlloc(&s.box,s.L.bytes(),cudaHostAllocPortable|cudaHostAllocMapped),"ds41 mailbox");std::memset(s.box,0,s.L.bytes());s.last.resize(NL*tier::L_N);}
+    for(auto& s:t->stage){s.L={N,N,t->arena->parts(),po.max_ent,64};if(rt.prompt_rows>cpu::MB_ROWS||!s.L.ok())throw std::runtime_error("ds41 pool: mailbox smaller than window");ck(cudaHostAlloc(&s.box,s.L.bytes(),cudaHostAllocPortable|cudaHostAllocMapped),"ds41 mailbox");std::memset(s.box,0,s.L.bytes());s.last.resize(NL*tier::L_N);}
+    std::fprintf(stderr, "ds41 pool: prompt_rows=%d max_picks=%d max_entries=%d\n",rt.prompt_rows,po.max_rows,po.max_ent);
     if (admit) {
         t->admission = std::make_unique<tier::Admission>(rt.plan.resident, ho);
         t->heat_sum.resize(migration_entries);

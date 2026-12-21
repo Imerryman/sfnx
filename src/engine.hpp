@@ -361,7 +361,11 @@ private:
     } rows_pending_;
     // ---- pipeline stages (engine_stages.cu, pipe.hpp; ds41 WP5): with stages every window goes through these, the
     // single-window calls (verify, step, verify_rows) a window launched and finished at once
-    enum StageKind { SW_VERIFY, SW_STEP, SW_ROWS };
+    enum StageKind { SW_VERIFY, SW_STEP, SW_ROWS
+#if FNX_DS41
+        , SW_PROMPT32   // private prefill entry, stored and settled as SW_VERIFY
+#endif
+    };
     struct StageWin {                          // a window from its launch to its commit
         Ticket id = 0;                         // 0: the slot is free
         StageKind kind = SW_ROWS;
@@ -384,10 +388,11 @@ private:
 #if FNX_DS41
         float* ple = nullptr;                  // ds41 WP9d: Engram inputs survive another group's launch
 #endif
-        float* R0 = nullptr;                   // its rows' embeddings, MAXT rows of ROW_W
+        int pitch = MAXT;                      // capacity of this slot's input and per-card result arrays
+        float* R0 = nullptr;                   // pitch rows of ROW_W
         int* ctl = nullptr;                    // [2]
         int* seq = nullptr;                    // its hand-off number
-        float* bv = nullptr;                   // [NCARD][MAXT] each row's best logit and token on each card
+        float* bv = nullptr;                   // [NCARD][pitch] each row's best logit and token on each card
         int* bi = nullptr;
         unsigned* err = nullptr;               // [NCARD] each card's error word
     };

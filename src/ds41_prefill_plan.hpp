@@ -1,0 +1,46 @@
+// The staged prompt has its own width. Keep the verifier, GPU expert jobs,
+// Engram readers, projection shapes and the public window API at MAXT.
+#pragma once
+#include "env.hpp"
+#include "model.hpp"
+#include <algorithm>
+#include <cstring>
+#include <stdexcept>
+
+namespace fnx::ds41 {
+constexpr int WIDE_PROMPT = 2 * MAXT;
+static_assert(WIDE_PROMPT == 32, "one warp of descriptors and head results");
+
+inline int prompt_width_option(bool six_card_pool) {
+    const auto width = env_int("FNX_DS41_PROMPT_ROWS", MAXT);
+    if (width == MAXT) return MAXT;
+    const char* path = std::getenv("FNX_DS41_PREFILL");
+    if (width != WIDE_PROMPT || !six_card_pool || env_int("FNX_TIER_ADMIT", 1) != 0 ||
+        env_int("FNX_DS41_ADMIT_OVERLAP", 0) != 0 || (path && std::strcmp(path, "simple")))
+        throw std::runtime_error("FNX_DS41_PROMPT_ROWS: 16 or 32 (six-card frozen CPU pool, ordinary prefill, no admission overlap)");
+    return WIDE_PROMPT;
+}
+
+// Use just one extra graph shape. Even the 2047-row remainder is read
+// in ordinary windows (16, 15). No padding, positions or invented tokens.
+inline int prompt_chunk(size_t left, int width) {
+    if (width != MAXT && width != WIDE_PROMPT) throw std::runtime_error("ds41: invalid prompt width");
+    return left >= size_t(width) ? width : int(std::min<size_t>(left, MAXT));
+}
+
+// No zero-row graph exists. Its bucket in each solo graph set is reserved
+// for the 32-row prompt. The graph key still includes the lane and link slot.
+inline int prompt_bucket(int rows, bool wide, int capacity) {
+    if (wide && rows == WIDE_PROMPT && capacity == WIDE_PROMPT) return 0;
+    if (!wide && rows >= 1 && rows <= MAXT) return rows;
+    throw std::runtime_error("ds41: invalid staged prompt shape");
+}
+
+template<class F>
+inline void prompt_tiles(int rows, F f) {
+    if (rows < 1 || (rows > MAXT && rows != WIDE_PROMPT))
+        throw std::runtime_error("ds41: invalid projection or embedding width");
+    f(0, std::min(rows, MAXT));
+    if (rows > MAXT) f(MAXT, MAXT);
+}
+} // namespace fnx::ds41
