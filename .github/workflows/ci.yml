@@ -60,7 +60,7 @@ jobs:
           - model: ds41
             arch: 70
             ncard: 6
-            targets: bin/ds41_probe bin/ds41_contract_test bin/gguf_test bin/sfnx_input_test bin/rope_test bin/pipe_sched_test
+            targets: bin/ds41_probe bin/ds41_contract_test bin/gguf_test bin/sfnx_input_test bin/rope_test bin/pipe_sched_test bin/ds41_session_test
           - model: 35b
             arch: 70
             ncard: 2
@@ -116,6 +116,8 @@ jobs:
         if: matrix.model == 'nano'
       - run: bin/ds41_contract_test
         if: matrix.model == 'ds41'
+      - run: bin/ds41_session_test
+        if: matrix.model == 'ds41' && matrix.ncard == 6
       - run: bin/gguf_test
         if: matrix.model == 'ds41'
       - run: tools/build_guards_check.sh
