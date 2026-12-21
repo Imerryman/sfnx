@@ -1,0 +1,50 @@
+# DS41 CPU expert service timing
+
+Set `FNX_DS41_CPU_TRACE_CALLS=N` before loading a DS41 CPU-pool Model, with
+`1 <= N <= 4096`. The default is 0. Both stage mailboxes share one CPU
+service and one buffer holding the most recent N successful nonempty calls.
+The reports use the existing tier output on stderr after a lab run or at a
+serving completion boundary. Reports can include warmup, prefill, and decode.
+Serving deltas describe the shared pool between reports and can cover several
+slots or windows.
+
+Each versioned line has space-delimited `key=value` fields. Times are
+nonnegative elapsed intervals. CPU times use `std::chrono::steady_clock`
+and print decimal microseconds with three places.
+
+| Line | Fields and scope |
+| --- | --- |
+| `ds41_cpu_pool_v1` | `epoch` identifies the mailbox service lifetime within a loaded Model. The successful dispatch indices in the requested interval span `[begin,end)`. `retained` is the number printed and `omitted` the number overwritten in that interval. `answered` counts successful mailbox replies, including an empty host request if any. `aborted` counts host refusal or abort replies. Their sum counts host-handled publications. The GPU handles all-resident calls locally. `cold_entries`, `expert_rows` and `mailbox_us` cover all successful replies in the interval, including overwritten records. `queue_us=unavailable` indicates the absence of a host-clock timestamp at publication. |
+| `ds41_cpu_pool_call_v1` | A retained record belongs to the preceding CPU header. Identity consists of `index`, zero-based `stage`, `seq`, physical mailbox `slot` and model `layer`. DS41 uses `seq = window_tag * 64 + layer` and `slot = seq % 64`. `width` is the descriptor's target row count. The mailbox describes target rows across lanes and drafts. Lane count, scheduler slot, and prefill/decode phase require external context. |
+| `ds41_cpu_pool_gpu_v1` | Existing per-stage device counters. `calls` counts routed MoE layer invocations and `cold_picks` counts cold expert-row selections. `pending` counts cold calls whose first response poll found the mailbox pending. `poll_ns` sums the stage lead wait kernel's block-0 intervals measured with the device's `%globaltimer`. It includes initial response loads, successful and failed waits, and a small interval when the first response load is already terminal. It ends before the reduction of the CPU partials. The lifetime is the current Engine or, for deltas, since the previous tier delta read. |
+
+`cold_entries` counts distinct cold experts per request. `expert_rows` is
+the sum of rows across those experts. `jobs` counts worker tickets across
+all NUMA parts, including prep, gate/up and down. `dispatch_us` spans the
+pool's worker dispatch through completion of every part, after batch planning.
+`mailbox_us` spans the host service handler through response publication
+and includes mailbox copy, validation and planning. For a mean dispatch
+duration over retained records, divide their sum by `retained`. For the
+mean mailbox duration over the report interval, divide aggregate
+`mailbox_us` by `answered`. An empty denominator has no mean.
+`poll_ns` covers more polls than `pending` counts. The report has no
+count of all timed cold polls for a mean. A failed tier report leaves the
+previous successful delta baselines available for a retry.
+
+GPU polling can overlap work on another stage. Its aggregate and the CPU
+durations have separate clock domains and scopes. Summing them or
+subtracting one from the other cannot give pipeline critical-path time
+or publication-to-dispatch delay. A host can miss an overwritten publication
+it never polled, so losses in `omitted` count only overwritten trace records
+for completed dispatches.
+
+The trace reuses the pool's and mailbox service's existing clock reads. It
+adds one bounded record per successful dispatch and takes the existing
+stats lock just before response publication when enabled, so a report
+after a drained workload sees the recorded reply. The ring holds at most
+192 KiB on x86-64. It is allocated at service startup and copied and
+formatted at report time. The existing device readback also carries the
+stage totals when tracing is enabled. Use a quiescent report boundary for
+matched CPU and GPU intervals. A mailbox restart drops the old ring and
+increments `epoch`, which scopes tag reuse. Record any restart, omitted
+calls and trace-on overhead when interpreting native results.

@@ -287,8 +287,8 @@ CPU_POOL_FLAGS := -O2 -std=c++17 -Wall -mavx2 -mfma -mf16c -ffp-contract=off -pt
 build/ggml_quants_ref.o: $(GG)/src/ggml-quants.c
 	@mkdir -p build
 	gcc-14 -O2 -std=c11 -c -o $@ $< -I$(GG)/include -I$(GG)/src -I$(GG)/src/ggml-cpu
-bin/cpu_pool_test: tools/cpu_pool_test.cpp $(CPU_POOL_DEP) build/ggml_quants_ref.o
-	mkdir -p bin && g++-14 $(CPU_POOL_FLAGS) -o $@ tools/cpu_pool_test.cpp src/cpu_pool.cpp src/numa_arena.cpp build/ggml_quants_ref.o
+bin/cpu_pool_test: tools/cpu_pool_test.cpp $(CPU_POOL_DEP) build/ggml_quants_ref.o src/ds41_tier_report.hpp src/ds41_migration.hpp src/ds41_model.hpp src/tier_dev.hpp
+	mkdir -p bin && g++-14 $(CPU_POOL_FLAGS) $(MODEL_DEFS) -o $@ tools/cpu_pool_test.cpp src/cpu_pool.cpp src/numa_arena.cpp build/ggml_quants_ref.o
 bin/cpu_pool_bench: tools/cpu_pool_bench.cpp $(CPU_POOL_DEP)
 	mkdir -p bin && g++-14 $(CPU_POOL_FLAGS) -o $@ tools/cpu_pool_bench.cpp src/cpu_pool.cpp src/numa_arena.cpp
 # ---- end ds41 (WP3)
