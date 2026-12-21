@@ -287,5 +287,5 @@ class CardLoader {
    private:
     void release() noexcept;
 };
-std::unique_ptr<cpu::NumaArena> fill_cold(const LoadPlan&, const Gguf&, int stage, const std::vector<int>& nodes);
+std::unique_ptr<cpu::NumaArena> fill_cold(const LoadPlan&, const Gguf&, int stage, const std::vector<int>& nodes, bool pack8 = false);
 }  // namespace fnx::ds41

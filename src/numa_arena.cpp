@@ -381,7 +381,7 @@ void ExpertShape::check() const {
 // ---------------------------------------------------------------- the arena
 NumaArena::NumaArena(const ExpertShape& s, const std::vector<int>& part_nodes, const std::vector<int>& slots,
                      const AllocOpts& o)
-    : s_(s), slots_(slots) {
+    : s_(s), pack8_(o.pack8), slots_(slots) {
     s_.check();
     const int P = (int) part_nodes.size(), nb = s_.nb();
     if (P < 1 || P > 4) throw std::runtime_error("NumaArena: 1 to 4 parts, not " + std::to_string(P));
@@ -475,6 +475,16 @@ uint8_t* NumaArena::unit(int p, int l, int m, int b, int s) {
     return const_cast<uint8_t*>(static_cast<const NumaArena*>(this)->unit(p, l, m, b, s));
 }
 
+// Eight 17-byte MXFP4 blocks. Keep the exponents in row order, followed by four contiguous
+// 32-byte vectors with rows p and p+4 in opposite halves, as consumed by mx::tot8.
+static void pack_mx8(uint8_t* dst, const uint8_t* src, size_t stride) {
+    for (int r = 0; r < 8; ++r) {
+        const uint8_t* block = src + r * stride;
+        dst[r] = block[0];
+        std::memcpy(dst + 8 + (r % 4) * 32 + (r / 4) * 16, block + 1, 16);
+    }
+}
+
 void NumaArena::fill_part(int p, int l, int s, const void* gate, const void* up, const void* down) {
     if (p < 0 || p >= parts() || l < 0 || l >= layers() || s < 0 || s >= slots_[(size_t) l])
         throw std::runtime_error("NumaArena::fill: part " + std::to_string(p) + " layer " + std::to_string(l) + " slot " +
@@ -486,13 +496,29 @@ void NumaArena::fill_part(int p, int l, int s, const void* gate, const void* up,
     for (int m = GATE; m <= UP; ++m) {
         if (!has(m)) continue;
         const uint8_t* src = (const uint8_t*) (m == GATE ? gate : up);
-        for (int b = 0; b < nbp(p); ++b)
-            std::memcpy(unit(p, l, m, b, s), src + (size_t) (pt.b0 + b) * 32 * rb, 32 * rb);
+        for (int b = 0; b < nbp(p); ++b) {
+            const uint8_t* first = src + (size_t) (pt.b0 + b) * 32 * rb;
+            uint8_t* dst = unit(p, l, m, b, s);
+            if (!pack8_) {
+                std::memcpy(dst, first, 32 * rb);
+                continue;
+            }
+            for (int r = 0; r < 32; r += 8)
+                for (int k = 0; k < s_.kb(); ++k)
+                    pack_mx8(dst + r * rb + k * size_t(136), first + r * rb + k * size_t(17), rb);
+        }
     }
     // down: row n's block b of the part to unit b's row n
     const uint8_t* src = (const uint8_t*) down;
     std::vector<uint8_t*> u((size_t) nbp(p));
     for (int b = 0; b < nbp(p); ++b) u[(size_t) b] = unit(p, l, DOWN, b, s);
+    if (pack8_) {
+        for (int n = 0; n < s_.n_out; n += 8) {
+            const uint8_t* row = src + (size_t) n * rd + (size_t) pt.b0 * 17;
+            for (int b = 0; b < nbp(p); ++b) pack_mx8(u[(size_t) b] + (size_t) n * 17, row + (size_t) b * 17, rd);
+        }
+        return;
+    }
     for (int n = 0; n < s_.n_out; ++n) {
         const uint8_t* row = src + (size_t) n * rd + (size_t) pt.b0 * 17;
         for (int b = 0; b < nbp(p); ++b) std::memcpy(u[(size_t) b] + (size_t) n * 17, row + (size_t) b * 17, 17);

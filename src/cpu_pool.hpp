@@ -224,6 +224,7 @@ private:
 // ---------------------------------------------------------------- the kernels alone, for tools/cpu_pool_test.cpp
 // (each against its twin in src/cpu_mx_ref.hpp, bit for bit)
 namespace kern {
+void packed_scales(const uint8_t* src, float* out);                                 // eight E8M0 scale bytes
 void exp(const float* x, float* y, int n);                                          // n a multiple of 8
 void act(Act a, float lim, const float* g, const float* u, float* h, int n);        // n a multiple of 8
 void quant32(const float* h, int8_t* q, float* d, int32_t* c);                      // one h block
