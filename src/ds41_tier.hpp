@@ -1,12 +1,12 @@
 // ds41 WP6b: one NUMA arena and pool, with every stage's mailbox on one service.
 #pragma once
 #include "ds41_runtime.hpp"
+#include "ds41_pool_option.hpp"
 #include "ds41_kernels.hpp"
 namespace fnx { struct CardBuf; }
 namespace fnx::ds41 {
 struct CpuTier;
 struct PoolPhaseSnapshot;
-bool pool_enabled();
 std::vector<ExpertId> pool_rank(const Plan&);
 std::shared_ptr<CpuTier> pool_load(Runtime&, const Gguf&, bool pack8);
 size_t pool_mailbox_bytes(const Runtime&);

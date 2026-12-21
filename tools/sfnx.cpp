@@ -48,6 +48,8 @@
 #include "sfnx_input.hpp"
 #if FNX_DS41
 #include "../src/ds41_server_pair.hpp"
+#include "../src/ds41_admit_overlap.hpp"
+#include "../src/ds41_runtime.hpp"
 #include "../src/pipe.hpp"
 #endif
 
@@ -422,6 +424,8 @@ struct Server {
 #if FNX_DS41
     const bool pair_windows = fnx::ds41::paired_server_option();
     const int admit_stride = fnx::ds41::admission_stride(pair_windows);
+    const bool overlap = fnx::ds41::admit_overlap_option(pair_windows, admit_stride, m.ds41_rt && m.ds41_rt->cpu_tier);
+    fnx::ds41::AdmissionTicket<fnx::BatchDecoder> companion;
 #endif
 
     // slot i's request is ended by BSTOP <i>, or by a STOP that came while it was the latest request line (STOP acts on
@@ -478,6 +482,7 @@ struct Server {
             fnx::ds41::require_pair_support(fnx::batch_drafts() == fnx::BatchDrafts::block, a.batch,
                                             fnx::nstages(), fnx::stage_slots());
             std::fprintf(stderr, "sfnx: DS41 paired decode enabled for 4..6 greedy slots\n");
+            if (overlap) std::fprintf(stderr, "sfnx: DS41 prompt overlap enabled for 1..3 greedy slots\n");
             if (admit_stride == 2) std::fprintf(stderr, "sfnx: DS41 admission stride 2, defer below 300 ms\n");
         }
 #endif
@@ -776,10 +781,41 @@ struct Server {
         return [this, slot, seq](int done, int total) {
 #endif
             say("PP " + std::to_string(done) + " " + std::to_string(total));
+#if FNX_DS41
+            const bool served = companion.active();
+            if (served) {
+                const int width = companion.width(), prompt = companion.prompt_rows();
+                if (slot < 0 || slot != reading || !dec) throw std::runtime_error("DS41 overlap: wrong reader");
+                // These per-card spans include stream waits. They can overlap.
+                auto spans = [&] {
+                    std::string out;
+                    for (double ms : e.last_card_ms) {
+                        if (!out.empty()) out += ',';
+                        out += std::to_string(ms);
+                    }
+                    return out;
+                };
+                const double prompt_ms = e.last_ms;
+                const auto prompt_cards = spans();
+                try {
+                    companion.settle(e, *dec, slots,
+                        [](int i, int token) { say("BT " + std::to_string(i) + " " + std::to_string(token)); },
+                        [&](int i, bool eos) {
+                            finish_slot(i, eos ? fnx::Finish::stop : slot_stopped(i) ? fnx::Finish::cancel : fnx::Finish::length);
+                        });
+                } catch (const fnx::Refused& ex) {
+                    throw std::runtime_error(std::string("DS41 overlap settle: ") + ex.what());
+                }
+                std::fprintf(stderr, "sfnx: overlap slot %d at %d/%d prompt_rows %d lanes %d verify_rows %d prompt_ms %.3f settle_wait_ms %.3f draft_ms %.3f capture_ms %.3f prompt_cards_ms %s decode_cards_ms %s\n",
+                             slot, done, total, prompt, width, dec->last_rows, prompt_ms, dec->last_verify_ms, dec->last_draft_ms,
+                             e.last_capture_ms, prompt_cards.c_str(), spans().c_str());
+            }
+#endif
             if (in.stop_now) throw Interrupted{done};
             if (slot >= 0 ? in.yielded(slot, seq) || in.bstopped(slot, seq) : solo_yield_to(seq) >= 0) throw Interrupted{done};
             if (!any_decoding()) return;
 #if FNX_DS41
+            if (served) return;
             if (paced && pace.defer(done, total, std::chrono::steady_clock::now(), slots,
                                     [&](int i) { return slot_stopped(i); })) {
                 std::fprintf(stderr, "sfnx: slot %d deferred decode at prompt row %d of %d\n", slot, done, total);
@@ -1003,6 +1039,12 @@ struct Server {
                                  i, donor_tokens, e.free_pages());
                 }
             }
+#if FNX_DS41
+            fnx::ds41::ScopedPromptHook hook(e.on_prefill_submitted, overlap, images, [&](int n) {
+                if (!dec || in.stop_now || in.yielded(i, r.seq) || in.bstopped(i, r.seq)) return;
+                companion.launch(e, *dec, slots, i, n, pages_for, [&](int id) { return slot_stopped(id); });
+            });
+#endif
             s.read(r.ids, st, progress(i, r.seq, images), r.hints);
             st.prompt_ms += clone_ms;   // the copy is part of this request's prompt cost (0 when no clone ran)
             reading = -1;
