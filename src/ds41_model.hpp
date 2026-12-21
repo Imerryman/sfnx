@@ -47,6 +47,9 @@ constexpr int EG_COLS = (EG_NGRAM - 1) * EG_HEADS, EG_DIM = 256;   // 24 rows of
 constexpr int EG_IDS = 99092;                                 // compressed token ids (engram.token_map's range)
 constexpr int64_t EG_PRIME_FROM = 16000000;                   // engram.vocab_size: the head sizes are the primes from here
 constexpr int DS_BLOCKS = 3, DS_BLOCK = 5, DS_NEXP = 128, DS_TOPK = 3, DS_MARKOV = 256, DS_NOISE = 128799;
+constexpr int DS_TARGET0 = 37, DS_TAPS = 3, DS_TAP_W = DS_TAPS * N;
+constexpr int DS_LANES = 6, DS_ROWS = DS_LANES * DS_BLOCK, DS_RING = 256, DS_SEED_ROWS = 64;
+constexpr size_t DS_WINDOW_BYTES = 544;
 constexpr int NRATIO = NL + DS_BLOCKS;                        // compress_ratios: the trunk's and DSpark's blocks
 constexpr int64_t EXPERT_BYTES = 3LL * N * FF / 32 * 17;      // one routed expert (gate, up, down) in MXFP4: 18.8 MB
 static_assert(FF % 32 == 0 && NQH % NGRP == 0 && NQH * HD / NGRP == 4096, "the shapes the splits are written for");
@@ -159,6 +162,7 @@ struct Plan {
     std::vector<RoleInfo> roles;   // the files given, main first
     bool dspark = false;
     size_t dspark_dense = 0, dspark_experts = 0;   // its weights (placed by WP11)
+    size_t dspark_device_weights = 0;             // bytes requested by cudaMalloc, after dense Q8 conversion
     std::vector<float> ds_clamp_exp, ds_clamp_shexp;   // ds41 WP11: DSpark's SwiGLU clamps a block, routed and shared
     std::vector<StagePlan> stages;
     std::vector<CardPlan> cards;
@@ -194,14 +198,28 @@ struct Memory {
     size_t weights = 0, experts = 0, pages = 0, rings = 0, staging = 0, scratch = 0, padding = 0;
     size_t total() const { return weights + experts + pages + rings + staging + scratch + padding; }
 };
+// One init-time policy for plan and upload. The target already reserves its own graph/mapping headroom.
+constexpr size_t DS_GRAPH_MARGIN = size_t(448) << 20;
+struct DraftPlacement {
+    int owner = -1, tap_card = -1;
+    size_t weights = 0, buffers = 0;
+    bool enabled() const { return owner >= 0; }
+    size_t reserve() const { return enabled() ? weights + buffers + DS_GRAPH_MARGIN : 0; }
+};
+int dspark_owner(const char* setting, bool enabled, int ncard, int head_lead);
+size_t dspark_buffer_bytes(int lanes, size_t scratch_bytes);
+DraftPlacement dspark_placement(const Plan&, int owner, int lanes, size_t scratch_bytes);
 struct LoadPlan {
     Plan model;
     int context = 0, lanes = 0;
+    DraftPlacement draft;
     std::vector<Memory> memory;
     std::vector<std::vector<Slice>> slices;
     std::vector<std::vector<char>> resident;  // [NL][NEXP], common to every card of a stage
 };
 LoadPlan load_plan(const Plan&, const Gguf&, int context = 0, int lanes = 0, const std::vector<ExpertId>& ranked = {});
+LoadPlan load_plan(const Plan&, const Layout&, int context = 0, int lanes = 0, const std::vector<ExpertId>& ranked = {},
+                   int draft_owner = -1, size_t draft_scratch = 0);
 // Diagnostic prefix on two physical cards. It retains the checked model contract,
 // but recomputes every byte count for this split before the ordinary loader runs.
 Plan prefix_plan(const Plan&, const Gguf&, int hi, int cut=0, bool one=false);

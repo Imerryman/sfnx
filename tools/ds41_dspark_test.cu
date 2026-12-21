@@ -41,6 +41,7 @@
 #include <random>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -152,6 +153,215 @@ double rel_l2(const float* a, const float* b, int n) {
 }
 
 // ---------------------------------------------------------------- part 1: the new kernels, no model
+__global__ void hold_target(unsigned* flags, unsigned long long cycles) {
+    if (threadIdx.x != 0) return;
+    const auto start = clock64();
+    atomicExch(flags, 1u);
+    while (!atomicAdd(flags + 1, 0u) && clock64() - start < cycles) __nanosleep(1024);
+}
+
+__global__ void release_target(unsigned* flags) {
+    atomicExch(flags + 1, 1u);
+}
+
+__global__ void sample_target_start(unsigned* flags) {
+    flags[2] = atomicAdd(flags, 0u);
+}
+
+// A single CTA with no shared memory keeps the target stream busy while leaving SM resources for a real draft.
+// The release is explicit. The GPU watchdog bounds the original (serialized) draft path and failure cleanup.
+struct BusyTarget {
+    Dev<unsigned> flags{3};
+    int device;
+    cudaStream_t target, control = nullptr;
+    cudaEvent_t done = nullptr;
+
+    BusyTarget(int owner, cudaStream_t stream) : device(owner), target(stream) {}
+    void start(int clock_khz) {
+        cu(cudaStreamCreateWithFlags(&control, cudaStreamNonBlocking), "target fixture control stream");
+        cu(cudaEventCreateWithFlags(&done, cudaEventDisableTiming), "target completion event");
+        cu(cudaStreamSynchronize(nullptr), "initialize target fixture flags");
+        hold_target<<<1, 32, 0, target>>>(flags.p, 20000ULL * clock_khz);
+        cu(cudaGetLastError(), "hold target stream");
+        cu(cudaEventRecord(done, target), "record target completion");
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        unsigned started = 0;
+        do {
+            sample_target_start<<<1, 1, 0, control>>>(flags.p);
+            cu(cudaGetLastError(), "sample target start flag");
+            cu(cudaMemcpyAsync(&started, flags.p + 2, sizeof(started), cudaMemcpyDeviceToHost, control), "read target start flag");
+            cu(cudaStreamSynchronize(control), "wait for target start flag");
+            if (started) return;
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        } while (std::chrono::steady_clock::now() < deadline);
+        throw std::runtime_error("target fixture kernel did not start");
+    }
+    ~BusyTarget() {
+        cudaSetDevice(device);
+        if (control) release_target<<<1, 1, 0, control>>>(flags.p);
+        cudaStreamSynchronize(target);
+        if (done) cudaEventDestroy(done);
+        if (control) {
+            cudaStreamSynchronize(control);
+            cudaStreamDestroy(control);
+        }
+    }
+};
+
+void test_placement(int owner, int head) {
+    if (owner == head) throw std::runtime_error("placement check requires two CUDA devices");
+    constexpr int T = fnx::MAXT;
+    cu(cudaSetDevice(owner), "owner device");
+    cudaStream_t owner_stream;
+    cu(cudaStreamCreateWithFlags(&owner_stream, cudaStreamNonBlocking), "owner stream");
+    Dev<int8_t> fc(size_t(N) * K::DS_TAP_W), kv(size_t(K::HD) * N);
+    Dev<uint16_t> fc_scale(fc.n / 32), kv_scale(kv.n / 32);
+    Dev<float> norm(N);
+    // Share zero planes across the synthetic vocab, Markov head, router and FFN. Zero stride reuses one MXFP4
+    // expert for every id. The fixture exercises the real draft graph without a multi-GiB draft GGUF.
+    Dev<int8_t> zero_codes(size_t(VOCAB) * N / 32 * 34);
+    Dev<uint16_t> zero_scales(size_t(VOCAB) * N / 32), zero_markov(size_t(VOCAB) * RANK);
+    Dev<float> zero_float(size_t(NE) * N);
+    std::vector<int8_t> codes(fc.n);
+    for (int i = 0; i < N; ++i) codes[size_t(i) * K::DS_TAP_W + (i % K::DS_TAPS) * N + i] = 64;
+    fc.put(codes);
+    codes.assign(kv.n, 0);
+    for (int i = 0; i < K::HD; ++i) codes[size_t(i) * N + i] = 64;
+    kv.put(codes);
+    fc_scale.put(std::vector<uint16_t>(fc_scale.n, h16(1.f / 64)));
+    kv_scale.put(std::vector<uint16_t>(kv_scale.n, h16(1.f / 64)));
+    norm.put(std::vector<float>(N, 1));
+    K::DsparkW w;
+    w.fc = {fc.p, fc_scale.p};
+    w.enc_norm = w.out_norm = norm.p;
+    w.conf = zero_float.p;
+    w.head = {zero_codes.p, zero_scales.p};
+    w.embd = zero_codes.p;
+    w.markov_w1 = w.markov_w2 = zero_markov.p;
+    for (auto& block : w.blk) {
+        block.attn_norm = block.q_a_norm = block.kv_norm = block.ffn_norm = norm.p;
+        block.sinks = zero_float.p;
+        block.hc_attn = block.hc_ffn = {zero_float.p, zero_float.p, zero_float.p};
+        block.q_a = block.q_b = block.o_a = block.o_b = block.sh_gu = block.sh_dn = w.head;
+        block.kv = {kv.p, kv_scale.p};
+        block.router = {zero_float.p, zero_float.p};
+        block.gu = block.dn = {zero_codes.p, 0, nullptr};
+    }
+
+    cu(cudaSetDevice(head), "head device");
+    cudaStream_t head_stream;
+    cu(cudaStreamCreateWithFlags(&head_stream, cudaStreamNonBlocking), "head stream");
+    {
+        // Two windows use distinct source rows and overwrite the same transfer buffers in captured order.
+        Dev<float> input(2 * T * K::DS_TAP_W), tap(T * K::DS_TAP_W);
+        Dev<K::DsSeedRow> descriptors(2 * T), rows(T);
+        std::vector<float> values(input.n);
+        std::vector<K::DsSeedRow> ids(2 * T);
+        for (int r = 0; r < 2 * T; ++r) {
+            ids[r] = {(5 - r % 6), 248 + r};
+            for (int i = 0; i < K::DS_TAP_W; ++i) values[size_t(r) * K::DS_TAP_W + i] = float((i + r * 37) % 113 - 56) / 64;
+        }
+        input.put(values);
+        descriptors.put(ids);
+        cu(cudaDeviceSynchronize(), "head fixture upload complete");
+        cu(cudaSetDevice(owner), "owner device");
+        K::DsBlockSource direct(w, owner, 6, owner_stream), remote(w, owner, 6, owner_stream);
+        remote.attach_taps(head, head_stream);
+        auto read_lane = [&](const K::DsBlockSource& source, int lane) {
+            const auto [p, bytes] = source.lane_state(lane);
+            cudaPointerAttributes attr{};
+            cu(cudaPointerGetAttributes(&attr, p), "ring owner");
+            check(attr.device == owner && attr.type == cudaMemoryTypeDevice, "rings on the draft owner");
+            std::vector<char> host(bytes);
+            cu(cudaMemcpy(host.data(), p, bytes, cudaMemcpyDeviceToHost), "read lane checkpoint");
+            return host;
+        };
+        for (int window = 0; window < 2; ++window) {
+            const int count = window ? 6 : T;
+            cu(cudaMemcpyAsync(direct.taps, values.data() + window * T * K::DS_TAP_W, size_t(count) * K::DS_TAP_W * 4,
+                               cudaMemcpyHostToDevice, owner_stream), "direct taps");
+            cu(cudaMemcpyAsync(direct.seed_rows, ids.data() + window * T, count * sizeof(K::DsSeedRow), cudaMemcpyHostToDevice, owner_stream), "direct rows");
+            direct.seed(count);
+        }
+        cu(cudaStreamSynchronize(owner_stream), "direct seed");
+
+        // The owner's trunk stream is itself being captured. It must remain independent of the head graph.
+        cu(cudaStreamBeginCapture(owner_stream, cudaStreamCaptureModeRelaxed), "begin owner capture");
+        cu(cudaMemsetAsync(direct.tap, 0, sizeof(float), owner_stream), "owner work");
+        cu(cudaSetDevice(head), "head device");
+        cudaGraphExec_t windows[2]{};
+        for (int window = 0; window < 2; ++window) {
+            const int count = window ? 6 : T;
+            cu(cudaStreamBeginCapture(head_stream, cudaStreamCaptureModeRelaxed), "begin head capture");
+            cu(cudaMemcpyAsync(tap.p, input.p + window * T * K::DS_TAP_W, size_t(count) * K::DS_TAP_W * 4,
+                               cudaMemcpyDeviceToDevice, head_stream), "trunk taps");
+            cu(cudaMemcpyAsync(rows.p, descriptors.p + window * T, count * sizeof(K::DsSeedRow), cudaMemcpyDeviceToDevice, head_stream), "trunk rows");
+            remote.seed_from_trunk(count, tap.p, rows.p);
+            cudaGraph_t graph = nullptr;
+            cu(cudaStreamEndCapture(head_stream, &graph), "end head capture");
+            cu(cudaGraphInstantiate(&windows[window], graph, nullptr, nullptr, 0), "instantiate head graph");
+            cu(cudaGraphDestroy(graph), "free head graph definition");
+        }
+        cu(cudaSetDevice(owner), "owner device");
+        cudaGraph_t graph = nullptr;
+        cu(cudaStreamEndCapture(owner_stream, &graph), "end independent owner capture");
+        cu(cudaGraphDestroy(graph), "free owner graph definition");
+
+        for (int pass = 0; pass < 2; ++pass) {
+            cu(cudaSetDevice(head), "head device");
+            for (auto exec : windows) cu(cudaGraphLaunch(exec, head_stream), "replay head and remote seed");
+            cu(cudaStreamSynchronize(head_stream), "seed has joined head stream");
+            cu(cudaSetDevice(owner), "owner device");
+            for (int lane = 0; lane < 6; ++lane) {
+                auto expected = read_lane(direct, lane);
+                check(std::any_of(expected.begin(), expected.end(), [](char x) { return x != 0; }), "nonzero direct seed");
+                auto saved = read_lane(remote, lane);
+                check(saved == expected, "transport and seed match direct owner execution");
+                remote.reset(lane, owner_stream);
+                cu(cudaStreamSynchronize(owner_stream), "reset lane");
+                auto cleared = read_lane(remote, lane);
+                check(std::all_of(cleared.begin(), cleared.end(), [](char x) { return x == 0; }), "lane reset clears owner ring");
+                const auto [p, bytes] = remote.lane_state(lane);
+                cu(cudaMemcpyAsync(p, saved.data(), bytes, cudaMemcpyHostToDevice, owner_stream), "restore lane checkpoint");
+                cu(cudaStreamSynchronize(owner_stream), "restored lane");
+                check(read_lane(remote, lane) == expected, "restored owner ring bytes");
+                remote.reset(lane, owner_stream);
+                cu(cudaStreamSynchronize(owner_stream), "release reused lane");
+            }
+        }
+        const std::vector<fnx::BlockRequest> requests{{5, 266, 0}, {3, 268, 0}};
+        const auto expected = direct.draft(requests);
+        cudaDeviceProp prop{};
+        cu(cudaGetDeviceProperties(&prop, owner), "owner properties");
+        if (!prop.concurrentKernels || prop.clockRate <= 0)
+            throw std::runtime_error("placement check requires concurrent kernels and a valid device clock");
+        for (int pass = 0; pass < 2; ++pass) {
+            BusyTarget busy(owner, owner_stream);
+            busy.start(prop.clockRate);
+            cu(cudaSetDevice(head), "head device");
+            for (auto exec : windows) cu(cudaGraphLaunch(exec, head_stream), "seed before remote draft");
+            cu(cudaSetDevice(owner), "owner device");
+            const auto actual = remote.draft(requests);
+            const auto completion = cudaEventQuery(busy.done);
+            if (completion != cudaErrorNotReady) cu(completion, "target completion status");
+            check(completion == cudaErrorNotReady, pass ? "draft replay finished while owner target stream was busy"
+                                                       : "first draft finished while owner target stream was busy");
+            for (size_t lane = 0; lane < expected.size(); ++lane)
+                for (size_t pos = 0; pos < expected[lane].size(); ++pos) {
+                    const auto& a = actual.at(lane).at(pos);
+                    const auto& e = expected[lane][pos];
+                    check(a.token == e.token && a.acceptance == e.acceptance && a.candidates == e.candidates,
+                          "overlapped draft matches the direct source");
+                }
+        }
+        cu(cudaSetDevice(head), "head device");
+        for (auto exec : windows) cu(cudaGraphExecDestroy(exec), "free head graph executable");
+    }
+    cu(cudaStreamDestroy(head_stream), "free head stream");
+    cu(cudaSetDevice(owner), "owner device");
+    cu(cudaStreamDestroy(owner_stream), "free owner stream");
+}
+
 void test_dense(cudaStream_t st) {
     std::printf("dense: Q8_0 (split) x q8_1 rows against exact integer math\n");
     struct Shape {
@@ -1053,6 +1263,11 @@ void part3(const std::string& path, const K::DsparkW& gw, const P::Weights& w, C
 
 int main(int argc, char** argv) {
     try {
+        if (argc == 4 && std::string(argv[1]) == "--placement") {
+            test_placement(std::stoi(argv[2]), std::stoi(argv[3]));
+            std::printf("ds41_dspark_test placement: %d checks, %d failed\n", checks, fails);
+            return fails != 0;
+        }
         std::string models = std::getenv("DS41_MODELS") ? std::getenv("DS41_MODELS") : "/mnt/qwen-test/maya-models-2026-12-15", dump;
         bool no_model = false;
         for (int i = 1; i < argc; ++i) {
@@ -1060,7 +1275,7 @@ int main(int argc, char** argv) {
             if (a == "--models" && i + 1 < argc) models = argv[++i];
             else if (a == "--dump" && i + 1 < argc) dump = argv[++i];
             else if (a == "--no-model") no_model = true;
-            else throw std::runtime_error("usage: ds41_dspark_test [--models DIR] [--dump FILE] [--no-model]");
+            else throw std::runtime_error("usage: ds41_dspark_test [--models DIR] [--dump FILE] [--no-model] | --placement OWNER HEAD");
         }
         cudaDeviceProp prop{};
         cu(cudaGetDeviceProperties(&prop, 0), "device");

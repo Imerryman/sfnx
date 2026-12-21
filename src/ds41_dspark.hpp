@@ -35,6 +35,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <map>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -47,14 +48,8 @@ class Gguf;
 
 namespace fnx::ds41 {
 
-constexpr int DS_LANES = 6;                    // lanes a draft pass takes at most
-constexpr int DS_ROWS = DS_LANES * DS_BLOCK;   // a pass's rows (30), lane-major
-constexpr int DS_RING = 256;                   // a lane's ring slots a block: 128 + the block's 5 + a verify window's rows
-constexpr int DS_SEED_ROWS = TMAX;             // rows a seed call takes (64)
-constexpr int DS_TAPS = 3, DS_TAP_W = DS_TAPS * N;   // a seed row's taps: the stream means entering layers 37, 38, 39
-constexpr int DS_TARGET0 = 37;
 constexpr int DS_MK_BLOCKS = 160;              // the Markov argmax's blocks over the vocabulary
-static_assert(DS_ROWS <= TMAX && DS_BLOCK * DS_LANES <= 32, "a pass's rows in one chunk of the dense projections");
+static_assert(DS_SEED_ROWS <= TMAX && DS_ROWS <= 32, "a pass's rows in one chunk of the dense projections");
 
 // one block's weights on the card
 struct DsBlockW {
@@ -166,7 +161,8 @@ struct DsparkDev {
     DsparkDev& operator=(const DsparkDev&) = delete;
 
    private:
-    std::vector<void*> allocs_;
+    int device_ = -1;
+    std::vector<std::shared_ptr<void>> allocs_;
     void* dev(size_t bytes);
 };
 
