@@ -8,6 +8,7 @@
 #include "../src/ds41_engram_readers.hpp"
 #include "../src/ds41_routed_tiles.hpp"
 #include "../src/ds41_index_warp.hpp"
+#include "../src/ds41_server_pair.hpp"
 #include "../src/pipe.hpp"
 #include "../src/pipe_sched.hpp"
 #include "../src/gguf_layout.hpp"
@@ -332,6 +333,148 @@ void check_passes(int n) {
     if (int(visited.size()) != n || passes != (n+W-1)/W) failed("MXFP4 job length");
     for (int i = 0; i < int(visited.size()); ++i)
         if (visited[i] != i) failed("MXFP4 job gap or overlap");
+}
+
+// Exercise the actual serving coordinator and the production ticket scheduler.
+// Device work and the token returned by each lane are scripted.
+struct PairEngine {
+    fnx::PipeSched pipe{2, 2};
+    int free = 6, pos = 15;
+    int in_flight() const { return pipe.in_flight(); }
+    int lane_pos(int) const { return pos; }
+    int max_ctx() const { return 64; }
+    int free_pages() const { return free; }
+    int lane_pages(int) const { return 1; }
+};
+struct PairLane {
+    struct { float temperature = 0; } s;
+    int lane = 0;
+    int rows() const { return 6; }
+};
+struct PairSlot {
+    PairLane bl;
+    int lane = 0, sat_out = 0, produced = 1, rounds = 0, paired_rounds = 0, max_new = 4;
+    bool decoding = true, paused = false;
+};
+struct PairDecoder {
+    PairEngine& e;
+    std::string order;
+    struct Pending { unsigned ticket; std::vector<int> limits; };
+    struct Result { bool eos; };
+    void fit(const std::vector<PairLane*>& lanes, const std::vector<int>& limits) {
+        if (lanes.size() < 2 || lanes.size() > 3 || limits.size() != lanes.size()) failed("pair fit size");
+        order += "F";
+    }
+    Pending launch(const std::vector<PairLane*>& lanes, const std::vector<int>& limits) {
+        std::vector<int> ids;
+        for (auto* l : lanes) ids.push_back(l->lane);
+        order += "L";
+        return {e.pipe.launch(ids), limits};
+    }
+    std::vector<Result> settle(Pending& pending, const std::vector<int>& limits, std::function<void(int,int)> emit) {
+        if (limits != pending.limits) failed("limits changed after launch");
+        order += "S";
+        const auto ids = e.pipe.get(pending.ticket).lanes;
+        e.pipe.due(pending.ticket);
+        e.pipe.finished(pending.ticket);
+        std::vector<Result> out;
+        for (size_t r = 0; r < ids.size(); ++r) {
+            const int id = ids[r];
+            if (limits[r] != (id == 4 ? 1 : 3)) failed("lane budget changed");
+            emit((int) r, 100 + id);
+            if (id == 2) emit((int) r, 202);
+            out.push_back({id == 1});
+        }
+        e.pipe.committed(pending.ticket);
+        return out;
+    }
+};
+
+void test_paired_server() {
+    const auto expect = [](bool ok, const char* what) { ++checks; if (!ok) failed(what); };
+    const char* key = "FNX_DS41_SERVER_PAIR";
+    unsetenv(key);
+    expect(!paired_server_option(), "pair enabled by default");
+    for (const char* v : {"0", "1", "", " 1", "2", "-1", "1x", "4294967297"}) {
+        setenv(key, v, 1);
+        const bool yes = !std::strcmp(v,"1");
+        const bool valid = yes || !std::strcmp(v,"0");
+        try {
+            const bool selected = paired_server_option();
+            expect(valid && selected == yes, "pair flag");
+        } catch (const std::runtime_error&) { expect(!valid, "valid pair flag refused"); }
+    }
+    unsetenv(key);
+    for (int n = 3; n <= 7; ++n)
+        for (bool block : {false, true})
+            for (int stages : {1,2})
+                for (int tickets : {1,2}) {
+                    bool ok = true;
+                    try { require_pair_support(block, n, stages, tickets); }
+                    catch (const std::runtime_error&) { ok = false; }
+                    expect(ok == (block && n >= 4 && n <= 6 && stages == 2 && tickets == 2), "pair setup");
+                }
+
+    for (int n : {3,4,5,6}) {
+        PairEngine engine;
+        PairDecoder dec{engine, {}};
+        std::vector<PairSlot> slots(6);
+        std::vector<int> ids{4,1,3,5,0,2};
+        ids.resize(n);
+        for (int i = 0; i < 6; ++i) {
+            slots[i].lane = slots[i].bl.lane = 5-i;
+            if (slots[i].lane == 4) slots[i].max_new = 2;
+        }
+        std::vector<int> seen, done;
+        auto step = [&]() {
+            return paired_server_step(engine, dec, slots, ids, [](int p) { return p / 16 + 1; },
+                [&](int id, int token) {
+                    expect(token == 105-id || (id == 3 && token == 202), "wrong BT destination");
+                    seen.push_back(id);
+                }, [&](int id, bool eos) {
+                    expect(!engine.in_flight() && ((id == 4 && eos) || (id == 1 && !eos)), "unsafe finish");
+                    done.push_back(id);
+                });
+        };
+        if (n == 3) {
+            expect(!step() && dec.order.empty(), "small tail split");
+            continue;
+        }
+        slots[5].bl.s.temperature = 0.5f;
+        expect(!step(), "mixed sampling split");
+        slots[5].bl.s.temperature = 0;
+        slots[3].paused = true;
+        expect(!step(), "paused lane split");
+        slots[3].paused = false;
+        slots[3].sat_out = 1;
+        expect(!step(), "starved lane split");
+        slots[3].sat_out = 0;
+        engine.free = n - 1;
+        expect(!step(), "insufficient pages");
+        engine.free = n;
+        engine.pos = 60;
+        expect(!step(), "context overflow");
+        engine.pos = 15;
+        const auto ticket = engine.pipe.launch({0});
+        expect(!step() && engine.in_flight() == 1, "pending input");
+        engine.pipe.due(ticket);
+        engine.pipe.finished(ticket);
+        engine.pipe.committed(ticket);
+        ids[1] = ids[0];
+        bool refused = false;
+        try { step(); } catch (const std::runtime_error&) { refused = true; }
+        expect(refused && !engine.in_flight(), "duplicate lane");
+        ids[1] = 1;
+        expect(dec.order.empty() && seen.empty() && done.empty(), "fallback changed state");
+        expect(step() && !engine.in_flight() && dec.order == "FFLLSS", "ticket lifecycle");
+        expect(done == std::vector<int>({4,1}) && (int) seen.size() == n+1, "EOS and cap accounting");
+        for (int i = 0; i < 6; ++i) {
+            const bool ran = std::find(ids.begin(), ids.end(), i) != ids.end();
+            const auto& s = slots[i];
+            expect(s.rounds == int(ran) && s.paired_rounds == int(ran) &&
+                   s.produced == 1 + (ran ? (i == 3 ? 2 : 1) : 0), "cross-slot bookkeeping");
+        }
+    }
 }
 
 void test_index_warp() {
@@ -723,6 +866,7 @@ int main() {
         test_engram_readers(p6);
         test_routed_tiles();
         test_index_warp();
+        test_paired_server();
         test_device_staging(fnx::NCARD == 4 ? p4 : p6, us);
         test_draft_placement(p6, us, plan(us, &me, nullptr, two));
         test_shared_load(p4, p6);

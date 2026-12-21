@@ -46,6 +46,10 @@
 #include "../src/env.hpp"
 #include "../src/session.hpp"
 #include "sfnx_input.hpp"
+#if FNX_DS41
+#include "../src/ds41_server_pair.hpp"
+#include "../src/pipe.hpp"
+#endif
 
 namespace {
 
@@ -368,6 +372,9 @@ struct Slot {
     long seq = 0;   // the request it reads or decodes for (Input's number: BSTOP and BYIELD for it)
     int max_new = 0, produced = 0, x = -1;
     int rounds = 0;   // batched windows it was in (after its first token's)
+#if FNX_DS41
+    int paired_rounds = 0;
+#endif
     fnx::Sampling s;
     std::mt19937_64 rng;
     std::vector<int> recent;   // the tokens before the next pick (the penalty window's)
@@ -412,6 +419,9 @@ struct Server {
     long clock = 0;
     int reading = -1;   // the slot whose prompt is being read (its lane is never parked for room)
     std::unique_ptr<fnx::BatchDecoder> dec;   // FNX_BATCH_DRAFTS: the batched windows carry drafts
+#if FNX_DS41
+    const bool pair_windows = fnx::ds41::paired_server_option();
+#endif
 
     // slot i's request is ended by BSTOP <i>, or by a STOP that came while it was the latest request line (STOP acts on
     // the latest request, which here decodes in a slot)
@@ -462,6 +472,13 @@ struct Server {
     }
 
     Server(const Args& args, fnx::Model& model, fnx::Engine& eng, Input& input) : a(args), m(model), e(eng), in(input) {
+#if FNX_DS41
+        if (pair_windows) {
+            fnx::ds41::require_pair_support(fnx::batch_drafts() == fnx::BatchDrafts::block, a.batch,
+                                            fnx::nstages(), fnx::stage_slots());
+            std::fprintf(stderr, "sfnx: DS41 paired decode enabled for 4..6 greedy slots\n");
+        }
+#endif
         cache = std::make_shared<fnx::ConvCache>();
         cache->budget = (size_t) a.cache_mib << 20;
         slots.resize((size_t) a.batch);
@@ -588,6 +605,10 @@ struct Server {
                       dec ? sl.bl.offered : 0L, sl.rounds);
         say(buf);
         sl.decoding = false;
+#if FNX_DS41
+        if (pair_windows)
+            std::fprintf(stderr, "sfnx: slot %d paired rounds %d of %d\n", i, sl.paired_rounds, sl.rounds);
+#endif
         sl.sat_out = 0;
         sl.used = ++clock;
         sl.idle_since = std::chrono::steady_clock::now();
@@ -622,6 +643,16 @@ struct Server {
             }
             rows.push_back(i);
         }
+#if FNX_DS41
+        // Split before the shared MAXT cut so each disjoint group can use a full row budget.
+        if (pair_windows && dec && fnx::ds41::paired_server_step(
+                e, *dec, slots, rows, pages_for,
+                [](int i, int tok) { say("BT " + std::to_string(i) + " " + std::to_string(tok)); },
+                [&](int i, bool eos) {
+                    finish_slot(i, eos ? fnx::Finish::stop : slot_stopped(i) ? fnx::Finish::cancel : fnx::Finish::length);
+                }))
+            return;
+#endif
         // with drafts, a lane's rows: within the window's MAXT, then their pages if idle lanes can give them, else its
         // drafts cut to the pages it holds (at least its first row, which the loop below sees to as without drafts)
         if (dec && !rows.empty()) {
@@ -1003,6 +1034,9 @@ struct Server {
         sl.max_new = r.max_new;
         sl.produced = 1;
         sl.rounds = 0;
+#if FNX_DS41
+        sl.paired_rounds = 0;
+#endif
         sl.x = tok;
         sl.recent.push_back(tok);
         if (dec) {

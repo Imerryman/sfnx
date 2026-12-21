@@ -1,0 +1,85 @@
+// Two disjoint greedy row windows per DS41 server step. No ticket survives a return to the input loop.
+#pragma once
+
+#include "env.hpp"
+
+#include <algorithm>
+#include <array>
+#include <cstddef>
+#include <stdexcept>
+#include <type_traits>
+#include <vector>
+
+namespace fnx::ds41 {
+
+inline bool paired_server_option() {
+    const auto flag = env_int("FNX_DS41_SERVER_PAIR", 0);
+    if (flag != 0 && flag != 1) throw std::runtime_error("FNX_DS41_SERVER_PAIR: expected 0 or 1");
+    return flag == 1;
+}
+
+inline void require_pair_support(bool block, int slots, int stages, int tickets) {
+    if (!block || slots < 4 || slots > 6 || stages != 2 || tickets < 2)
+        throw std::runtime_error("FNX_DS41_SERVER_PAIR: need block drafts, 4..6 slots, two stages and two tickets");
+}
+
+// rows already excludes stopped and paused slots. Check the full unfitted demand before touching
+// draft vectors. If parking or page arbitration might be needed, leave it to the usual single window.
+// Keep the groups intact only until both commits. In particular, slot cleanup and tier reporting can
+// inspect shared engine state, so defer both until all tickets have settled.
+template <class Engine, class Decoder, class Slots, class Pages, class Emit, class Finish>
+bool paired_server_step(Engine& engine, Decoder& dec, Slots& slots, const std::vector<int>& rows,
+                        Pages pages_for, Emit emit, Finish finish) {
+    if (rows.size() < 4 || rows.size() > 6 || engine.in_flight()) return false;
+
+    using Lane = std::remove_reference_t<decltype(slots.front().bl)>;
+    struct Group {
+        std::vector<Lane*> lanes;
+        std::vector<int> ids, limit;
+        typename Decoder::Pending pending;
+    };
+    std::array<Group, 2> groups;
+    int pages = 0;
+    for (size_t r = 0; r < rows.size(); ++r) {
+        const int id = rows[r];
+        auto& s = slots.at(id);
+        if (!s.decoding || s.paused || s.sat_out || s.bl.s.temperature != 0) return false;
+        if (s.lane < 0 || s.bl.lane != s.lane || s.produced < 1 || s.produced >= s.max_new)
+            throw std::runtime_error("DS41 paired server: invalid active slot");
+        for (size_t i = 0; i < r; ++i)
+            if (slots[rows[i]].lane == s.lane) throw std::runtime_error("DS41 paired server: duplicate lane");
+        const int pos = engine.lane_pos(s.lane);
+        if (s.bl.rows() > engine.max_ctx() - pos) return false;
+        pages += std::max(0, pages_for(pos + s.bl.rows()) - engine.lane_pages(s.lane));
+        Group& g = groups[r % 2];
+        g.lanes.push_back(&s.bl);
+        g.ids.push_back(id);
+        g.limit.push_back(s.max_new - s.produced);
+    }
+    if (pages > engine.free_pages()) return false;
+    for (auto& g : groups) dec.fit(g.lanes, g.limit);
+    for (auto& g : groups) g.pending = dec.launch(g.lanes, g.limit);
+    std::array<bool, 6> ended{};
+    for (size_t k = 0; k < groups.size(); ++k) {
+        Group& g = groups[k];
+        const auto got = dec.settle(g.pending, g.limit, [&](int r, int token) {
+            const int id = g.ids.at(r);
+            emit(id, token);
+            ++slots[id].produced;
+        });
+        for (size_t i = 0; i < g.ids.size(); ++i) {
+            auto& s = slots[g.ids[i]];
+            ++s.rounds;
+            ++s.paired_rounds;
+            ended[2 * i + k] = got.at(i).eos;
+        }
+    }
+    if (engine.in_flight()) throw std::runtime_error("DS41 paired server: uncommitted ticket");
+    for (size_t r = 0; r < rows.size(); ++r) {
+        const auto& s = slots[rows[r]];
+        if (ended[r] || s.produced >= s.max_new) finish(rows[r], ended[r]);
+    }
+    return true;
+}
+
+}  // namespace fnx::ds41
