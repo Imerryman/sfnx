@@ -19,7 +19,7 @@ void pool_tick(Runtime&, AdmissionPhase, bool busy = false);
 class PoolWarmup {
 public:
     explicit PoolWarmup(Runtime& rt);
-    ~PoolWarmup();
+    ~PoolWarmup() noexcept;
     PoolWarmup(const PoolWarmup&) = delete;
     PoolWarmup& operator=(const PoolWarmup&) = delete;
     void finish();
@@ -30,6 +30,11 @@ private:
 
 // Both the gate and the heat buffer keep their addresses for the lifetime of the graph.
 inline cudaError_t set_heat_pause(unsigned* paused, bool on, cudaStream_t stream) {
+    cudaStreamCaptureStatus capture;
+    const auto status = cudaStreamIsCapturing(stream, &capture);
+    if (status != cudaSuccess) return status;
+    // A failed window capture can unwind before EndCapture. Never add a gate write to that graph.
+    if (capture != cudaStreamCaptureStatusNone) return cudaErrorStreamCaptureUnsupported;
     return cudaMemsetAsync(paused, on, sizeof(*paused), stream);
 }
 
