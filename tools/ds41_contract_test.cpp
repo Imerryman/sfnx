@@ -9,6 +9,7 @@
 #include "../src/ds41_routed_tiles.hpp"
 #include "../src/ds41_index_warp.hpp"
 #include "../src/ds41_index_prefix.hpp"
+#include "../src/ds41_score_grid.hpp"
 #include "../src/ds41_server_pair.hpp"
 #include "../src/ds41_admit_overlap.hpp"
 #include "../src/pipe.hpp"
@@ -708,6 +709,64 @@ void test_paired_server() {
     }
 }
 
+void test_score_grid() {
+    namespace da = fnx::ds41_attn;
+    const char* key = "FNX_DS41_SCORE_GRID";
+    unsetenv(key);
+    for (bool warp : {false, true}) {
+        ++checks;
+        if (da::score_grid_option(warp)) failed("grid default");
+    }
+    for (const char* value : {"0", "1", "", " 1", "-1", "2", "4294967297", "1x"}) {
+        setenv(key, value, 1);
+        for (bool warp : {false, true}) {
+            ++checks;
+            const bool enabled = !warp && !std::strcmp(value, "1");
+            const bool ok = enabled || !std::strcmp(value, "0");
+            try {
+                if (da::score_grid_option(warp) != enabled || !ok) failed("score grid option");
+            } catch (const std::runtime_error&) { if (ok) failed("score grid refusal"); }
+        }
+    }
+    unsetenv(key);
+    // Simulate the CTA visits and the separate mask stores. A mapped row
+    // reverses the columns, so its earliest key is in the last position.
+    for (int stride : {1, 17, 511, 512, 513, 601, 16384, 65537})
+        for (int visible : {0, 1, 15, 255, 511, 512, 513, 16383, 65537})
+            for (bool mapped : {false,true})
+                for (int count : {-1,0,1,256,513,stride-1,stride,stride+1}) {
+                    const int end = da::score_end(stride,visible,mapped,count);
+                    const int blocks = std::min(stride,da::score_blocks);
+                    std::vector<int> written(stride);
+                    auto key_id = [&](int col) { return mapped ? stride - col - 1 : col; };
+                    for (int b=0; b<blocks; ++b) {
+                        for (int j=b; j<end; j+=blocks)
+                            written.at(j) += key_id(j) < visible && j < count ? 2 : 1;
+                        for (int tid=0; tid<128; ++tid)
+                            for (int j=end+b*128+tid; j<stride; j+=blocks*128) ++written.at(j);
+                    }
+                    ++checks;
+                    if (end < 0 || end > stride || blocks > 512) failed("bounded score geometry");
+                    for (int j=0; j<stride; ++j)
+                        if (written[j] != (j < count && key_id(j) < visible ? 2 : 1)) {
+                            failed("missing, duplicate or out-of-bounds score");
+                            break;
+                        }
+                }
+    // The candidate count is the extent, even with holes, a newest partial
+    // block or an empty list. Every local maximum is an index plus one.
+    for (int last : {-1, 0, 1, 6, 7, 8, 32, 63, 127, 128, 8193, 16383}) {
+        std::array<int,128> ends{};
+        for (int j=0; j<16384; ++j)
+            if (j == last || (j < last && j % 9 == 0)) ends[j%128] = j+1;
+        for (int d=16; d; d/=2)
+            for (int i=0; i<128; ++i)
+                if (i%32+d < 32) ends[i] = std::max(ends[i],ends[i+d]);
+        ++checks;
+        if (std::max({ends[0],ends[32],ends[64],ends[96]}) != last+1) failed("grid candidate extent");
+    }
+}
+
 void test_index_prefix() {
     using fnx::ds41_attn::TopExtent;
     const char* key = "FNX_DS41_INDEX_PREFIX";
@@ -1182,6 +1241,7 @@ int main() {
         test_routed_tiles();
         test_index_warp();
         test_index_prefix();
+        test_score_grid();
         test_paired_server();
         test_admission_progress();
         test_admit_overlap();

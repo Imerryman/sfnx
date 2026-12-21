@@ -1,6 +1,7 @@
 #include "ds41_attn.hpp"
 #include "ds41_index_warp.hpp"
 #include "ds41_index_prefix.hpp"
+#include "ds41_score_grid.hpp"
 #include <atomic>
 #include <cmath>
 #include <climits>
@@ -254,11 +255,8 @@ __global__ void k_kstore(const float* key, const Row* rows, int ratio) {
     __syncthreads();
     pack_k(v, r.keys[j / PAGE] + j % PAGE);
 }
-__global__ void k_scores(const float* qi, const float* w, const Row* rows, int ratio, const int* entries,
-                         const int* counts, float* scores, int stride) {
-    int t = blockIdx.y, c = blockIdx.x;
-    if (c >= stride)
-        return;
+__device__ __forceinline__ void score_column(const float* qi, const float* w, const Row* rows, int ratio, const int* entries,
+                                                const int* counts, float* scores, int stride, int t, int c) {
     int j = entries ? entries[size_t(t) * stride + c] : c;
     bool valid = j >= 0 && j < (rows[t].pos + 1) / ratio && (!counts || c < counts[t]);
     if (!valid) {
@@ -276,6 +274,23 @@ __global__ void k_scores(const float* qi, const float* w, const Row* rows, int r
     }
     if (!threadIdx.x)
         scores[size_t(t) * stride + c] = total;
+}
+__global__ void k_scores(const float* qi, const float* w, const Row* rows, int ratio, const int* entries,
+                         const int* counts, float* scores, int stride) {
+    int t = blockIdx.y, c = blockIdx.x;
+    if (c < stride) score_column(qi, w, rows, ratio, entries, counts, scores, stride, t, c);
+}
+__global__ void k_score_grid(const float* qi, const float* w, const Row* rows, int ratio, const int* entries,
+                             const int* counts, float* scores, int stride) {
+    const int t = blockIdx.y;
+    const int end = score_end(stride, (rows[t].pos + 1) / ratio, entries != nullptr, counts ? counts[t] : stride);
+    // Disjoint ranges. The suffix needs one store per column, not a CTA.
+    for (size_t c = size_t(end) + blockIdx.x * blockDim.x + threadIdx.x; c < size_t(stride); c += gridDim.x * blockDim.x)
+        scores[size_t(t) * stride + c] = -INFINITY;
+    // Every thread in the CTA visits the same sequence of columns. sum()
+    // ends in a CTA barrier before the same scratch can be used again.
+    for (size_t c = blockIdx.x; c < size_t(end); c += gridDim.x)
+        score_column(qi, w, rows, ratio, entries, counts, scores, stride, t, int(c));
 }
 // One warp owns one (query, candidate). All branches before shuffle are
 // uniform within that warp. Four independent warps can share a CTA without
@@ -429,14 +444,28 @@ __global__ void k_candidates(const float* scores, const Row* rows, float* bs, in
     if (!b)
         nb[t] = N;
 }
+template<bool Trim>
 __global__ void k_expand(const int* blocks, const Row* rows, int* entries, int* counts) {
     int t = blockIdx.x, n = rows[t].pos + 1;
+    int end = 0;
     // Preserve fixed eight slots per block, including the newest partial block.
     for (int j = threadIdx.x; j < CAND * 8; j += blockDim.x) {
         int b = blocks[size_t(t) * CAND + j / 8], id = b * 8 + j % 8;
-        entries[size_t(t) * CAND * 8 + j] = (b >= 0 && id < n) ? id : -1;
+        const bool valid = b >= 0 && id < n;
+        entries[size_t(t) * CAND * 8 + j] = valid ? id : -1;
+        if constexpr (Trim) {
+            if (valid) end = j + 1;
+        }
     }
-    if (!threadIdx.x)
+    if constexpr (Trim) {
+        // Four whole warps. Keep the extent, not the number of valid IDs.
+        __shared__ int ends[4];
+        for (int d = 16; d; d /= 2)
+            end = max(end, __shfl_down_sync(0xffffffffu, end, d));
+        if (threadIdx.x % 32 == 0) ends[threadIdx.x / 32] = end;
+        __syncthreads();
+        if (!threadIdx.x) counts[t] = max(max(ends[0], ends[1]), max(ends[2], ends[3]));
+    } else if (!threadIdx.x)
         counts[t] = CAND * 8;
 }
 // ds41 WP11: ahead > 0 also reads the ring's rows at positions pos + 1 .. pos + ahead (DSpark's block rows, which every
@@ -575,11 +604,13 @@ void key_store(const float* x, const Row* r, int ratio, int T, cudaStream_t s) {
     launched();
 }
 void index_scores(const float* q, const float* w, const Row* r, int ratio, const int* ids, const int* n, float* scores,
-                  int stride, int T, cudaStream_t s, bool warp) {
+                  int stride, int T, cudaStream_t s, bool warp, bool grid) {
     shape(T);
     ratio_ok(ratio);
-    need(stride > 0, "ds41 score stride");
-    if (warp)
+    need(stride > 0 && !(grid && warp), "ds41 score stride or incompatible scorer");
+    if (grid)
+        k_score_grid<<<dim3(stride < score_blocks ? stride : score_blocks, T), 128, 0, s>>>(q, w, r, ratio, ids, n, scores, stride);
+    else if (warp)
         k_scores_warp<<<dim3(1 + (stride - 1) / score_warps, T), 32 * score_warps, 0, s>>>(q, w, r, ratio, ids, n, scores, stride);
     else
         k_scores<<<dim3(stride, T), 128, 0, s>>>(q, w, r, ratio, ids, n, scores, stride);
@@ -600,9 +631,10 @@ void candidate_scores(const float* scores, const Row* rows, float* bs, int* n, i
     k_candidates<<<dim3((blocks + 127) / 128, T), 128, 0, s>>>(scores, rows, bs, n, stride, blocks);
     launched();
 }
-void candidate_expand(const int* blocks, const Row* r, int* ids, int* n, int T, cudaStream_t s) {
+void candidate_expand(const int* blocks, const Row* r, int* ids, int* n, int T, cudaStream_t s, bool trim) {
     shape(T);
-    k_expand<<<T, 128, 0, s>>>(blocks, r, ids, n);
+    if (trim) k_expand<true><<<T, 128, 0, s>>>(blocks, r, ids, n);
+    else k_expand<false><<<T, 128, 0, s>>>(blocks, r, ids, n);
     launched();
 }
 void attention(const float* q, const float* sink, const Row* r, int slots, int ratio, const int* sel, float* part,

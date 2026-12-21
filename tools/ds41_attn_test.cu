@@ -217,6 +217,11 @@ void caches_and_attention(int ratio) {
         auto got = alt.get();
         require(got.back() == 123456.f && !std::memcmp(got.data(), reference.data(), reference.size() * sizeof(float)),
                 "warp scores and masks match CTA bitwise");
+        Buf<float> grid(std::vector<float>(IT * STRIDE + 1, 123456.f));
+        da::index_scores(diq.p, diw.p, irr.p, ratio, ids, limits, grid.p, STRIDE, IT, 0, false, true);
+        const auto bounded = grid.get();
+        require(bounded.back() == 123456.f && !std::memcmp(bounded.data(), reference.data(), reference.size() * sizeof(float)),
+                "bounded grid scores and masks match CTA bitwise");
     };
     for (bool mapped : {false, true}) {
         std::vector<int> ids(IT * STRIDE);
