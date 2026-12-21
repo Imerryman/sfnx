@@ -1542,7 +1542,7 @@ extern "C" int fnx_run_cmd(fnx::Model* model, int argc, char** argv) {
         return same == got.size() ? 0 : 1;
     } else if (mode == "lanes_greedy") {
         // L lanes, each the prompt rotated by 97 r tokens: N greedy tokens each alone (one lane at a time, a row a window),
-        // then the same N on L more lanes decoding together (step: a row a lane). Exit 1 unless every lane's tokens match
+        // then the same N decoding together (step: a row a lane). A completed teacher trace exits 3 on disagreement.
         if (argc < 6) { std::fprintf(stderr, "lanes_greedy needs L N (FNX_LANES >= 2 L)\n"); return 2; }
         const int L = std::atoi(argv[4]), n = std::atoi(argv[5]);
         if (L < 1 || L > fnx::MAXT || n < 1) { std::fprintf(stderr, "lanes_greedy: L 1..%d, N >= 1\n", fnx::MAXT); return 2; }
@@ -1627,9 +1627,12 @@ extern "C" int fnx_run_cmd(fnx::Model* model, int argc, char** argv) {
                 for (int t : alone[(size_t) r]) std::fprintf(f, " %d", t);
                 std::fprintf(f, "\n");
             }
-            std::fclose(f);
+            const bool wrote = !std::ferror(f);
+            if (std::fclose(f) != 0 || !wrote) throw std::runtime_error(std::string("lanes_greedy: write failed: ") + lo);
         }
-        return bad ? 1 : 0;
+        if (teacher && (std::fflush(stdout) != 0 || std::ferror(stdout)))
+            throw std::runtime_error("lanes_greedy: cannot finish the teacher report");
+        return bad ? (teacher ? 3 : 1) : 0;
     } else if (mode == "bench_step") {
         // what a window costs by its rows, at a context of C tokens of the prompt (read through the prompt path) on every
         // lane: verify windows of 1..MAXT rows on one lane, then batched windows (step: one row per lane) on 1..L lanes
@@ -1807,11 +1810,24 @@ extern "C" int fnx_run_cmd(fnx::Model* model, int argc, char** argv) {
 int main(int argc, char** argv) {
     try {
 #if FNX_DS41
-        if(argc>=3 && std::string(argv[2])=="compare") {
-            if(argc!=5)throw std::runtime_error("ds41 compare: MODEL compare REF.lgr OTHER.lgr");
+        const std::string mode = argc >= 3 ? argv[2] : "";
+        if (mode == "compare" || mode == "compare-json") {
+            if (argc != 5) throw std::runtime_error("ds41 " + mode + ": MODEL " + mode + " REF.lgr OTHER.lgr");
             Lgr a,b;
             if(!load_lgr(argv[3],a)||!load_lgr(argv[4],b))throw std::runtime_error("compare: cannot read both LGR files");
-            std::printf("%s vs %s: %s\n",argv[3],argv[4],lgr_compare(a,b).str().c_str());
+            if (mode == "compare-json" && (a.k < 10 || b.k < 10 || a.steps.size() != b.steps.size()))
+                throw std::runtime_error("compare-json: need equal row counts and at least 10 candidates per row");
+            const auto c = lgr_compare(a, b);
+            if (mode == "compare-json") {
+                for (double value : {c.kl_mean, c.kl_median, c.kl_p99, c.kl_max, c.top10})
+                    if (!std::isfinite(value)) throw std::runtime_error("compare-json: nonfinite metric");
+                std::printf("{\"rows\":%zu,\"top1\":%d,\"prefix\":%d,\"top10_overlap\":%.17g,"
+                            "\"kl_mean\":%.17g,\"kl_median\":%.17g,\"kl_p99\":%.17g,\"kl_max\":%.17g}\n",
+                            c.n, c.agree, c.run, c.top10, c.kl_mean, c.kl_median, c.kl_p99, c.kl_max);
+                if (std::fflush(stdout) != 0 || std::ferror(stdout)) throw std::runtime_error("compare-json: write failed");
+            } else {
+                std::printf("%s vs %s: %s\n", argv[3], argv[4], c.str().c_str());
+            }
             return 0;
         }
         if(argc>=3 && std::string(argv[2])=="range") {
