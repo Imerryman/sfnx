@@ -76,6 +76,24 @@ RECOVERY_PEER_FIELDS = (
 )
 
 
+def valid_recovery_netns(observed):
+    if not isinstance(observed, dict) or set(observed) != {"client", "frontend"}:
+        return False
+    client = observed["client"]
+    frontend = observed["frontend"]
+    return (
+        all(
+            isinstance(value, list)
+            and len(value) == 2
+            and integer(value[0])
+            and integer(value[1])
+            and value[1] > 0
+            for value in (client, frontend)
+        )
+        and client == frontend
+    )
+
+
 def recovery_identity(lease):
     fields = identity(lease) | {key: lease[key] for key in RECOVERY_PEER_FIELDS}
     require(

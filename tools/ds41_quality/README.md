@@ -131,8 +131,10 @@ joins STOP or BSTOP, five observed target frames, DONE/BDONE and the drained
 cancel fence to the same owner. The active receipt must name that fence as
 its current drained phase. Immediately before sending recovery POST bytes,
 the client checks the active receipt again and verifies the accepted TCP
-socket belongs to the leased frontend PID. It also checks that the frontend
-and Model process start ticks still match the lease. A shared Model alias and
+socket belongs to the leased frontend PID. Before inspecting the TCP tuple,
+it requires the POST worker and frontend to share the same Linux network
+namespace. It checks the namespace again at authorization and verifies the
+frontend and Model process start ticks against the lease. A shared Model alias and
 context are insufficient to bind the destination.
 
 The recovery marker is always the exact string `RECOVER-LIME-284`. Every
@@ -204,8 +206,12 @@ sidecar) also carry canonical numeric `http_origin`, `frontend_pid`,
 `frontend_start_ticks` and `model_start_ticks`. Use the PIDs as visible to
 the client, with process start ticks from field 22 of `/proc/<pid>/stat`.
 The client must be able to read the frontend’s Linux procfs socket table and
-file descriptors for qualified recovery. It records the canonical POST
-origin in the plan and the observed peer binding in the lane result. The
+file descriptors and both network namespace identities for qualified recovery.
+It records the canonical POST origin in the plan and the observed peer binding
+in the lane result. The `http_peer.network_namespace` object records the
+`client` and `frontend` identities as Linux nsfs `[device, inode]` pairs.
+Either identity being missing, unreadable or different leaves the recovery
+unqualified. The
 parent provides the active receipt for the same lease and controls concurrent
 access to that endpoint.
 
@@ -245,7 +251,10 @@ Checkpoints and batch membership use the following observed parent traces.
   Every participant must have its own observed `BGEN`, `BADM <slot> 1` and
   `BDONE <slot> ...` with a positive batch-round count. The window timestamp
   must be strictly between that participant’s BADM and BDONE, and all slots
-  must be distinct. The protocol comes from `tools/sfnx.cpp` lines 7–20,
+  must be distinct. On the same raw IPC tape the last participating BADM
+  must precede the first participating BDONE. The observed IPC frame clocks
+  must also be nondecreasing in byte order from the earliest participating
+  target frame through the last participating BDONE. The protocol comes from `tools/sfnx.cpp` lines 7–20,
   583–590, 688–708 and 992–1005 at the source pin. The verifier reports the
   observed generation modes even when a group window remains unverified.
 

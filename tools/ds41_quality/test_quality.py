@@ -17,7 +17,7 @@ from cases import CANCEL, MAYA, ORIGINAL, PLANS, RECOVERY, RETRIEVAL, encode, sh
 from client import endpoint, exchange, freeze, request, run, save
 from evidence import compare, load_collection, probe, read, verified_cancel
 from grade import Observations, evaluate, extract, grade
-from loopback import origin_url, process_start_ticks, verify_peer
+from loopback import network_namespace, origin_url, process_start_ticks, verify_peer
 from native import CAPTURE_FILES, CHECKPOINT, RECOVERY_PEER_FIELDS
 from sse import Stream, capture, decode_rate
 
@@ -214,6 +214,28 @@ class Framing(unittest.TestCase):
                         lambda sock, deadline: verify_peer(sock, wrong, deadline),
                     ):
                         self.fail("POST reached an unrelated frontend")
+                cases = (
+                    ([[1, 100], [1, 200]], ValueError, "different network namespaces"),
+                    (FileNotFoundError("netns missing"), FileNotFoundError, "netns missing"),
+                    (PermissionError("netns unreadable"), PermissionError, "netns unreadable"),
+                )
+                for identity, error, message in cases:
+                    with (
+                        self.subTest(message=message),
+                        patch("loopback.network_namespace", side_effect=identity),
+                        patch(
+                            "loopback.connection_inodes", side_effect=AssertionError("looked up a TCP tuple")
+                        ),
+                        self.assertRaisesRegex(error, message),
+                        exchange(
+                            origin,
+                            "/v1/chat/completions",
+                            time.monotonic_ns() + 1_000_000_000,
+                            b"{}",
+                            lambda sock, deadline: verify_peer(sock, lease, deadline),
+                        ),
+                    ):
+                        self.fail("POST reached a frontend without verified namespace identity")
                 self.assertEqual(posts, [])
                 with exchange(
                     origin,
@@ -322,7 +344,16 @@ class Framing(unittest.TestCase):
                 self.assertEqual(plan["recovery"]["cancel_fence"], fixture.cancel_frontier())
                 item = plan["groups"][0][0]
                 peer = read(args.out / item["path"] / "result.json")["http_peer"]
-                self.assertEqual(peer, {key: fixture.lease[key] for key in RECOVERY_PEER_FIELDS})
+                self.assertEqual(
+                    peer,
+                    {key: fixture.lease[key] for key in RECOVERY_PEER_FIELDS}
+                    | {
+                        "network_namespace": {
+                            "client": network_namespace(),
+                            "frontend": network_namespace(fixture.lease["frontend_pid"]),
+                        }
+                    },
+                )
                 self.assertEqual(posts, ["/v1/chat/completions", "/v1/chat/completions"])
             finally:
                 stub.shutdown()
@@ -650,7 +681,12 @@ class NativeFixture:
             start,
         )
         if recovery:
-            result["http_peer"] = {key: self.lease[key] for key in RECOVERY_PEER_FIELDS}
+            result["http_peer"] = {key: self.lease[key] for key in RECOVERY_PEER_FIELDS} | {
+                "network_namespace": {
+                    "client": network_namespace(),
+                    "frontend": network_namespace(self.lease["frontend_pid"]),
+                }
+            }
             save(path / "result.json", result)
         save(run / "summary.json", {"status": "captured"})
         prior = self.captures.get(scenario, {}).get("lanes", {})
@@ -798,18 +834,23 @@ class NativeFixture:
         self.batch_windows = [ref]
         return ref
 
-    def seal(self):
+    def order_tape(self, source, observations):
+        original = self.tapes[source]
+        ordered = bytearray()
+        for event in observations:
+            begin, end = event["range"]
+            new_begin = len(ordered)
+            ordered.extend(original[begin:end])
+            event["range"] = [new_begin, len(ordered)]
+        self.tapes[source] = ordered
+
+    def seal(self, preserve_ipc=False):
         assert self.first is not None
         for source in ("commands", "ipc"):
-            original = self.tapes[source]
-            ordered = bytearray()
+            if source == "ipc" and preserve_ipc:
+                continue
             observations = [event for event in self.events if event.get("source") == source]
-            for event in sorted(observations, key=lambda event: event["monotonic_ns"]):
-                begin, end = event["range"]
-                new_begin = len(ordered)
-                ordered.extend(original[begin:end])
-                event["range"] = [new_begin, len(ordered)]
-            self.tapes[source] = ordered
+            self.order_tape(source, sorted(observations, key=lambda event: event["monotonic_ns"]))
         events = b"".join(encode(event) + b"\n" for event in self.events)
         tapes = {}
         for name, content in (("events", events), *self.tapes.items()):
@@ -848,8 +889,8 @@ class NativeFixture:
         )
         return receipt, sidecar
 
-    def collection(self):
-        receipt, sidecar = self.seal()
+    def collection(self, preserve_ipc=False):
+        receipt, sidecar = self.seal(preserve_ipc)
         collection, error = load_collection(receipt, sidecar, self.oracle_path)
         if collection is None:
             raise AssertionError(error)
@@ -981,14 +1022,6 @@ class NativeProof(unittest.TestCase):
                 f.add_batch_window(tick, first, second)
                 with self.subTest(tick=tick):
                     self.assertEqual(probe(run, collection=f.collection())["status"], "UNVERIFIED")
-            ref = f.add_batch_window(1130, first, second)
-            verdict = probe(run, collection=f.collection())
-            self.assertEqual(verdict["status"], "PASS")
-            self.assertEqual(verdict["native_batch_window"]["ref"], ref)
-            self.assertEqual(
-                [row["native_generation_modes"] for row in verdict["requests"]],
-                [["BGEN+BADM+BDONE"], ["BGEN+BADM+BDONE"]],
-            )
         for kind in (None, "declined"):
             with self.subTest(second_kind=kind), tempfile.TemporaryDirectory() as tmp:
                 f = NativeFixture(Path(tmp), "quality")
@@ -998,6 +1031,53 @@ class NativeProof(unittest.TestCase):
                 verdict = probe(run, collection=f.collection())
                 self.assertEqual(verdict["status"], "UNVERIFIED")
                 self.assertIsNone(verdict["native_batch_window"])
+
+    def test_batch_window_uses_ipc_byte_order_and_bounded_frame_clock(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            f = NativeFixture(Path(tmp), "quality")
+            run, _, first = f.capture("lanes-2", "code", 1000, lane=0, slot=0, batch="admitted")
+            _, _, second = f.capture("lanes-2", "code", 1010, lane=1, slot=1, batch="admitted")
+            ref = f.add_batch_window(1130, first, second)
+            first_frames = [e for e in f.events if e.get("source") == "ipc" and e["http_id"] == first[0]]
+            second_frames = [e for e in f.events if e.get("source") == "ipc" and e["http_id"] == second[0]]
+            first_admit, first_done = first_frames[2], first_frames[5]
+            second_admit, second_done = second_frames[2], second_frames[5]
+            self.assertLess(first_done["range"][0], second_admit["range"][0])
+            self.assertLess(second_admit["monotonic_ns"], 1130)
+            self.assertLess(1130, first_done["monotonic_ns"])
+            rejected = probe(run, collection=f.collection(preserve_ipc=True))
+            self.assertEqual(rejected["status"], "UNVERIFIED")
+            self.assertIsNone(rejected["native_batch_window"])
+
+            # Both admissions precede the shared output frames and either BDONE on the raw tape.
+            second_frames[3]["monotonic_ns"] = first_frames[3]["monotonic_ns"]
+            second_frames[4]["monotonic_ns"] = first_frames[4]["monotonic_ns"]
+            f.order_tape(
+                "ipc",
+                [
+                    *first_frames[:3],
+                    *second_frames[:3],
+                    first_frames[3],
+                    second_frames[3],
+                    first_frames[4],
+                    second_frames[4],
+                    first_done,
+                    second_done,
+                ],
+            )
+            self.assertLess(
+                max(first_admit["range"][0], second_admit["range"][0]),
+                min(first_done["range"][0], second_done["range"][0]),
+            )
+            verdict = probe(run, collection=f.collection(preserve_ipc=True))
+            self.assertEqual(verdict["status"], "PASS")
+            self.assertEqual(verdict["native_batch_window"]["ref"], ref)
+
+            # This BT is still locally ordered within its own lane but contradicts the shared IPC clock.
+            second_frames[3]["monotonic_ns"] -= 1
+            rejected = probe(run, collection=f.collection(preserve_ipc=True))
+            self.assertEqual(rejected["status"], "UNVERIFIED")
+            self.assertIsNone(rejected["native_batch_window"])
 
     def test_complete_warm_and_cancelled_epochs(self):
         for arm in ("seed-no-cancel", "cancel"):

@@ -18,6 +18,7 @@ from native import (
     integer,
     recovery_identity,
     require,
+    valid_recovery_netns,
 )
 from sse import replay, seconds
 
@@ -135,7 +136,8 @@ def verify_row(run, plan, item, collection, reason):
                     plan.get("recovery", {}).get("mode") == "leased"
                     and recovery_identity(plan["lease"]) == lease
                     and plan["http_origin"] == lease["http_origin"]
-                    and result.get("http_peer") == {key: lease[key] for key in RECOVERY_PEER_FIELDS},
+                    and all(result["http_peer"].get(key) == lease[key] for key in RECOVERY_PEER_FIELDS)
+                    and valid_recovery_netns(result["http_peer"].get("network_namespace")),
                     "after-cancel capture lacks an observed leased POST peer binding",
                 )
             checked.update(
@@ -348,6 +350,16 @@ def native_metrics(rows):
 def batch_window(collection, rows):
     if collection is None or any(row["native_status"] != "PASS" for row in rows):
         return None
+    ipc_clock = sorted(
+        (frame["range"][0], frame["monotonic_ns"])
+        for frame in collection.events.values()
+        if frame.get("source") == "ipc"
+    )
+    clock_inversions = [
+        (left_offset, right_offset)
+        for (left_offset, left_ns), (right_offset, right_ns) in zip(ipc_clock, ipc_clock[1:])
+        if left_ns > right_ns
+    ]
     for ref in collection.sidecar.get("batch_windows", []):
         try:
             event = collection.get(ref, "batch-window")
@@ -357,21 +369,31 @@ def batch_window(collection, rows):
             if raw["monotonic_ns"] != tick or raw["epoch"] != collection.lease["epoch"]:
                 continue
             active = {
-                row["id"]: {
-                    tuple(leg["owner"])
-                    for leg in row["native"]["generations"]
-                    if leg["op"] == "BGEN"
-                    and leg["batch_admission"] is not None
-                    and leg["batch_rounds"] > 0
-                    and leg["terminal"]["kind"] == "batch-done"
-                    and leg["batch_admission"]["monotonic_ns"] < tick < leg["terminal"]["monotonic_ns"]
-                }
+                tuple(leg["owner"]): leg
                 for row in rows
+                for leg in row["native"]["generations"]
+                if leg["op"] == "BGEN"
+                and leg["batch_admission"] is not None
+                and leg["batch_rounds"] > 0
+                and leg["terminal"]["kind"] == "batch-done"
+                and leg["batch_admission"]["monotonic_ns"] < tick < leg["terminal"]["monotonic_ns"]
             }
-            if len(observed) == len(rows) == len({part[0] for part in observed}) == len(
-                {part[3] for part in observed}
-            ) and all(tuple(part) in active.get(part[0], ()) for part in observed):
-                return {"ref": ref, "monotonic_ns": tick, "owners": observed}
+            if (
+                len(observed) != len(rows)
+                or len({part[0] for part in observed}) != len(rows)
+                or len({part[3] for part in observed}) != len(rows)
+            ):
+                continue
+            participants = [active[tuple(part)] for part in observed]
+            first_target = min(collection.events[leg["target_refs"][0]]["range"][0] for leg in participants)
+            first_done = min(leg["terminal"]["range"][0] for leg in participants)
+            last_done = max(leg["terminal"]["range"][0] for leg in participants)
+            # Shared decode needs an interval in the raw IPC sequence as well as on the clock.
+            if max(leg["batch_admission"]["range"][0] for leg in participants) >= first_done:
+                continue
+            if any(first_target <= left and right <= last_done for left, right in clock_inversions):
+                continue
+            return {"ref": ref, "monotonic_ns": tick, "owners": observed}
         except (KeyError, TypeError, ValueError, IndexError):
             continue
     return None

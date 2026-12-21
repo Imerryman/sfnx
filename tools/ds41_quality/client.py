@@ -267,11 +267,11 @@ def run(args):
                 active, receipt = active_recovery_lease(args.lease, origin, args.model, args.context, cutoff)
                 if active != lease or receipt.get("last_drained") != frontier:
                     raise ValueError("recovery lease or drained cancel phase changed before POST")
-                verify_peer(sock, active, cutoff)
+                namespace = verify_peer(sock, active, cutoff)
                 current, receipt = active_recovery_lease(args.lease, origin, args.model, args.context, cutoff)
                 if current != lease or receipt.get("last_drained") != frontier:
                     raise ValueError("recovery lease or drained cancel phase changed before POST")
-                return {key: active[key] for key in RECOVERY_PEER_FIELDS}
+                return {key: active[key] for key in RECOVERY_PEER_FIELDS} | {"network_namespace": namespace}
 
     plan = freeze(
         args.out,

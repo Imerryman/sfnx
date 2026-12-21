@@ -65,12 +65,30 @@ def connection_inodes(pid, local, remote, family):
                     yield f"socket:[{fields[9]}]"
 
 
+def network_namespace(pid: int | None = None) -> list[int]:
+    # The caller is the POST worker thread, whose namespace determines its TCP lookup.
+    task = "thread-self" if pid is None else str(pid)
+    entry = Path(f"/proc/{task}/ns/net").stat()
+    if entry.st_dev < 0 or entry.st_ino <= 0:
+        raise ValueError("network namespace identity unavailable")
+    return [entry.st_dev, entry.st_ino]
+
+
+def matching_network_namespace(pid: int) -> dict[str, list[int]]:
+    client = network_namespace()
+    frontend = network_namespace(pid)
+    if client != frontend:
+        raise ValueError("client and leased frontend are in different network namespaces")
+    return {"client": client, "frontend": frontend}
+
+
 def verify_peer(sock, lease, deadline_ns):
     """Verify an accepted socket in the leased frontend before sending any POST bytes."""
     local, remote = sock.getsockname(), sock.getpeername()
     if origin_url((remote[0], remote[1])) != lease["http_origin"]:
         raise ValueError("connected POST peer differs from the active lease origin")
     pid = lease["frontend_pid"]
+    namespace = matching_network_namespace(pid)
 
     def check_processes():
         if (
@@ -87,6 +105,8 @@ def verify_peer(sock, lease, deadline_ns):
                 with suppress(FileNotFoundError):
                     if str(fd.readlink()) in inodes and monotonic_ns() < deadline_ns:
                         check_processes()
-                        return
+                        if matching_network_namespace(pid) != namespace:
+                            raise ValueError("network namespace changed during socket authorization")
+                        return namespace
         sleep(0.01)
     raise TimeoutError("leased frontend did not own the connected POST socket before the deadline")
