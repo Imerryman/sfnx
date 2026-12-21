@@ -334,6 +334,23 @@ void check_passes(int n) {
 }
 
 void test_routed_tiles() {
+    const char* key = "FNX_DS41_ROUTED_TILE";
+    const std::string path = "/never-opened.gguf";
+    for (const char* setting : {"", "0", "2", "4", "1", "4x", "4294967300", "-2", " 2"}) {
+        if (*setting) setenv(key, setting, 1);
+        else unsetenv(key);
+        for (bool full : {false, true}) {
+            const std::string value(setting);
+            const bool allow = value.empty() || value == "0" || (full && (value == "2" || value == "4"));
+            ++checks;
+            try {
+                if (&routed_model_path(path, full) != &path || !allow) failed("tile before mapping");
+            } catch (const std::runtime_error& e) {
+                if (allow || !std::strstr(e.what(), key)) failed("tile admission refusal");
+            }
+        }
+    }
+    unsetenv(key);
     for (int n = 1; n <= fnx::MAXT; ++n) {
         check_passes<2, true>(n);
         check_passes<4, true>(n);

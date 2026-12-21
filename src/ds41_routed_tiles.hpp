@@ -2,7 +2,9 @@
 // the number of simultaneous accumulators in gate/up and down.
 #pragma once
 
+#include "env.hpp"
 #include <stdexcept>
+#include <string>
 
 namespace fnx::ds41 {
 
@@ -10,8 +12,18 @@ inline int routed_tile_setting(long long requested, bool full_pool) {
     if (requested != 0 && requested != 2 && requested != 4)
         throw std::runtime_error("FNX_DS41_ROUTED_TILE: expected 0, 2 or 4");
     if (requested && !full_pool)
-        throw std::runtime_error("FNX_DS41_ROUTED_TILE: requires full CPU pool");
+        throw std::runtime_error("FNX_DS41_ROUTED_TILE: requires a full DS41 CPU pool Model");
     return int(requested);
+}
+
+inline int routed_tile_from_env(bool full_pool) {
+    return routed_tile_setting(env_int("FNX_DS41_ROUTED_TILE", 0), full_pool);
+}
+
+// Validate inside the first member's initializer, before shard discovery or GGUF mapping.
+inline const std::string& routed_model_path(const std::string& path, bool full_pool) {
+    routed_tile_from_env(full_pool);
+    return path;
 }
 
 #ifdef __CUDACC__

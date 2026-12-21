@@ -353,13 +353,15 @@ void print_budget(const Runtime& r, const Gguf& g, size_t pc_budget, bool droppe
 std::shared_ptr<Runtime> make_runtime(const Gguf& g, int prefix) {
     const char* cold = std::getenv("FNX_DS41_COLD");
     const bool cpu_pool = pool_enabled();
+    // Also guard direct callers that supply an already constructed Gguf.
+    const int tile = routed_tile_from_env(cpu_pool && !prefix);
     const auto staging = device_staging_plan(std::getenv("FNX_DS41_OMIT_DEVICE_STAGING"), cpu_pool && !prefix,
                                              std::getenv("FNX_DS41_PREFILL"));
     if (!cpu_pool && (!cold || std::string(cold)!="copy")) throw std::runtime_error("ds41: set FNX_DS41_COLD=copy or FNX_CPU_POOL=1");
     auto r = std::make_shared<Runtime>();
     const auto options = engram_options();
     r->trace_engram = options.trace;
-    r->routed_tile = routed_tile_setting(env_int("FNX_DS41_ROUTED_TILE", 0), cpu_pool && !prefix);
+    r->routed_tile = tile;
     if (r->routed_tile) std::fprintf(stderr, "ds41 routed: target MXFP4 tile %d, full job retained\n", r->routed_tile);
     const char* bm = std::getenv("FNX_DS41_BACKING"); const std::string mode = bm ? bm : "ring";
     if (mode == "ring") r->mode = Backing::RING;
@@ -504,7 +506,8 @@ void engram_rows(const Runtime& r, const Gguf& g, int p0, int T, const std::func
 }
 }
 namespace fnx {
-Model::Model(const std::string& path,Load how,Store*,const std::string*) : g(split_shards_present(path)) {
+Model::Model(const std::string& path,Load how,Store*,const std::string*)
+    : g(split_shards_present(ds41::routed_model_path(path, how == Load::PLAIN && ds41::pool_enabled()))) {
     if(how!=Load::PLAIN)throw std::runtime_error("ds41: holder images are not supported");
     tok_embd=&g.t("token_embd.weight"); if(tok_embd->type!=T_Q8_0)throw std::runtime_error("ds41: token embedding must be Q8_0");
     ds41_rt=ds41::make_runtime(g); const auto& p=ds41_rt->plan.model;
