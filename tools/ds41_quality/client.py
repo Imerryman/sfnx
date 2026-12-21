@@ -186,14 +186,17 @@ def summarize(results):
         "common_wall_s": wall,
         "common_wall_completion_tps": tokens / wall,
     }
-    if all(rate is not None and rate > 0 for rate in rates):
+    if all(row["first_visible_ns"] is not None for row in results):
         span = seconds(
             max(row["last_visible_ns"] for row in results),
             min(row["first_visible_ns"] for row in results),
         )
+        if span > 0:
+            summary.update(
+                common_visible_span_s=span, common_visible_span_decode_tps=(tokens - len(results)) / span
+            )
+    if all(rate is not None and rate > 0 for rate in rates):
         summary.update(
-            common_visible_span_s=span,
-            common_visible_span_decode_tps=(tokens - len(results)) / span,
             mean_per_stream_tps=mean(rates),
             jain_per_stream_decode_fairness=sum(rates) ** 2 / (len(rates) * sum(r * r for r in rates)),
         )

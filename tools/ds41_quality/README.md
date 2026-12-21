@@ -227,8 +227,8 @@ forward from the operator-provided SFNX receipt.
 
 | Retained source | SHA-256 |
 | --- | --- |
-| Maya `/home/ian/ds-quant-bench/code-quality.py` | `d94819f33909973ec3da9addb0ce73bab61eb08278096ca95127e679fa97c1e8` |
-| Maya `/home/ian/ds-quant-bench/quickcode.py` | `29029c7ea5d056b528095a90731c44be48ef342ffc8123aad6a128255c24a2d3` |
+| Maya `code-quality.py` | `d94819f33909973ec3da9addb0ce73bab61eb08278096ca95127e679fa97c1e8` |
+| Maya `quickcode.py` | `29029c7ea5d056b528095a90731c44be48ef342ffc8123aad6a128255c24a2d3` |
 | Maya `runs/q4-wrap-t34-v119/graded.jsonl` | `8e32b3e0da84562e32e0c0458d9a3e6d8f5a716619babed7649cbbece2c73c71` |
 | R5 `admit-0/coding-solo.0.request.body` | `cb505a34144510d1ff3794becd5ff86aab29da99274a0ac0e9f8aa04ff5abc4a` |
 | R5 `admit-0/after-cancel.0.request.body` | `0f5998acdd4a485b6ab0d5779d91278b98365ed0875cfadcf4e49e4301f47766` |

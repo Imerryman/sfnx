@@ -73,7 +73,7 @@ def validated_plan(run):
 def matched_row(directory, item, native, oracle) -> tuple[str, dict[str, Any]]:
     result = read(directory / "result.json")
     rid = result["id"]
-    row = native["requests"].get(rid)
+    row = native.get("requests", {}).get(rid)
     if row is None:
         return "UNVERIFIED", {"reason": "parent native request row missing"}
     try:
@@ -366,8 +366,8 @@ def compare(baseline, candidate):
             "path": row["path"],
             "status": "AGREE" if left == right else "DIVERGE",
             "common_target_ids": left[:n],
-            "baseline_next_id": next(iter(left[n : n + 1]), None),
-            "candidate_next_id": next(iter(right[n : n + 1]), None),
+            "baseline_next_id": left[n] if n < len(left) else None,
+            "candidate_next_id": right[n] if n < len(right) else None,
         }
         if left != right:
             comparison["teacher_forcing"] = {
