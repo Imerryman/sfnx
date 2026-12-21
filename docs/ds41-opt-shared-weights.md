@@ -16,8 +16,10 @@ MoE combination. Captured graphs can retain the arena addresses for the model's
 lifetime. Engine teardown synchronizes the streams and releases graph
 executables while the model still owns the arena. Prefix runs use the same
 views and synchronize before releasing their runtime. Only Q8_0 trunk pairs
-use the packed layout. The loader still accepts its legacy native dense types
-and the ordinary window still requires Q8_0 for these projections.
+use the packed layout. Engine setup checks each layer's packed views against
+its FF split, plane offsets and arena bounds before graph capture. The loader
+accepts its legacy native dense types, while engine setup refuses a mixed
+shared gate and up pair.
 
 ## Copy and allocation accounting
 
@@ -41,18 +43,19 @@ runtime bandwidth were outside this accounting.
 The packed weights occupy exactly the old weight bytes and padding. Upload
 uses temporary host buffers for one matrix slice at a time, with the same
 peak per-slice staging as before. There is no new persistent host or device
-weight copy. Removing the old restack buffers frees 25,067,520 bytes inside
-DS4's scratch arenas and 50,135,040 bytes inside DS6's aggregate scratch
-arenas. The arena reservation stays fixed under the existing scratch estimate,
-so the CUDA allocation and routed-expert reservation have a zero-byte delta.
+weight copy. The scratch bump allocator skips the old restack buffers
+(25,067,520 bytes for DS4 and 50,135,040 bytes for DS6). The existing scratch
+reservation, CUDA arena allocation and routed-expert reservation have a
+zero-byte delta.
 
 ## Verification
 
 `bin/ds41_contract_test` maps synthetic GGUF tensors with distinct gate and
 up codes and scales, sends them through the load plan and arena packing code,
 and checks every loaded byte against the original rows. It covers every card
-in the four-card and six-card layouts, stage boundaries, and a mixed-format
-pair that uses the ordinary per-tensor allocation.
+in the four-card and six-card layouts and checks the stage boundaries. It
+also calls the engine setup validator with the loaded views, a mixed-format
+pair, and malformed packed views.
 
 `bin/ds41_kern_test` uses the loader's packing code and compares gate/up
 intermediates, Q8_1 activations, and strided shared-expert outputs bitwise with

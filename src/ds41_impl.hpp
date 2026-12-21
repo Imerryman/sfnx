@@ -43,7 +43,6 @@ struct CardBuf {
     int *topi=nullptr,*njobs=nullptr,*ncpu=nullptr,*cache_list=nullptr;
     unsigned *gmask=nullptr,*counter=nullptr,*err=nullptr;
     Job* jobs=nullptr;
-    int8_t* sh_q=nullptr; __half* sh_d=nullptr;
     ds41_attn::Row* desc=nullptr;
     DsLane* current=nullptr; DsLane active;
     int *ctl=nullptr,*pt=nullptr,*mrope=nullptr,*row_pos=nullptr,*pipe_seq=nullptr;

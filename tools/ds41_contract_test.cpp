@@ -11,6 +11,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <functional>
@@ -112,11 +113,11 @@ struct SharedFixture {
     static constexpr int layers[] = {0, L0_DEFAULT, 2};
     std::string path;
     SharedFixture() {
-        char name[] = "/tmp/ds41-shared-XXXXXX";
-        const int fd = mkstemp(name);
+        const char* tmp = std::getenv("TMPDIR");
+        path = std::string(tmp && *tmp ? tmp : "/tmp") + "/ds41-shared-XXXXXX";
+        const int fd = mkstemp(path.data());
         if (fd < 0) throw std::runtime_error("cannot create shared expert fixture");
         close(fd);
-        path = name;
     }
     ~SharedFixture() { std::remove(path.c_str()); }
 
@@ -149,9 +150,9 @@ struct SharedFixture {
             uint8_t row[N / 32 * 34];
             for (int r = 0; r < FF; ++r) {
                 for (int b = 0; b < N / 32; ++b) {
-                    row[b * 34] = uint8_t(19 * r + 11 * b);
+                    row[b * 34] = uint8_t(19 * r + 11 * b + (r >> 8));
                     row[b * 34 + 1] = 0x28 + i;
-                    for (int q = 0; q < 32; ++q) row[b * 34 + 2 + q] = uint8_t(37 * i + 3 * r + 7 * b + 5 * q);
+                    for (int q = 0; q < 32; ++q) row[b * 34 + 2 + q] = uint8_t(37 * i + 3 * r + 7 * b + 5 * q + (r >> 8));
                 }
                 out.write(reinterpret_cast<const char*>(row), sizeof(row));
             }
@@ -181,7 +182,8 @@ void test_shared_load(Plan p4, Plan p6) {
             const auto& c = p->cards[k];
             const auto& st = p->stages[c.stage];
             const auto& slices = load.slices[k];
-            const size_t code_bytes = size_t(c.fb1 - c.fb0) * 32 * N, scale_bytes = code_bytes / 16;
+            const int row0 = c.fb0 * 32, rows = (c.fb1 - c.fb0) * 32;
+            const size_t code_bytes = size_t(rows) * N, scale_bytes = code_bytes / 16;
             std::string label = "shared load " + std::to_string(p->cards.size()) + " cards, card " + std::to_string(k);
             for (int i = 0; i < 6; i += 2) {
                 const int l = SharedFixture::layers[i / 2];
@@ -199,11 +201,28 @@ void test_shared_load(Plan p4, Plan p6) {
                     failed(label + ": pair plan for layer " + std::to_string(l));
                     continue;
                 }
-                if (!packed) continue;
-
                 // Stand in for the card arena and the synchronous H2D writes. Check both named views and
                 // the bytes the gate base exposes to the kernel against the original interleaved GGUF.
-                std::vector<uint8_t> arena(2 * (code_bytes + scale_bytes));
+                std::vector<uint8_t> arena(gs->bytes + us->bytes);
+                LoadedCard card;
+                card.arena = arena.data();
+                card.used = arena.size();
+                auto reject_setup = [&](const DeviceTensor& a, const DeviceTensor& b, const char* expected) {
+                    ++checks;
+                    try {
+                        require_shared_q8_stack(card, a, b, l, row0, rows);
+                        failed(label + ": setup accepted " + expected);
+                    } catch (const std::runtime_error& e) {
+                        if (std::string(e.what()).find(expected) == std::string::npos)
+                            failed(label + ": unexpected setup refusal: " + e.what());
+                    }
+                };
+                if (!packed) {
+                    const DeviceTensor a{*gs, g.t(gate).type, nullptr, arena.data(), arena.data() + code_bytes};
+                    const DeviceTensor b{*us, g.t(up).type, arena.data() + gs->bytes};
+                    reject_setup(a, b, "requires a packed Q8_0 gate/up pair");
+                    continue;
+                }
                 size_t used = 0;
                 const auto gu = load_shared_q8(g.t(gate), *gs, g.t(up), *us, [&](size_t n) {
                     if (n > arena.size() - used) throw std::runtime_error("shared load exceeded original allocation");
@@ -213,6 +232,23 @@ void test_shared_load(Plan p4, Plan p6) {
                 if (used != arena.size() || gu[0].q != arena.data() || gu[0].d != arena.data() + 2 * code_bytes ||
                     gu[1].q != arena.data() + code_bytes || gu[1].d != arena.data() + 2 * code_bytes + scale_bytes)
                     failed(label + ": arena accounting or view offsets");
+                ++checks;
+                require_shared_q8_stack(card, gu[0], gu[1], l, row0, rows);
+                if (p == &p4 && k == 0 && l == 0) {
+                    auto bad_gate = gu[0], bad_up = gu[1];
+                    bad_gate.slice.stack_shared_up = false;
+                    reject_setup(bad_gate, gu[1], "requires a packed Q8_0 gate/up pair");
+                    bad_gate = gu[0];
+                    --bad_gate.slice.rows;
+                    reject_setup(bad_gate, gu[1], "invalid shared expert gate/up slices");
+                    bad_up.q = gu[0].q;
+                    reject_setup(gu[0], bad_up, "invalid shared expert gate/up planes");
+                    bad_up = gu[1];
+                    bad_up.d = gu[0].d;
+                    reject_setup(gu[0], bad_up, "invalid shared expert gate/up planes");
+                    --card.used;
+                    reject_setup(gu[0], gu[1], "invalid shared expert gate/up planes");
+                }
                 for (int m = 0; m < 2; ++m) {
                     const auto& t = g.t(m == 0 ? gate : up);
                     const auto& v = gu[m];

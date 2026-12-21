@@ -252,6 +252,8 @@ struct LoadedCard {
     size_t used = 0;
     std::vector<void*> allocations;
 };
+// Validate the combined view before ordinary window setup can capture it.
+void require_shared_q8_stack(const LoadedCard&, const DeviceTensor& gate, const DeviceTensor& up, int layer, int row0, int rows);
 class CardLoader {
    public:
     // ds41 WP9d: stage=-1 loads every stage in logical card order.

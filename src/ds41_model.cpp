@@ -1216,7 +1216,8 @@ std::array<DeviceTensor, 2> load_shared_q8(const Tensor& gate, const Slice& gs, 
     const size_t qbytes = size_t(gs.rows) * N, dbytes = qbytes / 16;
     if (!gs.stack_shared_up || us.stack_shared_up || gs.name != name_of(gs.layer, SHARED_GATE) ||
         us.name != name_of(gs.layer, SHARED_UP) || gs.layer != us.layer || gs.expert != -1 || us.expert != -1 ||
-        gate.type != T_Q8_0 || up.type != T_Q8_0 || gs.r0 != us.r0 || gs.rows != us.rows || gs.rows < 1 ||
+        gate.type != T_Q8_0 || up.type != T_Q8_0 || gs.r0 != us.r0 || gs.rows != us.rows ||
+        gs.r0 < 0 || gs.r0 % 32 || gs.rows <= 0 || gs.rows % 32 || gs.rows > FF || gs.r0 > FF - gs.rows ||
         gs.c0 || us.c0 || gs.cols != N || us.cols != N || gs.bytes != qbytes + dbytes || us.bytes != gs.bytes ||
         qbytes % 256 || dbytes % 256)
         throw std::runtime_error("ds41: invalid shared gate/up stack: " + gs.name + ", " + us.name);
@@ -1231,6 +1232,33 @@ std::array<DeviceTensor, 2> load_shared_q8(const Tensor& gate, const Slice& gs, 
         return DeviceTensor{s, T_Q8_0, nullptr, codes, scales};
     };
     return {put(gate, gs, q, d), put(up, us, q + qbytes, d + dbytes)};
+}
+
+void require_shared_q8_stack(const LoadedCard& card, const DeviceTensor& gate, const DeviceTensor& up, int layer, int row0, int rows) {
+    const auto names = [&] { return gate.slice.name + ", " + up.slice.name; };
+    if (gate.type != T_Q8_0 || up.type != T_Q8_0 || !gate.slice.stack_shared_up || up.slice.stack_shared_up)
+        throw std::runtime_error("ds41: shared expert requires a packed Q8_0 gate/up pair: " + names());
+    if (rows <= 0 || rows > FF || rows % 32 || row0 < 0 || row0 > FF - rows || row0 % 32)
+        throw std::runtime_error("ds41: invalid shared expert FF split: " + names());
+    const size_t qbytes = size_t(rows) * N, dbytes = qbytes / 16;
+    const auto matches = [&](const Slice& s) {
+        return s.layer == layer && s.expert == -1 && s.r0 == row0 && s.rows == rows &&
+               s.c0 == 0 && s.cols == N && s.bytes == qbytes + dbytes;
+    };
+    if (!matches(gate.slice) || !matches(up.slice) || gate.p || up.p)
+        throw std::runtime_error("ds41: invalid shared expert gate/up slices: " + names());
+
+    // Compare device addresses without forming pointers outside an allocation.
+    const auto base = reinterpret_cast<uintptr_t>(card.arena);
+    const auto q = reinterpret_cast<uintptr_t>(gate.q), d = reinterpret_cast<uintptr_t>(gate.d);
+    const auto uq = reinterpret_cast<uintptr_t>(up.q), ud = reinterpret_cast<uintptr_t>(up.d);
+    const auto in_arena = [&](uintptr_t addr, size_t bytes) {
+        return addr >= base && addr - base <= card.used && bytes <= card.used - (addr - base);
+    };
+    if (!base || q % 16 || d % alignof(uint16_t) || !in_arena(q, 2 * qbytes) || !in_arena(d, 2 * dbytes) ||
+        uq < q || uq - q != qbytes || ud < d || ud - d != dbytes ||
+        (q <= d ? d - q < 2 * qbytes : q - d < 2 * dbytes))
+        throw std::runtime_error("ds41: invalid shared expert gate/up planes: " + names());
 }
 }  // namespace fnx::ds41
 
