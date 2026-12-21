@@ -73,18 +73,21 @@ void cache_backing(CardBuf& b,int l,int T){
 void ds41_buffers(CardBuf& b,ds41::Runtime& rt,const Gguf& g,int k){
     auto& lc=rt.loader->cards.at(k);const auto& cp=rt.plan.model.cards.at(k);const auto& sp=rt.plan.model.stages.at(cp.stage);
     b.dev=lc.device;b.logical=k;b.runtime=&rt;b.mapping=&g;b.groups=cp.g1-cp.g0;b.ffs=(cp.fb1-cp.fb0)*32;b.stride=std::max(rt.plan.context,16384);
+    for(const auto& t:lc.tensors)if(t.slice.expert<0)b.weights.emplace(t.slice.name,&t);
+    for(int l=sp.lo;l<sp.hi;++l){
+        const auto base="blk."+std::to_string(l)+".";
+        ds41::require_shared_q8_stack(lc,weight(b,base+"ffn_gate_shexp.weight"),weight(b,base+"ffn_up_shexp.weight"),l,cp.fb0*32,b.ffs);
+    }
+    for(const auto& [name,t]:b.weights){
+        const bool f32_matrix=name.find("hc_")!=std::string::npos ||
+            name.find("ffn_gate_inp.weight")!=std::string::npos || name.find("engram_gate.weight")!=std::string::npos;
+        if(t->slice.rows>1&&!f32_matrix&&t->type!=T_Q8_0)
+            throw std::runtime_error("ds41: window projections require Q8_0: "+name);
+    }
     ck(cudaSetDevice(b.dev),"ds41 device");ds41_attn::init();
     ck(cudaStreamCreateWithFlags(&b.st,cudaStreamNonBlocking),"ds41 stream");own_stream(b.st);
     ck(cudaStreamCreateWithFlags(&b.st2,cudaStreamNonBlocking),"ds41 side stream");own_stream(b.st2);
     for(auto e:{&b.ev0,&b.ev1,&b.fork,&b.join}){ck(cudaEventCreate(e),"ds41 event");own_event(*e);}
-    for(const auto& t:lc.tensors)if(t.slice.expert<0){
-        const auto& name=t.slice.name;
-        const bool f32_matrix=name.find("hc_")!=std::string::npos ||
-            name.find("ffn_gate_inp.weight")!=std::string::npos || name.find("engram_gate.weight")!=std::string::npos;
-        if(t.slice.rows>1&&!f32_matrix&&t.type!=T_Q8_0)
-            throw std::runtime_error("ds41: window projections require Q8_0: "+name);
-        b.weights.emplace(name,&t);
-    }
     Bump scratch{(char*)lc.scratch,lc.memory.scratch},rings{(char*)lc.rings,lc.memory.rings},pages{(char*)lc.pages,lc.memory.pages};
     ck(cudaMemset(lc.rings,0,lc.memory.rings),"ds41 rings clear");ck(cudaMemset(lc.pages,0,lc.memory.pages),"ds41 pages clear");
     b.R=scratch.take<float>(MAXT*N);b.res=scratch.take<float>(MAXT*D);b.mix=scratch.take<float>(MAXT*ds41::HC_MIX);
@@ -108,7 +111,6 @@ void ds41_buffers(CardBuf& b,ds41::Runtime& rt,const Gguf& g,int k){
     b.jobs=scratch.take<Job>(MAXT*TOPK);b.njobs=scratch.take<int>(1);b.ncpu=scratch.take<int>(1);b.gmask=scratch.take<unsigned>(MAXT);
     b.gu=scratch.take<float>(MAXT*TOPK*2*b.ffs);b.ehq=scratch.take<char>(MAXT*TOPK*q8_1_bytes(b.ffs));b.part=scratch.take<float>(MAXT*TOPK*N);
     b.shgu=scratch.take<float>(MAXT*2*b.ffs);b.shhq=scratch.take<char>(MAXT*q8_1_bytes(b.ffs));b.shout=scratch.take<float>(MAXT*N);
-    b.sh_q=scratch.take<int8_t>(size_t(2)*b.ffs*N);b.sh_d=scratch.take<__half>(size_t(2)*b.ffs*N/32);
     b.head_logits=scratch.take<float>(MAXT*std::max(1,cp.v1-cp.v0));b.best_v=dalloc<float>(MAXT);b.best_i=dalloc<int>(MAXT);b.am_keys=dalloc<unsigned long long>(MAXT);
     b.ctl=dalloc<int>(2);b.row_pos=dalloc<int>(MAXT);b.n_pages=(rt.plan.context+255)/256*rt.plan.lanes;
     for(int lane=0;lane<rt.plan.lanes;++lane){
@@ -223,10 +225,6 @@ void ds41_layers(std::vector<CardBuf*>& cards,int T,bool batched,size_t table,co
         // Launch every peer's sum before a diagnostic host sync can wait on one.
         each([&](CardBuf& b){
             boundary(b,base,"ffn",true,T);
-            const auto& gate=weight(b,base+"ffn_gate_shexp.weight");const auto& up=weight(b,base+"ffn_up_shexp.weight");
-            size_t bytes=size_t(b.ffs)*N;
-            ck(cudaMemcpyAsync(b.sh_q,gate.q,bytes,cudaMemcpyDeviceToDevice,b.st),"ds41 shared gate codes");ck(cudaMemcpyAsync(b.sh_q+bytes,up.q,bytes,cudaMemcpyDeviceToDevice,b.st),"ds41 shared up codes");
-            ck(cudaMemcpyAsync(b.sh_d,gate.d,bytes/16,cudaMemcpyDeviceToDevice,b.st),"ds41 shared gate scales");ck(cudaMemcpyAsync(b.sh_d+bytes/32,up.d,bytes/16,cudaMemcpyDeviceToDevice,b.st),"ds41 shared up scales");
             const bool pool=bool(b.runtime->cpu_tier);
             auto route_experts=[&]{
             // ds41 WP6b: only residents become GPU jobs; the lead publishes all cold picks.
@@ -237,7 +235,8 @@ void ds41_layers(std::vector<CardBuf*>& cards,int T,bool batched,size_t table,co
             // ds41 WP6b: publish before shared work can occupy the SMs; overlap the CPU with both GPU experts.
             if(pool)route_experts();
             ck(cudaEventRecord(b.fork,b.st),"ds41 fork");ck(cudaStreamWaitEvent(b.st2,b.fork,0),"ds41 fork wait");
-            ds41::shared_expert({b.sh_q,(uint16_t*)b.sh_d},qweight(weight(b,base+"ffn_down_shexp.weight")),b.ffs,b.xq,p.clamp_shexp[l],b.shgu,b.shhq,b.shout,N,T,b.st2);ck(cudaEventRecord(b.join,b.st2),"ds41 shared done");
+            // The gate view starts the loader's gate | up planes.
+            ds41::shared_expert(qweight(weight(b,base+"ffn_gate_shexp.weight")),qweight(weight(b,base+"ffn_down_shexp.weight")),b.ffs,b.xq,p.clamp_shexp[l],b.shgu,b.shhq,b.shout,N,T,b.st2);ck(cudaEventRecord(b.join,b.st2),"ds41 shared done");
             if(!pool)route_experts();
         });
         each([&](CardBuf& b){if(!b.runtime->cpu_tier){cache_backing(b,l,T);cache_plan_topi(b.topi,T*TOPK,l,b.ec,b.cache_list,b.st);
