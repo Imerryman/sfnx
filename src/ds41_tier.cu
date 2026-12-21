@@ -1,6 +1,7 @@
 // ds41 WP6b: CPU misses overlap the VRAM experts; admission runs only between windows.
 #include "engine_parts.hpp"
 #include "ds41_tier.hpp"
+#include "ds41_tier_report.hpp"
 #include "ds41_migration_cuda.cuh"
 #include "cpu_pool.hpp"
 #include "expert_tier.hpp"
@@ -14,17 +15,10 @@
 #include <exception>
 #include <sstream>
 #include <fstream>
-#include <iomanip>
 
 namespace fnx::ds41 {
 namespace {
-struct TickStats {
-    uint64_t ticks = 0, skipped = 0, rows = 0, swaps = 0;
-    double wall = 0;
-    std::array<double, size_t(TickPart::count)> part{};
-};
-constexpr std::array<const char*, size_t(AdmissionPhase::count)> phase_names{"warmup", "prefill", "window", "prefix"};
-using PhaseStats = std::array<TickStats, phase_names.size()>;
+static_assert(phase_names.size() == size_t(AdmissionPhase::count));
 
 struct TickTimer {
     using Clock = std::chrono::steady_clock;
@@ -82,6 +76,7 @@ struct CpuTier {
         unsigned* paused = nullptr;    // Engine-owned, read by the captured record nodes
         unsigned long long *stats = nullptr, *ls = nullptr;
         std::vector<unsigned long long> last;
+        std::array<unsigned long long, tier::S_N> last_gpu{};
     };
     Runtime& rt;
     std::unique_ptr<cpu::NumaArena> arena;
@@ -97,6 +92,8 @@ struct CpuTier {
     bool warming = false, timing = false;
     PhaseStats ticks{}, last_ticks{};
     cpu::MbService::Stats last_service{};
+    cpu::MbService::Stats last_trace{};
+    uint64_t trace_epoch = 0, trace_begin = 0;
     unsigned long long limit=0;
     explicit CpuTier(Runtime& r):rt(r){}
     ~CpuTier() {
@@ -111,6 +108,10 @@ struct CpuTier {
 };
 std::shared_ptr<CpuTier> pool_load(Runtime& rt,const Gguf& g){
     auto t=std::make_shared<CpuTier>(rt);
+    const auto trace_calls = env_int("FNX_DS41_CPU_TRACE_CALLS", 0);
+    if (trace_calls < 0 || trace_calls > static_cast<long long>(cpu::SvcOpts::max_trace_calls))
+        throw std::runtime_error("FNX_DS41_CPU_TRACE_CALLS: 0..4096");
+    t->so.trace_calls = size_t(trace_calls);
     auto ho = tier::HeatOpts::from_env();
     if (!std::getenv("FNX_TIER_MARGIN")) ho.margin = 2;
     if (!std::getenv("FNX_TIER_PLUS")) ho.plus = 4;
@@ -191,8 +192,15 @@ void pool_attach(CardBuf& b){auto& t=*b.runtime->cpu_tier;
     }
     s.paused = dalloc<unsigned>(1);
     ck(set_heat_pause(s.paused, false, b.st), "ds41 pool heat gate init");
-    s.stats = dalloc<unsigned long long>(tier::S_N);
-    s.ls = dalloc<unsigned long long>(NL*tier::L_N);
+    if (t.so.trace_calls) {
+        // Include the existing stage totals in the same stats readback as the layer totals.
+        s.ls = dalloc<unsigned long long>(NL*tier::L_N + tier::S_N);
+        s.stats = s.ls + NL*tier::L_N;
+        s.last_gpu = {};
+    } else {
+        s.stats = dalloc<unsigned long long>(tier::S_N);
+        s.ls = dalloc<unsigned long long>(NL*tier::L_N);
+    }
 }
 Publish pool_publish(CardBuf& b,int l){auto& t=*b.runtime->cpu_tier;auto& s=t.stage[t.rt.plan.model.cards[b.logical].stage];return {s.gpu,s.L,b.xq,(unsigned*)(b.ctl+1),l,l};}
 void pool_record(CardBuf& b,int l,int T){auto& t=*b.runtime->cpu_tier;auto& s=t.stage[t.rt.plan.model.cards[b.logical].stage];if(s.lead==&b)record_routes<TOPK><<<1,1,0,b.st>>>(b.topi,b.ec.slot_of+l*NEXP,s.heat+l*NEXP,s.paused,s.stats,s.ls+l*tier::L_N,T);}
@@ -299,39 +307,25 @@ void pool_tick(Runtime& rt, AdmissionPhase phase, bool busy) {
                      [&](TickPart part) { timer.mark(part); });
     if (stats) stats->swaps += t.swaps.size();
 }
-void pool_restart(Runtime& rt){if(!rt.cpu_tier)return;auto& t=*rt.cpu_tier;t.service.reset();for(auto& s:t.stage)std::memset(s.box,0,s.L.bytes());t.start();t.last_service={};}
-std::string pool_stats(Runtime& rt,bool delta){if(!rt.cpu_tier)return {};auto& t=*rt.cpu_tier;std::ostringstream o;o<<"ds41 cpu tier swaps="<<(t.admission?t.admission->finished:0)<<std::fixed<<std::setprecision(3);for(auto& s:t.stage){if(!s.lead)continue;ck(cudaSetDevice(s.lead->dev),"pool stats device");std::vector<unsigned long long> v(NL*tier::L_N);ck(cudaMemcpy(v.data(),s.ls,v.size()*8,cudaMemcpyDeviceToHost),"pool stats");for(int l=0;l<NL;++l){auto at=l*tier::L_N;auto rows=v[at]- (delta?s.last[at]:0),cold=v[at+1]-(delta?s.last[at+1]:0),ns=v[at+3]-(delta?s.last[at+3]:0);if(rows)o<<" L"<<l<<" hit="<<(1.-double(cold)/(rows*TOPK))*100<<"% cpu_exposed_ms="<<ns/1e6;}if(delta)s.last=v;}
-    if (t.timing) {
-        if (t.service) {
-            // The service accounts completed requests under its mutex, just after publishing each answer.
-            const auto service = t.service->stats();
-            const auto previous = delta ? t.last_service : cpu::MbService::Stats{};
-            o << " cpu_service{requests=" << service.requests - previous.requests
-              << ",busy_ms=" << (service.busy_us - previous.busy_us) / 1e3 << '}';
-            if (delta) t.last_service = service;
-        }
-        for (size_t p = 0; p < t.ticks.size(); ++p) {
-            const auto& now = t.ticks[p];
-            const TickStats before = delta ? t.last_ticks[p] : TickStats{};
-            const auto n = now.ticks - before.ticks, skipped = now.skipped - before.skipped;
-            if (!n && !skipped) continue;
-            const auto swaps = now.swaps - before.swaps;
-            const double wall = now.wall - before.wall;
-            const auto ms = [&](TickPart part) { return now.part[size_t(part)] - before.part[size_t(part)]; };
-            const double sync = ms(TickPart::fence), read = ms(TickPart::heat_io), decide = ms(TickPart::policy);
-            const double movement = ms(TickPart::gather) + ms(TickPart::d2h) + ms(TickPart::repack) +
-                                    ms(TickPart::h2d) + ms(TickPart::writeback);
-            const double publication = ms(TickPart::publish);
-            o << " admission_" << phase_names[p] << "{ticks=" << n << ",skipped=" << skipped
-              << ",rows=" << now.rows - before.rows << ",swaps=" << swaps << ",weight_bytes_each_way=" << swaps * EXPERT_BYTES
-              << ",tick_ms=" << wall << ",sync_ms=" << sync << ",readback_ms=" << read << ",policy_ms=" << decide
-              << ",move_ms=" << movement << ",alloc_gather_ms=" << ms(TickPart::gather) << ",d2h_ms=" << ms(TickPart::d2h)
-              << ",repack_ms=" << ms(TickPart::repack) << ",h2d_ms=" << ms(TickPart::h2d) << ",ram_writeback_ms=" << ms(TickPart::writeback)
-              << ",publish_ms=" << publication
-              << ",other_ms=" << std::max(0.0, wall - sync - read - decide - movement - publication) << '}';
-        }
-        if (delta) t.last_ticks = t.ticks;
-    }
-    return o.str();
+void pool_restart(Runtime& rt) {
+    if (!rt.cpu_tier) return;
+    auto& t = *rt.cpu_tier;
+    t.service.reset();
+    for (auto& s : t.stage) std::memset(s.box, 0, s.L.bytes());
+    t.start();
+    t.last_service = {};
+    ++t.trace_epoch;
+    t.trace_begin = 0;
+    t.last_trace = {};
+}
+
+std::string pool_stats(Runtime& rt, bool delta) {
+    if (!rt.cpu_tier) return {};
+    auto& t = *rt.cpu_tier;
+    return tier_report(t, delta, [&](size_t stage, unsigned long long* dst, size_t count) {
+        const auto& s = t.stage[stage];
+        ck(cudaSetDevice(s.lead->dev), "pool stats device");
+        ck(cudaMemcpy(dst, s.ls, count * sizeof(*dst), cudaMemcpyDeviceToHost), "pool stats");
+    });
 }
 }

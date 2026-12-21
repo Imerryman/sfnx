@@ -20,6 +20,7 @@
 // reporting every failure.
 //   bin/cpu_pool_test
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -27,6 +28,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <locale>
 #include <memory>
 #include <sstream>
 #include <stdexcept>
@@ -37,6 +39,7 @@
 #include "../src/cpu_mailbox.hpp"
 #include "../src/cpu_mx_ref.hpp"
 #include "../src/cpu_pool.hpp"
+#include "../src/ds41_tier_report.hpp"
 #include "../src/numa_arena.hpp"
 
 // ggml-quants.c at $LLAMA (llama.cpp a37cc46), compiled from its source (the Makefile): ggml's own MXFP4
@@ -942,6 +945,173 @@ bool call_ok(const FakeDevice& dev, uint32_t seq, const Model& M, const NumaAren
     return answer_ok(dev, seq, M, A, b, want, why);
 }
 
+struct ReportFixture {
+    static constexpr size_t layer_stats = fnx::ds41::NL * fnx::tier::L_N;
+    using Counters = std::array<unsigned long long, layer_stats + fnx::tier::S_N>;
+    struct Stage {
+        bool lead = true;
+        std::vector<unsigned long long> last = std::vector<unsigned long long>(layer_stats);
+        std::array<unsigned long long, fnx::tier::S_N> last_gpu{};
+    };
+    std::array<Stage, 2> stage;
+    std::array<Counters, 2> counters{};
+    SvcOpts so;
+    const fnx::tier::Admission* admission = nullptr;
+    MbService* service = nullptr;
+    bool timing = true;
+    fnx::ds41::PhaseStats ticks{}, last_ticks{};
+    MbService::Stats last_service{}, last_trace{};
+    uint64_t trace_epoch = 0, trace_begin = 0;
+
+    std::string report(int* reads = nullptr, bool fail_read = false) {
+        return fnx::ds41::tier_report(*this, true, [&](size_t i, unsigned long long* dst, size_t count) {
+            if (reads) ++*reads;
+            if (i == 1 && fail_read) throw std::runtime_error("stage 1 readback failure");
+            std::copy_n(counters[i].begin(), count, dst);
+        });
+    }
+};
+
+// Throw inside the real ostream formatter after both stages and the CPU snapshot have been read.
+struct FailReportFormat : std::num_put<char> {
+    static constexpr unsigned long tick_count = 3031;
+    iter_type do_put(iter_type it, std::ios_base& s, char fill, unsigned long n) const override {
+        if (n == tick_count) throw std::runtime_error("tier report formatting failure");
+        return std::num_put<char>::do_put(it, s, fill, n);
+    }
+    iter_type do_put(iter_type it, std::ios_base& s, char fill, unsigned long long n) const override {
+        if (n == tick_count) throw std::runtime_error("tier report formatting failure");
+        return std::num_put<char>::do_put(it, s, fill, n);
+    }
+};
+
+void test_report_retry(ReportFixture& t) {
+    using namespace fnx::tier;
+    for (size_t i = 0; i < t.stage.size(); ++i) {
+        auto& v = t.counters[i];
+        const size_t layer = i * L_N;
+        v[layer + L_CALLS] += 6 + i;
+        v[layer + L_COLD] += 3 + i;
+        v[layer + L_WAIT_NS] += 1230000 + 1000000 * i;
+        v[t.layer_stats + S_CALLS] += 2 + i;
+        v[t.layer_stats + S_COLD] += 3 + i;
+        v[t.layer_stats + S_WAITS] += 1;
+        v[t.layer_stats + S_WAIT_NS] += v[layer + L_WAIT_NS];
+    }
+    t.ticks[0].ticks += FailReportFormat::tick_count;
+    t.ticks[0].wall += 2.5;
+    auto control = t;
+    const auto expected = control.report();
+    if (expected.find("stage=0 calls=2 cold_picks=3 pending=1 poll_ns=1230000") == std::string::npos ||
+        expected.find("stage=1 calls=3 cold_picks=4 pending=1 poll_ns=2230000") == std::string::npos ||
+        expected.find("cpu_exposed_ms=1.230") == std::string::npos ||
+        expected.find("cpu_exposed_ms=2.230") == std::string::npos ||
+        expected.find("cpu_service{requests=2") == std::string::npos ||
+        expected.find("begin=3 end=5 retained=2 omitted=0 answered=2 aborted=1") == std::string::npos ||
+        expected.find("admission_warmup{ticks=3031") == std::string::npos)
+        fail("expected tier deltas before failure injection");
+    const auto empty = control.report();
+
+    auto check = [&](bool fail_read, const char* error) {
+        auto retry = t;
+        int reads = 0;
+        bool threw = false;
+        {
+            struct RestoreLocale {
+                std::locale before;
+                ~RestoreLocale() { std::locale::global(before); }
+            } locale;
+            if (!fail_read) std::locale::global(std::locale(locale.before, new FailReportFormat));
+            try {
+                retry.report(&reads, fail_read);
+            } catch (const std::runtime_error& ex) {
+                threw = std::strcmp(ex.what(), error) == 0;
+            }
+        }
+        if (!threw || reads != 2 || retry.report() != expected || retry.report() != empty)
+            fail(error + std::string(": report retry lost or duplicated a delta"));
+        else ok(error + std::string(": retry preserved both GPU stages, CPU counters and admission baselines"));
+    };
+    check(true, "stage 1 readback failure");
+    check(false, "tier report formatting failure");
+}
+
+void test_service_trace(int node) {
+    const ExpertShape shape{128, 64, 128, 8, true, Act::SWIGLU};
+    const Model model = make_model("service trace", shape, 10.0f, 2, 3, 47);
+    const auto arena = make_arena(model, {node});
+    PoolOpts po;
+    po.threads = 1;
+    po.gu_split = 1;
+    po.dn_rows = 64;
+    CpuPool pool(*arena, po);
+    const MbLayout layout{shape.k_in, shape.n_out, 1, 8, 8};
+    SvcOpts so;
+    so.lim = {model.lim};
+    Rng r(49);
+    const TB small = make_batch(model, r, 0, 1, {1}, "width 1");
+    const TB wide = make_batch(model, r, 0, 6, {6, 2}, "width 6");
+    const TB other = make_batch(model, r, 1, 3, {2}, "layer 1");
+    const auto dispatch = [&](const FakeDevice& dev, uint32_t seq, const TB& b) {
+        std::string why;
+        if (!call_ok(dev, seq, model, *arena, b, reference(model, *arena, b), why))
+            throw std::runtime_error("service trace " + why);
+    };
+    {
+        Mem m(layout.bytes());
+        MbService svc(pool, {{m.p, layout}}, so);
+        dispatch({layout, m.p}, 64, small);
+        svc.stop();
+        const auto off = svc.trace_since(0);
+        if (off.capacity || off.end || !off.calls.empty() || off.stats.requests != 1) fail("service trace default off");
+        else ok("service trace default off, mailbox answer bit for bit");
+    }
+    so.trace_calls = 2;
+    Mem m0(layout.bytes()), m1(layout.bytes());
+    const FakeDevice d0{layout, m0.p}, d1{layout, m1.p};
+    MbService svc(pool, {{m0.p, layout}, {m1.p, layout}}, so);
+    dispatch(d0, 64, small);
+    const auto first = svc.trace_since(0);   // the mailbox answer already makes its record visible
+    if (first.end != 1 || first.calls.size() != 1 || first.calls[0].box != 0 || first.calls[0].seq != 64 ||
+        first.calls[0].jobs != 6) fail("service trace first dispatch");
+    dispatch(d1, 64, wide);   // same seq and slot, another box
+    dispatch(d0, 129, other);
+    d0.self_answer(193);
+    d1.publish(128, 2, small.T, small.xq.data(), small.ent.data(), 1);   // bad layer, no dispatch
+    uint32_t err = 0;
+    if (d1.wait(128, 5000000000ull, now_ns, &err) != FakeDevice::ABORTED || err != MB_ERR_LAYER)
+        fail("service trace expected layer refusal");
+    const auto total = svc.trace_since(0);
+    const auto delta = svc.trace_since(first.end);
+    if (total.first != 1 || total.end != 3 || total.calls.size() != 2 || total.capacity != 2 || delta.first != 1 ||
+        delta.end != 3 || delta.calls.size() != 2 || total.stats.requests != 3 || total.stats.aborted != 1 ||
+        total.stats.entries != 4 || total.stats.rows != 11) fail("service trace bounded counts");
+    if (total.calls.size() == 2) {
+        const auto& a = total.calls[0];
+        const auto& b = total.calls[1];
+        if (a.box != 1 || a.seq != 64 || a.slot != 0 || a.layer != 0 || a.width != 6 || a.cold_entries != 2 ||
+            a.expert_rows != 8 || a.jobs != 15 || b.box != 0 || b.seq != 129 || b.slot != 1 || b.layer != 1 ||
+            b.width != 3 || b.cold_entries != 1 || b.expert_rows != 2 || b.jobs != 8)
+            fail("service trace copied request identity or job counts");
+    }
+    for (const auto& c : total.calls)
+        if (!std::isfinite(c.dispatch_us) || !std::isfinite(c.mailbox_us) || c.dispatch_us < 0 || c.dispatch_us > c.mailbox_us)
+            fail("service trace dispatch duration outside mailbox duration");
+    std::puts(total.report(0, 0, {}).c_str());
+    std::puts(delta.report(0, first.end, first.stats).c_str());
+    if (!fails) ok("service trace two mailboxes, dispatch and refusal counts, duration bounds, ring loss and delta");
+    ReportFixture report;
+    report.so.trace_calls = so.trace_calls;
+    report.service = &svc;
+    report.report();
+    dispatch(d0, 256, wide);
+    dispatch(d1, 257, other);
+    d0.publish(258, 2, small.T, small.xq.data(), small.ent.data(), 1);
+    if (d0.wait(258, 5000000000ull, now_ns, &err) != FakeDevice::ABORTED || err != MB_ERR_LAYER)
+        fail("report retry expected layer refusal");
+    test_report_retry(report);
+}
+
 void test_mailbox(const Model& M, NumaArena& A, const std::vector<TB>& bs, const std::vector<Out>& want) {
     const std::string tag = std::string("mailbox (") + M.name + ", " + std::to_string(A.parts()) + " parts)";
     PoolOpts po;
@@ -1338,8 +1508,6 @@ void test_calibration(NumaArena& A, float lim) {
 }  // namespace
 
 int main(int argc, char** argv) {
-    (void) argc;
-    (void) argv;
     // a hang (a lost wake, a job never claimed) fails the test rather than holding the shared build lock: the whole
     // test takes about a minute on a busy box
     std::thread([] {
@@ -1357,6 +1525,10 @@ int main(int argc, char** argv) {
         std::printf("\n");
         const int node = topo.nodes[0];
         if (!topo.mem_ok(node)) throw std::runtime_error("the process may not take memory from its CPUs' node");
+        if (argc == 2 && std::strcmp(argv[1], "--service-trace") == 0) {
+            test_service_trace(node);
+            return fails ? 1 : 0;
+        }
         test_kernels();
 
         ExpertShape ds;
