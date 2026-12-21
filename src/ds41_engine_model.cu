@@ -5,6 +5,7 @@
 #include "ds41_index_warp.hpp"
 #include "ds41_index_prefix.hpp"
 #include "ds41_score_grid.hpp"
+#include "ds41_attn_tree.hpp"
 #include <chrono>
 #include <sys/resource.h>
 #include "quant_host.hpp"
@@ -362,6 +363,7 @@ std::shared_ptr<Runtime> make_runtime(const Gguf& g, int prefix) {
     const int tile = routed_tile_from_env(cpu_pool && !prefix);
     const bool index_prefix = ds41_attn::index_prefix_option();
     const bool index_warp = ds41_attn::index_warp_option();
+    const bool attn_tree = ds41_attn::attn_tree_option();
     const bool score_grid = ds41_attn::score_grid_option(index_warp);
     const auto staging = device_staging_plan(std::getenv("FNX_DS41_OMIT_DEVICE_STAGING"), cpu_pool && !prefix,
                                              std::getenv("FNX_DS41_PREFILL"));
@@ -373,6 +375,8 @@ std::shared_ptr<Runtime> make_runtime(const Gguf& g, int prefix) {
     r->index_warp = index_warp;
     r->index_prefix = index_prefix;
     r->score_grid = score_grid;
+    r->attn_tree = attn_tree;
+    if (attn_tree) std::fprintf(stderr, "ds41 attention: warp reduction of split dots\n");
     if (score_grid) std::fprintf(stderr, "ds41 indexer: at most %d score blocks per query, mask suffix in parallel\n", ds41_attn::score_blocks);
     if (index_prefix) std::fprintf(stderr, "ds41 indexer: trim masked suffix and emit full identity prefixes\n");
     if (index_warp) std::fprintf(stderr, "ds41 indexer: one warp per score, four warps per block\n");
