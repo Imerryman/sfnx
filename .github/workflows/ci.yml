@@ -52,15 +52,15 @@ jobs:
             arch: 70
             ncard: 3
             targets: bin/sfnx bin/fnx_run bin/nano_probe bin/nano_contract_test bin/nano_top_test bin/sfnx_input_test bin/rope_test bin/pipe_sched_test bin/pf_ring_plan_test bin/pipe_gpu_test
-          # DS41's CPU checks and compile-only admission graph regression, on one stage and two.
+          # DS41's CPU checks and compile-only CUDA admission regressions, on one stage and two.
           - model: ds41
             arch: 70
             ncard: 4
-            targets: bin/ds41_probe bin/ds41_contract_test bin/gguf_test bin/sfnx_input_test bin/rope_test bin/pipe_sched_test bin/ds41_admission_graph_test
+            targets: bin/ds41_probe bin/ds41_contract_test bin/gguf_test bin/sfnx_input_test bin/rope_test bin/pipe_sched_test bin/ds41_admission_graph_test bin/ds41_migration_test bin/ds41_migration_gpu_test build/ds41_tier.o
           - model: ds41
             arch: 70
             ncard: 6
-            targets: bin/ds41_probe bin/ds41_contract_test bin/gguf_test bin/sfnx_input_test bin/rope_test bin/pipe_sched_test bin/ds41_session_test bin/ds41_admission_graph_test
+            targets: bin/ds41_probe bin/ds41_contract_test bin/gguf_test bin/sfnx_input_test bin/rope_test bin/pipe_sched_test bin/ds41_session_test bin/ds41_admission_graph_test bin/ds41_migration_test bin/ds41_migration_gpu_test build/ds41_tier.o
           - model: 35b
             arch: 70
             ncard: 2
@@ -115,6 +115,8 @@ jobs:
       - run: bin/nano_contract_test
         if: matrix.model == 'nano'
       - run: bin/ds41_contract_test
+        if: matrix.model == 'ds41'
+      - run: bin/ds41_migration_test
         if: matrix.model == 'ds41'
       - run: bin/ds41_session_test
         if: matrix.model == 'ds41' && matrix.ncard == 6

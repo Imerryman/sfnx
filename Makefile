@@ -165,8 +165,8 @@ bin/ds41_pool_bounds_test: build/tool_ds41_pool_bounds_test.o
 	@mkdir -p bin
 	$(NVCC) $(NVFLAGS) -o $@ $^
 # The CPU-pool heat gate and its record graph on one card, without a model.
-DS41_BIN += bin/ds41_admission_graph_test
-DS41_GOALS += bin/ds41_admission_graph_test
+DS41_BIN += bin/ds41_admission_graph_test bin/ds41_migration_test bin/ds41_migration_gpu_test
+DS41_GOALS += bin/ds41_admission_graph_test bin/ds41_migration_test bin/ds41_migration_gpu_test
 bin/ds41_admission_graph_test: build/tool_ds41_admission_graph_test.o
 	@mkdir -p bin
 	$(NVCC) $(NVFLAGS) -o $@ $^
@@ -237,6 +237,16 @@ bin/ds41_load_test: tools/ds41_load_test.cpp $(DS41_SRC) src/numa_arena.cpp src/
 	mkdir -p bin && g++-14 -O2 -std=c++17 -Wall -Wextra -pthread $(MODEL_DEFS) -DFNX_NCARD=$(FNX_NCARD) -DFNX_DS41_LOADER -I$(CUDA)/include -o $@ tools/ds41_load_test.cpp src/ds41_model.cpp src/gguf.cpp src/numa_arena.cpp -L$(CUDA)/lib64 -Wl,-rpath,$(CUDA)/lib64 -lcudart
 bin/ds41_contract_test: tools/ds41_contract_test.cpp src/model.hpp src/card_split.hpp src/ple_io.hpp $(DS41_SRC) $(wildcard data/ds41-layout/*.txt)
 	mkdir -p bin && g++-14 -O2 -std=c++17 -Wall $(MODEL_DEFS) -DFNX_NCARD=$(FNX_NCARD) -DFNX_DIR='"$(CURDIR)"' -o $@ tools/ds41_contract_test.cpp src/ds41_model.cpp src/gguf.cpp
+
+# Model-free expert migration. CI runs the CPU reference and only builds the CUDA copy/order check.
+bin/ds41_migration_test: tools/ds41_migration_test.cpp src/ds41_migration.hpp $(DS41_SRC) build/expert_tier.o build/numa_arena.o
+	mkdir -p bin && g++-14 -O2 -std=c++17 -Wall -pthread $(CPU_DEFS) -DFNX_DIR='"$(CURDIR)"' -o $@ $(filter %.cpp %.o,$^)
+build/tool_ds41_migration_gpu_test.o: tools/ds41_migration_test.cpp src/ds41_migration.hpp src/ds41_migration_cuda.cuh $(STAMPS)
+	@mkdir -p build
+	$(NVCC) $(NVFLAGS) -x cu -DFNX_DS41_MIGRATION_GPU -MD -MF build/tool_ds41_migration_gpu_test.d -c -o $@ $<
+bin/ds41_migration_gpu_test: build/tool_ds41_migration_gpu_test.o build/ds41_model.o build/gguf.o build/expert_tier.o build/numa_arena.o
+	@mkdir -p bin
+	$(NVCC) $(NVFLAGS) -o $@ $^ -lpthread
 bin/sfnx_input_test: tools/sfnx_input_test.cpp tools/sfnx_input.hpp
 	mkdir -p bin && g++-14 -O2 -std=c++17 -Wall -pthread -o $@ tools/sfnx_input_test.cpp
 # the batched drafts' row plan, on the CPU alone
