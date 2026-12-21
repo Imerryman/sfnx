@@ -49,6 +49,7 @@
 #if FNX_DS41
 #include "../src/ds41_server_pair.hpp"
 #include "../src/ds41_prompt_pipeline.hpp"
+#include "../src/ds41_route_report.hpp"
 #include "../src/ds41_admit_overlap.hpp"
 #include "../src/ds41_runtime.hpp"
 #include "../src/pipe.hpp"
@@ -427,6 +428,7 @@ struct Server {
     const int admit_stride = fnx::ds41::admission_stride(pair_windows);
     const bool overlap = fnx::ds41::admit_overlap_option(pair_windows, admit_stride, m.ds41_rt && m.ds41_rt->cpu_tier);
     const bool prompt_pairs = fnx::ds41::server_prompt_pairs_option(e.can_pair_prompt(), overlap, admit_stride);
+    const bool solo_routes = fnx::ds41::solo_routes_option(m.ds41_rt && m.ds41_rt->cpu_tier);
     fnx::ds41::AdmissionTicket<fnx::BatchDecoder> companion;
 #endif
 
@@ -480,6 +482,7 @@ struct Server {
 
     Server(const Args& args, fnx::Model& model, fnx::Engine& eng, Input& input) : a(args), m(model), e(eng), in(input) {
 #if FNX_DS41
+        if (solo_routes) std::fprintf(stderr, "sfnx: DS41 frozen solo route snapshots enabled, prompt and verify\n");
         if (prompt_pairs) std::fprintf(stderr, "sfnx: DS41 idle text prompt pairs enabled, progress at most 64 rows apart\n");
         if (pair_windows) {
             fnx::ds41::require_pair_support(fnx::batch_drafts() == fnx::BatchDrafts::block, a.batch,
@@ -888,7 +891,7 @@ struct Server {
         return -1;
     }
 
-    void solo(const GenReq& r) {
+    void solo(const GenReq& r, [[maybe_unused]] bool images) {
         const Running running(in, r.seq);
         yield_said = false;
         int slot = best_slot(r.ids, 0);
@@ -908,6 +911,12 @@ struct Server {
             return;
         }
         fnx::GenStats st;
+#if FNX_DS41
+        // A GEN is exclusive. Never ascribe other slots' batched picks to an individual request.
+        const bool observe = solo_routes && !images;
+        fnx::ds41::RouteSnapshot start, split;
+        if (observe) start = e.frozen_routes();
+#endif
         try {
             reading = slot;
             s.read(r.ids, st, progress(-1, r.seq), r.hints);
@@ -934,6 +943,9 @@ struct Server {
             read_refused(slot, ex, "GEN");
             return;
         }
+#if FNX_DS41
+        if (observe) split = e.frozen_routes();
+#endif
         say("RESUME " + std::to_string(st.reused));
         // the reply's pages beyond what was made room for: idle lanes parked as it needs them (nothing else decodes)
         struct PoolShort {
@@ -942,6 +954,14 @@ struct Server {
         } pool_short{e};
         e.on_pool_short = [this, slot](int, int pages) { make_room(e.free_pages() + pages, slot); };
         const fnx::Finish f = s.generate(r.max_new, r.s, [&](int t) { say("T " + std::to_string(t)); }, &in.stop_now, st);
+#if FNX_DS41
+        if (observe) {
+            const auto report = fnx::ds41::solo_routes_report(m.ds41_rt->plan, r.seq, slot,
+                st.prompt_tokens - 1 - st.reused, start, split, e.frozen_routes());
+            if (std::fwrite(report.data(), 1, report.size(), stderr) != report.size())
+                throw std::runtime_error("ds41 routes: diagnostic write failed");
+        }
+#endif
         done_line(st, f);
         std::fprintf(stderr, "sfnx: slot %d: prompt %d tokens = %d reused + %d read in %.0f ms, %d generated in %.0f ms (%.1f tok/s), "
                              "drafts %ld of %ld, %d rounds (%d with lookup drafts, %.2f ms a round); graph captures so far %llu solo, "
@@ -1153,7 +1173,7 @@ struct Server {
             r.hints.pair_prompt = fnx::ds41::idle_text_prompt(prompt_pairs, images, slots);
 #endif
             if (batch) admit(r, images);
-            else solo(r);
+            else solo(r, images);
         }
     }
 };

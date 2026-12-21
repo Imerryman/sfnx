@@ -29,6 +29,7 @@ struct CardBuf;
 #if FNX_DS41
 namespace ds41 {
 struct PoolPhaseSnapshot;
+struct RouteSnapshot;
 struct VerifyTiming;
 }
 #endif
@@ -142,6 +143,7 @@ public:
     bool can_pair_prompt() const;   // two whole 32-row windows before the next progress callback
     // Lab callers sample only after all expert-counter writers have completed.
     ds41::PoolPhaseSnapshot pool_phase_snapshot() const;
+    ds41::RouteSnapshot frozen_routes() const;
     void trace_verify(ds41::VerifyTiming* timing) { verify_timing_ = timing; }
 #endif
     void use_lane(int i);

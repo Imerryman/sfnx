@@ -7,6 +7,8 @@ namespace fnx { struct CardBuf; }
 namespace fnx::ds41 {
 struct CpuTier;
 struct PoolPhaseSnapshot;
+struct RouteSnapshot;
+RouteSnapshot pool_route_snapshot(const Runtime&);
 std::vector<ExpertId> pool_rank(const Plan&);
 std::shared_ptr<CpuTier> pool_load(Runtime&, const Gguf&, bool pack8);
 size_t pool_mailbox_bytes(const Runtime&);
