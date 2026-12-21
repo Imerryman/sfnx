@@ -152,19 +152,56 @@ void pool_attach(CardBuf& b){auto& t=*b.runtime->cpu_tier;
     auto& s = t.stage[si];
     if (b.logical != t.rt.plan.model.stages[si].card0) return;
     s.lead = &b;
+    ck(cudaSetDevice(b.dev), "ds41 pool attach device");
     ck(cudaHostGetDevicePointer(&s.gpu, s.box, 0), "ds41 mailbox map");
     if (!s.heat) {
+        unsigned* heat = nullptr;
+        ck(cudaMalloc(&heat, heat_bytes), "ds41 pool heat allocation");
+        try {
+            ck(cudaMemsetAsync(heat, 0, heat_bytes, b.st), "ds41 pool heat init");
+            ck(cudaStreamSynchronize(b.st), "ds41 pool heat init sync");
+        } catch (...) {
+            const auto released = cudaFree(heat);
+            if (released != cudaSuccess)
+                std::fprintf(stderr, "ds41 pool heat cleanup: %s\n", cudaGetErrorString(released));
+            throw;
+        }
         s.heat_dev = b.dev;
-        ck(cudaMalloc(&s.heat, heat_bytes), "ds41 pool heat allocation");
-        ck(cudaMemsetAsync(s.heat, 0, heat_bytes, b.st), "ds41 pool heat init");
+        s.heat = heat;
     }
     s.paused = dalloc<unsigned>(1);
+    ck(set_heat_pause(s.paused, false, b.st), "ds41 pool heat gate init");
     s.stats = dalloc<unsigned long long>(tier::S_N);
     s.ls = dalloc<unsigned long long>(NL*tier::L_N);
 }
 Publish pool_publish(CardBuf& b,int l){auto& t=*b.runtime->cpu_tier;auto& s=t.stage[t.rt.plan.model.cards[b.logical].stage];return {s.gpu,s.L,b.xq,(unsigned*)(b.ctl+1),l,l};}
 void pool_record(CardBuf& b,int l,int T){auto& t=*b.runtime->cpu_tier;auto& s=t.stage[t.rt.plan.model.cards[b.logical].stage];if(s.lead==&b)record_routes<TOPK><<<1,1,0,b.st>>>(b.topi,b.ec.slot_of+l*NEXP,s.heat+l*NEXP,s.paused,s.stats,s.ls+l*tier::L_N,T);}
 void pool_wait(CardBuf& b,int l,int T){auto& t=*b.runtime->cpu_tier;auto& s=t.stage[t.rt.plan.model.cards[b.logical].stage];if(s.lead!=&b)return;tier::CallDev c;c.box=s.gpu;c.L=s.L;c.ctl=b.ctl;c.call=l;c.layer=l;c.nent=b.ncpu;c.stats=s.stats;c.lstats=s.ls+l*tier::L_N;tier::k_tier_wait_add<<<tier::WAIT_BLOCKS,tier::WAIT_THREADS,0,b.st>>>(c,T,b.bo,N,b.err,t.limit);}
+
+namespace {
+void set_stage_heat_pause(CpuTier& t, bool pause) {
+    int device;
+    ck(cudaGetDevice(&device), "pool warmup current device");
+    std::exception_ptr failure;
+    for (auto& s : t.stage) {
+        try {
+            ck(cudaSetDevice(s.lead->dev), "pool warmup lead device");
+            // Capture, replay and gate changes all use this lead stream.
+            ck(set_heat_pause(s.paused, pause, s.lead->st), pause ? "pool pause heat" : "pool resume heat");
+        } catch (...) {
+            if (!failure) failure = std::current_exception();
+            if (pause) break;  // constructor cleanup resumes every reachable stage
+        }
+    }
+    const auto restored = cudaSetDevice(device);
+    if (failure) {
+        if (restored != cudaSuccess)
+            std::fprintf(stderr, "ds41 pool warmup device restore: %s\n", cudaGetErrorString(restored));
+        std::rethrow_exception(failure);
+    }
+    ck(restored, "pool warmup device restore");
+}
+}  // namespace
 
 PoolWarmup::PoolWarmup(Runtime& rt) {
     if (!rt.cpu_tier) return;
@@ -173,10 +210,7 @@ PoolWarmup::PoolWarmup(Runtime& rt) {
     rt_ = &rt;
     t.warming = true;
     try {
-        for (auto& s : t.stage) {
-            ck(cudaSetDevice(s.lead->dev), "pool warmup device");
-            ck(set_heat_pause(s.paused, true, s.lead->st), "pool pause heat");
-        }
+        set_stage_heat_pause(t, true);
     } catch (...) {
         finish_on_error();
         throw;
@@ -186,17 +220,7 @@ PoolWarmup::PoolWarmup(Runtime& rt) {
 void PoolWarmup::finish() {
     if (!rt_) return;
     auto& t = *rt_->cpu_tier;
-    std::exception_ptr failure;
-    for (auto& s : t.stage) {
-        try {
-            ck(cudaSetDevice(s.lead->dev), "pool warmup device");
-            // Record nodes, including graph replays, run on this same lead stream.
-            ck(set_heat_pause(s.paused, false, s.lead->st), "pool resume heat");
-        } catch (...) {
-            if (!failure) failure = std::current_exception();
-        }
-    }
-    if (failure) std::rethrow_exception(failure);
+    set_stage_heat_pause(t, false);
     t.warming = false;
     rt_ = nullptr;
 }
@@ -204,9 +228,10 @@ void PoolWarmup::finish() {
 void PoolWarmup::finish_on_error() noexcept {
     try { finish(); }
     catch (const std::exception& e) { std::fprintf(stderr, "ds41 pool warmup cleanup: %s\n", e.what()); }
+    catch (...) { std::fprintf(stderr, "ds41 pool warmup cleanup failed\n"); }
 }
 
-PoolWarmup::~PoolWarmup() { finish_on_error(); }
+PoolWarmup::~PoolWarmup() noexcept { finish_on_error(); }
 // Reconstruct native matrices from the arena, or assemble them from the cards. Neither path reads the GGUF.
 using Mats=std::vector<std::vector<uint8_t>>;
 Mats matrices(){return {std::vector<uint8_t>(size_t(FF)*N/32*17),std::vector<uint8_t>(size_t(FF)*N/32*17),std::vector<uint8_t>(size_t(N)*FF/32*17)};}
