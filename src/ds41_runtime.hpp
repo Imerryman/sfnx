@@ -23,6 +23,7 @@ struct Runtime {
     std::unique_ptr<EngramReaders> engram_readers;
     bool trace_engram = false;
     bool index_warp = false;
+    bool index_prefix = false;
     int routed_tile = 0;   // captured with this Model's target graphs
     std::unique_ptr<CardLoader> loader;
     std::shared_ptr<CpuTier> cpu_tier; // ds41 WP6b

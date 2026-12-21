@@ -3,6 +3,7 @@
 #include "ds41_routed_tiles.hpp"
 #include "ds41_cold_alloc.hpp"
 #include "ds41_index_warp.hpp"
+#include "ds41_index_prefix.hpp"
 #include <chrono>
 #include <sys/resource.h>
 #include "quant_host.hpp"
@@ -358,6 +359,7 @@ std::shared_ptr<Runtime> make_runtime(const Gguf& g, int prefix) {
     // Also guard direct callers that supply an already constructed Gguf.
     const bool pack8 = pack8_option(cpu_pool && !prefix, std::getenv("FNX_DS41_PREFILL"));
     const int tile = routed_tile_from_env(cpu_pool && !prefix);
+    const bool index_prefix = ds41_attn::index_prefix_option();
     const bool index_warp = ds41_attn::index_warp_option();
     const auto staging = device_staging_plan(std::getenv("FNX_DS41_OMIT_DEVICE_STAGING"), cpu_pool && !prefix,
                                              std::getenv("FNX_DS41_PREFILL"));
@@ -367,6 +369,8 @@ std::shared_ptr<Runtime> make_runtime(const Gguf& g, int prefix) {
     r->trace_engram = options.trace;
     r->routed_tile = tile;
     r->index_warp = index_warp;
+    r->index_prefix = index_prefix;
+    if (index_prefix) std::fprintf(stderr, "ds41 indexer: trim masked suffix and emit full identity prefixes\n");
     if (index_warp) std::fprintf(stderr, "ds41 indexer: one warp per score, four warps per block\n");
     if (r->routed_tile) std::fprintf(stderr, "ds41 routed: target MXFP4 tile %d, full job retained\n", r->routed_tile);
     const char* bm = std::getenv("FNX_DS41_BACKING"); const std::string mode = bm ? bm : "ring";

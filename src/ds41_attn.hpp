@@ -59,7 +59,7 @@ void index_scores(const float* qi, const float* weights, const Row*, int ratio, 
                   float* scores, int stride, int T, cudaStream_t, bool warp = false);
 // Top min(k,visible finite-or-positive-infinite scores), ties lower GLOBAL id;
 // output [T][k] in global position order, padded -1. n[T] <= stride.
-void top(const float* scores, const int* ids, const int* n, int stride, int k, int* selected, int T, cudaStream_t);
+void top(const float* scores, const int* ids, const int* n, int stride, int k, int* selected, int T, cudaStream_t, bool prefix = false);
 // Layer 20: block maxima, newest visible block forced +inf; scratch [T][blocks].
 // need(): the caller sizes blocks >= ceil(max visible/8). pos is device-side, so nothing
 // here can check it: a smaller list is clamped to blocks (nb[T] = blocks, the newest

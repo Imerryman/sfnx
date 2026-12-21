@@ -222,8 +222,8 @@ void ds41_layers(std::vector<CardBuf*>& cards,int T,bool batched,size_t table,co
                 int stride=bl.cand_use?16384:b.stride;
                 ds41_attn::index_scores(b.iq,b.iw,b.desc,bl.ratio,bl.cand_use?b.entries:nullptr,bl.cand_use?b.nblocks:nullptr,
                                         b.score,stride,T,b.st,b.runtime->index_warp);
-                ds41_attn::top(b.score,bl.cand_use?b.entries:nullptr,bl.cand_use?b.nblocks:b.counts,stride,512,b.sel,T,b.st);
-                if(bl.cand_src){int blocks=(b.stride+7)/8;ds41_attn::candidate_scores(b.score,b.desc,b.bscore,b.nblocks,b.stride,blocks,T,b.st);ds41_attn::top(b.bscore,nullptr,b.nblocks,blocks,2048,b.blocks,T,b.st);ds41_attn::candidate_expand(b.blocks,b.desc,b.entries,b.nblocks,T,b.st);}
+                ds41_attn::top(b.score,bl.cand_use?b.entries:nullptr,bl.cand_use?b.nblocks:b.counts,stride,512,b.sel,T,b.st,b.runtime->index_prefix);
+                if(bl.cand_src){int blocks=(b.stride+7)/8;ds41_attn::candidate_scores(b.score,b.desc,b.bscore,b.nblocks,b.stride,blocks,T,b.st);ds41_attn::top(b.bscore,nullptr,b.nblocks,blocks,2048,b.blocks,T,b.st,b.runtime->index_prefix);ds41_attn::candidate_expand(b.blocks,b.desc,b.entries,b.nblocks,T,b.st);}
             }
             ds41_attn::attention(b.q,fweight(b,base+"attn_sinks.weight")+p.cards[b.logical].g0*8,b.desc,256,bl.ratio,bl.ratio?b.sel:nullptr,b.apart,b.att,b.groups,T,b.st);
             ds41_attn::output_input(b.att,b.desc,b.groups,T,bl.ratio!=0,b.st);
