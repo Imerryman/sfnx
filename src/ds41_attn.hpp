@@ -56,7 +56,7 @@ void key_store(const float* key, const Row*, int ratio, int T, cudaStream_t);
 // counts[T] bounds entries; null entries means score every visible row up to stride.
 // Scores beyond visibility/count are -inf. Reuse the same entries for top().
 void index_scores(const float* qi, const float* weights, const Row*, int ratio, const int* entries, const int* counts,
-                  float* scores, int stride, int T, cudaStream_t, bool warp = false);
+                  float* scores, int stride, int T, cudaStream_t, bool warp = false, bool grid = false);
 // Top min(k,visible finite-or-positive-infinite scores), ties lower GLOBAL id;
 // output [T][k] in global position order, padded -1. n[T] <= stride.
 void top(const float* scores, const int* ids, const int* n, int stride, int k, int* selected, int T, cudaStream_t, bool prefix = false);
@@ -68,7 +68,9 @@ void top(const float* scores, const int* ids, const int* n, int stride, int k, i
 void candidate_scores(const float* scores, const Row*, float* blockscores, int* nblocks, int stride, int blocks, int T,
                       cudaStream_t);
 // Expand sorted top-2048 blocks to global entries [T][16384], counts[T].
-void candidate_expand(const int* blocks, const Row*, int* entries, int* counts, int T, cudaStream_t);
+// With trim, count ends after the last nonnegative entry. All holes and
+// padding, including those outside that prefix, are still written as -1.
+void candidate_expand(const int* blocks, const Row*, int* entries, int* counts, int T, cudaStream_t, bool trim = false);
 constexpr size_t part_floats(int T, int groups) {
     return size_t(T) * groups * 8 * SPLIT * (HD + 2);
 }

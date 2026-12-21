@@ -63,7 +63,7 @@ void test_masked_prefix() {
         }
 }
 
-void test_candidates(bool prefix) {
+void test_candidates(bool prefix, bool grid) {
     constexpr int N = 18008, B = N / 8, T = 2;
     auto s = randoms(N * T);
     for (int j = 0; j < N; ++j)
@@ -81,7 +81,7 @@ void test_candidates(bool prefix) {
     check(cudaStreamBeginCapture(st, cudaStreamCaptureModeGlobal));
     da::candidate_scores(ss.p, rr.p, bs.p, nb.p, N, B, T, st);
     da::top(bs.p, nullptr, nb.p, B, 2048, out.p, T, st, prefix);
-    da::candidate_expand(out.p, rr.p, entries.p, counts.p, T, st);
+    da::candidate_expand(out.p, rr.p, entries.p, counts.p, T, st, grid);
     check(cudaStreamEndCapture(st, &graph));
     check(cudaGraphInstantiate(&exec, graph, 0));
     check(cudaGraphLaunch(exec, st));
@@ -89,7 +89,7 @@ void test_candidates(bool prefix) {
     check(cudaGraphExecDestroy(exec));
     check(cudaGraphDestroy(graph));
     check(cudaStreamDestroy(st));
-    auto got = out.get(), ee = entries.get();
+    auto got = out.get(), ee = entries.get(), spans = counts.get();
     for (int t = 0; t < T; ++t) {
         dr::Vec score(s.begin() + t * N, s.begin() + t * N + rows[t].pos + 1);
         auto mask = dr::select_candidate_blocks(score);
@@ -99,10 +99,13 @@ void test_candidates(bool prefix) {
             if (j < int(score.size()))
                 require(found == mask[j], "candidate reference mask");
         }
+        int end = 0;
         for (int j = 0; j < 16384; ++j) {
+            if (ee[t * 16384 + j] >= 0) end = j + 1;
             int block = got[t * 2048 + j / 8], id = block * 8 + j % 8;
             require(ee[t * 16384 + j] == ((block >= 0 && id <= rows[t].pos) ? id : -1), "expand partial newest block");
         }
+        require(spans[t] == (grid ? end : 16384), "candidate extent after captured expansion");
     }
     std::cout << "candidate top-2048: ties, forced newest, partial blocks PASS\n";
 }
@@ -157,8 +160,8 @@ int main() {
         da::init();
         test_top();
         test_masked_prefix();
-        test_candidates(false);
-        test_candidates(true);
+        for (bool prefix : {false, true})
+            for (bool grid : {false, true}) test_candidates(prefix, grid);
         test_candidates_clamped();
         check(cudaDeviceSynchronize());
         std::cout << "ds41_top_test: PASS\n";
