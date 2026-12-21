@@ -11,6 +11,7 @@
 #include "../src/ds41_index_prefix.hpp"
 #include "../src/ds41_score_grid.hpp"
 #include "../src/ds41_attn_tree.hpp"
+#include "../src/ds41_prefill_plan.hpp"
 #include "../src/ds41_server_pair.hpp"
 #include "../src/ds41_admit_overlap.hpp"
 #include "../src/pipe.hpp"
@@ -710,6 +711,66 @@ void test_paired_server() {
     }
 }
 
+void test_prompt_width() {
+    auto expect = [](bool ok, const char* why) { ++checks; if (!ok) failed(why); };
+    auto refuse = [&](auto action) {
+        bool rejected = false;
+        try { action(); } catch (const std::runtime_error&) { rejected = true; }
+        expect(rejected, "accepted unsupported wide prompt");
+    };
+    const char* key = "FNX_DS41_PROMPT_ROWS";
+    unsetenv(key);
+    unsetenv("FNX_TIER_ADMIT");
+    unsetenv("FNX_DS41_ADMIT_OVERLAP");
+    unsetenv("FNX_DS41_PREFILL");
+    expect(prompt_width_option(false) == 16, "default prompt width");
+    setenv(key, "32", 1);
+    refuse([] { prompt_width_option(true); });
+    setenv("FNX_TIER_ADMIT", "0", 1);
+    refuse([] { prompt_width_option(false); });
+    setenv("FNX_DS41_PREFILL", "fast", 1);
+    refuse([] { prompt_width_option(true); });
+    setenv("FNX_DS41_PREFILL", "simple", 1);
+    setenv("FNX_DS41_ADMIT_OVERLAP", "1", 1);
+    refuse([] { prompt_width_option(true); });
+    setenv("FNX_DS41_ADMIT_OVERLAP", "0", 1);
+    expect(prompt_width_option(true) == 32, "explicit prompt width");
+    for (auto value : {"0", "1", "17", "31", "33", "64", "-1", "32x", ""}) {
+        setenv(key, value, 1);
+        refuse([] { prompt_width_option(true); });
+    }
+    for (auto name : {key, "FNX_TIER_ADMIT", "FNX_DS41_ADMIT_OVERLAP", "FNX_DS41_PREFILL"}) unsetenv(name);
+    for (int width : {16, 32}) {
+        for (int n = 0; n <= 4096; ++n) {
+            int at = 0, windows = 0, wide = 0;
+            while (at < n) {
+                const int rows = prompt_chunk(n - at, width);
+                const bool full = rows == 32;
+                if (rows < 1 || rows > n - at || rows > width) { failed("bad prompt chunk"); return; }
+                const int bucket = prompt_bucket(rows, full, width);
+                int copied = 0;
+                prompt_tiles(rows, [&](int r, int count) {
+                    if (r != copied || count < 1 || count > 16) failed("gap in prompt tiles");
+                    copied += count;
+                });
+                if (copied != rows || bucket != (full ? 0 : rows)) failed("prompt bucket or projection span");
+                ++windows;
+                wide += full;
+                at += rows;
+            }
+            const int large = width == 32 ? n / 32 : 0;
+            expect(at == n && wide == large && windows == large + (n - large * 32 + 15) / 16, "prompt window geometry");
+        }
+    }
+    refuse([] { prompt_bucket(32, true, 16); });
+    refuse([] { prompt_bucket(16, true, 32); });
+    refuse([] { prompt_chunk(100, 31); });
+    for (int n : {-1, 0, 17, 31, 32, 33, 64}) {
+        refuse([=] { prompt_bucket(n, false, 32); });
+        if (n != 32) refuse([=] { prompt_tiles(n, [](int, int){}); });
+    }
+}
+
 void test_attn_tree() {
     namespace da = fnx::ds41_attn;
     const char* key = "FNX_DS41_ATTN_TREE";
@@ -1102,6 +1163,14 @@ void test_engram_readers(Plan p) {
             unsetenv(count);
             auto pool = make_engram_readers(options, g);
             expect(!options.trace && (pool ? pool->readers() : 0) == n, "reader routing");
+            // A nonzero start with an n-gram crossing the 16-row seam.
+            std::vector<float> tiled(32 * stride + 2, -7.f), single = tiled;
+            prompt_tiles(32, [&](int r, int rows) {
+                gather_engram_rows(pool.get(), p, view, g, 247+r, rows, token, tiled.data()+1+r*stride);
+            });
+            for (int r = 0; r < 32; ++r)
+                gather_engram_rows(nullptr, p, view, g, 247+r, 1, token, single.data()+1+r*stride);
+            expect(tiled == single && tiled.front() == -7 && tiled.back() == -7, "tiled prompt Engram history");
             std::vector<float> scratch(fnx::MAXT * stride);
             const auto invalid = [&](int pos, int width) {
                 rejects([&] { gather_engram_rows(pool.get(), p, view, g, pos, width, token, scratch.data()); }, "invalid Engram window");
@@ -1288,6 +1357,7 @@ int main() {
         test_index_warp();
         test_index_prefix();
         test_score_grid();
+        test_prompt_width();
         test_attn_tree();
         test_paired_server();
         test_admission_progress();

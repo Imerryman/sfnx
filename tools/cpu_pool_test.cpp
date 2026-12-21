@@ -748,6 +748,10 @@ void test_pack8(int node, const ExpertShape& ds) {
     auto bs = batches(M, 52);
     Rng r(53);
     bs.push_back(make_batch(M, r, 1, 16, {7, 6, 14, 15, 8}, "all activation group widths"));
+    // Fill all 32 rows in all six picks. Exercises bit 31, the fourth
+    // activation group and 192 actual entry rows in both NUMA layouts.
+    bs.push_back(make_batch(M, r, 1, 32, {32, 32, 32, 32, 32, 32}, "full wide prompt"));
+    bs.push_back(make_batch(M, r, 1, 32, {17, 31, 24, 25, 23, 1}, "partial wide prompt groups"));
     for (int n : {1, 2}) {
         std::vector<int> nodes((size_t) n, node);
         AllocOpts opts;

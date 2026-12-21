@@ -359,6 +359,7 @@ std::shared_ptr<Runtime> make_runtime(const Gguf& g, int prefix) {
     const char* cold = std::getenv("FNX_DS41_COLD");
     const bool cpu_pool = pool_enabled();
     // Also guard direct callers that supply an already constructed Gguf.
+    const int prompt_rows = prompt_width_option(NCARD == 6 && cpu_pool && !prefix);
     const bool pack8 = pack8_option(cpu_pool && !prefix, std::getenv("FNX_DS41_PREFILL"));
     const int tile = routed_tile_from_env(cpu_pool && !prefix);
     const bool index_prefix = ds41_attn::index_prefix_option();
@@ -371,6 +372,7 @@ std::shared_ptr<Runtime> make_runtime(const Gguf& g, int prefix) {
     auto r = std::make_shared<Runtime>();
     const auto options = engram_options();
     r->trace_engram = options.trace;
+    r->prompt_rows = prompt_rows;
     r->routed_tile = tile;
     r->index_warp = index_warp;
     r->index_prefix = index_prefix;

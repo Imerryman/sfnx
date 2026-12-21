@@ -25,14 +25,17 @@ Engine::Engine(Model& m,int max_ctx,int lanes):m_(m),max_ctx_(max_ctx){
     if(int(m.cards.size())!=NCARD)throw std::runtime_error("ds41: stage card count differs from shared Engine build");
     for(int c=0;c<NCARD;++c){auto* b=new CardBuf;cb_.push_back(b);ds41_buffers(*b,*m.ds41_rt,m.g,c);m.cards[c].ec=b->ec;}
     ds41_connect(cb_);lanes_.emplace_back();
+    const int rows=rt.prompt_rows;
+    if (rows != MAXT && (!staged() || !rt.cpu_tier))
+        throw std::runtime_error("ds41: wide prefill requires a staged CPU pool");
     // ds41 WP9d: scratch is stream ordered; head outputs survive until their ticket commits.
     if(staged()){
         for(int c=0;c<NCARD;++c){auto& b=*cb_[c];ck(cudaSetDevice(b.dev),"ds41 slots");
-            b.pipe_seq=dalloc<int>(1);b.pipe_cnt=dalloc<unsigned>(1);b.pipe_records=dalloc<char>(MAXT*368);
+            b.pipe_seq=dalloc<int>(1);b.pipe_cnt=dalloc<unsigned>(1);b.pipe_records=dalloc<char>(rows*368);
             b.slots.resize(stage_slots());
             for(int k=0;k<stage_slots();++k){auto& o=b.slots[k];o.snap=b.snap;o.hsnap=b.hsnap;
                 if(!k){o.hfin=b.hfin;o.head_logits=b.head_logits;o.best_v=b.best_v;o.best_i=b.best_i;o.ev0=b.ev0;o.ev1=b.ev1;}
-                else {o.hfin=dalloc<float>(MAXT*N);o.head_logits=dalloc<float>(size_t(MAXT)*std::max(1,m.cards[c].v1-m.cards[c].v0));o.best_v=dalloc<float>(MAXT);o.best_i=dalloc<int>(MAXT);
+                else {o.hfin=dalloc<float>(rows*N);o.head_logits=dalloc<float>(size_t(rows)*std::max(1,m.cards[c].v1-m.cards[c].v0));o.best_v=dalloc<float>(rows);o.best_i=dalloc<int>(rows);
                     for(auto e:{&o.ev0,&o.ev1}){ck(cudaEventCreate(e),"ds41 slot event");own_event(*e);}}
             }
         }stages_init();
@@ -57,7 +60,7 @@ Engine::Engine(Model& m,int max_ctx,int lanes):m_(m),max_ctx_(max_ctx){
 void Engine::clear_rings(){
     stage_drain();
     for(auto* b:cb_){ck(cudaSetDevice(b->dev),"ds41 device");ck(cudaDeviceSynchronize(),"ds41 clear sync");}
-    for(auto* b:cb_){ck(cudaSetDevice(b->dev),"ds41 device");ck(cudaMemset(b->ring.in,0,ds41::ring_in_words(b->ring.count)*8),"ds41 clear reduce");ck(cudaMemset(b->ring.ag,0,ds41::ring_ag_words()*8),"ds41 clear gather");}
+    for(auto* b:cb_){ck(cudaSetDevice(b->dev),"ds41 device");ck(cudaMemset(b->ring.in,0,ds41::ring_in_words(b->ring.count,b->ring.pitch)*8),"ds41 clear reduce");ck(cudaMemset(b->ring.ag,0,ds41::ring_ag_words(b->ring.pitch)*8),"ds41 clear gather");}
 }
 void Engine::tags_room(unsigned n){if(tag_max_+n+1>=TAG_END){clear_rings();ds41::pool_restart(*m_.ds41_rt);tag_max_=1;}}
 void Engine::pf_clear_ring(int){}
@@ -129,10 +132,14 @@ void Engine::prefill(const std::vector<int>& tokens,int after){
         ~PrefillPhase() { active = previous; }
     } phase{admission_prefill_};
     admission_prefill_ = true;
-    for(size_t i=0;i<tokens.size();i+=MAXT){
-        const size_t end=std::min(i+MAXT,tokens.size());
+    const int width=m_.ds41_rt->prompt_rows;
+    for(size_t i=0;i<tokens.size();){
+        const size_t end=i+ds41::prompt_chunk(tokens.size()-i,width);
         const std::vector<int> chunk(tokens.begin()+i,tokens.begin()+end);
-        if (!on_prefill_submitted) {
+        if (chunk.size() == ds41::WIDE_PROMPT) {
+            stage_finish(stage_launch(SW_PROMPT32, {}, {}, chunk));
+            commit(ds41::WIDE_PROMPT);
+        } else if (!on_prefill_submitted) {
             window(chunk);
         } else {
             if (!staged() || !on_prefill_chunk) throw std::runtime_error("ds41 overlap: missing stages or chunk callback");
@@ -148,6 +155,7 @@ void Engine::prefill(const std::vector<int>& tokens,int after){
                 throw std::runtime_error(std::string("ds41 overlap: in-flight refusal: ") + ex.what());
             }
         }
+        i=end;
         if(on_prefill_chunk)on_prefill_chunk(int(end));
         if (on_prefill_submitted && stage_busy()) throw std::runtime_error("ds41 overlap: chunk left a ticket outstanding");
     }

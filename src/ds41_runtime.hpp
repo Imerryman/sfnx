@@ -2,6 +2,7 @@
 #pragma once
 #include "ds41_model.hpp"
 #include "model.hpp"
+#include "ds41_prefill_plan.hpp"
 #include <memory>
 #include <functional>
 namespace fnx::ds41 {
@@ -26,6 +27,7 @@ struct Runtime {
     bool index_prefix = false;
     bool score_grid = false;
     bool attn_tree = false;
+    int prompt_rows = MAXT;
     int routed_tile = 0;   // captured with this Model's target graphs
     std::unique_ptr<CardLoader> loader;
     std::shared_ptr<CpuTier> cpu_tier; // ds41 WP6b

@@ -86,20 +86,25 @@ void Engine::stages_init() {
     sched_ = std::make_unique<PipeSched>(nstages(), ns);
     wins_.assign((size_t) ns, StageWin{});
     slot_host_.assign((size_t) ns, SlotHost{});
-    for (SlotHost& h : slot_host_) {
-        h.R0 = halloc<float>((size_t) MAXT * ROW_W);
+    int capacity = MAXT;
 #if FNX_DS41
-        h.ple = halloc<float>((size_t) MAXT * 2 * 6144); // ds41 WP9d
+    capacity = m_.ds41_rt->prompt_rows;
+#endif
+    for (SlotHost& h : slot_host_) {
+        h.pitch = capacity;
+        h.R0 = halloc<float>((size_t) capacity * ROW_W);
+#if FNX_DS41
+        h.ple = halloc<float>((size_t) capacity * 2 * 6144); // ds41 WP9d
 #endif
         h.ctl = halloc<int>(2);
         h.seq = halloc<int>(1);
-        h.bv = halloc<float>((size_t) NCARD * MAXT);
-        h.bi = halloc<int>((size_t) NCARD * MAXT);
+        h.bv = halloc<float>((size_t) NCARD * capacity);
+        h.bi = halloc<int>((size_t) NCARD * capacity);
         h.err = halloc<unsigned>(NCARD);
     }
     links_.clear();
     for (int s = 0; s + 1 < nstages(); ++s)
-        links_.push_back(pipe_link_alloc(ns, MAXT, PIPE_ROW_BYTES, stage(s).nc, [](void* p) { own_pinned(p); }));
+        links_.push_back(pipe_link_alloc(ns, capacity, PIPE_ROW_BYTES, stage(s).nc, [](void* p) { own_pinned(p); }));
 }
 
 void Engine::stage_select(int slot) {
@@ -115,6 +120,13 @@ Engine::StageWin& Engine::stage_win(Ticket t) {
 Engine::StageWin& Engine::stage_launch(StageKind kind, const std::vector<int>& lanes_in, const std::vector<int>& counts_in,
                                        const std::vector<int>& tokens) {
 #if FNX_DS41
+    const bool wide = kind == SW_PROMPT32;
+    if (wide) {
+        if (!admission_prefill_ || stage_busy() || dump || on_prefill_submitted ||
+            !lanes_in.empty() || !counts_in.empty() || !m_.ds41_rt->cpu_tier)
+            throw std::runtime_error("ds41: expected an idle staged solo prompt");
+        kind = SW_VERIFY;
+    }
     using Timing = ds41::VerifyTiming;
     const bool timed = verify_timing_ && kind == SW_ROWS;
     const auto submit_begin = timed ? Timing::Clock::now() : Timing::Clock::time_point{};
@@ -125,10 +137,16 @@ Engine::StageWin& Engine::stage_launch(StageKind kind, const std::vector<int>& l
     // the checks verify, step and verify_rows make, before anything changes
     if (!pending_.empty() || sync_rows_) throw std::runtime_error(what + ": the last window is not committed");
     std::vector<int> counts;
-    int T = 0;
+    int T = 0, bucket = 0;
     if (kind == SW_VERIFY) {
+        if (tokens.size() > 2 * MAXT) throw std::runtime_error("window: too many tokens");
         T = (int) tokens.size();
+#if FNX_DS41
+        bucket = ds41::prompt_bucket(T, wide, m_.ds41_rt->prompt_rows);
+#else
         if (T < 1 || T > MAXT) throw std::runtime_error("window: 1..MAXT tokens");
+        bucket = T;
+#endif
         if (pos_ + T > max_ctx_) throw std::runtime_error("window: context full");
         if (ngram_late()) throw std::runtime_error("verify: the n-gram rows read after the launch have no stage path");
         counts = {T};
@@ -158,7 +176,13 @@ Engine::StageWin& Engine::stage_launch(StageKind kind, const std::vector<int>& l
     if (kind == SW_VERIFY) {
         ensure_pages(pos_ + T);
         const int h0 = (int) history_.size();
-        embed_into(0, T, pos_, [&](int q) -> int { return q < h0 ? history_[(size_t) q] : tokens[(size_t) (q - h0)]; }, nullptr);
+        auto token = [&](int q) -> int { return q < h0 ? history_[(size_t) q] : tokens[(size_t) (q - h0)]; };
+#if FNX_DS41
+        // The second Engram tile sees the first tile's actual token history.
+        ds41::prompt_tiles(T, [&](int r, int count) { embed_into(r, count, pos_ + r, token, nullptr); });
+#else
+        embed_into(0, T, pos_, token, nullptr);
+#endif
         w.ctl[0] = pos_;
         w.ctl[1] = (int) take_tags(1);   // a ring clear drains the windows in flight first (the model's clear_rings)
     } else {
@@ -222,7 +246,7 @@ Engine::StageWin& Engine::stage_launch(StageKind kind, const std::vector<int>& l
             b->row_pos = dalloc<int>(MAXT);
         }
     bool hit = false;
-    w.gi = graph_pick(win ? cb_[0]->win_graphs : cb_[0]->batch_graphs, T, key, hit, &busy);
+    w.gi = graph_pick(win ? cb_[0]->win_graphs : cb_[0]->batch_graphs, win ? bucket : T, key, hit, &busy);
     cap_slot_ = slot;
     cap_seq_ = 0;
     if (dump && win) {
@@ -242,8 +266,8 @@ Engine::StageWin& Engine::stage_launch(StageKind kind, const std::vector<int>& l
             CardBuf& b = *cb_[c];
             ck(cudaSetDevice(b.dev), "set");
             if (card_head(c)) {
-                ck(cudaMemcpyAsync(H.bv + (size_t) c * MAXT, b.best_v, (size_t) T * 4, cudaMemcpyDeviceToHost, b.st), "best v");
-                ck(cudaMemcpyAsync(H.bi + (size_t) c * MAXT, b.best_i, (size_t) T * 4, cudaMemcpyDeviceToHost, b.st), "best i");
+                ck(cudaMemcpyAsync(H.bv + (size_t) c * H.pitch, b.best_v, (size_t) T * 4, cudaMemcpyDeviceToHost, b.st), "best v");
+                ck(cudaMemcpyAsync(H.bi + (size_t) c * H.pitch, b.best_i, (size_t) T * 4, cudaMemcpyDeviceToHost, b.st), "best i");
             }
             ck(cudaMemcpyAsync(H.err + c, err_word(b), 4, cudaMemcpyDeviceToHost, b.st), "window err");
             ck(cudaEventRecord(b.slots[(size_t) slot].ev1, b.st), "event");
@@ -367,8 +391,8 @@ void Engine::stage_part(StageWin& w, int s) {
         if (w.kind == SW_ROWS) ck(cudaMemcpyAsync(b.row_pos, w.row_pos.data(), (size_t) T * sizeof(int), cudaMemcpyHostToDevice, b.st), "row positions");
         ck(cudaGraphLaunch((w.kind == SW_VERIFY ? b.win_graphs : b.batch_graphs)[w.gi].exec, b.st), "graph launch");
         if (card_head(c)) {
-            ck(cudaMemcpyAsync(H.bv + (size_t) c * MAXT, b.best_v, (size_t) T * 4, cudaMemcpyDeviceToHost, b.st), "best v");
-            ck(cudaMemcpyAsync(H.bi + (size_t) c * MAXT, b.best_i, (size_t) T * 4, cudaMemcpyDeviceToHost, b.st), "best i");
+            ck(cudaMemcpyAsync(H.bv + (size_t) c * H.pitch, b.best_v, (size_t) T * 4, cudaMemcpyDeviceToHost, b.st), "best v");
+            ck(cudaMemcpyAsync(H.bi + (size_t) c * H.pitch, b.best_i, (size_t) T * 4, cudaMemcpyDeviceToHost, b.st), "best i");
         }
         ck(cudaMemcpyAsync(H.err + c, err_word(b), 4, cudaMemcpyDeviceToHost, b.st), "window err");
         ck(cudaEventRecord(b.slots[(size_t) w.slot].ev1, b.st), "event");
@@ -424,8 +448,8 @@ std::vector<int> Engine::stage_finish(StageWin& w) {
     for (int t = 0; t < T; ++t) {
         int best = -1;
         for (int c = 0; c < NCARD; ++c)
-            if (card_head(c) && (best < 0 || H.bv[(size_t) c * MAXT + t] > H.bv[(size_t) best * MAXT + t])) best = c;
-        out[(size_t) t] = H.bi[(size_t) best * MAXT + t];
+            if (card_head(c) && (best < 0 || H.bv[(size_t) c * H.pitch + t] > H.bv[(size_t) best * H.pitch + t])) best = c;
+        out[(size_t) t] = H.bi[(size_t) best * H.pitch + t];
     }
     w.out = out;
     last_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - w.t0).count();

@@ -12,9 +12,10 @@ struct StageRing {
     unsigned long long *in = nullptr, *ag = nullptr;
     unsigned long long *next_in = nullptr, *next_ag = nullptr;
     unsigned* err = nullptr;
+    int pitch = MAXT;
 };
-inline size_t ring_in_words(int count) { return size_t(2) * (count - 1) * MAXT * ((N + count - 1) / count); }
-inline size_t ring_ag_words() { return size_t(2) * MAXT * N; }
+inline size_t ring_in_words(int count, int pitch = MAXT) { return size_t(2) * (count - 1) * pitch * ((N + count - 1) / count); }
+inline size_t ring_ag_words(int pitch = MAXT) { return size_t(2) * pitch * N; }
 
 namespace ring_detail {
 __device__ inline void put(unsigned long long* p, float x, unsigned tag, unsigned* err) {
@@ -38,12 +39,13 @@ static __global__ void sum(StageRing r, float* x, int T, const unsigned* tagp, i
     const unsigned tag = *tagp * 256u + unsigned(call) + 1u;
     const int chunk = (N + r.count - 1) / r.count, steps = r.count - 1;
     const size_t set = tag & 1u;
-    auto* in = r.in + set * steps * MAXT * chunk;
-    auto* ni = r.next_in + set * steps * MAXT * chunk;
-    auto* ag = r.ag + set * MAXT * N;
-    auto* na = r.next_ag + set * MAXT * N;
+    const int pitch = r.pitch;
+    auto* in = r.in + set * steps * pitch * chunk;
+    auto* ni = r.next_in + set * steps * pitch * chunk;
+    auto* ag = r.ag + set * pitch * N;
+    auto* na = r.next_ag + set * pitch * N;
     const int tid = blockIdx.x * blockDim.x + threadIdx.x, nt = gridDim.x * blockDim.x;
-    auto slot = [&](unsigned long long* p, int s, int t, int j) { return p + (size_t(s) * MAXT + t) * chunk + j; };
+    auto slot = [&](unsigned long long* p, int s, int t, int j) { return p + (size_t(s) * pitch + t) * chunk + j; };
     for (int s = 0; s < r.count; ++s) {
         const int c = (r.card + r.count - s) % r.count, lo = c * N / r.count, len = (c + 1) * N / r.count - lo;
         for (int e = tid; e < T * len; e += nt) {
@@ -72,8 +74,8 @@ static __global__ void sum(StageRing r, float* x, int T, const unsigned* tagp, i
 // 0xffffff; clear both sets with all peers idle before restarting the tag.
 inline void stage_sum(const StageRing& r, float* x, int T, const unsigned* tag, int call, cudaStream_t st) {
     // ds41 WP9d: one-card stages need no collective (pair3 range check).
-    if(r.count==1 && r.card==0 && T>=1 && T<=MAXT)return;
-    if ((r.count != 2 && r.count != 4) || r.card < 0 || r.card >= r.count || T < 1 || T > MAXT ||
+    if(r.count==1 && r.card==0 && T>=1 && T<=r.pitch)return;
+    if ((r.count != 2 && r.count != 4) || r.card < 0 || r.card >= r.count || T < 1 || T > r.pitch ||
         call < 0 || call >= 255 || !r.in || !r.ag || !r.next_in || !r.next_ag || !r.err || !tag || !x)
         throw std::runtime_error("ds41 stage ring: invalid geometry or buffers");
     ring_detail::sum<<<40,256,0,st>>>(r, x, T, tag, call);

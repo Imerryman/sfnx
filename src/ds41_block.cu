@@ -1,4 +1,5 @@
 #include "ds41_block.hpp"
+#include "ds41_prefill_plan.hpp"
 #include "graph_capture.hpp"
 #include "kernels.hpp"
 #include <algorithm>
@@ -16,8 +17,8 @@ struct DrainOnError {
     cudaStream_t stream;
     ~DrainOnError() { if (stream) cudaStreamSynchronize(stream); }
 };
-constexpr size_t TrunkTapBytes = size_t(fnx::MAXT) * DS_TAP_W * sizeof(float);
-static_assert(fnx::MAXT <= DS_SEED_ROWS && sizeof(ds41_attn::Window) == DS_WINDOW_BYTES && TOPK_N == 64);
+constexpr size_t TrunkTapBytes = size_t(WIDE_PROMPT) * DS_TAP_W * sizeof(float);
+static_assert(WIDE_PROMPT <= DS_SEED_ROWS && sizeof(ds41_attn::Window) == DS_WINDOW_BYTES && TOPK_N == 64);
 static_assert(sizeof(DsLane) == DS_BLOCKS * sizeof(void*) && sizeof(DsReq) == 3 * sizeof(int) && sizeof(DsSeedRow) == 2 * sizeof(int));
 }
 template<class T> T* DsBlockSource::alloc(size_t n) {
@@ -115,7 +116,7 @@ void DsBlockSource::attach_taps(int device, cudaStream_t stream) {
     tap_stream_ = stream;
     if (device == device_) return;
     check(cudaSetDevice(device), "DSpark tap device");
-    check(cudaHostAlloc(&pinned_, TrunkTapBytes + fnx::MAXT * sizeof(DsSeedRow), cudaHostAllocPortable), "DSpark tap staging");
+    check(cudaHostAlloc(&pinned_, TrunkTapBytes + WIDE_PROMPT * sizeof(DsSeedRow), cudaHostAllocPortable), "DSpark tap staging");
     check(cudaEventCreateWithFlags(&taps_ready_, cudaEventDisableTiming), "DSpark taps ready event");
     check(cudaSetDevice(device_), "DSpark seed device");
     check(cudaStreamCreateWithFlags(&seed_stream_, cudaStreamNonBlocking), "DSpark seed stream");
@@ -128,7 +129,7 @@ void DsBlockSource::attach_taps(int device, cudaStream_t stream) {
 }
 
 void DsBlockSource::seed_from_trunk(int rows, const float* trunk_taps, const DsSeedRow* trunk_rows) {
-    if (!tap_stream_ || rows < 1 || rows > fnx::MAXT) throw std::runtime_error("DSpark: invalid trunk seed window");
+    if (!tap_stream_ || rows < 1 || rows > WIDE_PROMPT) throw std::runtime_error("DSpark: invalid trunk seed window");
     if (tap_device_ == device_) {
         seed(rows);
         return;
