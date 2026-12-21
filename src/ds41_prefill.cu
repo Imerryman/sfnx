@@ -122,6 +122,12 @@ void Engine::rows_upload(CardBuf& b,int T){
     ck(cudaMemcpyAsync(b.R,h_.R0,size_t(T)*N*4,cudaMemcpyHostToDevice,b.st),"ds41 embeddings");
     ck(cudaMemcpyAsync(b.ple_rows,h_.ple,size_t(T)*2*6144*4,cudaMemcpyHostToDevice,b.st),"ds41 Engram rows");
 }
+bool Engine::can_pair_prompt() const {
+    const auto& rt = m_.ds41_rt;
+    return rt && rt->prompt_pipeline && rt->prompt_rows == ds41::WIDE_PROMPT && rt->cpu_tier &&
+           !on_prefill_chunk && !on_prefill_submitted && !dump;
+}
+
 void Engine::prefill(const std::vector<int>& tokens,int after){
     if(mtp_)throw std::runtime_error("ds41: no MTP prompt path");
     (void)after;

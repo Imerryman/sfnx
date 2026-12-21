@@ -67,6 +67,9 @@ struct ReadHints {
     int keep = -1;       // keep=N: a checkpoint where the trailing late notes start
     bool cache = true;   // ckpt=0: a one-off request (no checkpoints, nothing parked for it)
     std::vector<Engine::Image> images;   // the prompt's images (Engine::set_images), their rows alive through the read
+#if FNX_DS41
+    bool pair_prompt = false;  // idle text server only, permit 64 rows between progress callbacks
+#endif
 };
 
 struct CacheStats {

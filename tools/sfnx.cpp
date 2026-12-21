@@ -48,6 +48,7 @@
 #include "sfnx_input.hpp"
 #if FNX_DS41
 #include "../src/ds41_server_pair.hpp"
+#include "../src/ds41_prompt_pipeline.hpp"
 #include "../src/ds41_admit_overlap.hpp"
 #include "../src/ds41_runtime.hpp"
 #include "../src/pipe.hpp"
@@ -425,6 +426,7 @@ struct Server {
     const bool pair_windows = fnx::ds41::paired_server_option();
     const int admit_stride = fnx::ds41::admission_stride(pair_windows);
     const bool overlap = fnx::ds41::admit_overlap_option(pair_windows, admit_stride, m.ds41_rt && m.ds41_rt->cpu_tier);
+    const bool prompt_pairs = fnx::ds41::server_prompt_pairs_option(e.can_pair_prompt(), overlap, admit_stride);
     fnx::ds41::AdmissionTicket<fnx::BatchDecoder> companion;
 #endif
 
@@ -478,6 +480,7 @@ struct Server {
 
     Server(const Args& args, fnx::Model& model, fnx::Engine& eng, Input& input) : a(args), m(model), e(eng), in(input) {
 #if FNX_DS41
+        if (prompt_pairs) std::fprintf(stderr, "sfnx: DS41 idle text prompt pairs enabled, progress at most 64 rows apart\n");
         if (pair_windows) {
             fnx::ds41::require_pair_support(fnx::batch_drafts() == fnx::BatchDrafts::block, a.batch,
                                             fnx::nstages(), fnx::stage_slots());
@@ -1146,6 +1149,9 @@ struct Server {
                 say(std::string("ERR ") + ex.what());
                 continue;
             }
+#if FNX_DS41
+            r.hints.pair_prompt = fnx::ds41::idle_text_prompt(prompt_pairs, images, slots);
+#endif
             if (batch) admit(r, images);
             else solo(r);
         }

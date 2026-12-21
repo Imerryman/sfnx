@@ -28,6 +28,28 @@ inline const StageTable& prompt_stage_table(bool pipeline) {
     return table;
 }
 
+// The server explicitly opts into one additional full window between
+// interrupt checks. This is a row bound, never a bound on elapsed time.
+constexpr int PROMPT_PAIR_ROWS = 2 * WIDE_PROMPT;
+
+inline bool server_prompt_pairs_option(bool capable, bool overlap, int stride) {
+    const auto mode = env_int("FNX_DS41_SERVER_PROMPT_PAIRS", 0);
+    if (!mode) return false;
+    if (mode != 1 || !capable || overlap || stride != 1)
+        throw std::runtime_error("FNX_DS41_SERVER_PROMPT_PAIRS: need 1, 32-row prompt pipeline, no admission overlap, stride 1");
+    return true;
+}
+
+// The server is the only writer of decoding/paused slot state during a
+// read. Input can request STOP or YIELD, but cannot start another decoder.
+template<class Slots>
+bool idle_text_prompt(bool enabled, bool images, const Slots& slots) {
+    if (!enabled || images) return false;
+    for (const auto& slot : slots)
+        if (slot.decoding || slot.paused) return false;
+    return true;
+}
+
 inline int chained_windows(bool enabled, bool progress, bool submitted, bool dump, size_t n, int width) {
     if (!enabled || progress || submitted || dump) return 0;
     if (width != MAXT && width != WIDE_PROMPT) throw std::runtime_error("ds41: invalid pipeline shape");
