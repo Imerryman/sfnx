@@ -312,6 +312,7 @@ def run(args):
                     args.out / item["path"],
                     deadline,
                     ready,
+                    authorize=authorize,
                 )
                 for call, item in zip(calls, items, strict=True)
             ]
