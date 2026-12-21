@@ -89,7 +89,7 @@ bool paired_server_step(Engine& engine, Decoder& dec, Slots& slots, const std::v
         const int id = rows[r];
         auto& s = slots.at(id);
         if (!s.decoding || s.paused || s.sat_out || s.bl.s.temperature != 0) return false;
-        if (s.lane < 0 || s.bl.lane != s.lane || s.produced < 1 || s.produced >= s.max_new)
+        if (s.lane < 0 || s.lane >= engine.lanes() || s.bl.lane != s.lane || s.produced < 1 || s.produced >= s.max_new)
             throw std::runtime_error("DS41 paired server: invalid active slot");
         for (size_t i = 0; i < r; ++i)
             if (slots[rows[i]].lane == s.lane) throw std::runtime_error("DS41 paired server: duplicate lane");

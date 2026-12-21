@@ -344,10 +344,17 @@ struct PairEngine {
     int free = 6, pos = 15;
     int in_flight() const { return pipe.in_flight(); }
     int lane() const { return 5; }
-    int lane_pos(int) const { return pos; }
+    int lanes() const { return 6; }
+    int lane_pos(int id) const {
+        if (id < 0 || id >= lanes()) failed("invalid lane position lookup");
+        return pos;
+    }
     int max_ctx() const { return 64; }
     int free_pages() const { return free; }
-    int lane_pages(int) const { return 1; }
+    int lane_pages(int id) const {
+        if (id < 0 || id >= lanes()) failed("invalid lane page lookup");
+        return 1;
+    }
 };
 struct PairLane {
     struct { float temperature = 0; } s;
@@ -399,18 +406,25 @@ void test_admit_overlap() {
     auto expect = [](bool ok, const char* why) { ++checks; if (!ok) failed(why); };
     const char* key = "FNX_DS41_ADMIT_OVERLAP";
     unsetenv(key);
-    expect(!admit_overlap_option(false, 1), "overlap enabled by default");
+    expect(!admit_overlap_option(false, 1, false), "overlap enabled by default");
     setenv("FNX_CPU_POOL","1",1);
     setenv("FNX_TIER_ADMIT","0",1);
     unsetenv("FNX_DS41_PREFILL");
-    auto option = [&](bool paired=true, int stride=1) {
-        try { return int(admit_overlap_option(paired, stride)); }
+    unsetenv("FNX_DS41_COLD");
+    auto option = [&](bool paired=true, int stride=1, bool loaded=true) {
+        try { return int(admit_overlap_option(paired, stride, loaded)); }
         catch (const std::runtime_error&) { return -1; }
     };
     for (const char* v : {"0", "2", "", "1x", "-1", "4294967297", "1"}) {
         setenv(key, v, 1);
         expect(option() == (!std::strcmp(v,"1") ? 1 : !std::strcmp(v,"0") ? 0 : -1), "overlap option");
     }
+    expect(option(true, 1, false) == -1, "missing loaded CPU tier");
+    setenv("FNX_DS41_COLD", "copy", 1);
+    expect(!pool_enabled() && option() == -1, "copy must override CPU_POOL=1");
+    setenv("FNX_DS41_COLD", "pool", 1);
+    expect(pool_enabled() && option() == 1, "explicit pool refused");
+    unsetenv("FNX_DS41_COLD");
     expect(option(false) == -1 && option(true, 2) == -1, "unsupported overlap cadence");
     setenv("FNX_DS41_PREFILL","fast",1);
     expect(option() == -1, "fast overlap");
@@ -466,11 +480,11 @@ void test_admit_overlap() {
             slots[1].bl.s.temperature = .5f; fallback(); slots[1].bl.s.temperature = 0;
             engine.free = 2; fallback(); engine.free = 3;
             engine.pos = 60; fallback(); engine.pos = 15;
-            for (int invalid : {5,4}) {
+            for (int invalid : {5,4,6,67,-1}) {
                 slots[2].lane = slots[2].bl.lane = invalid;
                 bool refused = false;
                 try { submit(); } catch (const std::runtime_error&) { refused = true; }
-                expect(refused && !pending.active() && dec.order.empty(), "duplicate prompt or decoder lane");
+                expect(refused && !pending.active() && dec.order.empty(), "duplicate or out-of-range prompt or decoder lane");
             }
             slots[2].lane = slots[2].bl.lane = 3;
         }
@@ -667,6 +681,11 @@ void test_paired_server() {
         try { step(); } catch (const std::runtime_error&) { refused = true; }
         expect(refused && !engine.in_flight(), "duplicate lane");
         ids[1] = 1;
+        slots[1].lane = slots[1].bl.lane = engine.lanes();
+        refused = false;
+        try { step(); } catch (const std::runtime_error&) { refused = true; }
+        expect(refused && !engine.in_flight(), "out-of-range paired lane");
+        slots[1].lane = slots[1].bl.lane = 4;
         expect(dec.order.empty() && seen.empty() && done.empty(), "fallback changed state");
         expect(step() && !engine.in_flight() && dec.order == "FFLLSS", "ticket lifecycle");
         // Input slots 4,1,3,5,0,2 map to native lanes 1,4,2,0,5,3.

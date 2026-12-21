@@ -2,7 +2,7 @@
 // Both settle at this chunk boundary, before another prompt or request can be admitted.
 #pragma once
 
-#include "env.hpp"
+#include "ds41_pool_option.hpp"
 
 #include <algorithm>
 #include <functional>
@@ -13,11 +13,11 @@
 
 namespace fnx::ds41 {
 
-inline bool admit_overlap_option(bool paired, int stride) {
+inline bool admit_overlap_option(bool paired, int stride, bool pool_loaded) {
     const auto flag = env_int("FNX_DS41_ADMIT_OVERLAP", 0);
     if (flag == 0) return false;
     const auto* path = std::getenv("FNX_DS41_PREFILL");
-    if (flag != 1 || !paired || stride != 1 || env_int("FNX_CPU_POOL", 0) != 1 ||
+    if (flag != 1 || !paired || stride != 1 || !pool_loaded || !pool_enabled() ||
         env_int("FNX_TIER_ADMIT", 1) != 0 || (path && std::strcmp(path, "simple") != 0))
         throw std::runtime_error("FNX_DS41_ADMIT_OVERLAP: expected 0 or 1 (paired server, stride 1, frozen CPU pool, ordinary prefill)");
     return true;
@@ -55,7 +55,8 @@ public:
     // need to evict, pause or cut a lane, or should use both tickets itself.
     template <class Engine, class Slots, class Pages, class Stopped>
     void launch(Engine& engine, Decoder& dec, Slots& slots, int reader, int n, Pages pages_for, Stopped stopped) {
-        if (active() || engine.in_flight() != 1 || slots.at(reader).lane != engine.lane())
+        if (active() || engine.in_flight() != 1 || engine.lane() < 0 || engine.lane() >= engine.lanes() ||
+            slots.at(reader).lane != engine.lane())
             throw std::runtime_error("DS41 overlap: expected the reading lane's prompt ticket");
         using Lane = std::remove_reference_t<decltype(slots.front().bl)>;
         std::vector<Lane*> lanes;
@@ -66,7 +67,7 @@ public:
             if (s.paused) return;
             if (!s.decoding) continue;
             if (s.sat_out || stopped(i) || s.bl.s.temperature != 0) return;
-            if (s.lane < 0 || s.lane == engine.lane() || s.lane != s.bl.lane ||
+            if (s.lane < 0 || s.lane >= engine.lanes() || s.lane == engine.lane() || s.lane != s.bl.lane ||
                 s.produced < 1 || s.produced >= s.max_new)
                 throw std::runtime_error("DS41 overlap: invalid decode lane");
             for (auto* lane : lanes)

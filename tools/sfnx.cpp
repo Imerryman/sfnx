@@ -49,6 +49,7 @@
 #if FNX_DS41
 #include "../src/ds41_server_pair.hpp"
 #include "../src/ds41_admit_overlap.hpp"
+#include "../src/ds41_runtime.hpp"
 #include "../src/pipe.hpp"
 #endif
 
@@ -423,7 +424,7 @@ struct Server {
 #if FNX_DS41
     const bool pair_windows = fnx::ds41::paired_server_option();
     const int admit_stride = fnx::ds41::admission_stride(pair_windows);
-    const bool overlap = fnx::ds41::admit_overlap_option(pair_windows, admit_stride);
+    const bool overlap = fnx::ds41::admit_overlap_option(pair_windows, admit_stride, m.ds41_rt && m.ds41_rt->cpu_tier);
     fnx::ds41::AdmissionTicket<fnx::BatchDecoder> companion;
 #endif
 
