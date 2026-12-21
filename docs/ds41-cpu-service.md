@@ -55,3 +55,46 @@ stage totals when tracing is enabled. Use a quiescent report boundary for
 matched CPU and GPU intervals. A mailbox restart drops the old ring and
 increments `epoch`, which scopes tag reuse. Record any restart, omitted
 calls and trace-on overhead when interpreting native results.
+
+## Prefill and verification phase timing
+
+Set `FNX_DS41_PHASE_TIMING=1` alongside `FNX_DS41_CPU_TRACE_CALLS=1..4096`
+and the DS41 CPU pool. This lab diagnostic applies to `lanes_decode` and
+`lanes_decode_sequence`. It defaults to 0. The phase report uses the completed
+prefill windows and the existing end-of-run drain as counter boundaries.
+The existing cumulative tier reports still provide the current Engine's
+GPU totals, the current service epoch's CPU totals and the Model's
+cumulative admission activity.
+
+Verification timing covers the target rows window in synchronous and grouped
+decode. It separates host launch, settlement and time between those calls.
+A grouped ticket can wait while the host processes other tickets. Settlement
+can submit later stages and wait for results. Capture misses have their own
+totals. Device intervals come from the existing per-card work-stream events,
+from before uploads through result and error downloads. They include in-stream
+waits and use the longest card interval on each stage for each window. Stage
+intervals can overlap. CPU mailbox time, GPU poll time and the device intervals
+describe different observations and cannot be combined into a critical-path
+partition. Publication-to-service queue delay and active kernel-only time
+are unavailable.
+
+A `ds41_phase_v1` block belongs to one Engine, with a one-based run or
+sequence arm ordinal. `ds41_phase_cpu_v1` gives service counters over each
+phase and trace retention at its closing boundary. `retention=zero` denotes
+an empty successful-dispatch range. `retention=overwritten` identifies loss
+of call records while the cumulative mailbox counters still cover the
+interval. `status=epoch_changed` or `status=counter_overflow` leaves the
+affected deltas unavailable. `ds41_phase_gpu_v1` reports the Engine's
+per-stage routing, cold picks and poll deltas. Phase snapshots leave
+the legacy tier report baselines untouched. `ds41_phase_end_v1` closes the block.
+
+`ds41_verify_host_v1` reports host-clock microseconds. `submit_us` includes
+host preparation and the first launch. `ticket_gap_us` spans launch return
+to finish entry for staged paths. `settle_us` includes both
+`later_submit_us` (the scheduler's due-stage submissions) and
+`completion_us` (the existing completion waits and event reads).
+`capture_us` is inside submission. The two graph buckets count windows
+and verified rows, including their anchors. `ds41_verify_device_v1`
+reports sums of per-window stage stream spans in device-clock milliseconds.
+On the serial single-stage path, input uploads can precede a cold capture,
+so the corresponding event span can include a host submission gap.

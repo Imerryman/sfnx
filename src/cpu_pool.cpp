@@ -797,15 +797,24 @@ MbService::Stats MbService::stats() const {
     return st_;
 }
 
+MbService::TraceCursor MbService::trace_cursor_locked() const {
+    const size_t capacity = trace_.size();
+    return {st_, capacity, trace_end_ - std::min<uint64_t>(trace_end_, capacity), trace_end_};
+}
+
+MbService::TraceCursor MbService::trace_cursor() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    return trace_cursor_locked();
+}
+
 MbService::Trace MbService::trace_since(uint64_t begin) const {
     std::lock_guard<std::mutex> lk(mu_);
-    const size_t capacity = trace_.size();
-    const uint64_t oldest = trace_end_ - std::min<uint64_t>(trace_end_, capacity);
-    const uint64_t first = std::max(begin, oldest);
-    Trace result{st_, capacity, first, trace_end_, {}};
-    if (first < trace_end_) {
-        result.calls.reserve(trace_end_ - first);
-        for (uint64_t i = first; i < trace_end_; ++i) result.calls.push_back(trace_[i % capacity]);
+    const auto cursor = trace_cursor_locked();
+    const uint64_t first = std::max(begin, cursor.oldest);
+    Trace result{cursor.stats, cursor.capacity, first, cursor.end, {}};
+    if (first < cursor.end) {
+        result.calls.reserve(cursor.end - first);
+        for (uint64_t i = first; i < cursor.end; ++i) result.calls.push_back(trace_[i % cursor.capacity]);
     }
     return result;
 }

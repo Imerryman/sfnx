@@ -2,6 +2,9 @@
 #include "engine_parts.hpp"
 #include "env.hpp"
 #include "graph_capture.hpp"
+#if FNX_DS41
+#include "ds41_verify_timing.hpp"
+#endif
 #include "pipe.hpp"
 #include "xs_units.hpp"
 
@@ -1159,6 +1162,10 @@ std::vector<int> Engine::verify_rows(const std::vector<int>& lanes, const std::v
         sync_rows_ = w.id;
         return stage_finish(w);
     }
+#if FNX_DS41
+    using Timing = ds41::VerifyTiming;
+    const auto submit_begin = verify_timing_ ? Timing::Clock::now() : Timing::Clock::time_point{};
+#endif
     const int nl = (int) lanes.size();
     if (nl < 1 || (int) counts.size() != nl) throw std::runtime_error("verify_rows: one lane or more, a row count each");
     int T = 0;
@@ -1306,7 +1313,8 @@ std::vector<int> Engine::verify_rows(const std::vector<int>& lanes, const std::v
         each([&](int, CardBuf& b, const CardW&) { ck(cudaGraphLaunch(b.batch_graphs[gi].exec, b.st), "graph launch"); });
         each([&](int c, CardBuf& b, const CardW&) { download(c, b); });
     }
-    last_launch_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - l0).count();
+    const auto settle_begin = std::chrono::steady_clock::now();
+    last_launch_ms = std::chrono::duration<double, std::milli>(settle_begin - l0).count();
     unsigned err = 0;
     float gpu_ms = 0.f;
     each([&](int c, CardBuf& b, const CardW&) {
@@ -1316,6 +1324,9 @@ std::vector<int> Engine::verify_rows(const std::vector<int>& lanes, const std::v
         ck(cudaEventElapsedTime(&ms, b.ev0, b.ev1), "event time");
         gpu_ms = std::max(gpu_ms, ms);
     });
+#if FNX_DS41
+    const auto completion_end = verify_timing_ ? Timing::Clock::now() : Timing::Clock::time_point{};
+#endif
     pos_ = cur.pos;
     tag_ = cur.tag;
     history_ = std::move(cur.history);
@@ -1333,6 +1344,15 @@ std::vector<int> Engine::verify_rows(const std::vector<int>& lanes, const std::v
     last_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     last_gpu_ms = gpu_ms;
     if (rec_on()) rec_line("R " + rec_ints(lanes) + " " + rec_ints(counts) + " " + rec_ints(tokens) + " " + rec_ints(out));
+#if FNX_DS41
+    if (verify_timing_) {
+        const double stream_ms = gpu_ms;
+        verify_timing_->add(Timing::Path::sync, T,
+            {Timing::us(submit_begin, settle_begin), 0, Timing::us(settle_begin, Timing::Clock::now()),
+             0, Timing::us(settle_begin, completion_end), last_capture_ms * 1000},
+            &stream_ms, 1);
+    }
+#endif
     return out;
 }
 

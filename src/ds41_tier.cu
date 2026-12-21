@@ -2,6 +2,7 @@
 #include "engine_parts.hpp"
 #include "ds41_tier.hpp"
 #include "ds41_tier_report.hpp"
+#include "ds41_phase_report.hpp"
 #include "ds41_migration_cuda.cuh"
 #include "cpu_pool.hpp"
 #include "expert_tier.hpp"
@@ -328,4 +329,27 @@ std::string pool_stats(Runtime& rt, bool delta) {
         ck(cudaMemcpy(dst, s.ls, count * sizeof(*dst), cudaMemcpyDeviceToHost), "pool stats");
     });
 }
+PoolPhaseSnapshot pool_phase_snapshot(Runtime& rt) {
+    if (!rt.cpu_tier || !rt.cpu_tier->service || !rt.cpu_tier->so.trace_calls)
+        throw std::runtime_error("FNX_DS41_PHASE_TIMING=1 needs the DS41 CPU pool and FNX_DS41_CPU_TRACE_CALLS=1..4096");
+    const auto& t = *rt.cpu_tier;
+    int previous;
+    ck(cudaGetDevice(&previous), "phase stats current device");
+    try {
+        auto snapshot = pool_phase_snapshot(t.stage.size(), t.trace_epoch, [&](size_t i, PoolPhaseSnapshot::Stage& dst) {
+            const auto& s = t.stage[i];
+            if (!s.lead) throw std::runtime_error("ds41 phase timing: missing stage lead");
+            ck(cudaSetDevice(s.lead->dev), "phase stats device");
+            ck(cudaMemcpy(dst.data(), s.stats, dst.size() * sizeof(dst[0]), cudaMemcpyDeviceToHost), "phase stats readback");
+        }, [&] { return t.service->trace_cursor(); });
+        ck(cudaSetDevice(previous), "phase stats device restore");
+        return snapshot;
+    } catch (...) {
+        const auto status = cudaSetDevice(previous);
+        if (status != cudaSuccess)
+            std::fprintf(stderr, "ds41 phase stats device restore: %s\n", cudaGetErrorString(status));
+        throw;
+    }
+}
+
 }

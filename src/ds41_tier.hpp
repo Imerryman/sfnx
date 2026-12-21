@@ -5,6 +5,7 @@
 namespace fnx { struct CardBuf; }
 namespace fnx::ds41 {
 struct CpuTier;
+struct PoolPhaseSnapshot;
 bool pool_enabled();
 std::vector<ExpertId> pool_rank(const Plan&);
 std::shared_ptr<CpuTier> pool_load(Runtime&, const Gguf&);
@@ -16,4 +17,5 @@ void pool_wait(CardBuf&, int layer, int rows);
 void pool_tick(Runtime&);
 void pool_restart(Runtime&);
 std::string pool_stats(Runtime&, bool since_last);
+PoolPhaseSnapshot pool_phase_snapshot(Runtime&);
 }

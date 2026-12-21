@@ -1,5 +1,6 @@
 // Run the real DS41 Session and BatchDecoder against deterministic windows, with no model load or GPU.
 #include "../src/batch.hpp"
+#include "../src/ds41_verify_timing.hpp"
 #include "lanes_decode_report.hpp"
 
 #include <cstdio>
@@ -447,6 +448,45 @@ void lane_report_controls() {
     std::puts("lanes_decode DSpark report: sync/grouped short-cap controls, eligible zero offers and verified prefix PASS");
 }
 
+void verify_timing_report() {
+    script.name = "DS41 verifier timing";
+    using Timing = ds41::VerifyTiming;
+    const auto stages = parse_stages("0-3:0-27,4-5:27-40", 6, 40);
+    const double a[] = {1, 3, 2, 1, 7, 4};
+    const double b[] = {5, 6, 1, 2, 4, 1};
+    Timing timing;
+    PipeSched sched(stages.n, 2);
+    const auto first = sched.launch({0});
+    const auto second = sched.launch({1, 2});
+    require(sched.get(first).slot != sched.get(second).slot, "ticket timing must survive a second launch");
+    require(sched.due(first) == std::vector<PipeSched::Part>{{first, 1}}, "unexpected later-stage submission");
+    sched.finished(first);
+    timing.add_staged(Timing::Path::grouped, 3, {2, 11, 7, 3, 4, 0}, a, stages);
+    sched.committed(first);
+    require(sched.due(second) == std::vector<PipeSched::Part>{{second, 1}}, "second ticket lost its later stage");
+    sched.finished(second);
+    timing.add_staged(Timing::Path::grouped, 16, {23, 4, 17, 2, 10, 19}, b, stages);
+    sched.committed(second);
+    require(sched.in_flight() == 0, "grouped timing left a ticket in flight");
+    timing.add_staged(Timing::Path::sync, 6, {8, 0, 9, 1, 7, 0}, a, stages);
+    timing.add_staged(Timing::Path::sync, 10, {9, 0, 11, 2, 8, 0}, b, stages);
+    std::ostringstream o;
+    timing.write(o, Timing::Path::grouped, stages.n);
+    timing.write(o, Timing::Path::sync, stages.n);
+    const auto lines = o.str();
+    for (const char* expected : {
+            "path=grouped graph=hit windows=1 rows=3 submit_us=2 ticket_gap_us=11 settle_us=7 later_submit_us=3 completion_us=4 capture_us=0",
+            "path=grouped graph=capture windows=1 rows=16 submit_us=23 ticket_gap_us=4 settle_us=17 later_submit_us=2 completion_us=10 capture_us=19",
+            "path=grouped graph=hit stage=1 windows=1 stream_span_ms=7",
+            "path=grouped graph=capture stage=0 windows=1 stream_span_ms=6",
+            "path=sync graph=capture windows=0 rows=0",
+            "path=sync graph=hit windows=2 rows=16 submit_us=17 ticket_gap_us=0 settle_us=20 later_submit_us=3 completion_us=15 capture_us=0",
+            "path=sync graph=hit stage=0 windows=2 stream_span_ms=9",
+            "path=sync graph=hit stage=1 windows=2 stream_span_ms=11"})
+        require(lines.find(expected) != std::string::npos, expected);
+    std::puts("DS41 verifier timing: sync and two tickets, capture buckets and per-stage card maxima PASS");
+}
+
 void batch_verify_profile() {
     script.name = "DS41 dynamic planner environment";
     set_batch_clip(false);
@@ -525,6 +565,7 @@ int main() {
                          {initial}, {{12}, Finish::cancel, 0}, cancel);
         batch_budgets();
         lane_report_controls();
+        verify_timing_report();
         batch_verify_profile();
         return failures ? 1 : 0;
     } catch (const std::exception& e) {

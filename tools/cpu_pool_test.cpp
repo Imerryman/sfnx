@@ -40,6 +40,7 @@
 #include "../src/cpu_mx_ref.hpp"
 #include "../src/cpu_pool.hpp"
 #include "../src/ds41_tier_report.hpp"
+#include "../src/ds41_phase_report.hpp"
 #include "../src/numa_arena.hpp"
 
 // ggml-quants.c at $LLAMA (llama.cpp a37cc46), compiled from its source (the Makefile): ggml's own MXFP4
@@ -963,12 +964,19 @@ struct ReportFixture {
     MbService::Stats last_service{}, last_trace{};
     uint64_t trace_epoch = 0, trace_begin = 0;
 
-    std::string report(int* reads = nullptr, bool fail_read = false) {
-        return fnx::ds41::tier_report(*this, true, [&](size_t i, unsigned long long* dst, size_t count) {
+    std::string report(int* reads = nullptr, bool fail_read = false, bool delta = true) {
+        return fnx::ds41::tier_report(*this, delta, [&](size_t i, unsigned long long* dst, size_t count) {
             if (reads) ++*reads;
             if (i == 1 && fail_read) throw std::runtime_error("stage 1 readback failure");
             std::copy_n(counters[i].begin(), count, dst);
         });
+    }
+
+    fnx::ds41::PoolPhaseSnapshot phase(bool fail_read = false) const {
+        return fnx::ds41::pool_phase_snapshot(stage.size(), trace_epoch, [&](size_t i, auto& dst) {
+            if (i == 1 && fail_read) throw std::runtime_error("phase readback failure");
+            std::copy_n(counters[i].begin() + layer_stats, dst.size(), dst.begin());
+        }, [&] { return service->trace_cursor(); });
     }
 };
 
@@ -1036,6 +1044,47 @@ void test_report_retry(ReportFixture& t) {
     check(false, "tier report formatting failure");
 }
 
+void test_phase_report(const ReportFixture& report, const fnx::ds41::PoolPhaseSnapshot& begin,
+                       const fnx::ds41::PoolPhaseSnapshot& prefill) {
+    using namespace fnx::ds41;
+    const auto legacy = report;
+    const auto full = [](ReportFixture r) { return r.report(nullptr, false, false); };
+    const auto delta = [](ReportFixture r) { return r.report(); };
+    const auto format = [&](const PoolPhaseSnapshot& end, bool fail_format = false) {
+        std::ostringstream o;
+        o.exceptions(std::ios::badbit | std::ios::failbit);
+        if (fail_format) o.imbue(std::locale(o.getloc(), new FailReportFormat));
+        write_pool_phase(o, "prefill", begin, prefill);
+        write_pool_phase(o, "decode", prefill, end);
+        return o.str();
+    };
+    const auto end = report.phase();
+    const auto expected = format(end);
+    if (expected.find("phase=prefill scope=service_epoch epoch_begin=0 epoch_end=0 status=ok capacity=2 begin=0 end=1"
+                      " retained=1 omitted=0 retention=complete answered=1 aborted=0") == std::string::npos ||
+        expected.find("phase=prefill scope=engine stage=0 status=ok calls=7") == std::string::npos ||
+        expected.find("phase=decode scope=service_epoch epoch_begin=0 epoch_end=0 status=ok capacity=2 begin=1 end=5"
+                      " retained=2 omitted=2 retention=overwritten answered=4 aborted=2") == std::string::npos ||
+        expected.find("phase=decode scope=engine stage=0 status=ok calls=11") == std::string::npos ||
+        expected.find("phase=decode scope=engine stage=1 status=ok calls=3031") == std::string::npos ||
+        format(begin).find("phase=decode scope=service_epoch epoch_begin=0 epoch_end=0 status=counter_overflow") == std::string::npos ||
+        format(prefill).find("retained=0 omitted=0 retention=zero answered=0 aborted=0") == std::string::npos)
+        fail("phase deltas, retention and counter overflow");
+
+    for (bool read_fault : {false, true}) {
+        std::string published;
+        try {
+            published = format(report.phase(read_fault), !read_fault);
+        } catch (const std::runtime_error& ex) {
+            const char* expected_error = read_fault ? "phase readback failure" : "tier report formatting failure";
+            if (std::strcmp(ex.what(), expected_error)) throw;
+        }
+        if (!published.empty() || format(report.phase()) != expected || full(report) != full(legacy) || delta(report) != delta(legacy))
+            fail("phase report fault advanced a baseline or published partial output");
+    }
+    if (!fails) ok("phase boundaries, ring overwrite, readback and formatting retry, independent full and delta tier reports");
+}
+
 void test_service_trace(int node) {
     const ExpertShape shape{128, 64, 128, 8, true, Act::SWIGLU};
     const Model model = make_model("service trace", shape, 10.0f, 2, 3, 47);
@@ -1063,15 +1112,23 @@ void test_service_trace(int node) {
         dispatch({layout, m.p}, 64, small);
         svc.stop();
         const auto off = svc.trace_since(0);
-        if (off.capacity || off.end || !off.calls.empty() || off.stats.requests != 1) fail("service trace default off");
+        const auto cursor = svc.trace_cursor();
+        if (off.capacity || off.end || !off.calls.empty() || off.stats.requests != 1 ||
+            cursor.capacity || cursor.oldest || cursor.end || cursor.stats.requests != 1) fail("service trace default off");
         else ok("service trace default off, mailbox answer bit for bit");
     }
     so.trace_calls = 2;
     Mem m0(layout.bytes()), m1(layout.bytes());
     const FakeDevice d0{layout, m0.p}, d1{layout, m1.p};
-    MbService svc(pool, {{m0.p, layout}, {m1.p, layout}}, so);
+    auto svc = std::make_unique<MbService>(pool, std::vector<MbService::Box>{{m0.p, layout}, {m1.p, layout}}, so);
+    ReportFixture report;
+    report.so.trace_calls = so.trace_calls;
+    report.service = svc.get();
+    const auto begin = report.phase();
     dispatch(d0, 64, small);
-    const auto first = svc.trace_since(0);   // the mailbox answer already makes its record visible
+    report.counters[0][report.layer_stats + fnx::tier::S_CALLS] = 7;
+    const auto prefill = report.phase();
+    const auto first = svc->trace_since(0);   // the mailbox answer already makes its record visible
     if (first.end != 1 || first.calls.size() != 1 || first.calls[0].box != 0 || first.calls[0].seq != 64 ||
         first.calls[0].jobs != 6) fail("service trace first dispatch");
     dispatch(d1, 64, wide);   // same seq and slot, another box
@@ -1081,8 +1138,8 @@ void test_service_trace(int node) {
     uint32_t err = 0;
     if (d1.wait(128, 5000000000ull, now_ns, &err) != FakeDevice::ABORTED || err != MB_ERR_LAYER)
         fail("service trace expected layer refusal");
-    const auto total = svc.trace_since(0);
-    const auto delta = svc.trace_since(first.end);
+    const auto total = svc->trace_since(0);
+    const auto delta = svc->trace_since(first.end);
     if (total.first != 1 || total.end != 3 || total.calls.size() != 2 || total.capacity != 2 || delta.first != 1 ||
         delta.end != 3 || delta.calls.size() != 2 || total.stats.requests != 3 || total.stats.aborted != 1 ||
         total.stats.entries != 4 || total.stats.rows != 11) fail("service trace bounded counts");
@@ -1100,9 +1157,6 @@ void test_service_trace(int node) {
     std::puts(total.report(0, 0, {}).c_str());
     std::puts(delta.report(0, first.end, first.stats).c_str());
     if (!fails) ok("service trace two mailboxes, dispatch and refusal counts, duration bounds, ring loss and delta");
-    ReportFixture report;
-    report.so.trace_calls = so.trace_calls;
-    report.service = &svc;
     report.report();
     dispatch(d0, 256, wide);
     dispatch(d1, 257, other);
@@ -1110,6 +1164,32 @@ void test_service_trace(int node) {
     if (d0.wait(258, 5000000000ull, now_ns, &err) != FakeDevice::ABORTED || err != MB_ERR_LAYER)
         fail("report retry expected layer refusal");
     test_report_retry(report);
+    report.counters[0][report.layer_stats + fnx::tier::S_CALLS] = prefill.stage[0][fnx::tier::S_CALLS] + 11;
+    report.counters[1][report.layer_stats + fnx::tier::S_CALLS] = prefill.stage[1][fnx::tier::S_CALLS] + FailReportFormat::tick_count;
+    test_phase_report(report, begin, prefill);
+
+    // A Model keeps its pool. A fresh Engine attaches fresh GPU counters and a new service epoch.
+    const auto old = report.phase();
+    svc.reset();
+    std::memset(m0.p, 0, layout.bytes());
+    std::memset(m1.p, 0, layout.bytes());
+    svc = std::make_unique<MbService>(pool, std::vector<MbService::Box>{{m0.p, layout}, {m1.p, layout}}, so);
+    report = ReportFixture{};
+    report.service = svc.get();
+    report.trace_epoch = 1;
+    const auto fresh = report.phase();
+    dispatch(d0, 64, small);
+    report.counters[0][report.layer_stats + fnx::tier::S_CALLS] = 5;
+    std::ostringstream arms;
+    fnx::ds41::write_pool_phase(arms, "decode", old, fresh);
+    fnx::ds41::write_pool_phase(arms, "prefill", fresh, report.phase());
+    const auto lines = arms.str();
+    if (lines.find("epoch_begin=0 epoch_end=1 status=epoch_changed queue_us=unavailable") == std::string::npos ||
+        lines.find("scope=engine stage=0 status=counter_overflow") == std::string::npos ||
+        lines.find("epoch_begin=1 epoch_end=1 status=ok capacity=2 begin=0 end=1 retained=1 omitted=0 retention=complete answered=1") ==
+            std::string::npos || lines.find("phase=prefill scope=engine stage=0 status=ok calls=5") == std::string::npos)
+        fail("phase snapshot carried counters across fresh Engine epochs");
+    else ok("fresh Engine phase counters rebase in the same Model pool");
 }
 
 void test_mailbox(const Model& M, NumaArena& A, const std::vector<TB>& bs, const std::vector<Out>& want) {

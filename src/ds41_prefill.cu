@@ -3,6 +3,7 @@
 #include "engine_parts.hpp"
 #include "env.hpp"
 #include "ds41_tier.hpp"
+#include "ds41_phase_report.hpp"
 #include "quant_host.hpp"
 #include "pipe.cuh"
 #include <algorithm>
@@ -67,6 +68,11 @@ void Engine::arena_churn(){
     ds41::pool_tick(*m_.ds41_rt, admission_prefill_ ? ds41::AdmissionPhase::prefill : ds41::AdmissionPhase::window, stage_busy());
 }
 std::string Engine::tier_line(bool delta){return ds41::pool_stats(*m_.ds41_rt,delta);}
+ds41::PoolPhaseSnapshot Engine::pool_phase_snapshot() const {
+    if (in_flight() || !pending_.empty() || !rows_pending_.lanes.empty())
+        throw std::runtime_error("ds41 phase timing: uncommitted window at snapshot");
+    return ds41::pool_phase_snapshot(*m_.ds41_rt);
+}
 std::vector<int> Engine::arena_lent()const{return {};}
 std::vector<unsigned long long> Engine::probe_counts()const{return {};}
 std::vector<unsigned> Engine::route_counts()const{return {};}
