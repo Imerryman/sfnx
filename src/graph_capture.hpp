@@ -16,6 +16,13 @@ void ck(cudaError_t e, const char* what);
     std::_Exit(EXIT_FAILURE);
 }
 
+// Ownership after a failed destroy is unknown. Clear the stored handle before the call so nobody can retry it.
+inline cudaError_t destroy_graph_exec(cudaGraphExec_t& exec) noexcept {
+    const auto handle = exec;
+    exec = nullptr;
+    return handle ? cudaGraphExecDestroy(handle) : cudaSuccess;
+}
+
 // Own the independent capture origins and raw graphs until installation. An early card can fail while later cards
 // still have open captures. Discard those captures on their own devices before their caller attempts any GPU fence.
 template <std::size_t N>
@@ -76,8 +83,8 @@ public:
         if (!exec || cudaGraphExecUpdate(exec, origin.graph, &info) != cudaSuccess) {
             if (exec) {
                 cudaGetLastError();   // a different shape: a new executable in its place
-                ck(cudaGraphExecDestroy(exec), "graph exec destroy");
-                exec = nullptr;
+                destroy_error_ = destroy_graph_exec(exec);
+                ck(destroy_error_, "graph exec destroy");
             }
             ck(cudaGraphInstantiate(&exec, origin.graph, 0), "instantiate");
         }

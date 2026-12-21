@@ -402,16 +402,23 @@ std::vector<BlockDraft> Engine::draft_block(const std::vector<int>& lanes,const 
 // ---- end ds41 WP11b
 // Every card idle before releasing graphs, block source and owned allocations.
 Engine::~Engine() {
+    cudaError_t first = cudaSuccess;
+    auto remember = [&](cudaError_t status) {
+        if (first == cudaSuccess) first = status;
+    };
     for (CardBuf* b : cb_) {
-        cudaSetDevice(b->dev);
-        cudaDeviceSynchronize();
+        auto status = cudaSetDevice(b->dev);
+        if (status == cudaSuccess) status = cudaDeviceSynchronize();
+        remember(status);
+        if (status != cudaSuccess) continue;
         for (auto* slots : {&b->win_graphs, &b->mtp_graphs, &b->batch_graphs})
             for (CardBuf::GraphSlot& s : *slots)
-                if (s.exec) cudaGraphExecDestroy(s.exec);
+                remember(destroy_graph_exec(s.exec));
         for (std::vector<CardBuf::GraphSlot>& lane : b->mtp_lane_graphs)
             for (CardBuf::GraphSlot& s : lane)
-                if (s.exec) cudaGraphExecDestroy(s.exec);
+                remember(destroy_graph_exec(s.exec));
     }
+    if (first != cudaSuccess) cuda_cleanup_fatal("cannot retire Engine graphs", first);
     block_source_.reset();
     std::vector<std::function<void()>> o = take_owned();
     for (auto it = o.rbegin(); it != o.rend(); ++it) (*it)();

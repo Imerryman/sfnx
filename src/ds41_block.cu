@@ -70,18 +70,26 @@ DsBlockSource::~DsBlockSource() {
     int caller = device_;
     cudaGetDevice(&caller);
     RestoreDevice restore{caller};
-    if (tap_stream_ && cudaSetDevice(tap_device_) == cudaSuccess) {
-        cudaStreamSynchronize(tap_stream_);
-        if (taps_ready_) cudaEventDestroy(taps_ready_);
+    auto tap_status = cudaSuccess;
+    if (tap_stream_) {
+        tap_status = cudaSetDevice(tap_device_);
+        if (tap_status == cudaSuccess) tap_status = cudaStreamSynchronize(tap_stream_);
+        if (tap_status == cudaSuccess && taps_ready_) cudaEventDestroy(taps_ready_);
     }
-    if (cudaSetDevice(device_) == cudaSuccess) {
-        cudaStreamSynchronize(remote_draft_stream_ ? remote_draft_stream_ : stream_);
-        for (auto g : graphs_) if (g) cudaGraphExecDestroy(g);
-        if (remote_draft_stream_) cudaStreamDestroy(remote_draft_stream_);
-        if (seed_done_) cudaEventDestroy(seed_done_);
-        if (seed_stream_) cudaStreamDestroy(seed_stream_);
-        if (pinned_) cudaFreeHost(pinned_);
+    auto owner_status = cudaSetDevice(device_);
+    if (owner_status == cudaSuccess) owner_status = cudaStreamSynchronize(remote_draft_stream_ ? remote_draft_stream_ : stream_);
+    if (owner_status == cudaSuccess) {
+        for (auto& graph : graphs_) {
+            const auto status = destroy_graph_exec(graph);
+            if (owner_status == cudaSuccess) owner_status = status;
+        }
     }
+    if (tap_status != cudaSuccess) cuda_cleanup_fatal("cannot drain DSpark tap stream", tap_status);
+    if (owner_status != cudaSuccess) cuda_cleanup_fatal("cannot retire DSpark graphs", owner_status);
+    if (remote_draft_stream_) cudaStreamDestroy(remote_draft_stream_);
+    if (seed_done_) cudaEventDestroy(seed_done_);
+    if (seed_stream_) cudaStreamDestroy(seed_stream_);
+    if (pinned_) cudaFreeHost(pinned_);
     allocations_.clear();
     weights_.reset();
 }
