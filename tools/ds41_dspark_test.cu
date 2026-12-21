@@ -41,6 +41,7 @@
 #include <random>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -152,6 +153,61 @@ double rel_l2(const float* a, const float* b, int n) {
 }
 
 // ---------------------------------------------------------------- part 1: the new kernels, no model
+__global__ void hold_target(unsigned* flags, unsigned long long cycles) {
+    if (threadIdx.x != 0) return;
+    const auto start = clock64();
+    atomicExch(flags, 1u);
+    while (!atomicAdd(flags + 1, 0u) && clock64() - start < cycles) __nanosleep(1024);
+}
+
+__global__ void release_target(unsigned* flags) {
+    atomicExch(flags + 1, 1u);
+}
+
+__global__ void sample_target_start(unsigned* flags) {
+    flags[2] = atomicAdd(flags, 0u);
+}
+
+// A single CTA with no shared memory keeps the target stream busy while leaving SM resources for a real draft.
+// The release is explicit. The GPU watchdog bounds the original (serialized) draft path and failure cleanup.
+struct BusyTarget {
+    Dev<unsigned> flags{3};
+    int device;
+    cudaStream_t target, control = nullptr;
+    cudaEvent_t done = nullptr;
+
+    BusyTarget(int owner, cudaStream_t stream) : device(owner), target(stream) {}
+    void start(int clock_khz) {
+        cu(cudaStreamCreateWithFlags(&control, cudaStreamNonBlocking), "target fixture control stream");
+        cu(cudaEventCreateWithFlags(&done, cudaEventDisableTiming), "target completion event");
+        cu(cudaStreamSynchronize(nullptr), "initialize target fixture flags");
+        hold_target<<<1, 32, 0, target>>>(flags.p, 20000ULL * clock_khz);
+        cu(cudaGetLastError(), "hold target stream");
+        cu(cudaEventRecord(done, target), "record target completion");
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        unsigned started = 0;
+        do {
+            sample_target_start<<<1, 1, 0, control>>>(flags.p);
+            cu(cudaGetLastError(), "sample target start flag");
+            cu(cudaMemcpyAsync(&started, flags.p + 2, sizeof(started), cudaMemcpyDeviceToHost, control), "read target start flag");
+            cu(cudaStreamSynchronize(control), "wait for target start flag");
+            if (started) return;
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        } while (std::chrono::steady_clock::now() < deadline);
+        throw std::runtime_error("target fixture kernel did not start");
+    }
+    ~BusyTarget() {
+        cudaSetDevice(device);
+        if (control) release_target<<<1, 1, 0, control>>>(flags.p);
+        cudaStreamSynchronize(target);
+        if (done) cudaEventDestroy(done);
+        if (control) {
+            cudaStreamSynchronize(control);
+            cudaStreamDestroy(control);
+        }
+    }
+};
+
 void test_placement(int owner, int head) {
     if (owner == head) throw std::runtime_error("placement check requires two CUDA devices");
     constexpr int T = fnx::MAXT;
@@ -161,6 +217,11 @@ void test_placement(int owner, int head) {
     Dev<int8_t> fc(size_t(N) * K::DS_TAP_W), kv(size_t(K::HD) * N);
     Dev<uint16_t> fc_scale(fc.n / 32), kv_scale(kv.n / 32);
     Dev<float> norm(N);
+    // Share zero planes across the synthetic vocab, Markov head, router and FFN. Zero stride reuses one MXFP4
+    // expert for every id. The fixture exercises the real draft graph without a multi-GiB draft GGUF.
+    Dev<int8_t> zero_codes(size_t(VOCAB) * N / 32 * 34);
+    Dev<uint16_t> zero_scales(size_t(VOCAB) * N / 32), zero_markov(size_t(VOCAB) * RANK);
+    Dev<float> zero_float(size_t(NE) * N);
     std::vector<int8_t> codes(fc.n);
     for (int i = 0; i < N; ++i) codes[size_t(i) * K::DS_TAP_W + (i % K::DS_TAPS) * N + i] = 64;
     fc.put(codes);
@@ -172,11 +233,20 @@ void test_placement(int owner, int head) {
     norm.put(std::vector<float>(N, 1));
     K::DsparkW w;
     w.fc = {fc.p, fc_scale.p};
-    w.enc_norm = w.out_norm = w.conf = norm.p;  // only the encoder and K/V weights are read by this test
-    w.head = w.fc;
-    w.embd = fc.p;
-    w.markov_w1 = w.markov_w2 = fc_scale.p;
-    for (auto& block : w.blk) { block.kv = {kv.p, kv_scale.p}; block.kv_norm = norm.p; }
+    w.enc_norm = w.out_norm = norm.p;
+    w.conf = zero_float.p;
+    w.head = {zero_codes.p, zero_scales.p};
+    w.embd = zero_codes.p;
+    w.markov_w1 = w.markov_w2 = zero_markov.p;
+    for (auto& block : w.blk) {
+        block.attn_norm = block.q_a_norm = block.kv_norm = block.ffn_norm = norm.p;
+        block.sinks = zero_float.p;
+        block.hc_attn = block.hc_ffn = {zero_float.p, zero_float.p, zero_float.p};
+        block.q_a = block.q_b = block.o_a = block.o_b = block.sh_gu = block.sh_dn = w.head;
+        block.kv = {kv.p, kv_scale.p};
+        block.router = {zero_float.p, zero_float.p};
+        block.gu = block.dn = {zero_codes.p, 0, nullptr};
+    }
 
     cu(cudaSetDevice(head), "head device");
     cudaStream_t head_stream;
@@ -258,6 +328,31 @@ void test_placement(int owner, int head) {
                 remote.reset(lane, owner_stream);
                 cu(cudaStreamSynchronize(owner_stream), "release reused lane");
             }
+        }
+        const std::vector<fnx::BlockRequest> requests{{5, 266, 0}, {3, 268, 0}};
+        const auto expected = direct.draft(requests);
+        cudaDeviceProp prop{};
+        cu(cudaGetDeviceProperties(&prop, owner), "owner properties");
+        if (!prop.concurrentKernels || prop.clockRate <= 0)
+            throw std::runtime_error("placement check requires concurrent kernels and a valid device clock");
+        for (int pass = 0; pass < 2; ++pass) {
+            BusyTarget busy(owner, owner_stream);
+            busy.start(prop.clockRate);
+            cu(cudaSetDevice(head), "head device");
+            for (auto exec : windows) cu(cudaGraphLaunch(exec, head_stream), "seed before remote draft");
+            cu(cudaSetDevice(owner), "owner device");
+            const auto actual = remote.draft(requests);
+            const auto completion = cudaEventQuery(busy.done);
+            if (completion != cudaErrorNotReady) cu(completion, "target completion status");
+            check(completion == cudaErrorNotReady, pass ? "draft replay finished while owner target stream was busy"
+                                                       : "first draft finished while owner target stream was busy");
+            for (size_t lane = 0; lane < expected.size(); ++lane)
+                for (size_t pos = 0; pos < expected[lane].size(); ++pos) {
+                    const auto& a = actual.at(lane).at(pos);
+                    const auto& e = expected[lane][pos];
+                    check(a.token == e.token && a.acceptance == e.acceptance && a.candidates == e.candidates,
+                          "overlapped draft matches the direct source");
+                }
         }
         cu(cudaSetDevice(head), "head device");
         for (auto exec : windows) cu(cudaGraphExecDestroy(exec), "free head graph executable");

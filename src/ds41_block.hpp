@@ -23,7 +23,7 @@ private:
     int device_, nlanes_;
     cudaStream_t stream_;
     int tap_device_ = -1;
-    cudaStream_t tap_stream_ = nullptr, seed_stream_ = nullptr;
+    cudaStream_t tap_stream_ = nullptr, seed_stream_ = nullptr, remote_draft_stream_ = nullptr;
     cudaEvent_t taps_ready_ = nullptr, seed_done_ = nullptr;
     void* pinned_ = nullptr;
     std::unique_ptr<DsparkDev> weights_;

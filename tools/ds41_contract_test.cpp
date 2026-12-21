@@ -294,7 +294,7 @@ void test_draft_placement(Plan p, const Layout& main, const Plan& no_draft) {
     for (int k = 0; k < 6; ++k)
         expect(off.memory[k].total() == without_owner.memory[k].total() &&
                    off.model.cards[k].fb1 == without_owner.model.cards[k].fb1, "draft-off arena sizing");
-    for (const char* setting : {"0", "1", "4"}) {
+    for (const char* setting : {"0", "1", "2", "3", "4", "5"}) {
         const int owner = dspark_owner(setting, true, 6, 4);
         const auto load = load_plan(p, main, 4096, 6, {}, owner, scratch);
         const auto& d = load.draft;
@@ -308,10 +308,15 @@ void test_draft_placement(Plan p, const Layout& main, const Plan& no_draft) {
         if (owner == 4) {
             expect(load.model.cards[4].fb1 == off.model.cards[4].fb1 && load.model.stages[1].resident < off.model.stages[1].resident,
                    "head lead control keeps its original FF split");
+        } else if (owner < 4) {
+            const auto& c = load.model.cards[owner];
+            const auto& original = off.model.cards[owner];
+            expect(c.fb1 - c.fb0 < original.fb1 - original.fb0 && load.model.cards[3].fb1 == FFB && load.model.cards[4].fb1 == 36 &&
+                       load.model.stages[1].resident == off.model.stages[1].resident, "rebalance only the owner's stage");
         } else {
             const auto& c = load.model.cards[owner];
-            expect(c.fb1 - c.fb0 < 26 && load.model.cards[3].fb1 == FFB && load.model.cards[4].fb1 == 36 &&
-                       load.model.stages[1].resident == off.model.stages[1].resident, "rebalance only the owner's stage");
+            expect(c.fb1 - c.fb0 < 36 && load.model.cards[4].fb1 == c.fb0 && c.fb1 == FFB &&
+                       load.model.stages[0].resident == off.model.stages[0].resident, "rebalance a non-lead head card's stage");
         }
         const auto short_load = load_plan(p, main, 1024, 1, {}, owner, scratch);
         expect(d.buffers - short_load.draft.buffers == 5 * DS_BLOCKS * (DS_RING * DS_WINDOW_BYTES + sizeof(void*)) &&
