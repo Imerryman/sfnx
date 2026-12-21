@@ -46,6 +46,7 @@ struct AllocOpts {
     bool hugetlb = true;      // explicit 2 MB pages when the kernel's pool has room for the whole mapping
     bool thp = true;          // else MADV_HUGEPAGE (transparent huge pages in "madvise" mode)
     int touch_threads = 0;    // first-touch threads on the node's CPUs (0: one a core, at most 16)
+    bool paced_parts = false; // NumaArena only: one pinned helper alternates parts in 64 MiB steps
 };
 struct NodeMem {
     void* p = nullptr;
