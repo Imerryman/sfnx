@@ -58,7 +58,7 @@ void Engine::prefill_alloc(){}
 void Engine::arena_reclaim(double){}
 void Engine::arena_churn(){
     // Apply residency changes only after every stage has committed its windows.
-    if(!stage_busy())ds41::pool_tick(*m_.ds41_rt);
+    ds41::pool_tick(*m_.ds41_rt, admission_prefill_ ? ds41::AdmissionPhase::prefill : ds41::AdmissionPhase::window, stage_busy());
 }
 std::string Engine::tier_line(bool delta){return ds41::pool_stats(*m_.ds41_rt,delta);}
 std::vector<int> Engine::arena_lent()const{return {};}
@@ -110,6 +110,12 @@ void Engine::prefill(const std::vector<int>& tokens,int after){
     (void)after;
     if(!pending_.empty()||!rows_pending_.lanes.empty()||sync_rows_||stage_busy())throw std::runtime_error("ds41 prefill: uncommitted window");
     if(pos_+int(tokens.size())>max_ctx_)throw Refused("ds41 prefill: context full");
+    struct PrefillPhase {
+        bool& active;
+        bool previous = active;
+        ~PrefillPhase() { active = previous; }
+    } phase{admission_prefill_};
+    admission_prefill_ = true;
     for(size_t i=0;i<tokens.size();i+=MAXT){size_t end=std::min(i+MAXT,tokens.size());window(std::vector<int>(tokens.begin()+i,tokens.begin()+end));if(on_prefill_chunk)on_prefill_chunk(int(end));}
 }
 std::vector<std::pair<char*,size_t>> state_pieces(CardBuf& b,const CardW&,bool mtp,int pos,bool kv,unsigned,const std::vector<int>&){
