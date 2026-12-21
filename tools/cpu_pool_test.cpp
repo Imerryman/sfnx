@@ -1164,8 +1164,8 @@ void test_service_trace(int node) {
     if (d0.wait(258, 5000000000ull, now_ns, &err) != FakeDevice::ABORTED || err != MB_ERR_LAYER)
         fail("report retry expected layer refusal");
     test_report_retry(report);
-    report.counters[0][report.layer_stats + fnx::tier::S_CALLS] += 11;
-    report.counters[1][report.layer_stats + fnx::tier::S_CALLS] += FailReportFormat::tick_count;
+    report.counters[0][report.layer_stats + fnx::tier::S_CALLS] = prefill.stage[0][fnx::tier::S_CALLS] + 11;
+    report.counters[1][report.layer_stats + fnx::tier::S_CALLS] = prefill.stage[1][fnx::tier::S_CALLS] + FailReportFormat::tick_count;
     test_phase_report(report, begin, prefill);
 
     // A Model keeps its pool. A fresh Engine attaches fresh GPU counters and a new service epoch.
