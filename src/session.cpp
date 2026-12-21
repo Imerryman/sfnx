@@ -461,6 +461,9 @@ Finish Session::generate(int max_new, const Sampling& s, const std::function<voi
     std::vector<int> drafts;
     std::vector<Dist> qs;   // per draft, the distribution it was drawn from; empty: a fixed draft (lookup, argmax)
     bool mtp_round = false;   // the drafts are an MTP chain (its acceptance feeds chain_len)
+#if FNX_DS41
+    bool ds41_lookup_round = false;   // lookup supplied this window's drafts, if any
+#endif
     int mtp_chains = 0;
     // one draft from the draft layer for the token after pen_seq (the penalty window before it)
     auto draft_one = [&](int T, bool from_main, int src_row, const std::vector<int>& toks, int pos0, const std::vector<int>& pen_seq,
@@ -563,6 +566,9 @@ Finish Session::generate(int max_new, const Sampling& s, const std::function<voi
         const auto tc = std::chrono::steady_clock::now();
         e_.commit(used);
         st.commit_ms += ms_since(tc);
+#if FNX_DS41
+        if (ds41_lookup_round && !drafts.empty()) ++st.lookup_rounds;
+#endif
         ++st.rounds;
         st.drafts_offered += (long) drafts.size();
         st.drafts_accepted += used - 1;
@@ -583,9 +589,11 @@ Finish Session::generate(int max_new, const Sampling& s, const std::function<voi
         // ---- ds41 WP11b: plain sampling has no draft call; lookup and block
         // proposals are point masses handled by the same rejection sampler above.
 #if FNX_DS41
+        ds41_lookup_round = false;
         qs.clear();mtp_round=false;
         if(!speculate)continue;
         drafts=lookup(ctx,-1);
+        ds41_lookup_round = true;
         const int ds_room=std::max(0,e_.max_ctx()-e_.pos()-1);
         if(int(drafts.size())>ds_room)drafts.resize(ds_room);
         if(batch_drafts()==BatchDrafts::block){
@@ -594,7 +602,11 @@ Finish Session::generate(int max_new, const Sampling& s, const std::function<voi
             st.draft_ms+=ms_since(ds_t0);++st.draft_calls;
             auto reach=block_reach(block,float(env_num("FNX_BLOCK_CONF",0.7)),std::min(K_,ds_room));
             double lk=0,lp=.8;for(size_t j=0;j<drafts.size();++j){lk+=lp;lp*=.8;}
-            if(block_expected(reach)>lk){drafts.clear();for(size_t j=0;j<reach.size();++j)drafts.push_back(block[j].token);}
+            if (block_expected(reach) > lk) {
+                ds41_lookup_round = false;
+                drafts.clear();
+                for (size_t j = 0; j < reach.size(); ++j) drafts.push_back(block[j].token);
+            }
         }
         qs.assign(drafts.size(),Dist{});prefetch();continue;
 #endif
