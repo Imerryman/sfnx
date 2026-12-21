@@ -47,6 +47,10 @@
 #include "../src/engine.hpp"
 #if FNX_DS41
 #include "../src/ds41_runtime.hpp"
+#include "../src/ds41_phase_report.hpp"
+#include "../src/ds41_verify_timing.hpp"
+#include <iomanip>
+#include <sstream>
 #include "../src/graph_capture.hpp"
 #endif
 #include "batch_check.hpp"
@@ -1094,6 +1098,35 @@ static bool args_ok(int argc, char** argv) {
 }
 
 #if FNX_DS41
+static bool lane_phase_timing() {
+    const auto value = fnx::env_int("FNX_DS41_PHASE_TIMING", 0);
+    if (value != 0 && value != 1) throw std::runtime_error("FNX_DS41_PHASE_TIMING: 0 or 1");
+    return value != 0;
+}
+
+struct LaneDecodeTelemetry {
+    fnx::ds41::PoolPhaseSnapshot begin{}, prefill{};
+    fnx::ds41::VerifyTiming verify;
+    int groups = 1;
+
+    void report(const fnx::Engine& e, const char* mode, size_t run) const {
+        const auto end = e.pool_phase_snapshot();
+        std::ostringstream o;
+        o.exceptions(std::ios::badbit | std::ios::failbit);
+        o.imbue(std::locale::classic());
+        o << std::fixed << std::setprecision(3)
+          << "ds41_phase_v1 mode=" << mode << " run=" << run << " groups=" << groups << '\n';
+        fnx::ds41::write_pool_phase(o, "prefill", begin, prefill);
+        fnx::ds41::write_pool_phase(o, "decode", prefill, end);
+        using Path = fnx::ds41::VerifyTiming::Path;
+        verify.write(o, groups == 1 ? Path::sync : Path::grouped, fnx::nstages());
+        o << "ds41_phase_end_v1 mode=" << mode << " run=" << run << '\n';
+        const auto report = o.str();
+        if (std::fwrite(report.data(), 1, report.size(), stderr) != report.size() || std::fflush(stderr) != 0)
+            throw std::runtime_error("ds41 phase timing: report write failed");
+    }
+};
+
 static void report_pool(fnx::Engine& engine) noexcept {
     try {
         const auto line = engine.tier_line(false);
@@ -1158,8 +1191,11 @@ struct LaneDecodePhase {
     long tokens = 0;
 };
 
+struct LaneDecodeTelemetry;
+
 static int lanes_decode_run(fnx::Engine& e, const std::string& run, const LanePrompts& prompts, int n, int K, int LK,
-                            fnx::BatchDrafts policy, bool require_block, LaneDecodePhase* phase = nullptr) {
+                            fnx::BatchDrafts policy, bool require_block, LaneDecodePhase* phase = nullptr,
+                            [[maybe_unused]] LaneDecodeTelemetry* telemetry = nullptr) {
     const int nl = (int) prompts.size();
 #if FNX_NANO
     const int turn = 3;                   // [INST]
@@ -1179,6 +1215,9 @@ static int lanes_decode_run(fnx::Engine& e, const std::string& run, const LanePr
     fnx::BatchDecoder dec(e, K, LK, eos, policy);
     const int seed0 = (int) fnx::env_int("FNX_BDECODE_SEED", 1000);   // lane r's sampling seed: seed0 + r
     std::vector<fnx::BatchLane> bl((size_t) nl);
+#if FNX_DS41
+    if (telemetry) telemetry->begin = e.pool_phase_snapshot();
+#endif
     const auto tr = std::chrono::steady_clock::now();
     for (int r = 0; r < nl; ++r) {
         e.use_lane(lanes[(size_t) r]);
@@ -1189,6 +1228,10 @@ static int lanes_decode_run(fnx::Engine& e, const std::string& run, const LanePr
         bl[(size_t) r].start(lanes[(size_t) r], s, std::mt19937_64(seed0 + r), prompts[(size_t) r]);
     }
     const double read_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - tr).count();
+#if FNX_DS41
+    // DS41 prefill finishes each target window on every card and commits its entire width.
+    if (telemetry) telemetry->prefill = e.pool_phase_snapshot();
+#endif
     std::vector<int> got((size_t) nl, 0);
     std::vector<bool> ended((size_t) nl, false);
     fnx::DsparkLaneReport block_report(nl, K, dec.clips_output(s));
@@ -1220,6 +1263,12 @@ static int lanes_decode_run(fnx::Engine& e, const std::string& run, const LanePr
                      std::min(nl, fnx::stage_slots()), nl, fnx::stage_slots());
         return 2;
     }
+#if FNX_DS41
+    if (telemetry) {
+        telemetry->groups = G;
+        e.trace_verify(&telemetry->verify);
+    }
+#endif
     if (phase)
         std::printf("lanes_decode_sequence arm=%zu context=%d lanes=%d groups=%d stage_slots=%d n=%d k=%d lookup_k=%d "
                     "temperature=%.9g seed=%d clip_output=%d\n",
@@ -1346,6 +1395,10 @@ static int lanes_decode(fnx::Model& m, const fnx::Mtp* mtp, int n, const std::ve
     if (n < 1 || K < 1 || K >= fnx::MAXT) { std::fprintf(stderr, "lanes_decode: N >= 1, FNX_BDECODE_K 1..%d\n", fnx::MAXT - 1); return 2; }
     const auto policy = fnx::batch_drafts();
     if (policy == fnx::BatchDrafts::off) { std::fprintf(stderr, "lanes_decode: FNX_BATCH_DRAFTS is 0\n"); return 2; }
+#if FNX_DS41
+    const bool phase_timing = lane_phase_timing();
+    size_t run_number = 0;
+#endif
     for (const auto& run : runs) {
         const auto prompts = lane_prompts(run);
         const int nl = (int) prompts.size();
@@ -1353,15 +1406,24 @@ static int lanes_decode(fnx::Model& m, const fnx::Mtp* mtp, int n, const std::ve
             std::fprintf(stderr, "lanes_decode: a run of 1..%d prompts, not '%s'\n", fnx::MAXT, run.c_str());
             return 2;
         }
+#if FNX_DS41
+        ++run_number;
+        std::optional<LaneDecodeTelemetry> telemetry;
+        if (phase_timing) telemetry.emplace();
+#endif
         fnx::Engine e(m, lane_context(prompts, n), nl);
         if (mtp) e.mtp_attach(*mtp);
-        if (const int rc = lanes_decode_run(e, run, prompts, n, K, LK, policy, require_block)) return rc;
 #if FNX_DS41
+        if (const int rc = lanes_decode_run(e, run, prompts, n, K, LK, policy, require_block, nullptr,
+                                            telemetry ? &*telemetry : nullptr)) return rc;
         if (fnx::env_int("FNX_DS41_CPU_TRACE_CALLS", 0) > 0) {
             if (e.in_flight()) throw std::runtime_error("lanes_decode: uncommitted tickets at pool report");
             fence_lane_cards(m.ds41_rt->plan.model, "lanes_decode: pool report drain");
             report_pool(e);
+            if (telemetry) telemetry->report(e, "ordinary", run_number);
         }
+#else
+        if (const int rc = lanes_decode_run(e, run, prompts, n, K, LK, policy, require_block)) return rc;
 #endif
     }
     return 0;
@@ -1947,6 +2009,7 @@ static int lanes_decode_sequence(int argc, char** argv) {
                 pid, model_load_s, plan.draft.owner, plan.draft.tap_card, plan.context, plan.lanes);
     for (const auto& card : model->cards)
         std::printf("lanes_decode_sequence model_instance=1 card=%d ff0=%d ff1=%d\n", card.dev, card.ff0, card.ff1);
+    const bool phase_timing = lane_phase_timing();
     for (size_t i = 0; i < policies.size(); ++i) {
         const auto policy = policies[i];
         const bool block = policy == fnx::BatchDrafts::block;
@@ -1955,6 +2018,8 @@ static int lanes_decode_sequence(int argc, char** argv) {
         std::printf("lanes_decode_sequence pid=%ld model_instance=1 arm=%zu policy=%s begin\n", pid, phase.arm, name);
         std::fflush(stdout);
         std::fprintf(stderr, "lanes_decode_sequence pid=%ld model_instance=1 arm=%zu policy=%s begin\n", pid, phase.arm, name);
+        std::optional<LaneDecodeTelemetry> telemetry;
+        if (phase_timing) telemetry.emplace();
         std::optional<fnx::Engine> engine;
         const auto setup = Clock::now();
         double setup_s;
@@ -1962,7 +2027,8 @@ static int lanes_decode_sequence(int argc, char** argv) {
         try {
             engine.emplace(*model, ctx, nl);
             setup_s = elapsed(setup);
-            rc = lanes_decode_run(*engine, run, prompts, (int) n, (int) K, (int) LK, policy, block, &phase);
+            rc = lanes_decode_run(*engine, run, prompts, (int) n, (int) K, (int) LK, policy, block, &phase,
+                                  telemetry ? &*telemetry : nullptr);
             if (engine->in_flight()) throw std::runtime_error("lanes_decode_sequence: uncommitted tickets at arm boundary");
         } catch (...) {
             // Also fence a partially constructed Engine before unwinding the shared Model. Never submit more tickets
@@ -1977,6 +2043,7 @@ static int lanes_decode_sequence(int argc, char** argv) {
             std::fprintf(stderr, "lanes_decode_sequence arm=%zu policy=%s cpu_pool_scope=service_epoch "
                          "gpu_pool_scope=engine admission_scope=model_cumulative\n", phase.arm, name);
             report_pool(*engine);
+            if (telemetry) telemetry->report(*engine, "sequence", phase.arm);
         }
         const auto release = Clock::now();
         // pool_attach on the next Engine joins the old service before resetting mailbox tags. The service uses the

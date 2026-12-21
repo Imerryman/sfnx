@@ -23,6 +23,9 @@
 #include "graph_capture.hpp"
 #include "pipe.hpp"
 #include "pipe_sched.hpp"
+#if FNX_DS41
+#include "ds41_verify_timing.hpp"
+#endif
 #if FNX_MODEL_STAGES
 #include "pipe.cuh"
 #endif
@@ -111,6 +114,11 @@ Engine::StageWin& Engine::stage_win(Ticket t) {
 
 Engine::StageWin& Engine::stage_launch(StageKind kind, const std::vector<int>& lanes_in, const std::vector<int>& counts_in,
                                        const std::vector<int>& tokens) {
+#if FNX_DS41
+    using Timing = ds41::VerifyTiming;
+    const bool timed = verify_timing_ && kind == SW_ROWS;
+    const auto submit_begin = timed ? Timing::Clock::now() : Timing::Clock::time_point{};
+#endif
     const std::string what = kind == SW_VERIFY ? "verify" : kind == SW_STEP ? "step" : "launch_rows";
     const std::vector<int> lanes = kind == SW_VERIFY ? std::vector<int>{cur_} : lanes_in;
     const int nl = (int) lanes.size();
@@ -329,7 +337,14 @@ Engine::StageWin& Engine::stage_launch(StageKind kind, const std::vector<int>& l
     StageWin& W = wins_[(size_t) slot];
     const auto l0 = std::chrono::steady_clock::now();
     stage_part(W, 0);
-    W.launch_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - l0).count();
+    const auto submitted = std::chrono::steady_clock::now();
+    W.launch_ms = std::chrono::duration<double, std::milli>(submitted - l0).count();
+#if FNX_DS41
+    if (timed) {
+        W.verify_submitted = submitted;
+        W.verify_submit_us = Timing::us(submit_begin, submitted);
+    }
+#endif
     return W;
 }
 
@@ -372,8 +387,19 @@ void Engine::stage_part(StageWin& w, int s) {
 }
 
 std::vector<int> Engine::stage_finish(StageWin& w) {
+#if FNX_DS41
+    using Timing = ds41::VerifyTiming;
+    const bool timed = verify_timing_ && w.kind == SW_ROWS;
+    const auto settle_begin = timed ? Timing::Clock::now() : Timing::Clock::time_point{};
+#endif
     if (w.finished) throw std::runtime_error("finish: ticket " + std::to_string(w.id) + " is finished already");
+#if FNX_DS41
+    const auto later_begin = timed ? Timing::Clock::now() : Timing::Clock::time_point{};
+#endif
     for (const PipeSched::Part& p : sched_->due(w.id)) stage_part(stage_win(p.first), p.second);
+#if FNX_DS41
+    const auto completion_begin = timed ? Timing::Clock::now() : Timing::Clock::time_point{};
+#endif
     SlotHost& H = slot_host_[(size_t) w.slot];
     unsigned err = 0;
     float gpu_ms = 0.f;
@@ -387,6 +413,9 @@ std::vector<int> Engine::stage_finish(StageWin& w) {
         gpu_ms = std::max(gpu_ms, ms);
         last_card_ms[c] = ms;
     }
+#if FNX_DS41
+    const auto completion_end = timed ? Timing::Clock::now() : Timing::Clock::time_point{};
+#endif
     sched_->finished(w.id);
     w.finished = true;
     out_slot_ = w.slot;
@@ -421,6 +450,16 @@ std::vector<int> Engine::stage_finish(StageWin& w) {
     } else {
         last_capture_ms = w.capture_ms;
         if (rec_on()) rec_line("R " + rec_ints(w.lanes) + " " + rec_ints(w.counts) + " " + rec_ints(w.tokens) + " " + rec_ints(out));
+#if FNX_DS41
+        if (timed) {
+            const auto settle_end = Timing::Clock::now();
+            verify_timing_->add_staged(w.id == sync_rows_ ? Timing::Path::sync : Timing::Path::grouped, T,
+                {w.verify_submit_us, Timing::us(w.verify_submitted, settle_begin),
+                 Timing::us(settle_begin, settle_end), Timing::us(later_begin, completion_begin),
+                 Timing::us(completion_begin, completion_end), w.capture_ms * 1000},
+                last_card_ms, stages());
+        }
+#endif
     }
     return out;
 }

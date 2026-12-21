@@ -26,6 +26,12 @@ struct Refused : std::runtime_error {
 };
 
 struct CardBuf;
+#if FNX_DS41
+namespace ds41 {
+struct PoolPhaseSnapshot;
+struct VerifyTiming;
+}
+#endif
 struct CardPool;
 
 // FNX_BATCH_DRAFTS: what a batched window carries besides each lane's next token: nothing (0: one row a lane,
@@ -129,6 +135,11 @@ public:
     // window by block, admission's swaps, since the last call (since_last) or the engine's start; "" when the tier is off
     std::string tier_line(bool since_last = true);
 #endif
+#if FNX_DS41
+    // Lab callers sample only after all expert-counter writers have completed.
+    ds41::PoolPhaseSnapshot pool_phase_snapshot() const;
+    void trace_verify(ds41::VerifyTiming* timing) { verify_timing_ = timing; }
+#endif
     void use_lane(int i);
     int lane() const { return cur_; }
     int lanes() const { return (int) lanes_.size(); }
@@ -223,6 +234,7 @@ public:
 private:
 #if FNX_DS41
     bool admission_prefill_ = false;
+    ds41::VerifyTiming* verify_timing_ = nullptr;
 #endif
     std::shared_ptr<BlockSource> block_source_; // ds41 WP11b; another family may attach its block source
     Model& m_;
@@ -360,6 +372,10 @@ private:
         std::vector<int> out;                  // each row's greedy token, once finished
         std::chrono::steady_clock::time_point t0;
         double embed_ms = 0, capture_ms = 0, launch_ms = 0;
+#if FNX_DS41
+        std::chrono::steady_clock::time_point verify_submitted;
+        double verify_submit_us = 0;
+#endif
     };
     struct SlotHost {                          // a slot's page-locked inputs and results
 #if FNX_DS41

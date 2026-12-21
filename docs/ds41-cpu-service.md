@@ -77,3 +77,24 @@ intervals can overlap. CPU mailbox time, GPU poll time and the device intervals
 describe different observations and cannot be combined into a critical-path
 partition. Publication-to-service queue delay and active kernel-only time
 are unavailable.
+
+A `ds41_phase_v1` block belongs to one Engine, with a one-based run or
+sequence arm ordinal. `ds41_phase_cpu_v1` gives service counters over each
+phase and trace retention at its closing boundary. `retention=zero` denotes
+an empty successful-dispatch range. `retention=overwritten` identifies loss
+of call records while the cumulative mailbox counters still cover the
+interval. `status=epoch_changed` or `status=counter_overflow` leaves the
+affected deltas unavailable. `ds41_phase_gpu_v1` reports the Engine's
+per-stage routing, cold picks and poll deltas. Phase snapshots leave
+the legacy tier report baselines untouched. `ds41_phase_end_v1` closes the block.
+
+`ds41_verify_host_v1` reports host-clock microseconds. `submit_us` includes
+host preparation and the first launch. `ticket_gap_us` spans launch return
+to finish entry for staged paths. `settle_us` includes both
+`later_submit_us` (the scheduler's due-stage submissions) and
+`completion_us` (the existing completion waits and event reads).
+`capture_us` is inside submission. The two graph buckets count windows
+and verified rows, including their anchors. `ds41_verify_device_v1`
+reports sums of per-window stage stream spans in device-clock milliseconds.
+On the serial single-stage path, input uploads can precede a cold capture,
+so the corresponding event span can include a host submission gap.

@@ -173,6 +173,12 @@ public:
         double max_us = 0;
     };
     Stats stats() const;
+    struct TraceCursor {
+        Stats stats;
+        size_t capacity;
+        uint64_t oldest, end;
+    };
+    TraceCursor trace_cursor() const;
     struct Call {
         uint32_t seq;
         int box, slot, layer, width, cold_entries, expert_rows, jobs;
@@ -202,6 +208,7 @@ private:
     Stats st_;
     std::vector<Call> trace_;
     uint64_t trace_end_ = 0;
+    TraceCursor trace_cursor_locked() const;
     std::vector<int> slots_;
     std::vector<uint8_t> seen_exp_;
     // the request being served, copied out of its slot before anything reads it (serve(): a card that gave up on a
