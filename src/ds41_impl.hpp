@@ -7,10 +7,56 @@
 #include "ds41_ring.cuh"
 #include "owned.hpp"
 #include "ds41_block.hpp"
+#include "tier_dev.hpp"
 #include <cuda_fp16.h>
 #include <vector>
 #include <map>
 namespace fnx {
+namespace ds41 {
+enum class AdmissionPhase { warmup, prefill, window, prefix, count };
+void pool_tick(Runtime&, AdmissionPhase, bool busy = false);
+
+class PoolWarmup {
+public:
+    explicit PoolWarmup(Runtime& rt);
+    ~PoolWarmup() noexcept;
+    PoolWarmup(const PoolWarmup&) = delete;
+    PoolWarmup& operator=(const PoolWarmup&) = delete;
+    void finish();
+private:
+    void finish_on_error() noexcept;
+    Runtime* rt_ = nullptr;
+};
+
+// Both the gate and the heat buffer keep their addresses for the lifetime of the graph.
+inline cudaError_t set_heat_pause(unsigned* paused, bool on, cudaStream_t stream) {
+    cudaStreamCaptureStatus capture;
+    const auto status = cudaStreamIsCapturing(stream, &capture);
+    if (status != cudaSuccess) return status;
+    // A failed window capture can unwind before EndCapture. Never add a gate write to that graph.
+    if (capture != cudaStreamCaptureStatusNone) return cudaErrorStreamCaptureUnsupported;
+    return cudaMemsetAsync(paused, on, sizeof(*paused), stream);
+}
+
+template<int K>
+__global__ void record_routes(const int* picks, const int* slots, unsigned* heat, const unsigned* paused,
+                              unsigned long long* stats, unsigned long long* ls, int rows) {
+    if (threadIdx.x) return;
+    const bool track_heat = *paused == 0;
+    unsigned cold = 0;
+    for (int i = 0; i < rows * K; ++i) {
+        const int e = picks[i];
+        if (track_heat) atomicAdd(heat + e, 1u);
+        cold += slots[e] < 0;
+    }
+    atomicAdd(stats + tier::S_CALLS, 1ull);
+    atomicAdd(stats + tier::S_PICKS, (unsigned long long) rows * K);
+    atomicAdd(stats + tier::S_COLD, (unsigned long long) cold);
+    atomicAdd(ls + tier::L_CALLS, (unsigned long long) rows);
+    atomicAdd(ls + tier::L_COLD, (unsigned long long) cold);
+}
+}  // namespace ds41
+
 // ds41 WP9d: shared ticket scheduling and stage output slots.
 #define FNX_MODEL_STAGES 1
 struct PipeLink;
@@ -43,7 +89,6 @@ struct CardBuf {
     int *topi=nullptr,*njobs=nullptr,*ncpu=nullptr,*cache_list=nullptr;
     unsigned *gmask=nullptr,*counter=nullptr,*err=nullptr;
     Job* jobs=nullptr;
-    int8_t* sh_q=nullptr; __half* sh_d=nullptr;
     ds41_attn::Row* desc=nullptr;
     DsLane* current=nullptr; DsLane active;
     int *ctl=nullptr,*pt=nullptr,*mrope=nullptr,*row_pos=nullptr,*pipe_seq=nullptr;

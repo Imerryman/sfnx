@@ -164,6 +164,12 @@ bin/ds41_kern_test: build/tool_ds41_kern_test.o build/ds41_kernels.o build/ds41_
 bin/ds41_pool_bounds_test: build/tool_ds41_pool_bounds_test.o
 	@mkdir -p bin
 	$(NVCC) $(NVFLAGS) -o $@ $^
+# The CPU-pool heat gate and its record graph on one card, without a model.
+DS41_BIN += bin/ds41_admission_graph_test
+DS41_GOALS += bin/ds41_admission_graph_test
+bin/ds41_admission_graph_test: build/tool_ds41_admission_graph_test.o
+	@mkdir -p bin
+	$(NVCC) $(NVFLAGS) -o $@ $^
 # ---- ds41 WP7 end
 # ds41 WP9: shared dense projections and sampler, independent of the model load.
 DS41_GOALS += bin/ds41_dense_test bin/ds41_ring_test bin/topk_test

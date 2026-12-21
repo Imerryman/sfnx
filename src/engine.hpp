@@ -221,6 +221,9 @@ public:
     double captures_ms = 0.0;
 
 private:
+#if FNX_DS41
+    bool admission_prefill_ = false;
+#endif
     std::shared_ptr<BlockSource> block_source_; // ds41 WP11b; another family may attach its block source
     Model& m_;
     int max_ctx_, pos_ = 0;

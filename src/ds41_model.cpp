@@ -4,6 +4,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <map>
 #include <set>
 #include <stdexcept>
@@ -15,6 +16,7 @@ namespace {
 const std::string P = "deepseek41.";   // the trunk's keys
 const std::string Q = "dflash.";       // DSpark's
 const std::string TABLE_ALL = "per_layer_token_embd.weight";   // Unsloth's Engram table, both layers' rows
+constexpr char SHARED_GATE[] = "ffn_gate_shexp.weight", SHARED_UP[] = "ffn_up_shexp.weight";
 
 constexpr int EG_LAYER[EG_LAYERS] = {1, 14};                    // ple.layers
 constexpr int KV_SOURCES[] = {2, 8, 14, 20};                    // attention.kv_source_layers
@@ -458,8 +460,8 @@ void block_tensors(Contract& c, const std::string& b, const Block& x, int layer,
     c.add(b + "ffn_gate_inp.weight", Ty::F32, {N, nexp}, Share::COPY, layer);
     c.add(b + "exp_probs_b.bias", Ty::F32, {nexp}, Share::COPY, layer);
     c.add(b + "exp_probs_b_vl.bias", Ty::F32, {nexp}, Share::COPY, layer, true);
-    c.add(b + "ffn_gate_shexp.weight", Ty::DENSE, {N, FF}, Share::FFB, layer);
-    c.add(b + "ffn_up_shexp.weight", Ty::DENSE, {N, FF}, Share::FFB, layer);
+    c.add(b + SHARED_GATE, Ty::DENSE, {N, FF}, Share::FFB, layer);
+    c.add(b + SHARED_UP, Ty::DENSE, {N, FF}, Share::FFB, layer);
     c.add(b + "ffn_down_shexp.weight", Ty::DENSE, {FF, N}, Share::FFB, layer);
     c.add(b + "ffn_gate_exps.weight", Ty::MXFP4, {N, FF, nexp}, Share::EXPERT, layer);
     c.add(b + "ffn_up_exps.weight", Ty::MXFP4, {N, FF, nexp}, Share::EXPERT, layer);
@@ -910,7 +912,7 @@ Plan plan(const Layout& main, const Layout* engram, const Layout* dspark, const 
             cp.fb0 = fb, cp.fb1 = fb + blocks[(size_t) k];
             fb = cp.fb1;
             for (int l = sp.lo; l < sp.hi; ++l)
-                for (const char* t : {"ffn_gate_shexp.weight", "ffn_up_shexp.weight", "ffn_down_shexp.weight"})
+                for (const char* t : {SHARED_GATE, SHARED_UP, "ffn_down_shexp.weight"})
                     cp.sliced += nbytes(main.tensors.at(name_of(l, t))) / FFB * (size_t) (cp.fb1 - cp.fb0);
             cp.expert = expert_layer / NEXP / FFB * (size_t) (cp.fb1 - cp.fb0);
             const double left = (double) cp.usable - (double) cp.dense() - (double) cp.keep;
@@ -1030,15 +1032,33 @@ LoadPlan load_plan(const Plan& p, const Gguf& g, int context, int lanes, const s
         const auto& c = p.cards[k];
         const auto& st = p.stages[c.stage];
         auto& m = out.memory[k];
+        auto add_dense = [&](const Tensor& t, const Want& w, bool stack_shared_up = false) {
+            auto s = slice_of(t, w, c);
+            s.stack_shared_up = stack_shared_up;
+            m.weights += s.bytes;
+            const auto pad = [](size_t bytes) { return (256 - bytes % 256) % 256; };
+            m.padding += t.type == T_Q8_0 ? pad(s.bytes / 34 * 32) + pad(s.bytes / 34 * 2) : pad(s.bytes);
+            out.slices[k].push_back(std::move(s));
+        };
         for (const auto& [name, w] : ct.w) {
             if (w.share == Share::EXPERT || (w.layer < 0 ? !st.head : w.layer < st.lo || w.layer >= st.hi)) continue;
             const Tensor* t = g.find(name);
             if (!t) continue;  // only the contract's optional VL bias
-            auto s = slice_of(*t, w, c);
-            m.weights += s.bytes;
-            const auto pad = [](size_t bytes) { return (256 - bytes % 256) % 256; };
-            m.padding += t->type == T_Q8_0 ? pad(s.bytes / 34 * 32) + pad(s.bytes / 34 * 2) : pad(s.bytes);
-            out.slices[k].push_back(s);
+            if (w.share == Share::FFB && t->type == T_Q8_0) {
+                const auto gate_name = name_of(w.layer, SHARED_GATE), up_name = name_of(w.layer, SHARED_UP);
+                if (name == gate_name) {
+                    const Tensor* up = g.find(up_name);
+                    if (up && up->type == T_Q8_0) {
+                        add_dense(*t, w, true);
+                        add_dense(*up, ct.w.at(up_name));
+                        continue;
+                    }
+                } else if (name == up_name) {
+                    const Tensor* gate = g.find(gate_name);
+                    if (gate && gate->type == T_Q8_0) continue;
+                }
+            }
+            add_dense(*t, w);
         }
         // Packed pages are replicated within each stage, including sources received across the stage boundary.
         std::set<int> sources(st.rows_from.begin(), st.rows_from.end());
@@ -1165,21 +1185,8 @@ std::vector<ColdRange> cold_ranges(const LoadPlan& p, const Gguf& g, int stage) 
             }
     return out;
 }
-}  // namespace fnx::ds41
-
-#ifdef FNX_DS41_LOADER
-#include <cuda_runtime.h>
-#include "ds41_attn.hpp"
-static_assert(sizeof(fnx::ds41_attn::Window) == 544 && sizeof(fnx::ds41_attn::Compressed) == 288 && sizeof(fnx::ds41_attn::IndexKey) == 68);
-#include "quant_host.hpp"
-#include <cstring>
-namespace fnx::ds41 {
 namespace {
-void gpu_check(cudaError_t e, const char* what) {
-    if (e != cudaSuccess) throw std::runtime_error(std::string(what) + ": " + cudaGetErrorString(e));
-}
-std::vector<uint8_t> file_slice(const Gguf& g, const Slice& s) {
-    const auto& t = g.t(s.name);
+std::vector<uint8_t> file_slice(const Tensor& t, const Slice& s) {
     const auto ti = type_info(t.type);
     if (s.r0 < 0 || s.rows < 1 || s.r0 + s.rows > t.ne[1] || s.c0 < 0 || s.cols < 1 || s.c0 + s.cols > t.ne[0] || s.c0 % ti.block ||
         s.cols % ti.block || s.expert < -1 || s.expert >= t.ne[2])
@@ -1191,6 +1198,79 @@ std::vector<uint8_t> file_slice(const Gguf& g, const Slice& s) {
     for (int r = 0; r < s.rows; ++r)
         std::memcpy(h.data() + (size_t)r * rb, t.data + (s.expert < 0 ? 0 : (size_t)s.expert * eb) + (s.r0 + r) * t.row_bytes() + cb, rb);
     return h;
+}
+struct Q8Planes {
+    std::vector<uint8_t> q, d;
+    explicit Q8Planes(const std::vector<uint8_t>& h) : q(h.size() / 34 * 32), d(h.size() / 34 * 2) {
+        for (size_t b = 0; b < h.size() / 34; ++b) {
+            std::memcpy(d.data() + b * 2, h.data() + b * 34, 2);
+            std::memcpy(q.data() + b * 32, h.data() + b * 34 + 2, 32);
+        }
+    }
+};
+}  // namespace
+
+std::array<DeviceTensor, 2> load_shared_q8(const Tensor& gate, const Slice& gs, const Tensor& up, const Slice& us,
+                                          const std::function<void*(size_t)>& reserve,
+                                          const std::function<void(void*, const void*, size_t)>& upload) {
+    const size_t qbytes = size_t(gs.rows) * N, dbytes = qbytes / 16;
+    if (!gs.stack_shared_up || us.stack_shared_up || gs.name != name_of(gs.layer, SHARED_GATE) ||
+        us.name != name_of(gs.layer, SHARED_UP) || gs.layer != us.layer || gs.expert != -1 || us.expert != -1 ||
+        gate.type != T_Q8_0 || up.type != T_Q8_0 || gs.r0 != us.r0 || gs.rows != us.rows ||
+        gs.r0 < 0 || gs.r0 % 32 || gs.rows <= 0 || gs.rows % 32 || gs.rows > FF || gs.r0 > FF - gs.rows ||
+        gs.c0 || us.c0 || gs.cols != N || us.cols != N || gs.bytes != qbytes + dbytes || us.bytes != gs.bytes ||
+        qbytes % 256 || dbytes % 256)
+        throw std::runtime_error("ds41: invalid shared gate/up stack: " + gs.name + ", " + us.name);
+
+    // The FF slice consists of 32-row blocks. Each half of each plane is already arena-aligned.
+    auto* q = static_cast<uint8_t*>(reserve(2 * qbytes));
+    auto* d = static_cast<uint8_t*>(reserve(2 * dbytes));
+    auto put = [&](const Tensor& t, const Slice& s, uint8_t* codes, uint8_t* scales) {
+        const Q8Planes h(file_slice(t, s));
+        upload(codes, h.q.data(), qbytes);
+        upload(scales, h.d.data(), dbytes);
+        return DeviceTensor{s, T_Q8_0, nullptr, codes, scales};
+    };
+    return {put(gate, gs, q, d), put(up, us, q + qbytes, d + dbytes)};
+}
+
+void require_shared_q8_stack(const LoadedCard& card, const DeviceTensor& gate, const DeviceTensor& up, int layer, int row0, int rows) {
+    const auto names = [&] { return gate.slice.name + ", " + up.slice.name; };
+    if (gate.type != T_Q8_0 || up.type != T_Q8_0 || !gate.slice.stack_shared_up || up.slice.stack_shared_up)
+        throw std::runtime_error("ds41: shared expert requires a packed Q8_0 gate/up pair: " + names());
+    if (rows <= 0 || rows > FF || rows % 32 || row0 < 0 || row0 > FF - rows || row0 % 32)
+        throw std::runtime_error("ds41: invalid shared expert FF split: " + names());
+    const size_t qbytes = size_t(rows) * N, dbytes = qbytes / 16;
+    const auto matches = [&](const Slice& s) {
+        return s.layer == layer && s.expert == -1 && s.r0 == row0 && s.rows == rows &&
+               s.c0 == 0 && s.cols == N && s.bytes == qbytes + dbytes;
+    };
+    if (!matches(gate.slice) || !matches(up.slice) || gate.p || up.p)
+        throw std::runtime_error("ds41: invalid shared expert gate/up slices: " + names());
+
+    // Compare device addresses without forming pointers outside an allocation.
+    const auto base = reinterpret_cast<uintptr_t>(card.arena);
+    const auto q = reinterpret_cast<uintptr_t>(gate.q), d = reinterpret_cast<uintptr_t>(gate.d);
+    const auto uq = reinterpret_cast<uintptr_t>(up.q), ud = reinterpret_cast<uintptr_t>(up.d);
+    const auto in_arena = [&](uintptr_t addr, size_t bytes) {
+        return addr >= base && addr - base <= card.used && bytes <= card.used - (addr - base);
+    };
+    if (!base || q % 16 || d % alignof(uint16_t) || !in_arena(q, 2 * qbytes) || !in_arena(d, 2 * dbytes) ||
+        uq < q || uq - q != qbytes || ud < d || ud - d != dbytes ||
+        (q <= d ? d - q < 2 * qbytes : q - d < 2 * dbytes))
+        throw std::runtime_error("ds41: invalid shared expert gate/up planes: " + names());
+}
+}  // namespace fnx::ds41
+
+#ifdef FNX_DS41_LOADER
+#include <cuda_runtime.h>
+#include "ds41_attn.hpp"
+static_assert(sizeof(fnx::ds41_attn::Window) == 544 && sizeof(fnx::ds41_attn::Compressed) == 288 && sizeof(fnx::ds41_attn::IndexKey) == 68);
+#include "quant_host.hpp"
+namespace fnx::ds41 {
+namespace {
+void gpu_check(cudaError_t e, const char* what) {
+    if (e != cudaSuccess) throw std::runtime_error(std::string(what) + ": " + cudaGetErrorString(e));
 }
 void* alloc(LoadedCard& c, size_t bytes, const void* h = nullptr) {
     const size_t rounded = (bytes + 255) / 256 * 256;
@@ -1231,21 +1311,27 @@ CardLoader::CardLoader(const LoadPlan& p, const Gguf& g, int stage, const std::v
             if (c.memory.total() > c.free_before) throw std::runtime_error("ds41 load: plan exceeds free device memory");
             gpu_check(cudaMalloc(&c.arena, c.memory.total()), "ds41 card arena");
             c.allocations.push_back(c.arena);
-            for (const auto& s : p.slices[c.logical]) {
+            const auto& slices = p.slices[c.logical];
+            for (size_t j = 0; j < slices.size(); ++j) {
+                const auto& s = slices[j];
                 const auto& t = g.t(s.name);
-                auto h = file_slice(g, s);
+                if (s.stack_shared_up) {
+                    const auto& up = slices.at(++j);
+                    auto gu = load_shared_q8(t, s, g.t(up.name), up, [&](size_t bytes) { return alloc(c, bytes); },
+                                             [](void* dst, const void* src, size_t bytes) {
+                                                 gpu_check(cudaMemcpy(dst, src, bytes, cudaMemcpyHostToDevice), "ds41 upload");
+                                             });
+                    for (auto& view : gu) c.tensors.push_back(std::move(view));
+                    continue;
+                }
+                auto h = file_slice(t, s);
                 DeviceTensor dt;
                 dt.slice = s;
                 dt.type = t.type;
                 if (t.type == T_Q8_0) {
-                    const size_t blocks = h.size() / 34;
-                    std::vector<uint8_t> q(blocks * 32), d(blocks * 2);
-                    for (size_t b = 0; b < blocks; ++b) {
-                        std::memcpy(d.data() + b * 2, h.data() + b * 34, 2);
-                        std::memcpy(q.data() + b * 32, h.data() + b * 34 + 2, 32);
-                    }
-                    dt.q = alloc(c, q.size(), q.data());
-                    dt.d = alloc(c, d.size(), d.data());
+                    const Q8Planes split(h);
+                    dt.q = alloc(c, split.q.size(), split.q.data());
+                    dt.d = alloc(c, split.d.size(), split.d.data());
                 } else {
                     if (t.type == T_BF16) {
                         for (size_t b = 0; b < h.size(); b += 2) {
@@ -1309,10 +1395,11 @@ void CardLoader::verify(const Gguf& g) const {
         for (const auto& dt : c.tensors) {
             // Check first, middle and final rows against freshly sliced mmap bytes. Q8 codes/scales are reinterleaved.
             const auto& s = dt.slice;
-            auto expected = file_slice(g, s);
+            const auto& t = g.t(s.name);
+            auto expected = file_slice(t, s);
             const auto ti = type_info(dt.type);
             const size_t rb = (size_t)s.cols / ti.block * ti.bytes;
-            if (g.t(s.name).type == T_BF16)
+            if (t.type == T_BF16)
                 for (size_t b = 0; b < expected.size(); b += 2) {
                     uint16_t v;
                     std::memcpy(&v, expected.data() + b, 2);
