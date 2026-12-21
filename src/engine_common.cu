@@ -1166,14 +1166,9 @@ std::vector<int> Engine::verify_rows(const std::vector<int>& lanes, const std::v
     using Timing = ds41::VerifyTiming;
     const auto submit_begin = verify_timing_ ? Timing::Clock::now() : Timing::Clock::time_point{};
 #endif
-    const int nl = (int) lanes.size();
-    if (nl < 1 || (int) counts.size() != nl) throw std::runtime_error("verify_rows: one lane or more, a row count each");
-    int T = 0;
-    for (int k : counts) {
-        if (k < 1) throw std::runtime_error("verify_rows: a lane with no rows");
-        T += k;
-    }
-    if (T > MAXT || (int) tokens.size() != T) throw std::runtime_error("verify_rows: at most MAXT rows in all, a token each");
+    if (lanes.empty() || counts.size() != lanes.size()) throw std::runtime_error("verify_rows: one lane or more, a row count each");
+    const int T = checked_row_count(counts, tokens.size(), "verify_rows");
+    const int nl = (int) lanes.size();  // <= T
     if (!pending_.empty() || !rows_pending_.lanes.empty()) throw std::runtime_error("verify_rows: the last window is not committed");
     for (int i = 0; i < nl; ++i) {
         if (lanes[i] < 0 || lanes[i] >= (int) lanes_.size()) throw std::runtime_error("verify_rows: no lane " + std::to_string(lanes[i]));
