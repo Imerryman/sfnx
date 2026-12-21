@@ -268,6 +268,58 @@ void test_shared_load(Plan p4, Plan p6) {
     }
 }
 
+void test_device_staging(Plan p, const Layout& main) {
+    const auto expect = [](bool ok, const char* msg) { ++checks; if (!ok) failed(msg); };
+    const auto refuses = [&](const auto& f, const char* msg) {
+        bool rejected = false;
+        try { f(); } catch (const std::runtime_error& e) { rejected = std::strstr(e.what(), msg) != nullptr; }
+        expect(rejected, msg);
+    };
+    expect(device_staging_plan(nullptr, true, nullptr) == DeviceStaging::keep &&
+               device_staging_plan("0", false, "fast") == DeviceStaging::keep, "flag-off device staging");
+    const auto mode = device_staging_plan("1", true, nullptr);
+    expect(mode == DeviceStaging::omit_for_ordinary_pool && device_staging_plan("1", true, "simple") == mode,
+           "ordinary full pool can omit staging");
+    for (const char* bad : {"", "01", "2", "true"})
+        refuses([&] { device_staging_plan(bad, true, nullptr); }, "0 or 1");
+    refuses([&] { device_staging_plan("1", false, nullptr); }, "requires the full DS41 CPU pool");
+    for (const char* bad : {"", "fast", "unknown"})
+        refuses([&] { device_staging_plan("1", true, bad); }, "ordinary prefill");
+
+    constexpr size_t staging = size_t(512) << 20;
+    for (auto& c : p.cards) c.usable -= size_t(1) << 30;
+    const auto before = load_plan(p, main, 4096, 6);
+    const auto after = load_plan(p, main, 4096, 6, {}, -1, 0, mode);
+    for (size_t k = 0; k < p.cards.size(); ++k) {
+        const auto& a = before.memory[k];
+        const auto& b = after.memory[k];
+        const auto& c = before.model.cards[k];
+        const auto& st0 = before.model.stages[c.stage];
+        const auto& st1 = after.model.stages[c.stage];
+        expect(a.staging == staging && b.staging == 0, "the plan omits exactly the staging region");
+        expect(a.weights == b.weights && a.pages == b.pages && a.rings == b.rings && a.scratch == b.scratch &&
+                   a.padding == b.padding && c.usable == after.model.cards[k].usable, "other arena regions and headroom");
+        expect(st1.resident > st0.resident && b.experts - a.experts == size_t(st1.resident - st0.resident) * c.expert &&
+                   b.total() <= c.usable, "released bytes buy stage-wide resident slots within each card's budget");
+        for (const auto* m : {&a, &b})
+            std::printf("ds41 plan card %zu staging %zu: weights=%zu experts=%zu pages=%zu rings=%zu scratch=%zu padding=%zu"
+                        " total=%zu usable=%zu residents=%lld\n",
+                        k, m->staging, m->weights, m->experts, m->pages, m->rings, m->scratch, m->padding,
+                        m->total(), c.usable, (long long)(m == &a ? st0.resident : st1.resident));
+    }
+    // The same stage cannot buy a slot until its tightest card can fit all three matrices of one expert.
+    constexpr int limiting_card = 0;
+    const auto& m = after.memory[limiting_card];
+    const size_t fixed = m.total() - m.experts;
+    p.cards[limiting_card].usable = fixed + p.cards[limiting_card].expert - 1;
+    refuses([&] { load_plan(p, main, 4096, 6); }, "fixed buffers exceed usable VRAM on logical CUDA 0");
+    expect(load_plan(p, main, 4096, 6, {}, -1, 0, mode).model.stages[0].resident == 0, "one byte short of a slot");
+    ++p.cards[limiting_card].usable;
+    const auto boundary = load_plan(p, main, 4096, 6, {{0, 7}}, -1, 0, mode);
+    expect(boundary.model.stages[0].resident == 1 && boundary.resident[0][7] &&
+               boundary.memory[limiting_card].total() == p.cards[limiting_card].usable, "one complete ranked slot fits exactly");
+}
+
 void test_draft_placement(Plan p, const Layout& main, const Plan& no_draft) {
     const auto expect = [](bool ok, const char* msg) { ++checks; if (!ok) failed(msg); };
     const auto refuses = [&](const auto& f, const char* msg) {
@@ -321,6 +373,16 @@ void test_draft_placement(Plan p, const Layout& main, const Plan& no_draft) {
         const auto short_load = load_plan(p, main, 1024, 1, {}, owner, scratch);
         expect(d.buffers - short_load.draft.buffers == 5 * DS_BLOCKS * (DS_RING * DS_WINDOW_BYTES + sizeof(void*)) &&
                    load.memory[owner].pages > short_load.memory[owner].pages, "draft rings scale by lane and target pages by context");
+        if (owner == 0) {
+            const auto ordinary = load_plan(p, main, 4096, 6, {}, owner, scratch, DeviceStaging::omit_for_ordinary_pool);
+            expect(ordinary.draft.reserve() == d.reserve() && ordinary.draft.tap_card == d.tap_card, "same remote draft reserve");
+            for (int k = 0; k < 6; ++k) {
+                const auto& original = load.model.cards[k];
+                const auto& card = ordinary.model.cards[k];
+                expect(card.fb0 == original.fb0 && card.fb1 == original.fb1 && card.keep + load.memory[k].staging == original.keep,
+                       "ordinary staging credit preserves remote DSpark FF partition");
+            }
+        }
     }
     auto tight = p;
     const auto d = dspark_placement(tight, 4, 6, scratch);
@@ -358,6 +420,7 @@ int main() {
         // the three files, on four cards and on four plus two; DSpark is optional
         const Plan p4 = passes("the three files on 4 cards", us, &me, &ds, one);
         const Plan p6 = passes("the three files on 4+2 cards", us, &me, &ds, two);
+        test_device_staging(fnx::NCARD == 4 ? p4 : p6, us);
         test_draft_placement(p6, us, plan(us, &me, nullptr, two));
         test_shared_load(p4, p6);
         passes("without DSpark on 4 cards", us, &me, nullptr, one);
