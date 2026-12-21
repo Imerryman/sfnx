@@ -253,9 +253,9 @@ void Session::read(const std::vector<int>& prompt, GenStats& st, const std::func
         if (end > pos) {
             std::vector<int> seg(prompt.begin() + pos, prompt.begin() + end);
 #if FNX_DS41
-            // Preserve the absence of a callback in non-interruptible reads.
-            // A server with progress handling keeps every existing boundary.
-            if (!progress) e_.on_prefill_chunk = nullptr;
+            // A submission hook requires a callable boundary even if it
+            // declines this chunk and the caller omitted progress.
+            if (!progress && !e_.on_prefill_submitted) e_.on_prefill_chunk = nullptr;
             else
 #endif
             e_.on_prefill_chunk = [&, pos](int done) {

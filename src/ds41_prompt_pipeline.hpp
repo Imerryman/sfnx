@@ -3,6 +3,7 @@
 // inference and its predecessor can only be committed whole.
 #pragma once
 #include "ds41_prefill_plan.hpp"
+#include "pipe.hpp"
 #include <vector>
 
 namespace fnx::ds41 {
@@ -15,6 +16,16 @@ inline bool prompt_pipeline_option(bool full_pool) {
         env_int("FNX_GRAPH_SLOTS", 3) < 2)
         throw std::runtime_error("FNX_DS41_PROMPT_PIPELINE: need 1, six-card frozen CPU, ordinary prefill, no overlap hook, >=2 graphs");
     return true;
+}
+
+// Loader only, before any scheduler lookup. Both stages() and stage_slots()
+// cache their first result. An explicit FNX_STAGES still takes precedence.
+inline const StageTable& prompt_stage_table(bool pipeline) {
+    stages_default() = NCARD == 6 ? "0-3:0-27,4-5:27-40" : "";
+    const auto& table = stages();
+    if (pipeline && (table.n != 2 || stage_slots() < 2))
+        throw std::runtime_error("ds41: prompt pipeline requires two stages and at least two slots");
+    return table;
 }
 
 inline int chained_windows(bool enabled, bool progress, bool submitted, bool dump, size_t n, int width) {

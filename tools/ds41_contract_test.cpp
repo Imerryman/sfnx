@@ -744,6 +744,22 @@ void test_prompt_pipeline() {
     setenv("FNX_TIER_ADMIT", "0", 1);
     setenv("FNX_GRAPH_SLOTS", "2", 1);
     require(prompt_pipeline_option(true), "two graph buckets");
+    if (fnx::NCARD == 6) {
+        unsetenv("FNX_STAGES");
+        unsetenv("FNX_STAGE_SLOTS");
+        require(fnx::stages_default().empty(), "expected a fresh stage default");
+        for (auto width : {"16", "32"}) {
+            setenv("FNX_DS41_PROMPT_ROWS", width, 1);
+            require(prompt_width_option(true) == std::atoi(width), "prompt width before loader");
+            const auto& t = prompt_stage_table(prompt_pipeline_option(true));
+            require(&t == &fnx::stages() && fnx::nstages() == 2 && fnx::stage_slots() == 2 &&
+                    t.st[0].c0 == 0 && t.st[0].nc == 4 && t.st[0].lo == 0 && t.st[0].hi == 27 &&
+                    t.st[1].c0 == 4 && t.st[1].nc == 2 && t.st[1].lo == 27 && t.st[1].hi == 40,
+                    "unset FNX_STAGES must initialize and retain the 4+2 table before validation");
+        }
+        unsetenv("FNX_DS41_PROMPT_ROWS");
+        std::puts("DS41 prompt loader default 4+2 and two slots at widths 16/32: PASS");
+    }
     unsetenv(mode);
     unsetenv("FNX_GRAPH_SLOTS");
     unsetenv("FNX_TIER_ADMIT");
