@@ -19,6 +19,7 @@ import time
 RECORDER_SOURCE = "0d4879e4f672346049018adf31335b922e843e86"
 ANALYZER_SOURCE = "33832f1e6253cae70b7cd7158e8d6a6dcdf6b8a3"
 NATIVE_SOURCE = "184353bf63f5728b66dc9a2d4d824c15a34a5f25"
+PUBLICATION_SHA = "a6b31f0da258d6f6be5e99116a4e1c0bf9739c7c7d8e03c14ead5d6ef452ccb9"
 IMAGE = "sha256:08191631914678879d05f1951e050226d05f172ad5ef955cf669947c552414a7"
 LIBRARIES = {
     "/sealed-trace/libcupti_capture.so": "299d8528e67eb551b34a7ff4282231e3e7fe91645b7c3d81d943201f3ca9a7b0",
@@ -30,9 +31,12 @@ TRACE_ENV = {
     "SFNX_CUDA_TRACE_MS": "6000",
 }
 R5 = Path("/benchmark")
+OWNERSHIP = Path("/ownership")
+PUBLICATION = Path("/publication")
 R5_FILES = {
     "benchmark.py": "0e4e6090785069260c53985ed8ed1e3db630f8fdbd4824a6ea5f5e1d31699db8",
     "benchmark-weights.py": "1bf9d3a70520b28068ec59acf3f58eb9dad336a25fa08c32fb5ad3ad9186450f",
+    "migration-pins.txt": "4eb6f0169b06bbc5028ae2a5d16574153cff7448161e93193605ed6412f03cb7",
     "migration-compare.py": "4406ef9f618b68e7406610348050c40cb2592aae325d9d3a2b9b0bb6912606d5",
     "migration_inputs.py": "a59d2aa4c8e6c3c6a2d811b495fb65d3e77cfe75643eea2714044be610032f3e",
     "migration_session.py": "59b7b123722b72b99dc0d49f6651ebeea8d3499cb790955f9220feeef840989c",
@@ -48,6 +52,9 @@ OUTPUT_TOKENS = 64
 CASES = ("first", "uncached-1", "uncached-2")
 WORK_S = 900
 TEARDOWN_S = 60
+EXIT_S = 6
+RESTORE_S = 360
+ADMISSION_S = 60
 REQUEST_S = 18
 CAPTURE_NS = 6_000_000_000
 FINALIZE_S = 11
@@ -72,6 +79,16 @@ def clean_environment(env):
     require(not any(key in env for key in (*TRACE_ENV, "CUDA_INJECTION32_PATH", "NVTX_INJECTION64_PATH",
                                            "LD_PRELOAD", "LD_AUDIT", "CUDA_PROFILE")),
             "trace or loader options are already inherited")
+
+
+def verify_r5_mounts():
+    with Path("/proc/self/mountinfo").open() as stream:
+        mounts = [line.split() for line in stream]
+    for name in R5_FILES:
+        path = R5 / name
+        options = [row[5].split(",") for row in mounts if row[4] == str(path)]
+        require(len(options) == 1 and "ro" in options[0] and stat.S_ISREG(path.lstat().st_mode),
+                f"missing exact read-only R5 file bind: {path}")
 
 
 def load_r5(path=R5):
@@ -266,7 +283,7 @@ class Recording:
         require((row["status"] == "PARTIAL" and size is None) or
                 (type(size) is int and 0 < size <= 128 << 20 and size == self.file.stat().st_size),
                 "terminal acknowledgment and trace size differ")
-        return row
+        return row | {"receipt_sha256": sha256(raw).hexdigest()}
 
 
 def request_gate(benchmark, session, ack, dispatch, *, min_remaining_ns=0):
@@ -347,23 +364,84 @@ def verify_phase_paths(queue, evidence, trace):
     require(all(file_sha(Path(path)) == digest for path, digest in LIBRARIES.items()), "sealed profiler library changed")
 
 
+def verify_admission(queue, receipt, run_id):
+    expected = queue.inputs.UUIDS.split(",")
+    require(isinstance(receipt, dict), "invalid parent admission object")
+    digest = receipt.get("native_manifest_sha256")
+    require(type(receipt.get("schema")) is int and
+            (receipt["schema"], receipt.get("run"), receipt.get("arm"), receipt.get("image"),
+             receipt.get("native_source"), receipt.get("publication_sha256")) ==
+            (1, run_id, ARM, IMAGE, NATIVE_SOURCE, PUBLICATION_SHA) and
+            isinstance(digest, str) and HEX.fullmatch(digest),
+            "parent admission differs from the sealed phase")
+    require(receipt.get("runner_sha256") == file_sha(Path(__file__)) and
+            receipt.get("profiler_libraries") == LIBRARIES,
+            "parent admission does not bind the sealed phase runner and libraries")
+    require(receipt.get("boot_id") == Path("/proc/sys/kernel/random/boot_id").read_text().strip() and
+            receipt.get("namespaces") == clock_identity(Path("/proc/self")),
+            "parent admission belongs to a different boot or candidate namespace")
+    require(len(expected) == len(set(expected)) == 6 and receipt.get("cuda_uuid_order") == expected and
+            os.environ.get("CUDA_VISIBLE_DEVICES") == queue.inputs.UUIDS and
+            os.environ.get("CUDA_DEVICE_ORDER") == "PCI_BUS_ID", "parent admission or inherited CUDA order differs")
+    idle = receipt.get("idle")
+    require(isinstance(idle, dict) and isinstance(idle.get("memory"), str) and
+            isinstance(idle.get("compute_apps"), str), "missing parent idle observation")
+    rows = sorted(line.replace(" ", "").split(",") for line in idle["memory"].splitlines())
+    require(idle.get("idle") is True and rows == sorted([[uuid, "0"] for uuid in expected]) and
+            not idle["compute_apps"].strip(), "parent admission does not show all six GPUs idle")
+
+    issued, host, payload, cutoff = (receipt.get(name) for name in ("issued_monotonic_ns",
+                                     "host_term_monotonic_ns", "payload_term_monotonic_ns", "cutoff_monotonic_ns"))
+    require(all(type(value) is int and 0 < value < 2**63 for value in (issued, host, payload, cutoff)),
+            "invalid parent watchdog clocks")
+    now = time.monotonic_ns()
+    require(0 <= now - issued < ADMISSION_S * 10**9 and issued < min(host, payload) and
+            max(host, payload) <= cutoff - RESTORE_S * 10**9,
+            "stale parent admission or watchdog leaves insufficient restore reserve")
+    teardown = min(host, payload) - EXIT_S * 10**9
+    work = teardown - TEARDOWN_S * 10**9
+    require(work - now >= WORK_S * 10**9, "parent watchdog leaves insufficient phase work budget")
+    return work, teardown
+
+
+def read_admission(queue, run_id):
+    ownership = importlib.import_module("overnight_predecessor")
+    require(OWNERSHIP.is_dir(), "parent admission mount is missing")
+    ownership.metadata(OWNERSHIP, 0, 0o755, directory=True)
+    queue.inputs.readonly_mount(OWNERSHIP)
+    try:
+        raw = ownership.capped_file(OWNERSHIP / "trace-admission.json", 0, 0o644)
+    except FileNotFoundError as exc:
+        raise ValueError("root trace admission receipt is missing") from exc
+    receipt = json.loads(raw)
+    work, teardown = verify_admission(queue, receipt, run_id)
+    return receipt, sha256(raw).hexdigest(), work, teardown
+
+
+def verified_publication(queue, receipt):
+    inputs = queue.inputs
+    inputs.readonly_mount(PUBLICATION)
+    pins = inputs.pin_file(R5 / "migration-pins.txt")
+    require(pins[3] == PUBLICATION_SHA, "wrong R5 publication pin")
+    tree, head, digest = inputs.publication(PUBLICATION, pins)["optimized-ds6"]
+    require((tree, head, digest) == (queue.TREE, NATIVE_SOURCE, receipt["native_manifest_sha256"]),
+            "parent admission does not bind the optimized native publication")
+    return inputs.check_tree("optimized-ds6", tree, head, digest, cpu=False)
+
+
 def run(queue, args):
     benchmark, inputs = queue.benchmark, queue.inputs
     clean_environment(os.environ)
     require(os.geteuid() != 0, "capture phase runs as the native UID")
-    must_finish = args.work_deadline_ns / 1e9
-    require(must_finish - time.monotonic() >= WORK_S and
-            args.teardown_deadline_ns - args.work_deadline_ns >= TEARDOWN_S * 10**9,
-            "parent deadline does not cover one startup, the capture phase and teardown")
+    receipt, admission_sha, work_deadline, teardown_deadline = read_admission(queue, args.run)
+    require(os.environ.get("DS41_GPU_UUIDS") == inputs.UUIDS, "R5 idle-check device list differs")
     evidence, trace = benchmark.OUT, benchmark.OUT / "trace-output"
     verify_phase_paths(queue, evidence, trace)
+    files = verified_publication(queue, receipt)
     tree = queue.TREE
-    require((tree / "source.head").read_text().strip() == NATIVE_SOURCE and
-            file_sha(tree / "SHA256SUMS") == args.native_manifest_sha256, "wrong sealed reference publication")
-    files = inputs.entries(tree / "SHA256SUMS")
     cfg, plan, _, env = queue.frozen_inputs()
     env |= queue.CONTROLS[ARM] | {"CUDA_VISIBLE_DEVICES": inputs.UUIDS}
-    require(os.environ["DS41_GPU_UUIDS"] == inputs.UUIDS and env["FNX_TIER_ADMIT"] == "0", "frozen CUDA order or admission differs")
+    require(env["FNX_TIER_ADMIT"] == "0", "frozen admission profile differs")
     clean_environment(env)
     directory = evidence / ARM
     directory.mkdir(mode=0o700)
@@ -371,20 +449,35 @@ def run(queue, args):
     cfg = cfg | {"log": str(directory / "engine.log")}
     benchmark.save(config, cfg)
     plan |= {"max_tokens": OUTPUT_TOKENS}
+    # Reuse R5's six-card memory/compute-app check immediately before spawn.
+    latest = min(receipt["issued_monotonic_ns"] + ADMISSION_S * 10**9, work_deadline - WORK_S * 10**9)
+    require(time.monotonic_ns() < latest, "parent admission or startup reserve expired before idle check")
+    benchmark.require_idle(directory, deadline=latest / 1e9)
+    require(time.monotonic_ns() < latest, "parent admission or startup reserve expired after idle check")
+    parent = Path("/proc/self")
+    session_module = importlib.import_module("migration_session")
+    benchmark.save(directory / "phase-admission.json", {
+        "parent": os.getpid(), "parent_start_ticks": session_module.proc_start(parent)[2],
+        "root_receipt_sha256": admission_sha, "config_sha256": file_sha(config), "run": args.run,
+        "work_deadline_ns": work_deadline, "teardown_deadline_ns": teardown_deadline,
+        "native_manifest_sha256": receipt["native_manifest_sha256"],
+    })
+    must_finish = work_deadline / 1e9
     observer = queue.Observer(directory)
-    observer.mark("prelaunch", arm=ARM)
-    observer.start()
     session = recording = None
     status = {"status": "PARTIAL", "performance_eligible": False, "overhead_eligible": False,
-              "control_mode": "injection_loaded_unarmed", "capture": None, "cases": {}}
+              "control_mode": "injection_loaded_unarmed", "cases": {}}
     try:
+        observer.mark("prelaunch", arm=ARM)
+        require(time.monotonic_ns() < latest, "parent admission or startup reserve expired before frontend spawn")
         with (directory / "frontend.log").open("xb") as log:
             server = subprocess.Popen([sys.executable, "-IB", str(Path(__file__).resolve()), "serve",
-                                       str(config), str(directory / "native.ipc")], cwd=tree, env=env,
+                                       str(config), str(directory / "native.ipc"), args.run], cwd=tree, env=env,
                                       stdin=subprocess.PIPE, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
         session = queue.Session(directory, server, tree, cfg, env)
         session.environment |= TRACE_ENV
         observer.bind_frontend(server.pid)
+        observer.start()
         observer.mark("startup", arm=ARM)
         ready_limit = min(time.monotonic() + queue.STARTUP, must_finish - 200)
         ready = benchmark.ready(server, plan, ready_limit, directory, periodic=False)
@@ -403,7 +496,8 @@ def run(queue, args):
             "run": args.run, "native_source": NATIVE_SOURCE, "image_expected": IMAGE,
             "native_executable": os.readlink(proc / "exe"),
             "native_start_receipt_sha256": file_sha(directory / "native-start.json"),
-            "native_manifest_sha256": args.native_manifest_sha256, "native_sha256": files["bin/sfnx"],
+            "native_manifest_sha256": receipt["native_manifest_sha256"], "native_sha256": files["bin/sfnx"],
+            "root_admission_receipt_sha256": admission_sha,
             "profile_sha256": json_sha({"control": queue.CONTROLS[ARM], "config": files["isolated.json"],
                                         "plan": files["benchmark-plan.json"], "output_tokens": OUTPUT_TOKENS}),
             "expert_profile_sha256": files[inputs.ROUTE], "model_file_manifest_sha256": files["model-files.tsv"],
@@ -438,32 +532,73 @@ def run(queue, args):
         status["overhead_scope"] = "adjacent same-process requests with different prior lookup/cache histories"
         status["drain_within_requested_budget"] = on["native_drained_ns"] < ack["deadline_mono_ns"]
     finally:
+        finish_phase(benchmark, directory, status, observer, session, recording, work_deadline, teardown_deadline)
+    return 0 if status["status"] == "RECORDED_AWAITING_COVERAGE" else 2
+
+
+def online_terminal(recording, session, work_deadline):
+    if recording is None or not recording.started:
+        return {"status": "not_started"}
+    deadline = min(work_deadline, time.monotonic_ns() + FINALIZE_S * 10**9)
+
+    def observed():
+        ack = recording.terminal()
+        return (ack, time.monotonic_ns()) if ack is not None else None
+
+    try:
+        ack, accepted = poll(deadline, session, observed)
+        return {"status": "accepted", "deadline_mono_ns": deadline, "accepted_mono_ns": accepted, "receipt": ack}
+    except TimeoutError:
+        return {"status": "deadline_expired", "deadline_mono_ns": deadline}
+    except (OSError, ValueError, KeyError, TypeError):
+        return {"status": "invalid_or_unavailable", "deadline_mono_ns": deadline}
+
+
+def finish_phase(benchmark, directory, status, observer, session, recording, work_deadline, teardown_deadline):
+    path = directory / "capture-phase.json"
+    status["online"] = online_terminal(recording, session, work_deadline)
+    ack = status["online"].get("receipt", {})
+    status["status"] = "PARTIAL"
+    status["teardown"] = {"status": "pending" if session else "not_started"}
+    try:
+        benchmark.save(path, status)
+    finally:
         try:
-            if recording is not None and recording.started:
-                try:
-                    status["capture"] = poll(min(args.work_deadline_ns, time.monotonic_ns() + FINALIZE_S * 10**9),
-                                             session, recording.terminal)
-                    if (status["capture"]["status"] == "FINALIZED" and CASES[2] in status["cases"] and
-                            status.get("drain_within_requested_budget")):
-                        status["status"] = "RECORDED_AWAITING_COVERAGE"
-                except (OSError, ValueError, TimeoutError, KeyError, TypeError):
-                    status["capture"] = {"status": "PARTIAL", "reason": "missing_or_invalid_terminal_ack"}
-            benchmark.save(directory / "capture-phase.json", status)
-        finally:
             observer.mark("teardown")
+        finally:
             try:
                 if session is not None:
-                    session.shutdown(deadline=args.teardown_deadline_ns / 1e9)
+                    session.shutdown(deadline=teardown_deadline / 1e9)
+                    completed = time.monotonic_ns()
+                    proof = directory / "teardown.json"
+                    with open_owned(proof) as stream:
+                        raw = stream.read(8193)
+                    require(completed < teardown_deadline and len(raw) <= 8192 and
+                            json.loads(raw) == {"status": "clean", "errors": []},
+                            "R5 teardown lacks a timely clean receipt")
+                    status["teardown"] = {"status": "clean", "completed_mono_ns": completed,
+                                          "deadline_mono_ns": teardown_deadline,
+                                          "receipt_sha256": sha256(raw).hexdigest()}
+                    if (ack.get("status") == "FINALIZED" and CASES[2] in status["cases"] and
+                            status.get("drain_within_requested_budget")):
+                        status["status"] = "RECORDED_AWAITING_COVERAGE"
+            except BaseException as exc:
+                status["teardown"] = {"status": "failed", "error_type": type(exc).__name__}
+                raise
             finally:
-                observer.close()
-    return 0 if status["status"] == "RECORDED_AWAITING_COVERAGE" else 2
+                try:
+                    observer.close()
+                finally:
+                    benchmark.save(path, status)
 
 
 def export(evidence, destination):
     directory = evidence / ARM
+    require(not destination.exists(), "export destination must be fresh")
     provenance = json.loads((directory / "capture-provenance.json").read_text())
     native = provenance["owner_ack"]["native"]["pid"]
-    args = ["--capture", str(evidence / "trace-output" / f"cuda.{native}.jsonl"),
+    trace = evidence / "trace-output"
+    args = ["--capture", str(trace / f"cuda.{native}.jsonl"),
             "--host-dir", str(directory), "--run", provenance["run"], "--arm", ARM,
             "--source", RECORDER_SOURCE, "--out", str(destination)]
     for label in CASES:
@@ -472,23 +607,70 @@ def export(evidence, destination):
             args.extend(("--case", str(case)))
     for uuid in provenance["cuda_uuid_order"]:
         args.extend(("--device-uuid", uuid))
-    result = subprocess.run([sys.executable, "-IB", str(Path(__file__).with_name("correlate.py")), *args],
-                            check=False, timeout=90)
-    if result.returncode not in (0, 2):
-        return result.returncode
-    summary = json.loads((destination / "summary.json").read_text())
+    try:
+        result = subprocess.run([sys.executable, "-IB", str(Path(__file__).with_name("correlate.py")), *args],
+                                check=False, timeout=90)
+        analyzer = {"status": {0: "complete", 2: "partial"}.get(result.returncode, "failed"),
+                    "returncode": result.returncode}
+    except subprocess.TimeoutExpired:
+        analyzer = {"status": "deadline_expired", "returncode": None}
+    destination.mkdir(exist_ok=True)
+    summary_path = destination / "summary.json"
+    summary = json.loads(summary_path.read_text()) if summary_path.is_file() else {}
     phase_result = json.loads((directory / "capture-phase.json").read_text())
     request = phase_result["cases"].get(CASES[2])
     interval = summary.get("captured_interval_mono_ns")
     enclosed = bool(interval and request and
                     interval[0] <= request["dispatch_mono_ns"] <= request["native_drained_ns"] <= interval[1])
-    coverage = {"profiled_request_and_native_drain_enclosed": enclosed, "cuda_trace_complete": summary["complete"],
-                "captured_interval_mono_ns": interval, "same_request_and_outputs": phase_result.get("same_request_and_outputs"),
-                "overhead_eligible": False, "performance_eligible": False}
+    online = phase_result.get("online", {"status": "missing"})
+    teardown = phase_result.get("teardown", {"status": "missing"})
+    ack = online.get("receipt", {})
+    terminal = trace / f"terminal.{native}.json"
+    accepted = online.get("accepted_mono_ns")
+    online_finalized = (online["status"] == "accepted" and type(accepted) is int and
+                        0 < accepted < online["deadline_mono_ns"] and ack.get("status") == "FINALIZED" and
+                        terminal.is_file() and ack.get("receipt_sha256") == file_sha(terminal) and
+                        summary.get("terminal_ack") == {k: v for k, v in ack.items() if k != "receipt_sha256"})
+    proof = directory / "teardown.json"
+    clean_teardown = (teardown["status"] == "clean" and
+                      0 < teardown["completed_mono_ns"] < teardown["deadline_mono_ns"] and
+                      proof.is_file() and teardown["receipt_sha256"] == file_sha(proof) and
+                      json.loads(proof.read_text()) == {"status": "clean", "errors": []})
+    trace_complete = bool(analyzer["status"] == "complete" and summary.get("complete") is True and
+                          summary.get("raw_activity_count", 0) > 0)
+    success = (phase_result.get("status") == "RECORDED_AWAITING_COVERAGE" and online_finalized and
+               clean_teardown and trace_complete and enclosed)
+    coverage = {
+        "status": "COMPLETE" if success else "PARTIAL", "online": online, "teardown": teardown, "analyzer": analyzer,
+        "online_finalized_receipt_matches": bool(online_finalized), "clean_teardown_receipt_matches": bool(clean_teardown),
+        "profiled_request_and_native_drain_enclosed": enclosed, "cuda_trace_complete": trace_complete,
+        "captured_interval_mono_ns": interval, "same_request_and_outputs": phase_result.get("same_request_and_outputs"),
+        "overhead_eligible": False, "performance_eligible": False,
+    }
     with (destination / "profiled-request-coverage.json").open("x") as file:
         json.dump(coverage, file, indent=2)
         file.write("\n")
-    return 0 if enclosed and result.returncode == 0 else 2
+    return 0 if success else 2
+
+
+def admitted_serve(queue, args):
+    # The internal frontend entry is tied to the parent that passed the live
+    # prelaunch gate. The usual R5 acknowledgement is still required after READY.
+    directory = queue.benchmark.OUT / ARM
+    require(args.config == directory / "config.json" and args.capture == directory / "native.ipc",
+            "frontend received paths outside the candidate phase")
+    with open_owned(directory / "phase-admission.json") as file:
+        start = json.loads(file.read(4096))
+    receipt, admission_sha, work, teardown = read_admission(queue, args.run)
+    parent = os.getppid()
+    session_module = importlib.import_module("migration_session")
+    identity = session_module.proc_start(Path("/proc") / str(parent))
+    require(identity[0] != "Z" and start == {
+        "parent": parent, "parent_start_ticks": identity[2], "root_receipt_sha256": admission_sha,
+        "config_sha256": file_sha(args.config), "run": args.run, "work_deadline_ns": work,
+        "teardown_deadline_ns": teardown, "native_manifest_sha256": receipt["native_manifest_sha256"],
+    }, "frontend startup does not match the parent prelaunch admission")
+    return serve(queue, args.config, args.capture)
 
 
 def main():
@@ -497,24 +679,21 @@ def main():
     modes = cli.add_subparsers(dest="mode", required=True)
     phase = modes.add_parser("run")
     phase.add_argument("--run", required=True)
-    phase.add_argument("--native-manifest-sha256", required=True)
-    phase.add_argument("--work-deadline-ns", required=True, type=int)
-    phase.add_argument("--teardown-deadline-ns", required=True, type=int)
     front = modes.add_parser("serve")
     front.add_argument("config", type=Path)
     front.add_argument("capture", type=Path)
+    front.add_argument("run")
     offline = modes.add_parser("export")
     offline.add_argument("evidence", type=Path)
     offline.add_argument("destination", type=Path)
     args = cli.parse_args()
     if args.mode == "export":
         return export(args.evidence, args.destination)
+    require(re.fullmatch(r"[a-zA-Z0-9_.:-]{1,96}", args.run), "invalid lease run identity")
+    verify_r5_mounts()
     queue = load_r5()
     if args.mode == "serve":
-        return serve(queue, args.config, args.capture)
-    queue.inputs.readonly_mount(R5)
-    require(re.fullmatch(r"[a-zA-Z0-9_.:-]{1,96}", args.run) and HEX.fullmatch(args.native_manifest_sha256),
-            "invalid lease run identity or manifest digest")
+        return admitted_serve(queue, args)
 
     def stop(*_):
         raise SystemExit(143)

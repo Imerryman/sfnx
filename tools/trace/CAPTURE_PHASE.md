@@ -11,52 +11,82 @@ proof for its own frontend and native process.
 
 ## Parent integration
 
-Keep the existing verified R5 mounts for the exact native publication
-path, model inputs, runtime venv, `/benchmark`, `/matched-baseline`, and
-fresh root-owned read-only `/ownership`. Use the pinned runtime image
-`sha256:08191631914678879d05f1951e050226d05f172ad5ef955cf669947c552414a7`
-and the six R5 CUDA UUIDs in physical PCI bus order. The helper verifies the
-consumed R5 files. The parent verifies the original outer publication
-manifest and passes the native inner manifest digest for `optimized-ds6`.
-The parent also verifies the actual container image, mounts and ordinal
-order before acknowledging ownership. Use the native UID, PID namespace,
-private cgroup namespace and usual runtime privileges. Set
-`DS41_GPU_UUIDS` to the verified R5 order.
-
-Add these mounts to the parent’s fresh evidence and private container:
+Use the pinned runtime image
+`sha256:08191631914678879d05f1951e050226d05f172ad5ef955cf669947c552414a7`,
+native UID, and the R5 private cgroup namespace. Set `DS41_GPU_UUIDS`
+and `CUDA_VISIBLE_DEVICES` to the verified six-card R5 order and set
+`CUDA_DEVICE_ORDER=PCI_BUS_ID`. The phase uses these mounts:
 
 | Destination | Binding |
 | --- | --- |
-| `/trace-runner` | Read-only helper and cleared analyzer sources from this packet |
+| `/benchmark/<name>` | One exact read-only file bind for each name in `capture_phase.py`'s `R5_FILES`, including `migration-pins.txt`. These are the original R5 files. |
+| `/publication` | Read-only R5 native v2 outer publication, including its inner manifests |
+| R5 `optimized-ds6` tree path | Read-only sealed tree at its original absolute compiled path |
+| R5 model and venv paths, `/matched-baseline` | Existing read-only R5 inputs and retained comparison inputs |
+| `/ownership` | Fresh root-owned read-only directory, mode `0755`, for admission and subsequent owner ACK |
+| `/trace-runner` | Read-only helper and cleared analyzer from this packet |
 | `/sealed-trace` | Read-only cleared `libcupti_capture.so` and `libcupti.so.12` |
-| `/evidence` | Fresh private writable evidence directory, native UID, mode `0700` |
-| `/trace-output` | Writable alias of the host directory also visible as `/evidence/trace-output` |
+| `/evidence` | Fresh writable evidence directory, native UID, mode `0700` |
+| `/trace-output` | Writable alias of the same host directory visible as `/evidence/trace-output` |
 
-Provision `/evidence/trace-output` empty, native UID, mode `0700`.
-Keep it on the `/evidence` mount. The helper writes marker contents in a sibling
-directory and renames them into the trace directory through the evidence
-path. This makes publication atomic on the same mount while CUDA sees
-`/trace-output`. The helper verifies the two directory names refer to
-the same inode. Keep `/ownership` fresh so prior ACKs cannot collide.
+Keep the `/benchmark` file binds separate, as in R5. The helper checks
+each exact mount and digest before importing the R5 code. Provision
+`/evidence/trace-output` empty, native UID, mode `0700`. Its evidence
+path must remain on the `/evidence` mount so marker publication is an
+atomic sibling rename. The helper checks that the trace alias resolves
+to the same inode.
 
-Run inside the parent-assigned container, with the existing pinned Python:
+### Parent admission receipt
+
+The parent verifies the actual candidate image, mounts, publication
+and compute assignment. Obtain the actual six-device CUDA ordinal order
+using the reviewed R5 device probe in the candidate’s namespace, with
+profiling absent. Let that probe exit, then obtain the R5 all-six-idle
+observation. Atomically publish `/ownership/trace-admission.json` as
+root UID 0, mode `0644`, after both observations and before invoking the
+phase. Populate these fields from the actual candidate and watchdogs:
+
+| Field | Required value |
+| --- | --- |
+| `schema`, `run`, `arm` | `1`, the phase's run ID, and `"admit-0"` |
+| `image`, `native_source` | Actual inspected pinned image ID above and `184353bf63f5728b66dc9a2d4d824c15a34a5f25` |
+| `publication_sha256` | SHA-256 of the sealed outer R5 manifest, `a6b31f0da258d6f6be5e99116a4e1c0bf9739c7c7d8e03c14ead5d6ef452ccb9` |
+| `native_manifest_sha256` | Actual pinned inner manifest digest for `optimized-ds6` from the outer publication |
+| `runner_sha256`, `profiler_libraries` | Digest of the mounted `capture_phase.py` and the object mapping the two exact `/sealed-trace/` file paths to their sealed SHA-256 digests |
+| `boot_id`, `namespaces` | Candidate boot ID and the three `readlink /proc/<candidate-init>/ns/{pid,time,cgroup}` strings as keys `pid`, `time`, `cgroup` |
+| `cuda_uuid_order` | Actual observed CUDA UUID array in logical ordinal order, equal to the six sealed R5 UUIDs |
+| `idle` | The R5 observation object. `idle: true`, `memory` with six `GPU-uuid, 0` rows, and an empty `compute_apps` string. |
+| `issued_monotonic_ns` | Monotonic timestamp after the parent’s checks |
+| `host_term_monotonic_ns`, `payload_term_monotonic_ns` | Actual absolute TERM times for the armed host and in-container watchdogs in the shared monotonic clock domain |
+| `cutoff_monotonic_ns` | Actual independent restore cutoff monotonic time |
+
+The parent retains the original root receipt and owner ACK with the run
+evidence. The helper rejects missing, stale or inconsistent admission. It compares
+the receipt to its namespace, environment and sealed inputs, reuses R5’s
+publication validator and verifies the actual optimized tree contents.
+It then re-runs the R5 zero-memory, zero-compute-app check before spawning
+the frontend. The receipt stays fresh for at most 60 seconds, including
+these checks. The internal frontend entry also verifies its original
+parent and the accepted admission digest.
+
+Both TERM times must leave the R5 360-second restore reserve before cutoff.
+The earlier TERM time minus six seconds is the teardown deadline. The
+teardown deadline minus 60 seconds is the work deadline. Leave at least
+900 seconds of work time at frontend spawn for one startup, ownership and
+the short request phases, plus the time required for prelaunch proof.
+The parent retains its actual watchdogs and restore path.
+
+Run inside the parent-assigned container with the pinned Python:
 
 ```sh
-python -IB /trace-runner/capture_phase.py run \
-  --run "$RUN_ID" \
-  --native-manifest-sha256 "$OPTIMIZED_DS6_MANIFEST_SHA256" \
-  --work-deadline-ns "$WORK_DEADLINE_MONOTONIC_NS" \
-  --teardown-deadline-ns "$TEARDOWN_DEADLINE_MONOTONIC_NS"
+python -IB /trace-runner/capture_phase.py run --run "$RUN_ID"
 ```
 
-Reserve 900 seconds of work time for startup, ownership and the short
-request phases, plus at least 60 seconds for the R5 teardown method.
-The parent retains its earlier external watchdog and restore margin.
 The recorder’s requested tracing interval is six seconds with the sealed
 15-second ceiling and 128 MiB raw cap. Its terminal wait is at most
 11 seconds or the remaining work budget. The request and drain bounds
-reuse the loopback client and R5 fence. The parent should reserve evidence
-space for the raw trace and use a CPU environment for offline export.
+reuse the loopback client and R5 fence. Reserve evidence space for the raw
+trace and use a CPU environment for offline export.
 
 The helper publishes the real R5 readiness challenge at
 `/evidence/admit-0/ready.json` after the native READY frame, health and
@@ -102,7 +132,10 @@ in their own parent-owned runs.
 The helper records STOP after the native drain when the interval is still
 open. If a trace was started, it waits for the recorder’s authoritative
 terminal acknowledgment or records a partial outcome at the bounded
-wait. The parent treats a nonzero phase exit as diagnostic evidence and
+wait. The phase saves the online receipt digest and its acceptance
+time separately from the R5 teardown receipt and completion time.
+`RECORDED_AWAITING_COVERAGE` is provisional even when the phase process
+exits zero. The parent keeps nonzero exits as diagnostic evidence and
 uses its existing restore path.
 
 Export after the phase using the cleared analyzer:
@@ -116,5 +149,8 @@ The helper selects recorder source
 source `33832f1e6253cae70b7cd7158e8d6a6dcdf6b8a3`. Exports include the normal
 structured timeline and SVGs along with a request coverage receipt that
 checks dispatch through native drain against the observed trace interval.
+It records online, teardown and analyzer outcomes separately. Final success
+requires the same terminal receipt accepted online before its deadline,
+a timely clean R5 teardown, actual CUDA coverage and an enclosed request.
 An incomplete or out-of-interval capture returns 2 with the available
 evidence. Raw request bodies and model weights stay out of the exports.
