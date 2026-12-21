@@ -18,6 +18,8 @@
 
 namespace fnx::ds41 {
 namespace {
+static_assert(phase_names.size() == size_t(AdmissionPhase::count));
+
 struct TickTimer {
     using Clock = std::chrono::steady_clock;
     TickStats* stats;

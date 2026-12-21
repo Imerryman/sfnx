@@ -16,7 +16,7 @@ struct TickStats {
     double wall = 0;
     std::array<double, size_t(TickPart::count)> part{};
 };
-constexpr std::array<const char*, size_t(AdmissionPhase::count)> phase_names{"warmup", "prefill", "window", "prefix"};
+constexpr std::array phase_names{"warmup", "prefill", "window", "prefix"};
 using PhaseStats = std::array<TickStats, phase_names.size()>;
 
 // Keep formatting and baseline publication together. The reader fills one lead card's counters or throws.
