@@ -421,6 +421,7 @@ struct Server {
     std::unique_ptr<fnx::BatchDecoder> dec;   // FNX_BATCH_DRAFTS: the batched windows carry drafts
 #if FNX_DS41
     const bool pair_windows = fnx::ds41::paired_server_option();
+    const int admit_stride = fnx::ds41::admission_stride(pair_windows);
 #endif
 
     // slot i's request is ended by BSTOP <i>, or by a STOP that came while it was the latest request line (STOP acts on
@@ -477,6 +478,7 @@ struct Server {
             fnx::ds41::require_pair_support(fnx::batch_drafts() == fnx::BatchDrafts::block, a.batch,
                                             fnx::nstages(), fnx::stage_slots());
             std::fprintf(stderr, "sfnx: DS41 paired decode enabled for 4..6 greedy slots\n");
+            if (admit_stride == 2) std::fprintf(stderr, "sfnx: DS41 admission stride 2, defer below 300 ms\n");
         }
 #endif
         cache = std::make_shared<fnx::ConvCache>();
@@ -766,14 +768,29 @@ struct Server {
     // a prompt read's progress for request seq: PP, the end of the read on STOP, on BYIELD or BSTOP for this slot (a
     // batch read; slot -1, a solo read, ends on a BYIELD it can give way to), the decoding slots' windows. A decoding
     // window that finds no room is no failure of the read's request: it ends the engine, as it does outside a read
-    std::function<void(int, int)> progress(int slot, long seq) {
+    std::function<void(int, int)> progress(int slot, long seq, [[maybe_unused]] bool images = false) {
+#if FNX_DS41
+        const bool paced = fnx::ds41::pace_admission(admit_stride, slot, images);
+        return [this, slot, seq, paced, pace = fnx::ds41::AdmissionProgress{}](int done, int total) mutable {
+#else
         return [this, slot, seq](int done, int total) {
+#endif
             say("PP " + std::to_string(done) + " " + std::to_string(total));
             if (in.stop_now) throw Interrupted{done};
             if (slot >= 0 ? in.yielded(slot, seq) || in.bstopped(slot, seq) : solo_yield_to(seq) >= 0) throw Interrupted{done};
             if (!any_decoding()) return;
+#if FNX_DS41
+            if (paced && pace.defer(done, total, std::chrono::steady_clock::now(), slots,
+                                    [&](int i) { return slot_stopped(i); })) {
+                std::fprintf(stderr, "sfnx: slot %d deferred decode at prompt row %d of %d\n", slot, done, total);
+                return;
+            }
+#endif
             try {
                 decode_step();
+#if FNX_DS41
+                if (paced) pace.served(std::chrono::steady_clock::now());
+#endif
             } catch (const fnx::Refused& ex) {
                 throw std::runtime_error(std::string("a decoding window during a prompt read: ") + ex.what());
             }
@@ -900,7 +917,7 @@ struct Server {
         save_routes();
     }
 
-    void admit(const GenReq& r) {
+    void admit(const GenReq& r, bool images) {
         if (r.slot < 0 || r.slot >= (int) slots.size() || !slots[(size_t) r.slot].free()) {
             say("ERR BGEN: no such free slot " + std::to_string(r.slot) + " (--batch " + std::to_string(slots.size()) + ")");
             return;
@@ -986,7 +1003,7 @@ struct Server {
                                  i, donor_tokens, e.free_pages());
                 }
             }
-            s.read(r.ids, st, progress(i, r.seq), r.hints);
+            s.read(r.ids, st, progress(i, r.seq, images), r.hints);
             st.prompt_ms += clone_ms;   // the copy is part of this request's prompt cost (0 when no clone ran)
             reading = -1;
         } catch (const Interrupted& it) {
@@ -1087,7 +1104,7 @@ struct Server {
                 say(std::string("ERR ") + ex.what());
                 continue;
             }
-            if (batch) admit(r);
+            if (batch) admit(r, images);
             else solo(r);
         }
     }
