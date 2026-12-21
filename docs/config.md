@@ -408,6 +408,14 @@ Request completion logs per-layer hit percentage and CPU-exposed milliseconds
 since the previous log. Concurrent requests share those window counters.
 <!-- ds41 WP6b end -->
 
+`FNX_DS41_OMIT_DEVICE_STAGING=1` releases the 512 MiB staging region per
+card for the full DS41 CPU pool with ordinary prefill. The default is 0.
+The loader rejects the option in copy mode, fast prefill and prefix diagnostics.
+The plan applies the released bytes after DSpark's FF partition is fixed.
+
+See [DS41 CPU service timing](ds41-cpu-service.md) for the optional
+`FNX_DS41_CPU_TRACE_CALLS` mailbox trace.
+
 For the optional DeepSeek block draft, see [DS41 DSpark placement](ds41-opt-dspark-placement.md) for `FNX_DSPARK`, `FNX_DSPARK_DEVICE` and the six-card memory budget.
 
 ### DS41 batched draft experiments

@@ -349,6 +349,8 @@ void print_budget(const Runtime& r, const Gguf& g, size_t pc_budget, bool droppe
 std::shared_ptr<Runtime> make_runtime(const Gguf& g, int prefix) {
     const char* cold = std::getenv("FNX_DS41_COLD");
     const bool cpu_pool = pool_enabled();
+    const auto staging = device_staging_plan(std::getenv("FNX_DS41_OMIT_DEVICE_STAGING"), cpu_pool && !prefix,
+                                             std::getenv("FNX_DS41_PREFILL"));
     if (!cpu_pool && (!cold || std::string(cold)!="copy")) throw std::runtime_error("ds41: set FNX_DS41_COLD=copy or FNX_CPU_POOL=1");
     auto r = std::make_shared<Runtime>();
     const char* bm = std::getenv("FNX_DS41_BACKING"); const std::string mode = bm ? bm : "ring";
@@ -408,7 +410,7 @@ std::shared_ptr<Runtime> make_runtime(const Gguf& g, int prefix) {
         c.usable -= target_headroom;
     }
     r->plan=load_plan(p,ml,prefix?256:0,prefix?1:0,cpu_pool?pool_rank(p):std::vector<ExpertId>{},
-                      owner,owner>=0?dspark_scratch_bytes():0);
+                      owner,owner>=0?dspark_scratch_bytes():0,staging);
     if (const auto& d = r->plan.draft; d.enabled())
         std::fprintf(stderr, "ds41 DSpark plan: CUDA %d, taps CUDA %d, weights %zu B, buffers %zu B, graph/allocator allowance %zu B, reserve %zu B\n",
                      d.owner, d.tap_card, d.weights, d.buffers, DS_GRAPH_MARGIN, d.reserve());

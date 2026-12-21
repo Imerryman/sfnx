@@ -1093,6 +1093,33 @@ static bool args_ok(int argc, char** argv) {
     return false;
 }
 
+#if FNX_DS41
+static void report_pool(fnx::Engine& engine) noexcept {
+    try {
+        const auto line = engine.tier_line(false);
+        if (!line.empty()) std::fprintf(stderr, "%s\n", line.c_str());
+    } catch (const std::exception& ex) {
+        std::fprintf(stderr, "ds41 pool stats failed: %s\n", ex.what());
+    }
+}
+
+struct PoolReport {
+    fnx::Engine& engine;
+    ~PoolReport() noexcept { report_pool(engine); }
+};
+
+static void fence_lane_cards(const fnx::ds41::Plan& plan, const char* what) {
+    cudaError_t first = cudaSuccess;
+    for (const auto& card : plan.cards) {
+        auto status = cudaSetDevice(card.dev);
+        if (status == cudaSuccess) status = cudaDeviceSynchronize();
+        if (first == cudaSuccess) first = status;
+    }
+    if (first != cudaSuccess) fnx::cuda_cleanup_fatal(what, first);
+}
+
+#endif
+
 // lanes_decode: each run (comma-separated prompt files, ref/NAME.bin for a bare NAME: a lane each) on an engine of its
 // own (FNX_REC writes an engine line before each run's calls), its lanes decoding together through batched windows
 // with drafts as the lab's bdecode does (Flash-Next's lab command), for any model: the draft layer given (Nano's draft
@@ -1329,6 +1356,13 @@ static int lanes_decode(fnx::Model& m, const fnx::Mtp* mtp, int n, const std::ve
         fnx::Engine e(m, lane_context(prompts, n), nl);
         if (mtp) e.mtp_attach(*mtp);
         if (const int rc = lanes_decode_run(e, run, prompts, n, K, LK, policy, require_block)) return rc;
+#if FNX_DS41
+        if (fnx::env_int("FNX_DS41_CPU_TRACE_CALLS", 0) > 0) {
+            if (e.in_flight()) throw std::runtime_error("lanes_decode: uncommitted tickets at pool report");
+            fence_lane_cards(m.ds41_rt->plan.model, "lanes_decode: pool report drain");
+            report_pool(e);
+        }
+#endif
     }
     return 0;
 }
@@ -1358,13 +1392,7 @@ extern "C" int fnx_run_cmd(fnx::Model* model, int argc, char** argv) {
     fnx::Engine e(m, (int) fnx::env_int("FNX_MAX_CTX", 4096),
                   (int) fnx::env_int("FNX_LANES", 1));
 #if FNX_DS41 // ds41 WP6b: lab commands get the same request counters as the serving path
-    struct PoolReport {
-        fnx::Engine& engine;
-        ~PoolReport() noexcept {
-            try { const auto line=engine.tier_line(false);if(!line.empty())std::fprintf(stderr,"%s\n",line.c_str()); }
-            catch(const std::exception& ex) { std::fprintf(stderr,"ds41 pool stats failed: %s\n",ex.what()); }
-        }
-    } pool_report{e};
+    PoolReport pool_report{e};
 #endif
     if (mode == "logits") {
         if (argc < 7) { std::fprintf(stderr, "logits needs PROMPT.bin CONT.lgr T OUT.lgr\n"); return 2; }
@@ -1884,16 +1912,6 @@ extern "C" int fnx_run_cmd(fnx::Model* model, int argc, char** argv) {
 
 #ifndef FNX_LAB_LIB
 #if FNX_DS41
-static void fence_sequence_cards(const fnx::ds41::Plan& plan, const char* what) {
-    cudaError_t first = cudaSuccess;
-    for (const auto& card : plan.cards) {
-        auto status = cudaSetDevice(card.dev);
-        if (status == cudaSuccess) status = cudaDeviceSynchronize();
-        if (first == cudaSuccess) first = status;
-    }
-    if (first != cudaSuccess) fnx::cuda_cleanup_fatal(what, first);
-}
-
 static int lanes_decode_sequence(int argc, char** argv) {
     if (argc != 6) throw std::runtime_error("lanes_decode_sequence needs POLICIES N RUN");
     const auto policies = ds41_lane_sequence(argv[3]);
@@ -1949,15 +1967,22 @@ static int lanes_decode_sequence(int argc, char** argv) {
         } catch (...) {
             // Also fence a partially constructed Engine before unwinding the shared Model. Never submit more tickets
             // from a failed arm. A constructed Engine's destructor then releases its graphs and allocations.
-            fence_sequence_cards(plan.model, "lanes_decode_sequence: failed arm drain");
+            fence_lane_cards(plan.model, "lanes_decode_sequence: failed arm drain");
             throw;
         }
         const auto teardown = Clock::now();
-        fence_sequence_cards(plan.model, "lanes_decode_sequence: arm drain");
+        fence_lane_cards(plan.model, "lanes_decode_sequence: arm drain");
+        const double drain_s = elapsed(teardown);
+        if (!rc && fnx::env_int("FNX_DS41_CPU_TRACE_CALLS", 0) > 0) {
+            std::fprintf(stderr, "lanes_decode_sequence arm=%zu policy=%s cpu_pool_scope=service_epoch "
+                         "gpu_pool_scope=engine admission_scope=model_cumulative\n", phase.arm, name);
+            report_pool(*engine);
+        }
+        const auto release = Clock::now();
         // pool_attach on the next Engine joins the old service before resetting mailbox tags. The service uses the
         // Model's mailboxes and expert arena, and does not dereference the old Engine's card pointers.
         engine.reset();
-        const double teardown_s = elapsed(teardown);
+        const double teardown_s = drain_s + elapsed(release);
         if (rc) return rc;
         std::printf("lanes_decode_sequence pid=%ld model_instance=1 arm=%zu policy=%s engine_setup_s=%.6f "
                     "prefill_s=%.6f decode_wall_s=%.6f native_decode_s=%.6f native_clock=%s "
