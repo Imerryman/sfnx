@@ -1,4 +1,7 @@
 #include "ds41_runtime.hpp"
+#include "ds41_engram_readers.hpp"
+#include <chrono>
+#include <sys/resource.h>
 #include "quant_host.hpp"
 #include "env.hpp"
 #include "pipe.hpp"
@@ -353,6 +356,10 @@ std::shared_ptr<Runtime> make_runtime(const Gguf& g, int prefix) {
                                              std::getenv("FNX_DS41_PREFILL"));
     if (!cpu_pool && (!cold || std::string(cold)!="copy")) throw std::runtime_error("ds41: set FNX_DS41_COLD=copy or FNX_CPU_POOL=1");
     auto r = std::make_shared<Runtime>();
+    const int readers = engram_reader_count(env_int("FNX_DS41_ENGRAM_READERS", 0));
+    const auto trace = env_int("FNX_DS41_ENGRAM_TRACE", 0);
+    if (trace != 0 && trace != 1) throw std::runtime_error("FNX_DS41_ENGRAM_TRACE: 0 or 1");
+    r->trace_engram = trace != 0;
     const char* bm = std::getenv("FNX_DS41_BACKING"); const std::string mode = bm ? bm : "ring";
     if (mode == "ring") r->mode = Backing::RING;
     else if (mode == "full") r->mode = Backing::FULL;
@@ -415,6 +422,10 @@ std::shared_ptr<Runtime> make_runtime(const Gguf& g, int prefix) {
         std::fprintf(stderr, "ds41 DSpark plan: CUDA %d, taps CUDA %d, weights %zu B, buffers %zu B, graph/allocator allowance %zu B, reserve %zu B\n",
                      d.owner, d.tap_card, d.weights, d.buffers, DS_GRAPH_MARGIN, d.reserve());
     r->engram=std::make_unique<EngramView>(r->plan.model,g,r->donor.get());
+    if (readers) {
+        r->engram_readers = std::make_unique<EngramReaders>(readers, g.ia("deepseek41.engram.token_map"));
+        std::fprintf(stderr, "ds41 Engram: %d readers including caller, mapped rows, cached token map\n", readers);
+    }
     const auto& cards = r->plan.model.cards;
     const int n=int(cards.size());
     r->host_gu.resize(n,std::vector<const char*>(NL*NEXP)); r->host_dn=r->host_gu;
@@ -471,7 +482,7 @@ std::shared_ptr<Runtime> make_runtime(const Gguf& g, int prefix) {
     print_budget(*r,g,!cpu_pool&&r->mode==Backing::RING?size_t(pc_mib)*MiB:0,drop_loaded,s);
     return r;
 }
-void engram_rows(const Runtime& r,const Gguf& g,int p0,int T,const std::function<int(int)>& tok,float* out) {
+static void serial_engram_rows(const Runtime& r,const Gguf& g,int p0,int T,const std::function<int(int)>& tok,float* out) {
     const auto map=g.ia("deepseek41.engram.token_map"); const auto& p=r.plan.model;
     for(int t=0;t<T;++t)for(int e=0;e<EG_LAYERS;++e) {
         uint64_t ids[4];
@@ -485,6 +496,27 @@ void engram_rows(const Runtime& r,const Gguf& g,int p0,int T,const std::function
             auto x=dequant(v);std::copy(x.begin(),x.end(),out+(size_t(t)*EG_LAYERS+e)*6144+h*256);
         }
     }
+}
+
+void engram_rows(const Runtime& r, const Gguf& g, int p0, int T, const std::function<int(int)>& tok, float* out) {
+    const auto gather = [&] {
+        if (r.engram_readers) r.engram_readers->gather(r.plan.model, *r.engram, p0, T, tok, out);
+        else serial_engram_rows(r, g, p0, T, tok, out);
+    };
+    if (!r.trace_engram) return gather();
+    // Process counters include helpers and any other thread active during this interval.
+    using Clock = std::chrono::steady_clock;
+    rusage a{}, b{};
+    if (getrusage(RUSAGE_SELF, &a)) throw std::runtime_error("ds41: Engram initial rusage failed");
+    const auto begin = Clock::now();
+    gather();
+    const double us = std::chrono::duration<double, std::micro>(Clock::now() - begin).count();
+    if (getrusage(RUSAGE_SELF, &b)) throw std::runtime_error("ds41: Engram final rusage failed");
+    if (std::fprintf(stderr, "ds41_engram_v1 readers=%d pos=%d tokens=%d rows=%d gather_us=%.3f "
+                             "process_minflt=%ld process_majflt=%ld process_inblock=%ld\n",
+                     r.engram_readers ? r.engram_readers->readers() : 0, p0, T, T * EG_LAYERS * EG_COLS,
+                     us, b.ru_minflt - a.ru_minflt, b.ru_majflt - a.ru_majflt, b.ru_inblock - a.ru_inblock) < 0)
+        throw std::runtime_error("ds41: Engram trace write failed");
 }
 }
 namespace fnx {

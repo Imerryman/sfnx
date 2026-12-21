@@ -5,6 +5,7 @@
 // compile here.
 //   make FNX_MODEL=ds41 FNX_NCARD=4 bin/ds41_contract_test && bin/ds41_contract_test
 #include "../src/ds41_model.hpp"
+#include "../src/ds41_engram_readers.hpp"
 #include "../src/gguf_layout.hpp"
 #include "../src/model.hpp"
 
@@ -268,6 +269,73 @@ void test_shared_load(Plan p4, Plan p6) {
     }
 }
 
+void test_engram_readers(const Plan& p) {
+    // Both supported table types, with a distinct nonzero row per (layer, head, reduced hash).
+    struct Tables {
+        fnx::Tensor rows[EG_LAYERS];
+        const fnx::Tensor* tables[EG_LAYERS] = {&rows[0], &rows[1]};
+        std::vector<uint8_t> bytes[EG_LAYERS];
+        const uint8_t* row(int e, int h, int64_t idx) const {
+            return bytes[e].data() + (h * 29 + idx % 29) * rows[e].row_bytes();
+        }
+    } view;
+    for (int e = 0; e < 2; ++e) {
+        auto& v = view.rows[e];
+        v.type = e == 0 ? T_Q6_K : T_Q8_0;
+        v.ne[0] = EG_DIM;
+        v.nbytes = v.row_bytes();
+        auto& b = view.bytes[e];
+        b.resize(EG_COLS * 29 * v.nbytes);
+        for (size_t i = 0; i < b.size(); ++i) b[i] = uint8_t(79*i + i/113);
+        for (size_t i = 0; i < b.size(); i += (e == 0 ? 210 : 34)) {
+            const size_t j = i + (e == 0 ? 208 : 0);
+            b[j] = 0;
+            b[j + 1] = 0x38;
+        }
+    }
+    std::vector<int64_t> map(VOCAB);
+    for (int i = 0; i < VOCAB; ++i) map[i] = (i * 31) % EG_IDS;
+    const auto token = [](int pos) { return pos % 3 == 1 ? VOCAB - 1 : (pos * 971) % VOCAB; };
+    auto rejects = [](const auto& run, const char* message) {
+        ++checks;
+        try { run(); } catch (const std::runtime_error& e) { if (std::strstr(e.what(), message)) return; }
+        failed(message);
+    };
+    rejects([] { engram_reader_count(-1); }, "0..16");
+    rejects([] { engram_reader_count(17); }, "0..16");
+    rejects([] { EngramReaders bad(1, {}); }, "invalid Engram reader setup");
+    for (int n : {1, 4, 16}) {
+        EngramReaders pool(n, map);
+        float unused = 0;
+        rejects([&] { pool.gather(p, view, 0, 1, [](int) { return VOCAB; }, &unused); }, "token out of range");
+        rejects([&] { pool.gather(p, view, 0, fnx::MAXT + 1, token, &unused); }, "invalid Engram window");
+        // A failed read must drain before returning and leave the same pool usable.
+        fnx::Tensor broken;
+        broken.type = 9999;
+        view.tables[0] = &broken;
+        std::vector<float> scratch(EG_LAYERS * EG_COLS * EG_DIM);
+        rejects([&] { pool.gather(p, view, 0, 1, token, scratch.data()); }, "unknown ggml type");
+        view.tables[0] = &view.rows[0];
+        for (int width : {1, 6, fnx::MAXT, 3}) {
+            const int pos = width == 6 ? 98 : 0;
+            std::vector<float> got(width * EG_LAYERS * EG_COLS * EG_DIM + 2, -1.f), ref = got;
+            pool.gather(p, view, pos, width, token, got.data()+1);
+            size_t k = 1;
+            for (int t = pos; t < pos + width; ++t) for (int e = 0; e < EG_LAYERS; ++e)
+                for (int h = 0; h < EG_COLS; ++h) {
+                    uint64_t hash = 0;
+                    for (int j = 0; j < h/EG_HEADS+2; ++j)
+                        hash ^= uint64_t(map[t >= j ? token(t-j) : p.eg_pad_token]) * uint64_t(p.eg_mult[e*4+j]);
+                    auto v = view.rows[e];
+                    v.data = view.row(e, h, int64_t(hash % uint64_t(p.eg_vocab[e*EG_COLS+h])));
+                    for (float f : fnx::dequant(v)) ref[k++] = f;
+                }
+            ++checks;
+            if (std::memcmp(got.data(), ref.data(), ref.size()*sizeof(float))) failed("Engram reader row or guard differs");
+        }
+    }
+}
+
 void test_device_staging(Plan p, const Layout& main) {
     const auto expect = [](bool ok, const char* msg) { ++checks; if (!ok) failed(msg); };
     const auto refuses = [&](const auto& f, const char* msg) {
@@ -420,6 +488,7 @@ int main() {
         // the three files, on four cards and on four plus two; DSpark is optional
         const Plan p4 = passes("the three files on 4 cards", us, &me, &ds, one);
         const Plan p6 = passes("the three files on 4+2 cards", us, &me, &ds, two);
+        test_engram_readers(p6);
         test_device_staging(fnx::NCARD == 4 ? p4 : p6, us);
         test_draft_placement(p6, us, plan(us, &me, nullptr, two));
         test_shared_load(p4, p6);

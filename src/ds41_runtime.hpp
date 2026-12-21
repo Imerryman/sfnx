@@ -13,12 +13,15 @@ namespace fnx::ds41 {
 //   sync: WP9b's prefix diagnostic: one window's slab refilled by host syncs. Uncaptured runs only (the checker).
 enum class Backing { RING, FULL, SYNC };
 struct CpuTier;
+class EngramReaders;
 struct ColdStager;   // ds41_engine_model.cu
 struct Runtime {
     std::unique_ptr<Gguf> donor;
     std::unique_ptr<Gguf> draft_model;   // this validated mapping is also the one uploaded by Engine
     LoadPlan plan;
     std::unique_ptr<EngramView> engram;
+    std::unique_ptr<EngramReaders> engram_readers;
+    bool trace_engram = false;
     std::unique_ptr<CardLoader> loader;
     std::shared_ptr<CpuTier> cpu_tier; // ds41 WP6b
     Backing mode = Backing::RING;
