@@ -11,4 +11,4 @@ SOURCE_SHA ?= unsealed
 capture:
 	$(CXX) -O2 -std=c++17 -Wall -Wextra -Werror -fPIC -fvisibility=hidden -shared -pthread \
 	    -I$(CUPTI_INCLUDE) -I$(CUDA_TARGET)/include -DSFNX_TRACE_SOURCE='"$(SOURCE_SHA)"' \
-	    -Wl,-z,defs -Wl,--disable-new-dtags,-rpath,'$$ORIGIN' -o $(OUT) cupti_capture.cpp $(CUPTI_LIB)
+	    -Wl,-z,defs,-z,nodelete -Wl,--disable-new-dtags,-rpath,'$$ORIGIN' -o $(OUT) cupti_capture.cpp $(CUPTI_LIB)

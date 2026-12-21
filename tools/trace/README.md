@@ -49,42 +49,57 @@ SFNX_CUDA_TRACE_DIR=/trace-output
 SFNX_CUDA_TRACE_MS=6000
 ```
 
-Bind the sealed library directory read-only into the existing runtime
-container. Bind a fresh private writable output directory owned by the
-native UID, with space for 128 MiB of trace plus downstream exports. The
-native process and controller need a matching view of the output directory
-and clock. Use the normal runtime GPU and driver mounts and the existing
-runtime capabilities. No new perf, ptrace, GPU counter, seccomp or privilege
-settings are expected. Do not add `LD_PRELOAD` or change `LD_LIBRARY_PATH`.
-Use the stock guarded native exec and compare the exact resolved environment
-and actual native process as usual. Check the two file hashes against the
-manifest and confirm the native PID maps the sealed binaries.
+Bind the sealed library directory read-only. Bind a fresh output directory
+owned by the native UID with mode `0700` at `/trace-output`. Keep every
+component of the in-container output path free of symlinks. Budget 128 MiB
+for raw activity plus room for controller receipts and offline exports.
+The library checks the native executable basename `sfnx` before creating
+evidence. The controller supplies the actual guard. Scope the three
+profile variables to its exact native exec and verify the executable
+hash, mapped library paths and hashes, effective environment and CUDA
+ordinal order. Use the existing runtime GPU and driver mounts and the
+existing capabilities. Keep the benchmark control and probe processes
+trace-off.
 
-1. Wait for native READY and complete the ordinary warmup for this arm.
-   Require the `armed` record in `cuda.<pid>.jsonl`. Verify header PID
-   and Linux process start ticks against the actual native launch receipt in
-   the same PID namespace. Use a fresh output directory for every process.
-2. Create the empty regular file `start.<pid>` as the native UID. Wait for
-   the clock record with `point=start` before dispatching the capture request.
-   Failed setup finishes with a footer and never acknowledges a start.
-3. Let the normal request path complete. Create the empty file `stop.<pid>`
-   after client DONE and the ordinary native drain. If the recorder reaches
-   its duration or byte cap first, the harness still owns the request,
-   error handling and process lifecycle. Collect the footer before ordinary
-   teardown. A missing footer, cap, parse error, invalid clock, unsupported
-   kind or reported loss makes the capture partial.
+1. Use the pinned launch receipt with the actual native PID, start ticks
+   and executable identity. Wait for native READY and the ordinary warmup.
+   Require the schema-2 header and `armed` record in `cuda.<pid>.jsonl`.
+   Match PID and start ticks against the receipt in the same PID namespace.
+2. Atomically publish the regular file `start` with mode `0600`, owned by
+   the native UID, in the private output directory. Its exact ASCII content
+   is `SFNX-CUDA-TRACE/2 start PID START_TICKS\n`. Substitute the decimal
+   native PID and start ticks, including the final newline. Stage content
+   outside the fresh directory on the same filesystem and rename it into
+   place. Wait for the first `clock` row whose point is `start` before
+   dispatching the profile request. Let the normal request path finish.
+3. After client DONE and the existing native drain, publish the same form
+   of file at `stop`, with `stop` in the body. Keep both markers in place
+   until the capture footer is available. The recorder rejects stale,
+   unknown, oversized, mistimed or mismatched markers, including a stop
+   before start. `ARM_TIMEOUT`, `INVALID_MARKER` and `SETUP_FAILED` are
+   distinct terminal reasons.
 
-Start with 6 seconds, with 15 seconds the in-process limit. The recorder
-waits at most 15 minutes for the marker and does not collect activity during
-cold load. CUDA-side buffer settings are 1 MiB per device buffer, two
-preallocated buffers and eight buffers per context. There are at most
-sixteen 1 MiB client buffers per process. The raw JSONL has a hard 128 MiB
-file cap including space for footer data. Reported losses include CUPTI
-drop counts, exhausted client buffers, forced-flush incomplete records,
-invalid buffers, unknown record types and events discarded at the byte cap.
-CUPTI disable and final flush are synchronous host operations. The recorder
-does not call a CUDA synchronization API or signal the engine. The outer
-lease remains responsible for its deadline if a driver call stalls.
+Start with 6 seconds. The budget begins at the first activity enable and
+has a 15-second maximum. The analyzer clips display and coverage at that
+deadline. The recorder waits at most 15 minutes for start. A CUDA call
+already in progress can return after its deadline. Client buffers are
+sixteen 1 MiB slots, with at most eight slots held by the asynchronous
+writer handoff. CUPTI buffer callbacks use bounded atomic bookkeeping.
+The writer owns decoding and file output. Saturation reports dropped
+buffers and bytes as well as CUPTI's available drop count. The configured
+CUDA device pool is eight 1 MiB buffers per context, with two
+preallocated. This is the pool setting. CUDA and CUPTI may allocate other
+internal memory.
+
+The raw JSONL hard cap is 128 MiB. The control path waits at most two
+seconds for CUPTI disable and forced flush, then up to two seconds for
+the writer. A stall publishes a separate `partial.<pid>.json` receipt.
+That receipt takes precedence over a footer. The recorder remains resident
+until the process exits. It does not synchronize CUDA or signal the engine.
+A stalled driver or filesystem can also prevent a receipt from reaching
+disk. The parent should record PARTIAL on missing acknowledgement or
+footer by its outer deadline and use its existing request and teardown
+path. Treat any loss, truncation or missing expected coverage as partial.
 
 The graph view comes from graph and node IDs on kernel, regular copy,
 peer-copy and memset activities, plus runtime/driver calls such as
@@ -112,38 +127,56 @@ numeric fields are exported.
 python3 tools/trace/correlate.py \
   --capture /evidence/arm/cuda.NATIVE_PID.jsonl --host-dir /evidence/arm \
   --case /evidence/arm/CAPTURE_CASE.analysis.json \
-  --run RUN_ID --arm ARM_ID --source TRACE_SOURCE_SHA --out /evidence/timeline
+  --run RUN_ID --arm ARM_ID --source TRACE_SOURCE_SHA \
+  --device-uuid GPU-UUID-0 --device-uuid GPU-UUID-1 --out /evidence/timeline
 ```
 
-Repeat `--device-uuid` for each GPU in verified CUDA ordinal order to join
-NVML and CUPTI device labels. The script writes a new output directory with
-`timeline.jsonl`, `timeline.csv`, `resources.csv`, `perfetto.json`, a
-summary and standalone waterfall, GPU, resource and counter SVGs. GPU SVG
-bins show the presence of recorded activity. Duration sums can overlap.
-CPU expert job timings, precise mailbox spans and unsampled or unsupported
-resource metrics are unavailable. Request and phase tracks use the same
-host monotonic time axis as activity. Start, periodic and stop CUPTI clocks
-are bracketed around host monotonic reads. UTC uses separate bracketed
-realtime reads and is unavailable across a detected realtime step. Preserve
-the anchors and reported bracket width in comparisons. Exit 2 indicates
-a partial activity capture; the available evidence is still exported.
+Supply every expected GPU UUID in verified CUDA ordinal order, including
+all six for the DS41 arm. Coverage requires an in-window kernel on each
+expected GPU, at least one regular or peer copy, and both runtime and
+driver API activity. Additional classes can be required with
+`--expect-activity`; optional classes appear in the observed counts.
+Whole activities inside the verified interval qualify for coverage.
+Clipped events can still appear in the timeline. The summary reports
+filtered and clipped counts and missing classes and device ordinals.
+Input line lengths, launch receipts and aggregate host inputs are bounded.
 
-An optional `--frames` JSONL sidecar can provide existing timed `frame`,
-`sse`, `window` and `counter` records. It uses `native_pid`,
-`monotonic_ns`, optional `end_monotonic_ns`, and a short opaque `name`.
-Carry the actual `request_id`, `lane`, `lane_generation`, `window_id`,
-`ticket`, `stage` and `phase` where observed. A shared `window` has a
-`window_id`, an interval and a `request_ids` list. To bind GPU activity
-to a window, supply its independently observed CUPTI `correlation`,
-`device`, `context` and `stream`. The analyzer joins only a unique binding
-that contains the activity. Host traffic overlap by itself leaves GPU
-ownership unset. A `counter` can include explicit per-pass
-`accepted_length`, `committed` and `cycle_ns`. Aggregate accepts/offers are
-available from framed completions, while the histogram requires actual
-per-pass samples. If deeper attribution is required, the engine owner can
-export the existing window/ticket boundary and membership at launch/settle
-with the correlation tuple. No native changes are needed for the first
-capture.
+The new output directory contains `timeline.jsonl`, `timeline.csv`,
+`resources.csv`, `perfetto.json`, a summary and standalone waterfall,
+GPU, resource and counter SVGs. Each view carries receipt health.
+GPU SVG bins show recorded intervals. Duration sums can overlap.
+Resource samples are displayed as points with explicit unavailable status
+and source resolutions where provided. The host track covers the
+observed process span. CUDA coverage is limited to the captured interval.
+Per-expert job timings and precise mailbox spans are unavailable.
+
+The recorder configures CUPTI to use nanoseconds from `CLOCK_MONOTONIC`
+and verifies system thread IDs. Linux IDs are in the native PID namespace.
+The analyzer checks strictly increasing CUPTI/host anchors, bracket
+width and offset. Wall clock anchors use `CLOCK_REALTIME` independently.
+Segments with detected UTC steps are left unmapped. GPU buffer delivery
+order can differ from activity timestamps.
+
+The optional `--frames` JSONL sidecar accepts timed `frame`, `sse`,
+`window` and `counter` records. Every row includes `run`, `arm`,
+`native_pid`, `native_start_ticks`, and `launch_receipt_sha256` of the
+exact `native-start.json` file. Use `monotonic_ns`, optional
+`end_monotonic_ns`, and a short opaque `name`. Carry the actual
+`request_id`, `lane`, `lane_generation`, `window_id`, `ticket`,
+`stage` and `phase` where observed. A shared `window` includes a
+`window_id`, an interval and `request_ids`. Supply independently
+observed CUPTI `correlation`, `device`, `context` and `stream` to
+bind GPU work. The original activity interval must fit one unique
+window, with no other overlapping window for that binding. Work with
+ambiguous ownership stays unassigned. Precise attribution can use
+engine-owner launch and settle records with this tuple. The first
+hardware capture can proceed with the existing host evidence.
+
+A `counter` row can include explicit per-pass `accepted_length`,
+`committed` and `cycle_ns`. Aggregate accepts and offers come from
+framed native completions. The accepted-length histogram uses actual
+per-pass samples. Exit 2 returns available evidence with a partial
+capture status.
 
 ## Measure overhead separately
 
@@ -162,7 +195,9 @@ For `overhead.py`, supply one JSON receipt per arm. Each has
 `collector` of `off` or `cupti_node` and an ordered `lanes` array. Each
 lane has `output_sha256`, `completion_tokens`, `accepted`, `offered`,
 and client `started_ns`, `first_content_ns`, `last_content_ns`, and
-`ended_ns`. Include the on arm's `native_pid` and `native_start_ticks`.
+`ended_ns`. Both receipts require `native_drain_complete: true` and
+`native_drained_ns` after the client window. Include the on arm's
+`native_pid` and `native_start_ticks`.
 
 ```sh
 python3 tools/trace/overhead.py --off off.json --on on.json \

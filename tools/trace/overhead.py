@@ -50,10 +50,15 @@ def compare(off, on, health):
     a, b = off["lanes"], on["lanes"]
     if len(a) != len(b) or not 1 <= len(a) <= 64:
         raise ValueError("unmatched lane count")
-    clock = health["clock_anchors"]
-    captured = bool(health["complete"] and len(clock) >= 2 and
-                    min(lane["started_ns"] for lane in b) >= clock[0]["mono_after_ns"] and
-                    max(lane["ended_ns"] for lane in b) <= clock[-1]["mono_before_ns"])
+    for arm, lanes in ((off, a), (on, b)):
+        if (arm.get("native_drain_complete") is not True or type(arm.get("native_drained_ns")) is not int or
+                arm["native_drained_ns"] < max(lane["ended_ns"] for lane in lanes)):
+            raise ValueError("missing completed native drain after the measured client window")
+    anchors = health["clock_anchors"]
+    interval = health.get("captured_interval_mono_ns")
+    captured = bool(health["complete"] and interval and len(anchors) >= 2 and
+                    min(lane["started_ns"] for lane in b) >= max(anchors[0]["mono_after_ns"], interval[0]) and
+                    on["native_drained_ns"] <= min(anchors[-1]["mono_before_ns"], interval[1]))
     lanes = []
     for index, (x, y) in enumerate(zip(a, b)):
         if not digest(x.get("output_sha256")) or any(x.get(key) != y.get(key) for key in LANE_MATCH):
