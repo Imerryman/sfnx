@@ -65,6 +65,10 @@ struct PoolOpts {
 
 class CpuPool {
 public:
+    struct Last {
+        int jobs = 0, gu_split = 0, dn_rows = 0;
+        double us = 0;
+    };
     CpuPool(const NumaArena& a, const PoolOpts& o = {});
     ~CpuPool();
     CpuPool(const CpuPool&) = delete;
@@ -73,7 +77,8 @@ public:
     // computes the batch (the calling thread works in part 0; one batch at a time) and returns the mask of window
     // rows written. Throws on a malformed batch (the mailbox service checks requests before they get here), and
     // std::logic_error when another thread is in run() already
-    uint32_t run(const Batch& b);
+    // When requested, copy the dispatch counters before giving up ownership of the plan.
+    uint32_t run(const Batch& b, Last* dispatch = nullptr);
     const NumaArena& arena() const { return a_; }
     int parts() const { return (int) part_.size(); }
     int max_rows() const { return o_.max_rows; }
@@ -86,10 +91,6 @@ public:
     void release_service();
     std::string describe() const;   // each part's node and pinned CPUs
     // the last batch: jobs and the microseconds from run()'s start to the last part done
-    struct Last {
-        int jobs = 0, gu_split = 0, dn_rows = 0;
-        double us = 0;
-    };
     Last last() const { return last_; }
 
 private:
@@ -138,6 +139,8 @@ struct SvcOpts {
     int idle_us = 200000;    // after this long without a request the thread naps between polls
     int nap_us = 50;         // ... this long, until a request or wake()
     std::vector<float> lim;  // the activation's clamp by layer (one value: every layer)
+    static constexpr size_t max_trace_calls = 4096;
+    size_t trace_calls = 0;  // keep this many recent successful dispatches; zero disables the trace
 };
 class MbService {
 public:
@@ -170,6 +173,19 @@ public:
         double max_us = 0;
     };
     Stats stats() const;
+    struct Call {
+        uint32_t seq;
+        int box, slot, layer, width, cold_entries, expert_rows, jobs;
+        double dispatch_us, mailbox_us;
+    };
+    struct Trace {
+        Stats stats;
+        size_t capacity;
+        uint64_t first, end;
+        std::vector<Call> calls;
+        std::string report(uint64_t epoch, uint64_t begin, const Stats& before) const;
+    };
+    Trace trace_since(uint64_t begin) const;
 
 private:
     CpuPool& pool_;
@@ -184,6 +200,8 @@ private:
     std::condition_variable cv_;
     bool woken_ = false;
     Stats st_;
+    std::vector<Call> trace_;
+    uint64_t trace_end_ = 0;
     std::vector<int> slots_;
     std::vector<uint8_t> seen_exp_;
     // the request being served, copied out of its slot before anything reads it (serve(): a card that gave up on a

@@ -942,6 +942,72 @@ bool call_ok(const FakeDevice& dev, uint32_t seq, const Model& M, const NumaAren
     return answer_ok(dev, seq, M, A, b, want, why);
 }
 
+void test_service_trace(int node) {
+    const ExpertShape shape{128, 64, 128, 8, true, Act::SWIGLU};
+    const Model model = make_model("service trace", shape, 10.0f, 2, 3, 47);
+    const auto arena = make_arena(model, {node});
+    PoolOpts po;
+    po.threads = 1;
+    po.gu_split = 1;
+    po.dn_rows = 64;
+    CpuPool pool(*arena, po);
+    const MbLayout layout{shape.k_in, shape.n_out, 1, 8, 8};
+    SvcOpts so;
+    so.lim = {model.lim};
+    Rng r(49);
+    const TB small = make_batch(model, r, 0, 1, {1}, "width 1");
+    const TB wide = make_batch(model, r, 0, 6, {6, 2}, "width 6");
+    const TB other = make_batch(model, r, 1, 3, {2}, "layer 1");
+    const auto dispatch = [&](const FakeDevice& dev, uint32_t seq, const TB& b) {
+        std::string why;
+        if (!call_ok(dev, seq, model, *arena, b, reference(model, *arena, b), why))
+            throw std::runtime_error("service trace " + why);
+    };
+    {
+        Mem m(layout.bytes());
+        MbService svc(pool, {{m.p, layout}}, so);
+        dispatch({layout, m.p}, 64, small);
+        svc.stop();
+        const auto off = svc.trace_since(0);
+        if (off.capacity || off.end || !off.calls.empty() || off.stats.requests != 1) fail("service trace default off");
+        else ok("service trace default off, mailbox answer bit for bit");
+    }
+    so.trace_calls = 2;
+    Mem m0(layout.bytes()), m1(layout.bytes());
+    const FakeDevice d0{layout, m0.p}, d1{layout, m1.p};
+    MbService svc(pool, {{m0.p, layout}, {m1.p, layout}}, so);
+    dispatch(d0, 64, small);
+    const auto first = svc.trace_since(0);   // the mailbox answer already makes its record visible
+    if (first.end != 1 || first.calls.size() != 1 || first.calls[0].box != 0 || first.calls[0].seq != 64 ||
+        first.calls[0].jobs != 6) fail("service trace first dispatch");
+    dispatch(d1, 64, wide);   // same seq and slot, another box
+    dispatch(d0, 129, other);
+    d0.self_answer(193);
+    d1.publish(128, 2, small.T, small.xq.data(), small.ent.data(), 1);   // bad layer, no dispatch
+    uint32_t err = 0;
+    if (d1.wait(128, 5000000000ull, now_ns, &err) != FakeDevice::ABORTED || err != MB_ERR_LAYER)
+        fail("service trace expected layer refusal");
+    const auto total = svc.trace_since(0);
+    const auto delta = svc.trace_since(first.end);
+    if (total.first != 1 || total.end != 3 || total.calls.size() != 2 || total.capacity != 2 || delta.first != 1 ||
+        delta.end != 3 || delta.calls.size() != 2 || total.stats.requests != 3 || total.stats.aborted != 1 ||
+        total.stats.entries != 4 || total.stats.rows != 11) fail("service trace bounded counts");
+    if (total.calls.size() == 2) {
+        const auto& a = total.calls[0];
+        const auto& b = total.calls[1];
+        if (a.box != 1 || a.seq != 64 || a.slot != 0 || a.layer != 0 || a.width != 6 || a.cold_entries != 2 ||
+            a.expert_rows != 8 || a.jobs != 15 || b.box != 0 || b.seq != 129 || b.slot != 1 || b.layer != 1 ||
+            b.width != 3 || b.cold_entries != 1 || b.expert_rows != 2 || b.jobs != 8)
+            fail("service trace copied request identity or job counts");
+    }
+    for (const auto& c : total.calls)
+        if (!std::isfinite(c.dispatch_us) || !std::isfinite(c.mailbox_us) || c.dispatch_us < 0 || c.dispatch_us > c.mailbox_us)
+            fail("service trace dispatch duration outside mailbox duration");
+    std::puts(total.report(0, 0, {}).c_str());
+    std::puts(delta.report(0, first.end, first.stats).c_str());
+    if (!fails) ok("service trace two mailboxes, dispatch and refusal counts, duration bounds, ring loss and delta");
+}
+
 void test_mailbox(const Model& M, NumaArena& A, const std::vector<TB>& bs, const std::vector<Out>& want) {
     const std::string tag = std::string("mailbox (") + M.name + ", " + std::to_string(A.parts()) + " parts)";
     PoolOpts po;
@@ -1338,8 +1404,6 @@ void test_calibration(NumaArena& A, float lim) {
 }  // namespace
 
 int main(int argc, char** argv) {
-    (void) argc;
-    (void) argv;
     // a hang (a lost wake, a job never claimed) fails the test rather than holding the shared build lock: the whole
     // test takes about a minute on a busy box
     std::thread([] {
@@ -1357,6 +1421,10 @@ int main(int argc, char** argv) {
         std::printf("\n");
         const int node = topo.nodes[0];
         if (!topo.mem_ok(node)) throw std::runtime_error("the process may not take memory from its CPUs' node");
+        if (argc == 2 && std::strcmp(argv[1], "--service-trace") == 0) {
+            test_service_trace(node);
+            return fails ? 1 : 0;
+        }
         test_kernels();
 
         ExpertShape ds;

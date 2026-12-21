@@ -1042,6 +1042,22 @@ static bool args_ok(int argc, char** argv) {
 
 // lanes_decode: each run (comma-separated prompt files, ref/NAME.bin for a bare NAME: a lane each) on an engine of its
 // own (FNX_REC writes an engine line before each run's calls), its lanes decoding together through batched windows
+#if FNX_DS41
+struct PoolReport {
+    fnx::Engine& engine;
+    bool enabled = true;
+    ~PoolReport() noexcept {
+        if (!enabled) return;
+        try {
+            const auto line = engine.tier_line(false);
+            if (!line.empty()) std::fprintf(stderr, "%s\n", line.c_str());
+        } catch (const std::exception& ex) {
+            std::fprintf(stderr, "ds41 pool stats failed: %s\n", ex.what());
+        }
+    }
+};
+#endif
+
 // with drafts as the lab's bdecode does (Flash-Next's lab command), for any model: the draft layer given (Nano's draft
 // GGUF), N tokens a lane (fewer if a lane stops: FNX_BDECODE_EOS=0 decodes through the stop tokens), prod's sampling with
 // fixed seeds (FNX_BDECODE_SEED + lane), FNX_BDECODE_K draft-layer drafts at most (default 3) and 15 lookup drafts.
@@ -1080,6 +1096,9 @@ static int lanes_decode(fnx::Model& m, const fnx::Mtp* mtp, int n, const std::ve
         const int nl = (int) prompts.size();
         if (nl < 1 || nl > fnx::MAXT) { std::fprintf(stderr, "lanes_decode: a run of 1..%d prompts, not '%s'\n", fnx::MAXT, run.c_str()); return 2; }
         fnx::Engine e(m, env_ctx((int) longest + n + 256), nl);
+#if FNX_DS41
+        PoolReport pool_report{e, fnx::env_int("FNX_DS41_CPU_TRACE_CALLS", 0) > 0};
+#endif
         if(mtp)e.mtp_attach(*mtp);
         std::vector<int> lanes{0};
         while ((int) lanes.size() < nl) lanes.push_back(e.add_lane());
@@ -1244,13 +1263,7 @@ extern "C" int fnx_run_cmd(fnx::Model* model, int argc, char** argv) {
     fnx::Engine e(m, (int) fnx::env_int("FNX_MAX_CTX", 4096),
                   (int) fnx::env_int("FNX_LANES", 1));
 #if FNX_DS41 // ds41 WP6b: lab commands get the same request counters as the serving path
-    struct PoolReport {
-        fnx::Engine& engine;
-        ~PoolReport() noexcept {
-            try { const auto line=engine.tier_line(false);if(!line.empty())std::fprintf(stderr,"%s\n",line.c_str()); }
-            catch(const std::exception& ex) { std::fprintf(stderr,"ds41 pool stats failed: %s\n",ex.what()); }
-        }
-    } pool_report{e};
+    PoolReport pool_report{e};
 #endif
     if (mode == "logits") {
         if (argc < 7) { std::fprintf(stderr, "logits needs PROMPT.bin CONT.lgr T OUT.lgr\n"); return 2; }

@@ -9,6 +9,8 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <iomanip>
+#include <locale>
 #include <new>
 #include <sstream>
 #include <stdexcept>
@@ -341,7 +343,7 @@ void CpuPool::work(int p, uint32_t g) {
     if (local) Q.done.fetch_add(local, std::memory_order_release);
 }
 
-uint32_t CpuPool::run(const Batch& b) {
+uint32_t CpuPool::run(const Batch& b, Last* dispatch) {
     // one batch at a time: the pool holds one batch's plan and counters (Maya #1421: two callers at once mixed their
     // batches). A second caller is a bug in the caller, so it throws rather than waits
     if (busy_.exchange(true, std::memory_order_acquire)) throw std::logic_error("CpuPool::run: called from two threads at once");
@@ -355,7 +357,10 @@ uint32_t CpuPool::run(const Batch& b) {
     if (b.layer < 0 || b.layer >= a_.layers() || a_.slots(b.layer) == 0) bad("layer " + std::to_string(b.layer) + " has no cold slots");
     if (b.nrows < 1 || b.nrows > MB_ROWS) bad(std::to_string(b.nrows) + " window rows");
     if (b.nent < 0 || b.nent > o_.max_ent) bad(std::to_string(b.nent) + " entries (at most " + std::to_string(o_.max_ent) + ")");
-    if (b.nent == 0) return 0;
+    if (b.nent == 0) {
+        if (dispatch) *dispatch = {};
+        return 0;
+    }
     if (!b.xq || b.xq_row < (size_t) s.kb() * 36 || !b.ent || !b.slot) bad("no q8_1 rows, entries or slots");
     for (int p = 0; p < parts(); ++p)
         if (!b.out[p]) bad("no output rows for part " + std::to_string(p));
@@ -455,6 +460,7 @@ uint32_t CpuPool::run(const Batch& b) {
     last_.gu_split = P.split;
     last_.dn_rows = P.dn_rows;
     last_.us = now_us() - t0;
+    if (dispatch) *dispatch = last_;
     P.b = nullptr;
     return P.mask;
 }
@@ -747,6 +753,8 @@ MbService::MbService(CpuPool& pool, const std::vector<Box>& boxes, const SvcOpts
     if (o_.lim.size() != 1 && o_.lim.size() != (size_t) A.layers())
         throw std::runtime_error("MbService: the activation's clamp for one layer or every layer (" + std::to_string(o_.lim.size()) + " given)");
     if (o_.idle_us < 0 || o_.nap_us < 1) throw std::runtime_error("MbService: idle_us / nap_us");
+    if (o_.trace_calls > SvcOpts::max_trace_calls) throw std::runtime_error("MbService: trace capacity exceeds limit");
+    trace_.resize(o_.trace_calls);
     if (!pool_.claim_service())
         throw std::runtime_error("MbService: this pool already has a service: one thread polls every stage's box, so pass them all to one service");
     try {
@@ -789,14 +797,48 @@ MbService::Stats MbService::stats() const {
     return st_;
 }
 
+MbService::Trace MbService::trace_since(uint64_t begin) const {
+    std::lock_guard<std::mutex> lk(mu_);
+    const size_t capacity = trace_.size();
+    const uint64_t oldest = trace_end_ - std::min<uint64_t>(trace_end_, capacity);
+    const uint64_t first = std::max(begin, oldest);
+    Trace result{st_, capacity, first, trace_end_, {}};
+    if (first < trace_end_) {
+        result.calls.reserve(trace_end_ - first);
+        for (uint64_t i = first; i < trace_end_; ++i) result.calls.push_back(trace_[i % capacity]);
+    }
+    return result;
+}
+
+std::string MbService::Trace::report(uint64_t epoch, uint64_t begin, const Stats& before) const {
+    std::ostringstream o;
+    o.imbue(std::locale::classic());
+    o << std::fixed << std::setprecision(3)
+      << "ds41_cpu_pool_v1 epoch=" << epoch << " capacity=" << capacity
+      << " begin=" << begin << " end=" << end << " retained=" << calls.size() << " omitted=" << first - begin
+      << " answered=" << stats.requests - before.requests << " aborted=" << stats.aborted - before.aborted
+      << " cold_entries=" << stats.entries - before.entries << " expert_rows=" << stats.rows - before.rows
+      << " mailbox_us=" << stats.busy_us - before.busy_us << " queue_us=unavailable";
+    for (size_t i = 0; i < calls.size(); ++i) {
+        const Call& c = calls[i];
+        o << "\nds41_cpu_pool_call_v1 index=" << first + i << " stage=" << c.box
+          << " seq=" << c.seq << " slot=" << c.slot << " layer=" << c.layer << " width=" << c.width
+          << " cold_entries=" << c.cold_entries << " expert_rows=" << c.expert_rows
+          << " jobs=" << c.jobs << " dispatch_us=" << c.dispatch_us << " mailbox_us=" << c.mailbox_us;
+    }
+    return o.str();
+}
+
 void MbService::answer_abort(int bi, int s, uint32_t seq, uint32_t err) {
     const MbLayout& L = box_[(size_t) bi].layout;
     MbRespHead* a = L.resp(box_[(size_t) bi].base, s);
     a->rows = 0;
     a->err = err;
     a->parts = (uint32_t) pool_.parts();
+    std::unique_lock<std::mutex> lk(mu_, std::defer_lock);
+    if (!trace_.empty()) lk.lock();
     __atomic_store_n(&a->seq, seq ^ MB_ABORT, __ATOMIC_RELEASE);
-    std::lock_guard<std::mutex> lk(mu_);
+    if (!lk.owns_lock()) lk.lock();
     ++st_.aborted;
 }
 
@@ -864,6 +906,8 @@ bool MbService::serve(int bi, int s, uint32_t seq) {
     if (rows > pool_.max_rows()) return refuse(MB_ERR_LIMIT);   // its own reason: the entry count itself was legal
     MbRespHead* a = L.resp(base, s);
     uint32_t mask = 0;
+    const bool tracing = !trace_.empty();
+    CpuPool::Last dispatch;
     if (nent > 0) {
         Batch b;
         b.layer = layer;
@@ -877,7 +921,7 @@ bool MbService::serve(int bi, int s, uint32_t seq) {
         for (int p = 0; p < pool_.parts(); ++p) b.out[p] = L.part(a, p, 0);
         b.out_stride = L.part_row();
         try {
-            mask = pool_.run(b);
+            mask = pool_.run(b, tracing ? &dispatch : nullptr);
         } catch (const std::exception& ex) {
             std::fprintf(stderr, "cpu pool: request %u (layer %d): %s\n", seq, layer, ex.what());
             return refuse(MB_ERR_POOL);
@@ -886,14 +930,21 @@ bool MbService::serve(int bi, int s, uint32_t seq) {
     a->rows = mask;
     a->err = MB_OK;
     a->parts = (uint32_t) pool_.parts();
+    // With tracing, a reader that saw the answer must see its record in the next snapshot too.
+    std::unique_lock<std::mutex> lk(mu_, std::defer_lock);
+    if (tracing) lk.lock();
     __atomic_store_n(&a->seq, seq, __ATOMIC_RELEASE);
     const double us = now_us() - t0;
-    std::lock_guard<std::mutex> lk(mu_);
+    if (!tracing) lk.lock();
     ++st_.requests;
     st_.entries += (uint64_t) nent;
     st_.rows += (uint64_t) rows;
     st_.busy_us += us;
     st_.max_us = std::max(st_.max_us, us);
+    if (tracing && nent > 0) {
+        trace_[trace_end_ % trace_.size()] = {seq, bi, s, layer, nrows, nent, rows, dispatch.jobs, dispatch.us, us};
+        ++trace_end_;
+    }
     return true;
 }
 

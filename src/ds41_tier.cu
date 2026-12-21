@@ -82,6 +82,7 @@ struct CpuTier {
         unsigned* paused = nullptr;    // Engine-owned, read by the captured record nodes
         unsigned long long *stats = nullptr, *ls = nullptr;
         std::vector<unsigned long long> last;
+        std::array<unsigned long long, tier::S_N> last_gpu{};
     };
     Runtime& rt;
     std::unique_ptr<cpu::NumaArena> arena;
@@ -97,6 +98,8 @@ struct CpuTier {
     bool warming = false, timing = false;
     PhaseStats ticks{}, last_ticks{};
     cpu::MbService::Stats last_service{};
+    cpu::MbService::Stats last_trace{};
+    uint64_t trace_epoch = 0, trace_begin = 0;
     unsigned long long limit=0;
     explicit CpuTier(Runtime& r):rt(r){}
     ~CpuTier() {
@@ -111,6 +114,10 @@ struct CpuTier {
 };
 std::shared_ptr<CpuTier> pool_load(Runtime& rt,const Gguf& g){
     auto t=std::make_shared<CpuTier>(rt);
+    const auto trace_calls = env_int("FNX_DS41_CPU_TRACE_CALLS", 0);
+    if (trace_calls < 0 || trace_calls > static_cast<long long>(cpu::SvcOpts::max_trace_calls))
+        throw std::runtime_error("FNX_DS41_CPU_TRACE_CALLS: 0..4096");
+    t->so.trace_calls = size_t(trace_calls);
     auto ho = tier::HeatOpts::from_env();
     if (!std::getenv("FNX_TIER_MARGIN")) ho.margin = 2;
     if (!std::getenv("FNX_TIER_PLUS")) ho.plus = 4;
@@ -191,8 +198,15 @@ void pool_attach(CardBuf& b){auto& t=*b.runtime->cpu_tier;
     }
     s.paused = dalloc<unsigned>(1);
     ck(set_heat_pause(s.paused, false, b.st), "ds41 pool heat gate init");
-    s.stats = dalloc<unsigned long long>(tier::S_N);
-    s.ls = dalloc<unsigned long long>(NL*tier::L_N);
+    if (t.so.trace_calls) {
+        // Include the existing stage totals in the same stats readback as the layer totals.
+        s.ls = dalloc<unsigned long long>(NL*tier::L_N + tier::S_N);
+        s.stats = s.ls + NL*tier::L_N;
+        s.last_gpu = {};
+    } else {
+        s.stats = dalloc<unsigned long long>(tier::S_N);
+        s.ls = dalloc<unsigned long long>(NL*tier::L_N);
+    }
 }
 Publish pool_publish(CardBuf& b,int l){auto& t=*b.runtime->cpu_tier;auto& s=t.stage[t.rt.plan.model.cards[b.logical].stage];return {s.gpu,s.L,b.xq,(unsigned*)(b.ctl+1),l,l};}
 void pool_record(CardBuf& b,int l,int T){auto& t=*b.runtime->cpu_tier;auto& s=t.stage[t.rt.plan.model.cards[b.logical].stage];if(s.lead==&b)record_routes<TOPK><<<1,1,0,b.st>>>(b.topi,b.ec.slot_of+l*NEXP,s.heat+l*NEXP,s.paused,s.stats,s.ls+l*tier::L_N,T);}
@@ -299,8 +313,47 @@ void pool_tick(Runtime& rt, AdmissionPhase phase, bool busy) {
                      [&](TickPart part) { timer.mark(part); });
     if (stats) stats->swaps += t.swaps.size();
 }
-void pool_restart(Runtime& rt){if(!rt.cpu_tier)return;auto& t=*rt.cpu_tier;t.service.reset();for(auto& s:t.stage)std::memset(s.box,0,s.L.bytes());t.start();t.last_service={};}
-std::string pool_stats(Runtime& rt,bool delta){if(!rt.cpu_tier)return {};auto& t=*rt.cpu_tier;std::ostringstream o;o<<"ds41 cpu tier swaps="<<(t.admission?t.admission->finished:0)<<std::fixed<<std::setprecision(3);for(auto& s:t.stage){if(!s.lead)continue;ck(cudaSetDevice(s.lead->dev),"pool stats device");std::vector<unsigned long long> v(NL*tier::L_N);ck(cudaMemcpy(v.data(),s.ls,v.size()*8,cudaMemcpyDeviceToHost),"pool stats");for(int l=0;l<NL;++l){auto at=l*tier::L_N;auto rows=v[at]- (delta?s.last[at]:0),cold=v[at+1]-(delta?s.last[at+1]:0),ns=v[at+3]-(delta?s.last[at+3]:0);if(rows)o<<" L"<<l<<" hit="<<(1.-double(cold)/(rows*TOPK))*100<<"% cpu_exposed_ms="<<ns/1e6;}if(delta)s.last=v;}
+void pool_restart(Runtime& rt) {
+    if (!rt.cpu_tier) return;
+    auto& t = *rt.cpu_tier;
+    t.service.reset();
+    for (auto& s : t.stage) std::memset(s.box, 0, s.L.bytes());
+    t.start();
+    t.last_service = {};
+    ++t.trace_epoch;
+    t.trace_begin = 0;
+    t.last_trace = {};
+}
+
+std::string pool_stats(Runtime& rt, bool delta) {
+    if (!rt.cpu_tier) return {};
+    auto& t = *rt.cpu_tier;
+    const bool tracing = t.so.trace_calls != 0;
+    constexpr size_t layer_stats = NL * tier::L_N;
+    std::ostringstream o, gpu;
+    o << "ds41 cpu tier swaps=" << (t.admission ? t.admission->finished : 0) << std::fixed << std::setprecision(3);
+    for (size_t stage = 0; stage < t.stage.size(); ++stage) {
+        auto& s = t.stage[stage];
+        if (!s.lead) continue;
+        ck(cudaSetDevice(s.lead->dev), "pool stats device");
+        std::vector<unsigned long long> v(layer_stats + (tracing ? tier::S_N : 0));
+        ck(cudaMemcpy(v.data(), s.ls, v.size() * sizeof(v[0]), cudaMemcpyDeviceToHost), "pool stats");
+        for (int l = 0; l < NL; ++l) {
+            const auto at = l * tier::L_N;
+            const auto rows = v[at + tier::L_CALLS] - (delta ? s.last[at + tier::L_CALLS] : 0);
+            const auto cold = v[at + tier::L_COLD] - (delta ? s.last[at + tier::L_COLD] : 0);
+            const auto ns = v[at + tier::L_WAIT_NS] - (delta ? s.last[at + tier::L_WAIT_NS] : 0);
+            if (rows) o << " L" << l << " hit=" << (1. - double(cold) / (rows * TOPK)) * 100 << "% cpu_exposed_ms=" << ns / 1e6;
+        }
+        if (delta) std::copy_n(v.begin(), layer_stats, s.last.begin());
+        if (tracing) {
+            const auto count = [&](tier::Stat stat) { return v[layer_stats + stat] - (delta ? s.last_gpu[stat] : 0); };
+            gpu << "\nds41_cpu_pool_gpu_v1 stage=" << stage << " calls=" << count(tier::S_CALLS)
+                << " cold_picks=" << count(tier::S_COLD) << " pending=" << count(tier::S_WAITS)
+                << " poll_ns=" << count(tier::S_WAIT_NS);
+            if (delta) std::copy_n(v.begin() + layer_stats, tier::S_N, s.last_gpu.begin());
+        }
+    }
     if (t.timing) {
         if (t.service) {
             // The service accounts completed requests under its mutex, just after publishing each answer.
@@ -331,6 +384,15 @@ std::string pool_stats(Runtime& rt,bool delta){if(!rt.cpu_tier)return {};auto& t
               << ",other_ms=" << std::max(0.0, wall - sync - read - decide - movement - publication) << '}';
         }
         if (delta) t.last_ticks = t.ticks;
+    }
+    if (tracing && t.service) {
+        const uint64_t begin = delta ? t.trace_begin : 0;
+        const auto trace = t.service->trace_since(begin);
+        o << '\n' << trace.report(t.trace_epoch, begin, delta ? t.last_trace : cpu::MbService::Stats{}) << gpu.str();
+        if (delta) {
+            t.trace_begin = trace.end;
+            t.last_trace = trace.stats;
+        }
     }
     return o.str();
 }
