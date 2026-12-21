@@ -1069,8 +1069,16 @@ LoadPlan load_plan(const Plan& p, const Gguf& g, int context, int lanes, const s
     return load_plan(p, layout_of(g), context, lanes, ranked);
 }
 
+DeviceStaging device_staging_plan(const char* setting, bool full_cpu_pool, const char* prefill) {
+    if (!setting || std::strcmp(setting, "0") == 0) return DeviceStaging::keep;
+    if (std::strcmp(setting, "1") != 0) throw std::runtime_error("FNX_DS41_OMIT_DEVICE_STAGING: 0 or 1");
+    if (!full_cpu_pool || (prefill && std::strcmp(prefill, "simple") != 0))
+        throw std::runtime_error("FNX_DS41_OMIT_DEVICE_STAGING=1 requires the full DS41 CPU pool and ordinary prefill");
+    return DeviceStaging::omit_for_ordinary_pool;
+}
+
 LoadPlan load_plan(const Plan& base, const Layout& g, int context, int lanes, const std::vector<ExpertId>& ranked,
-                   int draft_owner, size_t draft_scratch) {
+                   int draft_owner, size_t draft_scratch, DeviceStaging staging) {
     if (!context) context = ds41_context;
     if (!lanes) lanes = ds41_lanes;
     if (context < 1 || context > base.ctx_train || lanes < 1 || lanes > 6)
@@ -1173,6 +1181,9 @@ LoadPlan load_plan(const Plan& base, const Layout& g, int context, int lanes, co
         auto& c = p.cards[k];
         auto& m = out.memory[k];
         m = fixed(c, &out.slices[k]);
+        // Ordinary pool windows have no reader of the device staging region. Apply the credit
+        // after DSpark FF apportionment so the opt-in cannot change the existing weight partition.
+        if (staging == DeviceStaging::omit_for_ordinary_pool) m.staging = 0;  // already 256-byte aligned
         c.keep = m.total() - m.weights;
         if (m.weights != c.dense()) throw std::runtime_error("ds41: dense allocation disagrees with contract");
     }
@@ -1456,7 +1467,7 @@ CardLoader::CardLoader(const LoadPlan& p, const Gguf& g, int stage, const std::v
             }
             if (c.memory.pages) c.pages = alloc(c, c.memory.pages);
             c.rings = alloc(c, c.memory.rings);
-            c.staging = alloc(c, c.memory.staging);
+            if (c.memory.staging) c.staging = alloc(c, c.memory.staging);
             c.scratch = alloc(c, c.memory.scratch);
             if (c.used != c.memory.total()) throw std::runtime_error("ds41 arena allocation total differs from plan");
             gpu_check(cudaDeviceSynchronize(), "ds41 sync");

@@ -218,8 +218,10 @@ struct LoadPlan {
     std::vector<std::vector<char>> resident;  // [NL][NEXP], common to every card of a stage
 };
 LoadPlan load_plan(const Plan&, const Gguf&, int context = 0, int lanes = 0, const std::vector<ExpertId>& ranked = {});
+enum class DeviceStaging { keep, omit_for_ordinary_pool };
+DeviceStaging device_staging_plan(const char* setting, bool full_cpu_pool, const char* prefill);
 LoadPlan load_plan(const Plan&, const Layout&, int context = 0, int lanes = 0, const std::vector<ExpertId>& ranked = {},
-                   int draft_owner = -1, size_t draft_scratch = 0);
+                   int draft_owner = -1, size_t draft_scratch = 0, DeviceStaging staging = DeviceStaging::keep);
 // Diagnostic prefix on two physical cards. It retains the checked model contract,
 // but recomputes every byte count for this split before the ordinary loader runs.
 Plan prefix_plan(const Plan&, const Gguf&, int hi, int cut=0, bool one=false);
