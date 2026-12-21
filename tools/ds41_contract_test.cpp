@@ -371,6 +371,22 @@ void test_routed_tiles() {
     }
 }
 
+// On Linux the per-VMA "rr" flag identifies MADV_RANDOM. Check the actual
+// mapped pages, including a second independent mapping of the very same file.
+bool random_mapping(const uint8_t* at) {
+    std::ifstream maps("/proc/self/smaps");
+    std::string line;
+    bool found = false;
+    while (std::getline(maps, line)) {
+        unsigned long lo, hi;
+        if (std::sscanf(line.c_str(), "%lx-%lx", &lo, &hi) == 2)
+            found = uintptr_t(at) >= lo && uintptr_t(at) < hi;
+        if (found && line.rfind("VmFlags:", 0) == 0)
+            return (line + " ").find(" rr ") != std::string::npos;
+    }
+    throw std::runtime_error("cannot determine Engram fixture mapping flags");
+}
+
 void test_engram_readers(Plan p) {
     const auto expect = [](bool ok, const char* msg) { ++checks; if (!ok) failed(msg); };
     const auto rejects = [](const auto& run, const char* message) {
@@ -400,6 +416,8 @@ void test_engram_readers(Plan p) {
 
     const char* count = "FNX_DS41_ENGRAM_READERS";
     const char* trace = "FNX_DS41_ENGRAM_TRACE";
+    const char* random = "FNX_DS41_ENGRAM_RANDOM";
+    unsetenv(random);
     unsetenv(trace);
     for (auto bad : {"-1", "17"}) {
         setenv(count, bad, 1);
@@ -412,7 +430,17 @@ void test_engram_readers(Plan p) {
     expect(engram_options().readers == 0 && engram_options().trace, "trace without readers");
     unsetenv(trace);
     const auto defaults = engram_options();
-    expect(defaults.readers == 0 && !defaults.trace, "default reader options");
+    expect(defaults.readers == 0 && !defaults.trace && !defaults.random, "default reader options");
+    for (const char* value : {"-1", "2", "1x"}) {
+        setenv(random, value, 1);
+        rejects([] { engram_options(); }, "FNX_DS41_ENGRAM_RANDOM");
+    }
+    setenv(random, "1", 1);
+    const auto advise = engram_options();
+    expect(advise.random && !advise.trace && !advise.readers, "random advice independent");
+    setenv(random, "0", 1);
+    expect(!engram_options().random, "disabled random advice");
+    unsetenv(random);
     const auto token = [](int pos) { return pos % 3 == 1 ? VOCAB - 1 : (pos * 971) % VOCAB; };
     constexpr int stride = EG_LAYERS * EG_COLS * EG_DIM;
     for (uint32_t type : {T_Q6_K, T_Q8_0}) {
@@ -420,6 +448,44 @@ void test_engram_readers(Plan p) {
         write_engram(file.path, p, type);
         const fnx::Gguf g(file.path);
         const EngramView view(p, g, &g);
+        expect(advise_engram(defaults, p, view, g) == 0, "default Engram advice");
+        if (type == T_Q6_K) {
+            const auto* table = view.tables[0];
+            const size_t page = size_t(sysconf(_SC_PAGESIZE));
+            auto bad = view;
+            bad.tables[1] = table;
+            rejects([&] { advise_engram(advise, p, bad, g); }, "duplicate");
+            bad.tables[1] = nullptr;
+            rejects([&] { advise_engram(advise, p, bad, g); }, "missing");
+            const fnx::Gguf second(file.path);
+            rejects([&] { advise_engram(advise, p, view, second); }, "identity");
+            rejects([&] { engram_range(g, *table, 0); }, "identity");
+            size_t total = 0;
+            for (auto* t : view.tables) {
+                const auto span = engram_range(g, *t, page);
+                expect(!random_mapping(span.data), "random advice before opt-in");
+                const auto end = span.data + span.bytes;
+                expect(span.data >= t->data && end <= t->data + t->nbytes &&
+                       size_t(span.data-t->data) < page && size_t(t->data+t->nbytes-end) < page &&
+                       uintptr_t(span.data) % page == 0 && span.bytes && span.bytes % page == 0,
+                       "advice includes partial page or excludes full page");
+                total += span.bytes;
+            }
+            expect(advise_engram(advise, p, view, g) == total, "actual donor MADV_RANDOM");
+            expect(advise_engram(advise, p, view, g) == total, "advice repeat");
+            for (auto* t : view.tables) {
+                const auto span = engram_range(g, *t, page);
+                expect(random_mapping(span.data) && random_mapping(span.data + span.bytes - 1),
+                       "missing random flag on interior pages");
+                if (span.data != t->data) expect(!random_mapping(t->data), "leading page advised");
+                if (span.data + span.bytes != t->data + t->nbytes)
+                    expect(!random_mapping(t->data + t->nbytes - 1), "trailing page advised");
+                expect(!random_mapping(second.shard_base(t->shard) + (span.data - g.shard_base(t->shard))),
+                       "advice escaped donor mapping");
+            }
+        } else {
+            rejects([&] { advise_engram(advise, p, view, g); }, "per-layer donor");
+        }
         auto baseline = make_engram_readers(defaults, g);
         expect(!baseline, "default path created readers");
         rejects([&] { view.row(-1, 0, 0); }, "layer/head");

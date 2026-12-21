@@ -6,12 +6,16 @@
 #include "env.hpp"
 #include "model.hpp"
 #include "quant_host.hpp"
+#include <sys/mman.h>
+#include <unistd.h>
 #include <array>
+#include <cerrno>
 #include <condition_variable>
 #include <exception>
 #include <functional>
 #include <limits>
 #include <mutex>
+#include <system_error>
 #include <thread>
 #include <utility>
 
@@ -140,13 +144,68 @@ public:
 struct EngramOptions {
     int readers;
     bool trace;
+    bool random = false;
 };
 
 inline EngramOptions engram_options() {
     const int readers = engram_reader_count(env_int("FNX_DS41_ENGRAM_READERS", 0));
     const auto trace = env_int("FNX_DS41_ENGRAM_TRACE", 0);
     if (trace != 0 && trace != 1) throw std::runtime_error("FNX_DS41_ENGRAM_TRACE: 0 or 1");
-    return {readers, trace != 0};
+    const auto random = env_int("FNX_DS41_ENGRAM_RANDOM", 0);
+    if (random != 0 && random != 1) throw std::runtime_error("FNX_DS41_ENGRAM_RANDOM: 0 or 1");
+    return {readers, trace != 0, random != 0};
+}
+
+// Change only this Runtime's donor VMAs. Boundary pages may contain unrelated
+// weights. Validate both bounds and the mapping identity before any advice.
+struct EngramRange {
+    const uint8_t* data;
+    size_t bytes;
+};
+
+inline EngramRange engram_range(const Gguf& donor, const Tensor& t, size_t page) {
+    if (!page || t.shard < 0 || t.shard >= donor.shards() || donor.find(t.name) != &t)
+        throw std::runtime_error("ds41: Engram mapping identity differs");
+    const size_t size = donor.shard_size(t.shard);
+    const auto* base = donor.shard_base(t.shard);
+    if (t.offset > size || t.nbytes > size - t.offset || t.data != base + t.offset ||
+        reinterpret_cast<uintptr_t>(base) % page)
+        throw std::runtime_error("ds41: invalid Engram mapping bounds");
+    const size_t skip = (page - t.offset % page) % page;
+    if (skip >= t.nbytes || t.nbytes - skip < page)
+        throw std::runtime_error("ds41: Engram table has no interior page");
+    const size_t first = t.offset + skip;
+    const size_t len = (t.nbytes - skip) / page * page;
+    for (const auto& item : donor.tensors()) {
+        const auto& other = item.second;
+        if (&other != &t && other.shard == t.shard && other.offset < first + len && other.offset + other.nbytes > first)
+            throw std::runtime_error("ds41: overlapping Engram mapping");
+    }
+    return {t.data + skip, len};
+}
+
+inline size_t advise_engram(const EngramOptions& options, const Plan& p, const EngramView& view, const Gguf& donor) {
+    if (!options.random) return 0;
+    if (p.engram.from != Role::ENGRAM || !p.engram.per_layer)
+        throw std::runtime_error("FNX_DS41_ENGRAM_RANDOM: requires per-layer donor tables");
+    const long page = sysconf(_SC_PAGESIZE);
+    if (page <= 0) throw std::runtime_error("ds41: invalid page size");
+    std::array<EngramRange, EG_LAYERS> spans{};
+    size_t bytes = 0;
+    for (int i = 0; i < EG_LAYERS; ++i) {
+        if (!view.tables[i]) throw std::runtime_error("ds41: missing Engram table");
+        for (int j = 0; j < i; ++j)
+            if (view.tables[i] == view.tables[j]) throw std::runtime_error("ds41: duplicate Engram table");
+        spans[i] = engram_range(donor, *view.tables[i], size_t(page));
+        if (spans[i].bytes > std::numeric_limits<size_t>::max() - bytes)
+            throw std::runtime_error("ds41: Engram advice size overflow");
+        bytes += spans[i].bytes;
+    }
+    for (const auto& span : spans) {
+        if (madvise(const_cast<uint8_t*>(span.data), span.bytes, MADV_RANDOM) != 0)
+            throw std::system_error(errno, std::generic_category(), "ds41: MADV_RANDOM on Engram donor");
+    }
+    return bytes;
 }
 
 inline std::unique_ptr<EngramReaders> make_engram_readers(EngramOptions options, const Gguf& g) {
