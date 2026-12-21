@@ -47,6 +47,7 @@
 #include "../src/engine.hpp"
 #if FNX_DS41
 #include "../src/ds41_runtime.hpp"
+#include "../src/graph_capture.hpp"
 #endif
 #include "batch_check.hpp"
 #include "lanes_decode_report.hpp"
@@ -1883,14 +1884,14 @@ extern "C" int fnx_run_cmd(fnx::Model* model, int argc, char** argv) {
 
 #ifndef FNX_LAB_LIB
 #if FNX_DS41
-static cudaError_t fence_sequence_cards(const fnx::ds41::Plan& plan) {
+static void fence_sequence_cards(const fnx::ds41::Plan& plan, const char* what) {
     cudaError_t first = cudaSuccess;
     for (const auto& card : plan.cards) {
         auto status = cudaSetDevice(card.dev);
         if (status == cudaSuccess) status = cudaDeviceSynchronize();
         if (first == cudaSuccess) first = status;
     }
-    return first;
+    if (first != cudaSuccess) fnx::cuda_cleanup_fatal(what, first);
 }
 
 static int lanes_decode_sequence(int argc, char** argv) {
@@ -1948,15 +1949,11 @@ static int lanes_decode_sequence(int argc, char** argv) {
         } catch (...) {
             // Also fence a partially constructed Engine before unwinding the shared Model. Never submit more tickets
             // from a failed arm. A constructed Engine's destructor then releases its graphs and allocations.
-            const auto status = fence_sequence_cards(plan.model);
-            if (status != cudaSuccess)
-                std::fprintf(stderr, "lanes_decode_sequence: error while draining failed arm: %s\n", cudaGetErrorString(status));
+            fence_sequence_cards(plan.model, "lanes_decode_sequence: failed arm drain");
             throw;
         }
         const auto teardown = Clock::now();
-        const auto status = fence_sequence_cards(plan.model);
-        if (status != cudaSuccess)
-            throw std::runtime_error(std::string("lanes_decode_sequence: arm drain: ") + cudaGetErrorString(status));
+        fence_sequence_cards(plan.model, "lanes_decode_sequence: arm drain");
         // pool_attach on the next Engine joins the old service before resetting mailbox tags. The service uses the
         // Model's mailboxes and expert arena, and does not dereference the old Engine's card pointers.
         engine.reset();

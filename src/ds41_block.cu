@@ -1,4 +1,5 @@
 #include "ds41_block.hpp"
+#include "graph_capture.hpp"
 #include "kernels.hpp"
 #include <algorithm>
 #include <cstdio>
@@ -163,19 +164,12 @@ std::vector<BlockDraft> DsBlockSource::draft(const std::vector<BlockRequest>& re
     const bool first = !graphs_[L];
     if(first){
         check(cudaStreamSynchronize(draft_stream),"DSpark capture sync");
-        check(cudaStreamBeginCapture(draft_stream,cudaStreamCaptureModeThreadLocal),"DSpark capture");
-        try {
-            check(cudaMemsetAsync(scratch_.err,0,4,draft_stream),"DSpark errors");
-            dspark_draft(w_,lanes,reqs_,L,tokens_,confidence_,scratch_,draft_stream);
-            top_tokens(scratch_.logits,VOCAB,L*DS_BLOCK,0,zero_,zero_,zero_,1,pen_,values_,indices_,scratch_.err,draft_stream);
-        } catch (...) {
-            cudaGraph_t failed = nullptr;
-            cudaStreamEndCapture(draft_stream, &failed);
-            if (failed) cudaGraphDestroy(failed);
-            throw;
-        }
-        cudaGraph_t graph=nullptr;check(cudaStreamEndCapture(draft_stream,&graph),"DSpark capture end");
-        auto result=cudaGraphInstantiate(&graphs_[L],graph,nullptr,nullptr,0);cudaGraphDestroy(graph);check(result,"DSpark graph");
+        GraphCapture<1> capture;
+        capture.begin(0, device_, draft_stream, cudaStreamCaptureModeThreadLocal);
+        check(cudaMemsetAsync(scratch_.err,0,4,draft_stream),"DSpark errors");
+        dspark_draft(w_,lanes,reqs_,L,tokens_,confidence_,scratch_,draft_stream);
+        top_tokens(scratch_.logits,VOCAB,L*DS_BLOCK,0,zero_,zero_,zero_,1,pen_,values_,indices_,scratch_.err,draft_stream);
+        capture.install(0, graphs_[L]);
     }
     check(cudaGraphLaunch(graphs_[L],draft_stream),"DSpark launch");
     check(cudaMemcpyAsync(ids.data(),tokens_,ids.size()*4,cudaMemcpyDeviceToHost,draft_stream),"DSpark tokens");
