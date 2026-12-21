@@ -25,6 +25,7 @@
 #include "pipe_sched.hpp"
 #if FNX_DS41
 #include "ds41_verify_timing.hpp"
+#include "ds41_prompt_pipeline.hpp"
 #endif
 #if FNX_MODEL_STAGES
 #include "pipe.cuh"
@@ -120,8 +121,23 @@ Engine::StageWin& Engine::stage_win(Ticket t) {
 Engine::StageWin& Engine::stage_launch(StageKind kind, const std::vector<int>& lanes_in, const std::vector<int>& counts_in,
                                        const std::vector<int>& tokens) {
 #if FNX_DS41
-    const bool wide = kind == SW_PROMPT32;
-    if (wide) {
+    const StageWin* previous = nullptr;
+    bool wide = kind == SW_PROMPT32;
+    if (kind == SW_PROMPT_NEXT) {
+        const auto& rt = *m_.ds41_rt;
+        if (!rt.prompt_pipeline || !admission_prefill_ || !rt.cpu_tier || dump ||
+            on_prefill_submitted || on_prefill_chunk || !lanes_in.empty() || !counts_in.empty() ||
+            sched_->in_flight() != 1 || cur_ < 0 || cur_ >= int(lanes_.size()) ||
+            tokens.size() != size_t(rt.prompt_rows) || history_.size() != size_t(pos_))
+            throw std::runtime_error("ds41: expected an adjacent full prompt window");
+        previous = &stage_win(sched_->tickets().front().id);
+        if (previous->finished || previous->kind != SW_VERIFY || previous->tokens.size() != tokens.size() ||
+            previous->ctl[0] != pos_ || previous->lanes != std::vector<int>{cur_} ||
+            max_ctx_ - pos_ < 2 * rt.prompt_rows)
+            throw std::runtime_error("ds41: invalid previous prompt state");
+        wide = rt.prompt_rows == ds41::WIDE_PROMPT;
+        kind = SW_VERIFY;
+    } else if (wide) {
         if (!admission_prefill_ || stage_busy() || dump || on_prefill_submitted ||
             !lanes_in.empty() || !counts_in.empty() || !m_.ds41_rt->cpu_tier)
             throw std::runtime_error("ds41: expected an idle staged solo prompt");
@@ -163,7 +179,11 @@ Engine::StageWin& Engine::stage_launch(StageKind kind, const std::vector<int>& l
         for (int i = 0; i < nl; ++i)
             if (lanes[i] < 0 || lanes[i] >= (int) lanes_.size()) throw std::runtime_error(what + ": no lane " + std::to_string(lanes[i]));
     }
-    const int slot = sched_->next_slot(lanes);   // a lane twice, a lane in flight, every slot taken: thrown here
+    const int slot =
+#if FNX_DS41
+        previous ? sched_->prompt_slot(previous->id, cur_) :
+#endif
+        sched_->next_slot(lanes);
     arena_churn();
     const auto t0 = std::chrono::steady_clock::now();
     SlotHost& H = slot_host_[(size_t) slot];
@@ -174,16 +194,21 @@ Engine::StageWin& Engine::stage_launch(StageKind kind, const std::vector<int>& l
     StageWin w;
     w.kind = kind, w.slot = slot, w.lanes = lanes, w.counts = counts, w.tokens = tokens, w.t0 = t0;
     if (kind == SW_VERIFY) {
+        int begin = pos_;
+#if FNX_DS41
+        if (previous) begin += T;
+        ensure_pages(begin + T);
+        auto token = [&](int q) {
+            return ds41::prompt_input(history_, previous ? &previous->tokens : nullptr, tokens, q);
+        };
+        ds41::prompt_tiles(T, [&](int r, int count) { embed_into(r, count, begin + r, token, nullptr); });
+#else
         ensure_pages(pos_ + T);
         const int h0 = (int) history_.size();
         auto token = [&](int q) -> int { return q < h0 ? history_[(size_t) q] : tokens[(size_t) (q - h0)]; };
-#if FNX_DS41
-        // The second Engram tile sees the first tile's actual token history.
-        ds41::prompt_tiles(T, [&](int r, int count) { embed_into(r, count, pos_ + r, token, nullptr); });
-#else
         embed_into(0, T, pos_, token, nullptr);
 #endif
-        w.ctl[0] = pos_;
+        w.ctl[0] = begin;
         w.ctl[1] = (int) take_tags(1);   // a ring clear drains the windows in flight first (the model's clear_rings)
     } else {
         // the current lane's scalars to its slot, so every lane reads from lanes_ (as step and verify_rows do)
@@ -353,7 +378,11 @@ Engine::StageWin& Engine::stage_launch(StageKind kind, const std::vector<int>& l
         captures_ms += w.capture_ms;
         stage_select(out_slot_);
     }
-    w.id = sched_->launch(lanes);
+    w.id =
+#if FNX_DS41
+        previous ? sched_->prompt_successor(previous->id, cur_) :
+#endif
+        sched_->launch(lanes);
     wins_[(size_t) slot] = std::move(w);
     StageWin& W = wins_[(size_t) slot];
     const auto l0 = std::chrono::steady_clock::now();
