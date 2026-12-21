@@ -3,6 +3,7 @@
 #include "engine_parts.hpp"
 #include "env.hpp"
 #include "ds41_tier.hpp"
+#include "ds41_routed_tiles.hpp"
 #include "ds41_phase_report.hpp"
 #include "quant_host.hpp"
 #include "pipe.cuh"
@@ -156,7 +157,7 @@ namespace fnx::ds41 {
 int prefix_run(const std::string& model,const std::vector<int>& tokens,const std::string& prefix,int hi){
     if(hi<1||hi>NL)throw std::runtime_error("ds41 prefix: HI must be in 1..40");
     if(tokens.empty()||tokens.size()>256)throw std::runtime_error("ds41 prefix: prompt must hold 1..256 tokens");
-    Gguf g(split_shards_present(model));auto rt=make_runtime(g,hi);
+    Gguf g(split_shards_present(routed_model_path(model, false)));auto rt=make_runtime(g,hi);
     std::vector<CardBuf*> cards;
     struct Cleanup {std::vector<CardBuf*>& c;~Cleanup(){for(auto* b:c){cudaSetDevice(b->dev);cudaDeviceSynchronize();}auto o=take_owned();for(auto i=o.rbegin();i!=o.rend();++i)(*i)();for(auto* b:c)delete b;}} cleanup{cards};
     for(int k=0;k<int(rt->plan.model.cards.size());++k){auto* b=new CardBuf;cards.push_back(b);ds41_buffers(*b,*rt,g,k);

@@ -1,5 +1,6 @@
 #include "model.hpp"
 #include "card_check.hpp"
+#include "ds41_routed_tiles.hpp"
 #include "env.hpp"
 #include "ff_split.hpp"
 #if !FNX_27B
@@ -1162,7 +1163,8 @@ void nano_load_card(Stager& st, CardW& c, const std::vector<std::vector<char>>& 
 
 }  // namespace
 
-Model::Model(const std::string& path, Load how, Store* store, const std::string* image) : g(path) {
+Model::Model(const std::string& path, Load how, Store* store, const std::string* image)
+    : g(ds41::routed_model_path(path, false)) {
     (void) store, (void) image;
     if (how != Load::PLAIN) throw std::runtime_error("nano: plain loads only (the lab's holder does not hold Nano)");
     {
@@ -2404,7 +2406,8 @@ std::vector<int> Model::pick_ff_split(Load how) {
 #endif
 }
 
-Model::Model(const std::string& path, Load how, Store* store, const std::string* image) : g(path) {
+Model::Model(const std::string& path, Load how, Store* store, const std::string* image)
+    : g(ds41::routed_model_path(path, false)) {
     // the cards first: reading the embeddings into RAM below takes seconds on a cold cache
     {
         int ndev = 0;

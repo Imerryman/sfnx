@@ -6,6 +6,7 @@
 //   make FNX_MODEL=ds41 FNX_NCARD=4 bin/ds41_contract_test && bin/ds41_contract_test
 #include "../src/ds41_model.hpp"
 #include "../src/ds41_engram_readers.hpp"
+#include "../src/ds41_routed_tiles.hpp"
 #include "../src/pipe.hpp"
 #include "../src/pipe_sched.hpp"
 #include "../src/gguf_layout.hpp"
@@ -317,6 +318,59 @@ void write_engram(const std::string& path, Plan& p, uint32_t type) {
     if (!out) throw std::runtime_error("cannot write Engram fixture");
 }
 
+template <int W, bool tiled>
+void check_passes(int n) {
+    std::vector<int> visited;
+    int passes = 0;
+    for (JobPass<W, tiled> pass; pass.valid(n); pass.advance()) {
+        if (++passes > fnx::MAXT) throw std::runtime_error("nonterminating job pass");
+        for (int j = 0; j < W; ++j)
+            if (pass.row(j) < n) visited.push_back(pass.row(j));
+    }
+    ++checks;
+    if (int(visited.size()) != n || passes != (n+W-1)/W) failed("MXFP4 job length");
+    for (int i = 0; i < int(visited.size()); ++i)
+        if (visited[i] != i) failed("MXFP4 job gap or overlap");
+}
+
+void test_routed_tiles() {
+    const char* key = "FNX_DS41_ROUTED_TILE";
+    const std::string path = "/never-opened.gguf";
+    for (const char* setting : {"", "0", "2", "4", "1", "4x", "4294967300", "-2", " 2"}) {
+        if (*setting) setenv(key, setting, 1);
+        else unsetenv(key);
+        for (bool full : {false, true}) {
+            const std::string value(setting);
+            const bool allow = value.empty() || value == "0" || (full && (value == "2" || value == "4"));
+            ++checks;
+            try {
+                if (&routed_model_path(path, full) != &path || !allow) failed("tile before mapping");
+            } catch (const std::runtime_error& e) {
+                if (allow || !std::strstr(e.what(), key)) failed("tile admission refusal");
+            }
+        }
+    }
+    unsetenv(key);
+    for (int n = 1; n <= fnx::MAXT; ++n) {
+        check_passes<2, true>(n);
+        check_passes<4, true>(n);
+        check_passes<16, false>(n);
+        if (n <= 8) check_passes<8, false>(n);
+        if (n <= 4) check_passes<4, false>(n);
+        if (n <= 2) check_passes<2, false>(n);
+        if (n == 1) check_passes<1, false>(n);
+    }
+    for (int val : {-1, 0, 1, 2, 3, 4, 5, 16}) for (bool pool : {false, true}) {
+        ++checks;
+        const bool allowed = val == 0 || (pool && (val == 2 || val == 4));
+        try {
+            if (routed_tile_setting(val, pool) != val || !allowed) failed("routed tile setting");
+        } catch (const std::runtime_error&) {
+            if (allowed) failed("routed tile refused");
+        }
+    }
+}
+
 void test_engram_readers(Plan p) {
     const auto expect = [](bool ok, const char* msg) { ++checks; if (!ok) failed(msg); };
     const auto rejects = [](const auto& run, const char* message) {
@@ -563,6 +617,7 @@ int main() {
         const Plan p4 = passes("the three files on 4 cards", us, &me, &ds, one);
         const Plan p6 = passes("the three files on 4+2 cards", us, &me, &ds, two);
         test_engram_readers(p6);
+        test_routed_tiles();
         test_device_staging(fnx::NCARD == 4 ? p4 : p6, us);
         test_draft_placement(p6, us, plan(us, &me, nullptr, two));
         test_shared_load(p4, p6);

@@ -8,7 +8,8 @@
 // sfnx's conventions, kept:
 //   - rows: a window's rows side by side (lanes x drafts, up to MAXT; the launchers take up to TMAX, a prompt
 //     sub-chunk's), each row's results independent of the other rows and of T: the same bits at any window size;
-//   - weights read once for all of a window's rows: one job per distinct expert over every row that picked it;
+//   - one job per distinct expert over every row that picked it. By default weights are read once per job.
+//     Optional target MXFP4 tiling can read them again for subsequent subsets of the same job;
 //   - CUDA-graph safe: no host sync, allocation or data-dependent launch shape inside a layer (job counts are device
 //     values; grids are sized for the most a window can need and spare blocks return at once);
 //   - a card's share of the split: the experts' and shared expert's FF blocks [fb0, fb1) of ds41::plan's CardPlan
@@ -140,9 +141,9 @@ struct MxExperts {
     const char* const* ep = nullptr;
 };
 void experts_gu(const MxExperts& gu, int ffs, const Job* jobs, const int* njobs, int njobs_cap, const void* xq, const float* topw,
-                float lim, float* gu_f32, void* hq, int T, cudaStream_t st);
+                float lim, float* gu_f32, void* hq, int T, cudaStream_t st, int tile = 0);
 void experts_down(const MxExperts& dn, int ffs, const Job* jobs, const int* njobs, int njobs_cap, const void* hq, float* part, int ps,
-                  int T, cudaStream_t st);
+                  int T, cudaStream_t st, int tile = 0);
 // out[t] = sh[t] + sum over row t's picks on the cards (gmask), in pick order (sh null: 0). Rows at their strides
 void moe_combine(const float* part, int ps, const unsigned* gmask, const float* sh, int shs, float* out, int os, int T, cudaStream_t st,
                  int topk = TOPK);   // ds41 WP11: topk 6 (the trunk's) or 3 (DSpark's)
