@@ -1,5 +1,6 @@
 #include "ds41_runtime.hpp"
 #include "ds41_engram_readers.hpp"
+#include "ds41_routed_tiles.hpp"
 #include <chrono>
 #include <sys/resource.h>
 #include "quant_host.hpp"
@@ -358,6 +359,8 @@ std::shared_ptr<Runtime> make_runtime(const Gguf& g, int prefix) {
     auto r = std::make_shared<Runtime>();
     const auto options = engram_options();
     r->trace_engram = options.trace;
+    r->routed_tile = routed_tile_setting(env_int("FNX_DS41_ROUTED_TILE", 0), cpu_pool && !prefix);
+    if (r->routed_tile) std::fprintf(stderr, "ds41 routed: target MXFP4 tile %d, full job retained\n", r->routed_tile);
     const char* bm = std::getenv("FNX_DS41_BACKING"); const std::string mode = bm ? bm : "ring";
     if (mode == "ring") r->mode = Backing::RING;
     else if (mode == "full") r->mode = Backing::FULL;

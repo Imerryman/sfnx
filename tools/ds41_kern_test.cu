@@ -1017,6 +1017,19 @@ void test_experts(Rng& g, const std::vector<Expert>& xs, const std::vector<int>&
                 const auto xq = XQ.get();
                 const auto hq = HQ.get();
                 const auto part = P.get();
+                if (T > 2) {
+                    const auto gu = GU.get();
+                    for (int tile : {2, 4}) {
+                        cu(cudaMemset(GU.p, 0xff, GU.n * sizeof(float)), "poison GU");
+                        cu(cudaMemset(HQ.p, 0xff, HQ.n * sizeof(Q81)), "poison HQ");
+                        cu(cudaMemset(P.p, 0xff, P.n * sizeof(float)), "poison down");
+                        K::experts_gu(mg, ffs, J.p, NJ.p, K::route_jobs_cap(T), XQ.p, TW.p, LIM, GU.p, HQ.p, T, 0, tile);
+                        K::experts_down(md, ffs, J.p, NJ.p, K::route_jobs_cap(T), HQ.p, P.p, N, T, 0, tile);
+                        cu(cudaDeviceSynchronize(), "tiled experts");
+                        check(same_bytes(gu, GU.get()) && same_bytes(hq, HQ.get()) && same_bytes(part, P.get()),
+                              "routed expert tile=" + std::to_string(tile) + " T=" + std::to_string(T));
+                    }
+                }
                 PickBars pb("experts ffs=" + std::to_string(ffs) + " T=" + std::to_string(T) + (table ? " table" : " stride") + " (" +
                             std::to_string(nj) + " jobs)");
                 for (int p : picks_to_check(T * TOPK)) {

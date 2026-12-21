@@ -1,6 +1,7 @@
 // ds41_kernels.hpp's kernels and launchers. Quantized dot products are ggml's (vecdotq.cuh: the MXFP4 table, dp4a);
 // q8_1 rows are made as kernels.cu's k_quantize makes them.
 #include "ds41_kernels.hpp"
+#include "ds41_routed_tiles.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -705,37 +706,39 @@ __device__ __forceinline__ bool load_job(const FfnArgs& a, Job& jb) {
 // (one block a 32-value FF block, both matrices, was 26 blocks on a 26-block slice: 78 GB/s at 16 rows)
 constexpr int GU_THREADS = 256, GU_RPW = 2, GU_ROWS = GU_THREADS / 32 * GU_RPW, GU_KB = N / 32;
 static_assert(64 % GU_ROWS == 0, "a slice's 2 ffs rows in whole blocks");
-template <int KIND, int TT>
+template <int KIND, int TT, bool Tiled>
 __global__ void __launch_bounds__(GU_THREADS) k_ffn_gu(FfnArgs a) {
     __shared__ Job jb;
     if (!load_job(a, jb)) return;
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, n = jb.n, r0 = blockIdx.x * GU_ROWS + warp * GU_RPW;
-    float acc[GU_RPW][TT];
+    for (JobPass<TT, Tiled> pass; pass.valid(n); pass.advance()) {
+        float acc[GU_RPW][TT];
 #pragma unroll
-    for (int r = 0; r < GU_RPW; ++r)
+        for (int r = 0; r < GU_RPW; ++r)
 #pragma unroll
-        for (int j = 0; j < TT; ++j) acc[r][j] = 0.0f;
+            for (int j = 0; j < TT; ++j) acc[r][j] = 0.0f;
 #pragma unroll 1
-    for (int b = lane; b < GU_KB; b += 32) {
-        WBlk w[GU_RPW];
+        for (int b = lane; b < GU_KB; b += 32) {
+            WBlk w[GU_RPW];
 #pragma unroll
-        for (int r = 0; r < GU_RPW; ++r) w[r] = w_blk<KIND>(a, jb.w, r0 + r, N, b);
+            for (int r = 0; r < GU_RPW; ++r) w[r] = w_blk<KIND>(a, jb.w, r0 + r, N, b);
 #pragma unroll
-        for (int j = 0; j < TT; ++j)
-            if (j < n) {
-                const YBlk y = y_blk(a.x + (size_t) jb.y[j] * GU_KB + b);
+            for (int j = 0; j < TT; ++j)
+                if (pass.row(j) < n) {
+                    const YBlk y = y_blk(a.x + (size_t) jb.y[pass.row(j)] * GU_KB + b);
 #pragma unroll
-                for (int r = 0; r < GU_RPW; ++r) acc[r][j] += blk_dot(w[r], y);
-            }
+                    for (int r = 0; r < GU_RPW; ++r) acc[r][j] += blk_dot(w[r], y);
+                }
+        }
+#pragma unroll
+        for (int r = 0; r < GU_RPW; ++r)
+#pragma unroll
+            for (int j = 0; j < TT; ++j)
+                if (pass.row(j) < n) {
+                    const float v = wsum(acc[r][j]);
+                    if (lane == 0) a.gu[(size_t) jb.out[pass.row(j)] * 2 * a.ffs + r0 + r] = v;
+                }
     }
-#pragma unroll
-    for (int r = 0; r < GU_RPW; ++r)
-#pragma unroll
-        for (int j = 0; j < TT; ++j)
-            if (j < n) {
-                const float v = wsum(acc[r][j]);
-                if (lane == 0) a.gu[(size_t) jb.out[j] * 2 * a.ffs + r0 + r] = v;
-            }
 }
 
 // h: block (FF block, job), a warp a job row, a lane an FF value: h = silu(min(g, lim)) * clamp(u, -lim, lim) * w
@@ -756,10 +759,10 @@ __global__ void __launch_bounds__(H_THREADS) k_ffn_h(FfnArgs a) {
 // every weight block decoded once for the job's rows; a group's sum in a fixed tree. rpb (32, 64 or 128) by the
 // launch's jobs: few jobs (a one-row window, the shared expert) take more, smaller blocks
 constexpr int DN_THREADS = 256, DN_WARPS = DN_THREADS / 32, DN_RPG = 4;
-template <int KIND, int TT>
+template <int KIND, int TT, bool Tiled>
 __global__ void __launch_bounds__(DN_THREADS) k_ffn_down(FfnArgs a, int gs, int rpb) {
     __shared__ Job jb;
-    extern __shared__ block_q8_1 hs[];   // [TT][nb]
+    extern __shared__ block_q8_1 hs[];   // [rows_tt(T)][nb], full job even with tiled accumulators
     if (!load_job(a, jb)) return;
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, nb = a.ffs / 32, n = jb.n;
     static_assert(sizeof(block_q8_1) == 36, "a q8_1 block is 9 words");
@@ -772,32 +775,34 @@ __global__ void __launch_bounds__(DN_THREADS) k_ffn_down(FfnArgs a, int gs, int 
     const int gpw = 32 / gs, grp = lane / gs, gl = lane % gs;
     for (int rr = (warp * gpw + grp) * DN_RPG; rr < rpb; rr += DN_WARPS * gpw * DN_RPG) {
         const int row = blockIdx.x * rpb + rr;
-        float acc[DN_RPG][TT];
+        for (JobPass<TT, Tiled> pass; pass.valid(n); pass.advance()) {
+            float acc[DN_RPG][TT];
 #pragma unroll
-        for (int r = 0; r < DN_RPG; ++r)
+            for (int r = 0; r < DN_RPG; ++r)
 #pragma unroll
-            for (int j = 0; j < TT; ++j) acc[r][j] = 0.0f;
-        for (int u = gl; u < nb; u += gs) {
-            WBlk w[DN_RPG];
+                for (int j = 0; j < TT; ++j) acc[r][j] = 0.0f;
+            for (int u = gl; u < nb; u += gs) {
+                WBlk w[DN_RPG];
 #pragma unroll
-            for (int r = 0; r < DN_RPG; ++r) w[r] = w_blk<KIND>(a, jb.w, row + r, a.ffs, u);
+                for (int r = 0; r < DN_RPG; ++r) w[r] = w_blk<KIND>(a, jb.w, row + r, a.ffs, u);
 #pragma unroll
-            for (int j = 0; j < TT; ++j)
-                if (j < n) {
-                    const YBlk y = y_blk(&hs[j * nb + u]);
+                for (int j = 0; j < TT; ++j)
+                    if (pass.row(j) < n) {
+                        const YBlk y = y_blk(&hs[pass.row(j) * nb + u]);
 #pragma unroll
-                    for (int r = 0; r < DN_RPG; ++r) acc[r][j] += blk_dot(w[r], y);
-                }
+                        for (int r = 0; r < DN_RPG; ++r) acc[r][j] += blk_dot(w[r], y);
+                    }
+            }
+#pragma unroll
+            for (int r = 0; r < DN_RPG; ++r)
+#pragma unroll
+                for (int j = 0; j < TT; ++j)
+                    if (pass.row(j) < n) {
+                        float v = acc[r][j];
+                        for (int o = gs / 2; o; o >>= 1) v += __shfl_xor_sync(FULL, v, o);
+                        if (gl == 0) a.out[(size_t) jb.out[pass.row(j)] * a.os + row + r] = v;
+                    }
         }
-#pragma unroll
-        for (int r = 0; r < DN_RPG; ++r)
-#pragma unroll
-            for (int j = 0; j < TT; ++j)
-                if (j < n) {
-                    float v = acc[r][j];
-                    for (int o = gs / 2; o; o >>= 1) v += __shfl_xor_sync(FULL, v, o);
-                    if (gl == 0) a.out[(size_t) jb.out[j] * a.os + row + r] = v;
-                }
     }
 }
 
@@ -899,28 +904,38 @@ int rows_tt(int T) {
     const int m = std::min(T, JOB_ROWS);
     return m <= 1 ? 1 : m <= 2 ? 2 : m <= 4 ? 4 : m <= 8 ? 8 : 16;
 }
+// Even a tiled down launch stages the complete job once, before its single barrier.
+template <int KIND, int TT, bool Tiled = false>
+void launch_dot(bool down, const FfnArgs& a, int jobs, int sm_rows, cudaStream_t st) {
+    if (down) {
+        const int nb = a.ffs / 32, gs = nb <= 8 ? 8 : nb <= 16 ? 16 : 32;
+        const int rpb = jobs >= 24 ? 128 : jobs >= 8 ? 64 : 32;
+        static_assert(N % 128 == 0 && 32 % (DN_RPG * 4) == 0, "rpb's three sizes");
+        k_ffn_down<KIND, TT, Tiled><<<dim3(N / rpb, jobs), DN_THREADS, sizeof(block_q8_1) * sm_rows * nb, st>>>(a, gs, rpb);
+    } else {
+        k_ffn_gu<KIND, TT, Tiled><<<dim3(2 * a.ffs / GU_ROWS, jobs), GU_THREADS, 0, st>>>(a);
+    }
+}
+
 // gate|up then h (down false), or down (true), for njobs_cap jobs at most
 template <int KIND>
-void ffn_launch(bool down, const FfnArgs& a, int njobs_cap, cudaStream_t st) {
-    const int nb = a.ffs / 32, gs = nb <= 8 ? 8 : nb <= 16 ? 16 : 32;
-    const int rpb = njobs_cap >= 24 ? 128 : njobs_cap >= 8 ? 64 : 32;
-    static_assert(N % 128 == 0 && 32 % (DN_RPG * 4) == 0, "rpb's three sizes");
+void ffn_launch(bool down, const FfnArgs& a, int njobs_cap, cudaStream_t st, int tile = 0) {
     const int tt = rows_tt(a.T);
-#define FNX_DS41_FFN(TT)                                                                                                 \
-    if (down)                                                                                                            \
-        k_ffn_down<KIND, TT><<<dim3(N / rpb, njobs_cap), DN_THREADS, sizeof(block_q8_1) * TT * nb, st>>>(a, gs, rpb);    \
-    else                                                                                                                 \
-        k_ffn_gu<KIND, TT><<<dim3(2 * a.ffs / GU_ROWS, njobs_cap), GU_THREADS, 0, st>>>(a);                             \
-    break;
-    switch (tt) {
-        case 1: FNX_DS41_FFN(1)
-        case 2: FNX_DS41_FFN(2)
-        case 4: FNX_DS41_FFN(4)
-        case 8: FNX_DS41_FFN(8)
-        default: FNX_DS41_FFN(16)
+    if (tile) routed_tile_setting(tile, KIND == W_MX);
+    if (tile == 2 && tt > 2) {
+        if constexpr (KIND == W_MX) launch_dot<KIND, 2, true>(down, a, njobs_cap, tt, st);
+    } else if (tile == 4 && tt > 4) {
+        if constexpr (KIND == W_MX) launch_dot<KIND, 4, true>(down, a, njobs_cap, tt, st);
+    } else {
+        switch (tt) {
+            case 1: launch_dot<KIND, 1>(down, a, njobs_cap, tt, st); break;
+            case 2: launch_dot<KIND, 2>(down, a, njobs_cap, tt, st); break;
+            case 4: launch_dot<KIND, 4>(down, a, njobs_cap, tt, st); break;
+            case 8: launch_dot<KIND, 8>(down, a, njobs_cap, tt, st); break;
+            default: launch_dot<KIND, 16>(down, a, njobs_cap, tt, st);
+        }
     }
-#undef FNX_DS41_FFN
-    if (!down) k_ffn_h<<<dim3(nb, njobs_cap), H_THREADS, 0, st>>>(a);
+    if (!down) k_ffn_h<<<dim3(a.ffs / 32, njobs_cap), H_THREADS, 0, st>>>(a);
 }
 void need_ffs(int ffs, const char* who) {
     need(ffs >= 32 && ffs <= FF && ffs % 32 == 0, std::string(who) + ": an FF slice of " + std::to_string(ffs) + " (whole 32-value blocks, at most " +
@@ -1014,24 +1029,24 @@ void route(const RouteW& w, const float* x, const RouteOut& o, const Publish* pu
 }
 
 void experts_gu(const MxExperts& gu, int ffs, const Job* jobs, const int* njobs, int njobs_cap, const void* xq, const float* topw,
-                float lim, float* gu_f32, void* hq, int T, cudaStream_t st) {
+                float lim, float* gu_f32, void* hq, int T, cudaStream_t st, int tile) {
     need_rows(T, "experts_gu");
     need_ffs(ffs, "experts_gu");
     need((gu.p || gu.ep) && jobs && njobs && njobs_cap >= 1 && xq && gu_f32 && hq, "experts_gu: its arguments");
     FfnArgs a{(const uint8_t*) gu.p, gu.stride, gu.ep, nullptr, nullptr, ffs, jobs, njobs, T, (const block_q8_1*) xq, gu_f32, topw, lim,
               (block_q8_1*) hq, nullptr, 0};
-    ffn_launch<W_MX>(false, a, njobs_cap, st);
+    ffn_launch<W_MX>(false, a, njobs_cap, st, tile);
     ck("experts_gu");
 }
 
 void experts_down(const MxExperts& dn, int ffs, const Job* jobs, const int* njobs, int njobs_cap, const void* hq, float* part, int ps,
-                  int T, cudaStream_t st) {
+                  int T, cudaStream_t st, int tile) {
     need_rows(T, "experts_down");
     need_ffs(ffs, "experts_down");
     need((dn.p || dn.ep) && jobs && njobs && njobs_cap >= 1 && hq && part && ps >= N, "experts_down: its arguments");
     FfnArgs a{(const uint8_t*) dn.p, dn.stride, dn.ep, nullptr, nullptr, ffs, jobs, njobs, T, nullptr, nullptr, nullptr, 0.0f,
               (block_q8_1*) hq, part, ps};
-    ffn_launch<W_MX>(true, a, njobs_cap, st);
+    ffn_launch<W_MX>(true, a, njobs_cap, st, tile);
     ck("experts_down");
 }
 
