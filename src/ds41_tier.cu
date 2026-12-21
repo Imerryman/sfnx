@@ -2,6 +2,7 @@
 #include "engine_parts.hpp"
 #include "ds41_tier.hpp"
 #include "ds41_tier_report.hpp"
+#include "ds41_route_report.hpp"
 #include "ds41_phase_report.hpp"
 #include "ds41_migration_cuda.cuh"
 #include "cpu_pool.hpp"
@@ -325,6 +326,41 @@ std::string pool_stats(Runtime& rt, bool delta) {
         ck(cudaMemcpy(dst, s.ls, count * sizeof(*dst), cudaMemcpyDeviceToHost), "pool stats");
     });
 }
+RouteSnapshot pool_route_snapshot(const Runtime& rt) {
+    if (!rt.cpu_tier || rt.cpu_tier->admission || rt.cpu_tier->migration || rt.cpu_tier->warming)
+        throw std::runtime_error("ds41 routes: need a frozen pool outside warmup");
+    const auto& stages = rt.cpu_tier->stage;
+    int previous;
+    ck(cudaGetDevice(&previous), "route counters current device");
+    try {
+        auto result = read_route_snapshot(rt.plan.model, stages.size(),
+            [&](size_t i, int lo, int n, unsigned* heat, RouteSnapshot::Layer* dst) {
+                const auto& s = stages[i];
+                if (!s.lead || !s.ls || !s.heat || s.lead->dev != s.heat_dev)
+                    throw std::runtime_error("ds41 routes: missing lead counters");
+                ck(cudaSetDevice(s.heat_dev), "route counters device");
+                ck(cudaStreamSynchronize(s.lead->st), "route counters lead drain");
+                constexpr size_t stride = tier::L_N;
+                std::vector<unsigned long long> stats(n*stride);
+                ck(cudaMemcpy(heat, s.heat + lo*NEXP, n*NEXP*sizeof(*heat), cudaMemcpyDeviceToHost),
+                   "route counters expert picks");
+                ck(cudaMemcpy(stats.data(), s.ls + lo*stride, stats.size()*sizeof(stats[0]), cudaMemcpyDeviceToHost),
+                   "route counters layer totals");
+                for (int k = 0; k < n; ++k) {
+                    const auto* v = stats.data() + k*stride;
+                    dst[k] = {v[tier::L_CALLS], v[tier::L_COLD], v[tier::L_WAIT_NS]};
+                }
+            });
+        ck(cudaSetDevice(previous), "route counters restore device");
+        return result;
+    } catch (...) {
+        const auto status = cudaSetDevice(previous);
+        if (status != cudaSuccess)
+            std::fprintf(stderr, "ds41 route counters device restore: %s\n", cudaGetErrorString(status));
+        throw;
+    }
+}
+
 PoolPhaseSnapshot pool_phase_snapshot(Runtime& rt) {
     if (!rt.cpu_tier || !rt.cpu_tier->service || !rt.cpu_tier->so.trace_calls)
         throw std::runtime_error("FNX_DS41_PHASE_TIMING=1 needs the DS41 CPU pool and FNX_DS41_CPU_TRACE_CALLS=1..4096");

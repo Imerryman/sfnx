@@ -6,6 +6,7 @@
 #include "ds41_prompt_pipeline.hpp"
 #include "ds41_routed_tiles.hpp"
 #include "ds41_phase_report.hpp"
+#include "ds41_route_report.hpp"
 #include "quant_host.hpp"
 #include "pipe.cuh"
 #include <algorithm>
@@ -77,6 +78,11 @@ ds41::PoolPhaseSnapshot Engine::pool_phase_snapshot() const {
     if (in_flight() || !pending_.empty() || !rows_pending_.lanes.empty())
         throw std::runtime_error("ds41 phase timing: uncommitted window at snapshot");
     return ds41::pool_phase_snapshot(*m_.ds41_rt);
+}
+ds41::RouteSnapshot Engine::frozen_routes() const {
+    if (in_flight() || !pending_.empty() || !rows_pending_.lanes.empty() || sync_rows_ || !m_.ds41_rt)
+        throw std::runtime_error("ds41 routes: outstanding work or missing runtime");
+    return ds41::pool_route_snapshot(*m_.ds41_rt);
 }
 std::vector<int> Engine::arena_lent()const{return {};}
 std::vector<unsigned long long> Engine::probe_counts()const{return {};}

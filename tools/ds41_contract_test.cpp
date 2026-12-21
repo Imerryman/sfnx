@@ -13,6 +13,7 @@
 #include "../src/ds41_attn_tree.hpp"
 #include "../src/ds41_prefill_plan.hpp"
 #include "../src/ds41_prompt_pipeline.hpp"
+#include "../src/ds41_route_report.hpp"
 #include "../src/ds41_server_pair.hpp"
 #include "../src/ds41_admit_overlap.hpp"
 #include "../src/pipe.hpp"
@@ -1444,8 +1445,115 @@ void test_draft_placement(Plan p, const Layout& main, const Plan& no_draft) {
 
 }  // namespace
 
+void test_frozen_routes() {
+    auto expect = [](bool ok, const char* what) {
+        if (!ok) failed(what);
+        ++checks;
+    };
+    auto reject = [&](auto f, const char* what) {
+        try { f(); }
+        catch (const std::runtime_error&) { ++checks; return; }
+        failed(what);
+    };
+    constexpr const char* opt = "FNX_DS41_SOLO_ROUTES";
+    unsetenv(opt);
+    expect(!solo_routes_option(false), "route observation default");
+    setenv(opt, "0", 1);
+    expect(!solo_routes_option(false), "route observation disabled");
+    for (auto v : {"", "-1", "2", "1x"}) {
+        setenv(opt, v, 1);
+        reject([] { solo_routes_option(true); }, "bad report flag");
+    }
+    setenv(opt, "1", 1);
+    setenv("FNX_TIER_ADMIT", "1", 1);
+    reject([] { solo_routes_option(true); }, "moving profile");
+    setenv("FNX_TIER_ADMIT", "0", 1);
+    reject([] { solo_routes_option(false); }, "missing pool");
+    expect(solo_routes_option(true), "route observation enabled");
+    // Mirror the slot state at Server::solo's first readback. Even with
+    // a free lane, a progress callback could otherwise add foreign rows.
+    struct RouteSlot { bool decoding = false, paused = false; };
+    std::array<RouteSlot, 6> slots{};
+    const bool enabled = solo_routes_option(true);
+    expect(idle_text_prompt(enabled, false, slots), "exclusive GEN should record routes");
+    expect(!idle_text_prompt(enabled, true, slots), "GENI should bypass routes");
+    expect(!idle_text_prompt(false, false, slots), "disabled route observation");
+    for (size_t other = 0; other < slots.size(); ++other) {
+        slots[other].decoding = true;
+        expect(!idle_text_prompt(enabled, false, slots), "free GEN slot with foreign decoder");
+        slots[other] = {false, true};
+        expect(!idle_text_prompt(enabled, false, slots), "free GEN slot with paused decoder");
+        slots[other] = {};
+    }
+    expect(idle_text_prompt(enabled, false, slots), "route observation after drain");
+    unsetenv(opt);
+    unsetenv("FNX_TIER_ADMIT");
+
+    LoadPlan p;
+    p.resident.assign(NL, std::vector<char>(NEXP));
+    p.model.stages.resize(2);
+    p.model.stages[0].hi = p.model.stages[1].lo = 27;
+    p.model.stages[1].hi = NL;
+    auto sample = [&](unsigned rows) {
+        return read_route_snapshot(p.model, 2, [&](size_t i, int lo, int n, unsigned* dst, RouteSnapshot::Layer* ls) {
+            expect((i == 0 && lo == 0 && n == 27) || (i == 1 && lo == 27 && n == 13), "stage slices");
+            for (int j=0; j<n; ++j) {
+                ls[j] = {1000u+rows, 200u+rows*2, 300u+rows*5};
+                for (int k=0; k<TOPK; ++k) {
+                    const int e = (NEXP-1-lo-j+k)%NEXP;
+                    p.resident[lo+j][e] = k >= 2;
+                    dst[j*NEXP + e] = UINT32_MAX-7u+rows;
+                }
+            }
+        });
+    };
+    auto a=sample(0), b=sample(32), c=sample(43);
+    for (int l=0; l<NL; ++l)
+        expect(c.counts[l*NEXP+NEXP-1-l]==35, "last expert wrap or offset");
+    auto render = [&]() { return solo_routes_report(p, 37, 2, 32, a, b, c); };
+    const auto text = render();
+    expect(std::count(text.begin(), text.end(), '\n') == 2*NL, "route report line count");
+    expect(text.find("seq=37 slot=2 phase=prompt layer=27 rows=32 cold=64 poll_ns=160 ") != std::string::npos,
+           "second stage prompt");
+    expect(text.find("phase=verify layer=0 rows=11 cold=22 poll_ns=55 plan=01111") != std::string::npos,
+           "first stage verification");
+    expect(text.find(" counts=11,11,11,11,11,0,") != std::string::npos, "counter order");
+    expect(solo_routes_report(p, 38, 0, 0, c, c, c).find(" rows=0 cold=0 ") != std::string::npos,
+           "fully cached body and stopped decode");
+    auto corrupt = [&](auto& value, auto bad, const char* what) {
+        auto good = value;
+        value = bad;
+        reject(render, what);
+        value = good;
+    };
+    corrupt(c.layer[39].rows, 1042, "different layer rows");
+    corrupt(c.layer[0].rows, uint64_t(UINT32_MAX)+2000, "ambiguous wrap");
+    corrupt(b.layer[0].rows, 0, "counter regression");
+    corrupt(c.layer[39].poll_ns, 1, "poll regression");
+    corrupt(c.layer[27].cold, 285, "bad cold total");
+    corrupt(c.counts[0], 34, "incomplete heat");
+    corrupt(c.counts[0], 36, "duplicate pick");
+    corrupt(p.resident[0][0], 2, "malformed bitmap");
+    corrupt(p.resident[0][0], 1, "cold count disagrees with plan");
+    reject([&]{ solo_routes_report(p, 38, 0, 33, a, b, c); }, "seed included in prompt");
+    p.resident[0].pop_back();
+    reject(render, "short bitmap");
+    c.counts.pop_back();
+    reject(render, "short heat");
+    p.model.stages[1].lo = 26;
+    reject([&]{ sample(1); }, "overlapping stages");
+    p.model.stages[1].lo = 28;
+    reject([&]{ sample(1); }, "stage gap");
+    p.model.stages[1].lo = 27;
+    p.model.stages[1].hi = NL+1;
+    reject([&]{ sample(1); }, "out of range stage");
+    p.model.stages[1].hi = NL-1;
+    reject([&]{ sample(1); }, "missing layer");
+}
+
 int main() {
     try {
+        test_frozen_routes();
         const Layout us = read_layout(DIR + "unsloth-UD-Q4_K_XL.txt");
         const Layout me = read_layout(DIR + "maya-engram-Q6_K.txt");
         const Layout ds = read_layout(DIR + "dspark-BF16.txt");
