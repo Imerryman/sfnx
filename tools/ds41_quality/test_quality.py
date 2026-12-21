@@ -14,7 +14,7 @@ from unittest.mock import patch
 
 from cases import BASE, CANCEL, MAYA, ORIGINAL, PLANS, RECOVERY, encode, sha
 from client import endpoint, freeze, request, save
-from evidence import compare, probe
+from evidence import compare, probe, verified_cancel
 from grade import evaluate, extract, grade
 from sse import Stream, capture
 
@@ -343,6 +343,36 @@ class NativeProof(unittest.TestCase):
             decoded_reasoning_sha256=sha(b""),
         )
         return out, item, rid, row
+
+    def test_fence_and_exact_native_cancel_count(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            prompt = [0, 128803, 9, 128804, 128822]
+            run, item, rid, row = self.receipt(root, "cancel", "first", prompt, 0)
+            save(
+                run / item["path"] / "result.json",
+                {
+                    "id": rid,
+                    "started_ns": 10,
+                    "disconnect_ns": 12,
+                    "status": "client-disconnected",
+                },
+            )
+            row.update(target_ids=[7, 8, 9, 10, 11], finish="cancel", stop_sent_ns=12)
+            native = {"schema": 1, "model_epoch": "fake", "requests": {rid: row}}
+            native_path, oracle_path = root / "native.json", root / "oracle.json"
+            save(native_path, native)
+            save(oracle_path, {"base": BASE, "input_ids": {item["prompt_sha256"]: prompt}})
+            verified_cancel(run, native_path, oracle_path, MODEL)
+            row["target_ids"].pop()
+            save(native_path, native)
+            with self.assertRaisesRegex(ValueError, "exactly five"):
+                verified_cancel(run, native_path, oracle_path, MODEL)
+            row["target_ids"].append(11)
+            row["fence_ns"] = 12
+            save(native_path, native)
+            with self.assertRaisesRegex(ValueError, "timestamp order"):
+                verified_cancel(run, native_path, oracle_path, MODEL)
 
     def test_compare_keeps_first_native_mismatch(self):
         first = {
