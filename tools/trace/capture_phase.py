@@ -175,7 +175,8 @@ def mapped_libraries(proc):
             require(expected.get(path) == (major, minor, int(inode)), "unexpected or replaced profiler mapping")
             seen.add(path)
     require(seen == LIBRARIES.keys(), "native profiler mappings are incomplete")
-    return {name: {"sha256": LIBRARIES[name], "device_inode": expected[name]} for name in sorted(seen)}
+    # The R5 waiter compares the parsed readiness file to the original identity.
+    return {name: {"sha256": LIBRARIES[name], "device_inode": list(expected[name])} for name in sorted(seen)}
 
 
 def open_owned(path):
@@ -507,7 +508,13 @@ def run(queue, args):
             "recorder_source": RECORDER_SOURCE, "analyzer_source": ANALYZER_SOURCE,
         }
         ready |= {"native": native, "trace_provenance": provenance}
-        queue.acknowledge(session, ready, ARM, ARM, min(must_finish - 145, time.monotonic() + queue.ACK_S))
+        status["ownership_ack"] = {"status": "pending"}
+        try:
+            queue.acknowledge(session, ready, ARM, ARM, min(must_finish - 145, time.monotonic() + queue.ACK_S))
+        except Exception as exc:
+            status["ownership_ack"] = {"status": "failed", "error_type": type(exc).__name__}
+            raise
+        status["ownership_ack"] = {"status": "accepted"}
         benchmark.save(directory / "gpu-owner-ack.json", session.owner_ack)
         benchmark.save(directory / "capture-provenance.json", provenance | {"owner_ack": session.owner_ack})
         observer.mark("ready", arm=ARM)

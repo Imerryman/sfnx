@@ -1,9 +1,10 @@
 """Exercise the phase with the pinned 1843 frontend and reviewed R5 CPU IPC peer."""
 
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import suppress
+from contextlib import ExitStack, suppress
 import importlib.util
 import json
+import mmap
 import os
 from pathlib import Path
 import signal
@@ -19,6 +20,8 @@ from unittest.mock import patch
 SCRIPT = Path(__file__).resolve()
 sys.path.insert(0, str(SCRIPT.parents[1]))
 import capture_phase as phase  # noqa: E402
+
+MAPPED_FILES = ("libcupti_capture.so", "libcupti.so.12")
 
 
 def read(path):
@@ -55,7 +58,12 @@ def peer(stage, directory):
     spec = importlib.util.spec_from_file_location("reviewed_peer", stage / "r5-peer.py")
     reviewed = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(reviewed)
-    return reviewed.peer(directory)
+    # Keep actual read-only file mappings in the device-free native peer.
+    with ExitStack() as mappings:
+        for name in MAPPED_FILES:
+            file = mappings.enter_context((directory / name).open("rb"))
+            mappings.enter_context(mmap.mmap(file.fileno(), 0, access=mmap.ACCESS_READ))
+        return reviewed.peer(directory)
 
 
 def frontend(stage, config, ipc):
@@ -93,6 +101,10 @@ def peer_identity(session, lock, expected):
 
 
 def start_frontend(queue, stage, directory):
+    for name in MAPPED_FILES:
+        path = directory / name
+        path.write_bytes(name.encode())
+        path.chmod(0o444)
     with socket.socket() as probe:
         probe.bind(("127.0.0.1", 0))
         port = probe.getsockname()[1]
@@ -142,50 +154,110 @@ def ownership_cases(queue, session):
         _, namespace = actual(proc)
         return ("/" if proc == Path("/proc/self") else "/system.slice/docker-" + cid + ".scope"), namespace
 
-    expires = lambda: time.monotonic() + 4  # noqa: E731
     uid = os.getuid()
-    challenge = lambda: {"native": native}  # noqa: E731
+    proc = Path("/proc") / str(native["pid"])
+    libraries = {str(directory / name): phase.file_sha(directory / name) for name in MAPPED_FILES}
+    waiter = queue.wait_for_owner
 
-    def publish(previous, wrong):
+    def challenge():
+        return {"native": native, "trace_provenance": {"profiler_maps": phase.mapped_libraries(proc)}}
+
+    def publish(previous, change=None):
         deadline = time.monotonic() + 3
         while time.monotonic() < deadline:
-            if ready_path.is_file() and read(ready_path)["ownership"]["nonce"] != previous:
-                break
+            if ready_path.is_file():
+                data = read(ready_path)
+                if data["ownership"]["nonce"] != previous:
+                    break
             time.sleep(.01)
         else:
             raise AssertionError("new readiness challenge did not arrive")
         assert empty_tape()
-        time.sleep(.08)
+        for name, digest in libraries.items():
+            st = Path(name).stat()
+            assert data["trace_provenance"]["profiler_maps"][name] == {
+                "sha256": digest, "device_inode": [os.major(st.st_dev), os.minor(st.st_dev), st.st_ino],
+            }
         inventory = "\n".join(f"{uuid}, {native['pid']}" for uuid in queue.inputs.UUIDS.split(","))
-        if wrong:
-            rejected = owners / "wrong-source.json"
-            ownership.publish_owner(ready_path, rejected, "admit-0", cid, os.getpid(),
-                                    queue.inputs.UUIDS.split(","), inventory, uid=uid)
-            record = read(rejected)
-            write(output, record | {"ready_sha256": "0" * 64}, 0o644)
-        else:
-            ownership.publish_owner(ready_path, output, "admit-0", cid, os.getpid(),
-                                    queue.inputs.UUIDS.split(","), inventory, uid=uid)
+        receipt = output if change is None else owners / "wrong-source.json"
+        ownership.publish_owner(ready_path, receipt, "admit-0", cid, os.getpid(),
+                                queue.inputs.UUIDS.split(","), inventory, uid=uid)
+        if change is not None:
+            record = read(receipt)
+            change(record)
+            write(output, record, 0o644)
+            receipt.unlink()
 
-    with patch.object(ownership, "container_identity", side_effect=container), patch.dict(
+    def modify_ready(field):
+        def wait(session, ready, *args, **kwargs):
+            data = read(ready_path)
+            entry = data["trace_provenance"]["profiler_maps"][next(iter(libraries))]
+            if field == "device_inode":
+                entry[field][2] += 1
+            else:
+                entry[field] = "0" * 64
+            write(ready_path, data)
+            try:
+                waiter(session, ready, *args, **kwargs)
+            except ValueError as exc:
+                assert str(exc) == "readiness challenge changed before owner acknowledgment"
+                raise
+        return wait
+
+    def acknowledge(seconds):
+        queue.acknowledge(session, challenge(), "admit-0", "admit-0",
+                          time.monotonic() + seconds, owners, uid=uid)
+
+    def wait_with_late_delivery(session, ready, *args, **kwargs):
+        delayed = owners / "delayed.json"
+        inventory = "\n".join(f"{uuid}, {native['pid']}" for uuid in queue.inputs.UUIDS.split(","))
+        ownership.publish_owner(ready_path, delayed, "admit-0", cid, os.getpid(),
+                                queue.inputs.UUIDS.split(","), inventory, uid=uid)
+        try:
+            waiter(session, ready, *args, **kwargs)
+        except TimeoutError:
+            assert read(delayed)["issued_ns"] < ready["ownership"]["expires_ns"] <= time.monotonic_ns()
+            delayed.rename(output)
+            assert not session.owner_ack and empty_tape()
+            raise
+
+    changes = (
+        lambda record: record.update(ready_sha256="0" * 64),
+        lambda record: record["native"].update(pid=native["pid"] + 1),
+        lambda record: record["ownership"].update(nonce="0" * 32),
+        lambda record: record.update(issued_ns=record["ownership"]["expires_ns"]),
+    )
+    with patch.object(phase, "LIBRARIES", libraries), patch.object(
+            ownership, "container_identity", side_effect=container), patch.dict(
             os.environ, {"DS41_GPU_UUIDS": queue.inputs.UUIDS}):
-        refuses(TimeoutError, queue.acknowledge, session, challenge(), "admit-0", "admit-0",
-                time.monotonic() + .08, owners, uid=uid)
-        with phase.request_gate(benchmark, session, None, {}):
-            refuses(ValueError, benchmark.fetch, benchmark.REQUEST, b"{}")
-        assert empty_tape()
+        # A genuine readiness publication must reach the ACK deadline on a missing
+        # ACK. The tuple producer fails here on the actual JSON readback instead.
+        refuses(TimeoutError, acknowledge, .08)
+        with patch.object(queue, "wait_for_owner", wait_with_late_delivery):
+            refuses(TimeoutError, acknowledge, .25)
+        output.unlink()
+        for field in ("device_inode", "sha256"):
+            with patch.object(queue, "wait_for_owner", modify_ready(field)):
+                refuses(ValueError, acknowledge, 4)
         with ThreadPoolExecutor(1) as executor:
-            future = executor.submit(publish, read(ready_path)["ownership"]["nonce"], True)
-            refuses(ValueError, queue.acknowledge, session, challenge(), "admit-0", "admit-0",
-                    expires(), owners, uid=uid)
+            for change in changes:
+                future = executor.submit(publish, read(ready_path)["ownership"]["nonce"], change)
+                try:
+                    acknowledge(4)
+                except ValueError as exc:
+                    assert str(exc) == "invalid, stale or mismatched root GPU ownership acknowledgment"
+                else:
+                    raise AssertionError("mismatched root ownership ACK was accepted")
+                future.result(4)
+                output.unlink()
+                with phase.request_gate(benchmark, session, None, {}):
+                    refuses(ValueError, benchmark.fetch, benchmark.REQUEST, b"{}")
+                assert empty_tape()
+            future = executor.submit(publish, read(ready_path)["ownership"]["nonce"])
+            acknowledge(4)
             future.result(4)
-            output.unlink()
-            with phase.request_gate(benchmark, session, None, {}):
-                refuses(ValueError, benchmark.fetch, benchmark.REQUEST, b"{}")
-            assert empty_tape()
-            future = executor.submit(publish, read(ready_path)["ownership"]["nonce"], False)
-            queue.acknowledge(session, challenge(), "admit-0", "admit-0", expires(), owners, uid=uid)
-            future.result(4)
+        assert read(ready_path)["trace_provenance"]["profiler_maps"] == phase.mapped_libraries(proc)
+
     assert empty_tape()
     assert session.owner_ack["native"] == native
 
@@ -301,7 +373,9 @@ def main(stage):
         clean = Path(tmp) / "clean" / phase.ARM
         clean.mkdir(parents=True)
         exercise(stage, clean)
-        print("PASS pinned frontend + R5 peer: simulated root ACK, native-only env, fixed pair, timestamp gate, PARTIAL, offline export and STOP/QUIT")
+        print("PASS genuine peer maps -> mapped_libraries -> R5 JSON publication/readback -> simulated root ACK")
+        print("PASS missing and late ACK; changed map inode/hash and ACK digest/PID/nonce/deadline rejected")
+        print("PASS pinned frontend + R5 peer: native-only env, fixed pair, timestamp gate, PARTIAL, offline export and STOP/QUIT")
         restart = Path(tmp) / "restart"
         restart.mkdir()
         exercise(stage, restart, crashed=True)

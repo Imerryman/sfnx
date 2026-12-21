@@ -92,7 +92,13 @@ The helper publishes the real R5 readiness challenge at
 `/evidence/admit-0/ready.json` after the native READY frame, health and
 native fence agree. It records original PID and start ticks, executable
 and library bindings, namespace links, ordered card UUIDs and sealed
-profile digests. Use the existing R5 ownership publisher for attempt
+profile digests. Each profiler map's `device_inode` is a JSON array of
+three integers (device major, device minor, inode). The R5 waiter compares
+the complete persisted challenge with the in-memory challenge before
+checking the parent ACK. `capture-phase.json` records the ownership ACK
+outcome separately from recorder finalization and teardown.
+
+Use the existing R5 ownership publisher for attempt
 `admit-0`. It validates the host PID and native namespace PID against
 the original start ticks, host cgroup, candidate container and GPU
 inventory. The phase waits for `/ownership/admit-0.json` and checks
