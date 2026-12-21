@@ -5,8 +5,10 @@ import argparse
 import json
 import os
 from pathlib import Path
+import random
 import re
 import selectors
+import secrets
 import socket
 import subprocess
 import tempfile
@@ -16,7 +18,8 @@ from uuid import uuid4
 from cases import encode, sha
 from client import save
 from evidence import read, validated_plan
-from vectors import VECTORS
+from sse import replay
+from vectors import VECTORS, held_back
 
 CI_HOSTS = {"help-ci-runner", "ci-runner-b"}
 IMAGE = "python@sha256:d348349087e79cfc52b4a3eda389c62ff9cee8f71f01cafb9e0f4e3e7eb70c14"
@@ -59,20 +62,82 @@ def ci_only():
         raise RuntimeError("candidate execution requires an admitted ci-remote CPU VM job")
 
 
-def container(code, payload):
+class Observations:
+    """Bounded request/reply transport. Candidate stdout is data, never a verdict."""
+
+    def __init__(self, process, selector, cutoff):
+        self.process = process
+        self.selector = selector
+        self.cutoff = cutoff
+        self.buffer = bytearray()
+        self.count = 0
+        self.input = process.stdin
+        self.output = process.stdout
+        assert self.input is not None and self.output is not None
+        os.set_blocking(self.input.fileno(), False)
+        selector.register(self.output, selectors.EVENT_READ)
+
+    def send(self, message):
+        payload = encode(message) + b"\n"
+        if time.monotonic() >= self.cutoff:
+            raise TimeoutError("candidate exceeded the 12-second container budget")
+        try:
+            written = os.write(self.input.fileno(), payload)
+        except (BrokenPipeError, BlockingIOError) as error:
+            raise ValueError("candidate closed or stalled its input protocol") from error
+        if written != len(payload):
+            raise ValueError("candidate stalled its input protocol")
+
+    def receive(self):
+        while b"\n" not in self.buffer:
+            left = self.cutoff - time.monotonic()
+            if left <= 0 or not self.selector.select(left):
+                raise TimeoutError("candidate exceeded the 12-second container budget")
+            block = os.read(self.output.fileno(), 4096)
+            if not block:
+                if self.buffer:
+                    raise ValueError("partial candidate observation")
+                return None
+            self.count += len(block)
+            if self.count > MAX_BYTES:
+                raise ValueError("candidate exceeded the output budget")
+            self.buffer.extend(block)
+        line, _, rest = self.buffer.partition(b"\n")
+        self.buffer = rest
+        value = json.loads(line)
+        if not isinstance(value, dict):
+            raise ValueError("expected one candidate observation object")
+        return value
+
+    def exchange(self, names, checks):
+        self.send({"public": names})
+        ready = self.receive()
+        if ready is None or set(ready) != {"ready"} or ready["ready"] is not True:
+            raise ValueError("candidate did not open its observation protocol")
+        failed = []
+        for index, (operation, expected) in enumerate(checks, start=1):
+            nonce = uuid4().hex
+            self.send({"id": nonce, **operation})
+            response = self.receive()
+            if response is None or set(response) != {"id", "observation"} or response["id"] != nonce:
+                raise ValueError("candidate returned an unbound or unexpected observation")
+            if encode(response["observation"]) != encode(expected):
+                failed.append(index)
+        self.input.close()
+        if self.receive() is not None:
+            raise ValueError("unexpected candidate output after the last observation")
+        return failed
+
+
+def container(code, names, checks):
     ci_only()
-    with (
-        tempfile.TemporaryDirectory(prefix="ds41-grade-") as root,
-        tempfile.TemporaryFile() as stdin,
-    ):
+    with tempfile.TemporaryDirectory(prefix="ds41-grade-") as root:
         path = Path(root)
-        # The only host mounts are two individual files. The runner cannot see any receipts or expected values.
+        # The only host mounts are two individual files. The worker receives one operation at a time.
         candidate = path / "candidate.py"
         candidate.write_bytes(code)
         candidate.chmod(0o444)
         runner = Path(__file__).with_name("runner.py").resolve()
-        stdin.write(encode(payload))
-        stdin.seek(0)
         name = "ds41-grade-" + uuid4().hex
         create = (
             *DOCKER,
@@ -113,32 +178,21 @@ def container(code, payload):
             if created.returncode:
                 raise RuntimeError(created.stderr.decode(errors="replace")[:2048])
             cutoff = time.monotonic() + 12
-            data = bytearray()
             with (
                 subprocess.Popen(
                     (*DOCKER, "start", "-a", "-i", name),
-                    stdin=stdin,
+                    stdin=subprocess.PIPE,
                     stdout=subprocess.PIPE,
                     stderr=subprocess.STDOUT,
                     env=DOCKER_ENV,
                 ) as process,
                 selectors.DefaultSelector() as selector,
             ):
-                assert process.stdout is not None
-                selector.register(process.stdout, selectors.EVENT_READ)
                 try:
-                    while True:
-                        if not selector.select(max(0, cutoff - time.monotonic())):
-                            raise TimeoutError("candidate exceeded the 12-second container budget")
-                        block = os.read(process.stdout.fileno(), 4096)
-                        if not block:
-                            break
-                        data.extend(block)
-                        if len(data) > MAX_BYTES:
-                            raise ValueError("candidate exceeded the output budget")
-                        if time.monotonic() >= cutoff:
-                            raise TimeoutError("candidate exceeded the 12-second container budget")
-                    return process.wait(timeout=max(0, cutoff - time.monotonic())), bytes(data)
+                    failed = Observations(process, selector, cutoff).exchange(names, checks)
+                    if process.wait(timeout=max(0, cutoff - time.monotonic())):
+                        raise ValueError("candidate process did not exit cleanly")
+                    return failed
                 finally:
                     if process.poll() is None:
                         process.kill()
@@ -157,36 +211,16 @@ def container(code, payload):
 
 
 def evaluate(task, code):
-    names, checks = VECTORS[task]
-    operations, expected = zip(*checks, strict=True)
+    names, archived = VECTORS[task]
+    seed = secrets.randbits(64)
+    fresh = held_back(task, random.Random(seed))
     try:
-        status, raw = container(code, {"public": names, "operations": operations})
-        if status in (125, 126, 127):
-            return {
-                "functional_status": "GRADER_ERROR",
-                "exit": status,
-                "detail": raw.decode(errors="replace")[:2048],
-            }
-        if status:
-            return {
-                "functional_status": "FAIL",
-                "exit": status,
-                "detail": raw.decode(errors="replace")[:2048],
-            }
-        observed = json.loads(raw)
-        if not isinstance(observed, list) or len(observed) != len(expected):
-            return {
-                "functional_status": "FAIL",
-                "detail": "candidate did not yield a full result vector",
-            }
-        mismatch = [
-            i + 1
-            for i, (got, want) in enumerate(zip(observed, expected, strict=True))
-            if encode(got) != encode(want)
-        ]
+        mismatch = container(code, names, [*archived, *fresh])
         return {
             "functional_status": "FAIL" if mismatch else "PASS",
-            "checks": len(expected),
+            "checks": len(archived) + len(fresh),
+            "held_back_checks": len(fresh),
+            "held_back_seed": seed,
             "failed_checks": mismatch,
         }
     except (TimeoutError, ValueError, subprocess.TimeoutExpired) as error:
@@ -196,33 +230,35 @@ def evaluate(task, code):
 
 
 def grade(path, out, item, metadata_only):
-    result = read(path / "result.json")
-    record = {
-        "task": item["task"],
-        "status": result["status"],
-        "finish_reason": result["finish_reason"],
-        "visible_sha256": sha((path / "visible.txt").read_bytes()),
-        "candidate": None,
-        "reasoning_present": (path / "reasoning.txt").stat().st_size > 0,
-    }
+    record = {"task": item["task"], "candidate": None, "quality_pass": False}
     try:
-        code, mode = extract((path / "visible.txt").read_text(encoding="utf-8"))
-        raw_code = code.encode("utf-8")
-        (out / "candidate.py").write_bytes(raw_code)
-        record.update(candidate="candidate.py", candidate_sha256=sha(raw_code), extraction=mode)
-    except ValueError as error:
-        record["extraction_error"] = str(error)
-    if result["finish_reason"] == "length" and result["status"] == "length":
-        record["functional_status"] = "LENGTH"
-    elif result["status"] != "complete":
-        record["functional_status"] = "PARTIAL"
-    elif record["candidate"] is None:
-        record["functional_status"] = "FAIL"
-    elif metadata_only:
-        record["functional_status"] = "UNVERIFIED"
-    else:
-        record.update(evaluate(item["task"], raw_code))
-    record["quality_pass"] = record["functional_status"] == "PASS" and not record["reasoning_present"]
+        result = read(path / "result.json")
+        record.update(status=result["status"], finish_reason=result["finish_reason"])
+        if result["status"] == "request-error":
+            record["functional_status"] = "PARTIAL"
+        else:
+            visible, reasoning = replay(path, item, result)
+            record.update(visible_sha256=sha(visible), reasoning_present=bool(reasoning), sse_replay="PASS")
+            try:
+                code, mode = extract(visible.decode("utf-8"))
+                raw_code = code.encode("utf-8")
+                (out / "candidate.py").write_bytes(raw_code)
+                record.update(candidate="candidate.py", candidate_sha256=sha(raw_code), extraction=mode)
+            except ValueError as error:
+                record["extraction_error"] = str(error)
+            if result["status"] == "length":
+                record["functional_status"] = "LENGTH"
+            elif result["status"] != "complete":
+                record["functional_status"] = "PARTIAL"
+            elif record["candidate"] is None:
+                record["functional_status"] = "FAIL"
+            elif metadata_only:
+                record["functional_status"] = "UNVERIFIED"
+            else:
+                record.update(evaluate(item["task"], raw_code))
+            record["quality_pass"] = record["functional_status"] == "PASS" and not reasoning
+    except (OSError, ValueError, KeyError, TypeError) as error:
+        record.update(functional_status="CAPTURE_INVALID", sse_replay="FAIL", detail=str(error)[:2048])
     save(out / "grade.json", record)
     return record
 

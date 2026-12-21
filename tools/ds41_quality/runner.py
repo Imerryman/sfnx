@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: MIT
-"""Container entry point. The caller retains all expected values outside this container."""
+"""Untrusted candidate worker inside the CI container. The host owns the verdict."""
 
 from contextlib import redirect_stdout
 import json
@@ -26,43 +26,39 @@ def encode(value):
     return {"unexpected_type": type(value).__name__}
 
 
-def evaluate(spec):
-    namespace = runpy.run_path("/inputs/candidate.py", run_name="candidate")
-    public = next(
-        (namespace[name] for name in spec["public"] if callable(namespace.get(name))),
-        None,
-    )
-    if public is None:
-        raise ValueError("missing callable public name")
-    instance = None
-    for operation in spec["operations"]:
-        method = operation["method"]
-        args = decode(operation["args"])
-        try:
-            if method == "new":
-                instance = public(*args)
-                value = None
-            elif method:
-                value = getattr(instance, method)(*args)
-            else:
-                value = public(*args)
-            # Maya's put checks observe subsequent cache state and do not constrain put's return value.
-            answer = {"value": encode(value) if method != "put" else None}
-        except ValueError:
-            answer = {"error": "ValueError"}
-        if operation["preserve"]:
-            answer["unchanged"] = encode(args) == operation["args"]
-        yield answer
+def worker():
+    channel = sys.stdout
+    with open(os.devnull, "w") as sink, redirect_stdout(sink):
+        names = json.loads(sys.stdin.readline())["public"]
+        namespace = runpy.run_path("/inputs/candidate.py", run_name="candidate")
+        public = next((namespace[name] for name in names if callable(namespace.get(name))), None)
+        if public is None:
+            raise ValueError("missing callable public name")
+        instance = None
+        channel.write('{"ready":true}\n')
+        channel.flush()
+        for line in sys.stdin:
+            query = json.loads(line)
+            args = decode(query["args"])
+            method = query["method"]
+            try:
+                if method == "new":
+                    instance = public(*args)
+                    value = None
+                elif method:
+                    value = getattr(instance, method)(*args)
+                else:
+                    value = public(*args)
+                answer = {"value": encode(value) if method != "put" else None}
+            except ValueError:
+                answer = {"error": "ValueError"}
+            if query["preserve"]:
+                answer["args_after"] = encode(args)
+            channel.write(json.dumps({"id": query["id"], "observation": answer}, ensure_ascii=True) + "\n")
+            channel.flush()
 
 
 if __name__ == "__main__":
-    if (os.getuid(), os.getgid(), sys.argv[1:]) != (
-        65534,
-        65534,
-        ["inside-ci-container"],
-    ):
+    if (os.getuid(), os.getgid(), sys.argv[1:]) != (65534, 65534, ["inside-ci-container"]):
         raise SystemExit("runner requires its CI container UID/GID and entry point")
-    spec = json.load(sys.stdin)
-    with open(os.devnull, "w") as sink, redirect_stdout(sink):
-        answers = list(evaluate(spec))
-    print(json.dumps(answers, ensure_ascii=True, allow_nan=False))
+    worker()

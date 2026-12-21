@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: MIT
 """Synthetic CI fixtures only. No model process, weights, or external HTTP."""
 
-from copy import deepcopy
 import http.server
+import os
 from io import BytesIO, StringIO
 from pathlib import Path
 import tempfile
@@ -12,11 +12,12 @@ import unittest
 from typing import Any
 from unittest.mock import patch
 
-from cases import BASE, CANCEL, MAYA, ORIGINAL, PLANS, RECOVERY, encode, sha
+from cases import CANCEL, MAYA, ORIGINAL, PLANS, RECOVERY, RETRIEVAL, encode, sha
 from client import endpoint, freeze, request, save
-from evidence import compare, probe, verified_cancel
-from grade import evaluate, extract, grade
-from sse import Stream, capture
+from evidence import compare, load_collection, probe, read, verified_cancel
+from grade import Observations, evaluate, extract, grade
+from native import CAPTURE_FILES, CHECKPOINT
+from sse import Stream, capture, decode_rate
 
 MODEL = "deepseek-v4.1-flash-1214-ud-q4_k_xl"
 VALID = b"""def merge_intervals(intervals):
@@ -32,27 +33,29 @@ VALID = b"""def merge_intervals(intervals):
 """
 
 
-def chunk(delta, finish=None, **extra):
+def chunk(delta, finish=None, rid="fixture", **extra):
     return dict(
-        id="fixture",
+        id=rid,
         model=MODEL,
         choices=[{"index": 0, "delta": delta, "finish_reason": finish}],
         **extra,
     )
 
 
-def wire(text="result", *, finish="stop", produced=3, cached=0, reasoning=None):
+def wire(text="result", *, finish="stop", produced=3, cached=0, reasoning=None, prompt=17, rid="fixture"):
     usage = dict(
-        prompt_tokens=17,
+        prompt_tokens=prompt,
         completion_tokens=produced,
-        total_tokens=17 + produced,
+        total_tokens=prompt + produced,
         prompt_tokens_details={"cached_tokens": cached},
     )
-    timings = dict(cache_n=cached, prompt_n=17 - cached, predicted_n=produced)
-    rows = [chunk({"role": "assistant", "content": ""}), chunk({"content": text[:1]})]
+    timings = dict(cache_n=cached, prompt_n=prompt - cached, predicted_n=produced, predicted_per_second=8.0)
+    rows = [chunk({"role": "assistant", "content": ""}, rid=rid), chunk({"content": text[:1]}, rid=rid)]
     if reasoning:
-        rows.append(chunk({"reasoning_content": reasoning}))
-    rows.extend((chunk({"content": text[1:]}), chunk({}, finish, usage=usage, timings=timings)))
+        rows.append(chunk({"reasoning_content": reasoning}, rid=rid))
+    rows.extend(
+        (chunk({"content": text[1:]}, rid=rid), chunk({}, finish, rid=rid, usage=usage, timings=timings))
+    )
     return (
         b": heartbeat\r\n\r\n"
         + b"".join(b"data: " + encode(row) + b"\n\n" for row in rows)
@@ -66,6 +69,31 @@ def parse(raw, *, cap=2048, disconnect=False):
     clock = iter(range(100, 1000)).__next__
     status = capture(BytesIO(raw), out, StringIO(), stream, 2000, disconnect, clock)
     return stream, out.getvalue(), status
+
+
+def http_fixture(path, item, raw, start):
+    stream = Stream(MODEL, item["cap"])
+    clock = iter(range(start + 200, start + 1000, 10)).__next__
+    with (path / "response.sse").open("wb") as data, (path / "lines.tsv").open("w") as ticks:
+        status = capture(BytesIO(raw), data, ticks, stream, start + 1000, item["disconnect"], clock)
+    value: dict[str, Any] = stream.result | {
+        "index": item["index"],
+        "http_status": 200,
+        "started_ns": start,
+        "headers_ns": start + 1,
+        "ended_ns": start + 1000,
+        "status": status,
+    }
+    if item["disconnect"]:
+        value["disconnect_ns"] = start + 999
+    else:
+        value["maya_formula_tps"] = decode_rate(
+            value["usage"]["completion_tokens"], value["first_visible_ns"], value["last_visible_ns"]
+        )
+    (path / "visible.txt").write_text("".join(stream.visible), encoding="utf-8")
+    (path / "reasoning.txt").write_text("".join(stream.reasoning), encoding="utf-8")
+    save(path / "result.json", value)
+    return value
 
 
 class Workload(unittest.TestCase):
@@ -199,17 +227,60 @@ class Grading(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
             (root / "out").mkdir()
-            (root / "visible.txt").write_bytes(VALID)
-            (root / "reasoning.txt").write_text("def hidden(): pass")
-            save(root / "result.json", {"status": "length", "finish_reason": "length"})
-            with patch(
-                "grade.evaluate",
-                side_effect=AssertionError("partial output was executed"),
-            ):
-                row = grade(root, root / "out", {"task": "intervals"}, False)
+            plan = freeze(root / "phase", MODEL, "lanes-1")
+            item = plan["groups"][0][0]
+            path = root / "phase" / item["path"]
+            http_fixture(
+                path,
+                item,
+                wire(VALID.decode(), finish="length", produced=2048, reasoning="def hidden(): pass"),
+                100,
+            )
+            with patch("grade.evaluate", side_effect=AssertionError("partial output was executed")):
+                row = grade(path, root / "out", item, False)
             self.assertEqual(row["functional_status"], "LENGTH")
             self.assertFalse(row["quality_pass"])
             self.assertEqual((root / "out/candidate.py").read_bytes(), VALID)
+
+    def test_saved_sse_catches_output_usage_and_terminal_mutations(self):
+        for file, mutate in (
+            ("visible.txt", lambda p: p.write_bytes(VALID)),
+            ("reasoning.txt", lambda p: p.write_bytes(b"")),
+            ("response.sse", lambda p: p.write_bytes(p.read_bytes().replace(b"data: [DONE]\n\n", b""))),
+            ("result.json", lambda p: save(p, read(p) | {"usage": {}})),
+            ("result.json", lambda p: save(p, read(p) | {"finish_reason": "stop"})),
+        ):
+            with self.subTest(file=file), tempfile.TemporaryDirectory() as temp:
+                root = Path(temp)
+                path = root / "phase"
+                item = freeze(path, MODEL, "lanes-1")["groups"][0][0]
+                lane = path / item["path"]
+                http_fixture(lane, item, wire("incomplete code", finish="length", reasoning="kept"), 100)
+                mutate(lane / file)
+                (root / "out").mkdir()
+                with patch("grade.evaluate", side_effect=AssertionError("corrupted capture executed")):
+                    row = grade(lane, root / "out", item, False)
+                self.assertEqual(row["functional_status"], "CAPTURE_INVALID")
+                self.assertFalse(row["quality_pass"])
+
+    def test_forged_result_envelope_is_not_an_observation(self):
+        from unittest.mock import Mock
+
+        port = Mock(spec=Observations)
+        port.receive.side_effect = [{"ready": True}, {"id": "unbound", "observation": {"value": []}}]
+        with self.assertRaisesRegex(ValueError, "unbound"):
+            Observations.exchange(port, ["merge_intervals"], [({"args": [[]]}, {"value": []})])
+
+    def test_candidate_mutation_and_fresh_held_back_input(self):
+        mutating = VALID.replace(b"    out = []", b"    intervals.sort()\n    out = []")
+        self.assertEqual(evaluate("intervals", mutating)["functional_status"], "FAIL")
+        fixed_only = VALID.replace(
+            b"    out = []", b"    if any(abs(lo) > 100 for lo, hi in intervals): return []\n    out = []"
+        )
+        verdict = evaluate("intervals", fixed_only)
+        self.assertEqual(verdict["functional_status"], "FAIL")
+        self.assertEqual(verdict["failed_checks"], [verdict["checks"]])
+        self.assertEqual(verdict["held_back_checks"], 1)
 
     def test_isolated_other_public_contracts(self):
         sources = {
@@ -307,72 +378,348 @@ else:
         self.assertEqual(evaluate("intervals", isolation + VALID)["functional_status"], "PASS")
 
 
-class NativeProof(unittest.TestCase):
-    def receipt(self, root, scenario, visible, input_ids, cached, start=10):
-        out = root / scenario
-        item = freeze(out, MODEL, scenario)["groups"][0][0]
-        path = out / item["path"]
-        rid = "req-" + scenario
-        (path / "visible.txt").write_text(visible)
-        (path / "reasoning.txt").write_bytes(b"")
-        result = {
-            "id": rid,
-            "status": "complete",
-            "finish_reason": "stop",
-            "cached_tokens": cached,
-            "usage": {"prompt_tokens": len(input_ids), "completion_tokens": 3},
-            "first_visible_ns": start + 1,
-            "started_ns": start,
+class NativeFixture:
+    def __init__(self, root, arm):
+        self.root = root
+        self.arm = arm
+        self.oracle_path = Path(os.environ["DS41_FIXTURE_ORACLE"])
+        self.oracle = read(self.oracle_path)
+        self.lease = dict(
+            lease_id="fixture-lease",
+            epoch="fixture-epoch",
+            model=MODEL,
+            context=4096,
+            boot_id=Path("/proc/sys/kernel/random/boot_id").read_text().strip(),
+            model_pid=235,
+            profile_sha256="a" * 64,
+        )
+        self.tapes = {source: bytearray() for source in ("commands", "ipc", "checkpoint", "batch")}
+        self.events = []
+        self.requests = {}
+        self.captures = {}
+        self.batch_windows: list[str] = []
+        self.first: tuple[str, str] | None = None
+
+    def event(self, kind, ns, bound=None, *, source=None, raw=None, **extra):
+        event = dict(
+            id=f"fixture-e{len(self.events)}",
+            epoch=self.lease["epoch"],
+            lease_id=self.lease["lease_id"],
+            kind=kind,
+            monotonic_ns=ns,
+            **extra,
+        )
+        if bound:
+            event.update(zip(("http_id", "owner", "generation", "slot"), bound, strict=True))
+        if source:
+            tape = self.tapes[source]
+            start = len(tape)
+            tape.extend((raw + "\n").encode("ascii"))
+            event.update(source=source, range=[start, len(tape)])
+        self.events.append(event)
+        return event["id"]
+
+    def checkpoint(self, kind, ns, bound, origin, position):
+        raw = dict(
+            kind=kind,
+            http_id=bound[0],
+            owner=bound[1],
+            generation=bound[2],
+            slot=bound[3],
+            checkpoint_id="fixture-checkpoint",
+            position=position,
+            origin=list(origin),
+            model_epoch=self.lease["epoch"],
+            lease_id=self.lease["lease_id"],
+        )
+        extra = {"reuse_kind": "live-checkpoint"} if kind == "checkpoint-reuse" else {}
+        raw.update(extra)
+        return self.event(
+            kind,
+            ns,
+            bound,
+            source="checkpoint",
+            raw=encode(raw).decode(),
+            checkpoint_id=raw["checkpoint_id"],
+            position=position,
+            origin=list(origin),
+            **extra,
+        )
+
+    def capture(
+        self,
+        scenario,
+        text,
+        start,
+        *,
+        cached=0,
+        creation=None,
+        origin=None,
+        transition=False,
+        cancel_count=5,
+        slot=0,
+        lane=0,
+    ):
+        run = self.root / scenario
+        plan = (
+            read(run / "plan.json")
+            if run.exists()
+            else freeze(run, MODEL, scenario, self.lease["context"], lease=self.lease)
+        )
+        item = plan["groups"][0][lane]
+        path = run / item["path"]
+        rid = f"http-{scenario}" + (f"-{lane}" if lane else "")
+        ids = self.oracle["input_ids"][item["prompt_sha256"]]
+        result = http_fixture(path, item, wire(text, cached=cached, prompt=len(ids), rid=rid), start)
+        save(run / "summary.json", {"status": "captured"})
+        prior = self.captures.get(scenario, {}).get("lanes", {})
+        self.captures[scenario] = {
+            **{f"{kind}_sha256": sha((run / f"{kind}.json").read_bytes()) for kind in ("plan", "summary")},
+            "lanes": {
+                **prior,
+                item["path"]: {
+                    "http_id": rid,
+                    "files": {name: sha((path / name).read_bytes()) for name in CAPTURE_FILES},
+                },
+            },
         }
-        save(path / "result.json", result)
+        if self.first is None:
+            self.first = scenario, rid
+            self.ready = self.event(
+                "fresh-ready",
+                start - 2,
+                model_pid=self.lease["model_pid"],
+                context=self.lease["context"],
+                prior_http_requests=0,
+                http_id=rid,
+                model_started_ns=start - 3,
+            )
+        bound = (rid, "native-" + scenario, start, slot)
+        join = self.event("join", start + 1, bound, previous_join=None)
+        options = "seed=42 " + ("" if item["checkpoint_writes"] else "ckpt=0 ")
+        gen = self.event(
+            "command",
+            start + 2,
+            bound,
+            source="commands",
+            raw=f"GEN {item['cap']} {options}" + ",".join(map(str, ids)),
+        )
+        targets = list(range(7, 7 + cancel_count)) if item["disconnect"] else [4, 5, 1]
+        first_count = 1 if transition else len(targets)
+        first_refs = [
+            self.event("target", start + 3 + i, bound, source="ipc", raw=f"T {tok}")
+            for i, tok in enumerate(targets[:first_count])
+        ]
+        stop = None
+        if item["disconnect"]:
+            stop = self.event("stop", result["disconnect_ns"] + 1, bound, source="commands", raw="STOP")
+        finish = "cancel" if item["disconnect"] or transition else "stop"
+        terminal_ns = result["disconnect_ns"] + 3 if item["disconnect"] else start + 102
+        done = self.event(
+            "done",
+            terminal_ns,
+            bound,
+            source="ipc",
+            raw=f"DONE {first_count} {len(ids)} 1.0 2.0 {finish} 0 0 {cached}",
+        )
+        legs = [dict(join=join, command=gen, targets=first_refs, done=done, stop=stop)]
+        if transition:
+            next_bound = (rid, bound[1], start + 1, slot + 1)
+            next_join = self.event("join", start + 103, next_bound, previous_join=join)
+            bgen = self.event(
+                "command",
+                start + 104,
+                next_bound,
+                source="commands",
+                raw=f"BGEN {slot + 1} {item['cap'] - 1} {options}" + ",".join(map(str, [*ids, targets[0]])),
+            )
+            target = self.event("target", start + 105, next_bound, source="ipc", raw=f"T {targets[1]}")
+            bdone = self.event(
+                "done",
+                start + 106,
+                next_bound,
+                source="ipc",
+                raw=f"DONE 1 {len(ids) + 1} 1.0 2.0 length 0 0 {len(ids)}",
+            )
+            admission = self.event(
+                "admission", start + 107, next_bound, source="ipc", raw=f"BADM {slot + 1} 1"
+            )
+            last = self.event(
+                "target", start + 108, next_bound, source="ipc", raw=f"BT {slot + 1} {targets[2]}"
+            )
+            done = self.event(
+                "batch-done", start + 109, next_bound, source="ipc", raw=f"BDONE {slot + 1} 2 stop 2.0 0 0 1"
+            )
+            legs.append(
+                dict(
+                    join=next_join,
+                    command=bgen,
+                    targets=[target, last],
+                    done=bdone,
+                    admission=admission,
+                    batch_done=done,
+                )
+            )
+        else:
+            next_bound = bound
         row = dict(
-            physical_slot=1,
-            generation=start,
-            cached_tokens=cached,
-            first_target_ns=start + 1,
-            first_visible_ns=start + 1,
-            last_visible_ns=start + 2,
-            done_ns=start + 3,
-            fence_ns=start + 4,
-            checkpoint=None,
-            ipc_range=[start, start + 1],
-            input_ids=input_ids,
-            target_ids=[4, 5, 1],
-            finish="stop",
-            decoded_visible_sha256=sha(visible.encode()),
+            input_source="observed-commands",
+            generations=legs,
+            fence=self.event(
+                "fence", max(start + 110, terminal_ns + 1), next_bound, terminal=done, drained=True
+            ),
+            decoded_visible_sha256=sha((path / "visible.txt").read_bytes()),
             decoded_reasoning_sha256=sha(b""),
         )
-        return out, item, rid, row
+        if creation is not None:
+            row["creation"] = self.checkpoint("checkpoint-create", start + 3, bound, bound, creation)
+        if origin is not None:
+            row["reuse"] = self.checkpoint("checkpoint-reuse", start + 3, bound, origin, cached)
+        self.requests[rid] = row
+        return run, rid, bound
 
-    def test_fence_and_exact_native_cancel_count(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            prompt = [0, 128803, 9, 128804, 128822]
-            run, item, rid, row = self.receipt(root, "cancel", "first", prompt, 0)
-            save(
-                run / item["path"] / "result.json",
-                {
-                    "id": rid,
-                    "started_ns": 10,
-                    "disconnect_ns": 12,
-                    "status": "client-disconnected",
+    def seal(self):
+        assert self.first is not None
+        events = b"".join(encode(event) + b"\n" for event in self.events)
+        tapes = {}
+        for name, content in (("events", events), *self.tapes.items()):
+            file = self.root / f"{name}.tape"
+            file.write_bytes(content)
+            tapes[name] = {"path": file.name, "sha256": sha(content)}
+        sidecar = self.root / "native.json"
+        save(
+            sidecar,
+            {
+                "schema": 2,
+                "lease": self.lease,
+                "requests": self.requests,
+                "batch_windows": self.batch_windows,
+            },
+        )
+        receipt = self.root / "receipt.json"
+        save(
+            receipt,
+            {
+                "schema": 2,
+                "status": "PASS",
+                "purpose": "parent-collection",
+                "lease": self.lease,
+                "sidecar_sha256": sha(sidecar.read_bytes()),
+                "collected_ns": 10_000_000_000,
+                "tapes": tapes,
+                "captures": self.captures,
+                "fresh": {
+                    "arm": self.arm,
+                    "first_scenario": self.first[0],
+                    "first_http_id": self.first[1],
+                    "ready_event": self.ready,
                 },
+            },
+        )
+        return receipt, sidecar
+
+    def collection(self):
+        receipt, sidecar = self.seal()
+        collection, error = load_collection(receipt, sidecar, self.oracle_path)
+        if collection is None:
+            raise AssertionError(error)
+        return collection
+
+
+class NativeProof(unittest.TestCase):
+    def test_fence_and_exact_native_cancel_count_in_current_lease(self):
+        for count in (4, 5):
+            with self.subTest(count=count), tempfile.TemporaryDirectory() as tmp:
+                f = NativeFixture(Path(tmp), "cancel")
+                f.capture("cache-seed", RETRIEVAL, 1000, creation=CHECKPOINT)
+                run, rid, _ = f.capture("cancel", "first", 2000, cancel_count=count)
+                receipt, native = f.seal()
+                live = f.root / "live.json"
+                now = time.monotonic_ns()
+                deadline = now + 5_000_000_000
+                active = dict(
+                    schema=2,
+                    status="active",
+                    lease=f.lease,
+                    valid_from_ns=now - 1,
+                    valid_until_ns=deadline + 1_000_000_000,
+                )
+                save(live, active)
+                args = (run, native, f.oracle_path, receipt, live, MODEL, 4096, deadline)
+                if count == 4:
+                    with self.assertRaisesRegex(ValueError, "exactly five"):
+                        verified_cancel(*args)
+                else:
+                    self.assertEqual(verified_cancel(*args), f.lease)
+                    save(live, active | {"lease": f.lease | {"epoch": "another-epoch"}})
+                    with self.assertRaisesRegex(ValueError, "another lease"):
+                        verified_cancel(*args)
+                    save(live, active)
+                    fence = next(event for event in f.events if event["id"] == f.requests[rid]["fence"])
+                    fence["owner"] = "wrong-native-owner"
+                    f.seal()
+                    with self.assertRaisesRegex(ValueError, "UNVERIFIED"):
+                        verified_cancel(*args)
+
+    def test_joined_gen_bgen_and_observed_native_metrics(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            f = NativeFixture(Path(tmp), "quality")
+            run, rid, _ = f.capture("lanes-1", "code", 1000, transition=True)
+            verdict = probe(run, collection=f.collection())
+            self.assertEqual(verdict["status"], "PASS")
+            (row,) = verdict["requests"]
+            (metric,) = verdict["native_group_metrics"]
+            self.assertEqual(row["native"]["target_ids"], [4, 5, 1])
+            self.assertEqual(metric["native_target_count"], 3)
+            self.assertAlmostEqual(metric["native_common_span_decode_tps"], 2e9 / 105)
+            self.assertEqual(metric["native_jain_decode_fairness"], 1.0)
+            self.assertEqual(row["frontend_reported_tps"], 8.0)
+            self.assertNotEqual(row["native_decode_tps"], row["client_maya_formula_tps"])
+            f.requests[rid]["input_source"] = "tokenizer-reconstruction"
+            verdict = probe(run, collection=f.collection())
+            self.assertEqual(verdict["status"], "UNVERIFIED")
+            self.assertEqual(verdict["native_group_metrics"][0]["status"], "UNAVAILABLE")
+            f.requests[rid]["input_source"] = "observed-commands"
+            f.requests[rid]["generations"][1]["join"] = "absent"
+            self.assertEqual(probe(run, collection=f.collection())["status"], "UNVERIFIED")
+
+    def test_parallel_requires_observed_batch_window(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            f = NativeFixture(Path(tmp), "quality")
+            run, _, first = f.capture("lanes-2", "code", 1000, lane=0, slot=0)
+            _, _, second = f.capture("lanes-2", "code", 1001, lane=1, slot=1)
+            self.assertEqual(probe(run, collection=f.collection())["status"], "UNVERIFIED")
+            tick = 1010
+            ref = f.event(
+                "batch-window",
+                tick,
+                source="batch",
+                raw=encode(
+                    {"owners": [first, second], "monotonic_ns": tick, "epoch": f.lease["epoch"]}
+                ).decode(),
             )
-            row.update(target_ids=[7, 8, 9, 10, 11], finish="cancel", stop_sent_ns=12)
-            native = {"schema": 1, "model_epoch": "fake", "requests": {rid: row}}
-            native_path, oracle_path = root / "native.json", root / "oracle.json"
-            save(native_path, native)
-            save(oracle_path, {"base": BASE, "input_ids": {item["prompt_sha256"]: prompt}})
-            verified_cancel(run, native_path, oracle_path, MODEL)
-            row["target_ids"].pop()
-            save(native_path, native)
-            with self.assertRaisesRegex(ValueError, "exactly five"):
-                verified_cancel(run, native_path, oracle_path, MODEL)
-            row["target_ids"].append(11)
-            row["fence_ns"] = 12
-            save(native_path, native)
-            with self.assertRaisesRegex(ValueError, "timestamp order"):
-                verified_cancel(run, native_path, oracle_path, MODEL)
+            f.batch_windows = [ref]
+            verdict = probe(run, collection=f.collection())
+            self.assertEqual(verdict["status"], "PASS")
+            self.assertEqual(verdict["native_batch_window"]["ref"], ref)
+            (group,) = verdict["native_group_metrics"]
+            self.assertEqual(group["native_target_count"], 6)
+            self.assertAlmostEqual(group["native_common_span_decode_tps"], 4e9 / 3)
+            self.assertEqual(group["native_jain_decode_fairness"], 1.0)
+
+    def test_complete_warm_and_cancelled_epochs(self):
+        for arm in ("seed-no-cancel", "cancel"):
+            with self.subTest(arm=arm), tempfile.TemporaryDirectory() as tmp:
+                f = NativeFixture(Path(tmp), arm)
+                seed, _, key = f.capture("cache-seed", RETRIEVAL, 1000, creation=CHECKPOINT)
+                repeat, _, _ = f.capture("cache-repeat", RETRIEVAL, 2000, cached=CHECKPOINT, origin=key)
+                cancelled = f.capture("cancel", "first", 3000)[0] if arm == "cancel" else None
+                name = "marker-after-cancel" if cancelled else "marker-warm"
+                run, _, _ = f.capture(name, RECOVERY, 5000)
+                verdict = probe(
+                    run, collection=f.collection(), seed_run=seed, repeat_run=repeat, cancel_run=cancelled
+                )
+                self.assertEqual(verdict["status"], "PASS")
 
     def test_compare_keeps_first_native_mismatch(self):
         first = {
@@ -387,48 +734,49 @@ class NativeProof(unittest.TestCase):
         self.assertEqual(row["common_target_ids"], [11, 12])
         self.assertEqual(row["teacher_forcing"]["required_token_logits"], [201, 24791])
 
-    def test_cache_requires_exact_provenance_and_marker_independent(self):
+    def test_cache_requires_pinned_boundary_creation_and_owner(self):
+        for variant, expected in (
+            ("exact", "PASS"),
+            ("boundary", "FAIL"),
+            ("wrong-owner", "FAIL"),
+            ("missing-creation", "UNVERIFIED"),
+        ):
+            with self.subTest(variant=variant), tempfile.TemporaryDirectory() as tmp:
+                f = NativeFixture(Path(tmp), "seed-no-cancel")
+                position = CHECKPOINT - 1 if variant == "boundary" else CHECKPOINT
+                seed, _, bound = f.capture(
+                    "cache-seed",
+                    RETRIEVAL,
+                    1000,
+                    creation=None if variant == "missing-creation" else CHECKPOINT,
+                )
+                if variant == "wrong-owner":
+                    bound = (*bound[:3], 5)
+                repeat, _, _ = f.capture("cache-repeat", RETRIEVAL, 2000, cached=position, origin=bound)
+                verdict = probe(repeat, collection=f.collection(), seed_run=seed)
+                self.assertEqual(verdict["status"], expected)
+                self.assertIs(verdict["requests"][0]["checks"]["marker_exact"], True)
+                receipt, native = f.seal()
+                altered = f.root / "oracle-alt.json"
+                save(altered, f.oracle | {"cache_checkpoint_position": 1052})
+                collection, reason = load_collection(receipt, native, altered)
+                self.assertIsNone(collection)
+                self.assertIn("sealed tokenizer oracle", reason)
+                self.assertIsNone(load_collection(None, native, f.oracle_path)[0])
+
+    def test_marker_failure_independent_of_missing_or_stale_fresh_receipt(self):
         with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            ids = [0, 128803, *([55] * 1050), 128803, 1]
-            seed, request, seed_id, seed_row = self.receipt(root, "cache-seed", "TALLY-COPPER-719", ids, 0)
-            repeat, _, repeat_id, repeat_row = self.receipt(
-                root, "cache-repeat", "TALLY-COPPER-719", ids, 1052, 20
-            )
-            oracle = {
-                "base": BASE,
-                "input_ids": {request["prompt_sha256"]: ids},
-                "cache_checkpoint_position": 1052,
-            }
-            repeat_row["checkpoint"] = dict(
-                request_id=seed_id,
-                generation=10,
-                physical_slot=1,
-                position=1052,
-                kind="live-checkpoint",
-            )
-            native: dict[str, Any] = {
-                "schema": 1,
-                "model_epoch": "fake",
-                "requests": {seed_id: seed_row, repeat_id: repeat_row},
-            }
-            self.assertEqual(
-                probe(repeat, native=native, oracle=oracle, seed_run=seed)["status"],
-                "PASS",
-            )
-            self.assertEqual(probe(repeat, native=native, oracle=oracle)["status"], "UNVERIFIED")
-            bad = deepcopy(native)
-            bad["requests"][repeat_id]["checkpoint"]["physical_slot"] = 0
-            self.assertEqual(
-                probe(repeat, native=bad, oracle=oracle, seed_run=seed)["status"],
-                "FAIL",
-            )
-            wrong, _, _, _ = self.receipt(root, "marker-cold", "RECOVER-L\nIME-284", [0, 128803], 1, 30)
-            row = probe(wrong)["requests"][0]
+            f = NativeFixture(Path(tmp), "cold")
+            run, _, _ = f.capture("marker-cold", "RECOVER-L\nIME-284", 1000)
+            (row,) = probe(run)["requests"]
             self.assertEqual(row["status"], "FAIL")
             self.assertIs(row["checks"]["marker_exact"], False)
-            good, _, _, _ = self.receipt(root, "ledger-cold", RECOVERY, [0, 128803], 0, 40)
-            self.assertEqual(probe(good)["status"], "UNVERIFIED")
+        with tempfile.TemporaryDirectory() as tmp:
+            f = NativeFixture(Path(tmp), "cold")
+            run, _, _ = f.capture("marker-cold", RECOVERY, 1000)
+            self.assertEqual(probe(run, collection=f.collection())["status"], "PASS")
+            f.arm = "seed-no-cancel"
+            self.assertEqual(probe(run, collection=f.collection())["status"], "UNVERIFIED")
 
 
 if __name__ == "__main__":

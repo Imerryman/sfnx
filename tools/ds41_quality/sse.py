@@ -134,7 +134,11 @@ def seconds(end, start):
 
 
 def decode_rate(tokens, first, last):
-    return (tokens - 1) / seconds(last, first) if first is not None and last > first and tokens > 1 else None
+    return (
+        (tokens - 1) / seconds(last, first)
+        if first is not None and last is not None and last > first and tokens > 1
+        else None
+    )
 
 
 def capture(response, raw, ticks, stream, deadline_ns, disconnect, clock=time.monotonic_ns):
@@ -157,3 +161,59 @@ def capture(response, raw, ticks, stream, deadline_ns, disconnect, clock=time.mo
     if disconnect:
         raise ValueError("cancel stream ended before client disconnect")
     return "length" if stream.result["finish_reason"] == "length" else "complete"
+
+
+def replay(directory, item, result):
+    """Reparse the saved stream with its original line clock and verify the derived receipt."""
+    if result["http_status"] != 200 or result["index"] != item["index"]:
+        raise ValueError("HTTP status or lane differs from capture")
+    start, headers, end = (result[key] for key in ("started_ns", "headers_ns", "ended_ns"))
+    if not all(type(x) is int and x >= 0 for x in (start, headers, end)) or not start <= headers <= end:
+        raise ValueError("invalid HTTP receive boundaries")
+    stream = Stream(item["model"], item["cap"])
+    offset, previous = 0, headers
+    with (directory / "response.sse").open("rb") as raw, (directory / "lines.tsv").open("rb") as ticks:
+        for line in iter(lambda: raw.readline(64 * 1024 + 1), b""):
+            offset += len(line)
+            if offset > 2 * 1024 * 1024 or len(line) > 64 * 1024:
+                raise ValueError("saved SSE byte budget exceeded")
+            tick = ticks.readline(100)
+            if not tick.endswith(b"\n"):
+                raise ValueError("missing or invalid SSE line clock")
+            line_end, now = (int(token) for token in tick.split(b"\t"))
+            if line_end != offset or not previous <= now <= end:
+                raise ValueError("saved SSE clock does not match line offsets or receive boundaries")
+            if item["disconnect"] and stream.result["first_visible_ns"] is not None:
+                raise ValueError("extra SSE after the disconnect trigger")
+            stream.feed(line, now)
+            previous = now
+        if ticks.read(1):
+            raise ValueError("saved line clock outlasts SSE")
+    if item["disconnect"]:
+        if (
+            stream.result["first_visible_ns"] is None
+            or stream.result["finish_reason"] is not None
+            or stream.result["done_ns"] is not None
+            or stream.event
+            or not previous <= result["disconnect_ns"] <= end
+        ):
+            raise ValueError("saved SSE does not match the first-visible disconnect")
+        status = "client-disconnected"
+    else:
+        stream.finish()
+        status = "length" if stream.result["finish_reason"] == "length" else "complete"
+        rate = decode_rate(
+            stream.result["usage"]["completion_tokens"],
+            stream.result["first_visible_ns"],
+            stream.result["last_visible_ns"],
+        )
+        if result["maya_formula_tps"] != rate:
+            raise ValueError("saved rate differs from SSE/line clock")
+    if status != result["status"] or any(result.get(k) != v for k, v in stream.result.items()):
+        raise ValueError("saved result differs from replayed SSE")
+    visible, reasoning = ("".join(parts).encode("utf-8") for parts in (stream.visible, stream.reasoning))
+    for channel, decoded in (("visible", visible), ("reasoning", reasoning)):
+        with (directory / f"{channel}.txt").open("rb") as file:
+            if file.read(len(decoded) + 1) != decoded:
+                raise ValueError(f"saved {channel} bytes differ from replayed SSE")
+    return visible, reasoning

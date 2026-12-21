@@ -108,72 +108,133 @@ capture cache-seed
 capture cache-repeat
 capture cancel
 capture marker-after-cancel --cancel-run "$OUT/cancel" \
-    --native "$OUT/native.json" --oracle "$ORACLE"
+    --native "$OUT/native.json" --oracle "$ORACLE" \
+    --receipt "$OUT/collection.json" --lease "$ACTIVE_LEASE"
 ```
 
-The seed and repeat request bodies are byte-identical. The second User boundary
-follows an 80-entry ledger and a fixed assistant acknowledgement. The offline
-oracle renders the actual pinned template and tokenizes the messages, computes
-the exact last User boundary, and checks the no-thinking suffix. Repeat
-requires the exact checkpoint length, full shared input IDs, and provenance
-identifying the seed generation and physical slot, plus the exact marker in
-both retrieval replies. The checked oracle places the boundary at token position
-1,472. Seed and cold controls require actual zero reuse.
-Repeat can establish live or parked checkpoint reuse. A claim about parking
-requires the parent to observe a parked checkpoint and record how the lane was
-parked. `strata_checkpoint:false` inhibits creation and still allows reads.
+The seed and repeat request bodies are byte-identical. The sealed tokenizer
+oracle has 1,486 input IDs and its second User boundary is at position 1,472.
+The cache gate requires a checkpoint creation trace at that position, then a
+reuse trace with the same checkpoint ID, position and original HTTP/native
+owner, generation and slot. Seed and cold controls require observed zero reuse.
+Exact retrieval text is checked independently on each call. A claim about
+parking requires an observed parked-checkpoint reuse frame. The native command
+must carry `ckpt=0` for calls that disable writes. Such calls can still read an
+existing checkpoint or a live prefix.
 
 The cancel phase closes on the first visible SSE event, reproducing the R5
-trigger. The client cannot count the produced target IDs at disconnect.
-Before the after-cancel request, it requires the parent’s STOP, exactly five
-native target IDs, DONE cancel and a subsequent fence with the same cancelled
-owner. A different native count fails the arm. The recovery marker is always
-the exact string `RECOVER-LIME-284`, with any additional character a failure.
-The ledger variants `ledger-cold`, `ledger-warm` and `ledger-after-cancel`
-provide the fallback with the same marker if the cold marker fails. Repeat the
-associated fresh-Model sequence for each ledger variant. With the new
-two-turn checkpoint the marker should share less than the stored boundary and
-reuse zero. The native receipt must confirm actual zero and ordered fences.
+trigger. The after-cancel request requires a parent collection receipt covering
+the cancel capture and a current active lease receipt. The verifier joins the
+raw STOP or BSTOP, DONE/BDONE counts and the drained fence to the same cancelled
+generation. It requires exactly five observed target frames across the joined
+HTTP owner and binds the current lease, epoch, Model PID, boot ID, Model ID,
+profile and context before sending the next request. The recovery marker is
+always the exact string `RECOVER-LIME-284`. Every additional character fails
+the marker check. For the fallback, repeat the corresponding fresh-Model
+sequences with `ledger-cold`, `ledger-warm` and `ledger-after-cancel`. The
+verifier checks ordered fences and verifies any observed positive warm reuse
+against a source and shared prefix in the same arm.
 
-Use the pinned Python dependencies on a CPU CI VM and a read-only checkout at
-`184353bf63f5728b66dc9a2d4d824c15a34a5f25` to derive the oracle. The output
-maps each frozen prompt SHA-256 to complete input IDs.
+Use the exact sealed oracle shipped with the packet. To reproduce it, run the
+pinned Python dependencies on CPU CI and a read-only checkout at
+`184353bf63f5728b66dc9a2d4d824c15a34a5f25`. Its byte SHA-256 must be
+`ec946ebddeaf0e92192fec94698e44a126757574d54a552c316dc4bf269f72bf`.
 
 ```bash
 python3 "$QUALITY/oracle.py" --source "$PINNED_SOURCE" > "$ORACLE"
 python3 "$QUALITY/evidence.py" "$OUT/cache-repeat" --native "$OUT/native.json" \
-    --oracle "$ORACLE" --seed-run "$OUT/cache-seed"
+    --receipt "$OUT/collection.json" --oracle "$ORACLE" --seed-run "$OUT/cache-seed"
 python3 "$QUALITY/evidence.py" "$OUT/marker-after-cancel" --native "$OUT/native.json" \
-    --oracle "$ORACLE" --seed-run "$OUT/cache-seed" --repeat-run "$OUT/cache-repeat" \
-    --cancel-run "$OUT/cancel"
+    --receipt "$OUT/collection.json" --oracle "$ORACLE" --seed-run "$OUT/cache-seed" \
+    --repeat-run "$OUT/cache-repeat" --cancel-run "$OUT/cancel"
 ```
 
-The parent normalizes the framed tape and checkpoint trace into one JSON
-sidecar per Model epoch. Top-level fields are `schema: 1`, `model_epoch` (the
-parent’s unique Model identity), and `requests` (an object keyed by the exact
-HTTP response ID). Each row records these fields.
+### Parent collection contract
 
-| Field | Source |
-| --- | --- |
-| `physical_slot`, `generation`, `ipc_range` | Framed owner and its exact IPC byte range |
-| `input_ids`, `target_ids`, `cached_tokens`, `finish` | Full native GEN/BGEN input, target IDs and native DONE counts/finish |
-| `first_target_ns`, `done_ns`, `fence_ns` | Corresponding native timestamps on the client’s monotonic clock domain |
-| `first_visible_ns`, `last_visible_ns` | Native timestamps of target IDs contributing first and last visible text |
-| `decoded_visible_sha256`, `decoded_reasoning_sha256` | SHA-256 of separately reconstructed native channels for a completed request |
-| `stop_sent_ns` | Observed native STOP for the cancelled generation |
-| `checkpoint` | Null at zero reuse. Otherwise the source `request_id`, `physical_slot`, `generation`, `position` and `kind` from the tape |
+The parent owns collection and issues the receipt after its successful drain.
+Retain the raw collector tapes and join provenance. Populate the normalized
+owner events from the collector’s observations. The tokenizer oracle is solely
+the expected input. Reconstructing IDs from the client body leaves native
+qualification **UNVERIFIED**. Retained diagnostic captures can be replayed and
+functionally graded without native qualification.
 
-For parallel qualification include `batch_windows` in the top-level sidecar.
-Each entry gives its native `monotonic_ns` and `request_ids`, the owner IDs that
-actually participated in the same native decode window. A multi-lane result
-remains unverified without a window containing the full requested group on
-distinct physical slots.
+**Collection receipt** (`--receipt`) has `schema: 2`, `status: "PASS"`,
+`purpose: "parent-collection"`, `lease`, `collected_ns`, the byte
+`sidecar_sha256`, `tapes`, `captures` and, for cache/recovery, `fresh`.
 
-Checkpoint kinds are `live-checkpoint`, `parked-checkpoint`, and `live-prefix`.
-A repeat gate accepts only the first two at the exact seed checkpoint position.
-Missing parent data remains **UNVERIFIED**. Never infer a slot, generation,
-checkpoint source or native timestamp from SSE usage. Preserve both raw tapes
-and the normalization provenance. If warm and cold markers diverge, retain the
+- `lease` contains `lease_id`, `epoch`, `model`, `context`, `boot_id`,
+  `model_pid` and `profile_sha256`. The Model epoch identifies one process
+  lifetime. Use Linux’s boot ID for the monotonic clock domain.
+- `tapes` maps `commands`, `ipc`, `events` and, when applicable,
+  `checkpoint` and `batch` to objects containing their relative `path` and
+  byte `sha256`. Commands hold the original GEN/BGEN and STOP/BSTOP lines.
+  IPC holds the original native output frames. All tape files stay under the
+  receipt directory.
+- `captures` maps scenario names to `plan_sha256`, `summary_sha256` and
+  `lanes`. Each lane key is the frozen plan directory name, with the actual
+  `http_id` and a `files` map of file names to byte SHA-256 values. Seal
+  `request.json`, `response.sse`, `lines.tsv`, `result.json`, `visible.txt`
+  and `reasoning.txt`. Keep prior phases from the same lease in the receipt
+  used for offline verification.
+- `fresh` contains `arm` (`cold`, `seed-no-cancel` or `cancel`),
+  `first_scenario`, `first_http_id` and `ready_event`. The parent records
+  a `fresh-ready` owner event with `http_id` of its first request,
+  `model_pid`, `context`, `model_started_ns` and `prior_http_requests: 0`.
+  Cold and seed must be the first verified capture in their respective
+  epochs. The warm arm excludes any cancel capture.
+
+**Active lease receipt** (`--lease`) has `schema: 2`, `status: "active"`,
+`lease`, `valid_from_ns` and `valid_until_ns`. It comes from the parent’s
+currently held lease. Its interval must include the current time and the
+requested cutoff. The after-cancel client retains its lease identity in the
+capture plan for later verification.
+
+**Native sidecar** (`--native`) has `schema: 2`, the identical `lease`,
+and `requests` keyed by actual HTTP response ID. Each request has
+`input_source: "observed-commands"`, ordered `generations`, and `fence`.
+A generation refers to the observed events by ID with `join`, `command`,
+`targets` (ordered event IDs), `done`, `admission` for BGEN, `batch_done`
+when BADM continues, and `stop` for the cancelled generation. Use an owner
+generation serial that increases on GEN/BGEN continuations, even if the
+physical slot changes. Completed rows include `decoded_visible_sha256` and
+`decoded_reasoning_sha256` from the parent’s independent native decode. If
+known, `visible_targets: [first_event, last_event]` identifies the target
+frames contributing the first and last visible text. `creation` and `reuse`
+refer to observed checkpoint events. `batch_windows` lists observed batch
+event IDs at the top level.
+
+**Owner events tape** is JSONL. Every object has `id`, `kind`, `epoch`,
+`lease_id` and `monotonic_ns`. Request-specific events add `http_id`,
+`owner` (the independently joined native owner), `generation` and `slot`.
+A `join` includes `previous_join` (null at the first generation). Each
+`command`, `target`, `done`, `admission`, `batch-done` and `stop` has
+`source` and a half-open byte `range` covering one original raw line in
+`commands` or `ipc`. Observe the physical owner of solo GEN/T/DONE using the
+parent’s frame correlation. A `fence` refers to the final event by
+`terminal` and records `drained: true`. Raw frame references are unique.
+Checkpoints and batch membership use the following observed parent traces.
+
+- `checkpoint-create` and `checkpoint-reuse` have `checkpoint_id`,
+  `position` and `origin: [http_id, owner, generation, slot]`; reuse has a
+  `reuse_kind` of `live-checkpoint`, `parked-checkpoint` or `live-prefix`.
+  The event references a raw JSONL line in `checkpoint` containing those
+  fields, `kind`, the current owner fields, `model_epoch` and `lease_id`.
+- A `batch-window` references a raw JSONL record in `batch` with `epoch`,
+  `monotonic_ns` and the full `owners` array of
+  `[http_id, owner, generation, slot]` for the same observed decode window.
+  The participating generations must be live at that instant and occupy
+  distinct slots.
+
+Native per-stream rate uses `(observed_target_count - 1) /
+(last_target_time - first_target_time)`, including EOS when emitted as a
+target, with the parent’s observed T/BT frame timestamps. The group aggregate divides
+the sum of those per-stream numerators by the common first-to-last target
+span. Jain fairness uses the native per-stream rates. The verifier retains
+the frontend’s reported rate and client Maya-formula rate separately, plus
+client first-visible, last-visible and DONE times. Missing ownership or
+boundaries leave native metrics unavailable.
+
+If warm and cold markers diverge, retain the
 common target prefix and request a matched teacher-forced logit capture across
 `RECOVER-L`, including IDs 201 (newline) and 24791 (IME), both logits, the
 top-two values and the margin. For batch divergence retain the first mismatch
@@ -191,9 +252,14 @@ requires a locally available pinned Python image and the documented CI hosts.
 It executes each complete candidate in its own non-root container, without
 network or host secrets, with only two read-only file mounts, a read-only image,
 and limits on wall time, CPU, memory, processes, scratch space and output.
-Candidate behavior is checked against expected results held outside that
-container. The candidate code and the original response remain available for
-regrading. The metadata-only mode extracts code and produces no functional
+The grader replays saved SSE with its line clock and checks finish, usage,
+DONE and both channel bytes before extracting visible code. The candidate
+worker returns one bounded observation per host challenge. The trusted host
+writes the verdict and keeps all expected values outside the container.
+Fresh held-back checks follow the archived cases, and the host compares
+returned arguments for input mutation. Observations from arbitrary Python
+are untrusted data. OS containment supplies the execution boundary. The
+candidate code and original response remain available for regrading. The metadata-only mode extracts code and produces no functional
 pass. It treats unclosed or ambiguous fences as extraction failures and
 preserves the exact visible response. A complete unambiguous Python fence may
 have surrounding Markdown. The grader uses only visible text.
@@ -202,8 +268,8 @@ have surrounding Markdown. The grader uses only visible text.
 python3 "$QUALITY/grade.py" "$CAPTURE" --out "$NEW_GRADE_OUTPUT"
 ```
 
-For the narrow fixture gate, stage this directory and the pinned checkout’s
-`front/` and `data/tokenizer-ds41/` into a CI delivery directory. SFNX has no
+For the narrow fixture gate, stage this directory and the sealed `oracle.json`
+into a CI delivery directory. SFNX has no
 `scripts/ci-local.sh` at the source pin. Use the wrapper below in the CI delivery
 directory, outside the source tree, and run
 `ci-remote "$CI_DELIVERY" tools/ds41_quality`.
@@ -212,6 +278,7 @@ directory, outside the source tree, and run
 #!/usr/bin/env bash
 set -euo pipefail
 [[ "${1:-}" == tools/ds41_quality ]]
+export DS41_FIXTURE_ORACLE="$PWD/oracle.json"
 python3 -B tools/ds41_quality/test_quality.py
 ```
 

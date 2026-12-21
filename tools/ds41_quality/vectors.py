@@ -14,7 +14,7 @@ def call(args, value=None, *, method="", error=False, preserve=False):
     request = {"method": method, "args": packed(list(args)), "preserve": preserve}
     answer: dict[str, object] = {"error": "ValueError"} if error else {"value": packed(value)}
     if preserve:
-        answer["unchanged"] = True
+        answer["args_after"] = request["args"]
     return request, answer
 
 
@@ -149,3 +149,38 @@ VECTORS = {
         ],
     ),
 }
+
+
+def held_back(task, rng):
+    """An independent fresh input per contract, with stateful follow-up operations as needed."""
+    origin = rng.choice((-1, 1)) * rng.randrange(1_000, 100_000)
+    width = rng.randrange(2, 50)
+    suffix = f"{rng.getrandbits(48):012x}"
+    a, b, c = ["a" + suffix, "b" + suffix, "c" + suffix]
+    if task in ("intervals", "original-interval"):
+        middle, end = origin + width, origin + 2 * width
+        intervals = [(middle, end), (origin, middle), (origin + 1, middle)]
+        expected = [(origin, end)] if task == "intervals" else [(origin, middle), (middle, end)]
+        return [call((intervals,), expected, preserve=True)]
+    if task == "toposort":
+        return [call(([c, b, a], [(a, c), (a, c)]), [a, b, c], preserve=True)]
+    if task == "edits":
+        text = a + "🙂é" + b
+        return [call((text, [(len(a) + 1, len(a) + 2, c), (0, len(a), b)]), b + "🙂" + c + b, preserve=True)]
+    if task == "ttl-cache":
+        return [
+            new(1, width),
+            put(a, width, origin),
+            get(a, origin + width - 1, width),
+            get(a, origin + width),
+        ]
+    if task == "rate-limiter":
+        return [
+            new(1, width),
+            allow(a, origin, True),
+            allow(a, origin + width - 1, False),
+            allow(a, origin + width - 2, error=True),
+            allow(a, origin + width, True),
+            allow(b, origin, True),
+        ]
+    raise ValueError(f"unknown task {task!r}")

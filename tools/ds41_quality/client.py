@@ -203,7 +203,7 @@ def summarize(results):
     return summary
 
 
-def freeze(out, model, scenario, context=None, deadline_ns=None):
+def freeze(out, model, scenario, context=None, deadline_ns=None, lease=None):
     out.mkdir(mode=0o700)
     plan = {
         "scenario": scenario,
@@ -214,6 +214,8 @@ def freeze(out, model, scenario, context=None, deadline_ns=None):
         "case_budget_s": BUDGET_S[scenario],
         "groups": [],
     }
+    if lease is not None:
+        plan["lease"] = lease
     for group, calls in enumerate(PLANS[scenario]):
         items = []
         for lane, call in enumerate(calls):
@@ -249,11 +251,21 @@ def freeze(out, model, scenario, context=None, deadline_ns=None):
 def run(args):
     origin = endpoint(args.base_url)
     remaining(args.deadline_ns)
+    lease = None
     if args.scenario.endswith("-after-cancel"):
         from evidence import verified_cancel
 
-        verified_cancel(args.cancel_run, args.native, args.oracle, args.model)
-    plan = freeze(args.out, args.model, args.scenario, args.context, args.deadline_ns)
+        lease = verified_cancel(
+            args.cancel_run,
+            args.native,
+            args.oracle,
+            args.receipt,
+            args.lease,
+            args.model,
+            args.context,
+            args.deadline_ns,
+        )
+    plan = freeze(args.out, args.model, args.scenario, args.context, args.deadline_ns, lease)
     try:
         preflight(origin, args.model, args.context, args.out, args.deadline_ns)
     except (
@@ -319,6 +331,8 @@ def main():
     parser.add_argument("--cancel-run", type=Path)
     parser.add_argument("--native", type=Path)
     parser.add_argument("--oracle", type=Path)
+    parser.add_argument("--receipt", type=Path)
+    parser.add_argument("--lease", type=Path)
     args = parser.parse_args()
     if not args.model.strip():
         parser.error("model ID is required")

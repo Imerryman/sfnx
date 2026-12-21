@@ -4,9 +4,13 @@
 import argparse
 import json
 from pathlib import Path
+from statistics import mean
+from time import monotonic_ns
 from typing import Any
 
-from cases import BASE, DS41_EOS, PLANS, USER, encode, sha
+from cases import BASE, PLANS, encode, sha
+from native import CHECKPOINT, Collection, MissingEvidence, identity, integer, require
+from sse import replay, seconds
 
 
 def read(path):
@@ -23,10 +27,6 @@ def prefix(left, right):
 def need(condition, message):
     if not condition:
         raise ValueError(message)
-
-
-def integer(value):
-    return type(value) is int and value >= 0
 
 
 def validated_plan(run):
@@ -70,282 +70,263 @@ def validated_plan(run):
     return plan
 
 
-def matched_row(directory, item, native, oracle) -> tuple[str, dict[str, Any]]:
-    result = read(directory / "result.json")
-    rid = result["id"]
-    row = native.get("requests", {}).get(rid)
-    if row is None:
-        return "UNVERIFIED", {"reason": "parent native request row missing"}
+def load_collection(receipt, native, oracle):
+    if None in (receipt, native, oracle):
+        return None, "parent collection receipt, sidecar and sealed oracle are required"
     try:
-        need(
-            native["schema"] == 1 and isinstance(native["model_epoch"], str) and native["model_epoch"],
-            "missing parent Model epoch",
-        )
-        need(oracle["base"] == BASE, "wrong tokenizer oracle pin")
-        for field in (
-            "physical_slot",
-            "generation",
-            "cached_tokens",
-            "first_target_ns",
-            "done_ns",
-            "fence_ns",
-        ):
-            need(integer(row[field]), f"invalid {field}")
-        need(
-            row["first_target_ns"] <= row["done_ns"] <= row["fence_ns"],
-            "native timestamp order",
-        )
-        need(
-            row["first_target_ns"] >= result["started_ns"],
-            "native generation predates the HTTP request",
-        )
-        need(
-            isinstance(row["ipc_range"], list)
-            and len(row["ipc_range"]) == 2
-            and all(integer(x) for x in row["ipc_range"])
-            and row["ipc_range"][0] < row["ipc_range"][1],
-            "native IPC range missing",
-        )
-        need(
-            row["input_ids"] == oracle["input_ids"][item["prompt_sha256"]],
-            "native prompt differs from oracle",
-        )
-        tokens = row["target_ids"]
-        need(
-            isinstance(tokens, list) and 0 < len(tokens) <= item["cap"] and all(integer(t) for t in tokens),
-            "invalid native target IDs",
-        )
-        need(
-            row["cached_tokens"] <= len(row["input_ids"]),
-            "native cache count exceeds input",
-        )
-        cp = row["checkpoint"]
-        if row["cached_tokens"] == 0:
-            need(cp is None, "unexpected checkpoint claimed with zero reuse")
-        else:
-            need(
-                cp["position"] == row["cached_tokens"]
-                and integer(cp["physical_slot"])
-                and integer(cp["generation"])
-                and cp["request_id"]
-                and cp["kind"] in {"live-checkpoint", "parked-checkpoint", "live-prefix"},
-                "missing checkpoint provenance",
-            )
-        if item["disconnect"]:
-            need(
-                result["status"] == "client-disconnected"
-                and row["finish"] == "cancel"
-                and len(tokens) == 5
-                and result["disconnect_ns"] <= row["stop_sent_ns"] <= row["done_ns"],
-                "disconnect did not produce fenced STOP/DONE cancel with exactly five native tokens",
-            )
-        else:
-            usage = result["usage"]
-            need(
-                result["status"] in ("complete", "length")
-                and len(tokens) == usage["completion_tokens"]
-                and len(row["input_ids"]) == usage["prompt_tokens"]
-                and row["cached_tokens"] == result["cached_tokens"]
-                and row["finish"] == result["finish_reason"],
-                "native DONE disagrees with HTTP usage or finish",
-            )
-            need(
-                (tokens[-1] == DS41_EOS) == (row["finish"] == "stop"),
-                "unexpected DS41 EOS/finish pairing",
-            )
-            for channel in ("visible", "reasoning"):
-                need(
-                    row[f"decoded_{channel}_sha256"] == sha((directory / f"{channel}.txt").read_bytes()),
-                    f"native {channel} decode differs from HTTP",
-                )
-            if result["first_visible_ns"] is not None:
-                need(
-                    row["first_target_ns"]
-                    <= row["first_visible_ns"]
-                    <= row["last_visible_ns"]
-                    <= row["done_ns"],
-                    "native visible timestamp order",
-                )
-    except (KeyError, TypeError) as error:
-        return "UNVERIFIED", {
-            "reason": f"missing or malformed parent evidence: {error}",
-            "native": row,
-        }
-    except ValueError as error:
-        return "FAIL", {"reason": str(error), "native": row}
-    return "PASS", {"native": row, "model_epoch": native["model_epoch"]}
+        return Collection(receipt, native, oracle), None
+    except (OSError, KeyError, TypeError, ValueError) as error:
+        return None, f"collection unavailable: {error}"
 
 
-def verified_cancel(run, native_path, oracle_path, model):
-    need(
-        all((run, native_path, oracle_path)),
-        "after-cancel requires --cancel-run, --native and --oracle",
+def verify_row(run, plan, item, collection, reason):
+    path = run / item["path"]
+    result: dict[str, Any] = {}
+    checked: dict[str, Any] = {
+        "path": item["path"],
+        "body_sha256": item["body_sha256"],
+        "native_status": "UNVERIFIED",
+        "native_decode_tps": None,
+        "frontend_reported_tps": None,
+        "client_maya_formula_tps": None,
+    }
+    try:
+        result = read(path / "result.json")
+        checked.update(id=result["id"], started_ns=result["started_ns"])
+        visible, reasoning = replay(path, item, result)
+    except (OSError, KeyError, TypeError, ValueError) as error:
+        checked.update(status="FAIL" if result else "UNVERIFIED", reason=f"HTTP capture unavailable: {error}")
+        return checked
+    checks = {
+        "http": result["status"] == ("client-disconnected" if item["disconnect"] else "complete"),
+        "marker_exact": None
+        if item["marker"] is None
+        else visible == item["marker"].encode() and not reasoning,
+    }
+    checked.update(
+        checks=checks,
+        frontend_reported_tps=(result["frontend_timings"] or {}).get("predicted_per_second"),
+        client_maya_formula_tps=result.get("maya_formula_tps"),
+        native_reason=reason,
+        client_first_visible_ns=result["first_visible_ns"],
+        client_last_visible_ns=result["last_visible_ns"],
+        client_done_ns=result["done_ns"],
+    )
+    if collection is not None:
+        try:
+            native = collection.match(run, plan, item, result, visible, reasoning)
+            scenario = plan["scenario"]
+            if scenario in ("cache-cold", "cache-seed", "cancel") or scenario.endswith(
+                ("-cold", "-warm", "-after-cancel")
+            ):
+                collection.fresh(scenario, result["id"], result["started_ns"])
+            if scenario.endswith("-after-cancel"):
+                require(plan.get("lease") is not None, "after-cancel capture lacks current lease binding")
+            checked.update(native_status="PASS", native=native, native_decode_tps=native["native_decode_tps"])
+        except (OSError, MissingEvidence, KeyError, TypeError, IndexError) as error:
+            checked["native_reason"] = f"required observed evidence unavailable: {error}"
+        except ValueError as error:
+            checked.update(native_status="FAIL", native_reason=str(error))
+    checked["status"] = "FAIL" if False in checks.values() else checked["native_status"]
+    return checked
+
+
+def verified_cancel(run, native_path, oracle_path, receipt_path, lease_path, model, context, deadline_ns):
+    require(
+        all((run, native_path, oracle_path, receipt_path, lease_path)),
+        "after-cancel requires --cancel-run, --native, --oracle, --receipt and --lease",
+    )
+    lease_receipt = read(lease_path)
+    lease = identity(lease_receipt["lease"])
+    now = monotonic_ns()
+    require(
+        lease_receipt["schema"] == 2
+        and lease_receipt["status"] == "active"
+        and all(integer(lease_receipt[key]) for key in ("valid_from_ns", "valid_until_ns"))
+        and lease["boot_id"] == Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+        and lease_receipt["valid_from_ns"] <= now < deadline_ns <= lease_receipt["valid_until_ns"]
+        and (lease["model"], lease["context"]) == (model, context),
+        "current parent lease is inactive or mismatched",
+    )
+    collection, error = load_collection(receipt_path, native_path, oracle_path)
+    require(collection is not None, error)
+    assert collection is not None
+    require(
+        collection.lease == lease and collection.receipt["collected_ns"] <= now,
+        "cancel receipt is from another lease or a future collection",
     )
     plan = validated_plan(run)
-    need(
-        plan["scenario"] == "cancel" and plan["model"] == model,
-        "wrong prior cancel plan or Model",
+    require(plan["scenario"] == "cancel", "wrong prior cancel scenario")
+    row = verify_row(run, plan, plan["groups"][0][0], collection, None)
+    require(
+        row["status"] == "PASS" and row["native"]["fence_ns"] <= now,
+        f"prior cancel proof {row['status']}: {row.get('native_reason') or row.get('reason')}",
     )
-    item = plan["groups"][0][0]
-    status, detail = matched_row(run / item["path"], item, read(native_path), read(oracle_path))
-    need(status == "PASS", f"prior cancel proof {status}: {detail.get('reason')}")
-    from time import monotonic_ns
+    return lease
 
-    need(detail["native"]["fence_ns"] <= monotonic_ns(), "cancel fence is in the future")
+
+def same_checkpoint(created, reused):
+    return (created["checkpoint_id"], created["position"], created["origin"]) == (
+        reused["checkpoint_id"],
+        reused["position"],
+        reused["origin"],
+    ) and created["monotonic_ns"] <= reused["monotonic_ns"]
+
+
+def probe_checks(scenario, row, seed, repeat, cancelled):
+    native = row["native"]
+    checks = row["checks"]
+    if scenario == "cache-seed":
+        checks["zero_reuse"] = native["cached_tokens"] == 0
+        creation = native["creation"]
+        if creation is None:
+            return "observed seed checkpoint creation missing"
+        checks["seed_checkpoint_position"] = creation["position"] == CHECKPOINT
+    elif scenario == "cache-repeat":
+        if seed is None:
+            return "passing fresh seed receipt and checkpoint creation required"
+        created = seed["native"]["creation"]
+        reused = native["checkpoint"]
+        checks["exact_checkpoint_reuse"] = (
+            native["cached_tokens"] == CHECKPOINT
+            and reused is not None
+            and same_checkpoint(created, reused)
+            and reused["reuse_kind"] in ("live-checkpoint", "parked-checkpoint")
+            and created["origin"][0] == seed["id"]
+            and seed["body_sha256"] == row["body_sha256"]
+            and seed["native"]["input_ids"] == native["input_ids"]
+            and seed["native"]["fence_ns"] <= row["started_ns"]
+        )
+    elif scenario == "cache-cold" or scenario.endswith("-cold"):
+        checks["zero_reuse"] = native["cached_tokens"] == 0
+    elif scenario.endswith(("-warm", "-after-cancel")):
+        if seed is None or repeat is None:
+            return "passing seed and repeat receipts required"
+        after_cancel = scenario.endswith("-after-cancel")
+        if after_cancel and cancelled is None:
+            return "passing owner-bound cancellation receipt required"
+        previous = cancelled if after_cancel else repeat
+        if after_cancel:
+            checks["cancel_order"] = repeat["native"]["fence_ns"] <= previous["started_ns"]
+        checks["prior_fence"] = previous["native"]["fence_ns"] <= row["started_ns"]
+        row["shared_input_tokens_with_repeat"] = prefix(native["input_ids"], repeat["native"]["input_ids"])
+        reused = native["checkpoint"]
+        if reused is not None:
+            # A positive warm read is admissible only when the observed source really supplies that prefix.
+            sources = {entry["id"]: entry["native"] for entry in (seed, repeat, cancelled) if entry}
+            origin = sources.get(reused["origin"][0])
+            if origin is None:
+                return "warm reuse source owner is absent from the observed arm"
+            bound = tuple(reused["origin"])
+            created = origin["creation"]
+            checks["warm_reuse_source"] = (
+                any(tuple(leg["owner"]) == bound for leg in origin["generations"])
+                and reused["position"]
+                <= prefix(native["input_ids"], origin["input_ids"] + origin["target_ids"])
+                and (
+                    (created is not None and same_checkpoint(created, reused))
+                    or (
+                        reused.get("reuse_kind") == "live-prefix"
+                        and origin["fence_ns"] <= reused["monotonic_ns"]
+                    )
+                )
+            )
+    return None
+
+
+def native_metrics(rows):
+    if not rows or any(row["native_decode_tps"] is None for row in rows):
+        return {"status": "UNAVAILABLE"}
+    values = [row["native_decode_tps"] for row in rows]
+    observed = [row["native"] for row in rows]
+    span = seconds(
+        max(row["last_target_ns"] for row in observed), min(row["first_target_ns"] for row in observed)
+    )
+    return {
+        "status": "OBSERVED",
+        "native_target_count": sum(row["observed_target_count"] for row in observed),
+        "native_common_target_span_s": span,
+        "native_common_span_decode_tps": sum(row["observed_target_count"] - 1 for row in observed) / span,
+        "native_mean_per_stream_decode_tps": mean(values),
+        "native_jain_decode_fairness": sum(values) ** 2 / (len(values) * sum(value**2 for value in values)),
+    }
+
+
+def batch_window(collection, rows):
+    if collection is None or any(row["native_status"] != "PASS" for row in rows):
+        return None
+    for ref in collection.sidecar.get("batch_windows", []):
+        try:
+            event = collection.get(ref, "batch-window")
+            raw = json.loads(collection.raw(event, "batch"))
+            tick = event["monotonic_ns"]
+            observed = raw["owners"]
+            if raw["monotonic_ns"] != tick or raw["epoch"] != collection.lease["epoch"]:
+                continue
+            active = {
+                row["id"]: {
+                    tuple(leg["owner"])
+                    for leg in row["native"]["generations"]
+                    if leg["command_ns"] <= tick <= leg["terminal"]["monotonic_ns"]
+                }
+                for row in rows
+            }
+            if len(observed) == len(rows) == len({part[0] for part in observed}) == len(
+                {part[3] for part in observed}
+            ) and all(tuple(part) in active.get(part[0], ()) for part in observed):
+                return {"ref": ref, "monotonic_ns": tick, "owners": observed}
+        except (KeyError, TypeError, ValueError, IndexError):
+            continue
+    return None
 
 
 def probe(
-    run, *, native=None, oracle=None, seed_run=None, repeat_run=None, cancel_run=None
+    run, *, collection=None, reason=None, seed_run=None, repeat_run=None, cancel_run=None
 ) -> dict[str, Any]:
     plan = validated_plan(run)
     scenario = plan["scenario"]
+
+    def passed(prior, expected_scenario, **kwargs):
+        if collection is None or prior is None:
+            return None
+        verdict = probe(prior, collection=collection, **kwargs)
+        if verdict["scenario"] == expected_scenario and verdict["status"] == "PASS":
+            return verdict["requests"][0]
+        return None
+
+    warm = scenario.endswith(("-warm", "-after-cancel"))
+    seed = passed(seed_run, "cache-seed") if warm or scenario == "cache-repeat" else None
+    repeat = passed(repeat_run, "cache-repeat", seed_run=seed_run) if warm and seed else None
+    cancelled = passed(cancel_run, "cancel") if scenario.endswith("-after-cancel") else None
+    groups = []
     checked = []
-    gate = None
-    if scenario in ("cache-repeat",) or scenario.endswith(("-warm", "-after-cancel")):
-        if seed_run is not None and native is not None and oracle is not None:
-            seed = probe(seed_run, native=native, oracle=oracle)
-            if seed["scenario"] == "cache-seed" and seed["status"] == "PASS":
-                gate = seed["requests"][0]
-    warm = None
-    if scenario.endswith(("-warm", "-after-cancel")) and gate is not None and repeat_run is not None:
-        repeated = probe(repeat_run, native=native, oracle=oracle, seed_run=seed_run)
-        if repeated["scenario"] == "cache-repeat" and repeated["status"] == "PASS":
-            warm = repeated["requests"][0]
-    for items in plan["groups"]:
-        for item in items:
-            path = run / item["path"]
-            if not (path / "result.json").is_file():
-                checked.append(
-                    {
-                        "path": item["path"],
-                        "status": "UNVERIFIED",
-                        "reason": "missing HTTP result",
-                    }
-                )
-                continue
-            result = read(path / "result.json")
-            visible = (path / "visible.txt").read_text(encoding="utf-8")
-            reasoning = (path / "reasoning.txt").read_text(encoding="utf-8")
-            detail: dict[str, Any]
-            status, detail = (
-                "UNVERIFIED",
-                {"reason": "parent tape or pinned oracle absent"},
-            )
-            if native is not None and oracle is not None:
-                status, detail = matched_row(path, item, native, oracle)
-            marker = item["marker"]
-            marker_ok = (
-                None
-                if marker is None
-                else visible == marker and reasoning == "" and result["status"] == "complete"
-            )
-            checks = {
-                "http": result["status"] == ("client-disconnected" if item["disconnect"] else "complete"),
-                "marker_exact": marker_ok,
-            }
-            if status == "PASS":
-                row = detail["native"]
-                if scenario == "cache-repeat":
-                    if gate is None:
-                        status, detail["reason"] = (
-                            "UNVERIFIED",
-                            "passing seed receipt required",
-                        )
-                    else:
-                        seed_row = gate["native"]
-                        cp = row["checkpoint"] or {}
-                        position = oracle["cache_checkpoint_position"]
-                        checks["cache_provenance"] = (
-                            len(row["input_ids"]) > position > 1024
-                            and row["cached_tokens"] == position
-                            and row["input_ids"][position] == USER
-                            and prefix(row["input_ids"], seed_row["input_ids"]) == len(row["input_ids"])
-                            and item["body_sha256"] == gate["body_sha256"]
-                            and cp.get("request_id") == gate["id"]
-                            and cp.get("generation") == seed_row["generation"]
-                            and cp.get("physical_slot") == seed_row["physical_slot"]
-                            and cp.get("kind") in ("live-checkpoint", "parked-checkpoint")
-                            and seed_row["fence_ns"] <= result["started_ns"]
-                        )
-                elif scenario in ("cache-cold", "cache-seed") or scenario.endswith("-cold"):
-                    checks["zero_reuse"] = row["cached_tokens"] == 0
-                elif scenario.endswith(("-warm", "-after-cancel")):
-                    if warm is None:
-                        status, detail["reason"] = (
-                            "UNVERIFIED",
-                            "passing seed and repeat receipts required",
-                        )
-                    else:
-                        previous = warm
-                        if scenario.endswith("-after-cancel"):
-                            if cancel_run is None:
-                                status, detail["reason"] = (
-                                    "UNVERIFIED",
-                                    "cancel receipt required",
-                                )
-                            else:
-                                cancellation = probe(cancel_run, native=native, oracle=oracle)
-                                need(
-                                    cancellation["scenario"] == "cancel",
-                                    "wrong cancel receipt",
-                                )
-                                previous = cancellation["requests"][0]
-                                if cancellation["status"] != "PASS":
-                                    status, detail["reason"] = (
-                                        cancellation["status"],
-                                        "cancel proof failed",
-                                    )
-                                else:
-                                    checks["cancel_order"] = (
-                                        warm["native"]["fence_ns"] <= previous["started_ns"]
-                                    )
-                        if status == "PASS":
-                            shared = prefix(row["input_ids"], warm["native"]["input_ids"])
-                            detail["shared_input_tokens_with_repeat"] = shared
-                            checks["warm_cache"] = (
-                                shared < oracle["cache_checkpoint_position"]
-                                and row["cached_tokens"] == 0
-                                and previous["native"]["fence_ns"] <= result["started_ns"]
-                            )
-            final = "FAIL" if any(value is False for value in checks.values()) else status
-            checked.append(
-                {
-                    "path": item["path"],
-                    "id": result["id"],
-                    "status": final,
-                    "native_status": status,
-                    "started_ns": result.get("started_ns"),
-                    "body_sha256": item["body_sha256"],
-                    "checks": checks,
-                    **detail,
-                }
-            )
-    states = {item["status"] for item in checked}
     batch = None
-    if scenario in ("lanes-2", "lanes-4", "lanes-6"):
-        expected = {row.get("id") for row in checked}
-        windows = native.get("batch_windows", []) if native else []
-        # The parent records owner IDs actually participating in the same native decode window.
-        batch = next(
-            (
-                window
-                for window in windows
-                if integer(window.get("monotonic_ns"))
-                and set(window.get("request_ids", [])) == expected
-                and len(expected) == len(checked)
-                and all(
-                    row.get("native_status") == "PASS"
-                    and row["started_ns"] <= window["monotonic_ns"] <= row["native"]["done_ns"]
-                    for row in checked
-                )
-                and len({row["native"]["physical_slot"] for row in checked}) == len(checked)
-            ),
-            None,
-        )
-        if batch is None:
-            states.add("UNVERIFIED")
+    for items in plan["groups"]:
+        rows = [verify_row(run, plan, item, collection, reason) for item in items]
+        for row in rows:
+            if row["native_status"] == "PASS":
+                why = probe_checks(scenario, row, seed, repeat, cancelled)
+                if False in row["checks"].values():
+                    row["status"] = "FAIL"
+                elif why:
+                    row.update(status="UNVERIFIED", reason=why)
+        groups.append(native_metrics(rows))
+        checked.extend(rows)
+        if len(items) > 1:
+            batch = batch_window(collection, rows)
+    states = {row["status"] for row in checked}
+    if scenario in ("lanes-2", "lanes-4", "lanes-6") and batch is None:
+        states.add("UNVERIFIED")
     status = "FAIL" if "FAIL" in states else "UNVERIFIED" if "UNVERIFIED" in states else "PASS"
-    return {"scenario": scenario, "status": status, "requests": checked, "native_batch_window": batch}
+    return {
+        "scenario": scenario,
+        "status": status,
+        "requests": checked,
+        "native_batch_window": batch,
+        "native_group_metrics": groups,
+        "context": plan["context"],
+        "lease": collection.lease if collection else None,
+    }
 
 
 def compare(baseline, candidate):
@@ -384,14 +365,15 @@ def compare(baseline, candidate):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("run", type=Path)
-    for flag in ("native", "oracle", "seed-run", "repeat-run", "cancel-run"):
+    for flag in ("receipt", "native", "oracle", "seed-run", "repeat-run", "cancel-run"):
         parser.add_argument(f"--{flag}", type=Path)
     parser.add_argument("--baseline-verdict", type=Path, help="prior single-request evidence.py JSON")
     args = parser.parse_args()
+    collection, reason = load_collection(args.receipt, args.native, args.oracle)
     verdict = probe(
         args.run,
-        native=read(args.native) if args.native else None,
-        oracle=read(args.oracle) if args.oracle else None,
+        collection=collection,
+        reason=reason,
         seed_run=args.seed_run,
         repeat_run=args.repeat_run,
         cancel_run=args.cancel_run,
