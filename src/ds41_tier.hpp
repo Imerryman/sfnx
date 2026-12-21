@@ -8,7 +8,7 @@ struct CpuTier;
 struct PoolPhaseSnapshot;
 bool pool_enabled();
 std::vector<ExpertId> pool_rank(const Plan&);
-std::shared_ptr<CpuTier> pool_load(Runtime&, const Gguf&);
+std::shared_ptr<CpuTier> pool_load(Runtime&, const Gguf&, bool pack8);
 size_t pool_mailbox_bytes(const Runtime&);
 void pool_attach(CardBuf&);
 Publish pool_publish(CardBuf&, int layer);

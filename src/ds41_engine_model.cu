@@ -1,6 +1,7 @@
 #include "ds41_runtime.hpp"
 #include "ds41_engram_readers.hpp"
 #include "ds41_routed_tiles.hpp"
+#include "ds41_cold_alloc.hpp"
 #include "ds41_index_warp.hpp"
 #include <chrono>
 #include <sys/resource.h>
@@ -355,6 +356,7 @@ std::shared_ptr<Runtime> make_runtime(const Gguf& g, int prefix) {
     const char* cold = std::getenv("FNX_DS41_COLD");
     const bool cpu_pool = pool_enabled();
     // Also guard direct callers that supply an already constructed Gguf.
+    const bool pack8 = pack8_option(cpu_pool && !prefix, std::getenv("FNX_DS41_PREFILL"));
     const int tile = routed_tile_from_env(cpu_pool && !prefix);
     const bool index_warp = ds41_attn::index_warp_option();
     const auto staging = device_staging_plan(std::getenv("FNX_DS41_OMIT_DEVICE_STAGING"), cpu_pool && !prefix,
@@ -459,7 +461,7 @@ std::shared_ptr<Runtime> make_runtime(const Gguf& g, int prefix) {
         throw std::runtime_error("ds41: insufficient MemAvailable for pinned cold backing and 3 GiB reserve");
     std::fprintf(stderr,"ds41: %s cold backing %zu MiB pinned (%zu cold slices a card), cgroup memory.max %s\n",mode.c_str(),total>>20,nc,s.c_str());
     if (cpu_pool) {
-        r->cpu_tier=pool_load(*r,g);
+        r->cpu_tier=pool_load(*r,g,pack8);
     } else if (r->mode==Backing::RING) {
         r->stager=std::make_unique<ColdStager>(g,r->plan,int(entries),int(threads),size_t(pc_mib)*MiB);
     } else for(int k=0;k<n;++k) {

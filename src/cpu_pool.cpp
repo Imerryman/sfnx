@@ -57,28 +57,30 @@ void spin_until(const std::atomic<int>& a, int n) {
 
 namespace {
 
+template <bool Packed>
 void rows8_n(int nt, const uint8_t* w, size_t rb, int kb, const mx::Rows& x, int t0, float* const* y, int pf, const float* e8) {
     switch (nt) {
-        case 1: mx::rows8<1>(w, rb, kb, x, t0, y, pf, e8); break;
-        case 2: mx::rows8<2>(w, rb, kb, x, t0, y, pf, e8); break;
-        case 3: mx::rows8<3>(w, rb, kb, x, t0, y, pf, e8); break;
-        case 4: mx::rows8<4>(w, rb, kb, x, t0, y, pf, e8); break;
-        case 5: mx::rows8<5>(w, rb, kb, x, t0, y, pf, e8); break;
-        case 6: mx::rows8<6>(w, rb, kb, x, t0, y, pf, e8); break;
-        case 7: mx::rows8<7>(w, rb, kb, x, t0, y, pf, e8); break;
-        default: mx::rows8<8>(w, rb, kb, x, t0, y, pf, e8); break;
+        case 1: mx::rows8<1, Packed>(w, rb, kb, x, t0, y, pf, e8); break;
+        case 2: mx::rows8<2, Packed>(w, rb, kb, x, t0, y, pf, e8); break;
+        case 3: mx::rows8<3, Packed>(w, rb, kb, x, t0, y, pf, e8); break;
+        case 4: mx::rows8<4, Packed>(w, rb, kb, x, t0, y, pf, e8); break;
+        case 5: mx::rows8<5, Packed>(w, rb, kb, x, t0, y, pf, e8); break;
+        case 6: mx::rows8<6, Packed>(w, rb, kb, x, t0, y, pf, e8); break;
+        case 7: mx::rows8<7, Packed>(w, rb, kb, x, t0, y, pf, e8); break;
+        default: mx::rows8<8, Packed>(w, rb, kb, x, t0, y, pf, e8); break;
     }
 }
+template <bool Packed>
 void band8_n(int nt, const uint8_t* w0, size_t bs, int nb, int ng, const mx::Rows& x, int t0, float* const* out, int pf, const float* e8) {
     switch (nt) {
-        case 1: mx::band8<1>(w0, bs, nb, ng, x, t0, out, pf, e8); break;
-        case 2: mx::band8<2>(w0, bs, nb, ng, x, t0, out, pf, e8); break;
-        case 3: mx::band8<3>(w0, bs, nb, ng, x, t0, out, pf, e8); break;
-        case 4: mx::band8<4>(w0, bs, nb, ng, x, t0, out, pf, e8); break;
-        case 5: mx::band8<5>(w0, bs, nb, ng, x, t0, out, pf, e8); break;
-        case 6: mx::band8<6>(w0, bs, nb, ng, x, t0, out, pf, e8); break;
-        case 7: mx::band8<7>(w0, bs, nb, ng, x, t0, out, pf, e8); break;
-        default: mx::band8<8>(w0, bs, nb, ng, x, t0, out, pf, e8); break;
+        case 1: mx::band8<1, Packed>(w0, bs, nb, ng, x, t0, out, pf, e8); break;
+        case 2: mx::band8<2, Packed>(w0, bs, nb, ng, x, t0, out, pf, e8); break;
+        case 3: mx::band8<3, Packed>(w0, bs, nb, ng, x, t0, out, pf, e8); break;
+        case 4: mx::band8<4, Packed>(w0, bs, nb, ng, x, t0, out, pf, e8); break;
+        case 5: mx::band8<5, Packed>(w0, bs, nb, ng, x, t0, out, pf, e8); break;
+        case 6: mx::band8<6, Packed>(w0, bs, nb, ng, x, t0, out, pf, e8); break;
+        case 7: mx::band8<7, Packed>(w0, bs, nb, ng, x, t0, out, pf, e8); break;
+        default: mx::band8<8, Packed>(w0, bs, nb, ng, x, t0, out, pf, e8); break;
     }
 }
 
@@ -533,7 +535,9 @@ void CpuPool::job_gu(int p, int ei, int b, int hh) {
                 const int nt = std::min(8, n - t0);
                 float* yo[8];
                 for (int t = 0; t < nt; ++t) yo[t] = &yv[mi][t0 + t][r0 + g * 8];
-                rows8_n(nt, w + (size_t) g * 8 * rb, rb, kb, x, t0, yo, o_.pf, e8);
+                const uint8_t* group = w + (size_t) g * 8 * rb;
+                if (a_.packed8()) rows8_n<true>(nt, group, rb, kb, x, t0, yo, o_.pf, e8);
+                else rows8_n<false>(nt, group, rb, kb, x, t0, yo, o_.pf, e8);
             }
     }
     for (int i = 0; i < n; ++i) {
@@ -574,7 +578,11 @@ void CpuPool::job_dn(int p, int ei, int band) {
         h.c[i] = Q.hc + sl * Q.nbp;
         yo[i] = Q.y + sl * s.n_out + n0;
     }
-    for (int t0 = 0; t0 < n; t0 += 8) band8_n(std::min(8, n - t0), w0, bs, Q.nbp, nr / 8, h, t0, yo + t0, o_.pf, e8tab());
+    for (int t0 = 0; t0 < n; t0 += 8) {
+        const int nt = std::min(8, n - t0);
+        if (a_.packed8()) band8_n<true>(nt, w0, bs, Q.nbp, nr / 8, h, t0, yo + t0, o_.pf, e8tab());
+        else band8_n<false>(nt, w0, bs, Q.nbp, nr / 8, h, t0, yo + t0, o_.pf, e8tab());
+    }
     // the band's last job (of every entry): each window row's entries, weighted, by ascending expert id
     if (Q.band_cnt[band].fetch_add(1, std::memory_order_acq_rel) + 1 != P.ne) return;
     for (int t = 0; t < MB_ROWS; ++t) {
@@ -1018,6 +1026,7 @@ void MbService::loop() {
 
 // ---------------------------------------------------------------- the kernels alone
 namespace kern {
+void packed_scales(const uint8_t* src, float* out) { _mm256_storeu_ps(out, mx::packed_scales(src)); }
 void exp(const float* x, float* y, int n) {
     for (int i = 0; i < n; i += 8) _mm256_storeu_ps(y + i, mx::exp8(_mm256_loadu_ps(x + i)));
 }

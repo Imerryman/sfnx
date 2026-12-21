@@ -107,7 +107,7 @@ struct CpuTier {
     }
     void start(){std::vector<cpu::MbService::Box> boxes;for(auto& s:stage)boxes.push_back({s.box,s.L});service=std::make_unique<cpu::MbService>(*pool,boxes,so);}
 };
-std::shared_ptr<CpuTier> pool_load(Runtime& rt,const Gguf& g){
+std::shared_ptr<CpuTier> pool_load(Runtime& rt,const Gguf& g,bool pack8){
     auto t=std::make_shared<CpuTier>(rt);
     const auto trace_calls = env_int("FNX_DS41_CPU_TRACE_CALLS", 0);
     if (trace_calls < 0 || trace_calls > static_cast<long long>(cpu::SvcOpts::max_trace_calls))
@@ -118,6 +118,7 @@ std::shared_ptr<CpuTier> pool_load(Runtime& rt,const Gguf& g){
     if (!std::getenv("FNX_TIER_PLUS")) ho.plus = 4;
     const auto admit = env_int("FNX_TIER_ADMIT", 1);
     if (admit != 0 && admit != 1) throw std::runtime_error("FNX_TIER_ADMIT: 0 or 1");
+    if (pack8 && admit) throw std::runtime_error("ds41 pool: cannot migrate packed experts");
     const size_t staging_bytes = admit && ho.inflight ? Migration::bytes_for(rt.plan.model) : 0;
     auto topo=cpu::topology();std::vector<int> nodes;
     if(const char* text=std::getenv("FNX_CPU_POOL_NODES")){std::stringstream in(text);std::string s;while(std::getline(in,s,',')){size_t n=0;int v=std::stoi(s,&n);if(n!=s.size()||!topo.has_node(v)||!topo.mem_ok(v))throw std::runtime_error("ds41 pool: invalid NUMA node");nodes.push_back(v);}}
@@ -136,7 +137,8 @@ std::shared_ptr<CpuTier> pool_load(Runtime& rt,const Gguf& g){
         t->migration = std::make_unique<Migration>(rt.plan.model, MigrationCuda::allocate, MigrationCuda::release);
         std::fprintf(stderr, "ds41 pool: migration_staging_pinned_bytes=%zu\n", staging_bytes);
     }
-    t->arena=fill_cold(combined,g,0,nodes);
+    t->arena=fill_cold(combined,g,0,nodes,pack8);
+    std::fprintf(stderr,"ds41 pool: CPU MXFP4 packed8=%d\n",int(t->arena->packed8()));
     std::fprintf(stderr,"ds41 pool: %s\n",t->arena->describe().c_str());
     auto po=cpu::PoolOpts::from_env();po.caller_cpu=topo.node_cores(nodes[0])[0].cpus[0];
     if(!std::getenv("FNX_CPU_POOL_THREADS"))po.threads=std::max(1,int(topo.node_cores(nodes[0]).size())-1);

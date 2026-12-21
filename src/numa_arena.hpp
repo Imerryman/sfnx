@@ -9,6 +9,9 @@
 // block of those 32 inputs, so a [32, n_out] MXFP4 matrix of its own). The pool reads whole units; a card's FF range
 // of every cold slot of a layer is one span per matrix per part, for the prompt path's copies.
 //
+// An opt-in frozen CPU pool can pack groups of eight rows within each unit. The slot, block and
+// part sizes stay fixed. This representation cannot be copied into device weights or migrated.
+//
 // Placement: mmap, explicit 2 MB pages when the kernel's pool has room (else MADV_HUGEPAGE where THP allows it), then
 // mbind(MPOL_PREFERRED, node) and a first touch from threads on the node's own CPUs, so the pages land there even
 // where mbind is refused (a container without CAP_SYS_NICE: Docker's seccomp refuses mbind and move_pages). Preferred,
@@ -47,6 +50,7 @@ struct AllocOpts {
     bool thp = true;          // else MADV_HUGEPAGE (transparent huge pages in "madvise" mode)
     int touch_threads = 0;    // first-touch threads on the node's CPUs (0: one a core, at most 16)
     bool paced_parts = false; // NumaArena only: one pinned helper alternates parts in 64 MiB steps
+    bool pack8 = false;       // NumaArena only, frozen CPU experts
 };
 struct NodeMem {
     void* p = nullptr;
@@ -112,6 +116,7 @@ public:
     NumaArena& operator=(const NumaArena&) = delete;
 
     const ExpertShape& shape() const { return s_; }
+    bool packed8() const { return pack8_; }
     int parts() const { return (int) part_.size(); }
     int node(int p) const { return part_[(size_t) p].mem.node; }
     int layers() const { return (int) slots_.size(); }
@@ -155,6 +160,7 @@ private:
         std::vector<size_t> layer_off;   // [layer]
     };
     ExpertShape s_;
+    bool pack8_;
     std::vector<int> slots_;
     std::vector<Part> part_;
     std::vector<std::vector<int>> slot_of_, expert_of_;

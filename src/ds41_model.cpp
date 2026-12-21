@@ -1534,7 +1534,7 @@ void CardLoader::verify(const Gguf& g) const {
         std::printf("card %d device %d: %zu tensors, %zu row checks PASS\n", c.logical, c.device, c.tensors.size(), samples);
     }
 }
-std::unique_ptr<cpu::NumaArena> fill_cold(const LoadPlan& p, const Gguf& g, int stage, const std::vector<int>& nodes) {
+std::unique_ptr<cpu::NumaArena> fill_cold(const LoadPlan& p, const Gguf& g, int stage, const std::vector<int>& nodes, bool pack8) {
     const auto& st = p.model.stages.at(stage);
     std::vector<int> slots(NL, 0);
     for (int l = st.lo; l < st.hi; ++l)
@@ -1545,7 +1545,8 @@ std::unique_ptr<cpu::NumaArena> fill_cold(const LoadPlan& p, const Gguf& g, int 
     shape.ff = FF;
     shape.n_out = N;
     shape.nexp = NEXP;
-    const auto options = cold_alloc_options();
+    auto options = cold_alloc_options();
+    options.pack8 = pack8;
     using Clock = std::chrono::steady_clock;
     const auto start = options.paced_parts ? Clock::now() : Clock::time_point{};
     auto arena = std::make_unique<cpu::NumaArena>(shape, nodes, slots, options);

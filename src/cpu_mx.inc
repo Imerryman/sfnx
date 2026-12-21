@@ -41,6 +41,24 @@ inline void decode8(const uint8_t* const* b, Dec& D, const __m256i lut, const __
     D.dw = _mm256_setr_ps(e8[b[0][0]], e8[b[1][0]], e8[b[2][0]], e8[b[3][0]], e8[b[4][0]], e8[b[5][0]], e8[b[6][0]], e8[b[7][0]]);
 }
 
+// The same E8M0 half-scales as ref::e8_half, including exponents 0 and 1.
+inline __m256 packed_scales(const uint8_t* src) {
+    const __m256i e = _mm256_cvtepu8_epi32(_mm_loadl_epi64((const __m128i*) src));
+    const __m256i normal = _mm256_slli_epi32(_mm256_sub_epi32(e, _mm256_set1_epi32(1)), 23);
+    const __m256i tiny = _mm256_sllv_epi32(_mm256_set1_epi32(0x00200000), e);
+    const __m256i subnormal = _mm256_cmpgt_epi32(_mm256_set1_epi32(2), e);
+    return _mm256_castsi256_ps(_mm256_blendv_epi8(normal, tiny, subnormal));
+}
+
+inline void decode_packed8(const uint8_t* src, Dec& D, const __m256i lut, const __m256i m4) {
+    D.dw = packed_scales(src);
+    for (int p = 0; p < 4; ++p) {
+        const __m256i c = _mm256_loadu_si256((const __m256i*) (src + 8 + p * 32));
+        D.a1[p] = _mm256_shuffle_epi8(lut, _mm256_and_si256(c, m4));
+        D.a2[p] = _mm256_shuffle_epi8(lut, _mm256_and_si256(_mm256_srli_epi16(c, 4), m4));
+    }
+}
+
 // the 8 rows' sums against one activation block (x: its 32 int8, c: -12 x their sum), exact, as f32 (|sum| < 2^16)
 inline __m256 tot8(const Dec& D, const int8_t* x, int32_t c) {
     const __m256i x1 = _mm256_broadcastsi128_si256(_mm_loadu_si128((const __m128i*) x));
@@ -56,7 +74,7 @@ inline __m256 tot8(const Dec& D, const int8_t* x, int32_t c) {
 
 // gate / up: y[t][i] = row i . activation row t0 + t, for 8 rows (row i at w + i * rb, kb blocks) and NT rows, block
 // after block (src/cpu_mx_ref.hpp row_q81); y[t] gets the 8 rows' values
-template <int NT>
+template <int NT, bool Packed>
 void rows8(const uint8_t* w, size_t rb, int kb, const Rows& x, int t0, float* const* y, int pf, const float* e8) {
     const __m256i lut = lut12(), m4 = _mm256_set1_epi8(0x0f);
     __m256 acc[NT];
@@ -64,13 +82,22 @@ void rows8(const uint8_t* w, size_t rb, int kb, const Rows& x, int t0, float* co
     const uint8_t* b[8];
     for (int i = 0; i < 8; ++i) b[i] = w + (size_t) i * rb;
     for (int k = 0; k < kb; ++k) {
-        if (pf > 0) {   // each row's stream a line ahead every 4 steps (68 bytes): two rows a step
-            _mm_prefetch((const char*) b[k & 3] + pf, _MM_HINT_T0);
-            _mm_prefetch((const char*) b[(k & 3) + 4] + pf, _MM_HINT_T0);
-        }
         Dec D;
-        decode8(b, D, lut, m4, e8);
-        for (int i = 0; i < 8; ++i) b[i] += 17;
+        if constexpr (Packed) {
+            const uint8_t* src = w + size_t(k) * 136;
+            if (pf > 0 && size_t(pf) + 64 < size_t(kb - k) * 136) {
+                _mm_prefetch((const char*) src + pf, _MM_HINT_T0);
+                _mm_prefetch((const char*) src + pf + 64, _MM_HINT_T0);
+            }
+            decode_packed8(src, D, lut, m4);
+        } else {
+            if (pf > 0) {   // each row's stream a line ahead every 4 steps (68 bytes): two rows a step
+                _mm_prefetch((const char*) b[k & 3] + pf, _MM_HINT_T0);
+                _mm_prefetch((const char*) b[(k & 3) + 4] + pf, _MM_HINT_T0);
+            }
+            decode8(b, D, lut, m4, e8);
+            for (int i = 0; i < 8; ++i) b[i] += 17;
+        }
         for (int t = 0; t < NT; ++t) {
             const int tt = t0 + t;
             const __m256 s = _mm256_mul_ps(D.dw, _mm256_set1_ps(x.d[tt][k]));
@@ -84,7 +111,7 @@ void rows8(const uint8_t* w, size_t rb, int kb, const Rows& x, int t0, float* co
 // w0 + b * bs, row n's block at + 17 n, the band's rows contiguous): out[t] = sum over b of row n's block b against
 // activation row t0 + t's block b (src/cpu_mx_ref.hpp expert_part). Block-outer, so a job streams each block's rows
 // in turn; the next block's rows are prefetched while this one's are summed
-template <int NT>
+template <int NT, bool Packed>
 void band8(const uint8_t* w0, size_t bs, int nb, int ng, const Rows& x, int t0, float* const* out, int pf, const float* e8) {
     const __m256i lut = lut12(), m4 = _mm256_set1_epi8(0x0f);
     for (int t = 0; t < NT; ++t)
@@ -106,9 +133,12 @@ void band8(const uint8_t* w0, size_t bs, int nb, int ng, const Rows& x, int t0, 
                 _mm_prefetch((const char*) nx + (size_t) g * 136, _MM_HINT_T0);
                 _mm_prefetch((const char*) nx + (size_t) g * 136 + 64, _MM_HINT_T0);
             }
-            const uint8_t* bp[8] = {base, base + 17, base + 34, base + 51, base + 68, base + 85, base + 102, base + 119};
             Dec D;
-            decode8(bp, D, lut, m4, e8);
+            if constexpr (Packed) decode_packed8(base, D, lut, m4);
+            else {
+                const uint8_t* bp[8] = {base, base + 17, base + 34, base + 51, base + 68, base + 85, base + 102, base + 119};
+                decode8(bp, D, lut, m4, e8);
+            }
             for (int t = 0; t < NT; ++t) {
                 float* o = out[t] + (size_t) g * 8;
                 const __m256 s = _mm256_mul_ps(D.dw, _mm256_set1_ps(xd[t]));

@@ -667,6 +667,113 @@ void test_batches(const Model& M, NumaArena& A, const std::vector<TB>& bs, const
     }
 }
 
+// This is the loader's actual flag parser. Only DS41 make_runtime selects this layout.
+void test_pack8_config() {
+    using fnx::ds41::pack8_option;
+    const char* flag = "FNX_DS41_CPU_PACK8";
+    const char* admit = "FNX_TIER_ADMIT";
+    const bool had_flag = std::getenv(flag), had_admit = std::getenv(admit);
+    const std::string old_flag = had_flag ? std::getenv(flag) : "", old_admit = had_admit ? std::getenv(admit) : "";
+    auto refuse = [&](bool full, const char* pf) {
+        try { (void) pack8_option(full, pf); }
+        catch (const std::runtime_error&) { return; }
+        fail("accepted incompatible CPU packing");
+    };
+    unsetenv(flag);
+    unsetenv(admit);
+    if (pack8_option(true, nullptr) || AllocOpts{}.pack8) fail("packing on by default");
+    setenv(flag, "0", 1);
+    if (pack8_option(false, "fast")) fail("packing on when disabled");
+    setenv(flag, "1", 1);
+    refuse(true, nullptr);
+    setenv(admit, "1", 1);
+    refuse(true, "simple");
+    setenv(admit, "0", 1);
+    refuse(false, nullptr);
+    refuse(true, "fast");
+    if (!pack8_option(true, nullptr) || !pack8_option(true, "simple")) fail("packing flag ignored");
+    for (const char* v : {"", "2", "-1", "0x1"}) {
+        setenv(flag, v, 1);
+        refuse(true, nullptr);
+    }
+    if (had_flag) setenv(flag, old_flag.c_str(), 1);
+    else unsetenv(flag);
+    if (had_admit) setenv(admit, old_admit.c_str(), 1);
+    else unsetenv(admit);
+    for (int k = 0; k < 256; k += 8) {
+        uint8_t b[8];
+        float y[8];
+        for (int i = 0; i < 8; ++i) b[i] = (uint8_t) (k + i);
+        kern::packed_scales(b, y);
+        for (int i = 0; i < 8; ++i) {
+            const float expected = ref::e8_half(b[i]);
+            if (std::memcmp(y + i, &expected, 4)) fail("packed E8M0 scale " + std::to_string(k + i));
+        }
+    }
+    if (!fails) ok("frozen CPU packing flags and all 256 scale bit patterns");
+}
+
+// Compare the two actual fills at each original block, including the down transpose.
+void test_pack8_layout(const NumaArena& old, const NumaArena& packed) {
+    const auto& s = old.shape();
+    if (!packed.packed8() || old.packed8()) fail("cold arena layout flag");
+    for (int p = 0; p < old.parts(); ++p) {
+        if (old.part_bytes(p) != packed.part_bytes(p)) fail("packing changed part size");
+        for (int l = 0; l < old.layers(); ++l)
+            for (int m = NumaArena::GATE; m <= NumaArena::DOWN; ++m)
+                for (int b = 0; b < old.nbp(p); ++b)
+                    for (int sl = 0; sl < old.slots(l); ++sl) {
+                        const auto* a = old.unit(p, l, m, b, sl);
+                        const auto* q = packed.unit(p, l, m, b, sl);
+                        const int nr = m == NumaArena::DOWN ? s.n_out : 32;
+                        const int nk = m == NumaArena::DOWN ? 1 : s.kb();
+                        for (int r = 0; r < nr; ++r)
+                            for (int k = 0; k < nk; ++k) {
+                                const auto* blk = a + (r * nk + k) * 17;
+                                const auto* tile = q + ((r / 8) * nk + k) * 136;
+                                const int index[8] = {0, 2, 4, 6, 1, 3, 5, 7};
+                                if (tile[r % 8] != blk[0] || std::memcmp(tile + 8 + index[r % 8] * 16, blk + 1, 16)) {
+                                    fail("packed codes or scale differ");
+                                    return;
+                                }
+                            }
+                    }
+    }
+    if (!fails) ok("all G/U/D packed blocks match native bytes, same sizes");
+}
+
+void test_pack8(int node, const ExpertShape& ds) {
+    test_pack8_config();
+    auto M = make_model("DS41 packed CPU", ds, 10.f, 2, 8, 51);
+    auto bs = batches(M, 52);
+    Rng r(53);
+    bs.push_back(make_batch(M, r, 1, 16, {7, 6, 14, 15, 8}, "all activation group widths"));
+    for (int n : {1, 2}) {
+        std::vector<int> nodes((size_t) n, node);
+        AllocOpts opts;
+        opts.hugetlb = false;
+        auto plain = make_arena(M, nodes, opts);
+        opts.pack8 = true;
+        auto packed = make_arena(M, nodes, opts);
+        test_pack8_layout(*plain, *packed);
+        std::vector<Out> want;
+        for (const auto& b : bs) want.push_back(reference(M, *plain, b));
+        test_batches(M, *packed, bs, want, {1, 2});
+        for (auto* a : {plain.get(), packed.get()}) {
+            PoolOpts po;
+            po.threads = 2;
+            po.pf = 0;
+            CpuPool pool(*a, po);
+            for (size_t i = 0; i < bs.size(); ++i) {
+                std::vector<int> ids;
+                for (int j = (int) bs[i].ent.size(); j > 0; --j) ids.push_back(j - 1);
+                std::string why;
+                if (!compare(run_pool(pool, M, bs[i], ids), want[i], n, ds.n_out, why)) fail("no prefetch: " + why);
+            }
+        }
+    }
+}
+
 // back-to-back batches through one pool with more threads than the box has CPUs, its workers sleeping after every
 // batch (spin 0) and spinning (spin 20 ms): every handoff from a batch to the next (the generation, the ticket, the
 // sleepers' wake) under preemption, a worker waking late for a batch already done included; each result bit for bit
@@ -1679,6 +1786,10 @@ int main(int argc, char** argv) {
             test_service_trace(node);
             return fails ? 1 : 0;
         }
+        if (argc == 2 && std::strcmp(argv[1], "--pack8") == 0) {
+            test_pack8(node, ExpertShape{5120, 2304, 5120, 384});
+            return fails ? 1 : 0;
+        }
         test_paced_touch(node);
         if (argc == 2 && std::strcmp(argv[1], "--paced-touch") == 0) return fails ? 1 : 0;
         test_kernels();
@@ -1690,6 +1801,7 @@ int main(int argc, char** argv) {
         ds.nexp = 384;
         ds.gated = true;
         ds.act = Act::SWIGLU;
+        test_pack8(node, ds);
         ExpertShape nano;
         nano.k_in = 768;
         nano.ff = 4096;
