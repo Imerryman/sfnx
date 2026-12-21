@@ -1030,6 +1030,18 @@ static bool args_ok(int argc, char** argv) {
         return false;
     }
 #endif
+#if FNX_DS41
+    if (mode == "lanes_decode" && argc >= 6) {
+        const std::string draft = argv[3];
+        if (draft != "none" && draft != "lookup" && draft != "block")
+            throw std::runtime_error("ds41 lanes_decode: DRAFT must be none, lookup or block");
+        if (draft == "lookup" && fnx::batch_drafts() != fnx::BatchDrafts::lookup)
+            throw std::runtime_error("ds41 lanes_decode: DRAFT=lookup needs FNX_BATCH_DRAFTS=lookup");
+        const char* checkpoint = std::getenv("FNX_DSPARK");
+        if (draft == "block" && (fnx::batch_drafts() != fnx::BatchDrafts::block || !checkpoint || !*checkpoint))
+            throw std::runtime_error("ds41 lanes_decode: DRAFT=block needs FNX_BATCH_DRAFTS=block and FNX_DSPARK=GGUF");
+    }
+#endif
     if (lab_mode(mode) || (plain && argc >= 4)) return true;
     std::fputs("usage: fnx_run MODEL.gguf MODE ARGS...\n"
                "  check REF.bin OUT.bin [W] | gen REF.bin N | rows REF.bin T N | bench REF.bin T N | bench_step REF.bin L N C [step]\n"
@@ -1050,8 +1062,8 @@ static bool args_ok(int argc, char** argv) {
 // (default 2 with stages and two lanes or more, else 1; the run's lanes dealt in order), each group's windows launched and settled apart
 // (BatchDecoder::launch / settle) in turn, so one group's window runs on a later stage while the next group's runs on the
 // stage before
-static int lanes_decode(fnx::Model& m, const fnx::Mtp* mtp, int n, const std::vector<std::string>& runs) {
-    const int K = (int) fnx::env_int("FNX_BDECODE_K", 3);
+static int lanes_decode(fnx::Model& m, const fnx::Mtp* mtp, int n, const std::vector<std::string>& runs, bool require_block) {
+    const int K = (int) fnx::env_int("FNX_BDECODE_K", require_block ? 5 : 3);
     const int LK = (int) fnx::env_int("FNX_BDECODE_LK", 15);
     if (n < 1 || K < 1 || K + 1 > fnx::MAXT) { std::fprintf(stderr, "lanes_decode: N >= 1, FNX_BDECODE_K 1..%d\n", fnx::MAXT - 1); return 2; }
     if (fnx::batch_drafts() == fnx::BatchDrafts::off) { std::fprintf(stderr, "lanes_decode: FNX_BATCH_DRAFTS is 0\n"); return 2; }
@@ -1100,6 +1112,26 @@ static int lanes_decode(fnx::Model& m, const fnx::Mtp* mtp, int n, const std::ve
         const double read_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - tr).count();
         std::vector<int> got((size_t) nl, 0);
         std::vector<bool> ended((size_t) nl, false);
+        std::vector<int> block_offered((size_t) nl), block_in_window((size_t) nl);
+        std::vector<std::vector<long>> block_prefixes((size_t) nl, std::vector<long>(fnx::MAXT));
+        auto record_offer = [&](int r) {
+            const auto& lane = bl[(size_t) r];
+            block_in_window[(size_t) r] = lane.block ? lane.rows() - 1 : 0;
+            block_offered[(size_t) r] += block_in_window[(size_t) r];
+        };
+        auto record_prefix = [&](int r, int emitted) {
+            if (block_in_window[(size_t) r]) ++block_prefixes[(size_t) r][(size_t) (emitted - 1)];
+        };
+        auto report_block = [&] {
+            long total = 0;
+            for (int r = 0; r < nl; ++r) {
+                total += block_offered[(size_t) r];
+                std::printf("DSpark lane %d: %d proposals verified; committed prefix histogram", r, block_offered[(size_t) r]);
+                for (int k = 0; k <= K; ++k) std::printf(" %d=%ld", k, block_prefixes[(size_t) r][(size_t) k]);
+                std::putchar('\n');
+            }
+            if (!total) throw std::runtime_error("ds41 lanes_decode: no DSpark proposals reached target verification");
+        };
         // ---- pipeline stages (ds41 WP5): lane groups interleaved. Rates by the wall clock from the first launch: every lane
         // in (until the first lane stops) and overall
         const int G = (int) fnx::env_int("FNX_PIPE_GROUPS", fnx::staged() ? std::min(2, nl) : 1);
@@ -1130,13 +1162,14 @@ static int lanes_decode(fnx::Model& m, const fnx::Mtp* mtp, int n, const std::ve
                     }
                 if (ls.empty()) return;
                 fnx::BatchDecoder::fit(ls);
+                if (require_block) for (int r : f.idx) record_offer(r);
                 f.p = dec.launch(ls);
                 fly.push_back(std::move(f));
             };
             for (int g = 0; g < G; ++g) launch_g(g);
             bool all_in = true;
             long tok_all = 0, windows = 0, rows = 0;
-            double t_all = 0, wait_ms = 0;
+            double t_all = 0, wait_ms = 0, draft_ms = 0;
             while (!fly.empty()) {
                 Fly f = std::move(fly.front());
                 fly.pop_front();
@@ -1145,8 +1178,11 @@ static int lanes_decode(fnx::Model& m, const fnx::Mtp* mtp, int n, const std::ve
                 long emitted = 0;
                 const auto out = dec.settle(f.p, limit, [&](int i, int) { ++got[(size_t) f.idx[(size_t) i]], ++emitted; });
                 ++windows, rows += dec.last_rows, wait_ms += dec.last_verify_ms;
-                for (size_t i = 0; i < out.size(); ++i)
+                draft_ms += dec.last_draft_ms;
+                for (size_t i = 0; i < out.size(); ++i) {
+                    if (require_block) record_prefix(f.idx[i], out[i].n);
                     if (out[i].eos) ended[(size_t) f.idx[i]] = true;
+                }
                 if (all_in) {
                     tok_all += emitted;
                     bool every = true;
@@ -1161,10 +1197,11 @@ static int lanes_decode(fnx::Model& m, const fnx::Mtp* mtp, int n, const std::ve
             for (int r = 0; r < nl; ++r) tokens += got[(size_t) r], offered += bl[(size_t) r].offered, accepted += bl[(size_t) r].accepted;
             std::printf("lanes_decode %s (%d lanes, %d groups interleaved): prompts read in %.1f s; every lane in: %.1f tok/s (%ld tokens in %.0f ms); "
                         "overall %ld tokens in %.0f ms, %.1f tok/s, %ld windows, %.2f rows a window, %.2f ms a window waiting for results, "
-                        "drafts %ld of %ld\n",
+                        "%.2f ms a window drafting/planning, %.3f cycle ms per token, drafts %ld of %ld\n",
                         run.c_str(), nl, G, read_s, t_all > 0 ? tok_all * 1000.0 / t_all : 0.0, tok_all, t_all, tokens, wall,
                         wall > 0 ? tokens * 1000.0 / wall : 0.0, windows, windows ? (double) rows / windows : 0.0, windows ? wait_ms / windows : 0.0,
-                        accepted, offered);
+                        windows ? draft_ms / windows : 0.0, tokens ? wall / tokens : 0.0, accepted, offered);
+            if (require_block) report_block();
             std::fflush(stdout);
             continue;
         }
@@ -1184,6 +1221,7 @@ static int lanes_decode(fnx::Model& m, const fnx::Mtp* mtp, int n, const std::ve
                 }
             if (ls.empty()) break;
             fnx::BatchDecoder::fit(ls);
+            if (require_block) for (int r : idx) record_offer(r);
             long emitted = 0;
             const auto out = dec.window(ls, limit, [&](int i, int) { ++got[(size_t) idx[(size_t) i]], ++emitted; });
             ms += dec.last_ms;
@@ -1196,8 +1234,10 @@ static int lanes_decode(fnx::Model& m, const fnx::Mtp* mtp, int n, const std::ve
                 full_verify += dec.last_verify_ms, full_draft += dec.last_draft_ms, full_calls += dec.last_calls;
                 if (e.last_capture_ms > 0) ++full_captures, full_capture += e.last_capture_ms;
             }
-            for (size_t i = 0; i < out.size(); ++i)
+            for (size_t i = 0; i < out.size(); ++i) {
+                if (require_block) record_prefix(idx[i], out[i].n);
                 if (out[i].eos) ended[(size_t) idx[i]] = true;
+            }
         }
         long tokens = 0, offered = 0, accepted = 0;
         for (int r = 0; r < nl; ++r) tokens += got[(size_t) r], offered += bl[(size_t) r].offered, accepted += bl[(size_t) r].accepted;
@@ -1211,6 +1251,7 @@ static int lanes_decode(fnx::Model& m, const fnx::Mtp* mtp, int n, const std::ve
                         "rest %.2f ms; graph captures in %ld of %d windows, %.2f ms each\n",
                         run.c_str(), nl, full_verify / full, full_draft / full, (double) full_calls / full,
                         (full_ms - full_verify - full_draft) / full, full_captures, full, full_captures ? full_capture / full_captures : 0.0);
+        if (require_block) report_block();
         std::fflush(stdout);
     }
     return 0;
@@ -1228,18 +1269,15 @@ extern "C" int fnx_run_cmd(fnx::Model* model, int argc, char** argv) {
     if (mode == "lanes_decode") {
         if (argc < 6) { std::fprintf(stderr, "lanes_decode needs DRAFT N RUN [RUN...]\n"); return 2; }
         const fnx::Mtp* mtp = nullptr;
+        bool require_block = false;
 #if FNX_DS41
-        const std::string draft = argv[3];
-        if (draft != "none" && draft != "lookup")
-            throw std::runtime_error("ds41 lanes_decode: DRAFT must be none or lookup");
-        if (draft == "lookup" && fnx::batch_drafts() != fnx::BatchDrafts::lookup)
-            throw std::runtime_error("ds41 lanes_decode: DRAFT=lookup needs FNX_BATCH_DRAFTS=lookup");
+        require_block = std::string(argv[3]) == "block";
 #else
         const char* dv = std::getenv("FNX_DRAFT_VOCAB");
         mtp_mode.emplace(m, argv[3], dv ? dv : (FNX_NANO ? "" : FNX_DIR "/data/draft_vocab_en.bin"));
         mtp = &*mtp_mode;
 #endif
-        return lanes_decode(m, mtp, std::atoi(argv[4]), std::vector<std::string>(argv + 5, argv + argc));
+        return lanes_decode(m, mtp, std::atoi(argv[4]), std::vector<std::string>(argv + 5, argv + argc), require_block);
     }
     fnx::Engine e(m, (int) fnx::env_int("FNX_MAX_CTX", 4096),
                   (int) fnx::env_int("FNX_LANES", 1));
@@ -1508,6 +1546,24 @@ extern "C" int fnx_run_cmd(fnx::Model* model, int argc, char** argv) {
         if (argc < 6) { std::fprintf(stderr, "lanes_greedy needs L N (FNX_LANES >= 2 L)\n"); return 2; }
         const int L = std::atoi(argv[4]), n = std::atoi(argv[5]);
         if (L < 1 || L > fnx::MAXT || n < 1) { std::fprintf(stderr, "lanes_greedy: L 1..%d, N >= 1\n", fnx::MAXT); return 2; }
+        bool teacher = false;
+        std::ofstream solo_logits, batch_logits;
+#if FNX_DS41
+        if (const char* prefix = std::getenv("FNX_DS41_LANE_LOGITS")) {
+            if (!*prefix || L > 6 || n > 32 || fnx::env_int("FNX_TIER_ADMIT", 1) != 0)
+                throw std::runtime_error("FNX_DS41_LANE_LOGITS needs an output prefix, L <= 6, N <= 32 and FNX_TIER_ADMIT=0");
+            teacher = true;
+            for (auto* out : {&solo_logits, &batch_logits}) out->exceptions(std::ios::failbit | std::ios::badbit);
+            solo_logits.open(std::string(prefix) + ".solo.f32", std::ios::binary);
+            batch_logits.open(std::string(prefix) + ".batch.f32", std::ios::binary);
+            std::printf("lanes_greedy teacher logits: %d lanes, %d steps, %d vocabulary; solo lane-major, batch step-major\n",
+                        L, n, m.cards[fnx::NCARD - 1].v1);
+        }
+#endif
+        auto write_logits = [&](std::ofstream& out, int rows) {
+            const auto logits = e.last_logits(rows);
+            out.write(reinterpret_cast<const char*>(logits.data()), logits.size() * sizeof(float));
+        };
         auto rotated = [&](int r) {
             std::vector<int> p(toks.size());
             for (size_t i = 0; i < toks.size(); ++i) p[i] = toks[(i + 97 * (size_t) r) % toks.size()];
@@ -1526,7 +1582,10 @@ extern "C" int fnx_run_cmd(fnx::Model* model, int argc, char** argv) {
             const std::vector<int> p = rotated(r);
             e.prefill(std::vector<int>(p.begin(), p.end() - 1));
             int x = p.back();
-            for (int i = 0; i < n; ++i) alone[(size_t) r].push_back(x = e.window({x}).back());
+            for (int i = 0; i < n; ++i) {
+                alone[(size_t) r].push_back(x = e.window({x}).back());
+                if (teacher) write_logits(solo_logits, 1);
+            }
         }
         std::vector<int> x((size_t) L);
         for (int r = 0; r < L; ++r) {
@@ -1542,6 +1601,14 @@ extern "C" int fnx_run_cmd(fnx::Model* model, int argc, char** argv) {
         for (int i = 0; i < n; ++i) {
             x = e.step(together, x);
             for (int r = 0; r < L; ++r) got[(size_t) r].push_back(x[(size_t) r]);
+            if (teacher) {
+                write_logits(batch_logits, L);
+                for (int r = 0; r < L; ++r) x[(size_t) r] = alone[(size_t) r][(size_t) i];
+            }
+        }
+        if (teacher) {
+            solo_logits.close();
+            batch_logits.close();
         }
         int bad = 0;
         for (int r = 0; r < L; ++r) {
