@@ -812,6 +812,7 @@ MbService::Trace MbService::trace_since(uint64_t begin) const {
 
 std::string MbService::Trace::report(uint64_t epoch, uint64_t begin, const Stats& before) const {
     std::ostringstream o;
+    o.exceptions(std::ios::badbit | std::ios::failbit);
     o.imbue(std::locale::classic());
     o << std::fixed << std::setprecision(3)
       << "ds41_cpu_pool_v1 epoch=" << epoch << " capacity=" << capacity

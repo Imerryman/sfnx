@@ -27,6 +27,9 @@ and includes mailbox copy, validation and planning. For a mean dispatch
 duration over retained records, divide their sum by `retained`. For the
 mean mailbox duration over the report interval, divide aggregate
 `mailbox_us` by `answered`. An empty denominator has no mean.
+`poll_ns` covers more polls than `pending` counts. The report has no
+count of all timed cold polls for a mean. A failed tier report leaves the
+previous successful delta baselines available for a retry.
 
 GPU polling can overlap work on another stage. Its aggregate and the CPU
 durations have separate clock domains and scopes. Summing them or
