@@ -1,4 +1,5 @@
 #include "ds41_attn.hpp"
+#include "ds41_index_warp.hpp"
 #include <atomic>
 #include <cmath>
 #include <climits>
@@ -275,6 +276,35 @@ __global__ void k_scores(const float* qi, const float* w, const Row* rows, int r
     if (!threadIdx.x)
         scores[size_t(t) * stride + c] = total;
 }
+// One warp owns one (query, candidate). All branches before shuffle are
+// uniform within that warp. Four independent warps can share a CTA without
+// a block-wide reduction or a dependency on another candidate.
+constexpr int score_warps = 4;
+__global__ void k_scores_warp(const float* qi, const float* w, const Row* rows, int ratio, const int* entries,
+                              const int* counts, float* scores, int stride) {
+    const int t = blockIdx.y, c = blockIdx.x * score_warps + threadIdx.x / 32;
+    if (c >= stride) return;
+    const int lane = threadIdx.x % 32;
+    const size_t dst = size_t(t) * stride + c;
+    const int j = counts && c >= counts[t] ? -1 : entries ? entries[dst] : c;
+    if (j < 0 || j >= (rows[t].pos + 1) / ratio) {
+        if (lane == 0) scores[dst] = -INFINITY;
+        return;
+    }
+    const IndexKey* key = rows[t].keys[j / PAGE] + j % PAGE;
+    const float k0 = load(key, lane), k32 = load(key, lane + 32);
+    const float k64 = load(key, lane + 64), k96 = load(key, lane + 96);
+    float total = 0;
+    #pragma unroll 4
+    for (int h = 0; h < 32; ++h) {
+        float dot = score_lane(qi + (size_t(t) * 32 + h) * 128 + lane, k0, k32, k64, k96);
+        #pragma unroll
+        for (int d = 16; d; d /= 2)
+            dot += __shfl_down_sync(0xffffffffu, dot, d);
+        if (lane == 0) total += w[size_t(t) * 32 + h] * fmaxf(dot, 0.f);
+    }
+    if (lane == 0) scores[dst] = total;
+}
 __device__ unsigned long long order(float s, int id) {
     if (s == -INFINITY || id < 0)
         return 0;
@@ -521,11 +551,14 @@ void key_store(const float* x, const Row* r, int ratio, int T, cudaStream_t s) {
     launched();
 }
 void index_scores(const float* q, const float* w, const Row* r, int ratio, const int* ids, const int* n, float* scores,
-                  int stride, int T, cudaStream_t s) {
+                  int stride, int T, cudaStream_t s, bool warp) {
     shape(T);
     ratio_ok(ratio);
     need(stride > 0, "ds41 score stride");
-    k_scores<<<dim3(stride, T), 128, 0, s>>>(q, w, r, ratio, ids, n, scores, stride);
+    if (warp)
+        k_scores_warp<<<dim3(1 + (stride - 1) / score_warps, T), 32 * score_warps, 0, s>>>(q, w, r, ratio, ids, n, scores, stride);
+    else
+        k_scores<<<dim3(stride, T), 128, 0, s>>>(q, w, r, ratio, ids, n, scores, stride);
     launched();
 }
 void top(const float* scores, const int* ids, const int* n, int stride, int k, int* out, int T, cudaStream_t s) {

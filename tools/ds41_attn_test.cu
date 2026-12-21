@@ -1,4 +1,5 @@
 #include "ds41_attn_test_util.hpp"
+#include <cstring>
 void grids() {
     auto x = randoms(4096, 12);
     std::fill(x.begin() + 32, x.begin() + 64, 0.f);
@@ -201,7 +202,7 @@ void caches_and_attention(int ratio) {
     close(wc, ec, 0, 0, "packed compressed grid");
     close(wk, ek, 0, 0, "packed index grid");
     // Scoring uses global candidate ids and masks per-query future rows.
-    constexpr int IT = 3, STRIDE = 600;
+    constexpr int IT = 3, STRIDE = 601;  // three inactive warps at the end of each row
     std::vector<da::Row> ir = {rows[127], rows[P + 129], rows[513]};
     Buf<da::Row> irr(ir);
     auto iq = randoms(IT * 32 * 128), iw = randoms(IT * 32, .1);
@@ -210,6 +211,13 @@ void caches_and_attention(int ratio) {
     Buf<int> picks(IT * 512);
     std::vector<int> counts(IT, STRIDE);
     Buf<int> dn(counts);
+    auto warp_check = [&](const int* ids, const int* limits, const std::vector<float>& reference) {
+        Buf<float> alt(std::vector<float>(IT * STRIDE + 1, 123456.f));
+        da::index_scores(diq.p, diw.p, irr.p, ratio, ids, limits, alt.p, STRIDE, IT, 0, true);
+        auto got = alt.get();
+        require(got.back() == 123456.f && !std::memcmp(got.data(), reference.data(), reference.size() * sizeof(float)),
+                "warp scores and masks match CTA bitwise");
+    };
     for (bool mapped : {false, true}) {
         std::vector<int> ids(IT * STRIDE);
         for (int t = 0; t < IT; ++t)
@@ -218,6 +226,7 @@ void caches_and_attention(int ratio) {
         Buf<int> did(ids);
         da::index_scores(diq.p, diw.p, irr.p, ratio, mapped ? did.p : nullptr, nullptr, scores.p, STRIDE, IT, 0);
         auto gs = scores.get();
+        warp_check(mapped ? did.p : nullptr, nullptr, gs);
         for (int t = 0; t < IT; ++t) {
             int l = t == 1 ? 1 : 0, n = (ir[t].pos + 1) / ratio;
             std::vector<float> dense(n * 128);
@@ -259,6 +268,12 @@ void caches_and_attention(int ratio) {
     Buf<int> dlim(lim);
     da::index_scores(diq.p, diw.p, irr.p, ratio, nullptr, dlim.p, scores.p, STRIDE, IT, 0);
     auto cut = scores.get();
+    warp_check(nullptr, dlim.p, cut);
+    std::vector<int> sparse(IT * STRIDE);
+    for (int i = 0; i < IT * STRIDE; ++i) sparse[i] = i % 5 == 0 ? -1 : i % 257;
+    Buf<int> dsparse(sparse);
+    da::index_scores(diq.p, diw.p, irr.p, ratio, dsparse.p, dlim.p, scores.p, STRIDE, IT, 0);
+    warp_check(dsparse.p, dlim.p, scores.get());
     int bounded = 0;
     for (int t = 0; t < IT; ++t)
         for (int j = 0; j < STRIDE; ++j) {

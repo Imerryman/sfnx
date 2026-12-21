@@ -56,7 +56,7 @@ void key_store(const float* key, const Row*, int ratio, int T, cudaStream_t);
 // counts[T] bounds entries; null entries means score every visible row up to stride.
 // Scores beyond visibility/count are -inf. Reuse the same entries for top().
 void index_scores(const float* qi, const float* weights, const Row*, int ratio, const int* entries, const int* counts,
-                  float* scores, int stride, int T, cudaStream_t);
+                  float* scores, int stride, int T, cudaStream_t, bool warp = false);
 // Top min(k,visible finite-or-positive-infinite scores), ties lower GLOBAL id;
 // output [T][k] in global position order, padded -1. n[T] <= stride.
 void top(const float* scores, const int* ids, const int* n, int stride, int k, int* selected, int T, cudaStream_t);

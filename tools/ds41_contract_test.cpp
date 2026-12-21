@@ -7,6 +7,7 @@
 #include "../src/ds41_model.hpp"
 #include "../src/ds41_engram_readers.hpp"
 #include "../src/ds41_routed_tiles.hpp"
+#include "../src/ds41_index_warp.hpp"
 #include "../src/pipe.hpp"
 #include "../src/pipe_sched.hpp"
 #include "../src/gguf_layout.hpp"
@@ -331,6 +332,43 @@ void check_passes(int n) {
     if (int(visited.size()) != n || passes != (n+W-1)/W) failed("MXFP4 job length");
     for (int i = 0; i < int(visited.size()); ++i)
         if (visited[i] != i) failed("MXFP4 job gap or overlap");
+}
+
+void test_index_warp() {
+    const char* key = "FNX_DS41_INDEX_WARP";
+    for (const char* value : {"", "0", "1", "2", "1x", "4294967297", "-1", " 1"}) {
+        if (*value) setenv(key, value, 1);
+        else unsetenv(key);
+        ++checks;
+        const bool on = !std::strcmp(value, "1");
+        const bool valid = !*value || on || !std::strcmp(value, "0");
+        try {
+            if (fnx::ds41_attn::index_warp_option() != on || !valid) failed("warp admission");
+        } catch (const std::runtime_error& e) {
+            if (valid || !std::strstr(e.what(), key)) failed("warp refusal");
+        }
+    }
+    unsetenv(key);
+    // Reverse signs and mix scales so a different addition order can lose a small term.
+    for (int h = 0; h < 32; ++h) {
+        float q[128], k[128], baseline[128], lane[32];
+        for (int i = 0; i < 128; ++i) {
+            q[i] = std::ldexp(float((i * 17 + h) % 13 - 6), (i * 11 + h * 5) % 31 - 15);
+            k[i] = std::ldexp(float((i * 3 + h * 7) % 11 - 5), (i * 13 + h) % 27 - 13);
+            baseline[i] = q[i] * k[i];
+        }
+        for (int i = 0; i < 32; ++i)
+            lane[i] = fnx::ds41_attn::score_lane(q + i, k[i], k[i + 32], k[i + 64], k[i + 96]);
+        for (int d = 64; d; d /= 2) {
+            for (int i = 0; i < d; ++i) baseline[i] += baseline[i + d];
+            if (d < 32)
+                for (int i = 0; i < d; ++i) lane[i] += lane[i + d];
+            if (d <= 32) {
+                ++checks;
+                if (std::memcmp(lane, baseline, d * sizeof(float))) failed("index warp reduction order");
+            }
+        }
+    }
 }
 
 void test_routed_tiles() {
@@ -684,6 +722,7 @@ int main() {
         const Plan p6 = passes("the three files on 4+2 cards", us, &me, &ds, two);
         test_engram_readers(p6);
         test_routed_tiles();
+        test_index_warp();
         test_device_staging(fnx::NCARD == 4 ? p4 : p6, us);
         test_draft_placement(p6, us, plan(us, &me, nullptr, two));
         test_shared_load(p4, p6);
