@@ -28,6 +28,11 @@ LOSS = ("cupti_dropped", "buffer_exhaustion", "discarded", "incomplete", "unknow
         "read_errors", "drop_query_errors", "flush_errors", "disable_errors", "outstanding_buffers",
         "queue_dropped_buffers", "queue_dropped_bytes")
 RAW_LIMIT = 128 << 20
+RAW_LINE_LIMIT = 2048  # sealed recorder's largest line buffer
+TERMINAL_LIMIT = 640
+CLOCK_ANCHOR_LIMIT = 64
+CLOCK_TIMESTAMPS = ("cupti_ns", "mono_before_ns", "mono_after_ns",
+                    "utc_ns", "utc_mono_before_ns", "utc_mono_after_ns")
 LINE_LIMIT = 1 << 20
 HOST_LIMIT = 64 << 20
 HOST_FILE_LIMIT = 32 << 20
@@ -42,6 +47,8 @@ RESOURCE_SERIES = 128
 CUDA_ROWS = 1_000_000
 PERFETTO_TRACKS = 512
 EXPORT_BYTES = 512 << 20
+HEALTH_BYTES = 32 << 10
+EXPORT_TRAILER_BYTES = 256 << 10
 MAX_GPU_DEVICES = 8
 
 
@@ -89,11 +96,11 @@ def bounded_object(path, size):
     return decode(raw), sha256(raw).hexdigest()
 
 
-def jsonl(path, limit, *, faults=None):
+def jsonl(path, limit, *, line_limit=LINE_LIMIT, faults=None):
     with path.open("rb") as stream:
-        while line := stream.readline(min(LINE_LIMIT, limit) + 1):
+        while line := stream.readline(min(line_limit, limit) + 1):
             limit -= len(line)
-            if limit < 0 or len(line) > LINE_LIMIT:
+            if limit < 0 or len(line) > line_limit:
                 raise ValueError(f"input exceeds bounds: {path.name}")
             if not line.endswith(b"\n"):
                 if faults is None:
@@ -139,8 +146,7 @@ class Clock:
         wall_errors = []
         previous_hi = 0
         for row in anchors:
-            values = [row.get(key) for key in ("cupti_ns", "mono_before_ns", "mono_after_ns",
-                                              "utc_ns", "utc_mono_before_ns", "utc_mono_after_ns")]
+            values = [row.get(key) for key in CLOCK_TIMESTAMPS]
             if not all(uint(value, minimum=1) for value in values):
                 raise ValueError("invalid clock timestamp type or unit")
             cupti, lo, hi, utc, wall_lo, wall_hi = values
@@ -217,12 +223,31 @@ def file_identity(path):
     return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
 
 
+def metadata(row, fields, faults):
+    if row.keys() - set(fields):
+        faults["unexpected_metadata_fields"] += 1
+    return {key: row[key] for key in fields if key in row}
+
+
+def timestamps(row, fields, faults):
+    result = metadata(row, ("kind", *fields), faults)
+    if any(not uint(result.get(key), minimum=1) for key in fields):
+        faults["invalid_metadata_record"] += 1
+        return {}
+    return result
+
+
 def scan_capture(path, pid, start_ticks, source):
     faults = Counter()
-    rows = jsonl(path, RAW_LIMIT, faults=faults)
-    header = next(rows, {})
-    if (header.get("kind"), header.get("schema"), header.get("pid"), header.get("start_ticks"),
-        header.get("source")) != ("header", 3, pid, start_ticks, source):
+    rows = jsonl(path, RAW_LIMIT, line_limit=RAW_LINE_LIMIT, faults=faults)
+    identity = ("kind", "schema", "pid", "start_ticks", "source")
+    header = metadata(next(rows, {}), (*identity, "trace_id", "max_ms", "file_limit_bytes",
+                      "client_buffer_bytes", "client_buffer_count", "queue_limit", "cupti_header_api",
+                      "cupti_runtime_api", "timestamp_clock", "timestamp_unit", "tid_type",
+                      "cuda_graph_mode", "graph_id_scope"), faults)
+    if (not uint(header.get("schema"), minimum=3, maximum=3) or not uint(header.get("pid"), minimum=1) or
+            not uint(header.get("start_ticks"), minimum=1) or
+            tuple(header.get(key) for key in identity) != ("header", 3, pid, start_ticks, source)):
         raise ValueError("capture header does not match the sealed native identity and source")
     header_valid = (
         all(uint(header.get(key), minimum=1, maximum=maximum) for key, maximum in
@@ -238,6 +263,7 @@ def scan_capture(path, pid, start_ticks, source):
     )
     if not header_valid:
         faults["invalid_header_metadata"] += 1
+        header = {key: header[key] for key in identity}
     anchors = []
     footer, status, setup, budget, buffers, ack = {}, {}, {}, {}, {}, {}
     armed = False
@@ -248,26 +274,35 @@ def scan_capture(path, pid, start_ticks, source):
             faults["invalid_record_kind"] += 1
         elif footer:
             faults["record_after_footer"] += 1
-        elif kind == "clock" and len(anchors) < 64:
-            anchors.append(row)
+        elif kind == "clock" and len(anchors) < CLOCK_ANCHOR_LIMIT:
+            anchor = metadata(row, ("kind", "point", *CLOCK_TIMESTAMPS), faults)
+            if anchor.get("point") in ("start", "sample", "stop") and all(
+                    uint(anchor.get(key), minimum=1) for key in CLOCK_TIMESTAMPS):
+                anchors.append(anchor)
+            else:
+                faults["invalid_metadata_record"] += 1
         elif kind == "footer":
-            footer = row
+            footer = metadata(row, ("kind", "reason", "capped", "activity_records", *LOSS), faults)
         elif (kind == "activity_status" and isinstance(row.get("activity"), str) and
               row["activity"] in GPU | API and row["activity"] not in status and uint(row.get("status"))):
+            metadata(row, ("kind", "activity", "status"), faults)
             status[row["activity"]] = row["status"]
         elif kind == "armed" and not armed and uint(row.get("unix_ns"), minimum=1):
+            metadata(row, ("kind", "unix_ns"), faults)
             armed = True
         elif kind == "clock_setup" and not setup:
-            setup = row
+            setup = metadata(row, ("kind", "timestamp_status", "tid_status", "read_tid_status", "tid_type"), faults)
         elif kind == "budget" and not budget:
-            budget = row
+            budget = timestamps(row, ("first_enable_mono_ns", "deadline_mono_ns"), faults)
         elif kind == "start_ack" and not ack:
-            ack = row
+            ack = timestamps(row, ("published_mono_ns", "deadline_mono_ns"), faults)
         elif (kind == "buffer_limit" and isinstance(row.get("attribute"), str) and
               row["attribute"] in {"device_bytes", "device_pool_limit", "device_preallocate"} and
               row["attribute"] not in buffers and uint(row.get("value"), minimum=1) and uint(row.get("status"))):
+            metadata(row, ("kind", "attribute", "value", "status"), faults)
             buffers[row["attribute"]] = {"value": row["value"], "status": row["status"]}
         elif kind == "setup_error" and uint(row.get("status")):
+            metadata(row, ("kind", "call", "status"), faults)
             faults["setup_error"] += 1
         elif kind in GPU | API:
             activity_count += 1
@@ -297,15 +332,19 @@ def scan_capture(path, pid, start_ticks, source):
     terminal = {}
     terminal_path = path.with_name(f"terminal.{pid}.json")
     try:
-        terminal, _ = bounded_object(terminal_path, RECEIPT_LIMIT)
-        if (not uint(terminal.get("pid"), minimum=1) or not uint(terminal.get("start_ticks"), minimum=1) or
+        receipt, _ = bounded_object(terminal_path, TERMINAL_LIMIT)
+        terminal = metadata(receipt, ("schema", "pid", "start_ticks", "source", "trace_id", "trace_file",
+                                      "trace_bytes", "reason", "status"), faults)
+        if (not header_valid or not uint(terminal.get("schema"), minimum=3, maximum=3) or
+            not uint(terminal.get("pid"), minimum=1) or not uint(terminal.get("start_ticks"), minimum=1) or
             (terminal.get("schema"), terminal.get("pid"), terminal.get("start_ticks"), terminal.get("source"),
              terminal.get("trace_id"), terminal.get("trace_file")) != (
                  3, pid, start_ticks, source, header.get("trace_id"), path.name)):
             raise ValueError("mismatched terminal receipt identity")
         final_reason = opaque(terminal.get("reason"))
         terminal_size = terminal.get("trace_bytes")
-        if terminal_size is not None and (not uint(terminal_size, minimum=1) or terminal_size != path.stat().st_size):
+        if "trace_bytes" not in terminal or (terminal_size is not None and (
+                not uint(terminal_size, minimum=1, maximum=RAW_LIMIT) or terminal_size != path.stat().st_size)):
             raise ValueError("mismatched terminal receipt size")
         if terminal.get("status") == "PARTIAL" and final_reason:
             faults["partial_terminal_receipt"] += 1
@@ -517,15 +556,15 @@ def collect_host(rows, faults):
     return collected
 
 
-def cuda_rows(path, clock, hosts, pid, filtered):
+def cuda_rows(path, clock, hosts, pid, filtered, *, window_bindings=True):
     phases = [row for row in hosts if row.get("phase") and row["kind"] == "host"]
     keys = ("correlation", "device", "context", "stream")
     bindings = defaultdict(list)
     for row in hosts:
-        if row["kind"] == "window" and all(key in row for key in keys) and row["correlation"]:
+        if window_bindings and row["kind"] == "window" and all(key in row for key in keys) and row["correlation"]:
             bindings[tuple(row[key] for key in keys)].append(row)
     phase_stamps = [row["start_mono_ns"] for row in phases]
-    for row in jsonl(path, RAW_LIMIT, faults=Counter()):
+    for row in jsonl(path, RAW_LIMIT, line_limit=RAW_LINE_LIMIT, faults=Counter()):
         kind = row.get("kind")
         if kind == "footer":
             return
@@ -701,7 +740,7 @@ class BoundedOutput:
 
     def write(self, text):
         size = len(text.encode("utf-8"))
-        if self.export.limit_enabled and self.export.byte_count + size > EXPORT_BYTES:
+        if self.export.byte_count + size > self.export.byte_limit:
             raise ExportLimit
         self.export.byte_count += size
         return self.file.write(text)
@@ -710,7 +749,7 @@ class BoundedOutput:
 class Export:
     def __init__(self, files, out, origin, context):
         self.byte_count = 0
-        self.limit_enabled = True
+        self.byte_limit = EXPORT_BYTES
 
         def stream(name):
             return BoundedOutput(files.enter_context((out / name).open("x", newline="", encoding="utf-8")), self)
@@ -782,8 +821,21 @@ class Export:
             event.update(ph="i", s="t")
         self.event(event)
 
-    def close(self):
+    def finish(self, origin, health):
+        # A bounded trailer reserves space for health in every view and for JSON closure.
+        self.byte_limit = EXPORT_BYTES + EXPORT_TRAILER_BYTES
+        self.add(point("capture health", origin, kind="capture_health", capture_health=health))
         self.trace.write("\n]}\n")
+
+
+def bounded_health(health):
+    # Only projected metadata reaches here. A fixed cap also protects the SVG
+    # descriptions and summary if a future schema adds more diagnostics.
+    if len(json.dumps(health, separators=(",", ":"), allow_nan=False)) <= HEALTH_BYTES:
+        return health
+    return {"complete": False, "reason": "HEALTH_METADATA_LIMIT",
+            "input_faults": dict(health["input_faults"]) | {"health_byte_cap": 1},
+            "window_binding_status": health["window_binding_status"]}
 
 
 def svg(path, title, subtitle, width, height, body, *, health=None):
@@ -980,6 +1032,12 @@ def report(args):
     faults = health["input_faults"]
     hosts = sorted(collect_host(host_data(args, native, context), faults),
                    key=lambda row: row["start_mono_ns"])
+    frames_available = args.frames is not None and args.frames.is_file()
+    window_bindings = frames_available and not faults["host_row_cap"]
+    if frames_available and not window_bindings:
+        faults["window_bindings_truncated"] += 1
+    health["window_binding_status"] = ("available" if window_bindings else
+                                       "unavailable_host_row_cap" if frames_available else "not_supplied")
     samples = sorted(collect_resources(resources(paths[3], native, args.device_uuid, faults),
                                        observer_errors(paths[4], native, faults), faults),
                      key=lambda row: row["start_mono_ns"])
@@ -1001,7 +1059,8 @@ def report(args):
                     utc = clock.wall(row["start_mono_ns"])
                 output.add(row | {"utc_ns": utc})
             if clock:
-                for index, row in enumerate(cuda_rows(args.capture, clock, hosts, pid, filtered)):
+                activities = cuda_rows(args.capture, clock, hosts, pid, filtered, window_bindings=window_bindings)
+                for index, row in enumerate(activities):
                     if index == CUDA_ROWS:
                         faults["cuda_row_cap"] += 1
                         break
@@ -1029,8 +1088,6 @@ def report(args):
             faults["export_byte_cap"] += 1
         if output.track_overflow:
             faults["perfetto_track_cap"] += output.track_overflow
-        # Leave room for one bounded health record and structurally complete outputs.
-        output.limit_enabled = False
         missing = sorted((API | set(args.expect_activity)) - set(covered))
         if not covered["memcpy"] and not covered["peer_copy"]:
             missing.append("memcpy_or_peer_copy")
@@ -1045,8 +1102,8 @@ def report(args):
         health.update(filtered_records=filtered, clipped_records=clipped, coverage_counts=covered,
                       missing_activity=missing, missing_kernel_devices=missing_devices,
                       unexpected_activity_devices=unexpected_devices)
-        output.add(point("capture health", origin, kind="capture_health", capture_health=health))
-        output.close()
+        health = bounded_health(health)
+        output.finish(origin, health)
     waterfall(args.out / "waterfall.svg", hosts, health)
     pressure(args.out / "pressure.svg", samples, health)
     counter_chart(args.out / "counters.svg", hosts, health)

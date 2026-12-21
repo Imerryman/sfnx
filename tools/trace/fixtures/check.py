@@ -243,6 +243,62 @@ class TraceFixture(unittest.TestCase):
         self.capture.write_bytes(b"a" * (LINE_LIMIT + 1))
         self.assertIn("input exceeds bounds", self.run_export(1))
 
+    def test_recorder_line_limit_rejects_large_metadata_before_decode(self):
+        for kind in ("header", "clock", "footer"):
+            with self.subTest(kind=kind):
+                index = next(i for i, row in enumerate(self.rows) if row["kind"] == kind)
+                rows = self.rows.copy()
+                rows[index] = rows[index] | {"unrecognized": "x" * (LINE_LIMIT // 2)}
+                write(self.capture, rows)
+                self.assertIn("input exceeds bounds: cuda.22.jsonl", self.run_export(1))
+                self.assertFalse((self.root / "out").exists())
+
+    def test_clock_metadata_projection_and_bounded_trailer(self):
+        marker = "unrecognized-clock-extra"
+        extras = {marker: {"padding": "x" * 1350}}
+        clocks = [anchor("start", 0) | extras]
+        clocks += [anchor("sample", offset * 100) | extras for offset in range(1, 63)]
+        clocks.append(anchor("stop", 6300) | extras)
+        self.rows = [row for row in self.rows if row["kind"] != "clock"]
+        self.rows[0] |= extras
+        self.rows[-1] |= extras
+        self.rows[-1:-1] = clocks
+        result = self.result(2, limits={"EXPORT_BYTES": 2500}, terminal_fields={marker: True})
+        self.assertEqual(result["input_faults"]["unexpected_metadata_fields"], 67)
+        self.assertEqual(result["input_faults"]["export_byte_cap"], 1)
+        self.assertEqual(len(result["clock_anchors"]), 64)
+        self.assertIsNone(result["clock_error"])
+        self.assertNotIn(marker, json.dumps(result))
+        out = self.root / "out"
+        for path in out.iterdir():
+            self.assertLess(path.stat().st_size, 256 << 10, path.name)
+            self.assertNotIn(marker, path.read_text())
+        stream_bytes = sum((out / name).stat().st_size for name in
+                           ("timeline.jsonl", "timeline.csv", "resources.csv", "perfetto.json"))
+        self.assertLessEqual(stream_bytes, 2500 + correlate.EXPORT_TRAILER_BYTES)
+        events = json.loads((out / "perfetto.json").read_text())["traceEvents"]
+        self.assertFalse(events[-1]["args"]["capture_health"]["complete"])
+
+    def test_health_limit_produces_a_small_partial_receipt(self):
+        result = self.result(2, limits={"HEALTH_BYTES": 700})
+        self.assertEqual(result["reason"], "HEALTH_METADATA_LIMIT")
+        self.assertEqual(result["input_faults"]["health_byte_cap"], 1)
+        self.assertNotIn("clock_anchors", result)
+
+    def test_truncated_binding_input_leaves_all_window_ownership_unset(self):
+        omitted = self.window | {"window_id": "conflict", "request_ids": ["different-lane"]}
+        write(self.frames, [self.window, omitted])
+        protocol = (self.root / "protocol-events.jsonl").read_text().splitlines()
+        out = self.run_export(2, limits={"HOST_ROWS": len(protocol) + 2})
+        summary = json.loads((out / "summary.json").read_text())
+        self.assertEqual(summary["input_faults"]["window_bindings_truncated"], 1)
+        self.assertEqual(summary["window_binding_status"], "unavailable_host_row_cap")
+        rows = [json.loads(line) for line in (out / "timeline.jsonl").read_text().splitlines()]
+        self.assertEqual([row["window_id"] for row in rows if row["kind"] == "window"], ["w1"])
+        activity = next(row for row in rows if row.get("name") == "target")
+        self.assertNotIn("window_id", activity)
+        self.assertNotIn("request_ids", activity)
+
     def test_oversize_receipt_rejected(self):
         self.native.write_bytes(b" " * (RECEIPT_LIMIT + 1))
         self.assertIn("input exceeds bounds: native-start.json", self.run_export(1))

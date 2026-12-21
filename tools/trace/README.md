@@ -39,7 +39,7 @@ runtime CUPTI Activity API version against the header version.
 
 ### Verify the sealed library in the exact runtime image
 
-After the active benchmark lease restores, use the staged payload directory
+After the next GPU owner clears a CPU slot, use the staged payload directory
 as the working directory and the already installed runtime image. This
 CPU-only check grants no GPU device access and pulls no image.
 
@@ -48,12 +48,12 @@ sha256sum -c SHA256SUMS
 trace_runtime=sha256:08191631914678879d05f1951e050226d05f172ad5ef955cf669947c552414a7
 docker image inspect "$trace_runtime" --format '{{.Id}}'
 docker run --pull=never --rm --runtime=runc --network=none --cap-drop=ALL \
-  --security-opt=no-new-privileges --memory=512m --memory-swap=512m --cpus=1 \
+  --security-opt=no-new-privileges --memory=192m --memory-swap=192m --cpus=1 \
   --user "$(id -u):$(id -g)" -e NVIDIA_VISIBLE_DEVICES=void \
   --mount "type=bind,src=$PWD,dst=/sealed-trace,readonly" --entrypoint /bin/sh \
   "$trace_runtime" -ec '
     test ! -e /dev/nvidiactl
-    linkage=$(ldd -r /sealed-trace/libcupti_capture.so 2>&1)
+    linkage=$(timeout -k 2s 15s ldd -r /sealed-trace/libcupti_capture.so 2>&1)
     printf "%s\n" "$linkage"
     printf "%s\n" "$linkage" | grep -F "libcupti.so.12 => /sealed-trace/libcupti.so.12"
     if printf "%s\n" "$linkage" | grep -E "not found|undefined symbol"; then exit 1; fi
@@ -155,7 +155,8 @@ timings, admission counters and shared CPU service totals. Repeat the flag
 for multiple cases. Alternatively, `--sse` takes result records one per
 JSONL line with `id`, `started`, `first_content`, `last_content`, and
 `ended` in host monotonic seconds. Only selected timing, identity and
-numeric fields are exported.
+numeric fields are exported. Supply the source SHA embedded in the sealed
+recorder to `--source`. Compatible analyzer revisions can ship separately.
 
 ```sh
 python3 tools/trace/correlate.py \
@@ -173,14 +174,16 @@ driver API activity. Additional classes can be required with
 Whole activities inside the verified interval qualify for coverage.
 Clipped events can still appear in the timeline. The summary reports
 filtered and clipped counts and missing classes and device ordinals.
-Input line lengths, launch receipts, per-case input and aggregate host
-inputs are bounded. Host expansion stops at 16,384 records or 256 request
+Raw recorder lines are capped at 2 KiB before JSON parsing. Only defined
+metadata fields enter the health report. Launch receipts, per-case input
+and aggregate host inputs also have bounds. Host expansion stops at 16,384 records or 256 request
 series. Resource exports are limited to the expected GPU list of up to
 eight cards, 2,400 observer samples, 256 observer errors, 128 series and
 260,000 points. Unexpected GPU UUIDs and novel resource labels are counted
 without creating tracks. Perfetto has up to 512 tracks and the streamed
-CSV, JSONL and Perfetto bodies share a 512 MiB output cap. Expansion limits
-report partial evidence with explicit loss metadata.
+CSV, JSONL and Perfetto bodies share a 512 MiB output cap. A fixed 256 KiB
+trailer budget leaves room for final health and file closure. Expansion
+limits report partial evidence with explicit loss metadata.
 
 The new output directory contains `timeline.jsonl`, `timeline.csv`,
 `resources.csv`, `perfetto.json`, a summary and standalone waterfall,
@@ -210,7 +213,9 @@ exact `native-start.json` file. Use `monotonic_ns`, optional
 observed CUPTI `correlation`, `device`, `context` and `stream` to
 bind GPU work. The original activity interval must fit one unique
 window, with no other overlapping window for that binding. Work with
-ambiguous ownership stays unassigned. Precise attribution can use
+ambiguous ownership stays unassigned. Reaching the host row cap with a
+frame sidecar disables window ownership for the capture, since a dropped
+binding may conflict with one that was retained. Precise attribution can use
 engine-owner launch and settle records with this tuple. The first
 hardware capture can proceed with the existing host evidence.
 
