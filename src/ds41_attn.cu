@@ -2,6 +2,7 @@
 #include "ds41_index_warp.hpp"
 #include "ds41_index_prefix.hpp"
 #include "ds41_score_grid.hpp"
+#include "ds41_attn_tree.hpp"
 #include <atomic>
 #include <cmath>
 #include <climits>
@@ -468,8 +469,25 @@ __global__ void k_expand(const int* blocks, const Row* rows, int* entries, int* 
     } else if (!threadIdx.x)
         counts[t] = CAND * 8;
 }
+// Exactly 128 threads. Each warp computes the same 32 partials, then
+// follows the original 16..1 strides. Every thread needs lane zero's sum.
+// The second barrier protects the reads before reuse on the next key.
+__device__ __forceinline__ float attn_tree_sum(float dot) {
+    __shared__ float values[128];
+    const int lane = threadIdx.x & 31;
+    values[threadIdx.x] = dot;
+    __syncthreads();
+    float x = attn_tree_lane(values, lane);
+    __syncthreads();
+#pragma unroll
+    for (int d = 16; d; d /= 2)
+        x += __shfl_down_sync(0xffffffffu, x, d);
+    return __shfl_sync(0xffffffffu, x, 0);
+}
+
 // ds41 WP11: ahead > 0 also reads the ring's rows at positions pos + 1 .. pos + ahead (DSpark's block rows, which every
 // query of the block sees: get_dspark_topk_idxs); the trunk passes 0
+template <bool Tree>
 __global__ void k_attn(const float* q, const float* sinks, const Row* rows, int slots, int ratio, const int* sel,
                        float* part, int heads, int ahead) {
     int t = blockIdx.x, h = blockIdx.y, split = blockIdx.z, d = threadIdx.x;
@@ -493,7 +511,8 @@ __global__ void k_attn(const float* q, const float* sinks, const Row* rows, int 
             v[k] = j < nw ? load(r.ring + id % slots, e) : load(r.compressed[id / PAGE] + id % PAGE, e);
             dot += qv[k] * v[k];
         }
-        float s = sum(dot) * 0.04419417382415922f, nm = fmaxf(m, s), old = expf(m - nm), w = expf(s - nm);
+        float s = (Tree ? attn_tree_sum(dot) : sum(dot)) * 0.04419417382415922f;
+        float nm = fmaxf(m, s), old = expf(m - nm), w = expf(s - nm);
         den = den * old + w;
         for (int k = 0; k < 4; ++k)
             acc[k] = acc[k] * old + w * v[k];
@@ -638,11 +657,14 @@ void candidate_expand(const int* blocks, const Row* r, int* ids, int* n, int T, 
     launched();
 }
 void attention(const float* q, const float* sink, const Row* r, int slots, int ratio, const int* sel, float* part,
-               float* out, int groups, int T, cudaStream_t s) {
+               float* out, int groups, int T, cudaStream_t s, bool tree) {
     shape(T);
     groups_ok(groups);
     need(slots >= 256 && ratio >= 0 && ratio <= 2 && (!ratio || sel), "ds41 attention storage/ratio");
-    k_attn<<<dim3(T, groups * 8, SPLIT), 128, 0, s>>>(q, sink, r, slots, ratio, sel, part, groups * 8, 0);
+    if (tree)
+        k_attn<true><<<dim3(T, groups * 8, SPLIT), 128, 0, s>>>(q, sink, r, slots, ratio, sel, part, groups * 8, 0);
+    else
+        k_attn<false><<<dim3(T, groups * 8, SPLIT), 128, 0, s>>>(q, sink, r, slots, ratio, sel, part, groups * 8, 0);
     k_merge<<<dim3(T, groups * 8), 128, 0, s>>>(part, sink, out, groups * 8);
     launched();
 }
@@ -652,7 +674,7 @@ void attention_window(const float* q, const float* sink, const Row* r, int slots
     shape(T);
     groups_ok(groups);
     need(ahead >= 0 && slots >= 256 && 128 + ahead <= slots, "ds41 attention_window: the window and its rows ahead in the ring");
-    k_attn<<<dim3(T, groups * 8, SPLIT), 128, 0, s>>>(q, sink, r, slots, 0, nullptr, part, groups * 8, ahead);
+    k_attn<false><<<dim3(T, groups * 8, SPLIT), 128, 0, s>>>(q, sink, r, slots, 0, nullptr, part, groups * 8, ahead);
     k_merge<<<dim3(T, groups * 8), 128, 0, s>>>(part, sink, out, groups * 8);
     launched();
 }

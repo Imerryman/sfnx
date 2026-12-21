@@ -77,7 +77,7 @@ constexpr size_t part_floats(int T, int groups) {
 // q/out [T][groups*8][512], sinks [groups*8], selected [T][512] padded -1.
 // ratio=0 ignores compressed data. part holds part_floats(T,groups).
 void attention(const float* q, const float* sinks, const Row*, int ring_slots, int ratio, const int* selected,
-               float* part, float* out, int groups, int T, cudaStream_t);
+               float* part, float* out, int groups, int T, cudaStream_t, bool tree = false);
 // ds41 WP11 (DSpark, SPEC 10.4): window-only attention where each row's pos is its lane's last main position and the
 // ring also holds the lane's block rows at pos + 1 .. pos + ahead: every row attends to ring positions
 // max(0, pos - 127) .. pos + ahead (the block's rows unmasked) and its head's sink. part as attention()'s.

@@ -235,7 +235,7 @@ bin/ds41_probe: tools/ds41_probe.cpp $(DS41_SRC)
 # ds41 WP9a: CUDA is linked only by the stage loader; contract tools remain CPU-only.
 bin/ds41_load_test: tools/ds41_load_test.cpp $(DS41_SRC) src/numa_arena.cpp src/numa_arena.hpp src/quant_host.hpp src/ds41_attn.hpp src/ds41_cold_alloc.hpp src/env.hpp
 	mkdir -p bin && g++-14 -O2 -std=c++17 -Wall -Wextra -pthread $(MODEL_DEFS) -DFNX_NCARD=$(FNX_NCARD) -DFNX_DS41_LOADER -I$(CUDA)/include -o $@ tools/ds41_load_test.cpp src/ds41_model.cpp src/gguf.cpp src/numa_arena.cpp -L$(CUDA)/lib64 -Wl,-rpath,$(CUDA)/lib64 -lcudart
-bin/ds41_contract_test: tools/ds41_contract_test.cpp src/model.hpp src/card_split.hpp src/ple_io.hpp src/env.hpp src/pipe.hpp src/pipe_sched.hpp src/ds41_engram_readers.hpp src/ds41_routed_tiles.hpp src/ds41_index_warp.hpp src/ds41_index_prefix.hpp src/ds41_score_grid.hpp src/ds41_server_pair.hpp src/ds41_admit_overlap.hpp src/ds41_pool_option.hpp src/quant_host.hpp src/xs_units.hpp $(DS41_SRC) $(wildcard data/ds41-layout/*.txt)
+bin/ds41_contract_test: tools/ds41_contract_test.cpp src/model.hpp src/card_split.hpp src/ple_io.hpp src/env.hpp src/pipe.hpp src/pipe_sched.hpp src/ds41_engram_readers.hpp src/ds41_routed_tiles.hpp src/ds41_index_warp.hpp src/ds41_index_prefix.hpp src/ds41_score_grid.hpp src/ds41_attn_tree.hpp src/ds41_server_pair.hpp src/ds41_admit_overlap.hpp src/ds41_pool_option.hpp src/quant_host.hpp src/xs_units.hpp $(DS41_SRC) $(wildcard data/ds41-layout/*.txt)
 	mkdir -p bin && g++-14 -O2 -std=c++17 -Wall -pthread $(MODEL_DEFS) -DFNX_NCARD=$(FNX_NCARD) -DFNX_DIR='"$(CURDIR)"' -o $@ tools/ds41_contract_test.cpp src/ds41_model.cpp src/gguf.cpp
 
 # Model-free expert migration. CI runs the CPU reference and only builds the CUDA copy/order check.
@@ -480,7 +480,7 @@ bin/ds41_ref: tools/ds41_ref.cpp src/ds41_ref.hpp
 # ds41 WP8 attention rules begin
 DS41_ATTN_FLAGS = $(filter-out --use_fast_math,$(NVFLAGS)) --fmad=false -Xcompiler=-Wall,-Wextra
 # Keep the model grids outside fast-math for the engine object as well as the tests.
-build/ds41_attn.o: src/ds41_attn.cu src/ds41_attn.hpp src/ds41_index_warp.hpp src/ds41_index_prefix.hpp $(STAMPS)
+build/ds41_attn.o: src/ds41_attn.cu src/ds41_attn.hpp src/ds41_index_warp.hpp src/ds41_index_prefix.hpp src/ds41_attn_tree.hpp $(STAMPS)
 	mkdir -p build
 	$(NVCC) $(DS41_ATTN_FLAGS) $(PIC) -MD -MF build/ds41_attn.d -c -o $@ $<
 bin/ds41_top_test bin/ds41_attn_test: bin/%: tools/%.cu tools/ds41_attn_test_util.hpp src/ds41_attn.hpp src/ds41_ref.hpp build/ds41_attn.o $(STAMPS)

@@ -1,5 +1,11 @@
 #include "ds41_attn_test_util.hpp"
 #include <cstring>
+// Compare every element, including empty splits and their -infinity maxima.
+static void same_bits(const Buf<float>& a, const Buf<float>& b, const char* what) {
+    const auto x = a.get(), y = b.get();
+    require(x.size() == y.size() && !std::memcmp(x.data(), y.data(), x.size()*sizeof(float)), what);
+}
+
 void grids() {
     auto x = randoms(4096, 12);
     std::fill(x.begin() + 32, x.begin() + 64, 0.f);
@@ -314,17 +320,23 @@ void caches_and_attention(int ratio) {
         }
         Buf<float> dq(q), ds(sink), part(da::part_floats(T, groups)), out(T * heads * 512);
         Buf<int> se(select);
-        // Capture the attention split/merge with device-resident lane descriptors.
+        Buf<float> fast_part(part.n), fast_out(out.n);
+        // Capture both paths. Use disjoint buffers initialized differently.
+        check(cudaMemset(fast_part.p, 0xa5, fast_part.n * sizeof(float)));
+        check(cudaMemset(fast_out.p, 0xa5, fast_out.n * sizeof(float)));
         cudaStream_t stream;
         check(cudaStreamCreate(&stream));
         cudaGraph_t graph;
         cudaGraphExec_t exec;
         check(cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal));
         da::attention(dq.p, ds.p, rq.p, SLOTS, ratio, se.p, part.p, out.p, groups, T, stream);
+        da::attention(dq.p, ds.p, rq.p, SLOTS, ratio, se.p, fast_part.p, fast_out.p, groups, T, stream, true);
         check(cudaStreamEndCapture(stream, &graph));
         check(cudaGraphInstantiate(&exec, graph, 0));
         check(cudaGraphLaunch(exec, stream));
         check(cudaStreamSynchronize(stream));
+        same_bits(part, fast_part, "attention tree split graph");
+        same_bits(out, fast_out, "attention tree merge graph");
         auto got = out.get();
         std::vector<float> expect;
         bool dense_all = true;
@@ -380,6 +392,12 @@ void caches_and_attention(int ratio) {
             }
             close(got, dense_expect, 3e-6, 2e-5, "independent dense oracle");
         }
+        // Reuse the captured graph with changed query values.
+        dq.put(randoms(q.size(), .67f));
+        check(cudaGraphLaunch(exec, stream));
+        check(cudaStreamSynchronize(stream));
+        same_bits(part, fast_part, "attention tree split replay");
+        same_bits(out, fast_out, "attention tree merge replay");
         check(cudaGraphExecDestroy(exec));
         check(cudaGraphDestroy(graph));
         check(cudaStreamDestroy(stream));
@@ -442,6 +460,10 @@ void stale_selection(int ratio) {
         sink[h] = h == 0 ? 2.f : float(h - 4); // near the row scores, so rows still carry weight
     Buf<float> dq(q), ds(sink), part(da::part_floats(TQ, 1)), out(TQ * heads * 512);
     da::attention(dq.p, ds.p, rq.p, SLOTS, ratio, se.p, part.p, out.p, 1, TQ, 0);
+    Buf<float> fast_part(part.n), fast_out(out.n);
+    da::attention(dq.p, ds.p, rq.p, SLOTS, ratio, se.p, fast_part.p, fast_out.p, 1, TQ, 0, true);
+    same_bits(part, fast_part, "stale selection split tree");
+    same_bits(out, fast_out, "stale selection merged tree");
     auto got = out.get();
     auto hist = ring.get();
     auto gc = c.get();
@@ -512,6 +534,10 @@ void wrap_and_replay() {
     std::vector<float> sinks(8, 0);
     Buf<float> dq(q), ds(sinks), part(da::part_floats(1, 1)), out(4096);
     da::attention(dq.p, ds.p, rr.p + 259, S, 0, nullptr, part.p, out.p, 1, 1, 0);
+    Buf<float> fast_part(part.n), fast_out(out.n);
+    da::attention(dq.p, ds.p, rr.p + 259, S, 0, nullptr, fast_part.p, fast_out.p, 1, 1, 0, true);
+    same_bits(part, fast_part, "window only split tree");
+    same_bits(out, fast_out, "window only merged tree");
     std::vector<dr::Vec> all;
     for (int p = 132; p <= 259; ++p) {
         all.emplace_back(w.begin() + p * 512, w.begin() + (p + 1) * 512);

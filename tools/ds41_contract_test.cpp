@@ -10,6 +10,7 @@
 #include "../src/ds41_index_warp.hpp"
 #include "../src/ds41_index_prefix.hpp"
 #include "../src/ds41_score_grid.hpp"
+#include "../src/ds41_attn_tree.hpp"
 #include "../src/ds41_server_pair.hpp"
 #include "../src/ds41_admit_overlap.hpp"
 #include "../src/pipe.hpp"
@@ -709,6 +710,51 @@ void test_paired_server() {
     }
 }
 
+void test_attn_tree() {
+    namespace da = fnx::ds41_attn;
+    const char* key = "FNX_DS41_ATTN_TREE";
+    unsetenv(key);
+    ++checks;
+    if (da::attn_tree_option()) failed("attention tree default");
+    for (const char* value : {"0", "1", "", " 1", "1x", "4294967297", "2", "-1"}) {
+        setenv(key, value, 1);
+        ++checks;
+        bool accepted = false, enabled = false;
+        try {
+            enabled = da::attn_tree_option();
+            accepted = true;
+        } catch (const std::runtime_error& e) {
+            if (!std::strstr(e.what(), key)) failed("attention tree diagnostic");
+        }
+        const bool want = !std::strcmp(value, "1");
+        if (accepted != (want || !std::strcmp(value, "0")) || enabled != want) failed("attention tree option");
+    }
+    unsetenv(key);
+    // All basis columns, then cancellation, exponent variation and signed zero.
+    // Compare each live intermediate to the shared-memory reduction. The four
+    // warps start with identical lane values and broadcast the same root.
+    for (int row = 0; row < 512; ++row) {
+        float input[128], baseline[128], warp[32];
+        for (int i = 0; i < 128; ++i) {
+            float x = std::ldexp(float((row * 19 + i * 17) % 37 - 18), (i * 7 + row * 11) % 61 - 30);
+            if (row < 128) x = i == row ? 1.f : 0.f;
+            else if (row == 128) x = -0.f;
+            else if (row == 129) x = i == 0 ? 1e20f : i == 32 ? 1.f : i == 64 ? -1e20f : 0.f;
+            input[i] = baseline[i] = x;
+        }
+        for (int lane = 0; lane < 32; ++lane) warp[lane] = da::attn_tree_lane(input, lane);
+        for (int d = 64; d; d /= 2) {
+            for (int i = 0; i < d; ++i) baseline[i] += baseline[i+d];
+            if (d < 32)
+                for (int i = 0; i < d; ++i) warp[i] += warp[i+d];
+            if (d <= 32) {
+                ++checks;
+                if (std::memcmp(warp, baseline, d*sizeof(float))) failed("attention tree order");
+            }
+        }
+    }
+}
+
 void test_score_grid() {
     namespace da = fnx::ds41_attn;
     const char* key = "FNX_DS41_SCORE_GRID";
@@ -1242,6 +1288,7 @@ int main() {
         test_index_warp();
         test_index_prefix();
         test_score_grid();
+        test_attn_tree();
         test_paired_server();
         test_admission_progress();
         test_admit_overlap();
