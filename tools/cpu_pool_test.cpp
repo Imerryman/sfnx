@@ -23,6 +23,7 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <cerrno>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -394,6 +395,17 @@ void test_slots(NumaArena& A) {
 }
 
 void test_paced_touch(int node) {
+    const auto partial = placement_status({1, 0, -ENOENT, -EBUSY, -EFAULT, -EBUSY}, 1);
+    if (partial.checked || partial.ok() || partial.pages != 6 || partial.on_node != 1 || partial.elsewhere != 1 ||
+        partial.absent != 1 || partial.unknown != 3 || partial.detail.find("err" + std::to_string(EBUSY) + "=2 ") == std::string::npos)
+        fail("mixed page statuses or raw error histogram");
+    const auto errors = placement_status({-EFAULT, -EACCES, -1, std::numeric_limits<int>::min()}, 0);
+    if (errors.checked || errors.ok() || errors.unknown != 4 || errors.absent) fail("all page errors");
+    const auto absent = placement_status({-ENOENT, -ENOENT}, 0);
+    if (!absent.checked || absent.ok() || absent.absent != 2 || absent.unknown) fail("confirmed absence");
+    if (!placement_status({1, 1}, 1).ok() || placement_status({}, 1).checked || placement_status({0, 1}, 1).ok())
+        fail("local, empty or remote status");
+    if (!fails) ok("move_pages status accounting: local, remote, absent, unknown and raw errors");
     using fnx::ds41::cold_alloc_options;
     const char* var = "FNX_DS41_PACED_TOUCH";
     const bool had = std::getenv(var) != nullptr;

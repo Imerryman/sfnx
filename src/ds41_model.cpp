@@ -1555,8 +1555,8 @@ std::unique_ptr<cpu::NumaArena> fill_cold(const LoadPlan& p, const Gguf& g, int 
         for (int i = 0; i < arena->parts(); ++i) {
             const auto pm = arena->placement(i, 4096);
             std::fprintf(stderr, "ds41: paced part %d node %d before fill: checked=%d pages=%zu local=%zu remote=%zu "
-                                 "absent=%zu (%s: %s)\n", i, arena->node(i), (int) pm.checked, pm.pages, pm.on_node,
-                         pm.elsewhere, pm.absent, pm.method.c_str(), pm.detail.c_str());
+                                 "absent=%zu unknown=%zu (%s: %s)\n", i, arena->node(i), (int) pm.checked, pm.pages, pm.on_node,
+                         pm.elsewhere, pm.absent, pm.unknown, pm.method.c_str(), pm.detail.c_str());
         }
     }
     for (int l = st.lo; l < st.hi; ++l) {

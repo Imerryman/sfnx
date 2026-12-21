@@ -276,6 +276,27 @@ void node_free(NodeMem& m) {
     m.bytes = 0;
 }
 
+Placement placement_status(const std::vector<int>& status, int node) {
+    Placement r;
+    r.method = "move_pages";
+    r.pages = status.size();
+    std::map<int, size_t> per;
+    for (const int s : status) {
+        // move_pages(2): only -ENOENT confirms absence. Even -EFAULT can mean a shared zero page.
+        if (s == -ENOENT) ++r.absent;
+        else if (s < 0) ++r.unknown;
+        else if (s == node) ++r.on_node;
+        else ++r.elsewhere;
+        ++per[s];
+    }
+    r.checked = r.pages > 0 && !r.unknown;
+    std::ostringstream d;
+    for (const auto& kv : per)
+        d << (kv.first >= 0 ? "N" + std::to_string(kv.first) : "err" + std::to_string(-(long long) kv.first)) << "=" << kv.second << " ";
+    r.detail = d.str() + "(of " + std::to_string(r.pages) + " sampled pages)";
+    return r;
+}
+
 Placement placement(const void* p, size_t bytes, int node, size_t samples) {
     Placement r;
     if (!p || bytes == 0) {
@@ -291,20 +312,9 @@ Placement placement(const void* p, size_t bytes, int node, size_t samples) {
     for (size_t i = 0; i < n; ++i) pg[i] = (void*) (a + (n > 1 ? (pages - 1) * i / (n - 1) : 0) * 4096);
     const long rc = syscall(SYS_move_pages, 0, (unsigned long) n, pg.data(), nullptr, st.data(), 0);
     if (rc == 0) {
-        r.checked = true;
-        r.method = "move_pages";
-        std::map<int, size_t> per;
-        for (size_t i = 0; i < n; ++i) {
-            ++r.pages;
-            if (st[i] == node) ++r.on_node;
-            else if (st[i] >= 0) ++r.elsewhere;
-            else ++r.absent;
-            ++per[st[i]];
-        }
-        std::ostringstream d;
-        for (const auto& kv : per) d << (kv.first >= 0 ? "N" + std::to_string(kv.first) : "err" + std::to_string(-kv.first)) << "=" << kv.second << " ";
-        r.detail = d.str() + "(of " + std::to_string(n) + " sampled pages)";
-        return r;
+        Placement samples_seen = placement_status(st, node);
+        samples_seen.huge_bytes = r.huge_bytes;
+        return samples_seen;
     }
     const std::string mp_err = std::strerror(errno);
     // the mapping's per-node counts instead (all its pages, of its VMAs: approximate when a VMA reaches past the range)
@@ -349,8 +359,8 @@ Placement placement(const void* p, size_t bytes, int node, size_t samples) {
         (kv.first == node ? r.on_node : r.elsewhere) += kv.second;
         d << "N" << kv.first << "=" << kv.second << " ";
     }
-    r.absent = pages > r.pages ? pages - r.pages : 0;
-    if (r.pages == 0) r.checked = false;
+    r.unknown = pages > r.pages ? pages - r.pages : 0;
+    if (r.pages == 0 || r.unknown) r.checked = false;
     r.detail = d.str() + "(4 KiB pages)";
     return r;
 }

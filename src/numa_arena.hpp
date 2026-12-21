@@ -70,11 +70,13 @@ struct Placement {
     size_t pages = 0;            // counted
     size_t on_node = 0;          // on the expected node
     size_t elsewhere = 0;        // on another node
-    size_t absent = 0;           // not faulted in
+    size_t absent = 0;           // move_pages reported -ENOENT
+    size_t unknown = 0;          // individual query errors or pages not accounted for by the VMA counts
     size_t huge_bytes = 0;       // backed by huge pages (smaps AnonHugePages + hugetlb)
     std::string detail;          // the per-node counts as read
-    bool ok() const { return checked && pages > 0 && on_node == pages; }
+    bool ok() const { return checked && pages > 0 && !unknown && !absent && on_node == pages; }
 };
+Placement placement_status(const std::vector<int>& status, int node);   // successful move_pages query
 Placement placement(const void* p, size_t bytes, int node, size_t samples = 65536);
 
 // ---------------------------------------------------------------- expert shapes
