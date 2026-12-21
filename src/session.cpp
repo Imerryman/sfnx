@@ -1,5 +1,8 @@
 #include "session.hpp"
 #include "env.hpp"
+#if FNX_DS41
+#include "ds41_prompt_pipeline.hpp"
+#endif
 
 #include <algorithm>
 #include <cmath>
@@ -250,6 +253,20 @@ void Session::read(const std::vector<int>& prompt, GenStats& st, const std::func
     cps.push_back(body);
     size_t pos = at;
     for (size_t end : cps) {
+#if FNX_DS41
+        // Let the existing non-interruptible path see just two complete
+        // windows. Never cross a checkpoint. Only report a committed prefix,
+        // even when the next progress call immediately yields this lane.
+        while (hints.pair_prompt && progress && hints.images.empty() &&
+               end - pos >= ds41::PROMPT_PAIR_ROWS && e_.can_pair_prompt()) {
+            const size_t next = pos + ds41::PROMPT_PAIR_ROWS;
+            e_.prefill(std::vector<int>(prompt.begin() + pos, prompt.begin() + next), prompt[next]);
+            if (e_.in_flight() || e_.lane() != lane_ || e_.pos() != int(next))
+                throw std::runtime_error("ds41: prompt pair did not settle on the reading lane");
+            pos = next;
+            progress(int(pos), n);
+        }
+#endif
         if (end > pos) {
             std::vector<int> seg(prompt.begin() + pos, prompt.begin() + end);
 #if FNX_DS41

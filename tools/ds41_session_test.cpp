@@ -47,6 +47,14 @@ struct Script {
     bool empty_block = false;
 } script;
 
+// Only this exercise scripts chunk boundaries and checkpoint contents.
+// All other tests retain their simple prefill and reject checkpoint saves.
+struct PromptExercise {
+    bool active = false, capable = true, leave_ticket = false;
+    int outstanding = 0;
+    std::vector<int> pair_starts, checkpoints;
+} prompt_test;
+
 struct BatchWindow {
     std::vector<int> lanes, counts, rows;
     bool finished = false;
@@ -87,7 +95,31 @@ void Engine::reset() {
     pos_ = 0;
 }
 
-void Engine::prefill(const std::vector<int>& tokens, int) {
+bool Engine::can_pair_prompt() const {
+    return prompt_test.active && prompt_test.capable && !on_prefill_chunk && !on_prefill_submitted && !dump;
+}
+int Engine::in_flight() const { return prompt_test.outstanding; }
+
+void Engine::prefill(const std::vector<int>& tokens, int after) {
+    if (prompt_test.active) {
+        require(tokens.front() == pos_ + 1 && after == pos_ + int(tokens.size()) + 1, "wrong segment or seed");
+        if (!on_prefill_chunk) {
+            require(tokens.size() == 64 && can_pair_prompt() && !in_flight(), "bad pair submission");
+            prompt_test.pair_starts.push_back(pos_);
+            history_.insert(history_.end(), tokens.begin(), tokens.end());
+            pos_ += int(tokens.size());
+            prompt_test.outstanding = int(prompt_test.leave_ticket);
+            return;
+        }
+        for (size_t i = 0; i < tokens.size();) {
+            const int n = ds41::prompt_chunk(tokens.size() - i, 32);
+            history_.insert(history_.end(), tokens.begin() + i, tokens.begin() + i + n);
+            pos_ += n;
+            i += n;
+            on_prefill_chunk(int(i));
+        }
+        return;
+    }
     if (on_prefill_submitted) {
         // The real Session supplies the callback. Script a submission hook
         // that drains no decoder ticket, including the final short chunk.
@@ -188,9 +220,19 @@ std::vector<std::vector<int>> Engine::held_layouts(const std::vector<int>&) cons
 
 bool Engine::ngram_reads_ahead() const { return false; }
 void Engine::ngram_prefetch(const std::vector<int>&) const { throw std::logic_error("unexpected n-gram prefetch"); }
-std::shared_ptr<Engine::SeqState> Engine::save_state(bool) { throw std::logic_error("unexpected save_state"); }
+Engine::SeqState::~SeqState() = default;
+std::shared_ptr<Engine::SeqState> Engine::save_state(bool kv) {
+    if (!prompt_test.active || kv || in_flight()) throw std::logic_error("unexpected save_state");
+    auto saved = std::make_shared<SeqState>();
+    saved->tokens = history_;
+    prompt_test.checkpoints.push_back(pos_);
+    return saved;
+}
 void Engine::load_state(const SeqState&) { throw std::logic_error("unexpected load_state"); }
-size_t Engine::SeqState::total() const { throw std::logic_error("unexpected state size"); }
+size_t Engine::SeqState::total() const {
+    if (!prompt_test.active) throw std::logic_error("unexpected state size");
+    return tokens.size() * sizeof(int);
+}
 int Engine::draft(int, bool, int, const std::vector<int>&, int, const Penalties::Row*, bool) {
     throw std::logic_error("unexpected MTP draft");
 }
@@ -200,6 +242,92 @@ std::vector<std::vector<std::pair<float, int>>> Engine::top_tokens(int, const Pe
 }  // namespace fnx
 
 namespace {
+void test_idle_prompt_pairs() {
+    script.name = "idle text pairs";
+    const char* flag = "FNX_DS41_SERVER_PROMPT_PAIRS";
+    unsetenv(flag);
+    require(!ds41::server_prompt_pairs_option(false, true, 2), "new server mode must default off");
+    setenv(flag, "0", 1);
+    require(!ds41::server_prompt_pairs_option(false, true, 2), "off requires no capabilities");
+    auto rejected = [&](const char* value, bool capable, bool overlap, int stride) {
+        setenv(flag, value, 1);
+        try { ds41::server_prompt_pairs_option(capable, overlap, stride); }
+        catch (const std::runtime_error&) { return true; }
+        return false;
+    };
+    for (const char* value : {"", "-1", "2", "1x"})
+        require(rejected(value, true, false, 1), "accepted invalid prompt pair setting");
+    require(rejected("1", false, false, 1) && rejected("1", true, true, 1) &&
+            rejected("1", true, false, 2), "accepted unsupported server mode");
+    require(ds41::server_prompt_pairs_option(true, false, 1), "server pair opt-in");
+    unsetenv(flag);
+    struct Slot { bool decoding = false, paused = false; };
+    std::vector<Slot> slots(6);
+    require(ds41::idle_text_prompt(true, false, slots) && !ds41::idle_text_prompt(false, false, slots)
+            && !ds41::idle_text_prompt(true, true, slots), "wrong text or image eligibility");
+    for (auto& slot : slots) {
+        slot.decoding = true;
+        require(!ds41::idle_text_prompt(true, false, slots), "decoder must keep ordinary cadence");
+        slot = {false, true};
+        require(!ds41::idle_text_prompt(true, false, slots), "paused slot must keep ordinary cadence");
+        slot = {};
+    }
+    std::vector<int> input;
+    for (int i = 1; i <= 166; ++i) input.push_back(i);
+    struct Interrupt {};
+    for (int scenario = 0; scenario < 7; ++scenario) {
+        prompt_test = {};
+        prompt_test.active = true;
+        prompt_test.capable = scenario != 1;
+        prompt_test.leave_ticket = scenario == 6;
+        Model model("");
+        Engine engine(model, 256);
+        if (scenario == 2) engine.dump = [](auto&&...) {};
+        Session session(engine, 3, 3, {eos}, 248045, scenario == 3 ? 8192 : 0);
+        GenStats stats;
+        ReadHints hints;
+        hints.pair_prompt = scenario != 0;
+        if (scenario == 3) hints.keep = 70;
+        std::vector<int> seen;
+        auto progress = [&](int done, int total) {
+            require(engine.pos() == done && !engine.in_flight() && total == 166 &&
+                    std::vector<int>(input.begin(), input.begin()+done) == engine.history(),
+                    "progress before drain or wrong prefix");
+            seen.push_back(done);
+            if (scenario == 4 && done == 64 && seen.size() == 1) throw Interrupt{};
+        };
+        if (scenario == 6) {
+            bool fatal = false;
+            try { session.read(input, stats, progress, hints); }
+            catch (const std::runtime_error& e) { fatal = std::string(e.what()).find("did not settle") != std::string::npos; }
+            require(fatal && seen.empty(), "reported progress with a live ticket");
+            continue;
+        }
+        if (scenario == 4) {
+            bool interrupted = false;
+            try { session.read(input, stats, progress, hints); }
+            catch (const Interrupt&) { interrupted = true; }
+            require(interrupted && engine.pos() == 64 && !engine.on_prefill_chunk, "interrupted pair not drained");
+        }
+        session.read(input, stats, progress, hints);
+        require(!engine.on_prefill_chunk && stats.reused == (scenario == 4 ? 64 : 0) && engine.pos() == 165,
+                "prefix reuse or callback cleanup");
+        if (scenario <= 2) {
+            require(prompt_test.pair_starts.empty() && seen == std::vector<int>({32,64,96,128,160,165}),
+                    "ordinary prefill cadence changed");
+        } else if (scenario == 3) {
+            require(prompt_test.pair_starts == std::vector<int>({0,70}) &&
+                    seen == std::vector<int>({64,70,134,150,165}) &&
+                    prompt_test.checkpoints == std::vector<int>({70}), "crossed checkpoint or misplaced tail");
+        } else {
+            require(prompt_test.pair_starts == std::vector<int>({0,64}) &&
+                    seen == std::vector<int>({64,128,160,165}), "pair or tail progress");
+        }
+    }
+    prompt_test = {};
+    std::puts("DS41 idle prompt pairs, 6-slot refusals, checkpoint, interrupt, reuse, tail and drain: PASS");
+}
+
 void test_declined_prompt_submission() {
     script.name = "submission hook without user progress";
     for (const char* name : {"FNX_GRAPH_SLOTS", "FNX_DS41_PREFILL", "FNX_DS41_ADMIT_OVERLAP"})
@@ -561,6 +689,7 @@ int main() {
     try {
         if (setenv("FNX_BLOCK_CONF", "0.7", 1) != 0) throw std::runtime_error("cannot set test block threshold");
         test_declined_prompt_submission();
+        test_idle_prompt_pairs();
         int failures = 0;
         require(unsetenv("FNX_DS41_BATCH_VERIFY_MS") == 0 && setenv("FNX_BATCH_FIXED", "5", 1) == 0,
                 "could not configure batch test");
