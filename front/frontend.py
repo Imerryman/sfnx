@@ -15,6 +15,7 @@ and the formats change often; the engine boundary is token ids in, text deltas o
 """
 from __future__ import annotations
 
+import functools
 import json
 import logging
 import os
@@ -435,6 +436,35 @@ THINK_MARKS = {v: k for k, v in LITERAL_TAGS.items()}
 CONTROL_MARK0 = 0xF0E10      # the control tokens' marks start here, clear of the two sets above
 
 
+class LiteralTags(dict):
+    """Texts and their marks, with a way to find which of them a text holds that does not search it for each: DeepSeek's
+    pack has 1,291 of them, and a conversation of 130K tokens goes through here again every turn.  By the first two
+    characters of the texts (nearly all of DeepSeek's share theirs), the lengths there are and the texts themselves."""
+
+    @functools.cached_property
+    def by_start(self) -> dict[str, tuple[list[int], set[str]]]:
+        out = {}
+        for tag in self:
+            lengths, tags = out.setdefault(tag[:2], (set(), set()))
+            lengths.add(len(tag))
+            tags.add(tag)
+        return {start: (sorted(lengths), tags) for start, (lengths, tags) in out.items()}
+
+    def inside(self, text: str, first: bool = False) -> set[str]:
+        """The tags `text` holds (`first`: one of them is enough)."""
+        found = set()
+        for start, (lengths, tags) in self.by_start.items():
+            i = text.find(start)
+            while i >= 0:
+                for n in lengths:
+                    if text[i:i + n] in tags:
+                        found.add(text[i:i + n])
+                        if first:
+                            return found
+                i = text.find(start, i + 1)
+        return found
+
+
 def literal_tags(controls) -> dict[str, str]:
     """LITERAL_TAGS plus a mark for each control token's text (`controls`: the tokenizer's CONTROL literals,
     <|im_start|>, <|im_end|>, <|endoftext|>, ...).  The rendered prompt is encoded with those literals parsed, so one
@@ -442,10 +472,15 @@ def literal_tags(controls) -> dict[str, str]:
     first, as the tokenizer matches them: a literal inside a longer one is not marked before it."""
     tags = {**LITERAL_TAGS, **{c: chr(CONTROL_MARK0 + k) for k, c in enumerate(c for c in controls
                                                                                 if c not in LITERAL_TAGS)}}
-    return dict(sorted(tags.items(), key=lambda t: -len(t[0])))
+    return LiteralTags(sorted(tags.items(), key=lambda t: -len(t[0])))
 
 
 def _mark(text: str, tags: dict[str, str] = LITERAL_TAGS) -> str:
+    if isinstance(tags, LiteralTags):   # a tag that is not there now is not there after another's mark took its place
+        held = tags.inside(text)
+        if not held:
+            return text
+        tags = {tag: mark for tag, mark in tags.items() if tag in held}
     for tag, mark in tags.items():
         text = text.replace(tag, mark)
     return text
@@ -463,7 +498,7 @@ def _mark_deep(v, tags: dict[str, str] = LITERAL_TAGS):
 
 def _has_tag(v, tags: dict[str, str] = LITERAL_TAGS) -> bool:
     if isinstance(v, str):
-        return any(tag in v for tag in tags)
+        return bool(tags.inside(v, first=True)) if isinstance(tags, LiteralTags) else any(tag in v for tag in tags)
     if isinstance(v, dict):
         return any(_has_tag(x, tags) for x in v.values())
     if isinstance(v, list):
@@ -520,7 +555,7 @@ def mark_think_literals(messages: list[dict], tools: list[dict] | None, tags: di
     if not _has_tag(messages, tags) and not _has_tag(tools, tags):
         return messages, tools, False
     out = []
-    own = {t: v for t, v in tags.items() if t not in TOOL_LITERAL_TAGS}     # what an assistant message keeps as written
+    own = LiteralTags((t, v) for t, v in tags.items() if t not in TOOL_LITERAL_TAGS)     # what an assistant message keeps as written
     for m in messages:
         m = dict(m)
         content = m.get("content")
@@ -544,11 +579,24 @@ def mark_think_literals(messages: list[dict], tools: list[dict] | None, tags: di
 _THINK_MARK_RE = re.compile("|".join(THINK_MARKS))
 
 
+def _any_of(chars) -> str:
+    """A pattern for one of `chars` as the ranges they make up.  The marks are consecutive characters, so that is a comparison or two at
+    each place of a prompt, where alternatives, or a class of single characters this high up, are each tried there: a second for 450 KB
+    with DeepSeek's 1,291."""
+    runs = []
+    for c in sorted(map(ord, chars)):
+        if runs and c == runs[-1][1] + 1:
+            runs[-1][1] = c
+        else:
+            runs.append([c, c])
+    return "[" + "".join(f"\\U{a:08x}-\\U{b:08x}" for a, b in runs) + "]"
+
+
 def unmark_think_literals(prompt: str, tags: dict[str, str] = LITERAL_TAGS) -> tuple[str, list[tuple[int, int]]]:
     """The rendered prompt with THINK_TAGS' marks turned back into the tags' text, and the (start, end) spans of those
     tags in it: the server encodes them as ordinary text (the tokenizer's encode_plain_spans)."""
     marks = THINK_MARKS if tags is LITERAL_TAGS else {v: k for k, v in tags.items()}
-    mark_re = _THINK_MARK_RE if tags is LITERAL_TAGS else re.compile("|".join(map(re.escape, marks)))
+    mark_re = _THINK_MARK_RE if tags is LITERAL_TAGS else re.compile(_any_of(marks))
     out, spans, pos, n = [], [], 0, 0
     for m in mark_re.finditer(prompt):
         out.append(prompt[pos:m.start()])
