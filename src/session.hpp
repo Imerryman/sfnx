@@ -102,10 +102,14 @@ public:
     int lane() const { return lane_; }
     // the prompt (at least one token): every token but the last is read, starting from the longest usable cached state
     // (the live sequence when the prompt extends it, else a checkpoint at a message boundary, of the live sequence or
-    // of a parked one); the last goes through generate()'s first window. progress(done, total) after each read chunk.
+    // of a parked one); the last goes through generate()'s first window, and before it up to FNX_READ_TAIL tokens that
+    // would be a prompt pass of their own (unread()). progress(done, total) after each read chunk.
     // Refused (no pool pages or context for it): the engine holds the rows read so far, as after a progress that throws
     void read(const std::vector<int>& prompt, GenStats& st, const std::function<void(int, int)>& progress = {},
               const ReadHints& hints = {});
+    // the prompt's tokens the engine does not hold after a read(), its last always among them: the first window's rows,
+    // for a caller that runs that window itself in place of generate()
+    std::vector<int> unread() const { return std::vector<int>(prompt_.begin() + (long) e_.lane_pos(lane_), prompt_.end()); }
     CacheStats cache_stats() const;
     // the conversation to host memory (when the cache has room and it is long enough) and the lane emptied: its K/V
     // pages go back to the pool

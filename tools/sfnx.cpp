@@ -1052,18 +1052,24 @@ struct Server {
             sl.idle_since = std::chrono::steady_clock::now();
             return;
         }
-        // the first token: the prompt's last through a window of this lane alone
+        // the first token: the prompt's last through a window of this lane alone, with what the read left before it
         const auto t1 = std::chrono::steady_clock::now();
-        const std::vector<int> o = e.step({sl.lane}, {r.ids.back()});
+        const std::vector<int> first = s.unread();
+        const int rows = (int) first.size(), p0 = e.lane_pos(sl.lane);
+        const std::vector<int> o = rows == 1 ? e.step({sl.lane}, first) : e.verify_rows({sl.lane}, {rows}, first);
         sl.s = r.s;
         sl.rng.seed(r.s.seed ? *r.s.seed : std::random_device{}());
         sl.recent = tail(r.ids, std::max(1, r.s.pen_last_n));
-        int tok = o[0];
+        int tok = o.back();
         if (r.s.temperature > 0.f) {
             fnx::Engine::Penalties pen;
-            if (fnx::penalizes(r.s)) pen.rows.push_back(fnx::penalty_row(sl.recent, r.s));
-            tok = fnx::sample_token(e.top_tokens(1, pen)[0], r.s, sl.rng);
+            if (fnx::penalizes(r.s)) {
+                pen.rows.resize((size_t) rows);   // only the last row picks
+                pen.rows.back() = fnx::penalty_row(sl.recent, r.s);
+            }
+            tok = fnx::sample_token(e.top_tokens(rows, pen).back(), r.s, sl.rng);
         }
+        if (rows > 1) e.commit_rows({rows});
         say("T " + std::to_string(tok));
         st.generated = 1;
         st.decode_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t1).count();
@@ -1084,6 +1090,7 @@ struct Server {
             std::vector<int> ctx(r.ids);
             ctx.push_back(tok);
             sl.bl.start(sl.lane, r.s, sl.rng, std::move(ctx));
+            if (rows > 1) dec->open(sl.bl, first, p0);
         }
         sl.t0 = t1;
         int busy = 0;

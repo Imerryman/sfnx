@@ -111,6 +111,24 @@ int BatchDecoder::draft_one(BatchLane& L, int T, bool from_main, int src_row, co
     return d;
 }
 
+void BatchDecoder::open(BatchLane& L, const std::vector<int>& rows, int p0) {
+    if (mode_ != BatchDrafts::mtp || rows.empty()) return;
+    if (!L.drafts.empty() || L.ctx.empty()) throw std::runtime_error("batch decoder: open a lane just started");
+    std::vector<int> next(rows.begin() + 1, rows.end());   // the token after each row
+    next.push_back(L.ctx.back());
+    std::vector<int> pen_seq;
+    if (pen_drafts_ && penalizes(L.s)) pen_seq = tail(L.ctx, L.s.pen_last_n);
+    const int was = e_.lane();
+    e_.use_lane(L.lane);
+    Dist q;
+    const int d = draft_one(L, (int) rows.size(), true, 0, next, p0, pen_seq, q);
+    e_.use_lane(was);
+    L.drafts = {d};
+    L.qs = {std::move(q)};
+    L.chain = true;
+    ++L.chains;
+}
+
 // the window's rows from its lanes as they stand (window, launch); limit: each lane's room (window's; null: launch's,
 // checked when it settles)
 void BatchDecoder::prepare(const std::vector<BatchLane*>& lanes, const std::vector<int>* limit, Pending& p) const {

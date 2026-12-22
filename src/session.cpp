@@ -28,6 +28,17 @@ constexpr size_t MAX_CKPTS = 6;     // checkpoints kept per conversation
 double ms_since(std::chrono::steady_clock::time_point t0) {
     return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
 }
+// FNX_READ_TAIL=N (0, off, to MAXT - 1): a prompt's last tokens, N at most, that a read would give a pass of their own go
+// in the first window instead, before its last token. A chat's turn ends in the assistant's opening (3 to 9 tokens past
+// the checkpoint at its boundary): every layer once more for them, 60 to 130 ms on four V100s, against ~1.5 ms a row
+int read_tail() {
+    static const int n = [] {
+        const long long v = env_int("FNX_READ_TAIL", 0);
+        if (v < 0 || v > MAXT - 1) throw std::runtime_error("FNX_READ_TAIL: 0 to " + std::to_string(MAXT - 1) + ", got " + std::to_string(v));
+        return (int) v;
+    }();
+    return n;
+}
 }  // namespace
 
 double Dist::prob(int id) const {
@@ -250,6 +261,9 @@ void Session::read(const std::vector<int>& prompt, GenStats& st, const std::func
     cps.push_back(body);
     size_t pos = at;
     for (size_t end : cps) {
+        if (end == body && end - pos <= (size_t) read_tail() &&
+            std::none_of(prompt.begin() + (long) pos, prompt.end(), [](int t) { return t >= Engine::IMAGE_TOK; }))
+            break;   // the first window's (unread())
         if (end > pos) {
             std::vector<int> seg(prompt.begin() + pos, prompt.begin() + end);
             e_.on_prefill_chunk = [&, pos](int done) {
@@ -458,6 +472,8 @@ Finish Session::generate(int max_new, const Sampling& s, const std::function<voi
     timing_ = &st;
     std::vector<int> ctx(prompt_);   // every token so far, the next window's first row last
     int x = prompt_.back();
+    std::vector<int> tail = unread();   // the first window's rows before x: the prompt's (read()), kept whatever they predict
+    tail.pop_back();
     std::vector<int> drafts;
     std::vector<Dist> qs;   // per draft, the distribution it was drawn from; empty: a fixed draft (lookup, argmax)
     bool mtp_round = false;   // the drafts are an MTP chain (its acceptance feeds chain_len)
@@ -483,10 +499,11 @@ Finish Session::generate(int max_new, const Sampling& s, const std::function<voi
             break;
         }
         // drafts that would run past the context are cut; a window must fit at least its first row
-        const int room = e_.max_ctx() - e_.pos() - 1;
+        const int h = (int) tail.size(), room = e_.max_ctx() - e_.pos() - h - 1;
         if (room < 0) break;
         if ((int) drafts.size() > room) drafts.resize(room), qs.resize(room);
-        std::vector<int> rows{x};
+        std::vector<int> rows(tail);
+        rows.push_back(x);
         rows.insert(rows.end(), drafts.begin(), drafts.end());
         const int p = e_.pos();
         const auto tv = std::chrono::steady_clock::now();
@@ -494,7 +511,7 @@ Finish Session::generate(int max_new, const Sampling& s, const std::function<voi
         st.verify_ms += ms_since(tv);
         st.verify_gpu_ms += e_.last_gpu_ms;
         st.launch_ms += e_.last_launch_ms;
-        int n = 1;
+        int n = h + 1;   // rows that stand: the prompt's and x, then the drafts
         if (!sample) {
             while (n < (int) rows.size() && rows[n] == o[n - 1]) ++n;
         } else {
@@ -505,17 +522,18 @@ Finish Session::generate(int max_new, const Sampling& s, const std::function<voi
             Engine::Penalties pen;
             if (penalize) {
                 std::vector<int> seq(ctx.size() > (size_t) s.pen_last_n ? ctx.end() - s.pen_last_n : ctx.begin(), ctx.end());
-                for (int j = 0; j < T; ++j) {
-                    if (j > 0) seq.push_back(rows[j]);
+                pen.rows.resize((size_t) h);   // the prompt's rows pick nothing
+                for (int j = h; j < T; ++j) {
+                    if (j > h) seq.push_back(rows[j]);
                     pen.rows.push_back(penalty_row(seq, s));
                 }
             }
             const auto cand = e_.top_tokens(T, pen);
-            for (n = 0; n < T; ++n) {
+            for (n = h; n < T; ++n) {
                 Dist d = make_dist(cand[n], s);
                 if (n + 1 < T) {
                     const int dr = rows[n + 1];
-                    const Dist& q = qs[(size_t) n];
+                    const Dist& q = qs[(size_t) (n - h)];
                     const bool fixed = q.ids.empty();
                     if (unif(rng) * (fixed ? 1.0 : q.prob(dr)) < d.prob(dr)) {
                         o[n] = dr;
@@ -538,16 +556,16 @@ Finish Session::generate(int max_new, const Sampling& s, const std::function<voi
             }
         }
         if (mtp_round) {   // chain position j was reached if every draft before it stood
-            const int acc = n - 1;
+            const int acc = n - 1 - h;
             for (int j = 0; j < (int) drafts.size() && j <= acc; ++j) {
                 tried[(size_t) j] = tried[(size_t) j] * DECAY + 1.0;
                 stood[(size_t) j] = stood[(size_t) j] * DECAY + (j < acc ? 1.0 : 0.0);
             }
         }
         // emit the accepted drafts' successors in order until a stop: the window keeps the rows before the last emitted
-        int used = 0;
+        int used = 0;   // tokens emitted: the rows kept after the prompt's
         bool done = false;
-        for (int j = 0; j < n && !done; ++j) {
+        for (int j = h; j < n && !done; ++j) {
             emit(o[j]);
             ++used;
             ++st.generated;
@@ -561,14 +579,19 @@ Finish Session::generate(int max_new, const Sampling& s, const std::function<voi
             }
         }
         const auto tc = std::chrono::steady_clock::now();
-        e_.commit(used);
+        e_.commit(h + used);
         st.commit_ms += ms_since(tc);
         ++st.rounds;
         st.drafts_offered += (long) drafts.size();
         st.drafts_accepted += used - 1;
-        ctx.insert(ctx.end(), o.begin(), o.begin() + used);
-        x = o[used - 1];
+        ctx.insert(ctx.end(), o.begin() + h, o.begin() + h + used);
+        x = o[h + used - 1];
         if (done) break;
+        // the token after each kept row, for the draft layer: the prompt's rows are followed by the prompt's
+        std::vector<int> after(rows.begin() + 1, rows.begin() + 1 + h);
+        after.insert(after.end(), o.begin() + h, o.begin() + h + used);
+        const int kept = h + used;
+        tail.clear();
         // the next window's rows read ahead as its tokens become known (FNX_NGRAM=disk; nothing otherwise): x now, the
         // drafts as the draft layer makes them, so verify waits only for what the last of them still needs
         const bool ahead = e_.ngram_reads_ahead();
@@ -584,7 +607,7 @@ Finish Session::generate(int max_new, const Sampling& s, const std::function<voi
         std::vector<int> pen_seq;   // the penalty window before the next token: the context's last pen_last_n
         if (pen_drafts) pen_seq.assign(ctx.size() > (size_t) s.pen_last_n ? ctx.end() - s.pen_last_n : ctx.begin(), ctx.end());
         Dist q1;
-        const int d1 = draft_one(used, true, 0, std::vector<int>(o.begin(), o.begin() + used), p, pen_seq, q1);
+        const int d1 = draft_one(kept, true, 0, after, p, pen_seq, q1);
         mtp_round = false;
         if (!speculate) {
             drafts.clear(), qs.clear();
@@ -608,7 +631,7 @@ Finish Session::generate(int max_new, const Sampling& s, const std::function<voi
         for (int j = 1; j < k; ++j) {
             if (pen_drafts) pen_seq.push_back(drafts.back());
             Dist q;
-            drafts.push_back(draft_one(1, false, j == 1 ? used - 1 : 0, {drafts.back()}, p + used - 1 + j, pen_seq, q));
+            drafts.push_back(draft_one(1, false, j == 1 ? kept - 1 : 0, {drafts.back()}, p + kept - 1 + j, pen_seq, q));
             qs.push_back(std::move(q));
             prefetch();   // the last draft's too: they read while verify launches and runs layer 0 (FNX_NGRAM=disk)
         }

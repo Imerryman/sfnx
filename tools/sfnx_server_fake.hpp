@@ -40,8 +40,8 @@ struct Engine {
     unsigned long long captures_solo=0,captures_batched=0,captures_draft=0;
     double captures_ms=0;
     std::function<void(int,int)> on_pool_short;
-    void idle(const std::string& op) {
     std::function<bool()> prefill_windows;
+    void idle(const std::string& op) {
         if (!tickets.empty()) throw std::runtime_error(op + ": pending window at state access");
         actions.push_back(op);
     }
@@ -61,6 +61,12 @@ struct Engine {
     std::vector<int> step(const std::vector<int>& lanes,const std::vector<int>&) {
         idle("step"); for (int i:lanes) histories[i].push_back(17); return std::vector<int>(lanes.size(),17);
     }
+    std::vector<int> opened;   // the rows of the last prompt-tail window
+    std::vector<int> verify_rows(const std::vector<int>& lanes,const std::vector<int>& counts,const std::vector<int>& rows) {
+        idle("verify_rows"); if(lanes.size()!=1 || counts!=std::vector<int>{(int)rows.size()}) throw std::runtime_error("one lane's rows");
+        opened=rows; for(int t:rows) histories[lanes[0]].push_back(t); return std::vector<int>(rows.size(),17);
+    }
+    void commit_rows(const std::vector<int>& keep) { idle("commit_rows"); if(keep!=std::vector<int>{(int)opened.size()}) throw std::runtime_error("a prompt's rows all stay"); }
     std::vector<std::vector<std::pair<float,int>>> top_tokens(int n,const Penalties&) { idle("top"); return std::vector<std::vector<std::pair<float,int>>>(n,{{1,17}}); }
 };
 inline bool penalizes(const Sampling&) { return false; }
@@ -79,8 +85,10 @@ struct Session {
     void clone_from(const Session&,size_t) { e.idle("clone"); }
     size_t checkpoint_within(size_t) const { return 0; }
     CacheStats cache_stats() const { return {}; }
+    std::vector<int> prompt; int held=0;   // held: the tail a read leaves to the first window (FNX_READ_TAIL)
+    std::vector<int> unread() const { return std::vector<int>(prompt.end()-1-held,prompt.end()); }
     void read(const std::vector<int>& ids,GenStats& st,const std::function<void(int,int)>& progress,const ReadHints&) {
-        e.idle("read-start"); if(progress) progress(ids.size(),ids.size()); e.idle("read-checkpoint"); st.prompt_tokens=ids.size();
+        prompt=ids; e.idle("read-start"); if(progress) progress(ids.size(),ids.size()); e.idle("read-checkpoint"); st.prompt_tokens=ids.size();
     }
     Finish generate(int,const Sampling&,const std::function<void(int)>&,const std::atomic<bool>*,GenStats&) { e.idle("generate"); return Finish::length; }
 };
@@ -93,6 +101,8 @@ struct BatchLane {
 };
 struct BatchDecoder {
     Engine& e;
+    std::vector<int> opened; int opened_at=-1;
+    void open(BatchLane& l,const std::vector<int>& rows,int p0) { e.idle("open"); if(l.ctx.empty()) throw std::runtime_error("open before start"); opened=rows; opened_at=p0; }
     BatchDecoder(Engine& e,int,int,std::vector<int>,BatchDrafts):e(e) {}
     struct Pending { int ticket; std::vector<BatchLane*> lanes; };
     struct Emitted { int n; bool eos; };

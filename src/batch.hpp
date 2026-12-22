@@ -51,6 +51,9 @@ public:
     // lane's last. Then each lane still going (neither at an end-of-reply nor at its limit) drafts for its next window.
     // The engine's current lane is left as it was
     std::vector<Emitted> window(const std::vector<BatchLane*>& lanes, const std::vector<int>& limit, const std::function<void(int, int)>& emit);
+    // a lane just started whose first window its caller ran and committed (rows, all of the prompt, from position p0): the
+    // draft layer reads those rows, its draft for the token after ctx's last going in the lane's first batched window
+    void open(BatchLane& L, const std::vector<int>& rows, int p0);
     // ---- pipeline stages (ds41 WP5): window() in two halves, a window launched (Engine::launch_rows) and later settled
     // (finish, then as window(): the tokens accepted and emitted, the commit, the drafts for the lanes' next window), so
     // lane groups interleave: launch(A), launch(B); settle(A), launch(A'); settle(B), launch(B'); ... With pipeline stages
