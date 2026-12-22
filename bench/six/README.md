@@ -29,7 +29,7 @@ sign of life.
 | `options` | 30 | the first stage's other settings, one at a time |
 | `eight` | 45 | below |
 
-`exact` and `right` pass or fail (the run's exit code; the answers are for reading). One run at a time in the queue where
+`exact` and `right` pass or fail (the run's exit code; the answers are for reading). `--only LAYOUT,...` after the plan runs part of one. One run at a time in the queue where
 the cards are shared: a plan holds them from its first load to its last.
 
 Greedy answers (`edit1`, `code1`) should be the same between layouts for most of their length: the sums between cards are

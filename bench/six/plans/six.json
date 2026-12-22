@@ -1,13 +1,11 @@
 {
- "about": "the service's six cards (serve/sfnx-6card.json as it is) against the four-card service: loaded three times through the front end, clients leaving and engines dying; every test, ABBA; six 200k conversations at once, past what the K/V pools hold before they lend; lanes together against each alone with a lend and a give-back before every window",
+ "about": "the service's six cards (serve/sfnx-6card.json as it is) against the four-card service: every test, ABBA; then six 200k conversations at once, past what the K/V pools hold before they lend",
  "order": [
-  "six-front",
   "six",
   "four",
   "four",
   "six",
-  "six-full",
-  "six-churn"
+  "six-full"
  ],
  "tests": [
   "solo",
@@ -42,30 +40,6 @@
    "env": {
     "FNX_DECODE_TIMING": "1"
    }
-  },
-  "six-churn": {
-   "cards": 6,
-   "split": 36,
-   "env": {
-    "FNX_ARENA": "1",
-    "FNX_AHEAD": "1",
-    "FNX_BATCH_DRAFTS": "1",
-    "FNX_ARENA_CHURN": "1"
-   },
-   "env2": {
-    "FNX_ARENA": "1",
-    "FNX_BATCH_DRAFTS": "1",
-    "FNX_ARENA_CHURN": "1"
-   },
-   "args": {
-    "--max-context": "65536",
-    "--batch": "6"
-   },
-   "tool": "bin/batch_test MODEL DRAFT VOCAB 24 ref/long2.bin ref/code1.bin ref/long2.bin"
-  },
-  "six-front": {
-   "serve": "sfnx-6card.json",
-   "front": true
   }
  }
 }

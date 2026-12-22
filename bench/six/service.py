@@ -59,17 +59,22 @@ def until(what, done, seconds):
     return time.monotonic() - t
 
 
-def check(label, config, tree, out, live):
-    """Yields (step, metrics); raises where a step does not hold, no engine left behind either way."""
+def check(label, config, tree, out, watched):
+    """Yields (step, metrics); raises where a step does not hold, no front end and no engine left behind either way."""
+    fronts = []
     try:
-        yield from steps(label, config, tree, out, live)
+        yield from steps(label, config, tree, out, fronts, watched)
     finally:
+        for p in fronts:   # first: a front end alive starts an engine again
+            if p.poll() is None:
+                p.kill()
+                p.wait()
         for pid in engines().values():
             os.kill(pid, signal.SIGKILL)
         until("every engine gone", lambda: not engines(), 60)
 
 
-def steps(label, config, tree, out, live):
+def steps(label, config, tree, out, fronts, watched):
     path = out / f"{label}.config.json"
     path.write_text(json.dumps(config, indent=1))
     pair = "stage" in config
@@ -86,21 +91,21 @@ def steps(label, config, tree, out, live):
 
     def start():
         with (out / f"{label}.front.log").open("a") as f:
-            p = subprocess.Popen([sys.executable, "-m", "front.server", "--engine", "sfnx", "--config", str(path)], cwd=tree, env=env, stdout=f,
-                                 stderr=subprocess.STDOUT)
-        live.append(p)
-        return p, until("the engine loaded", lambda: loaded(p), 240)
+            fronts.append(subprocess.Popen([sys.executable, "-m", "front.server", "--engine", "sfnx", "--config", str(path)], cwd=tree, env=env,
+                                           stdout=f, stderr=subprocess.STDOUT))
+        watched.append(fronts[-1])
+        return fronts[-1], until("the engine loaded", lambda: loaded(fronts[-1]), 240)
 
     def same(step):
         got = ask()
         if got != want:
             raise RuntimeError(f"front: another answer {step}: {got[:200]!r} for {want[:200]!r}")
 
-    def live():   # a lone request is in no slot: /slots does not show it
+    def doing():   # a lone request is in no slot: /slots does not show it
         return get("/metrics")["live"]
 
     def idle():
-        return not live()["running"]
+        return not doing()["running"]
 
     p, load_s = start()
     want = ask()
@@ -116,7 +121,7 @@ def steps(label, config, tree, out, live):
 
     r = post(chat("Add these up. " + " ".join(str(7 * i % 9973) for i in range(25000)), 50, stream=True), 60)
     time.sleep(4)   # reading: ~100k tokens
-    state = live()["state"]
+    state = doing()["state"]
     r.close()
     idle_s = until("the request's end after a client left during its long read", idle, 20)
     same("after a client left during its long read")

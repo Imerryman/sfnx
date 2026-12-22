@@ -1,5 +1,5 @@
 {
- "about": "is it right: the same seeds with guesses, with none and on plain windows, the logits against llama.cpp's (ref/lgr, made with ref/fnx_logref), lanes together against each alone (batch_test), four minutes of traffic, the front end's clients and engines that go away, the coding check's answers, and sampled output with windows ahead against plain sampling (sample_test)",
+ "about": "is it right: the same seeds with guesses, with none and on plain windows, the logits against llama.cpp's (ref/lgr, made with ref/fnx_logref), lanes together against each alone (batch_test), also with a lend and a give-back before every window, four minutes of traffic, serve/sfnx-6card.json through the front end with clients that leave and engines that die, the coding check's answers, and sampled output with windows ahead against plain sampling (sample_test)",
  "order": [
   "plain",
   "never",
@@ -8,6 +8,7 @@
   "kl-code1",
   "kl-edit1",
   "batch",
+  "churn",
   "soak",
   "six",
   "four",
@@ -176,6 +177,26 @@
     "--batch": "1"
    },
    "tool": "bin/fnx_run MODEL ahead ref/long2.bin 700 3000 5"
+  },
+  "churn": {
+   "cards": 6,
+   "split": 36,
+   "env": {
+    "FNX_ARENA": "1",
+    "FNX_AHEAD": "1",
+    "FNX_BATCH_DRAFTS": "1",
+    "FNX_ARENA_CHURN": "1"
+   },
+   "env2": {
+    "FNX_ARENA": "1",
+    "FNX_BATCH_DRAFTS": "1",
+    "FNX_ARENA_CHURN": "1"
+   },
+   "args": {
+    "--max-context": "65536",
+    "--batch": "6"
+   },
+   "tool": "bin/batch_test MODEL DRAFT VOCAB 24 ref/long2.bin ref/code1.bin ref/long2.bin"
   }
  }
 }

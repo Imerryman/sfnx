@@ -14,7 +14,7 @@ PLAN: plans/PLAN.json beside this file: {"order": [layout, ...], "layouts": {nam
   tests   this layout's own list
   serve   a config of the tree's serve/ (sfnx-6card.json): cards, split, settings and engine arguments as it has them, in
           place of BASE and BASE_ARGS; what else the layout names goes on top
-  front   true: the front end over it, clients that leave and engines that die (front.py)
+  front   true: the front end over it, clients that leave and engines that die (service.py)
   tool    a command of the tree in the server's place ("bin/fnx_run MODEL ahead ref/code1.bin 64 600"; MODEL, DRAFT and
           VOCAB are filled in): it runs to its end, its words the result; nodraft: the last stage without the draft layer
           (fnx_run logits has none)
@@ -557,8 +557,8 @@ def main():
             log(f"== {label}: loading")
             Engine.live.clear()
             if spec.get("front"):
-                import front
-                for step, metrics in front.check(label, front_config(label, spec), TREE, OUT, Engine.live):
+                import service   # not named front: that is the tree's package (t_panel)
+                for step, metrics in service.check(label, front_config(label, spec), TREE, OUT, Engine.live):
                     put(f"front/{step}", metrics)
                     log(f"{label} front/{step}: " + " ".join(f"{k}={v:.1f}" if isinstance(v, float) else f"{k}={v}" for k, v in metrics.items()))
                 continue
