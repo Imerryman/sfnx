@@ -5,6 +5,7 @@ real StrataEngine and Service, so the server's side is tested without a GPU: req
 wait for a slot, /metrics shows the slots, each request's history row is its own, and a conversation's next turn
 goes back to the slot that holds it."""
 import json
+import random
 import sys
 import tempfile
 import threading
@@ -16,7 +17,8 @@ from pathlib import Path
 from unittest import mock
 
 from front.frontend import ChatTemplate
-from front.server import PARALLEL_MAX, ByteTokenizer, Service, StrataEngine, engine_args, parallel_args, serve
+from front.server import (PARALLEL_MAX, ByteTokenizer, Service, StrataEngine, engine_args, ids_text, parallel_args,
+                          serve)
 
 # The fake engine: one token every STEP seconds per active slot (a "window" serves every active slot at once);
 # GEN (solo) streams T lines; BGEN reads the prompt (one T line, DONE), answers BADM and continues in the slot.
@@ -215,6 +217,31 @@ class PickSlot(unittest.TestCase):
         self.assertIsNone(e.pick_slot([7, 8]))
         e.slot_busy = [False] * 3
         self.assertEqual(e.pick_slot([1, 2, 3]), 1)                 # a held prompt is never the WHOLE prompt
+
+    def test_long_prompts_match_as_far_as_the_plain_comparison_says(self):
+        def plain(h, prompt, turn):
+            if len(h) < len(prompt) and prompt[:len(h)] == h:
+                return len(h)
+            k = len(h) - 1 - h[::-1].index(turn) if turn in h else 0
+            return k if 0 < k < len(prompt) and prompt[:k] == h[:k] else 0
+        rng, e, T = random.Random(3), self.engine(1), StrataEngine.TURN_ID
+        for n in (1, 5, 1023, 1024, 1025, 4095, 4096, 4097, 8192, 9000):
+            for _ in range(12):
+                h = [rng.randrange(1000) for _ in range(n)]
+                for _ in range(rng.randrange(3)):
+                    h[rng.randrange(n)] = T
+                prompt = h[:rng.choice([n, n, rng.randrange(n + 1)])] + [rng.randrange(1000) for _ in range(rng.randrange(3))]
+                if rng.random() < 0.3 and prompt:
+                    prompt[rng.randrange(len(prompt))] = -1
+                e.slot_held = [h]
+                self.assertEqual(e._held_prefix(0, prompt), plain(h, prompt, T) if h else 0)
+        self.assertEqual(e._held_prefix(0, []), 0)
+
+    def test_the_ids_as_a_request_line_takes_them(self):
+        for n in (0, 1, 1023, 1024, 1025, 5000):
+            ids = [i * 7 % 128000 for i in range(n)]
+            self.assertEqual(ids_text(ids), ",".join(str(i) for i in ids))
+        self.assertEqual(ids_text([1, 2, 3]), "1,2,3")
 
     def test_a_rewritten_next_turn_goes_to_the_slot_of_its_chat(self):
         # #2518: two chats in two slots; each next turn renders the history again but not the reply it decoded or the

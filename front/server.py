@@ -27,6 +27,7 @@ import argparse
 import contextlib
 import collections
 import base64
+import functools
 import hashlib
 import hmac
 import codecs
@@ -63,7 +64,7 @@ from front.frontend import (LATE_NOTE, ChatTemplate, Event, OutputParser, anthro
                             template_profile, tool_choice_of, unmark_think_literals)
 
 
-from front.bounded_text import BoundedText  # noqa: E402
+from front.bounded_text import BoundedText, LateText  # noqa: E402
 from front.engine_limits import (CTX_SLACK, ENGINE_IDS, EOS_IDS, PARALLEL_MAX, PENALTY_LAST_N_DEFAULT,  # noqa: E402
                                  PENALTY_LAST_N_MAX, SEED_MAX, TOP_K_MAX)
 
@@ -204,6 +205,23 @@ ENGINE_READY_S = _timeout_env("STRATA_ENGINE_READY_S", 900.0)
 
 
 # ------------------------------------------------------------------------------------------------ engines
+@functools.lru_cache(maxsize=1024)
+def _ids_text(ids: tuple) -> str:
+    return ",".join(str(int(t)) for t in ids)
+
+
+def ids_text(ids) -> str:
+    """The ids as a request line takes them.  A conversation's next turn repeats nearly all of them, so they are put
+    together from pieces kept from the turns before: 134K ids written one by one were 35 ms."""
+    return ",".join(_ids_text(tuple(ids[i:i + 1024])) for i in range(0, len(ids), 1024))
+
+
+def starts_with(ids: list[int], head: list[int], n: int) -> bool:
+    """ids[:n] == head[:n], in pieces that stay in the CPU's cache, the last one first: another conversation's prompt
+    agrees at the start (the same instructions and tools)."""
+    return all(ids[max(0, i - 4096):i] == head[max(0, i - 4096):i] for i in range(n, 0, -4096))
+
+
 class Prompt(list):
     """A prompt's token ids, and `keep`: the position where its closing run of LATE_NOTE messages starts (None
     without one), which the engine checkpoints.  The prompt of a later pass (this one plus generated ids) is a
@@ -1292,7 +1310,7 @@ class StrataEngine:
                 if alone and left > 1 and self._has_solo_path():
                     head = f"GENI {left}{keys} {embeddings}" if embeddings else f"GEN {left}{keys}"
                     self._last_done = None                  # (#879: this request's DONE decides below)
-                    self._send(f"{head} {','.join(str(int(t)) for t in prompt)}")
+                    self._send(f"{head} {ids_text(prompt)}")
                     phase = "solo"
                     self._ctl_mode, self._ctl_result, self._yielded = "solo", None, None
                     self._ctl_erred = False
@@ -1408,7 +1426,7 @@ class StrataEngine:
                             "started": time.time(), "first_token": None}
                     self.slot_live[slot] = live
                     self._last_done = None                  # (#879: this admission's DONE decides below)
-                    self._send(f"{head} {','.join(str(int(t)) for t in prompt)}")
+                    self._send(f"{head} {ids_text(prompt)}")
                     self.slot_held[slot] = []               # the admission overwrites what the slot held
                     phase = "admit"
                     self._ctl_mode, self._ctl_result, self._yielded = "batch", None, None
@@ -1613,9 +1631,9 @@ class StrataEngine:
         free = [b for b in range(self.batch) if not self.slot_busy[b]]
         if not free:
             return None
-        best = max(free, key=lambda b: self._held_prefix(b, prompt))
-        if self._held_prefix(best, prompt) >= 1:
-            return best
+        held, best = max((self._held_prefix(b, prompt), -b) for b in free)
+        if held >= 1:
+            return -best
         return min(free, key=lambda b: (bool(self.slot_held[b]), self.slot_used[b]))
 
     def _held_prefix(self, b: int, prompt: list[int]) -> int:
@@ -1628,10 +1646,13 @@ class StrataEngine:
         h = self.slot_held[b]
         if not h:
             return 0
-        if len(h) < len(prompt) and prompt[:len(h)] == h:
+        if len(h) < len(prompt) and starts_with(prompt, h, len(h)):
             return len(h)
-        k = len(h) - 1 - h[::-1].index(self.TURN_ID) if self.TURN_ID in h else 0
-        return k if 0 < k < len(prompt) and prompt[:k] == h[:k] else 0
+        end = len(h)
+        while end > 0 and self.TURN_ID not in h[max(0, end - 1024):end]:   # (the last turn is near the end)
+            end -= 1024
+        k = end - 1 - h[max(0, end - 1024):end][::-1].index(self.TURN_ID) if end > 0 else 0
+        return k if 0 < k < len(prompt) and starts_with(prompt, h, k) else 0
 
     def slots_view(self) -> list[dict]:
         """/metrics: each batch slot - idle (with the tokens it holds for a next turn), reading (how far, how fast)
@@ -1670,7 +1691,7 @@ class StrataEngine:
         keys = self.sampling_keys(sampling or {}) + self.keep_key(ids)
         head = f"GENI {int(max_new)}{keys} {embeddings}" if embeddings else f"GEN {int(max_new)}{keys}"
         try:
-            self.proc.stdin.write(f"{head} {','.join(str(int(t)) for t in ids)}\n")
+            self.proc.stdin.write(f"{head} {ids_text(ids)}\n")
             self.proc.stdin.flush()
         except OSError:                                  # the pipe is gone: the engine died (not the client)
             raise EngineDied(f"the engine stopped unexpectedly (exit code {self.exit_code()})") from None
@@ -2665,12 +2686,12 @@ class Service:
         """#332: a monitor record for this request, or None when the monitor is off (nothing is kept then)."""
         if not self.api_monitor:
             return None
-        raw = json.dumps(req, ensure_ascii=False, indent=2)
+        shown = dict(req)       # (a converter may set a field of the request's own)
         record = {"id": uuid.uuid4().hex[:12], "path": path, "model": req.get("model") or self.model,
                   "started_at": time.time(), "state": "queued", "stream": bool(req.get("stream")),
                   "response_format": (req.get("response_format") or {}).get("type")
                   if isinstance(req.get("response_format"), dict) else None,
-                  "input": BoundedText(raw), "output": BoundedText(), "reasoning": BoundedText(),
+                  "input": LateText(lambda: json.dumps(shown, ensure_ascii=False, indent=2)), "output": BoundedText(), "reasoning": BoundedText(),
                   "queue_s": 0.0, "load_s": 0.0, "first_token_s": None,
                   "_clock": time.perf_counter()}
         with self.status_lock:
@@ -2689,7 +2710,7 @@ class Service:
                 for k, v in record.items():
                     if k.startswith("_"):
                         continue
-                    if isinstance(v, BoundedText):          # the text, its full length, and whether its middle went
+                    if isinstance(v, (BoundedText, LateText)):   # the text, its full length, and whether its middle went
                         out.update({k: v.text(), k + "_chars": len(v), k + "_truncated": v.truncated})
                     else:
                         out[k] = v
@@ -4235,6 +4256,7 @@ def make_handler(svc: Service):
                         record["wallclock_s"] = round(time.perf_counter() - record["_clock"], 3)
                         record["finished_at"] = time.time()
                         record["state"] = "error" if record.get("error") else record.get("outcome", "completed")
+                    record["input"].now()                        # (the request itself is not kept)
                     svc.request_trace.record = None
 
         def _props(self):
