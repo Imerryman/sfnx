@@ -8,6 +8,11 @@ fast_engine() {
     export FNX_DS41_WARM=${WARM:-3} FNX_DS41_HINT=1 FNX_DS41_BULK_ROWS=4096 FNX_DS41_BULK_LEAST=32 FNX_DS41_ADAPT=1
 }
 fast_load() { export FNX_DS41_LOAD_THREADS=24 FNX_DS41_MX_SPLIT=1 FNX_DS41_COMPACT=1 FNX_DS41_ENGRAM_AHEAD=1 FNX_DS41_ARENA_BIND=1 FNX_DS41_PIN=1 FNX_CPU_POOL_MIX=2; }
+# The settings behind the table at the top of docs/ds41-speed.md: experts stay where the load put them, prompts are read in windows.
+table_serve() {
+    export FNX_PAR_LAUNCH=1 FNX_DS41_RING=1 FNX_DS41_ATTN_FAST=1 FNX_DS41_DENSE_FAST=1 FNX_DS41_DRAFT_FAST=1 FNX_DS41_SUM_FIRST=1 FNX_DS41_WARM=3
+    export FNX_DS41_LOAD_THREADS=24 FNX_DS41_MX_SPLIT=1 FNX_DS41_COMPACT=1 FNX_DS41_HEADROOM_MIB=1024 FNX_DS41_ENGRAM_AHEAD=1 FNX_DS41_ARENA_BIND=1
+}
 # A server for agents with long conversations: 262,144 tokens of context, K/V room for one and a half of them, prompts read beside other
 # streams in chunks of 1,024 rows, two groups of streams at once, 6 GiB of RAM for conversations that wait.
 fast_serve() {
