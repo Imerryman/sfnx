@@ -9,7 +9,8 @@ at the end of its `bench.log`.
 ## Setup
 
     <dir>/six/            this folder, with host.env made from host.env.example
-    <dir>/trees/NAME/     bin/sfnx (FNX_NCARD=4), bin/sfnx_stage_f2 (FNX_NCARD=2 bin/sfnx_stage), bin/fnx_run, data/, ref/, front/
+    <dir>/trees/NAME/     bin/sfnx (FNX_NCARD=4), bin/sfnx_stage_f2 (FNX_NCARD=2 bin/sfnx_stage), bin/fnx_run, bin/batch_test,
+                          bin/sample_test, data/, ref/, front/, serve/
     <dir>/runs/
 
     ssh gpuhost bash <dir>/six/run.sh NAME MINUTES TREE PLAN < <(sleep 9000)
@@ -38,6 +39,8 @@ another sample of the same distribution. `right` runs both sides of that: with `
 tokens are plain windows' own.
 
 ## The six-card settings
+
+`serve/sfnx-6card.json`, which the plans load as it is (`"serve"` in a layout). Beside the four-card service's:
 
     first (0-3):  FNX_LAYERS=0,36   FNX_ARENA=1  FNX_READ_TAIL=15  FNX_AHEAD=1
     last (4-5):   FNX_LAYERS=36,48  FNX_ARENA=1

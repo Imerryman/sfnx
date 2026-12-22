@@ -12,9 +12,12 @@ PLAN: plans/PLAN.json beside this file: {"order": [layout, ...], "layouts": {nam
   bin, bin2          other binaries than bin/sfnx, bin/sfnx_stage_f2
   args    more engine arguments (a flag given here replaces BASE_ARGS' own)
   tests   this layout's own list
+  serve   a config of the tree's serve/ (sfnx-6card.json): cards, split, settings and engine arguments as it has them, in
+          place of BASE and BASE_ARGS; what else the layout names goes on top
   front   true: the front end over it, clients that leave and engines that die (front.py)
   tool    a command of the tree in the server's place ("bin/fnx_run MODEL ahead ref/code1.bin 64 600"; MODEL, DRAFT and
-          VOCAB are filled in): it runs to its end, its words the result
+          VOCAB are filled in): it runs to its end, its words the result; nodraft: the last stage without the draft layer
+          (fnx_run logits has none)
 Each layout of the order is a fresh load, so a layout named twice is a repeat; ABBA orders cancel a drift. Everything
 goes to /out: results.jsonl (one test a line), tokens.jsonl (what each request answered), the processes' logs.
 """
@@ -79,10 +82,23 @@ def cut(n, at, source="long164"):
     return USER + body[at:at + size] + TAIL
 
 
+def served(spec):
+    """A layout that names a service config, with what that says filled in (its files' paths are this box's, not its own)."""
+    if "serve" not in spec:
+        return spec
+    cfg = json.loads((TREE / "serve" / spec["serve"]).read_text())
+    stage, a = cfg.get("stage", {}), cfg["args"]
+    args = {k: v for k, v in zip(a[::2], a[1::2]) if k not in ("--native", "--mtp", "--draft-vocab")}
+    full = {k: str(TREE / v) if k == "FNX_EXPERT_PROFILE" else v for k, v in cfg["env"].items()}
+    last = {k: str(TREE / v) if k == "FNX_EXPERT_PROFILE" else v for k, v in stage.get("env", {}).items()}
+    return {**spec, "cards": len(cfg["gpu"]) + len(stage.get("gpu", [])), "split": stage.get("split"), "cpus2": stage.get("cpus", ""),
+            "args": {**args, **spec.get("args", {})}, "env": {**full, **spec.get("env", {})}, "env2": {**last, **spec.get("env2", {})}}
+
+
 def front_config(label, spec):
     """The layout as a front end's config (docs/config.md)."""
     last, args = spec.get("cards", 4) - 4, {**BASE_ARGS, **spec.get("args", {})}
-    own = {k: v for k, v in BASE.items() if k.startswith("FNX_")}
+    own = {} if "serve" in spec else {k: v for k, v in BASE.items() if k.startswith("FNX_")}
     files = ["--native", MODEL, "--mtp", DRAFT, "--draft-vocab", VOCAB]
     cfg = dict(exe=spec.get("bin", "bin/sfnx"), args=files + [x for kv in args.items() for x in kv], cwd=str(TREE), env={**own, **spec.get("env", {})},
                gpu=[0, 1, 2, 3], log=str(OUT / f"{label}.engine.log"), lib_dirs=["/usr/local/cuda/bin", "/usr/local/cuda/lib64"],
@@ -97,7 +113,8 @@ class Engine:
     def __init__(self, label, spec):
         self.label, self.spec, self.lines, self.procs, self.logs = label, spec, queue.Queue(), [], {}
         last = spec.get("cards", 4) - 4   # the second process's cards
-        env = {**BASE, "CUDA_VISIBLE_DEVICES": spec.get("gpus", "0,1,2,3"), **spec.get("env", {})}
+        base = {k: v for k, v in BASE.items() if "serve" not in spec or not k.startswith("FNX_")}
+        env = {**base, "CUDA_VISIBLE_DEVICES": spec.get("gpus", "0,1,2,3"), **spec.get("env", {})}
         args = {**BASE_ARGS, **spec.get("args", {})}
         if spec.get("rec"):
             env["FNX_REC"] = str(OUT / f"{label}.first.rec")
@@ -106,12 +123,12 @@ class Engine:
             split = str(spec.get("split", 34))
             pair = dict(FNX_PIPE_SHM=PIPE, FNX_PIPE_ID=str(time.time_ns()), FNX_MAX_CTX=args["--max-context"], FNX_LANES=args["--batch"])
             env |= pair | {"FNX_LAYERS": f"0,{split}"}
-            env2 = {**BASE, "CUDA_VISIBLE_DEVICES": spec.get("gpus2", ",".join(map(str, range(4, 4 + last)))), **spec.get("env2", {}), **pair, "FNX_LAYERS": f"{split},48"}
+            env2 = {**base, "CUDA_VISIBLE_DEVICES": spec.get("gpus2", ",".join(map(str, range(4, 4 + last)))), **spec.get("env2", {}), **pair, "FNX_LAYERS": f"{split},48"}
             if spec.get("rec"):
                 env2["FNX_REC"] = str(OUT / f"{label}.last.rec")
             if os.path.exists(PIPE):
                 os.unlink(PIPE)
-            self.spawn("last", [str(TREE / spec.get("bin2", f"bin/sfnx_stage_f{last}")), MODEL, DRAFT, VOCAB], env2, spec.get("cpus2", "18-26,54-62"))
+            self.spawn("last", [str(TREE / spec.get("bin2", f"bin/sfnx_stage_f{last}")), MODEL] + ([] if spec.get("nodraft") else [DRAFT, VOCAB]), env2, spec.get("cpus2", "18-26,54-62"))
         if "tool" in spec:
             exe, *rest = spec["tool"].split()
             env |= dict(FNX_MAX_CTX=args["--max-context"], FNX_LANES=args["--batch"])
@@ -322,6 +339,18 @@ def t_swap(e):
                                 reused=r["reused"]), [r["tokens"]]
 
 
+def t_switch(e):
+    """Two conversations of 40k tokens on one lane, turn about: each turn parks the other and brings this one back."""
+    ids = [cut(40000, 100 + 60000 * k) for k in range(2)]
+    for turn in range(6):
+        k = turn % 2
+        r = e.solo(ids[k], 40, ckpt=1)
+        if turn >= 2:
+            yield "switch/40k", dict(ttft_ms=r["ttft_ms"], prompt_ms=r["prompt_ms"], reused=r["reused"], read=r["prompt"] - r["reused"]), [r["tokens"]]
+        said = r["tokens"] if r["tokens"][-1] == TAIL[0] else r["tokens"] + TAIL[:1]
+        ids[k] = ids[k] + said + TAIL[1:2] + USER + prompt("long114")[20000 + 700 * turn:][:60] + TAIL
+
+
 def batch_row(b):
     return dict(every_tps=b["every_tps"], every_ms=b["every_ms"], overall_tps=b["overall_tps"], wall_ms=b["wall_ms"], tokens=b["tokens_total"],
                 accepted=sum(r["accepted"] for r in b["rows"]), offered=sum(r["offered"] for r in b["rows"]), rounds=[r.get("rounds") for r in b["rows"]],
@@ -366,6 +395,16 @@ def t_deep(e):
     yield "deep/1x100k", solo_row(r), [r["tokens"]]
     b = e.batch([(cut(50000, 300 + 55000 * k), 400, dict(PROD_SAMPLING, seed=20 + k)) for k in range(3)], timeout=150)
     yield "deep/3x50k", batch_row(b), [r["tokens"] for r in b["rows"]]
+
+
+def t_full(e):
+    """Six conversations of 200k tokens, all decoding at the end: more K/V than either stage has before it lends."""
+    text = prompt("long164")[3:-9] + prompt("long114")[3:-9]
+    n = 200000 - len(USER) - len(TAIL)
+    b = e.batch([(USER + text[13000 * k:][:n] + TAIL, 300, dict(PROD_SAMPLING, seed=30 + k)) for k in range(6)], timeout=150)
+    lent = [x.split("fnx: arena: ")[1] for name in e.logs for x in e.logs[name].read_text(errors="replace").splitlines() if "slots lent" in x]
+    yield "deep/6x200k", dict(batch_row(b), read_tps=1e3 * 6 * 200000 / b["wall_ms"], lends=len(lent), last_lend=lent[-1][:160] if lent else ""), \
+        [r["tokens"] for r in b["rows"]]
 
 
 def t_beside(e):
@@ -501,7 +540,7 @@ def main():
     tokens = (OUT / "tokens.jsonl").open("a")
     order = [x for x in plan["order"] if not a.only or x in a.only.split(",")]
     for name in order:
-        spec = plan["layouts"][name]
+        spec = served(plan["layouts"][name])
         count[name] = count.get(name, 0) + 1
         label = f"{name}.{count[name]}"
         e = None
@@ -563,7 +602,7 @@ def summary(order):
     """The medians, a column a layout; then whether the greedy answers are the first layout's."""
     rows = [json.loads(x) for x in (OUT / "results.jsonl").read_text().splitlines()]
     names = list(dict.fromkeys(order))
-    show = (("solo/", "tps"), ("short/", "ttft_ms"), ("turn/", "ttft_ms"), ("swap/", "tps"), ("swap/", "ttft_ms"), ("panel/", "score"), ("lanes/", "every_tps"), ("lanes/", "overall_tps"), ("deep/", "tps"), ("deep/", "every_tps"), ("long/", "read_tps"), ("long/", "ttft_ms"),
+    show = (("solo/", "tps"), ("short/", "ttft_ms"), ("turn/", "ttft_ms"), ("swap/", "tps"), ("swap/", "ttft_ms"), ("switch/", "ttft_ms"), ("panel/", "score"), ("lanes/", "every_tps"), ("lanes/", "overall_tps"), ("deep/", "tps"), ("deep/", "every_tps"), ("long/", "read_tps"), ("long/", "ttft_ms"),
             ("long/", "lane_tps_during"))
     print("\n%-28s" % "median (runs)" + "".join("%20s" % n for n in names))
     for test in dict.fromkeys(r["test"] for r in rows):

@@ -510,6 +510,8 @@ card of another arch than the build's (`src/card_check.hpp`).
 | Six ~160k-token conversations decoding at once | `serve/arena_long_check.sh` |
 | Draft layer after batched windows in freshly lent pages (guards a NaN the draft layer met there) | `serve/gap_check.sh serve/sfnx-gap.json "plain="` |
 | Batched windows = alone, with and without drafts (every token up to each reference's end) | `bin/batch_test`, `tools/lab.sh batch` |
+| Windows ahead (`FNX_AHEAD`) against plain windows, every row's logits byte for byte, guesses kept and dropped at random (needs the two processes: `bench/six`, plan `exact`) | `bin/fnx_run MODEL ahead` |
+| A lone lane's reply with windows ahead over a toy model: greedy tokens the model's own; sampled ones, every sequence of seven tokens as often as the model has it (chi-square against the enumerated distribution); the engine's calls in order (CPU) | `bin/session_ahead_test` |
 | Batched drafts' sampler against plain sampling, in distribution (3 lanes, open1, 600 seeds: every p ≥ 0.34) | `SAMPLE_TEST_LANES=3 bin/sample_test` |
 | The batched-draft row plan against a brute force over every split | `bin/batch_plan_test` |
 | The prompt path's ring steps: two and three cards' sequences, and consecutive sums over both buffer sets on every supported count (CPU) | `bin/pf_ring_plan_test` |

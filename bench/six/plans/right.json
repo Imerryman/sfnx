@@ -61,17 +61,7 @@
    "rec": true
   },
   "six": {
-   "cards": 6,
-   "split": 36,
-   "env": {
-    "FNX_ARENA": "1",
-    "FNX_READ_TAIL": "15",
-    "FNX_AHEAD": "1",
-    "FNX_DECODE_TIMING": "1"
-   },
-   "env2": {
-    "FNX_ARENA": "1"
-   },
+   "serve": "sfnx-6card.json",
    "front": true
   },
   "four": {
@@ -79,17 +69,7 @@
    "front": true
   },
   "panel-six": {
-   "cards": 6,
-   "split": 36,
-   "env": {
-    "FNX_ARENA": "1",
-    "FNX_READ_TAIL": "15",
-    "FNX_AHEAD": "1",
-    "FNX_DECODE_TIMING": "1"
-   },
-   "env2": {
-    "FNX_ARENA": "1"
-   },
+   "serve": "sfnx-6card.json",
    "tests": [
     "panel"
    ]
@@ -135,7 +115,8 @@
    "args": {
     "--max-context": "65536",
     "--batch": "1"
-   }
+   },
+   "nodraft": true
   },
   "kl-edit1": {
    "cards": 6,
@@ -153,21 +134,11 @@
    "args": {
     "--max-context": "65536",
     "--batch": "1"
-   }
+   },
+   "nodraft": true
   },
   "soak": {
-   "cards": 6,
-   "split": 36,
-   "env": {
-    "FNX_ARENA": "1",
-    "FNX_READ_TAIL": "15",
-    "FNX_AHEAD": "1",
-    "FNX_DECODE_TIMING": "1",
-    "FNX_READ_DECODE_SHARE": "0.15"
-   },
-   "env2": {
-    "FNX_ARENA": "1"
-   },
+   "serve": "sfnx-6card.json",
    "tests": [
     "soak"
    ]
