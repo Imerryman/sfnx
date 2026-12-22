@@ -259,6 +259,7 @@ class Engine:
 
     def tool(self):
         said, _ = self.p.communicate(timeout=1200)
+        (OUT / f"{self.label}.out").write_bytes(said)
         self.quit_s = 0.0
         yield "tool", dict(took_s=time.monotonic() - self.t_start, exit=self.p.returncode, said=said.decode(errors="replace").strip()[-600:])
 
