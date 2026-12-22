@@ -48,6 +48,7 @@
 #include "sfnx_input.hpp"
 #include "serve_sched.hpp"
 #if FNX_DS41
+#include "../src/ds41_bulk_plan.hpp"
 #include "../src/ds41_server_pair.hpp"
 #include "../src/ds41_prompt_pipeline.hpp"
 #include "../src/ds41_route_report.hpp"
@@ -429,6 +430,7 @@ struct Server {
     const int admit_stride = fnx::ds41::admission_stride(pair_windows);
     const bool overlap = fnx::ds41::admit_overlap_option(pair_windows, admit_stride, m.ds41_rt && m.ds41_rt->cpu_tier);
     const bool prompt_pairs = fnx::ds41::server_prompt_pairs_option(e.can_pair_prompt(), overlap, admit_stride);
+    const fnx::ds41::BulkShare shared = fnx::ds41::bulk_share_option(prompt_pairs && e.reads_in_bulk());
     const bool solo_routes = fnx::ds41::solo_routes_option(m.ds41_rt && m.ds41_rt->cpu_tier);
     fnx::ds41::AdmissionTicket<fnx::BatchDecoder> companion;
 #endif
@@ -864,7 +866,17 @@ struct Server {
     std::function<void(int, int)> progress(int slot, long seq, [[maybe_unused]] bool images = false) {
 #if FNX_DS41
         const bool paced = fnx::ds41::pace_admission(admit_stride, slot, images);
-        return [this, slot, seq, paced, pace = fnx::ds41::AdmissionProgress{}](int done, int total) mutable {
+        return [this, slot, seq, paced, pace = fnx::ds41::AdmissionProgress{}, before = 0, since = std::chrono::steady_clock::now()](int done, int total) mutable {
+            const auto now = std::chrono::steady_clock::now();
+            const std::chrono::duration<double> took = now - since;
+            // A chunk of many rows (FNX_DS41_BULK_SHARED) took as long as a dozen windows: the streams beside it have as many. (A read's
+            // last rows wait for nobody: its own first token is next, and then all go on together.)
+            const bool turn = shared.rows && done - before > fnx::ds41::PROMPT_PAIR_ROWS && done < total - 1;
+            before = done;
+            struct Since {
+                std::chrono::steady_clock::time_point& at;
+                ~Since() { at = std::chrono::steady_clock::now(); }
+            } mark{since};
 #else
         return [this, slot, seq](int done, int total) {
 #endif
@@ -914,6 +926,10 @@ struct Server {
                 decode_step();
 #if FNX_DS41
                 if (paced) pace.served(std::chrono::steady_clock::now());
+                while (turn && any_decoding() && std::chrono::steady_clock::now() - now < took * shared.part) {
+                    if (in.stop_now || (slot >= 0 ? in.yielded(slot, seq) || in.bstopped(slot, seq) : solo_yield_to(seq) >= 0)) throw Interrupted{done};
+                    decode_step();
+                }
 #endif
                 drain_pipe();   // (the next chunk, or a checkpoint, needs the engine)
             } catch (const fnx::Refused& ex) {
@@ -1005,7 +1021,13 @@ struct Server {
 #endif
         try {
             reading = slot;
-            s.read(r.ids, st, progress(-1, r.seq), r.hints);
+#if FNX_DS41
+            auto hints = r.hints;
+            hints.go_on = [&] { return !in.stop_now && solo_yield_to(r.seq) < 0 && !any_decoding(); };   // (whoever decodes has a turn after each chunk)
+#else
+            const auto& hints = r.hints;
+#endif
+            s.read(r.ids, st, progress(-1, r.seq), hints);
             reading = -1;
         } catch (const Interrupted& it) {
             reading = -1;
@@ -1156,7 +1178,13 @@ struct Server {
                 companion.launch(e, *dec, slots, i, n, pages_for, [&](int id) { return slot_stopped(id); });
             });
 #endif
-            s.read(r.ids, st, progress(i, r.seq, images), r.hints);
+#if FNX_DS41
+            auto hints = r.hints;
+            hints.go_on = [&] { return !in.stop_now && !in.yielded(i, r.seq) && !in.bstopped(i, r.seq) && !any_decoding(); };
+#else
+            const auto& hints = r.hints;
+#endif
+            s.read(r.ids, st, progress(i, r.seq, images), hints);
             st.prompt_ms += clone_ms;   // the copy is part of this request's prompt cost (0 when no clone ran)
             reading = -1;
         } catch (const Interrupted& it) {
@@ -1258,7 +1286,8 @@ struct Server {
                 continue;
             }
 #if FNX_DS41
-            r.hints.pair_prompt = fnx::ds41::idle_text_prompt(prompt_pairs, images, slots);
+            r.hints.pair_prompt = fnx::ds41::idle_text_prompt(prompt_pairs, images, slots) || (shared.rows && !images);
+            if (shared.rows) r.hints.chunk_rows = [this] { return any_decoding() ? shared.rows : 0; };
 #endif
             if (batch) admit(r, images);
             else solo(r, images);
