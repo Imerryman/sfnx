@@ -102,7 +102,7 @@ def front_config(label, spec):
     """The layout as a front end's config (docs/config.md)."""
     last, args = spec.get("cards", 4) - 4, {**BASE_ARGS, **spec.get("args", {})}
     own = {} if "serve" in spec else {k: v for k, v in BASE.items() if k.startswith("FNX_")}
-    files = ["--native", MODEL, "--mtp", DRAFT, "--draft-vocab", VOCAB]
+    files = ["--native", MODEL, "--mtp", str(TREE / spec["draft"]) if "draft" in spec else DRAFT, "--draft-vocab", VOCAB]
     cfg = dict(exe=spec.get("bin", "bin/sfnx"), args=files + [x for kv in args.items() for x in kv if x is not None], cwd=str(TREE), env={**own, **spec.get("env", {})},
                gpu=[0, 1, 2, 3], log=str(OUT / f"{label}.engine.log"), lib_dirs=["/usr/local/cuda/bin", "/usr/local/cuda/lib64"],
                tokenizer="data/tokenizer", model_name="qfn", host="127.0.0.1", port=18290, giveway_new_tokens=True)
@@ -386,6 +386,12 @@ def t_lanes(e):
         b = e.batch([(prompt("code1"), 256, {})] * n)
         yield f"lanes/code1x{n}", batch_row(b), [r["tokens"] for r in b["rows"]]
     yield from t_mixed6(e)
+
+
+def t_lanes3(e):
+    """t_lanes three times over: one run of several streams is a few percent off the next, as the plans of their windows differ."""
+    for _ in range(3):
+        yield from t_lanes(e)
 
 
 def t_mixed6(e):
