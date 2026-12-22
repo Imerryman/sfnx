@@ -1398,6 +1398,7 @@ void require_shared_q8_stack(const LoadedCard& card, const DeviceTensor& gate, c
 #ifdef FNX_DS41_LOADER
 #include <chrono>
 #include "ds41_cold_alloc.hpp"
+#include "ds41_load_threads.hpp"
 #include <cuda_runtime.h>
 #include "ds41_attn.hpp"
 static_assert(sizeof(fnx::ds41_attn::Window) == 544 && sizeof(fnx::ds41_attn::Compressed) == 288 && sizeof(fnx::ds41_attn::IndexKey) == 68);
@@ -1432,11 +1433,14 @@ CardLoader::CardLoader(const LoadPlan& p, const Gguf& g, int stage, const std::v
     std::set<int> unique(devices.begin(), devices.end());
     if (unique.size() != devices.size()) throw std::runtime_error("ds41 load: duplicate device");
     try {
-        cards.reserve(devices.size());
-        for (int i = 0; i < ncard; ++i) {
-            cards.emplace_back();
-            auto& c = cards.back();
-            c.logical = card0 + i;
+        cards.resize(devices.size());
+        // Each card's arena, slices and views are its own, so a card a thread changes no byte of the plan. The cards of a
+        // stage take different slices of the same experts in the same order and share the page cache's reads.
+        const int threads = load_threads();
+        constexpr size_t ahead = 3 * 16;   // slices: 16 experts, 300 MB of reads in flight
+        parallel_for(size_t(ncard), threads ? ncard : 0, [&](size_t i) {
+            auto& c = cards[i];
+            c.logical = card0 + int(i);
             c.device = devices[i];
             c.memory = p.memory[c.logical];
             c.slot_of.assign(NL * NEXP, -1);
@@ -1450,6 +1454,12 @@ CardLoader::CardLoader(const LoadPlan& p, const Gguf& g, int stage, const std::v
             for (size_t j = 0; j < slices.size(); ++j) {
                 const auto& s = slices[j];
                 const auto& t = g.t(s.name);
+                if (threads && s.expert >= 0 && j + ahead < slices.size() && slices[j + ahead].expert >= 0) {
+                    const auto& later = slices[j + ahead];
+                    const auto& lt = g.t(later.name);
+                    const size_t eb = lt.ne[1] * lt.row_bytes();
+                    read_ahead(lt.data + size_t(later.expert) * eb, eb);
+                }
                 if (s.stack_shared_up) {
                     const auto& up = slices.at(++j);
                     auto gu = load_shared_q8(t, s, g.t(up.name), up, [&](size_t bytes) { return alloc(c, bytes); },
@@ -1505,7 +1515,7 @@ CardLoader::CardLoader(const LoadPlan& p, const Gguf& g, int stage, const std::v
             if (c.used != c.memory.total()) throw std::runtime_error("ds41 arena allocation total differs from plan");
             gpu_check(cudaDeviceSynchronize(), "ds41 sync");
             gpu_check(cudaMemGetInfo(&c.free_after, &total), "ds41 free after");
-        }
+        });
     } catch (...) {
         release();
         throw;
@@ -1591,18 +1601,31 @@ std::unique_ptr<cpu::NumaArena> fill_cold(const LoadPlan& p, const Gguf& g, int 
                          pm.elsewhere, pm.absent, pm.unknown, pm.method.c_str(), pm.detail.c_str());
         }
     }
+    struct Item {
+        int layer, expert, slot;
+    };
+    std::vector<Item> cold;
     for (int l = st.lo; l < st.hi; ++l) {
-        const auto& gate = g.t(name_of(l, "ffn_gate_exps.weight"));
-        const auto& up = g.t(name_of(l, "ffn_up_exps.weight"));
-        const auto& down = g.t(name_of(l, "ffn_down_exps.weight"));
         int slot = 0;
         for (int e = 0; e < NEXP; ++e)
             if (!p.resident[l][e]) {
-                arena->fill(l, slot, gate.data + e * (gate.nbytes / NEXP), up.data + e * (up.nbytes / NEXP),
-                            down.data + e * (down.nbytes / NEXP));
+                cold.push_back({l, e, slot});
                 arena->set_slot(l, e, slot++);
             }
     }
+    // A slot is written by one item alone, so the order the threads take them in does not matter.
+    const int threads = load_threads();
+    parallel_for(cold.size(), threads, [&](size_t i) {
+        const auto [l, e, slot] = cold[i];
+        const uint8_t* m[3];
+        const char* names[] = {"ffn_gate_exps.weight", "ffn_up_exps.weight", "ffn_down_exps.weight"};
+        for (int k = 0; k < 3; ++k) {
+            const auto& t = g.t(name_of(l, names[k]));
+            m[k] = t.data + size_t(e) * (t.nbytes / NEXP);
+            if (threads) read_ahead(m[k], t.nbytes / NEXP);
+        }
+        arena->fill(l, slot, m[0], m[1], m[2]);
+    });
     return arena;
 }
 }  // namespace fnx::ds41
