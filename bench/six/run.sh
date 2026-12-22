@@ -60,6 +60,7 @@ avail=$(awk '/MemAvailable/ {print int($2 / 1024)}' /proc/meminfo)
 (( $(df --output=avail / | tail -1) > min_disk_kib )) || { why="under 16 GB free on /"; exit 1; }
 
 dev=()
+[[ "$draft" == "$models"/* ]] || dev+=(-v "$draft:$draft:ro")
 for u in "${cards[@]}"; do dev+=(--device "nvidia.com/gpu=$u"); done
 [[ -n "${nsys:-}" ]] && dev+=(-v "$nsys:$nsys:ro" -e SIX_NSYS="$nsys")   # a layout with "prof"
 # the container ends by itself too: the time limit inside, and bench.py when the heartbeat below stops (this script gone)
