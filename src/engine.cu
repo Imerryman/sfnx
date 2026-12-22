@@ -825,9 +825,10 @@ void Engine::ensure_pages_of(int lane, int n_pos) {
     }
     if (L.pages.size() == had) return;
     last_lends(true);
+    // in the stream's order: behind a window that runs (a guess's pages are taken then), before whatever reads them
     for (CardBuf* b : cb_) {
         ck(cudaSetDevice(b->dev), "set");
-        ck(cudaMemcpy(b->lanes[(size_t) lane].pt + had, L.pages.data() + had, (L.pages.size() - had) * sizeof(int), cudaMemcpyHostToDevice),
+        ck(cudaMemcpyAsync(b->lanes[(size_t) lane].pt + had, L.pages.data() + had, (L.pages.size() - had) * sizeof(int), cudaMemcpyHostToDevice, b->st),
            "page table");
     }
 }
