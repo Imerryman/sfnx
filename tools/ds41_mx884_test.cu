@@ -3,6 +3,7 @@
 // Build with make FNX_MODEL=ds41 ARCH=70 bin/ds41_mx884_test. No default run.
 #include "../src/ds41_kernels.cu"
 #include "../src/ds41_mx884.cuh"
+#include "ds41_mx884_owner.hpp"
 
 #include <cstdio>
 #include <cstring>
@@ -188,9 +189,15 @@ void run(int ffs, int n, bool table, bool time, cudaStream_t st) {
 int main() {
     using namespace fnx::ds41;
     try {
+        int count = 0;
+        cu(cudaGetDeviceCount(&count));
+        need(count == 1, "requires one visible CUDA device");
+        cu(cudaSetDevice(0));
+        cu(cudaFree(nullptr));
         cudaDeviceProp cap{};
         cu(cudaGetDeviceProperties(&cap,0));
         need(cap.major==7 && cap.minor==0, "requires selected sm70 device");
+        need(mx884_owner::await_host(cap.uuid.bytes), "host did not authorize original CUDA owner");
         cudaStream_t st;
         cu(cudaStreamCreateWithFlags(&st,cudaStreamNonBlocking));
         for (int n=1; n<=16; ++n) run(32,n,n%2,false,st);

@@ -159,7 +159,7 @@ DS41_BIN += bin/ds41_kern_test
 DS41_GOALS += bin/ds41_kern_test
 # Explicit model-free qualification only. The engine never links the probe object.
 DS41_GOALS += bin/ds41_mx884_layout_test bin/ds41_mx884_test
-bin/ds41_mx884_layout_test: tools/ds41_mx884_layout_test.cpp src/ds41_mx884_layout.hpp
+bin/ds41_mx884_layout_test: tools/ds41_mx884_layout_test.cpp src/ds41_mx884_layout.hpp tools/ds41_mx884_owner.hpp
 	@mkdir -p bin
 	g++-14 -std=c++17 -Wall -Wextra -O2 -ffp-contract=off -o $@ $<
 bin/ds41_mx884_test: build/tool_ds41_mx884_test.o
