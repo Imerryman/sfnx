@@ -1,10 +1,10 @@
 {
  "about": "eight cards, two stages of four, by the first layer of the second, windows ahead on and off",
  "order": [
-  "s24",
-  "s25",
+  "s28",
   "s26",
-  "s24-plain"
+  "s30",
+  "s28-plain"
  ],
  "tests": [
   "solo",
@@ -17,23 +17,9 @@
   "long6"
  ],
  "layouts": {
-  "s24": {
+  "s28": {
    "cards": 8,
-   "split": 24,
-   "env": {
-    "FNX_ARENA": "1",
-    "FNX_READ_TAIL": "15",
-    "FNX_DECODE_TIMING": "1",
-    "FNX_AHEAD": "1"
-   },
-   "env2": {
-    "FNX_ARENA": "1"
-   },
-   "cpus2": "18-35,54-71"
-  },
-  "s25": {
-   "cards": 8,
-   "split": 25,
+   "split": 28,
    "env": {
     "FNX_ARENA": "1",
     "FNX_READ_TAIL": "15",
@@ -59,13 +45,28 @@
    },
    "cpus2": "18-35,54-71"
   },
-  "s24-plain": {
+  "s30": {
    "cards": 8,
-   "split": 24,
+   "split": 30,
    "env": {
     "FNX_ARENA": "1",
     "FNX_READ_TAIL": "15",
-    "FNX_DECODE_TIMING": "1"
+    "FNX_DECODE_TIMING": "1",
+    "FNX_AHEAD": "1"
+   },
+   "env2": {
+    "FNX_ARENA": "1"
+   },
+   "cpus2": "18-35,54-71"
+  },
+  "s28-plain": {
+   "cards": 8,
+   "split": 28,
+   "env": {
+    "FNX_ARENA": "1",
+    "FNX_READ_TAIL": "15",
+    "FNX_DECODE_TIMING": "1",
+    "FNX_AHEAD": "0"
    },
    "env2": {
     "FNX_ARENA": "1"

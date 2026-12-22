@@ -59,10 +59,14 @@ that was killed keeps its memory until it is a zombie, a second or more after it
 
 ## Eight cards
 
-Two stages of four: the last process is the same build as the first with `FNX_NCARD=4`, as `bin/sfnx_stage_f4`. In a plan:
+Two stages of four: the last process is `bin/sfnx_stage` built with `FNX_NCARD=4`, as `bin/sfnx_stage_f4`. In a plan:
 
-    {"cards": 8, "split": 24, "env": {...}, "env2": {...}, "cpus2": "18-35,54-71"}
+    {"cards": 8, "split": 28, "env": {...}, "env2": {...}, "cpus2": "18-35,54-71"}
 
-`cards` in `host.env` then lists eight, each stage's four together, in PCI order (`gpus`, `gpus2` in the layout name
-others). With 2 x 32 + 2 x 16 GB a stage, every expert fits at any split from about 20 to 28; the halves are even at 24, and the
-last also has the head and the draft layer, so try 24, 25 and 26. `plans/eight.json` does, with windows ahead on and off.
+`cards` in `host.env` then lists eight, each stage's four together on one socket, in PCI order (`gpus`, `gpus2` in the
+layout name others). Nothing else changes: same settings, same tests.
+
+Not an even split. The last stage also runs the head and every lane's draft calls, about 5 ms a window with six lanes
+decoding, so by the six cards' timings the two are even near 30 for decoding and near 25 for long prompts; at 24 / 24 six
+lanes would gain next to nothing over six cards. `plans/eight.json` tries 28, 26 and 30, and 28 without windows ahead.
+With 2 x 32 + 2 x 16 GB a stage, every expert fits at any of them.

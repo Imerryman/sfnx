@@ -1,7 +1,9 @@
 {
- "about": "what else the first stage could do: its experts split 6,6,4,4, its process on its cards' socket, a guess sent a layer at a time; conversations taking turns with windows ahead and without, and with a fourth graph a window size; a 73k read beside a decoding lane by the lanes' share of the time",
+ "about": "what else the first stage could do: its window graphs captured on every card at once, its experts split 6,6,4,4, its process on its cards' socket, a guess sent a layer at a time; conversations taking turns with windows ahead and without, and with a fourth graph a window size; a 73k read beside a decoding lane by the lanes' share of the time",
  "order": [
   "base",
+  "capture",
+  "capture-exact",
   "ff64",
   "pin",
   "cut1",
@@ -9,7 +11,8 @@
   "g4",
   "s10",
   "s20",
-  "s30"
+  "s30",
+  "s20-pass1"
  ],
  "tests": [
   "solo",
@@ -168,6 +171,64 @@
    },
    "tests": [
     "solo"
+   ]
+  },
+  "capture": {
+   "cards": 6,
+   "split": 36,
+   "env": {
+    "FNX_ARENA": "1",
+    "FNX_READ_TAIL": "15",
+    "FNX_AHEAD": "1",
+    "FNX_DECODE_TIMING": "1",
+    "FNX_PAR_CAPTURE": "1"
+   },
+   "env2": {
+    "FNX_ARENA": "1",
+    "FNX_PAR_CAPTURE": "1"
+   },
+   "tests": [
+    "swap",
+    "solo",
+    "lanes"
+   ]
+  },
+  "capture-exact": {
+   "cards": 6,
+   "split": 36,
+   "env": {
+    "FNX_ARENA": "1",
+    "FNX_AHEAD": "1",
+    "FNX_PAR_CAPTURE": "1",
+    "FNX_BATCH_DRAFTS": "1"
+   },
+   "env2": {
+    "FNX_ARENA": "1",
+    "FNX_BATCH_DRAFTS": "1"
+   },
+   "args": {
+    "--max-context": "65536",
+    "--batch": "6"
+   },
+   "tool": "bin/batch_test MODEL DRAFT VOCAB 64 ref/long2.bin ref/code1.bin ref/long2.bin"
+  },
+  "s20-pass1": {
+   "cards": 6,
+   "split": 36,
+   "env": {
+    "FNX_ARENA": "1",
+    "FNX_READ_TAIL": "15",
+    "FNX_AHEAD": "1",
+    "FNX_DECODE_TIMING": "1",
+    "FNX_READ_DECODE_SHARE": "0.2",
+    "FNX_PF_PASS": "1"
+   },
+   "env2": {
+    "FNX_ARENA": "1",
+    "FNX_PF_PASS": "1"
+   },
+   "tests": [
+    "beside"
    ]
   }
  }
