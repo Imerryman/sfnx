@@ -37,6 +37,7 @@ BatchDrafts batch_drafts();
 void nano_stage_report();   // FNX_NANO_STAGES=1: the last window's time by stage (nano_engine.cu)
 #endif
 struct PipeRemote;          // ds41 WP5b: the channel between two processes' stages (pipe_remote.hpp)
+struct PfChunk;             // a chunk of a prompt pass (prompt_passes.hpp)
 // FNX_RING_F32: decode's sums between cards as fp32 (true) or fp16 pairs; fp16 pairs by default.
 // Read at each call (an Engine reads it when it is made; the lab's identity records reads it too); not 0 or 1 throws
 bool ring_f32();
@@ -493,10 +494,6 @@ private:
     // experts not in a slot are copied into VRAM once per pass); a chunk's rows are embedded in its pinned set already.
     // `between` runs on the host while the cards work
     static constexpr int PF_PASS = 8, PF_SETS = 2 * PF_PASS;
-    struct PfChunk {
-        std::vector<int> tokens;
-        int after, set;
-    };
     void prefill_pass(const std::vector<PfChunk>& chunks, bool staging, const std::function<void()>& between);
     float* pf_emb_[PF_SETS] = {};   // pinned, a set per chunk of two passes: its token embeddings and PLE rows (PF_C rows of N), (position, tag)s
     float* pf_ple_[PF_SETS] = {};

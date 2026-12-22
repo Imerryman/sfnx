@@ -10,7 +10,8 @@
 // engine made) gets its result record. Each engine the first process makes starts with PK_ENGINE (its settings; the
 // last makes its own engine with them and answers PK_READY) and ends with PK_END, so one pair of processes serves engine
 // after engine (fnx_run's runs). Either process that stops on an error says why in the header and sets the abort word;
-// the other's waits throw with that reason, and also when the other process is gone (its pid).
+// the other's waits throw with that reason, also when the other process has ended (its pid), and when what they wait for
+// does not come in limit_s: a process can hang without ending. The last's wait for its next command alone has no limit.
 #pragma once
 
 #include <fcntl.h>
@@ -22,6 +23,7 @@
 #include <cerrno>
 #include <chrono>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <functional>
 #include <stdexcept>
@@ -46,7 +48,7 @@ enum PipeKind : uint32_t {
     PK_DRAFT,          // draft(...) -> PK_DRAFTED
     PK_TOP,            // top_tokens(T, penalties) -> PK_TOPS
     PK_LOGITS,         // last_logits(T) -> PK_FLOATS
-    PK_PREFILL,        // prefill(tokens, after) in the first's chunks, its rows from the prompt link
+    PK_PREFILL,        // one pass of a prompt (prompt_passes.hpp): its tokens in the first's chunks, the rows from the prompt link
     PK_SAVE,           // save_state(kv) kept under an id
     PK_LOAD,           // load_state(the id's)
     PK_DROP,           // the id's state freed
@@ -169,15 +171,6 @@ template <class Tell, class Run, class Progress> void pipe_pass_told(bool late, 
     tell();
 }
 
-// The prompt link carries residuals, not the token embeddings the last stage's
-// draft layer also needs. Row t uses token t+1. The caller embeds the separate
-// lookahead for the last row, just as on a single stage.
-template <int Width, class Embed>
-void pipe_prefill_draft(const std::vector<int>& tokens, int pos, float* emb, Embed embed) {
-    for (size_t i = 1; i < tokens.size(); ++i)
-        embed(tokens[i], pos + (int) i, emb + i * Width);
-}
-
 inline PipeMsg pipe_window(int kind, unsigned seq, const std::vector<int>& lanes, const std::vector<int>& counts,
                            const std::vector<int>& tokens) {
     PipeMsg m;
@@ -218,6 +211,21 @@ inline uint64_t pipe_ld(const uint64_t* p) { return __atomic_load_n(p, __ATOMIC_
 inline void pipe_st(uint64_t* p, uint64_t v) { __atomic_store_n(p, v, __ATOMIC_RELEASE); }
 inline int32_t pipe_ld32(const int32_t* p) { return __atomic_load_n(p, __ATOMIC_ACQUIRE); }
 inline void pipe_st32(int32_t* p, int32_t v) { __atomic_store_n(p, v, __ATOMIC_RELEASE); }
+
+// whether a process has ended: gone, or a zombie its parent has not reaped yet, which kill(pid, 0) still finds
+inline bool pipe_ended(int32_t pid) {
+    if (::kill(pid, 0) != 0 && errno == ESRCH) return true;
+    char at[48], s[512];
+    std::snprintf(at, sizeof at, "/proc/%d/stat", pid);
+    const int fd = ::open(at, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return false;   // no /proc here: what kill said
+    const ssize_t n = ::read(fd, s, sizeof s - 1);
+    ::close(fd);
+    if (n <= 0) return false;
+    s[n] = 0;
+    const char* p = std::strrchr(s, ')');   // the state follows the name, which may hold anything
+    return p && p[1] == ' ' && (p[2] == 'Z' || p[2] == 'X');
+}
 
 class PipeChan {
 public:
@@ -289,7 +297,7 @@ public:
                         const uint64_t total = ok ? h->total : 0;
                         const int32_t first = ok ? h->pid[0] : 0;
                         ::munmap(m, sizeof(PipeHdr));
-                        if (ok && first > 0 && (::kill(first, 0) == 0 || errno == EPERM)) {
+                        if (ok && first > 0 && !pipe_ended(first)) {
                             map(fd, total, path);
                             me_ = 1;
                             hdr()->pid[1] = (int32_t) ::getpid();
@@ -330,14 +338,19 @@ public:
         const int32_t a = pipe_ld32(&h->abort);
         if (a && a != 1 + me_) throw std::runtime_error(std::string("pipeline stage ") + std::to_string(a - 1) + " stopped: " + h->err);
         const int32_t pid = __atomic_load_n(&h->pid[1 - me_], __ATOMIC_ACQUIRE);
-        if (pid > 0 && ::kill(pid, 0) != 0 && errno == ESRCH)
+        if (pid > 0 && pipe_ended(pid))
             throw std::runtime_error("pipeline stage " + std::to_string(1 - me_) + "'s process " + std::to_string(pid) + " is gone");
     }
     // until done(): a spin, then yielding the core for the first 50 ms (a window's answer comes within that: a sleep's
     // wake-up would add ~50 us to every round trip), then 20 us sleeps (an idle process); the other process checked every
-    // ~20 ms; what: for the messages; timeout_s > 0: at most that long
+    // ~20 ms; what: for the messages; at most timeout_s (0: limit_s)
+    static constexpr double NO_LIMIT = -1.0;
+    // longer than anything the other process does between two answers: a few prompt passes (~1 s each), a window's first
+    // capture, a state of tens of GB, experts read back from disk. FNX_PIPE_REPLY_S (PipeRemote)
+    double limit_s = 60;
     std::function<void()> idle;   // called over and over by a wait: the caller's other work (Engine::stage_idle)
     template <typename F> void wait(F done, const char* what, double timeout_s = 0) const {
+        if (timeout_s == 0) timeout_s = limit_s;
         for (int i = 0; i < 4096; ++i) {
             if (done()) return;
             if (idle) idle();
@@ -371,7 +384,7 @@ public:
     }
     uint64_t posted() const { return posted_; }
     void next_cmd(uint32_t& kind, uint64_t& num, PipeMsg& m) {
-        take(hdr()->cmd_off, (uint64_t) hdr()->lay.cmd_bytes, &hdr()->cmd_w, &hdr()->cmd_r, kind, num, m, "the first stage's next call", 0);
+        take(hdr()->cmd_off, (uint64_t) hdr()->lay.cmd_bytes, &hdr()->cmd_w, &hdr()->cmd_r, kind, num, m, "the first stage's next call", NO_LIMIT);
         if (num != ++taken_) throw std::runtime_error("pipe: command " + std::to_string(num) + " where " + std::to_string(taken_) + " belongs");
     }
     void reply(uint32_t kind, uint64_t num, const PipeMsg& m) {

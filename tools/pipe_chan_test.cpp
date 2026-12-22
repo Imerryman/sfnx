@@ -4,8 +4,10 @@
 //      ends), some answered, every answer the command's payload transformed, checked in order;
 //   2. results waited for out of their commands' order (PipeRemote keeps the early ones);
 //   3. the other process stopping on an error: the waiter's exception carries its reason;
-//   4. the other process gone (killed): the waiter's exception says so; a wait with a deadline that passes throws;
-//   5. a stale pair: a process with another FNX_PIPE_ID does not attach.
+//   4. the other process taking a command and never answering: every wait of the engine's ends at the channel's limit; the
+//      other process gone (killed, its parent having reaped it or not): the waiter's exception says so;
+//   5. a stale pair: a process with another FNX_PIPE_ID does not attach;
+//   6. prompts read through Engine::prefill's own loop, windows and ended reads between their passes (read_prompts).
 // A step limit (alarm) turns a hang into a failure. Exit 0 when all pass.
 #include <signal.h>
 #include <sys/wait.h>
@@ -20,6 +22,7 @@
 #include <vector>
 
 #include "../src/pipe_remote.hpp"
+#include "../src/prompt_passes.hpp"
 
 using namespace fnx;
 
@@ -41,13 +44,25 @@ PipeLayout small_layout() {
     return L;
 }
 
+constexpr uint32_t LATE = 901, HANG = 902;
+void embed_two(int id, int cell, float* row) { row[0] = (float) id, row[1] = (float) cell; }
+// where card `sender` of the first stage says that chunk `seq`'s rows are in the prompt link
+unsigned* flag_of(const PipeChan& ch, unsigned seq, int sender) {
+    const PipeLayout& L = ch.hdr()->lay;
+    return (unsigned*) (ch.base() + ch.hdr()->pf_flags_off) + ((size_t) (seq % (unsigned) L.pf_slots) * (size_t) L.win_senders + (size_t) sender) * PIPE_FLAG_WORDS;
+}
+
+unsigned pipe_flag(const PipeChan& ch, unsigned seq, int sender) { return __atomic_load_n(flag_of(ch, seq, sender), __ATOMIC_ACQUIRE); }
+
 // the last stage's side: answers every command whose first word is odd with the payload reversed and plus one; kind
-// 900 fails with a reason; kind 901 sleeps a while (the first's deadline test)
+// 900 fails with a reason
 int child(const std::string& path, uint64_t id) {
     try {
         PipeChan ch;
         ch.attach(path, id, 30);
-        int pos = 37;   // resume at a nonzero cell
+        int pos = 37, token = 100;   // resume at a nonzero cell; the prompts' tokens are numbers that go on from pass to pass
+        unsigned chunk = 0;
+        if (std::getenv("CHILD_LIMIT")) ch.limit_s = 0.2;
         for (;;) {
             uint32_t kind = 0;
             uint64_t num = 0;
@@ -58,39 +73,58 @@ int child(const std::string& path, uint64_t id) {
                 ch.fail("the test's reason, command " + std::to_string(num));
                 return 1;
             }
-            if (kind == 901) {
-                usleep(1500 * 1000);
+            if (kind == LATE) {   // answers after more than its own waits' limit; it waited longer than that for this command
+                PipeMsg o;
+                o.put(ch.limit_s < 1.0);
+                ch.reply(PK_TOKENS, num, o);
                 continue;
             }
+            if (kind == HANG)
+                for (;;) pause();   // taken and never answered, the process alive
             if (kind == PK_PREFILL) {
-                // Like the stage worker, finish the advertised rows before accepting the next command.
+                // Like the stage worker: the pass's rows, a chunk's once every card of the first stage has raised its flag in
+                // the link, then the draft layer's beside them; nothing else until all of it is read.
                 const int after = m.get();
                 const auto tokens = m.get_list(), plan = m.get_list();
                 m.done();
                 if (plan.empty() || plan[0] != (int) plan.size() - 1) throw std::runtime_error("expected one pass");
-                int rows = 0;
-                for (size_t i = 1; i < plan.size(); ++i) rows += plan[i];
-                if (rows != (int) tokens.size() || tokens.empty() || after != tokens.back() + 1)
-                    throw std::runtime_error("wrong pass length or following token");
-                // The receiver starts with no host embeddings. Compare the exact shifted
-                // slice read by prefill_draft and its final lookahead to the unsplit prompt.
-                int start = 0;
+                std::vector<PfChunk> pass;
+                size_t at = 0;
                 for (size_t i = 1; i < plan.size(); ++i) {
-                    const int n = plan[i], end = start + n;
-                    std::vector<int> chunk(tokens.begin() + start, tokens.begin() + end);
-                    std::vector<float> emb(2 * (n + 1), -1.f);
-                    auto embed = [](int id, int cell, float* row) { row[0] = (float) id; row[1] = (float) cell; };
-                    pipe_prefill_draft<2>(chunk, pos + start, emb.data(), embed);
-                    if (emb[0] != -1 || emb[1] != -1 || emb[2 * n] != -1 || emb[2 * n + 1] != -1)
-                        throw std::runtime_error("draft wrote outside the shifted slice");
-                    embed(end < rows ? tokens[end] : after, pos + end, emb.data() + 2 * n);
-                    for (int r = 1; r <= n; ++r)
-                        if (emb[2 * r] != tokens[start + r - 1] + 1 || emb[2 * r + 1] != pos + start + r)
-                            throw std::runtime_error("wrong draft embedding or absolute cell");
-                    start = end;
+                    if (plan[i] < 1 || at + (size_t) plan[i] > tokens.size()) throw std::runtime_error("chunks past the pass's tokens");
+                    pass.push_back({std::vector<int>(tokens.begin() + (long) at, tokens.begin() + (long) at + plan[i]), 0, (int) i - 1, false});
+                    at += (size_t) plan[i];
+                    pass.back().after = at < tokens.size() ? tokens[at] : after;
                 }
-                pos += rows;
-                pipe_st(&ch.hdr()->pf_read, pipe_ld(&ch.hdr()->pf_read) + plan[0]);
+                if (at != tokens.size()) throw std::runtime_error("tokens in no chunk");
+                for (const int t : tokens)
+                    if (t != token++) throw std::runtime_error("the prompt's tokens out of order");
+                if (after != token) throw std::runtime_error("another token after the pass");
+                for (const PfChunk& c : pass) {
+                    (void) c;
+                    ++chunk;
+                    ch.wait([&] { return pipe_flag(ch, chunk, 0) == chunk && pipe_flag(ch, chunk, 1) == chunk; }, "a chunk's rows", 5);
+                    pipe_st(&ch.hdr()->win_read, chunk);   // the test's own word: this chunk is being read
+                }
+                // nothing here embedded the tokens: every row's next one is, at its cell, and nothing else is touched
+                std::vector<std::vector<float>> rows(pass.size(), std::vector<float>(2 * 9, -1.f)), last(pass.size(), std::vector<float>(2, -1.f));
+                size_t drafted = 0;
+                int first = pos;
+                prompt_drafts<2>(
+                    pass, pos, [&](int set) { return rows[(size_t) set].data(); }, [&](int set) { return last[(size_t) set].data(); }, embed_two,
+                    [&](size_t j) {
+                        const PfChunk& c = pass[j];
+                        const int n = (int) c.tokens.size();
+                        if (j != drafted++ || rows[j][0] != -1 || rows[j][2 * (size_t) n] != -1) throw std::runtime_error("the draft layer's rows out of place");
+                        for (int t = 0; t < n; ++t) {
+                            const float* r = t + 1 < n ? &rows[j][2 * (size_t) (t + 1)] : last[j].data();
+                            if (r[0] != (float) (c.tokens[(size_t) t] + 1) || r[1] != (float) (first + t + 1)) throw std::runtime_error("a wrong draft embedding or cell");
+                        }
+                        first += n;
+                    });
+                if (drafted != pass.size()) throw std::runtime_error("a chunk the draft layer did not read");
+                pos = first;
+                pipe_st(&ch.hdr()->pf_read, chunk);
             } else if (kind == PK_COMMIT_ROWS) {
                 const auto keep = m.get_list();
                 m.done();
@@ -115,6 +149,91 @@ int child(const std::string& path, uint64_t id) {
     }
 }
 
+// Prompts read by Engine::prefill's own loop (prompt_passes) over the real channel. Here a pass "runs" by raising its chunks'
+// flags in the link, as the cards do once their rows are in it, and a lane that decodes beside the read has a window after
+// every chunk. What is checked, against the chunks that ran, counted there and not where they are told:
+//   - a window is answered in every report: the last stage was told of no pass whose rows are not there (the whole prompt told
+//     at once leaves it waiting for the next pass's, and the window behind it)
+//   - told before its windows, a pass is told before it runs: the last stage takes its first chunk while the next one runs
+//   - told after them, the windows wait for none of it
+//   - a read that a report ends has told the last stage of every pass that ran: the lane's next window comes after them
+void read_prompts(const std::shared_ptr<PipeRemote>& r) {
+    struct Ended {};
+    const PipeHdr* h = r->chan.hdr();
+    const unsigned slots = (unsigned) h->lay.pf_slots;
+    int token = 100;
+    unsigned ran = 0;   // chunks, over all the reads
+    auto window = [&] {
+        const PipeMsg w = pipe_window(2, ran, {0}, {1}, {42});
+        const PipeMsg out = r->wait(r->post(PK_WINDOW, w), PK_TOKENS, 5);
+        check(out.w == w.w, "a window's answer");
+    };
+    for (const bool late : {false, true})
+        for (const bool ramp : {false, true})
+            for (const int rows : {1, 8, 11, 16, 43, 64})
+                for (const int stop : {0, 1, 2, 3}) {   // a report that ends the read: none, or the one after so many chunks
+                    std::vector<int> prompt;
+                    for (int i = 0; i < rows; ++i) prompt.push_back(token + i);
+                    size_t begun = 0, reported = 0, in_pass = 0;
+                    std::vector<bool> embedded((size_t) rows, false);
+                    PassSteps f;
+                    f.embed = [&](size_t i, const std::vector<PfChunk>& chunks) {
+                        for (const PfChunk& c : chunks)
+                            for (const int t : c.tokens) {
+                                check(t == prompt[i] && !embedded[i], "each row embedded once, at its place");
+                                embedded[i++] = true;
+                            }
+                    };
+                    f.tell = [&](const PipeMsg& m) { r->post(PK_PREFILL, m); };
+                    f.late = [&] { return late; };
+                    f.run = [&](const std::vector<PfChunk>& pass, const std::function<void()>& between) {
+                        between();
+                        in_pass = pass.size();
+                        for (size_t j = 0; j < pass.size(); ++j) {
+                            for (const int t : pass[j].tokens) {
+                                check(t == prompt[begun] && embedded[begun] && pass[j].embedded, "a pass's rows, embedded before it runs");
+                                ++begun;
+                            }
+                            check(pass[j].after == (begun < prompt.size() ? prompt[begun] : token + rows), "the token after a chunk");
+                            const unsigned seq = ++ran;
+                            if (seq > slots) r->chan.wait([&] { return pipe_ld(&h->pf_read) >= seq - slots; }, "a free prompt slot in the link", 5);
+                            for (int card = 0; card < h->lay.win_senders; ++card) __atomic_store_n(flag_of(r->chan, seq, card), seq, __ATOMIC_RELEASE);
+                            if (!late && j == 0 && pass.size() > 1)
+                                r->chan.wait([&] { return pipe_ld(&h->win_read) >= seq; }, "the last stage at a pass's first chunk while its next runs", 5);
+                        }
+                    };
+                    int reports = 0;
+                    f.report = [&](int upto) {
+                        check(upto > (int) reported && upto <= (int) begun, "the rows read so far");
+                        reported = (size_t) upto;
+                        window();
+                        check(pipe_ld(&h->pf_read) == (late ? ran - in_pass : ran), late ? "windows told before their pass wait for the passes before it alone"
+                                                                                         : "windows told after their pass come after it");
+                        if (++reports == stop) throw Ended{};
+                    };
+                    bool ended = false;
+                    try {
+                        prompt_passes(prompt, token + rows, 8, 2, ramp, f);
+                    } catch (const Ended&) {
+                        ended = true;
+                    }
+                    check(ended ? reports == stop : begun == prompt.size() && reported == begun, "a whole read, or one ended where it was");
+                    window();
+                    check(pipe_ld(&h->pf_read) == ran, "the lane's next window comes after every pass that ran");
+                    token += (int) begun;
+                }
+    // a chunk this process embedded for its own first layer: only the row after its last is new to the draft layer
+    std::vector<float> rows(2 * 9), last(2);
+    for (int t = 0; t < 8; ++t) embed_two(500 + t, 90 + t, &rows[2 * (size_t) t]);
+    const std::vector<float> was = rows;
+    int drafts = 0;
+    prompt_drafts<2>(
+        {{{500, 501, 502, 503, 504, 505, 506, 507}, 508, 0, true}}, 90, [&](int) { return rows.data(); }, [&](int) { return last.data(); }, embed_two,
+        [&](size_t) { ++drafts; });
+    check(rows == was && last[0] == 508 && last[1] == 98 && drafts == 1, "an embedded chunk's rows for the draft layer");
+    std::printf("prompt reads: 96, %u chunks through the link, each pass told in its turn, a window after every chunk: %s\n", ran, fails ? "FAIL" : "ok");
+}
+
 pid_t spawn(const std::string& path, uint64_t id) {
     const pid_t p = fork();
     if (p == 0) _exit(child(path, id));
@@ -123,7 +242,7 @@ pid_t spawn(const std::string& path, uint64_t id) {
 
 }  // namespace
 
-int main() {
+static int run() {
     alarm(240);   // the step limit: a hang is a failure
     const std::string path = "/dev/shm/pipe_chan_test." + std::to_string(getpid());
     // ---- 1 and 2
@@ -131,76 +250,7 @@ int main() {
         auto r = std::make_shared<PipeRemote>();
         r->chan.create(path, small_layout(), 7);
         const pid_t kid = spawn(path, 7);
-        // A disk prompt starts with a single chunk. Progress has to get a window back
-        // before any of the next pass's rows exist. Also exercise a short final chunk.
-        struct Chunk { std::vector<int> tokens; int after; };
-        int token = 100;
-        unsigned sent = 0;
-        for (const auto& sizes : std::vector<std::vector<int>>{{8}, {8, 8}, {8, 3}, {1}}) {
-            std::vector<Chunk> pass;
-            for (int size : sizes) {
-                std::vector<int> ids;
-                while (size-- > 0) ids.push_back(token++);
-                pass.push_back({ids, token});
-            }
-            const PipeMsg request = pipe_prefill_pass(pass);
-            PipeMsg copy = request;
-            check(copy.get() == token, "MTP token after this pass");
-            const auto payload = copy.get_list();
-            std::vector<int> expected;
-            for (const auto& c : pass) expected.insert(expected.end(), c.tokens.begin(), c.tokens.end());
-            check(payload == expected, "pass token order");
-            auto plan = sizes;
-            plan.insert(plan.begin(), (int) sizes.size());
-            check(copy.get_list() == plan, "preserve chunk boundaries");
-            copy.done();
-            r->post(PK_PREFILL, request);
-            sent += (unsigned) pass.size();
-            const PipeMsg window = pipe_window(2, sent, {0}, {1}, {42});
-            const auto result = r->wait(r->post(PK_WINDOW, window), PK_TOKENS, 5);
-            check(result.w == window.w && pipe_ld(&r->chan.hdr()->pf_read) == sent,
-                  "progress window completed before sending the next pass");
-        }
-        // pipe_pass_told: whether a pass is told before or after its progress call, that call's window comes back with the
-        // last stage told no pass this one has not run; told after, the window waits for the passes before it alone.
-        // A read that progress ends leaves the last stage told of the pass it ended on
-        for (const bool late : {false, true}) {
-            struct Ended {};
-            for (const int passes : {1, 4}) {
-                bool ended = false;
-                try {
-                    for (int k = 0; k < passes; ++k) {
-                        std::vector<Chunk> pass;
-                        for (int c = 0; c < 2; ++c) {
-                            std::vector<int> ids;
-                            for (int j = 0; j < 8; ++j) ids.push_back(token++);
-                            pass.push_back({ids, token});
-                        }
-                        const uint64_t before = sent;
-                        bool ran = false;
-                        pipe_pass_told(
-                            late,
-                            [&] {
-                                r->post(PK_PREFILL, pipe_prefill_pass(pass));
-                                sent += (unsigned) pass.size();
-                            },
-                            [&] { ran = true; },
-                            [&] {
-                                const PipeMsg window = pipe_window(2, sent, {0}, {1}, {42});
-                                const auto result = r->wait(r->post(PK_WINDOW, window), PK_TOKENS, 5);
-                                check(ran && result.w == window.w, "a window after the pass ran, answered");
-                                check(pipe_ld(&r->chan.hdr()->pf_read) == (late ? before : before + pass.size()),
-                                      late ? "a window told before its pass waits for the passes before" : "a window told after its pass waits for it");
-                                if (k == 3) throw Ended{};
-                            });
-                    }
-                } catch (const Ended&) {
-                    ended = true;
-                }
-                check(ended == (passes == 4), "progress ends the read");
-                r->chan.wait([&] { return pipe_ld(&r->chan.hdr()->pf_read) == sent; }, "every pass that ran read by the last stage", 5);
-            }
-        }
+        read_prompts(r);
         std::mt19937 rng(12345);
         long answered = 0, words = 0;
         for (int k = 0; k < 6000; ++k) {
@@ -283,38 +333,78 @@ int main() {
         waitpid(kid, &st, 0);
         std::printf("the other process's error reaches the waiter: %s\n", threw ? "ok" : "FAIL");
     }
-    // ---- 4: the other process gone; a deadline that passes
+    // ---- 4: the other process hangs, or is gone. The waits are the engine's own: none names a time, the channel's limit holds
     {
         auto r = std::make_shared<PipeRemote>();
+        check(r->chan.limit_s == 60, "a wait's limit unless FNX_PIPE_REPLY_S says another");
         r->chan.create(path, small_layout(), 9);
         const pid_t kid = spawn(path, 9);
         r->chan.wait([&] { return __atomic_load_n(&r->chan.hdr()->pid[1], __ATOMIC_ACQUIRE) != 0; }, "the child to attach", 30);
-        bool late = false;
-        try {
-            PipeMsg q;
-            q.put(901);
-            r->post(901, q);
-            PipeMsg a;
-            a.put(5);
-            (void) r->wait(r->post(800, a), PK_TOKENS, 0.5);
-        } catch (const std::exception& e) {
-            late = std::strstr(e.what(), "0 s waiting for") != nullptr || std::strstr(e.what(), "waiting for") != nullptr;
-        }
-        check(late, "a wait past its deadline throws");
+        r->chan.limit_s = 0.3;
+        const uint64_t taken = r->post(HANG, PipeMsg{});   // a window's command, taken and never answered
+        auto late = [&](const char* what, const std::function<void()>& f) {
+            const auto t0 = std::chrono::steady_clock::now();
+            std::string said;
+            try {
+                f();
+            } catch (const std::exception& e) {
+                said = e.what();
+            }
+            const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+            check(said.find(what) != std::string::npos && s >= 0.3 && s < 10, std::string("a wait for ") + what + " ends at its limit (it said: " + said + ")");
+        };
+        late("the last stage's result", [&] { (void) r->wait(taken, PK_TOKENS); });
+        late("the last stage's result", [&] { (void) r->call(PK_TOP, PipeMsg{}, PK_TOPS); });
+        late("a free window slot", [&] { r->chan.wait([&] { return pipe_ld(&r->chan.hdr()->win_read) >= 1; }, "a free window slot in the link"); });
+        late("room in the command ring", [&] {
+            PipeMsg m;
+            m.w.assign(60000, 0);
+            for (int i = 0; i < 100; ++i) r->post(800, m);
+        });
+        // killed, and not reaped: a zombie, which kill(pid, 0) still finds
+        r->chan.limit_s = 60;
         kill(kid, SIGKILL);
-        int st = 0;
-        waitpid(kid, &st, 0);
+        siginfo_t info;
+        waitid(P_PID, (id_t) kid, &info, WEXITED | WNOWAIT);
+        check(kill(kid, 0) == 0 && pipe_ended(kid) && !pipe_ended(getpid()), "a zombie has ended, this process has not");
         bool gone = false;
+        const auto t0 = std::chrono::steady_clock::now();
         try {
-            PipeMsg q;
-            q.put(7);
-            (void) r->wait(r->post(800, q), PK_TOKENS, 30);
+            (void) r->wait(taken, PK_TOKENS);
         } catch (const std::exception& e) {
             gone = std::strstr(e.what(), "is gone") != nullptr;
             if (!gone) std::printf("  (it said: %s)\n", e.what());
         }
-        check(gone, "the waiter throws when the other process is gone");
-        std::printf("a deadline passes: %s; the other process killed: %s\n", late ? "ok" : "FAIL", gone ? "ok" : "FAIL");
+        check(gone && std::chrono::steady_clock::now() - t0 < std::chrono::seconds(5), "the waiter throws when the other process is gone, reaped or not");
+        waitpid(kid, nullptr, 0);
+        check(pipe_ended(kid), "a process reaped has ended");
+        setenv("FNX_PIPE_REPLY_S", "7", 1);
+        check(PipeRemote().chan.limit_s == 7, "FNX_PIPE_REPLY_S");
+        setenv("FNX_PIPE_REPLY_S", "0", 1);
+        bool refused = false;
+        try {
+            PipeRemote none;
+        } catch (const std::exception&) {
+            refused = true;
+        }
+        unsetenv("FNX_PIPE_REPLY_S");
+        check(refused, "no limit at all is refused");
+        std::printf("a process that takes a command and hangs, and one killed: %s\n", fails ? "FAIL" : "ok");
+    }
+    // the last stage's own wait for its next command has no limit: the first may have nothing to do for hours
+    {
+        auto r = std::make_shared<PipeRemote>();
+        r->chan.create(path, small_layout(), 12);
+        setenv("CHILD_LIMIT", "1", 1);
+        const pid_t kid = spawn(path, 12);
+        unsetenv("CHILD_LIMIT");
+        usleep(700 * 1000);
+        PipeMsg out = r->wait(r->post(LATE, PipeMsg{}), PK_TOKENS, 5);
+        check(out.get() == 1, "a command after more than the other waits' limit");
+        r->post(PK_STOP, PipeMsg{});
+        int st = 0;
+        waitpid(kid, &st, 0);
+        check(WIFEXITED(st) && WEXITSTATUS(st) == 0, "an idle last stage stays");
     }
     // ---- 5: another pair's id does not attach
     {
@@ -337,4 +427,13 @@ int main() {
     unlink(path.c_str());
     std::printf(fails ? "pipe_chan_test: %d failure(s)\n" : "pipe_chan_test: ok\n", fails);
     return fails ? 1 : 0;
+}
+
+int main() {
+    try {
+        return run();
+    } catch (const std::exception& e) {
+        std::printf("pipe_chan_test: FAILED: %s\n", e.what());
+        return 1;
+    }
 }

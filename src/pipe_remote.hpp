@@ -9,6 +9,7 @@
 #include <string>
 #include <unordered_map>
 
+#include "env.hpp"
 #include "pipe.hpp"
 #include "pipe_chan.hpp"
 
@@ -24,11 +25,16 @@ struct PipeRemote {
     uint64_t next_id = 0;        // saved states' ids (the first stage's)
     unsigned pf_seq = 0;         // prompt chunks' hand-off numbers, from 1 (both processes count them alike)
 
+    PipeRemote() {
+        const long long s = env_int("FNX_PIPE_REPLY_S", 60);
+        if (s < 1) throw std::runtime_error("FNX_PIPE_REPLY_S: seconds, 1 or more, got " + std::to_string(s));
+        chan.limit_s = (double) s;
+    }
     uint64_t post(uint32_t kind, const PipeMsg& m) {
         std::lock_guard<std::mutex> g(mu);
         return chan.post(kind, m);
     }
-    // command num's result (the engine's thread alone waits)
+    // command num's result (the engine's thread alone waits), within timeout_s (0: the channel's limit)
     PipeMsg wait(uint64_t num, uint32_t want, double timeout_s = 0) {
         uint32_t kind = 0;
         PipeMsg m;
