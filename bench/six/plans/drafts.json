@@ -1,5 +1,5 @@
 {
- "about": "the draft layer's experts as Q4_0 from the BF16 checkpoint (data/mtp-q4, made by tools/mtp_experts.py) against Strata's Q2_0, on six cards and four",
+ "about": "the draft layer's experts as Q4_0 from the BF16 checkpoint (experts-q4_0.bin) against Strata's Q2_0 (experts.bin), on six cards and four",
  "order": [
   "six-q2",
   "six-q4",
@@ -12,7 +12,11 @@
   "six-q2": {
    "serve": "sfnx-6card.json",
    "env": {
-    "FNX_DECODE_TIMING": "1"
+    "FNX_DECODE_TIMING": "1",
+    "FNX_MTP_EXPERTS": "q2_0"
+   },
+   "env2": {
+    "FNX_MTP_EXPERTS": "q2_0"
    },
    "tests": [
     "solo",
@@ -23,18 +27,13 @@
   "six-q4": {
    "serve": "sfnx-6card.json",
    "env": {
-    "FNX_DECODE_TIMING": "1",
-    "FNX_MTP_EXPERTS": "q4_0"
+    "FNX_DECODE_TIMING": "1"
    },
    "tests": [
     "solo",
     "seeds",
     "lanes"
-   ],
-   "draft": "data/mtp-q4",
-   "env2": {
-    "FNX_MTP_EXPERTS": "q4_0"
-   }
+   ]
   },
   "four-q2": {
    "cards": 4,
@@ -57,8 +56,7 @@
     "solo",
     "seeds",
     "lanes"
-   ],
-   "draft": "data/mtp-q4"
+   ]
   }
  }
 }

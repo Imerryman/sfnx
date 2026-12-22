@@ -378,7 +378,7 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
         b->att_ring.in = dalloc<unsigned long long>(att_ring_words());
         b->att_ring.err = b->ring.err;
         if (ring_direct()) {
-            if (b->ring.f32) throw std::runtime_error("FNX_RING_DIRECT: its sums have their own format (not with FNX_RING_F32=1)");
+            if (b->ring.f32) throw std::runtime_error("FNX_RING_DIRECT: its sums are fp16 (not with FNX_RING_F32=1)");
             b->direct.card = c;
             b->direct.in = dalloc<unsigned long long>(sum_direct_in_words());
             b->direct.ag = dalloc<unsigned long long>(sum_direct_ag_words());

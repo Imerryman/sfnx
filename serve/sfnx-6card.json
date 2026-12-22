@@ -21,7 +21,6 @@
  "cwd": ".",
  "env": {
   "FNX_NGRAM": "disk",
-  "FNX_MTP_EXPERTS": "q2_0",
   "FNX_PF_PASS": "2",
   "FNX_FF_BLOCKS": "auto",
   "FNX_EXPERT_PROFILE": "data/expert-routes.bin",
@@ -72,7 +71,6 @@
   ],
   "env": {
    "FNX_NGRAM": "disk",
-   "FNX_MTP_EXPERTS": "q2_0",
    "FNX_PF_PASS": "2",
    "FNX_FF_BLOCKS": "auto",
    "FNX_EXPERT_PROFILE": "data/expert-routes.bin",

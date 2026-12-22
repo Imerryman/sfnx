@@ -1225,7 +1225,7 @@ int main(int argc, char** argv) {
                      "sfnx: loaded in %.1f s, context %d, MTP K=%d, lookup %d, %d slot(s); %d cards, sums between them %s; K/V pool "
                      "(%s) %d positions free; VRAM free %s MiB\n",
                      std::chrono::duration<double>(std::chrono::steady_clock::now() - t_load).count(), a.max_ctx, a.K, a.lookup, a.batch,
-                     fnx::NCARD, fnx::ring_f32() ? "fp32" : fnx::ring_direct() ? "21-bit, straight to every card" : "fp16",
+                     fnx::NCARD, fnx::ring_f32() ? "fp32" : fnx::ring_direct() ? "fp16, straight to every card" : "fp16",
 #if FNX_27B
                      "f16", e->free_pages() * fnx::S27_PP, vfree.c_str());
 #else
