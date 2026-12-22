@@ -13,6 +13,7 @@
 
 #include "../src/batch_plan.hpp"
 #include "../src/session_stops.hpp"
+#include "serve_pages.hpp"
 
 namespace {
 constexpr int ROWS = 16;   // MAXT
@@ -133,6 +134,27 @@ std::vector<size_t> plain_stops(const std::vector<int>& prompt, size_t at, int k
     cps.erase(std::unique(cps.begin(), cps.end()), cps.end());
     cps.push_back(body);
     return cps;
+}
+
+// Lanes short of pages: a lone one beside a prompt being read waits, where it once ended the server
+int pages_fail(int& cases) {
+    int fails = 0;
+    using sfnx::PageTurn;
+    const auto is = [&](const std::vector<int>& lanes, int free, bool reading, const std::vector<int>& needy, PageTurn::What what, const std::vector<int>& run) {
+        const auto t = sfnx::page_turn(lanes, free, reading, [&](int i) { return std::count(needy.begin(), needy.end(), i) > 0; });
+        ++cases;
+        if (t.what != what || t.lanes != run) ++fails, std::printf("pages: %zu lanes, %d free%s: another turn than expected\n", lanes.size(), free, reading ? ", one reading" : "");
+    };
+    for (const bool reading : {false, true}) {
+        is({3}, 1, reading, {3}, PageTurn::run, {3});
+        is({3}, 0, reading, {}, PageTurn::run, {3});
+        is({0, 3, 5}, 1, reading, {0, 5}, PageTurn::run, {0, 3});
+        is({0, 3}, 0, reading, {0}, PageTurn::run, {3});
+        is({0, 3}, 0, reading, {0, 3}, PageTurn::pause, {});
+    }
+    is({3}, 0, true, {3}, PageTurn::wait, {});
+    is({3}, 0, false, {3}, PageTurn::full, {});
+    return fails;
 }
 
 int stops_fail(int& cases) {
@@ -328,7 +350,7 @@ int main() {
         std::printf("an offer without its reach was taken\n");
         ++fails;
     }
-    fails += stops_fail(cases);
+    fails += stops_fail(cases) + pages_fail(cases);
     std::printf("%d cases, %d failures: %s\n", cases, fails, fails ? "FAIL" : "ok");
     return fails ? 1 : 0;
 }

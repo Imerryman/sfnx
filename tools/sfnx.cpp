@@ -46,6 +46,7 @@
 #include "../src/env.hpp"
 #include "../src/session.hpp"
 #include "sfnx_input.hpp"
+#include "serve_pages.hpp"
 #include "serve_sched.hpp"
 #if FNX_DS41
 #include "../src/ds41_bulk_plan.hpp"
@@ -705,7 +706,8 @@ struct Server {
     }
 
     // one window for every decoding slot: a row each
-    void decode_step() {
+    // The decoding slots' next window, or one of theirs already on its way. false: none ran, every one of them waits for a page.
+    bool decode_step() {
         if (!pipe.empty()) {
             bool stopped = false;
             for (int i = 0; i < (int) slots.size(); ++i)
@@ -717,7 +719,7 @@ struct Server {
                           [&](const auto& rows) { return ready = pipe_ready(rows); },
                           [&](const auto& rows) { return launch_pipe(rows); });
                 if (!ready || !pipe_done.empty()) drain_pipe();
-                return;
+                return true;
             }
         }
         for (int i = 0; i < (int) slots.size(); ++i)
@@ -744,7 +746,7 @@ struct Server {
                 [&](int i, bool eos) {
                     finish_slot(i, eos ? fnx::Finish::stop : slot_stopped(i) ? fnx::Finish::cancel : fnx::Finish::length);
                 }))
-            return;
+            return true;
 #endif
         // with drafts, a lane's rows: within the window's MAXT, then their pages if idle lanes can give them, else its
         // drafts cut to the pages it holds (at least its first row, which the loop below sees to as without drafts)
@@ -767,29 +769,24 @@ struct Server {
         // a lane that crosses into a new page needs one free: idle lanes are parked for it, else it sits this window out;
         // when that leaves no lane to run, a decoding slot is paused (its conversation parked) for the others' pages
         for (;;) {
-            if (rows.empty()) return;
+            if (rows.empty()) return true;
             int grow = 0;
             for (int i : rows) grow += e.lane_pages(slots[(size_t) i].lane) < pages_for(e.lane_pos(slots[(size_t) i].lane) + rows_of(i));
             if (grow == 0 || make_room(grow, -1)) break;
-            std::vector<int> fit;
-            int left = e.free_pages();
-            for (int i : rows) {
+            const auto turn = sfnx::page_turn(rows, e.free_pages(), reading >= 0, [&](int i) {
                 const int lane = slots[(size_t) i].lane;
-                const bool needs = e.lane_pages(lane) < pages_for(e.lane_pos(lane) + rows_of(i));
-                if (!needs || left > 0) {
-                    fit.push_back(i);
-                    left -= needs;
-                }
-            }
-            if (!fit.empty()) {
+                return e.lane_pages(lane) < pages_for(e.lane_pos(lane) + rows_of(i));
+            });
+            if (turn.what == sfnx::PageTurn::run || turn.what == sfnx::PageTurn::wait) {
                 for (int i : rows)
-                    if (std::find(fit.begin(), fit.end(), i) == fit.end() && slots[(size_t) i].sat_out++ == 0)
-                        std::fprintf(stderr, "sfnx: K/V pool short (%d pages free): slot %d waits for a page while %zu slot(s) decode\n",
-                                     e.free_pages(), i, fit.size());
-                rows = fit;
+                    if (std::find(turn.lanes.begin(), turn.lanes.end(), i) == turn.lanes.end() && slots[(size_t) i].sat_out++ == 0)
+                        std::fprintf(stderr, "sfnx: K/V pool short (%d pages free): slot %d waits for a page while %zu slot(s) decode%s\n",
+                                     e.free_pages(), i, turn.lanes.size(), turn.lanes.empty() ? " and a prompt is read" : "");
+                if (turn.what == sfnx::PageTurn::wait) return false;
+                rows = turn.lanes;
                 break;
             }
-            if (rows.size() == 1)
+            if (turn.what == sfnx::PageTurn::full)
                 throw std::runtime_error("the K/V pool is full with one lane decoding: its conversation outgrew the pool");
             pause_one(rows);
             std::vector<int> still;
@@ -811,7 +808,7 @@ struct Server {
             }
             if (pipe_on && ls.size() >= 2) {
                 pipe.start(rows, [&](const auto& group) { return launch_pipe(group); });
-                return;
+                return true;
             }
             for (int i : rows) ++slots[(size_t) i].rounds;
             const auto got = dec->window(ls, limit, [&](int r, int tok) {
@@ -823,7 +820,7 @@ struct Server {
                 if (got[r].eos) finish_slot(i, fnx::Finish::stop);
                 else if (slots[(size_t) i].produced >= slots[(size_t) i].max_new) finish_slot(i, slot_stopped(i) ? fnx::Finish::cancel : fnx::Finish::length);
             }
-            return;
+            return true;
         }
         std::vector<int> lanes, xs;
         bool sample = false;
@@ -858,6 +855,7 @@ struct Server {
             if (is_eos(tok)) finish_slot(i, fnx::Finish::stop);
             else if (sl.produced >= sl.max_new) finish_slot(i, in.bstopped(i, sl.seq) ? fnx::Finish::cancel : fnx::Finish::length);
         }
+        return true;
     }
 
     // a prompt read's progress for request seq: PP, the end of the read on STOP, on BYIELD or BSTOP for this slot (a
@@ -928,7 +926,7 @@ struct Server {
                 if (paced) pace.served(std::chrono::steady_clock::now());
                 while (turn && any_decoding() && std::chrono::steady_clock::now() - now < took * shared.part) {
                     if (in.stop_now || (slot >= 0 ? in.yielded(slot, seq) || in.bstopped(slot, seq) : solo_yield_to(seq) >= 0)) throw Interrupted{done};
-                    decode_step();
+                    if (!decode_step()) break;
                 }
 #endif
                 drain_pipe();   // (the next chunk, or a checkpoint, needs the engine)
