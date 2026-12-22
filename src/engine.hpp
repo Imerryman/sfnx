@@ -212,6 +212,12 @@ public:
     // the row counts of each verify_rows() graph held for these lanes in this order (one graph a row total): a window
     // with one of these layouts runs without a capture (last_capture_ms: the cost of one without)
     std::vector<std::vector<int>> held_layouts(const std::vector<int>& lanes) const;
+    // FNX_DS41_GRAPH_BY_ROWS=1: a batched window's graph serves every split of its rows between lanes: none costs a capture of its own
+#if FNX_DS41
+    bool graphs_by_rows() const { return graphs_by_rows_; }
+#else
+    static constexpr bool graphs_by_rows() { return false; }
+#endif
     const std::vector<int>& lane_history(int i) const { return i == cur_ ? history_ : lanes_[(size_t) i].history; }
     int pos() const { return pos_; }
     int max_ctx() const { return max_ctx_; }
@@ -405,11 +411,13 @@ private:
 #if FNX_DS41
         std::chrono::steady_clock::time_point verify_submitted;
         double verify_submit_us = 0;
+        bool new_table = false;                // its graph's table of rows and lanes holds another split (graphs_by_rows)
 #endif
     };
     struct SlotHost {                          // a slot's page-locked inputs and results
 #if FNX_DS41
         float* ple = nullptr;                  // ds41 WP9d: Engram inputs survive another group's launch
+        const int** tables = nullptr;          // by card: the rows' lanes, on their way to a graph's table
 #endif
         int pitch = MAXT;                      // capacity of this slot's input and per-card result arrays
         float* R0 = nullptr;                   // pitch rows of ROW_W
@@ -421,6 +429,10 @@ private:
     };
     std::unique_ptr<PipeSched> sched_;         // tickets, their lanes and slots (null without stages)
     std::vector<StageWin> wins_;               // [stage_slots()]: the window in each slot
+#if FNX_DS41
+    bool graphs_by_rows_ = false;
+    std::vector<std::vector<int>> table_split_;   // [batched graph]: the lanes and row counts its cards' tables hold
+#endif
     std::vector<SlotHost> slot_host_;          // [stage_slots()]
     std::vector<PipeLink> links_;              // [stage s to s + 1]: windows' rows
     std::vector<PipeLink> pf_links_;           // the same for prompt chunks (the model's prompt path fills it)

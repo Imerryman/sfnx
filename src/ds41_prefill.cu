@@ -54,6 +54,9 @@ Engine::Engine(Model& m,int max_ctx,int lanes):m_(m),max_ctx_(max_ctx){
     if(rt.bulk_now.rows>rt.bulk.rows)throw std::runtime_error("FNX_DS41_BULK_ROWS: more than the Model was loaded with");
     std::fprintf(stderr,"ds41 engine: ring %d, fast attention %d, experts in planes %d, fast draft %d, fused projections %d, sum first %d\n",
                  ds41::ring_mode_option(),int(fast),int(rt.mx_split),int(ds41::draft_fast_option()),int(dense),int(sums));
+    const auto by_rows=env_int("FNX_DS41_GRAPH_BY_ROWS",0);
+    if(by_rows!=0&&by_rows!=1)throw std::runtime_error("FNX_DS41_GRAPH_BY_ROWS: 0 or 1");
+    graphs_by_rows_=by_rows==1;
     ds41::adapt_reset(*m.ds41_rt);   // before the cards' tables are made
     for(int c=0;c<NCARD;++c){auto* b=new CardBuf;cb_.push_back(b);ds41_buffers(*b,*m.ds41_rt,m.g,c);m.cards[c].ec=b->ec;}
     ds41_connect(cb_);lanes_.emplace_back();

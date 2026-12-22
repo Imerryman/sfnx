@@ -97,6 +97,7 @@ void Engine::stages_init() {
         h.R0 = halloc<float>((size_t) capacity * ROW_W);
 #if FNX_DS41
         h.ple = halloc<float>((size_t) capacity * 2 * 6144); // ds41 WP9d
+        h.tables = halloc<const int*>((size_t) NCARD * LANE_ROW_COLS * MAXT);
 #endif
         h.ctl = halloc<int>(2);
         h.seq = halloc<int>(1);
@@ -260,6 +261,14 @@ Engine::StageWin& Engine::stage_launch(StageKind kind, const std::vector<int>& l
         key.push_back(-1);
         key.insert(key.end(), counts.begin(), counts.end());
     }
+#if FNX_DS41
+    // The kernels find a row's lane in the graph's table and nowhere else, and their grids depend on the rows alone: one graph a row
+    // count, its table written again when the rows are split otherwise. A graph for every split took 10 to 14% of two and three
+    // streams' time to record.
+    const std::vector<int> split = key;
+    const bool by_rows = kind == SW_ROWS && graphs_by_rows_;
+    if (by_rows) key = {-1};
+#endif
     key.push_back(-2);
     key.push_back(slot);
     const bool win = kind == SW_VERIFY;
@@ -379,6 +388,14 @@ Engine::StageWin& Engine::stage_launch(StageKind kind, const std::vector<int>& l
         captures_ms += w.capture_ms;
         stage_select(out_slot_);
     }
+#if FNX_DS41
+    if (by_rows) {
+        table_split_.resize(cb_[0]->batch_graphs.size());
+        auto& held = table_split_[w.gi];
+        w.new_table = hit && held != split;   // (a capture has written its own)
+        held = split;
+    }
+#endif
     w.id =
 #if FNX_DS41
         previous ? sched_->prompt_successor(previous->id, cur_) :
@@ -426,6 +443,18 @@ void Engine::stage_part(StageWin& w, int s) {
             for (size_t i = 0; i < w.lanes.size(); ++i)
                 ck(cudaMemcpyAsync(b.lanes[(size_t) w.lanes[i]].ctl, &w.lane_ctl[2 * i], 2 * sizeof(int), cudaMemcpyHostToDevice, b.st), "lane ctl");
         if (w.kind == SW_ROWS) ck(cudaMemcpyAsync(b.row_pos, w.row_pos.data(), (size_t) T * sizeof(int), cudaMemcpyHostToDevice, b.st), "row positions");
+#if FNX_DS41
+        if (w.new_table) {   // (the window before that read the old one is through: it had this slot)
+            const int** t = H.tables + (size_t) c * LANE_ROW_COLS * MAXT;
+            for (size_t i = 0, r = 0; i < w.lanes.size(); ++i)
+                for (int j = 0; j < w.counts[i]; ++j, ++r) {
+                    const LaneDev& lane = b.lanes[(size_t) w.lanes[i]];
+                    t[r] = b.row_pos + r, t[MAXT + r] = lane.pt;
+                    lane_row_extra(t, (int) r, lane);
+                }
+            ck(cudaMemcpyAsync(b.lane_rows[w.gi], t, (size_t) LANE_ROW_COLS * MAXT * sizeof(const int*), cudaMemcpyHostToDevice, b.st), "lane rows");
+        }
+#endif
         ck(cudaGraphLaunch((w.kind == SW_VERIFY ? b.win_graphs : b.batch_graphs)[w.gi].exec, b.st), "graph launch");
         if (card_head(c)) {
             ck(cudaMemcpyAsync(H.bv + (size_t) c * H.pitch, b.best_v, (size_t) T * 4, cudaMemcpyDeviceToHost, b.st), "best v");
