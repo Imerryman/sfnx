@@ -358,6 +358,7 @@ void Engine::set_images(const std::vector<Image>& images) {
         LaneDev& D = b->lanes[(size_t) cur_];
         if (!D.mrope_buf) D.mrope_buf = dalloc<int>(tab.size());
         ck(cudaMemcpy(D.mrope_buf, tab.data(), tab.size() * sizeof(int), cudaMemcpyHostToDevice), "rotary table");
+        ck(cudaStreamSynchronize(0), "rotary table");   // on the legacy stream, from pageable memory: landed before b->st reads it
         b->mrope = D.mrope = D.mrope_buf;
     }
 }
@@ -1171,6 +1172,7 @@ std::vector<int> Engine::step(const std::vector<int>& lanes, const std::vector<i
                         gdn[(size_t) (NL + l) * MAXT + r] = b.lanes[(size_t) lanes[r]].chist[(size_t) l];
                     }
                 ck(cudaMemcpy(b.lane_gdn[bgi], gdn.data(), gdn.size() * sizeof(float*), cudaMemcpyHostToDevice), "lane recurrent rows");
+                ck(cudaStreamSynchronize(0), "lane tables");   // as the rotary table; once a capture
                 ck(cudaStreamBeginCapture(b.st, cudaStreamCaptureModeRelaxed), "begin capture");
             });
             enqueue_batch(lanes);
@@ -1415,6 +1417,7 @@ std::vector<int> Engine::verify_rows(const std::vector<int>& lanes, const std::v
                 ck(cudaMemcpy(b.lane_gdn[gi], gdn.data(), gdn.size() * sizeof(float*), cudaMemcpyHostToDevice), "lane recurrent rows");
                 ck(cudaMemcpy(b.seg_ctl[gi], sctl.data(), sctl.size() * sizeof(const int*), cudaMemcpyHostToDevice), "segment ctl");
                 ck(cudaMemcpy(b.seg_row0[gi], srow0.data(), srow0.size() * sizeof(int), cudaMemcpyHostToDevice), "segment rows");
+                ck(cudaStreamSynchronize(0), "lane tables");   // as the rotary table; once a capture
                 ck(cudaStreamBeginCapture(b.st, cudaStreamCaptureModeRelaxed), "begin capture");
             });
             enqueue_rows(lanes, counts);

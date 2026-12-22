@@ -583,6 +583,7 @@ Engine::StageWin& Engine::stage_launch(StageKind kind, const std::vector<int>& l
                     ck(cudaMemcpy(b.seg_ctl[gi], sctl.data(), sctl.size() * sizeof(const int*), cudaMemcpyHostToDevice), "segment ctl");
                     ck(cudaMemcpy(b.seg_row0[gi], srow0.data(), srow0.size() * sizeof(int), cudaMemcpyHostToDevice), "segment rows");
                 }
+                if (kind != SW_VERIFY) ck(cudaStreamSynchronize(0), "lane tables");   // on the legacy stream, which b.st does not wait for
                 ck(cudaStreamBeginCapture(b.st, cudaStreamCaptureModeRelaxed), "begin capture");
             }
             if (kind == SW_VERIFY) enqueue(T, false);
