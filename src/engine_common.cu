@@ -577,6 +577,16 @@ void each_card_thread(int n, const std::function<void(int)>& f) {
         if (e) std::rethrow_exception(e);
 }
 
+// The card whose copy of a lane's state card c takes: its own, but for ds41, whose stages hold a lane alike on each of their
+// cards (the first one's has the draft's rows behind the rest).
+int Engine::state_card(int c) const {
+#if FNX_DS41
+    return stage(stage_of(c)).c0;
+#else
+    return c;
+#endif
+}
+
 std::shared_ptr<Engine::SeqState> Engine::save_state(bool kv) {
     if (rec_on()) rec_line("X");
     if (!pending_.empty() || !rows_pending_.lanes.empty() || sync_rows_ || stage_busy()) throw std::runtime_error("save_state: a window is not committed");
@@ -594,6 +604,7 @@ std::shared_ptr<Engine::SeqState> Engine::save_state(bool kv) {
         pieces[(size_t) c] = state_pieces(*cb_[c], m_.cards[c], mtp_ != nullptr, pos_, kv, half, lanes_[(size_t) cur_].pages);
         size_t n = 0;
         for (const auto& p : pieces[(size_t) c]) n += p.second;
+        if (state_card(c) != c) continue;
         s->host[c] = std::aligned_alloc(4096, (n + 4095) / 4096 * 4096);
         if (!s->host[c])
             throw std::runtime_error("save_state: host memory for " + std::to_string(n >> 20) + " MiB (" + std::to_string(host_available_mib()) +
@@ -601,6 +612,7 @@ std::shared_ptr<Engine::SeqState> Engine::save_state(bool kv) {
         s->bytes[c] = n;
     }
     each_card_thread(NCARD, [&](int c) {
+        if (!s->bytes[c]) return;
         ck(cudaSetDevice(cb_[c]->dev), "set");
         stage_copy(*cb_[c], pieces[(size_t) c], (char*) s->host[c], s->bytes[c], true);
     });
@@ -616,16 +628,19 @@ void Engine::load_state(const SeqState& s) {
     const int pos = (int) s.tokens.size();
     if (s.kv) ensure_pages(pos);
     const unsigned half = (tag_ + 1u) & 1u;
+    std::vector<size_t> bytes(NCARD);
     std::vector<std::vector<std::pair<char*, size_t>>> pieces(NCARD);
     for (int c = 0; c < NCARD; ++c) {
         pieces[(size_t) c] = state_pieces(*cb_[c], m_.cards[c], mtp_ != nullptr, pos, s.kv, half, lanes_[(size_t) cur_].pages);
         size_t n = 0;
         for (const auto& p : pieces[(size_t) c]) n += p.second;
-        if (n != s.bytes[c]) throw std::runtime_error("load_state: a state saved with another layout");
+        const int from = state_card(c);
+        if (from == c ? n != s.bytes[c] : n > s.bytes[from]) throw std::runtime_error("load_state: a state saved with another layout");
+        bytes[(size_t) c] = n;
     }
     each_card_thread(NCARD, [&](int c) {
         ck(cudaSetDevice(cb_[c]->dev), "set");
-        stage_copy(*cb_[c], pieces[(size_t) c], (char*) s.host[c], s.bytes[c], false);
+        stage_copy(*cb_[c], pieces[(size_t) c], (char*) s.host[state_card(c)], bytes[(size_t) c], false);
     });
     history_ = s.tokens;
     pos_ = pos;

@@ -238,6 +238,7 @@ public:
     double captures_ms = 0.0;
 
 private:
+    int state_card(int c) const;
 #if FNX_DS41
     bool admission_prefill_ = false;
     ds41::VerifyTiming* verify_timing_ = nullptr;
