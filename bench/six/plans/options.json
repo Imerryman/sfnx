@@ -1,18 +1,19 @@
 {
- "about": "what else the first stage could do: its window graphs captured on every card at once, its experts split 6,6,4,4, its process on its cards' socket, a guess sent a layer at a time; conversations taking turns with windows ahead and without, and with a fourth graph a window size; a 73k read beside a decoding lane by the lanes' share of the time",
+ "about": "what else the first stage could do: window graphs captured on every card at once, the experts split 6,6,4,4, the process on its cards' socket; a 73k read beside a decoding lane by the lanes' share of the time; conversations taking turns with windows ahead and without, and with a fourth graph a window size; a guess sent a layer at a time; prof: a trace of a little of each kind of work (window.py)",
  "order": [
+  "prof",
   "base",
   "capture",
   "capture-exact",
   "ff64",
   "pin",
-  "cut1",
-  "plain",
+  "share10",
+  "share20",
+  "share30",
+  "share20-pass1",
+  "no-ahead",
   "g4",
-  "s10",
-  "s20",
-  "s30",
-  "s20-pass1"
+  "cut1"
  ],
  "tests": [
   "solo",
@@ -20,6 +21,23 @@
   "deep"
  ],
  "layouts": {
+  "prof": {
+   "cards": 6,
+   "split": 36,
+   "env": {
+    "FNX_ARENA": "1",
+    "FNX_READ_TAIL": "15",
+    "FNX_AHEAD": "1",
+    "FNX_DECODE_TIMING": "1"
+   },
+   "env2": {
+    "FNX_ARENA": "1"
+   },
+   "tests": [
+    "prof"
+   ],
+   "prof": true
+  },
   "base": {
    "cards": 6,
    "split": 36,
@@ -71,7 +89,7 @@
     "lanes"
    ]
   },
-  "s10": {
+  "share10": {
    "cards": 6,
    "split": 36,
    "env": {
@@ -88,7 +106,7 @@
     "beside"
    ]
   },
-  "s20": {
+  "share20": {
    "cards": 6,
    "split": 36,
    "env": {
@@ -105,7 +123,7 @@
     "beside"
    ]
   },
-  "s30": {
+  "share30": {
    "cards": 6,
    "split": 36,
    "env": {
@@ -122,7 +140,7 @@
     "beside"
    ]
   },
-  "plain": {
+  "no-ahead": {
    "cards": 6,
    "split": 36,
    "env": {
@@ -212,7 +230,7 @@
    },
    "tool": "bin/batch_test MODEL DRAFT VOCAB 64 ref/long2.bin ref/code1.bin ref/long2.bin"
   },
-  "s20-pass1": {
+  "share20-pass1": {
    "cards": 6,
    "split": 36,
    "env": {

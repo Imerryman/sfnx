@@ -16,6 +16,8 @@ after another in one hold of the cards. An entry of the order may name its own t
   serve   a config of the tree's serve/ (sfnx-6card.json): cards, split, settings and engine arguments as it has them, in
           place of BASE and BASE_ARGS; what else the layout names goes on top
   front   true: the front end over it, clients that leave and engines that die (service.py)
+  prof    true: both processes under nsys (host.env's), every kernel of every card with its times, into LAYOUT.N.first and
+          .last.nsys-rep (window.py reads them; slower by the tracing)
   tool    a command of the tree in the server's place ("bin/fnx_run MODEL ahead ref/code1.bin 64 600"; MODEL, DRAFT and
           VOCAB are filled in): it runs to its end, its words the result; nodraft: the last stage without the draft layer
           (fnx_run logits has none)
@@ -129,7 +131,7 @@ class Engine:
                 env2["FNX_REC"] = str(OUT / f"{label}.last.rec")
             if os.path.exists(PIPE):
                 os.unlink(PIPE)
-            self.spawn("last", [str(TREE / spec.get("bin2", f"bin/sfnx_stage_f{last}")), MODEL] + ([] if spec.get("nodraft") else [DRAFT, VOCAB]), env2, spec.get("cpus2", "18-26,54-62"))
+            self.spawn("last", [str(TREE / spec.get("bin2", f"bin/sfnx_stage_f{last}")), MODEL] + (["none"] if spec.get("nodraft") else [DRAFT, VOCAB]), env2, spec.get("cpus2", "18-26,54-62"))
         if "tool" in spec:
             exe, *rest = spec["tool"].split()
             env |= dict(FNX_MAX_CTX=args["--max-context"], FNX_LANES=args["--batch"])
@@ -148,6 +150,9 @@ class Engine:
         path = OUT / f"{self.label}.{name}.log"
         self.logs[name] = path
         cores = cpu_set(cpus)
+        if self.spec.get("prof"):
+            cmd = [os.environ["SIX_NSYS"] + "/bin/nsys", "profile", "--trace=cuda", "--cuda-graph-trace=node", "--sample=none", "--cpuctxsw=none",
+                   f"--output={OUT}/{self.label}.{name}"] + cmd
         p = subprocess.Popen(cmd, cwd=TREE, env=env, stderr=path.open("wb"), preexec_fn=(lambda: os.sched_setaffinity(0, cores)) if cores else None,
                              **{"stdin": subprocess.DEVNULL, "stdout": subprocess.DEVNULL, **kw})
         self.procs.append((name, p))
@@ -155,7 +160,8 @@ class Engine:
 
     def read(self):
         for line in self.p.stdout:
-            self.lines.put((time.monotonic(), line.decode().split()))
+            if words := line.decode(errors="replace").split():   # nsys has blank lines of its own
+                self.lines.put((time.monotonic(), words))
         self.lines.put((time.monotonic(), ["EOF"]))
 
     def take(self, timeout=300):
@@ -259,7 +265,16 @@ class Engine:
                     every_tps=inside / (first_done - last_admit) if inside else None, every_ms=1e3 * (first_done - last_admit), rows=rows)
 
     def tool(self):
-        said, _ = self.p.communicate(timeout=1200)
+        said = None
+        while said is None:
+            try:
+                said, _ = self.p.communicate(timeout=2)   # again after a timeout: nothing it said is lost
+            except subprocess.TimeoutExpired:
+                for name, p in self.procs:   # one that fails before it opens the pair's file is waited for by the other for half an hour
+                    if p.poll():
+                        raise RuntimeError(f"{self.label}: the {name} process ended ({p.returncode}): {self.tail(name)}") from None
+                if time.monotonic() - self.t_start > 1200:
+                    raise RuntimeError(f"{self.label}: not through in 1200 s: {self.tail('first')}") from None
         (OUT / f"{self.label}.out").write_bytes(said)
         self.quit_s = 0.0
         yield "tool", dict(took_s=time.monotonic() - self.t_start, exit=self.p.returncode, said=said.decode(errors="replace").strip()[-600:])
@@ -269,10 +284,10 @@ class Engine:
             if self.p.poll() is None:
                 t = time.monotonic()
                 self.send("QUIT")
-                self.p.wait(60)
+                self.p.wait(180 if self.spec.get("prof") else 60)
                 self.quit_s = time.monotonic() - t
             for name, p in self.procs:
-                p.wait(60)
+                p.wait(180 if self.spec.get("prof") else 60)   # nsys writes its report last
             codes = {name: p.returncode for name, p in self.procs}
         finally:
             for _, p in self.procs:
@@ -389,6 +404,19 @@ def t_long6(e):
     """Six cold 73k prompts at once, a short answer each: the wave that stalled."""
     b = e.batch([(cut(LONG, 200 + 15000 * k), 24, {}) for k in range(6)], timeout=150)
     yield "long/6", dict(batch_row(b), read_tps=1e3 * 6 * LONG / b["wall_ms"]), [r["tokens"] for r in b["rows"]]
+
+
+def t_prof(e):
+    """A little of each kind of work for a trace (prof), a pause before each; from, to: its wall-clock seconds."""
+    e.solo(prompt("code1"), 32)
+    for name, f in (("code1", lambda: e.solo(prompt("code1"), 160)), ("edit1", lambda: e.solo(prompt("edit1"), 200)),
+                    ("code1x6", lambda: e.batch([(prompt("code1"), 96, {})] * 6)), ("read128", lambda: e.solo(cut(128, 3000), 1)),
+                    ("read8k", lambda: e.solo(cut(8192, 5000), 1))):
+        time.sleep(0.3)
+        t0 = time.time()
+        r = f()
+        n = r.get("tokens_total") or r["generated"]
+        yield f"prof/{name}", {"from": t0, "to": time.time(), "wall_ms": r["wall_ms"], "generated": n}, []
 
 
 def t_deep(e):

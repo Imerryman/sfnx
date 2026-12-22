@@ -26,7 +26,7 @@ sign of life.
 | `exact` | 8 | windows ahead give plain windows' logits, byte for byte, with every expert in VRAM and with some in RAM |
 | `right` | 45 | the logits against llama.cpp's; lanes together against each alone, also while the pools lend; four minutes of mixed traffic; sampled output with windows ahead against plain sampling (`sample_test`); the front end when a client leaves in the middle of a reply or of a long read, when an engine process is killed, on a clean stop; the coding check's answers, thinking off and on, on both layouts |
 | `six` | 35 | the recommended six cards against four: one stream, conversations taking turns, short prompts, agent turns, 2 to 6 streams, long conversations, 73k prompts alone, beside a decoding lane and six at once; then six 200k conversations |
-| `options` | 30 | the first stage's other settings, one at a time |
+| `options` | 30 | the first stage's other settings, one at a time; `prof`: every kernel of every card in a few rounds of each kind of work, for `window.py` (what a window spends on moving rows, waiting and work) |
 | `eight` | 35 | below |
 
 `exact` and `right` pass or fail (the run's exit code; the coding answers are for reading). A run holds the cards from its

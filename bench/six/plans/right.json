@@ -1,5 +1,5 @@
 {
- "about": "is it right: the same seeds with guesses, with none and on plain windows, the logits against llama.cpp's (ref/lgr, made with ref/fnx_logref), lanes together against each alone (batch_test), also with a lend and a give-back before every window, four minutes of traffic, serve/sfnx-6card.json through the front end with clients that leave and engines that die, the coding check's answers, and sampled output with windows ahead against plain sampling (sample_test)",
+ "about": "is it right: the same seeds with guesses, with none and on plain windows, the logits against llama.cpp's (ref/lgr, made with ref/fnx_logref), six cards' and four's, lanes together against each alone (batch_test), also with a lend and a give-back before every window, four minutes of traffic, serve/sfnx-6card.json through the front end with clients that leave and engines that die, the coding check's answers, and sampled output with windows ahead against plain sampling (sample_test)",
  "order": [
   "plain",
   "never",
@@ -7,6 +7,8 @@
   "exact",
   "kl-code1",
   "kl-edit1",
+  "kl-code1-four",
+  "kl-edit1-four",
   "batch",
   "churn",
   "soak",
@@ -137,6 +139,28 @@
     "--batch": "1"
    },
    "nodraft": true
+  },
+  "kl-code1-four": {
+   "cards": 4,
+   "env": {
+    "FNX_PREFILL": "1"
+   },
+   "args": {
+    "--max-context": "65536",
+    "--batch": "1"
+   },
+   "tool": "bin/fnx_run MODEL logits ref/code1.bin ref/lgr/llama_cuda_code1.lgr 5 /out/code1-four.lgr"
+  },
+  "kl-edit1-four": {
+   "cards": 4,
+   "env": {
+    "FNX_PREFILL": "1"
+   },
+   "args": {
+    "--max-context": "65536",
+    "--batch": "1"
+   },
+   "tool": "bin/fnx_run MODEL logits ref/edit1.bin ref/lgr/llama_cuda_edit1.lgr 5 /out/edit1-four.lgr"
   },
   "soak": {
    "serve": "sfnx-6card.json",
