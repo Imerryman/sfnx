@@ -28,8 +28,9 @@ public:
     struct Read {
         int pos0 = 0;               // the current lane's position; its pages hold the rows to come
         std::vector<BulkChunk> chunks;   // bulk_chunks()
-        // rows [row0, row0 + n) of the read: their embeddings [n][N] and Engram rows [n][2 * 6144], on any thread
-        std::function<void(int row0, int n, float* emb, float* ple)> embed;
+        // rows [row0, row0 + n) of the read: their embeddings [n][N], and one table's Engram rows, at their place in [n][2 * 6144]; on any thread
+        std::function<void(int row0, int n, float* emb)> embed;
+        std::function<void(int row0, int n, int table, float* ple)> engram;
         std::function<bool()> go_on;   // asked before a chunk after the first is started; no: the ones started are finished (null: yes)
         // Something else for the cards meanwhile (FNX_DS41_BULK_BESIDE), on the caller's thread and over and over: windows of other lanes,
         // launched and settled before it returns. false: nothing to do just now. Null: the read has the cards to itself.

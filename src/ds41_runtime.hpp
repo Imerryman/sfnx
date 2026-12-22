@@ -57,6 +57,8 @@ WindowBytes window_bytes(const CardPlan&, const StagePlan&, int rows, int contex
 std::string adapt_check(Runtime&, const Gguf&, int most);   // at most so many of them, evenly spread
 void engram_rows(const Runtime&, const Gguf&, int p0, int T,
                  const std::function<int(int)>& tok, float* out);
+// One table's rows of any number of tokens, at their places among both's. (Without FNX_DS41_ENGRAM_READERS the first table's call brings both.)
+void engram_table(const Runtime&, const Gguf&, int table, int p0, int T, const std::function<int(int)>& tok, float* out);
 void expert_slice(const Gguf&, const CardPlan&, int layer, int expert, char* gu, char* dn);
 int prefix_run(const std::string& model, const std::vector<int>& tokens, const std::string& dump, int hi);
 // ring: on `st` (card `card`'s stream), after cache_plan_topi wrote `list` (n, then n layer*NEXP+expert ids): fetch the

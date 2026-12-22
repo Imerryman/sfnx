@@ -214,9 +214,10 @@ int Engine::prompt_bulk(const std::vector<int>& tokens) {
     const auto held = history_;   // (beside the read other lanes become the current one)
     const auto token = [&](int q) { return q < int(held.size()) ? held[size_t(q)] : tokens[size_t(q) - held.size()]; };
     r.pos0 = pos_;
-    r.embed = [&](int row0, int n, float* emb, float* ple) {
-        for (int t = 0; t < n; t += MAXT) embed_rows(r.pos0 + row0 + t, std::min(MAXT, n - t), token, emb + size_t(t) * N, ple + size_t(t) * 2 * 6144);
+    r.embed = [&](int row0, int n, float* emb) {
+        for (int t = 0; t < n; ++t) embed_token(token(r.pos0 + row0 + t), r.pos0 + row0 + t, emb + size_t(t) * N);
     };
+    r.engram = [&](int row0, int n, int table, float* ple) { ds41::engram_table(rt, m_.g, table, r.pos0 + row0, n, token, ple); };
     r.go_on = bulk_go_on;
     if (bulk_beside && o.beside)
         r.beside = [&, was = cur_, theirs = bulk_beside] {

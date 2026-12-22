@@ -38,6 +38,9 @@ struct BulkOption {
     // so that a window waits for no more than those (150 us each). As many whether anybody else is there or not: the same bits.
     int beside = 0;
     bool ordered = false;   // FNX_DS41_BULK_AGAINST: a row's experts are added up in an order that other rows have no part in
+    // FNX_DS41_BULK_QUICK, bits, which leave the same bits. 1: the cards start before a chunk's Engram rows are there and wait for each
+    // table where it is read.
+    int quick = 0;
     // FNX_DS41_BULK_CPU_US=LEAST,EACH,ROW: what an expert costs the CPU pool, us: LEAST, its read from RAM, or EACH and ROW a row where that is
     // more. cpu_pool_bench on a chunk's calls says 141,65,22.5
     double cpu_least = 0, cpu_each = 145, cpu_row = 10;
@@ -57,12 +60,14 @@ inline BulkOption bulk_option(bool staged_pool, bool compact) {
     const auto beside = env_int("FNX_DS41_BULK_BESIDE", o.beside);
     if (beside < 0 || beside > NEXP) throw std::runtime_error("FNX_DS41_BULK_BESIDE: 0 to " + std::to_string(NEXP) + " experts");
     if (at_once < 1 || at_once > 2) throw std::runtime_error("FNX_DS41_BULK_AT_ONCE: 1 or 2");
+    const auto quick = env_int("FNX_DS41_BULK_QUICK", o.quick);
+    if (quick < 0 || quick > 1) throw std::runtime_error("FNX_DS41_BULK_QUICK: 0 or 1");
     if (skip < 0 || skip > 2) throw std::runtime_error("FNX_DS41_BULK_SKIP: 0, 1 or 2");
     if (const char* us = std::getenv("FNX_DS41_BULK_CPU_US"))
         if (char end; std::sscanf(us, "%lf,%lf,%lf%c", &o.cpu_least, &o.cpu_each, &o.cpu_row, &end) != 3 || !(o.cpu_least >= 0 && o.cpu_each >= 0 && o.cpu_row > 0))
             throw std::runtime_error("FNX_DS41_BULK_CPU_US: LEAST,EACH,ROW");
     if (!staged_pool || !compact) throw std::runtime_error("FNX_DS41_BULK_ROWS needs two stages, the full CPU pool and FNX_DS41_COMPACT=1 (the plan makes room for it)");
-    o.rows = int(rows), o.least = int(least), o.copy = int(copy), o.skip = int(skip), o.at_once = int(at_once), o.beside = int(beside);
+    o.rows = int(rows), o.least = int(least), o.copy = int(copy), o.skip = int(skip), o.at_once = int(at_once), o.beside = int(beside), o.quick = int(quick);
     return o;
 }
 

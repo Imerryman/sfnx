@@ -1703,6 +1703,13 @@ void test_engram_readers(Plan p) {
             invalid(0, fnx::MAXT + 1);
             rejects([&] { gather_engram_rows(pool.get(), p, view, g, 0, 1, token, nullptr); }, "invalid Engram window");
             rejects([&] { gather_engram_rows(pool.get(), p, view, g, 0, 1, [](int) { return VOCAB; }, scratch.data()); }, "token out of range");
+            if (pool) {   // a prompt read in bulk: each table's rows in one call, any number of tokens
+                std::vector<float> bulk(32 * stride + 2, -7.f);
+                for (int e : {1, 0}) pool->gather(p, view, e, 247, 32, token, bulk.data() + 1);
+                expect(bulk == single, "each Engram table for itself");
+                rejects([&] { pool->gather(p, view, EG_LAYERS, 247, 1, token, scratch.data()); }, "invalid Engram rows");
+                rejects([&] { pool->gather(p, view, 0, 247, 0, token, scratch.data()); }, "invalid Engram rows");
+            }
             // A supported row size with an unsupported host decoder fails inside read(), after dispatch.
             auto wrong = view;
             auto tensor = *view.tables[0];

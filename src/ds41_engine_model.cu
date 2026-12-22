@@ -608,6 +608,11 @@ void engram_rows(const Runtime& r, const Gguf& g, int p0, int T, const std::func
                      us, b.ru_minflt - a.ru_minflt, b.ru_majflt - a.ru_majflt, b.ru_inblock - a.ru_inblock) < 0)
         throw std::runtime_error("ds41: Engram trace write failed");
 }
+void engram_table(const Runtime& r, const Gguf& g, int table, int p0, int T, const std::function<int(int)>& tok, float* out) {
+    if (r.engram_readers) return r.engram_readers->gather(r.plan.model, *r.engram, table, p0, T, tok, out);
+    if (!table)
+        for (int t = 0; t < T; t += MAXT) engram_rows(r, g, p0 + t, std::min(MAXT, T - t), tok, out + size_t(t) * EG_LAYERS * EG_COLS * EG_DIM);
+}
 }
 namespace fnx {
 Model::Model(const std::string& path,Load how,Store*,const std::string*)
