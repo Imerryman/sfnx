@@ -49,14 +49,16 @@ __device__ __forceinline__ float sigm(float x) {
     const float e = expf(x);
     return e / (1.0f + e);
 }
-// a warp's 32 values (one a lane) as a q8_1 block and its split twin (tq: the block's 32 values, td: its scale) when given
+// a warp's 32 values (one a lane) as a q8_1 block and its split twin (tq: the block's 32 values, td: its scale), each when given
 __device__ __forceinline__ void q8_put(float v, block_q8_1* q, int8_t* tq, float* td) {
     const int lane = threadIdx.x & 31;
     const float amax = wmax(fabsf(v)), sum = wsum(v);
     const float d = amax / 127.0f;
     const int8_t qv = amax == 0.0f ? 0 : (int8_t) roundf(v / d);
-    q->qs[lane] = qv;
-    if (lane == 0) q->ds = make_half2(__float2half(d), __float2half(sum));
+    if (q) {
+        q->qs[lane] = qv;
+        if (lane == 0) q->ds = make_half2(__float2half(d), __float2half(sum));
+    }
     if (tq) {
         tq[lane] = qv;
         if (lane == 0) *td = __half2float(__float2half(d));
@@ -871,7 +873,7 @@ __global__ void k_quantize_rows(const float* x, int xs, int n, block_q8_1* q, in
     const int t = blockIdx.y, b = blockIdx.x * (blockDim.x / 32) + (threadIdx.x >> 5), lane = threadIdx.x & 31;
     if (b >= n / 32) return;
     const size_t qb = (size_t) t * (n / 32) + b;
-    q8_put(x[(size_t) t * xs + b * 32 + lane], q + qb, tq ? tq + (size_t) t * n + b * 32 : nullptr, td ? td + qb : nullptr);
+    q8_put(x[(size_t) t * xs + b * 32 + lane], q ? q + qb : nullptr, tq ? tq + (size_t) t * n + b * 32 : nullptr, td ? td + qb : nullptr);
 }
 __global__ void k_q81_f16(const block_q8_1* q, int nb, __half* y) {
     const int t = blockIdx.y;
@@ -940,6 +942,8 @@ void ffn_launch(bool down, const FfnArgs& a, int njobs_cap, cudaStream_t st, int
     if (!down) k_ffn_h<<<dim3(a.ffs / 32, njobs_cap), H_THREADS, 0, st>>>(a);
 }
 #include "ds41_mxs.cuh"
+#include "ds41_dense.cuh"
+
 void need_ffs(int ffs, const char* who) {
     need(ffs >= 32 && ffs <= FF && ffs % 32 == 0, std::string(who) + ": an FF slice of " + std::to_string(ffs) + " (whole 32-value blocks, at most " +
                                                     std::to_string(FF) + ")");
@@ -1141,9 +1145,35 @@ void dense(const Q8S& w, int K, int nout, int groups, const void* xq, int xs, fl
     ck("dense");
 }
 
+void dense_rows(const DenseSeg* s, int n, int T, cudaStream_t st, int per_warp) {
+    need_rows(T, "dense_rows");
+    need(s && n >= 1 && n <= DENSE_SEGS && (per_warp == 0 || per_warp == 1 || per_warp == 2 || per_warp == 4), "dense_rows: its arguments");
+    int rows = 0;
+    for (int i = 0; i < n; ++i) {
+        need(s[i].w.q && s[i].w.d && s[i].xq && s[i].xd && s[i].y && s[i].rows > 0 && s[i].cols > 0 && s[i].cols % 32 == 0 && s[i].xs >= s[i].cols &&
+                 s[i].xs % 32 == 0 && s[i].ys >= s[i].rows && (size_t) s[i].w.q % 16 == 0 && (size_t) s[i].xq % 16 == 0,
+             "dense_rows: a matrix, or rows not 16-byte aligned");
+        rows += s[i].rows;
+    }
+    // Two to four blocks an SM: fewer do not fill its memory queue, more load the activations again for each.
+    const int R = per_warp ? per_warp : rows >= 8192 ? 4 : rows >= 3072 ? 2 : 1, block = R * (DR_THREADS / 32);
+    DenseArgs a{};
+    a.T = T;
+    int blocks = 0;
+    for (int i = 0; i < DENSE_SEGS; ++i) {
+        a.s[i] = s[std::min(i, n - 1)];
+        if (i < n) blocks += (s[i].rows + block - 1) / block;
+        a.end[i] = blocks;
+    }
+    if (R == 1) dense_launch<1>(a, blocks, st);
+    else if (R == 2) dense_launch<2>(a, blocks, st);
+    else dense_launch<4>(a, blocks, st);
+    ck("dense_rows");
+}
+
 void quantize_rows(const float* x, int xs, int n, void* q, int8_t* tq, float* td, int T, cudaStream_t st) {
     need_rows(T, "quantize_rows");
-    need(x && q && n > 0 && n % 32 == 0 && xs >= n && !tq == !td, "quantize_rows: its arguments");
+    need(x && (q || tq) && n > 0 && n % 32 == 0 && xs >= n && !tq == !td, "quantize_rows: its arguments");
     k_quantize_rows<<<dim3((n / 32 + 7) / 8, T), 256, 0, st>>>(x, xs, n, (block_q8_1*) q, tq, td);
     ck("quantize_rows");
 }

@@ -327,7 +327,7 @@ bin/tier_kern_test: build/tool_tier_kern_test.o build/cpu_pool.o build/numa_aren
 # kernels.cu compiles as KPARTS objects in parallel (make -j), each with its share of the launchers (FNX_KPART)
 KPARTS := 0 1 2 3 4 5 6 7 8
 KERN_OBJ := $(foreach p,$(KPARTS),build/kernels_p$(p).o)
-bin/ds41_dense_test: build/tool_ds41_dense_test.o $(KERN_OBJ)
+bin/ds41_dense_test: build/tool_ds41_dense_test.o build/ds41_kernels.o build/ds41_model.o build/gguf.o $(KERN_OBJ)
 	@mkdir -p bin
 	$(NVCC) $(NVFLAGS) -o $@ $^
 # the 27B's Engine (engine.hpp's interface) is its own: s27_engine.cu and its prompt path, Nano's nano_engine.cu and

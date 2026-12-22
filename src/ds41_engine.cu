@@ -57,6 +57,16 @@ void project(CardBuf& b,const std::string& name,const float* x,float* y,int T,in
     auto q=qweight(w);q.q+=size_t(row0)*in;q.d+=size_t(row0)*in/32;
     window_projection(q,out,in,input,y,ys?ys:out,T,b.st);
 }
+// Matrices of a layer whose inputs are ready together, for one launch.
+struct DenseSet{
+    ds41::DenseSeg s[ds41::DENSE_SEGS];int n=0;
+    void add(CardBuf& b,const std::string& name,const int8_t* q,const float* d,int xs,float* y,int ys=0,int row0=0,int rows=0){
+        const auto& w=weight(b,name);const int in=w.slice.cols,out=rows?rows:w.slice.rows;auto m=qweight(w);
+        if(n==ds41::DENSE_SEGS||in>xs)throw std::logic_error("ds41: a projection outside its launch: "+name);
+        m.q+=size_t(row0)*in;m.d+=size_t(row0)*in/32;s[n++]={m,q,d,y,out,in,xs,ys?ys:out};
+    }
+    void run(CardBuf& b,int T){ds41::dense_rows(s,n,T,b.st);n=0;}
+};
 ds41::HcMix mixw(CardBuf& b,const std::string& base,const char* kind){std::string n=base+"hc_"+kind;return {fweight(b,n+"_fn.weight"),fweight(b,n+"_scale.weight"),fweight(b,n+"_base.weight")};}
 void boundary(CardBuf& b,const std::string& base,const char* kind,bool pending,int T,float* tap=nullptr){
     const auto& p=b.runtime->plan.model;
@@ -96,6 +106,7 @@ template<class S>void window_scratch(CardBuf& b,S& scratch,int rows,int vocab,bo
     b.ple_rows=floats(rows*2*6144);b.egkv=floats(rows*5*N);b.hc_scratch=floats(ds41::hc_scratch_floats(rows));
     b.qr=floats(rows*1280);b.q=floats(rows*b.groups*4096);b.kv=floats(rows*512);
     b.apart=floats(ds41_attn::part_floats(rows,b.groups));b.att=floats(rows*b.groups*4096);b.z=floats(rows*b.groups*1024);
+    b.atq=(int8_t*)wide(rows*b.groups*4096);b.atd=floats(rows*b.groups*128);
     b.ca=floats(rows*512);b.cg=floats(rows*512);b.latent=floats(rows*512);b.key=floats(rows*128);
     b.iq=floats(rows*4096);b.iw=floats(rows*32);b.score=floats(size_t(rows)*b.stride);b.bscore=floats(size_t(rows)*((b.stride+7)/8));
     b.sel=ints(rows*512);b.blocks=ints(rows*2048);b.entries=ints(rows*16384);b.counts=ints(rows);b.nblocks=ints(rows);
@@ -247,16 +258,31 @@ void ds41_layers(std::vector<CardBuf*>& cards,int T,bool batched,size_t table,co
             float* tap=b.draft_seed&&l>=ds41::DS_TARGET0?b.draft_tap:nullptr;
             boundary(b,base,"attn",pending&&bl.engram<0,T,tap);
             if(tap)ck(cudaMemcpy2DAsync(b.draft_taps+(l-ds41::DS_TARGET0)*N,ds41::DS_TAP_W*4,tap,N*4,N*4,T,cudaMemcpyDeviceToDevice,b.st),"DSpark taps");
-            project(b,base+"attn_q_a.weight",b.x,b.qr,T);ds41_attn::rms(b.qr,fweight(b,base+"attn_q_a_norm.weight"),1280,T,p.eps,b.st);
-            project(b,base+"attn_q_b.weight",b.qr,b.q,T);ds41_attn::rope(b.q,b.desc,512,b.groups*8,T,bl.ratio!=0,false,b.st);
-            project(b,base+"attn_kv.weight",b.x,b.kv,T);ds41_attn::rms(b.kv,fweight(b,base+"attn_kv_a_norm.weight"),512,T,p.eps,b.st);ds41_attn::window_store(b.kv,b.desc,256,T,bl.ratio!=0,b.st);
-            if(bl.kv_own){project(b,base+"attn_compressor_kv.weight",b.x,b.ca,T);if(bl.ratio==2)project(b,base+"attn_compressor_gate.weight",b.x,b.cg,T);
+            const bool fused=b.runtime->dense_fast;DenseSet dense;
+            if(fused){
+                // All that read this layer's input, then all that read the query's low-rank rows.
+                dense.add(b,base+"attn_q_a.weight",b.tq,b.td,N,b.qr);dense.add(b,base+"attn_kv.weight",b.tq,b.td,N,b.kv);
+                if(bl.kv_own){dense.add(b,base+"attn_compressor_kv.weight",b.tq,b.td,N,b.ca);if(bl.ratio==2)dense.add(b,base+"attn_compressor_gate.weight",b.tq,b.td,N,b.cg);}
+                if(bl.idx_own)dense.add(b,base+"indexer.proj.weight",b.tq,b.td,N,b.iw);
+                dense.run(b,T);ds41_attn::rms(b.qr,fweight(b,base+"attn_q_a_norm.weight"),1280,T,p.eps,b.st);
+                ds41::quantize_rows(b.qr,1280,1280,nullptr,b.tmp_tq,b.tmp_td,T,b.st);
+                dense.add(b,base+"attn_q_b.weight",b.tmp_tq,b.tmp_td,1280,b.q);if(bl.idx_own)dense.add(b,base+"indexer.attn_q_b.weight",b.tmp_tq,b.tmp_td,1280,b.iq);
+                dense.run(b,T);
+            }else{
+                project(b,base+"attn_q_a.weight",b.x,b.qr,T);ds41_attn::rms(b.qr,fweight(b,base+"attn_q_a_norm.weight"),1280,T,p.eps,b.st);
+                project(b,base+"attn_q_b.weight",b.qr,b.q,T);
+            }
+            ds41_attn::rope(b.q,b.desc,512,b.groups*8,T,bl.ratio!=0,false,b.st);
+            if(!fused)project(b,base+"attn_kv.weight",b.x,b.kv,T);
+            ds41_attn::rms(b.kv,fweight(b,base+"attn_kv_a_norm.weight"),512,T,p.eps,b.st);ds41_attn::window_store(b.kv,b.desc,256,T,bl.ratio!=0,b.st);
+            if(bl.kv_own){if(!fused){project(b,base+"attn_compressor_kv.weight",b.x,b.ca,T);if(bl.ratio==2)project(b,base+"attn_compressor_gate.weight",b.x,b.cg,T);}
                 ds41_attn::compress(b.ca,bl.ratio==2?b.cg:nullptr,fweight(b,base+"attn_compressor_norm.weight"),b.latent,b.desc,256,bl.ratio,T,b.st);
                 project(b,base+"indexer.attn_k.weight",b.latent,b.key,T);ds41_attn::rms(b.key,fweight(b,base+"indexer.k_norm.weight"),128,T,p.eps,b.st);
                 ds41_attn::key_store(b.key,b.desc,bl.ratio,T,b.st);ds41_attn::compressed_store(b.latent,b.desc,bl.ratio,T,b.st);
             }
-            if(bl.idx_own){project(b,base+"indexer.attn_q_b.weight",b.qr,b.iq,T);ds41_attn::rope(b.iq,b.desc,128,32,T,true,false,b.st);ds41_attn::round(b.iq,4096,T,ds41_attn::Grid::IndexFP4,b.st);
-                project(b,base+"indexer.proj.weight",b.x,b.iw,T);scale32<<<(T*32+127)/128,128,0,b.st>>>(b.iw,T);
+            if(bl.idx_own){if(!fused)project(b,base+"indexer.attn_q_b.weight",b.qr,b.iq,T);ds41_attn::rope(b.iq,b.desc,128,32,T,true,false,b.st);ds41_attn::round(b.iq,4096,T,ds41_attn::Grid::IndexFP4,b.st);
+                if(!fused)project(b,base+"indexer.proj.weight",b.x,b.iw,T);
+                scale32<<<(T*32+127)/128,128,0,b.st>>>(b.iw,T);
                 int stride=bl.cand_use?16384:b.stride;
                 ds41_attn::index_scores(b.iq,b.iw,b.desc,bl.ratio,bl.cand_use?b.entries:nullptr,bl.cand_use?b.nblocks:nullptr,
                                         b.score,stride,T,b.st,b.runtime->index_warp,b.runtime->score_grid);
@@ -265,8 +291,21 @@ void ds41_layers(std::vector<CardBuf*>& cards,int T,bool batched,size_t table,co
             }
             ds41_attn::attention(b.q,fweight(b,base+"attn_sinks.weight")+p.cards[b.logical].g0*8,b.desc,256,bl.ratio,bl.ratio?b.sel:nullptr,b.apart,b.att,b.groups,T,b.st,b.runtime->attn_tree);
             ds41_attn::output_input(b.att,b.desc,b.groups,T,bl.ratio!=0,b.st);
-            for(int g=0;g<b.groups;++g)project(b,base+"attn_output_a.weight",b.att+g*4096,b.z+g*1024,T,b.groups*4096,b.groups*1024,g*1024,1024);
-            project(b,base+"attn_output_b.weight",b.z,b.bo,T);ds41::stage_sum(b.ring,b.bo,T,(unsigned*)(b.ctl+1),2*l,b.st);
+            if(fused){
+                const int cols=b.groups*4096;
+                ds41::quantize_rows(b.att,cols,cols,nullptr,b.atq,b.atd,T,b.st);
+                for(int g=0;g<b.groups;++g){
+                    dense.add(b,base+"attn_output_a.weight",b.atq+g*4096,b.atd+g*128,cols,b.z+g*1024,b.groups*1024,g*1024,1024);
+                    if(dense.n==ds41::DENSE_SEGS)dense.run(b,T);
+                }
+                if(dense.n)dense.run(b,T);
+                ds41::quantize_rows(b.z,b.groups*1024,b.groups*1024,nullptr,b.tmp_tq,b.tmp_td,T,b.st);
+                dense.add(b,base+"attn_output_b.weight",b.tmp_tq,b.tmp_td,b.groups*1024,b.bo);dense.run(b,T);
+            }else{
+                for(int g=0;g<b.groups;++g)project(b,base+"attn_output_a.weight",b.att+g*4096,b.z+g*1024,T,b.groups*4096,b.groups*1024,g*1024,1024);
+                project(b,base+"attn_output_b.weight",b.z,b.bo,T);
+            }
+            ds41::stage_sum(b.ring,b.bo,T,(unsigned*)(b.ctl+1),2*l,b.st);
         });
         // Launch every peer's sum before a diagnostic host sync can wait on one.
         each([&](CardBuf& b){

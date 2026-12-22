@@ -84,6 +84,7 @@ struct CardBuf {
     float *R=nullptr,*res=nullptr,*mix=nullptr,*x=nullptr,*bo=nullptr,*hfin=nullptr,*ple_rows=nullptr;
     void *xq=nullptr,*tmpq=nullptr;
     int8_t *tq=nullptr,*tmp_tq=nullptr;float *td=nullptr,*tmp_td=nullptr;
+    int8_t *atq=nullptr;float *atd=nullptr;   // the attention output's split q8 rows, every group's (dense_rows)
     float *hc_scratch=nullptr,*qr=nullptr,*q=nullptr,*kv=nullptr,*apart=nullptr,*att=nullptr,*z=nullptr;
     float *ca=nullptr,*cg=nullptr,*latent=nullptr,*key=nullptr,*iq=nullptr,*iw=nullptr,*score=nullptr,*bscore=nullptr;
     int *sel=nullptr,*blocks=nullptr,*entries=nullptr,*counts=nullptr,*nblocks=nullptr;

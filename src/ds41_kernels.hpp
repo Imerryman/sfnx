@@ -175,8 +175,22 @@ void shared_expert(const Q8S& gu, const Q8S& dn, int ffs, const void* xq, float 
 // trunk's head on its rows (src/ds41_dspark.cu)
 void dense(const Q8S& w, int K, int nout, int groups, const void* xq, int xs, float* y, int ys, int T, cudaStream_t st);
 
+// ---------------------------------------------------------------- dense projections
+// Rows [0, rows) of a Q8_0 matrix over split q8 rows (quantize_rows' twin: row t at xq + t * xs, its scales at
+// xd + t * xs / 32), to y[t * ys + row].
+struct DenseSeg {
+    Q8S w;
+    const int8_t* xq;
+    const float* xd;
+    float* y;
+    int rows, cols, xs, ys;
+};
+constexpr int DENSE_SEGS = 6;
+// up to DENSE_SEGS of them in one launch, per_warp (1, 2, 4; 0: by their size) rows a warp: q8s_gemv's bits for each
+void dense_rows(const DenseSeg* s, int n, int T, cudaStream_t st, int per_warp = 0);
+
 // ---------------------------------------------------------------- q8_1 rows
-// q8_1 rows of n (a multiple of 32) from f32 rows at stride xs (and the split twin when tq is not null)
+// q8_1 rows of n (a multiple of 32) from f32 rows at stride xs (and the split twin when tq is not null; q null: it alone)
 void quantize_rows(const float* x, int xs, int n, void* q, int8_t* tq, float* td, int T, cudaStream_t st);
 // q8_1 rows of n to f16 (d * q), [T][n]: a prompt chunk's rows for the tensor cores
 void q81_f16(const void* q, int n, int T, uint16_t* y, cudaStream_t st);

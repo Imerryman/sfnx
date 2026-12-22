@@ -30,6 +30,7 @@ struct Runtime {
     int prompt_rows = MAXT;
     bool prompt_pipeline = false;
     int routed_tile = 0;   // captured with this Model's target graphs
+    bool dense_fast = false; // FNX_DS41_DENSE_FAST: a layer's projections by dense_rows; the present Engine's
     bool compact = false;    // FNX_DS41_COMPACT: the plan holds what the windows take and no copy cache
     bool mx_split = false;   // FNX_DS41_MX_SPLIT: the experts in VRAM (DSpark's too) in two planes, for experts_split
     std::unique_ptr<CardLoader> loader;
