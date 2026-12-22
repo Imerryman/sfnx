@@ -1408,14 +1408,24 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
         }
     // ---- end ds41 WP5b
     static const bool draft8 = env_flag("FNX_PF_DRAFT8");
-    if (mtp_here() && !draft8)
+    if (mtp_here() && !draft8) {
+        // the rows embedded here, a cell each: the last of two processes every row's next token, else the ones after each
+        // chunk alone (the others are embedded with the chunks), in order from the lane's position on, up to the pass's end
+        int made = 0, cell_before = (int) history_.size();
         prompt_drafts<N>(
             chunks, pos0[0], [&](int s) { return pf_emb_[s]; }, [&](int s) { return pf_after_[s]; },
-            [&](int tok, int cell, float* row) { embed_token(tok, cell, row); },
+            [&](int tok, int cell, float* row) {
+                if (remote_prev() ? cell != cell_before + 1 : cell <= cell_before) throw std::logic_error("prefill: a draft row at cell " + std::to_string(cell));
+                cell_before = cell, ++made;
+                embed_token(tok, cell, row);
+            },
             [&](size_t j) {
                 use((int) j);
                 prefill_draft(C, set);
             });
+        if (made != (remote_prev() ? rows : nk) || cell_before != (int) history_.size() + rows)
+            throw std::logic_error("prefill: " + std::to_string(made) + " draft rows embedded, up to cell " + std::to_string(cell_before));
+    }
     const auto t_enq = std::chrono::steady_clock::now();
     // the next pass's rows (FNX_NGRAM=disk reads them, and a read can fail): its error waits until this pass has drained,
     // so no caller that survives it (the lab's worker) goes on beside a pass still running
