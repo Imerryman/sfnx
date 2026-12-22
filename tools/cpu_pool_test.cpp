@@ -1388,6 +1388,26 @@ void test_service_trace(int node) {
             cursor.capacity || cursor.oldest || cursor.end || cursor.stats.requests != 1) fail("service trace default off");
         else ok("service trace default off, mailbox answer bit for bit");
     }
+    for (const bool idle : {false, true}) {   // a callback that throws, once the answer is out or between two requests: the card keeps what it got
+        Mem m(layout.bytes());
+        SvcOpts bad = so;
+        std::atomic<int> asked{0};
+        const auto thrower = [&] { ++asked, throw std::runtime_error("no memory for a guess (a test)"); };
+        if (idle) bad.idle = thrower;
+        else bad.after = [&](uint32_t, int, const MbEnt*, int) { thrower(); };
+        MbService svc(pool, {{m.p, layout}}, bad);
+        const FakeDevice dev{layout, m.p};
+        dispatch(dev, 64, small);
+        for (int w = 0; w < 2000 && !asked; ++w) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        const auto* a = layout.resp(m.p, 0);
+        const bool kept = __atomic_load_n(&a->seq, __ATOMIC_ACQUIRE) == 64 && a->err == MB_OK;
+        dispatch(dev, 128, wide);
+        svc.stop();
+        const auto stats = svc.stats();
+        if (!kept || asked != 1 || stats.requests != 2 || stats.aborted) fail(std::string("a service whose callback throws ") + (idle ? "between requests" : "after an answer"));
+        else ok(std::string("a callback that throws ") + (idle ? "between requests" : "after an answer") + ": the answers stand, the next request is served");
+    }
     so.trace_calls = 2;
     Mem m0(layout.bytes()), m1(layout.bytes());
     const FakeDevice d0{layout, m0.p}, d1{layout, m1.p};

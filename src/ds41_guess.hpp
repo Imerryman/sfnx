@@ -61,6 +61,7 @@ public:
         : layers_(layers), experts_(experts), vocab_(vocab), w_(w), by_token_(size_t(layers) * vocab * KEEP, NONE), last_(layers),
           heat_(size_t(layers) * experts), score_(experts) {
         if (layers < 1 || experts < 1 || experts >= NONE || vocab < 1) throw std::runtime_error("ds41 guess: its shape");
+        for (auto& l : last_) l.reserve(size_t(experts));   // (learn() runs between two requests of the cards: it allocates nothing)
     }
 
     // The engine's thread, before a window's first stage is launched. tag: the window's (never 0).

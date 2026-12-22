@@ -1094,7 +1094,13 @@ bool MbService::serve(int bi, int s, uint32_t seq) {
         ++trace_end_;
     }
     lk.unlock();
-    if (o_.after) o_.after(seq, layer, ent, nent);
+    // The card has its answer, and what goes wrong from here on is no reason to take it back: a callback that throws is not asked again.
+    if (o_.after) try {
+        o_.after(seq, layer, ent, nent);
+    } catch (const std::exception& ex) {
+        std::fprintf(stderr, "cpu pool: after request %u (layer %d): %s\n", seq, layer, ex.what());
+        o_.after = nullptr;
+    }
     return true;
 }
 
@@ -1133,7 +1139,12 @@ void MbService::loop() {
             polls = 0;
             continue;
         }
-        if (o_.idle) o_.idle();
+        if (o_.idle) try {
+            o_.idle();
+        } catch (const std::exception& ex) {
+            std::fprintf(stderr, "cpu pool: between requests: %s\n", ex.what());
+            o_.idle = nullptr;
+        }
         if ((++polls & 63u) == 0 && std::chrono::steady_clock::now() - last > std::chrono::microseconds(o_.idle_us)) {
             std::unique_lock<std::mutex> lk(mu_);
             cv_.wait_for(lk, std::chrono::microseconds(o_.nap_us),
