@@ -1,7 +1,8 @@
 // A window's sums across the cards without the ring (FNX_RING_DIRECT=1): every card stores its part of a chunk straight on
 // the chunk's card, and that one the finished chunk on every card. Two hops one after the other on any count of cards,
-// where the ring (kernels.hpp Ring) takes 2 (n - 1). And half its bytes: a word is four fp16 values and no tag, because its
-// reader puts the empty word back, which four finite values never are.
+// where the ring (kernels.hpp Ring) takes 2 (n - 1). And finer in two thirds of its bytes: a word is three values of 21 bits
+// where the ring's is two of 16 and a tag, which it does without because its reader puts the empty word back, and no three
+// values are that.
 #pragma once
 
 #include <cstddef>
@@ -14,7 +15,7 @@ struct SumDirect {
     int card = 0;
     unsigned long long *in = nullptr, *ag = nullptr;                  // this card's (sum_direct_in_words, _ag_words)
     unsigned long long *peer_in[NCARD] = {}, *peer_ag[NCARD] = {};    // every card's
-    unsigned* err = nullptr;   // the ring's bits: 1, a card's words never came; 2, a value past fp16's range
+    unsigned* err = nullptr;   // the ring's bits: 1, a card's words never came; 2, a value past its range (fp16's)
 };
 size_t sum_direct_in_words();
 size_t sum_direct_ag_words();
@@ -22,7 +23,7 @@ constexpr int SUM_EMPTY_BYTE = 0xff;   // what both are filled with before the f
 
 // x, T rows of N, becomes the sum of every card's x (with m.part set, of their routed experts' weighted rows, as ring_sum's).
 // call: the sum's number in its window. Its parity picks the buffer set, so consecutive sums must alternate: a card is
-// through one only once every other has started it, done with the one before. A part is rounded to fp16 once, the sum once;
+// through one only once every other has started it, done with the one before. A part is rounded once, to 15 bits, the sum once;
 // a value depends on nothing but the cards' own, whatever the window's rows
 void sum_direct(const SumDirect& s, float* x, int T, int call, void* st, const RingMoe& m = {});
 
