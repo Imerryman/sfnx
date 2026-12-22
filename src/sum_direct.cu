@@ -15,6 +15,9 @@ static_assert(N % 4 == 0, "a row is whole words of four values");
 constexpr int NW = N / 4;                  // words a row
 constexpr int CW = NW / NCARD + 1;         // room for a chunk's
 constexpr unsigned long long EMPTY = ~0ull;
+// a word's wait in clocks (~2.9 s on a V100), and once one was given up on (err's bit 1), when nothing after it can be right:
+// a window has dozens of sums, and a card that stopped would keep the others for minutes
+constexpr long long WAIT = 4000000000LL, WAIT_LOST = 10000000LL;
 
 __device__ __forceinline__ int wlo(int c) { return c * NW / NCARD; }   // card c's chunk: words [wlo(c), wlo(c + 1))
 __device__ __forceinline__ float gate(float x) { return 1.0f / (1.0f + __expf(-x)); }
@@ -44,11 +47,13 @@ __device__ __forceinline__ void put(unsigned long long* p, unsigned long long w)
 __device__ __forceinline__ unsigned long long take(unsigned long long* p, unsigned* err) {
     const long long t0 = clock64();
     unsigned long long w;
-    while ((w = *(const volatile unsigned long long*) p) == EMPTY)
-        if (clock64() - t0 > 4000000000LL) {
+    while ((w = *(const volatile unsigned long long*) p) == EMPTY) {
+        const long long waited = clock64() - t0;
+        if (waited > WAIT || (waited > WAIT_LOST && (*(const volatile unsigned*) err & 1u))) {
             atomicOr(err, 1u);
             return 0;
         }
+    }
     put(p, EMPTY);
     return w;
 }
@@ -94,6 +99,11 @@ __global__ void k_sum_direct(SumDirect s, float* x, int T, int call, RingMoe m) 
 
 size_t sum_direct_in_words() { return (size_t) 2 * (NCARD - 1) * MAXT * CW; }
 size_t sum_direct_ag_words() { return (size_t) 2 * MAXT * NW; }
+
+void sum_direct_clear(const SumDirect& s) {
+    for (const cudaError_t e : {cudaMemset(s.in, 0xff, sum_direct_in_words() * sizeof(EMPTY)), cudaMemset(s.ag, 0xff, sum_direct_ag_words() * sizeof(EMPTY))})
+        if (e != cudaSuccess) throw std::runtime_error(std::string("sum_direct_clear: ") + cudaGetErrorString(e));
+}
 
 void sum_direct(const SumDirect& s, float* x, int T, int call, void* st, const RingMoe& m) {
     if (T < 1 || T > MAXT || call < 0) throw std::runtime_error("sum_direct: " + std::to_string(T) + " rows, call " + std::to_string(call));

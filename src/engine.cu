@@ -125,10 +125,6 @@ static void card_sum(CardBuf& b, float* x, int T, const unsigned* tag, int call,
     if (b.direct.in) sum_direct(b.direct, x, T, call, b.st, m);
     else ring_sum(b.ring, x, T, tag, call, b.st, m);
 }
-static void direct_clear(CardBuf& b) {
-    ck(cudaMemset(b.direct.in, SUM_EMPTY_BYTE, sum_direct_in_words() * sizeof(unsigned long long)), "sum buffers");
-    ck(cudaMemset(b.direct.ag, SUM_EMPTY_BYTE, sum_direct_ag_words() * sizeof(unsigned long long)), "sum buffers");
-}
 
 Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
     // the 27B build's settings: this Flash-Next engine has none of what they set, so one given is a mistake, not a
@@ -377,7 +373,7 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
             b->direct.in = dalloc<unsigned long long>(sum_direct_in_words());
             b->direct.ag = dalloc<unsigned long long>(sum_direct_ag_words());
             b->direct.err = b->ring.err;
-            direct_clear(*b);
+            sum_direct_clear(b->direct);
         }
         b->qx.card = c;
         qsa_preload();
@@ -588,7 +584,7 @@ void Engine::clear_rings() {
         ck(cudaMemset(b.ring.in, 0, ring_in_words(MAXT) * sizeof(unsigned long long)), "ring clear");
         ck(cudaMemset(b.ring.ag, 0, ring_ag_words(MAXT) * sizeof(unsigned long long)), "ring clear");
         ck(cudaMemset(b.att_ring.in, 0, att_ring_words() * sizeof(unsigned long long)), "ring clear");
-        if (b.direct.in) direct_clear(b);
+        if (b.direct.in) sum_direct_clear(b.direct);
         ck(cudaMemset(b.qx.flags, 0, qsax_flag_words() * sizeof(unsigned)), "ring clear");
         ck(cudaMemset(b.qx.gflags, 0, NCARD * sizeof(unsigned)), "ring clear");
         ck(cudaMemset(b.qx.gcount, 0, sizeof(unsigned)), "ring clear");

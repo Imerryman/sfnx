@@ -1,0 +1,243 @@
+// The sums straight to every card (src/sum_direct.hpp, FNX_RING_DIRECT=1) on NCARD cards, without a model:
+//   values   plain rows and routed experts', any number of rows after any other on the same buffers: every card holds the
+//            same bits, each the true sum within the rounding of its parts, and no error
+//   range    a part past fp16's range, a sum past it whose parts are not, an inf, a NaN, on each card and in each card's
+//            chunk: some card says so (error bit 2), none waits, and the buffers are fit for the next sum
+//   lost     a card that does not take part: the others end in the words' time with error bit 1, and at once after that; its
+//            own part coming late leaves words in their buffers, which a clear takes away: then the sums are right again
+// Exit 1 at the first that is not so.
+#include <cuda_runtime.h>
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <limits>
+#include <random>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+#include "../src/kernels.hpp"
+#include "../src/sum_direct.hpp"
+
+using namespace fnx;
+
+namespace {
+
+void ck(cudaError_t e, const char* what) {
+    if (e != cudaSuccess) throw std::runtime_error(std::string(what) + ": " + cudaGetErrorString(e));
+}
+void check(bool ok, const std::string& what) {
+    if (!ok) throw std::runtime_error(what);
+}
+struct Card {
+    cudaStream_t st = nullptr;
+    SumDirect s;
+    float *x = nullptr, *part = nullptr, *topw = nullptr, *logits = nullptr;
+};
+template <class T> T* dmake(size_t n) {
+    T* p = nullptr;
+    ck(cudaMalloc(&p, n * sizeof(T)), "malloc");
+    ck(cudaMemset(p, 0, n * sizeof(T)), "memset");
+    return p;
+}
+std::vector<Card> cards;
+using Rows = std::vector<std::vector<float>>;   // a card's x
+
+Rows draw(int T, std::mt19937& rng) {
+    std::normal_distribution<float> d(0.f, 2.f);
+    Rows v(NCARD, std::vector<float>((size_t) T * N));
+    for (auto& c : v)
+        for (float& f : c) f = d(rng);
+    return v;
+}
+void put(int c, const std::vector<float>& x, int T, bool moe) {
+    Card& k = cards[(size_t) c];
+    ck(cudaSetDevice(c), "set");
+    ck(cudaMemcpy(k.x, x.data(), x.size() * 4, cudaMemcpyHostToDevice), "x");
+    if (!moe) return;
+    // the same rows as one expert's of weight 1, the other nine and the shared one empty
+    std::vector<float> part((size_t) T * (TOPK + 1) * N, 0.f), w((size_t) T * TOPK, 0.f), l((size_t) T * (NEXP + 1), 0.f);
+    for (int t = 0; t < T; ++t) {
+        const int e = (t + c) % TOPK;
+        w[(size_t) t * TOPK + e] = 1.f;
+        std::copy_n(&x[(size_t) t * N], N, &part[((size_t) t * TOPK + e) * N]);
+    }
+    ck(cudaMemcpy(k.part, part.data(), part.size() * 4, cudaMemcpyHostToDevice), "part");
+    ck(cudaMemcpy(k.topw, w.data(), w.size() * 4, cudaMemcpyHostToDevice), "weights");
+    ck(cudaMemcpy(k.logits, l.data(), l.size() * 4, cudaMemcpyHostToDevice), "logits");
+    ck(cudaMemset(k.x, 0, x.size() * 4), "x");
+}
+void launch(int c, int T, int call, bool moe) {
+    Card& k = cards[(size_t) c];
+    ck(cudaSetDevice(c), "set");
+    sum_direct(k.s, k.x, T, call, k.st, moe ? RingMoe{k.part, k.topw, k.logits} : RingMoe{});
+}
+void wait(int c) {
+    ck(cudaSetDevice(c), "set");
+    ck(cudaStreamSynchronize(cards[(size_t) c].st), "sync");
+}
+unsigned err(int c) {
+    unsigned e = 0;
+    ck(cudaMemcpy(&e, cards[(size_t) c].s.err, 4, cudaMemcpyDeviceToHost), "err");
+    return e;
+}
+unsigned errors() {
+    unsigned e = 0;
+    for (int c = 0; c < NCARD; ++c) e |= err(c);
+    return e;
+}
+void no_errors() {
+    for (int c = 0; c < NCARD; ++c) ck(cudaMemset(cards[(size_t) c].s.err, 0, 4), "err");
+}
+int calls = 0;
+void sum(const Rows& in, int T, bool moe) {   // on every card
+    for (int c = 0; c < NCARD; ++c) put(c, in[(size_t) c], T, moe);
+    for (int c = 0; c < NCARD; ++c) launch(c, T, calls, moe);
+    ++calls;
+    for (int c = 0; c < NCARD; ++c) wait(c);
+}
+void right(const Rows& in, int T, bool moe, const std::string& when) {
+    sum(in, T, moe);
+    check(errors() == 0, "an error bit from a sum in range, " + when);
+    std::vector<float> first((size_t) T * N), out(first.size());
+    for (int c = 0; c < NCARD; ++c) {
+        ck(cudaMemcpy(out.data(), cards[(size_t) c].x, out.size() * 4, cudaMemcpyDeviceToHost), "x");
+        if (c == 0) first = out;
+        check(!std::memcmp(first.data(), out.data(), out.size() * 4), "two cards with other sums, " + when);
+    }
+    for (size_t i = 0; i < out.size(); ++i) {
+        double s = 0, size = 0;
+        for (int c = 0; c < NCARD; ++c) s += in[(size_t) c][i], size += std::fabs(in[(size_t) c][i]);
+        check(std::fabs(first[i] - s) <= NCARD * size / 2048, "a wrong sum, " + when + ", value " + std::to_string(i));
+    }
+}
+size_t words_left() {   // in the cards' buffers
+    size_t n = 0;
+    for (const Card& k : cards)
+        for (const auto& b : {std::make_pair(k.s.in, sum_direct_in_words()), std::make_pair(k.s.ag, sum_direct_ag_words())}) {
+            std::vector<unsigned long long> w(b.second);
+            ck(cudaMemcpy(w.data(), b.first, w.size() * 8, cudaMemcpyDeviceToHost), "buffers");
+            n += (size_t) std::count_if(w.begin(), w.end(), [](unsigned long long v) { return v != ~0ull; });
+        }
+    return n;
+}
+
+void values(std::mt19937& rng) {
+    for (int k = 0; k < 400; ++k) {
+        const int T = k < 2 * MAXT ? k / 2 + 1 : 1 + (int) (rng() % MAXT);
+        right(draw(T, rng), T, rng() % 2, std::to_string(T) + " rows, sum " + std::to_string(k));
+    }
+    check(words_left() == 0, "words left behind by sums that are done");
+    std::puts("values: 400 sums of 1 to 16 rows after one another, plain and of experts: ok");
+}
+
+void range(std::mt19937& rng) {
+    const float inf = std::numeric_limits<float>::infinity(), nan = std::numeric_limits<float>::quiet_NaN();
+    int n = 0;
+    for (const bool moe : {false, true})
+        for (int c = 0; c < NCARD; ++c)
+            for (int chunk = 0; chunk < NCARD; ++chunk)
+                for (const float v : {70000.f, -70000.f, inf, nan, 40000.f}) {   // the last in range, its sum not
+                    const int T = 1 + (int) (rng() % MAXT), i = (chunk * (N / 4) / NCARD) * 4 + (int) (rng() % 4), t = (int) (rng() % (unsigned) T);
+                    Rows in = draw(T, rng);
+                    in[(size_t) c][(size_t) t * N + i] = v;
+                    if (v == 40000.f) in[(size_t) ((c + 1) % NCARD)][(size_t) t * N + i] = v;
+                    const std::string what = std::to_string(v) + " on card " + std::to_string(c) + ", in card " + std::to_string(chunk) + "'s chunk";
+                    const auto t0 = std::chrono::steady_clock::now();
+                    sum(in, T, moe);
+                    check(errors() == 2u, "no range error (bits " + std::to_string(errors()) + ") for " + what);
+                    check(std::chrono::steady_clock::now() - t0 < std::chrono::seconds(1), "a card waited on " + what);
+                    no_errors();
+                    const int next = 1 + (int) (rng() % MAXT);
+                    right(draw(next, rng), next, moe, "after " + what);
+                    ++n;
+                }
+    // the largest value there is, and sums that reach it
+    Rows edge(NCARD, std::vector<float>(N, 0.f));
+    for (int i = 0; i < N; ++i) edge[(size_t) (i % NCARD)][(size_t) i] = i % 2 ? RING_MAX : -RING_MAX;
+    right(edge, 1, false, "fp16's largest values");
+    std::printf("range: %d values past it, each said, each sum after them right; fp16's largest summed: ok\n", n);
+}
+
+void lost(std::mt19937& rng) {
+    using clock = std::chrono::steady_clock;
+    auto seconds = [](clock::time_point t) { return std::chrono::duration<double>(clock::now() - t).count(); };
+    for (int gone = 0; gone < NCARD; gone += NCARD - 1) {
+        const int T = 5;
+        const Rows in = draw(T, rng);
+        for (int c = 0; c < NCARD; ++c) put(c, in[(size_t) c], T, false);
+        auto t0 = clock::now();
+        for (int c = 0; c < NCARD; ++c)
+            if (c != gone) launch(c, T, calls, false);
+        for (int c = 0; c < NCARD; ++c)
+            if (c != gone) wait(c), check(err(c) & 1u, "card " + std::to_string(c) + " does not say that card " + std::to_string(gone) + "'s words never came");
+        const double first = seconds(t0);
+        check(first < 20, "a lost card kept the others " + std::to_string(first) + " s");
+        // the window's other sums, now that nothing in it can be right: not another wait each
+        t0 = clock::now();
+        for (int k = 1; k <= 20; ++k)
+            for (int c = 0; c < NCARD; ++c)
+                if (c != gone) launch(c, T, calls + k, false);
+        for (int c = 0; c < NCARD; ++c)
+            if (c != gone) wait(c);
+        const double rest = seconds(t0);
+        check(rest < 3, "20 more sums without it took " + std::to_string(rest) + " s");
+        for (int k = 0; k <= 20; ++k) launch(gone, T, calls + k, false);   // it was only late
+        wait(gone);
+        calls += 21;
+        check(words_left() > 0, "the late card's words are in nobody's buffer");
+        check(errors() & 1u, "the error is gone before anybody cleared it");
+        for (int c = 0; c < NCARD; ++c) {
+            ck(cudaSetDevice(c), "set");
+            sum_direct_clear(cards[(size_t) c].s);
+        }
+        no_errors();
+        check(words_left() == 0, "a clear leaves words");
+        for (int k = 0; k < 8; ++k) {
+            const int n = 1 + (int) (rng() % MAXT);
+            right(draw(n, rng), n, k % 2, "after card " + std::to_string(gone) + " was lost and the buffers cleared");
+        }
+        std::printf("lost: card %d not there: the others say so after %.1f s, 20 more sums in %.2f s, right again after a clear: ok\n", gone, first, rest);
+    }
+}
+
+}  // namespace
+
+int main() {
+    try {
+        int nd = 0;
+        ck(cudaGetDeviceCount(&nd), "count");
+        check(nd >= NCARD, std::to_string(nd) + " cards visible, " + std::to_string(NCARD) + " needed");
+        cards.resize(NCARD);
+        for (int c = 0; c < NCARD; ++c) {
+            Card& k = cards[(size_t) c];
+            ck(cudaSetDevice(c), "set");
+            for (int p = 0; p < NCARD; ++p)
+                if (p != c) ck(cudaDeviceEnablePeerAccess(p, 0), "peer access");
+            ck(cudaStreamCreateWithFlags(&k.st, cudaStreamNonBlocking), "stream");
+            k.s.card = c;
+            k.s.in = dmake<unsigned long long>(sum_direct_in_words());
+            k.s.ag = dmake<unsigned long long>(sum_direct_ag_words());
+            k.s.err = dmake<unsigned>(1);
+            sum_direct_clear(k.s);
+            k.x = dmake<float>((size_t) MAXT * N);
+            k.part = dmake<float>((size_t) MAXT * (TOPK + 1) * N);
+            k.topw = dmake<float>((size_t) MAXT * TOPK);
+            k.logits = dmake<float>((size_t) MAXT * (NEXP + 1));
+        }
+        for (Card& k : cards)
+            for (int c = 0; c < NCARD; ++c) k.s.peer_in[c] = cards[(size_t) c].s.in, k.s.peer_ag[c] = cards[(size_t) c].s.ag;
+        std::mt19937 rng(17);
+        values(rng);
+        range(rng);
+        lost(rng);
+        std::printf("sum_direct_test: %d cards: ok\n", NCARD);
+    } catch (const std::exception& e) {
+        std::printf("sum_direct_test: FAILED: %s\n", e.what());
+        return 1;
+    }
+    return 0;
+}

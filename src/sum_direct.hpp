@@ -18,7 +18,10 @@ struct SumDirect {
 };
 size_t sum_direct_in_words();
 size_t sum_direct_ag_words();
-constexpr int SUM_EMPTY_BYTE = 0xff;   // what both are filled with before the first sum, and when the rings are cleared
+// both filled with the empty word (the card current): before the first sum, and when the rings are cleared. A card that gave
+// up on another's words (err's bit 1, which stays) finds them in its buffers when they come after all: no sum is right on
+// them before a clear
+void sum_direct_clear(const SumDirect& s);
 
 // x, T rows of N, becomes the sum of every card's x (with m.part set, of their routed experts' weighted rows, as ring_sum's).
 // call: the sum's number in its window. Its parity picks the buffer set, so consecutive sums must alternate: a card is
