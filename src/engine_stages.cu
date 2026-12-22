@@ -139,7 +139,7 @@ void Engine::stages_init() {
     if (procs()) {   // ds41 WP5b: two processes: the links are the shared file's
         remote_open();
         if (can_ahead()) {
-            const long long v = env_int("FNX_AHEAD_CUT", 4);
+            const long long v = env_int("FNX_AHEAD_CUT", 2);
             if (v < 0 || v > NL) throw std::runtime_error("FNX_AHEAD_CUT: 0 to " + std::to_string(NL) + " layers, got " + std::to_string(v));
             cut_every_ = (int) v;
             remote_->chan.idle = [this] { stage_idle(); };

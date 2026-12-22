@@ -273,7 +273,7 @@ its contract's programs and tests, and refuses every other program by name.
   that the draft layer (or a lookup) has the token after them right, and drafts from there on. If so, that window is the
   next one, part of it done already; if not, the lane goes back to the rows that stood. The reply is the model's either
   way: the guess's first token is judged as a draft in its place would be. A guess's layers go to the cards
-  `FNX_AHEAD_CUT` (default 4; 0: all at once) at a time, and once it is wrong no more of them do, so it costs the next
+  `FNX_AHEAD_CUT` (default 2; 0: all at once) at a time, and once it is wrong no more of them do, so it costs the next
   window next to nothing; `FNX_AHEAD_MIN` (default 0.1) is the least chance of holding a guess is run for (2: none is). With two
   lanes or more decoding the stages already work on two windows, and no guess is made. `bin/fnx_run MODEL ahead` checks
   the rows' logits against plain windows', byte for byte.
