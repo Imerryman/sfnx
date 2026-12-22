@@ -1162,7 +1162,8 @@ static void fence_lane_cards(const fnx::ds41::Plan& plan, const char* what) {
 // FNX_MAX_CTX, at least the longest prompt and N. Pipeline stages (FNX_STAGES; ds41 WP5): FNX_PIPE_GROUPS=G lane groups
 // (default 2 with stages and two lanes or more, else 1; the run's lanes dealt in order), each group's windows launched and settled apart
 // (BatchDecoder::launch / settle) in turn, so one group's window runs on a later stage while the next group's runs on the
-// stage before. A run "@FNX_NAME=VALUE" sets that setting for the runs after it; FNX_BDECODE_IDS=1 prints each lane's tokens
+// stage before. A run "@FNX_NAME=VALUE" sets that setting for the runs after it, "logits=PROMPT.bin,CONT.lgr,T,OUT.lgr"
+// scores forced text (mode logits); FNX_BDECODE_IDS=1 prints each lane's tokens
 using LanePrompts = std::vector<std::vector<int>>;
 
 static LanePrompts lane_prompts(const std::string& run) {
@@ -1417,6 +1418,19 @@ static int lanes_decode(fnx::Model& m, const fnx::Mtp* mtp, int n, const std::ve
             const std::string name = run.substr(1, eq - 1), value = run.substr(eq + 1);
             if ((value.empty() ? unsetenv(name.c_str()) : setenv(name.c_str(), value.c_str(), 1)) != 0) { std::perror("lanes_decode"); return 1; }
             std::printf("lanes_decode set %s=%s\n", name.c_str(), value.c_str());
+            std::fflush(stdout);
+            continue;
+        }
+        // "logits=PROMPT.bin,CONT.lgr,T,OUT.lgr": mode logits on an Engine of its own, so one load scores the same forced text
+        // under several settings.
+        if (run.rfind("logits=", 0) == 0) {
+            std::vector<std::string> a;
+            std::istringstream in(run.substr(7));
+            for (std::string x; std::getline(in, x, ',');) a.push_back(x);
+            if (a.size() != 4) { std::fprintf(stderr, "lanes_decode: logits=PROMPT.bin,CONT.lgr,T,OUT.lgr, not '%s'\n", run.c_str()); return 2; }
+            fnx::Engine e(m, lane_context({ref_tokens(a[0].c_str())}, 512), 1);
+            if (const int rc = run_logits(m, e, a[0].c_str(), a[1].c_str(), std::atoi(a[2].c_str()), a[3].c_str(), true)) return rc;
+            std::printf("lanes_decode logits %s\n", a[3].c_str());
             std::fflush(stdout);
             continue;
         }

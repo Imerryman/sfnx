@@ -72,6 +72,7 @@ void run(int cols, int rows, int T, bool twin) {
     ck(cudaStreamEndCapture(stream, &graph));
     cudaGraphExec_t exec;
     ck(cudaGraphInstantiate(&exec, graph, 0));
+    ck(cudaDeviceSynchronize());   // the uploads: see fused()
     // Replaying also checks that twin lookup during capture left stable pointers.
     for (int replay = 0; replay < 2; ++replay) ck(cudaGraphLaunch(exec, stream));
     ck(cudaStreamSynchronize(stream));
@@ -125,6 +126,8 @@ void fused(const char* name, const std::vector<Shape>& set, const std::vector<in
     ck(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking));
     Memory mem;
     std::vector<Q8S> w;
+    std::vector<std::vector<int8_t>> host_q;
+    std::vector<std::vector<__half>> host_d;
     double bytes = 0;
     for (const auto& s : set) {
         std::vector<int8_t> q(size_t(s.rows) * s.cols);
@@ -137,6 +140,7 @@ void fused(const char* name, const std::vector<Shape>& set, const std::vector<in
         ck(cudaMemcpy(dd, d.data(), d.size() * 2, cudaMemcpyHostToDevice));
         w.push_back({dq, reinterpret_cast<uint16_t*>(dd), nullptr});
         bytes += double(q.size()) * 34 / 32;
+        host_q.push_back(std::move(q)), host_d.push_back(std::move(d));
     }
     for (int T : {1, 2, 3, 4, 5, 6, 7, 8, 11, 16, 23, 32}) {
         Memory rows;
@@ -164,7 +168,8 @@ void fused(const char* name, const std::vector<Shape>& set, const std::vector<in
             packed.push_back(rows.alloc<uint8_t>(size_t(T) * q8_1_bytes(s.cols)));
             twin_q.push_back(rows.alloc<int8_t>(size_t(T) * s.cols)), twin_d.push_back(rows.alloc<float>(size_t(T) * s.cols / 32));
             q8_twin(packed.back(), size_t(T) * q8_1_bytes(s.cols), twin_q.back(), twin_d.back());
-            for (float* y : {want.back(), got.back()}) ck(cudaMemset(y, 0x5a, size_t(T) * stride.back() * 4));
+            // On the kernels' stream: a fill on the default one could still be running when they write.
+            for (float* y : {want.back(), got.back()}) ck(cudaMemsetAsync(y, 0x5a, size_t(T) * stride.back() * 4, st));
         }
         const auto old = [&] {
             for (size_t i = 0; i < set.size(); ++i) {
@@ -183,6 +188,9 @@ void fused(const char* name, const std::vector<Shape>& set, const std::vector<in
             }
             ds41::dense_rows(segs.data(), int(segs.size()), T, st, per_warp);
         };
+        // cudaMemcpy from pageable memory returns once the data is staged, and a non-blocking stream does not wait for the rest:
+        // without this the first launch read the input's last 48 KB before they arrived.
+        ck(cudaDeviceSynchronize());
         old();
         ck(cudaStreamSynchronize(st));
         for (int per_warp : {0, 1, 2, 4}) {
@@ -192,9 +200,26 @@ void fused(const char* name, const std::vector<Shape>& set, const std::vector<in
                 std::vector<float> a(size_t(T) * stride[i]), b(a.size());
                 ck(cudaMemcpy(a.data(), want[i], a.size() * 4, cudaMemcpyDeviceToHost));
                 ck(cudaMemcpy(b.data(), got[i], b.size() * 4, cudaMemcpyDeviceToHost));
-                if (std::memcmp(a.data(), b.data(), a.size() * 4))
-                    throw std::runtime_error(std::string(name) + ": matrix " + std::to_string(i) + " at T=" + std::to_string(T) + ", " + std::to_string(per_warp) + " rows a warp");
-                ck(cudaMemset(got[i], 0x5a, b.size() * 4));
+                if (std::memcmp(a.data(), b.data(), a.size() * 4)) {
+                    size_t at = 0, n = 0;
+                    for (size_t j = a.size(); j-- > 0;)
+                        if (std::memcmp(&a[j], &b[j], 4)) at = j, ++n;
+                    // Which one is wrong: the row's sum on the host, from the rows the card quantized.
+                    const auto& s = set[i];
+                    const int t = int(at / stride[i]), row = int(at % stride[i]);
+                    std::vector<int8_t> q(size_t(T) * all[s.input]);
+                    std::vector<float> d(q.size() / 32);
+                    ck(cudaMemcpy(q.data(), tq[s.input], q.size(), cudaMemcpyDeviceToHost));
+                    ck(cudaMemcpy(d.data(), td[s.input], d.size() * 4, cudaMemcpyDeviceToHost));
+                    double sum = 0;
+                    for (int c = 0; row < s.rows && c < s.cols; ++c)
+                        sum += double(host_q[i][size_t(row) * s.cols + c]) * q[size_t(t) * all[s.input] + s.at + c] *
+                               __half2float(host_d[i][(size_t(row) * s.cols + c) / 32]) * d[(size_t(t) * all[s.input] + s.at + c) / 32];
+                    throw std::runtime_error(std::string(name) + ": matrix " + std::to_string(i) + " at T=" + std::to_string(T) + ", " + std::to_string(per_warp) +
+                                             " rows a warp: " + std::to_string(n) + " values differ, first t=" + std::to_string(t) + " row " + std::to_string(row) +
+                                             ": apart " + std::to_string(a[at]) + ", one launch " + std::to_string(b[at]) + ", host " + std::to_string(sum));
+                }
+                ck(cudaMemsetAsync(got[i], 0x5a, b.size() * 4, st));
             }
         }
         if (T == 1 || T == 5 || T == 6 || T == 16 || T == 32) {

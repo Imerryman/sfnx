@@ -1155,8 +1155,18 @@ void dense_rows(const DenseSeg* s, int n, int T, cudaStream_t st, int per_warp) 
              "dense_rows: a matrix, or rows not 16-byte aligned");
         rows += s[i].rows;
     }
-    // Two to four blocks an SM: fewer do not fill its memory queue, more load the activations again for each.
-    const int R = per_warp ? per_warp : rows >= 8192 ? 4 : rows >= 3072 ? 2 : 1, block = R * (DR_THREADS / 32);
+    if (T > DR_ROWS) {   // two launches: 32 sums a matrix row leave an SM a block or two (a stage of two cards' last projection: 157 us, 101 so)
+        DenseSeg rest[DENSE_SEGS];
+        for (int i = 0; i < n; ++i) {
+            rest[i] = s[i];
+            rest[i].xq += (size_t) DR_ROWS * s[i].xs, rest[i].xd += (size_t) DR_ROWS * (s[i].xs / 32), rest[i].y += (size_t) DR_ROWS * s[i].ys;
+        }
+        dense_rows(s, n, DR_ROWS, st, per_warp);
+        return dense_rows(rest, n, T - DR_ROWS, st, per_warp);
+    }
+    // From three rows on, four matrix rows a warp share each load of the activations (16 rows of a layer's input: 31 us, 50 with
+    // one). Fewer rows: enough blocks to fill the memory's queue matter more.
+    const int R = per_warp ? per_warp : T > 2 || rows >= 8192 ? 4 : rows >= 3072 ? 2 : 1, block = R * (DR_THREADS / 32);
     DenseArgs a{};
     a.T = T;
     int blocks = 0;

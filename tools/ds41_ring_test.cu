@@ -64,6 +64,7 @@ int main(int argc, char** argv) {
                 for (float& f : v) { bits = bits * 1664525u + 1013904223u; f = (float(bits >> 8) / 16777216.f - .5f) * float(1 << (bits & 7)); }
                 ck(cudaMemcpy(x[c], v.data(), v.size() * 4, cudaMemcpyHostToDevice));
                 ck(cudaMemcpy(tag[c], &seq, 4, cudaMemcpyHostToDevice));
+                ck(cudaDeviceSynchronize());   // staged is not arrived, and st[c] does not wait for it
             }
             for (int c = 0; c < peers; ++c) { ck(cudaSetDevice(c)); stage_sum(ring[c], x[c], ROWS, tag[c], 0, st[c]); }
             for (int c = 0; c < peers; ++c) {

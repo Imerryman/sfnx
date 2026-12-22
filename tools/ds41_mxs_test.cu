@@ -24,8 +24,9 @@ void cu(cudaError_t e) {
 template <class T> struct Dev {
     T* p = nullptr;
     size_t n = 0;
-    explicit Dev(size_t n_) : n(n_) { cu(cudaMalloc(&p, n * sizeof(T))); cu(cudaMemset(p, 0xff, n * sizeof(T))); }
-    explicit Dev(const std::vector<T>& v) : Dev(v.size()) { cu(cudaMemcpy(p, v.data(), n * sizeof(T), cudaMemcpyHostToDevice)); }
+    explicit Dev(size_t n_) : n(n_) { cu(cudaMalloc(&p, n * sizeof(T))); cu(cudaMemset(p, 0xff, n * sizeof(T))); cu(cudaStreamSynchronize(nullptr)); }
+    // (waits: a copy from pageable memory returns once it is staged, and the kernels run on a stream of their own)
+    explicit Dev(const std::vector<T>& v) : Dev(v.size()) { cu(cudaMemcpy(p, v.data(), n * sizeof(T), cudaMemcpyHostToDevice)); cu(cudaDeviceSynchronize()); }
     ~Dev() { cudaFree(p); }
     Dev(const Dev&) = delete;
     std::vector<T> get() const { std::vector<T> v(n); cu(cudaMemcpy(v.data(), p, n * sizeof(T), cudaMemcpyDeviceToHost)); return v; }

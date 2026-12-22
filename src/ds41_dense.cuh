@@ -6,6 +6,7 @@
 // ones whose inputs are ready together run as one grid here.
 
 constexpr int DR_THREADS = 256, DR_CHUNK = 4;   // activation rows held at a time
+constexpr int DR_ROWS = 16;                     // rows a launch: more are taken in several
 struct DenseArgs {
     DenseSeg s[DENSE_SEGS];
     int end[DENSE_SEGS];   // each segment's blocks end here
@@ -87,7 +88,6 @@ void dense_launch(const DenseArgs& a, int blocks, cudaStream_t st) {
         case 7: case 8: k_dense_rows<8, R><<<blocks, DR_THREADS, 0, st>>>(a); break;
         default:
             if (a.T <= 12) k_dense_rows<12, R><<<blocks, DR_THREADS, 0, st>>>(a);
-            else if (a.T <= 16) k_dense_rows<16, R><<<blocks, DR_THREADS, 0, st>>>(a);
-            else k_dense_rows<32, R><<<blocks, DR_THREADS, 0, st>>>(a);
+            else k_dense_rows<DR_ROWS, R><<<blocks, DR_THREADS, 0, st>>>(a);
     }
 }
