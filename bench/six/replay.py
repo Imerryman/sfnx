@@ -22,7 +22,10 @@ import service
 
 class Session:
     def __init__(self, name, folder):
-        d = json.loads((Path(folder) / f"{name}.json").read_text())
+        # NAME#k: the session once more from its opening, other seeds
+        file, _, again = name.partition("#")
+        d = json.loads((Path(folder) / f"{file}.json").read_text())
+        self.seed = 1000 * (1 + int(again or 0))
         self.name, self.body, self.turns = name, d["body"], [dict(after=[], gap_s=0.0, out=d["first"]["out"])] + d["turns"]
         self.body.update(model="qfn", stream=True, stream_options=dict(include_usage=True))
         self.at = 0        # the next turn; 0 opens the session with its whole history to read
@@ -32,7 +35,7 @@ class Session:
         t, k = self.turns[self.at], self.at
         time.sleep(t["gap_s"])
         self.body["messages"] += t["after"]
-        self.body.update(max_completion_tokens=max(16, t["out"]), seed=1000 + k)
+        self.body.update(max_completion_tokens=max(16, t["out"]), seed=self.seed + k)
         sent, first, last, longest, finish, usage = time.monotonic(), None, None, 0.0, None, {}
         said, thought, calls = [], [], {}
         req = Request(service.URL + "/v1/chat/completions", data=json.dumps(self.body).encode(), headers={"Content-Type": "application/json"})

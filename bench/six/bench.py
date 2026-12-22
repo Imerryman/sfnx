@@ -481,6 +481,29 @@ def t_deep133(e):
         yield "deep/1x133k", solo_row(r), [r["tokens"]]
 
 
+def t_wide(e):
+    """As many streams as the engine has lanes (--batch), three times: new code, then a mix; and what the lanes cost one
+    stream and two. pause: a lane's longest wait for a token while no prompt is read."""
+    n = int({**BASE_ARGS, **e.spec.get("args", {})}["--batch"])
+    code = lambda k: [(prompt("code1"), 256, dict(PROD_SAMPLING, seed=100 + 20 * k + i)) for i in range(n)]
+    kinds = (("edit1", 384), ("code1", 384), ("prose2", 384), ("prose1", 256), ("code1", 256), ("prose2", 256))
+    mix = lambda k: [(prompt(kinds[i % 6][0]), kinds[i % 6][1], dict(PROD_SAMPLING, seed=300 + 20 * k + i)) for i in range(n)]
+    for name, asks in (("code", code), ("mix", mix)):
+        for k in range(3):
+            b = e.batch(asks(k), timeout=150)
+            all_in = max(r["times"][0] for r in b["rows"])
+            pause = max((y - x for r in b["rows"] for x, y in zip(r["times"], r["times"][1:]) if x > all_in), default=0.0)
+            row = batch_row(b)
+            yield f"wide/{name}", dict(n=n, every_tps=row["every_tps"], a_stream=(row["every_tps"] or 0) / n, overall_tps=row["overall_tps"], pause_ms=1e3 * pause,
+                                       last_first_ms=max(r["ttft_ms"] for r in b["rows"]), accepted=row["accepted"], offered=row["offered"]), [r["tokens"] for r in b["rows"]]
+    for k in range(3):
+        r = e.solo(prompt("code1"), 384, **dict(PROD_SAMPLING, seed=21 + k))
+        yield "wide/one", solo_row(r), [r["tokens"]]
+    for k in range(3):
+        b = e.batch(code(k)[:2], timeout=150)
+        yield "wide/two", batch_row(b), [r["tokens"] for r in b["rows"]]
+
+
 def t_seeds(e):
     """Sampled replies alone, a dozen seeds a prompt: how many drafts stand differs from text to text."""
     for name, seed in (("code1", 21), ("prose2", 41)):
