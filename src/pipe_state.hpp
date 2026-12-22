@@ -22,6 +22,23 @@ void pipe_save_remote(const std::shared_ptr<PipeRemote>& remote, State& state, b
     pipe_save_remote(remote, state, kv, timeout_s, [] {});
 }
 
+// A saved state back into both processes: the other's half, kept there under `id`, while local copies this one's. Back once
+// both are in: until then no window may run on the lane, and the caller keeps the state. A half that fails leaves the two
+// with different conversations, so the pair is stopped, whoever catches the error here
+template<class Local>
+void pipe_load_remote(PipeRemote& remote, uint64_t id, double timeout_s, Local local) {
+    PipeMsg request;
+    request.put_u64(id);
+    const uint64_t asked = remote.post(PK_LOAD, request);
+    try {
+        local();
+        remote.chan.wait([&] { return pipe_ld(&remote.chan.hdr()->done) >= asked; }, "the last stage's half of a restored state", timeout_s);
+    } catch (const std::exception& x) {
+        remote.chan.fail(std::string("a saved state came back in part: ") + x.what());
+        throw;
+    }
+}
+
 template<class States, class Save>
 void pipe_save_reply(PipeRemote& remote, uint64_t number, PipeMsg request, States& states, Save save) {
     const uint64_t id = request.get_u64();

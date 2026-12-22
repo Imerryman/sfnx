@@ -308,6 +308,7 @@ private:
     int arena_slots_for(int c, int w) const;   // the arena pool's slots card c lends for a top of w pages
     void ensure_pages(int n_pos);   // the current lane's pages cover positions 0 .. n_pos - 1
     void ensure_pages_of(int lane, int n_pos);
+    void trim_pages();                   // the current lane's pages past its position back to the pool
     void release_pages();
     std::vector<CardBuf*> cb_;
     // f(c) for every card at once: cards after 0 on threads of their own (each with its device current), card 0 on the

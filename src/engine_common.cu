@@ -680,26 +680,27 @@ void Engine::load_state(const SeqState& s) {
         for (const auto& p : pieces[(size_t) c]) n += p.second;
         if (n != s.bytes[c]) throw std::runtime_error("load_state: a state saved with another layout");
     }
-    if (remote_next()) {   // ds41 WP5b: the last stage's process loads its part (kept under the state's id) meanwhile
-        PipeMsg m;
-        m.put_u64(s.remote_id);
-        remote_->post(PK_LOAD, m);
-    }
-    each_card_thread(NCARD, [&](int c) {
-        ck(cudaSetDevice(cb_[c]->dev), "set");
-        stage_copy(*cb_[c], pieces[(size_t) c], (char*) s.host[c], s.bytes[c], false);
-    });
+    const auto copy = [&] {
+        each_card_thread(NCARD, [&](int c) {
+            ck(cudaSetDevice(cb_[c]->dev), "set");
+            stage_copy(*cb_[c], pieces[(size_t) c], (char*) s.host[c], s.bytes[c], false);
+        });
+    };
+    if (remote_next()) pipe_load_remote(*remote_, s.remote_id, 60, copy);   // ds41 WP5b: the last stage's part, kept under the state's id, meanwhile
+    else copy();
     history_ = s.tokens;
     pos_ = pos;
     set_images(s.images);
-    // pages past the state's length go back to the pool
+    trim_pages();
+}
+
+void Engine::trim_pages() {
     LaneHost& L = lanes_[(size_t) cur_];
-    const size_t keep = (size_t) (pos / KVP_POS + 1);
-    if (L.pages.size() > keep) {
-        free_pages_.insert(free_pages_.end(), L.pages.begin() + (long) keep, L.pages.end());
-        L.pages.resize(keep);
-        std::sort(free_pages_.begin(), free_pages_.end(), std::greater<int>());
-    }
+    const size_t keep = (size_t) (pos_ / KVP_POS + 1);
+    if (L.pages.size() <= keep) return;
+    free_pages_.insert(free_pages_.end(), L.pages.begin() + (long) keep, L.pages.end());
+    L.pages.resize(keep);
+    std::sort(free_pages_.begin(), free_pages_.end(), std::greater<int>());
 }
 
 void Engine::reset() {
