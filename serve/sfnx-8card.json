@@ -32,7 +32,8 @@
   "FNX_READ_DECODE_SHARE": "0.2",
   "FNX_AHEAD": "1",
   "FNX_PAR_CAPTURE": "1",
-  "FNX_RING_DIRECT": "1"
+  "FNX_RING_DIRECT": "1",
+  "FNX_DRAFT_LANES": "1"
  },
  "tokenizer": "data/tokenizer",
  "model_name": "qwen3.8-flash-next-unsloth-ud-q4_k_xl",

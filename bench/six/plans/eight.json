@@ -8,12 +8,14 @@
   "edit8",
   "picture8",
   "batch8",
+  "together8",
   "churn8",
   "eight",
   "cut27",
   "cut25",
   "cut28",
   "eight-plain",
+  "eight-apart",
   "four8",
   "eight-deep",
   "eight-soak",
@@ -264,6 +266,40 @@
   "eight-front": {
    "serve": "sfnx-8card.json",
    "front": true
+  },
+  "eight-apart": {
+   "serve": "sfnx-8card.json",
+   "env": {
+    "FNX_DECODE_TIMING": "1",
+    "FNX_DRAFT_LANES": "0"
+   },
+   "tests": [
+    "lanes"
+   ]
+  },
+  "together8": {
+   "cards": 8,
+   "split": 26,
+   "env": {
+    "FNX_ARENA": "1",
+    "FNX_AHEAD": "1",
+    "FNX_BATCH_DRAFTS": "1",
+    "FNX_PAR_CAPTURE": "1",
+    "FNX_RING_DIRECT": "1",
+    "FNX_DRAFT_LANES": "1"
+   },
+   "env2": {
+    "FNX_ARENA": "1",
+    "FNX_BATCH_DRAFTS": "1",
+    "FNX_PAR_CAPTURE": "1",
+    "FNX_RING_DIRECT": "1"
+   },
+   "args": {
+    "--max-context": "65536",
+    "--batch": "6"
+   },
+   "tool": "bin/batch_test MODEL DRAFT VOCAB 64 ref/long2.bin ref/code1.bin ref/long2.bin",
+   "cpus2": "18-35,54-71"
   }
  }
 }

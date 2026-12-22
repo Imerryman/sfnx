@@ -28,7 +28,9 @@ sign of life.
 | `six` | 35 | the recommended six cards against four: one stream, conversations taking turns, short prompts, agent turns, 2 to 6 streams, long conversations, 73k prompts alone, beside a decoding lane and six at once; then six 200k conversations |
 | `options` | 50, in two parts | what moves between cards and how long it takes (`xfer`, `xfer-last`, `pipe2`: no model); the sums straight to every card, with their logits and lanes checked; a lone stream 100k tokens deep, three seeds, without windows ahead and on four cards (`six` has it with them); the first stage's other settings, one at a time; `prof`, `prof-depth`: every kernel of every card in a few rounds of each kind of work, for `window.py` (what a window spends on moving rows, waiting and work) |
 | `drafts` | 20 | the draft layer's experts made from the BF16 checkpoint against Strata's Q2_0 (as large in VRAM), and a sampled reply's drafts drawn sharper than the reply; wants `data/mtp-q4` in the tree: `experts-q4_0.bin` from `tools/mtp_experts.py q4_0`, and the other files of the draft layer's folder |
-| `eight`, `two-four` | 35, 3 | below |
+| `together` | 14 | `FNX_DRAFT_LANES`: every lane its tokens alone, the same tokens with and without, the speed on six cards and four |
+| `sums` | 7 | what the rounding of the sums between cards does to the logits, against fp32 sums, over nine texts |
+| `eight`, `two-four` | 75, 4 | below |
 
 `exact` and `right` pass or fail (the run's exit code; the coding answers are for reading). A run holds the cards from its
 first load to its last: where they are shared, one run in the queue at a time, and short plans together in it, whole or in
@@ -71,6 +73,9 @@ that was killed keeps its memory until it is a zombie, a second or more after it
 | `FNX_READ_DECODE_SHARE` | first | 0 | the share of the time decoding lanes get while a long prompt is read. A 73k prompt beside one lane: 16.7 s and 3 tok/s at 0, 18.4 and 16 at 0.1, 20.5 and 34 at 0.2, 23.2 and 51 at 0.3 |
 | `FNX_PAR_CAPTURE` | both | 0 | a window's graph captured on every card at once |
 | `FNX_RING_DIRECT` | both | 0 | a window's sums straight to every card, not around the ring |
+| `FNX_DRAFT_LANES` | first | 0 | several streams: their draft calls in one, a position of the chains at a time. Six streams of new code: 345 to 404 tok/s on four cards, nothing on six, whose last stage waits anyway; on in the eight-card service |
+| `FNX_DRAFT_SAMPLE` | first | 1 | a sampled reply's drafts drawn at this share of its temperature |
+| `FNX_MTP_EXPERTS` | both | q2_0 | the draft layer's experts: `q4_0` from the BF16 checkpoint, as large in VRAM (`drafts`) |
 | `FNX_PIPE_TELL` | first | 0 | (default 1) a prompt pass goes to the last stage after the windows beside it |
 
 ## Eight cards
@@ -84,8 +89,8 @@ for four cards like the first's, on all of the second socket's cores:
 
 `cards` in `host.env` then lists all eight in PCI order. The plan `eight`, in three holds:
 
-    run.sh links8 30 TREE eight --only links,links-last,exact8,code8,edit8,picture8,batch8,churn8
-    run.sh speed8 45 TREE eight --only eight,cut27,cut25,cut28,eight-plain,four8
+    run.sh links8 30 TREE eight --only links,links-last,exact8,code8,edit8,picture8,batch8,together8,churn8
+    run.sh speed8 45 TREE eight --only eight,cut27,cut25,cut28,eight-plain,eight-apart,four8
     run.sh long8  45 TREE eight --only eight-deep,eight-soak,eight-front
 
 `links`, `links-last`: every pair in a stage about 1 us a hop, as on six cards (0.9 behind one switch, 1.1 across the
@@ -98,7 +103,8 @@ layer's expert work than an even share. The last stage's are even at any cut fro
 stage has 4,155 K/V pages of its own at 26 (2,860 at 27, 5,450 at 25), the last 7,384; six conversations of 200k tokens
 take 6,765, and what is missing the coldest experts lend. By the six cards' timings the stages would be even near 30 for
 decoding, as the last one also runs the head and every lane's draft calls (3 to 5 ms a window), and near 25 for long
-prompts; `cut27`, `cut25` and `cut28` measure it.
+prompts; `cut27`, `cut25` and `cut28` measure it. `FNX_DRAFT_LANES=1`, on in that service file, takes most of the lanes'
+draft calls off the last stage (`eight-apart`: without).
 
 `two-four` tries that last stage's program on six cards, two first (`bin/sfnx` and `bin/fnx_run` built with `FNX_NCARD=2`,
 as `bin/sfnx_f2`, `bin/fnx_run_f2`) and four last, the 16 GB pair before the 32 GB one as on the second socket.
