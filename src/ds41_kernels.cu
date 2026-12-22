@@ -939,6 +939,7 @@ void ffn_launch(bool down, const FfnArgs& a, int njobs_cap, cudaStream_t st, int
     }
     if (!down) k_ffn_h<<<dim3(a.ffs / 32, njobs_cap), H_THREADS, 0, st>>>(a);
 }
+#include "ds41_mxs.cuh"
 void need_ffs(int ffs, const char* who) {
     need(ffs >= 32 && ffs <= FF && ffs % 32 == 0, std::string(who) + ": an FF slice of " + std::to_string(ffs) + " (whole 32-value blocks, at most " +
                                                     std::to_string(FF) + ")");
@@ -1050,6 +1051,52 @@ void experts_down(const MxExperts& dn, int ffs, const Job* jobs, const int* njob
               (block_q8_1*) hq, part, ps};
     ffn_launch<W_MX>(true, a, njobs_cap, st, tile);
     ck("experts_down");
+}
+
+static int mxs_cap(int T) {
+    const int m = std::min(T, JOB_ROWS);
+    return m <= 2 ? m : m <= 4 ? 4 : 8;
+}
+void mx_split_planes(const void* src, void* dst, size_t blocks, cudaStream_t st) {
+    need(src && dst && src != dst && blocks && (size_t) dst % 16 == 0, "mx_split_planes: its arguments");
+    k_mxs_split<<<(int) std::min<size_t>(1280, (blocks + 255) / 256), 256, 0, st>>>((const uint8_t*) src, (uint8_t*) dst, blocks);
+    ck("mx_split_planes");
+}
+void mx_join_planes(const void* src, void* dst, size_t blocks, cudaStream_t st) {
+    need(src && dst && src != dst && blocks && (size_t) src % 16 == 0, "mx_join_planes: its arguments");
+    k_mxs_join<<<(int) std::min<size_t>(1280, (blocks + 255) / 256), 256, 0, st>>>((const uint8_t*) src, (uint8_t*) dst, blocks);
+    ck("mx_join_planes");
+}
+void experts_split(const MxExperts& gu, const MxExperts& dn, int ffs, const Job* jobs, const int* njobs, int njobs_cap, int picks,
+                   const int8_t* xq, const float* xd, const float* topw, float lim, float* gu_f32, void* hq, float* part, int ps, int T, cudaStream_t st) {
+    need_rows(T, "experts_split");
+    need_ffs(ffs, "experts_split");
+    need((gu.p || gu.ep) && (dn.p || dn.ep) && jobs && njobs && njobs_cap >= 1 && picks >= 1 && xq && xd && topw && gu_f32 && hq && part && ps >= N,
+         "experts_split: its arguments");
+    need((size_t) xq % 16 == 0 && (size_t) hq % 16 == 0, "experts_split: 16-byte aligned rows");
+    const int nb = ffs / 32, cap = mxs_cap(T);
+    int8_t* h = static_cast<int8_t*>(hq);
+    const MxsArgs g{(const uint8_t*) gu.p, gu.stride, gu.ep, ffs, jobs, njobs, xq, xd, gu_f32, topw, lim, h, reinterpret_cast<float*>(h + (size_t) picks * ffs), part, ps};
+    MxsArgs d = g;
+    d.p = (const uint8_t*) dn.p, d.stride = dn.stride, d.ep = dn.ep;
+    const dim3 gu_grid(2 * ffs / GU_ROWS, njobs_cap);
+    const int gs = nb <= 8 ? 8 : nb <= 16 ? 16 : 32, rpb = njobs_cap >= 24 ? 128 : njobs_cap >= 8 ? 64 : 32;
+    const dim3 dn_grid(N / rpb, njobs_cap);
+    const size_t smem = mxs_down_smem(std::min(T, JOB_ROWS), nb);
+    switch (cap) {
+        case 1: k_mxs_gu<1><<<gu_grid, GU_THREADS, 0, st>>>(g); break;
+        case 2: k_mxs_gu<2><<<gu_grid, GU_THREADS, 0, st>>>(g); break;
+        case 4: k_mxs_gu<4><<<gu_grid, GU_THREADS, 0, st>>>(g); break;
+        default: k_mxs_gu<8><<<gu_grid, GU_THREADS, 0, st>>>(g);
+    }
+    k_mxs_h<<<dim3(MXS_H_BLOCKS, njobs_cap), 256, 0, st>>>(g);
+    switch (cap) {
+        case 1: k_mxs_down<1><<<dn_grid, DN_THREADS, smem, st>>>(d, gs, rpb); break;
+        case 2: k_mxs_down<2><<<dn_grid, DN_THREADS, smem, st>>>(d, gs, rpb); break;
+        case 4: k_mxs_down<4><<<dn_grid, DN_THREADS, smem, st>>>(d, gs, rpb); break;
+        default: k_mxs_down<8><<<dn_grid, DN_THREADS, smem, st>>>(d, gs, rpb);
+    }
+    ck("experts_split");
 }
 
 void moe_combine(const float* part, int ps, const unsigned* gmask, const float* sh, int shs, float* out, int os, int T, cudaStream_t st,

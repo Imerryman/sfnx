@@ -144,6 +144,16 @@ void experts_gu(const MxExperts& gu, int ffs, const Job* jobs, const int* njobs,
                 float lim, float* gu_f32, void* hq, int T, cudaStream_t st, int tile = 0);
 void experts_down(const MxExperts& dn, int ffs, const Job* jobs, const int* njobs, int njobs_cap, const void* hq, float* part, int ps,
                   int T, cudaStream_t st, int tile = 0);
+// The same three launches over experts held in two planes (ds41_mxs.cuh; FNX_DS41_MX_SPLIT), with the bits of the ones
+// above. A matrix of `blocks` 17-byte blocks becomes its codes, 16 bytes a block, then its scales, a byte a block, in the
+// same bytes: mx_split_planes rewrites one out of place, mx_join_planes turns it back. gu, dn: experts_gu's and
+// experts_down's (16-byte aligned experts). xq, xd: x's split twin (HcRead::tq, td). picks: the picks gu_f32, hq and part have room for (hq:
+// q8_1_bytes(ffs) a pick, 16-byte aligned, here its int8 rows and then its scales)
+void mx_split_planes(const void* src, void* dst, size_t blocks, cudaStream_t st);
+void mx_join_planes(const void* src, void* dst, size_t blocks, cudaStream_t st);
+void experts_split(const MxExperts& gu, const MxExperts& dn, int ffs, const Job* jobs, const int* njobs, int njobs_cap, int picks,
+                   const int8_t* xq, const float* xd, const float* topw, float lim, float* gu_f32, void* hq, float* part, int ps, int T,
+                   cudaStream_t st);
 // out[t] = sh[t] + sum over row t's picks on the cards (gmask), in pick order (sh null: 0). Rows at their strides
 void moe_combine(const float* part, int ps, const unsigned* gmask, const float* sh, int shs, float* out, int os, int T, cudaStream_t st,
                  int topk = TOPK);   // ds41 WP11: topk 6 (the trunk's) or 3 (DSpark's)

@@ -162,6 +162,12 @@ DS41_GOALS += bin/ds41_kern_test
 bin/ds41_kern_test: build/tool_ds41_kern_test.o build/ds41_kernels.o build/ds41_model.o build/gguf.o
 	@mkdir -p bin
 	$(NVCC) $(NVFLAGS) -o $@ $^
+# the experts in two planes against the 17-byte blocks, bit for bit, and both ways' speed (one card, no model file)
+DS41_BIN += bin/ds41_mxs_test
+DS41_GOALS += bin/ds41_mxs_test
+bin/ds41_mxs_test: build/tool_ds41_mxs_test.o build/ds41_kernels.o build/ds41_model.o build/gguf.o
+	@mkdir -p bin
+	$(NVCC) $(NVFLAGS) -o $@ $^
 # ds41 WP6b: model-free bounds on the device publisher/wait.
 bin/ds41_pool_bounds_test: build/tool_ds41_pool_bounds_test.o
 	@mkdir -p bin

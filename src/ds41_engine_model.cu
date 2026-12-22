@@ -8,6 +8,8 @@
 #include "ds41_index_prefix.hpp"
 #include "ds41_score_grid.hpp"
 #include "ds41_attn_tree.hpp"
+#include "ds41_attn.hpp"
+#include "ds41_kernels.hpp"
 #include <chrono>
 #include <sys/resource.h>
 #include "quant_host.hpp"
@@ -390,6 +392,22 @@ void print_budget(const Runtime& r, const Gguf& g, size_t pc_budget, bool droppe
     }
 }
 }  // namespace
+// Every resident expert's gate|up and down turned to two planes where they lie, through the card's scratch (no Engine has
+// it yet). An expert keeps its address and its bytes' room.
+static void split_experts(Runtime& r) {
+    for (auto& c : r.loader->cards) {
+        check(cudaSetDevice(c.device), "ds41 planes device");
+        const size_t matrix = r.plan.model.cards[c.logical].expert / 3;   // gate, up and down take as much each
+        if (matrix % 17 || c.memory.scratch < 2 * matrix) throw std::runtime_error("ds41: no room to turn the experts to two planes");
+        for (const auto& e : c.experts)
+            for (auto [p, bytes] : {std::pair<void*, size_t>{e.gu, 2 * matrix}, {e.down, matrix}}) {
+                mx_split_planes(p, c.scratch, bytes / 17, 0);
+                check(cudaMemcpyAsync(p, c.scratch, bytes, cudaMemcpyDeviceToDevice, 0), "ds41 planes back");
+            }
+        check(cudaDeviceSynchronize(), "ds41 planes");
+    }
+    std::fprintf(stderr, "ds41 experts: codes and scales in two planes\n");
+}
 std::shared_ptr<Runtime> make_runtime(const Gguf& g, int prefix) {
     const char* cold = std::getenv("FNX_DS41_COLD");
     const bool cpu_pool = pool_enabled();
@@ -399,6 +417,11 @@ std::shared_ptr<Runtime> make_runtime(const Gguf& g, int prefix) {
     const bool pipeline = prompt_pipeline_option(staged_pool);
     const bool pack8 = pack8_option(cpu_pool && !prefix, std::getenv("FNX_DS41_PREFILL"));
     const int tile = routed_tile_from_env(cpu_pool && !prefix);
+    const auto split = env_int("FNX_DS41_MX_SPLIT", 0);
+    if (split != 0 && split != 1) throw std::runtime_error("FNX_DS41_MX_SPLIT: 0 or 1");
+    // The older admission (FNX_TIER_ADMIT) copies the GGUF's blocks into a slot the kernels would read as planes.
+    if (split && (!cpu_pool || prefix || tile || env_int("FNX_TIER_ADMIT", 1) != 0))
+        throw std::runtime_error("FNX_DS41_MX_SPLIT=1 needs the full CPU pool Model, FNX_DS41_ROUTED_TILE=0 and FNX_TIER_ADMIT=0");
     const bool index_prefix = ds41_attn::index_prefix_option();
     const bool index_warp = ds41_attn::index_warp_option();
     const bool attn_tree = ds41_attn::attn_tree_option();
@@ -412,6 +435,7 @@ std::shared_ptr<Runtime> make_runtime(const Gguf& g, int prefix) {
     r->prompt_rows = prompt_rows;
     r->prompt_pipeline = pipeline;
     r->routed_tile = tile;
+    r->mx_split = split != 0;
     r->index_warp = index_warp;
     r->index_prefix = index_prefix;
     r->score_grid = score_grid;
@@ -533,6 +557,7 @@ std::shared_ptr<Runtime> make_runtime(const Gguf& g, int prefix) {
     const bool pref = nodes.size()==1 && *nodes.begin()>=0 && prefer_node(*nodes.begin());
     r->loader=std::make_unique<CardLoader>(r->plan,g,-1,devices);
     if (pref) prefer_node(-1);
+    if (r->mx_split) split_experts(*r);
     // Everything uploaded is in VRAM; what the run reads again (cold slices, embedding rows) faults back on demand.
     if (drop_loaded) for(int sh=0;sh<g.shards();++sh){
         const int fd=::open(g.shard_path(sh).c_str(),O_RDONLY|O_CLOEXEC);

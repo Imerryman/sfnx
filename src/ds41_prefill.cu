@@ -50,7 +50,7 @@ Engine::Engine(Model& m,int max_ctx,int lanes):m_(m),max_ctx_(max_ctx){
         auto& owner = *cb_.at(d.owner);
         auto& head = *cb_.at(d.tap_card);
         if (owner.dev != d.owner || !rt.draft_model) throw std::runtime_error("ds41: draft upload disagrees with placement");
-        auto source = std::make_shared<ds41::DsBlockSource>(*rt.draft_model, m.g, d, rt.plan.lanes, owner.st);
+        auto source = std::make_shared<ds41::DsBlockSource>(*rt.draft_model, m.g, d, rt.plan.lanes, owner.st, rt.mx_split);
         source->attach_taps(head.dev, head.st);
         if (d.owner == d.tap_card) {
             head.draft_taps = source->taps;

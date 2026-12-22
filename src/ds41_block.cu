@@ -29,14 +29,14 @@ template<class T> T* DsBlockSource::alloc(size_t n) {
     buffer_bytes_ += n * sizeof(T);
     return p;
 }
-DsBlockSource::DsBlockSource(const Gguf& ds,const Gguf& main,const DraftPlacement& placement,int n,cudaStream_t stream)
+DsBlockSource::DsBlockSource(const Gguf& ds,const Gguf& main,const DraftPlacement& placement,int n,cudaStream_t stream,bool mx_split)
     :device_(placement.owner),nlanes_(n),stream_(stream){
     if(n<1||n>DS_LANES)throw std::runtime_error("DSpark: 1..6 lanes");
     check(cudaSetDevice(device_),"DSpark device");
     size_t free_before = 0, total = 0;
     check(cudaMemGetInfo(&free_before, &total), "DSpark free before upload");
     if (free_before < placement.reserve()) throw std::runtime_error("DSpark: reserved VRAM unavailable after target setup");
-    weights_=std::make_unique<DsparkDev>(ds,main);
+    weights_=std::make_unique<DsparkDev>(ds,main,false,mx_split);
     w_=weights_->w;init();
     if (weights_->bytes != placement.weights || buffer_bytes_ != placement.buffers)
         throw std::runtime_error("DSpark: planned and requested allocation sizes differ");

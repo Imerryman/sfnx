@@ -6,7 +6,7 @@
 namespace fnx::ds41 {
 class DsBlockSource : public BlockSource {
 public:
-    DsBlockSource(const Gguf& ds, const Gguf& main, const DraftPlacement&, int lanes, cudaStream_t stream);
+    DsBlockSource(const Gguf& ds, const Gguf& main, const DraftPlacement&, int lanes, cudaStream_t stream, bool mx_split = false);
     DsBlockSource(const DsparkW& weights, int device, int lanes, cudaStream_t stream);
     ~DsBlockSource();
     std::vector<BlockDraft> draft(const std::vector<BlockRequest>&) override;

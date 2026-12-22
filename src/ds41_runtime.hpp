@@ -30,6 +30,7 @@ struct Runtime {
     int prompt_rows = MAXT;
     bool prompt_pipeline = false;
     int routed_tile = 0;   // captured with this Model's target graphs
+    bool mx_split = false;   // FNX_DS41_MX_SPLIT: the experts in VRAM (DSpark's too) in two planes, for experts_split
     std::unique_ptr<CardLoader> loader;
     std::shared_ptr<CpuTier> cpu_tier; // ds41 WP6b
     Backing mode = Backing::RING;
