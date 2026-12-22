@@ -512,64 +512,10 @@ Engine::StageWin& Engine::stage_launch(StageKind kind, const std::vector<int>& l
         const auto tc = std::chrono::steady_clock::now();
         gtab_ = w.gi;
         const RowSegs sg = row_segs(counts);
-        for (int c = 0; c < NCARD; ++c) {
-            CardBuf& b = *cb_[c];
-            ck(cudaSetDevice(b.dev), "set");
-            card_slot(b, slot);
-            const size_t gi = w.gi;
-            if (kind == SW_STEP) {   // step's lane tables (engine_common.cu step)
-                if (!b.lane_rows[gi]) b.lane_rows[gi] = dalloc<const int*>((size_t) LANE_ROW_COLS * MAXT);
-                std::vector<const int*> rows((size_t) LANE_ROW_COLS * MAXT, nullptr);
-                for (int r = 0; r < T; ++r) {
-                    const LaneDev& LD = b.lanes[(size_t) lanes[(size_t) r]];
-                    rows[(size_t) r] = LD.ctl;
-                    rows[(size_t) (MAXT + r)] = LD.pt;
-                    lane_row_extra(rows.data(), r, LD);
-                }
-                ck(cudaMemcpy(b.lane_rows[gi], rows.data(), rows.size() * sizeof(const int*), cudaMemcpyHostToDevice), "lane rows");
-                if (!b.lane_gdn[gi]) b.lane_gdn[gi] = dalloc<float*>((size_t) 2 * NL * MAXT);
-                std::vector<float*> gdn((size_t) 2 * NL * MAXT, nullptr);
-                for (int l = 0; l < NL; ++l)
-                    for (int r = 0; r < T; ++r) {
-                        gdn[(size_t) l * MAXT + r] = b.lanes[(size_t) lanes[(size_t) r]].S[(size_t) l];
-                        gdn[(size_t) (NL + l) * MAXT + r] = b.lanes[(size_t) lanes[(size_t) r]].chist[(size_t) l];
-                    }
-                ck(cudaMemcpy(b.lane_gdn[gi], gdn.data(), gdn.size() * sizeof(float*), cudaMemcpyHostToDevice), "lane recurrent rows");
-            } else if (kind == SW_ROWS) {   // verify_rows' (engine_common.cu verify_rows)
-                if (!b.lane_rows[gi]) b.lane_rows[gi] = dalloc<const int*>((size_t) LANE_ROW_COLS * MAXT);
-                std::vector<const int*> rows((size_t) LANE_ROW_COLS * MAXT, nullptr);
-                for (int r = 0; r < T; ++r) {
-                    const LaneDev& LD = b.lanes[(size_t) lanes[(size_t) sg.row_lane[(size_t) r]]];
-                    rows[(size_t) r] = b.row_pos + r;
-                    rows[(size_t) (MAXT + r)] = LD.pt;
-                    lane_row_extra(rows.data(), r, LD);
-                }
-                ck(cudaMemcpy(b.lane_rows[gi], rows.data(), rows.size() * sizeof(const int*), cudaMemcpyHostToDevice), "lane rows");
-                if (!b.lane_gdn[gi]) b.lane_gdn[gi] = dalloc<float*>((size_t) 2 * NL * MAXT);
-                if (!b.seg_ctl[gi]) b.seg_ctl[gi] = dalloc<const int*>(MAXT);
-                if (!b.seg_row0[gi]) b.seg_row0[gi] = dalloc<int>(MAXT);
-                std::vector<float*> gdn((size_t) 2 * NL * MAXT, nullptr);
-                std::vector<const int*> sctl((size_t) MAXT, nullptr);
-                std::vector<int> srow0((size_t) MAXT, 0);
-                for (int s = 0; s < nl; ++s) {
-                    const int i = sg.order[(size_t) s];
-                    const LaneDev& LD = b.lanes[(size_t) lanes[(size_t) i]];
-                    for (int l = 0; l < NL; ++l) {
-                        gdn[(size_t) l * MAXT + s] = LD.S[(size_t) l];
-                        gdn[(size_t) (NL + l) * MAXT + s] = LD.chist[(size_t) l];
-                    }
-                    sctl[(size_t) s] = LD.ctl;
-                    srow0[(size_t) s] = sg.r0[(size_t) i];
-                }
-                ck(cudaMemcpy(b.lane_gdn[gi], gdn.data(), gdn.size() * sizeof(float*), cudaMemcpyHostToDevice), "lane recurrent rows");
-                ck(cudaMemcpy(b.seg_ctl[gi], sctl.data(), sctl.size() * sizeof(const int*), cudaMemcpyHostToDevice), "segment ctl");
-                ck(cudaMemcpy(b.seg_row0[gi], srow0.data(), srow0.size() * sizeof(int), cudaMemcpyHostToDevice), "segment rows");
-            }
-            ck(cudaStreamBeginCapture(b.st, cudaStreamCaptureModeRelaxed), "begin capture");
-        }
         std::vector<std::vector<cudaGraph_t>> parts((size_t) NCARD);
         auto cut = [&](bool more) {
             for (int c = 0; c < NCARD; ++c) {
+                if (!card_mine(c)) continue;
                 ck(cudaSetDevice(cb_[c]->dev), "set");
                 cudaGraph_t g;
                 ck(cudaStreamEndCapture(cb_[c]->st, &g), "end capture");
@@ -577,18 +523,76 @@ Engine::StageWin& Engine::stage_launch(StageKind kind, const std::vector<int>& l
                 if (more) ck(cudaStreamBeginCapture(cb_[c]->st, cudaStreamCaptureModeRelaxed), "begin capture");
             }
         };
-        if (kind == SW_VERIFY) {
-            if (cut_every_) capture_cut_ = [&] { cut(true); };
-            enqueue(T, false);
-            capture_cut_ = nullptr;
-        } else if (kind == SW_STEP) enqueue_batch(lanes);
-        else enqueue_rows(lanes, counts);
-        cut(false);
-        for (int c = 0; c < NCARD; ++c) {
-            ck(cudaSetDevice(cb_[c]->dev), "set");
-            const std::vector<cudaGraph_t>& p = parts[(size_t) c];
-            install_graph((win ? cb_[c]->win_graphs : cb_[c]->batch_graphs)[w.gi], p[0], key, std::vector<cudaGraph_t>(p.begin() + 1, p.end()));
-        }
+        if (kind == SW_VERIFY && cut_every_) capture_cut_ = [&] { cut(true); };
+        capture([&] {
+            for (int c = 0; c < NCARD; ++c) {
+                if (!card_mine(c)) continue;
+                CardBuf& b = *cb_[c];
+                ck(cudaSetDevice(b.dev), "set");
+                card_slot(b, slot);
+                const size_t gi = w.gi;
+                if (kind == SW_STEP) {   // step's lane tables (engine_common.cu step)
+                    if (!b.lane_rows[gi]) b.lane_rows[gi] = dalloc<const int*>((size_t) LANE_ROW_COLS * MAXT);
+                    std::vector<const int*> rows((size_t) LANE_ROW_COLS * MAXT, nullptr);
+                    for (int r = 0; r < T; ++r) {
+                        const LaneDev& LD = b.lanes[(size_t) lanes[(size_t) r]];
+                        rows[(size_t) r] = LD.ctl;
+                        rows[(size_t) (MAXT + r)] = LD.pt;
+                        lane_row_extra(rows.data(), r, LD);
+                    }
+                    ck(cudaMemcpy(b.lane_rows[gi], rows.data(), rows.size() * sizeof(const int*), cudaMemcpyHostToDevice), "lane rows");
+                    if (!b.lane_gdn[gi]) b.lane_gdn[gi] = dalloc<float*>((size_t) 2 * NL * MAXT);
+                    std::vector<float*> gdn((size_t) 2 * NL * MAXT, nullptr);
+                    for (int l = 0; l < NL; ++l)
+                        for (int r = 0; r < T; ++r) {
+                            gdn[(size_t) l * MAXT + r] = b.lanes[(size_t) lanes[(size_t) r]].S[(size_t) l];
+                            gdn[(size_t) (NL + l) * MAXT + r] = b.lanes[(size_t) lanes[(size_t) r]].chist[(size_t) l];
+                        }
+                    ck(cudaMemcpy(b.lane_gdn[gi], gdn.data(), gdn.size() * sizeof(float*), cudaMemcpyHostToDevice), "lane recurrent rows");
+                } else if (kind == SW_ROWS) {   // verify_rows' (engine_common.cu verify_rows)
+                    if (!b.lane_rows[gi]) b.lane_rows[gi] = dalloc<const int*>((size_t) LANE_ROW_COLS * MAXT);
+                    std::vector<const int*> rows((size_t) LANE_ROW_COLS * MAXT, nullptr);
+                    for (int r = 0; r < T; ++r) {
+                        const LaneDev& LD = b.lanes[(size_t) lanes[(size_t) sg.row_lane[(size_t) r]]];
+                        rows[(size_t) r] = b.row_pos + r;
+                        rows[(size_t) (MAXT + r)] = LD.pt;
+                        lane_row_extra(rows.data(), r, LD);
+                    }
+                    ck(cudaMemcpy(b.lane_rows[gi], rows.data(), rows.size() * sizeof(const int*), cudaMemcpyHostToDevice), "lane rows");
+                    if (!b.lane_gdn[gi]) b.lane_gdn[gi] = dalloc<float*>((size_t) 2 * NL * MAXT);
+                    if (!b.seg_ctl[gi]) b.seg_ctl[gi] = dalloc<const int*>(MAXT);
+                    if (!b.seg_row0[gi]) b.seg_row0[gi] = dalloc<int>(MAXT);
+                    std::vector<float*> gdn((size_t) 2 * NL * MAXT, nullptr);
+                    std::vector<const int*> sctl((size_t) MAXT, nullptr);
+                    std::vector<int> srow0((size_t) MAXT, 0);
+                    for (int s = 0; s < nl; ++s) {
+                        const int i = sg.order[(size_t) s];
+                        const LaneDev& LD = b.lanes[(size_t) lanes[(size_t) i]];
+                        for (int l = 0; l < NL; ++l) {
+                            gdn[(size_t) l * MAXT + s] = LD.S[(size_t) l];
+                            gdn[(size_t) (NL + l) * MAXT + s] = LD.chist[(size_t) l];
+                        }
+                        sctl[(size_t) s] = LD.ctl;
+                        srow0[(size_t) s] = sg.r0[(size_t) i];
+                    }
+                    ck(cudaMemcpy(b.lane_gdn[gi], gdn.data(), gdn.size() * sizeof(float*), cudaMemcpyHostToDevice), "lane recurrent rows");
+                    ck(cudaMemcpy(b.seg_ctl[gi], sctl.data(), sctl.size() * sizeof(const int*), cudaMemcpyHostToDevice), "segment ctl");
+                    ck(cudaMemcpy(b.seg_row0[gi], srow0.data(), srow0.size() * sizeof(int), cudaMemcpyHostToDevice), "segment rows");
+                }
+                ck(cudaStreamBeginCapture(b.st, cudaStreamCaptureModeRelaxed), "begin capture");
+            }
+            if (kind == SW_VERIFY) enqueue(T, false);
+            else if (kind == SW_STEP) enqueue_batch(lanes);
+            else enqueue_rows(lanes, counts);
+            cut(false);
+            for (int c = 0; c < NCARD; ++c) {
+                if (!card_mine(c)) continue;
+                ck(cudaSetDevice(cb_[c]->dev), "set");
+                const std::vector<cudaGraph_t>& p = parts[(size_t) c];
+                install_graph((win ? cb_[c]->win_graphs : cb_[c]->batch_graphs)[w.gi], p[0], key, std::vector<cudaGraph_t>(p.begin() + 1, p.end()));
+            }
+        });
+        capture_cut_ = nullptr;
         w.capture_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tc).count();
         (win ? captures_solo : captures_batched) += 1;
         captures_ms += w.capture_ms;
