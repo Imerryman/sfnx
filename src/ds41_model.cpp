@@ -740,7 +740,9 @@ Plan plan(const Layout& main, const Layout* engram, const Layout* dspark, const 
         e.add("stage 1 has " + std::to_string(stages[0].cards) + " cards from layer " + std::to_string(stages[0].lo) +
               ": the first stage is node0's four cards from layer 0");
     else if (ncard == 8) {
-        if (stages[1].lo != L0_DEFAULT) e.add("4+4 requires layer 27 as the first head-stage layer");
+        // Both ends keep source 20 in the first stage, which hands its new rows on. 27 suits four large cards on node 0; with
+        // two large and two small on each node, 21 gives the nodes alike work and a like share of their experts in VRAM.
+        if (stages[1].lo < 21 || stages[1].lo >= NL) e.add("4+4 requires the head stage's first layer in 21 to 39");
         if (eight.size() != 8) throw std::runtime_error("ds41: eight cards require an explicit inventory");
         int big = 0;
         for (int k = 0; k < 8; ++k) {

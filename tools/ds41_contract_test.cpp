@@ -1465,11 +1465,12 @@ void test_eight(const Layout& main, const Layout& eg, const Layout& draft) {
     auto box = example_eight_cards();
     reject([&] { plan(main, &eg, &draft, {{8,0}}, box); }, "stage 1");
     reject([&] { plan(main, &eg, &draft, {{4,0},{std::numeric_limits<int>::max(),27}}, box); }, "card count");
-    for (int cut : {20,21,26,28,38}) {
-        reject([&] { plan(main, &eg, &draft, stages_for(8, cut), box); }, "layer 27");
-        const auto spec = "0-3:0-" + std::to_string(cut) + ",4-7:" + std::to_string(cut) + "-40";
-        reject([&] { prompt_stage_cut(fnx::parse_stages(spec, 8, NL)); }, "layer 27");
+    const auto spec = [](int cut) { return "0-3:0-" + std::to_string(cut) + ",4-7:" + std::to_string(cut) + "-40"; };
+    for (int cut : {1,19,20}) {   // source 20 would sit in the head stage
+        reject([&] { plan(main, &eg, &draft, stages_for(8, cut), box); }, "21 to 39");
+        reject([&] { prompt_stage_cut(fnx::parse_stages(spec(cut), 8, NL)); }, "21..39");
     }
+    for (int cut : {21,24,27,39}) expect(prompt_stage_cut(fnx::parse_stages(spec(cut), 8, NL)) == cut, "4+4 split");
     reject([] { prompt_stage_cut(fnx::parse_stages("0-2:0-27,3-7:27-40",8,NL)); }, "4+4");
     reject([] { prompt_stage_cut(fnx::one_stage(8,NL)); }, "4+4");
     reject([&] { plan(main, &eg, &draft, stages_for(6,27), box); }, "inventory");
@@ -1500,22 +1501,24 @@ void test_eight(const Layout& main, const Layout& eg, const Layout& draft) {
 
     constexpr size_t gib = size_t(1) << 30;
     constexpr size_t scratch = 71159552;  // six-lane reference scratch, no CUDA measurement here
-    for (bool mixed : {false, true}) {
+    for (auto [mixed, cut] : {std::pair{false, 27}, {true, 27}, {true, 21}, {false, 21}}) {
         SyntheticV100s d(mixed);
+        const auto stages = stages_for(8, cut);
         auto cards = checked_islands(d.visible.c_str(), d);
         expect(d.edges == 24, "two complete directed peer sets");
         auto p = plan(main, &eg, &draft, stages, cards);
         sound("4+4", p, 2);
-        expect(p.stages[1].rows_from == std::vector<int>{20} && p.stages[1].picks_from == std::vector<int>{24} &&
+        // The last indexer before the split hands its picks on: layer 24's at 27, layer 20's at 21.
+        expect(p.stages[1].rows_from == std::vector<int>{20} && p.stages[1].picks_from == std::vector<int>{cut == 27 ? 24 : 20} &&
                p.stages[1].candidates && !p.stages[0].head && p.stages[1].head, "source-20 handoff contract");
-        expect(p.stages[1].card0 == 4 && p.stages[1].lo == 27 && p.stages[1].hi == 40, "4+4 head stage");
+        expect(p.stages[1].card0 == 4 && p.stages[1].lo == cut && p.stages[1].hi == 40, "4+4 head stage");
         if (!mixed) test_device_staging(p, main);
         reserve_eight(p, d);
-        const auto load = load_plan(p, main, 4096, 6, {{26,383},{27,383}}, 0, scratch);
+        const auto load = load_plan(p, main, 4096, 6, {{cut-1,383},{cut,383}}, 0, scratch);
         const auto& q = load.model;
         expect(load.draft.tap_card == 4 && load.draft.owner == 0 && load.draft.reserve() == 9926905256ull &&
                q.cards[0].fb1 < p.cards[0].fb1, "DSpark weights, buffers and margin precede FF split");
-        expect(load.resident[26][383] && load.resident[27][383], "both stage-local ranking prefixes");
+        expect(load.resident[cut-1][383] && load.resident[cut][383], "both stage-local ranking prefixes");
         expect((q.cards[4].expert > q.cards[7].expert) == mixed, "late-stage FF split must follow usable class");
         for (const auto& st : q.stages) {
             int64_t least = st.experts, hot = 0;
@@ -1535,7 +1538,12 @@ void test_eight(const Layout& main, const Layout& eg, const Layout& draft) {
                 block = c.fb1;
                 expect(c.g0 == 2*(k%4) && c.g1 == c.g0 + 2 && c.v0 == (st.head ? (k%4)*VOCAB/4 : 0) &&
                        c.v1 == (st.head ? c.v0+VOCAB/4 : 0), "attention groups or head vocabulary");
-                const size_t pages = 6ull * (st.head ? 16 : 40) * (256 * (288 + 68) + 2 * sizeof(void*));
+                size_t pages = 0;   // 4,096 rows of six lanes: a page of 256 for each source the stage keeps, by its ratio
+                std::set<int> sources(st.rows_from.begin(), st.rows_from.end());
+                for (int l = st.lo; l < st.hi; ++l)
+                    if (q.blocks[l].kv_own) sources.insert(l);
+                for (int l : sources) pages += 6ull * (4096 / (256 * q.blocks[l].ratio)) * (256 * (288 + 68) + 2 * sizeof(void*));
+                if (cut == 27) expect(pages == 6ull * (st.head ? 16 : 40) * (256 * (288 + 68) + 2 * sizeof(void*)), "pages at the first split");
                 expect(m.pages == pages && m.rings >= 6ull*(st.hi-st.lo)*256*544 + 32ull*28*N &&
                        m.scratch >= 4096ull*(2*D+c.v1-c.v0)*4, "replicated KV, four-peer ring or scratch");
                 bool slices_ok = true;
@@ -1559,8 +1567,14 @@ void test_eight(const Layout& main, const Layout& eg, const Layout& draft) {
             }
             expect(block == FFB && hot == least && hot == st.resident, "stage capacity is the tightest scaled room");
         }
-        std::printf("synthetic mixed=%d stage capacities %lld + %lld\n",mixed,
-                    (long long)q.stages[0].resident,(long long)q.stages[1].resident);
+        std::printf("synthetic mixed=%d split=%d stage capacities %lld of %lld + %lld of %lld\n",mixed,cut,
+                    (long long)q.stages[0].resident,(long long)q.stages[0].experts,(long long)q.stages[1].resident,(long long)q.stages[1].experts);
+        auto roomy = plan(main,&eg,&draft,stages,cards);
+        reserve_eight(roomy,d,gib/2);
+        for (int k = 0; k < 8; ++k) expect(roomy.cards[k].usable == p.cards[k].usable + gib/2, "the headroom asked for");
+        const auto more = load_plan(roomy,main,4096,6,{},0,scratch);
+        expect(more.model.stages[0].resident > q.stages[0].resident && more.model.stages[1].resident > q.stages[1].resident,
+               "less headroom, more experts");
         auto tight = d;
         tight.available[7] = 10 * gib;
         auto limited = plan(main,&eg,&draft,stages,cards);

@@ -429,6 +429,8 @@ std::shared_ptr<Runtime> make_runtime(const Gguf& g, int prefix) {
     if (split && (!cpu_pool || prefix || tile || env_int("FNX_TIER_ADMIT", 1) != 0))
         throw std::runtime_error("FNX_DS41_MX_SPLIT=1 needs the full CPU pool Model, FNX_DS41_ROUTED_TILE=0 and FNX_TIER_ADMIT=0");
     const int adapt = adapt_option(staged_pool, split != 0, pack8);
+    if (const int need = graph_room_mib(int(env_int("FNX_GRAPH_SLOTS", 4))); !prefix && headroom < need)
+        throw std::runtime_error("FNX_DS41_HEADROOM_MIB: a server's graphs (FNX_GRAPH_SLOTS, 4 when unset) come to take " + std::to_string(need) + " MiB of a card");
     const bool index_prefix = ds41_attn::index_prefix_option();
     const bool index_warp = ds41_attn::index_warp_option();
     const bool attn_tree = ds41_attn::attn_tree_option();
@@ -488,7 +490,7 @@ std::shared_ptr<Runtime> make_runtime(const Gguf& g, int prefix) {
     auto p=plan(ml,&el,r->draft_model?&dl:nullptr,stages_for(prefix?4:NCARD,cut),inventory);
     if (prefix) p=prefix_plan(p,g,prefix,int(env_int("FNX_DS41_RANGE_CUT",0)),env_int("FNX_DS41_RANGE_ONE",0)!=0);
     if (NCARD == 8) {
-        reserve_eight(p, devices8);
+        reserve_eight(p, devices8, size_t(headroom) << 20);
     } else if (owner >= 0) {
         int visible = 0;
         check(cudaGetDeviceCount(&visible), "DSpark visible devices");

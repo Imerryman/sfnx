@@ -100,9 +100,8 @@ std::vector<Card> checked_islands(const char* visible, Devices& devices) {
 // Clamp each card independently. The subsequent load_plan subtracts the
 // draft reserve once and re-apportions the owner's FF split before ranking.
 template<class Devices>
-void reserve_eight(Plan& p, Devices& devices) {
+void reserve_eight(Plan& p, Devices& devices, size_t allowance = size_t(1) << 30) {   // FNX_DS41_HEADROOM_MIB
     if (p.cards.size() != 8) throw std::runtime_error("ds41: incomplete 4+4 memory inventory");
-    constexpr size_t allowance = size_t(1) << 30;
     for (auto& c : p.cards) {
         const auto [available, total] = devices.memory(c.dev);
         if (v100_class(total) != c.vram || available > total || std::min(available, c.usable) <= allowance)

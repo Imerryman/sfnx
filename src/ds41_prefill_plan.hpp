@@ -28,6 +28,12 @@ inline int prompt_chunk(size_t left, int width) {
     return left >= size_t(width) ? width : int(std::min<size_t>(left, MAXT));
 }
 
+// What a card must have free when it is loaded: a graph is captured when a window's lanes and row counts first come up, and
+// FNX_GRAPH_SLOTS are kept for each of the 17 window sizes, for one lane and for several. A graph takes 4.2 MiB on a card of a
+// four-card stage, and the driver takes 90 MiB between the plan and the first window. With 640 MiB left a server of six lanes
+// ran out after 163 captures.
+inline int graph_room_mib(int graph_slots) { return 90 + 2 * (MAXT + 1) * graph_slots * 43 / 10; }
+
 // No zero-row graph exists. Its bucket in each solo graph set is reserved
 // for the 32-row prompt. The graph key still includes the lane and link slot.
 inline int prompt_bucket(int rows, bool wide, int capacity) {

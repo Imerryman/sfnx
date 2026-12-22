@@ -37,8 +37,8 @@ inline const StageTable& prompt_stage_table(bool pipeline) {
 
 inline int prompt_stage_cut(const StageTable& t) {
     if (NCARD == 8) {
-        if (t.n != 2 || t.st[0].nc != 4 || t.st[1].nc != 4 || t.st[0].hi != L0_DEFAULT)
-            throw std::runtime_error("ds41: eight cards need 4+4 stages split at layer 27");
+        if (t.n != 2 || t.st[0].nc != 4 || t.st[1].nc != 4 || t.st[0].hi < 21)
+            throw std::runtime_error("ds41: eight cards need 4+4 stages with L0 in 21..39 (source-20 transport)");
     } else if (NCARD == 6) {
         if (t.n != 2 || t.st[0].nc != 4 || t.st[1].nc != 2 || t.st[0].hi < 21)
             throw std::runtime_error("ds41: six cards need 4+2 stages with L0 in 21..39 (source-20 transport)");
