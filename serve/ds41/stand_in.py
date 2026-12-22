@@ -53,6 +53,9 @@ def lab():   # fnx_run MODEL lanes_decode block N RUN...
     settings(seen)
 
 
+THOUGHT = [43, 759, 1733, 270, 108639, 2894, 339, 128822]   # a sentence, </think>
+
+
 def serve():
     for a in ("--batch", "--native", "--max-context"):
         if a not in args: fail("started without " + a)
@@ -78,7 +81,7 @@ def serve():
         held = shared(best, ids)
         if best and held == len(best): lanes.remove(best)
         elif held > 64: print(f"stand-in: {held} of a lane's {len(best)} tokens shared, then {ids[held:held + 8]} for {best[held:held + 8]}", file=sys.stderr, flush=True)
-        lanes.append(ids + text)
+        lanes.append(ids + (THOUGHT if ids[-1] == 128821 else []) + text)
         return held if held == len(best) else 0
     while True:
         try: line = lines.get(timeout=step if active else None)
@@ -88,7 +91,7 @@ def serve():
         if f and f[0] == "BSTOP" and int(f[1]) in active: active[int(f[1])][1] = 0
         elif f and f[0] in ("GEN", "BGEN"):
             slot, cap, ids = (int(f[1]) if f[0] == "BGEN" else None), int(f[2 if f[0] == "BGEN" else 1]), [int(i) for i in f[-1].split(",")]
-            held, left = begin(ids), text + [1]
+            held, left = begin(ids), (THOUGHT if ids[-1] == 128821 else []) + text + [1]   # <think> ends the prompt: it thinks first
             say(f"T {left.pop(0)}")
             if slot is None:
                 for t in left:
