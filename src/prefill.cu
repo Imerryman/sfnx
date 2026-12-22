@@ -1283,15 +1283,29 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
                     qsa_gather_send(b.qsa_pooled[l], b.pg, b.qx, p.ctl, C, (const unsigned*) (p.ctl + 1), 128 + l, s);
                 }
             });
+            const bool dealt = is_attn(l) && qsa_split(pos0[(size_t) j] + C) && !pf_[0]->attn_dec;   // the rows' block selection, to the cards
+            if (dealt)
+                each([&](int c, CardBuf& b, const CardW&, Pf& p) {
+                    const unsigned* tag = (const unsigned*) (p.ctl + 1);
+                    qsa_gather_wait(b.qx, p.ctl, C, tag, 128 + l, b.st);
+                    const int per = qsa_split_rows(C), end = std::min(C, (c + 1) * per);
+                    for (int r0 = c * per; r0 < end; r0 += p.qsa_pf_rows) {
+                        QsaLists to;
+                        for (int k = 0; k < NCARD; ++k) to.cells[k] = pf_[(size_t) k]->cells + (size_t) r0 * qsa_maxsel(), to.n[k] = pf_[(size_t) k]->ncells + r0;
+                        qsa_select_all(p.qidx + (size_t) r0 * 512, b.qx, p.scores, to, max_ctx_ / 4, p.ctl + 2 + 2 * (r0 / MAXT), std::min(p.qsa_pf_rows, end - r0), b.st);
+                    }
+                    qsa_lists_sent(b.qx, p.ctl, C, tag, 128 + l, b.st);
+                });
             if (is_attn(l))
                 each([&](int c, CardBuf& b, const CardW& w, Pf& p) {
                     const LayerW& L = w.L[l];
                     cudaStream_t s = b.st;
-                    qsa_gather_wait(b.qx, p.ctl, C, (const unsigned*) (p.ctl + 1), 128 + l, s);
+                    if (dealt) qsa_lists_wait(b.qx, p.ctl, C, (const unsigned*) (p.ctl + 1), 128 + l, s);
+                    else qsa_gather_wait(b.qx, p.ctl, C, (const unsigned*) (p.ctl + 1), 128 + l, s);
                     // groups of rows (each with the position and tag of its first MAXT group) for QSA's block selection:
                     // qsa_pf_rows (FNX_PF_QSA_ROWS), or attn_rows() when the decode attention takes the groups too
                     const int AR = p.attn_dec ? attn_rows() : p.qsa_pf_rows;
-                    for (int g = 0; g * AR < C; ++g) {
+                    for (int g = 0; !dealt && g * AR < C; ++g) {
                         const int r0 = g * AR, Tg = std::min(AR, C - r0);
                         const int* gctl = p.ctl + 2 + 2 * (r0 / MAXT);
                         qsa_select(p.qidx + (size_t) r0 * 512, b.qx, p.scores, p.cells + (size_t) r0 * qsa_maxsel(),

@@ -1280,6 +1280,11 @@ size_t qsax_own_words() { return (size_t) MAXT * QSA_TOP; }
 size_t qsax_keys_halves(int max_pools) { return (size_t) (max_pools + QSC_KEYS) * QSA_DIM; }
 int qsa_own_ld(int max_pools) { return max_pools / NCARD + 1; }
 
+// FNX_QSA_PICK=1 (0, the default): a row's blocks picked by a sample of its scores and one pass over them (qsa_pick.cuh)
+static bool qsa_sampled() {
+    static const bool v = env_flag("FNX_QSA_PICK");
+    return v;
+}
 // FNX_QSA_DENSE=1 (for comparisons): no selection, every row attends every position (every card alike: no lists sent)
 static bool qsa_dense_only() {
     static const bool v = env_flag("FNX_QSA_DENSE");
@@ -1302,14 +1307,36 @@ void qsa_gather_send(const uint16_t* pooled, const KvPages& g, const QsaX& qx, c
     ck_launch("qsa_gather_send");
 }
 void qsa_gather_wait(const QsaX& qx, const int* pos0, int T, const unsigned* tag, int call, void* st) {
-    k_idx_gather_wait<<<1, 32, 0, (cudaStream_t) st>>>(qx, pos0, T, tag, call);
+    k_idx_gather_wait<<<1, 32, 0, (cudaStream_t) st>>>(qx, qx.gflags, pos0, T, tag, call);
     ck_launch("qsa_gather_wait");
+}
+bool qsa_split(int end) {
+    static const bool v = env_flag("FNX_QSA_SPLIT");
+    return v && end / QSA_POOL > QSA_TOP;
+}
+int qsa_split_rows(int C) { return (C + NCARD * MAXT - 1) / (NCARD * MAXT) * MAXT; }
+void qsa_select_all(const float* q, const QsaX& qx, float* scores, const QsaLists& to, int max_pools, const int* pos0, int T, void* st) {
+    cudaStream_t s = (cudaStream_t) st;
+    k_idx_score_tc<<<dim3((max_pools + QSC_KEYS - 1) / QSC_KEYS, (T + QSC_ROWS - 1) / QSC_ROWS), 256, 0, s>>>(q, reinterpret_cast<const __half*>(qx.keys),
+                                                                                                         scores, max_pools, pos0, T);
+    k_idx_select_all<<<T, QSA_SEL_THREADS, 0, s>>>(scores, to, max_pools, pos0);
+    ck_launch("qsa_select_all");
+}
+void qsa_lists_sent(const QsaX& qx, const int* pos0, int T, const unsigned* tag, int call, void* st) {
+    k_idx_lists_sent<<<1, 32, 0, (cudaStream_t) st>>>(qx, pos0, T, tag, call);
+    ck_launch("qsa_lists_sent");
+}
+void qsa_lists_wait(const QsaX& qx, const int* pos0, int T, const unsigned* tag, int call, void* st) {
+    k_idx_gather_wait<<<1, 32, 0, (cudaStream_t) st>>>(qx, qx.sflags, pos0, T, tag, call);
+    ck_launch("qsa_lists_wait");
 }
 
 void qsa_preload() {
     const void* fns[] = {(const void*) k_idx_prep, (const void*) k_idx_pool, (const void*) k_idx_prep_pool, (const void*) k_idx_score_own,
-                         (const void*) k_idx_score_tc, (const void*) k_idx_select, (const void*) k_idx_pick_send,
-                         (const void*) k_idx_pick_merge, (const void*) k_idx_gather, (const void*) k_idx_gather_wait};
+                         (const void*) k_idx_score_tc, qsa_sampled() ? (const void*) k_idx_select<true> : (const void*) k_idx_select<false>,
+                         qsa_sampled() ? (const void*) k_idx_pick_send<true> : (const void*) k_idx_pick_send<false>,
+                         (const void*) k_idx_pick_merge, (const void*) k_idx_gather, (const void*) k_idx_gather_wait,
+                         (const void*) k_idx_select_all, (const void*) k_idx_lists_sent};
     for (const void* f : fns) {
         cudaFuncAttributes a;
         const cudaError_t e = cudaFuncGetAttributes(&a, f);
@@ -1322,7 +1349,8 @@ void qsa_select(const float* q, const QsaX& qx, float* scores, int* cells, int* 
     const __half* keys = reinterpret_cast<const __half*>(qx.keys);
     k_idx_score_tc<<<dim3((max_pools + QSC_KEYS - 1) / QSC_KEYS, (T + QSC_ROWS - 1) / QSC_ROWS), 256, 0, s>>>(q, keys, scores, max_pools,
                                                                                                          pos0, T);
-    k_idx_select<<<T, QSA_SEL_THREADS, 0, s>>>(scores, cells, n_cells, max_pools, pos0, card, LaneRows{});
+    if (qsa_sampled()) k_idx_select<true><<<T, QSA_SEL_THREADS, 0, s>>>(scores, cells, n_cells, max_pools, pos0, card, LaneRows{});
+    else k_idx_select<false><<<T, QSA_SEL_THREADS, 0, s>>>(scores, cells, n_cells, max_pools, pos0, card, LaneRows{});
     ck_launch("qsa_select");
 }
 
@@ -1333,7 +1361,8 @@ void qsa_pick_begin(const float* q, const uint16_t* pooled, const KvPages& g, fl
     if (lr.pos && !lr.pt) throw std::runtime_error("qsa_pick_begin: lane rows without page tables");
     const int ld = qsa_own_ld(max_pools);
     k_idx_score_own<<<dim3((ld + 255) / 256, T), 256, 0, s>>>(q, reinterpret_cast<const __half*>(pooled), g, ls, ld, pos0, lr, qx.card);
-    k_idx_pick_send<<<T, QSA_SEL_THREADS, 0, s>>>(ls, ld, qx, pos0, lr, tag, call);
+    if (qsa_sampled()) k_idx_pick_send<true><<<T, QSA_SEL_THREADS, 0, s>>>(ls, ld, qx, pos0, lr, tag, call);
+    else k_idx_pick_send<false><<<T, QSA_SEL_THREADS, 0, s>>>(ls, ld, qx, pos0, lr, tag, call);
     ck_launch("qsa_pick_begin");
 }
 
