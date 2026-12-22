@@ -22,6 +22,7 @@ out, folder, t0, end = Path(a.out), Path(a.set), time.monotonic(), time.monotoni
 conf = argparse.Namespace(url=a.url, out=a.out, label=a.label, model=None, most=700, temp=0.6, top_p=0.95, think="high", limit=900)
 c, repo, subs = ab.Client(conf), ab.Repo(json.loads((folder / "repo.json").read_text())), json.loads((folder / "subs.json").read_text())
 quick = ab.Client(argparse.Namespace(**{**vars(conf), "think": "none", "most": 200}))
+fast = bool(os.environ.get("REHEARSAL"))   # against the stand-in: everything soon, so that all of it runs
 sets = {n: json.loads((folder / f"{n}.json").read_text()) for n in "abc"}
 lock, events, count = threading.Lock(), open(out / f"{a.label}.soak.jsonl", "a"), dict(turns=0, errors=0, recalled=0, forgot=0, returns=0, hung_up=0, fans=0, opened=0)
 turns, probes, over = [], [], threading.Event()
@@ -99,7 +100,7 @@ def user(who):
             t = Talk(who, rng, k)
         for _ in range(rng.randrange(4, 16)):
             if not busy() or not t.turn(): break
-            rest(rng, *((0.2, 1.5) if rng.random() < 0.9 else (20, 90)))
+            rest(rng, *((0.2, 1.5) if fast or rng.random() < 0.9 else (20, 90)))
         else:
             if t.s.at < 40 and rng.random() < 0.7:
                 kept.append(t)   # left for later
@@ -111,7 +112,7 @@ def hang_up(rng):   # a client that leaves: in the middle of a long read, or of 
     read = rng.random() < 0.5
     msgs = [dict(role="user", content="".join(m.get("content") or "" for m in sets[rng.choice("abc")]["messages"][2:40])[rng.randrange(2000):][:rng.choice((60_000, 200_000, 400_000))] if read
                  else "Count from 1 to 2000 in words, separated by commas."), ]
-    after = rng.uniform(0.5, 20 if read else 6)
+    after = rng.uniform(0.5, 1 if fast else 20 if read else 6)
     conn = http.client.HTTPConnection(c.host, c.port, timeout=900)
     try:
         conn.request("POST", "/v1/chat/completions", json.dumps(dict(model=c.model, messages=msgs, max_tokens=1500, stream=True, temperature=0.6, reasoning_effort="none")), c.headers())
@@ -128,7 +129,7 @@ def hang_up(rng):   # a client that leaves: in the middle of a long read, or of 
 def visitor():
     rng = random.Random(a.seed * 100 + 7)
     while busy():
-        rest(rng, 20, 150)
+        rest(rng, *((0.5, 2) if fast else (20, 150)))
         if not busy(): return
         what = rng.random()
         if what < 0.45: hang_up(rng)
@@ -160,7 +161,7 @@ for p in people: p.start()
 last, mark = time.monotonic(), 0
 while any(p.is_alive() for p in people):
     time.sleep(1)
-    if busy() and time.monotonic() - last > 300:
+    if busy() and time.monotonic() - last > (8 if fast else 300):
         last = time.monotonic()
         r, m = probe()
         if (mark := mark + 1) % 2 == 0:
