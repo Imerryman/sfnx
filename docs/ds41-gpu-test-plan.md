@@ -12,6 +12,7 @@ make -j18 ARCH=70 FNX_MODEL=ds41 FNX_NCARD=6 bin/fnx_run bin/sfnx bin/ds41_{ring
 export BASE=~/sfnx-test/ds41-opus LOCK=~/sfnx-test/gpu-test.lock   # the tree above goes to $BASE/builds/TAG
 cd $BASE/builds/TAG && mkdir -p $BASE/bench && cp serve/ds41/serve_ab.py $BASE/bench/
 python3 serve/ds41/held_prompts.py $BASE/bench/held      # needs `regex`; prints the manifest's hash, 26c8b20818a2d1dd
+python3 serve/ds41/long_prompts.py make $BASE/bench/long 8k 16k 64k 128k; python3 serve/ds41/agent_turns.py $BASE/bench/agent
 uv pip install --target $BASE/bench/site --python-version 3.12 --python-platform x86_64-manylinux_2_28 --only-binary :all: regex jinja2 psutil
 ```
 
@@ -25,15 +26,25 @@ run() { flock -w 7200 $LOCK serve/ds41/hold.sh $1 $BASE/builds/TAG $2 serve/ds41
 run kernels 300
 run switches 1500
 run quality 1200
+run reads 1800
+run streams 1200
 run served 2700
-run served 2700 A=new B=new-more MORE_more="FNX_DS41_HINT=2"   # one more setting on top
+run agents 1500
+run served 2700 A=new B=new-more MORE_more="FNX_DS41_GRAPH_BY_ROWS=1"   # one more setting on top
 ```
+
+`hold.sh` takes no script that was not rehearsed: `serve/ds41/rehearse.sh BUILD BENCH WORK.sh`, on a box with docker and without the cards, runs it
+from end to end with a stand-in for every program, and prints a stamp to put into `$BASE/bench/rehearsed/`. A change to the script or to
+the client in `bench/` voids the stamp. A missing file or a wrong group shows there in a minute, not after five minutes of loading.
 
 | Run | Time | Confirms | Kills a setting when |
 |---|---|---|---|
 | `kernels` | 2 min | every rewritten kernel against the one it replaces, and their speeds | any test fails |
 | `switches` | 15 min | each switch alone, then together, on one load, the old stack first, in the middle and last | it is not faster than the old stack's **later** arms, or a same-bits switch changes a token |
 | `quality` | 12 min | old and new attention on the same forced texts, against the CPU reference | the new one is further from the reference than the old |
+| `reads` | 25 min | prompts in bulk from 190 to 128,000 tokens; what leaving rows out changes beside what other chunks change anyway; logits against the windows' | a rate falls; the difference is larger than the other chunks' |
+| `streams` | 15 min | two, three and six streams: one window or two, a graph a split or one a row count | two groups are slower; the graphs change a token |
+| `agents` | 15 min | two agents with 133,000 tokens each, alone and together; a client that hangs up; held-out and graded prompts at temperature 0.6 | a turn or the pair is slower |
 | `served` | 42 min | the whole stack through the server in both orders: 27 graded, 18 extended and 12 held-out requests | a graded case fails, a request errors, or one client is slower |
 
 Results are in `$BASE/runs/TIME-NAME/`: `summary.txt`, then `python3 serve/ds41/table.py DIR old new` for a lab run,
@@ -48,7 +59,7 @@ What made numbers lie here:
 - **A load after another job can put CPU experts on the wrong socket.** The log's `CpuPool: part 0 (node 0): N of M ... on its node` should
   say all of them; both served baselines had 11-12% elsewhere. `FNX_DS41_ARENA_BIND=1` makes it so.
 - **A placement that has followed a prompt flatters the next run of it**: 79.8, 98.0 and 100.6 tok/s after one adaptive pass over three prompts,
-  73.7, 81.6 and 88.9 before.
+  73.7, 81.6 and 88.9 before. `FNX_DS41_ADAPT_RESET=1` starts an Engine on the placement of the load.
 - **A lab run meets a few layouts of lanes and rows, a server hundreds.** Each is a graph in VRAM: what fits in the lab can run out in a server.
 - **A profiler makes graph launches ten times slower** (0.8 ms a window for four cards became 9). Never read launch costs from a trace.
 
@@ -62,8 +73,13 @@ as many experts either way (table), and a stage's sums stay on one socket in bot
 | Layout, split | Experts in VRAM, stage 0 + stage 1 | Cold experts a decode window: code, other text |
 |---|---|---|
 | six cards, 27 | 3,992 + 1,474 with 640 MiB free (3,873 + 1,431 with 1,024) | 176, 235 (28 and 37 ms of CPU) |
-| 2x32 + 2x16 a socket, 21 (recommended) | about 4,250 + 4,740; 3,671 + 4,172 without the compact plan | 72, 141 (11 and 22 ms) |
+| 2x32 + 2x16 a socket, 21 | about 4,250 + 4,740; 3,671 + 4,172 without the compact plan | 72, 141 (11 and 22 ms) |
 | 4x32 on node 0, 4x16 on node 1, 27 | 5,398 + 2,472 without the compact plan | 93, 166 (the row above without it: 102, 171) |
+
+**Where to cut: 20.** Layer 20 makes the last compressed rows, so with it on the second stage nothing goes from one socket to the other but a row's
+streams, and both stages have 20 layers. Replayed on the recorded picks, a window alone takes 29.7 ms for code and 33.7 for other text, 30.3
+and 34.1 at 21, 31.1 and 35.6 at 14; two streams with a window each finish 1.96 times as many as one at 20, 1.70 at 21, 1.36 at 14. That is
+simulated; the cards decide.
 
 The first row's experts are measured; the others are the planner's. The last column counts the recorded picks of 14 prompts no setting was chosen
 on against each placement, at the 0.158 ms a cold expert takes.
@@ -76,7 +92,8 @@ nothing needs it: a stage is a socket, and the rows between stages go through ho
 ```sh
 make -j18 ARCH=70 FNX_MODEL=ds41 FNX_NCARD=8 bin/fnx_run bin/sfnx bin/ds41_{ring,attn,mxs,dense,kern}_test
 export CARDS=...        # eight full UUIDs, node 0's four first, a 32 GB card first of all (it holds the draft)
-export FNX_STAGES=0-3:0-21,4-7:21-40   # or 0-3:0-27,4-7:27-40 with four 32 GB cards on node 0
+export FNX_STAGES=0-3:0-20,4-7:20-40   # node 1's cards a 32 GB one first too
+export FNX_DSPARK_DEVICE=4              # the drafter on the last stage's first card, where no window runs beside it; 0 is the first stage's
 ```
 
 Then the same runs in the same order. `kernels.sh` comes first: it sums over four cards on node 1, which nothing has done yet. In the

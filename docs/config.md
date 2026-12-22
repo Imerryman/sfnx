@@ -413,9 +413,12 @@ card for the full DS41 CPU pool with ordinary prefill. The default is 0.
 The loader rejects the option in copy mode, fast prefill and prefix diagnostics.
 The plan applies the released bytes after DSpark's FF partition is fixed.
 
-DeepSeek's speed settings (`FNX_DS41_RING`, `_ATTN_FAST`, `_DENSE_FAST`, `_MX_SPLIT`, `_DRAFT_FAST`, `_SUM_FIRST`, `_WARM`, `_HINT`,
-`_COMPACT`, `_HEADROOM_MIB`, `_ADAPT`, `_ENGRAM_AHEAD`, `_ARENA_BIND`, `_LOAD_THREADS`), all off by default, what they need
-and what they measured: [ds41-speed.md](ds41-speed.md). Trying them on the cards: [ds41-gpu-test-plan.md](ds41-gpu-test-plan.md).
+DeepSeek's speed settings, what they need and what they measured: [ds41-speed.md](ds41-speed.md); trying them on the cards:
+[ds41-gpu-test-plan.md](ds41-gpu-test-plan.md). All are off by default: `FNX_DS41_RING`, `_ATTN_FAST`, `_ATTN_MMA`, `_TOP_FAST`, `_DENSE_FAST`,
+`_MX_SPLIT`, `_DRAFT_FAST`, `_SUM_FIRST`, `_WARM`, `_HINT`, `_COMPACT`, `_HEADROOM_MIB`, `_ENGRAM_AHEAD`, `_ARENA_BIND`, `_LOAD_THREADS`; experts that move
+`_ADAPT` (`_SWAPS`, `_BACKED`, `_THREADS`, `_IDLE`, `_RESET`, `_CHECK`), `_PIN`; prompts read in bulk `_BULK_ROWS` (`_LEAST`, `_COPY`, `_SKIP`, `_SHARED`,
+`_SHARED_PCT`, `_AT_ONCE`); `_POOL_POSITIONS`; several streams `_SERVER_PIPE`, `_GRAPH_BY_ROWS`; `_HOST_CPUS`. For measuring: `_BULK_TIMING`, `_BULK_AGAINST`,
+`_BULK_SUM32`, `_BULK_ATTN`.
 
 See [DS41 CPU service timing](ds41-cpu-service.md) for the optional
 `FNX_DS41_CPU_TRACE_CALLS` mailbox trace.
