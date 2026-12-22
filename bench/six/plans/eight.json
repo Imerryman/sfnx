@@ -3,6 +3,7 @@
  "order": [
   "links",
   "links-last",
+  "second-alone",
   "exact8",
   "code8",
   "edit8",
@@ -300,6 +301,19 @@
    },
    "tool": "bin/batch_test MODEL DRAFT VOCAB 64 ref/long2.bin ref/code1.bin ref/long2.bin",
    "cpus2": "18-35,54-71"
+  },
+  "second-alone": {
+   "cards": 4,
+   "env": {
+    "FNX_DECODE_TIMING": "1"
+   },
+   "tests": [
+    "solo",
+    "lanes",
+    "long1"
+   ],
+   "gpus": "4,5,6,7",
+   "cpus": "18-35,54-71"
   }
  }
 }

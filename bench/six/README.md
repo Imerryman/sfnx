@@ -89,12 +89,13 @@ for four cards like the first's, on all of the second socket's cores:
 
 `cards` in `host.env` then lists all eight in PCI order. The plan `eight`, in three holds:
 
-    run.sh links8 30 TREE eight --only links,links-last,exact8,code8,edit8,picture8,batch8,together8,churn8
+    run.sh links8 30 TREE eight --only links,links-last,second-alone,exact8,code8,edit8,picture8,batch8,together8,churn8
     run.sh speed8 45 TREE eight --only eight,cut27,cut25,cut28,eight-plain,eight-apart,four8
     run.sh long8  45 TREE eight --only eight-deep,eight-soak,eight-front
 
 `links`, `links-last`: every pair in a stage about 1 us a hop, as on six cards (0.9 behind one switch, 1.1 across the
-two); a pair without peer access fails at once. Before that, new cards want their whole VRAM behind BAR1 (`nvidia-smi -q
+two); a pair without peer access fails at once. `second-alone` is the four-card engine on the second socket by itself: new
+cards that are well give the four-card figures of the first (`four8`). Before that, new cards want their whole VRAM behind BAR1 (`nvidia-smi -q
 -d MEMORY`) and `OK` between all four in `nvidia-smi topo -p2p w`.
 
 **The cut.** 26, by `bin/split_plan`: up to 27 layers the first stage's cards hold even shares of its experts (5,5,5,5 of
@@ -110,6 +111,6 @@ draft calls off the last stage (`eight-apart`: without).
 as `bin/sfnx_f2`, `bin/fnx_run_f2`) and four last, the 16 GB pair before the 32 GB one as on the second socket.
 
 **Two engines instead.** Each socket could also run a four-card engine of its own (`serve/sfnx-4card.json`), a router before
-them: every stream at `four8`'s speeds, twice the lanes, and a failure takes half of them. The two stages are for a lone
-stream, for long prompts and for one pool of K/V; for many streams at once compare `eight`'s six lanes with two `four8`s of
-three.
+them: every stream at `four8`'s speeds, twice the lanes, and a failure takes half of them. Two stages are better for a lone
+stream and for long prompts. For many streams at once they need not be: six streams on four cards make 404 tok/s with
+`FNX_DRAFT_LANES=1`, so two such engines could make about 800 between twelve; compare `eight`'s six lanes with that.
