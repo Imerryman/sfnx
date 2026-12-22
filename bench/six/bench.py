@@ -1,0 +1,479 @@
+#!/usr/bin/env python3
+"""Flash-Next's layouts side by side over the engine's own line protocol (tools/sfnx.cpp), no front end between.
+
+    bench.py PLAN [--only LAYOUT,...] [--tests TEST,...]
+
+PLAN: plans/PLAN.json beside this file: {"order": [layout, ...], "layouts": {name: {...}}, "tests": [...]}. A layout:
+  cards   4 (one process on GPUs 0-3) or 6 (GPUs 0-3, then bin/sfnx_stage_f2 on 4-5)
+  split   six: the first layer of the second process (34)
+  env, env2          settings on top of BASE for the first and the second process
+  cpus, cpus2        their cores ("" : all; the second's default is its socket's 18-26,54-62)
+  bin, bin2          other binaries than bin/sfnx, bin/sfnx_stage_f2
+  args    more engine arguments (a flag given here replaces BASE_ARGS' own)
+  tests   this layout's own list
+Each layout of the order is a fresh load, so a layout named twice is a repeat; ABBA orders cancel a drift. Everything
+goes to /out: results.jsonl (one test a line), tokens.jsonl (what each request answered), the processes' logs.
+"""
+import argparse
+import json
+import os
+from pathlib import Path
+import queue
+import signal
+import statistics
+import struct
+import subprocess
+import sys
+import threading
+import time
+
+HERE = Path(__file__).resolve().parent
+OUT = Path(os.environ.get("SIX_OUT", "/out"))
+TREE = Path(os.environ.get("SIX_TREE", "/tree"))
+MODEL, DRAFT = os.environ["SIX_MODEL"], os.environ["SIX_DRAFT"]   # host.env's, through run.sh
+VOCAB = "data/draft_vocab_en.bin"
+PIPE = "/dev/shm/sfnx-six"
+# prod's settings (the four-card service's), both processes
+BASE = dict(FNX_NGRAM="disk", FNX_MTP_EXPERTS="q2_0", FNX_PF_PASS="2", FNX_FF_BLOCKS="auto", FNX_PAR_LAUNCH="1", FNX_DRAFT_GRAPHS="1",
+            FNX_EXPERT_PROFILE=str(TREE / "data/expert-routes.bin"), LD_LIBRARY_PATH="/usr/local/cuda/bin:/usr/local/cuda/lib64",
+            CUDA_DEVICE_ORDER="PCI_BUS_ID", HOME="/tmp", PATH="/usr/local/cuda/bin:/usr/bin:/bin", LANG="C.UTF-8")
+BASE_ARGS = {"--max-context": "262144", "--spec": "6", "--lookup": "15", "--conversation-cache-mib": "24576", "--batch": "6"}
+PROD_SAMPLING = dict(temperature=0.6, top_p=0.95, penalty_present=1.0)
+t_zero = time.monotonic()
+
+
+def log(*a):
+    print(f"{time.monotonic() - t_zero:8.1f}", *a, flush=True)
+
+
+def cpu_set(text):
+    out = set()
+    for part in filter(None, text.split(",")):
+        lo, _, hi = part.partition("-")
+        out |= set(range(int(lo), int(hi or lo) + 1))
+    return out
+
+
+def prompt(name):
+    raw = (TREE / "ref" / f"{name}.bin").read_bytes()
+    n, = struct.unpack_from("<I", raw)
+    count, = struct.unpack_from("<q", raw, 8 + n)
+    return [int(x) for x in struct.unpack_from(f"<{count}f", raw, 16 + n)]
+
+
+TAIL = [248046, 198, 248045, 74455, 198, 248068, 271, 248069, 271]   # <|im_end|>, the assistant's turn, thinking closed
+USER = [248045, 846, 198]                                            # <|im_start|>user
+
+
+def cut(n, at, source="long164"):
+    """A prompt of n tokens: a user turn around the source's tokens from `at`."""
+    body = prompt(source)[3:-9]
+    size = n - len(USER) - len(TAIL)
+    if size < 1 or at + size > len(body):
+        raise ValueError(f"cut({n}, {at}, {source}): {len(body)} tokens there")
+    return USER + body[at:at + size] + TAIL
+
+
+class Engine:
+    def __init__(self, label, spec):
+        self.label, self.spec, self.lines, self.procs, self.logs = label, spec, queue.Queue(), [], {}
+        six = spec.get("cards", 4) == 6
+        env = {**BASE, "CUDA_VISIBLE_DEVICES": spec.get("gpus", "0,1,2,3"), **spec.get("env", {})}
+        args = {**BASE_ARGS, **spec.get("args", {})}
+        if spec.get("rec"):
+            env["FNX_REC"] = str(OUT / f"{label}.first.rec")
+        self.t_start = time.monotonic()
+        if six:
+            split = str(spec.get("split", 34))
+            pair = dict(FNX_PIPE_SHM=PIPE, FNX_PIPE_ID=str(time.time_ns()), FNX_MAX_CTX=args["--max-context"], FNX_LANES=args["--batch"])
+            env |= pair | {"FNX_LAYERS": f"0,{split}"}
+            env2 = {**BASE, "CUDA_VISIBLE_DEVICES": spec.get("gpus2", "4,5"), **spec.get("env2", {}), **pair, "FNX_LAYERS": f"{split},48"}
+            if spec.get("rec"):
+                env2["FNX_REC"] = str(OUT / f"{label}.last.rec")
+            if os.path.exists(PIPE):
+                os.unlink(PIPE)
+            self.spawn("last", [str(TREE / spec.get("bin2", "bin/sfnx_stage_f2")), MODEL, DRAFT, VOCAB], env2, spec.get("cpus2", "18-26,54-62"))
+        cmd = [str(TREE / spec.get("bin", "bin/sfnx")), "--serve", "--native", MODEL, "--mtp", DRAFT, "--draft-vocab", VOCAB]
+        for k, v in args.items():
+            cmd += [k, v]
+        self.p = self.spawn("first", cmd, env, spec.get("cpus", ""), stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+        threading.Thread(target=self.read, daemon=True).start()
+        while self.take(420)[1][0] != "READY":
+            pass
+        self.load_s = time.monotonic() - self.t_start
+
+    def spawn(self, name, cmd, env, cpus, **kw):
+        path = OUT / f"{self.label}.{name}.log"
+        self.logs[name] = path
+        cores = cpu_set(cpus)
+        p = subprocess.Popen(cmd, cwd=TREE, env=env, stderr=path.open("wb"), preexec_fn=(lambda: os.sched_setaffinity(0, cores)) if cores else None,
+                             **{"stdin": subprocess.DEVNULL, "stdout": subprocess.DEVNULL, **kw})
+        self.procs.append((name, p))
+        return p
+
+    def read(self):
+        for line in self.p.stdout:
+            self.lines.put((time.monotonic(), line.decode().split()))
+        self.lines.put((time.monotonic(), ["EOF"]))
+
+    def take(self, timeout=300):
+        end = time.monotonic() + timeout
+        while True:
+            try:
+                at, w = self.lines.get(timeout=2)
+                break
+            except queue.Empty:
+                for name, p in self.procs:
+                    if p.poll() is not None:
+                        raise RuntimeError(f"{self.label}: the {name} process ended ({p.returncode}): {self.tail(name)}") from None
+                if time.monotonic() > end:
+                    raise RuntimeError(f"{self.label}: STALL, nothing from the engine in {timeout} s: {self.tail('first')}") from None
+        if w[0] == "EOF" or w[0] == "ERR":
+            time.sleep(0.5)
+            raise RuntimeError(f"{self.label}: {' '.join(w)}: {self.tail('first')}")
+        return at, w
+
+    def tail(self, name):
+        return " | ".join(self.logs[name].read_text(errors="replace").splitlines()[-3:])
+
+    def send(self, line):
+        self.p.stdin.write((line + "\n").encode())
+        self.p.stdin.flush()
+
+    @staticmethod
+    def keys(kw):
+        return " ".join(f"{k}={v}" for k, v in {"temperature": 0, "seed": 42, "ckpt": 0, **kw}.items())
+
+    @staticmethod
+    def done(w):   # DONE <generated> <prompt_tokens> <prompt_ms> <decode_ms> <finish> <accepted> <offered> <reused>
+        return dict(generated=int(w[1]), prompt=int(w[2]), prompt_ms=float(w[3]), decode_ms=float(w[4]), finish=w[5], accepted=int(w[6]),
+                    offered=int(w[7]), reused=int(w[8]))
+
+    def solo(self, ids, max_new, timeout=300, stop_after=None, **kw):
+        t0 = time.monotonic()
+        self.send(f"GEN {max_new} {self.keys(kw)} {','.join(map(str, ids))}")
+        tokens, first = [], None
+        while True:
+            at, w = self.take(timeout)
+            if w[0] == "T":
+                first = first or at
+                tokens.append(int(w[1]))
+                if stop_after and len(tokens) == stop_after:
+                    self.send("STOP")
+            elif w[0] == "PP" and stop_after == 0:
+                self.send("STOP")
+                stop_after = None
+            elif w[0] == "DONE":
+                return dict(self.done(w), ttft_ms=1e3 * (first - t0) if first else None, wall_ms=1e3 * (at - t0), tokens=tokens)
+
+    def batch(self, reqs, timeout=300, at_token=None):
+        """Every request at once, each in a slot. at_token {n: i}: request n is sent when request i's first token comes."""
+        t0 = time.monotonic()
+        held = dict(at_token or {})
+        rows = [dict(tokens=[], times=[], sent=None) for _ in reqs]
+
+        def go(n):
+            ids, max_new, kw = reqs[n]
+            rows[n]["sent"] = time.monotonic()
+            self.send(f"BGEN {n} {max_new} {self.keys(kw)} {','.join(map(str, ids))}")
+
+        for n in range(len(reqs)):
+            if n not in held:
+                go(n)
+        order, left, reading = [], len(reqs), None
+        last_admit = first_done = None
+        while left:
+            at, w = self.take(timeout)
+            if w[0] == "T":
+                reading = at, int(w[1])
+            elif w[0] == "DONE":
+                order.append((reading, self.done(w)))
+            elif w[0] == "BADM":
+                n = int(w[1])
+                (first, tok), d = order.pop()
+                rows[n].update(d, admitted=at, ttft_ms=1e3 * (first - rows[n]["sent"]))
+                rows[n]["tokens"].append(tok)
+                rows[n]["times"].append(first)
+                last_admit = at
+                if w[2] == "0":
+                    rows[n]["ended"] = at
+                    first_done = first_done or at
+                    left -= 1
+                for k in [k for k, v in held.items() if v == n]:
+                    del held[k]
+                    go(k)
+            elif w[0] == "BT":
+                rows[int(w[1])]["tokens"].append(int(w[2]))
+                rows[int(w[1])]["times"].append(at)
+            elif w[0] == "BDONE":   # BDONE <slot> <produced> <finish> <ms> <accepted> <offered> <rounds>
+                r = rows[int(w[1])]
+                r.update(ended=at, produced=int(w[2]), finish=w[3], batch_ms=float(w[4]), accepted=int(w[5]), offered=int(w[6]), rounds=int(w[7]))
+                first_done = first_done or at
+                left -= 1
+        end = max(r["ended"] for r in rows)
+        total = sum(len(r["tokens"]) for r in rows)
+        inside = sum(last_admit < t <= first_done for r in rows for t in r["times"]) if first_done > last_admit else 0
+        return dict(wall_ms=1e3 * (end - t0), tokens_total=total, overall_tps=total / (end - t0),
+                    every_tps=inside / (first_done - last_admit) if inside else None, every_ms=1e3 * (first_done - last_admit), rows=rows)
+
+    def close(self):
+        try:
+            if self.p.poll() is None:
+                t = time.monotonic()
+                self.send("QUIT")
+                self.p.wait(60)
+                self.quit_s = time.monotonic() - t
+            for name, p in self.procs:
+                p.wait(60)
+            codes = {name: p.returncode for name, p in self.procs}
+        finally:
+            for _, p in self.procs:
+                if p.poll() is None:
+                    p.kill()
+                    p.wait()
+            if os.path.exists(PIPE):
+                os.unlink(PIPE)
+        return codes
+
+
+# ---- the tests: each yields (name, metrics, token lists)
+def solo_row(r):
+    n = r["generated"]
+    return dict(prompt=r["prompt"], prompt_ms=r["prompt_ms"], generated=n, decode_ms=r["decode_ms"], tps=1e3 * n / r["decode_ms"], ttft_ms=r["ttft_ms"],
+                accepted=r["accepted"], offered=r["offered"], finish=r["finish"])
+
+
+def t_solo(e):
+    """One request at a time: a code edit and new code, greedy; new code and prose with prod's sampling."""
+    for name, ids, n, kw in (("edit1", prompt("edit1"), 640, {}), ("code1", prompt("code1"), 640, {}),
+                             ("code1s", prompt("code1"), 512, dict(PROD_SAMPLING, seed=7)), ("prose2", prompt("prose2"), 512, dict(PROD_SAMPLING, seed=11))):
+        for _ in range(2):
+            r = e.solo(ids, n, **kw)
+            yield f"solo/{name}", solo_row(r), [r["tokens"]]
+
+
+def t_solo1(e):
+    """t_solo's four requests once each, longer (traces)."""
+    for name, ids, n, kw in (("edit1", prompt("edit1"), 640, {}), ("code1", prompt("code1"), 900, {}),
+                             ("code1s", prompt("code1"), 900, dict(PROD_SAMPLING, seed=7)), ("prose2", prompt("prose2"), 700, dict(PROD_SAMPLING, seed=11))):
+        r = e.solo(ids, n, **kw)
+        yield f"solo/{name}", solo_row(r), [r["tokens"]]
+
+
+def t_short(e):
+    """Short prompts, cold, one token each: the read's own time and what a client waits."""
+    for n in (17, 49, 128, 512, 1024, 2048, 4096):
+        for k in range(2):
+            r = e.solo(cut(n, 1000 + 7000 * k + 37 * n % 5000), 1)
+            yield f"short/{n}", dict(prompt=n, prompt_ms=r["prompt_ms"], ttft_ms=r["ttft_ms"], reused=r["reused"]), [r["tokens"]]
+
+
+def t_turn(e):
+    """A conversation's next turns over a 20k context, its cache on as a client's is: what an agent waits at each."""
+    ids = cut(20000, 500, "long114")
+    r = e.solo(ids, 40, ckpt=1)
+    text = prompt("long164")
+    for k, n in enumerate((30, 300, 1500) * 2):
+        said = r["tokens"] if r["tokens"][-1] == TAIL[0] else r["tokens"] + TAIL[:1]
+        ids = ids + said + TAIL[1:2] + USER + text[30000 + 2000 * k:][:n] + TAIL
+        r = e.solo(ids, 40, ckpt=1)
+        yield f"turn/{n}", dict(ttft_ms=r["ttft_ms"], prompt_ms=r["prompt_ms"], read=r["prompt"] - r["reused"], reused=r["reused"]), [r["tokens"]]
+
+
+def batch_row(b):
+    return dict(every_tps=b["every_tps"], every_ms=b["every_ms"], overall_tps=b["overall_tps"], wall_ms=b["wall_ms"], tokens=b["tokens_total"],
+                accepted=sum(r["accepted"] for r in b["rows"]), offered=sum(r["offered"] for r in b["rows"]), rounds=[r.get("rounds") for r in b["rows"]],
+                ttft_ms=[round(r["ttft_ms"], 1) for r in b["rows"]], prompt_ms=[r["prompt_ms"] for r in b["rows"]])
+
+
+def t_lanes(e):
+    """2, 4 and 6 lanes: all on the lab's code prompt (its 12-20 figures), then six different requests."""
+    for n in (2, 4, 6):
+        b = e.batch([(prompt("code1"), 256, {})] * n)
+        yield f"lanes/code1x{n}", batch_row(b), [r["tokens"] for r in b["rows"]]
+    yield from t_mixed6(e)
+
+
+def t_mixed6(e):
+    """Six different requests at once: two edits, two new code, two prose, greedy and sampled."""
+    reqs = [(prompt("edit1"), 384, {}), (prompt("code1"), 384, {}), (prompt("prose2"), 384, dict(PROD_SAMPLING, seed=11)),
+            (prompt("open1"), 384, dict(PROD_SAMPLING, seed=5)), (prompt("code1"), 384, dict(PROD_SAMPLING, seed=7)), (prompt("prose1"), 384, {})]
+    b = e.batch(reqs)
+    yield "lanes/mixed6", batch_row(b), [r["tokens"] for r in b["rows"]]
+
+
+LONG = 73060
+
+
+def t_long1(e):
+    """One cold 73k prompt."""
+    r = e.solo(cut(LONG, 100), 24, timeout=120)
+    yield "long/1", dict(prompt=r["prompt"], prompt_ms=r["prompt_ms"], read_tps=1e3 * (r["prompt"] - r["reused"]) / r["prompt_ms"], ttft_ms=r["ttft_ms"],
+                         decode_ms=r["decode_ms"], generated=r["generated"]), [r["tokens"]]
+
+
+def t_long6(e):
+    """Six cold 73k prompts at once, a short answer each: the wave that stalled."""
+    b = e.batch([(cut(LONG, 200 + 15000 * k), 24, {}) for k in range(6)], timeout=150)
+    yield "long/6", dict(batch_row(b), read_tps=1e3 * 6 * LONG / b["wall_ms"]), [r["tokens"] for r in b["rows"]]
+
+
+def t_beside(e):
+    """A cold 73k prompt read while another lane decodes: what each costs the other."""
+    b = e.batch([(prompt("code1"), 1200, dict(PROD_SAMPLING, seed=3)), (cut(LONG, 9000), 24, {})], timeout=150, at_token={1: 0})
+    a, r = b["rows"]
+    during = [t for t in a["times"] if r["sent"] < t < r["times"][0]]
+    gaps = [y - x for x, y in zip(during, during[1:])]
+    yield "long/beside", dict(prompt_ms=r["prompt_ms"], read_tps=1e3 * LONG / r["prompt_ms"], ttft_ms=r["ttft_ms"],
+                              lane_tokens_during=len(during), lane_tps_during=len(during) / (r["times"][0] - r["sent"]),
+                              lane_gap_max_ms=1e3 * max(gaps, default=0), wall_ms=b["wall_ms"]), [x["tokens"] for x in b["rows"]]
+
+
+def t_cancel(e):
+    """A stop during decode, a stop during a long read, then the same question as before: the same answer."""
+    want = e.solo(prompt("code1"), 48)["tokens"]
+    a = e.solo(prompt("code1"), 2000, stop_after=20)
+    b = e.solo(cut(LONG, 3000), 24, stop_after=0)
+    again = e.solo(prompt("code1"), 48)["tokens"]
+    if a["finish"] != "cancel" or b["finish"] != "cancel" or again != want:
+        raise RuntimeError(f"cancel: finishes {a['finish']} / {b['finish']}, the answer after {'the same' if again == want else 'CHANGED'}")
+    yield "cancel", dict(decode_wall_ms=a["wall_ms"], read_wall_ms=b["wall_ms"], read_stopped_at=b["prompt"]), [again]
+
+
+def t_panel(e):
+    """The 12-22 coding check's five questions with an exact answer: thinking off as it asked them (64 tokens), then on."""
+    sys.path[:0] = [str(TREE), str(TREE / "front/vendor"), str(TREE / "front")]
+    from front.frontend import ChatTemplate
+    from front.server import load_tokenizer
+    tok, chat = load_tokenizer(TREE / "data/tokenizer"), ChatTemplate(TREE / "data/tokenizer/chat_template.jinja")
+    for mode, think, limit, kw in (("off", False, 64, {}), ("on", True, 6000, {}), ("on-sampled", True, 6000, dict(PROD_SAMPLING, seed=42))):
+        right = {}
+        for q in json.loads((HERE / "panel.json").read_text()):
+            text = chat.render([dict(role="user", content=q["prompt"])], enable_thinking=think)
+            r = e.solo(tok.encode(text, parse_special=True), limit, **kw)
+            said = tok.decode([t for t in r["tokens"] if t not in (248044, 248046)])
+            said = (said.decode("utf-8", "replace") if isinstance(said, bytes) else said).rsplit("</think>", 1)[-1].strip().strip("`").strip()
+            right[q["id"]] = said == q["answer"]
+            yield f"panel/{mode}/{q['id']}", dict(right=right[q["id"]], said=said[:80], want=q["answer"], generated=r["generated"], finish=r["finish"]), [r["tokens"]]
+        yield f"panel/{mode}", dict(score=sum(right.values()), of=len(right))
+
+
+TESTS = {k[2:]: v for k, v in list(globals().items()) if k.startswith("t_") and callable(v)}
+
+
+def watch_heartbeat():
+    """run.sh writes /out/heartbeat every few seconds; without it nobody watches the cards' temperature: stop."""
+    while True:
+        time.sleep(3)
+        try:
+            age = time.time() - float((OUT / "heartbeat").read_text() or 0)
+        except (OSError, ValueError):
+            continue   # being written
+        if age > 20:
+            log(f"no heartbeat for {age:.0f} s: stopping")
+            for p in list(Engine.live):
+                p.kill()
+            os._exit(70)
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("plan")
+    ap.add_argument("--only")
+    ap.add_argument("--tests")
+    a = ap.parse_args()
+    plan = json.loads((HERE / "plans" / f"{a.plan}.json").read_text())
+    (OUT / "plan.json").write_text(json.dumps(plan, indent=1))
+    Engine.live = []
+    spawn = Engine.spawn
+
+    def tracked(self, *args, **kw):
+        p = spawn(self, *args, **kw)
+        Engine.live.append(p)
+        return p
+
+    Engine.spawn = tracked
+    if (OUT / "heartbeat").exists():
+        threading.Thread(target=watch_heartbeat, daemon=True).start()
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(124))
+    failed, count = 0, {}
+    results = (OUT / "results.jsonl").open("a")
+    tokens = (OUT / "tokens.jsonl").open("a")
+    order = [x for x in plan["order"] if not a.only or x in a.only.split(",")]
+    for name in order:
+        spec = plan["layouts"][name]
+        count[name] = count.get(name, 0) + 1
+        label = f"{name}.{count[name]}"
+        e = None
+
+        def put(test, metrics, toks=()):
+            row = dict(layout=name, load=count[name], test=test, at=time.time(), **metrics)
+            results.write(json.dumps(row) + "\n")
+            results.flush()
+            if toks:
+                tokens.write(json.dumps(dict(layout=name, load=count[name], test=test, tokens=list(toks))) + "\n")
+                tokens.flush()
+
+        try:
+            log(f"== {label}: loading")
+            Engine.live.clear()
+            e = Engine.__new__(Engine)
+            e.procs = []
+            e.__init__(label, spec)
+            ready = [x for x in e.logs["first"].read_text(errors="replace").splitlines() if "loaded in" in x]
+            put("load", dict(load_s=e.load_s, line=ready[-1] if ready else ""))
+            log(f"{label}: ready in {e.load_s:.0f} s; {ready[-1] if ready else ''}")
+            for t in (a.tests.split(",") if a.tests else spec.get("tests", plan["tests"])):
+                for test, metrics, toks in TESTS[t](e):
+                    put(test, metrics, toks)
+                    log(f"{label} {test}: " + " ".join(f"{k}={v:.1f}" if isinstance(v, float) else f"{k}={v}" for k, v in metrics.items()))
+            codes = e.close()
+            put("close", dict(codes=codes, quit_s=e.quit_s))
+            if any(codes.values()):
+                raise RuntimeError(f"{label}: exit codes {codes}")
+        except Exception as x:
+            failed += 1
+            log(f"{label}: FAILED: {x}")
+            put("FAILED", dict(error=str(x)))
+            for _, p in (e.procs if e else []):
+                if p.poll() is None:
+                    p.kill()
+                    p.wait()
+            if os.path.exists(PIPE):
+                os.unlink(PIPE)
+    summary(order)
+    sys.exit(1 if failed else 0)
+
+
+def summary(order):
+    """The medians, a column a layout; then whether the greedy answers are the first layout's."""
+    rows = [json.loads(x) for x in (OUT / "results.jsonl").read_text().splitlines()]
+    names = list(dict.fromkeys(order))
+    show = (("solo/", "tps"), ("short/", "ttft_ms"), ("turn/", "ttft_ms"), ("panel/", "score"), ("lanes/", "every_tps"), ("lanes/", "overall_tps"), ("long/", "read_tps"), ("long/", "ttft_ms"),
+            ("long/", "lane_tps_during"))
+    print("\n%-28s" % "median (runs)" + "".join("%20s" % n for n in names))
+    for test in dict.fromkeys(r["test"] for r in rows):
+        for pre, key in show:
+            if not test.startswith(pre):
+                continue
+            cells = []
+            for n in names:
+                v = [r[key] for r in rows if r["layout"] == n and r["test"] == test and isinstance(r.get(key), (int, float))]
+                cells.append("%20s" % (f"{statistics.median(v):.1f} ({len(v)})" if v else "-"))
+            if any(c.strip() != "-" for c in cells):
+                print("%-28s" % f"{test} {key}" + "".join(cells))
+    base = {}
+    for x in (OUT / "tokens.jsonl").read_text().splitlines():
+        r = json.loads(x)
+        for i, t in enumerate(r["tokens"]):
+            k = (r["test"], i)
+            if k not in base:
+                base[k] = (r["layout"], t)
+            elif base[k][1] != t and not r["test"].startswith("short"):
+                same = next((j for j, (p, q) in enumerate(zip(base[k][1], t)) if p != q), min(len(t), len(base[k][1])))
+                print(f"tokens: {r['test']}[{i}] {r['layout']}.{r['load']} leaves {base[k][0]}'s at token {same} of {len(base[k][1])}")
+    print(flush=True)
+
+
+if __name__ == "__main__":
+    main()
