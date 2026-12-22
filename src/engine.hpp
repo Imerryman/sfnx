@@ -137,6 +137,13 @@ public:
     // window by block, admission's swaps, since the last call (since_last) or the engine's start; "" when the tier is off
     std::string tier_line(bool since_last = true);
 #endif
+    // The current lane's prompt read was to go as far as this and was stopped on the way; 0: the lane is whole, as it always is for every model but
+    // DeepSeek. A bulk read of its leaves out what the last tokens do not need of the early ones (FNX_DS41_BULK_SKIP): stopped short by bulk_go_on, the
+    // lane is good for one thing, reading on to there or further.
+    int read_to() const {
+        const int end = lanes_[(size_t) cur_].read_to;
+        return pos_ < end ? end : 0;
+    }
 #if FNX_DS41
     // DS41 paired server only. After the prompt's first stage has been queued,
     // optionally launch disjoint decoder rows. Drain them in on_prefill_chunk.
@@ -149,12 +156,6 @@ public:
     std::function<bool()> bulk_go_on;
     int bulk_most = 0;   // rows of a chunk at most in the bulk reads to come; 0: as FNX_DS41_BULK_ROWS says
     bool reads_in_bulk() const;
-    // A bulk read leaves out what its last tokens do not need of a long prompt's early ones (FNX_DS41_BULK_SKIP). Stopped short by
-    // bulk_go_on, the current lane is good for one thing, reading on to this position or further; 0: for anything.
-    int read_to() const {
-        const int end = lanes_[(size_t) cur_].read_to;
-        return pos_ < end ? end : 0;
-    }
     // Reads the prompt twice on an empty current lane, in windows and in bulk, and says how far the lane's state is apart, layer by layer.
     std::string bulk_compare(const std::vector<int>& prompt);
     // Lab callers sample only after all expert-counter writers have completed.
