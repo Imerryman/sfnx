@@ -106,6 +106,8 @@ jobs:
       - run: bin/sfnx_server_test
       - run: bin/pipe_state_test
         if: matrix.model != 'nano' && matrix.model != 'ds41'
+      - run: bin/session_ahead_test   # a lone lane's reply with windows ahead: greedy and sampled output is the model's
+        if: matrix.model != 'nano' && matrix.model != 'ds41'
       - run: bin/kv_layout_test
       - run: bin/sfnx_input_test
       - run: bin/batch_plan_test

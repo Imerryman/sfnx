@@ -34,7 +34,7 @@ struct SplitEnv {
     bool mtp = true;                // a draft layer loads beside the model (sfnx always)
     long long kv_min_positions = -1;   // FNX_KV_MIN_POSITIONS; -1: max_ctx
     double ram_gib = 0;             // FNX_EXPERT_RAM_GIB: the coldest experts' bytes every card leaves in RAM
-    double reserve_mib = 512;       // FNX_ARENA_RESERVE_MIB
+    double reserve_mib = 512;       // FNX_ARENA_RESERVE_MIB (arena_reserve_mib)
     double overhead_mib = 2800;     // FNX_SPLIT_OVERHEAD_MIB
     double block_buf_mib = -1;      // FNX_SPLIT_BLOCK_MIB: the buffers a block adds past its weights; -1: the prompt path's estimate
     bool q8 = true;                 // FNX_KV8
@@ -76,7 +76,7 @@ inline SplitEnv split_env(int max_ctx, int lanes, bool mtp) {
     if (const char* a = std::getenv("FNX_ARENA")) e.lends = std::strcmp(a, "0") != 0;
     else e.lends = !procs();
     if (const char* r = std::getenv("FNX_EXPERT_RAM_GIB")) e.ram_gib = std::strcmp(r, "off") ? env_num("FNX_EXPERT_RAM_GIB", 0, 0, 1e6) : 0;
-    e.reserve_mib = env_num("FNX_ARENA_RESERVE_MIB", 512, 0, 1 << 20);
+    e.reserve_mib = env_num("FNX_ARENA_RESERVE_MIB", arena_reserve_mib(), 0, 1 << 20);
     e.overhead_mib = env_num("FNX_SPLIT_OVERHEAD_MIB", e.overhead_mib, 0, 1 << 20);
     e.block_buf_mib = env_num("FNX_SPLIT_BLOCK_MIB", -1, -1, 1 << 16);
     if (const char* k = std::getenv("FNX_KV8")) e.q8 = std::strcmp(k, "0") != 0;

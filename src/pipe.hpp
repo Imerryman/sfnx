@@ -249,6 +249,19 @@ inline int stage_slots() {
     return n;
 }
 
+// FNX_AHEAD=1 (0, the default): the first of two processes runs guesses behind a lone lane's windows, a window slot each
+// (Engine::ahead)
+inline bool ahead_on() {
+    const char* s = std::getenv("FNX_AHEAD");
+    const std::string v = s ? s : "0";
+    if (v != "0" && v != "1") throw std::runtime_error("FNX_AHEAD: 0 or 1, not '" + v + "'");
+    return v == "1" && remote_next() && stage_slots() >= 2;
+}
+// FNX_ARENA_RESERVE_MIB's default: the VRAM held back for what comes after the arena, the window graphs above all. With
+// windows ahead a lane's own are captured twice, once a slot: 4 + 2 V100s ended a load with 218 MiB of 512 left on the
+// first stage's 16 GB cards and took 118 more in use, one lane decoding alone
+inline int arena_reserve_mib() { return ahead_on() ? 768 : 512; }
+
 // a link from a stage to the next, in page-locked host memory every card maps: `slots` slots of rows_max rows of
 // row_bytes each, and per slot a flag word for each card of the sending stage (128 bytes apart). A window's rows go in
 // its slot; each sending card stores its share of the rows and then its flag (the window's hand-off number), a release

@@ -295,7 +295,8 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
         b->qsa_scores = dalloc<float>((size_t) MAXT * qsa_own_ld(max_ctx / 4));   // this card's blocks' scores
         b->qsa_cells = dalloc<int>((size_t) MAXT * qsa_maxsel());
         b->qsa_ncells = dalloc<int>(MAXT);
-        const size_t snap_floats = (size_t) (MAXT - 1) * w.nv() * HS * HS;
+        // the state after each row but the last, which the layer's own holds; with windows ahead that one too (stage_seal)
+        const size_t snap_floats = (size_t) (can_ahead() ? MAXT : MAXT - 1) * w.nv() * HS * HS;
         int n_rec = 0;
         for (int l = 0; l < NL; ++l) n_rec += is_attn(l) || !card_has(c, l) ? 0 : 1;
         b->snap_block = dalloc<float>(snap_floats * n_rec);
@@ -397,16 +398,18 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
     // ds41 WP5b: as one stage of two processes: the scheduler, the shared file and its links (the first stage's process
     // lays it out now, its prompt link sized by its passes, so the last's makes its engine meanwhile)
     stages_init();
+    if (ngram_late())
+        for (SlotHost& h : slot_host_) h.late = hmapped<float>((size_t) MAXT * N), h.late_flag = hmapped<unsigned>(1);
     // FNX_ARENA: the pool's own pages are as many as every card's free VRAM holds beside the arena pool's slots and
     // FNX_ARENA_RESERVE_MIB (FNX_ARENA_OWN_CAP=ctx: at most the context's and the lanes' blocks, the old rule), or
     // FNX_ARENA_BASE_PAGES; the slots follow the own pages in the same allocation,
     // and the pool grows into them (lent coldest first) up to where every card keeps 2 MAXT TOPK slots. The buffers
     // above and the draft layer (an Mtp is made before its Engine) are already allocated, so the reserve is only what
     // comes later: the window graphs captured at first use (with batched drafts a verify graph per row total), cuBLAS's
-    // workspaces and the lanes' page tables. Default 512: they took ~270 MiB a card on three cards and ~340 on two,
-    // through one to six lanes, batched drafts and a 114k prompt
+    // workspaces and the lanes' page tables. Default 512 (arena_reserve_mib: 768 with windows ahead): they took ~270 MiB
+    // a card on three cards and ~340 on two, through one to six lanes, batched drafts and a 114k prompt
     if (m.arena) {
-        const long long reserve_mib = env_int("FNX_ARENA_RESERVE_MIB", 512);
+        const long long reserve_mib = env_int("FNX_ARENA_RESERVE_MIB", arena_reserve_mib());
         if (reserve_mib < 0) throw std::runtime_error("FNX_ARENA_RESERVE_MIB: want MiB >= 0, got " + std::to_string(reserve_mib));
         const size_t reserve = (size_t) reserve_mib << 20;
         // a card with less free VRAM than the slots, the reserve and the smallest own pool (two cards, another process
@@ -788,7 +791,7 @@ void Engine::ensure_pages_of(int lane, int n_pos) {
     // with an arena, slots lent for what the free pages lack: at least ARENA_STEP pages at a time
     if (const int short_by = need - (int) had - (int) free_pages_.size(); short_by > 0 && arena_w_ < arena_cap_)
         arena_set(std::min(arena_cap_, arena_w_ + std::max(short_by, ARENA_STEP)));
-    if (const int short_by = need - (int) had - (int) free_pages_.size(); short_by > 0 && on_pool_short && !in_pool_short_ && pending_.empty()) {
+    if (const int short_by = need - (int) had - (int) free_pages_.size(); short_by > 0 && on_pool_short && !in_pool_short_ && pending_.empty() && !sync_verify_) {
         const int was = cur_;
         in_pool_short_ = true;
         try {
@@ -1157,6 +1160,7 @@ void Engine::enqueue(int T, bool dumps) {
     const int lo = procs() ? local_stage().lo : 0, hi = procs() ? local_stage().hi : NL;
     if (remote_prev()) each([&](int, CardBuf& b, const CardW&) { pipe_in(b.R, T, remote_->win, b.pipe_seq, 0, err_word(b), b.st); });
     for (int l = lo; l < hi; ++l) {
+        if (capture_cut_ && l > lo && (l - lo) % cut_every_ == 0) capture_cut_();
         const bool pending = l > lo;
         // ---- attention half
         each([&](int c, CardBuf& b, const CardW& w) {

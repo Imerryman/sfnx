@@ -14,6 +14,8 @@
 //                                             lanes together through batched windows with drafts, as the lab's bdecode,
 //                                             for any model (Nano's draft GGUF as DRAFT), an engine a run: the recording
 //                                             step of the pipeline prototype (FNX_REC, tools/fnx_pipe.cpp)
+// fnx_run MODEL.gguf ahead REF.bin C N [SEED]  windows started on guesses (FNX_AHEAD=1, two processes) against plain ones:
+//                                             N rows after C of the reference's, the same logits byte for byte
 // fnx_run MODEL.gguf exact|read|decode|batch|compare ...   the lab's standard checks (lab_check below)
 #include <cmath>
 #include <numeric>
@@ -1017,7 +1019,7 @@ static bool lab_mode(const std::string& mode) {
 static bool args_ok(int argc, char** argv) {
     const std::string mode = argc >= 3 ? argv[2] : "";
     const bool plain = mode == "check" || mode == "gen" || mode == "rows" || mode == "bench" || mode == "bench_step" || mode == "mtp" ||
-                       mode == "spec" || mode == "logits" || mode == "lanes_greedy" || mode == "prompt" || mode == "lanes_decode";
+                       mode == "spec" || mode == "logits" || mode == "lanes_greedy" || mode == "prompt" || mode == "lanes_decode" || mode == "ahead";
 #if FNX_NANO
     // the lab modes read Flash-Next's prompts, draft vocabulary, stop tokens and references
     if (lab_mode(mode) && mode != "compare") {
@@ -1031,7 +1033,7 @@ static bool args_ok(int argc, char** argv) {
     std::fputs("usage: fnx_run MODEL.gguf MODE ARGS...\n"
                "  check REF.bin OUT.bin [W] | gen REF.bin N | rows REF.bin T N | bench REF.bin T N | bench_step REF.bin L N C [step]\n"
                "  mtp RT_DIR REF.bin N K [VOCAB [LK]] | spec REF.bin GEN.txt K [BAD%] | logits PROMPT.bin CONT.lgr T OUT.lgr\n"
-               "  lanes_greedy REF.bin L N | prompt REF.bin N [N...] | lanes_decode DRAFT N RUN [RUN...]\n"
+               "  lanes_greedy REF.bin L N | prompt REF.bin N [N...] | lanes_decode DRAFT N RUN [RUN...] | ahead REF.bin C N [SEED]\n"
                "  exact [NAME] | read N [N...] | decode [N] [K] [LK] [SAMPLES] | bdecode [LANES] [N] [PROMPTS] | cache2 | batch [GEN] | compare REF.lgr OTHER.lgr\n",
                stderr);
     return false;
@@ -1478,6 +1480,78 @@ extern "C" int fnx_run_cmd(fnx::Model* model, int argc, char** argv) {
                     "%zu of %zu tokens match the reference\n", K, bad * 100, windows, got.size() - 1,
                     (got.size() - 1.0) / windows, ms / windows, (got.size() - 1.0) * 1000.0 / ms, same, got.size());
         return same == got.size() ? 0 : 1;
+    } else if (mode == "ahead") {
+        // the reference's rows C .. C + N - 1 in plain windows, then on a fresh sequence in windows whose last rows are often
+        // wrong (cut back at the commit), most with a guess started behind them: the rows that follow, those with wrong
+        // ones after them, or wrong from the first (Engine::ahead). Wherever a row stood, its logits are the plain ones
+        if (argc < 6) { std::fprintf(stderr, "ahead needs C N\n"); return 2; }
+        const int C = std::atoi(argv[4]), n = std::atoi(argv[5]);
+        if (!e.can_ahead()) { std::fprintf(stderr, "ahead: FNX_AHEAD=1 on the first of two processes (FNX_LAYERS), two window slots\n"); return 2; }
+        if (C < 1 || n < 1 || C + n + 2 * fnx::MAXT > e.max_ctx()) { std::fprintf(stderr, "ahead: C and N of 1 or more, within FNX_MAX_CTX\n"); return 2; }
+        std::mt19937 rng(argc > 6 ? (unsigned) std::atoi(argv[6]) : 1u);
+        auto pick = [&](int k) { return (int) (rng() % (unsigned) k); };
+        auto tok = [&](int i) { return toks[(size_t) i % toks.size()]; };
+        auto rows = [&](int i, int T, int good) {   // the rows from position i, those from `good` on wrong
+            std::vector<int> w;
+            for (int t = 0; t < T; ++t) w.push_back(t < good ? tok(i + t) : 1000 + pick(100000));
+            return w;
+        };
+        std::vector<std::string> want((size_t) n);
+        auto logits = [&](int T) {
+            const std::vector<float> l = e.last_logits(T);
+            const size_t b = l.size() / (size_t) T * sizeof(float);
+            std::vector<std::string> out;
+            for (int t = 0; t < T; ++t) out.emplace_back((const char*) l.data() + (size_t) t * b, b);
+            return out;
+        };
+        std::vector<int> head;
+        for (int i = 0; i < C; ++i) head.push_back(tok(i));
+        e.prefill(head, tok(C));
+        for (int i = 0; i < n;) {
+            const int T = std::min(n - i, 1 + pick(fnx::MAXT));
+            e.verify(rows(C + i, T, T));
+            const std::vector<std::string> l = logits(T);
+            for (int t = 0; t < T; ++t) want[(size_t) (i + t)] = l[(size_t) t];
+            e.commit(T);
+            i += T;
+        }
+        e.reset();
+        e.prefill(head, tok(C));
+        int windows = 0, kept = 0, dropped = 0, bad = 0, first = -1;
+        std::vector<int> w, g;
+        int good = 0, ggood = 0;
+        bool launched = false;
+        auto make = [&](int i, std::vector<int>& r, int& stand, bool wrong) {   // a window from row i: how many of its rows stand
+            const int T = 1 + pick(pick(2) ? fnx::MAXT : 4);
+            stand = wrong ? 0 : std::min(n - i, pick(3) ? T : 1 + pick(T));
+            r = rows(C + i, T, stand);
+        };
+        for (int i = 0; i < n;) {
+            if (!launched) {
+                make(i, w, good, false);
+                e.verify_launch(w);
+            }
+            const int T = (int) w.size();
+            const bool whole = good == T && i + T < n;
+            g.clear();
+            if (pick(8)) {
+                make(i + T, g, ggood, !whole || !pick(4));
+                if (!e.ahead(g)) { std::fprintf(stderr, "ahead: refused behind %d rows at %d\n", T, i); return 1; }
+            }
+            e.verify_finish();
+            const std::vector<std::string> l = logits(T);
+            for (int t = 0; t < good; ++t)
+                if (l[(size_t) t] != want[(size_t) (i + t)] && ++bad == 1) first = i + t;
+            launched = whole && !g.empty() && ggood > 0;
+            e.commit(good, launched);
+            kept += launched, dropped += !g.empty() && !launched, ++windows;
+            i += good;
+            if (launched) w = g, good = ggood;
+        }
+        std::printf("ahead: %d rows in %d windows, %d guesses kept, %d dropped: %d rows with other logits than plain windows'", n, windows, kept, dropped, bad);
+        if (bad) std::printf(" (the first: row %d)", first);
+        std::printf("\n");
+        return bad || !kept || !dropped ? 1 : 0;
     } else if (mode == "lanes_greedy") {
         // L lanes, each the prompt rotated by 97 r tokens: N greedy tokens each alone (one lane at a time, a row a window),
         // then the same N on L more lanes decoding together (step: a row a lane). Exit 1 unless every lane's tokens match

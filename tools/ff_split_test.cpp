@@ -66,6 +66,8 @@ int main() {
             unsetenv("FNX_PIPE_SHM");
             unsetenv("FNX_ARENA");
             unsetenv("FNX_EXPERT_RAM_GIB");
+            unsetenv("FNX_ARENA_RESERVE_MIB");
+            unsetenv("FNX_AHEAD");
             if(side) {
                 setenv("FNX_PIPE_SHM","/dev/shm/ff_split_config_test",1);
                 setenv("FNX_LAYERS",(side==1 ? "0,34" : "34,"+std::to_string(NL)).c_str(),1);
@@ -77,7 +79,11 @@ int main() {
             const bool def=e.lends==!side && e.ram_gib==(side || FNX_35B ? 0 : 3);
             setenv("FNX_ARENA",side ? "1" : "0",1);
             const bool asked=split_env(8192,6,true).lends==(side!=0);
-            _exit(ok && def && asked ? 0 : 1);
+            // windows ahead are the first stage's: it holds more back for their graphs, and only it
+            const bool held=split_env(8192,6,true).reserve_mib==512;
+            setenv("FNX_AHEAD","1",1);
+            const bool ahead=split_env(8192,6,true).reserve_mib==(side==1 ? 768 : 512);
+            _exit(ok && def && asked && held && ahead ? 0 : 1);
         }
         int status=0;
         check(pid>0 && waitpid(pid,&status,0)==pid && WIFEXITED(status) && WEXITSTATUS(status)==0,"split_env derives real process layer/head ownership");

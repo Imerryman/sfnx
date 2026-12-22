@@ -23,6 +23,7 @@
 #include <chrono>
 #include <cstdint>
 #include <cstring>
+#include <functional>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -333,15 +334,18 @@ public:
     // until done(): a spin, then yielding the core for the first 50 ms (a window's answer comes within that: a sleep's
     // wake-up would add ~50 us to every round trip), then 20 us sleeps (an idle process); the other process checked every
     // ~20 ms; what: for the messages; timeout_s > 0: at most that long
+    std::function<void()> idle;   // called over and over by a wait: the caller's other work (Engine::stage_idle)
     template <typename F> void wait(F done, const char* what, double timeout_s = 0) const {
         for (int i = 0; i < 4096; ++i) {
             if (done()) return;
+            if (idle) idle();
             __builtin_ia32_pause();
         }
         const auto t0 = std::chrono::steady_clock::now();
         auto last = t0;
         for (;;) {
             if (done()) return;
+            if (idle) idle();
             const auto now = std::chrono::steady_clock::now();
             if (now - last > std::chrono::milliseconds(20)) {
                 last = now;

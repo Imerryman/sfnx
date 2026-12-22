@@ -125,21 +125,27 @@ size_t graph_pick(std::vector<CardBuf::GraphSlot>& v, int T, const std::vector<i
 }
 size_t graph_pick(std::vector<CardBuf::GraphSlot>& v, int T, const std::vector<int>& key, bool& hit) { return graph_pick(v, T, key, hit, nullptr); }
 
-void install_graph(CardBuf::GraphSlot& s, cudaGraph_t g, const std::vector<int>& key) {
-    if (s.exec) {
+static void install_exec(cudaGraphExec_t& exec, cudaGraph_t g) {
+    if (exec) {
         cudaGraphExecUpdateResultInfo info{};
-        if (cudaGraphExecUpdate(s.exec, g, &info) == cudaSuccess) {
-            s.key = key;
+        if (cudaGraphExecUpdate(exec, g, &info) == cudaSuccess) {
             ck(cudaGraphDestroy(g), "graph destroy");
             return;
         }
         cudaGetLastError();   // a different shape: a new executable in its place
-        ck(cudaGraphExecDestroy(s.exec), "graph exec destroy");
-        s.exec = nullptr;
+        ck(cudaGraphExecDestroy(exec), "graph exec destroy");
+        exec = nullptr;
     }
-    ck(cudaGraphInstantiate(&s.exec, g, 0), "instantiate");
-    s.key = key;
+    ck(cudaGraphInstantiate(&exec, g, 0), "instantiate");
     ck(cudaGraphDestroy(g), "graph destroy");
+}
+void install_graph(CardBuf::GraphSlot& s, cudaGraph_t g, const std::vector<int>& key, const std::vector<cudaGraph_t>& rest) {
+    s.key.clear();
+    install_exec(s.exec, g);
+    for (; s.rest.size() > rest.size(); s.rest.pop_back()) ck(cudaGraphExecDestroy(s.rest.back()), "graph exec destroy");
+    s.rest.resize(rest.size(), nullptr);
+    for (size_t i = 0; i < rest.size(); ++i) install_exec(s.rest[i], rest[i]);
+    s.key = key;
 }
 
 // FNX_PAR_LAUNCH=1: step() and verify_rows() upload, launch and download on every card at once (CardPool), as verify()
@@ -265,7 +271,7 @@ void Engine::use_lane(int i) {
     if (rec_on()) rec_line("U " + std::to_string(i));
     if (i < 0 || i >= (int) lanes_.size()) throw std::runtime_error("use_lane: no lane " + std::to_string(i));
     if (i == cur_) return;
-    if (!pending_.empty() || !rows_pending_.lanes.empty() || sync_rows_) throw std::runtime_error("use_lane: a window is not committed");
+    if (!pending_.empty() || !rows_pending_.lanes.empty() || sync_rows_ || sync_verify_) throw std::runtime_error("use_lane: a window is not committed");
     LaneHost& was = lanes_[(size_t) cur_];
     was.pos = pos_;
     was.tag = tag_;
@@ -352,6 +358,13 @@ void Engine::warm_graphs() {
         verify(std::vector<int>((size_t) T, tok));
         commit(1);
     }
+    if (can_ahead())   // the other slot's, a guess of every size behind a row
+        for (int T = 1; T <= MAXT; ++T) {
+            verify_launch({tok});
+            if (!ahead(std::vector<int>((size_t) T, tok))) throw std::runtime_error("warm_graphs: no room for a window ahead");
+            verify_finish();
+            commit(1);
+        }
     if (mtp_)
         for (int T = 1; T <= MAXT; ++T) draft(T, true, 0, std::vector<int>((size_t) T, tok), 0);
     for (int n = 1; n <= std::min((int) lanes.size(), MAXT); ++n)
@@ -411,12 +424,15 @@ Engine::~Engine() {
         } catch (...) {   // the other process is gone
         }
     }
+    if (remote_) remote_->chan.idle = nullptr;
     for (CardBuf* b : cb_) {
         cudaSetDevice(b->dev);
         cudaDeviceSynchronize();
         for (auto* slots : {&b->win_graphs, &b->mtp_graphs, &b->batch_graphs})
-            for (CardBuf::GraphSlot& s : *slots)
+            for (CardBuf::GraphSlot& s : *slots) {
                 if (s.exec) cudaGraphExecDestroy(s.exec);
+                for (cudaGraphExec_t x : s.rest) cudaGraphExecDestroy(x);
+            }
         for (std::vector<CardBuf::GraphSlot>& lane : b->mtp_lane_graphs)
             for (CardBuf::GraphSlot& s : lane)
                 if (s.exec) cudaGraphExecDestroy(s.exec);
@@ -667,14 +683,27 @@ void Engine::reset() {
     if (remote_next()) remote_post(PK_RESET);   // ds41 WP5b: the last stage's process alike
 }
 
-void Engine::commit(int n) {
+void Engine::commit(int n) { commit(n, false); }
+
+void Engine::commit(int n, bool keep_ahead) {
     const int T = (int) pending_.size();
     if (T == 0) throw std::runtime_error("commit: no window to commit");
     if (n < 1 || n > T) throw std::runtime_error("commit: keep 1..T rows");
     // pipeline stages: the verify's window, cut back from its slot's snapshots, then released
     StageWin* sw = staged() ? &stage_win(sync_verify_) : nullptr;
+    const Ticket guess = sw ? sched_->behind(sw->id) : 0;   // ahead()'s
+    if (keep_ahead && (!guess || n < T)) throw std::runtime_error("commit: a window ahead kept, and there is none or this one's rows are cut");
+    if (keep_ahead) stage_push(stage_win(guess), stage_win(guess).pieces);
+    const bool back = guess && !keep_ahead;   // it ran on from the states: they come back whichever row is kept
+    if (back) {
+        StageWin& g = stage_win(guess);
+        slot_host_[(size_t) g.slot].dropped = true;
+        sched_->drop(guess);
+        g = StageWin{};
+        tag_ = (unsigned) sw->ctl[1];   // and the next window reads the history half this one wrote
+    }
     if (sw) stage_select(sw->slot);
-    if (n < T) {
+    if (n < T || back) {
         // the window read history parity tag & 1 and wrote the other: that one becomes the kept count's history. The
         // kept row's states and histories in one copy_many per card (Flash-Next's as cudaMemcpyAsync calls: 73 a card,
         // ~0.5 ms of host time a commit)
@@ -715,9 +744,10 @@ void Engine::commit(int n) {
     pending_.clear();
     if (sw) {
         stage_select(out_slot_);
+        if (keep_ahead) sched_->keep(guess);
         sched_->committed(sw->id);
         *sw = StageWin{};
-        sync_verify_ = 0;
+        sync_verify_ = keep_ahead ? guess : 0;
     }
     if (remote_next()) remote_post(PK_COMMIT, {n});   // ds41 WP5b: the last stage's process alike
     if (rec_on()) rec_line("C " + std::to_string(n));

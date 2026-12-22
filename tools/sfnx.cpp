@@ -950,10 +950,11 @@ struct Server {
         static const bool timing = fnx::env_flag("FNX_DECODE_TIMING");
         if (timing && st.rounds)
             std::fprintf(stderr, "sfnx: slot %d: a round: verify %.2f ms (cards %.2f, launch %.2f), %.2f draft calls %.2f ms (cards %.2f), commit %.2f, "
-                                 "the rest %.2f; %.2f rows a window\n",
+                                 "the rest %.2f; %.2f rows a window; %d windows started ahead, %d kept\n",
                          slot, st.verify_ms / st.rounds, st.verify_gpu_ms / st.rounds, st.launch_ms / st.rounds, (double) st.draft_calls / st.rounds,
                          st.draft_ms / st.rounds, st.draft_gpu_ms / st.rounds, st.commit_ms / st.rounds,
-                         (st.decode_ms - st.verify_ms - st.draft_ms - st.commit_ms) / st.rounds, 1.0 + (double) st.drafts_offered / st.rounds);
+                         (st.decode_ms - st.verify_ms - st.draft_ms - st.commit_ms) / st.rounds, 1.0 + (double) st.drafts_offered / st.rounds,
+                         st.ahead, st.ahead_kept);
         slots[(size_t) slot].idle_since = std::chrono::steady_clock::now();
         save_routes();
     }

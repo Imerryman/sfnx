@@ -94,6 +94,7 @@ struct CardBuf {
     // ~8-14 MB each a card: one per lane or per set of lanes does not fit beside 262k of K/V)
     struct GraphSlot {
         cudaGraphExec_t exec = nullptr;
+        std::vector<cudaGraphExec_t> rest;   // a window's graph in pieces (FNX_AHEAD): those after the first
         std::vector<int> key;
         unsigned long long used = 0;   // when it last ran (engine_common.cu graph_pick: the least recently run)   // the lane(s) it was captured for
     };

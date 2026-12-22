@@ -60,6 +60,7 @@ struct GenStats {
     // layer's calls, wall and GPU; commits. The rest of decode_ms is the session's own host work
     double verify_ms = 0, verify_gpu_ms = 0, launch_ms = 0, draft_ms = 0, draft_gpu_ms = 0, commit_ms = 0;
     int draft_calls = 0;
+    int ahead = 0, ahead_kept = 0;   // windows started behind another on a guess (Engine::ahead), and those that stood
 };
 
 // a prompt's cache hints (Strata's GEN keys)

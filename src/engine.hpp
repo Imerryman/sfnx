@@ -59,6 +59,19 @@ public:
     void ngram_prefetch(const std::vector<int>& tokens) const;
     bool ngram_reads_ahead() const;   // ngram_prefetch reads anything: PleRows::reads_ahead, Flash-Next
     void commit(int n);
+    // verify in two halves, for a lane alone on two pipeline stages: verify_launch starts the window on the first stage,
+    // verify_finish runs it through the later ones and returns what verify does. Between them the draft layer may run
+    // (draft), and ahead(tokens) may start the lane's next window behind it, on a guess: that every row of the window
+    // stands and tokens follow them. commit(n, true) then keeps that window, launched already (verify_finish is next for
+    // it); it needs n to be every row. commit(n) drops it: the later stages never see it, and the lane goes back to after row
+    // n - 1. ahead gives false, and launches nothing, when there is no room for it (a slot, the context, free pages).
+    // can_ahead: this engine runs such windows (two stages and two slots); else verify_launch only keeps the tokens
+    void verify_launch(const std::vector<int>& tokens);
+    bool ahead(const std::vector<int>& tokens);
+    bool ahead_fits(int T) const;   // room for ahead(T tokens) now, no page taken from the experts or another lane for it
+    std::vector<int> verify_finish();
+    void commit(int n, bool keep_ahead);
+    bool can_ahead() const;
     // the last window's head logits, T rows of the whole vocabulary (the cards' slices put together)
     std::vector<float> last_logits(int T) const;
     // the sampler's penalties for top_tokens(): per row, each penalized token once with its count in the row's window
@@ -364,6 +377,8 @@ private:
         unsigned seq = 0;                      // its hand-off number
         uint64_t cmd = 0;                      // ds41 WP5b: its command to the last stage's process (0: not posted yet)
         std::exception_ptr late_err;           // a verify's n-gram rows failed after its launch: rethrown at its finish
+        std::vector<int> before;               // ahead: the rows of the window it is a guess behind (not in the history yet)
+        int pieces = 1, piece = 0, passed = 0; // its graph's pieces: in all, launched, and seen through by the host (stage_idle)
         bool finished = false;
         std::vector<int> out;                  // each row's greedy token, once finished
         std::chrono::steady_clock::time_point t0;
@@ -372,11 +387,18 @@ private:
     struct SlotHost {                          // a slot's page-locked inputs and results
         float* R0 = nullptr;                   // its rows' embeddings, MAXT rows of ROW_W
         float* ple = nullptr;                  // and their PLE rows (Flash-Next's): the window before may not have uploaded its own yet
+        float* late = nullptr;                 // FNX_NGRAM=disk: a verify's, read after its launch (Pinned::ngram_late, ngram_flag)
+        unsigned* late_flag = nullptr;
+        bool dropped = false;                  // its last window was a guess let go: the cards may still read these
         int* ctl = nullptr;                    // [2]
         int* seq = nullptr;                    // its hand-off number
         float* bv = nullptr;                   // [NCARD][MAXT] each row's best logit and token on each card
         int* bi = nullptr;
         unsigned* err = nullptr;               // [NCARD] each card's error word
+        std::vector<cudaEvent_t> piece_ev;     // the first card's, after each piece of a window's graph
+        void* seal_jobs = nullptr;             // stage_seal's copies, a card after another
+        std::vector<void*> seal_dev;           // [NCARD]: on the cards
+        std::vector<cudaEvent_t> seal_ev;      // [NCARD]: read up there
     };
     std::unique_ptr<PipeSched> sched_;         // tickets, their lanes and slots (null without stages)
     std::vector<StageWin> wins_;               // [stage_slots()]: the window in each slot
@@ -385,17 +407,31 @@ private:
     std::vector<PipeLink> pf_links_;           // the same for prompt chunks (the model's prompt path fills it)
     unsigned pipe_seq_ = 0;                    // hand-off numbers, from 1 (a prompt chunk takes one too)
     int out_slot_ = 0;                         // the slot whose outputs top_tokens and draft read: the window finished last
+    int cut_every_ = 0;                        // a verify's graph is captured in pieces of so many layers (0: whole):
+    std::function<void()> capture_cut_;        // enqueue calls this between two of them, while one is captured
     int cap_slot_ = 0;                         // the slot of the window being enqueued: its outputs, its link slot
     unsigned cap_seq_ = 0;                     // a prompt chunk's hand-off number (by value); 0: a window's (the card's pipe_seq)
     Ticket sync_rows_ = 0;                     // verify_rows' window, until its commit_rows
     Ticket sync_verify_ = 0;                   // verify's window, until its commit
+    std::vector<int> launched_;                // verify_launch's tokens, without stages
     Ticket solo_t_ = 0, solo_n_ = 0;           // without stages: launch_rows' window (verify_rows run whole), tickets made
     bool solo_done_ = false;
     std::vector<int> solo_out_;
     void stages_init();                        // the scheduler, links and slots' host buffers (the model's Engine ctor)
     void stage_select(int slot);               // every card's window outputs pointed at slot's (the model's card_slot)
-    StageWin& stage_launch(StageKind kind, const std::vector<int>& lanes, const std::vector<int>& counts, const std::vector<int>& tokens);
+    // on: the window the new one is a guess behind (ahead)
+    StageWin& stage_launch(StageKind kind, const std::vector<int>& lanes, const std::vector<int>& counts, const std::vector<int>& tokens,
+                           StageWin* on = nullptr);
+    void stage_seal(const StageWin& w);        // the lane's state as w leaves it into w's slot, as its last row's snapshot
+    void stage_inputs(int slot);               // the model's page-locked inputs (h_) are slot's
+    int stage_token(const StageWin& w, int q) const;   // the token at position q as a verify's window w reads it
     void stage_part(StageWin& w, int s);       // stage s's part of w on its cards: uploads, graph launch, downloads
+    // a guess's graph goes to its cards piece by piece, one waiting behind the one that runs, so that little of it is left
+    // to run once it is dropped: stage_push launches up to piece `to` (and, after the last, the downloads), stage_idle
+    // the next ones as they come due while the host waits for the last stage, stage_pieces a card's
+    void stage_push(StageWin& w, int to);
+    void stage_idle();
+    void stage_pieces(StageWin& w, int c, int from, int to);
     std::vector<int> stage_finish(StageWin& w);   // its later stages' parts (and earlier windows' due), wait, its tokens
     void stage_drain();                        // every window's parts enqueued and done: every card idle (a ring clear)
     void stage_commit(StageWin& w, const std::vector<int>& keep);   // a rows window's commit (commit_rows' copies) and its release

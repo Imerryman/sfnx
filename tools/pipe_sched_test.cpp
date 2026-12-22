@@ -15,6 +15,12 @@
 //        - commit order: a lane's window runs on each stage after the lane's window before and its commit's copies;
 //        - tag order: a ring clear (every 128 tags) only with every queue empty, and no stage sees two tags 256 apart
 //          between clears (the 16-bit ring words' wrap).
+//      and one lane alone with a guess behind its window (Engine::ahead), kept or dropped at random:
+//        - a guess runs on the first stage only until it is kept, in a drain too;
+//        - each window starts from the state its lane's window before it left there: what a dropped guess wrote is put
+//          back first, from the snapshots sealed before the guess ran;
+//        - a slot's host buffers are written again only once the first stage has read them, without a wait for the window
+//          right after a dropped guess.
 //      Several stage counts, slot counts, lane groups and seeds; a step limit turns a hang into a failure.
 // Exit 0 when all pass; each failure printed.
 #include <algorithm>
@@ -156,6 +162,26 @@ static void rule_tests() {
     o.finished(z);
     o.committed(z);
     if (throws([&] { PipeSched(2, 4).launch({}); })) fail("rules: a launch with no lanes threw in the rules (the engine checks rows)");
+    // a guess behind a window (launch_behind): the lanes', no later stage before keep(), its slot taken last after drop()
+    PipeSched g(2, 2);
+    const unsigned w = g.launch({5}), h = g.launch_behind(w);
+    if (g.get(h).slot != 1 || g.get(h).lanes != std::vector<int>{5} || g.behind(w) != h || g.behind(h)) fail("rules: the guess is not its window's");
+    if (!throws([&] { g.launch_behind(w); }) || !throws([&] { g.launch_behind(h); })) fail("rules: a second guess was taken");
+    if (g.drain() != std::vector<PipeSched::Part>{{w, 1}} || !g.due(h).empty()) fail("rules: a guess went to a later stage");
+    if (!throws([&] { g.finished(h); }) || !throws([&] { g.keep(h); })) fail("rules: a guess finished, or kept, before its window");
+    g.finished(w);
+    if (!throws([&] { g.committed(w); })) fail("rules: a window committed with its guess undecided");
+    if (!throws([&] { g.launch_behind(w); }) || !throws([&] { g.drop(w); })) fail("rules: a guess behind a finished window, or a window dropped");
+    g.keep(h);
+    g.committed(w);
+    if (g.due(h) != std::vector<PipeSched::Part>{{h, 1}}) fail("rules: a kept guess's later stage is not due");
+    const unsigned h2 = g.launch_behind(h);
+    if (g.get(h2).slot != 0) fail("rules: the guess behind a kept one did not take the free slot");
+    g.finished(h);
+    g.drop(h2);
+    g.committed(h);
+    if (g.get(g.launch({5})).slot != 1) fail("rules: the window after a dropped guess took its slot");
+    if (g.get(g.launch({6})).slot != 0) fail("rules: a dropped guess's slot was lost");
 }
 
 // ---- 3. the schedule on a model of the stages' cards
@@ -165,7 +191,7 @@ struct Sim {
     PipeSched p;
     std::string tag;
     struct Item {
-        enum K { PART, COMMIT, TOP, DRAFT } k;
+        enum K { PART, COMMIT, TOP, DRAFT, SEAL } k;
         unsigned id;
         int stage, slot;
         unsigned rtag;
@@ -186,6 +212,10 @@ struct Sim {
     };
     std::vector<std::vector<LinkSlot>> link;                // [boundary][slot]
     std::vector<unsigned> last_win;                         // lane -> its last launched window
+    std::vector<std::map<int, unsigned>> state;             // [stage]: lane -> the window it stands after there
+    std::set<unsigned> sealed, gone;                        // windows whose end state their slot holds; guesses dropped
+    std::map<int, unsigned> input;                          // slot -> the window whose rows its host buffers hold
+    long guesses = 0, kept = 0, waits = 0;
     std::vector<std::set<unsigned>> seen;                   // [stage]: ring tags since the last clear
     unsigned tag_max = 1;
     long steps = 0, windows = 0, clears = 0, drafts = 0;
@@ -194,7 +224,7 @@ struct Sim {
     Sim(int S_, int slots_, int G_, int L_, unsigned seed)
         : S(S_), slots(slots_), G(G_), lanes_per(L_), rng(seed), p(S_, slots_), q((size_t) S_), snap((size_t) S_, std::vector<unsigned>((size_t) slots_, 0)),
           head((size_t) slots_, 0), link((size_t) std::max(1, S_ - 1), std::vector<LinkSlot>((size_t) slots_)),
-          last_win((size_t) (G_ * L_), 0), seen((size_t) S_) {
+          last_win((size_t) (G_ * L_), 0), state((size_t) S_), seen((size_t) S_) {
         tag = std::to_string(S) + " stages, " + std::to_string(slots) + " slots, " + std::to_string(G) + " groups, seed " + std::to_string(seed) + ": ";
     }
     void see_tag(int s, unsigned t) {
@@ -222,15 +252,20 @@ struct Sim {
                 }
                 for (int lane : it.lanes) {
                     const unsigned w = pred[it.id][lane];
-                    if (w && (!ran.count({w, s}) || (cut_of[w] && !committed_on.count({w, s}))))
+                    // (a dropped guess may only get to run now, before the commit that puts its lane back)
+                    if (w && (!ran.count({w, s}) || (cut_of[w] && !committed_on.count({w, s}) && !gone.count(it.id))))
                         fail(at + "lane " + std::to_string(lane) + " runs before its window " + std::to_string(w) + (ran.count({w, s}) ? "'s commit" : "") + " on this stage");
+                    if (w && state[(size_t) s][lane] != w)
+                        fail(at + "lane " + std::to_string(lane) + " stands after ticket " + std::to_string(state[(size_t) s][lane]) + ", not " + std::to_string(w));
+                    state[(size_t) s][lane] = it.id;
                 }
+                if (s > 0 && gone.count(it.id)) fail(at + "a dropped guess on a later stage");
                 see_tag(s, it.rtag);
                 snap[(size_t) s][(size_t) it.slot] = it.id;
                 if (s == S - 1) head[(size_t) it.slot] = it.id;
                 if (s < S - 1) {
                     LinkSlot& l = link[(size_t) s][(size_t) it.slot];
-                    if (!l.read) fail(at + "writes link slot " + std::to_string(it.slot) + " over ticket " + std::to_string(l.id) + "'s rows, not yet read");
+                    if (!l.read && !gone.count(l.id)) fail(at + "writes link slot " + std::to_string(it.slot) + " over ticket " + std::to_string(l.id) + "'s rows, not yet read");
                     l = {it.id, false};
                 }
                 ran.insert({it.id, s});
@@ -239,7 +274,16 @@ struct Sim {
             case Item::COMMIT:
                 if (it.cut && snap[(size_t) s][(size_t) it.slot] != it.id)
                     fail(at + "its commit reads slot " + std::to_string(it.slot) + "'s snapshots, ticket " + std::to_string(snap[(size_t) s][(size_t) it.slot]) + "'s");
+                for (int lane : it.lanes) {   // a guess ran here since: the lane's end state comes back from the sealed snapshot
+                    if (state[(size_t) s][lane] != it.id && !sealed.count(it.id)) fail(at + "its state is put back from a snapshot never sealed");
+                    state[(size_t) s][lane] = it.id;
+                }
                 committed_on.insert({it.id, s});
+                break;
+            case Item::SEAL:
+                for (int lane : it.lanes)
+                    if (state[(size_t) s][lane] != it.id) fail(at + "sealed after ticket " + std::to_string(state[(size_t) s][lane]) + " ran");
+                sealed.insert(it.id);
                 break;
             case Item::TOP:
                 if (head[(size_t) it.slot] != it.id) fail(at + "the sampler reads slot " + std::to_string(it.slot) + "'s logits, ticket " + std::to_string(head[(size_t) it.slot]) + "'s");
@@ -291,10 +335,67 @@ struct Sim {
         }
         return ++tag_max;
     }
+    // slot's host buffers, about to be written: read by the first stage already, or (a dropped guess's) waited for
+    void write_input(int slot) {
+        const unsigned was = input[slot];
+        if (!was || ran.count({was, 0})) return;
+        if (!gone.count(was)) fail(tag + "slot " + std::to_string(slot) + "'s host rows written over ticket " + std::to_string(was) + "'s, not yet read");
+        ++waits;
+        wait_for([&] { return ran.count({was, 0}) > 0; }, "a dropped guess's rows to be read");
+    }
+    // Engine::ahead: the state window `on` leaves sealed in its slot, then the guess on the first stage
+    unsigned guess(unsigned on) {
+        write_input(p.slot_behind(on));
+        const unsigned t = ring_tag(), id = p.launch_behind(on);
+        rtag_of[id] = t;
+        slot_of[id] = p.get(id).slot;
+        input[slot_of[id]] = id;
+        const std::vector<int> lanes = p.get(id).lanes;
+        for (int l : lanes) pred[id][l] = on;
+        q[0].push_back({Item::SEAL, on, 0, slot_of[on], 0, lanes, false});
+        enqueue_part(id, 0);
+        ++windows, ++guesses;
+        advance((int) (rng() % 4));
+        return id;
+    }
+    // one lane alone, as Session::generate runs it: a window, most times a guess behind it, its results; the guess kept
+    // (the next window, on its way already) or dropped, the lane put back to what the window left or to a row before
+    void run_alone(int rounds) {
+        unsigned id = launch({0});
+        for (int r = 0; r < rounds; ++r) {
+            const unsigned g = rng() % 4 ? guess(id) : 0;
+            for (int k = (int) (rng() % 3); g && k > 0; --k) advance(1);   // the draft layer's calls take their time
+            finish(id);
+            if (g && ran.count({g, 1})) fail(tag + "a guess ran on a later stage before it was kept");
+            if (g && rng() % 2) {
+                p.keep(g);
+                last_win[0] = g;
+                commit(id, false);
+                ++kept;
+                id = g;
+                continue;
+            }
+            const bool cut = rng() % 2;
+            if (g) gone.insert(g), p.drop(g);
+            cut_of[id] = cut || g;
+            for (int s = 0; s < S; ++s) {
+                if (cut || (g && s == 0)) q[(size_t) s].push_back({Item::COMMIT, id, s, slot_of[id], 0, {0}, true});
+                else committed_on.insert({id, s});
+            }
+            p.committed(id);
+            for (int k = (int) (rng() % 4); k > 0; --k) draft(id);
+            const long w0 = waits;
+            id = launch({0});
+            if (waits != w0) fail(tag + "the window after a dropped guess waited for it");
+        }
+        finish(id);
+        p.committed(id);
+    }
     unsigned launch(const std::vector<int>& lanes) {
-        p.next_slot(lanes);   // the checks first, as Engine::launch_rows makes them before anything changes
+        write_input(p.next_slot(lanes));   // the checks first, as Engine::launch_rows makes them before anything changes
         const unsigned t = ring_tag();
         const unsigned id = p.launch(lanes);
+        input[p.get(id).slot] = id;
         rtag_of[id] = t;
         slot_of[id] = p.get(id).slot;
         for (int l : lanes) {
@@ -322,7 +423,7 @@ struct Sim {
     void commit(unsigned id, bool cut) {
         cut_of[id] = cut;
         if (cut)
-            for (int s = 0; s < S; ++s) q[(size_t) s].push_back({Item::COMMIT, id, s, slot_of[id], 0, {}, true});
+            for (int s = 0; s < S; ++s) q[(size_t) s].push_back({Item::COMMIT, id, s, slot_of[id], 0, p.get(id).lanes, true});
         else
             for (int s = 0; s < S; ++s) committed_on.insert({id, s});
         p.committed(id);
@@ -445,12 +546,25 @@ int main() {
             }
             windows += s.windows, clears += s.clears, drafts += s.drafts, ++runs;
         }
+    long guesses = 0, kept = 0;
+    for (const int slots : {2, 3})
+        for (unsigned seed = 1; seed <= 200; ++seed) {
+            Sim s(2, slots, 1, 1, seed * 104729u + (unsigned) slots);
+            try {
+                s.run_alone(120);
+                if (!s.idle()) s.wait_for([&] { return s.idle(); }, "the end");
+            } catch (const std::exception& e) {
+                fail(e.what());
+            }
+            guesses += s.guesses, kept += s.kept;
+        }
+    if (!kept || kept == guesses) fail("one lane: guesses were never kept, or never dropped");
     if (fails) {
         std::printf("%d failures\n", fails);
         return 1;
     }
     std::printf("pipe_sched_test: stage tables parsed and refused as written; ticket rules hold; %ld schedules (%ld windows, %ld "
-                "draft calls, %ld ring clears) keep hand-off, slot, commit and tag order: ok\n",
-                runs, windows, drafts, clears);
+                "draft calls, %ld ring clears) keep hand-off, slot, commit and tag order; one lane alone with %ld guesses, %ld kept: ok\n",
+                runs, windows, drafts, clears, guesses, kept);
     return 0;
 }

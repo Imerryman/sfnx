@@ -78,10 +78,10 @@ lower that. The host conversation cache does not increase live GPU room.
 
 `split` decides more than the balance of the two stages: an expert the last stage's cards cannot hold is copied over
 PCIe in every window that picks it, and read in place by prompts under `FNX_PF_STAGE_ROWS`. On 2 x 32 + 2 x 16 GB and
-2 x 16 GB V100s with UD-Q4_K_XL, split 34 leaves 1,600 of the last stage's 7,168 experts in RAM and 36 none (its three
-attention layers and the draft layer then keep the K/V): a code edit 236 against 348 tok/s, the first token after a
-1,024-token prompt 1,400 against 510 ms. A stage leaves no experts in RAM by default (`FNX_EXPERT_RAM_GIB` 0 there, 3 in one
-process).
+2 x 16 GB V100s with UD-Q4_K_XL, split 34 leaves 1,600 of the last stage's 7,168 experts in RAM; 36 with `FNX_ARENA=1`
+leaves none, with room for 982K positions of K/V before the first lend and 4.0M with every lend: a code edit 236 against
+351 tok/s, the first token after a 1,024-token prompt 1,400 against 502 ms. A stage leaves no experts in RAM by default
+(`FNX_EXPERT_RAM_GIB` 0 there, 3 in one process).
 
 The front end's own environment (names kept from Strata): `STRATA_API_KEY` and `STRATA_ALLOWED_HOSTS` (as the config's
 keys), `STRATA_DEBUG=1` (each reply's raw text in the journal; the unit sets it), `STRATA_LITERAL_STOP=0` (a stop token
@@ -249,7 +249,7 @@ its contract's programs and tests, and refuses every other program by name.
   `FNX_PROBE_STAGES=k,..` makes `bin/nano_probe` print each split's weights a card. The two-process prototype's replay
   driver `tools/fnx_pipe.cpp` stays on branch nano-pipe and still replays runs recorded here with `FNX_REC=FILE`.
 - **Two processes** (ds41 WP5b; `src/pipe.hpp`, `src/pipe_chan.hpp`, `tools/sfnx_stage.cpp`; Flash-Next's engine, the
-  35B's too; off by default, not yet run on the box's six cards): Flash-Next's kernels take the card count at compile
+  35B's too; off by default): Flash-Next's kernels take the card count at compile
   time, so its 4+2 runs as two processes, each a build of its own card count running one stage on all its cards.
   `FNX_LAYERS=0,34` on the first (sfnx or fnx_run as always: it embeds, and its engine carries every call over) and
   `FNX_LAYERS=34,48` on the last (`bin/sfnx_stage MODEL [DRAFT_DIR]`, built with its own `FNX_NCARD`: the head and
@@ -268,6 +268,15 @@ its contract's programs and tests, and refuses every other program by name.
   stage a pass at a time; while other lanes decode beside it, each pass is told after the windows of its progress calls,
   which then wait only for what the last stage has left of the pass before (`FNX_PIPE_TELL=0`: before them, and the two
   stages take turns). Unset, a build is the one it always was.
+  **Windows ahead** (`FNX_AHEAD=1` on the first; default 0): a lane that decodes alone leaves the first stage idle while
+  the last has its window. The first then starts the lane's next window on a guess: that every draft of this one stands,
+  that the draft layer (or a lookup) has the token after them right, and drafts from there on. If so, that window is the
+  next one, part of it done already; if not, the lane goes back to the rows that stood. The reply is the model's either
+  way: the guess's first token is judged as a draft in its place would be. A guess's layers go to the cards
+  `FNX_AHEAD_CUT` (default 4; 0: all at once) at a time, and once it is wrong no more of them do, so it costs the next
+  window next to nothing; `FNX_AHEAD_MIN` (default 0.1) is the least chance of holding a guess is run for (2: none is). With two
+  lanes or more decoding the stages already work on two windows, and no guess is made. `bin/fnx_run MODEL ahead` checks
+  the rows' logits against plain windows', byte for byte.
 
 ## Engine settings
 
@@ -279,7 +288,7 @@ The ones that change results or are worth knowing. The rest are kernel-level tun
 | Setting | Effect |
 | --- | --- |
 | `FNX_ARENA=0` | turn the arena off: the pool is fixed and conversations park instead of borrowing expert memory. On unless set — prod sets nothing for it, `serve/sfnx-q8.json` sets 0 |
-| `FNX_ARENA_RESERVE_MIB=N` | VRAM held back for what is allocated after the arena: the window graphs captured at first use, cuBLAS's workspaces, the lanes' page tables. The decode and prompt buffers and the draft layer are allocated before the arena is sized, so they need no share of it. Default 512: those took ~270 MiB a card on three cards and ~340 on two, through one to six lanes with batched drafts and a 114k prompt |
+| `FNX_ARENA_RESERVE_MIB=N` | VRAM held back for what is allocated after the arena: the window graphs captured at first use, cuBLAS's workspaces, the lanes' page tables. The decode and prompt buffers and the draft layer are allocated before the arena is sized, so they need no share of it. Default 512: those took ~270 MiB a card on three cards and ~340 on two, through one to six lanes with batched drafts and a 114k prompt; 768 on a first stage with `FNX_AHEAD=1`, which captures a lone lane's windows twice |
 | `FNX_ARENA_BASE_PAGES=N` | the pool's own pages, fixed — for the checks |
 | `FNX_ARENA_OWN_CAP=ctx` | cap the pool's own pages at the context's and the lanes' blocks, as before; default `vram`: every page the tightest card holds past its slots and the reserve |
 | `FNX_EXPERT_RAM_GIB=N` | keep the coldest N GiB of experts in page-locked RAM. Needs `FNX_EXPERT_PROFILE` |
