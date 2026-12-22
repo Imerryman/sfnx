@@ -26,7 +26,7 @@ sign of life.
 | `exact` | 8 | windows ahead give plain windows' logits, byte for byte, with every expert in VRAM and with some in RAM |
 | `right` | 45 | the logits against llama.cpp's; lanes together against each alone, also while the pools lend; four minutes of mixed traffic; sampled output with windows ahead against plain sampling (`sample_test`); the front end when a client leaves in the middle of a reply or of a long read, when an engine process is killed, on a clean stop; the coding check's answers, thinking off and on, on both layouts |
 | `six` | 35 | the recommended six cards against four: one stream, conversations taking turns, short prompts, agent turns, 2 to 6 streams, long conversations, 73k prompts alone, beside a decoding lane and six at once; then six 200k conversations |
-| `options` | 30 | the first stage's other settings, one at a time; `prof`: every kernel of every card in a few rounds of each kind of work, for `window.py` (what a window spends on moving rows, waiting and work) |
+| `options` | 40 | what moves between cards and how long it takes (`xfer`, `xfer-last`, `pipe2`: no model); the sums straight to every card, with their logits and lanes checked; the first stage's other settings, one at a time; `prof`: every kernel of every card in a few rounds of each kind of work, for `window.py` (what a window spends on moving rows, waiting and work) |
 | `eight` | 35 | below |
 
 `exact` and `right` pass or fail (the run's exit code; the coding answers are for reading). A run holds the cards from its
@@ -48,8 +48,9 @@ tokens are plain windows' own.
 
 `serve/sfnx-6card.json`, which the plans load as it is (`"serve"` in a layout). Beside the four-card service's:
 
-    first (0-3):  FNX_LAYERS=0,36   FNX_ARENA=1  FNX_READ_TAIL=15  FNX_AHEAD=1
-    last (4-5):   FNX_LAYERS=36,48  FNX_ARENA=1
+    first (0-3):  FNX_LAYERS=0,36   FNX_ARENA=1  FNX_PAR_CAPTURE=1  FNX_RING_DIRECT=1
+                  FNX_READ_TAIL=15  FNX_READ_DECODE_SHARE=0.2  FNX_AHEAD=1
+    last (4-5):   FNX_LAYERS=36,48  FNX_ARENA=1  FNX_PAR_CAPTURE=1  FNX_RING_DIRECT=1
 
 Nothing else on the cards when it loads: each process sizes its K/V pool from the VRAM that is free then, and holds back
 512 MiB a card for what it allocates in use (768 on the first with `FNX_AHEAD=1`; `FNX_ARENA_RESERVE_MIB`). An engine
@@ -63,7 +64,9 @@ that was killed keeps its memory until it is a zombie, a second or more after it
 | `FNX_ARENA` | both | 0 | K/V pages lent from the coldest experts' slots as conversations grow; 0: a fixed pool |
 | `FNX_AHEAD` | first | 0 | one stream: the first stage starts the next window on a guess while the last works |
 | `FNX_READ_TAIL` | first | 0 | a prompt's last few tokens ride in its first window in place of a pass of their own |
-| `FNX_READ_DECODE_SHARE` | first | 0 | the share of the time decoding lanes get while a long prompt is read |
+| `FNX_READ_DECODE_SHARE` | first | 0 | the share of the time decoding lanes get while a long prompt is read. A 73k prompt beside one lane: 16.7 s and 3 tok/s at 0, 18.4 and 16 at 0.1, 20.5 and 34 at 0.2, 23.2 and 51 at 0.3 |
+| `FNX_PAR_CAPTURE` | both | 0 | a window's graph captured on every card at once |
+| `FNX_RING_DIRECT` | both | 0 | a window's sums straight to every card, not around the ring |
 | `FNX_PIPE_TELL` | first | 0 | (default 1) a prompt pass goes to the last stage after the windows beside it |
 
 ## Eight cards
@@ -75,8 +78,17 @@ Two stages of four: the last process is `bin/sfnx_stage` built with `FNX_NCARD=4
 `cards` in `host.env` then lists eight, each stage's four together on one socket, in PCI order (`gpus`, `gpus2` in the
 layout name others). Nothing else changes: same settings, same tests.
 
-Not an even split. The last stage also runs the head and every lane's draft calls, about 5 ms a window with six lanes
+**Which cards together.** A stage's cards must be CUDA peers of each other, and no card is one across the sockets: the four
+on one socket are a stage, the four on the other the other, and nothing else is possible (an engine refuses a pair that are
+not peers as it starts). In a stage, PCI order puts the two cards behind one PCIe switch side by side. Four cards of one
+size on a socket are better than two sizes on both: `bin/split_plan` then gives every card the same share of the experts
+(5,5,5,5) at any cut and leaves room for 46,000 K/V pages on 4 x 32 GB; 2 x 32 + 2 x 16 GB get 6,6,4,4 at 28 layers and
+5,5,5,5 only at 26 or fewer. Every expert fits in VRAM either way.
+
+**Not an even cut.** The last stage also runs the head and every lane's draft calls, about 5 ms a window with six lanes
 decoding, so by the six cards' timings the two are even near 30 for decoding and near 25 for long prompts; at 24 / 24 six
 lanes would gain next to nothing over six cards. `plans/eight.json` tries 28, 26 and 30, and 28 without windows ahead.
-With 2 x 32 + 2 x 16 GB a stage, every expert fits at any of them. The draft calls go lane by lane, one after another
-(`BatchDecoder::draft_next`); one call for every lane of a window would take most of those 5 ms off the last stage.
+Two things would move the balance: the draft calls go lane by lane, one after another (`BatchDecoder::draft_next`), and one
+call for every lane of a window would take most of those 5 ms off the last stage; and its cards each read a prompt chunk's
+rows whole from host memory, two over one switch's uplink (30 ms for 4,096 rows), where each could read half and hand it to
+the other peer to peer.

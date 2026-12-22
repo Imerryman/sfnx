@@ -29,7 +29,10 @@
   "FNX_DRAFT_GRAPHS": "1",
   "FNX_ARENA": "1",
   "FNX_READ_TAIL": "15",
-  "FNX_AHEAD": "1"
+  "FNX_READ_DECODE_SHARE": "0.2",
+  "FNX_AHEAD": "1",
+  "FNX_PAR_CAPTURE": "1",
+  "FNX_RING_DIRECT": "1"
  },
  "tokenizer": "data/tokenizer",
  "model_name": "qwen3.8-flash-next-unsloth-ud-q4_k_xl",
@@ -75,7 +78,9 @@
    "FNX_EXPERT_PROFILE": "data/expert-routes.bin",
    "FNX_PAR_LAUNCH": "1",
    "FNX_DRAFT_GRAPHS": "1",
-   "FNX_ARENA": "1"
+   "FNX_ARENA": "1",
+   "FNX_PAR_CAPTURE": "1",
+   "FNX_RING_DIRECT": "1"
   },
   "cpus": "18-26,54-62"
  }

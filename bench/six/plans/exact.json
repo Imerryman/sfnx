@@ -13,10 +13,14 @@
     "FNX_ARENA": "1",
     "FNX_READ_TAIL": "15",
     "FNX_DECODE_TIMING": "1",
-    "FNX_AHEAD": "1"
+    "FNX_AHEAD": "1",
+    "FNX_PAR_CAPTURE": "1",
+    "FNX_RING_DIRECT": "1"
    },
    "env2": {
-    "FNX_ARENA": "1"
+    "FNX_ARENA": "1",
+    "FNX_PAR_CAPTURE": "1",
+    "FNX_RING_DIRECT": "1"
    },
    "tool": "bin/fnx_run MODEL ahead ref/long2.bin 700 1500 1",
    "args": {
@@ -32,10 +36,14 @@
     "FNX_READ_TAIL": "15",
     "FNX_DECODE_TIMING": "1",
     "FNX_AHEAD": "1",
-    "FNX_EXPERT_RAM_GIB": "3"
+    "FNX_EXPERT_RAM_GIB": "3",
+    "FNX_PAR_CAPTURE": "1",
+    "FNX_RING_DIRECT": "1"
    },
    "env2": {
-    "FNX_ARENA": "1"
+    "FNX_ARENA": "1",
+    "FNX_PAR_CAPTURE": "1",
+    "FNX_RING_DIRECT": "1"
    },
    "tool": "bin/fnx_run MODEL ahead ref/code1.bin 40 1500 2",
    "args": {

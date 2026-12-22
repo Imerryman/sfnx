@@ -29,10 +29,14 @@
     "FNX_ARENA": "1",
     "FNX_READ_TAIL": "15",
     "FNX_AHEAD": "0",
-    "FNX_DECODE_TIMING": "1"
+    "FNX_DECODE_TIMING": "1",
+    "FNX_PAR_CAPTURE": "1",
+    "FNX_RING_DIRECT": "1"
    },
    "env2": {
-    "FNX_ARENA": "1"
+    "FNX_ARENA": "1",
+    "FNX_PAR_CAPTURE": "1",
+    "FNX_RING_DIRECT": "1"
    }
   },
   "never": {
@@ -43,10 +47,14 @@
     "FNX_READ_TAIL": "15",
     "FNX_AHEAD": "1",
     "FNX_DECODE_TIMING": "1",
-    "FNX_AHEAD_MIN": "2"
+    "FNX_AHEAD_MIN": "2",
+    "FNX_PAR_CAPTURE": "1",
+    "FNX_RING_DIRECT": "1"
    },
    "env2": {
-    "FNX_ARENA": "1"
+    "FNX_ARENA": "1",
+    "FNX_PAR_CAPTURE": "1",
+    "FNX_RING_DIRECT": "1"
    }
   },
   "ahead": {
@@ -56,10 +64,14 @@
     "FNX_ARENA": "1",
     "FNX_READ_TAIL": "15",
     "FNX_AHEAD": "1",
-    "FNX_DECODE_TIMING": "1"
+    "FNX_DECODE_TIMING": "1",
+    "FNX_PAR_CAPTURE": "1",
+    "FNX_RING_DIRECT": "1"
    },
    "env2": {
-    "FNX_ARENA": "1"
+    "FNX_ARENA": "1",
+    "FNX_PAR_CAPTURE": "1",
+    "FNX_RING_DIRECT": "1"
    },
    "rec": true
   },
@@ -91,10 +103,14 @@
     "FNX_READ_TAIL": "15",
     "FNX_AHEAD": "1",
     "FNX_DECODE_TIMING": "1",
-    "FNX_AHEAD_MIN": "0"
+    "FNX_AHEAD_MIN": "0",
+    "FNX_PAR_CAPTURE": "1",
+    "FNX_RING_DIRECT": "1"
    },
    "env2": {
-    "FNX_ARENA": "1"
+    "FNX_ARENA": "1",
+    "FNX_PAR_CAPTURE": "1",
+    "FNX_RING_DIRECT": "1"
    },
    "tool": "bin/sample_test MODEL DRAFT VOCAB ref/open1.bin 600 24",
    "args": {
@@ -109,10 +125,14 @@
     "FNX_ARENA": "1",
     "FNX_READ_TAIL": "15",
     "FNX_AHEAD": "1",
-    "FNX_PREFILL": "1"
+    "FNX_PREFILL": "1",
+    "FNX_PAR_CAPTURE": "1",
+    "FNX_RING_DIRECT": "1"
    },
    "env2": {
-    "FNX_ARENA": "1"
+    "FNX_ARENA": "1",
+    "FNX_PAR_CAPTURE": "1",
+    "FNX_RING_DIRECT": "1"
    },
    "tool": "bin/fnx_run MODEL logits ref/code1.bin ref/lgr/llama_cuda_code1.lgr 5 /out/code1.lgr",
    "args": {
@@ -128,10 +148,14 @@
     "FNX_ARENA": "1",
     "FNX_READ_TAIL": "15",
     "FNX_AHEAD": "1",
-    "FNX_PREFILL": "1"
+    "FNX_PREFILL": "1",
+    "FNX_PAR_CAPTURE": "1",
+    "FNX_RING_DIRECT": "1"
    },
    "env2": {
-    "FNX_ARENA": "1"
+    "FNX_ARENA": "1",
+    "FNX_PAR_CAPTURE": "1",
+    "FNX_RING_DIRECT": "1"
    },
    "tool": "bin/fnx_run MODEL logits ref/edit1.bin ref/lgr/llama_cuda_edit1.lgr 5 /out/edit1.lgr",
    "args": {
@@ -174,11 +198,15 @@
    "env": {
     "FNX_ARENA": "1",
     "FNX_AHEAD": "1",
-    "FNX_BATCH_DRAFTS": "1"
+    "FNX_BATCH_DRAFTS": "1",
+    "FNX_PAR_CAPTURE": "1",
+    "FNX_RING_DIRECT": "1"
    },
    "env2": {
     "FNX_ARENA": "1",
-    "FNX_BATCH_DRAFTS": "1"
+    "FNX_BATCH_DRAFTS": "1",
+    "FNX_PAR_CAPTURE": "1",
+    "FNX_RING_DIRECT": "1"
    },
    "args": {
     "--max-context": "65536",
@@ -191,10 +219,14 @@
    "split": 36,
    "env": {
     "FNX_ARENA": "1",
-    "FNX_AHEAD": "1"
+    "FNX_AHEAD": "1",
+    "FNX_PAR_CAPTURE": "1",
+    "FNX_RING_DIRECT": "1"
    },
    "env2": {
-    "FNX_ARENA": "1"
+    "FNX_ARENA": "1",
+    "FNX_PAR_CAPTURE": "1",
+    "FNX_RING_DIRECT": "1"
    },
    "args": {
     "--max-context": "8192",
@@ -209,12 +241,16 @@
     "FNX_ARENA": "1",
     "FNX_AHEAD": "1",
     "FNX_BATCH_DRAFTS": "1",
-    "FNX_ARENA_CHURN": "1"
+    "FNX_ARENA_CHURN": "1",
+    "FNX_PAR_CAPTURE": "1",
+    "FNX_RING_DIRECT": "1"
    },
    "env2": {
     "FNX_ARENA": "1",
     "FNX_BATCH_DRAFTS": "1",
-    "FNX_ARENA_CHURN": "1"
+    "FNX_ARENA_CHURN": "1",
+    "FNX_PAR_CAPTURE": "1",
+    "FNX_RING_DIRECT": "1"
    },
    "args": {
     "--max-context": "65536",
