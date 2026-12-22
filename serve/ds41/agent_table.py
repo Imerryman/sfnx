@@ -48,7 +48,7 @@ for p in order:
         lines |= {"new tokens": get("new", 0), "first word, s": get("first"), "  9 in 10 within": get("first_p90"), "first text or call, s": get("seen"), "written": get("n", 0), "tok/s a stream": get("speed", 1),
                   "turn, s": get("turn"), "turn of 100 tokens, s": get("turn100"), "all, tok/s with reads": get("together", 1)}
     if any("work" in m for *_, m in cols): lines |= {"work, by tokens": get("work"), "work, by turns": get("work100")}
-    if any("fan_s" in m for *_, m in cols): lines |= {"sub-agents done, s": get("fan_s", 1), "then the first word, s": get("back_first")}
+    if any("fan_s" in m for *_, m in cols): lines |= {"sub-agents done, s": get("fan_s", 1), "  all, tok/s with reads": get("fan_rate", 1), "then the first word, s": get("back_first")}
     lines["longest pause, s"], lines["drafts kept"], lines["calls right"] = get("pause"), get("kept"), [f"{m['calls_right']}/{m['calls']}" for *_, m in cols]
     lines["errors"] = get("errors", 0)
     busy = [cards(d, m) for d, _, m in cols]

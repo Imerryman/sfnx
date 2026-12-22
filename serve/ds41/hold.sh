@@ -10,6 +10,7 @@
 # ends only when every card is back at 0 MiB. If this script dies, a pipe only it holds open closes, the container kills
 # itself (3 s, tested with kill -KILL) and the lock, an inherited descriptor, drops with the last process.
 # YIELD=1, for work that gives way: /out/yield appears as soon as somebody waits for the lock (served_steps.py and agent_bench.py stop there).
+# MOUNT=folder,... (read-only, at the same path), SHM=6g: for another model's tree.
 # SIDE=script: started beside the container, on the box itself, with the run's folder and the container's name; it is killed with the run.
 set -uo pipefail
 : "${BASE:=$HOME/sfnx-test/ds41-opus}" "${LOCK:=$HOME/sfnx-test/gpu-test.lock}" "${IMAGE:=sfnx-run:cuda12.9.1}" "${PREFIX:=/opt/sfnx-ds41-opus}"
@@ -37,6 +38,8 @@ cp "$work" "$out/work.sh"; cp "$here"/{env.sh,entry.sh,lib.sh} "$out/"
 printf '%s\n' "$name" "$build" "$limit" "$*" > "$out/args.txt"; (cd "$build" && sha256sum bin/* > "$out/bin.sha256")
 dev=(); for c in "${cards[@]}"; do dev+=(--device "nvidia.com/gpu=$c"); done
 envs=(); for e in "$@"; do envs+=(--env "$e"); done
+for m in ${MOUNT:+${MOUNT//,/ }}; do dev+=(--mount "type=bind,src=$m,dst=$m,readonly"); done
+[[ -n ${SHM:-} ]] && dev+=(--shm-size "$SHM")
 mkfifo "$out/ctl"
 docker run -i --rm --pull=never --name "$cname" --user "$(id -u):$(id -g)" --network none --entrypoint '' --runtime runc --init --stop-timeout 10 \
     --cap-drop ALL --cap-add SYS_NICE --security-opt no-new-privileges --pids-limit 2048 \

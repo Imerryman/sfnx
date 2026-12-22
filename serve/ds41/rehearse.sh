@@ -7,7 +7,7 @@
 # BUILD and BENCH are copies of what the run will use (BUILD without its programs is enough); every program in bin/ is stand_in.py. Prints
 # the stamp hold.sh asks for: put it in BENCH/rehearsed/ on the box. It names the work script and the client, so a change to either voids it.
 set -euo pipefail
-build=$(realpath "$1") bench=$(realpath "$2") work=$(realpath "$3") here=$(dirname "$(realpath "$0")") prefix=/opt/sfnx-ds41-opus
+build=$(realpath "$1") bench=$(realpath "$2") work=$(realpath "$3") here=$(dirname "$(realpath "$0")") prefix=${PREFIX:-/opt/sfnx-ds41-opus}
 run=$(mktemp -d "${TMPDIR:-/tmp}/rehearse.XXXXXX"); trap 'rm -rf "$run"' EXIT
 mkdir -p "$run/out" "$run/bin" "$build/bin" && chmod 777 "$run/out"
 cp "$work" "$run/out/work.sh"; cp "$here"/{env.sh,entry.sh,lib.sh} "$run/out/"

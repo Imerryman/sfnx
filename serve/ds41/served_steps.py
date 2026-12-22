@@ -2,18 +2,22 @@
 
 A step is a command line; it finds the server in SERVER_URL and the engine's log in SERVER_LOG. "SECONDS:command" gives it a limit (1800). Before
 each step it looks for /out/yield (hold.sh writes it when somebody else waits for the cards) and stops there. The server takes its settings from
-this process's environment, as serve_ab.py's does: MODEL, FNX_*, CONV_CACHE_MIB, FRONT_CPUS, SERVE_LIMIT. LABEL.ready exists while it answers."""
+this process's environment, as serve_ab.py's does: MODEL, FNX_*, CONV_CACHE_MIB, FRONT_CPUS, SERVE_LIMIT; CONFIG=file.json: from that service's own
+config instead. LABEL.ready exists while it answers."""
 import http.client, json, os, re, signal, subprocess, sys, time
 from pathlib import Path
 
 label, steps = sys.argv[1], sys.argv[2:]
 out, port = Path("/out"), int(os.environ.get("PORT", "8097"))
-cfg = json.loads(Path("serve/sfnx-ds41.json").read_text())
-cfg["args"] = ["--native", os.environ["MODEL"], "--max-context", os.environ.get("FNX_MAX_CTX", "262144"), "--spec", "5", "--lookup", "15",
-               "--conversation-cache-mib", os.environ.get("CONV_CACHE_MIB", "6144"), "--batch", os.environ.get("BATCH", "6")]
-cfg.update(log=str(out / f"{label}.engine.log"), port=port, host="127.0.0.1", exe=str(Path("bin/sfnx").resolve()),
-           tokenizer=str(Path("data/tokenizer-ds41").resolve()), cwd=str(Path.cwd()))
-cfg.pop("gpu", None)
+if "CONFIG" in os.environ:   # another model's service, as its config has it
+    cfg = json.loads(Path(os.environ["CONFIG"]).read_text())
+else:
+    cfg = json.loads(Path("serve/sfnx-ds41.json").read_text())
+    cfg["args"] = ["--native", os.environ["MODEL"], "--max-context", os.environ.get("FNX_MAX_CTX", "262144"), "--spec", "5", "--lookup", "15",
+                   "--conversation-cache-mib", os.environ.get("CONV_CACHE_MIB", "6144"), "--batch", os.environ.get("BATCH", "6")]
+    cfg.update(exe=str(Path("bin/sfnx").resolve()), tokenizer=str(Path("data/tokenizer-ds41").resolve()), cwd=str(Path.cwd()))
+    cfg.pop("gpu", None)
+cfg.update(log=str(out / f"{label}.engine.log"), port=port, host="127.0.0.1")
 (out / f"{label}.config.json").write_text(json.dumps(cfg, indent=1))
 (out / f"{label}.env").write_text("".join(f"{k}={v}\n" for k, v in sorted(os.environ.items()) if k.startswith(("FNX_", "CONV", "BATCH", "FRONT"))))
 

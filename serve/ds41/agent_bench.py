@@ -284,7 +284,7 @@ def main():
         took = time.monotonic() - t0
         s["a"].messages.append(dict(role="user", content="\n\n".join(f"Sub-agent {i + 1} reports: {str(x)[:900]}" for i, x in enumerate(reports))))
         back = s["a"].turn(phase)
-        return rows + [back], dict(fan=k, fan_s=took, back_first=back.get("first"), back_new=back.get("new"))
+        return rows + [back], dict(fan=k, fan_s=took, fan_rate=sum(r.get("n", 0) for r in rows) / took, back_first=back.get("first"), back_new=back.get("new"))
 
     for p in phases:
         if (out / "yield").exists():   # somebody waits for the cards
@@ -326,7 +326,7 @@ def main():
             line += (f"; {len(short)} short turns, medians: {num(m['new'], 0)} new, first {num(m['first'])} s (p90 {num(m['first_p90'])}), seen {num(m['seen'])}, {num(m['n'], 0)} written at "
                      f"{num(m['speed'], 1)} tok/s, turn {num(m['turn'])} s, of 100 tokens {num(m.get('turn100'))}")
         line += f"; total {num(m['together'], 1)} tok/s, reads included" + (f", work {m['work']:.2f} by tokens, {m['work100']:.2f} by turns" if "work" in m else "") + f"; longest pause {num(m['pause'])} s, {m['pauses']} over half a second; calls right {m['calls_right']} of {m['calls']}, cut off {m['cut']}"
-        if extra: line += f"; {extra['fan']} sub-agents done in {extra['fan_s']:.1f} s, then a's first word {num(extra['back_first'])} s"
+        if extra: line += f"; {extra['fan']} sub-agents done in {extra['fan_s']:.1f} s, {extra['fan_rate']:.1f} tok/s of all, reads included, then a's first word {num(extra['back_first'])} s"
         if bad: line += f"; FIRST ERROR {bad[0]['who']} {bad[0]['error'][:200]}"
         print(line, flush=True)
         with open(out / "summary.txt", "a") as f: f.write(line + "\n")

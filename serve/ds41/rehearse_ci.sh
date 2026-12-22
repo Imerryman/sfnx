@@ -12,5 +12,6 @@ cd "$(dirname "$0")/.."
 for w in work/*.sh; do ( bash mine/rehearse.sh tree bench "$w" > "$w.log" 2>&1; echo $? > "$w.rc" ) & done; wait
 bad=0; for w in work/*.sh; do echo "== $(basename "$w") rc=$(cat "$w.rc")"; cat "$w.log"; [[ $(cat "$w.rc") == 0 ]] || bad=1; done; exit $bad
 IN
+[[ -n ${PREFIX:-} ]] && sed -i "2i export PREFIX=$PREFIX" "$stage/scripts/ci-local.sh"   # where the runs mount this tree, if not at DeepSeek's place
 chmod +x "$stage/scripts/ci-local.sh"
 CI_REMOTE_EST_MIB=${CI_REMOTE_EST_MIB:-3072} ci-remote "$stage"

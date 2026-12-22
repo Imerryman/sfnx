@@ -2,7 +2,7 @@
 """stand_in.py: what rehearse.sh puts in the place of every program in bin/. No model and no card: it takes the same arguments, opens every file
 they name, wants every FNX_ setting to be one the sources know, and says what the scripts and the front end read. As sfnx it speaks the front
 end's protocol (front/test_parallel.py): six slots, a sentence and a tool call a request, a token every 10 ms."""
-import os, pathlib, queue, re, sys, threading, time
+import os, pathlib, queue, re, signal, sys, threading, time
 
 me, args = pathlib.Path(sys.argv[0]).name, sys.argv[1:]
 root = pathlib.Path(sys.argv[0]).absolute().parent.parent
@@ -115,6 +115,9 @@ def serve():
 
 
 if me == "sfnx": serve()
+elif me.startswith("sfnx_stage"):   # the second process of a service in two: there until its end
+    settings(os.environ)
+    signal.pause()
 elif me == "fnx_run": lab()
 else:
     settings(os.environ)
