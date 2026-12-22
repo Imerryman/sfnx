@@ -37,7 +37,8 @@ digits and `. _ / + -` only, as the unit's `ExecStart` takes it as is. The repos
 box's prod and the checks'.
 
 Engine arguments in the JSON: `--native` (the model's first shard), `--mtp` (the draft layer's runtime files),
-`--draft-vocab`, `--max-context`, `--spec` (draft tokens a round), `--lookup` (the longest n-gram draft), `--batch`
+`--draft-vocab` (the tokens the draft layer may propose: `data/draft_vocab_en.bin`, 40,525 of them, or
+`data/draft_vocab_code.bin`, 60,000 by their use in public code and documents), `--max-context`, `--spec` (draft tokens a round), `--lookup` (the longest n-gram draft), `--batch`
 (lanes), `--conversation-cache-mib`, `--vision`.
 
 The front end reads these keys and stops at start on any other, naming it: `exe`, `args`, `cwd`, `env`, `lib_dirs`,
