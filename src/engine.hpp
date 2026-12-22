@@ -151,6 +151,14 @@ public:
     bool can_pair_prompt() const;   // two whole 32-row windows before the next progress callback
     // rows to read before it: that pair, or all that is left (FNX_DS41_BULK_ROWS); 0: neither
     int prompt_segment(size_t left) const;
+    // read_to() for any lane. A half-read one may be read on or parked, mark and all; who would take it for whole (a window, a checkpoint, a copy to
+    // go on from) asks here first.
+    bool half_read(int lane) const { return lanes_[(size_t) lane].read_to > lane_pos(lane); }
+    void refuse_half_read(int lane, const char* what) const {
+        if (half_read(lane))
+            throw std::logic_error(std::string(what) + ": lane " + std::to_string(lane) + "'s prompt read was stopped at " + std::to_string(lane_pos(lane)) + " of " +
+                                   std::to_string(lanes_[(size_t) lane].read_to) + " tokens; it is good for reading on and nothing else");
+    }
     // A bulk read asks this before each chunk after its first (null: always yes). At a no, prefill() returns with what was started
     // read and committed: pos() says how far.
     std::function<bool()> bulk_go_on;

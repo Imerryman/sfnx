@@ -590,6 +590,10 @@ int Engine::state_card(int c) const {
 std::shared_ptr<Engine::SeqState> Engine::save_state(bool kv) {
     if (rec_on()) rec_line("X");
     if (!pending_.empty() || !rows_pending_.lanes.empty() || sync_rows_ || stage_busy()) throw std::runtime_error("save_state: a window is not committed");
+#if FNX_DS41
+    // A parked lane takes the mark of a stopped read along, and whoever loads it reads on. A checkpoint is for going on from as it is.
+    if (!kv) refuse_half_read(cur_, "save_state");
+#endif
     auto s = std::make_shared<SeqState>();
     s->tokens = history_;
     s->read_to = lanes_[(size_t) cur_].read_to;

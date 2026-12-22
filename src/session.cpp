@@ -349,6 +349,9 @@ void Session::park() {
 }
 
 std::shared_ptr<Engine::SeqState> Session::unload() {
+#if FNX_DS41
+    e_.refuse_half_read(lane_, "unload");
+#endif
     e_.use_lane(lane_);
     std::shared_ptr<Engine::SeqState> s = e_.save_state(true);
     e_.reset();
@@ -369,6 +372,9 @@ void Session::clone_from(const Session& donor, size_t upto) {
     if (this == &donor || lane_ == donor.lane_)
         throw std::runtime_error("session: clone_from onto its own lane");
     if (cache_ != donor.cache_) throw std::runtime_error("session: clone_from across different conversation caches");
+#if FNX_DS41
+    e_.refuse_half_read(donor.lane_, "clone_from");
+#endif
     const State* at = nullptr;
     for (const State& s : donor.live_.ckpts)
         if (s->tokens.size() <= upto && (!at || s->tokens.size() > (*at)->tokens.size())) at = &s;
