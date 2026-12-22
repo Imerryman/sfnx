@@ -1,10 +1,10 @@
 {
- "about": "what else the first stage could do: its experts split 6,6,4,4, its process on its cards' socket, the n-gram table in RAM, a fourth graph a window size; conversations taking turns with windows ahead and without; a 73k read beside a decoding lane by the lanes' share of the time",
+ "about": "what else the first stage could do: its experts split 6,6,4,4, its process on its cards' socket, a guess sent a layer at a time; conversations taking turns with windows ahead and without, and with a fourth graph a window size; a 73k read beside a decoding lane by the lanes' share of the time",
  "order": [
   "base",
   "ff64",
   "pin",
-  "ngram",
+  "cut1",
   "plain",
   "g4",
   "s10",
@@ -62,21 +62,11 @@
    "env2": {
     "FNX_ARENA": "1"
    },
-   "cpus": "0-17,36-53"
-  },
-  "ngram": {
-   "cards": 6,
-   "split": 36,
-   "env": {
-    "FNX_ARENA": "1",
-    "FNX_READ_TAIL": "15",
-    "FNX_AHEAD": "1",
-    "FNX_DECODE_TIMING": "1",
-    "FNX_NGRAM": "ram"
-   },
-   "env2": {
-    "FNX_ARENA": "1"
-   }
+   "cpus": "0-17,36-53",
+   "tests": [
+    "solo",
+    "lanes"
+   ]
   },
   "s10": {
    "cards": 6,
@@ -161,6 +151,23 @@
    },
    "tests": [
     "swap"
+   ]
+  },
+  "cut1": {
+   "cards": 6,
+   "split": 36,
+   "env": {
+    "FNX_ARENA": "1",
+    "FNX_READ_TAIL": "15",
+    "FNX_AHEAD": "1",
+    "FNX_DECODE_TIMING": "1",
+    "FNX_AHEAD_CUT": "1"
+   },
+   "env2": {
+    "FNX_ARENA": "1"
+   },
+   "tests": [
+    "solo"
    ]
   }
  }

@@ -23,6 +23,7 @@ import json
 import os
 from pathlib import Path
 import queue
+import random
 import signal
 import statistics
 import struct
@@ -272,20 +273,13 @@ def solo_row(r):
 
 
 def t_solo(e):
-    """One request at a time: a code edit and new code, greedy; new code and prose with prod's sampling."""
-    for name, ids, n, kw in (("edit1", prompt("edit1"), 640, {}), ("code1", prompt("code1"), 640, {}),
-                             ("code1s", prompt("code1"), 512, dict(PROD_SAMPLING, seed=7)), ("prose2", prompt("prose2"), 512, dict(PROD_SAMPLING, seed=11))):
-        for _ in range(2):
-            r = e.solo(ids, n, **kw)
+    """One request at a time: a code edit and new code, greedy, twice each; new code and prose with prod's sampling, three
+    seeds each (how fast a reply comes hangs on what it says, so one seed compares two texts)."""
+    for name, n, kws in (("edit1", 640, [{}] * 2), ("code1", 640, [{}] * 2), ("code1s", 512, [dict(PROD_SAMPLING, seed=x) for x in (7, 8, 9)]),
+                         ("prose2", 512, [dict(PROD_SAMPLING, seed=x) for x in (11, 12, 13)])):
+        for kw in kws:
+            r = e.solo(prompt(name.rstrip("s") if name == "code1s" else name), n, **kw)
             yield f"solo/{name}", solo_row(r), [r["tokens"]]
-
-
-def t_solo1(e):
-    """t_solo's four requests once each, longer (traces)."""
-    for name, ids, n, kw in (("edit1", prompt("edit1"), 640, {}), ("code1", prompt("code1"), 900, {}),
-                             ("code1s", prompt("code1"), 900, dict(PROD_SAMPLING, seed=7)), ("prose2", prompt("prose2"), 700, dict(PROD_SAMPLING, seed=11))):
-        r = e.solo(ids, n, **kw)
-        yield f"solo/{name}", solo_row(r), [r["tokens"]]
 
 
 def t_sampled(e):
@@ -394,6 +388,56 @@ def t_cancel(e):
     if a["finish"] != "cancel" or b["finish"] != "cancel" or again != want:
         raise RuntimeError(f"cancel: finishes {a['finish']} / {b['finish']}, the answer after {'the same' if again == want else 'CHANGED'}")
     yield "cancel", dict(decode_wall_ms=a["wall_ms"], read_wall_ms=b["wall_ms"], read_stopped_at=b["prompt"]), [again]
+
+
+def t_soak(e, seconds=240):
+    """Traffic: 1 to 6 requests at a time, 60 to 40,000 tokens long, greedy and sampled, one in four stopped part way; alone,
+    as solo requests. Then the same question as before: the same answer. No word from the engine for 60 s: a stall."""
+    rng = random.Random(5)
+    want = e.solo(prompt("code1"), 200)["tokens"]
+    levels = [rng.choice((1, 1, 2, 2, 3, 4, 6)) for _ in range(1 + seconds // 15)]
+    busy, order, tokens, solos, sent, stopped, gap, reading = {}, [], 0, 0, 0, 0, 0.0, 0.0
+    t0 = time.monotonic()
+
+    def ask():
+        n = rng.choice((60, 60, 700, 2500, 2500, 9000, 40000))
+        return cut(n, rng.randrange(100000)), rng.randrange(40, 400), dict(PROD_SAMPLING, seed=rng.randrange(1 << 30)) if rng.random() < 0.6 else {}
+
+    while (t := time.monotonic() - t0) < seconds or busy:
+        level = levels[int(t // 15)] if t < seconds else 0
+        if level == 1 and not busy:
+            ids, n, kw = ask()
+            tokens += len(e.solo(ids, n, stop_after=rng.randrange(1, 30) if rng.random() < 0.25 else None, **kw)["tokens"])
+            solos += 1
+            continue
+        while len(busy) < level:
+            slot = min(set(range(6)) - set(busy))
+            ids, n, kw = ask()
+            busy[slot] = dict(last=None, stop=rng.randrange(1, n) if rng.random() < 0.25 else None, n=0)
+            order.append(slot)
+            sent += 1
+            e.send(f"BGEN {slot} {n} {e.keys(kw)} {','.join(map(str, ids))}")
+        at, w = e.take(60)
+        if w[0] in ("PP", "T", "DONE"):
+            reading = at
+        elif w[0] == "BADM":
+            order.remove(int(w[1]))
+            if w[2] == "0":
+                del busy[int(w[1])]
+        elif w[0] == "BT":
+            b = busy[int(w[1])]
+            if b["last"] and reading < b["last"]:   # nobody read a prompt meanwhile
+                gap = max(gap, at - b["last"])
+            b["last"], b["n"], tokens = at, b["n"] + 1, tokens + 1
+            if b["n"] == b["stop"]:
+                e.send(f"BSTOP {w[1]}")
+                stopped += 1
+        elif w[0] == "BDONE":
+            del busy[int(w[1])]
+    again = e.solo(prompt("code1"), 200)["tokens"]
+    if again != want or order:
+        raise RuntimeError(f"soak: the answer after it {'the same' if again == want else 'CHANGED'}, never admitted: {order}")
+    yield "soak", dict(seconds=time.monotonic() - t0, batched=sent, solo=solos, stopped=stopped, tokens=tokens, lane_gap_max_ms=1e3 * gap), [again]
 
 
 def t_panel(e):

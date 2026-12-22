@@ -1,9 +1,14 @@
 {
- "about": "is it right: sampled output with windows ahead against plain sampling (sample_test), the same seeds with guesses, with none and on plain windows, the front end's clients and engines that go away, and the coding check's answers",
+ "about": "is it right: the same seeds with guesses, with none and on plain windows, the logits against llama.cpp's (ref/lgr, made with ref/fnx_logref), lanes together against each alone (batch_test), four minutes of traffic, the front end's clients and engines that go away, the coding check's answers, and sampled output with windows ahead against plain sampling (sample_test)",
  "order": [
   "plain",
   "never",
   "ahead",
+  "exact",
+  "kl-code1",
+  "kl-edit1",
+  "batch",
+  "soak",
   "six",
   "four",
   "panel-six",
@@ -113,6 +118,93 @@
     "--max-context": "32768",
     "--batch": "1"
    }
+  },
+  "kl-code1": {
+   "cards": 6,
+   "split": 36,
+   "env": {
+    "FNX_ARENA": "1",
+    "FNX_READ_TAIL": "15",
+    "FNX_AHEAD": "1",
+    "FNX_PREFILL": "1"
+   },
+   "env2": {
+    "FNX_ARENA": "1"
+   },
+   "tool": "bin/fnx_run MODEL logits ref/code1.bin ref/lgr/llama_cuda_code1.lgr 5 /out/code1.lgr",
+   "args": {
+    "--max-context": "65536",
+    "--batch": "1"
+   }
+  },
+  "kl-edit1": {
+   "cards": 6,
+   "split": 36,
+   "env": {
+    "FNX_ARENA": "1",
+    "FNX_READ_TAIL": "15",
+    "FNX_AHEAD": "1",
+    "FNX_PREFILL": "1"
+   },
+   "env2": {
+    "FNX_ARENA": "1"
+   },
+   "tool": "bin/fnx_run MODEL logits ref/edit1.bin ref/lgr/llama_cuda_edit1.lgr 5 /out/edit1.lgr",
+   "args": {
+    "--max-context": "65536",
+    "--batch": "1"
+   }
+  },
+  "soak": {
+   "cards": 6,
+   "split": 36,
+   "env": {
+    "FNX_ARENA": "1",
+    "FNX_READ_TAIL": "15",
+    "FNX_AHEAD": "1",
+    "FNX_DECODE_TIMING": "1",
+    "FNX_READ_DECODE_SHARE": "0.15"
+   },
+   "env2": {
+    "FNX_ARENA": "1"
+   },
+   "tests": [
+    "soak"
+   ]
+  },
+  "batch": {
+   "cards": 6,
+   "split": 36,
+   "env": {
+    "FNX_ARENA": "1",
+    "FNX_AHEAD": "1",
+    "FNX_BATCH_DRAFTS": "1"
+   },
+   "env2": {
+    "FNX_ARENA": "1",
+    "FNX_BATCH_DRAFTS": "1"
+   },
+   "args": {
+    "--max-context": "65536",
+    "--batch": "6"
+   },
+   "tool": "bin/batch_test MODEL DRAFT VOCAB 64 ref/long2.bin ref/code1.bin ref/long2.bin"
+  },
+  "exact": {
+   "cards": 6,
+   "split": 36,
+   "env": {
+    "FNX_ARENA": "1",
+    "FNX_AHEAD": "1"
+   },
+   "env2": {
+    "FNX_ARENA": "1"
+   },
+   "args": {
+    "--max-context": "8192",
+    "--batch": "1"
+   },
+   "tool": "bin/fnx_run MODEL ahead ref/long2.bin 700 3000 5"
   }
  }
 }
