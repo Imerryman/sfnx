@@ -87,6 +87,7 @@ void Engine::stages_init() {
     slot_host_.assign((size_t) ns, SlotHost{});
     for (SlotHost& h : slot_host_) {
         h.R0 = halloc<float>((size_t) MAXT * ROW_W);
+        h.ple = halloc<float>((size_t) MAXT * N);
         h.ctl = halloc<int>(2);
         h.seq = halloc<int>(1);
         h.bv = halloc<float>((size_t) NCARD * MAXT);
@@ -272,7 +273,7 @@ Engine::StageWin& Engine::stage_launch(StageKind kind, const std::vector<int>& l
     arena_churn();
     const auto t0 = std::chrono::steady_clock::now();
     SlotHost& H = slot_host_[(size_t) slot];
-    h_.R0 = H.R0;   // the model's embed_into writes the rows here; stage 0's part uploads them
+    h_.R0 = H.R0, h_.ple = H.ple;   // the model's embed_into writes the rows here; stage 0's part uploads them
     StageWin w;
     w.kind = kind, w.slot = slot, w.lanes = lanes, w.counts = counts, w.tokens = tokens, w.t0 = t0;
     if (kind == SW_VERIFY) {
@@ -496,7 +497,7 @@ void Engine::stage_part(StageWin& w, int s) {
     // ---- end ds41 WP5b
     SlotHost& H = slot_host_[(size_t) w.slot];
     const int T = (int) w.tokens.size();
-    h_.R0 = H.R0;
+    h_.R0 = H.R0, h_.ple = H.ple;
     // FNX_NGRAM=disk on a verify: the token rows up, the n-gram rows read after the launch (verify's late path)
     const bool late = s == 0 && w.kind == SW_VERIFY && ngram_late();
     const unsigned tag = (unsigned) w.ctl[1];

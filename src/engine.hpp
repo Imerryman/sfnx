@@ -371,6 +371,7 @@ private:
         float* bv = nullptr;                   // [NCARD][MAXT] each row's best logit and token on each card
         int* bi = nullptr;
         unsigned* err = nullptr;               // [NCARD] each card's error word
+        float* ple = nullptr;                  // and their PLE rows (Flash-Next's): the window before may not have uploaded its own yet
     };
     std::unique_ptr<PipeSched> sched_;         // tickets, their lanes and slots (null without stages)
     std::vector<StageWin> wins_;               // [stage_slots()]: the window in each slot
