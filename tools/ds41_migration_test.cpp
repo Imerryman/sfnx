@@ -33,9 +33,9 @@ using fnx::tier::Swap;
 constexpr int mx = 17;
 constexpr size_t mx_unit = size_t(N) * mx;
 constexpr int card_count = FNX_NCARD;
-constexpr int cut = card_count == 6 ? 27 : NL;
-constexpr std::array<int, card_count == 6 ? 4 : 2> layers =
-#if FNX_NCARD == 6
+constexpr int cut = card_count > 4 ? L0_DEFAULT : NL;
+constexpr std::array<int, (card_count > 4 ? 4 : 2)> layers =
+#if FNX_NCARD > 4
     {1, 2, 29, 31};
 #else
     {1, 2};
@@ -58,8 +58,9 @@ const Plan& test_plan() {
         const auto main = read_layout(dir + "unsloth-UD-Q4_K_XL.txt");
         const auto engram = read_layout(dir + "maya-engram-Q6_K.txt");
         const auto draft = read_layout(dir + "dspark-BF16.txt");
-        const auto base = plan(main, &engram, &draft, stages_for(card_count, L0_DEFAULT));
-        const int owner = card_count == 6 ? 5 : 1;
+        const auto base = plan(main, &engram, &draft, stages_for(card_count, L0_DEFAULT),
+                               card_count == 8 ? example_eight_cards() : std::vector<Card>{});
+        const int owner = card_count == 8 ? 0 : card_count == 6 ? 5 : 1;
         const auto load = load_plan(base, main, 4096, 6, {}, owner, 72 << 20);
         const auto& before = base.cards[owner];
         const auto& after = load.model.cards[owner];
@@ -407,7 +408,7 @@ struct Fixture {
         require(Workspace::allocations == heap_before && Workspace::live == 1, "migration workspace grew");
         require(actual->residents() == baseline->residents() && plan.resident == baseline->residents(), "residency mismatch");
         require(copies.moves - move_before == expected_copies, "weight copy count");
-        require(copies.tables - table_before == 3 * (4 * dirty[0] + 2 * dirty[1]), "more than one publication per changed card");
+        require(copies.tables - table_before == 3 * (4 * dirty[0] + (card_count - 4) * dirty[1]), "more than one publication per changed card");
         verify();
         std::fill(heat.begin(), heat.end(), 0);
     }
@@ -498,6 +499,23 @@ void parity() {
 #ifndef FNX_DS41_MIGRATION_GPU
 void allocation_failures() {
     const auto plan = test_plan();
+    if (card_count == 8) {
+        auto oversized = plan;
+        // Cover all 40 layers and 72 blocks per stage, but exceed the publication mask.
+        oversized.stages.back().hi = NL - 1;
+        StagePlan extra;
+        extra.lo = NL - 1;
+        extra.hi = NL;
+        extra.card0 = 8;
+        extra.ncard = 1;
+        oversized.stages.push_back(extra);
+        CardPlan ninth;
+        ninth.stage = 2;
+        ninth.fb1 = FFB;
+        ninth.expert = EXPERT_BYTES;
+        oversized.cards.push_back(ninth);
+        require_error([&] { Migration::bytes_for(oversized); }, "nine-card staging accepted");
+    }
     for (auto mode : {Workspace::no_heap, Workspace::no_pin, Workspace::bad_alignment}) {
         Workspace::mode = mode;
         require_error([&] { Migration m(plan, Workspace::allocate, Workspace::release); }, "failed staging accepted");
@@ -535,6 +553,7 @@ int main() {
         transaction_failure(5, -1);  // demotion on the second card, after a completed overwrite
         transaction_failure(4, -1);  // promotion down, after promotion GU
         transaction_failure(-1, 2);  // second publication copy
+        if (card_count == 8) transaction_failure(-1, 24);  // final table on logical card 7
         require(Workspace::live == 0, "failed Model teardown leaked staging");
 #endif
         std::printf("PASS: DS41 migration on %d logical cards\n", card_count);

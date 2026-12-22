@@ -1,6 +1,6 @@
 // ds41's first kernels (src/ds41_kernels.*) on one card against the CPU reference (src/ds41_ref.hpp), on random inputs at
 // 1, 2, 7, 16 and 64 rows and at the FF slices of ds41::plan's cards for the build's count (4 cards: one stage, FF blocks
-// 26/26/10/10; 6 cards: that stage and 36/36):
+// 26/26/10/10; 6 cards: that stage and 36/36; 8 cards: the 4x32 + 4x16 example):
 //   make FNX_MODEL=ds41 FNX_NCARD=4 bin/ds41_kern_test && bin/ds41_kern_test
 // Every check states its bar where it is made, from the kernel's numerics: f32 sums in another order than the
 // reference's, q8_1 activations into the quantized matrices, fast-math exp and rsqrt. The quantized paths are also held
@@ -938,7 +938,8 @@ std::vector<Card> plan_cards() {
     const fnx::Layout us = fnx::read_layout(dir + "unsloth-UD-Q4_K_XL.txt");
     const fnx::Layout me = fnx::read_layout(dir + "maya-engram-Q6_K.txt");
     const fnx::Layout ds = fnx::read_layout(dir + "dspark-BF16.txt");
-    const K::Plan p = K::plan(us, &me, &ds, K::stages_for(fnx::NCARD, K::L0_DEFAULT));
+    const K::Plan p = K::plan(us, &me, &ds, K::stages_for(fnx::NCARD, K::L0_DEFAULT),
+                              fnx::NCARD == 8 ? K::example_eight_cards() : std::vector<K::Card>{});
     std::vector<Card> c;
     for (const K::CardPlan& k : p.cards) c.push_back({k.stage, k.fb0, k.fb1});
     return c;

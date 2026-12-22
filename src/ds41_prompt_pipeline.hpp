@@ -7,6 +7,13 @@
 #include <vector>
 
 namespace fnx::ds41 {
+inline bool staged_prompt_pool(bool cpu_pool, int prefix) {
+    const bool staged_pool = (NCARD == 6 || NCARD == 8) && cpu_pool && !prefix;
+    if (NCARD == 8 && (!staged_pool || env_int("FNX_TIER_ADMIT", 1) != 0))
+        throw std::runtime_error("ds41: 4+4 requires the full frozen CPU pool");
+    return staged_pool;
+}
+
 inline bool prompt_pipeline_option(bool full_pool) {
     const auto mode = env_int("FNX_DS41_PROMPT_PIPELINE", 0);
     if (!mode) return false;
@@ -14,18 +21,31 @@ inline bool prompt_pipeline_option(bool full_pool) {
     if (mode != 1 || !full_pool || env_int("FNX_TIER_ADMIT", 1) != 0 ||
         env_int("FNX_DS41_ADMIT_OVERLAP", 0) || (path && std::strcmp(path, "simple")) ||
         env_int("FNX_GRAPH_SLOTS", 3) < 2)
-        throw std::runtime_error("FNX_DS41_PROMPT_PIPELINE: need 1, six-card frozen CPU, ordinary prefill, no overlap hook, >=2 graphs");
+        throw std::runtime_error("FNX_DS41_PROMPT_PIPELINE: need 1, staged frozen CPU, ordinary prefill, no overlap hook, >=2 graphs");
     return true;
 }
 
 // Loader only, before any scheduler lookup. Both stages() and stage_slots()
 // cache their first result. An explicit FNX_STAGES still takes precedence.
 inline const StageTable& prompt_stage_table(bool pipeline) {
-    stages_default() = NCARD == 6 ? "0-3:0-27,4-5:27-40" : "";
+    stages_default() = NCARD == 8 ? "0-3:0-27,4-7:27-40" : NCARD == 6 ? "0-3:0-27,4-5:27-40" : "";
     const auto& table = stages();
     if (pipeline && (table.n != 2 || stage_slots() < 2))
         throw std::runtime_error("ds41: prompt pipeline requires two stages and at least two slots");
     return table;
+}
+
+inline int prompt_stage_cut(const StageTable& t) {
+    if (NCARD == 8) {
+        if (t.n != 2 || t.st[0].nc != 4 || t.st[1].nc != 4 || t.st[0].hi != L0_DEFAULT)
+            throw std::runtime_error("ds41: eight cards need 4+4 stages split at layer 27");
+    } else if (NCARD == 6) {
+        if (t.n != 2 || t.st[0].nc != 4 || t.st[1].nc != 2 || t.st[0].hi < 21)
+            throw std::runtime_error("ds41: six cards need 4+2 stages with L0 in 21..39 (source-20 transport)");
+    } else if (NCARD != 4 || t.on()) {
+        throw std::runtime_error("ds41: need four cards or two supported stages");
+    }
+    return t.on() ? t.st[0].hi : L0_DEFAULT;
 }
 
 // The server explicitly opts into one additional full window between

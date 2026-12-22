@@ -1,4 +1,5 @@
 #include "ds41_prompt_pipeline.hpp"
+#include "ds41_four_plus_four.hpp"
 #include "ds41_runtime.hpp"
 #include "ds41_engram_readers.hpp"
 #include "ds41_routed_tiles.hpp"
@@ -52,12 +53,45 @@ constexpr int MPOL_DEFAULT_ = 0, MPOL_PREFERRED_ = 1;
 int device_node(int dev) {
     char bus[64] = {};
     if (cudaDeviceGetPCIBusId(bus, sizeof bus, dev) != cudaSuccess) return -1;
+    if constexpr (NCARD == 8) {
+        if (!std::memchr(bus, 0, sizeof bus)) return -1;
+        return eight_pci_node(bus, [](const std::string& path) {
+            std::ifstream in(path);
+            int node;
+            if (!(in >> node)) return -1;
+            in >> std::ws;
+            return in.eof() ? node : -1;
+        });
+    }
     unsigned dom = 0, b = 0, d = 0, f = 0;
     if (std::sscanf(bus, "%x:%x:%x.%x", &dom, &b, &d, &f) != 4) return -1;
     char id[32]; std::snprintf(id, sizeof id, "%04x:%02x:%02x.%x", dom & 0xffffu, b, d, f);
     std::ifstream in(std::string("/sys/bus/pci/devices/") + id + "/numa_node"); int n = -1;
     return (in >> n) ? n : -1;
 }
+struct CudaInventory {
+    int count() const {
+        int n = 0;
+        check(cudaGetDeviceCount(&n), "ds41: visible GPUs");
+        return n;
+    }
+    V100Info info(int k) const {
+        cudaDeviceProp p{};
+        check(cudaGetDeviceProperties(&p, k), "ds41: CUDA device identity");
+        return {gpu_uuid(p.uuid.bytes), p.name, p.major, p.minor, device_node(k), p.totalGlobalMem};
+    }
+    bool peer(int a, int b) const {
+        int supported = 0;
+        check(cudaDeviceCanAccessPeer(&supported, a, b), "ds41: CUDA peer access");
+        return supported != 0;
+    }
+    std::pair<size_t, size_t> memory(int k) const {
+        size_t available = 0, total = 0;
+        check(cudaSetDevice(k), "ds41: memory preflight device");
+        check(cudaMemGetInfo(&available, &total), "ds41: memory preflight");
+        return {available, total};
+    }
+};
 // the calling thread's memory policy: preferred `node` (page cache it faults in lands there), or the default for -1.
 // Docker's seccomp refuses set_mempolicy without CAP_SYS_NICE; the caller reports that and relies on the CPUs.
 bool prefer_node(int node) {
@@ -360,8 +394,9 @@ std::shared_ptr<Runtime> make_runtime(const Gguf& g, int prefix) {
     const char* cold = std::getenv("FNX_DS41_COLD");
     const bool cpu_pool = pool_enabled();
     // Also guard direct callers that supply an already constructed Gguf.
-    const int prompt_rows = prompt_width_option(NCARD == 6 && cpu_pool && !prefix);
-    const bool pipeline = prompt_pipeline_option(NCARD == 6 && cpu_pool && !prefix);
+    const bool staged_pool = staged_prompt_pool(cpu_pool, prefix);
+    const int prompt_rows = prompt_width_option(staged_pool);
+    const bool pipeline = prompt_pipeline_option(staged_pool);
     const bool pack8 = pack8_option(cpu_pool && !prefix, std::getenv("FNX_DS41_PREFILL"));
     const int tile = routed_tile_from_env(cpu_pool && !prefix);
     const bool index_prefix = ds41_attn::index_prefix_option();
@@ -405,24 +440,23 @@ std::shared_ptr<Runtime> make_runtime(const Gguf& g, int prefix) {
     const char* draft_device = std::getenv("FNX_DSPARK_DEVICE");
     if (prefix && (draft_path || draft_device)) throw std::runtime_error("ds41: the prefix checker has no DSpark source");
     // ds41 WP9d: the loader and shared scheduler use exactly the same cut.
-    int cut=L0_DEFAULT;
-    if(!prefix){
-        const auto& t=prompt_stage_table(pipeline);
-        if(NCARD==6){
-            if(t.n!=2||t.st[0].nc!=4||t.st[1].nc!=2||t.st[0].hi<21)
-                throw std::runtime_error("ds41: six cards need 4+2 stages with L0 in 21..39 (source-20 transport)");
-            cut=t.st[0].hi;
-        }else if(NCARD!=4||t.on())throw std::runtime_error("ds41: full Engine supports four cards or six as 4+2 stages");
+    const int cut = prefix ? L0_DEFAULT : prompt_stage_cut(prompt_stage_table(pipeline));
+    const int owner = dspark_owner(draft_device, draft_path != nullptr, NCARD, NCARD == 4 ? 0 : 4);
+    CudaInventory devices8;
+    std::vector<Card> inventory;
+    if (NCARD == 8) {
+        inventory = checked_islands(std::getenv("CUDA_VISIBLE_DEVICES"), devices8);
     }
-    const int owner = dspark_owner(draft_device, draft_path != nullptr, NCARD, NCARD == 6 ? 4 : 0);
     Layout dl;
     if (draft_path) {
         r->draft_model = std::make_unique<Gguf>(draft_path);
         dl = layout_of(*r->draft_model);
     }
-    auto p=plan(ml,&el,r->draft_model?&dl:nullptr,stages_for(prefix?4:NCARD,cut));
+    auto p=plan(ml,&el,r->draft_model?&dl:nullptr,stages_for(prefix?4:NCARD,cut),inventory);
     if (prefix) p=prefix_plan(p,g,prefix,int(env_int("FNX_DS41_RANGE_CUT",0)),env_int("FNX_DS41_RANGE_ONE",0)!=0);
-    if (owner >= 0) {
+    if (NCARD == 8) {
+        reserve_eight(p, devices8);
+    } else if (owner >= 0) {
         int visible = 0;
         check(cudaGetDeviceCount(&visible), "DSpark visible devices");
         if (visible < int(p.cards.size())) throw std::runtime_error("ds41: DSpark needs the complete target CUDA device set");
@@ -437,7 +471,7 @@ std::shared_ptr<Runtime> make_runtime(const Gguf& g, int prefix) {
     }
     // Pinned mappings and graph executables consume VRAM outside the loader arena.
     const size_t target_headroom = size_t(prefix ? 256 : 1024) << 20;
-    for (auto& c : p.cards) {
+    if (NCARD != 8) for (auto& c : p.cards) {
         if (c.usable <= target_headroom) throw std::runtime_error("ds41: insufficient target headroom on logical CUDA " + std::to_string(c.dev));
         c.usable -= target_headroom;
     }
