@@ -186,6 +186,7 @@ double Engine::stage_capture(StageKind kind, size_t gi, const std::vector<int>& 
             ck(cudaMemcpy(b.seg_ctl[gi], sctl.data(), sctl.size() * sizeof(const int*), cudaMemcpyHostToDevice), "segment ctl");
             ck(cudaMemcpy(b.seg_row0[gi], srow0.data(), srow0.size() * sizeof(int), cudaMemcpyHostToDevice), "segment rows");
         }
+        ck(cudaStreamSynchronize(0), "tables");   // staged is not arrived, and b.st does not wait for the default stream
     }
     const auto place = [&](CardBuf& b) -> CardBuf::GraphSlot& { return (win ? b.win_graphs : b.batch_graphs)[gi]; };
     try {

@@ -66,6 +66,7 @@ void DsBlockSource::init(){
     check(cudaMemset(zero_,0,DS_ROWS*4),"DSpark penalty counts");
     std::vector<float> pen(DS_ROWS*3);for(int i=0;i<DS_ROWS;++i)pen[i*3]=1;
     check(cudaMemcpy(pen_,pen.data(),pen.size()*4,cudaMemcpyHostToDevice),"DSpark penalties");
+    check(cudaStreamSynchronize(0),"DSpark tables");   // (the drafts' streams do not wait for the default one, these came by it)
     check(cudaHostAlloc(&reqs_host_,DS_LANES*sizeof(DsReq),cudaHostAllocPortable),"DSpark request staging");
 }
 DsBlockSource::~DsBlockSource() {

@@ -272,6 +272,7 @@ void dspark_prepare(const DsScratch& s) {
     cu(cudaMemset(s.tok, 0, DS_LANES * sizeof(int)), "zeroing the tokens");
     hc_prepare(s.hc);
     hc_prepare(s.hc_solo);
+    cu(cudaStreamSynchronize(0), "zeros of the draft's scratch");
     ds41_attn::init();
 }
 
@@ -638,6 +639,7 @@ DsparkDev::DsparkDev(const Gguf& ds, const Gguf& main, bool keep_q8, bool mx_spl
     w.embd = raw(emb);
     w.ffs = FF;
     w.mx_split = mx_split;
+    cu(cudaStreamSynchronize(0), "the draft's weights");   // (copied from pageable memory: staged is not arrived)
 }
 
 }  // namespace fnx::ds41
