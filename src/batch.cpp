@@ -68,7 +68,7 @@ BatchDecoder::BatchDecoder(Engine& e, int K, int lookup_k, std::vector<int> eos,
     if (LK_ < 0 || LK_ + 1 > MAXT) throw std::runtime_error("batch decoder: lookup drafts must be 0.." + std::to_string(MAXT - 1));
     // as Session::generate reads them: whole numbers, a bad value an error here (at start) rather than read as on
     pen_drafts_ = env_int("FNX_DRAFT_PEN", 1) != 0;
-    samp_drafts_ = env_int("FNX_DRAFT_SAMPLE", 1) != 0;
+    draft_t_ = draft_sample();
     // FNX_BATCH_FIXED=k (sweeps): every lane gets min(k, what it has on offer) drafts, no plan and no exploring
     const long long fixed = env_int("FNX_BATCH_FIXED", -1);
     if (fixed < -1 || fixed + 1 > MAXT) throw std::runtime_error("FNX_BATCH_FIXED: -1 (the plan) or 0.." + std::to_string(MAXT - 1));
@@ -97,7 +97,7 @@ void BatchDecoder::fit(const std::vector<BatchLane*>& lanes) {
 
 int BatchDecoder::draft_one(BatchLane& L, int T, bool from_main, int src_row, const std::vector<int>& toks, int pos0,
                             const std::vector<int>& pen_seq, Dist& q) {
-    const bool pen = pen_drafts_ && penalizes(L.s), samp = samp_drafts_ && L.s.temperature > 0.f;
+    const bool pen = pen_drafts_ && penalizes(L.s), samp = draft_t_ > 0.0 && L.s.temperature > 0.f;
     Engine::Penalties::Row row;
     if (pen) row = penalty_row(pen_seq, L.s);
     int d = e_.draft(T, from_main, src_row, toks, pos0, pen ? &row : nullptr, samp);
@@ -105,7 +105,7 @@ int BatchDecoder::draft_one(BatchLane& L, int T, bool from_main, int src_row, co
     q = Dist{};
     if (samp) {
         std::uniform_real_distribution<double> unif(0.0, 1.0);
-        q = make_dist(e_.last_draft_cands, L.s);
+        q = draft_dist(e_.last_draft_cands, L.s, draft_t_);
         d = draw(q, unif(L.rng));
     }
     return d;

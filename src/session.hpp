@@ -45,6 +45,10 @@ struct Dist {
     double prob(int id) const;
 };
 Dist make_dist(const std::vector<std::pair<float, int>>& cand, const Sampling& s);
+// FNX_DRAFT_SAMPLE=x: a sampled reply's drafts are drawn from the draft layer's distribution at x times the reply's
+// temperature (draft_dist; 1, the default), or are its argmax (0). A draft layer is less sure than the model it drafts for
+double draft_sample();
+Dist draft_dist(const std::vector<std::pair<float, int>>& cand, Sampling s, double x);
 int draw(const Dist& d, double u);
 // n-gram lookup drafts: the tokens after the latest earlier place of ctx's last 3 tokens, if the first of them is d1
 // (d1 < 0: whatever it is), as many as the match is long (the 3 tokens and how far before them the two places still

@@ -83,6 +83,17 @@ Dist make_dist(const std::vector<std::pair<float, int>>& cand, const Sampling& s
     return d;
 }
 
+double draft_sample() {
+    const double x = env_num("FNX_DRAFT_SAMPLE", 1.0);
+    if (!(x >= 0.0 && x <= 1.0)) throw std::runtime_error("FNX_DRAFT_SAMPLE: 0 to 1, got " + std::to_string(x));
+    return x;
+}
+
+Dist draft_dist(const std::vector<std::pair<float, int>>& cand, Sampling s, double x) {
+    s.temperature = (float) (s.temperature * x);
+    return make_dist(cand, s);
+}
+
 int draw(const Dist& d, double u) {
     double cum = 0.0;
     for (size_t i = 0; i < d.ids.size(); ++i) {
@@ -444,11 +455,12 @@ Finish Session::generate(int max_new, const Sampling& s, const std::function<voi
     int produced = 0;   // this call's tokens (st may carry an earlier call's)
     check_sampling(s);
     const bool penalize = penalizes(s);
-    // When sampling, MTP drafts are drawn from the draft head's own distribution at s (FNX_DRAFT_SAMPLE=0: its argmax),
-    // with s's penalties applied to its logits (FNX_DRAFT_PEN=0: without). Either way the output's distribution is the
+    // When sampling, MTP drafts are drawn from the draft head's own distribution at s (draft_sample), with s's penalties
+    // applied to its logits (FNX_DRAFT_PEN=0: without). Whatever they are drawn from, the output's distribution is the
     // model's: the verify accepts a draft with min(1, p / q) and otherwise draws from max(0, p - q)
     const bool pen_drafts = penalize && env_int("FNX_DRAFT_PEN", 1) != 0;
-    const bool samp_drafts = sample && env_int("FNX_DRAFT_SAMPLE", 1) != 0;
+    const double draft_t = sample ? draft_sample() : 0.0;
+    const bool samp_drafts = draft_t > 0.0;
     // The MTP chain's length follows acceptance: per chain position, how often a draft that got there stood (decayed,
     // so it follows the text), and each round the length 1..K with the most tokens expected per ms. A round costs about
     // ROUND_MS, a verify row DRAFT_ROW_MS more and a draft call after d1 DRAFT_CALL_MS (Q4, lab, 2026-10-25, prose with
@@ -507,7 +519,7 @@ Finish Session::generate(int max_new, const Sampling& s, const std::function<voi
         st.draft_ms += e_.last_draft_ms, st.draft_gpu_ms += e_.last_draft_gpu_ms, ++st.draft_calls;
         q = Dist{};
         if (samp_drafts) {
-            q = make_dist(e_.last_draft_cands, s);
+            q = draft_dist(e_.last_draft_cands, s, draft_t);
             d = draw(q, unif(rng));
         }
         return d;
