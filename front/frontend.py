@@ -472,7 +472,10 @@ def literal_tags(controls) -> dict[str, str]:
     first, as the tokenizer matches them: a literal inside a longer one is not marked before it."""
     tags = {**LITERAL_TAGS, **{c: chr(CONTROL_MARK0 + k) for k, c in enumerate(c for c in controls
                                                                                 if c not in LITERAL_TAGS)}}
-    return LiteralTags(sorted(tags.items(), key=lambda t: -len(t[0])))
+    tags = dict(sorted(tags.items(), key=lambda t: -len(t[0])))
+    marks = set(tags.values())
+    # A literal with a mark in it may only come to be as another one is replaced: such a pack is gone through one by one.
+    return tags if any(c in marks for tag in tags for c in tag) else LiteralTags(tags)
 
 
 def _mark(text: str, tags: dict[str, str] = LITERAL_TAGS) -> str:
@@ -555,7 +558,7 @@ def mark_think_literals(messages: list[dict], tools: list[dict] | None, tags: di
     if not _has_tag(messages, tags) and not _has_tag(tools, tags):
         return messages, tools, False
     out = []
-    own = LiteralTags((t, v) for t, v in tags.items() if t not in TOOL_LITERAL_TAGS)     # what an assistant message keeps as written
+    own = type(tags)((t, v) for t, v in tags.items() if t not in TOOL_LITERAL_TAGS)     # what an assistant message keeps as written
     for m in messages:
         m = dict(m)
         content = m.get("content")
