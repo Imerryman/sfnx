@@ -94,23 +94,25 @@ for four cards like the first's, on all of the second socket's cores:
     run.sh long8  45 TREE eight --only eight-deep,eight-soak,eight-front
 
 `links`, `links-last`: every pair in a stage about 1 us a hop, as on six cards (0.9 behind one switch, 1.1 across the
-two); a pair without peer access fails at once. `second-alone` is the four-card engine on the second socket by itself: new
-cards that are well give the four-card figures of the first (`four8`). Before that, new cards want their whole VRAM behind BAR1 (`nvidia-smi -q
--d MEMORY`) and `OK` between all four in `nvidia-smi topo -p2p w`.
+two); a pair without peer access fails at once. `second-alone` is the four-card engine on the second socket by itself:
+new cards that are well give the four-card figures of the first (`four8`). Before that, new cards want their whole VRAM
+behind BAR1 (`nvidia-smi -q -d MEMORY`) and `OK` between all four in `nvidia-smi topo -p2p w`.
 
-**The cut.** 26, by `bin/split_plan`: up to 27 layers the first stage's cards hold even shares of its experts (5,5,5,5 of
-20 blocks); from 28 its 16 GB cards are short, the shares are 6,6,4,4, and the 32 GB cards do a fifth more of every
-layer's expert work than an even share. The last stage's are even at any cut from 22. Every expert fits in VRAM. The first
-stage has 4,155 K/V pages of its own at 26 (2,860 at 27, 5,450 at 25), the last 7,384; six conversations of 200k tokens
-take 6,765, and what is missing the coldest experts lend. By the six cards' timings the stages would be even near 30 for
-decoding, as the last one also runs the head and every lane's draft calls (3 to 5 ms a window), and near 25 for long
-prompts; `cut27`, `cut25` and `cut28` measure it. `FNX_DRAFT_LANES=1`, on in that service file, takes most of the lanes'
-draft calls off the last stage (`eight-apart`: without).
+**The cut.** 26, by `bin/split_plan`: up to 27 layers the first stage's cards hold even shares of its experts (5,5,5,5
+of 20 blocks); from 28 its 16 GB cards are short, the shares are 6,6,4,4, and the 32 GB cards do a fifth more of every
+layer's expert work than an even share. The last stage's are even at any cut from 22. Every expert fits in VRAM. The
+first stage has 4,155 K/V pages of its own at 26 (2,860 at 27, 5,450 at 25), the last 7,384; six conversations of 200k
+tokens take 6,765, and what is missing the coldest experts lend. By the six cards' timings the stages would be even near
+30 for decoding, as the last one also runs the head and every lane's draft calls (3 to 5 ms a window), and near 25 for
+long prompts; `cut27`, `cut25` and `cut28` measure it. `FNX_DRAFT_LANES=1`, on in that service file, takes most of the
+lanes' draft calls off the last stage (`eight-apart`: without).
 
-`two-four` tries that last stage's program on six cards, two first (`bin/sfnx` and `bin/fnx_run` built with `FNX_NCARD=2`,
-as `bin/sfnx_f2`, `bin/fnx_run_f2`) and four last, the 16 GB pair before the 32 GB one as on the second socket.
+`two-four` tries that last stage's program on six cards, two first (`bin/sfnx` and `bin/fnx_run` built with
+`FNX_NCARD=2`, as `bin/sfnx_f2`, `bin/fnx_run_f2`) and four last, the 16 GB pair before the 32 GB one as on the second
+socket.
 
-**Two engines instead.** Each socket could also run a four-card engine of its own (`serve/sfnx-4card.json`), a router before
-them: every stream at `four8`'s speeds, twice the lanes, and a failure takes half of them. Two stages are better for a lone
-stream and for long prompts. For many streams at once they need not be: six streams on four cards make 404 tok/s with
-`FNX_DRAFT_LANES=1`, so two such engines could make about 800 between twelve; compare `eight`'s six lanes with that.
+**Two engines instead.** Each socket could also run a four-card engine of its own (`serve/sfnx-4card.json`), a router
+before them: every stream at `four8`'s speeds, twice the lanes, and a failure takes half of them. Two stages are better
+for a lone stream and for long prompts. For many streams at once they need not be: six streams on four cards make 404
+tok/s with `FNX_DRAFT_LANES=1`, so two such engines could make about 800 between twelve; compare `eight`'s six lanes
+with that.
