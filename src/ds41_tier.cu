@@ -361,12 +361,16 @@ std::shared_ptr<CpuTier> pool_load(Runtime& rt,const Gguf& g,bool pack8){
     auto po=cpu::PoolOpts::from_env();po.caller_cpu=topo.node_cores(nodes[0])[0].cpus[0];
     if(!std::getenv("FNX_CPU_POOL_THREADS"))po.threads=std::max(1,int(topo.node_cores(nodes[0]).size())-1);
     static_assert(WIDE_PROMPT <= cpu::MB_ROWS && WIDE_PROMPT <= cpu::MB_ENT_ROWS);
-    po.max_rows=rt.prompt_rows*TOPK;po.max_ent=std::min(NEXP,po.max_rows);
+    const int call_ent=std::min(NEXP,rt.prompt_rows*TOPK);
+    constexpr int BULK_ENTRY_ROWS=8192;   // (its scratch: 26 KB an entry row a part)
+    po.max_rows=rt.prompt_rows*TOPK;
+    if(rt.bulk.rows)po.max_batches=(rt.bulk.rows+cpu::MB_ROWS-1)/cpu::MB_ROWS,po.max_rows=BULK_ENTRY_ROWS;   // a chunk in one run: an expert is read from RAM once
+    po.max_ent=std::min(NEXP,po.max_rows);
     t->pool=std::make_unique<cpu::CpuPool>(*t->arena,po);t->so.cpu=po.caller_cpu;t->so.lim.assign(rt.plan.model.clamp_exp.begin(),rt.plan.model.clamp_exp.end());
     const auto ms=env_int("FNX_CPU_POOL_WAIT_MS",2000);if(ms<1||ms>2000)throw std::runtime_error("FNX_CPU_POOL_WAIT_MS: 1..2000");t->limit=ms*1000000ull;
     t->cards.resize(rt.plan.model.cards.size());
     t->stage.resize(rt.plan.model.stages.size());
-    for(auto& s:t->stage){s.L={N,N,t->arena->parts(),po.max_ent,64};if(rt.prompt_rows>cpu::MB_ROWS||!s.L.ok())throw std::runtime_error("ds41 pool: mailbox smaller than window");ck(cudaHostAlloc(&s.box,s.L.bytes(),cudaHostAllocPortable|cudaHostAllocMapped),"ds41 mailbox");std::memset(s.box,0,s.L.bytes());s.last.resize(NL*tier::L_N);}
+    for(auto& s:t->stage){s.L={N,N,t->arena->parts(),call_ent,64};if(rt.prompt_rows>cpu::MB_ROWS||!s.L.ok())throw std::runtime_error("ds41 pool: mailbox smaller than window");ck(cudaHostAlloc(&s.box,s.L.bytes(),cudaHostAllocPortable|cudaHostAllocMapped),"ds41 mailbox");std::memset(s.box,0,s.L.bytes());s.last.resize(NL*tier::L_N);}
     std::fprintf(stderr, "ds41 pool: prompt_rows=%d max_picks=%d max_entries=%d\n",rt.prompt_rows,po.max_rows,po.max_ent);
     for (auto& s : t->stage) {
         ck(cudaHostAlloc(&s.hint, sizeof(Hint), cudaHostAllocPortable | cudaHostAllocMapped), "ds41 pool hints");
@@ -381,7 +385,7 @@ std::shared_ptr<CpuTier> pool_load(Runtime& rt,const Gguf& g,bool pack8){
     const auto timing = env_int("FNX_DS41_ADMISSION_TIMING", 0);
     if (timing != 0 && timing != 1) throw std::runtime_error("FNX_DS41_ADMISSION_TIMING: 0 or 1");
     t->timing = timing != 0;
-    if (pin_option()) t->pin();
+    if (pin_option() || (rt.bulk.rows && rt.bulk.copy)) t->pin();
     t->guess = std::make_unique<ExpertGuess>(NL, NEXP, VOCAB, ExpertGuess::Weights{});
     // `first`: a hint's experts, taken before the guesser's
     const auto warm_layer = [p = t.get()](uint32_t tag, int layer, const Hint* first) {
@@ -562,7 +566,17 @@ void pool_hint(CardBuf& b, int l, int T) {
     route_hint({tensor(".ffn_gate_inp.weight"), tensor(".exp_probs_b.bias"), p.expert_scale, b.ec.slot_of + next * NEXP}, mode == 2 ? s.hint_ratio + size_t(next) * N : nullptr,
                b.x, s.hint_logits, s.hint_counter, (unsigned*) (b.ctl + 1), s.hint_gpu, next, T, b.st2);
 }
-
+PoolDirect pool_direct(Runtime& rt) {
+    if (!rt.cpu_tier) throw std::runtime_error("ds41 pool: none");
+    auto& t = *rt.cpu_tier;
+    return {t.arena.get(), t.pool->max_batches(), t.pool->max_rows(), t.pinned};
+}
+bool pool_has(Runtime& rt, int l, int e) { return rt.cpu_tier->in_vram[size_t(l) * NEXP + size_t(e)].load(std::memory_order_relaxed) != 0; }
+void pool_run(Runtime& rt, const cpu::Batch* b, int n) {
+    std::vector<uint32_t> masks(size_t(n), 0u);
+    const auto turn = rt.cpu_tier->pool->turn();
+    rt.cpu_tier->pool->run(b, n, masks.data());
+}
 namespace {
 void set_stage_heat_pause(CpuTier& t, bool pause) {
     int device;

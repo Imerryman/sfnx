@@ -4,6 +4,10 @@
 #include "ds41_pool_option.hpp"
 #include "ds41_kernels.hpp"
 namespace fnx { struct CardBuf; }
+namespace fnx::cpu {
+class NumaArena;
+struct Batch;
+}
 namespace fnx::ds41 {
 struct CpuTier;
 struct PoolPhaseSnapshot;
@@ -18,6 +22,15 @@ void pool_record(CardBuf&, int layer, int rows);
 // Waits for the CPU's answer and adds it to the card's experts: on the stage's lead, before the ring sum, or with
 // FNX_DS41_SUM_FIRST on every card of the stage, after it.
 void pool_wait(CardBuf&, int layer, int rows);
+// The pool without a mailbox, for a prompt read in bulk (ds41_bulk.cu): its caller has the picks on the host and deals them out itself.
+struct PoolDirect {
+    const cpu::NumaArena* arena = nullptr;
+    int batches = 1, rows = 0;   // a run's at most
+    bool pinned = false;         // the experts in RAM are page-locked: the cards copy them from where they are
+};
+PoolDirect pool_direct(Runtime&);
+bool pool_has(Runtime&, int layer, int expert);              // in VRAM
+void pool_run(Runtime&, const cpu::Batch*, int n);           // when the windows' requests leave the pool free
 void pool_tick(Runtime&);
 void pool_restart(Runtime&);
 std::string pool_stats(Runtime&, bool since_last);

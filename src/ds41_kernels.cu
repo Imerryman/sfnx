@@ -559,6 +559,18 @@ __device__ void route_block(const RouteArgs& a) {
     if (tid == 0) *a.counter = 0u;
 }
 
+__global__ void k_top_experts(const float* logits, const float* bias, float scale, int T, int* topi, float* topw) {
+    const int t = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5), lane = threadIdx.x & 31;
+    if (t >= T) return;
+    int ids[TOPK];
+    float sv[TOPK], vv[TOPK];
+    route_top<NEXP, TOPK>(logits + (size_t) t * NEXP, bias, lane, ids, sv, vv);
+    if (lane) return;
+    float sum = 1e-20f;
+    for (int k = 0; k < TOPK; ++k) sum += sv[k];
+    for (int k = 0; k < TOPK; ++k) topi[t * TOPK + k] = ids[k], topw[t * TOPK + k] = __fdiv_rn(sv[k], sum) * scale;
+}
+
 // this block's RT_ROWS rows of the logits: W . x, for T rows; ratio: x's columns scaled first, or null
 template <int NE>
 __device__ __forceinline__ void route_logits(const float* W, const float* x, const float* ratio, int T, float* logits) {
@@ -1114,6 +1126,12 @@ void route(const RouteW& w, const float* x, const RouteOut& o, const Publish* pu
     if (nexp == NEXP) k_route<NEXP, TOPK><<<RtShape<NEXP, TOPK>::BLOCKS, RT_THREADS, 0, st>>>(a);
     else k_route<DS_NEXP, DS_TOPK><<<RtShape<DS_NEXP, DS_TOPK>::BLOCKS, RT_THREADS, 0, st>>>(a);
     ck("route");
+}
+
+void top_experts(const float* logits, const float* bias, float scale, int T, int* topi, float* topw, cudaStream_t st) {
+    need(logits && bias && topi && topw && T >= 1, "top_experts: its arguments");
+    k_top_experts<<<(T + 7) / 8, 256, 0, st>>>(logits, bias, scale, T, topi, topw);
+    ck("top_experts");
 }
 
 void route_hint(const RouteW& next, const float* ratio, const float* x, float* logits, unsigned* counter, const unsigned* tag, Hint* out, int layer, int T,

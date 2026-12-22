@@ -1163,7 +1163,7 @@ static void fence_lane_cards(const fnx::ds41::Plan& plan, const char* what) {
 // (default 2 with stages and two lanes or more, else 1; the run's lanes dealt in order), each group's windows launched and settled apart
 // (BatchDecoder::launch / settle) in turn, so one group's window runs on a later stage while the next group's runs on the
 // stage before. A run "@FNX_NAME=VALUE" sets that setting for the runs after it, "logits=PROMPT.bin,CONT.lgr,T,OUT.lgr"
-// scores forced text (mode logits); FNX_BDECODE_IDS=1 prints each lane's tokens
+// scores forced text (mode logits), "bulk=PROMPT.bin" holds a bulk read to windows (ds41); FNX_BDECODE_IDS=1 prints each lane's tokens
 using LanePrompts = std::vector<std::vector<int>>;
 
 static LanePrompts lane_prompts(const std::string& run) {
@@ -1434,6 +1434,20 @@ static int lanes_decode(fnx::Model& m, const fnx::Mtp* mtp, int n, const std::ve
             std::fflush(stdout);
             continue;
         }
+#if FNX_DS41
+        // "bulk=PROMPT.bin": the prompt read in windows and in bulk (FNX_DS41_BULK_ROWS), and how far apart they leave the lane
+        if (run.rfind("bulk=", 0) == 0) {
+            const auto prompt = ref_tokens(run.substr(5).c_str());
+            try {   // (the Model is whole after a failed read: the runs after this one go on)
+                fnx::Engine e(m, lane_context({prompt}, 256), 1);
+                std::printf("%s", e.bulk_compare(prompt).c_str());
+            } catch (const std::exception& ex) {
+                std::printf("lanes_decode %s FAILED: %s\n", run.c_str(), ex.what());
+            }
+            std::fflush(stdout);
+            continue;
+        }
+#endif
         const auto prompts = lane_prompts(run);
         const int nl = (int) prompts.size();
         if (nl < 1 || nl > fnx::MAXT) {

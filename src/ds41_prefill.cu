@@ -3,6 +3,7 @@
 #include "engine_parts.hpp"
 #include "env.hpp"
 #include "ds41_tier.hpp"
+#include "ds41_bulk.hpp"
 #include "ds41_prompt_pipeline.hpp"
 #include "ds41_routed_tiles.hpp"
 #include "ds41_engram_readers.hpp"
@@ -11,9 +12,16 @@
 #include "quant_host.hpp"
 #include "pipe.cuh"
 #include <algorithm>
+#include <climits>
+#include <cmath>
+#include <condition_variable>
 #include <cstring>
 #include <fstream>
+#include <functional>
+#include <future>
 #include <cstdio>
+#include <mutex>
+#include <thread>
 
 namespace fnx {
 Engine::Engine(Model& m,int max_ctx,int lanes):m_(m),max_ctx_(max_ctx){
@@ -42,6 +50,8 @@ Engine::Engine(Model& m,int max_ctx,int lanes):m_(m),max_ctx_(max_ctx){
     const auto sums=env_int("FNX_DS41_SUM_FIRST",0);
     if(sums!=0&&sums!=1)throw std::runtime_error("FNX_DS41_SUM_FIRST: 0 or 1");
     m.ds41_rt->sum_first=sums!=0;
+    m.ds41_rt->bulk_now=ds41::bulk_option(true,rt.compact);
+    if(rt.bulk_now.rows>rt.bulk.rows)throw std::runtime_error("FNX_DS41_BULK_ROWS: more than the Model was loaded with");
     std::fprintf(stderr,"ds41 engine: ring %d, fast attention %d, experts in planes %d, fast draft %d, fused projections %d, sum first %d\n",
                  ds41::ring_mode_option(),int(fast),int(rt.mx_split),int(ds41::draft_fast_option()),int(dense),int(sums));
     ds41::adapt_reset(*m.ds41_rt);   // before the cards' tables are made
@@ -77,6 +87,7 @@ Engine::Engine(Model& m,int max_ctx,int lanes):m_(m),max_ctx_(max_ctx){
         block_source_ = std::move(source);
     }
     for(int i=cb_[0]->n_pages;i-->0;)free_pages_.push_back(i);
+    if(rt.bulk_now.rows)bulk_=std::make_shared<ds41::Bulk>(*m.ds41_rt,rt.bulk_now,cb_);
     for(auto* b:cb_){ck(cudaSetDevice(b->dev),"ds41 device");ck(cudaDeviceSynchronize(),"ds41 init sync");}
 }
 void Engine::clear_rings(){
@@ -159,11 +170,141 @@ bool Engine::can_pair_prompt() const {
            !on_prefill_chunk && !on_prefill_submitted && !dump;
 }
 
-void Engine::prefill(const std::vector<int>& tokens,int after){
+bool Engine::reads_in_bulk() const { return bulk_ != nullptr; }
+int Engine::prompt_segment(size_t left) const {
+    if (!can_pair_prompt()) return 0;
+    if (bulk_ && left >= size_t(m_.ds41_rt->bulk_now.least)) return int(std::min<size_t>(left, INT_MAX));
+    return left >= size_t(ds41::PROMPT_PAIR_ROWS) ? ds41::PROMPT_PAIR_ROWS : 0;
+}
+
+// The chunks of a long prompt, each through every layer it has to go through at once.
+int Engine::prompt_bulk(const std::vector<int>& tokens) {
+    auto& rt = *m_.ds41_rt;
+    ds41::Bulk::Read r;
+    auto o = rt.bulk_now;
+    if (bulk_most) o.rows = std::min(o.rows, bulk_most);
+    r.chunks = ds41::bulk_chunks(tokens.size(), o);
+    if (r.chunks.empty()) return 0;
+    if (nstages() != 2 || !rt.cpu_tier || stage_busy()) throw std::runtime_error("ds41 bulk: two idle stages and the CPU pool");
+    ensure_pages(pos_ + int(tokens.size()));
+    const auto token = [&](int q) { return q < int(history_.size()) ? history_[size_t(q)] : tokens[size_t(q) - history_.size()]; };
+    r.pos0 = pos_;
+    r.embed = [&](int row0, int n, float* emb, float* ple) {
+        for (int t = 0; t < n; t += MAXT) embed_rows(r.pos0 + row0 + t, std::min(MAXT, n - t), token, emb + size_t(t) * N, ple + size_t(t) * 2 * 6144);
+    };
+    r.go_on = bulk_go_on;
+    bulk_->lane = cur_;
+    auto& lane = lanes_[size_t(cur_)];
+    const int end = pos_ + int(tokens.size());
+    // Cut short, or failed half way, what was left out counts from this read's end.
+    if (!r.chunks[0].whole) lane.read_to = std::max(lane.read_to, end);
+    const int rows = bulk_->read(r);
+    history_.insert(history_.end(), tokens.begin(), tokens.begin() + rows);
+    pos_ += rows;
+    ds41::adapt_read(rt, bulk_->picks().data());   // what the prompt asked for, its answer will
+    return rows;
+}
+
+std::string Engine::bulk_compare(const std::vector<int>& prompt) {
+    if (!bulk_ || prompt.size() < size_t(m_.ds41_rt->bulk_now.least)) throw std::runtime_error("ds41 bulk: a prompt of FNX_DS41_BULK_LEAST rows and FNX_DS41_BULK_ROWS");
+    // a card's copy of the lane: its rings and compressed rows as they lie there
+    struct Copy {
+        std::vector<ds41_attn::Window> window[NL];
+        std::vector<ds41_attn::Compressed> rows[NL];
+        std::vector<ds41_attn::IndexKey> keys[NL];
+    };
+    const auto& blocks = m_.ds41_rt->plan.model.blocks;
+    const auto take = [&] {
+        const auto& pages = lanes_.at(size_t(cur_)).pages;
+        std::vector<Copy> out(cb_.size());
+        for (size_t c = 0; c < cb_.size(); ++c) {
+            const auto& a = cb_[c]->active;
+            ck(cudaSetDevice(cb_[c]->dev), "ds41 compare device");
+            ck(cudaDeviceSynchronize(), "ds41 compare sync");
+            const auto get = [&](auto& to, const auto* from, size_t n) { to.resize(n); ck(cudaMemcpy(to.data(), from, n * sizeof(to[0]), cudaMemcpyDeviceToHost), "ds41 compare"); };
+            for (int l = 0; l < NL; ++l) {
+                if (a.window[l]) get(out[c].window[l], a.window[l], 256);
+                if (!a.pages[l]) continue;
+                const int ratio = blocks[size_t(l)].ratio;
+                const size_t n = prompt.size() / size_t(ratio);
+                std::vector<ds41_attn::Compressed> v;
+                std::vector<ds41_attn::IndexKey> k;
+                for (size_t j = 0; j * 256 < n; ++j) {
+                    const size_t at = packed_row(pages, ratio, j), rows = std::min<size_t>(256, n - j * 256);
+                    get(v, cb_[c]->row_store[l] + at, rows), get(k, cb_[c]->key_store[l] + at, rows);
+                    out[c].rows[l].insert(out[c].rows[l].end(), v.begin(), v.end()), out[c].keys[l].insert(out[c].keys[l].end(), k.begin(), k.end());
+                }
+            }
+        }
+        return out;
+    };
+    const auto e4 = [](unsigned c) { const float v = (c & 127) >> 3 ? std::ldexp(1.f + float(c & 7) / 8, int((c & 127) >> 3) - 7) : std::ldexp(float(c & 7), -9); return c & 128 ? -v : v; };
+    const auto e2 = [](unsigned c) { constexpr float v[8] = {0, .5f, 1, 1.5f, 2, 3, 4, 6}; return c & 8 ? -v[c & 7] : v[c & 7]; };
+    const auto window = [&](const ds41_attn::Window& w, int d) { return std::ldexp(e4(w.code[d]), w.scale[d / 32]); };
+    const auto row = [&](const ds41_attn::Compressed& w, int d) { return e2(w.code[d / 2] >> 4 * (d & 1) & 15) * e4(w.scale[d / 16]); };
+    const auto key = [&](const ds41_attn::IndexKey& w, int d) { return std::ldexp(e2(w.code[d / 2] >> 4 * (d & 1) & 15), int(w.scale[d / 32]) - 127); };
+    // rows from .. to of either; of a ring those that lie at their number's place in it
+    const auto apart = [](const auto& a, const auto& b, int n, auto value, size_t from, size_t to, size_t ring = SIZE_MAX) {
+        double diff = 0, all = 0;
+        for (size_t i = from; i < to; ++i)
+            for (int d = 0; d < n; ++d) {
+                const double x = value(a[i % ring], d), y = value(b[i % ring], d);
+                diff += (x - y) * (x - y), all += x * x;
+            }
+        return all > 0 ? std::sqrt(diff / all) : diff > 0 ? 1. : 0.;
+    };
+    // FNX_DS41_BULK_AGAINST, in place of bulk against windows, with every cold expert copied to the cards so that both do the same sums. 1: chunks
+    // that shed rows against the same ones whole. Their attention begins its batches at other rows, and rounds otherwise. 2 says by how
+    // much: whole chunks against whole ones half as long. What is shed must not show beside that.
+    const auto against = env_int("FNX_DS41_BULK_AGAINST", 0);
+    const auto read = [&](bool in_bulk) {
+        reset();
+        const auto was = m_.ds41_rt->bulk_now;
+        auto& now = m_.ds41_rt->bulk_now;
+        if (against) now.skip = against == 1 && in_bulk ? 1 : 2;
+        if (against == 2 && in_bulk) now.rows = std::max(512, now.rows / 512 * 256);
+        if (!against && !in_bulk) now.rows = 0;
+        prefill(prompt);
+        m_.ds41_rt->bulk_now = was;
+        return take();
+    };
+    const auto a = read(false), b = read(true);
+    std::string out = std::string(against == 1 ? "ds41 bulk, rows shed against none, " : against ? "ds41 bulk, whole chunks against whole ones half as long, " : "ds41 bulk against windows, ") + std::to_string(prompt.size()) +
+                      " rows: |difference| / |value| of a layer's last 128 K/V rows, those a later row can see, then of all its compressed rows and index keys\n";
+    char text[200];
+    const size_t end = prompt.size(), n = std::min<size_t>(128, end);
+    for (int l = 0; l < NL; ++l) {
+        for (size_t c = 0; c < cb_.size(); ++c) {
+            if (a[c].window[l].empty() && a[c].rows[l].empty()) continue;
+            std::snprintf(text, sizeof text, "  layer %2d card %zu: ", l, c), out += text;
+            if (!a[c].window[l].empty()) std::snprintf(text, sizeof text, "rows %.2e", apart(a[c].window[l], b[c].window[l], 512, window, end - n, end, 256)), out += text;
+            if (!a[c].rows[l].empty()) {
+                const size_t m = a[c].rows[l].size();
+                std::snprintf(text, sizeof text, " compressed %.2e (first half %.2e) keys %.2e", apart(a[c].rows[l], b[c].rows[l], 512, row, 0, m),
+                              apart(a[c].rows[l], b[c].rows[l], 512, row, 0, m / 2), apart(a[c].keys[l], b[c].keys[l], 128, key, 0, m));
+                out += text;
+            }
+            out += "\n";
+            const auto& lead = m_.ds41_rt->plan.model.stages[size_t(m_.ds41_rt->plan.model.cards[c].stage)];
+            if (int(c) == lead.card0) continue;
+            // the cards of a stage hold the same rows, bit for bit
+            const size_t z = size_t(lead.card0);
+            const bool same = std::memcmp(b[c].window[l].data(), b[z].window[l].data(), b[c].window[l].size() * sizeof(ds41_attn::Window)) == 0 &&
+                              std::memcmp(b[c].rows[l].data(), b[z].rows[l].data(), b[c].rows[l].size() * sizeof(ds41_attn::Compressed)) == 0 &&
+                              std::memcmp(b[c].keys[l].data(), b[z].keys[l].data(), b[c].keys[l].size() * sizeof(ds41_attn::IndexKey)) == 0;
+            out.resize(out.rfind("  layer"));
+            if (!same) std::snprintf(text, sizeof text, "  layer %2d: card %zu holds other bits than card %zu\n", l, c, z), out += text;
+        }
+    }
+    return out;
+}
+
+void Engine::prefill(const std::vector<int>& all,int after){
     if(mtp_)throw std::runtime_error("ds41: no MTP prompt path");
     (void)after;
     if(!pending_.empty()||!rows_pending_.lanes.empty()||sync_rows_||stage_busy())throw std::runtime_error("ds41 prefill: uncommitted window");
-    if(pos_+int(tokens.size())>max_ctx_)throw Refused("ds41 prefill: context full");
+    if(pos_+int(all.size())>max_ctx_)throw Refused("ds41 prefill: context full");
+    if(read_to()&&pos_+int(all.size())<read_to())throw std::logic_error("ds41 prefill: a lane whose read stopped has to be read on to "+std::to_string(read_to()));
     struct PrefillPhase {
         bool& active;
         bool previous = active;
@@ -172,6 +313,9 @@ void Engine::prefill(const std::vector<int>& tokens,int after){
     admission_prefill_ = true;
     const int width=m_.ds41_rt->prompt_rows;
     const auto& rt=*m_.ds41_rt;
+    const bool plain=!on_prefill_chunk&&!on_prefill_submitted&&!dump;
+    if(plain&&bulk_&&rt.bulk_now.rows&&prompt_bulk(all))return;   // all of it, or as much as bulk_go_on let it
+    const auto& tokens=all;
     const int chain=ds41::chained_windows(rt.prompt_pipeline, bool(on_prefill_chunk),
                                           bool(on_prefill_submitted), bool(dump), tokens.size(), width);
     if (chain) {

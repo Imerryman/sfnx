@@ -31,6 +31,7 @@ namespace ds41 {
 struct PoolPhaseSnapshot;
 struct RouteSnapshot;
 struct VerifyTiming;
+class Bulk;
 }
 #endif
 struct CardPool;
@@ -141,6 +142,21 @@ public:
     // optionally launch disjoint decoder rows. Drain them in on_prefill_chunk.
     std::function<void(int)> on_prefill_submitted;
     bool can_pair_prompt() const;   // two whole 32-row windows before the next progress callback
+    // rows to read before it: that pair, or all that is left (FNX_DS41_BULK_ROWS); 0: neither
+    int prompt_segment(size_t left) const;
+    // A bulk read asks this before each chunk after its first (null: always yes). At a no, prefill() returns with what was started
+    // read and committed: pos() says how far.
+    std::function<bool()> bulk_go_on;
+    int bulk_most = 0;   // rows of a chunk at most in the bulk reads to come; 0: as FNX_DS41_BULK_ROWS says
+    bool reads_in_bulk() const;
+    // A bulk read leaves out what its last tokens do not need of a long prompt's early ones (FNX_DS41_BULK_SKIP). Stopped short by
+    // bulk_go_on, the current lane is good for one thing, reading on to this position or further; 0: for anything.
+    int read_to() const {
+        const int end = lanes_[(size_t) cur_].read_to;
+        return pos_ < end ? end : 0;
+    }
+    // Reads the prompt twice on an empty current lane, in windows and in bulk, and says how far the lane's state is apart, layer by layer.
+    std::string bulk_compare(const std::vector<int>& prompt);
     // Lab callers sample only after all expert-counter writers have completed.
     ds41::PoolPhaseSnapshot pool_phase_snapshot() const;
     ds41::RouteSnapshot frozen_routes() const;
@@ -209,6 +225,7 @@ public:
     // layer's cells up to its length (a parked sequence)
     struct SeqState {
         std::vector<int> tokens;
+        int read_to = 0;              // Engine::read_to() of the lane it was saved from
         std::vector<Image> images;    // its images (rows null)
         bool kv = false;
         std::vector<void*> host;      // per card
@@ -274,6 +291,7 @@ private:
         unsigned tag = 1;
         std::vector<int> history, pages;   // pages: logical -> physical
         int block0 = -1, block_n = 0;      // the pool pages holding its states (lanes after 0)
+        int read_to = 0;
         std::vector<Image> images;         // set_images()
     };
     std::vector<LaneHost> lanes_;
@@ -424,6 +442,10 @@ private:
     void stage_commit(StageWin& w, const std::vector<int>& keep);   // a rows window's commit (commit_rows' copies) and its release
     StageWin& stage_win(Ticket t);
     bool stage_busy() const { return sched_ && sched_->in_flight() > 0; }
+#if FNX_DS41
+    int prompt_bulk(const std::vector<int>& tokens);   // FNX_DS41_BULK_ROWS (ds41_bulk.cu); 0: too short for it
+    std::shared_ptr<ds41::Bulk> bulk_;
+#endif
     // ---- end pipeline stages
     void mtp_enqueue(int T);
     const Mtp* mtp_ = nullptr;

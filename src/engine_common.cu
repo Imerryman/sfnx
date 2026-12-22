@@ -592,6 +592,7 @@ std::shared_ptr<Engine::SeqState> Engine::save_state(bool kv) {
     if (!pending_.empty() || !rows_pending_.lanes.empty() || sync_rows_ || stage_busy()) throw std::runtime_error("save_state: a window is not committed");
     auto s = std::make_shared<SeqState>();
     s->tokens = history_;
+    s->read_to = lanes_[(size_t) cur_].read_to;
     for (const Image& im : lanes_[(size_t) cur_].images)
         if (im.cell + im.n <= pos_) s->images.push_back(Image{im.cell, im.n, im.nx, im.ny, nullptr});
     if (kv) ensure_pages(pos_);
@@ -644,6 +645,7 @@ void Engine::load_state(const SeqState& s) {
     });
     history_ = s.tokens;
     pos_ = pos;
+    lanes_[(size_t) cur_].read_to = s.read_to;
     set_images(s.images);
     // pages past the state's length go back to the pool
     LaneHost& L = lanes_[(size_t) cur_];
@@ -673,6 +675,7 @@ void Engine::reset() {
     release_pages();
     history_.clear();
     pos_ = 0;
+    lanes_[(size_t) cur_].read_to = 0;
     set_images({});
 }
 

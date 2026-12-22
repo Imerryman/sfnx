@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <cstring>
 #include <stdexcept>
+#include <vector>
 
 namespace fnx::ds41 {
 constexpr int WIDE_PROMPT = 2 * MAXT;

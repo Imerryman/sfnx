@@ -114,6 +114,8 @@ struct RouteOut {
     int* ncpu = nullptr;       // [1]: the CPU pool's entries this window (0: nothing published)
     unsigned* counter = nullptr;
 };
+// The picks alone, from the logits of T rows (any number): topi and topw as route() writes them.
+void top_experts(const float* logits, const float* bias, float scale, int T, int* topi, float* topw, cudaStream_t st);
 struct Publish {
     void* base = nullptr;            // the stage's mailbox, as the card maps it (cudaHostAlloc portable | mapped)
     cpu::MbLayout L;                 // k_in N, n_out N, max_ent >= the window's picks (TOPK T, at most NEXP)

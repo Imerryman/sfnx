@@ -16,6 +16,7 @@
 #include "env.hpp"
 #include "pipe.hpp"
 #include "ds41_tier.hpp"
+#include "ds41_bulk.hpp"
 #include "ds41_adapt.hpp"
 #include "ds41_dspark.hpp"
 #include <cuda_runtime.h>
@@ -444,6 +445,7 @@ std::shared_ptr<Runtime> make_runtime(const Gguf& g, int prefix) {
     const auto options = engram_options();
     r->trace_engram = options.trace;
     r->prompt_rows = prompt_rows;
+    r->bulk = bulk_option(staged_pool, compact != 0);
     r->prompt_pipeline = pipeline;
     r->routed_tile = tile;
     r->mx_split = split != 0;
@@ -515,7 +517,8 @@ std::shared_ptr<Runtime> make_runtime(const Gguf& g, int prefix) {
     r->plan=load_plan(p,ml,prefix?256:0,prefix?1:0,cpu_pool?pool_rank(p):std::vector<ExpertId>{},
                       owner,owner>=0?dspark_scratch_bytes():0,staging,
                       !compact ? WindowNeed{} : [&, taps = owner >= 0](const CardPlan& c, const StagePlan& st) {
-                          return window_bytes(c, st, prompt_rows, load_context(), taps && st.head && c.dev == p.cards[st.card0].dev && c.dev != owner);
+                          return window_bytes(c, st, prompt_rows, load_context(), taps && st.head && c.dev == p.cards[st.card0].dev && c.dev != owner,
+                                              bulk_bytes(r->bulk, c, st, load_context()));
                       });
     if (const auto& d = r->plan.draft; d.enabled())
         std::fprintf(stderr, "ds41 DSpark plan: CUDA %d, taps CUDA %d, weights %zu B, buffers %zu B, graph/allocator allowance %zu B, reserve %zu B\n",

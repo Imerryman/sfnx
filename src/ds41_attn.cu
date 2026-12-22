@@ -692,6 +692,11 @@ void candidate_expand(const int* blocks, const Row* r, int* ids, int* n, int T, 
     else k_expand<false><<<T, 128, 0, s>>>(blocks, r, ids, n);
     launched();
 }
+void attention_many(const float* q, const float* sinks, const Row* rows, int slots, int ratio, const int* picks, float* out, int heads, int T, cudaStream_t s) {
+    need(q && sinks && rows && out && slots >= 256 && ratio >= 0 && ratio <= 2 && (!ratio || picks) && heads > 0 && heads % BA_HEADS == 0 && T > 0 && T <= 4096, "ds41 attention_many");
+    k_attn_tiles<false><<<dim3(T, heads / BA_HEADS), BA_THREADS, BA_SMEM, s>>>(q, rows, slots, ratio, picks, sinks, out, heads, 0);
+    launched();
+}
 void attention(const float* q, const float* sink, const Row* r, int slots, int ratio, const int* sel, float* part,
                float* out, int groups, int T, cudaStream_t s, bool tree) {
     shape(T);

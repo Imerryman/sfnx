@@ -5,6 +5,7 @@
 #include "env.hpp"
 #include "pipe.cuh"
 #include "ds41_tier.hpp"
+#include "ds41_bulk.hpp"
 #include <algorithm>
 #include <cstring>
 #include <fstream>
@@ -38,9 +39,6 @@ __global__ void seed_descriptors(ds41::DsSeedRow* rows,const int* ctl,DsLane* so
 }
 // ---- end ds41 WP11b
 __global__ void scale32(float* x,int T){int i=blockIdx.x*blockDim.x+threadIdx.x;if(i<T*32)x[i]*=1.f/64;}
-const ds41::DeviceTensor& weight(CardBuf& b,const std::string& name){auto i=b.weights.find(name);if(i==b.weights.end())throw std::runtime_error("ds41: missing device tensor "+name);return *i->second;}
-const float* fweight(CardBuf& b,const std::string& name){const auto& w=weight(b,name);if(w.type!=T_F32)throw std::runtime_error("ds41: expected F32 "+name);return (const float*)w.p;}
-Q8S qweight(const ds41::DeviceTensor& w){if(w.type!=T_Q8_0)throw std::runtime_error("ds41: expected Q8_0 "+w.slice.name);return {(int8_t*)w.q,(uint16_t*)w.d};}
 // The registered q8 twins address the same row offset as the packed input.
 // Preserve the original q8s_gemv specializations and the output matrix pitch.
 void window_projection(const Q8S& w, int out, int in, const void* xq, float* y, int ys, int T, cudaStream_t st) {
@@ -67,7 +65,6 @@ struct DenseSet{
     }
     void run(CardBuf& b,int T){ds41::dense_rows(s,n,T,b.st);n=0;}
 };
-ds41::HcMix mixw(CardBuf& b,const std::string& base,const char* kind){std::string n=base+"hc_"+kind;return {fweight(b,n+"_fn.weight"),fweight(b,n+"_scale.weight"),fweight(b,n+"_base.weight")};}
 void boundary(CardBuf& b,const std::string& base,const char* kind,bool pending,int T,float* tap=nullptr){
     const auto& p=b.runtime->plan.model;
     ds41::hc_boundary(b.res,b.mix,{pending?b.bo:nullptr,N},mixw(b,base,kind),{fweight(b,base+kind+"_norm.weight"),b.x,b.xq,b.tq,b.td},tap,b.hc_scratch,b.err,T,p.eps,p.hc_eps,b.st);
@@ -88,7 +85,7 @@ void cache_backing(CardBuf& b,int l,int T){
     ck(cudaMemcpyAsync((void*)(b.ec.host_dn+l*NEXP),rt.host_dn[b.logical].data()+l*NEXP,NEXP*sizeof(char*),cudaMemcpyHostToDevice,b.st),"ds41 miss backing down");
 }
 // A window's buffers in a card's scratch arena, in order. ds41_buffers hands them out; window_bytes counts them.
-template<class S>void window_scratch(CardBuf& b,S& scratch,int rows,int vocab,bool taps){
+template<class S>void window_scratch(CardBuf& b,S& scratch,int rows,int vocab,bool taps,size_t bulk){
     if (taps) {
         // The remote path's source buffers come from the head card's already budgeted target scratch arena.
         b.draft_taps = scratch.template take<float>(rows * ds41::DS_TAP_W);
@@ -116,6 +113,7 @@ template<class S>void window_scratch(CardBuf& b,S& scratch,int rows,int vocab,bo
     b.gu=floats(size_t(rows)*TOPK*2*b.ffs);b.ehq=wide(size_t(rows)*TOPK*q8_1_bytes(b.ffs));b.part=floats(size_t(rows)*TOPK*N);
     b.shgu=floats(rows*2*b.ffs);b.shhq=wide(rows*q8_1_bytes(b.ffs));b.shout=floats(rows*N);
     b.head_logits=floats(size_t(rows)*std::max(1,vocab));
+    if(bulk){b.bulk=scratch.template take<char>(bulk+256);b.bulk+=(256-uintptr_t(b.bulk)%256)%256;b.bulk_bytes=bulk;}
 }
 // A layer on one card in three parts, each launched on every card of the stage before the next. rows: a batch's lane table
 // (null: the card's own lane); pending: the layer before left its output in b.bo; taps: keep the draft's.
@@ -212,10 +210,10 @@ struct Count {
     template<class T>T* take(size_t n){const size_t a=std::max<size_t>(alignof(T),8);used=(used+a-1)/a*a+n*sizeof(T);return nullptr;}
 };
 }
-WindowBytes window_bytes(const CardPlan& c,const StagePlan& st,int rows,int context,bool taps){
+WindowBytes window_bytes(const CardPlan& c,const StagePlan& st,int rows,int context,bool taps,size_t bulk){
     Count scratch;
     CardBuf b;b.groups=c.g1-c.g0;b.ffs=(c.fb1-c.fb0)*32;b.stride=std::max(context,16384);
-    window_scratch(b,scratch,rows,c.v1-c.v0,taps);
+    window_scratch(b,scratch,rows,c.v1-c.v0,taps,bulk);
     // An arena starts 256-byte aligned, so its first allocation needs no padding; the lanes' ring entries need up to 16 bytes.
     return {(scratch.used+255)/256*256,(ring_in_words(st.ncard,rows)+ring_ag_words(rows))*8+256};
 }
@@ -241,7 +239,8 @@ void ds41_buffers(CardBuf& b,ds41::Runtime& rt,const Gguf& g,int k){
     Bump scratch{(char*)lc.scratch,lc.memory.scratch},rings{(char*)lc.rings,lc.memory.rings},pages{(char*)lc.pages,lc.memory.pages};
     const int rows=rt.prompt_rows;
     const auto& draft = rt.plan.draft;
-    window_scratch(b, scratch, rows, cp.v1-cp.v0, draft.enabled() && k == draft.tap_card && k != draft.owner);
+    window_scratch(b, scratch, rows, cp.v1-cp.v0, draft.enabled() && k == draft.tap_card && k != draft.owner,
+                   ds41::bulk_bytes(rt.bulk, cp, sp, rt.plan.context));
     ck(cudaMemset(lc.rings,0,lc.memory.rings),"ds41 rings clear");ck(cudaMemset(lc.pages,0,lc.memory.pages),"ds41 pages clear");
     const int tmp_cols=std::max(6144,b.groups*1024);
     q8_twin(b.xq,rows*q8_1_bytes(N),b.tq,b.td);q8_twin(b.tmpq,rows*q8_1_bytes(tmp_cols),b.tmp_tq,b.tmp_td);

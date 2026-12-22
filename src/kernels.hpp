@@ -9,6 +9,7 @@
 #include <stdexcept>
 #include <string>
 
+#include "big_job.hpp"
 #include "model.hpp"
 #include "rope.hpp"  // Rope, rope_pos, rope_unit_freq
 
@@ -20,15 +21,6 @@ struct Job {
     int n;              // rows of the job
     int y[MAXT];        // activation rows (q8_1)
     int out[MAXT];      // output rows
-};
-
-// the prompt path's expert jobs: up to PF_JOB rows of one expert
-constexpr int PF_JOB = 64;
-struct BigJob {
-    int w;
-    int n;
-    int y[PF_JOB];
-    int out[PF_JOB];
 };
 
 constexpr size_t q8_1_bytes(int n) { return (size_t) (n / 32) * 36; }

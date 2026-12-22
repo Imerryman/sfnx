@@ -13,6 +13,7 @@
 #include "../src/ds41_score_grid.hpp"
 #include "../src/ds41_attn_tree.hpp"
 #include "../src/ds41_prefill_plan.hpp"
+#include "../src/ds41_bulk_plan.hpp"
 #include "../src/ds41_prompt_pipeline.hpp"
 #include "../src/ds41_route_report.hpp"
 #include "../src/ds41_server_pair.hpp"
@@ -822,6 +823,164 @@ void test_prompt_pipeline() {
     }
 }
 
+// FNX_DS41_BULK_ROWS: the chunks, and a layer's picks dealt out: each to one side, once, with its row and weight
+void bulk_plan() {
+    using fnx::PF_JOB;
+    namespace cpu = fnx::cpu;
+    const auto expect = [](bool ok, const char* what) { ++checks; if (!ok) failed(what); };
+    const auto refuse = [&](auto action) {
+        bool threw = false;
+        try { action(); } catch (const std::runtime_error&) { threw = true; }
+        expect(threw, "a setting or a pick that has to be refused");
+    };
+    const auto with = [](const char* rows, const char* least, const char* copy, bool pool = true, bool compact = true) {
+        for (auto [k, v] : {std::pair{"FNX_DS41_BULK_ROWS", rows}, {"FNX_DS41_BULK_LEAST", least}, {"FNX_DS41_BULK_COPY", copy}})
+            if (v) setenv(k, v, 1); else unsetenv(k);
+        return bulk_option(pool, compact);
+    };
+    expect(with(nullptr, nullptr, nullptr).rows == 0 && with("2048", nullptr, nullptr).least == BULK_LEAST && with("2048", nullptr, nullptr).copy == 1, "bulk option");
+    for (const char* rows : {"256", "2000", "8448", "-512"}) refuse([&] { with(rows, nullptr, nullptr); });
+    refuse([&] { with("2048", "31", nullptr); });
+    refuse([&] { with("2048", nullptr, "3"); });
+    for (const char* v : {"0", "3"}) setenv("FNX_DS41_BULK_AT_ONCE", v, 1), refuse([&] { with("2048", nullptr, nullptr); });
+    setenv("FNX_DS41_BULK_AT_ONCE", "2", 1);
+    expect(with("2048", nullptr, nullptr).at_once == 2 && with(nullptr, nullptr, nullptr).at_once == 1, "chunks at once");
+    unsetenv("FNX_DS41_BULK_AT_ONCE");
+    refuse([&] { with("2048", nullptr, nullptr, false); });
+    refuse([&] { with("2048", nullptr, nullptr, true, false); });
+    const auto o = with("2048", nullptr, nullptr);
+    with(nullptr, nullptr, nullptr);
+    for (size_t n : {size_t(0), size_t(BULK_LEAST - 1), size_t(BULK_LEAST), size_t(2047), size_t(2048), size_t(2049), size_t(13584), size_t(131071)}) {
+        auto whole = o;
+        whole.skip = 0;
+        std::vector<int> c;
+        for (const auto& k : bulk_chunks(n, whole)) c.push_back(k.rows), expect(k.whole && k.kept(NL - 1) == k.rows && k.kept(NL) == k.rows, "every row through every layer");
+        size_t all = 0;
+        for (int r : c) all += size_t(r), expect(r <= o.rows && r >= BULK_LEAST, "a chunk's rows");
+        expect(all == (n < size_t(BULK_LEAST) ? 0 : n) && (c.empty() || *std::max_element(c.begin(), c.end()) - *std::min_element(c.begin(), c.end()) <= 1), "whole reads in even chunks");
+        for (int G : {2, 4})
+            for (int r : c) {
+                int at = 0;
+                for (int p = 0; p < G; ++p) expect(bulk_lo(r, G, p) == at, "parts one after another"), at = bulk_lo(r, G, p + 1);
+                expect(at == r && r - bulk_lo(r, G, G - 1) >= 8, "every part has rows");
+            }
+    }
+    // The rows a read may skip, against a walk of what reads what: from everything the next token, the draft and later reads use, back
+    // through the windows of 128 and the compressed rows of each layer's source.
+    expect(rows_needed(SHARED_ROWS + 1) == 2414 && rows_needed(NL - 1) == 128 && rows_needed(NL) == 0, "the tail");
+    for (size_t n : {size_t(BULK_LEAST), size_t(127), size_t(129), size_t(600), size_t(2047), size_t(2413), size_t(2415), size_t(4097), size_t(4200), size_t(9000)}) {
+        const int L = int(n);
+        // out[l]: rows whose output of layer l something needs; in[l]: whose input (a row's K/V in the windows, its compressed row)
+        std::vector<std::vector<char>> in(NL, std::vector<char>(n, 0)), out(NL, std::vector<char>(n, 0));
+        for (int l = 0; l < NL; ++l)
+            for (int t = std::max(0, L - 128); t < L; ++t) in[size_t(l)][size_t(t)] = 1;   // the windows of the tokens to come, the draft's taps
+        for (int l : {2, 8, 14, 20})
+            for (int t = 0; t < L; ++t) in[size_t(l)][size_t(t)] = 1;                      // and every compressed row
+        for (int l = NL - 1; l >= 0; --l) {
+            for (int t = 0; t < L; ++t)
+                if (out[size_t(l)][size_t(t)])   // its own streams and the window before it at this layer (its picks' rows are needed anyway)
+                    for (int u = std::max(0, t - 127); u <= t; ++u) in[size_t(l)][size_t(u)] = 1;
+            if (l) out[size_t(l) - 1] = in[size_t(l)];
+        }
+        size_t at = 0, work = 0;
+        const auto chunks = bulk_chunks(n, o);
+        {   // and the same chunks through every layer, for holding one to the other
+            auto all = o;
+            all.skip = 2;
+            const auto same = bulk_chunks(n, all);
+            expect(same.size() == chunks.size() && std::equal(same.begin(), same.end(), chunks.begin(), [](const BulkChunk& a, const BulkChunk& b) { return a.rows == b.rows && a.whole; }), "the skip's chunks, whole");
+        }
+        for (const auto& c : chunks) {
+            const int end = int(at) + c.rows;
+            expect(c.rows >= BULK_LEAST && c.rows <= o.rows && c.behind == L - end && c.kept(0) == c.rows, "a chunk");
+            for (int l = 0; l < NL; ++l) {
+                expect(c.kept(l + 1) <= c.kept(l), "a row that comes back");
+                for (int t = int(at); t < end; ++t) {   // what goes into a layer, and what comes out of it, is what something reads: no less and no more
+                    expect(bool(in[size_t(l)][size_t(t)]) == (t >= end - c.kept(l)), "the rows that go into a layer");
+                    expect(bool(out[size_t(l)][size_t(t)]) == (t >= end - c.kept(l + 1)), "the rows a layer answers");
+                }
+                work += size_t(c.kept(l + 1));
+            }
+            at += size_t(c.rows);
+        }
+        expect(at == n && !chunks.empty(), "the whole read");
+        if (n == 9000) expect(double(work) / double(n * NL) < .57, "a long read's early rows stop half way");
+    }
+    unsigned s = 12345;
+    const auto rnd = [&](int n) { s = s * 1664525u + 1013904223u; return int((unsigned long long) (s >> 4) * unsigned(n) >> 28); };
+    for (int C : {1, 31, 33, 700, 2048}) {
+        std::vector<int> ex(size_t(C) * TOPK);
+        std::vector<float> w(ex.size());
+        for (int t = 0; t < C; ++t)
+            for (int k = 0; k < TOPK; ++k) {   // six experts a row, few of them popular
+                int e = 0;
+                do e = rnd(3) ? rnd(40) : rnd(NEXP);
+                while (std::find(&ex[size_t(t) * TOPK], &ex[size_t(t) * TOPK] + k, e) != &ex[size_t(t) * TOPK] + k);
+                ex[size_t(t * TOPK + k)] = e, w[size_t(t * TOPK + k)] = float(t * TOPK + k + 1);
+            }
+        BulkPicks p;
+        p.set(ex.data(), C);
+        const auto vram = [](int e) { return e % 5 < 3; };
+        for (int copy : {0, 1, 2}) {
+            const auto d = bulk_split(p.count, vram, {}, copy);
+            std::vector<int> side(NEXP, 0);
+            for (int e = 0; e < NEXP; ++e) side[size_t(e)] += p.count[size_t(e)] && vram(e);
+            for (int e : d.copied) side[size_t(e)] += 1;
+            for (int e : d.cpu) side[size_t(e)] += 1;
+            for (int e = 0; e < NEXP; ++e) expect(side[size_t(e)] == (p.count[size_t(e)] ? 1 : 0), "an expert on one side");
+            expect(copy != 0 || d.copied.empty(), "nothing copied");
+            expect(copy != 2 || d.cpu.empty(), "all copied");
+            for (size_t i = 1; i < d.copied.size(); ++i) expect(p.count[size_t(d.copied[i - 1])] >= p.count[size_t(d.copied[i])], "the most rows first");
+            if (copy == 1 && !d.copied.empty() && !d.cpu.empty())
+                expect(p.count[size_t(d.copied.back())] >= p.count[size_t(*std::max_element(d.cpu.begin(), d.cpu.end(), [&](int a, int b) { return p.count[size_t(a)] < p.count[size_t(b)]; }))],
+                       "no busier expert left to the CPU");
+            // both sides' lists together hold every pick once
+            std::vector<int> got(ex.size(), 0);
+            std::vector<int> on;
+            for (int e = 0; e < NEXP; ++e)
+                if (p.count[size_t(e)] && vram(e)) on.push_back(e);
+            on.insert(on.end(), d.copied.begin(), d.copied.end());
+            for (const auto& l : bulk_launches(p, w.data(), on, 256, [&](int i) { return on[size_t(i)]; })) {
+                expect(l.picks() <= 256 && l.gu.size() == l.dn.size() && l.at.size() == l.row.size() + 1 && int(l.item.size()) == l.picks(), "a launch's lists");
+                std::vector<int> row_of(size_t(l.picks()), -1);
+                for (size_t i = 0; i < l.row.size(); ++i) {
+                    expect(!i || l.row[i] > l.row[i - 1], "rows in order");
+                    for (int k = l.at[i]; k < l.at[i + 1]; ++k) expect(row_of[size_t(l.item[size_t(k)])] == -1 && (k == l.at[i] || l.item[size_t(k)] > l.item[size_t(k) - 1]), "a place in one row"), row_of[size_t(l.item[size_t(k)])] = l.row[i];
+                }
+                for (size_t j = 0; j < l.gu.size(); ++j) {
+                    const auto &a = l.gu[j], &b = l.dn[j];
+                    expect(a.w == b.w && a.n == b.n && a.n >= 1 && a.n <= PF_JOB, "a job");
+                    for (int i = 0; i < a.n; ++i) {
+                        const int q = int(l.w[size_t(a.out[i])]) - 1;   // the weight says which pick it is
+                        expect(a.out[i] == b.y[i] && b.y[i] == b.out[i] && a.y[i] == q / TOPK && row_of[size_t(a.out[i])] == a.y[i] && ex[size_t(q)] == a.w, "a pick's place");
+                        ++got[size_t(q)];
+                    }
+                }
+            }
+            const auto c = bulk_cpu(p, w.data(), d.cpu, [](int e) { return 1000 + e; });
+            expect(int(c.first.size()) == (C + 31) / 32 + 1 && c.first.back() == int(c.ent.size()) && c.slot.size() == c.ent.size(), "the CPU's batches");
+            int rows = 0;
+            std::vector<unsigned char> seen(size_t(C), 0);
+            for (size_t b = 0; b + 1 < c.first.size(); ++b)
+                for (int i = c.first[b]; i < c.first[b + 1]; ++i) {
+                    const auto& m = c.ent[size_t(i)];
+                    expect(m.n >= 1 && m.n <= cpu::MB_ENT_ROWS && c.slot[size_t(i)] == 1000 + m.expert && (i == c.first[b] || m.expert > c.ent[size_t(i) - 1].expert), "an entry");
+                    rows += m.n;
+                    for (int k = 0; k < m.n; ++k) {
+                        const int t = int(b) * 32 + m.row[k], q = int(m.w[k]) - 1;
+                        expect(t < C && q / TOPK == t && ex[size_t(q)] == m.expert && (!k || m.row[k] > m.row[k - 1]), "an entry's row");
+                        seen[size_t(t)] = 1, ++got[size_t(q)];
+                    }
+                }
+            expect(rows == c.entry_rows && seen == c.on, "rows with a part of the CPU's");
+            expect(std::all_of(got.begin(), got.end(), [](int n) { return n == 1; }), "every pick once");
+        }
+    }
+    BulkPicks p;
+    const int wrong[TOPK] = {0, 1, 2, 3, 4, NEXP};
+    refuse([&] { p.set(wrong, 1); });
+}
+
 void test_prompt_width() {
     auto expect = [](bool ok, const char* why) { ++checks; if (!ok) failed(why); };
     auto refuse = [&](auto action) {
@@ -846,6 +1005,7 @@ void test_prompt_width() {
     refuse([] { prompt_width_option(true); });
     setenv("FNX_DS41_ADMIT_OVERLAP", "0", 1);
     expect(prompt_width_option(true) == 32, "explicit prompt width");
+    bulk_plan();
     for (auto value : {"0", "1", "17", "31", "33", "64", "-1", "32x", ""}) {
         setenv(key, value, 1);
         refuse([] { prompt_width_option(true); });
