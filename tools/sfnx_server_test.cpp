@@ -51,6 +51,11 @@ int main() {
             check(f.engine.opened==rows && f.server->dec->opened==rows,"the first window and the draft layer read what the read left");
             check(!held || f.server->dec->opened_at==0,"from the lane's position before them");
             check(f.server->slots[2].decoding && f.server->slots[2].bl.ctx==std::vector<int>({11,12,13,14,17}),"the lane goes on from the token after the prompt"); }
+        {   // a reply of one token: the draft layer reads the prompt's tail all the same, the lane's next turn goes on from it
+            Fixture f; f.server->slots[2].sess->held=2; f.engine.histories[2]={}; GenReq r; r.slot=2; r.seq=3; r.max_new=1; r.ids={11,12,13,14}; f.server->admit(r);
+            const auto& dec=*f.server->dec;
+            check(!f.server->slots[2].decoding && dec.read_rows==std::vector<int>({12,13,14}) && dec.read_at==0 && dec.read_next==17 && dec.read_lane==f.server->slots[2].lane,
+                  "a one-token reply's prompt tail never reached the draft layer"); }
         { Fixture f; f.launch(); f.input.bstop_upto[0]=1; f.server->decode_step(); f.idle(); check(!f.server->slots[0].decoding,"BSTOP not finished"); }
         for(bool quit:{false,true}) {
             Fixture f; f.launch(); if(quit) { std::istringstream commands("QUIT\n"); f.input.run(commands); } else f.input.eof=true;

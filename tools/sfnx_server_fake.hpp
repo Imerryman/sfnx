@@ -103,6 +103,8 @@ struct BatchDecoder {
     Engine& e;
     std::vector<int> opened; int opened_at=-1;
     void open(BatchLane& l,const std::vector<int>& rows,int p0) { e.idle("open"); if(l.ctx.empty()) throw std::runtime_error("open before start"); opened=rows; opened_at=p0; }
+    std::vector<int> read_rows; int read_at=-1,read_next=-1,read_lane=-1;
+    void read(int lane,const std::vector<int>& rows,int p0,int next) { e.idle("read"); read_rows=rows; read_at=p0; read_next=next; read_lane=lane; }
     BatchDecoder(Engine& e,int,int,std::vector<int>,BatchDrafts):e(e) {}
     struct Pending { int ticket; std::vector<BatchLane*> lanes; };
     struct Emitted { int n; bool eos; };

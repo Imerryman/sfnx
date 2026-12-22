@@ -54,6 +54,9 @@ public:
     // a lane just started whose first window its caller ran and committed (rows, all of the prompt, from position p0): the
     // draft layer reads those rows, its draft for the token after ctx's last going in the lane's first batched window
     void open(BatchLane& L, const std::vector<int>& rows, int p0);
+    // the same rows of a reply that ended with `next`, its first token: no draft is wanted, but the lane's next turn goes on
+    // from them, in the draft layer too
+    void read(int lane, const std::vector<int>& rows, int p0, int next);
     // ---- pipeline stages (ds41 WP5): window() in two halves, a window launched (Engine::launch_rows) and later settled
     // (finish, then as window(): the tokens accepted and emitted, the commit, the drafts for the lanes' next window), so
     // lane groups interleave: launch(A), launch(B); settle(A), launch(A'); settle(B), launch(B'); ... With pipeline stages

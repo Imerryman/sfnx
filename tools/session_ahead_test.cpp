@@ -3,7 +3,9 @@
 // engine holds the session to its rules: a guess only behind a window on its way, kept only when that one's rows all
 // stand, never a window left over, the draft layer's calls at the cells and after the tokens they go on from.
 // Greedy, the tokens must be the model's own. Sampled, every sequence of a few tokens must come as often as the model
-// has it: chi-square against the exact distribution (all of them enumerated), with penalties and without.
+// has it: chi-square against the exact distribution (all of them enumerated), with penalties and without. And when a reply
+// ends, the draft layer has read every row the engine holds, those of its last window and of a prompt's tail read with the
+// first one (FNX_READ_TAIL) too: the next turn goes on from them.
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -37,6 +39,7 @@ struct Toy {
     std::vector<int> win, guess;                    // the window launched or finished, the one behind it
     std::vector<std::vector<float>> head;           // the finished window's logits a row
     std::vector<std::vector<int>> cells;            // the draft layer's last rows: the tokens up to and with each
+    std::vector<bool> read;                         // the engine's cells it has read with the row that stands there
     long aheads = 0, kept = 0, dropped = 0, asked = 0;
 
     void make(int v, uint64_t seed, float noise) {
@@ -100,6 +103,8 @@ void Engine::prefill(const std::vector<int>& t, int) {
     check(!toy.launched && !toy.finished, "prefill with a window on its way");
     history_.insert(history_.end(), t.begin(), t.end());
     pos_ = (int) history_.size();
+    toy.read.resize(history_.size() - t.size());
+    toy.read.resize(history_.size(), true);
 }
 void Engine::verify_launch(const std::vector<int>& t) {
     check(!toy.launched && !toy.finished, "a window launched before the last was committed");
@@ -137,6 +142,8 @@ void Engine::commit(int n, bool keep) {
     check(!keep || (!toy.guess.empty() && n == (int) toy.win.size()), "a guess kept behind a window cut back");
     history_.insert(history_.end(), toy.win.begin(), toy.win.begin() + n);
     pos_ += n;
+    toy.read.resize((size_t) (pos_ - n));
+    toy.read.resize((size_t) pos_, false);
     if (!toy.guess.empty()) ++(keep ? toy.kept : toy.dropped);
     toy.finished = false, toy.launched = keep;
     toy.win = keep ? toy.guess : std::vector<int>{};
@@ -159,6 +166,7 @@ int Engine::draft(int T, bool from_main, int src, const std::vector<int>& t, int
         for (int i = 0; i < T; ++i) {
             check(i + 1 == T || t[(size_t) i] == history_[(size_t) (pos0 + i + 1)], "the token after a kept row");
             now.push_back(joined(std::vector<int>(history_.begin(), history_.begin() + pos0 + i + 1), {t[(size_t) i]}));
+            toy.read[(size_t) (pos0 + i)] = true;
         }
     } else {
         check(T == 1 && src >= 0 && src < (int) toy.cells.size(), "a chain goes on from a row of the call before");
@@ -197,6 +205,8 @@ std::vector<int> run(Engine& e, Session& s, const std::vector<int>& prompt, int 
     check(!toy.launched && !toy.finished && toy.guess.empty(), "a window left over after a reply");
     check(e.history() == joined(prompt, std::vector<int>(out.begin(), out.end() - 1)), "the engine holds the prompt and the reply but its last token");
     check(f != Finish::cancel || (stop_at && (int) out.size() >= stop_at), "a reply cancelled by nobody");
+    check(toy.read.size() == e.history().size() && std::all_of(toy.read.begin(), toy.read.end(), [](bool b) { return b; }),
+          "a row the draft layer never read, after a reply of " + std::to_string(out.size()));
     return out;
 }
 
@@ -287,6 +297,7 @@ void sampled(uint64_t seed, float noise, const Sampling& base, int lookup, int r
 int main() {
     try {
         setenv("FNX_AHEAD_MIN", "0", 1);   // a guess behind every window: more of them than the session would run
+        setenv("FNX_READ_TAIL", "15", 1);
         greedy();
         Sampling s;
         s.temperature = 1.f;

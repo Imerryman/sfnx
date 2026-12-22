@@ -129,6 +129,16 @@ void BatchDecoder::open(BatchLane& L, const std::vector<int>& rows, int p0) {
     ++L.chains;
 }
 
+void BatchDecoder::read(int lane, const std::vector<int>& rows, int p0, int next) {
+    if (mode_ != BatchDrafts::mtp || rows.empty()) return;
+    std::vector<int> after(rows.begin() + 1, rows.end());
+    after.push_back(next);
+    const int was = e_.lane();
+    e_.use_lane(lane);
+    (void) e_.draft((int) rows.size(), true, 0, after, p0);
+    e_.use_lane(was);
+}
+
 // the window's rows from its lanes as they stand (window, launch); limit: each lane's room (window's; null: launch's,
 // checked when it settles)
 void BatchDecoder::prepare(const std::vector<BatchLane*>& lanes, const std::vector<int>* limit, Pending& p) const {
@@ -308,6 +318,13 @@ std::vector<BatchDecoder::Emitted> BatchDecoder::settle_rows(const Pending& pw, 
     const auto td = std::chrono::steady_clock::now();
     last_calls = 0;
     draft_next(lanes, going, r0, got);
+    if (mode_ == BatchDrafts::mtp)   // the replies that ended here: their last rows too (Session::generate)
+        for (int i = 0; i < n; ++i) {
+            if (std::find(going.begin(), going.end(), i) != going.end()) continue;
+            e_.use_lane(lanes[(size_t) i]->lane);
+            (void) e_.draft(keep[(size_t) i], true, r0[(size_t) i], got[(size_t) i], e_.pos() - keep[(size_t) i]);
+            ++last_calls;
+        }
     last_draft_ms = ms_since(td);
     e_.use_lane(was);
     last_ms = ms_since(t0);

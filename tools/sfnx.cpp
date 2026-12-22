@@ -1094,6 +1094,7 @@ struct Server {
         done_line(st, is_eos(tok) ? fnx::Finish::stop : fnx::Finish::length);
         say("BADM " + std::to_string(i) + (more ? " 1" : " 0"));
         if (!more) {
+            if (dec && rows > 1) dec->read(sl.lane, first, p0, tok);
             sl.idle_since = std::chrono::steady_clock::now();
             return;
         }

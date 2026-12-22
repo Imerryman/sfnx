@@ -677,12 +677,16 @@ Finish Session::generate(int max_new, const Sampling& s, const std::function<voi
         st.drafts_accepted += used - 1;
         ctx.insert(ctx.end(), o.begin() + h, o.begin() + h + used);
         x = o[h + used - 1];
-        if (done) break;
         // the token after each kept row, for the draft layer: the prompt's rows are followed by the prompt's
         std::vector<int> after(rows.begin() + 1, rows.begin() + 1 + h);
         after.insert(after.end(), o.begin() + h, o.begin() + h + used);
         const int kept = h + used;
         tail.clear();
+        if (done) {   // no draft is wanted, but the draft layer reads the reply's last rows too: the next turn goes on from them
+            (void) e_.draft(kept, true, 0, after, p);
+            st.draft_ms += e_.last_draft_ms, st.draft_gpu_ms += e_.last_draft_gpu_ms, ++st.draft_calls;
+            break;
+        }
         // the next window's rows read ahead as its tokens become known (FNX_NGRAM=disk; nothing otherwise): x now, the
         // drafts as the draft layer makes them, so verify waits only for what the last of them still needs
         const bool ahead = e_.ngram_reads_ahead();
