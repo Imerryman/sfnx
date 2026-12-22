@@ -61,7 +61,18 @@ int child(const std::string& path, uint64_t id) {
                 usleep(1500 * 1000);
                 continue;
             }
-            if (kind == PK_COMMIT_ROWS) {
+            if (kind == PK_PREFILL) {
+                // Like the stage worker, finish the advertised rows before accepting the next command.
+                const int after = m.get();
+                const auto tokens = m.get_list(), plan = m.get_list();
+                m.done();
+                if (plan.empty() || plan[0] != (int) plan.size() - 1) throw std::runtime_error("expected one pass");
+                int rows = 0;
+                for (size_t i = 1; i < plan.size(); ++i) rows += plan[i];
+                if (rows != (int) tokens.size() || tokens.empty() || after != tokens.back() + 1)
+                    throw std::runtime_error("wrong pass length or following token");
+                pipe_st(&ch.hdr()->pf_read, pipe_ld(&ch.hdr()->pf_read) + plan[0]);
+            } else if (kind == PK_COMMIT_ROWS) {
                 const auto keep = m.get_list();
                 m.done();
                 PipeMsg o;
@@ -101,6 +112,36 @@ int main() {
         auto r = std::make_shared<PipeRemote>();
         r->chan.create(path, small_layout(), 7);
         const pid_t kid = spawn(path, 7);
+        // A disk prompt starts with a single chunk. Progress has to get a window back
+        // before any of the next pass's rows exist. Also exercise a short final chunk.
+        struct Chunk { std::vector<int> tokens; int after; };
+        int token = 100;
+        unsigned sent = 0;
+        for (const auto& sizes : std::vector<std::vector<int>>{{8}, {8, 8}, {8, 3}}) {
+            std::vector<Chunk> pass;
+            for (int size : sizes) {
+                std::vector<int> ids;
+                while (size-- > 0) ids.push_back(token++);
+                pass.push_back({ids, token});
+            }
+            const PipeMsg request = pipe_prefill_pass(pass);
+            PipeMsg copy = request;
+            check(copy.get() == token, "MTP token after this pass");
+            const auto payload = copy.get_list();
+            std::vector<int> expected;
+            for (const auto& c : pass) expected.insert(expected.end(), c.tokens.begin(), c.tokens.end());
+            check(payload == expected, "pass token order");
+            auto plan = sizes;
+            plan.insert(plan.begin(), (int) sizes.size());
+            check(copy.get_list() == plan, "preserve chunk boundaries");
+            copy.done();
+            r->post(PK_PREFILL, request);
+            sent += (unsigned) pass.size();
+            const PipeMsg window = pipe_window(2, sent, {0}, {1}, {42});
+            const auto result = r->wait(r->post(PK_WINDOW, window), PK_TOKENS, 5);
+            check(result.w == window.w && pipe_ld(&r->chan.hdr()->pf_read) == sent,
+                  "progress window completed before sending the next pass");
+        }
         std::mt19937 rng(12345);
         long answered = 0, words = 0;
         for (int k = 0; k < 6000; ++k) {

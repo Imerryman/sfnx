@@ -983,28 +983,11 @@ void Engine::prefill(const std::vector<int>& tokens, int after) {
     // than its GPU time (~0.1 ms of reads against ~0.26 ms a row), and a one-chunk pass followed by a whole one did not
     // (2.0 s for the one chunk's 1.06)
     const size_t first = m_.ple_rows->mode() == PleRows::Mode::DISK ? std::min(per, (size_t) pf_c_) : per;
-    // ---- ds41 WP5b: the first of two processes: the passes the loop below runs (each its chunks' rows) to the last's
-    // first, so it waits for each chunk's rows as they come. What could refuse the prompt midway is checked first (the
-    // context, the pages): once the last stage reads the prompt, a failure here leaves it waiting for rows, so any later
-    // failure stops both processes (the channel failed with the reason)
+    // Reserve the whole prompt before sending any pass. A refusal must leave both stages idle.
     if (remote_next()) {
         if (pos_ + (int) nt > max_ctx_) throw Refused("prefill: context full");
         ensure_pages(pos_ + (int) nt);
-        PipeMsg m;
-        m.put(after);
-        m.put_list(tokens);
-        std::vector<int> np;
-        for (size_t i = 0, span = first; i < nt; i += span, span = std::min(per, 2 * span)) {
-            std::vector<int> pc;
-            for (size_t a = i; a < std::min(nt, i + span); a += (size_t) pf_c_) pc.push_back((int) (std::min(nt, a + (size_t) pf_c_) - a));
-            np.push_back((int) pc.size());
-            np.insert(np.end(), pc.begin(), pc.end());
-        }
-        m.put((int) np.size());
-        for (int v : np) m.put(v);
-        remote_->post(PK_PREFILL, m);
     }
-    // ---- end ds41 WP5b
     auto chunks_of = [&](size_t i0, int half, size_t span) {
         std::vector<PfChunk> ch;
         for (size_t i = i0; i < std::min(nt, i0 + span); i += pf_c_) {
@@ -1026,6 +1009,9 @@ void Engine::prefill(const std::vector<int>& tokens, int after) {
         for (size_t i = 0, k = 0, span = first, grown = 0; i < nt; i += span, span = grown, ++k) {
             grown = std::min(per, 2 * span);
             std::vector<PfChunk> next = chunks_of(i + span, (int) ((k + 1) & 1), grown);
+            // on_prefill_chunk can synchronously decode another lane or end this read.
+            // Advertising later passes here strands that window behind their missing rows.
+            if (remote_next()) remote_->post(PK_PREFILL, pipe_prefill_pass(ch));
             prefill_pass(ch, staging, [&] { embed(i + span, next); });
             size_t e = i;
             for (const PfChunk& c : ch) {

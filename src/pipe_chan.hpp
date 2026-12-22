@@ -129,6 +129,23 @@ inline PipeMsg pipe_commit_rows(const std::vector<int>& keep) {
     return m;
 }
 
+// One PK_PREFILL may cover only the rows supplied before the next progress callback.
+// The serial stage worker must be free to handle that callback's decode window.
+template <class Chunk> PipeMsg pipe_prefill_pass(const std::vector<Chunk>& chunks) {
+    if (chunks.empty()) throw std::logic_error("pipe: empty prompt pass");
+    PipeMsg m;
+    m.put(chunks.back().after);
+    int rows = 0;
+    for (const auto& c : chunks) rows += (int) c.tokens.size();
+    m.put(rows);
+    for (const auto& c : chunks) m.w.insert(m.w.end(), c.tokens.begin(), c.tokens.end());
+    // Keep the v2 counted pass plan: one chunk count followed by its chunk sizes.
+    m.put(1 + (int) chunks.size());
+    m.put((int) chunks.size());
+    for (const auto& c : chunks) m.put((int) c.tokens.size());
+    return m;
+}
+
 inline PipeMsg pipe_window(int kind, unsigned seq, const std::vector<int>& lanes, const std::vector<int>& counts,
                            const std::vector<int>& tokens) {
     PipeMsg m;
