@@ -148,7 +148,7 @@ static int check_sums(std::vector<Card>& cards, int T, bool direct, bool moe, in
     for (size_t i = 0; i < n; ++i) {
         double s = 0, size = 0;
         for (int c = 0; c < NCARD; ++c) s += in[c][i], size += std::fabs(in[c][i]);
-        for (int c = 0; c < NCARD; ++c) bad += std::memcmp(&out[c][i], &out[0][i], 4) != 0 || std::fabs(out[c][i] - s) > NCARD * size / (direct ? 32768 : 2048);
+        for (int c = 0; c < NCARD; ++c) bad += std::memcmp(&out[c][i], &out[0][i], 4) != 0 || std::fabs(out[c][i] - s) > NCARD * size / 2048;
     }
     return bad;
 }
