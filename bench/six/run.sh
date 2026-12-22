@@ -9,15 +9,15 @@
 # most 45); TREE: a folder of trees/ (bin/sfnx, bin/sfnx_stage_f2, data/, ref/, front/). stdin held open is the caller's
 # sign of life: its end stops the run (NOWATCH=1: no caller to watch).
 set -uo pipefail
-base=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
+here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd) base=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 name=${1:?NAME} minutes=${2:?MINUTES} tree=${3:?TREE}
 shift 3
 [[ "$name" =~ ^[a-z0-9._-]{1,48}$ && "$minutes" =~ ^[0-9]{1,2}$ && "$minutes" -ge 1 && "$minutes" -le 45 ]] || { echo "bad NAME or MINUTES" >&2; exit 2; }
 [[ -x "$base/trees/$tree/bin/sfnx" ]] || { echo "no $base/trees/$tree/bin/sfnx" >&2; exit 2; }
 
 # this box: its cards in PCI order (the first stage's four, then the last's), image, models, python and lock (host.env.example)
-source "$base/six/host.env" || exit 2
-(( ${#cards[@]} >= 6 )) && [[ -n "$image" && -e "$model" && -d "$draft" && -x "$venv/bin/python" && -n "$lock" ]] || { echo "host.env: incomplete" >&2; exit 2; }
+source "$here/host.env" || exit 2
+(( ${#cards[@]} >= 6 )) && [[ -n "$image" && -e "$model" && -d "$draft" && -d "$venv" && -n "$lock" ]] || { echo "host.env: incomplete" >&2; exit 2; }
 hot=81 min_avail_mib=$((10 * 1024)) min_disk_kib=$((16 * 1024 * 1024))
 mem=${MEM_GIB:-120}
 
@@ -67,7 +67,7 @@ printf '%q ' "$@" > "$out/args.txt"
 cid=$(docker run -d --rm --init --name "$box" --label owner=sfnx-six --network none --user "$(id -u):$(id -g)" \
     --memory "${mem}g" --memory-swap "${mem}g" --pids-limit 4096 --ulimit memlock=-1 --ulimit core=0 --shm-size 6g \
     --cpuset-cpus 0-71 --cpuset-mems 0-1 "${dev[@]}" \
-    -v "$base/trees/$tree:/tree:ro" -v "$base/six:/six:ro" -v "$venv:$venv:ro" -v "$models:$models:ro" -v "$out:/out" -w /tree \
+    -v "$base/trees/$tree:/tree:ro" -v "$here:/six:ro" -v "$venv:$venv:ro" -v "$models:$models:ro" -v "$out:/out" -w /tree \
     -e SIX_MODEL="$model" -e SIX_DRAFT="$draft" \
     -e HOME=/tmp -e CUDA_DEVICE_ORDER=PCI_BUS_ID -e PYTHONDONTWRITEBYTECODE=1 \
     "$image" bash -c 'timeout -k 15 "$1" "$2" /six/bench.py "${@:3}" > /out/bench.log 2>&1; echo $? > /out/status' \

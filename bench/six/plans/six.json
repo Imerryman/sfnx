@@ -1,0 +1,42 @@
+{
+ "about": "the recommended six cards against the four-card service: every test, ABBA",
+ "order": [
+  "six",
+  "four",
+  "four",
+  "six"
+ ],
+ "tests": [
+  "solo",
+  "swap",
+  "turn",
+  "short",
+  "lanes",
+  "deep",
+  "long1",
+  "beside",
+  "long6"
+ ],
+ "layouts": {
+  "six": {
+   "cards": 6,
+   "split": 36,
+   "env": {
+    "FNX_ARENA": "1",
+    "FNX_READ_TAIL": "15",
+    "FNX_DECODE_TIMING": "1",
+    "FNX_AHEAD": "1",
+    "FNX_READ_DECODE_SHARE": "0.15"
+   },
+   "env2": {
+    "FNX_ARENA": "1"
+   }
+  },
+  "four": {
+   "cards": 4,
+   "env": {
+    "FNX_DECODE_TIMING": "1"
+   }
+  }
+ }
+}

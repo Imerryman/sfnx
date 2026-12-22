@@ -1,0 +1,167 @@
+{
+ "about": "what else the first stage could do: its experts split 6,6,4,4, its process on its cards' socket, the n-gram table in RAM, a fourth graph a window size; conversations taking turns with windows ahead and without; a 73k read beside a decoding lane by the lanes' share of the time",
+ "order": [
+  "base",
+  "ff64",
+  "pin",
+  "ngram",
+  "plain",
+  "g4",
+  "s10",
+  "s20",
+  "s30"
+ ],
+ "tests": [
+  "solo",
+  "lanes",
+  "deep"
+ ],
+ "layouts": {
+  "base": {
+   "cards": 6,
+   "split": 36,
+   "env": {
+    "FNX_ARENA": "1",
+    "FNX_READ_TAIL": "15",
+    "FNX_AHEAD": "1",
+    "FNX_DECODE_TIMING": "1"
+   },
+   "env2": {
+    "FNX_ARENA": "1"
+   },
+   "tests": [
+    "swap",
+    "solo",
+    "lanes",
+    "deep"
+   ]
+  },
+  "ff64": {
+   "cards": 6,
+   "split": 36,
+   "env": {
+    "FNX_ARENA": "1",
+    "FNX_READ_TAIL": "15",
+    "FNX_AHEAD": "1",
+    "FNX_DECODE_TIMING": "1",
+    "FNX_FF_BLOCKS": "6,6,4,4"
+   },
+   "env2": {
+    "FNX_ARENA": "1"
+   }
+  },
+  "pin": {
+   "cards": 6,
+   "split": 36,
+   "env": {
+    "FNX_ARENA": "1",
+    "FNX_READ_TAIL": "15",
+    "FNX_AHEAD": "1",
+    "FNX_DECODE_TIMING": "1"
+   },
+   "env2": {
+    "FNX_ARENA": "1"
+   },
+   "cpus": "0-17,36-53"
+  },
+  "ngram": {
+   "cards": 6,
+   "split": 36,
+   "env": {
+    "FNX_ARENA": "1",
+    "FNX_READ_TAIL": "15",
+    "FNX_AHEAD": "1",
+    "FNX_DECODE_TIMING": "1",
+    "FNX_NGRAM": "ram"
+   },
+   "env2": {
+    "FNX_ARENA": "1"
+   }
+  },
+  "s10": {
+   "cards": 6,
+   "split": 36,
+   "env": {
+    "FNX_ARENA": "1",
+    "FNX_READ_TAIL": "15",
+    "FNX_AHEAD": "1",
+    "FNX_DECODE_TIMING": "1",
+    "FNX_READ_DECODE_SHARE": "0.1"
+   },
+   "env2": {
+    "FNX_ARENA": "1"
+   },
+   "tests": [
+    "beside"
+   ]
+  },
+  "s20": {
+   "cards": 6,
+   "split": 36,
+   "env": {
+    "FNX_ARENA": "1",
+    "FNX_READ_TAIL": "15",
+    "FNX_AHEAD": "1",
+    "FNX_DECODE_TIMING": "1",
+    "FNX_READ_DECODE_SHARE": "0.2"
+   },
+   "env2": {
+    "FNX_ARENA": "1"
+   },
+   "tests": [
+    "beside"
+   ]
+  },
+  "s30": {
+   "cards": 6,
+   "split": 36,
+   "env": {
+    "FNX_ARENA": "1",
+    "FNX_READ_TAIL": "15",
+    "FNX_AHEAD": "1",
+    "FNX_DECODE_TIMING": "1",
+    "FNX_READ_DECODE_SHARE": "0.3"
+   },
+   "env2": {
+    "FNX_ARENA": "1"
+   },
+   "tests": [
+    "beside"
+   ]
+  },
+  "plain": {
+   "cards": 6,
+   "split": 36,
+   "env": {
+    "FNX_ARENA": "1",
+    "FNX_READ_TAIL": "15",
+    "FNX_AHEAD": "0",
+    "FNX_DECODE_TIMING": "1"
+   },
+   "env2": {
+    "FNX_ARENA": "1"
+   },
+   "tests": [
+    "swap",
+    "beside"
+   ]
+  },
+  "g4": {
+   "cards": 6,
+   "split": 36,
+   "env": {
+    "FNX_ARENA": "1",
+    "FNX_READ_TAIL": "15",
+    "FNX_AHEAD": "1",
+    "FNX_DECODE_TIMING": "1",
+    "FNX_GRAPH_SLOTS": "4"
+   },
+   "env2": {
+    "FNX_ARENA": "1"
+   },
+   "tests": [
+    "swap"
+   ]
+  }
+ }
+}

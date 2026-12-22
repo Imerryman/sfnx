@@ -1,0 +1,47 @@
+{
+ "about": "windows ahead against plain ones, every row's logits byte for byte: experts all in VRAM, then some in RAM",
+ "order": [
+  "vram",
+  "ram"
+ ],
+ "tests": [],
+ "layouts": {
+  "vram": {
+   "cards": 6,
+   "split": 36,
+   "env": {
+    "FNX_ARENA": "1",
+    "FNX_READ_TAIL": "15",
+    "FNX_DECODE_TIMING": "1",
+    "FNX_AHEAD": "1"
+   },
+   "env2": {
+    "FNX_ARENA": "1"
+   },
+   "tool": "bin/fnx_run MODEL ahead ref/long2.bin 700 1500 1",
+   "args": {
+    "--max-context": "8192",
+    "--batch": "1"
+   }
+  },
+  "ram": {
+   "cards": 6,
+   "split": 36,
+   "env": {
+    "FNX_ARENA": "1",
+    "FNX_READ_TAIL": "15",
+    "FNX_DECODE_TIMING": "1",
+    "FNX_AHEAD": "1",
+    "FNX_EXPERT_RAM_GIB": "3"
+   },
+   "env2": {
+    "FNX_ARENA": "1"
+   },
+   "tool": "bin/fnx_run MODEL ahead ref/code1.bin 40 1500 2",
+   "args": {
+    "--max-context": "8192",
+    "--batch": "1"
+   }
+  }
+ }
+}

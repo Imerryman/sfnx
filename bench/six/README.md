@@ -1,0 +1,68 @@
+# Flash-Next on six V100s, against four
+
+`run.sh` runs one plan of `bench.py` in a container of its own, under the box's GPU lock, and ends it on a time limit, a
+card at 81 C, unreadable sensors, under 10 GiB of memory or 16 GB of disk, or its caller gone. It starts and stops
+nothing else. A plan (`plans/*.json`) names layouts and tests; each layout in its `order` is a fresh load, so naming one
+twice is a repeat and `a b b a` cancels a drift. Every request, answer and log goes to `runs/TIME-NAME/`; the medians are
+at the end of its `bench.log`.
+
+## Setup
+
+    <dir>/six/            this folder, with host.env made from host.env.example
+    <dir>/trees/NAME/     bin/sfnx (FNX_NCARD=4), bin/sfnx_stage_f2 (FNX_NCARD=2 bin/sfnx_stage), bin/fnx_run, data/, ref/, front/
+    <dir>/runs/
+
+    ssh gpuhost bash <dir>/six/run.sh NAME MINUTES TREE PLAN < <(sleep 9000)
+
+`MEM_GIB` (120) caps the container's memory, `LOCK_WAIT` (7200) the wait for the lock. The held `stdin` is the caller's
+sign of life.
+
+## What to run, in this order
+
+| Plan | Minutes | Answers |
+|---|---|---|
+| `smoke` | 15 | both layouts load, answer, stop a reply and a long read, read six 73k prompts at once without a stall |
+| `exact` | 6 | windows ahead give plain windows' logits, byte for byte, with every expert in VRAM and with some in RAM |
+| `right` | 35 | sampled output with windows ahead is plain sampling's (`sample_test`); the front end when a client leaves in the middle of a reply or of a long read, when an engine process is killed, on a clean stop; the coding check's answers, thinking off and on, on both layouts |
+| `six` | 35 | the recommended six cards against four: one stream, conversations taking turns, short prompts, agent turns, 2 to 6 streams, long conversations, 73k prompts alone, beside a decoding lane and six at once |
+| `options` | 30 | the first stage's other settings, one at a time |
+| `eight` | 45 | below |
+
+`exact` and `right` pass or fail (the run's exit code; the answers are for reading). One run at a time in the queue where
+the cards are shared: a plan holds them from its first load to its last.
+
+Greedy answers (`edit1`, `code1`) should be the same between layouts for most of their length: the sums between cards are
+rounded to 16 bits in another order, so two near-equal tokens can swap. Sampled answers part early, also between the same
+layout with windows ahead on and off: a guess's drafts take random draws of their own, so the same seed then gives
+another sample of the same distribution. `right` runs both sides of that: with `FNX_AHEAD_MIN=2` no guess is made and the
+tokens are plain windows' own.
+
+## The six-card settings
+
+    first (0-3):  FNX_LAYERS=0,36   FNX_ARENA=1  FNX_READ_TAIL=15  FNX_AHEAD=1
+    last (4-5):   FNX_LAYERS=36,48  FNX_ARENA=1
+
+Nothing else on the cards when it loads: each process sizes its K/V pool from the VRAM that is free then, and holds back
+512 MiB a card for what it allocates in use (768 on the first with `FNX_AHEAD=1`; `FNX_ARENA_RESERVE_MIB`). An engine
+that was killed keeps its memory until it is a zombie, a second or more after its files in `/proc` are gone.
+
+## Switches
+
+| Switch | Process | Off | What it is |
+|---|---|---|---|
+| `split` (`FNX_LAYERS`) | both | 34 | the first layer of the last stage; 36 is the smallest that keeps every expert in VRAM |
+| `FNX_ARENA` | both | 0 | K/V pages lent from the coldest experts' slots as conversations grow; 0: a fixed pool |
+| `FNX_AHEAD` | first | 0 | one stream: the first stage starts the next window on a guess while the last works |
+| `FNX_READ_TAIL` | first | 0 | a prompt's last few tokens ride in its first window in place of a pass of their own |
+| `FNX_READ_DECODE_SHARE` | first | 0 | the share of the time decoding lanes get while a long prompt is read |
+| `FNX_PIPE_TELL` | first | 0 | (default 1) a prompt pass goes to the last stage after the windows beside it |
+
+## Eight cards
+
+Two stages of four: the last process is the same build as the first with `FNX_NCARD=4`, as `bin/sfnx_stage_f4`. In a plan:
+
+    {"cards": 8, "split": 24, "env": {...}, "env2": {...}, "cpus2": "18-35,54-71"}
+
+`cards` in `host.env` then lists eight, each stage's four together, in PCI order (`gpus`, `gpus2` in the layout name
+others). With 2 x 32 + 2 x 16 GB a stage, every expert fits at any split from about 20 to 28; the halves are even at 24, and the
+last also has the head and the draft layer, so try 24, 25 and 26. `plans/eight.json` does, with windows ahead on and off.

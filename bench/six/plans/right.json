@@ -1,0 +1,118 @@
+{
+ "about": "is it right: sampled output with windows ahead against plain sampling (sample_test), the same seeds with guesses, with none and on plain windows, the front end's clients and engines that go away, and the coding check's answers",
+ "order": [
+  "plain",
+  "never",
+  "ahead",
+  "six",
+  "four",
+  "panel-six",
+  "panel-four",
+  "sampling"
+ ],
+ "tests": [
+  "sampled"
+ ],
+ "layouts": {
+  "plain": {
+   "cards": 6,
+   "split": 36,
+   "env": {
+    "FNX_ARENA": "1",
+    "FNX_READ_TAIL": "15",
+    "FNX_AHEAD": "0",
+    "FNX_DECODE_TIMING": "1"
+   },
+   "env2": {
+    "FNX_ARENA": "1"
+   }
+  },
+  "never": {
+   "cards": 6,
+   "split": 36,
+   "env": {
+    "FNX_ARENA": "1",
+    "FNX_READ_TAIL": "15",
+    "FNX_AHEAD": "1",
+    "FNX_DECODE_TIMING": "1",
+    "FNX_AHEAD_MIN": "2"
+   },
+   "env2": {
+    "FNX_ARENA": "1"
+   }
+  },
+  "ahead": {
+   "cards": 6,
+   "split": 36,
+   "env": {
+    "FNX_ARENA": "1",
+    "FNX_READ_TAIL": "15",
+    "FNX_AHEAD": "1",
+    "FNX_DECODE_TIMING": "1"
+   },
+   "env2": {
+    "FNX_ARENA": "1"
+   },
+   "rec": true
+  },
+  "six": {
+   "cards": 6,
+   "split": 36,
+   "env": {
+    "FNX_ARENA": "1",
+    "FNX_READ_TAIL": "15",
+    "FNX_AHEAD": "1",
+    "FNX_DECODE_TIMING": "1"
+   },
+   "env2": {
+    "FNX_ARENA": "1"
+   },
+   "front": true
+  },
+  "four": {
+   "cards": 4,
+   "front": true
+  },
+  "panel-six": {
+   "cards": 6,
+   "split": 36,
+   "env": {
+    "FNX_ARENA": "1",
+    "FNX_READ_TAIL": "15",
+    "FNX_AHEAD": "1",
+    "FNX_DECODE_TIMING": "1"
+   },
+   "env2": {
+    "FNX_ARENA": "1"
+   },
+   "tests": [
+    "panel"
+   ]
+  },
+  "panel-four": {
+   "cards": 4,
+   "tests": [
+    "panel"
+   ]
+  },
+  "sampling": {
+   "cards": 6,
+   "split": 36,
+   "env": {
+    "FNX_ARENA": "1",
+    "FNX_READ_TAIL": "15",
+    "FNX_AHEAD": "1",
+    "FNX_DECODE_TIMING": "1",
+    "FNX_AHEAD_MIN": "0"
+   },
+   "env2": {
+    "FNX_ARENA": "1"
+   },
+   "tool": "bin/sample_test MODEL DRAFT VOCAB ref/open1.bin 600 24",
+   "args": {
+    "--max-context": "32768",
+    "--batch": "1"
+   }
+  }
+ }
+}
