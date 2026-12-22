@@ -84,8 +84,9 @@ struct Session {
     void park() { e.idle("park"); ++e.parks; e.available+=e.pages[id]; e.pages[id]=0; e.histories[id].clear(); }
     std::shared_ptr<Engine::SeqState> unload() { e.idle("unload"); auto s=std::make_shared<Engine::SeqState>(); s->tokens=e.histories[id]; park(); return s; }
     void reload(const Engine::SeqState& s) { e.idle("reload"); e.histories[id]=s.tokens; }
-    void clone_from(const Session&,size_t) { e.idle("clone"); }
-    size_t checkpoint_within(size_t) const { return 0; }
+    size_t checkpoint=0, cloned_at=0; const Session* cloned=nullptr;   // its last one; where a clone into this one landed, and whose it is
+    void clone_from(const Session& from,size_t upto) { e.idle("clone"); cloned=&from; cloned_at=upto; e.histories[id].assign(e.histories[from.id].begin(),e.histories[from.id].begin()+(long)upto); }
+    size_t checkpoint_within(size_t n) const { return checkpoint<=n ? checkpoint : 0; }
     CacheStats cache_stats() const { return {}; }
     std::vector<int> prompt; int held=0;   // held: the tail a read leaves to the first window (FNX_READ_TAIL)
     std::vector<int> unread() const { return std::vector<int>(prompt.end()-1-held,prompt.end()); }
