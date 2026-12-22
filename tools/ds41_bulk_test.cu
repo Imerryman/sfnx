@@ -285,6 +285,19 @@ void sums(Rng& g) {
     const Dev<float> last(part[G - 1]);
     bulk::add_to(out.p, last.p, way.p, size_t(n), 0);
     check(apart(out.get(), want) < 1e-3 && err.get()[0] == 0, "a sum of four as fp16: " + std::to_string(apart(out.get(), want)));
+    {   // the same all at once: the others' parts each rounded once, the owner's not at all
+        std::vector<std::unique_ptr<Dev<uint16_t>>> way1;
+        const uint16_t* at[G - 1];
+        for (int c = 0; c + 1 < G; ++c) {
+            const Dev<float> p(part[size_t(c)]);
+            way1.push_back(std::make_unique<Dev<uint16_t>>(size_t(n)));
+            bulk::to_f16(p.p, n, n, 1, way1.back()->p, err.p, 0);
+            cu(cudaDeviceSynchronize());
+        }
+        for (int c = 0; c + 1 < G; ++c) at[c] = way1[size_t(c)]->p;
+        bulk::add_parts(out.p, last.p, at, G - 1, size_t(n), 0);
+        check(apart(out.get(), want) < 6e-4 && err.get()[0] == 0, "a sum of four at once: " + std::to_string(apart(out.get(), want)));
+    }
     const Dev<float> big(std::vector<float>{4e4f, 1.f});
     bulk::add_f16(way.p, big.p, nullptr, 2, err.p, 0);
     bulk::add_f16(next.p, big.p, way.p, 2, err.p, 0);

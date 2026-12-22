@@ -48,6 +48,7 @@ void add_items(float* bo, const float* part, const int* row, const int* at, cons
 void add(float* dst, const float* a, const float* b, size_t n, cudaStream_t);            // dst = a + b
 void add_f16(uint16_t* y, const float* a, const uint16_t* b, size_t n, unsigned* err, cudaStream_t);   // y = a + b (b null: a)
 void add_to(float* dst, const float* a, const uint16_t* b, size_t n, cudaStream_t);
+void add_parts(float* dst, const float* a, const uint16_t* const* parts, int count, size_t n, cudaStream_t);   // dst = a + parts[0 .. count), at most 7
 // `rows` rows of `bytes` (whole words) out of page-locked host memory, `apart` bytes from one to the next there and packed on the card, by a
 // kernel's own loads. A card takes its copies through one engine and in order: a small one that everything waits for stands behind all the
 // experts queued before it.

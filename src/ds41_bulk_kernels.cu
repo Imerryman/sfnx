@@ -160,6 +160,16 @@ __global__ void k_add_f16(__half* __restrict__ y, const float* __restrict__ a, c
 __global__ void k_add_to(float* __restrict__ dst, const float* __restrict__ a, const __half* __restrict__ b, size_t n) {
     for (size_t e = blockIdx.x * (size_t) blockDim.x + threadIdx.x; e < n; e += (size_t) gridDim.x * blockDim.x) dst[e] = a[e] + __half2float(b[e]);
 }
+struct AddParts {
+    const __half* at[7];
+};
+__global__ void k_add_parts(float* __restrict__ dst, const float* __restrict__ a, AddParts parts, int count, size_t n) {
+    for (size_t e = blockIdx.x * (size_t) blockDim.x + threadIdx.x; e < n; e += (size_t) gridDim.x * blockDim.x) {
+        float v = a[e];
+        for (int i = 0; i < count; ++i) v += __half2float(parts.at[i][e]);
+        dst[e] = v;
+    }
+}
 __global__ void k_add_rows(float* __restrict__ dst, const float* __restrict__ src, const unsigned char* __restrict__ on) {
     const int t = blockIdx.x;
     if (!on[t]) return;
@@ -292,6 +302,17 @@ void add_to(float* dst, const float* a, const uint16_t* b, size_t n, cudaStream_
     need(dst && a && b && n > 0, "add_to");
     k_add_to<<<blocks_for(n, 256), 256, 0, st>>>(dst, a, (const __half*) b, n);
     done("add_to");
+}
+
+void add_parts(float* dst, const float* a, const uint16_t* const* parts, int count, size_t n, cudaStream_t st) {
+    need(dst && a && parts && count > 0 && count <= 7 && n > 0, "add_parts");
+    AddParts p{};
+    for (int i = 0; i < count; ++i) {
+        need(parts[i], "add_parts");
+        p.at[i] = reinterpret_cast<const __half*>(parts[i]);
+    }
+    k_add_parts<<<blocks_for(n, 256), 256, 0, st>>>(dst, a, p, count, n);
+    done("add_parts");
 }
 
 void add_rows(float* dst, const float* src, const unsigned char* on, int T, cudaStream_t st) {

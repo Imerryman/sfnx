@@ -417,6 +417,24 @@ struct BulkStage {
     // rows of the card h + 1 places behind it.
     // As fp16: a sum's rows take half the links' time, and copies of experts want the same links. (FNX_DS41_BULK_SUM32=1: as fp32.)
     void sum() {
+        if (direct()) {
+            each([&](int c, CardBuf& q, BulkCard& w) {
+                bulk::to_f16(w.bo, N, N, C, w.x16, w.err, w.st);   // (the layer's input has done its work)
+                for (int h = 0; h + 1 < G; ++h) {
+                    const int to = (c + 1 + h) % G;
+                    if (const size_t n = size_t(own(to)) * N)
+                        ck(cudaMemcpyPeerAsync(k[size_t(to)].in[h], b[size_t(to)]->dev, w.x16 + size_t(lo(to)) * N, q.dev, n * sizeof(uint16_t), w.st), "ds41 bulk sum");
+                }
+                record(w.passed[0], w.st);
+            });
+            each([&](int c, CardBuf&, BulkCard& w) {
+                if (!own(c)) return;
+                const uint16_t* parts[8] = {};
+                for (int h = 0; h + 1 < G; ++h) after(w.st, k[size_t((c + 1 + h) % G)].passed[0]), parts[h] = reinterpret_cast<const uint16_t*>(w.in[h]);
+                bulk::add_parts(w.bo_own, w.bo + size_t(lo(c)) * N, parts, G - 1, size_t(own(c)) * N, w.st);
+            });
+            return;
+        }
         if (!sum32) {
             for (int h = 0; h + 1 < G; ++h)
                 each([&](int c, CardBuf& q, BulkCard& w) {
@@ -450,8 +468,25 @@ struct BulkStage {
             if (own(c)) bulk::add(w.bo_own, w.bo + size_t(lo(c)) * N, w.in[G - 2], size_t(own(c)) * N, w.st);
         });
     }
+    // A short read's rows are a few hundred KB a card: what costs is the chain of hops round the ring, each waiting for the one before. All at
+    // once instead, everybody to everybody.
+    bool direct() const { return (quick & 8) && !sum32 && C <= BULK_WATCHED; }
     // Every card's part of an array of the chunk's rows to all the others.
     template <class Of> void share(Of rows, size_t bytes) {
+        if (direct()) {
+            each([&](int c, CardBuf& q, BulkCard& w) {
+                const size_t at = size_t(lo(c)) * bytes;
+                for (int h = 1; h < G && own(c); ++h) {
+                    const int to = (c + h) % G;
+                    ck(cudaMemcpyPeerAsync(rows(k[size_t(to)]) + at, b[size_t(to)]->dev, rows(w) + at, q.dev, size_t(own(c)) * bytes, w.st), "ds41 bulk share");
+                }
+                record(w.shared[0], w.st);
+            });
+            each([&](int c, CardBuf&, BulkCard& w) {
+                for (int h = 1; h < G; ++h) after(w.st, k[size_t((c + h) % G)].shared[0]);
+            });
+            return;
+        }
         for (int h = 0; h + 1 < G; ++h)
             each([&](int c, CardBuf& q, BulkCard& w) {
                 const int to = (c + 1) % G, owner = (c - h + G) % G;
