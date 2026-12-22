@@ -1096,6 +1096,7 @@ DraftPlacement dspark_placement(const Plan& p, int owner, int lanes, size_t scra
     return draft;
 }
 
+int load_context() { return ds41_context; }
 LoadPlan load_plan(const Plan& p, const Gguf& g, int context, int lanes, const std::vector<ExpertId>& ranked) {
     return load_plan(p, layout_of(g), context, lanes, ranked);
 }
@@ -1109,7 +1110,7 @@ DeviceStaging device_staging_plan(const char* setting, bool full_cpu_pool, const
 }
 
 LoadPlan load_plan(const Plan& base, const Layout& g, int context, int lanes, const std::vector<ExpertId>& ranked,
-                   int draft_owner, size_t draft_scratch, DeviceStaging staging) {
+                   int draft_owner, size_t draft_scratch, DeviceStaging staging, const WindowNeed& need) {
     if (!context) context = ds41_context;
     if (!lanes) lanes = ds41_lanes;
     if (context < 1 || context > base.ctx_train || lanes < 1 || lanes > 6)
@@ -1184,6 +1185,13 @@ LoadPlan load_plan(const Plan& base, const Layout& g, int context, int lanes, co
         // Twin prompt ring partials and double-buffered pipeline residuals.
         m.rings += 2 * rows * N * 4 + 2 * 16 * D * 4;
         if (st.head) m.scratch += rows * (c.v1 - c.v0) * 4;
+        if (need) {
+            const WindowBytes w = need(c, st);
+            m.rings += w.ring;
+            m.rings -= 2 * rows * N * 4 + 2 * 16 * D * 4;
+            m.scratch = w.scratch;
+            m.staging = 0;
+        }
         for (size_t bytes : {m.pages, m.rings, m.staging, m.scratch}) m.padding += (256 - bytes % 256) % 256;
         return m;
     };

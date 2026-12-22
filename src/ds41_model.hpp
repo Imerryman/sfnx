@@ -220,11 +220,19 @@ struct LoadPlan {
     std::vector<std::vector<Slice>> slices;
     std::vector<std::vector<char>> resident;  // [NL][NEXP], common to every card of a stage
 };
+int load_context();   // the context load_plan sizes for when it is given none (set_split_context)
 LoadPlan load_plan(const Plan&, const Gguf&, int context = 0, int lanes = 0, const std::vector<ExpertId>& ranked = {});
 enum class DeviceStaging { keep, omit_for_ordinary_pool };
+// FNX_DS41_COMPACT=1 (the full CPU pool with ordinary prefill): what an Engine's windows take on a card, counted by the
+// walk that hands the buffers out, in place of the fixed reservations below. Those keep room for 4,096-row prompt chunks,
+// a copy cache and staging that this profile has no code for: 1.3-2.6 GB of scratch a card, of which it used 20-60 MB.
+struct WindowBytes {
+    size_t scratch = 0, ring = 0;
+};
+using WindowNeed = std::function<WindowBytes(const CardPlan&, const StagePlan&)>;
 DeviceStaging device_staging_plan(const char* setting, bool full_cpu_pool, const char* prefill);
 LoadPlan load_plan(const Plan&, const Layout&, int context = 0, int lanes = 0, const std::vector<ExpertId>& ranked = {},
-                   int draft_owner = -1, size_t draft_scratch = 0, DeviceStaging staging = DeviceStaging::keep);
+                   int draft_owner = -1, size_t draft_scratch = 0, DeviceStaging staging = DeviceStaging::keep, const WindowNeed& need = {});
 // Diagnostic prefix on two physical cards. It retains the checked model contract,
 // but recomputes every byte count for this split before the ordinary loader runs.
 Plan prefix_plan(const Plan&, const Gguf&, int hi, int cut=0, bool one=false);

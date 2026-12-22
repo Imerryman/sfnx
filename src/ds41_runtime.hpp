@@ -30,6 +30,7 @@ struct Runtime {
     int prompt_rows = MAXT;
     bool prompt_pipeline = false;
     int routed_tile = 0;   // captured with this Model's target graphs
+    bool compact = false;    // FNX_DS41_COMPACT: the plan holds what the windows take and no copy cache
     bool mx_split = false;   // FNX_DS41_MX_SPLIT: the experts in VRAM (DSpark's too) in two planes, for experts_split
     std::unique_ptr<CardLoader> loader;
     std::shared_ptr<CpuTier> cpu_tier; // ds41 WP6b
@@ -43,6 +44,8 @@ struct Runtime {
     ~Runtime();
 };
 std::shared_ptr<Runtime> make_runtime(const Gguf&, int prefix = 0);
+// The scratch and ring bytes ds41_buffers takes on a card for windows of `rows` rows in the CPU pool's profile.
+WindowBytes window_bytes(const CardPlan&, const StagePlan&, int rows, int context, bool taps);
 void engram_rows(const Runtime&, const Gguf&, int p0, int T,
                  const std::function<int(int)>& tok, float* out);
 void expert_slice(const Gguf&, const CardPlan&, int layer, int expert, char* gu, char* dn);

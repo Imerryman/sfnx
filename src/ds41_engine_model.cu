@@ -419,6 +419,11 @@ std::shared_ptr<Runtime> make_runtime(const Gguf& g, int prefix) {
     const int tile = routed_tile_from_env(cpu_pool && !prefix);
     const auto split = env_int("FNX_DS41_MX_SPLIT", 0);
     if (split != 0 && split != 1) throw std::runtime_error("FNX_DS41_MX_SPLIT: 0 or 1");
+    const auto compact = env_int("FNX_DS41_COMPACT", 0), headroom = env_int("FNX_DS41_HEADROOM_MIB", 1024);
+    if (compact != 0 && compact != 1) throw std::runtime_error("FNX_DS41_COMPACT: 0 or 1");
+    if (headroom < 256 || headroom > 8192) throw std::runtime_error("FNX_DS41_HEADROOM_MIB: 256 to 8192");
+    if (const char* path = std::getenv("FNX_DS41_PREFILL"); compact && (!cpu_pool || prefix || (path && std::strcmp(path, "simple"))))
+        throw std::runtime_error("FNX_DS41_COMPACT=1 needs the full CPU pool Model and ordinary prefill");
     // The older admission (FNX_TIER_ADMIT) copies the GGUF's blocks into a slot the kernels would read as planes.
     if (split && (!cpu_pool || prefix || tile || env_int("FNX_TIER_ADMIT", 1) != 0))
         throw std::runtime_error("FNX_DS41_MX_SPLIT=1 needs the full CPU pool Model, FNX_DS41_ROUTED_TILE=0 and FNX_TIER_ADMIT=0");
@@ -436,6 +441,7 @@ std::shared_ptr<Runtime> make_runtime(const Gguf& g, int prefix) {
     r->prompt_pipeline = pipeline;
     r->routed_tile = tile;
     r->mx_split = split != 0;
+    r->compact = compact != 0;
     r->index_warp = index_warp;
     r->index_prefix = index_prefix;
     r->score_grid = score_grid;
@@ -494,13 +500,16 @@ std::shared_ptr<Runtime> make_runtime(const Gguf& g, int prefix) {
         }
     }
     // Pinned mappings and graph executables consume VRAM outside the loader arena.
-    const size_t target_headroom = size_t(prefix ? 256 : 1024) << 20;
+    const size_t target_headroom = size_t(prefix ? 256 : headroom) << 20;
     if (NCARD != 8) for (auto& c : p.cards) {
         if (c.usable <= target_headroom) throw std::runtime_error("ds41: insufficient target headroom on logical CUDA " + std::to_string(c.dev));
         c.usable -= target_headroom;
     }
     r->plan=load_plan(p,ml,prefix?256:0,prefix?1:0,cpu_pool?pool_rank(p):std::vector<ExpertId>{},
-                      owner,owner>=0?dspark_scratch_bytes():0,staging);
+                      owner,owner>=0?dspark_scratch_bytes():0,staging,
+                      !compact ? WindowNeed{} : [&, taps = owner >= 0](const CardPlan& c, const StagePlan& st) {
+                          return window_bytes(c, st, prompt_rows, load_context(), taps && st.head && c.dev == p.cards[st.card0].dev && c.dev != owner);
+                      });
     if (const auto& d = r->plan.draft; d.enabled())
         std::fprintf(stderr, "ds41 DSpark plan: CUDA %d, taps CUDA %d, weights %zu B, buffers %zu B, graph/allocator allowance %zu B, reserve %zu B\n",
                      d.owner, d.tap_card, d.weights, d.buffers, DS_GRAPH_MARGIN, d.reserve());
