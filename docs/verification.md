@@ -513,6 +513,7 @@ card of another arch than the build's (`src/card_check.hpp`).
 | Windows ahead (`FNX_AHEAD`) against plain windows, every row's logits byte for byte, guesses kept and dropped at random (needs the two processes: `bench/six`, plan `exact`) | `bin/fnx_run MODEL ahead` |
 | A lone lane's reply with windows ahead over a toy model: greedy tokens the model's own; sampled ones, every sequence of seven tokens as often as the model has it (chi-square against the enumerated distribution); the engine's calls in order (CPU) | `bin/session_ahead_test` |
 | Batched drafts' sampler against plain sampling, in distribution (3 lanes, open1, 600 seeds: every p ≥ 0.34) | `SAMPLE_TEST_LANES=3 bin/sample_test` |
+| A batched window's lanes drafting in one call (`FNX_DRAFT_LANES`) against a call a lane, over a toy model: the same drafts, distributions, random draws and tokens (CPU) | `bin/batch_together_test` |
 | The batched-draft row plan against a brute force over every split | `bin/batch_plan_test` |
 | The prompt path's ring steps: two and three cards' sequences, and consecutive sums over both buffer sets on every supported count (CPU) | `bin/pf_ring_plan_test` |
 | YaRN's band, per-pair angles and magnitude against ggml's formulas, and the settings it refuses | `bin/rope_test` |

@@ -228,6 +228,9 @@ bin/pipe_state_test: tools/pipe_state_test.cpp src/seq_state.cpp src/engine.hpp 
 bin/session_ahead_test: tools/session_ahead_test.cpp src/session.cpp src/seq_state.cpp src/session.hpp src/engine.hpp src/env.hpp build/ncard build/model
 	mkdir -p bin && g++-14 -O2 -std=c++17 -Wall -I$(CUDA)/include $(CPU_DEFS) -pthread -o $@ tools/session_ahead_test.cpp src/session.cpp src/seq_state.cpp
 test-bin: bin/sfnx_server_test bin/pipe_state_test bin/session_ahead_test
+bin/batch_together_test: tools/batch_together_test.cpp src/batch.cpp src/session.cpp src/seq_state.cpp src/batch.hpp src/batch_plan.hpp src/session.hpp src/engine.hpp src/env.hpp build/ncard build/model
+	mkdir -p bin && g++-14 -O2 -std=c++17 -Wall -I$(CUDA)/include $(CPU_DEFS) -pthread -o $@ tools/batch_together_test.cpp src/batch.cpp src/session.cpp src/seq_state.cpp
+test-bin: bin/batch_together_test
 
 bin/pipe2_gpu_test: build/tool_pipe2_gpu_test.o
 	@mkdir -p bin
