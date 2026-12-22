@@ -419,10 +419,23 @@ static int run() {
         }
         check(refused, "a process of another pair does not attach");
         std::printf("another pair's id: %s\n", refused ? "ok" : "FAIL");
-        a.hdr()->version = PIPE_SHM_VERSION - 1;
-        bool mixed=false;
-        try { PipeChan old; old.attach(path,10,1); } catch(const std::exception&) { mixed=true; }
-        check(mixed,"mixed protocol versions must not attach");
+        // nor does a process of another protocol: version 4's PK_COMMIT is a word shorter and it knows no PK_PAGES, so the
+        // two would part at the first commit
+        check(PIPE_SHM_VERSION == 5, "the protocol's number goes up with its messages");
+        for (const uint32_t other : {4u, 6u}) {
+            a.hdr()->version = other;
+            bool mixed = false;
+            try {
+                PipeChan old;
+                old.attach(path, 10, 1);
+            } catch (const std::exception&) {
+                mixed = true;
+            }
+            check(mixed, "a process of protocol 5 attaches to a file of protocol " + std::to_string(other));
+        }
+        a.hdr()->version = PIPE_SHM_VERSION;
+        PipeChan same;
+        same.attach(path, 10, 1);
     }
     unlink(path.c_str());
     std::printf(fails ? "pipe_chan_test: %d failure(s)\n" : "pipe_chan_test: ok\n", fails);

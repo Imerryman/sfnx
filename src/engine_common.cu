@@ -703,6 +703,13 @@ void Engine::trim_pages() {
     std::sort(free_pages_.begin(), free_pages_.end(), std::greater<int>());
 }
 
+void Engine::pages_told(int pages) {
+    trim_pages();
+    if (lane_pages(cur_) != pages)
+        throw std::runtime_error("lane " + std::to_string(cur_) + " holds " + std::to_string(lane_pages(cur_)) + " pages at position " + std::to_string(pos_) +
+                                 ", " + std::to_string(pages) + " in the first stage's process");
+}
+
 void Engine::reset() {
     if (rec_on()) rec_line("Z");
     if (!pending_.empty() || !rows_pending_.lanes.empty() || sync_rows_ || stage_busy()) throw std::runtime_error("reset: a window is not committed");
