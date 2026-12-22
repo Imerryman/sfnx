@@ -19,7 +19,7 @@ after another in one hold of the cards. An entry of the order may name its own t
   prof    true: both processes under nsys (host.env's), every kernel of every card with its times, into LAYOUT.N.first and
           .last.nsys-rep (window.py reads them; slower by the tracing)
   tool    a command of the tree in the server's place ("bin/fnx_run MODEL ahead ref/code1.bin 64 600"; MODEL, DRAFT and
-          VOCAB are filled in): it runs to its end, its words the result; nodraft: the last stage without the draft layer
+          VOCAB are filled in): it runs to its end, its words the result; nodraft: the last stage without the draft layer; draft: its files, in the tree
           (fnx_run logits has none)
 Each layout of the order is a fresh load, so a layout named twice is a repeat; ABBA orders cancel a drift. Everything
 goes to /out: results.jsonl (one test a line), tokens.jsonl (what each request answered), the processes' logs.
@@ -116,6 +116,7 @@ class Engine:
     def __init__(self, label, spec):
         self.label, self.spec, self.lines, self.procs, self.logs = label, spec, queue.Queue(), [], {}
         last = spec.get("cards", 4) - 4   # the second process's cards
+        draft = str(TREE / spec["draft"]) if "draft" in spec else DRAFT
         base = {k: v for k, v in BASE.items() if "serve" not in spec or not k.startswith("FNX_")}
         env = {**base, "CUDA_VISIBLE_DEVICES": spec.get("gpus", "0,1,2,3"), **spec.get("env", {})}
         args = {**BASE_ARGS, **spec.get("args", {})}
@@ -131,13 +132,13 @@ class Engine:
                 env2["FNX_REC"] = str(OUT / f"{label}.last.rec")
             if os.path.exists(PIPE):
                 os.unlink(PIPE)
-            self.spawn("last", [str(TREE / spec.get("bin2", f"bin/sfnx_stage_f{last}")), MODEL] + (["none"] if spec.get("nodraft") else [DRAFT, VOCAB]), env2, spec.get("cpus2", "18-26,54-62"))
+            self.spawn("last", [str(TREE / spec.get("bin2", f"bin/sfnx_stage_f{last}")), MODEL] + (["none"] if spec.get("nodraft") else [draft, VOCAB]), env2, spec.get("cpus2", "18-26,54-62"))
         if "tool" in spec:
             exe, *rest = spec["tool"].split()
             env |= dict(FNX_MAX_CTX=args["--max-context"], FNX_LANES=args["--batch"])
-            self.p = self.spawn("first", [str(TREE / exe)] + [dict(MODEL=MODEL, DRAFT=DRAFT, VOCAB=VOCAB).get(x, x) for x in rest], env, spec.get("cpus", ""), stdout=subprocess.PIPE)
+            self.p = self.spawn("first", [str(TREE / exe)] + [dict(MODEL=MODEL, DRAFT=draft, VOCAB=VOCAB).get(x, x) for x in rest], env, spec.get("cpus", ""), stdout=subprocess.PIPE)
             return
-        cmd = [str(TREE / spec.get("bin", "bin/sfnx")), "--serve", "--native", MODEL, "--mtp", DRAFT, "--draft-vocab", VOCAB]
+        cmd = [str(TREE / spec.get("bin", "bin/sfnx")), "--serve", "--native", MODEL, "--mtp", draft, "--draft-vocab", VOCAB]
         for k, v in args.items():
             cmd += [k] if v is None else [k, v]
         self.p = self.spawn("first", cmd, env, spec.get("cpus", ""), stdin=subprocess.PIPE, stdout=subprocess.PIPE)
@@ -456,6 +457,14 @@ def t_prof_depth(e):
     yield "prof/depth", {"from": t0, "to": time.time(), "wall_ms": r["wall_ms"], "generated": r["generated"]}, []
 
 
+def t_seeds(e):
+    """Sampled replies alone, a dozen seeds a prompt: how many drafts stand differs from text to text."""
+    for name, seed in (("code1", 21), ("prose2", 41)):
+        for k in range(12):
+            r = e.solo(prompt(name), 384, **dict(PROD_SAMPLING, seed=seed + k))
+            yield f"seeds/{name}", solo_row(r), [r["tokens"]]
+
+
 def t_deep(e):
     """Long conversations decoding: one of 100k tokens alone (t_depth), then three of 50k together."""
     yield from t_depth(e)
@@ -684,7 +693,7 @@ def summary(order):
     """The medians, a column a layout; then whether the greedy answers are the first layout's."""
     rows = [json.loads(x) for x in (OUT / "results.jsonl").read_text().splitlines()]
     names = list(dict.fromkeys(x.partition(":")[0] for x in order))
-    show = (("solo/", "tps"), ("short/", "ttft_ms"), ("turn/", "ttft_ms"), ("swap/", "tps"), ("swap/", "ttft_ms"), ("switch/", "ttft_ms"), ("panel/", "score"), ("lanes/", "every_tps"), ("lanes/", "overall_tps"), ("deep/", "tps"), ("deep/", "every_tps"), ("long/", "read_tps"), ("long/", "ttft_ms"),
+    show = (("solo/", "tps"), ("seeds/", "tps"), ("short/", "ttft_ms"), ("turn/", "ttft_ms"), ("swap/", "tps"), ("swap/", "ttft_ms"), ("switch/", "ttft_ms"), ("panel/", "score"), ("lanes/", "every_tps"), ("lanes/", "overall_tps"), ("deep/", "tps"), ("deep/", "every_tps"), ("long/", "read_tps"), ("long/", "ttft_ms"),
             ("long/", "lane_tps_during"))
     print("\n%-28s" % "median (runs)" + "".join("%20s" % n for n in names))
     for test in dict.fromkeys(r["test"] for r in rows):
