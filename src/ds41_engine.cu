@@ -117,6 +117,91 @@ template<class S>void window_scratch(CardBuf& b,S& scratch,int rows,int vocab,bo
     b.shgu=floats(rows*2*b.ffs);b.shhq=wide(rows*q8_1_bytes(b.ffs));b.shout=floats(rows*N);
     b.head_logits=floats(size_t(rows)*std::max(1,vocab));
 }
+// A layer on one card in three parts, each launched on every card of the stage before the next. rows: a batch's lane table
+// (null: the card's own lane); pending: the layer before left its output in b.bo; taps: keep the draft's.
+void layer_attention(CardBuf& b,int l,int T,const int*const* rows,bool pending,bool taps=true){
+    const auto& p=b.runtime->plan.model;const auto& bl=p.blocks[l];const std::string base="blk."+std::to_string(l)+".";
+    descriptors<<<1,32,0,b.st>>>(b.desc,b.counts,b.ctl,b.current,rows,l,bl.kv_src,bl.ratio,T);
+    if(bl.engram>=0){project(b,base+"engram_kv.weight",b.ple_rows+bl.engram*6144,b.egkv,T,2*6144);ds41::engram_gate(b.res,b.mix,{pending?b.bo:nullptr,N},b.egkv,5*N,fweight(b,base+"engram_gate.weight"),T,p.eps,b.st);}
+    // ds41 WP11b: hc_boundary emits the stream mean after the pending write.
+    float* tap=taps&&b.draft_seed&&l>=ds41::DS_TARGET0?b.draft_tap:nullptr;
+    boundary(b,base,"attn",pending&&bl.engram<0,T,tap);
+    if(tap)ck(cudaMemcpy2DAsync(b.draft_taps+(l-ds41::DS_TARGET0)*N,ds41::DS_TAP_W*4,tap,N*4,N*4,T,cudaMemcpyDeviceToDevice,b.st),"DSpark taps");
+    const bool fused=b.runtime->dense_fast;DenseSet dense;
+    if(fused){
+        // All that read this layer's input, then all that read the query's low-rank rows.
+        dense.add(b,base+"attn_q_a.weight",b.tq,b.td,N,b.qr);dense.add(b,base+"attn_kv.weight",b.tq,b.td,N,b.kv);
+        if(bl.kv_own){dense.add(b,base+"attn_compressor_kv.weight",b.tq,b.td,N,b.ca);if(bl.ratio==2)dense.add(b,base+"attn_compressor_gate.weight",b.tq,b.td,N,b.cg);}
+        if(bl.idx_own)dense.add(b,base+"indexer.proj.weight",b.tq,b.td,N,b.iw);
+        dense.run(b,T);ds41_attn::rms(b.qr,fweight(b,base+"attn_q_a_norm.weight"),1280,T,p.eps,b.st);
+        ds41::quantize_rows(b.qr,1280,1280,nullptr,b.tmp_tq,b.tmp_td,T,b.st);
+        dense.add(b,base+"attn_q_b.weight",b.tmp_tq,b.tmp_td,1280,b.q);if(bl.idx_own)dense.add(b,base+"indexer.attn_q_b.weight",b.tmp_tq,b.tmp_td,1280,b.iq);
+        dense.run(b,T);
+    }else{
+        project(b,base+"attn_q_a.weight",b.x,b.qr,T);ds41_attn::rms(b.qr,fweight(b,base+"attn_q_a_norm.weight"),1280,T,p.eps,b.st);
+        project(b,base+"attn_q_b.weight",b.qr,b.q,T);
+    }
+    ds41_attn::rope(b.q,b.desc,512,b.groups*8,T,bl.ratio!=0,false,b.st);
+    if(!fused)project(b,base+"attn_kv.weight",b.x,b.kv,T);
+    ds41_attn::rms(b.kv,fweight(b,base+"attn_kv_a_norm.weight"),512,T,p.eps,b.st);ds41_attn::window_store(b.kv,b.desc,256,T,bl.ratio!=0,b.st);
+    if(bl.kv_own){if(!fused){project(b,base+"attn_compressor_kv.weight",b.x,b.ca,T);if(bl.ratio==2)project(b,base+"attn_compressor_gate.weight",b.x,b.cg,T);}
+        ds41_attn::compress(b.ca,bl.ratio==2?b.cg:nullptr,fweight(b,base+"attn_compressor_norm.weight"),b.latent,b.desc,256,bl.ratio,T,b.st);
+        project(b,base+"indexer.attn_k.weight",b.latent,b.key,T);ds41_attn::rms(b.key,fweight(b,base+"indexer.k_norm.weight"),128,T,p.eps,b.st);
+        ds41_attn::key_store(b.key,b.desc,bl.ratio,T,b.st);ds41_attn::compressed_store(b.latent,b.desc,bl.ratio,T,b.st);
+    }
+    if(bl.idx_own){if(!fused)project(b,base+"indexer.attn_q_b.weight",b.qr,b.iq,T);ds41_attn::rope(b.iq,b.desc,128,32,T,true,false,b.st);ds41_attn::round(b.iq,4096,T,ds41_attn::Grid::IndexFP4,b.st);
+        if(!fused)project(b,base+"indexer.proj.weight",b.x,b.iw,T);
+        scale32<<<(T*32+127)/128,128,0,b.st>>>(b.iw,T);
+        int stride=bl.cand_use?16384:b.stride;
+        ds41_attn::index_scores(b.iq,b.iw,b.desc,bl.ratio,bl.cand_use?b.entries:nullptr,bl.cand_use?b.nblocks:nullptr,
+                                b.score,stride,T,b.st,b.runtime->index_warp,b.runtime->score_grid);
+        ds41_attn::top(b.score,bl.cand_use?b.entries:nullptr,bl.cand_use?b.nblocks:b.counts,stride,512,b.sel,T,b.st,b.runtime->index_prefix);
+        if(bl.cand_src){int blocks=(b.stride+7)/8;ds41_attn::candidate_scores(b.score,b.desc,b.bscore,b.nblocks,b.stride,blocks,T,b.st);ds41_attn::top(b.bscore,nullptr,b.nblocks,blocks,2048,b.blocks,T,b.st,b.runtime->index_prefix);ds41_attn::candidate_expand(b.blocks,b.desc,b.entries,b.nblocks,T,b.st,b.runtime->score_grid);}
+    }
+    ds41_attn::attention(b.q,fweight(b,base+"attn_sinks.weight")+p.cards[b.logical].g0*8,b.desc,256,bl.ratio,bl.ratio?b.sel:nullptr,b.apart,b.att,b.groups,T,b.st,b.runtime->attn_tree);
+    ds41_attn::output_input(b.att,b.desc,b.groups,T,bl.ratio!=0,b.st);
+    if(fused){
+        const int cols=b.groups*4096;
+        ds41::quantize_rows(b.att,cols,cols,nullptr,b.atq,b.atd,T,b.st);
+        for(int g=0;g<b.groups;++g){
+            dense.add(b,base+"attn_output_a.weight",b.atq+g*4096,b.atd+g*128,cols,b.z+g*1024,b.groups*1024,g*1024,1024);
+            if(dense.n==ds41::DENSE_SEGS)dense.run(b,T);
+        }
+        if(dense.n)dense.run(b,T);
+        ds41::quantize_rows(b.z,b.groups*1024,b.groups*1024,nullptr,b.tmp_tq,b.tmp_td,T,b.st);
+        dense.add(b,base+"attn_output_b.weight",b.tmp_tq,b.tmp_td,b.groups*1024,b.bo);dense.run(b,T);
+    }else{
+        for(int g=0;g<b.groups;++g)project(b,base+"attn_output_a.weight",b.att+g*4096,b.z+g*1024,T,b.groups*4096,b.groups*1024,g*1024,1024);
+        project(b,base+"attn_output_b.weight",b.z,b.bo,T);
+    }
+    ds41::stage_sum(b.ring,b.bo,T,(unsigned*)(b.ctl+1),2*l,b.st);
+}
+void layer_route(CardBuf& b,int l,int T,const ds41::Publish& pub){
+    const auto& p=b.runtime->plan.model;const std::string base="blk."+std::to_string(l)+".";
+    boundary(b,base,"ffn",true,T);
+    const bool pool=bool(b.runtime->cpu_tier);
+    auto route_experts=[&]{
+    // ds41 WP6b: only residents become GPU jobs; the lead publishes all cold picks.
+    ds41::route({fweight(b,base+"ffn_gate_inp.weight"),fweight(b,base+"exp_probs_b.bias"),p.expert_scale,pool?b.ec.slot_of+l*NEXP:nullptr},b.x,{b.lg,b.topi,b.topw,b.jobs,b.njobs,b.gmask,b.ncpu,b.counter},pool&&b.logical==b.runtime->plan.model.stages[p.cards[b.logical].stage].card0?&pub:nullptr,T,b.st);
+    if(pool)ds41::pool_record(b,l,T);
+    };
+    // ds41 WP6b: publish before shared work can occupy the SMs; overlap the CPU with both GPU experts.
+    if(pool)route_experts();
+    ck(cudaEventRecord(b.fork,b.st),"ds41 fork");ck(cudaStreamWaitEvent(b.st2,b.fork,0),"ds41 fork wait");
+    // The gate view starts the loader's gate | up planes.
+    ds41::shared_expert(qweight(weight(b,base+"ffn_gate_shexp.weight")),qweight(weight(b,base+"ffn_down_shexp.weight")),b.ffs,b.xq,p.clamp_shexp[l],b.shgu,b.shhq,b.shout,N,T,b.st2);ck(cudaEventRecord(b.join,b.st2),"ds41 shared done");
+    if(!pool)route_experts();
+}
+void layer_experts(CardBuf& b,int l,int T){
+    const auto& p=b.runtime->plan.model;
+    if(!b.runtime->cpu_tier){cache_backing(b,l,T);cache_plan_topi(b.topi,T*TOPK,l,b.ec,b.cache_list,b.st);
+    ds41::stage_misses(*b.runtime,b.logical,l,b.cache_list,(const char**)b.ec.host_gu,(const char**)b.ec.host_dn,b.st);moe_cache(l,b.ec.dn_off[0],b.ec.slot_bytes[0]-b.ec.dn_off[0],b.ec,b.cache_list,b.st);}
+    const ds41::MxExperts gu{nullptr,0,b.ec.ep_gu+l*NEXP},dn{nullptr,0,b.ec.ep_dn+l*NEXP};
+    if(b.runtime->mx_split)ds41::experts_split(gu,dn,b.ffs,b.jobs,b.njobs,T*TOPK,T*TOPK,b.tq,b.td,b.topw,p.clamp_exp[l],b.gu,b.ehq,b.part,N,T,b.st);
+    else{ds41::experts_gu(gu,b.ffs,b.jobs,b.njobs,T*TOPK,b.xq,b.topw,p.clamp_exp[l],b.gu,b.ehq,T,b.st,b.runtime->routed_tile);
+        ds41::experts_down(dn,b.ffs,b.jobs,b.njobs,T*TOPK,b.ehq,b.part,N,T,b.st,b.runtime->routed_tile);}
+    ck(cudaStreamWaitEvent(b.st,b.join,0),"ds41 shared join");ds41::moe_combine(b.part,N,b.gmask,b.shout,N,b.bo,N,T,b.st);
+}
 }
 namespace ds41 {
 namespace {
@@ -250,87 +335,17 @@ void ds41_layers(std::vector<CardBuf*>& cards,int T,bool batched,size_t table,co
             ds41_attn::candidate_expand(b.blocks,b.desc,b.entries,b.nblocks,T,b.st,b.runtime->score_grid);
         }});
     bool pending=false;
-    for(int l=sp.lo;l<sp.hi;++l){const auto& bl=p.blocks[l];std::string base="blk."+std::to_string(l)+".";
-        each([&](CardBuf& b){
-            descriptors<<<1,32,0,b.st>>>(b.desc,b.counts,b.ctl,b.current,batched?b.lane_rows[table]:nullptr,l,bl.kv_src,bl.ratio,T);
-            if(bl.engram>=0){project(b,base+"engram_kv.weight",b.ple_rows+bl.engram*6144,b.egkv,T,2*6144);ds41::engram_gate(b.res,b.mix,{pending?b.bo:nullptr,N},b.egkv,5*N,fweight(b,base+"engram_gate.weight"),T,p.eps,b.st);}
-            // ds41 WP11b: hc_boundary emits the stream mean after the pending write.
-            float* tap=b.draft_seed&&l>=ds41::DS_TARGET0?b.draft_tap:nullptr;
-            boundary(b,base,"attn",pending&&bl.engram<0,T,tap);
-            if(tap)ck(cudaMemcpy2DAsync(b.draft_taps+(l-ds41::DS_TARGET0)*N,ds41::DS_TAP_W*4,tap,N*4,N*4,T,cudaMemcpyDeviceToDevice,b.st),"DSpark taps");
-            const bool fused=b.runtime->dense_fast;DenseSet dense;
-            if(fused){
-                // All that read this layer's input, then all that read the query's low-rank rows.
-                dense.add(b,base+"attn_q_a.weight",b.tq,b.td,N,b.qr);dense.add(b,base+"attn_kv.weight",b.tq,b.td,N,b.kv);
-                if(bl.kv_own){dense.add(b,base+"attn_compressor_kv.weight",b.tq,b.td,N,b.ca);if(bl.ratio==2)dense.add(b,base+"attn_compressor_gate.weight",b.tq,b.td,N,b.cg);}
-                if(bl.idx_own)dense.add(b,base+"indexer.proj.weight",b.tq,b.td,N,b.iw);
-                dense.run(b,T);ds41_attn::rms(b.qr,fweight(b,base+"attn_q_a_norm.weight"),1280,T,p.eps,b.st);
-                ds41::quantize_rows(b.qr,1280,1280,nullptr,b.tmp_tq,b.tmp_td,T,b.st);
-                dense.add(b,base+"attn_q_b.weight",b.tmp_tq,b.tmp_td,1280,b.q);if(bl.idx_own)dense.add(b,base+"indexer.attn_q_b.weight",b.tmp_tq,b.tmp_td,1280,b.iq);
-                dense.run(b,T);
-            }else{
-                project(b,base+"attn_q_a.weight",b.x,b.qr,T);ds41_attn::rms(b.qr,fweight(b,base+"attn_q_a_norm.weight"),1280,T,p.eps,b.st);
-                project(b,base+"attn_q_b.weight",b.qr,b.q,T);
-            }
-            ds41_attn::rope(b.q,b.desc,512,b.groups*8,T,bl.ratio!=0,false,b.st);
-            if(!fused)project(b,base+"attn_kv.weight",b.x,b.kv,T);
-            ds41_attn::rms(b.kv,fweight(b,base+"attn_kv_a_norm.weight"),512,T,p.eps,b.st);ds41_attn::window_store(b.kv,b.desc,256,T,bl.ratio!=0,b.st);
-            if(bl.kv_own){if(!fused){project(b,base+"attn_compressor_kv.weight",b.x,b.ca,T);if(bl.ratio==2)project(b,base+"attn_compressor_gate.weight",b.x,b.cg,T);}
-                ds41_attn::compress(b.ca,bl.ratio==2?b.cg:nullptr,fweight(b,base+"attn_compressor_norm.weight"),b.latent,b.desc,256,bl.ratio,T,b.st);
-                project(b,base+"indexer.attn_k.weight",b.latent,b.key,T);ds41_attn::rms(b.key,fweight(b,base+"indexer.k_norm.weight"),128,T,p.eps,b.st);
-                ds41_attn::key_store(b.key,b.desc,bl.ratio,T,b.st);ds41_attn::compressed_store(b.latent,b.desc,bl.ratio,T,b.st);
-            }
-            if(bl.idx_own){if(!fused)project(b,base+"indexer.attn_q_b.weight",b.qr,b.iq,T);ds41_attn::rope(b.iq,b.desc,128,32,T,true,false,b.st);ds41_attn::round(b.iq,4096,T,ds41_attn::Grid::IndexFP4,b.st);
-                if(!fused)project(b,base+"indexer.proj.weight",b.x,b.iw,T);
-                scale32<<<(T*32+127)/128,128,0,b.st>>>(b.iw,T);
-                int stride=bl.cand_use?16384:b.stride;
-                ds41_attn::index_scores(b.iq,b.iw,b.desc,bl.ratio,bl.cand_use?b.entries:nullptr,bl.cand_use?b.nblocks:nullptr,
-                                        b.score,stride,T,b.st,b.runtime->index_warp,b.runtime->score_grid);
-                ds41_attn::top(b.score,bl.cand_use?b.entries:nullptr,bl.cand_use?b.nblocks:b.counts,stride,512,b.sel,T,b.st,b.runtime->index_prefix);
-                if(bl.cand_src){int blocks=(b.stride+7)/8;ds41_attn::candidate_scores(b.score,b.desc,b.bscore,b.nblocks,b.stride,blocks,T,b.st);ds41_attn::top(b.bscore,nullptr,b.nblocks,blocks,2048,b.blocks,T,b.st,b.runtime->index_prefix);ds41_attn::candidate_expand(b.blocks,b.desc,b.entries,b.nblocks,T,b.st,b.runtime->score_grid);}
-            }
-            ds41_attn::attention(b.q,fweight(b,base+"attn_sinks.weight")+p.cards[b.logical].g0*8,b.desc,256,bl.ratio,bl.ratio?b.sel:nullptr,b.apart,b.att,b.groups,T,b.st,b.runtime->attn_tree);
-            ds41_attn::output_input(b.att,b.desc,b.groups,T,bl.ratio!=0,b.st);
-            if(fused){
-                const int cols=b.groups*4096;
-                ds41::quantize_rows(b.att,cols,cols,nullptr,b.atq,b.atd,T,b.st);
-                for(int g=0;g<b.groups;++g){
-                    dense.add(b,base+"attn_output_a.weight",b.atq+g*4096,b.atd+g*128,cols,b.z+g*1024,b.groups*1024,g*1024,1024);
-                    if(dense.n==ds41::DENSE_SEGS)dense.run(b,T);
-                }
-                if(dense.n)dense.run(b,T);
-                ds41::quantize_rows(b.z,b.groups*1024,b.groups*1024,nullptr,b.tmp_tq,b.tmp_td,T,b.st);
-                dense.add(b,base+"attn_output_b.weight",b.tmp_tq,b.tmp_td,b.groups*1024,b.bo);dense.run(b,T);
-            }else{
-                for(int g=0;g<b.groups;++g)project(b,base+"attn_output_a.weight",b.att+g*4096,b.z+g*1024,T,b.groups*4096,b.groups*1024,g*1024,1024);
-                project(b,base+"attn_output_b.weight",b.z,b.bo,T);
-            }
-            ds41::stage_sum(b.ring,b.bo,T,(unsigned*)(b.ctl+1),2*l,b.st);
-        });
+    for(int l=sp.lo;l<sp.hi;++l){
+        each([&](CardBuf& b){layer_attention(b,l,T,batched?b.lane_rows[table]:nullptr,pending);});
         // Launch every peer's sum before a diagnostic host sync can wait on one.
-        each([&](CardBuf& b){
-            boundary(b,base,"ffn",true,T);
-            const bool pool=bool(b.runtime->cpu_tier);
-            auto route_experts=[&]{
-            // ds41 WP6b: only residents become GPU jobs; the lead publishes all cold picks.
-            ds41::Publish pub;if(pool)pub=ds41::pool_publish(b,l);
-            ds41::route({fweight(b,base+"ffn_gate_inp.weight"),fweight(b,base+"exp_probs_b.bias"),p.expert_scale,pool?b.ec.slot_of+l*NEXP:nullptr},b.x,{b.lg,b.topi,b.topw,b.jobs,b.njobs,b.gmask,b.ncpu,b.counter},pool&&b.logical==sp.card0?&pub:nullptr,T,b.st);
-            if(pool)ds41::pool_record(b,l,T);
-            };
-            // ds41 WP6b: publish before shared work can occupy the SMs; overlap the CPU with both GPU experts.
-            if(pool)route_experts();
-            ck(cudaEventRecord(b.fork,b.st),"ds41 fork");ck(cudaStreamWaitEvent(b.st2,b.fork,0),"ds41 fork wait");
-            // The gate view starts the loader's gate | up planes.
-            ds41::shared_expert(qweight(weight(b,base+"ffn_gate_shexp.weight")),qweight(weight(b,base+"ffn_down_shexp.weight")),b.ffs,b.xq,p.clamp_shexp[l],b.shgu,b.shhq,b.shout,N,T,b.st2);ck(cudaEventRecord(b.join,b.st2),"ds41 shared done");
-            if(!pool)route_experts();
-        });
-        each([&](CardBuf& b){if(!b.runtime->cpu_tier){cache_backing(b,l,T);cache_plan_topi(b.topi,T*TOPK,l,b.ec,b.cache_list,b.st);
-            ds41::stage_misses(*b.runtime,b.logical,l,b.cache_list,(const char**)b.ec.host_gu,(const char**)b.ec.host_dn,b.st);moe_cache(l,b.ec.dn_off[0],b.ec.slot_bytes[0]-b.ec.dn_off[0],b.ec,b.cache_list,b.st);}
-            const ds41::MxExperts gu{nullptr,0,b.ec.ep_gu+l*NEXP},dn{nullptr,0,b.ec.ep_dn+l*NEXP};
-            if(b.runtime->mx_split)ds41::experts_split(gu,dn,b.ffs,b.jobs,b.njobs,T*TOPK,T*TOPK,b.tq,b.td,b.topw,p.clamp_exp[l],b.gu,b.ehq,b.part,N,T,b.st);
-            else{ds41::experts_gu(gu,b.ffs,b.jobs,b.njobs,T*TOPK,b.xq,b.topw,p.clamp_exp[l],b.gu,b.ehq,T,b.st,b.runtime->routed_tile);
-                ds41::experts_down(dn,b.ffs,b.jobs,b.njobs,T*TOPK,b.ehq,b.part,N,T,b.st,b.runtime->routed_tile);}
-            ck(cudaStreamWaitEvent(b.st,b.join,0),"ds41 shared join");ds41::moe_combine(b.part,N,b.gmask,b.shout,N,b.bo,N,T,b.st);if(b.runtime->cpu_tier)ds41::pool_wait(b,l,T);ds41::stage_sum(b.ring,b.bo,T,(unsigned*)(b.ctl+1),2*l+1,b.st);
+        each([&](CardBuf& b){layer_route(b,l,T,b.runtime->cpu_tier?ds41::pool_publish(b,l):ds41::Publish{});});
+        each([&](CardBuf& b){layer_experts(b,l,T);
+            // The cards' own experts need nothing from the CPU: summed first, their exchange passes while it still computes.
+            // Then every card adds the CPU's part itself, the same values to the same sum, so the cards stay equal.
+            const bool cpu=bool(b.runtime->cpu_tier),first=b.runtime->sum_first;
+            if(cpu&&!first)ds41::pool_wait(b,l,T);
+            ds41::stage_sum(b.ring,b.bo,T,(unsigned*)(b.ctl+1),2*l+1,b.st);
+            if(cpu&&first)ds41::pool_wait(b,l,T);
         });pending=true;
         if(dump){each([&](CardBuf& b){ds41::hc_boundary(b.res,b.mix,{b.bo,N},{},{},nullptr,b.hc_scratch,b.err,T,p.eps,p.hc_eps,b.st);});pending=false;dump(l,cards[0]->res,D);}
     }

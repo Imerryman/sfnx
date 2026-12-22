@@ -15,6 +15,8 @@ size_t pool_mailbox_bytes(const Runtime&);
 void pool_attach(CardBuf&);
 Publish pool_publish(CardBuf&, int layer);
 void pool_record(CardBuf&, int layer, int rows);
+// Waits for the CPU's answer and adds it to the card's experts: on the stage's lead, before the ring sum, or with
+// FNX_DS41_SUM_FIRST on every card of the stage, after it.
 void pool_wait(CardBuf&, int layer, int rows);
 void pool_tick(Runtime&);
 void pool_restart(Runtime&);

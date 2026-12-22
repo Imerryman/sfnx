@@ -30,6 +30,7 @@ struct Runtime {
     int prompt_rows = MAXT;
     bool prompt_pipeline = false;
     int routed_tile = 0;   // captured with this Model's target graphs
+    bool sum_first = false;  // FNX_DS41_SUM_FIRST: the cards' experts are summed before the CPU's answer; the present Engine's
     bool dense_fast = false; // FNX_DS41_DENSE_FAST: a layer's projections by dense_rows; the present Engine's
     bool compact = false;    // FNX_DS41_COMPACT: the plan holds what the windows take and no copy cache
     int adapt = 0;           // FNX_DS41_ADAPT: free expert slots on each card for swaps while windows run; 0: a fixed placement
