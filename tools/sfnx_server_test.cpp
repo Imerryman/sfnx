@@ -43,6 +43,13 @@ int main() {
             auto pass=[&](int done) { const size_t n=f.engine.commits.size(); usleep(30000); progress(done,8000); f.idle(); return (int)(f.engine.commits.size()-n); };
             const int middle=pass(4000), last=pass(7999);
             check(middle>=10 && middle<=60,"the lanes' share of a pass's time"); check(last<=4,"the last pass is not held up"); }
+        for(int slot:{2,-1}) {   // asked to give way, a read does while more than a window's rows are left of it; its last rows it reads. A stop ends it anywhere
+            Fixture f; if(slot<0) f.input.solo_yield_slot=2, f.input.solo_yield_upto=3; else f.input.yield_upto[2]=3;
+            const auto progress=f.server->progress(slot,3);
+            auto ended=[&](int done) { try { progress(done,8000); } catch(const Interrupted& it) { check(it.read==done,"as far as the read got"); return true; } return false; };
+            check(ended(4096) && ended(8000-fnx::MAXT-1),"a read asked to give way"); check(!ended(8000-fnx::MAXT) && !ended(7995),"no way given with the first token next");
+            if(slot<0) f.input.stop_now=true; else f.input.bstop_upto[2]=3;
+            check(ended(7995),"a stopped read"); }
         { Fixture f; f.launch(); GenReq r; r.slot=2; r.seq=3; r.max_new=1; r.ids={11,12,13}; f.server->admit(r); f.idle(); }
         { Fixture f; f.launch(); GenReq r; r.seq=3; r.max_new=1; r.ids={11,12,13}; f.server->solo(r); f.idle(); }
         for(int held:{0,2}) for(float temperature:{0.f,1.f}) {   // a read that leaves the prompt's tail: its rows in the first window, all kept, then the draft layer's

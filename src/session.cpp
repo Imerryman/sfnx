@@ -238,12 +238,14 @@ void Session::read(const std::vector<int>& prompt, GenStats& st, const std::func
     // also leaves its first message (the system prompt, with the tools) parked as a conversation of its own
     std::vector<size_t> cps;
     if (caching) {
-        for (size_t i = body; i-- > at + 1;)
-            if (prompt[i] == turn_) {
-                cps.push_back(i);
-                break;
-            }
-        if (hints.keep > (int) at && (size_t) hints.keep < body) cps.push_back((size_t) hints.keep);
+        size_t boundary = body;
+        while (boundary-- > 1 && prompt[boundary] != turn_) {}
+        for (const size_t i : {boundary, (size_t) std::max(0, hints.keep)}) {
+            if (i == 0 || i >= body) continue;
+            if (i > at) cps.push_back(i);
+            // a read stopped right here by its progress left no checkpoint
+            else if (i == at && (live_.ckpts.empty() || live_.ckpts.back()->tokens.size() < at)) checkpoint(live_);
+        }
     }
     size_t root = 0;
     if (caching && at == 0 && body > 1 && prompt[0] == turn_ && (prompt[1] == ROLE_SYSTEM || prompt[1] == ROLE_DEVELOPER))

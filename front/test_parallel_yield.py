@@ -110,6 +110,27 @@ class ParallelServiceYield(tp.FakeEngineCase):
         self.assertEqual(yields[:1], [[admitted[0][1], str(80 * 32)]], log)
         self.assertFalse(any(self.engine.slot_busy))
 
+    def test_a_long_read_gives_way_to_the_next_turn_of_a_chat_no_slot_holds(self):
+        """giveway_new_tokens: a chat answered alone ran on the solo path, so no slot holds it, but the engine does. Its next
+        turn waits with the few tokens it adds, not with its whole length, and another's long read gives way to it."""
+        self.start(2)
+        self.engine.giveway_new = True
+        self.engine.TURN_ID = 256                       # the test tokenizer's <|im_start|>
+        talk = [{"role": "user", "content": "word " * 440}]
+        reply = self.chat(talk)["choices"][0]["message"]["content"]
+        self.assertFalse(any(self.engine.slot_held))    # solo
+        ended = {}
+        cold = threading.Thread(target=lambda: (self.chat("long " * 600), ended.setdefault("cold", time.time())))
+        cold.start()
+        time.sleep(0.15)
+        self.chat(talk + [{"role": "assistant", "content": reply}, {"role": "user", "content": "and then?"}])
+        ended.setdefault("turn", time.time())
+        cold.join(30)
+        # the chat is longer than half of the cold prompt: by lengths it would have waited for all of that
+        log = self.log.read_text().splitlines()
+        self.assertEqual(len([x for x in log if x.startswith("YIELD ")]), 1, log)
+        self.assertLess(ended["turn"], ended["cold"] - 0.3, ended)
+
     def test_no_way_given_to_a_long_one(self):
         """Two prompts of about the same length: no BYIELD (it only goes to a much shorter one)."""
         self.start(2)

@@ -706,6 +706,9 @@ class StrataEngine:
         # what each slot's sessions hold (prompt + every token a window fed), so a conversation's next turn goes to
         # the slot that has its start (the engine checks it again); when the slot was last used
         self.slot_held: list[list[int]] = [[] for _ in range(self.batch)]
+        # the conversations last answered, whatever path they took (_wait_len): the engine keeps them on a lane or in its
+        # conversation cache, also those that ran on the solo path or whose slot another request has taken since
+        self.answered: list[list[int]] = []
         self.slot_used = [0.0] * self.batch
         self.slot_live: list[dict | None] = [None] * self.batch   # /metrics: the request in each slot
         # #1012: the admission state belongs to the server, not to one engine process.  restart() runs this again
@@ -1230,18 +1233,30 @@ class StrataEngine:
 
     def _wait_len(self, prompt: list[int]) -> int:
         """What a request waiting for the control lines registers for #656: its prompt's length, or with giveway_new
-        the tokens it would read - its prompt less the longest start of it a slot holds (a conversation's next turn
+        the tokens it would read - its prompt less the longest start of it the engine holds (a conversation's next turn
         reads only the new part, however long the conversation is)."""
         if not self.giveway_new:
             return len(prompt)
         with self.slot_cv:
-            held = max((self._held_prefix(b, prompt) for b in range(self.batch)), default=0)
+            held = max((self._held_start(h, prompt) for h in self.slot_held + self.answered), default=0)
         return max(1, len(prompt) - held)
+
+    def _note_answered(self, stream: list[int]) -> None:
+        """A request is over and the engine holds `stream`, its prompt and the tokens fed: kept for _wait_len, one a
+        conversation (the turn before it goes), the last `batch` of them."""
+        with self.slot_cv:
+            others = [h for h in self.answered if not self._held_start(h, stream)]
+            self.answered = [stream, *others][:self.batch]
+
+    def _read_start(self, prompt: list[int]) -> tuple[int, int]:
+        """(read, total) of a read about to start (_read_left's `seen` before its first PP line): the engine goes on from
+        what it holds."""
+        return len(prompt) - self._wait_len(prompt), len(prompt)
 
     def _read_left(self, prompt: list[int], seen) -> int:
         """The reading side of #656: its prompt's length, or with giveway_new what is left of this read by its last PP
         line (`seen`: (read, total) as this request last saw it; the shared self.progress is reset when a request
-        arrives), its whole length before the first."""
+        arrives)."""
         if not self.giveway_new or not seen or seen[1] != len(prompt) or not 0 <= seen[0] <= seen[1]:
             return len(prompt)
         return seen[1] - seen[0]
@@ -1296,7 +1311,7 @@ class StrataEngine:
                         with self.slot_cv:
                             return self.waiting > 0
 
-                    seen = None       # this read's last (read, total) from PP lines (_read_left)
+                    seen = self._read_start(prompt)     # this read's last (read, total) from PP lines (_read_left)
 
                     def give_way():   # at a PP line, and between two far apart (the engine takes it at its next boundary)
                         nonlocal reserved, seen
@@ -1404,13 +1419,13 @@ class StrataEngine:
                             "started": time.time(), "first_token": None}
                     self.slot_live[slot] = live
                     self._last_done = None                  # (#879: this admission's DONE decides below)
+                    seen = self._read_start(prompt)         # this admission's last (read, total) from PP lines (_read_left)
                     self._send(f"{head} {','.join(str(int(t)) for t in prompt)}")
                     self.slot_held[slot] = []               # the admission overwrites what the slot held
                     phase = "admit"
                     self._ctl_mode, self._ctl_result, self._yielded = "batch", None, None
                     self._ctl_erred = False
                     asked = False
-                    seen = None       # this admission's last (read, total) from PP lines (_read_left)
 
                     def ask():        # as give_way above, for the slot this admission reads into
                         nonlocal asked, seen
@@ -1570,6 +1585,8 @@ class StrataEngine:
             # a restart since this request's engine was started replaced the slots' state with the new engine's, whose
             # slots other requests hold now: what this one held went with its engine, so it frees, stops and sends nothing
             same_engine = self.gen == born
+            if out and phase != "lost" and same_engine:
+                self._note_answered(list(ids) + out[:-1])
             if reserved is not None and same_engine:
                 with self.slot_cv:
                     self.slot_busy[reserved] = False
@@ -1621,7 +1638,10 @@ class StrataEngine:
         or the assistant header), so a prompt that agrees with the held tokens up to there is that chat's next turn
         too (#2518: it was only found by the engine's own source search, after pick_slot had sent it to another slot
         and the request in that slot had overwritten the chat whose cache the next one needed)."""
-        h = self.slot_held[b]
+        return self._held_start(self.slot_held[b], prompt)
+
+    def _held_start(self, h: list[int], prompt: list[int]) -> int:
+        """_held_prefix for a held stream `h`."""
         if not h:
             return 0
         if len(h) < len(prompt) and prompt[:len(h)] == h:

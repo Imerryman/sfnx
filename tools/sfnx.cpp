@@ -812,7 +812,9 @@ struct Server {
         return [this, slot, seq, since](int done, int total) {
             say("PP " + std::to_string(done) + " " + std::to_string(total));
             if (in.stop_now) throw Interrupted{done};
-            if (slot >= 0 ? in.yielded(slot, seq) || in.bstopped(slot, seq) : solo_yield_to(seq) >= 0) throw Interrupted{done};
+            if (slot >= 0 && in.bstopped(slot, seq)) throw Interrupted{done};
+            // with a window's rows left the first token is next, sooner than the way could be given: the read ends
+            if (total - done > fnx::MAXT && (slot >= 0 ? in.yielded(slot, seq) : solo_yield_to(seq) >= 0)) throw Interrupted{done};
             if (!any_decoding()) return;
             const auto t0 = std::chrono::steady_clock::now();
             const std::chrono::duration<double> pass = t0 - *since;

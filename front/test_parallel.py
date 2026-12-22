@@ -200,6 +200,7 @@ class PickSlot(unittest.TestCase):
         e.slot_held = [[] for _ in range(n)]
         e.slot_used = [0.0] * n
         e.slot_live = [None] * n
+        e.answered = []
         return e
 
     def test_the_slot_that_holds_the_conversation(self):
@@ -274,6 +275,29 @@ class PickSlot(unittest.TestCase):
         # nor does a read nearly done give way to a turn that would cost more than the rest
         e.wait_lens = [[100]]
         self.assertFalse(e._shorter_waiting(e._read_left(cold, (len(cold) - 150, len(cold)))))
+        # a read is as long as what it adds from its start on, before any PP line
+        self.assertEqual(e._read_left(returning, e._read_start(returning)), 100)
+        self.assertEqual(e._read_left(cold, e._read_start(cold)), len(cold))
+
+    def test_give_way_counts_what_no_slot_holds(self):
+        # the engine also keeps a conversation that ran on the solo path, or whose slot another request has taken since
+        T = StrataEngine.TURN_ID
+        e = self.engine(2)
+        e.slot_cv = threading.Condition()
+        e.giveway_new = True
+        chats = [[T, 100 + c] + list(range(10_000 * c, 10_000 * c + 5_000)) + [T, 7, 8, 9] for c in (1, 2, 3)]
+        said = [50, 51, 52]
+        e._note_answered(chats[0] + said)
+        self.assertEqual(e._wait_len(chats[0] + said + [T, 1, 2]), 3)               # the reply went back as it was
+        self.assertEqual(e._wait_len(chats[0] + [60, T, 1, 2]), 8)                  # ... or in other tokens: from its turn on
+        self.assertEqual(e._wait_len(chats[1]), len(chats[1]))                      # another conversation: all of it
+        # one entry a conversation, its last turn's; as many of them as slots
+        e._note_answered(chats[1] + said)
+        longer = chats[0] + said + [T, 1, 2, 3]
+        e._note_answered(longer + said)
+        self.assertEqual(e.answered, [longer + said, chats[1] + said])
+        e._note_answered(chats[2] + said)
+        self.assertEqual(e.answered, [chats[2] + said, longer + said])
 
     def test_slots_view(self):
         e = self.engine(2)
@@ -320,7 +344,8 @@ class FakeEngineCase(unittest.TestCase):
             self.tmp.cleanup()
 
     def chat(self, text, max_tokens=64):
-        body = {"messages": [{"role": "user", "content": text}], "max_tokens": max_tokens, "reasoning_effort": "none"}
+        messages = [{"role": "user", "content": text}] if isinstance(text, str) else text
+        body = {"messages": messages, "max_tokens": max_tokens, "reasoning_effort": "none"}
         req = urllib.request.Request(self.base + "/v1/chat/completions", data=json.dumps(body).encode(),
                                      headers={"Content-Type": "application/json"})
         with urllib.request.urlopen(req, timeout=60) as r:
