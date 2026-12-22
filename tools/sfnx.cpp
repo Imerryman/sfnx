@@ -817,8 +817,10 @@ struct Server {
             const auto t0 = std::chrono::steady_clock::now();
             const std::chrono::duration<double> pass = t0 - *since;
             // nothing after the last pass (at most a first window's rows left): the read's first token is next, and then its
-            // lane decodes with the others. A prompt of one pass reads as fast as without a share
-            const double budget_s = done < total - fnx::MAXT ? pass.count() * read_share / (1.0 - read_share) : 0.0;
+            // lane decodes with the others. A prompt of one pass reads as fast as without a share. A pass's chunks are
+            // reported one by one once all of it is read: what the lane holds by now says whether it was the last
+            const int read = std::max(done, e.lane_pos(e.lane()));
+            const double budget_s = read < total - fnx::MAXT ? pass.count() * read_share / (1.0 - read_share) : 0.0;
             try {
                 do {
                     decode_step();
