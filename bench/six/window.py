@@ -18,7 +18,7 @@ import subprocess
 import sys
 
 GROUPS = (("sums", ("k_ring", "k_sum_direct")), ("attention merge", ("k_att_merge",)), ("selection lists", ("k_idx_pick_send", "k_idx_pick_merge")),
-          ("hand-off out", ("k_pipe_send",)), ("hand-off in", ("k_pipe_wait", "k_pipe_recv")))
+          ("hand-off out", ("k_pipe_send",)), ("the stage before", ("k_pipe_wait",)), ("hand-off in", ("k_pipe_recv",)))
 MOVES = {k: g for g, names in GROUPS for k in names}
 
 

@@ -419,22 +419,33 @@ def t_prof(e):
         yield f"prof/{name}", {"from": t0, "to": time.time(), "wall_ms": r["wall_ms"], "generated": n}, []
 
 
+def next_turns(e, ids, max_new, seed):
+    """The conversations read, a few tokens each, then a short next turn of every one at once: all of them decode together
+    whatever share the lanes got while the others were read."""
+    read = e.batch([(x, 8, dict(ckpt=1)) for x in ids], timeout=150)
+    asks = []
+    for k, (x, r) in enumerate(zip(ids, read["rows"])):
+        said = r["tokens"] if r["tokens"][-1] == TAIL[0] else r["tokens"] + TAIL[:1]
+        asks.append((x + said + TAIL[1:2] + USER + prompt("long114")[20000 + 700 * k:][:40] + TAIL, max_new, dict(PROD_SAMPLING, seed=seed + k, ckpt=1)))
+    b = e.batch(asks, timeout=150)
+    return dict(batch_row(b), read_ms=read["wall_ms"], reused=[r["reused"] for r in b["rows"]]), [r["tokens"] for r in b["rows"]]
+
+
 def t_deep(e):
-    """Long conversations decoding: one of 100k tokens alone, then three of 50k together (their reads in the wall time)."""
+    """Long conversations decoding: one of 100k tokens alone, then three of 50k together."""
     r = e.solo(cut(100000, 40), 400, **dict(PROD_SAMPLING, seed=9))
     yield "deep/1x100k", solo_row(r), [r["tokens"]]
-    b = e.batch([(cut(50000, 300 + 55000 * k), 400, dict(PROD_SAMPLING, seed=20 + k)) for k in range(3)], timeout=150)
-    yield "deep/3x50k", batch_row(b), [r["tokens"] for r in b["rows"]]
+    row, said = next_turns(e, [cut(50000, 300 + 55000 * k) for k in range(3)], 400, 20)
+    yield "deep/3x50k", row, said
 
 
 def t_full(e):
-    """Six conversations of 200k tokens, all decoding at the end: more K/V than either stage has before it lends."""
+    """Six conversations of 200k tokens, decoding together: more K/V than either stage has before it lends."""
     text = prompt("long164")[3:-9] + prompt("long114")[3:-9]
     n = 200000 - len(USER) - len(TAIL)
-    b = e.batch([(USER + text[13000 * k:][:n] + TAIL, 300, dict(PROD_SAMPLING, seed=30 + k)) for k in range(6)], timeout=150)
+    row, said = next_turns(e, [USER + text[13000 * k:][:n] + TAIL for k in range(6)], 300, 30)
     lent = [x.split("fnx: arena: ")[1] for name in e.logs for x in e.logs[name].read_text(errors="replace").splitlines() if "slots lent" in x]
-    yield "deep/6x200k", dict(batch_row(b), read_tps=1e3 * 6 * 200000 / b["wall_ms"], lends=len(lent), last_lend=lent[-1][:160] if lent else ""), \
-        [r["tokens"] for r in b["rows"]]
+    yield "deep/6x200k", dict(row, read_tps=1e3 * 6 * 200000 / row["read_ms"], lends=len(lent), last_lend=lent[-1][:160] if lent else ""), said
 
 
 def t_beside(e):
