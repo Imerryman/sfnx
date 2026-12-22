@@ -1,8 +1,8 @@
 """Runs of the standard agent benchmark beside each other: python3 agent_table.py RUN_DIR[:LABEL]...   (a run's folder; LABEL where it has several)
 
 A table a phase, a column a run: what agent_bench.py measured, then what the cards did meanwhile, from hold.sh's gpu.csv: the share of the time a card
-of each stage ran a kernel (nvidia-smi's utilization) and its power, and from the engine's log the time a stage's cards waited for the CPU's experts,
-as a share of the time replies were being written."""
+of each stage ran a kernel (nvidia-smi's utilization) and its power; from the engine's log the time a stage's cards waited for the CPU's experts, as a
+share of the time somebody's reply was being written, and the share of the phase that went into reading prompts and into recording graphs."""
 import calendar, json, statistics as st, sys, time
 from pathlib import Path
 
@@ -13,6 +13,15 @@ def runs():
         for f in sorted(Path(d).glob("*.phases.jsonl")):
             if label and f.name != f"{label}.phases.jsonl": continue
             yield Path(d), f.name.split(".")[0], {(p := json.loads(l))["phase"]: p for l in open(f)}
+
+
+def writing(d, label, phase):   # seconds in which at least one reply was on its way, from its first piece to its last
+    spans = sorted((r["sent"] + r["first"], r["last"]) for r in map(json.loads, open(d / f"{label}.turns.jsonl")) if r["phase"] == phase and "error" not in r)
+    total, end = 0.0, 0.0
+    for a, b in spans:
+        total += max(0.0, b - max(a, end))
+        end = max(end, b)
+    return total
 
 
 def cards(d, phase):   # -> per stage: utilization, watts
@@ -54,6 +63,8 @@ for p in order:
     busy = [cards(d, m) for d, _, m in cols]
     for s in range(max(map(len, busy))):
         lines[f"stage {s}: busy %, W a card"] = [f"{b[s][0]:.0f}, {b[s][1]:.0f}" if len(b) > s and b[s] else "-" for b in busy]
-        lines[f"stage {s}: waits for the CPU"] = [f"{100 * t['wait_ms'][s] / t['decode_ms']:.0f}%" if (t := m.get("tier")) and t["decode_ms"] and len(t["wait_ms"]) > s else "-" for *_, m in cols]
+        lines[f"stage {s}: waits for the CPU"] = [f"{t['wait_ms'][s] / 10 / w:.0f}%" if (t := m.get("tier")) and len(t["wait_ms"]) > s and (w := writing(d, l, p)) else "-" for d, l, m in cols]
+    for what, k in (("reading prompts", "bulk_ms"), ("recording graphs", "capture_ms")):
+        lines[f"{what}, of the time"] = [f"{t[k] / 10 / m['secs']:.0f}%" if (t := m.get("tier")) else "-" for *_, m in cols]
     print(f"\n{p}")
     for k, v in lines.items(): print(f"  {k:<26}" + "".join(f"{x:>27}" for x in v))

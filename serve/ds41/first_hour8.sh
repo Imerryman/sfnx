@@ -1,10 +1,12 @@
 #!/usr/bin/env bash
 # The first hour of eight cards, on the box itself, a step at a time; a step that finds something wrong ends it there.
 #
-#   first_hour8.sh cards                                   what is in the slots, read fresh: writes BASE/cards8.env (CARDS, NEW, FNX_STAGES)
+#   first_hour8.sh cards                                   what is in the slots, read fresh: writes BASE/cards8.env (CARDS, NEW)
 #   first_hour8.sh accept ACCEPT                           each new card alone: its memory under 80 patterns, its bus both ways, 30 s of fp16 products;
 #                                                          then the second socket's four copying to each other (4 min)
-#   first_hour8.sh kernels BUILD8 | load BUILD8 | agents BUILD8        hold.sh with kernels.sh (2 min), load8.sh (8 min), std_agents.sh (25 min)
+#   first_hour8.sh kernels BUILD8                          every kernel test, the ring sums on both sockets' four (2 min)
+#   first_hour8.sh writers BUILD8 [CUT...]                 one writer and two at each cut, with the phase counters (9 min a cut: 23, then 20 and 14)
+#   first_hour8.sh load BUILD8 CUT | agents BUILD8 CUT     the server: two questions (8 min); the standard agent benchmark (25 min)
 #
 # cards: eight V100s, on each socket two of 32 GB and two of 16; all of a card's memory behind BAR1, ECC on and nothing counted, no page waiting to
 # be retired, x16, nobody on them, 60 C at most; every pair of a socket peers both ways. NEW are the ones KNOWN does not name. ACCEPT: the program of
@@ -43,7 +45,7 @@ cards() {
     done
     echo "new: ${new:-none}"; (( bad )) && return 1
     local list="${big[0]}${small[0]}${big[1]}${small[1]}"
-    printf 'CARDS=%s\nNEW="%s"\nFNX_STAGES=0-3:0-20,4-7:20-40\n' "$(tr ' ' , <<< "${list% }")" "${new% }" | tee "$BASE/cards8.env"
+    printf 'CARDS=%s\nNEW="%s"\n' "$(tr ' ' , <<< "${list% }")" "${new% }" | tee "$BASE/cards8.env"
 }
 
 accept() {   # under the lock, a card at a time (a card that fails is named, the others are still tested), then the second socket's four as peers
@@ -65,16 +67,17 @@ accept() {   # under the lock, a card at a time (a card that fails is named, the
     return $bad
 }
 
-held() {   # held NAME BUILD LIMIT WORK.sh VAR=...
+held() {   # held NAME BUILD LIMIT WORK.sh CUT VAR=...      the drafter on card 4, the second stage's first: no window runs beside it there
     source "$BASE/cards8.env"; export CARDS BASE
-    flock -w 7200 "$LOCK" "$here/hold.sh" "$1" "$2" "$3" "$here/$4" "FNX_STAGES=$FNX_STAGES" "${@:5}"
+    flock -w 7200 "$LOCK" "$here/hold.sh" "$1" "$2" "$3" "$here/$4" "FNX_STAGES=0-3:0-$5,4-7:$5-40" "FNX_DSPARK_DEVICE=${DRAFTER:-4}" "${@:6}"
 }
 
 case ${1:-} in
     cards) cards;;
     accept) export BASE LOCK IMAGE KNOWN; [[ ${LOCKED:-} ]] && accept "$2" || LOCKED=1 flock -w 7200 "$LOCK" "$0" accept "$2";;
-    kernels) held kernels8 "$2" 400 kernels.sh;;
-    load) held load8 "$2" 900 load8.sh "${@:3}";;
-    agents) held agents8 "$2" 2400 std_agents.sh "LABEL=eight" "${@:3}";;
+    kernels) held kernels8 "$2" 400 kernels.sh 23;;
+    writers) for cut in "${@:3}" $( (( $# > 2 )) || echo 23 20 14 ); do held "writers8-$cut" "$2" 1000 writers8.sh "$cut" || exit; done;;
+    load) held load8 "$2" 900 load8.sh "${3:-23}" "${@:4}";;
+    agents) held "agents8-${3:-23}" "$2" 2400 std_agents.sh "${3:-23}" "LABEL=eight" "${@:4}";;
     *) sed -n 2,15p "$0"; exit 2;;
 esac
