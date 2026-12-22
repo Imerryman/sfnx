@@ -14,6 +14,7 @@
 #include "env.hpp"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -180,6 +181,28 @@ struct Hand {
     std::vector<cudaEvent_t> sent, taken;   // by card: stage 0 has written it, stage 1 has read it
 };
 
+// FNX_DS41_BULK_PICKS=FILE: every layer's picks as they reach the host, for replaying placements: "PICK", the layer, its first row's position,
+// how many rows, a bit for each expert in VRAM (48 bytes), then the picks [rows][6], 16 bits each.
+void log_picks(int l, int pos, int rows, const int* ex, const std::function<bool(int)>& in_vram) {
+    static std::mutex m;
+    static std::string open;   // (the setting can change between reads)
+    static std::FILE* out = nullptr;
+    std::lock_guard<std::mutex> lock(m);
+    const char* path = std::getenv("FNX_DS41_BULK_PICKS");
+    if (open != (path ? path : "")) {
+        if (out) std::fclose(out);
+        open = path ? path : "", out = path ? std::fopen(path, "ab") : nullptr;
+        if (path && !out) throw std::runtime_error("FNX_DS41_BULK_PICKS: cannot write " + open);
+    }
+    if (!out) return;
+    const int head[4] = {0x4b434950, l, pos, rows};
+    unsigned char vram[NEXP / 8] = {};
+    for (int e = 0; e < NEXP; ++e) vram[e / 8] |= (unsigned char) (in_vram(e) << e % 8);
+    const std::vector<uint16_t> p(ex, ex + size_t(rows) * TOPK);
+    if (std::fwrite(head, sizeof head, 1, out) != 1 || std::fwrite(vram, sizeof vram, 1, out) != 1 || std::fwrite(p.data(), 2, p.size(), out) != p.size() || std::fflush(out))
+        throw std::runtime_error("FNX_DS41_BULK_PICKS: write failed");
+}
+
 struct BulkStage {
     Runtime& rt;
     const Plan& p;
@@ -217,10 +240,29 @@ struct BulkStage {
     std::vector<uint32_t> all_picks;    // [NL * NEXP]: the read's so far
     bool ordered = false;
     size_t turn = 0;                    // copies of experts from RAM go round their buffers
-    // where the time went (FNX_DS41_BULK_TIMING=1), on the stage's first card
-    bool timing = false, tensor_attention = true, sum32 = false;   // (FNX_DS41_BULK_ATTN=0: the windows' kernel)
+    // where the time went (FNX_DS41_BULK_TIMING=1; 2: a line for every layer too), on the stage's first card and on the host
+    int timing = 0;
+    bool tensor_attention = true, sum32 = false;   // (FNX_DS41_BULK_ATTN=0: the windows' kernel)
     std::vector<cudaEvent_t> marks;
     std::vector<const char*> names;
+    std::vector<int> mark_layer;
+    struct Layer {
+        int l = 0, rows = 0, vram = 0, copied = 0, cpu = 0, cpu_rows = 0;
+        std::vector<std::pair<const char*, double>> host;   // ms, in the order it came to them
+        void add(const char* what, double ms) {
+            for (auto& [k, v] : host)
+                if (!std::strcmp(k, what)) return void(v += ms);
+            host.emplace_back(what, ms);
+        }
+    };
+    std::vector<Layer> layers;
+    std::chrono::steady_clock::time_point host_at;
+    void host(const char* what) {   // the host's time since the last call
+        if (!timing) return;
+        const auto now = std::chrono::steady_clock::now();
+        if (what && !layers.empty()) layers.back().add(what, std::chrono::duration<double, std::milli>(now - host_at).count());
+        host_at = now;
+    }
     struct Count {
         long copied = 0, cpu = 0, cpu_rows = 0, vram_picks = 0, copied_picks = 0;
         double cpu_ms = 0, wait_ms = 0;
@@ -272,7 +314,7 @@ struct BulkStage {
           // the draft's rows, a prompt's last, mostly on the card that feeds it
           shift(sp.head && r.plan.draft.enabled() ? (2 * sp.ncard - 1 - (r.plan.draft.tap_card - sp.card0)) % sp.ncard : 0), pool(pool_direct(r)),
           all_picks(size_t(NL) * NEXP) {
-        timing = env_int("FNX_DS41_BULK_TIMING", 0) == 1, tensor_attention = env_int("FNX_DS41_BULK_ATTN", 1) != 0, sum32 = env_int("FNX_DS41_BULK_SUM32", 0) != 0;
+        timing = int(env_int("FNX_DS41_BULK_TIMING", 0)), tensor_attention = env_int("FNX_DS41_BULK_ATTN", 1) != 0, sum32 = env_int("FNX_DS41_BULK_SUM32", 0) != 0;
         for (int c = 0; c < G; ++c) {
             auto* q = all[size_t(sp.card0 + c)];
             b.push_back(q);
@@ -350,7 +392,7 @@ struct BulkStage {
         ck(cudaSetDevice(b[0]->dev), "ds41 bulk device");
         if (names.size() == marks.size()) marks.push_back(new_event(cudaEventDefault));
         record(marks[names.size()], k[0].st);
-        names.push_back(what);
+        names.push_back(what), mark_layer.push_back(layers.empty() ? -1 : layers.back().l);
     }
 
     // ---- between the cards
@@ -500,7 +542,7 @@ struct BulkStage {
         mark("streams");
         share([](BulkCard& w) { return reinterpret_cast<char*>(w.x16); }, N * sizeof(uint16_t));
         mark("share");
-        if (before_rows) before_rows(l);
+        if (before_rows) host("launch"), before_rows(l), host("the chunk before");
         const int last = std::min(C, 256), row = sizeof(ds41_attn::Window);
         each([&](int, CardBuf& q, BulkCard& w) {
             const auto st = w.st;
@@ -660,6 +702,7 @@ struct BulkStage {
             ck(cudaSetDevice(b[c]->dev), "ds41 bulk device");
             ck(cudaEventSynchronize(k[c].sent_x), "ds41 bulk rows for the CPU");
         }
+        const auto t1 = std::chrono::steady_clock::now();
         std::vector<cpu::Batch> run;
         int rows = 0;
         const auto go = [&] {
@@ -682,8 +725,10 @@ struct BulkStage {
             }
             go();
         }
-        tally.cpu_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        cpu_times = {t0, t1, std::chrono::steady_clock::now()};
+        tally.cpu_ms += std::chrono::duration<double, std::milli>(cpu_times[2] - t0).count();
     }
+    std::array<std::chrono::steady_clock::time_point, 3> cpu_times;   // of the layer's: its thread ran, it had the rows, it was done
     void experts(int l) {
         const std::string base = "blk." + std::to_string(l) + ".";
         each([&](int c, CardBuf& q, BulkCard& w) {
@@ -713,12 +758,15 @@ struct BulkStage {
             project(q, w, base + "ffn_down_shexp.weight", w.shh, C, w.bo);
         });
         mark("shared");
+        host("launch");
         aside([&] { each([&](int, CardBuf&, BulkCard& w) { ck(cudaEventSynchronize(w.picked), "ds41 bulk picks"); }); });
+        host("picks");
         // Everything launched for the layer before is through: the page-locked lists are free.
         blob_at = blob_sent = 0;
         picks.set(topi, C);
         for (int e = 0; e < NEXP; ++e) all_picks[size_t(l) * NEXP + size_t(e)] += uint32_t(picks.count[size_t(e)]);
         const auto in_vram = [&](int e) { return pool_has(rt, l, e); };
+        log_picks(l, pos0, C, topi, in_vram);
         BulkCost cost;
         cost.copy_us = pool.pinned ? 3.0 * FFB * UNIT / (double(G) / 2 * 11.8e3) : 1e12;   // two cards share a link of 11.8 GB/s
         cost.cpu_share = cpu_share;
@@ -731,8 +779,15 @@ struct BulkStage {
         for (const auto& some : bulk_pieces(split.cpu, piece, s.C / C)) works.push_back(bulk_cpu(picks, topw, some, [&](int e) { return pool.arena->slot_of(l, e); }));
         for (int e : split.copied) tally.copied_picks += picks.count[size_t(e)];
         tally.copied += long(split.copied.size()), tally.cpu += long(split.cpu.size()), tally.cpu_rows += [&] { long n = 0; for (const auto& w : works) n += w.entry_rows; return n; }();
+        if (timing) {
+            auto& y = layers.back();
+            y.vram = int(hot.size()), y.copied = int(split.copied.size()), y.cpu = int(split.cpu.size());
+            for (const auto& w : works) y.cpu_rows += w.entry_rows;
+        }
         std::future<void> computed;
+        const auto given = std::chrono::steady_clock::now();
         if (!split.cpu.empty()) computed = std::async(std::launch::async, [&] { run_cpu(l, works); });
+        host("deal");
         const auto form = rt.mx_split ? bulk::ExpertForm::PLANES : bulk::ExpertForm::BLOCKS;
         std::vector<Packed> launches;
         for (const auto& j : bulk_launches(picks, topw, hot, LAUNCH_PICKS, [&](int i) { return hot[size_t(i)]; })) launches.push_back(pack(j));
@@ -743,14 +798,24 @@ struct BulkStage {
                    [&](int c, CardBuf& q, BulkCard&) { return bulk::Experts{nullptr, 0, q.ec.ep_dn + l * NEXP, N, shapes[size_t(c)].ffs, form}; },
                    [&](int c) { return shapes[size_t(c)].ffs; });
         mark("experts");
+        host("launch experts");
         copied(l, split);
         mark("copied");
+        host("launch copied");
         sum();
         mark("sum");
         if (split.cpu.empty()) return;
+        host("launch");
         const auto t0 = std::chrono::steady_clock::now();
         aside([&] { computed.get(); });
-        tally.wait_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        const auto t1 = std::chrono::steady_clock::now();
+        tally.wait_ms += std::chrono::duration<double, std::milli>(t1 - t0).count();
+        host("cpu");
+        if (timing) {   // (inside the others' times)
+            const auto ms = [](auto from, auto to) { return std::chrono::duration<double, std::milli>(to - from).count(); };
+            layers.back().add("(its thread's start", ms(given, cpu_times[0])), layers.back().add("rows", ms(cpu_times[0], cpu_times[1]));
+            layers.back().add("run", ms(cpu_times[1], cpu_times[2])), layers.back().add("end seen)", ms(cpu_times[2], t1));
+        }
         for (size_t i = 0; i < works.size(); ++i) std::memcpy(on + i * size_t(C), works[i].on.data(), size_t(C));
         each([&](int c, CardBuf& q, BulkCard& w) {
             const size_t r0 = size_t(lo(c)), m = size_t(own(c));
@@ -772,7 +837,8 @@ struct BulkStage {
         } leave{held};
         begin(chunk.kept(sp.lo));
         tally = {};
-        names.clear();
+        names.clear(), mark_layer.clear(), layers.clear();
+        host(nullptr);
         mark("");
         const bool rows_in = !sp.rows_from.empty();   // (cut at layer 20, the stage before has nothing but streams to give)
         if (!C) {   // nothing of this stage's to do: only the rows layer 20 left
@@ -812,8 +878,10 @@ struct BulkStage {
         mark("in");
         bool on = true;
         for (int l = sp.lo; l < sp.hi && on; ++l) {
+            if (timing) layers.push_back({l, C});
             on = attention(l, h.ple);
             if (on) experts(l);
+            host("launch");
         }
         if (sp.head) {
             if (seed) seed_draft();
@@ -898,6 +966,24 @@ struct BulkStage {
             sums[names[i]] += t;
         }
         for (const auto& [what, t] : sums) line += "; " + what + " " + std::to_string(int(t + 0.5));
+        Layer all;
+        for (const auto& y : layers)
+            for (const auto& [what, t] : y.host) all.add(what, t);
+        line += "; the host:";
+        for (const auto& [what, t] : all.host) std::snprintf(text, sizeof text, " %s %.1f", what, t), line += text;
+        if (timing < 2) return line;
+        for (const auto& y : layers) {
+            std::snprintf(text, sizeof text, "\nds41 bulk layer %d, %d rows, experts %d in VRAM, %d copied, %d on the CPU (%d rows); cards:", y.l, y.rows, y.vram, y.copied, y.cpu, y.cpu_rows);
+            line += text;
+            for (size_t i = 1; i < names.size(); ++i) {
+                float t = 0;
+                if (mark_layer[i] != y.l) continue;
+                ck(cudaEventElapsedTime(&t, marks[i - 1], marks[i]), "ds41 bulk timing");
+                std::snprintf(text, sizeof text, " %s %.2f", names[i], t), line += text;
+            }
+            line += "; host:";
+            for (const auto& [what, t] : y.host) std::snprintf(text, sizeof text, " %s %.2f", what, t), line += text;
+        }
         return line;
     }
 };
