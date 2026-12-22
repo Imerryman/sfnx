@@ -85,6 +85,12 @@ def main():
                 if c == cards[0] and k not in MOVES and k != "copy":
                     top[k] += e - s
             print("  most of card " + str(cards[0]) + "'s work: " + ", ".join(f"{k} {1e6 * v / windows:.0f}" for k, v in top.most_common(9)))
+            pick = collections.defaultdict(list)
+            for s, e, c, k in mine:
+                if c == cards[0] and k.startswith("k_idx_"):
+                    pick[k].append(1e6 * (e - s))
+            print("  its block selection: " + ", ".join(f"{k} {sum(v) / windows:.0f} ({len(v) / windows:.0f} of {statistics.median(v):.1f})"
+                                                         for k, v in sorted(pick.items(), key=lambda kv: -sum(kv[1]))))
 
 
 if __name__ == "__main__":

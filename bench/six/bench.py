@@ -419,6 +419,12 @@ def t_long6(e):
     yield "long/6", dict(batch_row(b), read_tps=1e3 * 6 * LONG / b["wall_ms"]), [r["tokens"] for r in b["rows"]]
 
 
+def deep(n, at=40):
+    """cut() for up to 278k tokens: long164's text, then long114's."""
+    body = prompt("long164")[3:-9] + prompt("long114")[3:-9]
+    return USER + body[at:at + n - len(USER) - len(TAIL)] + TAIL
+
+
 def t_prof(e):
     """A little of each kind of work for a trace (prof), a pause before each; from, to: its wall-clock seconds."""
     e.solo(prompt("code1"), 32)
@@ -455,13 +461,24 @@ def t_depth(e):
 
 
 def t_prof_depth(e):
-    """t_prof's trace at 100k tokens: one reply of a lone stream."""
-    ids = cut(100000, 40)
-    e.solo(ids, 1, ckpt=1)
-    time.sleep(0.3)
-    t0 = time.time()
-    r = e.solo(ids, 96, **dict(PROD_SAMPLING, seed=9, ckpt=1))
-    yield "prof/depth", {"from": t0, "to": time.time(), "wall_ms": r["wall_ms"], "generated": r["generated"]}, []
+    """t_prof's trace at 100k and at 200k tokens: one reply of a lone stream each."""
+    for n in (100000, 200000):
+        ids = deep(n)
+        e.solo(ids, 1, ckpt=1)
+        time.sleep(0.3)
+        t0 = time.time()
+        r = e.solo(ids, 128, **dict(PROD_SAMPLING, seed=10, ckpt=1))
+        yield f"prof/{n // 1000}k", {"from": t0, "to": time.time(), "wall_ms": r["wall_ms"], "generated": r["generated"]}, []
+
+
+def t_deep133(e):
+    """A lone stream 133k tokens into its conversation, about where agents' sessions are: a dozen seeds."""
+    ids = deep(133000)
+    r = e.solo(ids, 1, ckpt=1)
+    yield "depth/read", dict(ttft_ms=r["ttft_ms"], prompt_ms=r["prompt_ms"], prompt=r["prompt"]), []
+    for seed in range(60, 72):
+        r = e.solo(ids, 400, **dict(PROD_SAMPLING, seed=seed, ckpt=1))
+        yield "deep/1x133k", solo_row(r), [r["tokens"]]
 
 
 def t_seeds(e):
@@ -481,9 +498,7 @@ def t_deep(e):
 
 def t_full(e):
     """Six conversations of 200k tokens, decoding together: more K/V than either stage has before it lends."""
-    text = prompt("long164")[3:-9] + prompt("long114")[3:-9]
-    n = 200000 - len(USER) - len(TAIL)
-    row, said = next_turns(e, [USER + text[13000 * k:][:n] + TAIL for k in range(6)], 300, 30)
+    row, said = next_turns(e, [deep(200000, 13000 * k) for k in range(6)], 300, 30)
     lent = [x.split("fnx: arena: ")[1] for name in e.logs for x in e.logs[name].read_text(errors="replace").splitlines() if "slots lent" in x]
     yield "deep/6x200k", dict(row, read_tps=1e3 * 6 * 200000 / row["read_ms"], lends=len(lent), last_lend=lent[-1][:160] if lent else ""), said
 
@@ -662,7 +677,7 @@ def main():
                 continue
             if spec.get("replay"):
                 import replay
-                for step, metrics, turns in replay.run(label, front_config(label, spec), TREE, OUT, Engine.live, spec["replay"]):
+                for step, metrics, turns in replay.run(label, front_config(label, spec), TREE, OUT, Engine.live, spec["replay"], TREE / spec.get("front_at", ".")):
                     for turn in turns:
                         results.write(json.dumps(dict(layout=name, load=count[name], test="replayed", phase=step, **turn)) + "\n")
                     put(f"replay/{step}", metrics)

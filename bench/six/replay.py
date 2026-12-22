@@ -63,6 +63,8 @@ class Session:
             reply["reasoning_content"] = "".join(thought)
         if calls:
             reply["tool_calls"] = [calls[i] for i in sorted(calls)]
+        elif not reply["content"]:   # cut while it thought: the template would leave the turn out of the history, its place in the prompt with it
+            reply["content"] = "(cut short)"
         self.body["messages"].append(reply)
         self.at += 1
         n, held = usage.get("completion_tokens", 0), (usage.get("prompt_tokens_details") or {}).get("cached_tokens", 0)
@@ -114,15 +116,16 @@ def summary(rows):
     return out
 
 
-def run(label, config, tree, out, watched, plans):
-    """The front end over the layout, the phases, a clean stop. Yields (phase's name, its summary, its turns)."""
+def run(label, config, tree, out, watched, plans, front):
+    """The front end (the package under `front`) over the layout, the phases, a clean stop. Yields (phase's name, its summary,
+    its turns)."""
     path, log = out / f"{label}.config.json", out / f"{label}.front.log"
     path.write_text(json.dumps(config, indent=1))
-    env = dict(HOME="/tmp", PATH="/usr/local/cuda/bin:/usr/bin:/bin", LANG="C.UTF-8", PYTHONPATH=str(tree), CUDA_DEVICE_ORDER="PCI_BUS_ID",
+    env = dict(HOME="/tmp", PATH="/usr/local/cuda/bin:/usr/bin:/bin", LANG="C.UTF-8", PYTHONPATH=str(front), CUDA_DEVICE_ORDER="PCI_BUS_ID",
                PYTHONDONTWRITEBYTECODE="1")
     sessions = {name: Session(name, os.environ["SIX_REPLAY"]) for plan in plans for name in plan}
     with log.open("a") as f:
-        p = subprocess.Popen([sys.executable, "-m", "front.server", "--engine", "sfnx", "--config", str(path)], cwd=tree, env=env, stdout=f, stderr=subprocess.STDOUT)
+        p = subprocess.Popen([sys.executable, "-P", "-m", "front.server", "--engine", "sfnx", "--config", str(path)], cwd=tree, env=env, stdout=f, stderr=subprocess.STDOUT)
     watched.append(p)
 
     def loaded():
