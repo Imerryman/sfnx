@@ -19,6 +19,17 @@ inline bool paired_server_option() {
     return flag == 1;
 }
 
+// FNX_DS41_SERVER_PIPE=1: two groups of streams keep a window each on its way (tools/serve_sched.hpp), from two streams on and at any
+// temperature, where the pair above starts both, waits for both, and takes four greedy streams at least.
+inline bool server_pipe_option(bool pair, int stages, int tickets) {
+    const auto flag = env_int("FNX_DS41_SERVER_PIPE", 0);
+    if (flag != 0 && flag != 1) throw std::runtime_error("FNX_DS41_SERVER_PIPE: expected 0 or 1");
+    if (!flag) return false;
+    if (pair) throw std::runtime_error("FNX_DS41_SERVER_PIPE=1 takes the place of FNX_DS41_SERVER_PAIR=1");
+    if (stages != 2 || tickets < 2) throw std::runtime_error("FNX_DS41_SERVER_PIPE=1 needs two stages and two tickets");
+    return true;
+}
+
 inline int admission_stride(bool pair) {
     const auto value = env_int("FNX_DS41_ADMIT_STRIDE", 1);
     if (value != 1 && value != 2) throw std::runtime_error("FNX_DS41_ADMIT_STRIDE: expected 1 or 2");
