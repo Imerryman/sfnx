@@ -76,9 +76,9 @@ for p in order:
     if any("fan_s" in m for *_, m in cols): lines |= {"sub-agents done, s": get("fan_s", 1), "  all, tok/s with reads": get("fan_rate", 1), "then the first word, s": get("back_first")}
     lines["longest pause, s"], lines["drafts kept"], lines["calls right"] = get("pause"), get("kept"), [f"{m['calls_right']}/{m['calls']}" for *_, m in cols]
     lines["errors"] = get("errors", 0)
-    busy = [cards(d, m) for d, _, m in cols]
-    for s in range(max(map(len, busy))):
-        lines[f"stage {s}: busy %, W a card"] = [f"{b[s][0]:.0f}, {b[s][1]:.0f}" if len(b) > s and b[s] else "-" for b in busy]
+    seen = [cards(d, m) for d, _, m in cols]
+    for s in range(max(map(len, seen))):
+        lines[f"stage {s}: busy %, W a card"] = [f"{b[s][0]:.0f}, {b[s][1]:.0f}" if len(b) > s and b[s] else "-" for b in seen]
         lines[f"stage {s}: waits for the CPU"] = [f"{t['wait_ms'][s] / 10 / w:.0f}%" if (t := m.get("tier")) and len(t["wait_ms"]) > s and (w := writing(d, l, p)) else "-" for d, l, m in cols]
     for what, k in (("reading prompts", "bulk_ms"), ("recording graphs", "capture_ms")):
         lines[f"{what}, of the time"] = [f"{t[k] / 10 / m['secs']:.0f}%" if (t := m.get("tier")) else "-" for *_, m in cols]
