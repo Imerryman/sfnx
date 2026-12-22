@@ -2,18 +2,27 @@
 
 Groups, in order: serial (the 15 coding cases the 52.98 tok/s baseline is the mean of), burst (two bursts of six of them), scale1, scale3, scale6 (the
 first six with a self_test asked for, 1,024 tokens at most, one, three and six at a time, as the baseline's client sent them), held (the frozen prompts no policy was chosen on, one at a time), heldburst (six of them at once, twice), long (the two
-2-3K-token ones). tok/s of a request: (completion tokens - 1) / (first to last content event); first reply: the first
+2-3K-token ones), agent1 and agent2 (serve/ds41/agent_turns.py: a long conversation read, then short turns of it; a second one that shares
+its system prompt, then both at once), cancel (bench/long/l_64k.json, serve/ds41/long_prompts.py: a client that leaves in the middle of a long
+read, a short request right behind it, then the long one again, whose answer has to name every code in the text). TEMP: the temperature of all but the coding cases (0). CONV_CACHE_MIB: host memory for
+conversations (0). FRONT_CPUS=17,53: where the front end's threads run (the engine picks its own). tok/s of a request: (completion tokens - 1) / (first to last content event); first reply: the first
 content event after the request was sent. The server takes its settings from this process's environment.
 """
-import http.client, json, os, re, signal, statistics as st, subprocess, sys, threading, time
+import http.client, json, os, signal, statistics as st, subprocess, sys, threading, time
 from pathlib import Path
 
 label, groups = sys.argv[1], sys.argv[2:] or ["serial", "burst", "held", "heldburst", "long"]
 out, bench, port = Path("/out"), Path("/bench"), 8097
+# What a group needs, before the five minutes of a load
+NEEDS = dict(agent1=["agent/a.json"], agent2=["agent/a.json", "agent/b.json"], cancel=["long/l_64k.json"], **dict.fromkeys(["serial", "burst", "scale1", "scale3", "scale6"], ["pair-requests.json"]),
+             **dict.fromkeys(["held", "heldburst", "long"], ["held/texts.json"]))
+if bad := [g for g in groups if g not in NEEDS] or [f for g in groups for f in NEEDS[g] if not (bench / f).is_file()]: sys.exit(f"no such group or file: {bad}")
+if "agent2" in groups and "agent1" not in groups[:groups.index("agent2")]: sys.exit("agent2 goes on from agent1")
 MODEL = "deepseek-v4.1-flash-1214-ud-q4_k_xl"
 cfg = json.loads(Path("serve/sfnx-ds41.json").read_text())
 cfg["args"] = ["--native", os.environ["MODEL"], "--max-context", os.environ.get("FNX_MAX_CTX", "4096"), "--spec", "5", "--lookup", "15",
-               "--conversation-cache-mib", "0", "--batch", "6"]
+               "--conversation-cache-mib", os.environ.get("CONV_CACHE_MIB", "0"), "--batch", "6"]
+TEMP = float(os.environ.get("TEMP", "0"))
 cfg.update(log=str(out / f"{label}.engine.log"), port=port, host="127.0.0.1", exe=str(Path("bin/sfnx").resolve()),
            tokenizer=str(Path("data/tokenizer-ds41").resolve()), cwd=str(Path.cwd()))
 cfg.pop("gpu", None)
@@ -25,7 +34,7 @@ server = subprocess.Popen([sys.executable, "front/server.py", "--engine", "sfnx"
 
 
 def body(content, n):
-    return dict(model=MODEL, max_tokens=n, messages=[dict(role="user", content=content)], temperature=0, top_p=1, seed=42, reasoning_effort="none",
+    return dict(model=MODEL, max_tokens=n, messages=[dict(role="user", content=content)], temperature=TEMP, top_p=1, seed=42, reasoning_effort="none",
                 chat_template_kwargs={"enable_thinking": False}, stream=True, stream_options={"include_usage": True})
 
 
@@ -35,30 +44,109 @@ def extended(req):
                 " assert-based examples that exercise the API and boundary cases. Do not call self_test.")])
 
 
-def ask(name, req, sink, gate=None):
+def ask(name, req, sink, gate=None, leave=None):   # leave: hang up after so many seconds
     if gate: gate.wait()
-    conn, t, parts, usage, fin, start = http.client.HTTPConnection("127.0.0.1", port, timeout=600), [], [], None, None, time.monotonic()
-    row = dict(label=name, request=req["messages"][0]["content"])
+    conn, t, parts, usage, fin, start = http.client.HTTPConnection("127.0.0.1", port, timeout=1800), [], [], None, None, time.monotonic()
+    row, calls, timings = dict(label=name, request=req["messages"][-1]["content"]), {}, None
     try:
         conn.request("POST", "/v1/chat/completions", json.dumps(req), {"Content-Type": "application/json"})
         r = conn.getresponse()
         if r.status != 200: raise RuntimeError(f"HTTP {r.status}: {r.read(300)!r}")
+        if leave:
+            time.sleep(leave)
+            raise EOFError("hung up")
         while line := r.readline():
             now = time.monotonic()
             if not line.startswith(b"data:") or b"[DONE]" in line: continue
             f = json.loads(line[5:])
             if "error" in f: raise RuntimeError(str(f["error"])[:300])
             c = f["choices"][0]
-            if c["finish_reason"] is not None: usage, fin = f["usage"], c["finish_reason"]
+            if c["finish_reason"] is not None: usage, fin, timings = f["usage"], c["finish_reason"], f.get("timings")
             elif c["delta"].get("content"): t.append(now), parts.append(c["delta"]["content"])
+            for d in c["delta"].get("tool_calls") or []:
+                t.append(now)
+                call = calls.setdefault(d["index"], dict(id="", type="function", function=dict(name="", arguments="")))
+                call["id"] = d.get("id") or call["id"]
+                for k, v in d.get("function", {}).items(): call["function"][k] += v
         n = usage["completion_tokens"]
-        row.update(n=n, prompt=usage["prompt_tokens"], finish=fin, ttft=t[0] - start, first=t[0], last=t[-1],
-                   tps=(n - 1) / (t[-1] - t[0]) if n > 1 and t[-1] > t[0] else None, text="".join(parts))
+        row.update(n=n, prompt=usage["prompt_tokens"], finish=fin, ttft=t[0] - start, first=t[0], last=t[-1], cached=usage["prompt_tokens_details"]["cached_tokens"],
+                   tps=(n - 1) / (t[-1] - t[0]) if n > 1 and t[-1] > t[0] else None, text="".join(parts), calls=list(calls.values()), timings=timings)
     except Exception as e:
         row["error"] = repr(e)
     finally:
         conn.close()
     sink.append(row)
+
+
+def cancel():
+    d, rows = json.loads((bench / "long/l_64k.json").read_text()), []
+    long_, short_ = dict(body(d["text"], 200), temperature=0), dict(body("Name three prime numbers.", 40), temperature=0)
+    for leave in (4, 12):
+        ask(f"left after {leave} s", long_, rows, leave=leave)
+        ask("the short one behind it", short_, rows)
+    ask("the long one again", long_, rows)
+    ask("a turn of it", dict(long_, messages=long_["messages"] + [dict(role="assistant", content=rows[-1].get("text", "")), dict(role="user", content="And only Elm's?")]), rows)
+    with open(out / f"{label}.jsonl", "a") as f:
+        for r in rows: f.write(json.dumps(dict(r, group="cancel", request="")) + "\n")
+    codes = {s: c for s, (c, _) in d["codes"].items()}
+    again, turn = rows[-2], rows[-1]
+    found = [s for s, c in codes.items() if c in again.get("text", "")]
+    ok = len(found) == len(codes) and codes["Elm"] in turn.get("text", "")
+    line = f"{label} cancel: a short request answered " + " and ".join(f"{r['ttft']:.2f} s" for r in rows if r["label"].startswith("the short") and "ttft" in r) + \
+           f" after the long read was dropped; the long one again: {again.get('cached')} of {again.get('prompt')} tokens held, first reply {again.get('ttft', 0):.1f} s, codes {len(found)} of {len(codes)}; its next turn {'right' if codes['Elm'] in turn.get('text', '') else 'WRONG'} in {turn.get('ttft', 0):.2f} s"
+    print(line, flush=True)
+    with open(out / "summary.txt", "a") as f: f.write(line + "\n")
+    return ok
+
+
+class Agent:   # a conversation: what it asks next, what came back, and the tool's answer to that
+    def __init__(self, name):
+        d = json.loads((bench / f"agent/{name}.json").read_text())
+        self.name, self.messages, self.outputs, self.tools, self.at = name, d["messages"], d["outputs"], d["tools"], 0
+
+    def turn(self, sink, gate=None):
+        got = []
+        ask(f"{self.name}{self.at}", dict(body("", 400), messages=self.messages, tools=self.tools), got, gate)
+        r, = got
+        r["request"] = f"turn {self.at}"
+        sink.append(r)
+        if "error" in r: raise RuntimeError(r["error"])
+        said = dict(role="assistant", content=r["text"] or None)
+        whole = r["finish"] == "tool_calls"
+        self.messages += [dict(said, tool_calls=r["calls"]) if whole else dict(said, content=r["text"] or "(cut off)")]
+        for c in r["calls"] if whole else [None]:   # as an agent's client sends it back, word for word
+            self.messages.append(dict(role="tool", tool_call_id=c["id"], content=self.outputs[self.at]) if c else dict(role="user", content=self.outputs[self.at]))
+        self.at += 1
+
+
+def agents(name, who, turns):   # all of `who` at once, each as fast as it can; the first request of each is its long read
+    rows = []
+    def play(a):
+        for _ in range(turns): a.turn(rows)
+    ts = [threading.Thread(target=play, args=(a,)) for a in who]
+    for x in ts: x.start()
+    for x in ts: x.join()
+    with open(out / f"{label}.jsonl", "a") as f:
+        for r in rows: f.write(json.dumps(dict(r, group=name)) + "\n")
+    ok = [r for r in rows if "error" not in r and r.get("timings")]
+    short = [r for r in ok if r["prompt"] - r["cached"] < 2000]
+    line = f"{label} {name}: {len(ok)} of {turns * len(who)} turns"
+    # What all of them wrote a second while every one was at it, reads and all: a turn that goes on past the first to end counts by its share
+    ends = {a.name: max((r["last"] for r in ok if r["label"].startswith(a.name)), default=0) for a in who}
+    begin, end = min((r["first"] - r["ttft"] for r in ok), default=0), min(ends.values())
+    share = lambda r: min(1, max(0, (end - r["first"] + r["ttft"]) / (r["last"] - r["first"] + r["ttft"])))
+    together = sum(r["n"] * share(r) for r in ok) / (end - begin) if end > begin else 0
+    for r in ok:
+        if r not in short: line += f"; {r['label']} read {r['prompt'] - r['cached']} of {r['prompt']} tokens in {r['timings']['prompt_ms'] / 1e3:.1f} s"
+    if short:
+        med = lambda f: st.median(f(r) for r in short)
+        line += (f"; the {len(short)} short turns, medians: {med(lambda r: r['prompt'] - r['cached']):.0f} new tokens of {med(lambda r: r['prompt']):.0f}, first reply {med(lambda r: r['ttft']):.2f} s"
+                 f" (read {med(lambda r: r['timings']['prompt_ms']) / 1e3:.2f}), {med(lambda r: r['n']):.0f} written at {med(lambda r: r['timings']['predicted_per_second']):.1f} tok/s,"
+                 f" a turn {med(lambda r: r['last'] - r['first'] + r['ttft']):.2f} s; all written tokens over all of these turns' time {sum(r['n'] for r in short) / sum(r['last'] - r['first'] + r['ttft'] for r in short):.1f} a second and stream")
+        if len(short) == len(ok): line += f"; {len(who)} agent{'s' if len(who) > 1 else ''} together {together:.1f} tok/s, reads included"
+    print(line, flush=True)
+    with open(out / "summary.txt", "a") as f: f.write(line + "\n")
+    return len(ok) == turns * len(who)
 
 
 def group(name, sets):
@@ -96,13 +184,21 @@ try:
         except (OSError, ValueError, http.client.HTTPException): pass
         time.sleep(1)
     with open(out / "summary.txt", "a") as f: f.write(f"{label} ready after {time.monotonic() - t0:.0f} s\n")
+    if cpus := os.environ.get("FRONT_CPUS"):   # now, not at its start: the engine would have inherited them, and its CPU pool with it
+        for tid in os.listdir(f"/proc/{server.pid}/task"): os.sched_setaffinity(int(tid), {int(c) for c in cpus.split(",")})
     code = [(f"code{i:02}", dict(r)) for i, r in enumerate(json.loads((bench / "pair-requests.json").read_text()))]
     held = [(k, body(v["text"], 600)) for k, v in json.loads((bench / "held/texts.json").read_text()).items()]
     short, long_ = [x for x in held if not x[0].startswith("long_")], [x for x in held if x[0].startswith("long_")]
     ask("warmup", body("[f7645e72366d47dd81ada53ee7b12f68] Write a Python function that reverses a string.", 128), [])
     ext = [(k.replace("code", "ext"), extended(r)) for k, r in code[:6]]
     sets = dict(scale1=[[x] for x in ext], scale3=[ext[:3], ext[3:]], scale6=[ext], serial=[[x] for x in code], burst=[code[:6], code[6:12]], held=[[x] for x in short], heldburst=[short[:6], short[6:]], long=[[x] for x in long_])
-    rc = 0 if all([group(g, sets[g]) for g in groups]) else 1
+    turns, ok = int(os.environ.get("AGENT_TURNS", "12")), True
+    for g in groups:
+        if g == "agent1": a = Agent("a"); ok &= agents(g, [a], turns)
+        elif g == "agent2": b = Agent("b"); ok &= agents(g + " second conversation", [b], 2) and agents(g, [a, b], turns)
+        elif g == "cancel": ok &= cancel()
+        else: ok &= group(g, sets[g])
+    rc = 0 if ok else 1
 finally:
     server.send_signal(signal.SIGTERM)
     try: server.wait(30)

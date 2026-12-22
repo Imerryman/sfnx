@@ -3,6 +3,7 @@
 #
 #   flock -w 7200 $LOCK serve/ds41/hold.sh NAME BUILD LIMIT_S WORK.sh [VAR=value ...]
 #
+# It refuses a work script that was not rehearsed (rehearse.sh) with the client and settings now in BASE/bench.
 # BUILD is a checkout's runtime tree (bin/ data/ ref/ front/ serve/), mounted read-only at the prefix it was built for.
 # WORK.sh runs in a container without a network, its results in runs/TIME-NAME/ (/out inside); BASE/bench is /bench there.
 # It stops at MAX_TEMP, after three failed readings, under 10 GiB of host memory or 15 GB of disk, or at the limit, and
@@ -27,6 +28,8 @@ disk_gib() { df -BG --output=avail / | tail -1 | tr -dc 0-9; }
 (( $(avail_gib) >= NEED_GIB )) || { say "only $(avail_gib) GiB available"; exit 3; }
 (( $(disk_gib) >= 17 )) || { say "only $(disk_gib) GiB of disk"; exit 3; }
 for f in $(grep -oE '/bench/[A-Za-z0-9_./-]+' "$work" | sort -u); do compgen -G "$BASE$f*" > /dev/null || { say "missing $f"; exit 3; }; done   # or a glob's start
+stamp=$("$here/stamp.sh" "$BASE/bench" "$work")
+[[ -e $BASE/bench/rehearsed/$stamp ]] || { say "not rehearsed as it is now ($stamp): rehearse.sh first"; exit 3; }
 cp "$work" "$out/work.sh"; cp "$here"/{env.sh,entry.sh,lib.sh} "$out/"
 printf '%s\n' "$name" "$build" "$limit" "$*" > "$out/args.txt"; (cd "$build" && sha256sum bin/* > "$out/bin.sha256")
 dev=(); for c in "${cards[@]}"; do dev+=(--device "nvidia.com/gpu=$c"); done
