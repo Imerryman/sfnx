@@ -58,16 +58,19 @@ struct PoolOpts {
     int gu_split = 0;      // gate / up jobs an FF block: 1, 2 or 4 (0: 2 when a batch has 2 entries or fewer, else 1)
     int dn_rows = 0;       // output rows a down job: a multiple of 8 (0: n_out over 32 jobs, at least 64)
     int pf = 512;          // software prefetch distance, bytes ahead in a weight stream (0: none)
-    int max_rows = MB_ROWS * 16;   // entry rows a batch may hold (the sum of its entries' n)
-    int max_ent = MB_ROWS * 16;    // entries a batch may hold
-    // FNX_CPU_POOL_THREADS, _SPIN_US, _GU_SPLIT, _DN_ROWS, _PF over these defaults (env.hpp: a bad value throws)
+    int mix = 0;           // so many entries take turns, job by job, the ones with the most rows beside the ones with the fewest: a core
+                           // with many rows computes, one with few waits for RAM (0: one after another, the most rows first)
+    int max_rows = MB_ROWS * 16;   // entry rows a run may hold (the sum of its entries' n)
+    int max_ent = MB_ROWS * 16;    // entries a batch may hold, and distinct experts a run
+    int max_batches = 1;           // batches a run may hold
+    // FNX_CPU_POOL_THREADS, _SPIN_US, _GU_SPLIT, _DN_ROWS, _PF, _MIX over these defaults (env.hpp: a bad value throws)
     static PoolOpts from_env();
 };
 
 class CpuPool {
 public:
     struct Last {
-        int jobs = 0, gu_split = 0, dn_rows = 0;
+        int jobs = 0, gu_split = 0, dn_rows = 0, experts = 0;   // experts: distinct ones
         double us = 0;
     };
     CpuPool(const NumaArena& a, const PoolOpts& o = {});
@@ -79,7 +82,16 @@ public:
     // rows written. Throws on a malformed batch (the mailbox service checks requests before they get here), and
     // std::logic_error when another thread is in run() already
     // When requested, copy the dispatch counters before giving up ownership of the plan.
-    uint32_t run(const Batch& b, Last* dispatch = nullptr);
+    uint32_t run(const Batch& b, Last* dispatch = nullptr) {
+        uint32_t mask = 0;
+        run(&b, 1, &mask, dispatch);
+        return mask;
+    }
+    // Several windows' batches of one layer as one: an expert's weights are read once for all their rows that picked it. Each
+    // batch's outputs and mask have the bits run() alone would give it.
+    void run(const Batch* b, int n, uint32_t* masks, Last* dispatch = nullptr);
+    // Where more than the mailbox service computes on the pool, whoever is about to run() holds this.
+    std::unique_lock<std::mutex> turn() { return std::unique_lock<std::mutex>(turn_); }
     // A guess at a coming batch: its experts' weights into each part's L3 while the pool has nothing to compute. Returns at
     // once. Workers waiting for a batch read the weights a few microseconds' worth at a time, the first expert first, and
     // drop what is left when a batch or another guess comes; one that has gone to sleep (spin_us) is not woken for it. It
@@ -92,6 +104,7 @@ public:
     int parts() const { return (int) part_.size(); }
     int max_rows() const { return o_.max_rows; }
     int max_ent() const { return o_.max_ent; }
+    int max_batches() const { return o_.max_batches; }
     int threads(int p) const;
     // one mailbox service a pool (MbService's thread is run()'s only caller by design): claimed when a service starts and
     // given back when it dies. A second service over one pool would only find run() busy and answer MB_ERR_POOL at
@@ -113,6 +126,7 @@ private:
     uint32_t gen_ = 0;
     std::atomic<bool> quit_{false};
     std::atomic<bool> busy_{false};   // run() in progress
+    std::mutex turn_;
     std::atomic<bool> svc_claimed_{false};   // an MbService owns this pool
     // The last guesses. A worker late for one finds its number gone from here or from the tickets, and takes nothing.
     struct Warm {

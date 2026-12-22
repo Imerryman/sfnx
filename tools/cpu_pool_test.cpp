@@ -19,6 +19,7 @@
 // What the box cannot show (one NUMA node, mbind or move_pages refused) is printed as NOT CHECKED. Exits 1 after
 // reporting every failure.
 //   bin/cpu_pool_test
+#include <map>
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -324,6 +325,10 @@ Model make_model(const char* name, const ExpertShape& s, float lim, int layers, 
             if (s.gated) rand_mx(x.gate, (size_t) s.ff * s.kb(), r, 118, 123);
             rand_mx(x.up, (size_t) s.ff * s.kb(), r, 118, 123);
             rand_mx(x.down, (size_t) s.n_out * s.nb(), r, 118, 123);
+            // blocks of nothing but the largest value, or the smallest: with the like in x (make_batch), the kernels' largest sums
+            for (auto* m : {&x.gate, &x.up, &x.down})
+                for (size_t b = 0; b * 17 < m->size(); ++b)
+                    if (b % 11 < 2) std::memset(m->data() + b * 17 + 1, b % 11 ? 0x77 : 0xff, 16);
             M.src.push_back(std::move(x));
         }
     }
@@ -514,7 +519,7 @@ TB make_batch(const Model& M, Rng& r, int layer, int T, const std::vector<int>& 
     b.xq.resize((size_t) T * qr);
     for (int t = 0; t < T; ++t) {
         const float sc = xscale * (t % 3 == 2 ? 4.0f : 1.0f);   // some rows past the SwiGLU clamp
-        for (int k = 0; k < M.s.k_in; ++k) b.x[(size_t) t * M.s.k_in + k] = r.normal() * sc;
+        for (int k = 0; k < M.s.k_in; ++k) b.x[(size_t) t * M.s.k_in + k] = (k / 32) % 7 < 2 ? ((k / 32) % 7 ? 0.5f : -0.5f) * sc : r.normal() * sc;
         ref::q81_row(&b.x[(size_t) t * M.s.k_in], M.s.k_in, b.xq.data() + (size_t) t * qr);
     }
     return b;
@@ -618,18 +623,20 @@ void test_batches(const Model& M, NumaArena& A, const std::vector<TB>& bs, const
     const size_t no = (size_t) M.s.n_out;
     const std::string tag = std::string(M.name) + ", " + std::to_string(A.parts()) + " part(s)";
     struct Cfg {
-        int threads, gu_split, dn_rows;
+        int threads, gu_split, dn_rows, pf = 512, mix = 0;
     };
     std::vector<Cfg> cfgs;
     for (int th : thread_counts) cfgs.push_back({th, 0, 0});
     const int mid = thread_counts.size() > 2 ? thread_counts[2] : thread_counts.back();
     for (int sp : {1, 2, 4}) cfgs.push_back({mid, sp, 0});
     for (int dr : {8, 40, M.s.n_out}) cfgs.push_back({mid, 0, dr});
+    cfgs.push_back({mid, 0, 0, 0, 0}), cfgs.push_back({mid, 0, 0, 3000, 2}), cfgs.push_back({mid, 2, 40, 16384, 3}), cfgs.push_back({mid, 1, 0, 2048, 8});
     for (const Cfg& c : cfgs) {
         PoolOpts po;
         po.threads = c.threads;
         po.gu_split = c.gu_split;
         po.dn_rows = c.dn_rows;
+        po.pf = c.pf, po.mix = c.mix;
         po.spin_us = 2000;
         std::unique_ptr<CpuPool> pool;
         try {
@@ -664,7 +671,7 @@ void test_batches(const Model& M, NumaArena& A, const std::vector<TB>& bs, const
         if (!bad)
             ok(tag + ": " + std::to_string(runs) + " runs bit for bit as the reference at " + std::to_string(c.threads) + " threads/part" +
                (c.gu_split ? ", gu_split " + std::to_string(c.gu_split) : "") + (c.dn_rows ? ", dn_rows " + std::to_string(c.dn_rows) : "") +
-               " (entries in 3 orders)");
+               (c.mix ? ", " + std::to_string(c.mix) + " entries taking turns, prefetch " + std::to_string(c.pf) : "") + " (entries in 3 orders)");
     }
 }
 
@@ -1688,6 +1695,70 @@ void test_mailbox(const Model& M, NumaArena& A, const std::vector<TB>& bs, const
 // card with the reason instead of letting it wait, and gives the pool back (a second service over the same pool is the
 // way WP6 could reach this by accident; src/cpu_pool.hpp refuses that at the constructor now, so the hog here is a
 // caller thread)
+// Several windows' batches of one layer as one run: each window's rows against its own batch's
+// reference, bit for bit, whatever it is computed with. The same batch many times over gives an expert more rows than the
+// kernels take at once.
+void test_joint(const Model& M, NumaArena& A, const std::vector<TB>& bs, const std::vector<Out>& want, int rounds) {
+    const std::string tag = std::string(M.name) + ", " + std::to_string(A.parts()) + " part(s), windows together";
+    constexpr int K = 16;
+    const size_t no = (size_t) M.s.n_out, qr = (size_t) M.s.kb() * 36;
+    PoolOpts po;
+    po.threads = 5;
+    po.spin_us = 2000;
+    constexpr int LONG = 100;   // the second round's: a chunk of a bulk read's, most without an entry
+    po.max_batches = LONG;
+    po.max_rows = K * MB_ROWS * 6;
+    po.mix = 2, po.pf = 2048;
+    CpuPool pool(A, po);
+    Rng r(991);
+    Out none;   // a window with no cold expert
+    none.v.assign((size_t) A.parts() * MB_ROWS * no, 0.0f);
+    // the windows of a round: batches of one layer, some of them empty
+    const auto draw = [&](int round, int* k) {
+        std::vector<int> pick;
+        const int layer = bs[(size_t) r.below((int) bs.size())].layer;
+        *k = round == 0 ? K : round == 1 ? LONG : 1 + r.below(K);
+        while ((int) pick.size() < *k) {
+            const int i = r.below((int) bs.size() + 1);
+            if (i == (int) bs.size() || (round == 1 && pick.size() % 9)) pick.push_back(-1);
+            else if (bs[(size_t) i].layer == layer) pick.push_back(i);
+        }
+        return std::make_pair(layer, pick);
+    };
+    int windows = 0, most = 0;
+    for (int round = 0; round < rounds; ++round) {
+        int k = 0;
+        const auto [layer, pick] = draw(round, &k);
+        std::vector<Batch> b((size_t) k);
+        std::vector<Out> got((size_t) k);
+        std::vector<uint32_t> masks((size_t) k);
+        std::map<int, int> rows;   // a distinct expert's
+        for (int i = 0; i < k; ++i) {
+            const TB* t = pick[(size_t) i] < 0 ? nullptr : &bs[(size_t) pick[(size_t) i]];
+            got[(size_t) i].v.resize(none.v.size());
+            for (float& v : got[(size_t) i].v) std::memcpy(&v, &SENTINEL, 4);
+            Batch& w = b[(size_t) i];
+            w.layer = layer, w.lim = M.lim, w.nrows = t ? t->T : 3, w.nent = t ? (int) t->ent.size() : 0;
+            if (t) w.xq = t->xq.data(), w.ent = t->ent.data(), w.slot = t->slot.data();
+            w.xq_row = qr;
+            for (int p = 0; p < A.parts(); ++p) w.out[p] = got[(size_t) i].v.data() + (size_t) p * MB_ROWS * no;
+            w.out_stride = no;
+            if (t) for (const MbEnt& e : t->ent) most = std::max(most, rows[e.expert] += e.n);
+        }
+        CpuPool::Last last;
+        pool.run(b.data(), k, masks.data(), &last);
+        for (int i = 0; i < k; ++i) {
+            std::string why;
+            got[(size_t) i].mask = masks[(size_t) i];
+            if (!compare(got[(size_t) i], pick[(size_t) i] < 0 ? none : want[(size_t) pick[(size_t) i]], A.parts(), no, why))
+                return fail(tag + ": round " + std::to_string(round) + ", window " + std::to_string(i) + " of " + std::to_string(k) + ": " + why);
+        }
+        if (last.experts != (int) rows.size()) return fail(tag + ": " + std::to_string(last.experts) + " experts read, " + std::to_string(rows.size()) + " asked for");
+        windows += k;
+    }
+    ok(tag + ": " + std::to_string(windows) + " windows in " + std::to_string(rounds) + " runs bit for bit, up to " + std::to_string(most) + " rows an expert");
+}
+
 void test_pool_busy(const Model& M, NumaArena& A, const std::vector<TB>& bs, const std::vector<Out>& want) {
     const size_t no = (size_t) M.s.n_out;
     const std::string tag = std::string(M.name) + ", the pool held busy";
@@ -1885,6 +1956,7 @@ int main(int argc, char** argv) {
             std::vector<Out> want;
             for (const TB& b : bs) want.push_back(reference(m, *A, b));
             test_warm(m, *A, bs, want, 150);
+            test_joint(m, *A, bs, want, 40);
             return fails ? 1 : 0;
         }
         test_paced_touch(node);
@@ -1927,6 +1999,7 @@ int main(int argc, char** argv) {
                 if (parts == 2)   // DeepSeek's too: its job counts are ~10x Nano's, so a far wider stall for the handoff race
                     test_back_to_back(*M, *A, bs, want, M == &mds ? 200 : 600);
                 if (parts == 2) test_warm(*M, *A, bs, want, M == &mds ? 100 : 300);
+                test_joint(*M, *A, bs, want, M == &mds ? 20 : 100);
                 if (parts == 2) {
                     std::vector<Out> got;
                     {
