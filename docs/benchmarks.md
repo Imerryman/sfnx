@@ -213,6 +213,40 @@ agents' sessions are, the replies of 200 tokens and more: eleven on six cards, 1
 A run of several streams is up to 7% off the next, as the plans of their windows differ. With the same drafting on both, six
 streams are 20% faster on six cards than on four; against the four-card service as it runs today, 38%.
 
+### Settings that are off until asked for
+
+Measured on the same cards on 2026-12-22, each against the same build without it; one stream unless said otherwise. The first
+four change no answer by a bit: the same logits, or the same tokens from the same seeds, with and without.
+
+| Setting | Six cards | Four cards |
+|---|---|---|
+| `FNX_HC_SHARE=1`: an edit / new code greedy / new code sampled / prose | +2.0 / +3.7 / +3.8 / +2.9% | +2.1 / +3.4 / +2.7 / +2.7% |
+| the same, two / four / six streams of new code | +4 / +7 / +2% | +3 / +1 / +6% |
+| `FNX_QSA_PICK=1`, at 133k tokens: writing | +3.7% (2.6 to 4.1% on each of 12 replies) | not measured |
+| the same: reading the 133k | 31.2 -> 30.1 s | not measured |
+| `FNX_QSA_SPLIT=1` | the same lists in `qsa_split_test`; its time in an engine not measured | |
+| `--draft-vocab data/draft_vocab_code.bin`, with `FNX_HC_SHARE=1` on both sides: an edit / new code greedy / new code sampled / prose | +0.4 / +4.4 / +8.2 / +1.5% | not measured |
+
+Sampled rows are means over a dozen seeds a prompt. Several streams vary by up to 7% from run to run, so their gains say little one
+by one.
+
+What block selection costs, from a trace of the first stage at 100k / 200k tokens before these: a card's list of its best
+blocks 73 / 125 us a layer, their merge 21, the scores 14 / 28. In the read of a 200k prompt 18% of the stage's time went into
+scoring and picking, on every card alike. One card alone, without the way to its peers (`qsa_split_test 1 time`, of four):
+
+| Position | A window's 3 rows, scores and list: before, after | A prompt's 1,024 rows, scores and pick: before, after |
+|---|---|---|
+| 50,000 | 31 us, 25 | 1.8 ms, 1.6 |
+| 133,000 | 49 us, 36 | 6.6 ms, 3.8 |
+| 200,000 | 56 us, 39 | 10.3 ms, 5.6 |
+
+`data/draft_vocab_code.bin` holds 60,000 tokens: the present list and the most used ones of public text (Python's library,
+installed Node modules, C headers, packages' documentation; `tools/draft_vocab.py`). Of new code 0.05% of the tokens lie outside
+it (4.7% outside the present list), of prose 1.2% (2.4%). A list that also counts the box's own replies gave prose 1.6% more
+than this one, and new code the same; it stays on the box.
+
+Not measured yet: the give-way and checkpoint fixes in two sessions played again (`bench/six`, `replay`).
+
 ## Qwen3.8-27B
 
 The family's dense model at Q8_0 (`make FNX_MODEL=27b`, [docs/config.md](config.md#model)), on the same box,
