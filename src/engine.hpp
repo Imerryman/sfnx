@@ -233,7 +233,7 @@ public:
     // the row counts of each verify_rows() graph held for these lanes in this order (one graph a row total): a window
     // with one of these layouts runs without a capture (last_capture_ms: the cost of one without)
     std::vector<std::vector<int>> held_layouts(const std::vector<int>& lanes) const;
-    // FNX_DS41_GRAPH_BY_ROWS=1: a batched window's graph serves every split of its rows between lanes: none costs a capture of its own
+    // FNX_DS41_GRAPH_BY_ROWS=1: a window's graph serves every lane and every split of its rows between lanes: none costs a capture of its own
 #if FNX_DS41
     bool graphs_by_rows() const { return graphs_by_rows_; }
 #else
@@ -278,7 +278,7 @@ public:
     double last_capture_ms = 0.0;   // the last verify_rows()'s graph capture (0: its layout's graph was cached)
     // graph captures since the engine was made (a window or draft call whose size and lanes had no graph held): one
     // lane's windows (verify), batched windows (step, verify_rows), draft-layer windows, and their host time in all
-    unsigned long long captures_solo = 0, captures_batched = 0, captures_draft = 0;
+    unsigned long long captures_solo = 0, captures_batched = 0, captures_draft = 0, graphs_dropped = 0;
     double captures_ms = 0.0;
 
 private:
@@ -421,7 +421,9 @@ private:
         StageKind kind = SW_ROWS;
         int slot = 0;
         std::vector<int> lanes, counts, tokens;
-        size_t gi = 0;                         // its graph's place (win_graphs for a verify, batch_graphs else)
+        size_t gi = 0;                         // its graph's place (win_graphs for a verify not by_rows, batch_graphs else)
+        bool by_rows = false;                  // run by the graph of its row count, its lanes in that graph's table (graphs_by_rows)
+        bool plain = false;                    // no card has room for its graph: its kernels are launched one by one
         int ctl[2] = {0, 0};                   // [0] its position (a verify's), [1] its ring tag
         std::vector<int> lane_ctl, row_pos;    // its uploads: each lane's position and tag, each row's position
         unsigned seq = 0;                      // its hand-off number
@@ -453,6 +455,10 @@ private:
     std::vector<StageWin> wins_;               // [stage_slots()]: the window in each slot
 #if FNX_DS41
     bool graphs_by_rows_ = false, fetch_ = false, next_first_ = false;
+    int graph_limit_ = -1;                     // FNX_DS41_GRAPH_LIMIT: as if the cards had room for so many window graphs, to try what happens then
+    int plain_windows_ = 0;                    // so many more windows without a graph before the next try to record one
+    int graphs_held() const;
+    bool drop_graph();
     std::vector<std::vector<int>> table_split_;   // [batched graph]: the lanes and row counts its cards' tables hold
 #endif
     std::vector<SlotHost> slot_host_;          // [stage_slots()]
@@ -473,7 +479,7 @@ private:
 #endif
     void stage_select(int slot);               // every card's window outputs pointed at slot's (the model's card_slot)
     StageWin& stage_launch(StageKind kind, const std::vector<int>& lanes, const std::vector<int>& counts, const std::vector<int>& tokens);
-    double stage_capture(StageKind kind, size_t gi, const std::vector<int>& key, const std::vector<int>& lanes, const std::vector<int>& counts, int T, int slot);
+    double stage_capture(StageKind kind, size_t gi, const std::vector<int>& key, const std::vector<int>& lanes, const std::vector<int>& counts, int T, int slot, bool room);
 #if FNX_DS41
     void stage_capture_rows();
 #endif

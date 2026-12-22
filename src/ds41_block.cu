@@ -167,6 +167,33 @@ void DsBlockSource::join_seed() {
     check(cudaStreamWaitEvent(tap_stream_, seed_done_, 0), "DSpark join seed");
 }
 
+// The kernels of a draft for the first `lanes` requests.
+void DsBlockSource::pass(int lanes, bool solo) {
+    const auto st = remote_draft_stream_ ? remote_draft_stream_ : stream_;
+    check(cudaMemsetAsync(scratch_.err, 0, 4, st), "DSpark errors");
+    DsScratch work = scratch_;
+    if (solo) work.hc = scratch_.hc_solo;
+    dspark_draft(w_, this->lanes, reqs_, lanes, tokens_, confidence_, work, st);
+    if (!fast_) top_tokens(scratch_.logits, VOCAB, lanes * DS_BLOCK, 0, zero_, zero_, zero_, 1, pen_, values_, indices_, scratch_.err, st);
+}
+void DsBlockSource::record(int lanes, bool solo) {
+    const auto st = remote_draft_stream_ ? remote_draft_stream_ : stream_;
+    check(cudaStreamSynchronize(st), "DSpark capture sync");
+    GraphCapture<1> capture;
+    capture.begin(0, device_, st, cudaStreamCaptureModeThreadLocal);
+    pass(lanes, solo);
+    capture.install(0, graphs_[solo][lanes]);
+}
+void DsBlockSource::record() {
+    int caller = -1;
+    check(cudaGetDevice(&caller), "DSpark record caller");
+    RestoreDevice restore{caller};
+    check(cudaSetDevice(device_), "DSpark device");
+    for (const bool solo : {false, true})
+        for (int n = 1; n <= nlanes_ && (!solo || (fast_ == 1 && remote_draft_stream_)); ++n)
+            if (!graphs_[solo][n]) record(n, solo);
+}
+
 std::vector<BlockDraft> DsBlockSource::draft(const std::vector<BlockRequest>& requests){
     const int L=int(requests.size());if(L<1||L>DS_LANES)throw std::runtime_error("DSpark: 1..6 requests");
     int caller = -1;
@@ -192,18 +219,11 @@ std::vector<BlockDraft> DsBlockSource::draft(const std::vector<BlockRequest>& re
     const bool solo = fast_ == 1 && alone_ && remote_draft_stream_;
     auto& graph = graphs_[solo][L];
     const bool first = !graph;
-    if(first){
-        check(cudaStreamSynchronize(draft_stream),"DSpark capture sync");
-        GraphCapture<1> capture;
-        capture.begin(0, device_, draft_stream, cudaStreamCaptureModeThreadLocal);
-        check(cudaMemsetAsync(scratch_.err,0,4,draft_stream),"DSpark errors");
-        DsScratch work = scratch_;
-        if (solo) work.hc = scratch_.hc_solo;
-        dspark_draft(w_,lanes,reqs_,L,tokens_,confidence_,work,draft_stream);
-        if (!fast_) top_tokens(scratch_.logits,VOCAB,L*DS_BLOCK,0,zero_,zero_,zero_,1,pen_,values_,indices_,scratch_.err,draft_stream);
-        capture.install(0, graph);
-    }
-    check(cudaGraphLaunch(graph,draft_stream),"DSpark launch");
+    if (first) try {
+        record(L, solo);
+    } catch (const NoGraphRoom&) {}   // (its kernels one by one then)
+    if (graph) check(cudaGraphLaunch(graph, draft_stream), "DSpark launch");
+    else pass(L, solo);
     check(cudaMemcpyAsync(ids.data(),tokens_,ids.size()*4,cudaMemcpyDeviceToHost,draft_stream),"DSpark tokens");
     check(cudaMemcpyAsync(cf.data(),confidence_,cf.size()*4,cudaMemcpyDeviceToHost,draft_stream),"DSpark confidence");
     if (!fast_) {

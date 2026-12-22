@@ -431,9 +431,11 @@ std::shared_ptr<Runtime> make_runtime(const Gguf& g, int prefix) {
         throw std::runtime_error("FNX_DS41_MX_SPLIT=1 needs the full CPU pool Model, FNX_DS41_ROUTED_TILE=0 and FNX_TIER_ADMIT=0");
     const auto adapt = adapt_option(staged_pool, split != 0, pack8);
     // (a slice of an expert is at most 10 MiB)
-    if (const int need = graph_room_mib(int(env_int("FNX_GRAPH_SLOTS", 4))) + (adapt.swaps ? adapt.swaps + 2 : 0) * 10; !prefix && headroom < need)
-        throw std::runtime_error("FNX_DS41_HEADROOM_MIB: a server's graphs (FNX_GRAPH_SLOTS, 4 when unset) and FNX_DS41_ADAPT_SWAPS' slots come to take " +
-                                 std::to_string(need) + " MiB of a card");
+    const bool by_rows = staged() && graph_by_rows_option();
+    if (const int need = graph_room_mib(by_rows, int(env_int("FNX_GRAPH_SLOTS", 4))) + (adapt.swaps ? adapt.swaps + 2 : 0) * 10; !prefix && headroom < need)
+        throw std::runtime_error("FNX_DS41_HEADROOM_MIB: a server's window graphs" + std::string(by_rows ? "" : " (FNX_GRAPH_SLOTS, 4 when unset, for every size)") +
+                                 " and FNX_DS41_ADAPT_SWAPS' slots come to take " + std::to_string(need) + " MiB of a card" +
+                                 (by_rows ? "" : "; FNX_DS41_GRAPH_BY_ROWS=1 needs fewer"));
     const bool index_prefix = ds41_attn::index_prefix_option();
     const bool index_warp = ds41_attn::index_warp_option();
     const bool attn_tree = ds41_attn::attn_tree_option();

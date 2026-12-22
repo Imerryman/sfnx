@@ -20,6 +20,8 @@ public:
     virtual std::vector<BlockDraft> draft(const std::vector<BlockRequest>&) = 0;
     // Whether the next draft() has its cards to itself: no target window is in flight until it returns.
     virtual void alone(bool) {}
+    // What draft() would otherwise record on first use, now.
+    virtual void record() {}
 };
 inline float block_acceptance(float logit) {
     if (!std::isfinite(logit)) throw std::runtime_error("block source: nonfinite confidence");

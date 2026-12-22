@@ -1145,8 +1145,16 @@ void test_prompt_width() {
     refuse([] { prompt_width_option(true); });
     setenv("FNX_DS41_ADMIT_OVERLAP", "0", 1);
     expect(prompt_width_option(true) == 32, "explicit prompt width");
-    // the room four graphs a size take on a card: 640 MiB ran out in a server, the 1,024 default does not
-    expect(graph_room_mib(4) > 640 && graph_room_mib(4) < 1024 && graph_room_mib(1) < 256 && graph_room_mib(3) < graph_room_mib(4), "room for the graphs");
+    // what window graphs take of a card at 9.2 MiB each: one a row count fits in the 1,024 the default leaves, with the moving experts' 180; four of each
+    // size, for one lane and for several, do not (a server died of the 80th)
+    unsetenv("FNX_DS41_GRAPH_BY_ROWS");
+    expect(graph_by_rows_option() && graph_room_mib(true, 4) + 180 < 1024 && graph_room_mib(true, 4) >= 90 + 32 * 9.2 && graph_room_mib(false, 4) >= 90 + 136 * 9.2 &&
+               graph_room_mib(false, 1) < graph_room_mib(false, 4) && graph_room_mib(true, 1) == graph_room_mib(true, 4), "room for the graphs");
+    setenv("FNX_DS41_GRAPH_BY_ROWS", "0", 1);
+    expect(!graph_by_rows_option(), "a graph a split when asked for");
+    setenv("FNX_DS41_GRAPH_BY_ROWS", "2", 1);
+    refuse([] { graph_by_rows_option(); });
+    unsetenv("FNX_DS41_GRAPH_BY_ROWS");
     bulk_plan();
     host_threads();
     busy_log();
