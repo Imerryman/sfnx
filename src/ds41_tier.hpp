@@ -39,6 +39,8 @@ void pool_window(Runtime&, const int* ctl, const std::vector<int>& tokens, bool 
 void adapt_load(Runtime&);                                    // the cards' free slots, after the experts are in planes
 void adapt_flip(Runtime&, int stage, unsigned ticket);        // before the stage's part of a window, on the engine's thread
 void adapt_heat(CardBuf&, int slot);                          // in a card's part, after its graph: the picks so far to the host
-void adapt_settled(Runtime&, int slot, int rows);
-void adapt_decide(Runtime&, unsigned launched, unsigned oldest);
+void adapt_settled(Runtime&, int slot);
+void adapt_reset(Runtime&);                                   // FNX_DS41_ADAPT_RESET=1, as an Engine is made: the placement of the load
+void adapt_decide(Runtime&, unsigned launched, unsigned oldest, int slot);   // slot: the launched window's, whose first stage is queued
+void adapt_read(Runtime&, const uint32_t* picks);              // a prompt read in bulk, no window in flight: its picks [NL * NEXP]
 }

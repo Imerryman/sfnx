@@ -399,7 +399,7 @@ Engine::StageWin& Engine::stage_launch(StageKind kind, const std::vector<int>& l
     unsigned oldest = W.id;
     for (const auto& t : sched_->tickets())
         if (!t.finished) oldest = std::min(oldest, t.id);
-    ds41::adapt_decide(*m_.ds41_rt, W.id, oldest);
+    ds41::adapt_decide(*m_.ds41_rt, W.id, oldest, W.slot);
 #endif
     return W;
 }
@@ -498,7 +498,7 @@ std::vector<int> Engine::stage_finish(StageWin& w) {
     last_launch_ms = w.launch_ms;
 #if FNX_DS41
     ds41::pool_route_log(*m_.ds41_rt, T, admission_prefill_);
-    ds41::adapt_settled(*m_.ds41_rt, w.slot, T);
+    ds41::adapt_settled(*m_.ds41_rt, w.slot);
 #endif
     if (w.kind == SW_VERIFY) {
         pending_ = w.tokens;

@@ -1,17 +1,25 @@
 // FNX_DS41_ADAPT=1: which experts are in VRAM follows the traffic, while windows run.
 //
-// A swap brings a cold expert (`in`) to a free slot on every card of its stage and takes a resident one (`out`) to its
-// layer's free RAM slot. Threads of its own copy both ways while windows keep running on the old tables: a resident's
-// bytes never change and nothing reads a free slot. The tables then flip between two windows, on all of the stage's cards
-// at once. The two old places are free again once every window launched before the flip has settled.
+// A session asks for few of a model's experts, and not the ones another asks for: ranked on a prompt's own windows, the same
+// VRAM would leave the CPU a third to a tenth of the cold experts the placement a Model is loaded with does. A swap brings a
+// cold expert (`in`) to a free slot on every card of its stage and lets a resident one (`out`) go. Only residents that have
+// kept their place in RAM may go (FNX_DS41_ADAPT_BACKED a layer), so nothing is ever copied back: a swap is one upload, and `in` keeps
+// its place in RAM for when its own turn comes. Windows keep running on the old tables meanwhile: a resident's bytes never change and
+// nothing reads a free slot. The tables then flip between two windows, on all of the stage's cards at once. The slot `out` had is free
+// again once every window launched before the flip has settled.
 //
-// The window a flip comes before follows from the windows alone, never from how long a copy took (a late copy is waited
-// for): the same requests in the same order get the same residency, and so the same tokens.
+// With the experts' RAM page-locked (FNX_DS41_PIN=1) the cards order all that among themselves: a copy waits on its card for the
+// stage's part of the window just launched, so that it uses the half of a round in which these cards have nothing else to do, and the
+// flip waits there for the copy. Without, threads of its own copy through buffers that stay in their cache; they start at once, take
+// links and RAM from the window that runs, and the flip waits for them on the host.
+//
+// The window a flip comes before follows from the windows alone, never from how long a copy took: the same requests in the same order
+// get the same residency, and so the same tokens. It is the next one, or with another window still running, when neither stage has an
+// idle half, the one after.
 #pragma once
 
 #include "ds41_model.hpp"
 #include "env.hpp"
-#include "expert_tier.hpp"
 #include "numa_arena.hpp"
 #include <condition_variable>
 #include <deque>
@@ -27,45 +35,55 @@
 
 namespace fnx::ds41 {
 
-// The free slots a stage's cards keep for swaps (FNX_TIER_INFLIGHT, 8), 0 with FNX_DS41_ADAPT unset: a fixed placement.
-inline int adapt_option(bool full_pool, bool split, bool pack8) {
-    const auto on = env_int("FNX_DS41_ADAPT", 0);
+struct AdaptOption {
+    int swaps = 0;    // FNX_DS41_ADAPT_SWAPS: at once, and the free slots every card of a stage keeps for them; 0: a fixed placement
+    int backed = 0;   // FNX_DS41_ADAPT_BACKED: residents a layer that are in RAM too
+};
+inline AdaptOption adapt_option(bool full_pool, bool split, bool pack8) {
+    const auto on = env_int("FNX_DS41_ADAPT", 0), swaps = env_int("FNX_DS41_ADAPT_SWAPS", 16), backed = env_int("FNX_DS41_ADAPT_BACKED", 32);
     if (on != 0 && on != 1) throw std::runtime_error("FNX_DS41_ADAPT: 0 or 1");
-    if (!on) return 0;
-    const int spares = tier::HeatOpts::from_env().inflight;
-    if (!full_pool || !split || !pack8 || spares < 1 || env_int("FNX_TIER_ADMIT", 1) != 0)
-        throw std::runtime_error("FNX_DS41_ADAPT=1 needs the full CPU pool, FNX_DS41_MX_SPLIT=1, packed CPU experts, FNX_TIER_ADMIT=0 and FNX_TIER_INFLIGHT >= 1");
-    return spares;
+    if (!on) return {};
+    if (!full_pool || !split || !pack8 || env_int("FNX_TIER_ADMIT", 1) != 0)
+        throw std::runtime_error("FNX_DS41_ADAPT=1 needs the full CPU pool, FNX_DS41_MX_SPLIT=1, packed CPU experts and FNX_TIER_ADMIT=0");
+    if (swaps < 1 || swaps > 64 || backed < 1 || backed > NEXP)
+        throw std::runtime_error("FNX_DS41_ADAPT_SWAPS: 1 to 64, FNX_DS41_ADAPT_BACKED: 1 to 384");
+    return {int(swaps), int(backed)};
 }
+// The residents of each layer that keep a place in RAM: the `backed` last of them in `rank` (best first), in layers with cold experts.
+std::vector<std::vector<int>> backed_residents(const std::vector<std::vector<char>>& resident, const std::vector<ExpertId>& rank, int backed);
 
 // A card's slice of an expert as experts_split reads it (mx_split_planes): the 16-byte codes of gate's rows, then up's,
 // then their scales; down's codes and scales the same way. gate, up and down take CardPlan::expert / 3 bytes each.
 void planes_from_arena(const cpu::NumaArena&, const CardPlan&, int layer, int slot, uint8_t* gu, uint8_t* down);
-void planes_to_arena(cpu::NumaArena&, const CardPlan&, int layer, int slot, const uint8_t* gu, const uint8_t* down);
 void planes_from_blocks(const uint8_t* mxfp4, size_t blocks, uint8_t* planes);   // the GGUF's 17-byte blocks
 
-// One card's part of a swap, copied on one of Residency's threads.
-struct SliceCopy {
-    int card = 0, buffer = 0;   // logical card; which of the staging buffers (0 .. spares - 1) the swap has
-    size_t matrix = 0;          // bytes of gate, of up, of down
-    uint8_t *in = nullptr, *out = nullptr;   // host: gate | up planes, then down's
-    void *in_gu = nullptr, *in_down = nullptr;
-    const void *out_gu = nullptr, *out_down = nullptr;
-};
+// The way to the cards, called by several threads, each with buffers of its own.
 class CardCopies {
 public:
+    static constexpr int BUFFERS = 2;
+    static constexpr size_t BUFFER = size_t(1) << 19;   // two a thread stay in its cache: the copies cost RAM one read of the expert
     virtual ~CardCopies() = default;
-    // Both finish before they return, and are called from several threads (one per card and buffer at a time).
-    virtual void download(const SliceCopy&) = 0;   // out_gu, out_down to `out`
-    virtual void upload(const SliceCopy&) = 0;     // `in` to in_gu, in_down
+    // The cards order the copies themselves: the card's slice of the expert in the arena's slot `ram`, from there into its planes in the
+    // card's slot `to`, queued when this returns. Whoever flips the tables has the card wait for the last copy into `to` first. False: the
+    // expert goes through the threads and buffers below, which costs a thread 14 ms and RAM two writes of what is read.
+    virtual bool queued() const { return false; }
+    virtual void enqueue(int card, int layer, int ram, int to, void* gu, void* down) { (void) card, (void) layer, (void) ram, (void) to, (void) gu, (void) down; }
+    virtual void settle() {}   // all queued copies have arrived
+    virtual uint8_t* buffer(int thread, int which) = 0;   // free: what was sent from it last has arrived
+    // `bytes` of the buffer from `at` on to `dst` on a card; it may return before they are there.
+    virtual void send(int thread, int which, size_t at, int card, void* dst, size_t bytes) = 0;
+    virtual void finish(int thread) = 0;   // all this thread has sent has arrived
 };
 
 class Residency {
 public:
     struct Options {
-        tier::HeatOpts heat;    // inflight: swaps at once, and the free slots every card of a stage and the staging need
-        int threads = 4;
-        std::vector<int> cpus;  // where they may run; empty: wherever the caller may
+        int swaps = 1, threads = 1;   // threads: none where the cards order the copies
+        std::vector<int> cpus;  // where the threads may run; empty: wherever the caller may
+        // A cold expert is brought in for a resident with `margin` times less heat, and `plus` less. Heat is picks, x `decay` a
+        // window. On 14 prompts nothing was chosen on, 12 to 16 swaps a window left the CPU 30% fewer experts for code and 48%
+        // fewer for other text; margins of 1.2 to 3 and decays of .94 to .99 came within 4% of that.
+        float margin = 1.5f, plus = 1.f, decay = 0.97f;
     };
     struct Flip {
         int layer, in, out, slot, old;   // slot: in's place on each of the stage's cards; old: the one `out` leaves
@@ -74,17 +92,16 @@ public:
         uint64_t started = 0, flipped = 0, late = 0;   // late: flips that had to wait for a copy
         double late_ms = 0, copy_ms = 0;               // copy_ms: the threads' time, all of them
     };
-    static size_t staging_bytes(int spares) { return 2 * size_t(spares) * EXPERT_BYTES; }
 
-    // The loaded cards with their free slots (DeviceExpert layer -1, at the same indices on a stage's cards) and the packed
-    // arena with a free slot for each layer that has cold experts.
-    Residency(LoadPlan&, std::vector<LoadedCard>&, cpu::NumaArena&, CardCopies&, uint8_t* staging, const Options&);
+    // The loaded cards with their free slots (DeviceExpert layer -1, at the same indices on a stage's cards), and the packed
+    // arena that holds every cold expert and the backed residents.
+    Residency(LoadPlan&, std::vector<LoadedCard>&, const cpu::NumaArena&, CardCopies&, const Options&);
     ~Residency();
     Residency(const Residency&) = delete;
     Residency& operator=(const Residency&) = delete;
 
     // All below on the engine's thread.
-    void settled(const uint32_t* counts, int rows);    // a settled window's picks [NL * NEXP]
+    void settled(const uint32_t* counts);    // a settled window's picks [NL * NEXP]
     // After window `launched` was launched, `oldest` being the oldest one not settled: free what no window reads any more
     // and start the swaps the settled picks ask for.
     void decide(long launched, long oldest);
@@ -92,19 +109,19 @@ public:
     const std::vector<Flip>& flips(int stage, long ticket);
     // No window is in flight and tickets start again: the swaps under way flip before the first one.
     void restart();
+    // No window is in flight and no Engine's tables exist: the placement the Model was loaded with, and no heat.
+    void reset();
     void wait_copies();
 
     const Stats& stats() const { return stats_; }
-    const tier::Admission& admission() const { return admission_; }
     const std::set<std::pair<int, int>>& moved() const { return moved_; }   // every (layer, expert) a swap has touched
 
 private:
     struct Swap {
         int stage, layer, in, out;
-        int cold, spare;      // RAM slots: in's, and the free one `out` goes to
-        int slot, old;        // VRAM slots: the free one `in` goes to, and out's
-        int buffer, left;     // left: cards not copied yet (under m_)
-        long decided, at = -1;   // the window launched last when it started; the one it flipped before
+        int slot, old;           // VRAM slots: the free one `in` goes to, and out's
+        int left;                // cards not copied yet (under m_)
+        long due, at = -1;       // the first window it may flip before; the one it did
     };
     struct Task {
         Swap* swap;
@@ -112,14 +129,14 @@ private:
     };
     LoadPlan& plan_;
     std::vector<LoadedCard>& cards_;
-    cpu::NumaArena& arena_;
+    const cpu::NumaArena& arena_;
     CardCopies& copies_;
-    uint8_t* staging_;
-    tier::Admission admission_;
+    const Options o_;
+    const std::vector<std::vector<char>> loaded_;
     std::list<Swap> swaps_;
     std::vector<std::vector<int>> free_slots_;   // by stage
-    std::vector<int> free_ram_, free_buffers_;   // free_ram_: by layer, -1 none
-    std::vector<tier::Swap> picked_;
+    std::vector<float> heat_;                    // [NL * NEXP]
+    std::vector<char> held_;                     // [NL * NEXP]: in a swap under way
     std::vector<Flip> flips_;
     std::set<std::pair<int, int>> moved_;
     Stats stats_;
@@ -133,11 +150,17 @@ private:
     std::vector<std::thread> threads_;
 
     int stage_of(int layer) const;
-    void start(const tier::Swap&, long launched);
+    struct Best {
+        float gain = 0;
+        int in = -1, out = -1;
+    };
+    Best best(int layer) const;
+    void start(int layer, int in, int out, long due);
+    void flip(Swap&, long ticket);
     bool wait(Swap&);   // true when it had to
     void retire(long oldest);
-    void run(const std::vector<int>& cpus);
-    void copy(const Swap&, int card);
+    void run(int thread);
+    void copy(const Swap&, int card, int thread);
 };
 
 }  // namespace fnx::ds41

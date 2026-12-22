@@ -428,9 +428,11 @@ std::shared_ptr<Runtime> make_runtime(const Gguf& g, int prefix) {
     // The older admission (FNX_TIER_ADMIT) copies the GGUF's blocks into a slot the kernels would read as planes.
     if (split && (!cpu_pool || prefix || tile || env_int("FNX_TIER_ADMIT", 1) != 0))
         throw std::runtime_error("FNX_DS41_MX_SPLIT=1 needs the full CPU pool Model, FNX_DS41_ROUTED_TILE=0 and FNX_TIER_ADMIT=0");
-    const int adapt = adapt_option(staged_pool, split != 0, pack8);
-    if (const int need = graph_room_mib(int(env_int("FNX_GRAPH_SLOTS", 4))); !prefix && headroom < need)
-        throw std::runtime_error("FNX_DS41_HEADROOM_MIB: a server's graphs (FNX_GRAPH_SLOTS, 4 when unset) come to take " + std::to_string(need) + " MiB of a card");
+    const auto adapt = adapt_option(staged_pool, split != 0, pack8);
+    // (a slice of an expert is at most 10 MiB)
+    if (const int need = graph_room_mib(int(env_int("FNX_GRAPH_SLOTS", 4))) + (adapt.swaps ? adapt.swaps + 2 : 0) * 10; !prefix && headroom < need)
+        throw std::runtime_error("FNX_DS41_HEADROOM_MIB: a server's graphs (FNX_GRAPH_SLOTS, 4 when unset) and FNX_DS41_ADAPT_SWAPS' slots come to take " +
+                                 std::to_string(need) + " MiB of a card");
     const bool index_prefix = ds41_attn::index_prefix_option();
     const bool index_warp = ds41_attn::index_warp_option();
     const bool attn_tree = ds41_attn::attn_tree_option();
@@ -572,7 +574,7 @@ std::shared_ptr<Runtime> make_runtime(const Gguf& g, int prefix) {
     r->loader=std::make_unique<CardLoader>(r->plan,g,-1,devices);
     if (pref) prefer_node(-1);
     if (r->mx_split) split_experts(*r);
-    if (r->adapt) adapt_load(*r);
+    if (r->adapt.swaps) adapt_load(*r);
     // Everything uploaded is in VRAM; what the run reads again (cold slices, embedding rows) faults back on demand.
     if (drop_loaded) for(int sh=0;sh<g.shards();++sh){
         const int fd=::open(g.shard_path(sh).c_str(),O_RDONLY|O_CLOEXEC);

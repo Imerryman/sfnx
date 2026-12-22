@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <immintrin.h>
 #include <limits>
 #include <pthread.h>
@@ -28,57 +29,62 @@ inline void unpack8(const uint8_t* g, uint8_t* code, size_t code_row, uint8_t* s
     }
     for (int r = 0; r < 8; ++r) scale[r * scale_row] = g[r];
 }
-inline void pack8(uint8_t* g, const uint8_t* code, size_t code_row, const uint8_t* scale, size_t scale_row) {
-    const __m256i low = _mm256_set1_epi8(15);
-    for (int j = 0; j < 4; ++j) {
-        const __m256i c = _mm256_inserti128_si256(
-            _mm256_castsi128_si256(_mm_loadu_si128(reinterpret_cast<const __m128i*>(code + j * code_row))),
-            _mm_loadu_si128(reinterpret_cast<const __m128i*>(code + (j + 4) * code_row)), 1);
-        const __m256i even = _mm256_and_si256(c, low), odd = _mm256_and_si256(_mm256_srli_epi16(c, 4), low);
-        const __m256i q = _mm256_or_si256(_mm256_unpacklo_epi8(even, odd), _mm256_slli_epi16(_mm256_unpackhi_epi8(even, odd), 4));
-        _mm256_storeu_si256(reinterpret_cast<__m256i*>(g + 8 + 32 * j), q);
-    }
-    for (int r = 0; r < 8; ++r) g[r] = scale[r * scale_row];
-}
 
-// f(group in the arena, its first row's codes, bytes to the next row's, its first row's scale, bytes to the next row's)
-// over a card's slice of one expert.
-template<class Arena, class Byte, class F>
-void groups(Arena& a, const CardPlan& cp, int layer, int slot, Byte* gu, Byte* down, F f) {
-    if (!a.packed8() || slot < 0 || slot >= a.slots(layer) || a.b1(a.parts() - 1) != FFB || cp.expert != 3 * size_t(cp.fb1 - cp.fb0) * N * MX)
-        throw std::runtime_error("ds41 residency: a slice outside the packed arena");
-    const int nb = cp.fb1 - cp.fb0;
-    const auto unit = [&](int m, int block) {
+// A card's slice of an expert in the arena, a run of blocks or rows at a time.
+class ArenaSlice {
+    const cpu::NumaArena& a_;
+    const int layer_, slot_, first_, nb_;
+    const uint8_t* unit(int m, int block) const {
         int p = 0;
-        while (block >= a.b1(p)) ++p;
-        return a.unit(p, layer, m, block - a.b0(p), slot);
-    };
-    Byte* const gu_scale = gu + 2 * size_t(nb) * 32 * KB * 16;
-    for (int m = 0; m < 2; ++m)
-        for (int b = 0; b < nb; ++b) {
-            auto* g = unit(m, cp.fb0 + b);
+        while (block >= a_.b1(p)) ++p;
+        return a_.unit(p, layer_, m, block - a_.b0(p), slot_);
+    }
+
+public:
+    // gate's blocks of 32 rows, then up's: 2 blocks() of them, each GU_CODES of codes and GU_SCALES of scales
+    static constexpr size_t GU_CODES = size_t(32) * KB * 16, GU_SCALES = size_t(32) * KB;
+    ArenaSlice(const cpu::NumaArena& a, const CardPlan& cp, int layer, int slot) : a_(a), layer_(layer), slot_(slot), first_(cp.fb0), nb_(cp.fb1 - cp.fb0) {
+        if (!a.packed8() || slot < 0 || slot >= a.slots(layer) || a.b1(a.parts() - 1) != FFB || cp.expert != 3 * size_t(nb_) * N * MX)
+            throw std::runtime_error("ds41 residency: a slice outside the packed arena");
+    }
+    int blocks() const { return nb_; }
+    void gate_up(int from, int to, uint8_t* codes, uint8_t* scales) const {
+        for (int i = from; i < to; ++i) {
+            const uint8_t* g = unit(i / nb_, first_ + i % nb_);
             for (int r = 0; r < 32; r += 8)
                 for (int k = 0; k < KB; ++k, g += GROUP) {
-                    const size_t at = (size_t(m * nb + b) * 32 + r) * KB + k;
-                    f(g, gu + at * 16, size_t(KB) * 16, gu_scale + at, size_t(KB));
+                    const size_t at = (size_t(i - from) * 32 + r) * KB + k;
+                    unpack8(g, codes + at * 16, size_t(KB) * 16, scales + at, size_t(KB));
                 }
         }
-    Byte* const down_scale = down + size_t(N) * nb * 16;
-    decltype(unit(0, 0)) col[FFB];
-    for (int b = 0; b < nb; ++b) col[b] = unit(cpu::NumaArena::DOWN, cp.fb0 + b);
-    for (int n = 0; n < N; n += 8)
-        for (int b = 0; b < nb; ++b) {
-            const size_t at = size_t(n) * nb + b;
-            f(col[b] + n * MX, down + at * 16, size_t(nb) * 16, down_scale + at, size_t(nb));
-        }
-}
+    }
+    // output rows [from, to), eights: blocks() x 16 of codes and blocks() of scales each
+    void down(int from, int to, uint8_t* codes, uint8_t* scales) const {
+        const uint8_t* col[FFB];
+        for (int b = 0; b < nb_; ++b) col[b] = unit(cpu::NumaArena::DOWN, first_ + b);
+        for (int n = from; n < to; n += 8)
+            for (int b = 0; b < nb_; ++b) {
+                const size_t at = size_t(n - from) * nb_ + b;
+                unpack8(col[b] + n * MX, codes + at * 16, size_t(nb_) * 16, scales + at, size_t(nb_));
+            }
+    }
+};
 }  // namespace
 
-void planes_from_arena(const cpu::NumaArena& a, const CardPlan& cp, int layer, int slot, uint8_t* gu, uint8_t* down) {
-    groups(a, cp, layer, slot, gu, down, unpack8);
+std::vector<std::vector<int>> backed_residents(const std::vector<std::vector<char>>& resident, const std::vector<ExpertId>& rank, int backed) {
+    std::vector<std::vector<int>> out(resident.size());
+    std::vector<int> cold(resident.size());
+    for (size_t l = 0; l < resident.size(); ++l) cold[l] = int(std::count(resident[l].begin(), resident[l].end(), 0));
+    for (auto e = rank.rbegin(); e != rank.rend(); ++e)
+        if (cold[size_t(e->layer)] && resident[size_t(e->layer)][size_t(e->expert)] && int(out[size_t(e->layer)].size()) < backed) out[size_t(e->layer)].push_back(e->expert);
+    return out;
 }
-void planes_to_arena(cpu::NumaArena& a, const CardPlan& cp, int layer, int slot, const uint8_t* gu, const uint8_t* down) {
-    groups(a, cp, layer, slot, gu, down, pack8);
+
+void planes_from_arena(const cpu::NumaArena& a, const CardPlan& cp, int layer, int slot, uint8_t* gu, uint8_t* down) {
+    const ArenaSlice s(a, cp, layer, slot);
+    const size_t nb = size_t(s.blocks());
+    s.gate_up(0, 2 * int(nb), gu, gu + 2 * nb * ArenaSlice::GU_CODES);
+    s.down(0, N, down, down + size_t(N) * nb * 16);
 }
 void planes_from_blocks(const uint8_t* src, size_t blocks, uint8_t* dst) {
     for (size_t i = 0; i < blocks; ++i, src += MX) {
@@ -91,19 +97,17 @@ void planes_from_blocks(const uint8_t* src, size_t blocks, uint8_t* dst) {
     }
 }
 
-Residency::Residency(LoadPlan& plan, std::vector<LoadedCard>& cards, cpu::NumaArena& arena, CardCopies& copies,
-                     uint8_t* staging, const Options& o)
-    : plan_(plan), cards_(cards), arena_(arena), copies_(copies), staging_(staging), admission_(plan.resident, o.heat) {
+Residency::Residency(LoadPlan& plan, std::vector<LoadedCard>& cards, const cpu::NumaArena& arena, CardCopies& copies, const Options& o)
+    : plan_(plan), cards_(cards), arena_(arena), copies_(copies), o_(o), loaded_(plan.resident), heat_(size_t(NL) * NEXP), held_(size_t(NL) * NEXP) {
     const auto& stages = plan.model.stages;
-    const int spares = o.heat.inflight;
-    if (!arena.packed8() || !staging || spares < 1 || o.threads < 1 || cards.size() != plan.model.cards.size())
-        throw std::runtime_error("ds41 residency: needs packed cold experts, staging, free slots and a thread");
+    if (!arena.packed8() || o.swaps < 1 || (o.threads < 1) != copies.queued() || cards.size() != plan.model.cards.size())
+        throw std::runtime_error("ds41 residency: needs packed cold experts, a swap and a thread, or cards that order the copies");
     for (const auto& st : stages) {
         const auto& lead = cards.at(st.card0).experts;
         std::vector<int> free;
         for (size_t j = 0; j < lead.size(); ++j)
             if (lead[j].layer < 0) free.push_back(int(j));
-        if (int(free.size()) < spares) throw std::runtime_error("ds41 residency: a stage has fewer free slots than swaps at once");
+        if (int(free.size()) < o.swaps) throw std::runtime_error("ds41 residency: a stage has fewer free slots than swaps at once");
         for (int k = st.card0; k < st.card0 + st.ncard; ++k) {
             const auto& ex = cards[k].experts;
             if (ex.size() != lead.size()) throw std::runtime_error("ds41 residency: a stage's cards hold different experts");
@@ -114,16 +118,10 @@ Residency::Residency(LoadPlan& plan, std::vector<LoadedCard>& cards, cpu::NumaAr
         std::reverse(free.begin(), free.end());   // taken from the back: the first one first
         free_slots_.push_back(std::move(free));
     }
-    free_ram_.assign(NL, -1);
-    for (int l = 0; l < NL; ++l) {
-        int cold = 0;
-        for (int s = 0; s < arena.slots(l); ++s)
-            if (arena.expert_of(l, s) < 0) free_ram_[l] = s;
-            else ++cold;
-        if (cold && free_ram_[l] < 0) throw std::runtime_error("ds41 residency: a layer has no free RAM slot");
-    }
-    for (int i = spares; i-- > 0;) free_buffers_.push_back(i);
-    for (int i = 0; i < o.threads; ++i) threads_.emplace_back([this, cpus = o.cpus] { run(cpus); });
+    for (int l = stages.front().lo; l < stages.back().hi; ++l)
+        for (int e = 0; e < NEXP; ++e)
+            if (!plan.resident[l][e] && arena.slots(l) && arena.slot_of(l, e) < 0) throw std::runtime_error("ds41 residency: a cold expert is not in RAM");
+    for (int i = 0; i < o.threads; ++i) threads_.emplace_back([this, i] { run(i); });
 }
 
 Residency::~Residency() {
@@ -142,25 +140,40 @@ int Residency::stage_of(int layer) const {
     throw std::runtime_error("ds41 residency: layer outside the stages");
 }
 
-void Residency::copy(const Swap& sw, int card) {
-    const auto& cp = plan_.model.cards[card];
-    const auto &in = cards_[card].experts[sw.slot], &out = cards_[card].experts[sw.old];
-    SliceCopy c;
-    c.card = card, c.buffer = sw.buffer, c.matrix = cp.expert / 3;
-    // Each card has its own part of the swap's two buffers.
-    c.in = staging_ + 2 * size_t(sw.buffer) * EXPERT_BYTES + size_t(cp.fb0) * 3 * N * MX, c.out = c.in + EXPERT_BYTES;
-    c.in_gu = in.gu, c.in_down = in.down, c.out_gu = out.gu, c.out_down = out.down;
-    copies_.download(c);
-    planes_from_arena(arena_, cp, sw.layer, sw.cold, c.in, c.in + 2 * c.matrix);
-    copies_.upload(c);
-    planes_to_arena(arena_, cp, sw.layer, sw.spare, c.out, c.out + 2 * c.matrix);
+void Residency::copy(const Swap& sw, int card, int thread) {
+    const auto& to = cards_[card].experts[sw.slot];
+    const ArenaSlice s(arena_, plan_.model.cards[card], sw.layer, arena_.slot_of(sw.layer, sw.in));
+    const size_t nb = size_t(s.blocks());
+    int which = 0;
+    const auto piece = [&](size_t codes, size_t scales, uint8_t* dst, size_t code_at, size_t scale_at, auto convert) {
+        uint8_t* p = copies_.buffer(thread, which);
+        convert(p, p + codes);
+        copies_.send(thread, which, 0, card, dst + code_at, codes);
+        copies_.send(thread, which, codes, card, dst + scale_at, scales);
+        which = (which + 1) % CardCopies::BUFFERS;
+    };
+    auto* gu = static_cast<uint8_t*>(to.gu);
+    const int blocks = 2 * int(nb), step = int(CardCopies::BUFFER / (ArenaSlice::GU_CODES + ArenaSlice::GU_SCALES));
+    for (int b = 0; b < blocks; b += step) {
+        const int e = std::min(blocks, b + step);
+        piece(size_t(e - b) * ArenaSlice::GU_CODES, size_t(e - b) * ArenaSlice::GU_SCALES, gu, size_t(b) * ArenaSlice::GU_CODES,
+              size_t(blocks) * ArenaSlice::GU_CODES + size_t(b) * ArenaSlice::GU_SCALES, [&](uint8_t* c, uint8_t* d) { s.gate_up(b, e, c, d); });
+    }
+    auto* down = static_cast<uint8_t*>(to.down);
+    const int rows = int(CardCopies::BUFFER / (nb * MX)) / 8 * 8;
+    for (int n = 0; n < N; n += rows) {
+        const int e = std::min(N, n + rows);
+        piece(size_t(e - n) * nb * 16, size_t(e - n) * nb, down, size_t(n) * nb * 16, size_t(N) * nb * 16 + size_t(n) * nb,
+              [&](uint8_t* c, uint8_t* d) { s.down(n, e, c, d); });
+    }
+    copies_.finish(thread);
 }
 
-void Residency::run(const std::vector<int>& cpus) {
-    if (!cpus.empty()) {
+void Residency::run(int thread) {
+    if (!o_.cpus.empty()) {
         cpu_set_t set;
         CPU_ZERO(&set);
-        for (int c : cpus) CPU_SET(c, &set);
+        for (int c : o_.cpus) CPU_SET(c, &set);
         pthread_setaffinity_np(pthread_self(), sizeof(set), &set);   // refused: it runs where the caller did
     }
     for (;;) {
@@ -175,7 +188,7 @@ void Residency::run(const std::vector<int>& cpus) {
         const auto t0 = std::chrono::steady_clock::now();
         std::exception_ptr failed;
         try {
-            copy(*t.swap, t.card);
+            copy(*t.swap, t.card, thread);
         } catch (...) {
             failed = std::current_exception();
         }
@@ -204,25 +217,56 @@ bool Residency::wait(Swap& sw) {
 }
 void Residency::wait_copies() {
     for (auto& sw : swaps_) wait(sw);
+    copies_.settle();
 }
 
-void Residency::settled(const uint32_t* counts, int rows) {
-    admission_.window(counts, rows);
+void Residency::settled(const uint32_t* counts) {
+    // A prompt read in chunks settles all at once: its picks weigh what they would have, 32 rows a window.
+    uint64_t picks = 0;
+    for (size_t i = 0; i < heat_.size(); ++i) picks += counts[i];
+    const auto windows = std::max<uint64_t>(1, picks / (uint64_t(TOPK) * NL * 32));
+    const float keep = std::pow(o_.decay, float(windows));
+    const float each = windows == 1 ? 1.f : (1.f - keep) / (float(windows) * (1.f - o_.decay));
+    for (size_t i = 0; i < heat_.size(); ++i) heat_[i] = heat_[i] * keep + float(counts[i]) * each;
     fresh_ = true;
 }
 
-void Residency::start(const tier::Swap& s, long launched) {
-    const int stage = stage_of(s.layer), cold = arena_.slot_of(s.layer, s.in);
+// The hottest cold expert of a layer and the coldest resident that may go, if the first is that much hotter.
+Residency::Best Residency::best(int l) const {
+    const size_t at = size_t(l) * NEXP;
+    float hot = 0, low = std::numeric_limits<float>::infinity();
+    Best b;
+    for (int e = 0; e < NEXP; ++e) {
+        const float h = heat_[at + e];
+        if (held_[at + e]) continue;
+        if (!plan_.resident[l][e]) {
+            if (h > hot) hot = h, b.in = e;
+        } else if (h < low && arena_.slot_of(l, e) >= 0) low = h, b.out = e;
+    }
+    if (b.in < 0 || b.out < 0 || !(hot > o_.margin * low + o_.plus)) return {};
+    b.gain = hot - low;
+    return b;
+}
+
+void Residency::start(int layer, int in, int out, long due) {
+    const int stage = stage_of(layer);
     const auto& st = plan_.model.stages[stage];
-    const int old = cards_[st.card0].slot_of[s.layer * NEXP + s.out];
-    if (cold < 0 || old < 0 || free_ram_[s.layer] < 0 || free_slots_[stage].empty() || free_buffers_.empty())
-        throw std::runtime_error("ds41 residency: a swap of layer " + std::to_string(s.layer) + " has no place to go");
-    swaps_.push_back({stage, s.layer, s.in, s.out, cold, free_ram_[s.layer], free_slots_[stage].back(), old, free_buffers_.back(), st.ncard, launched});
-    free_ram_[s.layer] = -1;
+    const int old = cards_[st.card0].slot_of[layer * NEXP + out];
+    if (old < 0 || arena_.slot_of(layer, in) < 0 || arena_.slot_of(layer, out) < 0 || free_slots_[stage].empty())
+        throw std::runtime_error("ds41 residency: a swap of layer " + std::to_string(layer) + " has no place to go");
+    swaps_.push_back({stage, layer, in, out, free_slots_[stage].back(), old, copies_.queued() ? 0 : st.ncard, due});
     free_slots_[stage].pop_back();
-    free_buffers_.pop_back();
-    moved_.insert({s.layer, s.in}), moved_.insert({s.layer, s.out});
+    held_[size_t(layer) * NEXP + in] = held_[size_t(layer) * NEXP + out] = 1;
+    moved_.insert({layer, in}), moved_.insert({layer, out});
     ++stats_.started;
+    if (copies_.queued()) {
+        const auto& sw = swaps_.back();
+        for (int k = st.card0; k < st.card0 + st.ncard; ++k) {
+            const auto& to = cards_[k].experts[sw.slot];
+            copies_.enqueue(k, layer, arena_.slot_of(layer, in), sw.slot, to.gu, to.down);
+        }
+        return;
+    }
     {
         std::lock_guard<std::mutex> lk(m_);
         for (int k = st.card0; k < st.card0 + st.ncard; ++k) tasks_.push_back({&swaps_.back(), k});
@@ -236,11 +280,8 @@ void Residency::retire(long oldest) {
             ++it;
             continue;
         }
-        arena_.set_slot(it->layer, it->in, -1);
-        free_ram_[it->layer] = it->cold;
         free_slots_[it->stage].push_back(it->old);
-        free_buffers_.push_back(it->buffer);
-        admission_.finish({it->layer, it->in, it->out});
+        held_[size_t(it->layer) * NEXP + it->in] = held_[size_t(it->layer) * NEXP + it->out] = 0;
         it = swaps_.erase(it);
     }
 }
@@ -249,30 +290,43 @@ void Residency::decide(long launched, long oldest) {
     retire(oldest);
     if (!fresh_) return;
     fresh_ = false;
-    admission_.tick(picked_);
-    for (const auto& s : picked_) start(s, launched);
+    const long due = launched + (oldest < launched ? 2 : 1);
+    const auto& stages = plan_.model.stages;
+    for (size_t s = 0; s < stages.size(); ++s) {
+        std::vector<Best> b;
+        for (int l = stages[s].lo; l < stages[s].hi; ++l) b.push_back(best(l));
+        while (!free_slots_[s].empty()) {
+            const auto top = std::max_element(b.begin(), b.end(), [](const Best& x, const Best& y) { return x.gain < y.gain; });
+            if (!(top->gain > 0)) break;
+            const int l = stages[s].lo + int(top - b.begin());
+            start(l, top->in, top->out, due);
+            *top = best(l);
+        }
+    }
+}
+
+void Residency::flip(Swap& sw, long ticket) {
+    const auto& st = plan_.model.stages[sw.stage];
+    for (int k = st.card0; k < st.card0 + st.ncard; ++k) {
+        auto& c = cards_[k];
+        auto &in = c.experts[sw.slot], &out = c.experts[sw.old];
+        in.layer = sw.layer, in.expert = sw.in;
+        out.layer = out.expert = -1;
+        c.slot_of[sw.layer * NEXP + sw.in] = sw.slot;
+        c.slot_of[sw.layer * NEXP + sw.out] = -1;
+    }
+    plan_.resident[sw.layer][sw.in] = 1;
+    plan_.resident[sw.layer][sw.out] = 0;
+    sw.at = ticket;
+    ++stats_.flipped;
 }
 
 const std::vector<Residency::Flip>& Residency::flips(int stage, long ticket) {
     flips_.clear();
     for (auto& sw : swaps_) {
-        if (sw.stage != stage || sw.at >= 0 || sw.decided >= ticket) continue;
+        if (sw.stage != stage || sw.at >= 0 || sw.due > ticket) continue;
         if (wait(sw)) ++stats_.late;
-        const auto& st = plan_.model.stages[stage];
-        // The RAM copy of `out` is published before any window can ask the CPU for it.
-        arena_.set_slot(sw.layer, sw.out, sw.spare);
-        for (int k = st.card0; k < st.card0 + st.ncard; ++k) {
-            auto& c = cards_[k];
-            auto &in = c.experts[sw.slot], &out = c.experts[sw.old];
-            in.layer = sw.layer, in.expert = sw.in;
-            out.layer = out.expert = -1;
-            c.slot_of[sw.layer * NEXP + sw.in] = sw.slot;
-            c.slot_of[sw.layer * NEXP + sw.out] = -1;
-        }
-        plan_.resident[sw.layer][sw.in] = 1;
-        plan_.resident[sw.layer][sw.out] = 0;
-        sw.at = ticket;
-        ++stats_.flipped;
+        flip(sw, ticket);
         flips_.push_back({sw.layer, sw.in, sw.out, sw.slot, sw.old});
     }
     return flips_;
@@ -280,7 +334,30 @@ const std::vector<Residency::Flip>& Residency::flips(int stage, long ticket) {
 
 void Residency::restart() {
     retire(std::numeric_limits<long>::max());
-    for (auto& sw : swaps_) sw.decided = -1;
+    for (auto& sw : swaps_) sw.due = 0;
+    fresh_ = false;
+}
+
+void Residency::reset() {
+    const auto settle = [&] {
+        for (auto& sw : swaps_)
+            if (sw.at < 0) wait(sw), flip(sw, 0);
+        retire(std::numeric_limits<long>::max());
+    };
+    settle();
+    copies_.settle();
+    for (int l = plan_.model.stages.front().lo; l < plan_.model.stages.back().hi; ++l) {
+        std::vector<int> back, away;
+        for (int e = 0; e < NEXP; ++e)
+            if (bool(plan_.resident[l][e]) != bool(loaded_[l][e])) (loaded_[l][e] ? back : away).push_back(e);
+        for (size_t i = 0; i < back.size(); ++i) {
+            if (free_slots_[stage_of(l)].empty()) settle();
+            start(l, back[i], away.at(i), 0);
+        }
+    }
+    settle();
+    copies_.settle();
+    std::fill(heat_.begin(), heat_.end(), 0.f);
     fresh_ = false;
 }
 

@@ -165,6 +165,9 @@ void experts_down(const MxExperts& dn, int ffs, const Job* jobs, const int* njob
 // q8_1_bytes(ffs) a pick, 16-byte aligned, here its int8 rows and then its scales)
 void mx_split_planes(const void* src, void* dst, size_t blocks, cudaStream_t st);
 void mx_join_planes(const void* src, void* dst, size_t blocks, cudaStream_t st);
+// `blocks` 32-value FF blocks of an expert as the CPU pool's packed arena holds them, gate's units, up's and down's, to the planes of gate|up
+// and of down
+void mx_unpack_planes(const void* packed, int blocks, void* gu, void* down, cudaStream_t st);
 void experts_split(const MxExperts& gu, const MxExperts& dn, int ffs, const Job* jobs, const int* njobs, int njobs_cap, int picks,
                    const int8_t* xq, const float* xd, const float* topw, float lim, float* gu_f32, void* hq, float* part, int ps, int T,
                    cudaStream_t st);

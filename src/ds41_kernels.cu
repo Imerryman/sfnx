@@ -1160,6 +1160,13 @@ void mx_join_planes(const void* src, void* dst, size_t blocks, cudaStream_t st) 
     k_mxs_join<<<(int) std::min<size_t>(1280, (blocks + 255) / 256), 256, 0, st>>>((const uint8_t*) src, (uint8_t*) dst, blocks);
     ck("mx_join_planes");
 }
+void mx_unpack_planes(const void* packed, int nb, void* gu, void* down, cudaStream_t st) {
+    need(packed && gu && down && nb >= 1 && nb <= FFB && (size_t) packed % 8 == 0 && (size_t) gu % 16 == 0 && (size_t) down % 16 == 0, "mx_unpack_planes: its arguments");
+    const auto* from = (const uint8_t*) packed;
+    k_mxs_unpack<<<640, 256, 0, st>>>(from, (uint8_t*) gu, 2 * nb * 32, N / 32, false);
+    k_mxs_unpack<<<640, 256, 0, st>>>(from + (size_t) 2 * nb * N * 17, (uint8_t*) down, N, nb, true);
+    ck("mx_unpack_planes");
+}
 void experts_split(const MxExperts& gu, const MxExperts& dn, int ffs, const Job* jobs, const int* njobs, int njobs_cap, int picks,
                    const int8_t* xq, const float* xd, const float* topw, float lim, float* gu_f32, void* hq, float* part, int ps, int T, cudaStream_t st) {
     need_rows(T, "experts_split");

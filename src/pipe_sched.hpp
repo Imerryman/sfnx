@@ -54,6 +54,7 @@ public:
             if (!used_[(size_t) k]) return k;
         throw std::runtime_error("launch_rows: " + std::to_string(slots_) + " windows in flight already (FNX_STAGE_SLOTS)");
     }
+    unsigned last() const { return next_; }   // the ticket given out last (0: none yet)
     // a new window over lanes, its stage 0 part enqueued by the caller now: its ticket (next_slot's slot)
     unsigned launch(const std::vector<int>& lanes) {
         Ticket t;

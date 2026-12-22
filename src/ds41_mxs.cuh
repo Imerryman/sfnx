@@ -260,6 +260,26 @@ __global__ void k_mxs_split(const uint8_t* src, uint8_t* dst, size_t blocks) {
         dst[blocks * 16 + i] = b[0];
     }
 }
+// A slice as the CPU pool's arena packs it (NumaArena's pack_mx8), units of 32 rows (gate, up) or of 32 columns (down) one after another,
+// to the two planes: a group holds eight rows' blocks of the same 32 columns, their scales and then their codes, rows r and r + 4 in the
+// halves of 32 bytes.
+__device__ __forceinline__ unsigned mxs_nibbles(unsigned x) {   // the low half of each byte, side by side
+    x &= 0x0f0f0f0fu;
+    x = (x | x >> 4) & 0x00ff00ffu;
+    return (x | x >> 8) & 0xffffu;
+}
+__global__ void k_mxs_unpack(const uint8_t* src, uint8_t* dst, int rows, int cols, bool columns) {
+    const size_t all = (size_t) rows * cols;
+    for (size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x; i < all; i += (size_t) gridDim.x * blockDim.x) {
+        const int r = (int) (i / cols), k = (int) (i % cols);
+        const uint8_t* g = src + (columns ? (size_t) k * (rows / 8) + r / 8 : (size_t) (r / 8) * cols + k) * 136;
+        const uint2* p = reinterpret_cast<const uint2*>(g + 8 + (r & 3) * 32 + (r >> 2 & 1) * 16);
+        const unsigned x[4] = {p[0].x, p[0].y, p[1].x, p[1].y};
+        reinterpret_cast<uint4*>(dst)[i] = make_uint4(mxs_nibbles(x[0]) | mxs_nibbles(x[1]) << 16, mxs_nibbles(x[2]) | mxs_nibbles(x[3]) << 16,
+                                                      mxs_nibbles(x[0] >> 4) | mxs_nibbles(x[1] >> 4) << 16, mxs_nibbles(x[2] >> 4) | mxs_nibbles(x[3] >> 4) << 16);
+        dst[all * 16 + i] = g[r & 7];
+    }
+}
 __global__ void k_mxs_join(const uint8_t* src, uint8_t* dst, size_t blocks) {
     for (size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x; i < blocks; i += (size_t) gridDim.x * blockDim.x) {
         const uint4 c = reinterpret_cast<const uint4*>(src)[i];

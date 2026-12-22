@@ -1456,8 +1456,8 @@ static int lanes_decode(fnx::Model& m, const fnx::Mtp* mtp, int n, const std::ve
             report_pool(e);
             if (telemetry) telemetry->report(e, "ordinary", run_number);
         }
-        if (fnx::env_flag("FNX_DS41_ADAPT_CHECK"))
-            if (const auto line = fnx::ds41::adapt_check(*m.ds41_rt, m.g); !line.empty()) std::printf("%s\n", line.c_str());
+        if (const auto most = fnx::env_int("FNX_DS41_ADAPT_CHECK", 0); most > 0)
+            if (const auto line = fnx::ds41::adapt_check(*m.ds41_rt, m.g, int(most)); !line.empty()) std::printf("%s\n", line.c_str());
 #else
         if (const int rc = lanes_decode_run(e, run, prompts, n, K, LK, policy, require_block)) return rc;
 #endif

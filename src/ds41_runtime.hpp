@@ -2,6 +2,7 @@
 #pragma once
 #include "ds41_model.hpp"
 #include "model.hpp"
+#include "ds41_adapt.hpp"
 #include "ds41_prefill_plan.hpp"
 #include <memory>
 #include <functional>
@@ -33,7 +34,7 @@ struct Runtime {
     bool sum_first = false;  // FNX_DS41_SUM_FIRST: the cards' experts are summed before the CPU's answer; the present Engine's
     bool dense_fast = false; // FNX_DS41_DENSE_FAST: a layer's projections by dense_rows; the present Engine's
     bool compact = false;    // FNX_DS41_COMPACT: the plan holds what the windows take and no copy cache
-    int adapt = 0;           // FNX_DS41_ADAPT: free expert slots on each card for swaps while windows run; 0: a fixed placement
+    AdaptOption adapt;       // FNX_DS41_ADAPT: experts move while windows run
     bool mx_split = false;   // FNX_DS41_MX_SPLIT: the experts in VRAM (DSpark's too) in two planes, for experts_split
     std::unique_ptr<CardLoader> loader;
     std::shared_ptr<CpuTier> cpu_tier; // ds41 WP6b
@@ -51,7 +52,7 @@ std::shared_ptr<Runtime> make_runtime(const Gguf&, int prefix = 0);
 WindowBytes window_bytes(const CardPlan&, const StagePlan&, int rows, int context, bool taps);
 // FNX_DS41_ADAPT: every expert a swap has touched against the GGUF, on each card or in RAM; throws at the first difference.
 // No window may be in flight. The line it returns says how many it compared; empty for a Model with a fixed placement.
-std::string adapt_check(Runtime&, const Gguf&);
+std::string adapt_check(Runtime&, const Gguf&, int most);   // at most so many of them, evenly spread
 void engram_rows(const Runtime&, const Gguf&, int p0, int T,
                  const std::function<int(int)>& tok, float* out);
 void expert_slice(const Gguf&, const CardPlan&, int layer, int expert, char* gu, char* dn);

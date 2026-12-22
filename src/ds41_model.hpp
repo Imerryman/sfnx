@@ -305,5 +305,5 @@ class CardLoader {
     void release() noexcept;
 };
 std::unique_ptr<cpu::NumaArena> fill_cold(const LoadPlan&, const Gguf&, int stage, const std::vector<int>& nodes, bool pack8 = false,
-                                          int spare = 0);   // spare: empty slots more in each layer that has cold experts
+                                          const std::vector<std::vector<int>>& also = {});   // also: residents of each layer that are in RAM too
 }  // namespace fnx::ds41

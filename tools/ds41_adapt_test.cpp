@@ -8,6 +8,7 @@
 #include <chrono>
 #include <cstdio>
 #include <cstring>
+#include <map>
 #include <random>
 
 namespace {
@@ -16,7 +17,8 @@ using namespace fnx::ds41;
 
 constexpr size_t MX = 17;
 constexpr int card_count = FNX_NCARD, spares = 3;
-constexpr int hot = 3, cold = 3, live = hot + cold;   // experts 0 .. live - 1 of a test layer exist; no other is ever picked
+constexpr int hot = 4, cold = 3, live = hot + cold;   // experts 0 .. live - 1 of a test layer exist; no other is ever picked
+constexpr int backed = 2;   // residents a layer that are in RAM too: hot - backed .. hot - 1 at first, and only they may leave
 const std::vector<int> layers = card_count > 4 ? std::vector<int>{1, 2, 26, 29, 31} : std::vector<int>{1, 2, 26};
 
 void require(bool ok, const std::string& what) {
@@ -83,30 +85,80 @@ struct Traffic {
     int depth;         // windows in flight
     unsigned timing;   // seed of the copies' delays; 0 none
     int fail = -1;     // this copy throws
+    bool queued = false;   // the cards order the copies, and there are no threads
 };
 
 struct HostCards final : CardCopies {   // cards in host memory
+    static constexpr int THREADS = 3;
     std::mutex m;
     std::mt19937 g;
     bool delays;
     int calls = 0, fail;
-    explicit HostCards(const Traffic& t) : g(t.timing), delays(t.timing != 0), fail(t.fail) {}
+    struct Sent {
+        void* dst;
+        const uint8_t* src;
+        size_t bytes;
+    };
+    // What is on its way from a buffer arrives when the buffer is asked for again, or at finish: a use before that shows.
+    std::array<std::array<std::vector<Sent>, BUFFERS>, THREADS> way;
+    std::array<std::unique_ptr<uint8_t[]>, THREADS> host;
+    // Queued on the cards: by card and slot, whatever is not there yet arrives when a flip waits for it, some of it sooner.
+    const bool on_cards;
+    const cpu::NumaArena* arena = nullptr;
+    const std::vector<CardPlan>* plans = nullptr;
+    struct Queued {
+        int layer, ram;
+        void *gu, *down;
+    };
+    std::vector<std::map<int, Queued>> queue{card_count};
+    long now = 0;            // the window launched last, and whether an older one runs beside it
+    bool beside = false;
+    std::vector<std::map<int, long>> due{card_count};   // when the last copy into a slot may be flipped in; 0: any time
+    bool queued() const override { return on_cards; }
+    void enqueue(int card, int layer, int ram, int to, void* gu, void* down) override {
+        auto& q = queue.at(size_t(card));
+        require(!q.count(to), "a copy into a slot whose last one nobody waited for");
+        q[to] = {layer, ram, gu, down};
+        due[size_t(card)][to] = now ? now + (beside ? 2 : 1) : 0;
+        if (delays && g() % 3 == 0) arrive(card, to);
+    }
+    void arrive(int card, int to) {
+        auto& q = queue.at(size_t(card));
+        const auto it = q.find(to);
+        if (it == q.end()) return;
+        planes_from_arena(*arena, plans->at(size_t(card)), it->second.layer, it->second.ram, static_cast<uint8_t*>(it->second.gu), static_cast<uint8_t*>(it->second.down));
+        q.erase(it);
+    }
+    void settle() override {
+        for (int k = 0; k < card_count; ++k)
+            while (!queue[size_t(k)].empty()) arrive(k, queue[size_t(k)].begin()->first);
+    }
+    explicit HostCards(const Traffic& t) : g(t.timing), delays(t.timing != 0), fail(t.fail), on_cards(t.queued) {
+        for (auto& h : host) h.reset(new uint8_t[BUFFERS * BUFFER]);
+    }
     void before() {
         int us = 0;
         {
             std::lock_guard<std::mutex> lk(m);
             if (calls++ == fail) throw std::runtime_error("injected copy failure");
-            if (delays && g() % 4 == 0) us = int(g() % 12000);
+            if (delays && g() % 64 == 0) us = int(g() % 12000);
         }
         std::this_thread::sleep_for(std::chrono::microseconds(us));
     }
-    void download(const SliceCopy& c) override {
-        before();
-        std::memcpy(c.out, c.out_gu, 2 * c.matrix), std::memcpy(c.out + 2 * c.matrix, c.out_down, c.matrix);
+    uint8_t* buffer(int thread, int which) override {
+        auto* p = host.at(size_t(thread)).get() + size_t(which) * BUFFER;
+        for (const auto& x : way[size_t(thread)].at(size_t(which))) std::memcpy(x.dst, x.src, x.bytes);
+        way[size_t(thread)][size_t(which)].clear();
+        std::memset(p, 0xee, BUFFER);
+        return p;
     }
-    void upload(const SliceCopy& c) override {
+    void send(int thread, int which, size_t at, int, void* dst, size_t bytes) override {
         before();
-        std::memcpy(c.in_gu, c.in, 2 * c.matrix), std::memcpy(c.in_down, c.in + 2 * c.matrix, c.matrix);
+        require(at + bytes <= BUFFER && bytes > 0, "a piece outside its buffer");
+        way[size_t(thread)][size_t(which)].push_back({dst, host[size_t(thread)].get() + size_t(which) * BUFFER + at, bytes});
+    }
+    void finish(int thread) override {
+        for (int i = 0; i < BUFFERS; ++i) buffer(thread, i);
     }
 };
 
@@ -115,7 +167,6 @@ struct Fixture {
     std::vector<LoadedCard> cards{card_count};
     std::vector<std::unique_ptr<uint8_t[]>> buffers;
     std::unique_ptr<cpu::NumaArena> arena;
-    std::unique_ptr<uint8_t[]> staging{new uint8_t[Residency::staging_bytes(spares)]};
     std::vector<std::vector<int>> table;   // each card's device table: slot of [NL * NEXP]
     HostCards copies;
     std::unique_ptr<Residency> residency;
@@ -127,8 +178,8 @@ struct Fixture {
         plan.resident.assign(NL, std::vector<char>(NEXP, 1));   // a layer without data never swaps
         std::vector<int> slots(NL, 0);
         for (int l : layers) {
-            for (int e = 0; e < NEXP; ++e) plan.resident[l][e] = e < hot;
-            slots[l] = cold + 1;
+            for (int e = 0; e < NEXP; ++e) plan.resident[l][e] = e < hot || e >= live;   // (the rest: residents that are not in RAM, and stay)
+            slots[l] = cold + backed + 1;   // the last one is this test's own way in
         }
         cpu::AllocOpts opts;
         opts.hugetlb = opts.thp = false;
@@ -145,10 +196,9 @@ struct Fixture {
         for (int l : layers)
             for (int e = 0; e < live; ++e) {
                 for (int m = 0; m < 3; ++m) native(file.data() + m * whole, l, e, m);
-                // Every expert goes through a RAM slot; the residents' leave it again.
-                const int s = e < hot ? cold : e - hot;
+                const int s = e >= hot ? e - hot : e >= hot - backed ? cold + e - (hot - backed) : cold + backed;
                 arena->fill(l, s, file.data(), file.data() + whole, file.data() + 2 * whole);
-                if (e >= hot) arena->set_slot(l, e, s);
+                if (e >= hot - backed) arena->set_slot(l, e, s);
                 const auto& st = stage(l);
                 for (int k = st.card0; k < st.card0 + st.ncard; ++k) {
                     const auto& cp = plan.model.cards[k];
@@ -163,9 +213,9 @@ struct Fixture {
             for (int i = 0; i < spares; ++i) room(k, -1, -1);
         for (const auto& c : cards) table.push_back(c.slot_of);
         Residency::Options o;
-        o.heat.margin = 1.25, o.heat.plus = 1, o.heat.decay = 0.5, o.heat.decay_rows = 24, o.heat.inflight = spares;
-        o.threads = 3;
-        residency = std::make_unique<Residency>(plan, cards, *arena, copies, staging.get(), o);
+        o.margin = 1.25, o.plus = 1, o.decay = 0.8, o.swaps = spares, o.threads = t.queued ? 0 : HostCards::THREADS;
+        copies.arena = arena.get(), copies.plans = &plan.model.cards;
+        residency = std::make_unique<Residency>(plan, cards, *arena, copies, o);
     }
     uint8_t* room(int k, int l, int e) {
         const size_t bytes = plan.model.cards[k].expert;
@@ -195,6 +245,11 @@ struct Fixture {
             history.push_back({int(w.ticket), s, f.layer, f.in, f.out, f.slot, f.old});
             for (int k = st.card0; k < st.card0 + st.ncard; ++k) {
                 require(table[k][f.layer * NEXP + f.in] < 0 && table[k][f.layer * NEXP + f.out] == f.old, "a flip the tables cannot take");
+                if (copies.on_cards) {   // (its card waits for the copy)
+                    const long due = copies.due[size_t(k)].at(f.slot);
+                    require(!due || due == w.ticket, "a flip before another window than the plan's");
+                    copies.arrive(k, f.slot);
+                }
                 table[k][f.layer * NEXP + f.in] = f.slot, table[k][f.layer * NEXP + f.out] = -1;
             }
         }
@@ -237,6 +292,7 @@ struct Fixture {
         }
         windows.push_back(std::move(w));
         part(windows.back(), 0);
+        copies.now = ticket, copies.beside = windows.size() > 1;
         residency->decide(ticket, windows.front().ticket);
     }
     void rest(Window& w) {
@@ -247,7 +303,7 @@ struct Fixture {
         auto& w = windows.front();
         rest(w);
         for (size_t s = 0; s < plan.model.stages.size(); ++s) check(w, int(s), 6);
-        residency->settled(w.counts.data(), 4);
+        residency->settled(w.counts.data());
         windows.pop_front();
     }
     void run(int n, int depth, long first = 1) {
@@ -258,26 +314,35 @@ struct Fixture {
         }
         while (!windows.empty()) settle();
     }
-    // At rest: each expert in exactly one place, whole.
+    // At rest: each expert in VRAM or not, those that are not in RAM, and as many residents there as at first; every copy whole.
     void check_all() {
         residency->restart();
+        for (auto& d : copies.due)
+            for (auto& [slot, at] : d) at = 0;
+        copies.now = 0;
         residency->wait_copies();
         std::vector<uint8_t> planes(EXPERT_BYTES);
         for (int l : layers) {
             const auto& st = stage(l);
-            for (int e = 0; e < live; ++e)
+            int residents = 0, both = 0;
+            for (int e = 0; e < live; ++e) {
+                residents += plan.resident[l][e], both += plan.resident[l][e] && arena->slot_of(l, e) >= 0;
                 for (int k = st.card0; k < st.card0 + st.ncard; ++k) {
                     const auto& cp = plan.model.cards[k];
                     const int slot = cards[k].slot_of[l * NEXP + e], ram = arena->slot_of(l, e), nb = cp.fb1 - cp.fb0;
-                    require((slot >= 0) != (ram >= 0) && bool(plan.resident[l][e]) == (slot >= 0) && residency->admission().resident(l, e) == (slot >= 0),
-                            "an expert in no place or in two");
-                    const uint8_t *gu = planes.data(), *down = gu + cp.expert / 3 * 2;
-                    if (slot >= 0) gu = (const uint8_t*) cards[k].experts[slot].gu, down = (const uint8_t*) cards[k].experts[slot].down;
-                    else planes_from_arena(*arena, cp, l, ram, planes.data(), planes.data() + cp.expert / 3 * 2);
-                    for (int m = 0; m < 3; ++m)
-                        for (int r = 0; r < (m == 2 ? N : nb * 32); r += 1 + (r * 7 + e) % 5)
-                            for (int b = 0; b < (m == 2 ? nb : N / 32); ++b) check_block(cp, gu, down, l, e, m, r, b, slot >= 0 ? "VRAM at rest" : "RAM at rest");
+                    require(bool(plan.resident[l][e]) == (slot >= 0) && (slot >= 0 || ram >= 0), "an expert in no place");
+                    for (const bool vram : {true, false}) {
+                        if (vram ? slot < 0 : ram < 0) continue;
+                        const uint8_t *gu = planes.data(), *down = gu + cp.expert / 3 * 2;
+                        if (vram) gu = (const uint8_t*) cards[k].experts[slot].gu, down = (const uint8_t*) cards[k].experts[slot].down;
+                        else planes_from_arena(*arena, cp, l, ram, planes.data(), planes.data() + cp.expert / 3 * 2);
+                        for (int m = 0; m < 3; ++m)
+                            for (int r = 0; r < (m == 2 ? N : nb * 32); r += 1 + (r * 7 + e) % 5)
+                                for (int b = 0; b < (m == 2 ? nb : N / 32); ++b) check_block(cp, gu, down, l, e, m, r, b, vram ? "VRAM at rest" : "RAM at rest");
+                    }
                 }
+            }
+            require(residents == hot && both == backed, "the residents, or those also in RAM, are not as many as at first");
         }
     }
 };
@@ -297,7 +362,7 @@ void conversions() {
     for (const int parts : {1, 2, 3}) {
         cpu::NumaArena a({N, FF, N, NEXP}, std::vector<int>(size_t(parts), node), slots, opts);
         a.fill(3, 0, file.data(), file.data() + whole, file.data() + 2 * whole);
-        double from = 0, to = 0;
+        double from = 0;
         for (const auto& st : p.stages) {
             for (int k = st.card0; k < st.card0 + st.ncard; ++k) {
                 const auto& cp = p.cards[k];
@@ -307,9 +372,7 @@ void conversions() {
                 const auto t0 = std::chrono::steady_clock::now();
                 planes_from_arena(a, cp, 3, 0, planes.data(), planes.data() + 2 * matrix);
                 const auto t1 = std::chrono::steady_clock::now();
-                planes_to_arena(a, cp, 3, 1, planes.data(), planes.data() + 2 * matrix);
                 from += std::chrono::duration<double, std::milli>(t1 - t0).count();
-                to += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t1).count();
                 for (int m = 0; m < 3; ++m)
                     for (int r = 0; r < (m == 2 ? N : nb * 32); ++r)
                         for (int b = 0; b < (m == 2 ? nb : N / 32); ++b) check_block(cp, planes.data(), planes.data() + 2 * matrix, 3, 5, m, r, b, "planes");
@@ -330,14 +393,8 @@ void conversions() {
                 planes_from_blocks(slice.data(), matrix / MX, again.data() + 2 * matrix);
                 require(!std::memcmp(again.data(), planes.data(), cp.expert), "planes_from_blocks");
             }
-            // Slot 1 got every card's slice of the stage: the whole expert, as fill packs it.
-            for (int part = 0; part < parts; ++part)
-                for (int m = 0; m < 3; ++m)
-                    for (int b = 0; b < a.nbp(part); ++b)
-                        require(!std::memcmp(a.unit(part, 3, m, b, 0), a.unit(part, 3, m, b, 1), a.unit_bytes(m)), "planes back to the arena");
         }
-        std::printf("conversions, %d parts: every block of %zu cards PASS; an expert %.2f ms from the arena, %.2f ms back (one thread)\n", parts,
-                    p.cards.size(), from / p.stages.size(), to / p.stages.size());
+        std::printf("conversions, %d parts: every block of %zu cards PASS; an expert %.2f ms from the arena (one thread)\n", parts, p.cards.size(), from / p.stages.size());
     }
     cpu::AllocOpts plain = opts;
     plain.pack8 = false;
@@ -347,6 +404,30 @@ void conversions() {
     require(refused, "an unpacked arena was read as packed");
 }
 
+void options() {
+    const auto with = [](const char* on, const char* swaps, const char* backed, const char* admit) {
+        setenv("FNX_DS41_ADAPT", on, 1), setenv("FNX_DS41_ADAPT_SWAPS", swaps, 1), setenv("FNX_DS41_ADAPT_BACKED", backed, 1), setenv("FNX_TIER_ADMIT", admit, 1);
+        return adapt_option(true, true, true);
+    };
+    const auto refused = [&](const char* on, const char* swaps, const char* backed, const char* admit) {
+        try { with(on, swaps, backed, admit); } catch (const std::runtime_error&) { return true; }
+        return false;
+    };
+    require(with("0", "16", "32", "1").swaps == 0 && with("1", "8", "24", "0").swaps == 8 && with("1", "8", "24", "0").backed == 24, "the options");
+    require(refused("2", "16", "32", "0") && refused("1", "0", "32", "0") && refused("1", "65", "32", "0") && refused("1", "16", "0", "0") && refused("1", "16", "32", "1"),
+            "an option that cannot work was taken");
+    for (const char* k : {"FNX_DS41_ADAPT", "FNX_DS41_ADAPT_SWAPS", "FNX_DS41_ADAPT_BACKED", "FNX_TIER_ADMIT"}) unsetenv(k);
+    // Backed: the last residents in rank order, no more than asked for, none where nothing is cold.
+    std::vector<std::vector<char>> resident(3, std::vector<char>(6, 1));
+    resident[0] = {1, 0, 1, 1, 0, 1}, resident[2] = {0, 1, 0, 0, 0, 0};
+    std::vector<ExpertId> rank;
+    for (int e : {3, 0, 5, 1, 2, 4})
+        for (int l : {2, 0, 1}) rank.push_back({l, e});
+    const auto b = backed_residents(resident, rank, 2);
+    require(b == std::vector<std::vector<int>>{{2, 5}, {}, {1}}, "the residents backed by RAM");
+    std::printf("options and the residents backed by RAM PASS\n");
+}
+
 std::vector<std::array<int, 7>> traffic(const Traffic& t, int windows) {
     Fixture f(t);
     f.run(windows, t.depth);
@@ -354,19 +435,32 @@ std::vector<std::array<int, 7>> traffic(const Traffic& t, int windows) {
     // The tickets start again with a new Engine, on the placement the last one left.
     f.run(windows / 4, t.depth);
     f.check_all();
+    // and on the one of the load, when asked
+    const uint64_t swapped = f.residency->stats().flipped;
+    f.residency->reset();
+    for (int l : layers)
+        for (int e = 0; e < live; ++e) require(bool(f.plan.resident[l][e]) == (e < hot), "reset left an expert where the traffic had put it");
+    f.check_all();
+    for (size_t k = 0; k < f.cards.size(); ++k) f.table[k] = f.cards[k].slot_of;   // a new Engine makes its tables from the host's
+    f.run(windows / 4, t.depth);
+    f.check_all();
     const auto& s = f.residency->stats();
+    require(s.flipped > swapped, "nothing moved after a reset");
     require(s.flipped > uint64_t(windows / 8) && s.started >= s.flipped, "the traffic made too few swaps to test anything");
-    std::printf("traffic, %d in flight, copy delays %u: %llu swaps in %d windows, %llu waited for (%.0f ms) PASS\n", t.depth, t.timing,
-                (unsigned long long) s.flipped, windows + windows / 4, (unsigned long long) s.late, s.late_ms);
+    std::printf("traffic, %d in flight, %s, copy delays %u: %llu swaps in %d windows, %llu waited for (%.0f ms) PASS\n", t.depth, t.queued ? "queued on the cards" : "by threads", t.timing,
+                (unsigned long long) s.flipped, windows + windows / 2, (unsigned long long) s.late, s.late_ms);
     return f.history;
 }
 }  // namespace
 
 int main() try {
+    options();
     conversions();
     for (int depth : {1, 2}) {
         const auto a = traffic({depth, 0}, 80), b = traffic({depth, 1}, 80), c = traffic({depth, 2}, 80);
         require(a == b && a == c, "the copies' timing changed when an expert moved");
+        const auto d = traffic({depth, 0, -1, true}, 80), e = traffic({depth, 1, -1, true}, 80);
+        require(d == e && a == d, "copies queued on the cards moved other experts");
     }
     {
         Fixture f({1, 0, 9});

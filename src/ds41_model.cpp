@@ -1596,14 +1596,14 @@ void CardLoader::verify(const Gguf& g) const {
     }
 }
 std::unique_ptr<cpu::NumaArena> fill_cold(const LoadPlan& p, const Gguf& g, int stage, const std::vector<int>& nodes, bool pack8,
-                                          int spare) {
+                                          const std::vector<std::vector<int>>& also) {
     const auto& st = p.model.stages.at(stage);
     std::vector<int> slots(NL, 0);
-    for (int l = st.lo; l < st.hi; ++l)
+    for (int l = st.lo; l < st.hi; ++l) {
         for (int e = 0; e < NEXP; ++e)
             if (!p.resident[l][e]) ++slots[l];
-    for (int& n : slots)
-        if (n) n += spare;
+        if (!also.empty()) slots[l] += int(also.at(l).size());
+    }
     cpu::ExpertShape shape;
     shape.k_in = N;
     shape.ff = FF;
@@ -1632,6 +1632,12 @@ std::unique_ptr<cpu::NumaArena> fill_cold(const LoadPlan& p, const Gguf& g, int 
         int slot = 0;
         for (int e = 0; e < NEXP; ++e)
             if (!p.resident[l][e]) {
+                cold.push_back({l, e, slot});
+                arena->set_slot(l, e, slot++);
+            }
+        if (!also.empty())
+            for (int e : also.at(l)) {
+                if (!p.resident[l][e]) throw std::runtime_error("ds41: a cold expert twice in RAM");
                 cold.push_back({l, e, slot});
                 arena->set_slot(l, e, slot++);
             }
