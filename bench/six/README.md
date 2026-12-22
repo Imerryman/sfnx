@@ -27,7 +27,7 @@ sign of life.
 | `right` | 45 | the logits against llama.cpp's; lanes together against each alone, also while the pools lend; four minutes of mixed traffic; sampled output with windows ahead against plain sampling (`sample_test`); the front end when a client leaves in the middle of a reply or of a long read, when an engine process is killed, on a clean stop; the coding check's answers, thinking off and on, on both layouts |
 | `six` | 35 | the recommended six cards against four: one stream, conversations taking turns, short prompts, agent turns, 2 to 6 streams, long conversations, 73k prompts alone, beside a decoding lane and six at once; then six 200k conversations |
 | `options` | 40 | what moves between cards and how long it takes (`xfer`, `xfer-last`, `pipe2`: no model); the sums straight to every card, with their logits and lanes checked; the first stage's other settings, one at a time; `prof`: every kernel of every card in a few rounds of each kind of work, for `window.py` (what a window spends on moving rows, waiting and work) |
-| `eight` | 35 | below |
+| `eight`, `two-four` | 35, 3 | below |
 
 `exact` and `right` pass or fail (the run's exit code; the coding answers are for reading). A run holds the cards from its
 first load to its last: where they are shared, one run in the queue at a time, and short plans together in it, whole or in
@@ -76,7 +76,8 @@ Two stages of four: the last process is `bin/sfnx_stage` built with `FNX_NCARD=4
     {"cards": 8, "split": 28, "env": {...}, "env2": {...}, "cpus2": "18-35,54-71"}
 
 `cards` in `host.env` then lists eight, each stage's four together on one socket, in PCI order (`gpus`, `gpus2` in the
-layout name others). Nothing else changes: same settings, same tests.
+layout name others). Nothing else changes: same settings, same tests. The plan `two-four` tries that last stage's program on
+six cards, two first (`bin/sfnx` built with `FNX_NCARD=2`, as `bin/sfnx_f2`) and four last.
 
 **Which cards together.** A stage's cards must be CUDA peers of each other, and no card is one across the sockets: the four
 on one socket are a stage, the four on the other the other, and nothing else is possible (an engine refuses a pair that are
