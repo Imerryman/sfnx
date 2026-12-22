@@ -264,8 +264,7 @@ int main() {
         k.direct.err = k.ring.err;
         k.direct.in = dmake<unsigned long long>(sum_direct_in_words());
         k.direct.ag = dmake<unsigned long long>(sum_direct_ag_words());
-        ck(cudaMemset(k.direct.in, SUM_EMPTY_BYTE, sum_direct_in_words() * 8), "sum buffers");
-        ck(cudaMemset(k.direct.ag, SUM_EMPTY_BYTE, sum_direct_ag_words() * 8), "sum buffers");
+        sum_direct_clear(k.direct);
         k.x = dmake<float>((size_t) MAXT * N);
         k.part = dmake<float>((size_t) MAXT * (TOPK + 1) * N);
         k.topw = dmake<float>((size_t) MAXT * TOPK);

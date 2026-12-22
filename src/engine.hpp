@@ -37,6 +37,7 @@ BatchDrafts batch_drafts();
 void nano_stage_report();   // FNX_NANO_STAGES=1: the last window's time by stage (nano_engine.cu)
 #endif
 struct PipeRemote;          // ds41 WP5b: the channel between two processes' stages (pipe_remote.hpp)
+struct PfChunk;             // a chunk of a prompt pass (prompt_passes.hpp)
 // FNX_RING_F32: decode's sums between cards as fp32 (true) or fp16 pairs; fp16 pairs by default.
 // Read at each call (an Engine reads it when it is made; the lab's identity records reads it too); not 0 or 1 throws
 bool ring_f32();
@@ -310,6 +311,7 @@ private:
     int arena_slots_for(int c, int w) const;   // the arena pool's slots card c lends for a top of w pages
     void ensure_pages(int n_pos);   // the current lane's pages cover positions 0 .. n_pos - 1
     void ensure_pages_of(int lane, int n_pos);
+    void trim_pages();                   // the current lane's pages past its position back to the pool
     void release_pages();
     std::vector<CardBuf*> cb_;
     // f(c) for every card at once: cards after 0 on threads of their own (each with its device current), card 0 on the
@@ -449,6 +451,7 @@ private:
     StageWin& stage_launch(StageKind kind, const std::vector<int>& lanes, const std::vector<int>& counts, const std::vector<int>& tokens,
                            StageWin* on = nullptr);
     void stage_seal(const StageWin& w);        // the lane's state as w leaves it into w's slot, as its last row's snapshot
+    void stage_let_go(int slot);               // the guess dropped in the slot, if one was, seen through on every card: its last pieces run on
     void stage_inputs(int slot);               // the model's page-locked inputs (h_) are slot's
     int stage_token(const StageWin& w, int q) const;   // the token at position q as a verify's window w reads it
     void stage_part(StageWin& w, int s);       // stage s's part of w on its cards: uploads, graph launch, downloads
@@ -496,10 +499,6 @@ private:
     // experts not in a slot are copied into VRAM once per pass); a chunk's rows are embedded in its pinned set already.
     // `between` runs on the host while the cards work
     static constexpr int PF_PASS = 8, PF_SETS = 2 * PF_PASS;
-    struct PfChunk {
-        std::vector<int> tokens;
-        int after, set;
-    };
     void prefill_pass(const std::vector<PfChunk>& chunks, bool staging, const std::function<void()>& between);
     float* pf_emb_[PF_SETS] = {};   // pinned, a set per chunk of two passes: its token embeddings and PLE rows (PF_C rows of N), (position, tag)s
     float* pf_ple_[PF_SETS] = {};

@@ -42,12 +42,15 @@ int main() {
             const auto progress=f.server->progress(2,3);
             auto pass=[&](int done) { const size_t n=f.engine.commits.size(); usleep(30000); progress(done,8000); f.idle(); return (int)(f.engine.commits.size()-n); };
             const int middle=pass(4000), last=pass(7999);
-            check(middle>=10 && middle<=60,"the lanes' share of a pass's time"); check(last<=4,"the last pass is not held up"); }
+            check(middle>=10 && middle<=60,"the lanes' share of a pass's time"); check(last<=4,"the last pass is not held up");
+            f.engine.use_lane(2); f.engine.histories[2].assign(7995,1);   // its first chunk, reported when both are read
+            check(pass(4000)<=4,"nor is its first of two chunks"); }
         for(int slot:{2,-1}) {   // asked to give way, a read does while more than a window's rows are left of it; its last rows it reads. A stop ends it anywhere
             Fixture f; if(slot<0) f.input.solo_yield_slot=2, f.input.solo_yield_upto=3; else f.input.yield_upto[2]=3;
             const auto progress=f.server->progress(slot,3);
             auto ended=[&](int done) { try { progress(done,8000); } catch(const Interrupted& it) { check(it.read==done,"as far as the read got"); return true; } return false; };
             check(ended(4096) && ended(8000-fnx::MAXT-1),"a read asked to give way"); check(!ended(8000-fnx::MAXT) && !ended(7995),"no way given with the first token next");
+            f.engine.use_lane(2); f.engine.histories[2].assign(7995,1); check(!ended(4096),"nor after a pass's first chunk once both are read");
             if(slot<0) f.input.stop_now=true; else f.input.bstop_upto[2]=3;
             check(ended(7995),"a stopped read"); }
         { Fixture f; f.launch(); GenReq r; r.slot=2; r.seq=3; r.max_new=1; r.ids={11,12,13}; f.server->admit(r); f.idle(); }
@@ -58,6 +61,11 @@ int main() {
             check(f.engine.opened==rows && f.server->dec->opened==rows,"the first window and the draft layer read what the read left");
             check(!held || f.server->dec->opened_at==0,"from the lane's position before them");
             check(f.server->slots[2].decoding && f.server->slots[2].bl.ctx==std::vector<int>({11,12,13,14,17}),"the lane goes on from the token after the prompt"); }
+        {   // a reply of one token: the draft layer reads the prompt's tail all the same, the lane's next turn goes on from it
+            Fixture f; f.server->slots[2].sess->held=2; f.engine.histories[2]={}; GenReq r; r.slot=2; r.seq=3; r.max_new=1; r.ids={11,12,13,14}; f.server->admit(r);
+            const auto& dec=*f.server->dec;
+            check(!f.server->slots[2].decoding && dec.read_rows==std::vector<int>({12,13,14}) && dec.read_at==0 && dec.read_next==17 && dec.read_lane==f.server->slots[2].lane,
+                  "a one-token reply's prompt tail never reached the draft layer"); }
         { Fixture f; f.launch(); f.input.bstop_upto[0]=1; f.server->decode_step(); f.idle(); check(!f.server->slots[0].decoding,"BSTOP not finished"); }
         for(bool quit:{false,true}) {
             Fixture f; f.launch(); if(quit) { std::istringstream commands("QUIT\n"); f.input.run(commands); } else f.input.eof=true;

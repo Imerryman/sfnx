@@ -48,7 +48,7 @@ MAKEFLAGS += --no-builtin-rules
 build: bin/sfnx bin/sfnx-vision
 test-bin: bin/fnx_run bin/batch_test bin/cache_test bin/sample_test bin/gguf_test bin/topk_test bin/qsa_split_test bin/sfnx_input_test bin/batch_plan_test \
           bin/stage_test bin/pf_ring_plan_test bin/rope_test bin/card_check_test bin/ple_test bin/ff_split_test bin/split_plan bin/kv_layout_test \
-          bin/xfer_bench
+          bin/xfer_bench bin/sum_direct_test
 CONFIG ?= serve/sfnx.json
 # The config is checked as the front end checks it before loading anything (front.check_config), so a config it would
 # refuse stops the install rather than a boot; what needs the model (the context against its trained length) the engine
@@ -216,7 +216,7 @@ bin/pipe_gpu_test: build/tool_pipe_gpu_test.o
 # ---- ds41 (WP5b): two processes (src/pipe.hpp FNX_LAYERS): the last stage's process (Flash-Next's engine, a build of
 # its own card count), the channel between the processes on the CPU (two processes, no cards), and the hand-off and
 # channel between two processes on real cards without a model (pair3's two: one card each)
-bin/pipe_chan_test: tools/pipe_chan_test.cpp src/pipe_chan.hpp src/pipe_remote.hpp src/pipe.hpp src/model.hpp src/card_split.hpp src/gguf.hpp build/ncard build/model
+bin/pipe_chan_test: tools/pipe_chan_test.cpp src/prompt_passes.hpp src/pipe_chan.hpp src/pipe_remote.hpp src/pipe.hpp src/model.hpp src/card_split.hpp src/gguf.hpp build/ncard build/model
 	mkdir -p bin && g++-14 -O2 -std=c++17 -Wall $(CPU_DEFS) -o $@ tools/pipe_chan_test.cpp -lpthread
 
 # Real served control flow with instrumented Engine/Session operations; no CUDA headers or model.
@@ -318,7 +318,8 @@ bin/kbench bin/s27_probe bin/s27_ring_test bin/moe_mma_bench bin/topk_test bin/q
 bin/hc_share_bench: build/tool_hc_share_bench.o build/hc_share.o build/sum_direct.o $(KERN_OBJ) build/moe_mma.o
 	@mkdir -p bin
 	$(NVCC) $(NVFLAGS) -o $@ $^
-bin/xfer_bench: build/tool_xfer_bench.o build/sum_direct.o $(KERN_OBJ) build/moe_mma.o
+# the sums straight to every card (src/sum_direct.cu) on the cards: values, their range, a card that never comes
+bin/xfer_bench bin/sum_direct_test: bin/%: build/tool_%.o build/sum_direct.o $(KERN_OBJ) build/moe_mma.o
 	@mkdir -p bin
 	$(NVCC) $(NVFLAGS) -o $@ $^
 bin/sfnx: build/tool_sfnx.o $(ENG_OBJ)

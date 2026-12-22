@@ -3,7 +3,9 @@
 // engine holds the session to its rules: a guess only behind a window on its way, kept only when that one's rows all
 // stand, never a window left over, the draft layer's calls at the cells and after the tokens they go on from.
 // Greedy, the tokens must be the model's own. Sampled, every sequence of a few tokens must come as often as the model
-// has it: chi-square against the exact distribution (all of them enumerated), with penalties and without.
+// has it: chi-square against the exact distribution (all of them enumerated), with penalties and without. And when a reply
+// ends, the draft layer has read every row the engine holds, those of its last window and of a prompt's tail read with the
+// first one (FNX_READ_TAIL) too: the next turn goes on from them, also when the conversation was parked in between.
 // And a prompt read that is stopped on its way and taken up again: the checkpoints of one in one go.
 #include <algorithm>
 #include <cmath>
@@ -39,6 +41,8 @@ struct Toy {
     std::vector<int> win, guess;                    // the window launched or finished, the one behind it
     std::vector<std::vector<float>> head;           // the finished window's logits a row
     std::vector<std::vector<int>> cells;            // the draft layer's last rows: the tokens up to and with each
+    std::vector<bool> read;                         // the engine's cells it has read with the row that stands there
+    std::map<std::vector<int>, std::vector<bool>> saved;   // the same of the states saved, by their tokens
     long aheads = 0, kept = 0, dropped = 0, asked = 0;
 
     void make(int v, uint64_t seed, float noise) {
@@ -93,11 +97,13 @@ std::shared_ptr<Engine::SeqState> Engine::save_state(bool kv) {
     check(!toy.launched && !toy.finished, "a state saved with a window on its way");
     auto s = std::make_shared<SeqState>();
     s->tokens = history_, s->kv = kv, s->bytes = {1};
+    toy.saved[history_] = toy.read;
     return s;
 }
 void Engine::load_state(const SeqState& s) {
     check(s.kv || (s.tokens.size() <= history_.size() && std::equal(s.tokens.begin(), s.tokens.end(), history_.begin())), "a checkpoint of another sequence");
     history_ = s.tokens, pos_ = (int) history_.size();
+    toy.read = toy.saved.at(history_);
 }
 bool Engine::ngram_reads_ahead() const { return false; }
 void Engine::ngram_prefetch(const std::vector<int>&) const {}
@@ -109,10 +115,12 @@ void Engine::reset() {
 void Engine::prefill(const std::vector<int>& t, int) {
     check(!toy.launched && !toy.finished, "prefill with a window on its way");
     const size_t chunk = toy.chunk ? (size_t) toy.chunk : t.size(), pass = chunk * (size_t) toy.chunks;
+    toy.read.resize(history_.size());
     for (size_t i = 0; i < t.size(); i += pass) {   // a pass's chunks are all in before the first is reported
         const size_t end = std::min(t.size(), i + pass);
         history_.insert(history_.end(), t.begin() + (long) i, t.begin() + (long) end);
         pos_ = (int) history_.size();
+        toy.read.resize(history_.size(), true);
         for (size_t c = i; toy.chunk && c < end; c += chunk)
             if (on_prefill_chunk) on_prefill_chunk((int) std::min(end, c + chunk));
     }
@@ -153,6 +161,8 @@ void Engine::commit(int n, bool keep) {
     check(!keep || (!toy.guess.empty() && n == (int) toy.win.size()), "a guess kept behind a window cut back");
     history_.insert(history_.end(), toy.win.begin(), toy.win.begin() + n);
     pos_ += n;
+    toy.read.resize((size_t) (pos_ - n));
+    toy.read.resize((size_t) pos_, false);
     if (!toy.guess.empty()) ++(keep ? toy.kept : toy.dropped);
     toy.finished = false, toy.launched = keep;
     toy.win = keep ? toy.guess : std::vector<int>{};
@@ -175,6 +185,7 @@ int Engine::draft(int T, bool from_main, int src, const std::vector<int>& t, int
         for (int i = 0; i < T; ++i) {
             check(i + 1 == T || t[(size_t) i] == history_[(size_t) (pos0 + i + 1)], "the token after a kept row");
             now.push_back(joined(std::vector<int>(history_.begin(), history_.begin() + pos0 + i + 1), {t[(size_t) i]}));
+            toy.read[(size_t) (pos0 + i)] = true;
         }
     } else {
         check(T == 1 && src >= 0 && src < (int) toy.cells.size(), "a chain goes on from a row of the call before");
@@ -213,6 +224,8 @@ std::vector<int> run(Engine& e, Session& s, const std::vector<int>& prompt, int 
     check(!toy.launched && !toy.finished && toy.guess.empty(), "a window left over after a reply");
     check(e.history() == joined(prompt, std::vector<int>(out.begin(), out.end() - 1)), "the engine holds the prompt and the reply but its last token");
     check(f != Finish::cancel || (stop_at && (int) out.size() >= stop_at), "a reply cancelled by nobody");
+    check(toy.read.size() == e.history().size() && std::all_of(toy.read.begin(), toy.read.end(), [](bool b) { return b; }),
+          "a row the draft layer never read, after a reply of " + std::to_string(out.size()));
     return out;
 }
 
@@ -286,6 +299,31 @@ void stopped_reads() {
     }
     check(at_boundary > 200 && at_note > 100, "reads stopped at the boundary and at the note");
     std::printf("stopped reads: 4000 prompts stopped %ld times, %ld at the last boundary, %ld at keep=N\n", stops, at_boundary, at_note);
+
+// a reply of one token to a prompt whose tail its first window read, parked, brought back and gone on with
+void parked() {
+    std::mt19937_64 r(21);
+    constexpr int TURN = 1;
+    for (int k = 0; k < 40; ++k) {
+        toy = Toy{};
+        toy.make(30, r(), 0.3f);
+        toy.two = k % 2;
+        Engine e(no_model(), 8192);
+        Session s(e, 4, k % 4 < 2 ? 15 : 0, {EOS}, TURN, 1 << 20);
+        std::vector<int> prompt;
+        auto text = [&](int n) { for (; n > 0; --n) prompt.push_back(2 + (int) (r() % (uint64_t) (toy.vocab - 2))); };
+        text(1100 + (int) (r() % 200)), prompt.push_back(TURN), text(1 + (int) (r() % 12));
+        GenStats st;
+        const std::vector<int> one = run(e, s, prompt, 1, Sampling{}, st);
+        check(one.size() == 1, "a reply of one token");
+        s.park();
+        check(e.history().empty() && s.cache_stats().parked == 1, "a conversation parked");
+        const size_t held = prompt.size();
+        prompt.push_back(one[0]), prompt.push_back(TURN), text(1 + (int) (r() % 30));
+        const std::vector<int> want = plain(prompt, 50), got = run(e, s, prompt, 50, Sampling{}, st);
+        check(got == want && st.reused == (int) held, "the turn after it, from what was parked");
+    }
+    std::puts("parked: 40 one-token replies parked and gone on with, every row read by the draft layer: ok");
 }
 
 // how often each sequence of n tokens (or up to the end) should come, exactly
@@ -346,8 +384,10 @@ void sampled(uint64_t seed, float noise, const Sampling& base, int lookup, int r
 int main() {
     try {
         setenv("FNX_AHEAD_MIN", "0", 1);   // a guess behind every window: more of them than the session would run
+        setenv("FNX_READ_TAIL", "15", 1);
         greedy();
         stopped_reads();
+        parked();
         Sampling s;
         s.temperature = 1.f;
         sampled(11, 0.8f, s, 0, 200000);

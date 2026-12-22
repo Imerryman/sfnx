@@ -813,14 +813,16 @@ struct Server {
             say("PP " + std::to_string(done) + " " + std::to_string(total));
             if (in.stop_now) throw Interrupted{done};
             if (slot >= 0 && in.bstopped(slot, seq)) throw Interrupted{done};
-            // with a window's rows left the first token is next, sooner than the way could be given: the read ends
-            if (total - done > fnx::MAXT && (slot >= 0 ? in.yielded(slot, seq) : solo_yield_to(seq) >= 0)) throw Interrupted{done};
+            // A pass's chunks are reported one by one once all of it is read: what the lane holds by now is what counts.
+            // With a window's rows left the first token is next, sooner than the way could be given: the read ends
+            const int read = std::max(done, e.lane_pos(e.lane()));
+            if (total - read > fnx::MAXT && (slot >= 0 ? in.yielded(slot, seq) : solo_yield_to(seq) >= 0)) throw Interrupted{done};
             if (!any_decoding()) return;
             const auto t0 = std::chrono::steady_clock::now();
             const std::chrono::duration<double> pass = t0 - *since;
             // nothing after the last pass (at most a first window's rows left): the read's first token is next, and then its
             // lane decodes with the others. A prompt of one pass reads as fast as without a share
-            const double budget_s = done < total - fnx::MAXT ? pass.count() * read_share / (1.0 - read_share) : 0.0;
+            const double budget_s = read < total - fnx::MAXT ? pass.count() * read_share / (1.0 - read_share) : 0.0;
             try {
                 do {
                     decode_step();
@@ -1096,6 +1098,7 @@ struct Server {
         done_line(st, is_eos(tok) ? fnx::Finish::stop : fnx::Finish::length);
         say("BADM " + std::to_string(i) + (more ? " 1" : " 0"));
         if (!more) {
+            if (dec && rows > 1) dec->read(sl.lane, first, p0, tok);
             sl.idle_since = std::chrono::steady_clock::now();
             return;
         }

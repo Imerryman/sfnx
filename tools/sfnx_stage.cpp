@@ -134,9 +134,13 @@ int main(int argc, char** argv) {
                     break;
                 }
                 case fnx::PK_COMMIT: {
-                    const int n = c.get();
+                    const int n = c.get(), pages = c.get();
                     c.done();
-                    eng().commit(n);
+                    fnx::Engine& E = eng();
+                    E.commit(n);
+                    if (pages >= 0 && E.lane_pages(E.lane()) != pages)
+                        throw std::runtime_error("sfnx_stage: lane " + std::to_string(E.lane()) + " holds " + std::to_string(E.lane_pages(E.lane())) +
+                                                 " pages after a commit, " + std::to_string(pages) + " in the first stage's process");
                     break;
                 }
                 case fnx::PK_COMMIT_ROWS: {

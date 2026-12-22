@@ -348,6 +348,16 @@ void Engine::stage_seal(const StageWin& w) {
     });
 }
 
+void Engine::stage_let_go(int slot) {
+    SlotHost& H = slot_host_[(size_t) slot];
+    if (!H.dropped) return;
+    for (CardBuf* b : cb_) {
+        ck(cudaSetDevice(b->dev), "set");
+        ck(cudaEventSynchronize(b->slots[(size_t) slot].ev1), "a dropped window");
+    }
+    H.dropped = false;
+}
+
 Engine::StageWin& Engine::stage_launch(StageKind kind, const std::vector<int>& lanes_in, const std::vector<int>& counts_in,
                                        const std::vector<int>& tokens, StageWin* on) {
     const std::string what = kind == SW_VERIFY ? "verify" : kind == SW_STEP ? "step" : "launch_rows";
@@ -384,13 +394,7 @@ Engine::StageWin& Engine::stage_launch(StageKind kind, const std::vector<int>& l
     arena_churn();
     const auto t0 = std::chrono::steady_clock::now();
     SlotHost& H = slot_host_[(size_t) slot];
-    if (H.dropped) {   // a guess let go in this slot: done with the rows about to be written over
-        for (CardBuf* b : cb_) {
-            ck(cudaSetDevice(b->dev), "set");
-            ck(cudaEventSynchronize(b->slots[(size_t) slot].ev1), "a dropped window");
-        }
-        H.dropped = false;
-    }
+    stage_let_go(slot);   // done with the rows about to be written over
     stage_inputs(slot);   // the model's embed_into writes the rows here; stage 0's part uploads them
     StageWin w;
     w.kind = kind, w.slot = slot, w.lanes = lanes, w.counts = counts, w.tokens = tokens, w.t0 = t0;
@@ -886,6 +890,7 @@ void Engine::stages_init() {}
 void Engine::stage_select(int) {}
 Engine::StageWin& Engine::stage_launch(StageKind, const std::vector<int>&, const std::vector<int>&, const std::vector<int>&, StageWin*) { no_stages(); }
 void Engine::stage_seal(const StageWin&) { no_stages(); }
+void Engine::stage_let_go(int) { no_stages(); }
 void Engine::stage_inputs(int) { no_stages(); }
 void Engine::stage_push(StageWin&, int) { no_stages(); }
 void Engine::stage_idle() {}

@@ -4,7 +4,7 @@
 // lane's own, of the window just committed or of the call before, and the cells follow them. With the drafts a lane fixed,
 // both ways must give the same windows: every lane's drafts, the distributions they were drawn from, its tokens and its
 // random draws, greedy and sampled, with penalties and without. With the row plan, greedy lanes must reply the model's own
-// tokens either way.
+// tokens either way. And both ways the draft layer reads every row a lane keeps, those of the window its reply ends in too.
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
@@ -30,6 +30,7 @@ struct Toy {
     std::vector<float> main, draft;   // [a][b][next]: the logits after ... a b
     bool together = false;
     Rows hist;                        // a lane's tokens in the engine
+    std::vector<std::vector<bool>> read;   // and which of its cells the draft layer has read with the row that stands there
     std::vector<int> lanes, counts;   // the window to be committed
     Rows win, cells;                  // its rows; the draft layer's last ones
     std::vector<std::vector<float>> head;
@@ -74,6 +75,9 @@ Engine::Drafted ask(int lane, int src, const std::vector<int>& t, int pos0, bool
         check((int) r.size() == pos0 + (int) i + 1, "a row at its cell");
         check(std::equal(r.begin(), r.begin() + (long) std::min(r.size(), h.size()), h.begin()), "another lane's row");
         check(from_main || r.size() > h.size(), "a chain goes on past the lane's kept rows");
+        std::vector<bool>& cells = toy.read[(size_t) lane];
+        cells.resize(std::max(cells.size(), r.size()));
+        cells[r.size() - 1] = from_main && r.size() <= h.size();
         r.push_back(t[i]);
         now.push_back(std::move(r));
     }
@@ -199,6 +203,7 @@ Played play(const Case& c, bool together) {
     const int n = (int) c.prompts.size();
     toy.together = together;
     toy.hist.assign((size_t) n, {});
+    toy.read.assign((size_t) n, {});
     Engine e(no_model(), c.room, n);
     BatchDecoder dec(e, c.K, c.lookup, {EOS}, BatchDrafts::mtp);
     std::vector<BatchLane> lanes((size_t) n);
@@ -208,6 +213,7 @@ Played play(const Case& c, bool together) {
     for (int i = 0; i < n; ++i) {
         const std::vector<int>& q = c.prompts[(size_t) i];
         toy.hist[(size_t) i].assign(q.begin(), q.end() - 1);
+        toy.read[(size_t) i].assign(q.size() - 1, true);   // by the prompt's read
         toy.lanes = {i}, toy.counts = {1}, toy.win = {toy.hist[(size_t) i]};
         e.commit_rows({1});   // the lane at its prompt's end
         lanes[(size_t) i].start(i, c.s[(size_t) i], std::mt19937_64(100 + (uint64_t) i), q);
@@ -233,6 +239,12 @@ Played play(const Case& c, bool together) {
             if (!got[k].eos && left[(size_t) going[k]] > 0) still.push_back(going[k]);
         }
         going = still;
+    }
+    for (int i = 0; i < n; ++i) {
+        const std::vector<bool>& cells = toy.read[(size_t) i];
+        const size_t held = toy.hist[(size_t) i].size();
+        check(cells.size() >= held && std::all_of(cells.begin(), cells.begin() + (long) held, [](bool b) { return b; }),
+              "a row of lane " + std::to_string(i) + " the draft layer never read");
     }
     for (BatchLane& L : lanes) p.next.push_back(L.rng()), p.offered += L.offered, p.accepted += L.accepted;
     return p;

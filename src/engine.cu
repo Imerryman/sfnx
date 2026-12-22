@@ -131,10 +131,6 @@ static void hc_mix(CardBuf& b, float* R, const float* bo, const float* inj_prev,
     if (b.hc_share.in && T >= hc_share_rows()) hc_read_shared(R, bo, inj_prev, norm, down, up, inj, inj_q8, eps, b.mixed, inject, b.hcs, b.ring.err, T, b.hc_share, tag, call, b.st, b.xq);
     else hc_read(R, bo, inj_prev, norm, down, up, inj, inj_q8, eps, b.mixed, inject, b.hcs, b.ring.err, T, b.st, b.xq);
 }
-static void direct_clear(CardBuf& b) {
-    ck(cudaMemset(b.direct.in, SUM_EMPTY_BYTE, sum_direct_in_words() * sizeof(unsigned long long)), "sum buffers");
-    ck(cudaMemset(b.direct.ag, SUM_EMPTY_BYTE, sum_direct_ag_words() * sizeof(unsigned long long)), "sum buffers");
-}
 
 Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
     // the 27B build's settings: this Flash-Next engine has none of what they set, so one given is a mistake, not a
@@ -383,7 +379,7 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
             b->direct.in = dalloc<unsigned long long>(sum_direct_in_words());
             b->direct.ag = dalloc<unsigned long long>(sum_direct_ag_words());
             b->direct.err = b->ring.err;
-            direct_clear(*b);
+            sum_direct_clear(b->direct);
         }
         if (hc_share_rows()) {
             if (!hc_share_fits()) throw std::runtime_error("FNX_HC_SHARE: two cards or more, each with an SM a block of the read (80)");
@@ -601,7 +597,7 @@ void Engine::clear_rings() {
         ck(cudaMemset(b.ring.in, 0, ring_in_words(MAXT) * sizeof(unsigned long long)), "ring clear");
         ck(cudaMemset(b.ring.ag, 0, ring_ag_words(MAXT) * sizeof(unsigned long long)), "ring clear");
         ck(cudaMemset(b.att_ring.in, 0, att_ring_words() * sizeof(unsigned long long)), "ring clear");
-        if (b.direct.in) direct_clear(b);
+        if (b.direct.in) sum_direct_clear(b.direct);
         if (b.hc_share.in) ck(cudaMemset(b.hc_share.in, 0, hc_share_words() * sizeof(unsigned long long)), "ring clear");
         ck(cudaMemset(b.qx.flags, 0, qsax_flag_words() * sizeof(unsigned)), "ring clear");
         ck(cudaMemset(b.qx.gflags, 0, NCARD * sizeof(unsigned)), "ring clear");
@@ -798,10 +794,7 @@ void Engine::arena_reclaim(double hold_s) {
     }
     if (!arena_cap_ || arena_w_ == arena_base_) return;
     if (std::chrono::duration<double>(std::chrono::steady_clock::now() - arena_last_lend_).count() < hold_s) return;
-    int top = arena_base_;
-    for (const LaneHost& L : lanes_)
-        for (int pg : L.pages) top = std::max(top, pg + 1);
-    if (top < arena_w_) arena_set(top);
+    if (const int top = kv_pool_top(arena_base_, lanes_); top < arena_w_) arena_set(top);
 }
 
 // FNX_ARENA_CHURN=1 (a test): before every window, ARENA_STEP more pages lent and the pool's top then given back to the
@@ -809,9 +802,7 @@ void Engine::arena_reclaim(double hold_s) {
 void Engine::arena_churn() {
     static const bool on = env_flag("FNX_ARENA_CHURN");
     if (!on || !arena_cap_) return;
-    int top = arena_base_;
-    for (const LaneHost& L : lanes_)
-        for (int pg : L.pages) top = std::max(top, pg + 1);
+    const int top = kv_pool_top(arena_base_, lanes_);
     arena_set(std::min(arena_cap_, std::max(arena_w_, top) + ARENA_STEP));
     arena_set(top);
 }
@@ -906,15 +897,7 @@ int Engine::add_lane() {
     const size_t ring_bytes = (size_t) qsa_ring_rows() * 128 * sizeof(uint16_t);
     auto page_bytes = [](int c) { return process_kvp_page(c) * sizeof(uint16_t); };
     const int n = lane_block_pages();
-    // a run of n free pages, highest first
-    std::vector<int> fr(free_pages_);
-    std::sort(fr.begin(), fr.end());
-    int start = -1;
-    for (int i = (int) fr.size() - n; i >= 0; --i)
-        if (fr[(size_t) i + n - 1] - fr[(size_t) i] == n - 1) {
-            start = fr[(size_t) i];
-            break;
-        }
+    int start = kv_block_start(free_pages_, n, arena_cap_ ? arena_base_ : INT32_MAX);
     // an arena lends the run at its top (a lane's block stays as long as the engine: those slots stay lent)
     if (start < 0 && arena_w_ + n <= arena_cap_) {
         start = arena_w_;

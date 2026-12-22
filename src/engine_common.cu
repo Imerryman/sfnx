@@ -680,26 +680,27 @@ void Engine::load_state(const SeqState& s) {
         for (const auto& p : pieces[(size_t) c]) n += p.second;
         if (n != s.bytes[c]) throw std::runtime_error("load_state: a state saved with another layout");
     }
-    if (remote_next()) {   // ds41 WP5b: the last stage's process loads its part (kept under the state's id) meanwhile
-        PipeMsg m;
-        m.put_u64(s.remote_id);
-        remote_->post(PK_LOAD, m);
-    }
-    each_card_thread(NCARD, [&](int c) {
-        ck(cudaSetDevice(cb_[c]->dev), "set");
-        stage_copy(*cb_[c], pieces[(size_t) c], (char*) s.host[c], s.bytes[c], false);
-    });
+    const auto copy = [&] {
+        each_card_thread(NCARD, [&](int c) {
+            ck(cudaSetDevice(cb_[c]->dev), "set");
+            stage_copy(*cb_[c], pieces[(size_t) c], (char*) s.host[c], s.bytes[c], false);
+        });
+    };
+    if (remote_next()) pipe_load_remote(*remote_, s.remote_id, 60, copy);   // ds41 WP5b: the last stage's part, kept under the state's id, meanwhile
+    else copy();
     history_ = s.tokens;
     pos_ = pos;
     set_images(s.images);
-    // pages past the state's length go back to the pool
+    trim_pages();
+}
+
+void Engine::trim_pages() {
     LaneHost& L = lanes_[(size_t) cur_];
-    const size_t keep = (size_t) (pos / KVP_POS + 1);
-    if (L.pages.size() > keep) {
-        free_pages_.insert(free_pages_.end(), L.pages.begin() + (long) keep, L.pages.end());
-        L.pages.resize(keep);
-        std::sort(free_pages_.begin(), free_pages_.end(), std::greater<int>());
-    }
+    const size_t keep = (size_t) (pos_ / KVP_POS + 1);
+    if (L.pages.size() <= keep) return;
+    free_pages_.insert(free_pages_.end(), L.pages.begin() + (long) keep, L.pages.end());
+    L.pages.resize(keep);
+    std::sort(free_pages_.begin(), free_pages_.end(), std::greater<int>());
 }
 
 void Engine::reset() {
@@ -736,8 +737,10 @@ void Engine::commit(int n, bool keep_ahead) {
     if (keep_ahead && (!guess || n < T)) throw std::runtime_error("commit: a window ahead kept, and there is none or this one's rows are cut");
     if (keep_ahead) stage_push(stage_win(guess), stage_win(guess).pieces);
     const bool back = guess && !keep_ahead;   // it ran on from the states: they come back whichever row is kept
+    int let_go = -1;   // the dropped guess's slot
     if (back) {
         StageWin& g = stage_win(guess);
+        let_go = g.slot;
         slot_host_[(size_t) g.slot].dropped = true;
         sched_->drop(guess);
         g = StageWin{};
@@ -790,7 +793,15 @@ void Engine::commit(int n, bool keep_ahead) {
         *sw = StageWin{};
         sync_verify_ = keep_ahead ? guess : 0;
     }
-    if (remote_next()) remote_post(PK_COMMIT, {n});   // ds41 WP5b: the last stage's process alike
+    // Two processes: the lane goes on with the pages its rows fill, in both of them, whatever the rows cut back, a dropped
+    // guess and the draft layer's calls for one had taken. What those wrote past the rows that stand (K/V, the blocks'
+    // keys, the raw keys' ring) is at cells the next windows write again before they read them. A dropped guess may still
+    // run on the cards for a few layers: it is seen through before a page it wrote goes to another lane
+    if (procs() && !keep_ahead && (int) lanes_[(size_t) cur_].pages.size() > pos_ / KVP_POS + 1) {
+        if (let_go >= 0) stage_let_go(let_go);
+        trim_pages();
+    }
+    if (remote_next()) remote_post(PK_COMMIT, {n, keep_ahead ? -1 : (int) lanes_[(size_t) cur_].pages.size()});   // ds41 WP5b: the last stage's process alike
     if (rec_on()) rec_line("C " + std::to_string(n));
 }
 

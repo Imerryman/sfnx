@@ -15,8 +15,8 @@ lands off by default until the GPU checks pass ([docs/verification.md](verificat
 | `serve/sfnx-pool.json` | a check config: 32k context, `--spec 4`, `--lookup 7`, no env of its own — the arena is on, only the context is small |
 | `serve/sfnx-2card.json` | two cards (`"gpu": [0, 1]`), for an engine built with `make FNX_NCARD=2`: prod's settings without vision, a 32 GiB conversation cache, port 8095. The engine puts as many experts in RAM as the cards need at start; fp16 sums between the cards, slightly over the exactness bar (code KL 7.5e-4 against 6.1e-4, edit 7.1e-6 against 5.2e-6; the same top-1 as fp32) on two (`FNX_RING_F32=1`: fp32, within it and ~30% slower; [docs/benchmarks.md](benchmarks.md#two-cards-and-one-card)) |
 | `serve/sfnx-4card.json` | four cards (`"gpu": [0, 1, 2, 3]`), for an engine built with `make FNX_NCARD=4`: prod's settings with vision on card 3, a 32 GiB conversation cache, port 8095. Untested on hardware ([Card count](#card-count)) |
-| `serve/sfnx-6card.json` | six cards as two processes (`stage`, below): layers 0 to 35 on `"gpu": [0, 1, 2, 3]` (`make FNX_NCARD=4 bin/sfnx`), the rest, the head and the draft layer on 4 and 5 (`make FNX_NCARD=2 bin/sfnx_stage`, copied to `bin/sfnx_stage_f2`); no vision, a 24 GiB conversation cache, port 8095. For 2 x 32 + 2 x 16 GB V100s and 2 x 16 GB ones on the other socket (`stage.cpus` is its cores), measured with [bench/six](../bench/six/README.md) |
-| `serve/sfnx-8card.json` | eight cards as two equal stages of four, a socket each: layers 0 to 25 on cards 0 to 3, the rest, the head and the draft layer on 4 to 7 (`make FNX_NCARD=4 bin/sfnx bin/sfnx_stage`, the second copied to `bin/sfnx_stage_f4`) and `FNX_DRAFT_LANES=1`, else as the six cards'. For 2 x 32 + 2 x 16 GB V100s on both sockets; not run yet (its last stage's program has, on six cards) |
+| `serve/sfnx-6card.json` | six cards as two processes (`stage`, below): layers 0 to 35 on `"gpu": [0, 1, 2, 3]` (`make FNX_MODEL=fnx FNX_NCARD=4 bin/sfnx`), the rest, the head and the draft layer on 4 and 5 (`make FNX_MODEL=fnx FNX_NCARD=2 bin/sfnx_stage`, copied to `bin/sfnx_stage_f2`); no vision, a 24 GiB conversation cache, port 8095. For 2 x 32 + 2 x 16 GB V100s and 2 x 16 GB ones on the other socket (`stage.cpus` is its cores), measured with [bench/six](../bench/six/README.md) |
+| `serve/sfnx-8card.json` | eight cards as two equal stages of four, a socket each: layers 0 to 25 on cards 0 to 3, the rest, the head and the draft layer on 4 to 7 (`make FNX_MODEL=fnx FNX_NCARD=4 bin/sfnx bin/sfnx_stage`, the second copied to `bin/sfnx_stage_f4`) and `FNX_DRAFT_LANES=1`, else as the six cards'. For 2 x 32 + 2 x 16 GB V100s on both sockets; not run yet (its last stage's program has, on six cards) |
 | `serve/sfnx-27b.json` | Qwen3.8-27B (dense) Q8_0, for an engine built with `make FNX_MODEL=27b` ([Model](#model)): 262,144 context, 6 lanes, f16 K/V, its own draft layer (`--mtp nextn`), `--spec 4`, vision on card 2 with 2.5 GiB a card kept from the K/V pool for it (`FNX_KV_RESERVE_MIB`), port 8096. `models` must point at the folder holding `Q8_0/Qwen3.8-27B-Q8_0.gguf` and its `mmproj-F16.gguf` |
 | `serve/sfnx.service.in` | the systemd unit's template: `make install` fills in the checkout (`@ROOT@`), the config (`@CONFIG@`: `serve/sfnx.json`, or `make install CONFIG=path`) and whoever runs it (`@USER@`, `@GROUP@`) and writes `/etc/systemd/system/sfnx.service`. It overrides the config's port with `--port 8080` |
 | `serve/run.sh [CONFIG]` | the same as a transient unit on the config's own port (8095 for `sfnx.json`), with `LimitMEMLOCK` raised |
@@ -263,10 +263,17 @@ its contract's programs and tests, and refuses every other program by name.
   interleave as with `FNX_STAGES` (`FNX_STAGE_SLOTS`, default 2 on the first, 1 on the last); a window is committed before
   the next is finished. The server keeps both groups in flight across decode steps, draining before prompt chunks,
   parking, cancellation and shutdown. Saved states report the last process's bytes back to the first, so
-  `--conversation-cache-mib` counts both halves, including the memory held on node1.
+  `--conversation-cache-mib` counts both halves, including the memory held on node1. A conversation brought back decodes
+  on once both halves are in; one that fails stops the pair, and the front end starts it again.
+  A picture's rows go into the first stage alone. The last stage has its cells, for the positions, and its draft layer
+  reads the model's image token there in place of the picture: drafts right behind a picture may be worse for it, the
+  reply is not, since every draft is judged by the model.
   Each process can use `FNX_FF_BLOCKS=auto`, which budgets its owned layers and the head and draft experts only on
   the last process. The arena is off unless `FNX_ARENA=1` on both (above, `stage`), `FNX_PF_ROWS` the same
-  on both. `FNX_PIPE_WAIT_S` (default 1800) bounds the waits for the other process to load. A prompt goes to the last
+  on both. `FNX_PIPE_WAIT_S` (default 1800) bounds the waits for the other process to load, `FNX_PIPE_REPLY_S` (default
+  60) every other one: an answer, a free slot in the links, the other half of a saved state. A process that hangs, or
+  that ended without its parent noticing, ends the pair with a message in place of a wait without end; only the last
+  stage waits for its next call as long as it takes. A prompt goes to the last
   stage a pass at a time; while other lanes decode beside it, each pass is told after the windows of its progress calls,
   which then wait only for what the last stage has left of the pass before (`FNX_PIPE_TELL=0`: before them, and the two
   stages take turns). Unset, a build is the one it always was.
@@ -274,7 +281,8 @@ its contract's programs and tests, and refuses every other program by name.
   the last has its window. The first then starts the lane's next window on a guess: that every draft of this one stands,
   that the draft layer (or a lookup) has the token after them right, and drafts from there on. If so, that window is the
   next one, part of it done already; if not, the lane goes back to the rows that stood. The reply is the model's either
-  way: the guess's first token is judged as a draft in its place would be. A guess's layers go to the cards
+  way: the guess's first token is judged as a draft in its place would be. A wrong guess leaves nothing behind: the K/V
+  pages it took go back to the pool in both processes. A guess's layers go to the cards
   `FNX_AHEAD_CUT` (default 2; 0: all at once) at a time, and once it is wrong no more of them do, so it costs the next
   window next to nothing; `FNX_AHEAD_MIN` (default 0.1) is the least chance of holding a guess is run for (2: none is). With two
   lanes or more decoding the stages already work on two windows, and no guess is made. `bin/fnx_run MODEL ahead` checks
@@ -324,8 +332,8 @@ The ones that change results or are worth knowing. The rest are kernel-level tun
 | `FNX_DRAFT_LANES=1` | after a batched window its lanes draft together: one draft-layer call for every lane's first draft, one for every lane's second, and so on, in place of a lane's calls one after another (0, the default). The same drafts; a chain's draft then costs its share of a call, and the row plan prices it so. Flash-Next's engine only; set on the process the server drives |
 | `FNX_PF_PASS=N` | chunks of 1,024 rows through each layer before the next: default 4 with an expert cache, 2 without, at most 8 |
 | `FNX_PF_STAGE_MIB=N` | each of the two VRAM stages that hold a layer's experts not in a slot while the layer before computes (default 384) |
-| `FNX_PF_STAGE_ROWS=N` | reads shorter than this take the experts in place instead of staging them (default 2,048) |
-| `FNX_READ_DECODE_SHARE=S` | 0 to 0.5 (default 0): while a long prompt is read, the lanes that decode get about this share of the time, windows after each prompt pass but the last; the read takes longer by about as much. 0: one window after each chunk |
+| `FNX_PF_STAGE_ROWS=N` | reads shorter than this take the experts in place instead of staging them (default 2,048). The last of two processes goes by each pass's rows and not the whole prompt's; it matters only with experts of its own in RAM |
+| `FNX_READ_DECODE_SHARE=S` | 0 to 0.5 (default 0): while a long prompt is read, the lanes that decode get about this share of the time: windows after each prompt pass (`FNX_PF_PASS` chunks) but the last, at least one; the read takes longer by about as much. After the last pass, and with 0 after every pass, one window a chunk |
 | `FNX_READ_TAIL=N` | the last N tokens of a prompt at most (0 to 15; default 0) go in its first window, before its last token, when they would be a prompt pass of their own: a chat turn's end past the checkpoint at its last message (the assistant's opening, 3 to 9 tokens) |
 
 **Sums between the cards**
@@ -333,7 +341,7 @@ The ones that change results or are worth knowing. The rest are kernel-level tun
 | Setting | Effect |
 | --- | --- |
 | `FNX_RING_F32=0` or `1` | decode's sums between cards as fp16 pairs (0) or fp32 (1); the prompt path's stay fp16. Default 0 on every count: fp32 costs ~30% of one request's decode on two cards (lab: new code 141 → 98 tok/s, prose 113 → 90). fp32 is the more exact: on three cards it takes the code prompt's KL from 5.75e-4 to 4.38e-4, both within the bar; on two, fp16 pairs leave code and edit slightly over the exactness bar (code KL 7.5e-4 against 6.1e-4, fp32 5.7e-4; edit 7.1e-6 against 5.2e-6, fp32 3.1e-6), with the same top-1 as fp32 on every prompt, so `exact base` there passes only with 1. Four, six and eight are unmeasured; each hop rounds a partial sum to f16 again, so their KL with 0 is the first thing to check |
-| `FNX_RING_DIRECT=1` | a window's sums go straight to the cards that need them, not around the ring (default 0; [src/sum_direct.hpp](../src/sum_direct.hpp)): every card stores its part of a chunk on the chunk's card, and that one the finished sum on every card. Two hops one after the other on any count of cards, where the ring takes 2 (n - 1), and half the ring's bytes: four fp16 values a word, no tag. `bin/xfer_bench` times both on a box's cards: on four V100s of one socket 5.5 us a sum against 10.1 for one row, 7.3 against 11.8 for three, 19.6 against 34.9 for twelve; on two 5.0 against 6.4 and 8.1 against 17.0 for three and twelve. fp16 only. The rounding is another than the ring's, so the logits differ in their last bits. The prompt path's sums stay on the copy engines |
+| `FNX_RING_DIRECT=1` | a window's sums go straight to the cards that need them, not around the ring (default 0; [src/sum_direct.hpp](../src/sum_direct.hpp)): every card stores its part of a chunk on the chunk's card, and that one the finished sum on every card. Two hops one after the other on any count of cards, where the ring takes 2 (n - 1), and half the ring's bytes: four fp16 values a word, no tag. `bin/xfer_bench` times both on a box's cards: on four V100s of one socket 5.5 us a sum against 10.1 for one row, 7.3 against 11.8 for three, 19.6 against 34.9 for twelve; on two 5.0 against 6.4 and 8.1 against 17.0 for three and twelve. fp16 only. The rounding is another than the ring's, so the logits differ in their last bits: over nine texts they are as near to fp32 sums' as the ring's are ([docs/verification.md](verification.md#two-processes-4--2-v100s)). The prompt path's sums stay on the copy engines |
 
 **Measuring**
 

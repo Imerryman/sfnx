@@ -9,6 +9,7 @@
 // over the chunk's final residuals in windows of MAXT rows).
 #include "pipe.cuh"          // ds41 WP5b
 #include "pipe_remote.hpp"   // ds41 WP5b
+#include "prompt_passes.hpp"
 #include "pf_common.cuh"
 #include "engine.hpp"
 #include "engine_impl.hpp"
@@ -987,55 +988,34 @@ void Engine::prefill(const std::vector<int>& tokens, int after) {
     // halves of the sets
     const int h0 = (int) history_.size();
     const auto tok_at = [&](int q) -> int { return q < h0 ? history_[q] : tokens[q - h0]; };
-    const size_t nt = tokens.size(), per = (size_t) K * pf_c_;
+    const size_t nt = tokens.size();
     // FNX_NGRAM=disk: the first pass's rows are read before anything runs to hide them (~1.6 s for 16,384 rows on this
     // box's NVMe), so the passes start at one chunk and double: a pass hides the next one's reads while those take less
     // than its GPU time (~0.1 ms of reads against ~0.26 ms a row), and a one-chunk pass followed by a whole one did not
     // (2.0 s for the one chunk's 1.06)
-    const size_t first = m_.ple_rows->mode() == PleRows::Mode::DISK ? std::min(per, (size_t) pf_c_) : per;
+    const bool ramp = m_.ple_rows->mode() == PleRows::Mode::DISK;
     // Reserve the whole prompt before sending any pass. A refusal must leave both stages idle.
     if (remote_next()) {
         if (pos_ + (int) nt > max_ctx_) throw Refused("prefill: context full");
         ensure_pages(pos_ + (int) nt);
     }
-    auto chunks_of = [&](size_t i0, int half, size_t span) {
-        std::vector<PfChunk> ch;
-        for (size_t i = i0; i < std::min(nt, i0 + span); i += pf_c_) {
-            const size_t e = std::min(nt, i + pf_c_);
-            ch.push_back({std::vector<int>(tokens.begin() + i, tokens.begin() + e), e < nt ? tokens[e] : after, half * K + (int) ch.size()});
-        }
-        return ch;
-    };
-    auto embed = [&](size_t i0, const std::vector<PfChunk>& ch) {
-        size_t i = i0;
+    PassSteps steps;
+    steps.embed = [&](size_t i, const std::vector<PfChunk>& ch) {
         for (const PfChunk& c : ch) {
             embed_rows(h0 + (int) i, (int) c.tokens.size(), tok_at, pf_emb_[c.set], pf_ple_[c.set]);
             i += c.tokens.size();
         }
     };
+    if (remote_next()) {
+        steps.tell = [&](const PipeMsg& m) { remote_->post(PK_PREFILL, m); };
+        steps.late = [&] { return prefill_tell_late(); };
+    }
+    steps.run = [&](const std::vector<PfChunk>& ch, const std::function<void()>& between) { prefill_pass(ch, staging, between); };
+    steps.report = [&](int rows) {
+        if (on_prefill_chunk) on_prefill_chunk(rows);
+    };
     try {
-        std::vector<PfChunk> ch = chunks_of(0, 0, first);
-        embed(0, ch);
-        for (size_t i = 0, k = 0, span = first, grown = 0; i < nt; i += span, span = grown, ++k) {
-            grown = std::min(per, 2 * span);
-            std::vector<PfChunk> next = chunks_of(i + span, (int) ((k + 1) & 1), grown);
-            // one pass at a time to the last of two processes: it reads what it is told whole before it takes another
-            // call, and a progress call can decode windows or end the read
-            pipe_pass_told(
-                remote_next() && prefill_tell_late(),
-                [&] {
-                    if (remote_next()) remote_->post(PK_PREFILL, pipe_prefill_pass(ch));
-                },
-                [&] { prefill_pass(ch, staging, [&] { embed(i + span, next); }); },
-                [&] {
-                    size_t e = i;
-                    for (const PfChunk& c : ch) {
-                        e += c.tokens.size();
-                        if (on_prefill_chunk) on_prefill_chunk((int) e);
-                    }
-                });
-            ch = std::move(next);
-        }
+        prompt_passes(tokens, after, (size_t) pf_c_, K, ramp, steps);
     } catch (const std::exception& x) {
         if (remote_next()) remote_->chan.fail(std::string("the first stage's prompt read failed: ") + x.what());   // ds41 WP5b
         throw;
@@ -1049,6 +1029,8 @@ void Engine::prefill_in(const std::vector<int>& tokens, int after, const std::ve
     if (!pending_.empty() || !rows_pending_.lanes.empty() || stage_busy()) throw std::runtime_error("prefill: a window is not committed");
     if (mtp_ && after < 0) throw std::runtime_error("prefill: the draft layer needs the token after the last row");
     if (pf_[0]->seq >= PF_SEQ_RESET) pf_seq_reset(0);
+    // whether this process's experts in RAM are staged is decided here for each pass by its own rows (the first decides for
+    // its own by the whole prompt's): a prompt's short last pass reads them in place
     bool any_stage = false;
     for (const Pf* p : pf_) any_stage = any_stage || p->stage[0];
     const bool staging = any_stage && (int) tokens.size() >= pf_[0]->stage_rows;
@@ -1075,7 +1057,8 @@ void Engine::prefill_in(const std::vector<int>& tokens, int after, const std::ve
                 if (pc[b] < 1 || pc[b] > pf_c_ || e > nt)
                     throw std::runtime_error("prefill_in: a chunk of " + std::to_string(pc[b]) + " rows at " + std::to_string(i) + " (chunks of " +
                                              std::to_string(pf_c_) + ", " + std::to_string(nt) + " tokens)");
-                ch.push_back({std::vector<int>(tokens.begin() + (long) i, tokens.begin() + (long) e), e < nt ? tokens[e] : after, half * K + (int) (b - a)});
+                // its tokens embedded for the draft layer alone, in prefill_pass: this process gets the rows themselves
+                ch.push_back({std::vector<int>(tokens.begin() + (long) i, tokens.begin() + (long) e), e < nt ? tokens[e] : after, half * K + (int) (b - a), false});
                 i = e;
             }
             prefill_pass(ch, staging, [] {});
@@ -1415,14 +1398,13 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
     // ---- end ds41 WP5b
     static const bool draft8 = env_flag("FNX_PF_DRAFT8");
     if (mtp_here() && !draft8)
-        for (int j = 0; j < nk; ++j) {
-            use(j);
-            if (remote_prev())
-                pipe_prefill_draft<N>(chunks[(size_t) j].tokens, pos0[(size_t) j], pf_emb_[set],
-                                      [&](int tok, int cell, float* row) { embed_token(tok, cell, row); });
-            embed_token(chunks[(size_t) j].after, pos0[(size_t) j] + C, pf_after_[set]);
-            prefill_draft(C, set);
-        }
+        prompt_drafts<N>(
+            chunks, pos0[0], [&](int s) { return pf_emb_[s]; }, [&](int s) { return pf_after_[s]; },
+            [&](int tok, int cell, float* row) { embed_token(tok, cell, row); },
+            [&](size_t j) {
+                use((int) j);
+                prefill_draft(C, set);
+            });
     const auto t_enq = std::chrono::steady_clock::now();
     // the next pass's rows (FNX_NGRAM=disk reads them, and a read can fail): its error waits until this pass has drained,
     // so no caller that survives it (the lab's worker) goes on beside a pass still running
