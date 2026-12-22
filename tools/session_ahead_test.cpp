@@ -5,7 +5,7 @@
 // Greedy, the tokens must be the model's own. Sampled, every sequence of a few tokens must come as often as the model
 // has it: chi-square against the exact distribution (all of them enumerated), with penalties and without. And when a reply
 // ends, the draft layer has read every row the engine holds, those of its last window and of a prompt's tail read with the
-// first one (FNX_READ_TAIL) too: the next turn goes on from them.
+// first one (FNX_READ_TAIL) too: the next turn goes on from them, also when the conversation was parked in between.
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -40,6 +40,7 @@ struct Toy {
     std::vector<std::vector<float>> head;           // the finished window's logits a row
     std::vector<std::vector<int>> cells;            // the draft layer's last rows: the tokens up to and with each
     std::vector<bool> read;                         // the engine's cells it has read with the row that stands there
+    std::map<std::vector<int>, std::vector<bool>> saved;   // the same of the states saved, by their tokens
     long aheads = 0, kept = 0, dropped = 0, asked = 0;
 
     void make(int v, uint64_t seed, float noise) {
@@ -90,8 +91,18 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) { la
 Engine::~Engine() = default;
 void Engine::use_lane(int i) { check(i == 0, "one lane"); }
 void Engine::set_images(const std::vector<Image>& images) { check(images.empty(), "no images"); }
-std::shared_ptr<Engine::SeqState> Engine::save_state(bool) { throw std::logic_error("no cache here"); }
-void Engine::load_state(const SeqState&) { throw std::logic_error("no cache here"); }
+std::shared_ptr<Engine::SeqState> Engine::save_state(bool kv) {
+    check(!toy.launched && !toy.finished, "a state saved with a window on its way");
+    auto s = std::make_shared<SeqState>();
+    s->tokens = history_, s->kv = kv, s->bytes = {1};
+    toy.saved[history_] = toy.read;
+    return s;
+}
+void Engine::load_state(const SeqState& s) {
+    check(s.kv || (s.tokens.size() <= history_.size() && std::equal(s.tokens.begin(), s.tokens.end(), history_.begin())), "a checkpoint of another sequence");
+    history_ = s.tokens, pos_ = (int) history_.size();
+    toy.read = toy.saved.at(history_);
+}
 bool Engine::ngram_reads_ahead() const { return false; }
 void Engine::ngram_prefetch(const std::vector<int>&) const {}
 bool Engine::can_ahead() const { return toy.two; }
@@ -239,6 +250,32 @@ void greedy() {
     std::printf("greedy: 6000 replies, %ld tokens the model's own; %ld guesses kept, %ld dropped\n", tokens, kept, dropped);
 }
 
+// a reply of one token to a prompt whose tail its first window read, parked, brought back and gone on with
+void parked() {
+    std::mt19937_64 r(21);
+    constexpr int TURN = 1;
+    for (int k = 0; k < 40; ++k) {
+        toy = Toy{};
+        toy.make(30, r(), 0.3f);
+        toy.two = k % 2;
+        Engine e(no_model(), 8192);
+        Session s(e, 4, k % 4 < 2 ? 15 : 0, {EOS}, TURN, 1 << 20);
+        std::vector<int> prompt;
+        auto text = [&](int n) { for (; n > 0; --n) prompt.push_back(2 + (int) (r() % (uint64_t) (toy.vocab - 2))); };
+        text(1100 + (int) (r() % 200)), prompt.push_back(TURN), text(1 + (int) (r() % 12));
+        GenStats st;
+        const std::vector<int> one = run(e, s, prompt, 1, Sampling{}, st);
+        check(one.size() == 1, "a reply of one token");
+        s.park();
+        check(e.history().empty() && s.cache_stats().parked == 1, "a conversation parked");
+        const size_t held = prompt.size();
+        prompt.push_back(one[0]), prompt.push_back(TURN), text(1 + (int) (r() % 30));
+        const std::vector<int> want = plain(prompt, 50), got = run(e, s, prompt, 50, Sampling{}, st);
+        check(got == want && st.reused == (int) held, "the turn after it, from what was parked");
+    }
+    std::puts("parked: 40 one-token replies parked and gone on with, every row read by the draft layer: ok");
+}
+
 // how often each sequence of n tokens (or up to the end) should come, exactly
 void spread(const std::vector<int>& prompt, std::vector<int>& out, int n, const Sampling& s, double p, std::map<std::vector<int>, double>& all) {
     if ((int) out.size() == n || (!out.empty() && out.back() == EOS)) {
@@ -299,6 +336,7 @@ int main() {
         setenv("FNX_AHEAD_MIN", "0", 1);   // a guess behind every window: more of them than the session would run
         setenv("FNX_READ_TAIL", "15", 1);
         greedy();
+        parked();
         Sampling s;
         s.temperature = 1.f;
         sampled(11, 0.8f, s, 0, 200000);
