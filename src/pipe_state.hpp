@@ -1,4 +1,5 @@
-// The saved-state transaction shared by Engine and sfnx_stage; CPU-callable over the real command/result rings.
+// The saved-state transaction shared by Engine and sfnx_stage; CPU-callable over the real command/result rings. timeout_s
+// 0: the channel's limit (FNX_PIPE_REPLY_S), the engine's.
 #pragma once
 #include "pipe_remote.hpp"
 
@@ -18,7 +19,7 @@ void pipe_save_remote(const std::shared_ptr<PipeRemote>& remote, State& state, b
     saved.done();
 }
 template<class State>
-void pipe_save_remote(const std::shared_ptr<PipeRemote>& remote, State& state, bool kv, double timeout_s = 60) {
+void pipe_save_remote(const std::shared_ptr<PipeRemote>& remote, State& state, bool kv, double timeout_s = 0) {
     pipe_save_remote(remote, state, kv, timeout_s, [] {});
 }
 

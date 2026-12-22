@@ -380,8 +380,9 @@ public:
 
     // ---- the rings. post: the first's command (its number); next_cmd: the last's next one (blocks)
     uint64_t post(uint32_t kind, const PipeMsg& m) {
-        put(hdr()->cmd_off, (uint64_t) hdr()->lay.cmd_bytes, &hdr()->cmd_w, &hdr()->cmd_r, kind, ++posted_, m, "room in the command ring");
-        return posted_;
+        // numbered once it is in the ring: one that found no room leaves no gap for the next
+        put(hdr()->cmd_off, (uint64_t) hdr()->lay.cmd_bytes, &hdr()->cmd_w, &hdr()->cmd_r, kind, posted_ + 1, m, "room in the command ring");
+        return ++posted_;
     }
     uint64_t posted() const { return posted_; }
     void next_cmd(uint32_t& kind, uint64_t& num, PipeMsg& m) {

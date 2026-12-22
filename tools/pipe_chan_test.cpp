@@ -44,7 +44,7 @@ PipeLayout small_layout() {
     return L;
 }
 
-constexpr uint32_t LATE = 901, HANG = 902;
+constexpr uint32_t LATE = 901, HANG = 902, NAP = 903;
 void embed_two(int id, int cell, float* row) { row[0] = (float) id, row[1] = (float) cell; }
 // where card `sender` of the first stage says that chunk `seq`'s rows are in the prompt link
 unsigned* flag_of(const PipeChan& ch, unsigned seq, int sender) {
@@ -81,6 +81,10 @@ int child(const std::string& path, uint64_t id) {
             }
             if (kind == HANG)
                 for (;;) pause();   // taken and never answered, the process alive
+            if (kind == NAP) {      // the ring fills meanwhile
+                usleep(700 * 1000);
+                continue;
+            }
             if (kind == PK_PREFILL) {
                 // Like the stage worker: the pass's rows, a chunk's once every card of the first stage has raised its flag in
                 // the link, then the draft layer's beside them; nothing else until all of it is read.
@@ -390,6 +394,34 @@ static int run() {
         unsetenv("FNX_PIPE_REPLY_S");
         check(refused, "no limit at all is refused");
         std::printf("a process that takes a command and hangs, and one killed: %s\n", fails ? "FAIL" : "ok");
+    }
+    // a command that found no room in its time was never sent, and takes no number: those after it follow the ones before
+    {
+        auto r = std::make_shared<PipeRemote>();
+        r->chan.create(path, small_layout(), 13);
+        const pid_t kid = spawn(path, 13);
+        r->post(NAP, PipeMsg{});
+        r->chan.wait([&] { return pipe_ld(&r->chan.hdr()->cmd_r) > 0; }, "the child to take it", 30);
+        r->chan.limit_s = 0.1;
+        PipeMsg big;
+        big.w.assign(60000, 0);
+        int sent = 0;
+        bool full = false;
+        try {
+            for (; sent < 100; ++sent) r->post(800, big);
+        } catch (const std::exception&) {
+            full = true;
+        }
+        r->chan.limit_s = 60;
+        PipeMsg q;
+        q.put(9);
+        PipeMsg o = r->wait(r->post(800, q), PK_TOKENS, 10);
+        check(full && sent > 0 && r->chan.posted() == (uint64_t) sent + 2 && o.w.size() == 1 && o.w[0] == 10, "the command after one that found no room");
+        r->post(PK_STOP, PipeMsg{});
+        int st = 0;
+        waitpid(kid, &st, 0);
+        check(WIFEXITED(st) && WEXITSTATUS(st) == 0, "the child saw no gap in the commands' numbers");
+        std::printf("a command that finds no room leaves no gap: %s\n", fails ? "FAIL" : "ok");
     }
     // the last stage's own wait for its next command has no limit: the first may have nothing to do for hours
     {
