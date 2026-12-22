@@ -23,6 +23,7 @@ def again(d, label, phases):   # what several did together, reckoned anew from t
     alone = {}
     for p, m in phases.items():
         rows = [r for r in turns if r["phase"] == p]
+        if x := [r["first"] - r["prompt_ms"] / 1e3 for r in rows if r.get("prompt_ms") is not None]: m["late"] = st.median(x)
         who = sorted({r["who"] for r in rows})
         if p.startswith("one") and rows: alone[p[-1]] = together(rows, who)[p[-1]], turn100(rows)
         if p in ("two", "beside", "three") and (x := both(rows, who)):
@@ -89,7 +90,7 @@ for p in order:
     get = lambda k, d=2: [num(m.get(k), d) for _, _, m in cols]
     if any(m.get("long") for *_, m in cols): lines["read, tokens a second"] = [", ".join(num(x["rate"], 0) for x in m["long"]) or "-" for *_, m in cols]
     if any(m.get("first") for *_, m in cols):
-        lines |= {"new tokens": get("new", 0), "first word, s": get("first"), "  9 in 10 within": get("first_p90"), "first text or call, s": get("seen"), "written": get("n", 0), "tok/s a stream": get("speed", 1),
+        lines |= {"new tokens": get("new", 0), "first word, s": get("first"), "  9 in 10 within": get("first_p90"), "  of it not the read": get("late"), "first text or call, s": get("seen"), "written": get("n", 0), "tok/s a stream": get("speed", 1),
                   "turn, s": get("turn"), "turn of 100 tokens, s": get("turn100"), "all, tok/s with reads": get("together", 1)}
     if any("both_s" in m for *_, m in cols): lines |= {"  while all wrote, s": get("both_s", 0), "  turns in it": get("turns_both", 0), "  each, tok/s": [", ".join(f"{w} {v}" for w, v in m.get("each", {}).items()) for *_, m in cols]}
     if any("work" in m for *_, m in cols): lines |= {"work, by tokens": get("work"), "work, by turns": get("work100")}
