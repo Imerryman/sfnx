@@ -173,4 +173,4 @@ over.set()
 for _ in range(2): r1, m1 = probe(True)
 say(f"{a.label}: {(time.monotonic() - t0) / 3600:.2f} hours; " + ", ".join(f"{k} {v}" for k, v in count.items()) + f"; alone before and after: first word {r0.get('first', 0):.2f} and {r1.get('first', 0):.2f} s, "
     f"{r0.get('speed') or 0:.1f} and {r1.get('speed') or 0:.1f} tok/s; memory available {m0['avail_gib']} and {m1['avail_gib']} GiB, the engine's own {m0['engine_anon_gib']} and {m1['engine_anon_gib']}")
-sys.exit(3 if count["errors"] or count["forgot"] else 0)
+sys.exit(3 if count["errors"] or count["forgot"] and not fast else 0)

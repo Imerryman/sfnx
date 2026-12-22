@@ -20,6 +20,6 @@ exec 9>&-
 cut -c1-200 "$run/out/summary.txt" 2> /dev/null || { echo "nothing ran:"; tail -20 "$run/out/container.log"; }
 bad=$(grep -hE 'stand-in [a-z0-9_]+:|Traceback|Error:|command not found|No such file' "$run"/out/*.{log,err,out} 2> /dev/null | sort | uniq -c | head -20 || true)
 if [[ $rc != 0 || -n $bad ]] || grep -qE 'rc=[1-9]' "$run/out/summary.txt" 2> /dev/null; then
-    echo "$bad"; echo "the container said:"; tail -8 "$run/out/container.log"; ls -la "$run/bin" | head -5; echo "rehearsal FAILED (rc=$rc)"; exit 1
+    echo "$bad"; echo "the container said:"; tail -8 "$run/out/container.log"; ls "$run/bin" | tr '\n' ' '; tail -n 12 "$run"/out/*.server.log 2> /dev/null | cut -c1-300; echo "rehearsal FAILED (rc=$rc)"; exit 1
 fi
 echo "rehearsed $("$here/stamp.sh" "$bench" "$work")"
