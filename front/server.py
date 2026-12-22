@@ -2464,6 +2464,14 @@ class Service:
         # a stop token's own spelling, encoded as plain text (see LITERAL_STOPS_PER_REPLY)
         self.stop_text = {tokenizer.encode(m, parse_special=True)[0]: tokenizer.encode(m, parse_special=False)
                           for m in self.profile.stop_tokens}
+        # DeepSeek's template written out in Python, every message once (front/ds41_prompt.py); None: the template
+        self.written = None
+        if os.environ.get("FNX_DS41_PROMPT_KEPT") == "1" and self.profile.output == "deepseek":
+            from front.ds41_prompt import Ds41Prompt, is_template
+            if is_template(template.source):
+                self.written = Ds41Prompt(self.literals)
+            else:
+                print("[sfnx] FNX_DS41_PROMPT_KEPT: not the template front/ds41_prompt.py writes, so it is not used", flush=True)
         # #567: a prompt re-encodes only what follows the last special token it shares with a recent prompt (the
         # same ids as a full encode: tools/strata_tokenizer.py PromptEncoder).  Tokenizers without resume points
         # encode in full.
@@ -2838,12 +2846,17 @@ class Service:
         A control token's text (<|im_start|>, <|im_end|>, <|endoftext|>, ...) inside a message is text as well: only
         the control tokens the template writes are control tokens.  `store=False` (a token count) reuses the kept
         prompts without adding or replacing one."""
-        marked, marked_tools, changed = mark_think_literals(messages, tools, self.literals,
-                                                            self.profile.tool_response_wrap)
-        prompt = self.template.render(marked, tools=self.profile.tools(marked_tools), **self.profile.kwargs(kwargs))
-        plain = ()
-        if changed:
-            prompt, plain = unmark_think_literals(prompt, self.literals)
+        kwargs = self.profile.kwargs(kwargs)
+        written = self.written(messages, tools, kwargs, store) if self.written else None
+        if written:
+            prompt, plain = written
+        else:
+            marked, marked_tools, changed = mark_think_literals(messages, tools, self.literals,
+                                                                self.profile.tool_response_wrap)
+            prompt = self.template.render(marked, tools=self.profile.tools(marked_tools), **kwargs)
+            plain = ()
+            if changed:
+                prompt, plain = unmark_think_literals(prompt, self.literals)
         if self.prompts is not None:            # #567: only what follows the last special shared with a recent prompt
             return self.prompts.encode(prompt, plain, store)
         return self.tok.encode(prompt, parse_special=True, plain=plain) if plain else \

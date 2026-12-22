@@ -55,6 +55,17 @@ class GenerationBlock(jinja2.ext.Extension):
         return caller()
 
 
+def without_empty_turns(messages: list[dict]) -> list[dict]:
+    """Completed empty assistant turns are no examples for the next reply: they go, but for the final message.
+    (#843.  STRATA_KEEP_EMPTY_TURNS=1 renders them as before.)"""
+    if os.environ.get("STRATA_KEEP_EMPTY_TURNS") == "1":
+        return list(messages)
+    return [m for i, m in enumerate(messages)
+            if i == len(messages) - 1 or not (isinstance(m, dict) and m.get("role") == "assistant"
+                                              and not m.get("tool_calls") and not _text_of(m.get("content")).strip()
+                                              and not _has_image(m.get("content")))]
+
+
 class ChatTemplate:
     """The model's chat template, rendered with the same Jinja settings as transformers' apply_chat_template."""
 
@@ -75,14 +86,8 @@ class ChatTemplate:
 
     def render(self, messages: list[dict], tools: list[dict] | None = None, add_generation_prompt: bool = True,
                **kwargs) -> str:
-        # Do not use completed empty assistant turns as examples for the next reply. Keep the final message.
-        # (#843.  STRATA_KEEP_EMPTY_TURNS=1 renders them as before.)
-        messages = [m for i, m in enumerate(messages)
-                    if i == len(messages) - 1 or os.environ.get("STRATA_KEEP_EMPTY_TURNS") == "1" or not (isinstance(m, dict) and m.get("role") == "assistant"
-                                                      and not _text_of(m.get("content")).strip()
-                                                      and not _has_image(m.get("content")) and not m.get("tool_calls"))]
-        return self.template.render(messages=messages, tools=tools, add_generation_prompt=add_generation_prompt,
-                                    **kwargs)
+        return self.template.render(messages=without_empty_turns(messages), tools=tools,
+                                    add_generation_prompt=add_generation_prompt, **kwargs)
 
     def _detect_caps(self) -> dict[str, bool]:
         """llama.cpp's capability names, checked at load time against this template and its tool-call format.
@@ -450,6 +455,16 @@ class LiteralTags(dict):
             tags.add(tag)
         return {start: (sorted(lengths), tags) for start, (lengths, tags) in out.items()}
 
+    @functools.cached_property
+    def own(self) -> "LiteralTags":
+        """The tags of an assistant message's text: it keeps its calls' markup as written."""
+        return LiteralTags((t, v) for t, v in self.items() if t not in TOOL_LITERAL_TAGS)
+
+    @functools.cached_property
+    def marks(self) -> tuple[dict[str, str], re.Pattern]:
+        """Each mark's tag, and the pattern of a mark."""
+        return {mark: tag for tag, mark in self.items()}, re.compile(_any_of(self.values()))
+
     def inside(self, text: str, first: bool = False) -> set[str]:
         """The tags `text` holds (`first`: one of them is enough)."""
         found = set()
@@ -558,7 +573,7 @@ def mark_think_literals(messages: list[dict], tools: list[dict] | None, tags: di
     if not _has_tag(messages, tags) and not _has_tag(tools, tags):
         return messages, tools, False
     out = []
-    own = type(tags)((t, v) for t, v in tags.items() if t not in TOOL_LITERAL_TAGS)     # what an assistant message keeps as written
+    own = tags.own if isinstance(tags, LiteralTags) else {t: v for t, v in tags.items() if t not in TOOL_LITERAL_TAGS}
     for m in messages:
         m = dict(m)
         content = m.get("content")
@@ -598,8 +613,8 @@ def _any_of(chars) -> str:
 def unmark_think_literals(prompt: str, tags: dict[str, str] = LITERAL_TAGS) -> tuple[str, list[tuple[int, int]]]:
     """The rendered prompt with THINK_TAGS' marks turned back into the tags' text, and the (start, end) spans of those
     tags in it: the server encodes them as ordinary text (the tokenizer's encode_plain_spans)."""
-    marks = THINK_MARKS if tags is LITERAL_TAGS else {v: k for k, v in tags.items()}
-    mark_re = _THINK_MARK_RE if tags is LITERAL_TAGS else re.compile(_any_of(marks))
+    marks, mark_re = (THINK_MARKS, _THINK_MARK_RE) if tags is LITERAL_TAGS else \
+        (tags if isinstance(tags, LiteralTags) else LiteralTags(tags)).marks
     out, spans, pos, n = [], [], 0, 0
     for m in mark_re.finditer(prompt):
         out.append(prompt[pos:m.start()])
