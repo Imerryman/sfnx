@@ -363,6 +363,7 @@ std::shared_ptr<Runtime> make_runtime(const Gguf& g, int prefix) {
     const int prompt_rows = prompt_width_option(NCARD == 6 && cpu_pool && !prefix);
     const bool pipeline = prompt_pipeline_option(NCARD == 6 && cpu_pool && !prefix);
     const bool pack8 = pack8_option(cpu_pool && !prefix, std::getenv("FNX_DS41_PREFILL"));
+    const bool trace_cold_rows = cold_rows_option(cpu_pool && !prefix);
     const int tile = routed_tile_from_env(cpu_pool && !prefix);
     const bool index_prefix = ds41_attn::index_prefix_option();
     const bool index_warp = ds41_attn::index_warp_option();
@@ -477,7 +478,7 @@ std::shared_ptr<Runtime> make_runtime(const Gguf& g, int prefix) {
         throw std::runtime_error("ds41: insufficient MemAvailable for pinned cold backing and 3 GiB reserve");
     std::fprintf(stderr,"ds41: %s cold backing %zu MiB pinned (%zu cold slices a card), cgroup memory.max %s\n",mode.c_str(),total>>20,nc,s.c_str());
     if (cpu_pool) {
-        r->cpu_tier=pool_load(*r,g,pack8);
+        r->cpu_tier=pool_load(*r,g,pack8,trace_cold_rows);
     } else if (r->mode==Backing::RING) {
         r->stager=std::make_unique<ColdStager>(g,r->plan,int(entries),int(threads),size_t(pc_mib)*MiB);
     } else for(int k=0;k<n;++k) {

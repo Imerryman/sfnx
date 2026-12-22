@@ -141,6 +141,7 @@ struct SvcOpts {
     std::vector<float> lim;  // the activation's clamp by layer (one value: every layer)
     static constexpr size_t max_trace_calls = 4096;
     size_t trace_calls = 0;  // keep this many recent successful dispatches; zero disables the trace
+    bool trace_cold_rows = false;  // additionally retain validated expert IDs and row membership
 };
 class MbService {
 public:
@@ -184,11 +185,17 @@ public:
         int box, slot, layer, width, cold_entries, expert_rows, jobs;
         double dispatch_us, mailbox_us;
     };
+    struct ColdRows {
+        int expert;
+        uint32_t mask;  // bit t for each row t of this expert in the published mailbox
+    };
     struct Trace {
         Stats stats;
         size_t capacity;
         uint64_t first, end;
         std::vector<Call> calls;
+        // Either empty or exactly cold_entries records per call, in copied request order.
+        std::vector<ColdRows> cold;
         std::string report(uint64_t epoch, uint64_t begin, const Stats& before) const;
     };
     Trace trace_since(uint64_t begin) const;
@@ -207,6 +214,7 @@ private:
     bool woken_ = false;
     Stats st_;
     std::vector<Call> trace_;
+    std::vector<ColdRows> cold_trace_;  // same ring and mutex, ent_copy_.size() entries per slot
     uint64_t trace_end_ = 0;
     TraceCursor trace_cursor_locked() const;
     std::vector<int> slots_;

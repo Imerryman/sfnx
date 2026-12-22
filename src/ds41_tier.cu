@@ -100,7 +100,7 @@ struct CpuTier {
     }
     void start(){std::vector<cpu::MbService::Box> boxes;for(auto& s:stage)boxes.push_back({s.box,s.L});service=std::make_unique<cpu::MbService>(*pool,boxes,so);}
 };
-std::shared_ptr<CpuTier> pool_load(Runtime& rt,const Gguf& g,bool pack8){
+std::shared_ptr<CpuTier> pool_load(Runtime& rt,const Gguf& g,bool pack8,bool trace_cold_rows){
     auto t=std::make_shared<CpuTier>(rt);
     const auto trace_calls = env_int("FNX_DS41_CPU_TRACE_CALLS", 0);
     if (trace_calls < 0 || trace_calls > static_cast<long long>(cpu::SvcOpts::max_trace_calls))
@@ -112,6 +112,11 @@ std::shared_ptr<CpuTier> pool_load(Runtime& rt,const Gguf& g,bool pack8){
     const auto admit = env_int("FNX_TIER_ADMIT", 1);
     if (admit != 0 && admit != 1) throw std::runtime_error("FNX_TIER_ADMIT: 0 or 1");
     if (pack8 && admit) throw std::runtime_error("ds41 pool: cannot migrate packed experts");
+    if (trace_cold_rows && (admit || !t->so.trace_calls))
+        throw std::runtime_error("ds41 pool: cold row trace requires frozen placement and a call ring");
+    t->so.trace_cold_rows = trace_cold_rows;
+    if (trace_cold_rows)
+        std::fprintf(stderr,"ds41 pool: trace_cold_rows=1 capacity=%zu\n", t->so.trace_calls);
     const size_t staging_bytes = admit && ho.inflight ? Migration::bytes_for(rt.plan.model) : 0;
     auto topo=cpu::topology();std::vector<int> nodes;
     if(const char* text=std::getenv("FNX_CPU_POOL_NODES")){std::stringstream in(text);std::string s;while(std::getline(in,s,',')){size_t n=0;int v=std::stoi(s,&n);if(n!=s.size()||!topo.has_node(v)||!topo.mem_ok(v))throw std::runtime_error("ds41 pool: invalid NUMA node");nodes.push_back(v);}}

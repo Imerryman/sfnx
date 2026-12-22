@@ -1299,6 +1299,63 @@ void test_service_trace(int node) {
         else ok("service trace default off, mailbox answer bit for bit");
     }
     so.trace_calls = 2;
+    {
+        auto opt = so;
+        opt.trace_cold_rows = true;
+        for (int max_ent : {8, 193}) {
+            auto bad = opt;
+            auto size = layout;
+            size.max_ent = max_ent;
+            if (max_ent == 8) bad.trace_calls = 0;
+            Mem buf(size.bytes());
+            try {
+                MbService invalid(pool, {{buf.p, size}}, bad);
+                fail("service accepted unbounded or missing cold row ring");
+            } catch (const std::runtime_error& e) {
+                if (std::string(e.what()).find("cold row tracing") == std::string::npos) throw;
+            }
+        }
+        auto large = layout;
+        large.max_ent = 192;
+        Mem b0(large.bytes()), b1(layout.bytes());
+        MbService traced(pool, {{b0.p,large},{b1.p,layout}}, opt);
+        const FakeDevice left{large,b0.p}, right{layout,b1.p};
+        const TB full = make_batch(model, r, 0, 32, {32,9,1}, "cold masks including row 31");
+        dispatch(left, 64, full);
+        const auto saved = traced.trace_since(0);
+        dispatch(right, 64, wide);
+        dispatch(left, 128, small);  // same mailbox slot and ring index as full
+        right.publish(128, 2, small.T, small.xq.data(), small.ent.data(), 1);
+        uint32_t err = 0;
+        if (right.wait(128, 5000000000ull, now_ns, &err) != FakeDevice::ABORTED || err != MB_ERR_LAYER)
+            fail("cold rows expected refusal");
+        const auto now = traced.trace_since(0);
+        const auto last = traced.trace_since(2);
+        auto verify = [](const MbService::Trace& trace, const std::vector<const TB*>& batches) {
+            size_t k = 0;
+            if (trace.calls.size() != batches.size()) return false;
+            for (const auto* batch : batches) for (const auto& e : batch->ent) {
+                uint64_t bits = 0;
+                for (int j = 0; j < e.n; ++j) bits += uint64_t(1) << e.row[j];
+                if (k >= trace.cold.size() || trace.cold[k].expert != e.expert || trace.cold[k].mask != bits) return false;
+                ++k;
+            }
+            return k == trace.cold.size();
+        };
+        const auto saved_text = saved.report(3,0,{});
+        const auto output = now.report(3,0,{});
+        if (now.stats.aborted != 1 || now.first != 1 || now.end != 3 || !verify(saved,{&full}) ||
+            !verify(now,{&wide,&small}) || !verify(last,{&small}) || !verify(traced.trace_since(3),{}) ||
+            saved_text.find("ds41_cpu_cold_rows_v1 epoch=3 index=0 stage=0 seq=64 layer=0 width=32 entries=" +
+                            std::to_string(full.ent[0].expert) + ":4294967295,") == std::string::npos ||
+            output.find("ds41_cpu_cold_rows_v1 epoch=3 index=1 stage=1 seq=64 layer=0 width=6 entries=") == std::string::npos ||
+            output.find("ds41_cpu_cold_rows_v1 epoch=3 index=2 stage=0 seq=128 layer=0 width=1 entries=" +
+                        std::to_string(small.ent[0].expert) + ":1") == std::string::npos)
+            fail("cold row masks, high bit, request reuse, snapshot, overwrite, two boxes or refusal");
+        else ok("cold row masks, high bit, request reuse, snapshot, overwrite, two boxes and refusal");
+        std::puts(saved_text.c_str());
+        std::puts(output.c_str());
+    }
     Mem m0(layout.bytes()), m1(layout.bytes());
     const FakeDevice d0{layout, m0.p}, d1{layout, m1.p};
     auto svc = std::make_unique<MbService>(pool, std::vector<MbService::Box>{{m0.p, layout}, {m1.p, layout}}, so);
@@ -1321,6 +1378,8 @@ void test_service_trace(int node) {
         fail("service trace expected layer refusal");
     const auto total = svc->trace_since(0);
     const auto delta = svc->trace_since(first.end);
+    if (!total.cold.empty() || total.report(0,0,{}).find("ds41_cpu_cold_rows_v1") != std::string::npos)
+        fail("ordinary trace included cold rows");
     if (total.first != 1 || total.end != 3 || total.calls.size() != 2 || total.capacity != 2 || delta.first != 1 ||
         delta.end != 3 || delta.calls.size() != 2 || total.stats.requests != 3 || total.stats.aborted != 1 ||
         total.stats.entries != 4 || total.stats.rows != 11) fail("service trace bounded counts");
