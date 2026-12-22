@@ -63,6 +63,44 @@ void test_masked_prefix() {
         }
 }
 
+// Lists as long as a context, against the kernel that reads them whole for every bit: scores as they come, by the thousand alike (more of
+// them than a thinned list has room for), all alike, few that count at all, and most below zero.
+void test_long() {
+    for (const int stride : {8200, 65536, 131072, 262144}) {
+        const int N = stride, T = 9;
+        std::mt19937 rng(stride);
+        auto s = randoms(size_t(N) * T);
+        std::vector<int> n(T, N);
+        n[7] = 8192, n[8] = 8193;
+        for (int j = 0; j < N; ++j) {
+            s[size_t(1) * N + j] = float(rng() % 7);
+            s[size_t(2) * N + j] = 1.f;
+            s[size_t(3) * N + j] = rng() % 300 ? -INFINITY : s[size_t(3) * N + j];
+            s[size_t(4) * N + j] = -INFINITY;
+            s[size_t(5) * N + j] = j % 1000 == 3 ? 1e-30f * float(j) : -std::fabs(s[size_t(5) * N + j]);
+            s[size_t(6) * N + j] = std::ldexp(1.f + float(j % 64) / 64, -int(rng() % 40));
+        }
+        s[N - 1] = INFINITY;
+        Buf<float> ds(s);
+        Buf<int> dn(n);
+        Buf<char> scratch(size_t(T) * da::PICK_SCRATCH);
+        for (const int k : {512, 2048}) {
+            Buf<int> whole(size_t(T) * k), thinned(size_t(T) * k), plain(size_t(T) * k);
+            da::set_pick(false);
+            da::top(ds.p, nullptr, dn.p, N, k, whole.p, T, 0);
+            da::set_pick(true);
+            da::top(ds.p, nullptr, dn.p, N, k, thinned.p, T, 0, false, scratch.p);
+            da::top(ds.p, nullptr, dn.p, N, k, plain.p, T, 0);
+            const auto w = whole.get(), a = thinned.get(), b = plain.get();
+            for (int t = 0; t < T; ++t) {
+                require(std::equal(w.begin() + t * k, w.begin() + (t + 1) * k, a.begin() + t * k), "a thinned list's picks");
+                require(std::equal(w.begin() + t * k, w.begin() + (t + 1) * k, b.begin() + t * k), "a long list's picks, digit by digit");
+            }
+        }
+    }
+    std::cout << "lists up to 262,144: thinned and whole, ties, few valid, negative PASS\n";
+}
+
 void test_candidates(bool prefix, bool grid) {
     constexpr int N = 18008, B = N / 8, T = 2;
     auto s = randoms(N * T);
@@ -158,11 +196,16 @@ void test_candidates_clamped() {
 int main() {
     try {
         da::init();
-        test_top();
-        test_masked_prefix();
-        for (bool prefix : {false, true})
-            for (bool grid : {false, true}) test_candidates(prefix, grid);
-        test_candidates_clamped();
+        for (const bool pick : {false, true}) {
+            da::set_pick(pick);
+            std::cout << (pick ? "== FNX_DS41_TOP_FAST\n" : "== the first kernel\n");
+            test_top();
+            test_masked_prefix();
+            for (bool prefix : {false, true})
+                for (bool grid : {false, true}) test_candidates(prefix, grid);
+            test_candidates_clamped();
+        }
+        test_long();
         check(cudaDeviceSynchronize());
         std::cout << "ds41_top_test: PASS\n";
         return 0;

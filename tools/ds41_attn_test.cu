@@ -688,6 +688,40 @@ void speed() {
             std::cout << line << buf << "\n";
         }
 }
+// What a window's index costs as the context grows: scores and picks of a source layer, 1 and 6 rows (printed, not checked)
+void depth() {
+    constexpr int CTX = 262144, PAGES = CTX / 256;
+    std::mt19937 rng(6);
+    std::vector<da::IndexKey> k(CTX);
+    for (auto& x : k) { for (auto& v : x.code) v = rng(); for (auto& v : x.scale) v = 124 + rng() % 4; }
+    Buf<da::IndexKey> kk(k);
+    std::vector<da::IndexKey*> kp(PAGES);
+    for (int j = 0; j < PAGES; ++j) kp[j] = kk.p + j * 256;
+    Buf<da::IndexKey*> dk(kp);
+    for (const int pos : {2100, 16000, 66000, 133000, 262000})
+        for (const int T : {1, 6}) {
+            std::vector<da::Row> rows(T);
+            std::vector<int> n(T);
+            for (int t = 0; t < T; ++t) rows[t] = {pos + t, nullptr, nullptr, nullptr, nullptr, dk.p}, n[t] = pos + t + 1;
+            Buf<da::Row> rr(rows);
+            Buf<int> nn(n), picks(T * 512);
+            Buf<char> scratch(size_t(T) * da::PICK_SCRATCH);
+            auto iq = randoms(size_t(T) * 4096), iw = randoms(size_t(T) * 32, .1);
+            dr::round_activation(iq.data(), int(iq.size()), dr::Round::IndexFP4);
+            Buf<float> diq(iq), diw(iw), scores(size_t(T) * CTX);
+            const double sc = graph_us([&](cudaStream_t st) { da::index_scores(diq.p, diw.p, rr.p, 1, nullptr, nullptr, scores.p, CTX, T, st); });
+            da::set_pick(false);
+            const double tp = graph_us([&](cudaStream_t st) { da::top(scores.p, nullptr, nn.p, CTX, 512, picks.p, T, st, true); });
+            const auto first = picks.get();
+            da::set_pick(true);
+            const double tf = graph_us([&](cudaStream_t st) { da::top(scores.p, nullptr, nn.p, CTX, 512, picks.p, T, st, true, scratch.p); });
+            require(first == picks.get(), "the two ways to pick");
+            da::set_pick(false);
+            char buf[200];
+            std::snprintf(buf, sizeof buf, "  %6d rows seen, T=%d: scores %.0f us, picks %.0f, with FNX_DS41_TOP_FAST %.0f\n", pos, T, sc, tp, tf);
+            std::cout << buf;
+        }
+}
 int main() {
     try {
         bool rejected = false;
@@ -712,6 +746,7 @@ int main() {
             stale_selection(2);
             speed();
         }
+        depth();
         check(cudaDeviceSynchronize());
         std::cout << "ds41_attn_test: PASS\n";
         return 0;

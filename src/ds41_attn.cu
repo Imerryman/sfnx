@@ -3,6 +3,8 @@
 #include "ds41_index_prefix.hpp"
 #include "ds41_score_grid.hpp"
 #include "ds41_attn_tree.hpp"
+#include <cuda_fp16.h>
+#include <mma.h>
 #include <atomic>
 #include <cmath>
 #include <climits>
@@ -544,10 +546,14 @@ __global__ void k_merge(const float* part, const float* sinks, float* out, int h
         out[(size_t(t) * heads + h) * 512 + d + 128 * k] = acc[k] / den;
 }
 #include "ds41_attn_fast.cuh"
-std::atomic<bool> fast_{false};
+#include "ds41_attn_mma.cuh"
+#include "ds41_pick.cuh"
+std::atomic<bool> fast_{false}, pick_{false}, mma_{false};
 } // namespace
 void set_fast(bool on) { fast_.store(on, std::memory_order_release); }
 bool fast() { return fast_.load(std::memory_order_acquire); }
+void set_mma(bool on) { mma_.store(on, std::memory_order_release); }
+void set_pick(bool on) { pick_.store(on, std::memory_order_release); }
 void init() {
     int d = device();
     float f[64];
@@ -560,6 +566,9 @@ void init() {
     ck(cudaMemcpyToSymbol(frequencies, f, sizeof(f)));
     ck(cudaFuncSetAttribute(k_top<false>, cudaFuncAttributeMaxDynamicSharedMemorySize, 65536));
     ck(cudaFuncSetAttribute(k_top<true>, cudaFuncAttributeMaxDynamicSharedMemorySize, 65536));
+    ck(cudaFuncSetAttribute(k_pick, cudaFuncAttributeMaxDynamicSharedMemorySize, 65536));
+    ck(cudaFuncSetAttribute(k_attn_tiles<false>, cudaFuncAttributeMaxDynamicSharedMemorySize, int(BA_SMEM)));
+    ck(cudaFuncSetAttribute(k_attn_tiles<true>, cudaFuncAttributeMaxDynamicSharedMemorySize, int(BA_SMEM)));
     initialized[d].store(true, std::memory_order_release);
 }
 void linear(const float* x, const float* w, float* y, int in, int out, int T, cudaStream_t s) {
@@ -650,10 +659,22 @@ void index_scores(const float* q, const float* w, const Row* r, int ratio, const
         k_scores<<<dim3(stride, T), 128, 0, s>>>(q, w, r, ratio, ids, n, scores, stride);
     launched();
 }
-void top(const float* scores, const int* ids, const int* n, int stride, int k, int* out, int T, cudaStream_t s, bool prefix) {
+void top(const float* scores, const int* ids, const int* n, int stride, int k, int* out, int T, cudaStream_t s, bool prefix, void* scratch) {
     shape(T);
     need(k > 0 && k <= 2048 && stride > 0, "ds41 top geometry");
     ready();
+    if (pick_.load(std::memory_order_acquire)) {
+        if (ids || stride <= PICK_KEYS) scratch = nullptr;
+        if (scratch) {
+            const int width = std::max(4096, (stride + PICK_BLOCKS - 1) / PICK_BLOCKS);
+            const dim3 grid((stride + width - 1) / width, T);
+            k_pick_best<<<grid, 256, 0, s>>>(scores, n, stride, width, scratch);
+            k_pick_count<<<grid, 256, 0, s>>>(scores, n, stride, width, scratch);
+            k_pick_keep<<<grid, 256, 0, s>>>(scores, n, stride, width, k, scratch);
+        }
+        k_pick<<<T, 256, PICK_KEYS * sizeof(unsigned long long), s>>>(scores, ids, n, stride, k, out, scratch);
+        return launched();
+    }
     if (prefix) k_top<true><<<T, 256, 65536, s>>>(scores, ids, n, stride, k, out);
     else k_top<false><<<T, 256, 65536, s>>>(scores, ids, n, stride, k, out);
     launched();
@@ -678,7 +699,10 @@ void attention(const float* q, const float* sink, const Row* r, int slots, int r
     need(slots >= 256 && ratio >= 0 && ratio <= 2 && (!ratio || sel), "ds41 attention storage/ratio");
     if (fast()) {
         const int w = af_window(0), splits = w + (ratio ? AF_PICKS : 0);
-        k_attn_fast<<<dim3(T, groups, splits), AF_THREADS, 0, s>>>(q, r, slots, ratio, sel, part, groups * 8, 0, w);
+        if (mma_.load(std::memory_order_acquire) && groups * 8 % BA_HEADS == 0)
+            k_attn_tiles<true><<<dim3(T, groups * 8 / BA_HEADS, splits), BA_THREADS, BA_SMEM, s>>>(q, r, slots, ratio, sel, nullptr, part, groups * 8, w);
+        else
+            k_attn_fast<<<dim3(T, groups, splits), AF_THREADS, 0, s>>>(q, r, slots, ratio, sel, part, groups * 8, 0, w);
         k_merge_fast<<<dim3(T, groups * 8), 128, 0, s>>>(part, sink, out, groups * 8, splits);
         return launched();
     }

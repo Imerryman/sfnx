@@ -30,6 +30,12 @@ Engine::Engine(Model& m,int max_ctx,int lanes):m_(m),max_ctx_(max_ctx){
     const auto fast=env_int("FNX_DS41_ATTN_FAST",0);
     if(fast!=0&&fast!=1)throw std::runtime_error("FNX_DS41_ATTN_FAST: 0 or 1");
     ds41_attn::set_fast(fast!=0);
+    const auto mma=env_int("FNX_DS41_ATTN_MMA",0);
+    if((mma!=0&&mma!=1)||(mma&&!fast))throw std::runtime_error("FNX_DS41_ATTN_MMA: 0 or 1, with FNX_DS41_ATTN_FAST=1");
+    ds41_attn::set_mma(mma!=0);
+    const auto top=env_int("FNX_DS41_TOP_FAST",0);
+    if(top!=0&&top!=1)throw std::runtime_error("FNX_DS41_TOP_FAST: 0 or 1");
+    ds41_attn::set_pick(top!=0);
     const auto dense=env_int("FNX_DS41_DENSE_FAST",0);
     if(dense!=0&&dense!=1)throw std::runtime_error("FNX_DS41_DENSE_FAST: 0 or 1");
     m.ds41_rt->dense_fast=dense!=0;
