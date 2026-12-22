@@ -1,0 +1,98 @@
+{
+ "about": "the draft layer's experts as Q4_0 from the BF16 checkpoint (data/mtp-q4, made by tools/mtp_experts.py) against Strata's Q2_0, on six cards and four; and a sampled reply's drafts drawn sharper than the reply",
+ "order": [
+  "six-q2",
+  "six-q4",
+  "six-q4-half",
+  "six-q4-argmax",
+  "six-q4",
+  "six-q2",
+  "four-q2",
+  "four-q4"
+ ],
+ "layouts": {
+  "six-q2": {
+   "serve": "sfnx-6card.json",
+   "env": {
+    "FNX_DECODE_TIMING": "1"
+   },
+   "tests": [
+    "solo",
+    "seeds",
+    "lanes"
+   ]
+  },
+  "six-q4": {
+   "serve": "sfnx-6card.json",
+   "env": {
+    "FNX_DECODE_TIMING": "1",
+    "FNX_MTP_EXPERTS": "q4_0"
+   },
+   "tests": [
+    "solo",
+    "seeds",
+    "lanes"
+   ],
+   "draft": "data/mtp-q4",
+   "env2": {
+    "FNX_MTP_EXPERTS": "q4_0"
+   }
+  },
+  "six-q4-half": {
+   "serve": "sfnx-6card.json",
+   "env": {
+    "FNX_DECODE_TIMING": "1",
+    "FNX_DRAFT_SAMPLE": "0.5",
+    "FNX_MTP_EXPERTS": "q4_0"
+   },
+   "tests": [
+    "seeds",
+    "mixed6"
+   ],
+   "draft": "data/mtp-q4",
+   "env2": {
+    "FNX_MTP_EXPERTS": "q4_0"
+   }
+  },
+  "six-q4-argmax": {
+   "serve": "sfnx-6card.json",
+   "env": {
+    "FNX_DECODE_TIMING": "1",
+    "FNX_DRAFT_SAMPLE": "0",
+    "FNX_MTP_EXPERTS": "q4_0"
+   },
+   "tests": [
+    "seeds",
+    "mixed6"
+   ],
+   "draft": "data/mtp-q4",
+   "env2": {
+    "FNX_MTP_EXPERTS": "q4_0"
+   }
+  },
+  "four-q2": {
+   "cards": 4,
+   "env": {
+    "FNX_DECODE_TIMING": "1"
+   },
+   "tests": [
+    "solo",
+    "seeds",
+    "lanes"
+   ]
+  },
+  "four-q4": {
+   "cards": 4,
+   "env": {
+    "FNX_DECODE_TIMING": "1",
+    "FNX_MTP_EXPERTS": "q4_0"
+   },
+   "tests": [
+    "solo",
+    "seeds",
+    "lanes"
+   ],
+   "draft": "data/mtp-q4"
+  }
+ }
+}
