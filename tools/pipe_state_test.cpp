@@ -57,7 +57,12 @@ int main() {
                     check(state.total()>129 && state.total()<=130,"saved-state cache budget boundary");
                     Engine::SeqState checkpoint;
                     checkpoint.bytes={2,3};
-                    pipe_save_remote(remote,checkpoint,false,1);
+                    bool meanwhile=false;   // the other process's half is saved while this one copies its own
+                    pipe_save_remote(remote,checkpoint,false,1,[&] {
+                        const PipeHdr* h=remote->chan.hdr();
+                        for(int i=0;i<2000 && !meanwhile;++i) { usleep(1000); meanwhile=pipe_ld(&h->res_w)!=pipe_ld(&h->res_r); }
+                    });
+                    check(meanwhile,"the last stage waited for the first's copy before its own");
                     check(checkpoint.remote_id!=state.remote_id && checkpoint.total()==25,"checkpoint transaction/accounting");
                 } catch(const std::exception& ex) {
                     if(mode==0) throw;

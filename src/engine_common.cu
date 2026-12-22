@@ -7,6 +7,7 @@
 #include "xs_units.hpp"
 
 #include <cuda_runtime.h>
+#include <sys/mman.h>
 
 #include <algorithm>
 #include <chrono>
@@ -588,6 +589,16 @@ void each_card_thread(int n, const std::function<void(int)>& f) {
         if (e) std::rethrow_exception(e);
 }
 
+// a saved state's host memory, in 2 MiB pages where the kernel gives them on request: touched for the first time in 4 KiB
+// ones, a state of 275 MB took ~1 GB/s to copy
+static void* state_alloc(size_t n) {
+    constexpr size_t BIG = (size_t) 2 << 20;
+    const size_t page = n >= 4 * BIG ? BIG : 4096, bytes = (n + page - 1) / page * page;
+    void* p = std::aligned_alloc(page, bytes);
+    if (p && page == BIG) (void) madvise(p, bytes, MADV_HUGEPAGE);
+    return p;
+}
+
 std::shared_ptr<Engine::SeqState> Engine::save_state(bool kv) {
     if (rec_on()) rec_line("X");
     if (!pending_.empty() || !rows_pending_.lanes.empty() || sync_rows_ || stage_busy()) throw std::runtime_error("save_state: a window is not committed");
@@ -605,18 +616,22 @@ std::shared_ptr<Engine::SeqState> Engine::save_state(bool kv) {
         pieces[(size_t) c] = state_pieces(*cb_[c], m_.cards[c], mtp_here(), pos_, kv, half, lanes_[(size_t) cur_].pages);
         size_t n = 0;
         for (const auto& p : pieces[(size_t) c]) n += p.second;
-        s->host[c] = std::aligned_alloc(4096, (n + 4095) / 4096 * 4096);
+        s->host[c] = state_alloc(n);
         if (!s->host[c])
             throw std::runtime_error("save_state: host memory for " + std::to_string(n >> 20) + " MiB (" + std::to_string(host_available_mib()) +
                                      " MiB available)");
         s->bytes[c] = n;
     }
-    each_card_thread(NCARD, [&](int c) {
-        ck(cudaSetDevice(cb_[c]->dev), "set");
-        stage_copy(*cb_[c], pieces[(size_t) c], (char*) s->host[c], s->bytes[c], true);
-    });
+    const auto copy = [&] {
+        each_card_thread(NCARD, [&](int c) {
+            ck(cudaSetDevice(cb_[c]->dev), "set");
+            stage_copy(*cb_[c], pieces[(size_t) c], (char*) s->host[c], s->bytes[c], true);
+        });
+    };
     if (remote_next()) {   // ds41 WP5b: the last stage's process keeps its layers' part under an id (freed with s)
-        pipe_save_remote(remote_, *s, kv);
+        pipe_save_remote(remote_, *s, kv, 60, copy);
+    } else {
+        copy();
     }
     return s;
 }
@@ -639,6 +654,11 @@ void Engine::load_state(const SeqState& s) {
         for (const auto& p : pieces[(size_t) c]) n += p.second;
         if (n != s.bytes[c]) throw std::runtime_error("load_state: a state saved with another layout");
     }
+    if (remote_next()) {   // ds41 WP5b: the last stage's process loads its part (kept under the state's id) meanwhile
+        PipeMsg m;
+        m.put_u64(s.remote_id);
+        remote_->post(PK_LOAD, m);
+    }
     each_card_thread(NCARD, [&](int c) {
         ck(cudaSetDevice(cb_[c]->dev), "set");
         stage_copy(*cb_[c], pieces[(size_t) c], (char*) s.host[c], s.bytes[c], false);
@@ -653,11 +673,6 @@ void Engine::load_state(const SeqState& s) {
         free_pages_.insert(free_pages_.end(), L.pages.begin() + (long) keep, L.pages.end());
         L.pages.resize(keep);
         std::sort(free_pages_.begin(), free_pages_.end(), std::greater<int>());
-    }
-    if (remote_next()) {   // ds41 WP5b: the last stage's process loads its part (kept under the state's id)
-        PipeMsg m;
-        m.put_u64(s.remote_id);
-        remote_->post(PK_LOAD, m);
     }
 }
 
