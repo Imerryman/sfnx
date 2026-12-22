@@ -342,7 +342,7 @@ def main():
         if bad: line += f"; FIRST ERROR {bad[0]['who']} {bad[0]['error'][:200]}"
         print(line, flush=True)
         with open(out / "summary.txt", "a") as f: f.write(line + "\n")
-        if bad and p.startswith("open"): break
+        if bad and (p.startswith("open") or any("engine" in r["error"] for r in bad)): break   # nothing to go on from; the front end starts a dead one again, for nobody
     if yielded: print(f"{a.label}: gave the cards up before {p}", flush=True)
     sys.exit(3 if failed else 0)
 
