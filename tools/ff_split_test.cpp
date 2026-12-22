@@ -64,6 +64,8 @@ int main() {
             unsetenv("FNX_STAGES");
             unsetenv("FNX_LAYERS");
             unsetenv("FNX_PIPE_SHM");
+            unsetenv("FNX_ARENA");
+            unsetenv("FNX_EXPERT_RAM_GIB");
             if(side) {
                 setenv("FNX_PIPE_SHM","/dev/shm/ff_split_config_test",1);
                 setenv("FNX_LAYERS",(side==1 ? "0,34" : "34,"+std::to_string(NL)).c_str(),1);
@@ -71,7 +73,11 @@ int main() {
             const auto e=split_env(8192,6,true);
             const bool ok=e.max_ctx==8192 && e.lanes==6 && e.layer_lo==(side==2 ? 34 : 0) &&
                 e.layer_hi==(side==1 ? 34 : NL) && e.head==(side!=1);
-            _exit(ok ? 0 : 1);
+            // unset, one process lends and keeps its coldest 3 GiB (Flash-Next's prod); a stage has neither
+            const bool def=e.lends==!side && e.ram_gib==(side || FNX_35B ? 0 : 3);
+            setenv("FNX_ARENA",side ? "1" : "0",1);
+            const bool asked=split_env(8192,6,true).lends==(side!=0);
+            _exit(ok && def && asked ? 0 : 1);
         }
         int status=0;
         check(pid>0 && waitpid(pid,&status,0)==pid && WIFEXITED(status) && WEXITSTATUS(status)==0,"split_env derives real process layer/head ownership");
@@ -121,11 +127,26 @@ int main() {
             check(base.page_bytes == 718848 && base.kv_min_pages == 1367 + 5 * 81,
                   "stages off retain the original auto planner minimum");
         }
+        // a stage that lends (FNX_ARENA=1 with two processes) needs only the smallest own pool beside its experts, as one
+        // process does: the pool grows into their slots past it
+        for (const int cut : {34, 38}) {
+            SplitEnv first = full, last = full;
+            first.layer_hi = last.layer_lo = cut;
+            first.head = false;
+            for (auto stage : {first, last}) {
+                check(ff_split_budget(empty, avail, stage).kv_min_pages == 1367 + 5 * split_lane_block_pages(stage),
+                      "a lending stage reserves the context's pages and its lanes' blocks");
+                stage.kv_min_positions = 1048576;
+                check(ff_split_budget(empty, avail, stage).kv_min_pages == 5463 + 5 * split_lane_block_pages(stage),
+                      "and the pages asked for");
+            }
+        }
         for (bool q8 : {false, true}) {
             SplitEnv first = full, last = full;
             first.layer_hi = last.layer_lo = 34;
             first.head = false;
             first.q8 = last.q8 = q8;
+            first.lends = last.lends = false;
             for (auto stage : {first, last}) {
                 const auto cost = ff_split_budget(empty, avail, stage);
                 const int ctx = cost.kv_min_pages - 5 * split_lane_block_pages(stage);

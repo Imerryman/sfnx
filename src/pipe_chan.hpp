@@ -31,7 +31,7 @@
 namespace fnx {
 
 constexpr uint64_t PIPE_SHM_MAGIC = 0x3270'6970'786e'6673ull;   // "sfnxpip2", little-endian
-constexpr uint32_t PIPE_SHM_VERSION = 2;
+constexpr uint32_t PIPE_SHM_VERSION = 3;
 
 // the command and result kinds (tools/sfnx_stage.cpp carries the commands out)
 enum PipeKind : uint32_t {
@@ -54,6 +54,7 @@ enum PipeKind : uint32_t {
     PK_STOP,           // the first stage's process is done: exit
     PK_ENGINE,         // an engine: max_ctx, lanes, the first's last layer + 1, its prompt chunk rows -> PK_READY
     PK_END,            // that engine is gone
+    PK_RECLAIM,        // arena_reclaim(hold_s): the last lends its own experts, by the same lanes' pages (version 3)
     // results
     PK_TOKENS = 64,
     PK_DRAFTED,

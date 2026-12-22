@@ -134,7 +134,7 @@ public:
     std::function<void(int lane, int pages)> on_pool_short;
     // FNX_ARENA: the K/V pool's top (pages [0, w) are K/V); slots go back to the experts once the pages at the top are
     // free and no lend came in the last hold_s seconds (the top falls to the highest page in use); the slots each card
-    // lends now
+    // lends now, then (two processes) 1 while the last stage's may be lending: arena_reclaim asks it too
     int arena_pages() const { return arena_w_; }
     void arena_reclaim(double hold_s = 30.0);
     void arena_churn();   // FNX_ARENA_CHURN=1: a lend and a give-back before every window (a test)
@@ -172,7 +172,7 @@ public:
     // window's hand-off number (its window must be the one the first numbered so), and a prompt read in the first's
     // chunks (pass by pass, each chunk's rows) with each chunk's rows from the prompt link
     void pipe_expect(unsigned seq) { expect_seq_ = seq; }
-    std::vector<int> pipe_ready() const { return {ready_pages_, lane_block_pages(), pf_c_}; }   // PK_READY's numbers
+    std::vector<int> pipe_ready() const { return {ready_pages_, lane_block_pages(), pf_c_, ready_own_}; }   // PK_READY's numbers
     void prefill_in(const std::vector<int>& tokens, int after, const std::vector<std::vector<int>>& passes);
     // ---- end ds41 WP5b
     // ---- end pipeline stages
@@ -332,7 +332,9 @@ private:
     bool cache_live() const {   // any card's: with per-card residency card 0 can hold every expert while others miss
         for (const CardW& w : m_.cards) {
             const ExpertCache& ec = w.ec;
-            if (ec.n_slots && (!arena_cap_ || !ec.arena_full || arena_w_ > arena_base_)) return true;
+            int every = 0;   // the process's experts: a pipeline stage's layers alone have a pool
+            for (int l = 0; l < NL; ++l) every += ec.pool_of[l] >= 0 ? NEXP : 0;
+            if (ec.n_slots && (ec.n_slots != every || arena_w_ > arena_base_)) return true;
         }
         return false;
     }
@@ -401,9 +403,13 @@ private:
     std::shared_ptr<PipeRemote> remote_;
     unsigned expect_seq_ = 0;
     void remote_open();                         // the file made (first) or taken over (last), the links, hello / ready
-    void remote_ready(int ctx_pages);           // the first waits for the last's engine; each process's context pages
+    void remote_ready(int cap, int own);        // the first waits for the last's engine; the lanes' pages each can hold
     int lanes_param_ = 1;                       // the Engine's lanes argument (the last's engine is made with the same)
-    int ready_pages_ = 0;                       // the last's engine: its pool's context pages (PK_READY)
+    int ready_pages_ = 0, ready_own_ = 0;       // the last's engine: the lanes' pages its pool can hold, and before it lends (PK_READY)
+    int last_own_ = 0;                          // the first: the last's ready_own_
+    bool last_lent_ = false;                    // and whether it may have experts lent (last_lends), since when at the latest
+    std::chrono::steady_clock::time_point last_lend_{};
+    bool last_lends(bool grew);
     int pf_pass() const;                        // the prompt path's chunks a pass, at most (prefill.cu; its link's size)
     void remote_post(uint32_t kind, const std::vector<int>& words = {});
     bool mtp_here() const { return mtp_ && !remote_next(); }   // the draft layer's cards and state are this process's

@@ -68,12 +68,20 @@ on both loaders; each retains its own GPU list and environment. Health requires 
 An unexpected child exit ends the pair and front; the unit supervisor restarts it. Request capture works through
 the same front hooks. Without `stage`, the engine command and environment follow the existing path.
 
-Staged K/V pages contain only local attention layers (and the last process's draft layer). Both fixed pools use
-the position count allowed by the larger stage layout. Auto FF placement reserves the complete expanded pool
-and local lane blocks before placing experts; `FNX_KV_MIN_POSITIONS` cannot lower that fixed allocation's reserve.
-At split 34, context 262144 and six lanes, the int8 page budget is about 781K positions shared across the lanes
-(about 130K each at equal lengths; f16 about 425K aggregate), subject to model load/fit validation. Six simultaneous 262K contexts still
-require two-process arena lending, which is disabled. The host conversation cache does not increase live GPU room.
+Staged K/V pages contain only local attention layers (and the last process's draft layer). `FNX_ARENA=1` in both `env`s
+gives each process the arena ([docs/memory.md](memory.md#the-arena)): its own layers' experts all in VRAM, its pool
+sized by what is left, and more pages lent from their slots as conversations grow. The two count a lane's pages alike,
+and the first's pool takes no more than the last's could, lent ones included. Unset, both pools are fixed: the
+position count the larger stage layout allows (~781K positions at split 34, 262144 context and six lanes, ~130K a lane at
+equal lengths), reserved before the experts are placed, whatever VRAM is left beside it; `FNX_KV_MIN_POSITIONS` cannot
+lower that. The host conversation cache does not increase live GPU room.
+
+`split` decides more than the balance of the two stages: an expert the last stage's cards cannot hold is copied over
+PCIe in every window that picks it, and read in place by prompts under `FNX_PF_STAGE_ROWS`. On 2 x 32 + 2 x 16 GB and
+2 x 16 GB V100s with UD-Q4_K_XL, split 34 leaves 1,600 of the last stage's 7,168 experts in RAM and 36 none (its three
+attention layers and the draft layer then keep the K/V): a code edit 236 against 348 tok/s, the first token after a
+1,024-token prompt 1,400 against 510 ms. A stage leaves no experts in RAM by default (`FNX_EXPERT_RAM_GIB` 0 there, 3 in one
+process).
 
 The front end's own environment (names kept from Strata): `STRATA_API_KEY` and `STRATA_ALLOWED_HOSTS` (as the config's
 keys), `STRATA_DEBUG=1` (each reply's raw text in the journal; the unit sets it), `STRATA_LITERAL_STOP=0` (a stop token

@@ -38,6 +38,7 @@ struct SplitEnv {
     double overhead_mib = 2800;     // FNX_SPLIT_OVERHEAD_MIB
     double block_buf_mib = -1;      // FNX_SPLIT_BLOCK_MIB: the buffers a block adds past its weights; -1: the prompt path's estimate
     bool q8 = true;                 // FNX_KV8
+    bool lends = true;              // the arena: the K/V pool grows into the experts' slots (Model::choose_residency)
     int pf_rows = 4096;             // FNX_PF_ROWS
 };
 
@@ -70,8 +71,10 @@ inline SplitEnv split_env(int max_ctx, int lanes, bool mtp) {
 #if FNX_35B
     e.ram_gib = 0;
 #else
-    e.ram_gib = 3;
+    e.ram_gib = procs() ? 0 : 3;
 #endif
+    if (const char* a = std::getenv("FNX_ARENA")) e.lends = std::strcmp(a, "0") != 0;
+    else e.lends = !procs();
     if (const char* r = std::getenv("FNX_EXPERT_RAM_GIB")) e.ram_gib = std::strcmp(r, "off") ? env_num("FNX_EXPERT_RAM_GIB", 0, 0, 1e6) : 0;
     e.reserve_mib = env_num("FNX_ARENA_RESERVE_MIB", 512, 0, 1 << 20);
     e.overhead_mib = env_num("FNX_SPLIT_OVERHEAD_MIB", e.overhead_mib, 0, 1 << 20);
@@ -167,8 +170,8 @@ inline SplitCost ff_split_budget(const std::map<std::string, Tensor>& tensors, c
     out.page_bytes = split_process_page_bytes(e);
     const long long pos = e.kv_min_positions >= 0 ? e.kv_min_positions : e.max_ctx;
     int ctx_pages = (int) (pos / 192 + 2);
-    if (e.layer_lo != 0 || e.layer_hi != NL) {
-        // Staged engines have no arena: they allocate the whole expanded pool before serving. A smaller
+    if (!e.lends && (e.layer_lo != 0 || e.layer_hi != NL)) {
+        // A staged engine without the arena allocates the whole expanded pool before serving. A smaller
         // FNX_KV_MIN_POSITIONS cannot shrink that allocation. The full-model f16 budget sets the position
         // count through the larger process's slot count; only local slots consume VRAM here.
         const double slot = split_page_bytes(e.q8) / (NL / 4 + 1);

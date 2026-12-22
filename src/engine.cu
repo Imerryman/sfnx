@@ -165,7 +165,6 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
     pf_jobs_ = pf_c_ * TOPK / PF_JOB + NEXP;   // jobs of up to PF_JOB pairs per expert, at most
     set_prompt_rows(pf_c_);
     lanes_param_ = std::max(lanes, 1);   // ds41 WP5b: the last of two processes makes its engine with the same
-    if (procs() && m.arena) throw std::runtime_error("FNX_ARENA: not with two processes (FNX_LAYERS): each pool must hold the context's pages");
     const int extra_pages = (std::max(lanes, 1) - 1) * lane_block_pages();
     // the paged K/V pool: pages for the whole context (one more for the block a position past the last one needs)
     // and the extra lanes' blocks. Keep the full-layer f16 byte budget: int8 rows and process-local slots buy more
@@ -553,7 +552,9 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
             throw std::runtime_error("FNX_RING_TAG_START: want 1.." + std::to_string(TAG_END - 1) + ", got " + std::to_string(v));
         tag_max_ = (unsigned) v;
     }
-    remote_ready(ctx_pages);   // ds41 WP5b: the first of two processes waits for the last's engine
+    // ds41 WP5b: the first of two processes waits for the last's engine. A lane's pages go by its positions, the same
+    // count in both; the lanes' blocks are each process's own
+    remote_ready((m.arena ? arena_cap_ : n_pages) - extra_pages, (m.arena ? arena_base_ : n_pages) - extra_pages);
 }
 
 void Engine::clear_rings() {
@@ -646,6 +647,7 @@ std::vector<int> Engine::arena_lent() const {
     std::vector<int> v;
     if (arena_cap_)
         for (int c = 0; c < NCARD; ++c) v.push_back(arena_slots_for(c, arena_w_));
+    if (last_lent_) v.push_back(1);
     return v;
 }
 
@@ -735,7 +737,27 @@ void Engine::arena_set(int w) {
                  std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
 }
 
+// the last of two processes lends its own experts, by the pages the lanes hold and its own pool's (PK_READY): what the
+// first can tell of it. It lent when they passed its own pages; it may have given back once they were under them, and
+// no lend came, for longer than the hold it is asked with
+bool Engine::last_lends(bool grew) {
+    if (!remote_next() || !arena_cap_) return false;
+    int held = 0;
+    for (const LaneHost& L : lanes_) held += (int) L.pages.size();
+    const auto now = std::chrono::steady_clock::now();
+    if (held > last_own_) last_lent_ = true;
+    if (grew && held > last_own_) last_lend_ = now;
+    return last_lent_;
+}
+
 void Engine::arena_reclaim(double hold_s) {
+    if (last_lends(false)) {
+        PipeMsg m;
+        m.put_f((float) hold_s);
+        remote_->post(PK_RECLAIM, m);
+        // asked again (the server's upkeep) until the hold is surely over there too
+        if (std::chrono::duration<double>(std::chrono::steady_clock::now() - last_lend_).count() > hold_s + 5.0) last_lent_ = false;
+    }
     if (!arena_cap_ || arena_w_ == arena_base_) return;
     if (std::chrono::duration<double>(std::chrono::steady_clock::now() - arena_last_lend_).count() < hold_s) return;
     int top = arena_base_;
@@ -787,6 +809,7 @@ void Engine::ensure_pages_of(int lane, int n_pos) {
         free_pages_.pop_back();
     }
     if (L.pages.size() == had) return;
+    last_lends(true);
     for (CardBuf* b : cb_) {
         ck(cudaSetDevice(b->dev), "set");
         ck(cudaMemcpy(b->lanes[(size_t) lane].pt + had, L.pages.data() + had, (L.pages.size() - had) * sizeof(int), cudaMemcpyHostToDevice),

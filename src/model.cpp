@@ -302,7 +302,9 @@ struct Up {
             c.bytes += (size_t) ec.n[p] * ec.slot_bytes[p];
         }
         ec.n_slots = (int) owner.size();
-        ec.arena_full = arena_score && ec.n_slots == NL * NEXP;
+        int every = 0;   // this process's experts (a pipeline stage holds its own layers' only)
+        for (int l = 0; l < NL; ++l) every += ec.pool_of[l] >= 0 ? NEXP : 0;
+        ec.arena_full = arena_score && ec.n_slots == every;
         std::vector<const char*> epg(hgu), epd(hdn);
         for (int s = 0; s < ec.n_slots; ++s) {
             const int i = owner[(size_t) s], p = ec.pool_of[i / NEXP];
@@ -2544,11 +2546,8 @@ void Model::choose_residency() {
     const char* arena_s = std::getenv("FNX_ARENA");
     if (arena_s && std::strcmp(arena_s, "0") && std::strcmp(arena_s, "1"))
         throw std::runtime_error(std::string("fnx: FNX_ARENA: 0 or 1, not '") + arena_s + "'");
-    arena = !arena_s || !std::strcmp(arena_s, "1");
-    if (procs()) {   // ds41 WP5b: two processes keep their pools alike: no arena lending pages (each pool holds the context's)
-        if (arena_s && !std::strcmp(arena_s, "1")) throw std::runtime_error("fnx: FNX_ARENA=1: not with two processes (FNX_LAYERS)");
-        arena = false;
-    }
+    // two processes (FNX_LAYERS): FNX_ARENA=1 on both, each lending its own layers' experts; unset, each pool is fixed
+    arena = arena_s ? !std::strcmp(arena_s, "1") : !procs();
     const bool cache = !(ram_s && !std::strcmp(ram_s, "off"));
 #if FNX_35B
     // the 35B's experts fit in three cards' VRAM with room to spare (~11 GiB a card at Q8_0, ~7 at UD-Q4_K_XL): none in RAM
@@ -2556,7 +2555,7 @@ void Model::choose_residency() {
     double ram_gib = 0.0;
     const char* prof_name = "/data/expert-routes-35b.bin";
 #else
-    double ram_gib = 3.0;
+    double ram_gib = procs() ? 0.0 : 3.0;   // a stage's cards hold its layers' experts whole (ff_split_gguf.hpp, split_env)
     const char* prof_name = "/data/expert-routes.bin";
 #endif
     if (ram_s && cache) {

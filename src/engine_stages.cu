@@ -199,27 +199,33 @@ void Engine::remote_open() {
 }
 
 // the first of two processes: the last's engine made (FNX_PIPE_WAIT_S, default 1800: at the first engine it loads its
-// model meanwhile), and its pool's context pages at least this one's (else this pool gives up the difference: both take
-// a lane's pages alike, so the last never runs short first). The last's engine: its numbers for the worker's PK_READY
-void Engine::remote_ready(int ctx_pages) {
+// model meanwhile), and room in its pool for the lanes' pages at least this one's (cap: what they can take here, lent
+// ones included; else this pool gives up the difference: both take a lane's pages alike, in the same order, so the last
+// never runs short first). own: the pages before a lend. The last's engine: its numbers for the worker's PK_READY
+void Engine::remote_ready(int cap, int own) {
     if (!procs()) return;
     if (remote_prev()) {
-        ready_pages_ = ctx_pages;
+        ready_pages_ = cap;
+        ready_own_ = own;
         return;
     }
     const long long wait_s = env_int("FNX_PIPE_WAIT_S", 1800);
     std::fprintf(stderr, "fnx: pipeline: waiting for the last stage's engine (FNX_PIPE_WAIT_S %lld)\n", wait_s);
     PipeMsg r = remote_->wait(remote_->ready_cmd, PK_READY, (double) wait_s);
     const int last_pages = r.get(), last_block = r.get(), last_pf = r.get();
+    last_own_ = r.get();
     r.done();
     if (last_pf < pf_c_) throw std::runtime_error("FNX_PF_ROWS: the last stage's prompt chunks are " + std::to_string(last_pf) + " rows, this engine's " + std::to_string(pf_c_));
-    if (last_pages < ctx_pages) {
-        const int cut = std::min((int) free_pages_.size(), ctx_pages - last_pages);
-        free_pages_.erase(free_pages_.begin(), free_pages_.begin() + cut);   // the highest: low pages go first
-        std::fprintf(stderr, "fnx: pipeline: the last stage's pool holds %d context pages, this one %d: %d given up here\n", last_pages, ctx_pages, cut);
+    if (last_pages < cap) {
+        const int cut = cap - last_pages, lend = std::min(cut, arena_cap_ - arena_w_);
+        arena_cap_ -= lend;   // the pages it would lend last, then its own
+        const int kept = std::min((int) free_pages_.size(), cut - lend);
+        free_pages_.erase(free_pages_.begin(), free_pages_.begin() + kept);   // the highest: low pages go first
+        std::fprintf(stderr, "fnx: pipeline: the last stage's pool has room for %d context pages, this one %d: %d given up here\n", last_pages, cap,
+                     lend + kept);
     }
-    std::fprintf(stderr, "fnx: pipeline: the last stage's engine is ready (process %d; a lane's block %d pages there, %d here)\n",
-                 remote_->chan.hdr()->pid[1], last_block, lane_block_pages());
+    std::fprintf(stderr, "fnx: pipeline: the last stage's engine is ready (process %d; a lane's block %d pages there, %d here; %d context pages before it lends)\n",
+                 remote_->chan.hdr()->pid[1], last_block, lane_block_pages(), last_own_);
 }
 
 void Engine::remote_post(uint32_t kind, const std::vector<int>& words) {
@@ -713,7 +719,7 @@ void Engine::stage_drain() {}
 void Engine::stage_commit(StageWin&, const std::vector<int>&) { no_stages(); }
 Engine::StageWin& Engine::stage_win(Ticket) { no_stages(); }
 void Engine::remote_open() { no_stages(); }
-void Engine::remote_ready(int) {}
+void Engine::remote_ready(int, int) {}
 void Engine::remote_post(uint32_t, const std::vector<int>&) { no_stages(); }
 
 #endif

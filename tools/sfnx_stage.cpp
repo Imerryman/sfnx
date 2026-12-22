@@ -230,6 +230,12 @@ int main(int argc, char** argv) {
                     eng().set_images(ims);
                     break;
                 }
+                case fnx::PK_RECLAIM: {
+                    const float hold_s = c.get_f();
+                    c.done();
+                    eng().arena_reclaim(hold_s);
+                    break;
+                }
                 case fnx::PK_WARM:
                     c.done();
                     eng().warm_graphs();
