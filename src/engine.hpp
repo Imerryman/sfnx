@@ -458,6 +458,10 @@ private:
     void stages_init();                        // the scheduler, links and slots' host buffers (the model's Engine ctor)
     void stage_select(int slot);               // every card's window outputs pointed at slot's (the model's card_slot)
     StageWin& stage_launch(StageKind kind, const std::vector<int>& lanes, const std::vector<int>& counts, const std::vector<int>& tokens);
+    double stage_capture(StageKind kind, size_t gi, const std::vector<int>& key, const std::vector<int>& lanes, const std::vector<int>& counts, int T, int slot);
+#if FNX_DS41
+    void stage_capture_rows();
+#endif
     void stage_part(StageWin& w, int s);       // stage s's part of w on its cards: uploads, graph launch, downloads
     std::vector<int> stage_finish(StageWin& w);   // its later stages' parts (and earlier windows' due), wait, its tokens
     void stage_drain();                        // every window's parts enqueued and done: every card idle (a ring clear)
