@@ -1,4 +1,5 @@
 #include "ds41_model.hpp"
+#include "env.hpp"
 
 #include <algorithm>
 #include <charconv>
@@ -1099,6 +1100,14 @@ DraftPlacement dspark_placement(const Plan& p, int owner, int lanes, size_t scra
 }
 
 int load_context() { return ds41_context; }
+int pool_positions(int context, int lanes) {
+    const int each = (context + PAGE_POSITIONS - 1) / PAGE_POSITIONS * PAGE_POSITIONS;
+    const auto n = env_int("FNX_DS41_POOL_POSITIONS", 0);
+    if (!n) return each * lanes;
+    if (n < each || n % PAGE_POSITIONS || n > (1 << 30))
+        throw std::runtime_error("FNX_DS41_POOL_POSITIONS: a multiple of " + std::to_string(PAGE_POSITIONS) + ", one lane's context (" + std::to_string(each) + ") at least");
+    return int(std::min<long long>(n, (long long) each * lanes));
+}
 LoadPlan load_plan(const Plan& p, const Gguf& g, int context, int lanes, const std::vector<ExpertId>& ranked) {
     return load_plan(p, layout_of(g), context, lanes, ranked);
 }
@@ -1124,6 +1133,7 @@ LoadPlan load_plan(const Plan& base, const Layout& g, int context, int lanes, co
     if (out.draft.enabled()) p.cards[draft_owner].usable -= out.draft.reserve();
     out.context = context;
     out.lanes = lanes;
+    out.pool = pool_positions(context, lanes);
     out.resident.assign(NL, std::vector<char>(NEXP, 0));
     out.memory.resize(p.cards.size());
     out.slices.resize(p.cards.size());
@@ -1171,9 +1181,9 @@ LoadPlan load_plan(const Plan& base, const Layout& g, int context, int lanes, co
         for (int l = st.lo; l < st.hi; ++l)
             if (p.blocks[l].kv_own) sources.insert(l);
         for (int l : sources) {
-            const size_t rows = ((size_t)context + p.blocks[l].ratio - 1) / p.blocks[l].ratio;
-            const size_t pages = (rows + 255) / 256;
-            m.pages += (size_t)lanes * pages * (256 * (288 + 68) + 2 * sizeof(void*));
+            // the rows, then each lane's table of its pages
+            const size_t each = ((size_t)context + PAGE_POSITIONS - 1) / PAGE_POSITIONS * PAGE_POSITIONS, a_page = size_t(256) * p.blocks[l].ratio;
+            m.pages += out.pool / a_page * 256 * (288 + 68) + (size_t)lanes * (each / a_page) * 2 * sizeof(void*);
         }
         m.rings = (size_t)lanes * (st.hi - st.lo) * 256 * 544;
         for (int l = st.lo; l < st.hi; ++l)

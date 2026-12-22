@@ -116,9 +116,10 @@ int Engine::add_lane(){
 void Engine::ensure_pages(int n){ensure_pages_of(cur_,n);}
 void Engine::ensure_pages_of(int lane,int n){
     if(n<0||n>max_ctx_)throw Refused("ds41: context full");
-    auto& L=lanes_.at(lane);const int want=(n+255)/256;
+    auto& L=lanes_.at(lane);const int want=(n+KVP_POS-1)/KVP_POS;const size_t had=L.pages.size();
     if(want-int(L.pages.size())>int(free_pages_.size()))throw Refused("ds41: logical page pool full");
     while(int(L.pages.size())<want){L.pages.push_back(free_pages_.back());free_pages_.pop_back();}
+    if(L.pages.size()>had)for(auto* b:cb_)ds41_lane_pages(*b,lane,L.pages,had);
 }
 std::vector<int> Engine::graph_key(const std::vector<int>& lanes)const{return lanes;}
 void Engine::enqueue(int T,bool dumps){
@@ -231,7 +232,7 @@ void Engine::prefill(const std::vector<int>& tokens,int after){
         if (on_prefill_submitted && stage_busy()) throw std::runtime_error("ds41 overlap: chunk left a ticket outstanding");
     }
 }
-std::vector<std::pair<char*,size_t>> state_pieces(CardBuf& b,const CardW&,bool mtp,int pos,bool kv,unsigned,const std::vector<int>&){
+std::vector<std::pair<char*,size_t>> state_pieces(CardBuf& b,const CardW&,bool mtp,int pos,bool kv,unsigned,const std::vector<int>& pages){
     if(mtp)throw std::runtime_error("ds41: no MTP state");
     ck(cudaSetDevice(b.dev),"ds41 state device");
     std::vector<std::pair<char*,size_t>> out;const auto& p=b.runtime->plan.model;
@@ -240,10 +241,9 @@ std::vector<std::pair<char*,size_t>> state_pieces(CardBuf& b,const CardW&,bool m
         if(b.active.raw_a[l])out.emplace_back((char*)b.active.raw_a[l],256*512*4);
         if(b.active.raw_g[l])out.emplace_back((char*)b.active.raw_g[l],256*512*4);
         if(kv&&b.active.pages[l]){
-            const int np=(pos+p.blocks[l].ratio*256-1)/(p.blocks[l].ratio*256);
-            if(np){ds41_attn::Compressed* v=nullptr;ds41_attn::IndexKey* k=nullptr;
-                ck(cudaMemcpy(&v,b.active.pages[l],sizeof(v),cudaMemcpyDeviceToHost),"ds41 state pages");ck(cudaMemcpy(&k,b.active.keys[l],sizeof(k),cudaMemcpyDeviceToHost),"ds41 state keys");
-                out.emplace_back((char*)v,size_t(np)*256*sizeof(*v));out.emplace_back((char*)k,size_t(np)*256*sizeof(*k));
+            const int ratio=p.blocks[l].ratio;const size_t np=size_t(pos+ratio*256-1)/(size_t(ratio)*256);
+            for(size_t j=0;j<np;++j){const size_t at=packed_row(pages,ratio,j);
+                out.emplace_back((char*)(b.row_store[l]+at),256*sizeof(ds41_attn::Compressed));out.emplace_back((char*)(b.key_store[l]+at),256*sizeof(ds41_attn::IndexKey));
             }
         }
     }
@@ -262,6 +262,7 @@ int prefix_run(const std::string& model,const std::vector<int>& tokens,const std
     struct Cleanup {std::vector<CardBuf*>& c;~Cleanup(){for(auto* b:c){cudaSetDevice(b->dev);cudaDeviceSynchronize();}auto o=take_owned();for(auto i=o.rbegin();i!=o.rend();++i)(*i)();for(auto* b:c)delete b;}} cleanup{cards};
     for(int k=0;k<int(rt->plan.model.cards.size());++k){auto* b=new CardBuf;cards.push_back(b);ds41_buffers(*b,*rt,g,k);
         if(rt->plan.model.stages.size()>1){b->pipe_seq=dalloc<int>(1);b->pipe_cnt=dalloc<unsigned>(1);b->pipe_records=dalloc<char>(MAXT*368);}
+        ds41_lane_pages(*b,0,{0},0);
     }ds41_connect(cards);
     std::vector<PipeLink> links;
     if(rt->plan.model.stages.size()>1)links.push_back(pipe_link_alloc(1,MAXT,PIPE_ROW_BYTES,1,[](void* p){own_pinned(p);}));

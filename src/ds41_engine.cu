@@ -249,19 +249,20 @@ void ds41_buffers(CardBuf& b,ds41::Runtime& rt,const Gguf& g,int k){
     ds41::hc_prepare(b.hc_scratch);
     b.err=dalloc<unsigned>(1);b.counter=dalloc<unsigned>(1);
     b.best_v=dalloc<float>(rows);b.best_i=dalloc<int>(rows);b.am_keys=dalloc<unsigned long long>(rows);
-    b.ctl=dalloc<int>(2);b.row_pos=dalloc<int>(rows);b.n_pages=(rt.plan.context+255)/256*rt.plan.lanes;
+    b.ctl=dalloc<int>(2);b.row_pos=dalloc<int>(rows);b.n_pages=rt.plan.pool/KVP_POS;
+    static_assert(KVP_POS==ds41::PAGE_POSITIONS&&ds41_attn::PAGE==256,"a page of positions in whole packed pages");
+    std::set<int> sources(sp.rows_from.begin(),sp.rows_from.end());
+    for(int l=sp.lo;l<sp.hi;++l)if(rt.plan.model.blocks[l].kv_own)sources.insert(l);
+    for(int l:sources){const size_t n=size_t(rt.plan.pool)/rt.plan.model.blocks[l].ratio;b.row_store[l]=pages.take<ds41_attn::Compressed>(n);b.key_store[l]=pages.take<ds41_attn::IndexKey>(n);}
     for(int lane=0;lane<rt.plan.lanes;++lane){
         LaneDev L;L.meta.index=lane;L.pt=dalloc<int>(b.n_pages);L.ctl=dalloc<int>(2);L.gpu=dalloc<DsLane>(1);
         for(int l=sp.lo;l<sp.hi;++l){L.meta.window[l]=rings.take<ds41_attn::Window>(256);
             if(rt.plan.model.blocks[l].kv_own){L.meta.raw_a[l]=rings.take<float>(256*512);if(rt.plan.model.blocks[l].ratio==2)L.meta.raw_g[l]=rings.take<float>(256*512);}
         }
-        std::set<int> sources(sp.rows_from.begin(),sp.rows_from.end());
-        for(int l=sp.lo;l<sp.hi;++l)if(rt.plan.model.blocks[l].kv_own)sources.insert(l);
-        for(int l:sources){
-            const int np=(rt.plan.context+rt.plan.model.blocks[l].ratio*256-1)/(rt.plan.model.blocks[l].ratio*256);
-            auto* vals=pages.take<ds41_attn::Compressed>(size_t(np)*256);auto* keys=pages.take<ds41_attn::IndexKey>(size_t(np)*256);
+        for(int l:sources){   // null until the lane has the page (ds41_lane_pages): a read past it faults instead of finding another lane's rows
+            const size_t np=size_t(rt.plan.context+KVP_POS-1)/KVP_POS*KVP_POS/(size_t(rt.plan.model.blocks[l].ratio)*256);
             L.meta.pages[l]=pages.take<ds41_attn::Compressed*>(np);L.meta.keys[l]=pages.take<ds41_attn::IndexKey*>(np);
-            std::vector<ds41_attn::Compressed*> vp(np);std::vector<ds41_attn::IndexKey*> kp(np);for(int j=0;j<np;++j){vp[j]=vals+j*256;kp[j]=keys+j*256;}upload(L.meta.pages[l],vp);upload(L.meta.keys[l],kp);
+            L.rows_host[l]=halloc<ds41_attn::Compressed*>(np);L.keys_host[l]=halloc<ds41_attn::IndexKey*>(np);
         }
         ck(cudaMemcpy(L.gpu,&L.meta,sizeof(DsLane),cudaMemcpyHostToDevice),"ds41 lane meta");b.lanes.push_back(L);
     }
@@ -279,6 +280,17 @@ void ds41_buffers(CardBuf& b,ds41::Runtime& rt,const Gguf& g,int k){
     if(rt.cpu_tier)ds41::pool_attach(b); // ds41 WP6b
     b.cache_list=dalloc<int>(MAXT*TOPK+1);
     std::fprintf(stderr,"ds41 card %d: %d groups, %d FF, %d hot + %d copy slots, scratch %zu MiB left\n",k,b.groups,b.ffs,hot,cold,scratch.left>>20);
+}
+void ds41_lane_pages(CardBuf& b,int lane,const std::vector<int>& pages,size_t from){
+    auto& L=b.lanes.at(size_t(lane));
+    if(from>=pages.size())return;
+    ck(cudaSetDevice(b.dev),"ds41 pages device");
+    for(int l=0;l<NL;++l)if(L.meta.pages[l]){
+        const int ratio=b.runtime->plan.model.blocks[l].ratio;const size_t per=size_t(KVP_POS)/(size_t(256)*ratio),lo=from*per,n=pages.size()*per-lo;
+        for(size_t j=lo;j<lo+n;++j){const size_t row=packed_row(pages,ratio,j);L.rows_host[l][j]=b.row_store[l]+row;L.keys_host[l][j]=b.key_store[l]+row;}
+        ck(cudaMemcpyAsync(L.meta.pages[l]+lo,L.rows_host[l]+lo,n*sizeof(void*),cudaMemcpyHostToDevice,b.st),"ds41 row pages");
+        ck(cudaMemcpyAsync(L.meta.keys[l]+lo,L.keys_host[l]+lo,n*sizeof(void*),cudaMemcpyHostToDevice,b.st),"ds41 key pages");
+    }
 }
 void ds41_connect(std::vector<CardBuf*>& b){
     const auto& p=b[0]->runtime->plan.model;

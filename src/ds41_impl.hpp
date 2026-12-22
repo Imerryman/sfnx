@@ -71,6 +71,7 @@ struct LaneDev {
     int *pt=nullptr,*ctl=nullptr,*mrope=nullptr,*mrope_buf=nullptr;
     std::vector<float*> S=std::vector<float*>(NL),chist=std::vector<float*>(NL);
     DsLane meta; DsLane* gpu=nullptr;
+    ds41_attn::Compressed** rows_host[NL]={};ds41_attn::IndexKey** keys_host[NL]={};   // page-locked copies of its tables
 };
 struct CardBuf {
     // ds41 WP11b: head card only; Engine owns the lifetime.
@@ -102,6 +103,7 @@ struct CardBuf {
     int logical=0,groups=0,ffs=0,stride=0;
     unsigned* pipe_cnt=nullptr;
     char* pipe_records=nullptr;
+    ds41_attn::Compressed* row_store[NL]={};ds41_attn::IndexKey* key_store[NL]={};   // every lane's pages: page i of positions at rows i * 512 / ratio
     struct SlotBufs {
         float *hfin=nullptr,*head_logits=nullptr,*best_v=nullptr;
         int* best_i=nullptr;
@@ -138,6 +140,9 @@ inline void card_slot(CardBuf& b,int s){const auto& o=b.slots.at(s);
 inline void lane_row_extra(const int** p,int r,const LaneDev& l){p[2*MAXT+r]=(const int*)l.gpu;}
 inline void card_lane(CardBuf& b,const LaneDev& l){b.pt=l.pt;b.current=l.gpu;b.active=l.meta;b.S=l.S;b.chist=l.chist;}
 cudaError_t reset_hists(CardBuf&);
+// The packed page j of source l that a lane with these pages has: its rows' place in the stores.
+inline size_t packed_row(const std::vector<int>& pages,int ratio,size_t j){const size_t per=size_t(KVP_POS)/(size_t(256)*ratio);return (size_t(pages.at(j/per))*per+j%per)*256;}
+void ds41_lane_pages(CardBuf&,int lane,const std::vector<int>& pages,size_t from);   // its tables from page `from` on, in stream order
 inline int hist_jobs(CopyJob*,const CardBuf&,const LaneDev*,size_t){return 0;}
 inline const float* draft_src(const CardBuf& b,bool){return b.hfin;}
 constexpr bool MTP_HEAD_EVERY_ROW=false;

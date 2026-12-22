@@ -215,12 +215,18 @@ DraftPlacement dspark_placement(const Plan&, int owner, int lanes, size_t scratc
 struct LoadPlan {
     Plan model;
     int context = 0, lanes = 0;
+    int pool = 0;             // positions all lanes' pages hold together (pool_positions)
     DraftPlacement draft;
     std::vector<Memory> memory;
     std::vector<std::vector<Slice>> slices;
     std::vector<std::vector<char>> resident;  // [NL][NEXP], common to every card of a stage
 };
 int load_context();   // the context load_plan sizes for when it is given none (set_split_context)
+// What the lanes' compressed rows and index keys have room for, in positions: every lane's whole context, or with
+// FNX_DS41_POOL_POSITIONS=N as many as that for all of them, taken by a page as a lane grows. A position takes 890 bytes on a card
+// of the first stage and 356 on one of the last: six lanes of 128K are 700 MB of each first-stage card in full, 117 for one's worth.
+constexpr int PAGE_POSITIONS = 512;
+int pool_positions(int context, int lanes);
 LoadPlan load_plan(const Plan&, const Gguf&, int context = 0, int lanes = 0, const std::vector<ExpertId>& ranked = {});
 enum class DeviceStaging { keep, omit_for_ordinary_pool };
 // FNX_DS41_COMPACT=1 (the full CPU pool with ordinary prefill): what an Engine's windows take on a card, counted by the

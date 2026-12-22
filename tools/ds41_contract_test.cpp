@@ -1617,6 +1617,25 @@ void test_draft_placement(Plan p, const Layout& main, const Plan& no_draft) {
     for (int k = 0; k < 6; ++k)
         expect(off.memory[k].total() == without_owner.memory[k].total() &&
                    off.model.cards[k].fb1 == without_owner.model.cards[k].fb1, "draft-off arena sizing");
+    {   // FNX_DS41_POOL_POSITIONS: one store for all the lanes instead of a whole context each
+        expect(pool_positions(4096, 6) == 24576 && pool_positions(4000, 2) == 8192, "each lane's whole context");
+        const auto whole = load_plan(p, main, 131072, 6);
+        setenv("FNX_DS41_POOL_POSITIONS", "131072", 1);
+        expect(pool_positions(131072, 6) == 131072 && pool_positions(16384, 1) == 16384, "one context's worth for six lanes, never more than they can use");
+        const auto one = load_plan(p, main, 131072, 6);
+        for (int k = 0; k < 6; ++k) {
+            const size_t rows = k < 4 ? 131072 / 2 * 3 + 131072 : 131072;   // three sources at two positions a row, and layer 20
+            const size_t tables = 6 * rows / 256 * 2 * sizeof(void*);
+            expect(one.memory[k].pages == rows * (288 + 68) + tables && whole.memory[k].pages == 6 * rows * (288 + 68) + tables, "the pool's rows and each lane's tables");
+        }
+        expect(one.model.stages[0].resident > whole.model.stages[0].resident, "what the lanes do not reserve goes to experts");
+        refuses([] { pool_positions(262144, 6); }, "FNX_DS41_POOL_POSITIONS");
+        for (const char* bad : {"131000", "-512"}) {
+            setenv("FNX_DS41_POOL_POSITIONS", bad, 1);
+            refuses([] { pool_positions(4096, 6); }, "FNX_DS41_POOL_POSITIONS");
+        }
+        unsetenv("FNX_DS41_POOL_POSITIONS");
+    }
     for (const char* setting : {"0", "1", "2", "3", "4", "5"}) {
         const int owner = dspark_owner(setting, true, 6, 4);
         const auto load = load_plan(p, main, 4096, 6, {}, owner, scratch);
