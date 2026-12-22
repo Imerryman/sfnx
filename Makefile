@@ -175,6 +175,8 @@ bin/ds41_pool_bounds_test: build/tool_ds41_pool_bounds_test.o
 # The CPU-pool heat gate and its record graph on one card, without a model.
 DS41_BIN += bin/ds41_admission_graph_test bin/ds41_migration_test bin/ds41_migration_gpu_test
 DS41_GOALS += bin/ds41_admission_graph_test bin/ds41_migration_test bin/ds41_migration_gpu_test
+DS41_BIN += bin/ds41_adapt_test
+DS41_GOALS += bin/ds41_adapt_test
 bin/ds41_admission_graph_test: build/tool_ds41_admission_graph_test.o
 	@mkdir -p bin
 	$(NVCC) $(NVFLAGS) -o $@ $^
@@ -249,6 +251,12 @@ bin/ds41_contract_test: tools/ds41_contract_test.cpp src/model.hpp src/card_spli
 # Model-free expert migration. CI runs the CPU reference and only builds the CUDA copy/order check.
 bin/ds41_migration_test: tools/ds41_migration_test.cpp src/ds41_migration.hpp $(DS41_SRC) build/expert_tier.o build/numa_arena.o
 	mkdir -p bin && g++-14 -O2 -std=c++17 -Wall -pthread $(CPU_DEFS) -DFNX_DIR='"$(CURDIR)"' -o $@ $(filter %.cpp %.o,$^)
+# Swaps while windows run (src/ds41_adapt.*), model-free and on the CPU.
+build/ds41_adapt.o: src/ds41_adapt.cpp src/ds41_adapt.hpp $(STAMPS)
+	@mkdir -p build
+	g++-14 $(CPU_POOL_FLAGS) $(CPU_DEFS) -fPIC -MD -MF build/ds41_adapt.d -c -o $@ src/ds41_adapt.cpp
+bin/ds41_adapt_test: tools/ds41_adapt_test.cpp src/ds41_adapt.hpp $(DS41_SRC) build/ds41_adapt.o build/expert_tier.o build/numa_arena.o $(wildcard data/ds41-layout/*.txt)
+	mkdir -p bin && g++-14 $(CPU_POOL_FLAGS) $(CPU_DEFS) -DFNX_DIR='"$(CURDIR)"' -o $@ $(filter %.cpp %.o,$^)
 build/tool_ds41_migration_gpu_test.o: tools/ds41_migration_test.cpp src/ds41_migration.hpp src/ds41_migration_cuda.cuh $(STAMPS)
 	@mkdir -p build
 	$(NVCC) $(NVFLAGS) -x cu -DFNX_DS41_MIGRATION_GPU -MD -MF build/tool_ds41_migration_gpu_test.d -c -o $@ $<
@@ -335,7 +343,7 @@ bin/ds41_dense_test: build/tool_ds41_dense_test.o build/ds41_kernels.o build/ds4
 ENG_MODEL := $(if $(filter 1,$(FNX_27B)),s27_,$(if $(filter 1,$(FNX_NANO)),nano_,$(if $(filter 1,$(FNX_DS41)),ds41_,)))
 ENG_EXTRA := $(if $(filter 1,$(FNX_NANO)),build/nano_kernels.o build/nano_model.o,) $(if $(filter 1,$(FNX_DS41)),build/ds41_kernels.o build/ds41_attn.o build/ds41_dspark.o build/ds41_block.o build/ds41_model_loader.o build/numa_arena.o,)
 # ds41 WP6b: the DeepSeek pool adapter and its shared CPU policy/pool.
-ENG_EXTRA += $(if $(filter 1,$(FNX_DS41)),build/ds41_tier.o build/cpu_pool.o build/expert_tier.o,)
+ENG_EXTRA += $(if $(filter 1,$(FNX_DS41)),build/ds41_tier.o build/ds41_adapt.o build/cpu_pool.o build/expert_tier.o,)
 # ds41 (WP6): Nano's engine with its CPU expert tier (src/nano_tier.cu; off unless FNX_CPU_POOL=1) and the pool it drives
 ENG_EXTRA += $(if $(filter 1,$(FNX_NANO)),build/nano_tier.o build/cpu_pool.o build/numa_arena.o build/expert_tier.o,)
 ENG_OBJ := build/gguf.o $(if $(filter 1,$(FNX_DS41)),build/ds41_engine_model.o,build/model.o) build/ple_io.o build/store.o $(KERN_OBJ) build/moe_mma.o build/$(ENG_MODEL)engine.o build/engine_common.o build/peer_probe.o build/$(ENG_MODEL)prefill.o build/session.o build/batch.o $(ENG_EXTRA)

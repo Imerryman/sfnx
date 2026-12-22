@@ -5,6 +5,7 @@
 #include "ds41_route_report.hpp"
 #include "ds41_phase_report.hpp"
 #include "ds41_migration_cuda.cuh"
+#include "ds41_adapt.hpp"
 #include "cpu_pool.hpp"
 #include "expert_tier.hpp"
 #include "tier_kernels.cuh"
@@ -45,6 +46,94 @@ struct TickTimer {
 };
 
 constexpr size_t heat_bytes = size_t(NL) * NEXP * sizeof(unsigned);
+
+// A swap's copies, in pieces that each finish before the next starts: the small copies a window begins and ends with share
+// the card's two copy engines, and so wait behind 1 MB (0.1 ms) a thread at most and not behind a whole slice.
+struct SwapCopies final : CardCopies {
+    static constexpr size_t piece = size_t(1) << 20;
+    struct Card {
+        int device = -1;
+        cudaStream_t up = nullptr, down = nullptr;
+        std::vector<cudaEvent_t> done;   // by staging buffer
+    };
+    std::vector<Card> cards;
+    SwapCopies(const std::vector<LoadedCard>& loaded, int buffers) {
+        try {
+            for (const auto& lc : loaded) {
+                cards.push_back({lc.device});
+                auto& c = cards.back();
+                ck(cudaSetDevice(c.device), "expert swap device");
+                for (auto* st : {&c.up, &c.down}) ck(cudaStreamCreateWithFlags(st, cudaStreamNonBlocking), "expert swap stream");
+                for (int i = 0; i < buffers; ++i) {
+                    c.done.push_back(nullptr);
+                    ck(cudaEventCreateWithFlags(&c.done.back(), cudaEventDisableTiming | cudaEventBlockingSync), "expert swap event");
+                }
+            }
+        } catch (...) {
+            release();
+            throw;
+        }
+    }
+    ~SwapCopies() override { release(); }
+    void release() noexcept {
+        for (auto& c : cards) {
+            if (cudaSetDevice(c.device) != cudaSuccess) continue;
+            for (auto e : c.done)
+                if (e) cudaEventDestroy(e);
+            for (auto st : {c.up, c.down})
+                if (st) cudaStreamDestroy(st);
+        }
+        cards.clear();
+    }
+    void pieces(cudaStream_t st, cudaEvent_t done, void* dst, const void* src, size_t bytes, cudaMemcpyKind kind) {
+        for (size_t at = 0; at < bytes; at += piece) {
+            ck(cudaMemcpyAsync((char*) dst + at, (const char*) src + at, std::min(piece, bytes - at), kind, st), "expert swap copy");
+            ck(cudaEventRecord(done, st), "expert swap event");
+            ck(cudaEventSynchronize(done), "expert swap wait");
+        }
+    }
+    void download(const SliceCopy& s) override {
+        auto& c = cards.at(size_t(s.card));
+        ck(cudaSetDevice(c.device), "expert swap device");
+        pieces(c.down, c.done[s.buffer], s.out, s.out_gu, 2 * s.matrix, cudaMemcpyDeviceToHost);
+        pieces(c.down, c.done[s.buffer], s.out + 2 * s.matrix, s.out_down, s.matrix, cudaMemcpyDeviceToHost);
+    }
+    void upload(const SliceCopy& s) override {
+        auto& c = cards.at(size_t(s.card));
+        ck(cudaSetDevice(c.device), "expert swap device");
+        pieces(c.up, c.done[s.buffer], s.in_gu, s.in, 2 * s.matrix, cudaMemcpyHostToDevice);
+        pieces(c.up, c.done[s.buffer], s.in_down, s.in + 2 * s.matrix, s.matrix, cudaMemcpyHostToDevice);
+    }
+};
+struct FreePinned {
+    void operator()(void* p) const noexcept { cudaFreeHost(p); }
+};
+template<class T>
+using Pinned = std::unique_ptr<T, FreePinned>;
+template<class T>
+Pinned<T> pinned(size_t n, const char* what) {
+    void* p = nullptr;
+    ck(cudaHostAlloc(&p, n * sizeof(T), cudaHostAllocPortable), what);
+    return Pinned<T>(static_cast<T*>(p));
+}
+
+// A card's tables take the swaps due: `in` has its slot, `out` is the CPU's.
+struct ExpertFlip {
+    int in, out, slot;   // layer * NEXP + expert
+    const char *gu, *down;
+};
+struct ExpertFlips {
+    int n;
+    ExpertFlip row[64];   // FNX_TIER_INFLIGHT's most
+};
+static_assert(sizeof(ExpertFlips) <= 4096, "a kernel's arguments");
+__global__ void k_expert_flips(ExpertFlips f, int* slot_of, const char** gu, const char** down) {
+    const int i = threadIdx.x;
+    if (i >= f.n) return;
+    const auto& r = f.row[i];
+    slot_of[r.in] = r.slot, gu[r.in] = r.gu, down[r.in] = r.down;
+    slot_of[r.out] = -1, gu[r.out] = nullptr, down[r.out] = nullptr;
+}
 }  // namespace
 
 std::vector<ExpertId> pool_rank(const Plan& p) {
@@ -83,6 +172,13 @@ struct CpuTier {
     std::unique_ptr<Migration> migration;
     std::vector<unsigned> heat_sum, heat_read;
     std::vector<tier::Swap> swaps;
+    // FNX_DS41_ADAPT: Model-owned, so a new Engine goes on from the placement the last one left.
+    Pinned<uint8_t> swap_staging;
+    std::unique_ptr<SwapCopies> swap_copies;
+    std::unique_ptr<Residency> residency;   // its threads use the three above and the arena
+    std::vector<Pinned<unsigned>> picks;    // by ticket slot: the cards' pick counters after its window
+    std::vector<unsigned> picks_seen, picks_new;
+    bool adapting = false;                  // the present Engine moves experts
     bool warming = false, timing = false;
     PhaseStats ticks{}, last_ticks{};
     cpu::MbService::Stats last_service{};
@@ -91,6 +187,7 @@ struct CpuTier {
     unsigned long long limit=0;
     explicit CpuTier(Runtime& r):rt(r){}
     ~CpuTier() {
+        residency.reset();
         service.reset();
         pool.reset();
         for (auto& s : stage) {
@@ -112,7 +209,8 @@ std::shared_ptr<CpuTier> pool_load(Runtime& rt,const Gguf& g,bool pack8){
     const auto admit = env_int("FNX_TIER_ADMIT", 1);
     if (admit != 0 && admit != 1) throw std::runtime_error("FNX_TIER_ADMIT: 0 or 1");
     if (pack8 && admit) throw std::runtime_error("ds41 pool: cannot migrate packed experts");
-    const size_t staging_bytes = admit && ho.inflight ? Migration::bytes_for(rt.plan.model) : 0;
+    size_t staging_bytes = admit && ho.inflight ? Migration::bytes_for(rt.plan.model) : 0;
+    if (rt.adapt) staging_bytes = Residency::staging_bytes(rt.adapt) + NL * EXPERT_BYTES;   // and a free RAM slot a layer
     auto topo=cpu::topology();std::vector<int> nodes;
     if(const char* text=std::getenv("FNX_CPU_POOL_NODES")){std::stringstream in(text);std::string s;while(std::getline(in,s,',')){size_t n=0;int v=std::stoi(s,&n);if(n!=s.size()||!topo.has_node(v)||!topo.mem_ok(v))throw std::runtime_error("ds41 pool: invalid NUMA node");nodes.push_back(v);}}
     else for(int n:topo.nodes)if(topo.mem_ok(n))nodes.push_back(n);
@@ -126,11 +224,11 @@ std::shared_ptr<CpuTier> pool_load(Runtime& rt,const Gguf& g,bool pack8){
         throw std::runtime_error("ds41 pool: cold arena, migration staging and 3 GiB reserve exceed cgroup");
     if (host_budget > size_t(std::max<long>(0, host_available_mib())) * 1048576)
         throw std::runtime_error("ds41 pool: cold arena, migration staging and 3 GiB reserve exceed MemAvailable");
-    if (staging_bytes) {
+    if (admit && staging_bytes) {
         t->migration = std::make_unique<Migration>(rt.plan.model, MigrationCuda::allocate, MigrationCuda::release);
         std::fprintf(stderr, "ds41 pool: migration_staging_pinned_bytes=%zu\n", staging_bytes);
     }
-    t->arena=fill_cold(combined,g,0,nodes,pack8);
+    t->arena=fill_cold(combined,g,0,nodes,pack8,rt.adapt?1:0);
     std::fprintf(stderr,"ds41 pool: CPU MXFP4 packed8=%d\n",int(t->arena->packed8()));
     std::fprintf(stderr,"ds41 pool: %s\n",t->arena->describe().c_str());
     auto po=cpu::PoolOpts::from_env();po.caller_cpu=topo.node_cores(nodes[0])[0].cpus[0];
@@ -155,6 +253,19 @@ std::shared_ptr<CpuTier> pool_load(Runtime& rt,const Gguf& g,bool pack8){
     t->start();return t;
 }
 size_t pool_mailbox_bytes(const Runtime& rt){size_t bytes=0;if(rt.cpu_tier)for(const auto& s:rt.cpu_tier->stage)bytes+=s.L.bytes();return bytes;}
+// A new Engine: its tickets start at 1 and nothing runs. What the counters hold already is not news.
+static void adapt_attach(CpuTier& t, size_t stage) {
+    if (!stage) {
+        const auto on = env_int("FNX_DS41_ADAPT", 0);
+        if ((on != 0 && on != 1) || (on && !t.residency)) throw std::runtime_error("FNX_DS41_ADAPT=1: the Model was loaded without it");
+        t.adapting = on != 0;
+        if (t.residency) t.residency->restart();
+    }
+    if (!t.adapting) return;
+    const auto& st = t.rt.plan.model.stages[stage];
+    const size_t lo = size_t(st.lo) * NEXP, n = size_t(st.hi - st.lo) * NEXP;
+    ck(cudaMemcpy(t.picks_seen.data() + lo, t.stage[stage].heat + lo, n * sizeof(unsigned), cudaMemcpyDeviceToHost), "expert picks before the Engine");
+}
 void pool_attach(CardBuf& b){auto& t=*b.runtime->cpu_tier;
     if (t.migration) {
         t.migration->require_healthy();
@@ -188,6 +299,7 @@ void pool_attach(CardBuf& b){auto& t=*b.runtime->cpu_tier;
         s.heat_dev = b.dev;
         s.heat = heat;
     }
+    adapt_attach(t, size_t(si));
     s.paused = dalloc<unsigned>(1);
     ck(set_heat_pause(s.paused, false, b.st), "ds41 pool heat gate init");
     if (t.so.trace_calls) {
@@ -320,14 +432,158 @@ void pool_restart(Runtime& rt) {
 std::string pool_stats(Runtime& rt, bool delta) {
     if (!rt.cpu_tier) return {};
     auto& t = *rt.cpu_tier;
-    return tier_report(t, delta, [&](size_t stage, unsigned long long* dst, size_t count) {
+    auto line = tier_report(t, delta, [&](size_t stage, unsigned long long* dst, size_t count) {
         const auto& s = t.stage[stage];
         ck(cudaSetDevice(s.lead->dev), "pool stats device");
         ck(cudaMemcpy(dst, s.ls, count * sizeof(*dst), cudaMemcpyDeviceToHost), "pool stats");
     });
+    if (t.residency) {
+        const auto& s = t.residency->stats();
+        char text[160];
+        std::snprintf(text, sizeof text, "\nds41_adapt_v1 on=%d started=%llu flipped=%llu late=%llu late_ms=%.1f copy_thread_ms=%.0f", int(t.adapting),
+                      (unsigned long long) s.started, (unsigned long long) s.flipped, (unsigned long long) s.late, s.late_ms, s.copy_ms);
+        line += text;
+    }
+    return line;
+}
+
+void adapt_load(Runtime& rt) {
+    auto& t = *rt.cpu_tier;
+    for (auto& lc : rt.loader->cards) {
+        const size_t slice = rt.plan.model.cards[lc.logical].expert;
+        ck(cudaSetDevice(lc.device), "free expert slots device");
+        char* p = nullptr;
+        ck(cudaMalloc(&p, rt.adapt * slice), "free expert slots (FNX_DS41_HEADROOM_MIB leaves their room)");
+        lc.allocations.push_back(p);
+        for (int i = 0; i < rt.adapt; ++i, p += slice) lc.experts.push_back({-1, -1, p, p + slice / 3 * 2});
+    }
+    t.swap_staging = pinned<uint8_t>(Residency::staging_bytes(rt.adapt), "expert swap staging");
+    t.swap_copies = std::make_unique<SwapCopies>(rt.loader->cards, rt.adapt);
+    for (int i = 0; i < stage_slots(); ++i) t.picks.push_back(pinned<unsigned>(migration_entries, "expert picks"));
+    t.picks_seen.resize(migration_entries), t.picks_new.resize(migration_entries);
+    Residency::Options o;
+    o.heat = tier::HeatOpts::from_env();
+    if (!std::getenv("FNX_TIER_MARGIN")) o.heat.margin = 2;
+    if (!std::getenv("FNX_TIER_PLUS")) o.heat.plus = 4;
+    const auto threads = env_int("FNX_DS41_ADAPT_THREADS", 4);
+    if (threads < 1 || threads > 32) throw std::runtime_error("FNX_DS41_ADAPT_THREADS: 1..32");
+    o.threads = int(threads);
+    // The pool's threads spin on the cores' first hardware threads; these run on the second ones.
+    const auto topo = cpu::topology();
+    for (int p = 0; p < t.arena->parts(); ++p)
+        for (const auto& core : topo.node_cores(t.arena->node(p))) o.cpus.push_back(core.cpus.back());
+    t.residency = std::make_unique<Residency>(rt.plan, rt.loader->cards, *t.arena, *t.swap_copies, t.swap_staging.get(), o);
+    std::fprintf(stderr, "ds41 adapt: %d free expert slots a card, %d copy threads, promote over %.2f x heat + %.1f, heat x %.2f every %d rows\n",
+                 rt.adapt, o.threads, o.heat.margin, o.heat.plus, o.heat.decay, o.heat.decay_rows);
+}
+void adapt_flip(Runtime& rt, int stage, unsigned ticket) {
+    if (!rt.cpu_tier || !rt.cpu_tier->residency) return;
+    auto& t = *rt.cpu_tier;
+    const auto& due = t.residency->flips(stage, ticket);
+    if (due.empty()) return;
+    const auto& st = rt.plan.model.stages[stage];
+    for (int k = st.card0; k < st.card0 + st.ncard; ++k) {
+        auto& b = *t.cards.at(size_t(k));
+        ExpertFlips f{};
+        for (const auto& d : due) {
+            const auto& e = rt.loader->cards[k].experts[d.slot];
+            f.row[f.n++] = {d.layer * NEXP + d.in, d.layer * NEXP + d.out, d.slot, (const char*) e.gu, (const char*) e.down};
+        }
+        ck(cudaSetDevice(b.dev), "expert flip device");
+        k_expert_flips<<<1, 64, 0, b.st>>>(f, b.ec.slot_of, b.ec.ep_gu, b.ec.ep_dn);
+        ck(cudaGetLastError(), "expert flip");
+    }
+}
+void adapt_heat(CardBuf& b, int slot) {
+    const auto& rt = *b.runtime;
+    if (!rt.cpu_tier || !rt.cpu_tier->adapting) return;
+    auto& t = *rt.cpu_tier;
+    const int si = rt.plan.model.cards[b.logical].stage;
+    const auto& st = rt.plan.model.stages[si];
+    if (t.stage[si].lead != &b) return;
+    const size_t lo = size_t(st.lo) * NEXP, n = size_t(st.hi - st.lo) * NEXP;
+    ck(cudaMemcpyAsync(t.picks.at(size_t(slot)).get() + lo, t.stage[si].heat + lo, n * sizeof(unsigned), cudaMemcpyDeviceToHost, b.st), "expert picks");
+}
+void adapt_settled(Runtime& rt, int slot, int rows) {
+    if (!rt.cpu_tier || !rt.cpu_tier->adapting || rt.cpu_tier->warming) return;
+    auto& t = *rt.cpu_tier;
+    // The counters only grow, and windows settle in the order they ran: the growth since the last one is this one's.
+    const unsigned* now = t.picks.at(size_t(slot)).get();
+    for (size_t i = 0; i < migration_entries; ++i) {
+        const unsigned d = now[i] - t.picks_seen[i];
+        const bool grew = d < 1u << 31;
+        t.picks_new[i] = grew ? d : 0;
+        if (grew) t.picks_seen[i] = now[i];
+    }
+    t.residency->settled(t.picks_new.data(), rows);
+}
+void adapt_decide(Runtime& rt, unsigned launched, unsigned oldest) {
+    if (rt.cpu_tier && rt.cpu_tier->adapting && !rt.cpu_tier->warming) rt.cpu_tier->residency->decide(launched, oldest);
+}
+std::string adapt_check(Runtime& rt, const Gguf& g) {
+    if (!rt.cpu_tier || !rt.cpu_tier->residency) return {};
+    auto& t = *rt.cpu_tier;
+    t.residency->wait_copies();
+    std::vector<uint8_t> file(EXPERT_BYTES), want(EXPERT_BYTES), got(EXPERT_BYTES);
+    size_t vram = 0, ram = 0;
+    for (const auto& [l, e] : t.residency->moved()) {
+        const auto& stages = rt.plan.model.stages;
+        const auto st = std::find_if(stages.begin(), stages.end(), [l = l](const StagePlan& s) { return l >= s.lo && l < s.hi; });
+        for (int k = st->card0; k < st->card0 + st->ncard; ++k) {
+            const auto& cp = rt.plan.model.cards[k];
+            const auto& lc = rt.loader->cards[k];
+            const size_t matrix = cp.expert / 3;
+            expert_slice(g, cp, l, e, (char*) file.data(), (char*) file.data() + 2 * matrix);
+            planes_from_blocks(file.data(), 2 * matrix / 17, want.data());
+            planes_from_blocks(file.data() + 2 * matrix, matrix / 17, want.data() + 2 * matrix);
+            const int slot = lc.slot_of[l * NEXP + e];
+            if (slot >= 0) {
+                ck(cudaSetDevice(lc.device), "expert check device");
+                ck(cudaMemcpy(got.data(), lc.experts[slot].gu, 2 * matrix, cudaMemcpyDeviceToHost), "expert check gate, up");
+                ck(cudaMemcpy(got.data() + 2 * matrix, lc.experts[slot].down, matrix, cudaMemcpyDeviceToHost), "expert check down");
+                ++vram;
+            } else {
+                planes_from_arena(*t.arena, cp, l, t.arena->slot_of(l, e), got.data(), got.data() + 2 * matrix);
+                ++ram;
+            }
+            if (std::memcmp(got.data(), want.data(), cp.expert))
+                throw std::runtime_error("ds41 adapt: layer " + std::to_string(l) + " expert " + std::to_string(e) + " on card " + std::to_string(k) +
+                                         (slot >= 0 ? " (VRAM)" : " (RAM)") + " differs from the file");
+        }
+    }
+    return "ds41 adapt: " + std::to_string(vram) + " card slices in VRAM and " + std::to_string(ram) + " in RAM of " +
+           std::to_string(t.residency->moved().size()) + " experts moved, all as in the file";
+}
+void pool_route_log(Runtime& rt, int rows, bool prompt) {
+    static std::FILE* out = nullptr;
+    static std::string open;   // the setting can change between Engines
+    const char* path = std::getenv("FNX_DS41_ROUTE_LOG");
+    if (open != (path ? path : "")) {
+        if (out) std::fclose(out);
+        open = path ? path : "";
+        out = path ? std::fopen(path, "w") : nullptr;
+        if (path && !out) throw std::runtime_error("FNX_DS41_ROUTE_LOG: cannot write " + open);
+    }
+    if (!out || !rt.cpu_tier || rt.cpu_tier->warming) return;
+    auto& t = *rt.cpu_tier;
+    if (t.admission) throw std::runtime_error("FNX_DS41_ROUTE_LOG needs FNX_TIER_ADMIT=0: admission clears the counters it reads");
+    auto& last = t.heat_sum;
+    auto& now = t.heat_read;
+    last.resize(migration_entries), now.resize(migration_entries);
+    std::fprintf(out, "%c %d", prompt ? 'P' : 'V', rows);
+    for (size_t si = 0; si < t.stage.size(); ++si) {
+        const auto& s = t.stage[si];
+        const auto& st = rt.plan.model.stages[si];
+        const size_t lo = size_t(st.lo) * NEXP, n = size_t(st.hi - st.lo) * NEXP;
+        ck(cudaSetDevice(s.lead->dev), "route log device");
+        ck(cudaMemcpy(now.data() + lo, s.heat + lo, n * sizeof(unsigned), cudaMemcpyDeviceToHost), "route log");
+        for (size_t i = lo; i < lo + n; ++i)
+            if (now[i] != last[i]) std::fprintf(out, " %zu:%u", i, now[i] - last[i]), last[i] = now[i];
+    }
+    if (std::fputc('\n', out) == EOF || std::fflush(out)) throw std::runtime_error("FNX_DS41_ROUTE_LOG: write failed");
 }
 RouteSnapshot pool_route_snapshot(const Runtime& rt) {
-    if (!rt.cpu_tier || rt.cpu_tier->admission || rt.cpu_tier->migration || rt.cpu_tier->warming)
+    if (!rt.cpu_tier || rt.cpu_tier->admission || rt.cpu_tier->migration || rt.cpu_tier->adapting || rt.cpu_tier->warming)
         throw std::runtime_error("ds41 routes: need a frozen pool outside warmup");
     const auto& stages = rt.cpu_tier->stage;
     int previous;

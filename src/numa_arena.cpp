@@ -540,7 +540,7 @@ void NumaArena::set_slot(int l, int e, int s) {
                                  std::to_string(eo[(size_t) s]) + ", not free for expert " + std::to_string(e));
     const int old = so[(size_t) e];
     if (old >= 0) eo[(size_t) old] = -1;
-    so[(size_t) e] = s;
+    __atomic_store_n(&so[(size_t) e], s, __ATOMIC_RELEASE);
     if (s >= 0) eo[(size_t) s] = e;
 }
 

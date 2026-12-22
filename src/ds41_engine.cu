@@ -188,7 +188,7 @@ void ds41_buffers(CardBuf& b,ds41::Runtime& rt,const Gguf& g,int k){
     ec.ep_gu=dalloc<const char*>(NL*NEXP);ec.ep_dn=dalloc<const char*>(NL*NEXP);
     ec.host_gu=dalloc<const char*>(NL*NEXP);ec.host_dn=dalloc<const char*>(NL*NEXP);ec.slot_of=dalloc<int>(NL*NEXP);ec.owner=dalloc<int>(ec.n_slots);ec.ref=dalloc<unsigned char>(ec.n_slots);ec.hand=dalloc<int>(1);ec.lent=dalloc<int>(1);
     std::vector<int> so(NL*NEXP,-1),owner(ec.n_slots,-1);std::vector<const char*> gu=rt.host_gu[k],dn=rt.host_dn[k];
-    for(int j=0;j<hot;++j){const auto& e=lc.experts[j];int gidx=e.layer*NEXP+e.expert;so[gidx]=j;owner[j]=gidx;gu[gidx]=(char*)e.gu;dn[gidx]=(char*)e.down;}
+    for(int j=0;j<hot;++j){const auto& e=lc.experts[j];if(e.layer<0)continue;int gidx=e.layer*NEXP+e.expert;so[gidx]=j;owner[j]=gidx;gu[gidx]=(char*)e.gu;dn[gidx]=(char*)e.down;}
     upload(ec.ep_gu,gu);upload(ec.ep_dn,dn);upload((const char**)ec.host_gu,rt.host_gu[k]);upload((const char**)ec.host_dn,rt.host_dn[k]);upload(ec.slot_of,so);upload(ec.owner,owner);
     if(rt.cpu_tier)ds41::pool_attach(b); // ds41 WP6b
     b.cache_list=dalloc<int>(MAXT*TOPK+1);

@@ -16,6 +16,7 @@
 #include "env.hpp"
 #include "pipe.hpp"
 #include "ds41_tier.hpp"
+#include "ds41_adapt.hpp"
 #include "ds41_dspark.hpp"
 #include <cuda_runtime.h>
 #include <fcntl.h>
@@ -427,6 +428,7 @@ std::shared_ptr<Runtime> make_runtime(const Gguf& g, int prefix) {
     // The older admission (FNX_TIER_ADMIT) copies the GGUF's blocks into a slot the kernels would read as planes.
     if (split && (!cpu_pool || prefix || tile || env_int("FNX_TIER_ADMIT", 1) != 0))
         throw std::runtime_error("FNX_DS41_MX_SPLIT=1 needs the full CPU pool Model, FNX_DS41_ROUTED_TILE=0 and FNX_TIER_ADMIT=0");
+    const int adapt = adapt_option(staged_pool, split != 0, pack8);
     const bool index_prefix = ds41_attn::index_prefix_option();
     const bool index_warp = ds41_attn::index_warp_option();
     const bool attn_tree = ds41_attn::attn_tree_option();
@@ -442,6 +444,7 @@ std::shared_ptr<Runtime> make_runtime(const Gguf& g, int prefix) {
     r->routed_tile = tile;
     r->mx_split = split != 0;
     r->compact = compact != 0;
+    r->adapt = adapt;
     r->index_warp = index_warp;
     r->index_prefix = index_prefix;
     r->score_grid = score_grid;
@@ -567,6 +570,7 @@ std::shared_ptr<Runtime> make_runtime(const Gguf& g, int prefix) {
     r->loader=std::make_unique<CardLoader>(r->plan,g,-1,devices);
     if (pref) prefer_node(-1);
     if (r->mx_split) split_experts(*r);
+    if (r->adapt) adapt_load(*r);
     // Everything uploaded is in VRAM; what the run reads again (cold slices, embedding rows) faults back on demand.
     if (drop_loaded) for(int sh=0;sh<g.shards();++sh){
         const int fd=::open(g.shard_path(sh).c_str(),O_RDONLY|O_CLOEXEC);

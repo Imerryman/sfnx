@@ -1583,12 +1583,15 @@ void CardLoader::verify(const Gguf& g) const {
         std::printf("card %d device %d: %zu tensors, %zu row checks PASS\n", c.logical, c.device, c.tensors.size(), samples);
     }
 }
-std::unique_ptr<cpu::NumaArena> fill_cold(const LoadPlan& p, const Gguf& g, int stage, const std::vector<int>& nodes, bool pack8) {
+std::unique_ptr<cpu::NumaArena> fill_cold(const LoadPlan& p, const Gguf& g, int stage, const std::vector<int>& nodes, bool pack8,
+                                          int spare) {
     const auto& st = p.model.stages.at(stage);
     std::vector<int> slots(NL, 0);
     for (int l = st.lo; l < st.hi; ++l)
         for (int e = 0; e < NEXP; ++e)
             if (!p.resident[l][e]) ++slots[l];
+    for (int& n : slots)
+        if (n) n += spare;
     cpu::ExpertShape shape;
     shape.k_in = N;
     shape.ff = FF;

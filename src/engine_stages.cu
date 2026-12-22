@@ -26,6 +26,7 @@
 #if FNX_DS41
 #include "ds41_verify_timing.hpp"
 #include "ds41_prompt_pipeline.hpp"
+#include "ds41_tier.hpp"
 #endif
 #if FNX_MODEL_STAGES
 #include "pipe.cuh"
@@ -394,6 +395,11 @@ Engine::StageWin& Engine::stage_launch(StageKind kind, const std::vector<int>& l
         W.verify_submitted = submitted;
         W.verify_submit_us = Timing::us(submit_begin, submitted);
     }
+    // Once this window runs, so that choosing the next swaps costs it nothing.
+    unsigned oldest = W.id;
+    for (const auto& t : sched_->tickets())
+        if (!t.finished) oldest = std::min(oldest, t.id);
+    ds41::adapt_decide(*m_.ds41_rt, W.id, oldest);
 #endif
     return W;
 }
@@ -404,6 +410,7 @@ void Engine::stage_part(StageWin& w, int s) {
     const int T = (int) w.tokens.size();
 #if FNX_DS41
     h_.ple = H.ple; // ds41 WP9d: select this ticket's Engram rows
+    ds41::adapt_flip(*m_.ds41_rt, s, w.id);
 #endif
     h_.R0 = H.R0;
     auto part = [&](int c) {
@@ -423,6 +430,9 @@ void Engine::stage_part(StageWin& w, int s) {
             ck(cudaMemcpyAsync(H.bv + (size_t) c * H.pitch, b.best_v, (size_t) T * 4, cudaMemcpyDeviceToHost, b.st), "best v");
             ck(cudaMemcpyAsync(H.bi + (size_t) c * H.pitch, b.best_i, (size_t) T * 4, cudaMemcpyDeviceToHost, b.st), "best i");
         }
+#if FNX_DS41
+        ds41::adapt_heat(b, w.slot);
+#endif
         ck(cudaMemcpyAsync(H.err + c, err_word(b), 4, cudaMemcpyDeviceToHost, b.st), "window err");
         ck(cudaEventRecord(b.slots[(size_t) w.slot].ev1, b.st), "event");
         card_slot(b, out_slot_);   // between calls the outputs top_tokens and draft read: the window finished last
@@ -485,6 +495,10 @@ std::vector<int> Engine::stage_finish(StageWin& w) {
     last_embed_ms = w.embed_ms;
     last_gpu_ms = gpu_ms;
     last_launch_ms = w.launch_ms;
+#if FNX_DS41
+    ds41::pool_route_log(*m_.ds41_rt, T, admission_prefill_);
+    ds41::adapt_settled(*m_.ds41_rt, w.slot, T);
+#endif
     if (w.kind == SW_VERIFY) {
         pending_ = w.tokens;
         sync_verify_ = w.id;

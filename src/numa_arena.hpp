@@ -141,9 +141,9 @@ public:
     void fill(int l, int s, const void* gate, const void* up, const void* down);
     void fill_part(int p, int l, int s, const void* gate, const void* up, const void* down);
 
-    // which expert each cold slot holds: -1 none. The pool reads it for each request, so a layer's table may change
-    // only while no request of that layer is in flight (between windows, as the tier flips the cards' tables)
-    int slot_of(int l, int e) const { return slot_of_[(size_t) l][(size_t) e]; }
+    // which expert each cold slot holds: -1 none. The pool reads it for each request, so an expert's entry may change only
+    // while no request can name that expert; other entries of the layer may be read meanwhile
+    int slot_of(int l, int e) const { return __atomic_load_n(&slot_of_[(size_t) l][(size_t) e], __ATOMIC_ACQUIRE); }
     int expert_of(int l, int s) const { return expert_of_[(size_t) l][(size_t) s]; }
     void set_slot(int l, int e, int s);   // s -1 clears; throws when s holds another expert
 
