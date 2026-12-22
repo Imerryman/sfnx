@@ -277,9 +277,8 @@ void sampled(uint64_t seed, float noise, const Sampling& base, int lookup, int r
     if (rest_want >= 8) chi += (rest_got - rest_want) * (rest_got - rest_want) / rest_want, ++cells;
     for (const auto& g : got) check(want.count(g.first), "a sequence the model cannot give");
     const double df = cells - 1, z = (std::cbrt(chi / df) - (1 - 2 / (9 * df))) / std::sqrt(2 / (9 * df));   // Wilson-Hilferty
-    std::printf("sampled (t %.1f, drafts at %.1f of it, presence %.1f, repeat %.1f, lookup %d): %d replies over %d cells, chi-square %.0f, z %.2f; "
-                "%ld guesses kept, %ld dropped\n",
-                base.temperature, draft_sample(), base.pen_present, base.pen_repeat, lookup, runs, cells, chi, z, toy.kept, toy.dropped);
+    std::printf("sampled (t %.1f, presence %.1f, repeat %.1f, lookup %d): %d replies over %d cells, chi-square %.0f, z %.2f; %ld guesses kept, %ld dropped\n",
+                base.temperature, base.pen_present, base.pen_repeat, lookup, runs, cells, chi, z, toy.kept, toy.dropped);
     check(toy.kept > runs / 20 && toy.dropped > runs / 20, "guesses kept and dropped");
     check(z < 4.5, "sampled tokens are not the model's distribution");
 }
@@ -296,10 +295,6 @@ int main() {
         s.temperature = 0.7f, s.top_p = 0.95f, s.pen_present = 0.6f, s.pen_repeat = 1.2f, s.pen_last_n = 5;
         sampled(13, 0.8f, s, 0, 200000);
         sampled(14, 0.4f, s, 15, 200000);
-        for (const char* x : {"0.4", "0"}) {   // whatever the drafts are drawn from
-            setenv("FNX_DRAFT_SAMPLE", x, 1);
-            sampled(15, 0.8f, s, 0, 200000);
-        }
         std::puts("session_ahead_test: ok");
     } catch (const std::exception& e) {
         std::fprintf(stderr, "session_ahead_test: %s\n", e.what());

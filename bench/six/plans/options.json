@@ -23,8 +23,6 @@
   "share20",
   "share30",
   "share20-pass1",
-  "shared2048",
-  "shared1024",
   "no-ahead",
   "g4",
   "cut1"
@@ -390,26 +388,6 @@
     "prof_depth"
    ],
    "prof": true
-  },
-  "shared2048": {
-   "serve": "sfnx-6card.json",
-   "env": {
-    "FNX_DECODE_TIMING": "1",
-    "FNX_READ_SHARED_ROWS": "2048"
-   },
-   "tests": [
-    "beside"
-   ]
-  },
-  "shared1024": {
-   "serve": "sfnx-6card.json",
-   "env": {
-    "FNX_DECODE_TIMING": "1",
-    "FNX_READ_SHARED_ROWS": "1024"
-   },
-   "tests": [
-    "beside"
-   ]
   }
  }
 }

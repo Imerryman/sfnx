@@ -77,8 +77,7 @@ private:
     int K_, LK_;
     std::vector<int> eos_;
     BatchDrafts mode_;
-    bool pen_drafts_;      // FNX_DRAFT_PEN as Session::generate reads it
-    double draft_t_;       // draft_sample()
+    bool pen_drafts_, samp_drafts_;   // FNX_DRAFT_PEN, FNX_DRAFT_SAMPLE as Session::generate reads them
     RowCost cost_;
     double capture_ms_ = 10.0;   // a window graph's capture, decayed from the engine's last_capture_ms
     double horizon_ = 4.0;       // FNX_BATCH_HORIZON: the windows a new layout is expected to serve (its capture shared)

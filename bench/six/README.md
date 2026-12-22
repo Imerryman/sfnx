@@ -27,7 +27,7 @@ sign of life.
 | `right` | 45 | the logits against llama.cpp's; lanes together against each alone, also while the pools lend; four minutes of mixed traffic; sampled output with windows ahead against plain sampling (`sample_test`); the front end when a client leaves in the middle of a reply or of a long read, when an engine process is killed, on a clean stop; the coding check's answers, thinking off and on, on both layouts |
 | `six` | 35 | the recommended six cards against four: one stream, conversations taking turns, short prompts, agent turns, 2 to 6 streams, long conversations, 73k prompts alone, beside a decoding lane and six at once; then six 200k conversations |
 | `options` | 50, in two parts | what moves between cards and how long it takes (`xfer`, `xfer-last`, `pipe2`: no model); the sums straight to every card, with their logits and lanes checked; a lone stream 100k tokens deep, three seeds, without windows ahead and on four cards (`six` has it with them); the first stage's other settings, one at a time; `prof`, `prof-depth`: every kernel of every card in a few rounds of each kind of work, for `window.py` (what a window spends on moving rows, waiting and work) |
-| `drafts` | 20 | the draft layer's experts made from the BF16 checkpoint against Strata's Q2_0 (as large in VRAM), and a sampled reply's drafts drawn sharper than the reply; wants `data/mtp-q4` in the tree: `experts-q4_0.bin` from `tools/mtp_experts.py q4_0`, and the other files of the draft layer's folder |
+| `drafts` | 15 | the draft layer's experts made from the BF16 checkpoint against Strata's Q2_0 (as large in VRAM); wants `data/mtp-q4` in the tree: `experts-q4_0.bin` from `tools/mtp_experts.py q4_0`, and the other files of the draft layer's folder |
 | `together` | 14 | `FNX_DRAFT_LANES`: every lane its tokens alone, the same tokens with and without, the speed on six cards and four |
 | `sums` | 7 | what the rounding of the sums between cards does to the logits, against fp32 sums, over nine texts |
 | `eight`, `two-four` | 75, 4 | below |
@@ -74,7 +74,6 @@ that was killed keeps its memory until it is a zombie, a second or more after it
 | `FNX_PAR_CAPTURE` | both | 0 | a window's graph captured on every card at once |
 | `FNX_RING_DIRECT` | both | 0 | a window's sums straight to every card, not around the ring |
 | `FNX_DRAFT_LANES` | first | 0 | several streams: their draft calls in one, a position of the chains at a time. Six streams of new code: 345 to 404 tok/s on four cards, nothing on six, whose last stage waits anyway; on in the eight-card service |
-| `FNX_DRAFT_SAMPLE` | first | 1 | a sampled reply's drafts drawn at this share of its temperature |
 | `FNX_MTP_EXPERTS` | both | q2_0 | the draft layer's experts: `q4_0` from the BF16 checkpoint, as large in VRAM (`drafts`) |
 | `FNX_PIPE_TELL` | first | 0 | (default 1) a prompt pass goes to the last stage after the windows beside it |
 
