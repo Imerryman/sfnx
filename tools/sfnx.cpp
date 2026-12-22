@@ -407,6 +407,13 @@ struct Server {
     std::shared_ptr<fnx::ConvCache> cache;
     std::vector<Slot> slots;
     long clock = 0;
+    // FNX_READ_DECODE_SHARE=s (0 to 0.5; default 0, one window after each chunk): while a long prompt is read, the decoding
+    // lanes get about s of the time: after each pass but the last, windows until they have run s / (1 - s) of the pass's
+    const double read_share = [] {
+        const double v = fnx::env_num("FNX_READ_DECODE_SHARE", 0.0);
+        if (!(v >= 0.0 && v <= 0.5)) throw std::runtime_error("FNX_READ_DECODE_SHARE: 0 to 0.5");
+        return v;
+    }();
     int reading = -1;   // the slot whose prompt is being read (its lane is never parked for room)
     std::unique_ptr<fnx::BatchDecoder> dec;   // FNX_BATCH_DRAFTS: the batched windows carry drafts
 
@@ -801,17 +808,26 @@ struct Server {
     // batch read; slot -1, a solo read, ends on a BYIELD it can give way to), the decoding slots' windows. A decoding
     // window that finds no room is no failure of the read's request: it ends the engine, as it does outside a read
     std::function<void(int, int)> progress(int slot, long seq) {
-        return [this, slot, seq](int done, int total) {
+        auto since = std::make_shared<std::chrono::steady_clock::time_point>(std::chrono::steady_clock::now());
+        return [this, slot, seq, since](int done, int total) {
             say("PP " + std::to_string(done) + " " + std::to_string(total));
             if (in.stop_now) throw Interrupted{done};
             if (slot >= 0 ? in.yielded(slot, seq) || in.bstopped(slot, seq) : solo_yield_to(seq) >= 0) throw Interrupted{done};
             if (!any_decoding()) return;
+            const auto t0 = std::chrono::steady_clock::now();
+            const std::chrono::duration<double> pass = t0 - *since;
+            // nothing after the last pass (at most a first window's rows left): the read's first token is next, and then its
+            // lane decodes with the others. A prompt of one pass reads as fast as without a share
+            const double budget_s = done < total - fnx::MAXT ? pass.count() * read_share / (1.0 - read_share) : 0.0;
             try {
-                decode_step();
+                do {
+                    decode_step();
+                } while (any_decoding() && !in.stop_now && std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count() < budget_s);
                 drain_pipe();   // the next prompt chunk/checkpoint may call Engine
             } catch (const fnx::Refused& ex) {
                 throw std::runtime_error(std::string("a decoding window during a prompt read: ") + ex.what());
             }
+            *since = std::chrono::steady_clock::now();
         };
     }
 
