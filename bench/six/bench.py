@@ -589,7 +589,7 @@ def watch_heartbeat():
     while True:
         time.sleep(3)
         try:
-            age = time.time() - float((OUT / "heartbeat").read_text() or 0)
+            age = time.time() - (OUT / "heartbeat").stat().st_mtime   # its words are gone for a moment as they are written anew
         except (OSError, ValueError):
             continue   # being written
         if age > 20:
