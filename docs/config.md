@@ -16,6 +16,7 @@ lands off by default until the GPU checks pass ([docs/verification.md](verificat
 | `serve/sfnx-2card.json` | two cards (`"gpu": [0, 1]`), for an engine built with `make FNX_NCARD=2`: prod's settings without vision, a 32 GiB conversation cache, port 8095. The engine puts as many experts in RAM as the cards need at start; fp16 sums between the cards, slightly over the exactness bar (code KL 7.5e-4 against 6.1e-4, edit 7.1e-6 against 5.2e-6; the same top-1 as fp32) on two (`FNX_RING_F32=1`: fp32, within it and ~30% slower; [docs/benchmarks.md](benchmarks.md#two-cards-and-one-card)) |
 | `serve/sfnx-4card.json` | four cards (`"gpu": [0, 1, 2, 3]`), for an engine built with `make FNX_NCARD=4`: prod's settings with vision on card 3, a 32 GiB conversation cache, port 8095. Untested on hardware ([Card count](#card-count)) |
 | `serve/sfnx-6card.json` | six cards as two processes (`stage`, below): layers 0 to 35 on `"gpu": [0, 1, 2, 3]` (`make FNX_NCARD=4 bin/sfnx`), the rest, the head and the draft layer on 4 and 5 (`make FNX_NCARD=2 bin/sfnx_stage`, copied to `bin/sfnx_stage_f2`); no vision, a 24 GiB conversation cache, port 8095. For 2 x 32 + 2 x 16 GB V100s and 2 x 16 GB ones on the other socket (`stage.cpus` is its cores), measured with [bench/six](../bench/six/README.md) |
+| `serve/sfnx-8card.json` | eight cards as two equal stages of four, a socket each: layers 0 to 25 on cards 0 to 3, the rest, the head and the draft layer on 4 to 7 (`make FNX_NCARD=4 bin/sfnx bin/sfnx_stage`, the second copied to `bin/sfnx_stage_f4`), else as the six cards'. For 2 x 32 + 2 x 16 GB V100s on both sockets; not run yet (its last stage's program has, on six cards) |
 | `serve/sfnx-27b.json` | Qwen3.8-27B (dense) Q8_0, for an engine built with `make FNX_MODEL=27b` ([Model](#model)): 262,144 context, 6 lanes, f16 K/V, its own draft layer (`--mtp nextn`), `--spec 4`, vision on card 2 with 2.5 GiB a card kept from the K/V pool for it (`FNX_KV_RESERVE_MIB`), port 8096. `models` must point at the folder holding `Q8_0/Qwen3.8-27B-Q8_0.gguf` and its `mmproj-F16.gguf` |
 | `serve/sfnx.service.in` | the systemd unit's template: `make install` fills in the checkout (`@ROOT@`), the config (`@CONFIG@`: `serve/sfnx.json`, or `make install CONFIG=path`) and whoever runs it (`@USER@`, `@GROUP@`) and writes `/etc/systemd/system/sfnx.service`. It overrides the config's port with `--port 8080` |
 | `serve/run.sh [CONFIG]` | the same as a transient unit on the config's own port (8095 for `sfnx.json`), with `LimitMEMLOCK` raised |
@@ -60,7 +61,7 @@ with long-distance matching (an agent conversation resends its history every tur
 total passes `max_gib`. The directory is the server user's only (0700, files 0600): prompts hold what clients sent.
 Needs Python 3.14 (`compression.zstd`). A malformed `capture` stops the start.
 
-`stage` starts and supervises a Flash-Next 4+2 pair. It takes `exe` (the two-card `bin/sfnx_stage_f2`), disjoint
+`stage` starts and supervises a Flash-Next 4+2 or 4+4 pair. It takes `exe` (`bin/sfnx_stage`, built for its cards), disjoint
 `gpu` numbers, `split` (1..47), `args` (`--native MODEL [--mtp DIR [--draft-vocab FILE]]`), its own `env`, and optional
 `cpus` (for example `18-26,54-62`). Both processes must name the same model. The front starts the stage first,
 translates its arguments to the worker's positional form, and sets matching fresh `FNX_PIPE_ID` and
@@ -80,8 +81,8 @@ lower that. The host conversation cache does not increase live GPU room.
 `split` decides more than the balance of the two stages: an expert the last stage's cards cannot hold is copied over
 PCIe in every window that picks it, and read in place by prompts under `FNX_PF_STAGE_ROWS`. On 2 x 32 + 2 x 16 GB and
 2 x 16 GB V100s with UD-Q4_K_XL, split 34 leaves 1,600 of the last stage's 7,168 experts in RAM; 36 with `FNX_ARENA=1`
-leaves none, with room for 982K positions of K/V before the first lend and 4.0M with every lend: a code edit 236 against
-351 tok/s, the first token after a 1,024-token prompt 1,400 against 502 ms. A stage leaves no experts in RAM by default
+leaves none, with room for 982K positions of K/V before the first lend and 4.0M with every lend: a code edit 316 against
+368 tok/s, the first token after a 1,024-token prompt 1,400 against 502 ms. A stage leaves no experts in RAM by default
 (`FNX_EXPERT_RAM_GIB` 0 there, 3 in one process).
 
 The front end's own environment (names kept from Strata): `STRATA_API_KEY` and `STRATA_ALLOWED_HOSTS` (as the config's

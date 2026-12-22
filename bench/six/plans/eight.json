@@ -1,97 +1,269 @@
 {
- "about": "eight cards, two stages of four, by the first layer of the second, windows ahead on and off",
+ "about": "eight cards, two stages of four, each on a socket of its own with 2 x 32 GB and 2 x 16 GB: the links between a stage's cards, the checks of `right`, then the speed at cut 26 and beside it, long conversations, a soak, the front end",
  "order": [
-  "s28",
-  "s26",
-  "s30",
-  "s28-plain"
- ],
- "tests": [
-  "solo",
-  "short",
-  "turn",
-  "lanes",
-  "long1",
-  "beside",
-  "deep",
-  "long6"
+  "links",
+  "links-last",
+  "exact8",
+  "code8",
+  "edit8",
+  "picture8",
+  "batch8",
+  "churn8",
+  "eight",
+  "cut27",
+  "cut25",
+  "cut28",
+  "eight-plain",
+  "four8",
+  "eight-deep",
+  "eight-soak",
+  "eight-front"
  ],
  "layouts": {
-  "s28": {
+  "links": {
+   "cards": 4,
+   "gpus": "0,1,2,3,4,5",
+   "tool": "bin/xfer_bench"
+  },
+  "links-last": {
+   "cards": 4,
+   "gpus": "4,5,6,7,0,1",
+   "tool": "bin/xfer_bench"
+  },
+  "exact8": {
    "cards": 8,
-   "split": 28,
+   "split": 26,
    "env": {
     "FNX_ARENA": "1",
-    "FNX_READ_TAIL": "15",
-    "FNX_DECODE_TIMING": "1",
     "FNX_AHEAD": "1",
     "FNX_PAR_CAPTURE": "1",
-    "FNX_RING_DIRECT": "1",
-    "FNX_READ_DECODE_SHARE": "0.2"
+    "FNX_RING_DIRECT": "1"
    },
    "env2": {
     "FNX_ARENA": "1",
     "FNX_PAR_CAPTURE": "1",
     "FNX_RING_DIRECT": "1"
    },
+   "args": {
+    "--max-context": "8192",
+    "--batch": "1"
+   },
+   "tool": "bin/fnx_run MODEL ahead ref/long2.bin 700 3000 5",
    "cpus2": "18-35,54-71"
   },
-  "s26": {
+  "code8": {
    "cards": 8,
    "split": 26,
    "env": {
     "FNX_ARENA": "1",
     "FNX_READ_TAIL": "15",
-    "FNX_DECODE_TIMING": "1",
     "FNX_AHEAD": "1",
+    "FNX_PREFILL": "1",
     "FNX_PAR_CAPTURE": "1",
-    "FNX_RING_DIRECT": "1",
-    "FNX_READ_DECODE_SHARE": "0.2"
+    "FNX_RING_DIRECT": "1"
    },
    "env2": {
     "FNX_ARENA": "1",
     "FNX_PAR_CAPTURE": "1",
     "FNX_RING_DIRECT": "1"
    },
+   "tool": "bin/fnx_run MODEL logits ref/code1.bin ref/lgr/llama_cuda_code1.lgr 5 /out/eight-code1.lgr",
+   "args": {
+    "--max-context": "65536",
+    "--batch": "1"
+   },
+   "nodraft": true,
    "cpus2": "18-35,54-71"
   },
-  "s30": {
+  "edit8": {
    "cards": 8,
-   "split": 30,
+   "split": 26,
    "env": {
     "FNX_ARENA": "1",
     "FNX_READ_TAIL": "15",
-    "FNX_DECODE_TIMING": "1",
     "FNX_AHEAD": "1",
+    "FNX_PREFILL": "1",
     "FNX_PAR_CAPTURE": "1",
-    "FNX_RING_DIRECT": "1",
-    "FNX_READ_DECODE_SHARE": "0.2"
+    "FNX_RING_DIRECT": "1"
    },
    "env2": {
     "FNX_ARENA": "1",
     "FNX_PAR_CAPTURE": "1",
     "FNX_RING_DIRECT": "1"
    },
+   "tool": "bin/fnx_run MODEL logits ref/edit1.bin ref/lgr/llama_cuda_edit1.lgr 5 /out/eight-edit1.lgr",
+   "args": {
+    "--max-context": "65536",
+    "--batch": "1"
+   },
+   "nodraft": true,
    "cpus2": "18-35,54-71"
   },
-  "s28-plain": {
+  "picture8": {
    "cards": 8,
+   "split": 26,
+   "env": {
+    "FNX_ARENA": "1",
+    "FNX_READ_TAIL": "15",
+    "FNX_AHEAD": "1",
+    "FNX_PREFILL": "1",
+    "FNX_PAR_CAPTURE": "1",
+    "FNX_RING_DIRECT": "1",
+    "FNX_IMAGES": "ref/img/sphinx.sve"
+   },
+   "env2": {
+    "FNX_ARENA": "1",
+    "FNX_PAR_CAPTURE": "1",
+    "FNX_RING_DIRECT": "1"
+   },
+   "tool": "bin/fnx_run MODEL logits ref/img/sphinx.bin ref/img/sphinx.lgr 5 /out/eight-picture.lgr",
+   "args": {
+    "--max-context": "65536",
+    "--batch": "1"
+   },
+   "nodraft": true,
+   "cpus2": "18-35,54-71"
+  },
+  "batch8": {
+   "cards": 8,
+   "split": 26,
+   "env": {
+    "FNX_ARENA": "1",
+    "FNX_AHEAD": "1",
+    "FNX_BATCH_DRAFTS": "1",
+    "FNX_PAR_CAPTURE": "1",
+    "FNX_RING_DIRECT": "1"
+   },
+   "env2": {
+    "FNX_ARENA": "1",
+    "FNX_BATCH_DRAFTS": "1",
+    "FNX_PAR_CAPTURE": "1",
+    "FNX_RING_DIRECT": "1"
+   },
+   "args": {
+    "--max-context": "65536",
+    "--batch": "6"
+   },
+   "tool": "bin/batch_test MODEL DRAFT VOCAB 64 ref/long2.bin ref/code1.bin ref/long2.bin",
+   "cpus2": "18-35,54-71"
+  },
+  "churn8": {
+   "cards": 8,
+   "split": 26,
+   "env": {
+    "FNX_ARENA": "1",
+    "FNX_AHEAD": "1",
+    "FNX_BATCH_DRAFTS": "1",
+    "FNX_ARENA_CHURN": "1",
+    "FNX_PAR_CAPTURE": "1",
+    "FNX_RING_DIRECT": "1"
+   },
+   "env2": {
+    "FNX_ARENA": "1",
+    "FNX_BATCH_DRAFTS": "1",
+    "FNX_ARENA_CHURN": "1",
+    "FNX_PAR_CAPTURE": "1",
+    "FNX_RING_DIRECT": "1"
+   },
+   "args": {
+    "--max-context": "65536",
+    "--batch": "6"
+   },
+   "tool": "bin/batch_test MODEL DRAFT VOCAB 24 ref/long2.bin ref/code1.bin ref/long2.bin",
+   "cpus2": "18-35,54-71"
+  },
+  "eight": {
+   "serve": "sfnx-8card.json",
+   "env": {
+    "FNX_DECODE_TIMING": "1"
+   },
+   "tests": [
+    "solo",
+    "switch",
+    "turn",
+    "short",
+    "lanes",
+    "long1",
+    "beside",
+    "long6"
+   ]
+  },
+  "cut27": {
+   "serve": "sfnx-8card.json",
+   "env": {
+    "FNX_DECODE_TIMING": "1"
+   },
+   "split": 27,
+   "tests": [
+    "solo",
+    "lanes",
+    "long1"
+   ]
+  },
+  "cut25": {
+   "serve": "sfnx-8card.json",
+   "env": {
+    "FNX_DECODE_TIMING": "1"
+   },
+   "split": 25,
+   "tests": [
+    "solo",
+    "lanes",
+    "long1"
+   ]
+  },
+  "cut28": {
+   "serve": "sfnx-8card.json",
+   "env": {
+    "FNX_DECODE_TIMING": "1"
+   },
    "split": 28,
+   "tests": [
+    "solo",
+    "lanes",
+    "long1"
+   ]
+  },
+  "eight-plain": {
+   "serve": "sfnx-8card.json",
    "env": {
-    "FNX_ARENA": "1",
-    "FNX_READ_TAIL": "15",
     "FNX_DECODE_TIMING": "1",
-    "FNX_AHEAD": "0",
-    "FNX_PAR_CAPTURE": "1",
-    "FNX_RING_DIRECT": "1",
-    "FNX_READ_DECODE_SHARE": "0.2"
+    "FNX_AHEAD": "0"
    },
-   "env2": {
-    "FNX_ARENA": "1",
-    "FNX_PAR_CAPTURE": "1",
-    "FNX_RING_DIRECT": "1"
+   "tests": [
+    "solo"
+   ]
+  },
+  "four8": {
+   "cards": 4,
+   "env": {
+    "FNX_DECODE_TIMING": "1"
    },
-   "cpus2": "18-35,54-71"
+   "tests": [
+    "solo",
+    "lanes",
+    "long1"
+   ]
+  },
+  "eight-deep": {
+   "serve": "sfnx-8card.json",
+   "env": {
+    "FNX_DECODE_TIMING": "1"
+   },
+   "tests": [
+    "deep",
+    "full"
+   ]
+  },
+  "eight-soak": {
+   "serve": "sfnx-8card.json",
+   "tests": [
+    "soak"
+   ]
+  },
+  "eight-front": {
+   "serve": "sfnx-8card.json",
+   "front": true
   }
  }
 }

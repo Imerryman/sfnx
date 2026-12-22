@@ -75,26 +75,35 @@ that was killed keeps its memory until it is a zombie, a second or more after it
 
 ## Eight cards
 
-Two stages of four: the last process is `bin/sfnx_stage` built with `FNX_NCARD=4`, as `bin/sfnx_stage_f4`. In a plan:
+Two equal stages of four, each on a socket of its own: 2 x 32 GB and 2 x 16 GB behind two PCIe switches, all four CUDA
+peers of each other (no card is one across the sockets, and an engine refuses a pair that are not as it starts).
+`serve/sfnx-8card.json` is the six-card service with layers 26 to 47 on cards 4 to 7, by the last stage's program built
+for four cards like the first's, on all of the second socket's cores:
 
-    {"cards": 8, "split": 28, "env": {...}, "env2": {...}, "cpus2": "18-35,54-71"}
+    make FNX_NCARD=4 bin/sfnx bin/sfnx_stage && cp bin/sfnx_stage bin/sfnx_stage_f4
 
-`cards` in `host.env` then lists eight, each stage's four together on one socket, in PCI order (`gpus`, `gpus2` in the
-layout name others). Nothing else changes: same settings, same tests. As a service, `serve/sfnx-6card.json` with `stage`'s
-`"gpu": [4, 5, 6, 7]`, `"exe": "bin/sfnx_stage_f4"` and the split. The plan `two-four` tries that last stage's program on six
-cards, two first (`bin/sfnx` built with `FNX_NCARD=2`, as `bin/sfnx_f2`) and four last.
+`cards` in `host.env` then lists all eight in PCI order. The plan `eight`, in three holds:
 
-**Which cards together.** A stage's cards must be CUDA peers of each other, and no card is one across the sockets: the four
-on one socket are a stage, the four on the other the other, and nothing else is possible (an engine refuses a pair that are
-not peers as it starts). In a stage, PCI order puts the two cards behind one PCIe switch side by side. Four cards of one
-size on a socket are better than two sizes on both: `bin/split_plan` then gives every card the same share of the experts
-(5,5,5,5) at any cut and leaves room for 46,000 K/V pages on 4 x 32 GB; 2 x 32 + 2 x 16 GB get 6,6,4,4 at 28 layers and
-5,5,5,5 only at 26 or fewer. Every expert fits in VRAM either way.
+    run.sh links8 30 TREE eight --only links,links-last,exact8,code8,edit8,picture8,batch8,churn8
+    run.sh speed8 45 TREE eight --only eight,cut27,cut25,cut28,eight-plain,four8
+    run.sh long8  45 TREE eight --only eight-deep,eight-soak,eight-front
 
-**Not an even cut.** The last stage also runs the head and every lane's draft calls, about 5 ms a window with six lanes
-decoding, so by the six cards' timings the two are even near 30 for decoding and near 25 for long prompts; at 24 / 24 six
-lanes would gain next to nothing over six cards. `plans/eight.json` tries 28, 26 and 30, and 28 without windows ahead.
-Two things would move the balance: the draft calls go lane by lane, one after another (`BatchDecoder::draft_next`), and one
-call for every lane of a window would take most of those 5 ms off the last stage; and its cards each read a prompt chunk's
-rows whole from host memory, two over one switch's uplink (30 ms for 4,096 rows), where each could read half and hand it to
-the other peer to peer.
+`links`, `links-last`: every pair in a stage about 1 us a hop, as on six cards (0.9 behind one switch, 1.1 across the
+two); a pair without peer access fails at once. Before that, new cards want their whole VRAM behind BAR1 (`nvidia-smi -q
+-d MEMORY`) and `OK` between all four in `nvidia-smi topo -p2p w`.
+
+**The cut.** 26, by `bin/split_plan`: up to 27 layers the first stage's cards hold even shares of its experts (5,5,5,5 of
+20 blocks); from 28 its 16 GB cards are short, the shares are 6,6,4,4, and the 32 GB cards do a fifth more of every
+layer's expert work than an even share. The last stage's are even at any cut from 22. Every expert fits in VRAM. The first
+stage has 4,155 K/V pages of its own at 26 (2,860 at 27, 5,450 at 25), the last 7,384; six conversations of 200k tokens
+take 6,765, and what is missing the coldest experts lend. By the six cards' timings the stages would be even near 30 for
+decoding, as the last one also runs the head and every lane's draft calls (3 to 5 ms a window), and near 25 for long
+prompts; `cut27`, `cut25` and `cut28` measure it.
+
+`two-four` tries that last stage's program on six cards, two first (`bin/sfnx` and `bin/fnx_run` built with `FNX_NCARD=2`,
+as `bin/sfnx_f2`, `bin/fnx_run_f2`) and four last, the 16 GB pair before the 32 GB one as on the second socket.
+
+**Two engines instead.** Each socket could also run a four-card engine of its own (`serve/sfnx-4card.json`), a router before
+them: every stream at `four8`'s speeds, twice the lanes, and a failure takes half of them. The two stages are for a lone
+stream, for long prompts and for one pool of K/V; for many streams at once compare `eight`'s six lanes with two `four8`s of
+three.

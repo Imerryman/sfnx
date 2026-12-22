@@ -94,7 +94,7 @@ def served(spec):
     args = {k: v for k, v in zip(a[::2], a[1::2]) if k not in ("--native", "--mtp", "--draft-vocab")}
     full = {k: str(TREE / v) if k == "FNX_EXPERT_PROFILE" else v for k, v in cfg["env"].items()}
     last = {k: str(TREE / v) if k == "FNX_EXPERT_PROFILE" else v for k, v in stage.get("env", {}).items()}
-    return {**spec, "cards": len(cfg["gpu"]) + len(stage.get("gpu", [])), "split": stage.get("split"), "cpus2": stage.get("cpus", ""),
+    return {**spec, "cards": len(cfg["gpu"]) + len(stage.get("gpu", [])), "split": spec.get("split", stage.get("split")), "cpus2": stage.get("cpus", ""),
             "args": {**args, **spec.get("args", {})}, "env": {**full, **spec.get("env", {})}, "env2": {**last, **spec.get("env2", {})}}
 
 
