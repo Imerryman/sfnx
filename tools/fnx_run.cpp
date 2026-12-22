@@ -17,6 +17,8 @@
 //                                             step of the pipeline prototype (FNX_REC, tools/fnx_pipe.cpp)
 // fnx_run MODEL.gguf ahead REF.bin C N [SEED]  windows started on guesses (FNX_AHEAD=1, two processes) against plain ones:
 //                                             N rows after C of the reference's, the same logits byte for byte
+// fnx_run MODEL.gguf arena REF.bin N          a second lane whose own block the arena lent the room for: N rows of each lane,
+//                                             the same logits before and after resets and give-backs
 // fnx_run MODEL.gguf exact|read|decode|batch|compare ...   the lab's standard checks (lab_check below)
 #include <cmath>
 #include <numeric>
@@ -1020,7 +1022,8 @@ static bool lab_mode(const std::string& mode) {
 static bool args_ok(int argc, char** argv) {
     const std::string mode = argc >= 3 ? argv[2] : "";
     const bool plain = mode == "check" || mode == "gen" || mode == "rows" || mode == "bench" || mode == "bench_step" || mode == "mtp" ||
-                       mode == "spec" || mode == "logits" || mode == "lanes_greedy" || mode == "prompt" || mode == "lanes_decode" || mode == "ahead";
+                       mode == "spec" || mode == "logits" || mode == "lanes_greedy" || mode == "prompt" || mode == "lanes_decode" || mode == "ahead" ||
+                       mode == "arena";
 #if FNX_NANO
     // the lab modes read Flash-Next's prompts, draft vocabulary, stop tokens and references
     if (lab_mode(mode) && mode != "compare") {
@@ -1035,6 +1038,7 @@ static bool args_ok(int argc, char** argv) {
                "  check REF.bin OUT.bin [W] | gen REF.bin N | rows REF.bin T N | bench REF.bin T N | bench_step REF.bin L N C [step]\n"
                "  mtp RT_DIR REF.bin N K [VOCAB [LK]] | spec REF.bin GEN.txt K [BAD%] | logits PROMPT.bin CONT.lgr T OUT.lgr\n"
                "  lanes_greedy REF.bin L N | prompt REF.bin N [N...] | lanes_decode DRAFT N RUN [RUN...] | ahead REF.bin C N [SEED]\n"
+               "  arena REF.bin N\n"
                "  exact [NAME] | read N [N...] | decode [N] [K] [LK] [SAMPLES] | bdecode [LANES] [N] [PROMPTS] | cache2 | batch [GEN] | compare REF.lgr OTHER.lgr\n",
                stderr);
     return false;
@@ -1487,7 +1491,10 @@ extern "C" int fnx_run_cmd(fnx::Model* model, int argc, char** argv) {
     } else if (mode == "ahead") {
         // the reference's rows C .. C + N - 1 in plain windows, then on a fresh sequence in windows whose last rows are often
         // wrong (cut back at the commit), most with a guess started behind them: the rows that follow, those with wrong
-        // ones after them, or wrong from the first (Engine::ahead). Wherever a row stood, its logits are the plain ones
+        // ones after them, or wrong from the first (Engine::ahead). Wherever a row stood, its logits are the plain ones.
+        // Near the end of a K/V page every window has a long guess that runs into the next. Let go, it leaves nothing: the
+        // lane holds the pages its rows fill and no other is missing from the pool (the last stage's process compares its
+        // own with these at every commit), and the conversation saved there and brought back goes on with the plain logits
         if (argc < 6) { std::fprintf(stderr, "ahead needs C N\n"); return 2; }
         const int C = std::atoi(argv[4]), n = std::atoi(argv[5]);
         if (!e.can_ahead()) { std::fprintf(stderr, "ahead: FNX_AHEAD=1 on the first of two processes (FNX_LAYERS), two window slots\n"); return 2; }
@@ -1521,7 +1528,8 @@ extern "C" int fnx_run_cmd(fnx::Model* model, int argc, char** argv) {
         }
         e.reset();
         e.prefill(head, tok(C));
-        int windows = 0, kept = 0, dropped = 0, bad = 0, first = -1;
+        int windows = 0, kept = 0, dropped = 0, bad = 0, first = -1, past = 0, saved = 0, pages_off = 0;
+        const int all_pages = e.free_pages() + e.lane_pages(e.lane());
         std::vector<int> w, g;
         int good = 0, ggood = 0;
         bool launched = false;
@@ -1535,11 +1543,12 @@ extern "C" int fnx_run_cmd(fnx::Model* model, int argc, char** argv) {
                 make(i, w, good, false);
                 e.verify_launch(w);
             }
-            const int T = (int) w.size();
-            const bool whole = good == T && i + T < n;
+            const int T = (int) w.size(), page_left = fnx::KVP_POS - e.pos() % fnx::KVP_POS;
+            const bool whole = good == T && i + T < n, page_end = page_left <= 2 * fnx::MAXT;
             g.clear();
-            if (pick(8)) {
-                make(i + T, g, ggood, !whole || !pick(4));
+            if (page_end || pick(8)) {
+                make(i + T, g, ggood, !whole || (page_end ? pick(4) : !pick(4)));
+                if (page_end && (!whole || ggood == 0)) g = rows(C + i + T, fnx::MAXT, 0);
                 if (!e.ahead(g)) { std::fprintf(stderr, "ahead: refused behind %d rows at %d\n", T, i); return 1; }
             }
             e.verify_finish();
@@ -1547,15 +1556,80 @@ extern "C" int fnx_run_cmd(fnx::Model* model, int argc, char** argv) {
             for (int t = 0; t < good; ++t)
                 if (l[(size_t) t] != want[(size_t) (i + t)] && ++bad == 1) first = i + t;
             launched = whole && !g.empty() && ggood > 0;
+            const int ran_to = e.pos() + T + (int) g.size();
             e.commit(good, launched);
             kept += launched, dropped += !g.empty() && !launched, ++windows;
+            if (!launched) {
+                const int held = e.lane_pages(e.lane());
+                pages_off += held != e.pos() / fnx::KVP_POS + 1 || held + e.free_pages() != all_pages;
+                if (!g.empty() && ran_to / fnx::KVP_POS > e.pos() / fnx::KVP_POS && past++ % 2 == 0) {
+                    const auto s = e.save_state(true);
+                    e.reset();
+                    e.load_state(*s);
+                    ++saved;
+                }
+            }
             i += good;
             if (launched) w = g, good = ggood;
         }
         std::printf("ahead: %d rows in %d windows, %d guesses kept, %d dropped: %d rows with other logits than plain windows'", n, windows, kept, dropped, bad);
         if (bad) std::printf(" (the first: row %d)", first);
-        std::printf("\n");
-        return bad || !kept || !dropped ? 1 : 0;
+        std::printf("; %d dropped past the end of a page, %d of them saved and brought back: %d times other pages than the rows fill\n", past, saved, pages_off);
+        return bad || pages_off || !kept || !dropped || !saved ? 1 : 0;
+    } else if (mode == "arena") {
+        // the second lane's block (recurrent states, raw keys) goes on lent pages when the pool has none for it (FNX_ARENA=1,
+        // FNX_ARENA_BASE_PAGES small, FNX_LANES 1): both lanes' rows, then again after a reset of both and all the arena can
+        // give back, with more lent for a longer conversation, and after that one's end. The same logits every time: no
+        // expert is copied over the lane's states, and no state is written over an expert
+        if (argc < 5) { std::fprintf(stderr, "arena needs N\n"); return 2; }
+        const int n = std::atoi(argv[4]);
+        if (n < 1 || n + 9000 > e.max_ctx()) { std::fprintf(stderr, "arena: N of 1 or more, within FNX_MAX_CTX past 9000\n"); return 2; }
+        const int two = e.add_lane();
+        int lent = 0;
+        for (const int s : e.arena_lent()) lent = std::max(lent, s);
+        if (!lent) { std::fprintf(stderr, "arena: the second lane's block fits the pool's own pages: FNX_ARENA=1 with fewer (FNX_ARENA_BASE_PAGES)\n"); return 2; }
+        auto said = [&](int lane, int C) {   // rows C .. C + N - 1 of the lane's own rotation of the prompt, read from the start: their logits
+            auto tok = [&](int i) { return toks[(size_t) (i + 31 * lane) % toks.size()]; };
+            e.use_lane(lane);
+            e.reset();
+            std::vector<int> head;
+            for (int i = 0; i < C; ++i) head.push_back(tok(i));
+            e.prefill(head, tok(C));
+            std::string out;
+            for (int i = 0; i < n;) {
+                std::vector<int> w;
+                while ((int) w.size() < fnx::MAXT && i < n) w.push_back(tok(C + i++));
+                e.verify(w);
+                const std::vector<float> l = e.last_logits((int) w.size());
+                out.append((const char*) l.data(), l.size() * sizeof(float));
+                e.commit((int) w.size());
+            }
+            return out;
+        };
+        const std::string a = said(0, 700), b = said(two, 300);
+        int bad = 0;
+        auto again = [&](const char* when) {
+            const bool same_b = said(two, 300) == b, same_a = said(0, 700) == a, still_b = said(two, 300) == b;
+            std::printf("arena: %s: the lane with the lent block %s, the other %s\n", when, same_b && still_b ? "the same" : "DIFFERS", same_a ? "the same" : "DIFFERS");
+            bad += !same_a + !same_b + !still_b;
+        };
+        auto give_back = [&] {
+            for (const int lane : {0, two}) e.use_lane(lane), e.reset();
+            e.arena_reclaim(0.0);
+        };
+        again("as made");
+        give_back();
+        again("reset, all given back");
+        (void) said(0, 9000);
+        e.arena_reclaim(0.0);
+        {
+            const bool same = said(two, 300) == b;
+            std::printf("arena: beside a conversation of 9,000 tokens: %s\n", same ? "the same" : "DIFFERS");
+            bad += !same;
+        }
+        give_back();
+        again("given back once more");
+        return bad ? 1 : 0;
     } else if (mode == "lanes_greedy") {
         // L lanes, each the prompt rotated by 97 r tokens: N greedy tokens each alone (one lane at a time, a row a window),
         // then the same N on L more lanes decoding together (step: a row a lane). Exit 1 unless every lane's tokens match

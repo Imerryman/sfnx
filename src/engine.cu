@@ -784,10 +784,7 @@ void Engine::arena_reclaim(double hold_s) {
     }
     if (!arena_cap_ || arena_w_ == arena_base_) return;
     if (std::chrono::duration<double>(std::chrono::steady_clock::now() - arena_last_lend_).count() < hold_s) return;
-    int top = arena_base_;
-    for (const LaneHost& L : lanes_)
-        for (int pg : L.pages) top = std::max(top, pg + 1);
-    if (top < arena_w_) arena_set(top);
+    if (const int top = kv_pool_top(arena_base_, lanes_); top < arena_w_) arena_set(top);
 }
 
 // FNX_ARENA_CHURN=1 (a test): before every window, ARENA_STEP more pages lent and the pool's top then given back to the
@@ -795,9 +792,7 @@ void Engine::arena_reclaim(double hold_s) {
 void Engine::arena_churn() {
     static const bool on = env_flag("FNX_ARENA_CHURN");
     if (!on || !arena_cap_) return;
-    int top = arena_base_;
-    for (const LaneHost& L : lanes_)
-        for (int pg : L.pages) top = std::max(top, pg + 1);
+    const int top = kv_pool_top(arena_base_, lanes_);
     arena_set(std::min(arena_cap_, std::max(arena_w_, top) + ARENA_STEP));
     arena_set(top);
 }
@@ -892,15 +887,7 @@ int Engine::add_lane() {
     const size_t ring_bytes = (size_t) qsa_ring_rows() * 128 * sizeof(uint16_t);
     auto page_bytes = [](int c) { return process_kvp_page(c) * sizeof(uint16_t); };
     const int n = lane_block_pages();
-    // a run of n free pages, highest first
-    std::vector<int> fr(free_pages_);
-    std::sort(fr.begin(), fr.end());
-    int start = -1;
-    for (int i = (int) fr.size() - n; i >= 0; --i)
-        if (fr[(size_t) i + n - 1] - fr[(size_t) i] == n - 1) {
-            start = fr[(size_t) i];
-            break;
-        }
+    int start = kv_block_start(free_pages_, n, arena_cap_ ? arena_base_ : INT32_MAX);
     // an arena lends the run at its top (a lane's block stays as long as the engine: those slots stay lent)
     if (start < 0 && arena_w_ + n <= arena_cap_) {
         start = arena_w_;

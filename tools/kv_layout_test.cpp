@@ -48,9 +48,36 @@ void saved_spans(const fnx::KvLayerSlots& layout) {
     }
 }
 }
+// A lane's own block that an arena lent the room for, through a reset, a give-back and a second lend: what lies under it is
+// never given back, so no expert is copied over the lane's states (Engine::add_lane, arena_reclaim).
+static void lane_blocks() {
+    using namespace fnx;
+    struct Lane { int block0 = -1, block_n = 0; std::vector<int> pages; };
+    constexpr int OWN = 10;
+    std::vector<Lane> lanes(1);
+    lanes[0].pages = {0, 1, 2, 3, 4, 5, 6, 7};
+    check(kv_pool_top(OWN, lanes) == OWN);
+    check(kv_block_start({8, 9}, 4, OWN) == -1);        // no run: the arena lends the block's pages at its top
+    lanes.push_back({OWN, 4, {}});
+    check(kv_pool_top(OWN, lanes) == 14);
+    lanes[1].pages = {8, 9, 14, 15, 16};                // its conversation, past the block after a second lend
+    check(kv_pool_top(OWN, lanes) == 17);
+    lanes[1].pages.clear();                             // reset: the block stays where it is
+    lanes[0].pages.clear();
+    check(kv_pool_top(OWN, lanes) == 14);
+    lanes[0].pages = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 14};   // and the next lend goes on from its end
+    check(kv_pool_top(OWN, lanes) == 15);
+    // among free pages the highest of the pool's own; past them the lowest lent, so that the least stays lent for good
+    check(kv_block_start({9, 7, 8, 1, 2, 3, 4, 5}, 3, OWN) == 7);
+    check(kv_block_start({3, 2, 1, 20, 21, 22, 23, 14, 15, 16}, 3, OWN) == 1);
+    check(kv_block_start({1, 2, 20, 21, 22, 23, 14, 15, 16}, 3, OWN) == 14);
+    check(kv_block_start({8, 9, 10, 11, 20, 21, 22}, 3, OWN) == 8);
+    check(kv_block_start({5, 6, 9}, 3, INT32_MAX) == -1 && kv_block_start({5, 6, 7, 11, 12, 13}, 3, INT32_MAX) == 11);
+}
 int main() {
     using namespace fnx;
     try {
+        lane_blocks();
         const KvLayerSlots full{0, NL, true};
         int all = 1;
         for (int l = 0; l < NL; ++l) all += is_attn(l);

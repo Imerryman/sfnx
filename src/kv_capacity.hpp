@@ -55,6 +55,33 @@ inline int kv_lane_pages(size_t page, int ring_rows, int lo, int hi) {
     return most;
 }
 
+// Where a lane's own block of n pages (its recurrent states and raw-key rings) goes among the free ones, -1: no run of n.
+// The highest below `own`, since conversations take low pages first. Else, in what an arena has lent, the lowest: a block
+// stays as long as the engine, and with it its slots and every one below stay lent.
+inline int kv_block_start(std::vector<int> free, int n, int own) {
+    std::sort(free.begin(), free.end());
+    int start = -1;
+    for (size_t i = 0; i + (size_t) n <= free.size(); ++i) {
+        const int last = free[i + (size_t) n - 1];
+        if (last - free[i] != n - 1) continue;
+        if (last >= own && start >= 0) break;
+        start = free[i];
+        if (last >= own) break;
+    }
+    return start;
+}
+// The first page past every one in use, `base` at least: an arena may give back what lies from there on. A lane holds its
+// conversation's `pages` and its own block (block_n pages from block0), which stays when the conversation is reset
+template<class Lanes>
+int kv_pool_top(int base, const Lanes& lanes) {
+    int top = base;
+    for (const auto& lane : lanes) {
+        if (lane.block_n > 0) top = std::max(top, lane.block0 + lane.block_n);
+        for (int page : lane.pages) top = std::max(top, page + 1);
+    }
+    return top;
+}
+
 // The save/restore spans, shared with the model-free layout check. Unowned layers have null device pointers;
 // exclude them before even forming an offset into their convolution histories.
 template<class Card, class Weights>
