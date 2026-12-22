@@ -1162,7 +1162,7 @@ static void fence_lane_cards(const fnx::ds41::Plan& plan, const char* what) {
 // FNX_MAX_CTX, at least the longest prompt and N. Pipeline stages (FNX_STAGES; ds41 WP5): FNX_PIPE_GROUPS=G lane groups
 // (default 2 with stages and two lanes or more, else 1; the run's lanes dealt in order), each group's windows launched and settled apart
 // (BatchDecoder::launch / settle) in turn, so one group's window runs on a later stage while the next group's runs on the
-// stage before
+// stage before. A run "@FNX_NAME=VALUE" sets that setting for the runs after it; FNX_BDECODE_IDS=1 prints each lane's tokens
 using LanePrompts = std::vector<std::vector<int>>;
 
 static LanePrompts lane_prompts(const std::string& run) {
@@ -1240,6 +1240,12 @@ static int lanes_decode_run(fnx::Engine& e, const std::string& run, const LanePr
     };
     auto report = [&](double decode_wall_s, double native_decode_s, long tokens, const char* native_clock) {
         if (require_block) block_report.report();
+        if (!phase && fnx::env_flag("FNX_BDECODE_IDS"))
+            for (int r = 0; r < nl; ++r) {
+                std::printf("lanes_decode ids lane=%d:", r);
+                for (auto i = bl[(size_t) r].ctx.begin() + prompts[(size_t) r].size(); i != bl[(size_t) r].ctx.end(); ++i) std::printf(" %d", *i);
+                std::putchar('\n');
+            }
         if (phase) {
             phase->prefill_s = read_s;
             phase->decode_wall_s = decode_wall_s;
@@ -1400,6 +1406,20 @@ static int lanes_decode(fnx::Model& m, const fnx::Mtp* mtp, int n, const std::ve
     size_t run_number = 0;
 #endif
     for (const auto& run : runs) {
+        // "@NAME=VALUE" sets a setting for the runs after it ("@NAME=" unsets it): what an Engine reads when it is made can
+        // be compared on one loaded model. What the model's load read stays as it was.
+        if (!run.empty() && run[0] == '@') {
+            const size_t eq = run.find('=');
+            if (eq == std::string::npos || eq < 5 || run.compare(1, 4, "FNX_")) {
+                std::fprintf(stderr, "lanes_decode: @FNX_NAME=VALUE, not '%s'\n", run.c_str());
+                return 2;
+            }
+            const std::string name = run.substr(1, eq - 1), value = run.substr(eq + 1);
+            if ((value.empty() ? unsetenv(name.c_str()) : setenv(name.c_str(), value.c_str(), 1)) != 0) { std::perror("lanes_decode"); return 1; }
+            std::printf("lanes_decode set %s=%s\n", name.c_str(), value.c_str());
+            std::fflush(stdout);
+            continue;
+        }
         const auto prompts = lane_prompts(run);
         const int nl = (int) prompts.size();
         if (nl < 1 || nl > fnx::MAXT) {
