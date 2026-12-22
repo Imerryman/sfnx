@@ -6,6 +6,8 @@ namespace fnx {
 constexpr int N = 8, MAXT = 16, KVP_POS = 192;
 inline double rope_scale() { return 1; }
 inline bool staged() { return true; }
+inline bool new_settings=false;   // reads_last_rows(): two processes, or FNX_READ_TAIL
+inline bool reads_last_rows() { return new_settings; }
 inline int stage_slots() { return 2; }
 enum class BatchDrafts { off, lookup, mtp };
 inline BatchDrafts batch_drafts() { return BatchDrafts::mtp; }
@@ -102,9 +104,11 @@ struct BatchLane {
 struct BatchDecoder {
     Engine& e;
     std::vector<int> opened; int opened_at=-1;
-    void open(BatchLane& l,const std::vector<int>& rows,int p0) { e.idle("open"); if(l.ctx.empty()) throw std::runtime_error("open before start"); opened=rows; opened_at=p0; }
+    bool peer_gone=false;   // the last stage's process, at the draft layer's next call
+    void draft_call() const { if(peer_gone) throw std::runtime_error("the last stage is gone"); }
+    void open(BatchLane& l,const std::vector<int>& rows,int p0) { e.idle("open"); draft_call(); if(l.ctx.empty()) throw std::runtime_error("open before start"); opened=rows; opened_at=p0; }
     std::vector<int> read_rows; int read_at=-1,read_next=-1,read_lane=-1;
-    void read(int lane,const std::vector<int>& rows,int p0,int next) { e.idle("read"); read_rows=rows; read_at=p0; read_next=next; read_lane=lane; }
+    void read(int lane,const std::vector<int>& rows,int p0,int next) { e.idle("read"); draft_call(); read_rows=rows; read_at=p0; read_next=next; read_lane=lane; }
     BatchDecoder(Engine& e,int,int,std::vector<int>,BatchDrafts):e(e) {}
     struct Pending { int ticket; std::vector<BatchLane*> lanes; };
     struct Emitted { int n; bool eos; };

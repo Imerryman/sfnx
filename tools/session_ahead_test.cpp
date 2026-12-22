@@ -5,18 +5,23 @@
 // Greedy, the tokens must be the model's own. Sampled, every sequence of a few tokens must come as often as the model
 // has it: chi-square against the exact distribution (all of them enumerated), with penalties and without. And when a reply
 // ends, the draft layer has read every row the engine holds, those of its last window and of a prompt's tail read with the
-// first one (FNX_READ_TAIL) too: the next turn goes on from them, also when the conversation was parked in between.
+// first one (FNX_READ_TAIL) too: the next turn goes on from them, also when the conversation was parked in between. That is
+// with FNX_READ_TAIL or two processes; one process without it makes no draft call after a reply's last window, as ever.
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <functional>
 #include <map>
 #include <numeric>
 #include <random>
 #include <stdexcept>
 #include <string>
 #include <vector>
+
+#include <sys/wait.h>
+#include <unistd.h>
 
 #include "../src/engine.hpp"
 #include "../src/session.hpp"
@@ -41,6 +46,7 @@ struct Toy {
     std::vector<std::vector<int>> cells;            // the draft layer's last rows: the tokens up to and with each
     std::vector<bool> read;                         // the engine's cells it has read with the row that stands there
     std::map<std::vector<int>, std::vector<bool>> saved;   // the same of the states saved, by their tokens
+    int after = 0;                                  // draft calls since the last commit
     long aheads = 0, kept = 0, dropped = 0, asked = 0;
 
     void make(int v, uint64_t seed, float noise) {
@@ -153,6 +159,7 @@ void Engine::commit(int n, bool keep) {
     check(!keep || (!toy.guess.empty() && n == (int) toy.win.size()), "a guess kept behind a window cut back");
     history_.insert(history_.end(), toy.win.begin(), toy.win.begin() + n);
     pos_ += n;
+    toy.after = 0;
     toy.read.resize((size_t) (pos_ - n));
     toy.read.resize((size_t) pos_, false);
     if (!toy.guess.empty()) ++(keep ? toy.kept : toy.dropped);
@@ -171,6 +178,7 @@ std::vector<std::vector<std::pair<float, int>>> Engine::top_tokens(int T, const 
     return out;
 }
 int Engine::draft(int T, bool from_main, int src, const std::vector<int>& t, int pos0, const Penalties::Row* pen, bool cands) {
+    ++toy.after;
     std::vector<std::vector<int>> now;
     if (from_main) {   // the rows just committed, each with the token after it
         check(!toy.finished && src == 0 && T == (int) t.size() && pos0 + T == pos_, "the draft layer's rows are the window's kept ones");
@@ -216,8 +224,12 @@ std::vector<int> run(Engine& e, Session& s, const std::vector<int>& prompt, int 
     check(!toy.launched && !toy.finished && toy.guess.empty(), "a window left over after a reply");
     check(e.history() == joined(prompt, std::vector<int>(out.begin(), out.end() - 1)), "the engine holds the prompt and the reply but its last token");
     check(f != Finish::cancel || (stop_at && (int) out.size() >= stop_at), "a reply cancelled by nobody");
-    check(toy.read.size() == e.history().size() && std::all_of(toy.read.begin(), toy.read.end(), [](bool b) { return b; }),
-          "a row the draft layer never read, after a reply of " + std::to_string(out.size()));
+    // over with its last window; else stopped, or at the context's end, with the drafts for another window made
+    const bool over = (int) out.size() == n || out.back() == EOS;
+    if (over) check(toy.after == (reads_last_rows() ? 1 : 0), "draft calls after a reply's last window: " + std::to_string(toy.after));
+    if (!over || reads_last_rows())
+        check(toy.read.size() == e.history().size() && std::all_of(toy.read.begin(), toy.read.end(), [](bool b) { return b; }),
+              "a row the draft layer never read, after a reply of " + std::to_string(out.size()));
     return out;
 }
 
@@ -331,10 +343,33 @@ void sampled(uint64_t seed, float noise, const Sampling& base, int lookup, int r
 }
 }  // namespace
 
+// f in a process of its own, with the settings it is given (read once a process)
+void with(const std::vector<std::pair<const char*, const char*>>& env, bool last_rows, const std::function<void()>& f) {
+    std::fflush(stdout);
+    const pid_t kid = fork();
+    if (kid == 0) {
+        for (const auto& v : env) setenv(v.first, v.second, 1);
+        try {
+            check(reads_last_rows() == last_rows, "which settings have the draft layer read a reply's last rows");
+            f();
+            std::fflush(stdout);
+            _exit(0);
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "session_ahead_test: %s\n", e.what());
+            _exit(1);
+        }
+    }
+    int st = 0;
+    check(kid > 0 && waitpid(kid, &st, 0) == kid && WIFEXITED(st) && WEXITSTATUS(st) == 0, "with other settings");
+}
+
 int main() {
     try {
         setenv("FNX_AHEAD_MIN", "0", 1);   // a guess behind every window: more of them than the session would run
+        with({}, false, greedy);
+        with({{"FNX_LAYERS", "0,36"}, {"FNX_PIPE_SHM", "/dev/shm/session_ahead_test"}}, true, greedy);
         setenv("FNX_READ_TAIL", "15", 1);
+        check(reads_last_rows(), "FNX_READ_TAIL has the draft layer read a reply's last rows");
         greedy();
         parked();
         Sampling s;

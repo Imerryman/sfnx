@@ -41,6 +41,8 @@ int read_tail() {
 }
 }  // namespace
 
+bool reads_last_rows() { return procs() || read_tail() > 0; }
+
 double Dist::prob(int id) const {
     for (size_t i = 0; i < ids.size(); ++i)
         if (ids[i] == id) return p[i];
@@ -682,9 +684,11 @@ Finish Session::generate(int max_new, const Sampling& s, const std::function<voi
         after.insert(after.end(), o.begin() + h, o.begin() + h + used);
         const int kept = h + used;
         tail.clear();
-        if (done) {   // no draft is wanted, but the draft layer reads the reply's last rows too: the next turn goes on from them
-            (void) e_.draft(kept, true, 0, after, p);
-            st.draft_ms += e_.last_draft_ms, st.draft_gpu_ms += e_.last_draft_gpu_ms, ++st.draft_calls;
+        if (done) {
+            if (reads_last_rows()) {   // the next turn goes on from them
+                (void) e_.draft(kept, true, 0, after, p);
+                st.draft_ms += e_.last_draft_ms, st.draft_gpu_ms += e_.last_draft_gpu_ms, ++st.draft_calls;
+            }
             break;
         }
         // the next window's rows read ahead as its tokens become known (FNX_NGRAM=disk; nothing otherwise): x now, the

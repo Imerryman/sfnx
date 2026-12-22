@@ -53,6 +53,19 @@ int main() {
             check(f.engine.opened==rows && f.server->dec->opened==rows,"the first window and the draft layer read what the read left");
             check(!held || f.server->dec->opened_at==0,"from the lane's position before them");
             check(f.server->slots[2].decoding && f.server->slots[2].bl.ctx==std::vector<int>({11,12,13,14,17}),"the lane goes on from the token after the prompt"); }
+        // an admission's first window of one row or with a prompt's tail, its reply going on or over with it: with the new
+        // settings the draft layer reads the window's rows, and does so before DONE and BADM say that all went well
+        for(bool on:{false,true}) for(int held:{0,2}) for(int max_new:{1,9}) for(bool gone:{false,true}) {
+            fnx::new_settings=on; Capture output; Fixture f; auto& dec=*f.server->dec; dec.peer_gone=gone;
+            f.server->slots[2].sess->held=held; f.engine.histories[2]={}; GenReq r; r.slot=2; r.seq=3; r.max_new=max_new; r.ids={11,12,13,14};
+            const bool called=on || held; bool failed=false;
+            try { f.server->admit(r); } catch(const std::exception&) { failed=true; }
+            const std::string said=output.read(); const bool answered=said.find("DONE ")!=std::string::npos || said.find("BADM ")!=std::string::npos;
+            check(failed==(called && gone) && answered==!failed,"an admission answered before the draft layer was through, or with no reason not to be");
+            const std::vector<int> rows=held ? std::vector<int>{12,13,14} : std::vector<int>{14};
+            check(gone || (max_new>1 ? dec.opened : dec.read_rows)==(called ? rows : std::vector<int>{}),"the rows the draft layer reads after a first window");
+            check((max_new>1 ? dec.read_rows : dec.opened).empty(),"one call for them, with a draft or without"); }
+        fnx::new_settings=false;
         {   // a reply of one token: the draft layer reads the prompt's tail all the same, the lane's next turn goes on from it
             Fixture f; f.server->slots[2].sess->held=2; f.engine.histories[2]={}; GenReq r; r.slot=2; r.seq=3; r.max_new=1; r.ids={11,12,13,14}; f.server->admit(r);
             const auto& dec=*f.server->dec;

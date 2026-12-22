@@ -1093,10 +1093,22 @@ struct Server {
         st.generated = 1;
         st.decode_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t1).count();
         const bool more = !is_eos(tok) && r.max_new > 1;
+        // the draft layer over the window's rows before the admission is answered: should the last stage's process fail there,
+        // no request was told that it succeeded
+        if (dec) {
+            const bool drafts = rows > 1 || fnx::reads_last_rows();
+            if (more) {
+                std::vector<int> ctx(r.ids);
+                ctx.push_back(tok);
+                sl.bl.start(sl.lane, r.s, sl.rng, std::move(ctx));
+                if (drafts) dec->open(sl.bl, first, p0);
+            } else if (drafts) {
+                dec->read(sl.lane, first, p0, tok);
+            }
+        }
         done_line(st, is_eos(tok) ? fnx::Finish::stop : fnx::Finish::length);
         say("BADM " + std::to_string(i) + (more ? " 1" : " 0"));
         if (!more) {
-            if (dec && rows > 1) dec->read(sl.lane, first, p0, tok);
             sl.idle_since = std::chrono::steady_clock::now();
             return;
         }
@@ -1106,12 +1118,6 @@ struct Server {
         sl.rounds = 0;
         sl.x = tok;
         sl.recent.push_back(tok);
-        if (dec) {
-            std::vector<int> ctx(r.ids);
-            ctx.push_back(tok);
-            sl.bl.start(sl.lane, r.s, sl.rng, std::move(ctx));
-            if (rows > 1) dec->open(sl.bl, first, p0);
-        }
         sl.t0 = t1;
         int busy = 0;
         for (const Slot& o : slots) busy += o.decoding;
