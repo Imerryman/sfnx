@@ -147,6 +147,25 @@ template <class Chunk> PipeMsg pipe_prefill_pass(const std::vector<Chunk>& chunk
     return m;
 }
 
+// A pass of a prompt on the first of two processes: run() reads it and sends its rows, progress() tells the caller, who
+// may decode other lanes' windows there (or end the read by throwing), tell() hands the pass to the last stage. Told
+// before the windows, the last stage reads the pass first and the first stage waits with them: the two take turns (a 73k
+// prompt beside one decoding lane: 22.8 s, 16.0 alone). late: told after them, so they wait only for what the last
+// stage still has of the pass before, which it read while this one ran. Either way the last stage is told every pass
+// that ran, the one a read ends on included
+template <class Tell, class Run, class Progress> void pipe_pass_told(bool late, Tell tell, Run run, Progress progress) {
+    if (!late) tell();
+    run();
+    if (!late) return progress();
+    try {
+        progress();
+    } catch (...) {
+        tell();
+        throw;
+    }
+    tell();
+}
+
 // The prompt link carries residuals, not the token embeddings the last stage's
 // draft layer also needs. Row t uses token t+1. The caller embeds the separate
 // lookahead for the last row, just as on a single stage.

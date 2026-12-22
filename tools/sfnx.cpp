@@ -518,6 +518,7 @@ struct Server {
         for (int i = 1; i < a.batch; ++i) lane_for(i);
         if (a.batch > 1 && fnx::batch_drafts() != fnx::BatchDrafts::off)
             dec = std::make_unique<fnx::BatchDecoder>(e, a.K, a.lookup, EOS, fnx::batch_drafts());
+        e.prefill_windows = [this] { return any_decoding(); };   // progress() below runs their windows
         e.warm_graphs();
     }
 

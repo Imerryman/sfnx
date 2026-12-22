@@ -161,6 +161,46 @@ int main() {
             check(result.w == window.w && pipe_ld(&r->chan.hdr()->pf_read) == sent,
                   "progress window completed before sending the next pass");
         }
+        // pipe_pass_told: whether a pass is told before or after its progress call, that call's window comes back with the
+        // last stage told no pass this one has not run; told after, the window waits for the passes before it alone.
+        // A read that progress ends leaves the last stage told of the pass it ended on
+        for (const bool late : {false, true}) {
+            struct Ended {};
+            for (const int passes : {1, 4}) {
+                bool ended = false;
+                try {
+                    for (int k = 0; k < passes; ++k) {
+                        std::vector<Chunk> pass;
+                        for (int c = 0; c < 2; ++c) {
+                            std::vector<int> ids;
+                            for (int j = 0; j < 8; ++j) ids.push_back(token++);
+                            pass.push_back({ids, token});
+                        }
+                        const uint64_t before = sent;
+                        bool ran = false;
+                        pipe_pass_told(
+                            late,
+                            [&] {
+                                r->post(PK_PREFILL, pipe_prefill_pass(pass));
+                                sent += (unsigned) pass.size();
+                            },
+                            [&] { ran = true; },
+                            [&] {
+                                const PipeMsg window = pipe_window(2, sent, {0}, {1}, {42});
+                                const auto result = r->wait(r->post(PK_WINDOW, window), PK_TOKENS, 5);
+                                check(ran && result.w == window.w, "a window after the pass ran, answered");
+                                check(pipe_ld(&r->chan.hdr()->pf_read) == (late ? before : before + pass.size()),
+                                      late ? "a window told before its pass waits for the passes before" : "a window told after its pass waits for it");
+                                if (k == 3) throw Ended{};
+                            });
+                    }
+                } catch (const Ended&) {
+                    ended = true;
+                }
+                check(ended == (passes == 4), "progress ends the read");
+                r->chan.wait([&] { return pipe_ld(&r->chan.hdr()->pf_read) == sent; }, "every pass that ran read by the last stage", 5);
+            }
+        }
         std::mt19937 rng(12345);
         long answered = 0, words = 0;
         for (int k = 0; k < 6000; ++k) {

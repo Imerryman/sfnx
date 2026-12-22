@@ -40,6 +40,7 @@ struct Engine {
     double captures_ms=0;
     std::function<void(int,int)> on_pool_short;
     void idle(const std::string& op) {
+    std::function<bool()> prefill_windows;
         if (!tickets.empty()) throw std::runtime_error(op + ": pending window at state access");
         actions.push_back(op);
     }

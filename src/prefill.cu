@@ -941,6 +941,16 @@ int Engine::pf_pass() const {
     return std::max(1, K);
 }
 
+// FNX_PIPE_TELL=0 (a comparison): a pass goes to the last of two processes before it runs, windows to come or not
+bool Engine::prefill_tell_late() const {
+    static const bool on = [] {
+        const long long v = env_int("FNX_PIPE_TELL", 1);
+        if (v != 0 && v != 1) throw std::runtime_error("FNX_PIPE_TELL: 0 or 1, got " + std::to_string(v));
+        return v == 1;
+    }();
+    return on && prefill_windows && prefill_windows();
+}
+
 // the two processes' halves (ds41 WP5b): the declarations of engine.cu's hand-off
 void pipe_out(float* R, const float* bo, const float* inj, int T, const PipeLink& L, int c, const int* seqp, unsigned seq, unsigned* count,
               cudaStream_t st);
@@ -1009,15 +1019,21 @@ void Engine::prefill(const std::vector<int>& tokens, int after) {
         for (size_t i = 0, k = 0, span = first, grown = 0; i < nt; i += span, span = grown, ++k) {
             grown = std::min(per, 2 * span);
             std::vector<PfChunk> next = chunks_of(i + span, (int) ((k + 1) & 1), grown);
-            // on_prefill_chunk can synchronously decode another lane or end this read.
-            // Advertising later passes here strands that window behind their missing rows.
-            if (remote_next()) remote_->post(PK_PREFILL, pipe_prefill_pass(ch));
-            prefill_pass(ch, staging, [&] { embed(i + span, next); });
-            size_t e = i;
-            for (const PfChunk& c : ch) {
-                e += c.tokens.size();
-                if (on_prefill_chunk) on_prefill_chunk((int) e);
-            }
+            // one pass at a time to the last of two processes: it reads what it is told whole before it takes another
+            // call, and a progress call can decode windows or end the read
+            pipe_pass_told(
+                remote_next() && prefill_tell_late(),
+                [&] {
+                    if (remote_next()) remote_->post(PK_PREFILL, pipe_prefill_pass(ch));
+                },
+                [&] { prefill_pass(ch, staging, [&] { embed(i + span, next); }); },
+                [&] {
+                    size_t e = i;
+                    for (const PfChunk& c : ch) {
+                        e += c.tokens.size();
+                        if (on_prefill_chunk) on_prefill_chunk((int) e);
+                    }
+                });
             ch = std::move(next);
         }
     } catch (const std::exception& x) {

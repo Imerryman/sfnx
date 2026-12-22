@@ -263,9 +263,11 @@ its contract's programs and tests, and refuses every other program by name.
   parking, cancellation and shutdown. Saved states report the last process's bytes back to the first, so
   `--conversation-cache-mib` counts both halves, including the memory held on node1.
   Each process can use `FNX_FF_BLOCKS=auto`, which budgets its owned layers and the head and draft experts only on
-  the last process. The arena is off (each pool holds the context's pages; the first gives up any the last's lacks), `FNX_PF_ROWS` the same
-  on both. `FNX_PIPE_WAIT_S` (default 1800) bounds the waits for the other process to load. Unset, a build is the one it
-  always was.
+  the last process. The arena is off unless `FNX_ARENA=1` on both (above, `stage`), `FNX_PF_ROWS` the same
+  on both. `FNX_PIPE_WAIT_S` (default 1800) bounds the waits for the other process to load. A prompt goes to the last
+  stage a pass at a time; while other lanes decode beside it, each pass is told after the windows of its progress calls,
+  which then wait only for what the last stage has left of the pass before (`FNX_PIPE_TELL=0`: before them, and the two
+  stages take turns). Unset, a build is the one it always was.
 
 ## Engine settings
 

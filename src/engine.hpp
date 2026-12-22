@@ -78,6 +78,9 @@ public:
     // attached it reads the rows too, each paired with the token after it (`after`: the one after the last row)
     void prefill(const std::vector<int>& tokens, int after = -1);
     std::function<void(int)> on_prefill_chunk;   // after each chunk of prefill(): the rows read so far
+    // whether the next on_prefill_chunk calls will run windows (other lanes decoding): with two processes the pass they
+    // follow is then told to the last stage after them, so neither stage waits out the other's pass (null: they will not)
+    std::function<bool()> prefill_windows;
     // images. Token ids at or above IMAGE_TOK are image cells: the caller gives each picture's cells ids made from its
     // hash, so a prefix match tells pictures apart. The PLE n-grams read them as the model's image token
     static constexpr int IMAGE_TOK = 1 << 30;
@@ -368,12 +371,12 @@ private:
     };
     struct SlotHost {                          // a slot's page-locked inputs and results
         float* R0 = nullptr;                   // its rows' embeddings, MAXT rows of ROW_W
+        float* ple = nullptr;                  // and their PLE rows (Flash-Next's): the window before may not have uploaded its own yet
         int* ctl = nullptr;                    // [2]
         int* seq = nullptr;                    // its hand-off number
         float* bv = nullptr;                   // [NCARD][MAXT] each row's best logit and token on each card
         int* bi = nullptr;
         unsigned* err = nullptr;               // [NCARD] each card's error word
-        float* ple = nullptr;                  // and their PLE rows (Flash-Next's): the window before may not have uploaded its own yet
     };
     std::unique_ptr<PipeSched> sched_;         // tickets, their lanes and slots (null without stages)
     std::vector<StageWin> wins_;               // [stage_slots()]: the window in each slot
@@ -440,6 +443,7 @@ private:
     int* pf_ctl_[PF_SETS] = {};
     float* pf_after_[PF_SETS] = {};   // pinned: the embedding of the token after a chunk's last row (the draft layer's)
     void prefill_draft(int C, int set);
+    bool prefill_tell_late() const;   // two processes: this pass goes to the last after its progress calls
     // draft(), from per-card source rows (T rows of D on each card)
     int draft_rows(const std::vector<const float*>& src, int T, const std::vector<int>& tokens, int pos0,
                    const Penalties::Row* pen = nullptr, bool cands = false);
