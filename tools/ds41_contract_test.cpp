@@ -15,6 +15,7 @@
 #include "../src/ds41_prefill_plan.hpp"
 #include "../src/ds41_bulk_plan.hpp"
 #include "../src/ds41_busy.hpp"
+#include "../src/ds41_crew.hpp"
 #include "../src/ds41_host_cpus.hpp"
 #include "../src/ds41_prompt_pipeline.hpp"
 #include "../src/ds41_route_report.hpp"
@@ -1128,6 +1129,50 @@ void busy_log() {
     }
 }
 
+// A bulk read's threads: every member does every job once, asleep or watching; a failure comes out of the join and the next job runs
+void crew() {
+    const auto expect = [](bool ok, const char* what) { ++checks; if (!ok) failed(what); };
+    std::atomic<int> began{0};
+    Crew c(1, 3, [&](int i) { began += i; });
+    std::vector<int> done(4, 0);
+    for (int watch : {0, 1, 1000})
+        for (int k = 0; k < 3000; ++k) {
+            c.watch_us = watch;
+            const int add = k % 7;
+            c.start([&, add](int i) { done[size_t(i)] += add; });
+            c.join();
+            if (k % 1000 == 999) std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        }
+    const int sum = 3 * (3000 / 7 * 21 + 0 + 1 + 2 + 3);
+    expect(began == 6 && done == std::vector<int>({0, sum, sum, sum}), "every member, every job, once");
+    bool threw = false;
+    c.start([&](int i) { if (i == 2) throw std::runtime_error("two"); done[size_t(i)] = -1; });
+    try { c.join(); } catch (const std::runtime_error& e) { threw = !std::strcmp(e.what(), "two"); }
+    expect(threw && done == std::vector<int>({0, -1, sum, -1}), "a member that failed, and the others' part");
+    c.start([&](int i) { done[size_t(i)] = i; });
+    threw = false;
+    try { c.start([](int) {}); } catch (const std::logic_error&) { threw = true; }
+    c.join(), c.join();
+    expect(threw && done == std::vector<int>({0, 1, 2, 3}), "the job after a failure, and one job at a time");
+    try {
+        c.start([&](int i) { std::this_thread::sleep_for(std::chrono::milliseconds(i)); done[size_t(i)] = 10; });
+        CrewJoined joined{c};
+        throw 1;
+    } catch (int) {}
+    expect(done == std::vector<int>({0, 10, 10, 10}), "joined on the way out of a scope that failed");
+    Crew unfit(0, 2, [](int i) { if (i) throw std::runtime_error("no card"); });
+    for (int k = 0; k < 2; ++k) {
+        threw = false;
+        unfit.start([](int) {});
+        try { unfit.join(); } catch (const std::runtime_error&) { threw = true; }
+        expect(threw, "a thread that could not begin does no job");
+    }
+    Crew nobody(1, 0);
+    nobody.start([&](int) { threw = false; });
+    nobody.join();
+    expect(threw, "a stage of one card");
+}
+
 // FNX_DS41_HOST_CPUS: threads that nothing has pinned go to its CPUs, a pinned one stays, and unset again they are back
 void host_threads() {
     const auto expect = [](bool ok, const char* what) { ++checks; if (!ok) failed(what); };
@@ -1242,6 +1287,7 @@ void test_prompt_width() {
     expect(reserve_option() == 16, "the least reserve");
     unsetenv("FNX_DS41_RESERVE_MIB");
     bulk_plan();
+    crew();
     host_threads();
     busy_log();
     expect(state_holder(2, 0, 0) == 0 && state_holder(0, 0, 0) == 0 && state_holder(1, 0, 1) == 1 && state_holder(2, 0, 1) == 0 && state_holder(4, 4, 4) == 4 && state_holder(5, 4, 0) == 4 &&

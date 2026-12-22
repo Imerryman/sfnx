@@ -9,6 +9,7 @@
 
 #include "cpu_pool.hpp"
 #include "ds41_bulk_kernels.hpp"
+#include "ds41_crew.hpp"
 #include "ds41_tier.hpp"
 #include "engine_parts.hpp"
 #include "env.hpp"
@@ -366,6 +367,7 @@ struct BulkStage {
         for (int q = 0; q < pool.arena->parts(); ++q) out.push_back(node_floats(rows * N, pool.arena->node(q)));
         if (s.taps) seeds = halloc<DsSeedRow>(BULK_TAPS);
         lo_.resize(size_t(G)), own_.resize(size_t(G));
+        errand = std::make_unique<Crew>(0, 1);
     }
 
     int part(int c) const { return (c + shift) % G; }
@@ -394,6 +396,7 @@ struct BulkStage {
             w.x16 += size_t(d) * N, w.at += d, w.visible += d, w.sel += size_t(d) * ds41_attn::TOP;
         }
     }
+    std::unique_ptr<Crew> errand;       // one thread, for a layer's experts on the CPU
     template <class F> void each(F f) {
         for (int c = 0; c < G; ++c) {
             ck(cudaSetDevice(b[size_t(c)]->dev), "ds41 bulk device");
@@ -804,8 +807,10 @@ struct BulkStage {
             for (const auto& w : works) y.cpu_rows += w.entry_rows;
         }
         std::future<void> computed;
+        CrewJoined joined{*errand};     // (works and l are this frame's)
         const auto given = std::chrono::steady_clock::now();
-        if (!split.cpu.empty()) computed = std::async(std::launch::async, [&] { run_cpu(l, works); });
+        if (!split.cpu.empty() && quick & 4) errand->start([&](int) { run_cpu(l, works); });
+        else if (!split.cpu.empty()) computed = std::async(std::launch::async, [&] { run_cpu(l, works); });
         host("deal");
         const auto form = rt.mx_split ? bulk::ExpertForm::PLANES : bulk::ExpertForm::BLOCKS;
         std::vector<Packed> launches;
@@ -826,7 +831,7 @@ struct BulkStage {
         if (split.cpu.empty()) return;
         host("launch");
         const auto t0 = std::chrono::steady_clock::now();
-        aside([&] { computed.get(); });
+        aside([&] { quick & 4 ? errand->join() : computed.get(); });
         const auto t1 = std::chrono::steady_clock::now();
         tally.wait_ms += std::chrono::duration<double, std::milli>(t1 - t0).count();
         host("cpu");
@@ -854,6 +859,7 @@ struct BulkStage {
             ~Leave() { if (l.owns_lock()) l.unlock(); }
         } leave{held};
         begin(chunk.kept(sp.lo));
+        errand->watch_us = chunk.rows <= BULK_WATCHED ? 20000 : 100;
         tally = {};
         names.clear(), mark_layer.clear(), layers.clear();
         host(nullptr);
