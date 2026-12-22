@@ -431,6 +431,7 @@ private:
 #if FNX_DS41
         float* ple = nullptr;                  // ds41 WP9d: Engram inputs survive another group's launch
         const int** tables = nullptr;          // by card: the rows' lanes, on their way to a graph's table
+        int* at = nullptr;                     // [2 * MAXT] the lanes' positions and tags, [MAXT] the rows' positions
 #endif
         int pitch = MAXT;                      // capacity of this slot's input and per-card result arrays
         float* R0 = nullptr;                   // pitch rows of ROW_W
@@ -443,7 +444,7 @@ private:
     std::unique_ptr<PipeSched> sched_;         // tickets, their lanes and slots (null without stages)
     std::vector<StageWin> wins_;               // [stage_slots()]: the window in each slot
 #if FNX_DS41
-    bool graphs_by_rows_ = false;
+    bool graphs_by_rows_ = false, fetch_ = false;
     std::vector<std::vector<int>> table_split_;   // [batched graph]: the lanes and row counts its cards' tables hold
 #endif
     std::vector<SlotHost> slot_host_;          // [stage_slots()]

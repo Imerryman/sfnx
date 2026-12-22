@@ -184,8 +184,10 @@ __device__ __forceinline__ float hc_split(float mv, const float* scale, const fl
     return c;
 }
 
-// WALK: the grid is short of HC_SHARES and each block takes shares blockIdx.x + k * gridDim.x in turn
-template <bool WALK>
+// WALK: the grid is short of HC_SHARES and each block takes shares blockIdx.x + k * gridDim.x in turn. PART: 0 all of it; 1 up to the
+// barrier, 2 from there on (HC_APART): what the second needs of the first is in memory, the rows' old pre behind the sums (the mixes are
+// written over it while other blocks still read)
+template <bool WALK, int PART = 0>
 __global__ void __launch_bounds__(HC_THREADS, 1) k_hc(HcArgs a) {
     __shared__ float fs[HC_MIX * HC * HC_COLS];   // the share's columns of fn: [mix][stream][column]
     __shared__ float red[TMAX][2][HC_V];          // a row's sums from each of its two warps
@@ -195,10 +197,16 @@ __global__ void __launch_bounds__(HC_THREADS, 1) k_hc(HcArgs a) {
     const int T = a.T;
     const bool mixing = a.fn != nullptr, reading = a.norm != nullptr, writing = a.y != nullptr;
     const unsigned grid = WALK ? gridDim.x : (unsigned) HC_SHARES;
+    float* kept = a.part + (size_t) T * HC_SHARES * HC_V;   // [T][HC]
     if (reading)
-        for (int i = tid; i < T * HC; i += HC_THREADS) pre0[i / HC][i % HC] = a.mix[(size_t) (i / HC) * HC_MIX + MIX_PRE + i % HC];
+        for (int i = tid; i < T * HC; i += HC_THREADS) {
+            const float v = PART == 2 ? kept[i] : a.mix[(size_t) (i / HC) * HC_MIX + MIX_PRE + i % HC];
+            pre0[i / HC][i % HC] = v;
+            if (PART == 1 && blockIdx.x == 0) kept[i] = v;
+        }
+    if (PART == 2) __syncthreads();
     // ---------------- the shares' columns: the write, the tap, every row's sums
-    for (int s = blockIdx.x; s < HC_SHARES; s += grid) {
+    if (PART != 2) for (int s = blockIdx.x; s < HC_SHARES; s += grid) {
         if (s != (int) blockIdx.x) __syncthreads();   // the last share's sums are out of red, fs is free
         const int e0 = s * HC_COLS;
         if (mixing)
@@ -251,8 +259,8 @@ __global__ void __launch_bounds__(HC_THREADS, 1) k_hc(HcArgs a) {
             a.part[((size_t) t * HC_SHARES + s) * HC_V + j] = red[t][0][j] + red[t][1][j];
         }
     }
-    if (!mixing && !reading) return;
-    grid_sync(a.bar, a.err, grid);
+    if (PART == 1 || (!mixing && !reading)) return;
+    if (PART == 0) grid_sync(a.bar, a.err, grid);
     // ---------------- the read: each row's scale from every share's z^2 (summed in share order, the same in every
     // block), then this block's columns of x and xq from the X' it left
     if (reading)
@@ -557,6 +565,21 @@ __device__ void route_block(const RouteArgs& a) {
         }
     }
     if (tid == 0) *a.counter = 0u;
+}
+
+struct FetchArgs {
+    unsigned* dst[FETCHES];
+    const unsigned* host[FETCHES];
+    unsigned end[FETCHES];   // words up to the end of piece i
+    int n;
+};
+__global__ void k_fetch(FetchArgs a) {
+    int i = 0;
+    for (unsigned e = blockIdx.x * blockDim.x + threadIdx.x; e < a.end[a.n - 1]; e += gridDim.x * blockDim.x) {
+        while (e >= a.end[i]) ++i;
+        const unsigned at = e - (i ? a.end[i - 1] : 0u);
+        a.dst[i][at] = a.host[i][at];
+    }
 }
 
 __global__ void k_top_experts(const float* logits, const float* bias, float scale, int T, int* topi, float* topw) {
@@ -1045,17 +1068,17 @@ void need_ffs(int ffs, const char* who) {
 }  // namespace
 
 // ---------------------------------------------------------------- launchers
-size_t hc_scratch_floats(int T) { return HC_PART0 + (size_t) HC_SHARES * T * HC_V; }
+size_t hc_scratch_floats(int T) { return HC_PART0 + (size_t) T * (HC_SHARES * HC_V + HC); }
 
 void hc_prepare(float* scratch, int cap) {
-    need(scratch && cap >= 0, "hc_prepare: no scratch");
+    need(scratch && (cap >= 0 || cap == HC_APART), "hc_prepare: no scratch");
     int dev = -1, sms = 0;
     need(cudaGetDevice(&dev) == cudaSuccess && cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev) == cudaSuccess && sms > 0,
          "hc_prepare: the card's SMs");
     int fit = 0;
     need(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&fit, k_hc<true>, HC_THREADS, 0) == cudaSuccess && fit >= 1,
          "hc_prepare: the boundary kernel does not fit an SM");
-    const int grid = std::min(cap > 0 ? std::min(cap, HC_SHARES) : HC_SHARES, sms);
+    const int grid = cap == HC_APART ? HC_APART : std::min(cap > 0 ? std::min(cap, HC_SHARES) : HC_SHARES, sms);
     need(cudaMemset(scratch, 0, sizeof(unsigned)) == cudaSuccess && cudaDeviceSynchronize() == cudaSuccess, "hc_prepare: zeroing the counter");
     std::lock_guard<std::mutex> g(hc_mu());
     for (HcGrid& h : hc_grids())
@@ -1083,7 +1106,10 @@ void hc_boundary(float* R, float* mix, const HcWrite& w, const HcMix& m, const H
     const int grid = hc_grid_of(scratch);
     HcArgs a{R,   mix,  w.y,   w.ys, m.fn, m.scale, m.base, r.norm, r.x, (block_q8_1*) r.xq, r.tq, r.td, tap,
              scratch + HC_PART0, (unsigned*) scratch, err, T, eps, hc_eps};
-    if (grid < HC_SHARES) k_hc<true><<<grid, HC_THREADS, 0, st>>>(a);
+    if (grid == HC_APART) {
+        k_hc<false, 1><<<HC_SHARES, HC_THREADS, 0, st>>>(a);
+        if (a.fn || a.norm) k_hc<false, 2><<<HC_SHARES, HC_THREADS, 0, st>>>(a);
+    } else if (grid < HC_SHARES) k_hc<true><<<grid, HC_THREADS, 0, st>>>(a);
     else k_hc<false><<<HC_SHARES, HC_THREADS, 0, st>>>(a);
     ck("hc_boundary");
 }
@@ -1126,6 +1152,21 @@ void route(const RouteW& w, const float* x, const RouteOut& o, const Publish* pu
     if (nexp == NEXP) k_route<NEXP, TOPK><<<RtShape<NEXP, TOPK>::BLOCKS, RT_THREADS, 0, st>>>(a);
     else k_route<DS_NEXP, DS_TOPK><<<RtShape<DS_NEXP, DS_TOPK>::BLOCKS, RT_THREADS, 0, st>>>(a);
     ck("route");
+}
+
+void fetch(const Fetch* what, int n, cudaStream_t st) {
+    need(what && n >= 1 && n <= FETCHES, "fetch: 1 to " + std::to_string(FETCHES) + " pieces");
+    FetchArgs a{};
+    size_t words = 0;
+    for (int i = 0; i < n; ++i) {
+        need(what[i].dst && what[i].host && what[i].bytes % 4 == 0 && what[i].bytes < size_t(1) << 32, "fetch: whole words from page-locked memory");
+        words += what[i].bytes / 4;
+        a.dst[i] = (unsigned*) what[i].dst, a.host[i] = (const unsigned*) what[i].host, a.end[i] = (unsigned) words;
+    }
+    need(words && words < size_t(1) << 31, "fetch: how much");
+    a.n = n;
+    k_fetch<<<(int) std::min<size_t>(320, (words + 255) / 256), 256, 0, st>>>(a);
+    ck("fetch");
 }
 
 void top_experts(const float* logits, const float* bias, float scale, int T, int* topi, float* topw, cudaStream_t st) {

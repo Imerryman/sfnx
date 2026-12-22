@@ -98,6 +98,7 @@ void Engine::stages_init() {
 #if FNX_DS41
         h.ple = halloc<float>((size_t) capacity * 2 * 6144); // ds41 WP9d
         h.tables = halloc<const int*>((size_t) NCARD * LANE_ROW_COLS * MAXT);
+        h.at = halloc<int>((size_t) 3 * MAXT);
 #endif
         h.ctl = halloc<int>(2);
         h.seq = halloc<int>(1);
@@ -454,7 +455,11 @@ void Engine::stage_part(StageWin& w, int s) {
     h_.ple = H.ple; // ds41 WP9d: select this ticket's Engram rows
     const auto gate = bulk_gate(s);
     ds41::adapt_flip(*m_.ds41_rt, s, w.id);
-    if (s == 0) ds41::pool_window(*m_.ds41_rt, H.ctl, w.tokens, admission_prefill_);
+    if (s == 0) {
+        ds41::pool_window(*m_.ds41_rt, H.ctl, w.tokens, admission_prefill_);
+        if (w.kind != SW_VERIFY) std::copy(w.lane_ctl.begin(), w.lane_ctl.end(), H.at);
+        if (w.kind == SW_ROWS) std::copy(w.row_pos.begin(), w.row_pos.end(), H.at + 2 * MAXT);
+    }
 #endif
     h_.R0 = H.R0;
     auto part = [&](int c) {
@@ -462,13 +467,31 @@ void Engine::stage_part(StageWin& w, int s) {
         ck(cudaSetDevice(b.dev), "set");
         card_slot(b, w.slot);
         ck(cudaEventRecord(b.slots[(size_t) w.slot].ev0, b.st), "event");
+#if FNX_DS41
+        ds41::Fetch in[ds41::FETCHES];   // FNX_DS41_FETCH=1: what goes in, for one kernel to fetch
+        int nin = 0;
+        const auto upload = [&](void* dst, const void* host, size_t bytes, const char* what) {
+            if (fetch_) in[nin++] = {dst, host, bytes};
+            else ck(cudaMemcpyAsync(dst, host, bytes, cudaMemcpyHostToDevice, b.st), what);
+        };
+        if (s == 0 && fetch_) {
+            upload(b.R, H.R0, (size_t) T * N * 4, "embeddings");
+            upload(b.ple_rows, H.ple, (size_t) T * 2 * 6144 * 4, "Engram rows");
+        } else
+#else
+        const auto upload = [&](void* dst, const void* host, size_t bytes, const char* what) { ck(cudaMemcpyAsync(dst, host, bytes, cudaMemcpyHostToDevice, b.st), what); };
+#endif
         if (s == 0) rows_upload(b, T);
-        ck(cudaMemcpyAsync(b.ctl, H.ctl, 2 * sizeof(int), cudaMemcpyHostToDevice, b.st), "ctl");
-        ck(cudaMemcpyAsync(b.pipe_seq, H.seq, sizeof(int), cudaMemcpyHostToDevice, b.st), "pipe seq");
+        upload(b.ctl, H.ctl, 2 * sizeof(int), "ctl");
+        upload(b.pipe_seq, H.seq, sizeof(int), "pipe seq");
+#if FNX_DS41
+        const int *lane_ctl = H.at, *row_pos = H.at + 2 * MAXT;   // (page-locked)
+#else
+        const int *lane_ctl = w.lane_ctl.data(), *row_pos = w.row_pos.data();
+#endif
         if (w.kind != SW_VERIFY)
-            for (size_t i = 0; i < w.lanes.size(); ++i)
-                ck(cudaMemcpyAsync(b.lanes[(size_t) w.lanes[i]].ctl, &w.lane_ctl[2 * i], 2 * sizeof(int), cudaMemcpyHostToDevice, b.st), "lane ctl");
-        if (w.kind == SW_ROWS) ck(cudaMemcpyAsync(b.row_pos, w.row_pos.data(), (size_t) T * sizeof(int), cudaMemcpyHostToDevice, b.st), "row positions");
+            for (size_t i = 0; i < w.lanes.size(); ++i) upload(b.lanes[(size_t) w.lanes[i]].ctl, lane_ctl + 2 * i, 2 * sizeof(int), "lane ctl");
+        if (w.kind == SW_ROWS) upload(b.row_pos, row_pos, (size_t) T * sizeof(int), "row positions");
 #if FNX_DS41
         if (w.new_table) {   // (the window before that read the old one is through: it had this slot)
             const int** t = H.tables + (size_t) c * LANE_ROW_COLS * MAXT;
@@ -478,8 +501,9 @@ void Engine::stage_part(StageWin& w, int s) {
                     t[r] = b.row_pos + r, t[MAXT + r] = lane.pt;
                     lane_row_extra(t, (int) r, lane);
                 }
-            ck(cudaMemcpyAsync(b.lane_rows[w.gi], t, (size_t) LANE_ROW_COLS * MAXT * sizeof(const int*), cudaMemcpyHostToDevice, b.st), "lane rows");
+            upload(b.lane_rows[w.gi], t, (size_t) LANE_ROW_COLS * MAXT * sizeof(const int*), "lane rows");
         }
+        if (nin) ds41::fetch(in, nin, b.st);
 #endif
         ck(cudaGraphLaunch((w.kind == SW_VERIFY ? b.win_graphs : b.batch_graphs)[w.gi].exec, b.st), "graph launch");
         if (card_head(c)) {
