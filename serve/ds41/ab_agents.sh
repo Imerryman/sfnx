@@ -5,6 +5,7 @@ source /out/lib.sh
 fast_serve
 unset FNX_CPU_POOL_MIX   # not proven yet
 export FNX_DS41_BUSY=1
+[[ -n ${REHEARSAL:-} ]] && ON=1 AGENT_TURNS=2
 [[ ${ON:-0} == 1 ]] && export FNX_DS41_SERVER_SLOTS=1 FNX_DS41_GRAPH_BY_ROWS=1 FNX_DS41_BULK_BESIDE=8
 [[ ${ON:-0} == 1 && ${FETCH:-1} == 1 ]] && export FNX_DS41_FETCH=1 FNX_DS41_DRAFT_FAST=2   # not measured yet: the first to leave out
 export MODEL TEMP=0.6 AGENT_TURNS=${AGENT_TURNS:-12} SERVE_LIMIT=1000
