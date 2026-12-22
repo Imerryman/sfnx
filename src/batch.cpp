@@ -321,6 +321,15 @@ std::vector<BatchDecoder::Emitted> BatchDecoder::settle_rows(const Pending& pw, 
     return out;
 }
 
+void BatchDecoder::draft_first(BatchLane& lane, int limit) {
+    if (mode_ != BatchDrafts::block || limit < 2) return;
+    const int was = e_.lane();
+    const std::vector<BatchLane*> one(1, &lane);
+    const std::vector<int> it(1, 0), room(1, limit);
+    draft_next(one, it, it, std::vector<std::vector<int>>(1), room);   // (nothing emitted yet)
+    e_.use_lane(was);
+}
+
 // the drafts of the lanes still going for their next window: their lookups, the plan, then per lane the draft layer
 // (it reads the lane's kept rows either way, so its cells stay current) and its chain where no lookup stands
 void BatchDecoder::draft_next(const std::vector<BatchLane*>& lanes, const std::vector<int>& going, const std::vector<int>& r0,

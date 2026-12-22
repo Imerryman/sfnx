@@ -71,6 +71,9 @@ public:
     Pending launch(const std::vector<BatchLane*>& lanes, const std::vector<int>& remaining = {});
     std::vector<Emitted> settle(Pending& p, const std::vector<int>& limit, const std::function<void(int, int)>& emit);
     // ---- end pipeline stages
+    // Drafts for a lane's first window, up to `limit` tokens to come: its prompt has been read, so a block source has the rows it drafts from, and
+    // the prompt's last token, the lane's next row, is known. (The draft layer's chain starts from a window's residuals: nothing for it here.)
+    void draft_first(BatchLane& lane, int limit);
     // the last window's wall time, its verify_rows' share and its drafting's (the draft layer's calls for the next window)
     double last_ms = 0.0, last_verify_ms = 0.0, last_draft_ms = 0.0;
     int last_rows = 0, last_calls = 0;

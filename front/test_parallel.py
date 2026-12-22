@@ -21,13 +21,15 @@ from front.server import (PARALLEL_MAX, ByteTokenizer, Service, StrataEngine, en
                           serve)
 
 # The fake engine: one token every STEP seconds per active slot (a "window" serves every active slot at once);
-# GEN (solo) streams T lines; BGEN reads the prompt (one T line, DONE), answers BADM and continues in the slot.
+# GEN (solo) streams T lines; BGEN reads the prompt (one T line, DONE), answers BADM and continues in the slot. With --joined the
+# admission brings no token: the first one comes with the slot's others (FNX_DS41_DRAFT_FIRST).
 # Every reply is the bytes of "ok, done." then <|im_end|> (ByteTokenizer: 257).
 FAKE_BATCH = r'''import queue, sys, threading, time
 args = sys.argv[1:]
 slots = int(args[args.index("--batch") + 1]) if "--batch" in args else 0
 fit = int(args[args.index("--fit") + 1]) if "--fit" in args else slots
 fail = "--fail-window" in args          # #997: the first window over two slots fails
+joined = "--joined" in args
 
 STEP = 0.02
 CH = 32
@@ -153,6 +155,11 @@ while True:
             print(f"DONE 0 {len(ids)} 5.0 0.0 cancel 0 0 {reused(ids)}", flush=True)
             if slot is not None:
                 print(f"BADM {slot} 0", flush=True)
+            continue
+        if slot is not None and joined and not stop.is_set():
+            print(f"DONE 0 {len(ids)} 5.0 0.0 length 0 0 {reused(ids)}", flush=True)
+            active[slot] = [toks, max_new, 0]
+            print(f"BADM {slot} 1", flush=True)
             continue
         n = 1 if slot is not None else max_new
         out = 0

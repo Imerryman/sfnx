@@ -425,6 +425,9 @@ struct Server {
     const fnx::ds41::BulkShare shared = fnx::ds41::bulk_share_option(prompt_pairs && e.reads_in_bulk());
     const bool beside = shared.rows && m.ds41_rt && m.ds41_rt->bulk_now.beside;
     const bool solo_routes = fnx::ds41::solo_routes_option(m.ds41_rt && m.ds41_rt->cpu_tier);
+    // FNX_DS41_DRAFT_FIRST=1: a request's first token comes out of the first window its lane shares with the others, drafts behind it, and not out
+    // of a window of its own that they wait for. (Session::generate reads it too: alone, the first window has drafts.)
+    const bool draft_first = fnx::env_int("FNX_DS41_DRAFT_FIRST", 0) != 0;
     fnx::ds41::AdmissionTicket<fnx::BatchDecoder> companion;
 #endif
 
@@ -1257,8 +1260,40 @@ struct Server {
             sl.idle_since = std::chrono::steady_clock::now();
             return;
         }
-        // the first token: the prompt's last through a window of this lane alone
         const auto t1 = std::chrono::steady_clock::now();
+        sl.s = r.s;
+        sl.rng.seed(r.s.seed ? *r.s.seed : std::random_device{}());
+        sl.recent = tail(r.ids, std::max(1, r.s.pen_last_n));
+        // the slot decodes from here on: x its lane's next row, the last of ctx; made: its tokens so far
+        const auto join = [&](int x, std::vector<int> ctx, int made) {
+            sl.decoding = true;
+            sl.max_new = r.max_new;
+            sl.produced = made;
+            sl.rounds = 0;
+#if FNX_DS41
+            sl.paired_rounds = 0;
+#endif
+            sl.x = x;
+            if (dec) sl.bl.start(sl.lane, r.s, sl.rng, std::move(ctx));
+            sl.t0 = t1;
+            int busy = 0;
+            for (const Slot& o : slots) busy += o.decoding;
+            std::fprintf(stderr, "sfnx: slot %d (lane %d) admitted: prompt %d = %d reused + %d read in %.0f ms; %d slots decoding\n", i, sl.lane,
+                         st.prompt_tokens, st.reused, st.prompt_tokens - st.reused, st.prompt_ms, busy);
+            busy_line();
+        };
+#if FNX_DS41
+        if (draft_first) {
+            st.generated = 0;
+            st.decode_ms = 0;
+            done_line(st, fnx::Finish::length);
+            say("BADM " + std::to_string(i) + " 1");
+            join(r.ids.back(), r.ids, 0);
+            if (dec) dec->draft_first(sl.bl, r.max_new);
+            return;
+        }
+#endif
+        // the first token: the prompt's last through a window of this lane alone
         std::vector<int> o;
         try {
             o = e.step({sl.lane}, {r.ids.back()});
@@ -1266,9 +1301,6 @@ struct Server {
             read_refused(i, ex, "BGEN");
             return;
         }
-        sl.s = r.s;
-        sl.rng.seed(r.s.seed ? *r.s.seed : std::random_device{}());
-        sl.recent = tail(r.ids, std::max(1, r.s.pen_last_n));
         int tok = o[0];
         if (r.s.temperature > 0.f) {
             fnx::Engine::Penalties pen;
@@ -1285,26 +1317,10 @@ struct Server {
             sl.idle_since = std::chrono::steady_clock::now();
             return;
         }
-        sl.decoding = true;
-        sl.max_new = r.max_new;
-        sl.produced = 1;
-        sl.rounds = 0;
-#if FNX_DS41
-        sl.paired_rounds = 0;
-#endif
-        sl.x = tok;
         sl.recent.push_back(tok);
-        if (dec) {
-            std::vector<int> ctx(r.ids);
-            ctx.push_back(tok);
-            sl.bl.start(sl.lane, r.s, sl.rng, std::move(ctx));
-        }
-        sl.t0 = t1;
-        int busy = 0;
-        for (const Slot& o : slots) busy += o.decoding;
-        std::fprintf(stderr, "sfnx: slot %d (lane %d) admitted: prompt %d = %d reused + %d read in %.0f ms; %d slots decoding\n", i, sl.lane,
-                     st.prompt_tokens, st.reused, st.prompt_tokens - st.reused, st.prompt_ms, busy);
-        busy_line();
+        std::vector<int> ctx(r.ids);
+        ctx.push_back(tok);
+        join(tok, std::move(ctx), 1);
     }
 
     void run() {

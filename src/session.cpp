@@ -505,6 +505,36 @@ Finish Session::generate(int max_new, const Sampling& s, const std::function<voi
         }
         return d;
     };
+#if FNX_DS41
+    // ---- ds41 WP11b: plain sampling has no draft call; lookup and block
+    // proposals are point masses handled by the same rejection sampler below.
+    const auto ds41_drafts = [&] {
+        ds41_lookup_round = false;
+        drafts.clear();qs.clear();mtp_round=false;
+        if(!speculate)return;
+        drafts=lookup(ctx,-1);
+        ds41_lookup_round = true;
+        const int ds_room=std::max(0,e_.max_ctx()-e_.pos()-1);
+        if(int(drafts.size())>ds_room)drafts.resize(ds_room);
+        if(batch_drafts()==BatchDrafts::block){
+            const auto ds_t0=std::chrono::steady_clock::now();
+            auto block=e_.draft_block({lane_},{x}).at(0);
+            st.draft_ms+=ms_since(ds_t0);++st.draft_calls;
+            auto reach=block_reach(block,float(env_num("FNX_BLOCK_CONF",0.7)),std::min(K_,ds_room));
+            double lk=0,lp=.8;for(size_t j=0;j<drafts.size();++j){lk+=lp;lp*=.8;}
+            if (block_expected(reach) > lk) {
+                ds41_lookup_round = false;
+                drafts.clear();
+                for (size_t j = 0; j < reach.size(); ++j) drafts.push_back(block[j].token);
+            }
+        }
+        qs.assign(drafts.size(),Dist{});
+    };
+    // ---- end ds41 WP11b
+    // FNX_DS41_DRAFT_FIRST=1: the read has left the drafter its rows and the prompt's last token is known, so the first window has drafts too.
+    // Without, it takes as long for one token as the others for four or five.
+    if (max_new > 1 && e_.pos() > 0 && env_int("FNX_DS41_DRAFT_FIRST", 0)) ds41_drafts();
+#endif
     Finish fin = Finish::length;
     for (;;) {
         if (stop && stop->load()) {
@@ -612,31 +642,9 @@ Finish Session::generate(int max_new, const Sampling& s, const std::function<voi
         };
         drafts.clear();
         prefetch();
-        // ---- ds41 WP11b: plain sampling has no draft call; lookup and block
-        // proposals are point masses handled by the same rejection sampler above.
 #if FNX_DS41
-        ds41_lookup_round = false;
-        qs.clear();mtp_round=false;
-        if(!speculate)continue;
-        drafts=lookup(ctx,-1);
-        ds41_lookup_round = true;
-        const int ds_room=std::max(0,e_.max_ctx()-e_.pos()-1);
-        if(int(drafts.size())>ds_room)drafts.resize(ds_room);
-        if(batch_drafts()==BatchDrafts::block){
-            const auto ds_t0=std::chrono::steady_clock::now();
-            auto block=e_.draft_block({lane_},{x}).at(0);
-            st.draft_ms+=ms_since(ds_t0);++st.draft_calls;
-            auto reach=block_reach(block,float(env_num("FNX_BLOCK_CONF",0.7)),std::min(K_,ds_room));
-            double lk=0,lp=.8;for(size_t j=0;j<drafts.size();++j){lk+=lp;lp*=.8;}
-            if (block_expected(reach) > lk) {
-                ds41_lookup_round = false;
-                drafts.clear();
-                for (size_t j = 0; j < reach.size(); ++j) drafts.push_back(block[j].token);
-            }
-        }
-        qs.assign(drafts.size(),Dist{});prefetch();continue;
+        ds41_drafts();prefetch();continue;
 #endif
-        // ---- end ds41 WP11b
         // the draft layer reads the kept rows either way (its cells stay current for later turns)
         std::vector<int> pen_seq;   // the penalty window before the next token: the context's last pen_last_n
         if (pen_drafts) pen_seq.assign(ctx.size() > (size_t) s.pen_last_n ? ctx.end() - s.pen_last_n : ctx.begin(), ctx.end());

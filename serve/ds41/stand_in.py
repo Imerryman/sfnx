@@ -101,6 +101,11 @@ def serve():
         elif f and f[0] in ("GEN", "BGEN"):
             slot, cap, ids = (int(f[1]) if f[0] == "BGEN" else None), int(f[2 if f[0] == "BGEN" else 1]), [int(i) for i in f[-1].split(",")]
             held, left = begin(ids), text + [1]
+            if slot is not None and os.environ.get("FNX_DS41_DRAFT_FIRST") == "1":   # its first token comes with the slot's others
+                say(f"DONE 0 {len(ids)} 5.0 0.0 length 0 0 {held}")
+                active[slot] = [left, cap, 0]
+                say(f"BADM {slot} 1")
+                continue
             say(f"T {left.pop(0)}")
             if slot is None:
                 for t in left:

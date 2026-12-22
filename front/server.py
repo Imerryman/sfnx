@@ -1426,6 +1426,7 @@ class StrataEngine:
                             "started": time.time(), "first_token": None}
                     self.slot_live[slot] = live
                     self._last_done = None                  # (#879: this admission's DONE decides below)
+                    gen0 = len(out)                         # what the slot makes counts from here
                     self._send(f"{head} {ids_text(prompt)}")
                     self.slot_held[slot] = []               # the admission overwrites what the slot held
                     phase = "admit"
@@ -1492,10 +1493,10 @@ class StrataEngine:
                 holding = False
                 if not cont:
                     return
-                live.update(state="decoding", first_token=time.time(), generated=len(out))
+                # (the admission brings the first token, or none: then the slot's own window does)
+                live.update(state="decoding", first_token=time.time() if len(out) > gen0 else None, generated=len(out))
                 if self._last_done is not None:         # the admission's read, for the Monitor's slot view
                     live.update(reused=self._last_done.reused, read_ms=self._last_done.prompt_ms)
-                gen0 = len(out) - 1                         # the admission's own token: the slot feeds it first
                 going_solo = False
                 while True:
                     try:
@@ -1516,6 +1517,8 @@ class StrataEngine:
                         t = int(line.split()[2])
                         out.append(t)
                         live["generated"] = len(out)
+                        if live["first_token"] is None:
+                            live["first_token"] = time.time()
                         if cancel.is_set():
                             if not stop_sent:
                                 self._send(f"BSTOP {slot}")
@@ -1531,7 +1534,7 @@ class StrataEngine:
                         bd = self._parse_bdone(line)
                         self._apply_bdone(bd)
                         # what the slot's sessions hold now: the prompt and every token fed (all but the last one)
-                        self.slot_held[slot] = list(prompt) + out[gen0:-1] if len(out) > gen0 else []
+                        self.slot_held[slot] = (list(prompt) + out[gen0:])[:-1]
                         if (going_solo and bd.finish == "cancel" and not cancel.is_set() and len(out) < int(max_new)
                                 and not (out and out[-1] in self.eos_ids)):
                             # the solo path continues it: the engine copies the slot's sessions back (all but the
@@ -1601,7 +1604,7 @@ class StrataEngine:
                 self.slot_live[slot] = None
                 self.slot_used[slot] = time.time()
                 if phase == "slot" and bdone_in:
-                    stream = list(prompt) + out[gen0:] if gen0 is not None and len(out) > gen0 else None
+                    stream = list(prompt) + out[gen0:] if gen0 is not None else None
                     self.slot_held[slot] = stream[:-1] if stream else []     # as the BDONE wait leaves it
                     with self.slot_cv:
                         self.slot_busy[slot] = False
@@ -1609,7 +1612,7 @@ class StrataEngine:
                         self.slot_cv.notify_all()
                 elif phase == "slot":
                     self.slot_held[slot] = []
-                    stream = list(prompt) + out[gen0:] if gen0 is not None and len(out) > gen0 else None
+                    stream = list(prompt) + out[gen0:] if gen0 is not None else None
                     self._release_slot_when_done(slot, sq, stream)    # freed at its BDONE (the claim goes to that wait)
                 else:
                     with self.slot_cv:
