@@ -448,6 +448,7 @@ private:
     StageWin& stage_launch(StageKind kind, const std::vector<int>& lanes, const std::vector<int>& counts, const std::vector<int>& tokens,
                            StageWin* on = nullptr);
     void stage_seal(const StageWin& w);        // the lane's state as w leaves it into w's slot, as its last row's snapshot
+    void stage_let_go(int slot);               // the guess dropped in the slot, if one was, seen through on every card: its last pieces run on
     void stage_inputs(int slot);               // the model's page-locked inputs (h_) are slot's
     int stage_token(const StageWin& w, int q) const;   // the token at position q as a verify's window w reads it
     void stage_part(StageWin& w, int s);       // stage s's part of w on its cards: uploads, graph launch, downloads

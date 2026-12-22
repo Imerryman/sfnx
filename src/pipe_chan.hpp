@@ -43,7 +43,7 @@ enum PipeKind : uint32_t {
     PK_USE_LANE,       // use_lane(i)
     PK_RESET,          // reset()
     PK_WINDOW,         // a window: kind (0 verify, 1 step, 2 rows), its hand-off number, lanes, counts, tokens -> PK_TOKENS
-    PK_COMMIT,         // commit(n)
+    PK_COMMIT,         // commit(n), and the pages the lane then holds (-1: the first runs its next window already)
     PK_COMMIT_ROWS,    // commit_rows(keep)
     PK_DRAFT,          // draft(...) -> PK_DRAFTED
     PK_TOP,            // top_tokens(T, penalties) -> PK_TOPS

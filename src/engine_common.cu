@@ -737,8 +737,10 @@ void Engine::commit(int n, bool keep_ahead) {
     if (keep_ahead && (!guess || n < T)) throw std::runtime_error("commit: a window ahead kept, and there is none or this one's rows are cut");
     if (keep_ahead) stage_push(stage_win(guess), stage_win(guess).pieces);
     const bool back = guess && !keep_ahead;   // it ran on from the states: they come back whichever row is kept
+    int let_go = -1;   // the dropped guess's slot
     if (back) {
         StageWin& g = stage_win(guess);
+        let_go = g.slot;
         slot_host_[(size_t) g.slot].dropped = true;
         sched_->drop(guess);
         g = StageWin{};
@@ -791,7 +793,15 @@ void Engine::commit(int n, bool keep_ahead) {
         *sw = StageWin{};
         sync_verify_ = keep_ahead ? guess : 0;
     }
-    if (remote_next()) remote_post(PK_COMMIT, {n});   // ds41 WP5b: the last stage's process alike
+    // Two processes: the lane goes on with the pages its rows fill, in both of them, whatever the rows cut back, a dropped
+    // guess and the draft layer's calls for one had taken. What those wrote past the rows that stand (K/V, the blocks'
+    // keys, the raw keys' ring) is at cells the next windows write again before they read them. A dropped guess may still
+    // run on the cards for a few layers: it is seen through before a page it wrote goes to another lane
+    if (procs() && !keep_ahead && (int) lanes_[(size_t) cur_].pages.size() > pos_ / KVP_POS + 1) {
+        if (let_go >= 0) stage_let_go(let_go);
+        trim_pages();
+    }
+    if (remote_next()) remote_post(PK_COMMIT, {n, keep_ahead ? -1 : (int) lanes_[(size_t) cur_].pages.size()});   // ds41 WP5b: the last stage's process alike
     if (rec_on()) rec_line("C " + std::to_string(n));
 }
 
