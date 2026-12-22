@@ -543,7 +543,11 @@ __global__ void k_merge(const float* part, const float* sinks, float* out, int h
     for (int k = 0; k < 4; ++k)
         out[(size_t(t) * heads + h) * 512 + d + 128 * k] = acc[k] / den;
 }
+#include "ds41_attn_fast.cuh"
+std::atomic<bool> fast_{false};
 } // namespace
+void set_fast(bool on) { fast_.store(on, std::memory_order_release); }
+bool fast() { return fast_.load(std::memory_order_acquire); }
 void init() {
     int d = device();
     float f[64];
@@ -580,6 +584,12 @@ void rope(float* x, const Row* rows, int n, int heads, int T, bool yarn, bool in
 void round(float* x, int n, int T, Grid g, cudaStream_t s) {
     shape(T);
     need(n > 0 && n % 32 == 0, "ds41 grid geometry");
+    if (fast() && g != Grid::CompressedFP4) {
+        const dim3 grid((n / 32 + 7) / 8, T);
+        if (g == Grid::WindowFP8) k_round_fast<Grid::WindowFP8><<<grid, 256, 0, s>>>(x, n);
+        else k_round_fast<Grid::IndexFP4><<<grid, 256, 0, s>>>(x, n);
+        return launched();
+    }
     k_round<<<dim3((n / 16 + 127) / 128, T), 128, 0, s>>>(x, n, g);
     launched();
 }
@@ -596,7 +606,8 @@ void window_store(float* x, const Row* rows, int slots, int T, bool yarn, cudaSt
     shape(T);
     need(slots >= 256, "ds41 window: reserve at least 256 slots and bound lane chunk span");
     ready();
-    k_window<<<T, 128, 0, s>>>(x, rows, slots, yarn);
+    if (fast()) k_window_fast<<<T, 512, 0, s>>>(x, rows, slots, yarn);
+    else k_window<<<T, 128, 0, s>>>(x, rows, slots, yarn);
     launched();
 }
 void compress(const float* a, const float* g, const float* norm, float* latent, const Row* rows, int slots, int ratio,
@@ -612,14 +623,16 @@ void compressed_store(const float* x, const Row* r, int ratio, int T, cudaStream
     shape(T);
     ratio_ok(ratio);
     ready();
-    k_cstore<<<T, 128, 0, s>>>(x, r, ratio);
+    if (fast()) k_cstore_fast<<<T, 512, 0, s>>>(x, r, ratio);
+    else k_cstore<<<T, 128, 0, s>>>(x, r, ratio);
     launched();
 }
 void key_store(const float* x, const Row* r, int ratio, int T, cudaStream_t s) {
     shape(T);
     ratio_ok(ratio);
     ready();
-    k_kstore<<<T, 128, 0, s>>>(x, r, ratio);
+    if (fast()) k_kstore_fast<<<T, 128, 0, s>>>(x, r, ratio);
+    else k_kstore<<<T, 128, 0, s>>>(x, r, ratio);
     launched();
 }
 void index_scores(const float* q, const float* w, const Row* r, int ratio, const int* ids, const int* n, float* scores,
@@ -627,7 +640,9 @@ void index_scores(const float* q, const float* w, const Row* r, int ratio, const
     shape(T);
     ratio_ok(ratio);
     need(stride > 0 && !(grid && warp), "ds41 score stride or incompatible scorer");
-    if (grid)
+    if (fast())
+        k_scores_fast<<<dim3(1 + (stride - 1) / SCORE_KEYS, T), SCORE_KEYS, 0, s>>>(q, w, r, ratio, ids, n, scores, stride);
+    else if (grid)
         k_score_grid<<<dim3(stride < score_blocks ? stride : score_blocks, T), 128, 0, s>>>(q, w, r, ratio, ids, n, scores, stride);
     else if (warp)
         k_scores_warp<<<dim3(1 + (stride - 1) / score_warps, T), 32 * score_warps, 0, s>>>(q, w, r, ratio, ids, n, scores, stride);
@@ -661,6 +676,12 @@ void attention(const float* q, const float* sink, const Row* r, int slots, int r
     shape(T);
     groups_ok(groups);
     need(slots >= 256 && ratio >= 0 && ratio <= 2 && (!ratio || sel), "ds41 attention storage/ratio");
+    if (fast()) {
+        const int w = af_window(0), splits = w + (ratio ? AF_PICKS : 0);
+        k_attn_fast<<<dim3(T, groups, splits), AF_THREADS, 0, s>>>(q, r, slots, ratio, sel, part, groups * 8, 0, w);
+        k_merge_fast<<<dim3(T, groups * 8), 128, 0, s>>>(part, sink, out, groups * 8, splits);
+        return launched();
+    }
     if (tree)
         k_attn<true><<<dim3(T, groups * 8, SPLIT), 128, 0, s>>>(q, sink, r, slots, ratio, sel, part, groups * 8, 0);
     else
@@ -674,12 +695,25 @@ void attention_window(const float* q, const float* sink, const Row* r, int slots
     shape(T);
     groups_ok(groups);
     need(ahead >= 0 && slots >= 256 && 128 + ahead <= slots, "ds41 attention_window: the window and its rows ahead in the ring");
+    if (fast()) {
+        const int w = af_window(ahead);
+        need(w <= PARTS, "ds41 attention_window: rows ahead past the splits' room");
+        k_attn_fast<<<dim3(T, groups, w), AF_THREADS, 0, s>>>(q, r, slots, 0, nullptr, part, groups * 8, ahead, w);
+        k_merge_fast<<<dim3(T, groups * 8), 128, 0, s>>>(part, sink, out, groups * 8, w);
+        return launched();
+    }
     k_attn<false><<<dim3(T, groups * 8, SPLIT), 128, 0, s>>>(q, sink, r, slots, 0, nullptr, part, groups * 8, ahead);
     k_merge<<<dim3(T, groups * 8), 128, 0, s>>>(part, sink, out, groups * 8);
     launched();
 }
 void output_input(float* out, const Row* r, int groups, int T, bool yarn, cudaStream_t s) {
     groups_ok(groups);
+    if (fast()) {
+        shape(T);
+        ready();
+        k_output_fast<<<dim3(T, groups * 8), 512, 0, s>>>(out, r, groups * 8, yarn);
+        return launched();
+    }
     rope(out, r, 512, groups * 8, T, yarn, true, s);
     round(out, groups * 4096, T, Grid::WindowFP8, s);
 }

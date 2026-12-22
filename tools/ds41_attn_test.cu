@@ -5,6 +5,14 @@ static void same_bits(const Buf<float>& a, const Buf<float>& b, const char* what
     const auto x = a.get(), y = b.get();
     require(x.size() == y.size() && !std::memcmp(x.data(), y.data(), x.size()*sizeof(float)), what);
 }
+// The splits themselves, up to the SPLIT a head that k_attn writes. The fast kernels lay their part out by PARTS and
+// leave the window-only splits' room alone: there the merged output is what is held.
+static void same_splits(const Buf<float>& a, const Buf<float>& b, int T, int heads, const char* what) {
+    if (da::fast()) return;
+    const auto x = a.get(), y = b.get();
+    const size_t n = size_t(T) * heads * da::SPLIT * (da::HD + 2);
+    require(n <= x.size() && x.size() == y.size() && !std::memcmp(x.data(), y.data(), n * sizeof(float)), what);
+}
 
 void grids() {
     auto x = randoms(4096, 12);
@@ -335,7 +343,7 @@ void caches_and_attention(int ratio) {
         check(cudaGraphInstantiate(&exec, graph, 0));
         check(cudaGraphLaunch(exec, stream));
         check(cudaStreamSynchronize(stream));
-        same_bits(part, fast_part, "attention tree split graph");
+        same_splits(part, fast_part, T, heads, "attention tree split graph");
         same_bits(out, fast_out, "attention tree merge graph");
         auto got = out.get();
         std::vector<float> expect;
@@ -396,7 +404,7 @@ void caches_and_attention(int ratio) {
         dq.put(randoms(q.size(), .67f));
         check(cudaGraphLaunch(exec, stream));
         check(cudaStreamSynchronize(stream));
-        same_bits(part, fast_part, "attention tree split replay");
+        same_splits(part, fast_part, T, heads, "attention tree split replay");
         same_bits(out, fast_out, "attention tree merge replay");
         check(cudaGraphExecDestroy(exec));
         check(cudaGraphDestroy(graph));
@@ -462,7 +470,7 @@ void stale_selection(int ratio) {
     da::attention(dq.p, ds.p, rq.p, SLOTS, ratio, se.p, part.p, out.p, 1, TQ, 0);
     Buf<float> fast_part(part.n), fast_out(out.n);
     da::attention(dq.p, ds.p, rq.p, SLOTS, ratio, se.p, fast_part.p, fast_out.p, 1, TQ, 0, true);
-    same_bits(part, fast_part, "stale selection split tree");
+    same_splits(part, fast_part, TQ, heads, "stale selection split tree");
     same_bits(out, fast_out, "stale selection merged tree");
     auto got = out.get();
     auto hist = ring.get();
@@ -536,7 +544,7 @@ void wrap_and_replay() {
     da::attention(dq.p, ds.p, rr.p + 259, S, 0, nullptr, part.p, out.p, 1, 1, 0);
     Buf<float> fast_part(part.n), fast_out(out.n);
     da::attention(dq.p, ds.p, rr.p + 259, S, 0, nullptr, fast_part.p, fast_out.p, 1, 1, 0, true);
-    same_bits(part, fast_part, "window only split tree");
+    same_splits(part, fast_part, 1, 8, "window only split tree");
     same_bits(out, fast_out, "window only merged tree");
     std::vector<dr::Vec> all;
     for (int p = 132; p <= 259; ++p) {
@@ -567,6 +575,119 @@ void wrap_and_replay() {
     auto got = latent.get();
     close(std::vector<float>(got.begin() + 512, got.begin() + 1024), last, 2e-6, 2e-6, "rejected half-group replay");
 }
+// DSpark's window: rows ahead of each query's position in the ring, seen by all; and a row's bits alone and in a window
+void rows_ahead() {
+    constexpr int P = 400, S = 256, A = 5, G = 8, H = G * 8;
+    auto w = randoms(P * 512);
+    Buf<da::Window> ring(S);
+    std::vector<da::Row> rows(P);
+    for (int p = 0; p < P; ++p) rows[p] = {p, ring.p, nullptr, nullptr, nullptr, nullptr};
+    Buf<da::Row> rr(rows);
+    for (int last : {4, 90, 254, 399}) {
+        Buf<float> ww(w);
+        for (int p = 0; p <= last; p += 100) da::window_store(ww.p + p * 512, rr.p + p, S, std::min(100, last + 1 - p), false, 0);
+        const auto hist = ring.get();
+        const int pos = last - A;
+        std::vector<da::Row> query(A, rows[std::max(pos, 0)]);
+        if (pos < 0) for (auto& r : query) r.pos = -1;   // an empty lane: the block's rows alone
+        Buf<da::Row> rq(query);
+        auto q = randoms(A * H * 512, .2);
+        std::vector<float> sinks(H);
+        for (int h = 0; h < H; ++h) sinks[h] = float(h % 9 - 4);
+        Buf<float> dq(q), ds(sinks), part(da::part_floats(A, G)), out(A * H * 512), one(H * 512);
+        da::attention_window(dq.p, ds.p, rq.p, S, A, part.p, out.p, G, A, 0);
+        const auto got = out.get();
+        std::vector<dr::Vec> all;
+        for (int p = std::max(0, pos - 127); p <= std::max(pos, -1) + A && p <= last; ++p) {
+            all.emplace_back(512);
+            for (int d = 0; d < 512; ++d) all.back()[d] = unpack(hist[p % S], d);
+        }
+        std::vector<const float*> ptr;
+        for (auto& v : all) ptr.push_back(v.data());
+        std::vector<float> want;
+        for (int t = 0; t < A; ++t)
+            for (int h = 0; h < H; ++h) {
+                auto v = dr::sparse_attn(q.data() + (size_t(t) * H + h) * 512, ptr, sinks[h]);
+                want.insert(want.end(), v.begin(), v.end());
+            }
+        close(got, want, 3e-6, 2e-5, "window and the rows ahead of it");
+        da::attention_window(dq.p + 3 * H * 512, ds.p, rq.p + 3, S, A, part.p, one.p, G, 1, 0);
+        const auto alone = one.get();
+        require(!std::memcmp(alone.data(), got.data() + 3 * H * 512, alone.size() * 4), "a row alone and in a window");
+    }
+}
+template <class F> double graph_us(F body) {
+    cudaStream_t st;
+    cudaGraph_t g;
+    cudaGraphExec_t x;
+    cudaEvent_t a, b;
+    constexpr int REPS = 30;
+    check(cudaStreamCreate(&st));
+    check(cudaStreamBeginCapture(st, cudaStreamCaptureModeGlobal));
+    body(st);
+    check(cudaStreamEndCapture(st, &g));
+    check(cudaGraphInstantiate(&x, g, 0));
+    check(cudaGraphLaunch(x, st));
+    check(cudaEventCreate(&a));
+    check(cudaEventCreate(&b));
+    check(cudaEventRecord(a, st));
+    for (int i = 0; i < REPS; ++i) check(cudaGraphLaunch(x, st));
+    check(cudaEventRecord(b, st));
+    check(cudaEventSynchronize(b));
+    float ms;
+    check(cudaEventElapsedTime(&ms, a, b));
+    cudaEventDestroy(a), cudaEventDestroy(b), cudaGraphExecDestroy(x), cudaGraphDestroy(g), cudaStreamDestroy(st);
+    return 1000. * ms / REPS;
+}
+// Each launch at a window's shapes, on caches of random codes (printed, not checked)
+void speed() {
+    constexpr int CTX = 4096, NP = CTX / 256, STRIDE = 16384, ROWS = 32;
+    std::mt19937 rng(5);
+    std::vector<da::Window> w(256);
+    std::vector<da::Compressed> c(CTX);
+    std::vector<da::IndexKey> k(CTX);
+    for (auto& x : w) { for (auto& v : x.code) v = rng() & 0xf7; for (auto& v : x.scale) v = -int(rng() % 6); }
+    for (auto& x : c) { for (auto& v : x.code) v = rng(); for (auto& v : x.scale) v = 40 + rng() % 16; }
+    for (auto& x : k) { for (auto& v : x.code) v = rng(); for (auto& v : x.scale) v = 124 + rng() % 4; }
+    Buf<da::Window> ring(w);
+    Buf<da::Compressed> cc(c);
+    Buf<da::IndexKey> kk(k);
+    std::vector<da::Compressed*> cp(NP);
+    std::vector<da::IndexKey*> kp(NP);
+    for (int j = 0; j < NP; ++j) cp[j] = cc.p + j * 256, kp[j] = kk.p + j * 256;
+    Buf<da::Compressed*> dc(cp);
+    Buf<da::IndexKey*> dk(kp);
+    for (int pos : {150, 2100, 3900})
+        for (int T : {1, 6, ROWS}) {
+            std::vector<da::Row> rows(T);
+            std::vector<int> sel(T * 512, -1), n(T);
+            for (int t = 0; t < T; ++t) {
+                rows[t] = {pos + t, ring.p, nullptr, nullptr, dc.p, dk.p};
+                n[t] = pos + t + 1;
+                const int m = std::min(512, pos + t + 1);
+                for (int j = 0; j < m; ++j) sel[t * 512 + j] = int((long long) j * (pos + t + 1) / m);
+            }
+            Buf<da::Row> rr(rows);
+            Buf<int> se(sel), nn(n), picks(T * 512);
+            auto iq = randoms(size_t(T) * 4096), iw = randoms(size_t(T) * 32, .1);
+            dr::round_activation(iq.data(), int(iq.size()), dr::Round::IndexFP4);
+            Buf<float> diq(iq), diw(iw), scores(size_t(T) * STRIDE), store(randoms(size_t(T) * 512));
+            std::string line = "  pos " + std::to_string(pos) + " T=" + std::to_string(T) + ":";
+            char buf[200];
+            for (int groups : {2, 4}) {
+                Buf<float> q(randoms(size_t(T) * groups * 4096, .2)), s(std::vector<float>(groups * 8, 0.f)), part(da::part_floats(T, groups)), out(size_t(T) * groups * 4096);
+                const double at = graph_us([&](cudaStream_t st) { da::attention(q.p, s.p, rr.p, 256, 1, se.p, part.p, out.p, groups, T, st); });
+                const double oi = graph_us([&](cudaStream_t st) { da::output_input(out.p, rr.p, groups, T, true, st); });
+                std::snprintf(buf, sizeof buf, " %d heads attention %.0f us, its output's grid %.0f;", groups * 8, at, oi);
+                line += buf;
+            }
+            const double ws = graph_us([&](cudaStream_t st) { da::window_store(store.p, rr.p, 256, T, true, st); });
+            const double sc = graph_us([&](cudaStream_t st) { da::index_scores(diq.p, diw.p, rr.p, 1, nullptr, nullptr, scores.p, STRIDE, T, st); });
+            const double tp = graph_us([&](cudaStream_t st) { da::top(scores.p, nullptr, nn.p, STRIDE, 512, picks.p, T, st, true); });
+            std::snprintf(buf, sizeof buf, " store %.0f; scores %.0f; top %.0f", ws, sc, tp);
+            std::cout << line << buf << "\n";
+        }
+}
 int main() {
     try {
         bool rejected = false;
@@ -577,14 +698,20 @@ int main() {
         }
         require(rejected, "uninitialized frequency table must fail before launch");
         da::init();
-        grids();
-        grids_boundaries();
-        projections();
-        wrap_and_replay();
-        caches_and_attention(1);
-        caches_and_attention(2);
-        stale_selection(1);
-        stale_selection(2);
+        for (bool fast : {false, true}) {
+            da::set_fast(fast);
+            std::cout << (fast ? "== the fast kernels\n" : "== the first kernels\n");
+            grids();
+            grids_boundaries();
+            projections();
+            wrap_and_replay();
+            rows_ahead();
+            caches_and_attention(1);
+            caches_and_attention(2);
+            stale_selection(1);
+            stale_selection(2);
+            speed();
+        }
         check(cudaDeviceSynchronize());
         std::cout << "ds41_attn_test: PASS\n";
         return 0;

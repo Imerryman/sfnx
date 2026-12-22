@@ -6,6 +6,7 @@
 
 namespace fnx::ds41_attn {
 constexpr int HD = 512, ID = 128, TOP = 512, CAND = 2048, PAGE = 256, SPLIT = 8;
+constexpr int PARTS = 10;   // the splits a query's part of attention() has room for: SPLIT, or the fast kernels' 2 + 8
 // E2M1 nibbles (adjacent even/odd values), followed by unsigned scale codes.
 struct Compressed {
     uint8_t code[256], scale[32];
@@ -33,6 +34,11 @@ struct Row {
 enum class Grid { WindowFP8, CompressedFP4, IndexFP4 };
 // Allocate everything and call init() on EACH device before graph capture.
 void init();
+// FNX_DS41_ATTN_FAST: round, output_input, the three stores, index_scores and both attentions launch the kernels of
+// ds41_attn_fast.cuh from here on, the trunk's and DSpark's alike. Before any capture: a graph keeps the kernels it was
+// captured with.
+void set_fast(bool on);
+bool fast();
 // F32 row-major weight interfaces: WP9 may instead use WP7's quantized GEMMs,
 // then rms/rope/round below. b is the card's consecutive output groups.
 void linear(const float* x, const float* w, float* y, int in, int out, int rows, cudaStream_t);
@@ -72,7 +78,7 @@ void candidate_scores(const float* scores, const Row*, float* blockscores, int* 
 // padding, including those outside that prefix, are still written as -1.
 void candidate_expand(const int* blocks, const Row*, int* entries, int* counts, int T, cudaStream_t, bool trim = false);
 constexpr size_t part_floats(int T, int groups) {
-    return size_t(T) * groups * 8 * SPLIT * (HD + 2);
+    return size_t(T) * groups * 8 * PARTS * (HD + 2);
 }
 // q/out [T][groups*8][512], sinks [groups*8], selected [T][512] padded -1.
 // ratio=0 ignores compressed data. part holds part_floats(T,groups).

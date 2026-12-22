@@ -25,6 +25,10 @@ Engine::Engine(Model& m,int max_ctx,int lanes):m_(m),max_ctx_(max_ctx){
     for(const char* key:{"FNX_ARENA","FNX_KV8","FNX_ROPE_SCALE","FNX_ROUTE_COUNT","FNX_ROUTE_TRACE","FNX_PREFETCH_PROBE"})
         if(std::getenv(key))throw std::runtime_error(std::string("ds41: unsupported setting ")+key);
     if(int(m.cards.size())!=NCARD)throw std::runtime_error("ds41: stage card count differs from shared Engine build");
+    // Read before any graph: this Engine's captures keep the kernels chosen here.
+    const auto fast=env_int("FNX_DS41_ATTN_FAST",0);
+    if(fast!=0&&fast!=1)throw std::runtime_error("FNX_DS41_ATTN_FAST: 0 or 1");
+    ds41_attn::set_fast(fast!=0);
     for(int c=0;c<NCARD;++c){auto* b=new CardBuf;cb_.push_back(b);ds41_buffers(*b,*m.ds41_rt,m.g,c);m.cards[c].ec=b->ec;}
     ds41_connect(cb_);lanes_.emplace_back();
     const int rows=rt.prompt_rows;
