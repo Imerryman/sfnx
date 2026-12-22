@@ -5,12 +5,13 @@
 #   first_hour8.sh accept ACCEPT                           each new card alone: its memory under 80 patterns, its bus both ways, 30 s of fp16 products;
 #                                                          then the second socket's four copying to each other (4 min)
 #   first_hour8.sh kernels BUILD8                          every kernel test, the ring sums on both sockets' four (2 min)
-#   first_hour8.sh writers BUILD8 [CUT...]                 one writer and two at each cut, with the phase counters (9 min a cut: 23, then 20 and 14)
+#   first_hour8.sh writers BUILD8 [CUT...]                 one writer and two at each cut, with the phase counters (9 min a cut: 23, then 20)
 #   first_hour8.sh load BUILD8 CUT | agents BUILD8 CUT     the server: two questions (8 min); the standard agent benchmark (25 min)
 #
 # cards: eight V100s, on each socket two of 32 GB and two of 16; all of a card's memory behind BAR1, ECC on and nothing counted, no page waiting to
 # be retired, x16, nobody on them, 60 C at most; every pair of a socket peers both ways. NEW are the ones KNOWN does not name. ACCEPT: the program of
-# the acceptance test of 2026-12-14 (.scratch/v100-acceptance-2026-12-14/accept). BUILD8: a tree built with FNX_NCARD=8.
+# the acceptance test of 2026-12-14 (.scratch/v100-acceptance-2026-12-14/accept). BUILD8: a tree built with FNX_NCARD=8, newer than 63551e71 (its bulk
+# reads seed the drafter from the wrong buffers on card 4). A cut at 14 is refused: the second stage has no Engram rows for layer 14.
 set -uo pipefail
 : "${BASE:=$HOME/sfnx-test/ds41-bench}" "${LOCK:=$HOME/sfnx-test/gpu-test.lock}" "${IMAGE:=sfnx-run:cuda12.9.1}"
 : "${KNOWN:=GPU-43f1e0fb GPU-0b2d9c3f GPU-4c8e6579 GPU-178008ec GPU-61006ddf GPU-ec250723}"
@@ -76,7 +77,7 @@ case ${1:-} in
     cards) cards;;
     accept) export BASE LOCK IMAGE KNOWN; [[ ${LOCKED:-} ]] && accept "$2" || LOCKED=1 flock -w 7200 "$LOCK" "$0" accept "$2";;
     kernels) held kernels8 "$2" 400 kernels.sh 23;;
-    writers) for cut in "${@:3}" $( (( $# > 2 )) || echo 23 20 14 ); do held "writers8-$cut" "$2" 1000 writers8.sh "$cut" || exit; done;;
+    writers) for cut in "${@:3}" $( (( $# > 2 )) || echo 23 20 ); do held "writers8-$cut" "$2" 1000 writers8.sh "$cut" || exit; done;;
     load) held load8 "$2" 900 load8.sh "${3:-23}" "${@:4}";;
     agents) held "agents8-${3:-23}" "$2" 2400 std_agents.sh "${3:-23}" "LABEL=eight" "${@:4}";;
     *) sed -n 2,15p "$0"; exit 2;;

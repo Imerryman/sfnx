@@ -2,8 +2,9 @@
 
 A table a phase, a column a run: what agent_bench.py measured, then what the cards did meanwhile, from hold.sh's gpu.csv: the share of the time a card
 of each stage ran a kernel (nvidia-smi's utilization) and its power; from the engine's log the time a stage's cards waited for the CPU's experts, as a
-share of the time somebody's reply was being written, and the share of the phase that went into reading prompts and into recording graphs."""
-import calendar, json, statistics as st, sys, time
+share of the time somebody's reply was being written, and the share of the phase that went into reading prompts and into recording graphs. Where the
+engine counted its own time (FNX_DS41_BUSY=1), that too: what each stage and the CPU pool did from the phase's first request to its last piece."""
+import calendar, json, re, statistics as st, sys, time
 from pathlib import Path
 
 
@@ -22,6 +23,21 @@ def writing(d, label, phase):   # seconds in which at least one reply was on its
         total += max(0.0, b - max(a, end))
         end = max(end, b)
     return total
+
+
+def busy(d, label, phase):   # the engine's lines "sfnx busy FROM to TO s: stage 0 compute 48% wait-cpu 21% ...; ...; cpu pool busy 63% of 5100 ms", its clock the client's
+    rows = [r for r in map(json.loads, open(d / f"{label}.turns.jsonl")) if r["phase"] == phase and "error" not in r]
+    log, sums, whole = d / f"{label}.engine.log", {}, 0.0
+    if not rows or not log.exists(): return {}
+    begin, end = min(r["sent"] for r in rows), max(r["last"] for r in rows)
+    for m in re.finditer(r"^sfnx busy ([\d.]+) to ([\d.]+) s: (.*)", log.read_text(errors="replace"), re.M):
+        t = min(end, float(m[2])) - max(begin, float(m[1]))
+        if t <= 0: continue
+        whole += t
+        for part in m[3].split("; "):
+            who = "CPU pool" if part.startswith("cpu pool") else part[:7]
+            for what, pct in re.findall(r"([a-z-]+) (\d+)%", part): sums[f"{who}: {what}"] = sums.get(f"{who}: {what}", 0) + t * int(pct)
+    return {k: v / whole for k, v in sums.items()}
 
 
 def cards(d, phase):   # -> per stage: utilization, watts
@@ -66,5 +82,7 @@ for p in order:
         lines[f"stage {s}: waits for the CPU"] = [f"{t['wait_ms'][s] / 10 / w:.0f}%" if (t := m.get("tier")) and len(t["wait_ms"]) > s and (w := writing(d, l, p)) else "-" for d, l, m in cols]
     for what, k in (("reading prompts", "bulk_ms"), ("recording graphs", "capture_ms")):
         lines[f"{what}, of the time"] = [f"{t[k] / 10 / m['secs']:.0f}%" if (t := m.get("tier")) else "-" for *_, m in cols]
+    own = [busy(d, l, p) for d, l, _ in cols]
+    for k in dict.fromkeys(k for b in own for k in b): lines[k + ", counted"] = [f"{b[k]:.0f}%" if k in b else "-" for b in own]
     print(f"\n{p}")
     for k, v in lines.items(): print(f"  {k:<26}" + "".join(f"{x:>27}" for x in v))
