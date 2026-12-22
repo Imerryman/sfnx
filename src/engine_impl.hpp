@@ -9,6 +9,7 @@
 #include <vector>
 
 #include "kernels.hpp"
+#include "hc_share.hpp"
 #include "sum_direct.hpp"
 #include "model.hpp"
 #include "owned.hpp"
@@ -84,6 +85,7 @@ struct CardBuf {
     float* ple_hsnap;
     Ring ring;
     SumDirect direct;                 // FNX_RING_DIRECT: the windows' sums in the ring's place (in: null without)
+    HcShare hc_share;                 // FNX_HC_SHARE: the hyper-connection reads' exchange (in: null without)
     AttRing att_ring;   // the attention partials' merge
     QsaX qx;            // QSA's selection across the cards (each card scores its own blocks)
     int* ctl;                         // [0] window position, [1] ring tag (as unsigned)

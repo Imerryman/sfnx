@@ -43,6 +43,9 @@ bool ring_f32();
 // FNX_RING_DIRECT=1 (0, the default): a window's sums go straight to the cards that need them, not around the ring
 // (sum_direct.hpp). Read at each call like ring_f32
 bool ring_direct();
+// FNX_HC_SHARE=R: windows of R rows or more share the first half of their hyper-connection reads between the cards
+// (hc_share.hpp); 0, the default: every card makes the whole read. Read once
+int hc_share_rows();
 // FNX_ROPE_SCALE=S: YaRN over the trained length, so the context can reach trained x S; 0 when it is not set or 1.
 // Read at each call like ring_f32 (the Engine and the lab's identity record); anything else not above 1 throws
 double rope_scale();
