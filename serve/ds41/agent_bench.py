@@ -23,14 +23,14 @@ from pathlib import Path
 
 try: import regex   # its searches can be given up
 except ImportError: regex = None
-CAP = 640          # characters a tool answers with, about 190 tokens of code
+CAP = 640          # characters a tool answers with, about 190 tokens of code, where the session does not say (its caps, turn by turn)
 SUB_TURNS = 4
 CLOSE = "Report now what you found, in three sentences, without calling another tool."
 
 
 class Repo:   # the tools' side, from the set's snapshot: the same question has the same answer in every run
     def __init__(self, files):
-        self.files = files
+        self.files, self.cap = files, CAP
 
     @staticmethod
     def cut(lines, note="", cap=CAP):
@@ -51,7 +51,7 @@ class Repo:   # the tools' side, from the set's snapshot: the same question has 
         lines, at = self.files[path].splitlines(), max(1, int(a.get("offset") or 1))
         want = lines[at - 1:at - 1 + int(a["limit"])] if a.get("limit") else lines[at - 1:]
         if not want: return f"{path} has {len(lines)} lines."
-        body = self.cut(want)
+        body = self.cut(want, cap=self.cap)
         n = body.count("\n") + 1
         return body + (f"\n[lines {at} to {at + n - 1} of {len(lines)}]" if at - 1 + n < len(lines) else "")
 
@@ -67,13 +67,13 @@ class Repo:   # the tools' side, from the set's snapshot: the same question has 
                 try:
                     if find(l, **(dict(timeout=0.05) if regex else {})): hits.append(f"{f}:{i}: {l.strip()[:160]}")
                 except TimeoutError: return "the expression takes too long"
-        return self.cut(hits, f"\n[{{n}} of {len(hits)} matches]") if hits else "no match"
+        return self.cut(hits, f"\n[{{n}} of {len(hits)} matches]", self.cap) if hits else "no match"
 
     def list(self, a):
         path = str(a.get("path") or "").strip("./")
         names = sorted({f[len(path) + 1 if path else 0:].split("/")[0] + ("/" if "/" in f[len(path) + 1 if path else 0:] else "")
                         for f in self.files if not path or f.startswith(path + "/")})
-        return self.cut(names, f"\n[{{n}} of {len(names)}]") if names else f"No such directory: {path}"
+        return self.cut(names, f"\n[{{n}} of {len(names)}]", self.cap) if names else f"No such directory: {path}"
 
     def edit(self, a):
         path, old = str(a.get("path", "")).lstrip("./"), str(a.get("old", ""))
@@ -83,7 +83,8 @@ class Repo:   # the tools' side, from the set's snapshot: the same question has 
         self.files = {**self.files, path: self.files[path].replace(old, str(a.get("new", "")))}
         return f"{path}: replaced once"
 
-    def answer(self, name, arguments):
+    def answer(self, name, arguments, cap=CAP):
+        self.cap = cap
         try: a = json.loads(arguments or "{}")
         except ValueError: return "the arguments are not JSON"
         try:
@@ -176,31 +177,39 @@ class Client:
 
 class Session:
     def __init__(self, client, name, d, repo, seed):
-        self.c, self.name, self.messages, self.tools, self.repo, self.seed, self.at = client, name, list(d["messages"]), d["tools"], repo, seed, 0
+        self.c, self.name, self.messages, self.tools, self.repo, self.seed, self.at = client, name, list(d["messages"]), d["tools"], Repo(repo.files), seed, 0
+        self.caps = d.get("caps") or [CAP]
 
     def turn(self, phase, most=None):
         row, reply, calls = self.c.ask(self.name, self.messages, self.tools, self.seed * 1000 + self.at, phase, most)
+        cap = self.caps[self.at % len(self.caps)]
         self.at += 1
         if "error" in row: return row
         self.messages.append(reply)
-        for c in calls: self.messages.append(dict(role="tool", tool_call_id=c["id"], content=self.repo.answer(c["function"]["name"], c["function"]["arguments"])))
+        for c in calls: self.messages.append(dict(role="tool", tool_call_id=c["id"], content=self.repo.answer(c["function"]["name"], c["function"]["arguments"], cap)))
         if not calls:   # said it is done, or was cut off: the user has it go on
             self.messages.append(dict(role="user", content="Go on: take the next file or question that is still open, one short step at a time." if row["finish"] == "stop"
                                       else "Your reply was cut off. Go on with one short step."))
         return row
 
 
-def together(rows, who):
-    """Tokens a second each of `who` wrote while every one of them was at it: a turn that goes past the first to end counts by its share."""
+def both(rows, who):
+    """From when to when every one of `who` was at it, and the rows of each: None if they never were."""
     mine = {w: [r for r in rows if r["who"] == w] for w in who}
     if not mine or not all(mine.values()): return None
     begin, end = max(min(r["sent"] for r in m) for m in mine.values()), min(max(r["last"] for r in m) for m in mine.values())
-    if end <= begin: return None
+    return (begin, end, mine) if end > begin else None
+
+
+def together(rows, who):
+    """Tokens a second each of `who` wrote while every one of them was at it: a turn that goes past the first to end counts by its share."""
+    if not (x := both(rows, who)): return None
+    begin, end, mine = x
     return {w: sum(r["n"] * max(0.0, min(end, r["last"]) - max(begin, r["sent"])) / (r["last"] - r["sent"]) for r in m) / (end - begin) for w, m in mine.items()}
 
 
 def turn100(rows):   # seconds of a turn of 100 tokens at the medians
-    first, speed = [r["first"] for r in rows], [r["speed"] for r in rows if r["speed"]]
+    first, speed = [r["first"] for r in rows], [r["speed"] for r in rows if r.get("speed")]
     return st.median(first) + 99 / st.median(speed) if speed else None
 
 
@@ -308,8 +317,11 @@ def main():
                  kept=sum(r["draft_n_accepted"] or 0 for r in ok) / d if (d := sum(r["draft_n"] or 0 for r in ok)) else None, calls=sum(len(r["call"]) for r in ok),
                  calls_right=sum(sum(r["call"]) for r in ok), cut=sum(r["finish"] == "length" for r in ok), **extra)
         who = sorted({r["who"] for r in short})
-        each, t100 = together(short, who) or {}, {w: turn100([r for r in short if r["who"] == w]) for w in who}
-        m.update(together=sum(each.values()) or None, turn100=turn100(short) if short else None, by={w: dict(together=each.get(w), turn100=t100[w]) for w in who})
+        # (a turn's own figures from the turns that lay for the most part in the time all were at it: the last to end has the cards to itself)
+        x = both(short, who)
+        inside = [r for r in short if x and min(x[1], r["last"]) - max(x[0], r["sent"]) > (r["last"] - r["sent"]) / 2]
+        each, t100 = together(short, who) or {}, {w: turn100([r for r in inside if r["who"] == w]) for w in who}
+        m.update(together=sum(each.values()) or None, turn100=turn100(inside) if inside else None, by={w: dict(together=each.get(w), turn100=t100[w]) for w in who})
         if p.startswith("one") and each: alone[p[-1]] = each[p[-1]], t100[p[-1]]
         if p in ("two", "beside", "three") and each and all(w in alone and t100[w] for w in who):
             m.update(work=sum(each[w] / alone[w][0] for w in who), work100=sum(alone[w][1] / t100[w] for w in who))

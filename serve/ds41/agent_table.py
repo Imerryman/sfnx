@@ -7,13 +7,32 @@ engine counted its own time (FNX_DS41_BUSY=1), that too: what each stage and the
 import calendar, json, re, statistics as st, sys, time
 from pathlib import Path
 
+from agent_bench import both, together, turn100
+
 
 def runs():
     for a in sys.argv[1:]:
         d, _, label = a.partition(":")
         for f in sorted(Path(d).glob("*.phases.jsonl")):
             if label and f.name != f"{label}.phases.jsonl": continue
-            yield Path(d), f.name.split(".")[0], {(p := json.loads(l))["phase"]: p for l in open(f)}
+            yield Path(d), f.name.split(".")[0], again(Path(d), f.name.split(".")[0], {(p := json.loads(l))["phase"]: p for l in open(f)})
+
+
+def again(d, label, phases):   # what several did together, reckoned anew from the turns (the client of 2026-12-22 23:19 counted those of whoever was left alone too)
+    turns = [r for r in map(json.loads, open(d / f"{label}.turns.jsonl")) if "error" not in r and r["new"] < 4000]
+    alone = {}
+    for p, m in phases.items():
+        rows = [r for r in turns if r["phase"] == p]
+        who = sorted({r["who"] for r in rows})
+        if p.startswith("one") and rows: alone[p[-1]] = together(rows, who)[p[-1]], turn100(rows)
+        if p in ("two", "beside", "three") and (x := both(rows, who)):
+            inside = [r for r in rows if min(x[1], r["last"]) - max(x[0], r["sent"]) > (r["last"] - r["sent"]) / 2]
+            each, t100 = together(rows, who), {w: turn100([r for r in inside if r["who"] == w]) if any(r["who"] == w for r in inside) else None for w in who}
+            med = lambda k, rows=inside: st.median(v) if (v := [r[k] for r in rows if r.get(k) is not None]) else None
+            m.update(together=sum(each.values()), turn100=turn100(inside), first=med("first"), speed=med("speed"), turn=med("turn"), n=med("n"), seen=med("seen"),
+                     both_s=x[1] - x[0], turns_both=len(inside), each={w: round(v, 1) for w, v in each.items()})
+            if all(w in alone and t100[w] for w in who): m.update(work=sum(each[w] / alone[w][0] for w in who), work100=sum(alone[w][1] / t100[w] for w in who))
+    return phases
 
 
 def writing(d, label, phase):   # seconds in which at least one reply was on its way, from its first piece to its last
@@ -72,6 +91,7 @@ for p in order:
     if any(m.get("first") for *_, m in cols):
         lines |= {"new tokens": get("new", 0), "first word, s": get("first"), "  9 in 10 within": get("first_p90"), "first text or call, s": get("seen"), "written": get("n", 0), "tok/s a stream": get("speed", 1),
                   "turn, s": get("turn"), "turn of 100 tokens, s": get("turn100"), "all, tok/s with reads": get("together", 1)}
+    if any("both_s" in m for *_, m in cols): lines |= {"  while all wrote, s": get("both_s", 0), "  turns in it": get("turns_both", 0), "  each, tok/s": [", ".join(f"{w} {v}" for w, v in m.get("each", {}).items()) for *_, m in cols]}
     if any("work" in m for *_, m in cols): lines |= {"work, by tokens": get("work"), "work, by turns": get("work100")}
     if any("fan_s" in m for *_, m in cols): lines |= {"sub-agents done, s": get("fan_s", 1), "  all, tok/s with reads": get("fan_rate", 1), "then the first word, s": get("back_first")}
     lines["longest pause, s"], lines["drafts kept"], lines["calls right"] = get("pause"), get("kept"), [f"{m['calls_right']}/{m['calls']}" for *_, m in cols]
