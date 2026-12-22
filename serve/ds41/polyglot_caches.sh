@@ -5,7 +5,7 @@
 # them, pass without a network. Both on CPUS (35,71), in a container that is gone afterwards.
 set -euo pipefail
 P=${POLYGLOT:-$HOME/sfnx-test/ds41-bench/polyglot}; mkdir -p "$P/cargo" "$P/gradle-home"
-in_image() { docker run --rm --pull=never --cpuset-cpus "${CPUS:-35,71}" --memory 6g --pids-limit 2048 --cap-drop ALL --security-opt no-new-privileges -u "$(id -u):$(id -g)" -v "$P:/work" -e HOME=/work \
+in_image() { docker run --rm --pull=never --cpuset-cpus "${CPUS:-35,71}" --memory ${CACHE_MEM:-3g} --pids-limit 2048 --cap-drop ALL --security-opt no-new-privileges -u "$(id -u):$(id -g)" -v "$P:/work" -e HOME=/work \
     -e CARGO_HOME=/work/cargo -e GRADLE_USER_HOME=/work/gradle-home "$@"; }
 case ${1:-} in
 fill) in_image --entrypoint bash aider-polyglot:5dc9490 -ec '
