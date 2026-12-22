@@ -11,7 +11,7 @@ case ${1:-} in
 fill) in_image --entrypoint bash aider-polyglot:5dc9490 -ec '
     S=/aider/tmp.benchmarks/polyglot-benchmark T=$(mktemp -d)
     cp -rn /usr/local/gradle-home/. /work/gradle-home/
-    for e in gigasecond grep simple-cipher; do cp -r $S/rust/exercises/practice/$e $T/; (cd $T/$e && cargo fetch); done
+    for e in gigasecond grep simple-cipher; do cp -r $S/rust/exercises/practice/$e $T/; (cd $T/$e && cargo fetch; if [ -f .meta/Cargo-example.toml ]; then cp .meta/Cargo-example.toml Cargo.toml; cargo fetch; fi); done   # what the reference solutions want too, for check
     for e in hangman rest-api; do cp -r $S/java/exercises/practice/$e $T/; (cd $T/$e && ./gradlew --no-daemon -q dependencies --configuration testRuntimeClasspath | tail -2; ./gradlew --no-daemon -q testClasses || true); done';;
 check) in_image --network none -e CARGO_NET_OFFLINE=true --entrypoint bash aider-polyglot:5dc9490 -c '
     S=/aider/tmp.benchmarks/polyglot-benchmark T=$(mktemp -d) bad=0
