@@ -90,8 +90,22 @@ public:
     // Several windows' batches of one layer as one: an expert's weights are read once for all their rows that picked it. Each
     // batch's outputs and mask have the bits run() alone would give it.
     void run(const Batch* b, int n, uint32_t* masks, Last* dispatch = nullptr);
-    // Where more than the mailbox service computes on the pool, whoever is about to run() holds this.
-    std::unique_lock<std::mutex> turn() { return std::unique_lock<std::mutex>(turn_); }
+    // Where more than the mailbox service computes on the pool, whoever is about to run() holds this. first: the service's, whose
+    // request a window's cards wait for: it goes before anybody who asks without (a mutex alone lets the last holder back in).
+    std::unique_lock<std::mutex> turn(bool first = false) {
+        if (first) {
+            waiting_.fetch_add(1);
+            std::unique_lock<std::mutex> l(turn_);
+            waiting_.fetch_sub(1);
+            return l;
+        }
+        for (;;) {
+            std::unique_lock<std::mutex> l(turn_);
+            if (!waiting_.load()) return l;
+            l.unlock();
+            std::this_thread::yield();
+        }
+    }
     // A guess at a coming batch: its experts' weights into each part's L3 while the pool has nothing to compute. Returns at
     // once. Workers waiting for a batch read the weights a few microseconds' worth at a time, the first expert first, and
     // drop what is left when a batch or another guess comes; one that has gone to sleep (spin_us) is not woken for it. It
@@ -127,6 +141,7 @@ private:
     std::atomic<bool> quit_{false};
     std::atomic<bool> busy_{false};   // run() in progress
     std::mutex turn_;
+    std::atomic<int> waiting_{0};     // of those who go first
     std::atomic<bool> svc_claimed_{false};   // an MbService owns this pool
     // The last guesses. A worker late for one finds its number gone from here or from the tickets, and takes nothing.
     struct Warm {

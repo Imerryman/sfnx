@@ -399,7 +399,11 @@ std::vector<BlockDraft> Engine::draft_block(const std::vector<int>& lanes,const 
         rq.push_back({lanes[i],p-1,anchors[i]});
     }
     const auto t0=std::chrono::steady_clock::now();
+#if FNX_DS41
+    block_source_->alone(in_flight()==0&&!bulk_reading());
+#else
     block_source_->alone(in_flight()==0);
+#endif
     auto out=block_source_->draft(rq);
     last_draft_ms=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-t0).count();
     return out;

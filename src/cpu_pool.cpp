@@ -1068,7 +1068,7 @@ bool MbService::serve(int bi, int s, uint32_t seq) {
         for (int p = 0; p < pool_.parts(); ++p) b.out[p] = L.part(a, p, 0);
         b.out_stride = L.part_row();
         try {
-            const auto turn = pool_.turn();
+            const auto turn = pool_.turn(true);
             mask = pool_.run(b, tracing ? &dispatch : nullptr);
         } catch (const std::exception& ex) {
             std::fprintf(stderr, "cpu pool: request %u (layer %d): %s\n", seq, layer, ex.what());

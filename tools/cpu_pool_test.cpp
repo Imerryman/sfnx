@@ -1779,6 +1779,37 @@ void test_joint(const Model& M, NumaArena& A, const std::vector<TB>& bs, const s
     ok(tag + ": " + std::to_string(windows) + " windows in " + std::to_string(rounds) + " runs bit for bit, up to " + std::to_string(most) + " rows an expert");
 }
 
+// Turns on the pool: one that goes first waits for the one who has it and for nobody after, however quickly that one asks again.
+void test_turns(NumaArena& A) {
+    PoolOpts po;
+    po.threads = 1;
+    CpuPool pool(A, po);
+    std::atomic<bool> stop{false};
+    std::atomic<long> taken{0};
+    std::thread busy([&] {
+        while (!stop) {
+            const auto t = pool.turn();
+            ++taken;
+            std::this_thread::sleep_for(std::chrono::microseconds(300));
+        }
+    });
+    while (!taken) std::this_thread::yield();
+    long most = 0;
+    for (int i = 0; i < 50; ++i) {
+        std::this_thread::sleep_for(std::chrono::microseconds(500));
+        const long before = taken;
+        const auto t = pool.turn(true);
+        most = std::max(most, taken - before);
+    }
+    const long then = taken;
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    const bool on = taken > then;
+    stop = true;
+    busy.join();
+    if (most > 1 || !on) return fail("a turn that goes first waited for " + std::to_string(most) + " others" + (on ? "" : ", and the other never had another"));
+    ok("turns on the pool: 50 that go first, each after one other at most");
+}
+
 void test_pool_busy(const Model& M, NumaArena& A, const std::vector<TB>& bs, const std::vector<Out>& want) {
     const size_t no = (size_t) M.s.n_out;
     const std::string tag = std::string(M.name) + ", the pool held busy";
@@ -2020,6 +2051,7 @@ int main(int argc, char** argv) {
                     test_back_to_back(*M, *A, bs, want, M == &mds ? 200 : 600);
                 if (parts == 2) test_warm(*M, *A, bs, want, M == &mds ? 100 : 300);
                 test_joint(*M, *A, bs, want, M == &mds ? 20 : 100);
+                if (M == &mds) test_turns(*A);
                 if (parts == 2) {
                     std::vector<Out> got;
                     {

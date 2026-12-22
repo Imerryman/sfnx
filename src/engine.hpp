@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -163,6 +164,8 @@ public:
     // read and committed: pos() says how far.
     std::function<bool()> bulk_go_on;
     int bulk_most = 0;   // rows of a chunk at most in the bulk reads to come; 0: as FNX_DS41_BULK_ROWS says
+    std::function<bool()> bulk_beside;   // ds41_bulk.hpp: other lanes' windows while one reads; false: none just now. Null: nothing runs beside it
+    bool bulk_reading() const;   // right now (asked by what runs beside the read)
     bool reads_in_bulk() const;
     // Reads the prompt twice on an empty current lane, in windows and in bulk, and says how far the lane's state is apart, layer by layer.
     // worst: the largest difference of all; that of rows that have nothing to do with each other is 1.4.
@@ -456,6 +459,9 @@ private:
     bool solo_done_ = false;
     std::vector<int> solo_out_;
     void stages_init();                        // the scheduler, links and slots' host buffers (the model's Engine ctor)
+#if FNX_DS41
+    std::unique_lock<std::mutex> bulk_gate(int stage) const;   // held around a window's launch on the stage's cards: a bulk read launches there too
+#endif
     void stage_select(int slot);               // every card's window outputs pointed at slot's (the model's card_slot)
     StageWin& stage_launch(StageKind kind, const std::vector<int>& lanes, const std::vector<int>& counts, const std::vector<int>& tokens);
     double stage_capture(StageKind kind, size_t gi, const std::vector<int>& key, const std::vector<int>& lanes, const std::vector<int>& counts, int T, int slot);

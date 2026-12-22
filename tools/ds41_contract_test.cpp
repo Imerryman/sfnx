@@ -882,6 +882,18 @@ void bulk_plan() {
     setenv("FNX_DS41_BULK_AT_ONCE", "2", 1);
     expect(with("2048", nullptr, nullptr).at_once == 2 && with(nullptr, nullptr, nullptr).at_once == 1, "chunks at once");
     unsetenv("FNX_DS41_BULK_AT_ONCE");
+    for (const char* v : {"-1", "385"}) setenv("FNX_DS41_BULK_BESIDE", v, 1), refuse([&] { with("2048", nullptr, nullptr); });
+    setenv("FNX_DS41_BULK_BESIDE", "8", 1);
+    expect(with("2048", nullptr, nullptr).beside == 8 && with(nullptr, nullptr, nullptr).beside == 0, "a read beside windows");
+    unsetenv("FNX_DS41_BULK_BESIDE");
+    for (int n : {1, 7, 8, 9, 61, 200})   // the CPU's experts in pieces: each in one, none much larger than asked for unless there is no room for more
+        for (int most : {0, 1, 4, 21}) {
+            std::vector<int> all(static_cast<size_t>(n)), back;
+            std::iota(all.begin(), all.end(), 100);
+            const auto cut = bulk_pieces(all, 8, most);
+            for (const auto& p : cut) expect(!p.empty(), "an empty piece"), back.insert(back.end(), p.begin(), p.end());
+            expect(back == all && int(cut.size()) == std::clamp((n + 7) / 8, 1, std::max(1, most)) && bulk_pieces(all, 0, most).size() == 1, "the CPU's pieces");
+        }
     refuse([&] { with("2048", nullptr, nullptr, false); });
     refuse([&] { with("2048", nullptr, nullptr, true, false); });
     const auto o = with("2048", nullptr, nullptr);

@@ -32,6 +32,9 @@ struct BulkOption {
     int copy = 1;     // FNX_DS41_BULK_COPY: cold experts to the cards: 0 none, 1 by cost, 2 all
     int skip = 1;     // FNX_DS41_BULK_SKIP=0: every row through every layer; 2: so too, in the chunks of 1, to hold one to the other
     int at_once = 1;  // FNX_DS41_BULK_AT_ONCE: chunks on their way through the first stage at once, 1 or 2 (each has its own room on the cards)
+    // FNX_DS41_BULK_BESIDE=N: other streams' windows run on the cards between a read's layers, and the CPU pool takes a read's experts N at a time,
+    // so that a window waits for no more than those (150 us each). As many whether anybody else is there or not: the same bits.
+    int beside = 0;
     bool ordered = false;   // FNX_DS41_BULK_AGAINST: a row's experts are added up in an order that other rows have no part in
 };
 constexpr int BULK_RAW_EXPERTS = 4;   // experts a buffer for copies from RAM holds, and a launch of them takes
@@ -46,10 +49,12 @@ inline BulkOption bulk_option(bool staged_pool, bool compact) {
     if (least < 2 * MAXT || least > 1 << 20) throw std::runtime_error("FNX_DS41_BULK_LEAST: " + std::to_string(2 * MAXT) + " rows or more");
     if (copy < 0 || copy > 2) throw std::runtime_error("FNX_DS41_BULK_COPY: 0, 1 or 2");
     o.ordered = env_int("FNX_DS41_BULK_AGAINST", 0) != 0;
+    const auto beside = env_int("FNX_DS41_BULK_BESIDE", o.beside);
+    if (beside < 0 || beside > NEXP) throw std::runtime_error("FNX_DS41_BULK_BESIDE: 0 to " + std::to_string(NEXP) + " experts");
     if (at_once < 1 || at_once > 2) throw std::runtime_error("FNX_DS41_BULK_AT_ONCE: 1 or 2");
     if (skip < 0 || skip > 2) throw std::runtime_error("FNX_DS41_BULK_SKIP: 0, 1 or 2");
     if (!staged_pool || !compact) throw std::runtime_error("FNX_DS41_BULK_ROWS needs two stages, the full CPU pool and FNX_DS41_COMPACT=1 (the plan makes room for it)");
-    o.rows = int(rows), o.least = int(least), o.copy = int(copy), o.skip = int(skip), o.at_once = int(at_once);
+    o.rows = int(rows), o.least = int(least), o.copy = int(copy), o.skip = int(skip), o.at_once = int(at_once), o.beside = int(beside);
     return o;
 }
 
@@ -250,6 +255,14 @@ BulkCpu bulk_cpu(const BulkPicks& p, const float* weight, const std::vector<int>
         c.first.push_back(int(c.ent.size()));
     }
     return c;
+}
+
+// The CPU's experts in pieces of about `piece` (0: all in one), each a run of the pool with output rows of its own: at most `most` of them.
+inline std::vector<std::vector<int>> bulk_pieces(const std::vector<int>& experts, int piece, int most) {
+    const size_t n = experts.size(), k = piece ? std::clamp<size_t>((n + size_t(piece) - 1) / size_t(piece), 1, size_t(std::max(1, most))) : 1;
+    std::vector<std::vector<int>> out;
+    for (size_t i = 0; i < k; ++i) out.emplace_back(experts.begin() + long(n * i / k), experts.begin() + long(n * (i + 1) / k));
+    return out;
 }
 
 // ---------------------------------------------------------------- a card's buffers

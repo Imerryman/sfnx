@@ -177,6 +177,8 @@ bool Engine::can_pair_prompt() const {
 }
 
 bool Engine::reads_in_bulk() const { return bulk_ != nullptr; }
+bool Engine::bulk_reading() const { return bulk_ && bulk_->reading(); }
+std::unique_lock<std::mutex> Engine::bulk_gate(int stage) const { return bulk_ ? std::unique_lock<std::mutex>(bulk_->gate(stage)) : std::unique_lock<std::mutex>{}; }
 int Engine::prompt_segment(size_t left) const {
     if (!can_pair_prompt()) return 0;
     if (bulk_ && left >= size_t(m_.ds41_rt->bulk_now.least)) return int(std::min<size_t>(left, INT_MAX));
@@ -193,12 +195,21 @@ int Engine::prompt_bulk(const std::vector<int>& tokens) {
     if (r.chunks.empty()) return 0;
     if (nstages() != 2 || !rt.cpu_tier || stage_busy()) throw std::runtime_error("ds41 bulk: two idle stages and the CPU pool");
     ensure_pages(pos_ + int(tokens.size()));
-    const auto token = [&](int q) { return q < int(history_.size()) ? history_[size_t(q)] : tokens[size_t(q) - history_.size()]; };
+    const auto held = history_;   // (beside the read other lanes become the current one)
+    const auto token = [&](int q) { return q < int(held.size()) ? held[size_t(q)] : tokens[size_t(q) - held.size()]; };
     r.pos0 = pos_;
     r.embed = [&](int row0, int n, float* emb, float* ple) {
         for (int t = 0; t < n; t += MAXT) embed_rows(r.pos0 + row0 + t, std::min(MAXT, n - t), token, emb + size_t(t) * N, ple + size_t(t) * 2 * 6144);
     };
     r.go_on = bulk_go_on;
+    if (bulk_beside && o.beside)
+        r.beside = [&, was = cur_, theirs = bulk_beside] {
+            admission_prefill_ = false;
+            const bool any = theirs();
+            use_lane(was);
+            admission_prefill_ = true;
+            return any;
+        };
     bulk_->lane = cur_;
     auto& lane = lanes_[size_t(cur_)];
     const int end = pos_ + int(tokens.size());
@@ -207,6 +218,7 @@ int Engine::prompt_bulk(const std::vector<int>& tokens) {
     const int rows = bulk_->read(r);
     history_.insert(history_.end(), tokens.begin(), tokens.begin() + rows);
     pos_ += rows;
+    if (bulk_->beside_failed) std::rethrow_exception(std::exchange(bulk_->beside_failed, nullptr));
     ds41::adapt_read(rt, bulk_->picks().data());   // what the prompt asked for, its answer will
     return rows;
 }

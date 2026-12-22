@@ -432,6 +432,7 @@ struct Server {
     const bool overlap = fnx::ds41::admit_overlap_option(pair_windows, admit_stride, m.ds41_rt && m.ds41_rt->cpu_tier);
     const bool prompt_pairs = fnx::ds41::server_prompt_pairs_option(e.can_pair_prompt(), overlap, admit_stride);
     const fnx::ds41::BulkShare shared = fnx::ds41::bulk_share_option(prompt_pairs && e.reads_in_bulk());
+    const bool beside = shared.rows && m.ds41_rt && m.ds41_rt->bulk_now.beside;
     const bool solo_routes = fnx::ds41::solo_routes_option(m.ds41_rt && m.ds41_rt->cpu_tier);
     fnx::ds41::AdmissionTicket<fnx::BatchDecoder> companion;
 #endif
@@ -869,7 +870,7 @@ struct Server {
             const std::chrono::duration<double> took = now - since;
             // A chunk of many rows (FNX_DS41_BULK_SHARED) took as long as a dozen windows: the streams beside it have as many. (A read's
             // last rows wait for nobody: its own first token is next, and then all go on together.)
-            const bool turn = shared.rows && done - before > fnx::ds41::PROMPT_PAIR_ROWS && done < total - 1;
+            const bool turn = shared.rows && !beside && done - before > fnx::ds41::PROMPT_PAIR_ROWS && done < total - 1;
             before = done;
             struct Since {
                 std::chrono::steady_clock::time_point& at;
@@ -1178,7 +1179,19 @@ struct Server {
 #endif
 #if FNX_DS41
             auto hints = r.hints;
-            hints.go_on = [&] { return !in.stop_now && !in.yielded(i, r.seq) && !in.bstopped(i, r.seq) && !any_decoding(); };
+            hints.go_on = [&] { return !in.stop_now && !in.yielded(i, r.seq) && !in.bstopped(i, r.seq) && (beside || !any_decoding()); };
+            // FNX_DS41_BULK_BESIDE: whoever decodes goes on between the read's layers
+            if (beside) hints.beside = [this] {
+                if (!any_decoding()) return false;
+                bool ran;
+                try {
+                    ran = decode_step();
+                    drain_pipe();
+                } catch (const fnx::Refused& ex) {
+                    throw std::runtime_error(std::string("a decoding window beside a prompt read: ") + ex.what());
+                }
+                return ran;
+            };
 #else
             const auto& hints = r.hints;
 #endif
