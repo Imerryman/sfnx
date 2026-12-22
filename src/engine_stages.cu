@@ -420,7 +420,7 @@ Engine::StageWin& Engine::stage_launch(StageKind kind, const std::vector<int>& l
     unsigned oldest = W.id;
     for (const auto& t : sched_->tickets())
         if (!t.finished) oldest = std::min(oldest, t.id);
-    ds41::adapt_decide(*m_.ds41_rt, W.id, oldest, W.slot);
+    ds41::adapt_decide(*m_.ds41_rt, W.id, oldest, W.slot, false);
 #endif
     return W;
 }
@@ -492,6 +492,8 @@ std::vector<int> Engine::stage_finish(StageWin& w) {
 #endif
     for (const PipeSched::Part& p : sched_->due(w.id)) stage_part(stage_win(p.first), p.second);
 #if FNX_DS41
+    const bool first_out = std::none_of(sched_->tickets().begin(), sched_->tickets().end(), [&](const PipeSched::Ticket& t) { return !t.finished && t.id < w.id; });
+    if (first_out) ds41::adapt_decide(*m_.ds41_rt, sched_->last(), w.id, w.slot, true);
     const auto completion_begin = timed ? Timing::Clock::now() : Timing::Clock::time_point{};
 #endif
     SlotHost& H = slot_host_[(size_t) w.slot];

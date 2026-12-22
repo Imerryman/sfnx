@@ -293,7 +293,8 @@ struct Fixture {
         windows.push_back(std::move(w));
         part(windows.back(), 0);
         copies.now = ticket, copies.beside = windows.size() > 1;
-        residency->decide(ticket, windows.front().ticket);
+        if (windows.size() == 1) return residency->decide(ticket, ticket);
+        for (size_t s = 0; s < plan.model.stages.size(); ++s) residency->decide(ticket, windows.front().ticket, int(s));   // each stage in its own turn
     }
     void rest(Window& w) {
         for (size_t s = 1; s < plan.model.stages.size(); ++s)
@@ -428,6 +429,7 @@ void options() {
     std::printf("options and the residents backed by RAM PASS\n");
 }
 
+uint64_t unfinished = 0;   // swaps under way as an Engine left, all kinds of traffic together
 std::vector<std::array<int, 7>> traffic(const Traffic& t, int windows) {
     Fixture f(t);
     f.run(windows, t.depth);
@@ -435,6 +437,14 @@ std::vector<std::array<int, 7>> traffic(const Traffic& t, int windows) {
     // The tickets start again with a new Engine, on the placement the last one left.
     f.run(windows / 4, t.depth);
     f.check_all();
+    // An Engine that moves nothing: what the one before had begun has taken place when it comes, and it finds nothing to flip.
+    f.run(windows / 4, t.depth);
+    unfinished += f.residency->stats().started - f.residency->stats().flipped;
+    f.residency->finish();
+    require(f.residency->stats().started == f.residency->stats().flipped, "swaps under way as their Engine left did not take place");
+    for (size_t s = 0; s < f.plan.model.stages.size(); ++s) require(f.residency->flips(int(s), 1000).empty(), "a swap left over for an Engine that moves nothing");
+    f.check_all();
+    for (size_t k = 0; k < f.cards.size(); ++k) f.table[k] = f.cards[k].slot_of;
     // and on the one of the load, when asked
     const uint64_t swapped = f.residency->stats().flipped;
     f.residency->reset();
@@ -462,6 +472,7 @@ int main() try {
         const auto d = traffic({depth, 0, -1, true}, 80), e = traffic({depth, 1, -1, true}, 80);
         require(d == e && a == d, "copies queued on the cards moved other experts");
     }
+    require(unfinished > 0, "no Engine left a swap under way: nothing tested");
     {
         Fixture f({1, 0, 9});
         std::string what;
