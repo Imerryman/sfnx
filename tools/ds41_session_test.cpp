@@ -50,9 +50,12 @@ struct Script {
 // Only this exercise scripts chunk boundaries and checkpoint contents.
 // All other tests retain their simple prefill and reject checkpoint saves.
 struct PromptExercise {
-    bool active = false, capable = true, leave_ticket = false;
+    bool active = false, capable = true, leave_ticket = false, in_bulk = false;   // in_bulk: what the engine says of itself
+    int bulk = 0;            // reads of so many rows and more go in bulk, chunks of 50
+    bool stops_short = false;   // a bulk read that ends early though nobody asked it to
     int outstanding = 0;
-    std::vector<int> pair_starts, checkpoints;
+    std::vector<int> pair_starts, checkpoints, bulk_reads, bulk_limits;
+    std::vector<int> prompt, parked, loaded;   // prompt: any tokens, not the count from one; positions whole states were saved at, and put back
 } prompt_test;
 
 struct BatchWindow {
@@ -98,11 +101,30 @@ void Engine::reset() {
 bool Engine::can_pair_prompt() const {
     return prompt_test.active && prompt_test.capable && !on_prefill_chunk && !on_prefill_submitted && !dump;
 }
+bool Engine::reads_in_bulk() const { return prompt_test.in_bulk; }
+int Engine::prompt_segment(size_t left) const {
+    if (!can_pair_prompt()) return 0;
+    if (prompt_test.bulk && left >= size_t(prompt_test.bulk)) return int(left);
+    return left >= size_t(ds41::PROMPT_PAIR_ROWS) ? ds41::PROMPT_PAIR_ROWS : 0;
+}
 int Engine::in_flight() const { return prompt_test.outstanding; }
 
 void Engine::prefill(const std::vector<int>& tokens, int after) {
     if (prompt_test.active) {
-        require(tokens.front() == pos_ + 1 && after == pos_ + int(tokens.size()) + 1, "wrong segment or seed");
+        const auto& p = prompt_test.prompt;
+        if (p.empty()) require(tokens.front() == pos_ + 1 && after == pos_ + int(tokens.size()) + 1, "wrong segment or seed");
+        else require(std::equal(tokens.begin(), tokens.end(), p.begin() + pos_) && after == p[size_t(pos_) + tokens.size()], "wrong segment or seed");
+        if (!on_prefill_chunk && prompt_test.bulk && int(tokens.size()) >= prompt_test.bulk) {
+            int rows = 0;
+            while (rows < int(tokens.size())) {
+                if (rows && ((bulk_go_on && !bulk_go_on()) || prompt_test.stops_short)) break;
+                rows = std::min(rows + 50, int(tokens.size()));
+            }
+            prompt_test.bulk_reads.push_back(rows), prompt_test.bulk_limits.push_back(bulk_most);
+            history_.insert(history_.end(), tokens.begin(), tokens.begin() + rows);
+            pos_ += rows;
+            return;
+        }
         if (!on_prefill_chunk) {
             require(tokens.size() == 64 && can_pair_prompt() && !in_flight(), "bad pair submission");
             prompt_test.pair_starts.push_back(pos_);
@@ -222,13 +244,18 @@ bool Engine::ngram_reads_ahead() const { return false; }
 void Engine::ngram_prefetch(const std::vector<int>&) const { throw std::logic_error("unexpected n-gram prefetch"); }
 Engine::SeqState::~SeqState() = default;
 std::shared_ptr<Engine::SeqState> Engine::save_state(bool kv) {
-    if (!prompt_test.active || kv || in_flight()) throw std::logic_error("unexpected save_state");
+    if (!prompt_test.active || (kv && prompt_test.prompt.empty()) || in_flight()) throw std::logic_error("unexpected save_state");
     auto saved = std::make_shared<SeqState>();
     saved->tokens = history_;
-    prompt_test.checkpoints.push_back(pos_);
+    (kv ? prompt_test.parked : prompt_test.checkpoints).push_back(pos_);
     return saved;
 }
-void Engine::load_state(const SeqState&) { throw std::logic_error("unexpected load_state"); }
+void Engine::load_state(const SeqState& s) {
+    if (prompt_test.prompt.empty()) throw std::logic_error("unexpected load_state");
+    history_ = s.tokens;
+    pos_ = int(s.tokens.size());
+    prompt_test.loaded.push_back(pos_);
+}
 size_t Engine::SeqState::total() const {
     if (!prompt_test.active) throw std::logic_error("unexpected state size");
     return tokens.size() * sizeof(int);
@@ -324,8 +351,83 @@ void test_idle_prompt_pairs() {
                     seen == std::vector<int>({64,128,160,165}), "pair or tail progress");
         }
     }
+    // Reads in bulk: 0 whole, 1 stopped between chunks and gone on with, 2 stopped and ended there, then read again, 3 short unasked
+    for (int scenario = 0; scenario < 4; ++scenario) {
+        prompt_test = {};
+        prompt_test.active = true, prompt_test.bulk = 100, prompt_test.stops_short = scenario == 3;
+        Model model("");
+        Engine engine(model, 256);
+        Session session(engine, 3, 3, {eos}, 248045, 0);
+        GenStats stats;
+        ReadHints hints;
+        hints.pair_prompt = true;
+        int asked = 0;
+        if (scenario == 1) hints.go_on = [&] { return ++asked != 2; }, hints.chunk_rows = [] { return 777; };
+        if (scenario == 2) hints.go_on = [&] { return ++asked > 1; };
+        std::vector<int> seen;
+        const auto progress = [&](int done, int) {
+            require(engine.pos() == done && std::vector<int>(input.begin(), input.begin() + done) == engine.history(), "progress is not what was read");
+            seen.push_back(done);
+            if (scenario == 2 && seen.size() == 1) throw Interrupt{};
+        };
+        bool ended = false, fatal = false;
+        try { session.read(input, stats, progress, hints); }
+        catch (const Interrupt&) { ended = true; }
+        catch (const std::runtime_error& e) { fatal = std::string(e.what()).find("did not settle") != std::string::npos; }
+        require(!engine.bulk_go_on && !engine.bulk_most && ended == (scenario == 2) && fatal == (scenario == 3), "how a bulk read ended");
+        require(prompt_test.bulk_limits.front() == (scenario == 1 ? 777 : 0), "a chunk's rows as the caller wants them");
+        if (scenario == 3) continue;
+        if (scenario == 2) {
+            require(engine.pos() == 50 && seen == std::vector<int>({50}), "a stopped bulk read keeps its first chunk");
+            session.read(input, stats, progress, hints);
+            require(stats.reused == 50, "what a stopped bulk read left is used again");
+        }
+        const std::vector<int> want = scenario == 0 ? std::vector<int>{165} : scenario == 1 ? std::vector<int>{100, 164, 165} : std::vector<int>{50, 165};
+        require(engine.pos() == 165 && seen == want, "a bulk read's progress");
+        require(prompt_test.bulk_reads == (scenario == 0 ? std::vector<int>{165} : scenario == 1 ? std::vector<int>{100} : std::vector<int>{50, 115}), "rows read in bulk");
+    }
+    {   // What a conversation cache keeps of bulk reads. A system message of 18,500 tokens, two conversations behind it, a turn of the second.
+        constexpr int USER = 128803;
+        const auto prompt = [&](int salt, int more) {
+            std::vector<int> p{0, 128799};
+            while (p.size() < 18500) p.push_back(1000 + int(p.size()) % 7000);
+            p.push_back(USER);
+            while (p.size() < 18900) p.push_back(9000 + salt + int(p.size()) % 5000);
+            if (more) {
+                p.push_back(USER);
+                for (int i = 0; i < more; ++i) p.push_back(20000 + i);
+            }
+            return p;
+        };
+        prompt_test = {};
+        prompt_test.active = prompt_test.in_bulk = true, prompt_test.bulk = 100;
+        Model model("");
+        Engine engine(model, 32768);
+        Session session(engine, 3, 3, {eos}, USER, size_t(1) << 30);
+        ReadHints hints;
+        hints.pair_prompt = true;
+        const auto progress = [](int, int) {};
+        const auto read = [&](const std::vector<int>& p) {
+            prompt_test.prompt = p, prompt_test.checkpoints = prompt_test.parked = prompt_test.loaded = prompt_test.bulk_reads = {};
+            GenStats stats;
+            session.read(p, stats, progress, hints);
+            require(engine.history() == std::vector<int>(p.begin(), p.end() - 1), "the lane holds the prompt");
+            return stats.reused;
+        };
+        // the lane holds the text's first token, as after a warm-up: the message is kept all the same, with one stop inside
+        read({0, 5});
+        require(read(prompt(1, 0)) == 1 && prompt_test.parked == std::vector<int>({18500}) && prompt_test.checkpoints == std::vector<int>({8192, 18500}), "a system message kept on its own");
+        // another conversation: starts behind the message
+        require(read(prompt(2, 0)) == 18500 && prompt_test.loaded == std::vector<int>({18500}), "a second conversation behind the same system message");
+        // its next turn: no window of its own for the few tokens before the message, and what is read is read at once
+        require(read(prompt(2, 150)) == 18899 && prompt_test.checkpoints == std::vector<int>({18899}) && prompt_test.bulk_reads == std::vector<int>({151}), "a turn read at once");
+        // the turn asked anew: from where the lane was before it
+        auto anew = prompt(2, 150);
+        anew[18950] = 7;
+        require(read(anew) == 18899 && prompt_test.loaded == std::vector<int>({18899}), "a turn asked again");
+    }
     prompt_test = {};
-    std::puts("DS41 idle prompt pairs, 6-slot refusals, checkpoint, interrupt, reuse, tail and drain: PASS");
+    std::puts("DS41 idle prompt pairs, reads in bulk, 6-slot refusals, checkpoint, interrupt, reuse, tail and drain: PASS");
 }
 
 void test_declined_prompt_submission() {
