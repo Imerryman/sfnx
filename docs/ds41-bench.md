@@ -1,0 +1,55 @@
+# DeepSeek on the cards: the test bench
+
+Clients of a running server, so that a build, a setting or another model is compared by the same requests. They live in `serve/ds41/` beside the
+scripts of [ds41-gpu-test-plan.md](ds41-gpu-test-plan.md) and run under the same `hold.sh`: one lock, a time limit, 81 C, 10 GiB of memory, no network.
+
+| Work script | Minutes, with a load of 5 | What it answers |
+|---|---|---|
+| `std_agents.sh` | 22 | how fast one, two and three coding agents get on at 133,000 tokens, and an agent that starts three or five others |
+| `replay.sh` | 12 | the same for two captured sessions, with the pauses and lengths they had |
+| `ab_agents.sh` | 9 an arm | two agents with and without the switches that let streams go on beside a read |
+| `beside.sh` | 9 | what a short read and a writer cost each other |
+| `provoke.sh` | 15 | whether the server survives a read that was stopped, parked, or finds the page store full |
+| `soak.sh` | hours | whether it is still the same server after hours of mixed traffic |
+| `polyglot_side.sh` beside any served run | 5-6 hours for all 225 | how well it codes, on the exercises other models did here |
+| `first_hour8.sh` | 60 | eight cards: the cards themselves, the kernels, one writer and two at a cut, then the server |
+
+## The standard agent benchmark
+
+`agent_set.py` makes the conversations once; every run that is to be compared uses that set, whose checksum each result names. Three sessions share a
+system prompt and nothing else. The model's own replies go into the history, thinking included, and its tool calls are answered from a snapshot of
+this repository, about 190 tokens at a time, so the turns stay short and the replies differ. Temperature 0.6, top_p 0.95, thinking at `high`.
+
+Read the lines in this order:
+
+1. **turn of 100 tokens**: the first word and the speed at their medians. It does not hang on how much a run happened to write.
+2. **work**: two or three agents together against each alone. 1.0 means that they get no more done than one after the other would.
+3. **longest pause** and **9 in 10 within**: what a user notices.
+
+`agent_table.py RUN...` sets runs beside each other, with what the cards did meanwhile. With `FNX_DS41_BUSY=1` the engine's own counters are in it.
+
+**A second run needs a second load.** Experts move towards what a session asks for, so the same conversations are faster the second time.
+
+## Polyglot
+
+Aider's 225 exercises in the image of the recorded Qwen runs, diff edits, two tries. `polyglot_worker.py` takes them one at a time in a fixed order whose
+every stretch has the languages in the whole set's shares, so an early read is a fair sample. Its container shares the engine's network, which is
+loopback and nothing else, and has one of the two cores the CPU pool leaves free. An interrupted exercise starts over; a finished one is not done again.
+`polyglot_read.py RUN NAME=DIR` compares the exercises done so far with other runs of the same ones.
+
+Two exercises cannot be passed in this image by anybody (`javascript/affine-cipher` and `resistor-color-trio`: their tests call a function that its Jest
+no longer has), so 223 is the ceiling.
+
+## Running
+
+```sh
+export BASE=~/sfnx-test/ds41-bench LOCK=~/sfnx-test/gpu-test.lock      # BASE/bench: the clients, agent/, long/, site/, replay/ (private), rehearsed/
+flock -w 7200 $LOCK serve/ds41/hold.sh std BUILD 2400 serve/ds41/std_agents.sh LABEL=std PIPE=1
+serve/ds41/background.sh $BASE/queue.txt                               # or a list of runs, each only when nobody else wants the cards
+```
+
+- `YIELD=1`: the run stops between two cases when somebody waits for the lock. `background.sh` sets it, and never waits for the lock itself.
+- `SIDE=script`: something beside the run on the box itself; `polyglot_side.sh` is one. With `GO=1` it starts once the run writes `/out/go`.
+- A script needs a rehearsal against the stand-in engine first: `rehearse_ci.sh TREE BENCH WORK.sh...`. Its stamp covers the script and the clients it
+  uses, and nothing else in `BASE/bench`.
+- Captured sessions stay on the box. `replay_agents.py` writes figures and never text.
