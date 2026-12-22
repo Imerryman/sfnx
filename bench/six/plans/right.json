@@ -10,8 +10,8 @@
   "batch",
   "churn",
   "soak",
-  "six",
-  "four",
+  "front-six",
+  "front-four",
   "panel-six",
   "panel-four",
   "sampling"
@@ -61,11 +61,11 @@
    },
    "rec": true
   },
-  "six": {
+  "front-six": {
    "serve": "sfnx-6card.json",
    "front": true
   },
-  "four": {
+  "front-four": {
    "cards": 4,
    "front": true
   },

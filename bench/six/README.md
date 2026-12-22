@@ -13,7 +13,7 @@ at the end of its `bench.log`.
                           bin/sample_test, data/, ref/, front/, serve/
     <dir>/runs/
 
-    ssh gpuhost bash <dir>/six/run.sh NAME MINUTES TREE PLAN < <(sleep 9000)
+    ssh gpuhost bash <dir>/six/run.sh NAME MINUTES TREE PLAN[,PLAN...] [--only LAYOUT,...] < <(sleep 9000)
 
 `MEM_GIB` (120) caps the container's memory, `LOCK_WAIT` (7200) the wait for the lock. The held `stdin` is the caller's
 sign of life.
@@ -25,13 +25,17 @@ sign of life.
 | `smoke` | 10 | both layouts load, answer, stop a reply and a long read, read six 73k prompts at once without a stall |
 | `exact` | 8 | windows ahead give plain windows' logits, byte for byte, with every expert in VRAM and with some in RAM |
 | `right` | 45 | the logits against llama.cpp's; lanes together against each alone, also while the pools lend; four minutes of mixed traffic; sampled output with windows ahead against plain sampling (`sample_test`); the front end when a client leaves in the middle of a reply or of a long read, when an engine process is killed, on a clean stop; the coding check's answers, thinking off and on, on both layouts |
-| `six` | 42 | the recommended six cards against four: one stream, conversations taking turns, short prompts, agent turns, 2 to 6 streams, long conversations, 73k prompts alone, beside a decoding lane and six at once |
+| `six` | 35 | the recommended six cards against four: one stream, conversations taking turns, short prompts, agent turns, 2 to 6 streams, long conversations, 73k prompts alone, beside a decoding lane and six at once; then six 200k conversations |
 | `options` | 30 | the first stage's other settings, one at a time |
 | `eight` | 35 | below |
 
-`exact` and `right` pass or fail (the run's exit code; the coding answers are for reading). `--only LAYOUT,...` after the
-plan runs part of it. A plan holds the cards from its first load to its last: where they are shared, one run in the queue
-at a time. `right` wants llama.cpp's references in the tree, `ref/lgr/llama_cuda_code1.lgr` and `_edit1.lgr` (made with
+`exact` and `right` pass or fail (the run's exit code; the coding answers are for reading). A run holds the cards from its
+first load to its last: where they are shared, one run in the queue at a time, and short plans together in it, whole or in
+part (45 minutes at most):
+
+    run.sh NAME 45 TREE right,six --only front-six,front-four,panel-six,panel-four,churn,six,four,six-full
+
+`right` wants llama.cpp's references in the tree, `ref/lgr/llama_cuda_code1.lgr` and `_edit1.lgr` (made with
 `ref/fnx_logref`, docs/verification.md).
 
 Greedy answers (`edit1`, `code1`) should be the same between layouts for most of their length: the sums between cards are

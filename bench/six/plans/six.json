@@ -1,10 +1,10 @@
 {
- "about": "the service's six cards (serve/sfnx-6card.json as it is) against the four-card service: every test, ABBA; then six 200k conversations at once, past what the K/V pools hold before they lend",
+ "about": "the service's six cards (serve/sfnx-6card.json as it is) against the four-card service, ABBA: every test on the first pair of loads, all but the longest on the second; then six 200k conversations at once, past what the K/V pools hold before they lend",
  "order": [
   "six",
   "four",
-  "four",
-  "six",
+  "four:solo,turn,short,lanes,long1,beside",
+  "six:solo,turn,short,lanes,long1,beside",
   "six-full"
  ],
  "tests": [

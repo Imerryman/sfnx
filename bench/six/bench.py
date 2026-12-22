@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """Flash-Next's layouts side by side over the engine's own line protocol (tools/sfnx.cpp), no front end between.
 
-    bench.py PLAN [--only LAYOUT,...] [--tests TEST,...]
+    bench.py PLAN[,PLAN...] [--only LAYOUT,...] [--tests TEST,...]
 
-PLAN: plans/PLAN.json beside this file: {"order": [layout, ...], "layouts": {name: {...}}, "tests": [...]}. A layout:
+PLAN: plans/PLAN.json beside this file: {"order": [layout, ...], "layouts": {name: {...}}, "tests": [...]}, the plans one
+after another in one hold of the cards. An entry of the order may name its own tests ("six:solo,short"). A layout:
   cards   4 (one process on GPUs 0-3), 6 (GPUs 0-3, then bin/sfnx_stage_f2 on 4-5) or 8 (bin/sfnx_stage_f4 on 4-7);
           gpus, gpus2: other lists
   split   two processes: the first layer of the second (34)
@@ -522,8 +523,14 @@ def main():
     ap.add_argument("--only")
     ap.add_argument("--tests")
     a = ap.parse_args()
-    plan = json.loads((HERE / "plans" / f"{a.plan}.json").read_text())
-    (OUT / "plan.json").write_text(json.dumps(plan, indent=1))
+    order, layouts = [], {}
+    for one in a.plan.split(","):
+        plan = json.loads((HERE / "plans" / f"{one}.json").read_text())
+        if both := layouts.keys() & plan["layouts"].keys():
+            sys.exit(f"two plans have a layout {', '.join(sorted(both))}")
+        layouts |= {name: {"tests": plan.get("tests", []), **spec} for name, spec in plan["layouts"].items()}
+        order += plan["order"]
+    (OUT / "plan.json").write_text(json.dumps(dict(order=order, layouts=layouts), indent=1))
     Engine.live = []
     spawn = Engine.spawn
 
@@ -539,9 +546,10 @@ def main():
     failed, count = 0, {}
     results = (OUT / "results.jsonl").open("a")
     tokens = (OUT / "tokens.jsonl").open("a")
-    order = [x for x in plan["order"] if not a.only or x in a.only.split(",")]
-    for name in order:
-        spec = served(plan["layouts"][name])
+    order = [x for x in order if not a.only or x.partition(":")[0] in a.only.split(",")]
+    for entry in order:
+        name, _, own = entry.partition(":")
+        spec = served(layouts[name])
         count[name] = count.get(name, 0) + 1
         label = f"{name}.{count[name]}"
         e = None
@@ -577,7 +585,7 @@ def main():
             ready = [x for x in e.logs["first"].read_text(errors="replace").splitlines() if "loaded in" in x]
             put("load", dict(load_s=e.load_s, line=ready[-1] if ready else ""))
             log(f"{label}: ready in {e.load_s:.0f} s; {ready[-1] if ready else ''}")
-            for t in (a.tests.split(",") if a.tests else spec.get("tests", plan["tests"])):
+            for t in (a.tests or own).split(",") if a.tests or own else spec["tests"]:
                 for test, metrics, toks in TESTS[t](e):
                     put(test, metrics, toks)
                     log(f"{label} {test}: " + " ".join(f"{k}={v:.1f}" if isinstance(v, float) else f"{k}={v}" for k, v in metrics.items()))
@@ -602,7 +610,7 @@ def main():
 def summary(order):
     """The medians, a column a layout; then whether the greedy answers are the first layout's."""
     rows = [json.loads(x) for x in (OUT / "results.jsonl").read_text().splitlines()]
-    names = list(dict.fromkeys(order))
+    names = list(dict.fromkeys(x.partition(":")[0] for x in order))
     show = (("solo/", "tps"), ("short/", "ttft_ms"), ("turn/", "ttft_ms"), ("swap/", "tps"), ("swap/", "ttft_ms"), ("switch/", "ttft_ms"), ("panel/", "score"), ("lanes/", "every_tps"), ("lanes/", "overall_tps"), ("deep/", "tps"), ("deep/", "every_tps"), ("long/", "read_tps"), ("long/", "ttft_ms"),
             ("long/", "lane_tps_during"))
     print("\n%-28s" % "median (runs)" + "".join("%20s" % n for n in names))
