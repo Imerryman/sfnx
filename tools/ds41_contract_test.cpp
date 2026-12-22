@@ -407,6 +407,44 @@ struct PairDecoder {
     }
 };
 
+void test_cold_rows_option() {
+    constexpr auto key = "FNX_DS41_TRACE_COLD_ROWS";
+    auto check = [&](int expected, bool prefix = false) {
+        int got = -1;
+        try { got = int(cold_rows_option(pool_enabled() && !prefix)); }
+        catch (const std::runtime_error&) {}
+        ++checks;
+        if (got != expected) failed("cold rows option");
+    };
+    for (const char* name : {key,"FNX_CPU_POOL","FNX_DS41_COLD","FNX_TIER_ADMIT","FNX_DS41_CPU_TRACE_CALLS"})
+        unsetenv(name);
+    check(0);
+    setenv(key, "0", 1);
+    check(0);
+    setenv(key, "1", 1);
+    check(-1);
+    setenv("FNX_CPU_POOL", "1", 1);
+    check(-1);
+    setenv("FNX_TIER_ADMIT", "0", 1);
+    check(-1);
+    setenv("FNX_DS41_CPU_TRACE_CALLS", "4096", 1);
+    check(1);
+    check(-1, true);
+    setenv("FNX_DS41_COLD", "copy", 1);
+    check(-1);
+    setenv("FNX_DS41_COLD", "pool", 1);
+    check(1);
+    for (const auto* v : {"", "1x", "2", "-1"}) {
+        setenv(key, v, 1);
+        check(-1);
+    }
+    setenv(key, "1", 1);
+    setenv("FNX_TIER_ADMIT", "1", 1);
+    check(-1);
+    for (const char* name : {key,"FNX_CPU_POOL","FNX_DS41_COLD","FNX_TIER_ADMIT","FNX_DS41_CPU_TRACE_CALLS"})
+        unsetenv(name);
+}
+
 void test_admit_overlap() {
     auto expect = [](bool ok, const char* why) { ++checks; if (!ok) failed(why); };
     const char* key = "FNX_DS41_ADMIT_OVERLAP";
@@ -1579,6 +1617,7 @@ int main() {
         test_attn_tree();
         test_paired_server();
         test_admission_progress();
+        test_cold_rows_option();
         test_admit_overlap();
         test_device_staging(fnx::NCARD == 4 ? p4 : p6, us);
         test_draft_placement(p6, us, plan(us, &me, nullptr, two));

@@ -10,7 +10,7 @@ struct PoolPhaseSnapshot;
 struct RouteSnapshot;
 RouteSnapshot pool_route_snapshot(const Runtime&);
 std::vector<ExpertId> pool_rank(const Plan&);
-std::shared_ptr<CpuTier> pool_load(Runtime&, const Gguf&, bool pack8);
+std::shared_ptr<CpuTier> pool_load(Runtime&, const Gguf&, bool pack8, bool trace_cold_rows);
 size_t pool_mailbox_bytes(const Runtime&);
 void pool_attach(CardBuf&);
 Publish pool_publish(CardBuf&, int layer);

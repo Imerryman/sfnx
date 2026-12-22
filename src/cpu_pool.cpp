@@ -764,6 +764,12 @@ MbService::MbService(CpuPool& pool, const std::vector<Box>& boxes, const SvcOpts
         throw std::runtime_error("MbService: the activation's clamp for one layer or every layer (" + std::to_string(o_.lim.size()) + " given)");
     if (o_.idle_us < 0 || o_.nap_us < 1) throw std::runtime_error("MbService: idle_us / nap_us");
     if (o_.trace_calls > SvcOpts::max_trace_calls) throw std::runtime_error("MbService: trace capacity exceeds limit");
+    if (o_.trace_cold_rows) {
+        static_assert(MB_ROWS <= 32);
+        if (!o_.trace_calls || ent_copy_.size() > 192)
+            throw std::runtime_error("MbService: cold row tracing needs a call ring and at most 192 entries per box");
+        cold_trace_.resize(o_.trace_calls * ent_copy_.size());
+    }
     trace_.resize(o_.trace_calls);
     if (!pool_.claim_service())
         throw std::runtime_error("MbService: this pool already has a service: one thread polls every stage's box, so pass them all to one service");
@@ -821,10 +827,18 @@ MbService::Trace MbService::trace_since(uint64_t begin) const {
     std::lock_guard<std::mutex> lk(mu_);
     const auto cursor = trace_cursor_locked();
     const uint64_t first = std::max(begin, cursor.oldest);
-    Trace result{cursor.stats, cursor.capacity, first, cursor.end, {}};
+    Trace result{cursor.stats, cursor.capacity, first, cursor.end, {}, {}};
     if (first < cursor.end) {
         result.calls.reserve(cursor.end - first);
-        for (uint64_t i = first; i < cursor.end; ++i) result.calls.push_back(trace_[i % cursor.capacity]);
+        if (!cold_trace_.empty()) result.cold.reserve((cursor.end - first) * ent_copy_.size());
+        for (uint64_t i = first; i < cursor.end; ++i) {
+            const auto slot = i % cursor.capacity;
+            result.calls.push_back(trace_[slot]);
+            if (!cold_trace_.empty()) {
+                const auto* rows = cold_trace_.data() + slot * ent_copy_.size();
+                result.cold.insert(result.cold.end(), rows, rows + trace_[slot].cold_entries);
+            }
+        }
     }
     return result;
 }
@@ -839,13 +853,24 @@ std::string MbService::Trace::report(uint64_t epoch, uint64_t begin, const Stats
       << " answered=" << stats.requests - before.requests << " aborted=" << stats.aborted - before.aborted
       << " cold_entries=" << stats.entries - before.entries << " expert_rows=" << stats.rows - before.rows
       << " mailbox_us=" << stats.busy_us - before.busy_us << " queue_us=unavailable";
+    size_t next = 0;
     for (size_t i = 0; i < calls.size(); ++i) {
         const Call& c = calls[i];
         o << "\nds41_cpu_pool_call_v1 index=" << first + i << " stage=" << c.box
           << " seq=" << c.seq << " slot=" << c.slot << " layer=" << c.layer << " width=" << c.width
           << " cold_entries=" << c.cold_entries << " expert_rows=" << c.expert_rows
           << " jobs=" << c.jobs << " dispatch_us=" << c.dispatch_us << " mailbox_us=" << c.mailbox_us;
+        if (!cold.empty()) {
+            o << "\nds41_cpu_cold_rows_v1 epoch=" << epoch << " index=" << first + i << " stage=" << c.box
+              << " seq=" << c.seq << " layer=" << c.layer << " width=" << c.width << " entries=";
+            for (int j = 0; j < c.cold_entries; ++j) {
+                const auto& row = cold.at(next++);
+                if (j) o << ',';
+                o << row.expert << ':' << row.mask;
+            }
+        }
     }
+    if (next != cold.size()) throw std::logic_error("MbService: extra cold trace rows");
     return o.str();
 }
 
@@ -962,7 +987,18 @@ bool MbService::serve(int bi, int s, uint32_t seq) {
     st_.busy_us += us;
     st_.max_us = std::max(st_.max_us, us);
     if (tracing && nent > 0) {
-        trace_[trace_end_ % trace_.size()] = {seq, bi, s, layer, nrows, nent, rows, dispatch.jobs, dispatch.us, us};
+        const auto slot = trace_end_ % trace_.size();
+        trace_[slot] = {seq, bi, s, layer, nrows, nent, rows, dispatch.jobs, dispatch.us, us};
+        // The response is live. A card may already be recycling the slot. Use only
+        // the service's validated private copy, still owned until the next request.
+        if (!cold_trace_.empty()) {
+            auto* out = cold_trace_.data() + slot * ent_copy_.size();
+            for (int i = 0; i < nent; ++i) {
+                uint32_t bits = 0;
+                for (int j = 0; j < ent[i].n; ++j) bits |= uint32_t{1} << ent[i].row[j];
+                out[i] = {ent[i].expert, bits};
+            }
+        }
         ++trace_end_;
     }
     return true;
