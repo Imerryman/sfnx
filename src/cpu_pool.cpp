@@ -424,6 +424,11 @@ void CpuPool::run(const Batch* bs, int nb, uint32_t* masks, Last* dispatch) {
         std::atomic<bool>& f;
         ~Idle() { f.store(false, std::memory_order_release); }
     } idle{busy_};
+    struct Spent {
+        std::atomic<uint64_t>& ns;
+        const std::chrono::steady_clock::time_point t0 = std::chrono::steady_clock::now();
+        ~Spent() { ns.fetch_add(uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count()), std::memory_order_relaxed); }
+    } spent{busy_ns_};
     const ExpertShape& s = a_.shape();
     Plan& P = *plan_;
     auto bad = [](const std::string& m) { throw std::runtime_error("CpuPool::run: " + m); };

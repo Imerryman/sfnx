@@ -3,6 +3,7 @@
 #include "env.hpp"
 #include "graph_capture.hpp"
 #if FNX_DS41
+#include "ds41_busy_clock.hpp"
 #include "ds41_prompt_pipeline.hpp"
 #include "ds41_verify_timing.hpp"
 #endif
@@ -406,6 +407,9 @@ std::vector<BlockDraft> Engine::draft_block(const std::vector<int>& lanes,const 
 #endif
     auto out=block_source_->draft(rq);
     last_draft_ms=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-t0).count();
+#if FNX_DS41
+    if(busy_){const double end=ds41::BusyClock::now();busy_->log.drafts.push_back({end-last_draft_ms,end});}
+#endif
     return out;
 }
 // ---- end ds41 WP11b

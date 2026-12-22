@@ -119,6 +119,7 @@ public:
     int max_rows() const { return o_.max_rows; }
     int max_ent() const { return o_.max_ent; }
     int max_batches() const { return o_.max_batches; }
+    double busy_ms() const { return double(busy_ns_.load(std::memory_order_relaxed)) / 1e6; }   // spent in runs since it was made
     int threads(int p) const;
     // one mailbox service a pool (MbService's thread is run()'s only caller by design): claimed when a service starts and
     // given back when it dies. A second service over one pool would only find run() busy and answer MB_ERR_POOL at
@@ -142,6 +143,7 @@ private:
     std::atomic<bool> busy_{false};   // run() in progress
     std::mutex turn_;
     std::atomic<int> waiting_{0};     // of those who go first
+    std::atomic<uint64_t> busy_ns_{0};
     std::atomic<bool> svc_claimed_{false};   // an MbService owns this pool
     // The last guesses. A worker late for one finds its number gone from here or from the tickets, and takes nothing.
     struct Warm {

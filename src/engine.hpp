@@ -33,6 +33,7 @@ struct PoolPhaseSnapshot;
 struct RouteSnapshot;
 struct VerifyTiming;
 class Bulk;
+struct BusyClock;
 }
 #endif
 struct CardPool;
@@ -170,6 +171,10 @@ public:
     // Reads the prompt twice on an empty current lane, in windows and in bulk, and says how far the lane's state is apart, layer by layer.
     // worst: the largest difference of all; that of rows that have nothing to do with each other is 1.4.
     std::string bulk_compare(const std::vector<int>& prompt, double* worst = nullptr);
+    // FNX_DS41_BUSY=1: what the stages' cards and the CPU pool did since busy_start(), as a line (ds41_busy.hpp); without it, nothing. Both with
+    // no window in flight and no prompt being read.
+    void busy_start();
+    std::string busy_report();
     // Lab callers sample only after all expert-counter writers have completed.
     ds41::PoolPhaseSnapshot pool_phase_snapshot() const;
     ds41::RouteSnapshot frozen_routes() const;
@@ -479,6 +484,7 @@ private:
     StageWin& stage_win(Ticket t);
     bool stage_busy() const { return sched_ && sched_->in_flight() > 0; }
 #if FNX_DS41
+    std::shared_ptr<ds41::BusyClock> busy_;
     int prompt_bulk(const std::vector<int>& tokens);   // FNX_DS41_BULK_ROWS (ds41_bulk.cu); 0: too short for it
     std::shared_ptr<ds41::Bulk> bulk_;
 #endif

@@ -564,6 +564,17 @@ std::vector<int> Engine::stage_finish(StageWin& w) {
     }
 #if FNX_DS41
     const auto completion_end = timed ? Timing::Clock::now() : Timing::Clock::time_point{};
+    if (busy_) {
+        double from[2], to[2];
+        for (int s = 0; s < 2; ++s) {
+            const CardBuf& b = *cb_[(size_t) stage(s).c0];
+            ck(cudaSetDevice(b.dev), "set");
+            from[s] = busy_->when(s, b.slots[(size_t) w.slot].ev0), to[s] = busy_->when(s, b.slots[(size_t) w.slot].ev1);
+        }
+        busy_->log.stage[0].windows.push_back({from[0], to[0]});
+        // (the second stage's graph may start at once, and waits inside for the first's rows)
+        busy_->log.stage[1].windows.push_back({std::max(from[1], to[0]), to[1]});
+    }
 #endif
     sched_->finished(w.id);
     w.finished = true;
@@ -616,6 +627,34 @@ std::vector<int> Engine::stage_finish(StageWin& w) {
     }
     return out;
 }
+
+#if FNX_DS41
+void Engine::busy_start() {
+    if (!busy_) return;
+    auto& B = *busy_;
+    const auto& plan = m_.ds41_rt->plan;
+    B.log = {};
+    if (plan.draft.enabled()) B.log.draft_stage = stage_of(plan.draft.owner);
+    for (int s = 0; s < 2; ++s) {
+        const CardBuf& b = *cb_[(size_t) stage(s).c0];
+        ck(cudaSetDevice(b.dev), "set");
+        ck(cudaEventRecord(B.mark[s], b.st), "busy mark");
+        ck(cudaEventSynchronize(B.mark[s]), "busy mark");
+        B.at[s] = B.now();
+    }
+    B.began = ds41::pool_busy(*m_.ds41_rt);
+    B.from = B.now();
+}
+std::string Engine::busy_report() {
+    if (!busy_) return {};
+    auto& B = *busy_;
+    const double to = B.now();
+    const auto counts = ds41::pool_busy(*m_.ds41_rt);
+    for (int s = 0; s < 2; ++s) B.log.stage[s].window_wait = double(counts.polled_ns[s] - B.began.polled_ns[s]) / 1e6;
+    B.log.pool_ms = counts.pool_ms - B.began.pool_ms;
+    return B.log.text(B.from, to);
+}
+#endif
 
 void Engine::stage_drain() {
     if (!sched_) return;

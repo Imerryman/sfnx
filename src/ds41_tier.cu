@@ -942,6 +942,20 @@ RouteSnapshot pool_route_snapshot(const Runtime& rt) {
     }
 }
 
+BusyCounts pool_busy(Runtime& rt) {
+    if (!rt.cpu_tier) throw std::runtime_error("ds41 pool: none");
+    auto& t = *rt.cpu_tier;
+    BusyCounts out;
+    out.pool_ms = t.pool->busy_ms();
+    for (size_t i = 0; i < t.stage.size() && i < 2; ++i) {
+        std::array<unsigned long long, tier::S_N> stats{};
+        ck(cudaSetDevice(t.stage[i].lead->dev), "pool counts device");
+        ck(cudaMemcpy(stats.data(), t.stage[i].stats, sizeof stats, cudaMemcpyDeviceToHost), "pool counts");
+        out.polled_ns[i] = stats[tier::S_WAIT_NS];
+    }
+    return out;
+}
+
 PoolPhaseSnapshot pool_phase_snapshot(Runtime& rt) {
     if (!rt.cpu_tier || !rt.cpu_tier->service || !rt.cpu_tier->so.trace_calls)
         throw std::runtime_error("FNX_DS41_PHASE_TIMING=1 needs the DS41 CPU pool and FNX_DS41_CPU_TRACE_CALLS=1..4096");

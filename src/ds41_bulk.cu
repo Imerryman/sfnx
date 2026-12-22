@@ -230,9 +230,35 @@ struct BulkStage {
     std::mutex* gate = nullptr;
     std::unique_lock<std::mutex> held;
     template <class F> void aside(F wait) {
+        stamp('w');
         held.unlock();
         wait();
         held.lock();
+        stamp('r');
+    }
+    // For BusyLog: when the stage's first card came to its first launch of a chunk ('b') and passed the last ('e'), and to where it had nothing
+    // more to do ('w') and went on ('r'). Read once the read is over.
+    bool stamping = false;
+    std::vector<cudaEvent_t> stamps;
+    std::string stamped;
+    void stamp(char what) {
+        if (!stamping) return;
+        ck(cudaSetDevice(b[0]->dev), "ds41 bulk device");
+        if (stamped.size() == stamps.size()) stamps.push_back(new_event(cudaEventDefault));
+        record(stamps[stamped.size()], k[0].st);
+        stamped += what;
+    }
+    void stamps_to(BusyLog::Stage& log, const BusyClock& clock, int stage) {
+        double begun = 0, on = 0;
+        for (size_t i = 0; i < stamped.size(); ++i) {
+            const double t = clock.when(stage, stamps[i]);
+            const char what = stamped[i];
+            if (what == 'b') begun = t;
+            if (what == 'w' || what == 'e') log.works.push_back({on, t});
+            if (what == 'e') log.reads.push_back({begun, t});
+            on = t;
+        }
+        stamped.clear();
     }
     int piece = 0;                      // BulkOption::beside
     // Two chunks on their way through the stage at once: called with a layer before the chunk's rows go into the lane's rings there, and once
@@ -616,7 +642,9 @@ struct BulkStage {
         for (const auto& g : groups) {
             const size_t i = g.buffer;
             upload(l, g.experts, i);
+            stamp('w');
             each([&](int, CardBuf& q, BulkCard& w) { after(w.st, w.ready[i]); });
+            stamp('r');
             for (const auto& j : g.launches)
                 launch(j, p.clamp_exp[size_t(l)],
                        [&](int, CardBuf&, BulkCard& w) { return bulk::Experts{w.raw[i], slice, nullptr, 2 * sn * 32, N, bulk::ExpertForm::PACKED_ROWS}; },
@@ -752,9 +780,11 @@ struct BulkStage {
                 for (auto e : h.sent) after(st, e);
                 copy(w.records, h.records, size_t(chunk.rows) * RECORD, cudaMemcpyHostToDevice, st);
                 record(h.taken[size_t(c)], st);
+                if (!c) stamp('b');
                 bulk::records(w.records, w.lane.pages[20], w.lane.keys[20], first, p.blocks[20].ratio, chunk.rows, true, st);
             });
             mark("in");
+            stamp('e');
             return;
         }
         each([&](int c, CardBuf& q, BulkCard& w) {
@@ -762,11 +792,13 @@ struct BulkStage {
             const auto st = w.st;
             const auto in = [&](void* d, const void* from, size_t row) { copy(d, static_cast<const char*>(from) + r0 * row, m * row, cudaMemcpyHostToDevice, st); };
             if (first_stage) {
+                if (!c) stamp('b');
                 in(w.bo_own, h.emb, N * sizeof(float));
                 for (size_t t = 0; t < m; t += TMAX) hc_init(w.bo_own + t * N, w.R + t * D, w.mix + t * HC_MIX, int(std::min<size_t>(TMAX, m - t)), st);
                 return;
             }
             for (auto e : h.sent) after(st, e);
+            if (!c) stamp('b');
             in(w.R, h.R, D * sizeof(float)), in(w.mix, h.mix, HC_MIX * sizeof(float));
             if (rows_in) {
                 in(w.blocks, h.blocks, ds41_attn::CAND * sizeof(int));
@@ -784,6 +816,7 @@ struct BulkStage {
         }
         if (sp.head) {
             if (seed) seed_draft();
+            stamp('e');
             return;
         }
         if (!on) {   // the next stage has nothing to do with these rows but keep what layer 20 made of them
@@ -795,6 +828,7 @@ struct BulkStage {
                 record(h.sent[size_t(c)], w.st);
             });
             mark("out");
+            stamp('e');
             return;
         }
         each([&](int c, CardBuf& q, BulkCard& w) {
@@ -814,6 +848,7 @@ struct BulkStage {
             record(h.sent[size_t(c)], w.st);
         });
         mark("out");
+        stamp('e');
     }
     int tapped() const { return std::min(C, BULK_TAPS); }   // the chunk's rows the draft reads, its last
     void seed_draft() {
@@ -986,6 +1021,7 @@ int Bulk::read(const Read& r) {
     };
     const auto t0 = Clock::now();
     for (auto* S : I.all()) {
+        S->stamping = busy != nullptr, S->stamped.clear();
         std::fill(S->all_picks.begin(), S->all_picks.end(), 0u);
         S->each([&](int, CardBuf& q, BulkCard& w) {
             w.lane = q.active;
@@ -1098,6 +1134,11 @@ int Bulk::read(const Read& r) {
         }
     }
     if (failed) std::rethrow_exception(failed);
+    if (busy)
+        for (auto* S : I.all()) {
+            const int stage = S == I.second.get();
+            S->stamps_to(busy->log.stage[stage], *busy, stage);
+        }
     if (const char* e = window_error(err, false)) throw std::runtime_error(std::string("ds41 bulk: ") + e);
     std::fill(I.picks.begin(), I.picks.end(), 0u);
     for (const auto* S : I.all())

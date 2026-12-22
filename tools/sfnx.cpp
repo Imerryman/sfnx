@@ -465,7 +465,9 @@ struct Server {
         }
     }
 
+    long drains = 0;   // that found a window on its way (busy_line)
     void drain_pipe() {
+        drains += !pipe.empty();
         pipe.drain([&](auto& p, const auto& rows) { settle_pipe(p, rows); });
         // finish_slot reads the tier's counters too: only after every window is committed.
         const auto done = std::move(pipe_done);
@@ -678,7 +680,25 @@ struct Server {
         }
     }
 
+#if FNX_DS41
+    // FNX_DS41_BUSY=1: every five seconds or so, where nothing is in flight, what the cards and the CPU did since the last time. The times are
+    // CLOCK_MONOTONIC's, as a client on the same box reads them.
+    double busy_since = 0;
+    void busy_line() {
+        if (e.in_flight() || e.bulk_reading()) return;
+        const double now = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+        if (busy_since > 0 && now - busy_since < 5) return;
+        if (const auto line = e.busy_report(); !line.empty() && busy_since > 0) std::fprintf(stderr, "sfnx busy %.3f to %.3f s: %s; %ld drains\n", busy_since, now, line.c_str(), drains);
+        e.busy_start();
+        drains = 0;
+        busy_since = now;
+    }
+#else
+    void busy_line() {}
+#endif
+
     void finish_slot(int i, fnx::Finish f) {
+        busy_line();
         Slot& sl = slots[(size_t) i];
         const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - sl.t0).count();
         char buf[128];
@@ -1258,6 +1278,7 @@ struct Server {
         for (const Slot& o : slots) busy += o.decoding;
         std::fprintf(stderr, "sfnx: slot %d (lane %d) admitted: prompt %d = %d reused + %d read in %.0f ms; %d slots decoding\n", i, sl.lane,
                      st.prompt_tokens, st.reused, st.prompt_tokens - st.reused, st.prompt_ms, busy);
+        busy_line();
     }
 
     void run() {

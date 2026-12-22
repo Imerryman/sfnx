@@ -1,6 +1,7 @@
 // ds41 WP6b: one NUMA arena and pool, with every stage's mailbox on one service.
 #pragma once
 #include "ds41_runtime.hpp"
+#include "ds41_busy_clock.hpp"
 #include "ds41_pool_option.hpp"
 #include "ds41_kernels.hpp"
 namespace fnx { struct CardBuf; }
@@ -31,6 +32,7 @@ struct PoolDirect {
 PoolDirect pool_direct(Runtime&);
 bool pool_has(Runtime&, int layer, int expert);              // in VRAM
 void pool_run(Runtime&, const cpu::Batch*, int n);           // when the windows' requests leave the pool free
+BusyCounts pool_busy(Runtime&);                              // so far; no window in flight
 void pool_tick(Runtime&);
 void pool_restart(Runtime&);
 std::string pool_stats(Runtime&, bool since_last);

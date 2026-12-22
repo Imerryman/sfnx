@@ -15,6 +15,7 @@ namespace fnx {
 struct CardBuf;
 namespace ds41 {
 struct Runtime;
+struct BusyClock;
 
 // The room it takes in a card's scratch arena, whatever part of the chunk's rows the card keeps.
 size_t bulk_bytes(const BulkOption&, const CardPlan&, const StagePlan&, int context);
@@ -43,6 +44,7 @@ public:
     std::exception_ptr beside_failed;   // what the last read's `beside` threw. The read was finished all the same.
     bool reading() const;
     int lane = 0;                   // the current lane's number, for the draft
+    BusyClock* busy = nullptr;      // FNX_DS41_BUSY=1: takes the stages' times
     const std::vector<uint32_t>& picks() const;   // of the last read, [NL * NEXP]
 
 private:

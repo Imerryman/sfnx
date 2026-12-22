@@ -14,6 +14,7 @@
 #include "../src/ds41_attn_tree.hpp"
 #include "../src/ds41_prefill_plan.hpp"
 #include "../src/ds41_bulk_plan.hpp"
+#include "../src/ds41_busy.hpp"
 #include "../src/ds41_host_cpus.hpp"
 #include "../src/ds41_prompt_pipeline.hpp"
 #include "../src/ds41_route_report.hpp"
@@ -1029,6 +1030,52 @@ void bulk_plan() {
     refuse([&] { p.set(wrong, 1); });
 }
 
+// FNX_DS41_BUSY: every moment of a stage counts for one thing, held against a walk over the milliseconds
+void busy_log() {
+    const auto expect = [](bool ok, const char* what) { ++checks; if (!ok) failed(what); };
+    BusyLog day;   // two windows through both stages, a draft after them
+    day.stage[0].windows = {{40, 70}, {0, 30}}, day.stage[1].windows = {{30, 40}, {70, 80}};
+    day.stage[0].window_wait = 10, day.drafts = {{80, 85}}, day.pool_ms = 25;
+    const auto is = [](double a, double b) { return std::abs(a - b) < 1e-9; };
+    auto s = day.share(0, 0, 100);
+    expect(is(s.compute, .5) && is(s.cpu, .1) && is(s.draft, .05) && is(s.other, .2) && is(s.still, .15), "stage 0's time");
+    s = day.share(1, 0, 100);
+    expect(is(s.compute, .2) && is(s.cpu, 0) && is(s.draft, 0) && is(s.other, .6) && is(s.still, .2), "stage 1's time");
+    expect(day.text(0, 100).find("stage 0 compute 50% wait-cpu 10% draft 5% wait-other-stage 20% idle 15%") == 0 && day.text(0, 100).find("cpu pool busy 25% of 100 ms; windows 2, a pass 30.0 and 10.0 ms") != std::string::npos, "the line of it");
+    expect(day.share(0, 5, 5).compute == 0, "no time at all");
+    unsigned seed = 11;
+    const auto draw = [&](int n) { return int((seed = seed * 1103515245u + 12345u) >> 16) % n; };
+    for (int round = 0; round < 300; ++round) {
+        BusyLog log;
+        log.draft_stage = draw(2);
+        const auto spans = [&] {
+            Spans v;
+            for (int i = draw(5); i-- > 0;) { const int a = draw(60); v.push_back({double(a), double(a + draw(20))}); }
+            return v;
+        };
+        for (auto& st : log.stage) {
+            st.windows = spans(), st.reads = spans();
+            for (const auto& [a, b] : st.reads) st.works.push_back({a, a + 1}), st.works.push_back({b - 2, b});
+        }
+        log.drafts = spans();
+        const int from = draw(10), to = 50 + draw(30);
+        for (int k = 0; k < 2; ++k) {
+            const auto in = [](const Spans& v, int t) { return std::any_of(v.begin(), v.end(), [&](const auto& x) { return t >= x.first && t < x.second; }); };
+            int n[5] = {};
+            for (int t = from; t < to; ++t) {
+                const auto &me = log.stage[k], &they = log.stage[1 - k];
+                if (in(me.windows, t)) ++n[0];
+                else if (in(me.reads, t)) ++n[in(me.works, t) ? 0 : 1];
+                else if (k == log.draft_stage && in(log.drafts, t)) ++n[2];
+                else ++n[in(they.windows, t) || in(they.reads, t) ? 3 : 4];
+            }
+            const auto r = log.share(k, from, to);
+            const double all = to - from;
+            expect(is(r.compute, n[0] / all) && is(r.cpu, n[1] / all) && is(r.draft, n[2] / all) && is(r.other, n[3] / all) && is(r.still, n[4] / all), "random days");
+        }
+    }
+}
+
 // FNX_DS41_HOST_CPUS: threads that nothing has pinned go to its CPUs, a pinned one stays, and unset again they are back
 void host_threads() {
     const auto expect = [](bool ok, const char* what) { ++checks; if (!ok) failed(what); };
@@ -1102,6 +1149,7 @@ void test_prompt_width() {
     expect(graph_room_mib(4) > 640 && graph_room_mib(4) < 1024 && graph_room_mib(1) < 256 && graph_room_mib(3) < graph_room_mib(4), "room for the graphs");
     bulk_plan();
     host_threads();
+    busy_log();
     expect(state_holder(2, 0, 0) == 0 && state_holder(0, 0, 0) == 0 && state_holder(1, 0, 1) == 1 && state_holder(2, 0, 1) == 0 && state_holder(4, 4, 4) == 4 && state_holder(5, 4, 0) == 4 &&
                state_holder(3, 0, -1) == 0, "a saved lane's rows of the draft go with the drafter's card");
     ff_split_refined();

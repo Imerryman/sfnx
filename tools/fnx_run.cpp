@@ -1284,8 +1284,14 @@ static int lanes_decode_run(fnx::Engine& e, const std::string& run, const LanePr
         std::printf("lanes_decode_sequence arm=%zu context=%d lanes=%d groups=%d stage_slots=%d n=%d k=%d lookup_k=%d "
                     "temperature=%.9g seed=%d clip_output=%d\n",
                     phase->arm, e.max_ctx(), nl, G, fnx::stage_slots(), n, K, LK, s.temperature, seed0, dec.clips_output(s));
+#if FNX_DS41
+    e.busy_start();
+#endif
     const auto captured = [&, n0 = e.captures_batched, ms0 = e.captures_ms](double wall) {
         std::printf("lanes_decode %s (%d lanes, %d group%s): %llu graphs captured, %.0f ms of %.0f\n", run.c_str(), nl, G, G > 1 ? "s" : "", e.captures_batched - n0, e.captures_ms - ms0, wall);
+#if FNX_DS41
+        if (const auto line = e.busy_report(); !line.empty()) std::printf("lanes_decode busy %s: %s\n", run.c_str(), line.c_str());
+#endif
     };
     if (G > 1) {
         std::vector<std::vector<int>> grp((size_t) G);
@@ -1430,7 +1436,7 @@ static int lanes_decode_run(fnx::Engine& e, const std::string& run, const LanePr
                     run.c_str(), nl, full_verify / full, full_draft / full, (double) full_calls / full,
                     (full_ms - full_verify - full_draft) / full, full_captures, full, full_captures ? full_capture / full_captures : 0.0);
     if (each) std::printf("lanes_decode times %s:%s\n", run.c_str(), times.c_str());
-    if (nl > 1) captured(decode_wall_s * 1e3);
+    captured(decode_wall_s * 1e3);
     report(decode_wall_s, ms / 1000.0, tokens, "sum_window_wall");
     return 0;
 }
