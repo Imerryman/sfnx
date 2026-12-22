@@ -20,7 +20,8 @@ enum class Finish { stop, length, cancel };
 inline const char* finish_name(Finish f) { return f==Finish::stop ? "stop" : f==Finish::cancel ? "cancel" : "length"; }
 struct GenStats {
     int prompt_tokens=0, reused=0, generated=0, rounds=0, lookup_rounds=0;
-    double prompt_ms=0, decode_ms=0;
+    double prompt_ms=0, decode_ms=0, verify_ms=0, verify_gpu_ms=0, launch_ms=0, draft_ms=0, draft_gpu_ms=0, commit_ms=0;
+    int draft_calls=0;
     long drafts_accepted=0, drafts_offered=0;
 };
 struct Engine {

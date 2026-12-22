@@ -930,6 +930,14 @@ struct Server {
                      slot, st.prompt_tokens, st.reused, st.prompt_tokens - st.reused, st.prompt_ms, st.generated, st.decode_ms,
                      st.generated * 1000.0 / std::max(1.0, st.decode_ms), st.drafts_accepted, st.drafts_offered, st.rounds, st.lookup_rounds,
                      st.decode_ms / std::max(1, st.rounds), e.captures_solo, e.captures_batched, e.captures_draft, e.captures_ms);
+        // FNX_DECODE_TIMING=1: where its rounds went (with two processes the windows' card time is the first stage's)
+        static const bool timing = fnx::env_flag("FNX_DECODE_TIMING");
+        if (timing && st.rounds)
+            std::fprintf(stderr, "sfnx: slot %d: a round: verify %.2f ms (cards %.2f, launch %.2f), %.2f draft calls %.2f ms (cards %.2f), commit %.2f, "
+                                 "the rest %.2f; %.2f rows a window\n",
+                         slot, st.verify_ms / st.rounds, st.verify_gpu_ms / st.rounds, st.launch_ms / st.rounds, (double) st.draft_calls / st.rounds,
+                         st.draft_ms / st.rounds, st.draft_gpu_ms / st.rounds, st.commit_ms / st.rounds,
+                         (st.decode_ms - st.verify_ms - st.draft_ms - st.commit_ms) / st.rounds, 1.0 + (double) st.drafts_offered / st.rounds);
         slots[(size_t) slot].idle_since = std::chrono::steady_clock::now();
         save_routes();
     }
