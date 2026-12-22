@@ -9,7 +9,9 @@ namespace fnx::ds41::mx884 {
 __device__ __forceinline__ unsigned halves(unsigned packed) {
     const auto lo = static_cast<signed char>(packed);
     const auto hi = static_cast<signed char>(packed >> 8);
-    return __half2_as_uint(__floats2half2_rn(float(lo),float(hi)));
+    const unsigned a = __half_as_ushort(__float2half_rn(float(lo)));
+    const unsigned b = __half_as_ushort(__float2half_rn(float(hi)));
+    return a | (b << 16);
 }
 
 __device__ __forceinline__ void unscaled(float (&d)[8], int a, int b) {
