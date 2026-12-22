@@ -109,6 +109,7 @@ int Engine::prompt_segment(size_t left) const {
     return left >= size_t(ds41::PROMPT_PAIR_ROWS) ? ds41::PROMPT_PAIR_ROWS : 0;
 }
 int Engine::in_flight() const { return prompt_test.outstanding; }
+void Engine::start_next() {}
 
 void Engine::prefill(const std::vector<int>& tokens, int after) {
     if (prompt_test.active) {

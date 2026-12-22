@@ -526,6 +526,13 @@ void Engine::stage_part(StageWin& w, int s) {
     }
 }
 
+void Engine::start_next() {
+#if FNX_DS41
+    if (!next_first_ || !sched_) return;
+    for (const PipeSched::Part& p : sched_->next()) stage_part(stage_win(p.first), p.second);
+#endif
+}
+
 std::vector<int> Engine::stage_finish(StageWin& w) {
 #if FNX_DS41
     using Timing = ds41::VerifyTiming;
@@ -692,6 +699,7 @@ void Engine::stages_init() {}
 void Engine::stage_select(int) {}
 Engine::StageWin& Engine::stage_launch(StageKind, const std::vector<int>&, const std::vector<int>&, const std::vector<int>&) { no_stages(); }
 void Engine::stage_part(StageWin&, int) { no_stages(); }
+void Engine::start_next() {}
 std::vector<int> Engine::stage_finish(StageWin&) { no_stages(); }
 void Engine::stage_drain() {}
 void Engine::stage_commit(StageWin&, const std::vector<int>&) { no_stages(); }

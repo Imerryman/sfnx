@@ -220,6 +220,9 @@ public:
     Ticket launch_rows(const std::vector<int>& lanes, const std::vector<int>& counts, const std::vector<int>& tokens);
     std::vector<int> finish(Ticket t);
     void commit_rows(Ticket t, const std::vector<int>& keep);
+    // FNX_DS41_NEXT_FIRST=1, after a window's commit and its lanes' drafts: the other group's window gets its part on the later stages now. Without, it
+    // waits there until finish() asks for it, 3 to 4 ms on: the next window's launch and the choice of experts to move come in between.
+    void start_next();
     int in_flight() const;   // windows launched and not yet committed
     // ---- end pipeline stages
     // the row counts of each verify_rows() graph held for these lanes in this order (one graph a row total): a window
@@ -444,7 +447,7 @@ private:
     std::unique_ptr<PipeSched> sched_;         // tickets, their lanes and slots (null without stages)
     std::vector<StageWin> wins_;               // [stage_slots()]: the window in each slot
 #if FNX_DS41
-    bool graphs_by_rows_ = false, fetch_ = false;
+    bool graphs_by_rows_ = false, fetch_ = false, next_first_ = false;
     std::vector<std::vector<int>> table_split_;   // [batched graph]: the lanes and row counts its cards' tables hold
 #endif
     std::vector<SlotHost> slot_host_;          // [stage_slots()]

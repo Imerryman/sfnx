@@ -61,6 +61,9 @@ Engine::Engine(Model& m,int max_ctx,int lanes):m_(m),max_ctx_(max_ctx){
     const auto fetched=env_int("FNX_DS41_FETCH",0);
     if(fetched!=0&&fetched!=1)throw std::runtime_error("FNX_DS41_FETCH: 0 or 1");
     fetch_=fetched==1;
+    const auto next=env_int("FNX_DS41_NEXT_FIRST",0);
+    if(next!=0&&next!=1)throw std::runtime_error("FNX_DS41_NEXT_FIRST: 0 or 1");
+    next_first_=next==1;
     ds41::host_cpus();
     ds41::adapt_reset(*m.ds41_rt);   // before the cards' tables are made
     for(int c=0;c<NCARD;++c){auto* b=new CardBuf;cb_.push_back(b);ds41_buffers(*b,*m.ds41_rt,m.g,c);m.cards[c].ec=b->ec;}

@@ -314,6 +314,7 @@ std::vector<BatchDecoder::Emitted> BatchDecoder::settle_rows(const Pending& pw, 
     const auto td = std::chrono::steady_clock::now();
     last_calls = 0;
     draft_next(lanes, going, r0, got, limit);
+    e_.start_next();
     last_draft_ms = ms_since(td);
     e_.use_lane(was);
     last_ms = ms_since(t0);
@@ -333,6 +334,7 @@ void BatchDecoder::draft_next(const std::vector<BatchLane*>& lanes, const std::v
         std::vector<int> ids,anchors;
         for(int i:going){ids.push_back(lanes[i]->lane);anchors.push_back(lanes[i]->ctx.back());}
         blocks=e_.draft_block(ids,anchors);++last_calls;
+        e_.start_next();   // (nothing below runs on the cards)
         if(blocks.size()!=going.size())throw std::runtime_error("block source: missing lane");
     }
     const float confidence=float(env_num("FNX_BLOCK_CONF",0.7));
