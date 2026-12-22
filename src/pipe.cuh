@@ -43,7 +43,9 @@ struct PipeRow {
     }
 };
 
+// a copy's blocks: one thread a word, up to 64 blocks
 constexpr int PIPE_BLOCKS = 64;
+inline int pipe_blocks(long long words) { return words >= PIPE_BLOCKS * 256 ? PIPE_BLOCKS : words <= 256 ? 1 : (int) ((words + 255) / 256); }
 
 // word w (16 bytes) of row r's payload: its piece's address
 __device__ __forceinline__ uint4* pipe_word(const PipeRow& pr, int r, int w) {
@@ -67,8 +69,8 @@ inline PipeSlots pipe_slots(const PipeLink& L, int slot, int k) {
 }
 
 // the sending stage's card: rows [r0, r1) of the window from its pieces into the slot's rows, then (the last block to be
-// through, every block's stores fenced at system scope before it counts) its flag = the window's hand-off number, a
-// release at system scope. seqp: the number in device memory (a window's graph), else seq
+// through; each fences its stores at system scope, once, behind its barrier, before it counts) its flag = the window's
+// hand-off number, a release at system scope. seqp: the number in device memory (a window's graph), else seq
 static __global__ void __launch_bounds__(256) k_pipe_send(PipeRow src, PipeSlots ps, int row_bytes, const int* seqp, unsigned seq,
                                                           int r0, int r1, unsigned* count) {
     const unsigned s = seqp ? (unsigned) *seqp : seq;
@@ -80,48 +82,40 @@ static __global__ void __launch_bounds__(256) k_pipe_send(PipeRow src, PipeSlots
         const int r = r0 + e / rw, w = e % rw;
         *(uint4*) (rows + (size_t) r * row_bytes + (size_t) w * 16) = *pipe_word(src, r, w);
     }
-    __threadfence_system();
     __syncthreads();
-    if (threadIdx.x == 0 && atomicAdd(count, 1u) + 1u == gridDim.x) {
+    if (threadIdx.x) return;
+    __threadfence_system();
+    if (atomicAdd(count, 1u) + 1u == gridDim.x) {
         *count = 0u;
-        __threadfence_system();
+        __threadfence_system();   // the other blocks' fenced stores, seen through the counter, come before the flag
         asm volatile("st.release.sys.u32 [%0], %1;" ::"l"(flag), "r"(s) : "memory");
     }
 }
 
-// the receiving stage's card: once every sending card's flag holds the window's number (an acquire at system scope by
-// each block's first thread, carried to the block by the barrier), all T rows of the slot into its pieces. A flag that
-// does not come in PIPE_WAIT_S sets PIPE_ERR and leaves the pieces as they were (the window runs to its end and the
-// engine throws)
-static __global__ void __launch_bounds__(256) k_pipe_recv(PipeSlots ps, int senders, int row_bytes, PipeRow dst,
-                                                          const int* seqp, unsigned seq, int T, unsigned* err) {
-    __shared__ int ok;
+// the receiving stage's card, in two launches. First one block, a thread a sending card: until that card's flag holds the
+// window's number, then a fence at system scope. A flag that does not come in PIPE_WAIT_S sets PIPE_ERR (the window runs
+// to its end and the engine throws). One block looks, not each of the copy's: their reads of one flag go over the link one
+// after another, ~2 us each, and made 64 blocks take 120 us for a row
+static __global__ void k_pipe_wait(PipeSlots ps, const int* seqp, unsigned seq, unsigned* err) {
     const unsigned s = seqp ? (unsigned) *seqp : seq;
-    const int sl = ps.of(s);
-    const unsigned* flags = ps.flags + (size_t) sl * ps.flag_words;
-    const char* rows = ps.rows + (size_t) sl * ps.slot_bytes;
-    if (threadIdx.x == 0) {
-        unsigned long long t0, t;
-        asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t0));
-        ok = 1;
-        for (int k = 0; k < senders && ok; ++k) {
-            const unsigned* f = flags + (size_t) k * PIPE_FLAG_WORDS;
-            for (;;) {
-                unsigned v;
-                asm volatile("ld.acquire.sys.u32 %0, [%1];" : "=r"(v) : "l"(f) : "memory");
-                if (v == s) break;
-                asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t));
-                if (t - t0 > PIPE_WAIT_S * 1000000000ull) {
-                    atomicOr(err, PIPE_ERR);
-                    ok = 0;
-                    break;
-                }
-                __nanosleep(128);
-            }
+    const unsigned* f = ps.flags + (size_t) ps.of(s) * ps.flag_words + (size_t) threadIdx.x * PIPE_FLAG_WORDS;
+    unsigned long long t0, t;
+    asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t0));
+    while (*(const volatile unsigned*) f != s) {
+        asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t));
+        if (t - t0 > PIPE_WAIT_S * 1000000000ull) {
+            atomicOr(err, PIPE_ERR);
+            return;
         }
+        __nanosleep(128);
     }
-    __syncthreads();
-    if (!ok) return;
+    __threadfence_system();
+}
+// then all T rows of the slot into its pieces, which stay as they were after a flag that did not come
+static __global__ void __launch_bounds__(256) k_pipe_recv(PipeSlots ps, int row_bytes, PipeRow dst, const int* seqp, unsigned seq, int T,
+                                                          const unsigned* err) {
+    if (*(const volatile unsigned*) err & PIPE_ERR) return;
+    const char* rows = ps.rows + (size_t) ps.of(seqp ? (unsigned) *seqp : seq) * ps.slot_bytes;
     const int rw = row_bytes / 16, nw = T * rw;
     for (int e = blockIdx.x * blockDim.x + threadIdx.x; e < nw; e += gridDim.x * blockDim.x) {
         const int r = e / rw, w = e % rw;
@@ -140,8 +134,8 @@ inline void pipe_send(const PipeLink& L, int slot, const PipeRow& src, int k, in
         throw std::runtime_error("pipe send: a row of " + std::to_string(src.row_bytes()) + " bytes (the link's " + std::to_string(L.row_bytes) + "), " +
                                  std::to_string(T) + " rows (at most " + std::to_string(L.rows_max) + "), card " + std::to_string(k) + " of " +
                                  std::to_string(L.senders) + ", slot " + std::to_string(slot));
-    k_pipe_send<<<PIPE_BLOCKS, 256, 0, st>>>(src, pipe_slots(L, slot, k), L.row_bytes, seqp, seq, pipe_share_lo(T, k, L.senders),
-                                            pipe_share_lo(T, k + 1, L.senders), count);
+    const int r0 = pipe_share_lo(T, k, L.senders), r1 = pipe_share_lo(T, k + 1, L.senders);
+    k_pipe_send<<<pipe_blocks((long long) (r1 - r0) * L.row_bytes / 16), 256, 0, st>>>(src, pipe_slots(L, slot, k), L.row_bytes, seqp, seq, r0, r1, count);
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) throw std::runtime_error(std::string("pipe send: ") + cudaGetErrorString(e));
 }
@@ -149,7 +143,9 @@ inline void pipe_recv(const PipeLink& L, int slot, const PipeRow& dst, int T, co
     if (dst.row_bytes() != L.row_bytes || T < 1 || T > L.rows_max || slot < PIPE_BY_NUMBER || slot >= L.slots)
         throw std::runtime_error("pipe receive: a row of " + std::to_string(dst.row_bytes()) + " bytes (the link's " + std::to_string(L.row_bytes) +
                                  "), " + std::to_string(T) + " rows (at most " + std::to_string(L.rows_max) + "), slot " + std::to_string(slot));
-    k_pipe_recv<<<PIPE_BLOCKS, 256, 0, st>>>(pipe_slots(L, slot, 0), L.senders, L.row_bytes, dst, seqp, seq, T, err);
+    const PipeSlots ps = pipe_slots(L, slot, 0);
+    k_pipe_wait<<<1, L.senders, 0, st>>>(ps, seqp, seq, err);
+    k_pipe_recv<<<pipe_blocks((long long) T * L.row_bytes / 16), 256, 0, st>>>(ps, L.row_bytes, dst, seqp, seq, T, err);
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) throw std::runtime_error(std::string("pipe receive: ") + cudaGetErrorString(e));
 }
