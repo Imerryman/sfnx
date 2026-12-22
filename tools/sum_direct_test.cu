@@ -46,6 +46,9 @@ template <class T> T* dmake(size_t n) {
 std::vector<Card> cards;
 using Rows = std::vector<std::vector<float>>;   // a card's x
 
+// what was copied or set outside the cards' streams is there: their kernels do not wait for the default stream
+void there() { ck(cudaDeviceSynchronize(), "sync"); }
+
 Rows draw(int T, std::mt19937& rng) {
     std::normal_distribution<float> d(0.f, 2.f);
     Rows v(NCARD, std::vector<float>((size_t) T * N));
@@ -57,7 +60,7 @@ void put(int c, const std::vector<float>& x, int T, bool moe) {
     Card& k = cards[(size_t) c];
     ck(cudaSetDevice(c), "set");
     ck(cudaMemcpy(k.x, x.data(), x.size() * 4, cudaMemcpyHostToDevice), "x");
-    if (!moe) return;
+    if (!moe) return there();
     // the same rows as one expert's of weight 1, the other nine and the shared one empty
     std::vector<float> part((size_t) T * (TOPK + 1) * N, 0.f), w((size_t) T * TOPK, 0.f), l((size_t) T * (NEXP + 1), 0.f);
     for (int t = 0; t < T; ++t) {
@@ -69,6 +72,7 @@ void put(int c, const std::vector<float>& x, int T, bool moe) {
     ck(cudaMemcpy(k.topw, w.data(), w.size() * 4, cudaMemcpyHostToDevice), "weights");
     ck(cudaMemcpy(k.logits, l.data(), l.size() * 4, cudaMemcpyHostToDevice), "logits");
     ck(cudaMemset(k.x, 0, x.size() * 4), "x");
+    there();
 }
 void launch(int c, int T, int call, bool moe) {
     Card& k = cards[(size_t) c];
@@ -90,7 +94,11 @@ unsigned errors() {
     return e;
 }
 void no_errors() {
-    for (int c = 0; c < NCARD; ++c) ck(cudaMemset(cards[(size_t) c].s.err, 0, 4), "err");
+    for (int c = 0; c < NCARD; ++c) {
+        ck(cudaSetDevice(c), "set");
+        ck(cudaMemset(cards[(size_t) c].s.err, 0, 4), "err");
+        there();
+    }
 }
 int calls = 0;
 void sum(const Rows& in, int T, bool moe) {   // on every card
@@ -193,6 +201,7 @@ void lost(std::mt19937& rng) {
         for (int c = 0; c < NCARD; ++c) {
             ck(cudaSetDevice(c), "set");
             sum_direct_clear(cards[(size_t) c].s);
+            there();
         }
         no_errors();
         check(words_left() == 0, "a clear leaves words");
@@ -223,6 +232,7 @@ int main() {
             k.s.ag = dmake<unsigned long long>(sum_direct_ag_words());
             k.s.err = dmake<unsigned>(1);
             sum_direct_clear(k.s);
+            there();
             k.x = dmake<float>((size_t) MAXT * N);
             k.part = dmake<float>((size_t) MAXT * (TOPK + 1) * N);
             k.topw = dmake<float>((size_t) MAXT * TOPK);

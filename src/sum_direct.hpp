@@ -20,7 +20,7 @@ size_t sum_direct_in_words();
 size_t sum_direct_ag_words();
 // both filled with the empty word (the card current): before the first sum, and when the rings are cleared. A card that gave
 // up on another's words (err's bit 1, which stays) finds them in its buffers when they come after all: no sum is right on
-// them before a clear
+// them before a clear. By the default stream: a stream that does not wait for that one needs the card synchronized after
 void sum_direct_clear(const SumDirect& s);
 
 // x, T rows of N, becomes the sum of every card's x (with m.part set, of their routed experts' weighted rows, as ring_sum's).
