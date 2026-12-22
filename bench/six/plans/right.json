@@ -1,5 +1,5 @@
 {
- "about": "is it right: the same seeds with guesses, with none and on plain windows, the logits against llama.cpp's (ref/lgr, made with ref/fnx_logref), six cards' and four's, lanes together against each alone (batch_test), also with a lend and a give-back before every window, four minutes of traffic, serve/sfnx-6card.json through the front end with clients that leave and engines that die, the coding check's answers, and sampled output with windows ahead against plain sampling (sample_test)",
+ "about": "is it right: the same seeds with guesses, with none and on plain windows, the logits against llama.cpp's (ref/lgr, made with ref/fnx_logref), six cards' and four's, lanes together against each alone (batch_test), also with a lend and a give-back before every window, four minutes of traffic, serve/sfnx-6card.json through the front end with clients that leave and engines that die, a picture described, the coding check's answers, and sampled output with windows ahead against plain sampling (sample_test)",
  "order": [
   "plain",
   "never",
@@ -7,6 +7,7 @@
   "exact",
   "kl-code1",
   "kl-edit1",
+  "kl-picture",
   "kl-code1-four",
   "kl-edit1-four",
   "batch",
@@ -14,6 +15,8 @@
   "soak",
   "front-six",
   "front-four",
+  "picture-six",
+  "picture-four",
   "panel-six",
   "panel-four",
   "sampling"
@@ -164,6 +167,30 @@
    },
    "nodraft": true
   },
+  "kl-picture": {
+   "cards": 6,
+   "split": 36,
+   "env": {
+    "FNX_ARENA": "1",
+    "FNX_READ_TAIL": "15",
+    "FNX_AHEAD": "1",
+    "FNX_PREFILL": "1",
+    "FNX_PAR_CAPTURE": "1",
+    "FNX_RING_DIRECT": "1",
+    "FNX_IMAGES": "ref/img/sphinx.sve"
+   },
+   "env2": {
+    "FNX_ARENA": "1",
+    "FNX_PAR_CAPTURE": "1",
+    "FNX_RING_DIRECT": "1"
+   },
+   "tool": "bin/fnx_run MODEL logits ref/img/sphinx.bin ref/img/sphinx.lgr 5 /out/picture.lgr",
+   "args": {
+    "--max-context": "65536",
+    "--batch": "1"
+   },
+   "nodraft": true
+  },
   "kl-code1-four": {
    "cards": 4,
    "env": {
@@ -257,6 +284,18 @@
     "--batch": "6"
    },
    "tool": "bin/batch_test MODEL DRAFT VOCAB 24 ref/long2.bin ref/code1.bin ref/long2.bin"
+  },
+  "picture-six": {
+   "serve": "sfnx-6card.json",
+   "tests": [
+    "picture"
+   ]
+  },
+  "picture-four": {
+   "cards": 4,
+   "tests": [
+    "picture"
+   ]
   }
  }
 }

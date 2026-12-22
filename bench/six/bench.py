@@ -197,9 +197,9 @@ class Engine:
         return dict(generated=int(w[1]), prompt=int(w[2]), prompt_ms=float(w[3]), decode_ms=float(w[4]), finish=w[5], accepted=int(w[6]),
                     offered=int(w[7]), reused=int(w[8]))
 
-    def solo(self, ids, max_new, timeout=300, stop_after=None, **kw):
-        t0 = time.monotonic()
-        self.send(f"GEN {max_new} {self.keys(kw)} {','.join(map(str, ids))}")
+    def solo(self, ids, max_new, timeout=300, stop_after=None, pictures=None, **kw):
+        t0 = time.monotonic()   # pictures: a file of the encoder's rows, for the prompt's image tokens
+        self.send(f"GENI {max_new} {self.keys(kw)} {pictures} {','.join(map(str, ids))}" if pictures else f"GEN {max_new} {self.keys(kw)} {','.join(map(str, ids))}")
         tokens, first = [], None
         while True:
             at, w = self.take(timeout)
@@ -457,6 +457,16 @@ def t_cancel(e):
     if a["finish"] != "cancel" or b["finish"] != "cancel" or again != want:
         raise RuntimeError(f"cancel: finishes {a['finish']} / {b['finish']}, the answer after {'the same' if again == want else 'CHANGED'}")
     yield "cancel", dict(decode_wall_ms=a["wall_ms"], read_wall_ms=b["wall_ms"], read_stopped_at=b["prompt"]), [again]
+
+
+def t_picture(e):
+    """The repo's picture (ref/img/sphinx, its encoder rows with it) described, greedy, twice; then a prompt without one."""
+    said = [e.solo(prompt("img/sphinx"), 160, pictures=TREE / "ref/img/sphinx.sve")["tokens"] for _ in range(2)]
+    r = e.solo(prompt("img/sphinx"), 160, pictures=TREE / "ref/img/sphinx.sve", ckpt=1)
+    after = e.solo(prompt("code1"), 48)
+    if said[0] != said[1] or r["tokens"] != said[0]:
+        raise RuntimeError("picture: another answer the second time")
+    yield "picture", dict(solo_row(r), after=after["generated"]), [r["tokens"]]
 
 
 def t_soak(e, seconds=240):
