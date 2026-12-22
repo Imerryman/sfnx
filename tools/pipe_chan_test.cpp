@@ -47,6 +47,7 @@ int child(const std::string& path, uint64_t id) {
     try {
         PipeChan ch;
         ch.attach(path, id, 30);
+        int pos = 37;   // resume at a nonzero cell
         for (;;) {
             uint32_t kind = 0;
             uint64_t num = 0;
@@ -71,6 +72,24 @@ int child(const std::string& path, uint64_t id) {
                 for (size_t i = 1; i < plan.size(); ++i) rows += plan[i];
                 if (rows != (int) tokens.size() || tokens.empty() || after != tokens.back() + 1)
                     throw std::runtime_error("wrong pass length or following token");
+                // The receiver starts with no host embeddings. Compare the exact shifted
+                // slice read by prefill_draft and its final lookahead to the unsplit prompt.
+                int start = 0;
+                for (size_t i = 1; i < plan.size(); ++i) {
+                    const int n = plan[i], end = start + n;
+                    std::vector<int> chunk(tokens.begin() + start, tokens.begin() + end);
+                    std::vector<float> emb(2 * (n + 1), -1.f);
+                    auto embed = [](int id, int cell, float* row) { row[0] = (float) id; row[1] = (float) cell; };
+                    pipe_prefill_draft<2>(chunk, pos + start, emb.data(), embed);
+                    if (emb[0] != -1 || emb[1] != -1 || emb[2 * n] != -1 || emb[2 * n + 1] != -1)
+                        throw std::runtime_error("draft wrote outside the shifted slice");
+                    embed(end < rows ? tokens[end] : after, pos + end, emb.data() + 2 * n);
+                    for (int r = 1; r <= n; ++r)
+                        if (emb[2 * r] != tokens[start + r - 1] + 1 || emb[2 * r + 1] != pos + start + r)
+                            throw std::runtime_error("wrong draft embedding or absolute cell");
+                    start = end;
+                }
+                pos += rows;
                 pipe_st(&ch.hdr()->pf_read, pipe_ld(&ch.hdr()->pf_read) + plan[0]);
             } else if (kind == PK_COMMIT_ROWS) {
                 const auto keep = m.get_list();
@@ -117,7 +136,7 @@ int main() {
         struct Chunk { std::vector<int> tokens; int after; };
         int token = 100;
         unsigned sent = 0;
-        for (const auto& sizes : std::vector<std::vector<int>>{{8}, {8, 8}, {8, 3}}) {
+        for (const auto& sizes : std::vector<std::vector<int>>{{8}, {8, 8}, {8, 3}, {1}}) {
             std::vector<Chunk> pass;
             for (int size : sizes) {
                 std::vector<int> ids;

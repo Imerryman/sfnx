@@ -1401,6 +1401,9 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
     if (mtp_here() && !draft8)
         for (int j = 0; j < nk; ++j) {
             use(j);
+            if (remote_prev())
+                pipe_prefill_draft<N>(chunks[(size_t) j].tokens, pos0[(size_t) j], pf_emb_[set],
+                                      [&](int tok, int cell, float* row) { embed_token(tok, cell, row); });
             embed_token(chunks[(size_t) j].after, pos0[(size_t) j] + C, pf_after_[set]);
             prefill_draft(C, set);
         }

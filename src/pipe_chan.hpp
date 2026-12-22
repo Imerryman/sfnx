@@ -146,6 +146,15 @@ template <class Chunk> PipeMsg pipe_prefill_pass(const std::vector<Chunk>& chunk
     return m;
 }
 
+// The prompt link carries residuals, not the token embeddings the last stage's
+// draft layer also needs. Row t uses token t+1. The caller embeds the separate
+// lookahead for the last row, just as on a single stage.
+template <int Width, class Embed>
+void pipe_prefill_draft(const std::vector<int>& tokens, int pos, float* emb, Embed embed) {
+    for (size_t i = 1; i < tokens.size(); ++i)
+        embed(tokens[i], pos + (int) i, emb + i * Width);
+}
+
 inline PipeMsg pipe_window(int kind, unsigned seq, const std::vector<int>& lanes, const std::vector<int>& counts,
                            const std::vector<int>& tokens) {
     PipeMsg m;
