@@ -951,17 +951,6 @@ bool Engine::prefill_tell_late() const {
     return on && prefill_windows && prefill_windows();
 }
 
-// FNX_READ_SHARED_ROWS=N: a chunk's rows, at most, while other lanes decode beside the read: their windows wait for a pass
-// to end, so a pass half as long halves their longest wait, for a little of the read's speed. 0 (the default): FNX_PF_ROWS
-static int shared_rows() {
-    static const int n = [] {
-        const long long v = env_int("FNX_READ_SHARED_ROWS", 0);
-        if (v < 0 || v > 8192 || v % MAXT) throw std::runtime_error("FNX_READ_SHARED_ROWS: 0 or a multiple of " + std::to_string(MAXT) + " up to 8192, got " + std::to_string(v));
-        return (int) v;
-    }();
-    return n;
-}
-
 // the two processes' halves (ds41 WP5b): the declarations of engine.cu's hand-off
 void pipe_out(float* R, const float* bo, const float* inj, int T, const PipeLink& L, int c, const int* seqp, unsigned seq, unsigned* count,
               cudaStream_t st);
@@ -998,24 +987,21 @@ void Engine::prefill(const std::vector<int>& tokens, int after) {
     // halves of the sets
     const int h0 = (int) history_.size();
     const auto tok_at = [&](int q) -> int { return q < h0 ? history_[q] : tokens[q - h0]; };
-    const size_t nt = tokens.size();
-    const auto chunk_rows = [&] { return (size_t) (shared_rows() && prefill_windows && prefill_windows() ? std::min(shared_rows(), pf_c_) : pf_c_); };
-    const size_t cr = chunk_rows(), per = (size_t) K * cr;   // the first pass's; each later one's is asked again as it is made
+    const size_t nt = tokens.size(), per = (size_t) K * pf_c_;
     // FNX_NGRAM=disk: the first pass's rows are read before anything runs to hide them (~1.6 s for 16,384 rows on this
     // box's NVMe), so the passes start at one chunk and double: a pass hides the next one's reads while those take less
     // than its GPU time (~0.1 ms of reads against ~0.26 ms a row), and a one-chunk pass followed by a whole one did not
     // (2.0 s for the one chunk's 1.06)
-    const size_t first = m_.ple_rows->mode() == PleRows::Mode::DISK ? std::min(per, cr) : per;
+    const size_t first = m_.ple_rows->mode() == PleRows::Mode::DISK ? std::min(per, (size_t) pf_c_) : per;
     // Reserve the whole prompt before sending any pass. A refusal must leave both stages idle.
     if (remote_next()) {
         if (pos_ + (int) nt > max_ctx_) throw Refused("prefill: context full");
         ensure_pages(pos_ + (int) nt);
     }
-    auto chunks_of = [&](size_t i0, int half, size_t span, size_t rows) {
+    auto chunks_of = [&](size_t i0, int half, size_t span) {
         std::vector<PfChunk> ch;
-        const size_t end = std::min(nt, i0 + span);
-        for (size_t i = i0; i < end; i += rows) {
-            const size_t e = std::min(end, i + rows);
+        for (size_t i = i0; i < std::min(nt, i0 + span); i += pf_c_) {
+            const size_t e = std::min(nt, i + pf_c_);
             ch.push_back({std::vector<int>(tokens.begin() + i, tokens.begin() + e), e < nt ? tokens[e] : after, half * K + (int) ch.size()});
         }
         return ch;
@@ -1028,12 +1014,11 @@ void Engine::prefill(const std::vector<int>& tokens, int after) {
         }
     };
     try {
-        std::vector<PfChunk> ch = chunks_of(0, 0, first, cr);
+        std::vector<PfChunk> ch = chunks_of(0, 0, first);
         embed(0, ch);
         for (size_t i = 0, k = 0, span = first, grown = 0; i < nt; i += span, span = grown, ++k) {
-            const size_t rows = chunk_rows();
-            grown = std::min((size_t) K * rows, 2 * span);
-            std::vector<PfChunk> next = chunks_of(i + span, (int) ((k + 1) & 1), grown, rows);
+            grown = std::min(per, 2 * span);
+            std::vector<PfChunk> next = chunks_of(i + span, (int) ((k + 1) & 1), grown);
             // one pass at a time to the last of two processes: it reads what it is told whole before it takes another
             // call, and a progress call can decode windows or end the read
             pipe_pass_told(
