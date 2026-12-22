@@ -1213,6 +1213,16 @@ void test_engram_readers(Plan p) {
     expect(advise.random && !advise.trace && !advise.readers, "random advice independent");
     setenv(random, "0", 1);
     expect(!engram_options().random, "disabled random advice");
+    {
+        setenv("FNX_DS41_ENGRAM_AHEAD", "1", 1);
+        rejects([] { engram_options(); }, "FNX_DS41_ENGRAM_AHEAD");   // nobody to ask
+        setenv(count, "4", 1);
+        expect(engram_options().ahead, "read-ahead option");
+        setenv("FNX_DS41_ENGRAM_AHEAD", "2", 1);
+        rejects([] { engram_options(); }, "FNX_DS41_ENGRAM_AHEAD");
+        unsetenv("FNX_DS41_ENGRAM_AHEAD");
+        unsetenv(count);
+    }
     unsetenv(random);
     const auto token = [](int pos) { return pos % 3 == 1 ? VOCAB - 1 : (pos * 971) % VOCAB; };
     constexpr int stride = EG_LAYERS * EG_COLS * EG_DIM;
@@ -1298,8 +1308,11 @@ void test_engram_readers(Plan p) {
             tensor.type = fnx::T_Q4_0;
             wrong.tables[0] = &tensor;
             rejects([&] { gather_engram_rows(pool.get(), p, wrong, g, 0, 1, token, scratch.data()); }, "not dequantized");
-            // Keep the pool and mappings alive across independent output and history lifetimes.
+            // Keep the pool and mappings alive across independent output and history lifetimes; the same rows when they are
+            // asked for first, and again when they are not.
+            for (bool ahead : {false, true, false})
             for (int width : {1, 6, fnx::MAXT, 3}) {
+                if (pool) pool->ahead = ahead;
                 const int pos = width == 6 ? 98 : 0;
                 std::vector<float> got(width * stride + 2, -1.f), ref = got;
                 gather_engram_rows(baseline.get(), p, view, g, pos, width, token, ref.data()+1);

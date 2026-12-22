@@ -2,12 +2,14 @@
 // touch only those rows, into the same disjoint output segments as the serial gather.
 #pragma once
 
+#include "ds41_load_threads.hpp"
 #include "ds41_model.hpp"
 #include "env.hpp"
 #include "model.hpp"
 #include "quant_host.hpp"
 #include <sys/mman.h>
 #include <unistd.h>
+#include <algorithm>
 #include <array>
 #include <cerrno>
 #include <condition_variable>
@@ -38,6 +40,14 @@ class EngramReaders {
         float* dst;
     };
 
+    static constexpr int ASK = 12;   // rows a reader asks for at a time
+    static size_t row_bytes(uint32_t type) {
+        Tensor v;
+        v.type = type;
+        v.ne[0] = EG_DIM;
+        return v.row_bytes();
+    }
+
     static void read(const Row& row) {
         Tensor v;
         v.name = "Engram row";
@@ -55,12 +65,21 @@ class EngramReaders {
     std::condition_variable ready_, done_;
     const Row* jobs_ = nullptr;
     int next_ = 0, count_ = 0, left_ = 0;
+    int asked_ = 0, asks_ = 0;   // of `ahead`: shares of the rows handed out, and how many there are
     std::exception_ptr failure_;
     bool stop_ = false;
 
     // Caller and helpers claim one job at a time. The last completion proves there are no
     // outstanding references to the caller's descriptors, including on the exception path.
     void drain(std::unique_lock<std::mutex>& lock) {
+        while (asked_ < asks_) {
+            const Row* const first = jobs_ + asked_++ * ASK;
+            const Row* const last = std::min(first + ASK, jobs_ + count_);
+            lock.unlock();
+            for (const Row* row = first; row < last; ++row) read_ahead(row->data, row_bytes(row->type));
+            lock.lock();
+            if (--left_ == 0) done_.notify_one();
+        }
         while (next_ < count_) {
             const Row row = jobs_[next_++];
             lock.unlock();
@@ -79,6 +98,10 @@ class EngramReaders {
     }
 
 public:
+    // Ask the kernel for every row before reading any. A window of new text needs about 290 scattered pages of a 161 GB
+    // table: faulted one at a time by eight readers, each with the pages around it, they cost 8 ms of a 90 ms window.
+    bool ahead = false;
+
     EngramReaders(int n, std::vector<int64_t> map)
         : EngramReaders(n, std::move(map), [](auto run) { return std::thread(run); }) {}
 
@@ -90,7 +113,7 @@ public:
             for (int i = 1; i < n; ++i) workers_.push_back(spawn([this] {
                 std::unique_lock<std::mutex> lock(mutex_);
                 for (;;) {
-                    ready_.wait(lock, [&] { return stop_ || next_ < count_; });
+                    ready_.wait(lock, [&] { return stop_ || next_ < count_ || asked_ < asks_; });
                     if (stop_) return;
                     drain(lock);
                 }
@@ -124,14 +147,17 @@ public:
             }
         }
         if (workers_.empty()) {
+            if (ahead) for (int i = 0; i < n; ++i) read_ahead(jobs[i].data, row_bytes(jobs[i].type));
             for (int i = 0; i < n; ++i) read(jobs[i]);
             return;
         }
         std::lock_guard<std::mutex> submit(submit_);
         std::unique_lock<std::mutex> lock(mutex_);
         jobs_ = jobs.data();
-        next_ = 0;
-        count_ = left_ = n;
+        next_ = asked_ = 0;
+        asks_ = ahead ? (n + ASK - 1) / ASK : 0;
+        count_ = n;
+        left_ = n + asks_;   // a share still being asked for holds the descriptors as a read does
         failure_ = nullptr;
         ready_.notify_all();
         drain(lock);
@@ -145,6 +171,7 @@ struct EngramOptions {
     int readers;
     bool trace;
     bool random = false;
+    bool ahead = false;
 };
 
 inline EngramOptions engram_options() {
@@ -153,7 +180,9 @@ inline EngramOptions engram_options() {
     if (trace != 0 && trace != 1) throw std::runtime_error("FNX_DS41_ENGRAM_TRACE: 0 or 1");
     const auto random = env_int("FNX_DS41_ENGRAM_RANDOM", 0);
     if (random != 0 && random != 1) throw std::runtime_error("FNX_DS41_ENGRAM_RANDOM: 0 or 1");
-    return {readers, trace != 0, random != 0};
+    const auto ahead = env_int("FNX_DS41_ENGRAM_AHEAD", 0);
+    if ((ahead != 0 && ahead != 1) || (ahead && !readers)) throw std::runtime_error("FNX_DS41_ENGRAM_AHEAD: 0 or 1, with FNX_DS41_ENGRAM_READERS");
+    return {readers, trace != 0, random != 0, ahead != 0};
 }
 
 // Change only this Runtime's donor VMAs. Boundary pages may contain unrelated
@@ -210,7 +239,9 @@ inline size_t advise_engram(const EngramOptions& options, const Plan& p, const E
 
 inline std::unique_ptr<EngramReaders> make_engram_readers(EngramOptions options, const Gguf& g) {
     if (!options.readers) return nullptr;
-    return std::make_unique<EngramReaders>(options.readers, g.ia("deepseek41.engram.token_map"));
+    auto readers = std::make_unique<EngramReaders>(options.readers, g.ia("deepseek41.engram.token_map"));
+    readers->ahead = options.ahead;
+    return readers;
 }
 
 inline void gather_engram_rows(EngramReaders* readers, const Plan& p, const EngramView& view, const Gguf& g,

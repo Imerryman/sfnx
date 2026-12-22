@@ -5,6 +5,7 @@
 #include "ds41_tier.hpp"
 #include "ds41_prompt_pipeline.hpp"
 #include "ds41_routed_tiles.hpp"
+#include "ds41_engram_readers.hpp"
 #include "ds41_phase_report.hpp"
 #include "ds41_route_report.hpp"
 #include "quant_host.hpp"
@@ -125,6 +126,10 @@ void Engine::embed_tokens_into(int,int,int,const std::function<int(int)>&){throw
 void Engine::rows_upload_tokens(CardBuf&,int){throw std::runtime_error("ds41: no late Engram path");}
 void Engine::ngram_rows_late(int,int,const std::function<int(int)>&,unsigned){throw std::runtime_error("ds41: no late Engram path");}
 void Engine::embed_rows(int p0,int T,const std::function<int(int)>& tok,float* emb,float* ple)const{
+    if(const auto* r=m_.ds41_rt->engram_readers.get();r&&r->ahead){   // the token rows too, two pages each
+        const Tensor& te=*m_.tok_embd;
+        for(int t=0;t<T;++t)if(const int id=tok(p0+t);id>=0&&id<m_.vocab)ds41::read_ahead(te.data+size_t(id)*te.row_bytes(),te.row_bytes());
+    }
     for(int t=0;t<T;++t)embed_token(tok(p0+t),p0+t,emb+size_t(t)*N);
     if(!ple)throw std::runtime_error("ds41: Engram rows missing");
     ds41::engram_rows(*m_.ds41_rt,m_.g,p0,T,tok,ple);
