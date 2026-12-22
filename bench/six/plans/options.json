@@ -23,6 +23,7 @@
   "share20",
   "share30",
   "share20-pass1",
+  "rows2048",
   "no-ahead",
   "g4",
   "cut1"
@@ -388,6 +389,21 @@
     "prof_depth"
    ],
    "prof": true
+  },
+  "rows2048": {
+   "serve": "sfnx-6card.json",
+   "env": {
+    "FNX_DECODE_TIMING": "1",
+    "FNX_PF_ROWS": "2048"
+   },
+   "env2": {
+    "FNX_PF_ROWS": "2048"
+   },
+   "tests": [
+    "short",
+    "long1",
+    "beside"
+   ]
   }
  }
 }
