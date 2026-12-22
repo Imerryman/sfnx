@@ -6,9 +6,11 @@
 // blocks) and far past it (each card selects), at every tail, one sequence's rows and lanes at their own positions on
 // their own page tables, both exchange sets (attention layers and the draft layer), and the prompt path. The NCARD cards
 // are simulated on one GPU: their buffers and "peer" pointers all on device 0. Exit 0 when every case matches. Needs one
-// sm_70 GPU.
+// sm_70 GPU. The settings FNX_QSA_PICK=1 (qsa_pick.cuh) and FNX_QSA_SPLIT=1 (a prompt's rows dealt to the cards) have to
+// pass it too. With "time" what a card's part takes, by depth,
+// is said at the end: a decode window's rows (its own blocks' scores and its list; the lists' merge) and a prompt's 1,024.
 //
-//   bin/qsa_split_test [seed]
+//   bin/qsa_split_test [seed [time]]
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 #include <mma.h>
@@ -18,6 +20,7 @@
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <functional>
 #include <numeric>
 #include <random>
 #include <string>
@@ -344,6 +347,7 @@ struct Cards {
             x.keys = dev<uint16_t>(qsax_keys_halves(MP));
             x.gflags = dev<unsigned>(NCARD);
             x.gcount = dev<unsigned>(1);
+            x.sflags = dev<unsigned>(NCARD);
             x.err = err;
             ls[c] = dev<float>((size_t) MAXT * qsa_own_ld(MP));
             cells[c] = dev<int>((size_t) rows * QSA_MAXSEL);
@@ -357,6 +361,7 @@ struct Cards {
                 qx[c].peer_flags[k] = qx[k].flags;
                 qx[c].peer_keys[k] = qx[k].keys;
                 qx[c].peer_gflags[k] = qx[k].gflags;
+                qx[c].peer_sflags[k] = qx[k].sflags;
             }
     }
 };
@@ -447,9 +452,29 @@ void run_case(const Case& cs, const Pool& P, Cards& C, const std::vector<float>&
     if (cs.prompt) {   // as the prompt path: every card's send, then each card's wait and selection (one stream)
         for (int c = 0; c < NCARD; ++c)
             qsa_gather_send(reinterpret_cast<const uint16_t*>(P.own[c]), P.own_pages(0), C.qx[c], pos0, T, tag, cs.call, C.st[0]);
-        for (int c = 0; c < NCARD; ++c) {
-            qsa_gather_wait(C.qx[c], pos0, T, tag, cs.call, C.st[0]);
-            qsa_select(q, C.qx[c], C.pf_scores[c], C.cells[c], C.ncells[c], MP, pos0, T, c, C.st[0]);
+        if (qsa_split(cs.pos0 + T)) {   // FNX_QSA_SPLIT=1: the rows dealt to the cards, each writing every card's lists (Engine::prefill_pass)
+            int* starts = dev<int>(T);
+            std::vector<int> at((size_t) T);
+            for (int t = 0; t < T; ++t) at[(size_t) t] = cs.pos0 + t;
+            put(starts, at);
+            for (int c = 0; c < NCARD; ++c) {
+                qsa_gather_wait(C.qx[c], pos0, T, tag, cs.call, C.st[0]);
+                const int per = qsa_split_rows(T), end = std::min(T, (c + 1) * per);
+                for (int r0 = c * per; r0 < end; r0 += 48) {
+                    QsaLists to;
+                    for (int k = 0; k < NCARD; ++k) to.cells[k] = C.cells[k] + (size_t) r0 * QSA_MAXSEL, to.n[k] = C.ncells[k] + r0;
+                    qsa_select_all(q + (size_t) r0 * QSA_HEADS * QSA_DIM, C.qx[c], C.pf_scores[c], to, MP, starts + r0, std::min(48, end - r0), C.st[0]);
+                }
+                qsa_lists_sent(C.qx[c], pos0, T, tag, cs.call, C.st[0]);
+            }
+            for (int c = 0; c < NCARD; ++c) qsa_lists_wait(C.qx[c], pos0, T, tag, cs.call, C.st[0]);
+            ck(cudaDeviceSynchronize(), "dealt rows");
+            cudaFree(starts);
+        } else {
+            for (int c = 0; c < NCARD; ++c) {
+                qsa_gather_wait(C.qx[c], pos0, T, tag, cs.call, C.st[0]);
+                qsa_select(q, C.qx[c], C.pf_scores[c], C.cells[c], C.ncells[c], MP, pos0, T, c, C.st[0]);
+            }
         }
     } else {           // every card's lists sent, then every card's merge (one stream: the sends come first)
         for (int c = 0; c < NCARD; ++c)
@@ -485,6 +510,52 @@ std::vector<float> rand_q(int T, std::mt19937& rng, float sign = 0.f) {
     std::vector<float> q((size_t) T * QSA_HEADS * QSA_DIM);
     for (auto& v : q) v = sign == 0.f ? nd(rng) : sign * std::fabs(nd(rng));
     return q;
+}
+
+// microseconds, the median of 15
+double took(cudaStream_t st, const std::function<void()>& f) {
+    cudaEvent_t a, b;
+    ck(cudaEventCreate(&a), "event");
+    ck(cudaEventCreate(&b), "event");
+    std::vector<float> v;
+    for (int k = 0; k < 15; ++k) {
+        ck(cudaEventRecord(a, st), "event");
+        f();
+        ck(cudaEventRecord(b, st), "event");
+        ck(cudaEventSynchronize(b), "event");
+        float ms = 0.f;
+        ck(cudaEventElapsedTime(&ms, a, b), "event");
+        v.push_back(ms);
+    }
+    std::sort(v.begin(), v.end());
+    ck(cudaEventDestroy(a), "event");
+    ck(cudaEventDestroy(b), "event");
+    return 1e3 * v[v.size() / 2];
+}
+// random keys and queries
+void timing(Pool& P, Cards& C, std::mt19937& rng) {
+    fill_random(P, rng);
+    P.upload();
+    std::printf("us on one card of %d: positions, a window of 3 rows (scores and list; merge), a prompt's 1,024 rows (scores and pick)\n", NCARD);
+    float* q = dev<float>((size_t) 1024 * QSA_HEADS * QSA_DIM);
+    put(q, rand_q(1024, rng));
+    float* scores = dev<float>((size_t) 1024 * P.MP);
+    int *cells = dev<int>((size_t) 1024 * QSA_MAXSEL), *n = dev<int>(1024), *at = dev<int>(1);
+    unsigned* tag = dev<unsigned>(1);
+    for (const int pos : {20000, 50000, 100000, 133000, 200000, 255000}) {
+        ck(cudaMemcpy(at, &pos, sizeof(int), cudaMemcpyHostToDevice), "pos");
+        ck(cudaMemcpy(tag, &g_tag, sizeof(unsigned), cudaMemcpyHostToDevice), "tag");
+        ++g_tag;
+        double send = 0;   // every card's list first, so that the merge waits for none
+        for (int c = 0; c < NCARD; ++c)
+            send = took(C.st[0], [&] {
+                qsa_pick_begin(q, reinterpret_cast<const uint16_t*>(P.own[c]), P.own_pages(0), C.ls[c], P.MP, at, LaneRows{}, 3, C.qx[c], tag, 131, C.st[0]);
+            });
+        const double merge = took(C.st[0], [&] { qsa_pick_end(cells, n, at, LaneRows{}, 3, C.qx[0], tag, 131, C.st[0]); });
+        const double prompt = took(C.st[0], [&] { qsa_select(q, C.qx[0], scores, cells, n, P.MP, at, 1024, 0, C.st[0]); });
+        std::printf("  %6d  %7.1f %7.1f  %8.1f\n", pos, send, merge, prompt);
+    }
+    for (void* p : {(void*) q, (void*) scores, (void*) cells, (void*) n, (void*) at, (void*) tag}) cudaFree(p);
 }
 
 }  // namespace
@@ -552,6 +623,22 @@ int main(int argc, char** argv) {
             run_case(c, P, C, q);
             run_case(seq("prompt: " + n, MAXT, maxpos - 40, 131, true), P, C, q);
         }
+        // scores in runs along the text, most blocks under a few places: how a sample could miss the best ones
+        for (const int run : {3, 40, 511, 4000}) {
+            fill_random(P, rng);
+            std::vector<float> q = rand_q(MAXT, rng);
+            std::uniform_int_distribution<int> where(0, P.MP - 1);
+            for (int l = 0; l < LANES; ++l)
+                for (int k = 0; k < 6000 / run; ++k)
+                    for (int j = where(rng), i = 0; i < run && j < P.MP; ++i, ++j)
+                        for (int d = 0; d < 128; ++d) P.key(l, j, d) = __float2half(__half2float(P.key(l, j, d)) * 0.3f + q[(size_t) (d + 128 * (k % 4))] * 0.4f);
+            P.upload();
+            const std::string n = "best blocks in runs of " + std::to_string(run);
+            run_case(seq(n, MAXT, maxpos - 40), P, C, q);
+            run_case(lanes(n + ", lanes", MAXT, 4 * 1800, maxpos), P, C, q);
+            run_case(seq("prompt: " + n, MAXT, maxpos - 40, 131, true), P, C, q);
+        }
+        if (MP == 65536 && argc > 2 && std::string(argv[2]) == "time") timing(P, C, rng);
     }
     // cards whose keys (a prompt's) or lists (decode's) never come: the first wait gives up after its time, the ones after it at
     // once (src/lost_word.cuh). One after the other, so that a full time for each ends with the second
