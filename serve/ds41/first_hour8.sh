@@ -26,7 +26,7 @@ cards() {
         node=$(cat "/sys/bus/pci/devices/0000:${bus#*:}/numa_node" 2>/dev/null || cat "/sys/bus/pci/devices/$(tr A-F a-f <<< "${bus#0000}")/numa_node"); of[$idx]=$node
         [[ $name == *V100-PCIE* ]] || no "card $idx at $bus is a $name"
         case $mem in 32768) big[$node]+="$uuid ";; 16384) small[$node]+="$uuid ";; *) no "card $idx has $mem MiB";; esac
-        bar=$(nvidia-smi -q -d MEMORY -i "$uuid" | awk '/BAR1/ {b=1} b && /Total/ {print $3; exit}'); [[ $bar == "$mem" ]] || no "card $idx: BAR1 shows $bar of its $mem MiB: no peer writes to the rest"
+        bar=$(nvidia-smi -q -d MEMORY -i "$uuid" | awk '/BAR1/ {b=1} b && /Total/ {print $3; exit}'); (( ${bar:-0} >= mem )) || no "card $idx: BAR1 shows $bar of its $mem MiB: no peer writes to the rest"
         [[ $ecc == Enabled ]] || no "card $idx: ECC $ecc"
         [[ $unc == 0 && $uncv == 0 && $pend == No ]] || no "card $idx: uncorrected errors $unc ($uncv since the start), pages to retire: $pend"
         [[ $corv == 0 ]] || echo "note: card $idx has corrected $corv errors since the start"
