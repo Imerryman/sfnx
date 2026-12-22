@@ -1,0 +1,59 @@
+"""Runs of the standard agent benchmark beside each other: python3 agent_table.py RUN_DIR[:LABEL]...   (a run's folder; LABEL where it has several)
+
+A table a phase, a column a run: what agent_bench.py measured, then what the cards did meanwhile, from hold.sh's gpu.csv: the share of the time a card
+of each stage ran a kernel (nvidia-smi's utilization) and its power, and from the engine's log the time a stage's cards waited for the CPU's experts,
+as a share of the time replies were being written."""
+import calendar, json, statistics as st, sys, time
+from pathlib import Path
+
+
+def runs():
+    for a in sys.argv[1:]:
+        d, _, label = a.partition(":")
+        for f in sorted(Path(d).glob("*.phases.jsonl")):
+            if label and f.name != f"{label}.phases.jsonl": continue
+            yield Path(d), f.name.split(".")[0], {(p := json.loads(l))["phase"]: p for l in open(f)}
+
+
+def cards(d, phase):   # -> per stage: utilization, watts
+    log = (d / "hold.log").read_text().splitlines()
+    began = next(l for l in log if " run " in l)[:8]
+    day = f"2026-{d.name[:2]}-{d.name[2:4]}"
+    t0 = calendar.timegm(time.strptime(f"{day} {began}", "%Y-%m-%d %H:%M:%S"))
+    env = dict(l.split("=", 1) for f in d.glob("*.env") if f.name != "env.sh" for l in open(f) if "=" in l)
+    stages = [tuple(map(int, x.split(":")[0].split("-"))) for x in env.get("FNX_STAGES", "0-3:0-27,4-5:27-40").strip().split(",")]
+    ids, rows = [], []
+    for l in open(d / "gpu.csv"):
+        x = l.strip().split(",")
+        if x[0] == "t": continue
+        if x[1] not in ids: ids.append(x[1])
+        if phase["at"] <= t0 + int(x[0]) <= phase["at"] + phase["secs"]: rows.append((ids.index(x[1]), float(x[3]), float(x[4])))
+    out = []
+    for lo, hi in stages:
+        mine = [r for r in rows if lo <= r[0] <= hi]
+        out.append((st.mean(r[2] for r in mine), st.mean(r[1] for r in mine)) if mine else None)
+    return out
+
+
+num = lambda x, d=2: "-" if x is None else f"{x:.{d}f}"
+all_ = list(runs())
+if not all_: sys.exit(__doc__)
+order = [p for p in ("open-a", "one-a", "open-b", "one-b", "two", "beside", "one-c", "three", "fan3", "fan5") if any(p in r[2] for r in all_)]
+for p in order:
+    cols = [(d, l, r[p]) for d, l, r in all_ if p in r]
+    lines = {"": [f"{d.name[12:]}/{l}"[:26] for d, l, _ in cols]}
+    get = lambda k, d=2: [num(m.get(k), d) for _, _, m in cols]
+    if any(m.get("long") for *_, m in cols): lines["read, tokens a second"] = [", ".join(num(x["rate"], 0) for x in m["long"]) or "-" for *_, m in cols]
+    if any(m.get("first") for *_, m in cols):
+        lines |= {"new tokens": get("new", 0), "first word, s": get("first"), "  9 in 10 within": get("first_p90"), "first text or call, s": get("seen"), "written": get("n", 0), "tok/s a stream": get("speed", 1),
+                  "turn, s": get("turn"), "turn of 100 tokens, s": get("turn100"), "all, tok/s with reads": get("together", 1)}
+    if any("work" in m for *_, m in cols): lines |= {"work, by tokens": get("work"), "work, by turns": get("work100")}
+    if any("fan_s" in m for *_, m in cols): lines |= {"sub-agents done, s": get("fan_s", 1), "then the first word, s": get("back_first")}
+    lines["longest pause, s"], lines["drafts kept"], lines["calls right"] = get("pause"), get("kept"), [f"{m['calls_right']}/{m['calls']}" for *_, m in cols]
+    lines["errors"] = get("errors", 0)
+    busy = [cards(d, m) for d, _, m in cols]
+    for s in range(max(map(len, busy))):
+        lines[f"stage {s}: busy %, W a card"] = [f"{b[s][0]:.0f}, {b[s][1]:.0f}" if len(b) > s and b[s] else "-" for b in busy]
+        lines[f"stage {s}: waits for the CPU"] = [f"{100 * t['wait_ms'][s] / t['decode_ms']:.0f}%" if (t := m.get("tier")) and t["decode_ms"] and len(t["wait_ms"]) > s else "-" for *_, m in cols]
+    print(f"\n{p}")
+    for k, v in lines.items(): print(f"  {k:<26}" + "".join(f"{x:>27}" for x in v))

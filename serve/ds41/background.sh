@@ -1,0 +1,26 @@
+#!/usr/bin/env bash
+# background.sh QUEUE: the bench's runs, one after another, each only when nobody else wants the cards. QUEUE: a line a run, taken from the top as it is then:
+#
+#   NAME LIMIT_S WORK.sh [VAR=value ...]        (a leading # skips it; "stop" ends; an empty queue is looked at again every half minute)
+#
+# It never waits for the lock itself, it tries it: whoever does wait gets it first. A run that finds somebody waiting stops between two cases (YIELD).
+# BUILD: the engine's tree. Lines SIDE= and YIELD= among the variables are for hold.sh. What ran, and how it ended: QUEUE.done.
+set -uo pipefail
+: "${BASE:=$HOME/sfnx-test/ds41-bench}" "${LOCK:=$HOME/sfnx-test/gpu-test.lock}" "${BUILD:=$HOME/sfnx-test/ds41-opus/builds/b59}"
+here=$(dirname "$(realpath "$0")") queue=$(realpath "$1"); export BASE LOCK
+say() { echo "$(date -u +%F\ %T) $*" | tee -a "$queue.done"; }
+while :; do
+    line=$(grep -vE '^\s*(#|$)' "$queue" | head -1)
+    [[ $line == stop ]] && { say stop; exit 0; }
+    [[ -n $line ]] || { sleep 30; continue; }
+    read -r name limit work vars <<< "$line"
+    mine=(YIELD=1) theirs=() build=$BUILD
+    for v in $vars; do case $v in SIDE=*|YIELD=*|MAX_TEMP=*|CARDS=*|MINUTES=*|WORKERS=*|POLY_*) mine+=("$v");; BUILD=*) build=${v#BUILD=};; *) theirs+=("$v");; esac; done
+    free_gb=$(df -BG --output=avail / | tail -1 | tr -dc 0-9)
+    (( free_gb >= 40 )) || { say "only $free_gb GB of disk: nothing runs"; sleep 300; continue; }
+    env "${mine[@]}" flock -n -E 75 "$LOCK" "$here/hold.sh" "$name" "$build" "$limit" "$here/$work" "${theirs[@]}" > "$queue.last" 2>&1; rc=$?
+    if [[ $rc == 75 ]]; then sleep 4; continue; fi
+    out=$(ls -td "$BASE/runs/"*"-$name" 2> /dev/null | head -1)
+    say "$line -> rc=$rc $(basename "${out:-none}")$([[ -e $out/yield ]] && echo ' (gave way)')"
+    n=$(grep -nxF -- "$line" "$queue" | head -1 | cut -d: -f1); [[ -n $n ]] && sed -i "${n}d" "$queue"   # done or not: it is not tried again by itself
+done

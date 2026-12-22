@@ -1,0 +1,80 @@
+#!/usr/bin/env bash
+# The first hour of eight cards, on the box itself, a step at a time; a step that finds something wrong ends it there.
+#
+#   first_hour8.sh cards                                   what is in the slots, read fresh: writes BASE/cards8.env (CARDS, NEW, FNX_STAGES)
+#   first_hour8.sh accept ACCEPT                           each new card alone: its memory under 80 patterns, its bus both ways, 30 s of fp16 products;
+#                                                          then the second socket's four copying to each other (4 min)
+#   first_hour8.sh kernels BUILD8 | load BUILD8 | agents BUILD8        hold.sh with kernels.sh (2 min), load8.sh (8 min), std_agents.sh (25 min)
+#
+# cards: eight V100s, on each socket two of 32 GB and two of 16; all of a card's memory behind BAR1, ECC on and nothing counted, no page waiting to
+# be retired, x16, nobody on them, 60 C at most; every pair of a socket peers both ways. NEW are the ones KNOWN does not name. ACCEPT: the program of
+# the acceptance test of 2026-12-14 (.scratch/v100-acceptance-2026-12-14/accept). BUILD8: a tree built with FNX_NCARD=8.
+set -uo pipefail
+: "${BASE:=$HOME/sfnx-test/ds41-bench}" "${LOCK:=$HOME/sfnx-test/gpu-test.lock}" "${IMAGE:=sfnx-run:cuda12.9.1}"
+: "${KNOWN:=GPU-43f1e0fb GPU-0b2d9c3f GPU-4c8e6579 GPU-178008ec GPU-61006ddf GPU-ec250723}"
+here=$(dirname "$(realpath "$0")") bad=0
+no() { echo "NOT AS IT SHOULD BE: $*"; bad=1; }
+q() { nvidia-smi --query-gpu="$1" --format=csv,noheader,nounits "${@:2}"; }
+
+cards() {
+    local rows node i=0; declare -A big small
+    rows=$(q index,name,uuid,pci.bus_id,memory.total,memory.used,ecc.mode.current,ecc.errors.uncorrected.aggregate.total,ecc.errors.uncorrected.volatile.total,ecc.errors.corrected.volatile.total,retired_pages.pending,pcie.link.gen.max,pcie.link.width.current,temperature.gpu)
+    echo "$rows"; [[ $(wc -l <<< "$rows") == 8 ]] || no "$(wc -l <<< "$rows") cards, not eight"
+    local idx name uuid bus mem used ecc unc uncv corv pend gen width temp bar
+    declare -A of; new=''
+    while IFS=', ' read -r idx name uuid bus mem used ecc unc uncv corv pend gen width temp; do
+        node=$(cat "/sys/bus/pci/devices/0000:${bus#*:}/numa_node" 2>/dev/null || cat "/sys/bus/pci/devices/$(tr A-F a-f <<< "${bus#0000}")/numa_node"); of[$idx]=$node
+        [[ $name == *V100-PCIE* ]] || no "card $idx at $bus is a $name"
+        case $mem in 32768) big[$node]+="$uuid ";; 16384) small[$node]+="$uuid ";; *) no "card $idx has $mem MiB";; esac
+        bar=$(nvidia-smi -q -d MEMORY -i "$uuid" | awk '/BAR1/ {b=1} b && /Total/ {print $3; exit}'); [[ $bar == "$mem" ]] || no "card $idx: BAR1 shows $bar of its $mem MiB: no peer writes to the rest"
+        [[ $ecc == Enabled ]] || no "card $idx: ECC $ecc"
+        [[ $unc == 0 && $uncv == 0 && $pend == No ]] || no "card $idx: uncorrected errors $unc ($uncv since the start), pages to retire: $pend"
+        [[ $corv == 0 ]] || echo "note: card $idx has corrected $corv errors since the start"
+        [[ $gen == 3 && $width == 16 ]] || no "card $idx: gen $gen x$width"
+        [[ $used == 0 ]] || no "card $idx is in use: $used MiB"
+        (( temp <= 60 )) || no "card $idx idles at $temp C"
+        [[ " $KNOWN " == *" ${uuid%%-*}-$(cut -d- -f2 <<< "$uuid") "* ]] || new+="$uuid "
+    done < <(sed 's/Tesla //' <<< "$rows")
+    for node in 0 1; do [[ $(wc -w <<< "${big[$node]:-}") == 2 && $(wc -w <<< "${small[$node]:-}") == 2 ]] || no "socket $node has $(wc -w <<< "${big[$node]:-}") of 32 GB and $(wc -w <<< "${small[$node]:-}") of 16"; done
+    for way in r w; do
+        while read -r g rest; do
+            i=0; for s in $rest; do [[ $s == OK || $s == X || ${of[${g#GPU}]:-a} != "${of[$i]:-b}" ]] || no "$g to GPU$i, $way: $s"; i=$((i + 1)); done
+        done < <(nvidia-smi topo -p2p $way | sed 's/\x1b\[[0-9;]*m//g' | awk '$1 ~ /^GPU[0-9]+$/ && $2 !~ /^GPU/')
+    done
+    echo "new: ${new:-none}"; (( bad )) && return 1
+    local list="${big[0]}${small[0]}${big[1]}${small[1]}"
+    printf 'CARDS=%s\nNEW="%s"\nFNX_STAGES=0-3:0-20,4-7:20-40\n' "$(tr ' ' , <<< "${list% }")" "${new% }" | tee "$BASE/cards8.env"
+}
+
+accept() {   # under the lock, a card at a time (a card that fails is named, the others are still tested), then the second socket's four as peers
+    local u all
+    source "$BASE/cards8.env"; mkdir -p "$BASE/runs/accept"; cp "$1" "$BASE/runs/accept/accept"
+    one() {   # one NAME UUID,... ARG...: a line of what it found
+        local name=$1 u=$2 dev=(); shift 2
+        for x in ${u//,/ }; do dev+=(--device "nvidia.com/gpu=$x"); done
+        timeout 240 docker run --rm --pull=never --runtime runc --network none --user "$(id -u):$(id -g)" --memory 4g "${dev[@]}" -e NVIDIA_VISIBLE_DEVICES=void -e CUDA_VISIBLE_DEVICES="$u" -e CUDA_DEVICE_ORDER=PCI_BUS_ID \
+            -v "$BASE/runs/accept:/a:ro" --entrypoint /a/accept "${ACCEPT_IMAGE:-nvidia/cuda:12.9.1-devel-ubuntu24.04}" "$@" > "$BASE/runs/accept/$name.log" 2>&1 && grep -q ALL_PASS "$BASE/runs/accept/$name.log" \
+            && echo "$name: right; $(grep -hoE 'patterns_checked=\S+|(H2D|D2H) GBps=\S+|effective_TFLOPS=\S+|GBps=\S+' "$BASE/runs/accept/$name.log" | tr '\n' ' ')" || no "$name: $(tail -2 "$BASE/runs/accept/$name.log" | tr '\n' ' ')"
+    }
+    for u in $NEW; do
+        one "$u" "$u"
+        (( $(q temperature.gpu -i "$u") < 81 )) || { no "$u at 81 C"; return 1; }
+        [[ $(q ecc.errors.uncorrected.volatile.total,ecc.errors.corrected.volatile.total,retired_pages.pending -i "$u") == "0, 0, No" ]] || no "$u counts errors after it"
+    done
+    all=$(cut -d, -f5-8 <<< "$CARDS"); one peers-socket1 "$all" peer
+    return $bad
+}
+
+held() {   # held NAME BUILD LIMIT WORK.sh VAR=...
+    source "$BASE/cards8.env"; export CARDS BASE
+    flock -w 7200 "$LOCK" "$here/hold.sh" "$1" "$2" "$3" "$here/$4" "FNX_STAGES=$FNX_STAGES" "${@:5}"
+}
+
+case ${1:-} in
+    cards) cards;;
+    accept) export BASE LOCK IMAGE KNOWN; [[ ${LOCKED:-} ]] && accept "$2" || LOCKED=1 flock -w 7200 "$LOCK" "$0" accept "$2";;
+    kernels) held kernels8 "$2" 400 kernels.sh;;
+    load) held load8 "$2" 900 load8.sh "${@:3}";;
+    agents) held agents8 "$2" 2400 std_agents.sh "LABEL=eight" "${@:3}";;
+    *) sed -n 2,15p "$0"; exit 2;;
+esac

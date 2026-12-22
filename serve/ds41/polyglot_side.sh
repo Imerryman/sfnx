@@ -2,7 +2,8 @@
 # polyglot_side.sh OUT CONTAINER: what hold.sh runs beside a served engine (SIDE=, on the box itself) for Aider's Polyglot benchmark: the aider-polyglot
 # image in the engine's container's network, loopback and nothing else, on the one core the engine's CPU pool leaves free, with WORKERS exercises at
 # a time (4). It takes no new exercise once somebody waits for the cards (OUT/yield) or MINUTES are over, lets those under way end, and then
-# writes OUT/side.done, which the served step waits for. POLYGLOT: its folder (order.txt, model-settings.yml, polyglot_worker.py, the results).
+# writes OUT/side.done, which the served step waits for. POLYGLOT: its folder (order.txt, model-settings.yml, polyglot_worker.py,
+# the caches of polyglot_caches.sh, the results).
 set -uo pipefail
 out=$1 cname=$2 P=${POLYGLOT:-$HOME/sfnx-test/ds41-bench/polyglot} run=${POLY_RUN:-ds41}
 trap 'docker kill ds41-polyglot > /dev/null 2>&1; touch "$out/side.done"' EXIT
@@ -13,7 +14,7 @@ end=$((SECONDS + 60 * ${MINUTES:-60})); rm -f "$P/stop"
 docker run --rm --pull=never --name ds41-polyglot --network "container:$cname" --cpuset-cpus "${POLY_CPUS:-35,71}" --memory 7g --memory-swap 7g --pids-limit 2048 --cgroup-parent=tests.slice \
     --security-opt no-new-privileges --cap-drop ALL --cap-add CHOWN --cap-add DAC_OVERRIDE -u "$(id -u):$(id -g)" -v "$P:/work" -w /aider \
     -e AIDER_DOCKER=1 -e AIDER_BENCHMARK_DIR=/work -e OPENAI_API_BASE=http://127.0.0.1:8097/v1 -e OPENAI_BASE_URL=http://127.0.0.1:8097/v1 -e OPENAI_API_KEY=none -e HOME=/work \
-    -e PYTHONPATH= -e CARGO_NET_OFFLINE=true -e AIDER_ANALYTICS=false -e LITELLM_LOCAL_MODEL_COST_MAP=True "${POLY_IMAGE:-aider-polyglot:5dc9490-offline}" \
+    -e PYTHONPATH= -e CARGO_HOME=/work/cargo -e GRADLE_USER_HOME=/work/gradle-home -e CARGO_NET_OFFLINE=true -e AIDER_ANALYTICS=false -e LITELLM_LOCAL_MODEL_COST_MAP=True "${POLY_IMAGE:-aider-polyglot:5dc9490}" \
     python3 /work/polyglot_worker.py "$run" "${POLY_MODEL:-openai/deepseek-v4.1-flash-1214-ud-q4_k_xl}" "${WORKERS:-4}" >> "$P/$run.log" 2>&1
 echo "$(date -u +%T) worker rc=$?; $(cat "$P/$run.left" 2> /dev/null) exercises left"
 touch "$P/stop"
