@@ -22,12 +22,12 @@ sign of life.
 
 | Plan | Minutes | Answers |
 |---|---|---|
-| `smoke` | 15 | both layouts load, answer, stop a reply and a long read, read six 73k prompts at once without a stall |
-| `exact` | 6 | windows ahead give plain windows' logits, byte for byte, with every expert in VRAM and with some in RAM |
-| `right` | 35 | sampled output with windows ahead is plain sampling's (`sample_test`); the front end when a client leaves in the middle of a reply or of a long read, when an engine process is killed, on a clean stop; the coding check's answers, thinking off and on, on both layouts |
-| `six` | 35 | the recommended six cards against four: one stream, conversations taking turns, short prompts, agent turns, 2 to 6 streams, long conversations, 73k prompts alone, beside a decoding lane and six at once |
+| `smoke` | 10 | both layouts load, answer, stop a reply and a long read, read six 73k prompts at once without a stall |
+| `exact` | 8 | windows ahead give plain windows' logits, byte for byte, with every expert in VRAM and with some in RAM |
+| `right` | 45 | sampled output with windows ahead is plain sampling's (`sample_test`); the front end when a client leaves in the middle of a reply or of a long read, when an engine process is killed, on a clean stop; the coding check's answers, thinking off and on, on both layouts |
+| `six` | 42 | the recommended six cards against four: one stream, conversations taking turns, short prompts, agent turns, 2 to 6 streams, long conversations, 73k prompts alone, beside a decoding lane and six at once |
 | `options` | 30 | the first stage's other settings, one at a time |
-| `eight` | 45 | below |
+| `eight` | 35 | below |
 
 `exact` and `right` pass or fail (the run's exit code; the answers are for reading). `--only LAYOUT,...` after the plan runs part of one. One run at a time in the queue where
 the cards are shared: a plan holds them from its first load to its last.
