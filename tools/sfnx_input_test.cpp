@@ -4,7 +4,9 @@
 //   bin/sfnx_input_test
 #include "sfnx_input.hpp"
 
+#include <chrono>
 #include <cstdio>
+#include <random>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -141,6 +143,61 @@ int main() {
         f.in.begin(f.q[0].second);
         expect(f.q[0].first == "GEN 5 1" && f.in.stop_now, "CRLF line ends");
         f.in.end();
+    }
+    {
+        std::mt19937 rng(5);
+        const auto pick = [&](const std::string& from) { return from[rng() % from.size()]; };
+        bool same = true;
+        for (int n = 0; n < 20000; ++n) {
+            std::string line;
+            for (int k = int(rng() % 40); k > 0; --k) line += pick("ab=,1   \t\r");
+            std::istringstream is(line);
+            sfnx::Words words{line};
+            std::string a, b;
+            bool more = true;
+            while (more) {
+                const bool x = bool(is >> a), y = words.next(b);
+                same = same && x == y && (!x || a == b);
+                more = x && y;
+            }
+        }
+        expect(same, "a line's words are those a stream gives");
+        // item by item into a string each, and parse_whole
+        const auto slow = [](const std::string& s, int vocab, std::vector<int>& out) -> std::string {
+            std::vector<std::string> items(1);
+            for (char c : s)
+                if (c == ',') items.emplace_back();
+                else items.back() += c;
+            out.clear();
+            for (const std::string& t : items) {
+                long long v = 0;
+                if (!fnx::parse_whole(t.c_str(), v)) return "token id '" + t + "' is not a whole number";
+                if (v < 0 || v >= vocab) return "token id " + t + " outside the vocabulary";
+                out.push_back(int(v));
+            }
+            return "";
+        };
+        same = true;
+        for (int n = 0; n < 200000; ++n) {
+            std::string s;
+            const std::string of = n % 3 ? "0123456789,,," : "0123456789,,+- x.";
+            for (int k = int(rng() % 24); k > 0; --k) s += pick(of);
+            std::vector<int> a, b;
+            const std::string x = slow(s, 129280, a), y = sfnx::read_ids(s, 129280, b);
+            same = same && x == y && (!x.empty() || a == b);
+        }
+        expect(same, "ids and what is wrong with them are the slow way's");
+        std::string s;
+        for (int k = 0; k < 134000; ++k) s += (k ? "," : "") + std::to_string(rng() % 129280);
+        std::vector<int> a, b;
+        const auto ms = [](auto f) {
+            const auto t0 = std::chrono::steady_clock::now();
+            f();
+            return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        };
+        const double was = ms([&] { slow(s, 129280, a); }), is = ms([&] { sfnx::read_ids(s, 129280, b); });
+        expect(a == b && a.size() == 134000, "134,000 ids");
+        std::printf("134,000 ids: %.1f ms item by item, %.2f ms in place\n", was, is);
     }
     std::printf(failures ? "sfnx_input_test: %d FAILED\n" : "sfnx_input_test: all ok\n", failures);
     return failures ? 1 : 0;

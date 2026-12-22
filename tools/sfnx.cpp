@@ -35,7 +35,6 @@
 #include <optional>
 #include <random>
 #include <set>
-#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -247,20 +246,20 @@ std::vector<std::string> split_commas(const std::string& s) {
 }
 
 GenReq parse_gen(const std::string& line, int vocab, int pad, bool batch, bool images) {
-    std::istringstream is(line);
+    sfnx::Words is{line};
     std::string cmd, word;
     GenReq r;
-    is >> cmd;
+    is.next(cmd);
     if (batch) {
-        if (!(is >> word)) throw std::runtime_error(cmd + ": no slot");
+        if (!is.next(word)) throw std::runtime_error(cmd + ": no slot");
         r.slot = field_int(cmd, "slot", word);
     }
-    if (!(is >> word)) throw std::runtime_error(cmd + ": no max_new");
+    if (!is.next(word)) throw std::runtime_error(cmd + ": no max_new");
     r.max_new = field_int(cmd, "max_new", word);
     if (r.max_new < 1) throw std::runtime_error(cmd + ": max_new must be a number >= 1");
     std::string ids, emb_path;
     std::vector<uint64_t> img_keys;
-    while (is >> word) {
+    while (is.next(word)) {
         const size_t eq = word.find('=');
         if (eq == std::string::npos) {
             if (images && emb_path.empty()) {
@@ -309,19 +308,14 @@ GenReq parse_gen(const std::string& line, int vocab, int pad, bool batch, bool i
         }
         else throw std::runtime_error(cmd + ": unknown key " + k);
     }
-    if (is >> word) throw std::runtime_error(cmd + ": text after the token ids");
+    if (is.next(word)) throw std::runtime_error(cmd + ": text after the token ids");
     if (ids.empty()) throw std::runtime_error(cmd + ": no token ids");
     try {
         fnx::check_sampling(r.s);
     } catch (const std::runtime_error& ex) {
         throw std::runtime_error(cmd + ": " + ex.what());
     }
-    for (const std::string& t : split_commas(ids)) {
-        long long v = 0;
-        if (!fnx::parse_whole(t.c_str(), v)) throw std::runtime_error(cmd + ": token id '" + t + "' is not a whole number");
-        if (v < 0 || v >= vocab) throw std::runtime_error(cmd + ": token id " + t + " outside the vocabulary");
-        r.ids.push_back((int) v);
-    }
+    if (const std::string wrong = sfnx::read_ids(ids, vocab, r.ids); !wrong.empty()) throw std::runtime_error(cmd + ": " + wrong);
     if (images) attach_images(r, emb_path, img_keys, pad);
     // SFNX_TEST_PROMPT=FILE.bin with SFNX_TEST_PROMPT_CONFIRM=1 (measurements only; check_test_prompt at start): a text
     // request's ids replaced by the file's, so a request through the front end reads exactly the tokens fnx_run reads
@@ -1393,6 +1387,7 @@ void check_test_prompt() {
 }  // namespace
 
 int main(int argc, char** argv) {
+    std::ios::sync_with_stdio(false);   // std::cin is the request lines' alone: with C's stdin behind it each character is a locked call
     Args a;
     try {
         a = parse_args(argc, argv);
