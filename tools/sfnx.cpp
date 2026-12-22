@@ -46,6 +46,7 @@
 #include "../src/env.hpp"
 #include "../src/session.hpp"
 #include "sfnx_input.hpp"
+#include "serve_clone.hpp"
 #include "serve_pages.hpp"
 #include "serve_sched.hpp"
 #if FNX_DS41
@@ -406,11 +407,7 @@ constexpr int RESUME_ROOM = 16;
 constexpr int ADMIT_REPLY = 2048;
 // a second request for a sequence already live on another lane: copy it only when nearly all of it is reusable. A short
 // shared system prompt, or a long reply after the shared part, is cheaper to read normally than to copy in full.
-// Measured on 4x RTX 3090s: the copy runs at ~100K tokens/s (153 ms for a 10K-token shared prefix, 1.34 s at 128K)
-// against ~2K tokens/s for a cold re-prefill (64.8 s at 128K). MIN keeps the copy off shared prefixes too short for
-// it to pay (~15 ms at 1K, which the read path's own checkpoint reuse serves); TAIL stops copying a donor whose
-// reply has run so far past the shared prefix that most of what would be copied is state the newcomer drops.
-constexpr size_t LIVE_CLONE_MIN = 1024, LIVE_CLONE_TAIL = 4096;
+// When it pays, and what it costs: serve_clone.hpp.
 // FNX_ARENA: while experts are lent to the K/V pool, a lane idle this long has its conversation parked to host memory
 // (an agent between tool calls comes back within seconds; an ended conversation never does), so the pages free and
 // the slots go back to the experts; the upkeep runs at most this often
@@ -1190,7 +1187,7 @@ struct Server {
             // the clone lands at the donor's last checkpoint inside the shared prefix (none: read() would throw the
             // copy away and re-read the whole prompt, the log still saying "cloned"), so that is what must pay
             const size_t c = o.sess->checkpoint_within(k);
-            if (c >= LIVE_CLONE_MIN && h - k <= LIVE_CLONE_TAIL && c > clone_n) {
+            if (sfnx::clone_pays(h, c, clone_n)) {
                 donor = j;
                 clone_n = c;
                 donor_tokens = h;
