@@ -137,6 +137,10 @@ static int check_sums(std::vector<Card>& cards, int T, bool direct, bool moe, in
         ck(cudaMemcpy(cards[c].logits, l.data(), l.size() * 4, cudaMemcpyHostToDevice), "logits");
         ck(cudaMemset(cards[c].x, 0, n * 4), "x");
     }
+    for (int c = 0; c < NCARD; ++c) {   // the inputs are there: the cards' streams do not wait for the default one
+        ck(cudaSetDevice(cards[c].dev), "set");
+        ck(cudaDeviceSynchronize(), "inputs");
+    }
     timed(cards, 0, NCARD, true, [&](Card& k, int) { one_sum(k, T, direct, call, moe ? RingMoe{k.part, k.topw, k.logits} : RingMoe{}); });
     int bad = 0;
     for (int c = 0; c < NCARD; ++c) {
