@@ -142,6 +142,7 @@ public:
         return best;
     }
     bool speculate = true;   // false: one row a window, no drafts (the reference the speculative sampler must match)
+    bool ahead = true;       // false: no windows ahead (FNX_AHEAD), whatever the engine can (the reference for those)
     // up to max_new tokens after the prompt; emit(token) for each, in order (the stopping token included); stop: checked
     // between windows. The engine keeps every emitted token but the last
     Finish generate(int max_new, const Sampling& s, const std::function<void(int)>& emit, const std::atomic<bool>* stop,

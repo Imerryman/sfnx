@@ -802,9 +802,19 @@ void Engine::commit(int n, bool keep_ahead) {
         sync_verify_ = keep_ahead ? guess : 0;
     }
     // Two processes: the lane goes on with the pages its rows fill, in both of them, whatever the rows cut back, a dropped
-    // guess and the draft layer's calls for one had taken. What those wrote past the rows that stand (K/V, the blocks'
-    // keys, the raw keys' ring) is at cells the next windows write again before they read them. A dropped guess may still
-    // run on the cards for a few layers: it is seen through before a page it wrote goes to another lane
+    // guess and the draft layer's calls for one had taken. What those wrote past the rows that stand stays in the page the
+    // lane ends in and in the raw keys' rings, and in a state saved from it (kv_state_pieces: whole pages, whole rings).
+    // Nothing reads it before it is written over, in the main layers and in the draft layer:
+    //   K/V: a row reads cells up to its own (kv_owned, k_idx_select), and a window or draft call writes its rows' before
+    //     they are read; the cells before those were written last by the call that put their rows in the lane (the draft
+    //     layer reads every row that stands: reads_last_rows);
+    //   raw keys: read when the row of a block's last position pools the block (k_idx_prep_pool, k_idx_pool): its own
+    //     window's from that window, the up to three before it from the ring, where those rows' own window wrote last;
+    //   a block's pooled key: scored by rows that see all four positions alone (nv = (p + 1) / 4). The first of them is the
+    //     row of its last position, whose window pools the block anew before anything is scored: a block that straddles
+    //     the last row kept is made again from the rows that stand and those that follow them.
+    // A dropped guess may still run on the cards for a few layers: it is seen through before a page it wrote goes to
+    // another lane
     if (procs() && !keep_ahead && (int) lanes_[(size_t) cur_].pages.size() > pos_ / KVP_POS + 1) {
         if (let_go >= 0) stage_let_go(let_go);
         trim_pages();

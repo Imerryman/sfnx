@@ -457,7 +457,7 @@ Finish Session::generate(int max_new, const Sampling& s, const std::function<voi
     // K fixed at 1 / 2 / 3 / 4: 12.47 / 14.76 / 16.60 / 18.34 ms a round). FNX_DRAFT_ADAPT=0: always K
     const bool adapt = env_int("FNX_DRAFT_ADAPT", 1) != 0;
     constexpr double ROUND_MS = 11.2, DRAFT_ROW_MS = 1.3, DRAFT_CALL_MS = 0.65, DECAY = 0.97;
-    const bool two = speculate && e_.can_ahead();   // windows ahead (below)
+    const bool two = speculate && ahead && e_.can_ahead();   // windows ahead (below)
     // the least chance of being kept a guess is run for (above 1: none is, a check of the windows in halves alone)
     static const double AHEAD_MIN = env_num("FNX_AHEAD_MIN", 0.1);
     // the part of a round a window ahead takes off the next one when it is kept (4 + 2 V100s, cut 36: 11.5 of 19 ms left)
