@@ -95,6 +95,7 @@ struct DsSeedRow {
 // block's picks) for tests and WP11b's candidates
 struct DsScratch {
     float *hc = nullptr;                  // hc_boundary's scratch (hc_scratch_floats(TMAX))
+    float *hc_solo = nullptr;             // another, for a pass with the card to itself: a grid keeps a counter of its own
     unsigned* err = nullptr;              // hc barrier timeouts (bit 4)
     float *R = nullptr, *mix = nullptr, *emb = nullptr, *x = nullptr, *y = nullptr;
     void* xq = nullptr;

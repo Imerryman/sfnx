@@ -2,17 +2,28 @@
 #pragma once
 #include "block_source.hpp"
 #include "ds41_dspark.hpp"
+#include "env.hpp"
 #include <memory>
 namespace fnx::ds41 {
+// FNX_DS41_DRAFT_FAST=1: a remote draft with no target window in flight runs its boundaries on the whole card (3.6 ms of
+// a 9.7 ms pass went to walking them through one block, which only an occupied card needs), the head no longer waits for
+// the rings' seed, and the 64 best logits a position, which no caller reads, are left out.
+inline bool draft_fast_option() {
+    const auto v = env_int("FNX_DS41_DRAFT_FAST", 0);
+    if (v != 0 && v != 1) throw std::runtime_error("FNX_DS41_DRAFT_FAST: 0 or 1");
+    return v == 1;
+}
 class DsBlockSource : public BlockSource {
 public:
     DsBlockSource(const Gguf& ds, const Gguf& main, const DraftPlacement&, int lanes, cudaStream_t stream, bool mx_split = false);
     DsBlockSource(const DsparkW& weights, int device, int lanes, cudaStream_t stream);
     ~DsBlockSource();
     std::vector<BlockDraft> draft(const std::vector<BlockRequest>&) override;
+    void alone(bool yes) override { alone_ = yes; }
     void seed(int T); // taps/seed_rows already filled on stream
     void attach_taps(int device, cudaStream_t stream);
     void seed_from_trunk(int rows, const float*, const DsSeedRow*);
+    void join_seed();   // the head stream after the seed: once its own work for the window is queued
     float *taps=nullptr, *tap=nullptr;
     DsSeedRow* seed_rows=nullptr;
     DsLane* lanes=nullptr;
@@ -21,6 +32,8 @@ public:
     std::pair<char*, size_t> lane_state(int lane) const;
 private:
     int device_, nlanes_;
+    const bool fast_ = draft_fast_option();
+    bool alone_ = false, seed_open_ = false;
     cudaStream_t stream_;
     int tap_device_ = -1;
     cudaStream_t tap_stream_ = nullptr, seed_stream_ = nullptr, remote_draft_stream_ = nullptr;
@@ -35,7 +48,7 @@ private:
     float *confidence_=nullptr, *values_=nullptr, *pen_=nullptr;
     std::vector<std::shared_ptr<void>> allocations_;
     size_t buffer_bytes_ = 0;
-    cudaGraphExec_t graphs_[DS_LANES+1]={};
+    cudaGraphExec_t graphs_[2][DS_LANES+1]={};   // [on the whole card][lanes]
     template<class T>T* alloc(size_t n);
 };
 }

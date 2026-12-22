@@ -398,6 +398,7 @@ std::vector<BlockDraft> Engine::draft_block(const std::vector<int>& lanes,const 
         rq.push_back({lanes[i],p-1,anchors[i]});
     }
     const auto t0=std::chrono::steady_clock::now();
+    block_source_->alone(in_flight()==0);
     auto out=block_source_->draft(rq);
     last_draft_ms=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-t0).count();
     return out;

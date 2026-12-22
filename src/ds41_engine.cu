@@ -275,7 +275,8 @@ void ds41_layers(std::vector<CardBuf*>& cards,int T,bool batched,size_t table,co
         seed_descriptors<<<1,ds41::WIDE_PROMPT,0,b.st>>>(b.draft_rows,b.ctl,b.current,batched?b.lane_rows[table]:nullptr,T);
         b.draft_seed->seed_from_trunk(T, b.draft_taps, b.draft_rows);
     }});
-    each([&](CardBuf& b){if(sp.head){ds41::head_collapse(b.res,b.mix,{pending?b.bo:nullptr,N},{fweight(b,"output_norm.weight"),b.hfin,b.xq,b.tq,b.td},b.hc_scratch,b.err,T,p.eps,b.st);const auto& c=p.cards[b.logical];window_projection(qweight(weight(b,"output.weight")),c.v1-c.v0,N,b.xq,b.head_logits,c.v1-c.v0,T,b.st);argmax(b.head_logits,c.v1-c.v0,T,c.v0,b.best_v,b.best_i,b.am_keys,b.err,b.st);}else {
+    each([&](CardBuf& b){if(sp.head){ds41::head_collapse(b.res,b.mix,{pending?b.bo:nullptr,N},{fweight(b,"output_norm.weight"),b.hfin,b.xq,b.tq,b.td},b.hc_scratch,b.err,T,p.eps,b.st);const auto& c=p.cards[b.logical];window_projection(qweight(weight(b,"output.weight")),c.v1-c.v0,N,b.xq,b.head_logits,c.v1-c.v0,T,b.st);argmax(b.head_logits,c.v1-c.v0,T,c.v0,b.best_v,b.best_i,b.am_keys,b.err,b.st);
+        if(b.draft_seed)b.draft_seed->join_seed();}else {
         if(pending)ds41::hc_boundary(b.res,b.mix,{b.bo,N},{},{},nullptr,b.hc_scratch,b.err,T,p.eps,p.hc_eps,b.st);
         if(links && si+1<int(p.stages.size())){pipe_records<<<T,128,0,b.st>>>(b.pipe_records,b.ctl,b.current,batched?b.lane_rows[table]:nullptr,T,p.blocks[20].ratio,false);
             pipe_send(links->at(si),slot,ds41_pipe_row(b),b.ring.card,T,b.pipe_seq,0,b.pipe_cnt,b.st);}

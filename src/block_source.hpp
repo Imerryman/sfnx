@@ -18,6 +18,8 @@ class BlockSource {
 public:
     virtual ~BlockSource() = default;
     virtual std::vector<BlockDraft> draft(const std::vector<BlockRequest>&) = 0;
+    // Whether the next draft() has its cards to itself: no target window is in flight until it returns.
+    virtual void alone(bool) {}
 };
 inline float block_acceptance(float logit) {
     if (!std::isfinite(logit)) throw std::runtime_error("block source: nonfinite confidence");

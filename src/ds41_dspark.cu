@@ -188,6 +188,7 @@ size_t up256(size_t b) { return (b + 255) & ~(size_t) 255; }
 template <class F> void scratch_walk(int nv, F f) {
     const size_t R4 = sizeof(float);
     f(&DsScratch::hc, hc_scratch_floats(TMAX) * R4);
+    f(&DsScratch::hc_solo, hc_scratch_floats(TMAX) * R4);
     f(&DsScratch::err, sizeof(unsigned));
     f(&DsScratch::R, (size_t) DS_ROWS * D * R4);
     f(&DsScratch::mix, (size_t) DS_ROWS * HC_MIX * R4);
@@ -265,11 +266,12 @@ DsScratch dspark_scratch(void* base, int nv) {
 }
 
 void dspark_prepare(const DsScratch& s) {
-    need(s.hc && s.err && s.counter, "dspark_prepare: a carved scratch");
+    need(s.hc && s.hc_solo && s.err && s.counter, "dspark_prepare: a carved scratch");
     cu(cudaMemset(s.err, 0, sizeof(unsigned)), "zeroing the error word");
     cu(cudaMemset(s.counter, 0, sizeof(unsigned)), "zeroing the router's counter");
     cu(cudaMemset(s.tok, 0, DS_LANES * sizeof(int)), "zeroing the tokens");
     hc_prepare(s.hc);
+    hc_prepare(s.hc_solo);
     ds41_attn::init();
 }
 
