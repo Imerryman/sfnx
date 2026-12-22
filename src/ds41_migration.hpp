@@ -105,6 +105,8 @@ public:
              const std::vector<tier::Swap>& swaps, Copies& copies, Tables device_tables, Mark mark) {
         require_healthy();
         try {
+            if (cards.size() != plan.model.cards.size() || cards.size() > max_cards)
+                throw std::runtime_error("ds41 migration: wrong publication card count");
             std::array<bool, max_cards> dirty{};
             for (auto sw : swaps) {
                 const auto& stage = stage_for(plan.model, sw.layer);
@@ -189,7 +191,7 @@ public:
 
 private:
     static constexpr size_t mx_bytes = 17, unit_bytes = size_t(N) * mx_bytes;
-    static constexpr int max_cards = 6;
+    static constexpr int max_cards = 8;
     struct HostTables {
         std::array<int, migration_entries> slots;
         std::array<const char*, migration_entries> gu, down;

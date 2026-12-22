@@ -499,6 +499,23 @@ void parity() {
 #ifndef FNX_DS41_MIGRATION_GPU
 void allocation_failures() {
     const auto plan = test_plan();
+    if (card_count == 8) {
+        auto oversized = plan;
+        // Cover all 40 layers and 72 blocks per stage, but exceed the publication mask.
+        oversized.stages.back().hi = NL - 1;
+        StagePlan extra;
+        extra.lo = NL - 1;
+        extra.hi = NL;
+        extra.card0 = 8;
+        extra.ncard = 1;
+        oversized.stages.push_back(extra);
+        CardPlan ninth;
+        ninth.stage = 2;
+        ninth.fb1 = FFB;
+        ninth.expert = EXPERT_BYTES;
+        oversized.cards.push_back(ninth);
+        require_error([&] { Migration::bytes_for(oversized); }, "nine-card staging accepted");
+    }
     for (auto mode : {Workspace::no_heap, Workspace::no_pin, Workspace::bad_alignment}) {
         Workspace::mode = mode;
         require_error([&] { Migration m(plan, Workspace::allocate, Workspace::release); }, "failed staging accepted");
@@ -536,6 +553,7 @@ int main() {
         transaction_failure(5, -1);  // demotion on the second card, after a completed overwrite
         transaction_failure(4, -1);  // promotion down, after promotion GU
         transaction_failure(-1, 2);  // second publication copy
+        if (card_count == 8) transaction_failure(-1, 24);  // final table on logical card 7
         require(Workspace::live == 0, "failed Model teardown leaked staging");
 #endif
         std::printf("PASS: DS41 migration on %d logical cards\n", card_count);
