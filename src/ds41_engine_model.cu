@@ -53,6 +53,16 @@ constexpr int MPOL_DEFAULT_ = 0, MPOL_PREFERRED_ = 1;
 int device_node(int dev) {
     char bus[64] = {};
     if (cudaDeviceGetPCIBusId(bus, sizeof bus, dev) != cudaSuccess) return -1;
+    if constexpr (NCARD == 8) {
+        if (!std::memchr(bus, 0, sizeof bus)) return -1;
+        return eight_pci_node(bus, [](const std::string& path) {
+            std::ifstream in(path);
+            int node;
+            if (!(in >> node)) return -1;
+            in >> std::ws;
+            return in.eof() ? node : -1;
+        });
+    }
     unsigned dom = 0, b = 0, d = 0, f = 0;
     if (std::sscanf(bus, "%x:%x:%x.%x", &dom, &b, &d, &f) != 4) return -1;
     char id[32]; std::snprintf(id, sizeof id, "%04x:%02x:%02x.%x", dom & 0xffffu, b, d, f);

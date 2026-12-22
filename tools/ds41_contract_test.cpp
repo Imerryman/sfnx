@@ -1384,8 +1384,9 @@ struct SyntheticV100s {
             char id[16] = {};
             id[0] = char(0x80 + k);
             id[15] = char(15 - k);
-            const size_t total = size_t((mixed ? k % 4 < 2 : k < 4) ? 32 : 16) << 30;
-            props[k] = {gpu_uuid(id), "Tesla V100-PCIE", 7, 0, k / 4, total};
+            const bool large = mixed ? k % 4 < 2 : k < 4;
+            const size_t total = size_t(large ? 32 : 16) << 30;
+            props[k] = {gpu_uuid(id), large ? "Tesla V100-PCIE-32GB" : "Tesla V100-PCIE-16GB", 7, 0, k / 4, total};
             visible += (k ? "," : "") + props[k].uuid;
             available[k] = total - (size_t(480 + 32 * k) << 20);
         }
@@ -1402,6 +1403,25 @@ void test_eight(const Layout& main, const Layout& eg, const Layout& draft) {
         failed(std::string("4+4 expected refusal: ") + why);
     };
     const auto stages = stages_for(8, 27);
+    // The domain-zero alias exists and would give a plausible node. Invalid
+    // addresses must fail before the first read, even when that read would pass.
+    std::vector<std::string> reads;
+    auto lookup = [&](const std::string& path) {
+        reads.push_back(path);
+        if (path == "/sys/bus/pci/devices/0000:04:00.0/numa_node") return 0;
+        if (path == "/sys/bus/pci/devices/ffff:af:1f.7/numa_node") return 1;
+        return -1;
+    };
+    expect(eight_pci_node("0000:04:00.0", lookup) == 0 && reads.size() == 1, "domain-zero path");
+    expect(eight_pci_node("0000FFFF:AF:1F.7", lookup) == 1 && reads.size() == 2, "extended domain and maximum slot/function");
+    expect(eight_pci_node("ffff:af:1f.7", lookup) == 1 && reads.size() == 3, "canonical nonzero domain");
+    expect(eight_pci_node("0001:04:00.0", lookup) == -1 && reads.size() == 4 &&
+           reads.back() == "/sys/bus/pci/devices/0001:04:00.0/numa_node", "unknown node without fallback");
+    reads.clear();
+    for (const char* bad : {"10000:04:00.0", "00010000:04:00.0", "ffffffff:04:00.0", "0000:100:00.0",
+                            "0000:04:20.0", "0000:04:00.8", "0000:04:00.00", "0000:04:00.0x", "0000:04:00:0",
+                            "-000:04:00.0", "0000:0g:00.0", "0000:04: 0.0", "0000:04:00.", ""})
+        expect(eight_pci_node(bad, lookup) == -1 && reads.empty(), "malformed PCI ID reached sysfs");
     const SyntheticV100s initial(false);
     expect(initial.props[0].uuid == "GPU-80000000-0000-0000-0000-00000000000f", "CUDA UUID bytes");
     auto reject_inventory = [&](auto change, const char* why) {
@@ -1416,6 +1436,10 @@ void test_eight(const Layout& main, const Layout& eg, const Layout& draft) {
     reject_inventory([](auto& d) { std::swap(d.props[2], d.props[3]); }, "identity");
     reject_inventory([](auto& d) { d.props[5].name = "Tesla P100"; }, "identity");
     reject_inventory([](auto& d) { d.props[7].name = "Tesla P40"; }, "identity");
+    reject_inventory([](auto& d) { d.props[0].name = "Quadro GV100"; }, "identity");
+    reject_inventory([](auto& d) { d.props[0].name += " unknown"; }, "identity");
+    reject_inventory([](auto& d) { d.props[0].name = d.props[4].name; }, "identity");
+    reject_inventory([](auto& d) { d.props[4].name = d.props[0].name; }, "identity");
     reject_inventory([](auto& d) { d.props[6].major = 6; }, "identity");
     reject_inventory([](auto& d) { d.props[4].node = -1; }, "NUMA");
     reject_inventory([](auto& d) { d.props[3].node = 1; }, "NUMA");

@@ -57,6 +57,23 @@ inline size_t v100_class(size_t total) {
     throw std::runtime_error("ds41: unexpected V100 memory size");
 }
 
+// Keep the entire PCI function identity. Accept dddd:bb:ss.f and its
+// zero-extended domain spelling only. Never truncate a wider domain.
+template<class Lookup>
+int eight_pci_node(std::string id, Lookup lookup) {
+    if (id.size() == 16 && id.compare(0, 4, "0000") == 0) id.erase(0, 4);
+    if (id.size() != 12 || id[4] != ':' || id[7] != ':' || id[10] != '.') return -1;
+    for (size_t i = 0; i < id.size(); ++i) {
+        if (i == 4 || i == 7 || i == 10) continue;
+        char& c = id[i];
+        if (c >= 'A' && c <= 'F') c += 'a' - 'A';
+        if (!(c >= '0' && c <= '9') && !(c >= 'a' && c <= 'f')) return -1;
+    }
+    // A PCI slot is five bits and a function is three bits.
+    if (id[8] > '1' || id[11] > '7') return -1;
+    return lookup("/sys/bus/pci/devices/" + id + "/numa_node");
+}
+
 template<class Devices>
 std::vector<Card> checked_islands(const char* visible, Devices& devices) {
     const auto ids = eight_uuids(visible);
@@ -64,11 +81,13 @@ std::vector<Card> checked_islands(const char* visible, Devices& devices) {
     std::vector<Card> cards;
     for (int k = 0; k < 8; ++k) {
         const auto d = devices.info(k);
-        if (d.uuid != ids[k] || d.major != 7 || d.minor != 0 || d.name.find("V100") == std::string::npos)
+        const size_t capacity = v100_class(d.bytes);
+        const char* sku = capacity == (size_t(32) << 30) ? "Tesla V100-PCIE-32GB" : "Tesla V100-PCIE-16GB";
+        if (d.uuid != ids[k] || d.major != 7 || d.minor != 0 || d.name != sku)
             throw std::runtime_error("ds41: V100 identity mismatch on logical CUDA " + std::to_string(k));
         if (d.node != k / 4)
             throw std::runtime_error("ds41: wrong or unknown NUMA node on logical CUDA " + std::to_string(k));
-        cards.push_back({k, d.node, v100_class(d.bytes)});
+        cards.push_back({k, d.node, capacity});
     }
     // The engine enables every directed intra-stage edge before probing actual peer stores.
     for (int a = 0; a < 8; ++a)
