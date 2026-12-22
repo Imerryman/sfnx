@@ -312,6 +312,12 @@ struct BulkStage {
         timing = int(env_int("FNX_DS41_BULK_TIMING", 0)), tensor_attention = env_int("FNX_DS41_BULK_ATTN", 1) != 0, sum32 = env_int("FNX_DS41_BULK_SUM32", 0) != 0;
     }
     std::function<void(int)> table_there;   // returns once the host has the chunk's rows of an Engram table (null: it has)
+    void wait_for(cudaEvent_t e, const char* what) const {
+        if (!(quick & 2) || C > BULK_WATCHED) return ck(cudaEventSynchronize(e), what);
+        cudaError_t s;
+        while ((s = cudaEventQuery(e)) == cudaErrorNotReady) __asm__ volatile("pause");
+        ck(s, what);
+    }
     // Two chunks on their way through the stage at once: called with a layer before the chunk's rows go into the lane's rings there, and once
     // they have.
     std::function<void(int)> before_rows, rows_in_place;
@@ -713,7 +719,7 @@ struct BulkStage {
         const auto t0 = std::chrono::steady_clock::now();
         for (size_t c = 0; c < k.size(); ++c) {
             ck(cudaSetDevice(b[c]->dev), "ds41 bulk device");
-            ck(cudaEventSynchronize(k[c].sent_x), "ds41 bulk rows for the CPU");
+            wait_for(k[c].sent_x, "ds41 bulk rows for the CPU");
         }
         const auto t1 = std::chrono::steady_clock::now();
         std::vector<cpu::Batch> run;
@@ -772,7 +778,7 @@ struct BulkStage {
         });
         mark("shared");
         host("launch");
-        aside([&] { each([&](int, CardBuf&, BulkCard& w) { ck(cudaEventSynchronize(w.picked), "ds41 bulk picks"); }); });
+        aside([&] { each([&](int, CardBuf&, BulkCard& w) { wait_for(w.picked, "ds41 bulk picks"); }); });
         host("picks");
         // Everything launched for the layer before is through: the page-locked lists are free.
         blob_at = blob_sent = 0;
