@@ -164,6 +164,54 @@ to the RAM:
 
 The one-card build is not in this repo; `FNX_NCARD` takes 2 or 3.
 
+## Six cards in two stages
+
+Flash-Next's UD-Q4_K_XL as two processes ([docs/config.md](config.md), `stage`): layers 0 to 35 on 2 x V100-32GB + 2 x V100-16GB
+of one socket, the rest, the head and the draft layer on 2 x 16GB of the other, against the first four cards alone.
+2026-12-22, `serve/sfnx-6card.json` and the four-card service's settings, over the engine's own protocol (no front end) with
+[bench/six](../bench/six/README.md). Speeds count from the first token on, first tokens from the request; medians:
+
+| | Six cards before | Six cards now | Four cards |
+|---|---|---|---|
+| One stream: a code edit (tok/s) | 317 | 514 | 362 |
+| One stream: new code, greedy (tok/s) | 166 | 232 | 188 |
+| One stream: new code, sampled (tok/s) | 174 | 216 | 183 |
+| One stream: prose, sampled (tok/s) | 122 | 150 | 135 |
+| One stream after 100k tokens, sampled (tok/s) | - | 161 | 138 |
+| Three streams after 50k tokens each (tok/s) | - | 287 | 221 |
+| Six streams after 200k tokens each (tok/s) | - | 368 | - |
+| Two streams of new code (tok/s) | - | 281 | 242 |
+| Four (tok/s) | - | 411 | 298 |
+| Six (tok/s) | - | 471 | 341 |
+| Six different requests, prompts included (tok/s) | 205 | 300 | 200 |
+| First token, 17-token prompt (ms) | 212 | 79 | 116 |
+| First token, 128 (ms) | 421 | 157 | 217 |
+| First token, 1,024 (ms) | 1,390 | 471 | 724 |
+| First token, 4,096 (ms) | 1,792 | 1,481 | 1,645 |
+| An agent turn of 30 new tokens on 20k (ms) | - | 146 | 234 |
+| ... of 300 (ms) | - | 267 | 420 |
+| ... of 1,500 (ms) | - | 709 | 1,133 |
+| Back to a parked 40k conversation (ms) | - | 298 | 426 |
+| First token, 73k prompt alone (s) | 16.9 | 16.3 | 22.6 |
+| First token, 73k beside a decoding stream (s) | - | 20.2 | 23.0 |
+| That stream meanwhile (tok/s) | - | 38.2 | 2.3 |
+| Six 73k prompts at once, all answered (s) | 131.3 | 98.8 | 138.3 |
+
+Sampled rows are temperature 0.6, top-p 0.95, presence penalty 1.0, over a dozen seeds a prompt; at 100k tokens they are five
+replies on six cards, 147 to 207 tok/s, and three on four, 137 to 149. "Before" is the pair as #36 left it, cut at 34, three
+seeds. A dash was not measured.
+
+| Several streams, three runs each (tok/s) | Six cards | Four cards | Six cards, lanes drafting together | Four cards, with all of this PR's switches |
+|---|---|---|---|---|
+| Two of new code | 280 (278-284) | 243 (237-246) | 279 (277-280) | 268 (258-274) |
+| Four | 414 (409-423) | 300 (294-304) | 414 (410-416) | 343 (325-353) |
+| Six | 472 (455-484) | 342 (324-361) | 482 (478-485) | 402 (396-408) |
+| Six, their prompts included | 377 (359-386) | 270 (250-295) | 385 (383-388) | 313 (304-329) |
+| Six different requests, prompts included | 296 (288-301) | 200 (199-201) | 301 (290-313) | 223 (214-228) |
+
+A run of several streams is up to 7% off the next, as the plans of their windows differ. With the same drafting on both, six
+streams are 20% faster on six cards than on four; against the four-card service as it runs today, 38%.
+
 ## Qwen3.8-27B
 
 The family's dense model at Q8_0 (`make FNX_MODEL=27b`, [docs/config.md](config.md#model)), on the same box,
