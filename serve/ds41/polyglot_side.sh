@@ -17,5 +17,5 @@ docker run --rm --pull=never --name ds41-polyglot --network "container:$cname" -
     -e AIDER_DOCKER=1 -e AIDER_BENCHMARK_DIR=/work -e OPENAI_API_BASE=http://127.0.0.1:8097/v1 -e OPENAI_BASE_URL=http://127.0.0.1:8097/v1 -e OPENAI_API_KEY=none -e HOME=/work \
     -e PYTHONPATH= -e BUILD="$(basename "$(sed -n 2p "$out/args.txt")")" -e CARGO_HOME=/work/cargo -e GRADLE_USER_HOME=/work/gradle-home -e CARGO_NET_OFFLINE=true -e AIDER_ANALYTICS=false -e LITELLM_LOCAL_MODEL_COST_MAP=True "${POLY_IMAGE:-aider-polyglot:5dc9490}" \
     python3 /work/polyglot_worker.py "$run" "${POLY_MODEL:-openai/deepseek-v4.1-flash-1214-ud-q4_k_xl}" "${WORKERS:-4}" >> "$P/$run.log" 2>&1
-echo "$(date -u +%T) worker rc=$?; $(cat "$P/$run.left" 2> /dev/null) exercises left"
+rc=$?; echo "$(date -u +%T) worker rc=$rc; $(cat "$P/$run.left" 2> /dev/null) exercises left"
 touch "$P/stop"
