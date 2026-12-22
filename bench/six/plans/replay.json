@@ -1,0 +1,53 @@
+{
+ "about": "two captured agent sessions played again through the front end: ten turns of one alone, then twenty of it beside thirty of another, whose 120k-token opening is read meanwhile; six cards, four as they serve today, four with what this branch gives them",
+ "order": [
+  "six",
+  "four",
+  "four-new",
+  "six"
+ ],
+ "layouts": {
+  "six": {
+   "serve": "sfnx-6card.json",
+   "replay": [
+    {
+     "a": 10
+    },
+    {
+     "a": 20,
+     "b": 30
+    }
+   ]
+  },
+  "four": {
+   "cards": 4,
+   "env": {},
+   "replay": [
+    {
+     "a": 10
+    },
+    {
+     "a": 20,
+     "b": 30
+    }
+   ]
+  },
+  "four-new": {
+   "cards": 4,
+   "env": {
+    "FNX_PAR_CAPTURE": "1",
+    "FNX_RING_DIRECT": "1",
+    "FNX_DRAFT_LANES": "1"
+   },
+   "replay": [
+    {
+     "a": 10
+    },
+    {
+     "a": 20,
+     "b": 30
+    }
+   ]
+  }
+ }
+}

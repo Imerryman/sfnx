@@ -62,6 +62,7 @@ avail=$(awk '/MemAvailable/ {print int($2 / 1024)}' /proc/meminfo)
 dev=()
 for u in "${cards[@]}"; do dev+=(--device "nvidia.com/gpu=$u"); done
 [[ -n "${nsys:-}" ]] && dev+=(-v "$nsys:$nsys:ro" -e SIX_NSYS="$nsys")   # a layout with "prof"
+[[ -n "${replay:-}" ]] && dev+=(-v "$replay:$replay:ro" -e SIX_REPLAY="$replay")   # a layout with "replay"
 # the container ends by itself too: the time limit inside, and bench.py when the heartbeat below stops (this script gone)
 date +%s > "$out/heartbeat"
 printf '%q ' "$@" > "$out/args.txt"

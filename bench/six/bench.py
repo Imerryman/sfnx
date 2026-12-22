@@ -16,10 +16,11 @@ after another in one hold of the cards. An entry of the order may name its own t
   serve   a config of the tree's serve/ (sfnx-6card.json): cards, split, settings and engine arguments as it has them, in
           place of BASE and BASE_ARGS; what else the layout names goes on top
   front   true: the front end over it, clients that leave and engines that die (service.py)
+  replay  captured agent sessions through the front end (replay.py; host.env's replay folder)
   prof    true: both processes under nsys (host.env's), every kernel of every card with its times, into LAYOUT.N.first and
           .last.nsys-rep (window.py reads them; slower by the tracing)
   tool    a command of the tree in the server's place ("bin/fnx_run MODEL ahead ref/code1.bin 64 600"; MODEL, DRAFT and
-          VOCAB are filled in): it runs to its end, its words the result; nodraft: the last stage without the draft layer; draft: its files, in the tree
+          VOCAB are filled in): it runs to its end, its words the result; nodraft: the last stage without the draft layer; draft: its files, in the tree; vocab: the tokens it may propose, a file of the tree
           (fnx_run logits has none)
 Each layout of the order is a fresh load, so a layout named twice is a repeat; ABBA orders cancel a drift. Everything
 goes to /out: results.jsonl (one test a line), tokens.jsonl (what each request answered), the processes' logs.
@@ -102,7 +103,7 @@ def front_config(label, spec):
     """The layout as a front end's config (docs/config.md)."""
     last, args = spec.get("cards", 4) - 4, {**BASE_ARGS, **spec.get("args", {})}
     own = {} if "serve" in spec else {k: v for k, v in BASE.items() if k.startswith("FNX_")}
-    files = ["--native", MODEL, "--mtp", str(TREE / spec["draft"]) if "draft" in spec else DRAFT, "--draft-vocab", VOCAB]
+    files = ["--native", MODEL, "--mtp", str(TREE / spec["draft"]) if "draft" in spec else DRAFT, "--draft-vocab", spec.get("vocab", VOCAB)]
     cfg = dict(exe=spec.get("bin", "bin/sfnx"), args=files + [x for kv in args.items() for x in kv if x is not None], cwd=str(TREE), env={**own, **spec.get("env", {})},
                gpu=[0, 1, 2, 3], log=str(OUT / f"{label}.engine.log"), lib_dirs=["/usr/local/cuda/bin", "/usr/local/cuda/lib64"],
                tokenizer="data/tokenizer", model_name="qfn", host="127.0.0.1", port=18290, giveway_new_tokens=True)
@@ -116,7 +117,7 @@ class Engine:
     def __init__(self, label, spec):
         self.label, self.spec, self.lines, self.procs, self.logs = label, spec, queue.Queue(), [], {}
         last = spec.get("cards", 4) - 4   # the second process's cards
-        draft = str(TREE / spec["draft"]) if "draft" in spec else DRAFT
+        draft, vocab = str(TREE / spec["draft"]) if "draft" in spec else DRAFT, spec.get("vocab", VOCAB)
         base = {k: v for k, v in BASE.items() if "serve" not in spec or not k.startswith("FNX_")}
         env = {**base, "CUDA_VISIBLE_DEVICES": spec.get("gpus", "0,1,2,3"), **spec.get("env", {})}
         args = {**BASE_ARGS, **spec.get("args", {})}
@@ -132,13 +133,13 @@ class Engine:
                 env2["FNX_REC"] = str(OUT / f"{label}.last.rec")
             if os.path.exists(PIPE):
                 os.unlink(PIPE)
-            self.spawn("last", [str(TREE / spec.get("bin2", f"bin/sfnx_stage_f{last}")), MODEL] + (["none"] if spec.get("nodraft") else [draft, VOCAB]), env2, spec.get("cpus2", "18-26,54-62"))
+            self.spawn("last", [str(TREE / spec.get("bin2", f"bin/sfnx_stage_f{last}")), MODEL] + (["none"] if spec.get("nodraft") else [draft, vocab]), env2, spec.get("cpus2", "18-26,54-62"))
         if "tool" in spec:
             exe, *rest = spec["tool"].split()
             env |= dict(FNX_MAX_CTX=args["--max-context"], FNX_LANES=args["--batch"])
-            self.p = self.spawn("first", [str(TREE / exe)] + [dict(MODEL=MODEL, DRAFT=draft, VOCAB=VOCAB).get(x, x) for x in rest], env, spec.get("cpus", ""), stdout=subprocess.PIPE)
+            self.p = self.spawn("first", [str(TREE / exe)] + [dict(MODEL=MODEL, DRAFT=draft, VOCAB=vocab).get(x, x) for x in rest], env, spec.get("cpus", ""), stdout=subprocess.PIPE)
             return
-        cmd = [str(TREE / spec.get("bin", "bin/sfnx")), "--serve", "--native", MODEL, "--mtp", draft, "--draft-vocab", VOCAB]
+        cmd = [str(TREE / spec.get("bin", "bin/sfnx")), "--serve", "--native", MODEL, "--mtp", draft, "--draft-vocab", vocab]
         for k, v in args.items():
             cmd += [k] if v is None else [k, v]
         self.p = self.spawn("first", cmd, env, spec.get("cpus", ""), stdin=subprocess.PIPE, stdout=subprocess.PIPE)
@@ -658,6 +659,14 @@ def main():
                 for step, metrics in service.check(label, front_config(label, spec), TREE, OUT, Engine.live):
                     put(f"front/{step}", metrics)
                     log(f"{label} front/{step}: " + " ".join(f"{k}={v:.1f}" if isinstance(v, float) else f"{k}={v}" for k, v in metrics.items()))
+                continue
+            if spec.get("replay"):
+                import replay
+                for step, metrics, turns in replay.run(label, front_config(label, spec), TREE, OUT, Engine.live, spec["replay"]):
+                    for turn in turns:
+                        results.write(json.dumps(dict(layout=name, load=count[name], test="replayed", phase=step, **turn)) + "\n")
+                    put(f"replay/{step}", metrics)
+                    log(f"{label} replay/{step}: " + " ".join(f"{k}={v:.1f}" if isinstance(v, float) else f"{k}={v}" for k, v in metrics.items()))
                 continue
             e = Engine.__new__(Engine)
             e.procs = []
