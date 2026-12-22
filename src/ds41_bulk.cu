@@ -396,12 +396,24 @@ struct BulkStage {
             w.x16 += size_t(d) * N, w.at += d, w.visible += d, w.sel += size_t(d) * ds41_attn::TOP;
         }
     }
+    std::shared_ptr<Crew> crew;         // the stage's: a thread for each card but the first (whoever launches has the gate)
     std::unique_ptr<Crew> errand;       // one thread, for a layer's experts on the CPU
-    template <class F> void each(F f) {
+    template <class F> void in_turn(F f) {
         for (int c = 0; c < G; ++c) {
             ck(cudaSetDevice(b[size_t(c)]->dev), "ds41 bulk device");
             f(c, *b[size_t(c)], k[size_t(c)]);
         }
+    }
+    // f(c, the card's buffers, the read's) for every card, all launched when this returns. What one card waits for of another's has to be
+    // launched by an each() before.
+    template <class F> void each(F f) {
+        if (!(quick & 16) || !held.owns_lock()) return in_turn(f);
+        const auto one = [&](int c) { f(c, *b[size_t(c)], k[size_t(c)]); };
+        crew->start(one);
+        CrewJoined joined{*crew};       // (one and f are this frame's)
+        ck(cudaSetDevice(b[0]->dev), "ds41 bulk device");
+        one(0);
+        crew->join();
     }
     BulkCard& before(int c) { return k[size_t((c + G - 1) % G)]; }
     void mark(const char* what) {
@@ -816,7 +828,7 @@ struct BulkStage {
         });
         mark("shared");
         host("launch");
-        aside([&] { each([&](int, CardBuf&, BulkCard& w) { wait_for(w.picked, "ds41 bulk picks"); }); });
+        aside([&] { in_turn([&](int, CardBuf&, BulkCard& w) { wait_for(w.picked, "ds41 bulk picks"); }); });
         host("picks");
         // Everything launched for the layer before is through: the page-locked lists are free.
         blob_at = blob_sent = 0;
@@ -894,7 +906,7 @@ struct BulkStage {
             ~Leave() { if (l.owns_lock()) l.unlock(); }
         } leave{held};
         begin(chunk.kept(sp.lo));
-        errand->watch_us = chunk.rows <= BULK_WATCHED ? 20000 : 100;
+        crew->watch_us = errand->watch_us = chunk.rows <= BULK_WATCHED ? 20000 : 100;
         tally = {};
         names.clear(), mark_layer.clear(), layers.clear();
         host(nullptr);
@@ -987,8 +999,8 @@ struct BulkStage {
         const int all = tapped();
         if (seeds_sent) ck(cudaEventSynchronize(seeds_sent), "ds41 bulk: the seeds of the chunk before");   // (from the same page-locked rows)
         for (int i = 0; i < all; ++i) seeds[i] = {lane, pos0 + C - all + i};
-        // each card has those of the rows it keeps
-        each([&](int c, CardBuf& q, BulkCard& w) {
+        // each card has those of the rows it keeps (one card after another: the last line is the feeding card's stream)
+        in_turn([&](int c, CardBuf& q, BulkCard& w) {
             const int from = std::max(0, lo(c) - (C - all)), n = lo(c) + own(c) - (C - all) - from;
             if (c == feeds || n <= 0) return;
             const size_t at = size_t(from) * DS_TAP_W;
@@ -1087,6 +1099,12 @@ Bulk::Bulk(Runtime& rt, const BulkOption& o, const std::vector<CardBuf*>& cards)
         }
     impl_->picks.resize(size_t(NL) * NEXP);
     for (auto* s : impl_->all()) s->gate = &impl_->gate[s == impl_->second.get()];
+    for (auto* s : {impl_->first[0].get(), impl_->second.get()}) {
+        std::vector<int> devices;
+        for (const auto* q : s->b) devices.push_back(q->dev);
+        s->crew = std::make_shared<Crew>(1, int(devices.size()) - 1, [devices](int c) { ck(cudaSetDevice(devices[size_t(c)]), "ds41 bulk device"); });
+    }
+    for (auto& f : impl_->first) f->crew = impl_->first[0]->crew;
     const size_t C = size_t(o.rows);
     impl_->hand.resize(impl_->first.size() + 1);
     for (auto& h : impl_->hand) {

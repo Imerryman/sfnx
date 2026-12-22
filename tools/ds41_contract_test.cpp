@@ -1076,6 +1076,8 @@ void bulk_plan() {
         expect(o.cpu_least == 141 && o.cpu_each == 65 && o.cpu_row == 22.5, "other prices");
         for (const char* v : {"", "1,2", "1,2,3,4", "1,2,0", "a,b,c", "1,2,3x"}) setenv("FNX_DS41_BULK_CPU_US", v, 1), refuse([&] { with("2048", nullptr, nullptr); });
         unsetenv("FNX_DS41_BULK_CPU_US");
+        for (const char* v : {"-1", "32"}) setenv("FNX_DS41_BULK_QUICK", v, 1), refuse([&] { with("2048", nullptr, nullptr); });
+        unsetenv("FNX_DS41_BULK_QUICK");
         with(nullptr, nullptr, nullptr);
     }
     BulkPicks p;
