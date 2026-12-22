@@ -24,13 +24,15 @@ sign of life.
 |---|---|---|
 | `smoke` | 10 | both layouts load, answer, stop a reply and a long read, read six 73k prompts at once without a stall |
 | `exact` | 8 | windows ahead give plain windows' logits, byte for byte, with every expert in VRAM and with some in RAM |
-| `right` | 45 | sampled output with windows ahead is plain sampling's (`sample_test`); the front end when a client leaves in the middle of a reply or of a long read, when an engine process is killed, on a clean stop; the coding check's answers, thinking off and on, on both layouts |
+| `right` | 45 | the logits against llama.cpp's; lanes together against each alone, also while the pools lend; four minutes of mixed traffic; sampled output with windows ahead against plain sampling (`sample_test`); the front end when a client leaves in the middle of a reply or of a long read, when an engine process is killed, on a clean stop; the coding check's answers, thinking off and on, on both layouts |
 | `six` | 42 | the recommended six cards against four: one stream, conversations taking turns, short prompts, agent turns, 2 to 6 streams, long conversations, 73k prompts alone, beside a decoding lane and six at once |
 | `options` | 30 | the first stage's other settings, one at a time |
 | `eight` | 35 | below |
 
-`exact` and `right` pass or fail (the run's exit code; the answers are for reading). `--only LAYOUT,...` after the plan runs part of one. One run at a time in the queue where
-the cards are shared: a plan holds them from its first load to its last.
+`exact` and `right` pass or fail (the run's exit code; the coding answers are for reading). `--only LAYOUT,...` after the
+plan runs part of it. A plan holds the cards from its first load to its last: where they are shared, one run in the queue
+at a time. `right` wants llama.cpp's references in the tree, `ref/lgr/llama_cuda_code1.lgr` and `_edit1.lgr` (made with
+`ref/fnx_logref`, docs/verification.md).
 
 Greedy answers (`edit1`, `code1`) should be the same between layouts for most of their length: the sums between cards are
 rounded to 16 bits in another order, so two near-equal tokens can swap. Sampled answers part early, also between the same
@@ -72,4 +74,5 @@ layout name others). Nothing else changes: same settings, same tests.
 Not an even split. The last stage also runs the head and every lane's draft calls, about 5 ms a window with six lanes
 decoding, so by the six cards' timings the two are even near 30 for decoding and near 25 for long prompts; at 24 / 24 six
 lanes would gain next to nothing over six cards. `plans/eight.json` tries 28, 26 and 30, and 28 without windows ahead.
-With 2 x 32 + 2 x 16 GB a stage, every expert fits at any of them.
+With 2 x 32 + 2 x 16 GB a stage, every expert fits at any of them. The draft calls go lane by lane, one after another
+(`BatchDecoder::draft_next`); one call for every lane of a window would take most of those 5 ms off the last stage.
