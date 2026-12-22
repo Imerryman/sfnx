@@ -1058,6 +1058,25 @@ void bulk_plan() {
             expect(std::all_of(got.begin(), got.end(), [](int n) { return n == 1; }), "every pick once");
         }
     }
+    {   // an expert of a row or three costs its read whoever has it: none of those are copied, and of the busy ones as many as shorten the wait
+        std::vector<int> count(NEXP, 0);
+        const auto none = [](int) { return false; };
+        BulkCost c;
+        c.cpu_share = 1, c.least_us = 141, c.each_us = 65, c.row_us = 22.5;
+        for (int e = 0; e < 80; ++e) count[size_t(e)] = 1 + e % 3;
+        expect(bulk_split(count, none, c, 1).copied.empty(), "a copy that RAM has no time for");
+        for (int e = 0; e < 6; ++e) count[size_t(e) * 7] = 40;
+        const auto d = bulk_split(count, none, c, 1);
+        const double all = double(d.copied.size() + d.cpu.size()) * c.least_us;
+        expect(d.copied.size() >= 4 && d.copied.size() <= 6 && d.copied[0] == 0 && std::max(d.copy_us, d.cpu_us) <= std::max(all, 6 * c.copy_us), "the busy experts copied");
+        expect(c.cpu_us(1) == c.least_us && c.cpu_us(3) == c.least_us && c.cpu_us(10) == 290, "the pool's prices");
+        setenv("FNX_DS41_BULK_CPU_US", "141,65,22.5", 1);
+        const auto o = with("2048", nullptr, nullptr);
+        expect(o.cpu_least == 141 && o.cpu_each == 65 && o.cpu_row == 22.5, "other prices");
+        for (const char* v : {"", "1,2", "1,2,3,4", "1,2,0", "a,b,c", "1,2,3x"}) setenv("FNX_DS41_BULK_CPU_US", v, 1), refuse([&] { with("2048", nullptr, nullptr); });
+        unsetenv("FNX_DS41_BULK_CPU_US");
+        with(nullptr, nullptr, nullptr);
+    }
     BulkPicks p;
     const int wrong[TOPK] = {0, 1, 2, 3, 4, NEXP};
     refuse([&] { p.set(wrong, 1); });

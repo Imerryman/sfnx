@@ -304,6 +304,13 @@ struct BulkStage {
         stamped.clear();
     }
     int piece = 0;                      // BulkOption::beside
+    BulkCost prices;
+    int copying = 1;
+    void set(const BulkOption& o) {     // what may differ from one read to the next
+        copying = o.copy, ordered = o.ordered, piece = o.beside;
+        prices.least_us = o.cpu_least, prices.each_us = o.cpu_each, prices.row_us = o.cpu_row;
+        timing = int(env_int("FNX_DS41_BULK_TIMING", 0)), tensor_attention = env_int("FNX_DS41_BULK_ATTN", 1) != 0, sum32 = env_int("FNX_DS41_BULK_SUM32", 0) != 0;
+    }
     // Two chunks on their way through the stage at once: called with a layer before the chunk's rows go into the lane's rings there, and once
     // they have.
     std::function<void(int)> before_rows, rows_in_place;
@@ -314,7 +321,7 @@ struct BulkStage {
           // the draft's rows, a prompt's last, mostly on the card that feeds it
           shift(sp.head && r.plan.draft.enabled() ? (2 * sp.ncard - 1 - (r.plan.draft.tap_card - sp.card0)) % sp.ncard : 0), pool(pool_direct(r)),
           all_picks(size_t(NL) * NEXP) {
-        timing = int(env_int("FNX_DS41_BULK_TIMING", 0)), tensor_attention = env_int("FNX_DS41_BULK_ATTN", 1) != 0, sum32 = env_int("FNX_DS41_BULK_SUM32", 0) != 0;
+        set(o);
         for (int c = 0; c < G; ++c) {
             auto* q = all[size_t(sp.card0 + c)];
             b.push_back(q);
@@ -767,7 +774,7 @@ struct BulkStage {
         for (int e = 0; e < NEXP; ++e) all_picks[size_t(l) * NEXP + size_t(e)] += uint32_t(picks.count[size_t(e)]);
         const auto in_vram = [&](int e) { return pool_has(rt, l, e); };
         log_picks(l, pos0, C, topi, in_vram);
-        BulkCost cost;
+        BulkCost cost = prices;
         cost.copy_us = pool.pinned ? 3.0 * FFB * UNIT / (double(G) / 2 * 11.8e3) : 1e12;   // two cards share a link of 11.8 GB/s
         cost.cpu_share = cpu_share;
         auto split = bulk_split(picks.count, in_vram, cost, pool.pinned ? copying : 0);
@@ -828,7 +835,6 @@ struct BulkStage {
     }
 
     // ---- a chunk
-    int copying = 1;
     void run(const Hand& h, bool first_stage) {
         held = std::unique_lock<std::mutex>(*gate);
         struct Leave {
@@ -1027,7 +1033,7 @@ Bulk::Bulk(Runtime& rt, const BulkOption& o, const std::vector<CardBuf*>& cards)
             for (auto& f : impl_->first) f->k[c].boundaries = s;
         }
     impl_->picks.resize(size_t(NL) * NEXP);
-    for (auto* s : impl_->all()) s->copying = o.copy, s->ordered = o.ordered, s->piece = o.beside, s->gate = &impl_->gate[s == impl_->second.get()];
+    for (auto* s : impl_->all()) s->gate = &impl_->gate[s == impl_->second.get()];
     const size_t C = size_t(o.rows);
     impl_->hand.resize(impl_->first.size() + 1);
     for (auto& h : impl_->hand) {
@@ -1046,6 +1052,9 @@ Bulk::Bulk(Runtime& rt, const BulkOption& o, const std::vector<CardBuf*>& cards)
                  most >> 20);
 }
 Bulk::~Bulk() = default;
+void Bulk::settings(const BulkOption& o) {
+    for (auto* s : impl_->all()) s->set(o);
+}
 
 int Bulk::read(const Read& r) {
     auto& I = *impl_;

@@ -35,6 +35,7 @@ public:
         // launched and settled before it returns. false: nothing to do just now. Null: the read has the cards to itself.
         std::function<bool()> beside;
     };
+    void settings(const BulkOption&);   // for the reads to come: all but the rows and the chunks at once, which have their room
     // The lane's state is then what the same rows leave through windows (to rounding), on the cards when this returns. How many rows. When
     // go_on stopped it short, rows whose layers were left out by their distance from the end planned are only good for reading on to there.
     int read(const Read&);
