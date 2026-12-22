@@ -237,7 +237,7 @@ def main():
     ap.add_argument("--label", default="std")
     ap.add_argument("--model")
     ap.add_argument("--think", default="high", help="none, low, high, max: as the client asks for it")
-    ap.add_argument("--turns", type=int, default=12)
+    ap.add_argument("--turns", type=int, default=12, help="of an agent alone; where several work, of the first to end twice as many")
     ap.add_argument("--most", type=int, default=1000, help="tokens a reply may have")
     ap.add_argument("--temp", type=float, default=0.6)
     ap.add_argument("--top-p", type=float, default=0.95)
@@ -257,16 +257,17 @@ def main():
     failed, yielded = 0, False
 
     def play(phase, plan, until=None):   # plan: {session: turns}; until: an event that ends the others' turns
-        rows, lock = [], threading.Lock()
+        rows, lock, ended = [], threading.Lock(), threading.Event()   # (ended: one is through; what the others do from there on tells nothing)
 
         def go(name, n):
             k = 0
-            while (k < n if until is None or name == "c" else not until.is_set() or k < 2):
+            while (k < n and not ended.is_set() if until is None or name == "c" else not until.is_set() or k < 2):
                 r = s[name].turn(phase)
                 with lock: rows.append(r)
                 k += 1
                 if "error" in r: break
-            if until is not None and name == "c": until.set()   # whatever came of it: the others go on until then
+            if until is None: ended.set()
+            elif name == "c": until.set()   # whatever came of it: the others go on until then
         ts = [threading.Thread(target=go, args=x) for x in plan.items()]
         for x in ts: x.start()
         for x in ts: x.join()
@@ -302,9 +303,9 @@ def main():
         t0, mark, at, extra = time.monotonic(), log.stat().st_size if log and log.exists() else 0, time.time(), {}
         if p.startswith("open"): rows = play(p, {p[-1]: 1})
         elif p.startswith("one"): rows = play(p, {p[-1]: a.turns})
-        elif p == "two": rows = play(p, {"a": a.turns, "b": a.turns})
+        elif p == "two": rows = play(p, {"a": 2 * a.turns, "b": 2 * a.turns})
         elif p == "beside": rows = play(p, {"a": 0, "b": 0, "c": 1}, threading.Event())
-        elif p == "three": rows = play(p, {"a": a.turns, "b": a.turns, "c": a.turns})
+        elif p == "three": rows = play(p, {"a": 2 * a.turns, "b": 2 * a.turns, "c": 2 * a.turns})
         else: rows, extra = fan(p, int(p[3:]))
         ok, bad = [r for r in rows if "error" not in r], [r for r in rows if "error" in r]
         failed += len(bad)
