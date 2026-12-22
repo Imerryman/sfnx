@@ -289,13 +289,19 @@
    "serve": "sfnx-6card.json",
    "tests": [
     "picture"
-   ]
+   ],
+   "args": {
+    "--vision": null
+   }
   },
   "picture-four": {
    "cards": 4,
    "tests": [
     "picture"
-   ]
+   ],
+   "args": {
+    "--vision": null
+   }
   }
  }
 }

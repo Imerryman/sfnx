@@ -11,7 +11,7 @@ after another in one hold of the cards. An entry of the order may name its own t
   env, env2          settings on top of BASE for the first and the second process
   cpus, cpus2        their cores ("" : all; the second's default is its socket's 18-26,54-62)
   bin, bin2          other binaries than bin/sfnx, bin/sfnx_stage_f2
-  args    more engine arguments (a flag given here replaces BASE_ARGS' own)
+  args    more engine arguments (a flag given here replaces BASE_ARGS' own; null: a flag without a value)
   tests   this layout's own list
   serve   a config of the tree's serve/ (sfnx-6card.json): cards, split, settings and engine arguments as it has them, in
           place of BASE and BASE_ARGS; what else the layout names goes on top
@@ -103,7 +103,7 @@ def front_config(label, spec):
     last, args = spec.get("cards", 4) - 4, {**BASE_ARGS, **spec.get("args", {})}
     own = {} if "serve" in spec else {k: v for k, v in BASE.items() if k.startswith("FNX_")}
     files = ["--native", MODEL, "--mtp", DRAFT, "--draft-vocab", VOCAB]
-    cfg = dict(exe=spec.get("bin", "bin/sfnx"), args=files + [x for kv in args.items() for x in kv], cwd=str(TREE), env={**own, **spec.get("env", {})},
+    cfg = dict(exe=spec.get("bin", "bin/sfnx"), args=files + [x for kv in args.items() for x in kv if x is not None], cwd=str(TREE), env={**own, **spec.get("env", {})},
                gpu=[0, 1, 2, 3], log=str(OUT / f"{label}.engine.log"), lib_dirs=["/usr/local/cuda/bin", "/usr/local/cuda/lib64"],
                tokenizer="data/tokenizer", model_name="qfn", host="127.0.0.1", port=18290, giveway_new_tokens=True)
     if last:
@@ -139,7 +139,7 @@ class Engine:
             return
         cmd = [str(TREE / spec.get("bin", "bin/sfnx")), "--serve", "--native", MODEL, "--mtp", DRAFT, "--draft-vocab", VOCAB]
         for k, v in args.items():
-            cmd += [k, v]
+            cmd += [k] if v is None else [k, v]
         self.p = self.spawn("first", cmd, env, spec.get("cpus", ""), stdin=subprocess.PIPE, stdout=subprocess.PIPE)
         threading.Thread(target=self.read, daemon=True).start()
         while self.take(420)[1][0] != "READY":
