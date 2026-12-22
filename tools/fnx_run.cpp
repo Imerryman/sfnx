@@ -9,6 +9,7 @@
 // fnx_run MODEL.gguf spec REF.bin GEN.txt K [BAD%]  speculative windows of K perfect drafts from gen's output, BAD% of
 //                                             windows with one draft corrupted: the output must be gen's
 // fnx_run MODEL.gguf logits PROMPT.bin CONT.lgr T OUT.lgr  the prompt, then CONT.lgr's steps in windows of T: top-64s
+//                                             (more of the four after them: each prompt on a lane of its own, FNX_LANES)
 // fnx_run MODEL.gguf lanes_greedy REF.bin L N  L lanes decoding together (a row a lane) give each lane's greedy tokens alone
 // fnx_run MODEL.gguf lanes_decode DRAFT N RUN [RUN...]   each RUN (comma-separated prompts, a lane each) decoding its
 //                                             lanes together through batched windows with drafts, as the lab's bdecode,
@@ -1231,9 +1232,12 @@ extern "C" int fnx_run_cmd(fnx::Model* model, int argc, char** argv) {
     fnx::Engine e(m, (int) fnx::env_int("FNX_MAX_CTX", 4096),
                   (int) fnx::env_int("FNX_LANES", 1));
     if (mode == "logits") {
-        if (argc < 7) { std::fprintf(stderr, "logits needs PROMPT.bin CONT.lgr T OUT.lgr\n"); return 2; }
-        return run_logits(m, e, argv[3], argv[4], std::atoi(argv[5]), argv[6],
-                          fnx::env_flag("FNX_PREFILL"));
+        if (argc < 7 || (argc - 3) % 4) { std::fprintf(stderr, "logits needs PROMPT.bin CONT.lgr T OUT.lgr, once or more\n"); return 2; }
+        for (int a = 3; a < argc; a += 4) {
+            if (a > 3) e.use_lane(e.add_lane());
+            if (const int r = run_logits(m, e, argv[a], argv[a + 1], std::atoi(argv[a + 2]), argv[a + 3], fnx::env_flag("FNX_PREFILL"))) return r;
+        }
+        return 0;
     }
     if (mode == "mtp") {
         if (argc < 7) { std::fprintf(stderr, "mtp needs RT_DIR REF.bin N K\n"); return 2; }

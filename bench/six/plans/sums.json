@@ -1,0 +1,102 @@
+{
+ "about": "what the rounding of the sums between cards does to the logits: 3,000 steps of nine texts, every step's logits with fp32 sums (FNX_RING_F32=1), straight to every card (FNX_RING_DIRECT=1) and around the ring in fp16, six cards and four; ref/lgrcmp.py compares two of the .lgr files",
+ "order": [
+  "sums-f32",
+  "sums-direct",
+  "sums-ring",
+  "sums-f32-four",
+  "sums-ring-four"
+ ],
+ "layouts": {
+  "sums-f32": {
+   "cards": 6,
+   "split": 36,
+   "env": {
+    "FNX_ARENA": "1",
+    "FNX_PAR_CAPTURE": "1",
+    "FNX_RING_F32": "1",
+    "FNX_READ_TAIL": "15",
+    "FNX_AHEAD": "1",
+    "FNX_PREFILL": "1"
+   },
+   "env2": {
+    "FNX_ARENA": "1",
+    "FNX_PAR_CAPTURE": "1",
+    "FNX_RING_F32": "1"
+   },
+   "args": {
+    "--max-context": "8192",
+    "--batch": "9"
+   },
+   "nodraft": true,
+   "tool": "bin/fnx_run MODEL logits ref/code1.bin ref/lgr/llama_cuda_code1.lgr 5 /out/sums-f32-llama_cuda_code1.lgr ref/edit1.bin ref/lgr/llama_cuda_edit1.lgr 5 /out/sums-f32-llama_cuda_edit1.lgr ref/code1.bin ref/lgr/code1-7.lgr 5 /out/sums-f32-code1-7.lgr ref/code1.bin ref/lgr/code1-8.lgr 5 /out/sums-f32-code1-8.lgr ref/code1.bin ref/lgr/code1-9.lgr 5 /out/sums-f32-code1-9.lgr ref/prose2.bin ref/lgr/prose2-11.lgr 5 /out/sums-f32-prose2-11.lgr ref/prose2.bin ref/lgr/prose2-12.lgr 5 /out/sums-f32-prose2-12.lgr ref/prose2.bin ref/lgr/prose2-13.lgr 5 /out/sums-f32-prose2-13.lgr ref/prose1.bin ref/lgr/prose1-0.lgr 5 /out/sums-f32-prose1-0.lgr"
+  },
+  "sums-direct": {
+   "cards": 6,
+   "split": 36,
+   "env": {
+    "FNX_ARENA": "1",
+    "FNX_PAR_CAPTURE": "1",
+    "FNX_RING_DIRECT": "1",
+    "FNX_READ_TAIL": "15",
+    "FNX_AHEAD": "1",
+    "FNX_PREFILL": "1"
+   },
+   "env2": {
+    "FNX_ARENA": "1",
+    "FNX_PAR_CAPTURE": "1",
+    "FNX_RING_DIRECT": "1"
+   },
+   "args": {
+    "--max-context": "8192",
+    "--batch": "9"
+   },
+   "nodraft": true,
+   "tool": "bin/fnx_run MODEL logits ref/code1.bin ref/lgr/llama_cuda_code1.lgr 5 /out/sums-direct-llama_cuda_code1.lgr ref/edit1.bin ref/lgr/llama_cuda_edit1.lgr 5 /out/sums-direct-llama_cuda_edit1.lgr ref/code1.bin ref/lgr/code1-7.lgr 5 /out/sums-direct-code1-7.lgr ref/code1.bin ref/lgr/code1-8.lgr 5 /out/sums-direct-code1-8.lgr ref/code1.bin ref/lgr/code1-9.lgr 5 /out/sums-direct-code1-9.lgr ref/prose2.bin ref/lgr/prose2-11.lgr 5 /out/sums-direct-prose2-11.lgr ref/prose2.bin ref/lgr/prose2-12.lgr 5 /out/sums-direct-prose2-12.lgr ref/prose2.bin ref/lgr/prose2-13.lgr 5 /out/sums-direct-prose2-13.lgr ref/prose1.bin ref/lgr/prose1-0.lgr 5 /out/sums-direct-prose1-0.lgr"
+  },
+  "sums-ring": {
+   "cards": 6,
+   "split": 36,
+   "env": {
+    "FNX_ARENA": "1",
+    "FNX_PAR_CAPTURE": "1",
+    "FNX_READ_TAIL": "15",
+    "FNX_AHEAD": "1",
+    "FNX_PREFILL": "1"
+   },
+   "env2": {
+    "FNX_ARENA": "1",
+    "FNX_PAR_CAPTURE": "1"
+   },
+   "args": {
+    "--max-context": "8192",
+    "--batch": "9"
+   },
+   "nodraft": true,
+   "tool": "bin/fnx_run MODEL logits ref/code1.bin ref/lgr/llama_cuda_code1.lgr 5 /out/sums-ring-llama_cuda_code1.lgr ref/edit1.bin ref/lgr/llama_cuda_edit1.lgr 5 /out/sums-ring-llama_cuda_edit1.lgr ref/code1.bin ref/lgr/code1-7.lgr 5 /out/sums-ring-code1-7.lgr ref/code1.bin ref/lgr/code1-8.lgr 5 /out/sums-ring-code1-8.lgr ref/code1.bin ref/lgr/code1-9.lgr 5 /out/sums-ring-code1-9.lgr ref/prose2.bin ref/lgr/prose2-11.lgr 5 /out/sums-ring-prose2-11.lgr ref/prose2.bin ref/lgr/prose2-12.lgr 5 /out/sums-ring-prose2-12.lgr ref/prose2.bin ref/lgr/prose2-13.lgr 5 /out/sums-ring-prose2-13.lgr ref/prose1.bin ref/lgr/prose1-0.lgr 5 /out/sums-ring-prose1-0.lgr"
+  },
+  "sums-f32-four": {
+   "cards": 4,
+   "env": {
+    "FNX_PREFILL": "1",
+    "FNX_RING_F32": "1"
+   },
+   "args": {
+    "--max-context": "8192",
+    "--batch": "9"
+   },
+   "tool": "bin/fnx_run MODEL logits ref/code1.bin ref/lgr/llama_cuda_code1.lgr 5 /out/sums-f32-four-llama_cuda_code1.lgr ref/edit1.bin ref/lgr/llama_cuda_edit1.lgr 5 /out/sums-f32-four-llama_cuda_edit1.lgr ref/code1.bin ref/lgr/code1-7.lgr 5 /out/sums-f32-four-code1-7.lgr ref/code1.bin ref/lgr/code1-8.lgr 5 /out/sums-f32-four-code1-8.lgr ref/code1.bin ref/lgr/code1-9.lgr 5 /out/sums-f32-four-code1-9.lgr ref/prose2.bin ref/lgr/prose2-11.lgr 5 /out/sums-f32-four-prose2-11.lgr ref/prose2.bin ref/lgr/prose2-12.lgr 5 /out/sums-f32-four-prose2-12.lgr ref/prose2.bin ref/lgr/prose2-13.lgr 5 /out/sums-f32-four-prose2-13.lgr ref/prose1.bin ref/lgr/prose1-0.lgr 5 /out/sums-f32-four-prose1-0.lgr"
+  },
+  "sums-ring-four": {
+   "cards": 4,
+   "env": {
+    "FNX_PREFILL": "1"
+   },
+   "args": {
+    "--max-context": "8192",
+    "--batch": "9"
+   },
+   "tool": "bin/fnx_run MODEL logits ref/code1.bin ref/lgr/llama_cuda_code1.lgr 5 /out/sums-ring-four-llama_cuda_code1.lgr ref/edit1.bin ref/lgr/llama_cuda_edit1.lgr 5 /out/sums-ring-four-llama_cuda_edit1.lgr ref/code1.bin ref/lgr/code1-7.lgr 5 /out/sums-ring-four-code1-7.lgr ref/code1.bin ref/lgr/code1-8.lgr 5 /out/sums-ring-four-code1-8.lgr ref/code1.bin ref/lgr/code1-9.lgr 5 /out/sums-ring-four-code1-9.lgr ref/prose2.bin ref/lgr/prose2-11.lgr 5 /out/sums-ring-four-prose2-11.lgr ref/prose2.bin ref/lgr/prose2-12.lgr 5 /out/sums-ring-four-prose2-12.lgr ref/prose2.bin ref/lgr/prose2-13.lgr 5 /out/sums-ring-four-prose2-13.lgr ref/prose1.bin ref/lgr/prose1-0.lgr 5 /out/sums-ring-four-prose1-0.lgr"
+  }
+ }
+}
