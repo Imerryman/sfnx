@@ -471,6 +471,9 @@ void Engine::embed_token(int tok, int cell, float* out) const {
     if (tok >= IMAGE_TOK) {
         for (const Image& im : lanes_[(size_t) cur_].images)
             if (cell >= im.cell && cell < im.cell + im.n) {
+                // the last of two processes has a picture's cells without their rows (PK_IMAGES): its draft layer, which only
+                // proposes tokens, reads the model's image token there
+                if (!im.rows && remote_prev()) return embed_token((int) m_.ple_image, cell, out);
                 if (!im.rows) break;
                 std::memcpy(out, im.rows + (size_t) (cell - im.cell) * N, N * sizeof(float));
                 return;
