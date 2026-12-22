@@ -5,8 +5,11 @@
 // core it is given: run it only with the box to itself (a test window: remote.sh --kind bench), never beside prod.
 //   bin/cpu_pool_bench [--shape ds41|nano|both] [--rows 1,2,4,8,16] [--experts 1,2,4,6,8] [--slots N] [--nodes 0,1]
 //                      [--threads N] [--reps N] [--spin-us N] [--gu-split N] [--dn-rows N] [--pf N] [--no-calib]
-//                      [--no-mailbox]
+//                      [--no-mailbox] [--pack8] [--warm US]
 //   --nodes: the arena's parts (default: every node this process may take memory from and run on)
+//   --pack8: eight rows' blocks together, as DeepSeek's frozen experts are kept (FNX_DS41_CPU_PACK8)
+//   --slots 2 or so: the weights stay in L3, against RAM's time at the default
+//   --warm US: each call's experts guessed right US microseconds before it (CpuPool::warm)
 //   --threads: threads a part (default: one a physical core; part 0's count includes the calling thread)
 #include <pthread.h>
 #include <sched.h>
@@ -55,7 +58,8 @@ struct Args {
     std::string shape = "both";
     std::vector<int> rows = {1, 2, 4, 8, 16}, experts = {1, 2, 4, 6, 8}, nodes;
     int slots = 0, threads = 0, reps = 40, spin_us = 20000, gu_split = 0, dn_rows = 0, pf = 512;
-    bool calib = true, mailbox = true;
+    bool calib = true, mailbox = true, pack8 = false;
+    int warm = 0;
 };
 
 Args parse(int argc, char** argv) {
@@ -84,6 +88,8 @@ Args parse(int argc, char** argv) {
         else if (k == "--pf") a.pf = num();
         else if (k == "--no-calib") a.calib = false;
         else if (k == "--no-mailbox") a.mailbox = false;
+        else if (k == "--pack8") a.pack8 = true;
+        else if (k == "--warm") a.warm = num();
         else throw std::runtime_error("unknown argument " + k + " (usage at the top of tools/cpu_pool_bench.cpp)");
     }
     if (a.shape != "ds41" && a.shape != "nano" && a.shape != "both") throw std::runtime_error("--shape ds41, nano or both");
@@ -115,7 +121,9 @@ void bench_shape(const char* name, const ExpertShape& s, float lim, const Args& 
     std::printf("\n== %s: %.1f MB an expert, %d cold slots (%.2f GB), parts on nodes", name, per_expert / 1e6, slots, slots * per_expert / 1e9);
     for (int n : nodes) std::printf(" %d", n);
     std::printf("\n");
-    NumaArena A(s, nodes, {slots});
+    AllocOpts packed;
+    packed.pack8 = a.pack8;
+    NumaArena A(s, nodes, {slots}, packed);
     {
         uint32_t st = 7;
         std::vector<uint8_t> g, u, d;
@@ -139,8 +147,8 @@ void bench_shape(const char* name, const ExpertShape& s, float lim, const Args& 
     po.dn_rows = a.dn_rows;
     po.pf = a.pf;
     po.caller_cpu = topo.node_cores(A.node(0))[0].cpus[0];
+    CpuPool pool(A, po);   // (before this thread is pinned: the pool takes its workers' CPUs from the ones its caller may use)
     pin_self(po.caller_cpu);
-    CpuPool pool(A, po);
     std::printf("%s", pool.describe().c_str());
     // a fixed input: MB_ROWS q8_1 rows
     const size_t qr = (size_t) s.kb() * 36;
@@ -180,6 +188,10 @@ void bench_shape(const char* name, const ExpertShape& s, float lim, const Args& 
         b.lim = lim;
         for (int p = 0; p < A.parts(); ++p) b.out[p] = out.data() + (size_t) p * MB_ROWS * s.n_out;
         b.out_stride = (size_t) s.n_out;
+        if (a.warm) {
+            pool.warm(0, slot.data(), ne);
+            for (const double w0 = now_us(); now_us() - w0 < a.warm;) {}
+        }
         const double t0 = now_us();
         pool.run(b);
         return now_us() - t0;

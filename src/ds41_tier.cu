@@ -6,16 +6,19 @@
 #include "ds41_phase_report.hpp"
 #include "ds41_migration_cuda.cuh"
 #include "ds41_adapt.hpp"
+#include "ds41_guess.hpp"
 #include "cpu_pool.hpp"
 #include "expert_tier.hpp"
 #include "tier_kernels.cuh"
 #include "env.hpp"
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cstring>
 #include <cstdio>
 #include <exception>
+#include <mutex>
 #include <sstream>
 #include <fstream>
 
@@ -160,6 +163,14 @@ struct CpuTier {
         unsigned long long *stats = nullptr, *ls = nullptr;
         std::vector<unsigned long long> last;
         std::array<unsigned long long, tier::S_N> last_gpu{};
+        // FNX_DS41_HINT: the line the lead writes, its scratch, and each layer's norm over the one's before
+        Hint *hint = nullptr, *hint_gpu = nullptr;
+        float *hint_logits = nullptr, *hint_ratio = nullptr;
+        unsigned* hint_counter = nullptr;
+        uint32_t hint_seen = 0;       // the service's
+    };
+    struct HintScore {
+        std::atomic<uint64_t> calls{0}, asked{0}, named{0}, right[Hint::MOST] = {};   // right[k]: by the first k + 1 named
     };
     Runtime& rt;
     std::unique_ptr<cpu::NumaArena> arena;
@@ -185,14 +196,23 @@ struct CpuTier {
     cpu::MbService::Stats last_trace{};
     uint64_t trace_epoch = 0, trace_begin = 0;
     unsigned long long limit=0;
+    std::mutex log_mutex;              // the engine's thread and the service's write it
+    std::atomic<std::FILE*> request_log{nullptr};
+    std::unique_ptr<ExpertGuess> guess;   // FNX_DS41_WARM; the service's callbacks use it
+    std::atomic<int> warm{0};             // the present Engine's: experts guessed a layer
+    std::atomic<int> hint{0};             // the present Engine's
+    std::array<Hint, NL> hinted{};        // the service's: the last one it read, by layer
+    HintScore score;
     explicit CpuTier(Runtime& r):rt(r){}
     ~CpuTier() {
         residency.reset();
         service.reset();
+        if (request_log) std::fclose(request_log);
         pool.reset();
         for (auto& s : stage) {
             if (s.heat && cudaSetDevice(s.heat_dev) == cudaSuccess) cudaFree(s.heat);
             if (s.box) cudaFreeHost(s.box);
+            if (s.hint) cudaFreeHost(s.hint);
         }
     }
     void start(){std::vector<cpu::MbService::Box> boxes;for(auto& s:stage)boxes.push_back({s.box,s.L});service=std::make_unique<cpu::MbService>(*pool,boxes,so);}
@@ -241,6 +261,10 @@ std::shared_ptr<CpuTier> pool_load(Runtime& rt,const Gguf& g,bool pack8){
     t->stage.resize(rt.plan.model.stages.size());
     for(auto& s:t->stage){s.L={N,N,t->arena->parts(),po.max_ent,64};if(rt.prompt_rows>cpu::MB_ROWS||!s.L.ok())throw std::runtime_error("ds41 pool: mailbox smaller than window");ck(cudaHostAlloc(&s.box,s.L.bytes(),cudaHostAllocPortable|cudaHostAllocMapped),"ds41 mailbox");std::memset(s.box,0,s.L.bytes());s.last.resize(NL*tier::L_N);}
     std::fprintf(stderr, "ds41 pool: prompt_rows=%d max_picks=%d max_entries=%d\n",rt.prompt_rows,po.max_rows,po.max_ent);
+    for (auto& s : t->stage) {
+        ck(cudaHostAlloc(&s.hint, sizeof(Hint), cudaHostAllocPortable | cudaHostAllocMapped), "ds41 pool hints");
+        *s.hint = {};
+    }
     if (admit) {
         t->admission = std::make_unique<tier::Admission>(rt.plan.resident, ho);
         t->heat_sum.resize(migration_entries);
@@ -250,6 +274,71 @@ std::shared_ptr<CpuTier> pool_load(Runtime& rt,const Gguf& g,bool pack8){
     const auto timing = env_int("FNX_DS41_ADMISSION_TIMING", 0);
     if (timing != 0 && timing != 1) throw std::runtime_error("FNX_DS41_ADMISSION_TIMING: 0 or 1");
     t->timing = timing != 0;
+    t->guess = std::make_unique<ExpertGuess>(NL, NEXP, VOCAB, ExpertGuess::Weights{});
+    // `first`: a hint's experts, taken before the guesser's
+    const auto warm_layer = [p = t.get()](uint32_t tag, int layer, const Hint* first) {
+        const int most = p->warm.load(std::memory_order_relaxed);
+        if (!most || layer >= p->rt.plan.model.stages.back().hi) return;
+        const auto slot = [&](int x) {
+            return x < NEXP ? p->arena->slot_of(layer, x) : -1;
+        };
+        int e[2 * cpu::CpuPool::WARM_MAX], n = 0;
+        if (first)
+            for (int i = 0; i < std::min<int>(first->n, Hint::MOST) && n < most; ++i)
+                if (slot(first->expert[i]) >= 0) e[n++] = first->expert[i];
+        if (n < most) n += p->guess->guess(tag, layer, most - n, e + n, [&](int x) { return slot(x) >= 0 && std::find(e, e + n, x) == e + n; });
+        for (int i = 0; i < n; ++i) e[i] = slot(e[i]);
+        if (n) p->pool->warm(layer, e, n);
+    };
+    const auto read_hints = [p = t.get(), warm_layer] {
+        for (auto& s : p->stage) {
+            const uint32_t seq = __atomic_load_n(&s.hint->seq, __ATOMIC_ACQUIRE);
+            if (seq == s.hint_seen) continue;
+            s.hint_seen = seq;
+            const int layer = int(seq % 64);
+            if (layer >= NL) continue;
+            auto& h = p->hinted[size_t(layer)];
+            std::memcpy(&h, s.hint, sizeof h);
+            h.seq = seq;
+            warm_layer(seq / 64, layer, &h);
+        }
+    };
+    t->so.idle = [p = t.get(), warm_layer, read_hints] {
+        if (p->hint.load(std::memory_order_relaxed)) read_hints();
+        if (!p->warm.load(std::memory_order_relaxed)) return;
+        if (const uint32_t tag = p->guess->fresh()) warm_layer(tag, 0, nullptr);
+    };
+    t->so.after = [p = t.get(), warm_layer](uint32_t seq, int layer, const cpu::MbEnt* ent, int nent) {
+        const bool hints = p->hint.load(std::memory_order_relaxed);
+        if (const auto& h = p->hinted[size_t(layer)]; hints && h.seq == seq) {
+            auto& sc = p->score;
+            sc.calls.fetch_add(1, std::memory_order_relaxed);
+            sc.asked.fetch_add(uint64_t(nent), std::memory_order_relaxed);
+            const int n = std::min<int>(h.n, Hint::MOST);
+            sc.named.fetch_add(uint64_t(n), std::memory_order_relaxed);
+            for (int i = 0, right = 0; i < Hint::MOST; ++i) {
+                right += i < n && std::any_of(ent, ent + nent, [&](const cpu::MbEnt& e) { return e.expert == h.expert[i]; });
+                sc.right[i].fetch_add(uint64_t(right), std::memory_order_relaxed);
+            }
+        }
+        if (p->warm.load(std::memory_order_relaxed)) {
+            p->guess->learn(seq / 64, layer, ent, nent);
+            // the next layer's hint is there already or comes while the pool is idle; a stage's first layer has none
+            const auto& stages = p->rt.plan.model.stages;
+            const bool none = std::any_of(stages.begin(), stages.end(), [&](const StagePlan& st) { return st.lo == layer + 1; });
+            if (!hints || none) warm_layer(seq / 64, layer + 1, nullptr);
+        }
+        if (!p->request_log.load(std::memory_order_relaxed)) return;
+        std::lock_guard<std::mutex> lock(p->log_mutex);
+        if (!p->request_log || p->warming) return;
+        std::fprintf(p->request_log, "R %u %d", seq / 64, layer);
+        for (int i = 0; i < nent; ++i) {
+            unsigned rows = 0;
+            for (int k = 0; k < ent[i].n; ++k) rows |= 1u << ent[i].row[k];
+            std::fprintf(p->request_log, " %d:%x", int(ent[i].expert), rows);
+        }
+        std::fputc('\n', p->request_log);
+    };
     t->start();return t;
 }
 size_t pool_mailbox_bytes(const Runtime& rt){size_t bytes=0;if(rt.cpu_tier)for(const auto& s:rt.cpu_tier->stage)bytes+=s.L.bytes();return bytes;}
@@ -272,6 +361,22 @@ void pool_attach(CardBuf& b){auto& t=*b.runtime->cpu_tier;
         Migration::check_card(t.rt.plan, b.logical, t.rt.loader->cards[b.logical]);
     }
     // New Engines restart the mailbox tags and hit counters. The model retains its placement and heat.
+    if (b.logical == 0) {
+        const char* path = std::getenv("FNX_DS41_REQUEST_LOG");
+        std::lock_guard<std::mutex> lock(t.log_mutex);
+        if (t.request_log) std::fclose(t.request_log);
+        t.request_log = path ? std::fopen(path, "a") : nullptr;
+        if (path && !t.request_log) throw std::runtime_error(std::string("FNX_DS41_REQUEST_LOG: cannot write ") + path);
+        const auto warm = env_int("FNX_DS41_WARM", 0);
+        if (warm < 0 || warm > cpu::CpuPool::WARM_MAX) throw std::runtime_error("FNX_DS41_WARM: 0 to 8 experts a layer");
+        const auto hint = env_int("FNX_DS41_HINT", 0);
+        if (hint < 0 || hint > 2) throw std::runtime_error("FNX_DS41_HINT: 0, 1 or 2");
+        t.guess->restart();
+        t.warm = int(warm);
+        t.hint = int(hint);
+        t.score.calls = t.score.asked = t.score.named = 0;
+        for (auto& r : t.score.right) r = 0;
+    }
     if (b.logical == 0 && t.cards[0]) {
         pool_restart(*b.runtime);
         t.warming = false;
@@ -284,6 +389,24 @@ void pool_attach(CardBuf& b){auto& t=*b.runtime->cpu_tier;
     s.lead = &b;
     ck(cudaSetDevice(b.dev), "ds41 pool attach device");
     ck(cudaHostGetDevicePointer(&s.gpu, s.box, 0), "ds41 mailbox map");
+    if (t.hint) {
+        const auto& st = t.rt.plan.model.stages[si];
+        ck(cudaHostGetDevicePointer(&s.hint_gpu, s.hint, 0), "ds41 hint map");
+        s.hint_logits = dalloc<float>(size_t(t.rt.prompt_rows) * NEXP);
+        s.hint_counter = dalloc<unsigned>(1);
+        s.hint_ratio = dalloc<float>(size_t(NL) * N);
+        std::vector<float> norm(N), before(N);
+        for (int l = st.lo; l < st.hi; ++l) {
+            const auto& w = *b.weights.at("blk." + std::to_string(l) + ".ffn_norm.weight");
+            ck(cudaMemcpy(norm.data(), w.p, N * sizeof(float), cudaMemcpyDeviceToHost), "ds41 hint norm");
+            std::vector<float> ratio(N, 1.f);
+            if (l > st.lo)
+                for (int i = 0; i < N; ++i)
+                    if (std::abs(before[i]) > 1e-6f) ratio[i] = norm[i] / before[i];
+            ck(cudaMemcpy(s.hint_ratio + size_t(l) * N, ratio.data(), N * sizeof(float), cudaMemcpyHostToDevice), "ds41 hint ratio");
+            before = norm;
+        }
+    }
     if (!s.heat) {
         unsigned* heat = nullptr;
         ck(cudaMalloc(&heat, heat_bytes), "ds41 pool heat allocation");
@@ -317,6 +440,17 @@ void pool_record(CardBuf& b,int l,int T){auto& t=*b.runtime->cpu_tier;auto& s=t.
 void pool_wait(CardBuf& b,int l,int T){auto& t=*b.runtime->cpu_tier;auto& s=t.stage[t.rt.plan.model.cards[b.logical].stage];const bool lead=s.lead==&b;if(!lead&&!t.rt.sum_first)return;
     tier::CallDev c;c.box=s.gpu;c.L=s.L;c.ctl=b.ctl;c.call=l;c.layer=l;c.nent=b.ncpu;if(lead){c.stats=s.stats;c.lstats=s.ls+l*tier::L_N;}   // counted once
     tier::k_tier_wait_add<<<tier::WAIT_BLOCKS,tier::WAIT_THREADS,0,b.st>>>(c,T,b.bo,N,b.err,t.limit);}
+void pool_hint(CardBuf& b, int l, int T) {
+    auto& t = *b.runtime->cpu_tier;
+    const auto& p = t.rt.plan.model;
+    const auto si = p.cards[b.logical].stage;
+    auto& s = t.stage[si];
+    const int next = l + 1, mode = t.hint;
+    if (!mode || s.lead != &b || next >= p.stages[si].hi) return;
+    const auto tensor = [&](const char* name) { return (const float*) b.weights.at("blk." + std::to_string(next) + name)->p; };
+    route_hint({tensor(".ffn_gate_inp.weight"), tensor(".exp_probs_b.bias"), p.expert_scale, b.ec.slot_of + next * NEXP}, mode == 2 ? s.hint_ratio + size_t(next) * N : nullptr,
+               b.x, s.hint_logits, s.hint_counter, (unsigned*) (b.ctl + 1), s.hint_gpu, next, T, b.st2);
+}
 
 namespace {
 void set_stage_heat_pause(CpuTier& t, bool pause) {
@@ -423,7 +557,12 @@ void pool_restart(Runtime& rt) {
     if (!rt.cpu_tier) return;
     auto& t = *rt.cpu_tier;
     t.service.reset();
-    for (auto& s : t.stage) std::memset(s.box, 0, s.L.bytes());
+    t.hinted = {};
+    for (auto& s : t.stage) {
+        *s.hint = {};
+        s.hint_seen = 0;
+        std::memset(s.box, 0, s.L.bytes());
+    }
     t.start();
     t.last_service = {};
     ++t.trace_epoch;
@@ -439,6 +578,12 @@ std::string pool_stats(Runtime& rt, bool delta) {
         ck(cudaSetDevice(s.lead->dev), "pool stats device");
         ck(cudaMemcpy(dst, s.ls, count * sizeof(*dst), cudaMemcpyDeviceToHost), "pool stats");
     });
+    if (t.hint) {
+        const auto& sc = t.score;
+        line += "\nds41_hint_v1 mode=" + std::to_string(t.hint.load()) + " calls=" + std::to_string(sc.calls) + " asked=" + std::to_string(sc.asked) + " named=" + std::to_string(sc.named);
+        for (int k : {1, 2, 3, 4, 6, 8}) line += " right" + std::to_string(k) + "=" + std::to_string(sc.right[k - 1]);
+    }
+    if (t.warm) line += "\nds41_warm_v1 experts=" + std::to_string(t.warm.load()) + " read_mib=" + std::to_string(t.pool->warmed() >> 20);
     if (t.residency) {
         const auto& s = t.residency->stats();
         char text[160];
@@ -583,6 +728,17 @@ void pool_route_log(Runtime& rt, int rows, bool prompt) {
             if (now[i] != last[i]) std::fprintf(out, " %zu:%u", i, now[i] - last[i]), last[i] = now[i];
     }
     if (std::fputc('\n', out) == EOF || std::fflush(out)) throw std::runtime_error("FNX_DS41_ROUTE_LOG: write failed");
+}
+void pool_window(Runtime& rt, const int* ctl, const std::vector<int>& tokens, bool prompt) {
+    if (!rt.cpu_tier) return;
+    auto& t = *rt.cpu_tier;
+    if (t.warm.load(std::memory_order_relaxed)) t.guess->window(uint32_t(ctl[1]), tokens);
+    if (!t.request_log.load(std::memory_order_relaxed) || t.warming) return;
+    std::lock_guard<std::mutex> lock(t.log_mutex);
+    if (!t.request_log) return;
+    std::fprintf(t.request_log, "W %d %d %c", ctl[1], ctl[0], prompt ? 'P' : 'V');
+    for (const int id : tokens) std::fprintf(t.request_log, " %d", id);
+    std::fputc('\n', t.request_log);
 }
 RouteSnapshot pool_route_snapshot(const Runtime& rt) {
     if (!rt.cpu_tier || rt.cpu_tier->admission || rt.cpu_tier->migration || rt.cpu_tier->adapting || rt.cpu_tier->warming)

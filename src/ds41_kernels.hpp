@@ -128,6 +128,20 @@ inline int route_jobs_cap(int T, int topk = TOPK) { return T * topk; }
 void route(const RouteW& w, const float* x, const RouteOut& o, const Publish* pub, int T, cudaStream_t st, int nexp = NEXP,
            int topk = TOPK);
 
+// A guess at the cold experts layer `layer` will ask for, made while the one before it runs: its router (next: its weights, bias
+// and slots) over the rows x that layer routes by. The likeliest first, into page-locked memory the card maps; seq, tag x 64 +
+// layer, is stored last, and the host may find a line half replaced by the next: it guides reading ahead and nothing else. ratio
+// [N]: x's columns scaled first, by the next layer's norm over this one's. logits [T][NEXP], counter: its own (0 between calls).
+struct Hint {
+    static constexpr int MOST = 8;
+    uint32_t seq;
+    uint16_t layer, n, expert[MOST];
+    uint32_t pad[10];
+};
+static_assert(sizeof(Hint) == 64, "Hint: one cache line");
+void route_hint(const RouteW& next, const float* ratio, const float* x, float* logits, unsigned* counter, const unsigned* tag, Hint* out, int layer, int T,
+                cudaStream_t st);
+
 // ---------------------------------------------------------------- the routed experts (SPEC 6.2-6.3) on a card's FF slice
 // MXFP4 rows as the GGUF holds them (17 bytes a 32-value block): gate|up stacked [2 ffs][N / 32] (gate rows, then up
 // rows), down [N][ffs / 32]; expert e's matrix at ep[e] (ExpertCache's ep_gu / ep_dn row of the layer) or p + e * stride.

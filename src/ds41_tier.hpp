@@ -26,6 +26,14 @@ std::string pool_stats(Runtime&, bool since_last);
 // replaying residency policies offline; it reads the counters back and is not for timed runs.
 void pool_route_log(Runtime&, int rows, bool prompt);
 PoolPhaseSnapshot pool_phase_snapshot(Runtime&);
+// FNX_DS41_REQUEST_LOG=FILE (read when an Engine is made): "W tag position P|V tokens..." as a window's first stage is
+// launched and "R tag layer expert:rows..." (a bit a row) as the CPU gets each layer's cold experts. For scoring ways to
+// guess them; not for timed runs. FNX_DS41_WARM=K, also an Engine's: ds41_guess.hpp's guesses use the tokens too.
+// FNX_DS41_HINT=1 or 2, an Engine's (2: with the rows rescaled by the two layers' norms): beside layer l's experts the stage's lead
+// runs layer l + 1's router over layer l's rows (route_hint), and FNX_DS41_WARM's guesses are its picks first. With WARM=0 the hints
+// are only scored: pool_stats says how many of the experts named were asked for.
+void pool_hint(CardBuf&, int layer, int rows);
+void pool_window(Runtime&, const int* ctl, const std::vector<int>& tokens, bool prompt);   // before its first stage's part
 // FNX_DS41_ADAPT=1 (ds41_adapt.hpp). A Model loaded with it follows the traffic in every Engine made while the setting is
 // 1, and keeps the placement it has reached in one made while it is 0. No-ops for a Model loaded without it.
 void adapt_load(Runtime&);                                    // the cards' free slots, after the experts are in planes

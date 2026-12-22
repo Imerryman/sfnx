@@ -696,9 +696,67 @@ RouteRun route_run(const RouterW& rw, const std::vector<float>& x, int T, const 
     return r;
 }
 
+// The next layer's router over these rows (route_hint) against the same in double: the cold experts by how far their picks stand
+// above each row's first one not taken, the most first. Rows near a tie in the double sums are drawn again.
+void test_hint(Rng& g, const RouterW& rw) {
+    std::printf("a guess at the next layer's cold experts (route_hint)\n");
+    void* mem = nullptr;
+    cu(cudaHostAlloc(&mem, sizeof(K::Hint), cudaHostAllocPortable | cudaHostAllocMapped), "cudaHostAlloc (mapped)");
+    auto* out = static_cast<volatile K::Hint*>(mem);
+    std::memset(mem, 0, sizeof(K::Hint));
+    Dev<float> W(rw.W.size()), B(NEXP), Q(N), L((size_t) K::TMAX * NEXP);
+    Dev<int> SL(NEXP);
+    Dev<unsigned> CT(1), TG(1);
+    W.put(rw.W), B.put(rw.bias);
+    std::vector<int> slot(NEXP);
+    std::vector<float> ratio(N);
+    unsigned tag = 7;
+    bool same = true, head = true, clear = true;
+    int cold = 0;
+    for (int T : {1, 3, 5, 16, 32})
+        for (int scaled = 0; scaled < 2; ++scaled) {
+            for (int& v : slot) v = g.below(4) ? 1 : -1;
+            for (float& v : ratio) v = scaled ? g.uni(0.5f, 1.5f) : 1.f;
+            Dev<float> X((size_t) T * N);
+            std::vector<float> x((size_t) T * N);
+            for (float& v : x) v = g.normal();
+            X.put(x), Q.put(ratio), SL.put(slot), TG.put(&++tag, 1);
+            K::route_hint({W.p, B.p, SCALE, SL.p}, scaled ? Q.p : nullptr, X.p, L.p, CT.p, TG.p, static_cast<K::Hint*>(mem), 11, T, 0);
+            cu(cudaDeviceSynchronize(), "route_hint");
+            std::map<int, double> sure;
+            for (int t = 0; t < T; ++t) {
+                std::vector<std::pair<double, int>> v;
+                for (int e = 0; e < NEXP; ++e) {
+                    double s = 0;
+                    for (int i = 0; i < N; ++i) s += (double) rw.W[(size_t) e * N + i] * x[(size_t) t * N + i] * ratio[i];
+                    v.push_back({-(std::sqrt(s > 20 ? s : std::log1p(std::exp(s))) + rw.bias[e]), e});
+                }
+                std::partial_sort(v.begin(), v.begin() + TOPK + 1, v.end());
+                for (int k = 0; k < TOPK; ++k)
+                    if (slot[v[k].second] < 0) sure[v[k].second] += v[TOPK].first - v[k].first;
+            }
+            std::vector<std::pair<double, int>> best;
+            for (const auto& [e, m] : sure) best.push_back({-m, e});
+            std::sort(best.begin(), best.end());
+            const int n = std::min<int>((int) best.size(), K::Hint::MOST);
+            head &= out->seq == tag * 64 + 11 && out->layer == 11 && out->n == n;
+            for (int i = 0; i < n && i < out->n; ++i) {
+                const int e = out->expert[i];
+                same &= e == best[i].second || (sure.count(e) && std::fabs(sure[e] + best[i].first) < 1e-4);   // (or level with it)
+            }
+            clear &= CT.get()[0] == 0;
+            cold += n;
+        }
+    check(head, "hints: sequence, layer and count");
+    check(same && cold > 0, "hints: " + std::to_string(cold) + " cold experts in the order of the double sums");
+    check(clear, "hints: the block counter back at zero");
+    cudaFreeHost(mem);
+}
+
 void test_route(Rng& g) {
     std::printf("router (route) and the CPU pool's request\n");
     const RouterW rw = router_w(g);
+    test_hint(g, rw);
     Mailbox mb(64);
     for (int T : ROWS) {
         std::vector<float> x((size_t) T * N);

@@ -16,6 +16,7 @@
 // so a batch gives the same bits at any thread count and any entry order (src/cpu_mx_ref.hpp states them).
 #pragma once
 
+#include <functional>
 #include <atomic>
 #include <condition_variable>
 #include <cstddef>
@@ -79,6 +80,14 @@ public:
     // std::logic_error when another thread is in run() already
     // When requested, copy the dispatch counters before giving up ownership of the plan.
     uint32_t run(const Batch& b, Last* dispatch = nullptr);
+    // A guess at a coming batch: its experts' weights into each part's L3 while the pool has nothing to compute. Returns at
+    // once. Workers waiting for a batch read the weights a few microseconds' worth at a time, the first expert first, and
+    // drop what is left when a batch or another guess comes; one that has gone to sleep (spin_us) is not woken for it. It
+    // only reads the arena, so no result depends on it. From run()'s thread; slots the layer does not have, and any past
+    // WARM_MAX, are left out.
+    static constexpr int WARM_MAX = 8;
+    void warm(int layer, const int* slots, int n);
+    uint64_t warmed() const { return warmed_.load(std::memory_order_relaxed); }   // bytes read so
     const NumaArena& arena() const { return a_; }
     int parts() const { return (int) part_.size(); }
     int max_rows() const { return o_.max_rows; }
@@ -105,6 +114,15 @@ private:
     std::atomic<bool> quit_{false};
     std::atomic<bool> busy_{false};   // run() in progress
     std::atomic<bool> svc_claimed_{false};   // an MbService owns this pool
+    // The last guesses. A worker late for one finds its number gone from here or from the tickets, and takes nothing.
+    struct Warm {
+        std::atomic<uint32_t> gen{0};
+        std::atomic<int> layer{0}, n{0}, slot[WARM_MAX] = {};
+    };
+    Warm warm_[8];
+    uint32_t warm_gen_ = 0;
+    std::atomic<uint64_t> warmed_{0};
+    void warm_work(int p, uint32_t guess, uint32_t seen);
     void worker(int p, int cpu);
     void work(int p, uint32_t gen);
     void job(int p, int j);
@@ -141,6 +159,10 @@ struct SvcOpts {
     std::vector<float> lim;  // the activation's clamp by layer (one value: every layer)
     static constexpr size_t max_trace_calls = 4096;
     size_t trace_calls = 0;  // keep this many recent successful dispatches; zero disables the trace
+    // On the service's thread, each empty by default: `after` with a request once it is answered (what to expect next:
+    // CpuPool::warm), `idle` at every poll that finds none.
+    std::function<void(uint32_t seq, int layer, const MbEnt* ent, int nent)> after;
+    std::function<void()> idle;
 };
 class MbService {
 public:

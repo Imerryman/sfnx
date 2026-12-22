@@ -411,6 +411,7 @@ void Engine::stage_part(StageWin& w, int s) {
 #if FNX_DS41
     h_.ple = H.ple; // ds41 WP9d: select this ticket's Engram rows
     ds41::adapt_flip(*m_.ds41_rt, s, w.id);
+    if (s == 0) ds41::pool_window(*m_.ds41_rt, H.ctl, w.tokens, admission_prefill_);
 #endif
     h_.R0 = H.R0;
     auto part = [&](int c) {

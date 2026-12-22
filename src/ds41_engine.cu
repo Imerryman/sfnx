@@ -190,6 +190,7 @@ void layer_route(CardBuf& b,int l,int T,const ds41::Publish& pub){
     ck(cudaEventRecord(b.fork,b.st),"ds41 fork");ck(cudaStreamWaitEvent(b.st2,b.fork,0),"ds41 fork wait");
     // The gate view starts the loader's gate | up planes.
     ds41::shared_expert(qweight(weight(b,base+"ffn_gate_shexp.weight")),qweight(weight(b,base+"ffn_down_shexp.weight")),b.ffs,b.xq,p.clamp_shexp[l],b.shgu,b.shhq,b.shout,N,T,b.st2);ck(cudaEventRecord(b.join,b.st2),"ds41 shared done");
+    if(pool)ds41::pool_hint(b,l,T);   // on the side stream too, and nothing waits for it
     if(!pool)route_experts();
 }
 void layer_experts(CardBuf& b,int l,int T){

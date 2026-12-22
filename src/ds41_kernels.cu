@@ -406,6 +406,37 @@ struct RouteArgs {
 __device__ __forceinline__ bool in_vram(const int* slot_of, int e) { return !slot_of || slot_of[e] >= 0; }
 __device__ __forceinline__ float sqrt_softplus(float l) { return __fsqrt_rn(l > 20.0f ? l : log1pf(expf(l))); }
 
+// a row's K best experts by sqrt(softplus(logit)) + bias, a warp's work: their ids, the first term (their weight) and the sum
+template <int NE, int K>
+__device__ __forceinline__ void route_top(const float* logits, const float* bias, int lane, int* ids, float* sv, float* vv) {
+    float s[NE / 32], v[NE / 32];
+#pragma unroll
+    for (int i = 0; i < NE / 32; ++i) {
+        const int e = lane + 32 * i;
+        s[i] = sqrt_softplus(__ldcg(logits + e));
+        v[i] = s[i] + bias[e];
+    }
+    unsigned taken = 0;
+#pragma unroll 1
+    for (int k = 0; k < K; ++k) {
+        float bv = 0.0f, bs = 0.0f;
+        int bi = NE;
+#pragma unroll
+        for (int i = 0; i < NE / 32; ++i)
+            if (!(taken >> i & 1u) && (bi == NE || v[i] > bv)) bv = v[i], bs = s[i], bi = lane + 32 * i;
+#pragma unroll
+        for (int o = 16; o; o >>= 1) {
+            const float ov = __shfl_xor_sync(FULL, bv, o), os = __shfl_xor_sync(FULL, bs, o);
+            const int oi = __shfl_xor_sync(FULL, bi, o);
+            if (ov > bv || (ov == bv && oi < bi)) bv = ov, bs = os, bi = oi;
+        }
+        if ((bi & 31) == lane) taken |= 1u << (bi >> 5);
+        ids[k] = bi;
+        sv[k] = bs;
+        vv[k] = bv;
+    }
+}
+
 // the last block: the selection (a warp a row), the picks' places among their expert's picks (in pick order), the jobs
 // and the entries, the request
 template <int NE, int TK>
@@ -420,33 +451,9 @@ __device__ void route_block(const RouteArgs& a) {
     __shared__ uint32_t seq;
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, T = a.T, P = T * TK;
     for (int t = warp; t < T; t += RT_THREADS / 32) {
-        float s[NE / 32], v[NE / 32];
-#pragma unroll
-        for (int i = 0; i < NE / 32; ++i) {
-            const int e = lane + 32 * i;
-            s[i] = sqrt_softplus(__ldcg(a.logits + (size_t) t * NE + e));
-            v[i] = s[i] + a.bias[e];
-        }
-        unsigned taken = 0;
         int ids[TK];
-        float sv[TK];
-#pragma unroll 1
-        for (int k = 0; k < TK; ++k) {
-            float bv = 0.0f, bs = 0.0f;
-            int bi = NE;
-#pragma unroll
-            for (int i = 0; i < NE / 32; ++i)
-                if (!(taken >> i & 1u) && (bi == NE || v[i] > bv)) bv = v[i], bs = s[i], bi = lane + 32 * i;
-#pragma unroll
-            for (int o = 16; o; o >>= 1) {
-                const float ov = __shfl_xor_sync(FULL, bv, o), os = __shfl_xor_sync(FULL, bs, o);
-                const int oi = __shfl_xor_sync(FULL, bi, o);
-                if (ov > bv || (ov == bv && oi < bi)) bv = ov, bs = os, bi = oi;
-            }
-            if ((bi & 31) == lane) taken |= 1u << (bi >> 5);
-            ids[k] = bi;
-            sv[k] = bs;
-        }
+        float sv[TK], vv[TK];
+        route_top<NE, TK>(a.logits + (size_t) t * NE, a.bias, lane, ids, sv, vv);
         if (lane == 0) {
             float sum = 1e-20f;
             for (int k = 0; k < TK; ++k) sum += sv[k];
@@ -552,23 +559,14 @@ __device__ void route_block(const RouteArgs& a) {
     if (tid == 0) *a.counter = 0u;
 }
 
-template <int NE, int TK>
-__global__ void __launch_bounds__(RT_THREADS) k_route(RouteArgs a) {
-    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, rw = warp / RT_WPR, hf = warp % RT_WPR, T = a.T;
-    // the request's q8_1 rows of x: this block's share of them into the call's slot (whether or not a cold expert
-    // comes: the host reads them only after req.seq)
-    bool wrote = false;   // this thread wrote some of the rows: it fences them at system scope before the counter
-    if (a.base) {
-        const uint32_t seq = *a.tag * 64u + (uint32_t) a.call;
-        int4* dst = reinterpret_cast<int4*>(a.L.q8(a.L.req(a.base, a.L.slot_of(seq))));
-        const int n16 = T * (int) (a.L.q8_row() / 16);
-        const int i0 = (int) ((long long) n16 * blockIdx.x / gridDim.x), i1 = (int) ((long long) n16 * (blockIdx.x + 1) / gridDim.x);
-        for (int i = i0 + tid; i < i1; i += RT_THREADS) dst[i] = a.xq[i], wrote = true;
-    }
+// this block's RT_ROWS rows of the logits: W . x, for T rows; ratio: x's columns scaled first, or null
+template <int NE>
+__device__ __forceinline__ void route_logits(const float* W, const float* x, const float* ratio, int T, float* logits) {
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, rw = warp / RT_WPR, hf = warp % RT_WPR;
     __shared__ float rsum[TMAX][RT_THREADS / 32];
     {
         const int row = blockIdx.x * RT_ROWS + rw;
-        const float4* w4 = reinterpret_cast<const float4*>(a.W + (size_t) row * N) + hf * RT_NC * 32;
+        const float4* w4 = reinterpret_cast<const float4*>(W + (size_t) row * N) + hf * RT_NC * 32;
         float4 wv[RT_NC];
 #pragma unroll
         for (int i = 0; i < RT_NC; ++i) wv[i] = __ldg(w4 + i * 32 + lane);
@@ -576,12 +574,17 @@ __global__ void __launch_bounds__(RT_THREADS) k_route(RouteArgs a) {
 #pragma unroll 1
         for (int t = 0; t < T; t += 2) {
             const bool two = t + 1 < T;
-            const float4* x4 = reinterpret_cast<const float4*>(a.x + (size_t) t * N) + hf * RT_NC * 32;
+            const float4* x4 = reinterpret_cast<const float4*>(x + (size_t) t * N) + hf * RT_NC * 32;
             const float4* y4 = two ? x4 + N / 4 : x4;
             float p = 0.0f, q = 0.0f;
 #pragma unroll
             for (int i = 0; i < RT_NC; ++i) {
-                const float4 b = x4[i * 32 + lane], d = y4[i * 32 + lane];
+                float4 b = x4[i * 32 + lane], d = y4[i * 32 + lane];
+                if (ratio) {
+                    const float4 q4 = __ldg(reinterpret_cast<const float4*>(ratio) + (hf * RT_NC + i) * 32 + lane);
+                    b.x *= q4.x, b.y *= q4.y, b.z *= q4.z, b.w *= q4.w;
+                    d.x *= q4.x, d.y *= q4.y, d.z *= q4.z, d.w *= q4.w;
+                }
                 p += wv[i].x * b.x + wv[i].y * b.y + wv[i].z * b.z + wv[i].w * b.w;
                 q += wv[i].x * d.x + wv[i].y * d.y + wv[i].z * d.z + wv[i].w * d.w;
             }
@@ -596,8 +599,24 @@ __global__ void __launch_bounds__(RT_THREADS) k_route(RouteArgs a) {
     __syncthreads();
     for (int i = tid; i < T * RT_ROWS; i += RT_THREADS) {
         const int t = i / RT_ROWS, r = i % RT_ROWS;
-        a.logits[(size_t) t * NE + blockIdx.x * RT_ROWS + r] = rsum[t][r * RT_WPR] + rsum[t][r * RT_WPR + 1];
+        logits[(size_t) t * NE + blockIdx.x * RT_ROWS + r] = rsum[t][r * RT_WPR] + rsum[t][r * RT_WPR + 1];
     }
+}
+
+template <int NE, int TK>
+__global__ void __launch_bounds__(RT_THREADS) k_route(RouteArgs a) {
+    const int tid = threadIdx.x, T = a.T;
+    // the request's q8_1 rows of x: this block's share of them into the call's slot (whether or not a cold expert
+    // comes: the host reads them only after req.seq)
+    bool wrote = false;   // this thread wrote some of the rows: it fences them at system scope before the counter
+    if (a.base) {
+        const uint32_t seq = *a.tag * 64u + (uint32_t) a.call;
+        int4* dst = reinterpret_cast<int4*>(a.L.q8(a.L.req(a.base, a.L.slot_of(seq))));
+        const int n16 = T * (int) (a.L.q8_row() / 16);
+        const int i0 = (int) ((long long) n16 * blockIdx.x / gridDim.x), i1 = (int) ((long long) n16 * (blockIdx.x + 1) / gridDim.x);
+        for (int i = i0 + tid; i < i1; i += RT_THREADS) dst[i] = a.xq[i], wrote = true;
+    }
+    route_logits<NE>(a.W, a.x, nullptr, T, a.logits);
     __shared__ bool last;
     if (wrote) __threadfence_system();
     else __threadfence();
@@ -607,6 +626,68 @@ __global__ void __launch_bounds__(RT_THREADS) k_route(RouteArgs a) {
     if (!last) return;
     __threadfence();
     route_block<NE, TK>(a);
+}
+
+// ---------------------------------------------------------------- a guess at the next layer's cold experts
+// The next layer's router over this layer's rows: what a layer adds to them is small, so most of its picks are the ones the
+// next layer will make. The last block takes each row's picks and how far each stands above the first one not taken (what the
+// rows would have to change by to lose it), and tells the host the cold experts with the most of that.
+struct HintArgs {
+    const float *W, *bias, *x, *ratio;
+    const int* slot_of;
+    float* logits;
+    unsigned* counter;
+    const unsigned* tag;
+    Hint* out;
+    int layer, T;
+};
+__global__ void __launch_bounds__(RT_THREADS) k_hint(HintArgs a) {
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    route_logits<NEXP>(a.W, a.x, a.ratio, a.T, a.logits);
+    __shared__ bool last;
+    __threadfence();
+    __syncthreads();
+    if (tid == 0) last = atomicAdd(a.counter, 1u) == gridDim.x - 1;
+    __syncthreads();
+    if (!last) return;
+    __threadfence();
+    __shared__ float sure[NEXP];
+    for (int e = tid; e < NEXP; e += RT_THREADS) sure[e] = 0.0f;
+    __syncthreads();
+    for (int t = warp; t < a.T; t += RT_THREADS / 32) {
+        int ids[TOPK + 1];
+        float sv[TOPK + 1], vv[TOPK + 1];
+        route_top<NEXP, TOPK + 1>(a.logits + (size_t) t * NEXP, a.bias, lane, ids, sv, vv);
+        if (lane < TOPK && a.slot_of[ids[lane]] < 0) atomicAdd(&sure[ids[lane]], vv[lane] - vv[TOPK] + 1e-6f);
+    }
+    __syncthreads();
+    if (warp == 0) {
+        int n = 0;
+        for (; n < Hint::MOST; ++n) {
+            float bv = 0.0f;
+            int bi = NEXP;
+#pragma unroll
+            for (int i = 0; i < NEXP / 32; ++i)
+                if (sure[lane + 32 * i] > bv) bv = sure[lane + 32 * i], bi = lane + 32 * i;
+#pragma unroll
+            for (int o = 16; o; o >>= 1) {
+                const float ov = __shfl_xor_sync(FULL, bv, o);
+                const int oi = __shfl_xor_sync(FULL, bi, o);
+                if (ov > bv || (ov == bv && oi < bi)) bv = ov, bi = oi;
+            }
+            if (bi == NEXP) break;
+            if ((bi & 31) == lane) sure[bi] = 0.0f;
+            if (lane == 0) a.out->expert[n] = (uint16_t) bi;
+            __syncwarp();
+        }
+        if (lane == 0) {
+            a.out->layer = (uint16_t) a.layer;
+            a.out->n = (uint16_t) n;
+            *a.counter = 0u;
+            __threadfence_system();
+            asm volatile("st.release.sys.u32 [%0], %1;" ::"l"(&a.out->seq), "r"(*a.tag * 64u + (unsigned) a.layer) : "memory");
+        }
+    }
 }
 
 // ---------------------------------------------------------------- the experts' gate|up, h, and down
@@ -1033,6 +1114,14 @@ void route(const RouteW& w, const float* x, const RouteOut& o, const Publish* pu
     if (nexp == NEXP) k_route<NEXP, TOPK><<<RtShape<NEXP, TOPK>::BLOCKS, RT_THREADS, 0, st>>>(a);
     else k_route<DS_NEXP, DS_TOPK><<<RtShape<DS_NEXP, DS_TOPK>::BLOCKS, RT_THREADS, 0, st>>>(a);
     ck("route");
+}
+
+void route_hint(const RouteW& next, const float* ratio, const float* x, float* logits, unsigned* counter, const unsigned* tag, Hint* out, int layer, int T,
+                cudaStream_t st) {
+    need_rows(T, "route_hint");
+    need(next.W && next.bias && next.slot_of && x && logits && counter && tag && out && layer >= 0 && layer < 64, "route_hint: its arguments");
+    k_hint<<<RtShape<NEXP, TOPK>::BLOCKS, RT_THREADS, 0, st>>>({next.W, next.bias, x, ratio, next.slot_of, logits, counter, tag, out, layer, T});
+    ck("route_hint");
 }
 
 void experts_gu(const MxExperts& gu, int ffs, const Job* jobs, const int* njobs, int njobs_cap, const void* xq, const float* topw,
