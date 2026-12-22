@@ -37,11 +37,11 @@ inline const StageTable& prompt_stage_table(bool pipeline) {
 
 inline int prompt_stage_cut(const StageTable& t) {
     if (NCARD == 8) {
-        if (t.n != 2 || t.st[0].nc != 4 || t.st[1].nc != 4 || t.st[0].hi < 21)
-            throw std::runtime_error("ds41: eight cards need 4+4 stages with L0 in 21..39 (source-20 transport)");
+        if (t.n != 2 || t.st[0].nc != 4 || t.st[1].nc != 4 || t.st[0].hi < 20)
+            throw std::runtime_error("ds41: eight cards need 4+4 stages with L0 in 20..39 (of the compressed rows only source 20's go to the second)");
     } else if (NCARD == 6) {
-        if (t.n != 2 || t.st[0].nc != 4 || t.st[1].nc != 2 || t.st[0].hi < 21)
-            throw std::runtime_error("ds41: six cards need 4+2 stages with L0 in 21..39 (source-20 transport)");
+        if (t.n != 2 || t.st[0].nc != 4 || t.st[1].nc != 2 || t.st[0].hi < 20)
+            throw std::runtime_error("ds41: six cards need 4+2 stages with L0 in 20..39 (of the compressed rows only source 20's go to the second)");
     } else if (NCARD != 4 || t.on()) {
         throw std::runtime_error("ds41: need four cards or two supported stages");
     }

@@ -685,6 +685,34 @@ std::vector<int> ff_blocks(const std::vector<double>& room, int total) {
 
 }  // namespace
 
+void ff_refine(std::vector<int>& blocks, const std::function<int64_t(int card, int blocks)>& holds) {
+    const int n = (int) blocks.size();
+    std::vector<std::map<int, int64_t>> known((size_t) n);
+    const auto at = [&](int c, int b) {
+        const auto [i, fresh] = known[(size_t) c].try_emplace(b);
+        if (fresh) i->second = holds(c, b);
+        return i->second;
+    };
+    const auto rank = [&](const std::vector<int>& b) {   // the tightest card's first, then the next's
+        std::vector<int64_t> v;
+        for (int c = 0; c < n; ++c) v.push_back(at(c, b[(size_t) c]));
+        std::sort(v.begin(), v.end());
+        return v;
+    };
+    for (auto now = rank(blocks);;) {
+        auto best = blocks;
+        for (int from = 0; from < n; ++from)
+            for (int to = 0; to < n; ++to) {
+                if (from == to || blocks[(size_t) from] < 2) continue;
+                auto b = blocks;
+                --b[(size_t) from], ++b[(size_t) to];
+                if (auto r = rank(b); r > now) now = std::move(r), best = std::move(b);
+            }
+        if (best == blocks) return;
+        blocks = std::move(best);
+    }
+}
+
 std::vector<Card> box_cards() {
     const size_t GB32 = (size_t) 32 << 30, GB16 = (size_t) 16 << 30;
     return {{0, 0, GB32}, {1, 0, GB32}, {2, 0, GB16}, {3, 0, GB16}, {4, 1, GB16}, {5, 1, GB16}};
@@ -741,9 +769,10 @@ Plan plan(const Layout& main, const Layout* engram, const Layout* dspark, const 
         e.add("stage 1 has " + std::to_string(stages[0].cards) + " cards from layer " + std::to_string(stages[0].lo) +
               ": the first stage is node0's four cards from layer 0");
     else if (ncard == 8) {
-        // Both ends keep source 20 in the first stage, which hands its new rows on. 27 suits four large cards on node 0; with
-        // two large and two small on each node, 21 gives the nodes alike work and a like share of their experts in VRAM.
-        if (stages[1].lo < 21 || stages[1].lo >= NL) e.add("4+4 requires the head stage's first layer in 21 to 39");
+        // 27 suits four large cards on node 0. With two large and two small on each node, 20 gives the nodes the same number of
+        // layers and a like share of their experts in VRAM, and only a row's streams go from one to the other: layer 20 makes the
+        // compressed rows, the picks and the candidates that all later layers read. From 21 on the first stage hands those over.
+        if (stages[1].lo < CAND_SOURCE || stages[1].lo >= NL) e.add("4+4 requires the head stage's first layer in 20 to 39");
         if (eight.size() != 8) throw std::runtime_error("ds41: eight cards require an explicit inventory");
         int big = 0;
         for (int k = 0; k < 8; ++k) {
@@ -1060,10 +1089,10 @@ Plan prefix_plan(const Plan& base, const Gguf& g, int hi, int cut, bool one) {
     return p;
 }
 int dspark_owner(const char* setting, bool enabled, int ncard, int head_lead) {
-    if (ncard == 8) {
-        if (!enabled || head_lead != 4 || (setting && std::strcmp(setting, "0")))
-            throw std::runtime_error("ds41: 4+4 requires DSpark on logical CUDA 0 and head lead 4");
-        return 0;
+    if (ncard == 8) {   // on the first stage's lead card, or the last one's: there a draft never runs beside a window
+        if (!enabled || head_lead != 4 || (setting && std::strcmp(setting, "0") && std::strcmp(setting, "4")))
+            throw std::runtime_error("ds41: 4+4 requires DSpark on logical CUDA 0 or 4 and head lead 4");
+        return setting && *setting == '4' ? head_lead : 0;
     }
     if (!setting) return enabled ? head_lead : -1;
     if (!enabled) throw std::runtime_error("ds41: FNX_DSPARK_DEVICE requires FNX_DSPARK");
@@ -1087,7 +1116,7 @@ size_t dspark_buffer_bytes(int lanes, size_t scratch_bytes) {
 
 DraftPlacement dspark_placement(const Plan& p, int owner, int lanes, size_t scratch_bytes) {
     if (owner == -1) return {};
-    if (p.cards.size() == 8 && owner != 0) throw std::runtime_error("ds41: 4+4 DSpark requires logical CUDA 0");
+    if (p.cards.size() == 8 && owner != 0 && owner != p.stages.back().card0) throw std::runtime_error("ds41: 4+4 DSpark requires logical CUDA 0 or 4");
     if (owner < 0 || owner >= int(p.cards.size()) || p.cards[owner].dev != owner || !p.dspark || !p.dspark_device_weights || !scratch_bytes)
         throw std::runtime_error("ds41: invalid DSpark placement or weights (DSpark needs a Q8_0 target head and embedding)");
     const auto& head = p.stages.back();
@@ -1207,7 +1236,7 @@ LoadPlan load_plan(const Plan& base, const Layout& g, int context, int lanes, co
         for (size_t bytes : {m.pages, m.rings, m.staging, m.scratch}) m.padding += (256 - bytes % 256) % 256;
         return m;
     };
-    if (out.draft.enabled() && draft_owner != out.draft.tap_card) {
+    if (out.draft.enabled() && (draft_owner != out.draft.tap_card || p.cards.size() == 8)) {
         // Reuse the FF apportionment on the owner's stage with its real fixed bytes at this context and lane count.
         // Shared weights, FF scratch and routed weights all grow with the number of blocks assigned below.
         const auto& st = p.stages[p.cards[draft_owner].stage];
@@ -1217,7 +1246,15 @@ LoadPlan load_plan(const Plan& base, const Layout& g, int context, int lanes, co
             c.fb1 = c.fb0;
             room.push_back(double(c.usable) - double(fixed(c, nullptr).total()));
         }
-        const auto blocks = ff_blocks(room, FFB);
+        auto blocks = ff_blocks(room, FFB);
+        if (need)
+            ff_refine(blocks, [&](int i, int n) {
+                auto c = p.cards[st.card0 + i];
+                const size_t block = c.expert / size_t(c.fb1 - c.fb0);
+                c.fb1 = c.fb0 + n;
+                const size_t bytes = fixed(c, nullptr).total();
+                return bytes < c.usable ? int64_t((c.usable - bytes) / (block * size_t(n))) : int64_t(0);
+            });
         int first = 0;
         for (int i = 0; i < st.ncard; ++i) {
             auto& c = p.cards[st.card0 + i];

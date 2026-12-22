@@ -236,6 +236,11 @@ struct WindowBytes {
     size_t scratch = 0, ring = 0;
 };
 using WindowNeed = std::function<WindowBytes(const CardPlan&, const StagePlan&)>;
+// An expert lies on all of a stage's cards, so the card that holds the fewest slices says how many the stage has. Its FF blocks were given out
+// by each card's free VRAM, once and rounded; this moves one at a time from card to card for as long as that makes the tightest card's
+// count larger. On the six cards: from 19, 28, 13, 12 blocks and 3,873 experts to 19, 29, 12, 12 and 3,975. holds: the experts a card
+// has room for with so many blocks of each.
+void ff_refine(std::vector<int>& blocks, const std::function<int64_t(int card, int blocks)>& holds);
 DeviceStaging device_staging_plan(const char* setting, bool full_cpu_pool, const char* prefill);
 LoadPlan load_plan(const Plan&, const Layout&, int context = 0, int lanes = 0, const std::vector<ExpertId>& ranked = {},
                    int draft_owner = -1, size_t draft_scratch = 0, DeviceStaging staging = DeviceStaging::keep, const WindowNeed& need = {});

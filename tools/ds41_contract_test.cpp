@@ -823,6 +823,38 @@ void test_prompt_pipeline() {
     }
 }
 
+// The FF blocks of a stage: whatever they start from, as many experts as the best split of all has, no block lost
+void ff_split_refined() {
+    unsigned s = 7;
+    const auto rnd = [&](int n) { s = s * 1664525u + 1013904223u; return int((s >> 8) % unsigned(n)); };
+    const auto expect = [](bool ok, const char* what) { ++checks; if (!ok) failed(what); };
+    int better = 0;
+    for (int trial = 0; trial < 200; ++trial) {
+        const int n = 2 + rnd(3), total = 24 + rnd(49);
+        std::vector<double> room;
+        for (int c = 0; c < n; ++c) room.push_back(6000 + rnd(20000));
+        // a block of an expert takes 1 (GB / 1000) of a card, and one more of the split 40 to 90 of its buffers
+        std::vector<int> per;
+        for (int c = 0; c < n; ++c) per.push_back(40 + rnd(51));
+        const auto holds = [&](int c, int b) { return int64_t(std::max(0., room[size_t(c)] - double(per[size_t(c)]) * b) / b); };
+        const auto count = [&](const std::vector<int>& b) { int64_t m = INT64_MAX; for (int c = 0; c < n; ++c) m = std::min(m, holds(c, b[size_t(c)])); return m; };
+        std::vector<int> b(size_t(n), total / n);
+        b[0] += total - total / n * n;
+        const auto before = count(b);
+        ff_refine(b, holds);
+        int64_t most = 0;
+        std::vector<int> x(size_t(n), 1);
+        const std::function<void(int, int)> all = [&](int c, int left) {
+            if (c == n - 1) { x[size_t(c)] = left; most = std::max(most, count(x)); return; }
+            for (int k = 1; k <= left - (n - 1 - c); ++k) x[size_t(c)] = k, all(c + 1, left - k);
+        };
+        all(0, total);
+        expect(std::accumulate(b.begin(), b.end(), 0) == total && *std::min_element(b.begin(), b.end()) >= 1, "every FF block on a card");
+        expect(count(b) == most, "the split with the most experts");
+        better += count(b) > before;
+    }
+    expect(better > 100, "splits that could be better were not");
+}
 // FNX_DS41_BULK_ROWS: the chunks, and a layer's picks dealt out: each to one side, once, with its row and weight
 void bulk_plan() {
     using fnx::PF_JOB;
@@ -1005,7 +1037,10 @@ void test_prompt_width() {
     refuse([] { prompt_width_option(true); });
     setenv("FNX_DS41_ADMIT_OVERLAP", "0", 1);
     expect(prompt_width_option(true) == 32, "explicit prompt width");
+    // the room four graphs a size take on a card: 640 MiB ran out in a server, the 1,024 default does not
+    expect(graph_room_mib(4) > 640 && graph_room_mib(4) < 1024 && graph_room_mib(1) < 256 && graph_room_mib(3) < graph_room_mib(4), "room for the graphs");
     bulk_plan();
+    ff_split_refined();
     for (auto value : {"0", "1", "17", "31", "33", "64", "-1", "32x", ""}) {
         setenv(key, value, 1);
         refuse([] { prompt_width_option(true); });
@@ -1626,11 +1661,11 @@ void test_eight(const Layout& main, const Layout& eg, const Layout& draft) {
     reject([&] { plan(main, &eg, &draft, {{8,0}}, box); }, "stage 1");
     reject([&] { plan(main, &eg, &draft, {{4,0},{std::numeric_limits<int>::max(),27}}, box); }, "card count");
     const auto spec = [](int cut) { return "0-3:0-" + std::to_string(cut) + ",4-7:" + std::to_string(cut) + "-40"; };
-    for (int cut : {1,19,20}) {   // source 20 would sit in the head stage
-        reject([&] { plan(main, &eg, &draft, stages_for(8, cut), box); }, "21 to 39");
-        reject([&] { prompt_stage_cut(fnx::parse_stages(spec(cut), 8, NL)); }, "21..39");
+    for (int cut : {1,14,19}) {   // layers after the cut would read rows of a source before it that nothing hands over
+        reject([&] { plan(main, &eg, &draft, stages_for(8, cut), box); }, "20 to 39");
+        reject([&] { prompt_stage_cut(fnx::parse_stages(spec(cut), 8, NL)); }, "20..39");
     }
-    for (int cut : {21,24,27,39}) expect(prompt_stage_cut(fnx::parse_stages(spec(cut), 8, NL)) == cut, "4+4 split");
+    for (int cut : {20,21,24,27,39}) expect(prompt_stage_cut(fnx::parse_stages(spec(cut), 8, NL)) == cut, "4+4 split");
     reject([] { prompt_stage_cut(fnx::parse_stages("0-2:0-27,3-7:27-40",8,NL)); }, "4+4");
     reject([] { prompt_stage_cut(fnx::one_stage(8,NL)); }, "4+4");
     reject([&] { plan(main, &eg, &draft, stages_for(6,27), box); }, "inventory");
@@ -1640,8 +1675,8 @@ void test_eight(const Layout& main, const Layout& eg, const Layout& draft) {
     box[0].vram = box[1].vram;
     box[6].vram = box[1].vram;
     reject([&] { plan(main, &eg, &draft, stages, box); }, "four 32");
-    expect(dspark_owner(nullptr,true,8,4) == 0 && dspark_owner("0",true,8,4) == 0, "4+4 DSpark default");
-    reject([] { dspark_owner("4",true,8,4); }, "logical CUDA 0");
+    expect(dspark_owner(nullptr,true,8,4) == 0 && dspark_owner("0",true,8,4) == 0 && dspark_owner("4",true,8,4) == 4, "4+4 DSpark owners");
+    for (const char* bad : {"1", "5", "40", ""}) reject([=] { dspark_owner(bad,true,8,4); }, "logical CUDA 0");
     reject([] { dspark_owner(nullptr,false,8,4); }, "logical CUDA 0");
     reject([] { dspark_owner("0",true,8,0); }, "head lead");
     setenv("FNX_TIER_ADMIT", "1", 1);
@@ -1661,25 +1696,29 @@ void test_eight(const Layout& main, const Layout& eg, const Layout& draft) {
 
     constexpr size_t gib = size_t(1) << 30;
     constexpr size_t scratch = 71159552;  // six-lane reference scratch, no CUDA measurement here
-    for (auto [mixed, cut] : {std::pair{false, 27}, {true, 27}, {true, 21}, {false, 21}}) {
+    struct Eight { bool mixed; int cut, owner; };
+    for (auto [mixed, cut, owner] : {Eight{false, 27, 0}, {true, 27, 0}, {true, 21, 0}, {false, 21, 0}, {true, 20, 0}, {true, 20, 4}, {true, 21, 4}}) {
         SyntheticV100s d(mixed);
         const auto stages = stages_for(8, cut);
         auto cards = checked_islands(d.visible.c_str(), d);
         expect(d.edges == 24, "two complete directed peer sets");
         auto p = plan(main, &eg, &draft, stages, cards);
         sound("4+4", p, 2);
-        // The last indexer before the split hands its picks on: layer 24's at 27, layer 20's at 21.
-        expect(p.stages[1].rows_from == std::vector<int>{20} && p.stages[1].picks_from == std::vector<int>{cut == 27 ? 24 : 20} &&
-               p.stages[1].candidates && !p.stages[0].head && p.stages[1].head, "source-20 handoff contract");
+        // The last indexer before the split hands its picks on: layer 24's at 27, layer 20's at 21. At 20 the head stage has the source.
+        const bool handed = cut > 20;
+        expect(p.stages[1].rows_from == (handed ? std::vector<int>{20} : std::vector<int>{}) &&
+               p.stages[1].picks_from == (handed ? std::vector<int>{cut == 27 ? 24 : 20} : std::vector<int>{}) &&
+               p.stages[1].candidates == handed && !p.stages[0].head && p.stages[1].head, "source-20 handoff contract");
         expect(p.stages[1].card0 == 4 && p.stages[1].lo == cut && p.stages[1].hi == 40, "4+4 head stage");
         if (!mixed) test_device_staging(p, main);
         reserve_eight(p, d);
-        const auto load = load_plan(p, main, 4096, 6, {{cut-1,383},{cut,383}}, 0, scratch);
+        const auto load = load_plan(p, main, 4096, 6, {{cut-1,383},{cut,383}}, owner, scratch);
         const auto& q = load.model;
-        expect(load.draft.tap_card == 4 && load.draft.owner == 0 && load.draft.reserve() == 9926905256ull &&
-               q.cards[0].fb1 < p.cards[0].fb1, "DSpark weights, buffers and margin precede FF split");
+        expect(load.draft.tap_card == 4 && load.draft.owner == owner && load.draft.reserve() == 9926905256ull &&
+               q.cards[owner].fb1 < p.cards[owner].fb1 && (owner ? q.cards[0].fb1 == p.cards[0].fb1 : q.cards[4].fb1 == p.cards[4].fb1),
+               "DSpark weights, buffers and margin precede FF split");
         expect(load.resident[cut-1][383] && load.resident[cut][383], "both stage-local ranking prefixes");
-        expect((q.cards[4].expert > q.cards[7].expert) == mixed, "late-stage FF split must follow usable class");
+        if (!owner) expect((q.cards[4].expert > q.cards[7].expert) == mixed, "late-stage FF split must follow usable class");
         for (const auto& st : q.stages) {
             int64_t least = st.experts, hot = 0;
             for (int l = st.lo; l < st.hi; ++l)
@@ -1688,7 +1727,7 @@ void test_eight(const Layout& main, const Layout& eg, const Layout& draft) {
             for (int k = st.card0; k < st.card0 + 4; ++k) {
                 const auto& c = q.cards[k];
                 const auto& m = load.memory[k];
-                const auto allowance = gib + (k == 0 ? load.draft.reserve() : 0);
+                const auto allowance = gib + (k == owner ? load.draft.reserve() : 0);
                 expect(c.usable + allowance == std::min(usable_vram(cards[k]), d.available[k]) &&
                        m.total() <= c.usable && m.weights == c.dense(), "card budget or reserve charged twice");
                 const auto room = (c.usable - (m.total() - m.experts)) / c.expert;
@@ -1727,27 +1766,27 @@ void test_eight(const Layout& main, const Layout& eg, const Layout& draft) {
             }
             expect(block == FFB && hot == least && hot == st.resident, "stage capacity is the tightest scaled room");
         }
-        std::printf("synthetic mixed=%d split=%d stage capacities %lld of %lld + %lld of %lld\n",mixed,cut,
+        std::printf("synthetic mixed=%d split=%d drafter on %d stage capacities %lld of %lld + %lld of %lld\n",mixed,cut,owner,
                     (long long)q.stages[0].resident,(long long)q.stages[0].experts,(long long)q.stages[1].resident,(long long)q.stages[1].experts);
         auto roomy = plan(main,&eg,&draft,stages,cards);
         reserve_eight(roomy,d,gib/2);
         for (int k = 0; k < 8; ++k) expect(roomy.cards[k].usable == p.cards[k].usable + gib/2, "the headroom asked for");
-        const auto more = load_plan(roomy,main,4096,6,{},0,scratch);
+        const auto more = load_plan(roomy,main,4096,6,{},owner,scratch);
         expect(more.model.stages[0].resident > q.stages[0].resident && more.model.stages[1].resident > q.stages[1].resident,
                "less headroom, more experts");
         auto tight = d;
         tight.available[7] = 10 * gib;
         auto limited = plan(main,&eg,&draft,stages,cards);
         reserve_eight(limited,tight);
-        auto lower = load_plan(limited,main,4096,6,{},0,scratch);
+        auto lower = load_plan(limited,main,4096,6,{},owner,scratch);
         expect(lower.model.stages[0].resident == q.stages[0].resident &&
                lower.model.stages[1].resident < q.stages[1].resident, "last card limits only its own stage");
         tight.available[7] = gib;
         reject([&] { reserve_eight(limited,tight); }, "VRAM");
         tight.available[7] = tight.props[7].bytes+1;
         reject([&] { reserve_eight(limited,tight); }, "VRAM");
-        p.cards[0].usable = load.draft.reserve();
-        reject([&] { load_plan(p,main,4096,6,{},0,scratch); }, "reserve exceeds");
+        p.cards[owner].usable = load.draft.reserve();
+        reject([&] { load_plan(p,main,4096,6,{},owner,scratch); }, "reserve exceeds");
     }
 }
 
