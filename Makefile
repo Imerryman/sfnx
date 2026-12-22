@@ -3,7 +3,7 @@
 #                   for Qwen4-35B-A3B; FNX_MODEL=fnx for Qwen3.8-Flash-Next, FNX_MODEL=27b for Qwen3.8-27B;
 #                   FNX_MODEL=nano for Mistral 5 Nano (bin/sfnx, bin/sfnx-vision, bin/fnx_run and its contract's
 #                   programs; the Qwen layers' programs are refused); FNX_MODEL=ds41 for DeepSeek-V4.1-Flash at
-#                   FNX_NCARD=4 or 6 (its loader contract's programs only: the engine is not written yet)
+#                   FNX_NCARD=4, 6 or 8 (4+4 on Volta)
 #   make install    the systemd unit (serve/sfnx.service.in for this checkout and user, port 8080), enabled at boot;
 #                   CONFIG=path runs that config instead of serve/sfnx.json (it may live outside the checkout)
 #   make test-bin   the test programs (bin/fnx_run, bin/batch_test, bin/cache_test, bin/sample_test, bin/gguf_test,
@@ -108,12 +108,13 @@ CPU_DEFS = -DFNX_NCARD=$(FNX_NCARD) $(if $(FNX_FF_BLOCKS),-DFNX_FF_BLOCKS=$(FNX_
 # bin/s27_run). build/model holds it as build/ncard holds the count; the 27B is built for two, three or four cards
 # (src/s27_attn.cuh: every card reads as many KV heads), other counts refused. nano (Mistral 5 Nano: src/nano_*,
 # the goals below). ds41 (DeepSeek-V4.1-Flash: src/ds41_*, the goals below) on four cards (one stage, node0's) or six
-# (two stages: node0's four, node1's two; the sockets share no peer access)
+# (4+2), or the opt-in eight V100 build (4+4, two peer groups)
 FNX_MODEL ?= 35b
 override FNX_MODEL := $(strip $(FNX_MODEL))
 $(if $(filter fnx 35b 27b nano ds41,$(FNX_MODEL)),,$(error FNX_MODEL: fnx, 35b, 27b, nano or ds41, not '$(FNX_MODEL)'))
 $(if $(and $(filter 27b,$(FNX_MODEL)),$(filter-out 2 3 4,$(FNX_NCARD))),$(error FNX_MODEL=27b: two, three or four cards (its K/V heads are placed for those), not FNX_NCARD=$(FNX_NCARD)))
-$(if $(and $(filter ds41,$(FNX_MODEL)),$(filter-out 4 6,$(FNX_NCARD))),$(error FNX_MODEL=ds41: four cards (one stage, node0's) or six (two stages: node0's four and node1's two), not FNX_NCARD=$(FNX_NCARD)))
+$(if $(and $(filter ds41,$(FNX_MODEL)),$(filter-out 4 6 8,$(FNX_NCARD))),$(error FNX_MODEL=ds41: four cards (one stage, node0's) or six (4+2) or eight (4+4), not FNX_NCARD=$(FNX_NCARD)))
+$(if $(and $(filter ds41,$(FNX_MODEL)),$(filter 8,$(FNX_NCARD)),$(filter-out 70,$(ARCH))),$(error FNX_MODEL=ds41: 4+4 requires ARCH=70))
 FNX_27B := $(if $(filter 27b,$(FNX_MODEL)),1,0)
 FNX_35B := $(if $(filter 35b,$(FNX_MODEL)),1,0)
 FNX_NANO := $(if $(filter nano,$(FNX_MODEL)),1,0)
@@ -147,7 +148,8 @@ endif
 .PHONY: nano
 nano: $(NANO_BIN) bin/sfnx bin/sfnx-vision bin/fnx_run
 # ds41's contract, Engine and model-free checks; the Qwen lab is refused.
-DS41_BIN := bin/ds41_probe bin/ds41_contract_test bin/ds41_load_test
+# The stage-only GPU load tool accepts arbitrary ordinals. Eight cards require the full engine preflight.
+DS41_BIN := bin/ds41_probe bin/ds41_contract_test $(if $(and $(filter 1,$(FNX_DS41)),$(filter 8,$(FNX_NCARD))),,bin/ds41_load_test)
 DS41_GOALS := ds41 $(DS41_BIN) bin/gguf_test bin/sfnx_input_test bin/rope_test
 # ds41 WP8 attention goals begin
 DS41_BIN += bin/ds41_top_test bin/ds41_attn_test
@@ -229,7 +231,7 @@ bin/nano_contract_test: tools/nano_contract_test.cpp src/nano_layout.hpp $(NANO_
 # DeepSeek-V4.1-Flash's loader contract on the CPU: the real files (ds41_probe: their headers, the plan for the build's
 # cards) and their layouts, whole and broken (ds41_contract_test; it also holds src/model.hpp's ds41 names and
 # card_split.hpp's tables to the build)
-DS41_SRC := src/ds41_model.cpp src/ds41_model.hpp src/gguf_layout.hpp src/gguf.cpp src/gguf.hpp build/model build/ncard
+DS41_SRC := src/ds41_model.cpp src/ds41_model.hpp src/ds41_four_plus_four.hpp src/gguf_layout.hpp src/gguf.cpp src/gguf.hpp build/model build/ncard
 bin/ds41_probe: tools/ds41_probe.cpp $(DS41_SRC)
 	mkdir -p bin && g++-14 -O2 -std=c++17 -Wall $(MODEL_DEFS) -DFNX_NCARD=$(FNX_NCARD) -o $@ tools/ds41_probe.cpp src/ds41_model.cpp src/gguf.cpp
 # ds41 WP9a: CUDA is linked only by the stage loader; contract tools remain CPU-only.

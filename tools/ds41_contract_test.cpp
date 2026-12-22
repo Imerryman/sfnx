@@ -1,10 +1,11 @@
 // ds41's loader contract (src/ds41_model.cpp) on the CPU, against the layouts of the files we run (data/ds41-layout:
 // Unsloth's UD-Q4_K_XL without its shard 8, Maya's Engram tables from her XS-IQ1_S set's shards 4-5, Unsloth's DSpark;
-// and the shard 8 we do not keep, Unsloth's Engram table), on four cards and on four plus two, and against those layouts
+// and the shard 8 we do not keep, Unsloth's Engram table), on four cards, four plus two and four plus four, and against those layouts
 // broken one way at a time, each refused with its own reason. It also holds src/model.hpp's ds41 names and card_split.hpp's tables to the build: their static_asserts
 // compile here.
 //   make FNX_MODEL=ds41 FNX_NCARD=4 bin/ds41_contract_test && bin/ds41_contract_test
 #include "../src/ds41_model.hpp"
+#include "../src/ds41_four_plus_four.hpp"
 #include "../src/ds41_engram_readers.hpp"
 #include "../src/ds41_routed_tiles.hpp"
 #include "../src/ds41_index_warp.hpp"
@@ -48,7 +49,7 @@ using fnx::T_Q8_0;
 static_assert(fnx::N == fnx::ds41::N && fnx::NL == fnx::ds41::NL && fnx::NEXP == fnx::ds41::NEXP && fnx::TOPK == fnx::ds41::TOPK &&
                   fnx::FF == fnx::ds41::FF && fnx::NQH == fnx::ds41::NQH && fnx::NVH == fnx::ds41::NGRP,
               "src/model.hpp's ds41 names are ds41's");
-static_assert(fnx::ds41::ncard_ok(fnx::NCARD), "the Makefile builds ds41 for 4 or 6 cards");
+static_assert(fnx::ds41::ncard_ok(fnx::NCARD), "the Makefile builds ds41 for 4, 6 or 8 cards");
 
 namespace {
 
@@ -745,7 +746,7 @@ void test_prompt_pipeline() {
     setenv("FNX_TIER_ADMIT", "0", 1);
     setenv("FNX_GRAPH_SLOTS", "2", 1);
     require(prompt_pipeline_option(true), "two graph buckets");
-    if (fnx::NCARD == 6) {
+    if (fnx::NCARD == 6 || fnx::NCARD == 8) {
         unsetenv("FNX_STAGES");
         unsetenv("FNX_STAGE_SLOTS");
         require(fnx::stages_default().empty(), "expected a fresh stage default");
@@ -755,11 +756,11 @@ void test_prompt_pipeline() {
             const auto& t = prompt_stage_table(prompt_pipeline_option(true));
             require(&t == &fnx::stages() && fnx::nstages() == 2 && fnx::stage_slots() == 2 &&
                     t.st[0].c0 == 0 && t.st[0].nc == 4 && t.st[0].lo == 0 && t.st[0].hi == 27 &&
-                    t.st[1].c0 == 4 && t.st[1].nc == 2 && t.st[1].lo == 27 && t.st[1].hi == 40,
-                    "unset FNX_STAGES must initialize and retain the 4+2 table before validation");
+                    t.st[1].c0 == 4 && t.st[1].nc == fnx::NCARD - 4 && t.st[1].lo == 27 && t.st[1].hi == 40 &&
+                    prompt_stage_cut(t) == L0_DEFAULT, "unset FNX_STAGES must retain the correct two-stage table");
         }
         unsetenv("FNX_DS41_PROMPT_ROWS");
-        std::puts("DS41 prompt loader default 4+2 and two slots at widths 16/32: PASS");
+        std::printf("DS41 prompt loader default 4+%d and two slots at widths 16/32: PASS\n", fnx::NCARD - 4);
     }
     unsetenv(mode);
     unsetenv("FNX_GRAPH_SLOTS");
@@ -1362,6 +1363,183 @@ void test_device_staging(Plan p, const Layout& main) {
                boundary.memory[limiting_card].total() == p.cards[limiting_card].usable, "one complete ranked slot fits exactly");
 }
 
+// The CUDA adapter supplies exactly these observations. No CUDA call, model
+// weights, or assumption about the host's physical device ordinals here.
+struct SyntheticV100s {
+    std::array<V100Info, 8> props;
+    std::array<size_t, 8> available{};
+    std::string visible;
+    int count_seen = 8, missing_src = -1, missing_dst = -1, edges = 0;
+    int count() const { return count_seen; }
+    V100Info info(int k) const { return props.at(k); }
+    bool peer(int a, int b) {
+        if (a == b || a / 4 != b / 4) throw std::logic_error("queried a non-stage edge");
+        ++edges;
+        return a != missing_src || b != missing_dst;
+    }
+    std::pair<size_t, size_t> memory(int k) const { return {available.at(k), props.at(k).bytes}; }
+
+    explicit SyntheticV100s(bool mixed) {
+        for (int k = 0; k < 8; ++k) {
+            char id[16] = {};
+            id[0] = char(0x80 + k);
+            id[15] = char(15 - k);
+            const size_t total = size_t((mixed ? k % 4 < 2 : k < 4) ? 32 : 16) << 30;
+            props[k] = {gpu_uuid(id), "Tesla V100-PCIE", 7, 0, k / 4, total};
+            visible += (k ? "," : "") + props[k].uuid;
+            available[k] = total - (size_t(480 + 32 * k) << 20);
+        }
+    }
+};
+
+void test_eight(const Layout& main, const Layout& eg, const Layout& draft) {
+    auto expect = [](bool ok, const char* what) { ++checks; if (!ok) failed(what); };
+    auto reject = [&](auto action, const char* why) {
+        try { action(); } catch (const std::runtime_error& e) {
+            expect(std::strstr(e.what(), why) != nullptr, e.what());
+            return;
+        }
+        failed(std::string("4+4 expected refusal: ") + why);
+    };
+    const auto stages = stages_for(8, 27);
+    const SyntheticV100s initial(false);
+    expect(initial.props[0].uuid == "GPU-80000000-0000-0000-0000-00000000000f", "CUDA UUID bytes");
+    auto reject_inventory = [&](auto change, const char* why) {
+        auto d = initial;
+        change(d);
+        reject([&] { checked_islands(d.visible.c_str(), d); }, why);
+    };
+    reject_inventory([](auto& d) { d.visible = "0,1,2,3,4,5,6,7"; }, "full GPU UUIDs");
+    reject_inventory([](auto& d) { d.visible[5] = 'z'; }, "hexadecimal");
+    reject_inventory([](auto& d) { d.visible.replace(41, 40, d.props[0].uuid); }, "duplicate");
+    reject_inventory([](auto& d) { d.count_seen = 10; }, "exactly eight");
+    reject_inventory([](auto& d) { std::swap(d.props[2], d.props[3]); }, "identity");
+    reject_inventory([](auto& d) { d.props[5].name = "Tesla P100"; }, "identity");
+    reject_inventory([](auto& d) { d.props[7].name = "Tesla P40"; }, "identity");
+    reject_inventory([](auto& d) { d.props[6].major = 6; }, "identity");
+    reject_inventory([](auto& d) { d.props[4].node = -1; }, "NUMA");
+    reject_inventory([](auto& d) { d.props[3].node = 1; }, "NUMA");
+    reject_inventory([](auto& d) { d.props[5].bytes = size_t(24) << 30; }, "memory size");
+    for (int k : {0, 4}) {
+        reject_inventory([=](auto& d) { d.missing_src = k+3; d.missing_dst = k; }, "peer edge");
+        reject_inventory([=](auto& d) { d.missing_src = k; d.missing_dst = k+2; }, "peer edge");
+    }
+    reject([&] { plan(main, &eg, &draft, stages); }, "explicit inventory");
+    auto box = example_eight_cards();
+    reject([&] { plan(main, &eg, &draft, {{8,0}}, box); }, "stage 1");
+    reject([&] { plan(main, &eg, &draft, {{4,0},{std::numeric_limits<int>::max(),27}}, box); }, "card count");
+    for (int cut : {20,21,26,28,38}) {
+        reject([&] { plan(main, &eg, &draft, stages_for(8, cut), box); }, "layer 27");
+        const auto spec = "0-3:0-" + std::to_string(cut) + ",4-7:" + std::to_string(cut) + "-40";
+        reject([&] { prompt_stage_cut(fnx::parse_stages(spec, 8, NL)); }, "layer 27");
+    }
+    reject([] { prompt_stage_cut(fnx::parse_stages("0-2:0-27,3-7:27-40",8,NL)); }, "4+4");
+    reject([] { prompt_stage_cut(fnx::one_stage(8,NL)); }, "4+4");
+    reject([&] { plan(main, &eg, &draft, stages_for(6,27), box); }, "inventory");
+    std::swap(box[0].vram, box[5].vram);
+    reject([&] { plan(main, &eg, &draft, stages, box); }, "draft owner");
+    box[5].vram = box[0].vram;
+    box[0].vram = box[1].vram;
+    box[6].vram = box[1].vram;
+    reject([&] { plan(main, &eg, &draft, stages, box); }, "four 32");
+    expect(dspark_owner(nullptr,true,8,4) == 0 && dspark_owner("0",true,8,4) == 0, "4+4 DSpark default");
+    reject([] { dspark_owner("4",true,8,4); }, "logical CUDA 0");
+    reject([] { dspark_owner(nullptr,false,8,4); }, "logical CUDA 0");
+    reject([] { dspark_owner("0",true,8,0); }, "head lead");
+    setenv("FNX_TIER_ADMIT", "1", 1);
+    reject([] { staged_prompt_pool(true,0); }, "frozen");
+    setenv("FNX_TIER_ADMIT", "0", 1);
+    reject([] { staged_prompt_pool(true,1); }, "frozen");
+    reject([] { staged_prompt_pool(false,0); }, "frozen");
+    expect(staged_prompt_pool(true,0), "eligible 4+4 pool");
+    unsetenv("FNX_TIER_ADMIT");
+    for (int k = 0; k < 8; ++k) {
+        expect(fnx::stage_next(k) == 4 * (k / 4) + (k+1) % 4 && fnx::stage_cards(k) == 4, "ring crosses socket");
+        expect(fnx::card_head(k) == (k >= 4) && fnx::card_embeds(k) == (k < 4), "embed/head roles");
+        expect(fnx::card_has(k,20) == (k < 4) && fnx::card_has(k,26) == (k < 4) &&
+               fnx::card_has(k,27) == (k >= 4), "source 20 / boundary");
+        for (int l = DS_TARGET0; l < NL; ++l) expect(fnx::card_has(k,l) == (k >= 4), "DSpark tap outside head stage");
+    }
+
+    constexpr size_t gib = size_t(1) << 30;
+    constexpr size_t scratch = 71159552;  // six-lane reference scratch, no CUDA measurement here
+    for (bool mixed : {false, true}) {
+        SyntheticV100s d(mixed);
+        auto cards = checked_islands(d.visible.c_str(), d);
+        expect(d.edges == 24, "two complete directed peer sets");
+        auto p = plan(main, &eg, &draft, stages, cards);
+        sound("4+4", p, 2);
+        expect(p.stages[1].rows_from == std::vector<int>{20} && p.stages[1].picks_from == std::vector<int>{24} &&
+               p.stages[1].candidates && !p.stages[0].head && p.stages[1].head, "source-20 handoff contract");
+        expect(p.stages[1].card0 == 4 && p.stages[1].lo == 27 && p.stages[1].hi == 40, "4+4 head stage");
+        if (!mixed) test_device_staging(p, main);
+        reserve_eight(p, d);
+        const auto load = load_plan(p, main, 4096, 6, {{26,383},{27,383}}, 0, scratch);
+        const auto& q = load.model;
+        expect(load.draft.tap_card == 4 && load.draft.owner == 0 && load.draft.reserve() == 9926905256ull &&
+               q.cards[0].fb1 < p.cards[0].fb1, "DSpark weights, buffers and margin precede FF split");
+        expect(load.resident[26][383] && load.resident[27][383], "both stage-local ranking prefixes");
+        expect((q.cards[4].expert > q.cards[7].expert) == mixed, "late-stage FF split must follow usable class");
+        for (const auto& st : q.stages) {
+            int64_t least = st.experts, hot = 0;
+            for (int l = st.lo; l < st.hi; ++l)
+                hot += std::count(load.resident[l].begin(),load.resident[l].end(),char(1));
+            int block = 0;
+            for (int k = st.card0; k < st.card0 + 4; ++k) {
+                const auto& c = q.cards[k];
+                const auto& m = load.memory[k];
+                const auto allowance = gib + (k == 0 ? load.draft.reserve() : 0);
+                expect(c.usable + allowance == std::min(usable_vram(cards[k]), d.available[k]) &&
+                       m.total() <= c.usable && m.weights == c.dense(), "card budget or reserve charged twice");
+                const auto room = (c.usable - (m.total() - m.experts)) / c.expert;
+                least = std::min(least, int64_t(room));
+                expect(c.fb0 == block && c.fb1 > block && c.expert * FFB == size_t(c.fb1-c.fb0)*EXPERT_BYTES,
+                       "expert shard extent");
+                block = c.fb1;
+                expect(c.g0 == 2*(k%4) && c.g1 == c.g0 + 2 && c.v0 == (st.head ? (k%4)*VOCAB/4 : 0) &&
+                       c.v1 == (st.head ? c.v0+VOCAB/4 : 0), "attention groups or head vocabulary");
+                const size_t pages = 6ull * (st.head ? 16 : 40) * (256 * (288 + 68) + 2 * sizeof(void*));
+                expect(m.pages == pages && m.rings >= 6ull*(st.hi-st.lo)*256*544 + 32ull*28*N &&
+                       m.scratch >= 4096ull*(2*D+c.v1-c.v0)*4, "replicated KV, four-peer ring or scratch");
+                bool slices_ok = true;
+                int heads = 0;
+                size_t expert_bytes = 0;
+                for (const auto& s : load.slices[k]) {
+                    if (s.layer >= 0 && (s.layer < st.lo || s.layer >= st.hi)) slices_ok = false;
+                    if (s.name == "output.weight") {
+                        ++heads;
+                        if (s.r0 != c.v0 || s.rows != c.v1-c.v0) slices_ok = false;
+                    }
+                    if (s.expert >= 0) {
+                        expert_bytes += s.bytes;
+                        if (!load.resident.at(s.layer).at(s.expert)) slices_ok = false;
+                    }
+                }
+                expect(slices_ok && heads == int(st.head) && expert_bytes == m.experts &&
+                       expert_bytes == c.expert * hot, "loader slice closure");
+                std::printf("synthetic mixed=%d card=%d ff=%d free=%zu usable=%zu arena=%zu room=%zu\n",
+                            mixed,k,c.fb1-c.fb0,d.available[k],c.usable,m.total(),room);
+            }
+            expect(block == FFB && hot == least && hot == st.resident, "stage capacity is the tightest scaled room");
+        }
+        std::printf("synthetic mixed=%d stage capacities %lld + %lld\n",mixed,
+                    (long long)q.stages[0].resident,(long long)q.stages[1].resident);
+        auto tight = d;
+        tight.available[7] = 10 * gib;
+        auto limited = plan(main,&eg,&draft,stages,cards);
+        reserve_eight(limited,tight);
+        auto lower = load_plan(limited,main,4096,6,{},0,scratch);
+        expect(lower.model.stages[0].resident == q.stages[0].resident &&
+               lower.model.stages[1].resident < q.stages[1].resident, "last card limits only its own stage");
+        tight.available[7] = gib;
+        reject([&] { reserve_eight(limited,tight); }, "VRAM");
+        tight.available[7] = tight.props[7].bytes+1;
+        reject([&] { reserve_eight(limited,tight); }, "VRAM");
+        p.cards[0].usable = load.draft.reserve();
+        reject([&] { load_plan(p,main,4096,6,{},0,scratch); }, "reserve exceeds");
+    }
+}
+
 void test_draft_placement(Plan p, const Layout& main, const Plan& no_draft) {
     const auto expect = [](bool ok, const char* msg) { ++checks; if (!ok) failed(msg); };
     const auto refuses = [&](const auto& f, const char* msg) {
@@ -1580,7 +1758,8 @@ int main() {
         test_paired_server();
         test_admission_progress();
         test_admit_overlap();
-        test_device_staging(fnx::NCARD == 4 ? p4 : p6, us);
+        if (fnx::NCARD == 8) test_eight(us, me, ds);
+        else test_device_staging(fnx::NCARD == 4 ? p4 : p6, us);
         test_draft_placement(p6, us, plan(us, &me, nullptr, two));
         test_shared_load(p4, p6);
         passes("without DSpark on 4 cards", us, &me, nullptr, one);

@@ -93,20 +93,22 @@ struct EngramTable {
     size_t bytes = 0;
 };
 
-// The box (PLAN §3): six V100s, PCI bus order; cards 0-1 32 GB and 2-3 16 GB on node0, 4-5 16 GB on node1. Peer access
-// only within a socket, so six cards are two stages
+// dev is the CUDA logical ordinal. The original four/six use the box map.
+// Eight-card planning takes a separate, ordered inventory from the loader.
 struct Card {
     int dev = 0, node = 0;
     size_t vram = 0;
 };
 std::vector<Card> box_cards();
+std::vector<Card> example_eight_cards();  // CPU tools only, four 32 GiB then four 16 GiB
 
 // A stage of the pipeline: its cards (the box's, in order) and its first layer; it runs to the next stage's first
 // layer, the last to NL and the head
 struct StageSpec {
     int cards = 0, lo = 0;
 };
-// FNX_NCARD=4: one stage, node0's four cards; 6: node0's four run layers [0, l0), node1's two [l0, NL) and the head
+// Four cards run [0, l0), then the remaining two or four run [l0, NL) and the head.
+// A single group of four runs the entire model.
 std::vector<StageSpec> stages_for(int ncard, int l0);
 constexpr int L0_DEFAULT = 27;   // the map's first split (the probe prints 25-30; the first window measures)
 
@@ -174,10 +176,11 @@ struct Plan {
 // engine is written for: a key it does not read or a value it is not written for, a tensor missing, of another type
 // or shape, or one it does not know, a file set missing what no other file gives, an Engram table that is not the one
 // the main GGUF's hash describes, a DSpark of another checkpoint, a card count or stage it cannot run
-Plan plan(const Layout& main, const Layout* engram, const Layout* dspark, const std::vector<StageSpec>& stages);
+Plan plan(const Layout& main, const Layout* engram, const Layout* dspark, const std::vector<StageSpec>& stages,
+          const std::vector<Card>& eight = {});
 
-// the build's counts: one stage of node0's four cards, or two of four and two
-constexpr bool ncard_ok(int n) { return n == 4 || n == 6; }
+// Each stage has its own ring.
+constexpr bool ncard_ok(int n) { return n == 4 || n == 6 || n == 8; }
 
 }  // namespace fnx::ds41
 

@@ -36,7 +36,9 @@ refused "not '5'" FNX_NCARD=5
 refused "FNX_MODEL: fnx, 35b, 27b, nano or ds41, not 'q4'" FNX_MODEL=q4
 refused "FNX_MODEL=27b: two, three or four cards" FNX_MODEL=27b FNX_NCARD=6
 refused "FNX_MODEL=ds41: four cards (one stage, node0's) or six" FNX_MODEL=ds41 FNX_NCARD=3
-refused "FNX_MODEL=ds41: four cards (one stage, node0's) or six" FNX_MODEL=ds41 FNX_NCARD=8
+refused "FNX_MODEL=ds41: four cards (one stage, node0's) or six" FNX_MODEL=ds41 FNX_NCARD=2
+refused "4+4 requires ARCH=70" FNX_MODEL=ds41 FNX_NCARD=8 ARCH=86
+refused "FNX_MODEL=ds41 builds" FNX_MODEL=ds41 FNX_NCARD=8 bin/ds41_load_test
 # each model's programs asked of the other's build, which would otherwise rewrite build/model on the way to refusing
 refused "make FNX_MODEL=27b" FNX_MODEL=fnx bin/s27_bw_probe
 refused "Flash-Next's and the 35B's, not FNX_MODEL=27b's" FNX_MODEL=27b lab
@@ -47,7 +49,7 @@ refused "FNX_MODEL=nano builds" FNX_MODEL=nano lab
 refused "FNX_MODEL=nano builds" FNX_MODEL=nano test-bin
 refused "make FNX_MODEL=nano" FNX_MODEL=35b bin/nano_probe
 refused "make FNX_MODEL=nano" FNX_MODEL=fnx bin/nano_top_test
-# ds41's shared Engine and range checker build at both counts; the Qwen lab is refused
+# The Qwen lab is refused on a ds41 build.
 refused "FNX_MODEL=ds41 builds" FNX_MODEL=ds41 FNX_NCARD=6 lab
 refused "make FNX_MODEL=ds41" FNX_MODEL=fnx bin/ds41_probe
 refused "make FNX_MODEL=ds41" FNX_MODEL=35b bin/ds41_contract_test

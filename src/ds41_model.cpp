@@ -689,8 +689,14 @@ std::vector<Card> box_cards() {
     return {{0, 0, GB32}, {1, 0, GB32}, {2, 0, GB16}, {3, 0, GB16}, {4, 1, GB16}, {5, 1, GB16}};
 }
 
+std::vector<Card> example_eight_cards() {
+    std::vector<Card> cards;
+    for (int k = 0; k < 8; ++k) cards.push_back({k, k / 4, size_t(k < 4 ? 32 : 16) << 30});
+    return cards;
+}
+
 std::vector<StageSpec> stages_for(int ncard, int l0) {
-    if (ncard == 6) return {{4, 0}, {2, l0}};
+    if (ncard == 6 || ncard == 8) return {{4, 0}, {ncard - 4, l0}};
     return {{ncard, 0}};
 }
 
@@ -715,22 +721,41 @@ std::string Plan::ratio_row() const {
     return s;
 }
 
-Plan plan(const Layout& main, const Layout* engram, const Layout* dspark, const std::vector<StageSpec>& stages) {
+Plan plan(const Layout& main, const Layout* engram, const Layout* dspark, const std::vector<StageSpec>& stages,
+          const std::vector<Card>& eight) {
     Errs e;
     Plan p;
 
-    // the stages: node0's four cards, then node1's two
+    // Validate the stage extents before sizing or indexing a card vector.
+    if (stages.empty() || stages.size() > 2) throw std::runtime_error("ds41: expected one or two stages");
     int ncard = 0;
-    for (const StageSpec& s : stages) ncard += s.cards;
-    if (!ncard_ok(ncard) || stages.empty() || stages.size() > 2)
+    for (const StageSpec& s : stages) {
+        if (s.cards <= 0 || s.cards > 8 - ncard) throw std::runtime_error("ds41: invalid stage card count");
+        ncard += s.cards;
+    }
+    if (!ncard_ok(ncard))
         e.add("FNX_NCARD=" + std::to_string(ncard) + " (" + std::to_string(stages.size()) +
-              " stage(s)): ds41 runs on 4 cards (one stage, node0's) or 6 (two: node0's four and node1's two)");
+              " stage(s)): ds41 runs on 4, 4+2 or 4+4 cards");
     else if (stages[0].cards != 4 || stages[0].lo != 0)
         e.add("stage 1 has " + std::to_string(stages[0].cards) + " cards from layer " + std::to_string(stages[0].lo) +
               ": the first stage is node0's four cards from layer 0");
-    else if (stages.size() == 2 && (stages[1].cards != 2 || stages[1].lo < 1 || stages[1].lo >= NL))
+    else if (ncard == 8) {
+        if (stages[1].lo != L0_DEFAULT) e.add("4+4 requires layer 27 as the first head-stage layer");
+        if (eight.size() != 8) throw std::runtime_error("ds41: eight cards require an explicit inventory");
+        int big = 0;
+        for (int k = 0; k < 8; ++k) {
+            const auto& c = eight[k];
+            if (c.dev != k || c.node != k / 4) e.add("4+4 requires logical cards in node 0 then node 1 order");
+            if (c.vram == (size_t(32) << 30)) ++big;
+            else if (c.vram != (size_t(16) << 30)) e.add("4+4 requires 16 or 32 GiB cards");
+        }
+        if (big != 4 || eight[0].vram != (size_t(32) << 30))
+            e.add("4+4 requires four 32 GiB cards including the draft owner on logical CUDA 0");
+    } else if (stages.size() == 2 && (stages[1].cards != 2 || stages[1].lo < 1 || stages[1].lo >= NL))
         e.add("stage 2 has " + std::to_string(stages[1].cards) + " cards from layer " + std::to_string(stages[1].lo) +
               ": the second stage is node1's two cards, from a layer in 1 to " + std::to_string(NL - 1));
+
+    if (ncard != 8 && !eight.empty()) e.add("the explicit inventory is for 4+4 only");
 
     // the main GGUF's keys and its blocks
     bool structure_ok = false;
@@ -873,7 +898,7 @@ Plan plan(const Layout& main, const Layout* engram, const Layout* dspark, const 
     }
 
     // the stages and cards: groups evenly, FF blocks by room, the vocabulary over the last stage
-    const std::vector<Card> box = box_cards();
+    const std::vector<Card> box = ncard == 8 ? eight : box_cards();
     const size_t expert_layer = nbytes(main.tensors.at("blk.0.ffn_gate_exps.weight")) + nbytes(main.tensors.at("blk.0.ffn_up_exps.weight")) +
                                 nbytes(main.tensors.at("blk.0.ffn_down_exps.weight"));
     int card0 = 0;
@@ -1032,6 +1057,11 @@ Plan prefix_plan(const Plan& base, const Gguf& g, int hi, int cut, bool one) {
     return p;
 }
 int dspark_owner(const char* setting, bool enabled, int ncard, int head_lead) {
+    if (ncard == 8) {
+        if (!enabled || head_lead != 4 || (setting && std::strcmp(setting, "0")))
+            throw std::runtime_error("ds41: 4+4 requires DSpark on logical CUDA 0 and head lead 4");
+        return 0;
+    }
     if (!setting) return enabled ? head_lead : -1;
     if (!enabled) throw std::runtime_error("ds41: FNX_DSPARK_DEVICE requires FNX_DSPARK");
     int owner = -1;
@@ -1054,6 +1084,7 @@ size_t dspark_buffer_bytes(int lanes, size_t scratch_bytes) {
 
 DraftPlacement dspark_placement(const Plan& p, int owner, int lanes, size_t scratch_bytes) {
     if (owner == -1) return {};
+    if (p.cards.size() == 8 && owner != 0) throw std::runtime_error("ds41: 4+4 DSpark requires logical CUDA 0");
     if (owner < 0 || owner >= int(p.cards.size()) || p.cards[owner].dev != owner || !p.dspark || !p.dspark_device_weights || !scratch_bytes)
         throw std::runtime_error("ds41: invalid DSpark placement or weights (DSpark needs a Q8_0 target head and embedding)");
     const auto& head = p.stages.back();

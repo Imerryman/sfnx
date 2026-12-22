@@ -11,13 +11,13 @@ namespace fnx::ds41 {
 constexpr int WIDE_PROMPT = 2 * MAXT;
 static_assert(WIDE_PROMPT == 32, "one warp of descriptors and head results");
 
-inline int prompt_width_option(bool six_card_pool) {
+inline int prompt_width_option(bool staged_pool) {
     const auto width = env_int("FNX_DS41_PROMPT_ROWS", MAXT);
     if (width == MAXT) return MAXT;
     const char* path = std::getenv("FNX_DS41_PREFILL");
-    if (width != WIDE_PROMPT || !six_card_pool || env_int("FNX_TIER_ADMIT", 1) != 0 ||
+    if (width != WIDE_PROMPT || !staged_pool || env_int("FNX_TIER_ADMIT", 1) != 0 ||
         env_int("FNX_DS41_ADMIT_OVERLAP", 0) != 0 || (path && std::strcmp(path, "simple")))
-        throw std::runtime_error("FNX_DS41_PROMPT_ROWS: 16 or 32 (six-card frozen CPU pool, ordinary prefill, no admission overlap)");
+        throw std::runtime_error("FNX_DS41_PROMPT_ROWS: 16 or 32 (staged frozen CPU pool, ordinary prefill, no admission overlap)");
     return WIDE_PROMPT;
 }
 
