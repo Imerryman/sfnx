@@ -347,7 +347,11 @@ void BatchDecoder::draft_next(const std::vector<BatchLane*>& lanes, const std::v
         }
     }
     const int ng = (int) going.size();
-    const double base = cost_.round_ms + cost_.rows_ms(ng) + (mtp ? cost_.call_ms * ng : 0.0);
+    // together, the lanes' draft calls are one a position of the longest chain: a lane's draft costs its share of one
+    const bool together = mtp && ng > 1 && Engine::drafts_lanes();
+    RowCost cost = cost_;
+    if (together) cost.chain_ms /= ng;
+    const double base = cost_.round_ms + cost_.rows_ms(ng) + (mtp ? cost_.call_ms * (together ? 1 : ng) : 0.0);
     std::vector<int> plan;
     if (fixed_ >= 0) {
         for (const RowOffer& of : offers) plan.push_back(std::min(fixed_, of.avail));
@@ -355,11 +359,11 @@ void BatchDecoder::draft_next(const std::vector<BatchLane*>& lanes, const std::v
         std::vector<int> ids;
         for (int i : going) ids.push_back(lanes[(size_t) i]->lane);
         const std::vector<std::vector<int>> held = e_.held_layouts(ids);
-        plan = choose_rows(offers, MAXT, base, cost_, held, capture_ms_ / horizon_);
+        plan = choose_rows(offers, MAXT, base, cost, held, capture_ms_ / horizon_);
         // what the plan would be with captures free: the same one blocked by the capture's charge SWITCH_AFTER windows
         // in a row is a lasting preference (the first windows' priors can hold a layout that never pays), so it goes in
         // and the capture is paid once
-        const std::vector<int> free_plan = choose_rows(offers, MAXT, base, cost_, held, 0.0);
+        const std::vector<int> free_plan = choose_rows(offers, MAXT, base, cost, held, 0.0);
         if (free_plan != plan) {
             blocked_streak_ = free_plan == blocked_ ? blocked_streak_ + 1 : 1;
             blocked_ = free_plan;
@@ -384,6 +388,7 @@ void BatchDecoder::draft_next(const std::vector<BatchLane*>& lanes, const std::v
         }
         std::fprintf(stderr, "%s\n", s.c_str());
     }
+    if (together) return draft_together(lanes, going, r0, got, look, chain_room, plan);
     for (size_t g = 0; g < going.size(); ++g) {
         const int i = going[g];
         BatchLane& L = *lanes[(size_t) i];
@@ -423,6 +428,89 @@ void BatchDecoder::draft_next(const std::vector<BatchLane*>& lanes, const std::v
             Dist q;
             L.drafts.push_back(draft_one(L, 1, false, j == 1 ? used - 1 : 0, {L.drafts.back()}, p + used - 1 + j, pen_seq, q));
             L.qs.push_back(std::move(q));
+        }
+    }
+}
+
+// as the loop above lane by lane: the same calls' rows, the lane's own draws in the same order, so the same drafts
+void BatchDecoder::draft_together(const std::vector<BatchLane*>& lanes, const std::vector<int>& going, const std::vector<int>& r0,
+                                  const std::vector<std::vector<int>>& got, const std::vector<std::vector<int>>& look,
+                                  const std::vector<int>& chain_room, const std::vector<int>& plan) {
+    struct Chain {
+        BatchLane* L;
+        int k = 0, src = 0, pos = 0;   // its drafts in all; the row its next one goes on from, and that one's cell
+        std::vector<int> pen_seq;
+    };
+    std::vector<Chain> at(going.size());
+    bool any_samp = false;
+    auto samples = [&](const BatchLane& L) { return draft_t_ > 0.0 && L.s.temperature > 0.f; };
+    auto ask = [&](Chain& c, std::vector<int> toks, int src, int pos0) {
+        Engine::DraftAsk a;
+        a.lane = c.L->lane, a.src = src, a.pos0 = pos0, a.tokens = std::move(toks);
+        if ((a.pen = pen_drafts_ && penalizes(c.L->s))) a.row = penalty_row(c.pen_seq, c.L->s);
+        return a;
+    };
+    auto take = [&](BatchLane& L, const Engine::Drafted& d, Dist& q) {
+        q = Dist{};
+        if (!samples(L)) return d.tok;
+        std::uniform_real_distribution<double> unif(0.0, 1.0);
+        q = draft_dist(d.cands, L.s, draft_t_);
+        return draw(q, unif(L.rng));
+    };
+    std::vector<Engine::DraftAsk> asks;
+    for (size_t g = 0; g < going.size(); ++g) {
+        const int i = going[g], used = (int) got[(size_t) i].size();
+        Chain& c = at[g];
+        c.L = lanes[(size_t) i];
+        c.pos = e_.lane_pos(c.L->lane) - used;   // the lane's position before the window
+        any_samp = any_samp || samples(*c.L);
+        if (pen_drafts_ && penalizes(c.L->s)) c.pen_seq = tail(c.L->ctx, c.L->s.pen_last_n);
+        asks.push_back(ask(c, got[(size_t) i], r0[(size_t) i], c.pos));
+    }
+    std::vector<Engine::Drafted> r = e_.draft_lanes(asks, true, any_samp);
+    ++last_calls;
+    int row = 0;
+    for (size_t g = 0; g < going.size(); ++g) {
+        Chain& c = at[g];
+        BatchLane& L = *c.L;
+        const int used = (int) got[(size_t) going[g]].size(), d = plan[g];
+        row += used;
+        c.src = row - 1;
+        c.pos += used;   // its first chain draft's cell
+        Dist q1;
+        const int d1 = take(L, r[g], q1);
+        if (d == 0) L.shadow = d1, L.shadow_q = q1;
+        if (!look[g].empty() && look[g][0] == d1) {   // the lookup stands behind the draft layer's d1, as alone
+            L.drafts.assign(look[g].begin(), look[g].begin() + d);
+            L.qs.assign((size_t) d, Dist{});
+            if (d > 0) L.qs[0] = std::move(q1);
+            continue;
+        }
+        c.k = std::min(d, chain_room[g]);
+        if (c.k == 0) continue;
+        ++L.chains;
+        L.chain = true;
+        L.drafts = {d1};
+        L.qs.clear();
+        L.qs.push_back(std::move(q1));
+    }
+    for (int j = 1;; ++j) {
+        std::vector<Chain*> on;
+        for (Chain& c : at)
+            if (j < c.k) on.push_back(&c);
+        if (on.empty()) return;
+        asks.clear();
+        for (Chain* c : on) {
+            if (pen_drafts_ && penalizes(c->L->s)) c->pen_seq.push_back(c->L->drafts.back());
+            asks.push_back(ask(*c, {c->L->drafts.back()}, c->src, c->pos - 1 + j));
+        }
+        r = e_.draft_lanes(asks, false, any_samp);
+        ++last_calls;
+        for (size_t n = 0; n < on.size(); ++n) {
+            Dist q;
+            on[n]->L->drafts.push_back(take(*on[n]->L, r[n], q));
+            on[n]->L->qs.push_back(std::move(q));
+            on[n]->src = (int) n;
         }
     }
 }

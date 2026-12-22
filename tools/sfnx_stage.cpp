@@ -162,6 +162,26 @@ int main(int argc, char** argv) {
                     r->chan.reply(fnx::PK_DRAFTED, num, o);
                     break;
                 }
+                case fnx::PK_DRAFT_LANES: {
+                    const int n = c.get(), from_main = c.get(), cands = c.get();
+                    std::vector<fnx::Engine::DraftAsk> asks((size_t) n);
+                    for (fnx::Engine::DraftAsk& a : asks) {
+                        a.lane = c.get(), a.src = c.get(), a.pos0 = c.get(), a.tokens = c.get_list();
+                        if ((a.pen = c.get() != 0)) a.row = get_pen(c);
+                    }
+                    c.done();
+                    fnx::Engine& E = eng();
+                    const auto got = E.draft_lanes(asks, from_main != 0, cands != 0);
+                    fnx::PipeMsg o;
+                    o.put_f((float) E.last_draft_gpu_ms);
+                    for (const auto& d : got) {
+                        o.put(d.tok);
+                        o.put((int) d.cands.size());
+                        for (const auto& vt : d.cands) o.put_f(vt.first), o.put(vt.second);
+                    }
+                    r->chan.reply(fnx::PK_DRAFTED_LANES, num, o);
+                    break;
+                }
                 case fnx::PK_TOP: {
                     const int T = c.get(), rows = c.get();
                     fnx::Engine::Penalties pen;

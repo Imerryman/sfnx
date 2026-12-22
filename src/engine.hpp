@@ -122,6 +122,21 @@ public:
     int draft(int T, bool from_main, int src_row, const std::vector<int>& tokens, int pos0, const Penalties::Row* pen = nullptr,
               bool cands = false);
     std::vector<std::pair<float, int>> last_draft_cands;
+    // the same for several lanes in one draft-layer window (FNX_DRAFT_LANES=1, Flash-Next's engine): each lane's rows as
+    // draft()'s, src its first source row in the last batched window (from_main) or in the last call, whose rows are its
+    // asks' one after another. A draft an ask, its candidates with cands: what draft() gives the lane alone
+    struct DraftAsk {
+        int lane = 0, src = 0, pos0 = 0;
+        std::vector<int> tokens;
+        bool pen = false;
+        Penalties::Row row;
+    };
+    struct Drafted {
+        int tok = 0;
+        std::vector<std::pair<float, int>> cands;
+    };
+    std::vector<Drafted> draft_lanes(const std::vector<DraftAsk>& asks, bool from_main, bool cands);
+    static bool drafts_lanes();
     double last_draft_ms = 0.0;       // wall time of the last draft()
     double last_draft_gpu_ms = 0.0;   // its graph's GPU time (the slowest card)
     // lanes: sequences held on the engine at once. Lane 0 exists from the start; add_lane() makes another, its
@@ -463,6 +478,7 @@ private:
     // ---- end ds41 WP5b
     // ---- end pipeline stages
     void mtp_enqueue(int T);
+    void mtp_enqueue_lanes(int c, const std::vector<DraftAsk>& asks);   // one card's part of draft_lanes
     const Mtp* mtp_ = nullptr;
     std::vector<Pf*> pf_;
     // the prompt path's rows per chunk (FNX_PF_ROWS, a multiple of MAXT up to 8192, default 4096: prompts over 1k tokens

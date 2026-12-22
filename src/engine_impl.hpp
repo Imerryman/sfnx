@@ -131,6 +131,16 @@ struct CardBuf {
     float* mtp_tk_v = nullptr;     // the last row's TOPK_N candidates (draft(cands)); mtp_zero: no penalties for top_tokens
     int *mtp_tk_i = nullptr, *mtp_zero = nullptr;
     unsigned* mtp_tk_err = nullptr;
+    // draft_lanes: each lane's cells and the tag ([MAXT][2]), its penalties ([MAXT] of penalize_row's pen, then 3 floats), each
+    // row's cell and page table (LaneRows), every row's candidates; h_: the same on the host, page-locked, this card's
+    struct DraftLanes {
+        int *ctl = nullptr, *pen = nullptr, *pos = nullptr, *tk_i = nullptr, *zero = nullptr;
+        float *par = nullptr, *tk_v = nullptr;
+        const int** rows = nullptr;
+        int *h_ctl = nullptr, *h_pen = nullptr, *h_pos = nullptr, *h_tk_i = nullptr;
+        float *h_par = nullptr, *h_tk_v = nullptr;
+        const int** h_rows = nullptr;
+    } dl;
     CopyJob* commit_jobs = nullptr;   // commit()'s copies (copy_many)
     // recorded after each upload of commit()'s (commit_rows()'s) table from its one page-locked host copy: the next
     // commit waits on it before writing that copy again

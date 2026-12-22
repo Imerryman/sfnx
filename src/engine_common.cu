@@ -1226,6 +1226,11 @@ bool ring_f32() {
     return v == 1;
 }
 
+#if FNX_27B || FNX_NANO || FNX_DS41
+bool Engine::drafts_lanes() { return false; }
+std::vector<Engine::Drafted> Engine::draft_lanes(const std::vector<DraftAsk>&, bool, bool) { throw std::runtime_error("draft_lanes: Flash-Next's engine only"); }
+#endif
+
 bool ring_direct() {
     const long long v = env_int("FNX_RING_DIRECT", 0);
     if (v != 0 && v != 1) throw std::runtime_error("FNX_RING_DIRECT: 0 or 1, got " + std::to_string(v));

@@ -1541,4 +1541,236 @@ void Engine::mtp_enqueue(int T) {
     }
 }
 
+// ---- several lanes' draft calls in one (engine.hpp draft_lanes, FNX_DRAFT_LANES)
+bool Engine::drafts_lanes() {
+    static const bool on = [] {
+        const long long v = env_int("FNX_DRAFT_LANES", 0);
+        if (v != 0 && v != 1) throw std::runtime_error("FNX_DRAFT_LANES: 0 or 1, got " + std::to_string(v));
+        return v == 1;
+    }();
+    return on;
+}
+
+// mtp_enqueue for the asks' rows, one ask's after another's: its attention as a batched window's (enqueue_rows), each lane at
+// its own cells, page table and indexer ring; the rest does not know the lanes. Not captured: the lanes and their row counts
+// change from call to call, and a card's launches run beside its own work
+void Engine::mtp_enqueue_lanes(int c, const std::vector<DraftAsk>& asks) {
+    CardBuf& b = *cb_[c];
+    const CardW& w = m_.cards[c];
+    const MtpCard& mc = mtp_->cards[c];
+    const LayerW& L = mc.L;
+    const CardBuf::DraftLanes& d = b.dl;
+    const float eps = m_.eps;
+    const unsigned* tag = (const unsigned*) (d.ctl + 1);
+    const int nv = mc.dv1 - mc.dv0, mp = max_ctx_ / 4;
+    int T = 0;
+    for (const DraftAsk& a : asks) T += (int) a.tokens.size();
+    auto each_lane = [&](auto&& f) {   // f(lane, its page table, first row, rows, cells)
+        int r = 0;
+        for (size_t i = 0; i < asks.size(); ++i) {
+            const LaneDev& LD = b.lanes[(size_t) asks[i].lane];
+            KvPages pg = b.pg;
+            pg.pt = LD.pt;
+            const int k = (int) asks[i].tokens.size();
+            f(LD, pg, (size_t) r, k, d.ctl + 2 * i);
+            r += k;
+        }
+    };
+    rms_norm_rows(b.mtp_emb, mc.norm_emb, b.mtp_en, T, N, eps, b.st);
+    quantize_q8_1(b.mtp_en, b.xq, N, T, b.st);
+    dense(mc.fc_emb, nullptr, b.xq, b.mtp_e2, b, T);
+#if FNX_35B
+    rms_norm_streams(b.mtp_src, mc.norm_hid, b.mtp_hn, T, eps, b.st);
+#else
+    rms_norm_rows(b.mtp_src, mc.norm_hid, b.mtp_hn, T, D, eps, b.st);
+#endif
+    quantize_q8_1(b.mtp_hn, b.xq, N, HC * T, b.st);
+    for (int r0 = 0; r0 < HC * T; r0 += MAXT)   // every stream of every row through fc_hidden
+        q8s_gemv(mc.fc_hid.s, N, N, (const uint8_t*) b.xq + (size_t) r0 * q8_1_bytes(N), b.mtp_h2 + (size_t) r0 * N, N, std::min(MAXT, HC * T - r0), b.st);
+    add_streams(b.mtp_h2, b.mtp_e2, b.mtp_R, T, b.st);
+    hc_read(b.mtp_R, nullptr, nullptr, L.hc_norm[0], L.hc_down[0], L.hc_up[0], L.hc_inj[0], L.hc_inj_q8[0], eps, b.mixed, b.inj_a, b.hcs, b.ring.err, T, b.st, b.xq);
+    if (!L.idx_wq) dense(L.idx_qk, b.mixed, b.xq, b.qsa_y, b, T);
+    else qsa_proj(L.idx_wq, L.idx_wk, b.mixed, b.qsa_y, T, b.st);
+    dense(L.wq, b.mixed, b.xq, b.qg, b, T);
+    dense(L.wk, b.mixed, b.xq, b.k, b, T);
+    dense(L.wv, b.mixed, b.xq, b.v, b, T);
+    each_lane([&](const LaneDev& LD, const KvPages& pg, size_t r, int k, const int* ctl) {
+        qsa_index(b.qsa_y + r * qsa_rows(), L.idx_qn, L.idx_kn, LD.mtp_ring, b.mtp_qsa_pooled, pg, b.qsa_q + r * 512, ctl, k, eps, rope_of(LD.mrope), b.att_ring.card,
+                  b.st);
+    });
+    const LaneRows lr{d.rows, d.rows + MAXT};
+    qsa_pick_begin(b.qsa_q, b.mtp_qsa_pooled, b.pg, b.qsa_scores, mp, nullptr, lr, T, b.qx, tag, 128, b.st);
+    each_lane([&](const LaneDev& LD, const KvPages& pg, size_t r, int k, const int* ctl) {
+        attn_prep(b.qg + r * NQH * 2 * HD, b.k + r * NKVH * HD, L.q_norm, L.k_norm, NQH, NKVH, ctl, k, eps, rope_of(LD.mrope), b.st);
+        kv_append(b.k + r * NKVH * HD, b.v + r * NKVH * HD, b.mtp_kc, b.mtp_vc, pg, b.att_ring.card, k, ctl, b.st);
+    });
+    qsa_pick_end(b.qsa_cells, b.qsa_ncells, nullptr, lr, T, b.qx, tag, 128, b.st);
+    attn_part_lanes(b.qg, b.mtp_kc, b.mtp_vc, b.pg, lr, T, b.att_part, b.st, b.qsa_cells, b.qsa_ncells, b.att_ring.card);
+    attn_finish(b.qg, b.att, b.att_ring, tag, 128, T, b.att_part, b.st);
+    quantize_q8_1(b.att, b.xq, w.nq * HD, T, b.st);
+    dense(L.wo, b.att, b.xq, b.bo_a, b, T);
+    card_sum(b, b.bo_a, T, tag, 0);
+    ffn_half(T, 1, b, w, L, b.mtp_R, d.ctl);
+    hc_read(b.mtp_R, b.bo_f, b.inj_f, mc.mix_norm, mc.mix_down, mc.mix_up, nullptr, false, eps, b.mixed, b.inj_a, b.hcs, b.ring.err, T, b.st, b.xq);
+    dense(mc.head, b.mixed, b.xq, b.mtp_logits, b, T);
+    each_lane([&](const LaneDev&, const KvPages&, size_t r, int k, const int* ctl) {
+        const size_t i = (size_t) (ctl - d.ctl) / 2;
+        penalize_row(b.mtp_logits + (r + (size_t) k - 1) * (size_t) nv, nv, d.pen + i * (1 + 2 * PEN_CAP), d.par + 3 * i, b.st);
+    });
+    argmax(b.mtp_logits, nv, T, mc.dv0, b.mtp_bv, b.mtp_bi, b.am_keys, b.ring.err, b.st);
+}
+
+std::vector<Engine::Drafted> Engine::draft_lanes(const std::vector<DraftAsk>& asks, bool from_main, bool cands) {
+    if (!mtp_) throw std::runtime_error("draft: no draft layer attached");
+    if (!h_.R0) throw std::runtime_error("draft: no window has run (it drafts from a window's rows)");
+    if (rec_on()) throw std::runtime_error("FNX_REC: not with FNX_DRAFT_LANES=1");
+    const int n = (int) asks.size();
+    int T = 0;
+    std::vector<bool> seen(lanes_.size(), false);
+    for (const DraftAsk& a : asks) {
+        const int k = (int) a.tokens.size();
+        if (a.lane < 0 || a.lane >= (int) lanes_.size() || seen[(size_t) a.lane]) throw std::runtime_error("draft: a lane once, and one there is");
+        if (k < 1 || a.src < 0 || a.src + k > MAXT || a.pos0 < 0 || a.pos0 + k > max_ctx_) throw std::runtime_error("draft: a lane's rows or cells out of range");
+        seen[(size_t) a.lane] = true;
+        T += k;
+    }
+    if (n < 1 || T > MAXT) throw std::runtime_error("draft: 1..MAXT rows over the lanes");
+    for (const DraftAsk& a : asks) ensure_pages_of(a.lane, a.pos0 + (int) a.tokens.size());
+    const auto t0 = std::chrono::steady_clock::now();
+    std::vector<Drafted> out((size_t) n);
+    if (remote_next()) {   // the draft layer is the last stage's process's
+        PipeMsg m;
+        m.put(n), m.put((int) from_main), m.put((int) cands);
+        for (const DraftAsk& a : asks) {
+            m.put(a.lane), m.put(a.src), m.put(a.pos0), m.put_list(a.tokens), m.put((int) a.pen);
+            if (!a.pen) continue;
+            m.put_f(a.row.repeat), m.put_f(a.row.freq), m.put_f(a.row.present);
+            m.put((int) a.row.counts.size());
+            for (const auto& tc : a.row.counts) m.put(tc.first), m.put(tc.second);
+        }
+        PipeMsg r = remote_->call(PK_DRAFT_LANES, m, PK_DRAFTED_LANES);
+        last_draft_gpu_ms = r.get_f();
+        for (Drafted& d : out) {
+            d.tok = r.get();
+            d.cands.resize((size_t) r.get());
+            for (auto& vt : d.cands) vt.first = r.get_f(), vt.second = r.get();
+        }
+        r.done();
+        last_draft_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        return out;
+    }
+    constexpr int PW = 1 + 2 * PEN_CAP;
+    for (int c = 0; c < NCARD && !cb_[c]->dl.ctl; ++c) {
+        CardBuf::DraftLanes& d = cb_[c]->dl;
+        ck(cudaSetDevice(cb_[c]->dev), "set");
+        d.pen = dalloc<int>((size_t) MAXT * PW), d.pos = dalloc<int>(MAXT), d.tk_i = dalloc<int>((size_t) MAXT * TOPK_N), d.zero = dalloc<int>(MAXT);
+        d.par = dalloc<float>((size_t) MAXT * 3), d.tk_v = dalloc<float>((size_t) MAXT * TOPK_N);
+        d.rows = dalloc<const int*>((size_t) 2 * MAXT);
+        ck(cudaMemset(d.zero, 0, MAXT * sizeof(int)), "draft zeros");
+        d.h_ctl = halloc<int>((size_t) MAXT * 2), d.h_pen = halloc<int>((size_t) MAXT * PW), d.h_pos = halloc<int>(MAXT);
+        d.h_tk_i = halloc<int>((size_t) MAXT * TOPK_N), d.h_par = halloc<float>((size_t) MAXT * 3), d.h_tk_v = halloc<float>((size_t) MAXT * TOPK_N);
+        d.h_rows = halloc<const int*>((size_t) 2 * MAXT);
+        d.ctl = dalloc<int>((size_t) MAXT * 2);
+    }
+    {
+        int r = 0;
+        for (const DraftAsk& a : asks)
+            for (size_t t = 0; t < a.tokens.size(); ++t) embed_token(a.tokens[t], a.pos0 + (int) t + 1, h_.mtp_emb + (size_t) r++ * N);
+    }
+    const int tag = (int) ring_tag();
+    for (const DraftAsk& a : asks)
+        if ((int) a.row.counts.size() > PEN_CAP) throw std::runtime_error("draft: more penalized tokens than " + std::to_string(PEN_CAP));
+    std::vector<float> took((size_t) NCARD, 0.f);
+    on_cards([&](int c) {
+        if (!card_drafts(c)) return;
+        CardBuf& b = *cb_[c];
+        CardBuf::DraftLanes& d = b.dl;
+        const MtpCard& mc = mtp_->cards[c];
+        ck(cudaSetDevice(b.dev), "set");
+        auto up = [&](void* dev, const void* host, size_t bytes) { ck(cudaMemcpyAsync(dev, host, bytes, cudaMemcpyHostToDevice, b.st), "draft inputs"); };
+        int r = 0;
+        for (int i = 0; i < n; ++i) {
+            const DraftAsk& a = asks[(size_t) i];
+            const int k = (int) a.tokens.size();
+            d.h_ctl[2 * i] = a.pos0, d.h_ctl[2 * i + 1] = tag;
+            for (int t = 0; t < k; ++t) {
+                d.h_pos[r + t] = a.pos0 + t;
+                d.h_rows[r + t] = d.pos + r + t;
+                d.h_rows[MAXT + r + t] = b.lanes[(size_t) a.lane].pt;
+            }
+            // the penalized tokens in this card's slice of the draft vocabulary: {how many, indexes, counts}
+            int* hp = d.h_pen + (size_t) i * PW;
+            int m = 0;
+            if (a.pen) {
+                d.h_par[3 * i] = a.row.repeat, d.h_par[3 * i + 1] = a.row.freq, d.h_par[3 * i + 2] = a.row.present;
+                for (const auto& [tok, cnt] : a.row.counts) {
+                    const int di = tok >= 0 && tok < (int) draft_index_.size() ? draft_index_[(size_t) tok] : -1;
+                    if (di >= mc.dv0 && di < mc.dv1) hp[1 + m] = di - mc.dv0, hp[1 + PEN_CAP + m] = cnt, ++m;
+                }
+                std::memmove(hp + 1 + m, hp + 1 + PEN_CAP, (size_t) m * 4);
+            } else {
+                d.h_par[3 * i] = 1.f, d.h_par[3 * i + 1] = d.h_par[3 * i + 2] = 0.f;
+            }
+            hp[0] = m;
+            up(d.pen + (size_t) i * PW, hp, (size_t) (1 + 2 * m) * 4);
+            ck(cudaMemcpyAsync(b.mtp_src + (size_t) r * ROW_W, draft_src(b, from_main) + (size_t) a.src * ROW_W, (size_t) k * ROW_W * 4, cudaMemcpyDeviceToDevice, b.st),
+               "draft source rows");
+            r += k;
+        }
+        up(b.mtp_emb, h_.mtp_emb, (size_t) T * N * 4);
+        up(d.ctl, d.h_ctl, (size_t) n * 2 * 4);
+        up(d.pos, d.h_pos, (size_t) T * 4);
+        up(d.par, d.h_par, (size_t) n * 3 * 4);
+        up(d.rows, d.h_rows, (size_t) 2 * MAXT * sizeof(const int*));
+        ck(cudaEventRecord(b.ev0, b.st), "event");
+        mtp_enqueue_lanes(c, asks);
+        const int nv = mc.dv1 - mc.dv0;
+        if (cands && nv > 0) {   // the asks' last rows are penalized already
+            ck(cudaMemsetAsync(b.mtp_tk_err, 0, 4, b.st), "draft top err");
+            fnx::top_tokens(b.mtp_logits, nv, T, mc.dv0, d.zero, d.zero, d.zero, 1, d.par, d.tk_v, d.tk_i, b.mtp_tk_err, b.st);
+        }
+        ck(cudaEventRecord(b.ev1, b.st), "event");
+        auto down = [&](void* host, const void* dev, size_t bytes) { ck(cudaMemcpyAsync(host, dev, bytes, cudaMemcpyDeviceToHost, b.st), "drafts"); };
+        down(h_.bv + (size_t) c * MAXT, b.mtp_bv, (size_t) T * 4);
+        down(h_.bi + (size_t) c * MAXT, b.mtp_bi, (size_t) T * 4);
+        down(&h_.err[c], err_word(b), 4);
+        if (cands && nv > 0) {
+            down(d.h_tk_v, d.tk_v, (size_t) T * TOPK_N * 4);
+            down(d.h_tk_i, d.tk_i, (size_t) T * TOPK_N * 4);
+            down(h_.mtp_tk_err + c, b.mtp_tk_err, 4);
+        }
+        ck(cudaStreamSynchronize(b.st), "draft sync");
+        ck(cudaEventElapsedTime(&took[(size_t) c], b.ev0, b.ev1), "event time");
+    });
+    unsigned err = 0;
+    last_draft_gpu_ms = 0.0;
+    for (int c = 0; c < NCARD; ++c)
+        if (card_drafts(c)) err |= h_.err[c], last_draft_gpu_ms = std::max(last_draft_gpu_ms, (double) took[(size_t) c]);
+    if (const char* e = window_error(err, true)) throw std::runtime_error(std::string("draft: ") + e);
+    int r = -1;
+    for (int i = 0; i < n; ++i) {
+        r += (int) asks[(size_t) i].tokens.size();   // the ask's last row
+        auto best = [&](int c) { return h_.bv[(size_t) c * MAXT + (size_t) r]; };
+        int at = stage(stages().draft).c0;
+        for (int c = at + 1; c < NCARD; ++c)
+            if (mtp_->cards[c].dv1 > mtp_->cards[c].dv0 && best(c) > best(at)) at = c;
+        Drafted& d = out[(size_t) i];
+        d.tok = mtp_->vocab[h_.bi[(size_t) at * MAXT + (size_t) r]];
+        if (!cands) continue;
+        for (int c = 0; c < NCARD; ++c) {
+            if (mtp_->cards[c].dv1 <= mtp_->cards[c].dv0) continue;
+            if (h_.mtp_tk_err[c] & 16u) throw std::runtime_error("draft: the draft layer's logits hold a NaN or inf");
+            const CardBuf::DraftLanes& dl = cb_[c]->dl;
+            for (int k = 0; k < TOPK_N; ++k)
+                d.cands.emplace_back(dl.h_tk_v[(size_t) r * TOPK_N + (size_t) k], mtp_->vocab[dl.h_tk_i[(size_t) r * TOPK_N + (size_t) k]]);
+        }
+        std::sort(d.cands.begin(), d.cands.end(), [](const std::pair<float, int>& a, const std::pair<float, int>& b) {
+            return a.first > b.first || (a.first == b.first && a.second < b.second);
+        });
+        d.cands.resize(TOPK_N);
+    }
+    last_draft_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    return out;
+}
+
 }  // namespace fnx

@@ -91,6 +91,9 @@ private:
     void prepare(const std::vector<BatchLane*>& lanes, const std::vector<int>* limit, Pending& p) const;
     std::vector<Emitted> settle_rows(const Pending& pw, const std::vector<int>& o, const std::vector<int>& limit,
                                      const std::function<void(int, int)>& emit, const std::function<void(const std::vector<int>&)>& commit);
+    // the lanes' first drafts and chains, every lane still drafting in one call (Engine::draft_lanes): draft_next's last part
+    void draft_together(const std::vector<BatchLane*>& lanes, const std::vector<int>& going, const std::vector<int>& r0, const std::vector<std::vector<int>>& got,
+                        const std::vector<std::vector<int>>& look, const std::vector<int>& chain_room, const std::vector<int>& plan);
     // one draft from the draft layer for lane L's next token after pen_seq (the penalty window before it), q its
     // distribution when the draft is drawn from it
     int draft_one(BatchLane& L, int T, bool from_main, int src_row, const std::vector<int>& toks, int pos0, const std::vector<int>& pen_seq,
