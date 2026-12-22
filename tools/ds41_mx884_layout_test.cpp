@@ -1,5 +1,6 @@
 // Exhaust the fragment and scratch identities on a CPU. This cannot exercise HMMA.
 #include "../src/ds41_mx884_layout.hpp"
+#include "ds41_mx884_owner.hpp"
 #include <array>
 #include <cstdint>
 #include <cstdio>
@@ -12,7 +13,38 @@ static void require(bool ok) {
     if (!ok) throw std::runtime_error("mx884 fragment, range or reduction mismatch");
 }
 
+// Probe owner grant on a real pipe. No CUDA context in this test.
+static void check_owner() {
+    using namespace mx884_owner;
+    unsigned char id[16] = {0xab,0x01,0x7f,0x80,0xff};
+    const auto nonce = hex16(id);
+    if (nonce != "ab017f80ff0000000000000000000000") throw std::runtime_error("bad UUID conversion");
+    const std::string ok = "GO " + nonce + "\n";
+    auto trial = [&](const std::string& msg, bool close_writer, int milliseconds, bool expected) {
+        int fds[2];
+        if (pipe(fds) != 0) throw std::runtime_error("pipe");
+        if (!msg.empty() && write(fds[1], msg.data(), msg.size()) != ssize_t(msg.size())) throw std::runtime_error("write");
+        if (close_writer) close(fds[1]);
+        const bool actual = grant(fds[0], nonce, Clock::now() + std::chrono::milliseconds(milliseconds));
+        close(fds[0]);
+        if (!close_writer) close(fds[1]);
+        if (actual != expected) throw std::runtime_error("probe ownership frame");
+    };
+    trial(ok, true, 1000, true);
+    trial(ok, false, 1000, true);
+    trial("", true, 1000, false);
+    trial(ok.substr(0,12), true, 1000, false);
+    trial(ok.substr(0,12), false, 10, false);
+    trial(ok, true, -1, false);
+    trial("GO " + std::string(32,'0') + "\n", true, 1000, false);
+    trial("NO " + nonce + "\n", true, 1000, false);
+    trial(ok + "x", true, 1000, false);
+    trial("GO " + nonce + std::string(1,'\0'), true, 1000, false);
+    std::puts("PASS probe UUID and 10 pipe cases including wrong nonce, EOF, partial and expired grant");
+}
+
 int main() {
+    check_owner();
     // The PTX tables give these coordinates within one quad pair, by lane.
     constexpr int rows[] = {0,1,0,1,4,5,4,5}, cols[] = {0,0,2,2,0,0,2,2};
     constexpr int dr[] = {0,0,2,2,0,0,2,2}, dc[] = {0,1,0,1,4,5,4,5};
