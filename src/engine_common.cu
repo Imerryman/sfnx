@@ -3,6 +3,7 @@
 #include "env.hpp"
 #include "graph_capture.hpp"
 #if FNX_DS41
+#include "ds41_prompt_pipeline.hpp"
 #include "ds41_verify_timing.hpp"
 #endif
 #include "pipe.hpp"
@@ -577,11 +578,10 @@ void each_card_thread(int n, const std::function<void(int)>& f) {
         if (e) std::rethrow_exception(e);
 }
 
-// The card whose copy of a lane's state card c takes: its own, but for ds41, whose stages hold a lane alike on each of their
-// cards (the first one's has the draft's rows behind the rest).
+// The card whose copy of a lane's state card c takes: its own, but for ds41 (state_holder).
 int Engine::state_card(int c) const {
 #if FNX_DS41
-    return stage(stage_of(c)).c0;
+    return ds41::state_holder(c, stage(stage_of(c)).c0, cb_[(size_t) c]->draft_state ? c : -1);
 #else
     return c;
 #endif

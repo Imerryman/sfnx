@@ -201,7 +201,7 @@ bin/ds41_ring_test: build/tool_ds41_ring_test.o build/peer_probe.o
 DS41_BIN += bin/ds41_dspark_test
 DS41_GOALS += bin/ds41_dspark_test bin/ds41_ref bin/ds41_ref_test   # the CPU reference is model-free: a ds41 build may make it too
 build/tool_ds41_dspark_test.o: NVFLAGS += -Xcompiler -fopenmp
-bin/ds41_dspark_test: build/tool_ds41_dspark_test.o build/ds41_dspark.o build/ds41_block.o build/ds41_kernels.o build/ds41_attn.o build/gguf.o $(addprefix build/kernels_p,$(addsuffix .o,0 1 2 3 4 5 6 7 8))
+bin/ds41_dspark_test: build/tool_ds41_dspark_test.o build/ds41_dspark.o build/ds41_block.o build/ds41_kernels.o build/ds41_attn.o build/peer_probe.o build/gguf.o $(addprefix build/kernels_p,$(addsuffix .o,0 1 2 3 4 5 6 7 8))
 	@mkdir -p bin
 	$(NVCC) $(NVFLAGS) -Xcompiler -fopenmp -o $@ $^ -lgomp -lpthread
 # ---- ds41 WP11 end

@@ -1453,7 +1453,10 @@ static int lanes_decode(fnx::Model& m, const fnx::Mtp* mtp, int n, const std::ve
             const auto prompt = ref_tokens(run.substr(5).c_str());
             try {   // (the Model is whole after a failed read: the runs after this one go on)
                 fnx::Engine e(m, lane_context({prompt}, 256), 1);
-                std::printf("%s", e.bulk_compare(prompt).c_str());
+                double worst = 0;
+                std::printf("%s", e.bulk_compare(prompt, &worst).c_str());
+                if (fnx::env_int("FNX_DS41_BULK_AGAINST", 0) == 3 && worst > 0) std::printf("lanes_decode %s FAILED: a read taken up again leaves other bits\n", run.c_str());
+                if (worst > 1) std::printf("lanes_decode %s FAILED: rows %.2f of their size apart, as far as rows of two texts\n", run.c_str(), worst);
             } catch (const std::exception& ex) {
                 std::printf("lanes_decode %s FAILED: %s\n", run.c_str(), ex.what());
             }

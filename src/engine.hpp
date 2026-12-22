@@ -165,7 +165,8 @@ public:
     int bulk_most = 0;   // rows of a chunk at most in the bulk reads to come; 0: as FNX_DS41_BULK_ROWS says
     bool reads_in_bulk() const;
     // Reads the prompt twice on an empty current lane, in windows and in bulk, and says how far the lane's state is apart, layer by layer.
-    std::string bulk_compare(const std::vector<int>& prompt);
+    // worst: the largest difference of all; that of rows that have nothing to do with each other is 1.4.
+    std::string bulk_compare(const std::vector<int>& prompt, double* worst = nullptr);
     // Lab callers sample only after all expert-counter writers have completed.
     ds41::PoolPhaseSnapshot pool_phase_snapshot() const;
     ds41::RouteSnapshot frozen_routes() const;

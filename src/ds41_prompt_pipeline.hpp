@@ -7,6 +7,10 @@
 #include <vector>
 
 namespace fnx::ds41 {
+
+// The card whose copy of a lane's saved state a card takes (Engine::state_card): its stage's first, for a stage's cards hold a lane alike. The
+// drafter's card has the draft's rows behind the rest, and keeps its own wherever it stands.
+constexpr int state_holder(int card, int lead, int drafter) { return card == drafter ? card : lead; }
 inline bool staged_prompt_pool(bool cpu_pool, int prefix) {
     const bool staged_pool = (NCARD == 6 || NCARD == 8) && cpu_pool && !prefix;
     if (NCARD == 8 && (!staged_pool || env_int("FNX_TIER_ADMIT", 1) != 0))

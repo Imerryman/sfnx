@@ -210,13 +210,14 @@ int Engine::prompt_bulk(const std::vector<int>& tokens) {
     return rows;
 }
 
-std::string Engine::bulk_compare(const std::vector<int>& prompt) {
+std::string Engine::bulk_compare(const std::vector<int>& prompt, double* worst) {
     if (!bulk_ || prompt.size() < size_t(m_.ds41_rt->bulk_now.least)) throw std::runtime_error("ds41 bulk: a prompt of FNX_DS41_BULK_LEAST rows and FNX_DS41_BULK_ROWS");
     // a card's copy of the lane: its rings and compressed rows as they lie there
     struct Copy {
         std::vector<ds41_attn::Window> window[NL];
         std::vector<ds41_attn::Compressed> rows[NL];
         std::vector<ds41_attn::IndexKey> keys[NL];
+        std::vector<ds41_attn::Window> draft;   // the drafter's rows of the lane, on its card
     };
     const auto& blocks = m_.ds41_rt->plan.model.blocks;
     const auto take = [&] {
@@ -227,6 +228,10 @@ std::string Engine::bulk_compare(const std::vector<int>& prompt) {
             ck(cudaSetDevice(cb_[c]->dev), "ds41 compare device");
             ck(cudaDeviceSynchronize(), "ds41 compare sync");
             const auto get = [&](auto& to, const auto* from, size_t n) { to.resize(n); ck(cudaMemcpy(to.data(), from, n * sizeof(to[0]), cudaMemcpyDeviceToHost), "ds41 compare"); };
+            if (const auto* d = cb_[c]->draft_state) {
+                const auto [p, bytes] = d->lane_state(cur_);
+                get(out[c].draft, reinterpret_cast<const ds41_attn::Window*>(p), bytes / sizeof(ds41_attn::Window));
+            }
             for (int l = 0; l < NL; ++l) {
                 if (a.window[l]) get(out[c].window[l], a.window[l], 256);
                 if (!a.pages[l]) continue;
@@ -249,18 +254,22 @@ std::string Engine::bulk_compare(const std::vector<int>& prompt) {
     const auto row = [&](const ds41_attn::Compressed& w, int d) { return e2(w.code[d / 2] >> 4 * (d & 1) & 15) * e4(w.scale[d / 16]); };
     const auto key = [&](const ds41_attn::IndexKey& w, int d) { return std::ldexp(e2(w.code[d / 2] >> 4 * (d & 1) & 15), int(w.scale[d / 32]) - 127); };
     // rows from .. to of either; of a ring those that lie at their number's place in it
-    const auto apart = [](const auto& a, const auto& b, int n, auto value, size_t from, size_t to, size_t ring = SIZE_MAX) {
+    double most = 0;
+    const auto apart = [&](const auto& a, const auto& b, int n, auto value, size_t from, size_t to, size_t ring = SIZE_MAX) {
         double diff = 0, all = 0;
         for (size_t i = from; i < to; ++i)
             for (int d = 0; d < n; ++d) {
                 const double x = value(a[i % ring], d), y = value(b[i % ring], d);
                 diff += (x - y) * (x - y), all += x * x;
             }
-        return all > 0 ? std::sqrt(diff / all) : diff > 0 ? 1. : 0.;
+        const double d = all > 0 ? std::sqrt(diff / all) : diff > 0 ? 1. : 0.;
+        most = std::max(most, d);
+        return d;
     };
     // FNX_DS41_BULK_AGAINST, in place of bulk against windows, with every cold expert copied to the cards so that both do the same sums. 1: chunks
     // that shed rows against the same ones whole. Their attention begins its batches at other rows, and rounds otherwise. 2 says by how
-    // much: whole chunks against whole ones half as long. What is shed must not show beside that.
+    // much: whole chunks against whole ones half as long. What is shed must not show beside that. 3: a read stopped after its first chunk, parked,
+    // brought back and read on, against one that was not: the same bits, if the rest makes the chunks it would have made (a length of whole chunks).
     const auto against = env_int("FNX_DS41_BULK_AGAINST", 0);
     const auto read = [&](bool in_bulk) {
         reset();
@@ -269,12 +278,22 @@ std::string Engine::bulk_compare(const std::vector<int>& prompt) {
         if (against) now.skip = against == 1 && in_bulk ? 1 : 2;
         if (against == 2 && in_bulk) now.rows = std::max(512, now.rows / 512 * 256);
         if (!against && !in_bulk) now.rows = 0;
-        prefill(prompt);
+        if (against == 3) now.skip = was.skip;
+        if (against == 3 && in_bulk) {
+            bulk_go_on = [] { return false; };
+            prefill(prompt);
+            bulk_go_on = nullptr;
+            if (!half_read(cur_)) throw std::runtime_error("ds41 bulk: a prompt of several chunks to stop between them");
+            const auto parked = save_state(true);
+            reset();
+            load_state(*parked);
+        }
+        prefill(std::vector<int>(prompt.begin() + pos_, prompt.end()));
         m_.ds41_rt->bulk_now = was;
         return take();
     };
     const auto a = read(false), b = read(true);
-    std::string out = std::string(against == 1 ? "ds41 bulk, rows shed against none, " : against ? "ds41 bulk, whole chunks against whole ones half as long, " : "ds41 bulk against windows, ") + std::to_string(prompt.size()) +
+    std::string out = std::string(against == 1 ? "ds41 bulk, rows shed against none, " : against == 3 ? "ds41 bulk, stopped, parked and read on against at once, " : against ? "ds41 bulk, whole chunks against whole ones half as long, " : "ds41 bulk against windows, ") + std::to_string(prompt.size()) +
                       " rows: |difference| / |value| of a layer's last 128 K/V rows, those a later row can see, then of all its compressed rows and index keys\n";
     char text[200];
     const size_t end = prompt.size(), n = std::min<size_t>(128, end);
@@ -301,6 +320,15 @@ std::string Engine::bulk_compare(const std::vector<int>& prompt) {
             if (!same) std::snprintf(text, sizeof text, "  layer %2d: card %zu holds other bits than card %zu\n", l, c, z), out += text;
         }
     }
+    for (size_t c = 0; c < cb_.size(); ++c) {
+        const size_t ring = a[c].draft.size() / ds41::DS_BLOCKS;
+        for (size_t d = 0; ring && d < size_t(ds41::DS_BLOCKS); ++d) {
+            const std::vector<ds41_attn::Window> x(a[c].draft.begin() + long(d * ring), a[c].draft.begin() + long((d + 1) * ring)), y(b[c].draft.begin() + long(d * ring), b[c].draft.begin() + long((d + 1) * ring));
+            const size_t rows = std::min(n, ring);
+            std::snprintf(text, sizeof text, "  draft block %zu card %zu: rows %.2e\n", d, c, apart(x, y, 512, window, end - rows, end, ring)), out += text;
+        }
+    }
+    if (worst) *worst = most;
     return out;
 }
 

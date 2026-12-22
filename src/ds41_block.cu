@@ -131,8 +131,10 @@ void DsBlockSource::attach_taps(int device, cudaStream_t stream) {
 
 void DsBlockSource::seed_from_trunk(int rows, const float* trunk_taps, const DsSeedRow* trunk_rows) {
     if (!tap_stream_ || rows < 1 || rows > WIDE_PROMPT) throw std::runtime_error("DSpark: invalid trunk seed window");
-    if (tap_device_ == device_) {
-        seed(rows);
+    if (tap_device_ == device_) {   // from wherever they lie: a window's are `taps`, a bulk read brings its own
+        RestoreDevice restore{device_};
+        check(cudaSetDevice(device_), "DSpark seed device");
+        dspark_seed(w_, lanes, trunk_rows, rows, trunk_taps, scratch_, stream_);
         return;
     }
     // Fork the head capture onto a dedicated owner stream. Its join is on the head stream before any following

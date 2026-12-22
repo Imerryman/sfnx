@@ -1090,6 +1090,8 @@ void test_prompt_width() {
     expect(graph_room_mib(4) > 640 && graph_room_mib(4) < 1024 && graph_room_mib(1) < 256 && graph_room_mib(3) < graph_room_mib(4), "room for the graphs");
     bulk_plan();
     host_threads();
+    expect(state_holder(2, 0, 0) == 0 && state_holder(0, 0, 0) == 0 && state_holder(1, 0, 1) == 1 && state_holder(2, 0, 1) == 0 && state_holder(4, 4, 4) == 4 && state_holder(5, 4, 0) == 4 &&
+               state_holder(3, 0, -1) == 0, "a saved lane's rows of the draft go with the drafter's card");
     ff_split_refined();
     for (auto value : {"0", "1", "17", "31", "33", "64", "-1", "32x", ""}) {
         setenv(key, value, 1);
