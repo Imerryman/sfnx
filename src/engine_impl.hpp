@@ -9,6 +9,7 @@
 #include <vector>
 
 #include "kernels.hpp"
+#include "sum_direct.hpp"
 #include "model.hpp"
 #include "owned.hpp"
 
@@ -82,6 +83,7 @@ struct CardBuf {
     size_t snap_block_bytes = 0;
     float* ple_hsnap;
     Ring ring;
+    SumDirect direct;                 // FNX_RING_DIRECT: the windows' sums in the ring's place (in: null without)
     AttRing att_ring;   // the attention partials' merge
     QsaX qx;            // QSA's selection across the cards (each card scores its own blocks)
     int* ctl;                         // [0] window position, [1] ring tag (as unsigned)

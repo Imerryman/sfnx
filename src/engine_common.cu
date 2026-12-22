@@ -1223,6 +1223,13 @@ bool ring_f32() {
     return v == 1;
 }
 
+bool ring_direct() {
+    const long long v = env_int("FNX_RING_DIRECT", 0);
+    if (v != 0 && v != 1) throw std::runtime_error("FNX_RING_DIRECT: 0 or 1, got " + std::to_string(v));
+    if (v && (FNX_27B || FNX_NANO || FNX_DS41)) throw std::runtime_error("FNX_RING_DIRECT: Flash-Next's engine only");
+    return v == 1;
+}
+
 BatchDrafts batch_drafts() {
     static const BatchDrafts mode = [] {
         const char* e = std::getenv("FNX_BATCH_DRAFTS");

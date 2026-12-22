@@ -120,6 +120,16 @@ void pipe_in(float* R, int T, const PipeLink& L, const int* seqp, unsigned seq, 
 }
 // ---- end ds41 WP5b
 
+// a window's sum (bo_a, bo_f: rows of N) across the cards, around the ring or straight to every card (FNX_RING_DIRECT)
+static void card_sum(CardBuf& b, float* x, int T, const unsigned* tag, int call, const RingMoe& m = {}) {
+    if (b.direct.in) sum_direct(b.direct, x, T, call, b.st, m);
+    else ring_sum(b.ring, x, T, tag, call, b.st, m);
+}
+static void direct_clear(CardBuf& b) {
+    ck(cudaMemset(b.direct.in, SUM_EMPTY_BYTE, sum_direct_in_words() * sizeof(unsigned long long)), "sum buffers");
+    ck(cudaMemset(b.direct.ag, SUM_EMPTY_BYTE, sum_direct_ag_words() * sizeof(unsigned long long)), "sum buffers");
+}
+
 Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
     // the 27B build's settings: this Flash-Next engine has none of what they set, so one given is a mistake, not a
     // run of the default
@@ -361,6 +371,14 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
         b->att_ring.card = c;
         b->att_ring.in = dalloc<unsigned long long>(att_ring_words());
         b->att_ring.err = b->ring.err;
+        if (ring_direct()) {
+            if (b->ring.f32) throw std::runtime_error("FNX_RING_DIRECT: its sums are fp16 (not with FNX_RING_F32=1)");
+            b->direct.card = c;
+            b->direct.in = dalloc<unsigned long long>(sum_direct_in_words());
+            b->direct.ag = dalloc<unsigned long long>(sum_direct_ag_words());
+            b->direct.err = b->ring.err;
+            direct_clear(*b);
+        }
         b->qx.card = c;
         qsa_preload();
         b->qx.in = dalloc<unsigned long long>(qsax_in_words());
@@ -386,7 +404,9 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
         cb_[c]->ring.next_in = cb_[(c + 1) % NCARD]->ring.in;
         cb_[c]->ring.next_ag = cb_[(c + 1) % NCARD]->ring.ag;
         cb_[c]->att_ring.next_in = cb_[(c + 1) % NCARD]->att_ring.in;
-        for (int k = 0; k < NCARD; ++k) {   // QSA's exchange writes to every card
+        for (int k = 0; k < NCARD; ++k) {   // QSA's exchange writes to every card, the direct sums too
+            cb_[c]->direct.peer_in[k] = cb_[k]->direct.in;
+            cb_[c]->direct.peer_ag[k] = cb_[k]->direct.ag;
             cb_[c]->qx.peer_in[k] = cb_[k]->qx.in;
             cb_[c]->qx.peer_flags[k] = cb_[k]->qx.flags;
             cb_[c]->qx.peer_keys[k] = cb_[k]->qx.keys;
@@ -568,6 +588,7 @@ void Engine::clear_rings() {
         ck(cudaMemset(b.ring.in, 0, ring_in_words(MAXT) * sizeof(unsigned long long)), "ring clear");
         ck(cudaMemset(b.ring.ag, 0, ring_ag_words(MAXT) * sizeof(unsigned long long)), "ring clear");
         ck(cudaMemset(b.att_ring.in, 0, att_ring_words() * sizeof(unsigned long long)), "ring clear");
+        if (b.direct.in) direct_clear(b);
         ck(cudaMemset(b.qx.flags, 0, qsax_flag_words() * sizeof(unsigned)), "ring clear");
         ck(cudaMemset(b.qx.gflags, 0, NCARD * sizeof(unsigned)), "ring clear");
         ck(cudaMemset(b.qx.gcount, 0, sizeof(unsigned)), "ring clear");
@@ -1139,7 +1160,7 @@ void Engine::ffn_half(int T, int call, CardBuf& b, const CardW& w, const LayerW&
     m.part = b.part;
     m.topw = b.topw;
     m.logits = b.logits;
-    ring_sum(b.ring, b.bo_f, T, (const unsigned*) (ctl + 1), call, b.st, m);
+    card_sum(b, b.bo_f, T, (const unsigned*) (ctl + 1), call, m);
 }
 
 // every card's work for one window of T rows, in stream order (captured into a graph unless dumping)
@@ -1199,7 +1220,7 @@ void Engine::enqueue(int T, bool dumps) {
             } else {
                 attention(T, b, w, L, b.kc[l], b.vc[l], b.ctl, b.qsa_ring[l], b.qsa_pooled[l], 128 + l);
             }
-            ring_sum(b.ring, b.bo_a, T, (const unsigned*) (b.ctl + 1), call, b.st);
+            card_sum(b, b.bo_a, T, (const unsigned*) (b.ctl + 1), call);
         });
         ++call;
         dd("hc_mixed", l, cb_[0]->mixed, N);
@@ -1299,7 +1320,7 @@ void Engine::enqueue_batch(const std::vector<int>& lanes) {
                 quantize_q8_1(b.att, b.xq, w.nq * HD, T, b.st);
                 dense(L.wo, b.att, b.xq, b.bo_a, b, T);
             }
-            ring_sum(b.ring, b.bo_a, T, (const unsigned*) (b.ctl + 1), call, b.st);
+            card_sum(b, b.bo_a, T, (const unsigned*) (b.ctl + 1), call);
         });
         ++call;
         each([&](int, CardBuf& b, const CardW& w) { ffn_half(T, call, b, w, w.L[l], b.R, b.ctl); });
@@ -1399,7 +1420,7 @@ void Engine::enqueue_rows(const std::vector<int>& lanes, const std::vector<int>&
                 quantize_q8_1(b.att, b.xq, w.nq * HD, T, b.st);
                 dense(L.wo, b.att, b.xq, b.bo_a, b, T);
             }
-            ring_sum(b.ring, b.bo_a, T, (const unsigned*) (b.ctl + 1), call, b.st);
+            card_sum(b, b.bo_a, T, (const unsigned*) (b.ctl + 1), call);
         });
         ++call;
         each([&](int, CardBuf& b, const CardW& w) { ffn_half(T, call, b, w, w.L[l], b.R, b.ctl); });
@@ -1502,7 +1523,7 @@ void Engine::mtp_enqueue(int T) {
         hc_read(b.mtp_R, nullptr, nullptr, L.hc_norm[0], L.hc_down[0], L.hc_up[0], L.hc_inj[0], L.hc_inj_q8[0], eps, b.mixed, b.inj_a, b.hcs, b.ring.err, T,
                 b.st, b.xq);
         attention(T, b, w, L, b.mtp_kc, b.mtp_vc, b.mtp_ctl, b.mtp_qsa_ring, b.mtp_qsa_pooled, 128);
-        ring_sum(b.ring, b.bo_a, T, (const unsigned*) (b.mtp_ctl + 1), 0, b.st);
+        card_sum(b, b.bo_a, T, (const unsigned*) (b.mtp_ctl + 1), 0);
     }
     for (int c = 0; c < NCARD; ++c) {
         CardBuf& b = *cb_[c];
