@@ -1163,7 +1163,8 @@ static void fence_lane_cards(const fnx::ds41::Plan& plan, const char* what) {
 // (default 2 with stages and two lanes or more, else 1; the run's lanes dealt in order), each group's windows launched and settled apart
 // (BatchDecoder::launch / settle) in turn, so one group's window runs on a later stage while the next group's runs on the
 // stage before. A run "@FNX_NAME=VALUE" sets that setting for the runs after it, "logits=PROMPT.bin,CONT.lgr,T,OUT.lgr"
-// scores forced text (mode logits), "bulk=PROMPT.bin" holds a bulk read to windows (ds41); FNX_BDECODE_IDS=1 prints each lane's tokens.
+// scores forced text (mode logits), "bulk=PROMPT.bin" holds a bulk read to windows (ds41), "turns=.." times an agent's short reads (turns_run);
+// FNX_BDECODE_IDS=1 prints each lane's tokens.
 // "A.bin>B.bin": B is read when A's lane has made FNX_BDECODE_LATE (40) tokens, A's windows going on beside the read if the engine lets
 // them (FNX_DS41_BULK_BESIDE): A's tokens are those it makes alone.
 using LanePrompts = std::vector<std::vector<int>>;
@@ -1499,6 +1500,142 @@ static int lanes_decode_run(fnx::Engine& e, const std::string& run, const LanePr
     return verdict();
 }
 
+#if FNX_DS41
+// "turns=IDS.bin,CUTS,REPS,ARM[,ARM...]": an agent's conversation (serve/ds41/turn_ids.py), for measuring the short reads at the start of its turns.
+// The first line of CUTS says how much is read first; each line after it how many tokens the lane held when the turn came and how far it was then
+// read. What the model wrote in between goes in five tokens a window. Each read is made REPS times in every arm, "-" or NAME=VALUE+NAME=VALUE.. of
+// the FNX_DS41_BULK_ settings, one after another from the same state and with the same experts in VRAM; then once more as the lane goes on. The
+// token behind it goes through a window, whose logits tell an arm's answer from the first one's: KL 0 is the same bits.
+static double kl_of(const std::vector<float>& a, const std::vector<float>& b) {   // KL(softmax a | softmax b)
+    const auto norm = [](const std::vector<float>& v) {
+        const double top = *std::max_element(v.begin(), v.end());
+        double s = 0;
+        for (float x : v) s += std::exp(double(x) - top);
+        return top + std::log(s);
+    };
+    if (a == b) return 0;
+    const double za = norm(a), zb = norm(b);
+    double kl = 0;
+    for (size_t i = 0; i < a.size(); ++i) kl += std::exp(double(a[i]) - za) * ((double(a[i]) - za) - (double(b[i]) - zb));
+    return kl;
+}
+static int turns_run(fnx::Model& m, const std::string& run) {
+    std::vector<std::string> a;
+    std::istringstream in(run.substr(6));
+    for (std::string x; std::getline(in, x, ',');) a.push_back(x);
+    const int reps = a.size() > 3 ? std::atoi(a[2].c_str()) : 0;
+    if (reps < 1) { std::fprintf(stderr, "lanes_decode: turns=IDS.bin,CUTS,REPS,ARM[,ARM...], not '%s'\n", run.c_str()); return 2; }
+    const auto ids = ref_tokens(a[0].c_str());
+    std::vector<std::pair<int, int>> cuts;
+    {
+        std::ifstream f(a[1]);
+        for (int held, read; f >> held >> read;) cuts.push_back({held, read});
+        int at = 0;
+        for (const auto& [held, read] : cuts)
+            if (held < at || read <= held || size_t(read) >= ids.size()) { std::fprintf(stderr, "turns: %s does not fit %s\n", a[1].c_str(), a[0].c_str()); return 2; } else at = read + 1;
+        if (cuts.empty() || cuts[0].first) { std::fprintf(stderr, "turns: no first read in %s\n", a[1].c_str()); return 2; }
+    }
+    const std::vector<std::string> arms(a.begin() + 3, a.end());
+    using Clock = std::chrono::steady_clock;
+    const auto since = [](Clock::time_point t) { return std::chrono::duration<double, std::milli>(Clock::now() - t).count(); };
+    std::vector<std::vector<std::pair<std::string, std::string>>> sets(arms.size());
+    for (size_t i = 0; i < arms.size(); ++i) {
+        std::istringstream one(arms[i] == "-" ? "" : arms[i]);
+        for (std::string x; std::getline(one, x, '+');) {
+            const size_t eq = x.find('=');
+            if (eq == std::string::npos || x.rfind("FNX_DS41_BULK_", 0)) { std::fprintf(stderr, "turns: FNX_DS41_BULK_NAME=VALUE, not '%s'\n", x.c_str()); return 2; }
+            std::string value = x.substr(eq + 1);
+            std::replace(value.begin(), value.end(), ':', ',');   // (a comma ends an arm: FNX_DS41_BULK_CPU_US=141:65:22.5)
+            sets[i].push_back({x.substr(0, eq), value});
+        }
+    }
+    fnx::Engine e(m, env_ctx(int(ids.size()) + 256), 1);
+    const auto part = [&](int from, int to) { return std::vector<int>(ids.begin() + from, ids.begin() + to); };
+    const auto forced = [&](int to) {
+        while (e.pos() < to) e.window(part(e.pos(), std::min(to, e.pos() + 5)));
+    };
+    const auto in_arm = [&](size_t i, auto f) {
+        std::vector<std::pair<std::string, std::optional<std::string>>> was;
+        for (const auto& [name, value] : sets[i]) {
+            const char* old = std::getenv(name.c_str());
+            was.push_back({name, old ? std::optional<std::string>(old) : std::nullopt});
+            setenv(name.c_str(), value.c_str(), 1);
+        }
+        e.bulk_settings();
+        f();
+        for (const auto& [name, value] : was) value ? setenv(name.c_str(), value->c_str(), 1) : unsetenv(name.c_str());
+        e.bulk_settings();
+    };
+    auto t0 = Clock::now();
+    e.prefill(part(0, cuts[0].second));
+    std::printf("turns %s: %d tokens read in %.1f s\n", a[0].c_str(), cuts[0].second, since(t0) / 1e3);
+    std::vector<std::vector<double>> ms(arms.size());   // [arm]: a turn's best read, by turn
+    std::vector<std::vector<double>> all(arms.size());
+    std::vector<double> kl(arms.size(), 0), worst(arms.size(), 0);
+    std::vector<int> other(arms.size(), 0);
+    double window_ms = 0;
+    int rows = 0;
+    for (size_t t = 1; t < cuts.size(); ++t) {
+        const auto [held, read] = cuts[t];
+        if (e.read_to()) throw std::runtime_error("turns: a read that stopped on its way is no lane to go on from");
+        forced(held);
+        const auto state = e.save_state(false);
+        e.hold_experts(true);
+        for (int i = 0; i < 3; ++i) e.window(part(e.pos(), e.pos() + 1));   // the swaps under way end
+        std::vector<std::pair<size_t, std::vector<float>>> logits;   // of the token behind each read
+        std::vector<std::vector<double>> got(arms.size());
+        for (int r = 0; r < reps; ++r)
+            for (size_t k = 0; k < arms.size(); ++k) {
+                const size_t i = (k + size_t(r) + t) % arms.size();
+                e.load_state(*state);
+                std::fprintf(stderr, "turns: turn %zu, %d rows, arm %zu %s\n", t, read - held, i, arms[i].c_str());
+                in_arm(i, [&] {
+                    t0 = Clock::now();
+                    e.prefill(part(held, read));
+                    got[i].push_back(since(t0));
+                });
+                t0 = Clock::now();
+                e.window(part(read, read + 1));
+                window_ms += since(t0) / double(size_t(reps) * arms.size() * (cuts.size() - 1));
+                logits.push_back({i, e.last_logits(1)});
+            }
+        const auto best = [](const std::vector<float>& v) { return std::max_element(v.begin(), v.end()) - v.begin(); };
+        const auto& first = std::find_if(logits.begin(), logits.end(), [](const auto& x) { return !x.first; })->second;
+        for (const auto& [i, lg] : logits) {
+            const double d = kl_of(first, lg);
+            kl[i] += d, worst[i] = std::max(worst[i], d), other[i] += best(first) != best(lg);
+        }
+        std::printf("turns %zu: %d rows at %d, ms:", t, read - held, held);
+        for (size_t i = 0; i < arms.size(); ++i) {
+            std::printf("%s", i ? " |" : "");
+            for (double x : got[i]) std::printf(" %.0f", x);
+            ms[i].push_back(*std::min_element(got[i].begin(), got[i].end()));
+            all[i].insert(all[i].end(), got[i].begin(), got[i].end());
+        }
+        std::printf("\n");
+        std::fflush(stdout);
+        rows += read - held;
+        e.load_state(*state);
+        e.hold_experts(false);
+        e.prefill(part(held, read));
+    }
+    const auto middle = [](std::vector<double> v) { std::sort(v.begin(), v.end()); return v.empty() ? 0. : (v[(v.size() - 1) / 2] + v[v.size() / 2]) / 2; };
+    const size_t turns = cuts.size() - 1;
+    for (size_t i = 0; i < arms.size() && turns; ++i) {
+        double mean = 0, apart = 0, spread = 0;   // against the first arm, turn by turn
+        for (double x : all[i]) mean += x / double(all[i].size());
+        for (size_t t = 0; t < turns; ++t) apart += (ms[i][t] - ms[0][t]) / double(turns);
+        for (size_t t = 0; t < turns; ++t) spread += (ms[i][t] - ms[0][t] - apart) * (ms[i][t] - ms[0][t] - apart);
+        const double n = double(all[i].size());
+        std::printf("turns arm %zu %s: %.1f rows a read, median %.1f ms, mean %.1f, best of each turn %.1f; against the first %+.1f +- %.1f; logits' KL to its first read mean %.1e worst %.1e, %d of %.0f another first token\n",
+                    i, arms[i].c_str(), double(rows) / double(turns), middle(all[i]), mean, middle(ms[i]), apart, turns > 1 ? std::sqrt(spread / double(turns - 1) / double(turns)) : 0., kl[i] / n, worst[i], other[i], n);
+    }
+    std::printf("turns: the window behind a read %.1f ms\n", window_ms);
+    std::fflush(stdout);
+    return 0;
+}
+#endif
+
 static int lanes_decode(fnx::Model& m, const fnx::Mtp* mtp, int n, const std::vector<std::string>& runs, bool require_block) {
     const int K = (int) fnx::env_int("FNX_BDECODE_K", require_block ? 5 : 3);
     const int LK = (int) fnx::env_int("FNX_BDECODE_LK", 15);
@@ -1567,6 +1704,12 @@ static int lanes_decode(fnx::Model& m, const fnx::Mtp* mtp, int n, const std::ve
                 failed = true;
             }
             std::fflush(stdout);
+            continue;
+        }
+#endif
+#if FNX_DS41
+        if (run.rfind("turns=", 0) == 0) {
+            if (const int rc = turns_run(m, run)) return rc;
             continue;
         }
 #endif

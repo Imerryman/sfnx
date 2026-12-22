@@ -240,6 +240,17 @@ int Engine::prompt_bulk(const std::vector<int>& tokens) {
     return rows;
 }
 
+void Engine::bulk_settings() {
+    auto& rt = *m_.ds41_rt;
+    if (!bulk_) throw std::runtime_error("ds41 bulk: an Engine without FNX_DS41_BULK_ROWS");
+    auto o = ds41::bulk_option(true, rt.compact);
+    if (!o.rows || o.rows > rt.bulk_now.rows) throw std::runtime_error("ds41 bulk: more rows than the Engine has room for");
+    o.at_once = rt.bulk_now.at_once;
+    rt.bulk_now = o;
+    bulk_->settings(o);
+}
+void Engine::hold_experts(bool on) { ds41::adapt_hold(*m_.ds41_rt, on); }
+
 // A card's copy of a lane: its rings and compressed rows as they lie there.
 struct Engine::LaneCopy {
     std::vector<ds41_attn::Window> window[NL];

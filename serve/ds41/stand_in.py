@@ -49,6 +49,16 @@ def lab():   # fnx_run MODEL lanes_decode block N RUN...
         elif run.startswith("parked="):
             prompt(run[7:])
             print("lanes_decode ds41 parked and brought back, 1 rows, the draft's on card 0: the same bits", flush=True)
+        elif run.startswith("turns="):
+            a = run[6:].split(",")
+            if len(a) < 4 or not a[2].isdigit(): fail("turns= takes tokens, cuts, a count and arms: " + run)
+            prompt(a[0])
+            if not pathlib.Path(a[1]).is_file(): fail("no cuts " + a[1])
+            for arm in a[3:]:
+                for x in arm.split("+") if arm != "-" else []:
+                    if not re.fullmatch(r"FNX_DS41_BULK_[A-Z0-9_]+=[^=]*", x): fail("no arm: " + arm)
+                    seen.add(x.split("=")[0])
+                print(f"turns arm 0 {arm}: 190.0 rows a read, median 600.0 ms, mean 600.0", flush=True)
         else:
             lanes = re.split("[,>]", run)   # ">": read while the ones before it decode
             for p in lanes: prompt(p)

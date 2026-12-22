@@ -183,6 +183,10 @@ public:
     std::function<bool()> bulk_beside;   // ds41_bulk.hpp: other lanes' windows while one reads; false: none just now. Null: nothing runs beside it
     bool bulk_reading() const;   // right now (asked by what runs beside the read)
     bool reads_in_bulk() const;
+    // For the lab. The FNX_DS41_BULK_* settings again, for the reads to come (not the rows and the chunks at once: they have their room); and
+    // FNX_DS41_ADAPT's experts held where they are, so that reads made one after another find the same ones in VRAM.
+    void bulk_settings();
+    void hold_experts(bool on);
     // Reads the prompt twice on an empty current lane, in windows and in bulk, and says how far the lane's state is apart, layer by layer.
     // worst: the largest difference of all; that of rows that have nothing to do with each other is 1.4.
     std::string bulk_compare(const std::vector<int>& prompt, double* worst = nullptr);
