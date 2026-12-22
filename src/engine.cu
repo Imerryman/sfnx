@@ -648,6 +648,9 @@ void Engine::arena_fill(int c, cudaStream_t st) {
     }
     int* dlist = dalloc<int>(list.size());
     ck(cudaMemcpy(dlist, list.data(), list.size() * sizeof(int), cudaMemcpyHostToDevice), "arena: fill list");
+    // the list (and the tables above) came by cudaMemcpy from pageable memory, which may return before its DMA lands, on
+    // the legacy stream, which st (non-blocking) does not wait for
+    ck(cudaStreamSynchronize(0), "arena: fill list");
     cache_copy(ec, p, dlist, st);
     ck(cudaMemcpyAsync(ec.ep_gu, epg.data(), epg.size() * sizeof(char*), cudaMemcpyHostToDevice, st), "arena: tables");
     // no wait here: the cards fill at once, and the constructor syncs every card before the engine is used (the tables
@@ -708,6 +711,7 @@ void Engine::arena_refill(int c, int from, int to) {
     ck(cudaMemcpy(ec.ep_dn, epd.data(), epd.size() * sizeof(char*), cudaMemcpyHostToDevice), "arena: tables");
     ck(cudaMemcpy(ec.slot_of, slot_of.data(), slot_of.size() * sizeof(int), cudaMemcpyHostToDevice), "arena: slots");
     ck(cudaMemcpy(ec.owner + s0 + to, owner.data(), owner.size() * sizeof(int), cudaMemcpyHostToDevice), "arena: owners");
+    ck(cudaStreamSynchronize(0), "arena: tables");   // as arena_fill's list: landed before the next window's kernels read them
 }
 
 // lending: the slots' experts to RAM (their tables first), then K/V may write there; giving back: the pages are free,
