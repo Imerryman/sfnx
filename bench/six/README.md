@@ -26,7 +26,7 @@ sign of life.
 | `exact` | 8 | windows ahead give plain windows' logits, byte for byte, with every expert in VRAM and with some in RAM |
 | `right` | 45 | the logits against llama.cpp's; lanes together against each alone, also while the pools lend; four minutes of mixed traffic; sampled output with windows ahead against plain sampling (`sample_test`); the front end when a client leaves in the middle of a reply or of a long read, when an engine process is killed, on a clean stop; the coding check's answers, thinking off and on, on both layouts |
 | `six` | 35 | the recommended six cards against four: one stream, conversations taking turns, short prompts, agent turns, 2 to 6 streams, long conversations, 73k prompts alone, beside a decoding lane and six at once; then six 200k conversations |
-| `options` | 40 | what moves between cards and how long it takes (`xfer`, `xfer-last`, `pipe2`: no model); the sums straight to every card, with their logits and lanes checked; the first stage's other settings, one at a time; `prof`: every kernel of every card in a few rounds of each kind of work, for `window.py` (what a window spends on moving rows, waiting and work) |
+| `options` | 50, in two parts | what moves between cards and how long it takes (`xfer`, `xfer-last`, `pipe2`: no model); the sums straight to every card, with their logits and lanes checked; a lone stream 100k tokens deep, three seeds, without windows ahead and on four cards (`six` has it with them); the first stage's other settings, one at a time; `prof`, `prof-depth`: every kernel of every card in a few rounds of each kind of work, for `window.py` (what a window spends on moving rows, waiting and work) |
 | `eight`, `two-four` | 35, 3 | below |
 
 `exact` and `right` pass or fail (the run's exit code; the coding answers are for reading). A run holds the cards from its
@@ -37,6 +37,9 @@ part (45 minutes at most):
 
 `right` wants llama.cpp's references in the tree, `ref/lgr/llama_cuda_code1.lgr` and `_edit1.lgr` (made with
 `ref/fnx_logref`, docs/verification.md).
+
+Decode speeds count from the first token on. With two stages the first window also waits for the last one's pass of the
+prompt (0.6 s after 100k tokens), which is part of the first token's time.
 
 Greedy answers (`edit1`, `code1`) should be the same between layouts for most of their length: the sums between cards are
 rounded to 16 bits in another order, so two near-equal tokens can swap. Sampled answers part early, also between the same
