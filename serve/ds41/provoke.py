@@ -98,12 +98,13 @@ def dead(mark):   # what the front end says when the engine is gone
     return re.findall(r"\[sfnx\] .*(?:engine (?:had stopped|stopped|died|ended|exited|is unavailable)|starting it again|starts the engine again|exit code).*", since(slog, mark))
 
 
-def watched(case, f):
+def watched(case, f, last_one=False):
     """Runs a case; an engine that ended is a failure with its last words kept, and is waited for."""
     m_s, m_e = slog.stat().st_size, elog.stat().st_size
     try: f(case)
     except Exception as e: say(case, False, f"the check itself: {e!r}")
-    r = send([dict(role="user", content="Say OK.")], 8)
+    time.sleep(1)
+    r = {} if last_one and dead(m_s) else send([dict(role="user", content="Say OK.")], 8)   # (this has a dead engine loaded again: five minutes)
     if gone := dead(m_s):
         (out / f"{case}.crash.txt").write_text("== engine\n" + "\n".join(since(elog, m_e).splitlines()[-120:]) + "\n== front end\n" + "\n".join(since(slog, m_s).splitlines()[-60:]) + "\n")
         last = [l for l in since(elog, m_e).splitlines() if re.search(r"error|terminate|what\(\)|throw|K/V pool|has to be read|outgrew", l, re.I)]
@@ -144,8 +145,8 @@ def shorter(case):
         ids = tok.encode(system, parse_special=False)
         short = tok.decode(ids[:end])
         want = {s: c for s, c in want.items() if c in short[:len(tok.decode(ids[:read - 200]))]}
-        more = codes("Hazel", "Alder")
-        r = send([dict(role="system", content=short), dict(role="user", content=text(24_000, more, 200 + k) + ASK)], 120)
+        more = codes("Hazel", "Alder")   # (two user turns: its last stop lies past where the first read was to go, the end of its system prompt before that)
+        r = send([dict(role="system", content=short), dict(role="user", content=text(24_000, more, 200 + k)), dict(role="assistant", content="I have read it."), dict(role="user", content=ASK.strip())], 120)
         judged(case, r, {**want, **more}, f"left after {read} tokens of a system prompt of 40,000; then one of about {end}")
         if "error" in r: return
 
@@ -199,7 +200,8 @@ def full(case):
 
 every = dict(shorter=shorter, parked=parked, full=full)
 if bad := [c for c in a.cases if c not in every]: sys.exit(f"no such case: {bad}")
-for c in a.cases or every:
+todo = list(a.cases or every)
+for c in todo:
     if (out / "yield").exists(): print("gave the cards up before", c, flush=True); break
-    watched(c, every[c])
+    watched(c, every[c], c == todo[-1])
 sys.exit(3 if failed else 0)
