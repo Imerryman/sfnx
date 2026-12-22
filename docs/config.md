@@ -417,8 +417,8 @@ DeepSeek's speed settings, what they need and what they measured: [ds41-speed.md
 [ds41-gpu-test-plan.md](ds41-gpu-test-plan.md). All are off by default: `FNX_DS41_RING`, `_ATTN_FAST`, `_ATTN_MMA`, `_TOP_FAST`, `_DENSE_FAST`,
 `_MX_SPLIT`, `_DRAFT_FAST`, `_SUM_FIRST`, `_WARM`, `_HINT`, `_COMPACT`, `_HEADROOM_MIB`, `_ENGRAM_AHEAD`, `_ARENA_BIND`, `_LOAD_THREADS`; experts that move
 `_ADAPT` (`_SWAPS`, `_BACKED`, `_THREADS`, `_IDLE`, `_RESET`, `_CHECK`), `_PIN`; prompts read in bulk `_BULK_ROWS` (`_LEAST`, `_COPY`, `_SKIP`, `_SHARED`,
-`_SHARED_PCT`, `_AT_ONCE`); `_POOL_POSITIONS`; several streams `_SERVER_PIPE`, `_GRAPH_BY_ROWS`; `_HOST_CPUS`. For measuring: `_BULK_TIMING`, `_BULK_AGAINST`,
-`_BULK_SUM32`, `_BULK_ATTN`.
+`_SHARED_PCT`, `_AT_ONCE`, `_BESIDE`); `_POOL_POSITIONS`; several streams `_SERVER_PIPE`, `_SERVER_SLOTS`, `_GRAPH_BY_ROWS`, `_NEXT_FIRST`, `_FETCH`;
+`_HOST_CPUS`. For measuring: `_BUSY`, `_BULK_TIMING`, `_BULK_AGAINST`, `_BULK_SUM32`, `_BULK_ATTN`.
 
 See [DS41 CPU service timing](ds41-cpu-service.md) for the optional
 `FNX_DS41_CPU_TRACE_CALLS` mailbox trace.
