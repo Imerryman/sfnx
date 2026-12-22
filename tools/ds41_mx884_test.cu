@@ -21,9 +21,12 @@ template<class T> struct Buffer {
     Buffer& operator=(const Buffer&) = delete;
     ~Buffer() { cudaFree(p); }
     void poison() { cu(cudaMemset(p,0xa5,n*sizeof(T))); }
-    void put(const std::vector<T>& data) {
+    void put(const std::vector<T>& data, cudaStream_t stream) {
         need(data.size() == n, "input size");
-        cu(cudaMemcpy(p,data.data(),n*sizeof(T),cudaMemcpyHostToDevice));
+        // The consumer uses a nonblocking stream. Make ordering explicit, and
+        // keep even a temporary vector alive until its upload is complete.
+        cu(cudaMemcpyAsync(p,data.data(),n*sizeof(T),cudaMemcpyHostToDevice,stream));
+        cu(cudaStreamSynchronize(stream));
     }
     std::vector<unsigned char> bytes() const {
         std::vector<unsigned char> out(n*sizeof(T));
@@ -59,11 +62,11 @@ void run(int ffs, int n, bool table, bool time, cudaStream_t st) {
     for (auto* buf : {&weights,&down}) {
         std::vector<uint8_t> src(buf->n);
         for (size_t i=0; i<src.size(); ++i) src[i] = (i%17 ? rng()&255 : 116+rng()%9);
-        buf->put(src);
+        buf->put(src,st);
     }
     Buffer<const char*> ep(3), epd(3);
-    ep.put({(const char*)weights.p,(const char*)weights.p+stride,nullptr});
-    epd.put({(const char*)down.p,(const char*)down.p+down_stride,nullptr});
+    ep.put({(const char*)weights.p,(const char*)weights.p+stride,nullptr},st);
+    epd.put({(const char*)down.p,(const char*)down.p+down_stride,nullptr},st);
     const MxExperts gu{table ? nullptr : weights.p,stride,table ? ep.p : nullptr};
     const MxExperts dn{table ? nullptr : down.p,down_stride,table ? epd.p : nullptr};
     Buffer<Job> jb(cap);
@@ -73,9 +76,10 @@ void run(int ffs, int n, bool table, bool time, cudaStream_t st) {
     Buffer<unsigned> checks(3);
     std::vector<float> pw(picks), input(T*N);
     for (int i=0; i<picks; ++i) pw[i]=(1+i%11)*0.05f;
-    tw.put(pw);
-    nj.put({jobs});
+    tw.put(pw,st);
+    nj.put({jobs},st);
     Output ref(picks,ffs), alt(picks,ffs);
+    unsigned generation = 0;
     const auto prepare = [&](int round) {
         std::vector<Job> list(cap);
         for (int i=0; i<jobs; ++i) {
@@ -87,12 +91,23 @@ void run(int ffs, int n, bool table, bool time, cudaStream_t st) {
                 job.out[j] = job.y[j]*TOPK+i;
             }
         }
-        jb.put(list);
+        jb.put(list,st);
         for (size_t i=0; i<input.size(); ++i)
             input[i] = (i%109==0 ? 0.f : float(int(rng()%8191)-4095)/2048.f);
-        x.put(input);
+        // Each 32-value block gets one known extremum. Flip it on *every*
+        // prepare, including transitions between direct, captured and timed work.
+        ++generation;
+        for (size_t i=0; i<q.n; ++i) input[32*i] = ((i+generation)&1) ? -2.f : 2.f;
+        x.put(input,st);
+        const auto uploaded = x.bytes();
+        need(std::memcmp(uploaded.data(),input.data(),uploaded.size()) == 0,"activation upload mismatch");
         quantize_rows(x.p,N,N,q.p,nullptr,nullptr,T,st);
         cu(cudaStreamSynchronize(st));
+        std::vector<block_q8_1> actual(q.n);
+        cu(cudaMemcpy(actual.data(),q.p,q.n*sizeof(block_q8_1),cudaMemcpyDeviceToHost));
+        for (size_t i=0; i<q.n; ++i)
+            if (actual[i].qs[0] != (((i+generation)&1) ? -127 : 127))
+                throw std::runtime_error("stale quantized block "+std::to_string(i));
         ref.poison();
         alt.poison();
         cu(cudaDeviceSynchronize());
