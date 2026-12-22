@@ -413,6 +413,10 @@ card for the full DS41 CPU pool with ordinary prefill. The default is 0.
 The loader rejects the option in copy mode, fast prefill and prefix diagnostics.
 The plan applies the released bytes after DSpark's FF partition is fixed.
 
+DeepSeek's speed settings (`FNX_DS41_RING`, `_ATTN_FAST`, `_DENSE_FAST`, `_MX_SPLIT`, `_DRAFT_FAST`, `_SUM_FIRST`, `_WARM`, `_HINT`,
+`_COMPACT`, `_HEADROOM_MIB`, `_ADAPT`, `_ENGRAM_AHEAD`, `_ARENA_BIND`, `_LOAD_THREADS`), all off by default, what they need
+and what they measured: [ds41-speed.md](ds41-speed.md). Trying them on the cards: [ds41-gpu-test-plan.md](ds41-gpu-test-plan.md).
+
 See [DS41 CPU service timing](ds41-cpu-service.md) for the optional
 `FNX_DS41_CPU_TRACE_CALLS` mailbox trace.
 
