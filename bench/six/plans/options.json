@@ -1,5 +1,5 @@
 {
- "about": "what moves between the cards by itself (tools/xfer_bench.cu: a hop, a sum, the two processes' hand-off with its buffer on either socket) and inside windows (prof, prof-direct: window.py); a window's sums straight to every card and around the ring, both against llama.cpp's logits; window graphs captured on every card at once; the experts split 6,6,4,4; the first process on its cards' socket; a 73k read beside a decoding lane by the lanes' share of the time; conversations taking turns with windows ahead and without, and with a fourth graph a window size; a guess sent a layer at a time",
+ "about": "what moves between the cards by itself (tools/xfer_bench.cu: a hop, a sum, the two processes' hand-off with its buffer on either socket) and inside windows (prof, prof-direct: window.py); a window's sums straight to every card and around the ring, both against llama.cpp's logits; window graphs captured on every card at once; the experts split 6,6,4,4; the first process on its cards' socket; a 73k read beside a decoding lane by the lanes' share of the time; conversations taking turns with windows ahead and without, and with a fourth graph a window size; a guess sent a layer at a time; a lone stream at 100k tokens with windows ahead and without, on six cards and four, and a trace of it",
  "order": [
   "xfer",
   "xfer-last",
@@ -12,6 +12,9 @@
   "base:solo,lanes",
   "ring-code1",
   "ring-edit1",
+  "depth-plain",
+  "depth-four",
+  "prof-depth",
   "capture",
   "capture-exact",
   "ff64",
@@ -356,6 +359,35 @@
     "--batch": "1"
    },
    "nodraft": true
+  },
+  "depth-plain": {
+   "serve": "sfnx-6card.json",
+   "env": {
+    "FNX_DECODE_TIMING": "1",
+    "FNX_AHEAD": "0"
+   },
+   "tests": [
+    "depth"
+   ]
+  },
+  "depth-four": {
+   "cards": 4,
+   "env": {
+    "FNX_DECODE_TIMING": "1"
+   },
+   "tests": [
+    "depth"
+   ]
+  },
+  "prof-depth": {
+   "serve": "sfnx-6card.json",
+   "env": {
+    "FNX_DECODE_TIMING": "1"
+   },
+   "tests": [
+    "prof_depth"
+   ],
+   "prof": true
   }
  }
 }

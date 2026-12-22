@@ -431,10 +431,29 @@ def next_turns(e, ids, max_new, seed):
     return dict(batch_row(b), read_ms=read["wall_ms"], reused=[r["reused"] for r in b["rows"]]), [r["tokens"] for r in b["rows"]]
 
 
+def t_depth(e):
+    """A lone stream deep in its conversation: 100k tokens read once, then the reply three times, a seed each."""
+    ids = cut(100000, 40)
+    r = e.solo(ids, 1, ckpt=1)
+    yield "depth/read", dict(ttft_ms=r["ttft_ms"], prompt_ms=r["prompt_ms"], prompt=r["prompt"]), []
+    for seed in (9, 10, 11):
+        r = e.solo(ids, 400, **dict(PROD_SAMPLING, seed=seed, ckpt=1))
+        yield "deep/1x100k", solo_row(r), [r["tokens"]]
+
+
+def t_prof_depth(e):
+    """t_prof's trace at 100k tokens: one reply of a lone stream."""
+    ids = cut(100000, 40)
+    e.solo(ids, 1, ckpt=1)
+    time.sleep(0.3)
+    t0 = time.time()
+    r = e.solo(ids, 96, **dict(PROD_SAMPLING, seed=9, ckpt=1))
+    yield "prof/depth", {"from": t0, "to": time.time(), "wall_ms": r["wall_ms"], "generated": r["generated"]}, []
+
+
 def t_deep(e):
-    """Long conversations decoding: one of 100k tokens alone, then three of 50k together."""
-    r = e.solo(cut(100000, 40), 400, **dict(PROD_SAMPLING, seed=9))
-    yield "deep/1x100k", solo_row(r), [r["tokens"]]
+    """Long conversations decoding: one of 100k tokens alone (t_depth), then three of 50k together."""
+    yield from t_depth(e)
     row, said = next_turns(e, [cut(50000, 300 + 55000 * k) for k in range(3)], 400, 20)
     yield "deep/3x50k", row, said
 
