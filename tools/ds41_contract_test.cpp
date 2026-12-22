@@ -14,6 +14,7 @@
 #include "../src/ds41_attn_tree.hpp"
 #include "../src/ds41_prefill_plan.hpp"
 #include "../src/ds41_bulk_plan.hpp"
+#include "../src/ds41_host_cpus.hpp"
 #include "../src/ds41_prompt_pipeline.hpp"
 #include "../src/ds41_route_report.hpp"
 #include "../src/ds41_server_pair.hpp"
@@ -24,6 +25,8 @@
 #include "../src/model.hpp"
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -33,6 +36,7 @@
 #include <limits>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <unistd.h>
 
 // fnx's shared names (src/model.hpp) and ds41's overlap (NL, N, ...): ds41's are the test's, fnx's are named
@@ -1013,6 +1017,51 @@ void bulk_plan() {
     refuse([&] { p.set(wrong, 1); });
 }
 
+// FNX_DS41_HOST_CPUS: threads that nothing has pinned go to its CPUs, a pinned one stays, and unset again they are back
+void host_threads() {
+    const auto expect = [](bool ok, const char* what) { ++checks; if (!ok) failed(what); };
+    for (const char* v : {"17", "", "3,", "5-4", "a,b", "3,4000", "1-", ",1,2"}) {
+        bool threw = false;
+        try { cpu_list(v); } catch (const std::runtime_error&) { threw = true; }
+        expect(threw, "a CPU list that has to be refused");
+    }
+    const auto l = cpu_list("17,35,53-55");
+    expect(CPU_COUNT(&l) == 5 && CPU_ISSET(17, &l) && CPU_ISSET(35, &l) && CPU_ISSET(54, &l), "a CPU list");
+    cpu_set_t mine;
+    CPU_ZERO(&mine);
+    expect(sched_getaffinity(0, sizeof mine, &mine) == 0, "this thread's CPUs");
+    std::vector<int> cpus;
+    for (int c = 0; c < CPU_SETSIZE; ++c)
+        if (CPU_ISSET(c, &mine)) cpus.push_back(c);
+    if (cpus.size() < 3) return;   // nothing to choose from
+    std::atomic<int> ready{0};
+    std::atomic<bool> stop{false};
+    pid_t loose = 0, pinned = 0;
+    const auto wait = [&] { ++ready; while (!stop) std::this_thread::sleep_for(std::chrono::milliseconds(1)); };
+    std::thread a([&] { loose = gettid(); wait(); });
+    std::thread b([&] {
+        pinned = gettid();
+        cpu_set_t one;
+        CPU_ZERO(&one);
+        CPU_SET(cpus[0], &one);
+        sched_setaffinity(0, sizeof one, &one);
+        wait();
+    });
+    while (ready < 2) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    const auto where = [](pid_t t) { cpu_set_t s; CPU_ZERO(&s); sched_getaffinity(t, sizeof s, &s); return s; };
+    setenv("FNX_DS41_HOST_CPUS", (std::to_string(cpus[1]) + "," + std::to_string(cpus[2])).c_str(), 1);
+    host_cpus();
+    auto s = where(loose), p = where(pinned), me = where(0);
+    expect(CPU_COUNT(&s) == 2 && CPU_ISSET(cpus[1], &s) && CPU_ISSET(cpus[2], &s) && CPU_EQUAL(&s, &me), "threads nothing has pinned on the CPUs asked for");
+    expect(CPU_COUNT(&p) == 1 && CPU_ISSET(cpus[0], &p), "a pinned thread left where it is");
+    unsetenv("FNX_DS41_HOST_CPUS");
+    host_cpus();
+    s = where(loose), p = where(pinned);
+    expect(CPU_EQUAL(&s, &mine) && CPU_COUNT(&p) == 1, "and back where they were");
+    stop = true;
+    a.join(), b.join();
+}
+
 void test_prompt_width() {
     auto expect = [](bool ok, const char* why) { ++checks; if (!ok) failed(why); };
     auto refuse = [&](auto action) {
@@ -1040,6 +1089,7 @@ void test_prompt_width() {
     // the room four graphs a size take on a card: 640 MiB ran out in a server, the 1,024 default does not
     expect(graph_room_mib(4) > 640 && graph_room_mib(4) < 1024 && graph_room_mib(1) < 256 && graph_room_mib(3) < graph_room_mib(4), "room for the graphs");
     bulk_plan();
+    host_threads();
     ff_split_refined();
     for (auto value : {"0", "1", "17", "31", "33", "64", "-1", "32x", ""}) {
         setenv(key, value, 1);
