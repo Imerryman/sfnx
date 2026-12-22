@@ -152,7 +152,7 @@ class Engine:
         cores = cpu_set(cpus)
         if self.spec.get("prof"):
             cmd = [os.environ["SIX_NSYS"] + "/bin/nsys", "profile", "--trace=cuda", "--cuda-graph-trace=node", "--sample=none", "--cpuctxsw=none",
-                   f"--output={OUT}/{self.label}.{name}"] + cmd
+                   "--cuda-flush-interval=500", f"--output={OUT}/{self.label}.{name}"] + cmd
         p = subprocess.Popen(cmd, cwd=TREE, env=env, stderr=path.open("wb"), preexec_fn=(lambda: os.sched_setaffinity(0, cores)) if cores else None,
                              **{"stdin": subprocess.DEVNULL, "stdout": subprocess.DEVNULL, **kw})
         self.procs.append((name, p))
@@ -282,6 +282,8 @@ class Engine:
     def close(self):
         try:
             if self.p.poll() is None:
+                if self.spec.get("prof"):
+                    time.sleep(1.2)   # the trace's last buffers are saved within half a second, and lost at the exit
                 t = time.monotonic()
                 self.send("QUIT")
                 self.p.wait(180 if self.spec.get("prof") else 60)
@@ -301,9 +303,12 @@ class Engine:
 
 # ---- the tests: each yields (name, metrics, token lists)
 def solo_row(r):
-    n = r["generated"]
-    return dict(prompt=r["prompt"], prompt_ms=r["prompt_ms"], generated=n, decode_ms=r["decode_ms"], tps=1e3 * n / r["decode_ms"], ttft_ms=r["ttft_ms"],
-                accepted=r["accepted"], offered=r["offered"], finish=r["finish"])
+    """tps: from the first token on. The engine's decode_ms starts at the end of the first stage's read, and with two
+    stages the first window then waits for the last one's pass (0.6 s after 100k tokens): that is in ttft_ms."""
+    n, first = r["generated"], r["ttft_ms"] - r["prompt_ms"]
+    return dict(prompt=r["prompt"], prompt_ms=r["prompt_ms"], generated=n, decode_ms=r["decode_ms"],
+                tps=1e3 * (n - 1) / (r["decode_ms"] - first) if n > 1 and r["decode_ms"] > first else None,
+                ttft_ms=r["ttft_ms"], accepted=r["accepted"], offered=r["offered"], finish=r["finish"])
 
 
 def t_solo(e):

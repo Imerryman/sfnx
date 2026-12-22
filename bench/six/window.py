@@ -7,7 +7,8 @@ Reads LAYOUT.N.first.nsys-rep and .last.nsys-rep in RUN_DIR (NSYS, its bin/nsys,
 times in results.jsonl. For each test and each process, a card and a window at a time: the kernels that only move rows
 between cards, the rest, and the time no kernel ran. A sum between the cards ends at about the same time on all of them, so
 the shortest of its kernels, the last card's to start, is what the moving takes; what the others' take beyond that they
-waited for that card. The tracing adds a little to every kernel, so the shares count, not the totals.
+waited for that card. The tracing adds a little to every kernel and a lot to every launch (layer 1 waits for the n-gram
+rows the host writes once it has launched the window: "the host's launch"), so the shares count, not the totals.
 """
 import collections
 import json
@@ -18,7 +19,8 @@ import subprocess
 import sys
 
 GROUPS = (("sums", ("k_ring", "k_sum_direct")), ("attention merge", ("k_att_merge",)), ("selection lists", ("k_idx_pick_send", "k_idx_pick_merge")),
-          ("hand-off out", ("k_pipe_send",)), ("the stage before", ("k_pipe_wait",)), ("hand-off in", ("k_pipe_recv",)))
+          ("hand-off out", ("k_pipe_send",)), ("the stage before", ("k_pipe_wait",)), ("hand-off in", ("k_pipe_recv",)),
+          ("the host's launch", ("ngram_wait_copy_k",)))
 MOVES = {k: g for g, names in GROUPS for k in names}
 
 
@@ -55,6 +57,9 @@ def main():
         for t in tests:
             mine = [k for k in every if t["from"] <= k[0] <= t["to"]]
             cards = sorted({k[2] for k in mine})
+            if not cards:
+                print(f"\n{t['test']}, the {name} stage: nothing in the trace")
+                continue
             sums = {c: [k for k in mine if k[2] == c and MOVES.get(k[3]) == "sums"] for c in cards}
             count = {c: len(v) for c, v in sums.items()}
             windows = max(1, sum(1 for k in mine if k[2] == cards[0] and k[3] in ("k_pipe_send", "k_pipe_recv")))
