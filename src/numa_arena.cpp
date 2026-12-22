@@ -23,7 +23,7 @@ namespace fnx::cpu {
 namespace {
 
 constexpr size_t HUGE_2M = (size_t) 2 << 20;
-constexpr int MPOL_PREFERRED_ = 1;
+constexpr int MPOL_PREFERRED_ = 1, MPOL_BIND_ = 2;
 constexpr int MADV_POPULATE_WRITE_ = 23;   // Linux 5.14
 
 std::string slurp(const std::string& path, bool* ok = nullptr) {
@@ -187,6 +187,20 @@ bool pin_self(int cpu) {
 }
 
 // ---------------------------------------------------------------- memory on a node
+// What a node can give without swapping or killing: its free memory and the page cache the kernel can drop.
+static size_t node_spare(int node) {
+    std::ifstream in("/sys/devices/system/node/node" + std::to_string(node) + "/meminfo");
+    size_t kib = 0;
+    for (std::string line; std::getline(in, line);) {
+        std::istringstream f(line);
+        std::string skip, key;
+        size_t v = 0;
+        f >> skip >> skip >> key >> v;   // "Node 0 MemFree: 7038668 kB"
+        if (key == "MemFree:" || key == "Active(file):" || key == "Inactive(file):") kib += v;
+        else if (key == "Dirty:" || key == "Writeback:") kib -= std::min(kib, v);
+    }
+    return kib * 1024;
+}
 static NodeMem map_node(size_t bytes, int node, const AllocOpts& o, const Topology& topo) {
     if (bytes == 0) throw std::runtime_error("node_alloc: 0 bytes");
     if (node < 0 || node >= 255) throw std::runtime_error("node_alloc: NUMA node " + std::to_string(node));
@@ -219,7 +233,11 @@ static NodeMem map_node(size_t bytes, int node, const AllocOpts& o, const Topolo
     m.p = p;
     unsigned long mask[4] = {0, 0, 0, 0};
     mask[node / 64] = 1ul << (node % 64);
-    if (syscall(SYS_mbind, p, m.bytes, MPOL_PREFERRED_, mask, 256, 0) == 0) {
+    m.bound = o.bind && node_spare(node) >= m.bytes + (size_t(4) << 30);
+    if (o.bind && !m.bound)
+        std::fprintf(stderr, "numa arena: node %d can spare %zu MiB for %zu: its pages are preferred there, not bound\n", node,
+                     node_spare(node) >> 20, m.bytes >> 20);
+    if (syscall(SYS_mbind, p, m.bytes, m.bound ? MPOL_BIND_ : MPOL_PREFERRED_, mask, 256, 0) == 0) {
         m.mbind = true;
     } else {
         try {
@@ -557,7 +575,7 @@ std::string NumaArena::describe() const {
         std::snprintf(buf, sizeof buf, "%.2f GB", (double) part_[(size_t) p].used / 1e9);
         o << "part " << p << ": node " << m.node << ", FF blocks [" << b0(p) << ", " << b1(p) << "), " << buf << ", "
           << (m.hugetlb ? "2 MB pages" : m.thp ? "THP advised" : "4 KiB pages") << ", "
-          << (m.mbind ? "mbind preferred" : "first touch only (mbind: " + m.mbind_err + ")") << "\n";
+          << (m.bound ? "mbind bound" : m.mbind ? "mbind preferred" : "first touch only (mbind: " + m.mbind_err + ")") << "\n";
     }
     return o.str();
 }

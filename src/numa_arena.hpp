@@ -51,6 +51,9 @@ struct AllocOpts {
     int touch_threads = 0;    // first-touch threads on the node's CPUs (0: one a core, at most 16)
     bool paced_parts = false; // NumaArena only: one pinned helper alternates parts in 64 MiB steps
     bool pack8 = false;       // NumaArena only, frozen CPU experts
+    // Take the pages from the node alone (MPOL_BIND), where it can spare them: the kernel then drops the node's page
+    // cache for them. Preferred, it takes the other node's memory while this one's is full of cache.
+    bool bind = false;
 };
 struct NodeMem {
     void* p = nullptr;
@@ -58,7 +61,8 @@ struct NodeMem {
     int node = -1;
     bool hugetlb = false;    // explicit 2 MB pages
     bool thp = false;        // MADV_HUGEPAGE accepted
-    bool mbind = false;      // mbind(MPOL_PREFERRED) accepted; else the first touch alone placed the pages
+    bool mbind = false;      // mbind accepted; else the first touch alone placed the pages
+    bool bound = false;      // and it was MPOL_BIND, not MPOL_PREFERRED
     std::string mbind_err;   // why not
 };
 // `bytes` of zeroed memory on NUMA node `node`, placed as the header says; throws when it cannot be mapped or the
