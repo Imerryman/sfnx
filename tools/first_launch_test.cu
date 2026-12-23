@@ -37,18 +37,21 @@ double since(std::chrono::steady_clock::time_point t) { return std::chrono::dura
 __global__ void k_known() {}
 __global__ void k_other() {}
 
+std::atomic<int> failed{0};   // the first launch that was refused, by its error
+
 // a launch on a thread of its own: over after `ms`, or not
 struct Launch {
     std::atomic<bool> over{false};
     double ms = 0;
-    cudaError_t e = cudaSuccess;
     std::thread t;
     Launch(const void* kernel, int card, cudaStream_t st) {
         t = std::thread([this, kernel, card, st] {
             cudaSetDevice(card);
             const auto t0 = std::chrono::steady_clock::now();
-            e = cudaLaunchKernel(kernel, dim3(1), dim3(1), nullptr, 0, st);
+            const cudaError_t e = cudaLaunchKernel(kernel, dim3(1), dim3(1), nullptr, 0, st);
             ms = since(t0);
+            int none = 0;
+            if (e != cudaSuccess) failed.compare_exchange_strong(none, (int) e);
             over = true;
         });
     }
@@ -171,6 +174,7 @@ int main() {
             }
             a.written();
         }
+        if (failed) throw std::runtime_error(std::string("a launch was refused: ") + cudaGetErrorString((cudaError_t) failed.load()));
         if (held || worst > 100) throw std::runtime_error("a first launch behind an open wait " + (held ? std::string("was held") : "took " + std::to_string(worst) + " ms"));
         ck(cudaSetDevice(0), "set");
         ck(cudaDeviceSynchronize(), "sync");
