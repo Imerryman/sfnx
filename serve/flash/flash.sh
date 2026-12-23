@@ -27,6 +27,7 @@ if [[ $ARM == llama ]]; then
         sleep 5
     done
     note "llama: ready after $((SECONDS - t0)) s; $(nodes)"
+    python3 /bench/uncache.py "${MODEL%/*}"/*.gguf; note "the files' cache is given back; $(nodes)"
     python3 /bench/speed.py llama $url /bench/ids.json /out --record /out/record.bin; rc=$?
     note "llama rc=$rc$([[ $rc == 7 ]] && echo ": it crawls; the time that is left goes to the other engine")"
     kill $pid; wait $pid 2> /dev/null

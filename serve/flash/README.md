@@ -8,7 +8,8 @@ file server, inside the GPU host's shared `hold.sh`: it takes the lock on the ca
 | `flash.sh`, `speed.py` | The speed test, one engine a run: `ARM=llama` or `ARM=maya`. What matters most comes first: a stream of code, one of prose, both kinds at once (llama.cpp only: Maya drafts only while it may serve one conversation), reads of 4,096 and 32,768 tokens; last five texts at once with the experts' picks recorded. About 25 minutes to load, about 15 to run |
 | `slot.sh` | The same in one hold of the lock on the cards, 44 minutes at most: llama.cpp, or Maya if the model does not fit llama.cpp, which it says before it reads anything. If llama.cpp crawls (under 5 tok/s for a stream of code) Maya takes over too, and only then the slot may last 74 minutes |
 | `llama-record.patch` | For llama.cpp: writes down each batch's rows, and which experts every row picked while `<record>.on` exists |
-| `picks.py` | Reads that record: what share of picks the hottest 43% and 72% of experts take, drafts kept by depth, time a pass |
+| `picks.py` | Reads that record: speeds, drafts kept by text and depth, what share of picks the hottest 43% and 72% of experts take, time a pass |
+| `uncache.py` | Gives the model files' pages in the file cache back after the load: left there, they had the kernel compact memory without end |
 | `quality.sh`, `quality_side.sh`, `quality_gate.py`, `model-settings.yml` | The quality trial: Aider's Polyglot benchmark with the settings of the recorded Qwen and Nano runs |
 | `prompts.py`, `interleave.py` | The fixed texts; memory spread over both sockets. Flash's template cannot switch thinking off, so the timed texts begin behind an empty thought: they are code and prose from the first token |
 | `rehearse.sh`, `stand_in.py` | Either kit without cards, against a small random model with Flash's exact layout |
@@ -41,4 +42,4 @@ It never stops early for success: Flash has to reach Qwen's 84.4% on all 225, an
 At Nano's 10,300 tokens an exercise the first 60 are 620,000 tokens: five to six hours at 35 tok/s, a night. All 225 would be about 20 hours.
 
 State: both kits passed a rehearsal on a CI machine with the engines on the CPU (`rehearse.sh`), the trial with a stand-in for the bench's own script and
-Aider's image. Neither has run on cards.
+Aider's image. **The speed test has run on six cards** (23 December, llama.cpp; results in docs/flash.md): 27 minutes to load, 15 to measure. Maya's arm was not needed. The quality trial has not run.

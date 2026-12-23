@@ -4,15 +4,15 @@
 
 Coverage: the share of a text's picks that falls on the hottest 43% or 72% of each layer's experts, ranked three ways: on the text itself (flatters),
 on the other text of its kind (or a long text's other half), and on every other text of the run (what a profile gives). --rows writes the kept rows' picks
-for the simulator. Only the standard library is used."""
+for the simulator. A prompt that ends behind an empty thought does not keep Flash from thinking: it may write its answer, close the thought and write the answer
+again, word for word. That second copy has easy drafts and the same picks, so a text ends there. Only the standard library is used."""
 import json, struct, sys
 from array import array
 from collections import defaultdict
 from pathlib import Path
 
 UBATCH, PICKS = 0x54414255, 0x4b434950
-KIND = {"lru": "code", "toposort": "code", "letter": "prose", "plan": "prose", "agent_b": "agent", "read4k": "read", "read32k": "read"}
-SHARES, EXPERTS = (0.43, 0.72), 512
+SHARES, EXPERTS, CLOSE = (0.43, 0.72), 512, 35   # CLOSE: the token [/THINK]
 
 
 def read(path):
@@ -82,7 +82,7 @@ def main():
     order = defaultdict(list)
     for r in sorted((r for r in res if r.get("name") and "start" in r), key=lambda r: r["start"]): order[r["slot"]].append(r)
     took, turn = defaultdict(int), {}
-    offered, kept, gaps, final, last, both = defaultdict(int), defaultdict(int), defaultdict(list), defaultdict(dict), {}, []
+    offered, kept, gaps, final, last, both, over = defaultdict(int), defaultdict(int), defaultdict(list), defaultdict(dict), {}, [], {}
     for i, (_, start, all_rows, picks) in enumerate(trunk):
         by, two = defaultdict(list), {}
         for j, (tok, pos, seq) in enumerate(all_rows): by[seq].append((pos, tok, j))
@@ -93,12 +93,13 @@ def main():
             if turn.get(seq) is None: continue
             t = turn[seq]; name, part, n = t["name"], t["part"], len(ids[t["name"]])
             if seq in last:   # what the pass before this one kept: the positions this one goes on from
-                p0, m = last.pop(seq); again = rows[0][0] == p0
+                p0, toks = last.pop(seq); again, m = rows[0][0] == p0, len(toks)
                 k = len(rows) - 2 if again else min(rows[0][0] - p0 - 1, m)   # again: a build without rollback reads what it kept and the new token
+                if ids[name][-1] == CLOSE and CLOSE in (new := [*toks[:k], rows[0][1]]): over.setdefault((part, name), p0 + 1 + new.index(CLOSE))
                 for d in range(m):
-                    if d <= k: offered[part, KIND[name], d + 1] += 1; kept[part, KIND[name], d + 1] += d < k
+                    if d <= k and (part, name) not in over: offered[part, name, d + 1] += 1; kept[part, name, d + 1] += d < k
             else: again = False
-            if rows[0][0] >= n - 1 and len(rows) <= 4 and not again: last[seq] = (rows[0][0], len(rows) - 1)
+            if rows[0][0] >= n - 1 and len(rows) <= 4 and not again: last[seq] = (rows[0][0], [tok for _, tok, _ in rows[1:]])
             if picks and part == "picks":
                 for pos, _, j in rows: final[name][pos] = {l: p[10 * j:10 * j + 10] for l, p in picks.items()}
             if part == "pair" and rows[0][0] >= n and len(rows) <= 4: two[seq] = rows[0][0]
@@ -112,16 +113,17 @@ def main():
               f"{len(both)} passes of {(t1 - t0) / 1e3 / (len(both) - 1):.1f} ms")
     print("\ndrafts kept at depth 1, 2, 3 (of those whose earlier drafts stood)")
     for part in ("first", "alone", "pair", "read", "picks"):
-        for k in ("code", "prose", "agent", "read"):
+        for k in ids:
             o = [offered[part, k, d] for d in (1, 2, 3)]
-            if o[0]: print(f"  {part:6} {k:6}", "  ".join(f"{100 * kept[part, k, d + 1] / max(1, x):.0f}% of {x}" for d, x in enumerate(o)),
+            if o[0]: print(f"  {part:6} {k:9}", "  ".join(f"{100 * kept[part, k, d + 1] / max(1, x):.0f}% of {x}" for d, x in enumerate(o)),
                            f"  tokens a pass {1 + sum(kept[part, k, d] for d in (1, 2, 3)) / o[0]:.2f}")
+    for (part, name), p in over.items(): print(f"  {part} {name}: the answer again from token {p - len(ids[name])} on, left out here and below")
     if not final: return
     texts = {}   # name -> its kept rows; the agent's prompt in two halves
     for name, rows in final.items():
         n, ps = len(ids[name]), sorted(rows)
         if name == "agent_b": h = n // 2; texts["read 1st half"] = [rows[p] for p in ps if p < h]; texts["read 2nd half"] = [rows[p] for p in ps if h <= p < n]
-        texts[name] = [rows[p] for p in ps if p >= n]
+        texts[name] = [rows[p] for p in ps if n <= p < over.get(("picks", name), 1 << 30)]
     texts = {n: r for n, r in texts.items() if len(r) >= 50}
     layers = sorted(l for l in next(iter(texts.values()))[0] if l < 52); C = {n: counts(r, layers) for n, r in texts.items()}
     other = {"lru": "toposort", "toposort": "lru", "letter": "plan", "plan": "letter", "read 1st half": "read 2nd half", "read 2nd half": "read 1st half"}

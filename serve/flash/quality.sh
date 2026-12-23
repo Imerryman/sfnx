@@ -17,7 +17,7 @@ until python3 -c "import urllib.request as u; u.urlopen('$url/health', timeout=5
     (( SECONDS - t0 > LOAD_S )) && { note "quality rc=1: not loaded after ${LOAD_S}s"; kill $pid; exit 1; }
     sleep 5
 done
-note "ready after $((SECONDS - t0)) s"; touch /out/flash.ready
+note "ready after $((SECONDS - t0)) s"; python3 /bench/uncache.py "${MODEL%/*}"/*.gguf; touch /out/flash.ready
 timeout 600 python3 /bench/speed.py llama $url /bench/ids.json /out || note "the speed check did not finish; going on"
 python3 /bench/quality_gate.py estimate $url "$LANES" /bench/ids.json | tee -a /out/summary.txt
 touch /out/record.bin.on; (sleep $((60 * PICKS_MIN)); rm -f /out/record.bin.on) &   # the picks of the first exercises: about 1 GB an hour of writing
