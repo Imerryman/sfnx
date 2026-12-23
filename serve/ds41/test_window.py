@@ -112,6 +112,12 @@ class Window(unittest.TestCase):
         self.broken("a given text's scores, but-SUM_HALVES.lgr: not today's", score + "p.write_text('others')", SKIP="none")
         self.broken("a given text's scores, but-SUM_HALVES.lgr: not today's", score + "p.unlink()", SKIP="none")
 
+        # every file cut the same way: they are alike all the same
+        cut = "if me == 'fnx_run':\n for a in args:\n  if a.startswith('logits='): p = pathlib.Path(a.split(',')[3]); p.write_bytes(p.read_bytes()[:{}])"
+        self.broken(r"today's: 680 places scored and 1 in scores-today.lgr, of 680", cut.format(20 + 520), SKIP="none")
+        self.broken(r"today's: 680 places scored and no whole file in scores-today.lgr, of 680", cut.format(20 + 520 * 679 + 100), SKIP="none")
+        self.broken(r"today's: 1 places scored and 680 in scores-today.lgr, of 680", "lines[:] = [x.replace(': 680 places', ': 1 places') for x in lines]", SKIP="none")
+
     def test_what_an_arm_did(self):
         self.broken("its Engine had .* on", "if me == 'fnx_run': errors[:] = [x.replace(', FNX_DS41_SUM_HALVES', '') for x in errors]", SKIP="none")
         self.broken("its Engine did not say", "if me == 'fnx_run': errors[:] = []", SKIP="none")
@@ -142,6 +148,10 @@ class Window(unittest.TestCase):
         self.broken("not a word of which cards", late + "errors[:] = [x for x in errors if 'ds41 fault' not in x]", SKIP="none", PARTS="alone")
         self.broken("its run came to an end", late + "lines.append('lanes_decode ids lane=0: 1 2 3')", SKIP="none", PARTS="alone")
         self.broken("window 41 failed, not 40", late + "errors[:] = [x.replace('fault: window 40', 'fault: window 41') for x in errors]", SKIP="none", PARTS="alone")
+        # the runner took another window than it was asked for, and says so everywhere: only the shell knows better
+        self.broken("the runner was given 1,41, not 1,40", late + "lines[:] = [x.replace('LATE_CARD=1,40', 'LATE_CARD=1,41') for x in lines]; errors[:] = [x.replace('window 40', 'window 41').replace('ticket 40', 'ticket 41') for x in errors]",
+                    SKIP="none", PARTS="alone")
+        self.broken("counted for window 39, not 40", late + "errors[:] = [x.replace('ticket 40 failed', 'ticket 39 failed') for x in errors]", SKIP="none", PARTS="alone")
         self.broken("8 cards' error words and 3 after it, of 8 cards", late + "errors[:] = [re.sub(r'(are through 1 0 1) .*', r'\\1', x) for x in errors]", SKIP="none", PARTS="alone")
         self.broken("2 tokens of the window that failed were given out", late + "errors[:] = [x.replace('failed with 0 of', 'failed with 2 of') for x in errors]", SKIP="none", PARTS="alone")
 

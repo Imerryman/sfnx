@@ -105,7 +105,7 @@ if [[ $PARTS == *alone ]]; then
         seen() { local x; until x=$(grep -c overall /out/window.log 2> /dev/null); (( ${x:-0} >= $1 )); do sleep .1; done; }
         (seen $before; touch /out/trace.on; seen $((before + 4)); rm -f /out/trace.on) & gate=$!
     fi
-    late="$(arm $all) @FNX_DS41_LATE_CARD=1,40 @FNX_PIPE_GROUPS=2 $P"
+    who=1,40 late="$(arm $all) @FNX_DS41_LATE_CARD=1,40 @FNX_PIPE_GROUPS=2 $P"   # (the card and its window: the check gets them from here, too)
 fi
 export FNX_MAX_CTX=262144 FNX_DS41_POOL_POSITIONS=262144
 python3 serve/ds41/window_check.py list 192 $runs > /out/asked.txt; say "$(wc -l < /out/asked.txt) runs asked for (asked.txt)"
@@ -123,7 +123,7 @@ done
 say "a given text's scores: the same bits in $same arms, today's among them"
 python3 serve/ds41/table.py /out window >> /out/summary.txt
 grep busy /out/window.log | cut -c1-260 >> /out/summary.txt
-python3 serve/ds41/window_check.py /out window 192 $runs >> /out/summary.txt || miss "the settings or the windows of the lab"
+python3 serve/ds41/window_check.py /out window 192 ${who:+late=$who} $runs >> /out/summary.txt || miss "the settings or the windows of the lab"
 python3 serve/ds41/same_tokens.py /out/window.log 192 $runs >> /out/summary.txt || miss "the tokens of the lab"
 say "window: $([[ $bad == 0 ]] && echo "all as it should be" || echo "NOT AS IT SHOULD BE")"
 exit $bad

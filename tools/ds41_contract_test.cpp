@@ -31,6 +31,7 @@
 #include "../src/gguf_layout.hpp"
 #include "turns.hpp"
 #include "../src/model.hpp"
+#include "score_args.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -2682,8 +2683,22 @@ void test_window_option() {
     }
     clear();
 }
+// what a run that scores a text is asked for: whole numbers or nothing ("wide" as atoi reads it, 0, is every width by turns)
+void test_score_args() {
+    const auto rows = [](const char* s) { try { return score_rows(s, 16); } catch (const std::runtime_error&) { return -1; } };
+    const auto last = [](const char* s) { try { return score_last(s); } catch (const std::runtime_error&) { return -1; } };
+    for (const auto& [s, want] : {std::pair{"0", 0}, {"1", 1}, {"11", 11}, {"16", 16}, {"17", -1}, {"-1", -1}, {"", -1}, {"wide", -1}, {"0x4", -1}, {"5 ", -1}, {" 5", -1}, {"1-16", -1}, {"4294967297", -1}}) {
+        ++checks;
+        if (rows(s) != want) failed(std::string("score_rows '") + s + "': " + std::to_string(rows(s)));
+    }
+    for (const auto& [s, want] : {std::pair{"last:680", 680}, {"last:1", 1}, {"ref/text.lgr", 0}, {"last", 0}, {"last:", -1}, {"last:0", -1}, {"last:-3", -1}, {"last:680oops", -1}, {"last:oops", -1}, {"last: 680", -1}}) {
+        ++checks;
+        if (last(s) != want) failed(std::string("score_last '") + s + "': " + std::to_string(last(s)));
+    }
+}
 int main() {
     try {
+        test_score_args();
         test_frozen_routes();
         const Layout us = read_layout(DIR + "unsloth-UD-Q4_K_XL.txt");
         const Layout me = read_layout(DIR + "maya-engram-Q6_K.txt");
