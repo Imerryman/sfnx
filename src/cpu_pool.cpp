@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <iterator>
+#include <limits>
 #include <array>
 #include <chrono>
 #include <cmath>
@@ -143,14 +144,20 @@ struct CpuPool::Plan {
 };
 
 PoolOpts PoolOpts::from_env() {
+    // (4294967296 is no 0: what an int cannot hold is refused here, the rest by the constructor)
+    const auto whole = [](const char* name, int def) {
+        const long long v = env_int(name, def);
+        if (v < std::numeric_limits<int>::min() || v > std::numeric_limits<int>::max()) throw std::runtime_error("CpuPool: " + std::string(name) + " " + std::to_string(v));
+        return (int) v;
+    };
     PoolOpts o;
-    o.threads = (int) env_int("FNX_CPU_POOL_THREADS", o.threads);
-    o.spare = (int) env_int("FNX_CPU_POOL_SPARE", o.spare);
-    o.spin_us = (int) env_int("FNX_CPU_POOL_SPIN_US", o.spin_us);
-    o.gu_split = (int) env_int("FNX_CPU_POOL_GU_SPLIT", o.gu_split);
-    o.dn_rows = (int) env_int("FNX_CPU_POOL_DN_ROWS", o.dn_rows);
-    o.pf = (int) env_int("FNX_CPU_POOL_PF", o.pf);
-    o.mix = (int) env_int("FNX_CPU_POOL_MIX", o.mix);
+    o.threads = whole("FNX_CPU_POOL_THREADS", o.threads);
+    o.spare = whole("FNX_CPU_POOL_SPARE", o.spare);
+    o.spin_us = whole("FNX_CPU_POOL_SPIN_US", o.spin_us);
+    o.gu_split = whole("FNX_CPU_POOL_GU_SPLIT", o.gu_split);
+    o.dn_rows = whole("FNX_CPU_POOL_DN_ROWS", o.dn_rows);
+    o.pf = whole("FNX_CPU_POOL_PF", o.pf);
+    o.mix = whole("FNX_CPU_POOL_MIX", o.mix);
     return o;
 }
 
@@ -197,8 +204,7 @@ CpuPool::CpuPool(const NumaArena& a, const PoolOpts& o) : a_(a), o_(o), plan_(st
             for (int q = 0; q < P; ++q)
                 if (a.node(q) == pt->node) (q < p ? idx : k) += 1;
             k += idx;
-            const int nc = (int) cs.size();
-            const int c0 = idx * (nc / k) + std::min(idx, nc % k), c1 = std::max(c0 + 1, (idx + 1) * (nc / k) + std::min(idx + 1, nc % k) - o.spare);
+            const auto [c0, c1] = part_cores((int) cs.size(), k, idx, o.spare);
             cores = c1 - c0;
             for (size_t lv = 0; lv < 8; ++lv)   // the cores' first CPUs, then their SMT siblings
                 for (int c = c0; c < c1; ++c)
