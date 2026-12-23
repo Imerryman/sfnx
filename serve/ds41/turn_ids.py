@@ -19,7 +19,7 @@ rows = {}
 for line in log.read_text().splitlines():
     r = json.loads(line)
     if r["label"][:len(name)] == name and r["label"][len(name):].isdigit() and "error" not in r: rows[int(r["label"][len(name):])] = r
-messages, cuts, ids = list(d["messages"]), [], None
+messages, cuts, ids, before = list(d["messages"]), [], None, []
 for at in range(min(most, len(rows))):
     r = rows[at]
     ids = ds41_ids(dict(messages=messages, tools=d["tools"], reasoning_effort="none", chat_template_kwargs={"enable_thinking": False}))

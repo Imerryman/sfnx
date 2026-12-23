@@ -5,7 +5,7 @@ received, and from the engine's first token to the client's first event. The rea
 
 Every turn sends the whole conversation again, as an agent's client does. --short: the same text as 340 short turns, what a real one has by then. --steps: the last turn's steps in the server, when each began and the
 CPU time it took."""
-import http.client, json, os, statistics as st, subprocess, sys, tempfile, threading, time
+import http.client, json, os, statistics as st, subprocess, sys, tempfile, time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
