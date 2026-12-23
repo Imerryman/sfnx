@@ -10,6 +10,7 @@
 #include <sys/mman.h>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstdio>
@@ -173,14 +174,39 @@ long host_available_mib() {
     return kb < 0 ? -1 : kb / 1024;
 }
 
+// FNX_POOL_SPIN=US (0, the default): a card's thread looks for its next work for that long before it sleeps, and the caller
+// for the cards' ends. Woken from sleep the second card of two started a draft call 58 us after the first (of 479), which
+// then waited for it at their first exchange
+static double pool_spin_us() {
+    static const double us = [] {
+        const long long v = env_int("FNX_POOL_SPIN", 0);
+        if (v < 0 || v > 1000000) throw std::runtime_error("FNX_POOL_SPIN: 0 to 1000000 us, got " + std::to_string(v));
+        return (double) v;
+    }();
+    return us;
+}
+// whether ready() came true within us microseconds
+template <class Ready> static bool spin_for(double us, const Ready& ready) {
+    if (us <= 0) return false;
+    const auto t0 = std::chrono::steady_clock::now();
+    do {
+        for (int i = 0; i < 64; ++i) {
+            if (ready()) return true;
+            __builtin_ia32_pause();
+        }
+    } while (std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count() < us);
+    return ready();
+}
+
 struct CardPool {
     std::vector<std::thread> th;
     std::mutex mu;
     std::condition_variable go, done;
     const std::function<void(int)>* job = nullptr;
-    unsigned gen = 0;
-    int left = 0;
-    bool quit = false;
+    std::atomic<unsigned> gen{0};   // written under mu, looked at without
+    std::atomic<int> left{0};
+    std::atomic<bool> quit{false};
+    const double spin = pool_spin_us();
     std::exception_ptr err[NCARD];
     int dev0 = 0;
     explicit CardPool(const std::vector<int>& devs) : dev0(devs[0]) {
@@ -190,6 +216,7 @@ struct CardPool {
                 unsigned seen = 0;
                 for (;;) {
                     const std::function<void(int)>* f;
+                    (void) spin_for(spin, [&] { return quit.load(std::memory_order_relaxed) || gen.load(std::memory_order_acquire) != seen; });
                     {
                         std::unique_lock<std::mutex> l(mu);
                         go.wait(l, [&] { return quit || gen != seen; });
@@ -228,6 +255,7 @@ struct CardPool {
             ck(cudaSetDevice(dev0), "cudaSetDevice");
             f(0);
         } catch (...) { e0 = std::current_exception(); }
+        (void) spin_for(spin, [&] { return left.load(std::memory_order_acquire) == 0; });
         {
             std::unique_lock<std::mutex> l(mu);
             done.wait(l, [&] { return left == 0; });
