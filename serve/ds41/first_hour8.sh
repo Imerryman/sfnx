@@ -121,6 +121,7 @@ turns() {   # turns BUILD CUT [VAR=...]
 
 judge() { (cd "$here" && PYTHONDONTWRITEBYTECODE=1 python3 agent_arms.py "$@"); }   # LABEL=RUN[,RUN]...: turns an hour at equal work against the first; 7: not decided
 beside() { (cd "$here" && PYTHONDONTWRITEBYTECODE=1 python3 agent_table.py "$@"); }
+fair() { (cd "$here" && PYTHONDONTWRITEBYTECODE=1 python3 window_rate.py --arms "$@"); }   # the same question with everybody's reads counted: this one decides (agent_arms.py says why)
 facts() { (cd "$here" && PYTHONDONTWRITEBYTECODE=1 python3 run_facts.py "$@"); }   # long reads, experts on the cards, free memory, the cards' use
 # shellcheck disable=SC2086   # (a pattern on purpose)
 newest() { ls -td "$BASE"/runs/*-$1 2> /dev/null | head -"$2" | tac; }   # the last so many runs of a kind, the oldest first
@@ -134,9 +135,9 @@ arms() {   # arms BUILD CUT [VAR=...]      (each arm's run is found by its own n
     last() { newest "arm$N-$1" "${2:-1}" | paste -sd,; }
     for arm in plain 256 1024; do one_arm "$arm" "$@" || return; done
     p=$(last plain) a=$(last 256) b=$(last 1024); beside "$p" "$a" "$b"
-    judge "plain=$p" "256=$a" "1024=$b"; (( $? == 7 )) || return 0
+    fair "plain=$p" "256=$a" "1024=$b"; judge "plain=$p" "256=$a" "1024=$b"; (( $? == 7 )) || return 0
     echo "not decided: plain once more"; one_arm plain "$@" || return
-    p=$(last plain 2); beside ${p//,/ } "$a" "$b"; judge "plain=$p" "256=$a" "1024=$b"; return 0
+    p=$(last plain 2); beside ${p//,/ } "$a" "$b"; fair "plain=$p" "256=$a" "1024=$b"; judge "plain=$p" "256=$a" "1024=$b"; return 0
 }
 
 room() {   # room BUILD CUT [VAR=...]; FROM: the profile
@@ -146,7 +147,7 @@ room() {   # room BUILD CUT [VAR=...]; FROM: the profile
     r=$(newest "room$N" 1); e=$r/room.engine.log
     beside "$r"
     c=$(newest "arm$N-${FROM:-1024}" 1); [[ -n $c ]] && load="two=$c@two three=$c@three"   # (the same profile with two and three agents, from the arms)
-    echo; echo "Does more load fill the cards?"; judge --phases load ${load:-} "four=$r@four" $( (( N == 8 )) && echo "five=$r@five six=$r@six")
+    echo; echo "Does more load fill the cards?"; load=(${load:-} "four=$r@four"); (( N == 8 )) && load+=("five=$r@five" "six=$r@six"); judge --phases load "${load[@]}"; fair --phases load "${load[@]}"
     echo "pages of 512: $(grep -oE 'K/V pool \([a-z0-9]+\) [0-9]+ positions free' "$e" | head -1) after the load; fewest free where it says so: $(grep -oE '[0-9]+ pages free' "$e" | sort -n | head -1 || true)"
     echo "parked because the pool was short: $(grep -c 'K/V pool short .* parked' "$e"); paused because it was full: $(grep -c 'K/V pool full' "$e"); waits for a page: $(grep -c 'waits for a page' "$e"); parked because a lane was wanted: $(grep -c 'conversation cache: parked' "$e"); admissions refused: $(grep -c 'the engine refused slot' "$r/room.server.log")"
 }
@@ -171,7 +172,7 @@ case ${1:-} in
         for cut in "${list[@]}"; do held "cut$N-$cut" "$2" 1700 std_agents.sh "$cut" "LABEL=cut$cut" "PHASES=open-a open-b two beside three" "ARGS=--turns ${TURNS:-22} --even" POOL="$POOL" "${how[@]}" "SET=$set" ${EXTRA:-} || exit; done
         mapfile -t runs < <(newest "cut$N-*" "${#list[@]}"); beside "${runs[@]}"; facts "${runs[@]}"
         declare -A of; for k in "${!list[@]}"; do of[${list[k]}]+=",${runs[k]}"; done; sides=(); for cut in $(printf '%s\n' "${list[@]}" | awk '!s[$0]++'); do sides+=("cut$cut=${of[$cut]#,}"); done
-        judge --phases two,three "${sides[@]}"; (cd "$here" && python3 window_rate.py --arms "${sides[@]}");;
+        judge --phases two,three "${sides[@]}"; fair "${sides[@]}";;
     writers) held "writers8-$3" "$2" 1000 writers8.sh "$3";;
     turns) turns "${@:2}";;
     candidate) profile "${FROM:-1024}"; held "candidate$N-${3:-22}" "$2" 3000 candidate.sh "${3:-22}" LABEL=eight "POOL=$POOL" "${clean[@]}" "${@:4}";;
