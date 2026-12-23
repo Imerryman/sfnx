@@ -145,3 +145,8 @@ waiting prompts read in one pass: they need many of the same experts from memory
 
 Four to six had about twice as much to read a second as two and three (216 to 259 tokens against 104 and 134), and ran on another load. The table puts them at equal work, but over that distance the ranges are wide: that there is no large gain
 is certain, whether it is -5% or +5% is not.
+
+## Thinking and answers apart
+
+In every run above a window brings 2.3 to 2.7 tokens while the model thinks and 4.7 to 5.3 while it answers (`draft_windows.sh`): the profiles change when a window runs, not what is guessed. While thinking 1.8 to 2.2 drafts are offered and 1.3 to 1.7
+kept; in answers 4.1 to 4.7 and 3.7 to 4.3, and in 78 to 87% of those windows every draft offered was kept, so more than five might pay there.
