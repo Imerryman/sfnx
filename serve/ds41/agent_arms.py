@@ -9,7 +9,7 @@ hour AT EQUAL WORK, for every run the mean reply and the mean tool answer of all
 A window is what the engine writes for a stream in one step (the bursts agent_bench.py counts); how many tokens fit in one hangs on how well a text can be guessed, and texts differ from run
 to run, so that too is taken as the common mean ("tokens a window" shows what it was: a setting that changes the drafts shows there). Runs without bursts are compared by tokens a second.
 over the turns that lie wholly in the time in which all agents were at it. The intervals (95%) come from drawing the turns anew, 2,000 times; what differs from load to load is not in them.
-RUN_DIR@PHASE: that phase of the run, whatever is being compared. So "does more load fill the cards?" is
+--md: Markdown tables. RUN_DIR@PHASE: that phase of the run, whatever is being compared. So "does more load fill the cards?" is
 
     agent_arms.py --phases load two=RUN@two three=RUN@three four=OTHER@four six=OTHER@six
 
@@ -21,6 +21,7 @@ from agent_bench import both
 from stage_share import KINDS, phases as stage_phases, share
 
 args = sys.argv[1:]
+md = "--md" in args and not args.remove("--md")   # Markdown tables instead of columns
 phases = args.pop(args.index("--phases") + 1).split(",") if "--phases" in args else ["two", "three"]
 arms = {k: v.split(",") for k, v in (a.split("=", 1) for a in args if a != "--phases")}
 if not arms: sys.exit(__doc__)
@@ -76,8 +77,9 @@ for p in phases:
     every = [r for g in G.values() for r in g]
     windows = all(r[5] for r in every)
     new, written, k_new = st.fmean(r[1] for r in every), st.fmean(r[5 if windows else 2] for r in every), slope(G.values())
-    print(f"\n{p}: {', '.join(str(n) for n in dict.fromkeys(N[k] for k in G))} agents, a turn of {new:.0f} new tokens and {st.fmean(r[2] for r in every):.0f} written" + (f" in {written:.0f} windows" if windows else ""))
-    print(f"  {'':12s}{'turns':>7}{'an hour at equal work':>28}{'against the first':>28}   a turn, s   first word, s   tok/s each   ms a window   tokens a window   each run")
+    print(f"\n{p}: {', '.join(str(n) for n in dict.fromkeys(N[k] for k in G))} agents, a turn of {new:.0f} new tokens and {st.fmean(r[2] for r in every):.0f} written" + (f" in {written:.0f} windows" if windows else "") + "\n" * md)
+    if md: print("| | Turns measured | An hour at equal work (95%) | Against the first | A turn, s | First word, s | " + ("ms a window | Tokens a window | " if windows else "Tokens a second each | ") + "\n|---|---|---|---|---|---|---|" + "---|" * windows)
+    else: print(f"  {'':12s}{'turns':>7}{'an hour at equal work':>28}{'against the first':>28}   a turn, s   first word, s   tok/s each   ms a window   tokens a window   each run")
     base, first = None, next(iter(arms))   # (the control may be missing: then nobody is held against anything)
     for name, g in G.items():
         n = N[name]; x = an_hour(g, n, new, written, k_new)
@@ -89,11 +91,17 @@ for p in phases:
             a, b = between([100 * (i / j - 1) for i, j in zip(drawn, base[1])]); d = 100 * (x / base[0] - 1)
             line = f"{d:+.0f}% ({a:+.0f} to {b:+.0f})"; verdict.setdefault(name, []).append((d, a, b))
         each = ", ".join(f"{an_hour(t, m, new, written, k_new):.0f}" for t, m in data[name] if len(t) > 4)
-        print(f"  {name:12s}{len(g):7d}{f'{x:.0f} ({lo:.0f} to {hi:.0f})':>28}{line:>28}{3600 * n / x:12.2f}{st.fmean(r[0] for r in g) + k_new * (new - st.fmean(r[1] for r in g)):16.2f}{sum(r[2] for r in g) / sum(r[3] for r in g):13.1f}" + (f"{1e3 * sum(r[3] for r in g) / sum(r[5] for r in g):14.1f}{sum(r[2] for r in g) / sum(r[5] for r in g):18.2f}" if windows else f"{'-':>14}{'-':>18}") + f"   {each}")
+        first_word, each_s = st.fmean(r[0] for r in g) + k_new * (new - st.fmean(r[1] for r in g)), sum(r[2] for r in g) / sum(r[3] for r in g)
+        w = (1e3 * sum(r[3] for r in g) / sum(r[5] for r in g), sum(r[2] for r in g) / sum(r[5] for r in g)) if windows else ()
+        if md: print(f"| {name} | {len(g)} | {x:.0f} ({lo:.0f} to {hi:.0f}) | {line or '-'} | {3600 * n / x:.1f} | {first_word:.2f} | " + (f"{w[0]:.0f} | {w[1]:.2f} |" if w else f"{each_s:.0f} |"))
+        else: print(f"  {name:12s}{len(g):7d}{f'{x:.0f} ({lo:.0f} to {hi:.0f})':>28}{line:>28}{3600 * n / x:12.2f}{first_word:16.2f}{each_s:13.1f}" + (f"{w[0]:14.1f}{w[1]:18.2f}" if w else f"{'-':>14}{'-':>18}") + f"   {each}")
 report = [(p, name, w) for p in phases for name, ds in arms.items() if (w := stages(ds, p))]
 if report:
     print("\nwhat the cards did, % of the time (first stage, second stage), by the engine's own report; waits inside a sum across the cards count as computing")
-    for p, name, w in report: print(f"  {p:6s} {name:10s} {w}")
+    if md: print("\n| | " + " | ".join(k.capitalize() for k in KINDS) + " | CPU pool |\n|---|" + "---|" * (len(KINDS) + 1))
+    for p, name, w in report:
+        if md: print(f"| {p}, {name} | " + " | ".join(x.split(" ", 1)[1] if not x.startswith("CPU") else x.split()[-1] for x in w.split("; ")) + " |")
+        else: print(f"  {p:6s} {name:10s} {w}")
 if len(arms) > 1 and (not verdict or any(len(v) < len(phases) for v in verdict.values())): print("\nnot decided: a part is missing"); sys.exit(7)
 if verdict:
     best = max(verdict, key=lambda k: st.fmean(v[0] for v in verdict[k]))
