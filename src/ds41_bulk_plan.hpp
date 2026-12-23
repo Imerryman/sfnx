@@ -28,6 +28,7 @@
 
 namespace fnx::ds41 {
 
+constexpr int BULK_WATCHED = 512;
 struct BulkOption {
     int rows = 0;     // a chunk's, at most; 0: off
     int least = 0;    // FNX_DS41_BULK_LEAST: shorter reads go in windows
@@ -42,11 +43,11 @@ struct BulkOption {
     // table where it is read. 2: a chunk of up to BULK_WATCHED rows is watched, not slept on: a thread takes 50 us to wake, five times a layer. 4:
     // the CPU's part has a thread that stays, not a new one a layer (ds41_crew.hpp).
     int quick = 0;
-    // FNX_DS41_BULK_CPU_US=LEAST,EACH,ROW: what an expert costs the CPU pool, us, in a chunk of up to BULK_WATCHED rows (bulk_prices): LEAST, its
+    // FNX_DS41_BULK_CPU_US=LEAST,EACH,ROW[,ROWS]: what an expert costs the CPU pool, us, in a chunk of up to ROWS rows (512; bulk_prices): LEAST, its
     // read from RAM, or EACH and ROW a row where that is more. cpu_pool_bench on a chunk's calls says 141,65,22.5
     double cpu_least = 0, cpu_each = 145, cpu_row = 10;
+    int cpu_rows = BULK_WATCHED;
 };
-constexpr int BULK_WATCHED = 512;
 constexpr int BULK_RAW_EXPERTS = 4;   // experts a buffer for copies from RAM holds, and a launch of them takes
 constexpr int BULK_TAPS = 128;        // the last rows of a prompt, as far back as a window, or the draft, looks
 constexpr int BULK_LEAST = 64;        // rows: two windows'
@@ -66,8 +67,10 @@ inline BulkOption bulk_option(bool staged_pool, bool compact) {
     if (quick < 0 || quick > 7) throw std::runtime_error("FNX_DS41_BULK_QUICK: 0 to 7");
     if (skip < 0 || skip > 2) throw std::runtime_error("FNX_DS41_BULK_SKIP: 0, 1 or 2");
     if (const char* us = std::getenv("FNX_DS41_BULK_CPU_US"))
-        if (char end; std::sscanf(us, "%lf,%lf,%lf%c", &o.cpu_least, &o.cpu_each, &o.cpu_row, &end) != 3 || !(o.cpu_least >= 0 && o.cpu_each >= 0 && o.cpu_row > 0))
-            throw std::runtime_error("FNX_DS41_BULK_CPU_US: LEAST,EACH,ROW");
+        if (char end; (std::sscanf(us, "%lf,%lf,%lf,%d%c", &o.cpu_least, &o.cpu_each, &o.cpu_row, &o.cpu_rows, &end) != 4 &&
+                       std::sscanf(us, "%lf,%lf,%lf%c", &o.cpu_least, &o.cpu_each, &o.cpu_row, &end) != 3) ||
+                      !(o.cpu_least >= 0 && o.cpu_each >= 0 && o.cpu_row > 0) || o.cpu_rows < 64 || o.cpu_rows > 8192)
+            throw std::runtime_error("FNX_DS41_BULK_CPU_US: LEAST,EACH,ROW us, and up to how many rows a chunk (64 to 8192)");
     if (!staged_pool || !compact) throw std::runtime_error("FNX_DS41_BULK_ROWS needs two stages, the full CPU pool and FNX_DS41_COMPACT=1 (the plan makes room for it)");
     o.rows = int(rows), o.least = int(least), o.copy = int(copy), o.skip = int(skip), o.at_once = int(at_once), o.beside = int(beside), o.quick = int(quick);
     return o;
@@ -128,7 +131,7 @@ struct BulkCost {
 // links, and dealt out by those prices 64,000 rows took 8% longer, two chunks at once on the same links.
 inline BulkCost bulk_prices(const BulkOption& o, int rows) {
     BulkCost c;
-    if (rows <= BULK_WATCHED) c.least_us = o.cpu_least, c.each_us = o.cpu_each, c.row_us = o.cpu_row;
+    if (rows <= o.cpu_rows) c.least_us = o.cpu_least, c.each_us = o.cpu_each, c.row_us = o.cpu_row;
     return c;
 }
 struct BulkSplit {
