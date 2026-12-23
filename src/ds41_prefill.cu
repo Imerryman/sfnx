@@ -167,6 +167,7 @@ void Engine::enqueue_batch(const std::vector<int>& lanes){ds41_layers(cb_,int(la
 void Engine::enqueue_rows(const std::vector<int>&,const std::vector<int>& counts){int T=0;for(int n:counts)T+=n;ds41_layers(cb_,T,true,gtab_,{},staged()?&links_:nullptr,cap_slot_);}
 void Engine::mtp_attach(const Mtp&){throw std::runtime_error("ds41: DSpark attachment is WP11");}
 void Engine::mtp_enqueue(int){throw std::runtime_error("ds41: no MTP head");}
+int Engine::pf_pass()const{return 1;}   // (the size of a link between two processes, which ds41 has not: pipe.hpp)
 bool Engine::ngram_late()const{return false;}
 bool Engine::ngram_reads_ahead()const{return false;}
 void Engine::ngram_prefetch(const std::vector<int>&)const{}
