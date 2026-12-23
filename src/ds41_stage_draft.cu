@@ -251,4 +251,39 @@ std::vector<BlockDraft> DsStageSource::draft(const std::vector<BlockRequest>& re
         }
     return out;
 }
+
+DsShadowSource::DsShadowSource(std::shared_ptr<DsBlockSource> drafts, int device, std::shared_ptr<DsStageSource> shadow, std::vector<int> devices, const std::string& path)
+    : drafts_(std::move(drafts)), shadow_(std::move(shadow)), device_(device), devices_(std::move(devices)), out_(std::fopen(path.c_str(), "a")) {
+    if (!out_) throw std::runtime_error("FNX_DS41_DRAFT_SHADOW: cannot write " + path);
+    std::fprintf(out_, "# an Engine: lane, position, the token there; the draft over one card, token and confidence five times; over %zu cards, the same\n", devices_.size());
+}
+DsShadowSource::~DsShadowSource() { std::fclose(out_); }
+std::vector<BlockDraft> DsShadowSource::draft(const std::vector<BlockRequest>& requests) {
+    const auto out = drafts_->draft(requests);
+    Caller caller;
+    const auto quiet = [](int device) {   // (nothing here need be quick)
+        check(cudaSetDevice(device), "a shadow's card");
+        check(cudaDeviceSynchronize(), "a shadow's card at rest");
+    };
+    quiet(device_);
+    for (const auto& r : requests) {
+        const auto [from, bytes] = drafts_->lane_state(r.lane);
+        for (size_t c = 0; c < devices_.size(); ++c) {
+            const auto [to, room] = shadow_->seeds(int(c)).lane_state(r.lane);
+            if (room != bytes) throw std::logic_error("ds41 split draft: a shadow with other rings");
+            quiet(devices_[c]);
+            check(devices_[c] == device_ ? cudaMemcpy(to, from, bytes, cudaMemcpyDeviceToDevice) : cudaMemcpyPeer(to, devices_[c], from, device_, bytes), "a shadow's rings");
+            quiet(devices_[c]);
+        }
+    }
+    const auto other = shadow_->draft(requests);
+    for (size_t l = 0; l < requests.size(); ++l) {
+        std::fprintf(out_, "%d %d %d", requests[l].lane, requests[l].pos, requests[l].anchor);
+        for (const auto* d : {&out[l], &other[l]})
+            for (const auto& p : *d) std::fprintf(out_, " %d %.5f", p.token, double(p.acceptance));
+        std::fprintf(out_, "\n");
+    }
+    std::fflush(out_);
+    return out;
+}
 }

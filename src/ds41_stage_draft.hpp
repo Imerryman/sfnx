@@ -4,8 +4,12 @@
 // where the host puts it between two windows.
 #pragma once
 #include "ds41_block.hpp"
+#include <cstdio>
 #include <functional>
+#include <memory>
 #include <mutex>
+#include <string>
+#include <vector>
 namespace fnx::ds41 {
 inline bool draft_split_option() {
     const auto v = env_int("FNX_DS41_DRAFT_SPLIT", 0);
@@ -41,5 +45,22 @@ private:
     int nlanes_;
     unsigned pass_ = 0;
     void restart();
+};
+// For the lab: FNX_DS41_DRAFT_SHADOW=FILE beside a one-card draft. A split one gets the same rings and requests and drafts as well, and FILE a line a request with
+// both drafts. The text goes on by the first alone, so both are judged by the same tokens (serve/ds41/kept_drafts.py). It is not in the plan: its weights
+// have to find room in FNX_DS41_HEADROOM_MIB.
+class DsShadowSource : public BlockSource {
+public:
+    DsShadowSource(std::shared_ptr<DsBlockSource> drafts, int device, std::shared_ptr<DsStageSource> shadow, std::vector<int> devices, const std::string& path);
+    ~DsShadowSource();
+    std::vector<BlockDraft> draft(const std::vector<BlockRequest>&) override;
+    void alone(bool yes) override { drafts_->alone(yes); }
+    void record() override { drafts_->record(), shadow_->record(); }
+private:
+    std::shared_ptr<DsBlockSource> drafts_;
+    std::shared_ptr<DsStageSource> shadow_;
+    int device_;
+    std::vector<int> devices_;
+    std::FILE* out_;
 };
 }

@@ -86,17 +86,21 @@ Engine::Engine(Model& m,int max_ctx,int lanes):m_(m),max_ctx_(max_ctx){
             }
         }stages_init();
     }
-    if (const auto& d = rt.plan.draft; d.split()) {
-        std::vector<ds41::DsStageSource::Card> cards;
-        std::vector<Q8S> heads(d.parts.size());
-        for (size_t i = 0; i < d.parts.size(); ++i) {
-            auto& b = *cb_.at(size_t(d.tap_card) + i);
-            heads[i] = qweight(weight(b, "output.weight"));
-            cards.push_back({b.dev, b.st, d.parts[i], &heads[i]});
-        }
+    const auto split_draft = [&](const std::vector<ds41::DsPart>& parts) {   // over the last stage's cards
         const int last = int(rt.plan.model.stages.size()) - 1;
+        std::vector<ds41::DsStageSource::Card> cards;
+        std::vector<Q8S> heads(parts.size());
+        for (size_t i = 0; i < parts.size(); ++i) {
+            auto& b = *cb_.at(size_t(rt.plan.model.stages.back().card0) + i);
+            heads[i] = qweight(weight(b, "output.weight"));
+            cards.push_back({b.dev, b.st, parts[i], &heads[i]});
+        }
         auto source = std::make_shared<ds41::DsStageSource>(*rt.draft_model, m.g, cards, rt.plan.lanes, rt.mx_split);
         source->exclusive([this, last] { return bulk_gate(last); });
+        return source;
+    };
+    if (const auto& d = rt.plan.draft; d.split()) {
+        auto source = split_draft(d.parts);
         for (size_t i = 0; i < d.parts.size(); ++i) {
             if (source->weight_bytes(int(i)) != ds41::dspark_part_weights(d.parts[i]) || source->buffer_bytes(int(i)) != d.buffers)
                 throw std::runtime_error("DSpark: planned and allocated sizes of a part differ");
@@ -119,7 +123,18 @@ Engine::Engine(Model& m,int max_ctx,int lanes):m_(m),max_ctx_(max_ctx){
         }
         source->exclusive([this, s = stage_of(d.owner)] { return bulk_gate(s); });
         owner.draft_state = head.draft_seed = source.get();
-        block_source_ = std::move(source);
+        if (const char* path = std::getenv("FNX_DS41_DRAFT_SHADOW"); path && *path) {
+            const auto& last = rt.plan.model.stages.back();
+            std::vector<ds41::DsPart> parts;
+            std::vector<int> devices;
+            for (int c = 0; c < last.ncard; ++c) {
+                const auto& card = rt.plan.model.cards[size_t(last.card0 + c)];
+                parts.push_back(ds41::DsPart::even(c, last.ncard, card.v0, card.v1)), devices.push_back(cb_.at(size_t(last.card0 + c))->dev);
+            }
+            block_source_ = std::make_shared<ds41::DsShadowSource>(std::move(source), owner.dev, split_draft(parts), devices, path);
+        } else {
+            block_source_ = std::move(source);
+        }
     }
     for(int i=cb_[0]->n_pages;i-->0;)free_pages_.push_back(i);
     if(rt.bulk_now.rows)bulk_=std::make_shared<ds41::Bulk>(*m.ds41_rt,rt.bulk_now,cb_);
