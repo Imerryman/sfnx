@@ -82,6 +82,7 @@ __global__ void __launch_bounds__(SH_THREADS) k_share(ShareArgs a) {
                 const float2 v = take_pair(share_row(s.words, s, a.set, i / NEXP, At::LOGIT) + i % NEXP, s.err);
                 a.r.logits[i] = v.x, a.r.soft[i] = v.y;
             }
+            __threadfence();
             __syncthreads();
             route_block<NEXP, TOPK, true>(a.r);
             return;
@@ -238,7 +239,10 @@ __global__ void __launch_bounds__(SH_THREADS) k_share(ShareArgs a) {
                 p = wsum(p);
                 if (lane == 0) part[t][half] = p;
             }
-            if (r.base && row == b) __threadfence_system();
+            if (r.base && row == b) {
+                if (r.one_fence) __threadfence();
+                else __threadfence_system();
+            }
             __syncthreads();
             if (tid < T * COUNT) {
                 const float v = part[tid / COUNT][0] + part[tid / COUNT][1];

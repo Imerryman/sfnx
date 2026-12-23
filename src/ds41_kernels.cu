@@ -449,6 +449,7 @@ struct RouteArgs {
     const unsigned* tag;
     int call, layer;
     int T;
+    bool one_fence;
 };
 
 __device__ __forceinline__ bool in_vram(const int* slot_of, int e) { return !slot_of || slot_of[e] >= 0; }
@@ -621,10 +622,10 @@ __device__ void route_block(const RouteArgs& a) {
     if (publish) {
         // every write of the request before the sequence number, at system scope: the threads that wrote entries fence
         // (the other blocks' q8_1 rows were fenced before their counter), then thread 0 after the head
-        if (wrote) __threadfence_system();
+        if (wrote && !a.one_fence) __threadfence_system();
         __syncthreads();
         if (tid == 0) {
-            __threadfence_system();
+            if (!a.one_fence) __threadfence_system();
             asm volatile("st.release.sys.u32 [%0], %1;" ::"l"(&req->seq), "r"(seq) : "memory");
         }
     }
@@ -732,7 +733,7 @@ __global__ void __launch_bounds__(RT_THREADS) k_route(RouteArgs a) {
     }
     route_logits<NE, std::conditional_t<HALF, uint2, float4>>(a.W, a.x, nullptr, T, a.logits, SMALL ? a.soft : nullptr);
     __shared__ bool last;
-    if (wrote) __threadfence_system();
+    if (wrote && !a.one_fence) __threadfence_system();
     else __threadfence();
     __syncthreads();
     if (tid == 0) last = atomicAdd(a.counter, 1u) == gridDim.x - 1;
@@ -1235,7 +1236,7 @@ static RouteArgs route_args(const RouteW& w, const float* x, const RouteOut& o, 
          "route: " + std::to_string(nexp) + " experts, top " + std::to_string(topk) + " (compiled: the trunk's 384 / 6, DSpark's 128 / 3)");
     need((w.W || w.W16) && w.bias && x && o.logits && o.topi && o.topw && o.jobs && o.njobs && o.gmask && o.ncpu && o.counter, "route: its arguments");
     RouteArgs a{w.W16 ? (const void*) w.W16 : w.W, x, w.bias, w.scale, w.slot_of, o.logits, o.soft, o.topi, o.topw, o.jobs, o.njobs, o.gmask, o.ncpu, o.counter,
-                nullptr, cpu::MbLayout{}, nullptr, nullptr, 0, 0, T};
+                nullptr, cpu::MbLayout{}, nullptr, nullptr, 0, 0, T, false};
     if (pub) {
         const cpu::MbLayout& L = pub->L;
         need(pub->base && pub->xq && pub->tag, "route: the request's mailbox, rows and tag");
@@ -1251,6 +1252,7 @@ static RouteArgs route_args(const RouteW& w, const float* x, const RouteOut& o, 
         a.tag = pub->tag;
         a.call = pub->call;
         a.layer = pub->layer;
+        a.one_fence = pub->one_fence;
     }
     need(nexp == NEXP || !w.W16, "route: DSpark's routers as F32");
     return a;

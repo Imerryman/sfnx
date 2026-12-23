@@ -281,7 +281,8 @@ void layer_route(CardBuf& b,int l,int T,const ds41::Publish& pub,const LayerShar
     const auto* narrow=b.router16?b.router16+size_t(l-p.stages[p.cards[b.logical].stage].lo)*NEXP*N:nullptr;
     const ds41::RouteW rw{fweight(b,base+"ffn_gate_inp.weight"),fweight(b,base+"exp_probs_b.bias"),p.expert_scale,pool?b.ec.slot_of+l*NEXP:nullptr,narrow};
     const ds41::RouteOut out{b.lg,b.topi,b.topw,b.jobs,b.njobs,b.gmask,b.ncpu,b.counter,b.soft};
-    const auto* asks=pool&&b.logical==p.stages[p.cards[b.logical].stage].card0?&pub:nullptr;
+    ds41::Publish request=pub;request.one_fence=b.runtime->one_fence;
+    const auto* asks=pool&&b.logical==p.stages[p.cards[b.logical].stage].card0?&request:nullptr;
     if(share.on)ds41::share_ffn(b.share,b.res,b.mix,{b.bo,N},mixw(b,base,"ffn"),{fweight(b,base+"ffn_norm.weight"),b.x,b.xq,b.tq,b.td},rw,out,asks,T,p.eps,p.hc_eps,b.st);
     else ds41::route(rw,b.x,out,asks,T,b.st);
     if(pool)ds41::pool_record(b,l,T);
@@ -329,6 +330,7 @@ void ds41_buffers(CardBuf& b,ds41::Runtime& rt,const Gguf& g,int k){
     rt.merge=flag("FNX_DS41_MERGE");rt.engram_share=flag("FNX_DS41_ENGRAM_SHARE");
     rt.score_share=flag("FNX_DS41_SCORE_SHARE");
     if(rt.score_share&&!rt.merge)throw std::runtime_error("FNX_DS41_SCORE_SHARE=1 needs FNX_DS41_MERGE=1");
+    rt.one_fence=flag("FNX_DS41_ONE_FENCE");
     rt.share=flag("FNX_DS41_SHARE");
     if(rt.share&&!(rt.merge&&rt.cpu_tier&&rt.sum_first&&ds41::ring_mode_option()==ds41::RING_PAIRS&&env_int("FNX_DS41_ROUTER16",0)==1))
         throw std::runtime_error("FNX_DS41_SHARE=1 needs FNX_DS41_MERGE, _ROUTER16 and _SUM_FIRST=1, FNX_DS41_RING=3 and the CPU pool");

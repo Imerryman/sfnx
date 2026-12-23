@@ -18,6 +18,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -27,6 +28,7 @@
 #include <random>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -768,6 +770,91 @@ void test_hint(Rng& g, const RouterW& rw) {
     check(same && cold > 0, "hints: " + std::to_string(cold) + " cold experts in the order of the double sums");
     check(clear, "hints: the block counter back at zero");
     cudaFreeHost(mem);
+}
+
+// Requests as fast as the card makes them, each with other rows, taken by a host thread the moment its number shows: every byte of it has to be there. The
+// thread checks a slot, wipes it and lets the card go on. Then how long from a launch to the number, one request at a time
+__global__ void k_next_rows(unsigned* rows, int n, unsigned* tag) {
+    const unsigned t = *tag + 1u;   // the number this launch's request will have
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += gridDim.x * blockDim.x) rows[i] = t * 2654435761u + unsigned(i) * 40503u;
+}
+__global__ void k_next_tag(unsigned* tag) { if (!threadIdx.x) ++*tag; }
+void test_request_order(Rng& g, const RouterW& rw) {
+    using namespace fnx::cpu;
+    constexpr int CALL = 7, LAYER = 3, MANY = 20000, ONE = 400;
+    cudaStream_t st;
+    cu(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking), "stream");
+    std::vector<int> slot(NEXP);
+    for (int e = 0; e < NEXP; ++e) slot[e] = g.uni(0, 1) < 0.4f ? -1 : e;
+    for (int T : {1, 6, 16}) {
+        std::vector<float> x((size_t) T * N);
+        for (float& v : x) v = g.normal();
+        double us[2] = {};
+        long wrong[2] = {};
+        for (int one = 0; one < 2; ++one) {
+            Mailbox mb(16);
+            Dev<float> W(rw.W.size()), B(NEXP), X(x.size()), L((size_t) T * NEXP), TW((size_t) T * TOPK);
+            Dev<int> TI((size_t) T * TOPK), NJ(1), NC(1), SL(NEXP);
+            Dev<fnx::Job> J(K::route_jobs_cap(T));
+            Dev<unsigned> GM(T), CT(1), TG(1);
+            const int words = T * (int) (mb.L.q8_row() / 4);
+            Dev<unsigned> XQ(words);
+            W.put(rw.W), B.put(rw.bias), X.put(x), SL.put(slot);
+            const unsigned zero = 0;
+            TG.put(&zero, 1), CT.put(&zero, 1);
+            K::Publish pub{mb.base, mb.L, XQ.p, TG.p, CALL, LAYER, one == 1};
+            const K::RouteOut ro{L.p, TI.p, TW.p, J.p, NJ.p, GM.p, NC.p, CT.p};
+            cudaGraph_t graph;
+            cudaGraphExec_t exec;
+            cu(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal), "capture");
+            k_next_rows<<<16, 256, 0, st>>>(XQ.p, words, TG.p);
+            k_next_tag<<<1, 32, 0, st>>>(TG.p);
+            K::route(K::RouteW{W.p, B.p, SCALE, SL.p}, X.p, ro, &pub, T, st);
+            cu(cudaStreamEndCapture(st, &graph), "capture"), cu(cudaGraphInstantiate(&exec, graph, 0), "graph");
+            std::vector<MbEnt> want;
+            std::atomic<int> taken{0};
+            std::vector<double> at(MANY + ONE + 1);
+            const auto now = [] { return std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now().time_since_epoch()).count(); };
+            std::thread host([&] {
+                for (int i = 1; i <= MANY + ONE; ++i) {
+                    const uint32_t seq = (uint32_t) i * 64u + CALL;
+                    MbReqHead* r = mb.L.req(mb.base, mb.L.slot_of(seq));
+                    const double t0 = now();
+                    while (__atomic_load_n(&r->seq, __ATOMIC_ACQUIRE) != seq)
+                        if (now() - t0 > 5e6) { wrong[one] += 1000000, taken = MANY + ONE; return; }
+                    at[(size_t) i] = now();
+                    const unsigned* q = (const unsigned*) mb.L.q8(r);
+                    bool ok = r->layer == LAYER && r->nrows == T && r->nent > 0 && r->flags == 0;
+                    for (int w = 0; w < words; ++w) ok &= q[w] == (unsigned) i * 2654435761u + (unsigned) w * 40503u;
+                    const MbEnt* en = mb.L.ent(r);
+                    if (want.empty()) want.assign(en, en + r->nent);   // (the same picks every time)
+                    ok &= (size_t) r->nent == want.size() && !std::memcmp(en, want.data(), want.size() * sizeof(MbEnt));
+                    wrong[one] += !ok;
+                    std::memset((void*) mb.L.q8(r), 0, (size_t) words * 4), std::memset((void*) en, 0, want.size() * sizeof(MbEnt));
+                    r->layer = 0, r->nrows = 0, r->nent = 0;
+                    taken.store(i, std::memory_order_release);
+                }
+            });
+            std::vector<double> waits;
+            for (int i = 1; i <= MANY + ONE; ++i) {
+                while (i - taken.load(std::memory_order_acquire) > 1) std::this_thread::yield();   // (all of them have one call number, so one slot: the next waits for the host)
+                const double t0 = now();
+                cu(cudaGraphLaunch(exec, st), "launch");
+                if (i > MANY + 1) {
+                    while (taken.load(std::memory_order_acquire) < i) std::this_thread::yield();
+                    waits.push_back(at[(size_t) i] - t0);
+                }
+            }
+            host.join();
+            cu(cudaStreamSynchronize(st), "requests");
+            std::sort(waits.begin(), waits.end());
+            us[one] = waits[waits.size() / 2];
+            check(!wrong[one], "T=" + std::to_string(T) + (one ? ": requests behind one fence" : ": requests") + ": " + std::to_string(wrong[one]) + " of " + std::to_string(MANY + ONE) + " were not whole when their number showed");
+            cudaGraphExecDestroy(exec), cudaGraphDestroy(graph);
+        }
+        std::printf("  T=%-2d boundary of the request: %.1f us from a launch to its number, behind one fence %.1f\n", T, us[0], us[1]);
+    }
+    cudaStreamDestroy(st);
 }
 
 void test_route(Rng& g) {
@@ -1538,8 +1625,16 @@ void test_speed(Rng& g, const std::vector<Expert>& xs, const Shared& sh, const s
 
 }  // namespace
 
-int main() {
+// ds41_kern_test          every kernel against the reference, and their times
+// ds41_kern_test order    requests to the CPU pool, taken the moment their number shows, with and without the fences before it
+int main(int argc, char** argv) {
     try {
+        if (argc == 2 && std::string(argv[1]) == "order") {
+            Rng g(0xd5417ull);
+            test_request_order(g, router_w(g));
+            std::printf("ds41_kern_test: %s\n", fails ? "FAILED" : "ok");
+            return fails ? 1 : 0;
+        }
         int dev = 0;
         cudaDeviceProp prop{};
         cu(cudaGetDevice(&dev), "device");

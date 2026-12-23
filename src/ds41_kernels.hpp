@@ -157,6 +157,10 @@ struct Publish {
     const unsigned* tag = nullptr;   // the window's tag (ctl + 1)
     int call = 0;                    // 0 .. 63: this FFN's call in the window
     int layer = 0;
+    // FNX_DS41_ONE_FENCE: a request is made visible to the host by the store of its number alone. A fence at system scope waits for the writes before it to
+    // reach the host's memory; three stood one behind the other. The writes of other threads and blocks come before that store in PTX's causality order
+    // (a fence at the card's scope and a word taken after it, a block's barrier), which goes through narrower scopes, so its release covers them too.
+    bool one_fence = false;
 };
 inline int route_jobs_cap(int T, int topk = TOPK) { return T * topk; }
 // ds41 WP11: nexp / topk 384 / 6 (the trunk's) or 128 / 3 (DSpark's, ds41::DS_NEXP / DS_TOPK): the same kernels, templated;
