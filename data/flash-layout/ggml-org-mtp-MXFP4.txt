@@ -1,0 +1,84 @@
+kv general.architecture str nemochonk
+kv general.file_type int 38
+kv general.languages other
+kv general.license str other
+kv general.license.link str LICENSE.md
+kv general.license.name str mistral-5-ecosystem-open-weight-license
+kv general.name str NemoChonk-Flash-422B-A24B-Preview
+kv general.quantization_version int 2
+kv general.size_label str 512x3.2B
+kv general.tags other
+kv general.type str model
+kv nemochonk.attention.head_count int 32
+kv nemochonk.attention.head_count_kv ints 0 0 0 1 0 0 0 1 0 0 0 1 0 0 0 1 0 0 0 1 0 0 0 1 0 0 0 1 0 0 0 0 1 0 0 0 1 0 0 0 1 0 0 0 1 0 0 0 1 0 0 0 1
+kv nemochonk.attention.indexer.head_count int 8
+kv nemochonk.attention.indexer.key_length int 128
+kv nemochonk.attention.indexer.top_k int 2048
+kv nemochonk.attention.key_length int 256
+kv nemochonk.attention.layer_norm_epsilon float 9.999999974752427e-07
+kv nemochonk.attention.layer_norm_rms_epsilon float 9.999999747378752e-06
+kv nemochonk.attention.value_length int 256
+kv nemochonk.block_count int 53
+kv nemochonk.context_length int 1048576
+kv nemochonk.embedding_length int 5632
+kv nemochonk.expert_count int 512
+kv nemochonk.expert_feed_forward_length ints 0 0 0 7168 7168 7168 0 7168 7168 7168 0 7168 7168 7168 0 7168 7168 7168 0 7168 7168 7168 0 7168 7168 7168 0 7168 7168 7168 7168 0 7168 7168 7168 0 7168 7168 7168 0 7168 7168 7168 0 7168 7168 7168 0 7168 7168 0 0 7168
+kv nemochonk.expert_gating_func int 2
+kv nemochonk.expert_shared_count int 1
+kv nemochonk.expert_used_count int 10
+kv nemochonk.expert_weights_norm int 1
+kv nemochonk.expert_weights_scale float 3.1600000858306885
+kv nemochonk.feed_forward_length ints 22528 22528 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 22528 22528 0
+kv nemochonk.hyper_connection.count int 3
+kv nemochonk.moe_latent_size int 1536
+kv nemochonk.nextn_predict_layers int 1
+kv nemochonk.rope.freq_base float 10000.0
+kv nemochonk.router_bias_space str logit
+kv nemochonk.ssm.conv_kernel int 4
+kv nemochonk.ssm.decay_min float -20.0
+kv nemochonk.ssm.group_count int 40
+kv nemochonk.ssm.inner_size int 2560
+kv nemochonk.ssm.state_size int 128
+kv nemochonk.ssm.time_step_rank int 40
+kv nemochonk.vocab_size int 262144
+kv tokenizer.chat_template other
+kv tokenizer.ggml.add_bos_token int 1
+kv tokenizer.ggml.add_eos_token int 0
+kv tokenizer.ggml.bos_token_id int 1
+kv tokenizer.ggml.eos_token_id int 2
+kv tokenizer.ggml.merges other
+kv tokenizer.ggml.model str gpt2
+kv tokenizer.ggml.padding_token_id int 11
+kv tokenizer.ggml.pre str tekken-num3
+kv tokenizer.ggml.scores other
+kv tokenizer.ggml.token_type other
+kv tokenizer.ggml.tokens other
+kv tokenizer.ggml.unknown_token_id int 0
+t blk.52.attn_k.weight Q8_0 5632 256 1 1
+t blk.52.attn_norm.weight F32 5632 1 1 1
+t blk.52.attn_output.weight Q8_0 8192 5632 1 1
+t blk.52.attn_q.weight Q8_0 5632 8192 1 1
+t blk.52.attn_v.weight Q8_0 5632 256 1 1
+t blk.52.exp_probs_b.bias F32 512 1 1 1
+t blk.52.ffn_down_exps.weight MXFP4 7168 1536 512 1
+t blk.52.ffn_down_shexp.weight Q8_0 7168 5632 1 1
+t blk.52.ffn_gate_inp.weight F32 5632 512 1 1
+t blk.52.ffn_latent_down.weight Q8_0 5632 1536 1 1
+t blk.52.ffn_latent_up.weight Q8_0 1536 5632 1 1
+t blk.52.ffn_norm.weight F32 5632 1 1 1
+t blk.52.ffn_routed_norm.weight F32 1536 1 1 1
+t blk.52.ffn_up_exps.weight MXFP4 1536 7168 512 1
+t blk.52.ffn_up_shexp.weight Q8_0 5632 7168 1 1
+t blk.52.indexer.attn_k.weight Q8_0 5632 128 1 1
+t blk.52.indexer.attn_q_b.weight Q8_0 5632 1024 1 1
+t blk.52.indexer.k_norm.bias F32 128 1 1 1
+t blk.52.indexer.k_norm.weight F32 128 1 1 1
+t blk.52.indexer.proj.weight BF16 5632 8 1 1
+t blk.52.indexer.q_norm.bias F32 5632 1 1 1
+t blk.52.indexer.q_norm.weight F32 5632 1 1 1
+t blk.52.nextn.eh_proj.weight Q8_0 11264 5632 1 1
+t blk.52.nextn.enorm.weight F32 5632 1 1 1
+t blk.52.nextn.hnorm.weight F32 5632 1 1 1
+t blk.52.nextn.shared_head_norm.weight F32 5632 1 1 1
+t output.weight Q8_0 5632 262144 1 1
+t token_embd.weight Q8_0 5632 262144 1 1

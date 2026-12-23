@@ -15,6 +15,10 @@
 // (bin/nano_probe on a real file, bin/nano_contract_test on the layouts in data/nano-layout).
 #pragma once
 
+#ifndef FNX_FLASH
+#define FNX_FLASH 0   // 1: Mistral 5 Flash's sizes (flash.mk)
+#endif
+
 #include <cstddef>
 #include <cstdint>
 #include <map>
@@ -26,6 +30,22 @@
 
 namespace fnx::nano {
 
+#if FNX_FLASH
+// Mistral 5 Flash (NemoChonk-Flash-422B-A24B; make FNX_MODEL=flash): Nano's blocks at other sizes, 52 of them, and
+// three rules of its own. The router's bias is added to the logits, not to their sigmoids; the GDP decay's exponent has
+// a lower bound; the draft block's routed path reads what its shared expert reads (it has no ffn_pre_exp_norm)
+constexpr const char* NAME = "Flash";
+constexpr int N = 5632, NSTREAM = 3, VOCAB = 262144;
+constexpr int NEXP = 512, TOPK = 10, LAT = 1536, FFE = 7168, FFD = 22528;
+constexpr int GH = 40, GK = 128, GV = 64, GR = 3, GCONV = 4;
+constexpr int GCH = GH * (GK + GR * (GK + GV));
+constexpr int NQH = 32, HD = 256;
+constexpr int IDX_H = 8, IDX_D = 128, IDX_TOP = 2048;
+constexpr bool LOGIT_BIAS = true, DRAFT_PRE_NORM = false;
+constexpr float DECAY_MIN = -20.0f;
+static_assert(GCH == 28160, "the conv's channel count, as the GGUF's ssm_conv1d has it");
+#else
+constexpr const char* NAME = "Nano";
 constexpr int N = 3072, NSTREAM = 3, VOCAB = 262144;
 constexpr int NEXP = 512, TOPK = 10, LAT = 768, FFE = 4096, FFD = 12288;   // experts; the dense FFN's width
 constexpr int GH = 24, GK = 128, GV = 64, GR = 3, GCONV = 4;              // GDP: heads, q/k width, v width, updates a token, conv taps
@@ -33,6 +53,9 @@ constexpr int GCH = GH * (GK + GR * (GK + GV));                           // the
 constexpr int NQH = 16, HD = 256;                                         // MQA: query heads over one K/V head
 constexpr int IDX_H = 4, IDX_D = 128, IDX_TOP = 2048;                     // the indexer's heads, key width, positions kept
 static_assert(GCH == 16896, "the conv's channel count, as the GGUF's ssm_conv1d has it");
+constexpr bool LOGIT_BIAS = false, DRAFT_PRE_NORM = true;                 // the router's bias; the draft block's own routed read
+constexpr float DECAY_MIN = 0;                                            // the GDP decay's lower bound; 0: none
+#endif
 
 enum class Mixer : uint8_t { GDP, MQA };
 enum class Ffn : uint8_t { NONE, DENSE, MOE };
