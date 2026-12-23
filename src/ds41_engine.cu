@@ -200,11 +200,23 @@ void layer_attention_merged(CardBuf& b,int l,int T,bool pending,bool taps,const 
     if(bl.kv_own)ds41_attn::key_rows(b.key,fweight(b,base+"indexer.k_norm.weight"),at,bl.ratio,T,p.eps,b.st);
     if(bl.idx_own){
         const int stride=bl.cand_use?16384:b.stride;const int *ids=bl.cand_use?b.entries:nullptr,*seen=bl.cand_use?b.nblocks:b.row_counts+(bl.ratio-1)*rows;
-        ds41_attn::index_scores_raw(b.iq,b.iw,at,bl.ratio,ids,bl.cand_use?b.nblocks:nullptr,b.score,stride,T,b.st);
-        ds41_attn::top(b.score,ids,seen,stride,512,b.sel,T,b.st,b.runtime->index_prefix,bl.cand_use?nullptr:b.entries);   // (the candidates' room, idle until layer 20 has some)
+        const bool several=b.picks.in&&T<=MAXT;const int blocks=(b.stride+7)/8;   // FNX_DS41_SCORE_SHARE
+        if(several){
+            ds41_attn::index_scores_share(b.iq,b.iw,at,bl.ratio,ids,bl.cand_use?b.nblocks:nullptr,b.score,stride,T,b.picks,b.st);
+            ds41_attn::top_share(b.score,ids,seen,stride,512,b.sel,T,b.picks,0,false,b.st);
+        }else{
+            ds41_attn::index_scores_raw(b.iq,b.iw,at,bl.ratio,ids,bl.cand_use?b.nblocks:nullptr,b.score,stride,T,b.st);
+            ds41_attn::top(b.score,ids,seen,stride,512,b.sel,T,b.st,b.runtime->index_prefix,bl.cand_use?nullptr:b.entries);   // (the candidates' room, idle until layer 20 has some)
+        }
         if(bl.cand_src){
-            const int blocks=(b.stride+7)/8;ds41_attn::candidate_scores(b.score,at,b.bscore,b.nblocks,b.stride,blocks,T,b.st);
-            ds41_attn::top(b.bscore,nullptr,b.nblocks,blocks,2048,b.blocks,T,b.st,b.runtime->index_prefix,b.entries);ds41_attn::candidate_expand_wide(b.blocks,at,b.entries,b.nblocks,T,b.st);
+            if(several){
+                ds41_attn::candidate_scores_share(b.score,at,b.bscore,b.nblocks,b.stride,blocks,T,b.picks,b.st);
+                ds41_attn::top_share(b.bscore,nullptr,b.nblocks,blocks,2048,b.blocks,T,b.picks,1,true,b.st);   // (the other set of words: no sum of the stage since the picks)
+            }else{
+                ds41_attn::candidate_scores(b.score,at,b.bscore,b.nblocks,b.stride,blocks,T,b.st);
+                ds41_attn::top(b.bscore,nullptr,b.nblocks,blocks,2048,b.blocks,T,b.st,b.runtime->index_prefix,b.entries);
+            }
+            ds41_attn::candidate_expand_wide(b.blocks,at,b.entries,b.nblocks,T,b.st);
         }
     }
     ds41_attn::attention_rows(b.q,fweight(b,base+"attn_sinks.weight")+p.cards[b.logical].g0*8,at,256,bl.ratio,bl.ratio?b.sel:nullptr,b.apart,b.atq,b.atd,b.groups,T,b.st);
@@ -315,6 +327,8 @@ void ds41_buffers(CardBuf& b,ds41::Runtime& rt,const Gguf& g,int k){
     const auto flag=[](const char* name){const auto v=env_int(name,0);if(v!=0&&v!=1)throw std::runtime_error(std::string(name)+": 0 or 1");return v==1;};
     const bool small=flag("FNX_DS41_SMALL_CODE");ds41::set_small_code(small);
     rt.merge=flag("FNX_DS41_MERGE");rt.engram_share=flag("FNX_DS41_ENGRAM_SHARE");
+    rt.score_share=flag("FNX_DS41_SCORE_SHARE");
+    if(rt.score_share&&!rt.merge)throw std::runtime_error("FNX_DS41_SCORE_SHARE=1 needs FNX_DS41_MERGE=1");
     rt.share=flag("FNX_DS41_SHARE");
     if(rt.share&&!(rt.merge&&rt.cpu_tier&&rt.sum_first&&ds41::ring_mode_option()==ds41::RING_PAIRS&&env_int("FNX_DS41_ROUTER16",0)==1))
         throw std::runtime_error("FNX_DS41_SHARE=1 needs FNX_DS41_MERGE, _ROUTER16 and _SUM_FIRST=1, FNX_DS41_RING=3 and the CPU pool");
@@ -380,6 +394,10 @@ void ds41_buffers(CardBuf& b,ds41::Runtime& rt,const Gguf& g,int k){
     card_lane(b,b.lanes[0]);
     b.ring.card=k-sp.card0;b.ring.count=sp.ncard;b.ring.err=b.err;b.ring.pitch=rows;
     b.ring.in=rings.take<unsigned long long>(ds41::ring_in_words(sp.ncard,rows));b.ring.ag=rings.take<unsigned long long>(ds41::ring_ag_words(rows));
+    if(rt.score_share&&sp.ncard>1){   // 3.1 MB
+        auto& q=b.picks;q.card=b.ring.card;q.count=b.ring.count;q.rows=MAXT;q.err=b.err;
+        q.in=dalloc<unsigned long long>(ds41_attn::pick_share_words(MAXT));q.local=dalloc<unsigned long long>(ds41_attn::pick_share_local(MAXT));
+    }
     if(rt.share&&sp.ncard>1){   // 2.4 MB
         auto& q=b.share;q.card=b.ring.card;q.count=b.ring.count;q.rows=MAXT;q.in_rows=b.ring.pitch;q.in=b.ring.in;q.err=b.err;q.bar=dalloc<unsigned>(1);
         q.words=dalloc<unsigned long long>(ds41::share_words(MAXT));q.streams=dalloc<unsigned long long>(ds41::share_stream_words(MAXT));
@@ -416,6 +434,7 @@ void ds41_connect(std::vector<CardBuf*>& b){
             b[k]->ring.mode=ds41::ring_mode_option();
             for(int j=0;j<sp.ncard;++j){b[k]->ring.peer_in[j]=b[sp.card0+j]->ring.in;b[k]->ring.peer_ag[j]=b[sp.card0+j]->ring.ag;
                 auto& q=b[k]->share;const auto& o=b[sp.card0+j]->share;q.peer_in[j]=o.in;q.peer[j]=o.words;q.peer_streams[j]=o.streams;
+                b[k]->picks.peer[j]=b[sp.card0+j]->picks.in;
                 for(int e=0;e<2;++e)b[k]->engram[e].share.peer[j]=b[sp.card0+j]->engram[e].share.in;}
         }
         if(sp.ncard>1)for(const auto& s:peer_report(probe_peer_stores(dev),sp.ncard))std::fprintf(stderr,"%s\n",s.c_str());

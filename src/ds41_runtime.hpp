@@ -36,6 +36,7 @@ struct Runtime {
     bool sum_first = false;  // FNX_DS41_SUM_FIRST: the cards' experts are summed before the CPU's answer; the present Engine's
     bool dense_fast = false; // FNX_DS41_DENSE_FAST: a layer's projections by dense_rows; the present Engine's
     bool merge = false;      // FNX_DS41_MERGE: the small kernels between them merged (ds41_small.cuh); the present Engine's
+    bool score_share = false;   // FNX_DS41_SCORE_SHARE: a stage's cards share the indexer's scores and picks (ds41_pick_share.cuh); the present Engine's
     bool share = false;      // FNX_DS41_SHARE: a stage's cards share the hyper-connections and the router (ds41_share.cuh); the present Engine's
     bool engram_share = false;   // FNX_DS41_ENGRAM_SHARE: a stage's cards share the Engram projections of its windows; the present Engine's
     bool compact = false;    // FNX_DS41_COMPACT: the plan holds what the windows take and no copy cache

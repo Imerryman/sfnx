@@ -549,6 +549,7 @@ __global__ void k_merge(const float* part, const float* sinks, float* out, int h
 #include "ds41_attn_mma.cuh"
 #include "ds41_pick.cuh"
 #include "ds41_small.cuh"
+#include "ds41_pick_share.cuh"
 std::atomic<bool> fast_{false}, pick_{false}, mma_{false};
 } // namespace
 void set_fast(bool on) { fast_.store(on, std::memory_order_release); }
@@ -569,6 +570,7 @@ void init() {
     ck(cudaFuncSetAttribute(k_top<false>, cudaFuncAttributeMaxDynamicSharedMemorySize, 65536));
     ck(cudaFuncSetAttribute(k_top<true>, cudaFuncAttributeMaxDynamicSharedMemorySize, 65536));
     ck(cudaFuncSetAttribute(k_pick, cudaFuncAttributeMaxDynamicSharedMemorySize, 65536));
+    ck(cudaFuncSetAttribute(k_pick_share, cudaFuncAttributeMaxDynamicSharedMemorySize, 65536));
     ck(cudaFuncSetAttribute(k_attn_tiles<false>, cudaFuncAttributeMaxDynamicSharedMemorySize, int(BA_SMEM)));
     ck(cudaFuncSetAttribute(k_attn_tiles<true>, cudaFuncAttributeMaxDynamicSharedMemorySize, int(BA_SMEM)));
     ck(cudaFuncSetAttribute((k_attn_tiles<true, true>), cudaFuncAttributeMaxDynamicSharedMemorySize, int(BA_SMEM)));
@@ -760,6 +762,34 @@ void index_scores_raw(const float* q, const float* w, const Row* r, int ratio, c
     ready();
     need(stride > 0, "ds41 score stride");
     k_scores_fast<true><<<dim3(1 + (stride - 1) / SCORE_KEYS, T), SCORE_KEYS, 0, s>>>(q, w, r, ratio, ids, n, scores, stride);
+    launched();
+}
+static int most_run(int stride, const PickShare& p, int T, int per) {   // the longest run a card has of a list of stride elements
+    need((p.count == 2 || p.count == 4) && p.card >= 0 && p.card < p.count && T <= p.rows && p.in && p.local && p.err, "ds41 shared picks: two or four cards, their words, and room for the rows");
+    for (int c = 0; c < p.count; ++c) need(p.peer[c], "ds41 shared picks: a peer's words missing");
+    const int unit = SHARE_UNIT / per;
+    return std::max(SHARE_ALONE / per, (stride + p.count * unit - 1) / (p.count * unit) * unit);
+}
+void index_scores_share(const float* q, const float* w, const Row* r, int ratio, const int* ids, const int* n, float* scores, int stride, int T, const PickShare& p, cudaStream_t s) {
+    shape(T);
+    ratio_ok(ratio);
+    ready();
+    need(stride > 0 && !ids == !n, "ds41 score stride");
+    k_scores_share<<<dim3((most_run(stride, p, T, 1) + SCORE_KEYS - 1) / SCORE_KEYS, T), SCORE_KEYS, 0, s>>>(q, w, r, ratio, ids, n, scores, stride, p);
+    launched();
+}
+void candidate_scores_share(const float* scores, const Row* r, float* bs, int* n, int stride, int blocks, int T, const PickShare& p, cudaStream_t s) {
+    shape(T);
+    need(blocks > 0 && stride >= blocks * 8, "ds41 candidate score capacity");
+    k_candidates_share<<<dim3((most_run(blocks, p, T, 8) + 127) / 128, T), 128, 0, s>>>(scores, r, bs, n, stride, blocks, p);
+    launched();
+}
+void top_share(const float* scores, const int* ids, const int* n, int stride, int k, int* out, int T, const PickShare& p, int set, bool blocks, cudaStream_t s) {
+    shape(T);
+    ready();
+    const int per = blocks ? 8 : 1, parts = (most_run(stride, p, T, per) + ORDER_KEYS - 1) / ORDER_KEYS;
+    need(k > 0 && k % 256 == 0 && k <= PICK_SHARE_MOST && (set == 0 || set == 1) && parts <= SHARE_CHUNKS && (parts == 1 || parts * k <= PICK_SHARE_LOCAL), "ds41 shared picks: too long a list, or picks not by the 256");
+    k_pick_share<<<dim3(parts, T), 256, ORDER_KEYS * sizeof(unsigned), s>>>(scores, ids, n, stride, k, out, p, set, per);
     launched();
 }
 void candidate_expand_wide(const int* blocks, const Row* r, int* ids, int* n, int T, cudaStream_t s) {

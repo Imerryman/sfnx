@@ -130,16 +130,16 @@ __device__ __forceinline__ int fp4_biased(unsigned c) {
 __device__ __forceinline__ int dp4(int a, int b, int c) { return __dp4a(a, b, c); }
 constexpr int SCORE_KEYS = 256;
 // RAW: the queries and weights as they were projected: rope(), round() and the weights' 1/64 are done here too (FNX_DS41_MERGE)
+// first: the block's first key
 template <bool RAW>
-__global__ void __launch_bounds__(SCORE_KEYS) k_scores_fast(const float* qi, const float* w, const Row* rows, int ratio, const int* entries,
-                                                            const int* counts, float* scores, int stride) {
+__device__ __forceinline__ void score_block(const float* qi, const float* w, const Row* rows, int ratio, const int* entries, const int* counts, float* scores, int stride, int first) {
     __shared__ int4 q8[32][8];       // [head][32 words]
     __shared__ float unit[32][4];    // a group's int8 step x 1/2 (the keys' codes are 2 v)
     __shared__ int bias[32][4];      // -12 x its sum
-    const int t = blockIdx.y, tid = threadIdx.x, lane = tid & 31, c = blockIdx.x * SCORE_KEYS + tid;
+    const int t = blockIdx.y, tid = threadIdx.x, lane = tid & 31, c = first + tid;
     const int vis = (rows[t].pos + 1) / ratio, n = counts ? counts[t] : stride;
     float* out = scores + size_t(t) * stride;
-    if (blockIdx.x * SCORE_KEYS >= unsigned(max(entries ? n : min(n, vis), 0))) {
+    if (first >= max(entries ? n : min(n, vis), 0)) {
         if (c < stride) out[c] = -INFINITY;
         return;
     }
@@ -199,6 +199,10 @@ __global__ void __launch_bounds__(SCORE_KEYS) k_scores_fast(const float* qi, con
         total = fmaf(RAW ? w[h] * 0x1p-6f : w[h], fmaxf(dot, 0.f), total);
     }
     out[c] = total;
+}
+template <bool RAW>
+__global__ void __launch_bounds__(SCORE_KEYS) k_scores_fast(const float* qi, const float* w, const Row* rows, int ratio, const int* entries, const int* counts, float* scores, int stride) {
+    score_block<RAW>(qi, w, rows, ratio, entries, counts, scores, stride, blockIdx.x * SCORE_KEYS);
 }
 
 // ---- the attention: a block a query, eight heads and 64 keys; a thread two of the 512 columns. The keys come 16 at a

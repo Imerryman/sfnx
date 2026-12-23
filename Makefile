@@ -174,6 +174,12 @@ DS41_GOALS += bin/ds41_share_test
 bin/ds41_share_test: build/tool_ds41_share_test.o build/ds41_kernels.o build/ds41_model.o build/gguf.o
 	@mkdir -p bin
 	$(NVCC) $(NVFLAGS) -o $@ $^
+# the indexer's scores and picks by a stage's cards together against one card's own, and the times (two or four cards of one socket; no model file)
+DS41_BIN += bin/ds41_pick_share_test
+DS41_GOALS += bin/ds41_pick_share_test
+bin/ds41_pick_share_test: build/tool_ds41_pick_share_test.o build/ds41_attn.o build/ds41_model.o build/gguf.o
+	@mkdir -p bin
+	$(NVCC) $(NVFLAGS) -o $@ $^
 # a layer's merged small kernels and the shared Engram projection against what they stand for, bit for bit, and the times (no model file)
 DS41_BIN += bin/ds41_merge_test
 DS41_GOALS += bin/ds41_merge_test
@@ -248,6 +254,7 @@ $(if $(NVCC_VERSION),,$(if $(wildcard $(NVCC)),$(warning nvcc at $(NVCC) gave no
     $(warning no nvcc at $(NVCC) (CUDA=$(CUDA)): only the CPU tests can build)))
 $(call stamp,build/cuda,$(NVCC_ID))
 STAMPS := build/ncard build/arch build/cuda build/model
+
 
 
 bin/gguf_test: tools/gguf_test.cpp src/gguf.cpp src/gguf.hpp src/rope_gguf.hpp build/model
