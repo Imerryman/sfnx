@@ -988,7 +988,7 @@ struct Server {
         std::vector<sfnx::LaneOffer> offers;
         for (const Slot& o : slots) {
             size_t k = o.free() && o.lane >= 0 ? common_prefix(e.lane_history(o.lane), ids) : 0;
-            if (k && o.sess) k = o.sess->reusable(k);
+            if (k && o.sess) k = o.sess->reusable(k, ids.size() - 1);
             offers.push_back({o.free(), o.waits, k});
         }
         return sfnx::lane_to_read_in(offers, prefer);
