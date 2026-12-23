@@ -171,12 +171,33 @@ class Bits(unittest.TestCase):
             self.assertEqual(code, wrong, out)
             self.assertEqual("lane 1 writes something else" in out, bool(wrong), out)
 
+    def test_a_log_with_nothing_in_it(self):
+        code, out = self.said()
+        self.assertEqual(code, 1, out)
+        self.assertIn("nothing to compare", out)
+
     def test_a_run_that_does_not_say(self):
         asked = ("3", "@FNX_BDECODE_BITS=1", "J.bin>N.bin")
         self.assertEqual(self.said(({"FNX_BDECODE_BITS": 1}, 7), asked=asked)[0], 0)
         code, out = self.said(({"FNX_BDECODE_BITS": 1}, None), asked=asked)
         self.assertEqual(code, 1, out)
         self.assertIn("does not say what bits", out)
+
+
+class RowPrices(unittest.TestCase):
+    """row_prices.py on windows of 40 ms, 5 more for each row up to the sixth and 8 for each past it."""
+
+    def said(self, *widths):
+        windows = " ".join(f"{t}:{40 + 5 * min(t - 1, 5) + 8 * max(0, t - 6)}" for t in widths * 30)
+        with tempfile.TemporaryDirectory() as d:
+            log = Path(d) / "lab.log"
+            log.write_text(f"lanes_decode times J.bin: {windows}\n")
+            return subprocess.run([sys.executable, HERE / "row_prices.py", str(log)], capture_output=True, text=True, check=True).stdout
+
+    def test_windows_of_any_width(self):
+        self.assertIn("40.0 ms with one row, 5.00 for each more, 8.00 past the 6th", self.said(1, 2, 4, 6, 8, 9))
+        self.assertIn("40.0 ms with one row, 5.00 for each more (none was wider than 4 rows)", self.said(1, 2, 4))
+        self.assertIn("8.00 for each more, 8.00 past the 6th", self.said(7, 8, 9))
 
 
 if __name__ == "__main__":
