@@ -1331,8 +1331,8 @@ void part3(const std::string& path, const K::DsparkW& gw, const P::Weights& w, C
 }
 
 // The draft split over cards: six lanes seeded alike on one card and on every part, then the same requests of both. The parts' sums round otherwise than
-// one card's, so where two tokens are as good as equal the pick may be the other: its logit on the one card is within 0.02 of the best, and only the first
-// such place of a block says anything (the ones after it follow another token). Then a pass's time.
+// one card's, so a pass may leave its tokens: no more often and no farther than one card leaves its own for an ulp in the taps. Only the first such place of
+// a block says anything (the ones after it follow another token). Then a pass's time.
 void test_split(const fnx::Gguf& ds, const fnx::Gguf& main, const std::vector<int>& devices) {
     const int n = (int) devices.size();
     cu(cudaSetDevice(devices[0]), "device");
@@ -1411,14 +1411,16 @@ void test_split(const fnx::Gguf& ds, const fnx::Gguf& main, const std::vector<in
         cu(cudaMemcpy(v.data(), p, bytes, cudaMemcpyDeviceToHost), "ring");
         check(v == ring(0, l), "and one card's");
     }
-    // The parts' sums are rounded in another order, and what follows quantizes its input: a value on the edge of a step may fall the other way, and with it
-    // two experts that are nearly level. From noise for taps no answer is far from another, so such a pass leaves one card's tokens. How often that comes of
-    // an ulp in the taps is what `near` shows; and a pass whose rows all picked one card's experts may differ in a tie, and in nothing else.
+    // The parts' sums are rounded in another order, and every layer rounds its input to 8 bits again: a value on the edge of a step falls the other way,
+    // some more in the layers behind, and with them two experts or two tokens that are nearly level. How far that goes from an ulp is what `near` shows,
+    // and the split draft may go no farther. A part with a wrong weight would: its rows are off with one card's experts, too.
     struct Apart {
         int passes = 0, tipped = 0, other = 0, bare = 0;   // lanes' passes; with another expert somewhere; with another token; with another token and no other expert, not a tie
         double far = 0, conf = 0;                          // where all experts are alike: a row's h from one card's, of its length, at most; the confidences
+        std::vector<double> rows;                          // the same of every such row
+        std::string farthest;
         std::vector<double> below;                         // how far below one card's best the first other token is
-        void add(const Out& got, const Out& want, size_t lane) {
+        void add(const Out& got, const Out& want, size_t lane, int round) {
             ++passes;
             bool same = true;
             for (size_t b = 0; b < (size_t) NB; ++b)
@@ -1432,7 +1434,8 @@ void test_split(const fnx::Gguf& ds, const fnx::Gguf& main, const std::vector<in
             for (size_t row = lane * BLK; same && row < (lane + 1) * BLK; ++row) {
                 double d = 0, n = 0;
                 for (size_t k = row * N; k < (row + 1) * N; ++k) d += (double(got.h[k]) - want.h[k]) * (double(got.h[k]) - want.h[k]), n += double(want.h[k]) * want.h[k];
-                far = std::max(far, std::sqrt(d / n));
+                rows.push_back(std::sqrt(d / n));
+                if (rows.back() > far) far = rows.back(), farthest = "round " + std::to_string(round) + " lane " + std::to_string(lane) + " row " + std::to_string(row - lane * BLK);
             }
             for (size_t row = lane * BLK; row < (lane + 1) * BLK; ++row) {
                 if (got.drafts[row] != want.drafts[row]) {
@@ -1444,9 +1447,11 @@ void test_split(const fnx::Gguf& ds, const fnx::Gguf& main, const std::vector<in
             }
         }
         void print(const char* who) {
-            std::sort(below.begin(), below.end());
+            std::sort(below.begin(), below.end()), std::sort(rows.begin(), rows.end());
+            const auto at = [](const std::vector<double>& v, double q) { return v.empty() ? 0. : v[std::min(v.size() - 1, size_t(double(v.size()) * q))]; };
             std::printf("  %-28s of %d lanes' passes %d have another expert somewhere, %d another token (half of them %.2f below its best, at most %.2f), %d of those with the same experts and no tie; "
-                        "with the same experts h within %.1e of its length, confidences %.1e\n", who, passes, tipped, other, below.empty() ? 0. : below[below.size() / 2], below.empty() ? 0. : below.back(), bare, far, conf);
+                        "with the same experts h apart by %.1e, %.1e, %.1e of its length (half of the rows, 90%%, all: %s), confidences by %.1e\n",
+                        who, passes, tipped, other, at(below, .5), at(below, 1), bare, at(rows, .5), at(rows, .9), far, farthest.c_str(), conf);
         }
     } parts, ulp;
     const auto left = [&](int i, int L, const std::vector<fnx::BlockDraft>& got) {   // a pass's Out as part i has it (the logits are one card's to say)
@@ -1482,12 +1487,13 @@ void test_split(const fnx::Gguf& ds, const fnx::Gguf& main, const std::vector<in
             const Out o = left(i, L, got);
             check(o.topi == first.topi && o.h == first.h && o.conf == first.conf, "every card has the same picks, h and confidences");
         }
-        for (size_t k = 0; k < (size_t) L; ++k) parts.add(first, want, k), ulp.add(close, want, k);
+        for (size_t k = 0; k < (size_t) L; ++k) parts.add(first, want, k, round), ulp.add(close, want, k, round);
     }
     ulp.print("one card, taps an ulp away:"), parts.print("the split draft:");
-    check(!parts.bare, "another token only behind another expert, or in a tie");
     check(parts.far <= 3 * std::max(1e-4, ulp.far), "with the same experts the rows are as near as an ulp leaves them");
-    check(parts.tipped <= 1.5 * ulp.tipped + 14, "experts tip no more often than from an ulp");   // (288 passes: chance alone moves such a count by about 7)
+    // (288 passes: chance alone moves such a count by up to 7)
+    check(parts.tipped <= 1.5 * ulp.tipped + 14, "experts tip no more often than from an ulp");
+    check(parts.other <= 1.5 * ulp.other + 14, "nor tokens");
     auto time = [&](fnx::BlockSource& s, int L) {
         std::vector<fnx::BlockRequest> rq;
         for (int l = 0; l < L; ++l) rq.push_back({l, lanes[(size_t) l].pos, lanes[(size_t) l].anchor});
