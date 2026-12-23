@@ -464,6 +464,11 @@ std::shared_ptr<Runtime> make_runtime(const Gguf& g, int prefix) {
     if (prefix) p=prefix_plan(p,g,prefix,int(env_int("FNX_DS41_RANGE_CUT",0)),env_int("FNX_DS41_RANGE_ONE",0)!=0);
     if (!experts_mxfp4(p) && (!cpu_pool || !o.split || !o.pack8 || tier_admit_option()))
         throw std::runtime_error("ds41: this file has experts in i-quants, which need the full CPU pool (FNX_CPU_POOL=1, FNX_DS41_COLD=pool), FNX_DS41_MX_SPLIT=1, FNX_DS41_CPU_PACK8=1 and FNX_TIER_ADMIT=0");
+    if (!experts_mxfp4(p) && o.adapt.swaps) {   // their free slots come in sizes, two at least of each: what they really take, not load_options' bound
+        size_t most = 0;
+        for (const auto& c : p.cards) most = std::max(most, moving_bytes(p, c, o.adapt.swaps));
+        require_graph_room(graph_room(prompt_stage_table(o.pipeline), windows_at_once()), int(most >> 20) + 1, o.headroom);
+    }
     if (NCARD == 8) {
         reserve_eight(p, devices8, size_t(o.headroom) << 20);
     } else if (owner >= 0) {

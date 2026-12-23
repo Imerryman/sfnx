@@ -592,6 +592,11 @@ int main() try {
             const auto free = free_slots(test_plan(true), s, 16);
             for (int l = st.lo; l < st.hi; ++l) require(std::count(free.begin(), free.end(), test_plan(true).kinds_of(l)) >= 2, "a layer without two free slots of its size");
             require(free.size() >= 16 && free.size() <= 16 + 2 * 7 && free_slots(test_plan(), s, 16).size() == 16, "the free slots of a stage");
+            for (int k = st.card0; k < st.card0 + st.ncard; ++k) {   // the default's fit where MXFP4's do (load_options counts 10 MiB each, and for the two on their way)
+                const auto &c = test_plan(true).cards[size_t(k)], &mx = test_plan().cards[size_t(k)];
+                require(moving_bytes(test_plan(), mx, 16) == 18 * mx.expert && mx.expert <= size_t(10) << 20, "the room for moves of MXFP4 experts");
+                require(moving_bytes(test_plan(true), c, 16) <= size_t(180) << 20 && moving_bytes(test_plan(true), c, 2) > 0, "the room for moves of the other file's");
+            }
         }
         const auto a = traffic({1, 0, -1, true, true}, 60), b = traffic({1, 1, -1, true, true}, 60);
         require(a == b, "the copies' timing changed when an expert of the other file moved");

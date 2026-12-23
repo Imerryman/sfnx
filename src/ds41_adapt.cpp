@@ -118,6 +118,15 @@ std::vector<cpu::LayerKinds> free_slots(const Plan& p, int s, int swaps) {
     }
     return out;
 }
+size_t packed_bytes(const cpu::LayerKinds& k, int blocks) {
+    return size_t(blocks) * N * MX * size_t((k.gu == iq::Kind::MXFP4 ? 2 : 0) + (k.dn == iq::Kind::MXFP4 ? 1 : 0));
+}
+size_t moving_bytes(const Plan& p, const CardPlan& c, int swaps) {
+    size_t slots = 0, packed = 0;
+    for (const auto& k : free_slots(p, c.stage, swaps)) slots += iq::slot(k.gu, k.dn, c.fb0, c.fb1, N, N).bytes;
+    for (int l = 0; l < NL; ++l) packed = std::max(packed, packed_bytes(p.kinds_of(l), c.fb1 - c.fb0));
+    return slots + 2 * packed;
+}
 void planes_from_blocks(const uint8_t* src, size_t blocks, uint8_t* dst) {
     for (size_t i = 0; i < blocks; ++i, src += MX) {
         uint8_t* c = dst + i * 16;

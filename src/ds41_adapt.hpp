@@ -58,6 +58,10 @@ std::vector<std::vector<int>> backed_residents(const std::vector<std::vector<cha
 // The free slots a card of stage `s` keeps for `swaps` moves at once, by whose layers' experts they take: where a file's experts differ in size, each
 // kind has its share by its layers, and two at least.
 std::vector<cpu::LayerKinds> free_slots(const Plan&, int s, int swaps);
+// What `blocks` FF blocks of an expert's MXFP4 matrices take as the arena packs them: they are unpacked on the card, behind a buffer there.
+size_t packed_bytes(const cpu::LayerKinds&, int blocks);
+// The room on card c for so many moves at once: its free slots, and two of those buffers
+size_t moving_bytes(const Plan&, const CardPlan& c, int swaps);
 
 // A card's slice of an MXFP4 expert as experts_split reads it (mx_split_planes): the 16-byte codes of gate's rows, then up's,
 // then their scales; down's codes and scales the same way. gate, up and down take a third of it each. A matrix whose place is null is left out.

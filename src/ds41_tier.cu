@@ -87,8 +87,7 @@ struct SwapCopies final : CardCopies {
                     ck(cudaSetDevice(c.device), "expert swap device");
                     c.there.resize(lc.experts.size());
                     size_t packed = 0;   // the most that an expert has in MXFP4
-                    for (int l = 0; l < pinned->layers(); ++l)
-                        packed = std::max(packed, size_t(c.fb1 - c.fb0) * MX_UNIT * ((pinned->kinds(l).gu == iq::Kind::MXFP4 ? 2 : 0) + (pinned->kinds(l).dn == iq::Kind::MXFP4 ? 1 : 0)));
+                    for (int l = 0; l < pinned->layers(); ++l) packed = std::max(packed, packed_bytes(pinned->kinds(l), c.fb1 - c.fb0));
                     for (auto& r : c.raw) {
                         if (packed) ck(cudaMalloc(&r.p, packed), "experts on their way (FNX_DS41_HEADROOM_MIB leaves their room)");
                         ck(cudaStreamCreateWithFlags(&r.st, cudaStreamNonBlocking), "expert swap stream");
@@ -132,7 +131,6 @@ struct SwapCopies final : CardCopies {
         cards.clear(), lanes.clear();
     }
     bool queued() const override { return arena != nullptr; }
-    static constexpr size_t MX_UNIT = size_t(N) * 17;   // 32 rows, or 32 columns of down
     // The card's units of a matrix of the arena, one after another
     void units(const Card& c, int layer, int m, int ram, char* to, cudaStream_t st) const {
         const size_t unit = arena->unit_bytes(layer, m);
