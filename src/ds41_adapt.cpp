@@ -346,6 +346,17 @@ void Residency::finish() {
     std::fill(fresh_.begin(), fresh_.end(), char(0));
 }
 
+void Residency::drop() {
+    for (auto& sw : swaps_)
+        if (sw.at < 0) wait(sw);
+    copies_.settle();
+    for (const auto& sw : swaps_) {
+        free_slots_[sw.stage].push_back(sw.at < 0 ? sw.slot : sw.old);
+        held_[size_t(sw.layer) * NEXP + sw.in] = held_[size_t(sw.layer) * NEXP + sw.out] = 0;
+    }
+    swaps_.clear();
+    std::fill(fresh_.begin(), fresh_.end(), char(0));
+}
 void Residency::reset() {
     finish();
     for (int l = plan_.model.stages.front().lo; l < plan_.model.stages.back().hi; ++l) {

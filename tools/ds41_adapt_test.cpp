@@ -437,12 +437,15 @@ std::vector<std::array<int, 7>> traffic(const Traffic& t, int windows) {
     // The tickets start again with a new Engine, on the placement the last one left.
     f.run(windows / 4, t.depth);
     f.check_all();
-    // An Engine that moves nothing: what the one before had begun has taken place when it comes, and it finds nothing to flip.
+    // An Engine that moves nothing: it has the placement the last window of the one before ran with, not one that no window has seen yet.
     f.run(windows / 4, t.depth);
     for (long n = windows / 4 + 1; f.residency->stats().started == f.residency->stats().flipped && n < windows; ++n) f.run(1, t.depth, n);   // (until it has)
     unfinished += f.residency->stats().started - f.residency->stats().flipped;
-    f.residency->finish();
-    require(f.residency->stats().started == f.residency->stats().flipped, "swaps under way as their Engine left did not take place");
+    const auto placed = f.plan.resident;
+    const uint64_t seen = f.residency->stats().flipped;
+    f.residency->drop();
+    require(f.plan.resident == placed && f.residency->stats().flipped == seen, "a swap no window had seen took place for an Engine that moves nothing");
+    for (size_t k = 0; k < f.cards.size(); ++k) require(f.cards[k].slot_of == f.table[k], "the cards' tables are not those of the last window");
     for (size_t s = 0; s < f.plan.model.stages.size(); ++s) require(f.residency->flips(int(s), 1000).empty(), "a swap left over for an Engine that moves nothing");
     f.check_all();
     for (size_t k = 0; k < f.cards.size(); ++k) f.table[k] = f.cards[k].slot_of;

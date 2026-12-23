@@ -752,7 +752,7 @@ void adapt_reset(Runtime& rt) {
     if (!rt.cpu_tier || !rt.cpu_tier->residency) return;
     auto& t = *rt.cpu_tier;
     if (on) t.residency->reset();
-    else if (env_int("FNX_DS41_ADAPT", 0) == 0) t.residency->finish();   // what the Engine before had begun to move
+    else if (env_int("FNX_DS41_ADAPT", 0) == 0) t.residency->drop();   // what the Engine before had begun to move
     else return;
     for (int l = 0; l < NL; ++l)
         for (int e = 0; e < NEXP; ++e) t.in_vram[size_t(l) * NEXP + e] = char(rt.plan.resident[l][e] != 0);
