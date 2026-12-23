@@ -43,6 +43,16 @@ struct BulkOption {
     // FNX_DS41_BULK_BESIDE_FROM=N: only beside a read with N rows to go or more. A shorter one has the cards to itself, and the streams wait: 191 rows took 2.1 s
     // beside two that wrote and 0.9 alone, and gave the two 0.1 s of writing for that.
     int beside_from = 0;
+    // FNX_DS41_BULK_TRACK, bits, which leave the same bits: a read on a track of its own beside those windows. 1: its kernels have streams of their own, where they stood in line
+    // behind each whole pass of a window: while a window waits for the CPU the read computes, and the other way round. 2: the windows' boundaries are cut where their barrier is
+    // (HC_APART), as the read's are: a whole one holds what it has of a card until the last of its blocks has a place. 4: the windows' streams go first wherever a place on a card
+    // comes free. What keeps two tracks from standing still for ever, or from computing with another expert's weights:
+    //   - none of the read's kernels waits: not for others of its own blocks, not for another card, not for the CPU. Many of a window's do. One waiting kind on a card at a time cannot
+    //     be waited for by the other; two could each hold a part of a card, or of two cards.
+    //   - every stream has a hardware queue of its own (track_queues): streams that share one wait for each other, and that is a wait nobody sees.
+    //   - no expert changes its place in the cards' tables while a read looks at them (Residency::hold_flips).
+    int track = 0;
+    int track_nap = 0;      // the lab's: up to so many us, by chance, between a read's launches on one card and on the next, for the cards to come to them in every order
     bool ordered = false;   // FNX_DS41_BULK_AGAINST: a row's experts are added up in an order that other rows have no part in
     // FNX_DS41_BULK_QUICK, bits, which leave the same bits. 1: the cards start before a chunk's Engram rows are there and wait for each
     // table where it is read. 2: a chunk of up to BULK_WATCHED rows is watched, not slept on: a thread takes 50 us to wake, five times a layer. 4:
@@ -56,6 +66,15 @@ struct BulkOption {
 constexpr int BULK_RAW_EXPERTS = 4;   // experts a buffer for copies from RAM holds, and a launch of them takes
 constexpr int BULK_TAPS = 128;        // the last rows of a prompt, as far back as a window, or the draft, looks
 constexpr int BULK_LEAST = 64;        // rows: two windows'
+// FNX_DS41_BULK_TRACK's hardware queues. The driver gives a program 8, or as many as CUDA_DEVICE_MAX_CONNECTIONS says at its first call, 32 at most; a card has 12 to 14 streams. With
+// two in one queue a window's sum that waits for another card can stand before the read's work here, and the read's before that window's sum there: neither would end.
+constexpr int TRACK_QUEUES = 32;
+inline void track_queues() {   // at a program's start: a later change means nothing to the driver
+    if (env_int("FNX_DS41_BULK_TRACK", 0)) ::setenv("CUDA_DEVICE_MAX_CONNECTIONS", std::to_string(TRACK_QUEUES).c_str(), 0);
+}
+inline int hardware_queues() { return int(env_int("CUDA_DEVICE_MAX_CONNECTIONS", 8)); }
+// The priority of the windows' streams, 0 as any stream's and any read's: what lies past a card's range is taken as its end.
+constexpr int window_turn(const BulkOption& o) { return o.track & 4 ? -1 : 0; }
 inline BulkOption bulk_option(bool staged_pool, bool compact) {
     BulkOption o;
     const auto rows = env_int("FNX_DS41_BULK_ROWS", 0), least = env_int("FNX_DS41_BULK_LEAST", BULK_LEAST), copy = env_int("FNX_DS41_BULK_COPY", o.copy);
@@ -70,6 +89,14 @@ inline BulkOption bulk_option(bool staged_pool, bool compact) {
     if (from < 0 || from > 1 << 20 || (from && !beside)) throw std::runtime_error("FNX_DS41_BULK_BESIDE_FROM: 0 to 1048576 rows, with FNX_DS41_BULK_BESIDE");
     o.beside_from = int(from);
     if (at_once < 1 || at_once > 2) throw std::runtime_error("FNX_DS41_BULK_AT_ONCE: 1 or 2");
+    const auto track = env_int("FNX_DS41_BULK_TRACK", 0);
+    if (track < 0 || track > 7 || (track && !(track & 1)) || (track && !beside)) throw std::runtime_error("FNX_DS41_BULK_TRACK: 0, 1, 3, 5 or 7, with FNX_DS41_BULK_BESIDE");
+    if (track && at_once > 1) throw std::runtime_error("FNX_DS41_BULK_TRACK goes with FNX_DS41_BULK_AT_ONCE=1");
+    if (track && hardware_queues() < TRACK_QUEUES)
+        throw std::runtime_error("FNX_DS41_BULK_TRACK needs CUDA_DEVICE_MAX_CONNECTIONS=" + std::to_string(TRACK_QUEUES) + " from the program's start, not " + std::to_string(hardware_queues()));
+    const auto nap = env_int("FNX_DS41_BULK_TRACK_NAP", 0);
+    if (nap < 0 || nap > 100000 || (nap && !track)) throw std::runtime_error("FNX_DS41_BULK_TRACK_NAP: 0 to 100000 us, with FNX_DS41_BULK_TRACK");
+    o.track = int(track), o.track_nap = int(nap);
     const auto quick = env_int("FNX_DS41_BULK_QUICK", o.quick);
     if (quick < 0 || quick > 7) throw std::runtime_error("FNX_DS41_BULK_QUICK: 0 to 7");
     if (skip < 0 || skip > 2) throw std::runtime_error("FNX_DS41_BULK_SKIP: 0, 1 or 2");

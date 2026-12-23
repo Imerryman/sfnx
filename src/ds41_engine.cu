@@ -233,8 +233,8 @@ void ds41_buffers(CardBuf& b,ds41::Runtime& rt,const Gguf& g,int k){
             throw std::runtime_error("ds41: window projections require Q8_0: "+name);
     }
     ck(cudaSetDevice(b.dev),"ds41 device");ds41_attn::init();
-    ck(cudaStreamCreateWithFlags(&b.st,cudaStreamNonBlocking),"ds41 stream");own_stream(b.st);
-    ck(cudaStreamCreateWithFlags(&b.st2,cudaStreamNonBlocking),"ds41 side stream");own_stream(b.st2);
+    ck(cudaStreamCreateWithPriority(&b.st,cudaStreamNonBlocking,ds41::window_turn(rt.bulk_now)),"ds41 stream");own_stream(b.st);
+    ck(cudaStreamCreateWithPriority(&b.st2,cudaStreamNonBlocking,ds41::window_turn(rt.bulk_now)),"ds41 side stream");own_stream(b.st2);
     for(auto e:{&b.ev0,&b.ev1,&b.fork,&b.join}){ck(cudaEventCreate(e),"ds41 event");own_event(*e);}
     Bump scratch{(char*)lc.scratch,lc.memory.scratch},rings{(char*)lc.rings,lc.memory.rings},pages{(char*)lc.pages,lc.memory.pages};
     const int rows=rt.prompt_rows;
@@ -245,7 +245,7 @@ void ds41_buffers(CardBuf& b,ds41::Runtime& rt,const Gguf& g,int k){
     const int tmp_cols=std::max(6144,b.groups*1024);
     q8_twin(b.xq,rows*q8_1_bytes(N),b.tq,b.td);q8_twin(b.tmpq,rows*q8_1_bytes(tmp_cols),b.tmp_tq,b.tmp_td);
     const void* xq=b.xq;const void* tmpq=b.tmpq;own([xq,tmpq]{q8_untwin(xq);q8_untwin(tmpq);});
-    ds41::hc_prepare(b.hc_scratch);
+    ds41::hc_prepare(b.hc_scratch,rt.bulk_now.track&2?ds41::HC_APART:0);   // (FNX_DS41_BULK_TRACK)
     b.err=dalloc<unsigned>(1);b.counter=dalloc<unsigned>(1);
     b.best_v=dalloc<float>(rows);b.best_i=dalloc<int>(rows);b.am_keys=dalloc<unsigned long long>(rows);
     b.ctl=dalloc<int>(2);b.row_pos=dalloc<int>(rows);b.n_pages=rt.plan.pool/KVP_POS;

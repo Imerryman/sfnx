@@ -24,6 +24,8 @@ struct BulkWork {
     std::function<void(int c)> second;             // and through the second
     std::function<bool()> go_on;                   // whether another chunk is wanted, asked before each after the first, and once more to look its rows up ahead (null: yes)
     std::function<bool()> beside;                  // something else for the cards while there is nothing to do here; false: nothing just now (null: never)
+    std::function<void()> beside_end;              // brings what beside() has left under way to its end: once, on the caller's thread, when the read launches nothing more,
+                                                   // whatever became of it (null: beside() leaves nothing)
     std::function<void(int rows)> through;         // the second stage has launched the last of the read's rows up to here: at every chunk's end, in order, but the
                                                    // last's (null: nobody asks). How far the read is, for whoever looks on; what is on the cards still, their events say
 };
@@ -154,7 +156,7 @@ public:
     BulkFlow(const BulkFlow&) = delete;
     BulkFlow& operator=(const BulkFlow&) = delete;
 
-    std::exception_ptr beside_failed;   // what BulkWork::beside threw; the read was finished all the same
+    std::exception_ptr beside_failed;   // what BulkWork::beside or beside_end threw; the read was finished all the same
     std::function<std::thread(std::function<void()>)> thread = [](std::function<void()> f) { return std::thread(std::move(f)); };   // (a test's may fail)
 
     // All of it. How many chunks were read; none of the threads is left. What failed first is in failed(): the caller empties the cards' streams before it throws that.
@@ -168,6 +170,13 @@ public:
             give_out(w);
         });
         for (auto& t : threads) t.join();
+        if (w.beside_end) {
+            try {
+                w.beside_end();
+            } catch (...) {
+                if (!beside_failed) beside_failed = std::current_exception();   // (what failed first says why)
+            }
+        }
         return chunks_;
     }
     std::exception_ptr failed() const { return failed_; }   // (after run)

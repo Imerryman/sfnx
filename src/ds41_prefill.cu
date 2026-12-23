@@ -91,7 +91,7 @@ Engine::Engine(Model& m,int max_ctx,int lanes):m_(m),max_ctx_(max_ctx){
         auto& head = *cb_.at(d.tap_card);
         if (owner.dev != d.owner || !rt.draft_model) throw std::runtime_error("ds41: draft upload disagrees with placement");
         auto source = std::make_shared<ds41::DsBlockSource>(*rt.draft_model, m.g, d, rt.plan.lanes, owner.st, rt.mx_split);
-        source->attach_taps(head.dev, head.st);
+        source->attach_taps(head.dev, head.st, ds41::window_turn(rt.bulk_now));
         if (d.owner == d.tap_card) {
             head.draft_taps = source->taps;
             head.draft_tap = source->tap;
@@ -199,6 +199,7 @@ bool Engine::can_pair_prompt() const {
 bool Engine::reads_in_bulk() const { return bulk_ != nullptr; }
 int Engine::bulk_beside_from() const { return m_.ds41_rt->bulk_now.beside_from; }
 bool Engine::bulk_reading() const { return bulk_ && bulk_->reading(); }
+bool Engine::bulk_track() const { return m_.ds41_rt->bulk_now.track != 0; }
 Engine::VramLeft Engine::vram_left() const { return {free_vram_mib(), device_allocations + captures_solo + captures_batched + captures_draft}; }
 std::unique_lock<std::mutex> Engine::bulk_gate(int stage) const { return bulk_ ? std::unique_lock<std::mutex>(bulk_->gate(stage)) : std::unique_lock<std::mutex>{}; }
 int Engine::prompt_segment(size_t left) const {
@@ -224,8 +225,8 @@ int Engine::prompt_bulk(const std::vector<int>& tokens) {
     r.go_on = bulk_go_on;
     r.through = bulk_through;
     bulk_->lane = cur_;
-    const int rows = bulk_on_lane(tokens, r.chunks[0].whole, o.beside ? bulk_beside : nullptr, [&](const std::function<bool()>& beside) {
-        r.beside = beside;
+    const int rows = bulk_on_lane(tokens, r.chunks[0].whole, o.beside ? bulk_beside : nullptr, bulk_beside_end, [&](const std::function<bool()>& beside, const std::function<void()>& beside_end) {
+        r.beside = beside, r.beside_end = beside_end;
         return bulk_->read(r);
     });
     if (bulk_->beside_failed) std::rethrow_exception(std::exchange(bulk_->beside_failed, nullptr));
@@ -238,7 +239,7 @@ void Engine::bulk_settings() {
     if (!bulk_) throw std::runtime_error("ds41 bulk: an Engine without FNX_DS41_BULK_ROWS");
     auto o = ds41::bulk_option(true, rt.compact);
     if (!o.rows || o.rows > rt.bulk_now.rows) throw std::runtime_error("ds41 bulk: more rows than the Engine has room for");
-    o.at_once = rt.bulk_now.at_once;
+    o.at_once = rt.bulk_now.at_once, o.track = rt.bulk_now.track;   // (what has its room and its streams)
     rt.bulk_now = o;
     bulk_->settings(o);
 }

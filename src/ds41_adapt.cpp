@@ -330,6 +330,7 @@ void Residency::flip(Swap& sw, long ticket) {
 
 const std::vector<Residency::Flip>& Residency::flips(int stage, long ticket) {
     flips_.clear();
+    if (flips_held_) return flips_;
     for (auto& sw : swaps_) {
         if (sw.stage != stage || sw.at >= 0 || sw.due > ticket) continue;
         if (wait(sw)) ++stats_.late;

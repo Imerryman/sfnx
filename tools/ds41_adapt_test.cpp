@@ -247,7 +247,7 @@ struct Fixture {
                 require(table[k][f.layer * NEXP + f.in] < 0 && table[k][f.layer * NEXP + f.out] == f.old, "a flip the tables cannot take");
                 if (copies.on_cards) {   // (its card waits for the copy)
                     const long due = copies.due[size_t(k)].at(f.slot);
-                    require(!due || due == w.ticket, "a flip before another window than the plan's");
+                    require(!due || due == w.ticket || (due >= read_from && due < read_to && w.ticket == read_to), "a flip before another window than the plan's");
                     copies.arrive(k, f.slot);
                 }
                 table[k][f.layer * NEXP + f.in] = f.slot, table[k][f.layer * NEXP + f.out] = -1;
@@ -292,6 +292,7 @@ struct Fixture {
         }
         windows.push_back(std::move(w));
         part(windows.back(), 0);
+        if (residency->flips_held()) return;   // (beside a read the engine sends no expert anywhere)
         copies.now = ticket, copies.beside = windows.size() > 1;
         if (windows.size() == 1) return residency->decide(ticket, ticket);
         for (size_t s = 0; s < plan.model.stages.size(); ++s) residency->decide(ticket, windows.front().ticket, int(s));   // each stage in its own turn
@@ -311,6 +312,44 @@ struct Fixture {
         for (long t = first; t < first + n; ++t) {
             if (depth == 2 && !windows.empty()) rest(windows.back());   // the older window is on every stage before the next
             launch(t);
+            while (int(windows.size()) >= depth) settle();
+        }
+        while (!windows.empty()) settle();
+    }
+    // Prompts read by kernels on streams of their own (FNX_DS41_BULK_TRACK) while windows run, five of every eleven (the hot set moves every nine: each read meets it elsewhere). The host deals the residents of its
+    // tables out to the cards, and the kernels look into the cards' when they come to it: whatever window has been launched meanwhile, all of them are to be found there. As in the
+    // engine no window is in flight when a read begins or ends.
+    long read_from = 0, read_to = 0, held = 0;   // the present read's windows, or the last one's; and how many moves had to wait for a read to end, all reads together
+    void run_beside(int n, int depth) {
+        std::vector<std::pair<int, int>> dealt;
+        long due = 0;   // moves the read that has just ended held up
+        const auto compute = [&] {
+            for (const auto& [l, e] : dealt)
+                for (int k = stage(l).card0; k < stage(l).card0 + stage(l).ncard; ++k) {
+                    const int slot = table[k][l * NEXP + e];
+                    require(slot >= 0, "an expert left the cards' tables under a read");
+                    check_some(plan.model.cards[k], (const uint8_t*) cards[k].experts[slot].gu, (const uint8_t*) cards[k].experts[slot].down, l, e, 2, g, "VRAM slot of a read");
+                }
+            dealt.clear();
+        };
+        const auto waiting = [&] { return long(residency->stats().started - residency->stats().flipped); };
+        const auto flipped = [&](long ticket) { return std::count_if(history.begin(), history.end(), [&](const auto& f) { return f[0] == ticket; }); };
+        for (long t = 1; t <= n; ++t) {
+            if (t % 11 == 5 || t % 11 == 10)
+                while (!windows.empty()) settle();
+            if (t % 11 == 5) read_from = t, read_to = t + 5, residency->hold_flips(true);
+            if (t % 11 == 10) compute(), held += due = waiting(), residency->hold_flips(false);
+            if (residency->flips_held())
+                for (int l : layers)
+                    for (int e = 0; e < live; ++e)
+                        if (plan.resident[l][e]) dealt.push_back({l, e});
+            if (depth == 2 && !windows.empty()) rest(windows.back());
+            launch(t);
+            if (residency->flips_held() && t % 2) compute();   // (or later still, behind another window)
+            if (t == read_to) {
+                rest(windows.back());
+                require(flipped(t) == due, "not every move that fell due under a read came with the first window after it: " + std::to_string(flipped(t)) + " of " + std::to_string(due));
+            }
             while (int(windows.size()) >= depth) settle();
         }
         while (!windows.empty()) settle();
@@ -470,6 +509,20 @@ std::vector<std::array<int, 7>> traffic(const Traffic& t, int windows) {
                 (unsigned long long) s.flipped, windows + windows / 2, (unsigned long long) s.late, s.late_ms);
     return f.history;
 }
+// Prompts read on a track of their own while experts move.
+void reads() {
+    long held = 0;
+    for (const int depth : {1, 2})
+        for (const bool queued : {false, true})
+            for (const unsigned timing : {0u, 1u}) {
+                Fixture f({depth, timing, -1, queued});
+                f.run_beside(300, depth);
+                f.check_all();
+                require(f.residency->stats().flipped > 25 && f.held > 5, "too few moves to test anything: " + std::to_string(f.residency->stats().flipped) + ", " + std::to_string(f.held) + " of them due under a read");
+                held += f.held;
+            }
+    std::printf("reads whose kernels look into the cards' tables while windows are launched: %ld moves held up PASS\n", held);
+}
 // Engines with rules of their own on one kind of load.
 void rules() {
     const auto run = [](int swaps, float plus) {
@@ -502,6 +555,7 @@ int main() try {
     options();
     conversions();
     rules();
+    reads();
     for (int depth : {1, 2}) {
         const auto a = traffic({depth, 0}, 80), b = traffic({depth, 1}, 80), c = traffic({depth, 2}, 80);
         require(a == b && a == c, "the copies' timing changed when an expert moved");

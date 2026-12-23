@@ -167,7 +167,7 @@ void Engine::prefill(const std::vector<int>& tokens, int after) {
             std::vector<int> chunks, at{0};
             for (int left = int(tokens.size()); left > 0; left -= chunks.back()) chunks.push_back(std::min(50, left)), at.push_back(at.back() + chunks.back());
             std::exception_ptr theirs;
-            const int rows = bulk_on_lane(tokens, false, bulk_beside, [&](const std::function<bool()>& beside) {
+            const int rows = bulk_on_lane(tokens, false, bulk_beside, bulk_beside_end, [&](const std::function<bool()>& beside, const std::function<void()>& beside_end) {
                 const int lane = cur_, from = pos_;
                 std::atomic<int> told{0}, others{0};
                 const auto wait = [](auto ready, const char* why) {
@@ -187,6 +187,7 @@ void Engine::prefill(const std::vector<int>& tokens, int after) {
                 work.go_on = [&] { return !prompt_test.stops_short && (!bulk_go_on || bulk_go_on()); };
                 if (bulk_through) work.through = [&](int n) { told = n, bulk_through(n); };
                 if (beside) work.beside = [&] { return ++others, beside(); };
+                work.beside_end = beside_end;
                 ds41::BulkFlow flow(chunks, 1, 2, 2, false);
                 const int read = flow.run(work);
                 if (flow.failed()) std::rethrow_exception(flow.failed());
@@ -936,6 +937,30 @@ void test_reads_cut_short() {
     require(engine.lane_history(1) == Tokens(theirs.begin(), theirs.end() - 1), "and theirs is as it was");
     hints.beside = nullptr;
     require(read(0, mine) == 1199, "nothing is left to read");
+    // Their windows stay in flight from one call to the next, on a lane of theirs, and the last is settled behind the read: then the read's lane is the current one again. So
+    // too when what settles it fails behind it, and when the read ends because somebody stops it as it says how far it is.
+    for (const char* how : {"", "fails", "stopped"}) {
+        begin(), read(1, theirs);
+        script = {"windows in flight beside a read", std::vector<Window>(5, Window{{7}, {8}}), {}};
+        bool out = false;   // a window of theirs is
+        int ends = 0, calls = 0;
+        const auto settle = [&] { if (out) engine.commit(1), out = false; };
+        hints.beside = [&] { return ++calls <= 5 && (settle(), engine.use_lane(1), engine.verify({7}), out = true); };   // (then they have nothing to launch, and the fifth is out)
+        hints.beside_end = [&] { ++ends, settle(); if (*how == 'f') throw std::runtime_error("their last window"); };
+        if (*how == 's') hints.under_way = [&](int now, int) { if (now > 100) throw std::runtime_error("enough"); };
+        require(read(0, mine) == (*how ? -1 : 0) && ends == 1 && !out && (!*how || failed == (*how == 'f' ? "their last window" : "enough")), "windows left in flight beside a read");
+        hints.under_way = nullptr;
+        if (*how == 's') {
+            hints.beside = nullptr, hints.beside_end = nullptr;
+            require(engine.lane() == 0 && engine.half_read(0) && read(0, mine) == 0, "a read that is stopped beside windows in flight is its lane's trouble alone");
+            continue;
+        }
+        require(engine.lane() == 0 && engine.history() == Tokens(mine.begin(), mine.end() - 1) && ring_holds(0, engine.history()) && !engine.read_to(), "the read behind them is its own lane's");
+        hints.beside_from = 1200, begin(), ends = 1, read(0, mine);
+        require(ends == 1, "a read that has the cards to itself leaves nothing of others' to end");
+        hints.beside = nullptr, hints.beside_end = nullptr, hints.beside_from = 0;
+        require(!engine.bulk_beside_end, "the next read's caller says anew what is to be ended");
+    }
     // Only beside a read with enough to go, whatever its lane holds already: a shorter one has the cards to itself
     for (const int from : {1200, 1199, 401, 400}) {
         begin();

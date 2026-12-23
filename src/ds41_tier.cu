@@ -843,6 +843,9 @@ void adapt_decide(Runtime& rt, unsigned launched, unsigned oldest, int slot, boo
 void adapt_read(Runtime& rt, const uint32_t* picks) {
     if (rt.cpu_tier && rt.cpu_tier->adapting && !rt.cpu_tier->held) rt.cpu_tier->residency->settled(picks);
 }
+void adapt_hold_flips(Runtime& rt, bool on) {
+    if (rt.cpu_tier && rt.cpu_tier->residency) rt.cpu_tier->residency->hold_flips(on);
+}
 void adapt_hold(Runtime& rt, bool on) {
     if (rt.cpu_tier) rt.cpu_tier->held = on;
 }

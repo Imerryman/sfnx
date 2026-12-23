@@ -51,7 +51,7 @@ struct BusyLog {
     struct Stage {
         Spans windows, reads;    // its cards have layers of a window, of a prompt read in bulk
         Spans works;             // inside reads: when they had something to compute, not only the CPU's part or experts from RAM to wait for
-        double window_wait = 0;  // ms its cards say they waited for the CPU inside windows
+        double window_wait = 0;  // ms its cards say they waited for the CPU inside windows (where a read on a track of its own may have computed meanwhile)
     };
     Stage stage[2];
     Spans drafts;                // DSpark's pass
@@ -60,6 +60,7 @@ struct BusyLog {
 
     struct Share {
         double compute = 0, cpu = 0, draft = 0, other = 0, still = 0;   // of the time, adding up to 1
+        double both = 0;                                                // of it, too: a read on a track of its own computed while a window was there
     };
     Share share(int s, double from, double to) const {
         const auto& me = stage[s];
@@ -73,7 +74,9 @@ struct BusyLog {
         const double all = to - from;
         Share r;
         if (all <= 0) return r;
-        r.cpu = (std::min(me.window_wait, length(windows)) + length(waits)) / all;
+        // A read on a track of its own computes while a window waits. When the window's cards waited is not known, only for how long: as if evenly through its time.
+        const double passes = length(windows), beside = passes > 0 ? 1 - length(without(windows, merged(me.works, from, to))) / passes : 0;
+        r.cpu = (std::min(me.window_wait, passes) * (1 - beside) + length(waits)) / all, r.both = passes * beside / all;
         r.compute = length(mine) / all - r.cpu;
         r.draft = length(drafting) / all, r.other = length(other) / all;
         r.still = 1 - length(had) / all - r.other;
@@ -82,15 +85,22 @@ struct BusyLog {
     std::string text(double from, double to) const {
         std::string out;
         char t[200];
+        double both[2];
         for (int s = 0; s < 2; ++s) {
             const auto r = share(s, from, to);
+            both[s] = r.both;
             std::snprintf(t, sizeof t, "stage %d compute %.0f%% wait-cpu %.0f%% draft %.0f%% wait-other-stage %.0f%% idle %.0f%%; ", s, r.compute * 100, r.cpu * 100, r.draft * 100, r.other * 100, r.still * 100);
             out += t;
         }
         // a window's pass through each stage: longer beside other work than alone means that work slows it
         const auto pass = [&](int s) { double ms = 0; for (const auto& [a, b] : stage[s].windows) ms += b - a; return stage[s].windows.empty() ? 0. : ms / double(stage[s].windows.size()); };
         std::snprintf(t, sizeof t, "cpu pool busy %.0f%% of %.0f ms; windows %zu, a pass %.1f and %.1f ms", to > from ? pool_ms / (to - from) * 100 : 0., to - from, stage[0].windows.size(), pass(0), pass(1));
-        return out + t;
+        out += t;
+        if (both[0] + both[1] >= .0005) {   // (.05%: what the read's own launches may lie over a window's edge)
+            std::snprintf(t, sizeof t, "; a read computed beside windows %.1f%% and %.1f%%", both[0] * 100, both[1] * 100);
+            out += t;
+        }
+        return out;
     }
 };
 

@@ -1235,12 +1235,14 @@ struct Server {
             // their way at once (10 to 12% of a long one): nobody begins to write while it lasts.
             const bool company = beside && any_decoding();
             hints.beside_from = e.bulk_beside_from();
+            // On a track of its own the read does not stand behind them: both groups stay on their way from one call to the next, and are settled when it is over
+            if (company && e.bulk_track()) hints.beside_end = [this] { drain_pipe(); };
             if (company) hints.beside = [this] {
                 if (!any_decoding()) return false;
                 bool ran;
                 try {
                     ran = decode_step();
-                    drain_pipe();
+                    if (!e.bulk_track()) drain_pipe();
                 } catch (const fnx::Refused& ex) {
                     throw std::runtime_error(std::string("a decoding window beside a prompt read: ") + ex.what());
                 }
@@ -1416,6 +1418,7 @@ int main(int argc, char** argv) {
         return 2;
     }
 #if FNX_DS41
+    fnx::ds41::track_queues();
     ::setenv("CUDA_MODULE_LOADING", "EAGER", 0);   // every kernel's code is on the cards before the reserve is looked at, and not with its first launch
 #endif
     const auto t_load = std::chrono::steady_clock::now();

@@ -24,7 +24,7 @@ public:
     void exclusive(std::function<std::unique_lock<std::mutex>()> lock) override { lock_ = std::move(lock); }
     void record() override;
     void seed(int T); // taps/seed_rows already filled on stream
-    void attach_taps(int device, cudaStream_t stream);
+    void attach_taps(int device, cudaStream_t stream, int turn = 0);   // turn: the priority of its own streams on the owner's card (window_turn)
     void seed_from_trunk(int rows, const float*, const DsSeedRow*);
     void join_seed();   // the head stream after the seed: once its own work for the window is queued
     float *taps=nullptr, *tap=nullptr;

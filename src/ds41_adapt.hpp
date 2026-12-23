@@ -113,6 +113,10 @@ public:
     void decide(long launched, long oldest, int stage = -1);
     // Before stage `stage` gets window `ticket`: the swaps its cards' tables take first. The host's tables have them.
     const std::vector<Flip>& flips(int stage, long ticket);
+    // A prompt read by kernels on streams of their own (FNX_DS41_BULK_TRACK) is dealt out by the host's tables, and its kernels look into the cards' some time later, whatever the
+    // windows beside it have launched: the tables stay as they are until it is over. What falls due meanwhile comes before the first window after it.
+    void hold_flips(bool on) { flips_held_ = on; }
+    bool flips_held() const { return flips_held_; }
     // No window is in flight and tickets start again: the swaps under way flip before the first one.
     void restart();
     // No window is in flight and no Engine's tables exist: the placement the Model was loaded with, and no heat.
@@ -147,6 +151,7 @@ private:
     std::vector<float> heat_;                    // [NL * NEXP]
     std::vector<char> held_;                     // [NL * NEXP]: in a swap under way
     std::vector<Flip> flips_;
+    bool flips_held_ = false;
     std::set<std::pair<int, int>> moved_;
     Stats stats_;
     std::vector<char> fresh_;   // [stage]: picks settled since its last decide

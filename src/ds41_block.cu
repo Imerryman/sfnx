@@ -111,7 +111,7 @@ void DsBlockSource::reset(int lane, cudaStream_t owner_stream) {
 
 void DsBlockSource::seed(int T){dspark_seed(w_,lanes,seed_rows,T,taps,scratch_,stream_);}
 
-void DsBlockSource::attach_taps(int device, cudaStream_t stream) {
+void DsBlockSource::attach_taps(int device, cudaStream_t stream, int turn) {
     if (tap_stream_) throw std::runtime_error("DSpark: taps already attached");
     int caller = -1;
     check(cudaGetDevice(&caller), "DSpark tap caller");
@@ -123,10 +123,10 @@ void DsBlockSource::attach_taps(int device, cudaStream_t stream) {
     check(cudaHostAlloc(&pinned_, TrunkTapBytes + WIDE_PROMPT * sizeof(DsSeedRow), cudaHostAllocPortable), "DSpark tap staging");
     check(cudaEventCreateWithFlags(&taps_ready_, cudaEventDisableTiming), "DSpark taps ready event");
     check(cudaSetDevice(device_), "DSpark seed device");
-    check(cudaStreamCreateWithFlags(&seed_stream_, cudaStreamNonBlocking), "DSpark seed stream");
+    check(cudaStreamCreateWithPriority(&seed_stream_, cudaStreamNonBlocking, turn), "DSpark seed stream");
     check(cudaEventCreateWithFlags(&seed_done_, cudaEventDisableTiming), "DSpark seed done event");
     // A different lane group's target window may already be queued on the owner's target stream.
-    check(cudaStreamCreateWithFlags(&remote_draft_stream_, cudaStreamNonBlocking), "DSpark remote draft stream");
+    check(cudaStreamCreateWithPriority(&remote_draft_stream_, cudaStreamNonBlocking, turn), "DSpark remote draft stream");
     // The target's HC grid can fill the owner, and two grids could each hold some of the SMs while waiting for the rest: the draft's
     // boundaries walk the shares in one block, or are cut in two launches without a barrier. Either keeps the reduction order.
     hc_prepare(scratch_.hc, fast_ == 2 ? HC_APART : 1);

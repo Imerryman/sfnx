@@ -33,8 +33,9 @@ public:
         std::function<void(int row0, int n, int table, float* ple)> engram;
         std::function<bool()> go_on;   // asked before a chunk after the first is started; no: the ones started are finished (null: yes)
         // Something else for the cards meanwhile (FNX_DS41_BULK_BESIDE), on the caller's thread and over and over: windows of other lanes,
-        // launched and settled before it returns. false: nothing to do just now. Null: the read has the cards to itself.
+        // launched and settled before it returns, or before beside_end does. false: nothing to do just now. Null: the read has the cards to itself.
         std::function<bool()> beside;
+        std::function<void()> beside_end;   // BulkWork::beside_end: where beside() leaves windows in flight (FNX_DS41_BULK_TRACK). Null: it settles its own
         // The second stage has launched the last of its rows up to here: told on the caller's thread at every chunk's end but the last's, for whoever watches a
         // long read. Nothing is committed yet. (null: nobody)
         std::function<void(int rows)> through;

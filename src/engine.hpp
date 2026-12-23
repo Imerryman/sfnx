@@ -196,6 +196,8 @@ public:
     int bulk_most = 0;   // rows of a chunk at most in the bulk reads to come; 0: as FNX_DS41_BULK_ROWS says
     std::function<void(int)> bulk_through;   // ds41_bulk.hpp: how many rows of a bulk read are through, a chunk at a time; pos() stays where it was till the end
     std::function<bool()> bulk_beside;   // ds41_bulk.hpp: other lanes' windows while one reads; false: none just now. Null: nothing runs beside it
+    std::function<void()> bulk_beside_end;   // the read is over, or has failed: settles what bulk_beside has left in flight. Null: it leaves nothing
+    bool bulk_track() const;     // FNX_DS41_BULK_TRACK: windows beside a read may stay in flight from one bulk_beside to the next
     bool bulk_reading() const;   // right now (asked by what runs beside the read)
     bool reads_in_bulk() const;
     int bulk_beside_from() const;   // FNX_DS41_BULK_BESIDE_FROM
@@ -564,7 +566,7 @@ private:
 #if FNX_DS41
     std::shared_ptr<ds41::BusyClock> busy_;
     int prompt_bulk(const std::vector<int>& tokens);   // FNX_DS41_BULK_ROWS (ds41_bulk.cu); 0: too short for it
-    template <class Read> int bulk_on_lane(const std::vector<int>& tokens, bool whole, const std::function<bool()>& theirs, Read read);   // ds41_bulk_lane.hpp
+    template <class Read> int bulk_on_lane(const std::vector<int>& tokens, bool whole, const std::function<bool()>& theirs, const std::function<void()>& theirs_end, Read read);   // ds41_bulk_lane.hpp
     std::shared_ptr<ds41::Bulk> bulk_;
 #endif
     // ---- end pipeline stages

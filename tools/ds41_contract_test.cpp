@@ -920,7 +920,32 @@ void bulk_plan() {
     for (const auto& [name, value] : wrongs) setenv(name, value, 1), refuse(off), unsetenv(name);
     setenv("FNX_DS41_BULK_BESIDE", "8", 1);
     expect(with("2048", nullptr, nullptr).beside == 8 && with(nullptr, nullptr, nullptr).beside == 0, "a read beside windows");
-    unsetenv("FNX_DS41_BULK_BESIDE");
+    // FNX_DS41_BULK_TRACK: a track of its own, for a read beside windows, a chunk at a time, where every stream has a hardware queue
+    const char* const connections = "CUDA_DEVICE_MAX_CONNECTIONS";
+    const auto track = [&](const char* bits, int queues) {
+        setenv("FNX_DS41_BULK_TRACK", bits, 1), setenv("FNX_DS41_BULK_ROWS", "2048", 1), setenv(connections, std::to_string(queues).c_str(), 1);
+        return bulk_option(true, true);
+    };
+    for (const char* v : {"0", "1", "3", "5", "7"}) expect(track(v, 32).track == std::atoi(v) && window_turn(track(v, 32)) == (std::atoi(v) & 4 ? -1 : 0), "a read's track");
+    for (const char* v : {"-1", "2", "4", "6", "8"}) refuse([&] { track(v, 32); });
+    for (const int queues : {1, 8, 31}) refuse([&] { track("1", queues); });
+    expect(!track("0", 8).track, "without a track the driver's own queues do");
+    setenv("FNX_DS41_BULK_AT_ONCE", "2", 1), refuse([&] { track("1", 32); }), unsetenv("FNX_DS41_BULK_AT_ONCE");
+    unsetenv("FNX_DS41_BULK_BESIDE"), refuse([&] { track("1", 32); });
+    // What the driver is told, as a program starts: nothing without a track, nor over what somebody has said
+    const auto told = [&](const char* bits, const char* already) {
+        if (already) setenv(connections, already, 1); else unsetenv(connections);
+        setenv("FNX_DS41_BULK_TRACK", bits, 1), track_queues();
+        const char* now = std::getenv(connections);
+        return std::string(now ? now : "nothing");
+    };
+    expect(told("0", nullptr) == "nothing" && told("1", nullptr) == "32" && told("7", "16") == "16", "the hardware queues a program asks for");
+    unsetenv(connections), refuse([&] { with("2048", nullptr, nullptr); });   // (a track, and the driver's own 8)
+    setenv("FNX_DS41_BULK_BESIDE", "8", 1);
+    for (const char* v : {"-1", "100001"}) setenv("FNX_DS41_BULK_TRACK_NAP", v, 1), refuse([&] { track("1", 32); });
+    setenv("FNX_DS41_BULK_TRACK_NAP", "300", 1);
+    expect(track("1", 32).track_nap == 300, "the lab's pauses"), refuse([&] { track("0", 32); });
+    unsetenv("FNX_DS41_BULK_TRACK_NAP"), unsetenv("FNX_DS41_BULK_BESIDE"), unsetenv(connections), unsetenv("FNX_DS41_BULK_TRACK");
     for (int n : {1, 7, 8, 9, 61, 200})   // the CPU's experts in pieces: each in one, none much larger than asked for unless there is no room for more
         for (int most : {0, 1, 4, 21}) {
             std::vector<int> all(static_cast<size_t>(n)), back;
@@ -1152,6 +1177,11 @@ void busy_log() {
     expect(is(s.compute, .2) && is(s.cpu, 0) && is(s.draft, 0) && is(s.other, .6) && is(s.still, .2), "stage 1's time");
     expect(day.text(0, 100).find("stage 0 compute 50% wait-cpu 10% draft 5% wait-other-stage 20% idle 15%") == 0 && day.text(0, 100).find("cpu pool busy 25% of 100 ms; windows 2, a pass 30.0 and 10.0 ms") != std::string::npos, "the line of it");
     expect(day.share(0, 5, 5).compute == 0, "no time at all");
+    BusyLog two;   // a read on a track of its own computes for 30 ms of a window's 50, whose cards waited 20 for the CPU, and for 10 of the 20 it lasts longer
+    two.stage[0].windows = {{0, 50}}, two.stage[0].window_wait = 20, two.stage[0].reads = {{10, 70}}, two.stage[0].works = {{10, 40}, {55, 65}};
+    s = two.share(0, 0, 100);
+    expect(is(s.cpu, (20 * .4 + 10) / 100) && is(s.compute, .7 - s.cpu) && is(s.still, .3) && is(s.both, .3), "a window that waits while a read computes");
+    expect(two.text(0, 100).find("; a read computed beside windows 30.0% and 0.0%") != std::string::npos && day.text(0, 100).find("beside") == std::string::npos, "the line says so, where there is any");
     unsigned seed = 11;
     const auto draw = [&](int n) { return int((seed = seed * 1103515245u + 12345u) >> 16) % n; };
     for (int round = 0; round < 300; ++round) {
@@ -1279,6 +1309,22 @@ void bulk_flow() {
                     std::string why;
                     cards.work.beside = [&] { if (++turns == 3) throw std::runtime_error("theirs"); return turns & 1; };
                     expect(run(cards, &why) == n && !cards.wrong && why == (turns >= 3 ? "beside" : ""), "what runs beside a read");
+                }
+                for (const char* who : {"", "first", "through", "beside", "end"}) {   // what they leave under way is brought to its end once, by the caller, when the read has launched all it will
+                    FlowCards cards(n, ways, late, ++seed);
+                    const bool fails = !std::strcmp(who, "first") || (!std::strcmp(who, "through") && n > 1);   // (somebody stops the read as it says how far it is)
+                    if (fails) cards.fails = who, cards.throw_at = *who == 'f' ? n - 1 : 0;
+                    const auto me = std::this_thread::get_id();
+                    int turns = 0, ends = 0;
+                    bool last = true;
+                    std::string why;
+                    cards.work.beside = [&] { if (last = last && !ends; ++turns == 2 && !std::strcmp(who, "beside")) throw std::runtime_error("theirs"); return true; };
+                    cards.work.beside_end = [&] {
+                        ++ends, last = last && std::this_thread::get_id() == me && (fails || std::all_of(cards.second_done.begin(), cards.second_done.end(), [](const auto& d) { return d == 1; }));
+                        if (!std::strcmp(who, "end")) throw std::runtime_error("their last window");
+                    };
+                    run(cards, &why);
+                    expect(ends == 1 && last && !cards.wrong && why == (fails ? who : *who == 'e' || (*who == 'b' && turns >= 2) ? "beside" : ""), "what others leave under way beside a read");
                 }
                 for (const char* who : {"free", "embed", "engram", "first", "second", "through"})
                     for (int at = 0; at < n; ++at) {
