@@ -1,0 +1,176 @@
+// The experts' FF split (src/ff_split.hpp), on the CPU alone:
+//   1. FNX_FF_BLOCKS lists: good ones parsed, bad ones refused, and this build's default split and maximum in range
+//      (four cards of Flash-Next: 7,7,3,3, 8,8,2,2 and 9,9,1,1 cover the FF width in whole blocks under FF_CARD_MAX);
+//   2. the auto rule on the V100 box's numbers (2 x 32 GB + 2 x 16 GB, calibrated from its 8,8,2,2 and 7,7,3,3 loads,
+//      the budgets tools/split_plan prints for the GGUFs): UD-IQ4_XS fits in VRAM with every expert (7,7,3,3, the
+//      smallest largest count), UD-Q4_K_XL does not (blocks in proportion: 7,7,3,3, card 2 and 3 short);
+//   3. the rule's edges: equal cards split evenly, a tie goes to the most K/V room then the most even, too little
+//      VRAM for anything still gives every card a block, the maximum holds.
+// Exit 0 when all pass; each failure printed.
+#include <cmath>
+#include <cstdio>
+#include <string>
+#include <vector>
+
+#include "../src/ff_split.hpp"
+#include "../src/model.hpp"   // card_split.hpp: this build's split settings
+
+using namespace fnx;
+
+static int fails = 0;
+static void check(bool ok, const std::string& m) {
+    if (!ok) {
+        std::printf("FAIL: %s\n", m.c_str());
+        ++fails;
+    }
+}
+static bool refused(const std::string& s, int n, int total, int mx) {
+    try {
+        parse_ff_blocks(s, n, total, mx);
+    } catch (const std::exception&) {
+        return true;
+    }
+    return false;
+}
+
+constexpr double MiB = 1024.0 * 1024.0;
+
+// the box: cudaMemGetInfo's totals (32510 / 16160 MiB) less ~300 MiB of context before the load
+static SplitBudget v100_box(double dense_mib, double block_experts_mib, double block_other_mib) {
+    SplitBudget b;
+    b.avail = {32210 * MiB, 32210 * MiB, 15860 * MiB, 15860 * MiB};
+    b.fixed.assign(4, (dense_mib + 2800) * MiB);   // FNX_SPLIT_OVERHEAD_MIB's default
+    b.block_experts = block_experts_mib * MiB;
+    b.block_other = block_other_mib * MiB;
+    b.reserve = 512 * MiB;
+    // a 262144 context and 6 lanes (sfnx --batch 6): 1367 pages + 5 x 70 lane blocks, 838656 B a page (int8 K/V)
+    b.kv_min = (1367 + 5 * 70) * 838656.0;
+    b.total = 20;
+    b.max_blocks = 12;
+    return b;
+}
+
+static void show(const char* what, const SplitBudget& b, const SplitChoice& ch) {
+    std::printf("%s: %s\n", what, describe_split(b, ch, 838656.0).c_str());
+}
+
+int main() {
+    // 1. lists
+    {
+        const auto v = parse_ff_blocks("8,8,2,2", 4, 20, 12);
+        check(v == std::vector<int>({8, 8, 2, 2}), "8,8,2,2 parsed");
+        check(parse_ff_blocks("9,9,1,1", 4, 20, 12) == std::vector<int>({9, 9, 1, 1}), "9,9,1,1 parsed");
+        check(parse_ff_blocks("7,7,3,3", 4, 20, 12) == std::vector<int>({7, 7, 3, 3}), "7,7,3,3 parsed");
+        check(parse_ff_blocks("7,7,6", 3, 20, 12) == std::vector<int>({7, 7, 6}), "three cards parsed");
+        for (const char* bad : {"7,7,3", "7,7,3,3,0", "0,10,5,5", "13,5,1,1", "a,b,c,d", "7,7,3,3,", ",7,7,3,3", " 7,7,3,3", "7;7;3;3",
+                                "7,7,3,4", "-1,9,6,6", "", "auto", "7,,10,3", "99999,1,1,1"})
+            check(refused(bad, 4, 20, 12), std::string("'") + bad + "' refused");
+        // this build: its default split covers FF in whole blocks within the maximum, and the even rule still gives
+        // split_check's slices (card_split.hpp's static asserts hold, or this would not compile)
+        int at = 0;
+        for (int c = 0; c < NCARD; ++c) {
+            check(ff_default_blocks(c) >= 1 && ff_default_blocks(c) <= FF_MAX_BLOCKS, "default split card " + std::to_string(c) + " in range");
+            at += ff_default_blocks(c);
+        }
+        check(at == FF_BLOCKS, "the default split covers FF");
+        check(FF_CARD_MAX == 32 * FF_MAX_BLOCKS && FF_MAX_BLOCKS * 32 <= FF, "FF_CARD_MAX is the maximum's width");
+#ifndef FNX_FF_BLOCKS
+        for (int c = 0; c < NCARD; ++c) check(32 * ff_default_blocks(c) == ff_hi(NCARD, c) - ff_lo(NCARD, c), "even default = ff_lo/ff_hi");
+#endif
+        if (NCARD == 4 && FF_BLOCKS == 20 && FF_MAX_BLOCKS >= 9)   // Flash-Next on four cards (the 27B's maximum is the even 5)
+            for (const char* s : {"7,7,3,3", "8,8,2,2", "9,9,1,1"}) {
+                const auto b = parse_ff_blocks(s, NCARD, FF_BLOCKS, FF_MAX_BLOCKS);   // what Model::pick_ff_split takes
+                int lo = 0;
+                for (int c = 0; c < NCARD; ++c) {
+                    check(32 * b[(size_t) c] <= FF_CARD_MAX, std::string(s) + ": card " + std::to_string(c) + " under FF_CARD_MAX");
+                    lo += 32 * b[(size_t) c];
+                }
+                check(lo == FF, std::string(s) + " covers FF");
+            }
+    }
+    // 2. the box. Bytes from tools/split_plan on the GGUFs' headers: UD-IQ4_XS's routed experts 2881.9 MiB a block,
+    // UD-Q4_K_XL's 3672.5; a block's other bytes the shared expert (10.2 / 12.0), the draft layer's Q4_0 experts (67.5)
+    // and the prompt path's buffers (13.7); the dense weights a card 1685 / 1847 MiB
+    {
+        const SplitBudget xs = v100_box(1685, 2881.9, 10.2 + 67.5 + 13.7);   // FNX_EXPERT_RAM_GIB=0
+        const SplitChoice ch = choose_ff_split(xs);
+        show("UD-IQ4_XS, every expert in VRAM", xs, ch);
+        check(ch.fits, "XS fits in VRAM");
+        check(ch.blocks == std::vector<int>({7, 7, 3, 3}), "XS: 7,7,3,3 (8,8,2,2 fits too, its largest count is more), got " + blocks_str(ch.blocks));
+        // the 16 GB cards' room: 15860 - 4485 - 3 x 2973.3 - 512 = 1943 MiB, the own pool ~2429 pages
+        check(std::fabs(ch.room[2] / MiB - 1943.1) < 2 && std::fabs(ch.room[0] / MiB - 6400.1) < 2, "XS rooms");
+        // the same at FNX_EXPERT_RAM_GIB=3 (3 GiB of 56.3 out of VRAM): still 7,7,3,3
+        const SplitChoice ch3 = choose_ff_split(v100_box(1685, 2881.9 * (1 - 3.0 / 56.29), 91.4));
+        check(ch3.fits && ch3.blocks == std::vector<int>({7, 7, 3, 3}), "XS at 3 GiB in RAM: 7,7,3,3, got " + blocks_str(ch3.blocks));
+
+        const SplitBudget xl = v100_box(1847, 3672.5, 12.0 + 67.5 + 13.7);
+        const SplitChoice cl = choose_ff_split(xl);
+        show("UD-Q4_K_XL, every expert in VRAM", xl, cl);
+        check(!cl.fits, "XL does not fit in VRAM");
+        check(cl.blocks == std::vector<int>({7, 7, 3, 3}), "XL: in proportion 7,7,3,3, got " + blocks_str(cl.blocks));
+        check(cl.room[2] < cl.room[0] && cl.room[0] < xl.kv_min, "XL: every card short of the K/V's minimum, the 16 GB ones most");
+        const SplitChoice cl3 = choose_ff_split(v100_box(1847, 3672.5 * (1 - 3.0 / 71.73), 93.2));
+        show("UD-Q4_K_XL, 3 GiB in RAM", v100_box(1847, 3672.5 * (1 - 3.0 / 71.73), 93.2), cl3);
+        check(!cl3.fits && cl3.blocks == std::vector<int>({7, 7, 3, 3}), "XL at 3 GiB in RAM: 7,7,3,3, got " + blocks_str(cl3.blocks));
+    }
+    // 3. edges
+    {
+        SplitBudget b;
+        b.avail.assign(4, 20000 * MiB);
+        b.fixed.assign(4, 3000 * MiB);
+        b.block_experts = 2000 * MiB;
+        b.block_other = 100 * MiB;
+        b.reserve = 512 * MiB;
+        b.kv_min = 1000 * MiB;
+        b.total = 20;
+        b.max_blocks = 12;
+        const SplitChoice e = choose_ff_split(b);
+        check(e.fits && e.blocks == std::vector<int>({5, 5, 5, 5}), "equal cards: 5,5,5,5, got " + blocks_str(e.blocks));
+        // three cards, 20 blocks: 7,7,6 (the largest 7 either way; the even rule's order)
+        SplitBudget t = b;
+        t.avail.assign(3, 20000 * MiB);
+        t.fixed.assign(3, 3000 * MiB);
+        const SplitChoice e3 = choose_ff_split(t);
+        check(e3.fits && e3.blocks == std::vector<int>({7, 7, 6}), "three equal cards: 7,7,6, got " + blocks_str(e3.blocks));
+        // one card with more: the tie at the smallest largest count goes to the most room on the tightest card
+        SplitBudget u = b;
+        u.avail = {24000 * MiB, 20000 * MiB, 20000 * MiB, 20000 * MiB};
+        const SplitChoice eu = choose_ff_split(u);
+        check(eu.fits && eu.blocks == std::vector<int>({5, 5, 5, 5}), "a bigger card 0: still 5,5,5,5 (max 5), got " + blocks_str(eu.blocks));
+        // nothing fits: proportional, every card at least one
+        SplitBudget s = b;
+        s.avail = {9000 * MiB, 9000 * MiB, 4000 * MiB, 4000 * MiB};
+        const SplitChoice es = choose_ff_split(s);
+        int sum = 0;
+        for (int x : es.blocks) sum += x, check(x >= 1 && x <= 12, "short: every card 1 to 12");
+        check(!es.fits && sum == 20, "short: 20 blocks, got " + blocks_str(es.blocks));
+        check(es.blocks == std::vector<int>({9, 9, 1, 1}), "short: cards 2, 3 with no room keep one, got " + blocks_str(es.blocks));
+        // the maximum binds: one huge card cannot take more than max_blocks
+        SplitBudget m = b;
+        m.avail = {200000 * MiB, 9000 * MiB, 9000 * MiB, 9000 * MiB};
+        m.max_blocks = 9;
+        const SplitChoice em = choose_ff_split(m);
+        for (int x : em.blocks) check(x <= 9, "max 9 holds, got " + blocks_str(em.blocks));
+        bool threw = false;
+        try {
+            SplitBudget z = b;
+            z.max_blocks = 4;   // 4 cards x 4 < 20
+            choose_ff_split(z);
+        } catch (const std::exception&) {
+            threw = true;
+        }
+        check(threw, "no split under the maximum: refused");
+    }
+    if (fails) {
+        std::printf("%d failed\n", fails);
+        return 1;
+    }
+    std::printf("ff_split_test: all passed (NCARD %d, FF blocks %d, default %s, max %d)\n", NCARD, FF_BLOCKS,
+                [] {
+                    std::vector<int> d;
+                    for (int c = 0; c < NCARD; ++c) d.push_back(ff_default_blocks(c));
+                    return blocks_str(d);
+                }().c_str(),
+                FF_MAX_BLOCKS);
+    return 0;
+}

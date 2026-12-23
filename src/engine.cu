@@ -289,7 +289,8 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
     // the prompt path's buffers now, so the arena below is sized from what is left after them
     prefill_alloc();
     // FNX_ARENA: the pool's own pages are those, or as many as every card's free VRAM holds beside the arena pool's
-    // slots and FNX_ARENA_RESERVE_MIB, or FNX_ARENA_BASE_PAGES; the slots follow the own pages in the same allocation,
+    // slots and FNX_ARENA_RESERVE_MIB (FNX_ARENA_OWN_CAP=vram, or cards of unequal VRAM: that many, past the context's and
+    // the lanes' blocks too), or FNX_ARENA_BASE_PAGES; the slots follow the own pages in the same allocation,
     // and the pool grows into them (lent coldest first) up to where every card keeps 2 MAXT TOPK slots. The buffers
     // above and the draft layer (an Mtp is made before its Engine) are already allocated, so the reserve is only what
     // comes later: the window graphs captured at first use (with batched drafts a verify graph per row total), cuBLAS's
@@ -305,6 +306,7 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
         for (int round = 0;; ++round) {
             int more = 0;
             size_t short_mib = 0;
+            std::vector<int> more_c(NCARD, 0);   // each card's own: a card with room keeps its experts
             for (int c = 0; c < NCARD; ++c) {
                 const ExpertCache& ec = m.cards[c].ec;
                 if (ec.arena_pool < 0) throw std::runtime_error("FNX_ARENA: card " + std::to_string(c) + " has no arena pool");
@@ -315,20 +317,36 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
                              need = (size_t) ec.n[ec.arena_pool] * sb + reserve + (size_t) (extra_pages + 1) * kvp_page(c) * sizeof(uint16_t) +
                                     2 * pf_stage_bytes(c);
                 if (fr < need) {   // 256 MiB more than short, so the next engine's few MiB of drift place nothing again
-                    more = std::max(more, (int) ((need - fr + (256u << 20) + sb - 1) / sb));
+                    more_c[(size_t) c] = (int) ((need - fr + (256u << 20) + sb - 1) / sb);
+                    more = std::max(more, more_c[(size_t) c]);
                     short_mib = std::max(short_mib, (need - fr) >> 20);
                 }
             }
             if (!more) break;
             if (round == 8) throw std::runtime_error("FNX_ARENA: VRAM still short after placing the experts again 8 times");
             // two 32 GB cards are short by design; on three or more the experts fit unless something else holds VRAM
-            std::fprintf(stderr, "fnx: VRAM short by %zu MiB on a card%s: %d more of the coldest experts to RAM\n", short_mib,
-                         NCARD >= 3 ? " (another process on it?)" : "", more);
+            const char* const other = NCARD >= 3 ? " (another process on it?)" : "";
+            if (m.uneven()) {   // each card its own
+                std::string which;
+                for (int c = 0; c < NCARD; ++c)
+                    if (more_c[(size_t) c]) which += (which.empty() ? "" : ", ") + std::to_string(c) + " (" + std::to_string(more_c[(size_t) c]) + ")";
+                std::fprintf(stderr, "fnx: VRAM short by %zu MiB on a card%s: more of the coldest experts to RAM on card(s) %s\n", short_mib, other,
+                             which.c_str());
+            } else {
+                more_c.assign(NCARD, more);
+                std::fprintf(stderr, "fnx: VRAM short by %zu MiB on a card%s: %d more of the coldest experts to RAM\n", short_mib, other, more);
+            }
             m.free_experts();
-            m.ram_extra += more;
+            for (int c = 0; c < NCARD; ++c) m.ram_extra[(size_t) c] += more_c[(size_t) c];
             m.place_experts();
         }
         prefill_stages();
+        // the own pool stops at the context's pages and the lanes' blocks (ctx, the default), or is every page the tightest
+        // card holds past its slots and the reserve (vram, the default for cards of unequal VRAM)
+        const char* own_cap = std::getenv("FNX_ARENA_OWN_CAP");
+        if (own_cap && std::strcmp(own_cap, "ctx") && std::strcmp(own_cap, "vram"))
+            throw std::runtime_error(std::string("FNX_ARENA_OWN_CAP: ctx or vram, not '") + own_cap + "'");
+        if (own_cap ? !std::strcmp(own_cap, "vram") : m.uneven()) n_pages = INT32_MAX;
         for (int c = 0; c < NCARD; ++c) {
             const ExpertCache& ec = m.cards[c].ec;
             if (ec.arena_pool < 0) throw std::runtime_error("FNX_ARENA: card " + std::to_string(c) + " has no arena pool");
@@ -420,8 +438,10 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
                           (double) ec.n[p] * ec.slot_bytes[p] / (1ull << 30));
             per += buf;
         }
-        std::fprintf(stderr, "fnx: arena: the K/V pool's own %d pages (%d positions), up to %d (%d positions) by lending the slots of %s\n",
-                     arena_base_, arena_base_ * KVP_POS, arena_cap_, arena_cap_ * KVP_POS, per.c_str());
+        char split[96] = "";
+        if (m_.split_pages >= 0) std::snprintf(split, sizeof split, " (the auto FF split expected ~%d)", m_.split_pages);
+        std::fprintf(stderr, "fnx: arena: the K/V pool's own %d pages (%d positions)%s, up to %d (%d positions) by lending the slots of %s\n",
+                     arena_base_, arena_base_ * KVP_POS, split, arena_cap_, arena_cap_ * KVP_POS, per.c_str());
     }
     if (std::getenv("FNX_RING_TAG_START")) {
         const long long v = env_int("FNX_RING_TAG_START", 0);

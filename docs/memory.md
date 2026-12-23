@@ -15,7 +15,9 @@ The arena is on unless something turns it off: `serve/sfnx-fnx.json` (Flash-Next
   one allocation with the K/V pool, right above the pool's own pages and ordered coldest first by a routing profile
   (`data/expert-routes.bin`).
 - The pool's own pages are as many as the cards' free VRAM holds beside the slots and a reserve, sized after the
-  engine's decode and prompt buffers and the draft layer are allocated. The reserve covers only what comes later — the
+  engine's decode and prompt buffers and the draft layer are allocated (capped at the
+  context's pages and the lanes' blocks unless `FNX_ARENA_OWN_CAP=vram`, the default for cards of unequal VRAM). With `FNX_FF_BLOCKS=auto` the FF split is chosen so that pool keeps at
+  least `FNX_KV_MIN_POSITIONS` (default the context) beside every expert, when some split can. The reserve covers only what comes later — the
   window graphs, cuBLAS's workspaces — 512 MiB ([docs/config.md](config.md)).
 - A card short of even the smallest own pool (another process holding VRAM on it) does not stop the engine: it puts
   that many slots' worth more of the coldest experts in RAM, places them again and says so

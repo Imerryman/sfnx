@@ -343,9 +343,12 @@ private:
     std::vector<int> graph_key(const std::vector<int>& lanes) const;   // a window graph's: the lanes, their tables, cache_live()
     // the expert cache can miss: experts in RAM, or an arena lending (with nothing lent every expert is in a slot and
     // the windows skip the plan and copy)
-    bool cache_live() const {
-        const ExpertCache& ec = m_.cards[0].ec;
-        return ec.n_slots && (!arena_cap_ || !ec.arena_full || arena_w_ > arena_base_);
+    bool cache_live() const {   // any card's: with per-card residency card 0 can hold every expert while others miss
+        for (const CardW& w : m_.cards) {
+            const ExpertCache& ec = w.ec;
+            if (ec.n_slots && (!arena_cap_ || !ec.arena_full || arena_w_ > arena_base_)) return true;
+        }
+        return false;
     }
     void dump_dev(const std::string& name, int layer, const float* p, int T, int n);
     void enqueue(int T, bool dumps);

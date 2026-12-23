@@ -29,6 +29,7 @@
 #include <string>
 #include <vector>
 
+#include "../src/env.hpp"
 #include "../src/model.hpp"
 #include "../src/store.hpp"
 #include "lab_proto.hpp"
@@ -111,6 +112,8 @@ int main(int argc, char** argv) {
         mp = std::make_unique<fnx::Model>(model_path, fnx::Load::ATTACH, &store, &image);
     } else {
         model_path = argv[1];
+        // the engines its commands make: fnx_run's FNX_MAX_CTX and FNX_LANES (an auto FF split budgets for them)
+        fnx::set_split_context((int) fnx::env_int("FNX_MAX_CTX", 4096), (int) fnx::env_int("FNX_LANES", 1), true);
         mp = std::make_unique<fnx::Model>(model_path);
     }
     fnx::Model& m = *mp;
@@ -161,7 +164,7 @@ int main(int argc, char** argv) {
                     if (replace) {
                         const auto tp = std::chrono::steady_clock::now();
                         m.free_experts();
-                        m.ram_extra = 0;   // new settings: an engine finds VRAM short again if it still is
+                        m.ram_extra.assign(fnx::NCARD, 0);   // new settings: an engine finds VRAM short again if it still is
                         m.place_experts();
                         replace = false;
                         std::printf("fnx_lab: experts placed again in %.1f s\n",

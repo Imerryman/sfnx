@@ -4,7 +4,8 @@
 # in a kernel) is replaced by the next command in seconds; the model is loaded again only by `unload` + `start` or a new
 # MODEL. Both run prod's settings, the engine's defaults; variables override them.
 #   tools/lab.sh start [MODEL.gguf] ["-E VAR=value ..."]   the holder if it is not holding MODEL (default: the build's), then a
-#                                                          worker with these variables (kept for its replacements)
+#                                                          worker with these variables (kept for its replacements).
+#                                                          FNX_FF_BLOCKS=a,b,..|auto start ...: the holder's FF split
 #   tools/lab.sh cmd "read 30720"     a fnx_run command, or set/unset VAR (an engine setting: a new worker
 #                                     starts with it, ~seconds; it places the experts by FNX_ARENA and the rest), reload
 #   tools/lab.sh read N [N...]        the first N tokens of ref/long64.bin through the prompt path: time, tok/s, the GPUs
@@ -65,7 +66,10 @@ wait_for() {   # unit log pattern tries (a fifth of a second each)
     echo "$1: no '$3' yet"; tail -5 "$2"; return 1
 }
 hold() {   # model
-    if active fnx-hold && [ "$(cat "$DIR/hold.model" 2> /dev/null)" = "$1" ]; then return 0; fi
+    # the holder slices the experts by its FF split (FNX_FF_BLOCKS from the caller: a list, auto, or unset for the
+    # build's default): another split is another holder, and a worker refuses a split other than its holder's
+    if active fnx-hold && [ "$(cat "$DIR/hold.model" 2> /dev/null)" = "$1" ] &&
+        [ "$(cat "$DIR/hold.split" 2> /dev/null)" = "${FNX_FF_BLOCKS:-}" ]; then return 0; fi
     sudo systemctl stop fnx-lab 2> /dev/null
     # No warm-up read: the loader reads the files at the drive's rate itself (src/gguf.hpp Stager), the pieces in
     # the page cache through it and the rest past it. The estimate: the part not in the page cache at the last cold
@@ -80,11 +84,13 @@ hold() {   # model
     [ "$cold" -gt 1 ] && echo "($cold GB of the model are not in the page cache: ~$(awk -v c="$cold" -v r="$rate" 'BEGIN {printf "%.0f", c / r}') s to read them at $rate GB/s${last:+; the last load: $last})"
     : > "$HLOG"
     echo "$1" > "$DIR/hold.model"
+    echo "${FNX_FF_BLOCKS:-}" > "$DIR/hold.split"
     # the holder runs no kernels and makes no read pool, so it never reads the n-gram table: left on the disk
     # (FNX_NGRAM=disk), each worker places it by its own FNX_NGRAM. Locked here too, Q8's 55 GB beside its NUMA-bound expert copies left card 2's
     # node without room for them ("store: create (1024 MiB at location 5): out of memory"). A caller's FNX_NGRAM wins:
     # on a rotational disk, where disk mode refuses, FNX_NGRAM=ram is the way through
-    unit fnx-hold "$HLOG" -E FNX_NGRAM="${FNX_NGRAM:-disk}" -- "$(pwd)/bin/fnx_hold" "$1" "$SOCK"
+    # shellcheck disable=SC2086
+    unit fnx-hold "$HLOG" -E FNX_NGRAM="${FNX_NGRAM:-disk}" ${FNX_FF_BLOCKS:+-E FNX_FF_BLOCKS=$FNX_FF_BLOCKS} -- "$(pwd)/bin/fnx_hold" "$1" "$SOCK"
     wait_for fnx-hold "$HLOG" "^== holding" 6000 || return 1
     # for the next estimate: the disk rate when the disk gave nearly all of the weights, and how long this load took
     r=$(sed -n 's/.*GB from the disk at \([0-9.]*\) GB\/s.*/\1/p' "$HLOG" | tail -1)

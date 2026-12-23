@@ -46,7 +46,7 @@ MAKEFLAGS += --no-builtin-rules
 .SUFFIXES:
 build: bin/sfnx bin/sfnx-vision
 test-bin: bin/fnx_run bin/batch_test bin/cache_test bin/sample_test bin/gguf_test bin/topk_test bin/sfnx_input_test bin/batch_plan_test \
-          bin/stage_test bin/pf_ring_plan_test bin/rope_test bin/card_check_test bin/ple_test
+          bin/stage_test bin/pf_ring_plan_test bin/rope_test bin/card_check_test bin/ple_test bin/ff_split_test bin/split_plan
 CONFIG ?= $(if $(filter nano,$(FNX_MODEL)),serve/sfnx-nano.json,serve/sfnx.json)
 # The config is checked as the front end checks it before loading anything (front.check_config), so a config it would
 # refuse stops the install rather than a boot; what needs the model (the context against its trained length) the engine
@@ -85,6 +85,23 @@ override FNX_NCARD := $(strip $(FNX_NCARD))
 $(if $(word 2,$(FNX_NCARD)),$(error FNX_NCARD: one value, not '$(FNX_NCARD)'))
 $(if $(filter 2 3 4 6 8,$(FNX_NCARD)),,$(error FNX_NCARD: 2, 3, 4, 6 or 8 (src/card_split.hpp; at most 8 for CUDA's peers a card), not '$(FNX_NCARD)'))
 NVFLAGS += -DFNX_NCARD=$(FNX_NCARD) -DFNX_ARCH=$(ARCH)
+# The experts' FF split is chosen at load (src/ff_split.hpp; FNX_FF_BLOCKS=a,b,.. or auto in the environment). The build
+# sets its default and its widest slice (src/card_split.hpp): FNX_FF_BLOCKS=7,7,3,3 the default split (unset: even),
+# FNX_FF_AUTO=1 auto the default instead, FNX_FF_MAX_BLOCKS=n the widest slice a card may take (unset: the even one, so an uneven split needs it)
+FNX_FF_BLOCKS ?=
+override FNX_FF_BLOCKS := $(strip $(FNX_FF_BLOCKS))
+FNX_FF_AUTO ?=
+override FNX_FF_AUTO := $(strip $(FNX_FF_AUTO))
+$(if $(filter-out 1,$(FNX_FF_AUTO)),$(error FNX_FF_AUTO: 1 or unset, not '$(FNX_FF_AUTO)'))
+$(if $(and $(FNX_FF_AUTO),$(FNX_FF_BLOCKS)),$(error FNX_FF_AUTO=1 and FNX_FF_BLOCKS=$(FNX_FF_BLOCKS): one default split))
+FNX_FF_MAX_BLOCKS ?=
+override FNX_FF_MAX_BLOCKS := $(strip $(FNX_FF_MAX_BLOCKS))
+# nvcc splits option values on commas: escape them (\\, as the recipe shell leaves nvcc \,; the g++ lines below take plain commas)
+comma := ,
+SPLIT_DEFS = $(if $(FNX_FF_MAX_BLOCKS),-DFNX_FF_MAX_BLOCKS=$(FNX_FF_MAX_BLOCKS)) $(if $(FNX_FF_AUTO),-DFNX_FF_AUTO=1)
+NVFLAGS += $(if $(FNX_FF_BLOCKS),-DFNX_FF_BLOCKS=$(subst $(comma),\\$(comma),$(FNX_FF_BLOCKS))) $(SPLIT_DEFS)
+# the CPU tests' flags: the count, the split's settings and the model
+CPU_DEFS = -DFNX_NCARD=$(FNX_NCARD) $(if $(FNX_FF_BLOCKS),-DFNX_FF_BLOCKS=$(FNX_FF_BLOCKS)) $(SPLIT_DEFS) $(MODEL_DEFS)
 # the model (src/model.hpp): 35b (Qwen4-35B-A3B, prod: Flash-Next's architecture at smaller shapes, the same
 # engine), fnx (Qwen3.8-Flash-Next: serve/sfnx-fnx.json and its variants) or 27b (Qwen3.8-27B: src/s27_*,
 # bin/s27_run). build/model holds it as build/ncard holds the count; the 27B is built for two, three or four cards
@@ -130,7 +147,7 @@ nano: $(NANO_BIN) bin/sfnx bin/sfnx-vision bin/fnx_run
 # when their text changes, as a rewritten stamp rebuilds everything. stamp(file,text)
 stamp = $(if $(and $(findstring x$(2)x,x$(file <$(1))x),$(findstring x$(file <$(1))x,x$(2)x)),,$(file >$(1),$(2)))
 $(shell mkdir -p build)
-$(call stamp,build/ncard,$(FNX_NCARD))
+$(call stamp,build/ncard,$(FNX_NCARD) $(FNX_FF_BLOCKS)$(if $(FNX_FF_AUTO), auto)$(if $(FNX_FF_MAX_BLOCKS), max=$(FNX_FF_MAX_BLOCKS)))
 $(call stamp,build/arch,$(ARCH))
 $(call stamp,build/model,$(FNX_MODEL))
 # nvcc's last version line, "none" when there is none: the CPU tests still build, anything CUDA fails at its first nvcc.
@@ -161,13 +178,19 @@ bin/batch_plan_test: tools/batch_plan_test.cpp src/batch_plan.hpp build/model
 	mkdir -p bin && g++-14 -O2 -std=c++17 -Wall $(MODEL_DEFS) -o $@ tools/batch_plan_test.cpp
 # the prompt path's ring plan against the two- and three-card sequences, and every supported count's sum, on the CPU
 bin/pf_ring_plan_test: tools/pf_ring_plan_test.cpp src/moe_schedule.hpp src/pf_ring_plan.hpp src/card_split.hpp src/model.hpp src/gguf.hpp build/ncard build/model
-	mkdir -p bin && g++-14 -O2 -std=c++17 -Wall -DFNX_NCARD=$(FNX_NCARD) $(MODEL_DEFS) -o $@ tools/pf_ring_plan_test.cpp
+	mkdir -p bin && g++-14 -O2 -std=c++17 -Wall $(CPU_DEFS) -o $@ tools/pf_ring_plan_test.cpp
 # YaRN's band, angles and magnitude against ggml's, on the CPU alone
 bin/rope_test: tools/rope_test.cpp src/rope.hpp
 	mkdir -p bin && g++-14 -O2 -std=c++17 -Wall -o $@ tools/rope_test.cpp
 # the start-up card checks against real cards' numbers and sysfs text, on the CPU alone
 bin/card_check_test: tools/card_check_test.cpp src/card_check.hpp src/peer_probe.hpp src/model.hpp src/card_split.hpp src/gguf.hpp build/ncard build/model
-	mkdir -p bin && g++-14 -O2 -std=c++17 -Wall -DFNX_NCARD=$(FNX_NCARD) $(MODEL_DEFS) -o $@ tools/card_check_test.cpp
+	mkdir -p bin && g++-14 -O2 -std=c++17 -Wall $(CPU_DEFS) -o $@ tools/card_check_test.cpp
+# the FF split's rule (src/ff_split.hpp) against the V100 box's numbers, and the split a GGUF would get on given cards
+# (bin/split_plan MODEL.gguf FREE_MIB,...: the budget src/ff_split_gguf.hpp reads, no CUDA), on the CPU alone
+bin/ff_split_test: tools/ff_split_test.cpp src/ff_split.hpp src/card_split.hpp src/model.hpp build/ncard build/model
+	mkdir -p bin && g++-14 -O2 -std=c++17 -Wall $(CPU_DEFS) -o $@ tools/ff_split_test.cpp
+bin/split_plan: tools/split_plan.cpp src/ff_split.hpp src/ff_split_gguf.hpp src/card_split.hpp src/model.hpp src/gguf.cpp src/gguf.hpp src/ple_io.hpp build/ncard build/model
+	mkdir -p bin && g++-14 -O2 -std=c++17 -Wall $(CPU_DEFS) -o $@ tools/split_plan.cpp src/gguf.cpp
 
 # one object per source in build/ (headers tracked by nvcc's own dependency files), so a change recompiles only the
 # objects it touches; every engine program and the lab's library link the same objects (position independent).
@@ -256,7 +279,7 @@ lab: bin/fnx_lab bin/fnx_hold build/libfnx_lab.so
 # (tools/lab_proto.hpp). A new hash names a new stamp file, which rebuilds both objects. A count other than 3 joins the
 # hash (a two-card worker refuses a three-card holder); three cards' hash is the sources' alone, so prod's holder
 # stamp follows only the loader's code
-LOADER_SRC := src/model.cpp src/model.hpp src/ple_io.cpp src/ple_io.hpp src/card_split.hpp src/gguf.cpp src/gguf.hpp src/store.cpp src/store.hpp tools/lab_proto.hpp
+LOADER_SRC := src/model.cpp src/model.hpp src/ple_io.cpp src/ple_io.hpp src/card_split.hpp src/ff_split.hpp src/ff_split_gguf.hpp src/gguf.cpp src/gguf.hpp src/store.cpp src/store.hpp tools/lab_proto.hpp
 $(if $(filter-out $(wildcard $(LOADER_SRC)),$(LOADER_SRC)),$(error loader sources missing: $(filter-out $(wildcard $(LOADER_SRC)),$(LOADER_SRC))))
 LOADER_REV := $(shell { cat $(LOADER_SRC); [ $(FNX_NCARD) = 3 ] || echo ncard $(FNX_NCARD); } | sha1sum | cut -c1-16)
 build/loader_rev.$(LOADER_REV):

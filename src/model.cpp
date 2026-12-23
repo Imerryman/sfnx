@@ -1,6 +1,10 @@
 #include "model.hpp"
 #include "card_check.hpp"
 #include "env.hpp"
+#include "ff_split.hpp"
+#if !FNX_27B
+#include "ff_split_gguf.hpp"
+#endif
 #include "rope_gguf.hpp"
 
 #include "moe_types.hpp"
@@ -1180,6 +1184,8 @@ void Model::choose_residency() {
     if (n == (int) order.size()) throw std::runtime_error("nano: FNX_EXPERT_RAM_GIB=" + std::string(ram_s) + " puts every routed expert in RAM; a window needs slots");
     std::fprintf(stderr, "nano: %d of %zu routed experts (%.1f GiB) in RAM, ranked by %s\n", n, order.size(), moved / (1ull << 30), prof.c_str());
 }
+// the auto FF split's budget (FNX_FF_BLOCKS, src/ff_split.hpp) is the Qwen layers' loader's: Nano's FF split is its plan's
+void set_split_context(int, int, bool) {}
 void Model::place_experts() { throw std::runtime_error("nano: no lab workers (plain loads only)"); }
 void Model::free_experts() { throw std::runtime_error("nano: no lab workers (plain loads only)"); }
 std::string Model::image() const { throw std::runtime_error("nano: no lab holder (plain loads only)"); }
@@ -2131,6 +2137,95 @@ static void plan_16bit(const Gguf& g) {
 }
 #endif
 
+namespace {
+struct SplitContext {
+    int max_ctx = -1, lanes = -1;
+    bool mtp = true;
+} split_ctx;
+std::vector<int> default_ff_blocks() {
+    std::vector<int> b(NCARD);
+    for (int c = 0; c < NCARD; ++c) b[(size_t) c] = ff_default_blocks(c);
+    return b;
+}
+#ifdef FNX_FF_BLOCKS
+const char* const FF_DEFAULT_NAME = "the build's FNX_FF_BLOCKS";
+#else
+const char* const FF_DEFAULT_NAME = "the even split";
+#endif
+}  // namespace
+
+void set_split_context(int max_ctx, int lanes, bool mtp) { split_ctx = {max_ctx, lanes, mtp}; }
+
+bool Model::uneven() const {
+    bool even = true;
+    for (int c = 0; c < NCARD && c < (int) ff_blocks.size(); ++c) even = even && ff_blocks[(size_t) c] == (ff_hi(NCARD, c) - ff_lo(NCARD, c)) / 32;
+    return !even || std::getenv("FNX_FF_BLOCKS") || std::getenv("FNX_EXPERT_RAM_EXTRA");
+}
+
+// The experts' FF split: FNX_FF_BLOCKS=a,b,.. as given, FNX_FF_BLOCKS=auto (or a build with make FNX_FF_AUTO=1 and no
+// FNX_FF_BLOCKS) chosen from each card's free VRAM now, before anything is placed (src/ff_split.hpp's rule, this
+// GGUF's bytes: src/ff_split_gguf.hpp); else the build's default. One line says which and why
+std::vector<int> Model::pick_ff_split(Load how) {
+    const char* env = std::getenv("FNX_FF_BLOCKS");
+    std::string mode = env ? env : "";
+#if FNX_27B
+    (void) how;
+    if (env) throw std::runtime_error("FNX_FF_BLOCKS: the 27B has no routed experts; its dense FF splits evenly");
+    return default_ff_blocks();
+#else
+#ifdef FNX_FF_AUTO
+    if (mode.empty()) mode = "auto";
+#endif
+    if (mode.empty()) {
+        const std::vector<int> d = default_ff_blocks();
+        std::fprintf(stderr, "fnx: FF split %s (%s)\n", blocks_str(d).c_str(), FF_DEFAULT_NAME);
+        return d;
+    }
+    if (mode != "auto") {
+        const std::vector<int> v = parse_ff_blocks(mode, NCARD, FF_BLOCKS, FF_MAX_BLOCKS);
+        std::fprintf(stderr, "fnx: FF split %s (FNX_FF_BLOCKS)\n", blocks_str(v).c_str());
+        return v;
+    }
+    std::vector<double> avail(NCARD);
+    for (int c = 0; c < NCARD; ++c) {
+        ck(cudaSetDevice(c), "cudaSetDevice");
+        size_t fr = 0, tot = 0;
+        ck(cudaMemGetInfo(&fr, &tot), "cudaMemGetInfo");
+        avail[(size_t) c] = (double) fr;
+    }
+    const int max_ctx = split_ctx.max_ctx > 0 ? split_ctx.max_ctx : (int) env_int("FNX_MAX_CTX", 262144);
+    const int lanes = split_ctx.lanes > 0 ? split_ctx.lanes : (int) env_int("FNX_LANES", 1);
+    const SplitEnv se = split_env(max_ctx, lanes, split_ctx.mtp);
+    const SplitCost cost = ff_split_budget(g, avail, se);
+    const SplitChoice ch = choose_ff_split(cost.b);
+    std::string free_s;
+    for (int c = 0; c < NCARD; ++c) free_s += (c ? " / " : "") + std::to_string((long long) (avail[(size_t) c] / 1048576.0));
+    std::fprintf(stderr, "fnx: %s [free %s MiB; a card's fixed %.0f MiB, a block %.0f MiB of experts + %.0f; K/V at least %d pages (%d positions, %d lanes)]\n",
+                 describe_split(cost.b, ch, cost.page_bytes).c_str(), free_s.c_str(), cost.b.fixed[0] / 1048576.0,
+                 cost.b.block_experts / 1048576.0, cost.b.block_other / 1048576.0, cost.kv_min_pages,
+                 (int) (se.kv_min_positions >= 0 ? se.kv_min_positions : max_ctx), se.lanes);
+    if (ch.fits) split_pages = (int) (ch.kv_room() / cost.page_bytes);
+    else if (how == Load::PLAIN) {
+        // short: each card's own share of the coldest experts to RAM up front, so the own pool keeps kv_min (the
+        // arena's VRAM-short rounds keep only the lanes' blocks); an expert's slice here is its average one
+        if ((int) ram_extra.size() != NCARD) ram_extra.assign(NCARD, 0);
+        std::string which;
+        for (int c = 0; c < NCARD; ++c) {
+            const double short_b = cost.b.kv_min - ch.room[(size_t) c] + 64.0 * 1048576.0;
+            if (short_b <= 0) continue;
+            const double slice = cost.experts_full / FF_BLOCKS * ch.blocks[(size_t) c] / ((double) NL * NEXP);
+            const int n = (int) std::min<double>(NL * NEXP, std::ceil(short_b / slice));
+            ram_extra[(size_t) c] += n;
+            which += (which.empty() ? "" : ", ") + std::to_string(c) + " (" + std::to_string(n) + ")";
+        }
+        if (!which.empty())
+            std::fprintf(stderr, "fnx: FF split: more of the coldest experts to RAM for the K/V's %d pages on card(s) %s\n", cost.kv_min_pages,
+                         which.c_str());
+    }
+    return ch.blocks;
+#endif
+}
+
 Model::Model(const std::string& path, Load how, Store* store, const std::string* image) : g(path) {
     // the cards first: reading the embeddings into RAM below takes seconds on a cold cache
     {
@@ -2279,14 +2374,17 @@ Model::Model(const std::string& path, Load how, Store* store, const std::string*
 #endif
     cards.resize(NCARD);
     // key heads per card (their q and k), value heads (numbered s * NKH + k, listed ascending: the order the card's
-    // slices are laid out in) and FF slices, by card_split.hpp's rule
+    // slices are laid out in) by card_split.hpp's rule, and FF slices by the split chosen for this load (a worker takes
+    // the holder's with its tables, restore below)
+    ff_blocks = how == Load::ATTACH ? default_ff_blocks() : pick_ff_split(how);
     int kparts[NCARD][2], ffparts[NCARD][2];
     std::vector<std::vector<int>> vparts(NCARD);
-    for (int c = 0; c < NCARD; ++c) {
+    for (int c = 0, at = 0; c < NCARD; ++c) {
         kparts[c][0] = khead_first(NCARD, c);
         kparts[c][1] = khead_count(NCARD, c);
-        ffparts[c][0] = ff_lo(NCARD, c);
-        ffparts[c][1] = ff_hi(NCARD, c);
+        ffparts[c][0] = at;
+        at += 32 * ff_blocks[(size_t) c];
+        ffparts[c][1] = at;
     }
     for (int v = 0; v < NVH; ++v) vparts[(size_t) vhead_card(NCARD, v)].push_back(v);
     for (int c = 0; c < NCARD; ++c) {
@@ -2350,6 +2448,22 @@ Model::Model(const std::string& path, Load how, Store* store, const std::string*
         if (!image) throw std::runtime_error("fnx: attaching needs the holder's image");
         if (!store) throw std::runtime_error("fnx: attaching needs the store the holder's memory is mapped in");
         restore(*image, *store);
+        // the holder's FF split (its tables are sliced by it): checked as a chosen one is, and against FNX_FF_BLOCKS
+        std::vector<int> held(NCARD);
+        for (int c = 0; c < NCARD; ++c) {
+            const CardW& cw = cards[(size_t) c];
+            if (cw.ff0 != (c ? cards[(size_t) c - 1].ff1 : 0) || cw.ff1 <= cw.ff0 || cw.ff0 % 32 || cw.ff1 % 32 || cw.ff1 - cw.ff0 > FF_CARD_MAX ||
+                (c == NCARD - 1 && cw.ff1 != FF))
+                throw std::runtime_error("fnx: the holder's image has card " + std::to_string(c) + "'s FF slice [" + std::to_string(cw.ff0) + ", " +
+                                         std::to_string(cw.ff1) + "): not a split of " + std::to_string(FF) + " this build takes");
+            held[(size_t) c] = (cw.ff1 - cw.ff0) / 32;
+        }
+        if (const char* want = std::getenv("FNX_FF_BLOCKS"); want && std::string(want) != "auto" &&
+                                                             parse_ff_blocks(want, NCARD, FF_BLOCKS, FF_MAX_BLOCKS) != held)
+            throw std::runtime_error("fnx: FNX_FF_BLOCKS=" + std::string(want) + ", the holder holds the split " + blocks_str(held) +
+                                     ": a new split needs a new holder (FNX_FF_BLOCKS=... tools/lab.sh start)");
+        ff_blocks = held;
+        std::fprintf(stderr, "fnx: FF split %s (the holder's)\n", blocks_str(held).c_str());
         place_experts();
         return;
     }
@@ -2365,7 +2479,8 @@ Model::Model(const std::string& path, Load how, Store* store, const std::string*
     for (int c = 0; c < NCARD; ++c)
         th.emplace_back([&, c] {
             try {
-                load_card(st, cards[c], resident, arena ? &score : nullptr, how == Load::HOLD ? store : nullptr,
+                static const std::vector<std::vector<char>> all_in;   // no ExpertCache
+                load_card(st, cards[c], resident.empty() ? all_in : resident[(size_t) c], arena ? &score : nullptr, how == Load::HOLD ? store : nullptr,
                           how == Load::HOLD || !resident.empty());
             } catch (const std::exception& e) {
                 errs[c] = e.what();
@@ -2439,17 +2554,43 @@ void Model::choose_residency() {
         std::vector<int> order((size_t) NL * NEXP);
         for (int i = 0; i < NL * NEXP; ++i) order[(size_t) i] = i;
         std::stable_sort(order.begin(), order.end(), [&](int a, int b) { return score[(size_t) a] < score[(size_t) b]; });
-        resident.assign(NL, std::vector<char>(NEXP, 1));
-        double moved = 0;
-        int n = 0, extra = 0;
-        for (int i : order) {
-            if (moved >= want && extra++ >= ram_extra) break;
-            resident[(size_t) (i / NEXP)][(size_t) (i % NEXP)] = 0;
-            moved += bytes[(size_t) (i / NEXP)];
-            ++n;
+        if ((int) ram_extra.size() != NCARD) ram_extra.assign(NCARD, 0);
+        if (!ram_extra_env) {   // once: the engine's VRAM-short rounds add to these and place again
+            ram_extra_env = true;
+            // FNX_EXPERT_RAM_EXTRA=a,b,..: that many more of the coldest experts in RAM on each card, beyond
+            // FNX_EXPERT_RAM_GIB - frees each card its own amount of VRAM for the K/V pool (a K/V page costs every card
+            // the same bytes, an expert slot does not), so the pool can be sized up front without emptying the big cards
+            if (const char* ex = std::getenv("FNX_EXPERT_RAM_EXTRA")) {
+                const char* s = ex;
+                for (int c = 0; c < NCARD; ++c) {
+                    char* end = nullptr;
+                    const long v = std::strtol(s, &end, 10);
+                    if (end == s || v < 0 || v > NL * NEXP || (c + 1 < NCARD ? *end != ',' : *end != 0))
+                        throw std::runtime_error(std::string("fnx: FNX_EXPERT_RAM_EXTRA: ") + std::to_string(NCARD) +
+                                                 " comma-separated counts (0 or more), not '" + ex + "'");
+                    ram_extra[(size_t) c] += (int) v;
+                    s = end + 1;
+                }
+            }
         }
-        std::fprintf(stderr, "fnx: %d of %d routed experts (%.1f GiB) in RAM, ranked by %s%s\n", n, NL * NEXP, moved / (1ull << 30), prof,
-                     ram_extra ? (" (" + std::to_string(ram_extra) + " of them because VRAM was short)").c_str() : "");
+        resident.assign(NCARD, std::vector<std::vector<char>>(NL, std::vector<char>(NEXP, 1)));
+        bool same = true;
+        for (int c = 0; c < NCARD; ++c) same = same && ram_extra[(size_t) c] == ram_extra[0];
+        for (int c = 0; c < NCARD; ++c) {
+            double moved = 0;
+            int n = 0, extra = 0;
+            for (int i : order) {
+                if (moved >= want && extra++ >= ram_extra[(size_t) c]) break;
+                resident[(size_t) c][(size_t) (i / NEXP)][(size_t) (i % NEXP)] = 0;
+                moved += bytes[(size_t) (i / NEXP)];
+                ++n;
+            }
+            if (same && c) continue;   // every card the same: one line, as before
+            const std::string who = same ? "" : "card " + std::to_string(c) + ": ";
+            std::fprintf(stderr, "fnx: %s%d of %d routed experts (%.1f GiB) in RAM, ranked by %s%s\n", who.c_str(), n, NL * NEXP,
+                         moved / (1ull << 30), prof,
+                         ram_extra[(size_t) c] ? (" (" + std::to_string(ram_extra[(size_t) c]) + " of them because VRAM was short)").c_str() : "");
+        }
     }
 }
 
@@ -2484,7 +2625,7 @@ void Model::place_experts() {
             }
         } else {
             const std::vector<const char*> hgu = c.ec_host_gu, hdn = c.ec_host_dn;
-            up.expert_cache(resident, hgu, hdn, arena ? &score : nullptr);
+            up.expert_cache(resident[(size_t) (&c - cards.data())], hgu, hdn, arena ? &score : nullptr);
         }
         c.expert_bytes = c.bytes - before;
     });
@@ -2536,7 +2677,7 @@ struct Img {
 template <typename F>
 void card_fields(CardW& c, F f) {
     f(c.vmap), f(c.head_norm), f(c.head_down), f(c.head_up), f(c.out), f(c.ple_key), f(c.ple_value), f(c.ple_norm_key),
-        f(c.ple_norm_query), f(c.ple_norm_conv), f(c.ple_conv), f(c.bytes), f(c.host_bytes);
+        f(c.ple_norm_query), f(c.ple_norm_conv), f(c.ple_conv), f(c.bytes), f(c.host_bytes), f(c.ff0), f(c.ff1);
 }
 #if !FNX_27B   // the 27B has no holder (plain loads only)
 static_assert(sizeof(CardW) == (FNX_35B ? 904 : 936), "CardW changed: put what load_card stores in card_fields, then update this size");

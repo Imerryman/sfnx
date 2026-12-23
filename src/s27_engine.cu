@@ -152,7 +152,7 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
         throw std::runtime_error("FNX_KV8: the 27B keeps its K/V in f16 (llama.cpp's default); int8 K/V is Flash-Next's");
     // Flash-Next's engine settings (experts, the arena, hyper-connections, QSA, its prompt path's knobs): the 27B has none of
     // what they set, so one given is a mistake, not a run of the default
-    for (const char* k : {"FNX_EXPERT_RAM_GIB", "FNX_EXPERT_PROFILE", "FNX_ARENA", "FNX_ARENA_RESERVE_MIB", "FNX_ARENA_BASE_PAGES",
+    for (const char* k : {"FNX_EXPERT_RAM_GIB", "FNX_EXPERT_RAM_EXTRA", "FNX_EXPERT_PROFILE", "FNX_ARENA", "FNX_ARENA_RESERVE_MIB", "FNX_ARENA_BASE_PAGES",
                           "FNX_ARENA_CHURN", "FNX_HC1", "FNX_HC_BAR_WRAP", "FNX_NO_TWIN", "FNX_RING_TAG_START", "FNX_PF_OVERLAP",
                           "FNX_PF_PASS", "FNX_PF_STAGE_ROWS", "FNX_PF_STAGE_MIB", "FNX_PF_RING_SM", "FNX_PF_ATT_PIECES", "FNX_PF_QSA_ROWS",
                           "FNX_PF_ATTN_DEC", "FNX_PF_F16ACC", "FNX_PF_MOE_Q8", "FNX_PF_DRAFT8", "FNX_ROUTE_COUNT", "FNX_ROUTE_TRACE",

@@ -72,6 +72,23 @@ of each expert's FF width, and need at most eight CUDA peers a card. Every layer
 
 K/V is dealt by position (blocks of 4 positions, card j % n) and the vocabulary in ranges of ceil(vocab / n) tokens, the last card's
 shorter, on every count.
+
+**The experts' FF split** (cards of unequal VRAM) is chosen at load, in 32-value blocks a card (Flash-Next: 20 in all;
+a card's count is also its share of the experts' compute). The heads, K/V and vocabulary stay even. One line at load
+says which split and why (`fnx: FF split ...`).
+
+| Setting | Effect |
+| --- | --- |
+| `FNX_FF_BLOCKS=a,b,...` (env) | this split, one count a card, each 1 to the build's maximum, summing to FF / 32 (`7,7,3,3`, `8,8,2,2`) |
+| `FNX_FF_BLOCKS=auto` (env) | chosen from each card's free VRAM before the load ([src/ff_split.hpp](../src/ff_split.hpp)): if some split holds every expert in VRAM beside `FNX_KV_MIN_POSITIONS` of K/V and the reserve, the one with the smallest largest count (then the most K/V room on the tightest card); else counts in proportion to each card's room, and each card puts its own share of the coldest experts in RAM for that K/V. 2 x 32 GB + 2 x 16 GB V100s: 7,7,3,3 for UD-IQ4_XS (fits) and UD-Q4_K_XL (does not). `bin/split_plan MODEL.gguf FREE_MIB,...` prints it on the CPU |
+| `FNX_KV_MIN_POSITIONS=N` | auto: the K/V pool's smallest own pool, in positions (plus the lanes' blocks). Default the context |
+| `FNX_SPLIT_OVERHEAD_MIB=N`, `FNX_SPLIT_BLOCK_MIB=N` | auto's estimates: a card's VRAM past its dense weights (default 2800, calibrated on V100s), and a block's buffers past its weights (default: the prompt path's, ~14 MiB) |
+| `FNX_EXPERT_RAM_EXTRA=a,b,...` | that many more of the coldest experts in RAM on each card, beyond `FNX_EXPERT_RAM_GIB`: each card frees its own amount of VRAM for the K/V pool (0: none) |
+| `make FNX_FF_BLOCKS=a,b,...` | the build's default split (unset: even) |
+| `make FNX_FF_AUTO=1` | auto the default (not with `FNX_FF_BLOCKS`) |
+| `make FNX_FF_MAX_BLOCKS=n` | the widest slice a card may take, what the down kernels' buffers are sized for: default the even split's, so an uneven split needs it (12 takes `7,7,3,3` and `9,9,1,1`); at most FF / 32 less one a card for the others |
+
+A lab holder slices the experts by its split: `FNX_FF_BLOCKS=... tools/lab.sh start`; a worker refuses another split.
 Validating a count: [docs/verification.md](verification.md#other-card-counts).
 
 ## Model
@@ -236,6 +253,7 @@ The ones that change results or are worth knowing. The rest are kernel-level tun
 | `FNX_ARENA=0` | turn the arena off: the pool is fixed and conversations park instead of borrowing expert memory. On unless set — prod sets nothing for it, `serve/sfnx-q8.json` sets 0 |
 | `FNX_ARENA_RESERVE_MIB=N` | VRAM held back for what is allocated after the arena: the window graphs captured at first use, cuBLAS's workspaces, the lanes' page tables. The decode and prompt buffers and the draft layer are allocated before the arena is sized, so they need no share of it. Default 512: those took ~270 MiB a card on three cards and ~340 on two, through one to six lanes with batched drafts and a 114k prompt |
 | `FNX_ARENA_BASE_PAGES=N` | the pool's own pages, fixed — for the checks |
+| `FNX_ARENA_OWN_CAP=ctx` or `vram` | the pool's own pages stop at the context's and the lanes' blocks (`ctx`, the default), or fill the tightest card up to the reserve (`vram`, the default with an uneven FF split, `FNX_FF_BLOCKS` or `FNX_EXPERT_RAM_EXTRA`) |
 | `FNX_EXPERT_RAM_GIB=N` | keep the coldest N GiB of experts in page-locked RAM. Needs `FNX_EXPERT_PROFILE` |
 | `FNX_EXPERT_PROFILE=FILE` | the routing profile ranking expert coldness (`data/expert-routes.bin`; the 35B's `-35b`, Nano's `-nano`) |
 | `FNX_ROUTE_COUNT=1`, `FNX_ROUTE_FILE=FILE` | tally routing to write a profile: decode and prompt picks weighted equally per byte |
