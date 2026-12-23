@@ -377,9 +377,12 @@ class PickSlot(unittest.TestCase):
         self.assertEqual(e._wait_len(chats[0] + said + [T, 1, 2]), 3)               # the reply came back as it was
         self.assertEqual(e._wait_len(chats[0] + [60, T, 1, 2]), 8)                  # ... or in other tokens: from its turn on
         self.assertEqual(e._wait_len(chats[1]), len(chats[1]))                      # another chat as long: all of it
-        e.slot_held[1] = chats[0] + said                                            # a part read waits in its lane now: the cache has it still
-        e.slot_owed = {1: object()}
-        self.assertEqual(e._wait_len(chats[0] + said + [T, 1, 2]), 3)
+        turn = chats[0] + said + [T, 1, 2]
+        e.slot_held[1], e.slot_owed = chats[2][:4_000], {1: object()}               # a part read waits in its lane now: the cache has it still
+        self.assertEqual(e._wait_len(turn), 3)
+        e.slot_held[1] = chats[0] + said + [T, 1]                                   # ... but not where that part goes on from it: it is in that lane alone
+        self.assertEqual(e._wait_len(turn), len(turn))
+        e.slot_held[1], e.slot_owed = [], {}
         # one entry a conversation, its last turn's; as many of them as slots
         e._note_answered(chats[1] + said, None)
         longer = chats[0] + said + [T, 1, 2, 3]

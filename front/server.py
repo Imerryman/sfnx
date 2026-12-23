@@ -1542,7 +1542,12 @@ class StrataEngine:
         run = self._at()
         self._forget_evicted(run)
         with self.slot_cv:                              # (every admission needs it: conversations are compared without it)
-            kept = [h for b, h in enumerate(run.slot_held) if run.slot_owed.get(b, who) is who] + run.answered   # (each a list that is replaced, never changed)
+            kept, theirs = [], []                       # (each a list that is replaced, never changed)
+            for b, h in enumerate(run.slot_held):
+                (kept if run.slot_owed.get(b, who) is who else theirs).append(h)
+            answered = list(run.answered)
+        # (a conversation that such a part read goes on from is in that lane and nowhere else)
+        kept += [h for h in answered if not any(self._held_start(h, part) for part in theirs)]
         return max(1, len(prompt) - max((self._held_start(h, prompt) for h in kept), default=0))
 
     def _note_answered(self, stream: list[int], sampling: dict | None, run=None) -> None:
