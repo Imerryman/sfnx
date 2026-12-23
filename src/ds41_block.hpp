@@ -14,6 +14,13 @@ inline int draft_fast_option() {
     if (v < 0 || v > 2) throw std::runtime_error("FNX_DS41_DRAFT_FAST: 0, 1 or 2");
     return int(v);
 }
+// FNX_DS41_DRAFT_AHEAD=1: a pass's matrices and its chain with a step's loads ahead of its sums, the same drafts. FNX_DS41_DRAFT_TILES=1: its attention on the tensor cores, in half precision
+// as the trunk's: another draft now and then, never another text
+inline bool draft_switch(const char* name) {
+    const auto v = env_int(name, 0);
+    if (v != 0 && v != 1) throw std::runtime_error(std::string(name) + ": 0 or 1");
+    return v == 1;
+}
 class DsBlockSource : public BlockSource {
 public:
     DsBlockSource(const Gguf& ds, const Gguf& main, const DraftPlacement&, int lanes, cudaStream_t stream, bool mx_split = false);

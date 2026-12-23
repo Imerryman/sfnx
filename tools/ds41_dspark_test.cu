@@ -76,10 +76,7 @@ bool check(bool ok, const std::string& what) {
     return ok;
 }
 void cu(cudaError_t e, const char* what) {
-    if (e == cudaSuccess) return;
-    const auto why = std::string(what) + ": " + cudaGetErrorString(e);
-    std::printf("ds41_dspark_test: %s\n", why.c_str());   // (now: thrown out of a recording it would end in a destructor that ends the process)
-    throw std::runtime_error(why);
+    if (e != cudaSuccess) throw std::runtime_error(std::string(what) + ": " + cudaGetErrorString(e));
 }
 // an error against its bar, worst over many values
 struct Bar {
@@ -438,7 +435,6 @@ void test_placement(int owner, int head) {
                                cudaMemcpyDeviceToDevice, head_stream), "trunk taps");
             cu(cudaMemcpyAsync(rows.p, descriptors.p + window * T, count * sizeof(K::DsSeedRow), cudaMemcpyDeviceToDevice, head_stream), "trunk rows");
             remote.seed_from_trunk(count, tap.p, rows.p);
-            remote.join_seed();   // (as the engine does: with FNX_DS41_DRAFT_FAST it is left open until the window's own work is queued)
             cudaGraph_t graph = nullptr;
             cu(cudaStreamEndCapture(head_stream, &graph), "end head capture");
             cu(cudaGraphInstantiate(&windows[window], graph, nullptr, nullptr, 0), "instantiate head graph");
@@ -737,6 +733,25 @@ void test_chain(cudaStream_t st) {
     cu(cudaStreamSynchronize(st), "chain");
     const auto drafts = dd.get((size_t) T);
     const auto cf = dcf.get((size_t) T);
+    // the same with four rows of the table on their way together (DsScratch::ahead): every logit, draft and confidence the same bits, for one, two and all lanes
+    for (const int lanes : {1, 2, 3, L}) {
+        std::vector<float> z[2];
+        std::vector<int> o[2];
+        std::vector<float> c[2];
+        for (const int way : {0, 1}) {
+            cu(cudaMemcpy(s.logits, logits.data(), logits.size() * 4, cudaMemcpyHostToDevice), "logits");
+            cu(cudaMemcpy(s.tok, tok.data(), tok.size() * 4, cudaMemcpyHostToDevice), "tok");
+            cu(cudaDeviceSynchronize(), "chain, both ways");
+            s.ahead = way, s.once = way && lanes == 2;
+            K::dspark_chain(w, lanes, dd.p, dcf.p, s, st);
+            cu(cudaStreamSynchronize(st), "chain, both ways");
+            z[way].resize((size_t) lanes * BLK * VOCAB);
+            cu(cudaMemcpy(z[way].data(), s.logits, z[way].size() * 4, cudaMemcpyDeviceToHost), "logits back");
+            o[way] = dd.get((size_t) lanes * BLK), c[way] = dcf.get((size_t) lanes * BLK);
+        }
+        s.ahead = s.once = false;
+        check(!std::memcmp(z[0].data(), z[1].data(), z[0].size() * 4) && o[0] == o[1] && !std::memcmp(c[0].data(), c[1].data(), c[0].size() * 4), "chain with loads ahead, " + std::to_string(lanes) + " lanes: other bits");
+    }
     Bar cb("chain confidence (h part given)");
     int ties = 0;
     for (int l = 0; l < L; ++l) {

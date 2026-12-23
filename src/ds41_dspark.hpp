@@ -118,6 +118,9 @@ struct DsScratch {
     // the seed
     void *tq = nullptr, *mq = nullptr;
     float *m = nullptr, *skv = nullptr;
+    bool ahead = false;   // the matrices and the chain with a step's loads ahead of its sums (FNX_DS41_DRAFT_AHEAD): the same bits
+    bool once = false;    // ... and their weights read once (ds41_weights.cuh)
+    bool tiles = false;   // the attention on the tensor cores as the trunk's (FNX_DS41_DRAFT_TILES): not the same bits, so other drafts now and then, and never another text
 };
 size_t dspark_scratch_bytes(int nvocab = VOCAB);
 DsScratch dspark_scratch(void* base, int nvocab = VOCAB);
