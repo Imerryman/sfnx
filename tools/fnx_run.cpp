@@ -40,6 +40,9 @@
 #include "batch_check.hpp"
 #include "ref_tokens.hpp"
 #include "../src/env.hpp"
+#if FNX_NANO
+#include "../src/nano_kernels.hpp"
+#endif
 
 // the draft layer's runtime: Flash-Next's files, or the 27B's and the 35B's own layer in their GGUF (Mtp's "nextn")
 #if FNX_27B || FNX_35B
@@ -1014,10 +1017,15 @@ static bool args_ok(int argc, char** argv) {
     const bool plain = mode == "check" || mode == "gen" || mode == "rows" || mode == "bench" || mode == "bench_step" || mode == "mtp" ||
                        mode == "spec" || mode == "logits" || mode == "lanes_greedy" || mode == "prompt";
 #if FNX_NANO
+    if ((mode == "prompt_mtp" || mode == "check_mtp") && argc >= 6) return true;
+    if (mode == "cache_replay" && (argc == 5 || (argc == 6 && (std::string(argv[5]) == "pair" || std::string(argv[5]) == "compare")))) return true;
+    if (mode == "check_cache" && argc == 5) return true;
+    if (mode == "kv_probe" && argc == 6) return true;
+    if ((mode == "check_hybrid" || mode == "check_mix" || mode == "check_drafts") && argc == 5) return true;
     // the lab modes read Flash-Next's prompts, draft vocabulary, stop tokens and references
     if (lab_mode(mode) && mode != "compare") {
         std::fprintf(stderr, "fnx_run: %s is Flash-Next's (its prompts, draft vocabulary, stop tokens and references); a Nano build "
-                             "runs check, gen, rows, bench, bench_step, mtp, spec, logits, lanes_greedy, prompt and compare\n",
+                             "runs check, gen, rows, bench, bench_step, mtp, spec, logits, lanes_greedy, prompt, prompt_mtp, check_mtp, check_drafts, check_mix, check_hybrid, kv_probe, check_cache, cache_replay and compare\n",
                      mode.c_str());
         return false;
     }
@@ -1027,10 +1035,48 @@ static bool args_ok(int argc, char** argv) {
                "  check REF.bin OUT.bin [W] | gen REF.bin N | rows REF.bin T N | bench REF.bin T N | bench_step REF.bin L N C [step]\n"
                "  mtp RT_DIR REF.bin N K [VOCAB [LK]] | spec REF.bin GEN.txt K [BAD%] | logits PROMPT.bin CONT.lgr T OUT.lgr\n"
                "  lanes_greedy REF.bin L N | prompt REF.bin N [N...]\n"
+#if FNX_NANO
+               "  cache_replay TRACE MTP.gguf [pair|compare] | check_cache REF.bin MTP.gguf\n"
+               "  kv_probe REF.bin MTP.gguf OUT | check_drafts REF.bin MTP.gguf | check_hybrid REF.bin MTP.gguf | check_mix REF.bin MTP.gguf\n"
+               "  prompt_mtp REF.bin MTP.gguf N [N...] | check_mtp REF.bin MTP.gguf N [N...]\n"
+#endif
                "  exact [NAME] | read N [N...] | decode [N] [K] [LK] [SAMPLES] | bdecode [LANES] [N] [PROMPTS] | cache2 | batch [GEN] | compare REF.lgr OTHER.lgr\n",
                stderr);
     return false;
 }
+
+
+#if FNX_NANO
+#include "nano_draft_check.hpp"
+#include "nano_mix_check.hpp"
+#include "nano_hybrid_check.hpp"
+#include "cache_replay.hpp"
+// Nano's saved state ends in whole pages through position n inclusive. Compare just the live draft cells,
+// including the indexer keys. The last page may have unused rows or even be wholly empty.
+namespace fnx {
+void check_draft_cache(Engine& e, const std::vector<int>& p, int after) {
+    const int n = (int) p.size();
+    e.reset();
+    e.prefill(p, after);
+    const auto fast = e.save_state(true);
+    e.reset();
+    e.nano_prefill(p, after, true);
+    const auto ref = e.save_state(true);
+    const size_t pages = (size_t) (n / NANO_PP + 1) * nano_page() * sizeof(uint16_t);
+    for (int c = 0; c < NCARD; ++c) {
+        if (!nano_owns(NANO_SLOTS - 1, c)) continue;
+        if (fast->bytes[c] != ref->bytes[c] || fast->bytes[c] < pages) throw std::runtime_error("check_mtp: saved state size");
+        for (int t = 0; t < n; ++t) {
+            const size_t cell = (size_t) (t / NANO_PP) * nano_page() + (nano_split() ? NANO_LOCAL - 1 : NANO_SLOTS - 1) * NANO_SLOT + (t % NANO_PP) * NANO_KVW;
+            const size_t off = fast->bytes[c] - pages + cell * sizeof(uint16_t);
+            if (std::memcmp((char*) fast->host[c] + off, (char*) ref->host[c] + off, NANO_KVW * sizeof(uint16_t)))
+                throw std::runtime_error("check_mtp: draft cache differs on card " + std::to_string(c) + " at row " + std::to_string(t));
+        }
+    }
+    std::printf("check_mtp: %d rows on %d owners identical\n", n, nano_split() ? 1 : NCARD);
+}
+}  // namespace fnx
+#endif
 
 extern "C" int fnx_run_cmd(fnx::Model* model, int argc, char** argv) {
     if (!model || !args_ok(argc, argv)) return 2;
@@ -1039,10 +1085,108 @@ extern "C" int fnx_run_cmd(fnx::Model* model, int argc, char** argv) {
     fnx::Model& m = *model;
 
     // FNX_MAX_CTX: the context the engine allocates for (default 4096); FNX_LANES: lanes the K/V pool has room for
-    std::optional<fnx::Mtp> mtp_mode;   // mode mtp's draft layer, made before the engine
+    std::optional<fnx::Mtp> mtp_mode;   // the draft layer, made before the engine
     if (mode == "mtp" && argc >= 7) mtp_mode.emplace(m, argv[3], argc > 7 ? argv[7] : "");
+#if FNX_NANO
+    if (mode == "prompt_mtp" || mode == "check_mtp" || mode == "check_drafts" || mode == "check_mix" || mode == "check_hybrid" || mode == "kv_probe" ||
+        mode == "check_cache" || mode == "cache_replay") mtp_mode.emplace(m, argv[4], "");
+#endif
     fnx::Engine e(m, (int) fnx::env_int("FNX_MAX_CTX", 4096),
                   (int) fnx::env_int("FNX_LANES", 1));
+#if FNX_NANO
+    if (mode == "check_hybrid") {
+        fnx::check_hybrid(e, *mtp_mode, ref_tokens(argv[3]));
+        return 0;
+    }
+    if (mode == "kv_probe") {
+        e.mtp_attach(*mtp_mode);
+        const auto tokens = ref_tokens(argv[3]);
+        if (tokens.empty() || e.max_ctx() < 33000) throw std::runtime_error("kv_probe needs tokens and FNX_MAX_CTX >= 33000");
+        std::ofstream file;
+        file.exceptions(std::ios::failbit | std::ios::badbit);
+        file.open(argv[5], std::ios::binary);
+        auto write = [&](auto value) { file.write(reinterpret_cast<const char*>(&value), sizeof(value)); };
+        for (int n : {17, 2049, 8192, 32768}) {
+            std::vector<int> p;
+            for (int i = 0; i <= n; ++i) p.push_back(tokens[i % tokens.size()]);
+            int token = p.back();
+            p.pop_back();
+            e.reset();
+            const auto start = std::chrono::steady_clock::now();
+            e.prefill(p, token);
+            sync_cards();
+            const auto read = std::chrono::steady_clock::now();
+            for (int k = 0; k < 4; ++k) {
+                auto out = e.window({token});
+                for (float v : e.last_logits(1)) write(v);
+                e.draft(1, true, 0, out, e.pos() - 1, nullptr, true);
+                if (e.last_draft_cands.empty()) throw std::runtime_error("kv_probe: no draft candidates");
+                for (auto v : e.last_draft_cands) {
+                    write(v.first);
+                    write(v.second);
+                }
+                token = out.front();
+            }
+            const auto t = std::chrono::steady_clock::now();
+            for (int k = 0; k < 64; ++k) token = e.window({token}).front();
+            sync_cards();
+            std::printf("kv_probe %d: %.1f prompt tok/s, %.1f single-row tok/s\n", n,
+                        n / std::chrono::duration<double>(read - start).count(),
+                        64 / std::chrono::duration<double>(std::chrono::steady_clock::now() - t).count());
+        }
+        // Exercise both sides of short-window specializations, including every
+        // draft shape. Keep the single-row probe above as a comparable prefix.
+        e.reset();
+        e.prefill(tokens, tokens.front());
+        int next = tokens.front();
+        for (int rows = 1; rows <= fnx::MAXT; ++rows) {
+            std::vector<int> w(rows, next);
+            for (int r = 1; r < rows; ++r) w[r] = tokens[(e.pos() + r) % tokens.size()];
+            next = e.window(w).back();
+            const auto logits = e.last_logits(rows);
+            file.write(reinterpret_cast<const char*>(logits.data()), logits.size() * sizeof(float));
+            w.erase(w.begin());
+            w.push_back(next);
+            e.draft(rows, true, 0, w, e.pos() - rows, nullptr, true);
+            if (e.last_draft_cands.empty()) throw std::runtime_error("kv_probe: missing window draft candidates");
+            for (auto v : e.last_draft_cands) {
+                write(v.first);
+                write(v.second);
+            }
+        }
+        file.close();
+        fnx::check_draft_cache(e, tokens, tokens.front());
+        e.reset();
+        return 0;
+    }
+    if (mode == "check_cache") {
+        e.mtp_attach(*mtp_mode);
+        fnx::check_cache(e, ref_tokens(argv[3]));
+        return 0;
+    }
+    if (mode == "cache_replay") {
+        e.mtp_attach(*mtp_mode);
+        e.warm_graphs();
+        const bool compare = argc == 6 && std::string(argv[5]) == "compare";
+        Lgr baseline;
+        for (auto [policy, step] : {std::pair<int, int>{0, 0}, {1, 0}, {2, 0}, {0, 8192}, {1, 8192}}) {
+            Lgr result;
+            fnx::cache_replay(e, argv[3], m.vocab, policy, step, compare ? &result : nullptr);
+            if (compare && !policy) baseline = std::move(result);
+            else if (compare) std::printf("rolling vs baseline: %s\n", lgr_compare(baseline, result).str().c_str());
+            if (argc == 6 && policy == 1) break;
+        }
+        return 0;
+    }
+    if (mode == "check_mix") {
+        fnx::check_nano_mix(e, *mtp_mode, ref_tokens(argv[3]));
+        return 0;
+    }
+    if (mode == "check_drafts") {
+        fnx::check_nano_drafts(e, *mtp_mode, ref_tokens(argv[3]));
+        return 0;
+    }
+#endif
     if (mode == "logits") {
         if (argc < 7) { std::fprintf(stderr, "logits needs PROMPT.bin CONT.lgr T OUT.lgr\n"); return 2; }
         return run_logits(m, e, argv[3], argv[4], std::atoi(argv[5]), argv[6],
@@ -1410,20 +1554,31 @@ extern "C" int fnx_run_cmd(fnx::Model* model, int argc, char** argv) {
         stats(gpu, gm, gt);
         std::printf("bench %d windows of %d rows: wall median %.3f trimmed %.3f ms, gpu median %.3f trimmed %.3f ms\n", n - 1, T, wm, wt,
                     gm, gt);
-    } else if (mode == "prompt") {   // cold reads of N tokens (REF.bin's, cycled to length) on one engine, reset between
+    } else if (mode == "prompt" || mode == "prompt_mtp" || mode == "check_mtp") {   // cold reads of N tokens (REF.bin's, cycled to length), reset between
+        if (mtp_mode) e.mtp_attach(*mtp_mode);
         if (argc < 5) { std::fprintf(stderr, "prompt needs N [N...]\n"); return 2; }
-        for (int i = 4; i < argc; ++i) {
-            const int n = std::atoi(argv[i]);
-            if (n < 1 || n >= e.max_ctx()) {
+        for (int i = mtp_mode ? 5 : 4; i < argc; ++i) {
+            long long count;
+            if (!fnx::parse_whole(argv[i], count) || count < 1 || count >= e.max_ctx()) {
                 std::fprintf(stderr, "prompt: N in 1..%d (FNX_MAX_CTX sets the context)\n", e.max_ctx() - 1);
                 return 2;
             }
+            const int n = (int) count;
             std::vector<int> p((size_t) n);
-            for (int t = 0; t < n; ++t) p[(size_t) t] = toks[(size_t) t % toks.size()];
+            // reset releases pages without clearing them. Vary the check's prefix so stale cells cannot replay the last prompt.
+            const size_t start = mode == "check_mtp" ? (size_t) (i - 5) : 0;
+            for (int t = 0; t < n; ++t) p[(size_t) t] = toks[(start + t) % toks.size()];
+            const int after = mtp_mode ? toks[(start + n) % toks.size()] : -1;
+#if FNX_NANO
+            if (mode == "check_mtp") {
+                fnx::check_draft_cache(e, p, after);
+                continue;
+            }
+#endif
             e.reset();
             sync_cards();
             const auto t0 = std::chrono::steady_clock::now();
-            e.prefill(p);
+            e.prefill(p, after);
             sync_cards();
             const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
             std::printf("prompt of %d tokens: %.0f ms, %.0f tok/s\n", n, s * 1000, n / s);
