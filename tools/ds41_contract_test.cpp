@@ -910,6 +910,15 @@ void bulk_plan() {
     refuse([&] { with("2048", nullptr, nullptr); });   // (beside nothing)
     unsetenv("FNX_DS41_BULK_BESIDE_FROM"), setenv("FNX_DS41_BULK_BESIDE", "8", 1);
     expect(!with("2048", nullptr, nullptr).beside_from, "beside every read, if nothing is said");
+    unsetenv("FNX_DS41_BULK_BESIDE");
+    // a value out of its range is refused where what it belongs to is off, too
+    const std::pair<const char*, const char*> wrongs[] = {{"FNX_DS41_BULK_BESIDE_FROM", "-1"}, {"FNX_DS41_BULK_BESIDE", "385"}, {"FNX_DS41_BULK_QUICK", "8"}, {"FNX_DS41_BULK_SKIP", "3"},
+                                                          {"FNX_DS41_BULK_AT_ONCE", "3"}, {"FNX_DS41_BULK_CPU_US", "x"}, {"FNX_DS41_BULK_SHARED_PCT", "0"}, {"FNX_DS41_ADAPT_LEAD", "65"},
+                                                          {"FNX_DS41_ADAPT_SWAPS", "0"}, {"FNX_DS41_ADAPT_BACKED", "385"}};
+    const auto off = [&] { with(nullptr, nullptr, nullptr), bulk_share_option(false), adapt_option(true, true, true); };
+    off();
+    for (const auto& [name, value] : wrongs) setenv(name, value, 1), refuse(off), unsetenv(name);
+    setenv("FNX_DS41_BULK_BESIDE", "8", 1);
     expect(with("2048", nullptr, nullptr).beside == 8 && with(nullptr, nullptr, nullptr).beside == 0, "a read beside windows");
     unsetenv("FNX_DS41_BULK_BESIDE");
     for (int n : {1, 7, 8, 9, 61, 200})   // the CPU's experts in pieces: each in one, none much larger than asked for unless there is no room for more
@@ -1415,17 +1424,8 @@ void errand() {
 // FNX_DS41_HOST_CPUS: threads that nothing has pinned go to its CPUs, a pinned one stays, and unset again they are back
 // The profile that is served (serve/sfnx-ds41.json), taken by what the engine and the server read their settings with, in a process of its own: only the front
 // end's keys used to be checked, and it started no engine. (Six cards, eight by the same settings; four have no pool to serve from.)
-void served_profile() {
-    if (fnx::NCARD < 6) return;
-    std::ifstream file(std::string(FNX_DIR) + "/serve/sfnx-ds41.json");
-    const std::string all((std::istreambuf_iterator<char>(file)), {});
-    const size_t from = all.find("\"env\""), to = all.find('}', from);
-    std::vector<std::pair<std::string, std::string>> env;
-    if (from != std::string::npos && to != std::string::npos) {
-        const std::string text = all.substr(from + 5, to - from - 5);
-        const std::regex pair("\"([A-Z0-9_]+)\"\\s*:\\s*\"([^\"]*)\"");
-        for (std::sregex_iterator i(text.begin(), text.end(), pair), end; i != end; ++i) env.emplace_back((*i)[1], (*i)[2]);
-    }
+// Whether an engine starts with these settings alone, as far as that can be said without a card or a file.
+bool starts(const std::vector<std::pair<std::string, std::string>>& env, bool say) {
     std::fflush(stdout);
     const pid_t child = fork();
     if (!child) {
@@ -1437,22 +1437,44 @@ void served_profile() {
         const char* wrong = nullptr;
         try {
             const auto o = load_options(0);
-            if (!o.cpu_pool || !o.adapt.swaps || !o.bulk.rows || !o.split || !o.compact || fnx::nstages() != 2) wrong = "is not the fast one";
+            if (!o.cpu_pool || !o.adapt.swaps || !o.bulk.rows || !o.split || !o.compact || o.drafter < 0 || fnx::nstages() != 2) wrong = "is not the fast one";
             const bool pair = paired_server_option();
             if (!server_pipe_option(pair, fnx::nstages(), fnx::windows_at_once()) || !server_slots_option()) wrong = "does not keep every stream in a slot, two groups at once";
             server_prompt_pairs_option(o.pipeline && o.prompt_rows == WIDE_PROMPT, false, admission_stride(pair));
             bulk_share_option(o.bulk.rows > 0), solo_routes_option(o.cpu_pool), reserve_option();
             if (fnx::batch_drafts_option(std::getenv("FNX_BATCH_DRAFTS")) != fnx::BatchDrafts::block || !std::getenv("FNX_DSPARK")) wrong = "has no block drafts";
         } catch (const std::exception& e) {
-            std::printf("serve/sfnx-ds41.json: %s\n", e.what());
+            if (say) std::printf("serve/sfnx-ds41.json: %s\n", e.what());
             wrong = "is refused";
         }
-        if (wrong) std::printf("serve/sfnx-ds41.json: the served profile %s\n", wrong);
+        if (wrong && say) std::printf("serve/sfnx-ds41.json: the served profile %s\n", wrong);
         std::fflush(stdout), _exit(wrong != nullptr);
     }
     int status = -1;
+    return child > 0 && waitpid(child, &status, 0) == child && !status;
+}
+void served_profile() {
+    if (fnx::NCARD < 6) return;
+    std::ifstream file(std::string(FNX_DIR) + "/serve/sfnx-ds41.json");
+    const std::string all((std::istreambuf_iterator<char>(file)), {});
+    const size_t from = all.find("\"env\""), to = all.find('}', from);
+    std::vector<std::pair<std::string, std::string>> env;
+    if (from != std::string::npos && to != std::string::npos) {
+        const std::string text = all.substr(from + 5, to - from - 5);
+        const std::regex pair("\"([A-Z0-9_]+)\"\\s*:\\s*\"([^\"]*)\"");
+        for (std::sregex_iterator i(text.begin(), text.end(), pair), end; i != end; ++i) env.emplace_back((*i)[1], (*i)[2]);
+    }
     ++checks;
-    if (env.empty() || child < 0 || waitpid(child, &status, 0) != child || status) failed("serve/sfnx-ds41.json starts no engine");
+    if (env.empty() || !starts(env, true)) return failed("serve/sfnx-ds41.json starts no engine");
+    const std::pair<const char*, const char*> wrongs[] = {{"FNX_DSPARK_DEVICE", "99"}, {"FNX_DSPARK_DEVICE", "one"}, {"FNX_DS41_BULK_BESIDE_FROM", "-1"}, {"FNX_DS41_ADAPT_LEAD", "65"}};
+    for (const auto& wrong : wrongs) {   // the same with one of its settings wrong
+        auto other = env;
+        const auto at = std::find_if(other.begin(), other.end(), [&](const auto& e) { return e.first == wrong.first; });
+        if (at == other.end()) other.emplace_back(wrong);
+        else at->second = wrong.second;
+        ++checks;
+        if (starts(other, false)) failed(std::string("the served profile starts with ") + wrong.first + "=" + wrong.second);
+    }
 }
 // FNX_DS41_COLD=copy: a list that no router can have written fails its window with a reason, it used to end the process.
 void copy_lists() {

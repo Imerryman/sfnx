@@ -445,8 +445,7 @@ std::shared_ptr<Runtime> make_runtime(const Gguf& g, int prefix) {
     r->donor = std::make_unique<Gguf>(paths(std::getenv("FNX_DS41_ENGRAM")));
     auto ml=layout_of(g), el=layout_of(*r->donor);
     const char* draft_path = std::getenv("FNX_DSPARK");
-    const char* draft_device = std::getenv("FNX_DSPARK_DEVICE");
-    const int owner = dspark_owner(draft_device, draft_path != nullptr, NCARD, NCARD == 4 ? 0 : 4);
+    const int owner = o.drafter;
     CudaInventory devices8;
     std::vector<Card> inventory;
     if (NCARD == 8) {
