@@ -73,6 +73,10 @@ def test_non_string_dict_keys_fall_back_to_text():
     assert call(f"<parameter=opts>\n{nested}\n</parameter>\n") == {"opts": nested}
     # Declined on purpose: a dict all of whose keys are strings, however large the values, is unaffected.
     assert call("<parameter=opts>\n{'a': 1}\n</parameter>\n") == {"opts": {"a": 1}}
+    # The bad key can hide inside a tuple nested inside a list: literal_eval's own top-level-tuple-to-list
+    # conversion does not reach this, and json.dumps writes a tuple exactly as it writes a list.
+    in_tuple = "[({1: 'number', '1': 'text'},)]"
+    assert call(f"<parameter=opts>\n{in_tuple}\n</parameter>\n") == {"opts": in_tuple}
 
 
 def test_malformed_schema_never_raises():
@@ -88,10 +92,15 @@ def test_malformed_schema_never_raises():
     schema_b = {"parameters": {"properties": {"note": True}}}
     assert _declared_types(True) is None
     assert call("<parameter=note>\nTrue\n</parameter>\n", schema=schema_b) == {"note": True}
-    # anyOf is present but not a list.
+    # anyOf is present but not a list: a string (itself iterable -- passed even before any of this was guarded)
+    # and a plain int (not iterable at all: `for branch in 7` would raise TypeError on the pre-hardening code,
+    # which `(schema.get("anyOf") or schema.get("oneOf") or [])` alone does not catch).
     schema_c = {"parameters": {"properties": {"note": {"anyOf": "not-a-list"}}}}
     assert _declared_types({"anyOf": "not-a-list"}) is None
     assert call("<parameter=note>\nTrue\n</parameter>\n", schema=schema_c) == {"note": True}
+    schema_d = {"parameters": {"properties": {"note": {"anyOf": 7}}}}
+    assert _declared_types({"anyOf": 7}) is None
+    assert call("<parameter=note>\nTrue\n</parameter>\n", schema=schema_d) == {"note": True}
 
 
 def test_truncated_parameter_tag_ends_the_call_cleanly():
@@ -115,11 +124,46 @@ def test_nested_union_of_only_strings_keeps_text():
     # anyOf nested inside anyOf, every branch "string": the union still collapses to just ["string"], so this
     # is read exactly like a plain "string" type -- on purpose, even for JSON's own "42" (differs from a
     # missing type or upstream's original behaviour, where JSON is read regardless; see typed_value).
+    # This alone passes even with the recursive call removed (the nested branch would just contribute nothing,
+    # and branch 1 alone already gives ["string"]) -- see test_nested_union_needs_recursion for one that doesn't.
     schema = {"parameters": {"properties": {
         "note": {"anyOf": [{"type": "string"}, {"anyOf": [{"type": "string"}]}]},
     }}}
     assert _declared_types(schema["parameters"]["properties"]["note"]) == ["string"]
     assert call("<parameter=note>\n42\n</parameter>\n", schema=schema) == {"note": "42"}
+
+
+def test_nested_union_needs_recursion():
+    # An outer "number" beside an inner anyOf [string, null]: the inner branch has no plain "type" of its own,
+    # so collecting its type needs recursing into it. Without that recursion the inner branch would contribute
+    # nothing, "string" would never join the declared types, and True (boolean, declared nowhere) would wrongly
+    # convert instead of staying text.
+    schema = {"parameters": {"properties": {
+        "note": {"anyOf": [{"type": "number"}, {"anyOf": [{"type": "string"}, {"type": "null"}]}]},
+    }}}
+    assert _declared_types(schema["parameters"]["properties"]["note"]) == ["number", "string", "null"]
+    assert call("<parameter=note>\nTrue\n</parameter>\n", schema=schema) == {"note": "True"}
+
+
+def test_union_past_depth_limit_keeps_text():
+    # 40 levels of anyOf wrapping a leaf "integer", deeper than _UNION_DEPTH (32): the recursion is cut off
+    # before ever reaching that leaf, and the cutoff itself is read as allowing a string (the side that keeps
+    # the text) rather than as undeclared (which would convert "42" freely).
+    schema = {"type": "integer"}
+    for _ in range(40):
+        schema = {"anyOf": [schema]}
+    full_schema = {"parameters": {"properties": {"note": schema}}}
+    assert _declared_types(schema) == ["string"]
+    assert call("<parameter=note>\n42\n</parameter>\n", schema=full_schema) == {"note": "42"}
+
+
+def test_empty_anyof_does_not_hide_a_valid_oneof():
+    # An empty anyOf must not shadow a sibling oneOf that actually says something.
+    schema = {"anyOf": [], "oneOf": [{"type": "string"}, {"type": "null"}]}
+    assert _declared_types(schema) == ["string", "null"]
+    full_schema = {"parameters": {"properties": {"note": schema}}}
+    assert call("<parameter=note>\nTrue\n</parameter>\n", schema=full_schema) == {"note": "True"}
+    assert call("<parameter=note>\nNone\n</parameter>\n", schema=full_schema) == {"note": None}
 
 
 def test_json_path_is_not_type_restricted():
@@ -228,6 +272,8 @@ def test_streamed_non_string_dict_keys_fall_back_to_text():
     nested = "{'a': [1, {2: 'x'}]}"
     assert streamed(f"<parameter=opts>\n{nested}\n</parameter>\n") == {"opts": nested}
     assert streamed("<parameter=opts>\n{'a': 1}\n</parameter>\n") == {"opts": {"a": 1}}
+    in_tuple = "[({1: 'number', '1': 'text'},)]"
+    assert streamed(f"<parameter=opts>\n{in_tuple}\n</parameter>\n") == {"opts": in_tuple}
 
 
 def test_streamed_malformed_schema_never_raises():
@@ -237,6 +283,8 @@ def test_streamed_malformed_schema_never_raises():
     assert streamed("<parameter=note>\nTrue\n</parameter>\n", schema=schema_b) == {"note": True}
     schema_c = {"parameters": {"properties": {"note": {"anyOf": "not-a-list"}}}}
     assert streamed("<parameter=note>\nTrue\n</parameter>\n", schema=schema_c) == {"note": True}
+    schema_d = {"parameters": {"properties": {"note": {"anyOf": 7}}}}
+    assert streamed("<parameter=note>\nTrue\n</parameter>\n", schema=schema_d) == {"note": True}
 
 
 def test_streamed_nested_union_of_only_strings_keeps_text():

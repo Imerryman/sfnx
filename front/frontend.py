@@ -904,7 +904,7 @@ def forced_call(tool_choice, tools: list[dict] | None) -> str | None:
     return None
 
 
-_UNION_DEPTH = 6   # a schema nesting anyOf/oneOf past this reads as undeclared instead of recursing further
+_UNION_DEPTH = 32   # a schema nesting anyOf/oneOf past this is read as allowing a string instead of recursed into
 
 
 def _declared_types(schema, _depth: int = 0):
@@ -912,22 +912,27 @@ def _declared_types(schema, _depth: int = 0):
     unchanged, exactly as a plain schema always has been); failing that, `anyOf`/`oneOf` (how a schema spells an
     optional or nullable parameter without a plain `"type"`, e.g. `anyOf: [{"type": "string"}, {"type": "null"}]`)
     collapsed to the union of its branches' own types — recursively, since a branch can itself be a further
-    `anyOf`/`oneOf` with no plain `"type"`, down to `_UNION_DEPTH`. A union naming nothing but `"string"` (every
-    branch's own type is `"string"`, however deep) reads the same as a plain `"string"` type: `typed_value` then
-    never converts at all, not even JSON's own `42` — on purpose, since that is what the schema actually says,
-    though it differs from how a plain `"string"` type and no type at all otherwise agree (JSON is read regardless
-    of the declared type there; see `typed_value`). `$ref`, `allOf`, `enum` and `const` are not read here either,
-    so they also come out as undeclared, same as a schema with no `"type"` at all. A schema that is not an object
-    (JSON Schema's boolean schemas, `true`/`false`, are legal and name nothing) or whose `anyOf`/`oneOf` is not a
-    list is undeclared too — never raised, whatever shape a client's schema actually took. None if nothing here
-    names a type."""
-    if not isinstance(schema, dict) or _depth > _UNION_DEPTH:
+    `anyOf`/`oneOf` with no plain `"type"`, down to `_UNION_DEPTH`: past that depth the schema is read as allowing
+    a string (so `typed_value` keeps the text, the side that never invents a type it cannot see) rather than as
+    undeclared (which would convert freely). An empty `anyOf` does not hide a sibling `oneOf`: either one missing,
+    not a list, or empty falls through to the other, exactly as a schema with neither does. A union naming nothing
+    but `"string"` (every branch's own type is `"string"`, however deep) reads the same as a plain `"string"`
+    type: `typed_value` then never converts at all, not even JSON's own `42` — on purpose, since that is what the
+    schema actually says, though it differs from how a plain `"string"` type and no type at all otherwise agree
+    (JSON is read regardless of the declared type there; see `typed_value`). `$ref`, `allOf`, `enum` and `const`
+    are not read here either, so they also come out as undeclared, same as a schema with no `"type"` at all. A
+    schema that is not an object (JSON Schema's boolean schemas, `true`/`false`, are legal and name nothing) or
+    whose `anyOf`/`oneOf` is not a list (and not empty) is undeclared too — never raised, whatever shape a
+    client's schema actually took. None if nothing here names a type."""
+    if _depth > _UNION_DEPTH:
+        return "string"
+    if not isinstance(schema, dict):
         return None
     t = schema.get("type")
     if t is not None:
         return t
     branches = schema.get("anyOf")
-    if not isinstance(branches, list):
+    if not isinstance(branches, list) or not branches:
         branches = schema.get("oneOf")
     if not isinstance(branches, list):
         return None
@@ -999,16 +1004,28 @@ def _json_safe(v) -> bool:
 
 
 def _no_bad_dict_keys(v) -> bool:
-    """True unless a Python literal `v` holds a `dict` with a non-string key anywhere inside it. JSON's own text
-    never has this problem (an object's keys are always strings by the grammar), but `json.dumps` silently turns
-    an `int`/`float`/`bool`/`None` dict key into the matching text instead of refusing it — `{1: "a", "1": "b"}`
-    dumps as `{"1": "a", "1": "b"}`, and reparsing that silently keeps only the second "1", dropping the first
-    value with no error anywhere. Checked only for a `literal_eval` reading, since that is the only path that can
-    produce such a key at all."""
+    """True unless a Python literal `v` holds a `dict` with a non-string key anywhere inside it, in a `list` or a
+    `tuple` at any depth (the top-level tuple a `literal_eval` reading returns becomes a list before this is ever
+    called, but a tuple nested *inside* a list or dict, as `[({1: "a"},)]`, is not, and `json.dumps` writes a
+    tuple exactly as it writes a list - so one has to be walked here too, or its own bad key would slip through).
+    JSON's own text never has this problem (an object's keys are always strings by the grammar), but `json.dumps`
+    silently turns an `int`/`float`/`bool`/`None` dict key into the matching text instead of refusing it —
+    `{1: "a", "1": "b"}` dumps as `{"1": "a", "1": "b"}`, and reparsing that silently keeps only the second "1",
+    dropping the first value with no error anywhere. Checked only for a `literal_eval` reading, since that is the
+    only path that can produce such a key at all. Recursion past Python's own limit (a structure deep enough that
+    `literal_eval` itself returned, but walking it here still exhausts the stack already in use by then) is
+    treated as not safe, the same as finding a bad key."""
+    try:
+        return _no_bad_dict_keys_walk(v)
+    except RecursionError:
+        return False
+
+
+def _no_bad_dict_keys_walk(v) -> bool:
     if isinstance(v, dict):
-        return all(isinstance(k, str) and _no_bad_dict_keys(x) for k, x in v.items())
-    if isinstance(v, list):
-        return all(_no_bad_dict_keys(x) for x in v)
+        return all(isinstance(k, str) and _no_bad_dict_keys_walk(x) for k, x in v.items())
+    if isinstance(v, (list, tuple)):
+        return all(_no_bad_dict_keys_walk(x) for x in v)
     return True
 
 
