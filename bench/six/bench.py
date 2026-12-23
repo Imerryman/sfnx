@@ -15,6 +15,9 @@ after another in one hold of the cards. An entry of the order may name its own t
   tests   this layout's own list
   serve   a config of the tree's serve/ (sfnx-6card.json): cards, split, settings and engine arguments as it has them, in
           place of BASE and BASE_ARGS; what else the layout names goes on top
+  engines several engines of this one kind, loaded and at work at the same time: a list of what each has of its own
+          ([{"gpus": "0,1,2,3", "cpus": "0-17,36-53"}, {"gpus": "4,5,6,7", "cpus": "18-35,54-71"}]); for the both_ tests, which share
+          their requests out evenly between a layout's engines, be it one or two
   front   true: the front end over it, clients that leave and engines that die (service.py)
   replay  captured agent sessions through the front end (replay.py; host.env's replay folder)
   prof    true: both processes under nsys (host.env's), every kernel of every card with its times, into LAYOUT.N.first and
@@ -32,6 +35,7 @@ import os
 from pathlib import Path
 import queue
 import random
+import re
 import signal
 import statistics
 import struct
@@ -203,22 +207,24 @@ class Engine:
     def solo(self, ids, max_new, timeout=300, stop_after=None, pictures=None, **kw):
         t0 = time.monotonic()   # pictures: a file of the encoder's rows, for the prompt's image tokens
         self.send(f"GENI {max_new} {self.keys(kw)} {pictures} {','.join(map(str, ids))}" if pictures else f"GEN {max_new} {self.keys(kw)} {','.join(map(str, ids))}")
-        tokens, first = [], None
+        tokens, times, first = [], [], None
         while True:
             at, w = self.take(timeout)
             if w[0] == "T":
                 first = first or at
                 tokens.append(int(w[1]))
+                times.append(at)
                 if stop_after and len(tokens) == stop_after:
                     self.send("STOP")
             elif w[0] == "PP" and stop_after == 0:
                 self.send("STOP")
                 stop_after = None
             elif w[0] == "DONE":
-                return dict(self.done(w), ttft_ms=1e3 * (first - t0) if first else None, wall_ms=1e3 * (at - t0), tokens=tokens)
+                return dict(self.done(w), ttft_ms=1e3 * (first - t0) if first else None, wall_ms=1e3 * (at - t0), tokens=tokens, times=times, sent=t0, ended=at)
 
-    def batch(self, reqs, timeout=300, at_token=None):
-        """Every request at once, each in a slot. at_token {n: i}: request n is sent when request i's first token comes."""
+    def batch(self, reqs, timeout=300, at_token=None, begun=None, while_=None):
+        """Every request at once, each in a slot. at_token {n: i}: request n is sent when request i's first token comes. begun:
+        an event, set once all of them write; while_: the others are stopped when this one of them has ended."""
         t0 = time.monotonic()
         held = dict(at_token or {})
         rows = [dict(tokens=[], times=[], sent=None) for _ in reqs]
@@ -253,6 +259,8 @@ class Engine:
                 for k in [k for k, v in held.items() if v == n]:
                     del held[k]
                     go(k)
+                if begun and all(r["tokens"] for r in rows):
+                    begun.set()
             elif w[0] == "BT":
                 rows[int(w[1])]["tokens"].append(int(w[2]))
                 rows[int(w[1])]["times"].append(at)
@@ -261,6 +269,10 @@ class Engine:
                 r.update(ended=at, produced=int(w[2]), finish=w[3], batch_ms=float(w[4]), accepted=int(w[5]), offered=int(w[6]), rounds=int(w[7]))
                 first_done = first_done or at
                 left -= 1
+            if while_ is not None and "ended" in rows[while_]:
+                for n in [n for n, r in enumerate(rows) if "ended" not in r]:
+                    self.send(f"BSTOP {n}")
+                while_ = None
         end = max(r["ended"] for r in rows)
         total = sum(len(r["tokens"]) for r in rows)
         inside = sum(last_admit < t <= first_done for r in rows for t in r["times"]) if first_done > last_admit else 0
@@ -556,6 +568,184 @@ def t_beside(e):
                               lane_gap_max_ms=1e3 * max(gaps, default=0), wall_ms=b["wall_ms"]), [x["tokens"] for x in b["rows"]]
 
 
+class Engines:
+    """A layout's engines, loaded at the same time, and closed so."""
+    def __init__(self, label, spec):
+        self.engines, self.procs, self.logs, bad = [], [], {}, []
+
+        def load(k, own):
+            e = Engine.__new__(Engine)
+            e.procs = []
+            self.engines.append(e)
+            try:
+                e.__init__(f"{label}.{k}", {**spec, **own})
+            except Exception as x:
+                bad.append(x)
+        t0 = time.monotonic()
+        each(load, *zip(*enumerate(spec["engines"])))
+        self.engines.sort(key=lambda e: e.label)
+        for e in self.engines:
+            self.procs += e.procs
+            self.logs |= {f"{e.label}.{k}": v for k, v in e.logs.items()}
+        if bad:
+            raise bad[0]
+        self.logs["first"], self.load_s = self.engines[0].logs["first"], time.monotonic() - t0
+
+    def close(self):
+        codes = {}
+        for e in self.engines:
+            codes |= {f"{e.label}.{k}": v for k, v in e.close().items()}
+        self.quit_s = max(e.quit_s for e in self.engines)
+        return codes
+
+
+def each(f, *columns):
+    """f of each row, on a thread a row, all let go at the same moment; the first of their errors is raised."""
+    rows, out, errors = list(zip(*columns)), {}, []
+    start = threading.Barrier(len(rows))
+
+    def run(k):
+        try:
+            start.wait(30)
+            out[k] = f(*rows[k])
+        except Exception as x:
+            errors.append(x)
+    threads = [threading.Thread(target=run, args=(k,), daemon=True) for k in range(len(rows))]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    if errors:
+        raise errors[0]
+    return [out[k] for k in range(len(rows))]
+
+
+def halves(e):
+    return getattr(e, "engines", [e])
+
+
+def at_once(e, asks, timeout=300):
+    """The requests at the same moment, shared out evenly between the layout's engines: one that gets a single request answers it
+    alone, as its front end would have it (GEN: windows ahead, all its drafts), one with several in its slots. every_tps: the
+    tokens a second of all of them together from the last one's first token to the first one's end."""
+    def some(engine, mine):
+        if len(mine) == 1:
+            ids, n, kw = mine[0]
+            return [engine.solo(ids, n, timeout, **kw)]
+        return engine.batch(mine, timeout)["rows"]
+    group = halves(e)
+    parts = [(g, asks[k::len(group)]) for k, g in enumerate(group) if asks[k::len(group)]]
+    rows = [r for part in each(some, *zip(*parts)) for r in part]
+    begun, over = max(r["times"][0] for r in rows), min(r["ended"] for r in rows)
+    inside = sum(begun < t <= over for r in rows for t in r["times"])
+    wall = max(r["ended"] for r in rows) - min(r["sent"] for r in rows)
+    back = [None] * len(asks)   # in the order they were asked
+    for k, (g, mine) in enumerate(parts):
+        for i in range(len(mine)):
+            back[i * len(group) + k] = rows[sum(len(m) for _, m in parts[:k]) + i]
+    return dict(n=len(asks), every_tps=inside / (over - begun) if over > begun and inside else None, every_ms=1e3 * (over - begun),
+                overall_tps=sum(len(r["tokens"]) for r in rows) / wall, wall_ms=1e3 * wall, ttft_ms=[round(r["ttft_ms"], 1) for r in back],
+                reused=[r["reused"] for r in back], accepted=sum(r["accepted"] for r in rows), offered=sum(r["offered"] for r in rows)), back
+
+
+def beside(e, ask, writers, timeout=300):
+    """`ask` while the writers write, on the other one of two engines or in the slots of the same: sent when all of them have
+    begun, and they are stopped when it has its answer. Its row, theirs."""
+    group = halves(e)
+    if len(group) == 1:
+        rows = e.batch([ask, *writers], timeout, at_token={0: len(writers)}, while_=0)["rows"]
+        return rows[0], rows[1:]
+    begun, got, (ids, n, kw) = threading.Event(), {}, ask
+
+    def write():
+        got.update(group[1].batch(writers, timeout, begun=begun))
+        begun.set()
+
+    def read():
+        if not begun.wait(60) or got:
+            raise RuntimeError("the writers did not write")
+        r = group[0].solo(ids, n, timeout, **kw)
+        for k in range(len(writers)):
+            group[1].send(f"BSTOP {k}")
+        return r
+    r = each(lambda f: f(), (read, write))[0]
+    return r, got["rows"]
+
+
+def rate(rows, lo, hi):
+    return sum(lo < t < hi for r in rows for t in r["times"]) / (hi - lo)
+
+
+def turned(ids, said, k, n):
+    """The conversation with its reply, and a user's next turn of n tokens."""
+    said = said if said[-1] == TAIL[0] else said + TAIL[:1]
+    return ids + said + TAIL[1:2] + USER + prompt("long114")[20000 + 1700 * k:][:n] + TAIL
+
+
+def t_both_code(e):
+    """1 to 8 streams of new code at once, three times over."""
+    for k in range(3):
+        for n in (1, 2, 4, 6, 8):
+            row, rows = at_once(e, [(prompt("code1"), 384, dict(PROD_SAMPLING, seed=100 * (k + 1) + i)) for i in range(n)])
+            yield f"both/code x{n}", row, [r["tokens"] for r in rows]
+
+
+def t_both_deep(e):
+    """The same with 50k tokens of context each: eight conversations read, then 8, 6, 4, 2 and 1 of them write on, twice."""
+    ids = [cut(50000, 300 + 15000 * k) for k in range(8)]
+    row, rows = at_once(e, [(x, 8, dict(ckpt=1)) for x in ids])
+    yield "both/read 8x50k", dict(row, read_tps=1e3 * 400000 / row["wall_ms"]), [r["tokens"] for r in rows]
+    said, turn = [r["tokens"] for r in rows], 0
+    for _ in range(2):
+        for n in (8, 6, 4, 2, 1):
+            for k in range(n):
+                ids[k] = turned(ids[k], said[k], turn, 40)
+                turn += 1
+            row, rows = at_once(e, [(ids[k], 300, dict(PROD_SAMPLING, seed=turn + k, ckpt=1)) for k in range(n)])
+            said[:n] = [r["tokens"] for r in rows]
+            yield f"both/50k x{n}", row, said[:n]
+
+
+def t_both_turn(e):
+    """An agent's next turn on a 20k conversation, 300 and 1,500 new tokens: nobody else there, then beside two writers."""
+    x = cut(20000, 500, "long114")
+    said = halves(e)[0].batch([(x, 40, dict(ckpt=1))])["rows"][0]["tokens"]   # slot 0, where its next turns go
+    for k in range(12):
+        n = (300, 1500)[k % 2]
+        x = turned(x, said, k, n)
+        ask = (x, 40, dict(ckpt=1))
+        if k < 6:
+            r = halves(e)[0].solo(x, 40, ckpt=1)
+        else:
+            r, _ = beside(e, ask, [(prompt("code1"), 1500, dict(PROD_SAMPLING, seed=60 + 2 * k + i)) for i in range(2)])
+        said = r["tokens"]
+        yield f"both/turn {n}{' beside' if k > 5 else ''}", dict(ttft_ms=r["ttft_ms"], prompt_ms=r["prompt_ms"], read=r["prompt"] - r["reused"], reused=r["reused"]), [said]
+
+
+def t_both_long(e):
+    """A cold prompt of 73k tokens beside two writers, twice: when its first token comes, and what they write meanwhile."""
+    for k in range(2):
+        r, w = beside(e, (cut(LONG, 9000 + 30000 * k), 24, {}), [(prompt("code1"), 6000, dict(PROD_SAMPLING, seed=80 + 2 * k + i)) for i in range(2)])
+        lo, hi = r["sent"], min([r["times"][0], *(v["ended"] for v in w)])   # (one that came to its own end counts until there)
+        gaps = [y - x for v in w for x, y in zip(v["times"], v["times"][1:]) if lo < y and x < hi]
+        yield "both/73k beside", dict(ttft_ms=r["ttft_ms"], read_tps=1e3 * LONG / r["ttft_ms"], writers_tps=rate(w, lo, hi), writers_ms=1e3 * (hi - lo),
+                                      writers_gap_max_ms=1e3 * max(gaps, default=0)), [r["tokens"]]
+
+
+def t_both_room(e):
+    """By the engines' own words at their start: the K/V positions there are before an expert gives way, how many conversations of
+    133k tokens that is, and the experts already in RAM."""
+    own, fit, ram = [], 0, []
+    for g in halves(e):
+        said = "\n".join(p.read_text(errors="replace") for p in g.logs.values())
+        pages = [int(x) for x in re.findall(r"the K/V pool's own (\d+) pages", said) + re.findall(r"(\d+) context pages before it lends", said)]
+        size = [int(b) // int(a) for a, b in re.findall(r"(\d+) (?:context )?pages \((\d+) positions\)", said)]
+        own.append(min(pages) * max(size) if pages and size else 0)
+        fit += own[-1] // 133000
+        ram.append(max([int(x) for x in re.findall(r"(\d+) of \d+ routed experts", said)], default=0))
+    yield "both/room", dict(positions=own, conversations_133k=fit, experts_in_ram_most_on_a_card=ram), []
+
+
 def t_clone(e):
     """While a lane decodes behind a long prompt: the same prompt again, which its conversation can be copied for, then one
     that parts from it near the end of a long message, so that its last usable checkpoint is the system text's end."""
@@ -745,9 +935,12 @@ def main():
                     put(f"replay/{step}", metrics)
                     log(f"{label} replay/{step}: " + " ".join(f"{k}={v:.1f}" if isinstance(v, float) else f"{k}={v}" for k, v in metrics.items()))
                 continue
-            e = Engine.__new__(Engine)
-            e.procs = []
-            e.__init__(label, spec)
+            if "engines" in spec:
+                e = Engines(label, spec)
+            else:
+                e = Engine.__new__(Engine)
+                e.procs = []
+                e.__init__(label, spec)
             if "tool" in spec:
                 for test, metrics in e.tool():
                     put(test, metrics)
@@ -786,7 +979,8 @@ def summary(order):
     rows = [json.loads(x) for x in (OUT / "results.jsonl").read_text().splitlines()]
     names = list(dict.fromkeys(x.partition(":")[0] for x in order))
     show = (("solo/", "tps"), ("seeds/", "tps"), ("short/", "ttft_ms"), ("turn/", "ttft_ms"), ("reads/", "ttft_ms"), ("swap/", "tps"), ("swap/", "ttft_ms"), ("switch/", "ttft_ms"), ("panel/", "score"), ("lanes/", "every_tps"), ("lanes/", "overall_tps"), ("deep/", "tps"), ("deep/", "every_tps"), ("long/", "read_tps"), ("long/", "ttft_ms"),
-            ("long/", "lane_tps_during"))
+            ("long/", "lane_tps_during"), ("both/", "every_tps"), ("both/turn", "ttft_ms"), ("both/73k", "ttft_ms"), ("both/73k", "writers_tps"),
+            ("both/read", "wall_ms"), ("both/room", "conversations_133k"))
     print("\n%-28s" % "median (runs)" + "".join("%20s" % n for n in names))
     for test in dict.fromkeys(r["test"] for r in rows):
         for pre, key in show:
@@ -806,7 +1000,7 @@ def summary(order):
             k = (r["test"], nth, i)
             if k not in base:
                 base[k] = (r["layout"], t)
-            elif base[k][1] != t and not r["test"].startswith("short"):
+            elif base[k][1] != t and not r["test"].startswith(("short", "both/")):
                 same = next((j for j, (p, q) in enumerate(zip(base[k][1], t)) if p != q), min(len(t), len(base[k][1])))
                 print(f"tokens: {r['test']}[{i}] {r['layout']}.{r['load']} leaves {base[k][0]}'s at token {same} of {len(base[k][1])}")
     print(flush=True)

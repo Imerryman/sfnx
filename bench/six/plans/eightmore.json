@@ -1,0 +1,140 @@
+{
+ "about": "the eight-card day, part two, #46's build on 4 + 4, cut 26. What already has six-card numbers, together against the settings as they are: the code vocabulary on both processes, the hyper-connection reads shared, the quicker block pick (solo, and 133k tokens in). On top of that the weight reads marked as read once (another build, ABAB) and the router in 16 bits. And the prompt path's switches all together on turns of 16 to 14,000 tokens",
+ "layouts": {
+  "plain": {
+   "serve": "sfnx-8card.json",
+   "bin": "bin/sfnx_fu6",
+   "bin2": "bin/sfnx_stage_fu6",
+   "env": {
+    "FNX_DECODE_TIMING": "1"
+   },
+   "env2": {},
+   "tests": [
+    "solo",
+    "reads",
+    "longer",
+    "deep133"
+   ]
+  },
+  "best": {
+   "serve": "sfnx-8card.json",
+   "bin": "bin/sfnx_fu6",
+   "bin2": "bin/sfnx_stage_fu6",
+   "env": {
+    "FNX_DECODE_TIMING": "1",
+    "FNX_HC_SHARE": "1",
+    "FNX_QSA_PICK": "1"
+   },
+   "env2": {
+    "FNX_HC_SHARE": "1",
+    "FNX_QSA_PICK": "1"
+   },
+   "tests": [
+    "solo"
+   ],
+   "vocab": "data/draft_vocab_code.bin"
+  },
+  "best-s": {
+   "serve": "sfnx-8card.json",
+   "bin": "bin/sfnx_s_fu6",
+   "bin2": "bin/sfnx_stage_s_fu6",
+   "env": {
+    "FNX_DECODE_TIMING": "1",
+    "FNX_HC_SHARE": "1",
+    "FNX_QSA_PICK": "1"
+   },
+   "env2": {
+    "FNX_HC_SHARE": "1",
+    "FNX_QSA_PICK": "1"
+   },
+   "tests": [
+    "solo"
+   ],
+   "vocab": "data/draft_vocab_code.bin"
+  },
+  "best-rt": {
+   "serve": "sfnx-8card.json",
+   "bin": "bin/sfnx_fu6",
+   "bin2": "bin/sfnx_stage_fu6",
+   "env": {
+    "FNX_DECODE_TIMING": "1",
+    "FNX_HC_SHARE": "1",
+    "FNX_QSA_PICK": "1",
+    "FNX_ROUTER16": "1"
+   },
+   "env2": {
+    "FNX_HC_SHARE": "1",
+    "FNX_QSA_PICK": "1",
+    "FNX_ROUTER16": "1"
+   },
+   "tests": [
+    "solo"
+   ],
+   "vocab": "data/draft_vocab_code.bin"
+  },
+  "best-long": {
+   "serve": "sfnx-8card.json",
+   "bin": "bin/sfnx_fu6",
+   "bin2": "bin/sfnx_stage_fu6",
+   "env": {
+    "FNX_DECODE_TIMING": "1",
+    "FNX_HC_SHARE": "1",
+    "FNX_QSA_PICK": "1"
+   },
+   "env2": {
+    "FNX_HC_SHARE": "1",
+    "FNX_QSA_PICK": "1"
+   },
+   "tests": [
+    "deep133"
+   ],
+   "vocab": "data/draft_vocab_code.bin"
+  },
+  "pf": {
+   "serve": "sfnx-8card.json",
+   "bin": "bin/sfnx_fu6",
+   "bin2": "bin/sfnx_stage_fu6",
+   "env": {
+    "FNX_DECODE_TIMING": "1",
+    "FNX_PF_DIRECT": "1024",
+    "FNX_PF_SHORT": "4096",
+    "FNX_PF_SUM": "128",
+    "FNX_PF_EVEN": "400",
+    "FNX_PF_TAIL": "3072"
+   },
+   "env2": {
+    "FNX_PF_DIRECT": "1024",
+    "FNX_PF_SHORT": "4096",
+    "FNX_PF_SUM": "128",
+    "FNX_PF_EVEN": "400",
+    "FNX_PF_TAIL": "3072"
+   },
+   "tests": [
+    "reads",
+    "longer"
+   ]
+  },
+  "kb": {
+   "cards": 4,
+   "gpus": "0",
+   "tool": "bin/kbench_fu6 widths"
+  },
+  "kb-s": {
+   "cards": 4,
+   "gpus": "0",
+   "tool": "bin/kbench_s_fu6 widths"
+  }
+ },
+ "order": [
+  "plain",
+  "best",
+  "best-s",
+  "best",
+  "best-s",
+  "best-long",
+  "pf",
+  "best-rt",
+  "kb",
+  "kb-s"
+ ]
+}

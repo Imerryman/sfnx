@@ -1,0 +1,131 @@
+{
+ "about": "eight cards for one model: two engines of four cards, a socket each, both loaded and at work at the same time, against one engine of 4 + 4; the best settings of today on both. 1, 2, 4, 6 and 8 streams of new code, the same after 50k tokens each, an agent's turn of 300 and 1,500 tokens alone and beside two writers, a 73k prompt beside two writers, and how many conversations of 133k tokens the K/V has room for before an expert gives way",
+ "layouts": {
+  "two4": {
+   "engines": [
+    {
+     "gpus": "0,1,2,3",
+     "cpus": "0-17,36-53"
+    },
+    {
+     "gpus": "4,5,6,7",
+     "cpus": "18-35,54-71"
+    }
+   ],
+   "cards": 4,
+   "bin": "bin/sfnx_fu6",
+   "env": {
+    "FNX_DECODE_TIMING": "1",
+    "FNX_MTP_EXPERTS": "q4_0",
+    "FNX_HC_SHARE": "1",
+    "FNX_QSA_PICK": "1",
+    "FNX_ARENA": "1",
+    "FNX_RING_DIRECT": "1",
+    "FNX_PAR_CAPTURE": "1",
+    "FNX_DRAFT_LANES": "1",
+    "FNX_READ_TAIL": "15",
+    "FNX_READ_DECODE_SHARE": "0.2"
+   },
+   "args": {
+    "--batch": "4"
+   },
+   "vocab": "data/draft_vocab_code.bin",
+   "tests": [
+    "both_room",
+    "both_code",
+    "both_turn",
+    "both_long",
+    "both_deep"
+   ]
+  },
+  "one8": {
+   "serve": "sfnx-8card.json",
+   "bin": "bin/sfnx_fu6",
+   "bin2": "bin/sfnx_stage_fu6",
+   "env": {
+    "FNX_DECODE_TIMING": "1",
+    "FNX_MTP_EXPERTS": "q4_0",
+    "FNX_HC_SHARE": "1",
+    "FNX_QSA_PICK": "1"
+   },
+   "env2": {
+    "FNX_MTP_EXPERTS": "q4_0",
+    "FNX_HC_SHARE": "1",
+    "FNX_QSA_PICK": "1"
+   },
+   "args": {
+    "--batch": "8"
+   },
+   "vocab": "data/draft_vocab_code.bin",
+   "tests": [
+    "both_room",
+    "both_code",
+    "both_turn",
+    "both_long",
+    "both_deep"
+   ]
+  },
+  "two4-again": {
+   "engines": [
+    {
+     "gpus": "0,1,2,3",
+     "cpus": "0-17,36-53"
+    },
+    {
+     "gpus": "4,5,6,7",
+     "cpus": "18-35,54-71"
+    }
+   ],
+   "cards": 4,
+   "bin": "bin/sfnx_fu6",
+   "env": {
+    "FNX_DECODE_TIMING": "1",
+    "FNX_MTP_EXPERTS": "q4_0",
+    "FNX_HC_SHARE": "1",
+    "FNX_QSA_PICK": "1",
+    "FNX_ARENA": "1",
+    "FNX_RING_DIRECT": "1",
+    "FNX_PAR_CAPTURE": "1",
+    "FNX_DRAFT_LANES": "1",
+    "FNX_READ_TAIL": "15",
+    "FNX_READ_DECODE_SHARE": "0.2"
+   },
+   "args": {
+    "--batch": "4"
+   },
+   "vocab": "data/draft_vocab_code.bin",
+   "tests": [
+    "both_code"
+   ]
+  },
+  "one8-again": {
+   "serve": "sfnx-8card.json",
+   "bin": "bin/sfnx_fu6",
+   "bin2": "bin/sfnx_stage_fu6",
+   "env": {
+    "FNX_DECODE_TIMING": "1",
+    "FNX_MTP_EXPERTS": "q4_0",
+    "FNX_HC_SHARE": "1",
+    "FNX_QSA_PICK": "1"
+   },
+   "env2": {
+    "FNX_MTP_EXPERTS": "q4_0",
+    "FNX_HC_SHARE": "1",
+    "FNX_QSA_PICK": "1"
+   },
+   "args": {
+    "--batch": "8"
+   },
+   "vocab": "data/draft_vocab_code.bin",
+   "tests": [
+    "both_code"
+   ]
+  }
+ },
+ "order": [
+  "two4",
+  "one8",
+  "one8-again",
+  "two4-again"
+ ]
+}
