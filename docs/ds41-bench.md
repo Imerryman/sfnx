@@ -69,4 +69,6 @@ serve/ds41/background.sh $BASE/queue.txt                               # or a li
 - A script needs a rehearsal against the stand-in engine first: `rehearse_ci.sh TREE BENCH WORK.sh...`. Its stamp covers the script and the clients it
   uses, and nothing else in `BASE/bench`.
 - Captured sessions stay on the box. `replay_agents.py` writes figures and never text.
+- `read_sense.py` rebuilds a finished run's conversations and looks whether every reply fits what had just been read: valid calls, files that exist, the
+  line number at which a read goes on. It finds text that a read lost or garbled, not one that is slightly off.
 - `cut_replies.py` asks a running server what it reads again after a reply that was cut short, by where the reply ended and how it was sent back.
