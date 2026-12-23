@@ -127,8 +127,7 @@ class Parsing(unittest.TestCase):
         self.assertIn("later_tool", names)
 
     def test_effort_and_text_format(self):
-        self.assertEqual(template_kwargs({"reasoning": {"effort": "none"}}, {}), {"enable_thinking": False})
-        self.assertEqual(template_kwargs({"reasoning": {"effort": "minimal"}}, {}), {"reasoning_effort": "minimal"})   # (the model's to say)
+        self.assertEqual(template_kwargs({"reasoning": {"effort": "minimal"}}, {}), {"enable_thinking": False})
         self.assertEqual(template_kwargs({"reasoning": {"effort": "high"}}, {}), {"reasoning_effort": "high"})
         self.assertEqual(template_kwargs({"reasoning": {"summary": "auto"}}, {}), {})      # Codex: the default
         self.assertEqual(template_kwargs({}, {"reasoning_effort": "low"}), {"reasoning_effort": "low"})

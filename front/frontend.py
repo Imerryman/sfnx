@@ -200,15 +200,16 @@ IMAGE_PARTS = ("image_url", "input_image", "image")
 LATE_NOTE = "strata_late_note"
 
 # Thinking levels as clients spell them -> the client's level: low, medium, high or xhigh, or None for no thinking
-# (enable_thinking=false).  The loaded template's own spelling of each level is its TemplateProfile's; so is what
-# "minimal" means (TemplateProfile.asked).
-EFFORT = {"none": None, "off": None, "minimal": "minimal", "disabled": None, "false": None,
+# (enable_thinking=false).  The loaded template's own spelling of each level is its TemplateProfile's; so is a "minimal"
+# that is a level (TemplateProfile.minimal).
+EFFORT = {"none": None, "off": None, "minimal": None, "disabled": None, "false": None,
           "low": "low", "medium": "medium", "high": "high", "xhigh": "xhigh", "max": "xhigh", "maximum": "xhigh"}
 
 
-def effort_kwargs(value) -> dict:
+def effort_kwargs(value, minimal: str | None = None) -> dict:
     """A reasoning effort as given by a client -> the template's kwargs, in the client's levels (TemplateProfile.kwargs
-    turns them into the template's).  Unknown values are a 400, not a crash."""
+    turns them into the template's).  `minimal`: the loaded model's (TemplateProfile.minimal), known here so that it is a
+    level, or no thinking, before two fields that name an effort are put together.  Unknown values are a 400, not a crash."""
     if value is None or value == "":
         return {}
     if value is False:
@@ -216,7 +217,7 @@ def effort_kwargs(value) -> dict:
     key = str(value).strip().lower()
     if key not in EFFORT:
         raise ValueError(f"unknown reasoning effort {value!r}: use none, low, medium, high or xhigh")
-    level = EFFORT[key]
+    level = minimal if key == "minimal" else EFFORT[key]
     return {"enable_thinking": False} if level is None else {"reasoning_effort": level}
 
 
@@ -273,16 +274,10 @@ class TemplateProfile:
     image_end: str | None = None
     drops_reasoning: bool = False   # leaves the reasoning from before the last question out of a request without tools,
                                     # unless told `drop_thinking=false`; the other templates write all of it
-
-    def asked(self, kwargs: dict) -> dict:
-        """A client's "minimal" is a level only where the model's makers say so (`levels`); elsewhere it is no thinking."""
-        if kwargs.get("reasoning_effort") != "minimal" or "minimal" in self.levels:
-            return kwargs
-        return {**{k: v for k, v in kwargs.items() if k != "reasoning_effort"}, "enable_thinking": False}
+    minimal: str | None = None      # the client's level that a "minimal" is, where the model's makers say so; else no thinking
 
     def kwargs(self, kwargs: dict) -> dict:
         """The template kwargs with the client's level in the template's spelling."""
-        kwargs = self.asked(kwargs)
         if not self.drops_reasoning:
             kwargs = {k: v for k, v in kwargs.items() if k != "drop_thinking"}
         if self.no_thinking is not None and kwargs.get("enable_thinking") is False:
@@ -354,11 +349,11 @@ NANO = TemplateProfile("nano", {"low": "low", "medium": "high", "high": "high", 
 # DeepSeek's API does; Nano's profile makes the same choice).  call_gap is 0 because the two newlines the template puts
 # between `</think>` (or the answer) and a call block are part of forced_call_dsml's opener: run() writes it after
 # `</think>` with the thinking off, where the thinking ended and after the budget's wrap-up alike.
-DS41 = TemplateProfile("deepseek", {"minimal": "low", "low": "low", "medium": "high", "high": "high", "xhigh": "max"}, "off",
+DS41 = TemplateProfile("deepseek", {"low": "low", "medium": "high", "high": "high", "xhigh": "max"}, "off",
                        "<｜Assistant｜><think>", "<｜Assistant｜></think>",
                        "</think>", f"\n\n{_WRAP_UP}</think>", 0, False, False, "deepseek",
                        output="deepseek", stop_tokens=("<｜end▁of▁sentence｜>",), turn_token="<｜User｜>",
-                       image_pad="<｜deepseek_image｜>", image_start=None, image_end=None, drops_reasoning=True)
+                       image_pad="<｜deepseek_image｜>", image_start=None, image_end=None, drops_reasoning=True, minimal="low")
 PROFILES = (QWEN38, QWEN4, NANO, DS41)
 
 
@@ -784,9 +779,10 @@ def tool_arguments(raw) -> dict:
     return {"arguments": json.dumps(raw, ensure_ascii=False)}
 
 
-def openai_to_messages(req: dict, past: past_reasoning.Past | None = None) -> tuple[list[dict], list[dict] | None, dict]:
+def openai_to_messages(req: dict, past: past_reasoning.Past | None = None,
+                       minimal: str | None = None) -> tuple[list[dict], list[dict] | None, dict]:
     """OpenAI Chat Completions -> (template messages, template tools, template kwargs).  `past`: gets what the earlier
-    replies came back with."""
+    replies came back with.  `minimal`: effort_kwargs'."""
     messages = []
     for i, m in enumerate(_object_list(req.get("messages"), "messages")):
         role = m.get("role")
@@ -821,13 +817,13 @@ def openai_to_messages(req: dict, past: past_reasoning.Past | None = None) -> tu
     reasoning = req.get("reasoning") if isinstance(req.get("reasoning"), dict) else {}
     given = req.get("reasoning_effort")
     # `false` is a level (thinking off, effort_kwargs): an `or` between the two fields dropped it
-    kwargs.update(effort_kwargs(given if given is not None and given != "" else reasoning.get("effort")))
+    kwargs.update(effort_kwargs(given if given is not None and given != "" else reasoning.get("effort"), minimal))
     # the vLLM / llama.cpp convention: {"chat_template_kwargs": {"enable_thinking": false, "reasoning_effort": "low"}}
     for k, v in (req.get("chat_template_kwargs") or {}).items():
         if k == "enable_thinking" and not v:
             kwargs = {"enable_thinking": False}
         elif k == "reasoning_effort" and "enable_thinking" not in kwargs:
-            kwargs.update(effort_kwargs(v))
+            kwargs.update(effort_kwargs(v, minimal))
     kwargs.update(drop_kwargs(req))
     if past is not None:
         past.saw(messages)
@@ -863,10 +859,10 @@ def pin_billing_stamp(system: str) -> str:
     return "".join(s)
 
 
-def anthropic_to_messages(req: dict, think_unasked: bool = True,
-                          past: past_reasoning.Past | None = None) -> tuple[list[dict], list[dict] | None, dict]:
-    """Anthropic Messages -> (template messages, template tools, template kwargs).  `past`: as openai_to_messages'.
-    `think_unasked`: a request
+def anthropic_to_messages(req: dict, think_unasked: bool = True, past: past_reasoning.Past | None = None,
+                          minimal: str | None = None) -> tuple[list[dict], list[dict] | None, dict]:
+    """Anthropic Messages -> (template messages, template tools, template kwargs).  `past`, `minimal`: as
+    openai_to_messages'.  `think_unasked`: a request
     without "thinking", an effort or a budget gets the template's default (it thinks), as through 0.1.31; False
     renders it without thinking (#278, the config's "anthropic_thinking": "on_request")."""
     messages = []
@@ -933,7 +929,7 @@ def anthropic_to_messages(req: dict, think_unasked: bool = True,
     if isinstance(thinking, dict) and thinking.get("type") == "disabled":
         kwargs["enable_thinking"] = False
     elif effort:
-        kwargs.update(effort_kwargs(effort))
+        kwargs.update(effort_kwargs(effort, minimal))
     elif isinstance(thinking, dict) and thinking.get("budget_tokens"):
         kwargs.update(budget_effort(thinking["budget_tokens"]))
     elif thinking is None and not req.get("reasoning_budget_tokens") and not think_unasked:

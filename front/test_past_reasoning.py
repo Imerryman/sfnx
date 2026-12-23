@@ -512,6 +512,30 @@ class Signature(EveryModel):
                     self.assertEqual(prompt(**block), want)
 
 
+class Minimal(EveryModel):
+    """An effort of "minimal" is DeepSeek's low and nobody else's: for the others it is "none", also beside a second field that names one."""
+
+    FIELDS = {CHAT: ("reasoning_effort", "reasoning", "chat_template_kwargs"), MESSAGES: ("output_config",), RESPONSES: ("reasoning_effort", "reasoning", "chat_template_kwargs")}
+
+    @staticmethod
+    def asks(**levels):
+        return {k: v if k == "reasoning_effort" else {"reasoning_effort" if k == "chat_template_kwargs" else "effort": v} for k, v in levels.items()}
+
+    def test_it_is_that_word_in_every_field_and_pair_of_fields(self):
+        for model, front in self.fronts.items():
+            same = "low" if model.startswith("deepseek") else "none"
+            for path, fields in self.FIELDS.items():
+                pairs = [{a: "minimal"} for a in fields] + [{a: "minimal", b: other} for a in fields for b in fields if a != b for other in ("high", "low", "none")]
+                for levels in pairs:
+                    with self.subTest(model=model, path=path, levels=levels):
+                        body = {"input" if path == RESPONSES else "messages": [ASKED]}
+
+                        def prompt(word):
+                            status, _, _ = front.post(path, {**body, **self.asks(**{k: word if v == "minimal" else v for k, v in levels.items()})})
+                            return status, front.engine.last_prompt     # (the 35B's template refuses an effort beside no thinking: a 400 either way)
+                        self.assertEqual(prompt("minimal"), prompt(same))
+
+
 class Unread(EveryModel):
     """What holds no text is left out, and said: once a form and client, how many, and never a word of it."""
 

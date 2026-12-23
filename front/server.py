@@ -3071,7 +3071,7 @@ class Service:
 
     def thinks(self, kwargs) -> bool:
         """Whether the reply may open with thinking: unless the request turned it off, in a template that can."""
-        return self.profile.asked(kwargs).get("enable_thinking", True) is not False or self.profile.no_thinking is not None
+        return kwargs.get("enable_thinking", True) is not False or self.profile.no_thinking is not None
 
     def late_notes_start(self, messages, ids):
         """-> where the closing run of LATE_NOTE messages starts in ids, or None without one."""
@@ -4478,7 +4478,7 @@ def make_handler(svc: Service):
             req = svc.with_shared(req, "openai")
 
             past = self._past()
-            messages, tools, kw = openai_to_messages(req, past)
+            messages, tools, kw = openai_to_messages(req, past, svc.profile.minimal)
             self._no_local_images(messages)
             if tool_choice_of(req.get("tool_choice"))[0] == "none":   # as the Responses route: no tools are offered
                 tools = None
@@ -4626,7 +4626,7 @@ def make_handler(svc: Service):
             past = self._past()
             messages = responses_api.input_messages(req, past)
             tools, names, skipped = responses_api.request_tools(req)
-            kw = responses_api.template_kwargs(req, {"reasoning_effort": svc.effort_default()})
+            kw = responses_api.template_kwargs(req, {"reasoning_effort": svc.effort_default()}, svc.profile.minimal)
             try:
                 self._no_local_images(messages)              # as on the chat route: no file read for a foreign page
             except ValueError as e:
@@ -4677,7 +4677,7 @@ def make_handler(svc: Service):
             """Anthropic's token count, which Claude Code asks for its context figures: the prompt this server would
             read for the same request, rendered and tokenized - the model does not run."""
             req = svc.with_shared(req, "anthropic")
-            messages, tools, kw = anthropic_to_messages(req, svc.anthropic_think_unasked)
+            messages, tools, kw = anthropic_to_messages(req, svc.anthropic_think_unasked, minimal=svc.profile.minimal)
             stop_strings(req)                                 # the same 400 as the request itself would get
             check_request_sampling(req)                       # ... likewise a sampling field of the wrong type
             self._json(200, {"input_tokens": len(svc.encode_prompt(messages, tools, kw, store=False))})
@@ -4686,7 +4686,7 @@ def make_handler(svc: Service):
             svc.load()
             req = svc.with_shared(req, "anthropic")
             past = self._past()
-            messages, tools, kw = anthropic_to_messages(req, svc.anthropic_think_unasked, past)
+            messages, tools, kw = anthropic_to_messages(req, svc.anthropic_think_unasked, past, svc.profile.minimal)
             self._no_local_images(messages)
             if tool_choice_of(req.get("tool_choice"))[0] == "none":   # Anthropic's {"type": "none"}: no tools offered
                 tools = None

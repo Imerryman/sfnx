@@ -81,13 +81,6 @@ class EffortPaths(unittest.TestCase):
             with self.subTest(given=given):
                 self.assertEqual(self.level("/v1/chat/completions", body), want)
 
-    def test_minimal_is_no_thinking_where_the_model_has_no_level_for_it(self):
-        self.assertFalse(self.svc.thinks({"reasoning_effort": "minimal"}))
-        for path, body in (("/v1/chat/completions", {"messages": MSG, "chat_template_kwargs": {"reasoning_effort": "minimal"}}),
-                           ("/v1/messages", {"messages": MSG, "max_tokens": 50, "output_config": {"effort": "minimal"}})):
-            with self.subTest(path=path):
-                self.assertEqual(self.level(path, body), "none")
-
     def test_openai_reasoning_object_and_template_kwargs(self):
         for given, want in (("low", "low"), ("medium", "medium"), ("high", "xhigh"), ("none", "none")):
             with self.subTest(given=given):

@@ -169,7 +169,8 @@ class Prompts(Bounded):
         cls.svc = Service(MockEngine(cls.tok, "ok", end_token=EOS), cls.tok, cls.template)
 
     def convert(self, api, req):
-        return openai_to_messages(req) if api == "openai" else anthropic_to_messages(json.loads(json.dumps(req)))
+        return openai_to_messages(req, minimal=DS41.minimal) if api == "openai" else \
+            anthropic_to_messages(json.loads(json.dumps(req)), minimal=DS41.minimal)
 
     def ids(self, api, req):
         return self.svc.encode_prompt(*self.convert(api, req), store=False)
