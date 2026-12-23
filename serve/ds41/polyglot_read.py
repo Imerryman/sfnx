@@ -1,8 +1,9 @@
 """How a Polyglot run stands against recorded ones, on the exercises it has done so far: python3 polyglot_read.py RUN_DIR NAME=DIR...
+                                                                                           python3 polyglot_read.py --table NAME=DIR NAME=DIR...
 
 RUN_DIR and every DIR hold LANG/exercises/practice/NAME/.aider.results.json (polyglot_worker.py's, benchmark.py's). Right on the first try, right within
 two, on the same exercises; the exercises on which the two differ, with the chance of a split like that (or a more uneven one) if the models were
-equal (McNemar, exact); the difference with its 95% interval. Then by language, and what an exercise took."""
+equal (McNemar, exact); the difference with its 95% interval. Then by language, and what an exercise took. --table: any number of runs beside each other, on the exercises all of them have done."""
 import json, math, statistics as st, sys
 from pathlib import Path
 
@@ -22,6 +23,27 @@ def wilson(k, n, z=1.96):
     return m - w, m + w
 
 
+if sys.argv[1] == "--table":
+    runs = {a.split("=", 1)[0]: load(a.split("=", 1)[1]) for a in sys.argv[2:]}
+    same = sorted(set.intersection(*(set(r) for r in runs.values())))
+    if not same: sys.exit("no exercise that all of them have done")
+    q, cols = lambda v, x: sorted(v)[round(x * (len(v) - 1))], []
+    for r in runs.values():
+        x = [r[e] for e in same]
+        n, t, two_ = [v.get("completion_tokens") or 0 for v in x], [v.get("duration") or 0 for v in x], [any(v["tests_outcomes"]) for v in x]
+        one = sum(bool(v["tests_outcomes"][0]) for v in x)
+        cols.append([f"{one} ({100 * one / len(x):.1f}%)", f"{sum(two_)} ({100 * sum(two_) / len(x):.1f}%)", f"{st.median(n):.0f}", f"{st.mean(n):.0f}", q(n, .9), f"{st.median(t):.0f}", f"{st.mean(t):.0f}",
+                     sum(v.get("num_malformed_responses") or 0 for v in x), sum(v.get("test_timeouts") or 0 for v in x)])
+    print(f"the same {len(same)} exercises:\n  {'':<32}" + "".join(f"{x:>18}" for x in runs))
+    for row, v in zip(("right on the first try", "right within two", "tokens an exercise, median", "  mean", "  9 in 10 within", "the model's seconds, median", "  mean", "edits that could not be read", "tests timed out"), zip(*cols)):
+        print(f"  {row:<32}" + "".join(f"{x:>18}" for x in v))
+    names = list(runs)
+    for i, a in enumerate(names):
+        for b in names[i + 1:]:
+            only, theirs = sum(any(runs[a][e]["tests_outcomes"]) > any(runs[b][e]["tests_outcomes"]) for e in same), sum(any(runs[a][e]["tests_outcomes"]) < any(runs[b][e]["tests_outcomes"]) for e in same)
+            m = only + theirs
+            print(f"  {a} against {b}, within two: {only} right only there, {theirs} only here, p = {min(1.0, 2 * sum(math.comb(m, j) for j in range(min(only, theirs) + 1)) / 2**m) if m else 1.0:.2g}")
+    sys.exit()
 mine, done = load(sys.argv[1]), Path(sys.argv[1]).with_suffix(".done.jsonl")
 first, two = lambda r: bool(r["tests_outcomes"][0]), lambda r: any(r["tests_outcomes"])
 print(f"{len(mine)} exercises done")
