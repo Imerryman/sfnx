@@ -1444,19 +1444,25 @@ class StrataEngine:
     YIELDS_MAX = 2   # #656: how often one request's prompt read gives way to a shorter waiting one (config "giveway_times")
     GIVEWAY_LEAST = 1024   # with giveway_new: a read with less to go gives way to nobody, it is soon over
     TURNS_MAX = 8   # a request that has seen so many others take the control lines since it began to wait is the next one
+    BEAT_S = 10.0   # a request that waits for them gives its reader a heartbeat to write every so often
+    LOOKS_S = 2.0   # who waits for them looks every half a second; one that has not for so long stands still: its reader is
+                    # stuck in a write to its client, and nobody is to wait for that
+
+    def _looks(self, entry: list) -> bool:
+        """Whether that request, one of wait_lens, would take the control lines if they were free."""
+        return time.monotonic() - entry[4] < self.LOOKS_S
 
     def _overdue(self, entry: list) -> list:
         """Whose turn at the control lines it is (the caller holds slot_cv): `entry`'s own as much as anybody's, for the
         lock takes whoever comes - unless one has seen TURNS_MAX others go first: a long read among short ones could wait
-        for ever.  Not one that has not looked for two seconds: its reader may be stuck in a write to its client."""
-        now = time.monotonic()
-        return next((e for e in self.wait_lens if self.ctl_epoch - e[3] >= self.TURNS_MAX and now - e[4] < 2.0), entry)
+        for ever.  Not one that stands still."""
+        return next((e for e in self.wait_lens if self.ctl_epoch - e[3] >= self.TURNS_MAX and self._looks(e)), entry)
 
     def _take_control(self, cancel, prompt: list[int], after_epoch: int | None = None, who=None, let_in=()):
         """Waits for the control lines (one prompt read at a time), yielding None heartbeats.  -> the engine process they
         are of; None when cancelled.  `prompt`: what it wants to read there; a read under way looks at it (_shorter_waiting).
-        `after_epoch`: a request whose read gave way lets the requests waiting then go first; `let_in`: those (each is some
-        object, `who`), none of which gives way to it in turn.
+        `after_epoch`: a request whose read gave way lets the requests waiting then go first, or whichever of them does not
+        stand still; `let_in`: those (each is some object, `who`), none of which gives way to it in turn.
         `cancel._strata_run`: the process that this request was first sent to, in this pass or an earlier one.  It has only
         that one's lines and ends with it; without one any process will do."""
         run = getattr(cancel, "_strata_run", None)
@@ -1465,7 +1471,7 @@ class StrataEngine:
             entry = [prompt, who, let_in, self.ctl_epoch, time.monotonic()]
             self.waiting += 1
             self.wait_lens.append(entry)
-        beat = time.monotonic()
+        beat, alone = time.monotonic(), None            # alone: since when nobody else looks
         try:
             while True:
                 if run is not None and self._gone(run):
@@ -1476,8 +1482,11 @@ class StrataEngine:
                     # restart is under way it keeps waiting and goes on with the new engine.
                     raise EngineDied("the engine stopped while this request waited; it was not sent")
                 with self.slot_cv:
-                    entry[4] = time.monotonic()
-                    turn = after_epoch is None or self.ctl_epoch > after_epoch or self.waiting <= 1
+                    entry[4] = now = time.monotonic()
+                    # (for a second, two looks of theirs: when this whole process has stood still everybody's last one is old)
+                    alone = None if any(e is not entry and self._looks(e) for e in self.wait_lens) else alone or now
+                    turn = (after_epoch is None or self.ctl_epoch > after_epoch or self.waiting <= 1 or
+                            (alone is not None and now - alone >= 1.0))
                     turn = turn and self._overdue(entry) is entry
                 of = run or self.run
                 if turn and of.ctl.acquire(timeout=0.5):
@@ -1490,7 +1499,7 @@ class StrataEngine:
                         self.slot_cv.wait(timeout=0.5)
                 if cancel.is_set():
                     return None
-                if time.monotonic() - beat >= 10.0:     # a heartbeat every 10 s, as the engine's own wait
+                if time.monotonic() - beat >= self.BEAT_S:   # as the engine's own wait
                     beat = time.monotonic()
                     yield None
         finally:
@@ -1525,11 +1534,12 @@ class StrataEngine:
         """#656: someone waits for the control lines with a prompt under half this one's: worth giving way to.
         With giveway_new both sides are the tokens to read: the waiters' from _wait_len, this read's from _read_left.
         The waiters' as it is now: since one began to wait, the lane with its start may have become somebody else's.
-        Not someone who gave way to this request (`who`): two would go on sending each other back."""
+        Not someone who gave way to this request (`who`): two would go on sending each other back.  Nor one that stands
+        still: it would not come."""
         if self.giveway_new and plen < self.GIVEWAY_LEAST:
             return False
         with self.slot_cv:
-            others = [(e[0], e[1]) for e in self.wait_lens if who is None or who not in e[2]]
+            others = [(e[0], e[1]) for e in self.wait_lens if (who is None or who not in e[2]) and self._looks(e)]
         return any(self._wait_len(prompt, whose) * 2 <= plen for prompt, whose in others)
 
     def _wait_len(self, prompt: list[int], who=None) -> int:

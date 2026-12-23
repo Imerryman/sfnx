@@ -342,7 +342,8 @@ class PickSlot(unittest.TestCase):
         self.assertEqual(e._read_left(cold, (100_000, 99_999)), len(cold))
         self.assertEqual(e._read_left(cold, None), len(cold))
         # the decision: the returning turn (100) is under half of the cold read's rest (75k); by lengths it was not
-        e.wait_lens = [[returning, None, ()]]
+        alive = time.monotonic() + 3600                        # (who waits looks all the time)
+        e.wait_lens = [[returning, None, (), 0, alive]]
         self.assertTrue(e._shorter_waiting(e._read_left(cold, (100_000, len(cold)))))
         e.giveway_new = False
         self.assertFalse(e._shorter_waiting(len(cold)))
@@ -360,7 +361,7 @@ class PickSlot(unittest.TestCase):
         self.assertFalse(e._shorter_waiting(e.GIVEWAY_LEAST - 1))
         self.assertTrue(e._shorter_waiting(e.GIVEWAY_LEAST))
         me, other = object(), object()
-        e.wait_lens = [[returning, other, {me}]]
+        e.wait_lens = [[returning, other, {me}, 0, alive]]
         self.assertFalse(e._shorter_waiting(5_000, me))
         self.assertTrue(e._shorter_waiting(5_000, object()))
 
@@ -478,7 +479,7 @@ class PickSlot(unittest.TestCase):
             e._note_answered(chats[0], {})
             e._note_answered(chats[1], {})
             self.assertEqual(e._wait_len(chats[1] + [T, 1]), 2)
-            e.wait_lens = [[chats[1] + [T, 1], None, ()]]
+            e.wait_lens = [[chats[1] + [T, 1], None, (), 0, time.monotonic() + 3600]]
             self.assertTrue(e._shorter_waiting(5_000))
         self.assertEqual({name for name, _ in others_get_it}, {"poll", "_held_start"})
         self.assertTrue(all(got for _, got in others_get_it), others_get_it)

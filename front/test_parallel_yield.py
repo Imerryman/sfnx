@@ -632,8 +632,8 @@ class OwedLanes(tp.FakeEngineCase):
 
     def shorter_one_waits(self):
         self.start(2, more=["--nosolo", "--pace", "0.02", "--log-done"])
-        with self.engine.slot_cv:
-            self.engine.wait_lens.append([[0] * 100, object(), (), 0, time.monotonic()])
+        with self.engine.slot_cv:                       # (one that looks all the time)
+            self.engine.wait_lens.append([[0] * 100, object(), (), 0, time.monotonic() + 3600])
             self.engine.waiting += 1
 
     def gives_way(self, text=b"x" * 4000):
@@ -809,6 +809,43 @@ class OwedLanes(tp.FakeEngineCase):
             t.join(20)
         self.assertEqual((late, sorted(said)), ({"first", "second"}, ["first", "second", "third"]), "they wait for each other")
         self.assertFalse(any(e.slot_busy))
+
+    def test_a_read_does_not_wait_for_one_that_stands_still(self):
+        """It gave way to a shorter one whose reader hangs in the write of a heartbeat: that one never takes the lines. The read goes on after a few seconds, and does
+        not give way to it again. When its reader comes back it waits its turn like anybody."""
+        self.start(2, more=["--nosolo", "--pace", "0.02"])
+        e, said = self.engine, []
+        e.BEAT_S, e.YIELDS_MAX = 0.1, 100
+        e.ctl.acquire()
+        still = e._take_control(threading.Event(), [0] * 100, who="still")
+        self.assertIsNone(next(still))                  # it waits, and here its reader stops
+        e.ctl.release()
+        read = threading.Thread(target=lambda: said.extend(t for t in e.generate(list(b"x" * 3000), 60, {}, threading.Event()) if t is not None), daemon=True)
+        read.start()
+        read.join(20)
+        self.assertTrue(said, "it waits for one that does not come")
+        self.assertEqual([x[0] for x in self.logged()], ["BGEN", "YIELD", "BGEN"])
+        self.assertEqual((e.waiting, len(e.wait_lens)), (1, 1))
+        while (got := next(still, "gone")) is None:
+            pass
+        self.assertEqual((got, e.waiting, e.wait_lens), ("gone", 0, []))
+        e.ctl.release()                                 # (it had them)
+
+    def test_nor_overtakes_one_that_looks(self):
+        """Not even when the whole server has stood still, and everybody's last look is old."""
+        read, _ = self.gives_way()
+        self.until(lambda: self.engine.slot_owed)
+        entry = self.engine.wait_lens[0]
+        time.sleep(3.5)
+        self.assertEqual([x[0] for x in self.logged()], ["BGEN", "YIELD"])
+        entry[4] = time.monotonic() - 3
+        time.sleep(0.7)                                 # (the read has looked meanwhile)
+        entry[4] = time.monotonic() + 3600
+        time.sleep(1.0)
+        self.assertEqual([x[0] for x in self.logged()], ["BGEN", "YIELD"])
+        self.comes_back()
+        read.join(20)
+        self.assertEqual([x[0] for x in self.logged()][:3], ["BGEN", "YIELD", "BGEN"])
 
     def test_one_that_does_not_look_holds_nobody_up(self):
         """A request whose client takes nothing more stands still in the middle of its wait: its turn is not waited for."""
