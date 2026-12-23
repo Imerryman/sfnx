@@ -906,7 +906,9 @@ struct BulkStage {
             ~Leave() { if (l.owns_lock()) l.unlock(); }
         } leave{held};
         begin(chunk.kept(sp.lo));
-        crew->watch_us = errand->watch_us = chunk.rows <= BULK_WATCHED ? 20000 : 100;
+        // Between a layer's launches the crew watches for the next. While the CPU computes it sleeps, watching would take cores from the pool, and is
+        // woken once a layer. The errand's own idle time is the cards' part of a layer, when the pool has nothing to do either.
+        crew->watch_us = 300, errand->watch_us = chunk.rows <= BULK_WATCHED ? 20000 : 100;
         tally = {};
         names.clear(), mark_layer.clear(), layers.clear();
         host(nullptr);
