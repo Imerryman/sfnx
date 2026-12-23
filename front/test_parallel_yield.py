@@ -12,7 +12,7 @@ import urllib.request
 from pathlib import Path
 from unittest import mock
 from front import test_parallel as tp
-from front.server import rest_of
+from front.server import StrataEngine, rest_of
 
 
 class ParallelServiceYield(tp.FakeEngineCase):
@@ -177,7 +177,7 @@ class ParallelServiceYield(tp.FakeEngineCase):
         long.join(30)
         self.assertEqual(short["choices"][0]["message"]["content"], "ok, done.")
         self.assertEqual(res["long"]["choices"][0]["message"]["content"], "ok, " + "la " * 15 + "done.")
-        self.assertEqual([x.split()[0] for x in self.log.read_text().splitlines()], ["BGEN", "BGEN"])
+        self.assertEqual([x.split()[0] for x in self.log.read_text().splitlines() if not x.startswith("GONE ")], ["BGEN", "BGEN"])
         self.assertFalse(any(self.engine.slot_busy))
 
     def test_a_slot_given_back_early_keeps_the_claim_of_the_request_that_took_it_next(self):
@@ -516,6 +516,82 @@ class ParallelServiceYield(tp.FakeEngineCase):
         t.join(60)
         self.assertEqual(res["r"]["choices"][0]["message"]["content"], "ok, done.")
         self.assertEqual(self.get("/metrics")["live"]["queued"], 0)
+
+
+class OwedLanes(tp.FakeEngineCase):
+    """A lane with the part read of a request that gave way is nobody else's in the engine until that request is back, or one more BSTOP says that it is not
+    coming. A request that forgets to say so leaves a lane that no prompt gets."""
+
+    def gives_way(self, prompt=4000):
+        """A long read that has a shorter one waiting (the test itself): -> its thread, its cancel event. Nobody has the control lines."""
+        self.start(2, more=["--nosolo", "--pace", "0.02"])
+        e, gone = self.engine, threading.Event()
+        with e.slot_cv:
+            e.wait_lens.append([100, object(), (), 0, time.monotonic()])
+            e.waiting += 1
+        read = threading.Thread(target=lambda: list(e.generate(list(b"x" * prompt), 60, {}, gone)))
+        read.start()
+        return read, gone
+
+    def until(self, what):
+        end = time.time() + 20
+        while not what():
+            self.assertLess(time.time(), end, self.logged())
+            time.sleep(0.01)
+
+    def logged(self):
+        return [x.split() for x in self.log.read_text().splitlines()] if self.log.exists() else []
+
+    def test_one_that_goes_while_its_lane_waits(self):
+        read, gone = self.gives_way()
+        self.until(lambda: self.engine.slot_owed)
+        slot = next(iter(self.engine.slot_owed))
+        self.assertTrue(self.engine.slot_busy[slot])
+        gone.set()
+        read.join(20)
+        self.until(lambda: self.logged()[-1] == ["GONE", str(slot)])
+        self.assertEqual((self.engine.slot_owed, any(self.engine.slot_busy)), ({}, False))
+
+    def test_one_that_goes_in_the_moment_it_gives_way(self):
+        """The engine has kept the lane, the request does not come to know of it. Nor does the next one take that for its own."""
+        send, take, turns, box = StrataEngine._send, StrataEngine._take_control, [], []
+
+        def leaves(e, text):
+            send(e, text)
+            if text.startswith("BYIELD "):
+                self.until(lambda: box)
+                box[0].set()
+
+        def turn(e, *a, **k):
+            turns.append(k["who"])
+            return (yield from take(e, *a, **k))
+        with mock.patch.object(StrataEngine, "_send", leaves), mock.patch.object(StrataEngine, "_take_control", turn):
+            read, gone = self.gives_way()
+            box.append(gone)
+            read.join(20)
+            self.until(lambda: self.logged()[-1][0] == "GONE")
+            self.assertEqual([x[0] for x in self.logged()], ["BGEN", "YIELD", "GONE"])
+            self.assertEqual((self.engine.slot_owed, any(self.engine.slot_busy)), ({}, False))
+            with self.engine.slot_cv:
+                self.engine.wait_lens.clear()
+                self.engine.waiting = 0
+            self.assertTrue([t for t in self.engine.generate(list(b"another"), 60, {}, threading.Event()) if t is not None])
+        self.assertEqual(len(turns), 2, "the next request waited for a second turn")
+
+    def test_one_that_comes_back_to_an_engine_started_again(self):
+        """Its slot was the old engine's: in the new one somebody else has it."""
+        read, _ = self.gives_way()
+        e = self.engine
+        self.until(lambda: e.slot_owed)
+        with e.slot_cv:                                 # as a start leaves it, and then another request in slot 0
+            e.gen += 1
+            e.slot_busy, e.slot_claims, e.slot_owed = [True, False], {0}, {}
+            e.wait_lens.pop(0)
+            e.waiting -= 1
+            e.slot_cv.notify_all()
+        read.join(20)
+        self.assertEqual([x[1] for x in self.logged() if x[0] == "BGEN"], ["0", "1"])
+        self.assertEqual((e.slot_busy, e.slot_claims), ([True, False], {0}))
 
 
 class GiveWayByNewTokens(tp.FakeEngineCase):
