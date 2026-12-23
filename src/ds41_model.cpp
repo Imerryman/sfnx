@@ -1670,7 +1670,8 @@ void CardLoader::release() noexcept {
 }
 CardLoader::~CardLoader() { release(); }
 void CardLoader::verify(const Gguf& g) const {
-    for (const auto& c : cards) {
+    parallel_for(cards.size(), load_threads() ? int(cards.size()) : 0, [&](size_t i) {   // a card a thread, as they were loaded
+        const auto& c = cards[i];
         gpu_check(cudaSetDevice(c.device), "ds41 verify device");
         size_t samples = 0;
         for (const auto& dt : c.tensors) {
@@ -1707,7 +1708,7 @@ void CardLoader::verify(const Gguf& g) const {
             }
         }
         std::printf("card %d device %d: %zu tensors, %zu row checks PASS\n", c.logical, c.device, c.tensors.size(), samples);
-    }
+    });
 }
 std::unique_ptr<cpu::NumaArena> fill_cold(const LoadPlan& p, const Gguf& g, int stage, const std::vector<int>& nodes, bool pack8,
                                           const std::vector<std::vector<int>>& also) {
