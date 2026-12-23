@@ -311,14 +311,17 @@ double ghz() {   // the core's clock at this moment: a chain of dependent adds
     for (int i = 0; i < 400000; ++i) asm volatile("add $1, %0\n add $1, %0\n add $1, %0\n add $1, %0\n add $1, %0\n add $1, %0\n add $1, %0\n add $1, %0\n" : "+r"(x));
     return 3200000.0 / (double) std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count();
 }
-template <class F> double cycles(F&& f, double steps) {   // the least of many short spells: a shared box only ever adds
+// The least of many short spells, as a shared box only ever adds time. A spell counts when the clock was the same before and after: one whose clock
+// was read low, because something else had the core just then, would come out with too few cycles
+template <class F> double cycles(F&& f, double steps) {
     double best = 1e30;
-    for (int k = 0; k < 120; ++k) {
+    for (int k = 0, good = 0; k < 400 && good < 80; ++k) {
         const double g0 = ghz();
         const auto t0 = std::chrono::steady_clock::now();
         for (int i = 0; i < 8; ++i) f();
-        const double ns = (double) std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count() / 8;
-        best = std::min(best, ns * std::min(g0, ghz()) / steps);
+        const double ns = (double) std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count() / 8, g1 = ghz();
+        if (std::min(g0, g1) < 0.98 * std::max(g0, g1)) continue;
+        ++good, best = std::min(best, ns * std::max(g0, g1) / steps);
     }
     return best;
 }
