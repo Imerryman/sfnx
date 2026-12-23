@@ -286,11 +286,11 @@ class PickSlot(unittest.TestCase):
     def test_give_way_counts_what_no_slot_holds(self):
         # the engine also keeps a conversation that ran on the solo path, or whose slot another request has taken since
         T = StrataEngine.TURN_ID
-        e = self.engine(2)
+        e = self.engine(3)
         e.slot_cv = threading.Condition()
         e.giveway_new = True
         system = [T, 5] + list(range(500, 3_500))                                   # all chats of a tool begin alike
-        chats = [system + [T, 100 + c] + list(range(10_000 * c, 10_000 * c + 5_000)) + [T, 7, 8, 9] for c in (1, 2, 3)]
+        chats = [system + [T, 100 + c] + list(range(10_000 * c, 10_000 * c + 5_000)) + [T, 7, 8, 9] for c in (1, 2, 3, 4)]
         said = [50, 51, 52]
         e._note_answered(chats[0] + said, {})
         self.assertEqual(e._wait_len(chats[0] + said + [T, 1, 2]), 3)               # the reply came back as it was
@@ -302,10 +302,11 @@ class PickSlot(unittest.TestCase):
         e._note_answered(longer + said, {})
         self.assertEqual(e.answered, [longer + said, chats[1] + said])
         e._note_answered(chats[2] + said, {})
-        self.assertEqual(e.answered, [chats[2] + said, longer + said])
+        e._note_answered(chats[3] + said, {})
+        self.assertEqual(e.answered, [chats[3] + said, chats[2] + said, longer + said])
         # nothing that no slot holds is counted after a one-off request, nor with an engine that has no conversation cache
         e._note_answered(chats[1], {"strata_checkpoint": False})
-        self.assertEqual(e._wait_len(longer + said + [T, 1]), len(longer) + 5)
+        self.assertEqual(e._wait_len(chats[3] + said + [T, 1]), len(chats[3]) + 5)
         e.info = {"conversation_cache_mib": 0}
         e._note_answered(longer + said, {})
         self.assertEqual(e._wait_len(longer + said + [T, 1]), len(longer) + 5)
