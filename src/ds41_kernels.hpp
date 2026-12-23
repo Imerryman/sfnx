@@ -78,6 +78,8 @@ void hc_prepare(float* scratch, int cap = 0);
 // FNX_DS41_SMALL_CODE: boundaries whose code is half as long, the same steps. An SM keeps 128 KB of code and a layer's kernels have 280 to 408, so a window
 // fetches each kernel's again: the 20 rounds of the mixes laid out one after the other make a boundary 64 KB, a loop of them 34. For the launches after the call
 void set_small_code(bool on);
+// FNX_DS41_SUM_HALVES: the projections and the experts add up a warp's sums by halves, all at once in the same trees: at 16 rows 62 shuffles for 320
+void set_sum_halves(bool on);
 // the window's start: every row's four streams its token's embedding (emb [T][N]), pre = (1, 0, 0, 0)
 void hc_init(const float* emb, float* R, float* mix, int T, cudaStream_t st);
 void hc_boundary(float* R, float* mix, const HcWrite& w, const HcMix& m, const HcRead& r, float* tap, float* scratch, unsigned* err,

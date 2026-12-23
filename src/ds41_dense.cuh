@@ -14,7 +14,7 @@ struct DenseArgs {
     int T;
     ShareMix mix;          // MIX: the blocks from there on, one a row, make a boundary's mixing numbers (ds41_share.cuh)
 };
-template <int TM, int R, bool MIX = false>
+template <int TM, int R, bool MIX = false, bool HALVES = false>
 __global__ void __launch_bounds__(DR_THREADS) k_dense_rows(DenseArgs a) {
     const int bx = blockIdx.x;
     if constexpr (MIX)
@@ -70,6 +70,8 @@ __global__ void __launch_bounds__(DR_THREADS) k_dense_rows(DenseArgs a) {
                 }
         }
     }
+    if constexpr (HALVES && R * TM > 1)
+        return each_sum(acc, lane, [&](int r, int t, float x) { if (r < live && t < T) s.y[(size_t) t * s.ys + row0 + r] = x; });
 #pragma unroll
     for (int r = 0; r < R; ++r)
 #pragma unroll
@@ -80,18 +82,23 @@ __global__ void __launch_bounds__(DR_THREADS) k_dense_rows(DenseArgs a) {
             if (lane == 0 && r < live && t < T) s.y[(size_t) t * s.ys + row0 + r] = x;
         }
 }
+template <int R, bool MIX, bool HALVES>
+void dense_launch_as(const DenseArgs& a, int blocks, cudaStream_t st) {
+    switch (a.T) {
+        case 1: k_dense_rows<1, R, MIX, HALVES><<<blocks, DR_THREADS, 0, st>>>(a); break;
+        case 2: k_dense_rows<2, R, MIX, HALVES><<<blocks, DR_THREADS, 0, st>>>(a); break;
+        case 3: k_dense_rows<3, R, MIX, HALVES><<<blocks, DR_THREADS, 0, st>>>(a); break;
+        case 4: k_dense_rows<4, R, MIX, HALVES><<<blocks, DR_THREADS, 0, st>>>(a); break;
+        case 5: k_dense_rows<5, R, MIX, HALVES><<<blocks, DR_THREADS, 0, st>>>(a); break;
+        case 6: k_dense_rows<6, R, MIX, HALVES><<<blocks, DR_THREADS, 0, st>>>(a); break;
+        case 7: case 8: k_dense_rows<8, R, MIX, HALVES><<<blocks, DR_THREADS, 0, st>>>(a); break;
+        default:
+            if (a.T <= 12) k_dense_rows<12, R, MIX, HALVES><<<blocks, DR_THREADS, 0, st>>>(a);
+            else k_dense_rows<DR_ROWS, R, MIX, HALVES><<<blocks, DR_THREADS, 0, st>>>(a);
+    }
+}
 template <int R, bool MIX = false>
 void dense_launch(const DenseArgs& a, int blocks, cudaStream_t st) {
-    switch (a.T) {
-        case 1: k_dense_rows<1, R, MIX><<<blocks, DR_THREADS, 0, st>>>(a); break;
-        case 2: k_dense_rows<2, R, MIX><<<blocks, DR_THREADS, 0, st>>>(a); break;
-        case 3: k_dense_rows<3, R, MIX><<<blocks, DR_THREADS, 0, st>>>(a); break;
-        case 4: k_dense_rows<4, R, MIX><<<blocks, DR_THREADS, 0, st>>>(a); break;
-        case 5: k_dense_rows<5, R, MIX><<<blocks, DR_THREADS, 0, st>>>(a); break;
-        case 6: k_dense_rows<6, R, MIX><<<blocks, DR_THREADS, 0, st>>>(a); break;
-        case 7: case 8: k_dense_rows<8, R, MIX><<<blocks, DR_THREADS, 0, st>>>(a); break;
-        default:
-            if (a.T <= 12) k_dense_rows<12, R, MIX><<<blocks, DR_THREADS, 0, st>>>(a);
-            else k_dense_rows<DR_ROWS, R, MIX><<<blocks, DR_THREADS, 0, st>>>(a);
-    }
+    if (sum_halves_.load(std::memory_order_acquire)) dense_launch_as<R, MIX, true>(a, blocks, st);
+    else dense_launch_as<R, MIX, false>(a, blocks, st);
 }

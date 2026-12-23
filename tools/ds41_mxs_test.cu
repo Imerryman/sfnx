@@ -1,7 +1,8 @@
 // The two-plane expert kernels (experts_split, src/ds41_mxs.cuh) against experts_gu / experts_down, one card, no model
 // file: every g and u, every h and scale, every down row bit for bit, on the slice widths of the six- and eight-card
 // plans and DSpark's whole experts, at the row counts of decode and prompt windows; the planes turned back give the
-// file's bytes. Then both ways' speed on experts that do not fit L2 (printed, not checked).
+// file's bytes; and the experts and the shared one with their sums by halves (FNX_DS41_SUM_HALVES) against the old ones. Then the ways' speed on experts that do
+// not fit L2 (printed, not checked), the shared expert's as an engine runs it: beside the experts on a side stream, or with them.
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
@@ -135,6 +136,20 @@ template <class F> double graph_us(cudaStream_t st, int reps, F body) {
 void run(int ffs, Rng& g, cudaStream_t st) {
     const int nb = ffs / 32, n = ffs == FF ? 24 : 48;
     Slab gu(n, size_t(2) * ffs * KB, g), dn(n, size_t(N) * nb, g);
+    // the shared expert: Q8_0 in the split layout
+    const auto q8 = [&](size_t values, std::vector<int8_t>& q, std::vector<uint16_t>& d) {
+        q.resize(values), d.resize(values / 32);
+        for (auto& v : q) v = int8_t(g.below(255) - 127);
+        for (auto& v : d) v = uint16_t(0x1400 + g.below(0x800));
+    };
+    std::vector<int8_t> q1, q2;
+    std::vector<uint16_t> d1, d2;
+    q8(size_t(2) * ffs * N, q1, d1), q8(size_t(N) * ffs, q2, d2);
+    const Dev<int8_t> SGQ(q1), SDQ(q2);
+    const Dev<uint16_t> SGD(d1), SDD(d2);
+    cudaStream_t side;
+    cudaEvent_t fork, join;
+    cu(cudaStreamCreateWithFlags(&side, cudaStreamNonBlocking)), cu(cudaEventCreate(&fork)), cu(cudaEventCreate(&join));
     for (int T : {1, 2, 3, 4, 5, 6, 8, 11, 16, 32}) {
         for (int hot : {0, 7}) {
             const Picks p = picks(T, n, hot, g);
@@ -158,6 +173,22 @@ void run(int ffs, Rng& g, cudaStream_t st) {
                 experts_split({nullptr, 0, gu.ep_planes->p}, {nullptr, 0, dn.ep_planes->p}, ffs, J.p, NJ.p, cap, np, Q.p, D.p, W.p, LIM, GU2.p, HQ2.p, P2.p, N, T, st);
             };
             old(), split();
+            Dev<float> SG(size_t(T) * 2 * ffs), SO(size_t(T) * N), OUT(SO.n);
+            Dev<Q81> SH(size_t(T) * nb);
+            Dev<unsigned> MASK(std::vector<unsigned>(size_t(T), 63u));
+            const fnx::Q8S sgu{SGQ.p, SGD.p, nullptr}, sdn{SDQ.p, SDD.p, nullptr};
+            auto shared = [&](cudaStream_t on) { shared_expert(sgu, sdn, ffs, XQ.p, LIM, SG.p, SH.p, SO.p, N, T, on); };
+            shared(st);
+            // and the experts with their sums by halves (FNX_DS41_SUM_HALVES)
+            Dev<float> GU4(GU.n), P4(P.n), SG3(SG.n), SO3(SO.n);
+            Dev<Q81> HQ4(HQ.n), SH3(SH.n);
+            auto halves = [&] {
+                set_sum_halves(true);
+                shared_expert(sgu, sdn, ffs, XQ.p, LIM, SG3.p, SH3.p, SO3.p, N, T, st);
+                experts_split({nullptr, 0, gu.ep_planes->p}, {nullptr, 0, dn.ep_planes->p}, ffs, J.p, NJ.p, cap, np, Q.p, D.p, W.p, LIM, GU4.p, HQ4.p, P4.p, N, T, st);
+                set_sum_halves(false);
+            };
+            halves();
             cu(cudaStreamSynchronize(st));
             const std::string tag = "ffs " + std::to_string(ffs) + " T=" + std::to_string(T) + (hot ? " hot" : "");
             const auto h = HQ.get();
@@ -173,14 +204,25 @@ void run(int ffs, Rng& g, cudaStream_t st) {
             check(same(GU.get(), GU2.get()), tag + ": g and u");
             check(hs, tag + ": h");
             check(same(P.get(), P2.get()), tag + ": down");
+            check(same(GU.get(), GU4.get()) && same(P.get(), P4.get()) && same(SO.get(), SO3.get()), tag + ": the experts and the shared one, sums by halves");
             if (!hot && (T == 1 || T == 5 || T == 6 || T == 16 || T == 32)) {
                 const double a = graph_us(st, 40, old), b = graph_us(st, 40, split);
                 const double bytes = double(p.distinct) * 3 * N * ffs / 32 * 17;
                 std::printf("  ffs %4d T=%-2d %3d experts: blocks %7.1f us (%4.0f GB/s), planes %7.1f us (%4.0f GB/s), %.2fx\n", ffs, T, p.distinct, a,
                             bytes / a / 1e3, b, bytes / b / 1e3, a / b);
+                const auto combine = [&](const float* part, const float* sh) { moe_combine(part, N, MASK.p, sh, N, OUT.p, N, T, st); };
+                const double beside = graph_us(st, 40, [&] {
+                    for (int l = 0; l < 4; ++l) {
+                        cu(cudaEventRecord(fork, st)), cu(cudaStreamWaitEvent(side, fork, 0)), shared(side), cu(cudaEventRecord(join, side));
+                        split(), cu(cudaStreamWaitEvent(st, join, 0)), combine(P2.p, SO.p);
+                    }
+                }) / 4;
+                std::printf("            and the shared expert beside them, combined: %.1f us a layer; the experts alone %.1f, sums by halves %.1f\n", beside, b,
+                            graph_us(st, 40, [&] { set_sum_halves(true); split(); set_sum_halves(false); }));
             }
         }
     }
+    cudaEventDestroy(fork), cudaEventDestroy(join), cudaStreamDestroy(side);
 }
 }  // namespace
 

@@ -326,7 +326,7 @@ WindowBytes window_bytes(const CardPlan& c,const StagePlan& st,int rows,int cont
 void ds41_buffers(CardBuf& b,ds41::Runtime& rt,const Gguf& g,int k){
     auto& lc=rt.loader->cards.at(k);const auto& cp=rt.plan.model.cards.at(k);const auto& sp=rt.plan.model.stages.at(cp.stage);
     const auto flag=[](const char* name){const auto v=env_int(name,0);if(v!=0&&v!=1)throw std::runtime_error(std::string(name)+": 0 or 1");return v==1;};
-    const bool small=flag("FNX_DS41_SMALL_CODE");ds41::set_small_code(small);
+    const bool small=flag("FNX_DS41_SMALL_CODE");ds41::set_small_code(small);ds41::set_sum_halves(flag("FNX_DS41_SUM_HALVES"));
     rt.merge=flag("FNX_DS41_MERGE");rt.engram_share=flag("FNX_DS41_ENGRAM_SHARE");
     rt.score_share=flag("FNX_DS41_SCORE_SHARE");
     if(rt.score_share&&!rt.merge)throw std::runtime_error("FNX_DS41_SCORE_SHARE=1 needs FNX_DS41_MERGE=1");

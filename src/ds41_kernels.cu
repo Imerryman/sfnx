@@ -89,6 +89,39 @@ __device__ __forceinline__ float wsum_scatter32(float (&v)[32]) {
     return v[0];
 }
 
+// The warp's sums of C values a lane, by halves (FNX_DS41_SUM_HALVES): a lane keeps one half of its values and gives its partner, O lanes off, the other.
+// Lane l ends with the sum of value l >> (5 - log2 C), made in wsum's tree and so with its bits, by C + 4 - log2 C shuffles where wsum takes 5 C
+// (O 8: of a group of 16 lanes, l >> (4 - log2 C))
+template <int C, int O, int V>
+__device__ __forceinline__ void sum_halves(float (&v)[V], int lane) {
+    if constexpr (O > 0 && C > 1) {
+        const bool up = lane & O;
+#pragma unroll
+        for (int i = 0; i < C / 2; ++i) {
+            const float keep = up ? v[i + C / 2] : v[i], send = up ? v[i] : v[i + C / 2];
+            v[i] = keep + __shfl_xor_sync(FULL, send, O);
+        }
+        sum_halves<C / 2, O / 2>(v, lane);
+    } else if constexpr (O > 0) {
+        v[0] += __shfl_xor_sync(FULL, v[0], O);
+        sum_halves<1, O / 2>(v, lane);
+    }
+}
+__host__ __device__ constexpr int two_up(int n) { return n <= 1 ? 1 : 2 * two_up((n + 1) / 2); }
+__host__ __device__ constexpr int two_log(int n) { return n <= 1 ? 0 : 1 + two_log(n / 2); }
+// the sums of a[A][B] over a group of G lanes (32, or 16: lane is the place in the group), put(i, j, sum) by one lane each
+template <int G = 32, int FROM = 0, int A, int B, class Put>
+__device__ __forceinline__ void each_sum(const float (&a)[A][B], int lane, Put put) {
+    constexpr int ALL = A * B, LEFT = ALL - FROM < G ? ALL - FROM : G, V = two_up(LEFT), SH = two_log(G) - two_log(V);
+    float v[V];
+#pragma unroll
+    for (int i = 0; i < V; ++i) v[i] = i < LEFT ? a[(FROM + i) / B][(FROM + i) % B] : 0.0f;
+    sum_halves<V, G / 2>(v, lane);
+    const int at = FROM + (lane >> SH);
+    if (!(lane & ((1 << SH) - 1)) && at < ALL) put(at / B, at % B, v[0]);
+    if constexpr (FROM + G < ALL) each_sum<G, FROM + G>(a, lane, put);
+}
+
 // ---------------------------------------------------------------- the hyper-connections
 constexpr int HC_THREADS = 512, HC_SLOTS = HC_THREADS / 64;   // rows side by side in a share: two warps (64 columns) a row
 constexpr int HC_V = 2 + HC_MIX;                              // a (share, row)'s sums: X'^2, z^2, the 24 dots
@@ -872,6 +905,7 @@ struct FfnArgs {
     block_q8_1* hq;             // h's output, down's input: [pick][ffs / 32]
     float* out;                 // down: rows by pick at stride os
     int os;
+    bool halves = false;        // down: a group of 32 lanes adds up by halves (set_sum_halves)
 };
 template <int KIND>
 __device__ __forceinline__ WBlk w_blk(const FfnArgs& a, int e, int row, int ncols, int b) {
@@ -993,6 +1027,12 @@ __global__ void __launch_bounds__(DN_THREADS) k_ffn_down(FfnArgs a, int gs, int 
                         for (int r = 0; r < outputs; ++r) acc[r][j] += blk_dot(w[r], y);
                     }
             }
+            if (a.halves && gs >= 16) {   // (the loop below takes eleven instructions a step: four rows' sums as many as their products)
+                const auto put = [&](int r, int j, float v) { if (pass.row(j) < n) a.out[(size_t) jb.out[pass.row(j)] * a.os + row + r] = v; };
+                if (gs == 32) each_sum(acc, gl, put);
+                else each_sum<16>(acc, gl, put);
+                continue;
+            }
 #pragma unroll
             for (int r = 0; r < outputs; ++r)
 #pragma unroll
@@ -1099,6 +1139,7 @@ int hc_grid_of(const float* scratch) {
     throw std::runtime_error("ds41 hc_boundary: a scratch hc_prepare never saw");
 }
 
+std::atomic<bool> sum_halves_{false};   // set_sum_halves
 // the most rows a job of this launch has, rounded up to a compiled count
 int rows_tt(int T) {
     const int m = std::min(T, JOB_ROWS);
@@ -1106,7 +1147,8 @@ int rows_tt(int T) {
 }
 // Even a tiled down launch stages the complete job once, before its single barrier.
 template <int KIND, int TT, bool Tiled = false>
-void launch_dot(bool down, const FfnArgs& a, int jobs, int sm_rows, cudaStream_t st) {
+void launch_dot(bool down, FfnArgs a, int jobs, int sm_rows, cudaStream_t st) {
+    a.halves = sum_halves_.load(std::memory_order_acquire);
     if (down) {
         const int nb = a.ffs / 32, gs = nb <= 8 ? 8 : nb <= 16 ? 16 : 32;
         const int rpb = jobs >= 24 ? 128 : jobs >= 8 ? 64 : 32;
@@ -1152,6 +1194,7 @@ void need_ffs(int ffs, const char* who) {
 size_t hc_scratch_floats(int T) { return HC_PART0 + (size_t) T * (HC_SHARES * HC_V + HC); }
 
 static std::atomic<bool> small_code_{false};
+void set_sum_halves(bool on) { sum_halves_.store(on, std::memory_order_release); }
 void set_small_code(bool on) { small_code_.store(on, std::memory_order_release); }
 void hc_prepare(float* scratch, int cap) {
     need(scratch && (cap >= 0 || cap == HC_APART), "hc_prepare: no scratch");
@@ -1344,6 +1387,22 @@ void mx_unpack_planes(const void* packed, int nb, void* gu, void* down, cudaStre
     k_mxs_unpack<<<640, 256, 0, st>>>(from + (size_t) 2 * nb * N * 17, (uint8_t*) down, N, nb, true);
     ck("mx_unpack_planes");
 }
+template <bool HALVES>
+static void mxs_launch(const MxsArgs& g, const MxsArgs& d, dim3 gu, dim3 dn, int jobs, int cap, int gs, int rpb, size_t smem, cudaStream_t st) {
+    switch (cap) {
+        case 1: k_mxs_gu<1, HALVES><<<gu, GU_THREADS, 0, st>>>(g); break;
+        case 2: k_mxs_gu<2, HALVES><<<gu, GU_THREADS, 0, st>>>(g); break;
+        case 4: k_mxs_gu<4, HALVES><<<gu, GU_THREADS, 0, st>>>(g); break;
+        default: k_mxs_gu<8, HALVES><<<gu, GU_THREADS, 0, st>>>(g);
+    }
+    k_mxs_h<<<dim3(MXS_H_BLOCKS, jobs), 256, 0, st>>>(g);
+    switch (cap) {
+        case 1: k_mxs_down<1, HALVES><<<dn, DN_THREADS, smem, st>>>(d, gs, rpb); break;
+        case 2: k_mxs_down<2, HALVES><<<dn, DN_THREADS, smem, st>>>(d, gs, rpb); break;
+        case 4: k_mxs_down<4, HALVES><<<dn, DN_THREADS, smem, st>>>(d, gs, rpb); break;
+        default: k_mxs_down<8, HALVES><<<dn, DN_THREADS, smem, st>>>(d, gs, rpb);
+    }
+}
 void experts_split(const MxExperts& gu, const MxExperts& dn, int ffs, const Job* jobs, const int* njobs, int njobs_cap, int picks,
                    const int8_t* xq, const float* xd, const float* topw, float lim, float* gu_f32, void* hq, float* part, int ps, int T, cudaStream_t st) {
     need_rows(T, "experts_split");
@@ -1360,19 +1419,8 @@ void experts_split(const MxExperts& gu, const MxExperts& dn, int ffs, const Job*
     const int gs = nb <= 8 ? 8 : nb <= 16 ? 16 : 32, rpb = njobs_cap >= 24 ? 128 : njobs_cap >= 8 ? 64 : 32;
     const dim3 dn_grid(N / rpb, njobs_cap);
     const size_t smem = mxs_down_smem(std::min(T, JOB_ROWS), nb);
-    switch (cap) {
-        case 1: k_mxs_gu<1><<<gu_grid, GU_THREADS, 0, st>>>(g); break;
-        case 2: k_mxs_gu<2><<<gu_grid, GU_THREADS, 0, st>>>(g); break;
-        case 4: k_mxs_gu<4><<<gu_grid, GU_THREADS, 0, st>>>(g); break;
-        default: k_mxs_gu<8><<<gu_grid, GU_THREADS, 0, st>>>(g);
-    }
-    k_mxs_h<<<dim3(MXS_H_BLOCKS, njobs_cap), 256, 0, st>>>(g);
-    switch (cap) {
-        case 1: k_mxs_down<1><<<dn_grid, DN_THREADS, smem, st>>>(d, gs, rpb); break;
-        case 2: k_mxs_down<2><<<dn_grid, DN_THREADS, smem, st>>>(d, gs, rpb); break;
-        case 4: k_mxs_down<4><<<dn_grid, DN_THREADS, smem, st>>>(d, gs, rpb); break;
-        default: k_mxs_down<8><<<dn_grid, DN_THREADS, smem, st>>>(d, gs, rpb);
-    }
+    if (sum_halves_.load(std::memory_order_acquire)) mxs_launch<true>(g, d, gu_grid, dn_grid, njobs_cap, cap, gs, rpb, smem, st);
+    else mxs_launch<false>(g, d, gu_grid, dn_grid, njobs_cap, cap, gs, rpb, smem, st);
     ck("experts_split");
 }
 
