@@ -20,9 +20,11 @@ until compgen -G "$out/*.ready" > /dev/null && [[ -z ${GO:-} || -e $out/go ]]; d
 [[ -e $out/rec/settings.json ]] && mv "$out/rec/settings.json" "$out/rec/settings.$(date -u +%H%M%S).json"   # (the client before this one)
 python3 "$here/poly_record.py" settings "$out" "$P" || true
 end=$((SECONDS + 60 * ${MINUTES:-60})); rm -f "$P/stop"
-( crashes=0
+( crashes=0 i=0
   while [[ ! -e $P/stop ]]; do
     sleep 3
+    # an engine stuck in a CUDA call: nobody else would end it. DeepSeek's front end starts a new one at the next request; Qwen's ends with it, and the queue's next line goes on
+    if (( ++i % 10 == 0 )) && python3 "$here/hang.py" "$out" >> "$P/crashes.log"; then docker exec "$cname" pkill -9 -f bin/sfnx; sleep 60; fi
     n=$(cat "$out"/*.server.log 2> /dev/null | grep -c "the engine had stopped")
     if (( n > crashes )); then
         crashes=$n; label=$(basename "$(ls "$out"/*.server.log | head -1)" .server.log)
