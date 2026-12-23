@@ -114,3 +114,34 @@ What each stage did (first, second), % of the time:
 
 The replay also puts another cut between the stages within 1% of 20 + 20, so none was tried: that holds until the draft is moved or gets faster.
 
+## Does more load fill the cards? Two to six agents
+
+Sharing from 256 tokens throughout. Two and three agents are the arm above (786,432 positions); four, five and six worked at once for 130 seconds each on another load with 983,040 positions, all with 133,000 tokens and more.
+
+| | Stretches of 5 s | Windows a second | Tokens read a second | Turns an hour at equal work (95%) | Against the first | First word: 19 in 20 within, the longest | One agent's turn, s |
+|---|---|---|---|---|---|---|---|
+| two | 38 | 32.7 | 134 | 1674 (1630 to 1711) | - | 2.0, 2.6 s | 4.3 |
+| three | 49 | 37.0 | 104 | 1778 (1731 to 1826) | +6% (+3 to +10) | 2.6, 3.5 s | 6.1 |
+| four | 21 | 28.6 | 259 | 1675 (1382 to 1914) | +0% (-18 to +14) | 4.2, 7.0 s | 8.6 |
+| five | 21 | 29.8 | 216 | 1725 (1613 to 1936) | +3% (-4 to +16) | 4.1, 6.6 s | 10.4 |
+| six | 20 | 29.4 | 216 | 1641 (1306 to 1867) | -2% (-22 to +12) | 6.6, 13.2 s | 13.2 |
+
+| | Compute | Wait-cpu | Draft | Wait-other-stage | Idle | CPU pool |
+|---|---|---|---|---|---|---|
+| two | 54, 51 | 12, 9 | 0, 17 | 17, 18 | 17, 5 | 37 |
+| three | 52, 49 | 16, 11 | 0, 16 | 19, 21 | 14, 4 | 44 |
+| four | 49, 46 | 16, 16 | 0, 10 | 26, 25 | 8, 3 | 46 |
+| five | 49, 46 | 16, 15 | 0, 10 | 26, 25 | 9, 3 | 48 |
+| six | 47, 44 | 17, 18 | 0, 9 | 29, 27 | 7, 3 | 49 |
+
+**More load does not fill the cards.** From two agents on the server does about the same in all, and every further one only makes the others wait: one agent's turn grows from 4.3 to 13.2 s, the longest wait for a first word from 2.6
+to 13.2 s. The stages even compute a little less, and nvidia-smi sees the cards in use 70 to 73% of the time with four to six agents, 77 to 80% with two and three.
+
+**The reads stand in line.** Somebody's prompt is being read 54 to 63% of the time with four to six agents, 22 to 25% with two and three. A read of under 256 tokens takes 0.3 s, but waits 0.2 s before it with two agents, 1.2 with
+four and 3.0 with six. A short read keeps one stage busy at a time, so the stages wait for each other more the more agents there are. What would help is the next read beginning in the first stage while the last one is in the second, or several
+waiting prompts read in one pass: they need many of the same experts from memory.
+
+**Room:** with 983,040 positions nobody was refused, parked or paused for want of pages, not even with six agents. That costs 25 experts on the cards (4,335 and 3,928).
+
+Four to six had about twice as much to read a second as two and three (216 to 259 tokens against 104 and 134), and ran on another load. The table puts them at equal work, but over that distance the ranges are wide: that there is no large gain
+is certain, whether it is -5% or +5% is not.
