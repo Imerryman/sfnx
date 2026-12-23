@@ -280,6 +280,89 @@ class SplitReply(EveryModel):
             self.assertIn("(nothing behind it at the end of the input; 127.0.0.1 ends/1)", said)
 
 
+class Keep(EveryModel):
+    """DeepSeek's template leaves the reasoning from before the last question out of a request without tools.  A request can have it kept
+    (chat_template_kwargs.drop_thinking=false), and so can the config for all of them (keep_past_reasoning)."""
+    DEEPSEEK = ("deepseek", "deepseek, written")
+    TURNS = {CHAT: [ASKED, {"role": "assistant", "content": "Said.", "reasoning_content": "WHY one"}, ASKED, {"role": "assistant", "content": "Said.", "reasoning_content": "WHY two"}, ASKED],
+             MESSAGES: [ASKED, *[{"role": "assistant", "content": [{"type": "thinking", "thinking": "WHY one", "signature": ""}, {"type": "text", "text": "Said."}]}, ASKED,
+                                 {"role": "assistant", "content": [{"type": "thinking", "thinking": "WHY two", "signature": ""}, {"type": "text", "text": "Said."}]}, ASKED]],
+             RESPONSES: [ASKED, SplitReply.thought("WHY one"), {"role": "assistant", "content": "Said."}, ASKED, SplitReply.thought("WHY two"), {"role": "assistant", "content": "Said."}, ASKED]}
+
+    def tearDown(self):
+        for front in self.fronts.values():
+            front.svc.keep_reasoning = False
+
+    def asked(self, model, path, drop=None):
+        return self.fronts[model].prompt(path, self.TURNS[path], tools=False, **({} if drop is None else {"chat_template_kwargs": {"drop_thinking": drop}}))
+
+    def test_a_request_can_have_it_kept_on_every_api(self):
+        prompts = set()
+        for model in self.DEEPSEEK:
+            for path in self.TURNS:
+                with self.subTest(model=model, path=path):
+                    kept, usual = self.asked(model, path, False), self.asked(model, path)
+                    decode = self.fronts[model].engine.tok.decode
+                    self.assertIn("<think>WHY one</think>Said.", decode(kept))
+                    self.assertIn("<think>WHY two</think>Said.", decode(kept))
+                    self.assertNotIn("WHY", decode(usual))                  # the default stays the template's
+                    self.assertEqual(self.asked(model, path, True), usual)
+                    prompts.add(tuple(kept))
+        self.assertEqual(len(prompts), 1)                                   # the same ids from both writers and on every API
+
+    def test_the_config_can_for_every_request(self):
+        for model in self.DEEPSEEK:
+            for path in self.TURNS:
+                with self.subTest(model=model, path=path):
+                    kept, usual = self.asked(model, path, False), self.asked(model, path)
+                    self.fronts[model].svc.keep_reasoning = True
+                    self.assertEqual(self.asked(model, path), kept)
+                    self.assertEqual(self.asked(model, path, True), usual)   # (a request's own word wins)
+                    self.fronts[model].svc.keep_reasoning = False
+
+    def test_with_the_thinking_off_there_is_none_to_keep(self):
+        for model in self.DEEPSEEK:
+            for kwargs in ({"enable_thinking": False, "drop_thinking": False}, {"drop_thinking": False, "enable_thinking": False}):
+                with self.subTest(model=model, kwargs=kwargs):
+                    text = self.fronts[model].text(CHAT, self.TURNS[CHAT], tools=False, chat_template_kwargs=kwargs)
+                    self.assertNotIn("WHY", text)
+                    self.assertTrue(text.endswith("</think>"))
+
+    def test_the_other_models_write_all_of_it_anyway(self):
+        for model, front in self.fronts.items():
+            if model in self.DEEPSEEK:
+                continue
+            with self.subTest(model=model):
+                usual = self.asked(model, CHAT)
+                self.assertEqual(front.engine.tok.decode(usual).count("WHY"), 2)
+                for drop in (True, False):
+                    self.assertEqual(self.asked(model, CHAT, drop), usual)
+
+    def test_anything_but_true_and_false_is_a_400(self):
+        for path in self.TURNS:
+            for drop in ("false", 0, []):
+                with self.subTest(path=path, drop=drop):
+                    status, raw, _ = self.fronts["deepseek"].post(path, {"input" if path == RESPONSES else "messages": self.TURNS[path], "chat_template_kwargs": {"drop_thinking": drop}})
+                    self.assertEqual(status, 400)
+                    self.assertIn("drop_thinking", json.loads(raw)["error"]["message"])
+
+    def test_kept_the_next_prompt_begins_with_all_the_engine_holds(self):
+        """What it is for: a dropped reasoning parts the prompts at the last question, and everything behind it is read again."""
+        for model in self.DEEPSEEK:
+            front = self.fronts[model]
+            for path in (CHAT, MESSAGES, RESPONSES):
+                for keep in (True, False):
+                    with self.subTest(model=model, path=path, keep=keep):
+                        front.svc.keep_reasoning = keep
+                        front.play("WHY it is so.</think>Said.")
+                        asks = "input" if path == RESPONSES else "messages"
+                        _, raw, _ = front.post(path, {asks: [ASKED], "stream": True})
+                        held = front.engine.last_prompt + front.engine.script
+                        after = front.prompt(path, [ASKED, *sent_back(path, raw), {"role": "user", "content": "go on"}], tools=False)
+                        same = next(i for i, (a, b) in enumerate(zip(held + [None], after)) if a != b)
+                        self.assertEqual(same, len(held) if keep else len(held) - len(front.engine.script) - 1)
+
+
 class Unread(EveryModel):
     """What holds no text is left out, and said: once a form and client, how many, and never a word of it."""
 

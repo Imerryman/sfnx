@@ -205,6 +205,16 @@ def effort_kwargs(value) -> dict:
     return {"enable_thinking": False} if level is None else {"reasoning_effort": level}
 
 
+def drop_kwargs(req: dict) -> dict:
+    """{"chat_template_kwargs": {"drop_thinking": false}}, on every API: the earlier turns' reasoning stays in a request
+    without tools as well (TemplateProfile.drops_reasoning); true: it goes, whatever the config's keep_past_reasoning says."""
+    given = req.get("chat_template_kwargs")
+    drop = given.get("drop_thinking") if isinstance(given, dict) else None
+    if drop is not None and not isinstance(drop, bool):
+        raise ValueError(f"chat_template_kwargs.drop_thinking={drop!r}: expected true or false")
+    return {} if drop is None else {"drop_thinking": drop}
+
+
 def budget_effort(tokens) -> dict:
     """Anthropic's thinking budget (budget_tokens) -> a level: under 2K low, under 8K medium, under 24K high, else
     xhigh (Claude Code's largest budget, 31999)."""
@@ -246,9 +256,13 @@ class TemplateProfile:
     image_pad: str = "<|image_pad|>"
     image_start: str | None = "<|vision_start|>"
     image_end: str | None = None
+    drops_reasoning: bool = False   # leaves the reasoning from before the last question out of a request without tools,
+                                    # unless told `drop_thinking=false`; the other templates write all of it
 
     def kwargs(self, kwargs: dict) -> dict:
         """The template kwargs with the client's level in the template's spelling."""
+        if not self.drops_reasoning:
+            kwargs = {k: v for k, v in kwargs.items() if k != "drop_thinking"}
         if self.no_thinking is not None and kwargs.get("enable_thinking") is False:
             kwargs = {k: v for k, v in kwargs.items() if k != "enable_thinking"}
             return {**kwargs, **dict(self.specials), "reasoning_effort": self.no_thinking}
@@ -301,7 +315,7 @@ NANO = TemplateProfile("nano", {"low": "low", "medium": "high", "high": "high", 
 # `<think>` right after `<｜Assistant｜>` while thinking and `</think>` there with it off (the template's "chat" mode,
 # which it takes as enable_thinking=false), the answer right after the model's own `</think>` with no line break (so no
 # quoted-tag tell, #537), and the reasoning from before the last question dropped unless the request declares tools
-# (the template's drop_thinking, on by default).  The effort is a budget the template writes as `Reasoning Effort: n`:
+# (the template's drop_thinking, on by default: drops_reasoning).  The effort is a budget the template writes as `Reasoning Effort: n`:
 # a client's low is its low (50), medium and high its high (75: it has no level between), xhigh its max (100).  EFFORT
 # folds a client's "max" into xhigh, so that is the only way to 100 (the template's own map gives xhigh 75, as
 # DeepSeek's API does; Nano's profile makes the same choice).  call_gap is 0 because the two newlines the template puts
@@ -311,7 +325,7 @@ DS41 = TemplateProfile("deepseek", {"low": "low", "medium": "high", "high": "hig
                        "<｜Assistant｜><think>", "<｜Assistant｜></think>",
                        "</think>", f"\n\n{_WRAP_UP}</think>", 0, False, False, "deepseek",
                        output="deepseek", stop_tokens=("<｜end▁of▁sentence｜>",), turn_token="<｜User｜>",
-                       image_pad="<｜deepseek_image｜>", image_start=None, image_end=None)
+                       image_pad="<｜deepseek_image｜>", image_start=None, image_end=None, drops_reasoning=True)
 PROFILES = (QWEN38, QWEN4, NANO, DS41)
 
 
@@ -781,6 +795,7 @@ def openai_to_messages(req: dict, past: past_reasoning.Past | None = None) -> tu
             kwargs = {"enable_thinking": False}
         elif k == "reasoning_effort" and "enable_thinking" not in kwargs:
             kwargs.update(effort_kwargs(v))
+    kwargs.update(drop_kwargs(req))
     return _late_system_to_user(messages), tools, kwargs
 
 
@@ -894,6 +909,7 @@ def anthropic_to_messages(req: dict, think_unasked: bool = True,
         # A config's reasoning_effort still applies: Service.with_shared sets output_config before this runs.  A
         # request that gives its own reasoning_budget_tokens (#123) asks for thinking, so it thinks as before.
         kwargs["enable_thinking"] = False
+    kwargs.update(drop_kwargs(req))
     return _late_system_to_user(messages), tools, kwargs
 
 

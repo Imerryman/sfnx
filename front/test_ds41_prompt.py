@@ -98,6 +98,7 @@ class Written(unittest.TestCase):
                 req["tools"] = rng.sample(TOOLS, rng.randrange(1, 4))
             for turn in range(6):
                 req["reasoning_effort"] = rng.choice([None, "none", "low", "high", "max"])
+                req["chat_template_kwargs"] = rng.choice([{}, {}, {"drop_thinking": False}, {"drop_thinking": True}])
                 for _ in range(rng.randrange(1, 5)):
                     req["messages"].append(self.message(rng, len(req["messages"])))
                 if rng.random() < 0.2:                          # a client that edits its history, or cuts it
@@ -180,7 +181,7 @@ class Written(unittest.TestCase):
                 ([user, {"role": "assistant", "content": "", "tool_calls": [
                     {"id": "c", "function": {"name": "f", "arguments": "text"}}]}], None, {}),
                 ([user], [{"name": "a::b"}], {}), ([user], [{"name": "f", "namespace": "n"}], {}),
-                ([user], None, {"reasoning_effort": "off"}), ([user], None, {"drop_thinking": False})):
+                ([user], None, {"reasoning_effort": "off"}), ([user], None, {"thinking_mode": "chat"})):
             with self.subTest(messages=messages, tools=tools, kwargs=kwargs):
                 self.assertIsNone(write(messages, tools, kwargs))
 

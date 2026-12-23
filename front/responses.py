@@ -28,7 +28,7 @@ import time
 import uuid
 
 from front import past_reasoning
-from front.frontend import Event, _late_system_to_user, _parts_of, effort_kwargs
+from front.frontend import Event, _late_system_to_user, _parts_of, drop_kwargs, effort_kwargs
 from front.structured import StructuredOutputError, jsonschema_modules, prepare_format, validated_json
 
 ENCRYPTED_PREFIX = "strata.r1:"                   # our own reasoning replay strings; others' are ignored
@@ -380,9 +380,12 @@ def template_kwargs(req: dict, shared: dict) -> dict:
                 kwargs = {"enable_thinking": False}
             elif k == "reasoning_effort" and "enable_thinking" not in kwargs:
                 kwargs.update(effort_kwargs(v))
-        return kwargs
     except ValueError as e:
         raise ResponsesError(str(e), "reasoning.effort") from None
+    try:
+        return {**kwargs, **drop_kwargs(req)}
+    except ValueError as e:
+        raise ResponsesError(str(e), "chat_template_kwargs") from None
 
 
 # ------------------------------------------------------------------------------------------------ output

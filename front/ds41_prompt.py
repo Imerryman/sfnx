@@ -149,15 +149,16 @@ class Ds41Prompt:
         return written
 
     def _write(self, messages, tools, kwargs, store):
-        _known(messages and kwargs.keys() <= {"enable_thinking", "reasoning_effort"})
+        _known(messages and kwargs.keys() <= {"enable_thinking", "reasoning_effort", "drop_thinking"})
         effort, thinks = kwargs.get("reasoning_effort"), kwargs.get("enable_thinking")
         thinks = bool(thinks) if thinks is not None else effort != "none"
         effort = "high" if effort is None else effort
         _known(isinstance(effort, str) and effort in BUDGETS)
         parts = self._parts(messages, store)
         roles = [m["role"] for m in messages]
-        # without tools the reasoning from before the last question goes
-        asked = max((i for i, r in enumerate(roles) if r == "user"), default=-1) if thinks and not tools else -1
+        # without tools the reasoning from before the last question goes, unless it is told to stay
+        drops = thinks and not tools and kwargs.get("drop_thinking") is not False
+        asked = max((i for i, r in enumerate(roles) if r == "user"), default=-1) if drops else -1
         out, spans, n = [], [], 0
 
         def put(text, at=()):

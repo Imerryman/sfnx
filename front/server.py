@@ -2439,6 +2439,7 @@ class Service:
         self.shared = {}                              # the web app's Chat settings for every client (POST /settings)
         self.shared_path = None                       # where they are kept between starts (next to the config)
         self.config_effort = None                     # #1641: the config's "reasoning_effort": the level for requests with none
+        self.keep_reasoning = False                   # the config's "keep_past_reasoning": requests without tools keep it too
         self.past_said = set()                        # note_past: (form, client) already said
         self.fifo = threading.Lock()
 
@@ -2862,7 +2863,7 @@ class Service:
         A control token's text (<|im_start|>, <|im_end|>, <|endoftext|>, ...) inside a message is text as well: only
         the control tokens the template writes are control tokens.  `store=False` (a token count) reuses the kept
         prompts without adding or replacing one."""
-        kwargs = self.profile.kwargs(kwargs)
+        kwargs = self.profile.kwargs({"drop_thinking": False, **kwargs} if self.keep_reasoning else kwargs)
         written = self.written(messages, tools, kwargs, store) if self.written else None
         if written:
             prompt, plain = written
@@ -4953,7 +4954,7 @@ CONFIG_KEYS = frozenset((
     "tokenizer", "model_name", "host", "port", "api_key", "allowed_hosts", "api_monitor",
     # requests
     "sampling", "reasoning_effort", "reasoning_budget_tokens", "reasoning_close_retry", "answer_room",
-    "fit_max_tokens", "repeat_stop_tokens", "anthropic_thinking",
+    "fit_max_tokens", "repeat_stop_tokens", "anthropic_thinking", "keep_past_reasoning",
     # admission
     "giveway_new_tokens"))
 # the "vision" section's keys (Vision.reader_args, vision_env and the CPU fallback read them)
@@ -5424,6 +5425,13 @@ def main(argv=None) -> int:
         print("[sfnx] API request monitor on (/api-monitor): the last 100 requests' prompts and answers are kept in "
               "memory" + ("" if svc.api_key else "; anyone who can reach this server can read them (no API key)"),
               flush=True)
+
+    if not isinstance(cfg.get("keep_past_reasoning", False), bool):
+        raise SystemExit(f"[sfnx] config \"keep_past_reasoning\" must be true or false, not {cfg['keep_past_reasoning']!r}")
+    svc.keep_reasoning = cfg.get("keep_past_reasoning", False)
+    if svc.keep_reasoning:
+        print("[sfnx] earlier turns keep their reasoning in requests without tools too (keep_past_reasoning; a request can say "
+              "otherwise: chat_template_kwargs.drop_thinking)", flush=True)
 
     mode = str(cfg.get("anthropic_thinking") or "model")   # #278: "on_request" = only when the request asks
     if mode not in ("model", "on_request"):
