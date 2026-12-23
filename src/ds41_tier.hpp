@@ -18,6 +18,7 @@ RouteSnapshot pool_route_snapshot(const Runtime&);
 std::vector<ExpertId> pool_rank(const Plan&);
 std::shared_ptr<CpuTier> pool_load(Runtime&, const Gguf&, bool pack8);
 size_t pool_mailbox_bytes(const Runtime&);
+size_t pool_locked_bytes(const Runtime&);   // of the cold experts' RAM, page-locked for the cards (FNX_DS41_PIN)
 void pool_attach(CardBuf&);
 Publish pool_publish(CardBuf&, int layer);
 void pool_record(CardBuf&, int layer, int rows);
