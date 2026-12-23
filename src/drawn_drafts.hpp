@@ -4,7 +4,7 @@
 // was made without knowing it. A block source's stated chances know the tokens before their place: the chance of place 3 knows the drafts of places 1 and 2. So
 //   - a place is offered by the chances up to its own, never by a later one;
 //   - whether the lane takes the source's drafts or a lookup's is settled by the first chance, which knows only the text;
-//   - where the window has too few rows, BatchDecoder::fit cuts the longest lane until it fits. That keeps the lowest places of all, so a place's fate hangs on places below it in any
+//   - where the window has too few rows, cut_to_window (batch_plan.hpp) cuts the longest lane until it fits. That keeps the lowest places of all, so a place's fate hangs on places below it in any
 //     lane and never on one above it in its own, which would know its token; done twice, or in other groups, it is still so. Rows shared by another order beforehand would undo it:
 //     a lane's next place could push out another lane's lower one, and the cut then spare this lane. So the lanes that draw offer what their own chances say, and the others are
 //     planned without looking at them.

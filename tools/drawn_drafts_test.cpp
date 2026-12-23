@@ -171,8 +171,13 @@ std::vector<Offer> offers(Rule rule, const std::vector<Made>& m, const std::vect
     }
     std::vector<int> take;
     for (const auto& r : reach) take.push_back((int) r.size());
-    const auto cut = [&](size_t lanes, int to) {   // BatchDecoder::fit, for the first so many lanes
-        while (std::accumulate(take.begin(), take.begin() + (long) lanes, 0) > to) --*std::max_element(take.begin(), take.begin() + (long) lanes);
+    struct Lane { int& places; int rows() const { return 1 + places; } void cut(int rows) { places = rows - 1; } };
+    const auto cut = [&](size_t n, int to) {   // the decoder's own cut (BatchDecoder::fit), for the first n lanes; to: places, beside each lane's first row
+        std::vector<Lane> all;
+        std::vector<Lane*> lanes;
+        for (size_t l = 0; l < n; ++l) all.push_back({take[l]});
+        for (Lane& l : all) lanes.push_back(&l);
+        cut_to_window(lanes, to + (int) n);
     };
     if (rule == IN_PROPORTION) {   // the rows by what each lane asks for
         if (const int all = std::accumulate(take.begin(), take.end(), 0); all > rows) for (int& t : take) t = t * rows / all;

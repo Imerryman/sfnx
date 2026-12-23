@@ -53,7 +53,7 @@ chances of later places know it. So:
 
 - the length stops at the first place under the limit; no later chance is looked at;
 - whether a stream takes DSpark's drafts or a lookup's is settled by the first chance, which knows only the text;
-- where several streams ask for more than the window's 16 rows, the longest is cut until it fits, as today (`BatchDecoder::fit`). That keeps the lowest places of all the streams, so what happens to a place hangs on places
+- where several streams ask for more than the window's 16 rows, the longest is cut until it fits, as today (`cut_to_window` in `src/batch_plan.hpp`). That keeps the lowest places of all the streams, so what happens to a place hangs on places
   below it and never on one above it in its own stream, which would know its token. It stays true when lanes are cut twice, in one group and then in another.
 
 Two of today's rules would break it and are not used for drawn drafts: comparing the whole block's expectation with a lookup's, and planning with a price table in which a wider window costs no more than a narrower one.
