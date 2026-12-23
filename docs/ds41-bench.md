@@ -100,6 +100,8 @@ serve/ds41/background.sh $BASE/queue.txt                               # or a li
 - `agent_bench.py --even`: what a turn adds to read is as long in every run, whatever the model asked for. Without it one arm's agents read 91 tokens a second and another's 129, and a read holds up everybody. For every
   comparison of settings from now on; the arms of 2026-12-23 ran without it (`window_rate.py --arms` puts them at the same amount of reading afterwards).
 - `window_rate.py RUN...`: windows a second in each phase, how many streams share a pass and how many rows a window carries, from the engine's trace. The replies' lengths and how well a text can be guessed don't move it.
+- `serve_report.py RUN [FROM TO]`: a server somebody else used (`first_hour8.sh serve`): how many requests ran at once, how long they waited for a first word, what was read and written, and what the stages did meanwhile.
+  It needs `poly_record.py host OUT CONTAINER` beside the server, with `NO_TEXT=1`: then no prompt and no answer is written down.
 - `run_facts.py RUN...`: what else a setting changes, a row a run: a long read alone and beside two agents, the turns those two finish meanwhile, the experts on the cards, the least free card memory. `gpu_use.py RUN...`:
   each card's use and power by phase, as nvidia-smi sees them.
 - `stage_share.py RUN`: how much of the time each stage of cards computes, waits for the CPU or for the other stage, a row a phase; `agent_arms.py` prints it for every arm.
