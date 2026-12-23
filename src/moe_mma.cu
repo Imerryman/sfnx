@@ -31,22 +31,32 @@ __device__ __forceinline__ float silu_(float x) { return x / (1.0f + __expf(-x))
 #include "moe_w.cuh"
 #include "moe_mma.cuh"
 
+// short_jobs: the jobs of 16 rows at most in a launch of their own, for the types that have one (Unsloth's Q4_K_XL's)
 template <int TYPE>
-void mma_launch(const MoeW& w, const BigJob* jobs, const int* njobs, int njobs_cap, const __half* x, float* out, cudaStream_t s) {
+void mma_launch(const MoeW& w, const BigJob* jobs, const int* njobs, int njobs_cap, const __half* x, float* out, cudaStream_t s, bool short_jobs = false) {
     constexpr size_t sm = mm_smem<MM_BM>();
     static_assert(sm <= 48 * 1024, "moe_mma: shared memory past the default limit");
-    k_moe_mma<TYPE, MM_BM><<<dim3((w.nrows + MM_BM - 1) / MM_BM, njobs_cap), MM_THREADS, sm, s>>>(w, jobs, njobs, x, w.ncols, out);
+    const dim3 grid((w.nrows + MM_BM - 1) / MM_BM, njobs_cap);
+#if !FNX_NANO && !FNX_DS41
+    if constexpr (TYPE == GGML_TYPE_Q4_K || TYPE == GGML_TYPE_Q5_K || TYPE == GGML_TYPE_Q5_1 || TYPE == GGML_TYPE_Q8_0)
+        if (short_jobs) {
+            k_moe_mma<TYPE, MM_BM, JobSize::UpTo16><<<grid, MM_THREADS, mm_smem<MM_BM, JobSize::UpTo16>(), s>>>(w, jobs, njobs, x, w.ncols, out);
+            k_moe_mma<TYPE, MM_BM, JobSize::Over16><<<grid, MM_THREADS, sm, s>>>(w, jobs, njobs, x, w.ncols, out);
+            return;
+        }
+#endif
+    k_moe_mma<TYPE, MM_BM><<<grid, MM_THREADS, sm, s>>>(w, jobs, njobs, x, w.ncols, out);
 }
 
-void moe_mma(const DW& A, size_t sa, const BigJob* jobs, const int* njobs, int njobs_cap, const __half* x, float* out, void* st) {
+void moe_mma(const DW& A, size_t sa, const BigJob* jobs, const int* njobs, int njobs_cap, const __half* x, float* out, void* st, bool short_jobs) {
     const MoeW w{(const char*) A.p, sa, A.row_bytes, A.n_out, A.n_in, A.ep};
     if (w.ncols % 32) throw std::runtime_error("moe_mma: columns not in units of 32");
     cudaStream_t s = (cudaStream_t) st;
     switch (A.type) {
-        case T_Q4_K: mma_launch<GGML_TYPE_Q4_K>(w, jobs, njobs, njobs_cap, x, out, s); break;
-        case T_Q5_K: mma_launch<GGML_TYPE_Q5_K>(w, jobs, njobs, njobs_cap, x, out, s); break;
-        case T_Q5_1: mma_launch<GGML_TYPE_Q5_1>(w, jobs, njobs, njobs_cap, x, out, s); break;
-        case T_Q8_0: mma_launch<GGML_TYPE_Q8_0>(w, jobs, njobs, njobs_cap, x, out, s); break;
+        case T_Q4_K: mma_launch<GGML_TYPE_Q4_K>(w, jobs, njobs, njobs_cap, x, out, s, short_jobs); break;
+        case T_Q5_K: mma_launch<GGML_TYPE_Q5_K>(w, jobs, njobs, njobs_cap, x, out, s, short_jobs); break;
+        case T_Q5_1: mma_launch<GGML_TYPE_Q5_1>(w, jobs, njobs, njobs_cap, x, out, s, short_jobs); break;
+        case T_Q8_0: mma_launch<GGML_TYPE_Q8_0>(w, jobs, njobs, njobs_cap, x, out, s, short_jobs); break;
         case T_Q6_K: mma_launch<GGML_TYPE_Q6_K>(w, jobs, njobs, njobs_cap, x, out, s); break;
         case T_Q5_KS: mma_launch<T_Q5_KS>(w, jobs, njobs, njobs_cap, x, out, s); break;
         case T_Q6_KS: mma_launch<T_Q6_KS>(w, jobs, njobs, njobs_cap, x, out, s); break;
@@ -62,15 +72,15 @@ void moe_mma(const DW& A, size_t sa, const BigJob* jobs, const int* njobs, int n
     ck_launch("moe_mma");
 }
 }  // namespace
-void moe_gate_up_mma(const DW& A, size_t sa, const BigJob* jobs, const int* njobs, int njobs_cap, const uint16_t* xh, float* gu, void* st) {
-    moe_mma(A, sa, jobs, njobs, njobs_cap, reinterpret_cast<const __half*>(xh), gu, st);
+void moe_gate_up_mma(const DW& A, size_t sa, const BigJob* jobs, const int* njobs, int njobs_cap, const uint16_t* xh, float* gu, void* st, bool short_jobs) {
+    moe_mma(A, sa, jobs, njobs, njobs_cap, reinterpret_cast<const __half*>(xh), gu, st, short_jobs);
 }
 void swiglu_h16(const float* gu, int ffs, int P, uint16_t* h16, void* st) {
     k_swiglu_h16<<<(unsigned) std::min<size_t>(4096, ((size_t) P * ffs + 255) / 256), 256, 0, (cudaStream_t) st>>>(gu, ffs, P, reinterpret_cast<__half*>(h16));
     ck_launch("swiglu_h16");
 }
-void moe_down_mma(const DW& A, size_t sa, const BigJob* jobs, const int* njobs, int njobs_cap, const uint16_t* h16, float* part, void* st) {
-    moe_mma(A, sa, jobs, njobs, njobs_cap, reinterpret_cast<const __half*>(h16), part, st);
+void moe_down_mma(const DW& A, size_t sa, const BigJob* jobs, const int* njobs, int njobs_cap, const uint16_t* h16, float* part, void* st, bool short_jobs) {
+    moe_mma(A, sa, jobs, njobs, njobs_cap, reinterpret_cast<const __half*>(h16), part, st, short_jobs);
 }
 
 }  // namespace fnx

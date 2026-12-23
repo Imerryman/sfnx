@@ -1,8 +1,10 @@
 // The prompt path's routed experts: the decode-arithmetic kernels (moe_gate_up_big / moe_down_big, q8_1 activations)
 // against the tensor-core ones (moe_gate_up_mma / moe_down_mma, f16 activations) on random experts of the real shapes
 // (512 experts; gate|up Q4_K 448 x 2560, down Q5_1 2560 x 224) with C tokens routed to 10 random experts each. Both are
-// checked on sampled outputs against a host product of the f16-rounded weights and activations (in double).
-//   make bin/moe_mma_bench && bin/moe_mma_bench [C...]
+// checked on sampled outputs against a host product of the f16-rounded weights and activations (in double). Then the
+// tensor-core ones with their short jobs in a launch of their own (JobSize): the same bits, and the time. Each size twice,
+// the experts equally likely and then the few likelier than the many (1 / (rank + 8)), as real routing has it.
+//   make bin/moe_mma_bench && bin/moe_mma_bench [C...]      FNX_BENCH_FF: the card's slice of FF (default 160: four cards)
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
@@ -116,11 +118,13 @@ int main(int argc, char** argv) {
     std::vector<int> sizes;
     for (int i = 1; i < argc; ++i) sizes.push_back(std::atoi(argv[i]));
     if (sizes.empty()) sizes = {512, 1024, 2048};
-    cudaSetDevice(2);
+    cudaSetDevice(0);
     std::mt19937 rng(7);
-    const int ffs = 224;
+    const int ffs = std::getenv("FNX_BENCH_FF") ? std::atoi(std::getenv("FNX_BENCH_FF")) : 160;
+    if (ffs < 32 || ffs % 32) return std::printf("FNX_BENCH_FF: a multiple of 32\n"), 2;
+    int bad = 0;
     Experts gu = make_experts(rng, T_Q4_K, 2 * ffs, N), dn = make_experts(rng, T_Q5_1, N, ffs);
-    for (int C : sizes) {
+    for (int C : sizes) for (const bool skewed : {false, true}) {
         const int P = C * TOPK;
         // activations: f32 rows of N, their q8_1 and f16 forms
         std::vector<float> xh((size_t) C * N);
@@ -147,6 +151,12 @@ int main(int argc, char** argv) {
             std::vector<int> e(NEXP);
             for (int i = 0; i < NEXP; ++i) e[i] = i;
             std::shuffle(e.begin(), e.end(), rng);
+            if (skewed) {   // the ten highest of log weight + Gumbel noise: distinct picks with those chances
+                std::vector<double> key(NEXP);
+                std::uniform_real_distribution<double> un(1e-12, 1.0);
+                for (int i = 0; i < NEXP; ++i) key[(size_t) i] = -std::log((double) i + 8) - std::log(-std::log(un(rng)));
+                std::sort(e.begin(), e.end(), [&](int a, int b) { return key[(size_t) a] > key[(size_t) b]; });
+            }
             for (int k = 0; k < TOPK; ++k) {
                 per[e[k]].push_back(t * TOPK + k);
                 pair_expert[t * TOPK + k] = e[k];
@@ -186,7 +196,25 @@ int main(int argc, char** argv) {
         const float td1 = time_ms([&] { moe_down_big(dn.w, dn.stride, ddn, dnj, nj, g2, o1, nullptr); });
         const float ts = time_ms([&] { swiglu_h16(g2, ffs, P, h16, nullptr); });
         const float td2 = time_ms([&] { moe_down_mma(dn.w, dn.stride, ddn, dnj, nj, h16, o2, nullptr); });
+        float *g3, *o3;
+        cudaMalloc(&g3, (size_t) P * 2 * ffs * 4);
+        cudaMalloc(&o3, (size_t) P * N * 4);
+        const float tg3 = time_ms([&] { moe_gate_up_mma(gu.w, gu.stride, dgu, dnj, nj, xd, g3, nullptr, true); });
+        const float td3 = time_ms([&] { moe_down_mma(dn.w, dn.stride, ddn, dnj, nj, h16, o3, nullptr, true); });
         const cudaError_t err = cudaDeviceSynchronize();
+        {
+            std::vector<float> a((size_t) P * 2 * ffs), b(a.size()), c((size_t) P * N), d(c.size());
+            cudaMemcpy(a.data(), g2, a.size() * 4, cudaMemcpyDeviceToHost), cudaMemcpy(b.data(), g3, b.size() * 4, cudaMemcpyDeviceToHost);
+            cudaMemcpy(c.data(), o2, c.size() * 4, cudaMemcpyDeviceToHost), cudaMemcpy(d.data(), o3, d.size() * 4, cudaMemcpyDeviceToHost);
+            const bool same = !std::memcmp(a.data(), b.data(), a.size() * 4) && !std::memcmp(c.data(), d.data(), c.size() * 4);
+            int small = 0;
+            for (const BigJob& j : jgu) small += j.n <= 16;
+            std::printf("C=%5d %s: %d of %d jobs short; gate|up %6.3f ms in one launch, %6.3f with the short ones apart; down %6.3f, %6.3f; %s\n", C,
+                        skewed ? "skewed" : "even  ", small, nj, tg2, tg3, td2, td3, same ? "the same bits" : "OTHER BITS");
+            bad += !same;
+        }
+        cudaFree(g3);
+        cudaFree(o3);
         std::vector<float> hg1((size_t) P * 2 * ffs), hg2(hg1.size()), ho1((size_t) P * N), ho2(ho1.size());
         std::vector<uint16_t> hh((size_t) P * ffs);
         cudaMemcpy(hg1.data(), g1, hg1.size() * 4, cudaMemcpyDeviceToHost);
@@ -233,5 +261,5 @@ int main(int argc, char** argv) {
         cudaFree(o2);
         cudaFree(h16);
     }
-    return 0;
+    return bad ? 1 : 0;
 }

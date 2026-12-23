@@ -479,6 +479,16 @@ void pf_dense_bf16(Engine::Pf& p, const DW& w, const float* x, int C, float* out
         pf_sgemm(p, wf, nr, cols, x, C, out + r0, ldo);
     }
 }
+// FNX_PF_SHORT=N (0, the default: none): in chunks of N rows or fewer the experts' jobs of 16 rows at most have a launch of
+// their own (moe_mma.cuh JobSize)
+int pf_short_rows() {
+    static const int n = [] {
+        const long long v = env_int("FNX_PF_SHORT", 0);
+        if (v < 0 || v > 8192) throw std::runtime_error("FNX_PF_SHORT: 0 (off) to 8192 rows, got " + std::to_string(v));
+        return (int) v;
+    }();
+    return n;
+}
 // the hyper-connection read for C rows (see hc.cuh for what it computes)
 void pf_hc_read(Engine::Pf& p, float* R, const float* bo, const float* inj_prev, const float* w_norm, const Q8S& w_down, const Q8S& w_up,
                 const uint16_t* w_inj, bool inj_q8, float eps, float* mixed, float* inject, int C, cudaStream_t s) {
@@ -1375,9 +1385,10 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
                     moe_gate_up_big(gu_e, L.gu_e_stride, p.jobs_gu, p.njobs, pf_jobs_, p.xq, p.gu, s);
                     moe_down_big(down_e, L.down_e_stride, p.jobs_dn, p.njobs, pf_jobs_, p.gu, p.part, s);
                 } else {
-                    moe_gate_up_mma(gu_e, L.gu_e_stride, p.jobs_gu, p.njobs, pf_jobs_, reinterpret_cast<const uint16_t*>(p.xh), p.gu, s);
+                    const bool short_jobs = C <= pf_short_rows();
+                    moe_gate_up_mma(gu_e, L.gu_e_stride, p.jobs_gu, p.njobs, pf_jobs_, reinterpret_cast<const uint16_t*>(p.xh), p.gu, s, short_jobs);
                     swiglu_h16(p.gu, ffs, P, p.h16, s);
-                    moe_down_mma(down_e, L.down_e_stride, p.jobs_dn, p.njobs, pf_jobs_, p.h16, p.part, s);
+                    moe_down_mma(down_e, L.down_e_stride, p.jobs_dn, p.njobs, pf_jobs_, p.h16, p.part, s, short_jobs);
                 }
                 if (staging && j == nk - 1) ckc(cudaEventRecord(p.ev_done[l & 1], s), "stage done");
                 // the shared expert: rows P + t of part

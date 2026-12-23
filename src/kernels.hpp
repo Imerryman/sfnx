@@ -366,10 +366,11 @@ void moe_gate_up_jobs(const DW& A, size_t sa, const Job* jobs, const int* njobs,
 void moe_gate_up_big(const DW& A, size_t sa, const BigJob* jobs, const int* njobs, int njobs_cap, const void* xq, float* gu, void* st);
 void moe_down_big(const DW& A, size_t sa, const BigJob* jobs, const int* njobs, int njobs_cap, const float* gu, float* part, void* st);
 // the routed experts on the tensor cores (moe_mma.cuh): gate|up from f16 activation rows [token][N]; down from h16, the
-// f16 swiglu rows [pair][ff] that swiglu_h16 writes from gate|up's output
-void moe_gate_up_mma(const DW& A, size_t sa, const BigJob* jobs, const int* njobs, int njobs_cap, const uint16_t* xh, float* gu, void* st);
+// f16 swiglu rows [pair][ff] that swiglu_h16 writes from gate|up's output. short_jobs: jobs of 16 rows at most in a launch of
+// their own, without the empty half of the token tiles (Q4_K, Q5_K, Q5_1 and Q8_0 experts): the same bits
+void moe_gate_up_mma(const DW& A, size_t sa, const BigJob* jobs, const int* njobs, int njobs_cap, const uint16_t* xh, float* gu, void* st, bool short_jobs = false);
 void swiglu_h16(const float* gu, int ffs, int P, uint16_t* h16, void* st);
-void moe_down_mma(const DW& A, size_t sa, const BigJob* jobs, const int* njobs, int njobs_cap, const uint16_t* h16, float* part, void* st);
+void moe_down_mma(const DW& A, size_t sa, const BigJob* jobs, const int* njobs, int njobs_cap, const uint16_t* h16, float* part, void* st, bool short_jobs = false);
 // a decode window's layer with an ExpertCache (model.hpp): the experts router_route's plan listed copied in from RAM to
 // their new slots by a grid of the SMs (wide 16-byte reads; the MoE kernels' own reads over the link are latency-bound).
 // With jobs, the plan runs here first, a launch of its own (when router_route did not plan)
