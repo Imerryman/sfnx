@@ -54,7 +54,17 @@ void pool_window(Runtime&, const int* ctl, const std::vector<int>& tokens, bool 
 // FNX_DS41_ADAPT=1 (ds41_adapt.hpp). A Model loaded with it follows the traffic in every Engine made while the setting is
 // 1, and keeps the placement it has reached in one made while it is 0. No-ops for a Model loaded without it.
 void adapt_load(Runtime&);                                    // the cards' free slots, after the experts are in planes
-void adapt_flip(Runtime&, int stage, unsigned ticket);        // before the stage's part of a window, on the engine's thread
+void adapt_flip(Runtime&, int stage, unsigned ticket);        // before the stage's part of a window, on the engine's thread: both of the next two
+// The swaps that take place before the stage's part of window `ticket`, windows in their order, on the engine's thread; and the cards' tables taking
+// them, by whoever launches that part, in front of it.
+struct ExpertSwap { int layer, in, out, slot; };
+std::vector<ExpertSwap> adapt_due(Runtime&, int stage, unsigned ticket);
+void adapt_apply(Runtime&, int stage, unsigned ticket, const std::vector<ExpertSwap>&);
+// FNX_DS41_ADAPT_IDLE=2: the copies wait for a pause of their stage. adapt_pause sends the next swap's there, and says whether to ask again soon;
+// adapt_beside, behind the stage's part of window `ticket`, those that the next window needs and no pause came for.
+bool adapt_in_pauses(const Runtime&);
+bool adapt_pause(Runtime&, int stage);
+void adapt_beside(Runtime&, int stage, unsigned ticket);
 void adapt_heat(CardBuf&, int slot);                          // in a card's part, after its graph: the picks so far to the host
 void adapt_settled(Runtime&, int slot);
 void adapt_reset(Runtime&);                                   // FNX_DS41_ADAPT_RESET=1, as an Engine is made: the placement of the load
@@ -62,5 +72,7 @@ void adapt_reset(Runtime&);                                   // FNX_DS41_ADAPT_
 void adapt_decide(Runtime&, unsigned launched, unsigned oldest, int slot, bool settling);
 void adapt_read(Runtime&, const uint32_t* picks);              // a prompt read in bulk, no window in flight: its picks [NL * NEXP]
 void adapt_hold(Runtime&, bool on);                            // the placement stays, whatever is asked for; swaps under way still end
-std::array<uint64_t, 3> adapt_moves(const Runtime&);           // experts that have changed places since the load, by stage, and those of them a window had to wait for
+// Experts that have changed places since the load, by stage; those of them a window had to wait for; those whose copies found a pause (FNX_DS41_ADAPT_IDLE=2),
+// by stage.
+std::array<uint64_t, 5> adapt_moves(const Runtime&);
 }

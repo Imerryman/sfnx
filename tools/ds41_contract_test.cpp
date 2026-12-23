@@ -901,6 +901,14 @@ void bulk_plan() {
     setenv("FNX_DS41_BULK_AT_ONCE", "2", 1);
     expect(with("2048", nullptr, nullptr).at_once == 2 && with(nullptr, nullptr, nullptr).at_once == 1, "chunks at once");
     unsetenv("FNX_DS41_BULK_AT_ONCE");
+    // waiting apart from the cards' streams is for reads that others run beside
+    unsetenv("FNX_DS41_BULK_BESIDE");
+    setenv("FNX_DS41_BULK_APART", "1", 1);
+    refuse([&] { with("2048", nullptr, nullptr); });
+    setenv("FNX_DS41_BULK_BESIDE", "8", 1);
+    expect(with("2048", nullptr, nullptr).apart, "FNX_DS41_BULK_APART");
+    unsetenv("FNX_DS41_BULK_APART");
+    expect(!with("2048", nullptr, nullptr).apart, "FNX_DS41_BULK_APART off");
     for (const char* v : {"-1", "385"}) setenv("FNX_DS41_BULK_BESIDE", v, 1), refuse([&] { with("2048", nullptr, nullptr); });
     setenv("FNX_DS41_BULK_BESIDE", "8", 1);
     for (const char* v : {"-1", "1048577"}) setenv("FNX_DS41_BULK_BESIDE_FROM", v, 1), refuse([&] { with("2048", nullptr, nullptr); });

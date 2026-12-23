@@ -86,6 +86,7 @@ struct Traffic {
     unsigned timing;   // seed of the copies' delays; 0 none
     int fail = -1;     // this copy throws
     bool queued = false;   // the cards order the copies, and there are no threads
+    int pauses = 0;        // queued, and put off (FNX_DS41_ADAPT_IDLE=2): this many of 8 times a stage has a pause before its next part; 0: not put off
 };
 
 struct HostCards final : CardCopies {   // cards in host memory
@@ -114,13 +115,35 @@ struct HostCards final : CardCopies {   // cards in host memory
     long now = 0;            // the window launched last, and whether an older one runs beside it
     bool beside = false;
     std::vector<std::map<int, long>> due{card_count};   // when the last copy into a slot may be flipped in; 0: any time
+    const int pauses;
+    CopiesPutOff off;
+    int in_a_pause = 0, beside_a_window = 0;   // copies sent
     bool queued() const override { return on_cards; }
-    void enqueue(int card, int layer, int ram, int to, void* gu, void* down) override {
-        auto& q = queue.at(size_t(card));
-        require(!q.count(to), "a copy into a slot whose last one nobody waited for");
-        q[to] = {layer, ram, gu, down};
+    void enqueue(int card, int layer, int ram, int to, void* gu, void* down, long when) override {
         due[size_t(card)][to] = now ? now + (beside ? 2 : 1) : 0;
-        if (delays && g() % 3 == 0) arrive(card, to);
+        require(when == due[size_t(card)][to], "a copy that is said to be needed at another window than it is");
+        const CopiesPutOff::Copy c{card, layer, ram, to, gu, down, when};
+        if (pauses) off.put(plans->at(size_t(card)).stage, c);
+        else send(c);
+    }
+    void send(const CopiesPutOff::Copy& c) {
+        auto& q = queue.at(size_t(c.card));
+        require(!q.count(c.to), "a copy into a slot whose last one nobody waited for");
+        q[c.to] = {c.layer, c.ram, c.gu, c.down};
+        if (delays && g() % 3 == 0) arrive(c.card, c.to);
+    }
+    void pause(int stage) {   // a swap goes whole: its slot on every card of the stage
+        const auto swap = off.one(stage);
+        for (const auto& c : swap) require(c.to == swap.front().to && c.layer == swap.front().layer, "two swaps' copies sent as one"), send(c), ++in_a_pause;
+        const auto of_stage = std::count_if(plans->begin(), plans->end(), [stage](const CardPlan& p) { return p.stage == stage; });
+        require(swap.empty() || long(swap.size()) == of_stage, "a part of a swap's copies was left behind");
+    }
+    void needed(int stage, long ticket) {
+        for (const auto& c : off.until(stage, ticket)) send(c), ++beside_a_window;
+    }
+    void hurry() override {
+        for (int s = 0; s < 2; ++s)
+            for (const auto& c : off.all(s)) send(c);
     }
     void arrive(int card, int to) {
         auto& q = queue.at(size_t(card));
@@ -130,10 +153,11 @@ struct HostCards final : CardCopies {   // cards in host memory
         q.erase(it);
     }
     void settle() override {
+        hurry();
         for (int k = 0; k < card_count; ++k)
             while (!queue[size_t(k)].empty()) arrive(k, queue[size_t(k)].begin()->first);
     }
-    explicit HostCards(const Traffic& t) : g(t.timing), delays(t.timing != 0), fail(t.fail), on_cards(t.queued) {
+    explicit HostCards(const Traffic& t) : g(t.timing), delays(t.timing != 0), fail(t.fail), on_cards(t.queued), pauses(t.pauses) {
         for (auto& h : host) h.reset(new uint8_t[BUFFERS * BUFFER]);
     }
     void before() {
@@ -241,7 +265,11 @@ struct Fixture {
 
     void part(Window& w, int s) {
         const auto& st = plan.model.stages[s];
-        for (const auto& f : residency->flips(s, w.ticket)) {
+        while (copies.pauses && int(copies.g() % 8) < copies.pauses) copies.pause(s);   // since the part before this one
+        const auto& flips = residency->flips(s, w.ticket);
+        if (copies.pauses) copies.needed(s, w.ticket);
+        for (const auto& f : flips) {
+            require(!copies.off.waits(s, f.slot), "an expert's place is taken before its copy was sent");
             history.push_back({int(w.ticket), s, f.layer, f.in, f.out, f.slot, f.old});
             for (int k = st.card0; k < st.card0 + st.ncard; ++k) {
                 require(table[k][f.layer * NEXP + f.in] < 0 && table[k][f.layer * NEXP + f.out] == f.old, "a flip the tables cannot take");
@@ -257,6 +285,7 @@ struct Fixture {
             require(table[k] == cards[k].slot_of, "the host's table differs from the card's");
             w.seen[k] = table[k];
         }
+        if (copies.pauses) copies.needed(s, w.ticket + 1);   // beside this one
         check(w, s, 6);
     }
     // Everything the window can read: its VRAM slots, and the RAM slots the CPU would look up for its cold picks now.
@@ -466,8 +495,10 @@ std::vector<std::array<int, 7>> traffic(const Traffic& t, int windows) {
     const auto& s = f.residency->stats();
     require(s.flipped > swapped, "nothing moved after a reset");
     require(s.flipped > uint64_t(windows / 8) && s.started >= s.flipped, "the traffic made too few swaps to test anything");
-    std::printf("traffic, %d in flight, %s, copy delays %u: %llu swaps in %d windows, %llu waited for (%.0f ms) PASS\n", t.depth, t.queued ? "queued on the cards" : "by threads", t.timing,
-                (unsigned long long) s.flipped, windows + windows / 2, (unsigned long long) s.late, s.late_ms);
+    if (t.pauses) require(f.copies.in_a_pause > 0 && f.copies.beside_a_window > 0, "no copy was sent in a pause, or none beside a window: nothing tested");
+    std::printf("traffic, %d in flight, %s, copy delays %u: %llu swaps in %d windows, %llu waited for (%.0f ms)%s PASS\n", t.depth, t.queued ? "queued on the cards" : "by threads", t.timing,
+                (unsigned long long) s.flipped, windows + windows / 2, (unsigned long long) s.late, s.late_ms,
+                t.pauses ? (", " + std::to_string(f.copies.in_a_pause) + " copies in pauses and " + std::to_string(f.copies.beside_a_window) + " beside windows").c_str() : "");
     return f.history;
 }
 // Engines with rules of their own on one kind of load.
@@ -507,6 +538,10 @@ int main() try {
         require(a == b && a == c, "the copies' timing changed when an expert moved");
         const auto d = traffic({depth, 0, -1, true}, 80), e = traffic({depth, 1, -1, true}, 80);
         require(d == e && a == d, "copies queued on the cards moved other experts");
+        for (int pauses : {1, 7}) {
+            const auto p = traffic({depth, 1, -1, true, pauses}, 80);
+            require(p == a, "copies that wait for a pause moved other experts, or moved them later");
+        }
     }
     require(unfinished > 0, "no Engine left a swap under way: nothing tested");
     {

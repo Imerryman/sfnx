@@ -199,7 +199,7 @@ bin/ds41_ring_test: build/tool_ds41_ring_test.o build/peer_probe.o
 # ---- ds41 WP11 (DSpark): its draft forward on one card against the CPU reference (src/ds41_ref.hpp's dspark::, run
 # with OpenMP for the real weights' reference passes) (tools/ds41_dspark_test.cu)
 DS41_BIN += bin/ds41_dspark_test
-DS41_GOALS += bin/ds41_dspark_test bin/ds41_ref bin/ds41_ref_test   # the CPU reference is model-free: a ds41 build may make it too
+DS41_GOALS += bin/ds41_queue_test bin/ds41_dspark_test bin/ds41_ref bin/ds41_ref_test   # the CPU reference is model-free: a ds41 build may make it too
 build/tool_ds41_dspark_test.o: NVFLAGS += -Xcompiler -fopenmp
 bin/ds41_dspark_test: build/tool_ds41_dspark_test.o build/ds41_dspark.o build/ds41_block.o build/ds41_kernels.o build/ds41_attn.o build/peer_probe.o build/gguf.o $(addprefix build/kernels_p,$(addsuffix .o,0 1 2 3 4 5 6 7 8))
 	@mkdir -p bin
@@ -254,6 +254,10 @@ bin/ds41_load_test: tools/ds41_load_test.cpp $(DS41_SRC) src/numa_arena.cpp src/
 	mkdir -p bin && g++-14 -O2 -std=c++17 -Wall -Wextra -pthread $(MODEL_DEFS) -DFNX_NCARD=$(FNX_NCARD) -DFNX_DS41_LOADER -I$(CUDA)/include -o $@ tools/ds41_load_test.cpp src/ds41_model.cpp src/gguf.cpp src/numa_arena.cpp -L$(CUDA)/lib64 -Wl,-rpath,$(CUDA)/lib64 -lcudart
 bin/ds41_contract_test: tools/ds41_contract_test.cpp tools/turns.hpp src/model.hpp src/card_split.hpp src/ple_io.hpp src/env.hpp src/pipe.hpp src/pipe_sched.hpp src/ds41_engram_readers.hpp src/ds41_routed_tiles.hpp src/ds41_index_warp.hpp src/ds41_index_prefix.hpp src/ds41_score_grid.hpp src/ds41_attn_tree.hpp src/ds41_prefill_plan.hpp src/ds41_bulk_plan.hpp src/ds41_host_cpus.hpp src/ds41_busy.hpp src/ds41_prompt_pipeline.hpp src/ds41_route_report.hpp src/ds41_server_pair.hpp src/ds41_admit_overlap.hpp src/ds41_pool_option.hpp src/quant_host.hpp src/xs_units.hpp $(DS41_SRC) $(wildcard data/ds41-layout/*.txt) src/ds41_crew.hpp src/ds41_bulk_flow.hpp
 	mkdir -p bin && g++-14 -O2 -std=c++17 -Wall -pthread $(MODEL_DEFS) -DFNX_NCARD=$(FNX_NCARD) -DFNX_DIR='"$(CURDIR)"' -o $@ tools/ds41_contract_test.cpp src/ds41_model.cpp src/gguf.cpp
+
+# Who gets a stage's cards next: rules and threads, no CUDA.
+bin/ds41_queue_test: tools/ds41_queue_test.cpp src/ds41_stage_queue.hpp
+	mkdir -p bin && g++-14 -O2 -std=c++17 -Wall -pthread -o $@ tools/ds41_queue_test.cpp
 
 # Model-free expert migration. CI runs the CPU reference and only builds the CUDA copy/order check.
 bin/ds41_migration_test: tools/ds41_migration_test.cpp src/ds41_migration.hpp $(DS41_SRC) build/expert_tier.o build/numa_arena.o

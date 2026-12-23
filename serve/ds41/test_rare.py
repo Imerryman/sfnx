@@ -149,14 +149,14 @@ class Bits(unittest.TestCase):
         return r.returncode, r.stdout
 
     def test_the_same_in_every_arm(self):
-        code, out = self.said(({}, 7), ({"FNX_DS41_FETCH": 1}, 7), ({"FNX_DS41_NEXT_FIRST": 1}, 7))
+        code, out = self.said(({}, 7), ({"FNX_DS41_STAGE_QUEUE": 1}, 7), ({"FNX_DS41_BULK_APART": 1}, 7))
         self.assertEqual(code, 0, out)
         self.assertIn("6 reads left the bits of the first with their prompt", out)
 
     def test_other_bits(self):
-        code, out = self.said(({}, 7), ({"FNX_DS41_FETCH": 1}, 8))
+        code, out = self.said(({}, 7), ({"FNX_DS41_STAGE_QUEUE": 1}, 8))
         self.assertEqual(code, 1, out)
-        self.assertIn("lane 1: its read left other bits; DS41_FETCH=1", out)
+        self.assertIn("lane 1: its read left other bits; DS41_STAGE_QUEUE=1", out)
 
     def test_where_they_may_differ(self):
         """The CPU's experts in other pieces, and experts that moved."""
@@ -167,7 +167,7 @@ class Bits(unittest.TestCase):
     def test_other_tokens_behind_a_read_in_other_pieces(self):
         """Such a read rounds otherwise, so its answer may be another one, but the same one each time."""
         for last, wrong in (("4 5 7", 0), ("4 5 6", 1)):
-            code, out = self.said(({}, 7), ({"FNX_DS41_BULK_BESIDE": 8}, 8, "4 5 7"), ({"FNX_DS41_FETCH": 1}, 8, last))
+            code, out = self.said(({}, 7), ({"FNX_DS41_BULK_BESIDE": 8}, 8, "4 5 7"), ({"FNX_DS41_STAGE_QUEUE": 1}, 8, last))
             self.assertEqual(code, wrong, out)
             self.assertEqual("lane 1 writes something else" in out, bool(wrong), out)
 

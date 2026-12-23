@@ -41,6 +41,7 @@
 #include <functional>
 #include <future>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <random>
 #include <stdexcept>
@@ -334,7 +335,7 @@ void test_placement(int owner, int head) {
         std::mutex turn;
         const auto shares_its_stream = [&](K::DsBlockSource& source) {
             source.attach_taps(owner, owner_stream);
-            source.exclusive([&] { return std::unique_lock<std::mutex>(turn); });
+            source.exclusive([&] { return std::make_shared<std::unique_lock<std::mutex>>(turn); });
             const auto [to, bytes] = source.lane_state(5);
             cu(cudaMemcpy(to, direct.lane_state(5).first, bytes, cudaMemcpyDeviceToDevice), "a seeded lane");
         };
@@ -477,6 +478,15 @@ void test_placement(int owner, int head) {
         cu(cudaGetDeviceProperties(&prop, owner), "owner properties");
         if (!prop.concurrentKernels || prop.clockRate <= 0)
             throw std::runtime_error("placement check requires concurrent kernels and a valid device clock");
+        const auto matches = [&](const std::vector<fnx::BlockDraft>& actual) {
+            for (size_t lane = 0; lane < expected.size(); ++lane)
+                for (size_t pos = 0; pos < expected[lane].size(); ++pos) {
+                    const auto& a = actual.at(lane).at(pos);
+                    const auto& e = expected[lane][pos];
+                    check(a.token == e.token && a.acceptance == e.acceptance && a.candidates == e.candidates,
+                          "overlapped draft matches the direct source");
+                }
+        };
         for (int pass = 0; pass < 2; ++pass) {
             BusyTarget busy(owner, owner_stream);
             busy.start(prop.clockRate);
@@ -488,13 +498,20 @@ void test_placement(int owner, int head) {
             if (completion != cudaErrorNotReady) cu(completion, "target completion status");
             check(completion == cudaErrorNotReady, pass ? "draft replay finished while owner target stream was busy"
                                                        : "first draft finished while owner target stream was busy");
-            for (size_t lane = 0; lane < expected.size(); ++lane)
-                for (size_t pos = 0; pos < expected[lane].size(); ++pos) {
-                    const auto& a = actual.at(lane).at(pos);
-                    const auto& e = expected[lane][pos];
-                    check(a.token == e.token && a.acceptance == e.acceptance && a.candidates == e.candidates,
-                          "overlapped draft matches the direct source");
-                }
+            matches(actual);
+        }
+        cu(cudaSetDevice(head), "head device");
+        {   // Its rows gathered, a draft does not wait for what comes behind them on the head's stream: the other streams' next window lies there.
+            for (auto exec : windows) cu(cudaGraphLaunch(exec, head_stream), "seed before a draft and the next window");
+            remote.gather();
+            BusyTarget next(head, head_stream);
+            next.start(prop.clockRate);
+            cu(cudaSetDevice(owner), "owner device");
+            const auto actual = remote.draft(requests);
+            const auto completion = cudaEventQuery(next.done);
+            if (completion != cudaErrorNotReady) cu(completion, "next window's status");
+            check(completion == cudaErrorNotReady, "a draft waits for its rows and not for the next window behind them");
+            matches(actual);
         }
         cu(cudaSetDevice(head), "head device");
         for (auto exec : windows) cu(cudaGraphExecDestroy(exec), "free head graph executable");

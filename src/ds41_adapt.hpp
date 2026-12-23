@@ -22,10 +22,12 @@
 #include "ds41_model.hpp"
 #include "env.hpp"
 #include "numa_arena.hpp"
+#include <algorithm>
 #include <array>
 #include <condition_variable>
 #include <deque>
 #include <exception>
+#include <limits>
 #include <list>
 #include <memory>
 #include <mutex>
@@ -67,15 +69,58 @@ public:
     static constexpr size_t BUFFER = size_t(1) << 19;   // two a thread stay in its cache: the copies cost RAM one read of the expert
     virtual ~CardCopies() = default;
     // The cards order the copies themselves: the card's slice of the expert in the arena's slot `ram`, from there into its planes in the
-    // card's slot `to`, queued when this returns. Whoever flips the tables has the card wait for the last copy into `to` first. False: the
-    // expert goes through the threads and buffers below, which costs a thread 14 ms and RAM two writes of what is read.
+    // card's slot `to`, queued when this returns or, at the latest, before window `due`, the first whose tables have it. Whoever flips the tables has the
+    // card wait for the last copy into `to` first. False: the expert goes through the threads and buffers below, which costs a thread 14 ms and RAM two
+    // writes of what is read.
     virtual bool queued() const { return false; }
-    virtual void enqueue(int card, int layer, int ram, int to, void* gu, void* down) { (void) card, (void) layer, (void) ram, (void) to, (void) gu, (void) down; }
+    virtual void enqueue(int card, int layer, int ram, int to, void* gu, void* down, long due) { (void) card, (void) layer, (void) ram, (void) to, (void) gu, (void) down, (void) due; }
+    virtual void hurry() {}    // no window is in flight and tickets start again: nothing that was put off waits any longer
     virtual void settle() {}   // all queued copies have arrived
     virtual uint8_t* buffer(int thread, int which) = 0;   // free: what was sent from it last has arrived
     // `bytes` of the buffer from `at` on to `dst` on a card; it may return before they are there.
     virtual void send(int thread, int which, size_t at, int card, void* dst, size_t bytes) = 0;
     virtual void finish(int thread) = 0;   // all this thread has sent has arrived
+};
+
+// FNX_DS41_ADAPT_IDLE=2: copies put off until their stage's cards have nothing to do. A swap at a time, the oldest first; and what found no pause goes beside
+// the window before the one that reads it, as all of them did. Which experts move, and before which window, no pause has a say in. The engine's thread puts
+// copies here, whoever launches on the stage takes them.
+class CopiesPutOff {
+public:
+    struct Copy {
+        int card, layer, ram, to;   // CardCopies::enqueue's
+        void *gu, *down;
+        long due;
+    };
+    void put(int stage, const Copy& c) {
+        std::lock_guard<std::mutex> l(m_);
+        by_stage_.at(size_t(stage)).push_back(c);
+    }
+    // The oldest swap's, one for each card of the stage; none: nothing waits.
+    std::vector<Copy> one(int stage) {
+        return take(stage, [](const Copy& c, const std::vector<Copy>& had) { return had.empty() || had.front().to == c.to; });
+    }
+    std::vector<Copy> until(int stage, long due) {
+        return take(stage, [due](const Copy& c, const std::vector<Copy>&) { return c.due <= due; });
+    }
+    std::vector<Copy> all(int stage) { return until(stage, std::numeric_limits<long>::max()); }
+    bool waits(int stage, int to) const {   // the copy into the cards' slot `to`
+        std::lock_guard<std::mutex> l(m_);
+        const auto& q = by_stage_.at(size_t(stage));
+        return std::any_of(q.begin(), q.end(), [to](const Copy& c) { return c.to == to; });
+    }
+
+private:
+    template <class Goes> std::vector<Copy> take(int stage, Goes goes) {
+        std::lock_guard<std::mutex> l(m_);
+        auto& q = by_stage_.at(size_t(stage));
+        std::vector<Copy> out, stay;
+        for (const auto& c : q) (goes(c, out) ? out : stay).push_back(c);
+        q = std::move(stay);
+        return out;
+    }
+    mutable std::mutex m_;
+    std::array<std::vector<Copy>, 2> by_stage_;
 };
 
 class Residency {

@@ -269,7 +269,7 @@ void Residency::start(int layer, int in, int out, long due) {
         const auto& sw = swaps_.back();
         for (int k = st.card0; k < st.card0 + st.ncard; ++k) {
             const auto& to = cards_[k].experts[sw.slot];
-            copies_.enqueue(k, layer, arena_.slot_of(layer, in), sw.slot, to.gu, to.down);
+            copies_.enqueue(k, layer, arena_.slot_of(layer, in), sw.slot, to.gu, to.down, due);
         }
         return;
     }
@@ -342,6 +342,7 @@ const std::vector<Residency::Flip>& Residency::flips(int stage, long ticket) {
 void Residency::restart() {
     retire(std::numeric_limits<long>::max());
     for (auto& sw : swaps_) sw.due = 0;
+    copies_.hurry();
     std::fill(fresh_.begin(), fresh_.end(), char(0));
 }
 

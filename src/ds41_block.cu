@@ -196,19 +196,26 @@ void DsBlockSource::record() {
             if (!graphs_[solo][n]) record(n, solo);
 }
 
+void DsBlockSource::gather() {
+    if (!remote_draft_stream_ || gathered_) return;
+    // A seed stream captured in a graph does not itself report that graph's work. Wait for the joined head
+    // stream before using the owner's seed scratch/rings. The engine joins reset/restore before a lane is
+    // eligible to draft, and it calls draft synchronously before it enqueues another seed for these rings.
+    int caller = -1;
+    check(cudaGetDevice(&caller), "DSpark draft caller");
+    RestoreDevice restore{caller};
+    check(cudaSetDevice(tap_device_), "DSpark tap device");
+    check(cudaStreamSynchronize(tap_stream_), "DSpark seed before draft");
+    gathered_ = true;
+}
 std::vector<BlockDraft> DsBlockSource::draft(const std::vector<BlockRequest>& requests){
     const int L=int(requests.size());if(L<1||L>DS_LANES)throw std::runtime_error("DSpark: 1..6 requests");
     const auto held = lock();
     int caller = -1;
     check(cudaGetDevice(&caller), "DSpark draft caller");
     RestoreDevice restore{caller};
-    if (remote_draft_stream_) {
-        // A seed stream captured in a graph does not itself report that graph's work. Wait for the joined head
-        // stream before using the owner's seed scratch/rings. The engine joins reset/restore before a lane is
-        // eligible to draft, and it calls draft synchronously before it enqueues another seed for these rings.
-        check(cudaSetDevice(tap_device_), "DSpark tap device");
-        check(cudaStreamSynchronize(tap_stream_), "DSpark seed before draft");
-    }
+    gather();
+    gathered_ = false;
     check(cudaSetDevice(device_),"DSpark device");std::vector<DsReq> rq;std::set<int> seen;
     for(auto r:requests){if(r.lane<0||r.lane>=nlanes_||r.pos<0||r.anchor<0||r.anchor>=VOCAB||!seen.insert(r.lane).second)throw std::runtime_error("DSpark: invalid request");rq.push_back({r.lane,r.pos,r.anchor});}
     const auto draft_stream = remote_draft_stream_ ? remote_draft_stream_ : stream_;
