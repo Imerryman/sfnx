@@ -12,6 +12,7 @@
 # be retired, x16, nobody on them, 60 C at most; every pair of a socket peers both ways. NEW are the ones KNOWN does not name. ACCEPT: the program of
 # the acceptance test of 2026-12-14 (.scratch/v100-acceptance-2026-12-14/accept). BUILD8: a tree built with FNX_NCARD=8, newer than 63551e71 (its bulk
 # reads seed the drafter from the wrong buffers on card 4). A cut at 14 is refused: the second stage has no Engram rows for layer 14.
+# No FNX_DS41_BULK_BESIDE with the drafter on card 4 (the log's plan line: CUDA 4, taps CUDA 4) until agent A says so: a draft and a read share a stream there.
 set -uo pipefail
 : "${BASE:=$HOME/sfnx-test/ds41-bench}" "${LOCK:=$HOME/sfnx-test/gpu-test.lock}" "${IMAGE:=sfnx-run:cuda12.9.1}"
 : "${KNOWN:=GPU-43f1e0fb GPU-0b2d9c3f GPU-4c8e6579 GPU-178008ec GPU-61006ddf GPU-ec250723}"
