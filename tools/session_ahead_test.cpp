@@ -554,6 +554,50 @@ void with(const std::vector<std::pair<const char*, const char*>>& env, bool last
     check(kid > 0 && waitpid(kid, &st, 0) == kid && WIFEXITED(st) && WEXITSTATUS(st) == 0, "with other settings");
 }
 
+// FNX_DRAFT_LOG: the same replies with it and without, a line a round, and a first draft stands as often as its line's overlap says
+void logged() {
+    toy = Toy{};
+    toy.make(12, 9, 0.8f);
+    toy.two = true;
+    Engine e(no_model(), 4096);
+    Session s(e, 6, 0, {EOS});
+    std::FILE* f = std::tmpfile();
+    const int err = dup(2);
+    long rounds = 0, lines = 0, firsts = 0, stood = 0;
+    for (int k = 0; k < 6000; ++k) {
+        Sampling smp;
+        smp.temperature = 1.f, smp.seed = 100 + k;
+        const std::vector<int> prompt{1 + k % 11, 1 + k / 11 % 11};
+        GenStats a, b;
+        const std::vector<int> plain = run(e, s, prompt, 24, smp, a);
+        setenv("FNX_DRAFT_LOG", "1", 1);
+        std::fflush(stderr), dup2(fileno(f), 2);
+        const std::vector<int> again = run(e, s, prompt, 24, smp, b);
+        std::fflush(stderr), dup2(err, 2);
+        unsetenv("FNX_DRAFT_LOG");
+        check(plain == again && a.rounds == b.rounds && a.drafts_offered == b.drafts_offered, "another reply with the drafts' log, case " + std::to_string(k));
+        rounds += b.rounds;
+    }
+    std::rewind(f);
+    double expected = 0.0;
+    char line[4096], kind;
+    int at, offered, kept;
+    double window, drafting, q, most, entropy, p, overlap;
+    while (std::fgets(line, sizeof line, f)) {
+        const int got = std::sscanf(line, "draft: %d %c %d %d %lf %lf | %lf %lf %lf %lf %lf", &at, &kind, &offered, &kept, &window, &drafting, &q, &most, &entropy, &p, &overlap);
+        if (got < 6) continue;
+        ++lines;
+        if (kind != 'M') continue;
+        check(got == 11 && offered >= 1 && kept >= 0 && kept <= offered && q > 0.0 && q <= most && most <= 1.0 && entropy >= 0.0 && overlap <= 1.0001, line);
+        ++firsts, stood += kept > 0, expected += overlap;
+    }
+    std::fclose(f), close(err);
+    const double sd = std::sqrt((double) firsts) / 2;
+    check(lines == rounds && firsts > 20000, std::to_string(lines) + " lines for " + std::to_string(rounds) + " rounds, " + std::to_string(firsts) + " chains");
+    check(std::abs((double) stood - expected) < 4 * sd, "first drafts that stood: " + std::to_string(stood) + ", by their lines " + std::to_string(expected));
+    std::printf("drafts' log: %ld rounds, the same replies; %ld of %ld first drafts stood, %.0f by the overlap\n", rounds, stood, firsts, expected);
+}
+
 int main() {
     try {
         setenv("FNX_AHEAD_MIN", "0", 1);   // a guess behind every window: more of them than the session would run
@@ -566,6 +610,7 @@ int main() {
         greedy();
         parked();
         kept_at_the_end();
+        logged();
         Sampling s;
         s.temperature = 1.f;
         sampled(11, 0.8f, s, 0, 200000);

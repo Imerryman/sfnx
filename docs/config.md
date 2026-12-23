@@ -406,6 +406,7 @@ The ones that change results or are worth knowing. The rest are kernel-level tun
 | Setting | Effect |
 | --- | --- |
 | `FNX_DECODE_TIMING=1` | after each request decoded alone, a line on where its rounds went: the verify windows (wall, cards, launch), the draft layer's calls, commits, the rest |
+| `FNX_DRAFT_LOG=1` | sampled replies decoded alone: a line on stderr for each round, with what every draft said of itself and the chance the model gives it (the fields: `draft_said`, [src/session.cpp](../src/session.cpp)). For fitting when a chain should end; the replies are the same |
 | `FNX_PF_TIMING=1` | a line a prompt pass: its rows and time, the host's enqueueing, the experts copied in or read in place |
 
 **Context past the trained 262,144**
