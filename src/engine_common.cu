@@ -656,7 +656,7 @@ std::shared_ptr<Engine::SeqState> Engine::save_state(bool kv) {
         });
     };
     if (remote_next()) {   // ds41 WP5b: the last stage's process keeps its layers' part under an id (freed with s)
-        pipe_save_remote(remote_, *s, kv, 0, copy);
+        pipe_save_remote(remote_, *s, kv, copy);
     } else {
         copy();
     }
@@ -687,7 +687,7 @@ void Engine::load_state(const SeqState& s) {
             stage_copy(*cb_[c], pieces[(size_t) c], (char*) s.host[c], s.bytes[c], false);
         });
     };
-    if (remote_next()) pipe_load_remote(*remote_, s.remote_id, 0, copy);   // ds41 WP5b: the last stage's part, kept under the state's id, meanwhile
+    if (remote_next()) pipe_load_remote(*remote_, s.remote_id, copy);   // ds41 WP5b: the last stage's part, kept under the state's id, meanwhile
     else copy();
     history_ = s.tokens;
     pos_ = pos;

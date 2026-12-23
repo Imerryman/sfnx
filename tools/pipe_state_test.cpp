@@ -128,15 +128,15 @@ int main() {
             {
                 Engine::SeqState state;
                 state.bytes = {11, 19};
-                pipe_save_remote(remote, state, true, 2);
+                pipe_save_remote(remote, state, true, [] {}, 2);
                 check(state.remote_bytes == 100 && state.total() == 130, "actual SeqState total must budget both stages");
                 Engine::SeqState checkpoint;
                 checkpoint.bytes = {2, 3};
                 bool meanwhile = false;   // the other process's half is saved while this one copies its own
-                pipe_save_remote(remote, checkpoint, false, 1, [&] {
+                pipe_save_remote(remote, checkpoint, false, [&] {
                     const PipeHdr* h = remote->chan.hdr();
                     for (int i = 0; i < 2000 && !meanwhile; ++i) usleep(1000), meanwhile = pipe_ld(&h->res_w) != pipe_ld(&h->res_r);
-                });
+                }, 1);
                 check(meanwhile, "the last stage waited for the first's copy before its own");
                 check(checkpoint.remote_id != state.remote_id && checkpoint.total() == 25, "checkpoint transaction/accounting");
                 check(held() == 2, "the other process holds each state saved");
@@ -146,19 +146,19 @@ int main() {
             // state, and the answer nobody waits for is in nobody's way
             {
                 Engine::SeqState state;
-                check(says(error_of([&] { pipe_save_remote(remote, state, true, 2, [] { throw std::runtime_error("no room here"); }); }), "no room here"),
+                check(says(error_of([&] { pipe_save_remote(remote, state, true, [] { throw std::runtime_error("no room here"); }, 2); }), "no room here"),
                       "a failed local copy is the save's error");
             }
             check(held() == 0, "a save that failed here leaves its half in the other process");
             Engine::SeqState state;
             state.bytes = {1};
-            pipe_save_remote(remote, state, true, 2);
+            pipe_save_remote(remote, state, true, [] {}, 2);
             // back into both: the other's copy runs beside this one's, and the load is over when both are in
             uint64_t beside = 0;
             const uint64_t* at = &remote->chan.hdr()->win_read;
-            pipe_load_remote(*remote, state.remote_id, 2, [&] {
+            pipe_load_remote(*remote, state.remote_id, [&] {
                 for (int i = 0; i < 2000 && !beside; ++i) usleep(1000), beside = pipe_ld(at);
-            });
+            }, 2);
             check(beside == 1, "the other's half is copied beside this one's");
             check(pipe_ld(at) == 2, "a load is over before the other's half is in");
             PipeMsg r = remote->call(ASK_HELD, PipeMsg{}, PK_TOKENS);
@@ -166,19 +166,19 @@ int main() {
         });
         with(Worker::silent, 0, [](const std::shared_ptr<PipeRemote>& remote) {
             Engine::SeqState state;
-            check(says(error_of([&] { pipe_save_remote(remote, state, true, 0.1); }), "waiting for"), "a save never answered is an error in its time");
+            check(says(error_of([&] { pipe_save_remote(remote, state, true, [] {}, 0.1); }), "waiting for"), "a save never answered is an error in its time");
         });
         with(Worker::wrong, 0, [](const std::shared_ptr<PipeRemote>& remote) {
             Engine::SeqState state;
-            check(says(error_of([&] { pipe_save_remote(remote, state, true, 2); }), "kind"), "a save's wrong answer is an error");
+            check(says(error_of([&] { pipe_save_remote(remote, state, true, [] {}, 2); }), "kind"), "a save's wrong answer is an error");
         });
-        // no time named, as the engine's calls: the channel's limit, FNX_PIPE_REPLY_S
+        // no time named, which is how the engine calls them: the channel's limit, FNX_PIPE_REPLY_S
         with(Worker::silent, 5, [](const std::shared_ptr<PipeRemote>& remote) {
             remote->chan.limit_s = 0.3;
             const auto t0 = std::chrono::steady_clock::now();
             Engine::SeqState state;
-            check(says(error_of([&] { pipe_save_remote(remote, state, true); }), "waiting for"), "a save's wait has the channel's limit");
-            check(says(error_of([&] { pipe_load_remote(*remote, 1, 0, [] {}); }), "half of a restored state"), "and so has a load's");
+            check(says(error_of([&] { pipe_save_remote(remote, state, true, [] {}); }), "waiting for"), "a save's wait has the channel's limit");
+            check(says(error_of([&] { pipe_load_remote(*remote, 1, [] {}); }), "half of a restored state"), "and so has a load's");
             const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
             check(s > 0.5 && s < 10, "each of them that limit");
         });
@@ -202,15 +202,15 @@ int main() {
         });
         // a half that does not come back: the pair stops, so the lane never decodes on from it
         with(Worker::refuses, 5, [](const std::shared_ptr<PipeRemote>& remote) {
-            check(says(error_of([&] { pipe_load_remote(*remote, 1, 2, [] {}); }), "would not go in"), "the other's failed half is the load's error");
+            check(says(error_of([&] { pipe_load_remote(*remote, 1, [] {}, 2); }), "would not go in"), "the other's failed half is the load's error");
         });
         with(Worker::silent, 5, [](const std::shared_ptr<PipeRemote>& remote) {
-            check(says(error_of([&] { pipe_load_remote(*remote, 1, 0.1, [] {}); }), "half of a restored state"), "a load never confirmed is an error in its time");
+            check(says(error_of([&] { pipe_load_remote(*remote, 1, [] {}, 0.1); }), "half of a restored state"), "a load never confirmed is an error in its time");
         });
         with(Worker::good, 5, [](const std::shared_ptr<PipeRemote>& remote) {
             Engine::SeqState state;
-            pipe_save_remote(remote, state, true, 2);
-            check(says(error_of([&] { pipe_load_remote(*remote, state.remote_id, 2, [] { throw std::runtime_error("half of it lost"); }); }), "half of it lost"),
+            pipe_save_remote(remote, state, true, [] {}, 2);
+            check(says(error_of([&] { pipe_load_remote(*remote, state.remote_id, [] { throw std::runtime_error("half of it lost"); }, 2); }), "half of it lost"),
                   "a failed local half is the load's error");
         });
         std::puts("pipe_state_test: saves (totals of both stages, side by side, drops, a failed copy, missing and wrong answers) and loads "

@@ -1,12 +1,12 @@
-// The saved-state transaction shared by Engine and sfnx_stage; CPU-callable over the real command/result rings. timeout_s
-// 0: the channel's limit (FNX_PIPE_REPLY_S), the engine's.
+// The saved-state transaction shared by Engine and sfnx_stage; CPU-callable over the real command/result rings. timeout_s:
+// 0, the default and the engine's: the channel's limit (FNX_PIPE_REPLY_S).
 #pragma once
 #include "pipe_remote.hpp"
 
 namespace fnx {
 // local: this process's own half, copied while the other process saves its
 template<class State, class Local>
-void pipe_save_remote(const std::shared_ptr<PipeRemote>& remote, State& state, bool kv, double timeout_s, Local local) {
+void pipe_save_remote(const std::shared_ptr<PipeRemote>& remote, State& state, bool kv, Local local, double timeout_s = 0) {
     PipeMsg request;
     state.remote_id = ++remote->next_id;
     state.remote = remote;
@@ -18,16 +18,12 @@ void pipe_save_remote(const std::shared_ptr<PipeRemote>& remote, State& state, b
     state.remote_bytes = saved.get_u64();
     saved.done();
 }
-template<class State>
-void pipe_save_remote(const std::shared_ptr<PipeRemote>& remote, State& state, bool kv, double timeout_s = 0) {
-    pipe_save_remote(remote, state, kv, timeout_s, [] {});
-}
 
 // A saved state back into both processes: the other's half, kept there under `id`, while local copies this one's. Back once
 // both are in: until then no window may run on the lane, and the caller keeps the state. A half that fails leaves the two
 // with different conversations, so the pair is stopped, whoever catches the error here
 template<class Local>
-void pipe_load_remote(PipeRemote& remote, uint64_t id, double timeout_s, Local local) {
+void pipe_load_remote(PipeRemote& remote, uint64_t id, Local local, double timeout_s = 0) {
     PipeMsg request;
     request.put_u64(id);
     const uint64_t asked = remote.post(PK_LOAD, request);
