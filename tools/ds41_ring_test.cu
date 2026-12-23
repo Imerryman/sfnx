@@ -55,10 +55,11 @@ int main(int argc, char** argv) {
         }
         // Rounding shows the order of the additions, so the ways to move the words are held to each other bit for bit.
         std::vector<std::vector<float>> first;
-        for (int mode : {RING_ORDERED, RING_VOLATILE, RING_DIRECT}) {
+        for (int mode : {RING_ORDERED, RING_VOLATILE, RING_DIRECT, RING_PAIRS}) {
             for (int c = 0; c < peers; ++c) {
                 ring[c].mode = mode;
                 ck(cudaSetDevice(c));
+                ring_clear(ring[c]);   // a word without a tag takes whatever the way before left there
                 std::vector<float> v(size_t(ROWS) * N);
                 unsigned bits = 77u + unsigned(c), seq = 4096u + unsigned(mode);
                 for (float& f : v) { bits = bits * 1664525u + 1013904223u; f = (float(bits >> 8) / 16777216.f - .5f) * float(1 << (bits & 7)); }
@@ -76,7 +77,7 @@ int main(int argc, char** argv) {
             }
         }
         std::printf("%d peers: every mode gives the same bits on every card\n", peers);
-        for (int mode : {RING_ORDERED, RING_VOLATILE, RING_DIRECT}) {
+        for (int mode : {RING_ORDERED, RING_VOLATILE, RING_DIRECT, RING_PAIRS}) {
         // The tags below repeat for every mode, and a stale word with the right tag would pass for a new one.
         for (int c = 0; c < peers; ++c) {
             ring[c].mode = mode;
@@ -110,7 +111,7 @@ int main(int argc, char** argv) {
         }
         std::printf("%d peers mode %d: a tag that comes round finds nothing of its last time\n", peers, mode);
         // Speed: 40 sums in a graph, as a window's; the slowest card's time a sum
-        for (int T : {1,2,4,6,16,32}) {
+        for (int T : {1,2,4,6,12,16,32}) {
             constexpr int CALLS = 40, REPS = 12;
             std::vector<cudaEvent_t> e0(peers), e1(peers);
             for (int c = 0; c < peers; ++c) {
@@ -133,7 +134,7 @@ int main(int argc, char** argv) {
             std::printf("%d peers mode %d T=%d: %.1f us a sum (median of %d)\n", peers, mode, T, took[REPS / 2] * 1000 / CALLS, REPS);
             for (int c = 0; c < peers; ++c) { ck(cudaSetDevice(c)); ck(cudaGraphExecDestroy(exec[c])); ck(cudaEventDestroy(e0[c])); ck(cudaEventDestroy(e1[c])); }
         }
-        for (int T : {1,6,16}) {
+        for (int T : {1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16}) {
             for (int c = 0; c < peers; ++c) {
                 ck(cudaSetDevice(c));
                 ck(cudaStreamBeginCapture(st[c], cudaStreamCaptureModeThreadLocal));
