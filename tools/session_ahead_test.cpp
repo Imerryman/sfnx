@@ -15,6 +15,7 @@
 #include <cstdlib>
 #include <functional>
 #include <map>
+#include <memory>
 #include <numeric>
 #include <random>
 #include <stdexcept>
@@ -339,6 +340,51 @@ void parked() {
     std::puts("parked: 40 one-token replies parked and gone on with, every row read by the draft layer: ok");
 }
 
+// A system prompt parked on its own is there for every conversation that starts with it, not for the first alone, and a parked conversation is not cut
+// down to the beginning that another one shares with it. The budget still takes either.
+void first_message() {
+    static constexpr int TURN = 1;
+    toy = Toy{};
+    toy.make(30, 3, 0.3f);
+    Engine e(no_model(), 16384);
+    const auto cache = std::make_shared<ConvCache>();
+    cache->budget = 1 << 20;
+    Session s(e, 4, 0, {EOS}, TURN, cache, 0);
+    const auto prompt = [](int who, int own) {
+        std::vector<int> p{TURN, 8678};   // (how a system message begins: Session::read)
+        while (p.size() < 1500) p.push_back(2 + (int) (p.size() % 20));
+        p.push_back(TURN);
+        for (int i = 0; i < own; ++i) p.push_back(3 + (who * 7 + i) % 20);
+        return p;
+    };
+    const auto read = [&](const std::vector<int>& p) {
+        GenStats st;
+        s.read(p, st);
+        check(e.history() == std::vector<int>(p.begin(), p.end() - 1), "the engine holds the prompt");
+        return st.reused;
+    };
+    check(read(prompt(1, 4000)) == 0 && cache->parked.size() == 1, "the first conversation leaves the system message in the cache");
+    const std::weak_ptr<Engine::SeqState> message = cache->parked[0].kv;
+    for (int who = 2; who < 5; ++who) {
+        s.park();
+        cache->parked.erase(cache->parked.begin() + 1, cache->parked.end());   // (nothing else to start from)
+        check(read(prompt(who, 100)) == 1500 && !message.expired(), "conversation " + std::to_string(who) + " starts behind the system message");
+    }
+    // without it, a checkpoint at its end in another conversation does as well; that one goes on where it was
+    s.park();
+    cache->parked.clear();
+    check(read(prompt(1, 4000)) == 0, "read anew");
+    s.park();
+    cache->parked.erase(cache->parked.begin());
+    check(cache->parked.size() == 1 && read(prompt(5, 100)) == 1500 && cache->parked.size() == 1, "a beginning shared with a parked conversation");
+    s.park();
+    check(read(prompt(1, 4100)) == 5500, "which is all there");
+    cache->budget = 1;
+    read(prompt(1, 4200));
+    check(cache->parked.empty() && s.cache_stats().bytes <= 1, "the budget takes what is parked");
+    std::puts("first message: four conversations behind one system prompt, one begun from another's checkpoint: ok");
+}
+
 // how often each sequence of n tokens (or up to the end) should come, exactly
 void spread(const std::vector<int>& prompt, std::vector<int>& out, int n, const Sampling& s, double p, std::map<std::vector<int>, double>& all) {
     if ((int) out.size() == n || (!out.empty() && out.back() == EOS)) {
@@ -418,6 +464,7 @@ int main() {
     try {
         setenv("FNX_AHEAD_MIN", "0", 1);   // a guess behind every window: more of them than the session would run
         with({}, false, greedy);
+        with({}, false, first_message);
         if (PROCS_IMPLEMENTED) with({{"FNX_LAYERS", "0,36"}, {"FNX_PIPE_SHM", "/dev/shm/session_ahead_test"}}, true, greedy);
         else std::puts("two processes: SKIPPED, this model's stages run in one and it refuses these settings (src/pipe.hpp, PROCS_IMPLEMENTED)");
         setenv("FNX_READ_TAIL", "15", 1);
