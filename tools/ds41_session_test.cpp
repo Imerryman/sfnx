@@ -847,7 +847,7 @@ void test_reads_cut_short() {
         if (then == 1) {
             require(read(0, prompt(2, {}, 2500)) <= 1 && cache->parked.size() == 1, "another conversation takes the lane");
             require(read(1, more) == 2000 && prompt_test.loaded == Tokens({2999, 2000}), "brought back it begins at its checkpoint");
-        } else require(read(0, more) == (then == 2 ? 0 : 2000), "asked again it begins at the checkpoint, or anew");
+        } else require(read(0, more) == (then == 2 ? 0 : 2000) && cache->parked.empty(), "asked again it begins at the checkpoint, or anew, and what is lost is not kept");
     }
     // Others' windows beside a read, and they fail on a lane of theirs: the read is finished, for its own lane
     begin();
