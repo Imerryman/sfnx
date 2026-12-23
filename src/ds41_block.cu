@@ -189,6 +189,7 @@ void DsBlockSource::record() {
     int caller = -1;
     check(cudaGetDevice(&caller), "DSpark record caller");
     RestoreDevice restore{caller};
+    const auto held = lock();
     check(cudaSetDevice(device_), "DSpark device");
     for (const bool solo : {false, true})
         for (int n = 1; n <= nlanes_ && (!solo || (fast_ == 1 && remote_draft_stream_)); ++n)
@@ -197,6 +198,7 @@ void DsBlockSource::record() {
 
 std::vector<BlockDraft> DsBlockSource::draft(const std::vector<BlockRequest>& requests){
     const int L=int(requests.size());if(L<1||L>DS_LANES)throw std::runtime_error("DSpark: 1..6 requests");
+    const auto held = lock();
     int caller = -1;
     check(cudaGetDevice(&caller), "DSpark draft caller");
     RestoreDevice restore{caller};

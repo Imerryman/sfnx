@@ -93,6 +93,7 @@ Engine::Engine(Model& m,int max_ctx,int lanes):m_(m),max_ctx_(max_ctx){
             head.draft_tap = source->tap;
             head.draft_rows = source->seed_rows;
         }
+        source->exclusive([this, s = stage_of(d.owner)] { return bulk_gate(s); });
         owner.draft_state = head.draft_seed = source.get();
         block_source_ = std::move(source);
     }

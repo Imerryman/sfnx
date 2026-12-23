@@ -30,6 +30,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -38,6 +39,7 @@
 #include <fstream>
 #include <functional>
 #include <map>
+#include <mutex>
 #include <random>
 #include <stdexcept>
 #include <string>
@@ -166,6 +168,7 @@ __global__ void hold_target(unsigned* flags, unsigned long long cycles) {
     while (!atomicAdd(flags + 1, 0u) && clock64() - start < cycles) __nanosleep(1024);
 }
 
+__global__ void count_launch(int* launches) { ++*launches; }
 __global__ void release_target(unsigned* flags) {
     atomicExch(flags + 1, 1u);
 }
@@ -310,6 +313,45 @@ void test_placement(int owner, int head) {
             bool same = true;
             for (int lane = 0; lane < 6; ++lane) same = same && read_lane(local, lane) == read_lane(direct, lane);
             check(same, "a draft on the taps' own card is seeded from the buffers it is given");
+        }
+        // The first draft for a number of lanes records its graph on that stream. Whoever else launches there, as a bulk read does, holds a lock meanwhile:
+        // a launch that slipped in would be in the graph and run again with every draft. Without the lock it does, or this could not tell.
+        for (const bool locked : {true, false}) {
+            K::DsBlockSource source(w, owner, 6, owner_stream);
+            source.attach_taps(owner, owner_stream);
+            std::mutex turn;
+            if (locked) source.exclusive([&] { return std::unique_lock<std::mutex>(turn); });
+            const auto [to, bytes] = source.lane_state(5);
+            cu(cudaMemcpy(to, direct.lane_state(5).first, bytes, cudaMemcpyDeviceToDevice), "a seeded lane");
+            Dev<int> launches(1);
+            launches.put(std::vector<int>{0});
+            cu(cudaDeviceSynchronize(), "the count's zero");
+            std::atomic<bool> stop{false};
+            std::atomic<int> launched{0};
+            std::thread other([&] {
+                cudaSetDevice(owner);
+                while (!stop) {
+                    std::lock_guard<std::mutex> one(turn);
+                    count_launch<<<1, 1, 0, owner_stream>>>(launches.p);
+                    ++launched;
+                }
+            });
+            while (launched < 200) std::this_thread::yield();
+            const std::vector<fnx::BlockRequest> one{{5, 266, 0}};
+            source.draft(one);
+            stop = true;
+            other.join();
+            const auto ran = [&] {
+                int n = 0;
+                cu(cudaStreamSynchronize(owner_stream), "the owner's stream");
+                cu(cudaMemcpy(&n, launches.p, sizeof n, cudaMemcpyDeviceToHost), "launches that ran");
+                return n;
+            };
+            const int before = ran();
+            source.draft(one), source.draft(one);
+            const int after = ran();
+            if (locked) check(before == launched && after == before, "a draft recorded beside another's launches has none of them in its graph");
+            else check(after > before, "without the lock another's launch is in the graph");
         }
 
         // The owner's trunk stream is itself being captured. It must remain independent of the head graph.
