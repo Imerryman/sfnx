@@ -19,6 +19,7 @@
 #include "common.cuh"
 #include "lost_word.cuh"
 #include "vecdotq.cuh"
+#include "weight_load.cuh"
 
 #include "moe_types.hpp"
 #include "xs_units.hpp"
@@ -206,7 +207,7 @@ __global__ void __launch_bounds__(256) k_gemv_f32(const float* __restrict__ W, c
     const float4* w4 = reinterpret_cast<const float4*>(W + (size_t) row * N) + part * NC * 32;
     float4 wv[NC];
 #pragma unroll
-    for (int i = 0; i < NC; ++i) wv[i] = __ldg(w4 + i * 32 + lane);
+    for (int i = 0; i < NC; ++i) wv[i] = weights_at(w4 + i * 32 + lane);
     float s[T];
 #pragma unroll
     for (int t = 0; t < T; ++t) {
@@ -251,7 +252,7 @@ __global__ void __launch_bounds__(256) k_gemv_bf16(const uint16_t* __restrict__ 
     const uint4* w8 = reinterpret_cast<const uint4*>(W + (size_t) row * n);
     float s[T] = {};
     for (int c = lane; c < n / 8; c += 32) {
-        const uint4 u = __ldg(w8 + c);
+        const uint4 u = weights_at(w8 + c);
         const uint16_t* h = reinterpret_cast<const uint16_t*>(&u);
         float w[8];
 #pragma unroll
@@ -281,7 +282,7 @@ __device__ __forceinline__ void gemv4_block(const float* __restrict__ W, const f
         const float4* w4 = reinterpret_cast<const float4*>(W + (size_t) row * N) + warp * NC * 32;
         float4 wv[NC];
 #pragma unroll
-        for (int i = 0; i < NC; ++i) wv[i] = __ldg(w4 + i * 32 + lane);
+        for (int i = 0; i < NC; ++i) wv[i] = weights_at(w4 + i * 32 + lane);
 #pragma unroll
         for (int t = 0; t < T; ++t) {
             const float4* x4 = reinterpret_cast<const float4*>(x + (size_t) t * N) + warp * NC * 32;

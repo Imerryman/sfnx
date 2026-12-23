@@ -36,9 +36,9 @@ __device__ __forceinline__ void q4k_groups(const char* wrow, int lane8, int n, c
     for (int ii = 0; ii < G; ++ii) {
         const int g = lane8 + (I0 + ii) * Q4K_LPR, b = g >> 2, jg = g & 3;
         const char* blk = wrow + (size_t) b * 144;
-        hdr[ii] = __ldg(reinterpret_cast<const uint4*>(blk));
-        q0[ii] = __ldg(reinterpret_cast<const uint4*>(blk + 16 + 32 * jg));
-        q1[ii] = __ldg(reinterpret_cast<const uint4*>(blk + 32 + 32 * jg));
+        hdr[ii] = weights_at(reinterpret_cast<const uint4*>(blk));
+        q0[ii] = weights_at(reinterpret_cast<const uint4*>(blk + 16 + 32 * jg));
+        q1[ii] = weights_at(reinterpret_cast<const uint4*>(blk + 32 + 32 * jg));
     }
 #pragma unroll
     for (int ii = 0; ii < G; ++ii) {
