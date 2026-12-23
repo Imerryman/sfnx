@@ -12,7 +12,7 @@ import urllib.request
 from pathlib import Path
 from unittest import mock
 from front import test_parallel as tp
-from front.server import rest_of
+from front.server import StrataEngine, rest_of
 
 
 class ParallelServiceYield(tp.FakeEngineCase):
@@ -177,7 +177,7 @@ class ParallelServiceYield(tp.FakeEngineCase):
         long.join(30)
         self.assertEqual(short["choices"][0]["message"]["content"], "ok, done.")
         self.assertEqual(res["long"]["choices"][0]["message"]["content"], "ok, " + "la " * 15 + "done.")
-        self.assertEqual([x.split()[0] for x in self.log.read_text().splitlines()], ["BGEN", "BGEN"])
+        self.assertEqual([x.split()[0] for x in self.log.read_text().splitlines() if not x.startswith("GONE ")], ["BGEN", "BGEN"])
         self.assertFalse(any(self.engine.slot_busy))
 
     def test_a_slot_given_back_early_keeps_the_claim_of_the_request_that_took_it_next(self):
@@ -518,6 +518,118 @@ class ParallelServiceYield(tp.FakeEngineCase):
         self.assertEqual(self.get("/metrics")["live"]["queued"], 0)
 
 
+class OwedLanes(tp.FakeEngineCase):
+    """A lane with the part read of a request that gave way is nobody else's in the engine until that request is back, or one more BSTOP says that it is not
+    coming. A request that forgets to say so leaves a lane that no prompt gets."""
+
+    def gives_way(self, prompt=4000):
+        """A long read that has a shorter one waiting (the test itself): -> its thread, its cancel event. Nobody has the control lines."""
+        self.start(2, more=["--nosolo", "--pace", "0.02"])
+        e, gone = self.engine, threading.Event()
+        with e.slot_cv:
+            e.wait_lens.append([100, object(), (), 0, time.monotonic()])
+            e.waiting += 1
+        read = threading.Thread(target=lambda: list(e.generate(list(b"x" * prompt), 60, {}, gone)))
+        read.start()
+        return read, gone
+
+    def until(self, what):
+        end = time.time() + 20
+        while not what():
+            self.assertLess(time.time(), end, self.logged())
+            time.sleep(0.01)
+
+    def logged(self):
+        return [x.split() for x in self.log.read_text().splitlines()] if self.log.exists() else []
+
+    def test_one_that_goes_while_its_lane_waits(self):
+        read, gone = self.gives_way()
+        self.until(lambda: self.engine.slot_owed)
+        slot = next(iter(self.engine.slot_owed))
+        self.assertTrue(self.engine.slot_busy[slot])
+        gone.set()
+        read.join(20)
+        self.until(lambda: self.logged()[-1] == ["GONE", str(slot)])
+        self.assertEqual((self.engine.slot_owed, any(self.engine.slot_busy)), ({}, False))
+
+    def test_one_that_goes_in_the_moment_it_gives_way(self):
+        """The engine has kept the lane, the request does not come to know of it. Nor does the next one take that for its own."""
+        send, take, turns, box = StrataEngine._send, StrataEngine._take_control, [], []
+
+        def leaves(e, text):
+            send(e, text)
+            if text.startswith("BYIELD "):
+                self.until(lambda: box)
+                box[0].set()
+
+        def turn(e, *a, **k):
+            turns.append(k["who"])
+            return (yield from take(e, *a, **k))
+        with mock.patch.object(StrataEngine, "_send", leaves), mock.patch.object(StrataEngine, "_take_control", turn):
+            read, gone = self.gives_way()
+            box.append(gone)
+            read.join(20)
+            self.until(lambda: self.logged()[-1][0] == "GONE")
+            self.assertEqual([x[0] for x in self.logged()], ["BGEN", "YIELD", "GONE"])
+            self.assertEqual((self.engine.slot_owed, any(self.engine.slot_busy)), ({}, False))
+            with self.engine.slot_cv:
+                self.engine.wait_lens.clear()
+                self.engine.waiting = 0
+            self.assertTrue([t for t in self.engine.generate(list(b"another"), 60, {}, threading.Event()) if t is not None])
+        self.assertEqual(len(turns), 2, "the next request waited for a second turn")
+
+    def test_one_that_comes_back_to_an_engine_started_again(self):
+        """Its slot was the old engine's: in the new one somebody else has it."""
+        read, _ = self.gives_way()
+        e = self.engine
+        self.until(lambda: e.slot_owed)
+        with e.slot_cv:                                 # as a start leaves it, and then another request in slot 0
+            e.gen += 1
+            e.slot_busy, e.slot_claims, e.slot_owed = [True, False], {0}, {}
+            e.wait_lens.pop(0)
+            e.waiting -= 1
+            e.slot_cv.notify_all()
+        read.join(20)
+        self.assertEqual([x[1] for x in self.logged() if x[0] == "BGEN"], ["0", "1"])
+        self.assertEqual((e.slot_busy, e.slot_claims), ([True, False], {0}))
+
+    def test_nobody_waits_for_ever(self):
+        """The control lines are whoever's comes first. One that has seen TURNS_MAX others go since it began to wait is the next, however many there are."""
+        self.start(2, more=["--nosolo"])
+        e, order = self.engine, []
+
+        def wait(name):
+            for _ in e._take_control(threading.Event(), 10, who=name):
+                pass
+            order.append(name)
+            e.ctl.release()
+        for _ in range(3):
+            order.clear()
+            e.ctl.acquire()
+            threads = [threading.Thread(target=wait, args=(name,)) for name in [*range(20), "long"]]
+            for k, t in enumerate(threads):
+                t.start()
+                self.until(lambda: len(e.wait_lens) == k + 1)
+            with e.slot_cv:
+                e.wait_lens[-1][3] -= e.TURNS_MAX       # so many have gone before it
+            time.sleep(0.7)                             # (they look every half a second)
+            e.ctl.release()
+            for t in threads:
+                t.join(20)
+            self.assertEqual((order[0], len(order)), ("long", 21))
+
+    def test_one_that_does_not_look_holds_nobody_up(self):
+        """A request whose client takes nothing more stands still in the middle of its wait: its turn is not waited for."""
+        self.start(2, more=["--nosolo"])
+        e = self.engine
+        with e.slot_cv:
+            e.wait_lens.append([100, object(), (), e.ctl_epoch - e.TURNS_MAX, time.monotonic() - 2.5])
+            e.waiting += 1
+        t0 = time.time()
+        self.assertTrue([t for t in e.generate(list(b"another"), 60, {}, threading.Event()) if t is not None])
+        self.assertLess(time.time() - t0, 2.0)
+
+
 class GiveWayByNewTokens(tp.FakeEngineCase):
     """giveway_new_tokens, for agents behind one system prompt: a read is as long as what it has to read, from its first moment on."""
 
@@ -559,8 +671,15 @@ class EnoughThinking(tp.FakeEngineCase):
     """A request that reaches its thinking budget in a slot goes on with a prompt of its own. The engine is past the budget by then: the prompt has to have
     what it wrote there, for the lane has it too, and a lane does not go back."""
 
-    def ask(self, text, budget):
-        body = {"messages": [{"role": "user", "content": text}], "max_tokens": 2000, "reasoning_effort": "high", "reasoning_budget_tokens": budget}
+    def start(self, *a, **k):
+        super().start(*a, **k)
+        self.svc.hands_over = True              # as with DeepSeek's template
+
+    def logged(self):
+        return [x.split() for x in self.log.read_text().splitlines()]
+
+    def ask(self, text, budget, max_tokens=2000):
+        body = {"messages": [{"role": "user", "content": text}], "max_tokens": max_tokens, "reasoning_effort": "high", "reasoning_budget_tokens": budget}
         req = urllib.request.Request(self.base + "/v1/chat/completions", data=json.dumps(body).encode(), headers={"Content-Type": "application/json"})
         with urllib.request.urlopen(req, timeout=60) as r:
             return json.loads(r.read().decode())["choices"][0]["message"]
@@ -569,7 +688,7 @@ class EnoughThinking(tp.FakeEngineCase):
         self.start(2, more=["--nosolo", "--log-done"])
         said = self.ask("LONGREPLY please", 10)
         self.assertEqual(said["content"], "ok, " + "la " * 15 + "done.")
-        log = [x.split() for x in self.log.read_text().splitlines()]
+        log = self.logged()
         prompts = [int(x[2]) for x in log if x[0] == "BGEN"]
         written = next(int(x[2]) for x in log if x[0] == "BDONE")
         wrap = len(self.svc.tok.encode(self.svc.profile.wrap_up, parse_special=True))
@@ -587,15 +706,72 @@ class EnoughThinking(tp.FakeEngineCase):
     def test_a_stream_told_that_it_is_enough(self):
         """What it gives then is what its slot holds, but for the last token, which no window has taken in yet."""
         self.start(2, more=["--nosolo"])
-        prompt, got = list(b"LONGREPLY and more"), []
-        stream = self.engine.generate(prompt, 60, {}, threading.Event())
+        prompt, got, mine = list(b"LONGREPLY and more"), [], threading.Event()
+        stream = self.engine.generate(prompt, 60, {}, mine)
         while len(got) < 10:
             if (t := next(stream)) is not None: got.append(t)
         late = [t for t in rest_of(stream) if t is not None]
         self.assertTrue(late)
         self.assertLess(len(late), 6)
-        self.assertIn((prompt + got + late)[:-1], self.engine.slot_held)
-        self.assertFalse(any(self.engine.slot_busy))
+        slot = self.engine.slot_held.index((prompt + got + late)[:-1])
+        self.assertEqual([k for k, busy in enumerate(self.engine.slot_busy) if busy], [slot], "kept for its next prompt")
+        self.engine.let_go(threading.Event())                            # (somebody else's end)
+        self.assertTrue(self.engine.slot_busy[slot])
+        self.engine.let_go(mine)
+        self.assertEqual((any(self.engine.slot_busy), self.engine.slot_owed, self.engine.slot_kept), (False, {}, {}))
+
+    def test_another_one_waits_for_a_slot(self):
+        """Between the two prompts the slot is nobody else's. One that waits for a slot could have it, and then the whole prompt is read again elsewhere."""
+        self.start(2, more=["--nosolo", "--log-done", "--held", "400"])      # (no read is long enough to give way)
+        encode, wrap_up = self.svc.tok.encode, self.svc.profile.wrap_up
+
+        def slowly(text, **k):
+            if text == wrap_up:
+                time.sleep(0.5)
+            return encode(text, **k)
+        with mock.patch.object(self.svc.tok, "encode", slowly):
+            threads = [threading.Thread(target=self.ask, args=("LONGREPLY please", 20)), threading.Thread(target=self.chat, args=("TAG=b please", 200)),
+                       threading.Thread(target=self.chat, args=("short",))]
+            for t in threads:
+                t.start()
+                time.sleep(0.1)
+            for t in threads:
+                t.join(30)
+        log = self.logged()
+        admitted = [(x[1], int(x[2])) for x in log if x[0] == "BGEN"]
+        written = next(int(x[2]) for x in log if x[0] == "BDONE")
+        self.assertEqual(len(admitted), 4, log)
+        self.assertEqual(admitted[2], (admitted[0][0], admitted[0][1] + written + len(encode(wrap_up, parse_special=True))), log)
+        self.assertEqual((any(self.engine.slot_busy), self.engine.slot_owed, self.engine.slot_kept), (False, {}, {}))
+
+    def test_a_reply_that_ends_there(self):
+        """No room for the closing words: the request is over, and the slot that waited for its next prompt is free."""
+        self.start(2, more=["--nosolo", "--log-done"])
+        self.assertGreater(len(self.svc.tok.encode(self.svc.profile.wrap_up, parse_special=True)), 30)
+        self.assertFalse(self.ask("LONGREPLY please", 10, max_tokens=40)["content"])
+        self.assertEqual([x[0] for x in self.logged()][:2], ["BGEN", "BDONE"])
+        self.assertEqual((any(self.engine.slot_busy), self.engine.slot_owed, self.engine.slot_kept), (False, {}, {}))
+
+    def test_a_slot_is_not_kept_for_ever(self):
+        self.start(2, more=["--nosolo"])
+        e, whose = self.engine, threading.Event()
+        with e.slot_cv:
+            e.slot_busy[:], e.slot_claims = [True, True], {0, 1}
+            e.slot_owed[0], e.slot_kept[0] = whose, (whose, time.monotonic())
+            e._reap_orphan_slots()
+            self.assertTrue(e.slot_busy[0])
+            e.slot_kept[0] = (whose, time.monotonic() - e.KEPT_S)
+            e._reap_orphan_slots()
+        self.assertEqual((e.slot_busy, e.slot_claims, e.slot_owed, e.slot_kept), ([False, True], {1}, {}, {}))
+        self.assertIsNone(e._kept_for(whose))
+
+    def test_with_any_other_model_the_stream_ends_there(self):
+        """What the engine wrote past the budget is dropped, and the slot is anybody's: as ever, for nothing else was looked at with them."""
+        tp.FakeEngineCase.start(self, 2, more=["--nosolo", "--log-done"])
+        self.assertFalse(self.svc.hands_over)
+        self.assertEqual(self.ask("LONGREPLY please", 10)["content"], "ok, " + "la " * 15 + "done.")
+        prompts = [int(x[2]) for x in self.logged() if x[0] == "BGEN"]
+        self.assertEqual(prompts, [prompts[0], prompts[0] + 10 + len(self.svc.tok.encode(self.svc.profile.wrap_up, parse_special=True))])
 
 
 if __name__ == "__main__":

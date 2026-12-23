@@ -90,6 +90,7 @@ if asked:
             if r["took"] != 0: missing.append(f"{where}: took {r['took']} pieces of the full cards" if r["took"] else f"{where}: does not say what it took of the full cards")
     if len(runs) > len(want): missing.append(f"{len(runs)} runs in the log, {len(want)} asked for")
     if not want: missing.append("no run was asked for")
+elif not first and not left: missing.append("nothing to compare: the log has no stream's tokens and no read's bits (FNX_BDECODE_IDS=1, FNX_BDECODE_BITS=1)")
 for m in missing: print("NOT AS IT SHOULD BE:", m)
 print(f"{same} streams write what their prompt was answered with first, {other} do not" + (f"; {equal} reads left the bits of the first with their prompt" if left else ""))
 sys.exit(bool(missing))

@@ -2,6 +2,7 @@
 // and BYIELD acts on, whatever order the lines come in and however long a request waits in the queue.
 //
 //   bin/sfnx_input_test
+#include "serve_clone.hpp"
 #include "sfnx_input.hpp"
 
 #include <chrono>
@@ -127,6 +128,18 @@ int main() {
         // a BYIELD names a slot: for BGEN 3 it is that read's; the solo request before it is not on the control lines
         // then (the front end sends one request's control lines at a time), so its number is behind
         expect(f.in.yielded(3, f.q[1].second), "BYIELD for a BGEN's slot acts on that BGEN");
+    }
+    {   // a request that comes back for its lane, and one that says it does not
+        Fed f("BGEN 2 5 1\nBSTOP 2\nBSTOP 2 keep\nBGEN 3 5 1\nBSTOP 3\nBGEN 2 5 9\n");
+        expect(f.in.kept(2, f.q[0].second) == 2 && !f.in.kept(3, f.q[1].second) && !f.in.kept(2, f.q[2].second), "BSTOP <slot> keep is for its slot's request at that time");
+        expect(f.in.bstopped(2, f.q[0].second) && !f.in.bstopped(2, f.q[2].second), "and stops it as any BSTOP");
+        expect(f.in.bstops[2] == 2 && f.in.bstops[3] == 1 && f.in.bstops[4] == 0, "each slot's BSTOPs are counted");
+        sfnx::Owed lane;
+        lane.owe(f.in.kept(2, f.q[0].second));
+        expect(lane.due(f.in.bstops[2]), "the lane is that request's");
+        std::istringstream more("BSTOP 2\n");
+        f.in.run(more);
+        expect(!lane.due(f.in.bstops[2]), "one more BSTOP: it does not come");
     }
     {
         Fed f("BSTOP 9\nBYIELD -1\nGEN 5 1\n");

@@ -26,6 +26,15 @@ inline int lane_to_read_in(const std::vector<LaneOffer>& slots, int own) {
     }
     return best;
 }
+// A lane that its slot's last request comes back for: it gave way (BYIELD), or ended to go on there with more of its own (BSTOP <slot> keep). Until its next prompt
+// is there, or until one more BSTOP says that it has gone: cancelled, failed or at its end. stops: how many the slot has had.
+class Owed {
+    long at_ = -1;
+public:
+    void owe(long stops) { at_ = stops; }
+    void settle() { at_ = -1; }
+    bool due(long stops) const { return at_ >= 0 && at_ == stops; }
+};
 constexpr size_t LIVE_CLONE_MIN = 1024, LIVE_CLONE_TAIL = 4096;
 // history: the donor's tokens, all of them copied. checkpoint: where the copy lands, its last one inside what the two share. own: what the prompt's
 // own lane, or a better donor, would save it already.

@@ -105,6 +105,8 @@ while True:
         if b in active:
             active[b][1] = 0
             stopped.add(b)
+        elif log:                             # nothing runs there: whoever its lane waits for is not coming
+            log.write(f"GONE {b}\n"); log.flush()
         continue
     if line.startswith(("GEN ", "BGEN ")):
         f = line.split()
@@ -221,6 +223,7 @@ class PickSlot(unittest.TestCase):
         e.slot_held = [[] for _ in range(n)]
         e.slot_used = [0.0] * n
         e.slot_live = [None] * n
+        e.slot_owed = {}
         return e
 
     def test_the_slot_that_holds_the_conversation(self):
@@ -308,6 +311,11 @@ class PickSlot(unittest.TestCase):
         self.assertEqual(e._wait_len([5]), 1)                  # never 0
         e.slot_busy[1] = True                                  # its slot busy now: still what it would find there
         self.assertEqual(e._wait_len(returning), 100)
+        whose = object()                                       # but not where a part read waits for somebody else
+        e.slot_owed = {1: whose}
+        self.assertEqual((e._wait_len(returning), e._wait_len(returning, object())), (len(returning), len(returning)))
+        self.assertEqual(e._wait_len(returning, whose), 100)
+        e.slot_owed = {}
         # the reader: what is left of its read by its own last PP line; another read's line, or none: its length
         self.assertEqual(e._read_left(cold, (100_000, len(cold))), 75_000)
         self.assertEqual(e._read_left(cold, (100_000, 99_999)), len(cold))

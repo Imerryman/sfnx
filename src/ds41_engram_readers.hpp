@@ -260,9 +260,9 @@ inline size_t advise_engram(const EngramOptions& options, const Plan& p, const E
     return bytes;
 }
 
-inline std::unique_ptr<EngramReaders> make_engram_readers(EngramOptions options, const Gguf& g) {
+inline std::unique_ptr<EngramReaders> make_engram_readers(EngramOptions options, const EngramView& view) {
     if (!options.readers) return nullptr;
-    auto readers = std::make_unique<EngramReaders>(options.readers, g.ia("deepseek41.engram.token_map"));
+    auto readers = std::make_unique<EngramReaders>(options.readers, view.token_map);
     readers->ahead = options.ahead;
     return readers;
 }

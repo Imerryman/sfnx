@@ -15,6 +15,21 @@
 
 namespace fnx {
 
+// The lanes of one window cut to `most` rows between them, a row at a time from the one that has the most, the first of them where several do. Lane: rows(), cut(rows).
+template <class Lane> void cut_to_window(const std::vector<Lane*>& lanes, int most) {
+    if ((int) lanes.size() > most) throw std::runtime_error("batch decoder: more lanes than a window's rows");
+    for (;;) {
+        int rows = 0;
+        Lane* longest = nullptr;
+        for (Lane* L : lanes) {
+            rows += L->rows();
+            if (!longest || L->rows() > longest->rows()) longest = L;
+        }
+        if (rows <= most) return;
+        longest->cut(longest->rows() - 1);
+    }
+}
+
 // a batched window's cost (Q4, lab, 2026-10-25, bdecode with fixed drafts over 1-5 lanes of code1 and edit1): a window
 // of one row costs about round_ms; each row more, whichever lane it is, row_lo up to the knee'th row of the window and
 // row_hi past it (verify 10.45 ms at 1 row, ~1.5 ms a row to 8 rows, ~1.75-1.9 past: a wide window's rows cost more,

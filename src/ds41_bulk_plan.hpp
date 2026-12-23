@@ -60,8 +60,7 @@ inline BulkOption bulk_option(bool staged_pool, bool compact) {
     BulkOption o;
     const auto rows = env_int("FNX_DS41_BULK_ROWS", 0), least = env_int("FNX_DS41_BULK_LEAST", BULK_LEAST), copy = env_int("FNX_DS41_BULK_COPY", o.copy);
     const auto skip = env_int("FNX_DS41_BULK_SKIP", 1), at_once = env_int("FNX_DS41_BULK_AT_ONCE", o.at_once);
-    if (!rows) return o;
-    if (rows < 512 || rows > 8192 || rows % 256) throw std::runtime_error("FNX_DS41_BULK_ROWS: 0 or 512 to 8192 by 256");
+    if (rows && (rows < 512 || rows > 8192 || rows % 256)) throw std::runtime_error("FNX_DS41_BULK_ROWS: 0 or 512 to 8192 by 256");
     if (least < 2 * MAXT || least > 1 << 20) throw std::runtime_error("FNX_DS41_BULK_LEAST: " + std::to_string(2 * MAXT) + " rows or more");
     if (copy < 0 || copy > 2) throw std::runtime_error("FNX_DS41_BULK_COPY: 0, 1 or 2");
     o.ordered = env_int("FNX_DS41_BULK_AGAINST", 0) != 0;
@@ -80,6 +79,7 @@ inline BulkOption bulk_option(bool staged_pool, bool compact) {
                       !(o.cpu_least >= 0 && o.cpu_least <= 1e6 && o.cpu_each >= 0 && o.cpu_each <= 1e6 && o.cpu_row > 0 && o.cpu_row <= 1e6) ||   // (nor inf, nor nan)
                       o.cpu_rows < 64 || o.cpu_rows > 8192)
             throw std::runtime_error("FNX_DS41_BULK_CPU_US: LEAST,EACH,ROW us, and up to how many rows a chunk (64 to 8192)");
+    if (!rows) return {};   // (the others are in their ranges, too)
     if (!staged_pool || !compact) throw std::runtime_error("FNX_DS41_BULK_ROWS needs two stages, the full CPU pool and FNX_DS41_COMPACT=1 (the plan makes room for it)");
     o.rows = int(rows), o.least = int(least), o.copy = int(copy), o.skip = int(skip), o.at_once = int(at_once), o.beside = int(beside), o.quick = int(quick);
     return o;
@@ -93,9 +93,9 @@ struct BulkShare {
 };
 inline BulkShare bulk_share_option(bool bulk) {
     const auto rows = env_int("FNX_DS41_BULK_SHARED", 0), pct = env_int("FNX_DS41_BULK_SHARED_PCT", 100);
-    if (!rows) return {};
-    if (rows < 4 * MAXT || rows > 8192) throw std::runtime_error("FNX_DS41_BULK_SHARED: 0 or " + std::to_string(4 * MAXT) + " to 8192 rows");
+    if (rows && (rows < 4 * MAXT || rows > 8192)) throw std::runtime_error("FNX_DS41_BULK_SHARED: 0 or " + std::to_string(4 * MAXT) + " to 8192 rows");
     if (pct < 1 || pct > 1000) throw std::runtime_error("FNX_DS41_BULK_SHARED_PCT: 1 to 1000");
+    if (!rows) return {};
     if (!bulk) throw std::runtime_error("FNX_DS41_BULK_SHARED needs FNX_DS41_BULK_ROWS");
     return {int(rows), double(pct) / 100};
 }
@@ -126,6 +126,13 @@ inline std::vector<BulkChunk> bulk_chunks(size_t n, const BulkOption& o) {
     const size_t k = (n + size_t(o.rows) - 1) / size_t(o.rows);
     for (size_t i = 0; i < k; ++i) out.push_back({int(n * (i + 1) / k - n * i / k), int(n - n * (i + 1) / k), o.skip != 1});
     return out;
+}
+
+// Of the CPU pool's time what is a stage's while chunk c is in it. The stages work on neighbours: while the first has c the second has the one before it, and the
+// other way round. Half, if the other one computes experts for its chunk; by the plan, not by the clock. second_from: the second stage's first layer.
+inline double bulk_cpu_share(const std::vector<BulkChunk>& chunks, int c, bool second, int second_from) {
+    const int other = second ? c + 1 : c - 1;
+    return other >= 0 && other < int(chunks.size()) && chunks[size_t(other)].experts_from(second ? 0 : second_from) ? 0.5 : 1;
 }
 
 // Part p of C rows cut in G: rows [lo(p), lo(p + 1)).

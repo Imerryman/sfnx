@@ -280,7 +280,7 @@ struct ColdStager {
     void stage(int k, int l) {
         Card& c = *cards[size_t(k)];
         const int n = c.list[0];
-        if (const char* fault = copy_list_fault(c.list, l, c.entries)) {
+        if (const char* fault = take_copy_list(c.list, l, c.entries)) {
             std::fprintf(stderr, "ds41 ring card %d layer %d: %s (%d listed, room for %d)\n", k, l, fault, n, c.entries);
             const char* none = nullptr;
             copy_fault.compare_exchange_strong(none, fault);
@@ -326,6 +326,7 @@ void stage_misses(Runtime& r, int k, int l, const int* list, const char** host_g
     auto& c = *r.stager->cards.at(size_t(k)); auto st = (cudaStream_t)stv;
     check(cudaMemcpyAsync(c.list, list, (MAXT * TOPK + 1) * sizeof(int), cudaMemcpyDeviceToHost, st), "ds41 ring list");
     check(cudaLaunchHostFunc(st, ColdStager::host_step, &c.args[l]), "ds41 ring host step");
+    check(cudaMemcpyAsync(const_cast<int*>(list), c.list, sizeof(int), cudaMemcpyHostToDevice, st), "ds41 ring list length");   // (none, where the step found a fault)
     check(cudaMemcpyAsync((void*)(host_gu + size_t(l) * NEXP), c.tab_gu + size_t(l) * NEXP, NEXP * sizeof(char*), cudaMemcpyHostToDevice, st), "ds41 ring table gu");
     check(cudaMemcpyAsync((void*)(host_dn + size_t(l) * NEXP), c.tab_dn + size_t(l) * NEXP, NEXP * sizeof(char*), cudaMemcpyHostToDevice, st), "ds41 ring table down");
 }
@@ -445,8 +446,7 @@ std::shared_ptr<Runtime> make_runtime(const Gguf& g, int prefix) {
     r->donor = std::make_unique<Gguf>(paths(std::getenv("FNX_DS41_ENGRAM")));
     auto ml=layout_of(g), el=layout_of(*r->donor);
     const char* draft_path = std::getenv("FNX_DSPARK");
-    const char* draft_device = std::getenv("FNX_DSPARK_DEVICE");
-    const int owner = dspark_owner(draft_device, draft_path != nullptr, NCARD, NCARD == 4 ? 0 : 4);
+    const int owner = o.drafter;
     CudaInventory devices8;
     std::vector<Card> inventory;
     if (NCARD == 8) {
@@ -492,7 +492,7 @@ std::shared_ptr<Runtime> make_runtime(const Gguf& g, int prefix) {
     r->engram=std::make_unique<EngramView>(r->plan.model,g,r->donor.get());
     if (const auto bytes = advise_engram(o.engram, r->plan.model, *r->engram, *r->donor))
         std::fprintf(stderr, "ds41 Engram: MADV_RANDOM on %d donor tables, %zu interior bytes\n", EG_LAYERS, bytes);
-    r->engram_readers = make_engram_readers(o.engram, g);
+    r->engram_readers = make_engram_readers(o.engram, *r->engram);
     if (r->engram_readers) {
         std::fprintf(stderr, "ds41 Engram: %d readers including caller, mapped rows, cached token map\n", o.engram.readers);
     }
