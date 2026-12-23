@@ -33,7 +33,10 @@ TypeInfo type_info(uint32_t t) {
         case T_Q5_K: return {256, 176};
         case T_Q6_K: return {256, 210};
         case T_IQ4_NL: return {32, 18};
+        case T_IQ2_XXS: return {256, 66};
+        case T_IQ2_XS: return {256, 74};
         case T_IQ3_XXS: return {256, 98};
+        case T_IQ3_S: return {256, 110};
         case T_IQ2_S: return {256, 82};
         case T_IQ4_XS: return {256, 136};
         case T_Q2_0: return {64, 18};
@@ -60,7 +63,10 @@ std::string type_name(uint32_t t) {
         case T_Q6_K: return "Q6_K";
         case T_Q8_K: return "Q8_K";
         case T_IQ4_NL: return "IQ4_NL";
+        case T_IQ2_XXS: return "IQ2_XXS";
+        case T_IQ2_XS: return "IQ2_XS";
         case T_IQ3_XXS: return "IQ3_XXS";
+        case T_IQ3_S: return "IQ3_S";
         case T_IQ2_S: return "IQ2_S";
         case T_IQ4_XS: return "IQ4_XS";
         case T_Q2_0: return "Q2_0";
