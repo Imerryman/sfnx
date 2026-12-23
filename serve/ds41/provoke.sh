@@ -1,5 +1,5 @@
 # The narrow places the review of the bulk reads named (provoke.py), on a page store of one context: a read stopped half way and gone on with from
-# elsewhere, parked, or arriving when the pages run out. 15 minutes; five more for each engine it brings down. CASES: some of them.
+# elsewhere, parked, or arriving when the pages run out. 18 minutes; five more for each engine it brings down. CASES: some of them.
 source /out/lib.sh
 fast_serve
 unset FNX_CPU_POOL_MIX   # not proven yet

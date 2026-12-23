@@ -6,7 +6,8 @@ bench/six/replay.py), so that the figures stand beside each other: ten turns of 
 
 --free N: replies end where the model ends them, N tokens at most, instead of at the recorded length. A reply that was cut is no whole turn: the engine
 goes on from its last checkpoint and reads up to 2,300 tokens again, which a client that lets it finish never sees (run 1222-235320-replay: DeepSeek's
-turns read 2,297 new tokens at the median, recorded were 1,185).
+turns read 2,297 new tokens at the median, recorded were 1,185). A user who stops a reply does see it: both ways are worth a run. again: what a turn
+read once more, of the tokens this session's last request left in the engine; the Qwen run of 2026-12-22 cut its replies too (at most 531 again).
 
 SET/NAME.json: {"body": the opening request, "first": {"out"}, "turns": [{"after": messages, "gap_s", "out": the recorded reply's tokens, ours at
 most}]}. They are what somebody's client sent: only figures leave this program, never text, and the files stay on the box."""
@@ -18,6 +19,7 @@ class Session:
     def __init__(self, name, folder, model):
         d = json.loads((Path(folder) / f"{name}.json").read_text())
         self.name, self.body, self.turns, self.at = name, d["body"], [dict(after=[], gap_s=0.0, out=d["first"]["out"])] + d["turns"], 0
+        self.lane, self.cut = 0, False   # what the last request left in the engine (its last token is never fed), and whether its reply was cut
         self.body.update(model=model, stream=True, stream_options=dict(include_usage=True))
 
     def turn(self, host, port, label, phase, free=0):
@@ -56,7 +58,8 @@ class Session:
         self.at += 1
         n, held, end = usage.get("completion_tokens", 0), (usage.get("prompt_tokens_details") or {}).get("cached_tokens", 0), time.monotonic()
         first, last, gaps = at[0] if at else end, at[-1] if at else end, [y - x for x, y in zip(at, at[1:])]
-        return dict(label=label, phase=phase, who=self.name, turn=k, prompt=usage.get("prompt_tokens", 0), new=usage.get("prompt_tokens", 0) - held, n=n, wanted=t["out"], finish=fin,
+        again, after_cut, self.lane, self.cut = max(0, self.lane - held), self.cut, usage.get("prompt_tokens", 0) + n - 1, fin == "length"
+        return dict(held=held, again=again, after_cut=after_cut, label=label, phase=phase, who=self.name, turn=k, prompt=usage.get("prompt_tokens", 0), new=usage.get("prompt_tokens", 0) - held, n=n, wanted=t["out"], finish=fin,
                     first=first - sent, speed=(n - 1) / (last - first) if n > 16 and last > first else None, pause=max(gaps, default=0.0), read_ms=timings.get("prompt_ms"),
                     draft_n=timings.get("draft_n"), draft_n_accepted=timings.get("draft_n_accepted"), sent=sent, last=last)
 
@@ -99,9 +102,11 @@ def main():
         if opened: line += "; opened " + ", ".join(f"{r['who']} {r['prompt']} in {r['first']:.1f} s" for r in opened)
         if late and fast:
             whole = [r for r in late if r["finish"] == "tool_calls"]
+            again = "; ".join(f"after a {w} reply {sum(r['again'] > 0 for r in x)} of {len(x)} turns read tokens again (p50 {q([r['again'] for r in x], .5)}, most {max(r['again'] for r in x)}), first word p50 {q([r['first'] for r in x], .5):.2f} s"
+                              for w, x in (("cut", [r for r in late if r["after_cut"]]), ("whole", [r for r in late if not r["after_cut"]])) if x)
             line += (f"; {len(late)} short turns ({len(whole)} ended in a call): new p50 {q([r['new'] for r in late], .5)}, out p50 {q([r['n'] for r in late], .5)}, first word p50 {q([r['first'] for r in late], .5):.2f} s, "
                      f"p90 {q([r['first'] for r in late], .9):.2f}, not the read {st.median(r['first'] - (r['read_ms'] or 0) / 1e3 for r in late):.2f}; tok/s median {st.median(r['speed'] for r in fast):.1f}, over all {sum(r['n'] - 1 for r in fast) / sum((r['n'] - 1) / r['speed'] for r in fast):.1f}; "
-                     f"a turn {st.mean(r['last'] - r['sent'] for r in late):.2f} s on average; longest pause {max(r['pause'] for r in late):.2f} s, {sum(r['pause'] > 0.5 for r in late)} over half a second")
+                     f"a turn {st.mean(r['last'] - r['sent'] for r in late):.2f} s on average; longest pause {max(r['pause'] for r in late):.2f} s, {sum(r['pause'] > 0.5 for r in late)} over half a second; {again}")
         if errors: line, failed = line + f"; ERROR {errors[0]}", failed + 1
         print(line, flush=True)
         with open(out / "summary.txt", "a") as f: f.write(line + "\n")

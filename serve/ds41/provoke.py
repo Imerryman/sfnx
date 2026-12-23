@@ -6,6 +6,8 @@
   parked    a client leaves in the middle of a long read, another conversation needs the pages, so that what was read goes to host memory; then the
             first prompt again, and one that begins like it and ends sooner
   full      a long read arrives while another stream writes and the page store has room for little more than both; then with two streams writing
+  edge      the same with one writer and a prompt that fills its last page to the end, but for its last token: the reply's first token needs a page
+            of its own, when the writer has just taken the last one
 
 Every text has codes in it, and an answer has to name them: a lane put together wrong does not know them. A case fails on an answer without its
 codes, a request that errors other than by a clean refusal, or an engine that ends; then CASE.crash.txt has the last words of the engine and the
@@ -172,33 +174,54 @@ def parked(case):
         if "error" in r: return
 
 
-def full(case):
+def exactly(n, want, seed):
+    """A message that makes a prompt of exactly n tokens."""
+    r = send([dict(role="user", content="Say OK.")], 1)
+    if "prompt" not in r: raise RuntimeError(f"a small request fails: {r.get('error')}")
+    n, body, pad = n - r["prompt"] + len(tok.encode("Say OK.", parse_special=False)), text(n - 120, want, seed), 0
+    for _ in range(8):
+        t = body + "\nPadding:" + " a" * pad + ASK
+        if not (short := n - len(tok.encode(t, parse_special=False))): return t
+        pad = max(0, pad + short)
+    raise RuntimeError("no padding makes that length")
+
+
+def crowd(case, writers, n, exact=False):
+    """A read of about n tokens (exact: n to the token) into a store that writers empty meanwhile -> whether every request came through."""
+    want, times, said = codes("Cedar", "Fir", "Elm", "Birch", "Dogwood"), [[] for _ in range(writers)], [None] * writers
+    message = exactly(n, want, 600 + writers) if exact else text(n - 60, want, 500 + writers) + ASK
+
+    def write(i):
+        said[i] = send([dict(role="user", content=f"Series {case} {writers}{i}. List the whole numbers from {1 + 5000 * i} to {5000 + 5000 * i}, separated by spaces. Every one of them, and nothing else.")], 9000, got=times[i])
+    ts = [threading.Thread(target=write, args=(i,)) for i in range(writers)]
+    for t in ts: t.start()
+    while not all(len(x) > 20 for x in times) and any(t.is_alive() for t in ts): time.sleep(0.2)
+    held = [len(x) for x in times]
+    mark, t0 = elog.stat().st_size, time.monotonic()
+    r = send([dict(role="user", content=message)], 100)
+    t1 = time.monotonic()
+    for t in ts: t.join()
+    during = [sum(t0 < y < t1 for y in x) for x in times]
+    short = re.findall(r"K/V pool[^\n]*", since(elog, mark))
+    what = (f"{writers} writing ({held} pieces so far), a read of {r.get('prompt') or f'about {n}'} tokens into a store of {a.pool}: they wrote {during} pieces meanwhile"
+            + (f"; engine: {short[-1][:150]}" if short else "; the store never ran short"))
+    if exact and "prompt" in r and r["prompt"] != n: say(case, False, f"the prompt has {r['prompt']} tokens, not {n}: not the case")
+    if "error" in r and re.search(r"pool|room|full|context", r["error"]) and all(s and "error" not in s for s in said): say(case, True, f"{what}; the read was refused: {r['error'][:160]}")
+    else: judged(case, r, want, what)
+    for i, s in enumerate(said):
+        if s is None or "error" in s: say(case, False, f"writer {i} of {writers}: {(s or {}).get('error', 'no reply')[:240]}")
+    return "error" not in r and not any("error" in (s or dict(error=1)) for s in said)
+
+
+def full(case):   # what the store takes beside the writers when it is asked, and little more
     for writers in (1,) if quick else (1, 2):
-        want, times = codes("Cedar", "Fir", "Elm", "Birch", "Dogwood"), [[] for _ in range(writers)]
-        said = [None] * writers
-
-        def write(i):
-            said[i] = send([dict(role="user", content=f"Series {writers}{i}. List the whole numbers from {1 + 5000 * i} to {5000 + 5000 * i}, separated by spaces. Every one of them, and nothing else.")], 9000, got=times[i])
-        ts = [threading.Thread(target=write, args=(i,)) for i in range(writers)]
-        for t in ts: t.start()
-        while not all(len(x) > 20 for x in times) and any(t.is_alive() for t in ts): time.sleep(0.2)
-        held = [len(x) for x in times]
-        n = a.pool - PAGE * (4 + 3 * writers) - 200   # what the store takes beside the writers when it is asked, and little more
-        mark, t0 = elog.stat().st_size, time.monotonic()
-        r = send([dict(role="user", content=text(n - 60, want, 500 + writers) + ASK)], 100)
-        t1 = time.monotonic()
-        for t in ts: t.join()
-        during = [sum(t0 < y < t1 for y in x) for x in times]
-        full_ = re.findall(r"K/V pool[^\n]*", since(elog, mark))
-        what = f"{writers} writing ({held} pieces so far), a read of about {n} tokens into a store of {a.pool}: they wrote {during} pieces meanwhile" + (f"; engine: {full_[-1][:150]}" if full_ else "; the store never ran short")
-        if "error" in r and re.search(r"pool|room|full|context", r["error"]) and all(s and "error" not in s for s in said): say(case, True, f"{what}; the read was refused: {r['error'][:160]}")
-        else: judged(case, r, want, what)
-        for i, s in enumerate(said):
-            if s is None or "error" in s: say(case, False, f"writer {i} of {writers}: {(s or {}).get('error', 'no reply')[:240]}")
-        if "error" in r or any("error" in (s or dict(error=1)) for s in said): return
+        if not crowd(case, writers, a.pool - PAGE * (4 + 3 * writers) - 200): return
 
 
-every = dict(shorter=shorter, parked=parked, full=full)
+def edge(case): crowd(case, 1, a.pool - PAGE * 5 + 1, exact=True)
+
+
+every = dict(shorter=shorter, parked=parked, full=full, edge=edge)
 if bad := [c for c in a.cases if c not in every]: sys.exit(f"no such case: {bad}")
 todo = list(a.cases or every)
 for c in todo:
