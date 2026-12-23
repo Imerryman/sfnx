@@ -62,6 +62,7 @@ def continued(ids):        # (the whole reply, how much of it the prompt already
 def reply(ids):            # the rest of the reply after what the prompt already ends with
     R, k = continued(ids)
     return R[k:]
+number = 0           # the engine's of the last request line
 active = {}          # slot -> [tokens left, max_new, produced]
 stopped = set()      # BSTOPped slots: they end "cancel"
 fired = set()
@@ -112,6 +113,7 @@ while True:
         continue
     if line.startswith(("GEN ", "BGEN ")):
         f = line.split()
+        number += 1
         slot = int(f[1]) if f[0] == "BGEN" else None
         max_new = int(f[2] if f[0] == "BGEN" else f[1])
         ids = f[-1].split(",")
@@ -167,7 +169,7 @@ while True:
                 kept[given[0]] = ids[:given[1]]
             if log:
                 log.write(f"YIELD {given[0]} {given[1]}\n"); log.flush()
-            print(f"YIELDED {given[0]} {given[1]}", flush=True)
+            print(f"YIELDED {given[0]} {given[1]} {number}", flush=True)
             print(f"DONE 0 {len(ids)} 5.0 0.0 cancel 0 0 {reused(ids)}", flush=True)
             if slot is not None:
                 print(f"BADM {slot} 0", flush=True)

@@ -549,7 +549,8 @@ class OwedLanes(tp.FakeEngineCase):
         self.assertTrue(self.engine.slot_busy[slot])
         gone.set()
         read.join(20)
-        self.until(lambda: self.logged()[-1] == ["GONE", str(slot)])
+        self.until(lambda: self.logged()[-1][0] == "GONE")
+        self.assertEqual(self.logged()[-1], ["GONE", str(slot), "1"])   # (under the number it gave way with)
         self.assertEqual((self.engine.slot_owed, any(self.engine.slot_busy)), ({}, False))
 
     def test_one_that_goes_in_the_moment_it_gives_way(self):
@@ -571,6 +572,7 @@ class OwedLanes(tp.FakeEngineCase):
             read.join(20)
             self.until(lambda: self.logged()[-1][0] == "GONE")
             self.assertEqual([x[0] for x in self.logged()], ["BGEN", "YIELD", "GONE"])
+            self.assertEqual(self.logged()[-1][1:], ["0", "1"])
             self.assertEqual((self.engine.slot_owed, any(self.engine.slot_busy)), ({}, False))
             with self.engine.slot_cv:
                 self.engine.wait_lens.clear()
