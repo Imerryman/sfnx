@@ -40,6 +40,7 @@
 #include <vector>
 
 #include "ds41_attn.hpp"
+#include "ds41_draw.hpp"
 #include "ds41_kernels.hpp"
 
 namespace fnx {
@@ -118,6 +119,9 @@ struct DsScratch {
     // the seed
     void *tq = nullptr, *mq = nullptr;
     float *m = nullptr, *skv = nullptr;
+    // drawn drafts (FNX_DS41_DRAW), the caller's own memory; null: every lane's best tokens, and none of their kernels
+    const Draw* draws = nullptr;          // [DS_LANES], by request
+    Mass* mass = nullptr;                 // [DS_ROWS][DS_MK_BLOCKS]: each row's normalizer in pieces, where its lane draws
 };
 size_t dspark_scratch_bytes(int nvocab = VOCAB);
 DsScratch dspark_scratch(void* base, int nvocab = VOCAB);

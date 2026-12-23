@@ -266,6 +266,10 @@ void Engine::commit(int n) {
 }
 
 BatchDrafts batch_drafts() { return script.block ? BatchDrafts::block : BatchDrafts::lookup; }
+// Drawn drafts (FNX_DS41_DRAW, tools/drawn_drafts_test.cpp): nobody may ask for one here.
+std::vector<BlockDraft> Engine::draft_block(const std::vector<int>&, const std::vector<int>&, const std::vector<BlockDraw>&) { throw std::logic_error("unexpected drawn drafts"); }
+void Engine::keep_drafts(int, int) { throw std::logic_error("unexpected drawn drafts"); }
+std::vector<double> Engine::draft_chances(int, int, const std::vector<int>&) { throw std::logic_error("unexpected drawn drafts"); }
 std::vector<BlockDraft> Engine::draft_block(const std::vector<int>& lanes, const std::vector<int>& anchors) {
     (void) block_requests(lanes, anchors);   // (the engine's own checks)
     if (script.block) {

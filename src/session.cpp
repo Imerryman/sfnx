@@ -1,4 +1,5 @@
 #include "session.hpp"
+#include "drawn_drafts.hpp"
 #include "session_stops.hpp"
 #include "env.hpp"
 #if FNX_DS41
@@ -30,6 +31,9 @@ double ms_since(std::chrono::steady_clock::time_point t0) {
 }  // namespace
 
 double Dist::prob(int id) const {
+#if FNX_DS41
+    if (from) return from->draft_chances(lane, place, {id})[0];
+#endif
     for (size_t i = 0; i < ids.size(); ++i)
         if (ids[i] == id) return p[i];
     return 0.0;
@@ -78,6 +82,18 @@ int draw(const Dist& d, double u) {
         if (u < cum) return d.ids[i];
     }
     return d.ids.back();
+}
+
+bool draws_drafts(BatchDrafts mode) {
+    const long long v = env_int("FNX_DS41_DRAW", 0);
+    if (v < 0 || v > 1) throw std::runtime_error("FNX_DS41_DRAW: 0 or 1");
+    if (v && mode != BatchDrafts::block) throw std::runtime_error("FNX_DS41_DRAW: only a block source's drafts can be drawn (FNX_BATCH_DRAFTS=block)");
+    return v == 1;
+}
+double drawn_least() {
+    const double least = env_num("FNX_BLOCK_REACH", 0.35);
+    if (!(least > 0 && least <= 1)) throw std::runtime_error("FNX_BLOCK_REACH: a chance above 0, 1 at most");
+    return least;
 }
 
 namespace {
@@ -606,8 +622,11 @@ Finish Session::generate(int max_new, const Sampling& s, const std::function<voi
         return d;
     };
 #if FNX_DS41
-    // ---- ds41 WP11b: plain sampling has no draft call; lookup and block
-    // proposals are point masses handled by the same rejection sampler below.
+    // ---- ds41 WP11b: plain sampling has no draft call; a lookup and a block source's
+    // best tokens are point masses handled by the same rejection sampler below, and so
+    // are drawn ones (FNX_DS41_DRAW), each with what it was drawn from.
+    const bool draw_drafts = draws_drafts(batch_drafts()) && sample;
+    const double least = drawn_least();
     const auto ds41_drafts = [&] {
         ds41_lookup_round = false;
         drafts.clear();qs.clear();mtp_round=false;
@@ -618,10 +637,24 @@ Finish Session::generate(int max_new, const Sampling& s, const std::function<voi
         if(int(drafts.size())>ds_room)drafts.resize(ds_room);
         if(batch_drafts()==BatchDrafts::block){
             const auto ds_t0=std::chrono::steady_clock::now();
-            auto block=e_.draft_block({lane_},{x}).at(0);
+            auto block=(draw_drafts?e_.draft_block({lane_},{x},{BlockDraw{s.temperature,rng()}}):e_.draft_block({lane_},{x})).at(0);
             st.draft_ms+=ms_since(ds_t0);++st.draft_calls;
-            auto reach=block_reach(block,float(env_num("FNX_BLOCK_CONF",0.7)),std::min(K_,ds_room));
             double lk=0,lp=.8;for(size_t j=0;j<drafts.size();++j){lk+=lp;lp*=.8;}
+            const int places = std::min(K_, ds_room);
+            if (draw_drafts) {   // (as BatchDecoder::draft_next: the source by the first chance, the places by the chances up to them)
+                const std::vector<double> chances = stated(block);
+                if (!chances.empty() && drawn_expected(chances[0], least, places) < lk) {
+                    qs.assign(drafts.size(), Dist{});   // the lookup's
+                    return;
+                }
+                ds41_lookup_round = false;
+                drafts.clear();
+                const int n = (int) drawn_reach(chances, least, places).size();
+                for (int j = 0; j < n; ++j) drafts.push_back(block[(size_t) j].token), qs.push_back(drawn_from(e_, lane_, j, drafts.back()));
+                if (n) e_.keep_drafts(lane_, n);
+                return;
+            }
+            auto reach=block_reach(block,float(env_num("FNX_BLOCK_CONF",0.7)),places);
             if (block_expected(reach) > lk) {
                 ds41_lookup_round = false;
                 drafts.clear();
