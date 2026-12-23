@@ -105,8 +105,10 @@ while True:
         if b in active:
             active[b][1] = 0
             stopped.add(b)
-        elif log:                             # nothing runs there: whoever its lane waits for is not coming
-            log.write(f"GONE {b}\n"); log.flush()
+        continue
+    if line.startswith("BGONE "):             # whoever a lane waits for is not coming
+        if log:
+            log.write(line[1:] + "\n"); log.flush()
         continue
     if line.startswith(("GEN ", "BGEN ")):
         f = line.split()
@@ -118,7 +120,7 @@ while True:
             continue
         # #1994: the engine's own view of its slots differs: BUSYSLOT is refused once, BUSYALL always
         pbx = bytes(int(x) & 255 for x in ids)
-        if slot is not None and (b"BUSYALL" in pbx or (b"BUSYSLOT" in pbx and "busyslot" not in fired)):
+        if slot is not None and (slot in active or b"BUSYALL" in pbx or (b"BUSYSLOT" in pbx and "busyslot" not in fired)):
             fired.add("busyslot")
             print(f"ERR BGEN: no such free slot (--batch {slots}) or a bad max_new", flush=True)
             if log:
@@ -169,6 +171,8 @@ while True:
             print(f"DONE 0 {len(ids)} 5.0 0.0 cancel 0 0 {reused(ids)}", flush=True)
             if slot is not None:
                 print(f"BADM {slot} 0", flush=True)
+            if b"SQUAT" in pbx:               # ... and the slot has a stream nobody knows of when it comes back (#1994)
+                active[given[0]] = [list(b"z" * 60) + [257], 200, 0]
             continue
         if slot is not None and joined and not stop.is_set():
             print(f"DONE 0 {len(ids)} 5.0 0.0 length 0 0 {reused(ids)}", flush=True)

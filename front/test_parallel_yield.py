@@ -177,7 +177,7 @@ class ParallelServiceYield(tp.FakeEngineCase):
         long.join(30)
         self.assertEqual(short["choices"][0]["message"]["content"], "ok, done.")
         self.assertEqual(res["long"]["choices"][0]["message"]["content"], "ok, " + "la " * 15 + "done.")
-        self.assertEqual([x.split()[0] for x in self.log.read_text().splitlines() if not x.startswith("GONE ")], ["BGEN", "BGEN"])
+        self.assertEqual([x.split()[0] for x in self.log.read_text().splitlines()], ["BGEN", "BGEN"])
         self.assertFalse(any(self.engine.slot_busy))
 
     def test_a_slot_given_back_early_keeps_the_claim_of_the_request_that_took_it_next(self):
@@ -519,17 +519,17 @@ class ParallelServiceYield(tp.FakeEngineCase):
 
 
 class OwedLanes(tp.FakeEngineCase):
-    """A lane with the part read of a request that gave way is nobody else's in the engine until that request is back, or one more BSTOP says that it is not
-    coming. A request that forgets to say so leaves a lane that no prompt gets."""
+    """A lane with the part read of a request that gave way is nobody else's in the engine until that request is back, or BGONE says that it is not coming.
+    A request that forgets to say so leaves a lane that no prompt gets."""
 
-    def gives_way(self, prompt=4000):
+    def gives_way(self, text=b"x" * 4000):
         """A long read that has a shorter one waiting (the test itself): -> its thread, its cancel event. Nobody has the control lines."""
-        self.start(2, more=["--nosolo", "--pace", "0.02"])
+        self.start(2, more=["--nosolo", "--pace", "0.02", "--log-done"])
         e, gone = self.engine, threading.Event()
         with e.slot_cv:
             e.wait_lens.append([100, object(), (), 0, time.monotonic()])
             e.waiting += 1
-        read = threading.Thread(target=lambda: list(e.generate(list(b"x" * prompt), 60, {}, gone)))
+        read = threading.Thread(target=lambda: list(e.generate(list(text), 60, {}, gone)))
         read.start()
         return read, gone
 
@@ -578,6 +578,25 @@ class OwedLanes(tp.FakeEngineCase):
             self.assertTrue([t for t in self.engine.generate(list(b"another"), 60, {}, threading.Event()) if t is not None])
         self.assertEqual(len(turns), 2, "the next request waited for a second turn")
 
+    def comes_back(self):
+        """The shorter one is through."""
+        with self.engine.slot_cv:
+            self.engine.wait_lens.pop(0)
+            self.engine.waiting -= 1
+            self.engine.slot_cv.notify_all()
+
+    def test_one_whose_slot_has_a_stream_when_it_comes_back(self):
+        """The front end's view and the engine's differ, and the engine refuses its second BGEN (#1994). It goes on in another slot, and the stream is left alone."""
+        read, _ = self.gives_way(b"SQUAT" + b"x" * 4000)
+        self.until(lambda: self.engine.slot_owed)
+        self.comes_back()
+        read.join(20)
+        self.until(lambda: any(x[:2] == ["BDONE", "0"] for x in self.logged()))
+        log = self.logged()
+        self.assertEqual([x[:2] for x in log if x[0] in ("BGEN", "REFUSED")], [["BGEN", "0"], ["REFUSED", "0"], ["BGEN", "1"]])
+        self.assertIn(["BDONE", "0", "61"], log, "the other's stream was cut short")
+        self.assertEqual(self.engine.slot_owed, {})
+
     def test_one_that_comes_back_to_an_engine_started_again(self):
         """Its slot was the old engine's: in the new one somebody else has it."""
         read, _ = self.gives_way()
@@ -586,9 +605,7 @@ class OwedLanes(tp.FakeEngineCase):
         with e.slot_cv:                                 # as a start leaves it, and then another request in slot 0
             e.gen += 1
             e.slot_busy, e.slot_claims, e.slot_owed = [True, False], {0}, {}
-            e.wait_lens.pop(0)
-            e.waiting -= 1
-            e.slot_cv.notify_all()
+        self.comes_back()
         read.join(20)
         self.assertEqual([x[1] for x in self.logged() if x[0] == "BGEN"], ["0", "1"])
         self.assertEqual((e.slot_busy, e.slot_claims), ([True, False], {0}))

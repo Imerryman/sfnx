@@ -741,8 +741,8 @@ class StrataEngine:
         self.slot_releasing: set[int] = set()
         self._orphan_seen: dict[int, float] = {}
         # slot -> whose its lane is although nothing runs in it: a request that gave way and comes back for the part it
-        # read.  The engine reads nobody else's prompt there either, until that request is back or one more BSTOP says
-        # that it is not coming.
+        # read.  The engine reads nobody else's prompt there either, until that request is back or BGONE says that it is
+        # not coming.
         self.slot_owed: dict[int, object] = {}
         # what each slot's sessions hold (prompt + every token a window fed), so a conversation's next turn goes to
         # the slot that has its start (the engine checks it again); when the slot was last used
@@ -1184,11 +1184,11 @@ class StrataEngine:
         t.start()
 
     def _gone(self, slot: int) -> None:
-        """Whoever `slot`'s lane is owed to does not come back for it: the engine may read any prompt there.  Before the
-        slot is given to anybody else: a BSTOP behind the next one's BGEN would stop that."""
+        """Whoever `slot`'s lane is owed to does not come back for it: the engine may read any prompt there.  (Before the
+        slot is given to anybody else: it goes for all that came before it.)"""
         self.slot_owed.pop(slot, None)
         try:
-            self._send(f"BSTOP {slot}")
+            self._send(f"BGONE {slot}")
         except (EngineDied, OSError, ValueError):       # (a new engine owes nobody anything)
             pass
 

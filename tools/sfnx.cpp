@@ -16,9 +16,9 @@
 // <produced> <finish> <ms> <drafts_accepted> <drafts_offered> <rounds> (the batched windows after its first token;
 // drafts 0 with FNX_BATCH_DRAFTS=0). BSTOP <slot> ends a decoding slot, or its prompt read at the next chunk (DONE ...
 // cancel, then BADM <slot> 0), and so does a STOP for the request decoding in a slot; BYIELD <slot> ends its prompt
-// read at the next chunk (YIELDED <slot> <read>). Its lane is then nobody else's until its next BGEN; one more
-// BSTOP <slot> says that it does not come. STOP, BSTOP and BYIELD act on the requests whose lines came before them
-// (sfnx_input.hpp).
+// read at the next chunk (YIELDED <slot> <read>). Its lane is then nobody else's until its next BGEN, or
+// until BGONE <slot> says that it does not come. STOP, BSTOP, BYIELD and BGONE act on the requests whose lines came before
+// them (sfnx_input.hpp).
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -391,7 +391,7 @@ struct Slot {
     bool paused = false;
     std::shared_ptr<fnx::Engine::SeqState> held;
     int sat_out = 0;   // windows in a row it was left out of for want of a free page
-    sfnx::Owed owed;   // its lane, to the request that was here last: no other prompt is read there
+    long owed = 0;   // the number of a request that gave way and comes back for its part in the lane (0: none is): no other prompt is read there
     fnx::BatchLane bl;   // with FNX_BATCH_DRAFTS: its next row, drafts and sampler (x and recent are not used)
     bool free() const { return !decoding && !paused; }
 };
@@ -980,7 +980,7 @@ struct Server {
         };
     }
 
-    bool waits(int i) const { return slots[(size_t) i].owed.due(in.bstops[i]); }   // for whoever its lane is owed to
+    bool waits(int i) const { return slots[(size_t) i].owed && !in.gone(i, slots[(size_t) i].owed); }   // for whoever its lane is owed to
     // the idle slot whose lane holds the longest prefix of the prompt (prefer on a tie; -1: no idle slot)
     int best_slot(const std::vector<int>& ids, int prefer) {
         drain_pipe();
@@ -1029,7 +1029,7 @@ struct Server {
         drain_pipe();
         const Running running(in, r.seq);
         yield_said = false;
-        for (Slot& o : slots) o.owed.settle();   // (no slot is anybody's when the front end sends a GEN: who gave way has gone)
+        for (Slot& o : slots) o.owed = 0;   // (no slot is anybody's when the front end sends a GEN: who gave way has gone)
         int slot = best_slot(r.ids, 0);
         if (slot < 0) {   // the front end sends GEN only when no slot decodes
             say("ERR GEN: every slot is decoding");
@@ -1077,7 +1077,7 @@ struct Server {
                     slot = to;
                 }
                 slots[(size_t) slot].idle_since = std::chrono::steady_clock::now();
-                slots[(size_t) slot].owed.owe(in.bstops[slot]);
+                slots[(size_t) slot].owed = r.seq;
                 std::fprintf(stderr, "sfnx: solo read gave way after %d of %zu tokens; slot %d holds them\n", it.read, r.ids.size(), slot);
                 say("YIELDED " + std::to_string(slot) + " " + std::to_string(it.read));
             }
@@ -1130,7 +1130,7 @@ struct Server {
         }
         const Running running(in, r.seq);
         const int i = r.slot;
-        slots[(size_t) i].owed.settle();   // (whoever it was owed to has come for it, or never will)
+        slots[(size_t) i].owed = 0;   // (whoever it was owed to has come for it, or never will)
         // the slot takes the idle lane that holds most of the prompt (the front end picks slots by what it believes they
         // hold; the lanes are sFNX's to deal)
         const int k = best_slot(r.ids, i);
@@ -1142,9 +1142,8 @@ struct Server {
         Slot& sl = slots[(size_t) i];
         sl.used = ++clock;
         sl.seq = r.seq;
-        const auto gives_way = [&](int read) {   // and comes back for its lane, unless a BSTOP came: it has gone
-            const long stops = in.bstops[i];
-            if (!in.bstopped(i, r.seq)) sl.owed.owe(stops);
+        const auto gives_way = [&](int read) {   // and comes back for its lane
+            sl.owed = r.seq;
             say("YIELDED " + std::to_string(i) + " " + std::to_string(read));
         };
         // the prompt's pages and the first ADMIT_REPLY tokens of its reply (the lane's own count: it may restart), and
