@@ -22,7 +22,7 @@
 //                                             window, and draft, on pages just lent
 // fnx_run MODEL.gguf stopped REF.bin C N      two processes: a prompt of C tokens whose read its progress ends after each pass in
 //                                             turn: the pages of what was read, then the rest of it and the logits of a read
-//                                             in one go (FNX_PF_ROWS=1024 FNX_PF_PASS=1 for short passes)
+//                                             in one go (FNX_PF_ROWS=1024 FNX_PF_PASS=1 for short passes); one of no tokens before
 // fnx_run MODEL.gguf park REF.bin C N DRAFT VOCAB OTHER.bin  windows ahead (FNX_AHEAD=1): a conversation parked after a reply that
 //                                             ended over a guess, brought back and gone on with: the plain windows' reply,
 //                                             rounds and drafts
@@ -1722,11 +1722,11 @@ extern "C" int fnx_run_cmd(fnx::Model* model, int argc, char** argv) {
         auto tok = [&](int i) { return toks[(size_t) i % toks.size()]; };
         std::vector<int> prompt;
         for (int i = 0; i < C; ++i) prompt.push_back(tok(i));
-        auto rows = [&] {   // the N after the prompt: their logits
+        auto rows_from = [&](int at) {   // N of the text's from `at` on: their logits
             std::string out;
             for (int i = 0; i < n;) {
                 std::vector<int> w;
-                while ((int) w.size() < fnx::MAXT && i < n) w.push_back(tok(C + i++));
+                while ((int) w.size() < fnx::MAXT && i < n) w.push_back(tok(at + i++));
                 e.verify(w);
                 const std::vector<float> l = e.last_logits((int) w.size());
                 out.append((const char*) l.data(), l.size() * sizeof(float));
@@ -1734,8 +1734,19 @@ extern "C" int fnx_run_cmd(fnx::Model* model, int argc, char** argv) {
             }
             return out;
         };
+        auto rows = [&] { return rows_from(C); };
         const int two = e.add_lane(), all = e.free_pages();
         int reports = 0, bad = 0;
+        // a prompt of no tokens on a lane that has read nothing: the last process is told of no pass, so neither takes a page for
+        // it, and the next windows go through both
+        e.prefill({}, tok(0));
+        const int none = e.lane_pages(0);
+        const std::string after_none = rows_from(0);
+        e.reset();
+        const bool as_ever = after_none == rows_from(0);
+        e.reset();
+        std::printf("stopped: a prompt of no tokens: %d pages held%s; the windows after it %s\n", none, none ? " (WRONG)" : "", as_ever ? "the same" : "DIFFER");
+        bad += none + !as_ever;
         e.on_prefill_chunk = [&](int) { ++reports; };
         e.prefill(prompt, tok(C));
         const std::string want = rows();
