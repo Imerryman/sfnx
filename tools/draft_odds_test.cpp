@@ -140,10 +140,12 @@ std::vector<double> law(toy::Logits z, const Sampling& s, const std::vector<int>
 
 void numbers() {
     set("FNX_DRAFT_ODDS", file().c_str());
-    struct Expect { int lane; size_t tokens; std::vector<std::vector<double>> places; };
+    struct Expect { int lane = 0; size_t tokens = 0; std::vector<std::vector<double>> places = {}; };
     std::vector<Expect> want;
+    std::vector<size_t> launched;   // the lines expected before each launch
     const auto s = lanes();
-    run(400, true, [&](const std::vector<BatchLane*>& ls) {
+    run(1200, true, [&](const std::vector<BatchLane*>& ls) {
+        launched.push_back(want.size());
         for (const BatchLane* l : ls) {
             if (l->s.temperature <= 0 || l->drafts.empty()) continue;
             Expect x{l->lane, l->ctx.size(), {}};
@@ -172,7 +174,8 @@ void numbers() {
         }
     });
     const auto got = read_log(file());
-    check(got.size() + 2 >= want.size() && got.size() <= want.size() && got.size() > 400, "a line for each window of a sampled lane");   // (the last windows were launched and never settled)
+    want.resize(launched.at(launched.size() - 2));   // (each group's last window was launched and never settled)
+    check(got.size() == want.size() && got.size() > 400, "a line for each window of a sampled lane: " + std::to_string(got.size()) + " for " + std::to_string(want.size()));
     // (settled in the order they were launched)
     double off = 0;
     int shaped = 0;
