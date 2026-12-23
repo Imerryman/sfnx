@@ -403,6 +403,13 @@ struct Server {
     std::vector<Slot> slots;
     long clock = 0;
     bool trace_mix = false;
+    // FNX_READ_DECODE_SHARE=s (0 to 0.5; default 0, one window after each chunk): while a long prompt is read, the decoding
+    // lanes get about s of the time: after each pass but the last, windows until they have run s / (1 - s) of the pass's
+    const double read_share = [] {
+        const double v = fnx::env_num("FNX_READ_DECODE_SHARE", 0.0);
+        if (!(v >= 0.0 && v <= 0.5)) throw std::runtime_error("FNX_READ_DECODE_SHARE: 0 to 0.5");
+        return v;
+    }();
     int read_lanes = 0, next_read_lane = 0;
     int read_pages = 0;
     int reading = -1;   // the slot whose prompt is being read (its lane is never parked for room)
@@ -778,7 +785,7 @@ struct Server {
     // batch read; slot -1, a solo read, ends on a BYIELD it can give way to), the decoding slots' windows. A decoding
     // window that finds no room is no failure of the read's request: it ends the engine, as it does outside a read
     std::function<void(int, int)> progress(int slot, long seq) {
-        return [this, slot, seq, start = std::chrono::steady_clock::now()](int done, int total) mutable {
+        return [this, slot, seq, start = std::chrono::steady_clock::now(), since = std::chrono::steady_clock::now()](int done, int total) mutable {
             if (trace_mix) {
                 int active = 0;
                 for (const auto& s : slots) active += s.decoding;
@@ -798,12 +805,25 @@ struct Server {
                 if (trace_mix) start = std::chrono::steady_clock::now();
                 return;
             }
+            const auto t0 = std::chrono::steady_clock::now();
+            const std::chrono::duration<double> pass = t0 - since;
+            // nothing after the last pass (at most a first window's rows left): the read's first token is next, and then its
+            // lane decodes with the others. A prompt of one pass reads as fast as without a share. A pass's chunks are
+            // reported one by one once all of it is read: what the lane holds by now says whether it was the last
+            const int read = std::max(done, e.lane_pos(e.lane()));
+            const double budget_s = read < total - fnx::MAXT ? pass.count() * read_share / (1.0 - read_share) : 0.0;
             try {
-                decode_step();
+                do {
+                    decode_step();
+#if FNX_NANO
+                    if (!read_has_room()) break;
+#endif
+                } while (any_decoding() && !in.stop_now && std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count() < budget_s);
                 if (trace_mix) start = std::chrono::steady_clock::now();
             } catch (const fnx::Refused& ex) {
                 throw std::runtime_error(std::string("a decoding window during a prompt read: ") + ex.what());
             }
+            since = std::chrono::steady_clock::now();
         };
     }
 
