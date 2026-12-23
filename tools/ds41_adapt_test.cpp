@@ -591,9 +591,25 @@ void rules() {
     require(refused, "a rule of more swaps at once than the load has free slots");
     std::printf("rules of an Engine's own: %zu experts moved, %zu one at a time PASS\n", all.size(), one.size());
 }
+// Moves of UD-Q2_K_XL's experts, on the cards' own order of copies
+void sizes() {
+    const auto a = traffic({1, 0, -1, true, true}, 60), b = traffic({1, 1, -1, true, true}, 60);
+    require(a == b, "the copies' timing changed when an expert of the other file moved");
+    traffic({2, 2, -1, true, true}, 60);
+    bool refused = false;
+    try { Fixture f({1, 0, -1, false, true}); } catch (const std::runtime_error&) { refused = true; }
+    require(refused, "experts in i-quants moved by threads");
+}
 }  // namespace
 
-int main() try {
+// `sizes` alone: what experts of several sizes add, a third of the whole
+int main(int argc, char** argv) try {
+    if (argc == 2 && !std::strcmp(argv[1], "sizes")) {
+        slots(), sizes();
+        std::printf("ds41_adapt_test: PASS (sizes alone)\n");
+        return 0;
+    }
+    require(argc == 1, "ds41_adapt_test [sizes]");
     options();
     slots();
     conversions();
@@ -605,14 +621,7 @@ int main() try {
         require(d == e && a == d, "copies queued on the cards moved other experts");
     }
     require(unfinished > 0, "no Engine left a swap under way: nothing tested");
-    {
-        const auto a = traffic({1, 0, -1, true, true}, 60), b = traffic({1, 1, -1, true, true}, 60);
-        require(a == b, "the copies' timing changed when an expert of the other file moved");
-        traffic({2, 2, -1, true, true}, 60);
-        bool refused = false;
-        try { Fixture f({1, 0, -1, false, true}); } catch (const std::runtime_error&) { refused = true; }
-        require(refused, "experts in i-quants moved by threads");
-    }
+    sizes();
     {
         Fixture f({1, 0, 9});
         std::string what;
