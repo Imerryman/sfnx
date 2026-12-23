@@ -386,10 +386,11 @@ static void mxs_launch_lean(const MxsArgs& g, const MxsArgs& d, dim3 gu, dim3 dn
 
 // experts_split as FNX_DS41_LEAN_EXPERTS launches it
 inline void experts(const MxExperts& gu, const MxExperts& dn, int ffs, const Job* jobs, const int* njobs, int njobs_cap, int picks, const int8_t* xq, const float* xd, const float* topw,
-                    float lim, float* gu_f32, void* hq, float* part, int ps, int T, cudaStream_t st) {
+                    float lim, float* gu_f32, void* hq, float* part, int ps, int T, cudaStream_t st, bool once = false) {
     const int nb = ffs / 32, cap = mxs_cap(T);
     int8_t* h = static_cast<int8_t*>(hq);
     MxsArgs g{(const uint8_t*) gu.p, gu.stride, gu.ep, ffs, jobs, njobs, xq, xd, gu_f32, topw, lim, h, reinterpret_cast<float*>(h + (size_t) picks * ffs), part, ps};
+    g.once = once;
     MxsArgs d = g;
     d.p = (const uint8_t*) dn.p, d.stride = dn.stride, d.ep = dn.ep;
     const dim3 gu_grid(2 * ffs / GU_ROWS, njobs_cap);

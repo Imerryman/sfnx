@@ -82,7 +82,7 @@ void experts_iq(ExpertKinds kinds, const MxExperts& gu, const MxExperts& dn, int
     need(ffs > 0 && ffs % 32 == 0 && fb0 >= 0 && fb0 * 32 + ffs <= FF, "FF blocks " + std::to_string(fb0) + " .. " + std::to_string(fb0 + ffs / 32));
     need((gu.p || gu.ep) && (dn.p || dn.ep) && jobs && njobs && njobs_cap >= 1 && picks >= 1 && xq && xd && topw && gu_f32 && hq && part && ps >= N, "its arguments");
     need((size_t) xq % 16 == 0 && (size_t) hq % 16 == 0, "16-byte aligned rows");
-    const int n = std::min(T, JOB_ROWS), cap = n <= 2 ? n : 4, nb = ffs / 32;
+    const int n = std::min(T, JOB_ROWS), cap = n <= 2 ? n : 4;
     const int v = way & IQ_WORDS ? 0 : way & IQ_ARITH ? 2 : 1;
     const bool in_place = way & IQ_H_IN_PLACE && kinds.dn != iq::Kind::MXFP4;
     const bool blocks = way & IQ_BLOCKS, shared = way & IQ_X_SHARED;

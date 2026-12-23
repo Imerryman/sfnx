@@ -4,7 +4,8 @@
 //                            of many rows, a cold expert (its rows stay as they were); MXFP4's three launchers against experts_split
 //   bin/ds41_iq_test time    us a launch of experts_split as it is, of the kernels agent's lean version (tools/ds41_lean_lab.cuh) and of
 //                            experts_iq, in turn in one graph, each behind 16 MB of other reads; the slices of six and eight cards, windows of 1 to 8
-//                            rows with the jobs that recorded windows of that size have; then their ratios, and a stage's mean by its layers
+//                            rows with the jobs that recorded windows of that size have; then their ratios, and a stage's mean by its layers (eight
+//                            cards cut at layer 20, six at 27)
 //   bin/ds41_iq_test tables  the tables alone, without a card
 // check and time without an argument.
 #include <cuda_fp16.h>
@@ -39,10 +40,10 @@ constexpr int KU = N / 32;
 constexpr float LIM = 10.f;
 struct Pair {
     Kind gu, dn;
-    int layers, first;   // the file's layers of it, and those of six cards' first stage (0-26)
+    int from, to;   // the file's layers of it
 };
-constexpr Pair PAIRS[7] = {{Kind::IQ2_XS, Kind::MXFP4, 2, 2}, {Kind::IQ2_XXS, Kind::IQ2_XXS, 3, 3}, {Kind::IQ2_XXS, Kind::IQ3_XXS, 10, 10}, {Kind::IQ2_S, Kind::MXFP4, 5, 5},
-                           {Kind::IQ2_S, Kind::IQ3_S, 5, 5},  {Kind::IQ3_XXS, Kind::IQ3_S, 5, 2},   {Kind::IQ3_XXS, Kind::IQ3_XXS, 10, 0}};
+constexpr Pair PAIRS[7] = {{Kind::IQ2_XS, Kind::MXFP4, 0, 2},  {Kind::IQ2_XXS, Kind::IQ2_XXS, 2, 5}, {Kind::IQ2_XXS, Kind::IQ3_XXS, 5, 15}, {Kind::IQ2_S, Kind::MXFP4, 15, 20},
+                           {Kind::IQ2_S, Kind::IQ3_S, 20, 25}, {Kind::IQ3_XXS, Kind::IQ3_S, 25, 30}, {Kind::IQ3_XXS, Kind::IQ3_XXS, 30, 40}};
 std::string name(const Pair& p) { return std::string(iq::name(p.gu)) + " / " + iq::name(p.dn); }
 
 int checks = 0, fails = 0;
@@ -451,8 +452,9 @@ void timing(int reps, cudaStream_t st) {
     const auto between = [&] { k_flush<<<320, 256, 0, st>>>(other.p, other.n, sink.p); };
     std::map<std::pair<int, int>, std::vector<std::array<double, 2>>> all;   // (slice, rows): each pair's ratios, to today and to lean
     std::printf("\nus of gate and up, h and down of a window's experts (a recorded layer's jobs), in turn (%d times, medians), behind 16 MB of other reads\n", reps);
-    std::printf("%-19s %5s %4s %4s %4s | %8s %8s %8s %8s %8s %8s %8s %8s %8s | %6s %6s\n", "gate and up / down", "slice", "rows", "jobs", "exp.", "today", "lean", "iq", "iq once", "iq words", "iq arith", "iq h in",
-                "iq blocks", "iq x in", "today", "lean");
+    std::printf("%-19s %5s %4s %4s %4s |", "gate and up / down", "slice", "rows", "jobs", "exp.");
+    for (const char* arm : {"today", "lean", "iq", "iq once", "iq words", "iq arith", "iq h in", "iq blocks", "iq x in", "lean once"}) std::printf(" %9s", arm);
+    std::printf(" | %6s %6s   iq over\n", "today", "lean");
     for (int ffs : SLICES)
         for (int T : ROWS) {
             Rng gp;   // the same picks for every pair
@@ -479,35 +481,43 @@ void timing(int reps, cudaStream_t st) {
                 const auto run = [&](int way) { experts_iq({p.gu, p.dn}, ig, id, 0, ffs, J.p, NJ.p, cap, np, Q.p, D.p, W.p, LIM, GU.p, H.p, P.p, N, T, st, way); };
                 const auto us = alternate(st, reps, {[&] { experts_split(mxg, mxd, ffs, J.p, NJ.p, cap, np, Q.p, D.p, W.p, LIM, GU.p, H.p, P.p, N, T, st); },
                                                      [&] { lean::experts(mxg, mxd, ffs, J.p, NJ.p, cap, np, Q.p, D.p, W.p, LIM, GU.p, H.p, P.p, N, T, st); },
-                                                     [&] { run(0); }, [&] { run(IQ_ONCE); }, [&] { run(IQ_WORDS); }, [&] { run(IQ_ARITH); }, [&] { run(IQ_H_IN_PLACE); }, [&] { run(IQ_BLOCKS); }, [&] { run(IQ_X_SHARED); }}, between);
-                const double best = *std::min_element(us.begin() + 2, us.end());
-                all[{ffs, T}].push_back({best / us[0], best / us[1]});
-                std::printf("%-19s %5d %4d %4zu %4d | %8.1f %8.1f %8.1f %8.1f %8.1f %8.1f %8.1f %8.1f %8.1f | %6.3f %6.3f\n", name(p).c_str(), ffs, T, pk.jobs.size(), pk.distinct, us[0], us[1], us[2], us[3], us[4], us[5],
-                            us[6], us[7], us[8], best / us[0], best / us[1]);
+                                                     [&] { run(0); }, [&] { run(IQ_ONCE); }, [&] { run(IQ_WORDS); }, [&] { run(IQ_ARITH); }, [&] { run(IQ_H_IN_PLACE); }, [&] { run(IQ_BLOCKS); }, [&] { run(IQ_X_SHARED); },
+                                                     [&] { lean::experts(mxg, mxd, ffs, J.p, NJ.p, cap, np, Q.p, D.p, W.p, LIM, GU.p, H.p, P.p, N, T, st, true); }}, between);
+                all[{ffs, T}].push_back({us[2] / us[0], us[2] / us[1]});   // the way the engine takes: the fastest of them all would owe some of its lead to the noise
+                std::printf("%-19s %5d %4d %4zu %4d |", name(p).c_str(), ffs, T, pk.jobs.size(), pk.distinct);
+                for (double u : us) std::printf(" %9.1f", u);
+                std::printf(" | %6.3f %6.3f\n", us[2] / us[0], us[2] / us[1]);
                 std::fflush(stdout);
             }
         }
-    // a stage's mean: its layers' times over its layers' MXFP4 times (one MXFP4 time a slice and rows, so the mean of the ratios by layers)
-    std::printf("\nratio to MXFP4 (iq: its best way for each), by layers: the first stage of six cards (0-26), its second (27-39), all 40\n");
-    std::printf("%5s %4s | %-22s | %-22s\n", "slice", "rows", "to today", "to lean");
-    double worst = 0;
-    for (int ffs : SLICES)
-        for (int T : ROWS) {
-            const auto& r = all[{ffs, T}];
-            double m[2][3] = {};
+    // the means over the layers that a stage has of this file, on its cards' slices (a stage waits for its widest)
+    struct Stage {
+        const char* cards;
+        int from, to;
+        std::vector<int> slices;
+    };
+    const std::vector<Stage> stages{{"eight", 0, 20, {832, 320}}, {"eight", 20, 40, {832, 320}}, {"six", 0, 27, {928, 608, 384}}, {"six", 27, 40, {1152}}};
+    std::printf("\nexperts_iq as the engine calls it over MXFP4's time: means over each stage's layers\n%-5s %-6s %5s %-5s |", "cards", "layers", "slice", "over");
+    for (int T : ROWS) std::printf(" %d row%s", T, T > 1 ? "s" : " ");
+    std::printf("\n");
+    std::map<std::string, double> worst;
+    for (const Stage& s : stages)
+        for (int ffs : s.slices)
             for (int way = 0; way < 2; ++way) {
-                double w[3] = {};
-                for (int i = 0; i < 7; ++i) {
-                    const double l[3] = {double(PAIRS[i].first), double(PAIRS[i].layers - PAIRS[i].first), double(PAIRS[i].layers)};
-                    for (int s = 0; s < 3; ++s) m[way][s] += l[s] * r[i][way], w[s] += l[s];
+                std::printf("%-5s %2d-%-3d %5d %-5s |", s.cards, s.from, s.to - 1, ffs, way ? "lean" : "today");
+                for (int T : ROWS) {
+                    double sum = 0, layers = 0;
+                    for (int i = 0; i < 7; ++i) {
+                        const int l = std::max(0, std::min(PAIRS[i].to, s.to) - std::max(PAIRS[i].from, s.from));
+                        sum += l * all[{ffs, T}][i][way], layers += l;
+                    }
+                    std::printf(" %6.2f", sum / layers);
+                    if (!way) worst[s.cards] = std::max(worst[s.cards], sum / layers);
                 }
-                for (int s = 0; s < 3; ++s) m[way][s] /= w[s];
+                std::printf("\n");
             }
-            const bool head = ffs == 608 || ffs == 928 || ffs == 384;
-            worst = std::max(worst, head ? m[0][0] : ffs == 1152 ? m[0][1] : m[0][2]);
-            std::printf("%5d %4d | %6.3f  %6.3f  %6.3f | %6.3f  %6.3f  %6.3f\n", ffs, T, m[0][0], m[0][1], m[0][2], m[1][0], m[1][1], m[1][2]);
-        }
-    std::printf("\nthe stage's mean to today, at most (608, 928, 384: 0-26; 1152: 27-39; 832, 320: all): %.3f (%s 0.85)\n", worst, worst > 0.85 ? "OVER" : "under");
+    const auto side = [](double x) { return x > 0.85 ? "OVER" : "under"; };
+    std::printf("\nover today's, the largest of these means: eight cards %.3f (%s 0.85), six cards %.3f (%s 0.85)\n", worst["eight"], side(worst["eight"]), worst["six"], side(worst["six"]));
 }
 }  // namespace
 
