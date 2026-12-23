@@ -1410,29 +1410,35 @@ void test_service_trace(int node) {
     }
     // A request that waits for the pool while the service is stopped, or the calls in flight are given up, is refused with that reason and not computed. Each
     // step waits until the one before it has happened, not for a time a busy machine could outlast: the service has the request and asks for the pool; then
-    // it is told; only then does the pool come free. NEVER ends the test where something does not come at all.
+    // it is told; only then does the pool come free. NEVER ends the wait for what does not come at all.
     constexpr uint64_t NEVER = 60000000000ull;
+    const auto comes = [&](auto&& it) {
+        for (const uint64_t t0 = now_ns(); !it(); std::this_thread::yield())
+            if (now_ns() - t0 > NEVER) return false;
+        return true;
+    };
     for (const bool stop : {true, false}) {
         Mem m(layout.bytes());
         MbService svc(pool, {{m.p, layout}}, so);
         const FakeDevice dev{layout, m.p};
         const uint32_t reason = stop ? uint32_t(MB_ERR_STOP) : 77;   // (77: none that the service would give by itself)
         std::thread stopper;
+        bool asked = false, told = true;
         {
             const auto held = pool.turn();
             dev.publish(64, small.layer, small.T, small.xq.data(), small.ent.data(), (int) small.ent.size());   // (its answer needs the pool: no waiting for it here)
-            for (const uint64_t t0 = now_ns(); !pool.waiting(); std::this_thread::yield())
-                if (now_ns() - t0 > NEVER) throw std::runtime_error("a request that never asked for the pool");
+            asked = comes([&] { return pool.waiting() > 0; });
             if (stop) {
                 stopper = std::thread([&] { svc.stop(); });
-                while (!svc.stopping()) std::this_thread::yield();
+                told = comes([&] { return svc.stopping(); });
             } else svc.abort_pending(reason);
-        }
+        }   // (whatever came of it, the pool is free before anybody waits for the service: its thread may stand in line for it)
         uint32_t err = 0;
         const auto got = dev.wait(64, NEVER, now_ns, &err);
         if (stop) stopper.join();
         const std::string what = std::string("a request that waits for the pool as ") + (stop ? "the service stops" : "the calls in flight are given up");
-        if (got == FakeDevice::ABORTED && err == reason) ok(what + ": refused, with the reason");
+        if (!asked || !told) fail(what + (asked ? ": the service was never told" : " never asked for it"));
+        else if (got == FakeDevice::ABORTED && err == reason) ok(what + ": refused, with the reason");
         else fail(what + (got == FakeDevice::DONE ? " was computed all the same" : got == FakeDevice::TIMEOUT ? " was never answered" : " was refused with reason " + std::to_string(err)));
     }
     so.trace_calls = 2;

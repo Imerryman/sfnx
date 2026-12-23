@@ -96,13 +96,8 @@ constexpr size_t STAGE_BYTES = (size_t) 32 << 20;
 // captured over
 size_t graph_slot(int T, int s) { return (size_t) s * (MAXT + 1) + (size_t) T; }
 size_t graph_pick(std::vector<CardBuf::GraphSlot>& v, int T, const std::vector<int>& key, bool& hit, const std::vector<size_t>* busy) {
-    static const int n = [] {
-        static_assert(CardBuf::GSLOTS == GRAPH_PLACES);
-        const int k = graph_slots(staged(), stage_slots());
-        if (!STAGES_IMPLEMENTED && k != 1)
-            throw std::runtime_error("FNX_GRAPH_SLOTS: more than one slot a size needs layers that read a slot's lane tables (Nano's, ds41's)");
-        return k;
-    }();
+    static_assert(CardBuf::GSLOTS == GRAPH_PLACES);
+    static const int n = graph_slots();
     static unsigned long long clock = 0;
     auto held = [&](int k) { return busy && std::find(busy->begin(), busy->end(), graph_slot(T, k)) != busy->end(); };
     int empty = -1, lru = -1;

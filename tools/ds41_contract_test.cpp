@@ -1208,6 +1208,12 @@ void test_prompt_width() {
     setenv("FNX_GRAPH_SLOTS", "2", 1);
     expect(graph_by_rows_option(2), "two for two");
     unsetenv("FNX_GRAPH_SLOTS");
+    struct {
+        long mib = 500;
+        void warm_graphs() { mib -= 3; }
+        long vram_left() const { return mib; }
+    } cards;
+    expect(warm_then_measure(cards) == 497, "what is left is looked at once the warm-up has taken its part");
     expect(reserve_option() == 128, "the reserve");
     for (const char* mib : {"15", "0", "-1"}) {
         setenv("FNX_DS41_RESERVE_MIB", mib, 1);

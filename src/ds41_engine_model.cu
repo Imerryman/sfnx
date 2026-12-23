@@ -479,7 +479,7 @@ std::shared_ptr<Runtime> make_runtime(const Gguf& g, int prefix) {
     if (!prefix) {
         const auto& table = prompt_stage_table(pipeline);
         cut = prompt_stage_cut(table);
-        require_graph_room(graph_room(table, stage_slots()), (adapt.swaps ? adapt.swaps + 2 : 0) * 10, headroom);   // (a slice of an expert is at most 10 MiB)
+        require_graph_room(graph_room(table, windows_at_once()), (adapt.swaps ? adapt.swaps + 2 : 0) * 10, headroom);   // (a slice of an expert is at most 10 MiB)
     }
     const int owner = dspark_owner(draft_device, draft_path != nullptr, NCARD, NCARD == 4 ? 0 : 4);
     CudaInventory devices8;

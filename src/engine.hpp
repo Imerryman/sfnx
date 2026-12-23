@@ -298,6 +298,11 @@ public:
 #if FNX_DS41
     unsigned long long graphs_refused = 0, windows_plain = 0;   // recordings FNX_DS41_GRAPH_LIMIT let fail; windows run without a graph
     unsigned long long ring_restarts = 0;                       // how often the ring's tags began again (tags_room)
+    struct VramLeft {
+        std::vector<long> mib;          // free on each card
+        unsigned long long taken = 0;   // buffers and graphs made so far, all cards together
+    };
+    VramLeft vram_left() const;         // (ds41_prefill_plan.hpp warm_then_measure)
 #endif
     double captures_ms = 0.0;
 

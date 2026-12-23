@@ -111,7 +111,7 @@ Engine::Engine(Model& m,int max_ctx,int lanes):m_(m),max_ctx_(max_ctx){
         if(bulk_)bulk_->busy=busy_.get();
         busy_start();
     }
-    if(stage_slots()>0&&staged())stage_capture_rows();
+    if(staged())stage_capture_rows();
     for(auto* b:cb_){ck(cudaSetDevice(b->dev),"ds41 device");ck(cudaDeviceSynchronize(),"ds41 init sync");}
 }
 void Engine::clear_rings(){
@@ -196,6 +196,7 @@ bool Engine::can_pair_prompt() const {
 
 bool Engine::reads_in_bulk() const { return bulk_ != nullptr; }
 bool Engine::bulk_reading() const { return bulk_ && bulk_->reading(); }
+Engine::VramLeft Engine::vram_left() const { return {free_vram_mib(), device_allocations + captures_solo + captures_batched + captures_draft}; }
 std::unique_lock<std::mutex> Engine::bulk_gate(int stage) const { return bulk_ ? std::unique_lock<std::mutex>(bulk_->gate(stage)) : std::unique_lock<std::mutex>{}; }
 int Engine::prompt_segment(size_t left) const {
     return can_pair_prompt() ? ds41::segment_rows(left, bulk_ ? m_.ds41_rt->bulk_now.least : 0, read_to() != 0) : 0;

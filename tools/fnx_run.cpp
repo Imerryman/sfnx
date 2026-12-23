@@ -52,7 +52,6 @@
 #include <iomanip>
 #include <sstream>
 #include "../src/graph_capture.hpp"
-#include "../src/owned.hpp"
 #endif
 #include "batch_check.hpp"
 #include "lanes_decode_report.hpp"
@@ -1189,25 +1188,28 @@ static int lane_context(const LanePrompts& prompts, int n) {
 }
 
 #if FNX_DS41
-// All of every card but `leave` MiB, taken: what runs on them now has as little to spare as a server that was started so.
-static std::shared_ptr<void> fill_cards(long long leave) {
+// All of every card but `leave` MiB, taken: what runs on them now has as little to spare as a server that was started so. mib: what warm_then_measure() found.
+static std::shared_ptr<void> fill_cards(const std::vector<long>& mib, long leave) {
     auto held = std::make_shared<std::vector<std::pair<int, void*>>>();
     std::shared_ptr<void> back(held.get(), [held](void*) {
         for (const auto& [card, p] : *held) cudaSetDevice(card), cudaFree(p);
     });
     std::string left;
-    for (int c = 0; c < fnx::NCARD; ++c) {
+    for (int c = 0; c < (int) mib.size(); ++c) {
         fnx::ck(cudaSetDevice(c), "fill: device");
-        size_t free = 0, total = 0;
-        for (size_t step = size_t(1) << 30; step >= size_t(2) << 20;) {
-            fnx::ck(cudaMemGetInfo(&free, &total), "fill: free");
+        long take = mib[(size_t) c] - leave;
+        for (long step = 1024; step >= 2;) {   // (the driver gives 2 MiB at a time)
             void* p = nullptr;
-            if (free >= (size_t(leave) << 20) + step && cudaMalloc(&p, step) == cudaSuccess) held->emplace_back(c, p);
+            if (take >= step && cudaMalloc(&p, (size_t) step << 20) == cudaSuccess) held->emplace_back(c, p), take -= step;
             else cudaGetLastError(), step /= 2;
         }
-        left += (c ? " / " : "") + std::to_string(free >> 20);
-        if (free >> 20 < size_t(leave) || free >> 20 > size_t(leave) + 3)
-            throw std::runtime_error("FNX_BDECODE_LEAVE_MIB: card " + std::to_string(c) + " has " + std::to_string(free >> 20) + " MiB free, not " + std::to_string(leave));
+        size_t free = 0, total = 0;
+        fnx::ck(cudaMemGetInfo(&free, &total), "fill: free");
+        const long now = long(free >> 20);
+        left += (c ? " / " : "") + std::to_string(now);
+        if (now < leave || now > leave + 3)
+            throw std::runtime_error("FNX_BDECODE_LEAVE_MIB: card " + std::to_string(c) + " had " + std::to_string(mib[(size_t) c]) + " MiB free after the warm-up and has " + std::to_string(now) + " now, not " +
+                                     std::to_string(leave));
     }
     std::printf("lanes_decode: the cards are full, %s MiB free\n", left.c_str());
     return back;
@@ -1244,26 +1246,26 @@ static int lanes_decode_run(fnx::Engine& e, const std::string& run, const LanePr
     s.temperature = float(fnx::env_num("FNX_BDECODE_TEMP",0.6)), s.top_p = 0.95f, s.pen_present = 1.0f;
     fnx::BatchDecoder dec(e, K, LK, eos, policy);
 #if FNX_DS41
-    // FNX_BDECODE_LEAVE_MIB=N: this run on cards with N MiB left, once all is there that a server takes before its first request (warm_graphs). It takes
-    // nothing more, or it has failed.
-    const auto graphs_made = [&] { return e.captures_solo + e.captures_batched + e.captures_draft; };
+    // FNX_BDECODE_LEAVE_MIB=N: this run on cards with N MiB left, once all is there that a server takes before its first request. It takes nothing more, or it
+    // has failed.
     std::shared_ptr<void> filled;
-    unsigned long long had = 0, had_graphs = 0;
+    fnx::Engine::VramLeft ready;
     if (const auto leave = fnx::env_int("FNX_BDECODE_LEAVE_MIB", 0); leave > 0) {
-        e.warm_graphs();
-        filled = fill_cards(leave);
-        had = fnx::device_allocations, had_graphs = graphs_made();
+        ready = fnx::ds41::warm_then_measure(e);
+        filled = fill_cards(ready.mib, (long) leave);
     }
 #endif
     const auto verdict = [&]() -> int {   // 3: the runs after this one go on, and the lab ends with it
 #if FNX_DS41
         if (filled) {
-            const auto more = fnx::device_allocations - had, graphs = graphs_made() - had_graphs;
+            const auto now = e.vram_left();
+            const auto more = now.taken - ready.taken;
             std::string left;
-            for (const long mib : e.free_vram_mib()) left += (left.empty() ? "" : " / ") + std::to_string(mib);
-            std::printf("lanes_decode %s: %llu allocations on the full cards and %llu graphs, %s MiB free after it%s\n", run.c_str(), more, graphs, left.c_str(), more || graphs ? ": FAILED" : "");
+            for (const long mib : now.mib) left += (left.empty() ? "" : " / ") + std::to_string(mib);
+            const bool wrong = more || !ready.taken;   // (an Engine that has made nothing by now does not count)
+            std::printf("lanes_decode %s: %llu buffers and graphs made on the full cards, %llu before, %s MiB free after it%s\n", run.c_str(), more, ready.taken, left.c_str(), wrong ? ": FAILED" : "");
             std::fflush(stdout);
-            if (more || graphs) return 3;
+            if (wrong) return 3;
         }
 #endif
         return 0;

@@ -73,6 +73,13 @@ inline long reserve_option() {
     return long(mib);
 }
 
+// What the cards have left once all is there that requests need. The server holds it to its reserve, and the lab fills the cards by it and wants nothing taken
+// after it: whoever looked before the warm-up would find too much. engine: fnx::Engine, or a test's.
+template <class E> auto warm_then_measure(E& engine) {
+    engine.warm_graphs();
+    return engine.vram_left();
+}
+
 // No zero-row graph exists. Its bucket in each solo graph set is reserved
 // for the 32-row prompt. The graph key still includes the lane and link slot.
 inline int prompt_bucket(int rows, bool wide, int capacity) {
