@@ -22,6 +22,8 @@
 #                                                          of text: that is enough
 #   first_hour8.sh serve BUILD8 CUT [VAR=...]              the served profile on this box's 127.0.0.1:8097 for somebody else's clients (relay.py), 90 minutes or until runs/TIME-serve8/enough
 #                                                          is there; MINUTES=
+#   first_hour8.sh poly BUILD8 CUT [VAR=...]               Polyglot runs with the served profile, POLY_RUNS="ds41-low:low:80" (polyglot_side.sh says what else), WORKERS=2, MINUTES=120 until no
+#                                                          new exercise begins
 #   first_hour8.sh picks BUILD8 CUT                        the experts one and two agents and the captured sessions pick, for a better placement (20 min; its speed does not count)
 #
 # cards: eight V100s, on each socket two of 32 GB and two of 16; all of a card's memory behind BAR1, ECC on and nothing counted, no page waiting to
@@ -161,6 +163,8 @@ case ${1:-} in
     room) room "${@:2}";;
     serve) profile "${FROM:-1024}"
         SIDE="$here/relay.py" YIELD='' held serve8 "$2" "$((60 * ${MINUTES:-90} + 1500))" polyglot.sh "$3" "STEP_LIMIT=$((60 * ${MINUTES:-90} + 600))" "${how[@]}" "SET=${set:+$set }FNX_DS41_POOL_POSITIONS=${POOL:-786432}" "${@:4}";;
+    poly) profile "${FROM:-1024}"; : "${POLY_RUNS:?which runs: NAME:EFFORT:MOST or NAME:EFFORT::OTHER}"; export POLY_RUNS WORKERS=${WORKERS:-2} RESTARTS=${RESTARTS:-3} MINUTES=${MINUTES:-120}
+        SIDE="$here/polyglot_side.sh" YIELD='' held poly-8 "$2" "$((60 * MINUTES + 2700))" polyglot.sh "$3" "STEP_LIMIT=$((60 * MINUTES + 1800))" FNX_DS41_ADMISSION_TIMING=1 "${how[@]}" "SET=${set:+$set }FNX_DS41_POOL_POSITIONS=${POOL:-786432}" "${@:4}";;
     placement) placement "${@:2}";;
     picks) profile "${FROM:-1024}"; held picks8 "$2" 2400 candidate.sh "${3:-22}" LABEL=picks "POOL=${POOL:-786432}" "PHASES=open-a one-a open-b one-b two" FNX_DS41_ROUTE_LOG=/out/routes.txt "${clean[@]}" "${@:4}" \
             && bash "$here/squeeze_log.sh" "$(ls -td "$BASE"/runs/*-picks8 | head -1)/routes.txt";;
