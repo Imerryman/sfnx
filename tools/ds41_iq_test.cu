@@ -3,8 +3,8 @@
 //                            terms, added in ds41_iq.cuh's order), on slices that begin at each place of a D-block, at 1 to 16 rows of a window, jobs
 //                            of many rows, a cold expert (its rows stay as they were); MXFP4's three launchers against experts_split
 //   bin/ds41_iq_test time    us a launch of experts_split as it is, of the kernels agent's lean version (tools/ds41_lean_lab.cuh) and of
-//                            experts_iq, in turn in one graph, each behind 16 MB of other reads; the slices of six and eight cards, 1 to 8 rows;
-//                            then their ratios, and a stage's mean by its layers
+//                            experts_iq, in turn in one graph, each behind 16 MB of other reads; the slices of six and eight cards, windows of 1 to 8
+//                            rows with the jobs that recorded windows of that size have; then their ratios, and a stage's mean by its layers
 //   bin/ds41_iq_test tables  the tables alone, without a card
 // check and time without an argument.
 #include <cuda_fp16.h>
@@ -104,6 +104,39 @@ Picks picks(int T, int n, int hot, Rng& g) {
             for (int s = 0; s < j.n; ++s) j.y[s] = by[e][at + s].first, j.out[s] = by[e][at + s].second;
             p.jobs.push_back(j);
         }
+    return p;
+}
+
+// The rows a job has in a layer of a decode window: for each number of rows, the recorded layer whose jobs lie nearest the mean of all of its kind
+// (served Polyglot exercises of 2026-12-23, 8,000 windows of an agent: .scratch/ds41-q2-20261223/tools/typical_jobs.py). An expert's rows are the
+// ones that still want the most experts, so that every row has its six
+Picks recorded_picks(int T, int n, Rng& g) {
+    static const std::map<int, std::vector<int>> LAYERS{
+        {1, {1, 1, 1, 1, 1, 1}},
+        {2, {2, 2, 1, 1, 1, 1, 1, 1, 1, 1}},
+        {3, {3, 2, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1}},
+        {4, {3, 3, 2, 2, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1}},
+        {6, {5, 3, 3, 2, 2, 2, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1}},
+        {8, {5, 4, 3, 3, 2, 2, 2, 2, 2, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1}}};
+    const auto& sizes = LAYERS.at(T);
+    std::vector<int> want(T, TOPK), at(T, 0), ids(n), rows(T);
+    for (int i = 0; i < n; ++i) ids[i] = i;
+    for (int i = n - 1; i > 0; --i) std::swap(ids[i], ids[g.below(i + 1)]);
+    Picks p;
+    for (size_t i = 0; i < sizes.size(); ++i) {
+        for (int t = 0; t < T; ++t) rows[t] = t;
+        std::stable_sort(rows.begin(), rows.end(), [&](int a, int b) { return want[a] > want[b]; });
+        fnx::Job j{};
+        j.w = ids[i], j.n = sizes[i];
+        for (int s = 0; s < j.n; ++s) {
+            const int t = rows[s];
+            if (want[t]-- <= 0) throw std::logic_error("a recorded layer's jobs do not fill its rows");
+            j.y[s] = t, j.out[s] = t * TOPK + at[t]++;
+        }
+        p.jobs.push_back(j);
+    }
+    for (int i = 0; i < T * TOPK; ++i) p.w.push_back(g.uni(.05f, .6f));
+    p.distinct = (int) sizes.size();
     return p;
 }
 
@@ -417,14 +450,14 @@ void timing(int reps, cudaStream_t st) {
     Dev<float> D(qd), GU(size_t(8) * TOPK * 2 * BIG), P(size_t(8) * TOPK * N);
     const auto between = [&] { k_flush<<<320, 256, 0, st>>>(other.p, other.n, sink.p); };
     std::map<std::pair<int, int>, std::vector<std::array<double, 2>>> all;   // (slice, rows): each pair's ratios, to today and to lean
-    std::printf("\nus of gate and up, h and down of a window's experts, a launch each in turn (%d times, medians), behind 16 MB of other reads\n", reps);
+    std::printf("\nus of gate and up, h and down of a window's experts (a recorded layer's jobs), in turn (%d times, medians), behind 16 MB of other reads\n", reps);
     std::printf("%-19s %5s %4s %4s %4s | %8s %8s %8s %8s %8s %8s %8s %8s %8s | %6s %6s\n", "gate and up / down", "slice", "rows", "jobs", "exp.", "today", "lean", "iq", "iq once", "iq words", "iq arith", "iq h in",
                 "iq blocks", "iq x in", "today", "lean");
     for (int ffs : SLICES)
         for (int T : ROWS) {
             Rng gp;   // the same picks for every pair
             gp.s += unsigned(T);
-            const Picks pk = picks(T, POOL, T > 1 ? 7 : 0, gp);
+            const Picks pk = recorded_picks(T, POOL, gp);
             const int cap = route_jobs_cap(T), np = T * TOPK, nb = ffs / 32;
             std::vector<fnx::Job> jobs(size_t(cap), fnx::Job{});
             std::copy(pk.jobs.begin(), pk.jobs.end(), jobs.begin());
