@@ -11,7 +11,7 @@
 # ends only when every card is back at 0 MiB. If this script dies, a pipe only it holds open closes, the container kills
 # itself (3 s, tested with kill -KILL) and the lock, an inherited descriptor, drops with the last process.
 # YIELD=1, for work that gives way: /out/yield appears as soon as somebody waits for the lock (served_steps.py and agent_bench.py stop there).
-# MOUNT=folder,... (read-only, at the same path), SHM=6g: for another model's tree.
+# MOUNT=folder,... (read-only, at the same path), SHM=6g, ANY_SETTING=1 (env.sh's and lib.sh's are DeepSeek's): for another model's tree.
 # SIDE=script: started beside the container, on the box itself, with the run's folder and the container's name; it is killed with the run.
 set -uo pipefail
 : "${BASE:=$HOME/sfnx-test/ds41-opus}" "${LOCK:=$HOME/sfnx-test/gpu-test.lock}" "${IMAGE:=sfnx-run:cuda12.9.1}" "${PREFIX:=/opt/sfnx-ds41-opus}"
@@ -34,7 +34,7 @@ waited_for() { awk -v lock=":$(stat -c %i "$LOCK")" '$2 == "->" { for (i = 3; i 
 (( $(disk_gib) >= 17 )) || { say "only $(disk_gib) GiB of disk"; exit 3; }
 for f in $(grep -oE '/bench/[A-Za-z0-9_./-]+' "$work" | sort -u); do compgen -G "$BASE$f*" > /dev/null || { say "missing $f"; exit 3; }; done   # or a glob's start
 # a setting this build's programs do not know would be ignored without a word, and its arm measured as if it had been on
-for n in $(cat "$work" "$here"/{env,lib}.sh "$BASE"/bench/*.env 2> /dev/null | cat - <(printf '%s\n' "$@") | grep -v '^ *#' | grep -ohE '\bFNX_[A-Z0-9_]+' | sort -u); do
+for n in $([[ -n ${ANY_SETTING:-} ]] || cat "$work" "$here"/{env,lib}.sh "$BASE"/bench/*.env 2> /dev/null | cat - <(printf '%s\n' "$@") | grep -v '^ *#' | grep -ohE '\bFNX_[A-Z0-9_]+' | sort -u); do
     grep -aqwF "$n" "$build"/bin/{fnx_run,sfnx} || { say "this build knows no $n"; exit 3; }
 done
 stamp=$("$here/stamp.sh" "$BASE/bench" "$work")
