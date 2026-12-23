@@ -16,9 +16,9 @@
 // <produced> <finish> <ms> <drafts_accepted> <drafts_offered> <rounds> (the batched windows after its first token;
 // drafts 0 with FNX_BATCH_DRAFTS=0). BSTOP <slot> ends a decoding slot, or its prompt read at the next chunk (DONE ...
 // cancel, then BADM <slot> 0), and so does a STOP for the request decoding in a slot; BYIELD <slot> ends its prompt
-// read at the next chunk (YIELDED <slot> <read>). Its lane is then nobody else's until its next BGEN, and so is that of a
-// slot ended by BSTOP <slot> keep, whose request goes on there with more of its own; one more BSTOP <slot> says that it
-// does not come. STOP, BSTOP and BYIELD act on the requests whose lines came before them (sfnx_input.hpp).
+// read at the next chunk (YIELDED <slot> <read>). Its lane is then nobody else's until its next BGEN; one more
+// BSTOP <slot> says that it does not come. STOP, BSTOP and BYIELD act on the requests whose lines came before them
+// (sfnx_input.hpp).
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -730,7 +730,6 @@ struct Server {
                       dec ? sl.bl.offered : 0L, sl.rounds);
         say(buf);
         sl.decoding = false;
-        if (const long stop = in.kept(i, sl.seq)) sl.owed.owe(stop);
 #if FNX_DS41
         if (pair_windows)
             std::fprintf(stderr, "sfnx: slot %d paired rounds %d of %d\n", i, sl.paired_rounds, sl.rounds);

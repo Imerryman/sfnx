@@ -61,7 +61,7 @@ inline std::string read_ids(const std::string& s, int vocab, std::vector<int>& o
 // the request waits in the queue: STOP is for the latest request line in and no other (the front end sends a request's
 // line and its STOP under one control lock, so the latest line is the request it means; an older one still queued is
 // another client's), BSTOP <slot> and BYIELD <slot> for that slot's latest BGEN / BGENI, and BYIELD also for the latest
-// GEN / GENI (a solo read gives way, its part read waiting in the slot named). BSTOP <slot> keep: the slot's request ends there, but goes on in its lane
+// GEN / GENI (a solo read gives way, its part read waiting in the slot named).
 struct Input {
     std::mutex mu;
     std::condition_variable cv;
@@ -72,7 +72,7 @@ struct Input {
     // the reader's own: the numbers of the latest GEN / GENI and of each slot's latest BGEN / BGENI
     long solo_seq = 0, slot_seq[MAX_SLOTS] = {};
     std::atomic<long> stop_upto{0}, solo_yield_upto{0}, bstop_upto[MAX_SLOTS], yield_upto[MAX_SLOTS];
-    std::atomic<long> bstops[MAX_SLOTS], keep_upto[MAX_SLOTS], keep_stop[MAX_SLOTS];   // how many BSTOPs each slot has had (sfnx::Owed), and which of them was its last "keep"
+    std::atomic<long> bstops[MAX_SLOTS];   // how many BSTOPs each slot has had (sfnx::Owed)
     std::atomic<int> solo_yield_slot{-1};
     // STOP for the running request, as Session::generate takes it: set by begin() and by a STOP while it runs
     std::atomic<bool> stop_now{false};
@@ -81,8 +81,6 @@ struct Input {
             bstop_upto[i] = 0;
             yield_upto[i] = 0;
             bstops[i] = 0;
-            keep_upto[i] = 0;
-            keep_stop[i] = 0;
         }
     }
     void run(std::istream& is = std::cin) {
@@ -98,7 +96,6 @@ struct Input {
             int slot = -1;
             if (std::sscanf(line.c_str(), "BSTOP %d", &slot) == 1) {
                 if (slot >= 0 && slot < MAX_SLOTS) {
-                    if (line.size() > 5 && !line.compare(line.size() - 5, 5, " keep")) keep_stop[slot] = bstops[slot] + 1, keep_upto[slot] = slot_seq[slot];
                     bstop_upto[slot] = slot_seq[slot];
                     ++bstops[slot];   // (after it: who reads this first and then no stop has had none)
                 } else std::fprintf(stderr, "sfnx: '%s': no slot %d (0..%d): nothing stopped\n", line.c_str(), slot, MAX_SLOTS - 1);
@@ -160,8 +157,6 @@ struct Input {
     }
     bool bstopped(int slot, long n) const { return bstop_upto[slot] >= n; }
     bool yielded(int slot, long n) const { return yield_upto[slot] >= n; }
-    // which of the slot's BSTOPs ended its request n and keeps the lane for it, 0: none
-    long kept(int slot, long n) const { return keep_upto[slot] >= n ? keep_stop[slot].load() : 0; }
     // the slot a BYIELD named for solo request n, -1: none came for it
     int solo_yield(long n) const { return solo_yield_upto >= n ? solo_yield_slot.load() : -1; }
 };
