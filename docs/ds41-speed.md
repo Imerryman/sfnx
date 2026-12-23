@@ -183,35 +183,59 @@ five tasks, 62 tok/s on the first pass and 80 and 81 on the next two, while the 
 
 ## Several streams
 
-160 tokens a stream, all streams together, tok/s. Two runs of one sample each, at temperature 0.6 and 0, experts moving: a few percent are noise.
+200 tokens a stream, all streams together, tok/s, one load of the six cards (`serve/ds41/streams.sh` has the older half of the arms). Where two runs were
+made they are at most 0.7 apart.
 
-| | one window for all | two groups, a window each | two groups, one graph a row count |
+| | 2, code | 2, prose | 3 |
 |---|---|---|---|
-| 2, code | 86.3, 75.7 | 82.8, 85.0 | 85.7 |
-| 2, code and prose | 55.7, 53.2 | 54.3, 51.4 | 51.5 |
-| 3 | 81.2, 77.8 | 82.8, 74.6 | 80.8 |
-| 6 | 80.0, 70.7 | 92.2, 75.9 | 82.6 |
+| **experts stay**, one window for all, a graph for every split of its rows | 79.5 | 42.5 | 72.7 |
+| ... one graph a row count | 92.6 | 46.3 | 86.2 |
+| two groups, a window each, a graph for every split | 85.7 | 44.3 | 78.2 |
+| ... one graph a row count | 98.2 | 47.5 | 89.4 |
+| ... and `NEXT_FIRST` | 97.8 | 47.5 | 90.2 |
+| **experts move**, one window for all | 102.0 | 61.3 | 95.2 |
+| two groups | 100.7 | 59.1 | 98.6 |
+| ... and `NEXT_FIRST` | 100.3 | 59.0 | 99.1 |
+| ... and `FETCH` | 101.0 | 59.9 | 98.6 |
+| ... and `DRAFT_FAST=2` | 107.3 | 63.1 | 101.1 |
+| **at temperature 0.6**, experts move, one window for all, `FETCH`, `DRAFT_FAST=2` | 101.4 | 60.6 | 92.0 |
+| two groups with all of them | 110.5 | 62.1 | 101.8 |
 
-**Where the time goes.** With two groups the first stage's cards are in windows 79 to 89% of the time, a third of that waiting for the CPU, and the
-second's about 20 to 27%; the CPU pool computes 46 to 65%. With one group the first stage is at 45 to 50%. So the first stage is full, with 27 of
-the 40 layers and the drafter on one of its cards. `FNX_DS41_BUSY=1` says as much of any run: what each stage's cards did with the time and how long
-the pool computed, a line a run in the lab and one every five seconds in the server's log.
+Alone these streams make 80, 77, 58 and 33 tok/s with experts that stay. Six streams, one run each some days before: 80.0 and 70.7 in one window, 92.2 and
+75.9 in two groups.
+
+**Where the time goes.** With two groups the first stage's cards are in windows all the time: a window every 35 ms, and that long is its pass there. The second
+stage waits for them half of the time. So what starts the second stage earlier (`NEXT_FIRST`) gains nothing here, and what takes work off the first does.
+A pass is also longer beside another window than alone:
+
+| ms of a pass with 4 rows, code, experts stay | alone | two groups |
+|---|---|---|
+| first stage, 27 layers and the drafter: its cards' own time, and waiting for the CPU | 16.6 + 8.0 | 21.1 + 14.0 |
+| second stage, 13 layers | 9.0 + 5.1 | 8.9 + 9.2 |
+
+The cards' part is the drafter, which works beside the other group's window on one of the first stage's cards. The rest is both stages asking one pool for
+their cold experts: it computes two thirds of the time. And a window of 7 rows takes the first stage no longer than one of 4 beside a draft, which is why one
+window for all comes so close.
+
+`FNX_DS41_BUSY=1` says as much of any run: what each stage's cards did with the time and how long the pool computed, a line a run in the lab and one every
+five seconds in the server's log.
 
 - **`FNX_DS41_SERVER_PIPE=1`**: the server keeps two groups of streams going, one group's window on the second stage while the first works for the
   other, from two streams on and at any temperature.
 - **`FNX_DS41_GRAPH_BY_ROWS=0`** goes back to a graph for every lane and every split of the rows between streams, recorded when it first comes up:
-  8 to 16% of the time of two to six streams, and up to 136 graphs of 9 MiB. By default one graph a row count serves them all, and the 32 there are
-  get recorded as the engine starts.
+  12 to 16% of two and three code streams' speed, 7 or 8 of two prose streams', and up to 136 graphs of 9 MiB. By default one graph a row count serves them all,
+  and the 32 there are get recorded as the engine starts.
 - **`FNX_DS41_NEXT_FIRST=1`**: with two groups, the other one's window goes on to the second stage as soon as this one's draft is back. Without it
   that waits until this group's next window is launched and the experts to move are chosen, 3 to 4 ms in which the second stage stands still.
-  The same tokens. Not measured yet.
+  The same tokens. No gain on six cards, whose first stage is the one that is full; it is for a second stage with the drafter and as much to do.
 - **`FNX_DS41_FETCH=1`**: what a window and a draft get from the host is fetched by a kernel. A card takes copies from the host through one engine
-  in their order, so those few hundred KB waited behind an expert on its way. Not measured yet.
-- **`FNX_DS41_DRAFT_FAST=2`**: a draft beside a window no longer walks its boundaries through one block, which makes it 9.5 ms and not 4.9. Not measured yet.
+  in their order, so those few hundred KB waited behind an expert on its way. 0 to 1%.
+- **`FNX_DS41_DRAFT_FAST=2`**: a draft beside a window no longer walks its boundaries through one block, which makes it 9.5 ms and not 4.9. 6% for two streams
+  in two groups, 3% for three; the window beside it gets 2 ms shorter. One window for all has nothing beside its draft and gains nothing.
 - **`FNX_DS41_SERVER_SLOTS=1`**: a stream stays in its slot. Without it one whose neighbour has ended leaves it, and stands still while the next
   prompt is read. `FNX_DS41_BULK_BESIDE` needs it to have anybody beside the read.
 - **The planner's row prices** are DeepSeek's: 29 ms for a window of one row, 4.6 for each more, 7 past the sixth (Flash-Next's: 10.8, 1.5, 1.8). For
-  one stream that makes no difference that shows: 2% faster over ten held-out prompts in one run, 4% slower in another.
+  one stream that makes no difference that shows: 2% faster over ten held-out prompts in one run, 4% slower in another, the same in a third.
   `FNX_DS41_BATCH_VERIFY_MS` sets others.
 
 ## What a server is safe for
@@ -238,6 +262,7 @@ Should a card have no memory for a graph all the same, those used longest ago go
 one. The same tokens. That is the way back from one failure only: CUDA's out of memory as a recorded graph is made ready on a card
 (`cudaGraphInstantiate`). Any other error while one is recorded, or no memory for the tables beside it, ends the engine as before.
 `FNX_DS41_GRAPH_LIMIT=N` has it happen as if there were room for N graphs, on another card each time and never the first, so that some have theirs already.
+With room for none two streams lose a quarter of their speed; with room for four, which are recorded over and over, up to a third.
 
 ## Which cores do what
 
