@@ -15,7 +15,7 @@ replies (/work/OTHER.replies.jsonl, polyglot_replies.py) and is told what its te
 on the server answers. The tests of the first two run all the same, and have to fail again. Not in it: the two exercises nobody can pass. KEEP=1: every request carries the thinking of
 the replies before it (reasoning_content, and chat_template_kwargs drop_thinking=false), which aider never sends. Unlike there: a call may take an hour (the recorded engines never came near aider's ten
 minutes), and temperature and most tokens are the client's (model-settings: 0.6, 0.95, 32768)."""
-import hashlib, json, os, re, shutil, sys, threading, time, traceback
+import hashlib, json, os, re, shutil, sys, threading, time, traceback, urllib.request
 from pathlib import Path
 
 sys.path.insert(0, "/aider/benchmark")
@@ -152,6 +152,17 @@ def lines(name):
     except OSError: return []
 
 
+def keeps():   # KEEP: does this server write the earlier thinking into the prompt when it is asked to? One that ignores the key would play both arms alike
+    def size(drop):
+        talk = [dict(role="user", content="1 + 1?"), dict(role="assistant", content="2", reasoning_content="One and one make two, as anybody can see. " * 20), dict(role="user", content="2 + 2?")]
+        body = dict(model=model.split("/", 1)[1], messages=talk, max_tokens=1, reasoning_effort=effort, chat_template_kwargs=dict(drop_thinking=drop))
+        q = urllib.request.Request(os.environ["OPENAI_API_BASE"] + "/chat/completions", json.dumps(body).encode(), {"Content-Type": "application/json", "Authorization": "Bearer none"})
+        return json.load(urllib.request.urlopen(q, timeout=900))["usage"]["prompt_tokens"]
+    kept, dropped = size(False), size(True)
+    if kept < dropped + 100: sys.exit(f"polyglot: this server drops the earlier thinking whatever it is asked ({kept} and {dropped} tokens): nothing played")
+    print(f"polyglot: the earlier thinking goes into the prompt when asked: {kept} tokens against {dropped}", flush=True)
+
+
 def note(k, ex):   # what each worker is on, and since when; ex begun once more
     with lock:
         if ex: open_[k] = dict(ex=ex, since=time.time())
@@ -189,6 +200,7 @@ def work(k):
                     ("completion_tokens", "prompt_tokens", "duration", "num_malformed_responses", "test_timeouts", "num_exhausted_context_windows")})) + "\n")
 
 
+if KEEP: keeps()
 open_ = {}
 threads = [threading.Thread(target=work, args=(k,)) for k in range(workers)]
 for t in threads: t.start()
