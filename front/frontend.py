@@ -59,12 +59,14 @@ class GenerationBlock(jinja2.ext.Extension):
 
 def without_empty_turns(messages: list[dict]) -> list[dict]:
     """Completed empty assistant turns are no examples for the next reply: they go, but for the final message.
-    (#843.  STRATA_KEEP_EMPTY_TURNS=1 renders them as before.)"""
+    (#843.  STRATA_KEEP_EMPTY_TURNS=1 renders them as before.)  One that was cut or stopped while it thought is not
+    empty: its reasoning is what there is of it, and without it the model thinks all that again."""
     if os.environ.get("STRATA_KEEP_EMPTY_TURNS") == "1":
         return list(messages)
     return [m for i, m in enumerate(messages)
             if i == len(messages) - 1 or not (isinstance(m, dict) and m.get("role") == "assistant"
                                               and not m.get("tool_calls") and not _text_of(m.get("content")).strip()
+                                              and not str(m.get("reasoning_content") or "").strip()
                                               and not _has_image(m.get("content")))]
 
 

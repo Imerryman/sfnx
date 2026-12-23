@@ -42,8 +42,8 @@ class Front:
     """One model's front end on a port: what a request puts into the prompt, and what the server says about it."""
 
     def __init__(self, model):
-        tok = tokenizer(model)
-        self.engine = MockEngine(tok, "ok", end_token="<｜end▁of▁sentence｜>" if model.startswith("deepseek") else "<|im_end|>")
+        tok, end = tokenizer(model), "<｜end▁of▁sentence｜>" if model.startswith("deepseek") else "<|im_end|>"
+        self.engine, self.end = MockEngine(tok, "ok", end_token=end), tok.encode(end, parse_special=True)
         with mock.patch.dict("os.environ", FNX_DS41_PROMPT_KEPT="1" if model == "deepseek, written" else "0"):
             self.svc = Service(self.engine, tok, ChatTemplate(TEMPLATES[model] / "chat_template.jinja"))
         self.httpd = serve(self.svc, port=0)
@@ -63,6 +63,11 @@ class Front:
                     status, raw = e.code, e.read()
         return status, raw.decode(), said.getvalue()
 
+    def play(self, *scripts):
+        """What the model writes next (the last one again after that)."""
+        self.engine.scripts = [self.engine.tok.encode(x, parse_special=True) + self.end for x in scripts]
+        self.engine.script, self.engine.turns, self.engine.delay = self.engine.scripts[0], 0, 0.0
+
     def prompt(self, path, turns, tools=True, **more):
         """The ids of the prompt these messages (or input items) make."""
         status, raw, _ = self.post(path, {"input" if path == RESPONSES else "messages": turns,
@@ -73,6 +78,38 @@ class Front:
 
     def text(self, *a, **k):
         return self.engine.tok.decode(self.prompt(*a, **k))
+
+
+def sent_back(path, raw):
+    """A streamed reply as a client keeps it, that is, the turn it sends with its next request: whatever came."""
+    events = [json.loads(line[5:]) for line in raw.splitlines() if line.startswith("data:") and "[DONE]" not in line]
+    if path == RESPONSES:
+        return [e["item"] for e in events if e["type"] == "response.output_item.done"]
+    if path == CHAT:
+        turn = {"role": "assistant", "content": ""}
+        for d in (e["choices"][0]["delta"] for e in events):
+            for k in ("content", "reasoning_content"):
+                if d.get(k):
+                    turn[k] = turn.get(k, "") + d[k]
+            for c in d.get("tool_calls") or []:
+                calls = turn.setdefault("tool_calls", [])
+                if c.get("id"):
+                    calls.append({"id": c["id"], "type": "function", "function": {"name": "", "arguments": ""}})
+                for k, v in c["function"].items():
+                    calls[c["index"]]["function"][k] += v
+        return [turn]
+    blocks, args = [], {}
+    for e in events:
+        if e["type"] == "content_block_start":
+            blocks.append(dict(e["content_block"]))
+        elif e["type"] == "content_block_delta":
+            for k, v in e["delta"].items():
+                if k == "partial_json":
+                    args[e["index"]] = args.get(e["index"], "") + v
+                elif k != "type":
+                    blocks[-1][k] += v
+    return [{"role": "assistant", "content": [{**b, "input": json.loads(args.get(i) or "{}")} if b["type"] == "tool_use" else b
+                                              for i, b in enumerate(blocks)]}]
 
 
 class EveryModel(unittest.TestCase):
@@ -134,6 +171,70 @@ class Names(EveryModel):
             want = front.prompt(RESPONSES, [ASKED, {"type": "reasoning", "content": [{"type": "reasoning_text", "text": "WHY"}]}, call, out])
             self.assertIn("WHY", front.engine.tok.decode(want))
             self.assertEqual(front.prompt(RESPONSES, [ASKED, {"type": "reasoning", "summary": [], "content": "WHY"}, call, out]), want)
+
+
+class CutWhileThinking(EveryModel):
+    """A reply that was cut or stopped before its answer is a turn with reasoning and nothing else."""
+
+    def test_it_stays_in_the_prompt(self):
+        for front in self.each():
+            for path, turn in ((CHAT, {"role": "assistant", "content": "", "reasoning_content": "WHY"}), (CHAT, {"role": "assistant", "content": None, "reasoning_content": "WHY"}),
+                               (MESSAGES, {"role": "assistant", "content": [{"type": "thinking", "thinking": "WHY", "signature": ""}]})):
+                with self.subTest(turn=turn):
+                    text = front.text(path, [ASKED, turn, {"role": "user", "content": "go on"}])
+                    self.assertLess(text.index("asked"), text.index("WHY"))
+                    self.assertLess(text.index("WHY"), text.index("go on"))
+
+    def test_deepseeks_is_what_its_own_encoder_writes(self):
+        # encoding.py's encode_messages, with a tool declared and without one (its drop_thinking)
+        for model in ("deepseek", "deepseek, written"):
+            front, turns = self.fronts[model], [ASKED, {"role": "assistant", "content": "", "reasoning_content": "WHY"}, {"role": "user", "content": "go on"}]
+            with self.subTest(model=model):
+                self.assertTrue(front.text(CHAT, turns).endswith("<｜User｜>asked<｜Assistant｜><think>WHY</think><｜end▁of▁sentence｜><｜User｜>go on<｜Assistant｜><think>"))
+                self.assertTrue(front.text(CHAT, turns, tools=False).endswith(
+                    "<｜User｜>asked<｜Assistant｜></think><｜end▁of▁sentence｜><｜User｜>go on<｜Assistant｜><think>"))
+
+    def test_an_empty_turn_still_goes(self):
+        for front in self.each():
+            want = front.prompt(CHAT, [ASKED, {"role": "user", "content": "go on"}])
+            for turn in ({"role": "assistant", "content": ""}, {"role": "assistant", "content": " ", "reasoning_content": "\n"}, {"role": "assistant", "content": None, "reasoning": ""}):
+                with self.subTest(turn=turn):
+                    self.assertEqual(front.prompt(CHAT, [ASKED, turn, {"role": "user", "content": "go on"}]), want)
+
+    def test_the_next_prompt_goes_on_where_the_engine_stopped(self):
+        """Cut by its most tokens, and stopped by a client that leaves: what the engine holds of the reply is in the next prompt, id for id."""
+        thought = "First the file, then its tests, then the caller of both of them, one after another."
+        for model in ("deepseek", "deepseek, written"):
+            front = self.fronts[model]
+            for path in (CHAT, MESSAGES):
+                for how in ("cut", "left"):
+                    with self.subTest(model=model, path=path, how=how):
+                        front.play(thought + "</think>Done.")
+                        if how == "cut":
+                            _, raw, _ = front.post(path, {"messages": [ASKED], "tools": TOOLS[path], "stream": True, "max_tokens": 9})
+                        else:
+                            front.engine.delay = 0.02
+                            raw = self.leave_after(front, path, 7)
+                        asked, turn = list(front.engine.last_prompt), sent_back(path, raw)
+                        shown = json.dumps(turn)
+                        self.assertIn("First the file", shown)
+                        self.assertNotIn("Done", shown)
+                        front.play("ok")
+                        after = front.prompt(path, [ASKED, *turn, {"role": "user", "content": "go on"}])
+                        kept = turn[0].get("reasoning_content") or turn[0]["content"][0]["thinking"]
+                        held = asked + front.engine.tok.encode(kept)
+                        self.assertEqual(after[:len(held)], held)
+
+    @staticmethod
+    def leave_after(front, path, pieces):
+        """The first `pieces` of a stream's reasoning, then the client hangs up."""
+        body = json.dumps({"model": "m", "messages": [ASKED], "tools": TOOLS[path], "stream": True, "max_tokens": 400}).encode()
+        req = urllib.request.Request(f"http://127.0.0.1:{front.httpd.server_address[1]}{path}", body, {"Content-Type": "application/json"})
+        lines = []
+        with contextlib.redirect_stdout(io.StringIO()), urllib.request.urlopen(req, timeout=60) as r:
+            while sum('"reasoning_content"' in x or "thinking_delta" in x for x in lines) < pieces:
+                lines.append(r.readline().decode())
+        return "".join(lines)
 
 
 class Unread(EveryModel):
