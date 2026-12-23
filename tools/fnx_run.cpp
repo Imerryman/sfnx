@@ -1554,16 +1554,25 @@ static int turns_run(fnx::Model& m, const std::string& run) {
     const auto forced = [&](int to) {
         while (e.pos() < to) e.window(part(e.pos(), std::min(to, e.pos() + 5)));
     };
+    struct Loose {   // (a run that fails leaves the experts free to move, and the settings as they were, for the runs behind it)
+        fnx::Engine& e;
+        ~Loose() { e.hold_experts(false); }
+    } loose{e};
+    struct Was {
+        std::vector<std::pair<std::string, std::optional<std::string>>> all;
+        ~Was() { for (const auto& [name, value] : all) value ? setenv(name.c_str(), value->c_str(), 1) : unsetenv(name.c_str()); }
+    };
     const auto in_arm = [&](size_t i, auto f) {
-        std::vector<std::pair<std::string, std::optional<std::string>>> was;
-        for (const auto& [name, value] : sets[i]) {
-            const char* old = std::getenv(name.c_str());
-            was.push_back({name, old ? std::optional<std::string>(old) : std::nullopt});
-            setenv(name.c_str(), value.c_str(), 1);
+        {
+            Was was;
+            for (const auto& [name, value] : sets[i]) {
+                const char* old = std::getenv(name.c_str());
+                was.all.push_back({name, old ? std::optional<std::string>(old) : std::nullopt});
+                setenv(name.c_str(), value.c_str(), 1);
+            }
+            e.bulk_settings();
+            f();
         }
-        e.bulk_settings();
-        f();
-        for (const auto& [name, value] : was) value ? setenv(name.c_str(), value->c_str(), 1) : unsetenv(name.c_str());
         e.bulk_settings();
     };
     auto t0 = Clock::now();
@@ -1709,7 +1718,13 @@ static int lanes_decode(fnx::Model& m, const fnx::Mtp* mtp, int n, const std::ve
 #endif
 #if FNX_DS41
         if (run.rfind("turns=", 0) == 0) {
-            if (const int rc = turns_run(m, run)) return rc;
+            try {   // (as above)
+                if (const int rc = turns_run(m, run)) return rc;
+            } catch (const std::exception& ex) {
+                std::printf("lanes_decode %s FAILED: %s\n", run.c_str(), ex.what());
+                std::fflush(stdout);
+                failed = true;
+            }
             continue;
         }
 #endif
