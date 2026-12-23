@@ -9,6 +9,7 @@
 #include <stdexcept>
 #include <string>
 
+#include "expert_job.hpp"
 #include "model.hpp"
 #include "rope.hpp"  // Rope, rope_pos, rope_unit_freq
 
@@ -20,15 +21,6 @@ struct Job {
     int n;              // rows of the job
     int y[MAXT];        // activation rows (q8_1)
     int out[MAXT];      // output rows
-};
-
-// the prompt path's expert jobs: up to PF_JOB rows of one expert
-constexpr int PF_JOB = 64;
-struct BigJob {
-    int w;
-    int n;
-    int y[PF_JOB];
-    int out[PF_JOB];
 };
 
 constexpr size_t q8_1_bytes(int n) { return (size_t) (n / 32) * 36; }
@@ -45,6 +37,9 @@ void mmvq(const DW& W, size_t w_stride, const Job* jobs, const int* njobs, int n
           float* out, int out_stride, void* st);
 // out[t][r] = W[r] . y[t] for t < T: W in the split Q8_0 layout [rows][cols], y q8_1 rows of cols
 void q8s_gemv(const Q8S& w, int rows, int cols, const void* y, float* out, int out_stride, int T, void* st);
+#ifdef FNX_SEED_ROWS
+void q8s_seed(const Q8S& w, int rows, int cols, const void* y, float* out, int tokens, cudaStream_t stream);
+#endif
 // y[t][r] = W[r] . x[t] (f32 weights [rows][n], f32 x)
 void gemv_f32(const float* W, const float* x, float* y, int rows, int n, int T, void* st);
 // y[t][r] = W[r] . x[t], W bf16 [rows][n], x f32 [T][n] (n a multiple of 8), y [T][rows]
@@ -144,6 +139,11 @@ __host__ __device__ inline int kv_local_block(int j) { return j / NCARD; }
 // the 27B's pages hold S27_PP positions in S27_SLOTS slots, laid out as s27_attn.cuh says. The blocks and slots here are
 // Flash-Next's, for the attention kernels of kernels.cu a 27B build compiles and never launches
 constexpr int KVP_BLOCKS = 48, KVP_POS = S27_PP, KVP_SLOTS = 13;
+#elif FNX_NANO
+// Nano's pages hold 256 positions of its MQA blocks and draft block (nano_kernels.hpp's NANO_PP): what the shared page
+// arithmetic (batch.cpp, sfnx) counts. The blocks and slots here are Flash-Next's, for the attention kernels of
+// kernels.cu a Nano build compiles and never launches
+constexpr int KVP_BLOCKS = 48, KVP_POS = 256, KVP_SLOTS = NL / 4 + 1;
 #else
 // slots: the attention layers (every fourth, is_attn) + the draft layer: Flash-Next's 13, the 35B's 11
 constexpr int KVP_BLOCKS = 48, KVP_POS = 192, KVP_SLOTS = NL / 4 + 1;
@@ -301,6 +301,9 @@ void moe_down_mma(const DW& A, size_t sa, const BigJob* jobs, const int* njobs, 
 // With jobs, the plan runs here first, a launch of its own (when router_route did not plan)
 void moe_cache(int layer, size_t gu_stride, size_t dn_stride, const ExpertCache& ec, int* list, void* st, const Job* jobs = nullptr,
                const int* njobs = nullptr);
+// a window's slots planned from its n top-k picks (topi, device; up to MAXT * TOPK) instead of jobs: the list moe_cache
+// (without jobs) then copies in. Nano's router builds no jobs
+void cache_plan_topi(const int* topi, int n, int layer, const ExpertCache& ec, int* list, void* st);
 // pool p's listed experts (list: device, its count then the experts' ids, each with its slot in ec.slot_of already) from
 // their host copies into their slots, one kernel: the arena's fill
 void cache_copy(const ExpertCache& ec, int p, const int* list, void* st);
