@@ -6,6 +6,8 @@
 // A place is drafted while that makes more tokens than its time makes elsewhere in the reply. What it is judged by is known before its
 // token is drawn: the distribution's largest chance. So what is offered never depends on the token, and the reply's distribution stays
 // the model's; a rule that looked at the drawn token's own chance would change it.
+// The same holds for drafts taken back afterwards, by how long a chain became or to fit a window's layout: a chain is long because of the
+// tokens drawn in it. Several lanes in a window (batch.cpp) could use this rule only if a layout is reached by drafting further.
 #pragma once
 
 #include <algorithm>
