@@ -48,6 +48,7 @@ struct Toy {
     std::vector<bool> read;                         // the engine's cells it has read with the row that stands there
     std::map<std::vector<int>, std::vector<bool>> saved;   // the same of the states saved, by their tokens
     int after = 0;                                  // draft calls since the last commit
+    size_t room = 0;                                // the positions there are pages for (0: enough)
     long aheads = 0, kept = 0, dropped = 0, asked = 0;
 
     void make(int v, uint64_t seed, float noise) {
@@ -108,6 +109,7 @@ std::shared_ptr<Engine::SeqState> Engine::save_state(bool kv) {
 void Engine::load_state(const SeqState& s) {
     check(s.kv || (s.tokens.size() <= history_.size() && std::equal(s.tokens.begin(), s.tokens.end(), history_.begin())), "a checkpoint of another sequence");
     if (s.kv && on_pool_short) on_pool_short(0, 1);   // (no pages for it)
+    if (s.kv && toy.room && s.tokens.size() > toy.room) throw Refused("no pages for " + std::to_string(s.tokens.size()));
     history_ = s.tokens, pos_ = (int) history_.size();
     toy.read = toy.saved.at(history_);
 }
@@ -123,6 +125,7 @@ void Engine::prefill(const std::vector<int>& t, int) {
     toy.read.resize(history_.size());
     for (size_t i = 0; i < t.size();) {   // a chunk at a time: whoever hears of one may end the read there
         const size_t to = std::min(i + 512, t.size());
+        if (toy.room && history_.size() + (to - i) > toy.room) throw Refused("no pages for the prompt");
         history_.insert(history_.end(), t.begin() + (long) i, t.begin() + (long) to);
         pos_ = (int) history_.size(), i = to;
         toy.read.resize(history_.size(), true);
@@ -317,9 +320,9 @@ void first_message() {
         return text(p, message + 1 + own, who);
     };
     const auto other = [&](int who) { return text({TURN, 2}, 1600, who); };   // nothing in common with those, and no checkpoint
-    const auto read = [&](const Tokens& p) {
+    const auto read = [&](const Tokens& p, const std::function<void(int, int)>& progress = nullptr) {
         GenStats st;
-        s.read(p, st);
+        s.read(p, st, progress);
         check(e.history() == Tokens(p.begin(), p.end() - 1), "the engine holds the prompt");
         return st.reused;
     };
@@ -403,11 +406,48 @@ void first_message() {
         }
         check(e.pos() == 1024 && s.cache_stats().bytes == (size_t) std::min(who - 6, 2), "the cache is not within its budget after a read that was stopped");
     }
+    // A parked conversation comes back whole, be it for a checkpoint near its beginning. With no pages for all of it a prompt that fits is read all the
+    // same, from the next best start: another parked one, what the lane holds, or none. The one passed over keeps its place
+    const auto second = [&](int who, int upto) {   // the message, 1,500 tokens of one conversation, a turn, then who's
+        Tokens p = text(chat(4, 0), 2 * MESSAGE, 4);
+        p.push_back(TURN);
+        return text(p, upto, who);
+    };
+    for (const int start : {0, 1, 2}) {   // 0 none, 1 parked, 2 on the lane
+        anew();
+        read(second(4, 5500));
+        if (start) read(chat(6, 400));
+        if (start != 2) s.park();
+        parked.erase(std::find_if(parked.begin(), parked.end(), [](const CachedConv& c) { return c.first; }));
+        const auto big = find(second(4, 5500));
+        check(big != parked.end() && parked.size() == (start == 1 ? 2 : 1), "a long conversation is parked, start " + std::to_string(start));
+        big->used = 7;
+        const std::weak_ptr<Engine::SeqState> passed = big->kv;
+        toy.room = 3500;
+        bool asked = false;
+        const int from = read(second(5, 3200), [&](int, int) {   // the cache lets it go while the prompt is read
+            if (asked) return;
+            asked = true;
+            const auto still = find(second(4, 5500));
+            check(still != parked.end() && still->used == 7, "the one that could not come back stays as it was, start " + std::to_string(start));
+            parked.erase(still);
+            check(passed.expired(), "the read holds on to one that it did not start from, start " + std::to_string(start));
+        });
+        check(asked && from == (start ? MESSAGE : 0), "a prompt that fits is read from the next best start, start " + std::to_string(start));
+        toy.room = 1000;
+        s.park();
+        try {
+            read(other(9));
+            check(false, "a prompt that does not fit is read");
+        } catch (const Refused&) {
+        }
+        toy.room = 0;
+    }
     // a long system message has checkpoints inside it, which are the first conversation's too: three states are held then, not four
     anew();
     check(read(chat(1, 3, 5000)) == 0 && parked.size() == 1 && parked[0].ckpts.size() == 1, "a long system message with a checkpoint inside");
     check(s.cache_stats().bytes == 3, "a state that two conversations share is held once, not " + std::to_string(s.cache_stats().bytes) + " in all");
-    std::puts("first message: conversations behind one, which goes first, a load that needs room, reads that are stopped, states held once: ok");
+    std::puts("first message: conversations behind one, which goes first, a load that needs room or finds none, reads that are stopped, states held once: ok");
 }
 
 // how often each sequence of n tokens (or up to the end) should come, exactly

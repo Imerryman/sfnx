@@ -204,25 +204,41 @@ void Session::read_prompt_(const std::vector<int>& prompt, GenStats& st, const s
     const size_t from_live = usable(hist, live_.ckpts, ck_live);
     int best_parked = -1, ck_parked = -1;
     size_t from_parked = 0;
-    for (size_t i = 0; i < cache_->parked.size(); ++i) {
-        int ck = -1;
-        const size_t u = usable(cache_->parked[i].kv->tokens, cache_->parked[i].ckpts, ck);
-        // (no better than a first message on its own: that, it stays where it is, and a conversation leaves the cache for this one)
-        if (u > from_parked || (u && u == from_parked && cache_->parked[i].first)) {
-            from_parked = u;
-            best_parked = (int) i;
-            ck_parked = ck;
+    std::vector<State> no_room;   // of parked conversations that could not be brought back just now
+    const auto choose = [&] {
+        best_parked = ck_parked = -1, from_parked = 0;
+        for (size_t i = 0; i < cache_->parked.size(); ++i) {
+            if (std::count(no_room.begin(), no_room.end(), cache_->parked[i].kv)) continue;
+            int ck = -1;
+            const size_t u = usable(cache_->parked[i].kv->tokens, cache_->parked[i].ckpts, ck);
+            // (no better than a first message on its own: that, it stays where it is, and a conversation leaves the cache for this one)
+            if (u > from_parked || (u && u == from_parked && cache_->parked[i].first)) {
+                from_parked = u;
+                best_parked = (int) i;
+                ck_parked = ck;
+            }
         }
-    }
+    };
+    choose();
     // the live sequence goes to host memory when the prompt leaves most of it (another conversation)
     auto park_live = [&] {
         if (caching) park_live_();
     };
-    if (from_parked > from_live) {
+    bool restored = false;
+    while (from_parked > from_live && !restored) {
         park_live();
         Conv c = cache_->parked[(size_t) best_parked];   // (its states are shared, not copied)
         const auto t_load = std::chrono::steady_clock::now();
-        e_.load_state(*c.kv);   // Refused, no pages for it: the lane holds what it held, and the conversation stays parked
+        // All of it comes back, be it for a checkpoint near its beginning, and the pool may have no pages for that though the prompt fits. The lane
+        // holds what it held then, and the conversation stays parked: on with the next best start, another parked one, the lane's own beginning or none
+        try {
+            e_.load_state(*c.kv);
+        } catch (const Refused& x) {
+            std::fprintf(stderr, "conversation cache: %zu tokens cannot come back for the first %zu: %s\n", c.kv->tokens.size(), from_parked, x.what());
+            no_room.push_back(c.kv);
+            choose();
+            continue;
+        }
         if (ck_parked >= 0) e_.load_state(*c.ckpts[(size_t) ck_parked]);
         // A first message is for every conversation that starts with it. Taken along by the first, the one after read it all again.
         // And one that this only shares a beginning with, down to a checkpoint of it, may be somebody else's: it stays whole too, but is the first to go
@@ -239,7 +255,10 @@ void Session::read_prompt_(const std::vector<int>& prompt, GenStats& st, const s
         live_ = std::move(c);
         std::fprintf(stderr, "conversation cache: restored %zu tokens in %.0f ms, parked=%zu bytes=%zu\n", from_parked, ms_since(t_load),
                      cache_->parked.size(), bytes_held());
-    } else if (from_live < hist.size()) {
+        restored = true;
+    }
+    no_room.clear();   // (the cache may let one of them go while the prompt is read, and its memory with it)
+    if (!restored && from_live < hist.size()) {
         if (from_live * 2 < hist.size() || hist.size() - from_live >= DROP_PARK_MIN) park_live();
         if (ck_live >= 0) {
             e_.load_state(*live_.ckpts[(size_t) ck_live]);
