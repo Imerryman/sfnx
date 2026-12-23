@@ -536,10 +536,8 @@ Engine::StageWin& Engine::stage_launch(StageKind kind, const std::vector<int>& l
         if (!t.finished) oldest = std::min(oldest, t.id);
     // Beside a bulk read no expert starts to move: its launches would have to be waited for as a window's are.
     if (!bulk_reading()) {
-        const bool pauses = ds41::adapt_in_pauses(*m_.ds41_rt);
-        if (!queues_.empty() && !pauses) queues_[0]->launched(W.id);   // (what moves waits on the cards for this window's end there)
+        if (!queues_.empty()) queues_[0]->launched(W.id);   // (what moves waits on the cards for this window's end there)
         ds41::adapt_decide(*m_.ds41_rt, W.id, oldest, W.slot, false);
-        if (pauses) for (auto& q : queues_) q->wake();
     }
 #endif
     return W;
@@ -668,7 +666,6 @@ void Engine::stage_post(StageWin& w) {
         for (int s = 0; s < nstages(); ++s) {
             queues_[(size_t) s]->take();
             stage_part(w, s);
-            ds41::adapt_beside(*m_.ds41_rt, s, w.id);
             queues_[(size_t) s]->done(stage_ended(w, s), w.id);
         }
         return;
@@ -677,10 +674,9 @@ void Engine::stage_post(StageWin& w) {
     for (int s = 0; s < nstages(); ++s) {
         ds41::StageQueue::Part p;
         p.ticket = w.id;
-        p.launch = [this, &w, s, id = w.id, swaps = ds41::adapt_due(*m_.ds41_rt, s, w.id)] {
-            ds41::adapt_apply(*m_.ds41_rt, s, id, swaps);
+        p.launch = [this, &w, s, swaps = ds41::adapt_due(*m_.ds41_rt, s, w.id)] {
+            ds41::adapt_apply(*m_.ds41_rt, s, swaps);
             stage_send(w, s, [&](auto part) { on_stage(s, part); });
-            ds41::adapt_beside(*m_.ds41_rt, s, id);
             return stage_ended(w, s);
         };
         if (s) {
@@ -729,10 +725,7 @@ std::vector<int> Engine::stage_finish(StageWin& w) {
     for (auto& q : queues_) q->launched(w.id);
     settled_ = w.id;
     const bool first_out = std::none_of(sched_->tickets().begin(), sched_->tickets().end(), [&](const PipeSched::Ticket& t) { return !t.finished && t.id < w.id; });
-    if (first_out && !bulk_reading()) {
-        ds41::adapt_decide(*m_.ds41_rt, sched_->last(), w.id, w.slot, true);
-        if (ds41::adapt_in_pauses(*m_.ds41_rt)) for (auto& q : queues_) q->wake();
-    }
+    if (first_out && !bulk_reading()) ds41::adapt_decide(*m_.ds41_rt, sched_->last(), w.id, w.slot, true);
     const auto completion_begin = timed ? Timing::Clock::now() : Timing::Clock::time_point{};
 #endif
     SlotHost& H = slot_host_[(size_t) w.slot];

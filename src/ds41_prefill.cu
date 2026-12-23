@@ -120,8 +120,6 @@ Engine::Engine(Model& m,int max_ctx,int lanes):m_(m),max_ctx_(max_ctx){
         stage_pools_.resize(size_t(nstages()));
         for(int s=0;s<nstages();++s)queues_.push_back(std::make_shared<ds41::StageQueue>());
         if(bulk_)bulk_->queues(queues_.front().get(),queues_.back().get());
-        if(ds41::adapt_in_pauses(*m.ds41_rt))
-            for(int s=0;s<nstages();++s)queues_[size_t(s)]->pauses([this,s]{return ds41::adapt_pause(*m_.ds41_rt,s);});
     }
     if(staged())stage_capture_rows();
     for(auto* b:cb_){ck(cudaSetDevice(b->dev),"ds41 device");ck(cudaDeviceSynchronize(),"ds41 init sync");}

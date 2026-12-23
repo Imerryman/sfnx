@@ -348,9 +348,7 @@ pool's own benchmark; they are not used, since that leaves the engine no core at
   while it waits for the CPU; 2 rescales the rows by the two layers' norms and is no better.
 - **`FNX_DS41_ADAPT=1`**: experts move between VRAM and the CPU while windows run, `FNX_DS41_ADAPT_SWAPS` (16) at once: a session uses few of
   the experts, and not the ones another session does. Only residents that also stayed in RAM may leave (`FNX_DS41_ADAPT_BACKED`, 32 a layer, 24 GB), so
-  a swap is an upload and nothing is copied back. A stage's uploads start when the window has left it. With `FNX_DS41_ADAPT_IDLE=2` (and
-  `_STAGE_QUEUE=1`) they wait until the stage has nothing to do, one swap at a time, and what found no such pause goes beside the window before the one
-  that needs it: 0 to 3%. A newcomer needs half as much heat again as the one it replaces, and `FNX_DS41_ADAPT_LEAD` (1) more. An engine may move
+  a swap is an upload and nothing is copied back. A stage's uploads start when the window has left it. A newcomer needs half as much heat again as the one it replaces, and `FNX_DS41_ADAPT_LEAD` (1) more. An engine may move
   fewer at once than its load left free slots for: one load compares the two settings, and the lab says how many moved a window. The same requests in the
   same order give the same tokens, but a request can answer otherwise after other traffic: the experts on the CPU round differently. And with two groups of
   streams it depends on which window ends first before which one an expert moves: two runs of one setting parted at token 133.
