@@ -40,6 +40,7 @@ struct PipeRemote {
         PipeMsg m;
         auto it = early.find(num);
         if (it != early.end()) {
+            chan.check_stopped();   // as a result still in the ring (PipeChan::wait)
             kind = it->second.first;
             m = std::move(it->second.second);
             early.erase(it);

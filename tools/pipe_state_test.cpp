@@ -183,7 +183,8 @@ int main() {
         // between two requests; the other, held here meanwhile, once it runs again: it takes none of the commands that wait
         with(Worker::good, 5, [](const std::shared_ptr<PipeRemote>& remote) {
             const PipeHdr* h = remote->chan.hdr();
-            const uint64_t asked = remote->post(ASK_HELD, PipeMsg{});
+            const uint64_t early = remote->post(ASK_HELD, PipeMsg{}), first = remote->post(ASK_HELD, PipeMsg{}), asked = remote->post(ASK_HELD, PipeMsg{});
+            (void) remote->wait(first, PK_TOKENS, 10);   // the answer to `early` read before it, and kept for whoever waits for it
             remote->chan.wait([&] { return pipe_ld(&h->done) == asked; }, "the worker", 10);
             int status = 0;
             const pid_t other = h->pid[1];
@@ -204,6 +205,7 @@ int main() {
             const auto t0 = std::chrono::steady_clock::now();
             check(says(error_of([&] { remote->post(ASK_HELD, PipeMsg{}); }), "could not be dropped"), "the next call of the process that gave up");
             check(says(error_of([&] { (void) remote->wait(asked, PK_TOKENS); }), "could not be dropped"), "a wait of it, its answer there");
+            check(says(error_of([&] { (void) remote->wait(early, PK_TOKENS); }), "could not be dropped"), "a wait of it for an answer read already");
             check(says(error_of([&] { remote->chan.check_peer(); }), "could not be dropped"), "a look of it at the pair");
             check(std::chrono::steady_clock::now() - t0 < std::chrono::seconds(5), "at once, not at a limit");
             const uint64_t taken = pipe_ld(&h->cmd_r), done = pipe_ld(&h->done), said = pipe_ld(&h->res_w);
