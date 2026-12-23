@@ -112,8 +112,10 @@ through the model that many rows at a time, a layer at a time, one chunk on each
 - `FNX_DS41_BULK_LEAST` (64) is the shortest read that goes this way; 32 is better with experts that move, which learn from it.
 - `FNX_DS41_BULK_SHARED=1024`: the server reads this way beside streams that decode too, in chunks of so many rows, each followed by as much
   time for the streams.
-- `FNX_DS41_BULK_BESIDE=8`: the streams' windows run between the read's layers instead, and the CPU takes the read's experts eight at a time so that a
-  window waits for no more. The same bits whether anybody is there or not, other ones than without: a row's experts are added up in other pieces.
+- `FNX_DS41_BULK_BESIDE=8`: the streams' windows run between the read's layers instead, and the CPU takes the read's experts in pieces, so that a window
+  waits for one of them and not for the layer's. Eight experts each in a read of some hundred rows. A long one has room for fewer pieces, `_BULK_ROWS` over
+  the chunk's rows of them: two a layer with 4,096 and chunks of 2,048, one with chunks as long as the room. The same bits whether anybody is there or not,
+  other ones than without: a row's experts are added up in other pieces.
 - `FNX_DS41_BULK_APART=1` on top of it: experts on their way to the cards, the CPU's rows and the first stage's are waited for by the read's own
   thread. Without it the cards' streams wait, and every window behind in them: 356 of the 513 ms of the first stage in a read of 180 rows. The same
   bits.

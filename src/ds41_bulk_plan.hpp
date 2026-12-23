@@ -36,8 +36,9 @@ struct BulkOption {
     int copy = 1;     // FNX_DS41_BULK_COPY: cold experts to the cards: 0 none, 1 by cost, 2 all
     int skip = 1;     // FNX_DS41_BULK_SKIP=0: every row through every layer; 2: so too, in the chunks of 1, to hold one to the other
     int at_once = 1;  // FNX_DS41_BULK_AT_ONCE: chunks on their way through the first stage at once, 1 or 2 (each has its own room on the cards)
-    // FNX_DS41_BULK_BESIDE=N: other streams' windows run on the cards between a read's layers, and the CPU pool takes a read's experts N at a time,
-    // so that a window waits for no more than those (150 us each). As many whether anybody else is there or not: the same bits.
+    // FNX_DS41_BULK_BESIDE=N: other streams' windows run on the cards between a read's layers, and the CPU pool takes a read's experts in pieces of N, so that a
+    // window waits for a piece and not for the layer. Only as many pieces as there is room for their rows (bulk_pieces): a chunk half as long as `rows` has two a
+    // layer, one as long a single one. The same pieces whether anybody else is there or not: the same bits.
     int beside = 0;
     // FNX_DS41_BULK_BESIDE_FROM=N: only beside a read with N rows to go or more. A shorter one has the cards to itself, and the streams wait: 191 rows took 2.1 s
     // beside two that wrote and 0.9 alone, and gave the two 0.1 s of writing for that.
