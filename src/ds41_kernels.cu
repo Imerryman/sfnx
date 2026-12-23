@@ -1137,6 +1137,7 @@ void ffn_launch(bool down, const FfnArgs& a, int njobs_cap, cudaStream_t st, int
     if (!down) k_ffn_h<<<dim3(a.ffs / 32, njobs_cap), H_THREADS, 0, st>>>(a);
 }
 #include "ds41_mxs.cuh"
+#include "ds41_share.cuh"
 #include "ds41_dense.cuh"
 
 void need_ffs(int ffs, const char* who) {
@@ -1228,7 +1229,7 @@ void engram_gate_shared(float* R, const float* mix, const HcWrite& w, const Engr
     ck("engram_gate");
 }
 
-void route(const RouteW& w, const float* x, const RouteOut& o, const Publish* pub, int T, cudaStream_t st, int nexp, int topk) {
+static RouteArgs route_args(const RouteW& w, const float* x, const RouteOut& o, const Publish* pub, int T, int nexp, int topk) {
     need_rows(T, "route");
     need((nexp == NEXP && topk == TOPK) || (nexp == DS_NEXP && topk == DS_TOPK),
          "route: " + std::to_string(nexp) + " experts, top " + std::to_string(topk) + " (compiled: the trunk's 384 / 6, DSpark's 128 / 3)");
@@ -1252,6 +1253,10 @@ void route(const RouteW& w, const float* x, const RouteOut& o, const Publish* pu
         a.layer = pub->layer;
     }
     need(nexp == NEXP || !w.W16, "route: DSpark's routers as F32");
+    return a;
+}
+void route(const RouteW& w, const float* x, const RouteOut& o, const Publish* pub, int T, cudaStream_t st, int nexp, int topk) {
+    const RouteArgs a = route_args(w, x, o, pub, T, nexp, topk);
     if (nexp != NEXP) k_route<DS_NEXP, DS_TOPK><<<RtShape<DS_NEXP, DS_TOPK>::BLOCKS, RT_THREADS, 0, st>>>(a);
     else if (o.soft && w.W16) k_route<NEXP, TOPK, true, true><<<RtShape<NEXP, TOPK>::BLOCKS, RT_THREADS, 0, st>>>(a);
     else if (o.soft) k_route<NEXP, TOPK, false, true><<<RtShape<NEXP, TOPK>::BLOCKS, RT_THREADS, 0, st>>>(a);
@@ -1411,6 +1416,65 @@ void dense(const Q8S& w, int K, int nout, int groups, const void* xq, int xs, fl
     ck("dense");
 }
 
+// ---- FNX_DS41_SHARE
+static void need_stage(const StageShare& s, int T, const char* who) {
+    bool all = s.in && s.words && s.streams && s.err && s.bar && (s.count == 2 || s.count == 4) && s.card >= 0 && s.card < s.count && T >= 1 && T <= MAXT && T <= s.rows && T <= s.in_rows;
+    for (int c = 0; all && c < s.count; ++c) all = s.peer_in[c] && s.peer[c] && s.peer_streams[c];
+    need(all, std::string(who) + ": two or four cards, their words, and 1 to " + std::to_string(std::min(MAXT, s.rows)) + " rows");
+}
+static ShareMix share_mixing(const StageShare& s, const ShareMixing& m, int T, const char* who) {
+    need_stage(s, T, who);
+    need(m.mix && m.m.scale && m.m.base && (m.set == 0 || m.set == 1), std::string(who) + ": the boundary whose mixing numbers are due");
+    ShareMix a;
+    a.s = s, a.scale = m.m.scale, a.base = m.m.base, a.mix = m.mix, a.eps = m.eps, a.hc_eps = m.hc_eps, a.set = m.set, a.T = T;
+    return a;
+}
+static ShareArgs share_args(const StageShare& s, float* R, const float* mix, const HcWrite& w, const HcMix& m, const HcRead& r, int set, int T, float eps, float hc_eps, const char* who) {
+    need_stage(s, T, who);
+    need(R && mix && (!w.y || w.ys >= N) && m.fn && r.norm && r.tq && r.td, std::string(who) + ": its arguments");
+    ShareArgs a{};
+    a.s = s, a.set = set;
+    a.h = HcArgs{R, const_cast<float*>(mix), w.y, w.ys, m.fn, m.scale, m.base, r.norm, r.x, (block_q8_1*) r.xq, r.tq, r.td, nullptr, nullptr, nullptr, s.err, T, eps, hc_eps};
+    return a;
+}
+void share_attention(const StageShare& s, float* R, const float* mix, const HcWrite& w, const HcMix& m, const HcRead& r, int T, float eps, float hc_eps, cudaStream_t st) {
+    const ShareArgs a = share_args(s, R, mix, w, m, r, 1, T, eps, hc_eps, "share_attention");
+    if (s.count == 2) k_share<2, SH_ATTN><<<SH_WORKERS, SH_THREADS, 0, st>>>(a);
+    else k_share<4, SH_ATTN><<<SH_WORKERS, SH_THREADS, 0, st>>>(a);
+    ck("share_attention");
+}
+void share_ffn(const StageShare& s, float* R, const float* mix, const HcWrite& w, const HcMix& m, const HcRead& r, const RouteW& rw, const RouteOut& o,
+               const Publish* pub, int T, float eps, float hc_eps, cudaStream_t st) {
+    ShareArgs a = share_args(s, R, mix, w, m, r, 0, T, eps, hc_eps, "share_ffn");
+    need(w.y && w.ys == N && r.x && r.xq && rw.W16 && o.soft, "share_ffn: this card's part of the output, the row as fp32 and q8_1 too, the router as BF16, and RouteOut::soft");
+    a.r = route_args(rw, r.x, o, pub, T, NEXP, TOPK);
+    if (s.count == 2) k_share<2, SH_FFN><<<SH_WORKERS + 1, SH_THREADS, 0, st>>>(a);
+    else k_share<4, SH_FFN><<<SH_WORKERS + 1, SH_THREADS, 0, st>>>(a);
+    ck("share_ffn");
+}
+void share_sum(const StageShare& s, float* y, int T, const ShareMixing& before, cudaStream_t st) {
+    need_stage(s, T, "share_sum");
+    need(y, "share_sum: this card's part");
+    const ShareMix m = before.mix ? share_mixing(s, before, T, "share_sum") : ShareMix{};
+    const int workers = std::min(40, T * (N / 2) / SH_THREADS), blocks = workers + (before.mix ? T : 0);
+    if (s.count == 2) k_share_sum<2><<<blocks, SH_THREADS, 0, st>>>(s, y, T, 1, workers, m);   // (the set of a stage_sum with an odd call: the FFN's)
+    else k_share_sum<4><<<blocks, SH_THREADS, 0, st>>>(s, y, T, 1, workers, m);
+    ck("share_sum");
+}
+void share_mixes(const StageShare& s, const ShareMixing& m, int T, cudaStream_t st) {
+    if (!m.mix) return;
+    k_share_mixes<<<T, SH_THREADS, 0, st>>>(share_mixing(s, m, T, "share_mixes"));
+    ck("share_mixes");
+}
+void share_streams(const StageShare& s, float* R, int T, cudaStream_t st) {
+    need_stage(s, T, "share_streams");
+    need(R, "share_streams: the streams");
+    const int blocks = std::min(80, T * (D / 2) / s.count / SH_THREADS);
+    if (s.count == 2) k_share_streams<2><<<blocks, SH_THREADS, 0, st>>>(s, R, T);
+    else k_share_streams<4><<<blocks, SH_THREADS, 0, st>>>(s, R, T);
+    ck("share_streams");
+}
+
 void dense_rows(const DenseSeg* s, int n, int T, cudaStream_t st, int per_warp) {
     need_rows(T, "dense_rows");
     need(s && n >= 1 && n <= DENSE_SEGS && (per_warp == 0 || per_warp == 1 || per_warp == 2 || per_warp == 4), "dense_rows: its arguments");
@@ -1445,6 +1509,23 @@ void dense_rows(const DenseSeg* s, int n, int T, cudaStream_t st, int per_warp) 
     else if (R == 2) dense_launch<2>(a, blocks, st);
     else dense_launch<4>(a, blocks, st);
     ck("dense_rows");
+}
+void dense_rows_mixing(const DenseSeg* s, int n, int T, const StageShare& share, const ShareMixing& m, cudaStream_t st) {
+    if (!m.mix) return dense_rows(s, n, T, st);
+    need(T >= 1 && T <= MAXT && T <= DR_ROWS && s && n >= 1 && n <= DENSE_SEGS, "dense_rows_mixing: its arguments");
+    const int R = T > 2 ? 4 : 1, block = R * (DR_THREADS / 32);   // (dense_rows' choice for a layer's first projections, 1,800 to 2,900 rows)
+    DenseArgs a{};
+    a.T = T;
+    a.mix = share_mixing(share, m, T, "dense_rows_mixing");
+    int blocks = 0;
+    for (int i = 0; i < DENSE_SEGS; ++i) {
+        a.s[i] = s[std::min(i, n - 1)];
+        if (i < n) blocks += (s[i].rows + block - 1) / block;
+        a.end[i] = blocks;
+    }
+    if (R == 1) dense_launch<1, true>(a, blocks + T, st);
+    else dense_launch<4, true>(a, blocks + T, st);
+    ck("dense_rows_mixing");
 }
 
 void quantize_rows(const float* x, int xs, int n, void* q, int8_t* tq, float* td, int T, cudaStream_t st) {

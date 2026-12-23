@@ -164,6 +164,45 @@ inline int route_jobs_cap(int T, int topk = TOPK) { return T * topk; }
 void route(const RouteW& w, const float* x, const RouteOut& o, const Publish* pub, int T, cudaStream_t st, int nexp = NEXP,
            int topk = TOPK);
 
+// ---------------------------------------------------------------- FNX_DS41_SHARE (ds41_share.cuh): a stage's cards share the hyper-connections and the
+// router, the same bits. Between two sublayers a card holds the streams R of its own N / count columns only; share_streams puts every card's on all of
+// them again, for whatever still wants them whole. Windows of up to MAXT rows, on two or four cards, with FNX_DS41_RING=3 (they use its words).
+//   share_ffn        the attention's output, each card its part y, added up and folded in; the FFN's input on every card; the router and the request
+//   share_sum        the FFN's output added up on its columns' cards; whoever adds the CPU's part does it on those columns alone (share_columns)
+//   share_attention  that folded in, and the attention's input on every card, as split q8 rows alone
+// The mixing numbers of a boundary are made by a later launch, which has to be before the next boundary: by share_sum, by dense_rows or by share_mixes.
+constexpr int SHARE_DOTS = (2 + HC_MIX) / 2;   // words of a share's sums for the mixing numbers
+struct ShareAt {                               // a row's words
+    static constexpr int X = 0, Z = N / 2, DOT = Z + HC_SHARES, LOGIT = DOT + HC_SHARES * SHARE_DOTS, WORDS = LOGIT + NEXP;
+};
+struct StageShare {
+    int card = 0, count = 0, rows = 0, in_rows = 0;                              // rows: the words' room; in_rows: StageRing::pitch
+    unsigned long long *in = nullptr, *words = nullptr, *streams = nullptr;      // StageRing::in; share_words(rows) and share_stream_words(rows), cleared once
+    unsigned long long *peer_in[4] = {}, *peer[4] = {}, *peer_streams[4] = {};   // every card's
+    unsigned *err = nullptr, *bar = nullptr;                                     // StageRing::err; one word, cleared once
+};
+// Rows of a window up to which it pays (ds41_share_test): what the cards tell each other grows with the rows, and four of them have two uplinks. Four cards, a layer's boundaries, sums
+// and router: 96 -> 80 us at one row, 104 -> 90 at two, the same at four, 161 -> 184 at six. Two cards: 88 -> 76, 128 -> 117 at six, the same at twelve
+constexpr int share_rows(int count) { return count > 2 ? 2 : 8; }
+inline size_t share_words(int rows) { return size_t(2) * rows * ShareAt::WORDS; }
+inline size_t share_stream_words(int rows) { return size_t(rows) * (D / 2); }
+struct ShareColumns { int first, count; };
+inline ShareColumns share_columns(const StageShare& s) { return {s.card * (N / s.count), N / s.count}; }
+struct ShareMixing {   // the mixing numbers still to be made of the last FFN boundary (set 0) or attention boundary (1); mix null: none
+    float* mix = nullptr;
+    HcMix m;
+    int set = 0;
+    float eps = 0, hc_eps = 0;
+};
+// w.y: this card's part of the output, not summed; rw: W16; o (with soft) and pub as route()'s
+void share_ffn(const StageShare& s, float* R, const float* mix, const HcWrite& w, const HcMix& m, const HcRead& r, const RouteW& rw, const RouteOut& o,
+               const Publish* pub, int T, float eps, float hc_eps, cudaStream_t st);
+void share_sum(const StageShare& s, float* y, int T, const ShareMixing& before, cudaStream_t st);
+// w.y: summed on this card's columns (null: nothing pending); r: norm, tq, td
+void share_attention(const StageShare& s, float* R, const float* mix, const HcWrite& w, const HcMix& m, const HcRead& r, int T, float eps, float hc_eps, cudaStream_t st);
+void share_mixes(const StageShare& s, const ShareMixing& m, int T, cudaStream_t st);
+void share_streams(const StageShare& s, float* R, int T, cudaStream_t st);
+
 // A guess at the cold experts layer `layer` will ask for, made while the one before it runs: its router (next: its weights, bias
 // and slots) over the rows x that layer routes by. The likeliest first, into page-locked memory the card maps; seq, tag x 64 +
 // layer, is stored last, and the host may find a line half replaced by the next: it guides reading ahead and nothing else. ratio
@@ -241,6 +280,8 @@ struct DenseSeg {
 constexpr int DENSE_SEGS = 6;
 // up to DENSE_SEGS of them in one launch, per_warp (1, 2, 4; 0: by their size) rows a warp: q8s_gemv's bits for each
 void dense_rows(const DenseSeg* s, int n, int T, cudaStream_t st, int per_warp = 0);
+// and in spare blocks of the same launch a boundary's mixing numbers (T <= MAXT)
+void dense_rows_mixing(const DenseSeg* s, int n, int T, const StageShare& share, const ShareMixing& m, cudaStream_t st);
 
 // ---------------------------------------------------------------- q8_1 rows
 // q8_1 rows of n (a multiple of 32) from f32 rows at stride xs (and the split twin when tq is not null; q null: it alone)
