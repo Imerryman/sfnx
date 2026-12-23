@@ -7,7 +7,7 @@
 //                      [--threads N] [--reps N] [--spin-us N] [--gu-split N] [--dn-rows N] [--pf N] [--no-calib]
 //                      [--no-mailbox] [--pack8] [--small-pages] [--warm US] [--chunk ROWS --experts N [--each R] [--mix 0,2]]
 //   bin/cpu_pool_bench --kinds all|GU/DN,...  [--rows 1,2,4,8] [--experts 4] [--slots N] [--nodes 0,1] [--reps N]
-//                      [--threads 17,34] [--gu-split 0,4] [--dn-rows 0,80] [--pf 512,1024]
+//                      [--threads 17,34] [--gu-split 0,4] [--dn-rows 0,80] [--pf 512,1024]   (or --chunk ROWS and its settings)
 //   --nodes: the arena's parts (default: every node this process may take memory from and run on)
 //   --pack8: eight rows' blocks together, as DeepSeek's frozen experts are kept (FNX_DS41_CPU_PACK8)
 //   --chunk ROWS: a bulk read's calls (FNX_DS41_BULK_ROWS) and nothing else: N experts whose rows, R each on the mean, a few with many and
@@ -150,6 +150,15 @@ void rand_bytes(std::vector<uint8_t>& v, size_t blocks, uint32_t& st) {
     }
 }
 
+void bench_chunk(const NumaArena& A, const ExpertShape& s, float lim, const Args& a, int slots);
+double expert_bytes(const NumaArena& A) {   // an expert's of layer 0
+    double bytes = 0;
+    for (int p = 0; p < A.parts(); ++p)
+        for (int m = NumaArena::GATE; m <= NumaArena::DBLK; ++m)
+            if (A.has(m)) bytes += (double) (A.units(p, m) * A.unit_bytes(0, m));
+    return bytes;
+}
+
 // An expert's time by its matrices' kinds: calls of so many experts, each with the same number of rows, from slots so many that no weight is still
 // in a cache when its slot comes round again. MXFP4 first and last: how far apart these two are is what the box's noise can be blamed for.
 void bench_kinds(const ExpertShape& s, float lim, const Args& a, const std::vector<int>& nodes) {
@@ -189,14 +198,15 @@ void bench_kinds(const ExpertShape& s, float lim, const Args& a, const std::vect
                     arms.push_back(po);
                 }
     std::vector<double> first;   // MXFP4's, the first time: [arm, experts, rows]
-    std::printf("ms an expert, median, the tenth best of a hundred, and the median against MXFP4's of the same settings\n%-18s %5s %5s | %7s %5s %7s %5s | %7s",
+    if (!a.chunk) std::printf("ms an expert, median, the tenth best of a hundred, and the median against MXFP4's of the same settings\n%-18s %5s %5s | %7s %5s %7s %5s | %7s",
                 "gate, up / down", "MB", "slots", "threads", "split", "dn rows", "pf", "experts");
-    for (int r : rows) std::printf(" | %10s %-6s", "rows", std::to_string(r).c_str());
+    for (int r : rows)
+        if (!a.chunk) std::printf(" | %10s %-6s", "rows", std::to_string(r).c_str());
     std::printf("\n");
     for (size_t li = 0; li < list.size(); ++li) {
         const LayerKinds& k = list[li];
         const double bytes = s.nb() * (2.0 * (double) iq::gu_unit(k.gu, s.k_in) + (double) iq::dn_unit(k.dn, s.n_out)) + s.ff / iq::BLOCK * (double) iq::d_block(k.dn, s.n_out);
-        const int slots = a.slots ? a.slots : std::max(4 * emax, (int) std::ceil(0.9e9 / bytes));
+        const int slots = a.slots ? a.slots : std::max((a.chunk ? 1 : 4) * emax, (int) std::ceil(0.9e9 / bytes));   // (a chunk's call reads far more than the caches hold)
         AllocOpts o;
         o.pack8 = true;
         if (a.small_pages) o.hugetlb = o.thp = false;
@@ -211,6 +221,11 @@ void bench_kinds(const ExpertShape& s, float lim, const Args& a, const std::vect
                         for (int sl = 1; sl < slots; ++sl) std::memcpy(A.unit(p, 0, m, b, sl), A.unit(p, 0, m, b, 0), A.unit_bytes(0, m));
             });
         for (auto& t : th) t.join();
+        if (a.chunk) {
+            std::printf("\n== %s / %s, %.2f MB an expert, %d slots", iq::name(k.gu), iq::name(k.dn), bytes / 1e6, slots);
+            bench_chunk(A, s, lim, a, slots);
+            continue;
+        }
         size_t at = 0;
         for (const PoolOpts& arm : arms) {
             std::vector<std::vector<double>> got;   // [experts, rows]: ms an expert, p50 and p10
@@ -281,7 +296,7 @@ void bench_chunk(const NumaArena& A, const ExpertShape& s, float lim, const Args
             pin_self(topo.node_cores(A.node(p))[0].cpus[0]);
             out[(size_t) p].assign(rows * s.n_out, 0.0f);
         }).join();
-    const double per_expert = (double) (3 * (size_t) s.ff * s.row_bytes_in());
+    const double per_expert = expert_bytes(A);
     for (int ne : a.experts) {
         // each expert's rows: 1 + an exponential's whole part, the same every time
         uint32_t st = 4242;
