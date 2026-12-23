@@ -1,7 +1,7 @@
 {
   "original_nonce_recovered": false,
   "replacement_nonce": "3d6b7a9c12e84f50a1b2c3d4e5f67890",
-  "tasks_source": "/home/ian/dev/730xd/.scratch/maya-overnight-2026-12-15/code-quality.py",
+  "tasks_source": "code-quality.py",
   "tasks": {
     "intervals": {
       "prompt": "<｜begin▁of▁sentence｜><｜User｜>[request 3d6b7a9c12e84f50a1b2c3d4e5f67890]\nReturn only complete Python code with the requested public names. No Markdown, no explanations. Implement merge_intervals(intervals). Input is a list of integer (start,end) closed intervals. Return sorted merged intervals as a list of tuples; touching endpoints merge. Empty input returns []. A reversed interval raises ValueError. Do not mutate the input.<｜Assistant｜></think>",
@@ -782,7 +782,7 @@
     }
   },
   "long2k": {
-    "source": "/home/ian/dev/730xd/.scratch/maya-overnight-2026-12-15/code-quality.py",
+    "source": "code-quality.py",
     "tokens": 2048,
     "chat_template": false
   }

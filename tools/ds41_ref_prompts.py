@@ -38,7 +38,7 @@ def main():
     env.globals["raise_exception"] = lambda message: (_ for _ in ()).throw(ValueError(message))
     template = env.from_string((a.hf / "chat_template.jinja").read_text())
     rows = [json.loads(line) for line in a.smoke.read_text().splitlines()]
-    manifest = {"original_nonce_recovered": False, "replacement_nonce": a.nonce, "tasks_source": str(a.tasks), "tasks": {}}
+    manifest = {"original_nonce_recovered": False, "replacement_nonce": a.nonce, "tasks_source": a.tasks.name, "tasks": {}}
     a.out.mkdir(parents=True, exist_ok=True)
     for name, task, _ in tasks:
         if name not in ("intervals", "ttl-cache"):
@@ -63,7 +63,7 @@ def main():
         if len(long_ids) != 2048:
             raise ValueError("long-source needs at least 2047 encoded tokens")
         write_prompt(a.out / "ds41_long2k.bin", long_ids)
-        manifest["long2k"] = {"source": str(a.long_source), "tokens": 2048, "chat_template": False}
+        manifest["long2k"] = {"source": a.long_source.name, "tokens": 2048, "chat_template": False}
         print("long2k: 2048 plain-code tokens including BOS")
     (a.out / "ds41_prompts.json").write_text(json.dumps(manifest, indent=2, ensure_ascii=False) + "\n")
 

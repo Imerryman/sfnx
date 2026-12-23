@@ -1,5 +1,5 @@
 #!/bin/bash
-# Targeted reviewer regressions; CPU only, on the authorized remote build runner. Never run on .26.
+# Targeted reviewer regressions; CPU only: run it on a build machine, never beside a serving engine.
 set -euo pipefail
 mkdir -p out/review
 make FNX_MODEL=fnx FNX_NCARD=4 bin/sfnx_server_test bin/pipe_state_test bin/pipe_chan_test bin/ff_split_test bin/kv_layout_test
