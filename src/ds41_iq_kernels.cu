@@ -31,28 +31,46 @@ int block_rows(int rows, int jobs, int least) {
     while (n > least && rows / n * jobs < 320) n /= 2;
     return n;
 }
+// Experiments, for the compact signs (V 1) alone. blocks: six blocks an SM at one row a job, three at more than two. shared: x in shared memory
 template <iq::Kind K, int V>
-void go_gu(const IqArgs& a, int jobs, int cap, cudaStream_t st, bool blocks) {
+void go_gu(const IqArgs& a, int jobs, int cap, cudaStream_t st, bool blocks, bool shared) {
     const int rows = block_rows(2 * a.ffs, jobs, IQ_GU_ROWS);
     const dim3 grid(2 * a.ffs / rows, jobs);
+    if constexpr (V == 1) {
+        if (shared) {
+            switch (cap) {
+                case 1: k_iq_gu<K, 1, V, 4, true><<<grid, IQ_THREADS, iq_gu_smem<K, V>(1, true), st>>>(a, rows); break;
+                case 2: k_iq_gu<K, 2, V, 4, true><<<grid, IQ_THREADS, iq_gu_smem<K, V>(2, true), st>>>(a, rows); break;
+                default: k_iq_gu<K, 4, V, 3, true><<<grid, IQ_THREADS, iq_gu_smem<K, V>(4, true), st>>>(a, rows);
+            }
+            return;
+        }
+        if (blocks && cap != 2) {
+            if (cap == 1) k_iq_gu<K, 1, V, 6><<<grid, IQ_THREADS, iq_gu_smem<K, V>(1), st>>>(a, rows);
+            else k_iq_gu<K, 4, V, 3><<<grid, IQ_THREADS, iq_gu_smem<K, V>(4), st>>>(a, rows);
+            return;
+        }
+    }
     switch (cap) {
-        case 1:
-            if (blocks) k_iq_gu<K, 1, V, 6><<<grid, IQ_THREADS, iq_gu_smem<K, V>(1), st>>>(a, rows); else k_iq_gu<K, 1, V, 4><<<grid, IQ_THREADS, iq_gu_smem<K, V>(1), st>>>(a, rows); break;
-        case 2: k_iq_gu<K, 2, V, 4><<<grid, IQ_THREADS, iq_gu_smem<K, V>(2), st>>>(a, rows); break;
-        default:
-            if (blocks) k_iq_gu<K, 4, V, 3><<<grid, IQ_THREADS, iq_gu_smem<K, V>(4), st>>>(a, rows); else k_iq_gu<K, 4, V, 4><<<grid, IQ_THREADS, iq_gu_smem<K, V>(4), st>>>(a, rows);
+        case 1: k_iq_gu<K, 1, V><<<grid, IQ_THREADS, iq_gu_smem<K, V>(1), st>>>(a, rows); break;
+        case 2: k_iq_gu<K, 2, V><<<grid, IQ_THREADS, iq_gu_smem<K, V>(2), st>>>(a, rows); break;
+        default: k_iq_gu<K, 4, V><<<grid, IQ_THREADS, iq_gu_smem<K, V>(4), st>>>(a, rows);
     }
 }
 template <iq::Kind K, int V, bool H = false>
 void go_dn(const IqArgs& a, int jobs, int cap, int n, cudaStream_t st, bool blocks) {
     const int rows = block_rows(N, jobs, IQ_DN_ROWS), nb = a.ffs / 32;
     const dim3 grid(N / rows, jobs);
+    if constexpr (V == 1 && !H)
+        if (blocks && cap != 2) {
+            if (cap == 1) k_iq_dn<K, 1, V, H, 6><<<grid, IQ_THREADS, iq_dn_smem<K, V>(1, n, nb), st>>>(a, rows);
+            else k_iq_dn<K, 4, V, H, 3><<<grid, IQ_THREADS, iq_dn_smem<K, V>(4, n, nb), st>>>(a, rows);
+            return;
+        }
     switch (cap) {
-        case 1:
-            if (blocks) k_iq_dn<K, 1, V, H, 6><<<grid, IQ_THREADS, iq_dn_smem<K, V>(1, n, nb), st>>>(a, rows); else k_iq_dn<K, 1, V, H, 4><<<grid, IQ_THREADS, iq_dn_smem<K, V>(1, n, nb), st>>>(a, rows); break;
-        case 2: k_iq_dn<K, 2, V, H, 4><<<grid, IQ_THREADS, iq_dn_smem<K, V>(2, n, nb), st>>>(a, rows); break;
-        default:
-            if (blocks) k_iq_dn<K, 4, V, H, 3><<<grid, IQ_THREADS, iq_dn_smem<K, V>(4, n, nb), st>>>(a, rows); else k_iq_dn<K, 4, V, H, 4><<<grid, IQ_THREADS, iq_dn_smem<K, V>(4, n, nb), st>>>(a, rows);
+        case 1: k_iq_dn<K, 1, V, H><<<grid, IQ_THREADS, iq_dn_smem<K, V>(1, n, nb), st>>>(a, rows); break;
+        case 2: k_iq_dn<K, 2, V, H><<<grid, IQ_THREADS, iq_dn_smem<K, V>(2, n, nb), st>>>(a, rows); break;
+        default: k_iq_dn<K, 4, V, H><<<grid, IQ_THREADS, iq_dn_smem<K, V>(4, n, nb), st>>>(a, rows);
     }
 }
 
@@ -67,7 +85,7 @@ void experts_iq(ExpertKinds kinds, const MxExperts& gu, const MxExperts& dn, int
     const int n = std::min(T, JOB_ROWS), cap = n <= 2 ? n : 4, nb = ffs / 32;
     const int v = way & IQ_WORDS ? 0 : way & IQ_ARITH ? 2 : 1;
     const bool in_place = way & IQ_H_IN_PLACE && kinds.dn != iq::Kind::MXFP4;
-    const bool blocks = way & IQ_BLOCKS;   // six blocks an SM at one row a job, three at more than two
+    const bool blocks = way & IQ_BLOCKS, shared = way & IQ_X_SHARED;
     const auto* h = static_cast<const int8_t*>(hq);
     IqArgs a{};
     a.fb0 = fb0, a.ffs = ffs, a.jobs = jobs, a.njobs = njobs, a.x = xq, a.xd = xd, a.gu = gu_f32, a.h = h, a.out = part, a.os = ps, a.once = way & IQ_ONCE;
@@ -75,10 +93,10 @@ void experts_iq(ExpertKinds kinds, const MxExperts& gu, const MxExperts& dn, int
     a.base = static_cast<const char*>(gu.p), a.stride = gu.stride, a.ep = gu.ep;
     switch (kinds.gu) {
         case iq::Kind::MXFP4: experts_split_gu(gu, ffs, jobs, njobs, njobs_cap, xq, xd, gu_f32, T, st); break;
-        case iq::Kind::IQ2_XXS: v == 0 ? go_gu<iq::Kind::IQ2_XXS, 0>(a, njobs_cap, cap, st, blocks) : v == 1 ? go_gu<iq::Kind::IQ2_XXS, 1>(a, njobs_cap, cap, st, blocks) : go_gu<iq::Kind::IQ2_XXS, 2>(a, njobs_cap, cap, st, blocks); break;
-        case iq::Kind::IQ2_XS: v == 0 ? go_gu<iq::Kind::IQ2_XS, 0>(a, njobs_cap, cap, st, blocks) : v == 1 ? go_gu<iq::Kind::IQ2_XS, 1>(a, njobs_cap, cap, st, blocks) : go_gu<iq::Kind::IQ2_XS, 2>(a, njobs_cap, cap, st, blocks); break;
-        case iq::Kind::IQ2_S: v == 0 ? go_gu<iq::Kind::IQ2_S, 0>(a, njobs_cap, cap, st, blocks) : go_gu<iq::Kind::IQ2_S, 1>(a, njobs_cap, cap, st, blocks); break;   // (1 and 2 are the same here)
-        case iq::Kind::IQ3_XXS: go_gu<iq::Kind::IQ3_XXS, 1>(a, njobs_cap, cap, st, blocks); break;   // (and all three here)
+        case iq::Kind::IQ2_XXS: v == 0 ? go_gu<iq::Kind::IQ2_XXS, 0>(a, njobs_cap, cap, st, blocks, shared) : v == 1 ? go_gu<iq::Kind::IQ2_XXS, 1>(a, njobs_cap, cap, st, blocks, shared) : go_gu<iq::Kind::IQ2_XXS, 2>(a, njobs_cap, cap, st, blocks, shared); break;
+        case iq::Kind::IQ2_XS: v == 0 ? go_gu<iq::Kind::IQ2_XS, 0>(a, njobs_cap, cap, st, blocks, shared) : v == 1 ? go_gu<iq::Kind::IQ2_XS, 1>(a, njobs_cap, cap, st, blocks, shared) : go_gu<iq::Kind::IQ2_XS, 2>(a, njobs_cap, cap, st, blocks, shared); break;
+        case iq::Kind::IQ2_S: v == 0 ? go_gu<iq::Kind::IQ2_S, 0>(a, njobs_cap, cap, st, blocks, shared) : go_gu<iq::Kind::IQ2_S, 1>(a, njobs_cap, cap, st, blocks, shared); break;   // (1 and 2 are the same here)
+        case iq::Kind::IQ3_XXS: go_gu<iq::Kind::IQ3_XXS, 1>(a, njobs_cap, cap, st, blocks, shared); break;   // (and all three here)
         default: need(false, std::string("no kernel for gate and up in ") + iq::name(kinds.gu));
     }
     ck("experts_iq: gate and up");
