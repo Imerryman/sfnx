@@ -329,6 +329,8 @@ struct Engine::Pf {
     __half* shh;
     int *topi, *cnt, *jbase, *njobs;
     BigJob *jobs_gu, *jobs_dn;
+    BigJob* djobs = nullptr;          // FNX_PF_DIRECT: a chunk's rows as dense_mma's jobs, made for djobs_rows of them
+    int *dnjobs = nullptr, djobs_rows = 0;
     float *qkvz, *ab, *y32;
     float *gdn_xc, *gdn_sq;           // the recurrent core's conv outputs (rows of ch) and output square sums
     float* gdn_ch;                    // its sub-chunks' state-free parts (gdn_prompt_work_floats)
@@ -421,6 +423,24 @@ static __global__ void k_q6k_f16(const uint8_t* __restrict__ w, int cols, size_t
         out[e] = __float2half(xs_q6k_value(w + (e / cols) * row_bytes + (size_t) (k / 256) * 210, k % 256));
     }
 }
+// FNX_PF_DIRECT=N (0, the default: none): in chunks of N rows or fewer the product itself reads a dense Q8_0 matrix (dense_mma),
+// which is else unpacked to f16 in memory for cuBLAS, at a cost that does not know how few the rows are: 57 rows took 0.5 ms a
+// layer of the last stage's two cards, a fifth of their pass
+int pf_direct_rows() {
+    static const int n = [] {
+        const long long v = env_int("FNX_PF_DIRECT", 0);
+        if (v < 0 || v > 4096) throw std::runtime_error("FNX_PF_DIRECT: 0 (off) to 4096 rows, got " + std::to_string(v));
+        return (int) v;
+    }();
+    return n;
+}
+// out = W . x that way, x C f16 rows of cols; false, nothing done: not a chunk or a matrix for it
+bool pf_direct(Engine::Pf& p, const Q8S& w, int rows, int cols, const __half* x, int C, float* out, int ldo, cudaStream_t s) {
+    if (C > pf_direct_rows() || !w.q || ldo != rows || p.f16acc) return false;
+    if (p.djobs_rows != C) dense_jobs(p.djobs, p.dnjobs, C, s), p.djobs_rows = C;   // in the stream's order, as those that read them
+    dense_mma(w, rows, cols, p.djobs, p.dnjobs, C, reinterpret_cast<const uint16_t*>(x), out, s);
+    return true;
+}
 // out = W . xh for a split-layout Q8_0 matrix (dequantized to f16) or an F16 one (a 16-bit GGUF's, read as it is), xh: C
 // rows of cols as f16 already in p.xh
 void pf_dense_xh(Engine::Pf& p, const DW& dw, int rows, int cols, int C, float* out, int ldo, cudaStream_t s) {
@@ -446,6 +466,7 @@ void pf_dense_xh(Engine::Pf& p, const DW& dw, int rows, int cols, int C, float* 
     const Q8S& w = dw.s;
     if (!w.q) throw std::runtime_error("prefill: a dense matrix neither in the split Q8_0 layout, Q6_K nor F16");
     if (cols % 32 != 0 || (size_t) cols > PF_WH) throw std::runtime_error("prefill: a dense matrix's rows don't fit the f16 staging");
+    if (pf_direct(p, w, rows, cols, p.xh, C, out, ldo, s)) return;
     // in slices of rows that fit the staging buffer (each slice: its rows of out)
     const int slice = (int) std::min<size_t>(rows, PF_WH / cols / 128 * 128);   // whole 128-row tiles
     for (int r0 = 0; r0 < rows; r0 += slice) {
@@ -498,18 +519,22 @@ void pf_hc_read(Engine::Pf& p, float* R, const float* bo, const float* inj_prev,
     const int rows = inj_q8 ? LR + HC : LR;
     // Q8_0 matrices dequantized to f16 in wh; a 16-bit GGUF's f16 ones read as they are (each matrix by its own type)
     const __half* wd = reinterpret_cast<const __half*>(w_down.h);
-    if (!wd) {
-        k_q8s_f16<<<grid_for((size_t) rows * D), 256, 0, s>>>(w_down.q, w_down.d, (size_t) rows * D, p.wh);
-        wd = p.wh;
+    if (wd || !pf_direct(p, w_down, rows, D, p.xh, C, p.lo32, rows, s)) {
+        if (!wd) {
+            k_q8s_f16<<<grid_for((size_t) rows * D), 256, 0, s>>>(w_down.q, w_down.d, (size_t) rows * D, p.wh);
+            wd = p.wh;
+        }
+        pf_gemm(p, wd, rows, D, p.xh, C, p.lo32, rows, s);
     }
-    pf_gemm(p, wd, rows, D, p.xh, C, p.lo32, rows, s);
     k_hcb_lo<<<grid_for((size_t) C * rows), 256, 0, s>>>(p.lo32, C, rows, p.lo16, inject);
     const __half* wu = reinterpret_cast<const __half*>(w_up.h);
-    if (!wu) {
+    const bool upped = !wu && pf_direct(p, w_up, D, LR, p.lo16, C, p.up32, D, s);
+    if (!wu && !upped) {
         k_q8s_f16<<<grid_for((size_t) D * LR), 256, 0, s>>>(w_up.q, w_up.d, (size_t) D * LR, p.wh);
         wu = p.wh;
     }
-    if (p.f16acc) {
+    if (upped) {   // up32 is there
+    } else if (p.f16acc) {
         // pf_gemm's f16 path stages through up32: here up32 is the result, so stage through xh (free once lo is made)
         const __half one = __float2half(1.0f), zero = __float2half(0.0f);
         ckb(cublasGemmEx(p.blas, CUBLAS_OP_T, CUBLAS_OP_N, D, C, LR, &one, wu, CUDA_R_16F, LR, p.lo16, CUDA_R_16F, LR, &zero, p.xh,
@@ -748,6 +773,7 @@ void Engine::prefill_alloc() {
         p->njobs = palloc<int>(2);
         p->jobs_gu = palloc<BigJob>(pf_jobs_);
         p->jobs_dn = palloc<BigJob>(pf_jobs_);
+        if (const int n = pf_direct_rows()) p->djobs = palloc<BigJob>((n + PF_JOB - 1) / PF_JOB), p->dnjobs = palloc<int>(1);
         p->ple_emb = palloc<float>((size_t) pf_c_ * N);
         p->ctl = palloc<int>((size_t) (1 + (pf_c_ / MAXT)) * 2);
         p->ring_sm = env_flag("FNX_PF_RING_SM");
@@ -1410,8 +1436,10 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
                 pf_dense_xh(p, L.sh_gu, 2 * ffs, N, C, p.shg, 2 * ffs, s);   // xh: still the f16 of mixed
                 k_pf_swiglu<<<grid_for((size_t) C * ffs), 256, 0, s>>>(p.shg, ffs, C, p.shh);
                 if (L.sh_down.s.q) {
-                    k_q8s_f16<<<grid_for((size_t) N * ffs), 256, 0, s>>>(L.sh_down.s.q, L.sh_down.s.d, (size_t) N * ffs, p.wh);
-                    pf_gemm(p, p.wh, N, ffs, p.shh, C, p.part + (size_t) P * N, N, s);
+                    if (!pf_direct(p, L.sh_down.s, N, ffs, p.shh, C, p.part + (size_t) P * N, N, s)) {
+                        k_q8s_f16<<<grid_for((size_t) N * ffs), 256, 0, s>>>(L.sh_down.s.q, L.sh_down.s.d, (size_t) N * ffs, p.wh);
+                        pf_gemm(p, p.wh, N, ffs, p.shh, C, p.part + (size_t) P * N, N, s);
+                    }
                 } else {
                     if (L.sh_down.type != T_F16 || L.sh_down.n_out != N || L.sh_down.n_in != ffs)
                         throw std::runtime_error("prefill: the shared expert's down is neither split Q8_0 nor an F16 " + std::to_string(N) +

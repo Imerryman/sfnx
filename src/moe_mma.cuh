@@ -324,6 +324,48 @@ template <> struct MmTile<GGML_TYPE_Q8_0> {
     }
 };
 
+// the engine's dense matrices (Q8S): Q8_0 in two pieces, the int8 values [rows][cols] and a scale per 32 of them. The same f16
+// values as above
+constexpr int MM_Q8S = 1000;   // no ggml type has this number
+template <> struct MmTile<MM_Q8S> {
+    const uint16_t* d;   // MoeW::scale
+    uint4 q[2];
+    uint16_t s;
+    bool live, item;
+    __device__ __forceinline__ void fetch(const char* we, size_t row_a, int nrows, int row0, int k0, int kc) {
+        const int r = threadIdx.x / MM_TPR, u = threadIdx.x % MM_TPR, row = row0 + r;
+        item = u * 32 < kc;
+        live = item && row < nrows;
+        if (live) {
+            const uint4* b = reinterpret_cast<const uint4*>(we + (size_t) row * row_a + k0 + u * 32);
+            q[0] = b[0], q[1] = b[1];
+            s = d[(size_t) row * (row_a / 32) + k0 / 32 + u];
+        }
+    }
+    __device__ __forceinline__ void put(int, int kc, __half* sw) const {
+        if (!item) return;
+        const int r = threadIdx.x / MM_TPR, u = threadIdx.x % MM_TPR;
+        __half2 y[16];
+        if (live) {
+            const __half2 scale = __half2half2(__ushort_as_half(s));
+            const __half2 k = __half2half2(__ushort_as_half(0x6480));   // 1152
+            const uint32_t w[8] = {q[0].x, q[0].y, q[0].z, q[0].w, q[1].x, q[1].y, q[1].z, q[1].w};
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                __half2 x0, x1;
+                mm_bytes_h2(w[i] ^ 0x80808080u, k, x0, x1);
+                y[2 * i] = __hmul2(x0, scale);
+                y[2 * i + 1] = __hmul2(x1, scale);
+            }
+        } else {
+#pragma unroll
+            for (int l = 0; l < 16; ++l) y[l] = __float2half2_rn(0.f);
+        }
+        mm_store8(sw + r * MM_LD + u * 32, y);
+        mm_store8(sw + r * MM_LD + u * 32 + 16, y + 8);
+    }
+};
+
 // The i-quants and the other 32-wide down types of Unsloth's UD-IQ4_XS (src/xs_units.hpp's decoders): each value made
 // in f32 as llama.cpp's CUDA dequantize_iq3_xxs / iq2_s / iq4_xs / iq4_nl / q5_0 / q2_0 make it for the cuBLAS product,
 // rounded once to f16. A thread's 32 columns are 32-value sub-block c = (k0 % 256) / 32 + u of a 256-value block, or
@@ -519,6 +561,10 @@ __global__ void __launch_bounds__(MM_THREADS) k_moe_mma(MoeW w, const BigJob* __
             for (int j = 0; j < 8; ++j) acc[a][b][j] = 0.f;
     const char* we = moe_expert(w, jb.w);
     MmTile<TYPE> wt[NP];
+    if constexpr (TYPE == MM_Q8S) {
+#pragma unroll
+        for (int p = 0; p < NP; ++p) wt[p].d = w.scale;
+    }
     MmX xt;
     xt.rows(jb, nt);
 #pragma unroll

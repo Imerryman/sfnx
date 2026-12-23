@@ -4,7 +4,7 @@
 // checked on sampled outputs against a host product of the f16-rounded weights and activations (in double). Then the
 // tensor-core ones with their short jobs in a launch of their own (JobSize): the same bits, and the time. Each size twice,
 // the experts equally likely and then the few likelier than the many (1 / (rank + 8)), as real routing has it.
-//   make bin/moe_mma_bench && bin/moe_mma_bench [C...]      FNX_BENCH_FF: the card's slice of FF (default 160: four cards)
+//   make bin/moe_mma_bench && bin/moe_mma_bench [C... | dense]      FNX_BENCH_FF: the card's slice of FF (default 160: four cards)
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
@@ -15,6 +15,7 @@
 #include <cstring>
 #include <functional>
 #include <random>
+#include <tuple>
 #include <vector>
 
 #include "../src/kernels.hpp"
@@ -114,7 +115,69 @@ static Experts make_experts(std::mt19937& rng, uint32_t type, int rows, int cols
     return e;
 }
 
+// `moe_mma_bench dense`: a chunk's dense products straight from the split Q8_0 weights (dense_mma), Flash-Next's matrices as four
+// cards and as two hold them, for a few rows and for many: every output against the product in double of the same f16 weights and
+// activations, and the time. Exit 1 past what adding thousands of products in fp32 can cost
+static int dense() {
+    cudaSetDevice(0);
+    std::mt19937 rng(3);
+    std::normal_distribution<float> nd(0.f, 1.f);
+    int bad = 0;
+    for (auto [rows, cols, label] : {std::tuple{LR + HC, D, "hc down"}, std::tuple{D, LR, "hc up"}, std::tuple{3328, N, "qkvz, 4 cards"}, std::tuple{6656, N, "qkvz, 2 cards"},
+                                     std::tuple{N, 1536, "ssm_out, 4 cards"}, std::tuple{320, N, "shared gate|up"}, std::tuple{N, 160, "shared down"}}) {
+        const size_t n = (size_t) rows * cols;
+        std::vector<int8_t> q(n);
+        std::vector<uint16_t> d(n / 32);
+        for (int8_t& v : q) v = (int8_t) ((int) (rng() % 255) - 127);
+        for (uint16_t& v : d) v = (uint16_t) (0x1000 + rng() % 0x800);   // fp16, about 5e-4 to 2e-3
+        Q8S w;
+        cudaMalloc(&w.q, n), cudaMalloc(&w.d, n / 32 * 2);
+        cudaMemcpy(w.q, q.data(), n, cudaMemcpyHostToDevice), cudaMemcpy(w.d, d.data(), n / 32 * 2, cudaMemcpyHostToDevice);
+        const auto weight = [&](size_t r, size_t c) {   // as the engine unpacks it: the product rounded to fp16
+            __half h;
+            const uint16_t u = d[(r * (size_t) cols + c) / 32];
+            std::memcpy(&h, &u, 2);
+            return (double) __half2float(__float2half(__half2float(h) * (float) q[r * (size_t) cols + c]));
+        };
+        std::printf("%-17s %5d x %5d:", label, rows, cols);
+        double worst = 0;
+        for (const int C : {1, 16, 57, 64, 65, 194, 512, 1000}) {
+            std::vector<__half> x((size_t) C * cols);
+            for (__half& v : x) v = __float2half(nd(rng));
+            __half* dx;
+            float* out;
+            BigJob* jobs;
+            int* nj;
+            cudaMalloc(&dx, x.size() * 2), cudaMalloc(&out, (size_t) C * rows * 4), cudaMalloc(&jobs, (size_t) (C / PF_JOB + 1) * sizeof(BigJob)), cudaMalloc(&nj, 4);
+            cudaMemcpy(dx, x.data(), x.size() * 2, cudaMemcpyHostToDevice), cudaMemset(out, 0x7f, (size_t) C * rows * 4);
+            dense_jobs(jobs, nj, C, nullptr);
+            const float ms = time_ms([&] { dense_mma(w, rows, cols, jobs, nj, C, reinterpret_cast<const uint16_t*>(dx), out, nullptr); });
+            std::vector<float> got((size_t) C * rows);
+            if (cudaMemcpy(got.data(), out, got.size() * 4, cudaMemcpyDeviceToHost) != cudaSuccess) return std::printf(" %s\n", cudaGetErrorString(cudaGetLastError())), 1;
+            for (int k = 0; k < 400; ++k) {   // outputs all over, the last row and the last token among them
+                const size_t t = k % 5 ? rng() % (size_t) C : (size_t) C - 1, r = k % 3 ? rng() % (size_t) rows : (size_t) rows - 1;
+                double sum = 0, size = 0;
+                for (size_t c = 0; c < (size_t) cols; ++c) {
+                    const double p = weight(r, c) * (double) __half2float(x[t * (size_t) cols + c]);
+                    sum += p, size += std::fabs(p);
+                }
+                worst = std::max(worst, std::fabs((double) got[t * (size_t) rows + r] - sum) / size);
+            }
+            bool all = true;   // every output written
+            for (const float v : got) all = all && std::fabs(v) < 1e6f;
+            bad += !all;
+            std::printf("  %d: %.1f us%s", C, 1e3 * ms, all ? "" : " NOT ALL WRITTEN");
+            cudaFree(dx), cudaFree(out), cudaFree(jobs), cudaFree(nj);
+        }
+        std::printf("; off by %.1e of the summed sizes at most%s\n", worst, worst > 1e-6 ? " (WRONG)" : "");
+        bad += worst > 1e-6;
+        cudaFree(w.q), cudaFree(w.d);
+    }
+    return bad ? 1 : 0;
+}
+
 int main(int argc, char** argv) {
+    if (argc > 1 && !std::strcmp(argv[1], "dense")) return dense();
     std::vector<int> sizes;
     for (int i = 1; i < argc; ++i) sizes.push_back(std::atoi(argv[i]));
     if (sizes.empty()) sizes = {512, 1024, 2048};

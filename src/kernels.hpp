@@ -373,6 +373,10 @@ void moe_down_big(const DW& A, size_t sa, const BigJob* jobs, const int* njobs, 
 void moe_gate_up_mma(const DW& A, size_t sa, const BigJob* jobs, const int* njobs, int njobs_cap, const uint16_t* xh, float* gu, void* st, bool short_jobs = false);
 void swiglu_h16(const float* gu, int ffs, int P, uint16_t* h16, void* st);
 void moe_down_mma(const DW& A, size_t sa, const BigJob* jobs, const int* njobs, int njobs_cap, const uint16_t* h16, float* part, void* st, bool short_jobs = false);
+// out [C][rows] = W . x of a dense Q8_0 matrix [rows][cols] by the same kernel, straight from the int8 weights: x C f16 rows of
+// cols, jobs and njobs dense_jobs' for C. A job reads the whole matrix, so it is for chunks of a few of them
+void dense_jobs(BigJob* jobs, int* njobs, int C, void* st);
+void dense_mma(const Q8S& w, int rows, int cols, const BigJob* jobs, const int* njobs, int C, const uint16_t* xh, float* out, void* st);
 // a decode window's layer with an ExpertCache (model.hpp): the experts router_route's plan listed copied in from RAM to
 // their new slots by a grid of the SMs (wide 16-byte reads; the MoE kernels' own reads over the link are latency-bound).
 // With jobs, the plan runs here first, a launch of its own (when router_route did not plan)

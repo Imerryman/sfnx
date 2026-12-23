@@ -72,7 +72,26 @@ void moe_mma(const DW& A, size_t sa, const BigJob* jobs, const int* njobs, int n
     }
     ck_launch("moe_mma");
 }
+// a chunk's C rows as jobs of the one matrix, PF_JOB rows each, the last with what is left
+__global__ void k_dense_jobs(BigJob* __restrict__ jobs, int* __restrict__ njobs, int C) {
+    const int j = blockIdx.x, i = threadIdx.x;
+    jobs[j].y[i] = jobs[j].out[i] = j * PF_JOB + i;   // those past the last job's n are never read
+    if (i) return;
+    jobs[j].w = 0;
+    jobs[j].n = min(PF_JOB, C - j * PF_JOB);
+    if (j == 0) *njobs = (C + PF_JOB - 1) / PF_JOB;
+}
 }  // namespace
+void dense_jobs(BigJob* jobs, int* njobs, int C, void* st) {
+    k_dense_jobs<<<(C + PF_JOB - 1) / PF_JOB, PF_JOB, 0, (cudaStream_t) st>>>(jobs, njobs, C);
+    ck_launch("dense_jobs");
+}
+void dense_mma(const Q8S& w, int rows, int cols, const BigJob* jobs, const int* njobs, int C, const uint16_t* xh, float* out, void* st) {
+    if (!w.q || !w.d || cols % 32 || C < 1) throw std::runtime_error("dense_mma: a split Q8_0 matrix, its columns in units of 32, and a row or more");
+    const MoeW m{(const char*) w.q, 0, (size_t) cols, rows, cols, nullptr, w.d};
+    mma_launch<MM_Q8S>(m, jobs, njobs, (C + PF_JOB - 1) / PF_JOB, reinterpret_cast<const __half*>(xh), out, (cudaStream_t) st);
+    ck_launch("dense_mma");
+}
 void moe_gate_up_mma(const DW& A, size_t sa, const BigJob* jobs, const int* njobs, int njobs_cap, const uint16_t* xh, float* gu, void* st, bool short_jobs) {
     moe_mma(A, sa, jobs, njobs, njobs_cap, reinterpret_cast<const __half*>(xh), gu, st, short_jobs);
 }
