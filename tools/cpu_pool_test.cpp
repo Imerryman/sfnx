@@ -2055,6 +2055,40 @@ void test_pool_refuse(const Model& M, NumaArena& A, const std::vector<TB>& bs, c
     }
 }
 
+// An expert's rows are computed MB_ENT_ROWS at a time. Two windows ask for one expert with all of theirs and one to three rows: the last pass is then one
+// of few rows, which reads another form of them than the first (iqk::FEW). In a new pool each time, where nothing is left of these rows from before
+void test_last_rows(const Model& M, const NumaArena& A) {
+    const size_t no = (size_t) M.s.n_out;
+    Rng r(97);
+    int bad = 0;
+    for (int l = 0; l < M.layers; ++l) {
+        const int more = 1 + (l + A.parts()) % 3;
+        TB two[2] = {make_batch(M, r, l, MB_ROWS, {MB_ROWS}, "all rows"), make_batch(M, r, l, more, {more}, "a few")};
+        two[1].ent[0].expert = two[0].ent[0].expert, two[1].slot[0] = two[0].slot[0];
+        PoolOpts po;
+        po.threads = 2, po.max_batches = 2;
+        CpuPool pool(A, po);
+        Batch b[2];
+        Out got[2];
+        for (int i = 0; i < 2; ++i) {
+            got[i].v.resize((size_t) A.parts() * MB_ROWS * no);
+            for (float& v : got[i].v) std::memcpy(&v, &SENTINEL, 4);
+            b[i].layer = l, b[i].lim = M.lim, b[i].nrows = two[i].T, b[i].xq = two[i].xq.data(), b[i].xq_row = (size_t) M.s.kb() * 36;
+            b[i].ent = two[i].ent.data(), b[i].slot = two[i].slot.data(), b[i].nent = 1, b[i].out_stride = no;
+            for (int p = 0; p < A.parts(); ++p) b[i].out[p] = got[i].v.data() + (size_t) p * MB_ROWS * no;
+        }
+        uint32_t masks[2];
+        pool.run(b, 2, masks);
+        for (int i = 0; i < 2; ++i) {
+            std::string why;
+            got[i].mask = masks[i];
+            if (!compare(got[i], reference(M, A, two[i]), A.parts(), no, why) && bad++ < 3)
+                fail("i-quant layer " + std::to_string(l) + ", an expert of " + std::to_string(MB_ROWS + more) + " rows, window " + std::to_string(i) + ": " + why);
+        }
+    }
+    if (!bad) ok("i-quant layers, " + std::to_string(A.parts()) + " part(s): experts of 33 to 35 rows bit for bit");
+}
+
 // Every layer another pair of kinds: what the pool computes with src/cpu_iq.inc's kernels, on the parts' own FF blocks (the cut of two parts
 // falls inside a block of down's scales), at every thread count, split and entry order
 void test_iq(int node) {
@@ -2089,6 +2123,7 @@ void test_iq(int node) {
             for (float v : o.v) all += v != 0, some += std::isfinite(v) && v != 0;
         if (some != all || all < 1000) fail("i-quant layers: the reference has values that are not finite, or next to none");
         test_batches(M, *A, bs, want, parts == 1 ? std::vector<int>{1, 2, 4, 9} : std::vector<int>{1, 3, 5});
+        test_last_rows(M, *A);
         if (parts == 2) test_back_to_back(M, *A, bs, want, 400);   // (what a call left behind must not count for the next: iqk::READY)
         test_joint(M, *A, bs, want, 60);
         test_warm(M, *A, bs, want, 200);
