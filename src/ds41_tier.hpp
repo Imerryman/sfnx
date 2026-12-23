@@ -21,6 +21,10 @@ size_t pool_mailbox_bytes(const Runtime&);
 size_t pool_locked_bytes(const Runtime&);   // of the cold experts' RAM, page-locked for the cards (FNX_DS41_PIN)
 void pool_attach(CardBuf&);
 Publish pool_publish(CardBuf&, int layer);
+// FNX_DS41_CEILING (src/ds41_ceiling.hpp): a card's tables with a resident's weights for the experts that count as on the cards, before they are
+// uploaded, the first card's first; and behind the router the jobs that compute them
+void ceiling_tables(Runtime&, int card, const std::vector<int>& slot_of, std::vector<const char*>& gu, std::vector<const char*>& down);
+void ceiling_jobs(CardBuf&, int layer, int rows);
 void pool_record(CardBuf&, int layer, int rows);
 // Waits for the CPU's answer and adds it to the card's experts: on the stage's lead, before the ring sum, or with
 // FNX_DS41_SUM_FIRST on every card of the stage, after it.

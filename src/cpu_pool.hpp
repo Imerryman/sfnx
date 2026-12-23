@@ -204,6 +204,7 @@ struct SvcOpts {
     // CpuPool::warm), `idle` at every poll that finds none.
     std::function<void(uint32_t seq, int layer, const MbEnt* ent, int nent)> after;
     std::function<void()> idle;
+    std::function<uint32_t(const Batch&, CpuPool::Last*)> run;   // a lab's (src/ds41_ceiling.hpp): in place of CpuPool::run for a request
 };
 class MbService {
 public:

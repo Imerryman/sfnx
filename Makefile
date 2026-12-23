@@ -190,7 +190,7 @@ bin/ds41_admission_graph_test: build/tool_ds41_admission_graph_test.o
 # ---- ds41 WP7 end
 # ds41 WP9: shared dense projections and sampler, independent of the model load.
 DS41_GOALS += bin/ds41_dense_test bin/ds41_ring_test bin/topk_test
-DS41_GOALS += bin/ds41_ref bin/ds41_ref_test bin/cpu_pool_test bin/cpu_pool_bench bin/iq_units_test
+DS41_GOALS += bin/ds41_ref bin/ds41_ref_test bin/cpu_pool_test bin/cpu_pool_bench bin/iq_units_test bin/ds41_ceiling_test
 DS41_GOALS += bin/fnx_run bin/sfnx bin/sample_test bin/block_source_test bin/ds41_session_test
 $(if $(and $(filter 0,$(FNX_DS41)),$(filter bin/ds41_dense_test bin/ds41_ring_test,$(MAKECMDGOALS))),$(error ds41 engine checks: make FNX_MODEL=ds41))
 bin/ds41_ring_test: build/tool_ds41_ring_test.o build/peer_probe.o
@@ -315,6 +315,8 @@ bin/cpu_pool_test: tools/cpu_pool_test.cpp $(CPU_POOL_DEP) build/ggml_quants_ref
 # the i-quant experts' layout (src/iq_units.hpp) against ggml's own decoders, on the CPU alone; with a model file its experts too
 bin/iq_units_test: tools/iq_units_test.cpp src/iq_units.hpp src/xs_units.hpp src/numa_arena.cpp src/numa_arena.hpp src/gguf.cpp src/gguf.hpp build/ggml_quants_ref.o build/model
 	mkdir -p bin && g++-14 -O2 -std=c++17 -Wall -Wextra -mfma -mf16c -ffp-contract=off -pthread $(MODEL_DEFS) -I$(GG)/include -I$(GG)/src -o $@ tools/iq_units_test.cpp src/gguf.cpp src/numa_arena.cpp build/ggml_quants_ref.o -lm
+bin/ds41_ceiling_test: tools/ds41_ceiling_test.cpp src/ds41_ceiling.hpp src/ds41_model.hpp $(CPU_POOL_DEP) build/model
+	mkdir -p bin && g++-14 $(CPU_POOL_FLAGS) $(MODEL_DEFS) -o $@ tools/ds41_ceiling_test.cpp src/cpu_pool.cpp src/numa_arena.cpp
 bin/cpu_pool_bench: tools/cpu_pool_bench.cpp $(CPU_POOL_DEP)
 	mkdir -p bin && g++-14 $(CPU_POOL_FLAGS) -o $@ tools/cpu_pool_bench.cpp src/cpu_pool.cpp src/numa_arena.cpp
 # ---- end ds41 (WP3)

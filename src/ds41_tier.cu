@@ -6,6 +6,7 @@
 #include "ds41_phase_report.hpp"
 #include "ds41_migration_cuda.cuh"
 #include "ds41_adapt.hpp"
+#include "ds41_ceiling.hpp"
 #include "ds41_guess.hpp"
 #include "cpu_pool.hpp"
 #include "expert_tier.hpp"
@@ -205,6 +206,19 @@ __global__ void k_expert_flips(ExpertFlips f, int* slot_of, const char** gu, con
     slot_of[r.in] = r.slot, gu[r.in] = r.gu, down[r.in] = r.down;
     slot_of[r.out] = -1, gu[r.out] = nullptr, down[r.out] = nullptr;
 }
+__global__ void k_stand_ins(const int* topi, const int* slot_of, const char* const* ep, Job* jobs, int* njobs, int picks) {
+    __shared__ StandIns s;
+    const int p = threadIdx.x;
+    if (!p) s.before = *njobs;
+    s.find(p, picks, topi, slot_of, ep);
+    __syncthreads();
+    s.count(p, picks);
+    __syncthreads();
+    s.number(p, picks, JOB_ROWS);
+    __syncthreads();
+    s.write(p, picks, JOB_ROWS, jobs);
+    if (!p) *njobs = s.jobs(picks, JOB_ROWS);
+}
 }  // namespace
 
 std::vector<ExpertId> pool_rank(const Plan& p) {
@@ -273,6 +287,7 @@ struct CpuTier {
     std::atomic<int> hint{0};             // the present Engine's
     std::array<Hint, NL> hinted{};        // the service's: the last one it read, by layer
     HintScore score;
+    std::unique_ptr<Ceiling> ceiling;     // FNX_DS41_CEILING at the load
     bool pinned = false;                  // the arena is page-locked for every card
     explicit CpuTier(Runtime& r):rt(r){}
     // About 190 GB on six cards. Refused, prompts are still read: those experts stay on the CPU.
@@ -393,6 +408,7 @@ std::shared_ptr<CpuTier> pool_load(Runtime& rt,const Gguf& g,bool pack8){
         const int most = p->warm.load(std::memory_order_relaxed);
         if (!most || layer >= p->rt.plan.model.stages.back().hi) return;
         const auto slot = [&](int x) {
+            if (x < NEXP && p->ceiling && p->ceiling->resident_for(layer, x) >= 0) return -1;
             return x < NEXP && !p->in_vram[size_t(layer) * NEXP + size_t(x)].load(std::memory_order_relaxed) ? p->arena->slot_of(layer, x) : -1;
         };
         int e[2 * cpu::CpuPool::WARM_MAX], n = 0;
@@ -452,7 +468,43 @@ std::shared_ptr<CpuTier> pool_load(Runtime& rt,const Gguf& g,bool pack8){
         }
         std::fputc('\n', p->request_log);
     };
+    if (std::getenv("FNX_DS41_CEILING")) {
+        t->ceiling = std::make_unique<Ceiling>();
+        t->so.run = [p = t.get()](const cpu::Batch& b, cpu::CpuPool::Last* dispatch) { return p->ceiling->run(*p->pool, b, dispatch); };
+    }
     t->start();return t;
+}
+void ceiling_tables(Runtime& rt, int card, const std::vector<int>& slot_of, std::vector<const char*>& gu, std::vector<const char*>& down) {
+    const char* text = std::getenv("FNX_DS41_CEILING");
+    const std::string setting = text ? text : "";
+    const bool on = !setting.empty() && setting != "off";
+    auto& t = *rt.cpu_tier;
+    if (!t.ceiling) {
+        if (on) throw std::runtime_error("FNX_DS41_CEILING: the Model was loaded without it");
+        return;
+    }
+    if (!card) {
+        if (on && env_int("FNX_DS41_ADAPT", 0)) throw std::runtime_error("FNX_DS41_CEILING: experts that stay (FNX_DS41_ADAPT=0)");
+        t.ceiling->begin(setting, rt.plan.model.stages, rt.plan.resident, pool_rank(rt.plan.model));
+        std::fprintf(stderr, "%s\n", t.ceiling->said().c_str());
+    }
+    const auto& st = rt.plan.model.stages[size_t(rt.plan.model.cards[size_t(card)].stage)];
+    const auto& experts = rt.loader->cards[size_t(card)].experts;
+    for (int l = st.lo; l < st.hi; ++l)
+        for (int e = 0; e < NEXP; ++e) {
+            const int r = t.ceiling->resident_for(l, e);
+            if (r < 0) continue;
+            const int slot = slot_of.at(size_t(l) * NEXP + size_t(r)), at = l * NEXP + e;
+            if (slot < 0 || slot_of[size_t(at)] >= 0) throw std::logic_error("FNX_DS41_CEILING: a stand-in that is not there, or for one that is");
+            gu.at(size_t(at)) = static_cast<const char*>(experts.at(size_t(slot)).gu), down.at(size_t(at)) = static_cast<const char*>(experts.at(size_t(slot)).down);
+        }
+}
+void ceiling_jobs(CardBuf& b, int l, int T) {
+    const auto& tier = b.runtime->cpu_tier;
+    if (!tier || !tier->ceiling || tier->ceiling->mode() != Ceiling::Mode::stand_in) return;
+    if (T * TOPK > StandIns::MOST) throw std::logic_error("FNX_DS41_CEILING: a window of " + std::to_string(T) + " rows");
+    k_stand_ins<<<1, StandIns::MOST, 0, b.st>>>(b.topi, b.ec.slot_of + l * NEXP, b.ec.ep_gu + l * NEXP, b.jobs, b.njobs, T * TOPK);
+    ck(cudaGetLastError(), "the stand-ins' jobs");
 }
 size_t pool_mailbox_bytes(const Runtime& rt){size_t bytes=0;if(rt.cpu_tier)for(const auto& s:rt.cpu_tier->stage)bytes+=s.L.bytes();return bytes;}
 size_t pool_locked_bytes(const Runtime& rt) {
@@ -720,6 +772,7 @@ std::string pool_stats(Runtime& rt, bool delta) {
         for (int k : {1, 2, 3, 4, 6, 8}) line += " right" + std::to_string(k) + "=" + std::to_string(sc.right[k - 1]);
     }
     if (t.warm) line += "\nds41_warm_v1 experts=" + std::to_string(t.warm.load()) + " read_mib=" + std::to_string(t.pool->warmed() >> 20);
+    if (t.ceiling) line += "\n" + t.ceiling->report();
     if (t.residency) {
         const auto& s = t.residency->stats();
         char text[160];
