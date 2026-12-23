@@ -18,6 +18,9 @@
 #ifndef FNX_FLASH
 #define FNX_FLASH 0   // 1: Mistral 5 Flash's sizes (flash.mk)
 #endif
+#ifndef FNX_FLASH_BLOCKS
+#define FNX_FLASH_BLOCKS 52   // 5: the test model tools/gguf_cut.py cuts, blocks 0-4 and the draft block
+#endif
 
 #include <cstddef>
 #include <cstdint>
@@ -37,7 +40,7 @@ namespace fnx::nano {
 // three rules of its own. The router's bias is added to the logits, not to their sigmoids; the GDP decay's exponent has
 // a lower bound; the draft block's routed path reads what its shared expert reads (it has no ffn_pre_exp_norm)
 constexpr const char* NAME = "Flash";
-constexpr int NBLOCK = 52;
+constexpr int NBLOCK = FNX_FLASH_BLOCKS;
 constexpr int N = 5632, NSTREAM = 3, VOCAB = 262144;
 constexpr int NEXP = 512, TOPK = 10, LAT = 1536, FFE = 7168, FFD = 22528;
 constexpr int GH = 40, GK = 128, GV = 64, GR = 3, GCONV = 4;

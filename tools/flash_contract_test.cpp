@@ -8,6 +8,7 @@
 #include <cstdio>
 #include <cstring>
 #include <functional>
+#include <iterator>
 #include <stdexcept>
 #include <string>
 
@@ -101,6 +102,22 @@ int main() {
         broken("Nano's latent width", [](Layout& m, Layout&) { m.tensors["blk.9.ffn_latent_down.weight"].ne[1] = 768; }, "blk.9.ffn_latent_down.weight is [5632, 768], want [5632, 1536]");
         broken("Q4_K experts", [](Layout& m, Layout&) { m.tensors["blk.4.ffn_up_exps.weight"].type = T_Q4_K; }, "blk.4.ffn_up_exps.weight is Q4_K, want MXFP4");
         broken("a draft file of other blocks", [&](Layout&, Layout& d) { d.arrays[K + "attention.head_count_kv"][2] = 1; }, "attention.head_count_kv: block 2 differs");
+        {   // the five-block test model tools/gguf_cut.py makes: the draft block inside, as block 5. This build's blocks are not compared with it
+            Layout c = go;
+            for (auto it = c.tensors.begin(); it != c.tensors.end();)
+                it = it->first.rfind("blk.", 0) == 0 && std::stoi(it->first.substr(4)) >= 5 ? c.tensors.erase(it) : std::next(it);
+            for (const auto& [n, t] : dr.tensors)
+                if (n.rfind("blk.52.", 0) == 0) c.tensors["blk.5." + n.substr(7)] = t;
+            for (const char* k : {"attention.head_count_kv", "feed_forward_length", "expert_feed_forward_length"}) {
+                const std::vector<int64_t>& v = dr.arrays.at(K + k);
+                std::vector<int64_t> w(v.begin(), v.begin() + 5);
+                w.push_back(v.back());
+                c.arrays[K + k] = w;
+            }
+            c.ints[K + "block_count"] = 6, c.ints[K + "nextn_predict_layers"] = 1, c.keys.insert(K + "nextn_predict_layers");
+            const Plan p = plan(c, nullptr, 4);
+            if (p.pattern() != "G-G-G.AEGE" || p.draft != Draft::MAIN || p.draft_block != 5) failed("the five-block model: " + p.pattern());
+        }
         const Layout nano = read_layout(DIR + "nano-layout/ggml-org-MXFP4.txt");
         refused("Nano's file", nano, nullptr, "flash: the GGUF is not the Flash the engine is written for");
         small_values();
