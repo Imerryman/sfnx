@@ -522,13 +522,16 @@ class OwedLanes(tp.FakeEngineCase):
     """A lane with the part read of a request that gave way is nobody else's in the engine until that request is back, or BGONE says that it is not coming.
     A request that forgets to say so leaves a lane that no prompt gets."""
 
+    def shorter_one_waits(self):
+        self.start(2, more=["--nosolo", "--pace", "0.02", "--log-done"])
+        with self.engine.slot_cv:
+            self.engine.wait_lens.append([[0] * 100, object(), (), 0, time.monotonic()])
+            self.engine.waiting += 1
+
     def gives_way(self, text=b"x" * 4000):
         """A long read that has a shorter one waiting (the test itself): -> its thread, its cancel event. Nobody has the control lines."""
-        self.start(2, more=["--nosolo", "--pace", "0.02", "--log-done"])
+        self.shorter_one_waits()
         e, gone = self.engine, threading.Event()
-        with e.slot_cv:
-            e.wait_lens.append([[0] * 100, object(), (), 0, time.monotonic()])
-            e.waiting += 1
         read = threading.Thread(target=lambda: list(e.generate(list(text), 60, {}, gone)))
         read.start()
         return read, gone
@@ -549,7 +552,8 @@ class OwedLanes(tp.FakeEngineCase):
         self.assertTrue(self.engine.slot_busy[slot])
         gone.set()
         read.join(20)
-        self.until(lambda: self.logged()[-1] == ["GONE", str(slot)])
+        self.until(lambda: self.logged()[-1][0] == "GONE")
+        self.assertEqual(self.logged()[-1], ["GONE", str(slot), "1"])   # (under the number it gave way with)
         self.assertEqual((self.engine.slot_owed, any(self.engine.slot_busy)), ({}, False))
 
     def test_one_that_goes_in_the_moment_it_gives_way(self):
@@ -571,12 +575,30 @@ class OwedLanes(tp.FakeEngineCase):
             read.join(20)
             self.until(lambda: self.logged()[-1][0] == "GONE")
             self.assertEqual([x[0] for x in self.logged()], ["BGEN", "YIELD", "GONE"])
+            self.assertEqual(self.logged()[-1][1:], ["0", "1"])
             self.assertEqual((self.engine.slot_owed, any(self.engine.slot_busy)), ({}, False))
             with self.engine.slot_cv:
                 self.engine.wait_lens.clear()
                 self.engine.waiting = 0
             self.assertTrue([t for t in self.engine.generate(list(b"another"), 60, {}, threading.Event()) if t is not None])
         self.assertEqual(len(turns), 2, "the next request waited for a second turn")
+
+    def test_one_whose_reader_leaves_before_it_gives_way(self):
+        """The stream is closed when the way has been asked for: what the engine still says of it, YIELDED too, is read without anybody."""
+        self.shorter_one_waits()
+        send, sent = StrataEngine._send, []
+
+        def note(e, text):
+            sent.append(text.split()[0])
+            send(e, text)
+        with mock.patch.object(StrataEngine, "_send", note):
+            stream = self.engine.generate(list(b"x" * 4000), 60, {}, threading.Event())
+            while "BYIELD" not in sent:
+                next(stream)
+            stream.close()
+        self.until(lambda: self.logged()[-1][0] == "GONE")
+        self.assertEqual(self.logged()[-1], ["GONE", "0", "1"])
+        self.assertEqual((self.engine.slot_owed, any(self.engine.slot_busy)), ({}, False))
 
     def comes_back(self):
         """The shorter one is through."""

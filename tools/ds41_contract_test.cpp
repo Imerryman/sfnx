@@ -1567,12 +1567,12 @@ void copy_lists() {
     expect(fault({-1}, 3, 8) && fault({most + 1}, 3, 1 << 20), "a length that no window has");
     expect(fault({2, first, last}, 3, 1), "more than the ring holds");
     expect(fault({2, first, last + 1}, 3, 8) && fault({1, first - 1}, 3, 8), "an expert of another layer");
-    // and a Model whose lists nobody looks at is not loaded: its cold experts all page-locked, and no CPU pool
+    // and a Model whose lists nobody looks at is not loaded: its cold experts all page-locked, and no CPU pool. (Eight cards have none without the pool, whatever the backing.)
     for (const auto& [backing, answer] : {std::pair{"ring", 0}, {"full", 1}})
         expect(apart({{"FNX_DS41_COLD", "copy"}, {"FNX_DS41_ENGRAM", "none"}, {"FNX_DS41_BACKING", backing}}, [] {
                    try { load_options(0); } catch (const std::exception& e) { return std::strstr(e.what(), "copy lists") ? 1 : 2; }
                    return 0;
-               }) == answer, "FNX_DS41_BACKING without the CPU pool");
+               }) == (fnx::NCARD == 8 ? 2 : answer), "FNX_DS41_BACKING without the CPU pool");
     // what the card then copies by: nothing where the list was wrong, else as it was
     std::vector<int> bad{-1, first}, good{2, first, last};
     expect(take_copy_list(bad.data(), 3, 8) && bad[0] == 0 && !take_copy_list(good.data(), 3, 8) && good == std::vector<int>({2, first, last}), "a wrong list is an empty one from then on");

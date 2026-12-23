@@ -62,6 +62,7 @@ def continued(ids):        # (the whole reply, how much of it the prompt already
 def reply(ids):            # the rest of the reply after what the prompt already ends with
     R, k = continued(ids)
     return R[k:]
+number = 0           # the engine's of the last request line
 active = {}          # slot -> [tokens left, max_new, produced]
 stopped = set()      # BSTOPped slots: they end "cancel"
 fired = set()
@@ -112,6 +113,7 @@ while True:
         continue
     if line.startswith(("GEN ", "BGEN ")):
         f = line.split()
+        number += 1
         slot = int(f[1]) if f[0] == "BGEN" else None
         max_new = int(f[2] if f[0] == "BGEN" else f[1])
         ids = f[-1].split(",")
@@ -167,7 +169,7 @@ while True:
                 kept[given[0]] = ids[:given[1]]
             if log:
                 log.write(f"YIELD {given[0]} {given[1]}\n"); log.flush()
-            print(f"YIELDED {given[0]} {given[1]}", flush=True)
+            print(f"YIELDED {given[0]} {given[1]} {number}", flush=True)
             print(f"DONE 0 {len(ids)} 5.0 0.0 cancel 0 0 {reused(ids)}", flush=True)
             if slot is not None:
                 print(f"BADM {slot} 0", flush=True)
@@ -333,6 +335,14 @@ class PickSlot(unittest.TestCase):
         e.slot_owed = {1: whose}                               # since it began to wait, a part read waits where its start is
         self.assertFalse(e._shorter_waiting(75_000))
         e.slot_owed = {}
+        # conversations are compared without the slots' lock: every admission needs it
+        start = e._held_start
+
+        def unlocked(held, prompt):
+            self.assertFalse(e.slot_cv._is_owned())
+            return start(held, prompt)
+        with mock.patch.object(e, "_held_start", unlocked):
+            self.assertTrue(e._shorter_waiting(75_000))
         # nor does a read nearly done give way to a turn that would cost more than the rest
         self.assertFalse(e._shorter_waiting(e._read_left(cold, (len(cold) - 150, len(cold)))))
         # before its first PP line a read counts as it did while it waited, and not by its whole length

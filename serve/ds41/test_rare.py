@@ -162,7 +162,7 @@ class Bits(unittest.TestCase):
     def test_where_they_may_differ(self):
         """The CPU's experts in other pieces, and experts that moved."""
         for settings in ({"FNX_DS41_BULK_BESIDE": 8}, {"FNX_DS41_ADAPT": 1}):
-            code, out = self.said(({}, 7), (settings, 8))
+            code, out = self.said(({}, 7), ({}, 7), (settings, 8))
             self.assertEqual(code, 0, out)
 
     def test_other_tokens_behind_a_read_in_other_pieces(self):
@@ -172,10 +172,13 @@ class Bits(unittest.TestCase):
             self.assertEqual(code, wrong, out)
             self.assertEqual("lane 1 writes something else" in out, bool(wrong), out)
 
-    def test_a_log_with_nothing_in_it(self):
-        code, out = self.said()
-        self.assertEqual(code, 1, out)
-        self.assertIn("nothing to compare", out)
+    def test_a_log_with_nothing_to_compare(self):
+        """No run, or one, which is all there is to hold it to."""
+        for runs in ((), (({}, 7),), (({}, None),)):
+            code, out = self.said(*runs)
+            self.assertEqual(code, 1, out)
+            self.assertIn("nothing to compare", out)
+        self.assertEqual(self.said(({}, None), ({}, None))[0], 0)
 
     def test_a_run_without_a_token(self):
         """Nothing is not the same as nothing: a lane that wrote none has not been compared."""

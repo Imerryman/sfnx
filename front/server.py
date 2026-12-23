@@ -762,7 +762,7 @@ class StrataEngine:
             self.ctl = threading.Lock()                 # one admission or solo request on the control lines at a time
         self.gen = self.__dict__.get("gen", 0) + 1      # which engine process this is (a request notes its own)
         self._ctl_erred = False                         # #1059: the control lines ended on an ERR
-        self._yielded = None                            # (slot, tokens read): the last request on them gave way
+        self._yielded = None                            # (slot, tokens read, its number in the engine): the last request on them gave way
         self.wlock = threading.Lock()                   # stdin writes from several request threads
         self.pump = threading.Thread(target=self._pump, daemon=True)
         self.pump.start()
@@ -1045,10 +1045,8 @@ class StrataEngine:
                 f = line.split()
                 self._ctl_result = ("badm", len(f) >= 3 and f[2] == "1")
                 return
-            elif line.startswith("YIELDED "):            # the read gave way (BYIELD): <slot> <tokens read>
-                f = line.split()
-                if len(f) >= 3 and f[1].lstrip("-").isdigit() and f[2].isdigit():
-                    self._yielded = (int(f[1]), int(f[2]))
+            elif line.startswith("YIELDED "):
+                self._note_yield(line)
             elif line.startswith("ERR"):
                 self._ctl_erred = True                   # #1059: the engine refused it and is idle: no DONE follows
                 raise ValueError(line[4:].strip())
@@ -1060,6 +1058,12 @@ class StrataEngine:
         """The finish field of the DONE line the control lines read last (None: none since it was cleared)."""
         done = getattr(self, "_last_done", None)
         return done.finish if done is not None else None
+
+    def _note_yield(self, line: str) -> None:
+        """The read gave way (BYIELD): YIELDED <slot> <tokens read> <the request's number in the engine>."""
+        f = line.split()
+        if len(f) >= 3 and f[1].lstrip("-").isdigit() and f[2].isdigit():
+            self._yielded = (int(f[1]), int(f[2]), int(f[3]) if len(f) > 3 and f[3].isdigit() else None)
 
     def _drain_control(self, until: str, timeout: float = 300.0, born: int | None = None):
         """After a consumer left early: read the control lines up to the next `until` line (DONE or BADM) so the next
@@ -1079,6 +1083,8 @@ class StrataEngine:
                 return None
             if line.startswith("DONE"):
                 self._parse_done(line)
+            if line.startswith("YIELDED "):
+                self._note_yield(line)
             if line.startswith(until) or line.startswith("ERR"):
                 return line
         return None
@@ -1183,12 +1189,14 @@ class StrataEngine:
         t.daemon = True
         t.start()
 
-    def _gone(self, slot: int) -> None:
-        """Whoever `slot`'s lane is owed to does not come back for it: the engine may read any prompt there.  (Before the
-        slot is given to anybody else: it goes for all that came before it.)"""
+    def _gone(self, claim: tuple) -> None:
+        """The request that gave way with `claim` (_yielded) does not come back for its lane: the engine may read any
+        prompt there."""
+        slot, _, number = claim
         self.slot_owed.pop(slot, None)
         try:
-            self._send(f"BGONE {slot}")
+            if number is not None:
+                self._send(f"BGONE {slot} {number}")
         except (EngineDied, OSError, ValueError):       # (a new engine owes nobody anything)
             pass
 
@@ -1309,9 +1317,9 @@ class StrataEngine:
         than `who`: the engine does not read there, and counted as short this one would be let in for nothing."""
         if not self.giveway_new:
             return len(prompt)
-        with self.slot_cv:
-            held = max((self._held_prefix(b, prompt) for b in range(self.batch) if self.slot_owed.get(b, who) is who), default=0)
-        return max(1, len(prompt) - held)
+        with self.slot_cv:                              # (every admission needs it: conversations are compared without it)
+            kept = [h for b, h in enumerate(self.slot_held) if self.slot_owed.get(b, who) is who]   # (each a list that is replaced, never changed)
+        return max(1, len(prompt) - max((self._held_start(h, prompt) for h in kept), default=0))
 
     def _read_left(self, prompt: list[int], seen, to_read: int | None = None) -> int:
         """The reading side of #656: its prompt's length, or with giveway_new what is left of this read by its last PP
@@ -1348,7 +1356,7 @@ class StrataEngine:
         holding, born = True, self.gen                  # (the engine it now has the control lines of)
         btrace("ctl acquired")
         slot, gen0, reserved = None, None, None
-        owed = asked = False      # the slot's lane is this request's although nothing of its runs there (slot_owed); a BYIELD went out for the read in it
+        claim = None        # (_yielded) the lane the engine keeps for this request, whose read gave way
         sq = None         # the queue of the slot it was admitted to (BADM <slot> 1): its lines alone
         phase = "none"            # solo -> (admit -> slot) ; "done" once the engine has finished with this request
         stop_sent = False
@@ -1469,9 +1477,8 @@ class StrataEngine:
                                 holding, born = True, self.gen
                     if self._yielded is not None:           # it gave way: the others waiting then go first
                         self.slot_held[slot] = list(prompt[:self._yielded[1]])
-                        self._yielded = None
+                        claim, self._yielded = self._yielded, None
                         yields += 1
-                        owed = True
                         with self.slot_cv:
                             self.slot_owed[slot] = me
                             let_in = {e[1] for e in self.wait_lens}
@@ -1483,7 +1490,7 @@ class StrataEngine:
                         if not ok:
                             return
                         if self.gen != born:                            # started again meanwhile: the slot was the old engine's
-                            slot, owed, holding, born = None, False, True, self.gen
+                            slot, claim, holding, born = None, None, True, self.gen
                             continue
                         holding = True
                     head = f"BGENI {slot} {left}{keys} {embeddings}" if embeddings else f"BGEN {slot} {left}{keys}"
@@ -1499,7 +1506,8 @@ class StrataEngine:
                     self.slot_held[slot] = []               # the admission overwrites what the slot held
                     phase = "admit"
                     self._ctl_mode, self._ctl_result, self._yielded = "batch", None, None
-                    self._ctl_erred = asked = False
+                    self._ctl_erred = False
+                    asked = False
                     seen = None       # this admission's last (read, total) from PP lines (_read_left)
 
                     def ask():        # as give_way above, for the slot this admission reads into
@@ -1543,14 +1551,13 @@ class StrataEngine:
                         self.slot_held[slot] = []
                         phase = "none"
                         self._ctl_erred = False
-                        if owed:
-                            self._gone(slot)                # (a line that was refused took no lane)
-                        owed = asked = False
+                        if claim:
+                            self._gone(claim)               # (a line that was refused took no lane)
+                            claim = None
                         self._park_slot(slot)
                         slot = None
                         continue
                     cont = bool(self._ctl_result and self._ctl_result[1])
-                    owed, asked = False, asked and not cont
                     if cont:
                         sq = self.slot_q[slot]          # the pump gave the slot this queue before passing the BADM on
                     phase = "slot" if cont else "none"
@@ -1562,7 +1569,7 @@ class StrataEngine:
                     if not cont and self._yielded is not None and self._yielded[0] == slot and not cancel.is_set():
                         continue                            # gave way: again once the shorter request is in
                     break
-                self._yielded = None                        # (cancelled as it gave way: not the next one's to go on with)
+                claim, self._yielded = self._yielded, None   # (cancelled as it gave way: not the next one's to go on with)
                 self.ctl.release()
                 holding = False
                 if not cont:
@@ -1665,7 +1672,7 @@ class StrataEngine:
             if carry and isinstance(self.last, dict):
                 self.last = add_carry(carry, self.last)
             if holding:
-                self._yielded = None
+                claim, self._yielded = self._yielded or claim, None
                 self.ctl.release()
             if admit_wait:
                 with self.slot_cv:
@@ -1673,15 +1680,14 @@ class StrataEngine:
             # a restart since this request's engine was started replaced the slots' state with the new engine's, whose
             # slots other requests hold now: what this one held went with its engine, so it frees, stops and sends nothing
             same_engine = self.gen == born
+            if claim and same_engine:
+                self._gone(claim)                       # cancelled, failed or at its end before it was back for its lane
             if reserved is not None and same_engine:
-                self._gone(reserved)                    # (its read may have given way as it ended)
                 with self.slot_cv:
                     self.slot_busy[reserved] = False
                     self.slot_claims.discard(reserved)
                     self.slot_cv.notify_all()
             if slot is not None and phase != "lost" and same_engine:
-                if owed or asked:
-                    self._gone(slot)                    # cancelled, failed or at its end: it does not come back for its lane
                 self.slot_live[slot] = None
                 self.slot_used[slot] = time.time()
                 if phase == "slot" and bdone_in:
@@ -1727,7 +1733,10 @@ class StrataEngine:
         or the assistant header), so a prompt that agrees with the held tokens up to there is that chat's next turn
         too (#2518: it was only found by the engine's own source search, after pick_slot had sent it to another slot
         and the request in that slot had overwritten the chat whose cache the next one needed)."""
-        h = self.slot_held[b]
+        return self._held_start(self.slot_held[b], prompt)
+
+    def _held_start(self, h: list[int], prompt: list[int]) -> int:
+        """_held_prefix for any held stream."""
         if not h:
             return 0
         if len(h) < len(prompt) and starts_with(prompt, h, len(h)):
