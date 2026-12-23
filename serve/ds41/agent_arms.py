@@ -1,0 +1,80 @@
+#!/usr/bin/env python3
+"""Which of several settings gets more agent turns done: agent_arms.py [--phases two,three] LABEL=RUN_DIR[,RUN_DIR...] ...      the first LABEL is what the others are held against
+
+Turns counted by the clock mostly say how long the replies happened to be: three loads of one engine, equally fast alone, made 1,207, 1,192 and 2,028 an hour with two agents. So: turns an
+hour AT EQUAL WORK, for every run the mean reply and the mean tool answer of all of them together,
+
+    3600 * agents / (mean first word, moved to the common number of new tokens + windows of the common reply * the run's seconds a window + the client's own pause)
+
+A window is what the engine writes for a stream in one step (the bursts agent_bench.py counts); how many tokens fit in one hangs on how well a text can be guessed, and texts differ from run
+to run, so that too is taken as the common mean ("tokens a window" shows what it was: a setting that changes the drafts shows there). Runs without bursts are compared by tokens a second.
+over the turns that lie wholly in the time in which all agents were at it. The intervals (95%) come from drawing the turns anew, 2,000 times; what differs from load to load is not in them.
+It ends with 7 when for the best of the others some phase's interval still has 0 in it, or the difference is under 5%: not decided. Standard library only."""
+import json, random, statistics as st, sys
+from pathlib import Path
+
+from agent_bench import both
+
+args = sys.argv[1:]
+phases = args.pop(args.index("--phases") + 1).split(",") if "--phases" in args else ["two", "three"]
+arms = {k: v.split(",") for k, v in (a.split("=", 1) for a in args if a != "--phases")}
+if not arms: sys.exit(__doc__)
+
+
+def turns(d, p):   # -> one tuple a turn: first word, new tokens, written, seconds of writing, the client's pause before it, bursts; and how many agents
+    out, n = [], 0
+    for f in Path(d).glob("*.turns.jsonl"):
+        rows = [r for r in map(json.loads, open(f)) if r["phase"] == p and "error" not in r and r["new"] < 4000]
+        who = sorted({r["who"] for r in rows})
+        if not (x := both(rows, who)): continue
+        n = len(who)
+        for w in who:
+            mine = sorted((r for r in rows if r["who"] == w), key=lambda r: r["sent"])
+            out += [(r["first"], r["new"], r["n"], max(1e-3, r["last"] - r["sent"] - r["first"]), max(0.0, r["sent"] - before["last"]) if before else None, r.get("bursts"))
+                    for before, r in zip([None, *mine], mine) if r["sent"] >= x[0] and r["last"] <= x[1]]
+    return out, n
+
+
+def slope(groups):   # seconds a new token costs the first word: least squares inside each arm
+    a = b = 0.0
+    for g in groups:
+        mf, mn = st.mean(r[0] for r in g), st.mean(r[1] for r in g)
+        a, b = a + sum((r[0] - mf) * (r[1] - mn) for r in g), b + sum((r[1] - mn) ** 2 for r in g)
+    return max(0.0, a / b) if b else 0.0
+
+
+def an_hour(g, n, new, written, k):
+    gap, unit = [r[4] for r in g if r[4] is not None], 5 if windows else 2   # (written: tokens, or windows)
+    return 3600 * n / (st.fmean(r[0] for r in g) + k * (new - st.fmean(r[1] for r in g)) + written * sum(r[3] for r in g) / sum(r[unit] for r in g) + (st.fmean(gap) if gap else 0.0))
+
+
+def between(v): v = sorted(v); return v[round(.025 * (len(v) - 1))], v[round(.975 * (len(v) - 1))]
+
+
+rnd, verdict = random.Random(1), {}
+for p in phases:
+    data = {k: [turns(d, p) for d in ds] for k, ds in arms.items()}
+    G, n = {k: [r for t, _ in v for r in t] for k, v in data.items()}, max((m for v in data.values() for _, m in v), default=0)
+    G = {k: g for k, g in G.items() if len(g) > 4}
+    if len(G) < 1: continue
+    every = [r for g in G.values() for r in g]
+    windows = all(r[5] for r in every)
+    new, written, k_new = st.fmean(r[1] for r in every), st.fmean(r[5 if windows else 2] for r in every), slope(G.values())
+    print(f"\n{p}: {n} agents, a turn of {new:.0f} new tokens and {st.fmean(r[2] for r in every):.0f} written" + (f" in {written:.0f} windows" if windows else ""))
+    print(f"  {'':12s}{'turns':>7}{'an hour at equal work':>28}{'against the first':>28}   first word, s   tok/s each   ms a window   tokens a window   each run")
+    base, first = None, next(iter(G))
+    for name, g in G.items():
+        x = an_hour(g, n, new, written, k_new)
+        drawn = [an_hour([g[rnd.randrange(len(g))] for _ in g], n, new, written, k_new) for _ in range(2000)]
+        lo, hi = between(drawn)
+        if name == first: base, line = (x, drawn), ""
+        else:
+            a, b = between([100 * (i / j - 1) for i, j in zip(drawn, base[1])]); d = 100 * (x / base[0] - 1)
+            line = f"{d:+.0f}% ({a:+.0f} to {b:+.0f})"; verdict.setdefault(name, []).append((d, a, b))
+        each = ", ".join(f"{an_hour(t, m, new, written, k_new):.0f}" for t, m in data[name] if len(t) > 4)
+        print(f"  {name:12s}{len(g):7d}{f'{x:.0f} ({lo:.0f} to {hi:.0f})':>28}{line:>28}{st.fmean(r[0] for r in g):16.2f}{sum(r[2] for r in g) / sum(r[3] for r in g):13.1f}" + (f"{1e3 * sum(r[3] for r in g) / sum(r[5] for r in g):14.1f}{sum(r[2] for r in g) / sum(r[5] for r in g):18.2f}" if windows else f"{'-':>14}{'-':>18}") + f"   {each}")
+if verdict:
+    best = max(verdict, key=lambda k: st.fmean(v[0] for v in verdict[k]))
+    open_ = any(a <= 0 <= b or abs(d) < 5 for d, a, b in verdict[best])
+    print(f"\nbest against {next(iter(arms))}: {best}, " + ", ".join(f"{p} {d:+.0f}%" for p, (d, *_) in zip([p for p in phases], verdict[best])) + ("; not decided" if open_ else ""))
+    sys.exit(7 if open_ else 0)

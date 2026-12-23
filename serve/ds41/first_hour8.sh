@@ -13,9 +13,9 @@
 #   first_hour8.sh writers BUILD8 CUT                      only writing, one and two, with the phase counters: the planner's prices for this cut (row_prices.py, 10 min)
 #   first_hour8.sh candidate BUILD8 CUT [VAR=...]          the server as it would serve: every phase, then the captured sessions with whole replies (30 min)
 #   first_hour8.sh arms BUILD8 CUT [VAR=...]               does the served profile beat the plain engine? Plain (no slots for a lone one, no sharing, the old give-way rule), then the
-#                                                          profile with reads of 256 tokens and more sharing the cards with writers, then of 1,024 and more; plain again if they lie
-#                                                          within 5%. Short reads beside one writer and two, two agents, two beside a long read, three (15 min each). Finished turns an
-#                                                          hour with two and three agents decide: a profile that does not beat plain is not served
+#                                                          profile with reads of 256 tokens and more sharing the cards with writers, then of 1,024 and more; plain again if that does not
+#                                                          decide it. Short reads beside one writer and two, two agents, two beside a long read, three (15 min each). Turns an hour at
+#                                                          equal work, with two and three agents, decide (agent_arms.py): a profile that does not beat plain is not served
 #   first_hour8.sh room BUILD8 CUT [VAR=...]               room for six long conversations (983,040 positions): four agents at 133,000 tokens, then six, and what the engine says about
 #                                                          its pages: the fewest free, who was parked, paused or waited for one (14 min)
 #   first_hour8.sh placement BUILD8 CUT [START...]         placement8.sh, a load a start: today, half, half, today (8 min each); after two it says what they differ by. Under 1% in every kind
@@ -94,9 +94,10 @@ held() {   # held NAME BUILD LIMIT WORK.sh CUT VAR=...      the drafter on card 
 served="FNX_DS41_BUSY=1 FNX_DS41_SERVER_SLOTS=1 FNX_DS41_FETCH=1 FNX_DS41_NEXT_FIRST=1" fast="SET=FNX_DS41_DRAFT_FAST=2 FNX_DS41_BULK_SHARED=2048"
 short="FNX_DS41_BULK_QUICK=7 FNX_DS41_BULK_CPU_US=141,65,22.5"   # how short reads weigh copying an expert against computing it: the served profile's since 12-23
 turns() {   # turns BUILD CUT [VAR=...]
-    held "turns8-$2" "$1" 1500 std_agents.sh "$2" "LABEL=cut$2" "PHASES=open-a one-a open-b returns1 two" "ARGS=--turns 10" $served POOL=786432 FNX_DS41_BULK_BESIDE=8 FNX_DS41_BULK_BESIDE_FROM=1024 "$fast" $short "${@:3}"
+    held "turns8-$2" "$1" 1500 std_agents.sh "$2" "LABEL=cut$2" "PHASES=open-a one-a open-b returns1 two" "ARGS=--turns 25" $served POOL=786432 FNX_DS41_BULK_BESIDE=8 FNX_DS41_BULK_BESIDE_FROM=1024 "$fast" $short "${@:3}"
 }
 
+judge() { (cd "$here" && PYTHONDONTWRITEBYTECODE=1 python3 agent_arms.py "$@"); }   # LABEL=RUN[,RUN]...: turns an hour at equal work against the first; 7: not decided
 beside() { (cd "$here" && PYTHONDONTWRITEBYTECODE=1 python3 agent_table.py "$@"); }
 # shellcheck disable=SC2086   # (a pattern on purpose)
 newest() { ls -td "$BASE"/runs/*-$1 | head -"$2" | tac; }   # the last so many runs of a kind, the oldest first
@@ -107,26 +108,13 @@ arms() {   # arms BUILD CUT [VAR=...]
         local how=()
         if [[ $1 == plain ]]; then how=("CFG=giveway_new_tokens=false giveway_times=2" FNX_DS41_BUSY=1)   # as in the run of 2026-12-23 00:17 (std-b65)
         else how=($served FNX_DS41_BULK_BESIDE=8 "FNX_DS41_BULK_BESIDE_FROM=$1" "$fast" $short); fi
-        held "arm8-$1" "$2" 1600 std_agents.sh "$3" "LABEL=$1" "$phases" "ARGS=--turns 10" POOL=786432 "${how[@]}" "${@:4}"
+        held "arm8-$1" "$2" 1600 std_agents.sh "$3" "LABEL=$1" "$phases" "ARGS=--turns 25" POOL=786432 "${how[@]}" "${@:4}"
     }
     for arm in plain 256 1024; do one_arm "$arm" "$@" || return; done
     mapfile -t runs < <(newest "arm8-*" 3); beside "${runs[@]}"
-    (cd "$here" && PYTHONDONTWRITEBYTECODE=1 python3 - "${runs[@]}" <<'PY'
-import json, sys
-from pathlib import Path
-from agent_bench import both
-def hour(d, p):   # finished turns an hour in the time all were at it
-    rows = [r for f in Path(d).glob("*.turns.jsonl") for r in map(json.loads, open(f)) if r["phase"] == p and "error" not in r and r["new"] < 4000]
-    x = both(rows, sorted({r["who"] for r in rows}))
-    return 3600 * sum(x[0] < r["last"] <= x[1] for r in rows) / (x[1] - x[0]) if x else float("nan")
-print("finished turns an hour:", "; ".join(f"{p}: " + ", ".join(f"{Path(d).name[12:]} {hour(d, p):.0f}" for d in sys.argv[1:]) for p in ("two", "three")))
-more = {p: max(hour(d, p) for d in sys.argv[2:]) / hour(sys.argv[1], p) - 1 for p in ("two", "three")}
-print("the better arm against plain: " + ", ".join(f"{p} {100 * v:+.1f}%" for p, v in more.items()))
-sys.exit(7 if any(abs(v) < 0.05 for v in more.values()) else 0)
-PY
-    ); (( $? == 7 )) || return 0
-    echo "within 5%: plain once more"; one_arm plain "$@" || return
-    mapfile -t runs < <(newest "arm8-*" 4); beside "${runs[@]}"
+    judge "plain=${runs[0]}" "256=${runs[1]}" "1024=${runs[2]}"; (( $? == 7 )) || return 0
+    echo "not decided: plain once more"; one_arm plain "$@" || return
+    mapfile -t runs < <(newest "arm8-*" 4); beside "${runs[@]}"; judge "plain=${runs[0]},${runs[3]}" "256=${runs[1]}" "1024=${runs[2]}"; return 0
 }
 
 room() {   # room BUILD CUT [VAR=...]
@@ -154,7 +142,9 @@ case ${1:-} in
     load) held load8 "$2" 900 load8.sh "${3:-22}" "${@:4}";;
     cuts) list=("${@:3}"); (( ${#list[@]} )) || list=(22 20 20 22)
         for cut in "${list[@]}"; do turns "$2" "$cut" || exit; done
-        source "$BASE/cards8.env"; mapfile -t runs < <(newest "turns8-*" "${#list[@]}"); beside "${runs[@]}";;
+        source "$BASE/cards8.env"; mapfile -t runs < <(newest "turns8-*" "${#list[@]}"); beside "${runs[@]}"
+        declare -A of; for k in "${!list[@]}"; do of[${list[k]}]+=",${runs[k]}"; done; sides=(); for cut in $(printf '%s\n' "${list[@]}" | awk '!s[$0]++'); do sides+=("cut$cut=${of[$cut]#,}"); done
+        judge --phases one-a,two "${sides[@]}";;
     writers) held "writers8-$3" "$2" 1000 writers8.sh "$3";;
     turns) turns "${@:2}";;
     candidate) held "candidate8-${3:-22}" "$2" 3000 candidate.sh "${3:-22}" "LABEL=eight" "POOL=786432" $short "${@:4}";;

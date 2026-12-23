@@ -25,8 +25,10 @@ Sets made before 2026-12-23 answered with about 190 every time. Temperature 0.6,
 
 Read the lines in this order:
 
-0. **turns an hour**: the short turns finished while all of them were at it. This decides between two profiles; tokens a second do not, because a profile can write faster and still make
-   every turn longer. On six cards two agents finished 1,684 turns an hour with the switches that let streams go on beside a read, and 2,028 without them, at 52 against 46 tokens a second.
+0. **turns an hour at equal work** (`agent_arms.py plain=RUN,RUN profile=RUN`): this decides between two profiles. Tokens a second do not, because a profile can write faster and still make
+   every turn longer: with the switches that let streams go on beside a read, two agents on six cards made 52 tokens a second against 46, and 13% fewer turns (3 to 22). Nor do turns
+   counted by the clock, which mostly say how long the replies happened to be: three loads of one engine, equally fast alone, made 1,207, 1,192 and 2,028 an hour. At equal reply length,
+   equal tool answers and equal luck with the drafts they made 2,111, 2,310 and 1,900.
 1. **turn of 100 tokens**: the first word and the speed at their medians. It does not hang on how much a run happened to write.
 2. **work**: two or three agents together against each alone. 1.0 means that they get no more done than one after the other would.
 3. **longest pause** and **9 in 10 within**: what a user notices.
