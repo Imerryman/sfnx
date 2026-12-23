@@ -68,7 +68,7 @@ So would sharing the rows by what each stream asks for, or by the likeliest plac
   rules above are run beside it and are caught, off by 0.13 to 0.25 at most;
 - 5 million tokens out of the real `BatchDecoder` in three settings (five streams in one window, all of them cut to fit; two groups on their way at once; lookups to choose from), each with four samplings, among them one
   with top_k, top_p, min_p and penalties; and 1.5 million out of the real `Session`. Each token is held against its own known chances, in four sums whose expectation is known whatever came before, and by the two tokens
-  before it. Of 48 sums the largest was off by 2.7 standard errors. The test ends with an error at 4.5; it would show a shift of 0.4 points in the best token's share;
+  before it. Of 56 sums the largest was off by 2.7 standard errors. The test ends with an error at 4.5; it would show a shift of 0.4 points in the best token's share;
 - greedy streams, and all with the switch off, write what they write without it; the same seeds give the same text twice; the log beside drawn drafts changes nothing, and they stand as often as it says.
 
 `bin/draft_odds_test` (no cards): the log's numbers against the known chances, and that it changes nothing in what is written.
