@@ -108,7 +108,7 @@ profile() {   # profile FROM -> how: a run's settings, set: what goes into SET, 
     case $1 in
         plain) how=("CFG=giveway_new_tokens=false giveway_times=2" FNX_DS41_BUSY=1 FNX_BATCH_TRACE=1) set='' clean=(PLAIN=1 "${how[@]}");;   # as in the run of 2026-12-23 00:17 (std-b65)
         guard) how=(FNX_DS41_BUSY=1 FNX_BATCH_TRACE=1) set='' clean=(PLAIN=1 "${how[@]}");;                                                    # plain, but a long read gives way to shorter ones
-        quick) how=("CFG=giveway_new_tokens=false giveway_times=2" FNX_DS41_BUSY=1 FNX_BATCH_TRACE=1 FNX_DS41_FETCH=1 FNX_DS41_NEXT_FIRST=1) set=FNX_DS41_DRAFT_FAST=2 clean=(PLAIN=1 "${how[@]}");;   # plain, and only what makes a window's and a draft's own way shorter: nothing about sharing
+        quick) how=("CFG=giveway_new_tokens=false giveway_times=2" FNX_DS41_BUSY=1 FNX_BATCH_TRACE=1 FNX_DS41_FETCH=1 FNX_DS41_NEXT_FIRST=1) set=FNX_DS41_DRAFT_FAST=2 clean=(PLAIN=1 "${how[@]}" "SET=$set");;   # plain, and only what makes a window's and a draft's own way shorter: nothing about sharing
         [0-9]*) how=($served FNX_DS41_BULK_BESIDE=8 "FNX_DS41_BULK_BESIDE_FROM=$1" $short) set=$fast clean=(FNX_BATCH_TRACE=1 "FNX_DS41_BULK_BESIDE_FROM=$1" $short);;
         *) echo "a profile is plain, guard, quick, or the least tokens of a read that shares the cards (256, 1024): not '$1'"; exit 2;;
     esac
