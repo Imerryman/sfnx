@@ -17,9 +17,11 @@
 //   Printed: a pass's time at each lane count.
 // Part 3 (--dump, written by bin/ds41_ref --draft --dump-draft from the trunk's own run): six rounds' real taps; the
 // card's drafts against the acceptance run's F32 drafts, equal wherever that run's top-2 gap is wide.
+// --split D,D[,D,D]: only the draft split over these cards (src/ds41_stage_draft.*) against one card's (the first of them), and both timed.
 // Each bar is stated where it is checked, from the numerics. Exit 0 when every check passes.
 #include "../src/ds41_dspark.hpp"
 #include "../src/ds41_block.hpp"
+#include "../src/ds41_stage_draft.hpp"
 #include "../src/gguf.hpp"
 #pragma nv_diag_suppress 550   // ds41_ref.hpp's round_grid sets a code it never reads (its (void) quiets g++, not nvcc)
 #include "../src/ds41_ref.hpp"
@@ -1328,6 +1330,128 @@ void part3(const std::string& path, const K::DsparkW& gw, const P::Weights& w, C
                 total, prefix, total, wide);
 }
 
+// The draft split over cards: six lanes seeded alike on one card and on every part, then the same requests of both. The parts' sums round otherwise than
+// one card's, so where two tokens are as good as equal the pick may be the other: its logit on the one card is within 0.02 of the best, and only the first
+// such place of a block says anything (the ones after it follow another token). Then a pass's time.
+void test_split(const fnx::Gguf& ds, const fnx::Gguf& main, const std::vector<int>& devices) {
+    const int n = (int) devices.size();
+    cu(cudaSetDevice(devices[0]), "device");
+    cudaStream_t st;
+    cu(cudaStreamCreate(&st), "stream");
+    A::init();
+    const K::DsparkDev whole(ds, main, false, true);
+    std::vector<K::DsStageSource::Card> cards;
+    for (int i = 0; i < n; ++i) {
+        cu(cudaSetDevice(devices[(size_t) i]), "device");
+        cudaStream_t own;
+        cu(cudaStreamCreateWithFlags(&own, cudaStreamNonBlocking), "stream");
+        A::init();
+        cards.push_back({devices[(size_t) i], own, K::DsPart::even(i, n, VOCAB * i / n, VOCAB * (i + 1) / n), nullptr});
+    }
+    K::DsStageSource split(ds, main, cards, K::DS_LANES, true);
+    for (int i = 0; i < n; ++i) {
+        const auto& p = cards[(size_t) i].part;
+        const size_t head = (size_t) (p.v1 - p.v0) * N / 32 * 34;   // (here a part loads its rows of the head itself)
+        check(split.weight_bytes(i) == K::dspark_part_weights(p) + head, "a part's weights take what the plan counts");
+        check(split.buffer_bytes(i) == K::DsStageSource::buffers_for(K::DS_LANES, n), "and its buffers");
+    }
+    cu(cudaSetDevice(devices[0]), "device");
+    Card c;
+    K::DsBlockSource one(whole.w, devices[0], K::DS_LANES, st);
+    std::vector<Lane> lanes = {{3, 0}, {126, 0}, {127, 0}, {128, 0}, {700, 0}, {131000, 0}};
+    std::printf("the draft over %d cards: %.2f GB of weights on the first, %.0f MB of buffers (one card: %.2f GB)\n", n, split.weight_bytes(0) / 1e9, split.buffer_bytes(0) / 1e6, whole.bytes / 1e9);
+    for (int l = 0; l < K::DS_LANES; ++l) {
+        for (int p = std::max(0, lanes[(size_t) l].pos - 127); p <= lanes[(size_t) l].pos;) {
+            const int T = std::min(K::DS_SEED_ROWS, lanes[(size_t) l].pos - p + 1);
+            std::vector<K::DsSeedRow> rows;
+            std::vector<float> taps;
+            for (int t = 0; t < T; ++t) {
+                rows.push_back({l, p + t});
+                Rng r(1000003ull * (uint64_t) l + (uint64_t) (p + t));
+                for (int k = 0; k < K::DS_TAP_W; ++k) taps.push_back(r.normal(1.0f));
+            }
+            auto fill = [&](float* t, K::DsSeedRow* s) {
+                cu(cudaMemcpy(t, taps.data(), taps.size() * 4, cudaMemcpyHostToDevice), "taps");
+                cu(cudaMemcpy(s, rows.data(), rows.size() * sizeof(rows[0]), cudaMemcpyHostToDevice), "seed rows");
+                cu(cudaStreamSynchronize(0), "both in place");   // (the parts' streams do not wait for the default one)
+            };
+            cu(cudaSetDevice(devices[0]), "device");
+            fill(c.taps.p, c.seed_rows.p);
+            K::dspark_seed(whole.w, c.lanes.p, c.seed_rows.p, T, c.taps.p, c.s, st);
+            fill(one.taps, one.seed_rows);
+            one.seed(T);
+            cu(cudaStreamSynchronize(st), "seed");
+            for (int i = 0; i < n; ++i) {
+                cu(cudaSetDevice(devices[(size_t) i]), "device");
+                auto& s = split.seeds(i);
+                fill(s.taps, s.seed_rows);
+                s.seed_from_trunk(T, s.taps, s.seed_rows);
+                cu(cudaStreamSynchronize(cards[(size_t) i].stream), "seed");
+            }
+            p += T;
+        }
+    }
+    auto ring = [&](int i, int lane) {
+        const auto [p, bytes] = split.seeds(i).lane_state(lane);
+        std::vector<char> v(bytes);
+        cu(cudaMemcpy(v.data(), p, bytes, cudaMemcpyDeviceToHost), "ring");
+        return v;
+    };
+    for (int l = 0; l < K::DS_LANES; ++l)
+        for (int i = 1; i < n; ++i) check(ring(i, l) == ring(0, l), "every card's rings are the same bytes");
+    int same = 0, all = 0, ties = 0;
+    double conf = 0;
+    Rng rng(77);
+    for (int round = 0; round < 24; ++round) {
+        for (auto& l : lanes) l.anchor = rng.below(VOCAB);
+        const int L = std::array<int, 4>{1, 2, 3, 6}[(size_t) round % 4];
+        std::vector<int> use;
+        std::vector<fnx::BlockRequest> rq;
+        for (int k = 0; k < L; ++k) {
+            const int l = (round + k * 5) % K::DS_LANES;
+            use.push_back(l);
+            rq.push_back({l, lanes[(size_t) l].pos, lanes[(size_t) l].anchor});
+        }
+        cu(cudaSetDevice(devices[0]), "device");
+        card_pass(whole.w, c, lanes, use, st);
+        const Out want = pass_out(c, L);
+        const auto got = split.draft(rq);
+        for (int k = 0; k < L; ++k)
+            for (int j = 0; j < BLK; ++j) {
+                const size_t r = (size_t) k * BLK + (size_t) j;
+                const auto& g = got[(size_t) k][(size_t) j];
+                ++all;
+                if (g.token != want.drafts[r]) {
+                    const float best = want.logits[r * VOCAB + (size_t) want.drafts[r]], mine = want.logits[r * VOCAB + (size_t) g.token];
+                    check(best - mine < 0.02f, "round " + std::to_string(round) + " lane " + std::to_string(k) + " place " + std::to_string(j) + ": token " + std::to_string(g.token) + ", " +
+                                                   std::to_string(best - mine) + " below one card's " + std::to_string(want.drafts[r]));
+                    ++ties;
+                    break;
+                }
+                ++same;
+                conf = std::max(conf, std::fabs((double) g.acceptance - (double) fnx::block_acceptance(want.conf[r])));
+            }
+    }
+    check(conf < 0.02, "confidences: " + std::to_string(conf) + " apart at most");
+    std::printf("  %d tokens compared, %d the same, %d ties taken the other way; confidences %.5f apart at most\n", all, same, ties, conf);
+    auto time = [&](fnx::BlockSource& s, int L) {
+        std::vector<fnx::BlockRequest> rq;
+        for (int l = 0; l < L; ++l) rq.push_back({l, lanes[(size_t) l].pos, lanes[(size_t) l].anchor});
+        s.draft(rq);
+        std::vector<double> ms;
+        for (int k = 0; k < 60; ++k) {
+            const auto t0 = std::chrono::steady_clock::now();
+            s.draft(rq);
+            ms.push_back(std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
+        }
+        std::sort(ms.begin(), ms.end());
+        return std::array<double, 2>{ms[30], ms[54]};
+    };
+    for (int L : {1, 2, 3, 6}) {
+        const auto a = time(one, L), b = time(split, L);
+        std::printf("  %d lanes: one card %.2f ms (90%%: %.2f), split %.2f (%.2f)\n", L, a[0], a[1], b[0], b[1]);
+    }
+}
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1339,12 +1463,22 @@ int main(int argc, char** argv) {
         }
         std::string models = std::getenv("DS41_MODELS") ? std::getenv("DS41_MODELS") : "/mnt/qwen-test/maya-models-2026-12-15", dump;
         bool no_model = false;
+        std::vector<int> split;
         for (int i = 1; i < argc; ++i) {
             const std::string a = argv[i];
             if (a == "--models" && i + 1 < argc) models = argv[++i];
             else if (a == "--dump" && i + 1 < argc) dump = argv[++i];
             else if (a == "--no-model") no_model = true;
-            else throw std::runtime_error("usage: ds41_dspark_test [--models DIR] [--dump FILE] [--no-model] | --placement OWNER HEAD");
+            else if (a == "--split" && i + 1 < argc)
+                for (const char* p = argv[++i]; *p; p += *p == ',') split.push_back((int) std::strtol(p, const_cast<char**>(&p), 10));
+            else throw std::runtime_error("usage: ds41_dspark_test [--models DIR] [--dump FILE] [--no-model] | --split D,D[,D,D] | --placement OWNER HEAD");
+        }
+        const std::string shard1 = models + "/DeepSeek-1214-UD-Q4_K_XL/UD-Q4_K_XL/DeepSeek-V4.1-Flash-1214-UD-Q4_K_XL-00001-of-00009.gguf";
+        const std::string dsp = models + "/DeepSeek-1214-DSpark/dspark/dspark-DeepSeek-V4.1-Flash-1214-BF16.gguf";
+        if (!split.empty()) {
+            test_split(fnx::Gguf(std::vector<std::string>{dsp}), fnx::Gguf(fnx::split_shards_present(shard1)), split);
+            std::printf("ds41_dspark_test split: %d checks, %d failed\n", checks, fails);
+            return fails != 0;
         }
         cudaDeviceProp prop{};
         cu(cudaGetDeviceProperties(&prop, 0), "device");
@@ -1360,8 +1494,6 @@ int main(int argc, char** argv) {
         test_attention(st);
         test_chain(st);
         if (!no_model) {
-            const std::string shard1 = models + "/DeepSeek-1214-UD-Q4_K_XL/UD-Q4_K_XL/DeepSeek-V4.1-Flash-1214-UD-Q4_K_XL-00001-of-00009.gguf";
-            const std::string dsp = models + "/DeepSeek-1214-DSpark/dspark/dspark-DeepSeek-V4.1-Flash-1214-BF16.gguf";
             const fnx::Gguf main(fnx::split_shards_present(shard1));
             const fnx::Gguf ds(std::vector<std::string>{dsp});
             auto tl = std::chrono::steady_clock::now();

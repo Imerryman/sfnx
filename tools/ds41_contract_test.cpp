@@ -1973,6 +1973,15 @@ void test_eight(const Layout& main, const Layout& eg, const Layout& draft) {
         expect(p.stages[1].card0 == 4 && p.stages[1].lo == cut && p.stages[1].hi == 40, "4+4 head stage");
         if (!mixed) test_device_staging(p, main);
         reserve_eight(p, d);
+        {
+            const auto parts = load_plan(p, main, 4096, 6, {}, -1, 0, DeviceStaging::keep, {}, scratch);
+            size_t kept = 0;
+            for (int k = 0; k < 8; ++k) {
+                kept += parts.draft.reserve(k);
+                expect(parts.model.cards[k].usable + parts.draft.reserve(k) == p.cards[k].usable && (parts.draft.reserve(k) > 0) == (k >= 4), "four parts, a head card each");
+            }
+            expect(parts.draft.parts.size() == 4 && kept < 9926905256ull && parts.model.cards[7].fb1 == FFB, "which take no more than one card's draft");
+        }
         const auto load = load_plan(p, main, 4096, 6, {{cut-1,383},{cut,383}}, owner, scratch);
         const auto& q = load.model;
         expect(load.draft.tap_card == 4 && load.draft.owner == owner && load.draft.reserve() == 9926905256ull &&
@@ -2095,6 +2104,23 @@ void test_draft_placement(Plan p, const Layout& main, const Plan& no_draft) {
             refuses([] { pool_positions(4096, 6); }, "FNX_DS41_POOL_POSITIONS");
         }
         unsetenv("FNX_DS41_POOL_POSITIONS");
+    }
+    {   // FNX_DS41_DRAFT_SPLIT: a part of the draft on every card of the last stage
+        const size_t head = size_t(VOCAB) * N / 32 * 34;
+        expect(dspark_part_weights(DsPart{}) + 2 * head == p.dspark_device_weights, "all of the draft but the trunk's head and embedding");
+        const size_t buffers = 90000000;
+        const auto load = load_plan(p, main, 4096, 6, {}, -1, 0, DeviceStaging::keep, {}, buffers);
+        const auto& d = load.draft;
+        expect(d.split() && d.enabled() && d.owner == 4 && d.tap_card == 4 && d.parts.size() == 2 && d.buffers == buffers, "two parts from the head stage's first card on");
+        expect(d.parts[0].g1 == d.parts[1].g0 && d.parts[1].g1 == NGRP && d.parts[0].f1 == d.parts[1].f0 && d.parts[1].f1 == FFB && d.parts[0].v1 == d.parts[1].v0 && d.parts[1].v1 == VOCAB,
+               "the parts are the whole");
+        expect(d.weights == dspark_part_weights(d.parts[0]) + dspark_part_weights(d.parts[1]) && d.weights < p.dspark_device_weights, "their weights, without a second head and embedding");
+        for (int k = 0; k < 6; ++k) {
+            const size_t keeps = k < 4 ? 0 : dspark_part_weights(d.parts[size_t(k - 4)]) + buffers + DS_PART_MARGIN;
+            expect(d.reserve(k) == keeps && load.model.cards[k].usable == p.cards[k].usable - keeps && load.memory[k].total() <= load.model.cards[k].usable, "each card keeps its part's room");
+        }
+        expect(load.model.stages[0].resident == off.model.stages[0].resident && load.model.cards[5].fb1 == FFB && load.model.cards[4].fb1 == load.model.cards[5].fb0, "the first stage's experts are as without");
+        refuses([&] { load_plan(p, main, 4096, 6, {}, -1, 0, DeviceStaging::keep, {}, size_t(40) << 30); }, "a DSpark part exceeds");
     }
     for (const char* setting : {"0", "1", "2", "3", "4", "5"}) {
         const int owner = dspark_owner(setting, true, 6, 4);

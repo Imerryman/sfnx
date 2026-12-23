@@ -1128,7 +1128,27 @@ DraftPlacement dspark_placement(const Plan& p, int owner, int lanes, size_t scra
     return draft;
 }
 
+DraftPlacement dspark_split_placement(const Plan& p, size_t part_buffers) {
+    const auto& head = p.stages.back();
+    if (!p.dspark || !p.dspark_device_weights) throw std::runtime_error("ds41: a split DSpark needs its GGUF and a Q8_0 target head and embedding");
+    if (!head.head || head.lo > DS_TARGET0 || (head.ncard != 2 && head.ncard != 4))
+        throw std::runtime_error("ds41: a split DSpark needs layers 37..39 on a head stage of two or four cards");
+    DraftPlacement draft;
+    draft.owner = draft.tap_card = head.card0;
+    draft.buffers = part_buffers;
+    for (int c = 0; c < head.ncard; ++c) {
+        const auto& card = p.cards[size_t(head.card0 + c)];
+        draft.parts.push_back(DsPart::even(c, head.ncard, card.v0, card.v1));
+        draft.weights += dspark_part_weights(draft.parts.back());
+    }
+    for (int c = 0; c < head.ncard; ++c)
+        if (draft.reserve(head.card0 + c) >= p.cards[size_t(head.card0 + c)].usable)
+            throw std::runtime_error("ds41: a DSpark part exceeds usable VRAM on logical CUDA " + std::to_string(head.card0 + c));
+    return draft;
+}
+
 int load_context() { return ds41_context; }
+int load_lanes() { return ds41_lanes; }
 int pool_positions(int context, int lanes) {
     const int each = (context + PAGE_POSITIONS - 1) / PAGE_POSITIONS * PAGE_POSITIONS;
     const auto n = env_int("FNX_DS41_POOL_POSITIONS", 0);
@@ -1150,7 +1170,7 @@ DeviceStaging device_staging_plan(const char* setting, bool full_cpu_pool, const
 }
 
 LoadPlan load_plan(const Plan& base, const Layout& g, int context, int lanes, const std::vector<ExpertId>& ranked,
-                   int draft_owner, size_t draft_scratch, DeviceStaging staging, const WindowNeed& need) {
+                   int draft_owner, size_t draft_scratch, DeviceStaging staging, const WindowNeed& need, size_t draft_part_buffers) {
     if (!context) context = ds41_context;
     if (!lanes) lanes = ds41_lanes;
     if (context < 1 || context > base.ctx_train || lanes < 1 || lanes > 6)
@@ -1158,8 +1178,9 @@ LoadPlan load_plan(const Plan& base, const Layout& g, int context, int lanes, co
     LoadPlan out;
     out.model = base;
     auto& p = out.model;
-    out.draft = dspark_placement(base, draft_owner, lanes, draft_scratch);
-    if (out.draft.enabled()) p.cards[draft_owner].usable -= out.draft.reserve();
+    out.draft = draft_part_buffers ? dspark_split_placement(base, draft_part_buffers) : dspark_placement(base, draft_owner, lanes, draft_scratch);
+    draft_owner = out.draft.owner;
+    for (size_t k = 0; k < p.cards.size(); ++k) p.cards[k].usable -= out.draft.reserve(int(k));
     out.context = context;
     out.lanes = lanes;
     out.pool = pool_positions(context, lanes);
@@ -1236,7 +1257,7 @@ LoadPlan load_plan(const Plan& base, const Layout& g, int context, int lanes, co
         for (size_t bytes : {m.pages, m.rings, m.staging, m.scratch}) m.padding += (256 - bytes % 256) % 256;
         return m;
     };
-    if (out.draft.enabled() && (draft_owner != out.draft.tap_card || p.cards.size() == 8)) {
+    if (out.draft.enabled() && (draft_owner != out.draft.tap_card || p.cards.size() == 8 || out.draft.split())) {
         // Reuse the FF apportionment on the owner's stage with its real fixed bytes at this context and lane count.
         // Shared weights, FF scratch and routed weights all grow with the number of blocks assigned below.
         const auto& st = p.stages[p.cards[draft_owner].stage];
