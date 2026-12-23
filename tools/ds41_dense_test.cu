@@ -193,8 +193,11 @@ void fused(const char* name, const std::vector<Shape>& set, const std::vector<in
         ck(cudaDeviceSynchronize());
         old();
         ck(cudaStreamSynchronize(st));
+        for (const bool halves : {false, true})   // (FNX_DS41_SUM_HALVES)
         for (int per_warp : {0, 1, 2, 4}) {
+            ds41::set_sum_halves(halves);
             now(per_warp);
+            ds41::set_sum_halves(false);
             ck(cudaStreamSynchronize(st));
             for (size_t i = 0; i < set.size(); ++i) {
                 std::vector<float> a(size_t(T) * stride[i]), b(a.size());
@@ -225,6 +228,12 @@ void fused(const char* name, const std::vector<Shape>& set, const std::vector<in
         if (T == 1 || T == 5 || T == 6 || T == 16 || T == 32) {
             const double a = graph_us(st, 60, old);
             std::printf("  %-22s T=%-2d apart %6.1f us (%3.0f GB/s); one launch", name, T, a, bytes / a / 1e3);
+            {
+                ds41::set_sum_halves(true);
+                const double b = graph_us(st, 60, [&] { now(0); });
+                ds41::set_sum_halves(false);
+                std::printf(" sums by halves: %5.1f us (%3.0f GB/s)", b, bytes / b / 1e3);
+            }
             for (int per_warp : {0, 1, 2, 4}) {
                 const double b = graph_us(st, 60, [&] { now(per_warp); });
                 std::printf(" %s%d: %5.1f us (%3.0f GB/s)", per_warp ? "" : "auto ", per_warp, b, bytes / b / 1e3);

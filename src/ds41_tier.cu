@@ -598,9 +598,9 @@ void pool_attach(CardBuf& b){auto& t=*b.runtime->cpu_tier;
 }
 Publish pool_publish(CardBuf& b,int l){auto& t=*b.runtime->cpu_tier;auto& s=t.stage[t.rt.plan.model.cards[b.logical].stage];return {s.gpu,s.L,b.xq,(unsigned*)(b.ctl+1),l,l};}
 void pool_record(CardBuf& b,int l,int T){auto& t=*b.runtime->cpu_tier;auto& s=t.stage[t.rt.plan.model.cards[b.logical].stage];if(s.lead==&b)record_routes<TOPK><<<1,1,0,b.st>>>(b.topi,b.ec.slot_of+l*NEXP,s.heat+l*NEXP,s.paused,s.stats,s.ls+l*tier::L_N,T);}
-void pool_wait(CardBuf& b,int l,int T){auto& t=*b.runtime->cpu_tier;auto& s=t.stage[t.rt.plan.model.cards[b.logical].stage];const bool lead=s.lead==&b;if(!lead&&!t.rt.sum_first)return;
+void pool_wait(CardBuf& b,int l,int T,int first,int columns){auto& t=*b.runtime->cpu_tier;auto& s=t.stage[t.rt.plan.model.cards[b.logical].stage];const bool lead=s.lead==&b;if(!lead&&!t.rt.sum_first)return;
     tier::CallDev c;c.box=s.gpu;c.L=s.L;c.ctl=b.ctl;c.call=l;c.layer=l;c.nent=b.ncpu;if(lead){c.stats=s.stats;c.lstats=s.ls+l*tier::L_N;}   // counted once
-    tier::k_tier_wait_add<<<tier::WAIT_BLOCKS,tier::WAIT_THREADS,0,b.st>>>(c,T,b.bo,N,b.err,t.limit);}
+    tier::k_tier_wait_add<<<tier::WAIT_BLOCKS,tier::WAIT_THREADS,0,b.st>>>(c,T,b.bo,N,b.err,t.limit,first,columns);}
 void pool_hint(CardBuf& b, int l, int T) {
     auto& t = *b.runtime->cpu_tier;
     const auto& p = t.rt.plan.model;

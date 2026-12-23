@@ -135,8 +135,8 @@ __global__ void __launch_bounds__(PUB_THREADS) k_tier_publish(CallDev c, const i
 // before the layer's sum: nothing when the call answered itself; else spin (thread 0 of each block, acquire at system
 // scope) until the answer, a refusal (seq ^ MB_ABORT: ERR_ABORT) or limit_ns (ERR_TIMEOUT), then add every part's row
 // for each row in resp.rows onto out (T rows, os floats apart, L.n_out values: the card's VRAM experts' sum), in part
-// order. Block 0 times the wait: card 0's exposure to the CPU, by layer
-__global__ void __launch_bounds__(WAIT_THREADS) k_tier_wait_add(CallDev c, int T, float* out, int os, unsigned* err, unsigned long long limit_ns) {
+// order; with columns, of a row's values [first, first + columns) alone. Block 0 times the wait: card 0's exposure to the CPU, by layer
+__global__ void __launch_bounds__(WAIT_THREADS) k_tier_wait_add(CallDev c, int T, float* out, int os, unsigned* err, unsigned long long limit_ns, int first = 0, int columns = 0) {
     __shared__ int st;
     __shared__ uint32_t rows;
     if (*c.nent < 0 || T<1 || T>cpu::MB_ROWS) {
@@ -171,9 +171,9 @@ __global__ void __launch_bounds__(WAIT_THREADS) k_tier_wait_add(CallDev c, int T
     }
     __syncthreads();
     if (st != W_DONE) return;
-    const int nq = c.L.n_out / 4, parts = c.L.parts;
+    const int nq = (columns ? columns : c.L.n_out) / 4, parts = c.L.parts;
     for (int idx = blockIdx.x * blockDim.x + threadIdx.x; idx < T * nq; idx += gridDim.x * blockDim.x) {
-        const int t = idx / nq, j = idx - t * nq;
+        const int t = idx / nq, j = first / 4 + idx - t * nq;
         if (!(rows >> t & 1u)) continue;
         float4* o = (float4*) (out + (size_t) t * os) + j;
         float4 v = *o;

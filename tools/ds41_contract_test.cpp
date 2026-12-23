@@ -11,6 +11,7 @@
 #include "../src/ds41_index_warp.hpp"
 #include "../src/ds41_index_prefix.hpp"
 #include "../src/ds41_score_grid.hpp"
+#include "../src/ds41_window_option.hpp"
 #include "../src/ds41_attn_tree.hpp"
 #include "../src/batch_drafts.hpp"
 #include "../src/ds41_copy_list.hpp"
@@ -1365,7 +1366,7 @@ void served_profile() {
             const bool pair = paired_server_option();
             if (!server_pipe_option(pair, fnx::nstages(), fnx::windows_at_once()) || !server_slots_option()) wrong = "does not keep every stream in a slot, two groups at once";
             server_prompt_pairs_option(o.pipeline && o.prompt_rows == WIDE_PROMPT, false, admission_stride(pair));
-            bulk_share_option(o.bulk.rows > 0), solo_routes_option(o.cpu_pool), reserve_option();
+            bulk_share_option(o.bulk.rows > 0), solo_routes_option(o.cpu_pool), reserve_option(), window_option();
             if (fnx::batch_drafts_option(std::getenv("FNX_BATCH_DRAFTS")) != fnx::BatchDrafts::block || !std::getenv("FNX_DSPARK")) wrong = "has no block drafts";
         } catch (const std::exception& e) {
             std::printf("serve/sfnx-ds41.json: %s\n", e.what());
@@ -2480,6 +2481,55 @@ void test_frozen_routes() {
     reject([&]{ sample(1); }, "missing layer");
 }
 
+// FNX_DS41_WINDOW_FAST and the nine switches beside it: what is on, and which sets an engine refuses.
+void test_window_option() {
+    const auto clear = [] {
+        unsetenv("FNX_DS41_WINDOW_FAST");
+        for (const auto& w : WINDOW_SWITCHES) unsetenv(w.name);
+    };
+    // the settings that are on and the ring, or why not
+    const auto got = [&](const std::vector<std::pair<const char*, const char*>>& env) {
+        clear();
+        for (const auto& [name, value] : env) setenv(name, value, 1);
+        try {
+            const auto o = window_option();
+            return std::to_string(o.on) + " ring " + std::to_string(o.ring);
+        } catch (const std::runtime_error& e) { return std::string(e.what()); }
+    };
+    const auto expect = [&](const std::string& got, const std::string& want) { ++checks; if (got != want) failed("window option: '" + got + "', want '" + want + "'"); };
+    const auto untried = [&](const std::string& got) { ++checks; if (got.find("never run together") == std::string::npos) failed("window option: '" + got + "' for a set that never ran"); };
+    const char *all = "FNX_DS41_WINDOW_FAST", *ring = "FNX_DS41_RING", *router = "FNX_DS41_ROUTER16", *merge = "FNX_DS41_MERGE", *share = "FNX_DS41_SHARE", *scores = "FNX_DS41_SCORE_SHARE";
+    expect(got({}), "0 ring 0");
+    for (const char* mode : {"0", "1", "2"}) expect(got({{ring, mode}}), std::string("0 ring ") + mode);
+    expect(got({{all, "0"}, {ring, "3"}}), "1 ring 3");
+    expect(got({{all, "1"}}), "511 ring 3");
+    expect(got({{all, "1"}, {ring, "3"}}), "511 ring 3");
+    // each of them alone, on top of what it needs
+    for (const auto& w : WINDOW_SWITCHES) {
+        std::vector<std::pair<const char*, const char*>> env{{ring, "1"}};
+        for (const auto& x : WINDOW_SWITCHES) if ((w.needs | w.bit) & x.bit) env.emplace_back(x.name, x.bit == WIN_RING ? "3" : "1");
+        const auto has = got(env);
+        if (w.bit == WIN_SCORE_SHARE) untried(has);   // (it ran with everything else only)
+        else expect(has, std::to_string(w.needs | w.bit) + " ring " + ((w.needs | w.bit) & WIN_RING ? "3" : "1"));
+    }
+    // all of them but one: what ran is let in, a set that lacks what another stands on never is, the rest only for a lab
+    expect(got({{all, "1"}, {scores, "0"}}), std::to_string(WIN_ALL & ~WIN_SCORE_SHARE) + " ring 3");
+    expect(got({{all, "1"}, {merge, "0"}}), "FNX_DS41_SHARE needs FNX_DS41_RING, FNX_DS41_ROUTER16, FNX_DS41_MERGE (the ring's 3)");
+    expect(got({{all, "1"}, {ring, "1"}}), "FNX_DS41_SHARE needs FNX_DS41_RING, FNX_DS41_ROUTER16, FNX_DS41_MERGE (the ring's 3)");
+    expect(got({{all, "1"}, {share, "0"}, {merge, "0"}}), "FNX_DS41_SCORE_SHARE needs FNX_DS41_MERGE");
+    for (const char* one : {router, merge, ring}) untried(got({{all, "1"}, {share, "0"}, {scores, "0"}, {one, one == ring ? "1" : "0"}}));
+    for (const char* one : {"FNX_DS41_SMALL_CODE", "FNX_DS41_ENGRAM_SHARE", "FNX_DS41_ONE_FENCE", "FNX_DS41_SUM_HALVES", share}) untried(got({{all, "1"}, {one, "0"}}));
+    untried(got({{ring, "1"}, {router, "1"}, {"FNX_DS41_SMALL_CODE", "1"}}));
+    untried(got({{ring, "2"}, {merge, "1"}})), untried(got({{merge, "1"}}));   // (an older ring than the one they ran beside)
+    // a lab: nothing by itself, any set that can work
+    expect(got({{all, "2"}}), "0 ring 0");
+    expect(got({{all, "2"}, {ring, "2"}, {merge, "1"}, {router, "1"}}), std::to_string(WIN_MERGE | WIN_ROUTER16) + " ring 2");
+    expect(got({{all, "2"}, {merge, "0"}, {scores, "1"}}), "FNX_DS41_SCORE_SHARE needs FNX_DS41_MERGE");
+    for (const char* v : {"3", "-1", "", "1x", "4294967297"}) { ++checks; if (got({{all, v}}).find("FNX_DS41_WINDOW_FAST: ") != 0) failed(std::string("FNX_DS41_WINDOW_FAST=") + v); }
+    for (const char* v : {"2", "-1", "x"}) { ++checks; if (got({{all, "1"}, {merge, v}}).find("FNX_DS41_MERGE: ") != 0) failed(std::string("FNX_DS41_MERGE=") + v); }
+    for (const char* v : {"4", "-1"}) { ++checks; if (got({{ring, v}}).find("FNX_DS41_RING: 0 to 3") != 0) failed(std::string("FNX_DS41_RING=") + v); }
+    clear();
+}
 int main() {
     try {
         test_frozen_routes();
@@ -2509,6 +2559,7 @@ int main() {
         test_paired_server();
         test_admission_progress();
         test_admit_overlap();
+        test_window_option();
         if (fnx::NCARD == 8) test_eight(us, me, ds);
         else test_device_staging(fnx::NCARD == 4 ? p4 : p6, us);
         test_draft_placement(p6, us, plan(us, &me, nullptr, two));

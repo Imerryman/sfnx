@@ -95,7 +95,7 @@ __device__ __forceinline__ const uint8_t* mxs_job(const MxsArgs& a, Job& jb) {
 }
 
 // rows first .. first + TT of the job through a warp's two weight rows
-template <int TT>
+template <int TT, bool HALVES>
 __device__ __forceinline__ void mxs_gu_rows(const MxsArgs& a, const Job& jb, const uint8_t* m, int r0, int lane, int first) {
     constexpr bool BIAS = TT > 2;
     const int n = jb.n;
@@ -124,6 +124,8 @@ __device__ __forceinline__ void mxs_gu_rows(const MxsArgs& a, const Job& jb, con
                 for (int r = 0; r < GU_RPW; ++r) acc[r][j] += mxs_dot<BIAS>(w[r], y);
             }
     }
+    if constexpr (HALVES)
+        return each_sum(acc, lane, [&](int r, int j, float v) { if (first + j < n) a.gu[(size_t) jb.out[first + j] * 2 * a.ffs + r0 + r] = v; });
 #pragma unroll
     for (int r = 0; r < GU_RPW; ++r)
 #pragma unroll
@@ -135,19 +137,19 @@ __device__ __forceinline__ void mxs_gu_rows(const MxsArgs& a, const Job& jb, con
 }
 // CAP: the most rows a job of this launch can have. Most jobs of a decode window have one or two: each takes the code
 // of its own count, not the launch's
-template <int CAP>
+template <int CAP, bool HALVES>
 __global__ void __launch_bounds__(GU_THREADS) k_mxs_gu(MxsArgs a) {
     __shared__ Job jb;
     const uint8_t* m = mxs_job(a, jb);
     if (!m) return;
     const int lane = threadIdx.x & 31, r0 = blockIdx.x * GU_ROWS + (threadIdx.x >> 5) * GU_RPW, n = jb.n;
-    if (n == 1) mxs_gu_rows<1>(a, jb, m, r0, lane, 0);
+    if (n == 1) mxs_gu_rows<1, HALVES>(a, jb, m, r0, lane, 0);
     else if constexpr (CAP > 1) {
-        if (n == 2) mxs_gu_rows<2>(a, jb, m, r0, lane, 0);
+        if (n == 2) mxs_gu_rows<2, HALVES>(a, jb, m, r0, lane, 0);
         else if constexpr (CAP > 2) {
-            if (n <= 4) mxs_gu_rows<4>(a, jb, m, r0, lane, 0);
+            if (n <= 4) mxs_gu_rows<4, HALVES>(a, jb, m, r0, lane, 0);
             else if constexpr (CAP > 4)
-                for (int first = 0; first < n; first += 8) mxs_gu_rows<8>(a, jb, m, r0, lane, first);
+                for (int first = 0; first < n; first += 8) mxs_gu_rows<8, HALVES>(a, jb, m, r0, lane, first);
         }
     }
 }
@@ -176,7 +178,7 @@ struct MxsH {
     const float* d;
     const int* c;
 };
-template <int TT>
+template <int TT, bool HALVES>
 __device__ __forceinline__ void mxs_down_rows(const MxsArgs& a, const Job& jb, const uint8_t* m, const MxsH& h, int row, int gl, int gs, int first) {
     constexpr bool BIAS = TT > 2;
     const int nb = a.ffs / 32, n = jb.n;
@@ -202,6 +204,12 @@ __device__ __forceinline__ void mxs_down_rows(const MxsArgs& a, const Job& jb, c
                 for (int r = 0; r < DN_RPG; ++r) acc[r][j] += mxs_dot<BIAS>(w[r], y);
             }
     }
+    if constexpr (HALVES)
+        if (gs >= 16) {   // (the loop below takes eleven instructions a step: four rows' sums as many as their products)
+            const auto put = [&](int r, int j, float v) { if (first + j < n) a.out[(size_t) jb.out[first + j] * a.os + row + r] = v; };
+            if (gs == 32) return each_sum(acc, gl, put);
+            return each_sum<16>(acc, gl, put);
+        }
 #pragma unroll
     for (int r = 0; r < DN_RPG; ++r)
 #pragma unroll
@@ -212,7 +220,7 @@ __device__ __forceinline__ void mxs_down_rows(const MxsArgs& a, const Job& jb, c
                 if (gl == 0) a.out[(size_t) jb.out[first + j] * a.os + row + r] = v;
             }
 }
-template <int CAP>
+template <int CAP, bool HALVES>
 __global__ void __launch_bounds__(DN_THREADS) k_mxs_down(MxsArgs a, int gs, int rpb) {
     __shared__ Job jb;
     extern __shared__ int4 mxs_hs[];
@@ -232,13 +240,13 @@ __global__ void __launch_bounds__(DN_THREADS) k_mxs_down(MxsArgs a, int gs, int 
     const int lane = tid & 31, gpw = 32 / gs, gl = lane % gs;
     for (int rr = ((tid >> 5) * gpw + lane / gs) * DN_RPG; rr < rpb; rr += DN_WARPS * gpw * DN_RPG) {
         const int row = blockIdx.x * rpb + rr;
-        if (n == 1) mxs_down_rows<1>(a, jb, m, h, row, gl, gs, 0);
+        if (n == 1) mxs_down_rows<1, HALVES>(a, jb, m, h, row, gl, gs, 0);
         else if constexpr (CAP > 1) {
-            if (n == 2) mxs_down_rows<2>(a, jb, m, h, row, gl, gs, 0);
+            if (n == 2) mxs_down_rows<2, HALVES>(a, jb, m, h, row, gl, gs, 0);
             else if constexpr (CAP > 2) {
-                if (n <= 4) mxs_down_rows<4>(a, jb, m, h, row, gl, gs, 0);
+                if (n <= 4) mxs_down_rows<4, HALVES>(a, jb, m, h, row, gl, gs, 0);
                 else if constexpr (CAP > 4)
-                    for (int first = 0; first < n; first += 8) mxs_down_rows<8>(a, jb, m, h, row, gl, gs, first);
+                    for (int first = 0; first < n; first += 8) mxs_down_rows<8, HALVES>(a, jb, m, h, row, gl, gs, first);
             }
         }
     }

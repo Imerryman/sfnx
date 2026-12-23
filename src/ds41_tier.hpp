@@ -23,7 +23,7 @@ Publish pool_publish(CardBuf&, int layer);
 void pool_record(CardBuf&, int layer, int rows);
 // Waits for the CPU's answer and adds it to the card's experts: on the stage's lead, before the ring sum, or with
 // FNX_DS41_SUM_FIRST on every card of the stage, after it.
-void pool_wait(CardBuf&, int layer, int rows);
+void pool_wait(CardBuf&, int layer, int rows, int first = 0, int columns = 0);   // columns: of the CPU's part only those from first on
 // The pool without a mailbox, for a prompt read in bulk (ds41_bulk.cu): its caller has the picks on the host and deals them out itself.
 struct PoolDirect {
     const cpu::NumaArena* arena = nullptr;
