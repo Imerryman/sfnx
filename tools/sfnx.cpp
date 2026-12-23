@@ -901,6 +901,8 @@ struct Server {
         return true;
     }
 
+    static void say_progress(int done, int total) { say("PP " + std::to_string(done) + " " + std::to_string(total)); }
+
     // a prompt read's progress for request seq: PP, the end of the read on STOP, on BYIELD or BSTOP for this slot (a
     // batch read; slot -1, a solo read, ends on a BYIELD it can give way to), the decoding slots' windows. A decoding
     // window that finds no room is no failure of the read's request: it ends the engine, as it does outside a read
@@ -921,7 +923,7 @@ struct Server {
 #else
         return [this, slot, seq](int done, int total) {
 #endif
-            say("PP " + std::to_string(done) + " " + std::to_string(total));
+            say_progress(done, total);
 #if FNX_DS41
             const bool served = companion.active();
             if (served) {
@@ -1065,6 +1067,7 @@ struct Server {
 #if FNX_DS41
             auto hints = r.hints;
             hints.go_on = [&] { return !in.stop_now && solo_yield_to(r.seq) < 0 && !any_decoding(); };   // (whoever decodes has a turn after each chunk)
+            hints.under_way = say_progress;
 #else
             const auto& hints = r.hints;
 #endif
@@ -1223,6 +1226,7 @@ struct Server {
 #if FNX_DS41
             auto hints = r.hints;
             hints.go_on = [&] { return !in.stop_now && !in.yielded(i, r.seq) && !in.bstopped(i, r.seq) && (beside || !any_decoding()); };
+            hints.under_way = say_progress;
             // FNX_DS41_BULK_BESIDE: whoever decodes goes on between the read's layers
             if (beside) hints.beside = [this] {
                 if (!any_decoding()) return false;

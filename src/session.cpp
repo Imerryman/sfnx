@@ -270,6 +270,11 @@ void Session::read(const std::vector<int>& prompt, GenStats& st, const std::func
             e_.bulk_go_on = hints.go_on;
             e_.bulk_beside = hints.beside;
             e_.bulk_most = hints.chunk_rows ? hints.chunk_rows() : 0;
+            struct Told {
+                Engine& e;
+                ~Told() { e.bulk_through = nullptr; }
+            } told{e_};
+            if (hints.under_way) e_.bulk_through = [&, pos](int rows) { hints.under_way(int(pos) + rows, n); };
             e_.prefill(std::vector<int>(prompt.begin() + pos, prompt.begin() + next), prompt[next]);
             const size_t got = size_t(e_.pos());
             if (e_.in_flight() || e_.lane() != lane_ || got <= pos || got > next || (got < next && !hints.go_on))

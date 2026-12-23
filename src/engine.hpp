@@ -180,6 +180,7 @@ public:
     // read and committed: pos() says how far.
     std::function<bool()> bulk_go_on;
     int bulk_most = 0;   // rows of a chunk at most in the bulk reads to come; 0: as FNX_DS41_BULK_ROWS says
+    std::function<void(int)> bulk_through;   // ds41_bulk.hpp: how many rows of a bulk read are through the first stage, a chunk at a time; pos() stays where it was till the end
     std::function<bool()> bulk_beside;   // ds41_bulk.hpp: other lanes' windows while one reads; false: none just now. Null: nothing runs beside it
     bool bulk_reading() const;   // right now (asked by what runs beside the read)
     bool reads_in_bulk() const;

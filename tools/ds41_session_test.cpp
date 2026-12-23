@@ -119,6 +119,7 @@ void Engine::prefill(const std::vector<int>& tokens, int after) {
             int rows = 0;
             lanes_[size_t(cur_)].read_to = std::max(lanes_[size_t(cur_)].read_to, pos_ + int(tokens.size()));
             while (rows < int(tokens.size())) {
+                if (rows && bulk_through) bulk_through(rows);
                 if (rows && ((bulk_go_on && !bulk_go_on()) || prompt_test.stops_short)) break;
                 rows = std::min(rows + 50, int(tokens.size()));
             }
@@ -371,7 +372,8 @@ void test_idle_prompt_pairs() {
         int asked = 0;
         if (scenario == 1) hints.go_on = [&] { return ++asked != 2; }, hints.chunk_rows = [] { return 777; };
         if (scenario == 2) hints.go_on = [&] { return ++asked > 1; };
-        std::vector<int> seen;
+        std::vector<int> seen, told;
+        hints.under_way = [&](int done, int all) { require(all == int(input.size()) && engine.pos() < done, "how far a read under way is"), told.push_back(done); };
         const auto progress = [&](int done, int) {
             require(engine.pos() == done && std::vector<int>(input.begin(), input.begin() + done) == engine.history(), "progress is not what was read");
             seen.push_back(done);
@@ -381,6 +383,7 @@ void test_idle_prompt_pairs() {
         try { session.read(input, stats, progress, hints); }
         catch (const Interrupt&) { ended = true; }
         catch (const std::runtime_error& e) { fatal = std::string(e.what()).find("did not settle") != std::string::npos; }
+        require(!engine.bulk_through && (scenario || told == std::vector<int>({50, 100, 150})), "a long read says after every chunk how far it is");
         require(!engine.bulk_go_on && !engine.bulk_most && ended == (scenario == 2) && fatal == (scenario == 3), "how a bulk read ended");
         require(prompt_test.bulk_limits.front() == (scenario == 1 ? 777 : 0), "a chunk's rows as the caller wants them");
         if (scenario == 3) continue;

@@ -76,6 +76,7 @@ struct ReadHints {
     std::function<bool()> go_on;   // whether a read of many rows should start another chunk (Engine::bulk_go_on); null: yes
     std::function<bool()> beside;   // what else the cards may do between a bulk read's layers (Engine::bulk_beside); null: nothing
     std::function<int()> chunk_rows;   // how many rows its next chunks may have (Engine::bulk_most); null: 0, as configured
+    std::function<void(int, int)> under_way;   // read's progress between a bulk read's chunks, tokens of all: only to be told, the lane is not there yet; null: nobody asks
 #endif
 };
 
