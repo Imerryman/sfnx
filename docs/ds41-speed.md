@@ -114,20 +114,39 @@ through the model that many rows at a time, a layer at a time, one chunk on each
   time for the streams.
 - `FNX_DS41_BULK_BESIDE=8`: the streams' windows run between the read's layers instead, and the CPU takes the read's experts eight at a time so that a
   window waits for no more. The same bits whether anybody is there or not. Its worth is not measured yet.
-- `FNX_DS41_BULK_QUICK=N`, a sum of 1, 2, 4, 8 and 16: what a short read loses between the cards and the host. All but 8 leave the same bits. 1: the
-  cards start before a chunk's Engram rows are there and wait for each table where it is read. 2: a chunk of up to 512 rows is watched, not slept on: a
-  thread takes 50 us to wake, five times a layer. 4: the CPU's part of a layer has a thread that stays. 8: such a chunk's rows go from every card to
-  every other at once and not round the ring; a sum is rounded once, not at every hop. 16: a stage's cards are launched by a thread each. Not
-  measured yet.
-- `FNX_DS41_BULK_CPU_US=141,65,22.5`: what an expert costs the CPU pool, in us: its read from RAM at least, or a part and so much a row. With the first
-  above 0 nothing is copied to the cards that RAM has no time for: an expert is read from there once whoever computes it. Not measured yet.
+- `FNX_DS41_BULK_QUICK=7`, a sum of bits: what a short read loses between the cards and the host. 1: the cards start before a chunk's Engram rows are
+  there and wait for each table where it is read. 2: a chunk of up to 512 rows is watched, not slept on: a thread takes 50 us to wake, five times a
+  layer. 4: the CPU's part of a layer has a thread that stays. These three leave the same bits. Two more do not pay: 8, such a chunk's rows from every
+  card to every other at once and not round the ring (more goes over the links two cards share), and 16, a stage's cards launched by a thread each (the
+  cards were not waiting for that).
+- `FNX_DS41_BULK_CPU_US=141,65,22.5`: what an expert costs the CPU pool in a chunk of up to 512 rows, in us: its read from RAM at least, or a part and
+  so much a row. With the first above 0 nothing is copied to the cards that RAM has no time for: an expert is read from there once whoever computes
+  it. A short read then copies 116 experts to the first stage's cards and not 330, which had them wait for each other. Longer chunks are dealt out
+  as before: 2,300 rows gained nothing by these prices, 64,000 took 8% longer.
+
+  | about 190 rows behind 133,000, 19 reads a setting | ms | against before |
+  |---|---:|---:|
+  | without either | 632 | |
+  | `QUICK=1`; `3`; `7` | 622; 620; 613 | -10; -12; -19, each ± 2 |
+  | `QUICK=15`; `31` | 625; 626 | -7; -6 |
+  | the prices | 559 | -73 ± 4 |
+  | the prices and `QUICK=31` | 539 | -93 ± 2 |
+
+  All settings read the same turns from the same state with the same experts in VRAM. The Engram rows were in the page cache already: a server waits 22 to
+  25 ms for them, which `QUICK=1` saves on top. Logits after two forced texts read with both: every first choice that of a read in windows (451 of
+  451), KL 7e-5 and 1e-3 on average, where the old ones have 2e-4 and 8e-4.
 - `FNX_DS41_BULK_TIMING=1` says where the cards' and the host's time in a read goes, `2` a line a layer. `FNX_DS41_BULK_PICKS=FILE` writes every layer's
   picks and which experts were in VRAM. `lanes_decode turns=` (`serve/ds41/turn_ids.py`) reads an agent's turns over and over, setting by setting.
 
-**What limits it.** The cold experts: a layer of 190 rows wants 102 of them on the first stage, and RAM is read at 131 GB/s meanwhile, all it gives. Of
-such a read's 0.93 s the CPU computes 0.6. With 3,400 rows it is the CPU's arithmetic and the links: a layer takes 74 ms there, 41 of them for
-52 experts copied while the CPU computes 101, then 30 for the cards. Stage 1 only has a prompt's last rows to do. Up to one chunk of rows
-the stages work one after the other.
+**What limits it.** The cold experts. In a read of 190 rows an expert has two rows and costs little more than its read from RAM, 167 us against 143 at 131 GB/s:
+of the first stage's 401 ms with the settings above 312 are the CPU's, and RAM alone would need 284. What the cards do by themselves is 3 ms a layer: attention
+1.1, what they send each other 1.2; the layers that search the whole context (2, 8, 14, 20, 24) take 1 to 6 more. With 4,000 rows it is the CPU's
+arithmetic (63 us an expert and 28 a row) and the links. Stage 1 only has a prompt's last rows to do. Up to one chunk of rows the stages work one after the
+other; two chunks at once are for long reads (2,300 rows as two: 29% slower).
+
+**The experts that move** (`FNX_DS41_ADAPT=1`) take a quarter off that part: 389 ms of the pool's time a read where the placement of the load would need 536. More
+of them could go only with more RAM (`FNX_DS41_ADAPT_BACKED`, 32 a layer): replayed on the recorded picks, 100 a layer leave 340, and as many swaps as one likes
+in the time between two turns nothing more.
 
 **The same answers.** Logits after a bulk read against windows: KL 9e-6 and 2e-5 on two forced texts (code, 2,048 and 13,600 tokens), the same
 first token at all 128 places. Seven codes hidden in texts of 8,000, 16,000, 64,000 and 128,000 tokens are all found.
