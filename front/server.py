@@ -161,6 +161,14 @@ RATE_MIN_SPAN_S = 0.25      # younger than this there is no rate yet: the mean s
 # server (the engine's main thread waits, untimed, for its next command): the engine is ended and the request fails;
 # the next request starts it again.  The config's "engine_silence_s" sets it (0: wait forever, as before).
 ENGINE_SILENCE_S = 300.0
+# ... with batch slots, where many requests share the engine and none of the limits below runs: an engine that owes its
+# requests something (EngineWork) and prints nothing for this long is ended, whatever it does meanwhile: one stuck in a
+# CUDA call keeps a whole core busy (johnfink8/sfnx #37).  The same key sets it.  While it reads a prompt it has a second
+# more for every BATCH_READ_TOK_S tokens still to read: DeepSeek's engine may read all of them before it says a word
+# (133,000 in 65 to 91 s on six V100s), and a false alarm costs a load and every conversation it holds.
+BATCH_SILENCE_S = 120.0
+BATCH_READ_TOK_S = 500.0
+SILENT_REPORT_S = 30.0      # what it was at goes to its log first (process_report): the time that may take
 # ... except while a prompt is read: a PP line comes once per chunk (up to 32768 tokens with --prefill auto, issue
 # #282), and the slowest PCs read ~100 tok/s, so a first chunk can take minutes before the first line.  Until the first
 # PP the wait adds the chunk's tokens at PP_FLOOR_TOK_S; after one, a chunk may take PP_SLACK x the last one's time.
@@ -192,6 +200,116 @@ def _timeout_env(name: str, default: float) -> float | None:
 ENGINE_STALL_S = _timeout_env("STRATA_ENGINE_STALL_S", 90.0)
 STALL_CPU_EPS_S = 0.5       # CPU seconds the engine may use in the whole stall window and still count as frozen
 STALL_IO_EPS_B = 1 << 20    # bytes read or written in that window
+
+
+class EngineWork:
+    """--batch: what the engine still owes, from the commands sent and the lines that came back.  A GEN is owed its DONE,
+    a BGEN its BADM, a slot that `BADM <slot> 1` gave to a request its BDONE; an ERR ends the GEN or BGEN.  quiet() counts
+    only while something is owed: from the engine's last line of any kind, or from the command that ended its rest.
+    to_read(): the tokens of the prompt it is at that no PP line has told of yet."""
+
+    def __init__(self, clock=time.monotonic):
+        self.clock, self.lock = clock, threading.Lock()
+        self.command: dict | None = None    # the GEN or BGEN under way
+        self.slots: dict[int, int] = {}     # the slots that decode: tokens so far
+        self.heard, self.last = clock(), ""
+
+    def sent(self, text: str) -> None:
+        f = text.split(None, 2)
+        if len(f) < 3 or f[0] not in ("GEN", "GENI", "BGEN", "BGENI"):
+            return
+        with self.lock:
+            if self.command is None and not self.slots:
+                self.heard = self.clock()
+            self.command = {"slot": int(f[1]) if f[0][0] == "B" else None, "written": 0, "read": 0,
+                            "prompt": text.rpartition(" ")[2].count(",") + 1}
+
+    def line(self, line: str) -> None:
+        f = line.split(None, 3)
+        with self.lock:
+            self.heard, self.last = self.clock(), line
+            kind, cmd = f[0] if f else "", self.command
+            try:
+                if kind == "BT" and int(f[1]) in self.slots:
+                    self.slots[int(f[1])] += 1
+                elif kind == "BDONE":
+                    self.slots.pop(int(f[1]), None)
+                elif kind == "BADM":
+                    self.command = None
+                    if f[2] == "1":
+                        self.slots[int(f[1])] = 1
+                elif kind == "PP" and cmd:
+                    cmd["read"] = int(f[1])
+                elif kind == "T" and cmd:
+                    cmd["written"] += 1
+                elif kind == "ERR" or (kind == "DONE" and cmd and cmd["slot"] is None):
+                    self.command = None
+                elif kind == "DONE" and cmd:            # a BGEN's read is over, its BADM still to come
+                    cmd["read"] = cmd["prompt"]
+            except (IndexError, ValueError):
+                pass                                    # a malformed line is its reader's to refuse; it was a line
+
+    def quiet(self) -> float:
+        with self.lock:
+            return self.clock() - self.heard if self.command or self.slots else 0.0
+
+    def to_read(self) -> int:
+        with self.lock:
+            c = self.command
+            return max(0, c["prompt"] - c["read"]) if c and not c["written"] else 0
+
+    def open(self) -> str:
+        """What is owed, for the log."""
+        with self.lock:
+            what = [f"slot {b}: {n:,} tokens written" for b, n in sorted(self.slots.items())]
+            if self.command:
+                c = self.command
+                what.append((f"slot {c['slot']}: " if c["slot"] is not None else "") + f"a prompt of {c['prompt']:,} tokens, " +
+                            (f"{c['written']:,} written" if c["written"] else f"{c['read']:,} read"))
+            return "; ".join(what)
+
+
+def process_report(pids: list[int], out: list[str]) -> None:
+    """What stuck processes are at, line by line into `out` (its reader may stop waiting): each thread's state, CPU use and
+    what it waits in, the cards' use, and every stack where gdb is installed and may attach."""
+    def run(name, *args, limit):
+        exe = shutil.which(name)
+        if exe is None:
+            return [f"no {name} here"]
+        try:
+            r = subprocess.run([exe, *args], capture_output=True, text=True, timeout=limit, stdin=subprocess.DEVNULL)
+            return (r.stdout + r.stderr).splitlines()[:600]
+        except (OSError, subprocess.TimeoutExpired) as e:
+            return [f"{name}: {e}"]
+
+    def threads(pid):
+        seen = {}
+        try:
+            for t in Path(f"/proc/{pid}/task").iterdir():
+                stat = (t / "stat").read_text()
+                f = stat.rpartition(")")[2].split()
+                try:
+                    at = (t / "wchan").read_text().strip()
+                except OSError:
+                    at = "?"
+                seen[int(t.name)] = (stat[stat.find("(") + 1:stat.rfind(")")], f[0], at, int(f[11]) + int(f[12]))
+        except (OSError, IndexError, ValueError):       # it ended meanwhile
+            pass
+        return seen
+
+    for pid in pids:                                    # first: nothing here can hang
+        was = threads(pid)
+        time.sleep(0.5)
+        alike: dict[tuple, list[int]] = {}
+        for tid, (name, state, at, cpu) in sorted(threads(pid).items()):
+            use = round((cpu - was.get(tid, (0, 0, 0, cpu))[3]) / os.sysconf("SC_CLK_TCK") / 0.5 * 100)
+            alike.setdefault((name, state, at, use), []).append(tid)
+        out += [f"process {pid}: {len(t)} thread(s) {name!r}, state {state}, {use}% of a core, in {at}: {' '.join(map(str, t[:8]))}"
+                for (name, state, at, use), t in sorted(alike.items(), key=lambda x: -x[0][3])]
+    out += ["card " + x for x in run("nvidia-smi", "--query-gpu=index,utilization.gpu,power.draw,temperature.gpu,memory.used",
+                                     "--format=csv,noheader", limit=5)]
+    for pid in pids:
+        out += [f"process {pid}: " + x for x in run("gdb", "-p", str(pid), "-nx", "-batch", "-ex", "thread apply all bt 16", limit=15)]
 
 
 def engine_frozen(base: tuple[float, int], now: tuple[float, int]) -> bool:
@@ -567,6 +685,8 @@ class StrataEngine:
     engine's default, which is greedy; `temperature=0` means the same thing, so it is not forwarded.
     """
     silence_s = ENGINE_SILENCE_S         # #481: main() sets the config's engine_silence_s (survives restart())
+    batch_silence_s = BATCH_SILENCE_S    # ... and with batch slots (_watch_silence)
+    work: EngineWork | None = None       # --batch: what this process owes its requests
     silent_note = None                   # #481: why the server ended a silent engine (death_note says it)
     gpu_busy = None                      # #1317: () -> bool, "the GPU is working" (the telemetry's reading); a GPU at work is not frozen
     last_err = None                      # #997: an ERR that was its last stdout line (death_note says it)
@@ -723,14 +843,19 @@ class StrataEngine:
         self._ctl_erred = False                         # #1059: the control lines ended on an ERR
         self._yielded = None                            # (slot, tokens read): the last request on them gave way
         self.wlock = threading.Lock()                   # stdin writes from several request threads
+        self.work = EngineWork() if self.batch else None
         self.pump = threading.Thread(target=self._pump, daemon=True)
         self.pump.start()
+        if self.batch:
+            threading.Thread(target=self._watch_silence, daemon=True).start()
 
     def _pump(self):
         proc, lines = self.proc, self.lines             # this process's: a restart replaces both (#344)
-        slot_q = self.slot_q
+        slot_q, work = self.slot_q, self.work
         line = None
         for line in proc.stdout:
+            if work is not None:
+                work.line(line)
             if line.startswith(("BT ", "BDONE ")) and slot_q:   # --batch: a batch slot's own lines
                 try:
                     slot_q[int(line.split()[1])].put(line)
@@ -945,6 +1070,8 @@ class StrataEngine:
         if text.startswith(("GEN", "BGEN")):           # a new read: the last one's progress and rate are not its own
             self.progress = None
             self.read_meter.start()
+            if self.work is not None:                  # before the write: one that blocks is work too
+                self.work.sent(text)
         try:
             with self.wlock:
                 self.proc.stdin.write(text + "\n")
@@ -1808,6 +1935,50 @@ class StrataEngine:
         else:
             state["next"] = float("inf")   # no reading (the process gone): nothing to decide on
 
+    def _pids(self) -> list[int]:
+        return [self.proc.pid]
+
+    def _watch_silence(self):
+        """--batch: ends this process once it owes its requests something and has said nothing for batch_silence_s, and the
+        time a slow read of the rest of its prompt would take.  Its requests end with an error then, as when it dies by
+        itself, and what starts a dead engine again does so."""
+        proc, work = self.proc, self.work
+
+        def overdue(limit):
+            return limit > 0 and work.quiet() >= limit + work.to_read() / BATCH_READ_TOK_S
+
+        while self.proc is proc and proc.poll() is None:
+            limit = float(self.batch_silence_s or 0)
+            time.sleep(min(1.0, limit / 4) if limit > 0 else 1.0)
+            if not overdue(limit):
+                continue
+            what = f"the engine said nothing for {work.quiet():.0f} s with work open ({work.open()})"
+            print(f"[sfnx] {what}; its last line: {work.last.strip()[:80]!r}.  What it is at goes to "
+                  f"{self.log_path or 'this log'}, then it is ended (\"engine_silence_s\": {limit:g}; with 0 it is left as it is, "
+                  "for gdb -p)", flush=True)
+            self._report_silence(what)
+            if self.proc is not proc or proc.poll() is not None:
+                return
+            if not overdue(limit):
+                print("[sfnx] the engine spoke again meanwhile: it is not ended", flush=True)
+                continue
+            self._silent(what)
+            return
+
+    def _report_silence(self, what: str) -> None:
+        """process_report on a thread of its own: a driver that hangs may hang nvidia-smi and gdb too."""
+        got: list[str] = []
+        t = threading.Thread(target=process_report, args=(self._pids(), got), daemon=True)
+        t.start()
+        t.join(SILENT_REPORT_S)
+        text = "".join(f"[sfnx] {x}\n" for x in [f"{time.strftime('%Y-%m-%d %H:%M:%S')} {what}", *got,
+                                                 *(["(the report took too long: this is what there was)"] if t.is_alive() else [])])
+        try:
+            self.log.write(text)
+            self.log.flush()
+        except (AttributeError, OSError, ValueError):   # no log file, or a closed one
+            print(text, end="", flush=True)
+
     def _silent(self, what: str) -> EngineSilent:
         """#481: end an engine that lost step with the server (its main thread waits for a command the server never
         sends), so the next request starts it again: killed now, its GPU and RAM go back with the process."""
@@ -1929,6 +2100,9 @@ class StagedEngine(StrataEngine):
         except BaseException:
             self.close()
             raise
+
+    def _pids(self):
+        return [p.pid for p in (self.proc, self.stage_proc) if p is not None]
 
     def _stage_output(self):
         for line in self.stage_proc.stdout:
@@ -2334,12 +2508,13 @@ def gpu_list(cfg: dict) -> list[int]:
     return [int(str(x).strip()) for x in items if str(x).strip() != ""]
 
 
-def engine_silence_s(cfg: dict) -> float:
+def engine_silence_s(cfg: dict, default: float = ENGINE_SILENCE_S) -> float:
     """#481: the config's "engine_silence_s" - seconds an engine may print nothing during a request before the server
-    ends it (default ENGINE_SILENCE_S; 0 = wait forever).  ValueError for anything but a number >= 0."""
+    ends it (default ENGINE_SILENCE_S, with batch slots BATCH_SILENCE_S; 0 = wait forever).  ValueError for anything but a
+    number >= 0."""
     v = cfg.get("engine_silence_s")
     if v is None:
-        return ENGINE_SILENCE_S
+        return default
     if isinstance(v, bool) or not isinstance(v, (int, float)) or v < 0:
         raise ValueError(f'"engine_silence_s" must be a number of seconds >= 0 (0 = no limit), not {v!r}')
     return float(v)
@@ -5540,6 +5715,7 @@ def main(argv=None) -> int:
             raise SystemExit(f"[sfnx] the engine ends a turn at {engine.info.get('turn')!r}, the tokenizer pack's "
                              f"{profile.output} format at {engine.TURN_ID}: build the engine for the pack's model (FNX_MODEL)")
         engine.silence_s = silence                      # an attribute of its own: restart() keeps it
+        engine.batch_silence_s = engine_silence_s(cfg, BATCH_SILENCE_S)
     else:
         engine, vision, sampling_defaults = MockEngine(tok, a.script or [
             "[THINK]Thinking about it.[/THINK]Hello from the mock engine." if profile.output == "mistral" else
