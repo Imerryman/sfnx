@@ -3,11 +3,12 @@ line of another shape a ValueError naming the field, and through StrataEngine an
 
     python -m pytest -q front/test_done_line.py
 """
+import queue
 import unittest
 from types import SimpleNamespace
 from unittest import mock
 
-from front.server import BatchDone, EngineDied, EngineDone, StrataEngine
+from front.server import BatchDone, EngineDied, EngineDone, EngineRun, StrataEngine
 
 
 class DoneLine(unittest.TestCase):
@@ -54,7 +55,8 @@ class DoneLine(unittest.TestCase):
         """Through StrataEngine: `last` takes a good line's figures; a bad one kills the process and is an EngineDied
         (the next request starts the engine again), and `last` keeps what it had."""
         proc = mock.Mock()
-        e = SimpleNamespace(proc=proc, ended=False, last={})
+        e = SimpleNamespace(last={}, batch=0, **{**dict.fromkeys(EngineRun.OWN), "proc": proc, "lines": queue.Queue(), "slot_q": []})
+        e.run = EngineRun(e)
         e._out_of_step = lambda what, run=None: StrataEngine._out_of_step(e, what, run)
         done = StrataEngine._parse_done(e, "DONE 4 20 40.0 30.0 stop 7 12 5")
         self.assertEqual((done.generated, e.last["reused"]), (4, 5))
@@ -62,7 +64,7 @@ class DoneLine(unittest.TestCase):
             StrataEngine._parse_done(e, "DONE 4 20 40.0 30.0 stop")
         self.assertIn("not 8", str(cm.exception))
         self.assertIn("the server ended the engine", str(cm.exception))
-        self.assertTrue(e.ended)
+        self.assertTrue(e.run.over.is_set())
         proc.kill.assert_called_once()
         self.assertEqual(e.last["generated"], 4)
         with self.assertRaises(EngineDied):

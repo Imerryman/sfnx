@@ -85,15 +85,11 @@ def reused(ids):              # token (the request's own output included), a fre
 def opt(name, default):
     return args[args.index(name) + 1] if name in args else default
 PACE = float(opt("--pace", STEP / 2))         # a prompt chunk's time
-HUSH, HUSH_S = opt("--hush", None), float(opt("--hush-s", 1e9))
-def hush(at):                 # --hush read|window: silent there once in all its starts, as stuck inside a CUDA call: a busy
-    import os                 # core, no line, deaf to every command (--hush-s: for so long, then it goes on)
-    mark = opt("--mark", "")
-    if HUSH == at and not os.path.exists(mark):
-        open(mark, "w").close()
-        end = time.monotonic() + HUSH_S
-        while time.monotonic() < end:
-            pass
+def hush(at):                 # --hush read|window: silent there once in all its starts (--mark FILE: whether it was), as one
+    import os                 # stuck inside a CUDA call: no line, deaf to every command
+    if opt("--hush", None) == at and not os.path.exists(opt("--mark", "")):
+        open(opt("--mark", ""), "w").close()
+        time.sleep(1e6)
 while True:
     try:
         line = lines.get(timeout=STEP if active else None)

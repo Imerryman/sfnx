@@ -52,16 +52,16 @@ would read, not their prompts' lengths: the waiter's prompt less the longest sta
 conversation's next turn), against what is left of the read by its last progress line. Off, a returning 150k-token
 conversation with a 100-token turn counts as 150k and waits out any shorter cold read.
 
-`engine_silence_s` (seconds; 0: never): an engine that owes a request something and prints nothing for this long is ended, and
-the next request starts it again, as after a crash (a `stage` pair ends the front end, whose unit starts both). One stuck
-inside a CUDA call would hold every request for good: its process lives, and may even keep a core busy. With batch slots the
-default is 120, and a second more for every 500 tokens it has yet to read of the prompt it is at; a read that gave way counts
-from where it stopped. Every line it prints counts, so a slow read that tells its progress goes on, and nothing counts while
-it is idle or loads. With one request at a time the default is 300, and the first prompt chunk's time at 50 tokens a second.
-Before its end, half a minute at most, what it was at goes to its `log`: what was open, every thread's state, CPU use and
-wait, the stacks where gdb is installed and may attach (names and places, no argument's value), and the cards' use. A line
-that comes meanwhile keeps it alive. To look at a stuck engine by hand, set this to 0 and take
-`gdb -p PID -batch -ex "thread apply all bt"` and `nvidia-smi` before ending it.
+`engine_silence_s` (seconds; 0: never): an engine that owes a request something and prints nothing for this long is ended, its
+requests end with an error, and the next one starts it again, as after a crash (a `stage` pair ends the front end, whose unit
+starts both). One stuck inside a CUDA call would hold every request for good: its process lives. With batch slots the default
+is 120, and a second more for every 500 tokens of the prompt it is at that no progress line has told of yet: a prompt it holds
+in its cache counts whole until then. Every line it prints counts, and nothing does while it is idle or loads. With one
+request at a time the default is 300, and the first prompt chunk's time at 50 tokens a second. With batch slots its `log` gets
+a report first, in 30 seconds at most: what was open, its threads' states, the stacks where gdb is installed and may attach,
+the cards' use. To look at a stuck engine by hand, set this to 0 and take `nvidia-smi` and
+`gdb -nx -batch -iex "set print frame-arguments none" -iex "set print entry-values no" -p PID -ex "thread apply all bt 16"`
+(without those two settings a stack shows arguments, a prompt's text among them).
 
 `capture: {"dir": "/abs/dir", "max_gib": 8}` (default off): each finished request's prompt and output token ids, with
 the figures the server keeps for it (finish, reused tokens, prompt and decode times, drafts offered and accepted, the

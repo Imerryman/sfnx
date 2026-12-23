@@ -265,9 +265,10 @@ def test_a_first_stage_that_falls_silent_ends_the_pair(setup):
             pids = [engine.proc.pid, engine.stage_proc.pid]
             time.sleep(1)
             assert engine.alive()                       # nothing asked of it
+            engine.proc.kill = engine.proc.terminate = lambda: None     # stuck in its driver: it does not go
             engine._send('BGEN 0 5 1,2,3')              # the stand-in answers GEN alone
             wait_for(lambda: engine.pair_failed and engine.stage_proc.poll() is not None)
-            assert not engine.alive()
+            assert engine.proc.poll() is None and not engine.alive()
             text = (root / 'engine.log').read_text()
             assert 'slot 0: a prompt of 3 tokens, 0 read' in text
             assert all(f'process {pid}: 1 thread(s)' in text for pid in pids)
@@ -359,7 +360,7 @@ def test_deliberate_reload_preserves_waiters_synchronization(setup):
     import threading
     root, port, cfg = setup
     engine = launch(cfg, port)
-    cv, ctl, lengths = engine.slot_cv, engine.ctl, engine.wait_lens
+    cv, lengths = engine.slot_cv, engine.wait_lens
     old_gen = engine.gen
     ready, woke = threading.Event(), threading.Event()
     engine.waiting = 1
@@ -375,7 +376,7 @@ def test_deliberate_reload_preserves_waiters_synchronization(setup):
     try:
         engine.close()
         engine.restart()
-        assert engine.slot_cv is cv and engine.ctl is ctl and engine.wait_lens is lengths
+        assert engine.slot_cv is cv and engine.wait_lens is lengths
         assert engine.waiting == 1 and lengths == [[42]]
         assert woke.wait(2)
     finally:
