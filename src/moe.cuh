@@ -124,7 +124,7 @@ __global__ void __launch_bounds__(RR_THREADS) k_router_route(const float* __rest
             const uint2* w2 = reinterpret_cast<const uint2*>(W16 + (size_t) row * N) + half * NC * 32;
             uint2 u[NC];
 #pragma unroll
-            for (int i = 0; i < NC; ++i) u[i] = __ldg(w2 + i * 32 + lane);
+            for (int i = 0; i < NC; ++i) u[i] = weights_at(w2 + i * 32 + lane);
 #pragma unroll
             for (int i = 0; i < NC; ++i)
                 wv[i] = make_float4(__uint_as_float(u[i].x << 16), __uint_as_float(u[i].x & 0xffff0000u), __uint_as_float(u[i].y << 16),
@@ -132,7 +132,7 @@ __global__ void __launch_bounds__(RR_THREADS) k_router_route(const float* __rest
         } else {
             const float4* w4 = reinterpret_cast<const float4*>(W + (size_t) row * N) + half * NC * 32;
 #pragma unroll
-            for (int i = 0; i < NC; ++i) wv[i] = __ldg(w4 + i * 32 + lane);
+            for (int i = 0; i < NC; ++i) wv[i] = weights_at(w4 + i * 32 + lane);
         }
         // unrolled over the tokens: each pair's x loads and sums run beside the others' (rolled, the pairs waited on
         // each other: one wave of blocks, so latency set the time). Each logit's summation order is unchanged

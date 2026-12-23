@@ -102,6 +102,11 @@ override FNX_FF_MAX_BLOCKS := $(strip $(FNX_FF_MAX_BLOCKS))
 comma := ,
 SPLIT_DEFS = $(if $(FNX_FF_MAX_BLOCKS),-DFNX_FF_MAX_BLOCKS=$(FNX_FF_MAX_BLOCKS)) $(if $(FNX_FF_AUTO),-DFNX_FF_AUTO=1)
 NVFLAGS += $(if $(FNX_FF_BLOCKS),-DFNX_FF_BLOCKS=$(subst $(comma),\\$(comma),$(FNX_FF_BLOCKS))) $(SPLIT_DEFS)
+# FNX_STREAM_WEIGHTS=1: the wide weight reads marked as read once (src/weight_load.cuh), unset: as any other read
+FNX_STREAM_WEIGHTS ?=
+override FNX_STREAM_WEIGHTS := $(strip $(FNX_STREAM_WEIGHTS))
+$(if $(filter-out 1,$(FNX_STREAM_WEIGHTS)),$(error FNX_STREAM_WEIGHTS: 1 or unset, not '$(FNX_STREAM_WEIGHTS)'))
+NVFLAGS += $(if $(FNX_STREAM_WEIGHTS),-DFNX_STREAM_WEIGHTS=1)
 # the CPU tests' flags: the count, the split's settings and the model
 CPU_DEFS = -DFNX_NCARD=$(FNX_NCARD) $(if $(FNX_FF_BLOCKS),-DFNX_FF_BLOCKS=$(FNX_FF_BLOCKS)) $(SPLIT_DEFS) $(MODEL_DEFS)
 # the model (src/model.hpp): 35b (Qwen4-35B-A3B, prod: Flash-Next's architecture at smaller shapes, the same
@@ -163,7 +168,7 @@ ds41: $(DS41_BIN)
 # when their text changes, as a rewritten stamp rebuilds everything. stamp(file,text)
 stamp = $(if $(and $(findstring x$(2)x,x$(file <$(1))x),$(findstring x$(file <$(1))x,x$(2)x)),,$(file >$(1),$(2)))
 $(shell mkdir -p build)
-$(call stamp,build/ncard,$(FNX_NCARD) $(FNX_FF_BLOCKS)$(if $(FNX_FF_AUTO), auto)$(if $(FNX_FF_MAX_BLOCKS), max=$(FNX_FF_MAX_BLOCKS)))
+$(call stamp,build/ncard,$(FNX_NCARD) $(FNX_FF_BLOCKS)$(if $(FNX_FF_AUTO), auto)$(if $(FNX_FF_MAX_BLOCKS), max=$(FNX_FF_MAX_BLOCKS))$(if $(FNX_STREAM_WEIGHTS), stream))
 $(call stamp,build/arch,$(ARCH))
 $(call stamp,build/model,$(FNX_MODEL))
 # nvcc's last version line, "none" when there is none: the CPU tests still build, anything CUDA fails at its first nvcc.
