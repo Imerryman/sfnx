@@ -99,10 +99,10 @@ class ReadGate(unittest.TestCase):
         self.assertTrue(rc == 0 and "agrees with arm 1, the yardstick stands alone" in said, said)
 
     def test_places_that_tip_by_themselves(self):
-        def tips(t, j, cost, kl):   # any two arms far apart, one that only rounds otherwise as well
+        def tips(t, j, cost, kl):   # any two arms far apart at a quarter of the places, the one that only rounds otherwise at others than arm 2
             for a in range(7):
                 for b in range(7):
-                    if a != b and {a, b} != {SET, DIRECT} and (t + j + a * b) % 3 == 0: kl[a][b] = .8
+                    if a != b and {a, b} != {SET, DIRECT} and (t + j + a + b) % 4 == 0: kl[a][b] = .8
         rc, said = self.verdict(tips)
         self.assertEqual(rc, 3)
         self.assertIn("THE GATE IS VOID (reads of up to 512 rows)", said)
