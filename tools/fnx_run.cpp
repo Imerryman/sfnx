@@ -1358,9 +1358,11 @@ static int lanes_decode_run(fnx::Engine& e, const std::string& run, const LanePr
         std::printf("lanes_decode %s: %llu graphs refused on a card behind the first, %llu dropped for room, %llu windows without one, ring tags begun again %llu times\n", run.c_str(),
                     e.graphs_refused - refused0, e.graphs_dropped - dropped0, e.windows_plain - plain0, e.ring_restarts - restarts0);
         if (const auto line = e.busy_report(); !line.empty()) std::printf("lanes_decode busy %s: %s\n", run.c_str(), line.c_str());
-        if (const auto now = e.experts_moved(); now != moved0 && windows)
-            std::printf("lanes_decode moves %s: %.1f experts a window on stage 0 and %.1f on stage 1, %llu waited for\n", run.c_str(), double(now[0] - moved0[0]) / double(windows),
-                        double(now[1] - moved0[1]) / double(windows), (unsigned long long) (now[2] - moved0[2]));
+        if (const auto now = e.experts_moved(); now != moved0 && windows) {
+            const auto more = [&](size_t i) { return (unsigned long long) (now[i] - moved0[i]); };
+            std::printf("lanes_decode moves %s: %.1f experts a window on stage 0 and %.1f on stage 1, %llu waited for, %llu and %llu copied in a pause\n", run.c_str(),
+                        double(more(0)) / double(windows), double(more(1)) / double(windows), more(2), more(3), more(4));
+        }
 #else
         (void) windows;
 #endif

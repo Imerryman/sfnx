@@ -81,6 +81,7 @@ struct SwapCopies final : CardCopies {
     CopiesPutOff off;
     std::array<std::mutex, 2> sending;
     std::array<std::vector<cudaEvent_t>, 2> on_its_way;   // the last swap sent in a pause, a card each
+    std::array<std::atomic<uint64_t>, 2> paused{};        // the swaps that found one
     SwapCopies(const std::vector<LoadedCard>& loaded, int threads, const std::vector<CardPlan>& plans, const cpu::NumaArena* pinned) : lanes(size_t(threads)), arena(pinned) {
         try {
             if (pinned) {
@@ -149,6 +150,7 @@ struct SwapCopies final : CardCopies {
         }
         before.clear();
         for (const auto& c : off.one(stage)) send(c), before.push_back(cards[size_t(c.card)].there[size_t(c.to)]);
+        paused[size_t(stage)] += !before.empty();
         return !before.empty();
     }
     void needed(int stage, long ticket) {   // whatever window `ticket`'s tables have
@@ -800,10 +802,11 @@ void adapt_load(Runtime& rt) {
     std::fprintf(stderr, "ds41 adapt: %d free expert slots a card, %s, in over %.2f x heat + %.1f, heat x %.2f a window\n",
                  swaps, t.pinned ? "copies queued on the cards" : (std::to_string(o.threads) + " copy threads").c_str(), o.margin, o.plus, o.decay);
 }
-std::array<uint64_t, 3> adapt_moves(const Runtime& rt) {
+std::array<uint64_t, 5> adapt_moves(const Runtime& rt) {
     if (!rt.cpu_tier || !rt.cpu_tier->residency) return {};
     const auto& s = rt.cpu_tier->residency->stats();
-    return {s.by_stage[0], s.by_stage[1], s.late};
+    const auto& paused = rt.cpu_tier->swap_copies->paused;
+    return {s.by_stage[0], s.by_stage[1], s.late, paused[0], paused[1]};
 }
 void adapt_reset(Runtime& rt) {
     const auto on = env_int("FNX_DS41_ADAPT_RESET", 0);
