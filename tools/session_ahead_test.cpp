@@ -326,7 +326,7 @@ void first_message() {
     s.park();
     check(cache->parked.size() == 2, "the message and the conversation that read it");
     std::swap(cache->parked[0], cache->parked[1]);
-    check(read(prompt(5, 100)) == 1500 && cache->parked.size() == 2, "a conversation cut down for what the system message had");
+    check(read(prompt(5, 100)) == 1500 && cache->parked.size() == 2 && cache->parked[0].used, "a conversation cut down for what the system message had");
     // without it, a checkpoint at its end in another conversation does as well; that one goes on where it was
     s.park();
     cache->parked.clear();
@@ -334,6 +334,7 @@ void first_message() {
     s.park();
     cache->parked.erase(cache->parked.begin());
     check(cache->parked.size() == 1 && read(prompt(5, 100)) == 1500 && cache->parked.size() == 1, "a beginning shared with a parked conversation");
+    check(!cache->parked[0].used, "which is the first to go");
     s.park();
     check(read(prompt(1, 4100)) == 5500, "which is all there");
     cache->budget = 1;
