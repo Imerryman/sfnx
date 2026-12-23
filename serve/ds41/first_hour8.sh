@@ -93,7 +93,11 @@ accept() {   # under the lock, a card at a time (a card that fails is named, the
 held() {   # held NAME BUILD LIMIT WORK.sh CUT VAR=...      the drafter on card 4, the second stage's first: no window runs beside it there
     export BASE; if (( N == 8 )); then source "$BASE/cards8.env"; export CARDS; fi   # (six: hold.sh knows them)
     [[ $4 == std_agents.sh || $4 == candidate.sh ]] && ! grep -q '"giveway_new_tokens": *true' "$2/serve/sfnx-ds41.json" && echo "note: this build's serve/sfnx-ds41.json has no giveway_new_tokens: a turn waits for the whole of another session's long read"
-    flock -w 7200 "$LOCK" "$here/hold.sh" "$1" "$2" "$3" "$here/$4" "FNX_STAGES=0-3:0-$5,4-$((N - 1)):$5-40" "FNX_DSPARK_DEVICE=${DRAFTER:-$(( N == 8 ? 4 : 0 ))}" "${@:6}"
+    local rc r
+    flock -w 7200 "$LOCK" "$here/hold.sh" "$1" "$2" "$3" "$here/$4" "FNX_STAGES=0-3:0-$5,4-$((N - 1)):$5-40" "FNX_DSPARK_DEVICE=${DRAFTER:-$(( N == 8 ? 4 : 0 ))}" "${@:6}"; rc=$?
+    r=$(newest "$1" 1)   # how quiet the box's memory was, beside every result (memwatch.py keeps the record)
+    [[ -d $r ]] && { echo "vm.compaction_proactiveness $(cat /proc/sys/vm/compaction_proactiveness) at the end; $(python3 "$here/memsum.py" "$r" 2>&1 | tail -1)"; } | tee "$r/memory.txt"
+    return $rc
 }
 
 served="FNX_DS41_BUSY=1 FNX_BATCH_TRACE=1 FNX_DS41_SERVER_SLOTS=1 FNX_DS41_FETCH=1 FNX_DS41_NEXT_FIRST=1" fast="FNX_DS41_DRAFT_FAST=2 FNX_DS41_BULK_SHARED=2048"
