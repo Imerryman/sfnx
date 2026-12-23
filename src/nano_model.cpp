@@ -16,7 +16,7 @@ enum class Ty : uint8_t { F32, SMALL, DENSE, MXFP4 };
 bool type_ok(Ty want, uint32_t t) {
     switch (want) {
         case Ty::F32: return t == T_F32;
-        case Ty::SMALL: return t == T_F32 || t == T_F16;
+        case Ty::SMALL: return t == T_F32 || t == T_F16 || (FNX_FLASH && t == T_BF16);
         case Ty::DENSE: return t == T_Q8_0 || t == T_F16 || t == T_BF16 || t == T_F32;
         case Ty::MXFP4: return t == T_MXFP4;
     }
@@ -25,7 +25,7 @@ bool type_ok(Ty want, uint32_t t) {
 const char* ty_name(Ty t) {
     switch (t) {
         case Ty::F32: return "F32";
-        case Ty::SMALL: return "F32 or F16";
+        case Ty::SMALL: return FNX_FLASH ? "F32, F16 or BF16" : "F32 or F16";
         case Ty::DENSE: return "Q8_0, F16, BF16 or F32";
         case Ty::MXFP4: return "MXFP4";
     }
@@ -110,6 +110,9 @@ const char* const KNOWN_KEYS[] = {
     "expert_weights_norm", "expert_weights_scale", "feed_forward_length", "hyper_connection.count", "moe_latent_size",
     "nextn_predict_layers", "rope.freq_base", "router_bias_space", "ssm.conv_kernel", "ssm.group_count",
     "ssm.inner_size", "ssm.state_size", "ssm.time_step_rank", "vocab_size",
+#if FNX_FLASH
+    "ssm.decay_min",
+#endif
 };
 
 // the keys every file of the model carries alike, with the engine's values
@@ -145,12 +148,22 @@ void model_keys(const Layout& L, Errs& e) {
     key_is(L, P + "hyper_connection.count", NSTREAM, "residual streams", e);
     if (L.ints.count(P + "vocab_size")) key_is(L, P + "vocab_size", VOCAB, "the vocabulary", e);
     auto b = L.strs.find(P + "router_bias_space");
+#if FNX_FLASH
+    if (b == L.strs.end() || b->second != "logit")
+        e.add(P + "router_bias_space is " + (b == L.strs.end() ? std::string("missing") : "'" + b->second + "'") +
+              ", want 'logit' (the bias added to the router's logits)");
+    auto d = L.floats.find(P + "ssm.decay_min");
+    if (d == L.floats.end() || d->second != (double) DECAY_MIN)
+        e.add(P + "ssm.decay_min is " + (d == L.floats.end() ? std::string("missing") : std::to_string(d->second)) + ", want " +
+              std::to_string(DECAY_MIN) + " (the lower bound of the GDP decay's exponent)");
+#else
     if (b == L.strs.end() || b->second != "score")
         e.add(P + "router_bias_space is " + (b == L.strs.end() ? std::string("missing") : "'" + b->second + "'") +
               ", want 'score' (the bias added to the sigmoid scores; the engine has no logit-space router)");
     // llama.cpp clamps the GDP decay when the file names a lower bound; Mistral's config has none, nor the engine
     if (L.floats.count(P + "ssm.decay_min") || L.ints.count(P + "ssm.decay_min"))
         e.add(P + "ssm.decay_min is set: the engine has no clamp on the GDP decay");
+#endif
 }
 
 void mixer_tensors(Contract& c, const std::string& b, Mixer m, bool draft) {
@@ -183,8 +196,8 @@ void mixer_tensors(Contract& c, const std::string& b, Mixer m, bool draft) {
 
 void moe_tensors(Contract& c, const std::string& b, bool draft) {
     // required in the draft block too: llama.cpp falls back to the ffn_norm read when a draft GGUF lacks it, which the
-    // engine does not (both files people download carry it)
-    c.add(b + "ffn_pre_exp_norm.weight", Ty::F32, {N}, Share::COPY, draft);
+    // engine does not (both files people download carry it). Flash's draft block has none, and is made for that read
+    if (!draft || DRAFT_PRE_NORM) c.add(b + "ffn_pre_exp_norm.weight", Ty::F32, {N}, Share::COPY, draft);
     c.add(b + "ffn_gate_inp.weight", Ty::DENSE, {N, NEXP}, Share::COPY, draft);
     c.add(b + "exp_probs_b.bias", Ty::F32, {NEXP}, Share::COPY, draft);
     c.add(b + "ffn_latent_down.weight", Ty::DENSE, {N, LAT}, Share::COPY, draft);
@@ -279,7 +292,7 @@ size_t card_bytes(const TensorDesc& t, Share sh, const CardSplit& s) {
 }
 
 [[noreturn]] void fail(const Errs& e) {
-    std::string m = "nano: the GGUF is not the Nano the engine is written for (" + std::to_string(e.v.size()) + " problem" +
+    std::string m = std::string(FNX_FLASH ? "flash" : "nano") + ": the GGUF is not the " + NAME + " the engine is written for (" + std::to_string(e.v.size()) + " problem" +
                     (e.v.size() == 1 ? "" : "s") + "):";
     const size_t shown = e.v.size() < 40 ? e.v.size() : 40;
     for (size_t i = 0; i < shown; ++i) m += "\n  " + e.v[i];

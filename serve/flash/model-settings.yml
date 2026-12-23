@@ -1,0 +1,6 @@
+# aider's settings for the trial, as the recorded Qwen and Nano runs had them: diff edits, and no temperature sent, so the server's own sampling holds
+- name: openai/mistral-5-flash
+  edit_format: diff
+  use_temperature: false
+  extra_params:
+    max_tokens: 32768

@@ -360,6 +360,14 @@ struct Up {
     }
     // rows `rows` of a 2-D F32 tensor (ne1 indexes rows)
     float* f32_rows(const Tensor& t, const std::vector<int>& rows, size_t row_floats) {
+#if FNX_NANO && FNX_FLASH
+        if (t.type == T_BF16) {   // the indexer's head weights: widened first, then the same rows
+            const std::vector<float> v = nano::values(t, (size_t) t.ne[0] * (size_t) t.nrows());
+            Tensor wide = t;
+            wide.type = T_F32, wide.data = (const uint8_t*) v.data(), wide.nbytes = v.size() * 4;
+            return f32_rows(wide, rows, row_floats);
+        }
+#endif
         if (t.type != T_F32) throw std::runtime_error(t.name + " is not F32");
         if ((size_t) t.ne[0] != row_floats)
             throw std::runtime_error(t.name + " is " + std::to_string(t.ne[0]) + " floats a row, not the " + std::to_string(row_floats) +
@@ -921,8 +929,8 @@ void nano_load_block(Up& up, const std::function<const Tensor&(const std::string
     if (streams) {
         std::vector<float> hc(HCW_N, 0.f);   // the parts a block has no FFN or no MoE for are never read
         auto put_hc = [&](const char* name, int off, int n) {
-            const float* f = nano_f32v(T(name), (size_t) n);
-            std::copy(f, f + n, hc.begin() + off);
+            const std::vector<float> f = nano::values(T(name), (size_t) n);
+            std::copy(f.begin(), f.end(), hc.begin() + off);
         };
         put_hc("hc_attn_read.weight", HCW_ATTN_READ, 3);
         put_hc("hc_attn_write.weight", HCW_ATTN_WRITE, 3);
@@ -980,7 +988,8 @@ void nano_load_block(Up& up, const std::function<const Tensor&(const std::string
         nano_q8(w.d_dn, N, s.fds, at + "ffn_down columns");
     }
     if (ffn == nano::Ffn::MOE) {
-        w.pre_exp_norm = up.f32(T("ffn_pre_exp_norm.weight"), N);
+        // none in Flash's draft block: its routed path reads what its shared expert reads, after the attention
+        if (streams || nano::DRAFT_PRE_NORM) w.pre_exp_norm = up.f32(T("ffn_pre_exp_norm.weight"), N);
         w.router = up.f32_rows(T("ffn_gate_inp.weight"), range(0, NEXP), N);
         w.lat_dn = up.dense(up.rows(T("ffn_latent_down.weight"), s.lat_r));
         w.probs_b = up.f32(T("exp_probs_b.bias"), NEXP);
