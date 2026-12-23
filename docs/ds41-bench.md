@@ -10,6 +10,7 @@ scripts of [ds41-gpu-test-plan.md](ds41-gpu-test-plan.md) and run under the same
 | `ab_agents.sh` | 9 an arm | two agents with and without the switches that let streams go on beside a read |
 | `beside.sh` | 9 | what a short read and a writer cost each other |
 | `provoke.sh` | 18 | whether the server survives a read that was stopped, parked, or finds the page store full |
+| `card_checks.sh` | 35 | what only the cards can show of the second review round's fixes: a verdict a case, and the run fails when one did |
 | `soak.sh` | hours | whether it is still the same server after hours of mixed traffic |
 | `polyglot_side.sh` beside any served run | 5-6 hours for all 225 | how well it codes, on the exercises other models did here |
 | `first_hour8.sh` | 60 | eight cards: the cards themselves, the kernels, one writer and two at a cut, then the server |
@@ -29,6 +30,10 @@ Read the lines in this order:
 `agent_table.py RUN...` sets runs beside each other, with what the cards did meanwhile. With `FNX_DS41_BUSY=1` the engine's own counters are in it.
 
 **A second run needs a second load.** Experts move towards what a session asks for, so the same conversations are faster the second time.
+
+**Beside a long read** (`beside`): what the others get while one session's 133,000 tokens are read. The front end lets a long read give way to a shorter
+request, but reckons by whole conversations unless the server's config has `"giveway_new_tokens": true`. Without it a turn of 200 new tokens waits for the
+whole read: 69 s on six cards.
 
 **What a difference has to be.** One agent alone repeats to within 1% from load to load. Several together do not: they answer differently each time, and
 their total hangs on how long the replies happen to be. Two agents made 58, 56 and 46 tok/s on three loads of builds that are equally fast alone; the
