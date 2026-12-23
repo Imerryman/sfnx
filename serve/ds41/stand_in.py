@@ -49,6 +49,24 @@ def lab():   # fnx_run MODEL lanes_decode block N RUN...
         elif run.startswith("parked="):
             prompt(run[7:])
             print("lanes_decode ds41 parked and brought back, 1 rows, the draft's on card 0: the same bits", flush=True)
+        elif run.startswith("turns="):
+            a = run[6:].split(",")
+            if len(a) < 4 or not a[2].isdigit(): fail("turns= takes tokens, cuts, a count and arms: " + run)
+            prompt(a[0])
+            if not pathlib.Path(a[1]).is_file(): fail("no cuts " + a[1])
+            for i, arm in enumerate(a[3:]):
+                for x in arm.split("+") if arm != "-" else []:
+                    if x == "moved" and arm.startswith(x) or arm == "direct": continue
+                    if not re.fullmatch(r"FNX_DS41_BULK_[A-Z0-9_]+=[^=]*", x): fail("no arm: " + arm)
+                    seen.add(x.split("=")[0])
+                if now.get("FNX_TURNS_TABLE"):   # read_gate.py's: two reads, three tokens behind each, every answer as good as the next
+                    with open(now["FNX_TURNS_TABLE"], "a") as t:
+                        if not i: print("# a rehearsal", *(f"# arm {k} {x}" for k, x in enumerate(a[3:])), "# reads 3 3", sep="\n", file=t)
+                        for turn, rows in (1, 190), (2, 2300):
+                            for j in range(3): print(turn, rows, 1000, j, i, 0, 1.0, 0.5, 7, 1.0, *(1e-3 * (k != i and {arm, x} != {"-", "direct"}) for k, x in enumerate(a[3:])), file=t)
+                print(f"turns arm 0 {arm}: 190.0 rows a read, median 600.0 ms, mean 600.0", flush=True)
+            if now.get("FNX_TURNS_TABLE"):
+                with open(now["FNX_TURNS_TABLE"], "a") as t: print("# end", file=t)
         else:
             lanes = re.split("[,>]", run)   # ">": read while the ones before it decode
             for p in lanes: prompt(p)
@@ -63,6 +81,7 @@ def lab():   # fnx_run MODEL lanes_decode block N RUN...
                 for i, p in enumerate(lanes): print(f"lanes_decode ids lane={i}:" + "".join(f" {(sum(map(ord, p)) * 7 + k * 31) % 1000}" for k in range(n)), flush=True)
             if now.get("FNX_BDECODE_LEAVE_MIB"): print(f"lanes_decode {run}: 0 buffers and graphs made on the full cards, 1000 before, 16 MiB free after it", flush=True)
     settings(seen)
+    sys.exit(int(os.environ.get("STAND_IN_RC", 0)))   # (a test's: a lab that has done all of its work and fails)
 
 
 def serve():
@@ -101,6 +120,11 @@ def serve():
         elif f and f[0] in ("GEN", "BGEN"):
             slot, cap, ids = (int(f[1]) if f[0] == "BGEN" else None), int(f[2 if f[0] == "BGEN" else 1]), [int(i) for i in f[-1].split(",")]
             held, left = begin(ids), text + [1]
+            if slot is not None and os.environ.get("FNX_DS41_DRAFT_FIRST") == "1":   # its first token comes with the slot's others
+                say(f"DONE 0 {len(ids)} 5.0 0.0 length 0 0 {held}")
+                active[slot] = [left, cap, 0]
+                say(f"BADM {slot} 1")
+                continue
             say(f"T {left.pop(0)}")
             if slot is None:
                 for t in left:

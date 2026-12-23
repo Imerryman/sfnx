@@ -59,4 +59,5 @@ void adapt_reset(Runtime&);                                   // FNX_DS41_ADAPT_
 // As window `launched` has been launched (slot: its), and as the last stage's part of `oldest` has been queued (settling; slot: its)
 void adapt_decide(Runtime&, unsigned launched, unsigned oldest, int slot, bool settling);
 void adapt_read(Runtime&, const uint32_t* picks);              // a prompt read in bulk, no window in flight: its picks [NL * NEXP]
+void adapt_hold(Runtime&, bool on);                            // the placement stays, whatever is asked for; swaps under way still end
 }

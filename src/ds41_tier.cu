@@ -257,6 +257,7 @@ struct CpuTier {
     std::vector<Pinned<unsigned>> picks;    // by ticket slot: the cards' pick counters after its window
     std::vector<unsigned> picks_seen, picks_new;
     bool adapting = false;                  // the present Engine moves experts
+    bool held = false;                      // (adapt_hold)
     bool swap_idle = true;                  // (FNX_DS41_ADAPT_IDLE=0: copies queued on the cards start at once)
     bool warming = false, timing = false;
     PhaseStats ticks{}, last_ticks{};
@@ -459,7 +460,7 @@ static void adapt_attach(CpuTier& t, size_t stage) {
     if (!stage) {
         const auto on = env_int("FNX_DS41_ADAPT", 0);
         if ((on != 0 && on != 1) || (on && !t.residency)) throw std::runtime_error("FNX_DS41_ADAPT=1: the Model was loaded without it");
-        t.adapting = on != 0;
+        t.adapting = on != 0, t.held = false;
         const auto idle = env_int("FNX_DS41_ADAPT_IDLE", 1);
         if (idle != 0 && idle != 1) throw std::runtime_error("FNX_DS41_ADAPT_IDLE: 0 or 1");
         t.swap_idle = idle == 1;
@@ -799,7 +800,7 @@ void adapt_settled(Runtime& rt, int slot) {
         t.picks_new[i] = grew ? d : 0;
         if (grew) t.picks_seen[i] = now[i];
     }
-    t.residency->settled(t.picks_new.data());
+    if (!t.held) t.residency->settled(t.picks_new.data());
 }
 // Uploads slow a window that runs meanwhile, on the cards and in RAM. A window alone keeps the first stage busy for its first half and the
 // second for the rest: the second's cards take their experts as it is launched, the first's when it has left them. With another window on its way
@@ -825,7 +826,10 @@ void adapt_decide(Runtime& rt, unsigned launched, unsigned oldest, int slot, boo
     }
 }
 void adapt_read(Runtime& rt, const uint32_t* picks) {
-    if (rt.cpu_tier && rt.cpu_tier->adapting) rt.cpu_tier->residency->settled(picks);
+    if (rt.cpu_tier && rt.cpu_tier->adapting && !rt.cpu_tier->held) rt.cpu_tier->residency->settled(picks);
+}
+void adapt_hold(Runtime& rt, bool on) {
+    if (rt.cpu_tier) rt.cpu_tier->held = on;
 }
 std::string adapt_check(Runtime& rt, const Gguf& g, int most) {
     if (!rt.cpu_tier || !rt.cpu_tier->residency) return {};

@@ -222,7 +222,8 @@ its contract's programs and tests, and refuses every other program by name.
   `src/expert_tier.hpp`); each window's cold experts go to the pool as one entry each with every row that picked them;
   card 0 adds the pool's part before the block's sum, and a block with no cold pick never waits; between windows heat
   admission swaps a hot cold expert in for its block's coldest resident. Prompts read through windows (no prompt path),
-  and there are no per-card host copies. `FNX_CPU_POOL_THREADS` (a part's threads; default its node's cores less one),
+  and there are no per-card host copies. `FNX_CPU_POOL_THREADS` (a part's threads; default its node's cores less one), `FNX_CPU_POOL_SPARE` (so many of its last cores it leaves alone; with
+  twice the other cores for `_THREADS` both threads of each compute),
   `FNX_CPU_POOL_NODES=a,b` (the arena's parts; default every node the process may use), `FNX_CPU_POOL_WAIT_MS` (card 0's
   wait for an answer, default 1000), `FNX_CPU_POOL_CALIB=0` (skip the load-time calibration), `FNX_TIER_ADMIT=0` (no
   swaps), `FNX_TIER_INFLIGHT` (swaps at once and spare slots a card, default 8), `FNX_TIER_MARGIN` / `_PLUS` / `_DECAY`
@@ -420,6 +421,9 @@ DeepSeek's speed settings, what they need and what they measured: [ds41-speed.md
 `_SHARED_PCT`, `_AT_ONCE`, `_BESIDE`); `_POOL_POSITIONS`; several streams `_SERVER_PIPE`, `_SERVER_SLOTS`, `_GRAPH_BY_ROWS`, `_NEXT_FIRST`, `_FETCH`;
 `_HOST_CPUS`; `_RESERVE_MIB`. For measuring and testing: `_BUSY`, `_GRAPH_LIMIT`, `_RING_TAGS`, `_BULK_TIMING`, `_BULK_AGAINST`, `_BULK_SUM32`, `_BULK_ATTN`,
 and the lab's `FNX_BDECODE_LEAVE_MIB=N`: a run on cards with N MiB left.
+For an agent's turns: `_BULK_QUICK`, `_BULK_CPU_US`, `_PROMPT_KEPT`, `_DRAFT_FIRST`; `_BULK_PICKS` writes a read's picks to a file. And for
+any model `FNX_PROMPT_CHECKPOINT=1`, with which the log says for every prompt how much of it the conversation cache held (`FNX_CACHE_TRACE=1`: that alone),
+and `FNX_SHARED_CHECKPOINT=1` (`docs/ds41-speed.md`).
 
 See [DS41 CPU service timing](ds41-cpu-service.md) for the optional
 `FNX_DS41_CPU_TRACE_CALLS` mailbox trace.

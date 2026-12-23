@@ -55,6 +55,17 @@ class GenerationBlock(jinja2.ext.Extension):
         return caller()
 
 
+def without_empty_turns(messages: list[dict]) -> list[dict]:
+    """Completed empty assistant turns are no examples for the next reply: they go, but for the final message.
+    (#843.  STRATA_KEEP_EMPTY_TURNS=1 renders them as before.)"""
+    if os.environ.get("STRATA_KEEP_EMPTY_TURNS") == "1":
+        return list(messages)
+    return [m for i, m in enumerate(messages)
+            if i == len(messages) - 1 or not (isinstance(m, dict) and m.get("role") == "assistant"
+                                              and not m.get("tool_calls") and not _text_of(m.get("content")).strip()
+                                              and not _has_image(m.get("content")))]
+
+
 class ChatTemplate:
     """The model's chat template, rendered with the same Jinja settings as transformers' apply_chat_template."""
 
@@ -75,14 +86,8 @@ class ChatTemplate:
 
     def render(self, messages: list[dict], tools: list[dict] | None = None, add_generation_prompt: bool = True,
                **kwargs) -> str:
-        # Do not use completed empty assistant turns as examples for the next reply. Keep the final message.
-        # (#843.  STRATA_KEEP_EMPTY_TURNS=1 renders them as before.)
-        messages = [m for i, m in enumerate(messages)
-                    if i == len(messages) - 1 or os.environ.get("STRATA_KEEP_EMPTY_TURNS") == "1" or not (isinstance(m, dict) and m.get("role") == "assistant"
-                                                      and not _text_of(m.get("content")).strip()
-                                                      and not _has_image(m.get("content")) and not m.get("tool_calls"))]
-        return self.template.render(messages=messages, tools=tools, add_generation_prompt=add_generation_prompt,
-                                    **kwargs)
+        return self.template.render(messages=without_empty_turns(messages), tools=tools,
+                                    add_generation_prompt=add_generation_prompt, **kwargs)
 
     def _detect_caps(self) -> dict[str, bool]:
         """llama.cpp's capability names, checked at load time against this template and its tool-call format.
@@ -430,8 +435,9 @@ TOOL_LITERAL_TAGS = {"</tool_call>": "\U000F0E07", "<tool_call>": "\U000F0E08", 
 # well (ids 128825, 128840, 128841), so a tool result quoting a call (a file that documents the format) handed the model
 # real markup.  The model's own encoder (encoding.py tokenize_prompt) reads the text of every message as text, the
 # assistant's too, so unlike `</tool_call>` an assistant message keeps none: its calls are written from "tool_calls".
+# No other model has such tokens, and none of their prompts is marked for them: literal_tags() adds these for DeepSeek's profile.
 DSML_TAGS = {"｜DSML｜": "\U000F0E0B", "<dsml:": "\U000F0E0C", "</dsml:": "\U000F0E0D"}
-LITERAL_TAGS = {**THINK_TAGS, **VISION_TAGS, **TOOL_LITERAL_TAGS, **DSML_TAGS}
+LITERAL_TAGS = {**THINK_TAGS, **VISION_TAGS, **TOOL_LITERAL_TAGS}
 THINK_MARKS = {v: k for k, v in LITERAL_TAGS.items()}
 CONTROL_MARK0 = 0xF0E10      # the control tokens' marks start here, clear of the two sets above
 
@@ -450,6 +456,16 @@ class LiteralTags(dict):
             tags.add(tag)
         return {start: (sorted(lengths), tags) for start, (lengths, tags) in out.items()}
 
+    @functools.cached_property
+    def own(self) -> "LiteralTags":
+        """The tags of an assistant message's text: it keeps its calls' markup as written."""
+        return LiteralTags((t, v) for t, v in self.items() if t not in TOOL_LITERAL_TAGS)
+
+    @functools.cached_property
+    def marks(self) -> tuple[dict[str, str], re.Pattern]:
+        """Each mark's tag, and the pattern of a mark."""
+        return {mark: tag for tag, mark in self.items()}, re.compile(_any_of(self.values()))
+
     def inside(self, text: str, first: bool = False) -> set[str]:
         """The tags `text` holds (`first`: one of them is enough)."""
         found = set()
@@ -465,13 +481,14 @@ class LiteralTags(dict):
         return found
 
 
-def literal_tags(controls) -> dict[str, str]:
+def literal_tags(controls, profile: "TemplateProfile | None" = None) -> dict[str, str]:
     """LITERAL_TAGS plus a mark for each control token's text (`controls`: the tokenizer's CONTROL literals,
     <|im_start|>, <|im_end|>, <|endoftext|>, ...).  The rendered prompt is encoded with those literals parsed, so one
     written inside a message - a file an agent reads, a pasted chat template - opened or ended a turn there.  Longest
-    first, as the tokenizer matches them: a literal inside a longer one is not marked before it."""
-    tags = {**LITERAL_TAGS, **{c: chr(CONTROL_MARK0 + k) for k, c in enumerate(c for c in controls
-                                                                                if c not in LITERAL_TAGS)}}
+    first, as the tokenizer matches them: a literal inside a longer one is not marked before it.  `profile`: the
+    template's; DeepSeek's has DSML_TAGS too."""
+    known = {**LITERAL_TAGS, **DSML_TAGS} if profile is not None and profile.output == "deepseek" else LITERAL_TAGS
+    tags = {**known, **{c: chr(CONTROL_MARK0 + k) for k, c in enumerate(c for c in controls if c not in known)}}
     tags = dict(sorted(tags.items(), key=lambda t: -len(t[0])))
     marks = set(tags.values())
     # A literal with a mark in it may only come to be as another one is replaced: such a pack is gone through one by one.
@@ -558,7 +575,7 @@ def mark_think_literals(messages: list[dict], tools: list[dict] | None, tags: di
     if not _has_tag(messages, tags) and not _has_tag(tools, tags):
         return messages, tools, False
     out = []
-    own = type(tags)((t, v) for t, v in tags.items() if t not in TOOL_LITERAL_TAGS)     # what an assistant message keeps as written
+    own = tags.own if isinstance(tags, LiteralTags) else {t: v for t, v in tags.items() if t not in TOOL_LITERAL_TAGS}
     for m in messages:
         m = dict(m)
         content = m.get("content")
@@ -598,8 +615,8 @@ def _any_of(chars) -> str:
 def unmark_think_literals(prompt: str, tags: dict[str, str] = LITERAL_TAGS) -> tuple[str, list[tuple[int, int]]]:
     """The rendered prompt with THINK_TAGS' marks turned back into the tags' text, and the (start, end) spans of those
     tags in it: the server encodes them as ordinary text (the tokenizer's encode_plain_spans)."""
-    marks = THINK_MARKS if tags is LITERAL_TAGS else {v: k for k, v in tags.items()}
-    mark_re = _THINK_MARK_RE if tags is LITERAL_TAGS else re.compile(_any_of(marks))
+    marks, mark_re = (THINK_MARKS, _THINK_MARK_RE) if tags is LITERAL_TAGS else \
+        (tags if isinstance(tags, LiteralTags) else LiteralTags(tags)).marks
     out, spans, pos, n = [], [], 0, 0
     for m in mark_re.finditer(prompt):
         out.append(prompt[pos:m.start()])

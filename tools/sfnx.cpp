@@ -35,7 +35,6 @@
 #include <optional>
 #include <random>
 #include <set>
-#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -247,20 +246,20 @@ std::vector<std::string> split_commas(const std::string& s) {
 }
 
 GenReq parse_gen(const std::string& line, int vocab, int pad, bool batch, bool images) {
-    std::istringstream is(line);
+    sfnx::Words is{line};
     std::string cmd, word;
     GenReq r;
-    is >> cmd;
+    is.next(cmd);
     if (batch) {
-        if (!(is >> word)) throw std::runtime_error(cmd + ": no slot");
+        if (!is.next(word)) throw std::runtime_error(cmd + ": no slot");
         r.slot = field_int(cmd, "slot", word);
     }
-    if (!(is >> word)) throw std::runtime_error(cmd + ": no max_new");
+    if (!is.next(word)) throw std::runtime_error(cmd + ": no max_new");
     r.max_new = field_int(cmd, "max_new", word);
     if (r.max_new < 1) throw std::runtime_error(cmd + ": max_new must be a number >= 1");
     std::string ids, emb_path;
     std::vector<uint64_t> img_keys;
-    while (is >> word) {
+    while (is.next(word)) {
         const size_t eq = word.find('=');
         if (eq == std::string::npos) {
             if (images && emb_path.empty()) {
@@ -309,19 +308,14 @@ GenReq parse_gen(const std::string& line, int vocab, int pad, bool batch, bool i
         }
         else throw std::runtime_error(cmd + ": unknown key " + k);
     }
-    if (is >> word) throw std::runtime_error(cmd + ": text after the token ids");
+    if (is.next(word)) throw std::runtime_error(cmd + ": text after the token ids");
     if (ids.empty()) throw std::runtime_error(cmd + ": no token ids");
     try {
         fnx::check_sampling(r.s);
     } catch (const std::runtime_error& ex) {
         throw std::runtime_error(cmd + ": " + ex.what());
     }
-    for (const std::string& t : split_commas(ids)) {
-        long long v = 0;
-        if (!fnx::parse_whole(t.c_str(), v)) throw std::runtime_error(cmd + ": token id '" + t + "' is not a whole number");
-        if (v < 0 || v >= vocab) throw std::runtime_error(cmd + ": token id " + t + " outside the vocabulary");
-        r.ids.push_back((int) v);
-    }
+    if (const std::string wrong = sfnx::read_ids(ids, vocab, r.ids); !wrong.empty()) throw std::runtime_error(cmd + ": " + wrong);
     if (images) attach_images(r, emb_path, img_keys, pad);
     // SFNX_TEST_PROMPT=FILE.bin with SFNX_TEST_PROMPT_CONFIRM=1 (measurements only; check_test_prompt at start): a text
     // request's ids replaced by the file's, so a request through the front end reads exactly the tokens fnx_run reads
@@ -431,6 +425,9 @@ struct Server {
     const fnx::ds41::BulkShare shared = fnx::ds41::bulk_share_option(prompt_pairs && e.reads_in_bulk());
     const bool beside = shared.rows && m.ds41_rt && m.ds41_rt->bulk_now.beside;
     const bool solo_routes = fnx::ds41::solo_routes_option(m.ds41_rt && m.ds41_rt->cpu_tier);
+    // FNX_DS41_DRAFT_FIRST=1: a request's first token comes out of the first window its lane shares with the others, drafts behind it, and not out
+    // of a window of its own that they wait for. (Session::generate reads it too: alone, the first window has drafts.)
+    const bool draft_first = fnx::env_int("FNX_DS41_DRAFT_FIRST", 0) != 0;
     fnx::ds41::AdmissionTicket<fnx::BatchDecoder> companion;
 #endif
 
@@ -904,6 +901,8 @@ struct Server {
         return true;
     }
 
+    static void say_progress(int done, int total) { say("PP " + std::to_string(done) + " " + std::to_string(total)); }
+
     // a prompt read's progress for request seq: PP, the end of the read on STOP, on BYIELD or BSTOP for this slot (a
     // batch read; slot -1, a solo read, ends on a BYIELD it can give way to), the decoding slots' windows. A decoding
     // window that finds no room is no failure of the read's request: it ends the engine, as it does outside a read
@@ -924,7 +923,7 @@ struct Server {
 #else
         return [this, slot, seq](int done, int total) {
 #endif
-            say("PP " + std::to_string(done) + " " + std::to_string(total));
+            say_progress(done, total);
 #if FNX_DS41
             const bool served = companion.active();
             if (served) {
@@ -994,6 +993,7 @@ struct Server {
             if (slots[(size_t) i].lane >= 0) {
                 e.use_lane(slots[(size_t) i].lane);
                 k = common_prefix(e.history(), ids);
+                if (slots[(size_t) i].sess) k = slots[(size_t) i].sess->reusable(k, ids.empty() ? 0 : ids.size() - 1);
             }
             if (best < 0 || k > best_n || (k == best_n && i == prefer)) {
                 best_n = k;
@@ -1068,6 +1068,7 @@ struct Server {
 #if FNX_DS41
             auto hints = r.hints;
             hints.go_on = [&] { return !in.stop_now && solo_yield_to(r.seq) < 0 && !any_decoding(); };   // (whoever decodes has a turn after each chunk)
+            hints.under_way = say_progress;
 #else
             const auto& hints = r.hints;
 #endif
@@ -1226,6 +1227,7 @@ struct Server {
 #if FNX_DS41
             auto hints = r.hints;
             hints.go_on = [&] { return !in.stop_now && !in.yielded(i, r.seq) && !in.bstopped(i, r.seq) && (beside || !any_decoding()); };
+            hints.under_way = say_progress;
             // FNX_DS41_BULK_BESIDE: whoever decodes goes on between the read's layers
             if (beside) hints.beside = [this] {
                 if (!any_decoding()) return false;
@@ -1263,8 +1265,33 @@ struct Server {
             sl.idle_since = std::chrono::steady_clock::now();
             return;
         }
-        // the first token: the prompt's last through a window of this lane alone
         const auto t1 = std::chrono::steady_clock::now();
+        sl.s = r.s;
+        sl.rng.seed(r.s.seed ? *r.s.seed : std::random_device{}());
+        sl.recent = tail(r.ids, std::max(1, r.s.pen_last_n));
+        const auto join = [&](std::optional<int> first) {   // the slot decodes from here on
+            fnx::start_decoding(sl, dec.get(), r.s, r.max_new, r.ids, first);
+#if FNX_DS41
+            sl.paired_rounds = 0;
+#endif
+            sl.t0 = t1;
+            int busy = 0;
+            for (const Slot& o : slots) busy += o.decoding;
+            std::fprintf(stderr, "sfnx: slot %d (lane %d) admitted: prompt %d = %d reused + %d read in %.0f ms; %d slots decoding\n", i, sl.lane,
+                         st.prompt_tokens, st.reused, st.prompt_tokens - st.reused, st.prompt_ms, busy);
+            busy_line();
+        };
+#if FNX_DS41
+        if (draft_first) {
+            st.generated = 0;
+            st.decode_ms = 0;
+            done_line(st, fnx::Finish::length);
+            say("BADM " + std::to_string(i) + " 1");
+            join(std::nullopt);
+            return;
+        }
+#endif
+        // the first token: the prompt's last through a window of this lane alone
         std::vector<int> o;
         try {
             o = e.step({sl.lane}, {r.ids.back()});
@@ -1272,9 +1299,6 @@ struct Server {
             read_refused(i, ex, "BGEN");
             return;
         }
-        sl.s = r.s;
-        sl.rng.seed(r.s.seed ? *r.s.seed : std::random_device{}());
-        sl.recent = tail(r.ids, std::max(1, r.s.pen_last_n));
         int tok = o[0];
         if (r.s.temperature > 0.f) {
             fnx::Engine::Penalties pen;
@@ -1291,26 +1315,8 @@ struct Server {
             sl.idle_since = std::chrono::steady_clock::now();
             return;
         }
-        sl.decoding = true;
-        sl.max_new = r.max_new;
-        sl.produced = 1;
-        sl.rounds = 0;
-#if FNX_DS41
-        sl.paired_rounds = 0;
-#endif
-        sl.x = tok;
         sl.recent.push_back(tok);
-        if (dec) {
-            std::vector<int> ctx(r.ids);
-            ctx.push_back(tok);
-            sl.bl.start(sl.lane, r.s, sl.rng, std::move(ctx));
-        }
-        sl.t0 = t1;
-        int busy = 0;
-        for (const Slot& o : slots) busy += o.decoding;
-        std::fprintf(stderr, "sfnx: slot %d (lane %d) admitted: prompt %d = %d reused + %d read in %.0f ms; %d slots decoding\n", i, sl.lane,
-                     st.prompt_tokens, st.reused, st.prompt_tokens - st.reused, st.prompt_ms, busy);
-        busy_line();
+        join(tok);
     }
 
     void run() {
@@ -1393,6 +1399,7 @@ void check_test_prompt() {
 }  // namespace
 
 int main(int argc, char** argv) {
+    std::ios::sync_with_stdio(false);   // std::cin is the request lines' alone: with C's stdin behind it each character is a locked call
     Args a;
     try {
         a = parse_args(argc, argv);

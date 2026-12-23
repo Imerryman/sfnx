@@ -114,11 +114,50 @@ through the model that many rows at a time, a layer at a time, one chunk on each
   time for the streams.
 - `FNX_DS41_BULK_BESIDE=8`: the streams' windows run between the read's layers instead, and the CPU takes the read's experts eight at a time so that a
   window waits for no more. The same bits whether anybody is there or not. Its worth is not measured yet.
+- `FNX_DS41_BULK_QUICK=7`, a sum of bits: what a short read loses between the cards and the host. 1: the cards start before a chunk's Engram rows are
+  there and wait for each table where it is read. 2: a chunk of up to 2,048 rows is watched, not slept on: a thread takes 50 us to wake, five times a
+  layer. 4: the CPU's part of a layer has a thread that stays. All three leave the same bits. Two more did not pay and are gone: such a chunk's rows from
+  every card to every other at once and not round the ring (12 ms slower, more goes over the links two cards share), and a thread for each card's
+  launches (the cards were not waiting for them).
+- `FNX_DS41_BULK_CPU_US=141,65,22.5`: what an expert costs the CPU pool in a chunk of up to 512 rows (a fourth number is another limit), in us: its read
+  from RAM at least, or a part and so much a row. With the first above 0 nothing is copied to the cards that RAM has no time for: an expert is read from there once whoever computes
+  it. A short read then copies 116 experts to the first stage's cards and not 330, which had them wait for each other. Longer chunks are dealt out
+  as before: 2,300 rows gained nothing by these prices, 64,000 took 8% longer.
 
-**What limits it.** The cold experts: a layer of 190 rows wants 102 of them on the first stage, and RAM is read at 131 GB/s meanwhile, all it gives. Of
-such a read's 0.93 s the CPU computes 0.6. With 3,400 rows it is the CPU's arithmetic and the links: a layer takes 74 ms there, 41 of them for
-52 experts copied while the CPU computes 101, then 30 for the cards. Stage 1 only has a prompt's last rows to do. Up to one chunk of rows
-the stages work one after the other.
+  | about 190 rows behind 133,000, 19 reads a setting | ms | against before |
+  |---|---:|---:|
+  | without either | 632 | |
+  | `QUICK=1`; `3`; `7` | 622; 620; 613 | -10; -12; -19, each ± 2 |
+  | the prices | 559 | -73 ± 4 |
+  | the prices and `QUICK=7`, the two that are gone on top | 539 | -93 ± 2 |
+
+  The gate below, 30 turns of two agents, later and without those two: 626 ms before, 525 with the prices and `QUICK=7` (-16%).
+
+  All settings read the same turns from the same state with the same experts in VRAM. The Engram rows were in the page cache already: a server waits 22 to
+  25 ms for them, which `QUICK=1` saves on top. Logits after two forced texts read with both: every first choice that of a read in windows (451 of
+  451), KL 7e-5 and 1e-3 on average, where the old ones have 2e-4 and 8e-4.
+- `FNX_DS41_BULK_TIMING=1` says where the cards' and the host's time in a read goes, `2` a line a layer. `FNX_DS41_BULK_PICKS=FILE` writes every layer's
+  picks and which experts were in VRAM. `lanes_decode turns=` (`serve/ds41/turn_ids.py`) reads an agent's turns over and over, setting by setting.
+- **What a change of how prompts are read has to pass**: `serve/ds41/read_gate.sh`. It reads up to where one of the model's replies begins, 50 times, 170 to 9,000
+  rows: as the engine is, the same with some experts elsewhere, and with the change. All are held to a read with every cold expert on the cards
+  (`FNX_DS41_BULK_COPY=2`: no row is rounded to 8 bits for the CPU), and the short ones to one in decode windows, over 32 tokens of the reply. A sum that is
+  only rounded otherwise has to pass as well, or the gate is void. The rules are in `serve/ds41/read_gate.py`.
+  The first run (28 turns behind 133,000 tokens, some 190 rows each): any two ways of reading are 0.0002 to 0.003 nat apart, the reply costs the same in all
+  of them to 0.002, a lane is the same bits once its state has been put back, and the prices with `QUICK=7` pass. The longer reads have not run yet.
+- **In the middle of a file that a tool answered with nothing can be judged.** Behind 124,000 tokens of an agent's conversation the model predicts such text
+  badly and is sure of itself, 4 nats a token at an entropy of 1. There any two ways of reading are 0.7 to 0.9 nat apart, two that differ in the rounding of one
+  sum as much as any, and none predicts the text better.
+
+**What limits it.** The cold experts. In a read of 190 rows an expert has two rows and costs little more than its read from RAM, 167 us against 143 at 131 GB/s:
+of the first stage's 401 ms with the settings above 312 are the CPU's, and RAM alone would need 284. What the cards do by themselves is 3 ms a layer: attention
+1.1, what they send each other 1.2; the layers that search the whole context (2, 8, 14, 20, 24) take 1 to 6 more. With 4,000 rows it is the CPU's
+arithmetic (63 us an expert and 28 a row) and the links. Stage 1 only has a prompt's last rows to do. Up to one chunk of rows the stages work one after the
+other; two chunks at once are for long reads (2,300 rows as two: 29% slower).
+
+**The experts that move** (`FNX_DS41_ADAPT=1`) take a quarter off that part: 389 ms of the pool's time a read where the placement of the load would need 536. What
+holds them is that only residents with a copy in RAM may leave (`FNX_DS41_ADAPT_BACKED`, 32 a layer, 24 GB of copies): replayed on the recorded picks, 100
+a layer leave 340 ms. Copied back to RAM as the newcomer goes up, any of them could leave, with room for a few on their way; not built yet. As many swaps as one
+likes in the time between two turns, by today's rule, gain nothing more.
 
 **The same answers.** Logits after a bulk read against windows: KL 9e-6 and 2e-5 on two forced texts (code, 2,048 and 13,600 tokens), the same
 first token at all 128 places. Seven codes hidden in texts of 8,000, 16,000, 64,000 and 128,000 tokens are all found.
@@ -128,6 +167,27 @@ has room for a whole context: six of 131,072 tokens are 700 MB of each first-sta
 
 **Kept conversations.** A system prompt of 1,024 tokens and more is parked on its own, for the next conversation that starts with it. A state is saved
 once a stage, not once a card: 135,822 tokens are 295 MB, parked in 186 ms and back in 57.
+
+**`FNX_PROMPT_CHECKPOINT=1`** keeps the state where every prompt ends. Without it a conversation's checkpoints lie where its last messages begin, so a turn
+whose reply comes back otherwise than it was written, cut short or rendered anew, has the whole last message read again, and that in two pieces
+with many of the cold experts read twice. Nine turns of a recorded session at 48,000 to 60,000 tokens, their replies cut: 28.8 s of reading, by the same
+run's own times 16 s from the prompts' ends in one piece. A turn whose reply comes back word for word loses nothing either way. With it a read in bulk
+makes no stop at the last message: a client that changes that message has it and one reply read again. Not measured on the cards yet.
+
+**`FNX_SHARED_CHECKPOINT=1`** (any model) serves agents that begin alike beyond the system message, with a project's instructions in the first message
+for example. Without it a new one starts at the system message's end and reads the rest again, half a second for 1,000 tokens. With it the second such
+conversation stops where it parts from the first, if that saves 1,024 tokens and nobody has answered yet; that beginning (up to 65,536 tokens) stays in the
+conversation cache on its own, and the third starts there. The stop costs that one read some 0.3 s, by what other stops cost; not measured yet.
+
+## A turn's first reply
+
+- **`FNX_DS41_DRAFT_FIRST=1`**: the first window of a reply has drafts too, as the read has left the drafter its rows. Without it that window makes one
+  token in the time of four, and other streams wait for it. Not measured yet.
+- **`FNX_DS41_PROMPT_KEPT=1`**, read by the front end: DeepSeek's prompt is written by `front/ds41_prompt.py`, a message at a time and every one once. The
+  template takes 0.2 ms a message: 144 ms a turn for a conversation of 680 short ones, before the engine has anything to read. The same prompt to
+  the last character (`front/test_ds41_prompt.py`); what that module does not know, and any other template, is left to the template.
+- Whatever the settings, a request's ids are written out in pieces kept from the turns before, and the engine reads its line in place: 134,000 ids
+  took 35 ms and 24, and take 5 and 2 (on a build machine). `serve/ds41/front_time.py` times the front end with no engine behind it.
 
 Why Maya's rate more than doubles on a long prompt (106 rows a second at 2,048 ids, 240 at 13,584): it hands the CPU 0.1% of the experts there and
 streams them to the cards in large batches, by its own log. Its lead on the graded cases was partly the same kind: its cache followed the

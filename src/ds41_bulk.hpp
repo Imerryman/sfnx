@@ -28,13 +28,18 @@ public:
     struct Read {
         int pos0 = 0;               // the current lane's position; its pages hold the rows to come
         std::vector<BulkChunk> chunks;   // bulk_chunks()
-        // rows [row0, row0 + n) of the read: their embeddings [n][N] and Engram rows [n][2 * 6144], on any thread
-        std::function<void(int row0, int n, float* emb, float* ple)> embed;
+        // rows [row0, row0 + n) of the read: their embeddings [n][N], and one table's Engram rows, at their place in [n][2 * 6144]; on any thread
+        std::function<void(int row0, int n, float* emb)> embed;
+        std::function<void(int row0, int n, int table, float* ple)> engram;
         std::function<bool()> go_on;   // asked before a chunk after the first is started; no: the ones started are finished (null: yes)
         // Something else for the cards meanwhile (FNX_DS41_BULK_BESIDE), on the caller's thread and over and over: windows of other lanes,
         // launched and settled before it returns. false: nothing to do just now. Null: the read has the cards to itself.
         std::function<bool()> beside;
+        // The second stage has launched the last of its rows up to here: told on the caller's thread at every chunk's end but the last's, for whoever watches a
+        // long read. Nothing is committed yet. (null: nobody)
+        std::function<void(int rows)> through;
     };
+    void settings(const BulkOption&);   // for the reads to come: all but the rows and the chunks at once, which have their room
     // The lane's state is then what the same rows leave through windows (to rounding), on the cards when this returns. How many rows. When
     // go_on stopped it short, rows whose layers were left out by their distance from the end planned are only good for reading on to there.
     int read(const Read&);

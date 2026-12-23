@@ -82,7 +82,7 @@ def ds41_ids(request, effort=None, api="openai"):
         raise SystemExit("ids_prompt: data/tokenizer-ds41's template is not the deepseek one")
     # Service.encode_prompt with no prompt cache: every literal the template wrote is a token, every one a message
     # quoted is text.
-    literals = literal_tags(tok.control_tokens)
+    literals = literal_tags(tok.control_tokens, DS41)
     marked, marked_tools, changed = mark_think_literals(messages, tools, literals, False)
     prompt = template.render(marked, tools=DS41.tools(marked_tools), **DS41.kwargs(kwargs))
     plain = ()

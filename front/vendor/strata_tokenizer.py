@@ -389,11 +389,11 @@ def common_prefix_len(a: str, b: str) -> int:
     """Length of the longest common prefix, by slices (C speed) rather than a loop over characters."""
     n = min(len(a), len(b))
     lo, step = 0, 4096
-    while lo < n:                                       # whole chunks first, doubling
+    while lo < n:                                       # whole chunks first (what fits the CPU's cache)
         hi = min(n, lo + step)
         if a[lo:hi] != b[lo:hi]:
             break
-        lo, step = hi, min(step * 2, 1 << 20)
+        lo, step = hi, 1 << 15
     else:
         return n
     while hi - lo > 1:                                  # the first difference is in [lo, hi): bisect it
@@ -470,7 +470,8 @@ class PromptEncoder:
             c, n = src[3][cut_k], src[4][cut_k]
             rest = tuple((max(x - c, 0), y - c) for x, y in plain if y > c)
             tail, marks = self.tok.encode_marked(text[c:], parse_special=True, plain=rest)
-            ids = src[2][:n] + tail
+            ids = src[2][:n]
+            ids += tail
             ends = src[3][:cut_k + 1] + [c + m[0] for m in marks]
             counts = src[4][:cut_k + 1] + [n + m[1] for m in marks]
             self.last_reused = c
@@ -481,7 +482,7 @@ class PromptEncoder:
         old = src if src is not None and 2 * src[3][cut_k] > len(src[0]) else None
         with self.lock:
             self.entries = [(text, plain, ids, ends, counts)] + [e for e in self.entries if e is not old][:self.keep - 1]
-        return list(ids)
+        return list(ids)                                # (the caller may change its own)
 
     def forget(self, ids: list[int]) -> None:
         """The prompt with these ids was refused: it is not kept."""

@@ -8,12 +8,15 @@
 #include "ds41_bulk.hpp"
 
 #include "cpu_pool.hpp"
+#include "ds41_bulk_flow.hpp"
 #include "ds41_bulk_kernels.hpp"
+#include "ds41_crew.hpp"
 #include "ds41_tier.hpp"
 #include "engine_parts.hpp"
 #include "env.hpp"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -180,6 +183,28 @@ struct Hand {
     std::vector<cudaEvent_t> sent, taken;   // by card: stage 0 has written it, stage 1 has read it
 };
 
+// FNX_DS41_BULK_PICKS=FILE: every layer's picks as they reach the host, for replaying placements: "PICK", the layer, its first row's position,
+// how many rows, a bit for each expert in VRAM (48 bytes), then the picks [rows][6], 16 bits each.
+void log_picks(int l, int pos, int rows, const int* ex, const std::function<bool(int)>& in_vram) {
+    static std::mutex m;
+    static std::string open;   // (the setting can change between reads)
+    static std::FILE* out = nullptr;
+    std::lock_guard<std::mutex> lock(m);
+    const char* path = std::getenv("FNX_DS41_BULK_PICKS");
+    if (open != (path ? path : "")) {
+        if (out) std::fclose(out);
+        open = path ? path : "", out = path ? std::fopen(path, "ab") : nullptr;
+        if (path && !out) throw std::runtime_error("FNX_DS41_BULK_PICKS: cannot write " + open);
+    }
+    if (!out) return;
+    const int head[4] = {0x4b434950, l, pos, rows};
+    unsigned char vram[NEXP / 8] = {};
+    for (int e = 0; e < NEXP; ++e) vram[e / 8] |= (unsigned char) (in_vram(e) << e % 8);
+    const std::vector<uint16_t> p(ex, ex + size_t(rows) * TOPK);
+    if (std::fwrite(head, sizeof head, 1, out) != 1 || std::fwrite(vram, sizeof vram, 1, out) != 1 || std::fwrite(p.data(), 2, p.size(), out) != p.size() || std::fflush(out))
+        throw std::runtime_error("FNX_DS41_BULK_PICKS: write failed");
+}
+
 struct BulkStage {
     Runtime& rt;
     const Plan& p;
@@ -217,10 +242,29 @@ struct BulkStage {
     std::vector<uint32_t> all_picks;    // [NL * NEXP]: the read's so far
     bool ordered = false;
     size_t turn = 0;                    // copies of experts from RAM go round their buffers
-    // where the time went (FNX_DS41_BULK_TIMING=1), on the stage's first card
-    bool timing = false, tensor_attention = true, sum32 = false;   // (FNX_DS41_BULK_ATTN=0: the windows' kernel)
+    // where the time went (FNX_DS41_BULK_TIMING=1; 2: a line for every layer too), on the stage's first card and on the host
+    int timing = 0;
+    bool tensor_attention = true, sum32 = false;   // (FNX_DS41_BULK_ATTN=0: the windows' kernel)
     std::vector<cudaEvent_t> marks;
     std::vector<const char*> names;
+    std::vector<int> mark_layer;
+    struct Layer {
+        int l = 0, rows = 0, vram = 0, copied = 0, cpu = 0, cpu_rows = 0;
+        std::vector<std::pair<const char*, double>> host;   // ms, in the order it came to them
+        void add(const char* what, double ms) {
+            for (auto& [k, v] : host)
+                if (!std::strcmp(k, what)) return void(v += ms);
+            host.emplace_back(what, ms);
+        }
+    };
+    std::vector<Layer> layers;
+    std::chrono::steady_clock::time_point host_at;
+    void host(const char* what) {   // the host's time since the last call
+        if (!timing) return;
+        const auto now = std::chrono::steady_clock::now();
+        if (what && !layers.empty()) layers.back().add(what, std::chrono::duration<double, std::milli>(now - host_at).count());
+        host_at = now;
+    }
     struct Count {
         long copied = 0, cpu = 0, cpu_rows = 0, vram_picks = 0, copied_picks = 0;
         double cpu_ms = 0, wait_ms = 0;
@@ -261,7 +305,21 @@ struct BulkStage {
         }
         stamped.clear();
     }
-    int piece = 0;                      // BulkOption::beside
+    int piece = 0, quick = 0;           // BulkOption::beside, quick
+    BulkOption option;
+    int copying = 1;
+    void set(const BulkOption& o) {     // what may differ from one read to the next
+        copying = o.copy, ordered = o.ordered, piece = o.beside, quick = o.quick;
+        option = o;
+        timing = int(env_int("FNX_DS41_BULK_TIMING", 0)), tensor_attention = env_int("FNX_DS41_BULK_ATTN", 1) != 0, sum32 = env_int("FNX_DS41_BULK_SUM32", 0) != 0;
+    }
+    std::function<const float*(int)> table_rows;   // the chunk's rows of an Engram table, once the host has them all (BulkFlow::table)
+    void wait_for(cudaEvent_t e, const char* what) const {
+        if (!(quick & 2) || C > BULK_WATCHED) return ck(cudaEventSynchronize(e), what);
+        cudaError_t s;
+        while ((s = cudaEventQuery(e)) == cudaErrorNotReady) __asm__ volatile("pause");
+        ck(s, what);
+    }
     // Two chunks on their way through the stage at once: called with a layer before the chunk's rows go into the lane's rings there, and once
     // they have.
     std::function<void(int)> before_rows, rows_in_place;
@@ -272,7 +330,7 @@ struct BulkStage {
           // the draft's rows, a prompt's last, mostly on the card that feeds it
           shift(sp.head && r.plan.draft.enabled() ? (2 * sp.ncard - 1 - (r.plan.draft.tap_card - sp.card0)) % sp.ncard : 0), pool(pool_direct(r)),
           all_picks(size_t(NL) * NEXP) {
-        timing = env_int("FNX_DS41_BULK_TIMING", 0) == 1, tensor_attention = env_int("FNX_DS41_BULK_ATTN", 1) != 0, sum32 = env_int("FNX_DS41_BULK_SUM32", 0) != 0;
+        set(o);
         for (int c = 0; c < G; ++c) {
             auto* q = all[size_t(sp.card0 + c)];
             b.push_back(q);
@@ -310,6 +368,7 @@ struct BulkStage {
         for (int q = 0; q < pool.arena->parts(); ++q) out.push_back(node_floats(rows * N, pool.arena->node(q)));
         if (s.taps) seeds = halloc<DsSeedRow>(BULK_TAPS);
         lo_.resize(size_t(G)), own_.resize(size_t(G));
+        errand = std::make_unique<Errand>();
     }
 
     int part(int c) const { return (c + shift) % G; }
@@ -338,6 +397,7 @@ struct BulkStage {
             w.x16 += size_t(d) * N, w.at += d, w.visible += d, w.sel += size_t(d) * ds41_attn::TOP;
         }
     }
+    std::unique_ptr<Errand> errand;     // a layer's experts on the CPU
     template <class F> void each(F f) {
         for (int c = 0; c < G; ++c) {
             ck(cudaSetDevice(b[size_t(c)]->dev), "ds41 bulk device");
@@ -350,7 +410,7 @@ struct BulkStage {
         ck(cudaSetDevice(b[0]->dev), "ds41 bulk device");
         if (names.size() == marks.size()) marks.push_back(new_event(cudaEventDefault));
         record(marks[names.size()], k[0].st);
-        names.push_back(what);
+        names.push_back(what), mark_layer.push_back(layers.empty() ? -1 : layers.back().l);
     }
 
     // ---- between the cards
@@ -442,8 +502,12 @@ struct BulkStage {
         }
         bulk::to_f16(w.x, N, N, n, w.x16 + size_t(lo(c)) * N, w.err, w.st);
     }
-    void engram(int l, const std::string& base, bool pending, const float* ple) {
+    void engram(int l, const std::string& base, bool pending) {
         const int table = p.blocks[size_t(l)].engram;
+        const float* ple = nullptr;
+        host("launch");
+        aside([&] { ple = table_rows(table); });
+        host("engram rows");
         each([&](int c, CardBuf& q, BulkCard& w) {
             const int n = own(c);
             bulk::fetch(w.ple, ple + (size_t(lo(c)) * 2 + size_t(table)) * EG_COLS_IN, EG_COLS_IN * 4, w.st, n, 2 * EG_COLS_IN * 4);
@@ -491,16 +555,16 @@ struct BulkStage {
         mark("index");
     }
     // false: what later rows read of the layer is made (its window and compressed rows, their keys), and nobody wants more of the chunk
-    bool attention(int l, const float* ple) {
+    bool attention(int l) {
         const auto& bl = p.blocks[size_t(l)];
         const std::string base = "blk." + std::to_string(l) + ".";
         const bool pending = l > sp.lo;
-        if (bl.engram >= 0) engram(l, base, pending, ple);
+        if (bl.engram >= 0) engram(l, base, pending);
         each([&](int c, CardBuf&, BulkCard&) { boundary(c, base, "attn", pending && bl.engram < 0, l); });
         mark("streams");
         share([](BulkCard& w) { return reinterpret_cast<char*>(w.x16); }, N * sizeof(uint16_t));
         mark("share");
-        if (before_rows) before_rows(l);
+        if (before_rows) host("launch"), before_rows(l), host("the chunk before");
         const int last = std::min(C, 256), row = sizeof(ds41_attn::Window);
         each([&](int, CardBuf& q, BulkCard& w) {
             const auto st = w.st;
@@ -658,8 +722,9 @@ struct BulkStage {
         const auto t0 = std::chrono::steady_clock::now();
         for (size_t c = 0; c < k.size(); ++c) {
             ck(cudaSetDevice(b[c]->dev), "ds41 bulk device");
-            ck(cudaEventSynchronize(k[c].sent_x), "ds41 bulk rows for the CPU");
+            wait_for(k[c].sent_x, "ds41 bulk rows for the CPU");
         }
+        const auto t1 = std::chrono::steady_clock::now();
         std::vector<cpu::Batch> run;
         int rows = 0;
         const auto go = [&] {
@@ -682,8 +747,10 @@ struct BulkStage {
             }
             go();
         }
-        tally.cpu_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        cpu_times = {t0, t1, std::chrono::steady_clock::now()};
+        tally.cpu_ms += std::chrono::duration<double, std::milli>(cpu_times[2] - t0).count();
     }
+    std::array<std::chrono::steady_clock::time_point, 3> cpu_times;   // of the layer's: its thread ran, it had the rows, it was done
     void experts(int l) {
         const std::string base = "blk." + std::to_string(l) + ".";
         each([&](int c, CardBuf& q, BulkCard& w) {
@@ -713,13 +780,16 @@ struct BulkStage {
             project(q, w, base + "ffn_down_shexp.weight", w.shh, C, w.bo);
         });
         mark("shared");
-        aside([&] { each([&](int, CardBuf&, BulkCard& w) { ck(cudaEventSynchronize(w.picked), "ds41 bulk picks"); }); });
+        host("launch");
+        aside([&] { each([&](int, CardBuf&, BulkCard& w) { wait_for(w.picked, "ds41 bulk picks"); }); });
+        host("picks");
         // Everything launched for the layer before is through: the page-locked lists are free.
         blob_at = blob_sent = 0;
         picks.set(topi, C);
         for (int e = 0; e < NEXP; ++e) all_picks[size_t(l) * NEXP + size_t(e)] += uint32_t(picks.count[size_t(e)]);
         const auto in_vram = [&](int e) { return pool_has(rt, l, e); };
-        BulkCost cost;
+        log_picks(l, pos0, C, topi, in_vram);
+        BulkCost cost = bulk_prices(option, chunk.rows);
         cost.copy_us = pool.pinned ? 3.0 * FFB * UNIT / (double(G) / 2 * 11.8e3) : 1e12;   // two cards share a link of 11.8 GB/s
         cost.cpu_share = cpu_share;
         auto split = bulk_split(picks.count, in_vram, cost, pool.pinned ? copying : 0);
@@ -731,8 +801,17 @@ struct BulkStage {
         for (const auto& some : bulk_pieces(split.cpu, piece, s.C / C)) works.push_back(bulk_cpu(picks, topw, some, [&](int e) { return pool.arena->slot_of(l, e); }));
         for (int e : split.copied) tally.copied_picks += picks.count[size_t(e)];
         tally.copied += long(split.copied.size()), tally.cpu += long(split.cpu.size()), tally.cpu_rows += [&] { long n = 0; for (const auto& w : works) n += w.entry_rows; return n; }();
+        if (timing) {
+            auto& y = layers.back();
+            y.vram = int(hot.size()), y.copied = int(split.copied.size()), y.cpu = int(split.cpu.size());
+            for (const auto& w : works) y.cpu_rows += w.entry_rows;
+        }
         std::future<void> computed;
-        if (!split.cpu.empty()) computed = std::async(std::launch::async, [&] { run_cpu(l, works); });
+        ErrandJoined joined{*errand};   // (works and l are this frame's)
+        const auto given = std::chrono::steady_clock::now();
+        if (!split.cpu.empty() && quick & 4) errand->start([&] { run_cpu(l, works); });
+        else if (!split.cpu.empty()) computed = std::async(std::launch::async, [&] { run_cpu(l, works); });
+        host("deal");
         const auto form = rt.mx_split ? bulk::ExpertForm::PLANES : bulk::ExpertForm::BLOCKS;
         std::vector<Packed> launches;
         for (const auto& j : bulk_launches(picks, topw, hot, LAUNCH_PICKS, [&](int i) { return hot[size_t(i)]; })) launches.push_back(pack(j));
@@ -743,14 +822,24 @@ struct BulkStage {
                    [&](int c, CardBuf& q, BulkCard&) { return bulk::Experts{nullptr, 0, q.ec.ep_dn + l * NEXP, N, shapes[size_t(c)].ffs, form}; },
                    [&](int c) { return shapes[size_t(c)].ffs; });
         mark("experts");
+        host("launch experts");
         copied(l, split);
         mark("copied");
+        host("launch copied");
         sum();
         mark("sum");
         if (split.cpu.empty()) return;
+        host("launch");
         const auto t0 = std::chrono::steady_clock::now();
-        aside([&] { computed.get(); });
-        tally.wait_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        aside([&] { quick & 4 ? errand->join() : computed.get(); });
+        const auto t1 = std::chrono::steady_clock::now();
+        tally.wait_ms += std::chrono::duration<double, std::milli>(t1 - t0).count();
+        host("cpu");
+        if (timing) {   // (inside the others' times)
+            const auto ms = [](auto from, auto to) { return std::chrono::duration<double, std::milli>(to - from).count(); };
+            layers.back().add("(its thread's start", ms(given, cpu_times[0])), layers.back().add("rows", ms(cpu_times[0], cpu_times[1]));
+            layers.back().add("run", ms(cpu_times[1], cpu_times[2])), layers.back().add("end seen)", ms(cpu_times[2], t1));
+        }
         for (size_t i = 0; i < works.size(); ++i) std::memcpy(on + i * size_t(C), works[i].on.data(), size_t(C));
         each([&](int c, CardBuf& q, BulkCard& w) {
             const size_t r0 = size_t(lo(c)), m = size_t(own(c));
@@ -763,7 +852,6 @@ struct BulkStage {
     }
 
     // ---- a chunk
-    int copying = 1;
     void run(const Hand& h, bool first_stage) {
         held = std::unique_lock<std::mutex>(*gate);
         struct Leave {
@@ -771,8 +859,10 @@ struct BulkStage {
             ~Leave() { if (l.owns_lock()) l.unlock(); }
         } leave{held};
         begin(chunk.kept(sp.lo));
+        errand->watch_us = chunk.rows <= BULK_WATCHED ? 20000 : 100;   // (idle, it waits for the cards' part of a layer: the pool has nothing to do then)
         tally = {};
-        names.clear();
+        names.clear(), mark_layer.clear(), layers.clear();
+        host(nullptr);
         mark("");
         const bool rows_in = !sp.rows_from.empty();   // (cut at layer 20, the stage before has nothing but streams to give)
         if (!C) {   // nothing of this stage's to do: only the rows layer 20 left
@@ -812,8 +902,10 @@ struct BulkStage {
         mark("in");
         bool on = true;
         for (int l = sp.lo; l < sp.hi && on; ++l) {
-            on = attention(l, h.ple);
+            if (timing) layers.push_back({l, C});
+            on = attention(l);
             if (on) experts(l);
+            host("launch");
         }
         if (sp.head) {
             if (seed) seed_draft();
@@ -898,6 +990,24 @@ struct BulkStage {
             sums[names[i]] += t;
         }
         for (const auto& [what, t] : sums) line += "; " + what + " " + std::to_string(int(t + 0.5));
+        Layer all;
+        for (const auto& y : layers)
+            for (const auto& [what, t] : y.host) all.add(what, t);
+        line += "; the host:";
+        for (const auto& [what, t] : all.host) std::snprintf(text, sizeof text, " %s %.1f", what, t), line += text;
+        if (timing < 2) return line;
+        for (const auto& y : layers) {
+            std::snprintf(text, sizeof text, "\nds41 bulk layer %d, %d rows, experts %d in VRAM, %d copied, %d on the CPU (%d rows); cards:", y.l, y.rows, y.vram, y.copied, y.cpu, y.cpu_rows);
+            line += text;
+            for (size_t i = 1; i < names.size(); ++i) {
+                float t = 0;
+                if (mark_layer[i] != y.l) continue;
+                ck(cudaEventElapsedTime(&t, marks[i - 1], marks[i]), "ds41 bulk timing");
+                std::snprintf(text, sizeof text, " %s %.2f", names[i], t), line += text;
+            }
+            line += "; host:";
+            for (const auto& [what, t] : y.host) std::snprintf(text, sizeof text, " %s %.2f", what, t), line += text;
+        }
         return line;
     }
 };
@@ -941,7 +1051,7 @@ Bulk::Bulk(Runtime& rt, const BulkOption& o, const std::vector<CardBuf*>& cards)
             for (auto& f : impl_->first) f->k[c].boundaries = s;
         }
     impl_->picks.resize(size_t(NL) * NEXP);
-    for (auto* s : impl_->all()) s->copying = o.copy, s->ordered = o.ordered, s->piece = o.beside, s->gate = &impl_->gate[s == impl_->second.get()];
+    for (auto* s : impl_->all()) s->gate = &impl_->gate[s == impl_->second.get()];
     const size_t C = size_t(o.rows);
     impl_->hand.resize(impl_->first.size() + 1);
     for (auto& h : impl_->hand) {
@@ -960,6 +1070,9 @@ Bulk::Bulk(Runtime& rt, const BulkOption& o, const std::vector<CardBuf*>& cards)
                  most >> 20);
 }
 Bulk::~Bulk() = default;
+void Bulk::settings(const BulkOption& o) {
+    for (auto* s : impl_->all()) s->set(o);
+}
 
 int Bulk::read(const Read& r) {
     auto& I = *impl_;
@@ -971,57 +1084,36 @@ int Bulk::read(const Read& r) {
         explicit Reading(std::atomic<bool>& f) : on(f) { on = true; }
         ~Reading() { on = false; }
     } reading(I.reading);
-    std::vector<int> at{r.pos0};   // [chunk]: its first position
-    for (const auto& c : r.chunks) at.push_back(at.back() + c.rows);
+    std::vector<int> at{r.pos0}, of;   // [chunk]: its first position, its rows
+    for (const auto& c : r.chunks) at.push_back(at.back() + c.rows), of.push_back(c.rows);
     using Clock = std::chrono::steady_clock;
     const auto since = [](Clock::time_point t) { return std::chrono::duration<double, std::milli>(Clock::now() - t).count(); };
-    double embed_ms = 0, first_ms = 0;   // the rows' look-up in the host's tables; the first chunk's, which the cards wait for
-    // What the threads tell each other. Rows in place, sent, taken: by launch, the events on the cards say the rest.
-    std::mutex mu;
-    std::condition_variable cv;
-    int chunks = n, started = 0, taken = 0;     // chunks to be read; those the first stage was given; those the second has launched the reads of
-    std::vector<int> in_place(size_t(n), 0);    // [chunk]: the first stage's layers whose rings and pages have its rows
-    std::vector<char> sent(size_t(n), 0);       // [chunk]: it is through the first stage
-    std::exception_ptr failed;
-    const auto until = [&](auto ready) {
-        std::unique_lock<std::mutex> lock(mu);
-        cv.wait(lock, [&] { return failed || ready(); });
-        if (failed) throw std::runtime_error("ds41 bulk: another thread failed");
+    const bool late = I.second->quick & 1;
+    BulkFlow flow(of, ways, hands, EG_LAYERS, late);
+    BulkWork work;
+    work.go_on = r.go_on, work.through = r.through;
+    if (r.beside) work.beside = [&] {
+        const bool worked = r.beside();
+        return worked;
     };
-    const auto tell = [&](auto f) {
-        {
-            std::lock_guard<std::mutex> lock(mu);
-            f();
-        }
-        cv.notify_all();
-    };
-    const auto guarded = [&](auto f) {
-        try {
-            f();
-        } catch (...) {
-            tell([&] {
-                if (!failed) failed = std::current_exception();
-            });
-        }
-    };
-    const auto past = [&](const std::vector<cudaEvent_t>& events, const BulkStage& s) {
-        for (size_t c = 0; c < events.size(); ++c) {
-            ck(cudaSetDevice(s.b[c]->dev), "ds41 bulk device");
-            ck(cudaEventSynchronize(events[c]), "ds41 bulk hand-over");
-        }
-    };
-    const auto fill = [&](int c) {   // chunk c's rows into its hand, once the chunk that had it is out of it
-        auto& h = I.hand[size_t(c % hands)];
-        if (c >= hands) {
-            until([&] { return taken > c - hands; });
-            past(h.sent, *I.first[0]);
-            past(h.taken, *I.second);
-        }
+    // The rows' look-up in the host's tables, and what of the first chunk's the cards wait for
+    double embed_ms = 0, first_ms = 0;
+    const auto timed = [&](bool awaited, auto f) {
         const auto begin = Clock::now();
-        r.embed(at[size_t(c)] - r.pos0, r.chunks[size_t(c)].rows, h.emb, h.ple);
-        const double ms = since(begin);
-        embed_ms += ms;
-        if (!c) first_ms = ms;
+        f();
+        embed_ms += since(begin), first_ms += awaited ? since(begin) : 0;
+    };
+    const auto hand = [&](int c) -> Hand& { return I.hand[size_t(c % hands)]; };
+    work.embed = [&](int c) { timed(!c, [&] { r.embed(at[size_t(c)] - r.pos0, of[size_t(c)], hand(c).emb); }); };
+    work.engram = [&](int c, int table) { timed(!c && !late, [&] { r.engram(at[size_t(c)] - r.pos0, of[size_t(c)], table, hand(c).ple); }); };
+    work.free = [&](int c) {
+        const auto past = [&](const std::vector<cudaEvent_t>& events, const BulkStage& s) {
+            for (size_t i = 0; i < events.size(); ++i) {
+                ck(cudaSetDevice(s.b[i]->dev), "ds41 bulk device");
+                ck(cudaEventSynchronize(events[i]), "ds41 bulk hand-over");
+            }
+        };
+        past(hand(c).sent, *I.first[0]), past(hand(c).taken, *I.second);
     };
     const auto t0 = Clock::now();
     for (auto* S : I.all()) {
@@ -1040,94 +1132,34 @@ int Bulk::read(const Read& r) {
         S.chunk = r.chunks[size_t(c)], S.first = at[size_t(c)], S.lane = lane;
         S.cpu_share = (s ? works(*I.first[0], c + 1) : works(*I.second, c - 1)) ? 0.5 : 1;
         S.seed = S.s.taps && I.rt.plan.draft.enabled() && S.chunk.kept(NL - 1) && S.chunk.seeds(bool(r.go_on));
-        S.run(I.hand[size_t(c % hands)], !s);
+        S.table_rows = [&, c](int table) { return flow.table(c, table, hand(c).ple); };
+        S.run(hand(c), !s);
         if (S.timing) {
             ck(cudaSetDevice(S.b[0]->dev), "ds41 bulk device");
             ck(cudaStreamSynchronize(S.k[0].st), "ds41 bulk timing");
             report[s][size_t(c)] = S.report(since(begin));
         }
     };
-    // The first stage's chunks at once take turns. A chunk's rows go into a layer's rings and pages behind those of the chunk before it, and so
-    // it never overtakes it: while one waits for experts the other has the cards.
-    const auto one_of_first = [&](int way) {
+    work.first = [&](int way, int c) {
         auto& S = *I.first[size_t(way)];
-        for (int c = way; c < n; c += ways) {
-            bool given = false;
-            until([&] { return (given = started > c) || c >= chunks; });
-            if (!given) break;
-            if (ways > 1) {
-                S.before_rows = [&, c, last = I.first[size_t((way + ways - 1) % ways)].get()](int l) {
-                    if (!c || !r.chunks[size_t(c) - 1].kept(l)) return;
-                    S.aside([&] { until([&] { return in_place[size_t(c) - 1] > l; }); });
-                    S.each([&](int card, CardBuf&, BulkCard& w) { after(w.st, last->k[size_t(card)].kept[l]); });
-                };
-                S.rows_in_place = [&, c](int l) {
-                    S.each([&](int, CardBuf&, BulkCard& w) { record(w.kept[l], w.st); });
-                    tell([&] { in_place[size_t(c)] = l + 1; });
-                };
-            }
-            take(S, 0, c);
-            tell([&] { sent[size_t(c)] = 1; });
+        if (ways > 1) {   // (each behind the one before it, layer by layer: BulkFlow::before)
+            S.before_rows = [&, c, last = I.first[size_t((way + ways - 1) % ways)].get()](int l) {
+                if (!c || !r.chunks[size_t(c) - 1].kept(l)) return;
+                S.aside([&] { flow.before(c, l); });
+                S.each([&](int card, CardBuf&, BulkCard& w) { after(w.st, last->k[size_t(card)].kept[l]); });
+            };
+            S.rows_in_place = [&, c](int l) {
+                S.each([&](int, CardBuf&, BulkCard& w) { record(w.kept[l], w.st); });
+                flow.rows_in(c, l);
+            };
         }
+        take(S, 0, c);
     };
-    std::vector<std::thread> threads;
-    for (int way = 0; way < ways; ++way) threads.emplace_back([&, way] { guarded([&] { one_of_first(way); }); });
-    threads.emplace_back([&] {
-        guarded([&] {
-            for (int c = 0; c < n; ++c) {
-                bool here = false;
-                until([&] { return (here = sent[size_t(c)]) || c >= chunks; });
-                if (!here) break;
-                take(*I.second, 1, c);
-                tell([&] { taken = c + 1; });
-            }
-        });
-    });
-    // This thread gives the chunks out, go_on's answer in hand, and has the next one's rows looked up meanwhile. While it waits it does what
-    // else there is for the cards. If that fails, the read is finished first.
-    std::exception_ptr theirs;
-    const auto idle = [&](auto ready) {
-        while (r.beside && !theirs) {
-            {
-                std::lock_guard<std::mutex> lock(mu);
-                if (failed || ready()) break;
-            }
-            bool worked = false;
-            try {
-                worked = r.beside();
-            } catch (...) {
-                theirs = std::current_exception();
-            }
-            if (worked) continue;
-            std::unique_lock<std::mutex> lock(mu);
-            cv.wait_for(lock, std::chrono::microseconds(500), [&] { return failed || ready(); });
-        }
-        until(ready);
-    };
-    std::future<void> next;
-    guarded([&] {
-        int filled = -1;   // the last chunk whose rows are looked up, or being
-        for (int c = 0; c < n; ++c) {
-            if (c >= ways) idle([&] { return sent[size_t(c - ways)] != 0; });
-            if (c && r.go_on && !r.go_on()) {
-                tell([&] { chunks = c; });
-                break;
-            }
-            if (next.valid()) next.get();
-            if (filled < c) fill(filled = c);
-            tell([&] { started = c + 1; });
-            // (where the read is to stop after this one, as it stands, nothing is looked up in vain)
-            if (c + 1 < n && (!r.go_on || r.go_on())) next = std::async(std::launch::async, fill, filled = c + 1);
-        }
-        idle([&] { return taken >= chunks; });
-    });
-    guarded([&] {
-        if (next.valid()) next.get();
-    });
-    for (auto& t : threads) t.join();
+    work.second = [&](int c) { take(*I.second, 1, c); };
+    const int chunks = flow.run(work);
     unsigned err = 0;
     for (auto* S : I.all()) {   // empty streams whatever happened: a failure must leave nothing running behind the caller
-        S->before_rows = nullptr, S->rows_in_place = nullptr;
+        S->before_rows = nullptr, S->rows_in_place = nullptr, S->table_rows = nullptr;
         for (size_t c = 0; c < S->b.size(); ++c) {
             unsigned e = 0;
             ck(cudaSetDevice(S->b[c]->dev), "ds41 bulk device");
@@ -1136,7 +1168,7 @@ int Bulk::read(const Read& r) {
             err |= e;
         }
     }
-    if (failed) std::rethrow_exception(failed);
+    if (flow.failed()) std::rethrow_exception(flow.failed());
     if (busy)
         for (auto* S : I.all()) {
             const int stage = S == I.second.get();
@@ -1153,7 +1185,7 @@ int Bulk::read(const Read& r) {
     for (const auto& lines : report)
         for (size_t c = 0; c < lines.size(); ++c)
             if (!lines[c].empty()) std::fprintf(stderr, "ds41 bulk chunk %zu, %s\n", c, lines[c].c_str());
-    beside_failed = theirs;
+    beside_failed = flow.beside_failed;
     return rows;
 }
 

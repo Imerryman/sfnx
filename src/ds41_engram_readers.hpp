@@ -41,6 +41,7 @@ class EngramReaders {
     };
 
     static constexpr int ASK = 12;   // rows a reader asks for at a time
+    static constexpr int TAKE = 16;  // and reads at a time, at most: a lock for each of them cost more than the row (3 us, eight readers)
     static size_t row_bytes(uint32_t type) {
         Tensor v;
         v.type = type;
@@ -64,12 +65,12 @@ class EngramReaders {
     std::mutex submit_, mutex_;
     std::condition_variable ready_, done_;
     const Row* jobs_ = nullptr;
-    int next_ = 0, count_ = 0, left_ = 0;
+    int next_ = 0, count_ = 0, left_ = 0, take_ = 1;
     int asked_ = 0, asks_ = 0;   // of `ahead`: shares of the rows handed out, and how many there are
     std::exception_ptr failure_;
     bool stop_ = false;
 
-    // Caller and helpers claim one job at a time. The last completion proves there are no
+    // Caller and helpers claim a few jobs at a time. The last completion proves there are no
     // outstanding references to the caller's descriptors, including on the exception path.
     void drain(std::unique_lock<std::mutex>& lock) {
         while (asked_ < asks_) {
@@ -81,13 +82,18 @@ class EngramReaders {
             if (--left_ == 0) done_.notify_one();
         }
         while (next_ < count_) {
-            const Row row = jobs_[next_++];
+            const Row* const first = jobs_ + next_;
+            const int n = std::min(take_, count_ - next_);
+            next_ += n;
             lock.unlock();
             std::exception_ptr error;
-            try { read(row); } catch (...) { error = std::current_exception(); }
+            for (int i = 0; i < n; ++i) {
+                try { read(first[i]); } catch (...) { if (!error) error = std::current_exception(); }
+            }
             lock.lock();
             if (error && !failure_) failure_ = error;
-            if (--left_ == 0) done_.notify_one();
+            left_ -= n;
+            if (left_ == 0) done_.notify_one();
         }
     }
 
@@ -127,6 +133,20 @@ public:
     void gather(const Plan& p, const EngramView& view, int p0, int T, const Token& tok, float* out) {
         check_engram_window(p0, T, out);
         std::array<Row, MAXT * EG_LAYERS * EG_COLS> jobs;
+        read_all(jobs.data(), rows_of(p, view, p0, T, tok, out, 0, EG_LAYERS, jobs.data()));
+    }
+    // One table's rows for any number of tokens, each at its place among both tables' (a prompt read in bulk).
+    template<class Token>
+    void gather(const Plan& p, const EngramView& view, int table, int p0, int T, const Token& tok, float* out) {
+        if (!out || T < 1 || p0 < 0 || p0 > std::numeric_limits<int>::max() - T || table < 0 || table >= EG_LAYERS)
+            throw std::runtime_error("ds41: invalid Engram rows");
+        std::vector<Row> jobs(size_t(T) * EG_COLS);
+        read_all(jobs.data(), rows_of(p, view, p0, T, tok, out, table, table + 1, jobs.data()));
+    }
+
+private:
+    template<class Token>
+    int rows_of(const Plan& p, const EngramView& view, int p0, int T, const Token& tok, float* out, int from, int to, Row* jobs) const {
         int n = 0;
         for (int t = 0; t < T; ++t) {
             uint64_t ids[EG_NGRAM];
@@ -135,17 +155,19 @@ public:
                 if (token < 0 || token >= VOCAB) throw std::runtime_error("ds41 Engram token out of range");
                 ids[j] = map_[token];
             }
-            for (int e = 0; e < EG_LAYERS; ++e) {
+            for (int e = from; e < to; ++e) {
                 for (int h = 0; h < EG_COLS; ++h) {
                     uint64_t hash = 0;
                     for (int j = 0; j < h / EG_HEADS + 2; ++j) hash ^= ids[j] * uint64_t(p.eg_mult[e * EG_NGRAM + j]);
                     const int a = e * EG_COLS + h;
                     const auto* src = view.row(e, h, int64_t(hash % uint64_t(p.eg_vocab[a])));
-                    jobs[n] = {src, view.tables[e]->type, out + n * EG_DIM};
-                    ++n;
+                    jobs[n++] = {src, view.tables[e]->type, out + (size_t(t) * EG_LAYERS * EG_COLS + size_t(a)) * EG_DIM};
                 }
             }
         }
+        return n;
+    }
+    void read_all(const Row* jobs, int n) {
         if (workers_.empty()) {
             if (ahead) for (int i = 0; i < n; ++i) read_ahead(jobs[i].data, row_bytes(jobs[i].type));
             for (int i = 0; i < n; ++i) read(jobs[i]);
@@ -153,10 +175,11 @@ public:
         }
         std::lock_guard<std::mutex> submit(submit_);
         std::unique_lock<std::mutex> lock(mutex_);
-        jobs_ = jobs.data();
+        jobs_ = jobs;
         next_ = asked_ = 0;
         asks_ = ahead ? (n + ASK - 1) / ASK : 0;
         count_ = n;
+        take_ = std::clamp(n / (4 * readers()), 1, TAKE);
         left_ = n + asks_;   // a share still being asked for holds the descriptors as a read does
         failure_ = nullptr;
         ready_.notify_all();

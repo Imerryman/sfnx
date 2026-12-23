@@ -27,6 +27,7 @@ import argparse
 import contextlib
 import collections
 import base64
+import functools
 import hashlib
 import hmac
 import codecs
@@ -63,7 +64,7 @@ from front.frontend import (LATE_NOTE, ChatTemplate, Event, OutputParser, anthro
                             template_profile, tool_choice_of, unmark_think_literals)
 
 
-from front.bounded_text import BoundedText  # noqa: E402
+from front.bounded_text import BoundedText, LateText  # noqa: E402
 from front.engine_limits import (CTX_SLACK, ENGINE_IDS, EOS_IDS, PARALLEL_MAX, PENALTY_LAST_N_DEFAULT,  # noqa: E402
                                  PENALTY_LAST_N_MAX, SEED_MAX, TOP_K_MAX)
 
@@ -204,6 +205,23 @@ ENGINE_READY_S = _timeout_env("STRATA_ENGINE_READY_S", 900.0)
 
 
 # ------------------------------------------------------------------------------------------------ engines
+@functools.lru_cache(maxsize=1024)
+def _ids_text(ids: tuple) -> str:
+    return ",".join(str(int(t)) for t in ids)
+
+
+def ids_text(ids) -> str:
+    """The ids as a request line takes them.  A conversation's next turn repeats nearly all of them, so they are put
+    together from pieces kept from the turns before: 134K ids written one by one were 35 ms."""
+    return ",".join(_ids_text(tuple(ids[i:i + 1024])) for i in range(0, len(ids), 1024))
+
+
+def starts_with(ids: list[int], head: list[int], n: int) -> bool:
+    """ids[:n] == head[:n], in pieces that stay in the CPU's cache, the last one first: another conversation's prompt
+    agrees at the start (the same instructions and tools)."""
+    return all(ids[max(0, i - 4096):i] == head[max(0, i - 4096):i] for i in range(n, 0, -4096))
+
+
 class Prompt(list):
     """A prompt's token ids, and `keep`: the position where its closing run of LATE_NOTE messages starts (None
     without one), which the engine checkpoints.  The prompt of a later pass (this one plus generated ids) is a
@@ -433,11 +451,12 @@ class ConvCacheLog:
       conversation cache: parked N tokens in T ms, parked=P bytes=B
       conversation cache: restored N tokens in T ms, parked=P bytes=B
       conversation cache: the first message (N tokens) parked on its own with C checkpoints inside, in T ms
+      conversation cache: what two conversations begin with (N tokens) parked on its own with ...        (FNX_SHARED_CHECKPOINT)
                                                                                      (one more parked, no totals)
       conversation cache: evicted N tokens                                           (one fewer, no totals)
     The totals on the first two set the count; the other two move it by one until the next line with totals."""
     EVENT = re.compile(r"conversation cache: (parked|restored) (\d+) tokens.*?parked=(\d+) bytes=(\d+)")
-    ROOT = re.compile(r"conversation cache: the first message \((\d+) tokens\) parked on its own")
+    ROOT = re.compile(r"conversation cache: (?:the first message|what two conversations begin with) \((\d+) tokens\) parked on its own")
     EVICTED = re.compile(r"conversation cache: evicted (\d+) tokens")
     READ_MAX = 32 << 20                                 # at most this much of new lines per read: bin/sfnx logs a line
                                                         # per arena step, so a monitor opened after hours has MiBs to read
@@ -1292,7 +1311,7 @@ class StrataEngine:
                 if alone and left > 1 and self._has_solo_path():
                     head = f"GENI {left}{keys} {embeddings}" if embeddings else f"GEN {left}{keys}"
                     self._last_done = None                  # (#879: this request's DONE decides below)
-                    self._send(f"{head} {','.join(str(int(t)) for t in prompt)}")
+                    self._send(f"{head} {ids_text(prompt)}")
                     phase = "solo"
                     self._ctl_mode, self._ctl_result, self._yielded = "solo", None, None
                     self._ctl_erred = False
@@ -1408,7 +1427,8 @@ class StrataEngine:
                             "started": time.time(), "first_token": None}
                     self.slot_live[slot] = live
                     self._last_done = None                  # (#879: this admission's DONE decides below)
-                    self._send(f"{head} {','.join(str(int(t)) for t in prompt)}")
+                    gen0 = len(out)                         # what the slot makes counts from here
+                    self._send(f"{head} {ids_text(prompt)}")
                     self.slot_held[slot] = []               # the admission overwrites what the slot held
                     phase = "admit"
                     self._ctl_mode, self._ctl_result, self._yielded = "batch", None, None
@@ -1474,10 +1494,10 @@ class StrataEngine:
                 holding = False
                 if not cont:
                     return
-                live.update(state="decoding", first_token=time.time(), generated=len(out))
+                # (the admission brings the first token, or none: then the slot's own window does)
+                live.update(state="decoding", first_token=time.time() if len(out) > gen0 else None, generated=len(out))
                 if self._last_done is not None:         # the admission's read, for the Monitor's slot view
                     live.update(reused=self._last_done.reused, read_ms=self._last_done.prompt_ms)
-                gen0 = len(out) - 1                         # the admission's own token: the slot feeds it first
                 going_solo = False
                 while True:
                     try:
@@ -1498,6 +1518,8 @@ class StrataEngine:
                         t = int(line.split()[2])
                         out.append(t)
                         live["generated"] = len(out)
+                        if live["first_token"] is None:
+                            live["first_token"] = time.time()
                         if cancel.is_set():
                             if not stop_sent:
                                 self._send(f"BSTOP {slot}")
@@ -1513,7 +1535,7 @@ class StrataEngine:
                         bd = self._parse_bdone(line)
                         self._apply_bdone(bd)
                         # what the slot's sessions hold now: the prompt and every token fed (all but the last one)
-                        self.slot_held[slot] = list(prompt) + out[gen0:-1] if len(out) > gen0 else []
+                        self.slot_held[slot] = (list(prompt) + out[gen0:])[:-1]
                         if (going_solo and bd.finish == "cancel" and not cancel.is_set() and len(out) < int(max_new)
                                 and not (out and out[-1] in self.eos_ids)):
                             # the solo path continues it: the engine copies the slot's sessions back (all but the
@@ -1583,7 +1605,7 @@ class StrataEngine:
                 self.slot_live[slot] = None
                 self.slot_used[slot] = time.time()
                 if phase == "slot" and bdone_in:
-                    stream = list(prompt) + out[gen0:] if gen0 is not None and len(out) > gen0 else None
+                    stream = list(prompt) + out[gen0:] if gen0 is not None else None
                     self.slot_held[slot] = stream[:-1] if stream else []     # as the BDONE wait leaves it
                     with self.slot_cv:
                         self.slot_busy[slot] = False
@@ -1591,7 +1613,7 @@ class StrataEngine:
                         self.slot_cv.notify_all()
                 elif phase == "slot":
                     self.slot_held[slot] = []
-                    stream = list(prompt) + out[gen0:] if gen0 is not None and len(out) > gen0 else None
+                    stream = list(prompt) + out[gen0:] if gen0 is not None else None
                     self._release_slot_when_done(slot, sq, stream)    # freed at its BDONE (the claim goes to that wait)
                 else:
                     with self.slot_cv:
@@ -1613,9 +1635,9 @@ class StrataEngine:
         free = [b for b in range(self.batch) if not self.slot_busy[b]]
         if not free:
             return None
-        best = max(free, key=lambda b: self._held_prefix(b, prompt))
-        if self._held_prefix(best, prompt) >= 1:
-            return best
+        held, best = max((self._held_prefix(b, prompt), -b) for b in free)
+        if held >= 1:
+            return -best
         return min(free, key=lambda b: (bool(self.slot_held[b]), self.slot_used[b]))
 
     def _held_prefix(self, b: int, prompt: list[int]) -> int:
@@ -1628,10 +1650,13 @@ class StrataEngine:
         h = self.slot_held[b]
         if not h:
             return 0
-        if len(h) < len(prompt) and prompt[:len(h)] == h:
+        if len(h) < len(prompt) and starts_with(prompt, h, len(h)):
             return len(h)
-        k = len(h) - 1 - h[::-1].index(self.TURN_ID) if self.TURN_ID in h else 0
-        return k if 0 < k < len(prompt) and prompt[:k] == h[:k] else 0
+        end = len(h)
+        while end > 0 and self.TURN_ID not in h[max(0, end - 1024):end]:   # (the last turn is near the end)
+            end -= 1024
+        k = end - 1 - h[max(0, end - 1024):end][::-1].index(self.TURN_ID) if end > 0 else 0
+        return k if 0 < k < len(prompt) and starts_with(prompt, h, k) else 0
 
     def slots_view(self) -> list[dict]:
         """/metrics: each batch slot - idle (with the tokens it holds for a next turn), reading (how far, how fast)
@@ -1670,7 +1695,7 @@ class StrataEngine:
         keys = self.sampling_keys(sampling or {}) + self.keep_key(ids)
         head = f"GENI {int(max_new)}{keys} {embeddings}" if embeddings else f"GEN {int(max_new)}{keys}"
         try:
-            self.proc.stdin.write(f"{head} {','.join(str(int(t)) for t in ids)}\n")
+            self.proc.stdin.write(f"{head} {ids_text(ids)}\n")
             self.proc.stdin.flush()
         except OSError:                                  # the pipe is gone: the engine died (not the client)
             raise EngineDied(f"the engine stopped unexpectedly (exit code {self.exit_code()})") from None
@@ -2392,7 +2417,7 @@ class Service:
                  fit_max_tokens: bool = True):
         self.engine, self.tok, self.template, self.model, self.vision = engine, tokenizer, template, model_name, vision
         self.profile = template_profile(template)     # the levels and thinking closes this template takes
-        self.literals = literal_tags(getattr(tokenizer, "control_tokens", ()))   # texts that stay text inside a message
+        self.literals = literal_tags(getattr(tokenizer, "control_tokens", ()), self.profile)   # texts that stay text inside a message
         self.fit_max_tokens = fit_max_tokens          # default: clamp the output cap to the room left; False (--no-fit-max-tokens) = 400
 
         self.answer_room = True                       # 0.1.45: see ANSWER_ROOM_MIN_CAP (the config's "answer_room": false turns it off)
@@ -2443,6 +2468,14 @@ class Service:
         # a stop token's own spelling, encoded as plain text (see LITERAL_STOPS_PER_REPLY)
         self.stop_text = {tokenizer.encode(m, parse_special=True)[0]: tokenizer.encode(m, parse_special=False)
                           for m in self.profile.stop_tokens}
+        # DeepSeek's template written out in Python, every message once (front/ds41_prompt.py); None: the template
+        self.written = None
+        if os.environ.get("FNX_DS41_PROMPT_KEPT") == "1" and self.profile.output == "deepseek":
+            from front.ds41_prompt import Ds41Prompt, is_template
+            if is_template(template.source):
+                self.written = Ds41Prompt(self.literals)
+            else:
+                print("[sfnx] FNX_DS41_PROMPT_KEPT: not the template front/ds41_prompt.py writes, so it is not used", flush=True)
         # #567: a prompt re-encodes only what follows the last special token it shares with a recent prompt (the
         # same ids as a full encode: tools/strata_tokenizer.py PromptEncoder).  Tokenizers without resume points
         # encode in full.
@@ -2665,12 +2698,12 @@ class Service:
         """#332: a monitor record for this request, or None when the monitor is off (nothing is kept then)."""
         if not self.api_monitor:
             return None
-        raw = json.dumps(req, ensure_ascii=False, indent=2)
+        shown = dict(req)       # (a converter may set a field of the request's own)
         record = {"id": uuid.uuid4().hex[:12], "path": path, "model": req.get("model") or self.model,
                   "started_at": time.time(), "state": "queued", "stream": bool(req.get("stream")),
                   "response_format": (req.get("response_format") or {}).get("type")
                   if isinstance(req.get("response_format"), dict) else None,
-                  "input": BoundedText(raw), "output": BoundedText(), "reasoning": BoundedText(),
+                  "input": LateText(lambda: json.dumps(shown, ensure_ascii=False, indent=2)), "output": BoundedText(), "reasoning": BoundedText(),
                   "queue_s": 0.0, "load_s": 0.0, "first_token_s": None,
                   "_clock": time.perf_counter()}
         with self.status_lock:
@@ -2689,7 +2722,7 @@ class Service:
                 for k, v in record.items():
                     if k.startswith("_"):
                         continue
-                    if isinstance(v, BoundedText):          # the text, its full length, and whether its middle went
+                    if isinstance(v, (BoundedText, LateText)):   # the text, its full length, and whether its middle went
                         out.update({k: v.text(), k + "_chars": len(v), k + "_truncated": v.truncated})
                     else:
                         out[k] = v
@@ -2817,12 +2850,17 @@ class Service:
         A control token's text (<|im_start|>, <|im_end|>, <|endoftext|>, ...) inside a message is text as well: only
         the control tokens the template writes are control tokens.  `store=False` (a token count) reuses the kept
         prompts without adding or replacing one."""
-        marked, marked_tools, changed = mark_think_literals(messages, tools, self.literals,
-                                                            self.profile.tool_response_wrap)
-        prompt = self.template.render(marked, tools=self.profile.tools(marked_tools), **self.profile.kwargs(kwargs))
-        plain = ()
-        if changed:
-            prompt, plain = unmark_think_literals(prompt, self.literals)
+        kwargs = self.profile.kwargs(kwargs)
+        written = self.written(messages, tools, kwargs, store) if self.written else None
+        if written:
+            prompt, plain = written
+        else:
+            marked, marked_tools, changed = mark_think_literals(messages, tools, self.literals,
+                                                                self.profile.tool_response_wrap)
+            prompt = self.template.render(marked, tools=self.profile.tools(marked_tools), **kwargs)
+            plain = ()
+            if changed:
+                prompt, plain = unmark_think_literals(prompt, self.literals)
         if self.prompts is not None:            # #567: only what follows the last special shared with a recent prompt
             return self.prompts.encode(prompt, plain, store)
         return self.tok.encode(prompt, parse_special=True, plain=plain) if plain else \
@@ -4235,6 +4273,7 @@ def make_handler(svc: Service):
                         record["wallclock_s"] = round(time.perf_counter() - record["_clock"], 3)
                         record["finished_at"] = time.time()
                         record["state"] = "error" if record.get("error") else record.get("outcome", "completed")
+                    record["input"].now()                        # (the request itself is not kept)
                     svc.request_trace.record = None
 
         def _props(self):

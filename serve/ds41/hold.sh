@@ -29,9 +29,9 @@ disk_gib() { df -BG --output=avail / | tail -1 | tr -dc 0-9; }
 (( $(avail_gib) >= NEED_GIB )) || { say "only $(avail_gib) GiB available"; exit 3; }
 (( $(disk_gib) >= 17 )) || { say "only $(disk_gib) GiB of disk"; exit 3; }
 for f in $(grep -oE '/bench/[A-Za-z0-9_./-]+' "$work" | sort -u); do compgen -G "$BASE$f*" > /dev/null || { say "missing $f"; exit 3; }; done   # or a glob's start
-# a setting this build's programs do not know would be ignored without a word, and its arm measured as if it had been on
+# a setting this build's programs and front end do not know would be ignored without a word, and its arm measured as if it had been on
 for n in $(cat "$work" "$here"/{env,lib}.sh "$BASE"/bench/*.env 2> /dev/null | cat - <(printf '%s\n' "$@") | grep -v '^ *#' | grep -ohE '\bFNX_[A-Z0-9_]+' | sort -u); do
-    grep -aqwF "$n" "$build"/bin/{fnx_run,sfnx} || { say "this build knows no $n"; exit 3; }
+    grep -aqwF "$n" "$build"/bin/{fnx_run,sfnx} "$build"/front/*.py || { say "this build knows no $n"; exit 3; }
 done
 stamp=$("$here/stamp.sh" "$BASE/bench" "$work")
 [[ -e $BASE/bench/rehearsed/$stamp ]] || { say "not rehearsed as it is now ($stamp): rehearse.sh first"; exit 3; }

@@ -60,6 +60,10 @@ struct GenStats {
     // layer's calls, wall and GPU; commits. The rest of decode_ms is the session's own host work
     double verify_ms = 0, verify_gpu_ms = 0, launch_ms = 0, draft_ms = 0, draft_gpu_ms = 0, commit_ms = 0;
     int draft_calls = 0;
+    // the conversation cache's part in a read: tokens of the prompt that some conversation held (more than reused: the rest had to be read
+    // again), and the checkpoints made
+    int matched = 0, saved = 0;
+    double save_ms = 0, restore_ms = 0;
 };
 
 // a prompt's cache hints (Strata's GEN keys)
@@ -72,10 +76,11 @@ struct ReadHints {
     std::function<bool()> go_on;   // whether a read of many rows should start another chunk (Engine::bulk_go_on); null: yes
     std::function<bool()> beside;   // what else the cards may do between a bulk read's layers (Engine::bulk_beside); null: nothing
     std::function<int()> chunk_rows;   // how many rows its next chunks may have (Engine::bulk_most); null: 0, as configured
+    std::function<void(int, int)> under_way;   // read's progress between a bulk read's chunks, tokens of all: only to be told, the lane is not there yet; null: nobody asks
 #endif
 };
 
-struct CacheStats {
+struct CacheStats {   // of the whole cache, whichever of its sessions is asked: what they have on their lanes and what is parked, a state shared by several once
     int checkpoints = 0, parked = 0;
     size_t bytes = 0;
     long evictions = 0;
@@ -88,11 +93,13 @@ struct CachedConv {
     std::vector<std::shared_ptr<Engine::SeqState>> ckpts;
     size_t len = 0;   // its tokens
     long used = 0;    // last use, for eviction
+    bool first = false;   // a first message (system prompt, tools) on its own: it stays parked when a conversation starts from it
 };
 // the parked conversations of one engine, shared by its sessions: a conversation parked from one lane can come back on
-// another
+// another. All of them, and the sessions, belong to the thread that calls the engine: nothing here is locked, and a session makes room in another's checkpoints
 struct ConvCache {
     std::vector<CachedConv> parked;
+    std::vector<CachedConv*> live;   // what its sessions have on their lanes: those checkpoints take of the budget as well
     long clock = 0, evictions = 0;
     size_t budget = 0;   // bytes of host memory for parked conversations and checkpoints
 };
@@ -105,6 +112,9 @@ public:
     // turn: the token that opens a message (checkpoints at message boundaries); cache_bytes: the host memory budget of
     // checkpoints and parked conversations
     Session(Engine& e, int K, int lookup_k, std::vector<int> eos, int turn = 248045, size_t cache_bytes = 0, int lane = 0);
+    ~Session();
+    Session(const Session&) = delete;   // (the cache knows where live_ is)
+    Session& operator=(const Session&) = delete;
     int lane() const { return lane_; }
     // the prompt (at least one token): every token but the last is read, starting from the longest usable cached state
     // (the live sequence when the prompt extends it, else a checkpoint at a message boundary, of the live sequence or
@@ -137,6 +147,13 @@ public:
             if (s->tokens.size() <= tokens) best = std::max(best, s->tokens.size());
         return best;
     }
+    // of a prompt that goes along with this lane for `shared` tokens, how many need not be read again: all of them, or, if a read of the lane has failed
+    // (Engine::LANE_LOST), up to its last checkpoint within the prompt's body, the tokens before its last
+    size_t reusable(size_t shared, size_t body) const { return e_.lane_lost(lane_) ? checkpoint_within(std::min(shared, body)) : shared; }
+    // FNX_PROMPT_CHECKPOINT=1: read() keeps the state at the end of every prompt, so that a turn whose reply comes back otherwise than it was
+    // written (cut short, rendered anew) reads what is new and not the whole last message again
+    bool prompt_checkpoint = false;
+    bool shared_checkpoint = false;   // FNX_SHARED_CHECKPOINT=1: and one where a prompt parts from a conversation the cache holds (session_stops.hpp)
     bool speculate = true;   // false: one row a window, no drafts (the reference the speculative sampler must match)
     // up to max_new tokens after the prompt; emit(token) for each, in order (the stopping token included); stop: checked
     // between windows. The engine keeps every emitted token but the last
@@ -153,10 +170,12 @@ private:
     using State = std::shared_ptr<Engine::SeqState>;
     using Conv = CachedConv;
     Conv live_;
+    void read_prompt_(const std::vector<int>& prompt, GenStats& st, const std::function<void(int, int)>& progress, const ReadHints& hints);
+    size_t held_(size_t& bytes) const;
     size_t bytes_held() const;
     void evict(size_t need);
     void park_live_();
-    void checkpoint(Conv& c);
+    void checkpoint(Conv& c, GenStats& st);
     std::vector<int> prompt_;   // the prompt being answered (its last token not yet in the engine)
     GenStats* timing_ = nullptr;   // generate()'s stats while it runs
     bool is_eos(int t) const;
