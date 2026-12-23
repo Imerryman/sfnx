@@ -1,6 +1,6 @@
 // The routed experts in i-quants on the host: random experts of a slice in the file's blocks, packed as the engine keeps them (iq_units.hpp),
 // and what experts_iq makes of a row, term by term in ds41_iq.cuh's order. For ds41_iq_test and for the emulator that runs those kernels on a
-// CPU; both have N, FF, Pair, PAIRS, tabs(), Rng and iq (= fnx::iq) before it. Included inside a namespace.
+// CPU; both have N, KU (N / 32), FF, Kind, Pair, PAIRS, tabs(), Rng and iq (= fnx::iq) before it. Included inside a namespace.
 constexpr int EXPERTS = 9, COLD = 4;   // one of them is cold
 struct Expert {
     iq::Slot s;
