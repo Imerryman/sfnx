@@ -36,7 +36,7 @@ class Window(unittest.TestCase):
             program = cls.dir / "tree/bin" / name
             program.write_text(PROGRAM.format(python=sys.executable, real=str(cls.dir / "real/bin")))
             program.chmod(0o755), (cls.dir / "real/bin" / name).chmod(0o755)
-        for f in ("held/h_story.bin", "held/h_lru.bin", "held/h_rust.bin", "held/h_review.bin", "long/l_128k.bin", "long/l_8k.bin"):
+        for f in ("held/h_story.bin", "held/h_lru.bin", "held/h_rust.bin", "held/h_long_py.bin", "long/l_128k.bin", "long/l_13584.bin"):
             (cls.dir / "bench" / f).parent.mkdir(parents=True, exist_ok=True)
             (cls.dir / "bench" / f).touch()
 
@@ -74,7 +74,7 @@ class Window(unittest.TestCase):
         self.assertIn("BDECODE_TEMP=0.6", self.asked), self.assertIn("RING_TAGS=64", self.asked), self.assertIn("GRAPH_LIMIT=0", self.asked), self.assertIn("PIPE_GROUPS=2", self.asked)
         self.assertRegex(self.asked, r"h_rust,l_128k +all")
         self.right(cards="0,1,2,3,4,5", PARTS="alone", SKIP="none")
-        for more in ("h_review +today's; .*BULK_ROWS=0", "h_review +all; .*BULK_ROWS=0", "h_rust>l_8k +all; .*BULK_BESIDE=8", "h_rust +all; .*ADAPT=1", "h_rust +today's; .*ADAPT=1"): self.assertRegex(self.asked, more)
+        for more in ("h_long_py +today's; .*BULK_ROWS=0", "h_long_py +all; .*BULK_ROWS=0", "h_rust>l_13584 +all; .*BULK_BESIDE=8", "h_rust +all; .*ADAPT=1", "h_rust +today's; .*ADAPT=1"): self.assertRegex(self.asked, more)
         for one in ("RING", "ROUTER16", "SMALL_CODE", "MERGE", "ENGRAM_SHARE", "RING, ROUTER16, MERGE, SHARE", "MERGE, SCORE_SHARE", "SUM_HALVES"): self.assertRegex(self.asked, re.compile(rf" {one}(;|$)", re.MULTILINE))
 
     def test_the_tests_alone(self):
@@ -109,13 +109,14 @@ class Window(unittest.TestCase):
         self.broken("writes something else", "if me == 'fnx_run':\n t = 0\n for i, x in enumerate(lines):\n  if x.startswith('lanes_decode set FNX_BDECODE_TEMP='): t += x.endswith('0.6')\n"
                                              "  if t == 2 and ' ids lane=1' in x: lines[i] = re.sub(r' \\d+$', ' 1000', x); break", SKIP="none")
         score = "if me == 'fnx_run':\n f = [a.split(',')[3] for a in args if a.startswith('logits=')]\n p = pathlib.Path(f[-1])\n "
-        self.broken("scores with all of them on are not today's", score + "p.write_text('others')", SKIP="none")
-        self.broken("scores with all of them on are not today's", score + "p.unlink()", SKIP="none")
+        self.broken("a given text's scores, but-SUM_HALVES.lgr: not today's", score + "p.write_text('others')", SKIP="none")
+        self.broken("a given text's scores, but-SUM_HALVES.lgr: not today's", score + "p.unlink()", SKIP="none")
 
     def test_what_an_arm_did(self):
         self.broken("its Engine had .* on", "if me == 'fnx_run': errors[:] = [x.replace(', FNX_DS41_SUM_HALVES', '') for x in errors]", SKIP="none")
         self.broken("its Engine did not say", "if me == 'fnx_run': errors[:] = []", SKIP="none")
-        self.broken("no window of 13, 14, 15, 16 rows with all settings", "lines[:] = [re.sub(r' 1[3-6]:\\S+', '', x) for x in lines]", SKIP="none")
+        # one arm alone without the widest windows: the others' do not make up for it
+        self.broken("no window of 13, 14, 15, 16 rows with all but SUM_HALVES$", "k = [i for i, x in enumerate(lines) if 'decode logits' in x]\nif k: lines[k[-1]] = re.sub(r' 1[3-6]:\\S+', '', lines[k[-1]])", SKIP="none")
         self.broken("does not say how many rows", "lines[:] = [x for x in lines if ' times ' not in x]", SKIP="none")
         # the graphs recorded before the first request are the ones that the windows look for; streams that take turns; the same tokens in the same windows
         self.broken("7 windows did not find the graph recorded for them", "k = [i for i, x in enumerate(lines) if ': 0 graphs captured' in x]\nif k: lines[k[4]] = lines[k[4]].replace(' 0 ', ' 7 ')", SKIP="none")
@@ -126,6 +127,11 @@ class Window(unittest.TestCase):
         self.broken("ring's tags never began again", never.format(r"begun again \d+ times", "begun again 0 times"), SKIP="none")
         self.broken("no window ran without", never.format(r"\d+ windows without", "0 windows without"), SKIP="none")
 
+    def test_what_was_asked_for_came(self):
+        self.broken("its prompt was not read in windows of 32 rows", "errors[:] = [x.replace('full_windows=70 width=32', 'full_windows=140 width=16') for x in errors]", SKIP="none", PARTS="alone")
+        self.broken("no window ran beside the read", "lines[:] = [x.replace('beside it 9 windows', 'beside it 0 windows') for x in lines]", SKIP="none", PARTS="alone")
+        self.broken("no expert moved, or none was compared", "lines[:] = [x.replace('8 of the 8 experts', '0 of the 0 experts') for x in lines]", SKIP="none", PARTS="alone")
+
     def test_a_card_that_is_late(self):
         late = "if me == 'fnx_run':\n k = [i for i, x in enumerate(lines) if 'LATE_CARD=' in x][0]\n "
         self.broken("the lab ended with 0, not with 1", late + "code = 0", SKIP="none", PARTS="alone")
@@ -134,7 +140,10 @@ class Window(unittest.TestCase):
         self.broken("no window was queued behind", late + "errors[:] = [x.replace('when the 1 behind', 'when the 0 behind') for x in errors]", SKIP="none", PARTS="alone")
         self.broken("after it top_tokens gives", late + "errors[:] = [x.replace('top_tokens refuses', 'top_tokens gives') for x in errors]", SKIP="none", PARTS="alone")
         self.broken("not a word of which cards", late + "errors[:] = [x for x in errors if 'ds41 fault' not in x]", SKIP="none", PARTS="alone")
-        self.broken("its run gave tokens", late + "lines.append('lanes_decode ids lane=0: 1 2 3')", SKIP="none", PARTS="alone")
+        self.broken("its run came to an end", late + "lines.append('lanes_decode ids lane=0: 1 2 3')", SKIP="none", PARTS="alone")
+        self.broken("window 41 failed, not 40", late + "errors[:] = [x.replace('fault: window 40', 'fault: window 41') for x in errors]", SKIP="none", PARTS="alone")
+        self.broken("8 cards' error words and 3 after it, of 8 cards", late + "errors[:] = [re.sub(r'(are through 1 0 1) .*', r'\\1', x) for x in errors]", SKIP="none", PARTS="alone")
+        self.broken("2 tokens of the window that failed were given out", late + "errors[:] = [x.replace('failed with 0 of', 'failed with 2 of') for x in errors]", SKIP="none", PARTS="alone")
 
     def test_what_is_asked_for(self):
         for env in (dict(SKIP="none", ONLY="tests"), dict(PARTS="everything"), dict(SKIP="MERGEE"), dict(SKIP="RING,ROUTER16,SMALL_CODE,MERGE,ENGRAM_SHARE,SUM_HALVES")):

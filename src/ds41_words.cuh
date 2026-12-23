@@ -23,7 +23,7 @@
 //    (put_turns), and a block sends once it has acquired theirs (take_turns). A turn is never cleared. It is the window's tag and the use, so no old one passes for it, and a card's next
 //    one goes out when that card has the words which the others sent behind its last.
 //
-// 3. A word that never comes. A thread waits 10 s in one launch, for all its words together, then flags the card (error bit 1) and goes on with zeros; once the card is flagged, for
+// 3. A word that never comes. A thread waits about 10 s at full clock in one launch, for all its words together, then flags the card (error bit 1) and goes on with zeros; once the card is flagged, for
 //    whatever reason, nobody on it waits. That word may still come, and then pass for a later one: after an error nothing between the cards is right any more. So the flag is not
 //    cleared again (CardBuf::err): the window that has it, every window queued behind it and every later one of this Engine fails before anything is taken from it.
 //
@@ -41,7 +41,7 @@ struct Patience {
     bool lost = false;     // a word did not come, or was not waited for
     __device__ __forceinline__ explicit Patience(unsigned* e) : err(e) {}
     __device__ __forceinline__ bool out() {
-        constexpr long long ALL = 14000000000LL;   // 10 s
+        constexpr long long ALL = 14000000000LL;   // of the SM's cycles: about 10 s at full clock, longer on a card that is slowed down
         const long long now = clock64();
         if (!since) since = now;
         if (now - since > ALL) atomicOr(err, 1u), flag = 1u;
@@ -50,28 +50,42 @@ struct Patience {
         return false;
     }
 };
+// Which hand-over a release or an acquire is for. It stands behind the instruction in the .ptx, where tools/ds41_words_ptx.py asks for each at its place
+enum Site : int { PLAIN = 0, AT_SUM = 1, AT_BOUNDARY = 2, AT_STREAMS = 3, AT_TURN = 4, AT_REQUEST = 5 };
 __device__ __forceinline__ bool whole_word(unsigned long long bits) { return unsigned(bits) != 0u && unsigned(bits >> 32) != 0u; }
-__device__ __forceinline__ void put_word(unsigned long long* p, unsigned long long bits, bool witness) {
-    if (witness) asm volatile("st.release.sys.global.u64 [%0], %1;" :: "l"(p), "l"(bits) : "memory");
-    else *static_cast<volatile unsigned long long*>(p) = bits;
+// AT: a site, whose word is released and acquired where `witness` says that it is the one
+template <Site AT = PLAIN>
+__device__ __forceinline__ void put_word(unsigned long long* p, unsigned long long bits, bool witness = false) {
+    if constexpr (AT != PLAIN)
+        if (witness) {
+            asm volatile("st.release.sys.global.u64 [%0], %1; // site %2" :: "l"(p), "l"(bits), "n"((int) AT) : "memory");
+            return;
+        }
+    *static_cast<volatile unsigned long long*>(p) = bits;
 }
-__device__ __forceinline__ unsigned long long look(const unsigned long long* p, bool witness) {
-    unsigned long long bits;
-    if (witness) asm volatile("ld.acquire.sys.global.u64 %0, [%1];" : "=l"(bits) : "l"(p) : "memory");
-    else bits = *static_cast<const volatile unsigned long long*>(p);
-    return bits;
+template <Site AT = PLAIN>
+__device__ __forceinline__ unsigned long long look(const unsigned long long* p, bool witness = false) {
+    if constexpr (AT != PLAIN)
+        if (witness) {
+            unsigned long long bits;
+            asm volatile("ld.acquire.sys.global.u64 %0, [%1]; // site %2" : "=l"(bits) : "l"(p), "n"((int) AT) : "memory");
+            return bits;
+        }
+    return *static_cast<const volatile unsigned long long*>(p);
 }
 // a word that others read too: seen, not cleared. 0: it never came. witness: the writer released it (put_word), and what follows here is behind that
+template <Site AT = PLAIN>
 __device__ __forceinline__ unsigned long long peek_word(const unsigned long long* p, Patience& patience, bool witness = false) {
-    unsigned long long bits = look(p, witness);
+    unsigned long long bits = look<AT>(p, witness);
     while (!whole_word(bits)) {
         if (patience.out()) return 0ull;
-        bits = look(p, witness);
+        bits = look<AT>(p, witness);
     }
     return bits;
 }
+template <Site AT = PLAIN>
 __device__ __forceinline__ unsigned long long take_word(unsigned long long* p, Patience& patience, bool witness = false) {
-    const unsigned long long bits = peek_word(p, patience, witness);
+    const unsigned long long bits = peek_word<AT>(p, patience, witness);
     if (bits) *static_cast<volatile unsigned long long*>(p) = 0ull;
     return bits;
 }
@@ -80,25 +94,27 @@ __device__ __forceinline__ unsigned long long turn_of(const Turns& t, int use) {
 // by one block of the launch, before anything else: thread c for card c
 __device__ __forceinline__ void put_turns(const Turns& t, int card, int count, int use) {
     const int c = threadIdx.x;
-    if (c < count && c != card) put_word(t.peer[c] + card, turn_of(t, use), true);
+    if (c < count && c != card) put_word<AT_TURN>(t.peer[c] + card, turn_of(t, use), true);
 }
 // by every block that sends, before its first word: threads 0 .. count - 1 wait for the others' turns, and the barrier has the whole block behind them
 __device__ __forceinline__ void take_turns(const Turns& t, int card, int count, int use, Patience& patience) {
     const int c = threadIdx.x;
     if (c < count && c != card)
-        while (look(t.in + c, true) != turn_of(t, use))
+        while (look<AT_TURN>(t.in + c, true) != turn_of(t, use))
             if (patience.out()) break;
     __syncthreads();
 }
 // two fp32 values a word
+template <Site AT = PLAIN>
 __device__ __forceinline__ void put_pair(unsigned long long* p, float a, float b, unsigned* err, bool witness = false) {
     if (!isfinite(a) || !isfinite(b)) atomicOr(err, 2u), a = b = 0.f;
-    put_word(p, ~(static_cast<unsigned long long>(__float_as_uint(b)) << 32 | __float_as_uint(a)), witness);
+    put_word<AT>(p, ~(static_cast<unsigned long long>(__float_as_uint(b)) << 32 | __float_as_uint(a)), witness);
 }
 __device__ __forceinline__ float2 pair_of(unsigned long long bits) {   // (0: zeros)
     if (!bits) return make_float2(0.f, 0.f);
     bits = ~bits;
     return make_float2(__uint_as_float(unsigned(bits)), __uint_as_float(unsigned(bits >> 32)));
 }
-__device__ __forceinline__ float2 take_pair(unsigned long long* p, Patience& patience, bool witness = false) { return pair_of(take_word(p, patience, witness)); }
+template <Site AT = PLAIN>
+__device__ __forceinline__ float2 take_pair(unsigned long long* p, Patience& patience, bool witness = false) { return pair_of(take_word<AT>(p, patience, witness)); }
 }  // namespace fnx::ds41
