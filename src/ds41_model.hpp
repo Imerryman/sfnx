@@ -274,6 +274,12 @@ std::vector<ColdRange> cold_ranges(const LoadPlan&, const Gguf&, int stage);
 
 #include <memory>
 namespace fnx::ds41 {
+// An expert whose matrix begins with 4 KB of zeros was never written: a copy with holes in it, or a stand-in for tests.
+bool expert_empty(const Tensor&, int e);
+int empty_experts(const Plan&, const Gguf&);   // of the plan's layers, by their gates
+// Where expert e of a matrix begins. FNX_DS41_EMPTY_EXPERTS=1, for a stand-in: the next one of the layer that is there takes an empty one's place, so
+// that kernels, moves and RAM have real weights to work on. What such a load says is not the model's.
+const uint8_t* expert_at(const Tensor&, int e);
 // A dense matrix's slice as Q8_0, which is what the projections multiply: the file's own blocks, or its values (Q6_K, BF16, F16, F32) rounded as
 // ggml's quantize_row_q8_0 does. A block of 32 is rounded by itself: a slice has the blocks that the whole row would have.
 std::vector<uint8_t> dense_slice(const Tensor&, const Slice&);

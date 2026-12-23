@@ -1426,6 +1426,25 @@ std::vector<ColdRange> cold_ranges(const LoadPlan& p, const Gguf& g, int stage) 
             }
     return out;
 }
+bool expert_empty(const Tensor& t, int e) {
+    const size_t one = t.nbytes / size_t(t.ne[2]);
+    const uint8_t* p = t.data + size_t(e) * one;
+    return std::all_of(p, p + std::min<size_t>(one, 4096), [](uint8_t x) { return x == 0; });
+}
+int empty_experts(const Plan& p, const Gguf& g) {
+    int n = 0;
+    for (const auto& st : p.stages)
+        for (int l = st.lo; l < st.hi; ++l)
+            for (int e = 0; e < NEXP; ++e) n += expert_empty(g.t(name_of(l, "ffn_gate_exps.weight")), e);
+    return n;
+}
+const uint8_t* expert_at(const Tensor& t, int e) {
+    const int n = int(t.ne[2]);
+    int from = e;
+    if (env_int("FNX_DS41_EMPTY_EXPERTS", 0) == 1)
+        for (int i = 0; i < n && expert_empty(t, from); ++i) from = (e + i + 1) % n;
+    return t.data + size_t(from) * (t.nbytes / size_t(n));
+}
 namespace {
 std::vector<uint8_t> file_slice(const Tensor& t, const Slice& s) {
     const auto ti = type_info(t.type);
@@ -1434,10 +1453,9 @@ std::vector<uint8_t> file_slice(const Tensor& t, const Slice& s) {
         throw std::runtime_error("ds41 invalid tensor slice: " + s.name);
     const size_t rb = (size_t)s.cols / ti.block * ti.bytes;
     const size_t cb = (size_t)s.c0 / ti.block * ti.bytes;
-    const size_t eb = t.ne[1] * t.row_bytes();
+    const uint8_t* first = s.expert < 0 ? t.data : expert_at(t, s.expert);
     std::vector<uint8_t> h(s.bytes);
-    for (int r = 0; r < s.rows; ++r)
-        std::memcpy(h.data() + (size_t)r * rb, t.data + (s.expert < 0 ? 0 : (size_t)s.expert * eb) + (s.r0 + r) * t.row_bytes() + cb, rb);
+    for (int r = 0; r < s.rows; ++r) std::memcpy(h.data() + (size_t)r * rb, first + (s.r0 + r) * t.row_bytes() + cb, rb);
     return h;
 }
 struct Q8Planes {
@@ -1467,7 +1485,7 @@ std::vector<uint8_t> iq_slice(const Tensor& t, const Slice& s) {
     const int b0 = (down ? s.c0 : s.r0) / 32, b1 = b0 + (down ? s.cols : s.rows) / 32;
     if (!iq::kind_of(t.type, k) || k == iq::Kind::MXFP4 || s.expert < 0 || s.expert >= t.ne[2] || t.ne[0] != (down ? FF : N) || t.ne[1] != (down ? N : FF) || b0 < 0 || b1 <= b0 || b1 > FFB)
         throw std::runtime_error("ds41 invalid expert slice: " + s.name);
-    const uint8_t* m = t.data + size_t(s.expert) * (t.nbytes / size_t(t.ne[2]));
+    const uint8_t* m = expert_at(t, s.expert);
     std::vector<uint8_t> h(s.bytes);
     const size_t unit = down ? iq::dn_unit(k, N) : iq::gu_unit(k, N), d = down ? iq::d_block(k, N) : 0, units = size_t(b1 - b0) * unit;
     if (h.size() != units + size_t(iq::d_count(b0, b1)) * d) throw std::runtime_error("ds41 expert slice of another size: " + s.name);
@@ -1765,7 +1783,7 @@ std::unique_ptr<cpu::NumaArena> fill_cold(const LoadPlan& p, const Gguf& g, int 
         const char* names[] = {"ffn_gate_exps.weight", "ffn_up_exps.weight", "ffn_down_exps.weight"};
         for (int k = 0; k < 3; ++k) {
             const auto& t = g.t(name_of(l, names[k]));
-            m[k] = t.data + size_t(e) * (t.nbytes / NEXP);
+            m[k] = expert_at(t, e);
             if (threads) read_ahead(m[k], t.nbytes / NEXP);
         }
         arena->fill(l, slot, m[0], m[1], m[2]);

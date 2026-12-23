@@ -121,6 +121,7 @@ int main(int argc, char** argv) {
         auto make = [&](int split) {
             return load_plan(plan(ml, engram ? &el : nullptr, nullptr, stages_for(FNX_NCARD, split), cards), main, context, lanes, rank);
         };
+        if (const int n = empty_experts(plan(ml, engram ? &el : nullptr, nullptr, stages_for(FNX_NCARD, l0), cards), main)) std::printf("empty experts: %d, nothing but zeros in the file\n", n);
         if (plan_only) {
             for (int split : {l0 - 1, l0, l0 + 1})
                 if (FNX_NCARD != 8 || split >= 20) print(make(split), split);   // (the second stage begins at 20 or later there)

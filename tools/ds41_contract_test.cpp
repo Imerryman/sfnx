@@ -372,6 +372,40 @@ void test_other_types() {
             }
         }
     }
+    // An expert that was never written is known by its first 4 KB; where a stand-in is asked for, the next one that is there takes its place
+    {
+        const size_t one = 64 * 66;
+        std::vector<uint8_t> data(5 * one, 0);
+        data[0] = 1, data[3 * one + 4095] = 1, data[4 * one + 4096] = 1;   // experts 0 and 3 are there; of 4 only what nobody looks at
+        auto t = tensor("blk.3.ffn_gate_exps.weight", fnx::T_IQ2_XXS, 256, 64, data);
+        t.ne[2] = 5, t.n_dims = 3;
+        const auto at = [&](int e) { return int((expert_at(t, e) - t.data) / ptrdiff_t(one)); };
+        const auto all = [&](const char* what, std::array<int, 5> want) {
+            ++checks;
+            for (int e = 0; e < 5; ++e)
+                if (at(e) != want[size_t(e)]) return failed(std::string(what) + ": expert " + std::to_string(e) + " is taken from " + std::to_string(at(e)));
+        };
+        ++checks;
+        if (expert_empty(t, 0) || !expert_empty(t, 1) || !expert_empty(t, 2) || expert_empty(t, 3) || !expert_empty(t, 4)) failed("which experts are empty");
+        all("empty experts as they are", {0, 1, 2, 3, 4});
+        setenv("FNX_DS41_EMPTY_EXPERTS", "1", 1);
+        all("a stand-in's empty experts", {0, 3, 3, 3, 0});
+        data.assign(data.size(), 0), t.data = data.data();
+        all("a stand-in without an expert", {0, 1, 2, 3, 4});
+        std::vector<uint8_t> two(size_t(2) * N * FF / 256 * 66, 0);
+        for (size_t i = 0; i < two.size() / 2; ++i) two[i] = uint8_t(g());
+        auto q = tensor("blk.3.ffn_up_exps.weight", fnx::T_IQ2_XXS, N, FF, two);
+        q.ne[2] = 2, q.n_dims = 3;
+        Slice s;
+        s.name = q.name, s.type = q.type, s.layer = 3, s.expert = 0, s.rows = FF, s.cols = N, s.bytes = size_t(FFB) * iq::gu_unit(iq::Kind::IQ2_XXS, N);
+        const auto there = iq_slice(q, s);
+        s.expert = 1;
+        ++checks;
+        if (iq_slice(q, s) != there) failed("a slice of a stand-in's empty expert");
+        unsetenv("FNX_DS41_EMPTY_EXPERTS");
+        ++checks;
+        if (const auto h = iq_slice(q, s); !std::all_of(h.begin(), h.end(), [](uint8_t x) { return x == 0; })) failed("an empty expert's slice without the setting");
+    }
 }
 
 // Real read-only GGUF mappings with a compact vocabulary per head. Use the production

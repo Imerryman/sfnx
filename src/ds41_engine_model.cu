@@ -464,6 +464,11 @@ std::shared_ptr<Runtime> make_runtime(const Gguf& g, int prefix) {
     if (prefix) p=prefix_plan(p,g,prefix,int(env_int("FNX_DS41_RANGE_CUT",0)),env_int("FNX_DS41_RANGE_ONE",0)!=0);
     if (!experts_mxfp4(p) && (!cpu_pool || !o.split || !o.pack8 || tier_admit_option()))
         throw std::runtime_error("ds41: this file has experts in i-quants, which need the full CPU pool (FNX_CPU_POOL=1, FNX_DS41_COLD=pool), FNX_DS41_MX_SPLIT=1, FNX_DS41_CPU_PACK8=1 and FNX_TIER_ADMIT=0");
+    if (const int n = experts_mxfp4(p) ? 0 : empty_experts(p, g)) {
+        const auto what = "ds41: " + std::to_string(n) + " of the file's experts are empty, nothing but zeros: a copy with holes in it, or a stand-in for tests";
+        if (env_int("FNX_DS41_EMPTY_EXPERTS", 0) != 1) throw std::runtime_error(what + " (which FNX_DS41_EMPTY_EXPERTS=1 loads)");
+        std::fprintf(stderr, "%s. Another expert of the layer takes the place of each. NOTHING THAT THIS LOAD SAYS IS THE MODEL'S, and no check of bytes says that the file is right\n", what.c_str());
+    }
     if (!experts_mxfp4(p) && o.adapt.swaps) {   // their free slots come in sizes, two at least of each: what they really take, not load_options' bound
         size_t most = 0;
         for (const auto& c : p.cards) most = std::max(most, moving_bytes(p, c, o.adapt.swaps));

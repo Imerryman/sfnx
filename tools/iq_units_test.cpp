@@ -279,7 +279,8 @@ int main(int argc, char** argv) {
             for (auto& t : threads) t.join();
             if (!threw.empty()) throw std::runtime_error(threw);
             check(!items.empty(), "a file without experts in i-quants");
-            std::printf("  %zu matrices of the file, whole\n", items.size());
+            const auto empty = std::count_if(items.begin(), items.end(), [](const Item& x) { return std::all_of(x.m, x.m + 4096, [](uint8_t b) { return b == 0; }); });
+            std::printf("  %zu matrices of the file, whole; %td of them empty, nothing but zeros\n", items.size(), empty);
         }
 #else
         if (argc > 1) throw std::runtime_error("a file's experts: make FNX_MODEL=ds41");
