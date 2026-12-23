@@ -1282,15 +1282,18 @@ void bulk_flow() {
                     expect(why == "no thread", "a thread that cannot start ends the read, and the others with it");
                 }
             }
-    // Chunks that end one right after the other, while the caller is busy with something else: it hears of every one's end, in order, but the last's
+    // Chunks that end one right after the other, while the caller is busy with something else: it hears of every one's end, in order, but the last's. None goes through the
+    // second stage before the caller, all of them given out, is with that other thing; and it comes back from there when all of them are through
     for (const int n : {2, 3, 5}) {
-        std::atomic<bool> over{false};   // the second stage's thread has nothing left to do
+        std::atomic<bool> busy{false}, over{false};   // over: the second stage's thread has nothing left to do
+        const auto until = [](const std::atomic<bool>& it) { while (!it) std::this_thread::sleep_for(std::chrono::microseconds(50)); };
         std::vector<int> heard, ends;
         for (int c = 1; c < n; ++c) ends.push_back(10 * c);
         BulkWork work;
-        work.free = work.embed = work.second = [](int) {};
+        work.free = work.embed = [](int) {};
         work.engram = work.first = [](int, int) {};
-        work.beside = [&] { while (!over) std::this_thread::sleep_for(std::chrono::microseconds(50)); return false; };
+        work.second = [&](int) { until(busy); };
+        work.beside = [&] { busy = true, until(over); return false; };
         work.through = [&](int rows) { heard.push_back(rows); };
         BulkFlow flow(std::vector<int>(size_t(n), 10), n, n + 1, 2, false);   // (all of them at once: nothing to wait for before the last is given out)
         int threads = 0;
@@ -1298,7 +1301,7 @@ void bulk_flow() {
             const bool second = ++threads == n + 2;
             return std::thread([&over, second, f] { f(); if (second) over = true; });
         };
-        expect(flow.run(work) == n && !flow.failed() && heard == ends, "chunks that end together are told of one by one");
+        expect(flow.run(work) == n && !flow.failed() && busy && heard == ends, "chunks that end together are told of one by one");
     }
     for (const auto& w : std::vector<std::pair<int, int>>{{0, 1}, {1, 1}, {2, 2}}) {
         bool refused = false;
@@ -1329,6 +1332,15 @@ void turns_lists() {
     for (int held = TURNS_MOVED; held < 3000; ++held)
         for (size_t turn : {1, 2, 7, 40})
             if (const int from = turns_moved_from(turn, held); from < 0 || from + TURNS_MOVED > held) return expect(false, "other text past the turn");
+}
+
+// The windows between a turn's reads and what comes before it stay within the text
+void turns_windows() {
+    for (int held = 1; held < 100; ++held) {
+        ++checks;
+        const int n = turns_settling(100, held);
+        if (n != (held < 97 ? 3 : 100 - held)) return failed("three windows to settle in, or as many as the text has tokens for");
+    }
 }
 
 // The lab's table (serve/ds41/test_read_gate.py reads the same one): it ends when every line that was to come has, and not before
@@ -1568,6 +1580,7 @@ void test_prompt_width() {
     served_profile();
     bulk_flow();
     turns_lists();
+    turns_windows();
     turns_tables();
     host_threads();
     busy_log();

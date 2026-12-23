@@ -166,6 +166,7 @@ public:
         const int end = lanes_[(size_t) cur_].read_to;
         return pos_ < end ? end : 0;
     }
+    bool lane_lost(int lane) const { return lanes_[(size_t) lane].read_to == LANE_LOST; }
 #if FNX_DS41
     // DS41 paired server only. After the prompt's first stage has been queued,
     // optionally launch disjoint decoder rows. Drain them in on_prefill_chunk.
@@ -180,9 +181,14 @@ public:
         if (!half_read(lane)) return;
         const int to = lanes_[(size_t) lane].read_to;
         const std::string of = std::string(what) + ": lane " + std::to_string(lane);
-        if (to == LANE_LOST) throw std::logic_error(of + " lost its state when a read of it failed; it has to go back to a checkpoint, or begin anew");
+        if (lane_lost(lane)) throw std::logic_error(of + " lost its state when a read of it failed; it has to go back to a checkpoint, or begin anew");
         throw std::logic_error(of + "'s prompt read was stopped at " + std::to_string(lane_pos(lane)) + " of " + std::to_string(to) +
                                " tokens; it is good for reading on and nothing else");
+    }
+    // The same for a window about to go over the lane. One lane is let through half read: the one prefill() is reading on just now. Not those its callbacks have
+    // windows over meanwhile, and never one that is lost.
+    void refuse_window(int lane, const char* what) const {
+        if (lane != reading_ || lane_lost(lane)) refuse_half_read(lane, what);
     }
     // A bulk read asks this before each chunk after its first (null: always yes). At a no, prefill() returns with what was started
     // read and committed: pos() says how far.
@@ -329,6 +335,14 @@ private:
     int state_card(int c) const;
 #if FNX_DS41
     bool admission_prefill_ = false;
+    int reading_ = -1;   // the lane prefill() reads for, while it runs
+    struct PromptPhase {   // that it runs, for the lane that is current when it begins
+        Engine& e;
+        const bool phase = e.admission_prefill_;
+        const int lane = e.reading_;
+        explicit PromptPhase(Engine& engine) : e(engine) { e.admission_prefill_ = true, e.reading_ = e.cur_; }
+        ~PromptPhase() { e.admission_prefill_ = phase, e.reading_ = lane; }
+    };
     ds41::VerifyTiming* verify_timing_ = nullptr;
 #endif
     std::shared_ptr<BlockSource> block_source_; // ds41 WP11b; another family may attach its block source

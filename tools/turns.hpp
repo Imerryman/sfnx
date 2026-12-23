@@ -22,6 +22,9 @@ struct TurnsCuts {
 constexpr int TURNS_MOVED = 83;   // (sixteen windows of five, three of one)
 inline int turns_moved_from(size_t turn, int held) { return int((1000 + 500 * turn) % size_t(std::max(1, held - 100))); }
 
+// Where the windows before a turn are too few for the experts under way to arrive, so many of one token follow, as far as the text goes: they are taken back
+inline int turns_settling(size_t tokens, int held) { return int(std::min<long long>(3, (long long) tokens - held)); }
+
 // tokens: the text's. forced: how many are to go through windows behind each read. judged: their answers are held to the text (FNX_TURNS_TABLE). moved: an arm is
 // one of those above
 inline TurnsCuts turns_cuts(std::istream& in, size_t tokens, int forced, bool judged, bool moved = false) {

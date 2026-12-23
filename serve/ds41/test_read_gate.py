@@ -121,6 +121,16 @@ class ReadGate(unittest.TestCase):
         rc, said = self.verdict(runs=2)
         self.assertTrue(rc == 3 and "1 runs are there and not 2" in said, said)
 
+    def test_a_table_without_a_run_beside_a_whole_one(self):
+        with tempfile.TemporaryDirectory() as d:
+            whole, other = Path(d) / "whole", Path(d) / "other"
+            whole.write_text(self.verdict(also="made"))
+            for text, rc in ((whole.read_text(), 0), ("", 3), ("\n", 3), (whole.read_text().split("\n", 1)[1], 3)):   # (the last: its rows are not to pass for the first one's)
+                other.write_text(text)
+                said = []
+                self.assertEqual(report([whole, other], list(ARMS), said.append), rc, said)
+                self.assertEqual(f"{other}: a run, there is none in it" in "\n".join(said), rc == 3, said)
+
     def test_a_change_that_was_asked_for_and_is_in_no_run(self):
         rc, said = self.verdict(asked=(*ARMS, "FNX_DS41_BULK_X=2"))
         self.assertTrue(rc == 3 and "Not in the table: made up: the arms it was asked for, FNX_DS41_BULK_X=2" in said, said)

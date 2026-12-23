@@ -9,8 +9,8 @@ be sure of itself: 4 nats a token at an entropy of 1 behind 124,000 tokens of an
 they differ. Such places go behind --also: listed, not judged.
 
 Nothing is judged by what is left of a run that failed: a run writes down first how many tokens are to come behind each of its reads and, when all have come, that it is through
-(tools/turns.hpp). The gate is void when a line of an arm is missing or has a value that is no number, a run has other arms than it was asked for or did not get to its end, or
-there are not N of them.
+(tools/turns.hpp). The gate is void when a line of an arm is missing or has a value that is no number, a run has other arms than it was asked for or did not get to its end, a
+table has no run in it, or there are not N of them.
 
 Arm 0 has every cold expert on the cards (FNX_DS41_BULK_COPY=2): no row is rounded to 8 bits for the CPU, the yardstick. Arm 1 is the engine as it is set, arm 2 ("moved") the same
 with some experts elsewhere: two answers of which neither is better. Then controls: FNX_DS41_BULK_SUM32=1, which changes how a sum is rounded and nothing
@@ -37,7 +37,9 @@ mean = lambda x: sum(x) / max(1, len(x))
 def read(paths, asked=None):
     """The arms' names, the runs' titles, {((run, its read), position): {arm: Row}}, and what of the runs is not there. asked: the arms every one was to have (None: not checked)"""
     names, titles, at, wanted, through, arms, broken = {}, [], defaultdict(dict), {}, set(), defaultdict(dict), Counter()
+    missing = []
     for path in paths:
+        runs = len(titles)
         for line in Path(path).read_text().splitlines():
             if line.startswith("# arm "):
                 _, _, i, name = line.split(maxsplit=3)
@@ -61,7 +63,8 @@ def read(paths, asked=None):
                     continue
                 if not rep:
                     at[(len(titles), turn), j][arm] = Row(cost, entropy, top, lead, rows, kl)
-    missing = []
+        if len(titles) == runs:
+            missing.append(f"{path}: a run, there is none in it")
     for part, title in enumerate(titles, 1):
         if asked is not None and arms[part] != dict(enumerate(asked)):
             missing.append(f"{title}: the arms it was asked for, {' and '.join(sorted(set(asked) - set(arms[part].values()))) or 'in their order'}")

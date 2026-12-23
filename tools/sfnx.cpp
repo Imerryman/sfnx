@@ -986,7 +986,11 @@ struct Server {
     int best_slot(const std::vector<int>& ids, int prefer) {
         drain_pipe();
         std::vector<sfnx::LaneOffer> offers;
-        for (const Slot& o : slots) offers.push_back({o.free(), o.waits, o.free() && o.lane >= 0 ? common_prefix(e.lane_history(o.lane), ids) : 0});
+        for (const Slot& o : slots) {
+            size_t k = o.free() && o.lane >= 0 ? common_prefix(e.lane_history(o.lane), ids) : 0;
+            if (k && o.sess) k = o.sess->reusable(k);
+            offers.push_back({o.free(), o.waits, k});
+        }
         return sfnx::lane_to_read_in(offers, prefer);
     }
 
