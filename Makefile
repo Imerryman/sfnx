@@ -189,11 +189,14 @@ bin/ds41_admission_graph_test: build/tool_ds41_admission_graph_test.o
 	$(NVCC) $(NVFLAGS) -o $@ $^
 # ---- ds41 WP7 end
 # ds41 WP9: shared dense projections and sampler, independent of the model load.
-DS41_GOALS += bin/ds41_dense_test bin/ds41_ring_test bin/topk_test
+DS41_GOALS += bin/ds41_dense_test bin/ds41_ring_test bin/ds41_track_test bin/topk_test
 DS41_GOALS += bin/ds41_ref bin/ds41_ref_test bin/cpu_pool_test bin/cpu_pool_bench
 DS41_GOALS += bin/fnx_run bin/sfnx bin/sample_test bin/block_source_test bin/ds41_session_test
-$(if $(and $(filter 0,$(FNX_DS41)),$(filter bin/ds41_dense_test bin/ds41_ring_test,$(MAKECMDGOALS))),$(error ds41 engine checks: make FNX_MODEL=ds41))
+$(if $(and $(filter 0,$(FNX_DS41)),$(filter bin/ds41_dense_test bin/ds41_ring_test bin/ds41_track_test,$(MAKECMDGOALS))),$(error ds41 engine checks: make FNX_MODEL=ds41))
 bin/ds41_ring_test: build/tool_ds41_ring_test.o build/peer_probe.o
+	@mkdir -p bin
+	$(NVCC) $(NVFLAGS) -o $@ $^
+bin/ds41_track_test: build/tool_ds41_track_test.o build/ds41_kernels.o build/ds41_model.o build/gguf.o
 	@mkdir -p bin
 	$(NVCC) $(NVFLAGS) -o $@ $^
 # ---- ds41 WP11 (DSpark): its draft forward on one card against the CPU reference (src/ds41_ref.hpp's dspark::, run

@@ -1259,8 +1259,12 @@ static int lanes_decode_run(fnx::Engine& e, const std::string& run, const LanePr
         filled = fill_cards(ready.mib, (long) leave);
     }
 #endif
+#if FNX_DS41
+    long reads_apart = 0;   // FNX_BDECODE_READS: reads that left other bits
+#endif
     const auto verdict = [&]() -> int {   // 3: the runs after this one go on, and the lab ends with it
 #if FNX_DS41
+        if (reads_apart) return 3;
         if (filled) {
             const auto now = e.vram_left();
             const auto more = now.taken - ready.taken;
@@ -1293,6 +1297,26 @@ static int lanes_decode_run(fnx::Engine& e, const std::string& run, const LanePr
 #endif
         bl[(size_t) r].start(lanes[(size_t) r], s, std::mt19937_64(seed0 + r), prompts[(size_t) r]);
     };
+#if FNX_DS41
+    // FNX_BDECODE_READS=K: a prompt behind ">" is read K times beside the others' windows, each time from nothing, and each time once more with the cards to itself before anybody
+    // launches another window. Experts are where they were then, even such as move (FNX_DS41_BULK_TRACK holds them), so both leave the same bits. Between two such pairs the others
+    // write by themselves for a few windows, which is when moves are decided that then fall due under the next read. The run ends with the last pair.
+    const int reads = (int) fnx::env_int("FNX_BDECODE_READS", 0);
+    const auto read_often = [&](int r, const std::function<void()>& between) {
+        const auto beside = e.bulk_beside;
+        const auto end = e.bulk_beside_end;
+        for (int k = 0; k < reads; ++k) {
+            if (k) between();
+            read_lane(r);
+            const auto with = e.lane_bits();
+            e.bulk_beside = nullptr, e.bulk_beside_end = nullptr;
+            read_lane(r);
+            e.bulk_beside = beside, e.bulk_beside_end = end;
+            reads_apart += e.lane_bits() != with;
+        }
+        std::printf("lanes_decode %s: %d reads beside others and %d alone behind them, %ld left other bits%s\n", run.c_str(), reads, reads, reads_apart, reads_apart ? ": FAILED" : "");
+    };
+#endif
     for (int r = 0; r < first; ++r) read_lane(r);
     const double read_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - tr).count();
 #if FNX_DS41
@@ -1430,19 +1454,27 @@ static int lanes_decode_run(fnx::Engine& e, const std::string& run, const LanePr
             const auto t0 = since();
             const long had = std::accumulate(got.begin(), got.end(), 0L), was = windows;
 #if FNX_DS41
-            // One step a call, and no window in flight between two, as in the server.
-            if ((int) prompts[(size_t) joined].size() > e.bulk_beside_from()) e.bulk_beside = [&] {
-                start();
-                const bool any = !fly.empty();
-                drain();
-                return any;
-            };
+            // One step a call, as in the server: both groups started and settled, or where the read has a track of its own a window settled and that group's next one launched.
+            if ((int) prompts[(size_t) joined].size() > e.bulk_beside_from()) {
+                if (e.bulk_track()) e.bulk_beside_end = drain;
+                e.bulk_beside = [&] {
+                    if (fly.empty()) start();
+                    else launch_g(settle());
+                    const bool any = !fly.empty();
+                    if (!e.bulk_track()) drain();
+                    return any;
+                };
+            }
             e.bulk_most = (int) fnx::env_int("FNX_DS41_BULK_SHARED", 0);   // (and in its chunks)
 #endif
             last = t0, longest = 0;
-            read_lane(joined);
 #if FNX_DS41
-            e.bulk_beside = nullptr, e.bulk_most = 0;
+            if (reads > 0) read_often(joined, [&] { start(); for (int i = 0; i < 6 && !fly.empty(); ++i) launch_g(settle()); drain(); });
+            else
+#endif
+                read_lane(joined);
+#if FNX_DS41
+            e.bulk_beside = nullptr, e.bulk_beside_end = nullptr, e.bulk_most = 0;
 #endif
             const double took = since() - t0;
             longest = std::max(longest, since() - last);
@@ -1450,6 +1482,9 @@ static int lanes_decode_run(fnx::Engine& e, const std::string& run, const LanePr
             std::printf("lanes_decode %s: lane %d's %zu tokens read in %.0f ms; beside it %ld windows, %ld tokens, %.1f a second, %.0f ms at most without one\n", run.c_str(), joined,
                         prompts[(size_t) joined].size(), took, windows - was, made, made * 1e3 / took, longest);
             std::min_element(grp.begin(), grp.end(), [](const auto& a, const auto& b) { return a.size() < b.size(); })->push_back(joined++);
+#if FNX_DS41
+            if (reads > 0) std::fill(got.begin(), got.end(), n);
+#endif
             start();
         }
         const double wall = since();
@@ -1526,7 +1561,11 @@ static int lanes_decode_run(fnx::Engine& e, const std::string& run, const LanePr
             e.bulk_most = (int) fnx::env_int("FNX_DS41_BULK_SHARED", 0);
 #endif
             last = t0, longest = 0;
-            read_lane(joined);
+#if FNX_DS41
+            if (reads > 0) read_often(joined, [&] { for (int i = 0; i < 6 && window(); ++i) {} });
+            else
+#endif
+                read_lane(joined);
             another();
 #if FNX_DS41
             e.bulk_beside = nullptr, e.bulk_most = 0;
@@ -1536,6 +1575,9 @@ static int lanes_decode_run(fnx::Engine& e, const std::string& run, const LanePr
             std::printf("lanes_decode %s: lane %d's %zu tokens read in %.0f ms; beside it %ld windows, %ld tokens, %.1f a second, %.0f ms at most without one\n", run.c_str(), joined,
                         prompts[(size_t) joined].size(), took, windows - was, made, made * 1e3 / took, longest);
             ++joined;
+#if FNX_DS41
+            if (reads > 0) std::fill(got.begin(), got.end(), n);
+#endif
         }
         if (!window()) break;
     }
@@ -2582,6 +2624,7 @@ static int lanes_decode_sequence(int argc, char** argv) {
 int main(int argc, char** argv) {
     try {
 #if FNX_DS41
+        fnx::ds41::track_queues();
         const std::string mode = argc >= 3 ? argv[2] : "";
         if (mode == "lanes_decode_sequence") return lanes_decode_sequence(argc, argv);
         if (mode == "compare" || mode == "compare-json") {
