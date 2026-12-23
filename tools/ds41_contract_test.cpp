@@ -15,6 +15,7 @@
 #include "../src/ds41_prefill_plan.hpp"
 #include "../src/ds41_bulk_plan.hpp"
 #include "../src/ds41_busy.hpp"
+#include "../src/ds41_bulk_flow.hpp"
 #include "../src/ds41_crew.hpp"
 #include "../src/ds41_host_cpus.hpp"
 #include "../src/ds41_prompt_pipeline.hpp"
@@ -36,9 +37,12 @@
 #include <fstream>
 #include <functional>
 #include <limits>
+#include <random>
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <utility>
+#include <vector>
 #include <unistd.h>
 
 // fnx's shared names (src/model.hpp) and ds41's overlap (NL, N, ...): ds41's are the test's, fnx's are named
@@ -1079,7 +1083,7 @@ void bulk_plan() {
         setenv("FNX_DS41_BULK_CPU_US", "141,65,22.5,1600", 1);
         const auto longer = with("2048", nullptr, nullptr);
         expect(bulk_prices(longer, 1600).cpu_us(2) == 141 && bulk_prices(longer, 1601).least_us == 0, "for chunks as long as one says");
-        for (const char* v : {"", "1,2", "1,2,3,4", "1,2,3,9000", "1,2,3,", "1,2,3,600x", "1,2,0", "1,2,0,600", "a,b,c", "1,2,3x"}) setenv("FNX_DS41_BULK_CPU_US", v, 1), refuse([&] { with("2048", nullptr, nullptr); });
+        for (const char* v : {"", "1,2", "1,2,3,4", "1,2,3,9000", "1,2,3,", "1,2,3,600x", "1,2,0", "1,2,0,600", "a,b,c", "1,2,3x", "inf,65,22.5", "141,inf,22.5", "141,65,inf", "nan,65,22.5", "141,65,nan"}) setenv("FNX_DS41_BULK_CPU_US", v, 1), refuse([&] { with("2048", nullptr, nullptr); });
         unsetenv("FNX_DS41_BULK_CPU_US");
         for (const char* v : {"-1", "8", "16", "31"}) setenv("FNX_DS41_BULK_QUICK", v, 1), refuse([&] { with("2048", nullptr, nullptr); });
         setenv("FNX_DS41_BULK_QUICK", "7", 1), expect(with("2048", nullptr, nullptr).quick == 7, "all three");
@@ -1134,6 +1138,125 @@ void busy_log() {
             const double all = to - from;
             expect(is(r.compute, n[0] / all) && is(r.cpu, n[1] / all) && is(r.draft, n[2] / all) && is(r.other, n[3] / all) && is(r.still, n[4] / all), "random days");
         }
+    }
+}
+
+// A bulk read's order of things with cards that only look whether it is kept (ds41_bulk_flow.hpp): a table's rows are whole when a stage gets them, a hand is written again
+// only when both stages are through with it, a chunk never overtakes the one before it in the first stage, the second has them in order, and the caller hears of every
+// chunk that is through while the next one is on its way. Then reads that stop between chunks, and whoever may fail.
+struct FlowCards {
+    static constexpr int LAYERS = 5, ROWS = 64;   // the layers 1 and 3 fetch the tables 0 and 1
+    const int n, ways, hands;
+    const bool late;
+    std::vector<int> rows, ends;
+    std::vector<std::vector<float>> emb, ple;     // [hand]
+    std::vector<std::atomic<int>> layers, first_done, second_done;   // [chunk]
+    std::atomic<int> told{0}, wrong{0};
+    int reports = 0, throw_at = -1;               // (throw_at: the chunk where the one named by `fails` does)
+    std::string fails;
+    BulkWork work;
+    FlowCards(int n_, int ways_, bool late_, uint32_t seed)
+        : n(n_), ways(ways_), hands(ways_ + 1), late(late_), emb(size_t(hands), std::vector<float>(ROWS, -1)), ple(size_t(hands), std::vector<float>(2 * ROWS, -1)), layers(size_t(n_)),
+          first_done(size_t(n_)), second_done(size_t(n_)) {
+        std::mt19937 rng(seed);
+        for (int c = 0; c < n; ++c) rows.push_back(10 + int(rng() % 90)), ends.push_back((c ? ends.back() : 0) + rows.back());
+        const auto nap = [seed](int c, int what) { if (const auto t = (seed * 31u + uint32_t(c) * 17u + uint32_t(what) * 7u) % 5; t > 1) std::this_thread::sleep_for(std::chrono::microseconds(60 * t)); };
+        const auto look = [this](bool ok) { if (!ok) ++wrong; };
+        const auto may_fail = [this](const char* who, int c) { if (fails == who && c == throw_at) throw std::runtime_error(who); };
+        const auto write = [nap](float* to, float v, int c, int what) {   // half of it, a pause, the rest
+            std::fill(to, to + ROWS / 2, v), nap(c, what), std::fill(to + ROWS / 2, to + ROWS, v);
+        };
+        const auto all = [](const float* from, float v) { return std::all_of(from, from + ROWS, [&](float x) { return x == v; }); };
+        work.free = [=](int c) { may_fail("free", c), look(second_done[size_t(c - hands)] && first_done[size_t(c - hands)]); };
+        work.embed = [=](int c) { may_fail("embed", c), write(emb[size_t(c % hands)].data(), float(c), c, 1); };
+        work.engram = [=](int c, int e) { may_fail("engram", c), write(ple[size_t(c % hands)].data() + e * ROWS, float(100 * c + e), c, 2 + e); };
+        work.first = [=](int way, int c) {
+            look(way == c % ways && all(emb[size_t(c % hands)].data(), float(c)));
+            for (int l = 0; l < LAYERS; ++l) {
+                if (l == 2) may_fail("first", c);
+                if (ways > 1) flow->before(c, l), look(!c || layers[size_t(c) - 1] > l);
+                if (l & 1) look(all(flow->table(c, l / 2, ple[size_t(c % hands)].data() + l / 2 * ROWS), float(100 * c + l / 2)));
+                nap(c, 5 + l), layers[size_t(c)] = l + 1;
+                flow->rows_in(c, l);
+            }
+            first_done[size_t(c)] = 1;
+        };
+        work.second = [=](int c) {
+            may_fail("second", c);
+            look(first_done[size_t(c)] && (!c || second_done[size_t(c) - 1]) && all(emb[size_t(c % hands)].data(), float(c)));
+            for (int ms = 0; c && told < ends[size_t(c) - 1] && fails.empty(); ++ms) {   // it is not through before the caller has been told of the one before it
+                if (ms == 3000) { look(false); break; }
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+            nap(c, 11), second_done[size_t(c)] = 1;
+        };
+        work.through = [=](int r) {
+            may_fail("through", reports);
+            look(reports < n - 1 && r == ends[size_t(reports)]), ++reports, told = r;
+        };
+    }
+    BulkFlow* flow = nullptr;
+};
+void bulk_flow() {
+    const auto expect = [](bool ok, const char* what) { ++checks; if (!ok) failed(what); };
+    const auto run = [](FlowCards& cards, std::string* why = nullptr, int no_thread = -1) {   // how many chunks; why: what failed
+        BulkFlow flow(cards.rows, cards.ways, cards.hands, 2, cards.late);
+        cards.flow = &flow;
+        if (no_thread >= 0)
+            flow.thread = [no_thread](std::function<void()> f) mutable {
+                if (!no_thread--) throw std::runtime_error("no thread");
+                return std::thread(std::move(f));
+            };
+        const int n = flow.run(cards.work);
+        if (why && flow.failed()) try { std::rethrow_exception(flow.failed()); } catch (const std::exception& e) { *why = e.what(); }
+        else if (flow.failed()) ++cards.wrong;
+        if (why && flow.beside_failed) *why += "beside";
+        return n;
+    };
+    uint32_t seed = 0;
+    for (const int ways : {1, 2})
+        for (const bool late : {false, true})
+            for (int n = 1; n <= 6; ++n) {
+                for (int round = 0; round < 6; ++round) {
+                    FlowCards cards(n, ways, late, ++seed);
+                    expect(run(cards) == n && !cards.wrong && cards.reports == n - 1, "a bulk read's order, and a word after every chunk but the last");
+                }
+                for (int stop = 1; stop < n; ++stop) {   // it is asked twice a chunk: whether to go on, and before that whether to look the next one's rows up
+                    FlowCards cards(n, ways, late, ++seed);
+                    int asked = 0;
+                    cards.work.go_on = [&] { return ++asked != 2 * stop; };
+                    expect(run(cards) == stop && !cards.wrong && cards.reports == stop - 1, "a bulk read stopped between two chunks");
+                }
+                {   // others at the cards meanwhile; and when they fail the read is finished first
+                    FlowCards cards(n, ways, late, ++seed);
+                    int turns = 0;
+                    std::string why;
+                    cards.work.beside = [&] { if (++turns == 3) throw std::runtime_error("theirs"); return turns & 1; };
+                    expect(run(cards, &why) == n && !cards.wrong && why == (turns >= 3 ? "beside" : ""), "what runs beside a read");
+                }
+                for (const char* who : {"free", "embed", "engram", "first", "second", "through"})
+                    for (int at = 0; at < n; ++at) {
+                        if (!std::strcmp(who, "free") && at < ways + 1) continue;
+                        if (!std::strcmp(who, "through") && at == n - 1) continue;
+                        FlowCards cards(n, ways, late, ++seed);
+                        cards.fails = who, cards.throw_at = at;
+                        std::string why;
+                        run(cards, &why);
+                        // (of a chunk's progress more than one may be told at once when nobody waits for it)
+                        expect(why == who || (!std::strcmp(who, "through") && why.empty()), "a bulk read that failed says who did");
+                    }
+                for (int k = 0; k < ways + 2; ++k) {
+                    FlowCards cards(n, ways, late, ++seed);
+                    cards.fails = "nobody";
+                    std::string why;
+                    run(cards, &why, k);
+                    expect(why == "no thread", "a thread that cannot start ends the read, and the others with it");
+                }
+            }
+    for (const auto& w : std::vector<std::pair<int, int>>{{0, 1}, {1, 1}, {2, 2}}) {
+        bool refused = false;
+        try { BulkFlow bad({5}, w.first, w.second, 2, false); } catch (const std::logic_error&) { refused = true; }
+        expect(refused, "a bulk read without a hand to spare");
     }
 }
 
@@ -1289,6 +1412,7 @@ void test_prompt_width() {
     unsetenv("FNX_DS41_RESERVE_MIB");
     bulk_plan();
     errand();
+    bulk_flow();
     host_threads();
     busy_log();
     expect(state_holder(2, 0, 0) == 0 && state_holder(0, 0, 0) == 0 && state_holder(1, 0, 1) == 1 && state_holder(2, 0, 1) == 0 && state_holder(4, 4, 4) == 4 && state_holder(5, 4, 0) == 4 &&

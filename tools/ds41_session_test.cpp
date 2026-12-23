@@ -1,14 +1,19 @@
 // Run the real DS41 Session and BatchDecoder against deterministic windows, with no model load or GPU.
 #include "../src/batch.hpp"
 #include "../src/ds41_admit_overlap.hpp"
+#include "../src/ds41_bulk_flow.hpp"
 #include "../src/ds41_prompt_pipeline.hpp"
 #include "../src/ds41_verify_timing.hpp"
 #include "lanes_decode_report.hpp"
 
+#include <atomic>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <deque>
 #include <map>
+#include <numeric>
+#include <thread>
 
 #if !FNX_DS41
 #error "build this test with FNX_MODEL=ds41"
@@ -116,13 +121,27 @@ void Engine::prefill(const std::vector<int>& tokens, int after) {
         else require(std::equal(tokens.begin(), tokens.end(), p.begin() + pos_) && after == p[size_t(pos_) + tokens.size()], "wrong segment or seed");
         require(!read_to() || pos_ + int(tokens.size()) >= read_to(), "a lane whose read was stopped is asked to stop before that read's end");   // (the engine's rule)
         if (!on_prefill_chunk && prompt_test.bulk && int(tokens.size()) >= prompt_test.bulk) {
-            int rows = 0;
             lanes_[size_t(cur_)].read_to = std::max(lanes_[size_t(cur_)].read_to, pos_ + int(tokens.size()));
-            while (rows < int(tokens.size())) {
-                if (rows && bulk_through) bulk_through(rows);
-                if (rows && ((bulk_go_on && !bulk_go_on()) || prompt_test.stops_short)) break;
-                rows = std::min(rows + 50, int(tokens.size()));
-            }
+            // The real read's order of things with nothing for the cards to do: where it stops and what it says of itself is not made up here. A chunk ends once
+            // the one before it has been told of, if anybody is.
+            std::vector<int> chunks;
+            for (int left = int(tokens.size()); left > 0; left -= chunks.back()) chunks.push_back(std::min(50, left));
+            std::atomic<int> told{0};
+            ds41::BulkWork work;
+            work.free = work.embed = [](int) {};
+            work.engram = work.first = [](int, int) {};
+            work.second = [&](int c) {
+                for (int ms = 0; bulk_through && told < 50 * c; ++ms) {
+                    if (ms == 5000) throw std::runtime_error("a chunk is through and nobody says so");
+                    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                }
+            };
+            work.go_on = [&] { return !prompt_test.stops_short && (!bulk_go_on || bulk_go_on()); };
+            if (bulk_through) work.through = [&](int rows) { bulk_through(rows), told = rows; };
+            ds41::BulkFlow flow(chunks, 1, 2, 2, false);
+            const int read = flow.run(work);
+            if (flow.failed()) std::rethrow_exception(flow.failed());
+            const int rows = std::accumulate(chunks.begin(), chunks.begin() + read, 0);
             prompt_test.bulk_reads.push_back(rows), prompt_test.bulk_limits.push_back(bulk_most);
             history_.insert(history_.end(), tokens.begin(), tokens.begin() + rows);
             pos_ += rows;
@@ -370,8 +389,9 @@ void test_idle_prompt_pairs() {
         ReadHints hints;
         hints.pair_prompt = true;
         int asked = 0;
-        if (scenario == 1) hints.go_on = [&] { return ++asked != 2; }, hints.chunk_rows = [] { return 777; };
-        if (scenario == 2) hints.go_on = [&] { return ++asked > 1; };
+        // (asked once for every chunk behind the first, and once before that whether to look its rows up ahead)
+        if (scenario == 1) hints.go_on = [&] { return ++asked != 4; }, hints.chunk_rows = [] { return 777; };
+        if (scenario == 2) hints.go_on = [&] { return ++asked != 2; };
         std::vector<int> seen, told;
         hints.under_way = [&](int done, int all) { require(all == int(input.size()) && engine.pos() < done, "how far a read under way is"), told.push_back(done); };
         const auto progress = [&](int done, int) {
@@ -641,7 +661,7 @@ void test_idle_prompt_pairs() {
         ReadHints hints;
         hints.pair_prompt = true;
         int chunks = 0, stop_after = 0;
-        hints.go_on = [&] { return ++chunks != stop_after; };
+        hints.go_on = [&] { return ++chunks != 2 * stop_after; };   // (two questions a chunk)
         const auto read = [&](const std::vector<int>& p, int stop) {   // stop: after so many chunks of 50, for good
             prompt_test.prompt = p, prompt_test.parked = prompt_test.loaded = {};
             chunks = 0, stop_after = stop;
@@ -830,6 +850,28 @@ struct BatchResult {
     int verified = 0;
     long offered = 0, accepted = 0;
 };
+
+// FNX_DS41_DRAFT_FIRST: a lane that joins with no token made has drafts in its first window. One whose first token came out of a window of its own, or that is to make one
+// token only, has none before the next.
+void first_window() {
+    for (const int first : {6, 1, 0}) {
+        script = {"the first window's drafts", {}, {}};
+        block_lanes.clear();
+        set_batch_clip(false);
+        Model model("");
+        Engine engine(model, 64, 5);
+        BatchDecoder dec(engine, 5, 0, {eos}, BatchDrafts::block);
+        BatchLane lane;
+        engine.use_lane(1);
+        dec.join(lane, 2, {}, {}, {100}, first);
+        require(engine.lane() == 1 && lane.lane == 2 && lane.ctx == std::vector<int>{100}, "a lane that joins leaves the current one");
+        std::vector<int> made;
+        dec.window({&lane}, {6}, [&](int, int t) { made.push_back(t); });
+        if (first > 1) require(dec.last_rows == 6 && lane.accepted == 5 && made == std::vector<int>({101, 102, 103, 104, 105, 106}), "the first window has drafts");
+        else require(dec.last_rows == 1 && made == std::vector<int>({101}), "the first window has none");
+        require(block_lanes == std::vector<std::vector<int>>{{2}}, "drafted for once, before this window or for the next");
+    }
+}
 
 BatchResult run_batch(bool clip, bool grouped) {
     script = {clip ? "clipped block offers" : "legacy block offers", {}, {}};
@@ -1105,6 +1147,7 @@ int main() {
         int failures = 0;
         require(unsetenv("FNX_DS41_BATCH_VERIFY_MS") == 0 && setenv("FNX_BATCH_FIXED", "5", 1) == 0,
                 "could not configure batch test");
+        first_window();
         GenStats stats;
         failures += !run("first lookup round, all drafts rejected at length", stats,
                          {initial, rejected_lookup}, {{12, 30}, Finish::length, 1});

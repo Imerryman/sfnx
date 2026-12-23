@@ -35,8 +35,8 @@ public:
         // Something else for the cards meanwhile (FNX_DS41_BULK_BESIDE), on the caller's thread and over and over: windows of other lanes,
         // launched and settled before it returns. false: nothing to do just now. Null: the read has the cards to itself.
         std::function<bool()> beside;
-        // So many of its rows are through the first stage: told on the caller's thread before every chunk that waits for one, for whoever watches a
-        // long read. Nothing is committed yet. (null: nobody)
+        // So many of its rows are through both stages: told on the caller's thread as chunks end, for whoever watches a long read. Nothing is committed
+        // yet. (null: nobody)
         std::function<void(int rows)> through;
     };
     void settings(const BulkOption&);   // for the reads to come: all but the rows and the chunks at once, which have their room

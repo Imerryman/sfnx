@@ -1278,7 +1278,7 @@ struct Server {
             sl.paired_rounds = 0;
 #endif
             sl.x = x;
-            if (dec) sl.bl.start(sl.lane, r.s, sl.rng, std::move(ctx));
+            if (dec) dec->join(sl.bl, sl.lane, r.s, sl.rng, std::move(ctx), made ? 0 : r.max_new);
             sl.t0 = t1;
             int busy = 0;
             for (const Slot& o : slots) busy += o.decoding;
@@ -1292,8 +1292,7 @@ struct Server {
             st.decode_ms = 0;
             done_line(st, fnx::Finish::length);
             say("BADM " + std::to_string(i) + " 1");
-            join(r.ids.back(), r.ids, 0);
-            if (dec) dec->draft_first(sl.bl, r.max_new);
+            join(r.ids.back(), r.ids, 0);   // (with drafts: BatchDecoder::join)
             return;
         }
 #endif
