@@ -324,7 +324,7 @@ void Session::read_prompt_(const std::vector<int>& prompt, GenStats& st, const s
         if (const size_t i = last_turn(prompt, turn_, at, body); i && i <= at + STOP_NEAR) checkpoint(live_, st);
     size_t pos = at;
     for (size_t end : cps) {
-        if (end == body && end - pos <= (size_t) read_tail() &&
+        if (end == body && end - pos <= (size_t) read_tail() && !(prompt_checkpoint && caching) &&   // (that one keeps the state behind all of the prompt)
             std::none_of(prompt.begin() + (long) pos, prompt.end(), [](int t) { return t >= Engine::IMAGE_TOK; }))
             break;   // the first window's (unread())
 #if FNX_DS41
