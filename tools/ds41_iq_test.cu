@@ -1,6 +1,6 @@
 // experts_iq (src/ds41_iq.hpp) on one card, no model file: UD-Q2_K_XL's seven pairs of kinds.
 //   bin/ds41_iq_test check   the tables against ggml's; g and u, h and down of every pair bit for bit against the host's sums (iq_units.hpp's
-//                            terms, added in ds41_iq.cuh's order), on slices that begin anywhere in a D-block, at 1 to 16 rows of a window, jobs
+//                            terms, added in ds41_iq.cuh's order), on slices that begin at each place of a D-block, at 1 to 16 rows of a window, jobs
 //                            of many rows, a cold expert (its rows stay as they were); MXFP4's three launchers against experts_split
 //   bin/ds41_iq_test time    us a launch of experts_split as it is, of the kernels agent's lean version (tools/ds41_lean_lab.cuh) and of
 //                            experts_iq, in turn in one graph, each behind 16 MB of other reads; the slices of six and eight cards, 1 to 8 rows;
@@ -127,7 +127,7 @@ void tables() {
 #include "ds41_iq_host.hpp"
 template <class T> bool same(const T* a, const T* b, size_t n) { return !std::memcmp(a, b, n * sizeof(T)); }
 
-void check_pair(const Pair& p, int fb0, int ffs, Rng& g, cudaStream_t st) {
+void check_pair(const Pair& p, int fb0, int ffs, Rng& g, cudaStream_t st, const std::vector<int>& windows = {1, 2, 3, 4, 6, 8, 11, 16}) {
     const int nb = ffs / 32;
     std::vector<Expert> ex;
     for (int e = 0; e < EXPERTS; ++e) ex.push_back(expert(p, fb0, nb, g));
@@ -143,7 +143,7 @@ void check_pair(const Pair& p, int fb0, int ffs, Rng& g, cudaStream_t st) {
         gp.push_back(e == COLD ? nullptr : (const char*) slab.p + e * step), dp.push_back(e == COLD ? nullptr : gp.back() + ex[e].s.down);
     }
     Dev<const char*> GP(gp), DP(dp);
-    for (int T : {1, 2, 3, 4, 6, 8, 11, 16})
+    for (int T : windows)
         for (int way : {0, IQ_ONCE, IQ_WORDS, IQ_ARITH, IQ_H_IN_PLACE}) {
             if (way && T != 1 && T != 4) continue;
             // rows of one job: up to 16 of 9 experts at 16 rows of a window (hot ones), and every size below
@@ -497,6 +497,7 @@ int main(int argc, char** argv) {
                 check_pair(p, 0, 608, g, st);
                 check_pair(p, 19, 384, g, st);   // the second card of a stage: its slice begins inside a D-block
                 check_pair(p, 5, 64, g, st);     // parts without a unit
+                for (int fb0 : {1, 2, 4, 6, 7}) check_pair(p, fb0, 160, g, st, {2, 5});   // a slice from every place in a D-block
                 std::printf("  %s checked: %d checks, %d failed\n", name(p).c_str(), checks, fails);
                 std::fflush(stdout);
             }
