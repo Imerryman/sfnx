@@ -131,32 +131,17 @@ struct LayerShare{bool on=false,in=false,next=false;};
 ds41::ShareMixing due(CardBuf& b,const std::string& base,const char* kind){
     const auto& p=b.runtime->plan.model;return {b.mix,mixw(b,base,kind),std::string(kind)=="ffn"?0:1,p.eps,p.hc_eps};
 }
-bool shares_engram(const CardBuf& b,int l,int T){
-    const auto& p=b.runtime->plan.model;const int k=p.blocks[l].engram;
-    return k>=0&&b.engram[k].own&&T<=MAXT&&l>p.stages[p.cards[b.logical].stage].lo;
-}
-// FNX_DS41_ENGRAM_SHARE: this card's share of the projection the Engram layer after next (the next, where no layer is before that) begins with, on
-// the side stream beside this layer's experts. It depends on the window's tokens alone.
-void engram_ahead(CardBuf& b,int l,int T){
-    const auto& p=b.runtime->plan.model;const auto& sp=p.stages[p.cards[b.logical].stage];
-    for(int e=l+1;e<=l+2&&e<sp.hi;++e){
-        if(!shares_engram(b,e,T)||std::max(sp.lo,e-2)!=l)continue;
-        const int k=p.blocks[e].engram;auto& g=b.engram[k];const auto& w=weight(b,"blk."+std::to_string(e)+".engram_kv.weight");
-        const int in=w.slice.cols,rows=ds41::EG_WIDTH/g.share.count,row0=g.share.card*rows;
-        ds41::quantize_rows(b.ple_rows+k*in,2*in,in,nullptr,g.q,g.d,T,b.st2);
-        auto m=qweight(w);m.q+=size_t(row0)*in;m.d+=size_t(row0)*in/32;
-        const ds41::DenseSeg s{m,g.q,g.d,g.own,rows,in,in,rows};
-        ds41::dense_rows(&s,1,T,b.st2,0,b.win.has(ds41::WIN_SUM_HALVES));
-        ds41::engram_send(g.share,g.own,T,b.st2);
-        ck(cudaEventRecord(g.done,b.st2),"ds41 Engram share");
-    }
+// FNX_DS41_ENGRAM_SHARE: the projection that Engram layer l begins with, where the stage's cards make it together for a window of T rows
+const ds41::EngramTask* shares_engram(const CardBuf& b,int l,int T){
+    for(const auto& t:b.engram)if(t.layer==l&&T<=MAXT)return &t;
+    return nullptr;
 }
 // What a layer does before its attention, on the hyper-connections' stream: the Engram rows, then the boundary. Its rows are b.x, b.tq, b.td after it.
 void layer_input(CardBuf& b,int l,int T,bool pending,bool taps){
     const auto& p=b.runtime->plan.model;const auto& bl=p.blocks[l];const std::string base="blk."+std::to_string(l)+".";
     if(bl.engram>=0){
         const auto* gate=fweight(b,base+"engram_gate.weight");const ds41::HcWrite w{pending?b.bo:nullptr,N};
-        if(shares_engram(b,l,T)){auto& g=b.engram[bl.engram];ck(cudaStreamWaitEvent(b.st,g.done,0),"ds41 Engram wait");ds41::engram_gate_shared(b.res,b.mix,w,g.share,g.own,gate,T,p.eps,b.st);}
+        if(const auto* g=shares_engram(b,l,T)){ck(cudaStreamWaitEvent(b.st,g->done,0),"ds41 Engram wait");ds41::engram_gate_shared(b.res,b.mix,w,g->share,g->own,gate,T,p.eps,b.st);}
         else{project(b,base+"engram_kv.weight",b.ple_rows+bl.engram*6144,b.egkv,T,2*6144);ds41::engram_gate(b.res,b.mix,w,b.egkv,5*N,gate,T,p.eps,b.st);}
     }
     // ds41 WP11b: hc_boundary emits the stream mean after the pending write.
@@ -292,7 +277,7 @@ void layer_route(CardBuf& b,int l,int T,const ds41::Publish& pub,const LayerShar
     // The gate view starts the loader's gate | up planes.
     ds41::shared_expert(qweight(weight(b,base+"ffn_gate_shexp.weight")),qweight(weight(b,base+"ffn_down_shexp.weight")),b.ffs,b.xq,p.clamp_shexp[l],b.shgu,b.shhq,b.shout,N,T,b.st2,b.win.has(ds41::WIN_SUM_HALVES));ck(cudaEventRecord(b.join,b.st2),"ds41 shared done");
     if(pool)ds41::pool_hint(b,l,T);   // on the side stream too, and nothing waits for it
-    if(b.win.has(ds41::WIN_ENGRAM_SHARE))engram_ahead(b,l,T);
+    if(!b.engram.empty()&&T<=MAXT)ds41::engram_ahead(b.engram.data(),int(b.engram.size()),p.stages[p.cards[b.logical].stage].lo,l,T,b.st2,b.win.has(ds41::WIN_SUM_HALVES));   // (it depends on the window's tokens alone)
     if(!pool)route_experts();
 }
 void layer_experts(CardBuf& b,int l,int T,bool combine=true){   // combine: else the sum behind it does (share_sum's `from`)
@@ -374,11 +359,12 @@ void ds41_buffers(CardBuf& b,ds41::Runtime& rt,const Gguf& g,int k){
         ck(cudaMemcpy(L.gpu,&L.meta,sizeof(DsLane),cudaMemcpyHostToDevice),"ds41 lane meta");b.lanes.push_back(L);
     }
     if(win.has(ds41::WIN_MERGE)){b.all_desc=dalloc<ds41_attn::Row>(size_t(sp.hi-sp.lo)*rows);b.row_counts=dalloc<int>(size_t(2)*rows);}
-    if(win.has(ds41::WIN_ENGRAM_SHARE)&&sp.ncard>1)for(int l=sp.lo+1;l<sp.hi;++l)if(const int e=rt.plan.model.blocks[l].engram;e>=0){   // for the windows that decode: 4.3 MB on a card of four
-        auto& q=b.engram[e];const size_t in=weight(b,"blk."+std::to_string(l)+".engram_kv.weight").slice.cols;
-        q.q=dalloc<int8_t>(MAXT*in);q.d=dalloc<float>(MAXT*in/32);q.own=dalloc<float>(size_t(MAXT)*(ds41::EG_WIDTH/sp.ncard));
-        q.share.card=k-sp.card0;q.share.count=sp.ncard;q.share.err=b.err;q.share.in=dalloc<unsigned long long>(ds41::engram_words(MAXT));
-        ck(cudaEventCreate(&q.done),"ds41 Engram event");own_event(q.done);
+    if(win.has(ds41::WIN_ENGRAM_SHARE)&&sp.ncard>1)for(int l=sp.lo+1;l<sp.hi;++l)if(const int k2=rt.plan.model.blocks[l].engram;k2>=0){   // for the windows that decode: 4.3 MB on a card of four
+        const auto& w=weight(b,"blk."+std::to_string(l)+".engram_kv.weight");const int in=w.slice.cols,out=ds41::EG_WIDTH/sp.ncard;
+        ds41::EngramTask t;t.layer=l;t.rows=b.ple_rows+k2*in;t.stride=2*in;t.cols=in;t.part=qweight(w);t.part.q+=size_t(k-sp.card0)*out*in;t.part.d+=size_t(k-sp.card0)*out*in/32;
+        t.q=dalloc<int8_t>(MAXT*in);t.d=dalloc<float>(MAXT*in/32);t.own=dalloc<float>(size_t(MAXT)*out);
+        t.share.card=k-sp.card0;t.share.count=sp.ncard;t.share.err=b.err;t.share.in=dalloc<unsigned long long>(ds41::engram_words(MAXT));
+        ck(cudaEventCreate(&t.done),"ds41 Engram event");own_event(t.done);b.engram.push_back(t);
     }
     if(win.has(ds41::WIN_ROUTER16)){   // the window's routers from half the bytes, beside the F32 ones that the bulk read and the hints use
         b.router16=dalloc<uint16_t>(size_t(sp.hi-sp.lo)*NEXP*N);auto* lost=dalloc<unsigned>(1);unsigned n=0;
@@ -430,7 +416,7 @@ void ds41_connect(std::vector<CardBuf*>& b){
             for(int j=0;j<sp.ncard;++j){b[k]->ring.peer_in[j]=b[sp.card0+j]->ring.in;b[k]->ring.peer_ag[j]=b[sp.card0+j]->ring.ag;
                 auto& q=b[k]->share;const auto& o=b[sp.card0+j]->share;q.peer_in[j]=o.in;q.peer[j]=o.words;q.peer_streams[j]=o.streams;
                 b[k]->picks.peer[j]=b[sp.card0+j]->picks.in;
-                for(int e=0;e<2;++e)b[k]->engram[e].share.peer[j]=b[sp.card0+j]->engram[e].share.in;}
+                for(size_t e=0;e<b[k]->engram.size();++e)b[k]->engram[e].share.peer[j]=b[sp.card0+j]->engram.at(e).share.in;}
         }
         if(sp.ncard>1)for(const auto& s:peer_report(probe_peer_stores(dev),sp.ncard))std::fprintf(stderr,"%s\n",s.c_str());
     }

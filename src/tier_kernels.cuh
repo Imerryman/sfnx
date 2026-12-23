@@ -188,6 +188,11 @@ __global__ void __launch_bounds__(WAIT_THREADS) k_tier_wait_add(CallDev c, int T
     }
 }
 
+// The call of a window that adds the CPU's part to `out`, on the stream: every row whole, or the columns [first, first + columns) alone.
+inline void wait_add(const CallDev& c, int T, float* out, int os, unsigned* err, unsigned long long limit_ns, cudaStream_t st, int first = 0, int columns = 0) {
+    k_tier_wait_add<<<WAIT_BLOCKS, WAIT_THREADS, 0, st>>>(c, T, out, os, err, limit_ns, first, columns);
+}
+
 // a table flip between windows: entry i of two device tables (an expert's gate|up and down addresses) at once
 __global__ void k_tier_set2(const char** a, const char** b, int i, const char* va, const char* vb) {
     a[i] = va;

@@ -3,8 +3,10 @@
 #include "../src/ds41_ring.cuh"
 #include "../src/peer_probe.hpp"
 #include <algorithm>
+#include <chrono>
 #include <cstdio>
 #include <cstring>
+#include <utility>
 #include <vector>
 namespace {
 void ck(cudaError_t e) { if (e != cudaSuccess) throw std::runtime_error(cudaGetErrorString(e)); }
@@ -15,6 +17,15 @@ template<class T> T* alloc(size_t n) {
     ck(cudaMemset(p, 0, n * sizeof(T)));
     return p;
 }
+// numbers in page-locked memory: a copy of them waits in its stream and not in the caller, also where the stream itself waits for a card that this thread has yet to start
+struct Locked {
+    float* p = nullptr;
+    size_t bytes;
+    explicit Locked(const std::vector<float>& v) : bytes(v.size() * 4) { ck(cudaHostAlloc(&p, bytes, cudaHostAllocPortable)); std::memcpy(p, v.data(), bytes); }
+    Locked(Locked&& o) noexcept : p(std::exchange(o.p, nullptr)), bytes(o.bytes) {}
+    ~Locked() { if (p) cudaFreeHost(p); }
+    void to(float* d, cudaStream_t st) const { ck(cudaMemcpyAsync(d, p, bytes, cudaMemcpyHostToDevice, st)); }
+};
 }
 int main(int argc, char** argv) {
     using namespace fnx::ds41;
@@ -171,6 +182,52 @@ int main(int argc, char** argv) {
             for (int c = 0; c < peers; ++c) { ck(cudaSetDevice(c)); ck(cudaGraphExecDestroy(exec[c])); }
             std::printf("%d peers mode %d T=%d: four sums, buffer reuse, graph replay and tag boundaries exact\n", peers, mode, T);
         }
+        }
+        {
+            // Words without a tag (mode 3): a card that comes after the others have given up leaves its old words behind, and a later sum takes them for its own. What that one gives is
+            // wrong. So the error has to stay through all that is queued, since it alone keeps a window's result from being taken (ds41_words.cuh), and nobody may wait again.
+            constexpr int T = 6, LATER = 4;
+            const auto values = [&](int c, int call) {
+                std::vector<float> v(size_t(T) * N);
+                for (size_t e = 0; e < v.size(); ++e) v[e] = float((int(e) * 7 + c * 5 + call * 23) % 127 - 63) / 8;
+                return v;
+            };
+            std::vector<std::vector<Locked>> from(static_cast<size_t>(peers));
+            for (int c = 0; c < peers; ++c) for (int call = 0; call <= LATER; ++call) from[size_t(c)].emplace_back(values(c, call));
+            const auto put = [&](int c, int call) { from[size_t(c)][size_t(call)].to(x[c], st[c]); };
+            const auto flag = [&](int c) { unsigned e; ck(cudaSetDevice(c)); ck(cudaStreamSynchronize(st[c])); ck(cudaMemcpy(&e, ring[c].err, 4, cudaMemcpyDeviceToHost)); return e; };
+            const auto now = [] { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); };
+            for (int c = 0; c < peers; ++c) {
+                ring[c].mode = RING_PAIRS;
+                ck(cudaSetDevice(c));
+                ck(cudaDeviceSynchronize());
+                ring_clear(ring[c]);
+                ck(cudaMemset(ring[c].err, 0, 4)), ck(cudaDeviceSynchronize());
+            }
+            const int late = peers - 1;
+            const double t0 = now();
+            for (int c = 0; c < late; ++c) { ck(cudaSetDevice(c)); put(c, 0); stage_sum(ring[c], x[c], T, tag[c], 0, st[c]); }
+            for (int c = 0; c < late; ++c) if (!(flag(c) & 1u)) throw std::runtime_error("mode 3: a card that did not come was not noticed");
+            const double t1 = now();
+            for (int c = 0; c < peers; ++c) {
+                ck(cudaSetDevice(c));
+                for (int call = c == late ? 0 : 1; call <= LATER; ++call) put(c, call), stage_sum(ring[c], x[c], T, tag[c], call, st[c]);
+            }
+            for (int c = 0; c < late; ++c) if (!(flag(c) & 1u)) throw std::runtime_error("mode 3: the error did not stay for the sums queued behind it");
+            (void) flag(late);
+            const double t2 = now();
+            std::vector<float> got(size_t(T) * N);
+            ck(cudaSetDevice(0)), ck(cudaMemcpy(got.data(), x[0], got.size() * 4, cudaMemcpyDeviceToHost));
+            size_t wrong = 0;
+            for (size_t e = 0; e < got.size(); ++e) {
+                float sum = 0;
+                for (int p = 0; p < peers; ++p) sum += from[size_t(p)][size_t(LATER)].p[e];
+                wrong += got[e] != sum;
+            }
+            std::printf("%d peers mode 3: a card that comes %.1f s late: the others gave up after %.1f s and stay flagged, %d sums behind take %.0f ms more, and %zu of %zu values of the last are wrong\n",
+                        peers, t1 - t0, t1 - t0, LATER, (t2 - t1) * 1e3, wrong, got.size());
+            if (t1 - t0 < 8 || t1 - t0 > 13 || t2 - t1 > 2) throw std::runtime_error("mode 3: not one wait of ten seconds, and none after it");
+            if (!wrong) throw std::runtime_error("mode 3: the last sum came out right all the same, so this shows nothing about the flag");
         }
         for (int c = 0; c < peers; ++c) {
             ck(cudaSetDevice(c));

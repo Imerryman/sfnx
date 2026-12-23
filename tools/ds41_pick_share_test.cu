@@ -5,6 +5,8 @@
 #include "../src/ds41_attn.hpp"
 #include "../src/model.hpp"
 #include <algorithm>
+#include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -180,6 +182,29 @@ void run(int cards) {
         }
         std::printf("  %d cards, %6d rows seen, us%s\n", cards, p, line.c_str());
     }
+    // ---- what must not go on. A score that is no number flags the card that made it; its list goes out without it, and nobody waits
+    const std::vector<int> long_ones{133000, 133001, 133002, 133003, 133004, 133005};
+    const auto flags = [&] { std::vector<unsigned> e; each(c, [&](Card& b, int) { ck(cudaStreamSynchronize(b.st)), e.push_back(b.err.get(1)[0]); }); return e; };
+    draw(long_ones, 1);
+    each(c, [&](Card& b, int k) {
+        if (!k) { std::vector<float> w = b.w.get(b.w.n); w[size_t(2) * 32] = NAN; b.w.put(w); }   // (one weight of the third row, on the first card alone)
+        source(b, 1, int(long_ones.size()), true, 0);
+    });
+    const auto odd = flags();
+    if (odd[0] != 2u || std::any_of(odd.begin() + 1, odd.end(), [](unsigned e) { return e; })) throw std::runtime_error("a score that is no number: its card has to be flagged for it, and no other");
+    each(c, [](Card& b, int) { b.err.put({0u}); for (auto* w : {&b.in, &b.local}) ck(cudaMemset(w->p, 0, w->n * sizeof(*w->p))); ck(cudaDeviceSynchronize()); });
+    // One card stays away, before the longest lists there are: ten seconds once, not for every word or launch
+    draw(long_ones, 1);
+    const auto t0 = std::chrono::steady_clock::now();
+    each(c, [&](Card& b, int k) {
+        if (k + 1 == cards) return;
+        source(b, 1, int(long_ones.size()), true, 0), choice(b, int(long_ones.size()), true, 1), later(b, int(long_ones.size()), true, 0);
+    });
+    const auto gone = flags();
+    const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    for (int k = 0; k + 1 < cards; ++k) if (!(gone[size_t(k)] & 1u)) throw std::runtime_error("card " + std::to_string(k) + " did not notice that one never came");
+    if (s < 8 || s > 13) throw std::runtime_error("three picks without one card took " + std::to_string(s) + " s, not the 10 of one wait");
+    std::printf("  %d cards: one that never comes ends three picks after %.1f s; a score that is no number flags its card\n", cards, s);
     each(c, [](Card& b, int) { cudaStreamDestroy(b.st); });
 }
 }  // namespace

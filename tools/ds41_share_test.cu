@@ -1,10 +1,14 @@
 // FNX_DS41_SHARE against the kernels it stands for, on a stage's two or four cards and without a model: a layer's two boundaries, its router and its
 // sums by every card for itself (stage_sum, hc_boundary, route) and by the cards together (share_*), from the same rows, for several layers and windows on
-// end, one layer among them with the streams whole on every card as Engram layers want them. Every byte, the CPU's mailbox too. Then the times.
+// end, one layer among them with the streams whole on every card as Engram layers want them. The CPU's answer is added as the engine adds it: to every card's whole rows, or to its
+// own columns. Every byte, the CPU's mailbox too. Then requests taken by a host thread the moment their number shows, and answered; the times; and what must not go on: a row that is
+// not finite, a card that does not come.
 //   ds41_share_test 2|4     that many visible cards of one socket
 #include "../src/ds41_kernels.hpp"
 #include "../src/ds41_ring.cuh"
+#include "../src/tier_kernels.cuh"
 #include <algorithm>
+#include <chrono>
 #include <cstdio>
 #include <cmath>
 #include <cstdlib>
@@ -13,6 +17,7 @@
 #include <random>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 using namespace fnx;
 namespace {
@@ -57,6 +62,7 @@ struct Card {
     Buf<unsigned> err{1}, bar{1}, tag{1};
     Buf<float> scratch{ds41::hc_scratch_floats(ROWS)}, part{size_t(ROWS) * TOPK * N}, sh{size_t(ROWS) * N};   // the experts' rows and the shared one's: this card's part of the FFN's output
     Buf<unsigned> has{size_t(ROWS)};
+    Buf<int> ctl{2};   // a window's: its first position, its tag
     cudaStream_t st = nullptr;
     explicit Card(int cards) : in(ds41::ring_in_words(cards, ROWS)), ag(ds41::ring_ag_words(ROWS)), words(ds41::share_words(ROWS)), streams(ds41::share_stream_words(ROWS)) {
         ck(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking));
@@ -76,6 +82,15 @@ struct Mailbox {
         std::memset(base, 0, L.bytes());
     }
     ~Mailbox() { cudaFreeHost(base); }
+    // the CPU's part of T rows for a call
+    void answer(unsigned tag, int call, int T, const std::vector<float>& parts) const {
+        const uint32_t seq = tier::call_seq(tag, call);
+        cpu::MbRespHead* a = L.resp(base, L.slot_of(seq));
+        for (int p = 0; p < L.parts; ++p)
+            for (int t = 0; t < T; ++t) std::memcpy(L.part(a, p, t), parts.data() + (size_t(p) * T + t) * N, N * sizeof(float));
+        a->rows = (1u << T) - 1u, a->err = 0;
+        __atomic_store_n(&a->seq, seq, __ATOMIC_RELEASE);
+    }
 };
 template <class T> void same(const Buf<T>& a, const Buf<T>& b, size_t n, const std::string& what) {
     const auto x = a.get(n), y = b.get(n);
@@ -102,21 +117,30 @@ void ffn_now(Card& b, int T, const Call& a) {
     const ds41::Publish pub{a.box->base, a.box->L, s.xq.p, b.tag.p, a.l, a.l};
     ds41::share_ffn(b.share, s.R.p, s.mix.p, {s.y.p, N}, b.ffn(), s.read(b.w.norm_f.p), b.router(), s.out(true), a.lead ? &pub : nullptr, T, EPS, HC_EPS, b.st);
 }
-void attention_old(Card& b, int T, int l) {
+// the CPU's part of layer l, as ds41::pool_wait adds it: to the whole rows, or to this card's columns
+void cpu_part(Card& b, Side& s, int T, int l, const Mailbox& box, bool own) {
+    tier::CallDev c;
+    c.box = box.base, c.L = box.L, c.ctl = b.ctl.p, c.call = c.layer = l, c.nent = s.ncpu.p;
+    const auto columns = own ? ds41::share_columns(b.share) : ds41::ShareColumns{};
+    tier::wait_add(c, T, s.y.p, N, b.err.p, 2000000000ull, b.st, columns.first, columns.count);
+}
+void attention_old(Card& b, int T, int l, const Mailbox* box) {   // (box: null, no CPU)
     Side& s = b.old;
     ds41::moe_combine(b.part.p, N, b.has.p, b.sh.p, N, s.y.p, N, T, b.st);
     ds41::stage_sum(b.ring, s.y.p, T, b.tag.p, 2 * l + 1, b.st);
+    if (box) cpu_part(b, s, T, l, *box, false);
     ds41::hc_boundary(s.R.p, s.mix.p, {s.y.p, N}, b.attn(), s.read(b.w.norm_a.p), nullptr, b.scratch.p, b.err.p, T, EPS, HC_EPS, b.st);
     const auto p = b.projection(s);
     ds41::dense_rows(&p, 1, T, b.st);
 }
-void attention_now(Card& b, int T, int l, bool whole) {
+void attention_now(Card& b, int T, int l, bool whole, const Mailbox* box) {
     Side& s = b.now;
     const ds41::ShareMixing after_ffn{s.mix.p, b.ffn(), 0, EPS, HC_EPS}, after_attn{s.mix.p, b.attn(), 1, EPS, HC_EPS};
     const auto p = b.projection(s);
     if (whole) {
         ds41::moe_combine(b.part.p, N, b.has.p, b.sh.p, N, s.y.p, N, T, b.st);
         ds41::stage_sum(b.ring, s.y.p, T, b.tag.p, 2 * l + 1, b.st);
+        if (box) cpu_part(b, s, T, l, *box, false);
         ds41::share_mixes(b.share, after_ffn, T, b.st);
         ds41::share_streams(b.share, s.R.p, T, b.st);
         ds41::hc_boundary(s.R.p, s.mix.p, {s.y.p, N}, b.attn(), s.read(b.w.norm_a.p), nullptr, b.scratch.p, b.err.p, T, EPS, HC_EPS, b.st);
@@ -124,13 +148,14 @@ void attention_now(Card& b, int T, int l, bool whole) {
     }
     const ds41::Combine from{b.part.p, N, b.has.p, b.sh.p, N};
     ds41::share_sum(b.share, s.y.p, T, after_ffn, b.st, &from);
+    if (box) cpu_part(b, s, T, l, *box, true);
     ds41::share_attention(b.share, s.R.p, s.mix.p, {s.y.p, N}, b.attn(), {b.w.norm_a.p, nullptr, nullptr, s.tq.p, s.td.p}, T, EPS, HC_EPS, b.st);
     ds41::dense_rows_mixing(&p, 1, T, b.share, after_attn, b.st);
 }
 void window(Cards& c, int T, const Mailbox& old_box, const Mailbox& now_box, unsigned tag) {
     constexpr int LAYERS = 4, WHOLE = 1;
     const auto R = normals(size_t(T) * D), mix = normals(size_t(T) * ds41::HC_MIX, .3f);
-    each(c, [&](Card& b, int) { for (Side* s : {&b.old, &b.now}) s->R.put(R), s->mix.put(mix); b.tag.put({tag}); });
+    each(c, [&](Card& b, int) { for (Side* s : {&b.old, &b.now}) s->R.put(R), s->mix.put(mix); b.tag.put({tag}), b.ctl.put({0, int(tag)}); });
     const auto draw = [&] { each(c, [&](Card& b, int) { const auto y = normals(size_t(T) * N, .5f); b.old.y.put(y), b.now.y.put(y); }); };
     const auto errors = [&](Card& b, const std::string& at) { ck(cudaStreamSynchronize(b.st)); if (const unsigned e = b.err.get(1)[0]) throw std::runtime_error(at + "error bits " + std::to_string(e)); };
     const auto idle = [&] { each(c, [](Card& b, int) { ck(cudaStreamSynchronize(b.st)); }); };   // both ways use the same set of words, one right after the other
@@ -156,9 +181,11 @@ void window(Cards& c, int T, const Mailbox& old_box, const Mailbox& now_box, uns
             for (int t = 0; t < T; ++t) has.push_back(rng() % (1u << TOPK));
             b.part.put(normals(size_t(T) * TOPK * N, .3f)), b.sh.put(normals(size_t(T) * N, .3f)), b.has.put(has);
         });
-        each(c, [&](Card& b, int) { attention_old(b, T, l); });
+        const auto cpu = normals(size_t(2) * T * N, .3f);
+        old_box.answer(tag, l, T, cpu), now_box.answer(tag, l, T, cpu);
+        each(c, [&](Card& b, int) { attention_old(b, T, l, &old_box); });
         idle();
-        each(c, [&](Card& b, int) { attention_now(b, T, l, l == WHOLE); });
+        each(c, [&](Card& b, int) { attention_now(b, T, l, l == WHOLE, &now_box); });
         each(c, [&](Card& b, int k) {
             const std::string at = head + ", attention, card " + std::to_string(k) + ": ";
             errors(b, at);
@@ -183,8 +210,8 @@ double layer_us(Cards& c, int T, bool now, const Mailbox& box) {
         cudaGraph_t g;
         ck(cudaStreamBeginCapture(b.st, cudaStreamCaptureModeThreadLocal));
         for (int l = 0; l < LAYERS; ++l) {
-            if (now) ffn_now(b, T, {l, k == 0, &box}), attention_now(b, T, l, false);
-            else ffn_old(b, T, {l, k == 0, &box}), attention_old(b, T, l);
+            if (now) ffn_now(b, T, {l, k == 0, &box}), attention_now(b, T, l, false, nullptr);
+            else ffn_old(b, T, {l, k == 0, &box}), attention_old(b, T, l, nullptr);
         }
         ck(cudaStreamEndCapture(b.st, &g)), ck(cudaGraphInstantiate(&x[size_t(k)], g, 0)), ck(cudaGraphDestroy(g));
         ck(cudaEventCreate(&a[size_t(k)])), ck(cudaEventCreate(&z[size_t(k)]));
@@ -199,6 +226,114 @@ double layer_us(Cards& c, int T, bool now, const Mailbox& box) {
         if (const unsigned e = b.err.get(1)[0]) throw std::runtime_error("times: error bits " + std::to_string(e));
     });
     return 1000. * most / (LAYERS * REPS);
+}
+// ---- requests taken by a host thread the moment their number shows: each has other rows, and every byte of them has to be there. The host wipes what it took and answers, so the card
+// goes on: layers one after the other, as in a window, with their sums and the answer added on each card's own columns. All experts are cold: no request without entries
+__global__ void k_stir(const float* from, float* y, int n, const int* ctl, int l) {
+    const float by = 1.f + float((ctl[1] * 4 + l) % 97) / 97.f;
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += gridDim.x * blockDim.x) y[i] = from[i] * by;
+}
+__global__ void k_next(unsigned* tag, int* ctl) { if (!threadIdx.x) ++*tag, ++ctl[1]; }
+unsigned long long weigh(unsigned w, int i) { return (unsigned long long) w * (2u * unsigned(i) + 1u); }
+__global__ void k_weigh(const unsigned* rows, int n, const int* ctl, int l, unsigned long long* out, int first) {
+    unsigned long long sum = 0;
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += gridDim.x * blockDim.x) sum += (unsigned long long) rows[i] * (2u * unsigned(i) + 1u);
+    if (sum) atomicAdd(out + (ctl[1] - first) * 4 + l, sum);
+}
+void live(Cards& c, int T, unsigned& tag) {
+    constexpr int LAYERS = 4, WINDOWS = 1500, REQUESTS = LAYERS * WINDOWS;
+    const Mailbox box;
+    const int words = T * int(box.L.q8_row() / 4);
+    const unsigned first = tag;
+    std::vector<std::unique_ptr<Buf<float>>> from;
+    std::unique_ptr<Buf<unsigned long long>> seen;
+    each(c, [&](Card& b, int k) {
+        from.push_back(std::make_unique<Buf<float>>(size_t(T) * N)), from.back()->put(normals(size_t(T) * N, .5f));
+        if (!k) seen = std::make_unique<Buf<unsigned long long>>(size_t(REQUESTS));
+        b.now.R.put(normals(size_t(T) * D)), b.now.mix.put(normals(size_t(T) * ds41::HC_MIX, .3f)), b.part.put(normals(size_t(T) * TOPK * N, .3f)), b.sh.put(normals(size_t(T) * N, .3f));
+        b.has.put(std::vector<unsigned>(size_t(T), 1u)), b.tag.put({first - 1u}), b.ctl.put({0, int(first) - 1}), b.w.slot.put(std::vector<int>(size_t(NEXP), -1));
+    });
+    {   // the streams are one window's: every card has the same
+        const auto R = normals(size_t(T) * D), mix = normals(size_t(T) * ds41::HC_MIX, .3f);
+        each(c, [&](Card& b, int) { b.now.R.put(R), b.now.mix.put(mix); });
+    }
+    std::vector<cudaGraphExec_t> x(c.size());
+    each(c, [&](Card& b, int k) {
+        cudaGraph_t g;
+        ck(cudaStreamBeginCapture(b.st, cudaStreamCaptureModeThreadLocal));
+        k_next<<<1, 32, 0, b.st>>>(b.tag.p, b.ctl.p);
+        for (int l = 0; l < LAYERS; ++l) {
+            k_stir<<<80, 256, 0, b.st>>>(from[size_t(k)]->p, b.now.y.p, T * N, b.ctl.p, l);
+            ffn_now(b, T, {l, k == 0, &box});
+            if (!k) k_weigh<<<80, 256, 0, b.st>>>(reinterpret_cast<const unsigned*>(b.now.xq.p), words, b.ctl.p, l, seen->p, int(first));
+            attention_now(b, T, l, false, &box);
+        }
+        ck(cudaGetLastError()), ck(cudaStreamEndCapture(b.st, &g)), ck(cudaGraphInstantiate(&x[size_t(k)], g, 0)), ck(cudaGraphDestroy(g));
+    });
+    std::vector<unsigned long long> took(size_t(REQUESTS), 0ull);
+    std::string wrong;
+    std::thread host([&] {
+        const std::vector<float> none(size_t(2) * T * N, 1.f / 1024);
+        for (int i = 0; i < REQUESTS; ++i) {
+            const uint32_t seq = tier::call_seq(first + unsigned(i / LAYERS), i % LAYERS);
+            cpu::MbReqHead* r = box.L.req(box.base, box.L.slot_of(seq));
+            const auto t0 = std::chrono::steady_clock::now();
+            while (__atomic_load_n(&r->seq, __ATOMIC_ACQUIRE) != seq)
+                if (std::chrono::steady_clock::now() - t0 > std::chrono::seconds(5)) { if (wrong.empty()) wrong = "request " + std::to_string(i) + " never came"; return; }
+            const auto* q = reinterpret_cast<const unsigned*>(box.L.q8(r));
+            for (int w = 0; w < words; ++w) took[size_t(i)] += weigh(q[w], w);
+            const cpu::MbEnt* en = box.L.ent(r);
+            bool ok = r->layer == i % LAYERS && r->nrows == T && r->nent > 0 && r->nent <= T * TOPK && r->flags == 0;
+            for (int e = 0; ok && e < r->nent; ++e) {
+                ok = en[e].expert >= 0 && en[e].expert < NEXP && en[e].n >= 1 && en[e].n <= T;
+                for (int j = 0; ok && j < en[e].n; ++j) ok = en[e].row[j] < T && en[e].w[j] > 0.f;
+            }
+            if (!ok && wrong.empty()) wrong = "request " + std::to_string(i) + ": its head or its entries";
+            std::memset((void*) q, 0, size_t(words) * 4), std::memset((void*) en, 0xff, size_t(T) * TOPK * sizeof(cpu::MbEnt));
+            r->layer = r->nrows = r->nent = 0;
+            box.answer(first + unsigned(i / LAYERS), i % LAYERS, T, none);
+        }
+    });
+    const auto t0 = std::chrono::steady_clock::now();
+    for (int w = 0; w < WINDOWS; ++w) each(c, [&](Card& b, int k) { ck(cudaGraphLaunch(x[size_t(k)], b.st)); });
+    host.join();
+    each(c, [&](Card& b, int k) { ck(cudaStreamSynchronize(b.st)), ck(cudaGraphExecDestroy(x[size_t(k)])); });
+    const double us = 1e6 * std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count() / REQUESTS;
+    ck(cudaSetDevice(0));
+    const auto card = seen->get(size_t(REQUESTS));
+    int off = 0, still = 0;
+    for (size_t i = 0; i < card.size(); ++i) off += card[i] != took[i], still += i && card[i] == card[i - 1];
+    each(c, [&](Card& b, int k) { if (const unsigned e = b.err.get(1)[0]) wrong += (wrong.empty() ? "" : "; ") + std::string("card ") + std::to_string(k) + ": error bits " + std::to_string(e); });
+    ++checks;
+    if (!wrong.empty() || off || still) throw std::runtime_error("T=" + std::to_string(T) + ", requests as their number shows: " + (wrong.empty() ? "" : wrong + "; ") + std::to_string(off) + " of " + std::to_string(REQUESTS) +
+                                                                " had other rows than the card's, " + std::to_string(still) + " the rows of the one before");
+    std::printf("  %d cards, T=%-2d: %d requests taken as their number showed, each whole; %.0f us a layer with the host's answer\n", int(c.size()), T, REQUESTS, us);
+    tag = first + unsigned(WINDOWS);
+}
+// ---- what must not go on. Last: nothing between the cards is right afterwards
+void faults(Cards& c, unsigned tag) {
+    const Mailbox box;
+    const auto flags = [&] { std::vector<unsigned> e; each(c, [&](Card& b, int) { ck(cudaStreamSynchronize(b.st)), e.push_back(b.err.get(1)[0]); }); return e; };
+    const auto layer = [&](Card& b, int k, int l) { ffn_now(b, 2, {l, k == 0, &box}), attention_now(b, 2, l, false, nullptr); };
+    const auto R = normals(size_t(2) * D), mix = normals(size_t(2) * ds41::HC_MIX, .3f);
+    each(c, [&](Card& b, int k) {
+        auto y = normals(size_t(2) * N, .5f);
+        if (k == 1) y[size_t(N) + 7] = INFINITY;
+        b.now.R.put(R), b.now.mix.put(mix), b.now.y.put(y), b.tag.put({tag}), b.ctl.put({0, int(tag)});
+    });
+    each(c, [&](Card& b, int k) { layer(b, k, 0); });
+    const auto bad = flags();
+    ++checks;
+    if (!(bad[1] & 2u) || std::any_of(bad.begin(), bad.end(), [](unsigned e) { return e & 1u; })) throw std::runtime_error("a value that is not finite: its card has to say so, and nobody waits for it");
+    // the last card stays away: the others give up once, not once a word or a launch, and stay flagged
+    const auto t0 = std::chrono::steady_clock::now();
+    each(c, [&](Card& b, int k) { for (int l = 1; l < 4 && k + 1 < int(c.size()); ++l) layer(b, k, l); });
+    const auto gone = flags();
+    const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    ++checks;
+    for (size_t k = 0; k + 1 < gone.size(); ++k) if (!(gone[k] & 1u)) throw std::runtime_error("card " + std::to_string(k) + " did not notice that one never came");
+    if (s < 8 || s > 14) throw std::runtime_error("three layers without one card took " + std::to_string(s) + " s, not the 10 of one wait");
+    std::printf("  %d cards: one that never comes ends three layers after %.1f s, the others stay flagged; a value that is not finite flags its card\n", int(c.size()), s);
 }
 void run(int cards) {
     Cards c;
@@ -234,11 +369,14 @@ void run(int cards) {
     unsigned tag = 1;
     for (const int T : {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 1, 16}) for (int again = 0; again < 2; ++again) window(c, T, old_box, now_box, tag++);
     std::printf("%d cards: %d comparisons, every byte the same\n", cards, checks);
+    for (const int T : cards == 4 ? std::vector<int>{1, 2, 5, 16} : std::vector<int>{1, 2, 8, 16}) live(c, T, tag);
+    each(c, [&](Card& b, int) { b.w.slot.put(slot); });
     each(c, [](Card& b, int) { for (Side* s : {&b.old, &b.now}) s->y.put(std::vector<float>(s->y.n)); });   // (the attention's is added up in place, layer after layer)
     for (const int T : {1, 2, 4, 6, 12, 16}) {
         const double a = layer_us(c, T, false, old_box), b = layer_us(c, T, true, now_box);
         std::printf("  %d cards, T=%-2d: the boundaries, sums and router of a layer %.1f us, together %.1f\n", cards, T, a, b);
     }
+    faults(c, tag + 1);
     each(c, [](Card& b, int) { cudaStreamDestroy(b.st); });
 }
 }  // namespace
