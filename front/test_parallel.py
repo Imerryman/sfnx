@@ -16,7 +16,7 @@ from pathlib import Path
 from unittest import mock
 
 from front.frontend import ChatTemplate
-from front.server import PARALLEL_MAX, ByteTokenizer, Service, StrataEngine, engine_args, parallel_args, serve
+from front.server import PARALLEL_MAX, ByteTokenizer, ConvCacheLog, Service, StrataEngine, engine_args, parallel_args, serve
 
 # The fake engine: one token every STEP seconds per active slot (a "window" serves every active slot at once);
 # GEN (solo) streams T lines; BGEN reads the prompt (one T line, DONE), answers BADM and continues in the slot.
@@ -40,7 +40,8 @@ def reader():
     lines.put(None)
 threading.Thread(target=reader, daemon=True).start()
 print("INFO engine=0.1.39" + (f" batch_slots={fit}" if fit >= 2 else "") +
-      (" slot_cache=1" if "--slotcache" in args else ""), flush=True)
+      (" slot_cache=1" if "--slotcache" in args else "") +
+      (" conversation_cache_mib=1024" if "--convcache" in args else ""), flush=True)
 print("READY 4096 stop", flush=True)
 LONG = list(b"LONGREPLY")
 def continued(ids):        # (the whole reply, how much of it the prompt already ends with: a request continued)
@@ -123,6 +124,8 @@ while True:
             continue
         if log:
             log.write(f"{f[0]} {slot} {len(ids)} {max(len(active), 0)}\n"); log.flush()
+        if (ev := pbx.find(b"EVICT=")) >= 0:        # room made in its conversation cache, as src/session.cpp says it
+            print(f"conversation cache: evicted {int(pbx[ev + 6:ev + 11])} tokens", file=sys.stderr, flush=True)
         toks = reply(ids)
         stop.clear()
         # the prompt read: CH tokens a chunk, a PP line each; a BYIELD <s> gives way at a chunk boundary
@@ -211,6 +214,8 @@ class PickSlot(unittest.TestCase):
         e.slot_held = [[] for _ in range(n)]
         e.slot_used = [0.0] * n
         e.slot_live = [None] * n
+        e.answered, e.answered_log, e.log_path, e.log_start = [], ConvCacheLog(), None, None
+        e.info = {"conversation_cache_mib": 1024}
         return e
 
     def test_the_slot_that_holds_the_conversation(self):
@@ -286,6 +291,117 @@ class PickSlot(unittest.TestCase):
         e.wait_lens = [[100]]
         self.assertFalse(e._shorter_waiting(e._read_left(cold, (len(cold) - 150, len(cold)))))
 
+    def test_give_way_counts_what_no_slot_holds(self):
+        # the engine also keeps a conversation that ran on the solo path, or whose slot another request has taken since
+        T = StrataEngine.TURN_ID
+        e = self.engine(3)
+        e.slot_cv = threading.Condition()
+        e.giveway_new = True
+        system = [T, 5] + list(range(500, 3_500))                                   # all chats of a tool begin alike
+        chats = [system + [T, 100 + c] + list(range(10_000 * c, 10_000 * c + 5_000)) + [T, 7, 8, 9] for c in (1, 2, 3, 4)]
+        said = [50, 51, 52]
+        e._note_answered(chats[0] + said, {})
+        self.assertEqual(e._wait_len(chats[0] + said + [T, 1, 2]), 3)               # the reply came back as it was
+        self.assertEqual(e._wait_len(chats[0] + [60, T, 1, 2]), 8)                  # ... or in other tokens: from its turn on
+        self.assertEqual(e._wait_len(chats[1]), len(chats[1]))                      # another chat as long: all of it
+        # one entry a conversation, its last turn's; as many of them as slots
+        e._note_answered(chats[1] + said, None)
+        longer = chats[0] + said + [T, 1, 2, 3]
+        e._note_answered(longer + said, {})
+        self.assertEqual(e.answered, [longer + said, chats[1] + said])
+        e._note_answered(chats[2] + said, {})
+        e._note_answered(chats[3] + said, {})
+        self.assertEqual(e.answered, [chats[3] + said, chats[2] + said, longer + said])
+        # nothing that no slot holds is counted after a one-off request, nor with an engine that has no conversation cache
+        e._note_answered(chats[1], {"strata_checkpoint": False})
+        self.assertEqual(e._wait_len(chats[3] + said + [T, 1]), len(chats[3]) + 5)
+        e.info = {"conversation_cache_mib": 0}
+        e._note_answered(longer + said, {})
+        self.assertEqual(e._wait_len(longer + said + [T, 1]), len(longer) + 5)
+
+    def test_give_way_forgets_what_the_engine_evicted(self):
+        T = StrataEngine.TURN_ID
+        e = self.engine(3)
+        e.slot_cv = threading.Condition()
+        e.giveway_new = True
+        a, b, c = ([T, k] + list(range(9_000 * k, 9_000 * k + n)) + [T, 7] for k, n in ((1, 4_000), (2, 5_000), (3, 6_000)))
+        with tempfile.TemporaryDirectory() as d:
+            e.log_path, e.log_start = str(Path(d) / "engine.log"), 0
+            log = open(e.log_path, "w", encoding="utf-8")
+            for chat in (a, b, c):
+                e._note_answered(chat, {})
+            log.write(f"conversation cache: evicted {len(b)} tokens\nconversation cache: evicted {len(c) + 20} tokens\n")
+            log.flush()
+            self.assertEqual(e._wait_len(a + [T, 1]), 2)
+            self.assertEqual(e._wait_len(b + [T, 1]), len(b) + 2)
+            self.assertEqual(e._wait_len(c + [T, 1]), len(c) + 2)                   # stopped: the engine held a window more
+            e._note_answered(b, {})                                                 # answered again: held again
+            self.assertEqual(e._wait_len(b + [T, 1]), 2)
+            log.close()
+
+    def test_give_way_forgets_all_when_part_of_the_log_was_missed(self):
+        # who was evicted in the part nobody read is not known
+        T = StrataEngine.TURN_ID
+        chat = [T, 1] + list(range(9_000, 13_000)) + [T, 7]
+        for how in ("cut", "skipped", "started again", "crowded", "gone"):
+            with self.subTest(how=how), tempfile.TemporaryDirectory() as d:
+                e = self.engine(3)
+                e.slot_cv = threading.Condition()
+                e.giveway_new = True
+                path = Path(d) / "engine.log"
+                path.write_text("a line\n" * 20)
+                e.log_path, e.log_start = str(path), 0
+                e._note_answered(chat, {})
+                self.assertEqual(e._wait_len(chat + [T, 1]), 2)
+                read_max = ConvCacheLog.READ_MAX
+                if how == "cut":
+                    path.write_text("a line\n")
+                elif how == "skipped":
+                    read_max = 50
+                    path.write_text("a line\n" * 40)
+                elif how == "started again":
+                    e.log_start = 70
+                elif how == "crowded":
+                    path.write_text("a line\n" * 20 + "conversation cache: evicted 9 tokens\n" * 65)
+                else:
+                    path.unlink()
+                with mock.patch.object(ConvCacheLog, "READ_MAX", read_max):
+                    self.assertEqual(e._wait_len(chat + [T, 1]), len(chat) + 2)
+                if how != "gone":                                                   # read on from there: known again
+                    e._note_answered(chat, {})
+                    self.assertEqual(e._wait_len(chat + [T, 1]), 2)
+
+    def test_the_log_is_read_and_conversations_compared_beside_the_admissions(self):
+        # slot_cv is what every admission and every look for a shorter one waiting needs; a log can be MiBs behind, a
+        # conversation 130k tokens long
+        T = StrataEngine.TURN_ID
+        e = self.engine(3)
+        e.slot_cv = threading.Condition()
+        e.giveway_new = True
+        others_get_it = []
+
+        def seen_by_another(f):
+            def g(*args):
+                def look():
+                    got = e.slot_cv.acquire(timeout=1)
+                    others_get_it.append((f.__name__, got))
+                    if got:
+                        e.slot_cv.release()
+                t = threading.Thread(target=look)
+                t.start()
+                t.join()
+                return f(*args)
+            return g
+        chats = [[T, c] + list(range(1_000 * c, 1_000 * c + 50)) + [T, 7] for c in (1, 2)]
+        e.slot_held[0] = chats[0]
+        with (mock.patch.object(ConvCacheLog, "poll", seen_by_another(ConvCacheLog.poll)),
+              mock.patch.object(StrataEngine, "_held_start", seen_by_another(StrataEngine._held_start))):
+            e._note_answered(chats[0], {})
+            e._note_answered(chats[1], {})
+            self.assertEqual(e._wait_len(chats[1] + [T, 1]), 2)
+        self.assertEqual({name for name, _ in others_get_it}, {"poll", "_held_start"})
+        self.assertTrue(all(got for _, got in others_get_it), others_get_it)
+
     def test_slots_view(self):
         e = self.engine(2)
         e.slot_held[1] = [1, 2]
@@ -300,7 +416,7 @@ class PickSlot(unittest.TestCase):
 class FakeEngineCase(unittest.TestCase):
     """The real StrataEngine and Service over HTTP, the fake engine behind them."""
 
-    def start(self, slots, fit=None, slot_cache=False, fail=False, reuse=False, more=()):
+    def start(self, slots, fit=None, slot_cache=False, fail=False, reuse=False, more=(), engine_log=False):
         import front.server as server
         self.tmp = tempfile.TemporaryDirectory()
         script = Path(self.tmp.name) / "fake_strata.py"
@@ -313,9 +429,10 @@ class FakeEngineCase(unittest.TestCase):
         extra += ["--reuse"] if reuse else []
 
         extra += list(more)
-        with mock.patch.object(server.subprocess, "Popen",
-                               lambda cmd, **kw: real([sys.executable, str(script), *cmd[1:]], **kw)):
-            self.engine = StrataEngine("strata", extra)
+        self.fake = lambda: mock.patch.object(server.subprocess, "Popen",
+                                              lambda cmd, **kw: real([sys.executable, str(script), *cmd[1:]], **kw))
+        with self.fake():
+            self.engine = StrataEngine("strata", extra, **({"log": str(Path(self.tmp.name) / "engine.log")} if engine_log else {}))
         tok = ByteTokenizer()
         self.svc = Service(self.engine, tok, ChatTemplate(Path(__file__).parent / "chat_template.jinja"))
         self.httpd = serve(self.svc, port=0)
@@ -331,7 +448,8 @@ class FakeEngineCase(unittest.TestCase):
             self.tmp.cleanup()
 
     def chat(self, text, max_tokens=64):
-        body = {"messages": [{"role": "user", "content": text}], "max_tokens": max_tokens, "reasoning_effort": "none"}
+        messages = [{"role": "user", "content": text}] if isinstance(text, str) else text
+        body = {"messages": messages, "max_tokens": max_tokens, "reasoning_effort": "none"}
         req = urllib.request.Request(self.base + "/v1/chat/completions", data=json.dumps(body).encode(),
                                      headers={"Content-Type": "application/json"})
         with urllib.request.urlopen(req, timeout=60) as r:
