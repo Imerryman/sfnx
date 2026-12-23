@@ -15,7 +15,7 @@
 
 namespace fnx::iq {
 
-inline const Tabs& ggml_tabs() {
+static inline const Tabs& ggml_tabs() {   // (each includer's own, as the tables are)
     static const Tabs t{iq2xxs_grid, iq2xs_grid, iq2s_grid, iq3xxs_grid, iq3s_grid, ksigns_iq2xs};
     return t;
 }

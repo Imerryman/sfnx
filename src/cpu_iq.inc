@@ -295,8 +295,9 @@ template <Kind K, class X> IQ_FN V sums(const Step& S, X&& x) {
 }
 
 // ---------------------------------------------------------------- activations
-// a call's rows, blocks of 32 values one after another, none below -127: q as they are, u + 128, d the blocks' scales; c, for one or two
-// rows of IQ2's gate or up: four lanes a block, 43 times what each group of products has of the activations
+// a call's rows, blocks of 32 values one after another, none below -127: q as they are, u + 128, d the blocks' scales; c, for IQ2's gate or up:
+// four lanes a block, 43 times what each group of products has of the activations. Up to FEW rows at once are taken as q (and c), more as u
+constexpr int FEW = 2;
 struct Rows {
     const int8_t* q[MB_ENT_ROWS];
     const uint8_t* u[MB_ENT_ROWS];
@@ -313,17 +314,18 @@ template <Kind K> IQ_FN __m128i excess(V q) {   // Rows::c of a block
     const V two = _mm256_add_epi16(m, _mm256_srli_epi64(m, 32));
     return _mm256_castsi256_si128(_mm256_permutevar8x32_epi32(two, _mm256_setr_epi32(0, 2, 4, 6, 0, 0, 0, 0)));
 }
-// a q8_1 row of kb blocks as the kernels take it (c: IQ2's)
-template <Kind K> void prep_row(const uint8_t* x, int kb, int8_t* q, uint8_t* u, int32_t* c, float* d) {
+// a q8_1 row of kb blocks as the kernels take it. few, many: whether calls of up to FEW rows will read it, and calls of more
+template <Kind K> void prep_row(const uint8_t* x, int kb, bool few, bool many, int8_t* q, uint8_t* u, int32_t* c, float* d) {
     for (int k = 0; k < kb; ++k) {
         const uint8_t* blk = x + (size_t) k * 36;
         uint16_t h;
         std::memcpy(&h, blk, 2);
         d[k] = _cvtsh_ss(h);
         const V v = no_128(_mm256_loadu_si256((const V*) (blk + 4)));
-        _mm256_storeu_si256((V*) (q + (size_t) k * 32), v);
-        _mm256_storeu_si256((V*) (u + (size_t) k * 32), _mm256_xor_si256(v, _mm256_set1_epi8(-128)));
-        if constexpr (iq::grid8(K)) _mm_storeu_si128((__m128i*) (c + (size_t) k * 4), excess<K>(v));
+        if (few) _mm256_storeu_si256((V*) (q + (size_t) k * 32), v);
+        if (many) _mm256_storeu_si256((V*) (u + (size_t) k * 32), _mm256_xor_si256(v, _mm256_set1_epi8(-128)));
+        if constexpr (iq::grid8(K))
+            if (few) _mm_storeu_si128((__m128i*) (c + (size_t) k * 4), excess<K>(v));
     }
 }
 
@@ -373,6 +375,7 @@ template <Kind K> void rows8(const Grids& T, const uint8_t* band, int cols, cons
         }
         times<NT>(IQ_EACH { _mm256_storeu_ps(y[I_], acc[I_]); });
     };
+    static_assert(FEW == 2);
     if (n == 1) return in_registers(std::integral_constant<int, 1>{});
     if (n == 2) return in_registers(std::integral_constant<int, 2>{});
     __m256 acc[MB_ENT_ROWS];

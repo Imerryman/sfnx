@@ -189,7 +189,7 @@ void gate_up(Kind k, Of of, int cols, Rng& g) {
             std::memcpy(&x[(size_t) t][(size_t) b * 36], &h, 2);
             std::memcpy(&x[(size_t) t][(size_t) b * 36 + 4], &raw[(size_t) b * 32], 32);
         }
-        K.prep(x[(size_t) t].data(), kb, q[(size_t) t].data(), u[(size_t) t].data(), c[(size_t) t].data(), d[(size_t) t].data());
+        K.prep(x[(size_t) t].data(), kb, true, true, q[(size_t) t].data(), u[(size_t) t].data(), c[(size_t) t].data(), d[(size_t) t].data());
         bool ok = true;
         for (int b = 0; b < kb; ++b) {
             uint16_t h;

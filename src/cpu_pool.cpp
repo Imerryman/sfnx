@@ -144,6 +144,7 @@ struct CpuPool::Plan {
     std::vector<int> row;      // [row slot]: its window row
     std::vector<float> w;      // and routing weight
     std::vector<int> of;       // [window row]: its batch
+    std::vector<uint8_t> forms;   // [window row], an i-quant's gate and up: 1 a call of few rows reads it, 2 one of many (iqk::FEW)
     std::vector<int> rl_at;    // [window row], and one past the last: where its part of the next two begins
     std::vector<int> rl_s;     // its entries' row slots, by ascending expert id
     std::vector<float> rl_w;   // and weights
@@ -288,6 +289,7 @@ CpuPool::CpuPool(const NumaArena& a, const PoolOpts& o) : a_(a), o_(o), plan_(st
     Plan& pl = *plan_;
     for (auto* v : {&pl.id, &pl.slot, &pl.n, &pl.slot0, &pl.lpt, &pl.order, &pl.canon}) v->resize((size_t) o.max_ent);
     pl.of.resize((size_t) o.max_batches * MB_ROWS);
+    pl.forms.resize(pl.of.size());
     pl.rl_at.resize(pl.of.size() + 1);
     for (auto* v : {&pl.row, &pl.rl_s}) v->resize((size_t) o.max_rows);
     for (auto* v : {&pl.w, &pl.rl_w}) v->resize((size_t) o.max_rows);
@@ -563,6 +565,14 @@ void CpuPool::run(const Batch* bs, int nb, uint32_t* masks, Last* dispatch) {
     }
     for (int r = P.T; r > 0; --r) P.rl_at[(size_t) r] = P.rl_at[(size_t) r - 1];
     P.rl_at[0] = 0;
+    if (a_.kinds(bs[0].layer).gu != iq::Kind::MXFP4) {   // (the kernels take MB_ENT_ROWS rows at a time)
+        std::fill(P.forms.begin(), P.forms.begin() + P.T, (uint8_t) 0);
+        for (int e = 0; e < P.ne; ++e)
+            for (int f = 0; f < P.n[(size_t) e]; ++f) {
+                const int with = std::min(MB_ENT_ROWS, P.n[(size_t) e] - f / MB_ENT_ROWS * MB_ENT_ROWS);
+                P.forms[(size_t) P.row[(size_t) (P.slot0[(size_t) e] + f)]] |= with <= iqk::FEW ? 1 : 2;
+            }
+    }
     P.split = o_.gu_split ? o_.gu_split : P.ne <= 2 ? 2 : 1;
     P.dn_rows = o_.dn_rows ? o_.dn_rows : std::max(64, (s.n_out / 32 + 7) / 8 * 8);
     P.dn_rows = std::min(P.dn_rows, s.n_out);
@@ -661,7 +671,7 @@ void CpuPool::job_prep(int p, int t) {
     const int kb = a_.shape().kb();
     const size_t at = (size_t) t * kb;
     const uint8_t* x = (const uint8_t*) B.xq + (size_t) P.t0(t) * B.xq_row;
-    if (const iq::Kind k = a_.kinds(P.b[0].layer).gu; k != iq::Kind::MXFP4) iqk::kernels(k).prep(x, kb, Q.px_q + at * 32, Q.px_u + at * 32, Q.px_x + at * 4, Q.px_d + at);
+    if (const iq::Kind k = a_.kinds(P.b[0].layer).gu; k != iq::Kind::MXFP4) iqk::kernels(k).prep(x, kb, P.forms[(size_t) t] & 1, P.forms[(size_t) t] & 2, Q.px_q + at * 32, Q.px_u + at * 32, Q.px_x + at * 4, Q.px_d + at);
     else mx::prep_row(x, kb, Q.px_d + at, Q.px_c + at);
 }
 
