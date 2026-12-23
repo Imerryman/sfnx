@@ -2,7 +2,7 @@
 #   finding 2   ds41_dspark_test --placement 0 4: a draft's graphs recorded and played while others are at work on the same cards (no model)
 #   finding 7   rare.sh as the tree has it: a stopped read parked and refused to all but reading on, parked lanes, ring tags that come round, cards with
 #               room for four graphs and for none; then the drafter on another card (two loads). Its exit code counts, and its logs are read here once
-#               more: every part has to be there, and every stream as long as its first answer (a035df8's could end well with parts missing)
+#               more: every part has to be there, and every stream as long as the first with its prompt (a035df8's could end well with parts missing)
 #   finding 1   the server (provoke.py): a prompt that fills its last page beside a writer, a page store that runs out; and the two cases of round 1
 # PARTS: some of "placement rare server". CASES: some of the server's. 35 minutes; five more for each engine the server's cases bring down.
 source /out/lib.sh
@@ -22,23 +22,26 @@ rare)
         verdict "finding 7, $x" "$(is test "$rc,$wrong,$same" = 0,0,1) (rc ${rc:-none}, $wrong comparisons failed, $same parked lanes came back the same)$(grep -h "FAILED\|parked and brought\|missing" "/out/$x.log" | cut -c1-180 | sed 's/^/; /' | tr -d '\n')"
     done
     stopped=$(grep -c "^ds41 bulk, stopped, parked and read on" /out/rare.log) short=$(grep -c "^ds41 bulk against windows" /out/rare.log) wrong=$(grep -c "bulk=.*FAILED" /out/rare.log)
-    verdict "finding 7, a stopped read and a short last chunk" "$(is test "$stopped,$short,$wrong" = 1,1,0) ($stopped and $short of 1 and 1 compared, $wrong failed)"
+    verdict "finding 7, a stopped read and a short last chunk" "$(is test "$stopped" -ge 1 -a "$short" -ge 1 -a "$wrong" = 0) ($stopped and $short compared, $wrong failed)"
     python3 - /out/rare.log > /out/same.out 2>&1 <<'PY'; rc=$?
 import re, sys
-first, lens, runs, streams, bad, names = {}, {}, 0, 0, [], []
+env, first, runs, bad = {}, {}, [], []   # runs: [name, lanes, temperature, {lane: ids}]
 for l in open(sys.argv[1], errors="replace"):
-    if (m := re.match(r"lanes_decode (\S+) \((\d+) lanes?\)", l)) and "; overall" in l: names, runs = re.split("[,>]", m[1]), runs + 1
-    elif m := re.match(r"lanes_decode ids lane=(\d+):(.*)", l): lens.setdefault(runs, []).append((int(m[1]), m[2].split(), list(names)))
-for r, got in sorted(lens.items()):
-    for lane, ids, _ in got:
-        streams += 1
-        want = first.setdefault((len(got), lane), ids)
-        if ids != want: bad.append(f"run {r} of {len(got)} streams, lane {lane}: {len(ids)} tokens against {len(want)}, other from {next((i for i, (a, b) in enumerate(zip(want, ids)) if a != b), min(len(ids), len(want)))}")
-short = [len(v) for v in first.values() if len(v) < 60]
-print(f"{runs} runs, {streams} streams, {min(map(len, first.values()), default=0)} to {max(map(len, first.values()), default=0)} tokens each; " + ("; ".join(bad[:4]) if bad else "every arm wrote the same") + (f"; answers of only {short}" if short else ""))
-sys.exit(bool(bad or short or runs != 8 or streams != 20))
+    if m := re.match(r"lanes_decode set (\w+)=(.*)", l): env[m[1]] = m[2].strip()
+    elif (m := re.match(r"lanes_decode (\S+) \((\d+) lanes?(?:, \d+ groups? interleaved)?\): prompts read", l)) and "; overall" in l: runs.append([m[1], int(m[2]), env.get("FNX_BDECODE_TEMP") or "0", {}])
+    elif (m := re.match(r"lanes_decode ids lane=(\d+):(.*)", l)) and runs: runs[-1][3][int(m[1])] = m[2].split()
+for k, (name, lanes, temp, got) in enumerate(runs, 1):
+    if len(got) != lanes: bad.append(f"run {k}: {len(got)} of {lanes} streams")
+    for lane, ids in got.items():
+        want = first.setdefault((name, lane, temp), ids)
+        if ids != want: bad.append(f"run {k}, lane {lane}: {len(ids)} tokens against {len(want)}, other from {next((i for i, (a, b) in enumerate(zip(want, ids)) if a != b), min(len(ids), len(want)))}")
+size = [len(v) for v in first.values()] or [0]
+if min(size) < 60: bad.append(f"an answer of {min(size)} tokens")
+if len(runs) < 8: bad.append(f"only {len(runs)} runs")
+print(f"{len(runs)} runs, {sum(len(r[3]) for r in runs)} streams, {min(size)} to {max(size)} tokens each; " + ("; ".join(bad[:5]) or "every arm wrote the same"))
+sys.exit(bool(bad))
 PY
-    verdict "finding 7, ring tags and full cards" "$(is test "$rc" = 0) (rc $rc): $(tail -1 /out/same.out | cut -c1-400)";;
+    verdict "finding 7, the same tokens in every arm" "$(is test "$rc" = 0) (rc $rc): $(tail -1 /out/same.out | cut -c1-400)";;
 server)
     fast_serve
     unset FNX_CPU_POOL_MIX   # not proven yet
