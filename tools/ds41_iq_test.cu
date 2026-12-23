@@ -144,7 +144,7 @@ void check_pair(const Pair& p, int fb0, int ffs, Rng& g, cudaStream_t st) {
     }
     Dev<const char*> GP(gp), DP(dp);
     for (int T : {1, 2, 3, 4, 6, 8, 11, 16})
-        for (int way : {0, IQ_ONCE, IQ_WORDS, IQ_ARITH}) {
+        for (int way : {0, IQ_ONCE, IQ_WORDS, IQ_ARITH, IQ_H_IN_PLACE}) {
             if (way && T != 1 && T != 4) continue;
             // rows of one job: up to 16 of 9 experts at 16 rows of a window (hot ones), and every size below
             const Picks pk = picks(T, EXPERTS, T % 2 ? 3 : 0, g);
@@ -165,10 +165,11 @@ void check_pair(const Pair& p, int fb0, int ffs, Rng& g, cudaStream_t st) {
             lean::MxsArgs la{nullptr, 0, GP.p, ffs, J.p, NJ.p, nullptr, nullptr, GU.p, W.p, LIM, H2.p, reinterpret_cast<float*>(H2.p + size_t(np) * ffs), nullptr, N};
             lean::k_mxs_h<false><<<dim3(lean::MXS_H_BLOCKS, cap), 256, 0, st>>>(la);
             cu(cudaStreamSynchronize(st));
-            const auto q = Q.get(), h = H.get(), h2 = H2.get();
+            const bool in_place = way == IQ_H_IN_PLACE && p.dn != Kind::MXFP4;   // (then H is not written)
+            const auto q = Q.get(), h2 = H2.get(), h = in_place ? h2 : H.get();
             const auto xd = D.get(), gu = GU.get(), part = P.get();
-            const std::string tag = name(p) + " fb0 " + std::to_string(fb0) + " ffs " + std::to_string(ffs) + " T=" + std::to_string(T) + (way == IQ_ONCE ? " once" : way == IQ_WORDS ? " words" : way ? " arithmetic" : "");
-            check(same(h.data(), h2.data(), size_t(np) * ffs) && same(h.data() + size_t(np) * ffs, h2.data() + size_t(np) * ffs, size_t(np) * nb * 4), tag + ": h");
+            const std::string tag = name(p) + " fb0 " + std::to_string(fb0) + " ffs " + std::to_string(ffs) + " T=" + std::to_string(T) + (way == IQ_ONCE ? " once" : way == IQ_WORDS ? " words" : way == IQ_ARITH ? " arithmetic" : way ? " h in place" : "");
+            if (!in_place) check(same(h.data(), h2.data(), size_t(np) * ffs) && same(h.data() + size_t(np) * ffs, h2.data() + size_t(np) * ffs, size_t(np) * nb * 4), tag + ": h");
             std::vector<fnx::Job> rows;   // a job a row
             for (const auto& j : pk.jobs)
                 for (int s = 0; s < j.n; ++s) { fnx::Job one{}; one.w = j.w, one.y[0] = j.y[s], one.out[0] = j.out[s]; rows.push_back(one); }
@@ -417,8 +418,8 @@ void timing(int reps, cudaStream_t st) {
     const auto between = [&] { k_flush<<<320, 256, 0, st>>>(other.p, other.n, sink.p); };
     std::map<std::pair<int, int>, std::vector<std::array<double, 2>>> all;   // (slice, rows): each pair's ratios, to today and to lean
     std::printf("\nus of gate and up, h and down of a window's experts, a launch each in turn (%d times, medians), behind 16 MB of other reads\n", reps);
-    std::printf("%-19s %5s %4s %4s %4s | %8s %8s %8s %8s %8s %8s | %6s %6s\n", "gate and up / down", "slice", "rows", "jobs", "exp.", "today", "lean", "iq", "iq once", "iq words", "iq arith", "today",
-                "lean");
+    std::printf("%-19s %5s %4s %4s %4s | %8s %8s %8s %8s %8s %8s %8s | %6s %6s\n", "gate and up / down", "slice", "rows", "jobs", "exp.", "today", "lean", "iq", "iq once", "iq words", "iq arith", "iq h in",
+                "today", "lean");
     for (int ffs : SLICES)
         for (int T : ROWS) {
             Rng gp;   // the same picks for every pair
@@ -445,11 +446,11 @@ void timing(int reps, cudaStream_t st) {
                 const auto run = [&](int way) { experts_iq({p.gu, p.dn}, ig, id, 0, ffs, J.p, NJ.p, cap, np, Q.p, D.p, W.p, LIM, GU.p, H.p, P.p, N, T, st, way); };
                 const auto us = alternate(st, reps, {[&] { experts_split(mxg, mxd, ffs, J.p, NJ.p, cap, np, Q.p, D.p, W.p, LIM, GU.p, H.p, P.p, N, T, st); },
                                                      [&] { lean::experts(mxg, mxd, ffs, J.p, NJ.p, cap, np, Q.p, D.p, W.p, LIM, GU.p, H.p, P.p, N, T, st); },
-                                                     [&] { run(0); }, [&] { run(IQ_ONCE); }, [&] { run(IQ_WORDS); }, [&] { run(IQ_ARITH); }}, between);
+                                                     [&] { run(0); }, [&] { run(IQ_ONCE); }, [&] { run(IQ_WORDS); }, [&] { run(IQ_ARITH); }, [&] { run(IQ_H_IN_PLACE); }}, between);
                 const double best = *std::min_element(us.begin() + 2, us.end());
                 all[{ffs, T}].push_back({best / us[0], best / us[1]});
-                std::printf("%-19s %5d %4d %4zu %4d | %8.1f %8.1f %8.1f %8.1f %8.1f %8.1f | %6.3f %6.3f\n", name(p).c_str(), ffs, T, pk.jobs.size(), pk.distinct, us[0], us[1], us[2], us[3], us[4], us[5],
-                            best / us[0], best / us[1]);
+                std::printf("%-19s %5d %4d %4zu %4d | %8.1f %8.1f %8.1f %8.1f %8.1f %8.1f %8.1f | %6.3f %6.3f\n", name(p).c_str(), ffs, T, pk.jobs.size(), pk.distinct, us[0], us[1], us[2], us[3], us[4], us[5],
+                            us[6], best / us[0], best / us[1]);
                 std::fflush(stdout);
             }
         }

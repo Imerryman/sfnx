@@ -330,7 +330,9 @@ struct IqArgs {
     const int* njobs;
     const int8_t* x;         // gate|up: x's split rows, [T][N] int8 (16-byte aligned) and [T][N / 32]
     const float* xd;
-    float* gu;               // [pick][2 ffs]
+    float* gu;               // [pick][2 ffs]: out of the first product, into the second when that makes h
+    const float* pw;         // [pick]: the routing weights, and the expert's clamp (for h)
+    float lim;
     const int8_t* h;         // down: [pick][ffs] int8 (16-byte aligned rows) and [pick][ffs / 32]
     const float* hd;
     float* out;              // [pick] rows at stride os
@@ -519,7 +521,54 @@ __device__ __forceinline__ void iq_dn_rows(const IqArgs& a, const Job& jb, const
         }
     }
 }
-template <iq::Kind K, int CAP, int V>
+// H: a job's h made in place, k_mxs_h's bits (its formula, a warp a row and FF block in turn), so that no launch stands between the products.
+// Every block of the job makes it again, which costs less than a launch
+__device__ __forceinline__ float iq_sigm(float x) {
+    if (x >= 0.0f) return 1.0f / (1.0f + expf(-x));
+    const float e = expf(x);
+    return e / (1.0f + e);
+}
+template <iq::Kind K>
+__device__ __forceinline__ void iq_make_h(const IqArgs& a, const Job& jb, int items, int nb, int4* hq, float* he, int* hc) {
+    constexpr int AHEAD = 4;
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+#pragma unroll 1
+    for (int i0 = warp; i0 < items; i0 += IQ_THREADS / 32 * AHEAD) {
+        float g[AHEAD], u[AHEAD];
+#pragma unroll
+        for (int k = 0; k < AHEAD; ++k) {
+            const int i = i0 + k * (IQ_THREADS / 32);
+            if (i < items) {
+                const float* f = a.gu + size_t(jb.out[i / nb]) * 2 * a.ffs + 32 * (i % nb) + lane;
+                g[k] = f[0], u[k] = f[a.ffs];
+            }
+        }
+        __syncwarp();
+#pragma unroll
+        for (int k = 0; k < AHEAD; ++k) {
+            const int i = i0 + k * (IQ_THREADS / 32);
+            if (i >= items) break;
+            const float gv = fminf(g[k], a.lim), uv = fminf(fmaxf(u[k], -a.lim), a.lim);
+            const float v = gv * iq_sigm(gv) * uv * a.pw[jb.out[i / nb]];
+            float amax = fabsf(v);
+#pragma unroll
+            for (int o = 16; o; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(IQ_FULL, amax, o));
+            const float d = amax / 127.0f;
+            const int q = amax == 0.0f ? 0 : int(int8_t(roundf(v / d)));
+            // where value `lane` of a unit lies in iq_order's order
+            const int at = K == iq::Kind::IQ3_S ? (lane & 24) + (lane >> 1 & 3) + (lane & 1) * 4 : lane;
+            reinterpret_cast<int8_t*>(hq + 2 * i)[at] = int8_t(q);
+            if (lane == 0) he[i] = __half2float(__float2half(d));
+            if constexpr (K == iq::Kind::IQ3_S) {
+                int s = q;
+#pragma unroll
+                for (int o = 16; o; o >>= 1) s += __shfl_xor_sync(IQ_FULL, s, o);
+                if (lane == 0) hc[i] = -15 * s;
+            }
+        }
+    }
+}
+template <iq::Kind K, int CAP, int V, bool H>
 __global__ void __launch_bounds__(IQ_THREADS, 4) k_iq_dn(IqArgs a, int rows) {
     __shared__ Job jb;
     extern __shared__ uint4 iq_sm4[];   // (16-byte aligned: its tables are stored sixteen bytes at a time)
@@ -538,10 +587,12 @@ __global__ void __launch_bounds__(IQ_THREADS, 4) k_iq_dn(IqArgs a, int rows) {
         return IqX{q[0], q[1], a.hd[pick * nb + i % nb], 0};
     };
     IqX x{};
-    if (tid < items) x = ask(tid);
+    if (!H && tid < items) x = ask(tid);
     if (!m) return;
     IqPiece soon{};
     if (sec * nb / IQ_PARTS < (sec + 1) * nb / IQ_PARTS) soon = iq_dn_piece<K>(a, m, blockIdx.x * rows + tid / 32 / IQ_PARTS * 64, sec * nb / IQ_PARTS);
+    if constexpr (H) iq_make_h<K>(a, jb, items, nb, hq, he, hc);
+    else
 #pragma unroll 1
     for (int i = tid; i < items; i += IQ_THREADS) {
         if (i != tid) x = ask(i);
