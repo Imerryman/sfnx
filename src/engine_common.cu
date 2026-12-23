@@ -482,7 +482,7 @@ void Engine::dump_dev(const std::string& name, int layer, const float* p, int T,
     ck(cudaSetDevice(cb_[card]->dev), "set");
     ck(cudaStreamSynchronize(cb_[card]->st), ("dump sync before " + name + " of layer " + std::to_string(layer)).c_str());
     ck(cudaMemcpy(h.data(), p, h.size() * 4, cudaMemcpyDeviceToHost), "dump copy");
-    dump(name, layer, T, n, h);
+    dump_rows(name, layer, T, n, h);
 }
 
 std::vector<int> Engine::window(const std::vector<int>& tokens) {

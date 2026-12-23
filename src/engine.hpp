@@ -187,6 +187,7 @@ public:
     // The same for a window about to go over the lane. One is let through half read: the lane whose next prompt rows prefill() itself is launching just then. Not a
     // window of its callbacks, over whichever lane, and never one over a lane that is lost.
     void refuse_window(int lane, const char* what) const {
+        if (in_dump_) throw std::logic_error(std::string(what) + ": from Engine::dump's hook, in the middle of another window's launch");
         if (lane != reading_ || lane_lost(lane)) refuse_half_read(lane, what);
     }
     // A bulk read asks this before each chunk after its first (null: always yes). At a no, prefill() returns with what was started
@@ -306,7 +307,7 @@ public:
     // the state's tokens already (its history must start with them)
     void load_state(const SeqState& s);
     // per-layer dumps, card 0's view (every copied value is the same on all cards):
-    // name, layer, T rows of `n` floats
+    // name, layer, T rows of `n` floats. Called in the middle of a window's launch: a hook writes down what it gets, and launches nothing
     std::function<void(const std::string&, int, int, int, const std::vector<float>&)> dump;
     double last_ms = 0.0;        // wall time of the last window()
     double last_embed_ms = 0.0;  // its host embedding (token and PLE rows from the mapping)
@@ -460,6 +461,15 @@ private:
     }
     // card: the one to read p from (a pipeline stage's first card holds its layers' values; 0 without stages)
     void dump_dev(const std::string& name, int layer, const float* p, int T, int n, int card = 0);
+    bool in_dump_ = false;   // dump's hook is running
+    void dump_rows(const std::string& name, int layer, int T, int n, const std::vector<float>& rows) {
+        struct Hook {
+            bool& runs;
+            ~Hook() { runs = false; }
+        } hook{in_dump_};
+        in_dump_ = true;
+        dump(name, layer, T, n, rows);
+    }
     void enqueue(int T, bool dumps);
     void enqueue_batch(const std::vector<int>& lanes);   // step()'s window: one row per lane
     void enqueue_rows(const std::vector<int>& lanes, const std::vector<int>& counts);   // verify_rows()'s
