@@ -358,13 +358,17 @@ template <Kind K> void rows8(const Grids& T, const uint8_t* band, int cols, cons
         for (int b = 0, k = 0; b < nb; ++b) {
             const __m256 D = scales_of(K, band + at_d + (size_t) b * iq::D_BYTES);
             auto to = ahead(b);
-            for (int s = 0; s < S; ++s, ++k, a += iq::A_BYTES, r += RB, to.a += iq::A_BYTES, to.r += RB) {
-                ask(to.a);
+            for (int s = 0; s < S; s += 2, k += 2, a += 2 * iq::A_BYTES, r += 2 * RB, to.a += 2 * iq::A_BYTES, to.r += 2 * RB) {
                 if constexpr (RB > 0) ask(to.r);
-                V u[NT];
-                few<K, NT>(grid, a, r, [&](auto t, auto e) __attribute__((always_inline)) { return four(x.q[t] + 32 * (size_t) k + 4 * e); },
-                           [&](auto t, auto g) __attribute__((always_inline)) { return four(x.c[t] + 4 * (size_t) k + g); }, u);
-                times<NT>(IQ_EACH { acc[I_] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(u[I_]), _mm256_mul_ps(D, _mm256_broadcast_ss(x.d[I_] + k)), acc[I_]); });
+                if constexpr (RB > 32) ask(to.r + 64);
+                times<2>([&](auto J_) __attribute__((always_inline)) {   // (two steps, as moving the pointers costs seven ops)
+                    constexpr int j = J_;
+                    ask(to.a + j * iq::A_BYTES);
+                    V u[NT];
+                    few<K, NT>(grid, a + j * iq::A_BYTES, r + j * RB, [&](auto t, auto e) __attribute__((always_inline)) { return four(x.q[t] + 32 * (size_t) k + 32 * j + 4 * e); },
+                               [&](auto t, auto g) __attribute__((always_inline)) { return four(x.c[t] + 4 * (size_t) k + 4 * j + g); }, u);
+                    times<NT>(IQ_EACH { acc[I_] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(u[I_]), _mm256_mul_ps(D, _mm256_broadcast_ss(x.d[I_] + k + j)), acc[I_]); });
+                });
             }
         }
         times<NT>(IQ_EACH { _mm256_storeu_ps(y[I_], acc[I_]); });

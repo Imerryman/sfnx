@@ -191,7 +191,7 @@ void bench_kinds(const ExpertShape& s, float lim, const Args& a, const std::vect
     std::vector<double> first;   // MXFP4's, the first time: [arm, experts, rows]
     std::printf("ms an expert, median, the tenth best of a hundred, and the median against MXFP4's of the same settings\n%-18s %5s %5s | %7s %5s %7s %5s | %7s",
                 "gate, up / down", "MB", "slots", "threads", "split", "dn rows", "pf", "experts");
-    for (int r : rows) std::printf(" | %11s %-6s", "rows", std::to_string(r).c_str());
+    for (int r : rows) std::printf(" | %10s %-6s", "rows", std::to_string(r).c_str());
     std::printf("\n");
     for (size_t li = 0; li < list.size(); ++li) {
         const LayerKinds& k = list[li];
