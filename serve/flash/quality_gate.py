@@ -1,6 +1,6 @@
 """The trial's stop rule and its time estimate (quality_side.sh holds the rule in words).
 
-    quality_gate.py watch POLYGLOT_DIR             writes POLYGLOT_DIR/stop when the rule says so; ends then, or with the run
+    quality_gate.py watch POLYGLOT_DIR             writes POLYGLOT_DIR/stop when the rule says so, and again if it is taken away; ends with the run
     quality_gate.py estimate URL LANES IDS.json    how long 60, 120 and 225 exercises take at the speed LANES streams have now"""
 import json, sys, threading, time, urllib.request
 from pathlib import Path
@@ -19,7 +19,7 @@ def look(order, right):
 
 def watch(folder):
     P = Path(folder)
-    order = [l.strip() for l in (P / "order.txt").read_text().splitlines() if l.strip()]
+    order, said = [l.strip() for l in (P / "order.txt").read_text().splitlines() if l.strip()], False
     while True:
         right = {}
         f = P / "flash.done.jsonl"
@@ -27,10 +27,10 @@ def watch(folder):
             r = json.loads(l)
             if r.get("outcomes"): right[r["ex"]] = any(r["outcomes"])
         if hit := look(order, right):
-            (P / "stop").touch()
-            print(f"{time.strftime('%T')} stop: {hit[1]} right of the first {hit[0]}, the rule asks for more than {LOOKS[hit[0]]}", flush=True)
-            return
-        time.sleep(20)
+            (P / "stop").touch()   # the bench's script clears it when it starts: a trial the rule has ended stays ended
+            if not said: print(f"{time.strftime('%T')} stop: {hit[1]} right of the first {hit[0]}, the rule asks for more than {LOOKS[hit[0]]}", flush=True)
+            said = True
+        time.sleep(5)
 
 
 def estimate(url, lanes, ids):

@@ -5,8 +5,9 @@ file server, inside the GPU host's shared `hold.sh`: it takes the lock on the ca
 
 | File | What it does |
 |---|---|
-| `flash.sh`, `speed.py` | The speed test, one engine a run: `ARM=llama` or `ARM=maya`. A coding task and a prose task alone, both kinds together, a 9,600-token read. About 25 minutes to load, under 15 to run |
-| `llama-record.patch` | For llama.cpp at 3ea58b12: writes down each batch's rows, and which experts every row picked while `<record>.on` exists |
+| `flash.sh`, `speed.py` | The speed test, one engine a run: `ARM=llama` or `ARM=maya`. A coding task and a prose task alone, both kinds together, a 9,600-token read; llama.cpp first answers all five prompts at once with the experts' picks recorded. About 25 minutes to load, under 15 to run |
+| `slot.sh` | The same in one hold of the lock on the cards: llama.cpp, or Maya if the model does not fit llama.cpp, which it says before it reads anything |
+| `llama-record.patch` | For llama.cpp: writes down each batch's rows, and which experts every row picked while `<record>.on` exists |
 | `picks.py` | Reads that record: what share of picks the hottest 43% and 72% of experts take, drafts kept by depth, time a pass |
 | `quality.sh`, `quality_side.sh`, `quality_gate.py`, `model-settings.yml` | The quality trial: Aider's Polyglot benchmark with the settings of the recorded Qwen and Nano runs |
 | `prompts.py`, `stand_in.py`, `interleave.py` | The fixed texts; a small random model with Flash's exact layout, for rehearsals without cards; memory spread over both sockets |
@@ -15,8 +16,8 @@ file server, inside the GPU host's shared `hold.sh`: it takes the lock on the ca
 the trial could stop and go on between other work). On six cards about 130 GiB of host memory for the experts that do not fit in VRAM. No copy on
 the GPU host's disk.
 
-**llama.cpp's build.** `cmake -DGGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=70 -DGGML_BACKEND_DL=ON -DBUILD_SHARED_LIBS=ON -DGGML_NATIVE=OFF`, the patch
-applied, targets `llama-server ggml-cuda ggml-cpu`. **Maya's:** project-maya pull request 1979 at d03d170c, `-DMAYA_NEMOCHONK_ONLY=ON
+**llama.cpp's build.** Commit 3ea58b12 with 67c5ad3dd5 on top (before it, every rejected draft cost a second pass) and the patch: `cmake
+-DGGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=70 -DGGML_BACKEND_DL=ON -DBUILD_SHARED_LIBS=ON -DGGML_NATIVE=OFF`, targets `llama-server ggml-cuda ggml-cpu`. **Maya's:** project-maya pull request 1979 at d03d170c, `-DMAYA_NEMOCHONK_ONLY=ON
 -DMAYA_ENABLE_CUDA=ON -DNC_CUDA_ARCHITECTURES=70`. It drafts only while it serves one conversation.
 
 ## The quality trial

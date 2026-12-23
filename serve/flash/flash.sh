@@ -1,6 +1,6 @@
 #!/bin/bash
 # One arm of the Flash speed test, inside hold.sh's container: ARM=llama or maya, its programs in $PREFIX/bin, the model in /model, results in /out.
-# Loads once (over 20 minutes from the file server), then speed.py's five measurements; llama.cpp's arm repeats them with the experts' picks recorded.
+# Loads once (over 20 minutes from the file server), then speed.py's measurements; llama.cpp's arm begins with all prompts at once, the experts' picks recorded.
 set -uo pipefail
 : "${ARM:?}" "${MODEL:=/model/NemoChonk-Flash-422B-A24B-Preview-MXFP4-00001-of-00003.gguf}" "${DRAFT:=/model/mtp-NemoChonk-Flash-422B-A24B-Preview-MXFP4.gguf}"
 : "${THREADS:=32}" "${LOAD_S:=2100}" "${MAYA_ON:=--backend cuda --gpus 0,1,2,3,4,5 --ram-gb 140}" "${MAYA_DRAFTS:=--mtp $DRAFT --drafting mtp}" "${CTX:=65536}"
@@ -12,7 +12,7 @@ if [[ $ARM == llama ]]; then
     export LLAMA_RECORD=/out/record.bin GGML_OP_OFFLOAD_MIN_BATCH=256
     url=http://127.0.0.1:8471 t0=$SECONDS
     python3 /bench/interleave.py "$PREFIX/bin/llama-server" -m "$MODEL" -md "$DRAFT" --spec-type draft-mtp --spec-draft-n-max 3 -c "$CTX" -np 5 -kvu -b 2048 -ub 2048 \
-        --fit on --fit-target 900 --load-mode none -t "$THREADS" -tb "$THREADS" --numa distribute --cache-ram 0 -ctxcp 1 --no-warmup --jinja \
+        --fit on --fit-target 900 --load-mode none -t "$THREADS" -tb "$THREADS" --numa distribute --cache-ram 0 -ctxcp 1 --no-warmup --jinja -lv 4 \
         --host 127.0.0.1 --port 8471 > /out/server.log 2>&1 &
     pid=$! said=''
     until python3 -c "import urllib.request as u; u.urlopen('$url/health', timeout=5)" 2> /dev/null; do

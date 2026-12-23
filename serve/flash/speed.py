@@ -1,7 +1,7 @@
 """A short speed test of Flash on somebody else's engine: one coding task, one prose task, both kinds at once, one 8k read.
 
     speed.py ids URL PROMPTS.json IDS.json                 texts to token ids, by a llama-server with the model's own template and tokenizer
-    speed.py llama URL IDS.json OUT_DIR [--record FILE]    against llama-server; with --record the same prompts again, picks recorded, answers to their end
+    speed.py llama URL IDS.json OUT_DIR [--record FILE]    against llama-server; with --record first the same prompts all at once, picks recorded
     speed.py maya IDS.json OUT_DIR -- COMMAND ...          against maya-nemochonk --serve on its stdin and stdout; the same prompts again, to their end
 
 Both engines get the same ids, greedy. Maya drafts only while it serves one conversation, so there the pair runs one after the other. A line per
@@ -49,9 +49,10 @@ def together(jobs):
     for t in ts: t.join()
 
 
-def phases(one, log):
-    """the five measurements, the same for both engines. one(part, name, slot, tokens to write)"""
+def phases(one, picks=None):
+    """the measurements in the order of their worth, should the time run out. one(part, name, slot, tokens to write)"""
     one("warm", "letter", 0, 8)
+    if picks: picks()
     for i, n in enumerate(ALONE): one("alone", n, i, SHORT)
     together([(one, "pair", n, i, SHORT) for i, n in enumerate(PAIR)])
     one("read", READ, 0, ANSWER)
@@ -71,12 +72,13 @@ def llama(url, I, out, record):
                 read_rate=round(t.get("prompt_per_second") or 0, 1), wrote=t.get("predicted_n"), write_s=round(t.get("predicted_ms", 0) / 1e3, 3),
                 write_rate=round(t.get("predicted_per_second") or 0, 2), offered=t.get("draft_n"), kept=t.get("draft_n_accepted"), end_by=r.get("stop_type"),
                 text=r.get("content"), tokens=r.get("tokens"), raw=t)
-    if on: on.unlink(missing_ok=True)
-    phases(one, log)
-    if on:   # the same prompts once more, all at once, each to its own end or LONG tokens
+
+    def picks():   # each to its own end or LONG tokens, for at most seven minutes
         on.touch()
         together([(one, "picks", n, i, LONG, 420) for i, n in enumerate((*ALONE, *PAIR, READ))])
         on.unlink(missing_ok=True)
+    if on: on.unlink(missing_ok=True)
+    phases(one, picks if on else None)
 
 
 def maya(I, out, cmd):
@@ -129,7 +131,7 @@ def maya(I, out, cmd):
             w, r["read"], pm, dm = int(d[0]), int(d[1]), float(d[2]), float(d[3])
             r.update(read_s=pm / 1e3, read_rate=round(1e3 * r["read"] / pm, 1) if pm else None, write_s=dm / 1e3, write_rate=round(1e3 * w / dm, 2) if dm else None, end_by=d[4])
         log.add(**r)
-    phases(one, log)
+    phases(one)
     for n_ in (*ALONE, *PAIR): one("long", n_, 0, LONG)
     p.stdin.write("QUIT\n"); p.stdin.flush()   # a clean end: it saves its experts' counts
     try: p.wait(120)
