@@ -210,6 +210,8 @@ for ex, rs in by.items():
     second, before, mine, sent = False, [], [r for r in rs if r["kind"] != "summary"], asked(ex)
     if any(r["kind"] is None for r in mine) and len(mine) <= len(sent):   # (an open exercise's history can be ahead by one)
         for r, k in zip(mine, sent): r["kind"] = r["kind"] or k
+    for r in mine[1:]:
+        if r["kind"] == "first": r["kind"] = "edit"   # (a file name it could not read, and the like)
     for r in rs:
         second = second or r["kind"] == "tests"
         r["try"] = 2 if second else 1

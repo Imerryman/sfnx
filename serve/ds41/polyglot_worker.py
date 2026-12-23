@@ -64,7 +64,8 @@ send = models.Model.send_completion
 
 def written_down(self, messages, *x, **k):   # every request as it goes out: RUN.asked.jsonl
     last = str(messages[-1].get("content"))
-    kind = "lint" if "Fix any errors below" in last else "tests" if "See the testing errors above" in last else "edit" if "failed to match" in last or "did not conform" in last else "first"
+    kind = "lint" if "Fix any errors below" in last else "tests" if "See the testing errors above" in last else "edit" if getattr(here, "asked", 0) else "first"   # (an edit that did not fit)
+    here.asked = 1
     if kind == "tests": here.turn = 2
     t, ok = time.time(), False
     try:
@@ -120,7 +121,7 @@ def work(k):
             d.parent.mkdir(parents=True, exist_ok=True)
             shutil.copytree(SRC / lang / "exercises/practice" / name, d)
             note(k, ex)
-            here.ex, here.turn = ex, 1
+            here.ex, here.turn, here.asked = ex, 1, 0
             try: benchmark.run_test(SRC, d, model, "diff", 2, False, False, False, commit, None, None, None, None, 0, effort, None)
             except Exception: traceback.print_exc()
             if len(lines("crashes.log")) == down: break

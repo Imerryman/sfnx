@@ -55,17 +55,22 @@ def two(x, y, w):   # least squares: w = a x + b y, a request with four times th
     return ((sxw * syy - syw * sxy) / d, (syw * sxx - sxw * sxy) / d) if d else (None, None)
 
 
-print(f"## Scores, on the {len(same)} exercises all have done\n")
-table(["", *E], [[t, *(f(E[n]) for n in E)] for t, f in (
-    ("right on the first try", lambda x: f"{sum(x[e]['passed_first'] for e in same)} ({pct(sum(x[e]['passed_first'] for e in same), len(same))}; {wilson(sum(x[e]['passed_first'] for e in same), len(same))})"),
-    ("right within two", lambda x: f"{sum(x[e]['passed'] for e in same)} ({pct(sum(x[e]['passed'] for e in same), len(same))}; {wilson(sum(x[e]['passed'] for e in same), len(same))})"),
-    ("tokens an exercise: median, mean, nine in ten within", lambda x: middle([x[e]["tokens"] or 0 for e in same], True)),
-    ("the model's seconds an exercise: median, mean", lambda x: middle([x[e]["model_s"] or 0 for e in same])),
-    ("edits it could not read; tests timed out", lambda x: f"{sum(x[e]['malformed_edits'] or 0 for e in same)}; {sum(x[e]['test_timeouts'] or 0 for e in same)}"))])
-names = list(E)
-if len(names) > 1:
-    table(["within two tries", "right only here", "right only there", "difference", "p"], [[f"{a} against {b}", *pairs(a, b, "passed")] for i, a in enumerate(names) for b in names[i + 1:]])
-langs = sorted({e.split("/")[0] for e in same})
+names, everything = list(E), same
+langs = sorted({e.split("/")[0] for e in everything})
+print("## Scores\n")
+for title, same in (("all exercises", everything), ("without C++", [e for e in everything if not e.startswith("cpp/")]), ("C++ alone", [e for e in everything if e.startswith("cpp/")])):
+    if not same or title != "all exercises" and len(same) == len(everything): continue
+    print(f"**{title[0].upper()}{title[1:]}: the {len(same)} that all of them have done.**\n")
+    share = lambda x, key: f"{(k := sum(x[e][key] for e in same))} ({pct(k, len(same))}; {wilson(k, len(same))})"
+    table(["", *E], [[t, *(f(E[n]) for n in E)] for t, f in (
+        ("right on the first try", lambda x: share(x, "passed_first")),
+        ("right within two", lambda x: share(x, "passed")),
+        ("tokens an exercise: median, mean, nine in ten within", lambda x: middle([x[e]["tokens"] or 0 for e in same], True)),
+        ("the model's seconds an exercise: median, mean", lambda x: middle([x[e]["model_s"] or 0 for e in same])),
+        ("edits it could not read; tests timed out", lambda x: f"{sum(x[e]['malformed_edits'] or 0 for e in same)}; {sum(x[e]['test_timeouts'] or 0 for e in same)}"))])
+    if len(names) > 1:
+        table(["", "right only here", "right only there", "difference", "p"], [[f"{a} against {b}, {t}", *pairs(a, b, k)] for i, a in enumerate(names) for b in names[i + 1:] for t, k in (("first try", "passed_first"), ("within two", "passed"))])
+same = everything
 table(["within two, by language", *names], [[f"{l} ({sum(e.startswith(l + '/') for e in same)})", *(sum(E[n][e]["passed"] for e in same if e.startswith(l + "/")) for n in names)] for l in langs])
 
 for n in runs:
