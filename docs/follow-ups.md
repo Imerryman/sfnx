@@ -1,7 +1,7 @@
 # Known and not done yet
 
-What the pull requests that came into main with #54 (2026-12-23) left open: #35, #36, #38, #42, #45 and #50. A line goes when its work
-is in main.
+What the pull requests that came into main with #54 (2026-12-23) left open: #35, #36, #38, #42, #45 and #50; and #41 and #51 after them. A
+line goes when its work is in main.
 
 ## In a pull request already
 
@@ -17,6 +17,9 @@ is in main.
 | What | What it costs today | From |
 | --- | --- | --- |
 | The give-way estimate (`"giveway_new_tokens"`) counts a beginning that another stream still uses as already read | waiting time: a request may step back for one that then has a long read of its own. #44 changes this for DeepSeek | #54 |
+| Until its first progress line a read counts by its whole prompt for the give-way, so a short one can give way to another. #44 has the fuller rule for DeepSeek (67caad5) | a turn a little later, twice at most | #41 |
+| How often a read gives way is a fixed number, two. #44 makes it a setting (`giveway_times`) | the third turn of a chat waits for the rest of a long read, 13 s in a replayed session | #41 |
+| What counts as held although it is gone: a chat under 1,024 tokens, which the engine drops without saying so; one evicted just before its answer is noted; and what a request reckoned before the engine was started again | one needless give-way, two at most | #41 |
 | A tool call cut in the middle by the model's own stop token ends like a whole reply, its arguments left open | open question: what should a client get for half a tool call? | #45 |
 | A streamed tool call that breaks off after stray text before its first `<parameter=` closes as `{}`; the reply that is not streamed still finds the parameter | the two ways disagree in a rare case | #42 |
 | An engine with slots replaced by one without: a late request of the old one can overwrite the last reply's figures | wrong usage numbers for one reply | #45 |
@@ -29,6 +32,12 @@ is in main.
 | What | What it costs today | From |
 | --- | --- | --- |
 | Only `serve/sfnx.json` keeps room for the picture encoder to start again. `serve/sfnx-fnx.json`, `-gap` and `-4card` do not | after a restart of the encoder, pictures are read on the CPU | #42 |
+
+## Accuracy
+
+| What | What it costs today | From |
+| --- | --- | --- |
+| Decode's IQ3_XXS and IQ2_S products (llama.cpp's `vec_dot_*` in `src/kernels.cu`, `vdot`) cut the scaled sum of 32 values to a whole number, towards zero; the prompt path has it exact (`src/xs_units.hpp`) | under 1 on a sum in the thousands, far below what rounding the activations to 8 bits does to it. Only UD-IQ4_XS has these types (31 layers), UD-Q4_K_XL none. A fix changes every bit of UD-IQ4_XS's windows, and its bases with them | the DeepSeek Q2 port |
 
 ## Not run on the cards
 
