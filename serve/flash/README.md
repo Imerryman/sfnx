@@ -1,0 +1,40 @@
+# Flash on other engines: a speed test and a quality trial
+
+Both answer questions about Mistral 5 Flash before an engine for it exists here (docs/flash.md). Both load ggml-org's MXFP4 GGUF once, from a
+file server, inside the GPU host's shared `hold.sh`: it takes the lock on the cards, watches temperature and memory, and cleans up.
+
+| File | What it does |
+|---|---|
+| `flash.sh`, `speed.py` | The speed test, one engine a run: `ARM=llama` or `ARM=maya`. A coding task and a prose task alone, both kinds together, a 9,600-token read. About 25 minutes to load, under 15 to run |
+| `llama-record.patch` | For llama.cpp at 3ea58b12: writes down each batch's rows, and which experts every row picked while `<record>.on` exists |
+| `picks.py` | Reads that record: what share of picks the hottest 43% and 72% of experts take, drafts kept by depth, time a pass |
+| `quality.sh`, `quality_side.sh`, `quality_gate.py`, `model-settings.yml` | The quality trial: Aider's Polyglot benchmark with the settings of the recorded Qwen and Nano runs |
+| `prompts.py`, `stand_in.py`, `interleave.py` | The fixed texts; a small random model with Flash's exact layout, for rehearsals without cards; memory spread over both sockets |
+
+**Needs.** The 243 GB of files, read over the network (22 to 24 minutes at 170 to 190 MB/s; from a second NVMe drive it would be two or three, and
+the trial could stop and go on between other work). On six cards about 130 GiB of host memory for the experts that do not fit in VRAM. No copy on
+the GPU host's disk.
+
+**llama.cpp's build.** `cmake -DGGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=70 -DGGML_BACKEND_DL=ON -DBUILD_SHARED_LIBS=ON -DGGML_NATIVE=OFF`, the patch
+applied, targets `llama-server ggml-cuda ggml-cpu`. **Maya's:** project-maya pull request 1979 at d03d170c, `-DMAYA_NEMOCHONK_ONLY=ON
+-DMAYA_ENABLE_CUDA=ON -DNC_CUDA_ARCHITECTURES=70`. It drafts only while it serves one conversation.
+
+## The quality trial
+
+Six exercises at a time, in the bench's fixed order, mixed by language. The server stays up for the whole night, so the slow load happens once.
+An exercise that is done stays done: the next night goes on from there. After the load comes a short speed check, which prints how long 60, 120
+and 225 exercises will take. The first 20 minutes record the experts' picks.
+
+**The rule, set before the first run.** Qwen v31 has 49 of the first 60 right within two tries, Nano 43.
+
+| After | Stop if at most | As good as Qwen, stopped anyway | At Nano's level, stopped |
+|---|---|---|---|
+| 60 exercises | 42 right | 2 in 100 | 44 in 100 |
+| 120 | 88 right | 1 in 200 | 81 in 100 |
+
+It never stops early for success: Flash has to reach Qwen's 84.4% on all 225, and is compared with DeepSeek on the same exercises. Two exercises
+(`javascript/affine-cipher`, `javascript/resistor-color-trio`) cannot pass in the image for any model; they count against every model alike.
+
+At Nano's 10,300 tokens an exercise the first 60 are 620,000 tokens: five to six hours at 35 tok/s, a night. All 225 would be about 20 hours.
+
+State: the speed test's scripts passed a rehearsal on a CI VM with maya-nemochonk on the CPU. The quality trial has not been rehearsed.
