@@ -206,12 +206,13 @@ class CutWhileThinking(EveryModel):
         thought = "First the file, then its tests, then the caller of both of them, one after another."
         for model in ("deepseek", "deepseek, written"):
             front = self.fronts[model]
-            for path in (CHAT, MESSAGES):
-                for how in ("cut", "left"):
+            for path in (CHAT, MESSAGES, RESPONSES):
+                for how in ("cut", "left") if path != RESPONSES else ("cut",):   # (an item that never ended is none)
                     with self.subTest(model=model, path=path, how=how):
                         front.play(thought + "</think>Done.")
                         if how == "cut":
-                            _, raw, _ = front.post(path, {"messages": [ASKED], "tools": TOOLS[path], "stream": True, "max_tokens": 9})
+                            most, asks = ("max_output_tokens", "input") if path == RESPONSES else ("max_tokens", "messages")
+                            _, raw, _ = front.post(path, {asks: [ASKED], "tools": TOOLS[path], "stream": True, most: 9})
                         else:
                             front.engine.delay = 0.02
                             raw = self.leave_after(front, path, 7)
@@ -221,7 +222,7 @@ class CutWhileThinking(EveryModel):
                         self.assertNotIn("Done", shown)
                         front.play("ok")
                         after = front.prompt(path, [ASKED, *turn, {"role": "user", "content": "go on"}])
-                        kept = turn[0].get("reasoning_content") or turn[0]["content"][0]["thinking"]
+                        kept = turn[0].get("reasoning_content") or turn[0]["content"][0].get("thinking") or turn[0]["content"][0]["text"]
                         held = asked + front.engine.tok.encode(kept)
                         self.assertEqual(after[:len(held)], held)
 
@@ -235,6 +236,48 @@ class CutWhileThinking(EveryModel):
             while sum('"reasoning_content"' in x or "thinking_delta" in x for x in lines) < pieces:
                 lines.append(r.readline().decode())
         return "".join(lines)
+
+
+class SplitReply(EveryModel):
+    """/v1/responses gives a reply as items, and a conversation begun with another model may have reasoning between any two of them."""
+
+    @staticmethod
+    def thought(text):
+        return {"type": "reasoning", "summary": [], "content": [{"type": "reasoning_text", "text": text}]}
+
+    def test_a_reply_in_pieces_is_the_turn_chat_makes_of_it(self):
+        said, go = {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "Said."}]}, {"role": "user", "content": "go on"}
+        call = [{"type": "function_call", "call_id": f"c{n}", "name": "f", "arguments": '{"a": 1}'} for n in (1, 2)]
+        out = [{"type": "function_call_output", "call_id": f"c{n}", "output": "done"} for n in (1, 2)]
+        calls = [{**CALLS[0], "id": f"c{n}"} for n in (1, 2)]
+        results = [{**RESULT, "tool_call_id": f"c{n}"} for n in (1, 2)]
+        turn, t = {"role": "assistant", "content": ""}, self.thought
+        cases = (([t("WHY "), said, t("then"), call[0], out[0]], [{**turn, "content": "Said.", "reasoning_content": "WHY then", "tool_calls": calls[:1]}, results[0]]),
+                 ([t("WHY "), call[0], t("then"), call[1], *out], [{**turn, "reasoning_content": "WHY then", "tool_calls": calls}, *results]),
+                 ([said, t("WHY"), go], [{**turn, "content": "Said.", "reasoning_content": "WHY"}, go]),
+                 ([t("WHY"), go], [{**turn, "reasoning_content": "WHY"}, go]),
+                 ([call[0], t("WHY"), out[0]], [{**turn, "reasoning_content": "WHY", "tool_calls": calls[:1]}, results[0]]),
+                 ([t("WHY"), call[0], said, out[0]], [{**turn, "content": "Said.", "reasoning_content": "WHY", "tool_calls": calls[:1]}, results[0]]))
+        for front in self.each():
+            for items, messages in cases:
+                with self.subTest(messages=messages):
+                    want = front.text(CHAT, [ASKED, *messages])
+                    self.assertIn("WHY", want)
+                    self.assertEqual(front.text(RESPONSES, [ASKED, *items]), want)
+
+    def test_replies_with_something_between_them_stay_two(self):
+        for front in self.each():
+            text = front.text(RESPONSES, [ASKED, self.thought("WHY one"), {"role": "user", "content": "go on"}, self.thought("WHY two"), {"role": "assistant", "content": "Said."}, ASKED])
+            self.assertLess(text.index("WHY one"), text.index("go on"))
+            self.assertLess(text.index("go on"), text.index("WHY two"))
+
+    def test_thinking_at_the_very_end_is_left_out_and_said(self):
+        """No template goes on inside a thought: the model answers the last question anew."""
+        for front in self.each():
+            want = front.prompt(RESPONSES, [ASKED])
+            _, _, said = front.post(RESPONSES, {"input": [ASKED, self.thought("WHY")], "tools": TOOLS[RESPONSES]}, "ends/1")
+            self.assertEqual(front.engine.last_prompt, want)
+            self.assertIn("(nothing behind it at the end of the input; 127.0.0.1 ends/1)", said)
 
 
 class Unread(EveryModel):

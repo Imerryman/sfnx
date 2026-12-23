@@ -143,16 +143,15 @@ def input_messages(req: dict, past: past_reasoning.Past | None = None) -> list[d
         items = [{"type": "message", "role": "user", "content": items}]
     if not isinstance(items, list):
         raise ResponsesError("input must be a string or an array of input items", "input")
-    thinking = []                                    # reasoning waiting for the assistant turn it belongs to
-    open_turn = None                                 # the assistant message the next function_call joins
+    open_turn = None                                 # the assistant message that the items of one reply make
 
-    def turn(content=""):
+    def turn():
+        """A reply is one message, however its items are split: the templates write its reasoning, its text and its
+        calls in this order, and DeepSeek's and Nano's give a second message behind the first no opening of its own."""
         nonlocal open_turn
-        open_turn = {"role": "assistant", "content": content}
-        if thinking:
-            open_turn["reasoning_content"] = "".join(thinking)
-            thinking.clear()
-        messages.append(open_turn)
+        if open_turn is None:
+            open_turn = {"role": "assistant", "content": ""}
+            messages.append(open_turn)
         return open_turn
 
     for i, item in enumerate(items):
@@ -166,18 +165,15 @@ def input_messages(req: dict, past: past_reasoning.Past | None = None) -> list[d
                 raise ResponsesError(f"unknown message role {role!r}", param + ".role")
             content = _content(item.get("content"), param + ".content")
             if role == "assistant":
-                turn(content if isinstance(content, str) else "".join(
-                    p.get("text", "") for p in content if p.get("type") == "text"))
+                turn()["content"] += content if isinstance(content, str) else "".join(
+                    p.get("text", "") for p in content if p.get("type") == "text")
             else:
                 open_turn = None
-                thinking.clear()
                 messages.append({"role": "system" if role == "developer" else role, "content": content})
         elif kind == "reasoning":
             text = _reasoning_text(item, param, past)
             if text:
-                if open_turn is not None and (open_turn.get("tool_calls") or open_turn["content"]):
-                    open_turn = None                 # thinking starts a new model turn
-                thinking.append(text)
+                turn()["reasoning_content"] = turn().get("reasoning_content", "") + text
         elif kind in ("function_call", "custom_tool_call"):
             name = item.get("name")
             if not isinstance(name, str) or not name:
@@ -188,13 +184,11 @@ def input_messages(req: dict, past: past_reasoning.Past | None = None) -> list[d
                 args = _arguments(item.get("arguments"), param + ".arguments")
             else:
                 args = {"input": item.get("input") if isinstance(item.get("input"), str) else ""}
-            target = open_turn if open_turn is not None and not thinking else turn()
-            target.setdefault("tool_calls", []).append({"function": {"name": name, "arguments": args},
+            turn().setdefault("tool_calls", []).append({"function": {"name": name, "arguments": args},
                                                         "_call_id": item.get("call_id")})
         elif kind in ("function_call_output", "custom_tool_call_output"):
             messages.append({"role": "tool", "content": _tool_output(item, param), "_call_id": item.get("call_id")})
             open_turn = None
-            thinking.clear()
         elif kind == "additional_tools":
             continue                                 # #782 (Codex): tools the client adds as an input item; see request_tools
         elif kind == "item_reference":
@@ -203,6 +197,9 @@ def input_messages(req: dict, past: past_reasoning.Past | None = None) -> list[d
         else:
             raise ResponsesError(f"input items of type {kind!r} are not supported", param + ".type",
                                  "unsupported_parameter")
+    if open_turn is not None and open_turn.keys() == {"role", "content", "reasoning_content"} and not open_turn["content"]:
+        messages.pop()                               # thinking and nothing behind it: the model begins its turn anew
+        past_reasoning.nothing_in(["nothing behind it at the end of the input"], past)
     _order_tool_results(messages)
     # leading system/developer messages (Codex: instructions, then its developer message) become one system message
     # at the start; later ones become user messages in place, as on the chat path
