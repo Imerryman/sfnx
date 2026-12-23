@@ -10,6 +10,10 @@
 //                                             windows with one draft corrupted: the output must be gen's
 // fnx_run MODEL.gguf logits PROMPT.bin CONT.lgr T OUT.lgr  the prompt, then CONT.lgr's steps in windows of T: top-64s
 //                                             (more of the four after them: each prompt on a lane of its own, FNX_LANES)
+// fnx_run MODEL.gguf kld BASE.kld [PIECES [T [OUT.tsv [BOS]]]]  how far the engine is from the unquantized model (tools/kld_base.hpp):
+//                                             the first half of each piece of the base's text read as a prompt (FNX_PREFILL=0: in
+//                                             windows), the rest forced through windows of T rows (3); a line a row to OUT.tsv
+//                                             (tools/kld_compare.py). BOS: the token each piece began with, where a model wants one
 // fnx_run MODEL.gguf lanes_greedy REF.bin L N  L lanes decoding together (a row a lane) give each lane's greedy tokens alone
 // fnx_run MODEL.gguf lanes_decode DRAFT N RUN [RUN...]   each RUN (comma-separated prompts, a lane each) decoding its
 //                                             lanes together through batched windows with drafts, as the lab's bdecode,
@@ -40,6 +44,7 @@
 #include <memory>
 #include <atomic>
 #include <array>
+#include <future>
 #include <chrono>
 #include <deque>
 #include <fstream>
@@ -76,6 +81,7 @@ namespace fnx::ds41 { bool pool_has(Runtime&, int layer, int expert); }   // ds4
 #endif
 #include "batch_check.hpp"
 #include "lanes_decode_report.hpp"
+#include "kld_base.hpp"
 #include "ref_tokens.hpp"
 #include "../src/env.hpp"
 
@@ -221,6 +227,55 @@ static int run_logits(fnx::Model& m, fnx::Engine& e, const char* prompt_path, co
         return 1;
     }
     std::fprintf(stderr, "logits: %d prompt tokens, %d steps in windows of %d\n", np, written, T);
+    return 0;
+}
+
+// mode kld: the base's text piece by piece, every scored position's logits against its row
+static int run_kld(fnx::Model& m, fnx::Engine& e, int argc, char** argv) {
+    const kld::Base base(argv[3]);
+    const int vocab = m.cards[fnx::NCARD - 1].v1, pieces = argc > 4 ? std::min(std::atoi(argv[4]), base.n_chunk) : base.n_chunk;
+    const int T = argc > 5 ? std::atoi(argv[5]) : 3, bos = argc > 7 ? std::atoi(argv[7]) : -1, half = base.first();
+    if (pieces < 1 || T < 1 || T > fnx::MAXT) { std::fprintf(stderr, "kld: PIECES from 1, T: 1..%d\n", fnx::MAXT); return 2; }
+    if (base.n_ctx > e.max_ctx() || bos >= vocab) { std::fprintf(stderr, "kld: pieces of %d tokens (FNX_MAX_CTX), BOS below %d\n", base.n_ctx, vocab); return 2; }
+    if (vocab != base.n_vocab) { std::fprintf(stderr, "kld: a vocabulary of %d in the base, %d here\n", base.n_vocab, vocab); return 2; }
+    std::FILE* out = argc > 6 && std::strcmp(argv[6], "-") ? std::fopen(argv[6], "wb") : nullptr;
+    if (argc > 6 && std::strcmp(argv[6], "-") && !out) { std::perror(argv[6]); return 1; }
+    if (out) std::fputs("# piece row kld nll nll_base same_top\n", out);
+    const bool prefill = fnx::env_int("FNX_PREFILL", 1) != 0;
+    const auto t0 = std::chrono::steady_clock::now();
+    std::vector<std::vector<kld::Score>> scores((size_t) pieces);
+    for (int c = 0; c < pieces; ++c) {
+        std::vector<int> text = base.piece(c);
+        if (bos >= 0) text[0] = bos;
+        e.reset();
+        if (prefill) e.prefill(std::vector<int>(text.begin(), text.begin() + half), text[(size_t) half]);
+        else
+            for (int i = 0; i < half; i += fnx::MAXT) e.window(std::vector<int>(text.begin() + i, text.begin() + std::min(half, i + fnx::MAXT)));
+        std::vector<std::future<kld::Score>> rows;   // scored beside the windows, some 5 ms a row and core
+        for (int r = 0; r < base.rows(); r += T) {
+            const std::vector<int> w(text.begin() + half + r, text.begin() + half + std::min(base.rows(), r + T));
+            e.window(w);
+            const auto logits = std::make_shared<const std::vector<float>>(e.last_logits((int) w.size()));
+            for (int j = 0; j < (int) w.size(); ++j)
+                rows.push_back(std::async(std::launch::async, [&base, logits, vocab, c, at = r + j, j, next = text[(size_t) (half + r + j + 1)]] {
+                    return kld::score(base.row(c, at), logits->data() + (size_t) j * vocab, vocab, next);
+                }));
+        }
+        for (auto& s : rows) scores[(size_t) c].push_back(s.get());
+        for (size_t r = 0; out && r < scores[(size_t) c].size(); ++r) {
+            const kld::Score& s = scores[(size_t) c][r];
+            std::fprintf(out, "%d %zu %.8g %.8g %.8g %d\n", c, r, s.kld, s.nll, s.nll_base, (int) s.same_top);
+        }
+        if (c % 10 == 9 || c + 1 == pieces) {
+            const kld::Summary a = kld::summary(std::vector<std::vector<kld::Score>>(scores.begin(), scores.begin() + c + 1));
+            std::printf("kld: %d pieces, %zu rows in windows of %d: KL %.5f +- %.5f from piece to piece (median %.5f, p99 %.4f), the same likeliest token %.2f%%, "
+                        "perplexity %.4f against the base's %.4f; %.0f s\n",
+                        c + 1, a.rows, T, a.kld, a.kld_err, a.median, a.p99, a.same_top, a.ppl, a.ppl_base,
+                        std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
+            std::fflush(stdout);
+        }
+    }
+    if (out && (std::ferror(out) | std::fclose(out))) { std::fprintf(stderr, "kld: %s: a write failed\n", argv[6]); return 1; }
     return 0;
 }
 
@@ -1084,7 +1139,7 @@ static bool args_ok(int argc, char** argv) {
     const std::string mode = argc >= 3 ? argv[2] : "";
     const bool plain = mode == "check" || mode == "gen" || mode == "rows" || mode == "bench" || mode == "bench_step" || mode == "mtp" ||
                        mode == "spec" || mode == "logits" || mode == "lanes_greedy" || mode == "prompt" || mode == "lanes_decode" || mode == "ahead" ||
-                       mode == "arena" || mode == "stopped" || mode == "park" || mode == "drop";
+                       mode == "arena" || mode == "stopped" || mode == "park" || mode == "drop" || mode == "kld";
 #if FNX_NANO || FNX_DS41
     // the lab modes read Flash-Next's prompts, draft vocabulary, stop tokens and references
     if (lab_mode(mode) && mode != "compare") {
@@ -1115,6 +1170,7 @@ static bool args_ok(int argc, char** argv) {
 #if FNX_DS41 && !defined(FNX_LAB_LIB)
                "  lanes_decode_sequence lookup,block[,lookup...] N RUN (DS41, FNX_DSPARK=GGUF, FNX_TIER_ADMIT=0)\n"
 #endif
+               "  kld BASE.kld [PIECES [T [OUT.tsv [BOS]]]]\n"
                "  exact [NAME] | read N [N...] | decode [N] [K] [LK] [SAMPLES] | bdecode [LANES] [N] [PROMPTS] | cache2 | batch [GEN] | compare REF.lgr OTHER.lgr\n",
                stderr);
     return false;
@@ -1999,6 +2055,7 @@ extern "C" int fnx_run_cmd(fnx::Model* model, int argc, char** argv) {
         }
         return 0;
     }
+    if (mode == "kld") return run_kld(m, e, argc, argv);
     if (mode == "mtp") {
         if (argc < 7) { std::fprintf(stderr, "mtp needs RT_DIR REF.bin N K\n"); return 2; }
         const fnx::Mtp& mtp = *mtp_mode;

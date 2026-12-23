@@ -332,6 +332,10 @@ bin/split_plan: tools/split_plan.cpp src/ff_split.hpp src/ff_split_gguf.hpp src/
 	mkdir -p bin && g++-14 -O2 -std=c++17 -Wall $(CPU_DEFS) -o $@ tools/split_plan.cpp src/gguf.cpp
 bin/kv_capacity: tools/kv_capacity.cpp src/kv_capacity.hpp src/kernels.hpp src/model.hpp src/card_split.hpp build/ncard build/model
 	mkdir -p bin && g++-14 -O2 -std=c++17 -Wall -I$(CUDA)/include $(CPU_DEFS) -o $@ tools/kv_capacity.cpp
+# the reader of a divergence base (fnx_run kld): the unquantized model's probabilities as llama.cpp writes them
+bin/kld_base_test: tools/kld_base_test.cpp tools/kld_base.hpp
+	mkdir -p bin && g++-14 -O2 -std=c++17 -Wall -o $@ tools/kld_base_test.cpp
+test-bin: bin/kld_base_test
 bin/kv_layout_test: tools/kv_layout_test.cpp src/kv_capacity.hpp src/kernels.hpp src/model.hpp src/card_split.hpp build/ncard build/model
 	mkdir -p bin && g++-14 -O2 -std=c++17 -Wall -I$(CUDA)/include $(CPU_DEFS) -o $@ tools/kv_layout_test.cpp
 # the tables a batched window's graph finds its lanes by, for every model that runs in stages: no address in them without room behind it

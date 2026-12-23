@@ -117,6 +117,8 @@ jobs:
       - run: bin/kv_layout_test
       - run: bin/lane_tables_test   # a window in stages: every address its kernels follow to the lanes has something behind it
       - run: bin/graph_capture_test   # and its graph on every card: whatever fails, nothing records on or is left without an owner
+      - run: bin/kld_base_test   # the reader of a divergence base (fnx_run kld)
+        if: matrix.model != 'nano' && matrix.model != 'ds41'
       - run: bin/sfnx_input_test
       - run: bin/batch_plan_test
         if: matrix.model != 'nano' && (matrix.model != 'ds41' || matrix.ncard == 6)
