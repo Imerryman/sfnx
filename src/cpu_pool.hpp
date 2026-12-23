@@ -293,6 +293,7 @@ void exp(const float* x, float* y, int n);                                      
 void act(Act a, float lim, const float* g, const float* u, float* h, int n);        // n a multiple of 8
 void quant32(const float* h, int8_t* q, float* d, int32_t* c);                      // one h block
 void prep_row(const uint8_t* q81, int kb, float* d, int32_t* c);                    // one q8_1 row's scales, -12 x sums
+const iq::Tabs& iq_tabs();                                                          // ggml's grids, which the pool is built with
 }  // namespace kern
 
 }  // namespace fnx::cpu

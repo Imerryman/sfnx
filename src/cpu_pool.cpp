@@ -1252,6 +1252,7 @@ void act(Act a, float lim, const float* g, const float* u, float* h, int n) {
 }
 void quant32(const float* h, int8_t* q, float* d, int32_t* c) { mx::quant32(h, q, d, c); }
 void prep_row(const uint8_t* q81, int kb, float* d, int32_t* c) { mx::prep_row(q81, kb, d, c); }
+const iq::Tabs& iq_tabs() { return iq::ggml_tabs(); }
 }  // namespace kern
 
 }  // namespace fnx::cpu

@@ -50,7 +50,6 @@
 #include "../src/ds41_cold_alloc.hpp"
 #include "../src/ds41_tier_report.hpp"
 #include "../src/ds41_phase_report.hpp"
-#include "../src/iq_tabs.hpp"
 #include "../src/numa_arena.hpp"
 
 // ggml-quants.c at $LLAMA (llama.cpp a37cc46), compiled from its source (the Makefile): ggml's own MXFP4
@@ -58,19 +57,19 @@
 // dequantize_row_mxfp4, which needs none of them, so they stop the test if they are ever reached
 extern "C" {
 void dequantize_row_mxfp4(const void* x, float* y, int64_t k);
-void ggml_abort(const char* file, int line, const char*, ...) {   // (ggml.h declares these)
+[[noreturn]] void ggml_abort(const char* file, int line, const char*, ...) {
     std::fprintf(stderr, "cpu_pool_test: ggml_abort at %s:%d\n", file, line);
     std::abort();
 }
-size_t ggml_row_size(ggml_type, int64_t) {
+[[noreturn]] size_t ggml_row_size(int, int64_t) {
     std::fprintf(stderr, "cpu_pool_test: ggml_row_size reached\n");
     std::abort();
 }
-const char* ggml_type_name(ggml_type) {
+[[noreturn]] const char* ggml_type_name(int) {
     std::fprintf(stderr, "cpu_pool_test: ggml_type_name reached\n");
     std::abort();
 }
-size_t ggml_type_size(ggml_type) {
+[[noreturn]] size_t ggml_type_size(int) {
     std::fprintf(stderr, "cpu_pool_test: ggml_type_size reached\n");
     std::abort();
 }
@@ -577,7 +576,7 @@ Out reference(const Model& M, const NumaArena& A, const TB& b) {
     const size_t qr = (size_t) M.s.kb() * 36;
     if (!M.kinds.empty())
         o.mask = ref::batch_of(M.s.n_out, A.parts(), b.ent.data(), (int) b.ent.size(), out, no, [&](int p, int i, int t, float* y) {
-            ref::iq_expert_part(M.s, M.kinds[(size_t) b.layer], M.lim, ex[(size_t) i], b.xq.data() + (size_t) t * qr, b0[p], b1[p], iq::ggml_tabs(), y);
+            ref::iq_expert_part(M.s, M.kinds[(size_t) b.layer], M.lim, ex[(size_t) i], b.xq.data() + (size_t) t * qr, b0[p], b1[p], kern::iq_tabs(), y);
         });
     else o.mask = ref::batch(M.s, M.lim, A.parts(), b0, b1, b.xq.data(), qr, b.ent.data(), (int) b.ent.size(), ex.data(), out, no);
     return o;

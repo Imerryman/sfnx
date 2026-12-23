@@ -210,7 +210,7 @@ void gate_up(Kind k, Of of, int cols, Rng& g) {
     iq::pack_gu(k, M.m.data(), cols, unit.data());
     const size_t band = iq::band_bytes(k, cols);
     for (int n : COUNTS)
-        for (int from = 0; from + n <= T; from += n == 1 ? 1 : T)   // (one row: each of them)
+        for (int from = 0; from + n <= T; from += n <= 2 ? n : T)   // (one and two rows have kernels of their own: with every row)
             for (int b = 0; b < 4; ++b) {
                 iqk::Rows S;
                 for (int t = 0; t < n; ++t) S.q[t] = R.q[from + t], S.u[t] = R.u[from + t], S.c[t] = R.c[from + t], S.d[t] = R.d[from + t];
@@ -256,7 +256,7 @@ void down(Kind k, Of of, int rows, int ff, Rng& g) {
                 want[(size_t) t * rows + r] = acc;
             }
         for (int n : COUNTS)
-            for (int from = 0; from + n <= T; from += n == 1 ? 1 : T) {
+            for (int from = 0; from + n <= T; from += n <= 2 ? n : T) {
                 const int ng = n % 3 == 0 ? 1 : n % 3 == 1 ? 5 : rows / 8, g0 = ng == rows / 8 ? 0 : below(g, rows / 8 - ng + 1);
                 iqk::Rows S;
                 std::vector<float> y((size_t) n * ng * 8);
@@ -352,7 +352,7 @@ void speed() {
         if (k == Kind::MXFP4)
             for (size_t i = 0; i < 2 << 20; ++i)
                 if (i % 136 < 8) mem[i] = (uint8_t) (118 + mem[i] % 6);
-        const size_t band = iq::band_bytes(k, COLS), unit = iq::dn_unit(k, NG * 8) + 192;
+        const size_t band = iq::band_bytes(k, COLS), unit = k == Kind::MXFP4 ? (NG + 1) * 136 : iq::dn_unit(k, NG * 8) + 192;   // (MXFP4: a scale every 136 bytes)
         if (k != Kind::MXFP4)   // d's of a trained size
             for (int b = 0; b < 4; ++b)
                 for (int i = 0; i < KB; ++i) {

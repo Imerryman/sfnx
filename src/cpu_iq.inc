@@ -5,11 +5,11 @@
 // A STEP is a row-unit of each of eight rows: 64 bytes of A and what the kind keeps in R. A 32-bit lane is a row throughout: vector e (0 .. 7)
 // has values 4 e .. 4 e + 3 of the rows and meets these four activations in every lane, so a row's sum never leaves its lane.
 //
-// The grids come by vpgatherdd, eight entries in about 7 cycles on Broadwell (as 4- and 8-byte loads by general registers, four ways: 8 to 9).
+// The grids come by vpgatherdd, eight entries in about 7 cycles on Broadwell (loads by index from general registers, three ways of them: 8 to 9).
 // IQ2's entries are kept as eight 4-bit codes, so that one gather brings two vectors, and a code takes its sign by xor (IQ2_CODE). IQ3's are
-// four bytes, and their signs go to the activations (vpsignb) or, for several rows, to the weights once.
+// four bytes, and their signs go to the activations (vpsignb) or, from three rows on, to the weights once.
 //
-// vpmaddubsw wants one side unsigned: the weights + 43 (IQ2, one row; what that adds is taken off, Rows::c), IQ3's grid values, or for several
+// vpmaddubsw wants one side unsigned: the weights + 43 (IQ2, one or two rows; what that adds is taken off, Rows::c), IQ3's grid values, or for more
 // rows the activations + 128 (what that adds depends on the weights alone: Step::k). The 16-bit sums are then exact for activations of
 // -127 .. 127, and as many products are added in 16 bits as the grids' largest pairs allow before vpmaddwd widens them and multiplies by 2 s + 1:
 //   IQ2      three, 3 x 86 x 127 = 32766;   IQ3_XXS  four of its grid halved, 4 x 57 x 127 = 28956;   IQ3_S  all eight, 8 x 30 x 127 = 30480
@@ -192,40 +192,48 @@ template <int bias> IQ_FN V values_of(V codes) {
     return _mm256_shuffle_epi8(_mm256_load_si256((const V*) v.at), codes);
 }
 
-// ---------------------------------------------------------------- one row of activations against a step
-// its sums, one a lane. x(e): activations 4 e .. 4 e + 3 in every lane; c(g): 43 times those of group g (IQ2)
-template <Kind K, class X, class C> IQ_FN V one(const int32_t* grid, const uint8_t* a, const uint8_t* rest, X&& x, C&& c) {
+// ---------------------------------------------------------------- a step against one or two rows of activations
+// its sums, one a lane, in u[t] for row t; nothing of the step is stored. x(t, e): row t's activations 4 e .. 4 e + 3 in every lane; c(t, g): 43
+// times its activations of group g (IQ2)
+template <Kind K, int NT, class X, class C> IQ_FN void few(const int32_t* grid, const uint8_t* a, const uint8_t* rest, X&& x, C&& c, V* u) {
     using G = Groups<K>;
     const Fields8<K> f(a, rest);
-    V p[G::N];
-    const auto add = [&](auto E_, V m) __attribute__((always_inline)) {
+    V p[NT][G::N];
+    const auto add = [&](auto E_, auto&& product) __attribute__((always_inline)) {   // product(t): vector e's with row t
         constexpr int e = E_, g = G::of(e);
-        if constexpr (e == G::first(g)) p[g] = m;
-        else p[g] = _mm256_add_epi16(p[g], m);
+        times<NT>(IQ_EACH {
+            constexpr int t = I_;
+            if constexpr (e == G::first(g)) p[t][g] = product(I_);
+            else p[t][g] = _mm256_add_epi16(p[t][g], product(I_));
+        });
     };
     times<4>(IQ_EACH {
         constexpr int i = I_;
         constexpr std::integral_constant<int, 2 * i> e0{};
         constexpr std::integral_constant<int, 2 * i + 1> e1{};
         if constexpr (iq::grid8(K)) {
-            const V w = signed_codes<i>(f, grid);
-            add(e0, _mm256_maddubs_epi16(values_of<43>(low_codes(w)), x(e0)));
-            add(e1, _mm256_maddubs_epi16(values_of<43>(high_codes(w)), x(e1)));
+            const V w = signed_codes<i>(f, grid), w0 = values_of<43>(low_codes(w)), w1 = values_of<43>(high_codes(w));
+            add(e0, [&](auto T_) __attribute__((always_inline)) { return _mm256_maddubs_epi16(w0, x(T_, e0)); });
+            add(e1, [&](auto T_) __attribute__((always_inline)) { return _mm256_maddubs_epi16(w1, x(T_, e1)); });
         } else {
             const V s = f.template signs<i>();
-            add(e0, _mm256_maddubs_epi16(f.template entry<2 * i>(grid), _mm256_sign_epi8(x(e0), control<false>(s))));
-            add(e1, _mm256_maddubs_epi16(f.template entry<2 * i + 1>(grid), _mm256_sign_epi8(x(e1), control<true>(s))));
+            const V w0 = f.template entry<2 * i>(grid), s0 = control<false>(s);
+            add(e0, [&](auto T_) __attribute__((always_inline)) { return _mm256_maddubs_epi16(w0, _mm256_sign_epi8(x(T_, e0), s0)); });
+            const V w1 = f.template entry<2 * i + 1>(grid), s1 = control<true>(s);
+            add(e1, [&](auto T_) __attribute__((always_inline)) { return _mm256_maddubs_epi16(w1, _mm256_sign_epi8(x(T_, e1), s1)); });
         }
     });
-    V u = _mm256_setzero_si256();
-    times<G::N>(IQ_EACH {
-        constexpr int g = I_;
-        V q = p[g];
-        if constexpr (iq::grid8(K)) q = _mm256_sub_epi16(q, c(I_));
-        const V wide = _mm256_madd_epi16(q, f.template scale<G::half(g)>());
-        u = g ? _mm256_add_epi32(u, wide) : wide;
+    const V s0 = f.template scale<0>(), s1 = f.template scale<1>();
+    times<NT>([&](auto T_) __attribute__((always_inline)) {
+        constexpr int t = T_;
+        times<G::N>(IQ_EACH {
+            constexpr int g = I_;
+            V q = p[t][g];
+            if constexpr (iq::grid8(K)) q = _mm256_sub_epi16(q, c(T_, I_));
+            const V wide = _mm256_madd_epi16(q, G::half(g) ? s1 : s0);
+            u[t] = g ? _mm256_add_epi32(u[t], wide) : wide;
+        });
     });
-    return u;
 }
 
 // ---------------------------------------------------------------- several rows: a step decoded once
@@ -287,8 +295,8 @@ template <Kind K, class X> IQ_FN V sums(const Step& S, X&& x) {
 }
 
 // ---------------------------------------------------------------- activations
-// a call's rows, blocks of 32 values one after another, none below -127: q as they are, u + 128, d the blocks' scales; c, for one row of
-// IQ2's gate or up: four lanes a block, 43 times what each group of products has of the activations
+// a call's rows, blocks of 32 values one after another, none below -127: q as they are, u + 128, d the blocks' scales; c, for one or two
+// rows of IQ2's gate or up: four lanes a block, 43 times what each group of products has of the activations
 struct Rows {
     const int8_t* q[MB_ENT_ROWS];
     const uint8_t* u[MB_ENT_ROWS];
@@ -342,26 +350,27 @@ template <Kind K> void rows8(const Grids& T, const uint8_t* band, int cols, cons
         }
         return p;
     };
-    if (n == 1) {
+    const auto in_registers = [&](auto T_) __attribute__((always_inline)) {
+        constexpr int NT = T_;
         const uint8_t *a = band, *r = band + at_r;
-        const int8_t* q = x.q[0];
-        const int32_t* c = x.c[0];
-        const float* e = x.d[0];
-        __m256 acc = _mm256_setzero_ps();
-        for (int b = 0; b < nb; ++b) {
+        __m256 acc[NT];
+        times<NT>(IQ_EACH { acc[I_] = _mm256_setzero_ps(); });
+        for (int b = 0, k = 0; b < nb; ++b) {
             const __m256 D = scales_of(K, band + at_d + (size_t) b * iq::D_BYTES);
             auto to = ahead(b);
-            for (int s = 0; s < S; ++s, a += iq::A_BYTES, r += RB, to.a += iq::A_BYTES, to.r += RB, q += 32, ++e) {
+            for (int s = 0; s < S; ++s, ++k, a += iq::A_BYTES, r += RB, to.a += iq::A_BYTES, to.r += RB) {
                 ask(to.a);
                 if constexpr (RB > 0) ask(to.r);
-                const V u = one<K>(grid, a, r, IQ_OF { return four(q + 4 * E_); }, IQ_OF { return four(c + E_); });
-                acc = _mm256_fmadd_ps(_mm256_cvtepi32_ps(u), _mm256_mul_ps(D, _mm256_broadcast_ss(e)), acc);
-                if constexpr (iq::grid8(K)) c += 4;
+                V u[NT];
+                few<K, NT>(grid, a, r, [&](auto t, auto e) __attribute__((always_inline)) { return four(x.q[t] + 32 * (size_t) k + 4 * e); },
+                           [&](auto t, auto g) __attribute__((always_inline)) { return four(x.c[t] + 4 * (size_t) k + g); }, u);
+                times<NT>(IQ_EACH { acc[I_] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(u[I_]), _mm256_mul_ps(D, _mm256_broadcast_ss(x.d[I_] + k)), acc[I_]); });
             }
         }
-        _mm256_storeu_ps(y[0], acc);
-        return;
-    }
+        times<NT>(IQ_EACH { _mm256_storeu_ps(y[I_], acc[I_]); });
+    };
+    if (n == 1) return in_registers(std::integral_constant<int, 1>{});
+    if (n == 2) return in_registers(std::integral_constant<int, 2>{});
     __m256 acc[MB_ENT_ROWS];
     for (int t = 0; t < n; ++t) acc[t] = _mm256_setzero_ps();
     Step st[S];
@@ -377,10 +386,12 @@ template <Kind K> void rows8(const Grids& T, const uint8_t* band, int cols, cons
         for (int t = 0; t < n; ++t) {
             const uint8_t* u = x.u[t] + (size_t) b * iq::BLOCK;
             const float* e = x.d[t] + (size_t) b * S;
+            const Step* w = st;
+            asm volatile("" : "+r"(w) : : "memory");   // (seen through, the block's 88 vectors are loaded before this loop and copied, as no register is left)
             __m256 sum = acc[t];
             times<S>(IQ_EACH {
                 constexpr int s = I_;
-                const V v = sums<K>(st[s], IQ_OF { return four(u + 32 * s + 4 * E_); });
+                const V v = sums<K>(w[s], IQ_OF { return four(u + 32 * s + 4 * E_); });
                 sum = _mm256_fmadd_ps(_mm256_cvtepi32_ps(v), _mm256_mul_ps(D, _mm256_broadcast_ss(e + s)), sum);
             });
             acc[t] = sum;
@@ -410,27 +421,35 @@ template <Kind K> void band8(const Grids& T, const Down& w, int nb, int ng, cons
         const size_t on = pf > 0 && b + 1 < nb ? w.block : 0;
         if (on && (w.fb0 + b + 1) % 8 == 0)
             for (int g = 0; g < ng; g += 4) ask(d + w.dblock + (size_t) g * iq::D_BYTES);
-        if (n == 1) {
-            const V q = no_128(_mm256_loadu_si256((const V*) (x.q[0] + (size_t) b * 32)));
-            alignas(32) int32_t v[8];
-            _mm256_store_si256((V*) v, q);
-            V xs[8], cs[4];
-            for (int e = 0; e < 8; ++e) xs[e] = _mm256_set1_epi32(v[e]);
-            if constexpr (iq::grid8(K)) {
-                alignas(16) int32_t c[4];
-                _mm_store_si128((__m128i*) c, excess<K>(q));
-                for (int g = 0; g < 4; ++g) cs[g] = _mm256_set1_epi32(c[g]);
+        const auto in_registers = [&](auto T_) __attribute__((always_inline)) {
+            constexpr int NT = T_;
+            V xs[NT][8], cs[NT][4];   // the FF block's activations are the same for every eight rows
+            for (int t = 0; t < NT; ++t) {
+                const V q = no_128(_mm256_loadu_si256((const V*) (x.q[t] + (size_t) b * 32)));
+                alignas(32) int32_t v[8];
+                _mm256_store_si256((V*) v, q);
+                for (int e = 0; e < 8; ++e) xs[t][e] = _mm256_set1_epi32(v[e]);
+                if constexpr (iq::grid8(K)) {
+                    alignas(16) int32_t c[4];
+                    _mm_store_si128((__m128i*) c, excess<K>(q));
+                    for (int g = 0; g < 4; ++g) cs[t][g] = _mm256_set1_epi32(c[g]);
+                }
             }
-            const __m256 e = _mm256_broadcast_ss(x.d[0] + b);
             for (int g = 0; g < ng; ++g) {
                 ask(a + on + (size_t) g * iq::A_BYTES);
                 if constexpr (RB > 0) ask(r + on + (size_t) g * RB);
-                const V u = one<K>(grid, a + (size_t) g * iq::A_BYTES, r + (size_t) g * RB, IQ_OF { return xs[E_]; }, IQ_OF { return cs[E_]; });
-                float* o = out[0] + (size_t) g * 8;
-                _mm256_storeu_ps(o, _mm256_fmadd_ps(_mm256_cvtepi32_ps(u), _mm256_mul_ps(scales_of(K, d + (size_t) g * iq::D_BYTES), e), _mm256_loadu_ps(o)));
+                V u[NT];
+                few<K, NT>(grid, a + (size_t) g * iq::A_BYTES, r + (size_t) g * RB, [&](auto t, auto e) __attribute__((always_inline)) { return xs[t][e]; },
+                           [&](auto t, auto g_) __attribute__((always_inline)) { return cs[t][g_]; }, u);
+                const __m256 D = scales_of(K, d + (size_t) g * iq::D_BYTES);
+                times<NT>(IQ_EACH {
+                    float* o = out[I_] + (size_t) g * 8;
+                    _mm256_storeu_ps(o, _mm256_fmadd_ps(_mm256_cvtepi32_ps(u[I_]), _mm256_mul_ps(D, _mm256_broadcast_ss(x.d[I_] + b)), _mm256_loadu_ps(o)));
+                });
             }
-            continue;
-        }
+        };
+        if (n == 1) { in_registers(std::integral_constant<int, 1>{}); continue; }
+        if (n == 2) { in_registers(std::integral_constant<int, 2>{}); continue; }
         alignas(32) int32_t us[MB_ENT_ROWS][8];
         for (int t = 0; t < n; ++t)
             _mm256_store_si256((V*) us[t], _mm256_xor_si256(no_128(_mm256_loadu_si256((const V*) (x.q[t] + (size_t) b * 32))), _mm256_set1_epi8(-128)));
