@@ -1181,13 +1181,21 @@ void test_prompt_width() {
     // what window graphs take of a card at 9.2 MiB each: one a row count fits in the 1,024 the default leaves, with the moving experts' 180; four of each
     // size, for one lane and for several, do not (a server died of the 80th)
     unsetenv("FNX_DS41_GRAPH_BY_ROWS");
-    expect(graph_by_rows_option() && graph_room_mib(true, 4) + 180 < 1024 && graph_room_mib(true, 4) >= 90 + 32 * 9.2 && graph_room_mib(false, 4) >= 90 + 136 * 9.2 &&
+    unsetenv("FNX_GRAPH_SLOTS");
+    expect(graph_by_rows_option(2) && graph_room_mib(true, 4) + 180 < 1024 && graph_room_mib(true, 4) >= 90 + 32 * 9.2 && graph_room_mib(false, 4) >= 90 + 136 * 9.2 &&
                graph_room_mib(false, 1) < graph_room_mib(false, 4) && graph_room_mib(true, 1) == graph_room_mib(true, 4), "room for the graphs");
     setenv("FNX_DS41_GRAPH_BY_ROWS", "0", 1);
-    expect(!graph_by_rows_option(), "a graph a split when asked for");
+    expect(!graph_by_rows_option(2), "a graph a split when asked for");
     setenv("FNX_DS41_GRAPH_BY_ROWS", "2", 1);
-    refuse([] { graph_by_rows_option(); });
+    refuse([] { graph_by_rows_option(2); });
     unsetenv("FNX_DS41_GRAPH_BY_ROWS");
+    // two windows of one size in flight need two graphs of it: the second launch would find none
+    setenv("FNX_GRAPH_SLOTS", "1", 1);
+    refuse([] { graph_by_rows_option(2); });
+    expect(graph_by_rows_option(1), "one graph a size for one window at a time");
+    setenv("FNX_GRAPH_SLOTS", "2", 1);
+    expect(graph_by_rows_option(2), "two for two");
+    unsetenv("FNX_GRAPH_SLOTS");
     bulk_plan();
     host_threads();
     busy_log();

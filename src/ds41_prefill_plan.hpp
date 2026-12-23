@@ -37,9 +37,13 @@ inline int read_room(int pos, size_t rows, int context) { return int(std::min<si
 // FNX_DS41_GRAPH_BY_ROWS there is one for each of the 16 row counts and two slots, recorded as the engine starts, and a few for the prompt
 // windows of 32 rows. Without, one is recorded whenever a window's lanes and row counts first come up, and FNX_GRAPH_SLOTS are kept for each of the 17
 // sizes, for one lane and for several: a server with 1,024 MiB to spare died of the 80th. The driver takes 90 MiB beside them.
-inline bool graph_by_rows_option() {
+// windows: as many as can be in flight at once, each with the graphs of its own slot (FNX_STAGE_SLOTS).
+inline bool graph_by_rows_option(int windows) {
     const auto on = env_int("FNX_DS41_GRAPH_BY_ROWS", 1);
     if (on != 0 && on != 1) throw std::runtime_error("FNX_DS41_GRAPH_BY_ROWS: 0 or 1");
+    if (on && env_int("FNX_GRAPH_SLOTS", windows) < windows)
+        throw std::runtime_error("FNX_GRAPH_SLOTS: FNX_DS41_GRAPH_BY_ROWS=1 has a graph of each size for each of the " + std::to_string(windows) + " windows FNX_STAGE_SLOTS allows at once: " +
+                                 std::to_string(windows) + " or more");
     return on == 1;
 }
 inline int graph_room_mib(bool by_rows, int graph_slots) {
