@@ -34,7 +34,7 @@ override ARCH := $(strip $(ARCH))
 $(if $(word 2,$(ARCH)),$(error ARCH: one value, not '$(ARCH)'))
 $(if $(filter 75,$(ARCH)),$(error ARCH: 75 (Turing) gives a block 64 KB of shared memory, and the prompt path's recurrent kernel takes ~73 KB))
 $(if $(filter 70 80 86 89 90 100 120,$(ARCH)),,$(error ARCH: 70 (V100), 86 (RTX 3090), or 80, 89, 90, 100, 120 (build, never run); not '$(ARCH)'))
-ref: ref/fnx_ref ref/fnx_logref ref/img_logref ref/mmid_bench bin/ks_check
+ref: ref/fnx_ref ref/fnx_logref ref/img_logref ref/mmid_bench bin/ks_check bin/xs_check
 trace: tools/trace/libcupti_trace.so
 CUPTI := $(CUDA)/extras/CUPTI
 tools/trace/libcupti_trace.so: tools/trace/cupti_trace.cpp
@@ -328,6 +328,12 @@ ref/mmid_bench: ref/mmid_bench.cpp $(LU)/build/bin/libmtmd.so | llama-check
 bin/ks_check: tools/ks_check.cpp src/quant_host.hpp src/gguf.cpp src/gguf.hpp $(LU)/build/bin/libmtmd.so build/model | llama-check
 	mkdir -p bin && g++-14 -O2 -std=c++17 $(MODEL_DEFS) -I$(LU)/ggml/include -o $@ tools/ks_check.cpp src/gguf.cpp \
 	    -L$(LU)/build/bin -Wl,-rpath,$(LU)/build/bin -lggml-base
+# the UD-IQ4_XS decoders (src/xs_units.hpp) against ggml's: XS_GGML=dir of a libggml-base (a CPU-only build will do:
+# cmake -S $(LU) -B dir -DGGML_CUDA=OFF && cmake --build dir --target ggml-base) instead of $(LU)'s
+XS_GGML ?= $(LU)/build/bin
+bin/xs_check: tools/xs_check.cpp src/quant_host.hpp src/xs_units.hpp src/gguf.cpp src/gguf.hpp build/model
+	mkdir -p bin && g++-14 -O2 -std=c++17 -Wall $(MODEL_DEFS) -I$(LU)/ggml/include -I$(LU)/ggml/src -o $@ tools/xs_check.cpp src/gguf.cpp \
+	    -L$(XS_GGML) -Wl,-rpath,$(XS_GGML) -lggml-base
 
 # llama.cpp's libraries, built in its own tree with CUDA for ARCH
 $(VISION_LIB):
