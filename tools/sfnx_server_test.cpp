@@ -63,13 +63,13 @@ int main() {
             check(f.server->slots[2].decoding && f.server->slots[2].bl.ctx==std::vector<int>({11,12,13,14,17}),"the lane goes on from the token after the prompt"); }
         // an admission's first window of one row or with a prompt's tail, its reply going on or over with it: with the new
         // settings the draft layer reads the window's rows, and does so before DONE and BADM say that all went well. Where it
-        // reads nothing they are said first, before the prompt is copied for a reply that goes on
-        for(bool on:{false,true}) for(int held:{0,2}) for(int max_new:{1,9}) for(bool gone:{false,true}) {
-            fnx::new_settings=on; Capture output; Fixture f; auto& dec=*f.server->dec; dec.peer_gone=gone;
+        // reads nothing (nor ever with drafts from lookup alone) they are said first, before the prompt is copied for a reply that goes on
+        for(auto from:{fnx::BatchDrafts::mtp,fnx::BatchDrafts::lookup}) for(bool on:{false,true}) for(int held:{0,2}) for(int max_new:{1,9}) for(bool gone:{false,true}) {
+            fnx::drafts_from=from; fnx::new_settings=on; Capture output; Fixture f; auto& dec=*f.server->dec; dec.peer_gone=gone;
             int answered_at_start=-1;
             fnx::BatchLane::starting=[&] { const std::string said=output.read(); answered_at_start=said.find("DONE ")!=std::string::npos && said.find("BADM 2 1")!=std::string::npos; };
             f.server->slots[2].sess->held=held; f.engine.histories[2]={}; GenReq r; r.slot=2; r.seq=3; r.max_new=max_new; r.ids={11,12,13,14};
-            const bool called=on || held; bool failed=false;
+            const bool called=from==fnx::BatchDrafts::mtp && (on || held); bool failed=false;
             try { f.server->admit(r); } catch(const std::exception&) { failed=true; }
             const std::string said=output.read(); const bool answered=said.find("DONE ")!=std::string::npos || said.find("BADM ")!=std::string::npos;
             check(failed==(called && gone) && answered==!failed,"an admission answered before the draft layer was through, or with no reason not to be");
@@ -80,7 +80,7 @@ int main() {
         for(bool on:{false,true}) {   // batched windows without drafts (FNX_BATCH_DRAFTS=0): no decoder, and an admission goes on all the same
             fnx::new_settings=on; Capture output; Fixture f; f.server->dec.reset(); f.engine.histories[2]={}; GenReq r; r.slot=2; r.seq=3; r.max_new=9; r.ids={11,12,13}; f.server->admit(r);
             check(f.server->slots[2].decoding && f.server->slots[2].x==17 && output.read().find("BADM 2 1")!=std::string::npos,"an admission with no batch decoder"); }
-        fnx::new_settings=false; fnx::BatchLane::starting=nullptr;
+        fnx::new_settings=false; fnx::drafts_from=fnx::BatchDrafts::mtp; fnx::BatchLane::starting=nullptr;
         // a decoding lane that shares 5,900 of its 6,000 tokens with a new prompt is copied to where it can be gone on from, its
         // last checkpoint inside them: worth it while no more than LIVE_CLONE_TAIL of what is copied lies past that. How near
         // the prompts part to the donor's end says nothing: from 1,904 of 6,000 on it pays, from 1,903 the prompt is read
@@ -101,11 +101,20 @@ int main() {
             Fixture f; f.launch(); if(quit) { std::istringstream commands("QUIT\n"); f.input.run(commands); } else f.input.eof=true;
             f.server->run(); f.idle(); check(f.engine.commits.size()==2,"QUIT/EOF did not commit both groups");
         }
-        for(bool decoding:{false,true}) {   // a pair stopped with nothing decoding is found out before the next request, by windows else
-            Fixture f; if(!decoding) f.server->slots[0].decoding=f.server->slots[1].decoding=false;
-            f.engine.stopped=true; f.input.eof=true; bool ended=false;
-            try { f.server->run(); } catch(const std::exception&) { ended=true; }
-            check(ended==!decoding,"a server that waits for its next request with a stopped pair"); }
+        {   // stdin open and nothing asked: the pair is well at the first look and stopped after it, and the next look says so
+            Fixture f; f.server->slots[0].decoding=f.server->slots[1].decoding=false;
+            f.server->look_every=std::chrono::milliseconds(50); f.engine.well=1;
+            std::atomic<bool> over{false}; bool ended=false;
+            std::thread late([&] {   // stdin closed after 5 s: a server that looks no more would wait for ever
+                for(int i=0;i<500 && !over;++i) usleep(10000);
+                { std::lock_guard<std::mutex> lk(f.input.mu); f.input.eof=true; } f.input.cv.notify_one(); });
+            const auto t0=std::chrono::steady_clock::now();
+            try { f.server->run(); } catch(const std::exception& ex) { ended=std::strstr(ex.what(),"the pair was stopped"); }
+            const double ms=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-t0).count();
+            over=true; late.join();
+            check(ended && f.engine.looks==2 && ms>=50 && ms<4000,"a pair stopped while the server waits for its next request"); }
+        {   // while windows run they find out: no look of its own
+            Fixture f; f.engine.well=0; f.input.eof=true; f.server->run(); f.idle(); check(!f.engine.looks,"a look at the pair between windows"); }
         { Fixture f; f.engine.histories[0].resize(190); f.engine.histories[1].resize(190);
           f.engine.available=0; f.launch(); f.engine.queried_pending.clear(); f.server->decode_step(); f.idle();
           check(std::find(f.engine.queried_pending.begin(),f.engine.queried_pending.end(),1)!=f.engine.queried_pending.end(),"shortage not tested with other group in flight");

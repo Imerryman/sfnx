@@ -8,18 +8,21 @@
 //      other process gone (killed, its parent having reaped it or not): the waiter's exception says so;
 //   5. a stale pair: a process with another FNX_PIPE_ID does not attach;
 //   6. how a prompt is cut into passes (cuts), and prompts read through Engine::prefill's own loop, windows and ended reads
-//      between their passes (read_prompts).
+//      between their passes (read_prompts);
+//   7. a stop's reason: whole for a process that looks all the time, and a stop without one (its process killed over it).
 // A step limit (alarm) turns a hang into a failure. Exit 0 when all pass.
 #include <signal.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <random>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "../src/pipe_remote.hpp"
@@ -521,6 +524,60 @@ static int run() {
         a.hdr()->version = PIPE_SHM_VERSION;
         PipeChan same;
         same.attach(path, 10, 1);
+    }
+    // ---- 7: the reason a pair stopped for is there with the stop
+    {
+        PipeChan a, b;
+        a.create(path, small_layout(), 12);
+        b.attach(path, 12, 1);
+        PipeHdr* h = a.hdr();
+        auto said = [&] {
+            try {
+                b.check_stopped();
+            } catch (const std::exception& e) {
+                return std::string(e.what());
+            }
+            return std::string();
+        };
+        auto again = [&] { std::memset(h->err, 0, sizeof h->err), pipe_st32(&h->abort, 0); };
+        const std::string why = std::string(2000, 'w') + ", to the end", whole = "pipeline stage 0 stopped: " + why;
+        constexpr int ROUNDS = 20000;
+        std::atomic<int> looked{0}, cleared{0};
+        int torn = 0;
+        std::thread other([&] {
+            for (int k = 1; k <= ROUNDS; ++k) {
+                std::string s;
+                while ((s = said()).empty()) {}
+                torn += s != whole;
+                looked = k;
+                while (cleared < k) std::this_thread::yield();
+            }
+        });
+        for (int k = 1; k <= ROUNDS; ++k) {
+            a.fail(why);
+            while (looked < k) std::this_thread::yield();
+            again();
+            cleared = k;
+        }
+        other.join();
+        check(!torn, "the other process read a part of the reason, or none, " + std::to_string(torn) + " times of " + std::to_string(ROUNDS));
+        // stopped, its reason on the way: as fail() leaves it for a moment
+        pipe_st32(&h->abort, -1);
+        std::thread late([&] {
+            usleep(30 * 1000);
+            std::strcpy(h->err, why.c_str());
+            pipe_st32(&h->abort, 1);
+        });
+        const std::string waited = said();
+        late.join();
+        check(waited == whole, "a reason 30 ms on the way: " + waited.substr(0, 60));
+        again();
+        pipe_st32(&h->abort, -1);   // and for good, the process killed there
+        const auto t0 = std::chrono::steady_clock::now();
+        const std::string none = said();
+        const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+        check(none.rfind("pipeline stage 0 stopped: it did not", 0) == 0 && s < 5, "a stop that never says why: " + none.substr(0, 60) + ", after " + std::to_string(s) + " s");
+        std::printf("a stop's reason, %d times whole; one on the way waited for; none after %.2f s: %s\n", ROUNDS - torn, s, fails ? "FAIL" : "ok");
     }
     unlink(path.c_str());
     std::printf(fails ? "pipe_chan_test: %d failure(s)\n" : "pipe_chan_test: ok\n", fails);

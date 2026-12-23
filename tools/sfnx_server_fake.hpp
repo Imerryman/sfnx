@@ -10,7 +10,8 @@ inline bool new_settings=false;   // reads_last_rows(): two processes, or FNX_RE
 inline bool reads_last_rows() { return new_settings; }
 inline int stage_slots() { return 2; }
 enum class BatchDrafts { off, lookup, mtp };
-inline BatchDrafts batch_drafts() { return BatchDrafts::mtp; }
+inline BatchDrafts drafts_from=BatchDrafts::mtp;
+inline BatchDrafts batch_drafts() { return drafts_from; }
 struct Refused : std::runtime_error { using std::runtime_error::runtime_error; };
 struct Model { int vocab = 300000, ple_image = 0; };
 struct Sampling {
@@ -38,8 +39,9 @@ struct Engine {
     std::vector<std::string> actions;
     std::function<void()> after_settle;
     int current=0, available=100, serial=0, parks=0, reclaims=0;
-    bool lent=false, eos=false, stopped=false;   // stopped: the pair of processes, on an error
-    void check_pair() const { if(stopped) throw std::runtime_error("the pair was stopped"); }
+    bool lent=false, eos=false;
+    mutable int looks=0; int well=1<<30;   // looks at the pair of processes; it is stopped after the first `well` of them
+    void check_pair() const { if(++looks>well) throw std::runtime_error("the pair was stopped"); }
     unsigned long long captures_solo=0,captures_batched=0,captures_draft=0;
     double captures_ms=0;
     std::function<void(int,int)> on_pool_short;
@@ -109,9 +111,9 @@ struct BatchDecoder {
     std::vector<int> opened; int opened_at=-1;
     bool peer_gone=false;   // the last stage's process, at the draft layer's next call
     void draft_call() const { if(peer_gone) throw std::runtime_error("the last stage is gone"); }
-    void open(BatchLane& l,const std::vector<int>& rows,int p0) { e.idle("open"); draft_call(); if(l.ctx.empty()) throw std::runtime_error("open before start"); opened=rows; opened_at=p0; }
+    void open(BatchLane& l,const std::vector<int>& rows,int p0) { if(batch_drafts()!=BatchDrafts::mtp) return; e.idle("open"); draft_call(); if(l.ctx.empty()) throw std::runtime_error("open before start"); opened=rows; opened_at=p0; }
     std::vector<int> read_rows; int read_at=-1,read_next=-1,read_lane=-1;
-    void read(int lane,const std::vector<int>& rows,int p0,int next) { e.idle("read"); draft_call(); read_rows=rows; read_at=p0; read_next=next; read_lane=lane; }
+    void read(int lane,const std::vector<int>& rows,int p0,int next) { if(batch_drafts()!=BatchDrafts::mtp) return; e.idle("read"); draft_call(); read_rows=rows; read_at=p0; read_next=next; read_lane=lane; }
     BatchDecoder(Engine& e,int,int,std::vector<int>,BatchDrafts):e(e) {}
     struct Pending { int ticket; std::vector<BatchLane*> lanes; };
     struct Emitted { int n; bool eos; };
