@@ -469,11 +469,12 @@ class ConvCacheLog:
       conversation cache: parked N tokens in T ms, parked=P bytes=B
       conversation cache: restored N tokens in T ms, parked=P bytes=B
       conversation cache: the first message (N tokens) parked on its own with C checkpoints inside, in T ms
+      conversation cache: what two conversations begin with (N tokens) parked on its own with ...        (FNX_SHARED_CHECKPOINT)
                                                                                      (one more parked, no totals)
       conversation cache: evicted N tokens                                           (one fewer, no totals)
     The totals on the first two set the count; the other two move it by one until the next line with totals."""
     EVENT = re.compile(r"conversation cache: (parked|restored) (\d+) tokens.*?parked=(\d+) bytes=(\d+)")
-    ROOT = re.compile(r"conversation cache: the first message \((\d+) tokens\) parked on its own")
+    ROOT = re.compile(r"conversation cache: (?:the first message|what two conversations begin with) \((\d+) tokens\) parked on its own")
     EVICTED = re.compile(r"conversation cache: evicted (\d+) tokens")
     READ_MAX = 32 << 20                                 # at most this much of new lines per read: bin/sfnx logs a line
                                                         # per arena step, so a monitor opened after hours has MiBs to read

@@ -15,18 +15,26 @@ constexpr size_t ROOT_STEP = 4096;
 // A bulk read (FNX_DS41_BULK_ROWS) pays for every stop with its last 2,414 rows through every layer: half as many, none near the message's end.
 // And a stop a few tokens on costs a window of its own (40 ms of a turn's 650), when the state the lane holds already is as good.
 constexpr size_t STOP_NEAR = 32;
+// FNX_SHARED_CHECKPOINT=1: a prompt that begins like a conversation the cache holds, for so many tokens more than it can start from, stops where the
+// two part, less a few that may agree by chance, if that is within the first user's text: agents of one project find its instructions there, far behind
+// the system message's end. (Farther on it is a conversation whose reply came back changed, and nobody else will begin like it.) That beginning is parked
+// on its own unless it is longer than SHARED_MOST: such a copy would push others out, and the conversation's own checkpoint has to do.
+constexpr size_t SHARED_MIN = 1024, SHARED_BACK = 16, SHARED_MOST = 65536;
 
 struct StopRules {
     int turn = 0;               // the token before a user's text
+    int answer = 0;             // the one before a reply, where it is another (0: it is not)
     int system[2][2] = {};      // the two tokens a system or developer message opens a prompt with: what other conversations share. A first user
                                 // message stays with its conversation (copying it on its own cost 2 s of a 114k read)
     bool inside = false;        // the first message is parked by a read that starts inside it, too
     bool bulk = false;          // reads go in bulk
     bool at_end = false;        // FNX_PROMPT_CHECKPOINT: the lane's state is kept where every read ends (Session::read)
+    size_t shared = 0;          // FNX_SHARED_CHECKPOINT: how many of its tokens some conversation in the cache begins with (0: nobody asks)
 };
 struct Stops {
     std::vector<size_t> at;     // ascending, the read's end last
     size_t root = 0;            // of these, where the first message ends that is to be parked as a conversation of its own (0: none is)
+    size_t shared = 0;          // and where what it has in common with another conversation ends (0: no stop for that)
 };
 // the last user's turn past at + 1 that begins before `body`; 0: none
 inline size_t last_turn(const std::vector<int>& prompt, int turn, size_t at, size_t body) {
@@ -55,6 +63,17 @@ inline Stops read_stops(const std::vector<int>& prompt, size_t at, int keep, int
                 for (size_t k = step; k + clear <= end; k += step)
                     if (k > at) s.at.push_back(k);
             }
+        }
+        const auto mark = [&](size_t i) {
+            while (i < body && prompt[i] != r.turn && (!r.answer || prompt[i] != r.answer)) ++i;
+            return i;
+        };
+        if (r.shared > SHARED_BACK && r.shared < body && r.shared <= mark(mark(1) + 1)) {   // (nobody has answered yet)
+            const size_t end = r.shared - SHARED_BACK;
+            size_t from = at;   // what the next one could start from without it
+            for (size_t x : s.at)
+                if (x <= end) from = std::max(from, x);
+            if (end >= from + SHARED_MIN && end >= (size_t) unfinished) s.at.push_back(s.shared = end);
         }
         s.at.erase(std::remove_if(s.at.begin(), s.at.end(), [&](size_t x) { return x < (size_t) unfinished; }), s.at.end());
     }

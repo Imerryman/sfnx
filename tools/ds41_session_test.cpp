@@ -119,6 +119,7 @@ void Engine::prefill(const std::vector<int>& tokens, int after) {
             int rows = 0;
             lanes_[size_t(cur_)].read_to = std::max(lanes_[size_t(cur_)].read_to, pos_ + int(tokens.size()));
             while (rows < int(tokens.size())) {
+                if (rows && bulk_through) bulk_through(rows);
                 if (rows && ((bulk_go_on && !bulk_go_on()) || prompt_test.stops_short)) break;
                 rows = std::min(rows + 50, int(tokens.size()));
             }
@@ -371,7 +372,8 @@ void test_idle_prompt_pairs() {
         int asked = 0;
         if (scenario == 1) hints.go_on = [&] { return ++asked != 2; }, hints.chunk_rows = [] { return 777; };
         if (scenario == 2) hints.go_on = [&] { return ++asked > 1; };
-        std::vector<int> seen;
+        std::vector<int> seen, told;
+        hints.under_way = [&](int done, int all) { require(all == int(input.size()) && engine.pos() < done, "how far a read under way is"), told.push_back(done); };
         const auto progress = [&](int done, int) {
             require(engine.pos() == done && std::vector<int>(input.begin(), input.begin() + done) == engine.history(), "progress is not what was read");
             seen.push_back(done);
@@ -381,6 +383,7 @@ void test_idle_prompt_pairs() {
         try { session.read(input, stats, progress, hints); }
         catch (const Interrupt&) { ended = true; }
         catch (const std::runtime_error& e) { fatal = std::string(e.what()).find("did not settle") != std::string::npos; }
+        require(!engine.bulk_through && (scenario || told == std::vector<int>({50, 100, 150})), "a long read says after every chunk how far it is");
         require(!engine.bulk_go_on && !engine.bulk_most && ended == (scenario == 2) && fatal == (scenario == 3), "how a bulk read ended");
         require(prompt_test.bulk_limits.front() == (scenario == 1 ? 777 : 0), "a chunk's rows as the caller wants them");
         if (scenario == 3) continue;
@@ -499,6 +502,54 @@ void test_idle_prompt_pairs() {
         lane[0]->park();
         cache->budget = size_t(60000) * sizeof(int);
         require(read(3, prompt(4, 0)) == 18500 && cache->parked.size() == 1 && cache->parked[0].kv->tokens.size() == 4999, "a conversation only begun from goes first");
+    }
+    // FNX_SHARED_CHECKPOINT: conversations that go on alike far into the first user's text. The second stops where they part, and the third begins there
+    for (const bool on : {false, true}) {
+        constexpr int USER = 128803, ANSWER = 128804;
+        const auto prompt = [&](int salt, int same) {   // the system message to 18,500, the user's text: `same` tokens like everybody's and 400 of its own
+            std::vector<int> p{0, 128799};
+            while (p.size() < 18500) p.push_back(1000 + int(p.size()) % 7000);
+            p.push_back(USER);
+            while (int(p.size()) < 18500 + same) p.push_back(9000 + int(p.size()) % 5000);
+            for (int i = 0; i < 400; ++i) p.push_back(20000 + 1000 * salt + i);
+            return p;
+        };
+        prompt_test = {};
+        prompt_test.active = prompt_test.in_bulk = true, prompt_test.bulk = 100;
+        Model model("");
+        Engine engine(model, 32768, 4);
+        const auto cache = std::make_shared<ConvCache>();
+        cache->budget = size_t(1) << 30;
+        std::vector<std::unique_ptr<Session>> lane;
+        for (int l = 0; l < 4; ++l) lane.push_back(std::make_unique<Session>(engine, 3, 3, std::vector<int>{eos}, USER, cache, l)), lane.back()->shared_checkpoint = on;
+        ReadHints hints;
+        hints.pair_prompt = true;
+        const auto read = [&](int l, const std::vector<int>& p) {
+            prompt_test.prompt = p, prompt_test.checkpoints = prompt_test.parked = prompt_test.loaded = prompt_test.bulk_reads = {};
+            GenStats stats;
+            lane[size_t(l)]->read(p, stats, [](int, int) {}, hints);
+            require(engine.lane() == l && engine.history() == std::vector<int>(p.begin(), p.end() - 1), "the lane holds the prompt");
+            return stats.reused;
+        };
+        using Tokens = std::vector<int>;
+        constexpr int ALIKE = 18500 + 3000 - 16;
+        require(read(0, prompt(1, 3000)) == 0 && prompt_test.parked == Tokens({18500}) && cache->parked.size() == 1, "the first of them");
+        require(read(1, prompt(2, 3000)) == 18500 && prompt_test.bulk_reads == (on ? Tokens({2984, 415}) : Tokens({3399})), "the second, its like in another lane");
+        require(prompt_test.parked == (on ? Tokens({ALIKE}) : Tokens({})) && cache->parked.size() == (on ? 2u : 1u), "leaves what both begin with in the cache");
+        require(read(2, prompt(3, 3000)) == (on ? ALIKE : 18500) && prompt_test.bulk_reads == (on ? Tokens({415}) : Tokens({3399})), "the third starts there");
+        require(prompt_test.parked.empty() && cache->parked.size() == (on ? 2u : 1u), "and leaves it there");
+        // one that parts from them earlier, by more than it takes to pay
+        require(read(3, prompt(4, 2000)) == 18500 && prompt_test.parked == (on ? Tokens({20484}) : Tokens({})), "one that parts earlier");
+        if (!on) continue;
+        // a reply that came back changed after 1,500 tokens: whoever it is, nobody else begins like that
+        auto turn = prompt(2, 3000);
+        turn.push_back(ANSWER);
+        for (int i = 0; i < 1600; ++i) turn.push_back(30000 + i);
+        require(read(1, turn) == 21899, "its next turn");
+        turn[turn.size() - 100] = 7;
+        const size_t parked = cache->parked.size();
+        read(1, turn);
+        require(prompt_test.parked.empty() && prompt_test.loaded == Tokens({ALIKE}) && cache->parked.size() == parked, "a reply that came back changed");
     }
     // A read stopped half way through a system message of 7,500 tokens. Then: 0 the same prompt again, 1 a shorter one, 2 another conversation in its lane first
     for (int then = 0; then < 3; ++then) {

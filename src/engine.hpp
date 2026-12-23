@@ -182,6 +182,7 @@ public:
     // read and committed: pos() says how far.
     std::function<bool()> bulk_go_on;
     int bulk_most = 0;   // rows of a chunk at most in the bulk reads to come; 0: as FNX_DS41_BULK_ROWS says
+    std::function<void(int)> bulk_through;   // ds41_bulk.hpp: how many rows of a bulk read are through the first stage, a chunk at a time; pos() stays where it was till the end
     std::function<bool()> bulk_beside;   // ds41_bulk.hpp: other lanes' windows while one reads; false: none just now. Null: nothing runs beside it
     std::function<void()> bulk_beside_end;   // the read is over: what bulk_beside has left in flight is settled. Null: it leaves nothing
     bool stage_queues() const { return !queues_.empty(); }   // FNX_DS41_STAGE_QUEUE=1: windows may stay in flight between two calls of bulk_beside

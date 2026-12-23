@@ -1334,6 +1334,7 @@ int Bulk::read(const Read& r) {
     guarded([&] {
         for (int c = 0; c < n; ++c) {
             if (c >= ways) idle([&] { return sent[size_t(c - ways)] != 0; });
+            if (c >= ways && r.through) r.through(at[size_t(c - ways) + 1] - r.pos0);
             if (c && r.go_on && !r.go_on()) {
                 tell([&] { chunks = c; });
                 break;

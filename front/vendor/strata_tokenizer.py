@@ -482,7 +482,7 @@ class PromptEncoder:
         old = src if src is not None and 2 * src[3][cut_k] > len(src[0]) else None
         with self.lock:
             self.entries = [(text, plain, ids, ends, counts)] + [e for e in self.entries if e is not old][:self.keep - 1]
-        return ids                                      # (the kept list itself: 134K entries are 2 ms to copy)
+        return list(ids)                                # (the caller may change its own)
 
     def forget(self, ids: list[int]) -> None:
         """The prompt with these ids was refused: it is not kept."""

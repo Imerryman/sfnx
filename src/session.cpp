@@ -143,6 +143,9 @@ Session::Session(Engine& e, int K, int lookup_k, std::vector<int> eos, int turn,
     const auto ends = env_int("FNX_PROMPT_CHECKPOINT", 0);
     if (ends != 0 && ends != 1) throw std::runtime_error("FNX_PROMPT_CHECKPOINT: 0 or 1");
     prompt_checkpoint = ends == 1;
+    const auto shared = env_int("FNX_SHARED_CHECKPOINT", 0);
+    if (shared != 0 && shared != 1) throw std::runtime_error("FNX_SHARED_CHECKPOINT: 0 or 1");
+    shared_checkpoint = shared == 1;
 }
 
 Session::Session(Engine& e, int K, int lookup_k, std::vector<int> eos, int turn, size_t cache_bytes, int lane)
@@ -173,6 +176,7 @@ void Session::read(const std::vector<int>& prompt, GenStats& st, const std::func
 #if FNX_DS41
     rules.system[0][0] = rules.system[1][0] = 0, rules.system[0][1] = rules.system[1][1] = 128799;   // <BOS><|System|>; the turn token is <|User|>
     rules.inside = true, rules.bulk = in_bulk;
+    rules.answer = 128804;   // <|Assistant|>
 #else
     rules.system[0][0] = rules.system[1][0] = turn_, rules.system[0][1] = 8678, rules.system[1][1] = 33259;   // <|im_start|>, the turn token; system, developer
 #endif
@@ -249,7 +253,16 @@ void Session::read(const std::vector<int>& prompt, GenStats& st, const std::func
     st.prompt_tokens = n;
     st.reused = (int) at;
     // the rest in the pieces between its stops
-    const auto [cps, root] = read_stops(prompt, at, hints.keep, e_.read_to(), caching, rules);
+    if (shared_checkpoint) {
+        rules.shared = size_t(st.matched);
+        for (int l = 0; l < e_.lanes(); ++l) {   // (one that another lane holds just now begins like it as well as a parked one)
+            const std::vector<int>& h = e_.lane_history(l);
+            size_t c = 0;
+            while (l != lane_ && c < h.size() && c < body && h[c] == prompt[c]) ++c;
+            rules.shared = std::max(rules.shared, c);
+        }
+    }
+    const auto [cps, root, shared] = read_stops(prompt, at, hints.keep, e_.read_to(), caching, rules);
     if (in_bulk && caching && at && !e_.read_to() && !prompt_checkpoint)   // (no stop for a boundary that near: read_stops)
         if (const size_t i = last_turn(prompt, turn_, at, body); i && i <= at + STOP_NEAR) checkpoint(live_, st);
     size_t pos = at;
@@ -270,6 +283,11 @@ void Session::read(const std::vector<int>& prompt, GenStats& st, const std::func
             e_.bulk_go_on = hints.go_on;
             e_.bulk_beside = hints.beside, e_.bulk_beside_end = hints.beside_end;
             e_.bulk_most = hints.chunk_rows ? hints.chunk_rows() : 0;
+            struct Told {
+                Engine& e;
+                ~Told() { e.bulk_through = nullptr; }
+            } told{e_};
+            if (hints.under_way) e_.bulk_through = [&, pos](int rows) { hints.under_way(int(pos) + rows, n); };
             e_.prefill(std::vector<int>(prompt.begin() + pos, prompt.begin() + next), prompt[next]);
             const size_t got = size_t(e_.pos());
             if (e_.in_flight() || e_.lane() != lane_ || got <= pos || got > next || (got < next && !hints.go_on))
@@ -299,21 +317,21 @@ void Session::read(const std::vector<int>& prompt, GenStats& st, const std::func
             pos = end;
         }
         if (end == body) break;
-        if (end == root) {
+        if (end == root || (end == shared && end <= SHARED_MOST)) {
             bool have = false;
-            for (const Conv& p : cache_->parked) have = have || (p.kv->tokens.size() == root && std::equal(p.kv->tokens.begin(), p.kv->tokens.end(), prompt.begin()));
+            for (const Conv& p : cache_->parked) have = have || (p.kv->tokens.size() == end && std::equal(p.kv->tokens.begin(), p.kv->tokens.end(), prompt.begin()));
             if (!have) {
                 const auto t_root = std::chrono::steady_clock::now();
                 Conv c;
                 c.kv = e_.save_state(true);
                 for (const State& s : live_.ckpts)   // the checkpoints inside it (every ROOT_STEP)
-                    if (s->tokens.size() < root) c.ckpts.push_back(s);
-                c.len = root;
+                    if (s->tokens.size() < end) c.ckpts.push_back(s);
+                c.len = end;
                 c.used = ++cache_->clock;
                 c.first = true;
                 cache_->parked.push_back(std::move(c));
-                std::fprintf(stderr, "conversation cache: the first message (%zu tokens) parked on its own with %zu checkpoints inside, in %.0f ms\n",
-                             root, cache_->parked.back().ckpts.size(), ms_since(t_root));
+                std::fprintf(stderr, "conversation cache: %s (%zu tokens) parked on its own with %zu checkpoints inside, in %.0f ms\n",
+                             end == root ? "the first message" : "what two conversations begin with", end, cache_->parked.back().ckpts.size(), ms_since(t_root));
             }
         }
         checkpoint(live_, st);

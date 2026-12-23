@@ -170,6 +170,11 @@ with many of the cold experts read twice. Nine turns of a recorded session at 48
 run's own times 16 s from the prompts' ends in one piece. A turn whose reply comes back word for word loses nothing either way. With it a read in bulk
 makes no stop at the last message: a client that changes that message has it and one reply read again. Not measured on the cards yet.
 
+**`FNX_SHARED_CHECKPOINT=1`** (any model) serves agents that begin alike beyond the system message, with a project's instructions in the first message
+for example. Without it a new one starts at the system message's end and reads the rest again, half a second for 1,000 tokens. With it the second such
+conversation stops where it parts from the first, if that saves 1,024 tokens and nobody has answered yet; that beginning (up to 65,536 tokens) stays in the
+conversation cache on its own, and the third starts there. The stop costs that one read some 0.3 s, by what other stops cost; not measured yet.
+
 ## A turn's first reply
 
 - **`FNX_DS41_DRAFT_FIRST=1`**: the first window of a reply has drafts too, as the read has left the drafter its rows. Without it that window makes one

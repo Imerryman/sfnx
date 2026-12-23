@@ -77,6 +77,7 @@ struct ReadHints {
     std::function<bool()> beside;   // what else the cards may do between a bulk read's layers (Engine::bulk_beside); null: nothing
     std::function<void()> beside_end;   // Engine::bulk_beside_end
     std::function<int()> chunk_rows;   // how many rows its next chunks may have (Engine::bulk_most); null: 0, as configured
+    std::function<void(int, int)> under_way;   // read's progress between a bulk read's chunks, tokens of all: only to be told, the lane is not there yet; null: nobody asks
 #endif
 };
 
@@ -146,6 +147,7 @@ public:
     // FNX_PROMPT_CHECKPOINT=1: read() keeps the state at the end of every prompt, so that a turn whose reply comes back otherwise than it was
     // written (cut short, rendered anew) reads what is new and not the whole last message again
     bool prompt_checkpoint = false;
+    bool shared_checkpoint = false;   // FNX_SHARED_CHECKPOINT=1: and one where a prompt parts from a conversation the cache holds (session_stops.hpp)
     bool speculate = true;   // false: one row a window, no drafts (the reference the speculative sampler must match)
     // up to max_new tokens after the prompt; emit(token) for each, in order (the stopping token included); stop: checked
     // between windows. The engine keeps every emitted token but the last

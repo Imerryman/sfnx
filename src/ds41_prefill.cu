@@ -276,6 +276,7 @@ int Engine::prompt_bulk(const std::vector<int>& tokens) {
     };
     r.engram = [&](int row0, int n, int table, float* ple) { ds41::engram_table(rt, m_.g, table, r.pos0 + row0, n, token, ple); };
     r.go_on = bulk_go_on;
+    r.through = bulk_through;
     if (bulk_beside && o.beside)
         r.beside = [&, was = cur_, theirs = bulk_beside] {
             admission_prefill_ = false;
