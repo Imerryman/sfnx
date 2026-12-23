@@ -29,11 +29,14 @@ double ms_since(std::chrono::steady_clock::time_point t0) {
 }
 // FNX_READ_TAIL=N (0, off, to MAXT - 1): a prompt's last tokens, N at most, that a read would give a pass of their own go
 // in the first window instead, before its last token. A chat's turn ends in the assistant's opening (3 to 9 tokens past
-// the checkpoint at its boundary): every layer once more for them, 60 to 130 ms on four V100s, against ~1.5 ms a row
+// the checkpoint at its boundary): every layer once more for them, 60 to 130 ms on four V100s, against ~1.5 ms a row.
+// Not DeepSeek's: with FNX_DS41_DRAFT_FIRST a prompt's first window is one that its lane shares with others, or has
+// drafts, and either way it takes the prompt's last token and nothing before that
 int read_tail() {
     static const int n = [] {
         const long long v = env_int("FNX_READ_TAIL", 0);
         if (v < 0 || v > MAXT - 1) throw std::runtime_error("FNX_READ_TAIL: 0 to " + std::to_string(MAXT - 1) + ", got " + std::to_string(v));
+        if (v && FNX_DS41) throw std::runtime_error("FNX_READ_TAIL: not with DeepSeek, whose reads take in all of a prompt but its last token");
         return (int) v;
     }();
     return n;
@@ -159,6 +162,7 @@ Session::Session(Engine& e, int K, int lookup_k, std::vector<int> eos, int turn,
     const auto shared = env_int("FNX_SHARED_CHECKPOINT", 0);
     if (shared != 0 && shared != 1) throw std::runtime_error("FNX_SHARED_CHECKPOINT: 0 or 1");
     shared_checkpoint = shared == 1;
+    (void) read_tail();   // (a value it refuses stops the start, not the first read)
     cache_->live.push_back(&live_);
 }
 Session::~Session() { cache_->live.erase(std::remove(cache_->live.begin(), cache_->live.end(), &live_), cache_->live.end()); }

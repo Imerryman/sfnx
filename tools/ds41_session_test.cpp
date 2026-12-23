@@ -1049,6 +1049,23 @@ void test_reads_cut_short() {
     std::puts("DS41 reads that fail or are stopped: the lane begins again, others' lanes stay theirs, the cache within its budget: PASS");
 }
 
+// FNX_READ_TAIL leaves a prompt's last tokens to the first window. DeepSeek's takes the last one alone, at the lane's position: the others would never be read.
+// To be asked before any session is made here: the setting is read once, and a value that is refused is asked for again.
+void test_no_prompt_tail() {
+    Model model("");
+    Engine engine(model, 64);
+    std::string said;
+    require(setenv("FNX_READ_TAIL", "4", 1) == 0, "could not set the prompt's tail");
+    try {
+        Session session(engine, 3, 3, {eos});
+    } catch (const std::runtime_error& e) {
+        said = e.what();
+    }
+    require(unsetenv("FNX_READ_TAIL") == 0, "could not unset the prompt's tail");
+    require(said.find("FNX_READ_TAIL: not with DeepSeek") == 0, "a session that leaves tokens unread was made");
+    std::puts("DS41 refuses to leave a prompt's tail to its first window: PASS");
+}
+
 void test_declined_prompt_submission() {
     script.name = "submission hook without user progress";
     for (const char* name : {"FNX_GRAPH_SLOTS", "FNX_DS41_PREFILL", "FNX_DS41_ADMIT_OVERLAP"})
@@ -1468,6 +1485,7 @@ void batch_verify_profile() {
 int main() {
     try {
         if (setenv("FNX_BLOCK_CONF", "0.7", 1) != 0) throw std::runtime_error("cannot set test block threshold");
+        test_no_prompt_tail();
         test_declined_prompt_submission();
         test_idle_prompt_pairs();
         test_reads_cut_short();
