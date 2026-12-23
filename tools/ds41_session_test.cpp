@@ -87,8 +87,8 @@ Engine::~Engine() = default;
 
 void Engine::use_lane(int lane) {
     require(lane >= 0 && (size_t) lane < lanes_.size(), "unexpected lane");
-    lanes_[cur_].pos = pos_;
-    pos_ = lanes_[lane].pos;
+    lanes_[cur_].pos = pos_, lanes_[cur_].history = std::move(history_);
+    pos_ = lanes_[lane].pos, history_ = std::move(lanes_[lane].history);
     cur_ = lane;
 }
 void Engine::set_images(const std::vector<Image>& images) { require(images.empty(), "unexpected images"); }
@@ -432,6 +432,59 @@ void test_idle_prompt_pairs() {
         auto anew = prompt(2, 150);
         anew[18950] = 7;
         require(read(anew) == 18899 && prompt_test.loaded == std::vector<int>({18899}), "a turn asked again");
+    }
+    {   // Four lanes on one cache, as a server's slots are. The system message is there for every conversation that starts with it, not for the first alone;
+        // its states count once, and go when the budget wants their bytes.
+        constexpr int USER = 128803;
+        const auto prompt = [&](int salt, int more) {
+            std::vector<int> p{0, 128799};
+            while (p.size() < 18500) p.push_back(1000 + int(p.size()) % 7000);
+            p.push_back(USER);
+            while (p.size() < 18900) p.push_back(9000 + salt + int(p.size()) % 5000);
+            for (int i = 0; i < more; ++i) p.push_back(i ? 20000 + i : USER);
+            return p;
+        };
+        prompt_test = {};
+        prompt_test.active = prompt_test.in_bulk = true, prompt_test.bulk = 100;
+        Model model("");
+        Engine engine(model, 32768, 4);
+        const auto cache = std::make_shared<ConvCache>();
+        cache->budget = size_t(1) << 30;
+        std::vector<std::unique_ptr<Session>> lane;
+        for (int l = 0; l < 4; ++l) lane.push_back(std::make_unique<Session>(engine, 3, 3, std::vector<int>{eos}, USER, cache, l));
+        ReadHints hints;
+        hints.pair_prompt = true;
+        const auto read = [&](int l, const std::vector<int>& p) {
+            prompt_test.prompt = p, prompt_test.checkpoints = prompt_test.parked = prompt_test.loaded = prompt_test.bulk_reads = {};
+            GenStats stats;
+            lane[size_t(l)]->read(p, stats, [](int, int) {}, hints);
+            require(engine.lane() == l && engine.history() == std::vector<int>(p.begin(), p.end() - 1), "the lane holds the prompt");
+            return stats.reused;
+        };
+        using Tokens = std::vector<int>;
+        require(read(0, prompt(1, 0)) == 0 && prompt_test.parked == Tokens({18500}) && cache->parked.size() == 1, "the first conversation leaves the system message in the cache");
+        const std::weak_ptr<Engine::SeqState> message = cache->parked[0].kv, inside = cache->parked[0].ckpts.at(0);
+        for (int l = 1; l < 4; ++l) {
+            require(read(l, prompt(l + 1, 0)) == 18500 && prompt_test.loaded == Tokens({18500}) && prompt_test.bulk_reads == Tokens({399}), "every other starts behind it");
+            require(cache->parked.size() == 1 && cache->parked[0].kv == message.lock() && prompt_test.parked.empty(), "and leaves it there");
+            require(lane[size_t(l)]->cache_stats().bytes == (18500 + 8192) * sizeof(int), "a state shared by two is counted once");
+        }
+        // a conversation that comes back leaves the cache as ever, for the lane it goes on in: one copy of it
+        lane[1]->park();
+        require(cache->parked.size() == 2 && read(1, prompt(2, 150)) == 18899 && cache->parked.size() == 1 && cache->parked[0].kv == message.lock(), "a conversation brought back");
+        // another one parked that has the same message's end for a checkpoint, and stands before it in the list: the message is taken, not that one
+        lane[0]->park();
+        std::swap(cache->parked[0], cache->parked[1]);
+        lane[3]->park();
+        cache->parked.pop_back();
+        require(read(3, prompt(5, 0)) == 18500 && prompt_test.loaded == Tokens({18500}) && cache->parked.size() == 2 && cache->parked[1].kv == message.lock(), "the message on its own first");
+        require(read(0, prompt(1, 150)) == 18899 && cache->parked.size() == 1, "the other conversation is all there");
+        // eviction: the message goes, with what is inside it once no lane has that either
+        cache->budget = 1;
+        read(2, prompt(3, 150));
+        require(cache->parked.empty() && message.expired() && !inside.expired(), "the budget takes the message");
+        for (auto& s : lane) s->park();
+        require(cache->parked.empty() && inside.expired() && lane[0]->cache_stats().bytes == 0, "and nothing of it is left");
     }
     // A read stopped half way through a system message of 7,500 tokens. Then: 0 the same prompt again, 1 a shorter one, 2 another conversation in its lane first
     for (int then = 0; then < 3; ++then) {
