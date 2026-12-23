@@ -10,6 +10,7 @@
 #include <vector>
 
 #include "batch_plan.hpp"
+#include "draft_odds.hpp"
 #include "session.hpp"
 
 namespace fnx {
@@ -32,6 +33,7 @@ struct BatchLane {
     // per draft position, decayed: how often a draft got there and how often it stood, for chains and for lookups
     std::vector<double> tried, stood, lk_tried, lk_stood;
     long offered = 0, accepted = 0;   // drafts over its reply
+    BlockDraft said;   // FNX_DRAFT_ODDS: what the block source said of the drafts of a sampled lane, its candidates included
     // a reply from its next window on: ctx the conversation so far, the next row's token last; no drafts yet
     void start(int lane, const Sampling& s, const std::mt19937_64& rng, std::vector<int> ctx);
     int rows() const { return 1 + (int) drafts.size(); }
@@ -92,6 +94,7 @@ private:
     double horizon_ = 4.0;       // FNX_BATCH_HORIZON: the windows a new layout is expected to serve (its capture shared)
     int fixed_ = -1;   // FNX_BATCH_FIXED: drafts a lane, -1: the plan's
     bool trace_ = false;   // FNX_BATCH_TRACE: each window's offers and plan to stderr
+    std::unique_ptr<DraftOdds> odds_;   // FNX_DRAFT_ODDS: null unless asked for
     static constexpr int SWITCH_AFTER = 3;   // windows a capture-blocked plan must persist before it is taken
     std::vector<int> blocked_;               // the plan the capture's charge last blocked
     int blocked_streak_ = 0;

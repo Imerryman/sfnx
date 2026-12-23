@@ -55,6 +55,7 @@ void BatchLane::start(int lane_, const Sampling& s_, const std::mt19937_64& rng_
     chains = 0;
     shadow = -1;
     shadow_q = Dist{};
+    said.clear();
     tried.assign(MAXT, 1.0);
     stood.assign(MAXT, CHAIN_PRIOR);
     lk_tried.assign(MAXT, 1.0);
@@ -83,6 +84,7 @@ BatchDecoder::BatchDecoder(Engine& e, int K, int lookup_k, std::vector<int> eos,
     if (horizon < 1 || horizon > 1000) throw std::runtime_error("FNX_BATCH_HORIZON: 1 to 1000 windows");
     horizon_ = (double) horizon;
     trace_ = env_int("FNX_BATCH_TRACE", 0) != 0;
+    odds_ = DraftOdds::asked(mode_ == BatchDrafts::block);
 #if FNX_DS41
     if (const char* profile = std::getenv("FNX_DS41_BATCH_VERIFY_MS"))
         cost_ = RowCost::from_verify_profile(profile, MAXT);
@@ -277,6 +279,10 @@ std::vector<BatchDecoder::Emitted> BatchDecoder::settle_rows(const Pending& pw, 
                 break;
             }
         }
+        if (odds_ && !L.said.empty()) {   // (reads what the window and the source left, draws nothing, changes nothing)
+            odds_->window(L.lane, L.ctx, L.s, L.drafts, L.said, cand.data() + b, a - 1);
+            L.said.clear();
+        }
         if (!L.block && !L.drafts.empty()) {   // draft position j was reached if every draft before it stood
             std::vector<double>& tr = L.chain ? L.tried : L.lk_tried;
             std::vector<double>& sd = L.chain ? L.stood : L.lk_stood;
@@ -433,7 +439,9 @@ void BatchDecoder::draft_next(const std::vector<BatchLane*>& lanes, const std::v
         if(use_block[g]){
             L.block=true;L.drafts.clear();
             for(int j=0;j<d;++j)L.drafts.push_back(blocks[g][j].token);
-            L.qs.assign(size_t(d),Dist{});continue;
+            L.qs.assign(size_t(d),Dist{});
+            if (odds_ && L.s.temperature > 0.f) L.said.assign(blocks[g].begin(), blocks[g].begin() + d);
+            continue;
         }
         if (!mtp) {
             L.drafts.assign(look[g].begin(), look[g].begin() + d);
