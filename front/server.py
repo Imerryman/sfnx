@@ -1317,9 +1317,9 @@ class StrataEngine:
         than `who`: the engine does not read there, and counted as short this one would be let in for nothing."""
         if not self.giveway_new:
             return len(prompt)
-        with self.slot_cv:
-            held = max((self._held_prefix(b, prompt) for b in range(self.batch) if self.slot_owed.get(b, who) is who), default=0)
-        return max(1, len(prompt) - held)
+        with self.slot_cv:                              # (every admission needs it: conversations are compared without it)
+            kept = [h for b, h in enumerate(self.slot_held) if self.slot_owed.get(b, who) is who]   # (each a list that is replaced, never changed)
+        return max(1, len(prompt) - max((self._held_start(h, prompt) for h in kept), default=0))
 
     def _read_left(self, prompt: list[int], seen, to_read: int | None = None) -> int:
         """The reading side of #656: its prompt's length, or with giveway_new what is left of this read by its last PP
@@ -1733,7 +1733,10 @@ class StrataEngine:
         or the assistant header), so a prompt that agrees with the held tokens up to there is that chat's next turn
         too (#2518: it was only found by the engine's own source search, after pick_slot had sent it to another slot
         and the request in that slot had overwritten the chat whose cache the next one needed)."""
-        h = self.slot_held[b]
+        return self._held_start(self.slot_held[b], prompt)
+
+    def _held_start(self, h: list[int], prompt: list[int]) -> int:
+        """_held_prefix for any held stream."""
         if not h:
             return 0
         if len(h) < len(prompt) and starts_with(prompt, h, len(h)):
