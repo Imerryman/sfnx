@@ -6,7 +6,28 @@ sFNX is MIT-licensed (LICENSE). It includes or derives from:
   model's GGUF; the model and its tokenizer are Apache License 2.0, Copyright the Qwen team, Alibaba Cloud.
 - ref/long64.bin, ref/long114.bin, ref/long164.bin: test prompts made of Strata's own source files (MIT, as above).
 - It builds against llama.cpp (https://github.com/ggml-org/llama.cpp, MIT) at a37cc46, which is not included.
-- data/expert-routes-ds41.bin, data/expert-routes-ds41-seed.bin: DeepSeek-V4.1-Flash routing counts converted from
-  Project Maya's expert profiles (MIT, Copyright (c) 2026 Peasant Smith and the Project Maya contributors): a Q4 pack's
-  profile after our own runs, and the seed profile its Q3 pack carried. src/expert_tier.hpp's placement and admission
-  follow Maya's rules, written anew (it says where).
+- src/cpu_mx.inc and src/cpu_pool.cpp, .hpp: parts adapted from Project Maya's src/ds4/ds4_mx_kern.inc and
+  src/ds4/ds4_pool.hpp (https://github.com/mw00/project-maya, at f8cbd3e): the kernels' code table, unpacking and
+  pair products, quant32, and how the pool's workers wait, start a batch and take jobs.
+- src/expert_tier.hpp, .cpp: placement and admission follow Maya's rules and constants (src/ds4/ds4_model.cu); the code
+  is new.
+- Earlier commits, from 916b444a (19 December 2026) on, hold two files of counts converted from Maya's expert profiles:
+  data/expert-routes-ds41.bin as it was before our own took its place, and data/expert-routes-ds41-seed.bin.
+
+  These parts of Project Maya are under the MIT License:
+
+  Copyright (c) 2026 Peasant Smith and the Project Maya contributors
+  Copyright (c) 2026 Niko1221 and the Strata contributors
+
+  Permission is hereby granted, free of charge, to any person obtaining a copy of this software and associated
+  documentation files (the "Software"), to deal in the Software without restriction, including without limitation the
+  rights to use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of the Software, and to permit
+  persons to whom the Software is furnished to do so, subject to the following conditions:
+
+  The above copyright notice and this permission notice shall be included in all copies or substantial portions of the
+  Software.
+
+  THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE
+  WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR
+  COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR
+  OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
