@@ -36,6 +36,9 @@ void nano_stage_report();   // FNX_NANO_STAGES=1: the last window's time by stag
 // FNX_RING_F32: decode's sums between cards as fp32 (true) or fp16 pairs; fp16 pairs by default.
 // Read at each call (an Engine reads it when it is made; the lab's identity records reads it too); not 0 or 1 throws
 bool ring_f32();
+// FNX_RING_DIRECT=1 (0, the default): a window's sums go straight to the cards that need them, not around the ring
+// (sum_direct.hpp). Read at each call like ring_f32
+bool ring_direct();
 // FNX_ROPE_SCALE=S: YaRN over the trained length, so the context can reach trained x S; 0 when it is not set or 1.
 // Read at each call like ring_f32 (the Engine and the lab's identity record); anything else not above 1 throws
 double rope_scale();
