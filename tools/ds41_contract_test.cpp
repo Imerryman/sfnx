@@ -1292,8 +1292,15 @@ void test_prompt_width() {
     crew();
     host_threads();
     busy_log();
-    expect(state_holder(2, 0, 0) == 0 && state_holder(0, 0, 0) == 0 && state_holder(1, 0, 1) == 1 && state_holder(2, 0, 1) == 0 && state_holder(4, 4, 4) == 4 && state_holder(5, 4, 0) == 4 &&
-               state_holder(3, 0, -1) == 0, "a saved lane's rows of the draft go with the drafter's card");
+    const auto holder = [](int card, int lead, const std::vector<int>& drafters) {
+        const auto has = [&](int c) { return std::find(drafters.begin(), drafters.end(), c) != drafters.end(); };
+        return state_holder(card, lead, has(card), has(lead));
+    };
+    expect(holder(2, 0, {0}) == 0 && holder(0, 0, {0}) == 0 && holder(1, 0, {1}) == 1 && holder(2, 0, {1}) == 0 && holder(4, 4, {4}) == 4 && holder(5, 4, {0}) == 4 &&
+               holder(3, 0, {}) == 0, "a saved lane's rows of the draft go with the drafter's card");
+    for (int c = 4; c < 8; ++c)
+        expect(holder(c, 4, {4, 5, 6, 7}) == 4 && holder(c - 4, 0, {4, 5, 6, 7}) == 0, "a draft split over a stage is saved once, from the stage's first card");
+    expect(holder(4, 4, {4, 5}) == 4 && holder(5, 4, {4, 5}) == 4, "a draft split over two cards is saved once");
     ff_split_refined();
     for (auto value : {"0", "1", "17", "31", "33", "64", "-1", "32x", ""}) {
         setenv(key, value, 1);
