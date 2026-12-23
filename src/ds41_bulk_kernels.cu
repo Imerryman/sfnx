@@ -249,6 +249,7 @@ void gemm_f32(cublasHandle_t h, const float* W, int rows, int cols, const float*
 
 void experts(const Experts& w, const BigJob* jobs, const int* njobs_dev, int njobs, const uint16_t* x, float* out, cudaStream_t st) {
     need((w.base || w.ep) && w.rows > 0 && w.rows % 8 == 0 && w.cols > 0 && w.cols % 32 == 0 && jobs && njobs_dev && njobs > 0 && x && out, "experts");
+    if (w.form == ExpertForm::IQ_ROWS || w.form == ExpertForm::IQ_COLS) throw std::logic_error("ds41 bulk experts: no tiles for i-quants yet");
     const size_t row = (size_t) w.cols / 32 * (w.form == ExpertForm::PLANES ? 16 : 17);
     const MoeW m{(const char*) w.base, w.stride, row, w.rows, w.cols, w.ep};
     const __half* xh = reinterpret_cast<const __half*>(x);
@@ -260,6 +261,8 @@ void experts(const Experts& w, const BigJob* jobs, const int* njobs_dev, int njo
             mma_launch<T_MX_PACKED_ROWS>(m, jobs, njobs_dev, njobs, xh, out, st);
             break;
         case ExpertForm::PACKED_COLS: mma_launch<T_MX_PACKED_COLS>(m, jobs, njobs_dev, njobs, xh, out, st); break;
+        case ExpertForm::IQ_ROWS:
+        case ExpertForm::IQ_COLS: break;   // (above)
     }
     done("experts");
 }

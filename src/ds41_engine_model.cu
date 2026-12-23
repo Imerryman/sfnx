@@ -42,6 +42,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <thread>
+#include <tuple>
 
 namespace fnx::ds41 {
 namespace {
@@ -404,14 +405,16 @@ void print_budget(const Runtime& r, const Gguf& g, size_t pc_budget, bool droppe
 }
 }  // namespace
 // Every resident expert's gate|up and down turned to two planes where they lie, through the card's scratch (no Engine has
-// it yet). An expert keeps its address and its bytes' room.
+// it yet). An expert keeps its address and its bytes' room. Matrices in i-quants came as the kernels read them.
 static void split_experts(Runtime& r) {
     for (auto& c : r.loader->cards) {
         check(cudaSetDevice(c.device), "ds41 planes device");
-        const size_t matrix = r.plan.model.cards[c.logical].expert / 3;   // gate, up and down take as much each
-        if (matrix % 17 || c.memory.scratch < 2 * matrix) throw std::runtime_error("ds41: no room to turn the experts to two planes");
+        const auto& cp = r.plan.model.cards[c.logical];
+        const size_t matrix = size_t(cp.fb1 - cp.fb0) * N * 17;   // gate, up and down take as much each
+        if (c.memory.scratch < 2 * matrix) throw std::runtime_error("ds41: no room to turn the experts to two planes");
         for (const auto& e : c.experts)
-            for (auto [p, bytes] : {std::pair<void*, size_t>{e.gu, 2 * matrix}, {e.down, matrix}}) {
+            for (auto [p, bytes, mx] : {std::tuple<void*, size_t, bool>{e.gu, 2 * matrix, e.kinds.gu == iq::Kind::MXFP4}, {e.down, matrix, e.kinds.dn == iq::Kind::MXFP4}}) {
+                if (!mx) continue;
                 mx_split_planes(p, c.scratch, bytes / 17, 0);
                 check(cudaMemcpyAsync(p, c.scratch, bytes, cudaMemcpyDeviceToDevice, 0), "ds41 planes back");
             }
@@ -459,6 +462,8 @@ std::shared_ptr<Runtime> make_runtime(const Gguf& g, int prefix) {
     }
     auto p=plan(ml,&el,r->draft_model?&dl:nullptr,stages_for(prefix?4:NCARD,o.cut),inventory);
     if (prefix) p=prefix_plan(p,g,prefix,int(env_int("FNX_DS41_RANGE_CUT",0)),env_int("FNX_DS41_RANGE_ONE",0)!=0);
+    if (!experts_mxfp4(p) && (!cpu_pool || !o.split || !o.pack8 || tier_admit_option()))
+        throw std::runtime_error("ds41: this file has experts in i-quants, which need the full CPU pool (FNX_CPU_POOL=1, FNX_DS41_COLD=pool), FNX_DS41_MX_SPLIT=1, FNX_DS41_CPU_PACK8=1 and FNX_TIER_ADMIT=0");
     if (NCARD == 8) {
         reserve_eight(p, devices8, size_t(o.headroom) << 20);
     } else if (owner >= 0) {
@@ -484,7 +489,7 @@ std::shared_ptr<Runtime> make_runtime(const Gguf& g, int prefix) {
                       owner,owner>=0?dspark_scratch_bytes():0,o.staging,
                       !compact ? WindowNeed{} : [&, taps = owner >= 0](const CardPlan& c, const StagePlan& st) {
                           return window_bytes(c, st, o.prompt_rows, load_context(), taps && st.head && c.dev == p.cards[st.card0].dev && c.dev != owner,
-                                              bulk_bytes(r->bulk, c, st, load_context()));
+                                              bulk_bytes(r->bulk, p, c, st, load_context()));
                       });
     if (const auto& d = r->plan.draft; d.enabled())
         std::fprintf(stderr, "ds41 DSpark plan: CUDA %d, taps CUDA %d, weights %zu B, buffers %zu B, graph/allocator allowance %zu B, reserve %zu B\n",

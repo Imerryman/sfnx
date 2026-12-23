@@ -225,6 +225,25 @@ inline std::vector<float> dequant(const Tensor& t) {
     }
     return y;
 }
+// row r of a matrix whose rows are read one at a time (ds41's dense ones), as ggml's dequantize_row_* makes it
+inline void dense_row(const Tensor& t, int64_t r, std::vector<float>& y) {
+    const uint8_t* p = t.data + (size_t) r * t.row_bytes();
+    const int64_t n = t.ne[0];
+    y.resize((size_t) n);
+    for (int64_t i = 0; i < n; ++i) {
+        float& v = y[(size_t) i];
+        uint16_t h = 0;
+        if (t.type == T_BF16 || t.type == T_F16) std::memcpy(&h, p + 2 * i, 2);
+        switch (t.type) {
+            case T_F32: std::memcpy(&v, p + 4 * i, 4); break;
+            case T_F16: v = f16_to_f32(h); break;
+            case T_BF16: { const uint32_t u = (uint32_t) h << 16; std::memcpy(&v, &u, 4); break; }
+            case T_Q6_K: v = xs_q6k_value(p + i / 256 * 210, (int) (i % 256)); break;
+            default: throw std::runtime_error(t.name + ": its rows are not read in " + type_name(t.type));
+        }
+        if (!std::isfinite(v)) throw std::runtime_error(t.name + " has a value that is not finite");
+    }
+}
 // n values (a multiple of 32) as Q8_0 blocks, as ggml's quantize_row_q8_0
 inline void quant_q8_0(const float* x, int64_t n, uint8_t* o) {
     for (int64_t k = 0; k < n / 32; ++k, x += 32, o += 34) {

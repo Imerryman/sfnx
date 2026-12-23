@@ -209,7 +209,7 @@ void test_shared_load(Plan p4, Plan p6) {
             c.copied = c.sliced = c.head = 0;
             for (int i = 0; i < 6; ++i)
                 if (const int l = SharedFixture::layers[i / 2]; st.lo <= l && l < st.hi)
-                    c.sliced += g.t(SharedFixture::tensor_name(i)).row_bytes() * 32 * (c.fb1 - c.fb0);
+                    c.sliced += size_t(N) / 32 * 34 * 32 * (c.fb1 - c.fb0);   // (Q8_0 on the cards, the F16 one too)
         }
         const auto load = load_plan(*p, g, 256, 1);
         for (size_t k = 0; k < p->cards.size(); ++k) {
@@ -229,9 +229,8 @@ void test_shared_load(Plan p4, Plan p6) {
                     if (gs != slices.end() || us != slices.end()) failed(label + ": loaded another stage's pair");
                     continue;
                 }
-                const bool packed = i != 4;
-                if (gs == slices.end() || us == slices.end() || us->stack_shared_up || gs->stack_shared_up != packed ||
-                    (packed && gs + 1 != us)) {
+                const bool rounded = i == 4;   // up is F16 in the file
+                if (gs == slices.end() || us == slices.end() || us->stack_shared_up || !gs->stack_shared_up || gs + 1 != us || gs->type != T_Q8_0 || us->type != T_Q8_0) {
                     failed(label + ": pair plan for layer " + std::to_string(l));
                     continue;
                 }
@@ -251,12 +250,6 @@ void test_shared_load(Plan p4, Plan p6) {
                             failed(label + ": unexpected setup refusal: " + e.what());
                     }
                 };
-                if (!packed) {
-                    const DeviceTensor a{*gs, g.t(gate).type, nullptr, arena.data(), arena.data() + code_bytes};
-                    const DeviceTensor b{*us, g.t(up).type, arena.data() + gs->bytes};
-                    reject_setup(a, b, "requires a packed Q8_0 gate/up pair");
-                    continue;
-                }
                 size_t used = 0;
                 const auto gu = load_shared_q8(g.t(gate), *gs, g.t(up), *us, [&](size_t n) {
                     if (n > arena.size() - used) throw std::runtime_error("shared load exceeded original allocation");
@@ -283,7 +276,11 @@ void test_shared_load(Plan p4, Plan p6) {
                     --card.used;
                     reject_setup(gu[0], gu[1], "invalid shared expert gate/up planes");
                 }
-                for (int m = 0; m < 2; ++m) {
+                if (rounded) {
+                    const auto a = gu[0], b = DeviceTensor{*us, g.t(up).type, arena.data() + gs->bytes};
+                    reject_setup(a, b, "requires a packed Q8_0 gate/up pair");
+                }
+                for (int m = 0; m < (rounded ? 1 : 2); ++m) {
                     const auto& t = g.t(m == 0 ? gate : up);
                     const auto& v = gu[m];
                     bool equal = v.slice.name == t.name && v.slice.r0 == c.fb0 * 32 &&
@@ -296,6 +293,81 @@ void test_shared_load(Plan p4, Plan p6) {
                                 std::memcmp(d + 2 * b, src + 34 * b, 2) == 0;
                     if (!equal) failed(label + ": changed logical bytes or slice of " + t.name);
                 }
+            }
+        }
+    }
+}
+
+// A dense matrix in another type than Q8_0: every slice has the blocks that ggml's rounding of the whole row gives; an expert's matrix in an i-quant: the
+// units of its FF blocks, and down's D-blocks from the one its first FF block lies in.
+void test_other_types() {
+    std::mt19937 g(1223);
+    const auto tensor = [](const char* name, uint32_t type, int cols, int rows, const std::vector<uint8_t>& data) {
+        fnx::Tensor t;
+        t.name = name, t.type = type, t.ne[0] = cols, t.ne[1] = rows, t.n_dims = 2, t.data = data.data(), t.nbytes = data.size();
+        return t;
+    };
+    constexpr int cols = 1024, rows = 12;
+    for (const uint32_t type : {T_Q6_K, fnx::T_BF16, fnx::T_F16, fnx::T_F32, T_Q8_0}) {
+        const auto ti = fnx::type_info(type);
+        std::vector<uint8_t> data(size_t(cols) * rows / ti.block * ti.bytes);
+        for (auto& x : data) x = uint8_t(g());
+        for (size_t b = 0; b < data.size(); b += size_t(ti.bytes)) {   // (finite scales and values)
+            const uint16_t d = uint16_t(0x1c00 + g() % 0x1000);
+            if (type == T_Q6_K) std::memcpy(&data[b + 208], &d, 2);
+            if (type == T_Q8_0 || type == fnx::T_F16) std::memcpy(&data[b], &d, 2);
+            if (type == fnx::T_BF16) data[b + 1] &= 0x3f;
+            if (type == fnx::T_F32) data[b + 3] &= 0x3f;
+        }
+        const auto t = tensor("blk.3.attn_kv.weight", type, cols, rows, data);
+        std::vector<uint8_t> whole = data;
+        if (type != T_Q8_0) {
+            const auto y = fnx::dequant(t);
+            whole.resize(size_t(cols) * rows / 32 * 34);
+            fnx::quant_q8_0(y.data(), int64_t(y.size()), whole.data());
+        }
+        for (const auto [r0, n, c0, c] : {std::array<int, 4>{0, rows, 0, cols}, {3, 5, 0, cols}, {0, rows, 96, 32}, {7, 4, 512, 416}}) {
+            Slice s;
+            s.name = t.name, s.type = T_Q8_0, s.r0 = r0, s.rows = n, s.c0 = c0, s.cols = c, s.bytes = size_t(n) * c / 32 * 34;
+            const auto h = dense_slice(t, s);
+            bool same = h.size() == s.bytes;
+            for (int r = 0; same && r < n; ++r) same = !std::memcmp(&h[size_t(r) * c / 32 * 34], &whole[(size_t(r0 + r) * cols + c0) / 32 * 34], size_t(c) / 32 * 34);
+            ++checks;
+            if (!same) failed("a dense slice of " + fnx::type_name(type) + ": rows " + std::to_string(r0) + ", columns " + std::to_string(c0));
+        }
+    }
+    namespace iq = fnx::iq;
+    for (const uint32_t type : {fnx::T_IQ2_XXS, fnx::T_IQ2_XS, fnx::T_IQ2_S, fnx::T_IQ3_XXS, fnx::T_IQ3_S}) {
+        iq::Kind k;
+        iq::kind_of(type, k);
+        std::vector<uint8_t> data(size_t(2) * N * FF / 256 * iq::block_bytes(k));   // two experts
+        for (size_t i = 0; i < data.size(); i += 4) {
+            const uint32_t x = g();
+            std::memcpy(&data[i], &x, std::min<size_t>(4, data.size() - i));
+        }
+        for (const bool down : {false, true}) {
+            auto t = tensor(down ? "blk.3.ffn_down_exps.weight" : "blk.3.ffn_up_exps.weight", type, down ? FF : N, down ? N : FF, data);
+            t.ne[2] = 2, t.n_dims = 3;
+            for (const auto [b0, b1] : {std::pair<int, int>{0, FFB}, {19, 48}, {60, 72}, {31, 32}, {8, 16}}) {
+                Slice s;
+                s.name = t.name, s.type = type, s.layer = 3, s.expert = 1;
+                (down ? s.c0 : s.r0) = b0 * 32, (down ? s.cols : s.rows) = (b1 - b0) * 32, (down ? s.rows : s.cols) = N;
+                const size_t unit = down ? iq::dn_unit(k, N) : iq::gu_unit(k, N), d = iq::d_block(k, N);
+                const int blocks = down ? (b1 - 1) / 8 - b0 / 8 + 1 : 0;
+                s.bytes = size_t(b1 - b0) * unit + size_t(blocks) * d;
+                const auto h = iq_slice(t, s);
+                const uint8_t* m = data.data() + data.size() / 2;
+                std::vector<uint8_t> want(unit);
+                bool same = h.size() == s.bytes;
+                for (int b = b0; same && b < b1; ++b) {
+                    if (down) iq::pack_dn(k, m, N, FF, b, want.data());
+                    else iq::pack_gu(k, m + size_t(b) * 32 * t.row_bytes(), N, want.data());
+                    same = !std::memcmp(&h[size_t(b - b0) * unit], want.data(), unit);
+                }
+                want.resize(std::max(unit, d));
+                for (int b = 0; same && b < blocks; ++b) iq::pack_d(k, m, N, FF, b0 / 8 + b, want.data()), same = !std::memcmp(&h[size_t(b1 - b0) * unit + size_t(b) * d], want.data(), d);
+                ++checks;
+                if (!same) failed(std::string("an expert's slice in ") + iq::name(k) + (down ? ", down" : ", up") + ": FF blocks " + std::to_string(b0) + " to " + std::to_string(b1));
             }
         }
     }
@@ -2597,6 +2669,79 @@ void test_frozen_routes() {
     reject([&]{ sample(1); }, "missing layer");
 }
 
+// Unsloth's UD-Q2_K_XL: the MXFP4 file's keys and shapes with experts of seven sizes, and dense matrices in three types
+void test_q2(const Layout& us, const Layout& me, const Layout& ds) {
+    using fnx::iq::Kind;
+    const Layout q2 = read_layout(DIR + "unsloth-UD-Q2_K_XL.txt");
+    const auto stages = stages_for(fnx::NCARD, L0_DEFAULT);
+    const auto box = fnx::NCARD == 8 ? example_eight_cards() : std::vector<Card>{};
+    const Plan p = plan(q2, &me, &ds, stages, box), mx = plan(us, &me, &ds, stages, box);
+    const auto expect = [&](bool ok, const std::string& what) {
+        ++checks;
+        if (!ok) failed("UD-Q2_K_XL: " + what);
+    };
+    expect(!experts_mxfp4(p) && experts_mxfp4(mx) && expert_bytes(mx, 7) == size_t(EXPERT_BYTES), "whose experts are MXFP4");
+    struct Group { int lo, hi; Kind gu, dn; };
+    size_t all = 0, file = 0;
+    for (const auto& x : {Group{0, 2, Kind::IQ2_XS, Kind::MXFP4}, {2, 5, Kind::IQ2_XXS, Kind::IQ2_XXS}, {5, 15, Kind::IQ2_XXS, Kind::IQ3_XXS}, {15, 20, Kind::IQ2_S, Kind::MXFP4},
+                          {20, 25, Kind::IQ2_S, Kind::IQ3_S}, {25, 30, Kind::IQ3_XXS, Kind::IQ3_S}, {30, 40, Kind::IQ3_XXS, Kind::IQ3_XXS}})
+        for (int l = x.lo; l < x.hi; ++l) {
+            expect(p.kinds_of(l).gu == x.gu && p.kinds_of(l).dn == x.dn, "layer " + std::to_string(l) + "'s types");
+            size_t in_file = 0;
+            for (const char* m : {"ffn_gate_exps.weight", "ffn_up_exps.weight", "ffn_down_exps.weight"}) {
+                const auto& t = q2.tensors.at("blk." + std::to_string(l) + "." + m);
+                in_file += size_t(t.ne[0] * t.ne[1] / fnx::type_info(t.type).block * fnx::type_info(t.type).bytes);
+            }
+            const size_t ours = expert_bytes(p, l);
+            expect(ours >= in_file && double(ours) < 1.02 * double(in_file), "layer " + std::to_string(l) + ": an expert has " + std::to_string(ours) + " bytes, " + std::to_string(in_file) + " in the file");
+            all += ours * NEXP, file += in_file * NEXP;
+        }
+    expect(file == 191138365440ull && double(all) < 1.005 * double(file), "all experts: " + std::to_string(all) + " bytes, " + std::to_string(file) + " in the file");
+    // The dense matrices are on the cards what the MXFP4 file's are
+    for (size_t k = 0; k < p.cards.size(); ++k)
+        expect(p.cards[k].copied == mx.cards[k].copied && p.cards[k].head == mx.cards[k].head && p.cards[k].g0 == mx.cards[k].g0, "card " + std::to_string(k) + "'s dense matrices");
+    expect(p.dspark_device_weights == mx.dspark_device_weights, "the draft's weights");
+    std::vector<ExpertId> rank;
+    for (int e = NEXP; e-- > 0;)
+        for (int l = 0; l < NL; ++l) rank.push_back({l, e});
+    const auto load = load_plan(p, q2, 4096, 6, rank), was = load_plan(mx, us, 4096, 6, rank);
+    for (size_t si = 0; si < load.model.stages.size(); ++si) {
+        const auto& st = load.model.stages[si];
+        int64_t hot = 0;
+        size_t largest = 0;
+        std::vector<size_t> held(size_t(st.ncard), 0);
+        for (int l = st.lo; l < st.hi; ++l) {
+            const auto n = std::count(load.resident[size_t(l)].begin(), load.resident[size_t(l)].end(), char(1));
+            hot += n, largest = std::max(largest, expert_bytes(p, l));
+            for (int k = 0; k < st.ncard; ++k) held[size_t(k)] += size_t(n) * expert_bytes(load.model, l, load.model.cards[size_t(st.card0 + k)]);
+        }
+        expect(hot == st.resident && hot > was.model.stages[si].resident, "stage " + std::to_string(si) + " holds " + std::to_string(hot) + " experts, " + std::to_string(was.model.stages[si].resident) + " in MXFP4");
+        bool tight = hot == st.experts;
+        for (int k = 0; k < st.ncard; ++k) {
+            const auto& c = load.model.cards[size_t(st.card0 + k)];
+            const auto& m = load.memory[size_t(st.card0 + k)];
+            size_t bytes = 0;
+            bool types = true;
+            for (const auto& s : load.slices[size_t(st.card0 + k)]) {
+                if (s.expert >= 0) bytes += s.bytes, types = types && s.type == q2.tensors.at(s.name).type;
+                else types = types && (s.type == T_Q8_0 || (s.type == fnx::T_F32 && q2.tensors.at(s.name).type == fnx::T_F32));
+            }
+            expect(m.experts == held[size_t(k)] && m.experts == bytes && m.total() <= c.usable && types, "card " + std::to_string(st.card0 + k) + "'s experts");
+            tight = tight || c.usable - m.total() < largest * size_t(c.fb1 - c.fb0) / FFB + fnx::iq::d_block(Kind::IQ3_S, N);
+        }
+        expect(tight, "stage " + std::to_string(si) + " has room for more");
+        std::printf("UD-Q2_K_XL on %d cards, stage %zu: %lld of %lld experts on the cards (MXFP4: %lld)\n", fnx::NCARD, si, (long long) hot, (long long) st.experts, (long long) was.model.stages[si].resident);
+    }
+    const auto refuse = [&](const char* what, const std::function<void(Layout&, Layout&)>& f, const std::string& msg) {
+        Layout m = q2, d = ds;
+        f(m, d);
+        refused(what, m, &me, &d, stages_for(6, L0_DEFAULT), msg);
+    };
+    refuse("gate and up in two types", [](Layout& m, Layout&) { m.tensors["blk.7.ffn_up_exps.weight"].type = fnx::T_IQ2_S; }, "main: block 7's experts have gate in IQ2_XXS and up in IQ2_S");
+    refuse("a draft with experts in an i-quant", [](Layout&, Layout& d) { d.tensors["blk.0.ffn_down_exps.weight"].type = fnx::T_IQ3_S; }, "DSpark: blk.0.ffn_down_exps.weight is IQ3_S, want MXFP4");
+    refuse("an embedding in Q5_K", [](Layout& m, Layout&) { m.tensors["token_embd.weight"].type = fnx::T_Q5_K; }, "main: token_embd.weight is Q5_K, want Q8_0, Q6_K, F16, BF16 or F32");
+}
+
 int main() {
     try {
         test_frozen_routes();
@@ -2630,6 +2775,8 @@ int main() {
         else test_device_staging(fnx::NCARD == 4 ? p4 : p6, us);
         test_draft_placement(p6, us, plan(us, &me, nullptr, two));
         test_shared_load(p4, p6);
+        test_other_types();
+        test_q2(us, me, ds);
         passes("without DSpark on 4 cards", us, &me, nullptr, one);
         passes("without DSpark on 4+2 cards", us, &me, nullptr, two);
         for (int l0 = 1; l0 < NL; ++l0) passes("4+2 cards from layer " + std::to_string(l0), us, &me, &ds, stages_for(6, l0));

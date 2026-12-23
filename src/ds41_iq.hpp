@@ -4,14 +4,13 @@
 
 #include "ds41_kernels.hpp"
 #include "iq_units.hpp"
+#include "numa_arena.hpp"
 
 namespace fnx::ds41 {
 
-// A layer's: gate and up are of one kind, down of its own. An MXFP4 matrix is in two planes (FNX_DS41_MX_SPLIT=1, which such a file needs).
-struct ExpertKinds {
-    iq::Kind gu = iq::Kind::MXFP4, dn = iq::Kind::MXFP4;
-    bool mx() const { return gu == iq::Kind::MXFP4 && dn == iq::Kind::MXFP4; }   // experts_split's
-};
+// A layer's: gate and up are of one kind, down of its own; mx(): experts_split's. An MXFP4 matrix is in two planes (FNX_DS41_MX_SPLIT=1, which
+// such a file needs).
+using ExpertKinds = cpu::LayerKinds;
 
 // experts_split for such a layer: the same jobs, rows of x, h between the products and outputs. gu.ep[e]: where expert e's slot begins
 // (iq::slot), dn.ep[e]: its down units, the D-blocks behind them (null: a cold expert's, no work). fb0: the card's first FF block.
