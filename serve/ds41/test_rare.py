@@ -135,12 +135,12 @@ class Bits(unittest.TestCase):
     """What FNX_BDECODE_BITS=1 has the lab say, held to each other by same_tokens.py: a log in small, one stream reads `N` beside `J`."""
 
     def said(self, *arms, asked=()):
-        """arms: (settings, the bits lane 1's read left or None)"""
+        """arms: (settings, the bits lane 1's read left or None, the tokens it wrote if not 4 5 6)"""
         lines = []
-        for settings, bits in arms:
+        for settings, bits, *wrote in arms:
             lines += [f"lanes_decode set {k}={v}" for k, v in settings.items()]
             if bits: lines += ["lanes_decode bits lane=0: 00000000000000aa", f"lanes_decode bits lane=1: {bits:016x}"]
-            lines += ["lanes_decode J.bin>N.bin (2 lanes): prompts read in 0.4 s", "lanes_decode ids lane=0: 1 2 3", "lanes_decode ids lane=1: 4 5 6"]
+            lines += ["lanes_decode J.bin>N.bin (2 lanes): prompts read in 0.4 s", "lanes_decode ids lane=0: 1 2 3", f"lanes_decode ids lane=1: {wrote[0] if wrote else '4 5 6'}"]
         with tempfile.TemporaryDirectory() as d:
             log = Path(d) / "lab.log"
             log.write_text("\n".join(lines) + "\n")
@@ -163,6 +163,13 @@ class Bits(unittest.TestCase):
         for settings in ({"FNX_DS41_BULK_BESIDE": 8}, {"FNX_DS41_ADAPT": 1}):
             code, out = self.said(({}, 7), (settings, 8))
             self.assertEqual(code, 0, out)
+
+    def test_other_tokens_behind_a_read_in_other_pieces(self):
+        """Such a read rounds otherwise, so its answer may be another one, but the same one each time."""
+        for last, wrong in (("4 5 7", 0), ("4 5 6", 1)):
+            code, out = self.said(({}, 7), ({"FNX_DS41_BULK_BESIDE": 8}, 8, "4 5 7"), ({"FNX_DS41_STAGE_QUEUE": 1}, 8, last))
+            self.assertEqual(code, wrong, out)
+            self.assertEqual("lane 1 writes something else" in out, bool(wrong), out)
 
     def test_a_run_that_does_not_say(self):
         asked = ("3", "@FNX_BDECODE_BITS=1", "J.bin>N.bin")

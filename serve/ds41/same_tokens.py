@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """same_tokens.py LOG [N RUN...]: does each stream of a lab log write what its prompt was answered with first? FNX_BDECODE_IDS=1.
 
-A shorter answer is another one. At temperature 0 a prompt has one answer, whoever it shares its windows with. A sampled stream draws by its windows, from the
-lane's own seed: it is held to the first run of the same lanes under the same settings but those that no token may depend on (FREE). Experts that move have a
+A shorter answer is another one. At temperature 0 a prompt has one answer, whoever it shares its windows with, for each way to read it that adds a row's experts
+up in other pieces (PIECES: rounding, and tokens later). A sampled stream draws by its windows, from the lane's own seed: it is held to the first run of the same lanes under the same settings but those that no token may depend on (FREE). Experts that move have a
 stream's tokens depend on what ran before: those are compared, and may differ. What the script exported counts as set, so this is to run where the lab ran.
 
 FNX_BDECODE_BITS=1: what a read leaves of a prompt is the same to the last bit in every arm with experts that stay, whether somebody writes beside it or not. Only
@@ -49,7 +49,7 @@ for r in runs:
     greedy = float(r["env"].get("FNX_BDECODE_TEMP", "0.6")) == 0   # (0.6: the lab's own)
     rest = sorted((k, v) for k, v in r["env"].items() if k not in FREE)
     for lane, ids in sorted(r["ids"].items()):
-        key = (names[lane], moving) if greedy else (r["name"], lane, *rest)
+        key = (names[lane], moving, *(r["env"].get(k, "") for k in PIECES)) if greedy else (r["name"], lane, *rest)
         if key not in first and any(r["env"].get(k) for k in FREE): missing.append(f"{r['name']} lane {lane}: no run before it without " + ", ".join(sorted(FREE & r["env"].keys())))
         want = first.setdefault(key, ids)
         at = next((i for i, (a, b) in enumerate(zip(want, ids)) if a != b), None if len(want) == len(ids) else min(len(want), len(ids)))
