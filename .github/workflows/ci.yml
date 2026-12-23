@@ -146,3 +146,4 @@ jobs:
       - run: .venv/bin/python -m pytest -q front/
         env:
           FNX_NO_SKIPS: "1"
+      - run: .venv/bin/python -m pytest -q serve/ds41/
