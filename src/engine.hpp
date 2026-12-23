@@ -184,8 +184,8 @@ public:
         throw std::logic_error(of + "'s prompt read was stopped at " + std::to_string(lane_pos(lane)) + " of " + std::to_string(to) +
                                " tokens; it is good for reading on and nothing else");
     }
-    // The same for a window about to go over the lane. One lane is let through half read: the one prefill() is reading on just now. Not those its callbacks have
-    // windows over meanwhile, and never one that is lost.
+    // The same for a window about to go over the lane. One is let through half read: the lane whose next prompt rows prefill() itself is launching just then. Not a
+    // window of its callbacks, over whichever lane, and never one over a lane that is lost.
     void refuse_window(int lane, const char* what) const {
         if (lane != reading_ || lane_lost(lane)) refuse_half_read(lane, what);
     }
@@ -332,13 +332,17 @@ private:
     int state_card(int c) const;
 #if FNX_DS41
     bool admission_prefill_ = false;
-    int reading_ = -1;   // the lane prefill() reads for, while it runs
-    struct PromptPhase {   // that it runs, for the lane that is current when it begins
+    struct PromptPhase {   // prefill() is running
         Engine& e;
-        const bool phase = e.admission_prefill_;
-        const int lane = e.reading_;
-        explicit PromptPhase(Engine& engine) : e(engine) { e.admission_prefill_ = true, e.reading_ = e.cur_; }
-        ~PromptPhase() { e.admission_prefill_ = phase, e.reading_ = lane; }
+        const bool was = e.admission_prefill_;
+        explicit PromptPhase(Engine& engine) : e(engine) { e.admission_prefill_ = true; }
+        ~PromptPhase() { e.admission_prefill_ = was; }
+    };
+    int reading_ = -1;   // the lane whose prompt rows prefill() is launching, for as long as that takes
+    struct PromptRows {
+        Engine& e;
+        explicit PromptRows(Engine& engine) : e(engine) { e.reading_ = e.cur_; }
+        ~PromptRows() { e.reading_ = -1; }
     };
     ds41::VerifyTiming* verify_timing_ = nullptr;
 #endif
