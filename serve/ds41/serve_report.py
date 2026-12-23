@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """serve_report.py RUN_DIR [FROM TO]: what a server went through while somebody else used it, from poly_record.py's record beside it (rec/requests.jsonl, rec/clock.json; figures only) and the engine's busy report: how many
-requests ran at once, how long they waited for a first word, what was read and written, and what the stages and the cards did meanwhile. FROM, TO: HH:MM or HH:MM:SS in UTC. Markdown, standard library only."""
-import calendar, json, sys, time
+requests ran at once, how long they waited for a first word, what was read and written, and what the stages and the cards did meanwhile. FROM, TO: HH:MM or HH:MM:SS in UTC. A read that gave way to a shorter one is told by the
+server as if it had known its first parts from before: "read" is then too small, the time to the first word is right. The engine's own count of what it read, over the whole run, stands at the end. Markdown, standard library only."""
+import calendar, json, re, sys, time
 from pathlib import Path
 
 from stage_share import KINDS, share, stretches
@@ -32,6 +33,8 @@ print(f"\nIn all {sum(read(r) for r in good):,} tokens read (another {sum(r['e']
       f"longest context {max((r['e'].get('prompt_tokens') or 0) + (r['e'].get('output_tokens') or 0) for r in good):,} tokens.")
 late = sorted((r for r in good if (r.get("first_token_s") or 0) > 10), key=lambda r: -r["first_token_s"])
 print(f"\nFirst words after more than 10 s: {len(late)}" + ("; the longest: " + ", ".join(f"{hm(r['a'])} {r['first_token_s']:.0f} s with {read(r):,} tokens to read" for r in late[:6]) if late else ""))
+rows = [int(x) for f in d.glob("*.engine.log") for x in re.findall(r"^ds41 bulk: (\d+) rows at", f.read_text(errors="replace"), re.M)]
+print(f"\nThe engine's own count over the whole run: {sum(rows):,} tokens read in {len(rows)} pieces.")
 clock = json.loads((d / "rec/clock.json").read_text())["wall_minus_monotonic"] if (d / "rec/clock.json").exists() else None
 logs = sorted(d.glob("*.engine.log"))
 if clock and logs:
