@@ -312,13 +312,16 @@ bin/s27_run: build/tool_s27_run.o $(ENG_OBJ)
 bin/s27_bw_probe: build/tool_s27_bw_probe.o
 	@mkdir -p bin
 	$(NVCC) $(NVFLAGS) -o $@ $^
-bin/kbench bin/s27_probe bin/s27_ring_test bin/moe_mma_bench bin/topk_test bin/qsa_split_test bin/kv_page_test bin/lost_word_test: bin/%: build/tool_%.o $(KERN_OBJ) build/moe_mma.o
+bin/kbench bin/s27_probe bin/s27_ring_test bin/moe_mma_bench bin/topk_test bin/kv_page_test bin/lost_word_test: bin/%: build/tool_%.o $(KERN_OBJ) build/moe_mma.o
 	@mkdir -p bin
 	$(NVCC) $(NVFLAGS) -o $@ $^
-# what a first launch waits for, and every module loaded ahead (src/modules.hpp), on one or two cards
-bin/first_launch_test: build/tool_first_launch_test.o build/modules.o build/sum_direct.o $(KERN_OBJ) build/moe_mma.o
+bin/qsa_split_test: build/tool_qsa_split_test.o build/modules.o $(KERN_OBJ) build/moe_mma.o
 	@mkdir -p bin
-	$(NVCC) $(NVFLAGS) -o $@ $^ -lcuda -lpthread
+	$(NVCC) $(NVFLAGS) -o $@ $^ -lcuda
+# what a first launch waits for, and every module of the engine loaded ahead (src/modules.hpp), on one or two cards
+bin/first_launch_test: build/tool_first_launch_test.o $(ENG_OBJ)
+	@mkdir -p bin
+	$(NVCC) $(NVFLAGS) -o $@ $^ -lcublas -lcuda -lpthread
 # the sums straight to every card (src/sum_direct.cu) on the cards: values, their range, a card that never comes
 bin/xfer_bench bin/sum_direct_test: bin/%: build/tool_%.o build/sum_direct.o $(KERN_OBJ) build/moe_mma.o
 	@mkdir -p bin

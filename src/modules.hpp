@@ -19,10 +19,13 @@ struct CodeModule {
 
 // all the kernels of all of them onto the current card, those out of a module already on it too
 void load_modules();
+// whether that has been done for a card: asked before its streams wait for another one
+bool modules_loaded(int card);
 
 }  // namespace fnx
 
-// at the end of a source file with kernels, outside any namespace: its module among code_modules()
+// at the end of a source file with kernels, its own or an included header's, outside any namespace: its module among
+// code_modules(). CI counts the modules of a finished program and compares (.github/workflows/ci.yml)
 #define FNX_CODE_MODULE \
     namespace {         \
     __global__ void k_here() {} \

@@ -24,6 +24,7 @@
 #include <vector>
 
 #include "../src/kernels.hpp"
+#include "../src/modules.hpp"
 
 using namespace fnx;
 
@@ -492,7 +493,7 @@ int main(int argc, char** argv) {
     const unsigned seed = argc > 1 ? (unsigned) std::strtoul(argv[1], nullptr, 10) : 1u;
     std::mt19937 rng(seed);
     ck(cudaSetDevice(0), "device");
-    qsa_preload();
+    load_modules();   // before a card waits for another one's list
     std::printf("qsa_split_test: %d cards on one GPU, QSA_TOP %d, seed %u\n", NCARD, QSA_TOP, seed);
     for (int MP : {8192, 65536}) {
         Pool P;

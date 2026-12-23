@@ -552,9 +552,10 @@ never merged and had a prompt pass's layers enqueued from a thread per card. Nob
 - That johnfink8/sfnx #37, a server that stood still in a prompt read with one core busy inside `libcuda` and its cards idle,
   is the same. The signs are alike. But in the traces here no launch after the warm-up held the host for more than 0.5 ms.
 
-What has changed since: every kernel of the program is on every card before the first wait (`src/modules.hpp`;
-`bin/first_launch_test`). A card that never launches ends a window in seconds, not in some 40 minutes (`src/lost_word.cuh`;
-`bin/lost_word_test`).
+What has changed since, for Flash-Next and the 35B: every kernel of the program is on every card before the first wait
+(`src/modules.hpp`; `bin/first_launch_test`), and a prompt pass refuses to begin on a card where that is not so. A card that
+never launches ends a window in seconds, not in some 40 minutes (`src/lost_word.cuh`; `bin/lost_word_test`). The 27B's and
+Nano's prompt rings wait for each other the same way, and their engines load nothing ahead yet.
 
 Should one stand still again, take the stack before ending it, and `nvidia-smi`:
 `gdb -nx -batch -iex "set print frame-arguments none" -iex "set print entry-values no" -p PID -ex "thread apply all bt 16"`, or
