@@ -32,4 +32,8 @@ What the stages do, percent of the time (first stage, second stage; a wait insid
 | Three agents | 48, 44 | 15, 11 | 0, 15 | 18, 23 | 19, 7 |
 | Six cards, two agents | 38, 17 | 29, 15 | 2, 0 | 19, 54 | 12, 15 |
 
+A request is running for each agent nearly all the time (1.95 of 2 on the mean, 2.92 of 3), so what is idle is not the agents' pauses. A stream has one window on its way at a time; two of them over two equal stages keep a
+stage busy about two thirds of the time as a rule of thumb, and 60 and 68% were measured (computing, waiting for the CPU's experts, drafting). More than that takes more streams, or windows that begin before the last one's
+verdict.
+
 STEP_C_COMES_HERE
