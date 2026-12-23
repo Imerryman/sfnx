@@ -541,6 +541,7 @@ int main(int argc, char** argv) {
                 check_pair(p, 19, 384, g, st);   // the second card of a stage: its slice begins inside a D-block
                 check_pair(p, 5, 64, g, st);     // parts without a unit
                 for (int fb0 : {1, 2, 4, 6, 7}) check_pair(p, fb0, 160, g, st, {2, 5});   // a slice from every place in a D-block
+                check_pair(p, 36, 1152, g, st, {8, 16});   // half of all columns: jobs whose rows of h take a block more than one trip
                 std::printf("  %s checked: %d checks, %d failed\n", name(p).c_str(), checks, fails);
                 std::fflush(stdout);
             }
