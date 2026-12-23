@@ -6,13 +6,18 @@
 #                                                          then the second socket's four copying to each other (4 min)
 #   first_hour8.sh kernels BUILD8                          every kernel test, the ring sums on both sockets' four (2 min)
 #   first_hour8.sh load BUILD8 CUT                         the server: two questions (8 min)
-#   first_hour8.sh cuts BUILD8 [CUT...]                    at each cut (22, then 20) one writer and two, NEXT_FIRST off and on, with the phase counters, and the turns of
-#                                                          one agent and of two as it would serve; then the cuts beside each other (21 min a cut). What
-#                                                          counts is the seconds of a whole agent turn. 23 only if stage 0 is the full one: it waits for the other least
-#   first_hour8.sh turns BUILD8 CUT [VAR=...]              those turns with another setting: FNX_DS41_ADAPT_BACKED=100, once the box has 202 GB for it (11 min)
+#   first_hour8.sh cuts BUILD8 [CUT...]                    22, 20, 20, 22: the turns of one agent and of two as it would serve, a short read every 4 s beside a writer, two long
+#                                                          reads; then all of them beside each other (10 min a load). What counts is finished turns and their tails (19 in 20
+#                                                          within), not what two writers make. 23 only if stage 0 is the full one: it waits for the other least
+#   first_hour8.sh turns BUILD8 CUT [VAR=...]              those turns with another setting: FNX_DS41_ADAPT_BACKED=100, once the box has 202 GB for it (10 min)
+#   first_hour8.sh writers BUILD8 CUT                      only writing, one and two, with the phase counters: the planner's prices for this cut (row_prices.py, 10 min)
 #   first_hour8.sh candidate BUILD8 CUT [VAR=...]          the server as it would serve: every phase, then the captured sessions with whole replies (30 min)
-#   first_hour8.sh arms BUILD8 CUT [VAR=...]               may others write beside a read: always (as it would serve), never, beside those of 1,024 tokens and more; two agents, two beside
-#                                                          a long read, three (15 min each). On six cards "always" made the first word later: the whole turn decides, and the longest wait
+#   first_hour8.sh arms BUILD8 CUT [VAR=...]               does the served profile beat the plain engine? Plain (no slots for a lone one, no sharing, the old give-way rule), then the
+#                                                          profile with reads of 256 tokens and more sharing the cards with writers, then of 1,024 and more; plain again if they lie
+#                                                          within 5%. Short reads beside one writer and two, two agents, two beside a long read, three (15 min each). Finished turns an
+#                                                          hour with two and three agents decide: a profile that does not beat plain is not served
+#   first_hour8.sh room BUILD8 CUT [VAR=...]               room for six long conversations (983,040 positions): four agents at 133,000 tokens, then six, and what the engine says about
+#                                                          its pages: the fewest free, who was parked, paused or waited for one (14 min)
 #   first_hour8.sh placement BUILD8 CUT [START...]         placement8.sh, a load a start: today, half, half, today (8 min each); after two it says what they differ by. Under 1% in every kind
 #                                                          of text: that is enough
 #   first_hour8.sh picks BUILD8 CUT                        the experts one and two agents and the captured sessions pick, for a better placement (20 min; its speed does not count)
@@ -84,20 +89,50 @@ held() {   # held NAME BUILD LIMIT WORK.sh CUT VAR=...      the drafter on card 
     flock -w 7200 "$LOCK" "$here/hold.sh" "$1" "$2" "$3" "$here/$4" "FNX_STAGES=0-3:0-$5,4-7:$5-40" "FNX_DSPARK_DEVICE=${DRAFTER:-4}" "${@:6}"
 }
 
+served="FNX_DS41_BUSY=1 FNX_DS41_SERVER_SLOTS=1 FNX_DS41_FETCH=1 FNX_DS41_NEXT_FIRST=1" fast="SET=FNX_DS41_DRAFT_FAST=2 FNX_DS41_BULK_SHARED=2048"
 short="FNX_DS41_BULK_QUICK=7 FNX_DS41_BULK_CPU_US=141,65,22.5"   # how short reads weigh copying an expert against computing it: the served profile's since 12-23
 turns() {   # turns BUILD CUT [VAR=...]
-    held "turns8-$2" "$1" 1500 std_agents.sh "$2" "LABEL=cut$2" "PHASES=open-a one-a open-b one-b two" "ARGS=--turns 8" POOL=786432 FNX_DS41_BUSY=1 FNX_DS41_SERVER_SLOTS=1 FNX_DS41_BULK_BESIDE=8 \
-        FNX_DS41_FETCH=1 FNX_DS41_NEXT_FIRST=1 "SET=FNX_DS41_DRAFT_FAST=2 FNX_DS41_BULK_SHARED=2048" $short "${@:3}"
+    held "turns8-$2" "$1" 1500 std_agents.sh "$2" "LABEL=cut$2" "PHASES=open-a one-a open-b returns1 two" "ARGS=--turns 10" $served POOL=786432 FNX_DS41_BULK_BESIDE=8 FNX_DS41_BULK_BESIDE_FROM=1024 "$fast" $short "${@:3}"
 }
 
-served="FNX_DS41_BUSY=1 FNX_DS41_SERVER_SLOTS=1 FNX_DS41_FETCH=1 FNX_DS41_NEXT_FIRST=1 POOL=786432"
+beside() { (cd "$here" && PYTHONDONTWRITEBYTECODE=1 python3 agent_table.py "$@"); }
+# shellcheck disable=SC2086   # (a pattern on purpose)
+newest() { ls -td "$BASE"/runs/*-$1 | head -"$2" | tac; }   # the last so many runs of a kind, the oldest first
+
 arms() {   # arms BUILD CUT [VAR=...]
-    local a
-    for a in always:FNX_DS41_BULK_BESIDE=8 never:FNX_DS41_BULK_BESIDE=0 long:FNX_DS41_BULK_BESIDE=8,FNX_DS41_BULK_BESIDE_FROM=1024; do
-        held "arm8-${a%%:*}" "$1" 1500 std_agents.sh "$2" "LABEL=${a%%:*}" "PHASES=open-a open-b two beside one-c three" $served $(tr , ' ' <<< "${a#*:}") "SET=FNX_DS41_DRAFT_FAST=2 FNX_DS41_BULK_SHARED=2048" $short "${@:3}" || return
-    done
-    mapfile -t runs < <(ls -td "$BASE"/runs/*-arm8-* | head -3)
-    (cd "$here" && PYTHONDONTWRITEBYTECODE=1 python3 agent_table.py "${runs[2]}" "${runs[1]}" "${runs[0]}")
+    local arm runs phases="PHASES=open-a open-b returns1 two beside returns2 three"
+    one_arm() {
+        local how=()
+        if [[ $1 == plain ]]; then how=("CFG=giveway_new_tokens=false giveway_times=2" FNX_DS41_BUSY=1)   # as in the run of 2026-12-23 00:17 (std-b65)
+        else how=($served FNX_DS41_BULK_BESIDE=8 "FNX_DS41_BULK_BESIDE_FROM=$1" "$fast" $short); fi
+        held "arm8-$1" "$2" 1600 std_agents.sh "$3" "LABEL=$1" "$phases" "ARGS=--turns 10" POOL=786432 "${how[@]}" "${@:4}"
+    }
+    for arm in plain 256 1024; do one_arm "$arm" "$@" || return; done
+    mapfile -t runs < <(newest "arm8-*" 3); beside "${runs[@]}"
+    (cd "$here" && PYTHONDONTWRITEBYTECODE=1 python3 - "${runs[@]}" <<'PY'
+import json, sys
+from pathlib import Path
+from agent_bench import both
+def hour(d, p):   # finished turns an hour in the time all were at it
+    rows = [r for f in Path(d).glob("*.turns.jsonl") for r in map(json.loads, open(f)) if r["phase"] == p and "error" not in r and r["new"] < 4000]
+    x = both(rows, sorted({r["who"] for r in rows}))
+    return 3600 * sum(x[0] < r["last"] <= x[1] for r in rows) / (x[1] - x[0]) if x else float("nan")
+print("finished turns an hour:", "; ".join(f"{p}: " + ", ".join(f"{Path(d).name[12:]} {hour(d, p):.0f}" for d in sys.argv[1:]) for p in ("two", "three")))
+more = {p: max(hour(d, p) for d in sys.argv[2:]) / hour(sys.argv[1], p) - 1 for p in ("two", "three")}
+print("the better arm against plain: " + ", ".join(f"{p} {100 * v:+.1f}%" for p, v in more.items()))
+sys.exit(7 if any(abs(v) < 0.05 for v in more.values()) else 0)
+PY
+    ); (( $? == 7 )) || return 0
+    echo "within 5%: plain once more"; one_arm plain "$@" || return
+    mapfile -t runs < <(newest "arm8-*" 4); beside "${runs[@]}"
+}
+
+room() {   # room BUILD CUT [VAR=...]
+    held room8 "$1" 1800 std_agents.sh "$2" LABEL=room "PHASES=open-a open-b open-c open-d four open-e open-f six" "ARGS=--turns 8" $served POOL=983040 FNX_DS41_BULK_BESIDE=8 "$fast" $short "${@:3}" || return
+    local r e; r=$(newest room8 1); e=$r/room.engine.log
+    beside "$r"
+    echo "pages of 512: $(grep -oE 'K/V pool \([a-z0-9]+\) [0-9]+ positions free' "$e" | head -1) after the load; fewest free where it says so: $(grep -oE '[0-9]+ pages free' "$e" | sort -n | head -1 || true)"
+    echo "parked because the pool was short: $(grep -c 'K/V pool short .* parked' "$e"); paused because it was full: $(grep -c 'K/V pool full' "$e"); waits for a page: $(grep -c 'waits for a page' "$e"); parked because a lane was wanted: $(grep -c 'conversation cache: parked' "$e"); admissions refused: $(grep -c 'the engine refused slot' "$r/room.server.log")"
 }
 
 placement() {   # placement BUILD CUT [START...]
@@ -115,12 +150,14 @@ case ${1:-} in
     accept) export BASE LOCK IMAGE KNOWN; [[ ${LOCKED:-} ]] && accept "$2" || LOCKED=1 flock -w 7200 "$LOCK" "$0" accept "$2";;
     kernels) held kernels8 "$2" 400 kernels.sh 23;;
     load) held load8 "$2" 900 load8.sh "${3:-22}" "${@:4}";;
-    cuts) for cut in "${@:3}" $( (( $# > 2 )) || echo 22 20 ); do held "writers8-$cut" "$2" 1000 writers8.sh "$cut" && turns "$2" "$cut" || exit; done
-        source "$BASE/cards8.env"; mapfile -t runs < <(ls -td "$BASE"/runs/*-turns8-* | head -$(( $# > 2 ? $# - 2 : 2 )))
-        (cd "$here" && PYTHONDONTWRITEBYTECODE=1 python3 agent_table.py "${runs[@]}") | grep -E "^(one|two)|std|cut|turn|mean:|beside another|with reads|first word|counted";;
+    cuts) list=("${@:3}"); (( ${#list[@]} )) || list=(22 20 20 22)
+        for cut in "${list[@]}"; do turns "$2" "$cut" || exit; done
+        source "$BASE/cards8.env"; mapfile -t runs < <(newest "turns8-*" "${#list[@]}"); beside "${runs[@]}";;
+    writers) held "writers8-$3" "$2" 1000 writers8.sh "$3";;
     turns) turns "${@:2}";;
     candidate) held "candidate8-${3:-22}" "$2" 3000 candidate.sh "${3:-22}" "LABEL=eight" "POOL=786432" $short "${@:4}";;
     arms) arms "${@:2}";;
+    room) room "${@:2}";;
     placement) placement "${@:2}";;
     picks) held picks8 "$2" 2400 candidate.sh "${3:-22}" LABEL=picks POOL=786432 "PHASES=open-a one-a open-b one-b two" FNX_DS41_ROUTE_LOG=/out/routes.txt $short "${@:4}" && bash "$here/squeeze_log.sh" "$(ls -td "$BASE"/runs/*-picks8 | head -1)/routes.txt";;
     *) sed -n '2,/^set -uo/p' "$0" | grep "^#"; exit 2;;

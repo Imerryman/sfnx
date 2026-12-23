@@ -3,7 +3,7 @@
 A step is a command line; it finds the server in SERVER_URL and the engine's log in SERVER_LOG. "SECONDS:command" gives it a limit (1800). Before
 each step it looks for /out/yield (hold.sh writes it when somebody else waits for the cards) and stops there. The server takes its settings from
 this process's environment, as serve_ab.py's does: MODEL, FNX_*, CONV_CACHE_MIB, FRONT_CPUS, SERVE_LIMIT; CONFIG=file.json: from that service's own
-config instead. LABEL.ready exists while it answers."""
+config instead; CFG="KEY=JSON ...": single keys of it. LABEL.ready exists while it answers."""
 import http.client, json, os, re, signal, subprocess, sys, time
 from pathlib import Path
 
@@ -18,6 +18,9 @@ else:
     cfg.update(exe=str(Path("bin/sfnx").resolve()), tokenizer=str(Path("data/tokenizer-ds41").resolve()), cwd=str(Path.cwd()))
     cfg.pop("gpu", None)
     cfg.pop("env", None)   # the service's own settings would go over this run's, without a word
+for x in os.environ.get("CFG", "").split():   # single keys of the service's config for this run: CFG="giveway_new_tokens=false giveway_times=2"
+    k, v = x.split("=", 1)
+    cfg[k] = json.loads(v)
 cfg.update(log=str(out / f"{label}.engine.log"), port=port, host="127.0.0.1")
 (out / f"{label}.config.json").write_text(json.dumps(cfg, indent=1))
 (out / f"{label}.env").write_text("".join(f"{k}={v}\n" for k, v in sorted(os.environ.items()) if k.startswith(("FNX_", "CONV", "BATCH", "FRONT"))))

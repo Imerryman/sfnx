@@ -11,7 +11,12 @@ order given (default: all):
   two               a and b at once                                     beside   c's long read arrives while a and b go on with their turns
   three             a, b and c at once                                  fan3, fan5   a starts so many sub-agents, new conversations on its
                                                                         system prompt, four turns each and a report; then a reads the reports
+and only when asked for:
+  returns1, returns2   a gets a tool's answer of about 190 tokens every --every seconds, as if its tools took that long, while b (and c) write at length: the figures
+                       are a's, the writers' speed and longest gap beside them      open-d, open-e, open-f, four, six   as many long sessions: d, e and f are a, b and
+                       c from another place on, the same length, sharing only the system prompt and the task
 
+p95: nineteen in twenty stay within it. turns an hour: finished in the time every one of them was at it.
 LABEL.turns.jsonl has a line a request, LABEL.phases.jsonl one a phase, summary.txt the same in words. first: from the request to the first piece
 of the reply, whatever it is (seen: to the first text or call after the thinking). speed: tokens after the first over the time they took.
 turn: to the last piece; of 100 tokens: at the medians, whatever a run happened to write. total: tokens all sessions wrote a second while every
@@ -25,6 +30,8 @@ try: import regex   # its searches can be given up
 except ImportError: regex = None
 CAP = 640          # characters a tool answers with, about 190 tokens of code, where the session does not say (its caps, turn by turn)
 SUB_TURNS = 4
+NOTE = "Before you go on: write down in full what you have found so far, as a design note of at least 1,500 words, section by section. Do not call a tool."
+MORE = "Now the next sections of that note, again at least 1,500 words. Do not call a tool."
 CLOSE = "Report now what you found, in three sentences, without calling another tool."
 
 
@@ -193,6 +200,13 @@ class Session:
         return row
 
 
+def moved_on(d):   # another conversation of the same length: the same exchanges, a thought and call with its answer each, from another place on
+    head, rest = d["messages"][:2], d["messages"][2:]
+    pairs = [rest[i:i + 2] for i in range(0, len(rest), 2)]
+    k = len(pairs) // 3
+    return dict(d, messages=head + [m for p in pairs[k:] + pairs[:k] for m in p])
+
+
 def both(rows, who):
     """From when to when every one of `who` was at it, and the rows of each: None if they never were."""
     mine = {w: [r for r in rows if r["who"] == w] for w in who}
@@ -238,6 +252,7 @@ def main():
     ap.add_argument("--model")
     ap.add_argument("--think", default="high", help="none, low, high, max: as the client asks for it")
     ap.add_argument("--turns", type=int, default=12, help="of an agent alone; where several work, of the first to end twice as many")
+    ap.add_argument("--every", type=float, default=4.0, help="returns1, returns2: seconds from one of a's requests to its next, if the one before is through")
     ap.add_argument("--most", type=int, default=1000, help="tokens a reply may have")
     ap.add_argument("--temp", type=float, default=0.6)
     ap.add_argument("--top-p", type=float, default=0.95)
@@ -247,10 +262,12 @@ def main():
     folder, out = Path(a.set), Path(a.out)
     every = ["open-a", "one-a", "open-b", "one-b", "two", "beside", "one-c", "three", "fan3", "fan5"]
     phases = a.phases or every
-    if bad := [p for p in phases if p not in every]: sys.exit(f"no such phase: {bad}")
+    if bad := [p for p in phases if p not in every + ["open-d", "open-e", "open-f", "four", "six", "returns1", "returns2"]]: sys.exit(f"no such phase: {bad}")
     c, repo = Client(a), Repo(json.loads((folder / "repo.json").read_text()))
     subs = json.loads((folder / "subs.json").read_text())
     s = {n: Session(c, n, json.loads((folder / f"{n}.json").read_text()), repo, i + 1) for i, n in enumerate("abc")}
+    if any(p in ("open-d", "open-e", "open-f", "four", "six") for p in phases):
+        s.update({n: Session(c, n, moved_on(json.loads((folder / f"{of}.json").read_text())), repo, i + 4) for i, (n, of) in enumerate(zip("def", "abc"))})
     alone = {}   # session: (tokens a second, seconds of a turn of 100) with nobody beside it
     stages = [tuple(map(int, x.split(":")[1].split("-"))) for x in os.environ.get("FNX_STAGES", "").split(",") if ":" in x]
     log = Path(a.engine_log) if a.engine_log else None
@@ -272,6 +289,38 @@ def main():
         for x in ts: x.start()
         for x in ts: x.join()
         return rows
+
+    def returns(phase, writers):
+        mine, theirs, lock, done, caps = [], [], threading.Lock(), threading.Event(), s["a"].caps
+
+        def write(w):
+            x, k = s[w], 0
+            while not done.is_set():
+                last, say = x.messages[-1], MORE if k else NOTE
+                if last["role"] == "tool": x.messages[-1] = dict(last, content=last["content"] + "\n\n" + say)
+                elif last["role"] == "user": x.messages[-1] = dict(role="user", content=say)
+                else: x.messages.append(dict(role="user", content=say))
+                r = x.turn(phase, 2 * a.most)
+                with lock: theirs.append(r)
+                k += 1
+                if "error" in r: break
+
+        def read():
+            t0 = time.monotonic()
+            for k in range(a.turns):
+                time.sleep(max(0.0, t0 + 3 + k * a.every - time.monotonic()))   # (3: the writers have begun)
+                r = s["a"].turn(phase)
+                mine.append(r)
+                if "error" in r: break
+            done.set()
+        s["a"].caps = [CAP]
+        ts = [threading.Thread(target=write, args=(w,)) for w in writers] + [threading.Thread(target=read)]
+        for x in ts: x.start()
+        for x in ts: x.join()
+        s["a"].caps = caps
+        ok = [r for r in theirs if "error" not in r]
+        return mine + [r for r in theirs if "error" in r], dict(writers=len(writers), w_speed=st.median(x) if (x := [r["speed"] for r in ok if r.get("speed")]) else None, w_pause=max((r["pause"] for r in ok), default=None),
+                                                                 w_pauses=sum(r["pauses"] for r in ok), w_tokens=sum(r["n"] for r in ok))
 
     def fan(phase, k):
         rows, lock, reports = [], threading.Lock(), [None] * k
@@ -306,6 +355,8 @@ def main():
         elif p == "two": rows = play(p, {"a": 2 * a.turns, "b": 2 * a.turns})
         elif p == "beside": rows = play(p, {"a": 0, "b": 0, "c": 1}, threading.Event())
         elif p == "three": rows = play(p, {"a": 2 * a.turns, "b": 2 * a.turns, "c": 2 * a.turns})
+        elif p in ("four", "six"): rows = play(p, {w: a.turns for w in "abcdef"[:4 if p == "four" else 6]})
+        elif p.startswith("returns"): rows, extra = returns(p, "bc"[:int(p[7:])])
         else: rows, extra = fan(p, int(p[3:]))
         ok, bad = [r for r in rows if "error" not in r], [r for r in rows if "error" in r]
         failed += len(bad)
@@ -317,11 +368,14 @@ def main():
                  pause_med=med("pause"), wrote=sum(r["n"] for r in ok),
                  kept=sum(r["draft_n_accepted"] or 0 for r in ok) / d if (d := sum(r["draft_n"] or 0 for r in ok)) else None, calls=sum(len(r["call"]) for r in ok),
                  calls_right=sum(sum(r["call"]) for r in ok), cut=sum(r["finish"] == "length" for r in ok), **extra)
+        late = lambda k: sorted(r[k] for r in short)[min(len(short) - 1, int(0.95 * len(short)))] if short else None
+        m.update(first_p95=late("first"), turn_p95=late("turn"))
         who = sorted({r["who"] for r in short})
         # (a turn's own figures from the turns that lay for the most part in the time all were at it: the last to end has the cards to itself)
         x = both(short, who)
         inside = [r for r in short if x and min(x[1], r["last"]) - max(x[0], r["sent"]) > (r["last"] - r["sent"]) / 2]
         each, t100 = together(short, who) or {}, {w: turn100([r for r in inside if r["who"] == w]) for w in who}
+        m.update(turns_h=3600 * sum(x[0] < r["last"] <= x[1] for r in short) / (x[1] - x[0]) if x else None)
         m.update(together=sum(each.values()) or None, turn100=turn100(inside) if inside else None, by={w: dict(together=each.get(w), turn100=t100[w]) for w in who})
         if p.startswith("one") and each: alone[p[-1]] = each[p[-1]], t100[p[-1]]
         if p in ("two", "beside", "three") and each and all(w in alone and t100[w] for w in who):
@@ -339,7 +393,9 @@ def main():
             line += (f"; {len(short)} short turns, medians: {num(m['new'], 0)} new, first {num(m['first'])} s (p90 {num(m['first_p90'])}), seen {num(m['seen'])}, {num(m['n'], 0)} written at "
                      f"{num(m['speed'], 1)} tok/s, turn {num(m['turn'])} s, of 100 tokens {num(m.get('turn100'))}")
         line += f"; total {num(m['together'], 1)} tok/s, reads included" + (f", work {m['work']:.2f} by tokens, {m['work100']:.2f} by turns" if "work" in m else "") + f"; longest pause {num(m['pause'])} s, {m['pauses']} over half a second; calls right {m['calls_right']} of {m['calls']}, cut off {m['cut']}"
-        if extra: line += f"; {extra['fan']} sub-agents done in {extra['fan_s']:.1f} s, {extra['fan_rate']:.1f} tok/s of all, reads included, then a's first word {num(extra['back_first'])} s"
+        line += f"; 19 in 20 first words within {num(m['first_p95'])} s, turns within {num(m['turn_p95'])} s; {num(m['turns_h'], 0)} turns an hour"
+        if "writers" in extra: line += f"; beside {extra['writers']} writing at {num(extra['w_speed'], 1)} tok/s each, longest gap {num(extra['w_pause'])} s, {extra['w_pauses']} over half a second"
+        if "fan" in extra: line += f"; {extra['fan']} sub-agents done in {extra['fan_s']:.1f} s, {extra['fan_rate']:.1f} tok/s of all, reads included, then a's first word {num(extra['back_first'])} s"
         if bad: line += f"; FIRST ERROR {bad[0]['who']} {bad[0]['error'][:200]}"
         print(line, flush=True)
         with open(out / "summary.txt", "a") as f: f.write(line + "\n")

@@ -22,12 +22,16 @@ def again(d, label, phases):   # what several did together, reckoned anew from t
     turns = [r for r in map(json.loads, open(d / f"{label}.turns.jsonl")) if "error" not in r and r["new"] < 4000]
     alone = {}
     for p, m in phases.items():
-        rows = [r for r in turns if r["phase"] == p]
+        rows = [r for r in turns if r["phase"] == p and (r["who"] == "a" or not p.startswith("returns"))]   # (returns: a's; the writers beside it have figures of their own)
+        for k in ("first", "turn"):
+            if rows: m[f"{k}_p95"] = sorted(r[k] for r in rows)[min(len(rows) - 1, int(0.95 * len(rows)))]
+        if x := both(rows, sorted({r["who"] for r in rows})): m["turns_h"] = 3600 * sum(x[0] < r["last"] <= x[1] for r in rows) / (x[1] - x[0])
+        if rows: m["hundred"] = 100 * sum(r["turn"] for r in rows) / sum(r["n"] for r in rows)
         if x := [r["first"] - r["prompt_ms"] / 1e3 for r in rows if r.get("prompt_ms") is not None]: m["late"] = st.median(x)
         who = sorted({r["who"] for r in rows})
         if p.startswith("one") and rows: alone[p[-1]] = together(rows, who)[p[-1]], turn100(rows)
         if p.startswith("one") and rows: m["split"] = tuple(st.mean(v) for v in zip(*((r["first"] - (r.get("prompt_ms") or 0) / 1e3, (r.get("prompt_ms") or 0) / 1e3, r["last"] - r["sent"] - r["first"], 0.0) for r in rows)))
-        if p in ("two", "beside", "three") and (x := both(rows, who)):
+        if p in ("two", "beside", "three", "four", "six") and (x := both(rows, who)):
             inside = [r for r in rows if min(x[1], r["last"]) - max(x[0], r["sent"]) > (r["last"] - r["sent"]) / 2]
             each, t100 = together(rows, who), {w: turn100([r for r in inside if r["who"] == w]) if any(r["who"] == w for r in inside) else None for w in who}
             med = lambda k, rows=inside: st.median(v) if (v := [r[k] for r in rows if r.get(k) is not None]) else None
@@ -89,17 +93,18 @@ def cards(d, phase):   # -> per stage: utilization, watts
 num = lambda x, d=2: "-" if x is None else f"{x:.{d}f}"
 all_ = list(runs())
 if not all_: sys.exit(__doc__)
-order = [p for p in ("open-a", "one-a", "open-b", "one-b", "two", "beside", "one-c", "three", "fan3", "fan5") if any(p in r[2] for r in all_)]
+order = [p for p in ("open-a", "one-a", "open-b", "one-b", "two", "beside", "one-c", "three", "fan3", "fan5", "returns1", "returns2", "open-d", "four", "open-e", "open-f", "six") if any(p in r[2] for r in all_)]
 for p in order:
     cols = [(d, l, r[p]) for d, l, r in all_ if p in r]
     lines = {"": [f"{d.name[12:]}/{l}"[:26] for d, l, _ in cols]}
     get = lambda k, d=2: [num(m.get(k), d) for _, _, m in cols]
     if any(m.get("long") for *_, m in cols): lines["read, tokens a second"] = [", ".join(num(x["rate"], 0) for x in m["long"]) or "-" for *_, m in cols]
     if any(m.get("first") for *_, m in cols):
-        lines |= {"new tokens": get("new", 0), "first word, s": get("first"), "  9 in 10 within": get("first_p90"), "  of it not the read": get("late"), "first text or call, s": get("seen"), "written": get("n", 0), "tok/s a stream": get("speed", 1),
-                  "turn, s": get("turn"), "  mean: waits+reads+writes": ["+".join(f"{v:.2f}" for v in m["split"][:3]) if m.get("split") else "-" for *_, m in cols], "  +beside another's read": [num(m["split"][3]) if m.get("split") else "-" for *_, m in cols], "turn of 100 tokens, s": get("turn100"), "all, tok/s with reads": get("together", 1)}
+        lines |= {"new tokens": get("new", 0), "first word, s": get("first"), "  9 in 10 within": get("first_p90"), "  19 in 20 within": get("first_p95"), "  of it not the read": get("late"), "first text or call, s": get("seen"), "written": get("n", 0), "tok/s a stream": get("speed", 1),
+                  "turn, s": get("turn"), "  19 in 20 turns within": get("turn_p95"), "  100 tokens, all turns": get("hundred"), "  turns an hour": get("turns_h", 0), "  mean: waits+reads+writes": ["+".join(f"{v:.2f}" for v in m["split"][:3]) if m.get("split") else "-" for *_, m in cols], "  +beside another's read": [num(m["split"][3]) if m.get("split") else "-" for *_, m in cols], "turn of 100 tokens, s": get("turn100"), "all, tok/s with reads": get("together", 1)}
     if any("both_s" in m for *_, m in cols): lines |= {"  while all wrote, s": get("both_s", 0), "  turns in it": get("turns_both", 0), "  of it another's read, %": get("beside_read", 0), "  each, tok/s": [", ".join(f"{w} {v}" for w, v in m.get("each", {}).items()) for *_, m in cols]}
     if any("work" in m for *_, m in cols): lines |= {"work, by tokens": get("work"), "work, by turns": get("work100")}
+    if any("w_speed" in m for *_, m in cols): lines |= {"writers, tok/s each": get("w_speed", 1), "  their longest gap, s": get("w_pause"), "  gaps over half a second": get("w_pauses", 0), "  tokens they wrote": get("w_tokens", 0)}
     if any("fan_s" in m for *_, m in cols): lines |= {"sub-agents done, s": get("fan_s", 1), "  all, tok/s with reads": get("fan_rate", 1), "then the first word, s": get("back_first")}
     lines["longest pause, s"], lines["drafts kept"], lines["calls right"] = get("pause"), get("kept"), [f"{m['calls_right']}/{m['calls']}" for *_, m in cols]
     lines["errors"] = get("errors", 0)

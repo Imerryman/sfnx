@@ -23,11 +23,14 @@ fast_serve() {
     local x; for x in ${SET:-}; do export "${x?}"; done   # a run's own in place of these: hold.sh ... SET="NAME=VALUE NAME=VALUE"
 }
 # lab NAME N RUN...: fnx_run lanes_decode block N RUN... on one load, to OUT/NAME.log and .err. Its exit code is the lab's: 3 when a comparison failed, 124
-# when LAB_LIMIT ran out.
+# when LAB_LIMIT ran out. It counts: a lab that ends with fewer runs than it was given fails with 3, whatever it says itself.
 lab() {
-    local name=$1 n=$2 t0=$SECONDS rc; shift 2
+    local name=$1 n=$2 t0=$SECONDS rc x planned=0 done; shift 2
+    for x; do [[ $x == @* ]] || planned=$((planned + 1)); done
     timeout "${LAB_LIMIT:-900}" stdbuf -oL bin/fnx_run "$MODEL" lanes_decode block "$n" "$@" > "$OUT/$name.log" 2> "$OUT/$name.err"; rc=$?
-    say "$name rc=$rc $((SECONDS - t0)) s"
+    done=$(grep -cE '^lanes_decode .* \([0-9]+ lanes[^)]*\): prompts read in |^lanes_decode logits |^ds41 bulk.* rows|^lanes_decode ds41 parked ' "$OUT/$name.log")
+    [[ $rc == 0 && $done -lt $planned ]] && rc=3
+    say "$name rc=$rc $((SECONDS - t0)) s, $done of $planned runs"
     grep -i "error\|exceed\|refus\|throw\|fail" "$OUT/$name.err" | head -5 >> "$OUT/summary.txt"
     return $rc
 }
