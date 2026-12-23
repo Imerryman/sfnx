@@ -9,6 +9,7 @@
 #include "ds41_block.hpp"
 #include "tier_dev.hpp"
 #include <cuda_fp16.h>
+#include <string>
 #include <vector>
 #include <map>
 namespace fnx {
@@ -71,6 +72,7 @@ struct LaneDev {
     int *pt=nullptr,*ctl=nullptr,*mrope=nullptr,*mrope_buf=nullptr;
     std::vector<float*> S=std::vector<float*>(NL),chist=std::vector<float*>(NL);
     DsLane meta; DsLane* gpu=nullptr;
+    ds41_attn::Compressed** rows_host[NL]={};ds41_attn::IndexKey** keys_host[NL]={};   // page-locked copies of its tables
 };
 struct CardBuf {
     // ds41 WP11b: head card only; Engine owns the lifetime.
@@ -84,6 +86,7 @@ struct CardBuf {
     float *R=nullptr,*res=nullptr,*mix=nullptr,*x=nullptr,*bo=nullptr,*hfin=nullptr,*ple_rows=nullptr;
     void *xq=nullptr,*tmpq=nullptr;
     int8_t *tq=nullptr,*tmp_tq=nullptr;float *td=nullptr,*tmp_td=nullptr;
+    int8_t *atq=nullptr;float *atd=nullptr;   // the attention output's split q8 rows, every group's (dense_rows)
     float *hc_scratch=nullptr,*qr=nullptr,*q=nullptr,*kv=nullptr,*apart=nullptr,*att=nullptr,*z=nullptr;
     float *ca=nullptr,*cg=nullptr,*latent=nullptr,*key=nullptr,*iq=nullptr,*iw=nullptr,*score=nullptr,*bscore=nullptr;
     int *sel=nullptr,*blocks=nullptr,*entries=nullptr,*counts=nullptr,*nblocks=nullptr;
@@ -101,6 +104,8 @@ struct CardBuf {
     int logical=0,groups=0,ffs=0,stride=0;
     unsigned* pipe_cnt=nullptr;
     char* pipe_records=nullptr;
+    ds41_attn::Compressed* row_store[NL]={};ds41_attn::IndexKey* key_store[NL]={};   // every lane's pages: page i of positions at rows i * 512 / ratio
+    char* bulk=nullptr;size_t bulk_bytes=0;   // FNX_DS41_BULK_ROWS: the bulk read's room (ds41_bulk.cu)
     struct SlotBufs {
         float *hfin=nullptr,*head_logits=nullptr,*best_v=nullptr;
         int* best_i=nullptr;
@@ -128,6 +133,11 @@ struct CardBuf {
     std::vector<const int**> seg_ctl=std::vector<const int**>((MAXT+1)*GSLOTS);
     std::vector<int*> seg_row0=std::vector<int*>((MAXT+1)*GSLOTS);
 };
+// a card's share of a tensor, by its name
+inline const ds41::DeviceTensor& weight(CardBuf& b,const std::string& name){auto i=b.weights.find(name);if(i==b.weights.end())throw std::runtime_error("ds41: missing device tensor "+name);return *i->second;}
+inline const float* fweight(CardBuf& b,const std::string& name){const auto& w=weight(b,name);if(w.type!=T_F32)throw std::runtime_error("ds41: expected F32 "+name);return (const float*)w.p;}
+inline Q8S qweight(const ds41::DeviceTensor& w){if(w.type!=T_Q8_0)throw std::runtime_error("ds41: expected Q8_0 "+w.slice.name);return {(int8_t*)w.q,(uint16_t*)w.d};}
+inline ds41::HcMix mixw(CardBuf& b,const std::string& base,const char* kind){std::string n=base+"hc_"+kind;return {fweight(b,n+"_fn.weight"),fweight(b,n+"_scale.weight"),fweight(b,n+"_base.weight")};}
 constexpr int ROW_W=N,LANE_ROW_COLS=3,HIST_JOBS=0;
 // HC streams + lagged pre[4] + candidate blocks + latest picks + packed source-20 row/key, padded.
 constexpr int PIPE_ROW_BYTES=D*4+16+2048*4+512*4+368;
@@ -137,6 +147,9 @@ inline void card_slot(CardBuf& b,int s){const auto& o=b.slots.at(s);
 inline void lane_row_extra(const int** p,int r,const LaneDev& l){p[2*MAXT+r]=(const int*)l.gpu;}
 inline void card_lane(CardBuf& b,const LaneDev& l){b.pt=l.pt;b.current=l.gpu;b.active=l.meta;b.S=l.S;b.chist=l.chist;}
 cudaError_t reset_hists(CardBuf&);
+// The packed page j of source l that a lane with these pages has: its rows' place in the stores.
+inline size_t packed_row(const std::vector<int>& pages,int ratio,size_t j){const size_t per=size_t(KVP_POS)/(size_t(256)*ratio);return (size_t(pages.at(j/per))*per+j%per)*256;}
+void ds41_lane_pages(CardBuf&,int lane,const std::vector<int>& pages,size_t from);   // its tables from page `from` on, in stream order
 inline int hist_jobs(CopyJob*,const CardBuf&,const LaneDev*,size_t){return 0;}
 inline const float* draft_src(const CardBuf& b,bool){return b.hfin;}
 constexpr bool MTP_HEAD_EVERY_ROW=false;

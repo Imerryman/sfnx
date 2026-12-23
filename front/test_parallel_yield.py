@@ -144,6 +144,20 @@ class ParallelServiceYield(tp.FakeEngineCase):
         with self.svc.status_lock:
             self.assertEqual(len(self.svc.history), 2)
 
+    def test_without_a_solo_path_every_request_stays_in_its_slot(self):
+        """INFO solo=0: a request alone starts in a slot, and one whose neighbour finished goes on in it."""
+        self.start(2, slot_cache=True, more=["--nosolo"])
+        res = {}
+        long = threading.Thread(target=lambda: res.setdefault("long", self.chat("LONGREPLY please", max_tokens=200)))
+        long.start()
+        time.sleep(0.05)
+        short = self.chat("short", max_tokens=200)
+        long.join(30)
+        self.assertEqual(short["choices"][0]["message"]["content"], "ok, done.")
+        self.assertEqual(res["long"]["choices"][0]["message"]["content"], "ok, " + "la " * 15 + "done.")
+        self.assertEqual([x.split()[0] for x in self.log.read_text().splitlines()], ["BGEN", "BGEN"])
+        self.assertFalse(any(self.engine.slot_busy))
+
     def test_a_slot_given_back_early_keeps_the_claim_of_the_request_that_took_it_next(self):
         """A request whose consumer left mid-reply hands its slot to the background BDONE wait.  When that BDONE is
         already there, the wait frees the slot at once and a waiting request takes it; the request leaving must not

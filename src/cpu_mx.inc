@@ -12,6 +12,12 @@
 
 namespace mx {
 
+// f(0), f(1) .. f(N - 1) written out, each index a constant. At -O2 the compiler leaves loops of four or eight as loops, and with them
+// decoded weights, partial sums and accumulators in memory: 69 instructions a row and step where these are 35.
+template <class F, int... I> [[gnu::always_inline]] inline void written_out(std::integer_sequence<int, I...>, F&& f) { (f(std::integral_constant<int, I>{}), ...); }
+template <int N, class F> [[gnu::always_inline]] inline void times(F&& f) { written_out(std::make_integer_sequence<int, N>{}, f); }
+#define MX_EACH [&](auto I_) __attribute__((always_inline))
+
 // up to 8 activation rows of a call: block k's 32 int8 values at q[t] + k * qs, its scale d[t][k], its -12 x sum c[t][k]
 struct Rows {
     const int8_t* q[MB_ENT_ROWS];
@@ -31,18 +37,19 @@ struct Dec {
     __m256i a1[4], a2[4];
     __m256 dw;
 };
-inline void decode8(const uint8_t* const* b, Dec& D, const __m256i lut, const __m256i m4, const float* e8) {
-    for (int p = 0; p < 4; ++p) {
+[[gnu::always_inline]] inline void decode8(const uint8_t* const* b, Dec& D, const __m256i lut, const __m256i m4, const float* e8) {
+    times<4>(MX_EACH {
+        constexpr int p = I_;
         const __m256i c = _mm256_inserti128_si256(_mm256_castsi128_si256(_mm_loadu_si128((const __m128i*) (b[p] + 1))),
                                                   _mm_loadu_si128((const __m128i*) (b[p + 4] + 1)), 1);
         D.a1[p] = _mm256_shuffle_epi8(lut, _mm256_and_si256(c, m4));
         D.a2[p] = _mm256_shuffle_epi8(lut, _mm256_and_si256(_mm256_srli_epi16(c, 4), m4));
-    }
+    });
     D.dw = _mm256_setr_ps(e8[b[0][0]], e8[b[1][0]], e8[b[2][0]], e8[b[3][0]], e8[b[4][0]], e8[b[5][0]], e8[b[6][0]], e8[b[7][0]]);
 }
 
 // The same E8M0 half-scales as ref::e8_half, including exponents 0 and 1.
-inline __m256 packed_scales(const uint8_t* src) {
+[[gnu::always_inline]] inline __m256 packed_scales(const uint8_t* src) {
     const __m256i e = _mm256_cvtepu8_epi32(_mm_loadl_epi64((const __m128i*) src));
     const __m256i normal = _mm256_slli_epi32(_mm256_sub_epi32(e, _mm256_set1_epi32(1)), 23);
     const __m256i tiny = _mm256_sllv_epi32(_mm256_set1_epi32(0x00200000), e);
@@ -50,45 +57,62 @@ inline __m256 packed_scales(const uint8_t* src) {
     return _mm256_castsi256_ps(_mm256_blendv_epi8(normal, tiny, subnormal));
 }
 
-inline void decode_packed8(const uint8_t* src, Dec& D, const __m256i lut, const __m256i m4) {
+[[gnu::always_inline]] inline void decode_packed8(const uint8_t* src, Dec& D, const __m256i lut, const __m256i m4) {
     D.dw = packed_scales(src);
-    for (int p = 0; p < 4; ++p) {
+    times<4>(MX_EACH {
+        constexpr int p = I_;
         const __m256i c = _mm256_loadu_si256((const __m256i*) (src + 8 + p * 32));
         D.a1[p] = _mm256_shuffle_epi8(lut, _mm256_and_si256(c, m4));
         D.a2[p] = _mm256_shuffle_epi8(lut, _mm256_and_si256(_mm256_srli_epi16(c, 4), m4));
-    }
+    });
 }
 
 // the 8 rows' sums against one activation block (x: its 32 int8, c: -12 x their sum), exact, as f32 (|sum| < 2^16)
-inline __m256 tot8(const Dec& D, const int8_t* x, int32_t c) {
+[[gnu::always_inline]] inline __m256 tot8(const Dec& D, const int8_t* x, const int32_t* c) {
     const __m256i x1 = _mm256_broadcastsi128_si256(_mm_loadu_si128((const __m128i*) x));
     const __m256i x2 = _mm256_broadcastsi128_si256(_mm_loadu_si128((const __m128i*) (x + 16)));
     const __m256i one = _mm256_set1_epi16(1);
-    __m256i s[4];
-    for (int p = 0; p < 4; ++p)
-        s[p] = _mm256_madd_epi16(_mm256_add_epi16(_mm256_maddubs_epi16(D.a1[p], x1), _mm256_maddubs_epi16(D.a2[p], x2)), one);
-    // (pair p: lanes 0-3 row p's four partial sums, 4-7 row p + 4's; two hadds a level: rows 0 1 2 3 | 4 5 6 7)
-    const __m256i u = _mm256_hadd_epi32(_mm256_hadd_epi32(s[0], s[1]), _mm256_hadd_epi32(s[2], s[3]));
-    return _mm256_cvtepi32_ps(_mm256_add_epi32(u, _mm256_set1_epi32(c)));
+    const auto pair = [&](int p) __attribute__((always_inline)) { return _mm256_add_epi16(_mm256_maddubs_epi16(D.a1[p], x1), _mm256_maddubs_epi16(D.a2[p], x2)); };
+    // Pair p: words 0-7 row p's eight partial sums, 8-15 row p + 4's, none past 4 * 24 * 128: two of them still fit a word. Added in
+    // pairs before they are widened, as port 0 alone multiplies and widens here: 10 of its cycles a block, and 12 widened first.
+    const __m256i u = _mm256_hadd_epi32(_mm256_madd_epi16(_mm256_hadd_epi16(pair(0), pair(1)), one), _mm256_madd_epi16(_mm256_hadd_epi16(pair(2), pair(3)), one));
+    return _mm256_cvtepi32_ps(_mm256_add_epi32(u, _mm256_set1_epi32(*c)));
 }
 
+// The weights a pass over packed blocks asks RAM for ahead of time: `ahead` bytes on in its own stream of `size` bytes, and past the end
+// of that in `next`, what the job reads after it (null: nothing it knows of). A pass over weights the caches hold already (ahead 0)
+// asks for next's block at its own place instead, so that RAM works while the core computes.
+struct Ahead {
+    const uint8_t* next = nullptr;
+    size_t ahead = 0, size = 0;
+    void operator()(const uint8_t* w, size_t at) const {
+        const uint8_t* p = ahead ? (at + ahead < size ? w + at + ahead : next ? next + (at + ahead - size) : nullptr) : next ? next + at : nullptr;
+        if (!p) return;
+        _mm_prefetch((const char*) p, _MM_HINT_T0);
+        _mm_prefetch((const char*) p + 64, _MM_HINT_T0);
+        _mm_prefetch((const char*) p + 128, _MM_HINT_T0);   // (136 bytes a step: without it one line in 17 comes late)
+    }
+};
+
 // gate / up: y[t][i] = row i . activation row t0 + t, for 8 rows (row i at w + i * rb, kb blocks) and NT rows, block
-// after block (src/cpu_mx_ref.hpp row_q81); y[t] gets the 8 rows' values
+// after block (src/cpu_mx_ref.hpp row_q81); y[t] gets the 8 rows' values. next: Ahead's
 template <int NT, bool Packed>
-void rows8(const uint8_t* w, size_t rb, int kb, const Rows& x, int t0, float* const* y, int pf, const float* e8) {
+void rows8(const uint8_t* w, size_t rb, int kb, const Rows& x, int t0, float* const* y, int pf, const float* e8, const uint8_t* next) {
     const __m256i lut = lut12(), m4 = _mm256_set1_epi8(0x0f);
     __m256 acc[NT];
-    for (int t = 0; t < NT; ++t) acc[t] = _mm256_setzero_ps();
+    const int8_t* q[NT];
+    const float* d[NT];
+    const int32_t* c[NT];
+    times<NT>(MX_EACH { acc[I_] = _mm256_setzero_ps(), q[I_] = x.q[t0 + I_], d[I_] = x.d[t0 + I_], c[I_] = x.c[t0 + I_]; });
+    const size_t qs = x.qs;
     const uint8_t* b[8];
     for (int i = 0; i < 8; ++i) b[i] = w + (size_t) i * rb;
+    [[maybe_unused]] const Ahead ask{next, t0 ? 0 : size_t(pf), size_t(kb) * 136};
     for (int k = 0; k < kb; ++k) {
         Dec D;
         if constexpr (Packed) {
             const uint8_t* src = w + size_t(k) * 136;
-            if (pf > 0 && size_t(pf) + 64 < size_t(kb - k) * 136) {
-                _mm_prefetch((const char*) src + pf, _MM_HINT_T0);
-                _mm_prefetch((const char*) src + pf + 64, _MM_HINT_T0);
-            }
+            if (pf > 0) ask(w, size_t(k) * 136);
             decode_packed8(src, D, lut, m4);
         } else {
             if (pf > 0) {   // each row's stream a line ahead every 4 steps (68 bytes): two rows a step
@@ -98,13 +122,10 @@ void rows8(const uint8_t* w, size_t rb, int kb, const Rows& x, int t0, float* co
             decode8(b, D, lut, m4, e8);
             for (int i = 0; i < 8; ++i) b[i] += 17;
         }
-        for (int t = 0; t < NT; ++t) {
-            const int tt = t0 + t;
-            const __m256 s = _mm256_mul_ps(D.dw, _mm256_set1_ps(x.d[tt][k]));
-            acc[t] = _mm256_fmadd_ps(tot8(D, x.q[tt] + (size_t) k * x.qs, x.c[tt][k]), s, acc[t]);
-        }
+        const size_t at = (size_t) k * qs;
+        times<NT>(MX_EACH { acc[I_] = _mm256_fmadd_ps(tot8(D, q[I_] + at, c[I_] + k), _mm256_mul_ps(D.dw, _mm256_broadcast_ss(d[I_] + k)), acc[I_]); });
     }
-    for (int t = 0; t < NT; ++t) _mm256_storeu_ps(y[t], acc[t]);
+    times<NT>(MX_EACH { _mm256_storeu_ps(y[I_], acc[I_]); });
 }
 
 // down: out[t][n] for the 8 ng rows of a band, block after block over the part's nb blocks (block b's rows at
@@ -114,24 +135,23 @@ void rows8(const uint8_t* w, size_t rb, int kb, const Rows& x, int t0, float* co
 template <int NT, bool Packed>
 void band8(const uint8_t* w0, size_t bs, int nb, int ng, const Rows& x, int t0, float* const* out, int pf, const float* e8) {
     const __m256i lut = lut12(), m4 = _mm256_set1_epi8(0x0f);
+    float* to[NT];
+    times<NT>(MX_EACH { to[I_] = out[I_]; });
     for (int t = 0; t < NT; ++t)
-        for (int g = 0; g < ng; ++g) _mm256_storeu_ps(out[t] + (size_t) g * 8, _mm256_setzero_ps());
+        for (int g = 0; g < ng; ++g) _mm256_storeu_ps(to[t] + (size_t) g * 8, _mm256_setzero_ps());
     for (int b = 0; b < nb; ++b) {
         const uint8_t* ch = w0 + (size_t) b * bs;
         const uint8_t* nx = pf > 0 && b + 1 < nb ? ch + bs : nullptr;
         const int8_t* xq[NT];
-        float xd[NT];
-        int32_t xc[NT];
-        for (int t = 0; t < NT; ++t) {
-            xq[t] = x.q[t0 + t] + (size_t) b * x.qs;
-            xd[t] = x.d[t0 + t][b];
-            xc[t] = x.c[t0 + t][b];
-        }
+        const float* xd[NT];
+        const int32_t* xc[NT];
+        times<NT>(MX_EACH { xq[I_] = x.q[t0 + I_] + (size_t) b * x.qs, xd[I_] = x.d[t0 + I_] + b, xc[I_] = x.c[t0 + I_] + b; });
         for (int g = 0; g < ng; ++g) {
             const uint8_t* base = ch + (size_t) g * 136;
             if (nx) {
                 _mm_prefetch((const char*) nx + (size_t) g * 136, _MM_HINT_T0);
                 _mm_prefetch((const char*) nx + (size_t) g * 136 + 64, _MM_HINT_T0);
+                _mm_prefetch((const char*) nx + (size_t) g * 136 + 128, _MM_HINT_T0);
             }
             Dec D;
             if constexpr (Packed) decode_packed8(base, D, lut, m4);
@@ -139,11 +159,10 @@ void band8(const uint8_t* w0, size_t bs, int nb, int ng, const Rows& x, int t0, 
                 const uint8_t* bp[8] = {base, base + 17, base + 34, base + 51, base + 68, base + 85, base + 102, base + 119};
                 decode8(bp, D, lut, m4, e8);
             }
-            for (int t = 0; t < NT; ++t) {
-                float* o = out[t] + (size_t) g * 8;
-                const __m256 s = _mm256_mul_ps(D.dw, _mm256_set1_ps(xd[t]));
-                _mm256_storeu_ps(o, _mm256_fmadd_ps(tot8(D, xq[t], xc[t]), s, _mm256_loadu_ps(o)));
-            }
+            times<NT>(MX_EACH {
+                float* o = to[I_] + (size_t) g * 8;
+                _mm256_storeu_ps(o, _mm256_fmadd_ps(tot8(D, xq[I_], xc[I_]), _mm256_mul_ps(D.dw, _mm256_broadcast_ss(xd[I_])), _mm256_loadu_ps(o)));
+            });
         }
     }
 }
@@ -255,5 +274,7 @@ inline void quant32(const float* h, int8_t* q, float* d, int32_t* c) {
     *d = dd;
     *c = -12 * _mm_cvtsi128_si32(s4);
 }
+
+#undef MX_EACH
 
 }  // namespace mx

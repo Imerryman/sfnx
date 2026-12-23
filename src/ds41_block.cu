@@ -29,14 +29,14 @@ template<class T> T* DsBlockSource::alloc(size_t n) {
     buffer_bytes_ += n * sizeof(T);
     return p;
 }
-DsBlockSource::DsBlockSource(const Gguf& ds,const Gguf& main,const DraftPlacement& placement,int n,cudaStream_t stream)
+DsBlockSource::DsBlockSource(const Gguf& ds,const Gguf& main,const DraftPlacement& placement,int n,cudaStream_t stream,bool mx_split)
     :device_(placement.owner),nlanes_(n),stream_(stream){
     if(n<1||n>DS_LANES)throw std::runtime_error("DSpark: 1..6 lanes");
     check(cudaSetDevice(device_),"DSpark device");
     size_t free_before = 0, total = 0;
     check(cudaMemGetInfo(&free_before, &total), "DSpark free before upload");
     if (free_before < placement.reserve()) throw std::runtime_error("DSpark: reserved VRAM unavailable after target setup");
-    weights_=std::make_unique<DsparkDev>(ds,main);
+    weights_=std::make_unique<DsparkDev>(ds,main,false,mx_split);
     w_=weights_->w;init();
     if (weights_->bytes != placement.weights || buffer_bytes_ != placement.buffers)
         throw std::runtime_error("DSpark: planned and requested allocation sizes differ");
@@ -66,6 +66,8 @@ void DsBlockSource::init(){
     check(cudaMemset(zero_,0,DS_ROWS*4),"DSpark penalty counts");
     std::vector<float> pen(DS_ROWS*3);for(int i=0;i<DS_ROWS;++i)pen[i*3]=1;
     check(cudaMemcpy(pen_,pen.data(),pen.size()*4,cudaMemcpyHostToDevice),"DSpark penalties");
+    check(cudaStreamSynchronize(0),"DSpark tables");   // (the drafts' streams do not wait for the default one, these came by it)
+    check(cudaHostAlloc(&reqs_host_,DS_LANES*sizeof(DsReq),cudaHostAllocPortable),"DSpark request staging");
 }
 DsBlockSource::~DsBlockSource() {
     int caller = device_;
@@ -80,10 +82,11 @@ DsBlockSource::~DsBlockSource() {
     auto owner_status = cudaSetDevice(device_);
     if (owner_status == cudaSuccess) owner_status = cudaStreamSynchronize(remote_draft_stream_ ? remote_draft_stream_ : stream_);
     if (owner_status == cudaSuccess) {
-        for (auto& graph : graphs_) {
-            const auto status = destroy_graph_exec(graph);
-            if (owner_status == cudaSuccess) owner_status = status;
-        }
+        for (auto& lanes : graphs_)
+            for (auto& graph : lanes) {
+                const auto status = destroy_graph_exec(graph);
+                if (owner_status == cudaSuccess) owner_status = status;
+            }
     }
     if (tap_status != cudaSuccess) cuda_cleanup_fatal("cannot drain DSpark tap stream", tap_status);
     if (owner_status != cudaSuccess) cuda_cleanup_fatal("cannot retire DSpark graphs", owner_status);
@@ -91,6 +94,7 @@ DsBlockSource::~DsBlockSource() {
     if (seed_done_) cudaEventDestroy(seed_done_);
     if (seed_stream_) cudaStreamDestroy(seed_stream_);
     if (pinned_) cudaFreeHost(pinned_);
+    if (reqs_host_) cudaFreeHost(reqs_host_);
     allocations_.clear();
     weights_.reset();
 }
@@ -123,15 +127,17 @@ void DsBlockSource::attach_taps(int device, cudaStream_t stream) {
     check(cudaEventCreateWithFlags(&seed_done_, cudaEventDisableTiming), "DSpark seed done event");
     // A different lane group's target window may already be queued on the owner's target stream.
     check(cudaStreamCreateWithFlags(&remote_draft_stream_, cudaStreamNonBlocking), "DSpark remote draft stream");
-    // The target's HC grid can fill the owner. Use the existing one-CTA walk for draft HC so two grids cannot
-    // each hold some of the SMs while waiting for the rest. The walk retains the per-share reduction order.
-    hc_prepare(scratch_.hc, 1);
+    // The target's HC grid can fill the owner, and two grids could each hold some of the SMs while waiting for the rest: the draft's
+    // boundaries walk the shares in one block, or are cut in two launches without a barrier. Either keeps the reduction order.
+    hc_prepare(scratch_.hc, fast_ == 2 ? HC_APART : 1);
 }
 
 void DsBlockSource::seed_from_trunk(int rows, const float* trunk_taps, const DsSeedRow* trunk_rows) {
     if (!tap_stream_ || rows < 1 || rows > WIDE_PROMPT) throw std::runtime_error("DSpark: invalid trunk seed window");
-    if (tap_device_ == device_) {
-        seed(rows);
+    if (tap_device_ == device_) {   // from wherever they lie: a window's are `taps`, a bulk read brings its own
+        RestoreDevice restore{device_};
+        check(cudaSetDevice(device_), "DSpark seed device");
+        dspark_seed(w_, lanes, trunk_rows, rows, trunk_taps, scratch_, stream_);
         return;
     }
     // Fork the head capture onto a dedicated owner stream. Its join is on the head stream before any following
@@ -144,16 +150,55 @@ void DsBlockSource::seed_from_trunk(int rows, const float* trunk_taps, const DsS
     check(cudaEventRecord(taps_ready_, tap_stream_), "DSpark taps ready");
     check(cudaSetDevice(device_), "DSpark seed owner");
     check(cudaStreamWaitEvent(seed_stream_, taps_ready_, 0), "DSpark wait for taps");
-    check(cudaMemcpyAsync(taps, pinned_, bytes, cudaMemcpyHostToDevice, seed_stream_), "DSpark taps to owner");
-    check(cudaMemcpyAsync(seed_rows, pinned_rows, desc_bytes, cudaMemcpyHostToDevice, seed_stream_), "DSpark seed rows to owner");
+    const Fetch in[] = {{taps, pinned_, bytes}, {seed_rows, pinned_rows, desc_bytes}};
+    if (fetch_) fetch(in, 2, seed_stream_);
+    else
+        for (const auto& f : in) check(cudaMemcpyAsync(f.dst, f.host, f.bytes, cudaMemcpyHostToDevice, seed_stream_), "DSpark taps to owner");
     dspark_seed(w_, lanes, seed_rows, rows, taps, scratch_, seed_stream_);
     check(cudaEventRecord(seed_done_, seed_stream_), "DSpark seed done");
+    seed_open_ = true;
+    if (!fast_) join_seed();
+}
+
+void DsBlockSource::join_seed() {
+    if (!seed_open_) return;
+    seed_open_ = false;
+    RestoreDevice restore{tap_device_};
     check(cudaSetDevice(tap_device_), "DSpark tap device");
     check(cudaStreamWaitEvent(tap_stream_, seed_done_, 0), "DSpark join seed");
 }
 
+// The kernels of a draft for the first `lanes` requests.
+void DsBlockSource::pass(int lanes, bool solo) {
+    const auto st = remote_draft_stream_ ? remote_draft_stream_ : stream_;
+    check(cudaMemsetAsync(scratch_.err, 0, 4, st), "DSpark errors");
+    DsScratch work = scratch_;
+    if (solo) work.hc = scratch_.hc_solo;
+    dspark_draft(w_, this->lanes, reqs_, lanes, tokens_, confidence_, work, st);
+    if (!fast_) top_tokens(scratch_.logits, VOCAB, lanes * DS_BLOCK, 0, zero_, zero_, zero_, 1, pen_, values_, indices_, scratch_.err, st);
+}
+void DsBlockSource::record(int lanes, bool solo) {
+    const auto st = remote_draft_stream_ ? remote_draft_stream_ : stream_;
+    check(cudaStreamSynchronize(st), "DSpark capture sync");
+    GraphCapture<1> capture;
+    capture.begin(0, device_, st, cudaStreamCaptureModeThreadLocal);
+    pass(lanes, solo);
+    capture.install(0, graphs_[solo][lanes]);
+}
+void DsBlockSource::record() {
+    int caller = -1;
+    check(cudaGetDevice(&caller), "DSpark record caller");
+    RestoreDevice restore{caller};
+    const auto held = lock();
+    check(cudaSetDevice(device_), "DSpark device");
+    for (const bool solo : {false, true})
+        for (int n = 1; n <= nlanes_ && (!solo || (fast_ == 1 && remote_draft_stream_)); ++n)
+            if (!graphs_[solo][n]) record(n, solo);
+}
+
 std::vector<BlockDraft> DsBlockSource::draft(const std::vector<BlockRequest>& requests){
     const int L=int(requests.size());if(L<1||L>DS_LANES)throw std::runtime_error("DSpark: 1..6 requests");
+    const auto held = lock();
     int caller = -1;
     check(cudaGetDevice(&caller), "DSpark draft caller");
     RestoreDevice restore{caller};
@@ -169,22 +214,25 @@ std::vector<BlockDraft> DsBlockSource::draft(const std::vector<BlockRequest>& re
     const auto draft_stream = remote_draft_stream_ ? remote_draft_stream_ : stream_;
     std::vector<int> ids(L*DS_BLOCK),idx(L*DS_BLOCK*TOPK_N);std::vector<float> cf(ids.size()),v(idx.size());unsigned err=0;
     DrainOnError drain{draft_stream};  // keep request/result storage alive if a later CUDA call fails
-    check(cudaMemcpyAsync(reqs_,rq.data(),L*sizeof(DsReq),cudaMemcpyHostToDevice,draft_stream),"DSpark requests");
-    const bool first = !graphs_[L];
-    if(first){
-        check(cudaStreamSynchronize(draft_stream),"DSpark capture sync");
-        GraphCapture<1> capture;
-        capture.begin(0, device_, draft_stream, cudaStreamCaptureModeThreadLocal);
-        check(cudaMemsetAsync(scratch_.err,0,4,draft_stream),"DSpark errors");
-        dspark_draft(w_,lanes,reqs_,L,tokens_,confidence_,scratch_,draft_stream);
-        top_tokens(scratch_.logits,VOCAB,L*DS_BLOCK,0,zero_,zero_,zero_,1,pen_,values_,indices_,scratch_.err,draft_stream);
-        capture.install(0, graphs_[L]);
-    }
-    check(cudaGraphLaunch(graphs_[L],draft_stream),"DSpark launch");
+    std::copy(rq.begin(),rq.end(),reqs_host_);
+    const Fetch asked{reqs_,reqs_host_,L*sizeof(DsReq)};
+    if(fetch_)fetch(&asked,1,draft_stream);
+    else check(cudaMemcpyAsync(asked.dst,asked.host,asked.bytes,cudaMemcpyHostToDevice,draft_stream),"DSpark requests");
+    // Local drafting shares the head's stream, where nothing else runs beside it: its scratch has the whole grid already.
+    const bool solo = fast_ == 1 && alone_ && remote_draft_stream_;
+    auto& graph = graphs_[solo][L];
+    const bool first = !graph;
+    if (first) try {
+        record(L, solo);
+    } catch (const NoGraphRoom&) {}   // (its kernels one by one then)
+    if (graph) check(cudaGraphLaunch(graph, draft_stream), "DSpark launch");
+    else pass(L, solo);
     check(cudaMemcpyAsync(ids.data(),tokens_,ids.size()*4,cudaMemcpyDeviceToHost,draft_stream),"DSpark tokens");
     check(cudaMemcpyAsync(cf.data(),confidence_,cf.size()*4,cudaMemcpyDeviceToHost,draft_stream),"DSpark confidence");
-    check(cudaMemcpyAsync(idx.data(),indices_,idx.size()*4,cudaMemcpyDeviceToHost,draft_stream),"DSpark candidates");
-    check(cudaMemcpyAsync(v.data(),values_,v.size()*4,cudaMemcpyDeviceToHost,draft_stream),"DSpark logits");
+    if (!fast_) {
+        check(cudaMemcpyAsync(idx.data(),indices_,idx.size()*4,cudaMemcpyDeviceToHost,draft_stream),"DSpark candidates");
+        check(cudaMemcpyAsync(v.data(),values_,v.size()*4,cudaMemcpyDeviceToHost,draft_stream),"DSpark logits");
+    }
     check(cudaMemcpyAsync(&err,scratch_.err,4,cudaMemcpyDeviceToHost,draft_stream),"DSpark error");
     check(cudaStreamSynchronize(draft_stream),"DSpark finish");
     drain.stream = nullptr;
@@ -195,7 +243,7 @@ std::vector<BlockDraft> DsBlockSource::draft(const std::vector<BlockRequest>& re
         std::fprintf(stderr, "ds41 DSpark CUDA %d: observed free %zu B after first %d-lane draft graph replay\n", device_, free, L);
     }
     std::vector<BlockDraft> out(L);
-    for(int l=0;l<L;++l)for(int j=0;j<DS_BLOCK;++j){int row=l*DS_BLOCK+j;BlockPosition p;p.token=ids[row];p.acceptance=block_acceptance(cf[row]);for(int k=0;k<TOPK_N;++k)p.candidates.emplace_back(v[row*TOPK_N+k],idx[row*TOPK_N+k]);out[l].push_back(std::move(p));}
+    for(int l=0;l<L;++l)for(int j=0;j<DS_BLOCK;++j){int row=l*DS_BLOCK+j;BlockPosition p;p.token=ids[row];p.acceptance=block_acceptance(cf[row]);if(!fast_)for(int k=0;k<TOPK_N;++k)p.candidates.emplace_back(v[row*TOPK_N+k],idx[row*TOPK_N+k]);out[l].push_back(std::move(p));}
     return out;
 }
 }

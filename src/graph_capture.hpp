@@ -6,6 +6,7 @@
 #include <cstddef>
 #include <cstdio>
 #include <cstdlib>
+#include <stdexcept>
 
 namespace fnx {
 
@@ -22,6 +23,11 @@ inline cudaError_t destroy_graph_exec(cudaGraphExec_t& exec) noexcept {
     exec = nullptr;
     return handle ? cudaGraphExecDestroy(handle) : cudaSuccess;
 }
+
+// A card has no memory left for a graph. Nothing is broken: others can go to make room, or the window runs without one.
+struct NoGraphRoom : std::runtime_error {
+    using std::runtime_error::runtime_error;
+};
 
 // Own the independent capture origins and raw graphs until installation. An early card can fail while later cards
 // still have open captures. Discard those captures on their own devices before their caller attempts any GPU fence.
@@ -75,18 +81,25 @@ public:
         ck(cudaStreamBeginCapture(stream, mode), "begin capture");
     }
 
-    void install(std::size_t i, cudaGraphExec_t& exec) {
+    // full: as if this card had no memory left for it (FNX_DS41_GRAPH_LIMIT)
+    void install(std::size_t i, cudaGraphExec_t& exec, bool full = false) {
         auto& origin = origins_[i];
         ck(cudaStreamEndCapture(origin.stream, &origin.graph), "end capture");
         origin.stream = nullptr;
         cudaGraphExecUpdateResultInfo info{};
-        if (!exec || cudaGraphExecUpdate(exec, origin.graph, &info) != cudaSuccess) {
+        if (full || !exec || cudaGraphExecUpdate(exec, origin.graph, &info) != cudaSuccess) {
             if (exec) {
                 cudaGetLastError();   // a different shape: a new executable in its place
                 destroy_error_ = destroy_graph_exec(exec);
                 ck(destroy_error_, "graph exec destroy");
             }
-            ck(cudaGraphInstantiate(&exec, origin.graph, 0), "instantiate");
+            const auto made = full ? cudaErrorMemoryAllocation : cudaGraphInstantiate(&exec, origin.graph, 0);
+            if (made != cudaSuccess) exec = nullptr;
+            if (made == cudaErrorMemoryAllocation) {
+                cudaGetLastError();
+                throw NoGraphRoom("instantiate: out of memory");
+            }
+            ck(made, "instantiate");
         }
         destroy_error_ = cudaGraphDestroy(origin.graph);
         // A failed destroy leaves ownership uncertain. Clean the other origins without retrying this handle.

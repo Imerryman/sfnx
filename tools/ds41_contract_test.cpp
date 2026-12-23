@@ -13,6 +13,9 @@
 #include "../src/ds41_score_grid.hpp"
 #include "../src/ds41_attn_tree.hpp"
 #include "../src/ds41_prefill_plan.hpp"
+#include "../src/ds41_bulk_plan.hpp"
+#include "../src/ds41_busy.hpp"
+#include "../src/ds41_host_cpus.hpp"
 #include "../src/ds41_prompt_pipeline.hpp"
 #include "../src/ds41_route_report.hpp"
 #include "../src/ds41_server_pair.hpp"
@@ -23,6 +26,8 @@
 #include "../src/model.hpp"
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -32,6 +37,7 @@
 #include <limits>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <unistd.h>
 
 // fnx's shared names (src/model.hpp) and ds41's overlap (NL, N, ...): ds41's are the test's, fnx's are named
@@ -822,6 +828,332 @@ void test_prompt_pipeline() {
     }
 }
 
+// The FF blocks of a stage: whatever they start from, as many experts as the best split of all has, no block lost
+void ff_split_refined() {
+    unsigned s = 7;
+    const auto rnd = [&](int n) { s = s * 1664525u + 1013904223u; return int((s >> 8) % unsigned(n)); };
+    const auto expect = [](bool ok, const char* what) { ++checks; if (!ok) failed(what); };
+    int better = 0;
+    for (int trial = 0; trial < 200; ++trial) {
+        const int n = 2 + rnd(3), total = 24 + rnd(49);
+        std::vector<double> room;
+        for (int c = 0; c < n; ++c) room.push_back(6000 + rnd(20000));
+        // a block of an expert takes 1 (GB / 1000) of a card, and one more of the split 40 to 90 of its buffers
+        std::vector<int> per;
+        for (int c = 0; c < n; ++c) per.push_back(40 + rnd(51));
+        const auto holds = [&](int c, int b) { return int64_t(std::max(0., room[size_t(c)] - double(per[size_t(c)]) * b) / b); };
+        const auto count = [&](const std::vector<int>& b) { int64_t m = INT64_MAX; for (int c = 0; c < n; ++c) m = std::min(m, holds(c, b[size_t(c)])); return m; };
+        std::vector<int> b(size_t(n), total / n);
+        b[0] += total - total / n * n;
+        const auto before = count(b);
+        ff_refine(b, holds);
+        int64_t most = 0;
+        std::vector<int> x(size_t(n), 1);
+        const std::function<void(int, int)> all = [&](int c, int left) {
+            if (c == n - 1) { x[size_t(c)] = left; most = std::max(most, count(x)); return; }
+            for (int k = 1; k <= left - (n - 1 - c); ++k) x[size_t(c)] = k, all(c + 1, left - k);
+        };
+        all(0, total);
+        expect(std::accumulate(b.begin(), b.end(), 0) == total && *std::min_element(b.begin(), b.end()) >= 1, "every FF block on a card");
+        expect(count(b) == most, "the split with the most experts");
+        better += count(b) > before;
+    }
+    expect(better > 100, "splits that could be better were not");
+}
+// FNX_DS41_BULK_ROWS: the chunks, and a layer's picks dealt out: each to one side, once, with its row and weight
+void bulk_plan() {
+    using fnx::PF_JOB;
+    namespace cpu = fnx::cpu;
+    const auto expect = [](bool ok, const char* what) { ++checks; if (!ok) failed(what); };
+    const auto refuse = [&](auto action) {
+        bool threw = false;
+        try { action(); } catch (const std::runtime_error&) { threw = true; }
+        expect(threw, "a setting or a pick that has to be refused");
+    };
+    const auto with = [](const char* rows, const char* least, const char* copy, bool pool = true, bool compact = true) {
+        for (auto [k, v] : {std::pair{"FNX_DS41_BULK_ROWS", rows}, {"FNX_DS41_BULK_LEAST", least}, {"FNX_DS41_BULK_COPY", copy}})
+            if (v) setenv(k, v, 1); else unsetenv(k);
+        return bulk_option(pool, compact);
+    };
+    expect(with(nullptr, nullptr, nullptr).rows == 0 && with("2048", nullptr, nullptr).least == BULK_LEAST && with("2048", nullptr, nullptr).copy == 1, "bulk option");
+    for (const char* rows : {"256", "2000", "8448", "-512"}) refuse([&] { with(rows, nullptr, nullptr); });
+    refuse([&] { with("2048", "31", nullptr); });
+    refuse([&] { with("2048", nullptr, "3"); });
+    for (const char* v : {"0", "3"}) setenv("FNX_DS41_BULK_AT_ONCE", v, 1), refuse([&] { with("2048", nullptr, nullptr); });
+    setenv("FNX_DS41_BULK_AT_ONCE", "2", 1);
+    expect(with("2048", nullptr, nullptr).at_once == 2 && with(nullptr, nullptr, nullptr).at_once == 1, "chunks at once");
+    unsetenv("FNX_DS41_BULK_AT_ONCE");
+    for (const char* v : {"-1", "385"}) setenv("FNX_DS41_BULK_BESIDE", v, 1), refuse([&] { with("2048", nullptr, nullptr); });
+    setenv("FNX_DS41_BULK_BESIDE", "8", 1);
+    expect(with("2048", nullptr, nullptr).beside == 8 && with(nullptr, nullptr, nullptr).beside == 0, "a read beside windows");
+    unsetenv("FNX_DS41_BULK_BESIDE");
+    for (int n : {1, 7, 8, 9, 61, 200})   // the CPU's experts in pieces: each in one, none much larger than asked for unless there is no room for more
+        for (int most : {0, 1, 4, 21}) {
+            std::vector<int> all(static_cast<size_t>(n)), back;
+            std::iota(all.begin(), all.end(), 100);
+            const auto cut = bulk_pieces(all, 8, most);
+            for (const auto& p : cut) expect(!p.empty(), "an empty piece"), back.insert(back.end(), p.begin(), p.end());
+            expect(back == all && int(cut.size()) == std::clamp((n + 7) / 8, 1, std::max(1, most)) && bulk_pieces(all, 0, most).size() == 1, "the CPU's pieces");
+        }
+    refuse([&] { with("2048", nullptr, nullptr, false); });
+    refuse([&] { with("2048", nullptr, nullptr, true, false); });
+    const auto o = with("2048", nullptr, nullptr);
+    with(nullptr, nullptr, nullptr);
+    for (size_t n : {size_t(0), size_t(BULK_LEAST - 1), size_t(BULK_LEAST), size_t(2047), size_t(2048), size_t(2049), size_t(13584), size_t(131071)}) {
+        auto whole = o;
+        whole.skip = 0;
+        std::vector<int> c;
+        for (const auto& k : bulk_chunks(n, whole)) c.push_back(k.rows), expect(k.whole && k.kept(NL - 1) == k.rows && k.kept(NL) == k.rows, "every row through every layer");
+        size_t all = 0;
+        for (int r : c) all += size_t(r), expect(r <= o.rows && r >= BULK_LEAST, "a chunk's rows");
+        expect(all == (n < size_t(BULK_LEAST) ? 0 : n) && (c.empty() || *std::max_element(c.begin(), c.end()) - *std::min_element(c.begin(), c.end()) <= 1), "whole reads in even chunks");
+        for (int G : {2, 4})
+            for (int r : c) {
+                int at = 0;
+                for (int p = 0; p < G; ++p) expect(bulk_lo(r, G, p) == at, "parts one after another"), at = bulk_lo(r, G, p + 1);
+                expect(at == r && r - bulk_lo(r, G, G - 1) >= 8, "every part has rows");
+            }
+    }
+    // The rows a read may skip, against a walk of what reads what: from everything the next token, the draft and later reads use, back
+    // through the windows of 128 and the compressed rows of each layer's source.
+    expect(rows_needed(SHARED_ROWS + 1) == 2414 && rows_needed(NL - 1) == 128 && rows_needed(NL) == 0, "the tail");
+    for (size_t n : {size_t(BULK_LEAST), size_t(127), size_t(129), size_t(600), size_t(2047), size_t(2413), size_t(2415), size_t(4097), size_t(4200), size_t(9000)}) {
+        const int L = int(n);
+        // out[l]: rows whose output of layer l something needs; in[l]: whose input (a row's K/V in the windows, its compressed row)
+        std::vector<std::vector<char>> in(NL, std::vector<char>(n, 0)), out(NL, std::vector<char>(n, 0));
+        for (int l = 0; l < NL; ++l)
+            for (int t = std::max(0, L - 128); t < L; ++t) in[size_t(l)][size_t(t)] = 1;   // the windows of the tokens to come, the draft's taps
+        for (int l : {2, 8, 14, 20})
+            for (int t = 0; t < L; ++t) in[size_t(l)][size_t(t)] = 1;                      // and every compressed row
+        for (int l = NL - 1; l >= 0; --l) {
+            for (int t = 0; t < L; ++t)
+                if (out[size_t(l)][size_t(t)])   // its own streams and the window before it at this layer (its picks' rows are needed anyway)
+                    for (int u = std::max(0, t - 127); u <= t; ++u) in[size_t(l)][size_t(u)] = 1;
+            if (l) out[size_t(l) - 1] = in[size_t(l)];
+        }
+        size_t at = 0, work = 0;
+        const auto chunks = bulk_chunks(n, o);
+        {   // and the same chunks through every layer, for holding one to the other
+            auto all = o;
+            all.skip = 2;
+            const auto same = bulk_chunks(n, all);
+            expect(same.size() == chunks.size() && std::equal(same.begin(), same.end(), chunks.begin(), [](const BulkChunk& a, const BulkChunk& b) { return a.rows == b.rows && a.whole; }), "the skip's chunks, whole");
+        }
+        for (const auto& c : chunks) {
+            const int end = int(at) + c.rows;
+            expect(c.rows >= BULK_LEAST && c.rows <= o.rows && c.behind == L - end && c.kept(0) == c.rows, "a chunk");
+            for (int l = 0; l < NL; ++l) {
+                expect(c.kept(l + 1) <= c.kept(l), "a row that comes back");
+                for (int t = int(at); t < end; ++t) {   // what goes into a layer, and what comes out of it, is what something reads: no less and no more
+                    expect(bool(in[size_t(l)][size_t(t)]) == (t >= end - c.kept(l)), "the rows that go into a layer");
+                    expect(bool(out[size_t(l)][size_t(t)]) == (t >= end - c.kept(l + 1)), "the rows a layer answers");
+                }
+                work += size_t(c.kept(l + 1));
+            }
+            at += size_t(c.rows);
+        }
+        expect(at == n && !chunks.empty(), "the whole read");
+        if (n == 9000) expect(double(work) / double(n * NL) < .57, "a long read's early rows stop half way");
+    }
+    // The draft begins from a prompt's last 128 rows, whichever chunks have them: small ones too (FNX_DS41_BULK_SHARED), with a read that is stopped behind
+    // any chunk and taken up by a prompt that goes as far or somewhat further.
+    for (int rows : {64, 100, 127, 200, 512, 4096})
+        for (int skip : {1, 0})
+            for (int n = BULK_LEAST; n < 1400; n += n < 300 ? 1 : 97)
+                for (int more : {0, 1, 40, 130})
+                    for (int stop = -1; stop + 1 < (n + rows - 1) / rows; ++stop) {
+                        auto small = o;
+                        small.rows = rows, small.skip = skip;
+                        std::vector<char> seeded(size_t(n + more), 0);
+                        const auto read = [&](int from, int to, int last) {
+                            const auto chunks = bulk_chunks(size_t(to - from), small);
+                            if (chunks.empty()) std::fill(seeded.begin() + from, seeded.begin() + to, char(1));   // (in windows, which seed every row)
+                            int at = from;
+                            for (size_t c = 0; c < chunks.size(); ++c) {
+                                at += chunks[c].rows;
+                                const int all = std::min(chunks[c].kept(NL - 1), BULK_TAPS);
+                                if (chunks[c].seeds(stop >= 0)) std::fill(seeded.begin() + at - all, seeded.begin() + at, char(1));
+                                if (int(c) == last) return at;
+                            }
+                            return to;
+                        };
+                        const int at = read(0, stop < 0 ? n + more : n, stop);
+                        if (at < n + more) read(at, n + more, -1);
+                        expect(std::count(seeded.end() - std::min(n + more, BULK_TAPS), seeded.end(), 1) == std::min(n + more, BULK_TAPS), "a hole in the rows the draft begins from");
+                    }
+    // a lane has the page of the reply's first token before the prompt's rows are read
+    for (int pos : {0, 1, 511, 512, 20480})
+        for (size_t n : {size_t(1), size_t(511), size_t(512), size_t(1024), size_t(61440)}) {
+            const auto pages = [](int positions) { return (positions + 511) / 512; };
+            expect(pages(read_room(pos, n, 1 << 20)) >= pages(pos + int(n) + 1), "a first token without a page");
+            expect(read_room(pos, n, pos + int(n)) == pos + int(n), "a page past the context");
+        }
+    unsigned s = 12345;
+    const auto rnd = [&](int n) { s = s * 1664525u + 1013904223u; return int((unsigned long long) (s >> 4) * unsigned(n) >> 28); };
+    for (int C : {1, 31, 33, 700, 2048}) {
+        std::vector<int> ex(size_t(C) * TOPK);
+        std::vector<float> w(ex.size());
+        for (int t = 0; t < C; ++t)
+            for (int k = 0; k < TOPK; ++k) {   // six experts a row, few of them popular
+                int e = 0;
+                do e = rnd(3) ? rnd(40) : rnd(NEXP);
+                while (std::find(&ex[size_t(t) * TOPK], &ex[size_t(t) * TOPK] + k, e) != &ex[size_t(t) * TOPK] + k);
+                ex[size_t(t * TOPK + k)] = e, w[size_t(t * TOPK + k)] = float(t * TOPK + k + 1);
+            }
+        BulkPicks p;
+        p.set(ex.data(), C);
+        const auto vram = [](int e) { return e % 5 < 3; };
+        for (int copy : {0, 1, 2}) {
+            const auto d = bulk_split(p.count, vram, {}, copy);
+            std::vector<int> side(NEXP, 0);
+            for (int e = 0; e < NEXP; ++e) side[size_t(e)] += p.count[size_t(e)] && vram(e);
+            for (int e : d.copied) side[size_t(e)] += 1;
+            for (int e : d.cpu) side[size_t(e)] += 1;
+            for (int e = 0; e < NEXP; ++e) expect(side[size_t(e)] == (p.count[size_t(e)] ? 1 : 0), "an expert on one side");
+            expect(copy != 0 || d.copied.empty(), "nothing copied");
+            expect(copy != 2 || d.cpu.empty(), "all copied");
+            for (size_t i = 1; i < d.copied.size(); ++i) expect(p.count[size_t(d.copied[i - 1])] >= p.count[size_t(d.copied[i])], "the most rows first");
+            if (copy == 1 && !d.copied.empty() && !d.cpu.empty())
+                expect(p.count[size_t(d.copied.back())] >= p.count[size_t(*std::max_element(d.cpu.begin(), d.cpu.end(), [&](int a, int b) { return p.count[size_t(a)] < p.count[size_t(b)]; }))],
+                       "no busier expert left to the CPU");
+            // both sides' lists together hold every pick once
+            std::vector<int> got(ex.size(), 0);
+            std::vector<int> on;
+            for (int e = 0; e < NEXP; ++e)
+                if (p.count[size_t(e)] && vram(e)) on.push_back(e);
+            on.insert(on.end(), d.copied.begin(), d.copied.end());
+            for (const auto& l : bulk_launches(p, w.data(), on, 256, [&](int i) { return on[size_t(i)]; })) {
+                expect(l.picks() <= 256 && l.gu.size() == l.dn.size() && l.at.size() == l.row.size() + 1 && int(l.item.size()) == l.picks(), "a launch's lists");
+                std::vector<int> row_of(size_t(l.picks()), -1);
+                for (size_t i = 0; i < l.row.size(); ++i) {
+                    expect(!i || l.row[i] > l.row[i - 1], "rows in order");
+                    for (int k = l.at[i]; k < l.at[i + 1]; ++k) expect(row_of[size_t(l.item[size_t(k)])] == -1 && (k == l.at[i] || l.item[size_t(k)] > l.item[size_t(k) - 1]), "a place in one row"), row_of[size_t(l.item[size_t(k)])] = l.row[i];
+                }
+                for (size_t j = 0; j < l.gu.size(); ++j) {
+                    const auto &a = l.gu[j], &b = l.dn[j];
+                    expect(a.w == b.w && a.n == b.n && a.n >= 1 && a.n <= PF_JOB, "a job");
+                    for (int i = 0; i < a.n; ++i) {
+                        const int q = int(l.w[size_t(a.out[i])]) - 1;   // the weight says which pick it is
+                        expect(a.out[i] == b.y[i] && b.y[i] == b.out[i] && a.y[i] == q / TOPK && row_of[size_t(a.out[i])] == a.y[i] && ex[size_t(q)] == a.w, "a pick's place");
+                        ++got[size_t(q)];
+                    }
+                }
+            }
+            const auto c = bulk_cpu(p, w.data(), d.cpu, [](int e) { return 1000 + e; });
+            expect(int(c.first.size()) == (C + 31) / 32 + 1 && c.first.back() == int(c.ent.size()) && c.slot.size() == c.ent.size(), "the CPU's batches");
+            int rows = 0;
+            std::vector<unsigned char> seen(size_t(C), 0);
+            for (size_t b = 0; b + 1 < c.first.size(); ++b)
+                for (int i = c.first[b]; i < c.first[b + 1]; ++i) {
+                    const auto& m = c.ent[size_t(i)];
+                    expect(m.n >= 1 && m.n <= cpu::MB_ENT_ROWS && c.slot[size_t(i)] == 1000 + m.expert && (i == c.first[b] || m.expert > c.ent[size_t(i) - 1].expert), "an entry");
+                    rows += m.n;
+                    for (int k = 0; k < m.n; ++k) {
+                        const int t = int(b) * 32 + m.row[k], q = int(m.w[k]) - 1;
+                        expect(t < C && q / TOPK == t && ex[size_t(q)] == m.expert && (!k || m.row[k] > m.row[k - 1]), "an entry's row");
+                        seen[size_t(t)] = 1, ++got[size_t(q)];
+                    }
+                }
+            expect(rows == c.entry_rows && seen == c.on, "rows with a part of the CPU's");
+            expect(std::all_of(got.begin(), got.end(), [](int n) { return n == 1; }), "every pick once");
+        }
+    }
+    BulkPicks p;
+    const int wrong[TOPK] = {0, 1, 2, 3, 4, NEXP};
+    refuse([&] { p.set(wrong, 1); });
+}
+
+// FNX_DS41_BUSY: every moment of a stage counts for one thing, held against a walk over the milliseconds
+void busy_log() {
+    const auto expect = [](bool ok, const char* what) { ++checks; if (!ok) failed(what); };
+    BusyLog day;   // two windows through both stages, a draft after them
+    day.stage[0].windows = {{40, 70}, {0, 30}}, day.stage[1].windows = {{30, 40}, {70, 80}};
+    day.stage[0].window_wait = 10, day.drafts = {{80, 85}}, day.pool_ms = 25;
+    const auto is = [](double a, double b) { return std::abs(a - b) < 1e-9; };
+    auto s = day.share(0, 0, 100);
+    expect(is(s.compute, .5) && is(s.cpu, .1) && is(s.draft, .05) && is(s.other, .2) && is(s.still, .15), "stage 0's time");
+    s = day.share(1, 0, 100);
+    expect(is(s.compute, .2) && is(s.cpu, 0) && is(s.draft, 0) && is(s.other, .6) && is(s.still, .2), "stage 1's time");
+    expect(day.text(0, 100).find("stage 0 compute 50% wait-cpu 10% draft 5% wait-other-stage 20% idle 15%") == 0 && day.text(0, 100).find("cpu pool busy 25% of 100 ms; windows 2, a pass 30.0 and 10.0 ms") != std::string::npos, "the line of it");
+    expect(day.share(0, 5, 5).compute == 0, "no time at all");
+    unsigned seed = 11;
+    const auto draw = [&](int n) { return int((seed = seed * 1103515245u + 12345u) >> 16) % n; };
+    for (int round = 0; round < 300; ++round) {
+        BusyLog log;
+        log.draft_stage = draw(2);
+        const auto spans = [&] {
+            Spans v;
+            for (int i = draw(5); i-- > 0;) { const int a = draw(60); v.push_back({double(a), double(a + draw(20))}); }
+            return v;
+        };
+        for (auto& st : log.stage) {
+            st.windows = spans(), st.reads = spans();
+            for (const auto& [a, b] : st.reads) st.works.push_back({a, a + 1}), st.works.push_back({b - 2, b});
+        }
+        log.drafts = spans();
+        const int from = draw(10), to = 50 + draw(30);
+        for (int k = 0; k < 2; ++k) {
+            const auto in = [](const Spans& v, int t) { return std::any_of(v.begin(), v.end(), [&](const auto& x) { return t >= x.first && t < x.second; }); };
+            int n[5] = {};
+            for (int t = from; t < to; ++t) {
+                const auto &me = log.stage[k], &they = log.stage[1 - k];
+                if (in(me.windows, t)) ++n[0];
+                else if (in(me.reads, t)) ++n[in(me.works, t) ? 0 : 1];
+                else if (k == log.draft_stage && in(log.drafts, t)) ++n[2];
+                else ++n[in(they.windows, t) || in(they.reads, t) ? 3 : 4];
+            }
+            const auto r = log.share(k, from, to);
+            const double all = to - from;
+            expect(is(r.compute, n[0] / all) && is(r.cpu, n[1] / all) && is(r.draft, n[2] / all) && is(r.other, n[3] / all) && is(r.still, n[4] / all), "random days");
+        }
+    }
+}
+
+// FNX_DS41_HOST_CPUS: threads that nothing has pinned go to its CPUs, a pinned one stays, and unset again they are back
+void host_threads() {
+    const auto expect = [](bool ok, const char* what) { ++checks; if (!ok) failed(what); };
+    for (const char* v : {"17", "", "3,", "5-4", "a,b", "3,4000", "1-", ",1,2"}) {
+        bool threw = false;
+        try { cpu_list(v); } catch (const std::runtime_error&) { threw = true; }
+        expect(threw, "a CPU list that has to be refused");
+    }
+    const auto l = cpu_list("17,35,53-55");
+    expect(CPU_COUNT(&l) == 5 && CPU_ISSET(17, &l) && CPU_ISSET(35, &l) && CPU_ISSET(54, &l), "a CPU list");
+    cpu_set_t mine;
+    CPU_ZERO(&mine);
+    expect(sched_getaffinity(0, sizeof mine, &mine) == 0, "this thread's CPUs");
+    std::vector<int> cpus;
+    for (int c = 0; c < CPU_SETSIZE; ++c)
+        if (CPU_ISSET(c, &mine)) cpus.push_back(c);
+    if (cpus.size() < 3) return;   // nothing to choose from
+    std::atomic<int> ready{0};
+    std::atomic<bool> stop{false};
+    pid_t loose = 0, pinned = 0;
+    const auto wait = [&] { ++ready; while (!stop) std::this_thread::sleep_for(std::chrono::milliseconds(1)); };
+    std::thread a([&] { loose = gettid(); wait(); });
+    std::thread b([&] {
+        pinned = gettid();
+        cpu_set_t one;
+        CPU_ZERO(&one);
+        CPU_SET(cpus[0], &one);
+        sched_setaffinity(0, sizeof one, &one);
+        wait();
+    });
+    while (ready < 2) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    const auto where = [](pid_t t) { cpu_set_t s; CPU_ZERO(&s); sched_getaffinity(t, sizeof s, &s); return s; };
+    setenv("FNX_DS41_HOST_CPUS", (std::to_string(cpus[1]) + "," + std::to_string(cpus[2])).c_str(), 1);
+    host_cpus();
+    auto s = where(loose), p = where(pinned), me = where(0);
+    expect(CPU_COUNT(&s) == 2 && CPU_ISSET(cpus[1], &s) && CPU_ISSET(cpus[2], &s) && CPU_EQUAL(&s, &me), "threads nothing has pinned on the CPUs asked for");
+    expect(CPU_COUNT(&p) == 1 && CPU_ISSET(cpus[0], &p), "a pinned thread left where it is");
+    unsetenv("FNX_DS41_HOST_CPUS");
+    host_cpus();
+    s = where(loose), p = where(pinned);
+    expect(CPU_EQUAL(&s, &mine) && CPU_COUNT(&p) == 1, "and back where they were");
+    stop = true;
+    a.join(), b.join();
+}
+
 void test_prompt_width() {
     auto expect = [](bool ok, const char* why) { ++checks; if (!ok) failed(why); };
     auto refuse = [&](auto action) {
@@ -846,6 +1178,56 @@ void test_prompt_width() {
     refuse([] { prompt_width_option(true); });
     setenv("FNX_DS41_ADMIT_OVERLAP", "0", 1);
     expect(prompt_width_option(true) == 32, "explicit prompt width");
+    // What window graphs take of a card, against the 1,024 MiB the default leaves and the moving experts' 180. One took 9.2 on a card with 27 layers.
+    unsetenv("FNX_DS41_GRAPH_BY_ROWS");
+    unsetenv("FNX_GRAPH_SLOTS");
+    using fnx::graph_slots;
+    const auto four = fnx::one_stage(4, 40), six = fnx::parse_stages("0-3:0-27,4-5:27-40", 6, 40);
+    const auto alone = graph_room(four, 1), rows = graph_room(six, 2), rows4 = graph_room(six, 4);
+    expect(!alone.by_rows && alone.slots == 1 && alone.slots == graph_slots(false, 1), "four cards in one stage keep one graph a size");
+    require_graph_room(alone, 180, 1024);   // (throws when it refuses: four cards loaded with nothing set)
+    expect(alone.mib >= 90 + 34 * 12.6, "a graph of all 40 layers is larger");   // (9.2 with 27 of them, 5.5 with 13)
+    expect(rows.by_rows && rows.slots == graph_slots(true, 2) && rows.mib >= 90 + 32 * 9.2, "one a row count and window");
+    expect(rows4.mib >= 90 + 64 * 9.2 && rows4.mib > rows.mib, "four windows in flight have a graph each of every size");
+    require_graph_room(rows4, 180, 1024);
+    refuse([&] { require_graph_room(rows, 180, rows.mib + 179); });
+    setenv("FNX_GRAPH_SLOTS", "4", 1);
+    refuse([&] { require_graph_room(graph_room(four, 1), 0, 1024); });
+    setenv("FNX_DS41_GRAPH_BY_ROWS", "0", 1);
+    expect(graph_room(six, 2).mib >= 90 + 136 * 9.2, "four of each size for lanes alone and four for several (a server died of the 80th)");
+    refuse([&] { require_graph_room(graph_room(six, 2), 0, 1024); });
+    unsetenv("FNX_GRAPH_SLOTS");
+    expect(!graph_by_rows_option(2), "a graph a split when asked for");
+    setenv("FNX_DS41_GRAPH_BY_ROWS", "2", 1);
+    refuse([] { graph_by_rows_option(2); });
+    unsetenv("FNX_DS41_GRAPH_BY_ROWS");
+    // two windows of one size in flight need two graphs of it: the second launch would find none
+    setenv("FNX_GRAPH_SLOTS", "1", 1);
+    refuse([] { graph_by_rows_option(2); });
+    expect(graph_by_rows_option(1), "one graph a size for one window at a time");
+    setenv("FNX_GRAPH_SLOTS", "2", 1);
+    expect(graph_by_rows_option(2), "two for two");
+    unsetenv("FNX_GRAPH_SLOTS");
+    struct {
+        long mib = 500;
+        void warm_graphs() { mib -= 3; }
+        long vram_left() const { return mib; }
+    } cards;
+    expect(warm_then_measure(cards) == 497, "what is left is looked at once the warm-up has taken its part");
+    expect(reserve_option() == 128, "the reserve");
+    for (const char* mib : {"15", "0", "-1"}) {
+        setenv("FNX_DS41_RESERVE_MIB", mib, 1);
+        refuse([] { reserve_option(); });
+    }
+    setenv("FNX_DS41_RESERVE_MIB", "16", 1);
+    expect(reserve_option() == 16, "the least reserve");
+    unsetenv("FNX_DS41_RESERVE_MIB");
+    bulk_plan();
+    host_threads();
+    busy_log();
+    expect(state_holder(2, 0, 0) == 0 && state_holder(0, 0, 0) == 0 && state_holder(1, 0, 1) == 1 && state_holder(2, 0, 1) == 0 && state_holder(4, 4, 4) == 4 && state_holder(5, 4, 0) == 4 &&
+               state_holder(3, 0, -1) == 0, "a saved lane's rows of the draft go with the drafter's card");
+    ff_split_refined();
     for (auto value : {"0", "1", "17", "31", "33", "64", "-1", "32x", ""}) {
         setenv(key, value, 1);
         refuse([] { prompt_width_option(true); });
@@ -1213,6 +1595,16 @@ void test_engram_readers(Plan p) {
     expect(advise.random && !advise.trace && !advise.readers, "random advice independent");
     setenv(random, "0", 1);
     expect(!engram_options().random, "disabled random advice");
+    {
+        setenv("FNX_DS41_ENGRAM_AHEAD", "1", 1);
+        rejects([] { engram_options(); }, "FNX_DS41_ENGRAM_AHEAD");   // nobody to ask
+        setenv(count, "4", 1);
+        expect(engram_options().ahead, "read-ahead option");
+        setenv("FNX_DS41_ENGRAM_AHEAD", "2", 1);
+        rejects([] { engram_options(); }, "FNX_DS41_ENGRAM_AHEAD");
+        unsetenv("FNX_DS41_ENGRAM_AHEAD");
+        unsetenv(count);
+    }
     unsetenv(random);
     const auto token = [](int pos) { return pos % 3 == 1 ? VOCAB - 1 : (pos * 971) % VOCAB; };
     constexpr int stride = EG_LAYERS * EG_COLS * EG_DIM;
@@ -1298,8 +1690,11 @@ void test_engram_readers(Plan p) {
             tensor.type = fnx::T_Q4_0;
             wrong.tables[0] = &tensor;
             rejects([&] { gather_engram_rows(pool.get(), p, wrong, g, 0, 1, token, scratch.data()); }, "not dequantized");
-            // Keep the pool and mappings alive across independent output and history lifetimes.
+            // Keep the pool and mappings alive across independent output and history lifetimes; the same rows when they are
+            // asked for first, and again when they are not.
+            for (bool ahead : {false, true, false})
             for (int width : {1, 6, fnx::MAXT, 3}) {
+                if (pool) pool->ahead = ahead;
                 const int pos = width == 6 ? 98 : 0;
                 std::vector<float> got(width * stride + 2, -1.f), ref = got;
                 gather_engram_rows(baseline.get(), p, view, g, pos, width, token, ref.data()+1);
@@ -1452,11 +1847,12 @@ void test_eight(const Layout& main, const Layout& eg, const Layout& draft) {
     auto box = example_eight_cards();
     reject([&] { plan(main, &eg, &draft, {{8,0}}, box); }, "stage 1");
     reject([&] { plan(main, &eg, &draft, {{4,0},{std::numeric_limits<int>::max(),27}}, box); }, "card count");
-    for (int cut : {20,21,26,28,38}) {
-        reject([&] { plan(main, &eg, &draft, stages_for(8, cut), box); }, "layer 27");
-        const auto spec = "0-3:0-" + std::to_string(cut) + ",4-7:" + std::to_string(cut) + "-40";
-        reject([&] { prompt_stage_cut(fnx::parse_stages(spec, 8, NL)); }, "layer 27");
+    const auto spec = [](int cut) { return "0-3:0-" + std::to_string(cut) + ",4-7:" + std::to_string(cut) + "-40"; };
+    for (int cut : {1,14,19}) {   // layers after the cut would read rows of a source before it that nothing hands over
+        reject([&] { plan(main, &eg, &draft, stages_for(8, cut), box); }, "20 to 39");
+        reject([&] { prompt_stage_cut(fnx::parse_stages(spec(cut), 8, NL)); }, "20..39");
     }
+    for (int cut : {20,21,24,27,39}) expect(prompt_stage_cut(fnx::parse_stages(spec(cut), 8, NL)) == cut, "4+4 split");
     reject([] { prompt_stage_cut(fnx::parse_stages("0-2:0-27,3-7:27-40",8,NL)); }, "4+4");
     reject([] { prompt_stage_cut(fnx::one_stage(8,NL)); }, "4+4");
     reject([&] { plan(main, &eg, &draft, stages_for(6,27), box); }, "inventory");
@@ -1466,8 +1862,8 @@ void test_eight(const Layout& main, const Layout& eg, const Layout& draft) {
     box[0].vram = box[1].vram;
     box[6].vram = box[1].vram;
     reject([&] { plan(main, &eg, &draft, stages, box); }, "four 32");
-    expect(dspark_owner(nullptr,true,8,4) == 0 && dspark_owner("0",true,8,4) == 0, "4+4 DSpark default");
-    reject([] { dspark_owner("4",true,8,4); }, "logical CUDA 0");
+    expect(dspark_owner(nullptr,true,8,4) == 0 && dspark_owner("0",true,8,4) == 0 && dspark_owner("4",true,8,4) == 4, "4+4 DSpark owners");
+    for (const char* bad : {"1", "5", "40", ""}) reject([=] { dspark_owner(bad,true,8,4); }, "logical CUDA 0");
     reject([] { dspark_owner(nullptr,false,8,4); }, "logical CUDA 0");
     reject([] { dspark_owner("0",true,8,0); }, "head lead");
     setenv("FNX_TIER_ADMIT", "1", 1);
@@ -1487,23 +1883,29 @@ void test_eight(const Layout& main, const Layout& eg, const Layout& draft) {
 
     constexpr size_t gib = size_t(1) << 30;
     constexpr size_t scratch = 71159552;  // six-lane reference scratch, no CUDA measurement here
-    for (bool mixed : {false, true}) {
+    struct Eight { bool mixed; int cut, owner; };
+    for (auto [mixed, cut, owner] : {Eight{false, 27, 0}, {true, 27, 0}, {true, 21, 0}, {false, 21, 0}, {true, 20, 0}, {true, 20, 4}, {true, 21, 4}}) {
         SyntheticV100s d(mixed);
+        const auto stages = stages_for(8, cut);
         auto cards = checked_islands(d.visible.c_str(), d);
         expect(d.edges == 24, "two complete directed peer sets");
         auto p = plan(main, &eg, &draft, stages, cards);
         sound("4+4", p, 2);
-        expect(p.stages[1].rows_from == std::vector<int>{20} && p.stages[1].picks_from == std::vector<int>{24} &&
-               p.stages[1].candidates && !p.stages[0].head && p.stages[1].head, "source-20 handoff contract");
-        expect(p.stages[1].card0 == 4 && p.stages[1].lo == 27 && p.stages[1].hi == 40, "4+4 head stage");
+        // The last indexer before the split hands its picks on: layer 24's at 27, layer 20's at 21. At 20 the head stage has the source.
+        const bool handed = cut > 20;
+        expect(p.stages[1].rows_from == (handed ? std::vector<int>{20} : std::vector<int>{}) &&
+               p.stages[1].picks_from == (handed ? std::vector<int>{cut == 27 ? 24 : 20} : std::vector<int>{}) &&
+               p.stages[1].candidates == handed && !p.stages[0].head && p.stages[1].head, "source-20 handoff contract");
+        expect(p.stages[1].card0 == 4 && p.stages[1].lo == cut && p.stages[1].hi == 40, "4+4 head stage");
         if (!mixed) test_device_staging(p, main);
         reserve_eight(p, d);
-        const auto load = load_plan(p, main, 4096, 6, {{26,383},{27,383}}, 0, scratch);
+        const auto load = load_plan(p, main, 4096, 6, {{cut-1,383},{cut,383}}, owner, scratch);
         const auto& q = load.model;
-        expect(load.draft.tap_card == 4 && load.draft.owner == 0 && load.draft.reserve() == 9926905256ull &&
-               q.cards[0].fb1 < p.cards[0].fb1, "DSpark weights, buffers and margin precede FF split");
-        expect(load.resident[26][383] && load.resident[27][383], "both stage-local ranking prefixes");
-        expect((q.cards[4].expert > q.cards[7].expert) == mixed, "late-stage FF split must follow usable class");
+        expect(load.draft.tap_card == 4 && load.draft.owner == owner && load.draft.reserve() == 9926905256ull &&
+               q.cards[owner].fb1 < p.cards[owner].fb1 && (owner ? q.cards[0].fb1 == p.cards[0].fb1 : q.cards[4].fb1 == p.cards[4].fb1),
+               "DSpark weights, buffers and margin precede FF split");
+        expect(load.resident[cut-1][383] && load.resident[cut][383], "both stage-local ranking prefixes");
+        if (!owner) expect((q.cards[4].expert > q.cards[7].expert) == mixed, "late-stage FF split must follow usable class");
         for (const auto& st : q.stages) {
             int64_t least = st.experts, hot = 0;
             for (int l = st.lo; l < st.hi; ++l)
@@ -1512,7 +1914,7 @@ void test_eight(const Layout& main, const Layout& eg, const Layout& draft) {
             for (int k = st.card0; k < st.card0 + 4; ++k) {
                 const auto& c = q.cards[k];
                 const auto& m = load.memory[k];
-                const auto allowance = gib + (k == 0 ? load.draft.reserve() : 0);
+                const auto allowance = gib + (k == owner ? load.draft.reserve() : 0);
                 expect(c.usable + allowance == std::min(usable_vram(cards[k]), d.available[k]) &&
                        m.total() <= c.usable && m.weights == c.dense(), "card budget or reserve charged twice");
                 const auto room = (c.usable - (m.total() - m.experts)) / c.expert;
@@ -1522,7 +1924,12 @@ void test_eight(const Layout& main, const Layout& eg, const Layout& draft) {
                 block = c.fb1;
                 expect(c.g0 == 2*(k%4) && c.g1 == c.g0 + 2 && c.v0 == (st.head ? (k%4)*VOCAB/4 : 0) &&
                        c.v1 == (st.head ? c.v0+VOCAB/4 : 0), "attention groups or head vocabulary");
-                const size_t pages = 6ull * (st.head ? 16 : 40) * (256 * (288 + 68) + 2 * sizeof(void*));
+                size_t pages = 0;   // 4,096 rows of six lanes: a page of 256 for each source the stage keeps, by its ratio
+                std::set<int> sources(st.rows_from.begin(), st.rows_from.end());
+                for (int l = st.lo; l < st.hi; ++l)
+                    if (q.blocks[l].kv_own) sources.insert(l);
+                for (int l : sources) pages += 6ull * (4096 / (256 * q.blocks[l].ratio)) * (256 * (288 + 68) + 2 * sizeof(void*));
+                if (cut == 27) expect(pages == 6ull * (st.head ? 16 : 40) * (256 * (288 + 68) + 2 * sizeof(void*)), "pages at the first split");
                 expect(m.pages == pages && m.rings >= 6ull*(st.hi-st.lo)*256*544 + 32ull*28*N &&
                        m.scratch >= 4096ull*(2*D+c.v1-c.v0)*4, "replicated KV, four-peer ring or scratch");
                 bool slices_ok = true;
@@ -1546,21 +1953,27 @@ void test_eight(const Layout& main, const Layout& eg, const Layout& draft) {
             }
             expect(block == FFB && hot == least && hot == st.resident, "stage capacity is the tightest scaled room");
         }
-        std::printf("synthetic mixed=%d stage capacities %lld + %lld\n",mixed,
-                    (long long)q.stages[0].resident,(long long)q.stages[1].resident);
+        std::printf("synthetic mixed=%d split=%d drafter on %d stage capacities %lld of %lld + %lld of %lld\n",mixed,cut,owner,
+                    (long long)q.stages[0].resident,(long long)q.stages[0].experts,(long long)q.stages[1].resident,(long long)q.stages[1].experts);
+        auto roomy = plan(main,&eg,&draft,stages,cards);
+        reserve_eight(roomy,d,gib/2);
+        for (int k = 0; k < 8; ++k) expect(roomy.cards[k].usable == p.cards[k].usable + gib/2, "the headroom asked for");
+        const auto more = load_plan(roomy,main,4096,6,{},owner,scratch);
+        expect(more.model.stages[0].resident > q.stages[0].resident && more.model.stages[1].resident > q.stages[1].resident,
+               "less headroom, more experts");
         auto tight = d;
         tight.available[7] = 10 * gib;
         auto limited = plan(main,&eg,&draft,stages,cards);
         reserve_eight(limited,tight);
-        auto lower = load_plan(limited,main,4096,6,{},0,scratch);
+        auto lower = load_plan(limited,main,4096,6,{},owner,scratch);
         expect(lower.model.stages[0].resident == q.stages[0].resident &&
                lower.model.stages[1].resident < q.stages[1].resident, "last card limits only its own stage");
         tight.available[7] = gib;
         reject([&] { reserve_eight(limited,tight); }, "VRAM");
         tight.available[7] = tight.props[7].bytes+1;
         reject([&] { reserve_eight(limited,tight); }, "VRAM");
-        p.cards[0].usable = load.draft.reserve();
-        reject([&] { load_plan(p,main,4096,6,{},0,scratch); }, "reserve exceeds");
+        p.cards[owner].usable = load.draft.reserve();
+        reject([&] { load_plan(p,main,4096,6,{},owner,scratch); }, "reserve exceeds");
     }
 }
 
@@ -1590,6 +2003,25 @@ void test_draft_placement(Plan p, const Layout& main, const Plan& no_draft) {
     for (int k = 0; k < 6; ++k)
         expect(off.memory[k].total() == without_owner.memory[k].total() &&
                    off.model.cards[k].fb1 == without_owner.model.cards[k].fb1, "draft-off arena sizing");
+    {   // FNX_DS41_POOL_POSITIONS: one store for all the lanes instead of a whole context each
+        expect(pool_positions(4096, 6) == 24576 && pool_positions(4000, 2) == 8192, "each lane's whole context");
+        const auto whole = load_plan(p, main, 131072, 6);
+        setenv("FNX_DS41_POOL_POSITIONS", "131072", 1);
+        expect(pool_positions(131072, 6) == 131072 && pool_positions(16384, 1) == 16384, "one context's worth for six lanes, never more than they can use");
+        const auto one = load_plan(p, main, 131072, 6);
+        for (int k = 0; k < 6; ++k) {
+            const size_t rows = k < 4 ? 131072 / 2 * 3 + 131072 : 131072;   // three sources at two positions a row, and layer 20
+            const size_t tables = 6 * rows / 256 * 2 * sizeof(void*);
+            expect(one.memory[k].pages == rows * (288 + 68) + tables && whole.memory[k].pages == 6 * rows * (288 + 68) + tables, "the pool's rows and each lane's tables");
+        }
+        expect(one.model.stages[0].resident > whole.model.stages[0].resident, "what the lanes do not reserve goes to experts");
+        refuses([] { pool_positions(262144, 6); }, "FNX_DS41_POOL_POSITIONS");
+        for (const char* bad : {"131000", "-512"}) {
+            setenv("FNX_DS41_POOL_POSITIONS", bad, 1);
+            refuses([] { pool_positions(4096, 6); }, "FNX_DS41_POOL_POSITIONS");
+        }
+        unsetenv("FNX_DS41_POOL_POSITIONS");
+    }
     for (const char* setting : {"0", "1", "2", "3", "4", "5"}) {
         const int owner = dspark_owner(setting, true, 6, 4);
         const auto load = load_plan(p, main, 4096, 6, {}, owner, scratch);

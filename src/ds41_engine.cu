@@ -5,6 +5,7 @@
 #include "env.hpp"
 #include "pipe.cuh"
 #include "ds41_tier.hpp"
+#include "ds41_bulk.hpp"
 #include <algorithm>
 #include <cstring>
 #include <fstream>
@@ -38,9 +39,6 @@ __global__ void seed_descriptors(ds41::DsSeedRow* rows,const int* ctl,DsLane* so
 }
 // ---- end ds41 WP11b
 __global__ void scale32(float* x,int T){int i=blockIdx.x*blockDim.x+threadIdx.x;if(i<T*32)x[i]*=1.f/64;}
-const ds41::DeviceTensor& weight(CardBuf& b,const std::string& name){auto i=b.weights.find(name);if(i==b.weights.end())throw std::runtime_error("ds41: missing device tensor "+name);return *i->second;}
-const float* fweight(CardBuf& b,const std::string& name){const auto& w=weight(b,name);if(w.type!=T_F32)throw std::runtime_error("ds41: expected F32 "+name);return (const float*)w.p;}
-Q8S qweight(const ds41::DeviceTensor& w){if(w.type!=T_Q8_0)throw std::runtime_error("ds41: expected Q8_0 "+w.slice.name);return {(int8_t*)w.q,(uint16_t*)w.d};}
 // The registered q8 twins address the same row offset as the packed input.
 // Preserve the original q8s_gemv specializations and the output matrix pitch.
 void window_projection(const Q8S& w, int out, int in, const void* xq, float* y, int ys, int T, cudaStream_t st) {
@@ -57,7 +55,16 @@ void project(CardBuf& b,const std::string& name,const float* x,float* y,int T,in
     auto q=qweight(w);q.q+=size_t(row0)*in;q.d+=size_t(row0)*in/32;
     window_projection(q,out,in,input,y,ys?ys:out,T,b.st);
 }
-ds41::HcMix mixw(CardBuf& b,const std::string& base,const char* kind){std::string n=base+"hc_"+kind;return {fweight(b,n+"_fn.weight"),fweight(b,n+"_scale.weight"),fweight(b,n+"_base.weight")};}
+// Matrices of a layer whose inputs are ready together, for one launch.
+struct DenseSet{
+    ds41::DenseSeg s[ds41::DENSE_SEGS];int n=0;
+    void add(CardBuf& b,const std::string& name,const int8_t* q,const float* d,int xs,float* y,int ys=0,int row0=0,int rows=0){
+        const auto& w=weight(b,name);const int in=w.slice.cols,out=rows?rows:w.slice.rows;auto m=qweight(w);
+        if(n==ds41::DENSE_SEGS||in>xs)throw std::logic_error("ds41: a projection outside its launch: "+name);
+        m.q+=size_t(row0)*in;m.d+=size_t(row0)*in/32;s[n++]={m,q,d,y,out,in,xs,ys?ys:out};
+    }
+    void run(CardBuf& b,int T){ds41::dense_rows(s,n,T,b.st);n=0;}
+};
 void boundary(CardBuf& b,const std::string& base,const char* kind,bool pending,int T,float* tap=nullptr){
     const auto& p=b.runtime->plan.model;
     ds41::hc_boundary(b.res,b.mix,{pending?b.bo:nullptr,N},mixw(b,base,kind),{fweight(b,base+kind+"_norm.weight"),b.x,b.xq,b.tq,b.td},tap,b.hc_scratch,b.err,T,p.eps,p.hc_eps,b.st);
@@ -76,6 +83,139 @@ void cache_backing(CardBuf& b,int l,int T){
     // slab row; the next miss replaces them before the planner can copy it.
     ck(cudaMemcpyAsync((void*)(b.ec.host_gu+l*NEXP),rt.host_gu[b.logical].data()+l*NEXP,NEXP*sizeof(char*),cudaMemcpyHostToDevice,b.st),"ds41 miss backing gu");
     ck(cudaMemcpyAsync((void*)(b.ec.host_dn+l*NEXP),rt.host_dn[b.logical].data()+l*NEXP,NEXP*sizeof(char*),cudaMemcpyHostToDevice,b.st),"ds41 miss backing down");
+}
+// A window's buffers in a card's scratch arena, in order. ds41_buffers hands them out; window_bytes counts them.
+template<class S>void window_scratch(CardBuf& b,S& scratch,int rows,int vocab,bool taps,size_t bulk){
+    if (taps) {
+        // The remote path's source buffers come from the head card's already budgeted target scratch arena.
+        b.draft_taps = scratch.template take<float>(rows * ds41::DS_TAP_W);
+        b.draft_tap = scratch.template take<float>(rows * N);
+        b.draft_rows = scratch.template take<ds41::DsSeedRow>(rows);
+    }
+    auto floats=[&](size_t n){return scratch.template take<float>(n);};
+    auto ints=[&](size_t n){return scratch.template take<int>(n);};
+    auto wide=[&](size_t bytes){return scratch.template take<int4>((bytes+15)/16);};   // rows the kernels read 16 bytes at a time
+    b.R=floats(rows*N);b.res=floats(rows*D);b.mix=floats(rows*ds41::HC_MIX);b.x=floats(rows*N);b.bo=floats(rows*N);b.hfin=floats(rows*N);
+    // A one-card range has eight output groups (8192 input columns for Wo_b).
+    const int tmp_cols=std::max(6144,b.groups*1024);
+    b.xq=wide(rows*q8_1_bytes(N));b.tmpq=wide(rows*q8_1_bytes(tmp_cols));
+    b.tq=(int8_t*)wide(rows*N);b.td=floats(rows*N/32);b.tmp_tq=(int8_t*)wide(rows*tmp_cols);b.tmp_td=floats(rows*tmp_cols/32);
+    b.ple_rows=floats(rows*2*6144);b.egkv=floats(rows*5*N);b.hc_scratch=floats(ds41::hc_scratch_floats(rows));
+    b.qr=floats(rows*1280);b.q=floats(rows*b.groups*4096);b.kv=floats(rows*512);
+    b.apart=floats(ds41_attn::part_floats(rows,b.groups));b.att=floats(rows*b.groups*4096);b.z=floats(rows*b.groups*1024);
+    b.atq=(int8_t*)wide(rows*b.groups*4096);b.atd=floats(rows*b.groups*128);
+    b.ca=floats(rows*512);b.cg=floats(rows*512);b.latent=floats(rows*512);b.key=floats(rows*128);
+    b.iq=floats(rows*4096);b.iw=floats(rows*32);b.score=floats(size_t(rows)*b.stride);b.bscore=floats(size_t(rows)*((b.stride+7)/8));
+    b.sel=ints(rows*512);b.blocks=ints(rows*2048);b.entries=ints(rows*16384);b.counts=ints(rows);b.nblocks=ints(rows);
+    b.desc=scratch.template take<ds41_attn::Row>(rows);
+    b.lg=floats(rows*NEXP);b.topi=ints(rows*TOPK);b.topw=floats(rows*TOPK);
+    b.jobs=scratch.template take<Job>(rows*TOPK);b.njobs=ints(1);b.ncpu=ints(1);b.gmask=scratch.template take<unsigned>(rows);
+    b.gu=floats(size_t(rows)*TOPK*2*b.ffs);b.ehq=wide(size_t(rows)*TOPK*q8_1_bytes(b.ffs));b.part=floats(size_t(rows)*TOPK*N);
+    b.shgu=floats(rows*2*b.ffs);b.shhq=wide(rows*q8_1_bytes(b.ffs));b.shout=floats(rows*N);
+    b.head_logits=floats(size_t(rows)*std::max(1,vocab));
+    if(bulk){b.bulk=scratch.template take<char>(bulk+256);b.bulk+=(256-uintptr_t(b.bulk)%256)%256;b.bulk_bytes=bulk;}
+}
+// A layer on one card in three parts, each launched on every card of the stage before the next. rows: a batch's lane table
+// (null: the card's own lane); pending: the layer before left its output in b.bo; taps: keep the draft's.
+void layer_attention(CardBuf& b,int l,int T,const int*const* rows,bool pending,bool taps=true){
+    const auto& p=b.runtime->plan.model;const auto& bl=p.blocks[l];const std::string base="blk."+std::to_string(l)+".";
+    descriptors<<<1,32,0,b.st>>>(b.desc,b.counts,b.ctl,b.current,rows,l,bl.kv_src,bl.ratio,T);
+    if(bl.engram>=0){project(b,base+"engram_kv.weight",b.ple_rows+bl.engram*6144,b.egkv,T,2*6144);ds41::engram_gate(b.res,b.mix,{pending?b.bo:nullptr,N},b.egkv,5*N,fweight(b,base+"engram_gate.weight"),T,p.eps,b.st);}
+    // ds41 WP11b: hc_boundary emits the stream mean after the pending write.
+    float* tap=taps&&b.draft_seed&&l>=ds41::DS_TARGET0?b.draft_tap:nullptr;
+    boundary(b,base,"attn",pending&&bl.engram<0,T,tap);
+    if(tap)ck(cudaMemcpy2DAsync(b.draft_taps+(l-ds41::DS_TARGET0)*N,ds41::DS_TAP_W*4,tap,N*4,N*4,T,cudaMemcpyDeviceToDevice,b.st),"DSpark taps");
+    const bool fused=b.runtime->dense_fast;DenseSet dense;
+    if(fused){
+        // All that read this layer's input, then all that read the query's low-rank rows.
+        dense.add(b,base+"attn_q_a.weight",b.tq,b.td,N,b.qr);dense.add(b,base+"attn_kv.weight",b.tq,b.td,N,b.kv);
+        if(bl.kv_own){dense.add(b,base+"attn_compressor_kv.weight",b.tq,b.td,N,b.ca);if(bl.ratio==2)dense.add(b,base+"attn_compressor_gate.weight",b.tq,b.td,N,b.cg);}
+        if(bl.idx_own)dense.add(b,base+"indexer.proj.weight",b.tq,b.td,N,b.iw);
+        dense.run(b,T);ds41_attn::rms(b.qr,fweight(b,base+"attn_q_a_norm.weight"),1280,T,p.eps,b.st);
+        ds41::quantize_rows(b.qr,1280,1280,nullptr,b.tmp_tq,b.tmp_td,T,b.st);
+        dense.add(b,base+"attn_q_b.weight",b.tmp_tq,b.tmp_td,1280,b.q);if(bl.idx_own)dense.add(b,base+"indexer.attn_q_b.weight",b.tmp_tq,b.tmp_td,1280,b.iq);
+        dense.run(b,T);
+    }else{
+        project(b,base+"attn_q_a.weight",b.x,b.qr,T);ds41_attn::rms(b.qr,fweight(b,base+"attn_q_a_norm.weight"),1280,T,p.eps,b.st);
+        project(b,base+"attn_q_b.weight",b.qr,b.q,T);
+    }
+    ds41_attn::rope(b.q,b.desc,512,b.groups*8,T,bl.ratio!=0,false,b.st);
+    if(!fused)project(b,base+"attn_kv.weight",b.x,b.kv,T);
+    ds41_attn::rms(b.kv,fweight(b,base+"attn_kv_a_norm.weight"),512,T,p.eps,b.st);ds41_attn::window_store(b.kv,b.desc,256,T,bl.ratio!=0,b.st);
+    if(bl.kv_own){if(!fused){project(b,base+"attn_compressor_kv.weight",b.x,b.ca,T);if(bl.ratio==2)project(b,base+"attn_compressor_gate.weight",b.x,b.cg,T);}
+        ds41_attn::compress(b.ca,bl.ratio==2?b.cg:nullptr,fweight(b,base+"attn_compressor_norm.weight"),b.latent,b.desc,256,bl.ratio,T,b.st);
+        project(b,base+"indexer.attn_k.weight",b.latent,b.key,T);ds41_attn::rms(b.key,fweight(b,base+"indexer.k_norm.weight"),128,T,p.eps,b.st);
+        ds41_attn::key_store(b.key,b.desc,bl.ratio,T,b.st);ds41_attn::compressed_store(b.latent,b.desc,bl.ratio,T,b.st);
+    }
+    if(bl.idx_own){if(!fused)project(b,base+"indexer.attn_q_b.weight",b.qr,b.iq,T);ds41_attn::rope(b.iq,b.desc,128,32,T,true,false,b.st);ds41_attn::round(b.iq,4096,T,ds41_attn::Grid::IndexFP4,b.st);
+        if(!fused)project(b,base+"indexer.proj.weight",b.x,b.iw,T);
+        scale32<<<(T*32+127)/128,128,0,b.st>>>(b.iw,T);
+        int stride=bl.cand_use?16384:b.stride;
+        ds41_attn::index_scores(b.iq,b.iw,b.desc,bl.ratio,bl.cand_use?b.entries:nullptr,bl.cand_use?b.nblocks:nullptr,
+                                b.score,stride,T,b.st,b.runtime->index_warp,b.runtime->score_grid);
+        ds41_attn::top(b.score,bl.cand_use?b.entries:nullptr,bl.cand_use?b.nblocks:b.counts,stride,512,b.sel,T,b.st,b.runtime->index_prefix,bl.cand_use?nullptr:b.entries);   // (the candidates' room, idle until layer 20 has some)
+        if(bl.cand_src){int blocks=(b.stride+7)/8;ds41_attn::candidate_scores(b.score,b.desc,b.bscore,b.nblocks,b.stride,blocks,T,b.st);ds41_attn::top(b.bscore,nullptr,b.nblocks,blocks,2048,b.blocks,T,b.st,b.runtime->index_prefix,b.entries);ds41_attn::candidate_expand(b.blocks,b.desc,b.entries,b.nblocks,T,b.st,b.runtime->score_grid);}
+    }
+    ds41_attn::attention(b.q,fweight(b,base+"attn_sinks.weight")+p.cards[b.logical].g0*8,b.desc,256,bl.ratio,bl.ratio?b.sel:nullptr,b.apart,b.att,b.groups,T,b.st,b.runtime->attn_tree);
+    ds41_attn::output_input(b.att,b.desc,b.groups,T,bl.ratio!=0,b.st);
+    if(fused){
+        const int cols=b.groups*4096;
+        ds41::quantize_rows(b.att,cols,cols,nullptr,b.atq,b.atd,T,b.st);
+        for(int g=0;g<b.groups;++g){
+            dense.add(b,base+"attn_output_a.weight",b.atq+g*4096,b.atd+g*128,cols,b.z+g*1024,b.groups*1024,g*1024,1024);
+            if(dense.n==ds41::DENSE_SEGS)dense.run(b,T);
+        }
+        if(dense.n)dense.run(b,T);
+        ds41::quantize_rows(b.z,b.groups*1024,b.groups*1024,nullptr,b.tmp_tq,b.tmp_td,T,b.st);
+        dense.add(b,base+"attn_output_b.weight",b.tmp_tq,b.tmp_td,b.groups*1024,b.bo);dense.run(b,T);
+    }else{
+        for(int g=0;g<b.groups;++g)project(b,base+"attn_output_a.weight",b.att+g*4096,b.z+g*1024,T,b.groups*4096,b.groups*1024,g*1024,1024);
+        project(b,base+"attn_output_b.weight",b.z,b.bo,T);
+    }
+    ds41::stage_sum(b.ring,b.bo,T,(unsigned*)(b.ctl+1),2*l,b.st);
+}
+void layer_route(CardBuf& b,int l,int T,const ds41::Publish& pub){
+    const auto& p=b.runtime->plan.model;const std::string base="blk."+std::to_string(l)+".";
+    boundary(b,base,"ffn",true,T);
+    const bool pool=bool(b.runtime->cpu_tier);
+    auto route_experts=[&]{
+    // ds41 WP6b: only residents become GPU jobs; the lead publishes all cold picks.
+    ds41::route({fweight(b,base+"ffn_gate_inp.weight"),fweight(b,base+"exp_probs_b.bias"),p.expert_scale,pool?b.ec.slot_of+l*NEXP:nullptr},b.x,{b.lg,b.topi,b.topw,b.jobs,b.njobs,b.gmask,b.ncpu,b.counter},pool&&b.logical==b.runtime->plan.model.stages[p.cards[b.logical].stage].card0?&pub:nullptr,T,b.st);
+    if(pool)ds41::pool_record(b,l,T);
+    };
+    // ds41 WP6b: publish before shared work can occupy the SMs; overlap the CPU with both GPU experts.
+    if(pool)route_experts();
+    ck(cudaEventRecord(b.fork,b.st),"ds41 fork");ck(cudaStreamWaitEvent(b.st2,b.fork,0),"ds41 fork wait");
+    // The gate view starts the loader's gate | up planes.
+    ds41::shared_expert(qweight(weight(b,base+"ffn_gate_shexp.weight")),qweight(weight(b,base+"ffn_down_shexp.weight")),b.ffs,b.xq,p.clamp_shexp[l],b.shgu,b.shhq,b.shout,N,T,b.st2);ck(cudaEventRecord(b.join,b.st2),"ds41 shared done");
+    if(pool)ds41::pool_hint(b,l,T);   // on the side stream too, and nothing waits for it
+    if(!pool)route_experts();
+}
+void layer_experts(CardBuf& b,int l,int T){
+    const auto& p=b.runtime->plan.model;
+    if(!b.runtime->cpu_tier){cache_backing(b,l,T);cache_plan_topi(b.topi,T*TOPK,l,b.ec,b.cache_list,b.st);
+    ds41::stage_misses(*b.runtime,b.logical,l,b.cache_list,(const char**)b.ec.host_gu,(const char**)b.ec.host_dn,b.st);moe_cache(l,b.ec.dn_off[0],b.ec.slot_bytes[0]-b.ec.dn_off[0],b.ec,b.cache_list,b.st);}
+    const ds41::MxExperts gu{nullptr,0,b.ec.ep_gu+l*NEXP},dn{nullptr,0,b.ec.ep_dn+l*NEXP};
+    if(b.runtime->mx_split)ds41::experts_split(gu,dn,b.ffs,b.jobs,b.njobs,T*TOPK,T*TOPK,b.tq,b.td,b.topw,p.clamp_exp[l],b.gu,b.ehq,b.part,N,T,b.st);
+    else{ds41::experts_gu(gu,b.ffs,b.jobs,b.njobs,T*TOPK,b.xq,b.topw,p.clamp_exp[l],b.gu,b.ehq,T,b.st,b.runtime->routed_tile);
+        ds41::experts_down(dn,b.ffs,b.jobs,b.njobs,T*TOPK,b.ehq,b.part,N,T,b.st,b.runtime->routed_tile);}
+    ck(cudaStreamWaitEvent(b.st,b.join,0),"ds41 shared join");ds41::moe_combine(b.part,N,b.gmask,b.shout,N,b.bo,N,T,b.st);
+}
+}
+namespace ds41 {
+namespace {
+// Bump's walk without the memory: the bytes the same calls would take.
+struct Count {
+    size_t used=0;
+    template<class T>T* take(size_t n){const size_t a=std::max<size_t>(alignof(T),8);used=(used+a-1)/a*a+n*sizeof(T);return nullptr;}
+};
+}
+WindowBytes window_bytes(const CardPlan& c,const StagePlan& st,int rows,int context,bool taps,size_t bulk){
+    Count scratch;
+    CardBuf b;b.groups=c.g1-c.g0;b.ffs=(c.fb1-c.fb0)*32;b.stride=std::max(context,16384);
+    window_scratch(b,scratch,rows,c.v1-c.v0,taps,bulk);
+    // An arena starts 256-byte aligned, so its first allocation needs no padding; the lanes' ring entries need up to 16 bytes.
+    return {(scratch.used+255)/256*256,(ring_in_words(st.ncard,rows)+ring_ag_words(rows))*8+256};
 }
 }
 void ds41_buffers(CardBuf& b,ds41::Runtime& rt,const Gguf& g,int k){
@@ -99,64 +239,57 @@ void ds41_buffers(CardBuf& b,ds41::Runtime& rt,const Gguf& g,int k){
     Bump scratch{(char*)lc.scratch,lc.memory.scratch},rings{(char*)lc.rings,lc.memory.rings},pages{(char*)lc.pages,lc.memory.pages};
     const int rows=rt.prompt_rows;
     const auto& draft = rt.plan.draft;
-    if (draft.enabled() && k == draft.tap_card && k != draft.owner) {
-        // The remote path's source buffers come from the head card's already budgeted target scratch arena.
-        b.draft_taps = scratch.take<float>(rows * ds41::DS_TAP_W);
-        b.draft_tap = scratch.take<float>(rows * N);
-        b.draft_rows = scratch.take<ds41::DsSeedRow>(rows);
-    }
+    window_scratch(b, scratch, rows, cp.v1-cp.v0, draft.enabled() && k == draft.tap_card && k != draft.owner,
+                   ds41::bulk_bytes(rt.bulk, cp, sp, rt.plan.context));
     ck(cudaMemset(lc.rings,0,lc.memory.rings),"ds41 rings clear");ck(cudaMemset(lc.pages,0,lc.memory.pages),"ds41 pages clear");
-    b.R=scratch.take<float>(rows*N);b.res=scratch.take<float>(rows*D);b.mix=scratch.take<float>(rows*ds41::HC_MIX);
-    b.x=scratch.take<float>(rows*N);b.bo=scratch.take<float>(rows*N);b.hfin=scratch.take<float>(rows*N);
-    // A one-card range has eight output groups (8192 input columns for Wo_b).
     const int tmp_cols=std::max(6144,b.groups*1024);
-    b.xq=scratch.take<char>(rows*q8_1_bytes(N));b.tmpq=scratch.take<char>(rows*q8_1_bytes(tmp_cols));
-    b.tq=scratch.take<int8_t>(rows*N);b.td=scratch.take<float>(rows*N/32);
-    b.tmp_tq=scratch.take<int8_t>(rows*tmp_cols);b.tmp_td=scratch.take<float>(rows*tmp_cols/32);
     q8_twin(b.xq,rows*q8_1_bytes(N),b.tq,b.td);q8_twin(b.tmpq,rows*q8_1_bytes(tmp_cols),b.tmp_tq,b.tmp_td);
     const void* xq=b.xq;const void* tmpq=b.tmpq;own([xq,tmpq]{q8_untwin(xq);q8_untwin(tmpq);});
-    b.ple_rows=scratch.take<float>(rows*2*6144);b.egkv=scratch.take<float>(rows*5*N);
-    b.hc_scratch=scratch.take<float>(ds41::hc_scratch_floats(rows));ds41::hc_prepare(b.hc_scratch);
-    b.qr=scratch.take<float>(rows*1280);b.q=scratch.take<float>(rows*b.groups*4096);b.kv=scratch.take<float>(rows*512);
-    b.apart=scratch.take<float>(ds41_attn::part_floats(rows,b.groups));b.att=scratch.take<float>(rows*b.groups*4096);b.z=scratch.take<float>(rows*b.groups*1024);
-    b.ca=scratch.take<float>(rows*512);b.cg=scratch.take<float>(rows*512);b.latent=scratch.take<float>(rows*512);b.key=scratch.take<float>(rows*128);
-    b.iq=scratch.take<float>(rows*4096);b.iw=scratch.take<float>(rows*32);b.score=scratch.take<float>(rows*b.stride);b.bscore=scratch.take<float>(rows*((b.stride+7)/8));
-    b.sel=scratch.take<int>(rows*512);b.blocks=scratch.take<int>(rows*2048);b.entries=scratch.take<int>(rows*16384);b.counts=scratch.take<int>(rows);b.nblocks=scratch.take<int>(rows);
-    b.desc=scratch.take<ds41_attn::Row>(rows);b.err=dalloc<unsigned>(1);b.counter=dalloc<unsigned>(1);
-    b.lg=scratch.take<float>(rows*NEXP);b.topi=scratch.take<int>(rows*TOPK);b.topw=scratch.take<float>(rows*TOPK);
-    b.jobs=scratch.take<Job>(rows*TOPK);b.njobs=scratch.take<int>(1);b.ncpu=scratch.take<int>(1);b.gmask=scratch.take<unsigned>(rows);
-    b.gu=scratch.take<float>(rows*TOPK*2*b.ffs);b.ehq=scratch.take<char>(rows*TOPK*q8_1_bytes(b.ffs));b.part=scratch.take<float>(rows*TOPK*N);
-    b.shgu=scratch.take<float>(rows*2*b.ffs);b.shhq=scratch.take<char>(rows*q8_1_bytes(b.ffs));b.shout=scratch.take<float>(rows*N);
-    b.head_logits=scratch.take<float>(rows*std::max(1,cp.v1-cp.v0));b.best_v=dalloc<float>(rows);b.best_i=dalloc<int>(rows);b.am_keys=dalloc<unsigned long long>(rows);
-    b.ctl=dalloc<int>(2);b.row_pos=dalloc<int>(rows);b.n_pages=(rt.plan.context+255)/256*rt.plan.lanes;
+    ds41::hc_prepare(b.hc_scratch);
+    b.err=dalloc<unsigned>(1);b.counter=dalloc<unsigned>(1);
+    b.best_v=dalloc<float>(rows);b.best_i=dalloc<int>(rows);b.am_keys=dalloc<unsigned long long>(rows);
+    b.ctl=dalloc<int>(2);b.row_pos=dalloc<int>(rows);b.n_pages=rt.plan.pool/KVP_POS;
+    static_assert(KVP_POS==ds41::PAGE_POSITIONS&&ds41_attn::PAGE==256,"a page of positions in whole packed pages");
+    std::set<int> sources(sp.rows_from.begin(),sp.rows_from.end());
+    for(int l=sp.lo;l<sp.hi;++l)if(rt.plan.model.blocks[l].kv_own)sources.insert(l);
+    for(int l:sources){const size_t n=size_t(rt.plan.pool)/rt.plan.model.blocks[l].ratio;b.row_store[l]=pages.take<ds41_attn::Compressed>(n);b.key_store[l]=pages.take<ds41_attn::IndexKey>(n);}
     for(int lane=0;lane<rt.plan.lanes;++lane){
         LaneDev L;L.meta.index=lane;L.pt=dalloc<int>(b.n_pages);L.ctl=dalloc<int>(2);L.gpu=dalloc<DsLane>(1);
         for(int l=sp.lo;l<sp.hi;++l){L.meta.window[l]=rings.take<ds41_attn::Window>(256);
             if(rt.plan.model.blocks[l].kv_own){L.meta.raw_a[l]=rings.take<float>(256*512);if(rt.plan.model.blocks[l].ratio==2)L.meta.raw_g[l]=rings.take<float>(256*512);}
         }
-        std::set<int> sources(sp.rows_from.begin(),sp.rows_from.end());
-        for(int l=sp.lo;l<sp.hi;++l)if(rt.plan.model.blocks[l].kv_own)sources.insert(l);
-        for(int l:sources){
-            const int np=(rt.plan.context+rt.plan.model.blocks[l].ratio*256-1)/(rt.plan.model.blocks[l].ratio*256);
-            auto* vals=pages.take<ds41_attn::Compressed>(size_t(np)*256);auto* keys=pages.take<ds41_attn::IndexKey>(size_t(np)*256);
+        for(int l:sources){   // null until the lane has the page (ds41_lane_pages): a read past it faults instead of finding another lane's rows
+            const size_t np=size_t(rt.plan.context+KVP_POS-1)/KVP_POS*KVP_POS/(size_t(rt.plan.model.blocks[l].ratio)*256);
             L.meta.pages[l]=pages.take<ds41_attn::Compressed*>(np);L.meta.keys[l]=pages.take<ds41_attn::IndexKey*>(np);
-            std::vector<ds41_attn::Compressed*> vp(np);std::vector<ds41_attn::IndexKey*> kp(np);for(int j=0;j<np;++j){vp[j]=vals+j*256;kp[j]=keys+j*256;}upload(L.meta.pages[l],vp);upload(L.meta.keys[l],kp);
+            L.rows_host[l]=halloc<ds41_attn::Compressed*>(np);L.keys_host[l]=halloc<ds41_attn::IndexKey*>(np);
         }
         ck(cudaMemcpy(L.gpu,&L.meta,sizeof(DsLane),cudaMemcpyHostToDevice),"ds41 lane meta");b.lanes.push_back(L);
     }
     card_lane(b,b.lanes[0]);
     b.ring.card=k-sp.card0;b.ring.count=sp.ncard;b.ring.err=b.err;b.ring.pitch=rows;
     b.ring.in=rings.take<unsigned long long>(ds41::ring_in_words(sp.ncard,rows));b.ring.ag=rings.take<unsigned long long>(ds41::ring_ag_words(rows));
-    auto& ec=b.ec;const int hot=int(lc.experts.size()),cold=MAXT*TOPK;
+    auto& ec=b.ec;const int hot=int(lc.experts.size()),cold=rt.compact?0:MAXT*TOPK;
     ec.n_slots=hot+cold;ec.n_pools=1;ec.s0[0]=hot;ec.n[0]=cold;ec.slot_bytes[0]=cp.expert;ec.dn_off[0]=size_t(2)*b.ffs*N/32*17;
-    ec.pool[0]=scratch.take<char>(cold*cp.expert);ec.ep_gu=dalloc<const char*>(NL*NEXP);ec.ep_dn=dalloc<const char*>(NL*NEXP);
+    if(cold)ec.pool[0]=scratch.take<char>(cold*cp.expert);
+    ec.ep_gu=dalloc<const char*>(NL*NEXP);ec.ep_dn=dalloc<const char*>(NL*NEXP);
     ec.host_gu=dalloc<const char*>(NL*NEXP);ec.host_dn=dalloc<const char*>(NL*NEXP);ec.slot_of=dalloc<int>(NL*NEXP);ec.owner=dalloc<int>(ec.n_slots);ec.ref=dalloc<unsigned char>(ec.n_slots);ec.hand=dalloc<int>(1);ec.lent=dalloc<int>(1);
     std::vector<int> so(NL*NEXP,-1),owner(ec.n_slots,-1);std::vector<const char*> gu=rt.host_gu[k],dn=rt.host_dn[k];
-    for(int j=0;j<hot;++j){const auto& e=lc.experts[j];int gidx=e.layer*NEXP+e.expert;so[gidx]=j;owner[j]=gidx;gu[gidx]=(char*)e.gu;dn[gidx]=(char*)e.down;}
+    for(int j=0;j<hot;++j){const auto& e=lc.experts[j];if(e.layer<0)continue;int gidx=e.layer*NEXP+e.expert;so[gidx]=j;owner[j]=gidx;gu[gidx]=(char*)e.gu;dn[gidx]=(char*)e.down;}
     upload(ec.ep_gu,gu);upload(ec.ep_dn,dn);upload((const char**)ec.host_gu,rt.host_gu[k]);upload((const char**)ec.host_dn,rt.host_dn[k]);upload(ec.slot_of,so);upload(ec.owner,owner);
     if(rt.cpu_tier)ds41::pool_attach(b); // ds41 WP6b
     b.cache_list=dalloc<int>(MAXT*TOPK+1);
     std::fprintf(stderr,"ds41 card %d: %d groups, %d FF, %d hot + %d copy slots, scratch %zu MiB left\n",k,b.groups,b.ffs,hot,cold,scratch.left>>20);
+}
+void ds41_lane_pages(CardBuf& b,int lane,const std::vector<int>& pages,size_t from){
+    auto& L=b.lanes.at(size_t(lane));
+    if(from>=pages.size())return;
+    ck(cudaSetDevice(b.dev),"ds41 pages device");
+    for(int l=0;l<NL;++l)if(L.meta.pages[l]){
+        const int ratio=b.runtime->plan.model.blocks[l].ratio;const size_t per=size_t(KVP_POS)/(size_t(256)*ratio),lo=from*per,n=pages.size()*per-lo;
+        for(size_t j=lo;j<lo+n;++j){const size_t row=packed_row(pages,ratio,j);L.rows_host[l][j]=b.row_store[l]+row;L.keys_host[l][j]=b.key_store[l]+row;}
+        ck(cudaMemcpyAsync(L.meta.pages[l]+lo,L.rows_host[l]+lo,n*sizeof(void*),cudaMemcpyHostToDevice,b.st),"ds41 row pages");
+        ck(cudaMemcpyAsync(L.meta.keys[l]+lo,L.keys_host[l]+lo,n*sizeof(void*),cudaMemcpyHostToDevice,b.st),"ds41 key pages");
+    }
 }
 void ds41_connect(std::vector<CardBuf*>& b){
     const auto& p=b[0]->runtime->plan.model;
@@ -164,6 +297,8 @@ void ds41_connect(std::vector<CardBuf*>& b){
         for(int k=sp.card0;k<sp.card0+sp.ncard;++k){ck(cudaSetDevice(b[k]->dev),"ds41 device");dev.push_back(b[k]->dev);
             for(int j=sp.card0;j<sp.card0+sp.ncard;++j)if(j!=k){auto e=cudaDeviceEnablePeerAccess(b[j]->dev,0);if(e!=cudaSuccess&&e!=cudaErrorPeerAccessAlreadyEnabled)ck(e,"ds41 peer enable");cudaGetLastError();}
             int next=sp.card0+(k-sp.card0+1)%sp.ncard;b[k]->ring.next_in=b[next]->ring.in;b[k]->ring.next_ag=b[next]->ring.ag;
+            b[k]->ring.mode=ds41::ring_mode_option();
+            for(int j=0;j<sp.ncard;++j){b[k]->ring.peer_in[j]=b[sp.card0+j]->ring.in;b[k]->ring.peer_ag[j]=b[sp.card0+j]->ring.ag;}
         }
         if(sp.ncard>1)for(const auto& s:peer_report(probe_peer_stores(dev),sp.ncard))std::fprintf(stderr,"%s\n",s.c_str());
     }
@@ -207,62 +342,23 @@ void ds41_layers(std::vector<CardBuf*>& cards,int T,bool batched,size_t table,co
     each([&](CardBuf& b){ck(cudaMemsetAsync(b.err,0,4,b.st),"ds41 errors");if(!si)ds41::hc_init(b.R,b.res,b.mix,T,b.st);
         else {if(!links)throw std::runtime_error("ds41: missing stage link");
             pipe_recv(links->at(si-1),slot,ds41_pipe_row(b),T,b.pipe_seq,0,b.err,b.st);
+            if(sp.rows_from.empty())return;   // (cut at layer 20: that layer's rows, picks and candidates are all made here)
             pipe_records<<<T,128,0,b.st>>>(b.pipe_records,b.ctl,b.current,batched?b.lane_rows[table]:nullptr,T,p.blocks[20].ratio,true);
             descriptors<<<1,32,0,b.st>>>(b.desc,b.counts,b.ctl,b.current,batched?b.lane_rows[table]:nullptr,sp.lo,20,p.blocks[20].ratio,T);
             ds41_attn::candidate_expand(b.blocks,b.desc,b.entries,b.nblocks,T,b.st,b.runtime->score_grid);
         }});
     bool pending=false;
-    for(int l=sp.lo;l<sp.hi;++l){const auto& bl=p.blocks[l];std::string base="blk."+std::to_string(l)+".";
-        each([&](CardBuf& b){
-            descriptors<<<1,32,0,b.st>>>(b.desc,b.counts,b.ctl,b.current,batched?b.lane_rows[table]:nullptr,l,bl.kv_src,bl.ratio,T);
-            if(bl.engram>=0){project(b,base+"engram_kv.weight",b.ple_rows+bl.engram*6144,b.egkv,T,2*6144);ds41::engram_gate(b.res,b.mix,{pending?b.bo:nullptr,N},b.egkv,5*N,fweight(b,base+"engram_gate.weight"),T,p.eps,b.st);}
-            // ds41 WP11b: hc_boundary emits the stream mean after the pending write.
-            float* tap=b.draft_seed&&l>=ds41::DS_TARGET0?b.draft_tap:nullptr;
-            boundary(b,base,"attn",pending&&bl.engram<0,T,tap);
-            if(tap)ck(cudaMemcpy2DAsync(b.draft_taps+(l-ds41::DS_TARGET0)*N,ds41::DS_TAP_W*4,tap,N*4,N*4,T,cudaMemcpyDeviceToDevice,b.st),"DSpark taps");
-            project(b,base+"attn_q_a.weight",b.x,b.qr,T);ds41_attn::rms(b.qr,fweight(b,base+"attn_q_a_norm.weight"),1280,T,p.eps,b.st);
-            project(b,base+"attn_q_b.weight",b.qr,b.q,T);ds41_attn::rope(b.q,b.desc,512,b.groups*8,T,bl.ratio!=0,false,b.st);
-            project(b,base+"attn_kv.weight",b.x,b.kv,T);ds41_attn::rms(b.kv,fweight(b,base+"attn_kv_a_norm.weight"),512,T,p.eps,b.st);ds41_attn::window_store(b.kv,b.desc,256,T,bl.ratio!=0,b.st);
-            if(bl.kv_own){project(b,base+"attn_compressor_kv.weight",b.x,b.ca,T);if(bl.ratio==2)project(b,base+"attn_compressor_gate.weight",b.x,b.cg,T);
-                ds41_attn::compress(b.ca,bl.ratio==2?b.cg:nullptr,fweight(b,base+"attn_compressor_norm.weight"),b.latent,b.desc,256,bl.ratio,T,b.st);
-                project(b,base+"indexer.attn_k.weight",b.latent,b.key,T);ds41_attn::rms(b.key,fweight(b,base+"indexer.k_norm.weight"),128,T,p.eps,b.st);
-                ds41_attn::key_store(b.key,b.desc,bl.ratio,T,b.st);ds41_attn::compressed_store(b.latent,b.desc,bl.ratio,T,b.st);
-            }
-            if(bl.idx_own){project(b,base+"indexer.attn_q_b.weight",b.qr,b.iq,T);ds41_attn::rope(b.iq,b.desc,128,32,T,true,false,b.st);ds41_attn::round(b.iq,4096,T,ds41_attn::Grid::IndexFP4,b.st);
-                project(b,base+"indexer.proj.weight",b.x,b.iw,T);scale32<<<(T*32+127)/128,128,0,b.st>>>(b.iw,T);
-                int stride=bl.cand_use?16384:b.stride;
-                ds41_attn::index_scores(b.iq,b.iw,b.desc,bl.ratio,bl.cand_use?b.entries:nullptr,bl.cand_use?b.nblocks:nullptr,
-                                        b.score,stride,T,b.st,b.runtime->index_warp,b.runtime->score_grid);
-                ds41_attn::top(b.score,bl.cand_use?b.entries:nullptr,bl.cand_use?b.nblocks:b.counts,stride,512,b.sel,T,b.st,b.runtime->index_prefix);
-                if(bl.cand_src){int blocks=(b.stride+7)/8;ds41_attn::candidate_scores(b.score,b.desc,b.bscore,b.nblocks,b.stride,blocks,T,b.st);ds41_attn::top(b.bscore,nullptr,b.nblocks,blocks,2048,b.blocks,T,b.st,b.runtime->index_prefix);ds41_attn::candidate_expand(b.blocks,b.desc,b.entries,b.nblocks,T,b.st,b.runtime->score_grid);}
-            }
-            ds41_attn::attention(b.q,fweight(b,base+"attn_sinks.weight")+p.cards[b.logical].g0*8,b.desc,256,bl.ratio,bl.ratio?b.sel:nullptr,b.apart,b.att,b.groups,T,b.st,b.runtime->attn_tree);
-            ds41_attn::output_input(b.att,b.desc,b.groups,T,bl.ratio!=0,b.st);
-            for(int g=0;g<b.groups;++g)project(b,base+"attn_output_a.weight",b.att+g*4096,b.z+g*1024,T,b.groups*4096,b.groups*1024,g*1024,1024);
-            project(b,base+"attn_output_b.weight",b.z,b.bo,T);ds41::stage_sum(b.ring,b.bo,T,(unsigned*)(b.ctl+1),2*l,b.st);
-        });
+    for(int l=sp.lo;l<sp.hi;++l){
+        each([&](CardBuf& b){layer_attention(b,l,T,batched?b.lane_rows[table]:nullptr,pending);});
         // Launch every peer's sum before a diagnostic host sync can wait on one.
-        each([&](CardBuf& b){
-            boundary(b,base,"ffn",true,T);
-            const bool pool=bool(b.runtime->cpu_tier);
-            auto route_experts=[&]{
-            // ds41 WP6b: only residents become GPU jobs; the lead publishes all cold picks.
-            ds41::Publish pub;if(pool)pub=ds41::pool_publish(b,l);
-            ds41::route({fweight(b,base+"ffn_gate_inp.weight"),fweight(b,base+"exp_probs_b.bias"),p.expert_scale,pool?b.ec.slot_of+l*NEXP:nullptr},b.x,{b.lg,b.topi,b.topw,b.jobs,b.njobs,b.gmask,b.ncpu,b.counter},pool&&b.logical==sp.card0?&pub:nullptr,T,b.st);
-            if(pool)ds41::pool_record(b,l,T);
-            };
-            // ds41 WP6b: publish before shared work can occupy the SMs; overlap the CPU with both GPU experts.
-            if(pool)route_experts();
-            ck(cudaEventRecord(b.fork,b.st),"ds41 fork");ck(cudaStreamWaitEvent(b.st2,b.fork,0),"ds41 fork wait");
-            // The gate view starts the loader's gate | up planes.
-            ds41::shared_expert(qweight(weight(b,base+"ffn_gate_shexp.weight")),qweight(weight(b,base+"ffn_down_shexp.weight")),b.ffs,b.xq,p.clamp_shexp[l],b.shgu,b.shhq,b.shout,N,T,b.st2);ck(cudaEventRecord(b.join,b.st2),"ds41 shared done");
-            if(!pool)route_experts();
-        });
-        each([&](CardBuf& b){if(!b.runtime->cpu_tier){cache_backing(b,l,T);cache_plan_topi(b.topi,T*TOPK,l,b.ec,b.cache_list,b.st);
-            ds41::stage_misses(*b.runtime,b.logical,l,b.cache_list,(const char**)b.ec.host_gu,(const char**)b.ec.host_dn,b.st);moe_cache(l,b.ec.dn_off[0],b.ec.slot_bytes[0]-b.ec.dn_off[0],b.ec,b.cache_list,b.st);}
-            ds41::experts_gu({nullptr,0,b.ec.ep_gu+l*NEXP},b.ffs,b.jobs,b.njobs,T*TOPK,b.xq,b.topw,p.clamp_exp[l],b.gu,b.ehq,T,b.st,b.runtime->routed_tile);
-            ds41::experts_down({nullptr,0,b.ec.ep_dn+l*NEXP},b.ffs,b.jobs,b.njobs,T*TOPK,b.ehq,b.part,N,T,b.st,b.runtime->routed_tile);
-            ck(cudaStreamWaitEvent(b.st,b.join,0),"ds41 shared join");ds41::moe_combine(b.part,N,b.gmask,b.shout,N,b.bo,N,T,b.st);if(b.runtime->cpu_tier)ds41::pool_wait(b,l,T);ds41::stage_sum(b.ring,b.bo,T,(unsigned*)(b.ctl+1),2*l+1,b.st);
+        each([&](CardBuf& b){layer_route(b,l,T,b.runtime->cpu_tier?ds41::pool_publish(b,l):ds41::Publish{});});
+        each([&](CardBuf& b){layer_experts(b,l,T);
+            // The cards' own experts need nothing from the CPU: summed first, their exchange passes while it still computes.
+            // Then every card adds the CPU's part itself, the same values to the same sum, so the cards stay equal.
+            const bool cpu=bool(b.runtime->cpu_tier),first=b.runtime->sum_first;
+            if(cpu&&!first)ds41::pool_wait(b,l,T);
+            ds41::stage_sum(b.ring,b.bo,T,(unsigned*)(b.ctl+1),2*l+1,b.st);
+            if(cpu&&first)ds41::pool_wait(b,l,T);
         });pending=true;
         if(dump){each([&](CardBuf& b){ds41::hc_boundary(b.res,b.mix,{b.bo,N},{},{},nullptr,b.hc_scratch,b.err,T,p.eps,p.hc_eps,b.st);});pending=false;dump(l,cards[0]->res,D);}
     }
@@ -271,9 +367,10 @@ void ds41_layers(std::vector<CardBuf*>& cards,int T,bool batched,size_t table,co
         seed_descriptors<<<1,ds41::WIDE_PROMPT,0,b.st>>>(b.draft_rows,b.ctl,b.current,batched?b.lane_rows[table]:nullptr,T);
         b.draft_seed->seed_from_trunk(T, b.draft_taps, b.draft_rows);
     }});
-    each([&](CardBuf& b){if(sp.head){ds41::head_collapse(b.res,b.mix,{pending?b.bo:nullptr,N},{fweight(b,"output_norm.weight"),b.hfin,b.xq,b.tq,b.td},b.hc_scratch,b.err,T,p.eps,b.st);const auto& c=p.cards[b.logical];window_projection(qweight(weight(b,"output.weight")),c.v1-c.v0,N,b.xq,b.head_logits,c.v1-c.v0,T,b.st);argmax(b.head_logits,c.v1-c.v0,T,c.v0,b.best_v,b.best_i,b.am_keys,b.err,b.st);}else {
+    each([&](CardBuf& b){if(sp.head){ds41::head_collapse(b.res,b.mix,{pending?b.bo:nullptr,N},{fweight(b,"output_norm.weight"),b.hfin,b.xq,b.tq,b.td},b.hc_scratch,b.err,T,p.eps,b.st);const auto& c=p.cards[b.logical];window_projection(qweight(weight(b,"output.weight")),c.v1-c.v0,N,b.xq,b.head_logits,c.v1-c.v0,T,b.st);argmax(b.head_logits,c.v1-c.v0,T,c.v0,b.best_v,b.best_i,b.am_keys,b.err,b.st);
+        if(b.draft_seed)b.draft_seed->join_seed();}else {
         if(pending)ds41::hc_boundary(b.res,b.mix,{b.bo,N},{},{},nullptr,b.hc_scratch,b.err,T,p.eps,p.hc_eps,b.st);
-        if(links && si+1<int(p.stages.size())){pipe_records<<<T,128,0,b.st>>>(b.pipe_records,b.ctl,b.current,batched?b.lane_rows[table]:nullptr,T,p.blocks[20].ratio,false);
+        if(links && si+1<int(p.stages.size())){if(!p.stages[si+1].rows_from.empty())pipe_records<<<T,128,0,b.st>>>(b.pipe_records,b.ctl,b.current,batched?b.lane_rows[table]:nullptr,T,p.blocks[20].ratio,false);
             pipe_send(links->at(si),slot,ds41_pipe_row(b),b.ring.card,T,b.pipe_seq,0,b.pipe_cnt,b.st);}
     }});
 }

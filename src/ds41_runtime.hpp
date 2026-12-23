@@ -2,7 +2,9 @@
 #pragma once
 #include "ds41_model.hpp"
 #include "model.hpp"
+#include "ds41_adapt.hpp"
 #include "ds41_prefill_plan.hpp"
+#include "ds41_bulk_plan.hpp"
 #include <memory>
 #include <functional>
 namespace fnx::ds41 {
@@ -29,7 +31,13 @@ struct Runtime {
     bool attn_tree = false;
     int prompt_rows = MAXT;
     bool prompt_pipeline = false;
+    BulkOption bulk, bulk_now;   // FNX_DS41_BULK_ROWS: what the plan and the pool have room for; the present Engine's, as much or less
     int routed_tile = 0;   // captured with this Model's target graphs
+    bool sum_first = false;  // FNX_DS41_SUM_FIRST: the cards' experts are summed before the CPU's answer; the present Engine's
+    bool dense_fast = false; // FNX_DS41_DENSE_FAST: a layer's projections by dense_rows; the present Engine's
+    bool compact = false;    // FNX_DS41_COMPACT: the plan holds what the windows take and no copy cache
+    AdaptOption adapt;       // FNX_DS41_ADAPT: experts move while windows run
+    bool mx_split = false;   // FNX_DS41_MX_SPLIT: the experts in VRAM (DSpark's too) in two planes, for experts_split
     std::unique_ptr<CardLoader> loader;
     std::shared_ptr<CpuTier> cpu_tier; // ds41 WP6b
     Backing mode = Backing::RING;
@@ -42,6 +50,11 @@ struct Runtime {
     ~Runtime();
 };
 std::shared_ptr<Runtime> make_runtime(const Gguf&, int prefix = 0);
+// The scratch and ring bytes ds41_buffers takes on a card for windows of `rows` rows in the CPU pool's profile.
+WindowBytes window_bytes(const CardPlan&, const StagePlan&, int rows, int context, bool taps, size_t bulk = 0);   // bulk: the bulk read's bytes
+// FNX_DS41_ADAPT: every expert a swap has touched against the GGUF, on each card or in RAM; throws at the first difference.
+// No window may be in flight. The line it returns says how many it compared; empty for a Model with a fixed placement.
+std::string adapt_check(Runtime&, const Gguf&, int most);   // at most so many of them, evenly spread
 void engram_rows(const Runtime&, const Gguf&, int p0, int T,
                  const std::function<int(int)>& tok, float* out);
 void expert_slice(const Gguf&, const CardPlan&, int layer, int expert, char* gu, char* dn);

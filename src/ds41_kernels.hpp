@@ -49,7 +49,9 @@ constexpr size_t Q8_ROW = q8_1_bytes(N);  // a q8_1 row of N (5760 bytes)
 // the grid is the card's SMs, at most HC_SHARES, and nothing else may run on the card beside it (fork side streams
 // after it). A card with fewer SMs walks the shares, the same sums in the same order: the same bits. A barrier that
 // waits too long sets bit 4 of err (Ring::err's bit for an hc barrier). scratch: hc_scratch_floats(T) floats a card's
-// stream, hc_prepare'd once before its first boundary (its first word is the barrier's counter, kept between launches)
+// stream, hc_prepare'd once before its first boundary (its first word is the barrier's counter, kept between launches).
+// Prepared with HC_APART it is two launches, cut where the barrier is: no block waits for another, so anything may run beside
+// it, for the price of a launch. The same sums in the same order.
 constexpr int HC_SHARES = 80, HC_COLS = N / HC_SHARES;
 static_assert(N % HC_SHARES == 0 && HC_COLS == 64, "a share: two q8_1 blocks of each stream's columns");
 struct HcWrite {
@@ -68,6 +70,7 @@ struct HcRead {
     int8_t* tq = nullptr;           // its split twin, or null
     float* td = nullptr;
 };
+constexpr int HC_APART = -1;        // for hc_prepare's cap
 size_t hc_scratch_floats(int T);
 // sizes the boundary's grid to the current card and zeroes the barrier counter (before a capture: a host sync). cap > 0:
 // at most cap blocks, as a card with that many SMs would run (the test of the walk)
@@ -114,6 +117,17 @@ struct RouteOut {
     int* ncpu = nullptr;       // [1]: the CPU pool's entries this window (0: nothing published)
     unsigned* counter = nullptr;
 };
+// Page-locked host words to the card by a kernel's own loads. A card takes its copies from the host through one engine, in the order they
+// come: a window's few hundred KB waited there behind megabytes of an expert on its way.
+struct Fetch {
+    void* dst;
+    const void* host;
+    size_t bytes;   // whole words
+};
+constexpr int FETCHES = 24;
+void fetch(const Fetch* what, int n, cudaStream_t st);
+// The picks alone, from the logits of T rows (any number): topi and topw as route() writes them.
+void top_experts(const float* logits, const float* bias, float scale, int T, int* topi, float* topw, cudaStream_t st);
 struct Publish {
     void* base = nullptr;            // the stage's mailbox, as the card maps it (cudaHostAlloc portable | mapped)
     cpu::MbLayout L;                 // k_in N, n_out N, max_ent >= the window's picks (TOPK T, at most NEXP)
@@ -127,6 +141,20 @@ inline int route_jobs_cap(int T, int topk = TOPK) { return T * topk; }
 // logits [T][nexp], topi / topw [T][topk], picks t * topk + k, route_jobs_cap(T, topk) jobs
 void route(const RouteW& w, const float* x, const RouteOut& o, const Publish* pub, int T, cudaStream_t st, int nexp = NEXP,
            int topk = TOPK);
+
+// A guess at the cold experts layer `layer` will ask for, made while the one before it runs: its router (next: its weights, bias
+// and slots) over the rows x that layer routes by. The likeliest first, into page-locked memory the card maps; seq, tag x 64 +
+// layer, is stored last, and the host may find a line half replaced by the next: it guides reading ahead and nothing else. ratio
+// [N]: x's columns scaled first, by the next layer's norm over this one's. logits [T][NEXP], counter: its own (0 between calls).
+struct Hint {
+    static constexpr int MOST = 8;
+    uint32_t seq;
+    uint16_t layer, n, expert[MOST];
+    uint32_t pad[10];
+};
+static_assert(sizeof(Hint) == 64, "Hint: one cache line");
+void route_hint(const RouteW& next, const float* ratio, const float* x, float* logits, unsigned* counter, const unsigned* tag, Hint* out, int layer, int T,
+                cudaStream_t st);
 
 // ---------------------------------------------------------------- the routed experts (SPEC 6.2-6.3) on a card's FF slice
 // MXFP4 rows as the GGUF holds them (17 bytes a 32-value block): gate|up stacked [2 ffs][N / 32] (gate rows, then up
@@ -144,6 +172,19 @@ void experts_gu(const MxExperts& gu, int ffs, const Job* jobs, const int* njobs,
                 float lim, float* gu_f32, void* hq, int T, cudaStream_t st, int tile = 0);
 void experts_down(const MxExperts& dn, int ffs, const Job* jobs, const int* njobs, int njobs_cap, const void* hq, float* part, int ps,
                   int T, cudaStream_t st, int tile = 0);
+// The same three launches over experts held in two planes (ds41_mxs.cuh; FNX_DS41_MX_SPLIT), with the bits of the ones
+// above. A matrix of `blocks` 17-byte blocks becomes its codes, 16 bytes a block, then its scales, a byte a block, in the
+// same bytes: mx_split_planes rewrites one out of place, mx_join_planes turns it back. gu, dn: experts_gu's and
+// experts_down's (16-byte aligned experts). xq, xd: x's split twin (HcRead::tq, td). picks: the picks gu_f32, hq and part have room for (hq:
+// q8_1_bytes(ffs) a pick, 16-byte aligned, here its int8 rows and then its scales)
+void mx_split_planes(const void* src, void* dst, size_t blocks, cudaStream_t st);
+void mx_join_planes(const void* src, void* dst, size_t blocks, cudaStream_t st);
+// `blocks` 32-value FF blocks of an expert as the CPU pool's packed arena holds them, gate's units, up's and down's, to the planes of gate|up
+// and of down
+void mx_unpack_planes(const void* packed, int blocks, void* gu, void* down, cudaStream_t st);
+void experts_split(const MxExperts& gu, const MxExperts& dn, int ffs, const Job* jobs, const int* njobs, int njobs_cap, int picks,
+                   const int8_t* xq, const float* xd, const float* topw, float lim, float* gu_f32, void* hq, float* part, int ps, int T,
+                   cudaStream_t st);
 // out[t] = sh[t] + sum over row t's picks on the cards (gmask), in pick order (sh null: 0). Rows at their strides
 void moe_combine(const float* part, int ps, const unsigned* gmask, const float* sh, int shs, float* out, int os, int T, cudaStream_t st,
                  int topk = TOPK);   // ds41 WP11: topk 6 (the trunk's) or 3 (DSpark's)
@@ -165,8 +206,22 @@ void shared_expert(const Q8S& gu, const Q8S& dn, int ffs, const void* xq, float 
 // trunk's head on its rows (src/ds41_dspark.cu)
 void dense(const Q8S& w, int K, int nout, int groups, const void* xq, int xs, float* y, int ys, int T, cudaStream_t st);
 
+// ---------------------------------------------------------------- dense projections
+// Rows [0, rows) of a Q8_0 matrix over split q8 rows (quantize_rows' twin: row t at xq + t * xs, its scales at
+// xd + t * xs / 32), to y[t * ys + row].
+struct DenseSeg {
+    Q8S w;
+    const int8_t* xq;
+    const float* xd;
+    float* y;
+    int rows, cols, xs, ys;
+};
+constexpr int DENSE_SEGS = 6;
+// up to DENSE_SEGS of them in one launch, per_warp (1, 2, 4; 0: by their size) rows a warp: q8s_gemv's bits for each
+void dense_rows(const DenseSeg* s, int n, int T, cudaStream_t st, int per_warp = 0);
+
 // ---------------------------------------------------------------- q8_1 rows
-// q8_1 rows of n (a multiple of 32) from f32 rows at stride xs (and the split twin when tq is not null)
+// q8_1 rows of n (a multiple of 32) from f32 rows at stride xs (and the split twin when tq is not null; q null: it alone)
 void quantize_rows(const float* x, int xs, int n, void* q, int8_t* tq, float* td, int T, cudaStream_t st);
 // q8_1 rows of n to f16 (d * q), [T][n]: a prompt chunk's rows for the tensor cores
 void q81_f16(const void* q, int n, int T, uint16_t* y, cudaStream_t st);

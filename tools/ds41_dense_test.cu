@@ -1,11 +1,14 @@
 // The shared Q8_0 projection path at ds41's widths, against an independent
 // integer-dot oracle. One card; no model or peer contexts needed.
+#include "../src/ds41_kernels.hpp"
 #include "../src/kernels.hpp"
 #include <cuda_fp16.h>
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <stdexcept>
+#include <string>
 #include <vector>
 
 using namespace fnx;
@@ -69,6 +72,7 @@ void run(int cols, int rows, int T, bool twin) {
     ck(cudaStreamEndCapture(stream, &graph));
     cudaGraphExec_t exec;
     ck(cudaGraphInstantiate(&exec, graph, 0));
+    ck(cudaDeviceSynchronize());   // the uploads: see fused()
     // Replaying also checks that twin lookup during capture left stable pointers.
     for (int replay = 0; replay < 2; ++replay) ck(cudaGraphLaunch(exec, stream));
     ck(cudaStreamSynchronize(stream));
@@ -90,6 +94,147 @@ void run(int cols, int rows, int T, bool twin) {
     if (worst != 0.f) throw std::runtime_error("integer-dot projection mismatch: " + std::to_string(worst));
     std::printf("Q8_0 %d x %d T=%d twin=%d graph replay exact, stride intact\n", rows, cols, T, twin);
 }
+
+// ---- dense_rows against q8s_gemv, bit for bit: the sets of matrices ds41's layers launch together, then both ways' speed
+struct Shape {
+    int cols, rows, input;   // input: which of the set's inputs it reads
+    int at;                  // its first column there
+};
+template<class F> double graph_us(cudaStream_t st, int reps, F body) {
+    cudaGraph_t graph;
+    cudaGraphExec_t exec;
+    cudaEvent_t a, b;
+    ck(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal));
+    body();
+    ck(cudaStreamEndCapture(st, &graph));
+    ck(cudaGraphInstantiate(&exec, graph, 0));
+    ck(cudaEventCreate(&a)), ck(cudaEventCreate(&b));
+    ck(cudaGraphLaunch(exec, st));
+    ck(cudaEventRecord(a, st));
+    for (int i = 0; i < reps; ++i) ck(cudaGraphLaunch(exec, st));
+    ck(cudaEventRecord(b, st));
+    ck(cudaEventSynchronize(b));
+    float ms;
+    ck(cudaEventElapsedTime(&ms, a, b));
+    cudaEventDestroy(a), cudaEventDestroy(b), cudaGraphExecDestroy(exec), cudaGraphDestroy(graph);
+    return 1e3 * ms / reps;
+}
+void fused(const char* name, const std::vector<Shape>& set, const std::vector<int>& widths) {
+    unsigned seed = 7;
+    const auto next = [&] { return (seed = seed * 1664525u + 1013904223u) >> 8; };
+    cudaStream_t st;
+    ck(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking));
+    Memory mem;
+    std::vector<Q8S> w;
+    std::vector<std::vector<int8_t>> host_q;
+    std::vector<std::vector<__half>> host_d;
+    double bytes = 0;
+    for (const auto& s : set) {
+        std::vector<int8_t> q(size_t(s.rows) * s.cols);
+        std::vector<__half> d(q.size() / 32);
+        for (auto& v : q) v = int8_t(int(next() % 255) - 127);
+        for (auto& v : d) v = __float2half(1e-4f * (1 + next() % 1000));
+        auto* dq = mem.alloc<int8_t>(q.size());
+        auto* dd = mem.alloc<__half>(d.size());
+        ck(cudaMemcpy(dq, q.data(), q.size(), cudaMemcpyHostToDevice));
+        ck(cudaMemcpy(dd, d.data(), d.size() * 2, cudaMemcpyHostToDevice));
+        w.push_back({dq, reinterpret_cast<uint16_t*>(dd), nullptr});
+        bytes += double(q.size()) * 34 / 32;
+        host_q.push_back(std::move(q)), host_d.push_back(std::move(d));
+    }
+    for (int T : {1, 2, 3, 4, 5, 6, 7, 8, 11, 16, 23, 32}) {
+        Memory rows;
+        std::vector<int8_t*> tq;
+        std::vector<float*> td, f32;
+        std::vector<int> all;
+        for (const int cols : widths) {
+            std::vector<float> x(size_t(T) * cols);
+            for (auto& v : x) v = (int(next() % 2001) - 1000) * 1e-3f * (next() % 7);
+            for (int i = 0; i < 32; ++i) x[size_t(next() % T) * cols + i] = 0.f;
+            f32.push_back(rows.alloc<float>(x.size()));
+            ck(cudaMemcpy(f32.back(), x.data(), x.size() * 4, cudaMemcpyHostToDevice));
+            tq.push_back(rows.alloc<int8_t>(x.size())), td.push_back(rows.alloc<float>(x.size() / 32));
+            all.push_back(cols);
+        }
+        // As the engine did: each matrix after a quantization of its own columns, 16 rows a launch.
+        std::vector<float*> want, got;
+        std::vector<uint8_t*> packed;
+        std::vector<int8_t*> twin_q;
+        std::vector<float*> twin_d;
+        std::vector<int> stride;
+        for (const auto& s : set) {
+            stride.push_back(s.rows + 5);
+            want.push_back(rows.alloc<float>(size_t(T) * stride.back())), got.push_back(rows.alloc<float>(size_t(T) * stride.back()));
+            packed.push_back(rows.alloc<uint8_t>(size_t(T) * q8_1_bytes(s.cols)));
+            twin_q.push_back(rows.alloc<int8_t>(size_t(T) * s.cols)), twin_d.push_back(rows.alloc<float>(size_t(T) * s.cols / 32));
+            q8_twin(packed.back(), size_t(T) * q8_1_bytes(s.cols), twin_q.back(), twin_d.back());
+            // On the kernels' stream: a fill on the default one could still be running when they write.
+            for (float* y : {want.back(), got.back()}) ck(cudaMemsetAsync(y, 0x5a, size_t(T) * stride.back() * 4, st));
+        }
+        const auto old = [&] {
+            for (size_t i = 0; i < set.size(); ++i) {
+                const auto& s = set[i];
+                ds41::quantize_rows(f32[s.input] + s.at, all[s.input], s.cols, packed[i], twin_q[i], twin_d[i], T, st);
+                for (int t = 0; t < T; t += 16)
+                    q8s_gemv(w[i], s.rows, s.cols, packed[i] + size_t(t) * q8_1_bytes(s.cols), want[i] + size_t(t) * stride[i], stride[i], std::min(16, T - t), st);
+            }
+        };
+        const auto now = [&](int per_warp) {
+            for (size_t k = 0; k < widths.size(); ++k) ds41::quantize_rows(f32[k], all[k], all[k], nullptr, tq[k], td[k], T, st);
+            std::vector<ds41::DenseSeg> segs;
+            for (size_t i = 0; i < set.size(); ++i) {
+                const auto& s = set[i];
+                segs.push_back({w[i], tq[s.input] + s.at, td[s.input] + s.at / 32, got[i], s.rows, s.cols, all[s.input], stride[i]});
+            }
+            ds41::dense_rows(segs.data(), int(segs.size()), T, st, per_warp);
+        };
+        // cudaMemcpy from pageable memory returns once the data is staged, and a non-blocking stream does not wait for the rest:
+        // without this the first launch read the input's last 48 KB before they arrived.
+        ck(cudaDeviceSynchronize());
+        old();
+        ck(cudaStreamSynchronize(st));
+        for (int per_warp : {0, 1, 2, 4}) {
+            now(per_warp);
+            ck(cudaStreamSynchronize(st));
+            for (size_t i = 0; i < set.size(); ++i) {
+                std::vector<float> a(size_t(T) * stride[i]), b(a.size());
+                ck(cudaMemcpy(a.data(), want[i], a.size() * 4, cudaMemcpyDeviceToHost));
+                ck(cudaMemcpy(b.data(), got[i], b.size() * 4, cudaMemcpyDeviceToHost));
+                if (std::memcmp(a.data(), b.data(), a.size() * 4)) {
+                    size_t at = 0, n = 0;
+                    for (size_t j = a.size(); j-- > 0;)
+                        if (std::memcmp(&a[j], &b[j], 4)) at = j, ++n;
+                    // Which one is wrong: the row's sum on the host, from the rows the card quantized.
+                    const auto& s = set[i];
+                    const int t = int(at / stride[i]), row = int(at % stride[i]);
+                    std::vector<int8_t> q(size_t(T) * all[s.input]);
+                    std::vector<float> d(q.size() / 32);
+                    ck(cudaMemcpy(q.data(), tq[s.input], q.size(), cudaMemcpyDeviceToHost));
+                    ck(cudaMemcpy(d.data(), td[s.input], d.size() * 4, cudaMemcpyDeviceToHost));
+                    double sum = 0;
+                    for (int c = 0; row < s.rows && c < s.cols; ++c)
+                        sum += double(host_q[i][size_t(row) * s.cols + c]) * q[size_t(t) * all[s.input] + s.at + c] *
+                               __half2float(host_d[i][(size_t(row) * s.cols + c) / 32]) * d[(size_t(t) * all[s.input] + s.at + c) / 32];
+                    throw std::runtime_error(std::string(name) + ": matrix " + std::to_string(i) + " at T=" + std::to_string(T) + ", " + std::to_string(per_warp) +
+                                             " rows a warp: " + std::to_string(n) + " values differ, first t=" + std::to_string(t) + " row " + std::to_string(row) +
+                                             ": apart " + std::to_string(a[at]) + ", one launch " + std::to_string(b[at]) + ", host " + std::to_string(sum));
+                }
+                ck(cudaMemsetAsync(got[i], 0x5a, b.size() * 4, st));
+            }
+        }
+        if (T == 1 || T == 5 || T == 6 || T == 16 || T == 32) {
+            const double a = graph_us(st, 60, old);
+            std::printf("  %-22s T=%-2d apart %6.1f us (%3.0f GB/s); one launch", name, T, a, bytes / a / 1e3);
+            for (int per_warp : {0, 1, 2, 4}) {
+                const double b = graph_us(st, 60, [&] { now(per_warp); });
+                std::printf(" %s%d: %5.1f us (%3.0f GB/s)", per_warp ? "" : "auto ", per_warp, b, bytes / b / 1e3);
+            }
+            std::printf("\n");
+        }
+        for (auto* p : packed) q8_untwin(p);
+    }
+    cudaStreamDestroy(st);
+}
 } // namespace
 int main() {
     try {
@@ -98,6 +243,16 @@ int main() {
         for (auto shape : {std::pair<int,int>{5120,1280}, {1280,8192}, {4096,1024}, {2048,5120}, {5120,512}, {6144,257}, {5120,32320}})
             for (int T : {1,6,16})
                 for (bool twin : {false,true}) run(shape.first, shape.second, T, twin);
+        fused("from the input", {{5120, 1280, 0, 0}, {5120, 512, 0, 0}}, {5120});
+        fused("... an owner's", {{5120, 1280, 0, 0}, {5120, 512, 0, 0}, {5120, 512, 0, 0}, {5120, 512, 0, 0}, {5120, 32, 0, 0}}, {5120});
+        for (int groups : {1, 2, 4}) {
+            const std::string of = std::to_string(groups) + " groups";
+            fused(("queries, " + of).c_str(), {{1280, groups * 4096, 0, 0}, {1280, 4096, 0, 0}}, {1280});
+            std::vector<Shape> out;
+            for (int g = 0; g < groups; ++g) out.push_back({4096, 1024, 0, g * 4096});
+            fused(("outputs, " + of).c_str(), out, {groups * 4096});
+            fused(("out again, " + of).c_str(), {{groups * 1024, 5120, 0, 0}}, {groups * 1024});
+        }
         std::puts("ds41_dense_test: PASS");
         return 0;
     } catch (const std::exception& e) {

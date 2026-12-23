@@ -215,16 +215,35 @@ DraftPlacement dspark_placement(const Plan&, int owner, int lanes, size_t scratc
 struct LoadPlan {
     Plan model;
     int context = 0, lanes = 0;
+    int pool = 0;             // positions all lanes' pages hold together (pool_positions)
     DraftPlacement draft;
     std::vector<Memory> memory;
     std::vector<std::vector<Slice>> slices;
     std::vector<std::vector<char>> resident;  // [NL][NEXP], common to every card of a stage
 };
+int load_context();   // the context load_plan sizes for when it is given none (set_split_context)
+// What the lanes' compressed rows and index keys have room for, in positions: every lane's whole context, or with
+// FNX_DS41_POOL_POSITIONS=N as many as that for all of them, taken by a page as a lane grows. A position takes 890 bytes on a card
+// of the first stage and 356 on one of the last: six lanes of 128K are 700 MB of each first-stage card in full, 117 for one's worth.
+constexpr int PAGE_POSITIONS = 512;
+int pool_positions(int context, int lanes);
 LoadPlan load_plan(const Plan&, const Gguf&, int context = 0, int lanes = 0, const std::vector<ExpertId>& ranked = {});
 enum class DeviceStaging { keep, omit_for_ordinary_pool };
+// FNX_DS41_COMPACT=1 (the full CPU pool with ordinary prefill): what an Engine's windows take on a card, counted by the
+// walk that hands the buffers out, in place of the fixed reservations below. Those keep room for 4,096-row prompt chunks,
+// a copy cache and staging that this profile has no code for: 1.3-2.6 GB of scratch a card, of which it used 20-60 MB.
+struct WindowBytes {
+    size_t scratch = 0, ring = 0;
+};
+using WindowNeed = std::function<WindowBytes(const CardPlan&, const StagePlan&)>;
+// An expert lies on all of a stage's cards, so the card that holds the fewest slices says how many the stage has. Its FF blocks were given out
+// by each card's free VRAM, once and rounded; this moves one at a time from card to card for as long as that makes the tightest card's
+// count larger. On the six cards: from 19, 28, 13, 12 blocks and 3,873 experts to 19, 29, 12, 12 and 3,975. holds: the experts a card
+// has room for with so many blocks of each.
+void ff_refine(std::vector<int>& blocks, const std::function<int64_t(int card, int blocks)>& holds);
 DeviceStaging device_staging_plan(const char* setting, bool full_cpu_pool, const char* prefill);
 LoadPlan load_plan(const Plan&, const Layout&, int context = 0, int lanes = 0, const std::vector<ExpertId>& ranked = {},
-                   int draft_owner = -1, size_t draft_scratch = 0, DeviceStaging staging = DeviceStaging::keep);
+                   int draft_owner = -1, size_t draft_scratch = 0, DeviceStaging staging = DeviceStaging::keep, const WindowNeed& need = {});
 // Diagnostic prefix on two physical cards. It retains the checked model contract,
 // but recomputes every byte count for this split before the ordinary loader runs.
 Plan prefix_plan(const Plan&, const Gguf&, int hi, int cut=0, bool one=false);
@@ -290,5 +309,6 @@ class CardLoader {
    private:
     void release() noexcept;
 };
-std::unique_ptr<cpu::NumaArena> fill_cold(const LoadPlan&, const Gguf&, int stage, const std::vector<int>& nodes, bool pack8 = false);
+std::unique_ptr<cpu::NumaArena> fill_cold(const LoadPlan&, const Gguf&, int stage, const std::vector<int>& nodes, bool pack8 = false,
+                                          const std::vector<std::vector<int>>& also = {});   // also: residents of each layer that are in RAM too
 }  // namespace fnx::ds41

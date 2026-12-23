@@ -70,6 +70,7 @@ struct DsparkW {
     int v0 = 0, v1 = VOCAB;
     const void* embd = nullptr;   // the trunk's token_embd, Q8_0 rows as the GGUF holds them: device or mapped host memory
     int ffs = FF;                 // the experts' and shared expert's FF slice here (WP11a: all of it)
+    bool mx_split = false;        // the routed experts in two planes (mx_split_planes): the FFN runs experts_split
     float eps = 1e-20f, hc_eps = 1e-6f;
 };
 
@@ -94,9 +95,12 @@ struct DsSeedRow {
 // block's picks) for tests and WP11b's candidates
 struct DsScratch {
     float *hc = nullptr;                  // hc_boundary's scratch (hc_scratch_floats(TMAX))
+    float *hc_solo = nullptr;             // another, for a pass with the card to itself: a grid keeps a counter of its own
     unsigned* err = nullptr;              // hc barrier timeouts (bit 4)
     float *R = nullptr, *mix = nullptr, *emb = nullptr, *x = nullptr, *y = nullptr;
     void* xq = nullptr;
+    int8_t* xq8 = nullptr;                // xq's split twin (experts_split's input)
+    float* xqd = nullptr;
     float *qr = nullptr, *q = nullptr, *o = nullptr, *kv = nullptr, *part = nullptr, *z = nullptr;
     void *qrq = nullptr, *oq = nullptr, *zq = nullptr;
     ds41_attn::Row *qrow = nullptr, *arow = nullptr, *srow = nullptr;   // [DS_BLOCKS][DS_ROWS] (srow: [DS_BLOCKS][DS_SEED_ROWS])
@@ -150,12 +154,12 @@ void quantize_q8_0(const float* x, int64_t n, uint8_t* out);
 // file holds them (gate|up stacked an expert), the Markov head BF16; and from the main GGUF the trunk's head
 // (output.weight) and token_embd (a device copy); the SwiGLU clamps from the file's dflash.swiglu_clamp_* (the contract
 // pins every key). keep_q8: the requantized matrices' Q8_0 rows also kept on the host (q8_host by tensor name), for a
-// reference that computes with exactly the card's weights
+// reference that computes with exactly the card's weights. mx_split: the experts turned to two planes on the card
 struct DsparkDev {
     DsparkW w;
     size_t bytes = 0;
     std::map<std::string, std::vector<uint8_t>> q8_host;
-    DsparkDev(const Gguf& dspark, const Gguf& main, bool keep_q8 = false);
+    DsparkDev(const Gguf& dspark, const Gguf& main, bool keep_q8 = false, bool mx_split = false);
     ~DsparkDev();
     DsparkDev(const DsparkDev&) = delete;
     DsparkDev& operator=(const DsparkDev&) = delete;

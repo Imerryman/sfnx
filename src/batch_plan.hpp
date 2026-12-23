@@ -25,13 +25,18 @@ namespace fnx {
 // the engine's last_capture_ms)
 // The 27B's rows (make FNX_MODEL=27b; s27_run S27_BENCH=1, 2026-10-29): verify 16.1 ms at 1 row, 24.8 at 8 (~1.24 a row),
 // 42.8 at 16 (~2.25 a row past 8); its draft-layer calls and groups are Flash-Next's numbers, not measured on it
+// DeepSeek V4.1 Flash on six V100s (ten held-out prompts, 2026-12-22): a row asks for experts of its own, which the CPU computes
 struct RowCost {
 #if FNX_27B
     double round_ms = 16.5, row_lo = 1.24, row_hi = 2.25, call_ms = 0.7, chain_ms = 0.6, group_ms = 0.8;
+    int knee = 8;
+#elif FNX_DS41
+    double round_ms = 29, row_lo = 4.6, row_hi = 7, call_ms = 0.7, chain_ms = 0.6, group_ms = 0;
+    int knee = 6;
 #else
     double round_ms = 10.8, row_lo = 1.5, row_hi = 1.8, call_ms = 0.7, chain_ms = 0.6, group_ms = 0.8;
-#endif
     int knee = 8;
+#endif
     // Warm target verify wall ms, one total for each width 1..max_rows. The planner needs a positive total
     // for each width. Marginal costs may be negative because width is priced after the lanes are combined.
     static RowCost from_verify_profile(const std::string& values, int max_rows) {

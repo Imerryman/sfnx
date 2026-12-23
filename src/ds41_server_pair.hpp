@@ -19,6 +19,26 @@ inline bool paired_server_option() {
     return flag == 1;
 }
 
+// FNX_DS41_SERVER_PIPE=1: two groups of streams keep a window each on its way (tools/serve_sched.hpp), from two streams on and at any
+// temperature, where the pair above starts both, waits for both, and takes four greedy streams at least.
+inline bool server_pipe_option(bool pair, int stages, int tickets) {
+    const auto flag = env_int("FNX_DS41_SERVER_PIPE", 0);
+    if (flag != 0 && flag != 1) throw std::runtime_error("FNX_DS41_SERVER_PIPE: expected 0 or 1");
+    if (!flag) return false;
+    if (pair) throw std::runtime_error("FNX_DS41_SERVER_PIPE=1 takes the place of FNX_DS41_SERVER_PAIR=1");
+    if (stages != 2 || tickets < 2) throw std::runtime_error("FNX_DS41_SERVER_PIPE=1 needs two stages and two tickets");
+    return true;
+}
+
+// FNX_DS41_SERVER_SLOTS=1: the front end is told (INFO solo=0) that a slot does all the way of a request alone does, drafts and all. Without
+// it a stream whose neighbour has ended leaves its slot, and stands still while the next prompt is read: of two agents taking short turns
+// the one stood still for every read of the other, with FNX_DS41_BULK_BESIDE too.
+inline bool server_slots_option() {
+    const auto flag = env_int("FNX_DS41_SERVER_SLOTS", 0);
+    if (flag != 0 && flag != 1) throw std::runtime_error("FNX_DS41_SERVER_SLOTS: expected 0 or 1");
+    return flag == 1;
+}
+
 inline int admission_stride(bool pair) {
     const auto value = env_int("FNX_DS41_ADMIT_STRIDE", 1);
     if (value != 1 && value != 2) throw std::runtime_error("FNX_DS41_ADMIT_STRIDE: expected 1 or 2");

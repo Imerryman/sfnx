@@ -49,14 +49,16 @@ __device__ __forceinline__ float sigm(float x) {
     const float e = expf(x);
     return e / (1.0f + e);
 }
-// a warp's 32 values (one a lane) as a q8_1 block and its split twin (tq: the block's 32 values, td: its scale) when given
+// a warp's 32 values (one a lane) as a q8_1 block and its split twin (tq: the block's 32 values, td: its scale), each when given
 __device__ __forceinline__ void q8_put(float v, block_q8_1* q, int8_t* tq, float* td) {
     const int lane = threadIdx.x & 31;
     const float amax = wmax(fabsf(v)), sum = wsum(v);
     const float d = amax / 127.0f;
     const int8_t qv = amax == 0.0f ? 0 : (int8_t) roundf(v / d);
-    q->qs[lane] = qv;
-    if (lane == 0) q->ds = make_half2(__float2half(d), __float2half(sum));
+    if (q) {
+        q->qs[lane] = qv;
+        if (lane == 0) q->ds = make_half2(__float2half(d), __float2half(sum));
+    }
     if (tq) {
         tq[lane] = qv;
         if (lane == 0) *td = __half2float(__float2half(d));
@@ -182,8 +184,10 @@ __device__ __forceinline__ float hc_split(float mv, const float* scale, const fl
     return c;
 }
 
-// WALK: the grid is short of HC_SHARES and each block takes shares blockIdx.x + k * gridDim.x in turn
-template <bool WALK>
+// WALK: the grid is short of HC_SHARES and each block takes shares blockIdx.x + k * gridDim.x in turn. PART: 0 all of it; 1 up to the
+// barrier, 2 from there on (HC_APART): what the second needs of the first is in memory, the rows' old pre behind the sums (the mixes are
+// written over it while other blocks still read)
+template <bool WALK, int PART = 0>
 __global__ void __launch_bounds__(HC_THREADS, 1) k_hc(HcArgs a) {
     __shared__ float fs[HC_MIX * HC * HC_COLS];   // the share's columns of fn: [mix][stream][column]
     __shared__ float red[TMAX][2][HC_V];          // a row's sums from each of its two warps
@@ -193,10 +197,16 @@ __global__ void __launch_bounds__(HC_THREADS, 1) k_hc(HcArgs a) {
     const int T = a.T;
     const bool mixing = a.fn != nullptr, reading = a.norm != nullptr, writing = a.y != nullptr;
     const unsigned grid = WALK ? gridDim.x : (unsigned) HC_SHARES;
+    float* kept = a.part + (size_t) T * HC_SHARES * HC_V;   // [T][HC]
     if (reading)
-        for (int i = tid; i < T * HC; i += HC_THREADS) pre0[i / HC][i % HC] = a.mix[(size_t) (i / HC) * HC_MIX + MIX_PRE + i % HC];
+        for (int i = tid; i < T * HC; i += HC_THREADS) {
+            const float v = PART == 2 ? kept[i] : a.mix[(size_t) (i / HC) * HC_MIX + MIX_PRE + i % HC];
+            pre0[i / HC][i % HC] = v;
+            if (PART == 1 && blockIdx.x == 0) kept[i] = v;
+        }
+    if (PART == 2) __syncthreads();
     // ---------------- the shares' columns: the write, the tap, every row's sums
-    for (int s = blockIdx.x; s < HC_SHARES; s += grid) {
+    if (PART != 2) for (int s = blockIdx.x; s < HC_SHARES; s += grid) {
         if (s != (int) blockIdx.x) __syncthreads();   // the last share's sums are out of red, fs is free
         const int e0 = s * HC_COLS;
         if (mixing)
@@ -249,8 +259,8 @@ __global__ void __launch_bounds__(HC_THREADS, 1) k_hc(HcArgs a) {
             a.part[((size_t) t * HC_SHARES + s) * HC_V + j] = red[t][0][j] + red[t][1][j];
         }
     }
-    if (!mixing && !reading) return;
-    grid_sync(a.bar, a.err, grid);
+    if (PART == 1 || (!mixing && !reading)) return;
+    if (PART == 0) grid_sync(a.bar, a.err, grid);
     // ---------------- the read: each row's scale from every share's z^2 (summed in share order, the same in every
     // block), then this block's columns of x and xq from the X' it left
     if (reading)
@@ -404,6 +414,37 @@ struct RouteArgs {
 __device__ __forceinline__ bool in_vram(const int* slot_of, int e) { return !slot_of || slot_of[e] >= 0; }
 __device__ __forceinline__ float sqrt_softplus(float l) { return __fsqrt_rn(l > 20.0f ? l : log1pf(expf(l))); }
 
+// a row's K best experts by sqrt(softplus(logit)) + bias, a warp's work: their ids, the first term (their weight) and the sum
+template <int NE, int K>
+__device__ __forceinline__ void route_top(const float* logits, const float* bias, int lane, int* ids, float* sv, float* vv) {
+    float s[NE / 32], v[NE / 32];
+#pragma unroll
+    for (int i = 0; i < NE / 32; ++i) {
+        const int e = lane + 32 * i;
+        s[i] = sqrt_softplus(__ldcg(logits + e));
+        v[i] = s[i] + bias[e];
+    }
+    unsigned taken = 0;
+#pragma unroll 1
+    for (int k = 0; k < K; ++k) {
+        float bv = 0.0f, bs = 0.0f;
+        int bi = NE;
+#pragma unroll
+        for (int i = 0; i < NE / 32; ++i)
+            if (!(taken >> i & 1u) && (bi == NE || v[i] > bv)) bv = v[i], bs = s[i], bi = lane + 32 * i;
+#pragma unroll
+        for (int o = 16; o; o >>= 1) {
+            const float ov = __shfl_xor_sync(FULL, bv, o), os = __shfl_xor_sync(FULL, bs, o);
+            const int oi = __shfl_xor_sync(FULL, bi, o);
+            if (ov > bv || (ov == bv && oi < bi)) bv = ov, bs = os, bi = oi;
+        }
+        if ((bi & 31) == lane) taken |= 1u << (bi >> 5);
+        ids[k] = bi;
+        sv[k] = bs;
+        vv[k] = bv;
+    }
+}
+
 // the last block: the selection (a warp a row), the picks' places among their expert's picks (in pick order), the jobs
 // and the entries, the request
 template <int NE, int TK>
@@ -418,33 +459,9 @@ __device__ void route_block(const RouteArgs& a) {
     __shared__ uint32_t seq;
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, T = a.T, P = T * TK;
     for (int t = warp; t < T; t += RT_THREADS / 32) {
-        float s[NE / 32], v[NE / 32];
-#pragma unroll
-        for (int i = 0; i < NE / 32; ++i) {
-            const int e = lane + 32 * i;
-            s[i] = sqrt_softplus(__ldcg(a.logits + (size_t) t * NE + e));
-            v[i] = s[i] + a.bias[e];
-        }
-        unsigned taken = 0;
         int ids[TK];
-        float sv[TK];
-#pragma unroll 1
-        for (int k = 0; k < TK; ++k) {
-            float bv = 0.0f, bs = 0.0f;
-            int bi = NE;
-#pragma unroll
-            for (int i = 0; i < NE / 32; ++i)
-                if (!(taken >> i & 1u) && (bi == NE || v[i] > bv)) bv = v[i], bs = s[i], bi = lane + 32 * i;
-#pragma unroll
-            for (int o = 16; o; o >>= 1) {
-                const float ov = __shfl_xor_sync(FULL, bv, o), os = __shfl_xor_sync(FULL, bs, o);
-                const int oi = __shfl_xor_sync(FULL, bi, o);
-                if (ov > bv || (ov == bv && oi < bi)) bv = ov, bs = os, bi = oi;
-            }
-            if ((bi & 31) == lane) taken |= 1u << (bi >> 5);
-            ids[k] = bi;
-            sv[k] = bs;
-        }
+        float sv[TK], vv[TK];
+        route_top<NE, TK>(a.logits + (size_t) t * NE, a.bias, lane, ids, sv, vv);
         if (lane == 0) {
             float sum = 1e-20f;
             for (int k = 0; k < TK; ++k) sum += sv[k];
@@ -550,23 +567,41 @@ __device__ void route_block(const RouteArgs& a) {
     if (tid == 0) *a.counter = 0u;
 }
 
-template <int NE, int TK>
-__global__ void __launch_bounds__(RT_THREADS) k_route(RouteArgs a) {
-    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, rw = warp / RT_WPR, hf = warp % RT_WPR, T = a.T;
-    // the request's q8_1 rows of x: this block's share of them into the call's slot (whether or not a cold expert
-    // comes: the host reads them only after req.seq)
-    bool wrote = false;   // this thread wrote some of the rows: it fences them at system scope before the counter
-    if (a.base) {
-        const uint32_t seq = *a.tag * 64u + (uint32_t) a.call;
-        int4* dst = reinterpret_cast<int4*>(a.L.q8(a.L.req(a.base, a.L.slot_of(seq))));
-        const int n16 = T * (int) (a.L.q8_row() / 16);
-        const int i0 = (int) ((long long) n16 * blockIdx.x / gridDim.x), i1 = (int) ((long long) n16 * (blockIdx.x + 1) / gridDim.x);
-        for (int i = i0 + tid; i < i1; i += RT_THREADS) dst[i] = a.xq[i], wrote = true;
+struct FetchArgs {
+    unsigned* dst[FETCHES];
+    const unsigned* host[FETCHES];
+    unsigned end[FETCHES];   // words up to the end of piece i
+    int n;
+};
+__global__ void k_fetch(FetchArgs a) {
+    int i = 0;
+    for (unsigned e = blockIdx.x * blockDim.x + threadIdx.x; e < a.end[a.n - 1]; e += gridDim.x * blockDim.x) {
+        while (e >= a.end[i]) ++i;
+        const unsigned at = e - (i ? a.end[i - 1] : 0u);
+        a.dst[i][at] = a.host[i][at];
     }
+}
+
+__global__ void k_top_experts(const float* logits, const float* bias, float scale, int T, int* topi, float* topw) {
+    const int t = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5), lane = threadIdx.x & 31;
+    if (t >= T) return;
+    int ids[TOPK];
+    float sv[TOPK], vv[TOPK];
+    route_top<NEXP, TOPK>(logits + (size_t) t * NEXP, bias, lane, ids, sv, vv);
+    if (lane) return;
+    float sum = 1e-20f;
+    for (int k = 0; k < TOPK; ++k) sum += sv[k];
+    for (int k = 0; k < TOPK; ++k) topi[t * TOPK + k] = ids[k], topw[t * TOPK + k] = __fdiv_rn(sv[k], sum) * scale;
+}
+
+// this block's RT_ROWS rows of the logits: W . x, for T rows; ratio: x's columns scaled first, or null
+template <int NE>
+__device__ __forceinline__ void route_logits(const float* W, const float* x, const float* ratio, int T, float* logits) {
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, rw = warp / RT_WPR, hf = warp % RT_WPR;
     __shared__ float rsum[TMAX][RT_THREADS / 32];
     {
         const int row = blockIdx.x * RT_ROWS + rw;
-        const float4* w4 = reinterpret_cast<const float4*>(a.W + (size_t) row * N) + hf * RT_NC * 32;
+        const float4* w4 = reinterpret_cast<const float4*>(W + (size_t) row * N) + hf * RT_NC * 32;
         float4 wv[RT_NC];
 #pragma unroll
         for (int i = 0; i < RT_NC; ++i) wv[i] = __ldg(w4 + i * 32 + lane);
@@ -574,12 +609,17 @@ __global__ void __launch_bounds__(RT_THREADS) k_route(RouteArgs a) {
 #pragma unroll 1
         for (int t = 0; t < T; t += 2) {
             const bool two = t + 1 < T;
-            const float4* x4 = reinterpret_cast<const float4*>(a.x + (size_t) t * N) + hf * RT_NC * 32;
+            const float4* x4 = reinterpret_cast<const float4*>(x + (size_t) t * N) + hf * RT_NC * 32;
             const float4* y4 = two ? x4 + N / 4 : x4;
             float p = 0.0f, q = 0.0f;
 #pragma unroll
             for (int i = 0; i < RT_NC; ++i) {
-                const float4 b = x4[i * 32 + lane], d = y4[i * 32 + lane];
+                float4 b = x4[i * 32 + lane], d = y4[i * 32 + lane];
+                if (ratio) {
+                    const float4 q4 = __ldg(reinterpret_cast<const float4*>(ratio) + (hf * RT_NC + i) * 32 + lane);
+                    b.x *= q4.x, b.y *= q4.y, b.z *= q4.z, b.w *= q4.w;
+                    d.x *= q4.x, d.y *= q4.y, d.z *= q4.z, d.w *= q4.w;
+                }
                 p += wv[i].x * b.x + wv[i].y * b.y + wv[i].z * b.z + wv[i].w * b.w;
                 q += wv[i].x * d.x + wv[i].y * d.y + wv[i].z * d.z + wv[i].w * d.w;
             }
@@ -594,8 +634,24 @@ __global__ void __launch_bounds__(RT_THREADS) k_route(RouteArgs a) {
     __syncthreads();
     for (int i = tid; i < T * RT_ROWS; i += RT_THREADS) {
         const int t = i / RT_ROWS, r = i % RT_ROWS;
-        a.logits[(size_t) t * NE + blockIdx.x * RT_ROWS + r] = rsum[t][r * RT_WPR] + rsum[t][r * RT_WPR + 1];
+        logits[(size_t) t * NE + blockIdx.x * RT_ROWS + r] = rsum[t][r * RT_WPR] + rsum[t][r * RT_WPR + 1];
     }
+}
+
+template <int NE, int TK>
+__global__ void __launch_bounds__(RT_THREADS) k_route(RouteArgs a) {
+    const int tid = threadIdx.x, T = a.T;
+    // the request's q8_1 rows of x: this block's share of them into the call's slot (whether or not a cold expert
+    // comes: the host reads them only after req.seq)
+    bool wrote = false;   // this thread wrote some of the rows: it fences them at system scope before the counter
+    if (a.base) {
+        const uint32_t seq = *a.tag * 64u + (uint32_t) a.call;
+        int4* dst = reinterpret_cast<int4*>(a.L.q8(a.L.req(a.base, a.L.slot_of(seq))));
+        const int n16 = T * (int) (a.L.q8_row() / 16);
+        const int i0 = (int) ((long long) n16 * blockIdx.x / gridDim.x), i1 = (int) ((long long) n16 * (blockIdx.x + 1) / gridDim.x);
+        for (int i = i0 + tid; i < i1; i += RT_THREADS) dst[i] = a.xq[i], wrote = true;
+    }
+    route_logits<NE>(a.W, a.x, nullptr, T, a.logits);
     __shared__ bool last;
     if (wrote) __threadfence_system();
     else __threadfence();
@@ -605,6 +661,68 @@ __global__ void __launch_bounds__(RT_THREADS) k_route(RouteArgs a) {
     if (!last) return;
     __threadfence();
     route_block<NE, TK>(a);
+}
+
+// ---------------------------------------------------------------- a guess at the next layer's cold experts
+// The next layer's router over this layer's rows: what a layer adds to them is small, so most of its picks are the ones the
+// next layer will make. The last block takes each row's picks and how far each stands above the first one not taken (what the
+// rows would have to change by to lose it), and tells the host the cold experts with the most of that.
+struct HintArgs {
+    const float *W, *bias, *x, *ratio;
+    const int* slot_of;
+    float* logits;
+    unsigned* counter;
+    const unsigned* tag;
+    Hint* out;
+    int layer, T;
+};
+__global__ void __launch_bounds__(RT_THREADS) k_hint(HintArgs a) {
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    route_logits<NEXP>(a.W, a.x, a.ratio, a.T, a.logits);
+    __shared__ bool last;
+    __threadfence();
+    __syncthreads();
+    if (tid == 0) last = atomicAdd(a.counter, 1u) == gridDim.x - 1;
+    __syncthreads();
+    if (!last) return;
+    __threadfence();
+    __shared__ float sure[NEXP];
+    for (int e = tid; e < NEXP; e += RT_THREADS) sure[e] = 0.0f;
+    __syncthreads();
+    for (int t = warp; t < a.T; t += RT_THREADS / 32) {
+        int ids[TOPK + 1];
+        float sv[TOPK + 1], vv[TOPK + 1];
+        route_top<NEXP, TOPK + 1>(a.logits + (size_t) t * NEXP, a.bias, lane, ids, sv, vv);
+        if (lane < TOPK && a.slot_of[ids[lane]] < 0) atomicAdd(&sure[ids[lane]], vv[lane] - vv[TOPK] + 1e-6f);
+    }
+    __syncthreads();
+    if (warp == 0) {
+        int n = 0;
+        for (; n < Hint::MOST; ++n) {
+            float bv = 0.0f;
+            int bi = NEXP;
+#pragma unroll
+            for (int i = 0; i < NEXP / 32; ++i)
+                if (sure[lane + 32 * i] > bv) bv = sure[lane + 32 * i], bi = lane + 32 * i;
+#pragma unroll
+            for (int o = 16; o; o >>= 1) {
+                const float ov = __shfl_xor_sync(FULL, bv, o);
+                const int oi = __shfl_xor_sync(FULL, bi, o);
+                if (ov > bv || (ov == bv && oi < bi)) bv = ov, bi = oi;
+            }
+            if (bi == NEXP) break;
+            if ((bi & 31) == lane) sure[bi] = 0.0f;
+            if (lane == 0) a.out->expert[n] = (uint16_t) bi;
+            __syncwarp();
+        }
+        if (lane == 0) {
+            a.out->layer = (uint16_t) a.layer;
+            a.out->n = (uint16_t) n;
+            *a.counter = 0u;
+            __threadfence_system();
+            asm volatile("st.release.sys.u32 [%0], %1;" ::"l"(&a.out->seq), "r"(*a.tag * 64u + (unsigned) a.layer) : "memory");
+        }
+    }
 }
 
 // ---------------------------------------------------------------- the experts' gate|up, h, and down
@@ -871,7 +989,7 @@ __global__ void k_quantize_rows(const float* x, int xs, int n, block_q8_1* q, in
     const int t = blockIdx.y, b = blockIdx.x * (blockDim.x / 32) + (threadIdx.x >> 5), lane = threadIdx.x & 31;
     if (b >= n / 32) return;
     const size_t qb = (size_t) t * (n / 32) + b;
-    q8_put(x[(size_t) t * xs + b * 32 + lane], q + qb, tq ? tq + (size_t) t * n + b * 32 : nullptr, td ? td + qb : nullptr);
+    q8_put(x[(size_t) t * xs + b * 32 + lane], q ? q + qb : nullptr, tq ? tq + (size_t) t * n + b * 32 : nullptr, td ? td + qb : nullptr);
 }
 __global__ void k_q81_f16(const block_q8_1* q, int nb, __half* y) {
     const int t = blockIdx.y;
@@ -939,6 +1057,9 @@ void ffn_launch(bool down, const FfnArgs& a, int njobs_cap, cudaStream_t st, int
     }
     if (!down) k_ffn_h<<<dim3(a.ffs / 32, njobs_cap), H_THREADS, 0, st>>>(a);
 }
+#include "ds41_mxs.cuh"
+#include "ds41_dense.cuh"
+
 void need_ffs(int ffs, const char* who) {
     need(ffs >= 32 && ffs <= FF && ffs % 32 == 0, std::string(who) + ": an FF slice of " + std::to_string(ffs) + " (whole 32-value blocks, at most " +
                                                     std::to_string(FF) + ")");
@@ -947,17 +1068,17 @@ void need_ffs(int ffs, const char* who) {
 }  // namespace
 
 // ---------------------------------------------------------------- launchers
-size_t hc_scratch_floats(int T) { return HC_PART0 + (size_t) HC_SHARES * T * HC_V; }
+size_t hc_scratch_floats(int T) { return HC_PART0 + (size_t) T * (HC_SHARES * HC_V + HC); }
 
 void hc_prepare(float* scratch, int cap) {
-    need(scratch && cap >= 0, "hc_prepare: no scratch");
+    need(scratch && (cap >= 0 || cap == HC_APART), "hc_prepare: no scratch");
     int dev = -1, sms = 0;
     need(cudaGetDevice(&dev) == cudaSuccess && cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev) == cudaSuccess && sms > 0,
          "hc_prepare: the card's SMs");
     int fit = 0;
     need(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&fit, k_hc<true>, HC_THREADS, 0) == cudaSuccess && fit >= 1,
          "hc_prepare: the boundary kernel does not fit an SM");
-    const int grid = std::min(cap > 0 ? std::min(cap, HC_SHARES) : HC_SHARES, sms);
+    const int grid = cap == HC_APART ? HC_APART : std::min(cap > 0 ? std::min(cap, HC_SHARES) : HC_SHARES, sms);
     need(cudaMemset(scratch, 0, sizeof(unsigned)) == cudaSuccess && cudaDeviceSynchronize() == cudaSuccess, "hc_prepare: zeroing the counter");
     std::lock_guard<std::mutex> g(hc_mu());
     for (HcGrid& h : hc_grids())
@@ -985,7 +1106,10 @@ void hc_boundary(float* R, float* mix, const HcWrite& w, const HcMix& m, const H
     const int grid = hc_grid_of(scratch);
     HcArgs a{R,   mix,  w.y,   w.ys, m.fn, m.scale, m.base, r.norm, r.x, (block_q8_1*) r.xq, r.tq, r.td, tap,
              scratch + HC_PART0, (unsigned*) scratch, err, T, eps, hc_eps};
-    if (grid < HC_SHARES) k_hc<true><<<grid, HC_THREADS, 0, st>>>(a);
+    if (grid == HC_APART) {
+        k_hc<false, 1><<<HC_SHARES, HC_THREADS, 0, st>>>(a);
+        if (a.fn || a.norm) k_hc<false, 2><<<HC_SHARES, HC_THREADS, 0, st>>>(a);
+    } else if (grid < HC_SHARES) k_hc<true><<<grid, HC_THREADS, 0, st>>>(a);
     else k_hc<false><<<HC_SHARES, HC_THREADS, 0, st>>>(a);
     ck("hc_boundary");
 }
@@ -1030,6 +1154,35 @@ void route(const RouteW& w, const float* x, const RouteOut& o, const Publish* pu
     ck("route");
 }
 
+void fetch(const Fetch* what, int n, cudaStream_t st) {
+    need(what && n >= 1 && n <= FETCHES, "fetch: 1 to " + std::to_string(FETCHES) + " pieces");
+    FetchArgs a{};
+    size_t words = 0;
+    for (int i = 0; i < n; ++i) {
+        need(what[i].dst && what[i].host && what[i].bytes % 4 == 0 && what[i].bytes < size_t(1) << 32, "fetch: whole words from page-locked memory");
+        words += what[i].bytes / 4;
+        a.dst[i] = (unsigned*) what[i].dst, a.host[i] = (const unsigned*) what[i].host, a.end[i] = (unsigned) words;
+    }
+    need(words && words < size_t(1) << 31, "fetch: how much");
+    a.n = n;
+    k_fetch<<<(int) std::min<size_t>(320, (words + 255) / 256), 256, 0, st>>>(a);
+    ck("fetch");
+}
+
+void top_experts(const float* logits, const float* bias, float scale, int T, int* topi, float* topw, cudaStream_t st) {
+    need(logits && bias && topi && topw && T >= 1, "top_experts: its arguments");
+    k_top_experts<<<(T + 7) / 8, 256, 0, st>>>(logits, bias, scale, T, topi, topw);
+    ck("top_experts");
+}
+
+void route_hint(const RouteW& next, const float* ratio, const float* x, float* logits, unsigned* counter, const unsigned* tag, Hint* out, int layer, int T,
+                cudaStream_t st) {
+    need_rows(T, "route_hint");
+    need(next.W && next.bias && next.slot_of && x && logits && counter && tag && out && layer >= 0 && layer < 64, "route_hint: its arguments");
+    k_hint<<<RtShape<NEXP, TOPK>::BLOCKS, RT_THREADS, 0, st>>>({next.W, next.bias, x, ratio, next.slot_of, logits, counter, tag, out, layer, T});
+    ck("route_hint");
+}
+
 void experts_gu(const MxExperts& gu, int ffs, const Job* jobs, const int* njobs, int njobs_cap, const void* xq, const float* topw,
                 float lim, float* gu_f32, void* hq, int T, cudaStream_t st, int tile) {
     need_rows(T, "experts_gu");
@@ -1050,6 +1203,59 @@ void experts_down(const MxExperts& dn, int ffs, const Job* jobs, const int* njob
               (block_q8_1*) hq, part, ps};
     ffn_launch<W_MX>(true, a, njobs_cap, st, tile);
     ck("experts_down");
+}
+
+static int mxs_cap(int T) {
+    const int m = std::min(T, JOB_ROWS);
+    return m <= 2 ? m : m <= 4 ? 4 : 8;
+}
+void mx_split_planes(const void* src, void* dst, size_t blocks, cudaStream_t st) {
+    need(src && dst && src != dst && blocks && (size_t) dst % 16 == 0, "mx_split_planes: its arguments");
+    k_mxs_split<<<(int) std::min<size_t>(1280, (blocks + 255) / 256), 256, 0, st>>>((const uint8_t*) src, (uint8_t*) dst, blocks);
+    ck("mx_split_planes");
+}
+void mx_join_planes(const void* src, void* dst, size_t blocks, cudaStream_t st) {
+    need(src && dst && src != dst && blocks && (size_t) src % 16 == 0, "mx_join_planes: its arguments");
+    k_mxs_join<<<(int) std::min<size_t>(1280, (blocks + 255) / 256), 256, 0, st>>>((const uint8_t*) src, (uint8_t*) dst, blocks);
+    ck("mx_join_planes");
+}
+void mx_unpack_planes(const void* packed, int nb, void* gu, void* down, cudaStream_t st) {
+    need(packed && gu && down && nb >= 1 && nb <= FFB && (size_t) packed % 8 == 0 && (size_t) gu % 16 == 0 && (size_t) down % 16 == 0, "mx_unpack_planes: its arguments");
+    const auto* from = (const uint8_t*) packed;
+    k_mxs_unpack<<<640, 256, 0, st>>>(from, (uint8_t*) gu, 2 * nb * 32, N / 32, false);
+    k_mxs_unpack<<<640, 256, 0, st>>>(from + (size_t) 2 * nb * N * 17, (uint8_t*) down, N, nb, true);
+    ck("mx_unpack_planes");
+}
+void experts_split(const MxExperts& gu, const MxExperts& dn, int ffs, const Job* jobs, const int* njobs, int njobs_cap, int picks,
+                   const int8_t* xq, const float* xd, const float* topw, float lim, float* gu_f32, void* hq, float* part, int ps, int T, cudaStream_t st) {
+    need_rows(T, "experts_split");
+    need_ffs(ffs, "experts_split");
+    need((gu.p || gu.ep) && (dn.p || dn.ep) && jobs && njobs && njobs_cap >= 1 && picks >= 1 && xq && xd && topw && gu_f32 && hq && part && ps >= N,
+         "experts_split: its arguments");
+    need((size_t) xq % 16 == 0 && (size_t) hq % 16 == 0, "experts_split: 16-byte aligned rows");
+    const int nb = ffs / 32, cap = mxs_cap(T);
+    int8_t* h = static_cast<int8_t*>(hq);
+    const MxsArgs g{(const uint8_t*) gu.p, gu.stride, gu.ep, ffs, jobs, njobs, xq, xd, gu_f32, topw, lim, h, reinterpret_cast<float*>(h + (size_t) picks * ffs), part, ps};
+    MxsArgs d = g;
+    d.p = (const uint8_t*) dn.p, d.stride = dn.stride, d.ep = dn.ep;
+    const dim3 gu_grid(2 * ffs / GU_ROWS, njobs_cap);
+    const int gs = nb <= 8 ? 8 : nb <= 16 ? 16 : 32, rpb = njobs_cap >= 24 ? 128 : njobs_cap >= 8 ? 64 : 32;
+    const dim3 dn_grid(N / rpb, njobs_cap);
+    const size_t smem = mxs_down_smem(std::min(T, JOB_ROWS), nb);
+    switch (cap) {
+        case 1: k_mxs_gu<1><<<gu_grid, GU_THREADS, 0, st>>>(g); break;
+        case 2: k_mxs_gu<2><<<gu_grid, GU_THREADS, 0, st>>>(g); break;
+        case 4: k_mxs_gu<4><<<gu_grid, GU_THREADS, 0, st>>>(g); break;
+        default: k_mxs_gu<8><<<gu_grid, GU_THREADS, 0, st>>>(g);
+    }
+    k_mxs_h<<<dim3(MXS_H_BLOCKS, njobs_cap), 256, 0, st>>>(g);
+    switch (cap) {
+        case 1: k_mxs_down<1><<<dn_grid, DN_THREADS, smem, st>>>(d, gs, rpb); break;
+        case 2: k_mxs_down<2><<<dn_grid, DN_THREADS, smem, st>>>(d, gs, rpb); break;
+        case 4: k_mxs_down<4><<<dn_grid, DN_THREADS, smem, st>>>(d, gs, rpb); break;
+        default: k_mxs_down<8><<<dn_grid, DN_THREADS, smem, st>>>(d, gs, rpb);
+    }
+    ck("experts_split");
 }
 
 void moe_combine(const float* part, int ps, const unsigned* gmask, const float* sh, int shs, float* out, int os, int T, cudaStream_t st,
@@ -1094,9 +1300,45 @@ void dense(const Q8S& w, int K, int nout, int groups, const void* xq, int xs, fl
     ck("dense");
 }
 
+void dense_rows(const DenseSeg* s, int n, int T, cudaStream_t st, int per_warp) {
+    need_rows(T, "dense_rows");
+    need(s && n >= 1 && n <= DENSE_SEGS && (per_warp == 0 || per_warp == 1 || per_warp == 2 || per_warp == 4), "dense_rows: its arguments");
+    int rows = 0;
+    for (int i = 0; i < n; ++i) {
+        need(s[i].w.q && s[i].w.d && s[i].xq && s[i].xd && s[i].y && s[i].rows > 0 && s[i].cols > 0 && s[i].cols % 32 == 0 && s[i].xs >= s[i].cols &&
+                 s[i].xs % 32 == 0 && s[i].ys >= s[i].rows && (size_t) s[i].w.q % 16 == 0 && (size_t) s[i].xq % 16 == 0,
+             "dense_rows: a matrix, or rows not 16-byte aligned");
+        rows += s[i].rows;
+    }
+    if (T > DR_ROWS) {   // two launches: 32 sums a matrix row leave an SM a block or two (a stage of two cards' last projection: 157 us, 101 so)
+        DenseSeg rest[DENSE_SEGS];
+        for (int i = 0; i < n; ++i) {
+            rest[i] = s[i];
+            rest[i].xq += (size_t) DR_ROWS * s[i].xs, rest[i].xd += (size_t) DR_ROWS * (s[i].xs / 32), rest[i].y += (size_t) DR_ROWS * s[i].ys;
+        }
+        dense_rows(s, n, DR_ROWS, st, per_warp);
+        return dense_rows(rest, n, T - DR_ROWS, st, per_warp);
+    }
+    // From three rows on, four matrix rows a warp share each load of the activations (16 rows of a layer's input: 31 us, 50 with
+    // one). Fewer rows: enough blocks to fill the memory's queue matter more.
+    const int R = per_warp ? per_warp : T > 2 || rows >= 8192 ? 4 : rows >= 3072 ? 2 : 1, block = R * (DR_THREADS / 32);
+    DenseArgs a{};
+    a.T = T;
+    int blocks = 0;
+    for (int i = 0; i < DENSE_SEGS; ++i) {
+        a.s[i] = s[std::min(i, n - 1)];
+        if (i < n) blocks += (s[i].rows + block - 1) / block;
+        a.end[i] = blocks;
+    }
+    if (R == 1) dense_launch<1>(a, blocks, st);
+    else if (R == 2) dense_launch<2>(a, blocks, st);
+    else dense_launch<4>(a, blocks, st);
+    ck("dense_rows");
+}
+
 void quantize_rows(const float* x, int xs, int n, void* q, int8_t* tq, float* td, int T, cudaStream_t st) {
     need_rows(T, "quantize_rows");
-    need(x && q && n > 0 && n % 32 == 0 && xs >= n && !tq == !td, "quantize_rows: its arguments");
+    need(x && (q || tq) && n > 0 && n % 32 == 0 && xs >= n && !tq == !td, "quantize_rows: its arguments");
     k_quantize_rows<<<dim3((n / 32 + 7) / 8, T), 256, 0, st>>>(x, xs, n, (block_q8_1*) q, tq, td);
     ck("quantize_rows");
 }

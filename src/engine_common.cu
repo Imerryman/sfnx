@@ -3,6 +3,8 @@
 #include "env.hpp"
 #include "graph_capture.hpp"
 #if FNX_DS41
+#include "ds41_busy_clock.hpp"
+#include "ds41_prompt_pipeline.hpp"
 #include "ds41_verify_timing.hpp"
 #endif
 #include "pipe.hpp"
@@ -94,13 +96,8 @@ constexpr size_t STAGE_BYTES = (size_t) 32 << 20;
 // captured over
 size_t graph_slot(int T, int s) { return (size_t) s * (MAXT + 1) + (size_t) T; }
 size_t graph_pick(std::vector<CardBuf::GraphSlot>& v, int T, const std::vector<int>& key, bool& hit, const std::vector<size_t>* busy) {
-    static const int n = [] {
-        const long long k = env_int("FNX_GRAPH_SLOTS", staged() ? std::min(CardBuf::GSLOTS, stage_slots() + 1) : 1);
-        if (k < 1 || k > CardBuf::GSLOTS) throw std::runtime_error("FNX_GRAPH_SLOTS: 1.." + std::to_string(CardBuf::GSLOTS) + ", got " + std::to_string(k));
-        if (!STAGES_IMPLEMENTED && k != 1)
-            throw std::runtime_error("FNX_GRAPH_SLOTS: more than one slot a size needs layers that read a slot's lane tables (Nano's, ds41's)");
-        return (int) k;
-    }();
+    static_assert(CardBuf::GSLOTS == GRAPH_PLACES);
+    static const int n = graph_slots();
     static unsigned long long clock = 0;
     auto held = [&](int k) { return busy && std::find(busy->begin(), busy->end(), graph_slot(T, k)) != busy->end(); };
     int empty = -1, lru = -1;
@@ -335,7 +332,7 @@ void Engine::warm_graphs() {
     }
     if (mtp_)
         for (int T = 1; T <= MAXT; ++T) draft(T, true, 0, std::vector<int>((size_t) T, tok), 0);
-    for (int n = 1; n <= std::min((int) lanes.size(), MAXT); ++n)
+    for (int n = 1; n <= std::min((int) lanes.size(), MAXT) && !(graphs_by_rows() && batch_drafts() != BatchDrafts::off); ++n)   // (nobody will ask for one there)
         step(std::vector<int>(lanes.begin(), lanes.begin() + n), std::vector<int>((size_t) n, tok));
     // batched windows with drafts (they share step()'s graph slots, one per row count): 2 .. MAXT rows over as many lanes
     // as there are, up to the rows, dealt out evenly
@@ -347,6 +344,9 @@ void Engine::warm_graphs() {
             verify_rows(std::vector<int>(lanes.begin(), lanes.begin() + n), counts, std::vector<int>((size_t) T, tok));
             commit_rows(std::vector<int>((size_t) n, 1));
         }
+#if FNX_DS41
+    top_tokens(1, {});   // the sampler's buffers on every card: the first request at a temperature finds no room for them on one that has given all it had
+#endif
     for (int i : lanes) {
         use_lane(i);
         reset();
@@ -389,17 +389,18 @@ std::vector<std::function<void()>> take_owned() {
 // ---- ds41 WP11b: model-independent block-source dispatch
 std::vector<BlockDraft> Engine::draft_block(const std::vector<int>& lanes,const std::vector<int>& anchors) {
     if(!block_source_)throw std::runtime_error("draft_block: no block source attached");
-    if(lanes.empty()||lanes.size()!=anchors.size())throw std::runtime_error("draft_block: lanes and anchors differ");
-    std::vector<BlockRequest> rq;
-    for(size_t i=0;i<lanes.size();++i){
-        if(lanes[i]<0||lanes[i]>=int(lanes_.size()))throw std::runtime_error("draft_block: invalid lane");
-        const int p=lane_pos(lanes[i]);
-        if(p<1)throw std::runtime_error("draft_block: lane has no seeded position");
-        rq.push_back({lanes[i],p-1,anchors[i]});
-    }
+    const auto rq=block_requests(lanes,anchors);
     const auto t0=std::chrono::steady_clock::now();
+#if FNX_DS41
+    block_source_->alone(in_flight()==0&&!bulk_reading());
+#else
+    block_source_->alone(in_flight()==0);
+#endif
     auto out=block_source_->draft(rq);
     last_draft_ms=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-t0).count();
+#if FNX_DS41
+    if(busy_){const double end=ds41::BusyClock::now();busy_->log.drafts.push_back({end-last_draft_ms,end});}
+#endif
     return out;
 }
 // ---- end ds41 WP11b
@@ -576,11 +577,25 @@ void each_card_thread(int n, const std::function<void(int)>& f) {
         if (e) std::rethrow_exception(e);
 }
 
+// The card whose copy of a lane's state card c takes: its own, but for ds41 (state_holder).
+int Engine::state_card(int c) const {
+#if FNX_DS41
+    return ds41::state_holder(c, stage(stage_of(c)).c0, cb_[(size_t) c]->draft_state ? c : -1);
+#else
+    return c;
+#endif
+}
+
 std::shared_ptr<Engine::SeqState> Engine::save_state(bool kv) {
     if (rec_on()) rec_line("X");
     if (!pending_.empty() || !rows_pending_.lanes.empty() || sync_rows_ || stage_busy()) throw std::runtime_error("save_state: a window is not committed");
+#if FNX_DS41
+    // A parked lane takes the mark of a stopped read along, and whoever loads it reads on. A checkpoint is for going on from as it is.
+    if (!kv) refuse_half_read(cur_, "save_state");
+#endif
     auto s = std::make_shared<SeqState>();
     s->tokens = history_;
+    s->read_to = lanes_[(size_t) cur_].read_to;
     for (const Image& im : lanes_[(size_t) cur_].images)
         if (im.cell + im.n <= pos_) s->images.push_back(Image{im.cell, im.n, im.nx, im.ny, nullptr});
     if (kv) ensure_pages(pos_);
@@ -593,6 +608,7 @@ std::shared_ptr<Engine::SeqState> Engine::save_state(bool kv) {
         pieces[(size_t) c] = state_pieces(*cb_[c], m_.cards[c], mtp_ != nullptr, pos_, kv, half, lanes_[(size_t) cur_].pages);
         size_t n = 0;
         for (const auto& p : pieces[(size_t) c]) n += p.second;
+        if (state_card(c) != c) continue;
         s->host[c] = std::aligned_alloc(4096, (n + 4095) / 4096 * 4096);
         if (!s->host[c])
             throw std::runtime_error("save_state: host memory for " + std::to_string(n >> 20) + " MiB (" + std::to_string(host_available_mib()) +
@@ -600,6 +616,7 @@ std::shared_ptr<Engine::SeqState> Engine::save_state(bool kv) {
         s->bytes[c] = n;
     }
     each_card_thread(NCARD, [&](int c) {
+        if (!s->bytes[c]) return;
         ck(cudaSetDevice(cb_[c]->dev), "set");
         stage_copy(*cb_[c], pieces[(size_t) c], (char*) s->host[c], s->bytes[c], true);
     });
@@ -615,19 +632,23 @@ void Engine::load_state(const SeqState& s) {
     const int pos = (int) s.tokens.size();
     if (s.kv) ensure_pages(pos);
     const unsigned half = (tag_ + 1u) & 1u;
+    std::vector<size_t> bytes(NCARD);
     std::vector<std::vector<std::pair<char*, size_t>>> pieces(NCARD);
     for (int c = 0; c < NCARD; ++c) {
         pieces[(size_t) c] = state_pieces(*cb_[c], m_.cards[c], mtp_ != nullptr, pos, s.kv, half, lanes_[(size_t) cur_].pages);
         size_t n = 0;
         for (const auto& p : pieces[(size_t) c]) n += p.second;
-        if (n != s.bytes[c]) throw std::runtime_error("load_state: a state saved with another layout");
+        const int from = state_card(c);
+        if (from == c ? n != s.bytes[c] : n > s.bytes[from]) throw std::runtime_error("load_state: a state saved with another layout");
+        bytes[(size_t) c] = n;
     }
     each_card_thread(NCARD, [&](int c) {
         ck(cudaSetDevice(cb_[c]->dev), "set");
-        stage_copy(*cb_[c], pieces[(size_t) c], (char*) s.host[c], s.bytes[c], false);
+        stage_copy(*cb_[c], pieces[(size_t) c], (char*) s.host[state_card(c)], bytes[(size_t) c], false);
     });
     history_ = s.tokens;
     pos_ = pos;
+    lanes_[(size_t) cur_].read_to = s.read_to;
     set_images(s.images);
     // pages past the state's length go back to the pool
     LaneHost& L = lanes_[(size_t) cur_];
@@ -657,6 +678,7 @@ void Engine::reset() {
     release_pages();
     history_.clear();
     pos_ = 0;
+    lanes_[(size_t) cur_].read_to = 0;
     set_images({});
 }
 

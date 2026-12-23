@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <memory>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -187,6 +188,7 @@ size_t up256(size_t b) { return (b + 255) & ~(size_t) 255; }
 template <class F> void scratch_walk(int nv, F f) {
     const size_t R4 = sizeof(float);
     f(&DsScratch::hc, hc_scratch_floats(TMAX) * R4);
+    f(&DsScratch::hc_solo, hc_scratch_floats(TMAX) * R4);
     f(&DsScratch::err, sizeof(unsigned));
     f(&DsScratch::R, (size_t) DS_ROWS * D * R4);
     f(&DsScratch::mix, (size_t) DS_ROWS * HC_MIX * R4);
@@ -194,6 +196,8 @@ template <class F> void scratch_walk(int nv, F f) {
     f(&DsScratch::x, (size_t) DS_ROWS * N * R4);
     f(&DsScratch::y, (size_t) DS_ROWS * N * R4);
     f(&DsScratch::xq, (size_t) DS_ROWS * Q8_ROW);
+    f(&DsScratch::xq8, (size_t) DS_ROWS * N);
+    f(&DsScratch::xqd, (size_t) DS_ROWS * (N / 32) * R4);
     f(&DsScratch::qr, (size_t) DS_ROWS * QLR * R4);
     f(&DsScratch::qrq, (size_t) DS_ROWS * q8_1_bytes(QLR));
     f(&DsScratch::q, (size_t) DS_ROWS * NQH * HD * R4);
@@ -262,11 +266,13 @@ DsScratch dspark_scratch(void* base, int nv) {
 }
 
 void dspark_prepare(const DsScratch& s) {
-    need(s.hc && s.err && s.counter, "dspark_prepare: a carved scratch");
+    need(s.hc && s.hc_solo && s.err && s.counter, "dspark_prepare: a carved scratch");
     cu(cudaMemset(s.err, 0, sizeof(unsigned)), "zeroing the error word");
     cu(cudaMemset(s.counter, 0, sizeof(unsigned)), "zeroing the router's counter");
     cu(cudaMemset(s.tok, 0, DS_LANES * sizeof(int)), "zeroing the tokens");
     hc_prepare(s.hc);
+    hc_prepare(s.hc_solo);
+    cu(cudaStreamSynchronize(0), "zeros of the draft's scratch");
     ds41_attn::init();
 }
 
@@ -343,6 +349,7 @@ void dspark_ffn(const DsparkW& w, int b, int L, const DsScratch& s, cudaStream_t
     rf.norm = B.ffn_norm;
     rf.x = s.x;
     rf.xq = s.xq;
+    if (w.mx_split) rf.tq = s.xq8, rf.td = s.xqd;
     hc_boundary(s.R, s.mix, wf, B.hc_ffn, rf, nullptr, s.hc, s.err, T, w.eps, w.hc_eps, st);
     RouteOut ro;
     ro.logits = s.rlogits;
@@ -355,8 +362,12 @@ void dspark_ffn(const DsparkW& w, int b, int L, const DsScratch& s, cudaStream_t
     ro.counter = s.counter;
     route(B.router, s.x, ro, nullptr, T, st, DS_NEXP, DS_TOPK);
     const int cap = route_jobs_cap(T, DS_TOPK);
-    experts_gu(B.gu, w.ffs, s.jobs, s.njobs, cap, s.xq, s.topw, B.lim_exp, s.egu, s.ehq, T, st);
-    experts_down(B.dn, w.ffs, s.jobs, s.njobs, cap, s.ehq, s.epart, N, T, st);
+    if (w.mx_split) {
+        experts_split(B.gu, B.dn, w.ffs, s.jobs, s.njobs, cap, cap, s.xq8, s.xqd, s.topw, B.lim_exp, s.egu, s.ehq, s.epart, N, T, st);
+    } else {
+        experts_gu(B.gu, w.ffs, s.jobs, s.njobs, cap, s.xq, s.topw, B.lim_exp, s.egu, s.ehq, T, st);
+        experts_down(B.dn, w.ffs, s.jobs, s.njobs, cap, s.ehq, s.epart, N, T, st);
+    }
     shared_expert(B.sh_gu, B.sh_dn, w.ffs, s.xq, B.lim_sh, s.sgu, s.shq, s.sh, N, T, st);
     moe_combine(s.epart, N, s.gmask, s.sh, N, s.y, N, T, st, DS_TOPK);
     // (WP11b: the stage's ring sums y; DSpark's cold experts (RouteW::slot_of, a Publish) add the CPU's part)
@@ -471,7 +482,7 @@ void* DsparkDev::dev(size_t b) {
 
 DsparkDev::~DsparkDev() = default;
 
-DsparkDev::DsparkDev(const Gguf& ds, const Gguf& main, bool keep_q8) {
+DsparkDev::DsparkDev(const Gguf& ds, const Gguf& main, bool keep_q8, bool mx_split) {
     cu(cudaGetDevice(&device_), "selecting DSpark weight owner");
     auto shape_is = [&](const Tensor& t, int64_t a, int64_t b, int64_t c) {
         need(t.ne[0] == a && t.ne[1] == b && t.ne[2] == c && t.ne[3] == 1, t.name + ": not the shape DSpark's loader is written for");
@@ -588,6 +599,20 @@ DsparkDev::DsparkDev(const Gguf& ds, const Gguf& main, bool keep_q8) {
         }
         B.gu = {gu, 2 * slab, nullptr};
         B.dn = {raw(dn), slab, nullptr};
+        if (mx_split) {
+            void* tmp = nullptr;
+            cu(cudaMalloc(&tmp, 2 * slab), "room to turn an expert to two planes");
+            std::unique_ptr<void, void (*)(void*)> room(tmp, [](void* q) { cudaFree(q); });
+            auto turn = [&](char* p, size_t bytes) {
+                mx_split_planes(p, tmp, bytes / 17, 0);
+                cu(cudaMemcpyAsync(p, tmp, bytes, cudaMemcpyDeviceToDevice, 0), "an expert's planes");
+            };
+            for (int e = 0; e < DS_NEXP; ++e) {
+                turn(gu + (size_t) e * 2 * slab, 2 * slab);
+                turn(static_cast<char*>(const_cast<void*>(B.dn.p)) + (size_t) e * slab, slab);
+            }
+            cu(cudaDeviceSynchronize(), "the experts' planes");
+        }
         B.sh_gu = stack2(p + "ffn_gate_shexp.weight", p + "ffn_up_shexp.weight", FF, N);
         B.sh_dn = q8s(ds, p + "ffn_down_shexp.weight", N, FF, keep_q8);
         B.lim_exp = (float) ce[(size_t) b];
@@ -613,6 +638,8 @@ DsparkDev::DsparkDev(const Gguf& ds, const Gguf& main, bool keep_q8) {
     w.v1 = VOCAB;
     w.embd = raw(emb);
     w.ffs = FF;
+    w.mx_split = mx_split;
+    cu(cudaStreamSynchronize(0), "the draft's weights");   // (copied from pageable memory: staged is not arrived)
 }
 
 }  // namespace fnx::ds41

@@ -1,4 +1,5 @@
 #include "session.hpp"
+#include "session_stops.hpp"
 #include "env.hpp"
 #if FNX_DS41
 #include "ds41_prompt_pipeline.hpp"
@@ -18,13 +19,6 @@ namespace {
 constexpr int LOOKUP_N = 3;   // n-gram length of the lookup drafts
 constexpr int LOOKUP_MIN = 3;   // the fewest lookup drafts a round offers (Session::lookup)
 constexpr size_t PARK_MIN = 1024;   // a conversation shorter than this is read again rather than parked
-constexpr size_t ROOT_MIN = 1024;   // a first message (system prompt and tools) this long is parked on its own
-// ... when it is a system or developer message (the role token after <|im_start|>): what other conversations share. A
-// first user message stays with its conversation (copying it on its own cost 2 s of a 114k read)
-constexpr int ROLE_SYSTEM = 8678, ROLE_DEVELOPER = 33259;
-// a parked first message carries checkpoints this far apart inside it: a prompt whose first message changes near its
-// end (pi's system prompt ends with the AGENTS.md files) starts from the last one before the change
-constexpr size_t ROOT_STEP = 4096;
 // a live conversation cut back by at least this many tokens is parked first, however much the new prompt shares
 constexpr size_t DROP_PARK_MIN = 2048;
 constexpr size_t MAX_CKPTS = 6;     // checkpoints kept per conversation
@@ -161,13 +155,27 @@ void Session::read(const std::vector<int>& prompt, GenStats& st, const std::func
     const int n = (int) prompt.size();
     const size_t body = (size_t) n - 1;   // the tokens the engine is to hold before generate()
     const bool caching = cache_->budget > 0 && hints.cache;
+#if FNX_DS41
+    const bool in_bulk = e_.reads_in_bulk();
+#else
+    constexpr bool in_bulk = false;
+#endif
+    StopRules rules;
+    rules.turn = turn_;
+#if FNX_DS41
+    rules.system[0][0] = rules.system[1][0] = 0, rules.system[0][1] = rules.system[1][1] = 128799;   // <BOS><|System|>; the turn token is <|User|>
+    rules.inside = true, rules.bulk = in_bulk;
+#else
+    rules.system[0][0] = rules.system[1][0] = turn_, rules.system[0][1] = 8678, rules.system[1][1] = 33259;   // <|im_start|>, the turn token; system, developer
+#endif
     // how much of a conversation the prompt can start from: all of it when the prompt extends it, else its longest
-    // checkpoint inside the shared prefix (ck: that checkpoint, -1 for all)
-    auto usable = [&](const std::vector<int>& toks, const std::vector<State>& ckpts, int& ck) -> size_t {
+    // checkpoint inside the shared prefix (ck: that checkpoint, -1 for all). read_to: a read that was stopped (Engine::
+    // read_to): all of it is only good to a read that goes at least that far, and stops nowhere before (read_stops)
+    auto usable = [&](const std::vector<int>& toks, const std::vector<State>& ckpts, int read_to, int& ck) -> size_t {
         size_t c = 0;
         while (c < toks.size() && c < body && toks[c] == prompt[c]) ++c;
         ck = -1;
-        if (c == toks.size()) return c;
+        if (c == toks.size() && body >= (size_t) read_to) return c;
         size_t best = 0;
         for (size_t i = 0; i < ckpts.size(); ++i)
             if (ckpts[i]->tokens.size() <= c && ckpts[i]->tokens.size() >= best) {
@@ -178,12 +186,12 @@ void Session::read(const std::vector<int>& prompt, GenStats& st, const std::func
     };
     const std::vector<int> hist = e_.history();
     int ck_live = -1;
-    const size_t from_live = usable(hist, live_.ckpts, ck_live);
+    const size_t from_live = usable(hist, live_.ckpts, e_.read_to(), ck_live);
     int best_parked = -1, ck_parked = -1;
     size_t from_parked = 0;
     for (size_t i = 0; i < cache_->parked.size(); ++i) {
         int ck = -1;
-        const size_t u = usable(cache_->parked[i].kv->tokens, cache_->parked[i].ckpts, ck);
+        const size_t u = usable(cache_->parked[i].kv->tokens, cache_->parked[i].ckpts, cache_->parked[i].kv->read_to, ck);
         if (u > from_parked) {
             from_parked = u;
             best_parked = (int) i;
@@ -226,44 +234,33 @@ void Session::read(const std::vector<int>& prompt, GenStats& st, const std::func
     live_.used = ++cache_->clock;
     st.prompt_tokens = n;
     st.reused = (int) at;
-    // the rest, with a checkpoint at the prompt's last message boundary and at keep=N; a prompt read from the start
-    // also leaves its first message (the system prompt, with the tools) parked as a conversation of its own
-    std::vector<size_t> cps;
-    if (caching) {
-        for (size_t i = body; i-- > at + 1;)
-            if (prompt[i] == turn_) {
-                cps.push_back(i);
-                break;
-            }
-        if (hints.keep > (int) at && (size_t) hints.keep < body) cps.push_back((size_t) hints.keep);
-    }
-    size_t root = 0;
-    if (caching && at == 0 && body > 1 && prompt[0] == turn_ && (prompt[1] == ROLE_SYSTEM || prompt[1] == ROLE_DEVELOPER))
-        for (size_t i = 1; i < body; ++i)
-            if (prompt[i] == turn_) {
-                if (i >= ROOT_MIN) {
-                    root = i;
-                    cps.push_back(i);
-                    for (size_t k = ROOT_STEP; k < root; k += ROOT_STEP) cps.push_back(k);
-                }
-                break;
-            }
-    std::sort(cps.begin(), cps.end());
-    cps.erase(std::unique(cps.begin(), cps.end()), cps.end());
-    cps.push_back(body);
+    // the rest in the pieces between its stops
+    const auto [cps, root] = read_stops(prompt, at, hints.keep, e_.read_to(), caching, rules);
+    if (in_bulk && caching && at && !e_.read_to())   // (no stop for a boundary that near: read_stops)
+        if (const size_t i = last_turn(prompt, turn_, at, body); i && i <= at + STOP_NEAR) checkpoint(live_);
     size_t pos = at;
     for (size_t end : cps) {
 #if FNX_DS41
         // Let the existing non-interruptible path see just two complete
-        // windows. Never cross a checkpoint. Only report a committed prefix,
-        // even when the next progress call immediately yields this lane.
-        while (hints.pair_prompt && progress && hints.images.empty() &&
-               end - pos >= ds41::PROMPT_PAIR_ROWS && e_.can_pair_prompt()) {
-            const size_t next = pos + ds41::PROMPT_PAIR_ROWS;
+        // windows, or a bulk read all there is. Never cross a checkpoint.
+        // Only report a committed prefix, even when the next progress
+        // call immediately yields this lane.
+        while (hints.pair_prompt && progress && hints.images.empty()) {
+            const int rows = e_.prompt_segment(end - pos);
+            if (!rows) break;
+            const size_t next = pos + size_t(rows);
+            struct GoOn {   // a bulk read may stop short of `next` when asked to
+                Engine& e;
+                ~GoOn() { e.bulk_go_on = nullptr, e.bulk_beside = nullptr, e.bulk_most = 0; }
+            } asked{e_};
+            e_.bulk_go_on = hints.go_on;
+            e_.bulk_beside = hints.beside;
+            e_.bulk_most = hints.chunk_rows ? hints.chunk_rows() : 0;
             e_.prefill(std::vector<int>(prompt.begin() + pos, prompt.begin() + next), prompt[next]);
-            if (e_.in_flight() || e_.lane() != lane_ || e_.pos() != int(next))
+            const size_t got = size_t(e_.pos());
+            if (e_.in_flight() || e_.lane() != lane_ || got <= pos || got > next || (got < next && !hints.go_on))
                 throw std::runtime_error("ds41: prompt pair did not settle on the reading lane");
-            pos = next;
+            pos = got;
             progress(int(pos), n);
         }
 #endif
@@ -353,6 +350,9 @@ void Session::park() {
 }
 
 std::shared_ptr<Engine::SeqState> Session::unload() {
+#if FNX_DS41
+    e_.refuse_half_read(lane_, "unload");
+#endif
     e_.use_lane(lane_);
     std::shared_ptr<Engine::SeqState> s = e_.save_state(true);
     e_.reset();
@@ -373,6 +373,9 @@ void Session::clone_from(const Session& donor, size_t upto) {
     if (this == &donor || lane_ == donor.lane_)
         throw std::runtime_error("session: clone_from onto its own lane");
     if (cache_ != donor.cache_) throw std::runtime_error("session: clone_from across different conversation caches");
+#if FNX_DS41
+    e_.refuse_half_read(donor.lane_, "clone_from");
+#endif
     const State* at = nullptr;
     for (const State& s : donor.live_.ckpts)
         if (s->tokens.size() <= upto && (!at || s->tokens.size() > (*at)->tokens.size())) at = &s;

@@ -7,6 +7,10 @@
 #include <vector>
 
 namespace fnx::ds41 {
+
+// The card whose copy of a lane's saved state a card takes (Engine::state_card): its stage's first, for a stage's cards hold a lane alike. The
+// drafter's card has the draft's rows behind the rest, and keeps its own wherever it stands.
+constexpr int state_holder(int card, int lead, int drafter) { return card == drafter ? card : lead; }
 inline bool staged_prompt_pool(bool cpu_pool, int prefix) {
     const bool staged_pool = (NCARD == 6 || NCARD == 8) && cpu_pool && !prefix;
     if (NCARD == 8 && (!staged_pool || env_int("FNX_TIER_ADMIT", 1) != 0))
@@ -37,11 +41,11 @@ inline const StageTable& prompt_stage_table(bool pipeline) {
 
 inline int prompt_stage_cut(const StageTable& t) {
     if (NCARD == 8) {
-        if (t.n != 2 || t.st[0].nc != 4 || t.st[1].nc != 4 || t.st[0].hi != L0_DEFAULT)
-            throw std::runtime_error("ds41: eight cards need 4+4 stages split at layer 27");
+        if (t.n != 2 || t.st[0].nc != 4 || t.st[1].nc != 4 || t.st[0].hi < 20)
+            throw std::runtime_error("ds41: eight cards need 4+4 stages with L0 in 20..39 (of the compressed rows only source 20's go to the second)");
     } else if (NCARD == 6) {
-        if (t.n != 2 || t.st[0].nc != 4 || t.st[1].nc != 2 || t.st[0].hi < 21)
-            throw std::runtime_error("ds41: six cards need 4+2 stages with L0 in 21..39 (source-20 transport)");
+        if (t.n != 2 || t.st[0].nc != 4 || t.st[1].nc != 2 || t.st[0].hi < 20)
+            throw std::runtime_error("ds41: six cards need 4+2 stages with L0 in 20..39 (of the compressed rows only source 20's go to the second)");
     } else if (NCARD != 4 || t.on()) {
         throw std::runtime_error("ds41: need four cards or two supported stages");
     }
@@ -51,6 +55,12 @@ inline int prompt_stage_cut(const StageTable& t) {
 // The server explicitly opts into one additional full window between
 // interrupt checks. This is a row bound, never a bound on elapsed time.
 constexpr int PROMPT_PAIR_ROWS = 2 * WIDE_PROMPT;
+// Rows of a prompt's next `left` that are read before anybody is told (Engine::prompt_segment): all of them in bulk, `least` or more; a pair of windows;
+// 0: neither. least 0: no bulk reads. A read that was stopped goes on to where it was going, in one.
+inline int segment_rows(size_t left, int least, bool half_read) {
+    if (half_read || (least && left >= size_t(least))) return int(std::min<size_t>(left, INT32_MAX));
+    return left >= size_t(PROMPT_PAIR_ROWS) ? PROMPT_PAIR_ROWS : 0;
+}
 
 inline bool server_prompt_pairs_option(bool capable, bool overlap, int stride) {
     const auto mode = env_int("FNX_DS41_SERVER_PROMPT_PAIRS", 0);

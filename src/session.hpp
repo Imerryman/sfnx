@@ -69,6 +69,9 @@ struct ReadHints {
     std::vector<Engine::Image> images;   // the prompt's images (Engine::set_images), their rows alive through the read
 #if FNX_DS41
     bool pair_prompt = false;  // idle text server only, permit 64 rows between progress callbacks
+    std::function<bool()> go_on;   // whether a read of many rows should start another chunk (Engine::bulk_go_on); null: yes
+    std::function<bool()> beside;   // what else the cards may do between a bulk read's layers (Engine::bulk_beside); null: nothing
+    std::function<int()> chunk_rows;   // how many rows its next chunks may have (Engine::bulk_most); null: 0, as configured
 #endif
 };
 

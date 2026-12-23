@@ -369,7 +369,7 @@ void hc_against_ref(const std::string& tag, const HcIn& in, int r0, int T, const
     check(o.err == 0, tag + ": no barrier timeout (err " + std::to_string(o.err) + ")");
 }
 
-void test_hc(Rng& g, float* scratch, float* scratch_walk) {
+void test_hc(Rng& g, float* scratch, float* scratch_walk, float* scratch_apart) {
     std::printf("hyper-connections (hc_init, hc_boundary, head_collapse)\n");
     for (int T : ROWS) {
         const HcIn in = hc_inputs(T, g);
@@ -382,6 +382,14 @@ void test_hc(Rng& g, float* scratch, float* scratch_walk) {
         check(same_bytes(full.R, walk.R) && same_bytes(full.mix, walk.mix) && same_bytes(full.x, walk.x) && same_bytes(full.xq, walk.xq) &&
                   same_bytes(full.tap, walk.tap),
               "boundary " + tT + ": 37 blocks walking the 80 shares give the same bits as 80");
+        // and in two launches without a barrier, whatever it is asked for
+        for (int what = 0; what < 4; ++what) {
+            const bool write = what != 1, mix = what < 2, read = what != 3, tap = what == 0 || what == 3;
+            const HcOut one = hc_run(in, 0, T, write, mix, read, tap, scratch), two = hc_run(in, 0, T, write, mix, read, tap, scratch_apart);
+            check(same_bytes(one.R, two.R) && same_bytes(one.mix, two.mix) && (!read || (same_bytes(one.x, two.x) && same_bytes(one.xq, two.xq) && same_bytes(one.tq, two.tq))) &&
+                      (!tap || same_bytes(one.tap, two.tap)) && !two.err,
+                  "boundary " + tT + " in two launches, " + (write ? "write " : "") + (mix ? "mix " : "") + (read ? "read" : "") + ": the same bits as in one");
+        }
         // a row alone gives the bits it gets in the window
         if (T > 1) {
             bool same = true;
@@ -696,9 +704,67 @@ RouteRun route_run(const RouterW& rw, const std::vector<float>& x, int T, const 
     return r;
 }
 
+// The next layer's router over these rows (route_hint) against the same in double: the cold experts by how far their picks stand
+// above each row's first one not taken, the most first. Rows near a tie in the double sums are drawn again.
+void test_hint(Rng& g, const RouterW& rw) {
+    std::printf("a guess at the next layer's cold experts (route_hint)\n");
+    void* mem = nullptr;
+    cu(cudaHostAlloc(&mem, sizeof(K::Hint), cudaHostAllocPortable | cudaHostAllocMapped), "cudaHostAlloc (mapped)");
+    auto* out = static_cast<volatile K::Hint*>(mem);
+    std::memset(mem, 0, sizeof(K::Hint));
+    Dev<float> W(rw.W.size()), B(NEXP), Q(N), L((size_t) K::TMAX * NEXP);
+    Dev<int> SL(NEXP);
+    Dev<unsigned> CT(1), TG(1);
+    W.put(rw.W), B.put(rw.bias);
+    std::vector<int> slot(NEXP);
+    std::vector<float> ratio(N);
+    unsigned tag = 7;
+    bool same = true, head = true, clear = true;
+    int cold = 0;
+    for (int T : {1, 3, 5, 16, 32})
+        for (int scaled = 0; scaled < 2; ++scaled) {
+            for (int& v : slot) v = g.below(4) ? 1 : -1;
+            for (float& v : ratio) v = scaled ? g.uni(0.5f, 1.5f) : 1.f;
+            Dev<float> X((size_t) T * N);
+            std::vector<float> x((size_t) T * N);
+            for (float& v : x) v = g.normal();
+            X.put(x), Q.put(ratio), SL.put(slot), TG.put(&++tag, 1);
+            K::route_hint({W.p, B.p, SCALE, SL.p}, scaled ? Q.p : nullptr, X.p, L.p, CT.p, TG.p, static_cast<K::Hint*>(mem), 11, T, 0);
+            cu(cudaDeviceSynchronize(), "route_hint");
+            std::map<int, double> sure;
+            for (int t = 0; t < T; ++t) {
+                std::vector<std::pair<double, int>> v;
+                for (int e = 0; e < NEXP; ++e) {
+                    double s = 0;
+                    for (int i = 0; i < N; ++i) s += (double) rw.W[(size_t) e * N + i] * x[(size_t) t * N + i] * ratio[i];
+                    v.push_back({-(std::sqrt(s > 20 ? s : std::log1p(std::exp(s))) + rw.bias[e]), e});
+                }
+                std::partial_sort(v.begin(), v.begin() + TOPK + 1, v.end());
+                for (int k = 0; k < TOPK; ++k)
+                    if (slot[v[k].second] < 0) sure[v[k].second] += v[TOPK].first - v[k].first;
+            }
+            std::vector<std::pair<double, int>> best;
+            for (const auto& [e, m] : sure) best.push_back({-m, e});
+            std::sort(best.begin(), best.end());
+            const int n = std::min<int>((int) best.size(), K::Hint::MOST);
+            head &= out->seq == tag * 64 + 11 && out->layer == 11 && out->n == n;
+            for (int i = 0; i < n && i < out->n; ++i) {
+                const int e = out->expert[i];
+                same &= e == best[i].second || (sure.count(e) && std::fabs(sure[e] + best[i].first) < 1e-4);   // (or level with it)
+            }
+            clear &= CT.get()[0] == 0;
+            cold += n;
+        }
+    check(head, "hints: sequence, layer and count");
+    check(same && cold > 0, "hints: " + std::to_string(cold) + " cold experts in the order of the double sums");
+    check(clear, "hints: the block counter back at zero");
+    cudaFreeHost(mem);
+}
+
 void test_route(Rng& g) {
     std::printf("router (route) and the CPU pool's request\n");
     const RouterW rw = router_w(g);
+    test_hint(g, rw);
     Mailbox mb(64);
     for (int T : ROWS) {
         std::vector<float> x((size_t) T * N);
@@ -1353,7 +1419,7 @@ template <class F> double graph_us(cudaStream_t st, int reps, F body) {
 
 // The launchers one at a time in graphs, at 1 and 16 rows, on the build's widest FF slice: what WP9 starts from. The
 // experts' weights: NS distinct experts behind the 384 ids, each larger than L2, so a job's read comes from DRAM
-void test_speed(Rng& g, const std::vector<Expert>& xs, const Shared& sh, const std::vector<Card>& cards, float* scratch) {
+void test_speed(Rng& g, const std::vector<Expert>& xs, const Shared& sh, const std::vector<Card>& cards, float* scratch, float* scratch_apart, float* scratch_one) {
     std::printf("speed (V100, one launch at a time in a graph; printed, not checked)\n");
     int wide = 0;
     for (size_t c = 0; c < cards.size(); ++c)
@@ -1392,10 +1458,13 @@ void test_speed(Rng& g, const std::vector<Expert>& xs, const Shared& sh, const s
         const unsigned tag = 9;
         TG.put(&tag, 1);
         K::quantize_rows(X.p, N, N, XQ.p, nullptr, nullptr, T, st);
-        const double hc = graph_us(st, 200, [&](cudaStream_t s) {
-            K::hc_boundary(R.p, M.p, K::HcWrite{Y.p, N}, K::HcMix{F.p, S.p, Bs.p}, K::HcRead{Nm.p, X.p, XQ.p, nullptr, nullptr}, nullptr, scratch,
-                           E.p, T, EPS, HC_EPS, s);
-        });
+        const auto boundary_us = [&](float* with) {
+            return graph_us(st, 200, [&](cudaStream_t s) {
+                K::hc_boundary(R.p, M.p, K::HcWrite{Y.p, N}, K::HcMix{F.p, S.p, Bs.p}, K::HcRead{Nm.p, X.p, XQ.p, nullptr, nullptr}, nullptr, with,
+                               E.p, T, EPS, HC_EPS, s);
+            });
+        };
+        const double hc = boundary_us(scratch), hc_apart = boundary_us(scratch_apart), hc_one = boundary_us(scratch_one);
         // the boundary above rewrote x: the router's input is its read, as in a layer
         K::Publish pub;
         pub.base = mb.base, pub.L = mb.L, pub.xq = XQ.p, pub.tag = TG.p, pub.call = 1, pub.layer = 1;
@@ -1413,9 +1482,9 @@ void test_speed(Rng& g, const std::vector<Expert>& xs, const Shared& sh, const s
         const double shx = graph_us(st, 100, [&](cudaStream_t s) { K::shared_expert(cs.gu, cs.dn, ffs, XQ.p, LIM, GU.p, SHQ.p, SO.p, N, T, s); });
         const double ebytes = (double) nj * (2.0 * ffs * (N / 32 * 17) + (double) N * nb * 17);
         const double sbytes = 3.0 * ffs * N * 34.0 / 32;
-        std::printf("  T=%-2d boundary %.1f us; route %.1f us (%.1f us with a quarter cold and the request); FF slice %d: %d experts "
+        std::printf("  T=%-2d boundary %.1f us (in two launches %.1f, one block walking %.1f); route %.1f us (%.1f us with a quarter cold and the request); FF slice %d: %d experts "
                     "%.1f us (%.0f GB/s of weights), shared %.1f us (%.0f GB/s)\n",
-                    T, hc, rt, rtp, ffs, nj, ex, ebytes / ex / 1e3, shx, sbytes / shx / 1e3);
+                    T, hc, hc_apart, hc_one, rt, rtp, ffs, nj, ex, ebytes / ex / 1e3, shx, sbytes / shx / 1e3);
         check(E.get()[0] == 0, "speed T=" + std::to_string(T) + ": no barrier timeout");
     }
     cudaStreamDestroy(st);
@@ -1446,18 +1515,21 @@ int main() {
         std::vector<Expert> xs;
         for (int i = 0; i < NS; ++i) xs.push_back(rand_expert(g));
         const Shared sh = rand_shared(g);
-        Dev<float> scratch(K::hc_scratch_floats(K::TMAX)), scratch_walk(K::hc_scratch_floats(K::TMAX));
+        Dev<float> scratch(K::hc_scratch_floats(K::TMAX)), scratch_walk(K::hc_scratch_floats(K::TMAX)), scratch_apart(K::hc_scratch_floats(K::TMAX));
         K::hc_prepare(scratch.p);
         K::hc_prepare(scratch_walk.p, 37);
+        K::hc_prepare(scratch_apart.p, K::HC_APART);
+        Dev<float> scratch_one(K::hc_scratch_floats(K::TMAX));
+        K::hc_prepare(scratch_one.p, 1);
         test_q8(g);
-        test_hc(g, scratch.p, scratch_walk.p);
+        test_hc(g, scratch.p, scratch_walk.p, scratch_apart.p);
         test_engram(g);
         test_route(g);
         test_experts(g, xs, shapes, cards);
         test_shared(g, sh, shapes, cards);
         test_moe(g, xs, sh, cards);
         test_graph(g, xs, sh, cards, scratch.p);
-        test_speed(g, xs, sh, cards, scratch.p);
+        test_speed(g, xs, sh, cards, scratch.p, scratch_apart.p, scratch_one.p);
         const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
         std::printf("ds41_kern_test: %d checks, %d failed (%.0f s)\n", checks, fails, s);
         if (fails) {

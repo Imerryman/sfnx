@@ -19,6 +19,7 @@
 // What the box cannot show (one NUMA node, mbind or move_pages refused) is printed as NOT CHECKED. Exits 1 after
 // reporting every failure.
 //   bin/cpu_pool_test
+#include <map>
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -42,6 +43,7 @@
 #include "../src/cpu_mailbox.hpp"
 #include "../src/cpu_mx_ref.hpp"
 #include "../src/cpu_pool.hpp"
+#include "../src/ds41_guess.hpp"
 #include "../src/ds41_cold_alloc.hpp"
 #include "../src/ds41_tier_report.hpp"
 #include "../src/ds41_phase_report.hpp"
@@ -323,6 +325,10 @@ Model make_model(const char* name, const ExpertShape& s, float lim, int layers, 
             if (s.gated) rand_mx(x.gate, (size_t) s.ff * s.kb(), r, 118, 123);
             rand_mx(x.up, (size_t) s.ff * s.kb(), r, 118, 123);
             rand_mx(x.down, (size_t) s.n_out * s.nb(), r, 118, 123);
+            // blocks of nothing but the largest value, or the smallest: with the like in x (make_batch), the kernels' largest sums
+            for (auto* m : {&x.gate, &x.up, &x.down})
+                for (size_t b = 0; b * 17 < m->size(); ++b)
+                    if (b % 11 < 2) std::memset(m->data() + b * 17 + 1, b % 11 ? 0x77 : 0xff, 16);
             M.src.push_back(std::move(x));
         }
     }
@@ -513,7 +519,7 @@ TB make_batch(const Model& M, Rng& r, int layer, int T, const std::vector<int>& 
     b.xq.resize((size_t) T * qr);
     for (int t = 0; t < T; ++t) {
         const float sc = xscale * (t % 3 == 2 ? 4.0f : 1.0f);   // some rows past the SwiGLU clamp
-        for (int k = 0; k < M.s.k_in; ++k) b.x[(size_t) t * M.s.k_in + k] = r.normal() * sc;
+        for (int k = 0; k < M.s.k_in; ++k) b.x[(size_t) t * M.s.k_in + k] = (k / 32) % 7 < 2 ? ((k / 32) % 7 ? 0.5f : -0.5f) * sc : r.normal() * sc;
         ref::q81_row(&b.x[(size_t) t * M.s.k_in], M.s.k_in, b.xq.data() + (size_t) t * qr);
     }
     return b;
@@ -617,18 +623,20 @@ void test_batches(const Model& M, NumaArena& A, const std::vector<TB>& bs, const
     const size_t no = (size_t) M.s.n_out;
     const std::string tag = std::string(M.name) + ", " + std::to_string(A.parts()) + " part(s)";
     struct Cfg {
-        int threads, gu_split, dn_rows;
+        int threads, gu_split, dn_rows, pf = 512, mix = 0;
     };
     std::vector<Cfg> cfgs;
     for (int th : thread_counts) cfgs.push_back({th, 0, 0});
     const int mid = thread_counts.size() > 2 ? thread_counts[2] : thread_counts.back();
     for (int sp : {1, 2, 4}) cfgs.push_back({mid, sp, 0});
     for (int dr : {8, 40, M.s.n_out}) cfgs.push_back({mid, 0, dr});
+    cfgs.push_back({mid, 0, 0, 0, 0}), cfgs.push_back({mid, 0, 0, 3000, 2}), cfgs.push_back({mid, 2, 40, 16384, 3}), cfgs.push_back({mid, 1, 0, 2048, 8});
     for (const Cfg& c : cfgs) {
         PoolOpts po;
         po.threads = c.threads;
         po.gu_split = c.gu_split;
         po.dn_rows = c.dn_rows;
+        po.pf = c.pf, po.mix = c.mix;
         po.spin_us = 2000;
         std::unique_ptr<CpuPool> pool;
         try {
@@ -663,7 +671,7 @@ void test_batches(const Model& M, NumaArena& A, const std::vector<TB>& bs, const
         if (!bad)
             ok(tag + ": " + std::to_string(runs) + " runs bit for bit as the reference at " + std::to_string(c.threads) + " threads/part" +
                (c.gu_split ? ", gu_split " + std::to_string(c.gu_split) : "") + (c.dn_rows ? ", dn_rows " + std::to_string(c.dn_rows) : "") +
-               " (entries in 3 orders)");
+               (c.mix ? ", " + std::to_string(c.mix) + " entries taking turns, prefetch " + std::to_string(c.pf) : "") + " (entries in 3 orders)");
     }
 }
 
@@ -805,6 +813,88 @@ void test_back_to_back(const Model& M, NumaArena& A, const std::vector<TB>& bs, 
         if (!bad)
             ok(tag + ": " + std::to_string(runs) + " batches bit for bit, 18 threads a part, workers spinning " + std::to_string(spin) + " us");
     }
+}
+
+// CpuPool::warm: guesses, good, bad and out of range, before and between batches change no bit of them; one left alone reads
+// every byte of its experts and no more
+void test_warm(const Model& M, NumaArena& A, const std::vector<TB>& bs, const std::vector<Out>& want, int rounds) {
+    const size_t no = (size_t) M.s.n_out;
+    const std::string tag = std::string(M.name) + ", " + std::to_string(A.parts()) + " part(s), guesses";
+    PoolOpts po;
+    po.threads = 6;
+    po.spin_us = 5000000;   // a guess wakes no worker that has gone to sleep
+    CpuPool pool(A, po);
+    Rng r(77);
+    int bad = 0;
+    for (int k = 0; k < rounds; ++k) {
+        for (uint32_t g = r.u32() % 4; g-- > 0;) {
+            int slot[10];
+            for (int& s : slot) s = (int) (r.u32() % 12) - 2;   // the layers have eight
+            pool.warm((int) (r.u32() % (uint32_t) (A.layers() + 2)) - 1, slot, 1 + (int) (r.u32() % 10));
+            if (r.u32() % 2) std::this_thread::sleep_for(std::chrono::microseconds(r.u32() % 300));
+        }
+        const size_t i = r.u32() % bs.size();
+        std::vector<int> id(bs[i].ent.size());
+        for (size_t q = 0; q < id.size(); ++q) id[q] = (int) q;
+        std::string why;
+        if (!compare(run_pool(pool, M, bs[i], id), want[i], A.parts(), no, why) && bad++ < 3) fail(tag + ", batch " + std::to_string(k) + ": " + why);
+    }
+    if (!bad) ok(tag + ": " + std::to_string(rounds) + " batches bit for bit among them");
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));   // the last one's readers are back
+    const size_t expert = ((A.has(NumaArena::GATE) ? 2 : 1) * A.unit_bytes(NumaArena::UP) + A.unit_bytes(NumaArena::DOWN)) * (size_t) M.s.nb();
+    for (const std::vector<int>& slots : {std::vector<int>{3}, {5, 1, 4}, {-1, 2, 99}}) {
+        size_t held = 0;
+        for (int s : slots) held += s >= 0 && s < A.slots(0);
+        const uint64_t before = pool.warmed();
+        pool.warm(0, slots.data(), (int) slots.size());
+        for (int w = 0; w < 2000 && pool.warmed() - before < held * expert; ++w) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        if (pool.warmed() - before != held * expert)
+            fail(tag + ": " + std::to_string(pool.warmed() - before) + " bytes read for " + std::to_string(held) + " experts of " + std::to_string(expert));
+    }
+    if (!fails) ok(tag + ": one left alone reads its experts whole");
+}
+
+void test_guess() {
+    using fnx::ds41::ExpertGuess;
+    const auto any = [](int) { return true; };
+    const auto is = [&](const char* what, ExpertGuess& g, uint32_t tag, int layer, int most, const std::vector<int>& want, auto cold) {
+        int e[8];
+        const int n = g.guess(tag, layer, most, e, cold);
+        if (std::vector<int>(e, e + n) != want) fail(std::string("expert guesses: ") + what);
+    };
+    const auto ent = [](int expert, std::vector<int> rows) {
+        MbEnt e{};
+        e.expert = expert;
+        e.n = (int) rows.size();
+        for (size_t k = 0; k < rows.size(); ++k) e.row[k] = (uint8_t) rows[k];
+        return e;
+    };
+    const int before = fails;
+    ExpertGuess g(3, 16, 100, {1.f, 2.f, 0.1f});   // no two scores below are close
+    if (g.fresh()) fail("expert guesses: a window before any");
+    is("nothing seen, something named", g, 5, 1, 4, {}, any);
+    g.window(5, {7, 8, 7});
+    if (g.fresh() != 5 || g.fresh()) fail("expert guesses: a window is new once");
+    const std::vector<MbEnt> a{ent(9, {1}), ent(3, {0, 2})};
+    g.learn(5, 1, a.data(), 2);
+    g.window(6, {7});
+    is("the token's own first, then the last window's", g, 6, 1, 4, {3, 9}, any);
+    is("no more than asked", g, 6, 1, 1, {3}, any);
+    is("one in VRAM", g, 6, 1, 4, {9}, [](int e) { return e != 3; });
+    is("another layer", g, 6, 2, 4, {}, any);
+    const std::vector<MbEnt> b{ent(12, {0})};
+    g.learn(6, 1, b.data(), 1);
+    g.window(7, {8});
+    is("what a token asked for long ago counts", g, 7, 1, 2, {9, 12}, any);
+    g.window(8, {7});
+    is("and what it asks for now replaces it", g, 8, 1, 1, {12}, any);
+    g.restart();
+    is("a window of the Engine before", g, 8, 1, 1, {12}, any);   // from the last request alone
+    g.window(8, {8});
+    is("a tag used again", g, 8, 1, 2, {9, 12}, any);
+    is("layers and tags out of range", g, 0, 3, 4, {}, any);
+    if (fails == before) ok("expert guesses: tokens, the last window, heat, VRAM and restarts");
 }
 
 // part p's worker CPUs as CpuPool::describe() lists them ("... 3 threads, workers on CPUs 18 19 20")
@@ -1298,6 +1388,59 @@ void test_service_trace(int node) {
             cursor.capacity || cursor.oldest || cursor.end || cursor.stats.requests != 1) fail("service trace default off");
         else ok("service trace default off, mailbox answer bit for bit");
     }
+    for (const bool idle : {false, true}) {   // a callback that throws, once the answer is out or between two requests: the card keeps what it got
+        Mem m(layout.bytes());
+        SvcOpts bad = so;
+        std::atomic<int> asked{0};
+        const auto thrower = [&] { ++asked, throw std::runtime_error("no memory for a guess (a test)"); };
+        if (idle) bad.idle = thrower;
+        else bad.after = [&](uint32_t, int, const MbEnt*, int) { thrower(); };
+        MbService svc(pool, {{m.p, layout}}, bad);
+        const FakeDevice dev{layout, m.p};
+        dispatch(dev, 64, small);
+        for (int w = 0; w < 2000 && !asked; ++w) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        const auto* a = layout.resp(m.p, 0);
+        const bool kept = __atomic_load_n(&a->seq, __ATOMIC_ACQUIRE) == 64 && a->err == MB_OK;
+        dispatch(dev, 128, wide);
+        svc.stop();
+        const auto stats = svc.stats();
+        if (!kept || asked != 1 || stats.requests != 2 || stats.aborted) fail(std::string("a service whose callback throws ") + (idle ? "between requests" : "after an answer"));
+        else ok(std::string("a callback that throws ") + (idle ? "between requests" : "after an answer") + ": the answers stand, the next request is served");
+    }
+    // A request that waits for the pool while the service is stopped, or the calls in flight are given up, is refused with that reason and not computed. Each
+    // step waits until the one before it has happened, not for a time a busy machine could outlast: the service has the request and asks for the pool; then
+    // it is told; only then does the pool come free. NEVER ends the wait for what does not come at all.
+    constexpr uint64_t NEVER = 60000000000ull;
+    const auto comes = [&](auto&& it) {
+        for (const uint64_t t0 = now_ns(); !it(); std::this_thread::yield())
+            if (now_ns() - t0 > NEVER) return false;
+        return true;
+    };
+    for (const bool stop : {true, false}) {
+        Mem m(layout.bytes());
+        MbService svc(pool, {{m.p, layout}}, so);
+        const FakeDevice dev{layout, m.p};
+        const uint32_t reason = stop ? uint32_t(MB_ERR_STOP) : 77;   // (77: none that the service would give by itself)
+        std::thread stopper;
+        bool asked = false, told = true;
+        {
+            const auto held = pool.turn();
+            dev.publish(64, small.layer, small.T, small.xq.data(), small.ent.data(), (int) small.ent.size());   // (its answer needs the pool: no waiting for it here)
+            asked = comes([&] { return pool.waiting() > 0; });
+            if (stop) {
+                stopper = std::thread([&] { svc.stop(); });
+                told = comes([&] { return svc.stopping(); });
+            } else svc.abort_pending(reason);
+        }   // (whatever came of it, the pool is free before anybody waits for the service: its thread may stand in line for it)
+        uint32_t err = 0;
+        const auto got = dev.wait(64, NEVER, now_ns, &err);
+        if (stop) stopper.join();
+        const std::string what = std::string("a request that waits for the pool as ") + (stop ? "the service stops" : "the calls in flight are given up");
+        if (!asked || !told) fail(what + (asked ? ": the service was never told" : " never asked for it"));
+        else if (got == FakeDevice::ABORTED && err == reason) ok(what + ": refused, with the reason");
+        else fail(what + (got == FakeDevice::DONE ? " was computed all the same" : got == FakeDevice::TIMEOUT ? " was never answered" : " was refused with reason " + std::to_string(err)));
+    }
     so.trace_calls = 2;
     Mem m0(layout.bytes()), m1(layout.bytes());
     const FakeDevice d0{layout, m0.p}, d1{layout, m1.p};
@@ -1605,6 +1748,101 @@ void test_mailbox(const Model& M, NumaArena& A, const std::vector<TB>& bs, const
 // card with the reason instead of letting it wait, and gives the pool back (a second service over the same pool is the
 // way WP6 could reach this by accident; src/cpu_pool.hpp refuses that at the constructor now, so the hog here is a
 // caller thread)
+// Several windows' batches of one layer as one run: each window's rows against its own batch's
+// reference, bit for bit, whatever it is computed with. The same batch many times over gives an expert more rows than the
+// kernels take at once.
+void test_joint(const Model& M, NumaArena& A, const std::vector<TB>& bs, const std::vector<Out>& want, int rounds) {
+    const std::string tag = std::string(M.name) + ", " + std::to_string(A.parts()) + " part(s), windows together";
+    constexpr int K = 16;
+    const size_t no = (size_t) M.s.n_out, qr = (size_t) M.s.kb() * 36;
+    PoolOpts po;
+    po.threads = 5;
+    po.spin_us = 2000;
+    constexpr int LONG = 100;   // the second round's: a chunk of a bulk read's, most without an entry
+    po.max_batches = LONG;
+    po.max_rows = K * MB_ROWS * 6;
+    po.mix = 2, po.pf = 2048;
+    CpuPool pool(A, po);
+    Rng r(991);
+    Out none;   // a window with no cold expert
+    none.v.assign((size_t) A.parts() * MB_ROWS * no, 0.0f);
+    // the windows of a round: batches of one layer, some of them empty
+    const auto draw = [&](int round, int* k) {
+        std::vector<int> pick;
+        const int layer = bs[(size_t) r.below((int) bs.size())].layer;
+        *k = round == 0 ? K : round == 1 ? LONG : 1 + r.below(K);
+        while ((int) pick.size() < *k) {
+            const int i = r.below((int) bs.size() + 1);
+            if (i == (int) bs.size() || (round == 1 && pick.size() % 9)) pick.push_back(-1);
+            else if (bs[(size_t) i].layer == layer) pick.push_back(i);
+        }
+        return std::make_pair(layer, pick);
+    };
+    int windows = 0, most = 0;
+    for (int round = 0; round < rounds; ++round) {
+        int k = 0;
+        const auto [layer, pick] = draw(round, &k);
+        std::vector<Batch> b((size_t) k);
+        std::vector<Out> got((size_t) k);
+        std::vector<uint32_t> masks((size_t) k);
+        std::map<int, int> rows;   // a distinct expert's
+        for (int i = 0; i < k; ++i) {
+            const TB* t = pick[(size_t) i] < 0 ? nullptr : &bs[(size_t) pick[(size_t) i]];
+            got[(size_t) i].v.resize(none.v.size());
+            for (float& v : got[(size_t) i].v) std::memcpy(&v, &SENTINEL, 4);
+            Batch& w = b[(size_t) i];
+            w.layer = layer, w.lim = M.lim, w.nrows = t ? t->T : 3, w.nent = t ? (int) t->ent.size() : 0;
+            if (t) w.xq = t->xq.data(), w.ent = t->ent.data(), w.slot = t->slot.data();
+            w.xq_row = qr;
+            for (int p = 0; p < A.parts(); ++p) w.out[p] = got[(size_t) i].v.data() + (size_t) p * MB_ROWS * no;
+            w.out_stride = no;
+            if (t) for (const MbEnt& e : t->ent) most = std::max(most, rows[e.expert] += e.n);
+        }
+        CpuPool::Last last;
+        pool.run(b.data(), k, masks.data(), &last);
+        for (int i = 0; i < k; ++i) {
+            std::string why;
+            got[(size_t) i].mask = masks[(size_t) i];
+            if (!compare(got[(size_t) i], pick[(size_t) i] < 0 ? none : want[(size_t) pick[(size_t) i]], A.parts(), no, why))
+                return fail(tag + ": round " + std::to_string(round) + ", window " + std::to_string(i) + " of " + std::to_string(k) + ": " + why);
+        }
+        if (last.experts != (int) rows.size()) return fail(tag + ": " + std::to_string(last.experts) + " experts read, " + std::to_string(rows.size()) + " asked for");
+        windows += k;
+    }
+    ok(tag + ": " + std::to_string(windows) + " windows in " + std::to_string(rounds) + " runs bit for bit, up to " + std::to_string(most) + " rows an expert");
+}
+
+// Turns on the pool: one that goes first waits for the one who has it and for nobody after, however quickly that one asks again.
+void test_turns(NumaArena& A) {
+    PoolOpts po;
+    po.threads = 1;
+    CpuPool pool(A, po);
+    std::atomic<bool> stop{false};
+    std::atomic<long> taken{0};
+    std::thread busy([&] {
+        while (!stop) {
+            const auto t = pool.turn();
+            ++taken;
+            std::this_thread::sleep_for(std::chrono::microseconds(300));
+        }
+    });
+    while (!taken) std::this_thread::yield();
+    long most = 0;
+    for (int i = 0; i < 50; ++i) {
+        std::this_thread::sleep_for(std::chrono::microseconds(500));
+        const long before = taken;
+        const auto t = pool.turn(true);
+        most = std::max(most, taken - before);
+    }
+    const long then = taken;
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    const bool on = taken > then;
+    stop = true;
+    busy.join();
+    if (most > 1 || !on) return fail("a turn that goes first waited for " + std::to_string(most) + " others" + (on ? "" : ", and the other never had another"));
+    ok("turns on the pool: 50 that go first, each after one other at most");
+}
+
 void test_pool_busy(const Model& M, NumaArena& A, const std::vector<TB>& bs, const std::vector<Out>& want) {
     const size_t no = (size_t) M.s.n_out;
     const std::string tag = std::string(M.name) + ", the pool held busy";
@@ -1794,6 +2032,17 @@ int main(int argc, char** argv) {
             test_pack8(node, ExpertShape{5120, 2304, 5120, 384});
             return fails ? 1 : 0;
         }
+        if (argc == 2 && std::strcmp(argv[1], "--warm") == 0) {
+            test_guess();
+            const Model m = make_model("DeepSeek 5120-2304-5120", ExpertShape{5120, 2304, 5120, 384}, 10.0f, 2, 8, 11);
+            const auto bs = batches(m, 21);
+            const auto A = make_arena(m, std::vector<int>(2, node));
+            std::vector<Out> want;
+            for (const TB& b : bs) want.push_back(reference(m, *A, b));
+            test_warm(m, *A, bs, want, 150);
+            test_joint(m, *A, bs, want, 40);
+            return fails ? 1 : 0;
+        }
         test_paced_touch(node);
         if (argc == 2 && std::strcmp(argv[1], "--paced-touch") == 0) return fails ? 1 : 0;
         test_kernels();
@@ -1833,6 +2082,9 @@ int main(int argc, char** argv) {
                 test_pool_cpus(*M, *A, bs, want);   // PoolOpts::cpus and caller_cpu, the knobs WP6 pins by hand
                 if (parts == 2)   // DeepSeek's too: its job counts are ~10x Nano's, so a far wider stall for the handoff race
                     test_back_to_back(*M, *A, bs, want, M == &mds ? 200 : 600);
+                if (parts == 2) test_warm(*M, *A, bs, want, M == &mds ? 100 : 300);
+                test_joint(*M, *A, bs, want, M == &mds ? 20 : 100);
+                if (M == &mds) test_turns(*A);
                 if (parts == 2) {
                     std::vector<Out> got;
                     {

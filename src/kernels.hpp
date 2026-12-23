@@ -9,6 +9,7 @@
 #include <stdexcept>
 #include <string>
 
+#include "big_job.hpp"
 #include "model.hpp"
 #include "rope.hpp"  // Rope, rope_pos, rope_unit_freq
 
@@ -20,15 +21,6 @@ struct Job {
     int n;              // rows of the job
     int y[MAXT];        // activation rows (q8_1)
     int out[MAXT];      // output rows
-};
-
-// the prompt path's expert jobs: up to PF_JOB rows of one expert
-constexpr int PF_JOB = 64;
-struct BigJob {
-    int w;
-    int n;
-    int y[PF_JOB];
-    int out[PF_JOB];
 };
 
 constexpr size_t q8_1_bytes(int n) { return (size_t) (n / 32) * 36; }
@@ -147,11 +139,10 @@ __host__ __device__ inline int kv_local_block(int j) { return j / NCARD; }
 // Flash-Next's, for the attention kernels of kernels.cu a 27B build compiles and never launches
 constexpr int KVP_BLOCKS = 48, KVP_POS = S27_PP, KVP_SLOTS = 13;
 #elif FNX_NANO || FNX_DS41
-// Nano and ds41 use 256-position logical pages in the shared accounting. Nano's pages hold its MQA blocks and draft
-// block (nano_kernels.hpp's NANO_PP); ds41's packed pages are described by ds41_attn.hpp. Nano's page
-// arithmetic (batch.cpp, sfnx) counts. The blocks and slots here are Flash-Next's, for the attention kernels of
-// kernels.cu a Nano build compiles and never launches
-constexpr int KVP_BLOCKS = 48, KVP_POS = 256, KVP_SLOTS = NL / 4 + 1;
+// Nano's pages hold 256 positions, its MQA blocks and draft block (nano_kernels.hpp's NANO_PP). A page of ds41's holds 512: one
+// packed page (ds41_attn.hpp, 256 rows) of a source that pools two positions a row, two of one that keeps a row a position. The
+// blocks and slots here are Flash-Next's, for the attention kernels of kernels.cu these builds compile and never launch
+constexpr int KVP_BLOCKS = 48, KVP_POS = FNX_DS41 ? 512 : 256, KVP_SLOTS = NL / 4 + 1;
 #else
 // slots: the attention layers (every fourth, is_attn) + the draft layer: Flash-Next's 13, the 35B's 11
 constexpr int KVP_BLOCKS = 48, KVP_POS = 192, KVP_SLOTS = NL / 4 + 1;

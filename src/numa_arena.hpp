@@ -51,6 +51,9 @@ struct AllocOpts {
     int touch_threads = 0;    // first-touch threads on the node's CPUs (0: one a core, at most 16)
     bool paced_parts = false; // NumaArena only: one pinned helper alternates parts in 64 MiB steps
     bool pack8 = false;       // NumaArena only, frozen CPU experts
+    // Take the pages from the node alone (MPOL_BIND), where it can spare them: the kernel then drops the node's page
+    // cache for them. Preferred, it takes the other node's memory while this one's is full of cache.
+    bool bind = false;
 };
 struct NodeMem {
     void* p = nullptr;
@@ -58,7 +61,8 @@ struct NodeMem {
     int node = -1;
     bool hugetlb = false;    // explicit 2 MB pages
     bool thp = false;        // MADV_HUGEPAGE accepted
-    bool mbind = false;      // mbind(MPOL_PREFERRED) accepted; else the first touch alone placed the pages
+    bool mbind = false;      // mbind accepted; else the first touch alone placed the pages
+    bool bound = false;      // and it was MPOL_BIND, not MPOL_PREFERRED
     std::string mbind_err;   // why not
 };
 // `bytes` of zeroed memory on NUMA node `node`, placed as the header says; throws when it cannot be mapped or the
@@ -141,9 +145,9 @@ public:
     void fill(int l, int s, const void* gate, const void* up, const void* down);
     void fill_part(int p, int l, int s, const void* gate, const void* up, const void* down);
 
-    // which expert each cold slot holds: -1 none. The pool reads it for each request, so a layer's table may change
-    // only while no request of that layer is in flight (between windows, as the tier flips the cards' tables)
-    int slot_of(int l, int e) const { return slot_of_[(size_t) l][(size_t) e]; }
+    // which expert each cold slot holds: -1 none. The pool reads it for each request, so an expert's entry may change only
+    // while no request can name that expert; other entries of the layer may be read meanwhile
+    int slot_of(int l, int e) const { return __atomic_load_n(&slot_of_[(size_t) l][(size_t) e], __ATOMIC_ACQUIRE); }
     int expert_of(int l, int s) const { return expert_of_[(size_t) l][(size_t) s]; }
     void set_slot(int l, int e, int s);   // s -1 clears; throws when s holds another expert
 

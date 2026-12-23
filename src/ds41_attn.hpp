@@ -6,6 +6,7 @@
 
 namespace fnx::ds41_attn {
 constexpr int HD = 512, ID = 128, TOP = 512, CAND = 2048, PAGE = 256, SPLIT = 8;
+constexpr int PARTS = 10;   // the splits a query's part of attention() has room for: SPLIT, or the fast kernels' 2 + 8
 // E2M1 nibbles (adjacent even/odd values), followed by unsigned scale codes.
 struct Compressed {
     uint8_t code[256], scale[32];
@@ -33,6 +34,13 @@ struct Row {
 enum class Grid { WindowFP8, CompressedFP4, IndexFP4 };
 // Allocate everything and call init() on EACH device before graph capture.
 void init();
+// FNX_DS41_ATTN_FAST: round, output_input, the three stores, index_scores and both attentions launch the kernels of
+// ds41_attn_fast.cuh from here on, the trunk's and DSpark's alike. Before any capture: a graph keeps the kernels it was
+// captured with.
+void set_fast(bool on);
+bool fast();
+void set_mma(bool on);   // FNX_DS41_ATTN_MMA, on top of FNX_DS41_ATTN_FAST: attention() by the tensor cores, its rows and the stored ones as fp16
+void set_pick(bool on);   // FNX_DS41_TOP_FAST: top launches the kernels of ds41_pick.cuh, for the same answer
 // F32 row-major weight interfaces: WP9 may instead use WP7's quantized GEMMs,
 // then rms/rope/round below. b is the card's consecutive output groups.
 void linear(const float* x, const float* w, float* y, int in, int out, int rows, cudaStream_t);
@@ -58,8 +66,10 @@ void key_store(const float* key, const Row*, int ratio, int T, cudaStream_t);
 void index_scores(const float* qi, const float* weights, const Row*, int ratio, const int* entries, const int* counts,
                   float* scores, int stride, int T, cudaStream_t, bool warp = false, bool grid = false);
 // Top min(k,visible finite-or-positive-infinite scores), ties lower GLOBAL id;
-// output [T][k] in global position order, padded -1. n[T] <= stride.
-void top(const float* scores, const int* ids, const int* n, int stride, int k, int* selected, int T, cudaStream_t, bool prefix = false);
+// output [T][k] in global position order, padded -1. n[T] <= stride. scratch: PICK_SCRATCH bytes a query, or null; with set_pick
+// and without ids, a list past 8,192 rows is thinned there first.
+constexpr size_t PICK_SCRATCH = size_t(1) << 16;
+void top(const float* scores, const int* ids, const int* n, int stride, int k, int* selected, int T, cudaStream_t, bool prefix = false, void* scratch = nullptr);
 // Layer 20: block maxima, newest visible block forced +inf; scratch [T][blocks].
 // need(): the caller sizes blocks >= ceil(max visible/8). pos is device-side, so nothing
 // here can check it: a smaller list is clamped to blocks (nb[T] = blocks, the newest
@@ -72,12 +82,15 @@ void candidate_scores(const float* scores, const Row*, float* blockscores, int* 
 // padding, including those outside that prefix, are still written as -1.
 void candidate_expand(const int* blocks, const Row*, int* entries, int* counts, int T, cudaStream_t, bool trim = false);
 constexpr size_t part_floats(int T, int groups) {
-    return size_t(T) * groups * 8 * SPLIT * (HD + 2);
+    return size_t(T) * groups * 8 * PARTS * (HD + 2);
 }
 // q/out [T][groups*8][512], sinks [groups*8], selected [T][512] padded -1.
 // ratio=0 ignores compressed data. part holds part_floats(T,groups).
 void attention(const float* q, const float* sinks, const Row*, int ring_slots, int ratio, const int* selected,
                float* part, float* out, int groups, int T, cudaStream_t, bool tree = false);
+// The same for many rows at once (a prompt read in bulk), a block a query and 16 of its heads: no partial sums, and past some 80 rows
+// eight times as fast. q and the stored rows as fp16.
+void attention_many(const float* q, const float* sinks, const Row*, int slots, int ratio, const int* picks, float* out, int heads, int T, cudaStream_t);
 // ds41 WP11 (DSpark, SPEC 10.4): window-only attention where each row's pos is its lane's last main position and the
 // ring also holds the lane's block rows at pos + 1 .. pos + ahead: every row attends to ring positions
 // max(0, pos - 127) .. pos + ahead (the block's rows unmasked) and its head's sink. part as attention()'s.

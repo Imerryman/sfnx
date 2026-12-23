@@ -30,19 +30,32 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cmath>
+#include <csignal>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <functional>
+#include <future>
 #include <map>
+#include <mutex>
 #include <random>
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <unistd.h>
 #include <vector>
+
+namespace fnx {
+static std::function<void(const char*)> at_step;   // a check's look into a recording, from the thread that records: after each step below has gone well
+void ck(cudaError_t e, const char* what) {   // (engine_common.cu's: GraphCapture has each of its steps checked by it, graph_capture.hpp)
+    if (e != cudaSuccess) throw std::runtime_error(std::string(what) + ": " + cudaGetErrorString(e));
+    if (at_step) at_step(what);
+}
+}  // namespace fnx
 
 namespace {
 
@@ -160,6 +173,7 @@ __global__ void hold_target(unsigned* flags, unsigned long long cycles) {
     while (!atomicAdd(flags + 1, 0u) && clock64() - start < cycles) __nanosleep(1024);
 }
 
+__global__ void count_launch(int* launches) { ++*launches; }
 __global__ void release_target(unsigned* flags) {
     atomicExch(flags + 1, 1u);
 }
@@ -284,6 +298,130 @@ void test_placement(int owner, int head) {
             direct.seed(count);
         }
         cu(cudaStreamSynchronize(owner_stream), "direct seed");
+        {
+            // The draft on the taps' own card, seeded from buffers that are not the source's, as a bulk read's are. In the source's lie another lane's rows.
+            K::DsBlockSource local(w, owner, 6, owner_stream);
+            local.attach_taps(owner, owner_stream);
+            Dev<float> from(T * K::DS_TAP_W);
+            Dev<K::DsSeedRow> which(T);
+            const std::vector<float> others(size_t(T) * K::DS_TAP_W, 7.f / 64);
+            cu(cudaMemcpy(local.taps, others.data(), others.size() * 4, cudaMemcpyHostToDevice), "another lane's taps");
+            cu(cudaMemcpy(local.seed_rows, ids.data(), T * sizeof(K::DsSeedRow), cudaMemcpyHostToDevice), "another window's rows");
+            for (int window = 0; window < 2; ++window) {
+                const int count = window ? 6 : T;
+                cu(cudaMemcpy(from.p, values.data() + window * T * K::DS_TAP_W, size_t(count) * K::DS_TAP_W * 4, cudaMemcpyHostToDevice), "a read's taps");
+                cu(cudaMemcpy(which.p, ids.data() + window * T, count * sizeof(K::DsSeedRow), cudaMemcpyHostToDevice), "a read's rows");
+                local.seed_from_trunk(count, from.p, which.p);
+                local.join_seed();
+                cu(cudaStreamSynchronize(owner_stream), "local seed");
+            }
+            bool same = true;
+            for (int lane = 0; lane < 6; ++lane) same = same && read_lane(local, lane) == read_lane(direct, lane);
+            check(same, "a draft on the taps' own card is seeded from the buffers it is given");
+        }
+        // The first draft for a number of lanes records its graph on that stream. Whoever else launches there, as a bulk read does, holds a lock meanwhile:
+        // a launch that slipped in would be in the graph and run again with every draft, or break the recording.
+        Dev<int> launches(1);
+        const auto ran = [&] {
+            int n = 0;
+            cu(cudaStreamSynchronize(owner_stream), "the owner's stream");
+            cu(cudaMemcpy(&n, launches.p, sizeof n, cudaMemcpyDeviceToHost), "launches that ran");
+            return n;
+        };
+        std::mutex turn;
+        const auto shares_its_stream = [&](K::DsBlockSource& source) {
+            source.attach_taps(owner, owner_stream);
+            source.exclusive([&] { return std::unique_lock<std::mutex>(turn); });
+            const auto [to, bytes] = source.lane_state(5);
+            cu(cudaMemcpy(to, direct.lane_state(5).first, bytes, cudaMemcpyDeviceToDevice), "a seeded lane");
+        };
+        const std::vector<fnx::BlockRequest> one{{5, 266, 0}};
+        // What a draft goes through that records its graph and installs it. Without room for the graph it ends after the second, and goes on without one.
+        const std::vector<std::string> recorded{"begin capture", "end capture", "instantiate", "graph destroy"};
+        struct Look {
+            explicit Look(std::function<void(const char*)> f) { fnx::at_step = std::move(f); }
+            ~Look() { fnx::at_step = nullptr; }
+        };
+        bool locked = false;
+        {
+            // For certain, whichever thread runs when: the recording stands still at each of its steps while another thread asks for the lock.
+            K::DsBlockSource source(w, owner, 6, owner_stream);
+            shares_its_stream(source);
+            const auto anybodys = [&] {
+                return std::async(std::launch::async, [&] { return std::unique_lock<std::mutex>(turn, std::try_to_lock).owns_lock(); }).get();
+            };
+            std::vector<std::string> steps;
+            size_t refused = 0;
+            const Look look([&](const char* step) { steps.push_back(step), refused += !anybodys(); });
+            check(anybodys(), "another thread gets the lock before a draft");
+            source.draft(one);
+            locked = check(!steps.empty() && refused == steps.size(), "another thread is refused the lock while a draft is recorded, from its beginning to its end");
+            check(steps == recorded, "that draft's graph is installed");
+            check(anybodys(), "another thread gets the lock after a draft");
+            steps.clear();
+            source.draft(one);
+            check(steps.empty(), "the next draft replays it");
+            source.record();   // (as at the load: those for the other numbers of lanes)
+            locked = check(steps.size() == 5 * recorded.size() && refused == recorded.size() + steps.size(), "nor does it get the lock while they are recorded ahead") && locked;
+        }
+        if (locked) {   // (without the lock two threads would launch into one recording, which CUDA does not survive)
+            // And as it happens: another thread launches all the time.
+            K::DsBlockSource source(w, owner, 6, owner_stream);
+            shares_its_stream(source);
+            launches.put(std::vector<int>{0});
+            cu(cudaDeviceSynchronize(), "the count's zero");
+            std::vector<std::string> steps;
+            const Look look([&](const char* step) { steps.push_back(step); });
+            std::atomic<bool> stop{false};
+            std::atomic<int> launched{0}, error{cudaSuccess};   // error: what ended the other thread's launches
+            std::string threw;
+            {
+                std::thread other([&] {
+                    const auto fine = [&](cudaError_t e) { return e == cudaSuccess || (error = e, false); };
+                    for (bool on = fine(cudaSetDevice(owner)); on && !stop;) {
+                        std::lock_guard<std::mutex> mine(turn);
+                        count_launch<<<1, 1, 0, owner_stream>>>(launches.p);
+                        on = fine(cudaGetLastError());
+                        launched += on;
+                    }
+                });
+                struct Joined {   // (whatever the draft throws, nobody leaves before the other thread has)
+                    std::atomic<bool>& stop;
+                    std::thread& t;
+                    ~Joined() { stop = true, t.join(); }
+                } joined{stop, other};
+                while (launched < 200 && error == cudaSuccess) std::this_thread::yield();
+                try {
+                    source.draft(one);
+                } catch (const std::exception& e) {
+                    threw = e.what();
+                }
+            }
+            if (!threw.empty()) std::printf("  a draft beside another's launches threw: %s\n", threw.c_str());
+            if (error != cudaSuccess) std::printf("  another's launches ended: %s\n", cudaGetErrorString(cudaError_t(error.load())));
+            check(threw.empty() && error == cudaSuccess, "a draft is recorded beside another's launches, and they go on");
+            check(steps == recorded, "its graph is installed");
+            const int before = ran();
+            if (threw.empty()) source.draft(one), source.draft(one);
+            const int after = ran();
+            std::printf("  another's launches: %d made, %d ran by the end of the first draft, %d after two more\n", launched.load(), before, after);
+            check(before == launched && after == before, "none of them is in the draft's graph");
+        }
+        {
+            // That it would show if one were: a launch on a stream that records is in the graph, and runs with every replay.
+            launches.put(std::vector<int>{0});
+            cu(cudaDeviceSynchronize(), "the count's zero");
+            cudaGraph_t graph = nullptr;
+            cudaGraphExec_t exec = nullptr;
+            cu(cudaStreamBeginCapture(owner_stream, cudaStreamCaptureModeThreadLocal), "begin a recording");
+            count_launch<<<1, 1, 0, owner_stream>>>(launches.p);
+            cu(cudaStreamEndCapture(owner_stream, &graph), "end a recording");
+            cu(cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0), "instantiate a recording");
+            check(ran() == 0, "a launch that is recorded does not run by itself");
+            for (int i = 0; i < 2; ++i) cu(cudaGraphLaunch(exec, owner_stream), "replay a recording");
+            check(ran() == 2, "and runs with each replay");
+            cu(cudaGraphExecDestroy(exec), "free a recording"), cu(cudaGraphDestroy(graph), "free a recording's definition");
+        }
 
         // The owner's trunk stream is itself being captured. It must remain independent of the head graph.
         cu(cudaStreamBeginCapture(owner_stream, cudaStreamCaptureModeRelaxed), "begin owner capture");
@@ -1259,11 +1397,25 @@ void part3(const std::string& path, const K::DsparkW& gw, const P::Weights& w, C
                 total, prefix, total, wide);
 }
 
+// A CUDA call that never comes back would keep the cards from everybody: the process ends by itself then.
+void ends_within(unsigned seconds) {
+    std::signal(SIGALRM, [](int) {
+        static const char line[] = "FAIL: ds41_dspark_test has not ended in time, a CUDA call may be stuck\n";
+        const auto told = write(STDOUT_FILENO, line, sizeof line - 1);
+        (void) told;
+        _exit(1);
+    });
+    alarm(seconds);
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
+    std::setvbuf(stdout, nullptr, _IOLBF, 0);   // (a failed check's line is out before CUDA may crash)
+    const bool placement = argc == 4 && std::string(argv[1]) == "--placement";
+    ends_within(placement ? 120 : 3600);        // (the placement takes 4 s)
     try {
-        if (argc == 4 && std::string(argv[1]) == "--placement") {
+        if (placement) {
             test_placement(std::stoi(argv[2]), std::stoi(argv[3]));
             std::printf("ds41_dspark_test placement: %d checks, %d failed\n", checks, fails);
             return fails != 0;

@@ -314,6 +314,7 @@ std::vector<BatchDecoder::Emitted> BatchDecoder::settle_rows(const Pending& pw, 
     const auto td = std::chrono::steady_clock::now();
     last_calls = 0;
     draft_next(lanes, going, r0, got, limit);
+    e_.start_next();
     last_draft_ms = ms_since(td);
     e_.use_lane(was);
     last_ms = ms_since(t0);
@@ -333,6 +334,7 @@ void BatchDecoder::draft_next(const std::vector<BatchLane*>& lanes, const std::v
         std::vector<int> ids,anchors;
         for(int i:going){ids.push_back(lanes[i]->lane);anchors.push_back(lanes[i]->ctx.back());}
         blocks=e_.draft_block(ids,anchors);++last_calls;
+        e_.start_next();   // (nothing below runs on the cards)
         if(blocks.size()!=going.size())throw std::runtime_error("block source: missing lane");
     }
     const float confidence=float(env_num("FNX_BLOCK_CONF",0.7));
@@ -385,7 +387,7 @@ void BatchDecoder::draft_next(const std::vector<BatchLane*>& lanes, const std::v
         std::vector<int> ids;
         for (int i : going) ids.push_back(lanes[(size_t) i]->lane);
         const std::vector<std::vector<int>> held = e_.held_layouts(ids);
-        plan = choose_rows(offers, MAXT, base, cost_, held, capture_ms_ / horizon_);
+        plan = choose_rows(offers, MAXT, base, cost_, held, e_.graphs_by_rows() ? 0.0 : capture_ms_ / horizon_);
         // what the plan would be with captures free: the same one blocked by the capture's charge SWITCH_AFTER windows
         // in a row is a lasting preference (the first windows' priors can hold a layout that never pays), so it goes in
         // and the capture is paid once
