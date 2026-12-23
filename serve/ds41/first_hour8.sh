@@ -6,9 +6,9 @@
 #                                                          then the second socket's four copying to each other (4 min)
 #   first_hour8.sh kernels BUILD8                          every kernel test, the ring sums on both sockets' four (2 min)
 #   first_hour8.sh load BUILD8 CUT                         the server: two questions (8 min)
-#   first_hour8.sh cuts BUILD8 [CUT...]                    22, 20, 20, 22: the turns of one agent and of two as it would serve, a short read every 4 s beside a writer, two long
-#                                                          reads; then all of them beside each other (10 min a load). What counts is finished turns and their tails (19 in 20
-#                                                          within), not what two writers make. 23 only if stage 0 is the full one: it waits for the other least
+#   first_hour8.sh cuts BUILD8 [CUT...]                    20, 22, 22, 20, a load each, with the profile FROM: two and three agents at work for five minutes each, a long read alone and one beside two agents, the
+#                                                          experts on the cards, free memory (17 min a load). Turns an hour at equal work decide: another cut than 20 has to bring 3%
+#                                                          and more than two loads of one cut differ by, and nothing else may get clearly worse (first word, long reads, free memory)
 #   first_hour8.sh turns BUILD8 CUT [VAR=...]              those turns with another setting: FNX_DS41_ADAPT_BACKED=100, once the box has 202 GB for it (10 min)
 #   first_hour8.sh writers BUILD8 CUT                      only writing, one and two, with the phase counters: the planner's prices for this cut (row_prices.py, 10 min)
 #   first_hour8.sh candidate BUILD8 CUT [VAR=...]          the server as it would serve: every phase, then the captured sessions with whole replies (30 min)
@@ -120,6 +120,7 @@ turns() {   # turns BUILD CUT [VAR=...]
 
 judge() { (cd "$here" && PYTHONDONTWRITEBYTECODE=1 python3 agent_arms.py "$@"); }   # LABEL=RUN[,RUN]...: turns an hour at equal work against the first; 7: not decided
 beside() { (cd "$here" && PYTHONDONTWRITEBYTECODE=1 python3 agent_table.py "$@"); }
+facts() { (cd "$here" && PYTHONDONTWRITEBYTECODE=1 python3 run_facts.py "$@"); }   # long reads, experts on the cards, free memory, the cards' use
 # shellcheck disable=SC2086   # (a pattern on purpose)
 newest() { ls -td "$BASE"/runs/*-$1 2> /dev/null | head -"$2" | tac; }   # the last so many runs of a kind, the oldest first
 
@@ -163,11 +164,12 @@ case ${1:-} in
     accept) export BASE LOCK IMAGE KNOWN; [[ ${LOCKED:-} ]] && accept "$2" || LOCKED=1 flock -w 7200 "$LOCK" "$0" accept "$2";;
     kernels) held kernels8 "$2" 400 kernels.sh 23;;
     load) held load8 "$2" 900 load8.sh "${3:-22}" "${@:4}";;
-    cuts) list=("${@:3}"); (( ${#list[@]} )) || list=(22 20 20 22)
-        for cut in "${list[@]}"; do turns "$2" "$cut" || exit; done
-        mapfile -t runs < <(newest "turns$N-*" "${#list[@]}"); beside "${runs[@]}"
+    cuts) list=("${@:3}"); (( ${#list[@]} )) || list=(20 22 22 20)
+        profile "${FROM:-1024}"
+        for cut in "${list[@]}"; do held "cut$N-$cut" "$2" 1700 std_agents.sh "$cut" "LABEL=cut$cut" "PHASES=open-a open-b two beside three" "ARGS=--turns ${TURNS:-22}" POOL="$POOL" "${how[@]}" "SET=$set" || exit; done
+        mapfile -t runs < <(newest "cut$N-*" "${#list[@]}"); beside "${runs[@]}"; facts "${runs[@]}"
         declare -A of; for k in "${!list[@]}"; do of[${list[k]}]+=",${runs[k]}"; done; sides=(); for cut in $(printf '%s\n' "${list[@]}" | awk '!s[$0]++'); do sides+=("cut$cut=${of[$cut]#,}"); done
-        judge --phases one-a,two "${sides[@]}";;
+        judge --phases two,three "${sides[@]}";;
     writers) held "writers8-$3" "$2" 1000 writers8.sh "$3";;
     turns) turns "${@:2}";;
     candidate) profile "${FROM:-1024}"; held "candidate$N-${3:-22}" "$2" 3000 candidate.sh "${3:-22}" LABEL=eight "POOL=$POOL" "${clean[@]}" "${@:4}";;
