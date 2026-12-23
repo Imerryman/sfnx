@@ -862,9 +862,10 @@ void first_window() {
         Engine engine(model, 64, 5);
         BatchDecoder dec(engine, 5, 0, {eos}, BatchDrafts::block);
         BatchLane lane;
+        engine.use_lane(2), engine.prefill({40, 41}, 100);   // its prompt but for the last token
         engine.use_lane(1);
-        dec.join(lane, 2, {}, {}, {100}, first);
-        require(engine.lane() == 1 && lane.lane == 2 && lane.ctx == std::vector<int>{100}, "a lane that joins leaves the current one");
+        dec.join(lane, 2, {}, {}, {40, 41, 100}, first);
+        require(engine.lane() == 1 && lane.lane == 2 && lane.ctx == std::vector<int>({40, 41, 100}), "a lane that joins leaves the current one");
         std::vector<int> made;
         dec.window({&lane}, {6}, [&](int, int t) { made.push_back(t); });
         if (first > 1) require(dec.last_rows == 6 && lane.accepted == 5 && made == std::vector<int>({101, 102, 103, 104, 105, 106}), "the first window has drafts");
