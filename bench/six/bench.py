@@ -351,6 +351,19 @@ def t_turn(e):
         yield f"turn/{n}", dict(ttft_ms=r["ttft_ms"], prompt_ms=r["prompt_ms"], read=r["prompt"] - r["reused"], reused=r["reused"]), [r["tokens"]]
 
 
+def t_reads(e):
+    """The same by how much a turn adds, 16 to 800 tokens (a coding agent's median is about 200): what each waits for its first
+    token, and the read's part of it."""
+    ids = cut(20000, 500, "long114")
+    r = e.solo(ids, 40, ckpt=1)
+    text = prompt("long164")
+    for k, n in enumerate((16, 48, 100, 200, 400, 800) * 3):
+        said = r["tokens"] if r["tokens"][-1] == TAIL[0] else r["tokens"] + TAIL[:1]
+        ids = ids + said + TAIL[1:2] + USER + text[20000 + 1000 * k:][:n] + TAIL
+        r = e.solo(ids, 16, ckpt=1)
+        yield f"reads/{n}", dict(ttft_ms=r["ttft_ms"], prompt_ms=r["prompt_ms"], read=r["prompt"] - r["reused"]), [r["tokens"]]
+
+
 def t_swap(e):
     """Three conversations started together, each on its own lane, then taking turns one request at a time, 200 tokens each."""
     ids = [cut(6000, 1000 + 9000 * k) for k in range(3)]
@@ -767,7 +780,7 @@ def summary(order):
     """The medians, a column a layout; then whether the greedy answers are the first layout's."""
     rows = [json.loads(x) for x in (OUT / "results.jsonl").read_text().splitlines()]
     names = list(dict.fromkeys(x.partition(":")[0] for x in order))
-    show = (("solo/", "tps"), ("seeds/", "tps"), ("short/", "ttft_ms"), ("turn/", "ttft_ms"), ("swap/", "tps"), ("swap/", "ttft_ms"), ("switch/", "ttft_ms"), ("panel/", "score"), ("lanes/", "every_tps"), ("lanes/", "overall_tps"), ("deep/", "tps"), ("deep/", "every_tps"), ("long/", "read_tps"), ("long/", "ttft_ms"),
+    show = (("solo/", "tps"), ("seeds/", "tps"), ("short/", "ttft_ms"), ("turn/", "ttft_ms"), ("reads/", "ttft_ms"), ("swap/", "tps"), ("swap/", "ttft_ms"), ("switch/", "ttft_ms"), ("panel/", "score"), ("lanes/", "every_tps"), ("lanes/", "overall_tps"), ("deep/", "tps"), ("deep/", "every_tps"), ("long/", "read_tps"), ("long/", "ttft_ms"),
             ("long/", "lane_tps_during"))
     print("\n%-28s" % "median (runs)" + "".join("%20s" % n for n in names))
     for test in dict.fromkeys(r["test"] for r in rows):
