@@ -487,6 +487,10 @@ class SlotLost(RuntimeError):
 SLOT_GONE = object()
 
 
+class EngineReplaced(Exception):
+    """Another engine is up and nothing of this request was sent to the one before it: it takes its place there anew."""
+
+
 class EngineStarting(RuntimeError):
     """The engine is (re)starting and has not said READY yet (#344): no context size to plan a request with - a 503,
     not a 400 about the prompt."""
@@ -1413,9 +1417,10 @@ class StrataEngine:
 
     YIELDS_MAX = 2   # #656: how often one request's prompt read gives way to a shorter waiting one
 
-    def _take_control(self, cancel, plen: int, after_epoch: int | None = None):
-        """Waits for the control lines (one prompt read at a time), yielding None heartbeats; False when cancelled.
-        `after_epoch`: a request whose read gave way lets the requests waiting then go first."""
+    def _take_control(self, cancel, plen: int, after_epoch: int | None = None, run=None):
+        """Waits for the control lines (one prompt read at a time), yielding None heartbeats.  -> the engine process they
+        are of; None when cancelled.  `after_epoch`: a request whose read gave way lets the requests waiting then go first.
+        `run`: the process that has had something of this request; it ends with that one.  None: any process will do."""
         entry = [plen]                                  # its prompt length (_shorter_waiting)
         with self.slot_cv:
             self.waiting += 1
@@ -1423,6 +1428,8 @@ class StrataEngine:
         beat = time.monotonic()
         try:
             while True:
+                if run is not None and self._gone(run):
+                    raise self._died(run)
                 if not self.alive() and not getattr(self, "starting", False):
                     # #1012: the engine is gone and nobody is starting it again: this request was not sent, so it
                     # ends now (a clean 503) instead of waiting for control lines nothing will answer on.  While a
@@ -1431,7 +1438,7 @@ class StrataEngine:
                 with self.slot_cv:
                     turn = after_epoch is None or self.ctl_epoch > after_epoch or self.waiting <= 1
                 if turn and self.ctl.acquire(timeout=0.5):
-                    if self.alive():
+                    if self.alive() and run in (None, self.run):
                         break
                     self.ctl.release()                  # it died (or is being restarted) while this one was getting
                     turn = False                        # the lines: not the engine this request was meant for
@@ -1439,7 +1446,7 @@ class StrataEngine:
                     with self.slot_cv:
                         self.slot_cv.wait(timeout=0.5)
                 if cancel.is_set():
-                    return False
+                    return None
                 if time.monotonic() - beat >= 10.0:     # a heartbeat every 10 s, as the engine's own wait
                     beat = time.monotonic()
                     yield None
@@ -1451,7 +1458,7 @@ class StrataEngine:
         with self.slot_cv:
             self.ctl_epoch += 1
             self.slot_cv.notify_all()
-        return True
+        return self.run
 
     def _died_before(self) -> EngineDied:
         """For a request the engine never got: it ended while this one waited."""
@@ -1505,8 +1512,8 @@ class StrataEngine:
         with a much shorter prompt (#656: `BYIELD <slot>`; the part read waits in a slot and the read goes on after).
         A consumer that stops early leaves the engine in step: the solo request is STOPped and read to its DONE, an
         admission to its BADM, a slot is BSTOPped and freed at its BDONE.
-        `run`: the engine process whose control lines it took last.  Its lines, its slots and every command go by that
-        one: the consumer may resume this, or end it, after another process has taken its place."""
+        `run`: the engine process it is sent to.  Its lines, its slots and every command go by that one, and it ends with
+        that one: the consumer may resume this, or end it, after another process has taken its place."""
         if not self.alive():
             raise EngineDied("the engine is unavailable; this request was not sent")
         self.progress, self.progress_ms, self.reused = None, 0, 0
@@ -1516,10 +1523,10 @@ class StrataEngine:
         prompt, left = list(ids), int(max_new)
         reused0 = None      # the first read's reused tokens: a continued leg's count includes this request's own output
         carry = {}          # #1869: the figures of the legs that ended in a hand-back to the solo path (the final DONE adds to them)
-        ok = yield from self._take_control(cancel, self._wait_len(prompt))
-        if not ok:
+        run = yield from self._take_control(cancel, self._wait_len(prompt))
+        if run is None:
             return
-        holding, run = True, self.run
+        holding, sent = True, False
         btrace("ctl acquired")
         slot, gen0, reserved = None, None, None
         sq = None         # the queue of the slot it was admitted to (BADM <slot> 1): its lines alone
@@ -1529,17 +1536,19 @@ class StrataEngine:
         known = 0         # how much of `prompt` that process has said it holds, for the next BGEN (EngineWork.sent)
         admit_wait, admit_since, admit_said = False, 0.0, False   # #1603: waiting for a slot, since when, said
         try:
+            if not run.slot_q:                          # (it waited, and this one takes one request at a time)
+                raise EngineReplaced
             while True:   # a request in a slot that is left alone goes back to the solo path
                 if not holding:
-                    ok = yield from self._take_control(cancel, self._wait_len(prompt))
-                    if not ok:
+                    if (yield from self._take_control(cancel, self._wait_len(prompt), run=run)) is None:
                         return
-                    holding, run = True, self.run
+                    holding = True
                 with self.slot_cv:
                     alone = not any(run.slot_busy) and self.waiting == 0
                 if alone and left > 1:
                     head = f"GENI {left}{keys} {embeddings}" if embeddings else f"GEN {left}{keys}"
                     self._last_done = None                  # (#879: this request's DONE decides below)
+                    sent = True
                     self._send(f"{head} {','.join(str(int(t)) for t in prompt)}", run)
                     phase = "solo"
                     self._ctl_mode, self._ctl_result, self._yielded = "solo", None, None
@@ -1636,10 +1645,12 @@ class StrataEngine:
                             if cancel.is_set():
                                 return
                             if not holding:
-                                ok = yield from self._take_control(cancel, self._wait_len(prompt))
-                                if not ok:
+                                got = yield from self._take_control(cancel, self._wait_len(prompt), run=run if sent else None)
+                                if got is None:
                                     return
-                                holding, run = True, self.run
+                                holding, run, was = True, got, run
+                                if run is not was:
+                                    raise EngineReplaced
                     if self._yielded is not None:           # it gave way: the others waiting then go first
                         known = self._yielded[1]
                         run.slot_held[slot] = list(prompt[:known])
@@ -1649,19 +1660,16 @@ class StrataEngine:
                         holding = False
                         with self.slot_cv:
                             epoch = self.ctl_epoch
-                        ok = yield from self._take_control(cancel, self._wait_len(prompt), after_epoch=epoch)
-                        if not ok:
+                        if (yield from self._take_control(cancel, self._wait_len(prompt), after_epoch=epoch, run=run)) is None:
                             return
                         holding = True
-                        if self.run is not run:             # the slot and the part read went with that process: anew
-                            run, slot, known = self.run, None, 0
-                            continue
                     head = f"BGENI {slot} {left}{keys} {embeddings}" if embeddings else f"BGEN {slot} {left}{keys}"
                     live = {"slot": slot, "request_id": getattr(cancel, "_strata_request_id", None),
                             "state": "reading", "prompt_tokens": len(prompt), "prompt_read": 0, "generated": 0,
                             "started": time.time(), "first_token": None}
                     run.slot_live[slot] = live
                     self._last_done = None                  # (#879: this admission's DONE decides below)
+                    sent = True
                     self._send(f"{head} {','.join(str(int(t)) for t in prompt)}", run, known)
                     known = 0
                     run.slot_held[slot] = []                # the admission overwrites what the slot held
@@ -1917,8 +1925,22 @@ class StrataEngine:
             raise EngineDied("the engine is unavailable; this request was not sent")
 
         if getattr(self, "batch", 0):
-            yield from self.generate_batched(ids, max_new, sampling, cancel, embeddings)
+            try:
+                yield from self.generate_batched(ids, max_new, sampling, cancel, embeddings)
+            except EngineReplaced:
+                yield from self.generate(ids, max_new, sampling, cancel, embeddings)
             return
+        if self.run is None:                            # (an engine put together by a test)
+            yield from self._generate_alone(ids, max_new, sampling, cancel, embeddings)
+            return
+        # the service lets one request at a time in here, but for one that waited for a slot of the engine before
+        if (yield from self._take_control(cancel, len(ids))) is not None:
+            try:
+                yield from self._generate_alone(ids, max_new, sampling, cancel, embeddings)
+            finally:
+                self.ctl.release()
+
+    def _generate_alone(self, ids, max_new, sampling, cancel, embeddings):
         self.progress, self.progress_ms, self.reused = None, 0, 0
         self.prefill_tok_s_mean = None
         # an image request takes the same sampling keys as text (#75: it used to decode greedily whatever was asked)
@@ -4836,10 +4858,10 @@ def make_handler(svc: Service):
                 self._note(outcome="disconnected")
                 cancel.set()                             # client went away: stop the engine
                 chunks.close()
-            except EngineDied as e:                          # mid-stream: say so, then end the stream properly
+            except EngineDied as e:                          # mid-stream: say so, and no [DONE]: the reply is not whole
                 err = {"error": {"type": "server_error", "message": f"{e}; the next request restarts it"}}
                 self._note(error=err["error"])
-                self.wfile.write(b"data: " + json.dumps(err).encode() + b"\n\ndata: [DONE]\n\n")
+                self.wfile.write(b"data: " + json.dumps(err).encode() + b"\n\n")
             except SlotLost as e:
                 err = {"error": {"type": "server_error", "message": str(e)}}
                 self._note(error=err["error"])

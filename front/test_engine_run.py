@@ -128,7 +128,7 @@ class Scripted(unittest.TestCase):
     LIMIT = 0.04                                        # by the test's clock; the watch looks every 10 ms
 
     def setUp(self):
-        self.now, self.procs, self.script = 0.0, [], lambda command: []
+        self.now, self.procs, self.slots, self.script = 0.0, [], 2, lambda command: []
         self.said = io.StringIO()
         self.log = Path(self.enterContext(tempfile.TemporaryDirectory())) / "engine.log"
         for p in (contextlib.redirect_stdout(self.said), mock.patch.object(StrataEngine, "batch_silence_s", self.LIMIT),
@@ -139,13 +139,14 @@ class Scripted(unittest.TestCase):
         self.clocked()
 
     def popen(self, cmd, **kw):
-        self.procs.append(Proc(2, lambda command: self.script(command)))
+        self.procs.append(Proc(self.slots, lambda command: self.script(command)))
         return self.procs[-1]
 
     def clocked(self):
         work = self.engine.run.work
-        work.clock = lambda: self.now
-        work.heard = self.now
+        if work is not None:
+            work.clock = lambda: self.now
+            work.heard = self.now
 
     def silent_for(self, seconds):
         self.now += seconds
@@ -586,8 +587,8 @@ class Resumed(Scripted):
         self.assertIsInstance(self.go(next, a)(), EngineDied)
         self.untouched(new)
 
-    def test_a_reply_between_two_ways_goes_on_with_the_new_engine(self):
-        """Its BDONE is there and its slot given back, the old engine's; then it asks the new one, for a slot that is free."""
+    def test_a_reply_on_its_way_out_of_its_slot(self):
+        """Left alone, it was to go on outside: its BDONE is there and its slot given back when its engine is replaced."""
         def first(c):
             if c.startswith("BSTOP"):
                 self.procs[0].out("BDONE 0 2 cancel 5.0 0 0 2")
@@ -595,15 +596,13 @@ class Resumed(Scripted):
                 self.taken(0)
                 return []
             return ["T 7", "DONE 1 5 5.0 1.0 length 0 0 0", "BADM 0 1", "BT 0 9"] if c.startswith("BGEN") else []
-        self.then(first=first, second=lambda c: ["T 8", "DONE 1 7 5.0 1.0 stop 0 0 0", "BADM 1 0"] if c.startswith("BGEN 1 ") else [])
+        self.then(first=first, second=lambda c: [])
         self.taken(1)
         a = self.request([1] * 5, 50)
         self.assertEqual(self.take(a, 2), [7, 9])
         self.engine.slot_busy[1] = False                # alone now
-        self.assertEqual(self.go(self.tokens, a)(), [8])
-        new = self.procs[1]
-        self.assertEqual(new.sent[0], "BGEN 1 48 1,1,1,1,1,7,9")
-        self.untouched(new, new.sent[:1])
+        self.assertIsInstance(self.go(next, a)(), EngineDied)
+        self.untouched(self.procs[1])
 
     def gives_way(self, script):
         """A read of 1,000 tokens has given way after 900 to a short one that is not over yet.  -> what comes of it"""
@@ -617,22 +616,48 @@ class Resumed(Scripted):
         until(lambda: self.engine.waiting == 2, "the read at the control lines again")
         return out
 
-    def test_a_read_that_gave_way_takes_a_slot_of_the_new_engine(self):
-        """... and reads all of it there."""
-        look = []
-
-        def script(c):
-            if c.startswith("BGEN 1 "):
-                look.append(self.engine.run.work.look().to_read)
-                return ["T 8", "DONE 1 1000 5.0 1.0 stop 0 0 0", "BADM 1 0"]
-            return []
-        out = self.gives_way(script)
+    def test_a_read_that_gave_way(self):
+        out = self.gives_way(lambda c: [])
         new = self.restart()
         self.taken(0)
         self.it_is_in()
-        self.assertEqual((out(), look), ([8], [1000]))
-        self.assertTrue(new.sent[0].startswith("BGEN 1 9 "))
-        self.untouched(new, new.sent[:1])
+        self.assertIsInstance(out(), EngineDied)
+        self.untouched(new)
+
+    def waits_for_a_slot(self, request):
+        """`request` finds both slots taken.  -> what comes of it"""
+        self.taken(0)
+        self.taken(1)
+        out = self.go(self.tokens, request)
+        until(lambda: self.engine.admitting == 1 and not self.engine.ctl.locked(), "the wait for a slot")
+        return out
+
+    def test_one_that_was_never_sent_goes_to_the_new_engine(self):
+        """As if it came now, whatever that one takes: it is alone there, with slots or without."""
+        for self.slots in (2, 0):
+            with self.subTest(slots=self.slots):
+                self.script = lambda c: ["T 8", "DONE 1 5 5.0 1.0 stop 0 0 0"] if c.startswith("GEN") else []
+                out = self.waits_for_a_slot(self.engine.generate([1] * 5, 9, {}, threading.Event()))
+                new = self.restart()
+                self.assertEqual(out(), [8])
+                self.assertEqual((new.sent, self.engine.admitting), (["GEN 9 1,1,1,1,1"], 0))
+                self.slots = 2
+                self.restart()
+
+    def test_where_it_takes_turns_with_the_ones_after_it(self):
+        """The new engine takes one request at a time: a later one's lines and this one's do not mix."""
+        a = self.waits_for_a_slot(self.engine.generate([1] * 5, 9, {}, threading.Event()))
+        self.slots = 0
+        new = self.restart()
+        until(lambda: new.sent, "its command")
+        b = self.go(self.tokens, self.engine.generate([2, 2, 2], 9, {}, threading.Event()))
+        until(lambda: self.engine.waiting == 1, "the later one behind it")
+        self.assertEqual(new.sent, ["GEN 9 1,1,1,1,1"])
+        new.out("T 8", "DONE 1 5 5.0 1.0 stop 0 0 0")
+        self.assertEqual(a(), [8])
+        until(lambda: len(new.sent) == 2, "the later one's command")
+        new.out("T 9", "DONE 1 3 5.0 1.0 stop 0 0 0")
+        self.assertEqual(b(), [9])
 
     def test_a_read_that_gave_way_has_the_time_of_what_is_left(self):
         """100 tokens, not 1,000; by the engine's word for it, and by its next word if that is another."""
@@ -698,6 +723,25 @@ class Resumed(Scripted):
 
     def test_unless_others_were_let_in_while_it_waited_for_a_slot(self):
         self.assertEqual(self.moved(True), [1001])
+
+    def test_a_reply_stopped_for_another_that_waits_for_a_slot(self):
+        def first(c):
+            if c.startswith("GEN"):
+                self.a_short_one_waits()
+                return ["T 7"]
+            if c == "STOP":
+                self.taken(0)
+                self.taken(1)
+                return ["DONE 1 5 5.0 1.0 cancel 0 0 0"]
+            return []
+        self.then(first=first, second=lambda c: [])
+        a = self.request([1] * 5)
+        self.assertEqual(self.take(a, 1), [7])
+        out = self.go(next, a)
+        until(lambda: self.engine.admitting == 1 and not self.engine.ctl.locked(), "the wait for a slot")
+        new = self.restart()
+        self.assertIsInstance(out(), EngineDied)
+        self.assertEqual((new.sent, self.engine.admitting), ([], 0))
 
 
 class Admission(Scripted):
