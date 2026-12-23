@@ -41,8 +41,8 @@ constexpr int NANO_KVW = 2 * HD + nano::IDX_D;
 constexpr size_t NANO_SLOT = (size_t) NANO_PP * NANO_KVW;   // halves
 // Split pages keep whole attention blocks local. A slot past the replicated range
 // tells the device both its offset and the page stride, including in captured graphs.
-constexpr int NANO_LOCAL = 3;
-static_assert(NANO_SLOTS == 3 * NANO_LOCAL);
+constexpr int NANO_LOCAL = (NANO_SLOTS + 2) / 3;
+static_assert(FNX_FLASH || NANO_SLOTS == 3 * NANO_LOCAL);   // Flash's 13 slots: 5 / 4 / 4, on three cards only
 inline bool nano_split() {
     static const bool split = [] {
         const auto v = env_int("FNX_NANO_KV_SPLIT", 0);
