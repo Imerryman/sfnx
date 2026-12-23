@@ -48,6 +48,7 @@ the client in `bench/` voids the stamp. A missing file or a wrong group shows th
 | `streams` | 15 min | two, three and six streams: one window or two, a graph a split or one a row count | two groups are slower; the graphs change a token |
 | `rare` | 20 min | what a server seldom meets: stopped reads, parked lanes, short last chunks, ring tags that come round, cards without room for graphs, the drafter on another card | a comparison fails (the lab ends with 3), or a token differs |
 | `agents` | 15 min | two agents with 133,000 tokens each, alone and together; a client that hangs up; held-out and graded prompts at temperature 0.6 | a turn or the pair is slower |
+| `placement8` | 8 min a start | a starting placement against today's (`START=half`), the starts in both orders: a hold each, as it is read by the load | the cold experts a window do not fall by about what the replay says, or the ms between windows do not over all pairs of texts (2 to 3% on eight cards, 4 to 6% on six) |
 | `served` | 42 min | the whole stack through the server in both orders: 27 graded, 18 extended and 12 held-out requests | a graded case fails, a request errors, or one client is slower |
 
 Results are in `$BASE/runs/TIME-NAME/`: `summary.txt`, then `python3 serve/ds41/table.py DIR old new` for a lab run,
