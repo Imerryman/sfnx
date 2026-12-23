@@ -18,7 +18,7 @@ from aider import models, sendchat                            # noqa: E402
 from aider.coders import base_coder                           # noqa: E402
 
 run, model, workers, most, effort = sys.argv[1], sys.argv[2], int(sys.argv[3]), int(sys.argv[4]) if len(sys.argv) > 4 else None, os.environ.get("EFFORT", "high")
-W, SRC = Path("/work"), Path("/aider/tmp.benchmarks/polyglot-benchmark")
+W, SRC, stop = Path("/work"), Path("/aider/tmp.benchmarks/polyglot-benchmark"), os.environ.get("STOP_FILE", "stop")
 out = W / run
 order = [l.strip() for l in (W / "order.txt").read_text().splitlines() if l.strip()][:most]
 models.register_litellm_models([benchmark.importlib_resources.files("aider.resources").joinpath("model-metadata.json")])
@@ -44,6 +44,17 @@ def in_turn(source, folder, *x, **k):   # and each written down: RUN.tests.jsonl
 
 
 benchmark.run_unit_tests = in_turn
+create, here = benchmark.Coder.create, threading.local()
+
+
+def without_false_reports(*x, **k):
+    """Aider's lint step parses .h files as C, so every C++ namespace and template is an "error" no model can fix: 25 of the 26 C++ exercises, three rounds a try, nothing in the other 199.
+    Off for C++ alone, by the parameter benchmark.py names for that; RUN.done.jsonl says so (lint)."""
+    if here.ex.startswith("cpp/"): k["auto_lint"] = False
+    return create(*x, **k)
+
+
+benchmark.Coder.create = without_false_reports
 
 
 def result(ex):
@@ -55,7 +66,7 @@ def result(ex):
 
 def take():
     with lock:
-        if (W / "stop").exists(): return None
+        if (W / stop).exists(): return None
         for ex in order:
             if ex not in taken and result(ex) is None:
                 taken.add(ex)
@@ -87,16 +98,17 @@ def work(k):
             d.parent.mkdir(parents=True, exist_ok=True)
             shutil.copytree(SRC / lang / "exercises/practice" / name, d)
             note(k, ex)
+            here.ex = ex
             try: benchmark.run_test(SRC, d, model, "diff", 2, False, False, False, commit, None, None, None, None, 0, effort, None)
             except Exception: traceback.print_exc()
             if len(lines("crashes.log")) == down: break
             shutil.rmtree(d, ignore_errors=True)   # the engine went down under it: from its first try again, now or in the next run
             print(f"polyglot: {ex} was broken off by a crash", flush=True)
-            if (W / "stop").exists(): return note(k, None)
+            if (W / stop).exists(): return note(k, None)
         note(k, None)
         r, begun = result(ex) or {}, sum(json.loads(l)["ex"] == ex for l in lines(f"{run}.begun.jsonl"))
         with lock, open(W / f"{run}.done.jsonl", "a") as f:
-            f.write(json.dumps(dict(ex=ex, build=os.environ.get("BUILD"), effort=effort, at=time.time(), secs=round(time.time() - t0, 1), broken_off=begun - 1, outcomes=r.get("tests_outcomes"), **{x: r.get(x) for x in
+            f.write(json.dumps(dict(ex=ex, build=os.environ.get("BUILD"), effort=effort, lint=not ex.startswith("cpp/"), at=time.time(), secs=round(time.time() - t0, 1), broken_off=begun - 1, outcomes=r.get("tests_outcomes"), **{x: r.get(x) for x in
                     ("completion_tokens", "prompt_tokens", "duration", "num_malformed_responses", "test_timeouts", "num_exhausted_context_windows")})) + "\n")
 
 

@@ -111,7 +111,8 @@ def settings(out, poly):
     cards = [dict(zip(("index", "name", "memory_mib", "bus", "power_limit_w", "ecc", "driver"), l.split(", "))) for l in say("nvidia-smi", "--query-gpu=index,name,memory.total,pci.bus_id,power.limit,ecc.mode.current,driver_version", "--format=csv,noheader,nounits").splitlines()]
     r = dict(run=out.name, name=name, build=Path(build).name, commit=os.environ.get("POLY_COMMIT"), given=given, limit_s=limit,
              programs={l.split()[1]: l.split()[0] for l in read(out / "bin.sha256").splitlines() if re.search(r"bin/sfnx\w*$", l)}, model_files=models, settings=env, config=cfg,
-             client=dict(image="aider-polyglot:5dc9490", image_id=say("docker", "inspect", "-f", "{{.Id}}", "aider-polyglot:5dc9490"), aider_commit="5dc9490", edit_format="diff", tries=2, test_limit_s=180, tests_at_once=2,
+             client=dict(worker_sha256=say("sha256sum", str(poly / "polyglot_worker.py")).split(" ")[0], branch_commit=os.environ.get("POLY_CLIENT"), changes="request limit an hour, two test runs at a time, Aider's lint step off for C++ alone (it parses .h files as C)",
+                         image="aider-polyglot:5dc9490", image_id=say("docker", "inspect", "-f", "{{.Id}}", "aider-polyglot:5dc9490"), aider_commit="5dc9490", edit_format="diff", tries=2, test_limit_s=180, tests_at_once=2,
                          test_cpus=os.environ.get("POLY_CPUS", "35,71"), workers=os.environ.get("WORKERS"), runs=os.environ.get("POLY_RUNS", "ds41:high:"), model_settings=read(poly / "model-settings.yml")),
              exercises=dict(count=len(orders), order_sha256=say("sha256sum", str(poly / "order.txt")).split(" ")[0], order=orders),
              box=dict(cards=[c for c in cards if "V100" in c["name"]], cpu=re.search(r"model name\s*: (.*)", read("/proc/cpuinfo"))[1], threads=os.cpu_count(), ram_mib=int(re.search(r"MemTotal:\s+(\d+)", read("/proc/meminfo"))[1]) >> 10,
