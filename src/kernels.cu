@@ -542,6 +542,10 @@ __device__ __forceinline__ int kv_owned(int p, int card) {
     return blocks * 4 + (kv_card(b) == card ? p % 4 + 1 : 0);
 }
 
+// AHEAD: how many positions' rows are loaded before the first of them is stored. A row's page number comes through a pointer
+// the compiler cannot tell from shared memory, so with 1 (as it was) each position waits for the store before it, and that one
+// for its rows: a chunk's 32 positions are 32 trips to the memory one after another. The same values either way
+template <int AHEAD>
 __global__ void __launch_bounds__(HD) k_attn_part(const float* qg, const __half* kc, const __half* vc, KvPages g, float* acc_out,
                                                   AttPart* mz_out, int nq, int q0, int nkv, int kv0, const int* pos0p,
                                                   const int* __restrict__ cells, const int* __restrict__ n_cells, int card, LaneRows lr) {
@@ -575,6 +579,44 @@ __global__ void __launch_bounds__(HD) k_attn_part(const float* qg, const __half*
         const int np = min(ATT_CH, p1 - c0);
         // the chunk's K rows into shared memory and this thread's dimension of its V rows into registers
         float vr[ATT_CH];
+        if constexpr (AHEAD > 1) {
+#pragma unroll
+            for (int b = 0; b < ATT_CH; b += AHEAD) {
+                int pos[AHEAD];
+                float kr[AHEAD];
+#pragma unroll
+                for (int j = 0; j < AHEAD; ++j) pos[j] = b + j < np ? (list ? list[c0 + b + j] : c0 + b + j) : 0;
+                if (g.q8) {
+                    size_t r[AHEAD], sc[AHEAD];
+#pragma unroll
+                    for (int j = 0; j < AHEAD; ++j)
+                        r[j] = kvq_row(g, pos[j]) + (size_t) kvl * HD + i, sc[j] = kvq_scale(g, pos[j]) + ((size_t) kvl * HD + i) / KV8_GROUP;
+                    int kq[AHEAD], vq[AHEAD];
+                    __half ks[AHEAD], vs[AHEAD];
+#pragma unroll
+                    for (int j = 0; j < AHEAD; ++j) {
+                        kq[j] = reinterpret_cast<const int8_t*>(kc)[r[j]], vq[j] = reinterpret_cast<const int8_t*>(vc)[r[j]];
+                        ks[j] = kc[sc[j]], vs[j] = vc[sc[j]];
+                    }
+#pragma unroll
+                    for (int j = 0; j < AHEAD; ++j) {
+                        kr[j] = b + j < np ? kq[j] * __half2float(ks[j]) : 0.f;
+                        vr[b + j] = b + j < np ? vq[j] * __half2float(vs[j]) : 0.f;
+                    }
+                } else {
+                    size_t r[AHEAD];
+                    __half kh[AHEAD], vh[AHEAD];
+#pragma unroll
+                    for (int j = 0; j < AHEAD; ++j) r[j] = kvp_row(g, pos[j]) + (size_t) kvl * HD + i;   // nkv == NKVH: a row holds both heads
+#pragma unroll
+                    for (int j = 0; j < AHEAD; ++j) kh[j] = kc[r[j]], vh[j] = vc[r[j]];
+#pragma unroll
+                    for (int j = 0; j < AHEAD; ++j) kr[j] = b + j < np ? __half2float(kh[j]) : 0.f, vr[b + j] = b + j < np ? __half2float(vh[j]) : 0.f;
+                }
+#pragma unroll
+                for (int j = 0; j < AHEAD; ++j) kk[b + j][i] = kr[j];
+            }
+        } else
 #pragma unroll
         for (int pp = 0; pp < ATT_CH; ++pp) {
             const int pos = pp < np ? (list ? list[c0 + pp] : c0 + pp) : 0;
@@ -1423,6 +1465,21 @@ size_t att_ring_words() { return (size_t) 2 * (NCARD - 1) * ATT_ROWS * ATT_OWN *
 int attn_rows() { return ATT_ROWS; }
 int kv_rows_per_card(int n_ctx) { return (n_ctx / 4 + NCARD - 1) / NCARD * 4 + 4; }
 
+// FNX_ATTN_AHEAD=1 (as it was; the default), 8, 16 or 32: k_attn_part's AHEAD
+static int attn_ahead_ = -1;
+void attn_ahead(int n) {
+    if (n != 1 && n != 8 && n != 16 && n != 32) throw std::runtime_error("FNX_ATTN_AHEAD: 1, 8, 16 or 32, got " + std::to_string(n));
+    attn_ahead_ = n;
+}
+template <class... A> static void attn_part(int T, cudaStream_t s, const A&... a) {
+    if (attn_ahead_ < 0) attn_ahead((int) env_int("FNX_ATTN_AHEAD", 1));
+    const dim3 grid(ATT_SPLITS, T, NKVH);
+    if (attn_ahead_ == 1) k_attn_part<1><<<grid, HD, 0, s>>>(a...);
+    else if (attn_ahead_ == 8) k_attn_part<8><<<grid, HD, 0, s>>>(a...);
+    else if (attn_ahead_ == 16) k_attn_part<16><<<grid, HD, 0, s>>>(a...);
+    else k_attn_part<32><<<grid, HD, 0, s>>>(a...);
+}
+
 void attn(const float* qg, const uint16_t* kc16, const uint16_t* vc16, const KvPages& g, float* out, const AttRing& ar, const unsigned* tag,
           int call, const int* pos0, int T, float* scratch, void* st, const int* cells, const int* n_cells) {
     ring_call_check(call, "attn");
@@ -1433,7 +1490,7 @@ void attn(const float* qg, const uint16_t* kc16, const uint16_t* vc16, const KvP
     const __half* kc = reinterpret_cast<const __half*>(kc16);
     const __half* vc = reinterpret_cast<const __half*>(vc16);
     cudaStream_t s = (cudaStream_t) st;
-    k_attn_part<<<dim3(ATT_SPLITS, T, NKVH), HD, 0, s>>>(qg, kc, vc, g, acc, mz, NQH, 0, NKVH, 0, pos0, cells, n_cells, ar.card, LaneRows{});
+    attn_part(T, s, qg, kc, vc, g, acc, mz, NQH, 0, NKVH, 0, pos0, cells, n_cells, ar.card, LaneRows{});
     k_attn_local<<<dim3(NQH, T), HD, 0, s>>>(acc, mz, part);
     k_att_merge<<<dim3(ATT_OWN, T), HD, 0, s>>>(ar, qg, part, out, T, tag, call);
     ck_launch("attn");
@@ -1444,9 +1501,8 @@ void attn_part_lanes(const float* qg, const uint16_t* kc16, const uint16_t* vc16
     if (T > ATT_ROWS) throw std::runtime_error("attn: more rows than its buffers hold");
     if (!lr.pos || !lr.pt) throw std::runtime_error("attn_part_lanes: no lane rows");
     AttPart* mz = reinterpret_cast<AttPart*>(scratch + (size_t) ATT_ROWS * NQH * ATT_SPLITS * HD);
-    k_attn_part<<<dim3(ATT_SPLITS, T, NKVH), HD, 0, (cudaStream_t) st>>>(qg, reinterpret_cast<const __half*>(kc16),
-                                                                       reinterpret_cast<const __half*>(vc16), g, scratch, mz, NQH, 0,
-                                                                       NKVH, 0, nullptr, cells, n_cells, card, lr);
+    attn_part(T, (cudaStream_t) st, qg, reinterpret_cast<const __half*>(kc16), reinterpret_cast<const __half*>(vc16), g, scratch, mz, NQH, 0, NKVH, 0,
+              nullptr, cells, n_cells, card, lr);
     ck_launch("attn lanes");
 }
 

@@ -299,6 +299,7 @@ int attn_rows();   // the most rows one attn call takes
 // gets this card's query heads (CardW::q0, nq: card_split.hpp's qhead_lo / qhead_hi), gated, [T][nq][HD]
 void attn(const float* qg, const uint16_t* kc, const uint16_t* vc, const KvPages& g, float* out, const AttRing& ar, const unsigned* tag, int call,
           const int* pos0, int T, float* scratch, void* st, const int* cells = nullptr, const int* n_cells = nullptr);
+void attn_ahead(int n);   // FNX_ATTN_AHEAD, for a bench: how many positions' K/V rows attention loads at once (1, 8, 16 or 32)
 // attn in two parts, for a window of several sequences: attn_part_lanes the partials of its T rows, each at its lane's
 // position on its lane's pages (lr; cells / n_cells and qg indexed by the row), attn_finish the merge across the cards
 void attn_part_lanes(const float* qg, const uint16_t* kc, const uint16_t* vc, const KvPages& g, const LaneRows& lr, int T, float* scratch,
