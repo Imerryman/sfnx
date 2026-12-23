@@ -2307,12 +2307,12 @@ void test_window_option() {
             WindowOption o;
             o.lab = lab;
             std::string said;
-            try { said = std::to_string(late_window(o, card)); } catch (const std::runtime_error& e) { said = std::string(e.what()).substr(0, 25); }
+            try { said = std::to_string(late_window(o, card)); } catch (const std::runtime_error& e) { said = e.what(); }
             unsetenv("FNX_DS41_LATE_CARD");
             return said;
         };
-        expect(late("1,40", true, 1), "40"), expect(late("1,40", true, 0), "0"), expect(late("", false, 1), "0"), expect(late("1,40", false, 0), "FNX_DS41_LATE_CARD needs F");
-        for (const char* v : {"1", "1,", ",4", "1,0", "-1,4", "1,2,3", "a,b"}) expect(late(v, true, 1), "FNX_DS41_LATE_CARD: CARD,W");
+        expect(late("1,40", true, 1), "40"), expect(late("1,40", true, 0), "0"), expect(late("", false, 1), "0"), expect(late("1,40", false, 0), "FNX_DS41_LATE_CARD needs FNX_DS41_WINDOW_FAST=2: it makes a window fail");
+        for (const char* v : {"1", "1,", ",4", "1,0", "-1,4", "1,2,3", "a,b"}) expect(late(v, true, 1), "FNX_DS41_LATE_CARD: CARD,WINDOW");
     }
     clear();
 }
