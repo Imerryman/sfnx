@@ -154,7 +154,7 @@ struct HcArgs {
 // the barrier's counter runs modulo bar_mod(g), a multiple of the grid size g, so every barrier's g arrivals stay in one
 // generation across the wrap (as hc.cuh's grid_sync: the same protocol, its own counter)
 __host__ __device__ constexpr unsigned bar_mod(unsigned g) { return 0xffffffffu / g * g; }
-__device__ __forceinline__ void grid_sync(unsigned* bar, unsigned* err, unsigned g) {
+__device__ __forceinline__ void grid_sync(unsigned* bar, unsigned* err, unsigned g, long long limit = 2000000000LL) {
     __syncthreads();
     if (threadIdx.x == blockDim.x - 1) {
         __threadfence();
@@ -164,7 +164,7 @@ __device__ __forceinline__ void grid_sync(unsigned* bar, unsigned* err, unsigned
         for (;;) {
             const unsigned cur = *(volatile unsigned*) bar;
             if ((cur >= base ? cur - base : cur + (mod - base)) >= g) break;
-            if (clock64() - t0 > 2000000000LL) {
+            if (clock64() - t0 > limit) {
                 atomicOr(err, 4u);
                 break;
             }
