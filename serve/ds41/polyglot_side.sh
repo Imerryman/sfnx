@@ -4,10 +4,10 @@
 # a time (4). It takes no new exercise once somebody waits for the cards (OUT/yield) or MINUTES are over, lets those under way end (15 minutes at
 # most: what is cut off starts over next time), and then writes OUT/side.done, which the served step waits for. GO=1: it begins when OUT/go is there.
 # An engine that dies is started again by the front end's next request, and aider asks again: a line in POLYGLOT/crashes.log each time (crash_note.py),
-# and after RESTARTS of them (3) the run ends. POLYGLOT: its folder (order.txt, model-settings.yml, polyglot_worker.py,
-# the caches of polyglot_caches.sh, the results).
+# and after RESTARTS of them (3) the run ends. POLY_DIR: its folder (order.txt, model-settings.yml, polyglot_worker.py,
+# the caches of polyglot_caches.sh, the results). POLY_RUNS="NAME:EFFORT:MOST ...": one after the other on this load (ds41:high:); MOST: only the first so many.
 set -uo pipefail
-here=$(dirname "$(realpath "$0")") out=$1 cname=$2 P=${POLYGLOT:-$HOME/sfnx-test/ds41-bench/polyglot} run=${POLY_RUN:-ds41}
+here=$(dirname "$(realpath "$0")") out=$1 cname=$2 P=${POLY_DIR:-$HOME/sfnx-test/ds41-bench/polyglot}
 watch=''
 trap 'docker kill ds41-polyglot > /dev/null 2>&1; [[ -n $watch ]] && kill $watch 2> /dev/null; touch "$out/side.done"' EXIT
 until compgen -G "$out/*.ready" > /dev/null && [[ -z ${GO:-} || -e $out/go ]]; do sleep 2; (( SECONDS < 60 )) || docker inspect "$cname" > /dev/null 2>&1 || exit 1; done
@@ -25,10 +25,14 @@ end=$((SECONDS + 60 * ${MINUTES:-60})); rm -f "$P/stop"
     touch "$P/stop"; echo "$(date -u +%T) no new exercise"
   done
   last=$((SECONDS + 900)); while (( SECONDS < last )) && docker inspect "$cname" > /dev/null 2>&1; do sleep 5; done; docker kill ds41-polyglot > /dev/null 2>&1 ) & watch=$!   # nobody to answer it any more, or long enough
+for spec in ${POLY_RUNS:-ds41:high:}; do
+[[ -e $P/stop ]] && break
+IFS=: read -r run effort most <<< "$spec"
 docker run --rm --pull=never --name ds41-polyglot --network "container:$cname" --cpuset-cpus "${POLY_CPUS:-35,71}" --memory 6g --memory-swap 6g --pids-limit 2048 --cgroup-parent=tests.slice \
     --security-opt no-new-privileges --cap-drop ALL --cap-add CHOWN --cap-add DAC_OVERRIDE -u "$(id -u):$(id -g)" -v "$P:/work" -w /aider \
     -e AIDER_DOCKER=1 -e AIDER_BENCHMARK_DIR=/work -e OPENAI_API_BASE=http://127.0.0.1:8097/v1 -e OPENAI_BASE_URL=http://127.0.0.1:8097/v1 -e OPENAI_API_KEY=none -e HOME=/work \
-    -e PYTHONPATH= -e BUILD="$(basename "$(sed -n 2p "$out/args.txt")")" -e CARGO_HOME=/work/cargo -e GRADLE_USER_HOME=/work/gradle-home -e CARGO_NET_OFFLINE=true -e AIDER_ANALYTICS=false -e LITELLM_LOCAL_MODEL_COST_MAP=True "${POLY_IMAGE:-aider-polyglot:5dc9490}" \
-    python3 /work/polyglot_worker.py "$run" "${POLY_MODEL:-openai/deepseek-v4.1-flash-1214-ud-q4_k_xl}" "${WORKERS:-4}" >> "$P/$run.log" 2>&1
-rc=$?; echo "$(date -u +%T) worker rc=$rc; $(cat "$P/$run.left" 2> /dev/null) exercises left"
+    -e PYTHONPATH= -e EFFORT="${effort:-high}" -e BUILD="$(basename "$(sed -n 2p "$out/args.txt")")" -e CARGO_HOME=/work/cargo -e GRADLE_USER_HOME=/work/gradle-home -e CARGO_NET_OFFLINE=true -e AIDER_ANALYTICS=false -e LITELLM_LOCAL_MODEL_COST_MAP=True "${POLY_IMAGE:-aider-polyglot:5dc9490}" \
+    python3 /work/polyglot_worker.py "$run" "${POLY_MODEL:-openai/deepseek-v4.1-flash-1214-ud-q4_k_xl}" "${WORKERS:-4}" ${most:-} >> "$P/$run.log" 2>&1
+rc=$?; echo "$(date -u +%T) $run at ${effort:-high}: worker rc=$rc; $(cat "$P/$run.left" 2> /dev/null) exercises left"
+done
 touch "$P/stop"
