@@ -41,11 +41,13 @@ __device__ __forceinline__ unsigned long long list_word(unsigned rank, int id) {
 __device__ __forceinline__ unsigned long long take_word(unsigned long long* p, unsigned* err) {
     volatile unsigned long long* word = p;
     unsigned long long x = *word;
-    for (const long long start = clock64(); !x; x = *word)
-        if (clock64() - start > 14000000000LL) {
+    for (const long long start = clock64(); !x; x = *word) {   // (take_pair's rule: 10 s, and 10 ms once any word was given up on)
+        const long long waited = clock64() - start;
+        if (waited > 14000000000LL || (waited > 14000000LL && (*static_cast<const volatile unsigned*>(err) & 1u))) {
             atomicOr(err, 1u);
             return ~0ull;
         }
+    }
     *word = 0ull;
     return x;
 }
