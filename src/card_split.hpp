@@ -46,7 +46,20 @@ constexpr int ff_hi(int n, int c) { return ff_lo(n, c + 1); }
 namespace split_check {
 // the two- and three-card splits the lab's bases (and prod's logits) are made with, written out: the rule above must
 // give exactly these, value heads in this order. Q: query heads
-#if FNX_NANO
+#if FNX_NANO && FNX_FLASH
+// Flash: 40 GDP heads, one value head a key head (14 / 13 / 13 on three cards); FF the experts' 7168 (75 / 75 / 74 blocks)
+constexpr int K3[3][2] = {{0, 14}, {14, 13}, {27, 13}};
+constexpr int V3[3][14] = {{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13},
+                           {14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, -1},
+                           {27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, -1}};
+constexpr int F3[3][2] = {{0, 2400}, {2400, 4800}, {4800, 7168}};
+constexpr int Q3[3][2] = {{0, 11}, {11, 22}, {22, 32}};
+constexpr int K2[2][2] = {{0, 20}, {20, 20}};
+constexpr int V2[2][20] = {{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19},
+                           {20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39}};
+constexpr int F2[2][2] = {{0, 3584}, {3584, 7168}};
+constexpr int Q2[2][2] = {{0, 16}, {16, 32}};
+#elif FNX_NANO
 // Nano: 24 GDP heads, one value head a key head (8 a card on three); FF the experts' 4096 (43 / 43 / 42 blocks)
 constexpr int K3[3][2] = {{0, 8}, {8, 8}, {16, 8}};
 constexpr int V3[3][8] = {{0, 1, 2, 3, 4, 5, 6, 7}, {8, 9, 10, 11, 12, 13, 14, 15}, {16, 17, 18, 19, 20, 21, 22, 23}};

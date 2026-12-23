@@ -35,7 +35,7 @@ constexpr int gdp_ch(int g) { return gdp_gate_off(g); }   // the conv's channels
 // V (256) and indexer key (128) f16 side by side
 constexpr int NANO_PP = 256;
 static_assert(NANO_PP == KVP_POS, "the shared page arithmetic (batch.cpp, sfnx, engine_common) counts KVP_POS positions a page");
-constexpr int NANO_MQA = 8;
+constexpr int NANO_MQA = FNX_FLASH ? 12 : 8;
 constexpr int NANO_SLOTS = NANO_MQA + 1;
 constexpr int NANO_KVW = 2 * HD + nano::IDX_D;
 constexpr size_t NANO_SLOT = (size_t) NANO_PP * NANO_KVW;   // halves
@@ -59,7 +59,7 @@ inline bool nano_valid_slot(int slot) {
 }
 inline size_t nano_page() { return (nano_split() ? NANO_LOCAL : NANO_SLOTS) * NANO_SLOT; }
 constexpr int NANO_ASPLIT = 32;    // position splits of a row's attention
-constexpr int NANO_NQ_MAX = 8;     // query heads a card at most (two cards)
+constexpr int NANO_NQ_MAX = nano::NQH / 2;     // query heads a card at most (two cards)
 inline int nano_slot(int l) {
     int s = 0;
     for (int k = 0; k < l; ++k) s += nano_mqa(k);

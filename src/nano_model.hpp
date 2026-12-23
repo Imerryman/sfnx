@@ -21,8 +21,10 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <map>
 #include <set>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -35,6 +37,7 @@ namespace fnx::nano {
 // three rules of its own. The router's bias is added to the logits, not to their sigmoids; the GDP decay's exponent has
 // a lower bound; the draft block's routed path reads what its shared expert reads (it has no ffn_pre_exp_norm)
 constexpr const char* NAME = "Flash";
+constexpr int NBLOCK = 52;
 constexpr int N = 5632, NSTREAM = 3, VOCAB = 262144;
 constexpr int NEXP = 512, TOPK = 10, LAT = 1536, FFE = 7168, FFD = 22528;
 constexpr int GH = 40, GK = 128, GV = 64, GR = 3, GCONV = 4;
@@ -46,6 +49,7 @@ constexpr float DECAY_MIN = -20.0f;
 static_assert(GCH == 28160, "the conv's channel count, as the GGUF's ssm_conv1d has it");
 #else
 constexpr const char* NAME = "Nano";
+constexpr int NBLOCK = 40;                                                // the trunk's blocks
 constexpr int N = 3072, NSTREAM = 3, VOCAB = 262144;
 constexpr int NEXP = 512, TOPK = 10, LAT = 768, FFE = 4096, FFD = 12288;   // experts; the dense FFN's width
 constexpr int GH = 24, GK = 128, GV = 64, GR = 3, GCONV = 4;              // GDP: heads, q/k width, v width, updates a token, conv taps
@@ -56,6 +60,25 @@ static_assert(GCH == 16896, "the conv's channel count, as the GGUF's ssm_conv1d 
 constexpr bool LOGIT_BIAS = false, DRAFT_PRE_NORM = true;                 // the router's bias; the draft block's own routed read
 constexpr float DECAY_MIN = 0;                                            // the GDP decay's lower bound; 0: none
 #endif
+
+// a small tensor's n values as f32: F32 as they lie, and for Flash BF16 widened (its stream mixes and the indexer's head
+// weights; every BF16 value is an f32). Another type or count is refused
+inline std::vector<float> values(const Tensor& t, size_t n) {
+    std::vector<float> v(n);
+    if (t.type == T_F32 && t.nbytes == n * 4) {
+        std::memcpy(v.data(), t.data, n * 4);
+    } else if (FNX_FLASH && t.type == T_BF16 && t.nbytes == n * 2) {
+        for (size_t i = 0; i < n; ++i) {
+            uint16_t h;
+            std::memcpy(&h, (const uint8_t*) t.data + 2 * i, 2);
+            const uint32_t b = (uint32_t) h << 16;
+            std::memcpy(&v[i], &b, 4);
+        }
+    } else {
+        throw std::runtime_error("nano: " + t.name + " is not " + std::to_string(n) + (FNX_FLASH ? " F32 or BF16 values" : " F32 values"));
+    }
+    return v;
+}
 
 enum class Mixer : uint8_t { GDP, MQA };
 enum class Ffn : uint8_t { NONE, DENSE, MOE };
