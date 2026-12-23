@@ -36,4 +36,24 @@ A request is running for each agent nearly all the time (1.95 of 2 on the mean, 
 stage busy about two thirds of the time as a rule of thumb, and 60 and 68% were measured (computing, waiting for the CPU's experts, drafting). More than that takes more streams, or windows that begin before the last one's
 verdict.
 
-STEP_C_COMES_HERE
+## Which profile is served: four arms
+
+The same agents on four loads: **plain**; **256** and **1024**, the profile meant for serving, in which a read of at least so many new tokens shares the cards with those who write; and **quick**, plain with only the three switches
+that shorten a window's and a draft's own way (`FNX_DS41_NEXT_FIRST=1`, `FNX_DS41_DRAFT_FAST=2`, `FNX_DS41_FETCH=1`; none of them changes what is computed). The sharing arms have those three too, so what they are better than quick by is
+the sharing. No memory storm in any phase.
+
+Turns an hour at equal work, by all the engine did in the phase (`window_rate.py --arms`):
+
+ARMS_TABLE
+
+By each turn's own first word and windows (`agent_arms.py`) the sharing arms look better with three agents than they are, +7 and +11%: plain's agents happened to read 146 tokens a second there, theirs 104 and 115, and a read
+holds up everybody. Every arm is one load.
+
+FACTS_TABLE
+
+What each stage did (first, second), % of the time:
+
+STAGES_TABLE
+
+VERDICT_TEXT
+

@@ -38,7 +38,7 @@ def rates(run):   # -> {phase: dict(secs, windows, passes, offered, kept, tokens
     return out
 
 
-def stretches(run, phase):   # -> ([(windows a second, tokens read a second)], [(windows, new tokens) a turn], agents)
+def stretches(run, phase):   # -> ([(windows a second, tokens read a second)], [(windows, new tokens) a turn], [seconds to a first word])
     for t in Path(run).glob("*.turns.jsonl"):
         log, T = t.with_name(t.name[:-len(".turns.jsonl")] + ".engine.log"), [r for r in map(json.loads, open(t)) if "error" not in r and r["phase"] == phase and r["new"] < 4000]
         who = sorted({r["who"] for r in T})
@@ -50,8 +50,8 @@ def stretches(run, phase):   # -> ([(windows a second, tokens read a second)], [
                 a, b = float(m[1]), float(m[2])
                 if x[0] <= a and b <= x[1]: out.append((n / (b - a), sum(new * max(0.0, min(b, hi) - max(a, lo)) / (hi - lo) for lo, hi, new in reads) / (b - a)))
                 n = 0
-        return out, [(r["bursts"], r["new"]) for r in T if r.get("bursts") and r["sent"] >= x[0] and r["last"] <= x[1]], len(who)
-    return [], [], 0
+        return out, [(r["bursts"], r["new"]) for r in T if r.get("bursts") and r["sent"] >= x[0] and r["last"] <= x[1]], [r["first"] for r in T]
+    return [], [], []
 
 
 def line(x):   # windows a second = W0 - s * tokens read a second
@@ -72,7 +72,7 @@ def arms(args):
         if not X: continue
         w, r = (st.fmean(t[i] for t in turns) for i in (0, 1))
         hour = lambda x: (lambda W0, s: 3600 * W0 / (w + s * r))(*line(x))
-        print(f"\n{p}: a turn of {w:.0f} windows and {r:.0f} new tokens\n\n| | Stretches of 5 s | Windows a second | Tokens read a second | Turns an hour at equal work (95%) | Against the first |\n|---|---|---|---|---|---|")
+        print(f"\n{p}: a turn of {w:.0f} windows and {r:.0f} new tokens\n\n| | Stretches of 5 s | Windows a second | Tokens read a second | Turns an hour at equal work (95%) | Against the first | First word: 19 in 20 within, the longest |\n|---|---|---|---|---|---|---|")
         base = None
         for k, x in X.items():
             blocks = [x[i:i + 4] for i in range(0, len(x), 4)]
@@ -80,8 +80,8 @@ def arms(args):
             q = lambda v: (lambda s: (s[50], s[1949]))(sorted(v))
             if base is None: base, told = (hour(x), drawn), "-"
             else: lo, hi = q([100 * (a / b - 1) for a, b in zip(drawn, base[1])]); told = f"{100 * (hour(x) / base[0] - 1):+.0f}% ({lo:+.0f} to {hi:+.0f})"
-            lo, hi = q(drawn)
-            print(f"| {k} | {len(x)} | {st.fmean(a for a, _ in x):.1f} | {st.fmean(b for _, b in x):.0f} | {hour(x):.0f} ({lo:.0f} to {hi:.0f}) | {told} |")
+            lo, hi = q(drawn); f = sorted(y for _, _, z in got[k] for y in z)
+            print(f"| {k} | {len(x)} | {st.fmean(a for a, _ in x):.1f} | {st.fmean(b for _, b in x):.0f} | {hour(x):.0f} ({lo:.0f} to {hi:.0f}) | {told} | {f[int(.95 * (len(f) - 1))]:.1f}, {f[-1]:.1f} s |")
 
 
 if __name__ == "__main__":
