@@ -1,17 +1,22 @@
 """What the reads of DeepSeek's prompts are worth, and what a change of them has to pass, from the table of a `turns=` run (read_gate.sh; FNX_TURNS_TABLE).
 
-    python3 serve/ds41/read_gate.py TABLE [TABLE...]
+    python3 serve/ds41/read_gate.py TABLE [TABLE...] [--also TABLE...]
+
+It judges only reads that end where the model's own reply begins; the tokens behind them are that reply's. Text it did not write (a file in a tool's answer) it may predict badly and
+be sure of itself: 4 nats a token at an entropy of 1 behind 124,000 tokens of an agent's conversation, and there any two ways of reading are most of a nat apart, however little
+they differ. Such places go behind --also: listed, not judged.
 
 Arm 0 has every cold expert on the cards (FNX_DS41_BULK_COPY=2): no row is rounded to 8 bits for the CPU, the yardstick. Arm 1 is the engine as it is set, arm 2 ("moved") the same
-with some experts elsewhere: two answers of which neither is better. Then controls, if they are there: "direct", arm 1 again on the lane as it got there, not from a state put
-back (the same bits, or something is lost with it); FNX_DS41_BULK_LEAST=.., the read in decode windows, a second yardstick that has nothing in common with the first;
-FNX_DS41_BULK_SUM32=1, which changes how a sum is rounded and nothing else. Every other arm is a change. Behind each read come tokens of the conversation itself. A change passes when
+with some experts elsewhere: two answers of which neither is better. Then controls: FNX_DS41_BULK_SUM32=1, which changes how a sum is rounded and nothing
+else: it has to pass like a change, or these places tell nothing and the gate is void. And if they are there: "direct", arm 1 again on the lane as it got there, not from a state put
+back (the same bits, or something is lost with it); FNX_DS41_BULK_LEAST=.., the read in decode windows, a second yardstick that has nothing in common with the first.
+Every other arm is a change. Behind each read come tokens of the conversation itself. A change passes when
   - they cost no more than arm 1's: at most two standard errors, by read, and 0.005 nat more;
   - it is no farther from the yardstick than 1.25 times arm 1, KL on the mean;
   - it is over 0.1 from arm 1 no more often than arm 2 is, and 3 positions in 1,000;
   - where it is over 0.3 from arm 1, arm 2 is over 0.1 from it too: a place that tips by itself.
-An arm with arm 1's bits (KL 0 everywhere) has passed. Exit code: 0 every change passes; 1 one does not; 3 the reads themselves are in doubt: `direct` has other bits, or the
-windows agree with the yardstick and arm 1 does not."""
+An arm with arm 1's bits (KL 0 everywhere) has passed. Exit code: 0 every change passes; 1 one does not; 3 the gate is void, or the reads themselves are in doubt: `direct` has
+other bits, or the windows agree with the yardstick and arm 1 does not."""
 import math
 import sys
 from collections import defaultdict, namedtuple
@@ -98,7 +103,7 @@ def reads(title, at, names, windows, rounding, say):
     return False
 
 
-def report(paths, say=print):
+def report(paths, say=print, also=()):
     names, titles, every = table(paths)
     if len(names) < 4 or not every:
         raise SystemExit("read_gate: the yardstick, the engine as it is, the same with experts moved, and one more: four arms, and tokens behind their reads")
@@ -106,7 +111,9 @@ def report(paths, say=print):
         raise SystemExit(f"read_gate: arm 2 is to be the engine with some experts elsewhere (moved), not '{names[2]}'")
     find = lambda f: next((i for i in sorted(names) if i > 2 and f(names[i])), None)
     windows, rounding, direct = find(lambda x: x.startswith("FNX_DS41_BULK_LEAST=")), find(lambda x: x == "FNX_DS41_BULK_SUM32=1"), find(lambda x: x == "direct")
-    doubt, good = False, True
+    if rounding is None:
+        raise SystemExit("read_gate: no arm FNX_DS41_BULK_SUM32=1. Without a change that can do no harm nobody knows whether these places can tell one that does")
+    doubt, good, void = False, True, []
     if direct is not None:
         other = sorted({k[0] for k, v in every.items() if v[direct].kl[1]})
         say("the lane as it got there against its state put back: " + (f"OTHER BITS at {len(other)} reads (file, read): {other[:12]}" if other else f"the same bits at all {len({k[0] for k in every})} reads"))
@@ -126,6 +133,8 @@ def report(paths, say=print):
                 say(f"  {names[arm]}: arm 1's bits: PASSES")
                 continue
             control = arm in (2, rounding)
+            if arm == rounding and wrong:
+                void.append(title)
             say(f"  {names[arm]}: cost {d['cost']:+.4f} +- {d['error']:.4f} nat, {d['times']:.2f} times as far from the yardstick as arm 1, over 0.1 from it at {1e3 * d['over']:.1f} in 1,000, "
                 f"at most {d['worst']:.2f}" + (" (a control: " + ("would pass" if not wrong else "would fail") + ")" if control else ": PASSES" if not wrong else ": FAILS"))
             if not control:
@@ -134,10 +143,21 @@ def report(paths, say=print):
                 say(f"    {w}")
             if len(wrong) > 8:
                 say(f"    and {len(wrong) - 8} more")
-    return 3 if doubt else 0 if good else 1
+    if void:
+        say(f"THE GATE IS VOID ({' and '.join(void)}): a sum rounded otherwise fails it too. These places tip by themselves; no verdict above counts")
+    if also:
+        names, titles, every = table(also)
+        find = lambda f: next((i for i in sorted(names) if i > 2 and f(names[i])), None)
+        windows, rounding = find(lambda x: x.startswith("FNX_DS41_BULK_LEAST=")), find(lambda x: x == "FNX_DS41_BULK_SUM32=1")
+        say("For the record, not judged:")
+        for part, title in enumerate(titles, 1):
+            if here := {k: v for k, v in every.items() if k[0][0] == part}:
+                reads(title, here, names, windows, rounding, say)
+    return 3 if doubt or void else 0 if good else 1
 
 
 if __name__ == "__main__":
-    if len(sys.argv) < 2:
+    at = sys.argv.index("--also") if "--also" in sys.argv else len(sys.argv)
+    if at < 2:
         raise SystemExit(__doc__)
-    sys.exit(report(sys.argv[1:]))
+    sys.exit(report(sys.argv[1:at], also=sys.argv[at + 1:]))

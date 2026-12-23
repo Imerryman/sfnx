@@ -134,15 +134,22 @@ through the model that many rows at a time, a layer at a time, one chunk on each
   | the prices | 559 | -73 ± 4 |
   | the prices and `QUICK=7`, the two that are gone on top | 539 | -93 ± 2 |
 
+  The gate below, 30 turns of two agents, later and without those two: 626 ms before, 525 with the prices and `QUICK=7` (-16%).
+
   All settings read the same turns from the same state with the same experts in VRAM. The Engram rows were in the page cache already: a server waits 22 to
   25 ms for them, which `QUICK=1` saves on top. Logits after two forced texts read with both: every first choice that of a read in windows (451 of
   451), KL 7e-5 and 1e-3 on average, where the old ones have 2e-4 and 8e-4.
 - `FNX_DS41_BULK_TIMING=1` says where the cards' and the host's time in a read goes, `2` a line a layer. `FNX_DS41_BULK_PICKS=FILE` writes every layer's
   picks and which experts were in VRAM. `lanes_decode turns=` (`serve/ds41/turn_ids.py`) reads an agent's turns over and over, setting by setting.
-- **What a change of how prompts are read has to pass**: `serve/ds41/read_gate.sh`. At 51 places the engine as it is, the same with some experts elsewhere and the
-  change are held to a read with every cold expert on the cards (`FNX_DS41_BULK_COPY=2`: no row is rounded to 8 bits for the CPU) and to one in decode
-  windows, over 32 tokens of the conversation behind each. Its controls say whether a place tips by rounding alone, and whether a lane is the same once its state has
-  been put back. The rules are in `serve/ds41/read_gate.py`; a change that claims the same bits has KL 0 everywhere.
+- **What a change of how prompts are read has to pass**: `serve/ds41/read_gate.sh`. It reads up to where one of the model's replies begins, 52 times, 170 to 9,000
+  rows: as the engine is, the same with some experts elsewhere, and with the change. All are held to a read with every cold expert on the cards
+  (`FNX_DS41_BULK_COPY=2`: no row is rounded to 8 bits for the CPU), and the short ones to one in decode windows, over 32 tokens of the reply. A sum that is
+  only rounded otherwise has to pass as well, or the gate is void. The rules are in `serve/ds41/read_gate.py`.
+  The first run (28 turns behind 133,000 tokens, some 190 rows each): any two ways of reading are 0.0002 to 0.003 nat apart, the reply costs the same in all
+  of them to 0.002, a lane is the same bits once its state has been put back, and the prices with `QUICK=7` pass. The longer reads have not run yet.
+- **In the middle of a file that a tool answered with nothing can be judged.** Behind 124,000 tokens of an agent's conversation the model predicts such text
+  badly and is sure of itself, 4 nats a token at an entropy of 1. There any two ways of reading are 0.7 to 0.9 nat apart, two that differ in the rounding of one
+  sum as much as any, and none predicts the text better.
 
 **What limits it.** The cold experts. In a read of 190 rows an expert has two rows and costs little more than its read from RAM, 167 us against 143 at 131 GB/s:
 of the first stage's 401 ms with the settings above 312 are the CPU's, and RAM alone would need 284. What the cards do by themselves is 3 ms a layer: attention
