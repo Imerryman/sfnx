@@ -406,6 +406,7 @@ The ones that change results or are worth knowing. The rest are kernel-level tun
 | Setting | Effect |
 | --- | --- |
 | `FNX_DECODE_TIMING=1` | after each request decoded alone, a line on where its rounds went: the verify windows (wall, cards, launch), the draft layer's calls, commits, the rest |
+| `FNX_DRAFT_SURE=1` | a sampled reply that decodes alone ends each draft chain by how sharp the draft layer's distribution is at the next place, not at the one length that suits the text's average. How often drafts from a distribution that sharp stand, and what its time is worth, comes from the reply itself ([src/draft_sure.hpp](../src/draft_sure.hpp)). The replies' distribution is the model's either way, but a seed gives another reply. Not measured on the cards yet |
 | `FNX_DRAFT_LOG=1` | sampled replies decoded alone: a line on stderr for each round, with what every draft said of itself and the chance the model gives it (the fields: `draft_said`, [src/session.cpp](../src/session.cpp)). For fitting when a chain should end; the replies are the same |
 | `FNX_PF_TIMING=1` | a line a prompt pass: its rows and time, the host's enqueueing, the experts copied in or read in place |
 

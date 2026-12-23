@@ -303,10 +303,10 @@ bin/sfnx_server_test: tools/sfnx_server_test.cpp tools/sfnx.cpp tools/sfnx_serve
 bin/pipe_state_test: tools/pipe_state_test.cpp src/seq_state.cpp src/engine.hpp src/pipe_state.hpp src/pipe_chan.hpp src/pipe_remote.hpp build/ncard build/model
 	mkdir -p bin && g++-14 -O2 -std=c++17 -Wall -I$(CUDA)/include $(CPU_DEFS) -pthread -o $@ tools/pipe_state_test.cpp src/seq_state.cpp
 # a lone lane's reply with windows ahead (FNX_AHEAD): the real session over an engine made of two small tables
-bin/session_ahead_test: tools/session_ahead_test.cpp src/session.cpp src/seq_state.cpp src/session.hpp src/engine.hpp src/env.hpp build/ncard build/model
+bin/session_ahead_test: tools/session_ahead_test.cpp src/session.cpp src/seq_state.cpp src/session.hpp src/draft_sure.hpp src/engine.hpp src/env.hpp build/ncard build/model
 	mkdir -p bin && g++-14 -O2 -std=c++17 -Wall -I$(CUDA)/include $(CPU_DEFS) -pthread -o $@ tools/session_ahead_test.cpp src/session.cpp src/seq_state.cpp
 test-bin: bin/sfnx_server_test bin/pipe_state_test bin/session_ahead_test
-bin/batch_together_test: tools/batch_together_test.cpp src/batch.cpp src/session.cpp src/seq_state.cpp src/batch.hpp src/batch_plan.hpp src/session.hpp src/engine.hpp src/env.hpp build/ncard build/model
+bin/batch_together_test: tools/batch_together_test.cpp src/batch.cpp src/session.cpp src/seq_state.cpp src/batch.hpp src/batch_plan.hpp src/session.hpp src/draft_sure.hpp src/engine.hpp src/env.hpp build/ncard build/model
 	mkdir -p bin && g++-14 -O2 -std=c++17 -Wall -I$(CUDA)/include $(CPU_DEFS) -pthread -o $@ tools/batch_together_test.cpp src/batch.cpp src/session.cpp src/seq_state.cpp
 test-bin: bin/batch_together_test
 

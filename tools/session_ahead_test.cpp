@@ -24,6 +24,7 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+#include "../src/draft_sure.hpp"
 #include "../src/engine.hpp"
 #include "../src/session.hpp"
 
@@ -49,7 +50,7 @@ struct Toy {
     std::map<std::vector<int>, std::vector<bool>> saved;   // the same of the states saved, by their tokens
     int after = 0;                                  // draft calls since the last commit
     size_t room = 0;                                // the positions there are pages for (0: enough)
-    long aheads = 0, kept = 0, dropped = 0, asked = 0;
+    long aheads = 0, kept = 0, dropped = 0, asked = 0, longer = 0;   // longer: windows with a chain of two drafts or more
 
     void make(int v, uint64_t seed, float noise) {
         vocab = v;
@@ -135,7 +136,7 @@ void Engine::prefill(const std::vector<int>& t, int) {
 void Engine::verify_launch(const std::vector<int>& t) {
     check(!toy.launched && !toy.finished, "a window launched before the last was committed");
     check(!t.empty() && (int) t.size() <= MAXT && pos_ + (int) t.size() <= max_ctx_, "a window's rows");
-    toy.win = t, toy.launched = true;
+    toy.win = t, toy.launched = true, toy.longer += t.size() > 2;
 }
 bool Engine::ahead_fits(int T) const {
     return toy.two && toy.launched && toy.guess.empty() && T >= 1 && T <= MAXT && pos_ + (int) toy.win.size() + T <= max_ctx_;
@@ -508,11 +509,13 @@ void sampled(uint64_t seed, float noise, const Sampling& base, int lookup, int r
     Engine e(no_model(), 4096);
     Session s(e, 4, lookup, {EOS});
     std::map<std::vector<int>, long> got;
+    long offered = 0, rounds = 0;
     for (int i = 0; i < runs; ++i) {
         Sampling smp = base;
         smp.seed = 1000003ull * (uint64_t) (i + 1) + seed;
         GenStats st;
         ++got[run(e, s, prompt, LEN, smp, st)];
+        offered += st.drafts_offered, rounds += st.rounds;
     }
     double chi = 0, rest_want = 0;
     long rest_got = runs;
@@ -527,8 +530,10 @@ void sampled(uint64_t seed, float noise, const Sampling& base, int lookup, int r
     if (rest_want >= 8) chi += (rest_got - rest_want) * (rest_got - rest_want) / rest_want, ++cells;
     for (const auto& g : got) check(want.count(g.first), "a sequence the model cannot give");
     const double df = cells - 1, z = (std::cbrt(chi / df) - (1 - 2 / (9 * df))) / std::sqrt(2 / (9 * df));   // Wilson-Hilferty
-    std::printf("sampled (t %.1f, presence %.1f, repeat %.1f, lookup %d): %d replies over %d cells, chi-square %.0f, z %.2f; %ld guesses kept, %ld dropped\n",
-                base.temperature, base.pen_present, base.pen_repeat, lookup, runs, cells, chi, z, toy.kept, toy.dropped);
+    std::printf("sampled (t %.1f, presence %.1f, repeat %.1f, lookup %d%s): %d replies over %d cells, chi-square %.0f, z %.2f; %ld guesses kept, %ld dropped, "
+                "%.2f drafts a round\n", base.temperature, base.pen_present, base.pen_repeat, lookup, std::getenv("FNX_DRAFT_SURE") ? ", by sharpness" : "", runs, cells,
+                chi, z, toy.kept, toy.dropped, (double) offered / (double) rounds);
+    check(toy.longer > runs / 20, "chains of more than one draft");
     check(toy.kept > runs / 20 && toy.dropped > runs / 20, "guesses kept and dropped");
     check(z < 4.5, "sampled tokens are not the model's distribution");
 }
@@ -598,8 +603,32 @@ void logged() {
     std::printf("drafts' log: %ld rounds, the same replies; %ld of %ld first drafts stood, %.0f by the overlap\n", rounds, stood, firsts, expected);
 }
 
+// where a chain ends with FNX_DRAFT_SURE: it goes on through places with one token left and not past a flat one, by what this reply has
+// seen of them, and sooner where the reply makes its tokens fast
+void sure_chains() {
+    const SureChain::Cost cost{11.2, 1.3, 0.65, 3.5};
+    const auto length = [](SureChain& c, const std::vector<double>& most) {
+        c.begin(most[0]);
+        size_t k = 1;
+        while (k < most.size() && c.more() && c.offer(most[k])) ++k;
+        return k;
+    };
+    SureChain c(cost);
+    check(length(c, {1, 1, 1, 1, 1, 1}) == 6, "places with one token left are drafted through");
+    check(length(c, {1, 1, 0.3, 1, 1, 1}) == 2, "a flat place ends the chain");
+    check(length(c, {0.3, 1, 1, 1, 1, 1}) == 1, "and so does one that begins it");
+    for (int i = 0; i < 200; ++i) c.saw(0.3, true), c.saw(1.0, false), c.begin(0.3), (void) c.offer(0.3), c.round(2, 1, 0, false);
+    check(length(c, {0.3, 0.3, 0.3, 0.3}) == 4 && length(c, {0.3, 1, 1, 1}) == 1, "in a reply where the flat ones stand and the sharp ones fall it is the other way round");
+    SureChain fast(cost), slow(cost);
+    for (int i = 0; i < 200; ++i) fast.round(12, 0, 0, false), slow.round(1, 0, 0, false);
+    fast.begin(1.0), slow.begin(1.0);
+    check(!fast.offer(0.7) && slow.offer(0.7), "a doubtful draft is worth its row where tokens come slowly, not where lookups bring twelve a round");
+    std::puts("chains by sharpness: ok");
+}
+
 int main() {
     try {
+        sure_chains();
         setenv("FNX_AHEAD_MIN", "0", 1);   // a guess behind every window: more of them than the session would run
         with({}, false, greedy);
         with({}, false, first_message);
@@ -618,6 +647,11 @@ int main() {
         s.temperature = 0.7f, s.top_p = 0.95f, s.pen_present = 0.6f, s.pen_repeat = 1.2f, s.pen_last_n = 5;
         sampled(13, 0.8f, s, 0, 200000);
         sampled(14, 0.4f, s, 15, 200000);
+        setenv("FNX_DRAFT_SURE", "1", 1);
+        s = Sampling{}, s.temperature = 0.5f;
+        sampled(15, 0.8f, s, 0, 200000);
+        s.temperature = 0.7f, s.top_p = 0.95f, s.pen_present = 0.6f, s.pen_repeat = 1.2f, s.pen_last_n = 5;
+        sampled(16, 0.4f, s, 15, 200000);
         std::puts("session_ahead_test: ok");
     } catch (const std::exception& e) {
         std::fprintf(stderr, "session_ahead_test: %s\n", e.what());

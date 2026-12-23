@@ -1,4 +1,5 @@
 #include "session.hpp"
+#include "draft_sure.hpp"
 #include "session_stops.hpp"
 #include "env.hpp"
 #if FNX_DS41
@@ -622,6 +623,11 @@ Finish Session::generate(int max_new, const Sampling& s, const std::function<voi
         }
         return best;
     };
+    // FNX_DRAFT_SURE=1: a sampled reply's chains end by how sharp each place's distribution is (draft_sure.hpp), not at one length. A
+    // window under way when the one before it stood whole takes 3.5 ms off a round (4 + 2 V100s, 2026-12-23)
+    const bool sure = samp_drafts && adapt && env_flag("FNX_DRAFT_SURE");
+    SureChain chain({ROUND_MS, DRAFT_ROW_MS, DRAFT_CALL_MS, saved > 0.0 ? 3.5 : 0.0});
+    const auto most = [](const Dist& q) { return q.p.front(); };   // (the likeliest first: make_dist)
     std::mt19937_64 rng(s.seed ? *s.seed : std::random_device{}());
     std::uniform_real_distribution<double> unif(0.0, 1.0);
     const auto t0 = std::chrono::steady_clock::now();
@@ -647,23 +653,26 @@ Finish Session::generate(int max_new, const Sampling& s, const std::function<voi
     int chain_src = 0;           // the draft layer's row its next chain call goes on from
     std::vector<int> guess;
     std::vector<Dist> gqs;
+    Dist looked;                 // sure: the place after the last draft, looked at and not offered (empty: it was not)
     bool guess_mtp = false;      // it is the draft layer's chain (false: a lookup's)
     double lk_tried = 1.0, lk_stood = 0.6;   // guesses behind lookup windows, and those kept (decayed)
     int lk_passed = 0;                       // lookup windows without one since: every 8th runs one, so they stay measured
     auto at_depth = [](size_t j) { return std::min(j, (size_t) MAXT - 1); };   // a chain position's place in tried, stood
-    // one draft from the draft layer for the token after pen_seq (the penalty window before it)
-    auto draft_one = [&](int T, bool from_main, int src_row, const std::vector<int>& toks, int pos0, const std::vector<int>& pen_seq,
-                         Dist& q) {
+    // the draft layer on the token after pen_seq (the penalty window before it): its likeliest, and the distribution to draw from
+    auto draft_call = [&](int T, bool from_main, int src_row, const std::vector<int>& toks, int pos0, const std::vector<int>& pen_seq,
+                          Dist& q) {
         Engine::Penalties::Row pen;
         if (pen_drafts) pen = penalty_row(pen_seq, s);
-        int d = e_.draft(T, from_main, src_row, toks, pos0, pen_drafts ? &pen : nullptr, samp_drafts);
+        const int d = e_.draft(T, from_main, src_row, toks, pos0, pen_drafts ? &pen : nullptr, samp_drafts);
         st.draft_ms += e_.last_draft_ms, st.draft_gpu_ms += e_.last_draft_gpu_ms, ++st.draft_calls;
-        q = Dist{};
-        if (samp_drafts) {
-            q = make_dist(e_.last_draft_cands, s);
-            d = draw(q, unif(rng));
-        }
+        q = samp_drafts ? make_dist(e_.last_draft_cands, s) : Dist{};
         return d;
+    };
+    // one draft from it
+    auto draft_one = [&](int T, bool from_main, int src_row, const std::vector<int>& toks, int pos0, const std::vector<int>& pen_seq,
+                         Dist& q) {
+        const int d = draft_call(T, from_main, src_row, toks, pos0, pen_seq, q);
+        return samp_drafts ? draw(q, unif(rng)) : d;
     };
     // the guess behind the window of x (at position p) and drafts, empty when it is not worth its rows. A lookup's goes on
     // in the text it copies; a chain's from the draft layer's last row, its calls on the last stage while that one waits
@@ -681,16 +690,29 @@ Finish Session::generate(int max_new, const Sampling& s, const std::function<voi
             return;
         }
         const int k = (int) drafts.size();
-        double reach = agreed ? stood[at_depth((size_t) k)] / tried[at_depth((size_t) k)] : 0.0;   // the token after them is the chain's next
-        for (int j = 0; j < k; ++j) reach *= stood[at_depth((size_t) (depth + j))] / tried[at_depth((size_t) (depth + j))];   // every draft stands
-        const int m = 1 + std::min(chain_len(), K_);
+        double reach = 1.0;
+        for (int j = 0; j < k; ++j)   // every draft stands
+            reach *= sure ? chain.promise(most(qs[(size_t) j])) : stood[at_depth((size_t) (depth + j))] / tried[at_depth((size_t) (depth + j))];
+        if (!sure) reach *= agreed ? stood[at_depth((size_t) k)] / tried[at_depth((size_t) k)] : 0.0;   // the token after them is the chain's next
+        int m = 1 + (sure ? K_ : std::min(chain_len(), K_));
+        while (sure && m > 1 && !e_.ahead_fits(m)) --m;
         if (reach < AHEAD_MIN || !e_.ahead_fits(m)) return;
         std::vector<int> pen_seq;
         if (pen_drafts) pen_seq.assign(seq.size() > (size_t) s.pen_last_n ? seq.end() - s.pen_last_n : seq.begin(), seq.end());
         guess_mtp = true;
         for (int j = 0; j < m; ++j) {
             Dist q;
-            guess.push_back(draft_one(1, false, chain_src, {j ? guess.back() : drafts.back()}, p + k - 1 + j, pen_seq, q));
+            if (sure) {
+                if (j > 1 && !chain.more()) break;
+                if (j == 0 && !looked.p.empty()) q = std::move(looked), looked = Dist{};   // this very place
+                else (void) draft_call(1, false, chain_src, {j ? guess.back() : drafts.back()}, p + k - 1 + j, pen_seq, q);
+                if (j == 0 && reach * chain.promise(most(q)) < AHEAD_MIN) return;
+                if (j == 1) chain.begin(most(q));
+                if (j > 1 && !chain.offer(most(q))) break;
+                guess.push_back(draw(q, unif(rng)));
+            } else {
+                guess.push_back(draft_one(1, false, chain_src, {j ? guess.back() : drafts.back()}, p + k - 1 + j, pen_seq, q));
+            }
             gqs.push_back(std::move(q));
             chain_src = 0;
             if (j == 0) {   // as after a commit: the text it copies, when there is one
@@ -747,11 +769,12 @@ Finish Session::generate(int max_new, const Sampling& s, const std::function<voi
         // drafts that would run past the context are cut; a window must fit at least its first row
         const int h = (int) tail.size(), room = e_.max_ctx() - e_.pos() - h - 1;
         if (room < 0) break;
-        if ((int) drafts.size() > room) drafts.resize(room), qs.resize(room);
+        if ((int) drafts.size() > room) drafts.resize(room), qs.resize(room), looked = Dist{};
         std::vector<int> rows(tail);
         rows.push_back(x);
         rows.insert(rows.end(), drafts.begin(), drafts.end());
         const int p = e_.pos();
+        const bool under_way = launched;
         const auto tv = std::chrono::steady_clock::now();
         std::vector<int> o;
         if (two) {
@@ -831,11 +854,13 @@ Finish Session::generate(int max_new, const Sampling& s, const std::function<voi
                 const size_t i = at_depth((size_t) (depth + j));
                 tried[i] = tried[i] * DECAY + 1.0;
                 stood[i] = stood[i] * DECAY + (j < acc ? 1.0 : 0.0);
+                if (sure) chain.saw(most(qs[(size_t) j]), j < acc);
             }
             if (!guess.empty() && acc == (int) drafts.size()) {   // the guess's first token, a draft further
                 const size_t i = at_depth(drafts.size());
                 tried[i] = tried[i] * DECAY + 1.0;
                 stood[i] = stood[i] * DECAY + (hit ? 1.0 : 0.0);
+                if (sure) chain.saw(most(gqs[0]), hit);
             }
         } else if (!guess.empty()) {
             lk_tried = lk_tried * DECAY + 1.0;
@@ -857,6 +882,7 @@ Finish Session::generate(int max_new, const Sampling& s, const std::function<voi
                 done = true;
             }
         }
+        if (sure) chain.round(used, (int) drafts.size(), std::max(0, (int) drafts.size() - 1), under_way);
         const auto tc = std::chrono::steady_clock::now();
         if (log_drafts) {   // place, kind (M the draft layer's chain, L a lookup), drafts, those that stood, the window's and the drafting ms
             std::fprintf(stderr, "draft: %d %c %zu %d %.2f %.2f%s\n", p + h, mtp_round ? 'M' : drafts.empty() ? '-' : 'L', drafts.size(), n - 1 - h,
@@ -898,6 +924,7 @@ Finish Session::generate(int max_new, const Sampling& s, const std::function<voi
             e_.ngram_prefetch(w);
         };
         drafts.clear();
+        looked = Dist{};
         if (!hit) prefetch();
 #if FNX_DS41
         ds41_drafts();prefetch();continue;
@@ -945,7 +972,21 @@ Finish Session::generate(int max_new, const Sampling& s, const std::function<voi
         mtp_round = true;
         drafts = {d1}, qs = {std::move(q1)};
         prefetch();
-        for (int j = 1; j < k; ++j) {
+        if (sure) chain.begin(most(qs[0]));
+        while (sure && (int) drafts.size() < K_ && chain.more()) {
+            if (pen_drafts) pen_seq.push_back(drafts.back());
+            Dist q;
+            (void) draft_call(1, false, chain_src, {drafts.back()}, p + kept - 1 + (int) drafts.size(), pen_seq, q);
+            chain_src = 0;
+            if (!chain.offer(most(q))) {
+                looked = std::move(q);
+                break;
+            }
+            drafts.push_back(draw(q, unif(rng)));
+            qs.push_back(std::move(q));
+            prefetch();
+        }
+        for (int j = 1; !sure && j < k; ++j) {
             if (pen_drafts) pen_seq.push_back(drafts.back());
             Dist q;
             drafts.push_back(draft_one(1, false, chain_src, {drafts.back()}, p + kept - 1 + j, pen_seq, q));
