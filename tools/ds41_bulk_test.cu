@@ -604,12 +604,14 @@ __global__ void k_bits(unsigned* p, size_t words) {   // any bits: every table e
         p[i] = x;
     }
 }
-// A chunk's experts in MXFP4's planes, then in each pair of UD-Q2_K_XL's kinds, the same jobs over random bits
+// A chunk's experts in MXFP4's planes, then in each pair of UD-Q2_K_XL's kinds, the same jobs over random bits: a chunk of a long read on the hot
+// experts, and a short read on all of them, some four rows each, whose time is mostly the weights' tiles
 void speed(Rng& g) {
-    constexpr int C = 2048, NE = 120;
     using iqh::Kind;
-    for (int ffs : {384, 608, 928, 1152}) {
-        const int nb = ffs / 32;
+    struct Read { int rows, experts, reps; };
+    for (const Read read : {Read{2048, 120, 3}, Read{192, 384, 15}})
+    for (int ffs : {832, 320, 928, 1152}) {
+        const int nb = ffs / 32, C = read.rows, NE = read.experts;
         const size_t most = (3 * size_t(ffs) * N / 32 * 17 + 255) / 256 * 256;   // MXFP4's slot, the largest
         Dev<uint8_t> w(most * NE);
         k_bits<<<1280, 256>>>(reinterpret_cast<unsigned*>(w.p), w.n / 4);
@@ -621,6 +623,8 @@ void speed(Rng& g) {
         // (a row may meet an expert twice here; nothing measured depends on it)
         BulkPicks p;
         p.set(pick.data(), C);
+        int met = 0;
+        for (int e = 0; e < NE; ++e) met += p.at[size_t(e) + 1] > p.at[size_t(e)];
         std::vector<int> all(NE);
         std::iota(all.begin(), all.end(), 0);
         const auto launches = bulk_launches(p, pw.data(), all, 2048, [](int i) { return i; });
@@ -638,8 +642,8 @@ void speed(Rng& g) {
             const auto planes = bulk::ExpertForm::PLANES;
             const bulk::Experts gu_{nullptr, 0, dg.p, 2 * ffs, N, way < 0 ? planes : bulk::ExpertForm::IQ_ROWS, kinds.gu, 0};
             const bulk::Experts dn_{nullptr, 0, dd.p, N, ffs, kinds.dn == Kind::MXFP4 ? planes : bulk::ExpertForm::IQ_COLS, kinds.dn, 0};
-            double ms = 0;
-            for (int rep = 0; rep < 3; ++rep) {
+            std::vector<double> took;
+            for (int rep = 0; rep < read.reps; ++rep) {
                 std::vector<std::unique_ptr<Dev<int>>> ints;
                 std::vector<std::unique_ptr<Dev<fnx::BigJob>>> jobs;
                 std::vector<std::unique_ptr<Dev<float>>> ws;
@@ -659,10 +663,12 @@ void speed(Rng& g) {
                     bulk::add_items(bo.p, part.p, ints[4 * i + 1]->p, ints[4 * i + 2]->p, ints[4 * i + 3]->p, int(l.row.size()), 0);
                 }
                 cu(cudaDeviceSynchronize());
-                ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+                took.push_back(std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
             }
+            std::sort(took.begin(), took.end());
+            const double ms = took[took.size() / 2];
             if (way < 0) mx = ms;
-            std::printf("  %d rows on %d experts of %d FF values, %s: %.1f ms, %.2f us a row, %.1f T products/s, %.2f of MXFP4's time\n", C, NE, ffs,
+            std::printf("  %d rows on %d experts of %d FF values, %s: %.2f ms, %.2f us a row, %.1f T products/s, %.2f of MXFP4's time\n", C, met, ffs,
                         way < 0 ? "MXFP4" : (std::string(fnx::iq::name(kinds.gu)) + " / " + fnx::iq::name(kinds.dn)).c_str(), ms, ms * 1e3 / C, double(C) * TOPK * 3 * ffs * N / ms / 1e9, ms / mx);
         }
     }
