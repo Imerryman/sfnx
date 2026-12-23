@@ -82,6 +82,12 @@ def arms(args):
             else: lo, hi = q([100 * (a / b - 1) for a, b in zip(drawn, base[1])]); told = f"{100 * (hour(x) / base[0] - 1):+.0f}% ({lo:+.0f} to {hi:+.0f})"
             lo, hi = q(drawn); f = sorted(y for _, _, z in got[k] for y in z)
             print(f"| {k} | {len(x)} | {st.fmean(a for a, _ in x):.1f} | {st.fmean(b for _, b in x):.0f} | {hour(x):.0f} ({lo:.0f} to {hi:.0f}) | {told} | {f[int(.95 * (len(f) - 1))]:.1f}, {f[-1]:.1f} s |")
+        edges, every = (0, 40, 110, 200, 330, 1e9), [r for x in X.values() for _, r in x]   # the same without a straight line: stretches with about as much read, held against each other
+        spans = list(zip(edges, edges[1:])); part = [sum(a <= r < b for r in every) / len(every) for a, b in spans]
+        print("\nWindows a second in stretches with about as much read, and at the mix all arms have together\n\n| | " + " | ".join(f"{a} to {b:.0f} tokens a second" if b < 1e9 else f"{a} and more" for a, b in spans) + " | at the common mix |\n|---|" + "---|" * (len(spans) + 1))
+        for k, x in X.items():
+            m = [[w_ for w_, r_ in x if a <= r_ < b] for a, b in spans]; got_ = [(q_, st.fmean(y)) for q_, y in zip(part, m) if y]
+            print(f"| {k} | " + " | ".join(f"{st.fmean(y):.1f} ({len(y)})" if y else "-" for y in m) + f" | {sum(a * b for a, b in got_) / sum(a for a, _ in got_):.1f} |")
 
 
 if __name__ == "__main__":
