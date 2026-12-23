@@ -1184,7 +1184,7 @@ class StrataEngine:
             self.slot_cv.notify_all()
         return freed
 
-    YIELDS_MAX = 2   # #656: how often one request's prompt read gives way to a shorter waiting one
+    YIELDS_MAX = 2   # #656: how often one request's prompt read gives way to a shorter waiting one (config "giveway_times")
 
     def _take_control(self, cancel, plen: int, after_epoch: int | None = None):
         """Waits for the control lines (one prompt read at a time), yielding None heartbeats; False when cancelled.
@@ -4921,7 +4921,7 @@ CONFIG_KEYS = frozenset((
     "sampling", "reasoning_effort", "reasoning_budget_tokens", "reasoning_close_retry", "answer_room",
     "fit_max_tokens", "repeat_stop_tokens", "anthropic_thinking",
     # admission
-    "giveway_new_tokens"))
+    "giveway_new_tokens", "giveway_times"))
 # the "vision" section's keys (Vision.reader_args, vision_env and the CPU fallback read them)
 VISION_KEYS = frozenset(("exe", "cpu_exe", "mmproj", "model", "gpu", "threads", "max_tokens", "min_tokens",
                          "cuda_device"))
@@ -5359,6 +5359,10 @@ def main(argv=None) -> int:
     svc.answer_room = cfg.get("answer_room") is not False
     svc.reasoning_close_retry = cfg.get("reasoning_close_retry") is True    # #1053: opt-in, off by default
     StrataEngine.giveway_new = cfg.get("giveway_new_tokens") is True          # #656 by tokens to read: opt-in, off by default
+    times = cfg.get("giveway_times", StrataEngine.YIELDS_MAX)
+    if not isinstance(times, int) or isinstance(times, bool) or times < 0:
+        raise SystemExit(f"[sfnx] config giveway_times: a count, not {times!r}")
+    StrataEngine.YIELDS_MAX = times
     if cfg.get("reasoning_effort") is not None:         # #1641: the thinking level of requests that name none
         try:
             svc.config_effort = clean_shared_defaults({"reasoning_effort": cfg["reasoning_effort"]}).get("reasoning_effort")

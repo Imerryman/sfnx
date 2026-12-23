@@ -28,6 +28,8 @@ TEMP = float(os.environ.get("TEMP", "0"))
 cfg.update(log=str(out / f"{label}.engine.log"), port=port, host="127.0.0.1", exe=str(Path("bin/sfnx").resolve()),
            tokenizer=str(Path("data/tokenizer-ds41").resolve()), cwd=str(Path.cwd()))
 cfg.pop("gpu", None)
+if times := os.environ.get("GIVEWAY"):   # a long read gives way to turns with fewer tokens to read, so many times
+    cfg.update(giveway_new_tokens=True, giveway_times=int(times))
 (out / f"{label}.config.json").write_text(json.dumps(cfg, indent=1))
 env = dict(os.environ, PYTHONPATH=f"/bench/site:{Path.cwd()}", PYTHONDONTWRITEBYTECODE="1")
 t0 = time.monotonic()

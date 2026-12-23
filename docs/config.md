@@ -42,13 +42,19 @@ The front end reads these keys and stops at start on any other, naming it: `exe`
 `log`, `gpu` (the cards, as `CUDA_VISIBLE_DEVICES`), `parallel`, `engine_silence_s`, `vision`, `tokenizer`,
 `model_name`, `host`, `port`, `api_key`, `allowed_hosts`, `api_monitor`, `sampling`, `reasoning_effort`,
 `reasoning_budget_tokens`, `reasoning_close_retry`, `answer_room`, `fit_max_tokens`, `repeat_stop_tokens`,
-`anthropic_thinking`, `giveway_new_tokens`. The `vision` section takes `exe`, `cpu_exe`, `mmproj`, `model`, `gpu`, `threads`, `max_tokens`,
+`anthropic_thinking`, `giveway_new_tokens`, `giveway_times`. The `vision` section takes `exe`, `cpu_exe`, `mmproj`, `model`, `gpu`, `threads`, `max_tokens`,
 `min_tokens`, `cuda_device`, and needs `--vision` in `args`. Unknown `sampling` keys stop the start too.
 
 `giveway_new_tokens: true` (default off): a long prompt read gives way to a waiting request (#656) by the tokens each
 would read, not their prompts' lengths: the waiter's prompt less the longest start of it a batch slot holds (a
 conversation's next turn), against what is left of the read by its last progress line. Off, a returning 150k-token
 conversation with a 100-token turn counts as 150k and waits out any shorter cold read.
+
+`giveway_times: N` (default 2): how often one read gives way. Beside a read of a minute, agents ask for dozens of short turns, and from the third on
+they waited for its end.
+
+What a slot holds is known only of requests that ran in one. A conversation that had the engine to itself ran outside them, so its next turn counts whole,
+and it waited 67 s for another's read of 120,000 tokens. DeepSeek's `FNX_DS41_SERVER_SLOTS=1` keeps every request in a slot: set both.
 
 The front end's own environment (names kept from Strata): `STRATA_API_KEY` and `STRATA_ALLOWED_HOSTS` (as the config's
 keys), `STRATA_DEBUG=1` (each reply's raw text in the journal; the unit sets it), `STRATA_LITERAL_STOP=0` (a stop token

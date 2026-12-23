@@ -110,6 +110,27 @@ class ParallelServiceYield(tp.FakeEngineCase):
         self.assertEqual(yields[:1], [[admitted[0][1], str(80 * 32)]], log)
         self.assertFalse(any(self.engine.slot_busy))
 
+    def shorts_beside_a_long_read(self, times):
+        """Four short requests, one after another, while a prompt of about a second is read: how often that gave way."""
+        self.start(2)
+        self.engine.YIELDS_MAX = times
+        long = threading.Thread(target=lambda: self.chat("long " * 900, max_tokens=8))
+        long.start()
+        for k in range(4):
+            time.sleep(0.15)
+            self.assertEqual(self.chat(f"short {k}", max_tokens=8)["choices"][0]["message"]["content"], "ok, done.")
+        long.join(30)
+        self.assertFalse(long.is_alive())
+        self.assertFalse(any(self.engine.slot_busy))
+        return sum(x.startswith("YIELD ") for x in self.log.read_text().splitlines())
+
+    def test_a_read_gives_way_twice(self):
+        self.assertEqual(self.shorts_beside_a_long_read(2), 2)
+
+    def test_a_read_gives_way_as_often_as_it_is_told(self):
+        """giveway_times: agents' short turns go before a read of a minute, not two of them."""
+        self.assertGreater(self.shorts_beside_a_long_read(10), 2)
+
     def test_no_way_given_to_a_long_one(self):
         """Two prompts of about the same length: no BYIELD (it only goes to a much shorter one)."""
         self.start(2)
