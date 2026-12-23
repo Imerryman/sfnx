@@ -54,7 +54,10 @@ conversation with a 100-token turn counts as 150k and waits out any shorter cold
 stays in a request without tools as well. DeepSeek's own encoder leaves out what comes before the last question then
 (`drop_thinking`), and keeps all of it once tools are declared. A request can say it for itself on every API, and wins:
 `"chat_template_kwargs": {"drop_thinking": false}`, or `true`. Kept, a turn's reasoning stays in the context for good,
-and the next prompt begins with everything the engine holds; dropped, it parts from that at the last question.
+and the next prompt begins with everything the engine holds; dropped, it parts from that at the last question. What
+became of it is in each request's record (`/api/requests`, the monitor's "Earlier reasoning"), as counts: `replies`
+in the request, those that `came` with reasoning, those `written` into the prompt, and those `lost`: sent with some by
+this server and back without. The journal says the last once a client, and once each form that holds no text to read.
 
 The front end's own environment (names kept from Strata): `STRATA_API_KEY` and `STRATA_ALLOWED_HOSTS` (as the config's
 keys), `STRATA_DEBUG=1` (each reply's raw text in the journal; the unit sets it), `STRATA_LITERAL_STOP=0` (a stop token

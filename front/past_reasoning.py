@@ -22,7 +22,13 @@ CONTENT_KINDS = ("thinking", "reasoning", "reasoning_text", "redacted_thinking")
 class Past:
     """What the earlier replies of one request came back with: kinds and counts, never text."""
     client: str = ""
+    path: str = ""                                     # the API it came by
     unread: Counter = field(default_factory=Counter)   # a form without text to read -> how many replies had nothing else
+    replies: list = field(default_factory=list)        # of each reply: whether it came with reasoning, and its calls' ids
+
+    def saw(self, messages: list[dict], call_id: str = "id") -> None:
+        self.replies = [(bool(m.get("reasoning_content")), [c.get(call_id) for c in m.get("tool_calls") or []])
+                        for m in messages if m.get("role") == "assistant"]
 
 
 def client_name(address: str, agent: str | None) -> str:

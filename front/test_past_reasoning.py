@@ -10,6 +10,7 @@ import contextlib
 import functools
 import io
 import json
+import random
 import unittest
 import urllib.error
 import urllib.request
@@ -361,6 +362,87 @@ class Keep(EveryModel):
                         after = front.prompt(path, [ASKED, *sent_back(path, raw), {"role": "user", "content": "go on"}], tools=False)
                         same = next(i for i, (a, b) in enumerate(zip(held + [None], after)) if a != b)
                         self.assertEqual(same, len(held) if keep else len(held) - len(front.engine.script) - 1)
+
+
+class Journal(EveryModel):
+    """The request's record counts the earlier replies, those that came with reasoning, those whose reasoning is in the prompt, and those that
+    were sent with some and came without; the last is said, once a client."""
+
+    def counts(self, front):
+        return front.svc.request_records()[0]["past_reasoning"]
+
+    def test_the_counts_are_the_prompts(self):
+        for front in self.each():
+            for seed in range(25):
+                rng, turns, came = random.Random(seed), [ASKED], 0
+                for k in range(rng.randrange(1, 9)):
+                    thought = {"reasoning_content": f"WHY{k}!"} if rng.random() < 0.7 else {}
+                    came += bool(thought)
+                    if rng.random() < 0.5:
+                        turns += [{"role": "assistant", "content": rng.choice(["", "Said."]), "tool_calls": [{**CALLS[0], "id": f"c{k}"}], **thought}, {**RESULT, "tool_call_id": f"c{k}"}]
+                    else:
+                        turns += [{"role": "assistant", "content": "Said.", **thought}, ASKED]
+                more = {"reasoning_effort": rng.choice([None, "none", "low"]), "chat_template_kwargs": rng.choice([{}, {"drop_thinking": False}])}
+                with self.subTest(seed=seed):
+                    text = front.text(CHAT, turns, tools=rng.random() < 0.5, **more)
+                    self.assertEqual(self.counts(front), {"replies": sum(t["role"] == "assistant" for t in turns), "came": came, "written": text.count("WHY"), "lost": 0})
+
+    REPLIES = {"deepseek": 'WHY</think>Said.\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name="f">\n<｜DSML｜ parameter name="a" string="false">1</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls>',
+               "flash-next": "WHY\n</think>\n\nSaid.\n\n<tool_call>\n<function=f>\n<parameter=a>\n1\n</parameter>\n</function>\n</tool_call>"}
+
+    def reply(self, front, model, path, thinks=True):
+        """A reply with a call as the client has it, and the call's result."""
+        text = self.REPLIES[model.split(",")[0]]
+        front.play(text if thinks else text.split("</think>")[1].lstrip("\n"))
+        effort = {} if thinks else {"thinking": {"type": "disabled"}} if path == MESSAGES else {"reasoning": {"effort": "none"}} if path == RESPONSES else {"reasoning_effort": "none"}
+        asks = "input" if path == RESPONSES else "messages"
+        status, raw, _ = front.post(path, {asks: [ASKED], "tools": TOOLS[path], "stream": True, "max_output_tokens" if path == RESPONSES else "max_tokens": 400, **effort})
+        self.assertEqual(status, 200, raw)
+        turn = sent_back(path, raw)
+        if path == CHAT:
+            return turn + [{**RESULT, "tool_call_id": turn[0]["tool_calls"][0]["id"]}]
+        if path == MESSAGES:
+            return turn + [{"role": "user", "content": [{"type": "tool_result", "tool_use_id": turn[0]["content"][-1]["id"], "content": "done"}]}]
+        return turn + [{"type": "function_call_output", "call_id": turn[-1]["call_id"], "output": "done"}]
+
+    @staticmethod
+    def without_reasoning(path, turns):
+        if path == RESPONSES:
+            return [t for t in turns if t.get("type") != "reasoning"]
+        if path == CHAT:
+            return [{k: v for k, v in t.items() if k != "reasoning_content"} for t in turns]
+        return [{**t, "content": [b for b in t["content"] if b["type"] != "thinking"]} for t in turns]
+
+    def test_replies_that_lost_their_reasoning_are_said_once_a_client(self):
+        for model in ("deepseek", "deepseek, written", "flash-next"):
+            front = self.fronts[model]
+            for path in (CHAT, MESSAGES, RESPONSES):
+                with self.subTest(model=model, path=path):
+                    asks, turns = "input" if path == RESPONSES else "messages", self.reply(front, model, path)
+
+                    def said(history, agent, tools=True):
+                        _, _, out = front.post(path, {asks: [ASKED, *history], **({"tools": TOOLS[path]} if tools else {})}, agent)
+                        self.assertNotIn("WHY", out)
+                        return [x for x in out.splitlines() if "came back without the reasoning" in x]
+
+                    self.assertEqual(said(turns, f"whole{path}"), [])
+                    self.assertEqual(self.counts(front), {"replies": 1, "came": 1, "written": 1, "lost": 0})
+                    bare = self.without_reasoning(path, turns)
+                    self.assertEqual(said(bare, f"bare{path}/1", tools=False), [])          # (nothing would be written of it)
+                    self.assertEqual(self.counts(front)["lost"], 1)
+                    line, = said(bare, f"bare{path}/1")
+                    self.assertIn(f"{path}: 1 of 1 earlier replies came back without the reasoning this server sent", line)
+                    self.assertEqual(self.counts(front), {"replies": 1, "came": 0, "written": 0, "lost": 1})
+                    self.assertEqual(said(bare, f"bare{path}/1"), [])                       # once
+                    self.assertEqual(len(said(bare, f"other{path}/1")), 1)
+                    self.assertEqual(said(self.reply(front, model, path, thinks=False), "never/1"), [])   # it never had any
+                    self.assertEqual(self.counts(front)["lost"], 0)
+
+    def test_the_ids_kept_have_an_end(self):
+        front = self.fronts["deepseek"]
+        with mock.patch("front.server.THOUGHT_CALLS_MAX", 3):
+            ids = [self.reply(front, "deepseek", CHAT)[1]["tool_call_id"] for _ in range(5)]
+        self.assertEqual(list(front.svc.thought_calls), ids[-3:])
 
 
 class Unread(EveryModel):

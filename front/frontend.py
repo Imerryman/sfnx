@@ -281,6 +281,16 @@ class TemplateProfile:
             raise ValueError(f"reasoning effort {level!r} has no level in the {self.name} template")
         return {**kwargs, **dict(self.specials), "reasoning_effort": self.levels[level]}
 
+    def reasoning_written(self, messages: list[dict], tools, kwargs: dict) -> int:
+        """How many of the messages' reasonings the prompt holds (`kwargs`: the template's, as kwargs() gives them)."""
+        asked = -1
+        if self.drops_reasoning:
+            if kwargs.get("enable_thinking") is False:
+                return 0
+            if not tools and kwargs.get("drop_thinking") is not False:
+                asked = max((i for i, m in enumerate(messages) if m.get("role") == "user"), default=-1)
+        return sum(bool(m.get("reasoning_content")) for m in messages[asked + 1:])
+
     def tools(self, tools):
         """The request's tools (flat: name, description, parameters) as the template reads them."""
         if not self.nested_tools or not tools:
@@ -805,6 +815,8 @@ def openai_to_messages(req: dict, past: past_reasoning.Past | None = None) -> tu
         elif k == "reasoning_effort" and "enable_thinking" not in kwargs:
             kwargs.update(effort_kwargs(v))
     kwargs.update(drop_kwargs(req))
+    if past is not None:
+        past.saw(messages)
     return _late_system_to_user(messages), tools, kwargs
 
 
@@ -919,6 +931,8 @@ def anthropic_to_messages(req: dict, think_unasked: bool = True,
         # request that gives its own reasoning_budget_tokens (#123) asks for thinking, so it thinks as before.
         kwargs["enable_thinking"] = False
     kwargs.update(drop_kwargs(req))
+    if past is not None:
+        past.saw(messages)
     return _late_system_to_user(messages), tools, kwargs
 
 

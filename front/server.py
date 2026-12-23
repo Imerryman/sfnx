@@ -81,6 +81,9 @@ IM_START = "<|im_start|>"
 IM_END = "<|im_end|>"
 
 
+THOUGHT_CALLS_MAX = 20000   # the calls of our own replies that thought, by their ids: enough for every conversation still going on
+
+
 # How long close() gives the engine at each step of ending it (seconds). Module values so that a test can shorten them.
 ENGINE_QUIT_WAIT_S, ENGINE_TERM_WAIT_S, ENGINE_KILL_WAIT_S = 20, 5, 20
 
@@ -2441,6 +2444,7 @@ class Service:
         self.config_effort = None                     # #1641: the config's "reasoning_effort": the level for requests with none
         self.keep_reasoning = False                   # the config's "keep_past_reasoning": requests without tools keep it too
         self.past_said = set()                        # note_past: (form, client) already said
+        self.thought_calls = collections.OrderedDict()   # ids of the calls in replies sent with reasoning (note_past), oldest first
         self.fifo = threading.Lock()
 
         self.embeddings = threading.local()           # the current request's image embeddings file (GENI)
@@ -2857,13 +2861,17 @@ class Service:
                 "ram": {"used_gib": scaled(hw.get("ram_used"), 2 ** 30, 1),
                         "total_gib": scaled(hw.get("ram_total"), 2 ** 30, 1)} if hw.get("ram_total") else None}}
 
+    def template_kwargs(self, kwargs) -> dict:
+        """A request's kwargs as the loaded template takes them, the config's keep_past_reasoning in them."""
+        return self.profile.kwargs({"drop_thinking": False, **kwargs} if self.keep_reasoning else kwargs)
+
     def encode_prompt(self, messages, tools, kwargs, store: bool = True) -> list[int]:
         """The request's prompt: the template rendered and tokenized.  #537: a <think> / </think> written inside a
         message's text is encoded as the text it is, not as the model's reasoning markers (the template's own are).
         A control token's text (<|im_start|>, <|im_end|>, <|endoftext|>, ...) inside a message is text as well: only
         the control tokens the template writes are control tokens.  `store=False` (a token count) reuses the kept
         prompts without adding or replacing one."""
-        kwargs = self.profile.kwargs({"drop_thinking": False, **kwargs} if self.keep_reasoning else kwargs)
+        kwargs = self.template_kwargs(kwargs)
         written = self.written(messages, tools, kwargs, store) if self.written else None
         if written:
             prompt, plain = written
@@ -2929,8 +2937,22 @@ class Service:
         if self.prompts is not None:
             self.prompts.forget(ids)
 
-    def note_past(self, past: Past) -> None:
-        """The forms of earlier reasoning that hold no text to read, said once a form and client: kinds and counts."""
+    def note_past(self, past: Past, messages, tools, kwargs) -> None:
+        """The earlier replies' reasoning in the request's record: how many replies there are, how many came with it, how
+        many of those the prompt holds, and how many were sent with some and came without.  Said once a client, kinds and
+        counts only: the last of these in a request with tools, where the model needs it, and the forms that hold no text."""
+        with self.status_lock:
+            lost = sum(not came and any(c in self.thought_calls for c in calls) for came, calls in past.replies)
+        counts = {"replies": len(past.replies), "came": sum(came for came, _ in past.replies),
+                  "written": self.profile.reasoning_written(messages, tools, self.template_kwargs(kwargs)), "lost": lost}
+        record = getattr(self.request_trace, "record", None)
+        if record is not None:
+            with self.status_lock:
+                record["past_reasoning"] = counts
+        if tools and lost and ("lost", past.client) not in self.past_said:
+            self.past_said.add(("lost", past.client))
+            print(f"[sfnx] {past.path}: {lost} of {len(past.replies)} earlier replies came back without the reasoning this server sent with "
+                  f"them ({past.client}): the model thinks it all again (said once a client)", flush=True)
         for form, n in past.unread.items():
             if (form, past.client) not in self.past_said:
                 self.past_said.add((form, past.client))
@@ -2944,7 +2966,7 @@ class Service:
         # `cancel` (#1999): set when the client hangs up; the downloads, the wait for the turn and the encodes stop
         # between pictures and raise ClientGone
         if past is not None:
-            self.note_past(past)
+            self.note_past(past, messages, tools, kwargs)
         fetched = self._note_unreadable_tool_images(messages, cancel)
         ids = encoded_ids = self.encode_prompt(messages, tools, kwargs)
         if force and not self.thinks(kwargs):
@@ -3112,8 +3134,25 @@ class Service:
                   f"{el:.0f} s", flush=True)
         return now
 
-    def run(self, ids, thinking, tools, max_new, sampling, cancel, force=None,
-            declared_only=False) -> Iterator[tuple[str, object]]:
+    def run(self, *args, **kw) -> Iterator[tuple[str, object]]:
+        """_run.  The ids of a reply's calls are kept if it thought before them, each before the client has it: by them note_past
+        tells a client that sends the reply back without its reasoning."""
+        thought, events = False, self._run(*args, **kw)
+        try:
+            for kind, x in events:
+                if kind == "event":
+                    thought = thought or x.kind == "reasoning"
+                    if thought and x.kind in ("tool_start", "tool_call"):
+                        with self.status_lock:
+                            self.thought_calls[x.call.id] = None
+                            while len(self.thought_calls) > THOUGHT_CALLS_MAX:
+                                self.thought_calls.popitem(last=False)
+                yield kind, x
+        finally:
+            events.close()
+
+    def _run(self, ids, thinking, tools, max_new, sampling, cancel, force=None,
+             declared_only=False) -> Iterator[tuple[str, object]]:
         """Yields ("event", Event) as text arrives, then ("done", {"finish": .., "completion_tokens": ..}).
         `force` (forced_call): the opening of the call the reply must make - see prepare()."""
         # the model card's sampling for this thinking state, then the config's block, then the Chat settings shared with
@@ -4424,7 +4463,7 @@ def make_handler(svc: Service):
                 items.close()
 
         def _past(self) -> Past:
-            return Past(client_name(self.client_address[0], self.headers.get("User-Agent")))
+            return Past(client_name(self.client_address[0], self.headers.get("User-Agent")), self.path.split("?")[0])
 
         def _openai(self, req):
             req = svc.with_shared(req, "openai")

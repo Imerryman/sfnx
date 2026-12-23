@@ -200,6 +200,8 @@ def input_messages(req: dict, past: past_reasoning.Past | None = None) -> list[d
     if open_turn is not None and open_turn.keys() == {"role", "content", "reasoning_content"} and not open_turn["content"]:
         messages.pop()                               # thinking and nothing behind it: the model begins its turn anew
         past_reasoning.nothing_in(["nothing behind it at the end of the input"], past)
+    if past is not None:
+        past.saw(messages, "_call_id")
     _order_tool_results(messages)
     # leading system/developer messages (Codex: instructions, then its developer message) become one system message
     # at the start; later ones become user messages in place, as on the chat path

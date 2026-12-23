@@ -960,7 +960,7 @@ async function openRequest(id) {
 function renderRequest(d) {
   const started = new Date(d.started_at * 1000).toLocaleTimeString([], {hour: "2-digit", minute: "2-digit", second: "2-digit"});
   $("req-title").textContent = `${d.path} · ${started}`;
-  const e = d.engine;
+  const e = d.engine, past = d.past_reasoning;
   $("req-msg").textContent = e ? "" : REQ_FINAL.includes(d.state)
     ? "No engine figures: the request ended before the engine finished it."
     : "Running: the engine's figures come when it ends.";
@@ -969,6 +969,8 @@ function renderRequest(d) {
     ["State", `${d.state}${d.http_status ? ` · HTTP ${d.http_status}` : ""}${d.error ? ` · ${d.error.message || ""}` : ""}`],
     ["Model", d.model],
     ["Mode", d.stream ? "streamed" : "one JSON response"],
+    ["Earlier reasoning", past && past.replies ? `${fmt(past.came)} of ${fmt(past.replies)} earlier replies came with it · ${fmt(past.written)} in the prompt` +
+      (past.lost ? ` · ${fmt(past.lost)} lost by the client` : "") : null],
     ["Waited", d.queue_s || d.load_s ? `${secs(d.queue_s)} in the queue${d.load_s ? `, ${secs(d.load_s)} restarting the engine` : ""}` : null],
     ["First token", secs(d.first_token_s)],
     ["Wall time", secs(d.wallclock_s)],

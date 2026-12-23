@@ -65,6 +65,8 @@ async function showDetail() {
   text("detail-time", new Date(value.started_at * 1000).toLocaleString());
   text("detail-wall", seconds(value.wallclock_s ?? ((Date.now() / 1000) - value.started_at)));
   text("detail-load", seconds(value.load_s)); text("detail-queue", seconds(value.queue_s)); text("detail-first", seconds(value.first_token_s));
+  const past = value.past_reasoning;
+  text("detail-past", past?.replies ? `${past.came} of ${past.replies} came, ${past.written} in the prompt${past.lost ? `, ${past.lost} lost` : ""}` : "—");
   text("detail-prompt", value.usage?.prompt_tokens ?? value.usage?.input_tokens ?? "—");
   text("detail-tokens", value.usage?.completion_tokens ?? value.usage?.output_tokens ?? "—");
   text("detail-speed", speed(value.timings?.predicted_per_second)); text("detail-format", value.response_format || "text");
