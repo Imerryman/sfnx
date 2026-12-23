@@ -48,9 +48,11 @@ The front end reads these keys and stops at start on any other, naming it: `exe`
 `min_tokens`, `cuda_device`, and needs `--vision` in `args`. Unknown `sampling` keys stop the start too.
 
 `giveway_new_tokens: true` (default off): a long prompt read gives way to a waiting request (#656) by the tokens each
-would read, not their prompts' lengths: the waiter's prompt less the longest start of it a batch slot holds (a
-conversation's next turn), against what is left of the read by its last progress line. Off, a returning 150k-token
-conversation with a 100-token turn counts as 150k and waits out any shorter cold read.
+would read, not their prompts' lengths: the waiter's prompt less the longest start of it the engine holds (a
+conversation's next turn), against what is left of the read by its last progress line. The engine holds what a batch slot
+holds and, with a conversation cache, the last conversations answered, as many as there are slots, those that ran alone
+among them; one that its log says was evicted no longer counts, and none does once part of that log was missed. Off, a
+returning 150k-token conversation with a 100-token turn counts as 150k and waits out any shorter cold read.
 
 `engine_silence_s` (seconds; 0: never): an engine that owes a request something and prints nothing for this long is ended, its
 requests end with an error, and the next one starts it again, as after a crash (a `stage` pair ends the front end, whose unit
