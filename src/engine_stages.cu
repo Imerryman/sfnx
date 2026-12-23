@@ -21,6 +21,7 @@
 #include "engine_parts.hpp"
 #include "env.hpp"
 #include "graph_capture.hpp"
+#include "lane_tables.hpp"
 #include "pipe.hpp"
 #include "pipe_sched.hpp"
 #if FNX_DS41
@@ -375,39 +376,15 @@ void Engine::stage_let_go(int slot) {
     H.dropped = false;
 }
 
-// The lanes of a window's rows into the tables of graph gi on a card, as step and verify_rows do (engine_common.cu)
-static void lane_tables(CardBuf& b, bool step, size_t gi, const std::vector<int>& lanes, const RowSegs& sg, int T) {
-    if (!step && !b.row_pos) b.row_pos = dalloc<int>(MAXT);
-    if (!b.lane_rows[gi]) b.lane_rows[gi] = dalloc<const int*>((size_t) LANE_ROW_COLS * MAXT);
-    std::vector<const int*> rows((size_t) LANE_ROW_COLS * MAXT, nullptr);
-    for (int r = 0; r < T; ++r) {
-        const LaneDev& LD = b.lanes[(size_t) lanes[(size_t) (step ? r : sg.row_lane[(size_t) r])]];
-        rows[(size_t) r] = step ? LD.ctl : b.row_pos + r;
-        rows[(size_t) (MAXT + r)] = LD.pt;
-        lane_row_extra(rows.data(), r, LD);
+// lane_tables' room, on the current card
+struct CardRoom {
+    template <class T> void make(T*& p, size_t n) const {
+        if (!p) p = dalloc<T>(n);
     }
-    ck(cudaMemcpy(b.lane_rows[gi], rows.data(), rows.size() * sizeof(const int*), cudaMemcpyHostToDevice), "lane rows");
-    if (!b.lane_gdn[gi]) b.lane_gdn[gi] = dalloc<float*>((size_t) 2 * NL * MAXT);
-    std::vector<float*> gdn((size_t) 2 * NL * MAXT, nullptr);
-    std::vector<const int*> sctl((size_t) MAXT, nullptr);
-    std::vector<int> srow0((size_t) MAXT, 0);
-    for (int s = 0; s < (int) lanes.size(); ++s) {
-        const int i = step ? s : sg.order[(size_t) s];
-        const LaneDev& LD = b.lanes[(size_t) lanes[(size_t) i]];
-        for (int l = 0; l < NL; ++l) {
-            gdn[(size_t) l * MAXT + s] = LD.S[(size_t) l];
-            gdn[(size_t) (NL + l) * MAXT + s] = LD.chist[(size_t) l];
-        }
-        sctl[(size_t) s] = LD.ctl;
-        srow0[(size_t) s] = sg.r0[(size_t) i];
+    template <class T> void put(T* to, const std::vector<T>& from, const char* what) const {
+        ck(cudaMemcpy(to, from.data(), from.size() * sizeof(T), cudaMemcpyHostToDevice), what);
     }
-    ck(cudaMemcpy(b.lane_gdn[gi], gdn.data(), gdn.size() * sizeof(float*), cudaMemcpyHostToDevice), "lane recurrent rows");
-    if (step) return;
-    if (!b.seg_ctl[gi]) b.seg_ctl[gi] = dalloc<const int*>(MAXT);
-    if (!b.seg_row0[gi]) b.seg_row0[gi] = dalloc<int>(MAXT);
-    ck(cudaMemcpy(b.seg_ctl[gi], sctl.data(), sctl.size() * sizeof(const int*), cudaMemcpyHostToDevice), "segment ctl");
-    ck(cudaMemcpy(b.seg_row0[gi], srow0.data(), srow0.size() * sizeof(int), cudaMemcpyHostToDevice), "segment rows");
-}
+};
 
 #if FNX_DS41
 // The graph of T rows into its place gi on every card, for a window kind in slot `slot`, over these lanes and row counts, and the rows' lanes into its
@@ -423,7 +400,7 @@ double Engine::stage_capture(StageKind kind, size_t gi, const std::vector<int>& 
         CardBuf& b = *cb_[c];
         ck(cudaSetDevice(b.dev), "set");
         card_slot(b, slot);
-        if (kind != SW_VERIFY) lane_tables(b, kind == SW_STEP, gi, lanes, sg, T);
+        if (kind != SW_VERIFY) lane_tables(b, kind == SW_STEP, gi, lanes, sg, T, LANE_ROW_COLS, CardRoom{});
         ck(cudaStreamSynchronize(0), "tables");   // staged is not arrived, and b.st does not wait for the default stream
     }
     const auto place = [&](CardBuf& b) -> CardBuf::GraphSlot& { return (win ? b.win_graphs : b.batch_graphs)[gi]; };
@@ -750,7 +727,7 @@ Engine::StageWin& Engine::stage_launch(StageKind kind, const std::vector<int>& l
                 CardBuf& b = *cb_[c];
                 ck(cudaSetDevice(b.dev), "set");
                 card_slot(b, slot);
-                if (kind != SW_VERIFY) lane_tables(b, kind == SW_STEP, w.gi, lanes, sg, T);
+                if (kind != SW_VERIFY) lane_tables(b, kind == SW_STEP, w.gi, lanes, sg, T, LANE_ROW_COLS, CardRoom{});
                 if (kind != SW_VERIFY) ck(cudaStreamSynchronize(0), "lane tables");   // on the legacy stream, which b.st does not wait for
                 ck(cudaStreamBeginCapture(b.st, cudaStreamCaptureModeRelaxed), "begin capture");
             }

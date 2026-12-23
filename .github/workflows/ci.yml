@@ -106,7 +106,7 @@ jobs:
           git -C llama.cpp fetch -q --depth 1 https://github.com/ggml-org/llama.cpp a37cc46104eb50900d5ab4a9ba02a0abdac039db
           git -C llama.cpp checkout -q FETCH_HEAD
       - name: Build
-        run: make -j"$(nproc)" FNX_MODEL=${{ matrix.model || 'fnx' }} ARCH=${{ matrix.arch }} FNX_NCARD=${{ matrix.ncard }} ${{ matrix.targets || 'lab bin/sfnx test-bin' }} bin/kv_layout_test bin/sfnx_server_test
+        run: make -j"$(nproc)" FNX_MODEL=${{ matrix.model || 'fnx' }} ARCH=${{ matrix.arch }} FNX_NCARD=${{ matrix.ncard }} ${{ matrix.targets || 'lab bin/sfnx test-bin' }} bin/kv_layout_test bin/lane_tables_test bin/sfnx_server_test
       - run: bin/sfnx_server_test
       - run: bin/pipe_state_test
         if: matrix.model != 'nano' && matrix.model != 'ds41'
@@ -115,6 +115,7 @@ jobs:
       - run: bin/batch_together_test   # a window's lanes drafting in one call: the drafts, draws and tokens of one call a lane
         if: matrix.model != 'nano' && matrix.model != 'ds41'
       - run: bin/kv_layout_test
+      - run: bin/lane_tables_test   # a window in stages: every address its kernels follow to the lanes has something behind it
       - run: bin/sfnx_input_test
       - run: bin/batch_plan_test
         if: matrix.model != 'nano' && (matrix.model != 'ds41' || matrix.ncard == 6)

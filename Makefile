@@ -47,7 +47,7 @@ MAKEFLAGS += --no-builtin-rules
 .SUFFIXES:
 build: bin/sfnx bin/sfnx-vision
 test-bin: bin/fnx_run bin/batch_test bin/cache_test bin/sample_test bin/gguf_test bin/topk_test bin/qsa_split_test bin/sfnx_input_test bin/batch_plan_test \
-          bin/stage_test bin/pf_ring_plan_test bin/rope_test bin/card_check_test bin/ple_test bin/ff_split_test bin/split_plan bin/kv_layout_test \
+          bin/stage_test bin/pf_ring_plan_test bin/rope_test bin/card_check_test bin/ple_test bin/ff_split_test bin/split_plan bin/kv_layout_test bin/lane_tables_test \
           bin/xfer_bench bin/sum_direct_test
 CONFIG ?= serve/sfnx.json
 # The config is checked as the front end checks it before loading anything (front.check_config), so a config it would
@@ -139,7 +139,7 @@ NANO_GOALS += bin/cpu_pool_test bin/cpu_pool_bench
 # ds41 (WP5): the pipeline stages' CPU checks (src/pipe.hpp, src/pipe_sched.hpp, the prompt ring per stage) and their GPU
 # check without a model (tools/pipe_gpu_test.cu: the hand-off and a stage's ring on two cards)
 NANO_GOALS += bin/pipe_sched_test bin/pf_ring_plan_test bin/pipe_gpu_test
-NANO_GOALS += bin/kv_layout_test bin/sfnx_server_test
+NANO_GOALS += bin/kv_layout_test bin/lane_tables_test bin/sfnx_server_test
 # ds41 (WP6): the expert tier's CPU test, model-free as the pool's, and its kernels' test on a card (no model file)
 NANO_GOALS += bin/tier_test bin/tier_kern_test
 $(if $(and $(filter 0,$(FNX_NANO)),$(filter $(NANO_BIN),$(MAKECMDGOALS))),$(error $(filter $(NANO_BIN),$(MAKECMDGOALS)): make FNX_MODEL=nano))
@@ -153,7 +153,7 @@ nano: $(NANO_BIN) bin/sfnx bin/sfnx-vision bin/fnx_run
 # The stage-only GPU load tool accepts arbitrary ordinals. Eight cards require the full engine preflight.
 DS41_BIN := bin/ds41_probe bin/ds41_contract_test $(if $(and $(filter 1,$(FNX_DS41)),$(filter 8,$(FNX_NCARD))),,bin/ds41_load_test)
 DS41_GOALS := ds41 $(DS41_BIN) bin/gguf_test bin/sfnx_input_test bin/rope_test
-DS41_GOALS += bin/kv_layout_test bin/sfnx_server_test
+DS41_GOALS += bin/kv_layout_test bin/lane_tables_test bin/sfnx_server_test
 # ds41 WP8 attention goals begin
 DS41_BIN += bin/ds41_top_test bin/ds41_attn_test
 DS41_GOALS += bin/ds41_top_test bin/ds41_attn_test
@@ -334,6 +334,9 @@ bin/kv_capacity: tools/kv_capacity.cpp src/kv_capacity.hpp src/kernels.hpp src/m
 	mkdir -p bin && g++-14 -O2 -std=c++17 -Wall -I$(CUDA)/include $(CPU_DEFS) -o $@ tools/kv_capacity.cpp
 bin/kv_layout_test: tools/kv_layout_test.cpp src/kv_capacity.hpp src/kernels.hpp src/model.hpp src/card_split.hpp build/ncard build/model
 	mkdir -p bin && g++-14 -O2 -std=c++17 -Wall -I$(CUDA)/include $(CPU_DEFS) -o $@ tools/kv_layout_test.cpp
+# the tables a batched window's graph finds its lanes by, for every model that runs in stages: no address in them without room behind it
+bin/lane_tables_test: tools/lane_tables_test.cpp src/lane_tables.hpp src/model.hpp src/card_split.hpp src/gguf.hpp build/ncard build/model
+	mkdir -p bin && g++-14 -O2 -std=c++17 -Wall $(CPU_DEFS) -o $@ tools/lane_tables_test.cpp
 # ---- ds41 (WP3): the CPU expert pool on the CPU alone (g++, no CUDA): src/cpu_pool.*, src/numa_arena.*. Its kernels are
 # Broadwell's AVX2 tier; fp-contract off keeps every product and sum where src/cpu_mx_ref.hpp states them (the test holds
 # the kernels to it bit for bit). The test's dequant reference is ggml's MXFP4 to_float, compiled from $(LLAMA)'s
