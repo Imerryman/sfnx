@@ -151,6 +151,9 @@ def report(paths, arms, say=print, also=(), runs=None):
     if runs is not None and len(titles) != runs:
         missing.append(f"{len(titles)} runs are there and not {runs}")
     every = {k: v for k, v in every.items() if len(v) == len(names)}
+    if missing and not every:
+        say("THE GATE IS VOID, there is nothing left to judge. Not in the table: " + "; ".join(missing))
+        return 3
     if len(names) < 4 or not every:
         raise SystemExit("read_gate: the yardstick, the engine as it is, the same with experts moved, and one more: four arms, and tokens behind their reads")
     if not names[2].startswith("moved"):

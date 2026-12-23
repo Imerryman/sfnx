@@ -142,7 +142,7 @@ class ReadGate(unittest.TestCase):
             for i, x in enumerate(lines):
                 if x.split()[4:5] == ["6"] and x[0] != "#": lines[i] = " ".join([*x.split()[:6], "nan", "0.5", "7", "1.0", *["nan"] * 7])
         rc, said = self.verdict(edit=all_of_it)
-        self.assertEqual(rc, 3, said)
+        self.assertTrue(rc == 3 and "nothing left to judge. Not in the table: made up: 960 lines with a value that is no number" in said, said)
 
     def test_the_lab_s_own_table(self):
         # line for line what tools/ds41_contract_test.cpp has the lab's writer make (turns_tables)
