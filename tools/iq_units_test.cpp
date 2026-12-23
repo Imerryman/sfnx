@@ -13,6 +13,7 @@
 #define GGML_COMMON_IMPL_CPP
 #include "ggml-common.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -28,10 +29,14 @@ void dequantize_row_iq2_xs(const block_iq2_xs*, float*, int64_t);
 void dequantize_row_iq2_s(const block_iq2_s*, float*, int64_t);
 void dequantize_row_iq3_xxs(const block_iq3_xxs*, float*, int64_t);
 void dequantize_row_iq3_s(const block_iq3_s*, float*, int64_t);
-[[noreturn]] void ggml_abort(const char* file, int line, const char*, ...) { std::fprintf(stderr, "ggml_abort at %s:%d\n", file, line), std::abort(); }
-[[noreturn]] size_t ggml_row_size(ggml_type, int64_t) { std::abort(); }
-[[noreturn]] const char* ggml_type_name(ggml_type) { std::abort(); }
-[[noreturn]] size_t ggml_type_size(ggml_type) { std::abort(); }
+// what else ggml-quants.c calls, none of it on the way to these (ggml.h declares them)
+void ggml_abort(const char* file, int line, const char*, ...) {
+    std::fprintf(stderr, "ggml_abort at %s:%d\n", file, line);
+    std::abort();
+}
+size_t ggml_row_size(ggml_type, int64_t) { std::abort(); }
+const char* ggml_type_name(ggml_type) { std::abort(); }
+size_t ggml_type_size(ggml_type) { std::abort(); }
 }
 
 namespace {
