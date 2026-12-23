@@ -480,7 +480,7 @@ private:
     std::vector<StageWin> wins_;               // [stage_slots()]: the window in each slot
 #if FNX_DS41
     // Once a card has flagged an error in a window, nothing between the cards is right any more (ds41_words.cuh), whatever a caller makes of the exception: this Engine gives out
-    // nothing further. Everything that takes or keeps a window's result asks fault_check first.
+    // nothing further. Everything that takes or keeps a window's result asks fault_check first, and so does what would launch another.
     std::string fault_;
     void fault_check() const { if (!fault_.empty()) throw std::runtime_error(fault_); }
     void window_errors(unsigned err, const char* what, const StageWin* w = nullptr);   // the cards' error words behind a window, before anything of it is taken: throws, and from then on fault_check does

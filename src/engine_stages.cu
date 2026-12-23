@@ -303,6 +303,7 @@ bool Engine::drop_graph() {
 Engine::StageWin& Engine::stage_launch(StageKind kind, const std::vector<int>& lanes_in, const std::vector<int>& counts_in,
                                        const std::vector<int>& tokens) {
 #if FNX_DS41
+    fault_check();   // (nothing more goes to cards one of which has flagged an error)
     const StageWin* previous = nullptr;
     bool wide = kind == SW_PROMPT32;
     if (kind == SW_PROMPT_NEXT) {

@@ -233,6 +233,7 @@ int Engine::prompt_bulk(const std::vector<int>& tokens) {
     // Cut short, or failed half way, what was left out counts from this read's end.
     if (!r.chunks[0].whole) lane.read_to = std::max(lane.read_to, end);
     const int rows = bulk_->read(r);
+    fault_check();   // (a card flagged a neighbour's window beside it: this Engine is done, and the lane has read nothing)
     history_.insert(history_.end(), tokens.begin(), tokens.begin() + rows);
     pos_ += rows;
     if (bulk_->beside_failed) std::rethrow_exception(std::exchange(bulk_->beside_failed, nullptr));
