@@ -69,13 +69,18 @@ struct SwapCopies final : CardCopies {
         cudaStream_t up = nullptr;
         std::vector<std::array<cudaEvent_t, BUFFERS>> done;   // by thread: an event belongs to one card
         std::array<Raw, 2> raw;
-        int fb0 = 0, fb1 = 0, turn = 0;
+        int fb0 = 0, fb1 = 0, turn = 0, stage = 0;
         std::vector<cudaEvent_t> there;    // by the card's slot: the last copy into it is whole
         cudaEvent_t behind = nullptr;      // what the next copies wait for: the stage's part of a window; null: nothing
     };
     std::vector<Card> cards;
     std::vector<Lane> lanes;
     const cpu::NumaArena* arena = nullptr;   // page-locked for the cards, or null
+    // FNX_DS41_ADAPT_IDLE=2. Whoever takes copies out of `off` has given them to the cards before the next one takes any: by stage, `sending`.
+    bool in_pauses = false;
+    CopiesPutOff off;
+    std::array<std::mutex, 2> sending;
+    std::array<std::vector<cudaEvent_t>, 2> on_its_way;   // the last swap sent in a pause, a card each
     SwapCopies(const std::vector<LoadedCard>& loaded, int threads, const std::vector<CardPlan>& plans, const cpu::NumaArena* pinned) : lanes(size_t(threads)), arena(pinned) {
         try {
             if (pinned) {
@@ -83,7 +88,7 @@ struct SwapCopies final : CardCopies {
                     cards.push_back({lc.device});
                     auto& c = cards.back();
                     const auto& p = plans.at(size_t(lc.logical));
-                    c.fb0 = p.fb0, c.fb1 = p.fb1;
+                    c.fb0 = p.fb0, c.fb1 = p.fb1, c.stage = p.stage;
                     ck(cudaSetDevice(c.device), "expert swap device");
                     c.there.resize(lc.experts.size());
                     for (auto& r : c.raw) {
@@ -129,7 +134,35 @@ struct SwapCopies final : CardCopies {
         cards.clear(), lanes.clear();
     }
     bool queued() const override { return arena != nullptr; }
-    void enqueue(int card, int layer, int ram, int to, void* gu, void* down) override {
+    void enqueue(int card, int layer, int ram, int to, void* gu, void* down, long due) override {
+        if (in_pauses) off.put(cards.at(size_t(card)).stage, {card, layer, ram, to, gu, down, due});
+        else send(card, layer, ram, to, gu, down);
+    }
+    // The stage's cards have nothing to do: the oldest swap that waits, once the one before it has arrived. Whether there is, or may be, another.
+    bool pause(int stage) {
+        std::lock_guard<std::mutex> l(sending[size_t(stage)]);
+        auto& before = on_its_way[size_t(stage)];
+        for (auto e : before) {
+            const auto state = cudaEventQuery(e);
+            if (state == cudaErrorNotReady) return true;
+            ck(state, "an expert sent in a pause");
+        }
+        before.clear();
+        for (const auto& c : off.one(stage)) send(c), before.push_back(cards[size_t(c.card)].there[size_t(c.to)]);
+        return !before.empty();
+    }
+    void needed(int stage, long ticket) {   // whatever window `ticket`'s tables have
+        std::lock_guard<std::mutex> l(sending[size_t(stage)]);
+        for (const auto& c : off.until(stage, ticket)) send(c);
+    }
+    void hurry() override {
+        for (int s = 0; s < int(sending.size()); ++s) {
+            std::lock_guard<std::mutex> l(sending[size_t(s)]);
+            for (const auto& c : off.all(s)) send(c);
+        }
+    }
+    void send(const CopiesPutOff::Copy& c) { send(c.card, c.layer, c.ram, c.to, c.gu, c.down); }
+    void send(int card, int layer, int ram, int to, void* gu, void* down) {
         constexpr size_t unit = size_t(N) * 17;   // 32 rows, or 32 columns of down
         auto& c = cards.at(size_t(card));
         auto& r = c.raw[size_t(c.turn++ & 1)];
@@ -151,6 +184,7 @@ struct SwapCopies final : CardCopies {
         ck(cudaEventRecord(there, r.st), "expert swap event");
     }
     void settle() override {
+        hurry();
         for (auto& c : cards)
             for (auto& r : c.raw)
                 if (r.st) ck(cudaSetDevice(c.device), "expert swap device"), ck(cudaStreamSynchronize(r.st), "expert swap sync");
@@ -259,7 +293,7 @@ struct CpuTier {
     std::vector<unsigned> picks_seen, picks_new;
     bool adapting = false;                  // the present Engine moves experts
     bool held = false;                      // (adapt_hold)
-    bool swap_idle = true;                  // (FNX_DS41_ADAPT_IDLE=0: copies queued on the cards start at once)
+    bool swap_idle = true;                  // (FNX_DS41_ADAPT_IDLE=0: copies queued on the cards start at once; 2: in pauses, SwapCopies::in_pauses)
     bool warming = false, timing = false;
     PhaseStats ticks{}, last_ticks{};
     cpu::MbService::Stats last_service{};
@@ -462,9 +496,14 @@ static void adapt_attach(CpuTier& t, size_t stage) {
         if ((on != 0 && on != 1) || (on && !t.residency)) throw std::runtime_error("FNX_DS41_ADAPT=1: the Model was loaded without it");
         t.adapting = on != 0, t.held = false;
         const auto idle = env_int("FNX_DS41_ADAPT_IDLE", 1);
-        if (idle != 0 && idle != 1) throw std::runtime_error("FNX_DS41_ADAPT_IDLE: 0 or 1");
+        if (idle < 0 || idle > 2) throw std::runtime_error("FNX_DS41_ADAPT_IDLE: 0, 1 or 2");
         t.swap_idle = idle == 1;
-        if (t.residency) t.residency->restart();
+        if (t.residency) t.residency->restart();   // (nothing is put off once this returns)
+        if (t.swap_copies) t.swap_copies->in_pauses = false;
+        if (t.adapting && idle == 2) {
+            if (!t.swap_copies->queued() || env_int("FNX_DS41_STAGE_QUEUE", 0) != 1) throw std::runtime_error("FNX_DS41_ADAPT_IDLE=2 needs FNX_DS41_STAGE_QUEUE=1 and FNX_DS41_PIN=1");
+            t.swap_copies->in_pauses = true;
+        }
         if (t.adapting) {
             const auto now = adapt_option(true, true, true);   // (what else it needs the load has seen to)
             t.residency->rule(now.swaps, float(now.lead));
@@ -773,10 +812,18 @@ std::vector<ExpertSwap> adapt_due(Runtime& rt, int stage, unsigned ticket) {
         for (const auto& f : rt.cpu_tier->residency->flips(stage, ticket)) out.push_back({f.layer, f.in, f.out, f.slot});
     return out;
 }
-void adapt_flip(Runtime& rt, int stage, unsigned ticket) { adapt_apply(rt, stage, adapt_due(rt, stage, ticket)); }
-void adapt_apply(Runtime& rt, int stage, const std::vector<ExpertSwap>& due) {
+void adapt_flip(Runtime& rt, int stage, unsigned ticket) { adapt_apply(rt, stage, ticket, adapt_due(rt, stage, ticket)); }
+bool adapt_in_pauses(const Runtime& rt) { return rt.cpu_tier && rt.cpu_tier->swap_copies && rt.cpu_tier->swap_copies->in_pauses; }
+bool adapt_pause(Runtime& rt, int stage) { return rt.cpu_tier->swap_copies->pause(stage); }
+void adapt_beside(Runtime& rt, int stage, unsigned ticket) {
+    if (adapt_in_pauses(rt)) rt.cpu_tier->swap_copies->needed(stage, long(ticket) + 1);
+}
+void adapt_apply(Runtime& rt, int stage, unsigned ticket, const std::vector<ExpertSwap>& due) {
+    if (adapt_in_pauses(rt)) rt.cpu_tier->swap_copies->needed(stage, long(ticket));
     if (due.empty()) return;
     auto& t = *rt.cpu_tier;
+    for (const auto& d : due)   // (its card would wait for the last copy into that slot, which is another expert's)
+        if (t.swap_copies->off.waits(stage, d.slot)) throw std::logic_error("ds41 adapt: an expert's place is taken before its copy was sent");
     for (const auto& d : due) t.in_vram[size_t(d.layer) * NEXP + d.in] = 1, t.in_vram[size_t(d.layer) * NEXP + d.out] = 0;
     const auto& st = rt.plan.model.stages[stage];
     for (int k = st.card0; k < st.card0 + st.ncard; ++k) {
@@ -819,7 +866,8 @@ void adapt_settled(Runtime& rt, int slot) {
 // Uploads slow a window that runs meanwhile, on the cards and in RAM. A window alone keeps the first stage busy for its first half and the
 // second for the rest: the second's cards take their experts as it is launched, the first's when it has left them. With another window on its way
 // the second stage has its pause once the older one is through it, and is asked as that one's last part is queued; the first has none,
-// and its experts follow the window just launched there all the same.
+// and its experts follow the window just launched there all the same. (FNX_DS41_ADAPT_IDLE=2: decided at the same moments, and sent when a stage's queue
+// has a pause.)
 void adapt_decide(Runtime& rt, unsigned launched, unsigned oldest, int slot, bool settling) {
     if (!rt.cpu_tier || !rt.cpu_tier->adapting || rt.cpu_tier->warming) return;
     auto& t = *rt.cpu_tier;

@@ -94,7 +94,7 @@ public:
         tell([&] {
             turn_ = 0;
             if (ticket) posted_ = ticket, launched_ = ticket;
-            if (ended) cards_.push_back({std::move(ended), ticket});
+            if (ended) cards_.push_back({std::move(ended), ticket, {}});
         });
         told_.notify_all();
     }
@@ -119,6 +119,10 @@ public:
     }
     bool sent(unsigned ticket) const { return launched_.load() >= ticket; }      // window `ticket`'s part is on the cards
     bool through(unsigned ticket) const { return through_.load() >= ticket; }   // and has ended
+    // Something short to launch whenever the stage has a pause: nothing lies on its cards but a window that waits there for its rows, nobody launches, and the
+    // stage is kept for nobody. On the queue's thread; says whether to ask again soon. wake() when it may have something new.
+    void pauses(std::function<bool()> what) { tell([&] { pause_ = std::move(what); }); }
+    void wake() { tell([] {}); }
     // Tests: how many ask and have no turn yet; and, once looked() returns, the queue has gone by everything as it was at the call.
     size_t asking() const {
         std::lock_guard<std::mutex> l(m_);
@@ -144,6 +148,7 @@ private:
     struct Job {
         Ended ended;
         unsigned ticket = 0;
+        std::function<bool()> ready;   // a window's that went there before its rows were made; empty: any other's
     };
     static double steady() { return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
     void turn(bool holds) {
@@ -167,13 +172,21 @@ private:
         for (;;) {
             // Nobody says when a job has ended or a window's rows are there: while something is under way this looks every 50 us.
             const auto news = [&] { return news_ || stop_; };
-            if (cards_.empty() && asks_.empty()) work_.wait(l, news);
+            if (cards_.empty() && asks_.empty() && !again_) work_.wait(l, news);
             else work_.wait_for(l, std::chrono::microseconds(50), news);
             news_ = false;
             if (stop_) return;
             if (failed_) continue;
             try {
                 look(l);
+                again_ = false;
+                // (who still asks now cannot be launched: his rows are not being made)
+                if (pause_ && !turn_ && !kept_ && (cards_.empty() || (cards_.size() == 1 && cards_.front().ready && !cards_.front().ready()))) {
+                    l.unlock();
+                    const bool again = pause_();
+                    l.lock();
+                    again_ = again;
+                }
                 ++looks_;
                 if (watched_) told_.notify_all();
             } catch (...) {
@@ -221,7 +234,7 @@ private:
             Ended ended = a.part.launch();
             l.lock();
             turn_ = 0;
-            cards_.push_back({std::move(ended), a.part.ticket});
+            cards_.push_back({std::move(ended), a.part.ticket, a.what.ready ? std::function<bool()>{} : a.part.ready});
             launched_ = a.part.ticket;
             if (a.part.last && keep_) kept_ = a.part.ticket;
             told_.notify_all();
@@ -231,7 +244,8 @@ private:
     const std::function<double()> clock_;   // ms
     mutable std::mutex m_;
     std::condition_variable work_, told_;   // for the queue's thread; for those who wait on it
-    bool news_ = false, stop_ = false, keep_ = true;
+    bool news_ = false, stop_ = false, keep_ = true, again_ = false;   // again_: pause_ wants to be asked soon
+    std::function<bool()> pause_;
     std::vector<Ask> asks_;
     std::deque<Job> cards_;                 // on the cards, in their order
     uint64_t takers_ = 0, turn_ = 0;        // turn_: who launches now

@@ -58,7 +58,12 @@ void adapt_flip(Runtime&, int stage, unsigned ticket);        // before the stag
 // them, by whoever launches that part, in front of it.
 struct ExpertSwap { int layer, in, out, slot; };
 std::vector<ExpertSwap> adapt_due(Runtime&, int stage, unsigned ticket);
-void adapt_apply(Runtime&, int stage, const std::vector<ExpertSwap>&);
+void adapt_apply(Runtime&, int stage, unsigned ticket, const std::vector<ExpertSwap>&);
+// FNX_DS41_ADAPT_IDLE=2: the copies wait for a pause of their stage. adapt_pause sends the next swap's there, and says whether to ask again soon;
+// adapt_beside, behind the stage's part of window `ticket`, those that the next window needs and no pause came for.
+bool adapt_in_pauses(const Runtime&);
+bool adapt_pause(Runtime&, int stage);
+void adapt_beside(Runtime&, int stage, unsigned ticket);
 void adapt_heat(CardBuf&, int slot);                          // in a card's part, after its graph: the picks so far to the host
 void adapt_settled(Runtime&, int slot);
 void adapt_reset(Runtime&);                                   // FNX_DS41_ADAPT_RESET=1, as an Engine is made: the placement of the load

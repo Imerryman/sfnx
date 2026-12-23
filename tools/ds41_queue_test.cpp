@@ -1,7 +1,8 @@
 // A stage's queue (src/ds41_stage_queue.hpp) on the CPU alone. Its rules one by one; then the queue step by step, with a clock that stands until the test
 // moves it and jobs that end when it says so: that a window beside a read that always has work waits its 30 ms and no more, that nothing comes between a
-// window and its draft, that whoever holds the queue has the launching to himself. Then everything at once, windows, a read and drafts against cards that
-// are a clock: no more than two jobs on the cards, windows in their order, none lost. And a launch that fails is told to whoever waits.
+// window and its draft, that whoever holds the queue has the launching to himself, that what is left for a pause finds one and disturbs nobody. Then
+// everything at once, windows, a read and drafts against cards that are a clock: no more than two jobs on the cards, windows in their order, none lost.
+// And a launch that fails is told to whoever waits.
 // No check depends on how fast this machine is or what else it does.
 #include "../src/ds41_stage_queue.hpp"
 
@@ -139,12 +140,39 @@ static void a_recording() {
     b.end('w');
 }
 
+// Something short for the stage's pauses: it is done when there is one, all of it though nobody says so again, and never beside a job, a turn or a draft.
+static void a_pause() {
+    std::atomic<int> left{0};
+    std::atomic<bool> rows{false};
+    Bench b;
+    b.q.pauses([&] { return left > 0 && --left > 0; });
+    const auto goes = [&](const std::string& when) { b.until([&] { return !left; }, "what was left for a pause, " + when); };
+    const auto stays = [&](const std::string& when) {
+        left = 1, b.q.wake(), b.q.looked();
+        expect(left == 1, "taken for a pause: " + when);
+    };
+    left = 3, b.q.wake(), goes("with nobody there");
+    b.stretch('a'), b.went("a"), stays("a job on the cards");
+    b.end('a'), goes("behind a job");
+    b.q.hold(), stays("somebody launches");
+    b.q.done({}), goes("behind a turn");
+    b.window(1, 'w', true), b.went("aw"), b.end('w'), stays("the stage is kept for a draft");
+    b.q.followed(1), goes("behind a draft");
+    b.q.post({2, [&b] { return b.job('e'); }, [&] { return rows.load(); }, false}), b.went("awe");
+    left = 2, goes("beside a window that waits for its rows");
+    rows = true, b.q.looked(), stays("a window that has them");   // (looked: what it began before the rows were there is over)
+    b.end('e'), goes("behind it");
+}
+
 // A window's second part: not on the cards, idle as they are, while its first is still waiting for its own.
 static void a_second_part() {
     std::atomic<bool> made{false}, coming{false};
+    std::atomic<int> left{0};
     Bench b;
+    b.q.pauses([&] { return left > 0 && --left > 0; });
     b.q.post({1, [&b] { return b.job('w'); }, [&] { return made.load(); }, false, [&] { return coming.load(); }});
     b.wait(1, "a window's second part before its first is launched");
+    left = 2, b.until([&] { return !left; }, "what was left for a pause, beside a window that may not come yet");
     b.stretch('r'), b.went("r"), b.wait(1, "and beside a read");
     b.end('r'), b.wait(1, "and behind it");
     coming = true, b.went("rw");
@@ -274,6 +302,7 @@ int main() {
     a_busy_read();
     a_draft();
     a_recording();
+    a_pause();
     a_second_part();
     for (unsigned seed = 1; seed <= 6; ++seed) traffic(seed, false), traffic(seed, true);
     failures();
