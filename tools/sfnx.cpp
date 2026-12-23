@@ -1095,7 +1095,7 @@ struct Server {
         const bool more = !is_eos(tok) && r.max_new > 1;
         // the draft layer over the window's rows, where it reads them, before the admission is answered: should the last stage's
         // process fail there, no request was told that it succeeded. Else the answer comes first, and the reply's state after it
-        const bool drafts = dec && (rows > 1 || fnx::reads_last_rows());
+        const bool drafts = dec && fnx::batch_drafts() == fnx::BatchDrafts::mtp && (rows > 1 || fnx::reads_last_rows());
         const auto start = [&] {
             std::vector<int> ctx(r.ids);
             ctx.push_back(tok);
