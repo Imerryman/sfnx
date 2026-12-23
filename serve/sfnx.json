@@ -20,7 +20,9 @@
   "--vision"
  ],
  "cwd": ".",
- "env": {},
+ "env": {
+  "FNX_ARENA_RESERVE_MIB": "2560"
+ },
  "tokenizer": "data/tokenizer-35b",
  "model_name": "qwen4-35b-a3b",
  "log": "serve/sfnx.log",
