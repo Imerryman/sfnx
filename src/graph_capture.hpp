@@ -81,18 +81,19 @@ public:
         ck(cudaStreamBeginCapture(stream, mode), "begin capture");
     }
 
-    void install(std::size_t i, cudaGraphExec_t& exec) {
+    // full: as if this card had no memory left for it (FNX_DS41_GRAPH_LIMIT)
+    void install(std::size_t i, cudaGraphExec_t& exec, bool full = false) {
         auto& origin = origins_[i];
         ck(cudaStreamEndCapture(origin.stream, &origin.graph), "end capture");
         origin.stream = nullptr;
         cudaGraphExecUpdateResultInfo info{};
-        if (!exec || cudaGraphExecUpdate(exec, origin.graph, &info) != cudaSuccess) {
+        if (full || !exec || cudaGraphExecUpdate(exec, origin.graph, &info) != cudaSuccess) {
             if (exec) {
                 cudaGetLastError();   // a different shape: a new executable in its place
                 destroy_error_ = destroy_graph_exec(exec);
                 ck(destroy_error_, "graph exec destroy");
             }
-            const auto made = cudaGraphInstantiate(&exec, origin.graph, 0);
+            const auto made = full ? cudaErrorMemoryAllocation : cudaGraphInstantiate(&exec, origin.graph, 0);
             if (made != cudaSuccess) exec = nullptr;
             if (made == cudaErrorMemoryAllocation) {
                 cudaGetLastError();

@@ -1338,10 +1338,14 @@ static int lanes_decode_run(fnx::Engine& e, const std::string& run, const LanePr
                     phase->arm, e.max_ctx(), nl, G, fnx::stage_slots(), n, K, LK, s.temperature, seed0, dec.clips_output(s));
 #if FNX_DS41
     e.busy_start();
+    const auto refused0 = e.graphs_refused, dropped0 = e.graphs_dropped, plain0 = e.windows_plain;
 #endif
     const auto captured = [&, n0 = e.captures_batched, ms0 = e.captures_ms](double wall) {
         std::printf("lanes_decode %s (%d lanes, %d group%s): %llu graphs captured, %.0f ms of %.0f\n", run.c_str(), nl, G, G > 1 ? "s" : "", e.captures_batched - n0, e.captures_ms - ms0, wall);
 #if FNX_DS41
+        // (serve/ds41/same_tokens.py reads it: a run that is there to provoke one of these has to have done so)
+        std::printf("lanes_decode %s: %llu graphs refused on a card behind the first, %llu dropped for room, %llu windows without one\n", run.c_str(),
+                    e.graphs_refused - refused0, e.graphs_dropped - dropped0, e.windows_plain - plain0);
         if (const auto line = e.busy_report(); !line.empty()) std::printf("lanes_decode busy %s: %s\n", run.c_str(), line.c_str());
 #endif
     };
