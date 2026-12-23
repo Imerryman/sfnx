@@ -3,7 +3,8 @@
 Groups, in order: serial (the 15 coding cases the 52.98 tok/s baseline is the mean of), burst (two bursts of six of them), scale1, scale3, scale6 (the
 first six with a self_test asked for, 1,024 tokens at most, one, three and six at a time, as the baseline's client sent them), held (the frozen prompts no policy was chosen on, one at a time), heldburst (six of them at once, twice), long (the two
 2-3K-token ones), agent1 and agent2 (serve/ds41/agent_turns.py: a long conversation read, then short turns of it; a second one that shares
-its system prompt, then both at once), cancel (bench/long/l_64k.json, serve/ds41/long_prompts.py: a client that leaves in the middle of a long
+its system prompt, then both at once), cut1 (behind agent1: it goes on for six turns, every other reply cut off after 24 tokens, as a client does that stops one or
+renders it anew: how much the turn behind reads again), cancel (bench/long/l_64k.json, serve/ds41/long_prompts.py: a client that leaves in the middle of a long
 read, a short request right behind it, then the long one again, whose answer has to name every code in the text). TEMP: the temperature of all but the coding cases (0). CONV_CACHE_MIB: host memory for
 conversations (0). FRONT_CPUS=17,53: where the front end's threads run (the engine picks its own). tok/s of a request: (completion tokens - 1) / (first to last content event); first reply: the first
 content event after the request was sent. The server takes its settings from this process's environment.
@@ -14,10 +15,10 @@ from pathlib import Path
 label, groups = sys.argv[1], sys.argv[2:] or ["serial", "burst", "held", "heldburst", "long"]
 out, bench, port = Path("/out"), Path("/bench"), 8097
 # What a group needs, before the five minutes of a load
-NEEDS = dict(agent1=["agent/a.json"], agent2=["agent/a.json", "agent/b.json"], cancel=["long/l_64k.json"], **dict.fromkeys(["serial", "burst", "scale1", "scale3", "scale6"], ["pair-requests.json"]),
+NEEDS = dict(agent1=["agent/a.json"], cut1=["agent/a.json"], agent2=["agent/a.json", "agent/b.json"], cancel=["long/l_64k.json"], **dict.fromkeys(["serial", "burst", "scale1", "scale3", "scale6"], ["pair-requests.json"]),
              **dict.fromkeys(["held", "heldburst", "long"], ["held/texts.json"]))
 if bad := [g for g in groups if g not in NEEDS] or [f for g in groups for f in NEEDS[g] if not (bench / f).is_file()]: sys.exit(f"no such group or file: {bad}")
-if "agent2" in groups and "agent1" not in groups[:groups.index("agent2")]: sys.exit("agent2 goes on from agent1")
+if bad := [g for g in ("agent2", "cut1") if g in groups and "agent1" not in groups[:groups.index(g)]]: sys.exit(f"{bad[0]} goes on from agent1")
 MODEL = "deepseek-v4.1-flash-1214-ud-q4_k_xl"
 cfg = json.loads(Path("serve/sfnx-ds41.json").read_text())
 cfg["args"] = ["--native", os.environ["MODEL"], "--max-context", os.environ.get("FNX_MAX_CTX", "4096"), "--spec", "5", "--lookup", "15",
@@ -104,9 +105,9 @@ class Agent:   # a conversation: what it asks next, what came back, and the tool
         d = json.loads((bench / f"agent/{name}.json").read_text())
         self.name, self.messages, self.outputs, self.tools, self.at = name, d["messages"], d["outputs"], d["tools"], 0
 
-    def turn(self, sink, gate=None):
+    def turn(self, sink, gate=None, most=400):
         got = []
-        ask(f"{self.name}{self.at}", dict(body("", 400), messages=self.messages, tools=self.tools), got, gate)
+        ask(f"{self.name}{self.at}", dict(body("", most), messages=self.messages, tools=self.tools), got, gate)
         r, = got
         r["request"] = f"turn {self.at}"
         sink.append(r)
@@ -133,6 +134,18 @@ def busy(begin, end):
 
 
 alone = {}   # agent: tokens a second over whole turns, reads and all, with nobody beside it
+
+
+def cut_replies(name, a, turns):
+    rows = []
+    for k in range(turns): a.turn(rows, most=400 if k % 2 else 24)
+    with open(out / f"{label}.jsonl", "a") as f:
+        for r in rows: f.write(json.dumps(dict(r, group=name)) + "\n")
+    behind = [(r["prompt"] - r["cached"], r["prompt"] - was["prompt"], r["timings"]["prompt_ms"] / 1e3, r["ttft"]) for was, r in list(zip(rows, rows[1:]))[::2] if was["finish"] == "length"]
+    line = f"{label} {name}: {len(behind)} turns behind a cut reply: " + "; ".join(f"read {n} tokens, {new} of them past the last prompt's end, in {ms:.2f} s, first reply {t:.2f} s" for n, new, ms, t in behind)
+    print(line, flush=True)
+    with open(out / "summary.txt", "a") as f: f.write(line + "\n")
+    return bool(behind)
 
 
 def agents(name, who, turns):   # all of `who` at once, each as fast as it can; the first request of each is its long read
@@ -222,6 +235,7 @@ try:
     for g in groups:
         if g == "agent1": a = Agent("a"); ok &= agents(g, [a], turns)
         elif g == "agent2": b = Agent("b"); ok &= agents(g + " second conversation", [b], max(2, turns * 2 // 3)) and agents(g, [a, b], turns)
+        elif g == "cut1": ok &= cut_replies(g, a, 6)
         elif g == "cancel": ok &= cancel()
         else: ok &= group(g, sets[g])
     rc = 0 if ok else 1
