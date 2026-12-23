@@ -76,6 +76,12 @@ def lab():   # fnx_run MODEL lanes_decode block N RUN...
             print(f"lanes_decode {run} ({len(lanes)} lanes): prompts read in 1.0 s; every lane in: 50.0 tok/s, 3.00 rows and 50.00 ms a window (10 windows); overall {n * len(lanes)} tokens, 50.0 tok/s, 10 windows, "
                   "50.00 ms a window (verify 45.00), 2.50 tokens a lane a window, drafts 1 of 2", flush=True)
             print(f"lanes_decode {run} ({len(lanes)} lanes): every lane in, a window: verify 45.00 ms, drafting 5.00 ms (1.00 draft-layer calls), the rest 0.00 ms; graph captures in 0 of 10 windows, 0.00 ms each", flush=True)
+            if ">" in run:   # a prompt read while others write: they stand still, or go on between its layers, or beside them on a track of their own (made-up figures, by the settings)
+                on, own, reads = (int(now.get(k) or 0) for k in ("FNX_DS41_BULK_BESIDE", "FNX_DS41_BULK_TRACK", "FNX_BDECODE_READS"))
+                took, wrote = (900, 0) if not on else (1950, 98) if not own else (1250, 63)
+                if reads: print(f"lanes_decode {run}: {reads} reads beside others and {reads} alone behind them, 0 left other bits", flush=True)
+                print(f"lanes_decode {run}: lane {len(lanes) - 1}'s 191 tokens read in {took} ms; beside it {wrote // 3} windows, {wrote} tokens, {wrote * 1e3 / took:.1f} a second, 40 ms at most without one", flush=True)
+                if reads: print(f"lanes_decode moves {run}: 1.0 experts a window on stage 0 and 1.0 on stage 1, 0 waited for", flush=True)
             limit = now.get("FNX_DS41_GRAPH_LIMIT")
             print(f"lanes_decode {run}: {int(bool(limit))} graphs refused on a card behind the first, {int(limit not in (None, '', '0'))} dropped for room, {int(limit == '0')} windows without one, "
                   f"ring tags begun again {int(bool(now.get('FNX_DS41_RING_TAGS')))} times", flush=True)
