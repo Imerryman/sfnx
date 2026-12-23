@@ -319,6 +319,10 @@ void first_message() {
         cache->parked.erase(cache->parked.begin() + 1, cache->parked.end());   // (nothing else to start from)
         check(read(prompt(who, 100)) == 1500 && !message.expired(), "conversation " + std::to_string(who) + " starts behind the system message");
     }
+    // another conversation parked before it, with a checkpoint at its end: the message is taken, and that one stays whole
+    s.park();
+    std::swap(cache->parked[0], cache->parked[1]);
+    check(read(prompt(5, 100)) == 1500 && cache->parked.size() == 2, "a conversation cut down for what the system message had");
     // without it, a checkpoint at its end in another conversation does as well; that one goes on where it was
     s.park();
     cache->parked.clear();
@@ -331,7 +335,15 @@ void first_message() {
     cache->budget = 1;
     read(prompt(1, 4200));
     check(cache->parked.empty() && s.cache_stats().bytes <= 1, "the budget takes what is parked");
-    std::puts("first message: four conversations behind one system prompt, one begun from another's checkpoint: ok");
+    // a long one has checkpoints inside it, which are the first conversation's too: three states are held then, not four
+    s.park();
+    cache->parked.clear(), cache->budget = 1 << 20;
+    std::vector<int> p{TURN, 8678};
+    while (p.size() < 5000) p.push_back(2 + (int) (p.size() % 20));
+    p.insert(p.end(), {TURN, 3, 4, 5});
+    check(read(p) == 0 && cache->parked.size() == 1 && cache->parked[0].ckpts.size() == 1, "a long system message with a checkpoint inside");
+    check(s.cache_stats().bytes == 3, "a state that two conversations share is held once, not " + std::to_string(s.cache_stats().bytes) + " in all");
+    std::puts("first message: four conversations behind one system prompt, one begun from another's checkpoint, shared states held once: ok");
 }
 
 // how often each sequence of n tokens (or up to the end) should come, exactly
