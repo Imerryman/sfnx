@@ -335,6 +335,14 @@ class PickSlot(unittest.TestCase):
         e.slot_owed = {1: whose}                               # since it began to wait, a part read waits where its start is
         self.assertFalse(e._shorter_waiting(75_000))
         e.slot_owed = {}
+        # conversations are compared without the slots' lock: every admission needs it
+        start = e._held_start
+
+        def unlocked(held, prompt):
+            self.assertFalse(e.slot_cv._is_owned())
+            return start(held, prompt)
+        with mock.patch.object(e, "_held_start", unlocked):
+            self.assertTrue(e._shorter_waiting(75_000))
         # nor does a read nearly done give way to a turn that would cost more than the rest
         self.assertFalse(e._shorter_waiting(e._read_left(cold, (len(cold) - 150, len(cold)))))
         # before its first PP line a read counts as it did while it waited, and not by its whole length
