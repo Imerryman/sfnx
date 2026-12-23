@@ -25,6 +25,7 @@
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <functional>
 #include <stdexcept>
@@ -198,7 +199,7 @@ struct PipeHdr {
     uint64_t cmd_off, res_off, win_flags_off, win_rows_off, pf_flags_off, pf_rows_off;
     int32_t pid[2];        // each stage's process, once attached
     int32_t state[2];      // first: 1 = laid out; last: 1 = attached, 2 = stopped cleanly
-    int32_t abort;         // nonzero: 1 + the stage whose process stopped on an error (err says why)
+    int32_t abort;         // nonzero: 1 + the stage whose process stopped on an error (err says why); minus that while it writes err
     char err[2048];
     alignas(64) uint64_t cmd_w;      // bytes written to the command ring (the first)
     alignas(64) uint64_t cmd_r;      // bytes read from it (the last)
@@ -328,16 +329,22 @@ public:
         PipeHdr* h = hdr();
         if (!h) return;
         int32_t expect = 0;
-        if (__atomic_compare_exchange_n(&h->abort, &expect, 1 + me_, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
-            std::strncpy(h->err, why.c_str(), sizeof(h->err) - 1);
-            h->err[sizeof(h->err) - 1] = 0;
-            __atomic_thread_fence(__ATOMIC_RELEASE);
-        }
+        if (!__atomic_compare_exchange_n(&h->abort, &expect, -(1 + me_), false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return;
+        std::strncpy(h->err, why.c_str(), sizeof(h->err) - 1);
+        h->err[sizeof(h->err) - 1] = 0;
+        pipe_st32(&h->abort, 1 + me_);   // the reason is whole
     }
     // throws when the pair was stopped, by either process: one that goes on after its own fail() (a destructor's) as well
     void check_stopped() const {
         const PipeHdr* h = hdr();
-        if (const int32_t a = pipe_ld32(&h->abort)) throw std::runtime_error(std::string("pipeline stage ") + std::to_string(a - 1) + " stopped: " + h->err);
+        int32_t a = pipe_ld32(&h->abort);
+        if (!a) return;
+        // its reason is on the way, a memory copy long; a second at most, for that process may have ended over it
+        for (const auto t0 = std::chrono::steady_clock::now(); a < 0 && std::chrono::steady_clock::now() - t0 < std::chrono::seconds(1);) {
+            std::this_thread::sleep_for(std::chrono::microseconds(100));
+            a = pipe_ld32(&h->abort);
+        }
+        throw std::runtime_error("pipeline stage " + std::to_string(std::abs(a) - 1) + " stopped: " + (a > 0 ? h->err : "it did not get to say why"));
     }
     // and when the other process is gone
     void check_peer() const {
