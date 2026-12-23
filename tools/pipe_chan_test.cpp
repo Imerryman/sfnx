@@ -8,9 +8,12 @@
 //      other process gone (killed, its parent having reaped it or not): the waiter's exception says so;
 //   5. a stale pair: a process with another FNX_PIPE_ID does not attach;
 //   6. prompts read through Engine::prefill's own loop, windows and ended reads between their passes (read_prompts);
-//   7. a stop's reason: whole for a process that looks all the time, and a stop without one (its process killed over it).
+//   7. a stop's reason: waited for by a process that looks while it is written, and a stop without one, its process killed
+//      over it.
 // A step limit (alarm) turns a hang into a failure. Exit 0 when all pass.
 #include <signal.h>
+#include <sys/mman.h>
+#include <sys/resource.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -240,6 +243,39 @@ void read_prompts(const std::shared_ptr<PipeRemote>& r) {
     check(rows == was && last[0] == 508 && last[1] == 98 && drafts == 1, "an embedded chunk's rows for the draft layer");
     std::printf("prompt reads: 96, %u chunks through the link, each pass told in its turn, a window after every chunk: %s\n", ran, fails ? "FAIL" : "ok");
 }
+
+// A reason in a page that cannot be read: hold(until), and whoever copies it stands still there for 50 ms, less when until()
+// comes true (`early`); hold(nullptr), and it is killed there
+struct Slow {
+    static inline char* page = nullptr;
+    static inline std::function<bool()> waiting;
+    static inline bool copied = false, early = false;
+    std::string text;
+    Slow() {
+        text.assign((size_t) 64 << 20, 'w');    // so long that malloc maps pages of its own for it
+        text[sizeof(PipeHdr::err) - 2] = '!';   // the last that fits
+        page = (char*) ((uintptr_t) text.data() & ~(uintptr_t) 4095);
+        if (text.data() - page > 64) throw std::runtime_error("the reason shares its first page");
+    }
+    void hold(std::function<bool()> until) {
+        waiting = std::move(until), copied = early = false;
+        struct sigaction sa = {};
+        sa.sa_flags = SA_SIGINFO, sa.sa_sigaction = fault;
+        if (waiting) sigaction(SIGSEGV, &sa, nullptr);
+        else signal(SIGSEGV, SIG_DFL);
+        if (mprotect(page, 4096, PROT_NONE)) throw std::runtime_error("mprotect");
+    }
+    static void fault(int, siginfo_t* at, void*) {
+        if ((char*) at->si_addr < page || (char*) at->si_addr >= page + 4096) {
+            signal(SIGSEGV, SIG_DFL);   // somebody else's: it faults again
+            return;
+        }
+        copied = true;
+        for (int i = 0; i < 50 && !early; ++i) usleep(1000), early = waiting();
+        mprotect(page, 4096, PROT_READ | PROT_WRITE);
+        signal(SIGSEGV, SIG_DFL);
+    }
+};
 
 pid_t spawn(const std::string& path, uint64_t id) {
     const pid_t p = fork();
@@ -474,57 +510,51 @@ static int run() {
     }
     // ---- 7: the reason a pair stopped for is there with the stop
     {
-        PipeChan a, b;
-        a.create(path, small_layout(), 12);
-        b.attach(path, 12, 1);
-        PipeHdr* h = a.hdr();
-        auto said = [&] {
+        auto said = [](const PipeChan& ch) {
             try {
-                b.check_stopped();
+                ch.check_stopped();
             } catch (const std::exception& e) {
                 return std::string(e.what());
             }
             return std::string();
         };
-        auto again = [&] { std::memset(h->err, 0, sizeof h->err), pipe_st32(&h->abort, 0); };
-        const std::string why = std::string(2000, 'w') + ", to the end", whole = "pipeline stage 0 stopped: " + why;
-        constexpr int ROUNDS = 20000;
-        std::atomic<int> looked{0}, cleared{0};
-        int torn = 0;
-        std::thread other([&] {
-            for (int k = 1; k <= ROUNDS; ++k) {
-                std::string s;
-                while ((s = said()).empty()) {}
-                torn += s != whole;
-                looked = k;
-                while (cleared < k) std::this_thread::yield();
-            }
-        });
-        for (int k = 1; k <= ROUNDS; ++k) {
-            a.fail(why);
-            while (looked < k) std::this_thread::yield();
-            again();
-            cleared = k;
+        Slow why;
+        {
+            PipeChan a, b;
+            a.create(path, small_layout(), 12);
+            b.attach(path, 12, 1);
+            std::string heard;
+            std::atomic<bool> back{false};
+            std::thread other([&] {   // looks all the time
+                while ((heard = said(b)).empty()) {}
+                back = true;
+            });
+            why.hold([&] { return back.load(); });
+            a.fail(why.text);
+            other.join();
+            check(Slow::copied && !Slow::early, "the stop was told of before its reason was written");
+            check(heard == "pipeline stage 0 stopped: " + why.text.substr(0, sizeof(PipeHdr::err) - 1), "the whole reason, not: " + heard.substr(0, 60));
         }
-        other.join();
-        check(!torn, "the other process read a part of the reason, or none, " + std::to_string(torn) + " times of " + std::to_string(ROUNDS));
-        // stopped, its reason on the way: as fail() leaves it for a moment
-        pipe_st32(&h->abort, -1);
-        std::thread late([&] {
-            usleep(30 * 1000);
-            std::strcpy(h->err, why.c_str());
-            pipe_st32(&h->abort, 1);
-        });
-        const std::string waited = said();
-        late.join();
-        check(waited == whole, "a reason 30 ms on the way: " + waited.substr(0, 60));
-        again();
-        pipe_st32(&h->abort, -1);   // and for good, the process killed there
+        // and one whose process is killed over it
+        PipeChan a, b;
+        a.create(path, small_layout(), 13);
+        b.attach(path, 13, 1);
+        const pid_t gone = fork();
+        if (gone == 0) {
+            const struct rlimit no_core = {0, 0};
+            setrlimit(RLIMIT_CORE, &no_core);
+            why.hold(nullptr);
+            a.fail(why.text);
+            _exit(0);
+        }
+        int st = 0;
+        waitpid(gone, &st, 0);
         const auto t0 = std::chrono::steady_clock::now();
-        const std::string none = said();
+        const std::string none = said(b);
         const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-        check(none.rfind("pipeline stage 0 stopped: it did not", 0) == 0 && s < 5, "a stop that never says why: " + none.substr(0, 60) + ", after " + std::to_string(s) + " s");
-        std::printf("a stop's reason, %d times whole; one on the way waited for; none after %.2f s: %s\n", ROUNDS - torn, s, fails ? "FAIL" : "ok");
+        check(WIFSIGNALED(st) && none == "pipeline stage 0 stopped: it did not get to say why" && s < 5,
+              "a stop that never says why: '" + none.substr(0, 60) + "' after " + std::to_string(s) + " s");
+        std::printf("a stop's reason: waited for while it is written, and for %.1f s when its process ended over it: %s\n", s, fails ? "FAIL" : "ok");
     }
     unlink(path.c_str());
     std::printf(fails ? "pipe_chan_test: %d failure(s)\n" : "pipe_chan_test: ok\n", fails);
