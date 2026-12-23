@@ -1,0 +1,135 @@
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+index ec6e84e..3f433e2 100644
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -10,6 +10,7 @@
+ #include "llama-mmap.h"
+ #include "llama-model.h"
+ #include "llama-moe-cache.h"
++#include "llama-record.h"
+ #include "llama-ext.h"
+ #include "llama-sampler.h"
+ #include "llama.h"
+@@ -2155,6 +2156,12 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
+         //LLAMA_LOG_INFO("graph set inputs time: %.3f ms\n", (ggml_time_us() - t_start_us)/1000.0);
+     }
+ 
++    // the picks are read by the scheduler's callback, set for each ubatch because a reused graph keeps the last one
++    const bool record = llama_record::get().ubatch(ubatch, cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP);
++    ggml_backend_sched_set_eval_callback(sched.get(),
++            record ? llama_record::picked : cparams.cb_eval,
++            record ? nullptr              : cparams.cb_eval_user_data);
++
+     const auto status = graph_compute(res->get_gf(), ubatch.n_tokens > 1);
+     if (status != GGML_STATUS_SUCCESS) {
+         LLAMA_LOG_ERROR("%s: failed to compute graph, compute status: %d\n", __func__, status);
+diff --git a/src/llama-record.h b/src/llama-record.h
+new file mode 100644
+index 0000000..147ee13
+--- /dev/null
++++ b/src/llama-record.h
+@@ -0,0 +1,104 @@
++#pragma once
++
++// Records what each ubatch held and which experts its rows picked. It only reads: graphs and results are unchanged.
++//   LLAMA_RECORD=<file>    one entry an ubatch: when it started, and each row's token, position and sequence
++//   while <file>.on exists also the experts every row picked, layer by layer (the scheduler then stops at each layer's picks)
++
++#include "llama-batch.h"
++
++#include "ggml-backend.h"
++
++#include <cstdint>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <string>
++#include <vector>
++
++#include <unistd.h>
++
++struct llama_record {
++    static constexpr uint32_t UBATCH = 0x54414255; // "UBAT": rows, draft, picks follow; int64 start in us; rows x {token, pos, seq}
++    static constexpr uint32_t PICKS  = 0x4b434950; // "PICK": layer, rows, experts a row; rows x experts x uint16
++
++    static llama_record & get() {
++        static llama_record r;
++        return r;
++    }
++
++    // true if the picks of this ubatch are wanted
++    bool ubatch(const llama_ubatch & u, bool draft) {
++        if (f == nullptr) {
++            return false;
++        }
++        const bool     picks   = access(on.c_str(), F_OK) == 0;
++        const uint32_t head[4] = { UBATCH, u.n_tokens, draft, picks };
++        const int64_t  start   = ggml_time_us();
++
++        rows.clear();
++        for (uint32_t i = 0; i < u.n_tokens; ++i) {
++            rows.push_back(u.token ? u.token[i] : -1);
++            rows.push_back(u.pos[i]);
++            rows.push_back(u.seq_id[i][0]);
++        }
++        std::fwrite(head,        sizeof(head), 1,           f);
++        std::fwrite(&start,      sizeof(start), 1,          f);
++        std::fwrite(rows.data(), sizeof(int32_t), rows.size(), f);
++        std::fflush(f);
++        return picks;
++    }
++
++    // scheduler callback: reads the picks of a layer right after they are computed
++    static bool picked(ggml_tensor * t, bool ask, void *) {
++        static const char name[] = "ffn_moe_topk-";
++        if (std::strncmp(t->name, name, sizeof(name) - 1) != 0) {
++            return !ask;
++        }
++        if (ask) {
++            return true;
++        }
++        auto & r = get();
++        const int64_t k = t->ne[0];
++        const int64_t n = t->ne[1];
++
++        // a view of the sorted experts of each row: its rows are not contiguous
++        r.raw.resize(ggml_nbytes(t));
++        ggml_backend_tensor_get(t, r.raw.data(), 0, r.raw.size());
++        r.ids.resize(k*n);
++        for (int64_t i = 0; i < n; ++i) {
++            for (int64_t j = 0; j < k; ++j) {
++                int32_t id;
++                std::memcpy(&id, r.raw.data() + i*t->nb[1] + j*t->nb[0], sizeof(id));
++                r.ids[i*k + j] = (uint16_t) id;
++            }
++        }
++        const uint32_t head[4] = { PICKS, (uint32_t) std::atoi(t->name + sizeof(name) - 1), (uint32_t) n, (uint32_t) k };
++        std::fwrite(head,         sizeof(head), 1,                r.f);
++        std::fwrite(r.ids.data(), sizeof(uint16_t), r.ids.size(), r.f);
++        return true;
++    }
++
++private:
++    llama_record() {
++        if (const char * path = std::getenv("LLAMA_RECORD")) {
++            on = std::string(path) + ".on";
++            f  = std::fopen(path, "ab");
++            if (f == nullptr) {
++                std::fprintf(stderr, "LLAMA_RECORD: cannot write %s\n", path);
++                std::exit(1);
++            }
++        }
++    }
++
++    ~llama_record() {
++        if (f != nullptr) {
++            std::fclose(f);
++        }
++    }
++
++    FILE *                f = nullptr;
++    std::string           on;
++    std::vector<int32_t>  rows;
++    std::vector<uint8_t>  raw;
++    std::vector<uint16_t> ids;
++};

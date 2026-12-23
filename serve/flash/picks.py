@@ -1,0 +1,111 @@
+"""What llama.cpp's record of a run says (llama-record.patch writes it): the experts' coverage, the drafts kept by depth, the time of a pass.
+
+    python3 serve/flash/picks.py record.bin results.jsonl ids.json [--rows OUT.json]
+
+Coverage: the share of a text's picks that falls on the hottest 43% or 72% of each layer's experts, ranked three ways: on the text itself (flatters),
+on the other text of its kind (or a long text's other half), and on every other text of the run (what a profile gives). --rows writes the kept rows' picks
+for the simulator. Only the standard library is used."""
+import json, struct, sys
+from array import array
+from collections import defaultdict
+from pathlib import Path
+
+UBATCH, PICKS = 0x54414255, 0x4b434950
+KIND = {"lru": "code", "toposort": "code", "letter": "prose", "plan": "prose", "agent_b": "agent"}
+SHARES, EXPERTS = (0.43, 0.72), 512
+
+
+def read(path):
+    """[draft?, picks?, start in us, rows as (token, position, sequence), {layer: experts of row 0, of row 1, ...}] for each ubatch"""
+    b, at, out = Path(path).read_bytes(), 0, []
+    while at + 16 <= len(b):
+        magic, a, c, d = struct.unpack_from("<4I", b, at); at += 16
+        if magic == UBATCH:
+            if at + 8 + 12 * a > len(b): break   # cut off while it was written
+            start, = struct.unpack_from("<q", b, at)
+            r = struct.unpack_from(f"<{3 * a}i", b, at + 8); at += 8 + 12 * a
+            out.append((bool(c), bool(d), start, [r[i:i + 3] for i in range(0, 3 * a, 3)], {}))
+        elif magic == PICKS:
+            if at + 2 * c * d > len(b): break
+            p = array("H"); p.frombytes(b[at:at + 2 * c * d]); at += 2 * c * d
+            assert c == len(out[-1][3]), f"layer {a}: {c} rows of picks for {len(out[-1][3])} rows"
+            out[-1][4][a] = p
+        else: raise SystemExit(f"{path}: not a record at byte {at - 16}")
+    return out
+
+
+def counts(rows, layers):
+    c = {l: [0] * EXPERTS for l in layers}
+    for r in rows:
+        for l in layers:
+            for e in r[l]: c[l][e] += 1
+    return c
+
+
+def coverage(rank, test, share):
+    """mean over the layers of the picks of `test` on the hottest `share` of experts by `rank`"""
+    k, s = round(share * EXPERTS), 0.0
+    for l, c in test.items():
+        hot = sorted(range(EXPERTS), key=lambda e: -rank[l][e])[:k]
+        s += sum(c[e] for e in hot) / sum(c)
+    return s / len(test)
+
+
+def add(*cs): return {l: [sum(x) for x in zip(*(c[l] for c in cs), strict=True)] for l in cs[0]}
+
+
+def main():
+    rec, ids = read(sys.argv[1]), json.loads(Path(sys.argv[3]).read_text())
+    res = [json.loads(x) for x in Path(sys.argv[2]).read_text().splitlines()]
+    trunk = [u for u in rec if not u[0]]
+    print(f"{len(rec)} ubatches, {len(trunk)} of the trunk, {sum(u[1] for u in trunk)} with picks")
+
+    # the text each sequence holds: a new request starts its sequence again at position 0
+    order = defaultdict(list)
+    for r in sorted((r for r in res if r.get("name")), key=lambda r: r["start"]): order[r["slot"]].append(r)
+    took, turn = defaultdict(int), {}
+    offered, kept, gaps, final, last = defaultdict(int), defaultdict(int), defaultdict(list), defaultdict(dict), {}
+    for i, u in enumerate(trunk):
+        by = defaultdict(list)
+        for j, (tok, pos, seq) in enumerate(u[3]): by[seq].append((pos, tok, j))
+        for seq, rows in by.items():
+            if rows[0][0] == 0: turn[seq] = order[seq][took[seq]]; took[seq] += 1; last.pop(seq, None)
+            t = turn[seq]; name, part, n = t["name"], t["part"], len(ids[t["name"]])
+            if seq in last:   # what the pass before this one kept: the positions this one goes on from
+                p0, m = last.pop(seq); k = min(rows[0][0] - p0 - 1, m)
+                for d in range(m):
+                    if d <= k: offered[part, KIND[name], d + 1] += 1; kept[part, KIND[name], d + 1] += d < k
+            if rows[0][0] >= n - 1 and len(rows) <= 4: last[seq] = (rows[0][0], len(rows) - 1)
+            if u[4] and part == "picks":
+                for pos, _, j in rows: final[name][pos] = {l: p[10 * j:10 * j + 10] for l, p in u[4].items()}
+            if part == "alone" and rows[0][0] >= n and i + 1 < len(trunk) and len(by) == 1: gaps[name].append((trunk[i + 1][2] - u[2]) / 1e3)
+    print("\ntime from one pass to the next, one stream, picks not recorded")
+    for n, g in gaps.items(): g = sorted(g[2:-1]); print(f"  {n:9} {len(g)} passes, median {g[len(g) // 2]:.1f} ms" if g else f"  {n}: too few")
+    print("\ndrafts kept at depth 1, 2, 3 (of those whose earlier drafts stood)")
+    for part in ("alone", "pair", "read", "picks"):
+        for k in ("code", "prose", "agent"):
+            o = [offered[part, k, d] for d in (1, 2, 3)]
+            if o[0]: print(f"  {part:6} {k:6}", "  ".join(f"{100 * kept[part, k, d + 1] / max(1, x):.0f}% of {x}" for d, x in enumerate(o)),
+                           f"  tokens a pass {1 + sum(kept[part, k, d] for d in (1, 2, 3)) / o[0]:.2f}")
+    if not final: return
+    texts = {}   # name -> its kept rows; the agent's prompt in two halves
+    for name, rows in final.items():
+        n, ps = len(ids[name]), sorted(rows)
+        if name == "agent_b": h = n // 2; texts["read 1st half"] = [rows[p] for p in ps if p < h]; texts["read 2nd half"] = [rows[p] for p in ps if h <= p < n]
+        texts[name] = [rows[p] for p in ps if p >= n]
+    texts = {n: r for n, r in texts.items() if len(r) >= 50}
+    layers = sorted(l for l in next(iter(texts.values()))[0] if l < 52); C = {n: counts(r, layers) for n, r in texts.items()}
+    other = {"lru": "toposort", "toposort": "lru", "letter": "plan", "plan": "letter", "read 1st half": "read 2nd half", "read 2nd half": "read 1st half"}
+    print(f"\npicks on the hottest {' / '.join(f'{100 * s:.0f}%' for s in SHARES)} of experts, mean of {len(layers)} layers")
+    print(f"  {'text':14} {'rows':>5}   ranked on itself   on its other half    on all other texts")
+    for n, c in C.items():
+        rest = [C[x] for x in C if x != n]
+        show = lambda r: " / ".join(f"{100 * coverage(r, c, s):.1f}" for s in SHARES) if r else "-"
+        print(f"  {n:14} {len(texts[n]):5}   {show(c):16}   {show(C.get(other.get(n))):16}   {show(add(*rest) if rest else None)}")
+    if "--rows" in sys.argv:
+        out = {n: [[list(r[l]) for l in layers] for r in rows] for n, rows in texts.items()}
+        Path(sys.argv[sys.argv.index("--rows") + 1]).write_text(json.dumps(dict(layers=layers, texts=out)))
+
+
+if __name__ == "__main__":
+    main()
