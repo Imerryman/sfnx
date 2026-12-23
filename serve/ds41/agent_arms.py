@@ -22,6 +22,7 @@ from pathlib import Path
 
 from agent_bench import both
 from stage_share import KINDS, phases as stage_phases, share
+from window_rate import really_new
 
 args = sys.argv[1:]
 md = "--md" in args and not args.remove("--md")   # Markdown tables instead of columns
@@ -36,7 +37,7 @@ def at(d, p): return d.split("@") if "@" in d else (d, p)
 def turns(d, p):   # -> one tuple a turn: first word, new tokens, written, seconds of writing, the client's pause before it, bursts; and how many agents
     (d, p), out, n = at(d, p), [], 0
     for f in Path(d).glob("*.turns.jsonl"):
-        rows = [r for r in map(json.loads, open(f)) if r["phase"] == p and "error" not in r and r["new"] < 4000]
+        rows = [r for r in really_new([r for r in map(json.loads, open(f)) if "error" not in r]) if r["phase"] == p and r["new"] < 4000]
         who = sorted({r["who"] for r in rows})
         if not (x := both(rows, who)): continue
         n = len(who)
