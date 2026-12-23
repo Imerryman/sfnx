@@ -2171,7 +2171,7 @@ void router_route(const float* W, const float* x, float* logits, int T, int* top
     }
     const int rows = share ? rr_lo(share->card + 1) - rr_lo(share->card) : NEXP + 1;
     const int grid = (rows + RR_ROWS - 1) / RR_ROWS + su.blocks;
-    const RouterShare alone;
+    const RouterShare alone{};
     unsigned* counter = (unsigned*) (njobs + 1);
     const ExpertCache none{};
     if (ec && (layer < 0 || layer >= NL || !list)) throw std::runtime_error("router_route: a cache plan needs its layer and list");
