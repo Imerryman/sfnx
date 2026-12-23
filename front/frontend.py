@@ -63,9 +63,8 @@ def without_empty_turns(messages: list[dict], thoughts: bool = False) -> list[di
     Qwen that found three of them, the same question asked again after each, did the same a fourth time.
 
     `thoughts` (ChatTemplate.keeps_thoughts, DeepSeek's): a turn that was cut or stopped while it thought stays, as the
-    model's own encoder writes it, or all of that is thought again.  But only the last of those that follow each other
-    with no real reply between them: a history that shows it twice teaches it, and what the earlier ones thought is in
-    the last one's question again."""
+    model's own encoder writes it, or all of that is thought again.  Of several with no real reply between them only the
+    last stays, or the history would show the model twice how to think and say nothing: the same trap."""
     if os.environ.get("STRATA_KEEP_EMPTY_TURNS") == "1":
         return list(messages)
     kept, behind = [], False              # behind: a turn that only thought follows this one, before any real reply

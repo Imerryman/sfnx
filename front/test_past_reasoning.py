@@ -444,23 +444,24 @@ class Journal(EveryModel):
             front = self.fronts[model]
             for path in (CHAT, MESSAGES, RESPONSES):
                 with self.subTest(model=model, path=path):
-                    asks, turns = "input" if path == RESPONSES else "messages", self.reply(front, model, path)
+                    asks, turns, api = "input" if path == RESPONSES else "messages", self.reply(front, model, path), path.split("/")[2]
 
                     def said(history, agent, tools=True):
                         _, _, out = front.post(path, {asks: [ASKED, *history], **({"tools": TOOLS[path]} if tools else {})}, agent)
                         self.assertNotIn("WHY", out)
                         return [x for x in out.splitlines() if "came back without the reasoning" in x]
 
-                    self.assertEqual(said(turns, f"whole{path}"), [])
+                    self.assertEqual(said(turns, f"whole-{api}/1"), [])
                     self.assertEqual(self.counts(front), {"replies": 1, "came": 1, "written": 1, "lost": 0})
                     bare = self.without_reasoning(path, turns)
-                    self.assertEqual(said(bare, f"bare{path}/1", tools=False), [])          # (nothing would be written of it)
+                    self.assertEqual(said(bare, f"bare-{api}/1", tools=False), [])          # (nothing would be written of it)
                     self.assertEqual(self.counts(front)["lost"], 1)
-                    line, = said(bare, f"bare{path}/1")
-                    self.assertIn(f"{path}: 1 of 1 earlier replies came back without the reasoning this server sent", line)
+                    lines = said(bare, f"bare-{api}/1")
+                    self.assertEqual(len(lines), 1)
+                    self.assertIn(f"{path}: 1 of 1 earlier replies came back without the reasoning this server sent", lines[0])
                     self.assertEqual(self.counts(front), {"replies": 1, "came": 0, "written": 0, "lost": 1})
-                    self.assertEqual(said(bare, f"bare{path}/1"), [])                       # once
-                    self.assertEqual(len(said(bare, f"other{path}/1")), 1)
+                    self.assertEqual(said(bare, f"bare-{api}/1"), [])                       # once
+                    self.assertEqual(len(said(bare, f"other-{api}/1")), 1)
                     self.assertEqual(said(self.reply(front, model, path, thinks=False), "never/1"), [])   # it never had any
                     self.assertEqual(self.counts(front)["lost"], 0)
 
@@ -493,8 +494,9 @@ class Unread(EveryModel):
         for front in self.each():
             for path, form, turns in self.CASES:
                 with self.subTest(form=form):
-                    line, = self.said(front, path, turns, "one/1.0 (its machine)")
-                    self.assertIn(f"1 earlier reply came back with reasoning this server cannot read ({form}; 127.0.0.1 one/1.0)", line)
+                    lines = self.said(front, path, turns, "one/1.0 (its machine)")
+                    self.assertEqual(len(lines), 1)
+                    self.assertIn(f"1 earlier reply came back with reasoning this server cannot read ({form}; 127.0.0.1 one/1.0)", lines[0])
                     self.assertEqual(self.said(front, path, turns, "one/1.0 (its machine)"), [])
                     self.assertIn("2 earlier replies", self.said(front, path, turns + turns[1:], "another/2")[0])
 
