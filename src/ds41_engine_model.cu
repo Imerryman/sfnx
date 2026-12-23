@@ -5,6 +5,7 @@
 #include "ds41_engram_readers.hpp"
 #include "ds41_routed_tiles.hpp"
 #include "ds41_cold_alloc.hpp"
+#include "ds41_copy_list.hpp"
 #include "ds41_index_warp.hpp"
 #include "ds41_index_prefix.hpp"
 #include "ds41_score_grid.hpp"
@@ -279,13 +280,17 @@ struct ColdStager {
     void stage(int k, int l) {
         Card& c = *cards[size_t(k)];
         const int n = c.list[0];
-        if (n < 0 || n > MAXT * TOPK) { std::fprintf(stderr, "ds41 ring card %d layer %d: copy list of %d\n", k, l, n); std::abort(); }
+        if (const char* fault = copy_list_fault(c.list, l, c.entries)) {
+            std::fprintf(stderr, "ds41 ring card %d layer %d: %s (%d listed, room for %d)\n", k, l, fault, n, c.entries);
+            const char* none = nullptr;
+            copy_fault.compare_exchange_strong(none, fault);
+            std::fill_n(c.tab_gu + size_t(l) * NEXP, NEXP, c.slab), std::fill_n(c.tab_dn + size_t(l) * NEXP, NEXP, c.slab + c.dn_off);   // (memory the cards can read meanwhile)
+            return;
+        }
         if (n == 0) return;
-        if (n > c.entries) { std::fprintf(stderr, "ds41 ring card %d: %d misses, slab of %d\n", k, n, c.entries); std::abort(); }
         const unsigned ep = ++c.epoch;
         for (int i = 0; i < n; ++i) {
             const int gi = c.list[1 + i];
-            if (gi < l * NEXP || gi >= (l + 1) * NEXP) { std::fprintf(stderr, "ds41 ring card %d layer %d: listed expert %d\n", k, l, gi); std::abort(); }
             if (const int j = c.where[size_t(gi)]; j >= 0) c.stamp[size_t(j)] = ep;
         }
         std::vector<std::pair<int, int>> todo;   // (slab entry, expert id)

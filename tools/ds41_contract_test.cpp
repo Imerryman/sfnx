@@ -12,6 +12,7 @@
 #include "../src/ds41_index_prefix.hpp"
 #include "../src/ds41_score_grid.hpp"
 #include "../src/ds41_attn_tree.hpp"
+#include "../src/ds41_copy_list.hpp"
 #include "../src/ds41_prefill_plan.hpp"
 #include "../src/ds41_bulk_plan.hpp"
 #include "../src/ds41_busy.hpp"
@@ -1188,6 +1189,18 @@ void errand() {
 }
 
 // FNX_DS41_HOST_CPUS: threads that nothing has pinned go to its CPUs, a pinned one stays, and unset again they are back
+// FNX_DS41_COLD=copy: a list that no router can have written fails its window with a reason, it used to end the process.
+void copy_lists() {
+    const auto expect = [](bool ok, const char* what) { ++checks; if (!ok) failed(what); };
+    const auto fault = [](std::vector<int> list, int layer, int entries) { return copy_list_fault(list.data(), layer, entries) != nullptr; };
+    const int first = 3 * NEXP, last = 4 * NEXP - 1, most = fnx::MAXT * TOPK;
+    std::vector<int> full(size_t(most) + 1, first);
+    full[0] = most;
+    expect(!fault({0}, 3, 1) && !fault({2, first, last}, 3, 2) && !fault(full, 3, most), "lists of a layer's own experts");
+    expect(fault({-1}, 3, 8) && fault({most + 1}, 3, 1 << 20), "a length that no window has");
+    expect(fault({2, first, last}, 3, 1), "more than the ring holds");
+    expect(fault({2, first, last + 1}, 3, 8) && fault({1, first - 1}, 3, 8), "an expert of another layer");
+}
 void host_threads() {
     const auto expect = [](bool ok, const char* what) { ++checks; if (!ok) failed(what); };
     for (const char* v : {"17", "", "3,", "5-4", "a,b", "3,4000", "1-", ",1,2"}) {
@@ -1305,6 +1318,7 @@ void test_prompt_width() {
     unsetenv("FNX_DS41_RESERVE_MIB");
     bulk_plan();
     errand();
+    copy_lists();
     host_threads();
     busy_log();
     const auto holder = [](int card, int lead, const std::vector<int>& drafters) {

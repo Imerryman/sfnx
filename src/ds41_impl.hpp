@@ -1,6 +1,7 @@
 // ds41's per-card window and lane state. The shared Engine owns scheduling,
 // commits, sampling, lookup drafts and graph slots; this header supplies its hooks.
 #pragma once
+#include "ds41_copy_list.hpp"
 #include "ds41_runtime.hpp"
 #include "ds41_kernels.hpp"
 #include "ds41_attn.hpp"
@@ -156,6 +157,7 @@ constexpr bool MTP_HEAD_EVERY_ROW=false;
 inline unsigned* err_word(CardBuf& b){return b.err;}
 inline size_t state_floats(const CardW&){return 0;}
 inline const char* window_error(unsigned e,bool){
+    if(const char* fault=ds41::copy_fault.load())return fault;
     if(e&1)return "ds41 P2P sum timed out";
     if(e&2)return "ds41 P2P sum saw nonfinite values";
     if(e&4)return "ds41 hyper-connection barrier timed out";
