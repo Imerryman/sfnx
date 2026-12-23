@@ -98,7 +98,10 @@ held() {   # held NAME BUILD LIMIT WORK.sh CUT VAR=...      the drafter on card 
     [[ $4 == std_agents.sh || $4 == candidate.sh ]] && ! grep -q '"giveway_new_tokens": *true' "$2/serve/sfnx-ds41.json" && echo "note: this build's serve/sfnx-ds41.json has no giveway_new_tokens: a turn waits for the whole of another session's long read"
     local rc r v ph='' ar='' said
     for v in "${@:6}"; do case $v in PHASES=*) ph=${v#PHASES=};; ARGS=*) ar=${v#ARGS=};; esac; done   # the client itself says whether it knows them, before the cards are taken: nobody answers on port 9
-    if [[ -n $ph && -f $BASE/bench/agent_bench.py ]] && said=$(PYTHONDONTWRITEBYTECODE=1 python3 "$BASE/bench/agent_bench.py" --url http://127.0.0.1:9 --out "$(mktemp -d)" $ar $ph 2>&1 | grep -E "no such phase|error: "); then echo "nothing started, the client refuses: $said"; return 2; fi
+    if [[ -n $ph && -f $BASE/bench/agent_bench.py ]]; then
+        said=$(PYTHONDONTWRITEBYTECODE=1 python3 "$BASE/bench/agent_bench.py" --url http://127.0.0.1:9 --out "$(mktemp -d)" $ar $ph 2>&1)   # (it always ends with an error: the right one is that nobody is there)
+        [[ $said == *"Connection refused"* ]] || { echo "nothing started, the client refuses: $(tail -1 <<< "$said")"; return 2; }
+    fi
     flock -w 7200 "$LOCK" "$here/hold.sh" "$1" "$2" "$3" "$here/$4" "FNX_STAGES=0-3:0-$5,4-$((N - 1)):$5-40" "FNX_DSPARK_DEVICE=${DRAFTER:-$(( N == 8 ? 4 : 0 ))}" "${@:6}"; rc=$?
     r=$(newest "$1" 1)   # how quiet the box's memory was, beside every result (memwatch.py keeps the record)
     [[ -d $r ]] && { echo "vm.compaction_proactiveness $(cat /proc/sys/vm/compaction_proactiveness) at the end; $(python3 "$here/memsum.py" "$r" 2>&1 | tail -1)"; python3 "$here/phasemem.py" "$r" 2>&1 | tail -1; } | tee "$r/memory.txt"   # (every load is noisy: what counts is the phases)
