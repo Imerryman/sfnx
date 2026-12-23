@@ -82,6 +82,8 @@ done
 exec 9>&-
 if kill -0 $dpid 2>/dev/null; then docker stop -t 10 "$cname" > /dev/null 2>&1; fi
 wait $dpid; rc=$?
+# a work script ends with what its last command says: a part it wrote down as failed (NAME rc=3) fails the run all the same
+[[ $rc == 0 ]] && f=$(grep -oE '(^| )rc=([1-9][0-9]*|limit)' "$out/summary.txt" 2> /dev/null | tr -d '\n') && [[ -n $f ]] && { rc=3; say "parts that failed:$f"; }
 [[ -n $side ]] && { kill $side 2> /dev/null; wait $side 2> /dev/null; }
 for _ in $(seq 30); do u=$(used); [[ $u == 0 ]] && break; sleep 2; done
 rm -f "$out/ctl"

@@ -52,7 +52,7 @@ def lab():   # fnx_run MODEL lanes_decode block N RUN...
             print(f"lanes_decode {run} ({len(lanes)} lanes): prompts read in 1.0 s; every lane in: 50.0 tok/s, 3.00 rows and 50.00 ms a window (10 windows); overall {n * len(lanes)} tokens, 50.0 tok/s, 10 windows, "
                   "50.00 ms a window (verify 45.00), 2.50 tokens a lane a window, drafts 1 of 2", flush=True)
             print(f"lanes_decode {run} ({len(lanes)} lanes): every lane in, a window: verify 45.00 ms, drafting 5.00 ms (1.00 draft-layer calls), the rest 0.00 ms; graph captures in 0 of 10 windows, 0.00 ms each", flush=True)
-            for i in range(len(lanes)): print(f"lanes_decode ids lane={i}: 1 2 3", flush=True)
+            for i in range(len(lanes)): print(f"lanes_decode ids lane={i}:", *range(n), flush=True)
     settings(seen)
 
 
