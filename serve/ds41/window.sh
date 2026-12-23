@@ -85,7 +85,7 @@ watched() {
 S="$H/h_story.bin" R="$H/h_rust.bin" P="$H/h_lru.bin,$H/h_rust.bin" L=/bench/long/l_128k.bin
 G="@FNX_PIPE_GROUPS=2 $P @FNX_PIPE_GROUPS=1" Q="$S $R $P" three="$P,$H/h_rust.bin" mixed="$R,$L" warm="@FNX_BDECODE_TEMP=0.6 $P @FNX_BDECODE_TEMP=0"
 scores() { echo "logits=ref/ds41_code2048.bin,last:680,0,/out/scores-$1.lgr"; }   # the last 680 tokens of a text in windows of 1, 2 .. 16 rows by turns: the 64 best scores of every place
-rare="@FNX_DS41_RING_TAGS=64 $R @FNX_DS41_RING_TAGS= @FNX_DS41_GRAPH_LIMIT=0 $R @FNX_DS41_GRAPH_LIMIT="   # rings cleared on the way; no graphs
+rare="@FNX_DS41_RING_TAGS=64 $S @FNX_DS41_RING_TAGS= @FNX_DS41_GRAPH_LIMIT=0 $R @FNX_DS41_GRAPH_LIMIT="   # rings cleared on the way (the text needs more windows than that: Rust's has 51, the story 141); no graphs
 # (the texts' Engram rows come from the disk the first time: that run of a text is no reference for the time)
 runs="$(arm) $Q $(scores today)"
 if [[ $PARTS == sets* ]]; then
@@ -124,6 +124,6 @@ say "a given text's scores: the same bits in $same arms, today's among them"
 python3 serve/ds41/table.py /out window >> /out/summary.txt
 grep busy /out/window.log | cut -c1-260 >> /out/summary.txt
 python3 serve/ds41/window_check.py /out window 192 ${who:+late=$who} $runs >> /out/summary.txt || miss "the settings or the windows of the lab"
-python3 serve/ds41/same_tokens.py /out/window.log 192 $runs >> /out/summary.txt || miss "the tokens of the lab"
+python3 serve/ds41/same_tokens.py /out/window.log 192 $runs >> /out/summary.txt || miss "the lab's runs: what of them stands above"
 say "window: $([[ $bad == 0 ]] && echo "all as it should be" || echo "NOT AS IT SHOULD BE")"
 exit $bad
