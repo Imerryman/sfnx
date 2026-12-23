@@ -126,10 +126,10 @@ def serve():
                     del active[b]
 
 
-if me == "sfnx": serve()
-elif me.startswith("sfnx_stage"):   # the second process of a service in two: there until its end
+if me.startswith("sfnx_stage"):   # the second process of a service in two: there until its end
     settings(os.environ)
     signal.pause()
+elif me.startswith("sfnx"): serve()   # (sfnx_r3 and its like: a build kept under a name of its own)
 elif me == "fnx_run": lab()
 else:
     settings(os.environ)
