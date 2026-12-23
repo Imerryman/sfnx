@@ -14,7 +14,7 @@ scripts of [ds41-gpu-test-plan.md](ds41-gpu-test-plan.md) and run under the same
 | `card_checks.sh` | 35 | what only the cards can show of the second review round's fixes: a verdict a case, and the run fails when one did |
 | `soak.sh` | hours | whether it is still the same server after hours of mixed traffic |
 | `polyglot.sh`, `polyglot_qwen.sh` with `polyglot_side.sh` beside them | 7-8 hours for all 225 | how well it codes, on the exercises other models did here |
-| `first_hour8.sh` | 60 | eight cards: the cards themselves, the kernels, the cuts by the seconds of a whole agent turn, then the server as it would serve |
+| `first_hour8.sh` | 2 to 50 a step, about 4 hours in all | eight cards, step by step: the cards themselves, the kernels, the cut, the served profile against the plain engine, room for six long agents, acceptance |
 
 ## The standard agent benchmark
 
@@ -25,11 +25,26 @@ Sets made before 2026-12-23 answered with about 190 every time. Temperature 0.6,
 
 Read the lines in this order:
 
+0. **turns an hour**: the short turns finished while all of them were at it. This decides between two profiles; tokens a second do not, because a profile can write faster and still make
+   every turn longer. On six cards two agents finished 1,684 turns an hour with the switches that let streams go on beside a read, and 2,028 without them, at 52 against 46 tokens a second.
 1. **turn of 100 tokens**: the first word and the speed at their medians. It does not hang on how much a run happened to write.
 2. **work**: two or three agents together against each alone. 1.0 means that they get no more done than one after the other would.
 3. **longest pause** and **9 in 10 within**: what a user notices.
 4. **mean: waits+reads+writes**, and what of a turn lay beside another's read. Totals mislead: a run in which the model happens to write little spends more of
    its time reading, and makes fewer tokens a second with nothing slower. The seconds of a whole turn say where they went.
+
+The first and the last stretch, in which not all of them write, are left out of what is said about several together.
+
+What a run plays is a list of phases (`PHASES="open-a one-a two"`, `ARGS="--turns 10"`):
+
+| Phase | What happens |
+|---|---|
+| `open-a` to `open-f` | a session's 133,000 tokens are read; d, e and f are a, b and c with a file moved, so they share no more than the system prompt |
+| `one-a` ... `one-c`, `two`, `three` | that many agents, each as fast as it can |
+| `beside` | two agents while a third session's long prompt is read |
+| `fan3`, `fan5` | an agent starts three or five others, and goes on |
+| `four`, `six` | on request only: needs `POOL=983040`, room for six times 163,840 tokens |
+| `returns1`, `returns2` | on request only: one session gets a tool's answer of about 190 tokens every four seconds (`--every`), come what may, while one or two others write at length: first word and turn of the one, speed and longest gap of the others |
 
 `agent_table.py RUN...` sets runs beside each other, with what the cards did meanwhile. With `FNX_DS41_BUSY=1` the engine's own counters are in it.
 
@@ -70,9 +85,12 @@ serve/ds41/background.sh $BASE/queue.txt                               # or a li
 ```
 
 - `SET="NAME=VALUE ..."`: settings of a run in place of those `fast_serve` makes; other variables on the command line only add to them.
+- `CFG="KEY=JSON ..."`: single keys of the server's config for this run, as `CFG="giveway_new_tokens=false"`.
 - `FNX_DS41_ROUTE_LOG=/out/routes.txt`: which experts every window picked, numbers only, about 12 MB a minute. Not in a run whose speed is quoted.
 - `YIELD=1`: the run stops between two cases when somebody waits for the lock. `background.sh` sets it, and never waits for the lock itself.
 - `SIDE=script`: something beside the run on the box itself; `polyglot_side.sh` is one. With `GO=1` it starts once the run writes `/out/go`.
+- `relay.py` as `SIDE`: the served engine on the box's own `127.0.0.1:8097`, for clients that cannot run in its container (`first_hour8.sh serve BUILD CUT`). A `docker exec` a connection, about 0.1 s.
+- A lab that ends early fails: `lib.sh` counts the runs it was given against those that finished. Before, a program that died after half its list and still returned 0 passed for a whole result.
 - A script needs a rehearsal against the stand-in engine first: `rehearse_ci.sh TREE BENCH WORK.sh...`. Its stamp covers the script and the clients it
   uses, and nothing else in `BASE/bench`.
 - Captured sessions stay on the box. `replay_agents.py` writes figures and never text.

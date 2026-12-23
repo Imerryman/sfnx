@@ -10,6 +10,7 @@ import bisect, json, os, re, statistics as st, sys, time
 from collections import defaultdict
 from pathlib import Path
 
+from polyglot_tests import tries
 root = Path(__file__).resolve().parent.parent.parent
 sys.path.insert(0, str(root / "front/vendor"))
 run, P, dest, parts = sys.argv[1], Path(sys.argv[2]), Path(sys.argv[3]), [Path(p) for p in sys.argv[4:]]
@@ -240,7 +241,7 @@ for i, ex in enumerate(order):
     r, q, h = done[ex], by.get(ex) or [], text(folder(ex) / ".aider.chat.history.md")
     res = json.loads(text(folder(ex) / ".aider.results.json") or "{}")
     model, ran = sum((x["end"] or x["start"]) - x["start"] for x in q), [t for t in tests.get(ex, []) if t["at"] >= span[ex][0]]
-    exercises.append(dict(run=run, ex=ex, lang=ex.split("/")[0], place=i + 1, build=r.get("build"), effort=r.get("effort") or "high", outcomes=r.get("outcomes"), passed_first=bool((r.get("outcomes") or [0])[0]), passed=any(r.get("outcomes") or []),
+    exercises.append(dict(run=run, ex=ex, lang=ex.split("/")[0], place=i + 1, build=r.get("build"), effort=r.get("effort") or "high", outcomes=r.get("outcomes"), tests=tries(ex.split("/")[0], h), passed_first=bool((r.get("outcomes") or [0])[0]), passed=any(r.get("outcomes") or []),
                           start=round(r["at"] - r["secs"], 1), wall_s=r["secs"], model_s=r1(model), tests_s=r1(sum(t["secs"] for t in ran)) if ran else None, else_s=r1(r["secs"] - model),
                           requests=len(q), lint_rounds=sum(x["kind"] == "lint" for x in q), edit_rounds=sum(x["kind"] == "edit" for x in q), summaries=sum(x["kind"] == "summary" for x in q),
                           tokens=r.get("completion_tokens"), thinking=sum(x["thinking"] or 0 for x in q), answer=sum(x["answer"] or 0 for x in q), prompt_tokens=r.get("prompt_tokens"), read=sum(x["read"] or 0 for x in q), read_again=sum(x.get("read_again") or 0 for x in q),

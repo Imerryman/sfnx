@@ -5,6 +5,7 @@ RUN: a run's name in TABLES; more than one are set beside each other on the exer
 (LANG/exercises/practice/NAME/.aider.results.json), for the scores. Standard library only."""
 import json, math, statistics as st, sys
 from pathlib import Path
+from polyglot_tests import tries
 
 T, args = Path(sys.argv[1]), sys.argv[2:]
 old = dict(a.split("=", 1) for a in args[args.index("--old") + 1:]) if "--old" in args else {}
@@ -17,7 +18,8 @@ for n, d in old.items():
     E[n] = {}
     for f in Path(d).glob("*/exercises/practice/*/.aider.results.json"):
         r = json.loads(f.read_text())
-        if r.get("tests_outcomes"): E[n][f"{f.parts[-5]}/{f.parts[-2]}"] = dict(ex=f"{f.parts[-5]}/{f.parts[-2]}", lang=f.parts[-5], passed_first=bool(r["tests_outcomes"][0]), passed=any(r["tests_outcomes"]), tokens=r.get("completion_tokens"), model_s=r.get("duration"),
+        h = f.parent / ".aider.chat.history.md"
+        if r.get("tests_outcomes"): E[n][f"{f.parts[-5]}/{f.parts[-2]}"] = dict(tests=tries(f.parts[-5], h.read_text(errors="replace")) if h.exists() else [], ex=f"{f.parts[-5]}/{f.parts[-2]}", lang=f.parts[-5], passed_first=bool(r["tests_outcomes"][0]), passed=any(r["tests_outcomes"]), tokens=r.get("completion_tokens"), model_s=r.get("duration"),
                                                                        malformed_edits=r.get("num_malformed_responses"), test_timeouts=r.get("test_timeouts"))
 same = sorted(set.intersection(*(set(x) for x in E.values())))
 pct = lambda a, b: f"{100 * a / b:.1f}%" if b else "-"
@@ -72,6 +74,18 @@ for title, same in (("all exercises", everything), ("without C++", [e for e in e
         table(["", "right only here", "right only there", "difference", "p"], [[f"{a} against {b}, {t}", *pairs(a, b, k)] for i, a in enumerate(names) for b in names[i + 1:] for t, k in (("first try", "passed_first"), ("within two", "passed"))])
 same = everything
 table(["within two, by language", *names], [[f"{l} ({sum(e.startswith(l + '/') for e in same)})", *(sum(E[n][e]["passed"] for e in same if e.startswith(l + "/")) for n in names)] for l in langs])
+
+
+def left(x):   # how a try that ended wrong ended: what its tests said last
+    t = (x.get("tests") or [dict(end="?")])[-1]
+    return "wording" if t["end"] == "tests" and t["wording"] == t["failed"] else "few" if t["end"] == "tests" and t["of"] and t["failed"] <= t["of"] / 4 else t["end"]
+
+
+wrong = {n: [left(E[n][e]) for e in same if not E[n][e]["passed"]] for n in names}
+if any(wrong.values()):
+    table(["wrong after two tries: what the tests said last", *names], [[t, *(sum(x in k for x in wrong[n]) for n in names)] for t, k in (
+        ("wrong in all", ("wording", "few", "tests", "compile", "timeout", "?")), ("did not compile", ("compile",)), ("only the exact wording of an exception, which the tests show a try later than the rest", ("wording",)),
+        ("a quarter of the tests or fewer", ("few",)), ("more of them, or the output does not say how many there are", ("tests",)), ("ran out of time, or not understood", ("timeout", "?")))])
 
 for n in runs:
     rs, ex, iv = [r for r in R[n] if r["tokens"] is not None and r["ex"] in E[n]], list(E[n].values()), [i for i in I[n] if i["windows"]]

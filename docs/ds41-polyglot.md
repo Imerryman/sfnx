@@ -55,7 +55,8 @@ seconds since 1970 (UTC) or durations in seconds; null: not measured. No text of
 | `beside_writer_s`, `beside_read_s` | seconds of its writing beside another request's writing, and beside another's read |
 | `finish`, `messages`, `part`, `id` | how it ended; messages in the prompt; the run's folder; the server's name for it |
 
-**`RUN.exercises.jsonl`: an exercise.** `outcomes` of each try, `passed_first`, `passed`, `place` in the order, `effort`, `build`; `wall_s`, `model_s` (its requests' time; summaries run beside the rest, so
+**`RUN.exercises.jsonl`: an exercise.** `outcomes` of each try, `tests` (what the tests said after each: `end` is `right`, `compile`, `tests` or `timeout`; `failed` of `of`; `wording`: those that only want
+other words in an exception, which a test shows once the right kind is thrown), `passed_first`, `passed`, `place` in the order, `effort`, `build`; `wall_s`, `model_s` (its requests' time; summaries run beside the rest, so
 it can be more than `wall_s`), `tests_s` (null in DeepSeek's first part), `else_s`; `requests`, `lint_rounds`, `edit_rounds`, `summaries`; `tokens` (Aider's count, without summaries), `thinking`, `answer`,
 `read`, `read_again`; `thinking_cut`, `malformed_edits`, `test_timeouts`, `context_full`, `syntax_errors`; `broken_off`: how often it was begun again because the engine had to stop.
 
