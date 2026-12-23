@@ -2008,7 +2008,7 @@ void test_eight(const Layout& main, const Layout& eg, const Layout& draft) {
         reject([&] { plan(main, &eg, &draft, stages_for(8, cut), box); }, "20 to 39");
         reject([&] { prompt_stage_cut(fnx::parse_stages(spec(cut), 8, NL)); }, "20..39");
     }
-    for (int cut : {20,21,24,27,39}) expect(prompt_stage_cut(fnx::parse_stages(spec(cut), 8, NL)) == cut, "4+4 split");
+    for (int cut : {20,21,22,23,24,27,39}) expect(prompt_stage_cut(fnx::parse_stages(spec(cut), 8, NL)) == cut, "4+4 split");
     reject([] { prompt_stage_cut(fnx::parse_stages("0-2:0-27,3-7:27-40",8,NL)); }, "4+4");
     reject([] { prompt_stage_cut(fnx::one_stage(8,NL)); }, "4+4");
     reject([&] { plan(main, &eg, &draft, stages_for(6,27), box); }, "inventory");
@@ -2040,7 +2040,7 @@ void test_eight(const Layout& main, const Layout& eg, const Layout& draft) {
     constexpr size_t gib = size_t(1) << 30;
     constexpr size_t scratch = 71159552;  // six-lane reference scratch, no CUDA measurement here
     struct Eight { bool mixed; int cut, owner; };
-    for (auto [mixed, cut, owner] : {Eight{false, 27, 0}, {true, 27, 0}, {true, 21, 0}, {false, 21, 0}, {true, 20, 0}, {true, 20, 4}, {true, 21, 4}}) {
+    for (auto [mixed, cut, owner] : {Eight{false, 27, 0}, {true, 27, 0}, {true, 21, 0}, {false, 21, 0}, {true, 20, 0}, {true, 20, 4}, {true, 21, 4}, {true, 22, 0}, {true, 22, 4}, {true, 23, 4}}) {
         SyntheticV100s d(mixed);
         const auto stages = stages_for(8, cut);
         auto cards = checked_islands(d.visible.c_str(), d);
