@@ -7,6 +7,7 @@
 // ends, the draft layer has read every row the engine holds, those of its last window and of a prompt's tail read with the
 // first one (FNX_READ_TAIL) too: the next turn goes on from them, also when the conversation was parked in between. That is
 // with FNX_READ_TAIL or two processes; one process without it makes no draft call after a reply's last window, as ever.
+// And a prompt read that is stopped on its way and taken up again: the checkpoints of one in one go.
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -41,6 +42,7 @@ struct Toy {
     std::vector<float> main, draft;   // [a][b][next]: the logits after ... a b
     bool two = false;                 // can_ahead
     int refuse = 0;                   // ahead: every refuse-th finds no room (0: none)
+    int chunk = 512, chunks = 1;      // a prompt read's chunks and how many a pass
     // the engine's state
     bool launched = false, finished = false;
     std::vector<int> win, guess;                    // the window launched or finished, the one behind it
@@ -123,14 +125,16 @@ void Engine::reset() {
 }
 void Engine::prefill(const std::vector<int>& t, int) {
     check(!toy.launched && !toy.finished, "prefill with a window on its way");
+    const size_t chunk = (size_t) toy.chunk, pass = chunk * (size_t) toy.chunks;
     toy.read.resize(history_.size());
-    for (size_t i = 0; i < t.size();) {   // a chunk at a time: whoever hears of one may end the read there
-        const size_t to = std::min(i + 512, t.size());
-        if (toy.room && history_.size() + (to - i) > toy.room) throw Refused("no pages for the prompt");
-        history_.insert(history_.end(), t.begin() + (long) i, t.begin() + (long) to);
-        pos_ = (int) history_.size(), i = to;
+    for (size_t i = 0; i < t.size(); i += pass) {   // a pass's chunks are all in before the first is reported, and whoever hears of one may end the read there
+        const size_t end = std::min(t.size(), i + pass);
+        if (toy.room && history_.size() + (end - i) > toy.room) throw Refused("no pages for the prompt");
+        history_.insert(history_.end(), t.begin() + (long) i, t.begin() + (long) end);
+        pos_ = (int) history_.size();
         toy.read.resize(history_.size(), true);
-        if (on_prefill_chunk) on_prefill_chunk((int) i);
+        for (size_t c = i; c < end; c += chunk)
+            if (on_prefill_chunk) on_prefill_chunk((int) std::min(end, c + chunk));
     }
 }
 void Engine::verify_launch(const std::vector<int>& t) {
@@ -270,6 +274,49 @@ void greedy() {
     }
     check(kept > 5000 && dropped > 5000 && lookups > 1000 && ends > 100, "guesses kept, dropped, lookup rounds and cut replies all covered");
     std::printf("greedy: 6000 replies, %ld tokens the model's own; %ld guesses kept, %ld dropped\n", tokens, kept, dropped);
+}
+
+// A read stopped by its progress (a turn given way, a client gone) and taken up again leaves the checkpoints that one in
+// one go leaves, at the prompt's last message boundary and at keep=N: the chat's next prompt, the same up to there and
+// other text behind (a reply that comes back in other tokens), goes on from there and not from the message before.
+void stopped_reads() {
+    struct Stop {};
+    constexpr int TURN = 1, OTHER = 11;
+    std::mt19937_64 r(9);
+    long stops = 0, at_boundary = 0, at_note = 0;
+    for (int k = 0; k < 4000; ++k) {
+        toy = Toy{};
+        toy.chunk = 1 + (int) (r() % 24), toy.chunks = 1 + (int) (r() % 2);
+        Engine e(no_model(), 4096);
+        Session s(e, 1, 0, {EOS}, TURN, 1 << 20);
+        std::vector<int> prompt{TURN};
+        auto text = [&](int n) { for (; n > 0; --n) prompt.push_back(2 + (int) (r() % 9)); };
+        text((int) (r() % 30)), prompt.push_back(TURN), text(20 + (int) (r() % 60));
+        const int note = (int) prompt.size();
+        text(1 + (int) (r() % 30));
+        const int boundary = (int) prompt.size();
+        prompt.push_back(TURN), text(1 + (int) (r() % 40));
+        ReadHints hints;
+        if (k % 2) hints.keep = note;
+        GenStats st;
+        for (bool read = false; !read;) try {
+                s.read(prompt, st, [&](int, int) { if (r() % 3 == 0) throw Stop{}; }, hints);
+                read = true;
+            } catch (const Stop&) {
+                ++stops, at_boundary += e.pos() == boundary, at_note += k % 2 && e.pos() == note;
+            }
+        check(joined(e.history(), s.unread()) == prompt, "the engine holds the prompt but the first window's rows");
+        for (const int from : {boundary, note}) {
+            if (from == note && k % 2 == 0) continue;
+            const int shared = from + (from == boundary), want = e.pos() <= shared ? e.pos() : from;   // all the engine holds, else the checkpoint
+            std::vector<int> next(prompt.begin(), prompt.begin() + shared);
+            next.insert(next.end(), 40, OTHER);
+            s.read(next, st);
+            check(st.reused == want, "the next prompt starts at " + std::to_string(st.reused) + " and not at " + std::to_string(want) + ", case " + std::to_string(k));
+        }
+    }
+    check(at_boundary > 200 && at_note > 100, "reads stopped at the boundary and at the note");
+    std::printf("stopped reads: 4000 prompts stopped %ld times, %ld at the last boundary, %ld at keep=N\n", stops, at_boundary, at_note);
 }
 
 // a reply of one token to a prompt whose tail its first window read, parked, brought back and gone on with
@@ -637,6 +684,7 @@ int main() {
         setenv("FNX_READ_TAIL", "15", 1);
         check(reads_last_rows(), "FNX_READ_TAIL has the draft layer read a reply's last rows");
         greedy();
+        stopped_reads();
         parked();
         kept_at_the_end();
         logged();
