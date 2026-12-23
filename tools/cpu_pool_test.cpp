@@ -2089,6 +2089,7 @@ void test_iq(int node) {
             for (float v : o.v) all += v != 0, some += std::isfinite(v) && v != 0;
         if (some != all || all < 1000) fail("i-quant layers: the reference has values that are not finite, or next to none");
         test_batches(M, *A, bs, want, parts == 1 ? std::vector<int>{1, 2, 4, 9} : std::vector<int>{1, 3, 5});
+        if (parts == 2) test_back_to_back(M, *A, bs, want, 400);   // (what a call left behind must not count for the next: iqk::READY)
         test_joint(M, *A, bs, want, 60);
         test_warm(M, *A, bs, want, 200);
         CalibOpts co;
