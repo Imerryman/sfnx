@@ -325,12 +325,15 @@ class PickSlot(unittest.TestCase):
         self.assertEqual(e._read_left(cold, (100_000, 99_999)), len(cold))
         self.assertEqual(e._read_left(cold, None), len(cold))
         # the decision: the returning turn (100) is under half of the cold read's rest (75k); by lengths it was not
-        e.wait_lens = [[e._wait_len(returning)]]
+        e.wait_lens = [[returning, None, ()]]
         self.assertTrue(e._shorter_waiting(e._read_left(cold, (100_000, len(cold)))))
-        e.wait_lens = [[len(returning)]]
+        e.giveway_new = False
         self.assertFalse(e._shorter_waiting(len(cold)))
+        e.giveway_new = True
+        e.slot_owed = {1: whose}                               # since it began to wait, a part read waits where its start is
+        self.assertFalse(e._shorter_waiting(75_000))
+        e.slot_owed = {}
         # nor does a read nearly done give way to a turn that would cost more than the rest
-        e.wait_lens = [[100]]
         self.assertFalse(e._shorter_waiting(e._read_left(cold, (len(cold) - 150, len(cold)))))
         # before its first PP line a read counts as it did while it waited, and not by its whole length
         self.assertEqual(e._read_left(returning, None, e._wait_len(returning)), 100)
@@ -340,7 +343,7 @@ class PickSlot(unittest.TestCase):
         self.assertFalse(e._shorter_waiting(e.GIVEWAY_LEAST - 1))
         self.assertTrue(e._shorter_waiting(e.GIVEWAY_LEAST))
         me, other = object(), object()
-        e.wait_lens = [[100, other, {me}]]
+        e.wait_lens = [[returning, other, {me}]]
         self.assertFalse(e._shorter_waiting(5_000, me))
         self.assertTrue(e._shorter_waiting(5_000, object()))
 

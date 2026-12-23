@@ -757,7 +757,7 @@ class StrataEngine:
             self.slot_cv = threading.Condition()
             self.waiting = 0                            # requests waiting for the control lines (ctl)
             self.admitting = 0                          # #1603: ... and those that gave the lines back to wait for a slot
-            self.wait_lens: list[list[int]] = []        # ... their prompt lengths (a long read gives way to short ones)
+            self.wait_lens: list[list] = []             # ... their prompts (a long read gives way to short ones)
             self.ctl_epoch = 0                          # how often the control lines were taken
             self.ctl = threading.Lock()                 # one admission or solo request on the control lines at a time
         self.gen = self.__dict__.get("gen", 0) + 1      # which engine process this is (a request notes its own)
@@ -1228,13 +1228,14 @@ class StrataEngine:
         now = time.monotonic()
         return next((e for e in self.wait_lens if self.ctl_epoch - e[3] >= self.TURNS_MAX and now - e[4] < 2.0), entry)
 
-    def _take_control(self, cancel, plen: int, after_epoch: int | None = None, who=None, let_in=()):
+    def _take_control(self, cancel, prompt: list[int], after_epoch: int | None = None, who=None, let_in=()):
         """Waits for the control lines (one prompt read at a time), yielding None heartbeats; False when cancelled.
+        `prompt`: what it wants to read there; a read under way looks at it (_shorter_waiting).
         `after_epoch`: a request whose read gave way lets the requests waiting then go first; `let_in`: those (each
         is some object, `who`), none of which gives way to it in turn."""
         with self.slot_cv:
-            # its prompt length (_shorter_waiting); since which turn it waits, and when it last looked (_overdue)
-            entry = [plen, who, let_in, self.ctl_epoch, time.monotonic()]
+            # (since which turn it waits, and when it last looked: _overdue)
+            entry = [prompt, who, let_in, self.ctl_epoch, time.monotonic()]
             self.waiting += 1
             self.wait_lens.append(entry)
         beat = time.monotonic()
@@ -1293,14 +1294,16 @@ class StrataEngine:
     def _shorter_waiting(self, plen: int, who=None) -> bool:
         """#656: someone waits for the control lines with a prompt under half this one's: worth giving way to.
         With giveway_new both sides are the tokens to read: the waiters' from _wait_len, this read's from _read_left.
+        The waiters' as it is now: since one began to wait, the lane with its start may have become somebody else's.
         Not someone who gave way to this request (`who`): two would go on sending each other back."""
         if self.giveway_new and plen < self.GIVEWAY_LEAST:
             return False
         with self.slot_cv:
-            return any(e[0] * 2 <= plen and (who is None or who not in e[2]) for e in self.wait_lens)
+            others = [(e[0], e[1]) for e in self.wait_lens if who is None or who not in e[2]]
+        return any(self._wait_len(prompt, whose) * 2 <= plen for prompt, whose in others)
 
     def _wait_len(self, prompt: list[int], who=None) -> int:
-        """What a request waiting for the control lines registers for #656: its prompt's length, or with giveway_new
+        """What a request waiting for the control lines counts as for #656: its prompt's length, or with giveway_new
         the tokens it would read - its prompt less the longest start of it a slot holds (a conversation's next turn
         reads only the new part, however long the conversation is).  Not one in a lane that is owed to somebody else
         than `who`: the engine does not read there, and counted as short this one would be let in for nothing."""
@@ -1339,7 +1342,7 @@ class StrataEngine:
         reused0 = None      # the first read's reused tokens: a continued leg's count includes this request's own output
         carry = {}          # #1869: the figures of the legs that ended in a hand-back to the solo path (the final DONE adds to them)
         me = object()       # this request among those that wait (_take_control)
-        ok = yield from self._take_control(cancel, self._wait_len(prompt), who=me)
+        ok = yield from self._take_control(cancel, prompt, who=me)
         if not ok:
             return
         holding, born = True, self.gen                  # (the engine it now has the control lines of)
@@ -1354,7 +1357,7 @@ class StrataEngine:
         try:
             while True:   # a request in a slot that is left alone goes back to the solo path
                 if not holding:
-                    ok = yield from self._take_control(cancel, self._wait_len(prompt, me), who=me)
+                    ok = yield from self._take_control(cancel, prompt, who=me)
                     if not ok:
                         return
                     holding, born = True, self.gen                  # (the engine it now has the control lines of)
@@ -1460,7 +1463,7 @@ class StrataEngine:
                             if cancel.is_set():
                                 return
                             if not holding:
-                                ok = yield from self._take_control(cancel, self._wait_len(prompt, me), who=me)
+                                ok = yield from self._take_control(cancel, prompt, who=me)
                                 if not ok:
                                     return
                                 holding, born = True, self.gen
@@ -1476,7 +1479,7 @@ class StrataEngine:
                         holding = False
                         with self.slot_cv:
                             epoch = self.ctl_epoch
-                        ok = yield from self._take_control(cancel, self._wait_len(prompt, me), after_epoch=epoch, who=me, let_in=let_in)
+                        ok = yield from self._take_control(cancel, prompt, after_epoch=epoch, who=me, let_in=let_in)
                         if not ok:
                             return
                         if self.gen != born:                            # started again meanwhile: the slot was the old engine's

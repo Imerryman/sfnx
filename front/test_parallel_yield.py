@@ -527,7 +527,7 @@ class OwedLanes(tp.FakeEngineCase):
         self.start(2, more=["--nosolo", "--pace", "0.02", "--log-done"])
         e, gone = self.engine, threading.Event()
         with e.slot_cv:
-            e.wait_lens.append([100, object(), (), 0, time.monotonic()])
+            e.wait_lens.append([[0] * 100, object(), (), 0, time.monotonic()])
             e.waiting += 1
         read = threading.Thread(target=lambda: list(e.generate(list(text), 60, {}, gone)))
         read.start()
@@ -616,7 +616,7 @@ class OwedLanes(tp.FakeEngineCase):
         e, order = self.engine, []
 
         def wait(name):
-            for _ in e._take_control(threading.Event(), 10, who=name):
+            for _ in e._take_control(threading.Event(), [0] * 10, who=name):
                 pass
             order.append(name)
             e.ctl.release()
@@ -640,7 +640,7 @@ class OwedLanes(tp.FakeEngineCase):
         self.start(2, more=["--nosolo"])
         e = self.engine
         with e.slot_cv:
-            e.wait_lens.append([100, object(), (), e.ctl_epoch - e.TURNS_MAX, time.monotonic() - 2.5])
+            e.wait_lens.append([[0] * 100, object(), (), e.ctl_epoch - e.TURNS_MAX, time.monotonic() - 2.5])
             e.waiting += 1
         t0 = time.time()
         self.assertTrue([t for t in e.generate(list(b"another"), 60, {}, threading.Event()) if t is not None])
