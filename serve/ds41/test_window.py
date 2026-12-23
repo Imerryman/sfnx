@@ -1,0 +1,128 @@
+"""window.sh has to end with 0 when every test passed and the lab ran as asked, and with something else in every other case: nobody reads its log line by line. The programs are
+stand_in.py, which says what a right run says, and each case here changes that in one way. No card, no model."""
+import re
+import shutil
+import subprocess
+import sys
+import os
+import tempfile
+import unittest
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+ROOT = HERE.parent.parent
+# a program in bin/: the stand-in's lines and exit code, changed as FAULT says (python: a function of `me`, `lines`, `errors`, `code`)
+PROGRAM = """#!{python}
+import os, pathlib, re, subprocess, sys, time
+me = pathlib.Path(sys.argv[0]).name
+done = subprocess.run([sys.executable, str(pathlib.Path({real!r}) / me), *sys.argv[1:]], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+space = dict(me=me, args=sys.argv[1:], lines=done.stdout.splitlines(), errors=done.stderr.splitlines(), code=done.returncode, re=re, time=time, pathlib=pathlib)
+exec(os.environ.get("FAULT", ""), space)
+print("\\n".join(space["lines"])), print("\\n".join(space["errors"]), file=sys.stderr)
+sys.exit(space["code"])
+"""
+
+
+class Window(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.dir = Path(tempfile.mkdtemp())
+        cls.addClassCleanup(shutil.rmtree, cls.dir)
+        for tree in ("tree", "real"):
+            (cls.dir / tree / "bin").mkdir(parents=True)
+            for part in ("src", "tools", "front", "serve", "ref"): (cls.dir / tree / part).symlink_to(ROOT / part)
+        for name in {"fnx_run", *re.findall(r"\bbin/(\w+)", (HERE / "window.sh").read_text())}:
+            shutil.copy(HERE / "stand_in.py", cls.dir / "real/bin" / name)
+            program = cls.dir / "tree/bin" / name
+            program.write_text(PROGRAM.format(python=sys.executable, real=str(cls.dir / "real/bin")))
+            program.chmod(0o755), (cls.dir / "real/bin" / name).chmod(0o755)
+        for f in ("held/h_story.bin", "held/h_lru.bin", "held/h_rust.bin", "long/l_128k.bin"):
+            (cls.dir / "bench" / f).parent.mkdir(parents=True, exist_ok=True)
+            (cls.dir / "bench" / f).touch()
+
+    def window(self, fault="", cards="0,1,2,3,4,5,6,7", **env):
+        """window.sh's exit code and what it wrote to the summary"""
+        out = Path(tempfile.mkdtemp(dir=self.dir))
+        shutil.copy(HERE / "lib.sh", out)
+        keep = {k: v for k, v in os.environ.items() if not k.startswith("FNX_")}
+        script = out / "work.sh"   # (in the container its places are /out and /bench)
+        script.write_text(re.sub(r"(?<![\w}])/out\b", str(out), (HERE / "window.sh").read_text()).replace("/bench/", f"{self.dir}/bench/"))
+        done = subprocess.run(["bash", str(script)], cwd=self.dir / "tree", stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=300,
+                              env=dict(keep, OUT=str(out), BENCH=str(self.dir / "bench"), MODEL="model.gguf", CUDA_VISIBLE_DEVICES=cards, FAULT=fault, FNX_BDECODE_TEMP="0", **env))
+        said = (out / "summary.txt").read_text() if (out / "summary.txt").exists() else ""
+        self.asked = (out / "asked.txt").read_text() if (out / "asked.txt").exists() else ""
+        return done.returncode, said + done.stdout[-1500:]
+
+    def right(self, **env):
+        code, said = self.window(**env)
+        self.assertEqual(code, 0, said[-3000:])
+        self.assertNotIn("NOT AS IT SHOULD BE", said)
+        return said
+
+    def broken(self, says, fault, **env):
+        code, said = self.window(fault, **env)
+        self.assertNotEqual(code, 0, said[-3000:])
+        self.assertRegex(said, re.compile(says, re.MULTILINE))
+        self.assertIn("NOT AS IT SHOULD BE", said)
+        return said
+
+    def test_all_well(self):
+        said = self.right()
+        self.assertIn("settings in the lab: RING ROUTER16 SMALL_CODE MERGE ENGRAM_SHARE SHARE SCORE_SHARE SUM_HALVES", said)
+        for arm in ("today's", "all", "all but SMALL_CODE", "all but ENGRAM_SHARE", "all but SHARE", "all but SCORE_SHARE", "all but SUM_HALVES", "all but RING, SHARE", "all but ROUTER16, SHARE", "all but MERGE, SHARE, SCORE_SHARE"):
+            self.assertRegex(self.asked, re.compile(rf" {arm}($|;)", re.MULTILINE))
+        self.assertIn("BDECODE_TEMP=0.6", self.asked), self.assertIn("RING_TAGS=64", self.asked), self.assertIn("GRAPH_LIMIT=0", self.asked), self.assertIn("PIPE_GROUPS=2", self.asked)
+        self.assertRegex(self.asked, r"h_rust,l_128k +all")
+        self.right(cards="0,1,2,3,4,5", PARTS="alone", SKIP="none")
+        for one in ("RING", "ROUTER16", "SMALL_CODE", "MERGE", "ENGRAM_SHARE", "RING, ROUTER16, MERGE, SHARE", "MERGE, SCORE_SHARE", "SUM_HALVES"): self.assertRegex(self.asked, re.compile(rf" {one}$", re.MULTILINE))
+
+    def test_the_tests_alone(self):
+        self.right(ONLY="tests")
+        self.assertEqual(self.asked, "")
+        self.broken("the test share4", "if me == 'ds41_share_test': code = 1", ONLY="tests")
+
+    def test_a_test_that_fails(self):
+        said = self.broken("SHARE failed its test: not in the lab", "if me == 'ds41_share_test': code = 1")   # it says PASS, and ended with 1
+        self.assertIn("settings in the lab: RING ROUTER16 SMALL_CODE MERGE ENGRAM_SHARE SCORE_SHARE SUM_HALVES", said)
+        said = self.broken("MERGE failed its test", "lines[:] = [x.replace('layers: PASS', 'layers: FAILED: 3 of 4 differ') for x in lines]\nif me == 'ds41_merge_test': code = 1")
+        self.assertIn("SCORE_SHARE needs MERGE", said), self.assertIn("settings in the lab: RING ROUTER16 SMALL_CODE ENGRAM_SHARE SUM_HALVES", said)
+        self.broken("the test order", "if me == 'ds41_kern_test' and args == ['order']: lines[:] = []", ONLY="tests")   # says nothing at all
+        self.broken("the test ringb", "if me == 'ds41_ring_test': time.sleep(3); code = 124", ONLY="tests")
+        self.broken("the program code", "if me == 'ds41_code_test': code = 1", ONLY="tests")
+
+    def test_how_the_lab_ends(self):
+        self.broken("the lab ended with 3", "if me == 'fnx_run': code = 3", SKIP="none")
+        self.broken("the lab ended with 124", "if me == 'fnx_run': print('\\n'.join(lines), flush=True); time.sleep(30)", SKIP="none", HOLD="48")   # all is there, and it did not end
+        self.broken("not in the log", "if me == 'fnx_run': lines[:] = []", SKIP="none")
+        self.broken("run 46 of 46.*not in the log", "if me == 'fnx_run': del lines[[i for i, x in enumerate(lines) if 'prompts read' in x][-1]:]", SKIP="none")
+
+    def test_other_tokens_and_scores(self):
+        ids = "k = [i for i, x in enumerate(lines) if ' ids lane=0' in x]"
+        self.broken("writes something else", f"if me == 'fnx_run': {ids}; lines[k[-1]] = re.sub(r' \\d+$', ' 1000', lines[k[-1]])", SKIP="none")
+        self.broken("wrote 191 tokens, not 192", f"if me == 'fnx_run': {ids}; lines[k[2]] = lines[k[2]].rsplit(' ', 1)[0]", SKIP="none")
+        # the sampled streams: with the new settings they have to write what they write without
+        self.broken("writes something else", "if me == 'fnx_run':\n t = 0\n for i, x in enumerate(lines):\n  if x.startswith('lanes_decode set FNX_BDECODE_TEMP='): t += x.endswith('0.6')\n"
+                                             "  if t == 2 and ' ids lane=1' in x: lines[i] = re.sub(r' \\d+$', ' 1000', x); break", SKIP="none")
+        score = "if me == 'fnx_run':\n f = [a.split(',')[3] for a in args if a.startswith('logits=')]\n p = pathlib.Path(f[-1])\n "
+        self.broken("scores with all of them on are not today's", score + "p.write_text('others')", SKIP="none")
+        self.broken("scores with all of them on are not today's", score + "p.unlink()", SKIP="none")
+
+    def test_what_an_arm_did(self):
+        self.broken("its Engine had .* on", "if me == 'fnx_run': errors[:] = [x.replace(', FNX_DS41_SUM_HALVES', '') for x in errors]", SKIP="none")
+        self.broken("its Engine did not say", "if me == 'fnx_run': errors[:] = []", SKIP="none")
+        self.broken("no window of 13, 14, 15, 16 rows with all settings", "lines[:] = [re.sub(r' 1[3-6]:\\S+', '', x) for x in lines]", SKIP="none")
+        self.broken("does not say how many rows", "lines[:] = [x for x in lines if ' times ' not in x]", SKIP="none")
+        self.broken("no window was a replay", "lines[:] = [re.sub(r':50.00', ':50.00c', x) if ' times ' in x else x for x in lines]", SKIP="none")
+        never = "lines[:] = [re.sub({!r}, {!r}, x) for x in lines]"
+        self.broken("ring's tags never began again", never.format(r"begun again \d+ times", "begun again 0 times"), SKIP="none")
+        self.broken("no window ran without", never.format(r"\d+ windows without", "0 windows without"), SKIP="none")
+
+    def test_what_is_asked_for(self):
+        for env in (dict(SKIP="none", ONLY="tests"), dict(PARTS="everything"), dict(SKIP="MERGEE"), dict(SKIP="RING,ROUTER16,SMALL_CODE,MERGE,ENGRAM_SHARE,SUM_HALVES")):
+            code, said = self.window(**env)
+            self.assertNotEqual(code, 0, said)
+        self.right(SKIP="SHARE,SCORE_SHARE")
+
+
+if __name__ == "__main__":
+    unittest.main()

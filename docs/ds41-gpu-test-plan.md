@@ -43,7 +43,7 @@ the client in `bench/` voids the stamp. A missing file or a wrong group shows th
 |---|---|---|---|
 | `kernels` | 2 min | every rewritten kernel against the one it replaces, and their speeds | any test fails |
 | `switches` | 15 min | each switch alone, then together, on one load, the old stack first, in the middle and last | it is not faster than the old stack's **later** arms, or a same-bits switch changes a token |
-| `window` | 28 min | the eight settings of `FNX_DS41_WINDOW_FAST` ([ds41-window.md](ds41-window.md)): each kernel against what it stands for, then all of them, all but one and each alone on one load, 1 to 16 rows, a long and a short conversation together, temperature 0.6 | a kernel's test fails; a token or a score changes; the window is not shorter in both halves of the lab |
+| `window` | 25 min, 14 | the eight settings of `FNX_DS41_WINDOW_FAST` ([ds41-window.md](ds41-window.md)): each kernel against what it stands for, then all of them, all but one and each alone on one load, 1 to 16 rows, a long and a short conversation together, temperature 0.6 | a kernel's test fails; a token or a score changes; the window is not shorter in both halves of the lab |
 | `quality` | 12 min | old and new attention on the same forced texts, against the CPU reference | the new one is further from the reference than the old |
 | `reads` | 25 min | prompts in bulk from 190 to 128,000 tokens; what leaving rows out changes beside what other chunks change anyway; logits against the windows' | a rate falls; the difference is larger than the other chunks' |
 | `streams` | 15 min | two, three and six streams: one window or two, a graph a split or one a row count | two groups are slower; the graphs change a token |

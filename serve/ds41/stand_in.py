@@ -31,7 +31,11 @@ def lab():   # fnx_run MODEL lanes_decode block N RUN...
     if args[1:3] != ["lanes_decode", "block"] or not args[3].isdigit(): fail("only `lanes_decode block N RUN...` is rehearsed: " + " ".join(args)[:200])
     n, seen, now = int(args[3]), set(os.environ), dict(os.environ)
     prompt = lambda p: [f for f in (p, f"ref/{p}.bin", f"ref/{p}") if (root / f).is_file() or pathlib.Path(f).is_file()] or fail(f"no prompt {p}")
+    window = [f"FNX_DS41_{k}" for k in "RING ROUTER16 SMALL_CODE MERGE ENGRAM_SHARE SHARE SCORE_SHARE SUM_HALVES".split()]   # (src/ds41_window_option.hpp)
     for run in args[4:]:
+        if not run.startswith("@"):   # what each Engine says of itself
+            on = [k for k in window if now.get(k) == ("3" if k == "FNX_DS41_RING" else "1")]
+            print(f"ds41 window settings: {', '.join(on) or 'none'}; ring {now.get('FNX_DS41_RING') or 0}", file=sys.stderr, flush=True)
         if run.startswith("@"):
             seen.add(run[1:].split("=")[0])
             now[run[1:].split("=")[0]] = run.split("=", 1)[1]
@@ -41,6 +45,7 @@ def lab():   # fnx_run MODEL lanes_decode block N RUN...
             if len(a) != 4: fail("logits= takes a prompt, a text, a count and an output: " + run)
             prompt(a[0]), prompt(a[1])
             if not pathlib.Path(a[3]).parent.is_dir(): fail("no folder for " + a[3])
+            pathlib.Path(a[3]).write_text("a rehearsal\n")
             print("lanes_decode logits", a[3], flush=True)
         elif run.startswith("bulk="):
             prompt(run[5:])
@@ -61,6 +66,9 @@ def lab():   # fnx_run MODEL lanes_decode block N RUN...
                   f"ring tags begun again {int(bool(now.get('FNX_DS41_RING_TAGS')))} times", flush=True)
             if now.get("FNX_BDECODE_IDS") == "1":
                 for i, p in enumerate(lanes): print(f"lanes_decode ids lane={i}:" + "".join(f" {(sum(map(ord, p)) * 7 + k * 31) % 1000}" for k in range(n)), flush=True)
+            if now.get("FNX_BDECODE_TIMES") == "1":   # one lane's windows have up to six rows, of all lanes together sixteen at most
+                rows = [t for t in range(len(lanes), min(6 * len(lanes), 16) + 1)]
+                print(f"lanes_decode times {run}:" + "".join(f" {t}:50.00" for t in rows + rows), flush=True)
             if now.get("FNX_BDECODE_LEAVE_MIB"): print(f"lanes_decode {run}: 0 buffers and graphs made on the full cards, 1000 before, 16 MiB free after it", flush=True)
     settings(seen)
 
@@ -128,3 +136,6 @@ elif me == "fnx_run": lab()
 else:
     settings(os.environ)
     print(f"{me}: a rehearsal, {' '.join(args)}"[:300])
+    source = root / "tools" / f"{me}.cu"   # a verdict for each part where the test has them, and its own
+    for part in re.findall(r'\bpart\("(\w+)"', source.read_text(errors="replace")) if source.is_file() else []: print(f"{me} {part}: PASS")
+    print(f"{me}: PASS")
