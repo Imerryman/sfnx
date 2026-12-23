@@ -423,6 +423,9 @@ Engine::StageWin& Engine::stage_launch(StageKind kind, const std::vector<int>& l
     H.seq[0] = (int) w.seq;
     // the graph: the layout, then the slot (its outputs and link slot are baked in)
     std::vector<int> key = graph_key(lanes);
+#if FNX_DS41
+    if (kind != SW_VERIFY) w.by_rows = graphs_by_rows_;
+#endif
     if (kind == SW_ROWS || w.by_rows) {
         key.push_back(-1);
         key.insert(key.end(), counts.begin(), counts.end());
@@ -432,7 +435,6 @@ Engine::StageWin& Engine::stage_launch(StageKind kind, const std::vector<int>& l
     // count, its table written again when the rows are split otherwise, for a lane alone too. A graph for every lane and split took 10 to 14% of two and
     // three streams' time to record, and in the end more of a card than it had.
     const std::vector<int> split = key;
-    if (kind == SW_ROWS) w.by_rows = graphs_by_rows_;
     const bool by_rows = w.by_rows;
     if (by_rows) key = {-1};
 #endif
@@ -475,7 +477,7 @@ Engine::StageWin& Engine::stage_launch(StageKind kind, const std::vector<int>& l
         wins_[(size_t) slot] = std::move(w);
         return wins_[(size_t) slot];
     }
-    const auto capture = [&](bool room) { w.capture_ms = stage_capture(win || kind == SW_STEP ? kind : SW_ROWS, w.gi, key, lanes, counts, T, slot, room); };
+    const auto capture = [&](bool room) { w.capture_ms = stage_capture(w.by_rows ? SW_ROWS : kind, w.gi, key, lanes, counts, T, slot, room); };
 #if FNX_DS41
     // On a card without room for the graph the ones used longest ago make it. Where none is left to go the window runs without one, and the next 64 that
     // have none do not try: a try takes as long as a window.
