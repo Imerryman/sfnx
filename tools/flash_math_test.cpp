@@ -115,7 +115,7 @@ void decay(std::mt19937& rng) {
             const float sp = x > 20.0f ? x : std::log1p(std::exp(x));   // as the kernel has it
             const float g1 = decay_exponent(sp, a[(size_t) h]), mine = std::exp(g1), want = ((const float*) e->data)[(size_t) t * GH + h];
             floored += g1 == DECAY_MIN;
-            if (std::fabs(mine - want) > 2e-6f * std::max(1e-3f, want)) failed("a decay", t, mine, want);
+            if (std::fabs(mine - want) > 5e-6f * std::max(1e-3f, want)) failed("a decay", t, mine, want);   // an exponent of 20 carries 1e-6
         }
     if (floored < 100) failed("decays at the floor (the test must reach it)", floored, floored, 100);
     if (decay_exponent(1e9f, -1.0f) != DECAY_MIN || decay_exponent(1.0f, -3.0f) != -3.0f || decay_exponent(1.0f, 2.0f) != 0.0f) failed("the bounds", 0, 0, 0);
