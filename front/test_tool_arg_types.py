@@ -1,13 +1,15 @@
 import json
 
-from front.frontend import parse_tool_call, typed_value, _declared_types
+from front.frontend import parse_tool_call, typed_value, _declared_types, _schema_properties
 
 SCHEMA = {"parameters": {"properties": {"flag": {"type": "boolean"}, "n": {"type": "integer"}, "tags": {"type": "array"},
                                         "opts": {"type": "object"}, "note": {"type": "string"}}}}
 
 
-def call(params: str):
-    return parse_tool_call(f"<function=f>\n{params}</function>", SCHEMA).arguments
+def call(params: str, schema=None, body_name: str | None = None):
+    schema = schema if schema is not None else SCHEMA
+    tag = body_name if body_name is not None else "<function=f>"
+    return parse_tool_call(f"{tag}\n{params}</function>", schema).arguments
 
 
 def test_python_booleans_become_booleans():
@@ -52,6 +54,80 @@ def test_deeply_nested_text_falls_back_to_text():
     # raises SyntaxError on the same text (too many nested brackets), already caught. Neither should crash.
     deep = "[" * 100_000
     assert call(f"<parameter=tags>\n{deep}\n</parameter>\n") == {"tags": deep}
+
+
+def test_lone_surrogate_falls_back_to_text():
+    # Valid JSON (a \uXXXX escape for an unpaired UTF-16 surrogate half). json.dumps(..., ensure_ascii=False)
+    # accepts it fine -- it is the real callers' later UTF-8 encode of that text that cannot.
+    raw = r'["\ud800"]'
+    assert call(f"<parameter=tags>\n{raw}\n</parameter>\n") == {"tags": raw}
+
+
+def test_non_string_dict_keys_fall_back_to_text():
+    # json.dumps silently stringifies a non-string dict key; {1: ..., "1": ...} would dump as two "1" keys,
+    # the first silently lost on reparse, with no exception anywhere to catch.
+    raw = "{1: 'number', '1': 'text'}"
+    assert call(f"<parameter=opts>\n{raw}\n</parameter>\n") == {"opts": raw}
+    # The bad key can be buried inside an otherwise-fine structure, at any depth.
+    nested = "{'a': [1, {2: 'x'}]}"
+    assert call(f"<parameter=opts>\n{nested}\n</parameter>\n") == {"opts": nested}
+    # Declined on purpose: a dict all of whose keys are strings, however large the values, is unaffected.
+    assert call("<parameter=opts>\n{'a': 1}\n</parameter>\n") == {"opts": {"a": 1}}
+
+
+def test_malformed_schema_never_raises():
+    """A client's schema can be malformed at every level this code reads -- "properties" not an object, a
+    property's own schema not an object (`true`/`false` are legal JSON Schema, not refused here), anyOf/oneOf
+    not a list -- and none of it should raise. Checked through parse_tool_call (both paths share
+    _schema_properties and _declared_types, so this covers the streamed path's equivalent lookups too)."""
+    # "properties" itself is not an object.
+    schema_a = {"parameters": {"properties": ["not", "a", "dict"]}}
+    assert _schema_properties(schema_a) == {}
+    assert call("<parameter=note>\nhello\n</parameter>\n", schema=schema_a) == {"note": "hello"}
+    # A property's own schema is the bare JSON Schema `true` (matches anything, declares no type).
+    schema_b = {"parameters": {"properties": {"note": True}}}
+    assert _declared_types(True) is None
+    assert call("<parameter=note>\nTrue\n</parameter>\n", schema=schema_b) == {"note": True}
+    # anyOf is present but not a list.
+    schema_c = {"parameters": {"properties": {"note": {"anyOf": "not-a-list"}}}}
+    assert _declared_types({"anyOf": "not-a-list"}) is None
+    assert call("<parameter=note>\nTrue\n</parameter>\n", schema=schema_c) == {"note": True}
+
+
+def test_truncated_parameter_tag_ends_the_call_cleanly():
+    # A <parameter= that is cut off before its own ">" used to raise ValueError at rest.index(">"); it should
+    # end the call with whatever arguments were already read, the way other truncated calls are tolerated.
+    tc = parse_tool_call("<function=f>noise<parameter=")
+    assert tc.name == "f"
+    assert tc.arguments == {}
+    tc2 = parse_tool_call("<function=f>\n<parameter=note>\nhi\n</parameter>\n<parameter=tags")
+    assert tc2.arguments == {"note": "hi"}
+
+
+def test_stray_space_after_function_equals_is_stripped_in_both_paths():
+    # "<function= f>": the whole parser already strips the name; the streamed path did not, so it looked up
+    # " f" instead of "f" and found no schema for it. Both must agree.
+    assert call("<parameter=note>\n42\n</parameter>\n", body_name="<function= f>") == {"note": "42"}
+    assert streamed("<parameter=note>\n42\n</parameter>\n", body_name="<function= f>") == {"note": "42"}
+
+
+def test_nested_union_of_only_strings_keeps_text():
+    # anyOf nested inside anyOf, every branch "string": the union still collapses to just ["string"], so this
+    # is read exactly like a plain "string" type -- on purpose, even for JSON's own "42" (differs from a
+    # missing type or upstream's original behaviour, where JSON is read regardless; see typed_value).
+    schema = {"parameters": {"properties": {
+        "note": {"anyOf": [{"type": "string"}, {"anyOf": [{"type": "string"}]}]},
+    }}}
+    assert _declared_types(schema["parameters"]["properties"]["note"]) == ["string"]
+    assert call("<parameter=note>\n42\n</parameter>\n", schema=schema) == {"note": "42"}
+
+
+def test_json_path_is_not_type_restricted():
+    # The type-matching restriction only applies to the Python-reading paths (_PY_WORDS, the boolean fallback,
+    # ast.literal_eval); valid JSON is read regardless of the declared type, exactly as upstream did.
+    assert typed_value("true", ["string", "null"]) is True
+    assert call("<parameter=note>\ntrue\n</parameter>\n", schema={"parameters": {"properties": {
+        "note": {"anyOf": [{"type": "string"}, {"type": "null"}]}}}}) == {"note": True}
 
 
 def test_schema_cases():
@@ -99,12 +175,13 @@ def test_anyof_schema_without_a_plain_type_restricts_conversion():
     assert call_anyof("<parameter=opt>\n['a']\n</parameter>\n") == {"opt": "['a']"}
 
 
-def streamed(params: str, schema=None):
+def streamed(params: str, schema=None, body_name: str | None = None):
     """The arguments a streaming client assembles from tool_args pieces (the server's stream_tools path)."""
     from front.frontend import OutputParser
     schema = schema if schema is not None else SCHEMA
+    tag = body_name if body_name is not None else "<function=f>"
     p = OutputParser(thinking=False, tools=[{"name": "f", **schema}], stream_tools=True)
-    text = f"<tool_call>\n<function=f>\n{params}</function>\n</tool_call>"
+    text = f"<tool_call>\n{tag}\n{params}</function>\n</tool_call>"
     evs = [e for i in range(0, len(text), 7) for e in p.feed(text[i:i + 7])]
     evs += p.finish() if hasattr(p, "finish") else []
     return json.loads("".join(e.text for e in evs if e.kind == "tool_args"))
@@ -138,3 +215,37 @@ def test_streamed_anyof_schema_without_a_plain_type_restricts_conversion():
     assert streamed("<parameter=note>\nNone\n</parameter>\n", schema=schema) == {"note": None}
     assert streamed("<parameter=tags>\n['a', 'b']\n</parameter>\n", schema=schema) == {"tags": ["a", "b"]}
     assert streamed("<parameter=tags>\nTrue\n</parameter>\n", schema=schema) == {"tags": "True"}
+
+
+def test_streamed_lone_surrogate_falls_back_to_text():
+    raw = r'["\ud800"]'
+    assert streamed(f"<parameter=tags>\n{raw}\n</parameter>\n") == {"tags": raw}
+
+
+def test_streamed_non_string_dict_keys_fall_back_to_text():
+    raw = "{1: 'number', '1': 'text'}"
+    assert streamed(f"<parameter=opts>\n{raw}\n</parameter>\n") == {"opts": raw}
+    nested = "{'a': [1, {2: 'x'}]}"
+    assert streamed(f"<parameter=opts>\n{nested}\n</parameter>\n") == {"opts": nested}
+    assert streamed("<parameter=opts>\n{'a': 1}\n</parameter>\n") == {"opts": {"a": 1}}
+
+
+def test_streamed_malformed_schema_never_raises():
+    schema_a = {"parameters": {"properties": ["not", "a", "dict"]}}
+    assert streamed("<parameter=note>\nhello\n</parameter>\n", schema=schema_a) == {"note": "hello"}
+    schema_b = {"parameters": {"properties": {"note": True}}}
+    assert streamed("<parameter=note>\nTrue\n</parameter>\n", schema=schema_b) == {"note": True}
+    schema_c = {"parameters": {"properties": {"note": {"anyOf": "not-a-list"}}}}
+    assert streamed("<parameter=note>\nTrue\n</parameter>\n", schema=schema_c) == {"note": True}
+
+
+def test_streamed_nested_union_of_only_strings_keeps_text():
+    schema = {"parameters": {"properties": {
+        "note": {"anyOf": [{"type": "string"}, {"anyOf": [{"type": "string"}]}]},
+    }}}
+    assert streamed("<parameter=note>\n42\n</parameter>\n", schema=schema) == {"note": "42"}
+
+
+def test_streamed_json_path_is_not_type_restricted():
+    schema = {"parameters": {"properties": {"note": {"anyOf": [{"type": "string"}, {"type": "null"}]}}}}
+    assert streamed("<parameter=note>\ntrue\n</parameter>\n", schema=schema) == {"note": True}

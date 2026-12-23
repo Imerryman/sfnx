@@ -904,23 +904,51 @@ def forced_call(tool_choice, tools: list[dict] | None) -> str | None:
     return None
 
 
-def _declared_types(schema: dict | None):
+_UNION_DEPTH = 6   # a schema nesting anyOf/oneOf past this reads as undeclared instead of recursing further
+
+
+def _declared_types(schema, _depth: int = 0):
     """The parameter schema's declared type(s) for `typed_value`, as its own `"type"` (a string or a list, read
-    unchanged, exactly as the callers read it before this): failing that, `anyOf`/`oneOf` (how a schema spells an
+    unchanged, exactly as a plain schema always has been); failing that, `anyOf`/`oneOf` (how a schema spells an
     optional or nullable parameter without a plain `"type"`, e.g. `anyOf: [{"type": "string"}, {"type": "null"}]`)
-    collapsed to the union of its branches' own types, so a parameter declared only that way is not mistaken for
-    one with no declared type at all. None if nothing here names a type."""
-    schema = schema or {}
+    collapsed to the union of its branches' own types — recursively, since a branch can itself be a further
+    `anyOf`/`oneOf` with no plain `"type"`, down to `_UNION_DEPTH`. A union naming nothing but `"string"` (every
+    branch's own type is `"string"`, however deep) reads the same as a plain `"string"` type: `typed_value` then
+    never converts at all, not even JSON's own `42` — on purpose, since that is what the schema actually says,
+    though it differs from how a plain `"string"` type and no type at all otherwise agree (JSON is read regardless
+    of the declared type there; see `typed_value`). `$ref`, `allOf`, `enum` and `const` are not read here either,
+    so they also come out as undeclared, same as a schema with no `"type"` at all. A schema that is not an object
+    (JSON Schema's boolean schemas, `true`/`false`, are legal and name nothing) or whose `anyOf`/`oneOf` is not a
+    list is undeclared too — never raised, whatever shape a client's schema actually took. None if nothing here
+    names a type."""
+    if not isinstance(schema, dict) or _depth > _UNION_DEPTH:
+        return None
     t = schema.get("type")
     if t is not None:
         return t
+    branches = schema.get("anyOf")
+    if not isinstance(branches, list):
+        branches = schema.get("oneOf")
+    if not isinstance(branches, list):
+        return None
     types: list[str] = []
-    for branch in (schema.get("anyOf") or schema.get("oneOf") or []):
-        bt = branch.get("type") if isinstance(branch, dict) else None
+    for branch in branches:
+        bt = _declared_types(branch, _depth + 1)
         for x in (bt if isinstance(bt, list) else [bt]):
             if isinstance(x, str) and x not in types:
                 types.append(x)
     return types or None
+
+
+def _schema_properties(schema) -> dict:
+    """`schema["parameters"]["properties"]`, tolerating a client's malformed schema at any level — not an object,
+    `"parameters"` not an object, `"properties"` not an object — as "no properties declared" instead of raising;
+    shared by `parse_tool_call` and the streamed path so both treat the same malformed shapes the same way."""
+    schema = schema if isinstance(schema, dict) else {}
+    params = schema.get("parameters")
+    params = params if isinstance(params, dict) else {}
+    props = params.get("properties")
+    return props if isinstance(props, dict) else {}
 
 
 def parse_tool_call(body: str, schema: dict | None = None) -> ToolCall:
@@ -932,10 +960,12 @@ def parse_tool_call(body: str, schema: dict | None = None) -> ToolCall:
         raise ValueError("malformed tool call: " + body[:80])
     name = body[len("<function="):body.index(">")].strip()      # `<function= capture>`: the model's stray space
     rest = body[body.index(">") + 1:]
-    props = ((schema or {}).get("parameters") or {}).get("properties") or {}
+    props = _schema_properties(schema)
     args = {}
     while "<parameter=" in rest:
         rest = rest[rest.index("<parameter=") + len("<parameter="):]
+        if ">" not in rest:      # an opened <parameter= that is cut off before its own ">": end the call here,
+            break                 # as the streamed parser would wait rather than invent the rest
         pname = rest[:rest.index(">")]
         rest = rest[rest.index(">") + 1:]
         end = param_end(rest, final=True)
@@ -954,14 +984,31 @@ _NO_READING = object()    # sentinel: none of the Python-reading paths matched `
 
 
 def _json_safe(v) -> bool:
-    """`v` is valid JSON once dumped: every caller of `typed_value` hands its result straight to `json.dumps`, so a
-    `set`, `bytes`, a NaN/Infinity float (which `json.dumps` writes as non-standard, unparseable tokens), or
-    recursion past Python's own limit (a `dumps` of something `loads` or `literal_eval` built right at that limit)
-    must be rejected here rather than reach that call and crash it or corrupt the stream."""
+    """`v` reaches the wire the way its callers actually send it: `json.dumps(v, ensure_ascii=False)`, then that
+    text UTF-8 encoded (OutputParser's streamed path, and front/server.py's streamed and whole paths all dump
+    arguments with `ensure_ascii=False`, never the default). A `set`, `bytes`, a NaN/Infinity float (`json.dumps`
+    would write the non-standard, unparseable `Infinity`/`NaN` tokens), a lone UTF-16 surrogate half (`json.dumps`
+    accepts it fine with `ensure_ascii=False` — it only escapes everything when that is NOT given — but the UTF-8
+    encode that follows cannot: `UnicodeEncodeError`, a `ValueError`), or recursion past Python's own limit must be
+    rejected here rather than reach that encode and crash it or corrupt the stream."""
     try:
-        json.dumps(v, allow_nan=False)
+        json.dumps(v, ensure_ascii=False, allow_nan=False).encode("utf-8")
     except (TypeError, ValueError, RecursionError):
         return False
+    return True
+
+
+def _no_bad_dict_keys(v) -> bool:
+    """True unless a Python literal `v` holds a `dict` with a non-string key anywhere inside it. JSON's own text
+    never has this problem (an object's keys are always strings by the grammar), but `json.dumps` silently turns
+    an `int`/`float`/`bool`/`None` dict key into the matching text instead of refusing it — `{1: "a", "1": "b"}`
+    dumps as `{"1": "a", "1": "b"}`, and reparsing that silently keeps only the second "1", dropping the first
+    value with no error anywhere. Checked only for a `literal_eval` reading, since that is the only path that can
+    produce such a key at all."""
+    if isinstance(v, dict):
+        return all(isinstance(k, str) and _no_bad_dict_keys(x) for k, x in v.items())
+    if isinstance(v, list):
+        return all(_no_bad_dict_keys(x) for x in v)
     return True
 
 
@@ -1004,9 +1051,11 @@ def typed_value(value: str, declared) -> object:
     name something besides `"string"` (including through `anyOf`/`oneOf`, see `_declared_types`), a Python-style
     reading is kept only if its own JSON type — null for None, boolean, array, object, integer/number — is among
     the types the schema actually names, so e.g. a `anyOf: [string, null]` parameter still reads `['a']` as the
-    text `"['a']"`, not a list. A reading that is not valid JSON once dumped (a set, bytes, NaN/Infinity, a
-    non-hashable literal `ast.literal_eval` refuses, recursion past Python's own limit) is dropped the same way as
-    a type mismatch: the original text comes back unchanged, as upstream (pre-conversion) behaved throughout."""
+    text `"['a']"`, not a list. A reading that is not valid JSON once dumped (a set, bytes, NaN/Infinity, a lone
+    surrogate, a non-hashable literal `ast.literal_eval` refuses, recursion past Python's own limit), or a
+    `literal_eval` dict with a non-string key anywhere inside it (`_no_bad_dict_keys`: `json.dumps` would silently
+    stringify it, which can collide with a sibling key already spelled that way), is dropped the same way as a
+    type mismatch: the original text comes back unchanged, as upstream (pre-conversion) behaved throughout."""
     dset = _type_set(declared)
     if dset == {"string"}:
         return value
@@ -1034,7 +1083,7 @@ def typed_value(value: str, declared) -> object:
     if reading is not _NO_READING:
         if dset and "string" in dset and not (_json_type_names(reading) & dset):
             return value
-        if _json_safe(reading):
+        if _no_bad_dict_keys(reading) and _json_safe(reading):
             return reading
     return value
 
@@ -1230,9 +1279,9 @@ class OutputParser:
                 b = rest.find(">", a + 10) if a >= 0 else -1
                 if b < 0:
                     return out
-                name = rest[a + 10:b]
+                name = rest[a + 10:b].strip()      # `<function= capture>`: the model's stray space, as parse_tool_call
                 self.scall = ToolCall(name=name, arguments={})
-                props = ((self.schemas.get(name) or {}).get("parameters") or {}).get("properties") or {}
+                props = _schema_properties(self.schemas.get(name))
                 self.sdeclared = {k: _declared_types(v) for k, v in props.items()}
                 out.append(Event("tool_start", call=self.scall))
                 args("{")
