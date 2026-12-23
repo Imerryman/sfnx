@@ -192,6 +192,9 @@ __device__ __forceinline__ IqPiece iq_piece(const char* a, const char* rest, int
     s.d = *reinterpret_cast<const uint32_t*>(d);
     return s;
 }
+// a table's index of more than eight bits: byte k of w, above it byte k of y (its bits 8 and up, below 128), above that nothing: prmt gives
+// the sign of y's byte, 0, twice
+__device__ __forceinline__ unsigned iq_index(unsigned w, unsigned y, int k) { return iq_pick(w, y, unsigned(k | (4 + k) << 4 | (12 + k) << 8 | (12 + k) << 12)); }
 // a sign byte's bits in the nibbles, by arithmetic (its copies 9 apart, one of each bit kept, and those 3 and 6 apart)
 __device__ __forceinline__ unsigned iq_nibbles(unsigned s) { return ((s * 0x00040201u) & 0x03007007u) * 0x49u & 0x11111111u; }
 // a sign index's nibbles from the compact table (h: its 16 bits)
@@ -218,7 +221,9 @@ __device__ __forceinline__ IqUnit iq_unit(const IqPiece& s, int r, const unsigne
     const unsigned lo = r ? s.a.z : s.a.x, hi = r ? s.a.w : s.a.y;
     u.D = iq::unit_scale(K, uint16_t(s.d >> 16 * r));
     if constexpr (iq::grid8(K)) {
-        const unsigned e = K == Kind::IQ2_XXS ? 0 : s.r[0] >> (K == Kind::IQ2_XS ? 8 : 16) * r;   // this row's R
+        const unsigned e = K == Kind::IQ2_XXS ? 0 : s.r[0] >> (K == Kind::IQ2_XS ? 8 : 16) * r & (K == Kind::IQ2_XS ? 0xffu : 0xffffu);   // this row's R
+        unsigned y = 0;   // IQ2_S: the grid indices' bits 8 and 9, an index a byte
+        if constexpr (K == Kind::IQ2_S) y = (e & 0xff | (e & 0xff) << 12) & 0x000f000fu, y = (y | y << 6) & 0x03030303u;
         const unsigned n = V == 2 && K != Kind::IQ2_S ? iq_sign_bytes<K>(lo, hi) : 0;
 #pragma unroll
         for (int g = 0; g < 4; ++g) {
@@ -235,7 +240,7 @@ __device__ __forceinline__ IqUnit iq_unit(const IqPiece& s, int r, const unsigne
                 else if constexpr (V == 1) x |= iq_unhalf(reinterpret_cast<const uint16_t*>(t + 512)[h >> 9 & 127]);
                 else x |= t[512 + (h >> 9 & 127)];
             } else {
-                x = t[(lo >> 8 * g & 255) | (e >> 2 * g & 3) << 8];
+                x = t[iq_index(lo, y, g)];
                 if constexpr (V != 0) x |= iq_nibbles(__byte_perm(hi, 0u, 0x4440u + g));
                 else x |= t[1024 + (hi >> 8 * g & 255)];
             }
@@ -252,13 +257,16 @@ __device__ __forceinline__ IqUnit iq_unit(const IqPiece& s, int r, const unsigne
         u.w0 = u.w1 = 2 * (e >> 28) + 1;
     } else {
         const unsigned signs = s.r[r], e = s.q >> 16 * r;
+        // the grid indices' bits 8, an index a byte: 0..3 and 4..7
+        const unsigned y0 = (e & 15) * 0x00204081u & 0x01010101u, y1 = (e >> 4 & 15) * 0x00204081u & 0x01010101u;
 #pragma unroll
         for (int g = 0; g < 4; ++g) {
-            const unsigned h = (g < 2 ? lo : hi) >> 16 * (g & 1);
+            const unsigned w = g < 2 ? lo : hi, y = g < 2 ? y0 : y1;
+            const int k = 2 * (g & 1);
             unsigned f;
             if constexpr (V != 0) f = iq_nibbles(__byte_perm(signs, 0u, 0x4440u + g)) * 15u;
             else f = t[1024 + (signs >> 8 * g & 255)];
-            const unsigned c = (t[(h & 255) | (e >> 2 * g & 1) << 8] | t[512 + ((h >> 8 & 255) | (e >> (2 * g + 1) & 1) << 8)]) ^ f;
+            const unsigned c = (t[iq_index(w, y, k)] | t[512 + iq_index(w, y, k + 1)]) ^ f;
             u.v[2 * g] = c & 0x0f0f0f0f, u.v[2 * g + 1] = c >> 4 & 0x0f0f0f0f;
         }
         u.w0 = u.w1 = 2 * (e >> 8 & 15) + 1;
