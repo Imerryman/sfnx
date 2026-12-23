@@ -1302,8 +1302,8 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
     // chunk's FFN half, so there is a next chunk to compute meanwhile
     auto ring_async = [&](int c, CardBuf& b, Pf& p, float* x, const RingMoe* m, int j, cudaEvent_t done, int rows) {
         if (rows <= pf_sum_rows()) {   // one kernel, over sooner than another stream could take it up. It waits on its card for
-                                       // the others', so nothing may be launched there before theirs are (a kernel's first
-                                       // launch may wait for the card): never from finish_att
+                                       // the others', so nothing may be launched there before theirs are (as above): never
+                                       // from finish_att
             pf_ring(p, c, x, rows, m, b.ring.err, b.st);
             ckc(cudaEventRecord(done, b.st), "sum done");
             return;
@@ -1413,14 +1413,15 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
                              (const unsigned*) (gctl + 1), 128 + l, gctl, Tg, b.att_part, s, p.cells + (size_t) r0 * qsa_maxsel(),
                              p.ncells + r0);
                     }
-                    const int at = p.overlap ? j & 1 : 0;   // the exchange's buffer set
-                    if (!p.attn_dec) pf_attn_start(p, b, b.kc[l], b.vc[l], c, C, at, s);
-                    if (att_later(p, C)) {
-                        p.att_pend = j, p.att_pend_rows = C;
-                    } else {
-                        if (!p.attn_dec) pf_attn_finish(p, c, C, at, s);
-                        pf_dense(p, L.wo, N, w.nq * HD, p.att, C, p.bo_a, N, s);
-                    }
+                    if (!p.attn_dec) pf_attn_start(p, b, b.kc[l], b.vc[l], c, C, p.overlap ? j & 1 : 0, s);
+                    if (att_later(p, C)) p.att_pend = j, p.att_pend_rows = C;
+                });
+            // the merge where finish_att does not make it, once every card's pieces are on their way: a wait for one that this
+            // thread has yet to send would hold up a first launch behind it (a kernel's module is loaded on an idle card)
+            if (is_attn(l) && !att_later(*pf_[0], C))
+                each([&](int c, CardBuf& b, const CardW& w, Pf& p) {
+                    if (!p.attn_dec) pf_attn_finish(p, c, C, p.overlap ? j & 1 : 0, b.st);
+                    pf_dense(p, w.L[l].wo, N, w.nq * HD, p.att, C, p.bo_a, N, b.st);
                 });
             if (l == NL - 1 && !mtp_) continue;   // the last layer's FFN half changes no state
             each([&](int c, CardBuf& b, const CardW&, Pf& p) {
