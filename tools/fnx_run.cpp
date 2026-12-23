@@ -1169,7 +1169,7 @@ static void fence_lane_cards(const fnx::ds41::Plan& plan, const char* what) {
 // FNX_BDECODE_IDS=1 prints each lane's tokens.
 // "A.bin>B.bin": B is read when A's lane has made FNX_BDECODE_LATE (40) tokens, A's windows going on beside the read if the engine lets
 // them (FNX_DS41_BULK_BESIDE): A's tokens are those it makes alone. "A.bin,B.bin>C.bin" with FNX_PIPE_GROUPS=2: A's and B's windows are apart and go on so
-// beside the read, a window settled and the next launched at a time as the server does it (FNX_DS41_STAGE_QUEUE=1), or both started and both settled.
+// beside the read, both started and both settled at a time as the server does it.
 using LanePrompts = std::vector<std::vector<int>>;
 
 static LanePrompts lane_prompts(const std::string& run) {
@@ -1429,20 +1429,17 @@ static int lanes_decode_run(fnx::Engine& e, const std::string& run, const LanePr
             const auto t0 = since();
             const long had = std::accumulate(got.begin(), got.end(), 0L), was = windows;
 #if FNX_DS41
-            // One step a call. The server's windows stay in flight between two calls only where the stages have queues (Engine::stage_queues).
-            e.bulk_beside = [&] {
-                if (!fly.empty()) launch_g(settle());
-                else start();
+            // One step a call, and no window in flight between two, as in the server.
+            if ((int) prompts[(size_t) joined].size() > e.bulk_beside_from()) e.bulk_beside = [&] {
+                start();
                 const bool any = !fly.empty();
-                if (!e.stage_queues()) drain();
+                drain();
                 return any;
             };
-            e.bulk_beside_end = drain;
-            if ((int) prompts[(size_t) joined].size() <= e.bulk_beside_from()) e.bulk_beside = nullptr, e.bulk_beside_end = nullptr;   // (as a short one in the server)
 #endif
             read_lane(joined);
 #if FNX_DS41
-            e.bulk_beside = nullptr, e.bulk_beside_end = nullptr;
+            e.bulk_beside = nullptr;
 #endif
             const double took = since() - t0;
             const long made = std::accumulate(got.begin(), got.end(), 0L) - had;
