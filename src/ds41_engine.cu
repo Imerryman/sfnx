@@ -296,7 +296,7 @@ void layer_route(CardBuf& b,int l,int T,const ds41::Publish& pub,const LayerShar
     if(b.runtime->engram_share)engram_ahead(b,l,T);
     if(!pool)route_experts();
 }
-void layer_experts(CardBuf& b,int l,int T){
+void layer_experts(CardBuf& b,int l,int T,bool combine=true){   // combine: else the sum behind it does (share_sum's `from`)
     const auto& p=b.runtime->plan.model;
     if(!b.runtime->cpu_tier){cache_backing(b,l,T);cache_plan_topi(b.topi,T*TOPK,l,b.ec,b.cache_list,b.st);
     ds41::stage_misses(*b.runtime,b.logical,l,b.cache_list,(const char**)b.ec.host_gu,(const char**)b.ec.host_dn,b.st);moe_cache(l,b.ec.dn_off[0],b.ec.slot_bytes[0]-b.ec.dn_off[0],b.ec,b.cache_list,b.st);}
@@ -304,7 +304,8 @@ void layer_experts(CardBuf& b,int l,int T){
     if(b.runtime->mx_split)ds41::experts_split(gu,dn,b.ffs,b.jobs,b.njobs,T*TOPK,T*TOPK,b.tq,b.td,b.topw,p.clamp_exp[l],b.gu,b.ehq,b.part,N,T,b.st);
     else{ds41::experts_gu(gu,b.ffs,b.jobs,b.njobs,T*TOPK,b.xq,b.topw,p.clamp_exp[l],b.gu,b.ehq,T,b.st,b.runtime->routed_tile);
         ds41::experts_down(dn,b.ffs,b.jobs,b.njobs,T*TOPK,b.ehq,b.part,N,T,b.st,b.runtime->routed_tile);}
-    ck(cudaStreamWaitEvent(b.st,b.join,0),"ds41 shared join");ds41::moe_combine(b.part,N,b.gmask,b.shout,N,b.bo,N,T,b.st);
+    ck(cudaStreamWaitEvent(b.st,b.join,0),"ds41 shared join");
+    if(combine)ds41::moe_combine(b.part,N,b.gmask,b.shout,N,b.bo,N,T,b.st);
 }
 }
 namespace ds41 {
@@ -500,13 +501,14 @@ void ds41_layers(std::vector<CardBuf*>& cards,int T,bool batched,size_t table,co
         each([&](CardBuf& b){layer_attention(b,l,T,batched?b.lane_rows[table]:nullptr,pending,true,share);});
         // Launch every peer's sum before a diagnostic host sync can wait on one.
         each([&](CardBuf& b){layer_route(b,l,T,b.runtime->cpu_tier?ds41::pool_publish(b,l):ds41::Publish{},share);});
-        each([&](CardBuf& b){layer_experts(b,l,T);
+        each([&](CardBuf& b){layer_experts(b,l,T,!share.next);
             // The cards' own experts need nothing from the CPU: summed first, their exchange passes while it still computes.
             // Then every card adds the CPU's part itself, the same values to the same sum, so the cards stay equal.
             const bool cpu=bool(b.runtime->cpu_tier),first=b.runtime->sum_first;
             const auto mixing=share.on?due(b,"blk."+std::to_string(l)+".","ffn"):ds41::ShareMixing{};
             if(share.next){   // each card its columns, the CPU's part too
-                ds41::share_sum(b.share,b.bo,T,mixing,b.st);
+                const ds41::Combine from{b.part,N,b.gmask,b.shout,N};
+                ds41::share_sum(b.share,b.bo,T,mixing,b.st,&from);
                 if(cpu){const auto own=ds41::share_columns(b.share);ds41::pool_wait(b,l,T,own.first,own.count);}
                 return;
             }

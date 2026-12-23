@@ -55,7 +55,8 @@ struct Card {
     ds41::StageShare share;
     Buf<unsigned long long> in, ag, words, streams;
     Buf<unsigned> err{1}, bar{1}, tag{1};
-    Buf<float> scratch{ds41::hc_scratch_floats(ROWS)};
+    Buf<float> scratch{ds41::hc_scratch_floats(ROWS)}, part{size_t(ROWS) * TOPK * N}, sh{size_t(ROWS) * N};   // the experts' rows and the shared one's: this card's part of the FFN's output
+    Buf<unsigned> has{size_t(ROWS)};
     cudaStream_t st = nullptr;
     explicit Card(int cards) : in(ds41::ring_in_words(cards, ROWS)), ag(ds41::ring_ag_words(ROWS)), words(ds41::share_words(ROWS)), streams(ds41::share_stream_words(ROWS)) {
         ck(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking));
@@ -103,6 +104,7 @@ void ffn_now(Card& b, int T, const Call& a) {
 }
 void attention_old(Card& b, int T, int l) {
     Side& s = b.old;
+    ds41::moe_combine(b.part.p, N, b.has.p, b.sh.p, N, s.y.p, N, T, b.st);
     ds41::stage_sum(b.ring, s.y.p, T, b.tag.p, 2 * l + 1, b.st);
     ds41::hc_boundary(s.R.p, s.mix.p, {s.y.p, N}, b.attn(), s.read(b.w.norm_a.p), nullptr, b.scratch.p, b.err.p, T, EPS, HC_EPS, b.st);
     const auto p = b.projection(s);
@@ -113,13 +115,15 @@ void attention_now(Card& b, int T, int l, bool whole) {
     const ds41::ShareMixing after_ffn{s.mix.p, b.ffn(), 0, EPS, HC_EPS}, after_attn{s.mix.p, b.attn(), 1, EPS, HC_EPS};
     const auto p = b.projection(s);
     if (whole) {
+        ds41::moe_combine(b.part.p, N, b.has.p, b.sh.p, N, s.y.p, N, T, b.st);
         ds41::stage_sum(b.ring, s.y.p, T, b.tag.p, 2 * l + 1, b.st);
         ds41::share_mixes(b.share, after_ffn, T, b.st);
         ds41::share_streams(b.share, s.R.p, T, b.st);
         ds41::hc_boundary(s.R.p, s.mix.p, {s.y.p, N}, b.attn(), s.read(b.w.norm_a.p), nullptr, b.scratch.p, b.err.p, T, EPS, HC_EPS, b.st);
         return ds41::dense_rows(&p, 1, T, b.st);
     }
-    ds41::share_sum(b.share, s.y.p, T, after_ffn, b.st);
+    const ds41::Combine from{b.part.p, N, b.has.p, b.sh.p, N};
+    ds41::share_sum(b.share, s.y.p, T, after_ffn, b.st, &from);
     ds41::share_attention(b.share, s.R.p, s.mix.p, {s.y.p, N}, b.attn(), {b.w.norm_a.p, nullptr, nullptr, s.tq.p, s.td.p}, T, EPS, HC_EPS, b.st);
     ds41::dense_rows_mixing(&p, 1, T, b.share, after_attn, b.st);
 }
@@ -147,7 +151,11 @@ void window(Cards& c, int T, const Mailbox& old_box, const Mailbox& now_box, uns
         });
         ++checks;
         if (std::memcmp(old_box.base, now_box.base, old_box.L.bytes())) throw std::runtime_error(head + ": the CPU's requests differ");
-        draw();
+        each(c, [&](Card& b, int) {
+            std::vector<unsigned> has;
+            for (int t = 0; t < T; ++t) has.push_back(rng() % (1u << TOPK));
+            b.part.put(normals(size_t(T) * TOPK * N, .3f)), b.sh.put(normals(size_t(T) * N, .3f)), b.has.put(has);
+        });
         each(c, [&](Card& b, int) { attention_old(b, T, l); });
         idle();
         each(c, [&](Card& b, int) { attention_now(b, T, l, l == WHOLE); });
@@ -226,7 +234,7 @@ void run(int cards) {
     unsigned tag = 1;
     for (const int T : {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 1, 16}) for (int again = 0; again < 2; ++again) window(c, T, old_box, now_box, tag++);
     std::printf("%d cards: %d comparisons, every byte the same\n", cards, checks);
-    each(c, [](Card& b, int) { for (Side* s : {&b.old, &b.now}) s->y.put(std::vector<float>(s->y.n)); });   // (added up in place, layer after layer)
+    each(c, [](Card& b, int) { for (Side* s : {&b.old, &b.now}) s->y.put(std::vector<float>(s->y.n)); });   // (the attention's is added up in place, layer after layer)
     for (const int T : {1, 2, 4, 6, 12, 16}) {
         const double a = layer_us(c, T, false, old_box), b = layer_us(c, T, true, now_box);
         std::printf("  %d cards, T=%-2d: the boundaries, sums and router of a layer %.1f us, together %.1f\n", cards, T, a, b);

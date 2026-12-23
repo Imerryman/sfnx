@@ -303,28 +303,41 @@ __device__ __forceinline__ void share_mix(const ShareMix& a, int t) {
 __global__ void __launch_bounds__(SH_THREADS) k_share_mixes(ShareMix m) { share_mix(m, blockIdx.x); }
 
 // ---- a sublayer's output added up on its columns' card, and no further (pairs' first two loops); then the mixing numbers of the boundary before
-template <int COUNT>
-__global__ void __launch_bounds__(SH_THREADS) k_share_sum(StageShare s, float* x, int T, int set, int workers, ShareMix m) {
+template <int COUNT, bool FROM>   // FROM: the sublayer's output is not in x yet but as moe_combine finds it
+__global__ void __launch_bounds__(SH_THREADS) k_share_sum(StageShare s, float* x, int T, int set, int workers, ShareMix m, Combine f) {
     constexpr int LEN = N / 2 / COUNT, STEPS = COUNT - 1;
     const int b = blockIdx.x, tid = threadIdx.x, nt = workers * SH_THREADS;
     if (b >= workers) return share_mix(m, b - workers);
     const size_t in0 = (size_t) set * STEPS * s.in_rows * LEN;
     float2* v = reinterpret_cast<float2*>(x);
+    const auto own = [&](int t, int w) {   // k_combine's sum for two columns
+        if constexpr (!FROM) return v[(size_t) t * (N / 2) + w];
+        else {
+            float2 acc = *reinterpret_cast<const float2*>(f.sh + (size_t) t * f.shs + 2 * w);
+            const unsigned has = f.gmask[t];
+#pragma unroll
+            for (int k = 0; k < TOPK; ++k)
+                if (has >> k & 1u) {
+                    const float2 p = *reinterpret_cast<const float2*>(f.part + ((size_t) t * TOPK + k) * f.ps + 2 * w);
+                    acc.x += p.x, acc.y += p.y;
+                }
+            return acc;
+        }
+    };
     for (int e = b * SH_THREADS + tid; e < STEPS * T * LEN; e += nt) {
         const int row = e / LEN, j = e - row * LEN, k = row / T, t = row - k * T, c = (s.card + STEPS - k) % COUNT;
-        const float2 mine = v[(size_t) t * (N / 2) + c * LEN + j];
+        const float2 mine = own(t, c * LEN + j);
         put_pair(s.peer_in[c] + in0 + ((size_t) k * s.in_rows + t) * LEN + j, mine.x, mine.y, s.err);
     }
     for (int e = b * SH_THREADS + tid; e < T * LEN; e += nt) {
         const int t = e / LEN, j = e - t * LEN;
-        float2& at = v[(size_t) t * (N / 2) + s.card * LEN + j];
-        float2 sum = at;
+        float2 sum = own(t, s.card * LEN + j);
 #pragma unroll
         for (int k = 0; k < STEPS; ++k) {
             const float2 other = take_pair(s.in + in0 + ((size_t) k * s.in_rows + t) * LEN + j, s.err);
             sum.x += other.x, sum.y += other.y;
         }
-        at = sum;
+        v[(size_t) t * (N / 2) + s.card * LEN + j] = sum;
     }
 }
 
