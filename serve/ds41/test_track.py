@@ -17,7 +17,7 @@ A, B, N = "/b/h_js.bin", "/b/h_lru.bin,/b/h_rust.bin", "/b/l_190.bin"
 def log(own, between=(1950, 56.0), alone=900, solo=80.0, tracks=(1,)):
     """a lab's lines: a writer and a read alone, then the read beside it between whole windows and on each track; own: (ms, tok/s) there"""
     beside = lambda ms, rate: f"lanes_decode {A}>{N}: lane 1's 191 tokens read in {ms} ms; beside it 9 windows, 99 tokens, {rate} a second, 40 ms at most without one"
-    lines = ["lanes_decode set FNX_DS41_BULK_BESIDE=0", f"lanes_decode {A} (1 lanes): prompts read in 0.5 s; overall 200 tokens, {solo} tok/s, 52 windows, 49 ms a window", beside(alone, 0.0),
+    lines = ["lanes_decode set FNX_DS41_BULK_BESIDE=0", "lanes_decode set FNX_DS41_BULK_TRACK=0", f"lanes_decode {A} (1 lanes): prompts read in 0.5 s; overall 200 tokens, {solo} tok/s, 52 windows, 49 ms a window", beside(alone, 0.0),
              "lanes_decode set FNX_DS41_BULK_BESIDE=4", beside(*between)]
     for t in tracks: lines += [f"lanes_decode set FNX_DS41_BULK_TRACK={t}", beside(*own)]
     return "\n".join(lines) + "\n"
@@ -104,6 +104,10 @@ class Script(unittest.TestCase):
     def test_the_stress(self):
         code, said = self.run_it("track_stress.sh")
         self.assertEqual(code, 0, said)
+        for parts, fails, want in ("two", "none", 0), ("two", "shared", 1), ("reads", "shared", 0):   # (a part that was not asked for has no say)
+            code, said = self.run_it("track_stress.sh", PARTS=parts, FAILS="none-of-them" if fails == "none" else fails)
+            self.assertEqual(code, want, (parts, fails, said))
+            self.assertEqual("reads beside others" in said, parts == "reads", said)
         for change, fails in (("o = o.replace(', 0 left other bits', ', 1 left other bits: FAILED', 1)", "x"), ("o = re.sub('lanes_decode moves.*', '', o)", "x"), ("", "whole"), ("", "none")):
             code, said = self.run_it("track_stress.sh", change=change, FAILS=fails)
             self.assertEqual(code, 1, (change, fails, said))
