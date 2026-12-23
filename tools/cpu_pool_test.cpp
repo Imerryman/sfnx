@@ -4,30 +4,49 @@
 //   - whole batches at DeepSeek's shape (5120 -> 2304 -> 5120, SwiGLU clamped at 10) and Nano's (768 -> 4096 -> 768,
 //     relu(16 tanh(x/16))^2), on one part and on two, bit for bit against the scalar reference at 1, 2, 4, 8 and 18
 //     threads, every gate / up split and several down bands, with the entries in other orders;
-//   - batches back to back through an oversubscribed pool, workers sleeping or spinning between them (the handoff);
+//   - batches back to back through an oversubscribed pool, workers sleeping or spinning between them (the handoff), both
+//     shapes' and both part counts;
+//   - the CPUs a caller pins (PoolOpts::cpus, PoolOpts::caller_cpu): one list a part, a short list wrapping over, a
+//     caller CPU no part lists, and what they refuse (a wrong count of lists, a CPU off this process's affinity, a part
+//     left with no CPU once the caller's is taken off its list);
 //   - the same batches against the f32 math of the dequantized weights (ggml's MXFP4 to_float, $LLAMA's
 //     ggml-quants.c): the tolerance;
 //   - the mailbox through FakeDevice: sequence numbers over slots and tags, self-answered calls, two stages at once,
-//     every refusal, the card's timeout, the service held, stopped and aborted;
+//     every refusal, the card's timeout, the service held, stopped and aborted, a slot republished while its call is
+//     still being computed, and MB_ERR_POOL when another thread holds the pool;
+//   - the pool's own refusals: a second service over it, and entry rows past PoolOpts::max_rows (MB_ERR_LIMIT);
 //   - calibration runs and gives numbers (their values are the bench's, in a test window).
 // What the box cannot show (one NUMA node, mbind or move_pages refused) is printed as NOT CHECKED. Exits 1 after
 // reporting every failure.
 //   bin/cpu_pool_test
+#include <map>
 #include <algorithm>
+#include <array>
+#include <atomic>
 #include <chrono>
+#include <cerrno>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
+#include <locale>
 #include <memory>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <thread>
 #include <vector>
+#include <sched.h>
+#include <sys/mman.h>
 
 #include "../src/cpu_mailbox.hpp"
 #include "../src/cpu_mx_ref.hpp"
 #include "../src/cpu_pool.hpp"
+#include "../src/ds41_guess.hpp"
+#include "../src/ds41_cold_alloc.hpp"
+#include "../src/ds41_tier_report.hpp"
+#include "../src/ds41_phase_report.hpp"
 #include "../src/numa_arena.hpp"
 
 // ggml-quants.c at $LLAMA (llama.cpp a37cc46), compiled from its source (the Makefile): ggml's own MXFP4
@@ -151,16 +170,18 @@ void test_kernels() {
             if (!bad) ok(std::string("activation ") + k.name + ": AVX2 = twin on " + std::to_string(n) + " values");
         }
     }
-    {   // h blocks: random, zero, exact ties (round half away from zero), one large value
+    {   // h blocks: random, zero, exact ties (round half away from zero), one large value, and the values outside that
+        // (non-finite, denormal), which both twins define as saturating to the int8 range with a NaN read as 0
         int bad = 0, n = 0;
-        auto one = [&](const float* h, const char* what) {
+        auto one = [&](const float* h, const std::string& what) {
             int8_t q1[32], q2[32];
             float d1, d2;
             int32_t c1, c2;
             kern::quant32(h, q1, &d1, &c1);
             ref::quant_h(h, q2, &d2, &c2);
             ++n;
-            if ((std::memcmp(q1, q2, 32) || std::memcmp(&d1, &d2, 4) || c1 != c2) && bad++ < 3) fail(std::string("h block (") + what + "): AVX2 and twin differ");
+            if ((std::memcmp(q1, q2, 32) || std::memcmp(&d1, &d2, 4) || c1 != c2) && bad++ < 3)
+                fail("h block (" + what + "): AVX2 and twin differ");
         };
         float h[32];
         for (int k = 0; k < 2000; ++k) {
@@ -183,7 +204,56 @@ void test_kernels() {
         for (float& v : h) v = r.sym();
         h[5] = -1e6f;
         one(h, "one large value");
-        if (!bad) ok("h blocks: AVX2 = twin on " + std::to_string(n) + " blocks (ties away from zero)");
+        {   // outside what sane weights show: a non-finite or denormal h, where the kernel's cvtps_epi32 (0x80000000,
+            // packed to -128) and the twin's cast of an out-of-range value would part company. Every lane position, so a
+            // maxps tree that loses or keeps a NaN depending on where it landed shows, and the scales that flush to 0.
+            auto bits = [](uint32_t b) {
+                float f;
+                std::memcpy(&f, &b, 4);
+                return f;
+            };
+            for (int j = 0; j < 32; ++j)
+                for (float nv : {INFINITY, -INFINITY, std::nanf("x"), bits(0x7fc00001u)}) {
+                    for (float& v : h) v = r.normal();
+                    h[(size_t) j] = nv;
+                    one(h, "a non-finite value in lane " + std::to_string(j));
+                }
+            for (float& v : h) v = INFINITY;
+            one(h, "every value +inf");
+            for (float& v : h) v = -INFINITY;
+            one(h, "every value -inf");
+            for (float& v : h) v = std::nanf("y");
+            one(h, "every value a NaN");
+            for (float& v : h) v = r.normal();
+            h[7] = INFINITY;
+            h[19] = std::nanf("z");
+            h[31] = -INFINITY;
+            one(h, "inf, a NaN and -inf together");
+            for (float& v : h) v = r.sym() * 3.0e38f;   // the whole block near FLT_MAX: dd stays finite
+            one(h, "values near FLT_MAX");
+            for (float& v : h) v = r.sym();
+            h[3] = std::numeric_limits<float>::max();
+            h[20] = -std::numeric_limits<float>::max();
+            one(h, "FLT_MAX and its negative");
+            for (float& v : h) v = -0.0f;
+            one(h, "signed zeros");
+            for (uint32_t hi : {1u, 0x8000u, 0x7fffffu}) {   // the largest denormal is 0x7fffff
+                for (int j = 0; j < 32; ++j) h[j] = bits(1u + (hi - 1u) * (uint32_t) j / 31u);
+                one(h, "a denormal block (amax to " + std::to_string(hi) + ")");
+                for (int j = 0; j < 32; ++j) h[j] = -bits(1u + (hi - 1u) * (uint32_t) j / 31u);
+                one(h, "a negative denormal block");
+            }
+            for (float& v : h) v = r.normal();
+            for (int j = 0; j < 32; j += 3) h[j] = bits(0x7fffffu);
+            one(h, "denormals among normals");
+            for (int j = 0; j < 32; ++j) h[j] = bits(1u + (uint32_t) j * 4u);
+            h[0] = ref::H_AMAX_MIN;
+            h[9] = -ref::H_AMAX_MIN;   // the smallest normal amax: its scale amax / 127 is itself denormal
+            one(h, "the smallest normal amax (a denormal scale)");
+        }
+        if (!bad)
+            ok("h blocks: AVX2 = twin on " + std::to_string(n) +
+               " blocks (ties away from zero; a non-finite or denormal h saturates to the int8 range and a NaN reads as 0 both twins)");
     }
     {   // q8_1 rows' scales and sums, extremes and f16 subnormal scales included
         const int kb = 160;
@@ -255,14 +325,18 @@ Model make_model(const char* name, const ExpertShape& s, float lim, int layers, 
             if (s.gated) rand_mx(x.gate, (size_t) s.ff * s.kb(), r, 118, 123);
             rand_mx(x.up, (size_t) s.ff * s.kb(), r, 118, 123);
             rand_mx(x.down, (size_t) s.n_out * s.nb(), r, 118, 123);
+            // blocks of nothing but the largest value, or the smallest: with the like in x (make_batch), the kernels' largest sums
+            for (auto* m : {&x.gate, &x.up, &x.down})
+                for (size_t b = 0; b * 17 < m->size(); ++b)
+                    if (b % 11 < 2) std::memset(m->data() + b * 17 + 1, b % 11 ? 0x77 : 0xff, 16);
             M.src.push_back(std::move(x));
         }
     }
     return M;
 }
 
-std::unique_ptr<NumaArena> make_arena(const Model& M, const std::vector<int>& nodes) {
-    auto A = std::make_unique<NumaArena>(M.s, nodes, std::vector<int>((size_t) M.layers, M.slots));
+std::unique_ptr<NumaArena> make_arena(const Model& M, const std::vector<int>& nodes, const AllocOpts& opts = {}) {
+    auto A = std::make_unique<NumaArena>(M.s, nodes, std::vector<int>((size_t) M.layers, M.slots), opts);
     for (int l = 0; l < M.layers; ++l)
         for (int sl = 0; sl < M.slots; ++sl) {
             const Src& x = M.of(l, sl);
@@ -326,6 +400,72 @@ void test_slots(NumaArena& A) {
     ok("slot table: give, refuse, clear, move");
 }
 
+void test_paced_touch(int node) {
+    const auto partial = placement_status({1, 0, -ENOENT, -EBUSY, -EFAULT, -EBUSY}, 1);
+    if (partial.checked || partial.ok() || partial.pages != 6 || partial.on_node != 1 || partial.elsewhere != 1 ||
+        partial.absent != 1 || partial.unknown != 3 || partial.detail.find("err" + std::to_string(EBUSY) + "=2 ") == std::string::npos)
+        fail("mixed page statuses or raw error histogram");
+    const auto errors = placement_status({-EFAULT, -EACCES, -1, std::numeric_limits<int>::min()}, 0);
+    if (errors.checked || errors.ok() || errors.unknown != 4 || errors.absent) fail("all page errors");
+    const auto absent = placement_status({-ENOENT, -ENOENT}, 0);
+    if (!absent.checked || absent.ok() || absent.absent != 2 || absent.unknown) fail("confirmed absence");
+    if (!placement_status({1, 1}, 1).ok() || placement_status({}, 1).checked || placement_status({0, 1}, 1).ok())
+        fail("local, empty or remote status");
+    if (!fails) ok("move_pages status accounting: local, remote, absent, unknown and raw errors");
+    using fnx::ds41::cold_alloc_options;
+    const char* var = "FNX_DS41_PACED_TOUCH";
+    const bool had = std::getenv(var) != nullptr;
+    const std::string prev = had ? std::getenv(var) : "";
+    unsetenv(var);
+    if (cold_alloc_options().paced_parts || AllocOpts{}.paced_parts) fail("paced by default");
+    setenv(var, "0", 1);
+    if (cold_alloc_options().paced_parts) fail("paced when disabled");
+    for (const char* v : {"", "1x", "2", "-1"}) {
+        setenv(var, v, 1);
+        bool refused = false;
+        try { (void) cold_alloc_options(); } catch (const std::runtime_error&) { refused = true; }
+        if (!refused) fail("paced accepted an invalid flag");
+    }
+    setenv(var, "1", 1);
+    AllocOpts opts = cold_alloc_options();
+    if (had) setenv(var, prev.c_str(), 1);
+    else unsetenv(var);
+    if (!opts.paced_parts) fail("paced flag ignored");
+    opts.hugetlb = false;
+    opts.thp = false;
+    cpu_set_t before{}, after{};
+    if (sched_getaffinity(0, sizeof before, &before)) fail("affinity before paced allocation");
+    // Three blocks divided 2+1. Only the first part has a second, short step.
+    ExpertShape shape{512, 96, 512, 1300};
+    {
+        NumaArena a(shape, {node, node}, {0, 1300}, opts);
+        if (a.mem(0).bytes <= (64u << 20) || a.mem(1).bytes >= (64u << 20)) fail("paced test geometry");
+        for (int p : {0, 1}) {
+            const NodeMem& m = a.mem(p);
+            std::vector<unsigned char> pages(m.bytes / 4096);
+            if (mincore(m.p, m.bytes, pages.data())) fail("paced mincore");
+            if (std::any_of(pages.begin(), pages.end(), [](unsigned char v) { return !(v & 1); }))
+                fail("paced skipped pages");
+            const auto* bytes = (const unsigned char*) m.p;
+            if (std::any_of(bytes, bytes + m.bytes, [](unsigned char v) { return v != 0; })) fail("paced not zeroed");
+        }
+    }
+    bool refused = false;
+    try { NumaArena bad(shape, {node, -1}, {1}, opts); } catch (const std::runtime_error&) { refused = true; }
+    if (!refused) fail("paced accepted a bad second part");
+    const Model m = make_model("paced", shape, 10.0f, 2, 4, 771);
+    for (int parts : {1, 2, 3}) {
+        auto a = make_arena(m, std::vector<int>((size_t) parts, node), opts);
+        test_arena(m, *a);
+        test_slots(*a);
+    }
+    shape.ff = 160;
+    const Model m4 = make_model("paced four", shape, 10.0f, 2, 4, 772);
+    test_arena(m4, *make_arena(m4, {node, node, node, node}, opts));
+    if (sched_getaffinity(0, sizeof after, &after) || !CPU_EQUAL(&before, &after)) fail("paced changed caller affinity");
+    if (!fails) ok("paced first touch: flags, uneven multi-step residency, zero fill, bad node, reuse, caller affinity");
+}
+
 void test_placement(const NumaArena& A, const char* what) {
     for (int p = 0; p < A.parts(); ++p) {
         const Placement pl = A.placement(p);
@@ -379,7 +519,7 @@ TB make_batch(const Model& M, Rng& r, int layer, int T, const std::vector<int>& 
     b.xq.resize((size_t) T * qr);
     for (int t = 0; t < T; ++t) {
         const float sc = xscale * (t % 3 == 2 ? 4.0f : 1.0f);   // some rows past the SwiGLU clamp
-        for (int k = 0; k < M.s.k_in; ++k) b.x[(size_t) t * M.s.k_in + k] = r.normal() * sc;
+        for (int k = 0; k < M.s.k_in; ++k) b.x[(size_t) t * M.s.k_in + k] = (k / 32) % 7 < 2 ? ((k / 32) % 7 ? 0.5f : -0.5f) * sc : r.normal() * sc;
         ref::q81_row(&b.x[(size_t) t * M.s.k_in], M.s.k_in, b.xq.data() + (size_t) t * qr);
     }
     return b;
@@ -483,18 +623,20 @@ void test_batches(const Model& M, NumaArena& A, const std::vector<TB>& bs, const
     const size_t no = (size_t) M.s.n_out;
     const std::string tag = std::string(M.name) + ", " + std::to_string(A.parts()) + " part(s)";
     struct Cfg {
-        int threads, gu_split, dn_rows;
+        int threads, gu_split, dn_rows, pf = 512, mix = 0;
     };
     std::vector<Cfg> cfgs;
     for (int th : thread_counts) cfgs.push_back({th, 0, 0});
     const int mid = thread_counts.size() > 2 ? thread_counts[2] : thread_counts.back();
     for (int sp : {1, 2, 4}) cfgs.push_back({mid, sp, 0});
     for (int dr : {8, 40, M.s.n_out}) cfgs.push_back({mid, 0, dr});
+    cfgs.push_back({mid, 0, 0, 0, 0}), cfgs.push_back({mid, 0, 0, 3000, 2}), cfgs.push_back({mid, 2, 40, 16384, 3}), cfgs.push_back({mid, 1, 0, 2048, 8});
     for (const Cfg& c : cfgs) {
         PoolOpts po;
         po.threads = c.threads;
         po.gu_split = c.gu_split;
         po.dn_rows = c.dn_rows;
+        po.pf = c.pf, po.mix = c.mix;
         po.spin_us = 2000;
         std::unique_ptr<CpuPool> pool;
         try {
@@ -529,14 +671,126 @@ void test_batches(const Model& M, NumaArena& A, const std::vector<TB>& bs, const
         if (!bad)
             ok(tag + ": " + std::to_string(runs) + " runs bit for bit as the reference at " + std::to_string(c.threads) + " threads/part" +
                (c.gu_split ? ", gu_split " + std::to_string(c.gu_split) : "") + (c.dn_rows ? ", dn_rows " + std::to_string(c.dn_rows) : "") +
-               " (entries in 3 orders)");
+               (c.mix ? ", " + std::to_string(c.mix) + " entries taking turns, prefetch " + std::to_string(c.pf) : "") + " (entries in 3 orders)");
+    }
+}
+
+// This is the loader's actual flag parser. Only DS41 make_runtime selects this layout.
+void test_pack8_config() {
+    using fnx::ds41::pack8_option;
+    const char* flag = "FNX_DS41_CPU_PACK8";
+    const char* admit = "FNX_TIER_ADMIT";
+    const bool had_flag = std::getenv(flag), had_admit = std::getenv(admit);
+    const std::string old_flag = had_flag ? std::getenv(flag) : "", old_admit = had_admit ? std::getenv(admit) : "";
+    auto refuse = [&](bool full, const char* pf) {
+        try { (void) pack8_option(full, pf); }
+        catch (const std::runtime_error&) { return; }
+        fail("accepted incompatible CPU packing");
+    };
+    unsetenv(flag);
+    unsetenv(admit);
+    if (pack8_option(true, nullptr) || AllocOpts{}.pack8) fail("packing on by default");
+    setenv(flag, "0", 1);
+    if (pack8_option(false, "fast")) fail("packing on when disabled");
+    setenv(flag, "1", 1);
+    if (!pack8_option(true, nullptr)) fail("packing refused with nothing said about the older admission");
+    setenv(admit, "1", 1);
+    refuse(true, nullptr);
+    refuse(true, "simple");
+    setenv(admit, "0", 1);
+    refuse(false, nullptr);
+    refuse(true, "fast");
+    if (!pack8_option(true, nullptr) || !pack8_option(true, "simple")) fail("packing flag ignored");
+    for (const char* v : {"", "2", "-1", "0x1"}) {
+        setenv(flag, v, 1);
+        refuse(true, nullptr);
+    }
+    if (had_flag) setenv(flag, old_flag.c_str(), 1);
+    else unsetenv(flag);
+    if (had_admit) setenv(admit, old_admit.c_str(), 1);
+    else unsetenv(admit);
+    for (int k = 0; k < 256; k += 8) {
+        uint8_t b[8];
+        float y[8];
+        for (int i = 0; i < 8; ++i) b[i] = (uint8_t) (k + i);
+        kern::packed_scales(b, y);
+        for (int i = 0; i < 8; ++i) {
+            const float expected = ref::e8_half(b[i]);
+            if (std::memcmp(y + i, &expected, 4)) fail("packed E8M0 scale " + std::to_string(k + i));
+        }
+    }
+    if (!fails) ok("frozen CPU packing flags and all 256 scale bit patterns");
+}
+
+// Compare the two actual fills at each original block, including the down transpose.
+void test_pack8_layout(const NumaArena& old, const NumaArena& packed) {
+    const auto& s = old.shape();
+    if (!packed.packed8() || old.packed8()) fail("cold arena layout flag");
+    for (int p = 0; p < old.parts(); ++p) {
+        if (old.part_bytes(p) != packed.part_bytes(p)) fail("packing changed part size");
+        for (int l = 0; l < old.layers(); ++l)
+            for (int m = NumaArena::GATE; m <= NumaArena::DOWN; ++m)
+                for (int b = 0; b < old.nbp(p); ++b)
+                    for (int sl = 0; sl < old.slots(l); ++sl) {
+                        const auto* a = old.unit(p, l, m, b, sl);
+                        const auto* q = packed.unit(p, l, m, b, sl);
+                        const int nr = m == NumaArena::DOWN ? s.n_out : 32;
+                        const int nk = m == NumaArena::DOWN ? 1 : s.kb();
+                        for (int r = 0; r < nr; ++r)
+                            for (int k = 0; k < nk; ++k) {
+                                const auto* blk = a + (r * nk + k) * 17;
+                                const auto* tile = q + ((r / 8) * nk + k) * 136;
+                                const int index[8] = {0, 2, 4, 6, 1, 3, 5, 7};
+                                if (tile[r % 8] != blk[0] || std::memcmp(tile + 8 + index[r % 8] * 16, blk + 1, 16)) {
+                                    fail("packed codes or scale differ");
+                                    return;
+                                }
+                            }
+                    }
+    }
+    if (!fails) ok("all G/U/D packed blocks match native bytes, same sizes");
+}
+
+void test_pack8(int node, const ExpertShape& ds) {
+    test_pack8_config();
+    auto M = make_model("DS41 packed CPU", ds, 10.f, 2, 8, 51);
+    auto bs = batches(M, 52);
+    Rng r(53);
+    bs.push_back(make_batch(M, r, 1, 16, {7, 6, 14, 15, 8}, "all activation group widths"));
+    // Fill all 32 rows in all six picks. Exercises bit 31, the fourth
+    // activation group and 192 actual entry rows in both NUMA layouts.
+    bs.push_back(make_batch(M, r, 1, 32, {32, 32, 32, 32, 32, 32}, "full wide prompt"));
+    bs.push_back(make_batch(M, r, 1, 32, {17, 31, 24, 25, 23, 1}, "partial wide prompt groups"));
+    for (int n : {1, 2}) {
+        std::vector<int> nodes((size_t) n, node);
+        AllocOpts opts;
+        opts.hugetlb = false;
+        auto plain = make_arena(M, nodes, opts);
+        opts.pack8 = true;
+        auto packed = make_arena(M, nodes, opts);
+        test_pack8_layout(*plain, *packed);
+        std::vector<Out> want;
+        for (const auto& b : bs) want.push_back(reference(M, *plain, b));
+        test_batches(M, *packed, bs, want, {1, 2});
+        for (auto* a : {plain.get(), packed.get()}) {
+            PoolOpts po;
+            po.threads = 2;
+            po.pf = 0;
+            CpuPool pool(*a, po);
+            for (size_t i = 0; i < bs.size(); ++i) {
+                std::vector<int> ids;
+                for (int j = (int) bs[i].ent.size(); j > 0; --j) ids.push_back(j - 1);
+                std::string why;
+                if (!compare(run_pool(pool, M, bs[i], ids), want[i], n, ds.n_out, why)) fail("no prefetch: " + why);
+            }
+        }
     }
 }
 
 // back-to-back batches through one pool with more threads than the box has CPUs, its workers sleeping after every
 // batch (spin 0) and spinning (spin 20 ms): every handoff from a batch to the next (the generation, the ticket, the
 // sleepers' wake) under preemption, a worker waking late for a batch already done included; each result bit for bit
-void test_back_to_back(const Model& M, NumaArena& A, const std::vector<TB>& bs, const std::vector<Out>& want) {
+void test_back_to_back(const Model& M, NumaArena& A, const std::vector<TB>& bs, const std::vector<Out>& want, int rounds) {
     const size_t no = (size_t) M.s.n_out;
     const std::string tag = std::string(M.name) + ", " + std::to_string(A.parts()) + " part(s), back to back";
     const int pick[4] = {0, 1, 0, 4};   // the small batches: 1 row x 1 expert, 2 x 2, 1 x 1, 6 rows x 8 one-row experts
@@ -546,7 +800,7 @@ void test_back_to_back(const Model& M, NumaArena& A, const std::vector<TB>& bs, 
         po.spin_us = spin;
         CpuPool pool(A, po);
         int bad = 0, runs = 0;
-        for (int k = 0; k < 600; ++k) {
+        for (int k = 0; k < rounds; ++k) {
             const int i = pick[k % 4];
             const TB& b = bs[(size_t) i];
             std::vector<int> id(b.ent.size());
@@ -559,6 +813,299 @@ void test_back_to_back(const Model& M, NumaArena& A, const std::vector<TB>& bs, 
         }
         if (!bad)
             ok(tag + ": " + std::to_string(runs) + " batches bit for bit, 18 threads a part, workers spinning " + std::to_string(spin) + " us");
+    }
+}
+
+// CpuPool::warm: guesses, good, bad and out of range, before and between batches change no bit of them; one left alone reads
+// every byte of its experts and no more
+void test_warm(const Model& M, NumaArena& A, const std::vector<TB>& bs, const std::vector<Out>& want, int rounds) {
+    const size_t no = (size_t) M.s.n_out;
+    const std::string tag = std::string(M.name) + ", " + std::to_string(A.parts()) + " part(s), guesses";
+    PoolOpts po;
+    po.threads = 6;
+    po.spin_us = 5000000;   // a guess wakes no worker that has gone to sleep
+    CpuPool pool(A, po);
+    Rng r(77);
+    int bad = 0;
+    for (int k = 0; k < rounds; ++k) {
+        for (uint32_t g = r.u32() % 4; g-- > 0;) {
+            int slot[10];
+            for (int& s : slot) s = (int) (r.u32() % 12) - 2;   // the layers have eight
+            pool.warm((int) (r.u32() % (uint32_t) (A.layers() + 2)) - 1, slot, 1 + (int) (r.u32() % 10));
+            if (r.u32() % 2) std::this_thread::sleep_for(std::chrono::microseconds(r.u32() % 300));
+        }
+        const size_t i = r.u32() % bs.size();
+        std::vector<int> id(bs[i].ent.size());
+        for (size_t q = 0; q < id.size(); ++q) id[q] = (int) q;
+        std::string why;
+        if (!compare(run_pool(pool, M, bs[i], id), want[i], A.parts(), no, why) && bad++ < 3) fail(tag + ", batch " + std::to_string(k) + ": " + why);
+    }
+    if (!bad) ok(tag + ": " + std::to_string(rounds) + " batches bit for bit among them");
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));   // the last one's readers are back
+    const size_t expert = ((A.has(NumaArena::GATE) ? 2 : 1) * A.unit_bytes(NumaArena::UP) + A.unit_bytes(NumaArena::DOWN)) * (size_t) M.s.nb();
+    for (const std::vector<int>& slots : {std::vector<int>{3}, {5, 1, 4}, {-1, 2, 99}}) {
+        size_t held = 0;
+        for (int s : slots) held += s >= 0 && s < A.slots(0);
+        const uint64_t before = pool.warmed();
+        pool.warm(0, slots.data(), (int) slots.size());
+        for (int w = 0; w < 2000 && pool.warmed() - before < held * expert; ++w) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        if (pool.warmed() - before != held * expert)
+            fail(tag + ": " + std::to_string(pool.warmed() - before) + " bytes read for " + std::to_string(held) + " experts of " + std::to_string(expert));
+    }
+    if (!fails) ok(tag + ": one left alone reads its experts whole");
+}
+
+void test_guess() {
+    using fnx::ds41::ExpertGuess;
+    const auto any = [](int) { return true; };
+    const auto is = [&](const char* what, ExpertGuess& g, uint32_t tag, int layer, int most, const std::vector<int>& want, auto cold) {
+        int e[8];
+        const int n = g.guess(tag, layer, most, e, cold);
+        if (std::vector<int>(e, e + n) != want) fail(std::string("expert guesses: ") + what);
+    };
+    const auto ent = [](int expert, std::vector<int> rows) {
+        MbEnt e{};
+        e.expert = expert;
+        e.n = (int) rows.size();
+        for (size_t k = 0; k < rows.size(); ++k) e.row[k] = (uint8_t) rows[k];
+        return e;
+    };
+    const int before = fails;
+    ExpertGuess g(3, 16, 100, {1.f, 2.f, 0.1f});   // no two scores below are close
+    if (g.fresh()) fail("expert guesses: a window before any");
+    is("nothing seen, something named", g, 5, 1, 4, {}, any);
+    g.window(5, {7, 8, 7});
+    if (g.fresh() != 5 || g.fresh()) fail("expert guesses: a window is new once");
+    const std::vector<MbEnt> a{ent(9, {1}), ent(3, {0, 2})};
+    g.learn(5, 1, a.data(), 2);
+    g.window(6, {7});
+    is("the token's own first, then the last window's", g, 6, 1, 4, {3, 9}, any);
+    is("no more than asked", g, 6, 1, 1, {3}, any);
+    is("one in VRAM", g, 6, 1, 4, {9}, [](int e) { return e != 3; });
+    is("another layer", g, 6, 2, 4, {}, any);
+    const std::vector<MbEnt> b{ent(12, {0})};
+    g.learn(6, 1, b.data(), 1);
+    g.window(7, {8});
+    is("what a token asked for long ago counts", g, 7, 1, 2, {9, 12}, any);
+    g.window(8, {7});
+    is("and what it asks for now replaces it", g, 8, 1, 1, {12}, any);
+    g.restart();
+    is("a window of the Engine before", g, 8, 1, 1, {12}, any);   // from the last request alone
+    g.window(8, {8});
+    is("a tag used again", g, 8, 1, 2, {9, 12}, any);
+    is("layers and tags out of range", g, 0, 3, 4, {}, any);
+    if (fails == before) ok("expert guesses: tokens, the last window, heat, VRAM and restarts");
+}
+
+// Which cores the parts of a node get, for every small node: all of them, each once, in order; with some spared the last ones of a part, but not its only one; and
+// a part without any where there are fewer cores than parts. Then settings that an int cannot hold.
+void test_part_cores() {
+    const int before = fails;
+    for (int nc = 0; nc <= 40; ++nc)
+        for (int k = 1; k <= 5; ++k) {
+            int next = 0;
+            for (int i = 0; i < k; ++i) {
+                const auto [a, b] = part_cores(nc, k, i, 0);
+                if (a != next || b < a || b > nc || b - a != nc / k + (i < nc % k)) fail("part " + std::to_string(i) + " of " + std::to_string(k) + " on " + std::to_string(nc) + " cores: " + std::to_string(a) + " to " + std::to_string(b));
+                next = b;
+                for (int spare : {1, 2, 17, std::numeric_limits<int>::max()}) {
+                    const auto [c, d] = part_cores(nc, k, i, spare);
+                    if (c != a || d != (a == b ? a : std::max((long long) a + 1, (long long) b - spare))) fail("spare " + std::to_string(spare) + ", part " + std::to_string(i) + " of " + std::to_string(k) + " on " + std::to_string(nc) + " cores: to " + std::to_string(d));
+                }
+            }
+            if (next != nc) fail(std::to_string(nc) + " cores in " + std::to_string(k) + " parts: " + std::to_string(next) + " given out");
+        }
+    for (const char* name : {"FNX_CPU_POOL_THREADS", "FNX_CPU_POOL_SPARE", "FNX_CPU_POOL_SPIN_US", "FNX_CPU_POOL_GU_SPLIT", "FNX_CPU_POOL_DN_ROWS", "FNX_CPU_POOL_PF", "FNX_CPU_POOL_MIX"})
+        for (const char* v : {"4294967296", "-4294967296", "2147483648"}) {
+            const char* was = std::getenv(name);
+            const std::string old = was ? was : "";
+            setenv(name, v, 1);
+            bool refused = false;
+            try { PoolOpts::from_env(); } catch (const std::runtime_error&) { refused = true; }
+            was ? setenv(name, old.c_str(), 1) : unsetenv(name);
+            if (!refused) fail(std::string(name) + "=" + v + " is taken for another number");
+        }
+    if (fails == before) ok("the parts' cores, and settings no int can hold");
+}
+
+// part p's worker CPUs as CpuPool::describe() lists them ("... 3 threads, workers on CPUs 18 19 20")
+std::vector<int> described_cpus(const std::string& desc, int p) {
+    const std::string head = "part " + std::to_string(p) + ":", key = "workers on CPUs";
+    std::istringstream is(desc);
+    for (std::string line; std::getline(is, line);)
+        if (line.rfind(head, 0) == 0) {
+            const size_t k = line.find(key);
+            if (k == std::string::npos) return {};
+            std::vector<int> v;
+            for (std::istringstream ns(line.substr(k + key.size())); ns.peek() != EOF;) {
+                int c;
+                ns >> c;
+                if (ns.fail()) break;
+                v.push_back(c);
+            }
+            return v;
+        }
+    return {};
+}
+
+// the CPUs the caller hands the pool (PoolOpts::cpus, PoolOpts::caller_cpu), the knobs WP6 uses to keep cores for the
+// engine's own threads: one list a part, the caller's CPU taken off part 0's list before its workers are pinned, and
+// the wrap when a list holds fewer CPUs than the pool has workers. What they refuse is part of the contract too: a
+// count of lists that is not the arena's, a CPU this process may not run on, and a part left with no CPU at all.
+// Every pool built this way still computes the batches bit for bit
+void test_pool_cpus(const Model& M, NumaArena& A, const std::vector<TB>& bs, const std::vector<Out>& want) {
+    const size_t no = (size_t) M.s.n_out;
+    const int P = A.parts();
+    const std::string tag = std::string(M.name) + ", " + std::to_string(P) + " part(s), the caller's CPUs";
+    const Topology topo = topology();
+    const int node = A.node(0);
+    bool one_node = true;
+    for (int p = 1; p < P; ++p) one_node = one_node && A.node(p) == node;
+    std::vector<int> cs;   // the part's node's CPUs this process may run on
+    if (topo.has_node(node))
+        for (const Core& c : topo.node_cores(node))
+            for (int cpu : c.cpus) cs.push_back(cpu);
+    if (!one_node) {   // (the lists below come from one node: parts on another would read across QPI by design here)
+        not_checked(tag + ": its parts sit on " + std::to_string(A.parts()) + " different nodes (one list a part needs one node)");
+        return;
+    }
+    if ((int) cs.size() < 3 * P + 2) {
+        not_checked(tag + ": " + std::to_string(cs.size()) + " usable CPU(s) on node " + std::to_string(node));
+        return;
+    }
+    int bad = 0, runs = 0;
+    auto check = [&](CpuPool& pool, const std::string& what) {
+        for (size_t i = 0; i < bs.size() && i < 2; ++i) {
+            std::vector<int> id(bs[i].ent.size());
+            for (size_t k = 0; k < id.size(); ++k) id[k] = (int) k;
+            const Out got = run_pool(pool, M, bs[i], id);
+            ++runs;
+            std::string why;
+            if (!compare(got, want[i], P, no, why) && bad++ < 3) fail(tag + ", " + what + ", " + bs[i].what + ": " + why);
+        }
+    };
+    auto build = [&](const PoolOpts& po, const std::string& what) {
+        try {
+            return std::make_unique<CpuPool>(A, po);
+        } catch (const std::exception& e) {
+            if (bad++ < 3) fail(tag + ", " + what + ": the pool refused its own CPU lists: " + e.what());
+            return std::unique_ptr<CpuPool>();
+        }
+    };
+    auto want_cpus = [&](const std::vector<int>& got, const std::vector<int>& exp, const std::string& what) {
+        if (got != exp && bad++ < 3)
+            fail(tag + ", " + what + ": workers on " + [&] {
+                std::string o;
+                for (int c : got) o += " " + std::to_string(c);
+                return o.empty() ? "(none)" : o;
+            }() + ", want" + [&] {
+                std::string o;
+                for (int c : exp) o += " " + std::to_string(c);
+                return o;
+            }());
+    };
+    {   // one list a part, part 0's first CPU shared with the caller: its workers get the rest of the list, in order
+        PoolOpts po;
+        po.spin_us = 2000;
+        const int per = (int) cs.size() / P;
+        for (int p = 0; p < P; ++p)
+            po.cpus.push_back(std::vector<int>(cs.begin() + (long) (p * per), cs.begin() + (long) (p * per + per)));
+        po.caller_cpu = po.cpus[0][0];
+        if (auto pool = build(po, "one list a part")) {
+            if (pool->threads(0) != per) fail(tag + ", one list a part: " + std::to_string(pool->threads(0)) + " threads, want " + std::to_string(per));
+            std::vector<int> exp(po.cpus[0].begin() + 1, po.cpus[0].end());   // the caller's CPU is off the workers'
+            for (int p = 0; p < P; ++p) want_cpus(described_cpus(pool->describe(), p), p ? po.cpus[(size_t) p] : exp, "one list a part");
+            check(*pool, "one list a part");
+        }
+    }
+    {   // fewer CPUs in the list than workers: they wrap over it (after the caller's CPU is taken off), so a box can run
+        // more threads than it has cores for this pool without the constructor inventing CPUs
+        PoolOpts po;
+        po.spin_us = 2000;
+        po.threads = 4;
+        po.caller_cpu = cs[0];
+        for (int p = 0; p < P; ++p)
+            po.cpus.push_back(std::vector<int>{cs[(size_t) p], cs[(size_t) (P + p)], cs[(size_t) (2 * P + p)]});
+        if (auto pool = build(po, "a short list")) {
+            if (pool->threads(0) != 4) fail(tag + ", a short list: " + std::to_string(pool->threads(0)) + " threads, want 4");
+            const std::vector<int> exp{cs[(size_t) P], cs[(size_t) (2 * P)], cs[(size_t) P]};   // 3 workers over 2 CPUs
+            want_cpus(described_cpus(pool->describe(), 0), exp, "a short list");
+            for (int p = 1; p < P; ++p)
+                want_cpus(described_cpus(pool->describe(), p),
+                          std::vector<int>{cs[(size_t) p], cs[(size_t) (P + p)], cs[(size_t) (2 * P + p)], cs[(size_t) p]},
+                          "a short list, part " + std::to_string(p));
+            check(*pool, "a short list");
+        }
+    }
+    {   // a caller CPU no part lists (the engine keeping a core of its own): the caller still counts as one of part 0's
+        // threads, so part 0 pins one fewer worker and no CPU of a list is lost to it
+        PoolOpts po;
+        po.spin_us = 2000;
+        po.caller_cpu = cs.back();
+        for (int p = 0; p < P; ++p) po.cpus.push_back(std::vector<int>{cs[(size_t) (P + p)], cs[(size_t) (2 * P + p)]});
+        if (auto pool = build(po, "a caller CPU off the lists")) {
+            const std::vector<int> exp0(po.cpus[0].begin(), po.cpus[0].end() - 1);   // part 0: threads - 1 workers
+            want_cpus(described_cpus(pool->describe(), 0), exp0, "a caller CPU off the lists");
+            for (int p = 1; p < P; ++p)
+                want_cpus(described_cpus(pool->describe(), p), po.cpus[(size_t) p], "a caller CPU off the lists, part " + std::to_string(p));
+            check(*pool, "a caller CPU off the lists");
+        }
+    }
+    {   // what they refuse
+        int off = -1;   // a CPU this process may not run on
+        std::vector<int> all;
+        for (const auto& n : topo.cores)
+            for (const Core& c : n) all.insert(all.end(), c.cpus.begin(), c.cpus.end());
+        for (int i = 0; i < 8192 && off < 0; ++i)
+            if (std::find(all.begin(), all.end(), i) == all.end()) off = i;
+        const std::vector<int> one{cs[0]};
+        struct No {
+            const char* what;
+            PoolOpts o;
+        };
+        std::vector<No> no;
+        for (size_t n : {(size_t) P + 1, (size_t) P > 1 ? (size_t) P - 1 : (size_t) P + 3}) {
+            No x{""};
+            x.o.spin_us = 2000;
+            x.o.cpus = std::vector<std::vector<int>>(n, one);
+            x.what = n < (size_t) P ? "fewer CPU lists than parts" : "more CPU lists than parts";
+            no.push_back(x);
+        }
+        if (off >= 0) {
+            No x{"a CPU this process may not run on"};
+            x.o.spin_us = 2000;
+            x.o.cpus = std::vector<std::vector<int>>((size_t) P, one);
+            x.o.cpus[0].push_back(off);
+            no.push_back(x);
+        } else {
+            not_checked(tag + ": a CPU outside this process's affinity (none found below 8192)");
+        }
+        {
+            No x{"part 0 left with no CPU for its workers once the caller's is taken off"};
+            x.o.spin_us = 2000;
+            x.o.threads = 2;
+            x.o.caller_cpu = cs[0];
+            x.o.cpus = std::vector<std::vector<int>>((size_t) P, one);   // part 0's only CPU is the caller's
+            no.push_back(x);
+        }
+        int refused = 0;
+        for (const No& x : no) {
+            try {
+                CpuPool pool(A, x.o);
+                if (bad++ < 3) fail(tag + ": " + x.what + " was accepted");
+            } catch (const std::exception& e) {
+                ++refused;
+                const std::string m = e.what();
+                if (m.find("CPU") == std::string::npos && bad++ < 3)
+                    fail(tag + ": " + x.what + ": refused for something else: " + m);
+            }
+        }
+        if (!bad)
+            ok(tag + ": " + std::to_string(runs) +
+               " batches bit for bit over lists given by hand (one a part, a short list wrapping, a caller CPU no part "
+               "lists), " +
+               std::to_string(refused) + " bad lists refused");
     }
 }
 
@@ -668,11 +1215,11 @@ struct Mem {
     ~Mem() { std::free(p); }
 };
 
-// one call through the mailbox: publish, wait, check against the reference
-bool call_ok(const FakeDevice& dev, uint32_t seq, const Model& M, const NumaArena& A, const TB& b, const Out& want, std::string& why) {
-    dev.publish(seq, b.layer, b.T, b.xq.data(), b.ent.data(), (int) b.ent.size());
+// the answer to a published call, checked against the reference (its rows bit for bit, its mask exact)
+bool answer_ok(const FakeDevice& dev, uint32_t seq, const Model& M, const NumaArena& A, const TB& b, const Out& want, std::string& why,
+               uint64_t timeout_ns = 5000000000ull) {
     uint32_t err = 0;
-    const FakeDevice::Wait w = dev.wait(seq, 5000000000ull, now_ns, &err);
+    const FakeDevice::Wait w = dev.wait(seq, timeout_ns, now_ns, &err);
     if (w != FakeDevice::DONE) {
         why = "seq " + std::to_string(seq) + ": " + (w == FakeDevice::ABORTED ? "aborted, err " + std::to_string(err) : std::string("timed out"));
         return false;
@@ -694,6 +1241,314 @@ bool call_ok(const FakeDevice& dev, uint32_t seq, const Model& M, const NumaAren
                 for (size_t i = 0; i < no; ++i) std::memcpy(&dst[i], &SENTINEL, 4);
         }
     return compare(got, want, A.parts(), no, why);
+}
+
+// one call through the mailbox: publish, wait, check against the reference
+bool call_ok(const FakeDevice& dev, uint32_t seq, const Model& M, const NumaArena& A, const TB& b, const Out& want, std::string& why) {
+    dev.publish(seq, b.layer, b.T, b.xq.data(), b.ent.data(), (int) b.ent.size());
+    return answer_ok(dev, seq, M, A, b, want, why);
+}
+
+struct ReportFixture {
+    static constexpr size_t layer_stats = fnx::ds41::NL * fnx::tier::L_N;
+    using Counters = std::array<unsigned long long, layer_stats + fnx::tier::S_N>;
+    struct Stage {
+        bool lead = true;
+        std::vector<unsigned long long> last = std::vector<unsigned long long>(layer_stats);
+        std::array<unsigned long long, fnx::tier::S_N> last_gpu{};
+    };
+    std::array<Stage, 2> stage;
+    std::array<Counters, 2> counters{};
+    SvcOpts so;
+    const fnx::tier::Admission* admission = nullptr;
+    MbService* service = nullptr;
+    bool timing = true;
+    fnx::ds41::PhaseStats ticks{}, last_ticks{};
+    MbService::Stats last_service{}, last_trace{};
+    uint64_t trace_epoch = 0, trace_begin = 0;
+
+    std::string report(int* reads = nullptr, bool fail_read = false, bool delta = true) {
+        return fnx::ds41::tier_report(*this, delta, [&](size_t i, unsigned long long* dst, size_t count) {
+            if (reads) ++*reads;
+            if (i == 1 && fail_read) throw std::runtime_error("stage 1 readback failure");
+            std::copy_n(counters[i].begin(), count, dst);
+        });
+    }
+
+    fnx::ds41::PoolPhaseSnapshot phase(bool fail_read = false) const {
+        return fnx::ds41::pool_phase_snapshot(stage.size(), trace_epoch, [&](size_t i, auto& dst) {
+            if (i == 1 && fail_read) throw std::runtime_error("phase readback failure");
+            std::copy_n(counters[i].begin() + layer_stats, dst.size(), dst.begin());
+        }, [&] { return service->trace_cursor(); });
+    }
+};
+
+// Throw inside the real ostream formatter after both stages and the CPU snapshot have been read.
+struct FailReportFormat : std::num_put<char> {
+    static constexpr unsigned long tick_count = 3031;
+    iter_type do_put(iter_type it, std::ios_base& s, char fill, unsigned long n) const override {
+        if (n == tick_count) throw std::runtime_error("tier report formatting failure");
+        return std::num_put<char>::do_put(it, s, fill, n);
+    }
+    iter_type do_put(iter_type it, std::ios_base& s, char fill, unsigned long long n) const override {
+        if (n == tick_count) throw std::runtime_error("tier report formatting failure");
+        return std::num_put<char>::do_put(it, s, fill, n);
+    }
+};
+
+void test_report_retry(ReportFixture& t) {
+    using namespace fnx::tier;
+    for (size_t i = 0; i < t.stage.size(); ++i) {
+        auto& v = t.counters[i];
+        const size_t layer = i * L_N;
+        v[layer + L_CALLS] += 6 + i;
+        v[layer + L_COLD] += 3 + i;
+        v[layer + L_WAIT_NS] += 1230000 + 1000000 * i;
+        v[t.layer_stats + S_CALLS] += 2 + i;
+        v[t.layer_stats + S_COLD] += 3 + i;
+        v[t.layer_stats + S_WAITS] += 1;
+        v[t.layer_stats + S_WAIT_NS] += v[layer + L_WAIT_NS];
+    }
+    t.ticks[0].ticks += FailReportFormat::tick_count;
+    t.ticks[0].wall += 2.5;
+    auto control = t;
+    const auto expected = control.report();
+    if (expected.find("stage=0 calls=2 cold_picks=3 pending=1 poll_ns=1230000") == std::string::npos ||
+        expected.find("stage=1 calls=3 cold_picks=4 pending=1 poll_ns=2230000") == std::string::npos ||
+        expected.find("cpu_exposed_ms=1.230") == std::string::npos ||
+        expected.find("cpu_exposed_ms=2.230") == std::string::npos ||
+        expected.find("cpu_service{requests=2") == std::string::npos ||
+        expected.find("begin=3 end=5 retained=2 omitted=0 answered=2 aborted=1") == std::string::npos ||
+        expected.find("admission_warmup{ticks=3031") == std::string::npos)
+        fail("expected tier deltas before failure injection");
+    const auto empty = control.report();
+
+    auto check = [&](bool fail_read, const char* error) {
+        auto retry = t;
+        int reads = 0;
+        bool threw = false;
+        {
+            struct RestoreLocale {
+                std::locale before;
+                ~RestoreLocale() { std::locale::global(before); }
+            } locale;
+            if (!fail_read) std::locale::global(std::locale(locale.before, new FailReportFormat));
+            try {
+                retry.report(&reads, fail_read);
+            } catch (const std::runtime_error& ex) {
+                threw = std::strcmp(ex.what(), error) == 0;
+            }
+        }
+        if (!threw || reads != 2 || retry.report() != expected || retry.report() != empty)
+            fail(error + std::string(": report retry lost or duplicated a delta"));
+        else ok(error + std::string(": retry preserved both GPU stages, CPU counters and admission baselines"));
+    };
+    check(true, "stage 1 readback failure");
+    check(false, "tier report formatting failure");
+}
+
+void test_phase_report(const ReportFixture& report, const fnx::ds41::PoolPhaseSnapshot& begin,
+                       const fnx::ds41::PoolPhaseSnapshot& prefill) {
+    using namespace fnx::ds41;
+    const auto legacy = report;
+    const auto full = [](ReportFixture r) { return r.report(nullptr, false, false); };
+    const auto delta = [](ReportFixture r) { return r.report(); };
+    const auto format = [&](const PoolPhaseSnapshot& end, bool fail_format = false) {
+        std::ostringstream o;
+        o.exceptions(std::ios::badbit | std::ios::failbit);
+        if (fail_format) o.imbue(std::locale(o.getloc(), new FailReportFormat));
+        write_pool_phase(o, "prefill", begin, prefill);
+        write_pool_phase(o, "decode", prefill, end);
+        return o.str();
+    };
+    const auto end = report.phase();
+    const auto expected = format(end);
+    if (expected.find("phase=prefill scope=service_epoch epoch_begin=0 epoch_end=0 status=ok capacity=2 begin=0 end=1"
+                      " retained=1 omitted=0 retention=complete answered=1 aborted=0") == std::string::npos ||
+        expected.find("phase=prefill scope=engine stage=0 status=ok calls=7") == std::string::npos ||
+        expected.find("phase=decode scope=service_epoch epoch_begin=0 epoch_end=0 status=ok capacity=2 begin=1 end=5"
+                      " retained=2 omitted=2 retention=overwritten answered=4 aborted=2") == std::string::npos ||
+        expected.find("phase=decode scope=engine stage=0 status=ok calls=11") == std::string::npos ||
+        expected.find("phase=decode scope=engine stage=1 status=ok calls=3031") == std::string::npos ||
+        format(begin).find("phase=decode scope=service_epoch epoch_begin=0 epoch_end=0 status=counter_overflow") == std::string::npos ||
+        format(prefill).find("retained=0 omitted=0 retention=zero answered=0 aborted=0") == std::string::npos)
+        fail("phase deltas, retention and counter overflow");
+
+    for (bool read_fault : {false, true}) {
+        std::string published;
+        try {
+            published = format(report.phase(read_fault), !read_fault);
+        } catch (const std::runtime_error& ex) {
+            const char* expected_error = read_fault ? "phase readback failure" : "tier report formatting failure";
+            if (std::strcmp(ex.what(), expected_error)) throw;
+        }
+        if (!published.empty() || format(report.phase()) != expected || full(report) != full(legacy) || delta(report) != delta(legacy))
+            fail("phase report fault advanced a baseline or published partial output");
+    }
+    if (!fails) ok("phase boundaries, ring overwrite, readback and formatting retry, independent full and delta tier reports");
+}
+
+void test_service_trace(int node) {
+    const ExpertShape shape{128, 64, 128, 8, true, Act::SWIGLU};
+    const Model model = make_model("service trace", shape, 10.0f, 2, 3, 47);
+    const auto arena = make_arena(model, {node});
+    PoolOpts po;
+    po.threads = 1;
+    po.gu_split = 1;
+    po.dn_rows = 64;
+    CpuPool pool(*arena, po);
+    const MbLayout layout{shape.k_in, shape.n_out, 1, 8, 8};
+    SvcOpts so;
+    so.lim = {model.lim};
+    Rng r(49);
+    const TB small = make_batch(model, r, 0, 1, {1}, "width 1");
+    const TB wide = make_batch(model, r, 0, 6, {6, 2}, "width 6");
+    const TB other = make_batch(model, r, 1, 3, {2}, "layer 1");
+    const auto dispatch = [&](const FakeDevice& dev, uint32_t seq, const TB& b) {
+        std::string why;
+        if (!call_ok(dev, seq, model, *arena, b, reference(model, *arena, b), why))
+            throw std::runtime_error("service trace " + why);
+    };
+    {
+        Mem m(layout.bytes());
+        MbService svc(pool, {{m.p, layout}}, so);
+        dispatch({layout, m.p}, 64, small);
+        svc.stop();
+        const auto off = svc.trace_since(0);
+        const auto cursor = svc.trace_cursor();
+        if (off.capacity || off.end || !off.calls.empty() || off.stats.requests != 1 ||
+            cursor.capacity || cursor.oldest || cursor.end || cursor.stats.requests != 1) fail("service trace default off");
+        else ok("service trace default off, mailbox answer bit for bit");
+    }
+    for (const bool idle : {false, true}) {   // a callback that throws, once the answer is out or between two requests: the card keeps what it got
+        Mem m(layout.bytes());
+        SvcOpts bad = so;
+        std::atomic<int> asked{0};
+        const auto thrower = [&] { ++asked, throw std::runtime_error("no memory for a guess (a test)"); };
+        if (idle) bad.idle = thrower;
+        else bad.after = [&](uint32_t, int, const MbEnt*, int) { thrower(); };
+        MbService svc(pool, {{m.p, layout}}, bad);
+        const FakeDevice dev{layout, m.p};
+        dispatch(dev, 64, small);
+        for (int w = 0; w < 2000 && !asked; ++w) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        const auto* a = layout.resp(m.p, 0);
+        const bool kept = __atomic_load_n(&a->seq, __ATOMIC_ACQUIRE) == 64 && a->err == MB_OK;
+        dispatch(dev, 128, wide);
+        svc.stop();
+        const auto stats = svc.stats();
+        if (!kept || asked != 1 || stats.requests != 2 || stats.aborted) fail(std::string("a service whose callback throws ") + (idle ? "between requests" : "after an answer"));
+        else ok(std::string("a callback that throws ") + (idle ? "between requests" : "after an answer") + ": the answers stand, the next request is served");
+    }
+    // A request that waits for the pool while the service is stopped, or the calls in flight are given up, is refused with that reason and not computed. Each
+    // step waits until the one before it has happened, not for a time a busy machine could outlast: the service has the request and asks for the pool; then
+    // it is told; only then does the pool come free. NEVER ends the wait for what does not come at all.
+    constexpr uint64_t NEVER = 60000000000ull;
+    const auto comes = [&](auto&& it) {
+        for (const uint64_t t0 = now_ns(); !it(); std::this_thread::yield())
+            if (now_ns() - t0 > NEVER) return false;
+        return true;
+    };
+    for (const bool stop : {true, false}) {
+        Mem m(layout.bytes());
+        MbService svc(pool, {{m.p, layout}}, so);
+        const FakeDevice dev{layout, m.p};
+        const uint32_t reason = stop ? uint32_t(MB_ERR_STOP) : 77;   // (77: none that the service would give by itself)
+        std::thread stopper;
+        bool asked = false, told = true;
+        {
+            const auto held = pool.turn();
+            dev.publish(64, small.layer, small.T, small.xq.data(), small.ent.data(), (int) small.ent.size());   // (its answer needs the pool: no waiting for it here)
+            asked = comes([&] { return pool.waiting() > 0; });
+            if (stop) {
+                stopper = std::thread([&] { svc.stop(); });
+                told = comes([&] { return svc.stopping(); });
+            } else svc.abort_pending(reason);
+        }   // (whatever came of it, the pool is free before anybody waits for the service: its thread may stand in line for it)
+        uint32_t err = 0;
+        const auto got = dev.wait(64, NEVER, now_ns, &err);
+        const std::string what = std::string("a request that waits for the pool as ") + (stop ? "the service stops" : "the calls in flight are given up");
+        if (!asked || !told || got == FakeDevice::TIMEOUT) {   // (a service that does not go on will not end either: nobody waits for its thread)
+            fail(what + (!asked ? " never asked for it" : !told ? ": the service was never told" : " was never answered"));
+            std::fflush(stdout), std::_Exit(1);
+        }
+        if (stop) stopper.join();   // (it has answered, and has nothing left to wait for)
+        if (got == FakeDevice::ABORTED && err == reason) ok(what + ": refused, with the reason");
+        else fail(what + (got == FakeDevice::DONE ? " was computed all the same" : " was refused with reason " + std::to_string(err)));
+    }
+    so.trace_calls = 2;
+    Mem m0(layout.bytes()), m1(layout.bytes());
+    const FakeDevice d0{layout, m0.p}, d1{layout, m1.p};
+    auto svc = std::make_unique<MbService>(pool, std::vector<MbService::Box>{{m0.p, layout}, {m1.p, layout}}, so);
+    ReportFixture report;
+    report.so.trace_calls = so.trace_calls;
+    report.service = svc.get();
+    const auto begin = report.phase();
+    dispatch(d0, 64, small);
+    report.counters[0][report.layer_stats + fnx::tier::S_CALLS] = 7;
+    const auto prefill = report.phase();
+    const auto first = svc->trace_since(0);   // the mailbox answer already makes its record visible
+    if (first.end != 1 || first.calls.size() != 1 || first.calls[0].box != 0 || first.calls[0].seq != 64 ||
+        first.calls[0].jobs != 6) fail("service trace first dispatch");
+    dispatch(d1, 64, wide);   // same seq and slot, another box
+    dispatch(d0, 129, other);
+    d0.self_answer(193);
+    d1.publish(128, 2, small.T, small.xq.data(), small.ent.data(), 1);   // bad layer, no dispatch
+    uint32_t err = 0;
+    if (d1.wait(128, 5000000000ull, now_ns, &err) != FakeDevice::ABORTED || err != MB_ERR_LAYER)
+        fail("service trace expected layer refusal");
+    const auto total = svc->trace_since(0);
+    const auto delta = svc->trace_since(first.end);
+    if (total.first != 1 || total.end != 3 || total.calls.size() != 2 || total.capacity != 2 || delta.first != 1 ||
+        delta.end != 3 || delta.calls.size() != 2 || total.stats.requests != 3 || total.stats.aborted != 1 ||
+        total.stats.entries != 4 || total.stats.rows != 11) fail("service trace bounded counts");
+    if (total.calls.size() == 2) {
+        const auto& a = total.calls[0];
+        const auto& b = total.calls[1];
+        if (a.box != 1 || a.seq != 64 || a.slot != 0 || a.layer != 0 || a.width != 6 || a.cold_entries != 2 ||
+            a.expert_rows != 8 || a.jobs != 15 || b.box != 0 || b.seq != 129 || b.slot != 1 || b.layer != 1 ||
+            b.width != 3 || b.cold_entries != 1 || b.expert_rows != 2 || b.jobs != 8)
+            fail("service trace copied request identity or job counts");
+    }
+    for (const auto& c : total.calls)
+        if (!std::isfinite(c.dispatch_us) || !std::isfinite(c.mailbox_us) || c.dispatch_us < 0 || c.dispatch_us > c.mailbox_us)
+            fail("service trace dispatch duration outside mailbox duration");
+    std::puts(total.report(0, 0, {}).c_str());
+    std::puts(delta.report(0, first.end, first.stats).c_str());
+    if (!fails) ok("service trace two mailboxes, dispatch and refusal counts, duration bounds, ring loss and delta");
+    report.report();
+    dispatch(d0, 256, wide);
+    dispatch(d1, 257, other);
+    d0.publish(258, 2, small.T, small.xq.data(), small.ent.data(), 1);
+    if (d0.wait(258, 5000000000ull, now_ns, &err) != FakeDevice::ABORTED || err != MB_ERR_LAYER)
+        fail("report retry expected layer refusal");
+    test_report_retry(report);
+    report.counters[0][report.layer_stats + fnx::tier::S_CALLS] = prefill.stage[0][fnx::tier::S_CALLS] + 11;
+    report.counters[1][report.layer_stats + fnx::tier::S_CALLS] = prefill.stage[1][fnx::tier::S_CALLS] + FailReportFormat::tick_count;
+    test_phase_report(report, begin, prefill);
+
+    // A Model keeps its pool. A fresh Engine attaches fresh GPU counters and a new service epoch.
+    const auto old = report.phase();
+    svc.reset();
+    std::memset(m0.p, 0, layout.bytes());
+    std::memset(m1.p, 0, layout.bytes());
+    svc = std::make_unique<MbService>(pool, std::vector<MbService::Box>{{m0.p, layout}, {m1.p, layout}}, so);
+    report = ReportFixture{};
+    report.service = svc.get();
+    report.trace_epoch = 1;
+    const auto fresh = report.phase();
+    dispatch(d0, 64, small);
+    report.counters[0][report.layer_stats + fnx::tier::S_CALLS] = 5;
+    std::ostringstream arms;
+    fnx::ds41::write_pool_phase(arms, "decode", old, fresh);
+    fnx::ds41::write_pool_phase(arms, "prefill", fresh, report.phase());
+    const auto lines = arms.str();
+    if (lines.find("epoch_begin=0 epoch_end=1 status=epoch_changed queue_us=unavailable") == std::string::npos ||
+        lines.find("scope=engine stage=0 status=counter_overflow") == std::string::npos ||
+        lines.find("epoch_begin=1 epoch_end=1 status=ok capacity=2 begin=0 end=1 retained=1 omitted=0 retention=complete answered=1") ==
+            std::string::npos || lines.find("phase=prefill scope=engine stage=0 status=ok calls=5") == std::string::npos)
+        fail("phase snapshot carried counters across fresh Engine epochs");
+    else ok("fresh Engine phase counters rebase in the same Model pool");
 }
 
 void test_mailbox(const Model& M, NumaArena& A, const std::vector<TB>& bs, const std::vector<Out>& want) {
@@ -785,7 +1640,7 @@ void test_mailbox(const Model& M, NumaArena& A, const std::vector<TB>& bs, const
         };
         expect_abort("layer past the arena's", MB_ERR_LAYER, [&](TB&, int& l, int&, int&) { l = A.layers(); });
         expect_abort("0 rows", MB_ERR_ROWS, [&](TB&, int&, int& t, int&) { t = 0; });
-        expect_abort("17 rows", MB_ERR_ROWS, [&](TB&, int&, int& t, int&) { t = 17; });
+        expect_abort("past MB_ROWS", MB_ERR_ROWS, [&](TB&, int&, int& t, int&) { t = MB_ROWS+1; });
         expect_abort("more entries than the slot holds", MB_ERR_NENT, [&](TB&, int&, int&, int& ne) { ne = L.max_ent + 1; });
         expect_abort("expert id past the layer's", MB_ERR_EXPERT, [&](TB& b, int&, int&, int&) { b.ent[0].expert = M.s.nexp; });
         expect_abort("one expert twice", MB_ERR_EXPERT, [&](TB& b, int&, int&, int&) { b.ent[1].expert = b.ent[0].expert; });
@@ -797,7 +1652,7 @@ void test_mailbox(const Model& M, NumaArena& A, const std::vector<TB>& bs, const
                 }
         });
         expect_abort("an entry of 0 rows", MB_ERR_ENTRY, [&](TB& b, int&, int&, int&) { b.ent[0].n = 0; });
-        expect_abort("an entry of 17 rows", MB_ERR_ENTRY, [&](TB& b, int&, int&, int&) { b.ent[0].n = 17; });
+        expect_abort("an entry past MB_ENT_ROWS", MB_ERR_ENTRY, [&](TB& b, int&, int&, int&) { b.ent[0].n = MB_ENT_ROWS+1; });
         expect_abort("a row past the window's", MB_ERR_ENTRY, [&](TB& b, int&, int&, int&) { b.ent[0].row[0] = (uint8_t) b.T; });
         expect_abort("a row twice", MB_ERR_ENTRY, [&](TB& b, int&, int&, int&) {
             b.ent[0].n = 2;
@@ -846,6 +1701,52 @@ void test_mailbox(const Model& M, NumaArena& A, const std::vector<TB>& bs, const
         if (w != FakeDevice::DONE) fail(tag + ": held service let go: the call was not answered");
         else ok(tag + ": held service: the card timed out, then the late answer came once the service was let go");
     }
+    {   // a card that gave up on a call republishes its slot while the service may still be computing the abandoned one:
+        // its body is overwritten (16 rows an entry, every one past any window, the q8 bytes 0x7f) and the slot's next
+        // call published. The service computes only the copy it made, so the new call comes back bit for bit at every
+        // point of the race and the thread goes on serving (what used to read and write out of bounds here)
+        Mem mm(L.bytes());
+        MbService svc(pool, {{mm.p, L}}, so);
+        const FakeDevice dev{L, mm.p};
+        const TB& big = bs[3];   // 16 rows, 6 experts: the longest computation a request can ask for
+        const TB& nxt = bs[1];
+        int bad = 0, served = 0;
+        for (int rep = 0; rep < 4 && !bad; ++rep) {
+            const uint32_t sa = 96 + 16 * (uint32_t) rep;   // a call and its successor share slot sa % slots
+            svc.hold(true);
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+            dev.publish(sa, big.layer, big.T, big.xq.data(), big.ent.data(), (int) big.ent.size());
+            svc.hold(false);
+            std::this_thread::sleep_for(std::chrono::microseconds(300 * rep * rep));   // before, during and after its copy
+            MbReqHead* r = L.req(mm.p, L.slot_of(sa));
+            MbEnt* E = L.ent(r);
+            for (int i = 0; i < L.max_ent; ++i) {
+                E[i].expert = i;
+                E[i].n = MB_ENT_ROWS;
+                for (int k = 0; k < MB_ENT_ROWS; ++k) E[i].row[k] = 255, E[i].w[k] = 3.0f;
+            }
+            std::memset(L.q8(r), 0x7f, (size_t) MB_ROWS * L.q8_row());
+            r->nrows = MB_ROWS;
+            r->nent = (uint16_t) L.max_ent;
+            const uint32_t sb = sa + 8;
+            dev.publish(sb, nxt.layer, nxt.T, nxt.xq.data(), nxt.ent.data(), (int) nxt.ent.size());
+            std::string why;
+            if (!answer_ok(dev, sb, M, A, nxt, want[1], why)) {
+                if (bad++ < 3)
+                    fail(tag + ", a slot republished while its call was in flight (try " + std::to_string(rep) + "): " + why);
+                continue;
+            }
+            ++served;
+        }
+        if (!bad) {
+            std::string why;
+            if (!call_ok(dev, 96 + 16 * 4 + 8, M, A, bs[2], want[2], why))
+                fail(tag + ", the call after a republished slot: " + why);
+            else
+                ok(tag + ": an abandoned call's slot rewritten with garbage and its next call published, " + std::to_string(served) +
+                       " times bit for bit; the service went on serving");
+        }
+    }
     {   // stopped and aborted with calls pending: the card sees seq ^ MB_ABORT, not its limit
         const TB& g = bs[0];
         Mem mm(L.bytes());
@@ -878,6 +1779,249 @@ void test_mailbox(const Model& M, NumaArena& A, const std::vector<TB>& bs, const
     }
 }
 
+// MB_ERR_POOL, the one refusal the request itself cannot cause: another thread holds run(). The service answers the
+// card with the reason instead of letting it wait, and gives the pool back (a second service over the same pool is the
+// way WP6 could reach this by accident; src/cpu_pool.hpp refuses that at the constructor now, so the hog here is a
+// caller thread)
+// Several windows' batches of one layer as one run: each window's rows against its own batch's
+// reference, bit for bit, whatever it is computed with. The same batch many times over gives an expert more rows than the
+// kernels take at once.
+void test_joint(const Model& M, NumaArena& A, const std::vector<TB>& bs, const std::vector<Out>& want, int rounds) {
+    const std::string tag = std::string(M.name) + ", " + std::to_string(A.parts()) + " part(s), windows together";
+    constexpr int K = 16;
+    const size_t no = (size_t) M.s.n_out, qr = (size_t) M.s.kb() * 36;
+    PoolOpts po;
+    po.threads = 5;
+    po.spin_us = 2000;
+    constexpr int LONG = 100;   // the second round's: a chunk of a bulk read's, most without an entry
+    po.max_batches = LONG;
+    po.max_rows = K * MB_ROWS * 6;
+    po.mix = 2, po.pf = 2048;
+    CpuPool pool(A, po);
+    Rng r(991);
+    Out none;   // a window with no cold expert
+    none.v.assign((size_t) A.parts() * MB_ROWS * no, 0.0f);
+    // the windows of a round: batches of one layer, some of them empty
+    const auto draw = [&](int round, int* k) {
+        std::vector<int> pick;
+        const int layer = bs[(size_t) r.below((int) bs.size())].layer;
+        *k = round == 0 ? K : round == 1 ? LONG : 1 + r.below(K);
+        while ((int) pick.size() < *k) {
+            const int i = r.below((int) bs.size() + 1);
+            if (i == (int) bs.size() || (round == 1 && pick.size() % 9)) pick.push_back(-1);
+            else if (bs[(size_t) i].layer == layer) pick.push_back(i);
+        }
+        return std::make_pair(layer, pick);
+    };
+    int windows = 0, most = 0;
+    for (int round = 0; round < rounds; ++round) {
+        int k = 0;
+        const auto [layer, pick] = draw(round, &k);
+        std::vector<Batch> b((size_t) k);
+        std::vector<Out> got((size_t) k);
+        std::vector<uint32_t> masks((size_t) k);
+        std::map<int, int> rows;   // a distinct expert's
+        for (int i = 0; i < k; ++i) {
+            const TB* t = pick[(size_t) i] < 0 ? nullptr : &bs[(size_t) pick[(size_t) i]];
+            got[(size_t) i].v.resize(none.v.size());
+            for (float& v : got[(size_t) i].v) std::memcpy(&v, &SENTINEL, 4);
+            Batch& w = b[(size_t) i];
+            w.layer = layer, w.lim = M.lim, w.nrows = t ? t->T : 3, w.nent = t ? (int) t->ent.size() : 0;
+            if (t) w.xq = t->xq.data(), w.ent = t->ent.data(), w.slot = t->slot.data();
+            w.xq_row = qr;
+            for (int p = 0; p < A.parts(); ++p) w.out[p] = got[(size_t) i].v.data() + (size_t) p * MB_ROWS * no;
+            w.out_stride = no;
+            if (t) for (const MbEnt& e : t->ent) most = std::max(most, rows[e.expert] += e.n);
+        }
+        CpuPool::Last last;
+        pool.run(b.data(), k, masks.data(), &last);
+        for (int i = 0; i < k; ++i) {
+            std::string why;
+            got[(size_t) i].mask = masks[(size_t) i];
+            if (!compare(got[(size_t) i], pick[(size_t) i] < 0 ? none : want[(size_t) pick[(size_t) i]], A.parts(), no, why))
+                return fail(tag + ": round " + std::to_string(round) + ", window " + std::to_string(i) + " of " + std::to_string(k) + ": " + why);
+        }
+        if (last.experts != (int) rows.size()) return fail(tag + ": " + std::to_string(last.experts) + " experts read, " + std::to_string(rows.size()) + " asked for");
+        windows += k;
+    }
+    ok(tag + ": " + std::to_string(windows) + " windows in " + std::to_string(rounds) + " runs bit for bit, up to " + std::to_string(most) + " rows an expert");
+}
+
+// Turns on the pool: one that goes first waits for the one who has it and for nobody after, however quickly that one asks again.
+void test_turns(NumaArena& A) {
+    PoolOpts po;
+    po.threads = 1;
+    CpuPool pool(A, po);
+    std::atomic<bool> stop{false};
+    std::atomic<long> taken{0};
+    std::thread busy([&] {
+        while (!stop) {
+            const auto t = pool.turn();
+            ++taken;
+            std::this_thread::sleep_for(std::chrono::microseconds(300));
+        }
+    });
+    while (!taken) std::this_thread::yield();
+    long most = 0;
+    for (int i = 0; i < 50; ++i) {
+        std::this_thread::sleep_for(std::chrono::microseconds(500));
+        const long before = taken;
+        const auto t = pool.turn(true);
+        most = std::max(most, taken - before);
+    }
+    const long then = taken;
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    const bool on = taken > then;
+    stop = true;
+    busy.join();
+    if (most > 1 || !on) return fail("a turn that goes first waited for " + std::to_string(most) + " others" + (on ? "" : ", and the other never had another"));
+    ok("turns on the pool: 50 that go first, each after one other at most");
+}
+
+void test_pool_busy(const Model& M, NumaArena& A, const std::vector<TB>& bs, const std::vector<Out>& want) {
+    const size_t no = (size_t) M.s.n_out;
+    const std::string tag = std::string(M.name) + ", the pool held busy";
+    PoolOpts po;
+    po.threads = 4;
+    po.spin_us = 2000;
+    CpuPool pool(A, po);
+    MbLayout L;
+    L.k_in = M.s.k_in;
+    L.n_out = M.s.n_out;
+    L.parts = A.parts();
+    L.max_ent = 64;
+    L.slots = 8;
+    SvcOpts so;
+    so.lim = {M.lim};
+    so.idle_us = 20000;
+    so.nap_us = 20;
+    Mem mm(L.bytes());
+    MbService svc(pool, {{mm.p, L}}, so);
+    const FakeDevice dev{L, mm.p};
+    // the hog: a caller thread holding run() batch after batch, its own buffers reused every time. A batch of eight
+    // experts keeps run() held for milliseconds, which is what the card's request then finds
+    const TB& hogb = bs[4];
+    const TB& req = bs[1];
+    Out hout;
+    hout.v.assign((size_t) pool.parts() * MB_ROWS * no, 0.0f);
+    Batch bt{};
+    bt.layer = hogb.layer;
+    bt.nrows = hogb.T;
+    bt.xq = hogb.xq.data();
+    bt.xq_row = (size_t) M.s.kb() * 36;
+    bt.ent = hogb.ent.data();
+    bt.slot = hogb.slot.data();
+    bt.nent = (int) hogb.ent.size();
+    bt.lim = M.lim;
+    for (int p = 0; p < pool.parts(); ++p) bt.out[p] = hout.v.data() + (size_t) p * MB_ROWS * no;
+    bt.out_stride = no;
+    std::atomic<bool> stop_hog{false};
+    long hogs = 0, tries = 0;
+    std::thread hog([&] {
+        while (!stop_hog.load(std::memory_order_relaxed))
+            try {
+                pool.run(bt);
+                ++hogs;
+            } catch (const std::logic_error&) {   // the service won the pool this time: try again
+                ++tries;
+            }
+    });
+    int pool_errs = 0, answered = 0, other = 0;
+    for (uint32_t seq = 128; seq < 160; ++seq) {   // slots 0 .. 7, four times over, each answer read before the next
+        dev.publish(seq, req.layer, req.T, req.xq.data(), req.ent.data(), (int) req.ent.size());
+        uint32_t err = 0;
+        const FakeDevice::Wait w = dev.wait(seq, 5000000000ull, now_ns, &err);
+        if (w == FakeDevice::ABORTED && err == MB_ERR_POOL) ++pool_errs;
+        else if (w == FakeDevice::DONE) ++answered;
+        else if (++other <= 3)
+            fail(tag + ": seq " + std::to_string(seq) + ": " + (w == FakeDevice::TIMEOUT ? "timed out" : "aborted with err " + std::to_string(err)));
+    }
+    stop_hog.store(true);
+    hog.join();
+    tries += hogs;
+    if (!pool_errs)
+        fail(tag + ": all " + std::to_string(answered) + " calls found the pool free: MB_ERR_POOL never reached the card");
+    else {
+        std::string why;
+        if (!call_ok(dev, 160, M, A, bs[0], want[0], why)) fail(tag + ", the call after the pool came free: " + why);
+        else
+            ok(tag + ": " + std::to_string(pool_errs) + " of 32 calls answered MB_ERR_POOL while another thread held run() (its " +
+               std::to_string(tries) + " batches ran or found the service there); the next call computed bit for bit");
+    }
+}
+
+// The two refusals that are the pool's own rather than the request's: a second mailbox service over it (its thread would
+// only ever find run() busy, so MB_ERR_POOL at random where one message says the same thing), and a request whose
+// counts are all legal but whose entry rows go past PoolOpts::max_rows (MB_ERR_LIMIT, so a card can tell "too big for
+// this pool" from "more entries than the slot holds")
+void test_pool_refuse(const Model& M, NumaArena& A, const std::vector<TB>& bs, const std::vector<Out>& want) {
+    const std::string tag = std::string(M.name) + ", the pool's own refusals";
+    PoolOpts po;
+    po.threads = 4;
+    po.spin_us = 2000;
+    CpuPool pool(A, po);
+    MbLayout L;
+    L.k_in = M.s.k_in;
+    L.n_out = M.s.n_out;
+    L.parts = A.parts();
+    L.max_ent = 64;
+    L.slots = 8;
+    SvcOpts so;
+    so.lim = {M.lim};
+    so.idle_us = 20000;
+    so.nap_us = 20;
+    Mem mm(L.bytes());
+    MbService svc(pool, {{mm.p, L}}, so);
+    const FakeDevice dev{L, mm.p};
+    {   // a second service over the same pool is refused, and the first keeps serving
+        Mem m2(L.bytes());
+        bool threw = false;
+        std::string msg;
+        try {
+            MbService svc2(pool, {{m2.p, L}}, so);
+        } catch (const std::exception& e) {
+            threw = true;
+            msg = e.what();
+        }
+        if (!threw)
+            fail(tag + ": a second service over one pool was accepted (its thread would answer MB_ERR_POOL at random)");
+        else if (msg.find("service") == std::string::npos)
+            fail(tag + ": the second service was refused for something else: " + msg);
+        std::string why;
+        if (!call_ok(dev, 64, M, A, bs[0], want[0], why))
+            fail(tag + ", the first service after the refusal: " + why);
+        else if (threw)
+            ok(tag + ": a second service over the same pool is refused (" + msg + "), the first keeps serving");
+    }
+    {   // entry rows past the pool's own limit: its reason, and the same batch fits a pool with room
+        PoolOpts tight;
+        tight.threads = 4;
+        tight.spin_us = 2000;
+        tight.max_rows = 4;
+        CpuPool small(A, tight);
+        Mem ms(L.bytes());
+        MbService s2(small, {{ms.p, L}}, so);
+        const FakeDevice d2{L, ms.p};
+        const TB& big = bs[3];
+        int rows = 0;
+        for (const MbEnt& e : big.ent) rows += e.n;
+        d2.publish(64, big.layer, big.T, big.xq.data(), big.ent.data(), (int) big.ent.size());
+        uint32_t err = 0;
+        const FakeDevice::Wait w = d2.wait(64, 5000000000ull, now_ns, &err);
+        if (w != FakeDevice::ABORTED || err != MB_ERR_LIMIT)
+            fail(tag + ": " + std::to_string(rows) + " entry rows on a pool of max_rows 4: " +
+                 (w == FakeDevice::DONE ? "computed anyway" : w == FakeDevice::TIMEOUT ? "timed out" : "err " + std::to_string(err)) +
+                 ", want MB_ERR_LIMIT");
+        else {
+            std::string why;
+            if (!call_ok(dev, 72, M, A, big, want[3], why)) fail(tag + ", the same batch on a pool with room: " + why);
+            else
+                ok(tag + ": " + std::to_string(rows) +
+                   " entry rows refused MB_ERR_LIMIT by a pool of max_rows 4, the same batch served bit for bit by one with room");
+        }
+    }
+}
+
 void test_calibration(NumaArena& A, float lim) {
     PoolOpts po;
     po.threads = 4;
@@ -898,8 +2042,6 @@ void test_calibration(NumaArena& A, float lim) {
 }  // namespace
 
 int main(int argc, char** argv) {
-    (void) argc;
-    (void) argv;
     // a hang (a lost wake, a job never claimed) fails the test rather than holding the shared build lock: the whole
     // test takes about a minute on a busy box
     std::thread([] {
@@ -917,6 +2059,28 @@ int main(int argc, char** argv) {
         std::printf("\n");
         const int node = topo.nodes[0];
         if (!topo.mem_ok(node)) throw std::runtime_error("the process may not take memory from its CPUs' node");
+        test_part_cores();
+        if (argc == 2 && std::strcmp(argv[1], "--service-trace") == 0) {
+            test_service_trace(node);
+            return fails ? 1 : 0;
+        }
+        if (argc == 2 && std::strcmp(argv[1], "--pack8") == 0) {
+            test_pack8(node, ExpertShape{5120, 2304, 5120, 384});
+            return fails ? 1 : 0;
+        }
+        if (argc == 2 && std::strcmp(argv[1], "--warm") == 0) {
+            test_guess();
+            const Model m = make_model("DeepSeek 5120-2304-5120", ExpertShape{5120, 2304, 5120, 384}, 10.0f, 2, 8, 11);
+            const auto bs = batches(m, 21);
+            const auto A = make_arena(m, std::vector<int>(2, node));
+            std::vector<Out> want;
+            for (const TB& b : bs) want.push_back(reference(m, *A, b));
+            test_warm(m, *A, bs, want, 150);
+            test_joint(m, *A, bs, want, 40);
+            return fails ? 1 : 0;
+        }
+        test_paced_touch(node);
+        if (argc == 2 && std::strcmp(argv[1], "--paced-touch") == 0) return fails ? 1 : 0;
         test_kernels();
 
         ExpertShape ds;
@@ -926,6 +2090,7 @@ int main(int argc, char** argv) {
         ds.nexp = 384;
         ds.gated = true;
         ds.act = Act::SWIGLU;
+        test_pack8(node, ds);
         ExpertShape nano;
         nano.k_in = 768;
         nano.ff = 4096;
@@ -950,7 +2115,12 @@ int main(int argc, char** argv) {
                 for (const TB& b : bs) want.push_back(reference(*M, *A, b));
                 const std::vector<int> th = parts == 1 ? std::vector<int>{1, 2, 4, 8, 18} : std::vector<int>{1, 2, 4, 9};
                 test_batches(*M, *A, bs, want, th);
-                if (M == &mnano && parts == 2) test_back_to_back(*M, *A, bs, want);
+                test_pool_cpus(*M, *A, bs, want);   // PoolOpts::cpus and caller_cpu, the knobs WP6 pins by hand
+                if (parts == 2)   // DeepSeek's too: its job counts are ~10x Nano's, so a far wider stall for the handoff race
+                    test_back_to_back(*M, *A, bs, want, M == &mds ? 200 : 600);
+                if (parts == 2) test_warm(*M, *A, bs, want, M == &mds ? 100 : 300);
+                test_joint(*M, *A, bs, want, M == &mds ? 20 : 100);
+                if (M == &mds) test_turns(*A);
                 if (parts == 2) {
                     std::vector<Out> got;
                     {
@@ -965,6 +2135,8 @@ int main(int argc, char** argv) {
                     }
                     test_tolerance(*M, *A, bs, got, 0.03, 0.02);
                     test_mailbox(*M, *A, bs, want);
+                    test_pool_busy(*M, *A, bs, want);   // MB_ERR_POOL and the pool's claim coming back
+                    test_pool_refuse(*M, *A, bs, want);   // a second service over one pool; entry rows past max_rows
                 }
                 if (M == &mnano && parts == 1) test_calibration(*A, M->lim);
             }

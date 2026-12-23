@@ -90,6 +90,7 @@ struct Session {
     size_t checkpoint=0, cloned_at=0; const Session* cloned=nullptr;   // its last one; where a clone into this one landed, and whose it is
     void clone_from(const Session& from,size_t upto) { e.idle("clone"); cloned=&from; cloned_at=upto; e.histories[id].assign(e.histories[from.id].begin(),e.histories[from.id].begin()+(long)upto); }
     size_t checkpoint_within(size_t n) const { return checkpoint<=n ? checkpoint : 0; }
+    size_t reusable(size_t shared,size_t) const { return shared; }   // (no read of a lane fails here)
     CacheStats cache_stats() const { return {}; }
     std::vector<int> prompt; int held=0;   // held: the tail a read leaves to the first window (FNX_READ_TAIL)
     std::vector<int> unread() const { return std::vector<int>(prompt.end()-1-held,prompt.end()); }
@@ -118,7 +119,8 @@ struct BatchDecoder {
     struct Pending { int ticket; std::vector<BatchLane*> lanes; };
     struct Emitted { int n; bool eos; };
     static void fit(const std::vector<BatchLane*>&) {}
-    Pending launch(const std::vector<BatchLane*>& lanes) {
+    void join(BatchLane& l,int id,const Sampling& s,const std::mt19937_64& rng,std::vector<int> ctx,int) { l.start(id,s,rng,std::move(ctx)); }
+    Pending launch(const std::vector<BatchLane*>& lanes,const std::vector<int>& ={}) {
         if(e.tickets.size()==2) throw std::runtime_error("too many pending groups");
         int id=++e.serial; e.tickets.push_back(id); return {id,lanes};
     }

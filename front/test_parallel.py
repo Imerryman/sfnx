@@ -5,6 +5,7 @@ real StrataEngine and Service, so the server's side is tested without a GPU: req
 wait for a slot, /metrics shows the slots, each request's history row is its own, and a conversation's next turn
 goes back to the slot that holds it."""
 import json
+import random
 import sys
 import tempfile
 import threading
@@ -16,16 +17,19 @@ from pathlib import Path
 from unittest import mock
 
 from front.frontend import ChatTemplate
-from front.server import PARALLEL_MAX, ByteTokenizer, ConvCacheLog, Service, StrataEngine, engine_args, parallel_args, serve
+from front.server import (PARALLEL_MAX, ByteTokenizer, ConvCacheLog, Service, StrataEngine, engine_args, ids_text,
+                          parallel_args, serve)
 
 # The fake engine: one token every STEP seconds per active slot (a "window" serves every active slot at once);
-# GEN (solo) streams T lines; BGEN reads the prompt (one T line, DONE), answers BADM and continues in the slot.
+# GEN (solo) streams T lines; BGEN reads the prompt (one T line, DONE), answers BADM and continues in the slot. With --joined the
+# admission brings no token: the first one comes with the slot's others (FNX_DS41_DRAFT_FIRST).
 # Every reply is the bytes of "ok, done." then <|im_end|> (ByteTokenizer: 257).
 FAKE_BATCH = r'''import queue, sys, threading, time
 args = sys.argv[1:]
 slots = int(args[args.index("--batch") + 1]) if "--batch" in args else 0
 fit = int(args[args.index("--fit") + 1]) if "--fit" in args else slots
 fail = "--fail-window" in args          # #997: the first window over two slots fails
+joined = "--joined" in args
 
 STEP = 0.02
 CH = 32
@@ -40,7 +44,7 @@ def reader():
     lines.put(None)
 threading.Thread(target=reader, daemon=True).start()
 print("INFO engine=0.1.39" + (f" batch_slots={fit}" if fit >= 2 else "") +
-      (" slot_cache=1" if "--slotcache" in args else "") +
+      (" slot_cache=1" if "--slotcache" in args else "") + (" solo=0" if "--nosolo" in args else "") +
       (" conversation_cache_mib=1024" if "--convcache" in args else ""), flush=True)
 print("READY 4096 stop", flush=True)
 LONG = list(b"LONGREPLY")
@@ -51,12 +55,15 @@ def continued(ids):        # (the whole reply, how much of it the prompt already
     if tag >= 0:
         c = chr(ids[tag + 4])
         R = list("".join(f"{c}{i:02d} " for i in range(40)).encode()) + [257]
+    elif bytes(x & 255 for x in ids).find(b"BRIEFLY") >= 0:     # (its thinking ends by itself, with the template's own mark)
+        R = list(b"hm, hm</think>ok, done.") + [257]
     else:
         R = list(b"ok, " + b"la " * 15 + b"done." if long_one else b"ok, done.") + [257]
     return R, max(k for k in range(len(R)) if k == 0 or ids[-k:] == R[:k])
 def reply(ids):            # the rest of the reply after what the prompt already ends with
     R, k = continued(ids)
     return R[k:]
+number = 0           # the engine's of the last request line
 active = {}          # slot -> [tokens left, max_new, produced]
 stopped = set()      # BSTOPped slots: they end "cancel"
 fired = set()
@@ -75,11 +82,16 @@ def window():        # one batch window: every active slot one token
             fin = 'stop' if t == 257 else 'cancel' if b in stopped else 'length'
             stopped.discard(b)
             print(f"BDONE {b} {produced} {fin} 1.0 0 0 {produced}", flush=True)
+            if "--log-done" in args:
+                log.write(f"BDONE {b} {produced}\n"); log.flush()
             del active[b]
         else:
             active[b] = [left, max_new, produced]
 log = open(args[args.index("--log") + 1], "a") if "--log" in args else None
 PPK = int(args[args.index("--pp-every") + 1]) if "--pp-every" in args else 1
+PACE = float(args[args.index("--pace") + 1]) if "--pace" in args else STEP / 2       # seconds a chunk
+HELD = int(args[args.index("--held") + 1]) if "--held" in args else 0                # every slot holds so many tokens of any prompt,
+kept = {}                                                                            # and what it read of one that gave way
 REUSE = "--reuse" in args     # DONE's reused field as the engine gives it: a continued prompt is all held but its last
 def reused(ids):              # token (the request's own output included), a fresh one the first 3 tokens
     return 0 if not REUSE else len(ids) - 1 if continued(ids)[1] else 3
@@ -106,8 +118,13 @@ while True:
             active[b][1] = 0
             stopped.add(b)
         continue
+    if line.startswith("BGONE "):             # whoever a lane waits for is not coming
+        if log:
+            log.write(line[1:] + "\n"); log.flush()
+        continue
     if line.startswith(("GEN ", "BGEN ")):
         f = line.split()
+        number += 1
         slot = int(f[1]) if f[0] == "BGEN" else None
         max_new = int(f[2] if f[0] == "BGEN" else f[1])
         ids = f[-1].split(",")
@@ -116,7 +133,7 @@ while True:
             continue
         # #1994: the engine's own view of its slots differs: BUSYSLOT is refused once, BUSYALL always
         pbx = bytes(int(x) & 255 for x in ids)
-        if slot is not None and (b"BUSYALL" in pbx or (b"BUSYSLOT" in pbx and "busyslot" not in fired)):
+        if slot is not None and (slot in active or b"BUSYALL" in pbx or (b"BUSYSLOT" in pbx and "busyslot" not in fired)):
             fired.add("busyslot")
             print(f"ERR BGEN: no such free slot (--batch {slots}) or a bad max_new", flush=True)
             if log:
@@ -129,10 +146,13 @@ while True:
         toks = reply(ids)
         stop.clear()
         # the prompt read: CH tokens a chunk, a PP line each; a BYIELD <s> gives way at a chunk boundary
-        given = None
-        for q in range(CH, len(ids) - 1, CH):
+        given, at = None, HELD
+        part = kept.pop(slot, None)
+        if part and ids[:len(part)] == part:
+            at = len(part)
+        for q in range(at + CH, len(ids) - 1, CH):
             time.sleep(PACE)
-            if (q // CH) % PPK:   # --pp-every K: a PP line and a boundary every K chunks
+            if ((q - at) // CH) % PPK:   # --pp-every K: a PP line and a boundary every K chunks
                 continue
             print(f"PP {q} {len(ids)} 1 1", flush=True)
             hush("read")
@@ -159,12 +179,21 @@ while True:
             if active and (q // CH) % 4 == 0:     # the slots decode between the prompt's chunks (as the engine)
                 window()
         if given:
+            if HELD:
+                kept[given[0]] = ids[:given[1]]
             if log:
                 log.write(f"YIELD {given[0]} {given[1]}\n"); log.flush()
-            print(f"YIELDED {given[0]} {given[1]}", flush=True)
+            print(f"YIELDED {given[0]} {given[1]} {number}", flush=True)
             print(f"DONE 0 {len(ids)} 5.0 0.0 cancel 0 0 {reused(ids)}", flush=True)
             if slot is not None:
                 print(f"BADM {slot} 0", flush=True)
+            if b"SQUAT" in pbx:               # ... and the slot has a stream nobody knows of when it comes back (#1994)
+                active[given[0]] = [list(b"z" * 60) + [257], 200, 0]
+            continue
+        if slot is not None and joined and not stop.is_set():
+            print(f"DONE 0 {len(ids)} 5.0 0.0 length 0 0 {reused(ids)}", flush=True)
+            active[slot] = [toks, max_new, 0]
+            print(f"BADM {slot} 1", flush=True)
             continue
         n = 1 if slot is not None else max_new
         out = 0
@@ -214,6 +243,7 @@ class PickSlot(unittest.TestCase):
         e.slot_held = [[] for _ in range(n)]
         e.slot_used = [0.0] * n
         e.slot_live = [None] * n
+        e.slot_owed = {}
         e.answered, e.answered_log, e.log_path, e.log_start = [], ConvCacheLog(), None, None
         e.info = {"conversation_cache_mib": 1024}
         return e
@@ -231,6 +261,31 @@ class PickSlot(unittest.TestCase):
         self.assertIsNone(e.pick_slot([7, 8]))
         e.slot_busy = [False] * 3
         self.assertEqual(e.pick_slot([1, 2, 3]), 1)                 # a held prompt is never the WHOLE prompt
+
+    def test_long_prompts_match_as_far_as_the_plain_comparison_says(self):
+        def plain(h, prompt, turn):
+            if len(h) < len(prompt) and prompt[:len(h)] == h:
+                return len(h)
+            k = len(h) - 1 - h[::-1].index(turn) if turn in h else 0
+            return k if 0 < k < len(prompt) and prompt[:k] == h[:k] else 0
+        rng, e, T = random.Random(3), self.engine(1), StrataEngine.TURN_ID
+        for n in (1, 5, 1023, 1024, 1025, 4095, 4096, 4097, 8192, 9000):
+            for _ in range(12):
+                h = [rng.randrange(1000) for _ in range(n)]
+                for _ in range(rng.randrange(3)):
+                    h[rng.randrange(n)] = T
+                prompt = h[:rng.choice([n, n, rng.randrange(n + 1)])] + [rng.randrange(1000) for _ in range(rng.randrange(3))]
+                if rng.random() < 0.3 and prompt:
+                    prompt[rng.randrange(len(prompt))] = -1
+                e.slot_held = [h]
+                self.assertEqual(e._held_prefix(0, prompt), plain(h, prompt, T) if h else 0)
+        self.assertEqual(e._held_prefix(0, []), 0)
+
+    def test_the_ids_as_a_request_line_takes_them(self):
+        for n in (0, 1, 1023, 1024, 1025, 5000):
+            ids = [i * 7 % 128000 for i in range(n)]
+            self.assertEqual(ids_text(ids), ",".join(str(i) for i in ids))
+        self.assertEqual(ids_text([1, 2, 3]), "1,2,3")
 
     def test_a_rewritten_next_turn_goes_to_the_slot_of_its_chat(self):
         # #2518: two chats in two slots; each next turn renders the history again but not the reply it decoded or the
@@ -278,18 +333,37 @@ class PickSlot(unittest.TestCase):
         self.assertEqual(e._wait_len([5]), 1)                  # never 0
         e.slot_busy[1] = True                                  # its slot busy now: still what it would find there
         self.assertEqual(e._wait_len(returning), 100)
+        whose = object()                                       # but not where a part read waits for somebody else
+        e.slot_owed = {1: whose}
+        self.assertEqual((e._wait_len(returning), e._wait_len(returning, object())), (len(returning), len(returning)))
+        self.assertEqual(e._wait_len(returning, whose), 100)
+        e.slot_owed = {}
         # the reader: what is left of its read by its own last PP line; another read's line, or none: its length
         self.assertEqual(e._read_left(cold, (100_000, len(cold))), 75_000)
         self.assertEqual(e._read_left(cold, (100_000, 99_999)), len(cold))
         self.assertEqual(e._read_left(cold, None), len(cold))
         # the decision: the returning turn (100) is under half of the cold read's rest (75k); by lengths it was not
-        e.wait_lens = [[e._wait_len(returning)]]
+        e.wait_lens = [[returning, None, ()]]
         self.assertTrue(e._shorter_waiting(e._read_left(cold, (100_000, len(cold)))))
-        e.wait_lens = [[len(returning)]]
+        e.giveway_new = False
         self.assertFalse(e._shorter_waiting(len(cold)))
+        e.giveway_new = True
+        e.slot_owed = {1: whose}                               # since it began to wait, a part read waits where its start is
+        self.assertFalse(e._shorter_waiting(75_000))
+        e.slot_owed = {}
         # nor does a read nearly done give way to a turn that would cost more than the rest
-        e.wait_lens = [[100]]
         self.assertFalse(e._shorter_waiting(e._read_left(cold, (len(cold) - 150, len(cold)))))
+        # before its first PP line a read counts as it did while it waited, and not by its whole length
+        self.assertEqual(e._read_left(returning, None, e._wait_len(returning)), 100)
+        self.assertEqual(e._read_left(returning, (0, 7), 100), 100)
+        self.assertEqual(e._read_left(cold, (100_000, len(cold)), len(cold)), 75_000)
+        # one that is soon over gives way to nobody, and one that was let in not to who let it in
+        self.assertFalse(e._shorter_waiting(e.GIVEWAY_LEAST - 1))
+        self.assertTrue(e._shorter_waiting(e.GIVEWAY_LEAST))
+        me, other = object(), object()
+        e.wait_lens = [[returning, other, {me}]]
+        self.assertFalse(e._shorter_waiting(5_000, me))
+        self.assertTrue(e._shorter_waiting(5_000, object()))
 
     def test_give_way_counts_what_no_slot_holds(self):
         # the engine also keeps a conversation that ran on the solo path, or whose slot another request has taken since
@@ -304,6 +378,9 @@ class PickSlot(unittest.TestCase):
         self.assertEqual(e._wait_len(chats[0] + said + [T, 1, 2]), 3)               # the reply came back as it was
         self.assertEqual(e._wait_len(chats[0] + [60, T, 1, 2]), 8)                  # ... or in other tokens: from its turn on
         self.assertEqual(e._wait_len(chats[1]), len(chats[1]))                      # another chat as long: all of it
+        e.slot_held[1] = chats[0] + said                                            # a part read waits in its lane now: the cache has it still
+        e.slot_owed = {1: object()}
+        self.assertEqual(e._wait_len(chats[0] + said + [T, 1, 2]), 3)
         # one entry a conversation, its last turn's; as many of them as slots
         e._note_answered(chats[1] + said, None)
         longer = chats[0] + said + [T, 1, 2, 3]
@@ -399,6 +476,8 @@ class PickSlot(unittest.TestCase):
             e._note_answered(chats[0], {})
             e._note_answered(chats[1], {})
             self.assertEqual(e._wait_len(chats[1] + [T, 1]), 2)
+            e.wait_lens = [[chats[1] + [T, 1], None, ()]]
+            self.assertTrue(e._shorter_waiting(5_000))
         self.assertEqual({name for name, _ in others_get_it}, {"poll", "_held_start"})
         self.assertTrue(all(got for _, got in others_get_it), others_get_it)
 

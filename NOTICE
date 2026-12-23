@@ -6,3 +6,7 @@ sFNX is MIT-licensed (LICENSE). It includes or derives from:
   model's GGUF; the model and its tokenizer are Apache License 2.0, Copyright the Qwen team, Alibaba Cloud.
 - ref/long64.bin, ref/long114.bin, ref/long164.bin: test prompts made of Strata's own source files (MIT, as above).
 - It builds against llama.cpp (https://github.com/ggml-org/llama.cpp, MIT) at a37cc46, which is not included.
+- data/expert-routes-ds41.bin, data/expert-routes-ds41-seed.bin: DeepSeek-V4.1-Flash routing counts converted from
+  Project Maya's expert profiles (MIT, Copyright (c) 2026 Peasant Smith and the Project Maya contributors): a Q4 pack's
+  profile after our own runs, and the seed profile its Q3 pack carried. src/expert_tier.hpp's placement and admission
+  follow Maya's rules, written anew (it says where).

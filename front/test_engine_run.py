@@ -449,7 +449,7 @@ class Requests(Scripted):
         """Another request at the control lines, with ten tokens to read."""
         with self.engine.slot_cv:
             self.engine.waiting += 1
-            self.engine.wait_lens.append([10])
+            self.engine.wait_lens.append([[0] * 10, object(), (), self.engine.ctl_epoch, time.monotonic()])
 
     def test_what_has_begun_ends_with_its_engine(self):
         """Also while nothing of it is on its way: a reply that waits for a slot, a read that gave way."""
