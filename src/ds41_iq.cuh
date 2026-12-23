@@ -458,75 +458,6 @@ __device__ __forceinline__ void iq_gu_rows(const IqArgs& a, const Job& jb, const
         }
     }
 }
-// X: a pass's rows of x in shared memory, all their units, in iq_order's order, copied while its first weights are on their way. A step has its x
-// at hand and takes it a token at a time, so that one token's registers serve all, and more than two rows of a job need no more than two do. The
-// same sums in the same order as iq_gu_rows
-template <iq::Kind K, int TT, int V>
-__device__ __forceinline__ void iq_gu_rows_x(const IqArgs& a, const Job& jb, const char* m, int rows, int first, const unsigned* t, float* part, int4* xq, float* xe, int* xc) {
-    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, c = lane & 7, p = lane >> 3, sec = warp % IQ_PARTS, two = warp / IQ_PARTS, n = jb.n, tokens = min(TT, n - first);
-    const int k0 = sec * (IQ_KB / IQ_PARTS), k1 = k0 + IQ_KB / IQ_PARTS;
-    const auto piece_of = [&](int row, int k) {
-        const char* band = m + size_t(row / 32) * iq::gu_unit(K, N) + size_t(row % 32 / 8) * iq::band_bytes(K, N);
-        const char* rest = band + size_t(IQ_KU) * iq::A_BYTES;
-        return iq_piece<K>(band + size_t(8 * k + c) * iq::A_BYTES, rest + size_t(8 * k + c) * iq::rest_bytes(K), p, rest + size_t(IQ_KU) * iq::rest_bytes(K) + 4 * p + k * iq::D_BYTES, a.once);
-    };
-    if (first) __syncthreads();   // (the pass before has read its x and its parts)
-    IqPiece next = piece_of(blockIdx.x * rows + two * 8, k0);
-#pragma unroll 1
-    for (int i = tid; i < tokens * IQ_KU; i += IQ_THREADS) {
-        const IqX x = iq_x<K>(a, jb.y[first + i / IQ_KU] * IQ_KU + i % IQ_KU);
-        xq[2 * i] = x.a, xq[2 * i + 1] = x.b, xe[i] = x.e;
-        if constexpr (K == iq::Kind::IQ3_S) xc[i] = x.c;
-    }
-    __syncthreads();
-    const auto x_at = [&](int j, int unit) {
-        const int i = j * IQ_KU + unit;
-        return IqX{xq[2 * i], xq[2 * i + 1], xe[i], K == iq::Kind::IQ3_S ? xc[i] : 0};
-    };
-#pragma unroll 1
-    for (int at = 0; at < rows; at += IQ_GU_ROWS) {
-        if (at) __syncthreads();
-        const int row = blockIdx.x * rows + at + two * 8;
-        if (at) next = piece_of(row, k0);
-        float acc[2 * TT];
-#pragma unroll
-        for (int i = 0; i < 2 * TT; ++i) acc[i] = 0.0f;
-#pragma unroll 1
-        for (int k = k0; k < k1; ++k) {
-            const IqPiece s = next;
-            if (k + 1 < k1) next = piece_of(row, k + 1);
-            __syncwarp();
-            if constexpr (TT == 1) {
-                const IqX x = x_at(0, 8 * k + c);
-#pragma unroll
-                for (int r = 0; r < 2; ++r) acc[r] = iq_term<K>(iq_unit<K, V>(s, r, t), x, acc[r]);
-            } else {
-                const IqUnit u[2] = {iq_unit<K, V>(s, 0, t), iq_unit<K, V>(s, 1, t)};
-#pragma unroll
-                for (int j = 0; j < TT; ++j)
-                    if (j < tokens) {
-                        const IqX x = x_at(j, 8 * k + c);
-#pragma unroll
-                        for (int r = 0; r < 2; ++r) acc[r * TT + j] = iq_term<K>(u[r], x, acc[r * TT + j]);
-                    }
-            }
-        }
-        constexpr int SH = 3 - iq_log2(2 * TT);
-        iq_tree<2 * TT>(acc, c);
-        if (!(c & ((1 << SH) - 1))) {
-            const int i = c >> SH;
-            part[((sec * IQ_GU_ROWS + two * 8 + 2 * p + i / TT) * TT + i % TT)] = acc[0];
-        }
-        __syncthreads();
-        if (tid < IQ_GU_ROWS * TT) {
-            const int r = tid / TT, j = tid % TT;
-            if (first + j < n) {
-                const auto of = [&](int s) { return part[(s * IQ_GU_ROWS + r) * TT + j]; };
-                a.gu[size_t(jb.out[first + j]) * 2 * a.ffs + blockIdx.x * rows + at + r] = (of(0) + of(1)) + (of(2) + of(3));
-            }
-        }
-    }
-}
 // A job's n rows in passes of four, what is left by its own number (three as four). CAP: the most that can come; each kind of pass stands in the code once
 template <int TT> struct IqRows { static constexpr int value = TT; };
 template <int CAP, class F>
@@ -543,9 +474,8 @@ __device__ __forceinline__ void iq_passes(int n, const F& pass) {
             else pass(IqRows<4>{}, first);
         }
 }
-// B: how many blocks an SM the registers leave room for: 4 (62 a thread) for one or two rows of a job, 3 (85) for more
-template <iq::Kind K, int CAP, int V, int B = 4, bool X = false>
-__global__ void __launch_bounds__(IQ_THREADS, B) k_iq_gu(IqArgs a, int rows) {
+template <iq::Kind K, int CAP, int V>
+__global__ void __launch_bounds__(IQ_THREADS, 4) k_iq_gu(IqArgs a, int rows) {
     __shared__ Job jb;
     extern __shared__ uint4 iq_sm4[];   // (16-byte aligned: its tables are stored sixteen bytes at a time)
     unsigned* iq_sm = reinterpret_cast<unsigned*>(iq_sm4);
@@ -553,18 +483,9 @@ __global__ void __launch_bounds__(IQ_THREADS, B) k_iq_gu(IqArgs a, int rows) {
     const char* m = iq_expert(a, jb);
     if (!m) return;
     float* part = reinterpret_cast<float*>(iq_sm + IqTab<K, V>::WORDS);
-    if constexpr (X) {
-        int4* xq = reinterpret_cast<int4*>(part + IQ_PARTS * IQ_GU_ROWS * CAP);
-        float* xe = reinterpret_cast<float*>(xq + 2 * CAP * IQ_KU);
-        int* xc = reinterpret_cast<int*>(xe + CAP * IQ_KU);
-        iq_passes<CAP>(jb.n, [&](auto tt, int first) { iq_gu_rows_x<K, decltype(tt)::value, V>(a, jb, m, rows, first, iq_sm, part, xq, xe, xc); });
-        return;
-    }
     iq_passes<CAP>(jb.n, [&](auto tt, int first) { iq_gu_rows<K, decltype(tt)::value, V>(a, jb, m, rows, first, iq_sm, part); });
 }
-template <iq::Kind K, int V> constexpr size_t iq_gu_smem(int cap, bool x = false) {
-    return size_t(IqTab<K, V>::WORDS + IQ_PARTS * IQ_GU_ROWS * cap + (x ? cap * IQ_KU * (K == iq::Kind::IQ3_S ? 10 : 9) : 0)) * 4;
-}
+template <iq::Kind K, int V> constexpr size_t iq_gu_smem(int cap) { return size_t(IqTab<K, V>::WORDS + IQ_PARTS * IQ_GU_ROWS * cap) * 4; }
 
 // ---- down: a warp a part of the slice's units for 64 rows, lane l the rows 2 l and 2 l + 1: 512 bytes of A side by side a step, one unit of h for
 // all lanes. A job's rows of h are in shared memory, in iq_order's order. The weights of the next step on their way while a step is summed
@@ -677,8 +598,8 @@ __device__ __forceinline__ void iq_make_h(const IqArgs& a, const Job& jb, int it
         }
     }
 }
-template <iq::Kind K, int CAP, int V, bool H, int B = 4>
-__global__ void __launch_bounds__(IQ_THREADS, B) k_iq_dn(IqArgs a, int rows) {
+template <iq::Kind K, int CAP, int V, bool H>
+__global__ void __launch_bounds__(IQ_THREADS, 4) k_iq_dn(IqArgs a, int rows) {
     __shared__ Job jb;
     extern __shared__ uint4 iq_sm4[];   // (16-byte aligned: its tables are stored sixteen bytes at a time)
     unsigned* iq_sm = reinterpret_cast<unsigned*>(iq_sm4);

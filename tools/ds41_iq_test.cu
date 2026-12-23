@@ -178,7 +178,7 @@ void check_pair(const Pair& p, int fb0, int ffs, Rng& g, cudaStream_t st, const 
     }
     Dev<const char*> GP(gp), DP(dp);
     for (int T : windows)
-        for (int way : {0, IQ_ONCE, IQ_WORDS, IQ_ARITH, IQ_H_IN_PLACE, IQ_BLOCKS, IQ_X_SHARED}) {
+        for (int way : {0, IQ_ONCE, IQ_WORDS, IQ_ARITH, IQ_H_IN_PLACE}) {
             if (way && T != 1 && T != 4) continue;
             // rows of one job: up to 16 of 9 experts at 16 rows of a window (hot ones), and every size below
             const Picks pk = picks(T, EXPERTS, T % 2 ? 3 : 0, g);
@@ -202,7 +202,7 @@ void check_pair(const Pair& p, int fb0, int ffs, Rng& g, cudaStream_t st, const 
             const bool in_place = way == IQ_H_IN_PLACE && p.dn != Kind::MXFP4;   // (then H is not written)
             const auto q = Q.get(), h2 = H2.get(), h = in_place ? h2 : H.get();
             const auto xd = D.get(), gu = GU.get(), part = P.get();
-            const std::string tag = name(p) + " fb0 " + std::to_string(fb0) + " ffs " + std::to_string(ffs) + " T=" + std::to_string(T) + (way == IQ_ONCE ? " once" : way == IQ_WORDS ? " words" : way == IQ_ARITH ? " arithmetic" : way == IQ_H_IN_PLACE ? " h in place" : way == IQ_BLOCKS ? " blocks" : way ? " x shared" : "");
+            const std::string tag = name(p) + " fb0 " + std::to_string(fb0) + " ffs " + std::to_string(ffs) + " T=" + std::to_string(T) + (way == IQ_ONCE ? " once" : way == IQ_WORDS ? " words" : way == IQ_ARITH ? " arithmetic" : way ? " h in place" : "");
             if (!in_place) check(same(h.data(), h2.data(), size_t(np) * ffs) && same(h.data() + size_t(np) * ffs, h2.data() + size_t(np) * ffs, size_t(np) * nb * 4), tag + ": h");
             std::vector<fnx::Job> rows;   // a job a row
             for (const auto& j : pk.jobs)
@@ -453,7 +453,7 @@ void timing(int reps, cudaStream_t st) {
     std::map<std::pair<int, int>, std::vector<std::array<double, 2>>> all;   // (slice, rows): each pair's ratios, to today and to lean
     std::printf("\nus of gate and up, h and down of a window's experts (a recorded layer's jobs), in turn (%d times, medians), behind 16 MB of other reads\n", reps);
     std::printf("%-19s %5s %4s %4s %4s |", "gate and up / down", "slice", "rows", "jobs", "exp.");
-    for (const char* arm : {"today", "lean", "iq", "iq once", "iq words", "iq arith", "iq h in", "iq blocks", "iq x in", "lean once"}) std::printf(" %9s", arm);
+    for (const char* arm : {"today", "lean", "iq", "iq once", "iq words", "iq arith", "iq h in", "lean once"}) std::printf(" %9s", arm);
     std::printf(" | %6s %6s   iq over\n", "today", "lean");
     for (int ffs : SLICES)
         for (int T : ROWS) {
@@ -481,7 +481,7 @@ void timing(int reps, cudaStream_t st) {
                 const auto run = [&](int way) { experts_iq({p.gu, p.dn}, ig, id, 0, ffs, J.p, NJ.p, cap, np, Q.p, D.p, W.p, LIM, GU.p, H.p, P.p, N, T, st, way); };
                 const auto us = alternate(st, reps, {[&] { experts_split(mxg, mxd, ffs, J.p, NJ.p, cap, np, Q.p, D.p, W.p, LIM, GU.p, H.p, P.p, N, T, st); },
                                                      [&] { lean::experts(mxg, mxd, ffs, J.p, NJ.p, cap, np, Q.p, D.p, W.p, LIM, GU.p, H.p, P.p, N, T, st); },
-                                                     [&] { run(0); }, [&] { run(IQ_ONCE); }, [&] { run(IQ_WORDS); }, [&] { run(IQ_ARITH); }, [&] { run(IQ_H_IN_PLACE); }, [&] { run(IQ_BLOCKS); }, [&] { run(IQ_X_SHARED); },
+                                                     [&] { run(0); }, [&] { run(IQ_ONCE); }, [&] { run(IQ_WORDS); }, [&] { run(IQ_ARITH); }, [&] { run(IQ_H_IN_PLACE); },
                                                      [&] { lean::experts(mxg, mxd, ffs, J.p, NJ.p, cap, np, Q.p, D.p, W.p, LIM, GU.p, H.p, P.p, N, T, st, true); }}, between);
                 all[{ffs, T}].push_back({us[2] / us[0], us[2] / us[1]});   // the way the engine takes: the fastest of them all would owe some of its lead to the noise
                 std::printf("%-19s %5d %4d %4zu %4d |", name(p).c_str(), ffs, T, pk.jobs.size(), pk.distinct);
