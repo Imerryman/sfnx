@@ -4,7 +4,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <functional>
-#include <memory>
+#include <mutex>
 #include <stdexcept>
 #include <utility>
 #include <vector>
@@ -35,13 +35,9 @@ public:
     virtual std::vector<BlockDraft> draft(const std::vector<BlockRequest>&) = 0;
     // Whether the next draft() has its cards to itself: no target window is in flight until it returns.
     virtual void alone(bool) {}
-    // What keeps others from launching on the target's streams for as long as it lives, for a source whose drafts go by those streams too: without it a
-    // launch of theirs can end up in a graph that a draft records, and run again with every draft after.
-    using Hold = std::shared_ptr<void>;
-    virtual void exclusive(std::function<Hold()>) {}
-    // Once this returns the next draft() has all it reads. A source whose windows' rows come from another card waits here for everything on the stream they
-    // come by: before anybody else may launch there, that is. draft() calls it if nobody did.
-    virtual void gather() {}
+    // The lock that whoever launches on the target's stream holds, for a source whose drafts go by that stream too: without it a launch of theirs can
+    // end up in a graph that a draft records, and run again with every draft after.
+    virtual void exclusive(std::function<std::unique_lock<std::mutex>()>) {}
     // What draft() would otherwise record on first use, now.
     virtual void record() {}
     // For a lane whose last drafts were drawn. keep: its first `places` are offered, so what they were drawn from has to outlive the next draft() (called before it, once).

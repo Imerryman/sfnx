@@ -29,8 +29,7 @@ public:
     ~DsBlockSource();
     std::vector<BlockDraft> draft(const std::vector<BlockRequest>&) override;
     void alone(bool yes) override { alone_ = yes; }
-    void exclusive(std::function<Hold()> lock) override { lock_ = std::move(lock); }
-    void gather() override;
+    void exclusive(std::function<std::unique_lock<std::mutex>()> lock) override { lock_ = std::move(lock); }
     void record() override;
     void keep(int lane, int places) override;
     std::vector<double> chances(int lane, int place, const std::vector<int>& tokens) override;
@@ -48,7 +47,7 @@ private:
     int device_, nlanes_;
     const int fast_ = draft_fast_option();
     const bool ranked_ = !fast_ || wants_candidates();   // the 64 best logits a position come along
-    bool alone_ = false, seed_open_ = false, gathered_ = false;
+    bool alone_ = false, seed_open_ = false;
     cudaStream_t stream_;
     int tap_device_ = -1;
     cudaStream_t tap_stream_ = nullptr, seed_stream_ = nullptr, remote_draft_stream_ = nullptr;
@@ -82,8 +81,8 @@ private:
     std::vector<std::shared_ptr<void>> allocations_;
     size_t buffer_bytes_ = 0;
     cudaGraphExec_t graphs_[2][DS_LANES+1]={};   // [on the whole card][lanes]
-    std::function<Hold()> lock_;
-    Hold lock() const { return lock_ && !remote_draft_stream_ ? lock_() : nullptr; }
+    std::function<std::unique_lock<std::mutex>()> lock_;
+    std::unique_lock<std::mutex> lock() const { return lock_ && !remote_draft_stream_ ? lock_() : std::unique_lock<std::mutex>{}; }
     void pass(int lanes, bool solo);
     void record(int lanes, bool solo);
     template<class T>T* alloc(size_t n);
