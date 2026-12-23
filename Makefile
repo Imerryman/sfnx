@@ -148,8 +148,7 @@ endif
 .PHONY: nano
 nano: $(NANO_BIN) bin/sfnx bin/sfnx-vision bin/fnx_run
 # ds41's contract, Engine and model-free checks; the Qwen lab is refused.
-# The stage-only GPU load tool accepts arbitrary ordinals. Eight cards require the full engine preflight.
-DS41_BIN := bin/ds41_probe bin/ds41_contract_test $(if $(and $(filter 1,$(FNX_DS41)),$(filter 8,$(FNX_NCARD))),,bin/ds41_load_test)
+DS41_BIN := bin/ds41_probe bin/ds41_contract_test bin/ds41_load_test
 DS41_GOALS := ds41 $(DS41_BIN) bin/gguf_test bin/sfnx_input_test bin/rope_test
 # ds41 WP8 attention goals begin
 DS41_BIN += bin/ds41_top_test bin/ds41_attn_test
