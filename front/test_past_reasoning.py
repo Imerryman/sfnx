@@ -18,7 +18,7 @@ from pathlib import Path
 from unittest import mock
 
 from front.frontend import ChatTemplate
-from front.past_reasoning import client_name
+from front.past_reasoning import client_name, signature
 from front.server import ByteTokenizer, MockEngine, Service, load_tokenizer, serve
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -470,6 +470,46 @@ class Journal(EveryModel):
         with mock.patch("front.server.THOUGHT_CALLS_MAX", 3):
             ids = [self.reply(front, "deepseek", CHAT)[1]["tool_call_id"] for _ in range(5)]
         self.assertEqual(list(front.svc.thought_calls), ids[-3:])
+
+
+class Signature(EveryModel):
+    """On /v1/messages a thinking block ends with a signature, but for Claude Code, and whatever comes back in its place is taken."""
+    CLAUDE = "claude-cli/2.1.354 (external, cli)"
+
+    def reply(self, agent, stream, **more):
+        front = self.fronts["deepseek"]
+        front.play("WHY so.</think>Said.")
+        status, raw, _ = front.post(MESSAGES, {"messages": [ASKED], "stream": stream, **more}, agent)
+        self.assertEqual(status, 200, raw)
+        return raw
+
+    def test_a_thinking_block_ends_with_one(self):
+        for agent, sign in (("pi/1.4.0", signature("WHY so.")), ("Anthropic/JS 0.99", signature("WHY so.")), (self.CLAUDE, "")):
+            with self.subTest(agent=agent):
+                raw = self.reply(agent, True)
+                kinds = [e.get("delta", e.get("content_block", e))["type"] for e in (json.loads(x[5:]) for x in raw.splitlines() if x.startswith("data:")) if e.get("index") == 0]
+                self.assertEqual(kinds[-2:], ["signature_delta" if sign else "thinking_delta", "content_block_stop"])   # (right before the block's end)
+                self.assertEqual(kinds.count("signature_delta"), bool(sign))
+                for content in (sent_back(MESSAGES, raw)[0]["content"], json.loads(self.reply(agent, False))["content"]):
+                    self.assertEqual(content, [{"type": "thinking", "thinking": "WHY so.", "signature": sign}, {"type": "text", "text": "Said."}])
+
+    def test_a_block_cut_while_thinking_has_one_too(self):
+        block, = sent_back(MESSAGES, self.reply("pi/1.4.0", True, max_tokens=2))[0]["content"]
+        self.assertEqual(block["signature"], signature(block["thinking"]))
+
+    def test_it_is_short_and_of_the_text(self):
+        self.assertRegex(signature("WHY so."), r"^sfnx1[0-9a-f]{15}$")
+        self.assertNotEqual(signature("WHY so."), signature("WHY so"))
+
+    def test_none_is_refused(self):
+        for front in self.each():
+            def prompt(**block):
+                return front.prompt(MESSAGES, [ASKED, {"role": "assistant", "content": [{"type": "thinking", "thinking": "WHY", **block}, {"type": "text", "text": "Said."}]}, ASKED])
+            want = prompt(signature=signature("WHY"))
+            self.assertIn("WHY", front.engine.tok.decode(want))
+            for block in ({}, {"signature": ""}, {"signature": None}, {"signature": signature("another text")}, {"signature": "EqQBCkYIBxgCKkDf" * 20}):
+                with self.subTest(block=block):
+                    self.assertEqual(prompt(**block), want)
 
 
 class Unread(EveryModel):

@@ -7,6 +7,7 @@ got.  Others name the field themselves, or bring a conversation that began at an
 What holds no text to read (encrypted for another server, a summary alone) is counted, so that nothing goes without a word."""
 from __future__ import annotations
 
+import hashlib
 import re
 from collections import Counter
 from dataclasses import dataclass, field
@@ -35,6 +36,19 @@ def client_name(address: str, agent: str | None) -> str:
     """Who sent it, for the log: the address and the program's own name and version."""
     m = re.match(r"[\w.+-]{1,40}(?:/[\w.+-]{1,20})?", agent or "")
     return f"{address} {m.group(0)}" if m else address
+
+
+def signature(text: str) -> str:
+    """A thinking block's signature on /v1/messages: a mark, its version in it, and a short hash of the text, so that our own blocks can be
+    told and whether their text is still ours.  It proves nothing and is asked of nobody: a block without one, or with another's, is read."""
+    return "sfnx1" + hashlib.sha256(text.encode()).hexdigest()[:15]
+
+
+def takes_signature(agent: str | None) -> bool:
+    """Whether the client of this User-Agent gets one.  Pi (1.4.0) sends a thinking block with an empty signature back as text of the
+    reply.  Claude Code (2.1.354) sends it back as it is, but leaves every signed one, whatever the signature, out of the first request
+    of a session taken up again."""
+    return not (agent or "").startswith("claude-cli/")
 
 
 def _pieces(where: str, value, kinds=TEXT_KINDS) -> tuple[str, list[str]]:
