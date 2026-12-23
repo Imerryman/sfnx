@@ -236,10 +236,10 @@ std::vector<BatchDecoder::Emitted> BatchDecoder::settle_rows(const Pending& pw, 
         BatchLane& L = *lanes[(size_t) i];
         const int k = counts[(size_t) i], b = r0[(size_t) i];
         std::vector<int> oi(o.begin() + b, o.begin() + b + k);
-        if (L.drawn) {   // a drawn draft is judged with the distribution it came from, as far as its row's candidates go
+        const bool drawn = L.drawn;
+        L.drawn = false;
+        if (drawn)   // a drawn draft is judged with the distribution it came from, as far as its row's candidates go
             for (int j = 0; j + 1 < k; ++j) L.qs[(size_t) j] = drawn_dist(e_, L.lane, j, rows[(size_t) (b + j + 1)], cand[(size_t) (b + j)]);
-            L.drawn = false;
-        }
         if (L.shadow >= 0) {   // no drafts this window: the draft layer's unverified first draft, scored as it would have stood
             double stand;
             if (L.s.temperature <= 0.f) {
@@ -288,7 +288,7 @@ std::vector<BatchDecoder::Emitted> BatchDecoder::settle_rows(const Pending& pw, 
             }
         }
         if (odds_ && !L.said.empty()) {   // (reads what the window and the source left, draws nothing, changes nothing)
-            odds_->window(L.lane, L.ctx, L.s, L.drafts, L.said, cand.data() + b, a - 1);
+            odds_->window(L.lane, L.ctx, L.s, L.drafts, L.said, cand.data() + b, a - 1, drawn);
             L.said.clear();
         }
         if (!L.block && !L.drafts.empty()) {   // draft position j was reached if every draft before it stood

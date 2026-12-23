@@ -29,9 +29,9 @@ def windows(paths, heads=None):
             head, *places = line.split("|")
             f = head.split()
             rows = [[float(x) for x in p.split()] for p in places]
-            if len(f) != 7 or f[0] != "w" or int(f[5]) != len(rows) or any(len(r) != len(COLUMNS) for r in rows): sys.exit(f"{path}:{n}: not a line of FNX_DRAFT_ODDS")
+            if len(f) != 7 or f[0] not in "wd" or int(f[5]) != len(rows) or any(len(r) != len(COLUMNS) for r in rows): sys.exit(f"{path}:{n}: not a line of FNX_DRAFT_ODDS")
             out.append([dict(zip(COLUMNS, r)) for r in rows])
-            if heads is not None: heads.append(dict(zip(HEAD, map(float, f[1:]))))
+            if heads is not None: heads.append({**dict(zip(HEAD, map(float, f[1:]))), "by": "drawn" if f[0] == "d" else "best"})
     return out
 
 
@@ -44,10 +44,10 @@ def reached(w, of="best"):
 
 
 def stood(W, heads):
-    """places reached in fact, drafts that stood, how many the log's own chances expect, and the standard errors between them: best tokens were offered, so `best` is the chance of each"""
+    """places reached in fact, drafts that stood, how many the log's own chances expect, and the standard errors between them: `best` is the chance of each where best tokens were offered, else `drawn`"""
     n = s = e = v = 0.0
     for w, h in zip(W, heads):
-        for j, x in enumerate(w[:int(h["kept"]) + 1]): n += 1; s += j < h["kept"]; e += x["best"]; v += x["best"] * (1 - x["best"])
+        for j, x in enumerate(w[:int(h["kept"]) + 1]): n += 1; s += j < h["kept"]; e += x[h["by"]]; v += x[h["by"]] * (1 - x[h["by"]])
     return n, s, e, (s - e) / math.sqrt(v) if v else 0.0
 
 
@@ -161,7 +161,7 @@ def report(W, heads=()):
     if not P: return None
     if heads:
         n, s, e, z = stood(W, heads)
-        print(f"Does the log fit what happened? Of {n:.0f} places reached {100 * s / n:.2f}% stood; its chances for the best tokens expect {100 * e / n:.2f}% ({z:+.1f} standard errors)." + ("" if abs(z) < 4 else " **IT DOES NOT: nothing below can be trusted, unless the drafts were drawn (FNX_DS41_DRAW).**") + "\n")
+        print(f"Does the log fit what happened? Of {n:.0f} places reached {100 * s / n:.2f}% stood; its own chances expect {100 * e / n:.2f}% ({z:+.1f} standard errors)." + ("" if abs(z) < 4 else " **IT DOES NOT: nothing below can be trusted.**") + "\n")
     print("**By place**\n"); print(table(["place", "reached", "said", "best token stands", "drawn one would", "share"], [line(str(j + 1), [(p, x) for k, p, x in P if k == j]) for j in range(5)]))
     print("**By what is said**\n"); print(table(["said", "reached", "said", "best", "drawn", "share"], [line(f"{b / 10:.1f} to {b / 10 + .1:.1f}", [(p, x) for _, p, x in P if min(9, int(10 * x["said"])) == b]) for b in range(10)]))
     by = lambda lo, hi: [(p, x) for _, p, x in P if lo <= x["q1"] - x["said"] < hi]

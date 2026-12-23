@@ -73,7 +73,7 @@ struct PlaceOdds {
     }
 };
 
-// A line a window and lane: w LANE TOKENS_SO_FAR TEMPERATURE TOP_P OFFERED KEPT, then for each place offered | said best drawn q1 p1 warm[5] two four second
+// A line a window and lane: w (best tokens were offered) or d (drawn ones) LANE TOKENS_SO_FAR TEMPERATURE TOP_P OFFERED KEPT, then for each place offered | said best drawn q1 p1 warm[5] two four second
 class DraftOdds {
 public:
     explicit DraftOdds(const std::string& path) : f_(std::fopen(path.c_str(), "w"), &std::fclose) {
@@ -90,9 +90,9 @@ public:
         return std::make_unique<DraftOdds>(std::getenv("FNX_DRAFT_ODDS"));
     }
     // a sampled lane's window: its text so far, the drafts it offered and what the source said of them, its rows' candidates from its first row on, how many drafts stood
-    void window(int lane, const std::vector<int>& ctx, const Sampling& s, const std::vector<int>& drafts, const BlockDraft& said, const std::vector<std::pair<float, int>>* rows, int kept) {
+    void window(int lane, const std::vector<int>& ctx, const Sampling& s, const std::vector<int>& drafts, const BlockDraft& said, const std::vector<std::pair<float, int>>* rows, int kept, bool drawn) {
         if (said.size() < drafts.size()) throw std::logic_error("draft odds: a draft nobody said anything of");
-        std::string line = fixed("w %d %zu %.3f %.3f", lane, ctx.size(), (double) s.temperature, (double) s.top_p) + fixed(" %zu %d", drafts.size(), kept);
+        std::string line = fixed("%c %d %zu %.3f %.3f", drawn ? 'd' : 'w', lane, ctx.size(), (double) s.temperature, (double) s.top_p) + fixed(" %zu %d", drafts.size(), kept);
         std::vector<int> seen;   // what the penalties count: the text's last tokens, then the drafts before the place
         if (penalizes(s)) seen.assign(ctx.size() > (size_t) s.pen_last_n ? ctx.end() - s.pen_last_n : ctx.begin(), ctx.end());
         for (size_t j = 0; j < drafts.size(); ++j) {

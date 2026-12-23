@@ -5,13 +5,17 @@
 //   the rules             which source, how many places, what is cut to fit the window: the law of what one, two and three lanes write is worked out from every possible draw and
 //                         held against the model's own, to 1e-12. Rules that look at the token they decide on are run beside them and have to be caught
 //   the decoder           5.5 million tokens out of the real BatchDecoder and 1.5 million out of the real Session, each with its own known chances
+//   the log               FNX_DRAFT_ODDS beside drawn drafts
 //   what stays            greedy lanes, and every lane with the switch off, write what they write without it, and a seed gives the same text twice
 #include "draft_stand_in.hpp"
 
 #include <array>
 #include <cstdio>
 #include <cstdlib>
+#include <fstream>
 #include <set>
+#include <sstream>
+#include <unistd.h>
 
 using namespace fnx;
 namespace {
@@ -425,6 +429,40 @@ void what_stays() {
     set("FNX_DS41_DRAW", nullptr);
 }
 
+// FNX_DRAFT_ODDS beside drawn drafts: it changes nothing, and its sums of min(p, q) say how often they stand
+void odds() {
+    const std::string path = "/tmp/drawn_drafts_test." + std::to_string(getpid()) + ".txt";
+    const auto s = requests();
+    const std::vector<std::vector<int>> two{{0, 1, 2}, {3, 4}};
+    set("FNX_DS41_DRAW", "1");
+    const Ran without = batch(s, two, 150000, 15, 3);
+    set("FNX_DRAFT_ODDS", path.c_str());
+    const Ran with = batch(s, two, 150000, 15, 3);
+    set("FNX_DRAFT_ODDS", nullptr), set("FNX_DS41_DRAW", nullptr);
+    check(without == with, "the log changes what lanes with drawn drafts write");
+    std::ifstream f(path);
+    double reached = 0, stood = 0, expected = 0, var = 0;
+    for (std::string l; std::getline(f, l);) {
+        std::istringstream in(l);
+        std::string w;
+        double skip;
+        int lane, offered, kept;
+        if (!(in >> w) || w[0] == '#') continue;
+        check(w == "d", "a line says that its drafts were drawn");
+        in >> lane >> skip >> skip >> skip >> offered >> kept;
+        for (int j = 0; j <= kept && j < offered; ++j) {
+            double p = 0;
+            in >> w;
+            for (int i = 0; i < 13; ++i) in >> skip, p = i == 2 ? skip : p;
+            check(!in.fail() && w == "|", "a line of the log: " + l);
+            ++reached, stood += j < kept, expected += p, var += p * (1 - p);
+        }
+    }
+    std::remove(path.c_str());
+    std::printf("  %.0f places reached: %.4f of the drawn drafts stood, %.4f by the log's sums, %+.1f standard errors\n", reached, stood / reached, expected / reached, (stood - expected) / std::sqrt(var));
+    check(reached > 20000 && std::abs(stood - expected) < 4 * std::sqrt(var), "drawn drafts stand as often as the log says");
+}
+
 void refusals() {
     Model model("");
     Engine e(model, 512, 1);
@@ -450,7 +488,7 @@ int main(int argc, char** argv) {
     const std::string only = argc > 1 ? argv[1] : "";
     try {
         for (const char* name : {"FNX_DS41_DRAW", "FNX_BLOCK_REACH", "FNX_BLOCK_CONF", "FNX_BATCH_FIXED", "FNX_BATCH_TRACE", "FNX_DRAFT_ODDS", "FNX_DS41_BATCH_VERIFY_MS"}) unsetenv(name);
-        const std::pair<const char*, void (*)()> parts[] = {{"numbers", known_numbers}, {"draw", one_draw}, {"rules", rules}, {"decoder", decoder}, {"session", session}, {"stays", what_stays}, {"refusals", refusals}};
+        const std::pair<const char*, void (*)()> parts[] = {{"numbers", known_numbers}, {"draw", one_draw}, {"rules", rules}, {"decoder", decoder}, {"session", session}, {"stays", what_stays}, {"odds", odds}, {"refusals", refusals}};
         bool ran = false;
         for (const auto& [name, f] : parts)
             if (only.empty() || only == name) std::printf("%s\n", name), f(), std::fflush(stdout), ran = true;

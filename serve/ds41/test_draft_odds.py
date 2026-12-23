@@ -9,7 +9,7 @@ sys.path.insert(0, str(Path(__file__).parent))
 import draft_odds as D
 
 
-def log(path, share, n=3000, seed=1, q1=lambda said: said):
+def log(path, share, n=3000, seed=1, q1=lambda said: said, drawn_ones=False):
     r = random.Random(seed)
     with open(path, "w") as f:
         f.write("# w lane tokens temperature top_p offered kept | said ...\n")
@@ -19,8 +19,8 @@ def log(path, share, n=3000, seed=1, q1=lambda said: said):
                 said = 1 - r.random() ** 2.2; best = said * (0.5 + 0.5 * said); s = share(said) if callable(share) else share; drawn = best + s * (said - best)
                 places.append([said, best, drawn, q1(said), best, drawn, drawn, drawn, drawn, drawn, best, drawn, 0.1])
             kept = 0
-            while kept < 5 and r.random() < places[kept][1]: kept += 1
-            f.write(f"w {k % 2} {k} 1.000 1.000 5 {kept} | " + " | ".join(" ".join(f"{x:.4f}" for x in p) for p in places) + "\n")
+            while kept < 5 and r.random() < places[kept][2 if drawn_ones else 1]: kept += 1
+            f.write(f"{'d' if drawn_ones else 'w'} {k % 2} {k} 1.000 1.000 5 {kept} | " + " | ".join(" ".join(f"{x:.4f}" for x in p) for p in places) + "\n")
         f.write("w 0 9 1.000 1.000 5 0 | 0.5 0.")   # the engine was stopped here
     return str(path)
 
@@ -54,6 +54,9 @@ def test_it_is_said_whether_the_log_fits(tmp_path, capsys):
     assert n > 5000 and abs(z) < 4 and heads[3]["tokens"] == 3
     D.report(W, heads)
     assert "IT DOES NOT" not in capsys.readouterr().out
+    heads = []
+    W = D.windows([log(tmp_path / "d", 0.5, drawn_ones=True)], heads)
+    assert abs(D.stood(W, heads)[3]) < 4 < D.stood(W, [{**h, "by": "best"} for h in heads])[3]
     shifted = [w[1:] + w[:1] for w in W]   # each place with the next one's numbers
     for w in shifted: w[0] = {**w[0], "best": w[0]["best"] * 0.9}
     D.report(shifted, heads)
