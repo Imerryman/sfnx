@@ -94,6 +94,10 @@ serve/ds41/background.sh $BASE/queue.txt                               # or a li
 - `FNX_DS41_ROUTE_LOG=/out/routes.txt`: which experts every window picked, numbers only, about 12 MB a minute. Not in a run whose speed is quoted.
 - `FNX_BATCH_TRACE=1`: a line a window with the drafts offered, their chances and what was kept. `draft_windows.sh RUN...` sorts them into thinking and answers (`LABEL.windows.md`, all of them in
   `LABEL.windows.jsonl.gz`); for a Polyglot run `draft_windows.py ENGINE_LOG TABLES/RUN.requests.jsonl OUT`. On in every step of `first_hour8.sh`.
+- **Look at the box's memory before a run whose speed counts.** File cache left by other jobs can fill it so that a freshly loaded engine finds no room: the kernel then keeps moving pages around the
+  pinned ones, the cards stand idle, and 400 tokens a second became 20 (2026-12-23, for 13 minutes, until 86 GB of cache were given back). `uncache.py PATH...` says what of a model's files lies in the
+  cache, `--drop` gives it back, without root. `memwatch.py OUT.jsonl` writes down every ten seconds how hard the kernel works at it: `tlb` (shootdowns a second) is a few hundred on a quiet box.
+- `stage_share.py RUN`: how much of the time each stage of cards computes, waits for the CPU or for the other stage, a row a phase; `agent_arms.py` prints it for every arm.
 - `YIELD=1`: the run stops between two cases when somebody waits for the lock. `background.sh` sets it, and never waits for the lock itself.
 - `SIDE=script`: something beside the run on the box itself; `polyglot_side.sh` is one. With `GO=1` it starts once the run writes `/out/go`.
 - `relay.py` as `SIDE`: the served engine on the box's own `127.0.0.1:8097`, for clients that cannot run in its container (`first_hour8.sh serve BUILD CUT`). A `docker exec` a connection, about 0.1 s.
