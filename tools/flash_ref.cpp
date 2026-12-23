@@ -243,7 +243,7 @@ int record(int argc, char** argv) {
         if (!own) throw std::runtime_error("cannot load " + opt["draft"]);
         dm = own.get();
     }
-    cp.ctx_type = LLAMA_CONTEXT_TYPE_MTP, cp.ctx_other = ctx.get(), cp.cb_eval_user_data = &hd, cp.n_rs_seq = 2;
+    cp.ctx_type = LLAMA_CONTEXT_TYPE_MTP, cp.ctx_other = ctx.get(), cp.cb_eval_user_data = &hd;
     dft.reset(llama_init_from_model(const_cast<llama_model*>(dm), cp));
     if (!dft) throw std::runtime_error("cannot make the draft block's context");
     llama_set_embeddings_nextn(dft.get(), true, true);
