@@ -4823,18 +4823,18 @@ def make_handler(svc: Service):
                 err = {"error": {"type": "server_error", "message": f"{e}; the next request restarts it"}}
                 self._note(error=err["error"])
                 self.wfile.write(b"data: " + json.dumps(err).encode() + b"\n\n")
-            except SlotLost as e:
+            except SlotLost as e:                            # (nor after any other error)
                 err = {"error": {"type": "server_error", "message": str(e)}}
                 self._note(error=err["error"])
-                self.wfile.write(b"data: " + json.dumps(err).encode() + b"\n\ndata: [DONE]\n\n")
+                self.wfile.write(b"data: " + json.dumps(err).encode() + b"\n\n")
             except StructuredOutputError as e:
                 err = {"error": {"type": "structured_output_failed", "code": "structured_output_failed", "message": str(e)}}
                 self._note(error=err["error"])
-                self.wfile.write(b"data: " + json.dumps(err).encode() + b"\n\ndata: [DONE]\n\n")
+                self.wfile.write(b"data: " + json.dumps(err).encode() + b"\n\n")
             except ValueError as e:                          # the engine's ERR after the stream started: the
                 err = {"error": {"type": "server_error", "message": str(e)}}   # headers are sent, so no 400 now
                 self._note(error=err["error"])
-                self.wfile.write(b"data: " + json.dumps(err).encode() + b"\n\ndata: [DONE]\n\n")
+                self.wfile.write(b"data: " + json.dumps(err).encode() + b"\n\n")
 
         def _responses(self, req):
             """#451: POST /v1/responses - OpenAI's Responses API, stateless (front/responses.py), on the chat path.

@@ -1473,6 +1473,7 @@ class DyingEngine(MockEngine):
     def __init__(self, tok, script, max_context):
         super().__init__(tok, script, max_context=max_context)
         self.dead, self.restarts, self.die_after = False, 0, 5
+        self.end = EngineDied("the engine stopped unexpectedly (exit code -9)")
 
     def alive(self):
         return not self.dead
@@ -1485,7 +1486,7 @@ class DyingEngine(MockEngine):
         for i, t in enumerate(super().generate(ids, max_new, sampling, cancel, embeddings)):
             if self.die_after is not None and i == self.die_after:
                 self.dead = True
-                raise EngineDied("the engine stopped unexpectedly (exit code -9)")
+                raise self.end
             yield t
 
 
@@ -1576,8 +1577,8 @@ class EngineDeath(unittest.TestCase):
             httpd.server_close()
 
     def test_a_reply_broken_off_does_not_look_finished(self):
-        """Its engine ends when part of it is out, words or a tool call's arguments: the stream ends on an error, with
-        nothing in it that a client could take for the end of a whole reply."""
+        """Its engine ends when part of it is out, words or a tool call's arguments, or says ERR: the stream ends on an error,
+        with nothing in it that a client could take for the end of a whole reply."""
         props = {"type": "object", "properties": UnfinishedToolCall.PROPS}
         ask, tool = [{"role": "user", "content": "save my notes"}], {"name": "write", "parameters": props}
         routes = {      # what is asked; how the error comes; a piece of a call; what ends a whole reply
@@ -1588,13 +1589,15 @@ class EngineDeath(unittest.TestCase):
             "/v1/responses": ({"input": "save my notes", "tools": [{"type": "function", **tool}]}, "event: response.failed",
                               "response.function_call_arguments.delta", [".done", "response.completed", "response.incomplete"])}
         tok = ByteTokenizer()
-        for script, is_call in (("</think>\n\nhalf an answer and more", False), (UnfinishedToolCall.CUT, True)):
+        for script, is_call, end in (("</think>\n\nhalf an answer and more", False, None), (UnfinishedToolCall.CUT, True, None),
+                                     ("</think>\n\nhalf an answer and more", False, ValueError("verify: layer 31 never rang"))):
             eng = DyingEngine(tok, script, max_context=CTX)
+            eng.end = end or eng.end
             httpd = serve(Service(eng, tok, ChatTemplate(ROOT / "front/chat_template.jinja")), port=0)
             self.addCleanup(httpd.server_close)
             self.addCleanup(httpd.shutdown)
             for path, (body, error, piece, ends) in routes.items():
-                with self.subTest(path=path, call=is_call):
+                with self.subTest(path=path, call=is_call, end=str(eng.end)):
                     eng.dead, eng.die_after = False, len(script) - 5
                     req = urllib.request.Request(f"http://127.0.0.1:{httpd.server_address[1]}{path}", headers={
                         "Content-Type": "application/json"}, data=json.dumps({"model": "m", "stream": True, "max_tokens": 500, **body}).encode())
@@ -1602,7 +1605,7 @@ class EngineDeath(unittest.TestCase):
                         raw = r.read().decode()
                     self.assertEqual(piece in raw, is_call, raw)
                     self.assertIn(error, raw)
-                    self.assertIn("stopped unexpectedly", raw.strip().splitlines()[-1])     # the last word
+                    self.assertIn(str(eng.end), raw.strip().splitlines()[-1])     # the last word
                     for end in ends:
                         self.assertNotIn(end, raw)
 

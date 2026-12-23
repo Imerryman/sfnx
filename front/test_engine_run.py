@@ -6,6 +6,7 @@ front/test_silent_engine.py has the same over HTTP, with a real process."""
 import contextlib
 import io
 import itertools
+import json
 import os
 import queue
 import subprocess
@@ -14,6 +15,7 @@ import tempfile
 import threading
 import time
 import unittest
+import urllib.request
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
@@ -675,6 +677,29 @@ class Replies(Scripted):
         svc = Service(self.engine, ByteTokenizer(), ChatTemplate(Path(__file__).parent / "chat_template.jinja"))
         svc.reasoning_close_retry = retry
         return svc.run([1] * 5, thinking, None, 400, sampling, threading.Event())
+
+    def test_a_streamed_reply_ends_on_the_engines_err(self):
+        """T, ERR and the end of its output, as the engine does when a window fails: the error is the stream's last word, and there is
+        no [DONE] for a client to take half an answer for a whole one."""
+        def script(c):
+            if c.startswith("GEN"):
+                self.procs[0].out(*(f"T {b}" for b in b"half an answer"), "ERR verify: layer 31 never rang")
+                self.procs[0].end(1)
+            return []
+        self.script = script
+        svc = Service(self.engine, ByteTokenizer(), ChatTemplate(Path(__file__).parent / "chat_template.jinja"))
+        httpd = server.serve(svc, port=0)
+        self.addCleanup(httpd.server_close)
+        self.addCleanup(httpd.shutdown)
+        body = {"messages": [{"role": "user", "content": "hi"}], "max_tokens": 200, "stream": True, "reasoning_effort": "none"}
+        req = urllib.request.Request(f"http://127.0.0.1:{httpd.server_address[1]}/v1/chat/completions", data=json.dumps(body).encode(),
+                                     headers={"Content-Type": "application/json"})
+        with urllib.request.urlopen(req, timeout=LONG) as r:
+            events = [x[6:] for x in r.read().decode().splitlines() if x.startswith("data: ")]
+        said = [json.loads(x) for x in events]          # ([DONE] would be none)
+        self.assertEqual("".join(x["choices"][0]["delta"].get("content", "") for x in said[:-1]), "half an answer")
+        self.assertEqual([x["choices"][0].get("finish_reason") for x in said[:-1] if x["choices"][0].get("finish_reason")], [])
+        self.assertIn("layer 31 never rang", said[-1]["error"]["message"])
 
     def test_both_passes_of_a_thinking_budget_go_to_one_engine(self):
         """The first ends at the budget; while the wrap-up goes out, its engine is replaced."""
