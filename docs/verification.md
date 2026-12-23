@@ -554,10 +554,11 @@ never merged and had a prompt pass's layers enqueued from a thread per card. Nob
 
 What has changed since: every kernel of the program is on every card before the first wait (`src/modules.hpp`;
 `bin/first_launch_test`). A card that never launches ends a window in seconds, not in some 40 minutes (`src/lost_word.cuh`;
-`bin/lost_word_test`). The front end ends an engine that owes an answer and says nothing (`engine_silence_s`).
+`bin/lost_word_test`).
 
-Should one stand still again, take the stack before ending it: `gdb -p PID -batch -ex "thread apply all bt"`, or
-`/proc/PID/task/*/stack` as root, and `nvidia-smi`.
+Should one stand still again, take the stack before ending it, and `nvidia-smi`:
+`gdb -nx -batch -iex "set print frame-arguments none" -iex "set print entry-values no" -p PID -ex "thread apply all bt 16"`, or
+`/proc/PID/task/*/stack` as root.
 
 ## Other GPUs
 
