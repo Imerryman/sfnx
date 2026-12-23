@@ -26,6 +26,7 @@ def again(d, label, phases):   # what several did together, reckoned anew from t
         if x := [r["first"] - r["prompt_ms"] / 1e3 for r in rows if r.get("prompt_ms") is not None]: m["late"] = st.median(x)
         who = sorted({r["who"] for r in rows})
         if p.startswith("one") and rows: alone[p[-1]] = together(rows, who)[p[-1]], turn100(rows)
+        if p.startswith("one") and rows: m["split"] = tuple(st.mean(v) for v in zip(*((r["first"] - (r.get("prompt_ms") or 0) / 1e3, (r.get("prompt_ms") or 0) / 1e3, r["last"] - r["sent"] - r["first"], 0.0) for r in rows)))
         if p in ("two", "beside", "three") and (x := both(rows, who)):
             inside = [r for r in rows if min(x[1], r["last"]) - max(x[0], r["sent"]) > (r["last"] - r["sent"]) / 2]
             each, t100 = together(rows, who), {w: turn100([r for r in inside if r["who"] == w]) if any(r["who"] == w for r in inside) else None for w in who}
@@ -35,6 +36,8 @@ def again(d, label, phases):   # what several did together, reckoned anew from t
             begin = lambda r: r["sent"] + r["first"]   # of a reply's writing; how much of that another's read lies over
             over = sum(min(r["last"] - begin(r), sum(max(0.0, min(r["last"], begin(o)) - max(begin(r), o["sent"])) for o in rows if o["who"] != r["who"])) for r in inside)
             m["beside_read"] = 100 * over / max(1e-9, sum(r["last"] - begin(r) for r in inside))
+            of = lambda f: sum(map(f, inside)) / len(inside)
+            m["split"] = of(lambda r: r["first"] - (r.get("prompt_ms") or 0) / 1e3), of(lambda r: (r.get("prompt_ms") or 0) / 1e3), of(lambda r: r["last"] - begin(r)) - over / len(inside), over / len(inside)
             if all(w in alone and t100[w] for w in who): m.update(work=sum(each[w] / alone[w][0] for w in who), work100=sum(alone[w][1] / t100[w] for w in who))
     return phases
 
@@ -94,7 +97,7 @@ for p in order:
     if any(m.get("long") for *_, m in cols): lines["read, tokens a second"] = [", ".join(num(x["rate"], 0) for x in m["long"]) or "-" for *_, m in cols]
     if any(m.get("first") for *_, m in cols):
         lines |= {"new tokens": get("new", 0), "first word, s": get("first"), "  9 in 10 within": get("first_p90"), "  of it not the read": get("late"), "first text or call, s": get("seen"), "written": get("n", 0), "tok/s a stream": get("speed", 1),
-                  "turn, s": get("turn"), "turn of 100 tokens, s": get("turn100"), "all, tok/s with reads": get("together", 1)}
+                  "turn, s": get("turn"), "  mean: waits+reads+writes": ["+".join(f"{v:.2f}" for v in m["split"][:3]) if m.get("split") else "-" for *_, m in cols], "  +beside another's read": [num(m["split"][3]) if m.get("split") else "-" for *_, m in cols], "turn of 100 tokens, s": get("turn100"), "all, tok/s with reads": get("together", 1)}
     if any("both_s" in m for *_, m in cols): lines |= {"  while all wrote, s": get("both_s", 0), "  turns in it": get("turns_both", 0), "  of it another's read, %": get("beside_read", 0), "  each, tok/s": [", ".join(f"{w} {v}" for w, v in m.get("each", {}).items()) for *_, m in cols]}
     if any("work" in m for *_, m in cols): lines |= {"work, by tokens": get("work"), "work, by turns": get("work100")}
     if any("fan_s" in m for *_, m in cols): lines |= {"sub-agents done, s": get("fan_s", 1), "  all, tok/s with reads": get("fan_rate", 1), "then the first word, s": get("back_first")}

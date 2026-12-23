@@ -20,6 +20,7 @@ fast_serve() {
     fast_engine; fast_load
     export FNX_MAX_CTX=262144 FNX_DS41_POOL_POSITIONS=393216 CONV_CACHE_MIB=6144
     export FNX_DS41_SERVER_PROMPT_PAIRS=1 FNX_DS41_ADMIT_STRIDE=1 FNX_DS41_ADMIT_OVERLAP=0 FNX_DS41_BULK_SHARED=1024 FNX_DS41_SERVER_PIPE=1
+    local x; for x in ${SET:-}; do export "${x?}"; done   # a run's own in place of these: hold.sh ... SET="NAME=VALUE NAME=VALUE"
 }
 # lab NAME N RUN...: fnx_run lanes_decode block N RUN... on one load, to OUT/NAME.log and .err. Its exit code is the lab's: 3 when a comparison failed, 124
 # when LAB_LIMIT ran out.

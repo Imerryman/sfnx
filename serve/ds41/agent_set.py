@@ -39,7 +39,7 @@ THOUGHTS = [   # {p}: the file or folder it turns to, {q}: the one before, {k}, 
     "A quick look at {p} will tell whether this is still used.", "So far: it comes in through {q}, gets cut into pieces, and {k} decides how large they are.", "I should look at how {l} is built before going on.",
     "This part is only for the other model. I can skip it.", "It is guarded by a lock, so the order is the order of arrival.", "I would have put this in {p}. Let me see whether it is there as well."]
 SAYS = ["", "", "", "", "", "Now `{p}`.", "That is where it starts. `{p}` next.", "I will look at who calls it.", "Checking `{p}`.", "One more place to look before I sum up."]
-CAPS = [640, 640, 420, 900, 640, 3200, 560, 640, 760, 1500, 640, 5200]   # characters a tool's answer has from the first request on, turn by turn
+CAPS = [430, 1840, 430, 3610, 1840, 430, 4920, 1840]   # characters a tool's answer has, turn by turn: 130, 560, 1,100 and 1,500 new tokens, as often as two captured sessions had them (median 560)
 KEEP = (".py", ".cpp", ".cu", ".hpp", ".cuh", ".inc", ".md", ".sh", ".json", ".toml", "Makefile")
 TOPS = ("src", "front", "tools", "serve", "docs", "bench", "Makefile", "README.md", "AGENTS.md", "CONTRIBUTING.md")
 
@@ -84,7 +84,8 @@ def session(name, system, repo, context, seed):
         elif kind == "search":
             asked.add(know[0])
             know = know[::-1]
-    return dict(messages=messages, tools=TOOLS, caps=CAPS), n
+    k = 3 * list(TASKS).index(name)   # each session at another place of the round
+    return dict(messages=messages, tools=TOOLS, caps=CAPS[k:] + CAPS[:k]), n
 
 
 if __name__ == "__main__":
