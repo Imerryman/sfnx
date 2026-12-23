@@ -114,11 +114,11 @@ class ParallelServiceYield(tp.FakeEngineCase):
         """Four short requests, one after another, while a prompt of about a second is read: how often that gave way."""
         self.start(2)
         self.engine.YIELDS_MAX = times
-        long = threading.Thread(target=lambda: self.chat("long " * 900, max_tokens=8))
+        long = threading.Thread(target=lambda: self.chat("long " * 750, max_tokens=64))
         long.start()
         for k in range(4):
             time.sleep(0.15)
-            self.assertEqual(self.chat(f"short {k}", max_tokens=8)["choices"][0]["message"]["content"], "ok, done.")
+            self.assertEqual(self.chat(f"short {k}", max_tokens=64)["choices"][0]["message"]["content"], "ok, done.")
         long.join(30)
         self.assertFalse(long.is_alive())
         self.assertFalse(any(self.engine.slot_busy))
