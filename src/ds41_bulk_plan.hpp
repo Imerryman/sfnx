@@ -128,6 +128,13 @@ inline std::vector<BulkChunk> bulk_chunks(size_t n, const BulkOption& o) {
     return out;
 }
 
+// Of the CPU pool's time what is a stage's while chunk c is in it. The stages work on neighbours: while the first has c the second has the one before it, and the
+// other way round. Half, if the other one computes experts for its chunk; by the plan, not by the clock. second_from: the second stage's first layer.
+inline double bulk_cpu_share(const std::vector<BulkChunk>& chunks, int c, bool second, int second_from) {
+    const int other = second ? c + 1 : c - 1;
+    return other >= 0 && other < int(chunks.size()) && chunks[size_t(other)].experts_from(second ? 0 : second_from) ? 0.5 : 1;
+}
+
 // Part p of C rows cut in G: rows [lo(p), lo(p + 1)).
 inline int bulk_lo(int C, int G, int p) { return int((long long) C * p / G); }
 

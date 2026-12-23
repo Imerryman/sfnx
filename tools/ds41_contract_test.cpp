@@ -958,6 +958,7 @@ void bulk_plan() {
         }
         size_t at = 0, work = 0;
         const auto chunks = bulk_chunks(n, o);
+        std::vector<std::vector<char>> asks;   // [chunk][layer]: a stage that begins with the layer has experts to compute for the chunk, by the walk
         {   // and the same chunks through every layer, for holding one to the other
             auto all = o;
             all.skip = 2;
@@ -976,13 +977,22 @@ void bulk_plan() {
                 work += size_t(c.kept(l + 1));
             }
             bool any = false;
+            asks.emplace_back(NL, 0);
             for (int l = NL - 1; l >= 0; --l) {   // a stage that begins with layer l: it has experts to compute if one of its layers answers a row of the chunk
                 for (int t = end - c.rows; t < end; ++t) any = any || out[size_t(l)][size_t(t)];
                 expect(c.experts_from(l) == any, "whether a stage computes experts for a chunk");
+                asks.back()[size_t(l)] = any;
             }
             at += size_t(c.rows);
         }
         expect(at == n && !chunks.empty(), "the whole read");
+        for (const int cut : {20, 22, 27})   // the pool's time is shared while the other stage computes experts for the chunk beside, and only then
+            for (int c = 0; c < int(chunks.size()); ++c) {
+                expect(bulk_cpu_share(chunks, c, false, cut) == (c && asks[size_t(c) - 1][size_t(cut)] ? 0.5 : 1), "the first stage's share of the CPU");
+                expect(bulk_cpu_share(chunks, c, true, cut) == (c + 1 < int(chunks.size()) && asks[size_t(c) + 1][0] ? 0.5 : 1), "the second stage's share of the CPU");
+            }
+        if (n == 9000)   // cut at 20 the second stage keeps an early chunk's rows and asks for nothing; near the end it asks for some
+            expect(chunks[0].kept(20) == chunks[0].rows && bulk_cpu_share(chunks, 1, false, 20) == 1 && bulk_cpu_share(chunks, int(chunks.size()) - 1, false, 20) == 0.5, "the CPU's share, early and late");
         if (n == 9000) expect(double(work) / double(n * NL) < .57, "a long read's early rows stop half way");
     }
     // The draft begins from a prompt's last 128 rows, whichever chunks have them: small ones too (FNX_DS41_BULK_SHARED), with a read that is stopped behind
