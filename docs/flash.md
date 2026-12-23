@@ -154,9 +154,9 @@ a day, M a few days, L a week or more.
 
 | | Step | Files | Proof | Waits for |
 |---|---|---|---|---|
-| 1 | Sizes, file contract, logit bias and decay floor, tokenizer pack. *Written* (S) | `nano_model.hpp`, `nano_math.hpp`, `model.hpp`, `card_split.hpp`, `model.cpp`, `data/flash-layout`, `data/tokenizer-flash`, `flash.mk` | `flash_contract_test`, `flash_math_test` against llama.cpp's operators, `test_flash_pack`: they pass. Nano's kernels the same PTX as before | nothing |
-| 2 | A test model of five blocks: 0-4, the draft block, embeddings, head. Every kind of block in 23.1 GB. *Written* (S) | `tools/gguf_cut.py`, `FNX_FLASH_BLOCKS=5` | llama.cpp's streams after blocks 0-4 are the whole model's | 23 GB of room on the GPU host |
-| 3 | llama.cpp's reference values: streams, picks with the gap to the eleventh, the indexer's rows, logits, the draft chain, the GDP state. *Written* (S) | `tools/flash_ref.cpp` | two chunk sizes agree; CPU against cards gives the bar (Nano's KL: 3.3e-3 to 3.8e-3) | step 2 |
+| 1 | Sizes, file contract, logit bias and decay floor, tokenizer pack. *Written* (S) | `nano_model.hpp`, `nano_math.hpp`, `model.hpp`, `card_split.hpp`, `model.cpp`, `data/flash-layout`, `data/tokenizer-flash`, `flash.mk` | `flash_contract_test`, `flash_math_test` against llama.cpp's operators, `test_flash_pack`; Nano's kernels the same PTX as before. All passed | nothing |
+| 2 | A test model of five blocks: 0-4, the draft block, embeddings, head. Every kind of block in 23.1 GB. *Written* (S) | `tools/gguf_cut.py`, `FNX_FLASH_BLOCKS=5` | llama.cpp's streams after blocks 0-4 are the whole model's. Passed on a small random model | 23 GB of room on the GPU host |
+| 3 | llama.cpp's reference values: streams, picks with the gap to the eleventh, the indexer's rows, logits, the draft chain, the GDP state. *Written* (S) | `tools/flash_ref.cpp` | two chunk sizes agree: to the bit on a small random model. CPU against cards gives the bar (Nano's KL: 3.3e-3 to 3.8e-3) | step 2 |
 | 4 | **The quality score**, on llama.cpp (S, then a night of cards or two) | `serve/flash/quality.sh` | right within two tries: Qwen has 84.4%, DeepSeek its own on the same order | a llama.cpp build; the cards |
 | 5 | Upstream into the DeepSeek branch: 75 conflicts in 18 files (M) | `nano_engine.cu`, `nano_kernels.cu`, `nano_prefill.cu`, `model.cpp`, `batch.cpp`, `session.cpp`, `Makefile` and others. Leave out what is made for Nano on three cards: `nano_v100/`, `nano_shared.cuh`, `nano_index_peer`, `nano_replica.cuh` | Nano's CPU tests, then its tokens on cards as before | PR #38 and #39 |
 | 6 | One K/V copy and one CPU mailbox a stage, on Nano (M) | `nano_engine.cu:507` (every card holds every slot), `model.cpp:1266` (refuses stages with CPU experts), `nano_tier.*`; the pattern is `ds41_tier.cu:222` | Nano on 4+2 cards with cold experts, within its KL bar | step 5; six cards |
@@ -169,8 +169,8 @@ a day, M a few days, L a week or more.
 | 13 | Bulk prompt reader for Nano's layers (L) | `ds41_bulk.cu`, `nano_prefill.cu`; upstream's cache-only draft fill (`nano_prefill.cu:38` there) | state and logits as the windows leave them | step 12 |
 | 14 | Draft vocabulary, server settings, front end, pictures (M) | `model.cpp:1393` (refuses one for Nano), `serve/sfnx-nano.json`, `front/` | tool and picture checks; a next turn that starts with the ids the model wrote | step 12 |
 
-**What breaks in Nano's kernels at Flash's sizes** (step 7; `make -f flash.mk kernels` shows it). GDP steps, the K/V store, the top 2,048, the experts and the
-Q8_0 matrices take any width.
+**What breaks in Nano's kernels at Flash's sizes** (step 7). `make -f flash.mk kernels` stops at the streams, then at the indexer's scores, and
+upstream also at the attention output. GDP steps, the K/V store, the top 2,048, the experts and the Q8_0 matrices take any width.
 
 | Kernel | Line, DeepSeek branch / upstream | Breaks because | Fix |
 |---|---|---|---|

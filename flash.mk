@@ -3,7 +3,7 @@
 #   make -f flash.mk                 bin/flash_contract_test and bin/flash_probe (g++-14 alone)
 #   make -f flash.mk math            bin/flash_math_test: GGML=a llama.cpp at 3ea58b12, GGML_LIB=the folder of its built ggml libraries
 #   make -f flash.mk headers         the shared headers and the loader compiled for Flash by nvcc; nothing links, there is no engine
-#   make -f flash.mk kernels         Nano's kernels at Flash's sizes: fails until they are ported, and says where (docs/flash.md, step 6)
+#   make -f flash.mk kernels         Nano's kernels at Flash's sizes: fails until they are ported, and says where (docs/flash.md, step 7)
 #   make -f flash.mk ref             bin/flash_ref, llama.cpp's reference values: GGML and GGML_LIB as for math, its libllama-common there too
 #   FNX_NCARD=6 or 8 (default 6), or 4 for the five-block model; BLOCKS=5 for that model; CUDA=the toolkit; LLAMA=llama.cpp's ggml headers as the
 #   Makefile takes them

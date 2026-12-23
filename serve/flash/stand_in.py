@@ -12,11 +12,11 @@ import gguf  # noqa: E402
 
 R = Path(__file__).resolve().parents[2]
 TOK = R / "data/tokenizer-nano"   # Flash's tokens, merges and special ids are Nano's
-SIZE = {5632: 64, 11264: 128, 22528: 256, 7168: 128, 1536: 32, 8192: 64, 1024: 32, 256: 16, 128: 16, 8: 2, 40: 2, 120: 6,
+SIZE = {5632: 64, 11264: 128, 22528: 256, 7168: 128, 1536: 32, 8192: 64, 1024: 128, 256: 16, 128: 16, 40: 2, 120: 6,
         2560: 128, 5120: 256, 15360: 768, 7680: 384, 28160: 1408}   # of a real dimension; the others (3, 4, 512 experts, the vocabulary) stay
-KEYS = {"attention.head_count": 4, "attention.key_length": 16, "attention.value_length": 16, "attention.indexer.head_count": 2,
-        "attention.indexer.key_length": 16, "attention.indexer.top_k": 64, "embedding_length": 64, "moe_latent_size": 32,
-        "ssm.group_count": 2, "ssm.inner_size": 128, "ssm.time_step_rank": 2}
+# the indexer keeps its 8 heads and 2,048 positions: with 2 heads many positions score exactly 0, and which of them are kept depends on where they lie
+KEYS = {"attention.head_count": 4, "attention.key_length": 16, "attention.value_length": 16, "attention.indexer.key_length": 16, "embedding_length": 64,
+        "moe_latent_size": 32, "ssm.group_count": 2, "ssm.inner_size": 128, "ssm.time_step_rank": 2}
 Q = gguf.GGMLQuantizationType
 
 
