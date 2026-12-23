@@ -415,8 +415,9 @@ struct Down {
     int fb0 = 0;   // the part's first FF block, of all the expert's: its D-blocks change where that number is one of eight
 };
 // out[t][i] for the 8 ng rows of a band, FF block after FF block over the part's nb (src/cpu_iq_ref.hpp iq_expert_part), n rows of activations
-// (x.q and x.d alone). pf > 0: the next FF block's weights are asked for while this one's are summed
-template <Kind K> void band8(const Grids& T, const Down& w, int nb, int ng, const Rows& x, int n, float* const* out, int pf) {
+// (x.q and x.d alone). pf > 0: the next FF block's weights are asked for while this one's are summed. there(b) returns once block b's activations
+// are in x: its rows may still be computed when this begins
+template <Kind K, class There> IQ_FN void band8_of(const Grids& T, const Down& w, int nb, int ng, const Rows& x, int n, float* const* out, int pf, There&& there) {
     constexpr int RB = iq::rest_bytes(K), S = 8;
     const int32_t* grid = T.of<K>();
     for (int t = 0; t < n; ++t)
@@ -428,6 +429,7 @@ template <Kind K> void band8(const Grids& T, const Down& w, int nb, int ng, cons
         const size_t on = pf > 0 && b + 1 < nb ? w.block : 0;
         if (on && (w.fb0 + b + 1) % 8 == 0)
             for (int g = 0; g < ng; g += 4) ask(d + w.dblock + (size_t) g * iq::D_BYTES);
+        there(b);
         const auto in_registers = [&](auto T_) __attribute__((always_inline)) {
             constexpr int NT = T_;
             V xs[NT][8], cs[NT][4];   // the FF block's activations are the same for every eight rows
@@ -483,6 +485,18 @@ template <Kind K> void band8(const Grids& T, const Down& w, int nb, int ng, cons
             }
         }
     }
+}
+
+constexpr uint8_t READY = 255;
+// ready[b]: READY once FF block b's activations are there (null: they all are)
+template <Kind K> void band8(const Grids& T, const Down& w, int nb, int ng, const Rows& x, int n, float* const* out, int pf, const std::atomic<uint8_t>* ready) {
+    band8_of<K>(T, w, nb, ng, x, n, out, pf, [&](int b) __attribute__((always_inline)) {
+        if (!ready) return;
+        for (unsigned spin = 1; ready[b].load(std::memory_order_acquire) != READY; ++spin) {   // (as spin_until, which counts jobs)
+            _mm_pause();
+            if ((spin & 4095u) == 0) std::this_thread::yield();
+        }
+    });
 }
 
 // ---------------------------------------------------------------- by kind

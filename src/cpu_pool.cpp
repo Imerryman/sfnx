@@ -122,7 +122,7 @@ struct CpuPool::Part {
     float* y = nullptr;       // [max_rows][n_out]: each entry row's down partial
     std::atomic<int>* gu_done = nullptr;       // [max_ent]: an entry's gate / up jobs done
     std::atomic<int>* band_cnt = nullptr;      // [n_out / 8]: a band's down jobs done
-    std::atomic<uint8_t>* blk_cnt = nullptr;   // [max_ent][nbp]: an FF block's gate / up jobs done (gu_split > 1)
+    std::atomic<uint8_t>* blk_cnt = nullptr;   // [max_ent][nbp]: an FF block's gate / up jobs done (gu_split > 1), iqk::READY once its h is there
     // the window rows as the i-quant kernels take them (iqk::Rows), where a layer's gate and up are i-quants; by row [k_in], [k_in], [kb][4]
     int8_t* px_q = nullptr;
     uint8_t* px_u = nullptr;
@@ -633,8 +633,7 @@ void CpuPool::job(int p, int j) {
     if (j == 0) {   // the part's counters for this batch (every later job waits for prep, which counts this one)
         for (int e = 0; e < P.ne; ++e) Q.gu_done[e].store(0, std::memory_order_relaxed);
         for (int k = 0; k < P.nbands; ++k) Q.band_cnt[k].store(0, std::memory_order_relaxed);
-        if (P.split > 1)
-            for (int i = 0; i < P.ne * Q.nbp; ++i) Q.blk_cnt[i].store(0, std::memory_order_relaxed);
+        for (int i = 0; i < P.ne * Q.nbp; ++i) Q.blk_cnt[i].store(0, std::memory_order_relaxed);
         Q.prep.fetch_add(1, std::memory_order_release);
         return;
     }
@@ -658,8 +657,9 @@ void CpuPool::job(int p, int j) {
     }
     j -= gu_all;
     const auto [ei, band] = place(j, P.nbands);
-    // flow: this entry's gate / up jobs were claimed before any down job, so they are running or done
-    spin_until(Q.gu_done[P.lpt[(size_t) ei]], P.gu_e[p]);
+    // flow: this entry's gate / up jobs were claimed before any down job, so they are running or done. An i-quant's down waits for them FF block
+    // by FF block, in the order they were claimed: with one expert in a call, half its workers would stand here until the last one is done
+    if (a_.kinds(P.b[0].layer).dn == iq::Kind::MXFP4) spin_until(Q.gu_done[P.lpt[(size_t) ei]], P.gu_e[p]);
     job_dn(p, ei, band);
 }
 
@@ -740,11 +740,14 @@ void CpuPool::job_gu(int p, int ei, int b, int hh) {
         }
     }
     // the block's int8 h once its rows are all in (the last of its gu_split jobs)
-    if (P.split == 1 || Q.blk_cnt[(size_t) e * Q.nbp + b].fetch_add(1, std::memory_order_acq_rel) == P.split - 1)
+    std::atomic<uint8_t>& cnt = Q.blk_cnt[(size_t) e * Q.nbp + b];
+    if (P.split == 1 || cnt.fetch_add(1, std::memory_order_acq_rel) == P.split - 1) {
         for (int i = 0; i < all; ++i) {
             const size_t sl = (size_t) (P.slot0[(size_t) e] + i);
             mx::quant32(Q.hf + sl * Q.ffp + (size_t) b * 32, Q.hq + sl * Q.ffp + (size_t) b * 32, Q.hd + sl * Q.nbp + b, Q.hc + sl * Q.nbp + b);
         }
+        cnt.store(iqk::READY, std::memory_order_release);
+    }
     Q.gu_done[e].fetch_add(1, std::memory_order_release);
 }
 
@@ -778,7 +781,7 @@ void CpuPool::job_dn(int p, int ei, int band) {
             at.block = bs, at.dblock = a_.block_stride(layer, NumaArena::DBLK), at.fb0 = Q.b0;
             iqk::Rows xi;
             for (int i = 0; i < n; ++i) xi.q[i] = h.q[i], xi.d[i] = h.d[i];
-            iqk::kernels(kind).band(grids(), at, Q.nbp, nr / 8, xi, n, yo, o_.pf);
+            iqk::kernels(kind).band(grids(), at, Q.nbp, nr / 8, xi, n, yo, o_.pf, f ? nullptr : Q.blk_cnt + (size_t) e * Q.nbp);
             continue;
         }
         for (int t0 = 0; t0 < n; t0 += 8) {

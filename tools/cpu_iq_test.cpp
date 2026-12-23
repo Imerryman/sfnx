@@ -8,6 +8,7 @@
 #include <immintrin.h>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -16,6 +17,7 @@
 #include <random>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -267,7 +269,7 @@ void down(Kind k, Of of, int rows, int ff, Rng& g) {
                 at.r = w.data() + (size_t) b0 * stride + (size_t) (rows / 8) * iq::A_BYTES + (size_t) g0 * iq::rest_bytes(k);
                 at.d = db.data() + (size_t) (b0 / 8) * dstride + (size_t) g0 * iq::D_BYTES;
                 at.block = stride, at.dblock = dstride, at.fb0 = b0;
-                K.band(grids(), at, b1 - b0, ng, S, n, to, n % 2 ? 512 : 0);
+                K.band(grids(), at, b1 - b0, ng, S, n, to, n % 2 ? 512 : 0, nullptr);
                 for (int t = 0; t < n; ++t) {
                     const float* v = &want[(size_t) (from + t) * rows + (size_t) g0 * 8];
                     check(same(to[t], v, (size_t) ng * 8), tag + ", FF blocks " + std::to_string(b0) + " to " + std::to_string(b1) + ", " + std::to_string(n) + " rows, row " + std::to_string(from + t) + first_bad(to[t], v, ng * 8));
@@ -375,7 +377,7 @@ void speed() {
         at.a = mem, at.r = mem + NG * iq::A_BYTES, at.d = mem + band - 320, at.block = unit, at.dblock = 320;
         for (int n : ns) {
             const auto one = [&] {
-                if (k != Kind::MXFP4) return iqk::kernels(k).band(grids(), at, NB, NG, x, n, to, 512);
+                if (k != Kind::MXFP4) return iqk::kernels(k).band(grids(), at, NB, NG, x, n, to, 512, nullptr);
                 for (int left = n; left > 0; left -= 8) {
                     if (left >= 8) mx_band<8>(mem, unit, NB, NG, m, to);
                     else if (left == 4) mx_band<4>(mem, unit, NB, NG, m, to);
