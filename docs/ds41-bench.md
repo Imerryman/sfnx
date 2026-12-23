@@ -6,10 +6,10 @@ scripts of [ds41-gpu-test-plan.md](ds41-gpu-test-plan.md) and run under the same
 | Work script | Minutes, with a load of 5 | What it answers |
 |---|---|---|
 | `std_agents.sh` | 22 | how fast one, two and three coding agents get on at 133,000 tokens, and an agent that starts three or five others |
-| `replay.sh` | 12 | the same for two captured sessions, with the pauses and lengths they had |
+| `replay.sh` | 12 | the same for two captured sessions, with the pauses and lengths they had; with `FREE=4000` replies end where the model ends them |
 | `ab_agents.sh` | 9 an arm | two agents with and without the switches that let streams go on beside a read |
 | `beside.sh` | 9 | what a short read and a writer cost each other |
-| `provoke.sh` | 15 | whether the server survives a read that was stopped, parked, or finds the page store full |
+| `provoke.sh` | 18 | whether the server survives a read that was stopped, parked, or finds the page store full |
 | `soak.sh` | hours | whether it is still the same server after hours of mixed traffic |
 | `polyglot_side.sh` beside any served run | 5-6 hours for all 225 | how well it codes, on the exercises other models did here |
 | `first_hour8.sh` | 60 | eight cards: the cards themselves, the kernels, one writer and two at a cut, then the server |
@@ -29,6 +29,11 @@ Read the lines in this order:
 `agent_table.py RUN...` sets runs beside each other, with what the cards did meanwhile. With `FNX_DS41_BUSY=1` the engine's own counters are in it.
 
 **A second run needs a second load.** Experts move towards what a session asks for, so the same conversations are faster the second time.
+
+**What a difference has to be.** One agent alone repeats to within 1% from load to load. Several together do not: they answer differently each time, and
+their total hangs on how long the replies happen to be. Two agents made 58, 56 and 46 tok/s on three loads of builds that are equally fast alone; the
+first two runs had replies of 1,000 tokens in them, the third none over 125. So a difference under 20% between single runs of several agents says
+nothing. Run both sides twice, turn about.
 
 ## Polyglot
 
@@ -53,3 +58,4 @@ serve/ds41/background.sh $BASE/queue.txt                               # or a li
 - A script needs a rehearsal against the stand-in engine first: `rehearse_ci.sh TREE BENCH WORK.sh...`. Its stamp covers the script and the clients it
   uses, and nothing else in `BASE/bench`.
 - Captured sessions stay on the box. `replay_agents.py` writes figures and never text.
+- `cut_replies.py` asks a running server what it reads again after a reply that was cut short, by where the reply ended and how it was sent back.
