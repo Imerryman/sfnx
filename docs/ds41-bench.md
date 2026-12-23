@@ -28,7 +28,6 @@ Read the lines in this order:
 1. **turn of 100 tokens**: the first word and the speed at their medians. It does not hang on how much a run happened to write.
 2. **work**: two or three agents together against each alone. 1.0 means that they get no more done than one after the other would.
 3. **longest pause** and **9 in 10 within**: what a user notices.
-
 4. **mean: waits+reads+writes**, and what of a turn lay beside another's read. Totals mislead: a run in which the model happens to write little spends more of
    its time reading, and makes fewer tokens a second with nothing slower. The seconds of a whole turn say where they went.
 
