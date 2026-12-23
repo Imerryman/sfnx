@@ -73,6 +73,9 @@ __device__ inline float take(const unsigned long long* p, unsigned tag, unsigned
         if (unsigned(bits >> 32) == tag) return __uint_as_float(unsigned(bits));
         unsigned long long now;
         asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(now));
+        // A card that has given up on a word does not wait for the next ones. With 10 s for each, eight a sum and 54 sums a window, it took more than an hour
+        // before anybody heard of a card that never came.
+        if (now - start > 1000000ull && (*static_cast<volatile unsigned*>(err) & 1u)) return 0.f;
         if (now - start > 10000000000ull) { atomicOr(err, 1u); return 0.f; }
     }
 }

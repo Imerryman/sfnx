@@ -1,5 +1,6 @@
 // Read-only diagnostics for successful solo text admissions on a frozen DS41 pool.
 #pragma once
+#include "ds41_tier_admit.hpp"
 #include "ds41_model.hpp"
 #include "env.hpp"
 #include <cstdint>
@@ -13,7 +14,7 @@ namespace fnx::ds41 {
 inline bool solo_routes_option(bool pool) {
     const auto mode = env_int("FNX_DS41_SOLO_ROUTES", 0);
     if (mode == 0) return false;
-    if (mode != 1 || !pool || env_int("FNX_TIER_ADMIT", 1) != 0)
+    if (mode != 1 || !pool || tier_admit_option())
         throw std::runtime_error("FNX_DS41_SOLO_ROUTES=1 needs a frozen DS41 CPU pool");
     return true;
 }

@@ -12,6 +12,7 @@ import urllib.request
 from pathlib import Path
 from unittest import mock
 from front import test_parallel as tp
+from front.server import StrataEngine, rest_of
 
 
 class ParallelServiceYield(tp.FakeEngineCase):
@@ -109,6 +110,27 @@ class ParallelServiceYield(tp.FakeEngineCase):
         yields = [x.split()[1:] for x in log if x.startswith("YIELD ")]
         self.assertEqual(yields[:1], [[admitted[0][1], str(80 * 32)]], log)
         self.assertFalse(any(self.engine.slot_busy))
+
+    def shorts_beside_a_long_read(self, times):
+        """Four short requests, one after another, while a prompt of about a second is read: how often that gave way."""
+        self.start(2)
+        self.engine.YIELDS_MAX = times
+        long = threading.Thread(target=lambda: self.chat("long " * 750, max_tokens=64))
+        long.start()
+        for k in range(4):
+            time.sleep(0.15)
+            self.assertEqual(self.chat(f"short {k}", max_tokens=64)["choices"][0]["message"]["content"], "ok, done.")
+        long.join(30)
+        self.assertFalse(long.is_alive())
+        self.assertFalse(any(self.engine.slot_busy))
+        return sum(x.startswith("YIELD ") for x in self.log.read_text().splitlines())
+
+    def test_a_read_gives_way_twice(self):
+        self.assertEqual(self.shorts_beside_a_long_read(2), 2)
+
+    def test_a_read_gives_way_as_often_as_it_is_told(self):
+        """giveway_times: agents' short turns go before a read of a minute, not two of them."""
+        self.assertGreater(self.shorts_beside_a_long_read(10), 2)
 
     def test_no_way_given_to_a_long_one(self):
         """Two prompts of about the same length: no BYIELD (it only goes to a much shorter one)."""
@@ -494,6 +516,281 @@ class ParallelServiceYield(tp.FakeEngineCase):
         t.join(60)
         self.assertEqual(res["r"]["choices"][0]["message"]["content"], "ok, done.")
         self.assertEqual(self.get("/metrics")["live"]["queued"], 0)
+
+
+class OwedLanes(tp.FakeEngineCase):
+    """A lane with the part read of a request that gave way is nobody else's in the engine until that request is back, or BGONE says that it is not coming.
+    A request that forgets to say so leaves a lane that no prompt gets."""
+
+    def shorter_one_waits(self):
+        self.start(2, more=["--nosolo", "--pace", "0.02", "--log-done"])
+        with self.engine.slot_cv:
+            self.engine.wait_lens.append([[0] * 100, object(), (), 0, time.monotonic()])
+            self.engine.waiting += 1
+
+    def gives_way(self, text=b"x" * 4000):
+        """A long read that has a shorter one waiting (the test itself): -> its thread, its cancel event. Nobody has the control lines."""
+        self.shorter_one_waits()
+        e, gone = self.engine, threading.Event()
+        read = threading.Thread(target=lambda: list(e.generate(list(text), 60, {}, gone)))
+        read.start()
+        return read, gone
+
+    def until(self, what):
+        end = time.time() + 20
+        while not what():
+            self.assertLess(time.time(), end, self.logged())
+            time.sleep(0.01)
+
+    def logged(self):
+        return [x.split() for x in self.log.read_text().splitlines()] if self.log.exists() else []
+
+    def test_one_that_goes_while_its_lane_waits(self):
+        read, gone = self.gives_way()
+        self.until(lambda: self.engine.slot_owed)
+        slot = next(iter(self.engine.slot_owed))
+        self.assertTrue(self.engine.slot_busy[slot])
+        gone.set()
+        read.join(20)
+        self.until(lambda: self.logged()[-1][0] == "GONE")
+        self.assertEqual(self.logged()[-1], ["GONE", str(slot), "1"])   # (under the number it gave way with)
+        self.assertEqual((self.engine.slot_owed, any(self.engine.slot_busy)), ({}, False))
+
+    def test_one_that_goes_in_the_moment_it_gives_way(self):
+        """The engine has kept the lane, the request does not come to know of it. Nor does the next one take that for its own."""
+        send, take, turns, box = StrataEngine._send, StrataEngine._take_control, [], []
+
+        def leaves(e, text):
+            send(e, text)
+            if text.startswith("BYIELD "):
+                self.until(lambda: box)
+                box[0].set()
+
+        def turn(e, *a, **k):
+            turns.append(k["who"])
+            return (yield from take(e, *a, **k))
+        with mock.patch.object(StrataEngine, "_send", leaves), mock.patch.object(StrataEngine, "_take_control", turn):
+            read, gone = self.gives_way()
+            box.append(gone)
+            read.join(20)
+            self.until(lambda: self.logged()[-1][0] == "GONE")
+            self.assertEqual([x[0] for x in self.logged()], ["BGEN", "YIELD", "GONE"])
+            self.assertEqual(self.logged()[-1][1:], ["0", "1"])
+            self.assertEqual((self.engine.slot_owed, any(self.engine.slot_busy)), ({}, False))
+            with self.engine.slot_cv:
+                self.engine.wait_lens.clear()
+                self.engine.waiting = 0
+            self.assertTrue([t for t in self.engine.generate(list(b"another"), 60, {}, threading.Event()) if t is not None])
+        self.assertEqual(len(turns), 2, "the next request waited for a second turn")
+
+    def test_one_whose_reader_leaves_before_it_gives_way(self):
+        """The stream is closed when the way has been asked for: what the engine still says of it, YIELDED too, is read without anybody."""
+        self.shorter_one_waits()
+        send, sent = StrataEngine._send, []
+
+        def note(e, text):
+            sent.append(text.split()[0])
+            send(e, text)
+        with mock.patch.object(StrataEngine, "_send", note):
+            stream = self.engine.generate(list(b"x" * 4000), 60, {}, threading.Event())
+            while "BYIELD" not in sent:
+                next(stream)
+            stream.close()
+        self.until(lambda: self.logged()[-1][0] == "GONE")
+        self.assertEqual(self.logged()[-1], ["GONE", "0", "1"])
+        self.assertEqual((self.engine.slot_owed, any(self.engine.slot_busy)), ({}, False))
+
+    def comes_back(self):
+        """The shorter one is through."""
+        with self.engine.slot_cv:
+            self.engine.wait_lens.pop(0)
+            self.engine.waiting -= 1
+            self.engine.slot_cv.notify_all()
+
+    def test_one_whose_slot_has_a_stream_when_it_comes_back(self):
+        """The front end's view and the engine's differ, and the engine refuses its second BGEN (#1994). It goes on in another slot, and the stream is left alone."""
+        read, _ = self.gives_way(b"SQUAT" + b"x" * 4000)
+        self.until(lambda: self.engine.slot_owed)
+        self.comes_back()
+        read.join(20)
+        self.until(lambda: any(x[:2] == ["BDONE", "0"] for x in self.logged()))
+        log = self.logged()
+        self.assertEqual([x[:2] for x in log if x[0] in ("BGEN", "REFUSED")], [["BGEN", "0"], ["REFUSED", "0"], ["BGEN", "1"]])
+        self.assertIn(["BDONE", "0", "61"], log, "the other's stream was cut short")
+        self.assertEqual(self.engine.slot_owed, {})
+
+    def test_one_that_comes_back_to_an_engine_started_again(self):
+        """Its slot was the old engine's: in the new one somebody else has it."""
+        read, _ = self.gives_way()
+        e = self.engine
+        self.until(lambda: e.slot_owed)
+        with e.slot_cv:                                 # as a start leaves it, and then another request in slot 0
+            e.gen += 1
+            e.slot_busy, e.slot_claims, e.slot_owed = [True, False], {0}, {}
+        self.comes_back()
+        read.join(20)
+        self.assertEqual([x[1] for x in self.logged() if x[0] == "BGEN"], ["0", "1"])
+        self.assertEqual((e.slot_busy, e.slot_claims), ([True, False], {0}))
+
+    def test_nobody_waits_for_ever(self):
+        """The control lines are whoever's comes first. One that has seen TURNS_MAX others go since it began to wait is the next, however many there are."""
+        self.start(2, more=["--nosolo"])
+        e, order = self.engine, []
+
+        def wait(name):
+            for _ in e._take_control(threading.Event(), [0] * 10, who=name):
+                pass
+            order.append(name)
+            e.ctl.release()
+        for _ in range(3):
+            order.clear()
+            e.ctl.acquire()
+            threads = [threading.Thread(target=wait, args=(name,)) for name in [*range(20), "long"]]
+            for k, t in enumerate(threads):
+                t.start()
+                self.until(lambda: len(e.wait_lens) == k + 1)
+            with e.slot_cv:
+                e.wait_lens[-1][3] -= e.TURNS_MAX       # so many have gone before it
+            time.sleep(0.7)                             # (they look every half a second)
+            e.ctl.release()
+            for t in threads:
+                t.join(20)
+            self.assertEqual((order[0], len(order)), ("long", 21))
+
+    def test_one_that_does_not_look_holds_nobody_up(self):
+        """A request whose client takes nothing more stands still in the middle of its wait: its turn is not waited for."""
+        self.start(2, more=["--nosolo"])
+        e = self.engine
+        with e.slot_cv:
+            e.wait_lens.append([[0] * 100, object(), (), e.ctl_epoch - e.TURNS_MAX, time.monotonic() - 2.5])
+            e.waiting += 1
+        t0 = time.time()
+        self.assertTrue([t for t in e.generate(list(b"another"), 60, {}, threading.Event()) if t is not None])
+        self.assertLess(time.time() - t0, 2.0)
+
+
+class GiveWayByNewTokens(tp.FakeEngineCase):
+    """giveway_new_tokens, for agents behind one system prompt: a read is as long as what it has to read, from its first moment on."""
+
+    def together(self, *new, least=None):
+        """Prompts of so many tokens each behind 2,000 that every slot holds, all at once; -> how often one gave way. A piece takes 0.6 s: the front end asks for
+        a way after half a second of silence, before the first progress line."""
+        self.start(4, more=["--nosolo", "--held", "2000", "--pace", "0.12", "--pp-every", "5"])
+        self.engine.giveway_new, self.engine.YIELDS_MAX = True, 100
+        if least is not None:
+            self.engine.GIVEWAY_LEAST = least
+        begin, said = list(b"x" * 2000), [None] * len(new)
+        self.engine.slot_held = [list(begin) for _ in self.engine.slot_held]
+
+        def go(k):
+            stream = self.engine.generate(begin + [97 + k] * new[k], 60, {}, threading.Event())
+            said[k] = bytes(t for t in stream if t is not None and t < 256)
+        threads = [threading.Thread(target=go, args=(k,)) for k in range(len(new))]
+        for t in threads:
+            t.start()
+            time.sleep(0.05)
+        for t in threads:
+            t.join(60)
+        self.assertEqual(said, [b"ok, done."] * len(new))
+        self.assertFalse(any(self.engine.slot_busy))
+        return sum(x.startswith("YIELD ") for x in self.log.read_text().splitlines())
+
+    def test_two_short_ones_do_not_send_each_other_back(self):
+        """602 and 554 tokens behind 18,609 held ones took 170 s: each looked 19,000 long until its first progress line, and gave way to the other."""
+        self.assertEqual(self.together(602, 554), 0)
+
+    def test_nor_by_the_count_alone(self):
+        self.assertEqual(self.together(602, 554, least=0), 0)
+
+    def test_a_long_one_gives_way_once_and_is_not_let_in_again(self):
+        self.assertEqual(self.together(1500, 100), 1)
+
+
+class EnoughThinking(tp.FakeEngineCase):
+    """A request that reaches its thinking budget in a slot goes on with a prompt of its own. The engine is past the budget by then: the prompt has to have
+    what it wrote there, for the lane has it too, and a lane does not go back."""
+
+    def start(self, *a, **k):
+        super().start(*a, **k)
+        self.svc.hands_over = True              # as with DeepSeek's template
+
+    def logged(self):
+        return [x.split() for x in self.log.read_text().splitlines()]
+
+    def ask(self, text, budget, max_tokens=2000):
+        body = {"messages": [{"role": "user", "content": text}], "max_tokens": max_tokens, "reasoning_effort": "high", "reasoning_budget_tokens": budget}
+        req = urllib.request.Request(self.base + "/v1/chat/completions", data=json.dumps(body).encode(), headers={"Content-Type": "application/json"})
+        with urllib.request.urlopen(req, timeout=60) as r:
+            return json.loads(r.read().decode())["choices"][0]["message"]
+
+    def test_the_next_prompt_has_all_that_the_lane_has(self):
+        self.start(2, more=["--nosolo", "--log-done"])
+        said = self.ask("LONGREPLY please", 10)
+        self.assertEqual(said["content"], "ok, " + "la " * 15 + "done.")
+        log = self.logged()
+        prompts = [int(x[2]) for x in log if x[0] == "BGEN"]
+        written = next(int(x[2]) for x in log if x[0] == "BDONE")
+        wrap = len(self.svc.tok.encode(self.svc.profile.wrap_up, parse_special=True))
+        self.assertGreater(written, 10, log)                             # (else nothing is tested)
+        self.assertEqual(prompts, [prompts[0], prompts[0] + written + wrap], log)
+        self.assertTrue(said["reasoning_content"].startswith(("ok, " + "la " * 15)[:written]), said)
+        self.assertFalse(any(self.engine.slot_busy))
+
+    def test_thinking_that_ends_by_itself_at_the_budget(self):
+        """The tokens handed over begin the closing mark: no wrap-up into the middle of it."""
+        self.start(2, more=["--nosolo", "--log-done"])
+        said = self.ask("BRIEFLY please", 6)
+        self.assertEqual((said["reasoning_content"], said["content"]), ("hm, hm", "ok, done."))
+
+    def test_a_stream_told_that_it_is_enough(self):
+        """What it gives then is what its slot holds, but for the last token, which no window has taken in yet."""
+        self.start(2, more=["--nosolo"])
+        prompt, got = list(b"LONGREPLY and more"), []
+        stream = self.engine.generate(prompt, 60, {}, threading.Event())
+        while len(got) < 10:
+            if (t := next(stream)) is not None: got.append(t)
+        late = [t for t in rest_of(stream) if t is not None]
+        self.assertTrue(late)
+        self.assertLess(len(late), 6)
+        self.assertIn((prompt + got + late)[:-1], self.engine.slot_held)
+        self.assertFalse(any(self.engine.slot_busy))
+
+    def test_another_one_takes_the_slot_in_between(self):
+        """Between the two prompts the slot is anybody's who waits for one. The second prompt has everything, so it is read again elsewhere: slower, not wrong."""
+        self.start(2, more=["--nosolo", "--log-done", "--held", "400"])      # (no read is long enough to give way)
+        encode, wrap_up, said = self.svc.tok.encode, self.svc.profile.wrap_up, {}
+
+        def slowly(text, **k):
+            if text == wrap_up:
+                time.sleep(0.5)
+            return encode(text, **k)
+
+        def go(name, ask, *a):
+            said[name] = ask(*a)
+        with mock.patch.object(self.svc.tok, "encode", slowly):
+            threads = [threading.Thread(target=go, args=a) for a in (("long", self.ask, "LONGREPLY please", 20), ("other", self.chat, "TAG=b please", 200), ("short", self.chat, "short"))]
+            for t in threads:
+                t.start()
+                time.sleep(0.1)
+            for t in threads:
+                t.join(30)
+        log = self.logged()
+        admitted = [(x[1], int(x[2])) for x in log if x[0] == "BGEN"]
+        written = next(int(x[2]) for x in log if x[0] == "BDONE")
+        self.assertEqual([slot for slot, _ in admitted[:3]], ["0", "1", "0"], log)
+        self.assertLess(admitted[2][1], admitted[0][1])                       # the short one, in the slot the long one left
+        self.assertEqual(admitted[3][1], admitted[0][1] + written + len(encode(wrap_up, parse_special=True)), log)
+        self.assertEqual(said["long"]["content"], "ok, " + "la " * 15 + "done.")
+        self.assertEqual(said["short"]["choices"][0]["message"]["content"], "ok, done.")
+        self.assertFalse(any(self.engine.slot_busy))
+
+    def test_with_any_other_model_the_stream_ends_there(self):
+        """What the engine wrote past the budget is dropped, and the slot is anybody's: as ever, for nothing else was looked at with them."""
+        tp.FakeEngineCase.start(self, 2, more=["--nosolo", "--log-done"])
+        self.assertFalse(self.svc.hands_over)
+        self.assertEqual(self.ask("LONGREPLY please", 10)["content"], "ok, " + "la " * 15 + "done.")
+        prompts = [int(x[2]) for x in self.logged() if x[0] == "BGEN"]
+        self.assertEqual(prompts, [prompts[0], prompts[0] + 10 + len(self.svc.tok.encode(self.svc.profile.wrap_up, parse_special=True))])
 
 
 if __name__ == "__main__":

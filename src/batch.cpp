@@ -103,19 +103,7 @@ void BatchDecoder::fit(const std::vector<BatchLane*>& lanes, const std::vector<i
     fit(lanes);
 }
 
-void BatchDecoder::fit(const std::vector<BatchLane*>& lanes) {
-    if ((int) lanes.size() > MAXT) throw std::runtime_error("batch decoder: more lanes than a window's rows");
-    for (;;) {
-        int rows = 0;
-        BatchLane* most = nullptr;
-        for (BatchLane* L : lanes) {
-            rows += L->rows();
-            if (!most || L->drafts.size() > most->drafts.size()) most = L;
-        }
-        if (rows <= MAXT) return;
-        most->cut(most->rows() - 1);
-    }
-}
+void BatchDecoder::fit(const std::vector<BatchLane*>& lanes) { cut_to_window(lanes, MAXT); }
 
 int BatchDecoder::draft_one(BatchLane& L, int T, bool from_main, int src_row, const std::vector<int>& toks, int pos0,
                             const std::vector<int>& pen_seq, Dist& q) {
@@ -413,11 +401,11 @@ void BatchDecoder::draft_next(const std::vector<BatchLane*>& lanes, const std::v
             blocked_streak_ = 0;
         }
     }
-    if (trace_) {   // FNX_BATCH_TRACE: each lane's offer (chain or lookup, reach by position) and its plan
+    if (trace_) {   // FNX_BATCH_TRACE: each lane's offer (a block source's, chain or lookup, reach by position) and its plan
         std::string s = "batch plan:";
         for (size_t g = 0; g < offers.size(); ++g) {
             char buf[64];
-            std::snprintf(buf, sizeof buf, " | %s d=%d", offers[g].chain ? "chain" : "look", plan[g]);
+            std::snprintf(buf, sizeof buf, " | %s d=%d", use_block[g] ? "block" : offers[g].chain ? "chain" : "look", plan[g]);
             s += buf;
             for (size_t j = 0; j < offers[g].reach.size() && j < 6; ++j) {
                 std::snprintf(buf, sizeof buf, " %.2f", offers[g].reach[j]);

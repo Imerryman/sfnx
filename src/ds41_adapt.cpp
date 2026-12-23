@@ -98,10 +98,11 @@ void planes_from_blocks(const uint8_t* src, size_t blocks, uint8_t* dst) {
 }
 
 Residency::Residency(LoadPlan& plan, std::vector<LoadedCard>& cards, const cpu::NumaArena& arena, CardCopies& copies, const Options& o)
-    : plan_(plan), cards_(cards), arena_(arena), copies_(copies), o_(o), loaded_(plan.resident), heat_(size_t(NL) * NEXP), held_(size_t(NL) * NEXP), fresh_(plan.model.stages.size()) {
+    : plan_(plan), cards_(cards), arena_(arena), copies_(copies), o_(o), loaded_(plan.resident), heat_(size_t(NL) * NEXP), held_(size_t(NL) * NEXP), fresh_(plan.model.stages.size()),
+      at_once_(o.swaps), plus_(o.plus) {
     const auto& stages = plan.model.stages;
-    if (!arena.packed8() || o.swaps < 1 || (o.threads < 1) != copies.queued() || cards.size() != plan.model.cards.size())
-        throw std::runtime_error("ds41 residency: needs packed cold experts, a swap and a thread, or cards that order the copies");
+    if (stages.size() > stats_.by_stage.size() || !arena.packed8() || o.swaps < 1 || (o.threads < 1) != copies.queued() || cards.size() != plan.model.cards.size())
+        throw std::runtime_error("ds41 residency: needs one or two stages, packed cold experts, a swap and a thread, or cards that order the copies");
     for (const auto& st : stages) {
         const auto& lead = cards.at(st.card0).experts;
         std::vector<int> free;
@@ -131,6 +132,11 @@ Residency::~Residency() {
     }
     work_.notify_all();
     for (auto& t : threads_) t.join();
+}
+
+void Residency::rule(int swaps, float plus) {
+    if (swaps < 1 || swaps > o_.swaps) throw std::runtime_error("FNX_DS41_ADAPT_SWAPS: the load left " + std::to_string(o_.swaps) + " free expert slots a card");
+    at_once_ = swaps, plus_ = plus;
 }
 
 int Residency::stage_of(int layer) const {
@@ -243,7 +249,7 @@ Residency::Best Residency::best(int l) const {
             if (h > hot) hot = h, b.in = e;
         } else if (h < low && arena_.slot_of(l, e) >= 0) low = h, b.out = e;
     }
-    if (b.in < 0 || b.out < 0 || !(hot > o_.margin * low + o_.plus)) return {};
+    if (b.in < 0 || b.out < 0 || !(hot > o_.margin * low + plus_)) return {};
     b.gain = hot - low;
     return b;
 }
@@ -295,7 +301,8 @@ void Residency::decide(long launched, long oldest, int stage) {
         fresh_[s] = 0;
         std::vector<Best> b;
         for (int l = stages[s].lo; l < stages[s].hi; ++l) b.push_back(best(l));
-        while (!free_slots_[s].empty()) {
+        int moving = int(std::count_if(swaps_.begin(), swaps_.end(), [&](const Swap& w) { return size_t(w.stage) == s; }));   // (or not done with the old slot)
+        for (; moving < at_once_ && !free_slots_[s].empty(); ++moving) {
             const auto top = std::max_element(b.begin(), b.end(), [](const Best& x, const Best& y) { return x.gain < y.gain; });
             if (!(top->gain > 0)) break;
             const int l = stages[s].lo + int(top - b.begin());
@@ -318,7 +325,7 @@ void Residency::flip(Swap& sw, long ticket) {
     plan_.resident[sw.layer][sw.in] = 1;
     plan_.resident[sw.layer][sw.out] = 0;
     sw.at = ticket;
-    ++stats_.flipped;
+    ++stats_.flipped, ++stats_.by_stage[size_t(sw.stage)];
 }
 
 const std::vector<Residency::Flip>& Residency::flips(int stage, long ticket) {

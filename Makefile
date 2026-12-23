@@ -273,7 +273,7 @@ bin/ds41_migration_gpu_test: build/tool_ds41_migration_gpu_test.o build/ds41_mod
 bin/sfnx_input_test: tools/sfnx_input_test.cpp tools/sfnx_input.hpp src/env.hpp
 	mkdir -p bin && g++-14 -O2 -std=c++17 -Wall -pthread -o $@ tools/sfnx_input_test.cpp
 # the batched drafts' row plan, on the CPU alone
-bin/batch_plan_test: tools/batch_plan_test.cpp src/batch_plan.hpp src/session_stops.hpp tools/serve_pages.hpp tools/serve_clone.hpp src/env.hpp build/model
+bin/batch_plan_test: tools/batch_plan_test.cpp src/batch_drafts.hpp src/batch_plan.hpp src/session_stops.hpp tools/serve_pages.hpp tools/serve_clone.hpp tools/serve_sched.hpp src/env.hpp build/model
 	mkdir -p bin && g++-14 -O2 -std=c++17 -Wall $(MODEL_DEFS) -o $@ tools/batch_plan_test.cpp
 # the prompt path's ring plan against the two- and three-card sequences, and every supported count's sum, on the CPU
 bin/pf_ring_plan_test: tools/pf_ring_plan_test.cpp src/pf_ring_plan.hpp src/pipe.hpp src/card_split.hpp src/model.hpp src/gguf.hpp build/ncard build/model

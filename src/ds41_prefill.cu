@@ -130,6 +130,7 @@ void Engine::arena_churn(){
     ds41::pool_tick(*m_.ds41_rt, admission_prefill_ ? ds41::AdmissionPhase::prefill : ds41::AdmissionPhase::window, stage_busy());
 }
 std::string Engine::tier_line(bool delta){return ds41::pool_stats(*m_.ds41_rt,delta);}
+std::array<uint64_t, 3> Engine::experts_moved() const { return ds41::adapt_moves(*m_.ds41_rt); }
 ds41::PoolPhaseSnapshot Engine::pool_phase_snapshot() const {
     if (in_flight() || !pending_.empty() || !rows_pending_.lanes.empty())
         throw std::runtime_error("ds41 phase timing: uncommitted window at snapshot");
@@ -196,6 +197,7 @@ bool Engine::can_pair_prompt() const {
 }
 
 bool Engine::reads_in_bulk() const { return bulk_ != nullptr; }
+int Engine::bulk_beside_from() const { return m_.ds41_rt->bulk_now.beside_from; }
 bool Engine::bulk_reading() const { return bulk_ && bulk_->reading(); }
 Engine::VramLeft Engine::vram_left() const { return {free_vram_mib(), device_allocations + captures_solo + captures_batched + captures_draft}; }
 std::unique_lock<std::mutex> Engine::bulk_gate(int stage) const { return bulk_ ? std::unique_lock<std::mutex>(bulk_->gate(stage)) : std::unique_lock<std::mutex>{}; }
@@ -278,6 +280,30 @@ std::vector<Engine::LaneCopy> Engine::lane_copy(size_t rows) const {
         }
     }
     return out;
+}
+
+uint64_t Engine::lane_bits() const {
+    uint64_t h = 14695981039346656037ull;
+    const auto add = [&](const void* from, size_t bytes) {
+        const auto* p = static_cast<const unsigned char*>(from);
+        for (uint64_t w = 0; bytes; p += std::min<size_t>(8, bytes), bytes -= std::min<size_t>(8, bytes)) {
+            w = 0, std::memcpy(&w, p, std::min<size_t>(8, bytes));
+            h = (h ^ w) * 1099511628211ull, h ^= h >> 29;
+        }
+    };
+    const size_t end = size_t(pos_);
+    const auto last_of = [&](const ds41_attn::Window* ring, size_t length) {   // (older places of a ring hold what was there before)
+        for (size_t i = end - std::min({end, length, size_t(128)}); i < end; ++i) add(ring + i % length, sizeof *ring);
+    };
+    for (const auto& c : lane_copy(end)) {
+        for (int l = 0; l < NL; ++l) {
+            if (!c.window[l].empty()) last_of(c.window[l].data(), c.window[l].size());
+            add(c.rows[l].data(), c.rows[l].size() * sizeof(ds41_attn::Compressed)), add(c.keys[l].data(), c.keys[l].size() * sizeof(ds41_attn::IndexKey));
+        }
+        const size_t ring = c.draft.size() / ds41::DS_BLOCKS;
+        for (size_t d = 0; ring && d < size_t(ds41::DS_BLOCKS); ++d) last_of(c.draft.data() + d * ring, ring);
+    }
+    return h;
 }
 
 // A lane parked and brought back, on every card and on the drafter's too: the same bits, or what differs.

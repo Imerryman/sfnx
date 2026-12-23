@@ -5,13 +5,14 @@
 // core it is given: run it only with the box to itself (a test window: remote.sh --kind bench), never beside prod.
 //   bin/cpu_pool_bench [--shape ds41|nano|both] [--rows 1,2,4,8,16] [--experts 1,2,4,6,8] [--slots N] [--nodes 0,1]
 //                      [--threads N] [--reps N] [--spin-us N] [--gu-split N] [--dn-rows N] [--pf N] [--no-calib]
-//                      [--no-mailbox] [--pack8] [--warm US] [--chunk ROWS --experts N [--each R] [--mix 0,2]]
+//                      [--no-mailbox] [--pack8] [--small-pages] [--warm US] [--chunk ROWS --experts N [--each R] [--mix 0,2]]
 //   --nodes: the arena's parts (default: every node this process may take memory from and run on)
 //   --pack8: eight rows' blocks together, as DeepSeek's frozen experts are kept (FNX_DS41_CPU_PACK8)
 //   --chunk ROWS: a bulk read's calls (FNX_DS41_BULK_ROWS) and nothing else: N experts whose rows, R each on the mean, a few with many and
 //     most with few, are spread over ROWS; --pf and --mix take lists here, --threads too
 //   --slots 2 or so: the weights stay in L3, against RAM's time at the default
 //   --warm US: each call's experts guessed right US microseconds before it (CpuPool::warm)
+//   --small-pages: the arena on 4 KiB pages, for what those experts lose that found no huge ones as a model was loaded
 //   --threads: threads a part (default: one a physical core; part 0's count includes the calling thread)
 #include <pthread.h>
 #include <sched.h>
@@ -61,7 +62,7 @@ struct Args {
     std::vector<int> rows = {1, 2, 4, 8, 16}, experts = {1, 2, 4, 6, 8}, nodes;
     std::vector<int> pfs = {512}, mixes = {0}, threads_of = {0};
     int slots = 0, threads = 0, reps = 40, spin_us = 20000, gu_split = 0, dn_rows = 0, pf = 512, chunk = 0, each = 5;
-    bool calib = true, mailbox = true, pack8 = false;
+    bool calib = true, mailbox = true, pack8 = false, small_pages = false;
     int warm = 0;
 };
 
@@ -95,6 +96,7 @@ Args parse(int argc, char** argv) {
         else if (k == "--no-calib") a.calib = false;
         else if (k == "--no-mailbox") a.mailbox = false;
         else if (k == "--pack8") a.pack8 = true;
+        else if (k == "--small-pages") a.small_pages = true;
         else if (k == "--warm") a.warm = num();
         else throw std::runtime_error("unknown argument " + k + " (usage at the top of tools/cpu_pool_bench.cpp)");
     }
@@ -217,6 +219,7 @@ void bench_shape(const char* name, const ExpertShape& s, float lim, const Args& 
     std::printf("\n");
     AllocOpts packed;
     packed.pack8 = a.pack8;
+    if (a.small_pages) packed.hugetlb = packed.thp = false;
     NumaArena A(s, nodes, {slots}, packed);
     {
         uint32_t st = 7;

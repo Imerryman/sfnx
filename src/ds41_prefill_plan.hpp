@@ -1,6 +1,7 @@
 // The staged prompt has its own width. Keep the verifier, GPU expert jobs,
 // Engram readers, projection shapes and the public window API at MAXT.
 #pragma once
+#include "ds41_tier_admit.hpp"
 #include "env.hpp"
 #include "model.hpp"
 #include "pipe.hpp"
@@ -17,7 +18,7 @@ inline int prompt_width_option(bool staged_pool) {
     const auto width = env_int("FNX_DS41_PROMPT_ROWS", MAXT);
     if (width == MAXT) return MAXT;
     const char* path = std::getenv("FNX_DS41_PREFILL");
-    if (width != WIDE_PROMPT || !staged_pool || env_int("FNX_TIER_ADMIT", 1) != 0 ||
+    if (width != WIDE_PROMPT || !staged_pool || tier_admit_option() ||
         env_int("FNX_DS41_ADMIT_OVERLAP", 0) != 0 || (path && std::strcmp(path, "simple")))
         throw std::runtime_error("FNX_DS41_PROMPT_ROWS: 16 or 32 (staged frozen CPU pool, ordinary prefill, no admission overlap)");
     return WIDE_PROMPT;

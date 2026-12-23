@@ -42,13 +42,28 @@ The front end reads these keys and stops at start on any other, naming it: `exe`
 `log`, `gpu` (the cards, as `CUDA_VISIBLE_DEVICES`), `parallel`, `engine_silence_s`, `vision`, `tokenizer`,
 `model_name`, `host`, `port`, `api_key`, `allowed_hosts`, `api_monitor`, `sampling`, `reasoning_effort`,
 `reasoning_budget_tokens`, `reasoning_close_retry`, `answer_room`, `fit_max_tokens`, `repeat_stop_tokens`,
-`anthropic_thinking`, `giveway_new_tokens`. The `vision` section takes `exe`, `cpu_exe`, `mmproj`, `model`, `gpu`, `threads`, `max_tokens`,
+`anthropic_thinking`, `giveway_new_tokens`, `giveway_times`. The `vision` section takes `exe`, `cpu_exe`, `mmproj`, `model`, `gpu`, `threads`, `max_tokens`,
 `min_tokens`, `cuda_device`, and needs `--vision` in `args`. Unknown `sampling` keys stop the start too.
 
 `giveway_new_tokens: true` (default off): a long prompt read gives way to a waiting request (#656) by the tokens each
 would read, not their prompts' lengths: the waiter's prompt less the longest start of it a batch slot holds (a
-conversation's next turn), against what is left of the read by its last progress line. Off, a returning 150k-token
-conversation with a 100-token turn counts as 150k and waits out any shorter cold read.
+conversation's next turn), against what is left of the read by its last progress line, or before the first one what it
+has to read, counted the same way. A read with under 1,024 tokens to go gives way to nobody, and none to a request that
+gave way to it. Off, a returning 150k-token conversation with a 100-token turn counts as 150k and waits out any shorter
+cold read.
+
+`giveway_times: N` (default 2): how often one read gives way. Beside a read of a minute, agents ask for dozens of short turns, and from the third on
+they waited for its end. A request that has seen about eight others go first since it began to wait is the next one, so a long read among short ones comes to its end.
+
+A read that gave way leaves its part in its lane, and nobody else's prompt is read there until it is back, or has gone. Only when the K/V pool runs short is such a
+lane parked like any idle one: the part then comes back from the conversation cache. With the cache off (`--conversation-cache-mib 0`) the read begins anew.
+
+A DeepSeek request that reaches its thinking budget stops and goes on with a second prompt: its first one, all it has written, and a closing sentence. Its lane has
+everything but that sentence, so there is next to nothing to read. Seldom, a request that waited for a slot takes this one in between. The second prompt is then read
+again from its beginning in another lane: slower, never wrong.
+
+What a slot holds is known only of requests that ran in one. A conversation that had the engine to itself ran outside them, so its next turn counts whole,
+and it waited 67 s for another's read of 120,000 tokens. DeepSeek's `FNX_DS41_SERVER_SLOTS=1` keeps every request in a slot: set both.
 
 The front end's own environment (names kept from Strata): `STRATA_API_KEY` and `STRATA_ALLOWED_HOSTS` (as the config's
 keys), `STRATA_DEBUG=1` (each reply's raw text in the journal; the unit sets it), `STRATA_LITERAL_STOP=0` (a stop token
@@ -401,10 +416,10 @@ all allowed CPU/memory nodes, or `FNX_CPU_POOL_NODES=0,1`. All stage mailboxes u
 one service and one pool. `FNX_CPU_POOL_WAIT_MS` defaults to 2000 (range 1–2000).
 The batch planner caps each window's total lanes and drafts at 16 rows; larger
 plans use later windows. The ds41 loop and WP7 publisher both check this bound.
-Heat admission runs between windows, with ds41 defaults `FNX_TIER_MARGIN=2` and
-`FNX_TIER_PLUS=4`; `FNX_TIER_ADMIT=0` disables it. Promotion reads the arena and
-demotion reads VRAM. Copies and table changes complete before the next window;
-admission is currently synchronous and has no measured performance claim.
+`FNX_TIER_ADMIT=1` moves experts by heat between windows (ds41 defaults `FNX_TIER_MARGIN=2` and
+`FNX_TIER_PLUS=4`). Off unless asked for: every copy completes before the next window starts,
+and `FNX_DS41_ADAPT`, which moves them while windows run, refuses to run beside it, as the
+experts in planes and the bulk reads do.
 Request completion logs per-layer hit percentage and CPU-exposed milliseconds
 since the previous log. Concurrent requests share those window counters.
 <!-- ds41 WP6b end -->
@@ -417,10 +432,12 @@ The plan applies the released bytes after DSpark's FF partition is fixed.
 DeepSeek's speed settings, what they need and what they measured: [ds41-speed.md](ds41-speed.md); trying them on the cards:
 [ds41-gpu-test-plan.md](ds41-gpu-test-plan.md). All but `FNX_DS41_GRAPH_BY_ROWS` are off by default: `FNX_DS41_RING`, `_ATTN_FAST`, `_ATTN_MMA`, `_TOP_FAST`, `_DENSE_FAST`,
 `_MX_SPLIT`, `_DRAFT_FAST`, `_SUM_FIRST`, `_WARM`, `_HINT`, `_COMPACT`, `_HEADROOM_MIB`, `_ENGRAM_AHEAD`, `_ARENA_BIND`, `_LOAD_THREADS`; experts that move
-`_ADAPT` (`_SWAPS`, `_BACKED`, `_THREADS`, `_IDLE`, `_RESET`, `_CHECK`), `_PIN`; prompts read in bulk `_BULK_ROWS` (`_LEAST`, `_COPY`, `_SKIP`, `_SHARED`,
-`_SHARED_PCT`, `_AT_ONCE`, `_BESIDE`); `_POOL_POSITIONS`; several streams `_SERVER_PIPE`, `_SERVER_SLOTS`, `_GRAPH_BY_ROWS`, `_NEXT_FIRST`, `_FETCH`;
+`_ADAPT` (`_SWAPS`, `_LEAD`, `_BACKED`, `_THREADS`, `_IDLE`, `_RESET`, `_CHECK`), `_PIN`; prompts read in bulk `_BULK_ROWS` (`_LEAST`, `_COPY`, `_SKIP`, `_SHARED`,
+`_SHARED_PCT`, `_AT_ONCE`, `_BESIDE`, `_BESIDE_FROM`); `_POOL_POSITIONS`; several streams `_SERVER_PIPE`, `_SERVER_SLOTS`, `_GRAPH_BY_ROWS`, `_NEXT_FIRST`, `_FETCH`;
 `_HOST_CPUS`; `_RESERVE_MIB`. For measuring and testing: `_BUSY`, `_GRAPH_LIMIT`, `_RING_TAGS`, `_BULK_TIMING`, `_BULK_AGAINST`, `_BULK_SUM32`, `_BULK_ATTN`,
-and the lab's `FNX_BDECODE_LEAVE_MIB=N`: a run on cards with N MiB left.
+the requests to the CPU `_REQUEST_LOG=FILE`, and the lab's: `FNX_BDECODE_LEAVE_MIB=N`, a run on cards with N MiB left; `FNX_BDECODE_TIMES=1`, every window's rows and
+time (`serve/ds41/row_prices.py`); `FNX_BDECODE_BITS=1`, a number for all that a lane's prompt left on the cards: equal numbers are equal bits
+(`serve/ds41/same_tokens.py`).
 For an agent's turns: `_BULK_QUICK`, `_BULK_CPU_US`, `_PROMPT_KEPT`, `_DRAFT_FIRST`; `_BULK_PICKS` writes a read's picks to a file. And for
 any model `FNX_PROMPT_CHECKPOINT=1`, with which the log says for every prompt how much of it the conversation cache held (`FNX_CACHE_TRACE=1`: that alone),
 and `FNX_SHARED_CHECKPOINT=1` (`docs/ds41-speed.md`).
@@ -434,7 +451,7 @@ For the optional DeepSeek block draft, see [DS41 DSpark placement](ds41-opt-dspa
 
 - `FNX_DS41_BATCH_VERIFY_MS` accepts 16 comma-separated decimal numbers for total warm target verification
   wall time in milliseconds, ordered by window width 1 through 16. A width counts every lane's anchor and
-  all proposed rows. Use values from 0.001 to 60000 ms inclusive. A missing width or invalid value fails
+  all proposed rows. `serve/ds41/row_prices.py` makes the list from a lab log. Use values from 0.001 to 60000 ms inclusive. A missing width or invalid value fails
   decoder setup. Unset the variable for the existing planner. `FNX_BATCH_FIXED` bypasses dynamic planning.
 - `FNX_DS41_BATCH_CLIP_OUTPUT=1` bounds greedy block and lookup offers by the lane's remaining output after
   reserving an anchor row. The grouped lab driver supplies each active lane's own remaining output at launch.

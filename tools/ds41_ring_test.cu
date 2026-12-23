@@ -3,6 +3,7 @@
 #include "../src/ds41_ring.cuh"
 #include "../src/peer_probe.hpp"
 #include <algorithm>
+#include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <vector>
@@ -170,6 +171,33 @@ int main(int argc, char** argv) {
             for (int c = 0; c < peers; ++c) { ck(cudaSetDevice(c)); ck(cudaGraphExecDestroy(exec[c])); }
             std::printf("%d peers mode %d T=%d: four sums, buffer reuse, graph replay and tag boundaries exact\n", peers, mode, T);
         }
+        }
+        {
+            // One card never comes. The others find out after ten seconds, and then all the sums of a window end, not each word ten seconds later.
+            constexpr int CALLS = 54;
+            const unsigned seq = 777777;
+            for (int c = 0; c < peers; ++c) {
+                ring[c].mode = RING_VOLATILE;
+                ck(cudaSetDevice(c));
+                ring_clear(ring[c]);
+                ck(cudaMemcpy(tag[c], &seq, 4, cudaMemcpyHostToDevice));
+                ck(cudaDeviceSynchronize());
+            }
+            const auto t0 = std::chrono::steady_clock::now();
+            for (int c = 0; c + 1 < peers; ++c) {
+                ck(cudaSetDevice(c));
+                for (int call = 0; call < CALLS; ++call) stage_sum(ring[c], x[c], 6, tag[c], call, st[c]);
+            }
+            for (int c = 0; c + 1 < peers; ++c) {
+                ck(cudaSetDevice(c));
+                ck(cudaStreamSynchronize(st[c]));
+                unsigned err;
+                ck(cudaMemcpy(&err, ring[c].err, 4, cudaMemcpyDeviceToHost));
+                if (!(err & 1u)) throw std::runtime_error("a card that never came was not noticed");
+            }
+            const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+            std::printf("%d peers: with one that never comes the others' %d sums end after %.1f s\n", peers, CALLS, s);
+            if (s > 20) throw std::runtime_error("a card that never comes holds up the others for too long");
         }
         for (int c = 0; c < peers; ++c) {
             ck(cudaSetDevice(c));

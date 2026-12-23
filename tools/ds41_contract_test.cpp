@@ -12,6 +12,9 @@
 #include "../src/ds41_index_prefix.hpp"
 #include "../src/ds41_score_grid.hpp"
 #include "../src/ds41_attn_tree.hpp"
+#include "../src/batch_drafts.hpp"
+#include "../src/ds41_copy_list.hpp"
+#include "../src/ds41_load_options.hpp"
 #include "../src/ds41_prefill_plan.hpp"
 #include "../src/ds41_bulk_plan.hpp"
 #include "../src/ds41_busy.hpp"
@@ -40,9 +43,11 @@
 #include <limits>
 #include <memory>
 #include <random>
+#include <regex>
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <sys/wait.h>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -450,8 +455,10 @@ void test_admit_overlap() {
     expect(option() == -1, "fast overlap");
     setenv("FNX_DS41_PREFILL","simple",1);
     expect(option() == 1, "simple overlap");
-    unsetenv("FNX_TIER_ADMIT");
+    setenv("FNX_TIER_ADMIT","1",1);
     expect(option() == -1, "moving overlap");
+    unsetenv("FNX_TIER_ADMIT");
+    expect(option() == 1, "experts stay unless they are told to move");
     setenv("FNX_TIER_ADMIT","0",1);
     unsetenv("FNX_CPU_POOL");
     expect(option() == -1, "device copy overlap");
@@ -749,7 +756,10 @@ void test_prompt_pipeline() {
         refuse([] { prompt_pipeline_option(true); });
     }
     setenv(mode, "1", 1);
+    setenv("FNX_TIER_ADMIT", "1", 1);
     refuse([] { prompt_pipeline_option(true); });
+    unsetenv("FNX_TIER_ADMIT");
+    require(prompt_pipeline_option(true), "the chain with nothing said about the older admission");
     setenv("FNX_TIER_ADMIT", "0", 1);
     refuse([] { prompt_pipeline_option(false); });
     for (auto setting : {"FNX_GRAPH_SLOTS","FNX_DS41_ADMIT_OVERLAP","FNX_DS41_PREFILL","FNX_TIER_ADMIT"}) {
@@ -893,6 +903,22 @@ void bulk_plan() {
     unsetenv("FNX_DS41_BULK_AT_ONCE");
     for (const char* v : {"-1", "385"}) setenv("FNX_DS41_BULK_BESIDE", v, 1), refuse([&] { with("2048", nullptr, nullptr); });
     setenv("FNX_DS41_BULK_BESIDE", "8", 1);
+    for (const char* v : {"-1", "1048577"}) setenv("FNX_DS41_BULK_BESIDE_FROM", v, 1), refuse([&] { with("2048", nullptr, nullptr); });
+    setenv("FNX_DS41_BULK_BESIDE_FROM", "1024", 1);
+    expect(with("2048", nullptr, nullptr).beside_from == 1024, "FNX_DS41_BULK_BESIDE_FROM");
+    unsetenv("FNX_DS41_BULK_BESIDE");
+    refuse([&] { with("2048", nullptr, nullptr); });   // (beside nothing)
+    unsetenv("FNX_DS41_BULK_BESIDE_FROM"), setenv("FNX_DS41_BULK_BESIDE", "8", 1);
+    expect(!with("2048", nullptr, nullptr).beside_from, "beside every read, if nothing is said");
+    unsetenv("FNX_DS41_BULK_BESIDE");
+    // a value out of its range is refused where what it belongs to is off, too
+    const std::pair<const char*, const char*> wrongs[] = {{"FNX_DS41_BULK_BESIDE_FROM", "-1"}, {"FNX_DS41_BULK_BESIDE", "385"}, {"FNX_DS41_BULK_QUICK", "8"}, {"FNX_DS41_BULK_SKIP", "3"},
+                                                          {"FNX_DS41_BULK_AT_ONCE", "3"}, {"FNX_DS41_BULK_CPU_US", "x"}, {"FNX_DS41_BULK_SHARED_PCT", "0"}, {"FNX_DS41_ADAPT_LEAD", "65"},
+                                                          {"FNX_DS41_ADAPT_SWAPS", "0"}, {"FNX_DS41_ADAPT_BACKED", "385"}};
+    const auto off = [&] { with(nullptr, nullptr, nullptr), bulk_share_option(false), adapt_option(true, true, true); };
+    off();
+    for (const auto& [name, value] : wrongs) setenv(name, value, 1), refuse(off), unsetenv(name);
+    setenv("FNX_DS41_BULK_BESIDE", "8", 1);
     expect(with("2048", nullptr, nullptr).beside == 8 && with(nullptr, nullptr, nullptr).beside == 0, "a read beside windows");
     unsetenv("FNX_DS41_BULK_BESIDE");
     for (int n : {1, 7, 8, 9, 61, 200})   // the CPU's experts in pieces: each in one, none much larger than asked for unless there is no room for more
@@ -941,6 +967,7 @@ void bulk_plan() {
         }
         size_t at = 0, work = 0;
         const auto chunks = bulk_chunks(n, o);
+        std::vector<std::vector<char>> asks;   // [chunk][layer]: a stage that begins with the layer has experts to compute for the chunk, by the walk
         {   // and the same chunks through every layer, for holding one to the other
             auto all = o;
             all.skip = 2;
@@ -958,9 +985,23 @@ void bulk_plan() {
                 }
                 work += size_t(c.kept(l + 1));
             }
+            bool any = false;
+            asks.emplace_back(NL, 0);
+            for (int l = NL - 1; l >= 0; --l) {   // a stage that begins with layer l: it has experts to compute if one of its layers answers a row of the chunk
+                for (int t = end - c.rows; t < end; ++t) any = any || out[size_t(l)][size_t(t)];
+                expect(c.experts_from(l) == any, "whether a stage computes experts for a chunk");
+                asks.back()[size_t(l)] = any;
+            }
             at += size_t(c.rows);
         }
         expect(at == n && !chunks.empty(), "the whole read");
+        for (const int cut : {20, 22, 27})   // the pool's time is shared while the other stage computes experts for the chunk beside, and only then
+            for (int c = 0; c < int(chunks.size()); ++c) {
+                expect(bulk_cpu_share(chunks, c, false, cut) == (c && asks[size_t(c) - 1][size_t(cut)] ? 0.5 : 1), "the first stage's share of the CPU");
+                expect(bulk_cpu_share(chunks, c, true, cut) == (c + 1 < int(chunks.size()) && asks[size_t(c) + 1][0] ? 0.5 : 1), "the second stage's share of the CPU");
+            }
+        if (n == 9000)   // cut at 20 the second stage keeps an early chunk's rows and asks for nothing; near the end it asks for some
+            expect(chunks[0].kept(20) == chunks[0].rows && bulk_cpu_share(chunks, 1, false, 20) == 1 && bulk_cpu_share(chunks, int(chunks.size()) - 1, false, 20) == 0.5, "the CPU's share, early and late");
         if (n == 9000) expect(double(work) / double(n * NL) < .57, "a long read's early rows stop half way");
     }
     // The draft begins from a prompt's last 128 rows, whichever chunks have them: small ones too (FNX_DS41_BULK_SHARED), with a read that is stopped behind
@@ -1381,6 +1422,89 @@ void errand() {
 }
 
 // FNX_DS41_HOST_CPUS: threads that nothing has pinned go to its CPUs, a pinned one stays, and unset again they are back
+// The profile that is served (serve/sfnx-ds41.json), taken by what the engine and the server read their settings with, in a process of its own: only the front
+// end's keys used to be checked, and it started no engine. (Six cards, eight by the same settings; four have no pool to serve from.)
+// What f answers with these settings alone, in a process of its own: a load settles the stages for the one it is in.
+int apart(const std::vector<std::pair<std::string, std::string>>& env, const std::function<int()>& f) {
+    std::fflush(stdout);
+    const pid_t child = fork();
+    if (!child) {
+        std::vector<std::string> had;
+        for (char** e = environ; *e; ++e)
+            if (!std::strncmp(*e, "FNX_", 4)) had.emplace_back(*e, std::strchr(*e, '='));
+        for (const auto& name : had) unsetenv(name.c_str());
+        for (const auto& [name, value] : env) setenv(name.c_str(), value.c_str(), 1);
+        const int answer = f();
+        std::fflush(stdout), _exit(answer);
+    }
+    int status = -1;
+    return child > 0 && waitpid(child, &status, 0) == child && WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+}
+// Whether an engine starts with them, as far as that can be said without a card or a file.
+bool starts(const std::vector<std::pair<std::string, std::string>>& env, bool say) {
+    return !apart(env, [&]() -> int {
+        const char* wrong = nullptr;
+        try {
+            const auto o = load_options(0);
+            if (!o.cpu_pool || !o.adapt.swaps || !o.bulk.rows || !o.split || !o.compact || o.drafter < 0 || fnx::nstages() != 2) wrong = "is not the fast one";
+            const bool pair = paired_server_option();
+            if (!server_pipe_option(pair, fnx::nstages(), fnx::windows_at_once()) || !server_slots_option()) wrong = "does not keep every stream in a slot, two groups at once";
+            server_prompt_pairs_option(o.pipeline && o.prompt_rows == WIDE_PROMPT, false, admission_stride(pair));
+            bulk_share_option(o.bulk.rows > 0), solo_routes_option(o.cpu_pool), reserve_option();
+            if (fnx::batch_drafts_option(std::getenv("FNX_BATCH_DRAFTS")) != fnx::BatchDrafts::block || !std::getenv("FNX_DSPARK")) wrong = "has no block drafts";
+        } catch (const std::exception& e) {
+            if (say) std::printf("serve/sfnx-ds41.json: %s\n", e.what());
+            wrong = "is refused";
+        }
+        if (wrong && say) std::printf("serve/sfnx-ds41.json: the served profile %s\n", wrong);
+        return wrong != nullptr;
+    });
+}
+void served_profile() {
+    if (fnx::NCARD < 6) return;
+    std::ifstream file(std::string(FNX_DIR) + "/serve/sfnx-ds41.json");
+    const std::string all((std::istreambuf_iterator<char>(file)), {});
+    const size_t from = all.find("\"env\""), to = all.find('}', from);
+    std::vector<std::pair<std::string, std::string>> env;
+    if (from != std::string::npos && to != std::string::npos) {
+        const std::string text = all.substr(from + 5, to - from - 5);
+        const std::regex pair("\"([A-Z0-9_]+)\"\\s*:\\s*\"([^\"]*)\"");
+        for (std::sregex_iterator i(text.begin(), text.end(), pair), end; i != end; ++i) env.emplace_back((*i)[1], (*i)[2]);
+    }
+    ++checks;
+    if (env.empty() || !starts(env, true)) return failed("serve/sfnx-ds41.json starts no engine");
+    const std::string beyond = std::to_string(fnx::NCARD);
+    const std::pair<const char*, const char*> wrongs[] = {{"FNX_DSPARK_DEVICE", beyond.c_str()}, {"FNX_DSPARK_DEVICE", "one"}, {"FNX_DS41_BULK_BESIDE_FROM", "-1"}, {"FNX_DS41_ADAPT_LEAD", "65"}};
+    for (const auto& wrong : wrongs) {   // the same with one of its settings wrong
+        auto other = env;
+        const auto at = std::find_if(other.begin(), other.end(), [&](const auto& e) { return e.first == wrong.first; });
+        if (at == other.end()) other.emplace_back(wrong);
+        else at->second = wrong.second;
+        ++checks;
+        if (starts(other, false)) failed(std::string("the served profile starts with ") + wrong.first + "=" + wrong.second);
+    }
+}
+// FNX_DS41_COLD=copy: a list that no router can have written fails its window with a reason, it used to end the process.
+void copy_lists() {
+    const auto expect = [](bool ok, const char* what) { ++checks; if (!ok) failed(what); };
+    const auto fault = [](std::vector<int> list, int layer, int entries) { return copy_list_fault(list.data(), layer, entries) != nullptr; };
+    const int first = 3 * NEXP, last = 4 * NEXP - 1, most = fnx::MAXT * TOPK;
+    std::vector<int> full(size_t(most) + 1, first);
+    full[0] = most;
+    expect(!fault({0}, 3, 1) && !fault({2, first, last}, 3, 2) && !fault(full, 3, most), "lists of a layer's own experts");
+    expect(fault({-1}, 3, 8) && fault({most + 1}, 3, 1 << 20), "a length that no window has");
+    expect(fault({2, first, last}, 3, 1), "more than the ring holds");
+    expect(fault({2, first, last + 1}, 3, 8) && fault({1, first - 1}, 3, 8), "an expert of another layer");
+    // and a Model whose lists nobody looks at is not loaded: its cold experts all page-locked, and no CPU pool. (Eight cards have none without the pool, whatever the backing.)
+    for (const auto& [backing, answer] : {std::pair{"ring", 0}, {"full", 1}})
+        expect(apart({{"FNX_DS41_COLD", "copy"}, {"FNX_DS41_ENGRAM", "none"}, {"FNX_DS41_BACKING", backing}}, [] {
+                   try { load_options(0); } catch (const std::exception& e) { return std::strstr(e.what(), "copy lists") ? 1 : 2; }
+                   return 0;
+               }) == (fnx::NCARD == 8 ? 2 : answer), "FNX_DS41_BACKING without the CPU pool");
+    // what the card then copies by: nothing where the list was wrong, else as it was
+    std::vector<int> bad{-1, first}, good{2, first, last};
+    expect(take_copy_list(bad.data(), 3, 8) && bad[0] == 0 && !take_copy_list(good.data(), 3, 8) && good == std::vector<int>({2, first, last}), "a wrong list is an empty one from then on");
+}
 void host_threads() {
     const auto expect = [](bool ok, const char* what) { ++checks; if (!ok) failed(what); };
     for (const char* v : {"17", "", "3,", "5-4", "a,b", "3,4000", "1-", ",1,2"}) {
@@ -1439,7 +1563,10 @@ void test_prompt_width() {
     unsetenv("FNX_DS41_PREFILL");
     expect(prompt_width_option(false) == 16, "default prompt width");
     setenv(key, "32", 1);
+    setenv("FNX_TIER_ADMIT", "1", 1);
     refuse([] { prompt_width_option(true); });
+    unsetenv("FNX_TIER_ADMIT");
+    expect(prompt_width_option(true) == 32, "wide prompts with nothing said about the older admission");
     setenv("FNX_TIER_ADMIT", "0", 1);
     refuse([] { prompt_width_option(false); });
     setenv("FNX_DS41_PREFILL", "fast", 1);
@@ -1495,6 +1622,8 @@ void test_prompt_width() {
     unsetenv("FNX_DS41_RESERVE_MIB");
     bulk_plan();
     errand();
+    copy_lists();
+    served_profile();
     bulk_flow();
     turns_lists();
     turns_windows();
@@ -1927,7 +2056,7 @@ void test_engram_readers(Plan p) {
         } else {
             rejects([&] { advise_engram(advise, p, view, g); }, "per-layer donor");
         }
-        auto baseline = make_engram_readers(defaults, g);
+        auto baseline = make_engram_readers(defaults, view);
         expect(!baseline, "default path created readers");
         rejects([&] { view.row(-1, 0, 0); }, "layer/head");
         rejects([&] { view.row(0, EG_COLS, 0); }, "layer/head");
@@ -1940,26 +2069,26 @@ void test_engram_readers(Plan p) {
             setenv(count, std::to_string(n).c_str(), 1);
             const auto options = engram_options();
             unsetenv(count);
-            auto pool = make_engram_readers(options, g);
+            auto pool = make_engram_readers(options, view);
             expect(!options.trace && (pool ? pool->readers() : 0) == n, "reader routing");
             // A nonzero start with an n-gram crossing the 16-row seam.
             std::vector<float> tiled(32 * stride + 2, -7.f), single = tiled;
             prompt_tiles(32, [&](int r, int rows) {
-                gather_engram_rows(pool.get(), p, view, g, 247+r, rows, token, tiled.data()+1+r*stride);
+                gather_engram_rows(pool.get(), p, view, 247+r, rows, token, tiled.data()+1+r*stride);
             });
             for (int r = 0; r < 32; ++r)
-                gather_engram_rows(nullptr, p, view, g, 247+r, 1, token, single.data()+1+r*stride);
+                gather_engram_rows(nullptr, p, view, 247+r, 1, token, single.data()+1+r*stride);
             expect(tiled == single && tiled.front() == -7 && tiled.back() == -7, "tiled prompt Engram history");
             std::vector<float> scratch(fnx::MAXT * stride);
             const auto invalid = [&](int pos, int width) {
-                rejects([&] { gather_engram_rows(pool.get(), p, view, g, pos, width, token, scratch.data()); }, "invalid Engram window");
+                rejects([&] { gather_engram_rows(pool.get(), p, view, pos, width, token, scratch.data()); }, "invalid Engram window");
             };
             invalid(-1, 1);
             invalid(limit - 1, 2);
             invalid(0, 0);
             invalid(0, fnx::MAXT + 1);
-            rejects([&] { gather_engram_rows(pool.get(), p, view, g, 0, 1, token, nullptr); }, "invalid Engram window");
-            rejects([&] { gather_engram_rows(pool.get(), p, view, g, 0, 1, [](int) { return VOCAB; }, scratch.data()); }, "token out of range");
+            rejects([&] { gather_engram_rows(pool.get(), p, view, 0, 1, token, nullptr); }, "invalid Engram window");
+            rejects([&] { gather_engram_rows(pool.get(), p, view, 0, 1, [](int) { return VOCAB; }, scratch.data()); }, "token out of range");
             if (pool) {   // a prompt read in bulk: each table's rows in one call, any number of tokens
                 std::vector<float> bulk(32 * stride + 2, -7.f);
                 for (int e : {1, 0}) pool->gather(p, view, e, 247, 32, token, bulk.data() + 1);
@@ -1972,7 +2101,7 @@ void test_engram_readers(Plan p) {
             auto tensor = *view.tables[0];
             tensor.type = fnx::T_Q4_0;
             wrong.tables[0] = &tensor;
-            rejects([&] { gather_engram_rows(pool.get(), p, wrong, g, 0, 1, token, scratch.data()); }, "not dequantized");
+            rejects([&] { gather_engram_rows(pool.get(), p, wrong, 0, 1, token, scratch.data()); }, "not dequantized");
             // Keep the pool and mappings alive across independent output and history lifetimes; the same rows when they are
             // asked for first, and again when they are not.
             for (bool ahead : {false, true, false})
@@ -1980,8 +2109,8 @@ void test_engram_readers(Plan p) {
                 if (pool) pool->ahead = ahead;
                 const int pos = width == 6 ? 98 : 0;
                 std::vector<float> got(width * stride + 2, -1.f), ref = got;
-                gather_engram_rows(baseline.get(), p, view, g, pos, width, token, ref.data()+1);
-                gather_engram_rows(pool.get(), p, view, g, pos, width, token, got.data()+1);
+                gather_engram_rows(baseline.get(), p, view, pos, width, token, ref.data()+1);
+                gather_engram_rows(pool.get(), p, view, pos, width, token, got.data()+1);
                 expect(ref.front() == -1.f && ref.back() == -1.f &&
                            std::memcmp(got.data(), ref.data(), ref.size()*sizeof(float)) == 0, "Engram serial parity or guard");
             }
@@ -2135,7 +2264,7 @@ void test_eight(const Layout& main, const Layout& eg, const Layout& draft) {
         reject([&] { plan(main, &eg, &draft, stages_for(8, cut), box); }, "20 to 39");
         reject([&] { prompt_stage_cut(fnx::parse_stages(spec(cut), 8, NL)); }, "20..39");
     }
-    for (int cut : {20,21,24,27,39}) expect(prompt_stage_cut(fnx::parse_stages(spec(cut), 8, NL)) == cut, "4+4 split");
+    for (int cut : {20,21,22,23,24,27,39}) expect(prompt_stage_cut(fnx::parse_stages(spec(cut), 8, NL)) == cut, "4+4 split");
     reject([] { prompt_stage_cut(fnx::parse_stages("0-2:0-27,3-7:27-40",8,NL)); }, "4+4");
     reject([] { prompt_stage_cut(fnx::one_stage(8,NL)); }, "4+4");
     reject([&] { plan(main, &eg, &draft, stages_for(6,27), box); }, "inventory");
@@ -2167,7 +2296,7 @@ void test_eight(const Layout& main, const Layout& eg, const Layout& draft) {
     constexpr size_t gib = size_t(1) << 30;
     constexpr size_t scratch = 71159552;  // six-lane reference scratch, no CUDA measurement here
     struct Eight { bool mixed; int cut, owner; };
-    for (auto [mixed, cut, owner] : {Eight{false, 27, 0}, {true, 27, 0}, {true, 21, 0}, {false, 21, 0}, {true, 20, 0}, {true, 20, 4}, {true, 21, 4}}) {
+    for (auto [mixed, cut, owner] : {Eight{false, 27, 0}, {true, 27, 0}, {true, 21, 0}, {false, 21, 0}, {true, 20, 0}, {true, 20, 4}, {true, 21, 4}, {true, 22, 0}, {true, 22, 4}, {true, 23, 4}}) {
         SyntheticV100s d(mixed);
         const auto stages = stages_for(8, cut);
         auto cards = checked_islands(d.visible.c_str(), d);

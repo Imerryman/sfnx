@@ -1145,18 +1145,7 @@ bool ring_f32() {
 }
 
 BatchDrafts batch_drafts() {
-    static const BatchDrafts mode = [] {
-        const char* e = std::getenv("FNX_BATCH_DRAFTS");
-#if FNX_DS41
-        if (!e) return BatchDrafts::lookup;
-        if (!std::strcmp(e, "1")) return BatchDrafts::block;
-#endif
-        if (!e || !std::strcmp(e, "1")) return BatchDrafts::mtp;
-        if (!std::strcmp(e, "block")) return BatchDrafts::block;
-        if (!std::strcmp(e, "0")) return BatchDrafts::off;
-        if (!std::strcmp(e, "lookup")) return BatchDrafts::lookup;
-        throw std::runtime_error(std::string("FNX_BATCH_DRAFTS: 0, lookup, block or 1, not '") + e + "'");
-    }();
+    static const BatchDrafts mode = batch_drafts_option(std::getenv("FNX_BATCH_DRAFTS"));
     return mode;
 }
 

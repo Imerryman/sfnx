@@ -62,6 +62,7 @@ struct PromptExercise {
     bool stops_short = false;   // a bulk read that ends early though nobody asked it to
     bool no_memory = false;     // nor is there any, once it is through, for the history to grow
     bool loses_lane = false;    // a read in windows: its lane is lost behind the first of them, before its callback hears of it
+    size_t room = 0;            // the positions there are pages for when a parked conversation comes back (0: enough)
     int outstanding = 0;
     std::vector<int> pair_starts, checkpoints, bulk_reads, bulk_limits;
     std::vector<int> prompt, parked, loaded;   // prompt: any tokens, not the count from one; positions whole states were saved at, and put back
@@ -339,6 +340,7 @@ std::shared_ptr<Engine::SeqState> Engine::save_state(bool kv) {
 void Engine::load_state(const SeqState& s) {
     if (prompt_test.prompt.empty()) throw std::logic_error("unexpected load_state");
     if (s.kv && on_pool_short) on_pool_short(cur_, 1);   // (room for its pages, as Qwen's and Nano's engines ask for it)
+    if (s.kv && prompt_test.room && s.tokens.size() > prompt_test.room) throw Refused("no pages for " + std::to_string(s.tokens.size()));
     history_ = s.tokens;
     rings[cur_] = saved_rings.at(&s);
     pos_ = int(s.tokens.size());
@@ -454,7 +456,7 @@ void test_idle_prompt_pairs() {
         if (scenario == 1) hints.go_on = [&] { return ++asked != 4; }, hints.chunk_rows = [] { return 777; };
         if (scenario == 2) hints.go_on = [&] { return ++asked != 2; };
         std::vector<int> seen, told;
-        hints.under_way = [&](int done, int all) { require(all == int(input.size()) && engine.pos() < done, "how far a read under way is"), told.push_back(done); };
+        hints.under_way = [&](int done, int all) { require(all == int(input.size()) && engine.pos() <= done, "how far a read under way is"), told.push_back(done); };
         const auto progress = [&](int done, int) {
             require(engine.pos() == done && std::vector<int>(input.begin(), input.begin() + done) == engine.history(), "progress is not what was read");
             seen.push_back(done);
@@ -464,7 +466,7 @@ void test_idle_prompt_pairs() {
         try { session.read(input, stats, progress, hints); }
         catch (const Interrupt&) { ended = true; }
         catch (const std::runtime_error& e) { fatal = std::string(e.what()).find("did not settle") != std::string::npos; }
-        require(!engine.bulk_through && (scenario || told == std::vector<int>({50, 100, 150})), "a long read says after every chunk how far it is");
+        require(!engine.bulk_through && (scenario || told == std::vector<int>({0, 50, 100, 150})), "a long read says where it begins, and after every chunk how far it is");
         // (stopped behind a chunk, it may have told of that one's launch, and says the same again once its rows are held: twice, but never backwards)
         if (scenario == 1 || scenario == 2) require(std::is_sorted(told.begin(), told.end()) && (told.empty() || told.back() <= seen.at(0)), "a chunk's end, told and then held");
         require(!engine.bulk_go_on && !engine.bulk_most && ended == (scenario == 2) && fatal == (scenario == 3), "how a bulk read ended");
@@ -472,8 +474,9 @@ void test_idle_prompt_pairs() {
         if (scenario == 3) continue;
         if (scenario == 2) {
             require(engine.pos() == 50 && seen == std::vector<int>({50}), "a stopped bulk read keeps its first chunk");
+            told.clear();   // (the first may have said that its chunk was through before it was to stop, or not)
             session.read(input, stats, progress, hints);
-            require(stats.reused == 50, "what a stopped bulk read left is used again");
+            require(stats.reused == 50 && told == std::vector<int>({50, 100, 150}), "what a stopped bulk read left is used again, and the read says so");
         }
         const std::vector<int> want = scenario == 0 ? std::vector<int>{165} : scenario == 1 ? std::vector<int>{100, 165} : std::vector<int>{50, 165};
         require(engine.pos() == 165 && seen == want, "a bulk read's progress");
@@ -867,7 +870,7 @@ void test_reads_cut_short() {
         begin();
         const auto first = prompt(1, then == 2 ? std::vector<size_t>{} : std::vector<size_t>{2000}, 3000), more = prompt(1, then == 2 ? std::vector<size_t>{} : std::vector<size_t>{2000}, 3600);
         require(read(0, first) == 0 && lane[0]->checkpoint_within(2999) == (then == 2 ? 0u : 2000u), "a first prompt");
-        hints.under_way = [](int, int) { throw std::runtime_error("a chunk that fails"); };
+        hints.under_way = [&](int done, int) { if (done > engine.pos()) throw std::runtime_error("a chunk that fails"); };   // (not where the read begins)
         require(read(0, more) == -1 && failed == "a chunk that fails", "a read that fails says so");
         hints.under_way = nullptr;
         require(engine.history() == Tokens(first.begin(), first.end() - 1) && !ring_holds(0, engine.history()), "its history as it was, its rows not");
@@ -884,7 +887,7 @@ void test_reads_cut_short() {
         const auto first = prompt(1, {2000}, 3000), more = prompt(1, {2000}, 3600);
         if (!empty) read(0, first);
         require(lane[0]->checkpoint_within(2999) == (empty ? 0u : 2999u), "a checkpoint at the prompt's end");
-        hints.under_way = [](int, int) { throw std::runtime_error("a chunk that fails"); };
+        hints.under_way = [&](int done, int) { if (done > engine.pos()) throw std::runtime_error("a chunk that fails"); };   // (not where the read begins)
         require(read(0, more) == -1 && engine.half_read(0) && engine.lane_pos(0) == (empty ? 0 : 2999), "a read that fails there");
         hints.under_way = nullptr;
         require(read(0, more) == (empty ? 0 : 2999) && prompt_test.loaded == (empty ? Tokens{} : Tokens{2999}), "and the lane can be read into again");
@@ -899,7 +902,7 @@ void test_reads_cut_short() {
     // While a prompt is read in windows its callbacks may have windows over other lanes: not over a lost one, nor over one that was read half. That one is read on by its own prompt
     begin();
     read(0, body);
-    hints.under_way = [](int, int) { throw std::runtime_error("a chunk that fails"); };
+    hints.under_way = [&](int done, int) { if (done > engine.pos()) throw std::runtime_error("a chunk that fails"); };
     read(0, longer), hints.under_way = nullptr;
     hints.go_on = [n = 0]() mutable { return ++n != 6; };
     const auto half = prompt(5, {}, 230);
@@ -933,6 +936,16 @@ void test_reads_cut_short() {
     require(engine.lane_history(1) == Tokens(theirs.begin(), theirs.end() - 1), "and theirs is as it was");
     hints.beside = nullptr;
     require(read(0, mine) == 1199, "nothing is left to read");
+    // Only beside a read with enough to go, whatever its lane holds already: a shorter one has the cards to itself
+    for (const int from : {1200, 1199, 401, 400}) {
+        begin();
+        int turns = 0;
+        if (from <= 401) read(0, prompt(4, {}, 800));   // (then 400 of the 1,199 are to go)
+        hints.beside = [&] { return ++turns, false; }, hints.beside_from = from;
+        require(read(0, mine) == (from <= 401 ? 799 : 0) && (turns > 0) == (from == 1199 || from == 400), "who runs beside a read with that much to go");
+        hints.beside = nullptr, hints.beside_from = 0;
+    }
+    begin(), read(1, theirs), read(0, mine);
     // and in the middle of a window, so that their lane cannot be left: what was read is not put down to it, and the lane it was for has to begin again
     script = {"a window beside a read that hangs", {{{7}, {8}}}, {}};
     hints.beside = [&]() -> bool { engine.use_lane(1), engine.verify({7}); throw std::runtime_error("theirs"); };
@@ -979,6 +992,33 @@ void test_reads_cut_short() {
         if (kind == 1) require(p.size() == 2 && p[0].first && p[0].used > p[1].used && p[1].kv->tokens == body(other), "the system message was the one used just now");
         if (kind == 2) require(p.size() == 2 && p[0].kv->tokens == body(mine) && !p[0].used && p[1].used && p[1].kv->tokens == body(other), "it is the first to go, not the other lane's");
         if (kind == 3) require(p.size() == 2 && p[0].kv->tokens == body(old) && p[1].kv->tokens == body(other), "it was put out, and no other for it");
+    }
+
+    // A parked conversation comes back whole, be it for a checkpoint near its beginning. With no pages for all of it a prompt that fits goes on from the next best start: 0 none,
+    // 1 another parked one, 2 what the lane holds. The one passed over stays in the cache as it was, and the read does not hold on to it
+    for (const int start : {0, 1, 2}) {
+        begin();
+        auto small = prompt(1, {1000}, 2600), mine = prompt(1, {1000, 2000}, 3200);
+        for (size_t i = 1001; i < small.size(); ++i) small[i] = 9;
+        for (size_t i = 2001; i < mine.size(); ++i) mine[i] = 7;
+        if (start) read(1, small);
+        if (start == 1) lane[1]->park();
+        read(0, prompt(1, {1000, 2000}, 6000)), lane[0]->park();
+        const auto big = [&] { return std::find_if(cache->parked.begin(), cache->parked.end(), [](const auto& c) { return c.kv->tokens.size() == 5999; }); };
+        require(big() != cache->parked.end(), "a long one is parked");
+        big()->used = 7;
+        const std::weak_ptr<Engine::SeqState> passed = big()->kv;
+        prompt_test.room = 4000;
+        std::string there;
+        const int had = read(start == 2 ? 1 : 2, mine, [&](int, int) {   // the cache lets it go while the prompt is read
+            if (!there.empty()) return;
+            const auto still = big();
+            there = still == cache->parked.end() ? "gone" : still->used == 7 ? "as it was" : "used";
+            if (still != cache->parked.end()) cache->parked.erase(still);
+            if (!passed.expired()) there += ", held on to";
+        });
+        require(had == (start ? 1000 : 0), "a prompt that fits is read from the next best start");
+        require(there == "as it was", "the one without room is left alone");
     }
 
     // Prompts stopped once their system message is in the cache, one after another: the cache stays within its budget

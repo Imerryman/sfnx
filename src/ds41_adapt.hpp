@@ -14,13 +14,15 @@
 // links and RAM from the window that runs, and the flip waits for them on the host.
 //
 // The window a flip comes before follows from the windows alone, never from how long a copy took: the same requests in the same order
-// get the same residency, and so the same tokens. It is the next one, or with another window still running, when neither stage has an
-// idle half, the one after.
+// get the same residency, and so the same tokens. (Two in flight have an order of their own: which of them ends first. Two runs of one
+// setting parted by that.) It is the next one, or with another window still running, when neither stage has an idle half, the one after.
 #pragma once
 
+#include "ds41_tier_admit.hpp"
 #include "ds41_model.hpp"
 #include "env.hpp"
 #include "numa_arena.hpp"
+#include <array>
 #include <condition_variable>
 #include <deque>
 #include <exception>
@@ -38,16 +40,17 @@ namespace fnx::ds41 {
 struct AdaptOption {
     int swaps = 0;    // FNX_DS41_ADAPT_SWAPS: at once, and the free slots every card of a stage keeps for them; 0: a fixed placement
     int backed = 0;   // FNX_DS41_ADAPT_BACKED: residents a layer that are in RAM too
+    int lead = 1;     // FNX_DS41_ADAPT_LEAD: Residency::Options::plus
 };
 inline AdaptOption adapt_option(bool full_pool, bool split, bool pack8) {
-    const auto on = env_int("FNX_DS41_ADAPT", 0), swaps = env_int("FNX_DS41_ADAPT_SWAPS", 16), backed = env_int("FNX_DS41_ADAPT_BACKED", 32);
+    const auto on = env_int("FNX_DS41_ADAPT", 0), swaps = env_int("FNX_DS41_ADAPT_SWAPS", 16), backed = env_int("FNX_DS41_ADAPT_BACKED", 32), lead = env_int("FNX_DS41_ADAPT_LEAD", 1);
     if (on != 0 && on != 1) throw std::runtime_error("FNX_DS41_ADAPT: 0 or 1");
+    if (swaps < 1 || swaps > 64 || backed < 1 || backed > NEXP || lead < 0 || lead > 64)
+        throw std::runtime_error("FNX_DS41_ADAPT_SWAPS: 1 to 64, FNX_DS41_ADAPT_BACKED: 1 to 384, FNX_DS41_ADAPT_LEAD: 0 to 64");
     if (!on) return {};
-    if (!full_pool || !split || !pack8 || env_int("FNX_TIER_ADMIT", 1) != 0)
+    if (!full_pool || !split || !pack8 || tier_admit_option())
         throw std::runtime_error("FNX_DS41_ADAPT=1 needs the full CPU pool, FNX_DS41_MX_SPLIT=1, packed CPU experts and FNX_TIER_ADMIT=0");
-    if (swaps < 1 || swaps > 64 || backed < 1 || backed > NEXP)
-        throw std::runtime_error("FNX_DS41_ADAPT_SWAPS: 1 to 64, FNX_DS41_ADAPT_BACKED: 1 to 384");
-    return {int(swaps), int(backed)};
+    return {int(swaps), int(backed), int(lead)};
 }
 // The residents of each layer that keep a place in RAM: the `backed` last of them in `rank` (best first), in layers with cold experts.
 std::vector<std::vector<int>> backed_residents(const std::vector<std::vector<char>>& resident, const std::vector<ExpertId>& rank, int backed);
@@ -90,6 +93,7 @@ public:
     };
     struct Stats {
         uint64_t started = 0, flipped = 0, late = 0;   // late: flips that had to wait for a copy
+        std::array<uint64_t, 2> by_stage{};            // the flips
         double late_ms = 0, copy_ms = 0;               // copy_ms: the threads' time, all of them
     };
 
@@ -101,6 +105,8 @@ public:
     Residency& operator=(const Residency&) = delete;
 
     // All below on the engine's thread.
+    // One load can do for Engines with other rules: fewer swaps at once than it left free slots for, and another `plus`.
+    void rule(int swaps, float plus);
     void settled(const uint32_t* counts);    // a settled window's picks [NL * NEXP]
     // After window `launched` was launched, `oldest` being the oldest one not settled: free what no window reads any more
     // and start the swaps the settled picks ask for, on one stage or (-1) on all.
@@ -144,6 +150,8 @@ private:
     std::set<std::pair<int, int>> moved_;
     Stats stats_;
     std::vector<char> fresh_;   // [stage]: picks settled since its last decide
+    int at_once_;               // swaps on one stage
+    float plus_;
 
     std::mutex m_;
     std::condition_variable work_, done_;

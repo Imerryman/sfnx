@@ -243,7 +243,9 @@ def main(name, groups):
                    "--conversation-cache-mib", os.environ.get("CONV_CACHE_MIB", "0"), "--batch", "6"]
     cfg.update(log=str(out / f"{label}.engine.log"), port=port, host="127.0.0.1", exe=str(Path("bin/sfnx").resolve()),
                tokenizer=str(Path("data/tokenizer-ds41").resolve()), cwd=str(Path.cwd()))
-    cfg.pop("gpu", None)
+    cfg.pop("gpu", None), cfg.pop("env", None)   # (this process's settings are the ones to try: the front end would let the profile's win)
+    if times := os.environ.get("GIVEWAY"):   # a long read gives way to turns with fewer tokens to read, so many times
+        cfg.update(giveway_new_tokens=True, giveway_times=int(times))
     (out / f"{label}.config.json").write_text(json.dumps(cfg, indent=1))
     env = dict(os.environ, PYTHONPATH=f"/bench/site:{Path.cwd()}", PYTHONDONTWRITEBYTECODE="1")
     t0 = time.monotonic()

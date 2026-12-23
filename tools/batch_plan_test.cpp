@@ -11,9 +11,11 @@
 #include <stdexcept>
 #include <vector>
 
+#include "../src/batch_drafts.hpp"
 #include "../src/batch_plan.hpp"
 #include "../src/session_stops.hpp"
 #include "serve_clone.hpp"
+#include "serve_sched.hpp"
 #include "serve_pages.hpp"
 
 namespace {
@@ -176,6 +178,25 @@ int clones_fail() {
     return fails;
 }
 
+// Which lane a prompt is read into (tools/serve_clone.hpp).
+int lanes_fail() {
+    using Slots = std::vector<sfnx::LaneOffer>;
+    struct Case { Slots slots; int own, lane; const char* what; };
+    const Case all[] = {
+        {{{true, false, 0}, {true, false, 500}, {true, false, 90}}, 0, 1, "the one with most of the prompt"},
+        {{{true, false, 500}, {true, false, 0}, {true, false, 500}}, 2, 2, "its own slot's, where another has no more"},
+        {{{true, false, 500}, {true, false, 500}, {true, false, 0}}, 2, 0, "of two others the first"},
+        {{{false, false, 900}, {true, false, 0}}, 1, 1, "not one that decodes"},
+        {{{true, true, 18609}, {true, false, 0}}, 1, 1, "not one in which another request's part read waits"},
+        {{{true, true, 18771}, {true, true, 18609}}, 0, 0, "the part read's own request goes on with it"},
+        {{{false, false, 900}, {false, false, 0}}, 1, -1, "none is free"},
+    };
+    int fails = 0;
+    for (const auto& c : all)
+        if (sfnx::lane_to_read_in(c.slots, c.own) != c.lane) std::printf("FAIL lane: %s\n", c.what), ++fails;
+    return fails;
+}
+
 int stops_fail(int& cases) {
     int fails = 0;
     const auto expect = [&](bool ok, const char* what) {
@@ -260,12 +281,85 @@ int stops_fail(int& cases) {
 }
 }  // namespace
 
+// What each build makes of FNX_BATCH_DRAFTS. A Qwen server took `block`, started, and ended with its first batched window.
+int draft_modes() {
+    using fnx::BatchDrafts;
+    int fails = 0;
+    const auto mode = [](const char* asked) {
+        try {
+            return int(fnx::batch_drafts_option(asked));
+        } catch (const std::runtime_error&) {
+            return -1;
+        }
+    };
+    const int own = int(FNX_DS41 ? BatchDrafts::block : BatchDrafts::mtp);
+    const std::vector<std::pair<const char*, int>> wanted = {{nullptr, int(FNX_DS41 ? BatchDrafts::lookup : BatchDrafts::mtp)}, {"1", own}, {"0", int(BatchDrafts::off)}, {"lookup", int(BatchDrafts::lookup)},
+                                                             {"block", FNX_DS41 ? own : -1}, {"2", -1}, {"", -1}};
+    for (const auto& [asked, want] : wanted)
+        if (mode(asked) != want) std::printf("FNX_BATCH_DRAFTS=%s: %d, not %d\n", asked ? asked : "(unset)", mode(asked), want), ++fails;
+    return fails;
+}
+
+// Two windows that begin together (tools/serve_sched.hpp): the server fits each group's rows before it launches them, so both have to cut the lanes alike.
+static int groups_together() {
+    int fails = 0;
+    for (int n = 1; n <= 6; ++n) {
+        std::vector<int> lanes, got;
+        for (int i = 0; i < n; ++i) lanes.push_back(10 + i);
+        const auto groups = sfnx::two_groups(lanes);
+        std::vector<std::vector<int>> launched;
+        sfnx::ServeSched<int> pipe;
+        pipe.start(lanes, [&](const std::vector<int>& g) { launched.push_back(g); return int(launched.size()); });
+        for (const auto& g : groups) got.insert(got.end(), g.begin(), g.end());
+        if (groups != launched || got != lanes || groups.size() != size_t(n > 1 ? 2 : 1) || groups[0].size() != size_t(n + 1) / 2) std::printf("FAIL two groups of %d lanes\n", n), ++fails;
+    }
+    return fails;
+}
+
+// The rows and pages of what begins now (sfnx::fit_windows), as the server has them. A lane that offers `drafts`, at a position, with pages of 256.
+static int windows_fit() {
+    struct Lane {
+        int drafts, pos, pages;
+        int rows() const { return 1 + drafts; }
+        void cut(int n) { drafts = std::max(0, std::min(drafts, n - 1)); }
+    };
+    int fails = 0;
+    const auto expect = [&](bool ok, const char* what) { if (!ok) std::printf("FAIL windows: %s\n", what), ++fails; };
+    const auto pages_for = [](int n) { return (n + 255) / 256; };
+    const auto rows = [](const std::vector<Lane>& v, size_t from, size_t to) { int n = 0; for (size_t i = from; i < to; ++i) n += v[i].rows(); return n; };
+    int asked = 0;
+    const auto room = [&](bool given) { return [&asked, given](int want) { return asked = want, given; }; };
+    {   // six streams with five drafts each: sixteen rows for either window, and for one window alone
+        std::vector<Lane> two(6, {5, 100, 1}), one = two;
+        sfnx::fit_windows(two, true, 16, 256, pages_for, room(true)), sfnx::fit_windows(one, false, 16, 256, pages_for, room(true));
+        expect(rows(two, 0, 3) == 16 && rows(two, 3, 6) == 16, "two windows have sixteen rows each");
+        expect(rows(one, 0, 6) == 16, "one has sixteen");
+        expect(asked == 0, "nobody is asked for pages that nobody needs");
+    }
+    {   // two of three at the end of their pages, and none to be had: they go as far as their pages, the third as it was
+        const std::vector<Lane> at{{5, 253, 1}, {5, 100, 1}, {5, 510, 2}};
+        auto given = at, refused = at;
+        sfnx::fit_windows(given, true, 16, 256, pages_for, room(true));
+        expect(asked == 2 && given[0].rows() == 6 && given[2].rows() == 6, "a page for each of the two");
+        sfnx::fit_windows(refused, true, 16, 256, pages_for, room(false));
+        expect(refused[0].rows() == 2 && refused[1].rows() == 6 && refused[2].rows() == 1, "refused, the drafts end with the pages");
+        for (const auto& l : refused) expect(l.rows() >= 1 && pages_for(l.pos + l.rows()) <= l.pages, "and every lane can go on in what it has");
+    }
+    {   // the cut to sixteen comes first: without it a page more would be asked for
+        std::vector<Lane> v{{5, 251, 1}, {5, 0, 1}, {5, 0, 1}, {5, 0, 1}};
+        asked = 0;
+        sfnx::fit_windows(v, false, 16, 256, pages_for, room(true));
+        expect(rows(v, 0, 4) == 16 && asked == 0, "pages for the rows that run");
+    }
+    return fails;
+}
+
 int main() {
     verify_profile();
     std::mt19937_64 rng(12345);
     std::uniform_real_distribution<double> u(0.0, 1.0);
     const fnx::RowCost c;
-    int fails = 0, cases = 0;
+    int fails = draft_modes() + groups_together() + windows_fit(), cases = 7 + 6 + 9;
     for (int it = 0; it < 4000; ++it) {
         const int n = 1 + (int) (rng() % 6);
         std::vector<fnx::RowOffer> L((size_t) n);
@@ -404,7 +498,7 @@ int main() {
         std::printf("an offer without its reach was taken\n");
         ++fails;
     }
-    fails += stops_fail(cases) + pages_fail(cases) + clones_fail();
+    fails += stops_fail(cases) + pages_fail(cases) + clones_fail() + lanes_fail();
     std::printf("%d cases, %d failures: %s\n", cases, fails, fails ? "FAIL" : "ok");
     return fails ? 1 : 0;
 }

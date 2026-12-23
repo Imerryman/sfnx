@@ -2,7 +2,7 @@
 """stand_in.py: what rehearse.sh puts in the place of every program in bin/. No model and no card: it takes the same arguments, opens every file
 they name, wants every FNX_ setting to be one the sources know, and says what the scripts and the front end read. As sfnx it speaks the front
 end's protocol (front/test_parallel.py): six slots, a sentence and a tool call a request, a token every 10 ms."""
-import os, pathlib, queue, re, sys, threading, time
+import os, pathlib, queue, re, sys, threading, time, zlib
 
 me, args = pathlib.Path(sys.argv[0]).name, sys.argv[1:]
 root = pathlib.Path(sys.argv[0]).absolute().parent.parent
@@ -70,6 +70,8 @@ def lab():   # fnx_run MODEL lanes_decode block N RUN...
         else:
             lanes = re.split("[,>]", run)   # ">": read while the ones before it decode
             for p in lanes: prompt(p)
+            if now.get("FNX_BDECODE_BITS") == "1":
+                for i, p in enumerate(lanes): print(f"lanes_decode bits lane={i}: {zlib.crc32(repr((p, now.get('FNX_DS41_BULK_BESIDE'))).encode()):016x}", flush=True)
             if leave := now.get("FNX_BDECODE_LEAVE_MIB"): print("lanes_decode: the cards are full,", " / ".join([leave] * 6), "MiB free", flush=True)
             print(f"lanes_decode {run} ({len(lanes)} lanes): prompts read in 1.0 s; every lane in: 50.0 tok/s, 3.00 rows and 50.00 ms a window (10 windows); overall {n * len(lanes)} tokens, 50.0 tok/s, 10 windows, "
                   "50.00 ms a window (verify 45.00), 2.50 tokens a lane a window, drafts 1 of 2", flush=True)

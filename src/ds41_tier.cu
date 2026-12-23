@@ -10,6 +10,7 @@
 #include "cpu_pool.hpp"
 #include "expert_tier.hpp"
 #include "tier_kernels.cuh"
+#include "ds41_tier_admit.hpp"
 #include "env.hpp"
 #include <algorithm>
 #include <array>
@@ -325,8 +326,7 @@ std::shared_ptr<CpuTier> pool_load(Runtime& rt,const Gguf& g,bool pack8){
     auto ho = tier::HeatOpts::from_env();
     if (!std::getenv("FNX_TIER_MARGIN")) ho.margin = 2;
     if (!std::getenv("FNX_TIER_PLUS")) ho.plus = 4;
-    const auto admit = env_int("FNX_TIER_ADMIT", 1);
-    if (admit != 0 && admit != 1) throw std::runtime_error("FNX_TIER_ADMIT: 0 or 1");
+    const bool admit = tier_admit_option();
     if (pack8 && admit) throw std::runtime_error("ds41 pool: cannot migrate packed experts");
     size_t staging_bytes = admit && ho.inflight ? Migration::bytes_for(rt.plan.model) : 0;
     std::vector<std::vector<int>> backed;   // residents that keep a place in RAM, so that a swap may let them go
@@ -455,6 +455,12 @@ std::shared_ptr<CpuTier> pool_load(Runtime& rt,const Gguf& g,bool pack8){
     t->start();return t;
 }
 size_t pool_mailbox_bytes(const Runtime& rt){size_t bytes=0;if(rt.cpu_tier)for(const auto& s:rt.cpu_tier->stage)bytes+=s.L.bytes();return bytes;}
+size_t pool_locked_bytes(const Runtime& rt) {
+    size_t bytes = 0;
+    if (rt.cpu_tier && rt.cpu_tier->pinned)
+        for (int p = 0; p < rt.cpu_tier->arena->parts(); ++p) bytes += rt.cpu_tier->arena->mem(p).bytes;
+    return bytes;
+}
 // A new Engine: its tickets start at 1 and nothing runs. What the counters hold already is not news.
 static void adapt_attach(CpuTier& t, size_t stage) {
     if (!stage) {
@@ -465,6 +471,10 @@ static void adapt_attach(CpuTier& t, size_t stage) {
         if (idle != 0 && idle != 1) throw std::runtime_error("FNX_DS41_ADAPT_IDLE: 0 or 1");
         t.swap_idle = idle == 1;
         if (t.residency) t.residency->restart();
+        if (t.adapting) {
+            const auto now = adapt_option(true, true, true);   // (what else it needs the load has seen to)
+            t.residency->rule(now.swaps, float(now.lead));
+        }
     }
     if (!t.adapting) return;
     const auto& st = t.rt.plan.model.stages[stage];
@@ -734,7 +744,7 @@ void adapt_load(Runtime& rt) {
     for (int i = 0; i < stage_slots(); ++i) t.picks.push_back(pinned<unsigned>(migration_entries, "expert picks"));
     t.picks_seen.resize(migration_entries), t.picks_new.resize(migration_entries);
     Residency::Options o;
-    o.swaps = swaps;
+    o.swaps = swaps, o.plus = float(rt.adapt.lead);
     const auto threads = env_int("FNX_DS41_ADAPT_THREADS", 6);
     if (threads < 1 || threads > 32) throw std::runtime_error("FNX_DS41_ADAPT_THREADS: 1..32");
     o.threads = t.pinned ? 0 : int(threads);
@@ -746,6 +756,11 @@ void adapt_load(Runtime& rt) {
     t.residency = std::make_unique<Residency>(rt.plan, rt.loader->cards, *t.arena, *t.swap_copies, o);
     std::fprintf(stderr, "ds41 adapt: %d free expert slots a card, %s, in over %.2f x heat + %.1f, heat x %.2f a window\n",
                  swaps, t.pinned ? "copies queued on the cards" : (std::to_string(o.threads) + " copy threads").c_str(), o.margin, o.plus, o.decay);
+}
+std::array<uint64_t, 3> adapt_moves(const Runtime& rt) {
+    if (!rt.cpu_tier || !rt.cpu_tier->residency) return {};
+    const auto& s = rt.cpu_tier->residency->stats();
+    return {s.by_stage[0], s.by_stage[1], s.late};
 }
 void adapt_reset(Runtime& rt) {
     const auto on = env_int("FNX_DS41_ADAPT_RESET", 0);

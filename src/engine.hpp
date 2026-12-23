@@ -1,7 +1,9 @@
 // fnx engine: runs windows of up to MAXT token rows through the model on all the cards (NCARD) at once.
 #pragma once
+#include "batch_drafts.hpp"
 #include "block_source.hpp"
 
+#include <array>
 #include <chrono>
 #include <cstdint>
 #include <functional>
@@ -39,11 +41,7 @@ struct BusyClock;
 #endif
 struct CardPool;
 
-// FNX_BATCH_DRAFTS: what a batched window carries besides each lane's next token: nothing (0: one row a lane,
-// Engine::step), the lanes' n-gram lookup drafts (lookup), or those and the draft layer's chain, the draft layer then
-// reading every batched row (1 or unset). Read once; a value it does not know throws
-enum class BatchDrafts { off, lookup, mtp, block };
-BatchDrafts batch_drafts();
+BatchDrafts batch_drafts();   // FNX_BATCH_DRAFTS (batch_drafts.hpp), read once
 #if FNX_NANO
 void nano_stage_report();   // FNX_NANO_STAGES=1: the last window's time by stage (nano_engine.cu)
 struct NanoTier;            // ds41 WP6: the CPU expert tier (src/nano_tier.hpp)
@@ -155,6 +153,9 @@ public:
     // window by block, admission's swaps, since the last call (since_last) or the engine's start; "" when the tier is off
     std::string tier_line(bool since_last = true);
 #endif
+#if FNX_DS41
+    std::array<uint64_t, 3> experts_moved() const;   // ds41::adapt_moves
+#endif
     // The current lane's prompt read was to go as far as this and was stopped on the way; 0: the lane is whole, as it always is for every model but
     // DeepSeek. A bulk read of its leaves out what the last tokens do not need of the early ones (FNX_DS41_BULK_SKIP): stopped short by bulk_go_on, the
     // lane is good for one thing, reading on to there or further. LANE_LOST: a bulk read of it failed half way (ds41_bulk_lane.hpp), and no read goes that
@@ -197,6 +198,7 @@ public:
     std::function<bool()> bulk_beside;   // ds41_bulk.hpp: other lanes' windows while one reads; false: none just now. Null: nothing runs beside it
     bool bulk_reading() const;   // right now (asked by what runs beside the read)
     bool reads_in_bulk() const;
+    int bulk_beside_from() const;   // FNX_DS41_BULK_BESIDE_FROM
     // For the lab. The FNX_DS41_BULK_* settings again, for the reads to come (not the rows and the chunks at once: they have their room); and
     // FNX_DS41_ADAPT's experts held where they are, so that reads made one after another find the same ones in VRAM.
     void bulk_settings();
@@ -205,6 +207,9 @@ public:
     // worst: the largest difference of all; that of rows that have nothing to do with each other is 1.4.
     std::string bulk_compare(const std::vector<int>& prompt, double* worst = nullptr);
     std::string park_compare(const std::vector<int>& prompt, bool* same);   // the prompt's lane parked and brought back against itself, bit for bit
+    // All that a later row can see of the current lane, on every card and the drafter's too, as one number: two reads of a prompt that give the same number
+    // left the same bits. No window in flight.
+    uint64_t lane_bits() const;
     // FNX_DS41_BUSY=1: what the stages' cards and the CPU pool did since busy_start(), as a line (ds41_busy.hpp); without it, nothing. Both with
     // no window in flight and no prompt being read.
     void busy_start();

@@ -4,6 +4,7 @@
 #include "ds41_busy_clock.hpp"
 #include "ds41_pool_option.hpp"
 #include "ds41_kernels.hpp"
+#include <array>
 namespace fnx { struct CardBuf; }
 namespace fnx::cpu {
 class NumaArena;
@@ -17,6 +18,7 @@ RouteSnapshot pool_route_snapshot(const Runtime&);
 std::vector<ExpertId> pool_rank(const Plan&);
 std::shared_ptr<CpuTier> pool_load(Runtime&, const Gguf&, bool pack8);
 size_t pool_mailbox_bytes(const Runtime&);
+size_t pool_locked_bytes(const Runtime&);   // of the cold experts' RAM, page-locked for the cards (FNX_DS41_PIN)
 void pool_attach(CardBuf&);
 Publish pool_publish(CardBuf&, int layer);
 void pool_record(CardBuf&, int layer, int rows);
@@ -60,4 +62,5 @@ void adapt_reset(Runtime&);                                   // FNX_DS41_ADAPT_
 void adapt_decide(Runtime&, unsigned launched, unsigned oldest, int slot, bool settling);
 void adapt_read(Runtime&, const uint32_t* picks);              // a prompt read in bulk, no window in flight: its picks [NL * NEXP]
 void adapt_hold(Runtime&, bool on);                            // the placement stays, whatever is asked for; swaps under way still end
+std::array<uint64_t, 3> adapt_moves(const Runtime&);           // experts that have changed places since the load, by stage, and those of them a window had to wait for
 }

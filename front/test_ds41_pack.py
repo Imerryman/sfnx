@@ -143,7 +143,8 @@ class Pack(Bounded):
                     self.assertEqual(tok.decode(item["ids"], errors="strict"), item["text"])
 
     def test_the_serve_config(self):
-        """serve/sfnx-ds41.json: keys the front end takes, the main file's first shard, this pack, six cards."""
+        """serve/sfnx-ds41.json: keys the front end takes, the main file's first shard, this pack, six cards, and settings that the sources read. Whether the
+        engine takes them together is tools/ds41_contract_test.cpp's to say (served_profile)."""
         from front.server import check_config_keys, engine_args, read_config
         cfg = read_config(ROOT / "serve/sfnx-ds41.json")
         check_config_keys(cfg, "serve/sfnx-ds41.json")
@@ -152,6 +153,10 @@ class Pack(Bounded):
             "/DeepSeek-1214-UD-Q4_K_XL/UD-Q4_K_XL/DeepSeek-V4.1-Flash-1214-UD-Q4_K_XL-00001-of-00009.gguf"))
         self.assertEqual((cfg["tokenizer"], cfg["gpu"]), ("data/tokenizer-ds41", [0, 1, 2, 3, 4, 5]))
         self.assertIs(template_profile(ChatTemplate(ROOT / cfg["tokenizer"] / "chat_template.jinja")), DS41)
+        known = {name for part in ("src", "tools", "front") for f in (ROOT / part).iterdir() if f.suffix in (".hpp", ".cpp", ".cu", ".cuh", ".py")
+                 for name in re.findall(r"\bFNX_[A-Z0-9_]+", f.read_text(encoding="utf-8"))}
+        self.assertGreater(len(cfg["env"]), 20)
+        self.assertEqual([name for name in cfg["env"] if name.startswith("FNX_") and name not in known], [])
 
     def test_the_template_caps(self):
         caps = pack()[1].caps
@@ -321,6 +326,9 @@ class Replies(Bounded):
                                          tool_choice="required")
         self.assertTrue(prompts[0].endswith(D_CALLS + "\n" + D_INVOKE), prompts[0][-60:])
         self.assertEqual((self.calls(msg), finish), ([("g", {"a": 5})], "tool_calls"))
+
+    def test_the_budget_hands_the_tokens_over(self):
+        self.assertTrue(Service(MockEngine(pack()[0], "a"), *pack()).hands_over)
 
     def test_the_budget_wraps_up_with_the_deepseek_close(self):
         msg, _, prompts = self.chat(["one two three four five six</think>late", "four"], reasoning_budget_tokens=3)

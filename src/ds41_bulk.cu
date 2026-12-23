@@ -1125,12 +1125,10 @@ int Bulk::read(const Read& r) {
         });
     }
     std::vector<std::string> report[2] = {std::vector<std::string>(size_t(n)), std::vector<std::string>(size_t(n))};
-    // a stage has the CPU pool to itself while the other has nothing to do: by the plan, not by the clock
-    const auto works = [&](const BulkStage& s, int c) { return c >= 0 && c < n && r.chunks[size_t(c)].kept(s.sp.lo) > 0; };
     const auto take = [&](BulkStage& S, int s, int c) {
         const auto begin = Clock::now();
         S.chunk = r.chunks[size_t(c)], S.first = at[size_t(c)], S.lane = lane;
-        S.cpu_share = (s ? works(*I.first[0], c + 1) : works(*I.second, c - 1)) ? 0.5 : 1;
+        S.cpu_share = bulk_cpu_share(r.chunks, c, s != 0, I.second->sp.lo);
         S.seed = S.s.taps && I.rt.plan.draft.enabled() && S.chunk.kept(NL - 1) && S.chunk.seeds(bool(r.go_on));
         S.table_rows = [&, c](int table) { return flow.table(c, table, hand(c).ple); };
         S.run(hand(c), !s);
