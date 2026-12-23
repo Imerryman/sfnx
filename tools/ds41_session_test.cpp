@@ -470,7 +470,7 @@ void test_idle_prompt_pairs() {
         for (int l = 1; l < 4; ++l) {
             require(read(l, prompt(l + 1, 0)) == 18500 && prompt_test.loaded == Tokens({18500}) && prompt_test.bulk_reads == Tokens({399}), "every other starts behind it");
             require(cache->parked.size() == 1 && cache->parked[0].kv == message.lock() && prompt_test.parked.empty(), "and leaves it there");
-            require(lane[size_t(l)]->cache_stats().bytes == (18500 + 8192) * sizeof(int), "a state shared by two is counted once");
+            require(lane[size_t(l)]->cache_stats().bytes == (18500 + 8192 + 18500) * sizeof(int), "a state shared by all is counted once, the first lane's own at the message's end with it");
         }
         // a conversation that comes back leaves the cache as ever, for the lane it goes on in: one copy of it
         lane[1]->park();
@@ -485,7 +485,7 @@ void test_idle_prompt_pairs() {
         // eviction: the message goes, with what is inside it once no lane has that either
         cache->budget = 1;
         read(2, prompt(3, 150));
-        require(cache->parked.empty() && message.expired() && !inside.expired(), "the budget takes the message");
+        require(cache->parked.empty() && message.expired() && inside.expired(), "the budget takes the message, and what every lane has of it");
         for (auto& s : lane) s->park();
         require(cache->parked.empty() && inside.expired() && lane[0]->cache_stats().bytes == 0, "and nothing of it is left");
         // Without the message there: a checkpoint at its end in another conversation does as well, and that one, 3,400 tokens longer, stays parked whole
@@ -502,6 +502,63 @@ void test_idle_prompt_pairs() {
         lane[0]->park();
         cache->budget = size_t(60000) * sizeof(int);
         require(read(3, prompt(4, 0)) == 18500 && cache->parked.size() == 1 && cache->parked[0].kv->tokens.size() == 4999, "a conversation only begun from goes first");
+    }
+    {   // One budget for all lanes, a state that ends short of the end, and one where nothing was left to read
+        constexpr int USER = 128803;
+        const auto prompt = [&](int salt, int turn, int n) {   // no system message: nothing of these is parked on its own
+            std::vector<int> p;
+            for (int i = 0; i < n; ++i) p.push_back(40000 + salt * 10000 + i);
+            if (turn) p[size_t(turn)] = USER;
+            return p;
+        };
+        prompt_test = {};
+        prompt_test.active = prompt_test.in_bulk = true, prompt_test.bulk = 100;
+        Model model("");
+        Engine engine(model, 32768, 4);
+        const auto cache = std::make_shared<ConvCache>();
+        cache->budget = size_t(1) << 30;
+        std::vector<std::unique_ptr<Session>> lane;
+        for (int l = 0; l < 4; ++l) lane.push_back(std::make_unique<Session>(engine, 3, 3, std::vector<int>{eos}, USER, cache, l));
+        ReadHints hints;
+        hints.pair_prompt = true;
+        const auto read = [&](int l, const std::vector<int>& p) {
+            prompt_test.prompt = p, prompt_test.checkpoints = prompt_test.parked = prompt_test.loaded = prompt_test.bulk_reads = {};
+            GenStats stats;
+            lane[size_t(l)]->read(p, stats, [](int, int) {}, hints);
+            require(engine.lane() == l && engine.history() == std::vector<int>(p.begin(), p.end() - 1), "the lane holds the prompt");
+            return stats.reused;
+        };
+        // 10,000 tokens with a checkpoint at 9,000, parked. Another prompt leaves it after 9,500: it begins at the checkpoint, and the conversation is all there when it
+        // comes back, though only 999 tokens lie behind that
+        const auto first = prompt(1, 9000, 10000);
+        require(read(0, first) == 0 && lane[0]->checkpoint_within(9999) == 9000, "a checkpoint at the last message");
+        lane[0]->park();
+        auto other = first;
+        for (size_t i = 9500; i < other.size(); ++i) other[i] = 7;
+        require(cache->parked.size() == 1 && read(1, other) == 9000 && cache->parked.size() == 1 && cache->parked[0].len == 9999, "a conversation another one begins from, a little before its end");
+        auto on = first;
+        for (int i = 0; i < 200; ++i) on.push_back(i ? 30000 + i : USER);
+        require(read(2, on) == 9999 && cache->parked.empty(), "goes on where it was");
+        // the checkpoints of all lanes are in the budget: two that would fit one by one
+        for (auto& s : lane) s = nullptr;
+        require(cache->live.empty(), "sessions that are gone have nothing there");
+        cache->parked.clear();
+        for (int l = 0; l < 4; ++l) lane[size_t(l)] = std::make_unique<Session>(engine, 3, 3, std::vector<int>{eos}, USER, cache, l), lane[size_t(l)]->prompt_checkpoint = true, engine.use_lane(l), engine.reset();
+        cache->budget = size_t(7500) * sizeof(int);
+        read(0, prompt(2, 0, 5000));
+        require(lane[0]->checkpoint_within(4999) == 4999, "one of 4,999 tokens fits");
+        read(1, prompt(3, 0, 5000));
+        require(lane[1]->checkpoint_within(4999) == 4999 && !lane[0]->checkpoint_within(4999), "of two the one read last stays");
+        require(lane[0]->cache_stats().bytes <= cache->budget && lane[1]->cache_stats().bytes == lane[0]->cache_stats().bytes, "whoever is asked, the same bytes, within the budget");
+        // the end of a prompt that the lane held already is kept, too
+        cache->budget = size_t(1) << 30;
+        const auto held = prompt(4, 0, 6000);
+        lane[2]->prompt_checkpoint = false;
+        read(2, held);
+        require(!lane[2]->checkpoint_within(5999), "not asked for");
+        lane[2]->prompt_checkpoint = true;
+        require(read(2, held) == 5999 && lane[2]->checkpoint_within(5999) == 5999 && prompt_test.checkpoints == std::vector<int>({5999}), "nothing to read, and its end is kept");
+        require(read(2, held) == 5999 && prompt_test.checkpoints.empty(), "once");
     }
     // FNX_SHARED_CHECKPOINT: conversations that go on alike far into the first user's text. The second stops where they part, and the third begins there
     for (const bool on : {false, true}) {
@@ -550,6 +607,21 @@ void test_idle_prompt_pairs() {
         const size_t parked = cache->parked.size();
         read(1, turn);
         require(prompt_test.parked.empty() && prompt_test.loaded == Tokens({ALIKE}) && cache->parked.size() == parked, "a reply that came back changed");
+        {   // the longest match goes on into the reply, and must not hide the one that parts within the user's text
+            const auto fresh = std::make_shared<ConvCache>();
+            fresh->budget = size_t(1) << 30;
+            for (int l = 0; l < 4; ++l) lane[size_t(l)] = std::make_unique<Session>(engine, 3, 3, std::vector<int>{eos}, USER, fresh, l), engine.use_lane(l), engine.reset();
+            const auto answered = [&](int own) {
+                auto p = prompt(9, 3000);
+                p.push_back(ANSWER);
+                for (int i = 0; i < 300; ++i) p.push_back(i < 50 ? 31000 + i : own + i);
+                return p;
+            };
+            read(0, prompt(8, 3000)), read(1, answered(32000));
+            require(fresh->parked.size() == 1, "the system message, nobody asked for more");
+            lane[2]->shared_checkpoint = true;
+            require(read(2, answered(33000)) == 18500 && prompt_test.parked == Tokens({ALIKE}) && fresh->parked.size() == 2, "the longest match that a third one can begin from");
+        }
     }
     // A read stopped half way through a system message of 7,500 tokens. Then: 0 the same prompt again, 1 a shorter one, 2 another conversation in its lane first
     for (int then = 0; then < 3; ++then) {

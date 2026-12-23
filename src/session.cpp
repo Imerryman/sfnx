@@ -146,7 +146,9 @@ Session::Session(Engine& e, int K, int lookup_k, std::vector<int> eos, int turn,
     const auto shared = env_int("FNX_SHARED_CHECKPOINT", 0);
     if (shared != 0 && shared != 1) throw std::runtime_error("FNX_SHARED_CHECKPOINT: 0 or 1");
     shared_checkpoint = shared == 1;
+    cache_->live.push_back(&live_);
 }
+Session::~Session() { cache_->live.erase(std::remove(cache_->live.begin(), cache_->live.end(), &live_), cache_->live.end()); }
 
 Session::Session(Engine& e, int K, int lookup_k, std::vector<int> eos, int turn, size_t cache_bytes, int lane)
     : Session(e, K, lookup_k, std::move(eos), turn, std::make_shared<ConvCache>(), lane) {
@@ -187,6 +189,7 @@ void Session::read(const std::vector<int>& prompt, GenStats& st, const std::func
         size_t c = 0;
         while (c < toks.size() && c < body && toks[c] == prompt[c]) ++c;
         st.matched = std::max(st.matched, (int) c);
+        if (shared_checkpoint) rules.shared.push_back(c);
         ck = -1;
         if (c == toks.size() && body >= (size_t) read_to) return c;
         size_t best = 0;
@@ -213,7 +216,6 @@ void Session::read(const std::vector<int>& prompt, GenStats& st, const std::func
         }
     }
     // the live sequence goes to host memory when the prompt leaves most of it (another conversation)
-    const auto leaves = [](size_t all, size_t used) { return used * 2 < all || all - used >= DROP_PARK_MIN; };
     auto park_live = [&] {
         if (caching) park_live_();
     };
@@ -224,10 +226,10 @@ void Session::read(const std::vector<int>& prompt, GenStats& st, const std::func
         e_.load_state(*c.kv);   // Refused, no pages for it: the lane holds what it held, and the conversation stays parked
         if (ck_parked >= 0) e_.load_state(*c.ckpts[(size_t) ck_parked]);
         // A first message is for every conversation that starts with it. Taken along by the first, the one after read it all again.
-        // And one that this only shares a beginning with may be somebody else's: it stays too, but is the first to go when the budget is short, as it
-        // may as well be what this conversation was before its last turn came back otherwise.
+        // And one that this only shares a beginning with, down to a checkpoint of it, may be somebody else's: it stays whole too, but is the first to go
+        // when the budget is short, as it may as well be what this conversation was before its last turn came back otherwise.
         if (std::exchange(c.first, false)) cache_->parked[(size_t) best_parked].used = ++cache_->clock;
-        else if (leaves(c.kv->tokens.size(), from_parked)) cache_->parked[(size_t) best_parked].used = 0;
+        else if (ck_parked >= 0) cache_->parked[(size_t) best_parked].used = 0;
         else cache_->parked.erase(cache_->parked.begin() + best_parked);
         st.restore_ms += ms_since(t_load);
         c.kv.reset();
@@ -235,7 +237,7 @@ void Session::read(const std::vector<int>& prompt, GenStats& st, const std::func
         std::fprintf(stderr, "conversation cache: restored %zu tokens in %.0f ms, parked=%zu bytes=%zu\n", from_parked, ms_since(t_load),
                      cache_->parked.size(), bytes_held());
     } else if (from_live < hist.size()) {
-        if (leaves(hist.size(), from_live)) park_live();
+        if (from_live * 2 < hist.size() || hist.size() - from_live >= DROP_PARK_MIN) park_live();
         if (ck_live >= 0) {
             const auto t_load = std::chrono::steady_clock::now();
             e_.load_state(*live_.ckpts[(size_t) ck_live]);
@@ -253,15 +255,13 @@ void Session::read(const std::vector<int>& prompt, GenStats& st, const std::func
     st.prompt_tokens = n;
     st.reused = (int) at;
     // the rest in the pieces between its stops
-    if (shared_checkpoint) {
-        rules.shared = size_t(st.matched);
+    if (shared_checkpoint)
         for (int l = 0; l < e_.lanes(); ++l) {   // (one that another lane holds just now begins like it as well as a parked one)
             const std::vector<int>& h = e_.lane_history(l);
             size_t c = 0;
             while (l != lane_ && c < h.size() && c < body && h[c] == prompt[c]) ++c;
-            rules.shared = std::max(rules.shared, c);
+            rules.shared.push_back(c);
         }
-    }
     const auto [cps, root, shared] = read_stops(prompt, at, hints.keep, e_.read_to(), caching, rules);
     if (in_bulk && caching && at && !e_.read_to() && !prompt_checkpoint)   // (no stop for a boundary that near: read_stops)
         if (const size_t i = last_turn(prompt, turn_, at, body); i && i <= at + STOP_NEAR) checkpoint(live_, st);
@@ -337,7 +337,8 @@ void Session::read(const std::vector<int>& prompt, GenStats& st, const std::func
         checkpoint(live_, st);
     }
     // (a read that was stopped on its way has left by a throw: what it left is no state to go on from)
-    if (prompt_checkpoint && caching && body > at) checkpoint(live_, st);
+    // Nothing may have been read at all: the lane held the prompt, as a reply's end, and there is no checkpoint yet.
+    if (prompt_checkpoint && caching && (live_.ckpts.empty() || live_.ckpts.back()->tokens.size() != body)) checkpoint(live_, st);
     live_.len = body;
     evict(0);
     prompt_ = prompt;
@@ -356,12 +357,12 @@ void Session::checkpoint(Conv& c, GenStats& st) {
 }
 
 size_t Session::bytes_held() const {
-    std::set<const Engine::SeqState*> held;   // (once each: a first message shares its checkpoints with the conversations that start from it)
+    std::set<const Engine::SeqState*> held;   // once each: a first message shares its checkpoints with the conversations that start from it, on any lane
     const auto add = [&](const Conv& c) {
         if (c.kv) held.insert(c.kv.get());
         for (const State& s : c.ckpts) held.insert(s.get());
     };
-    add(live_);
+    for (const Conv* c : cache_->live) add(*c);
     for (const Conv& c : cache_->parked) add(c);
     size_t t = 0;
     for (const auto* s : held) t += s->total();
@@ -444,7 +445,8 @@ void Session::clone_from(const Session& donor, size_t upto) {
     }
 }
 
-// least recently used parked conversations out until the held states and `need` more fit the budget
+// least recently used parked conversations out until the held states and `need` more fit the budget; then checkpoints of those on the lanes, the lane first
+// that was read longest ago
 void Session::evict(size_t need) {
     while (bytes_held() + need > cache_->budget && !cache_->parked.empty()) {
         size_t old = 0;
@@ -454,7 +456,13 @@ void Session::evict(size_t need) {
         cache_->parked.erase(cache_->parked.begin() + old);
         ++cache_->evictions;
     }
-    while (bytes_held() + need > cache_->budget && !live_.ckpts.empty()) live_.ckpts.erase(live_.ckpts.begin());
+    while (bytes_held() + need > cache_->budget) {
+        Conv* old = nullptr;
+        for (Conv* c : cache_->live)
+            if (!c->ckpts.empty() && (!old || c->used < old->used)) old = c;
+        if (!old) break;
+        old->ckpts.erase(old->ckpts.begin());
+    }
 }
 
 CacheStats Session::cache_stats() const {
