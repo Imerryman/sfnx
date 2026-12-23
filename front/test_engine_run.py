@@ -466,11 +466,12 @@ class Requests(Scripted):
             return ["YIELDED 0 900", "DONE 0 900 5.0 0.0 cancel 0 0 0"] if c.startswith("BYIELD") else []
         e, gone = self.engine, self.engine._gone
 
-        def seen(run):                                  # its engine is there, it sees; and then it is not
+        def seen(run):                                  # its engine is there, it sees; then it is not, and it is this one's turn
             there = not gone(run)
             if there and not left and waits():
                 left.append(self.restart())
                 self.taken(0)
+                e.waiting, e.wait_lens[:] = 1, []
             return not there
         for (script, ids, waits), just_then in itertools.product(((stopped, [1] * 5, lambda: e.admitting == 1),
                                                                   (gives_way, [1] * 1000, lambda: e.waiting == 2)), (False, True)):
