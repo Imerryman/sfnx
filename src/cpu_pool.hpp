@@ -113,8 +113,12 @@ public:
     // drop what is left when a batch or another guess comes; one that has gone to sleep (spin_us) is not woken for it. It
     // only reads the arena, so no result depends on it. From run()'s thread; slots the layer does not have, and any past
     // WARM_MAX, are left out.
-    static constexpr int WARM_MAX = 8;
-    void warm(int layer, const int* slots, int n);
+    // who: whose batch it will be, for two who take turns, as a model's two stages do. With keep_guesses(true) each keeps his own: the older is read first,
+    // what a batch interrupted goes on after it, and only a guess of the same one's takes its place.
+    static constexpr int WARM_MAX = 8, WARM_WHO = 2;
+    void warm(int layer, const int* slots, int n, int who = 0);
+    void forget(int who);   // his batch has come: what is left of his guess is of no use
+    void keep_guesses(bool yes) { keep_.store(yes, std::memory_order_relaxed); }
     uint64_t warmed() const { return warmed_.load(std::memory_order_relaxed); }   // bytes read so
     const NumaArena& arena() const { return a_; }
     int parts() const { return (int) part_.size(); }
@@ -155,7 +159,8 @@ private:
     Warm warm_[8];
     uint32_t warm_gen_ = 0;
     std::atomic<uint64_t> warmed_{0};
-    void warm_work(int p, uint32_t guess, uint32_t seen);
+    std::atomic<bool> keep_{false};
+    bool warm_work(int p, int who, uint32_t guess, uint32_t seen);   // false: a batch came first
     void worker(int p, int cpu);
     void work(int p, uint32_t gen);
     void job(int p, int j);

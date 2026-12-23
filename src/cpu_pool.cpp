@@ -98,8 +98,8 @@ struct CpuPool::Part {
     alignas(64) std::atomic<int> done{0};          // jobs done
     alignas(64) std::atomic<int> prep{0};          // the counters reset and the window rows prepared
     alignas(64) std::atomic<int> njobs{0};   // (read by a worker that may wake late for an older batch)
-    alignas(64) std::atomic<uint32_t> warm_gen{0};
-    alignas(64) std::atomic<uint64_t> warm_ticket{0};   // guess << 32 | its next chunk
+    alignas(64) std::atomic<uint32_t> warm_gen[CpuPool::WARM_WHO] = {};      // 0: none
+    alignas(64) std::atomic<uint64_t> warm_ticket[CpuPool::WARM_WHO] = {};   // guess << 32 | its next chunk
     std::atomic<int> sleeping{0};
     std::mutex mu;
     std::condition_variable cv;
@@ -324,16 +324,19 @@ void CpuPool::worker(int p, int cpu) {
     if (!pin_self(cpu)) std::fprintf(stderr, "CpuPool: part %d: a worker could not pin itself to CPU %d\n", p, cpu);
     fp_default();
     Part& Q = *part_[(size_t) p];
-    uint32_t seen = 0, guess = 0;
+    uint32_t seen = 0, guess[WARM_WHO] = {};
     for (;;) {
         uint32_t g = 0;
         auto t0 = std::chrono::steady_clock::now();
         for (unsigned spin = 0;;) {
             g = Q.gen.load(std::memory_order_acquire);
             if (g != seen || quit_.load(std::memory_order_relaxed)) break;
-            if (const uint32_t w = Q.warm_gen.load(std::memory_order_acquire); w != guess) {
-                guess = w;
-                warm_work(p, w, seen);
+            int who = -1;   // of the guesses that have something left, the older one's: his batch comes sooner
+            uint32_t w = 0;
+            for (int k = 0; k < WARM_WHO; ++k)
+                if (const uint32_t x = Q.warm_gen[k].load(std::memory_order_acquire); x && x != guess[k] && (who < 0 || (int32_t) (x - w) < 0)) who = k, w = x;
+            if (who >= 0) {
+                if (warm_work(p, who, w, seen) || !keep_.load(std::memory_order_relaxed)) guess[who] = w;
                 continue;
             }
             _mm_pause();
@@ -352,8 +355,12 @@ void CpuPool::worker(int p, int cpu) {
     }
 }
 
-void CpuPool::warm(int layer, const int* slots, int n) {
-    if (layer < 0 || layer >= a_.layers()) return;
+void CpuPool::forget(int who) {
+    for (auto& q : part_) q->warm_gen[who].store(0, std::memory_order_release);
+}
+
+void CpuPool::warm(int layer, const int* slots, int n, int who) {
+    if (layer < 0 || layer >= a_.layers() || who < 0 || who >= WARM_WHO) return;
     if (++warm_gen_ == 0) warm_gen_ = 1;
     Warm& w = warm_[warm_gen_ % std::size(warm_)];
     w.gen.store(0, std::memory_order_relaxed);
@@ -365,30 +372,35 @@ void CpuPool::warm(int layer, const int* slots, int n) {
     w.n.store(k, std::memory_order_relaxed);
     w.gen.store(warm_gen_, std::memory_order_release);
     for (auto& q : part_) {
-        q->warm_ticket.store((uint64_t) warm_gen_ << 32, std::memory_order_release);
-        q->warm_gen.store(warm_gen_, std::memory_order_release);
+        q->warm_ticket[who].store((uint64_t) warm_gen_ << 32, std::memory_order_release);
+        q->warm_gen[who].store(warm_gen_, std::memory_order_release);
     }
 }
 
-void CpuPool::warm_work(int p, uint32_t guess, uint32_t seen) {
+bool CpuPool::warm_work(int p, int who, uint32_t guess, uint32_t seen) {
     Part& Q = *part_[(size_t) p];
     const Warm& w = warm_[guess % std::size(warm_)];
-    if (guess == 0 || w.gen.load(std::memory_order_acquire) != guess) return;
+    if (guess == 0 || w.gen.load(std::memory_order_acquire) != guess) return true;
     int slot[WARM_MAX];
     const int layer = w.layer.load(std::memory_order_relaxed), n = w.n.load(std::memory_order_relaxed);
     for (int i = 0; i < n; ++i) slot[i] = w.slot[i].load(std::memory_order_relaxed);
     std::atomic_thread_fence(std::memory_order_acquire);
-    if (w.gen.load(std::memory_order_relaxed) != guess) return;   // rewritten meanwhile: what was read may be of two guesses
+    if (w.gen.load(std::memory_order_relaxed) != guess) return true;   // rewritten meanwhile: what was read may be of two guesses
     // A unit in chunks of about 21 KB: 5 us of one thread's memory bandwidth, the longest a batch can wait for one.
     constexpr int CHUNKS = 4;
     const int first = a_.has(NumaArena::GATE) ? NumaArena::GATE : NumaArena::UP, mats = NumaArena::DOWN - first + 1, an_expert = mats * Q.nbp * CHUNKS;
     uint64_t bytes = 0;
+    bool through = true;
     for (;;) {
-        if (Q.gen.load(std::memory_order_acquire) != seen || Q.warm_gen.load(std::memory_order_relaxed) != guess || quit_.load(std::memory_order_relaxed)) break;
-        uint64_t t = Q.warm_ticket.load(std::memory_order_acquire);
+        if (Q.gen.load(std::memory_order_acquire) != seen || quit_.load(std::memory_order_relaxed)) {
+            through = false;
+            break;
+        }
+        if (Q.warm_gen[who].load(std::memory_order_relaxed) != guess) break;
+        uint64_t t = Q.warm_ticket[who].load(std::memory_order_acquire);
         const uint32_t i = (uint32_t) t;
         if ((uint32_t) (t >> 32) != guess || i >= (uint32_t) (n * an_expert)) break;
-        if (!Q.warm_ticket.compare_exchange_weak(t, t + 1, std::memory_order_acq_rel)) continue;
+        if (!Q.warm_ticket[who].compare_exchange_weak(t, t + 1, std::memory_order_acq_rel)) continue;
         const int j = (int) i % an_expert, unit = j / CHUNKS, m = first + unit / Q.nbp;
         const size_t all = a_.unit_bytes(m), size = (all / CHUNKS + 63) / 64 * 64, at = (size_t) (j % CHUNKS) * size;
         const uint8_t* a = a_.unit(p, layer, m, unit % Q.nbp, slot[i / an_expert]);
@@ -398,6 +410,7 @@ void CpuPool::warm_work(int p, uint32_t guess, uint32_t seen) {
         bytes += std::min(all, at + size) - std::min(all, at);
     }
     if (bytes) warmed_.fetch_add(bytes, std::memory_order_relaxed);
+    return through;
 }
 
 // jobs of generation g, one ticket at a time: a worker that wakes late for an older batch fails its CAS and finds the

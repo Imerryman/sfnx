@@ -305,6 +305,8 @@ pool's own benchmark; they are not used, since that leaves the engine no core at
 - **`FNX_DS41_SUM_FIRST=1`**: the cards sum their own experts while the CPU still computes; then each adds the CPU's part.
 - **`FNX_DS41_WARM=K`** (0 to 8; 3 is best here): while the cards compute a layer's attention, RAM is idle; the K cold experts the next
   request will likely ask for are read into the CPUs' L3 then. A wrong guess costs nothing else.
+- **`FNX_DS41_WARM_EACH=1`** (with `_WARM`): each of the two stages keeps its guess. Without it one stage's takes the place of the other's, and a call for one
+  expert takes 152 us behind one of the other stage's and 90 behind one of its own. The same bits. Not measured yet.
 - **`FNX_DS41_HINT=1|2`** (with `_WARM`): the guesses come from the next layer's router, run over this layer's rows on the stage's first card
   while it waits for the CPU; 2 rescales the rows by the two layers' norms and is no better.
 - **`FNX_DS41_ADAPT=1`**: experts move between VRAM and the CPU while windows run, `FNX_DS41_ADAPT_SWAPS` (16) at once: a session uses few of
