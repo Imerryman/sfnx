@@ -38,7 +38,7 @@ Each has a switch of its own, to try it alone or to take it back out. The times 
 
 **When a card does not answer.** After about 10 s (at full clock) the window fails, with every window behind it; after up to 20 s if the card comes after the others have given up, as it may then wait once itself. Nothing more comes out of that Engine: no tokens, scores or drafts, no commit and
 no further window. No request goes to the CPU from a card that lacks a word, and nobody waits for another card's word any longer once a card has flagged an error, whatever it was. The waits that
-are left all have an end: 2 s for an answer of the CPU in a layer that every card adds up whole, 20 s for the rows of the stage before, 1.4 s at a barrier. Each leaves its error with the card, and
+are left all have an end: 2 s for an answer of the CPU in a layer that every card adds up whole, 20 s for the rows of the stage before, 1.4 s at a barrier, 11.6 s at the shared boundary's, whose blocks may be waiting for a late card. Who waited in vain there reads nothing of the row. Each leaves its error with the card, and
 the host reads every card's before it takes anything. Then the server ends. A value between the cards that is not finite does the same: the bits are promised for finite numbers. The error stays
 without the eight settings, too.
 

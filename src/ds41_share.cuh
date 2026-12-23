@@ -195,10 +195,12 @@ __global__ void __launch_bounds__(SH_THREADS) k_share(ShareArgs a) {
         }
     }
     if constexpr (KIND == SH_FFN) {
-        grid_sync(s.bar, s.err, SH_WORKERS, Patience::ALL + 2000000000LL);   // the whole row is here; a block that needs no other card's words is here at once and waits for those that wait for a late card
+        // the whole row is here. (A block that needs no other card's words comes at once and waits for those that wait for a late card.) If not, nobody reads it: its
+        // logits go out as zeros (the other cards have given up on them by then and flagged themselves), and the router's last block finds this card flagged and asks the CPU for nothing
+        const bool whole = grid_sync(s.bar, s.err, SH_WORKERS, Patience::ALL + 2000000000LL);
         const RouteArgs& r = a.r;
         // the request's rows on their way to the host; fenced below, before a word that the router's last block waits for
-        if (r.base) {
+        if (r.base && whole) {
             const uint32_t seq = *r.tag * 64u + (uint32_t) r.call;
             int4* to = reinterpret_cast<int4*>(r.L.q8(r.L.req(r.base, r.L.slot_of(seq))));
             for (int i = b * SH_THREADS + tid; i < T * (int) (r.L.q8_row() / 16); i += nt) to[i] = __ldcg(r.xq + i);
@@ -214,6 +216,7 @@ __global__ void __launch_bounds__(SH_THREADS) k_share(ShareArgs a) {
             for (int t = slot; t < T; t += SH_SLOTS) {
                 const float4* x4 = reinterpret_cast<const float4*>(h.x + (size_t) t * N) + half * RT_NC * 32;
                 float p = 0.0f;
+                if (whole)
 #pragma unroll
                 for (int i = 0; i < RT_NC; ++i) {
                     const float4 v = __ldcg(x4 + i * 32 + lane), w = weights4(wv[i]);   // (other blocks have just written it)

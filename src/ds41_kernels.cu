@@ -152,11 +152,13 @@ struct HcArgs {
 };
 
 // the barrier's counter runs modulo bar_mod(g), a multiple of the grid size g, so every barrier's g arrivals stay in one
-// generation across the wrap (as hc.cuh's grid_sync: the same protocol, its own counter)
+// generation across the wrap (as hc.cuh's grid_sync: the same protocol, its own counter). False: it ran out, and some block may still be at what it was to have done by now (err: bit 4)
 __host__ __device__ constexpr unsigned bar_mod(unsigned g) { return 0xffffffffu / g * g; }
-__device__ __forceinline__ void grid_sync(unsigned* bar, unsigned* err, unsigned g, long long limit = 2000000000LL) {
+__device__ __forceinline__ bool grid_sync(unsigned* bar, unsigned* err, unsigned g, long long limit = 2000000000LL) {
+    __shared__ bool all;
     __syncthreads();
     if (threadIdx.x == blockDim.x - 1) {
+        all = true;
         __threadfence();
         const unsigned mod = bar_mod(g);
         const unsigned old = atomicInc(bar, mod - 1u), base = old - old % g;
@@ -166,6 +168,7 @@ __device__ __forceinline__ void grid_sync(unsigned* bar, unsigned* err, unsigned
             if ((cur >= base ? cur - base : cur + (mod - base)) >= g) break;
             if (clock64() - t0 > limit) {
                 atomicOr(err, 4u);
+                all = false;
                 break;
             }
             __nanosleep(64);
@@ -173,6 +176,7 @@ __device__ __forceinline__ void grid_sync(unsigned* bar, unsigned* err, unsigned
         __threadfence();
     }
     __syncthreads();
+    return all;
 }
 
 // the pending write of one column of a row: X'[k] = post[k] y + sum_j comb[j][k] X[j] (the reference's order)

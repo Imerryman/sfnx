@@ -318,6 +318,46 @@ void live(Cards& c, int T, unsigned& tag) {
     std::printf("  %d cards, T=%-2d: %d requests taken as their number showed, each whole; %.0f us a layer with the host's answer\n", int(c.size()), T, REQUESTS, us);
     tag = first + unsigned(WINDOWS);
 }
+// ---- a boundary's barrier that runs out: on the card that asks the CPU its counter is one ahead, so the last block to come waits for one that never does. It flags the card, copies none
+// of the row, sends zeros for its row of logits, and the card asks for nothing. The other cards wait for those logits and give up before that, after their 10 s. Two rows, all experts cold
+void barrier(Cards& c, unsigned tag) {
+    constexpr int T = 2, BLOCKS = 96, THREADS = 256;   // (SH_WORKERS, SH_THREADS)
+    const Mailbox box;
+    const auto R = normals(size_t(T) * D), mix = normals(size_t(T) * ds41::HC_MIX, .3f);
+    const uint32_t seq = tier::call_seq(tag, 0);
+    auto* rows = reinterpret_cast<unsigned char*>(box.L.q8(box.L.req(box.base, box.L.slot_of(seq))));
+    const size_t bytes = size_t(T) * box.L.q8_row();
+    std::memset(rows, 0xa5, bytes);
+    each(c, [&](Card& b, int k) {
+        b.now.R.put(R), b.now.mix.put(mix), b.now.y.put(normals(size_t(T) * N, .5f)), b.tag.put({tag}), b.ctl.put({0, int(tag)}), b.w.slot.put(std::vector<int>(size_t(NEXP), -1)), b.err.put({0u});
+        b.bar.put({k ? 0u : 1u});
+    });
+    const auto t0 = std::chrono::steady_clock::now();
+    each(c, [&](Card& b, int k) { ffn_now(b, T, {0, k == 0, &box}); });
+    std::vector<unsigned> e;
+    each(c, [&](Card& b, int) { ck(cudaStreamSynchronize(b.st)), e.push_back(b.err.get(1)[0]); });
+    const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    checks += 4;
+    std::string bits;
+    for (const unsigned x : e) bits += " " + std::to_string(x);
+    if (!(e[0] & 4u) || std::any_of(e.begin() + 1, e.end(), [](unsigned x) { return x != 1u; }) || s < 9 || s > 14) throw std::runtime_error("a barrier that runs out: error bits" + bits + ", after " + std::to_string(s) + " s");
+    if (__atomic_load_n(&box.L.req(box.base, box.L.slot_of(seq))->seq, __ATOMIC_ACQUIRE) == seq) throw std::runtime_error("a barrier that runs out: the CPU was asked all the same");
+    ck(cudaSetDevice(0));
+    const auto z = c[0]->now.logits.get(size_t(T) * NEXP);
+    std::vector<int> zero;
+    for (int x = 0; x < NEXP; ++x) if (z[size_t(x)] == 0.f && z[size_t(NEXP) + x] == 0.f) zero.push_back(x);
+    if (zero.size() != size_t(NEXP) / c.size() / BLOCKS || zero[0] >= NEXP / int(c.size())) throw std::runtime_error("a barrier that runs out: " + std::to_string(zero.size()) + " rows of logits are zero, not one block's");
+    for (int b = 0; size_t(b) * THREADS * 16 < bytes; ++b) {   // a block's part of the request: 16 bytes a thread
+        bool whole = true;
+        for (size_t i = size_t(b) * THREADS * 16; i < std::min(bytes, size_t(b + 1) * THREADS * 16); i += 16) whole &= std::memcmp(rows + i, "\xa5\xa5\xa5\xa5\xa5\xa5\xa5\xa5\xa5\xa5\xa5\xa5\xa5\xa5\xa5\xa5", 16) != 0;
+        if (whole == (b == zero[0] % BLOCKS)) throw std::runtime_error("a barrier that runs out: block " + std::to_string(b) + (whole ? " copied the row it had waited for in vain" : " did not copy its part"));
+    }
+    std::printf("  %d cards: a barrier that runs out flags its card after %.1f s; the block that waited sends zeros for its row of logits (expert %d), copies nothing, and nobody asks the CPU\n", int(c.size()), s, zero[0]);
+    each(c, [](Card& b, int) {   // (what a flagged card did not take still lies there)
+        for (auto* w : {&b.words, &b.streams, &b.in, &b.ag}) w->put(std::vector<unsigned long long>(w->n, 0ull));
+        b.err.put({0u}), b.bar.put({0u});
+    });
+}
 // ---- what must not go on. Last: nothing between the cards is right afterwards
 void faults(Cards& c, unsigned tag) {
     const Mailbox box;
@@ -400,7 +440,8 @@ void run(int cards) {
         const double a = layer_us(c, T, false, old_box), b = layer_us(c, T, true, now_box);
         std::printf("  %d cards, T=%-2d: the boundaries, sums and router of a layer %.1f us, together %.1f\n", cards, T, a, b);
     }
-    faults(c, tag + 1);
+    barrier(c, tag + 1);
+    faults(c, tag + 2);
     each(c, [](Card& b, int) { cudaStreamDestroy(b.st); });
 }
 }  // namespace
