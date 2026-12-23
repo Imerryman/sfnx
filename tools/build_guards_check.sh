@@ -38,7 +38,7 @@ refused "FNX_MODEL=27b: two, three or four cards" FNX_MODEL=27b FNX_NCARD=6
 refused "FNX_MODEL=ds41: four cards (one stage, node0's) or six" FNX_MODEL=ds41 FNX_NCARD=3
 refused "FNX_MODEL=ds41: four cards (one stage, node0's) or six" FNX_MODEL=ds41 FNX_NCARD=2
 refused "4+4 requires ARCH=70" FNX_MODEL=ds41 FNX_NCARD=8 ARCH=86
-refused "FNX_MODEL=ds41 builds" FNX_MODEL=ds41 FNX_NCARD=8 bin/ds41_load_test
+refused "FNX_MODEL=ds41 builds" FNX_MODEL=ds41 FNX_NCARD=8 lab
 # each model's programs asked of the other's build, which would otherwise rewrite build/model on the way to refusing
 refused "make FNX_MODEL=27b" FNX_MODEL=fnx bin/s27_bw_probe
 refused "Flash-Next's and the 35B's, not FNX_MODEL=27b's" FNX_MODEL=27b lab
