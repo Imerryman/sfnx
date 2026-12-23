@@ -96,7 +96,9 @@ accept() {   # under the lock, a card at a time (a card that fails is named, the
 held() {   # held NAME BUILD LIMIT WORK.sh CUT VAR=...      the drafter on card 4, the second stage's first: no window runs beside it there
     export BASE; if (( N == 8 )); then source "$BASE/cards8.env"; export CARDS; fi   # (six: hold.sh knows them)
     [[ $4 == std_agents.sh || $4 == candidate.sh ]] && ! grep -q '"giveway_new_tokens": *true' "$2/serve/sfnx-ds41.json" && echo "note: this build's serve/sfnx-ds41.json has no giveway_new_tokens: a turn waits for the whole of another session's long read"
-    local rc r
+    local rc r v ph='' ar='' said
+    for v in "${@:6}"; do case $v in PHASES=*) ph=${v#PHASES=};; ARGS=*) ar=${v#ARGS=};; esac; done   # the client itself says whether it knows them, before the cards are taken: nobody answers on port 9
+    if [[ -n $ph && -f $BASE/bench/agent_bench.py ]] && said=$(PYTHONDONTWRITEBYTECODE=1 python3 "$BASE/bench/agent_bench.py" --url http://127.0.0.1:9 --out "$(mktemp -d)" $ar $ph 2>&1 | grep -E "no such phase|error: "); then echo "nothing started, the client refuses: $said"; return 2; fi
     flock -w 7200 "$LOCK" "$here/hold.sh" "$1" "$2" "$3" "$here/$4" "FNX_STAGES=0-3:0-$5,4-$((N - 1)):$5-40" "FNX_DSPARK_DEVICE=${DRAFTER:-$(( N == 8 ? 4 : 0 ))}" "${@:6}"; rc=$?
     r=$(newest "$1" 1)   # how quiet the box's memory was, beside every result (memwatch.py keeps the record)
     [[ -d $r ]] && { echo "vm.compaction_proactiveness $(cat /proc/sys/vm/compaction_proactiveness) at the end; $(python3 "$here/memsum.py" "$r" 2>&1 | tail -1)"; python3 "$here/phasemem.py" "$r" 2>&1 | tail -1; } | tee "$r/memory.txt"   # (every load is noisy: what counts is the phases)
@@ -143,8 +145,8 @@ arms() {   # arms BUILD CUT [VAR=...]      (each arm's run is found by its own n
 
 room() {   # room BUILD CUT [VAR=...]; FROM: the profile
     profile "${FROM:-1024}"
-    local phases="open-a open-b open-c open-d four open-e five open-f six" pool=983040 r e c load; (( N == 8 )) || { phases="open-a open-b open-c open-d four"; pool=${ROOM:?six cards: how many positions}; }
-    held "room$N" "$1" 1800 std_agents.sh "$2" LABEL=room "PHASES=$phases" "ARGS=--turns 8 --secs ${SECS:-150}" "POOL=$pool" "${how[@]}" "SET=$set" "${@:3}" || return
+    local phases="open-a open-b one-c open-d four open-e five open-f six" pool=983040 r e c load; (( N == 8 )) || { phases="open-a open-b one-c open-d four"; pool=${ROOM:?six cards: how many positions}; }
+    held "room$N" "$1" 1800 std_agents.sh "$2" LABEL=room "PHASES=$phases" "ARGS=--turns 1 --secs ${SECS:-150}" "POOL=$pool" "${how[@]}" "SET=$set" "${@:3}" || return
     r=$(newest "room$N" 1); e=$r/room.engine.log
     beside "$r"
     c=$(newest "arm$N-${FROM:-1024}" 1); [[ -n $c ]] && load="two=$c@two three=$c@three"   # (the same profile with two and three agents, from the arms)
