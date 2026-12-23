@@ -46,7 +46,6 @@ public:
 private:
     int device_, nlanes_;
     const int fast_ = draft_fast_option();
-    const bool ranked_ = !fast_ || wants_candidates();   // the 64 best logits a position come along
     bool alone_ = false, seed_open_ = false;
     cudaStream_t stream_;
     int tap_device_ = -1;
@@ -61,6 +60,7 @@ private:
     DsReq *reqs_=nullptr, *reqs_host_=nullptr;               // the latter page-locked
     int *tokens_=nullptr, *indices_=nullptr, *zero_=nullptr;
     float *confidence_=nullptr, *values_=nullptr, *pen_=nullptr;
+    const bool ranked_ = !fast_ || wants_candidates();       // the 64 best logits a position come along
     // ---- drawn drafts (FNX_DS41_DRAW=1). A drawn draft is judged with its place's whole distribution, which the next pass writes over: the rows of the places offered go to
     // page-locked memory on a stream of their own, and nobody waits for them before the window that judges the drafts has come back.
     const bool draw_ = draw_option();
