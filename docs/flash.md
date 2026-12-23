@@ -28,7 +28,7 @@ its output for DeepSeek is unchanged to the byte. DeepSeek's cold experts come f
 sessions, each pick moved to a Flash expert of the same popularity. Placement, moving experts, server overhead and the two-plane MXFP4 kernels are
 the same; each model has its own best cut between the stages.
 
-**Checked on DeepSeek,** six cards, against tonight's measurements. Both models get the correction in every figure below.
+**Checked on DeepSeek,** six cards, against measurements from the night of 22 to 23 December. Both models get the correction in every figure below.
 
 | | Model | Measured | Correction |
 |---|---|---|---|
