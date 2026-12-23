@@ -14,6 +14,7 @@ import json, random, statistics as st, sys
 from pathlib import Path
 
 from agent_bench import both
+from stage_share import KINDS, phases as stage_phases, share
 
 args = sys.argv[1:]
 phases = args.pop(args.index("--phases") + 1).split(",") if "--phases" in args else ["two", "three"]
@@ -48,6 +49,14 @@ def an_hour(g, n, new, written, k):
     return 3600 * n / (st.fmean(r[0] for r in g) + k * (new - st.fmean(r[1] for r in g)) + written * sum(r[3] for r in g) / sum(r[unit] for r in g) + (st.fmean(gap) if gap else 0.0))
 
 
+def stages(ds, p):   # what each stage of cards did in this phase, over an arm's runs: "computes 41, 19" ... (stage 0, stage 1), or nothing without the engine's report
+    x = [share(found, *spans[p]) for d in ds for _, found, spans in stage_phases(d) if p in spans]
+    x = [y for y in x if y]
+    if not x: return ""
+    mean = lambda s, k: sum(y.get((s, k), 0) * y["secs"] for y in x) / sum(y["secs"] for y in x)
+    return "; ".join(f"{k} {mean(0, k):.0f}, {mean(1, k):.0f}" for k in KINDS) + f"; CPU pool {sum(y['pool'] * y['secs'] for y in x) / sum(y['secs'] for y in x):.0f}"
+
+
 def between(v): v = sorted(v); return v[round(.025 * (len(v) - 1))], v[round(.975 * (len(v) - 1))]
 
 
@@ -74,6 +83,10 @@ for p in phases:
             line = f"{d:+.0f}% ({a:+.0f} to {b:+.0f})"; verdict.setdefault(name, []).append((d, a, b))
         each = ", ".join(f"{an_hour(t, m, new, written, k_new):.0f}" for t, m in data[name] if len(t) > 4)
         print(f"  {name:12s}{len(g):7d}{f'{x:.0f} ({lo:.0f} to {hi:.0f})':>28}{line:>28}{st.fmean(r[0] for r in g):16.2f}{sum(r[2] for r in g) / sum(r[3] for r in g):13.1f}" + (f"{1e3 * sum(r[3] for r in g) / sum(r[5] for r in g):14.1f}{sum(r[2] for r in g) / sum(r[5] for r in g):18.2f}" if windows else f"{'-':>14}{'-':>18}") + f"   {each}")
+report = [(p, name, w) for p in phases for name, ds in arms.items() if (w := stages(ds, p))]
+if report:
+    print("\nwhat the cards did, % of the time (first stage, second stage), by the engine's own report; waits inside a sum across the cards count as computing")
+    for p, name, w in report: print(f"  {p:6s} {name:10s} {w}")
 if len(arms) > 1 and (not verdict or any(len(v) < len(phases) for v in verdict.values())): print("\nnot decided: a part is missing"); sys.exit(7)
 if verdict:
     best = max(verdict, key=lambda k: st.fmean(v[0] for v in verdict[k]))
