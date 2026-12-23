@@ -5,7 +5,8 @@
 //   bin/ds41_iq_test time    us a launch of experts_split as it is, of the kernels agent's lean version (tools/ds41_lean_lab.cuh) and of
 //                            experts_iq, in turn in one graph, each behind 16 MB of other reads; the slices of six and eight cards, 1 to 8 rows;
 //                            then their ratios, and a stage's mean by its layers
-// Both without an argument.
+//   bin/ds41_iq_test tables  the tables alone, without a card
+// check and time without an argument.
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 #include <pmmintrin.h>
@@ -259,11 +260,24 @@ __global__ void k_flush(const uint4* p, size_t n, unsigned* sink) {   // reads n
     }
     if (s == 0x5a17e0ddu) *sink = s;   // (never, as the bits are: but the compiler does not know)
 }
+// the median of each arm's times from its events, us
+std::vector<double> medians(const std::vector<cudaEvent_t>& ev, int A, int reps) {
+    std::vector<double> out;
+    for (int a = 0; a < A; ++a) {
+        std::vector<double> us;
+        for (int i = a; i < reps * A; i += A) {
+            float ms;
+            cu(cudaEventElapsedTime(&ms, ev[2 * i], ev[2 * i + 1]));
+            us.push_back(1000. * ms);
+        }
+        std::nth_element(us.begin(), us.begin() + reps / 2, us.end());
+        out.push_back(us[reps / 2]);
+    }
+    return out;
+}
 // us of each arm in turn, reps times in one graph, `between` before each: the median of each
-std::vector<double> alternate(cudaStream_t st, int reps, const std::vector<std::function<void()>>& arms, const std::function<void()>& between) {
+std::vector<double> in_graph(cudaStream_t st, int reps, const std::vector<std::function<void()>>& arms, const std::function<void()>& between, const std::vector<cudaEvent_t>& ev) {
     const int A = (int) arms.size(), n = reps * A;
-    std::vector<cudaEvent_t> ev(2 * n);
-    for (auto& e : ev) cu(cudaEventCreate(&e));
     cudaGraph_t g;
     cudaGraphExec_t x;
     cu(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal));
@@ -288,18 +302,37 @@ std::vector<double> alternate(cudaStream_t st, int reps, const std::vector<std::
     cu(cudaGraphLaunch(x, st));   // (the first launch of a graph also loads code)
     cu(cudaGraphLaunch(x, st));
     cu(cudaStreamSynchronize(st));
-    std::vector<double> out;
-    for (int a = 0; a < A; ++a) {
-        std::vector<double> us;
-        for (int i = a; i < n; i += A) {
-            float ms;
-            cu(cudaEventElapsedTime(&ms, ev[2 * i], ev[2 * i + 1]));
-            us.push_back(1000. * ms);
-        }
-        std::nth_element(us.begin(), us.begin() + reps / 2, us.end());
-        out.push_back(us[reps / 2]);
-    }
+    const auto out = medians(ev, A, reps);
     cudaGraphExecDestroy(x), cudaGraphDestroy(g);
+    return out;
+}
+// the same without a graph, launch by launch: a launch's gaps are longer than in the engine's graphs
+std::vector<double> launched(cudaStream_t st, int reps, const std::vector<std::function<void()>>& arms, const std::function<void()>& between, const std::vector<cudaEvent_t>& ev) {
+    const int A = (int) arms.size();
+    for (int i = 0; i < reps * A; ++i) {
+        between();
+        cu(cudaEventRecord(ev[2 * i], st));
+        arms[i % A]();
+        cu(cudaEventRecord(ev[2 * i + 1], st));
+    }
+    cu(cudaStreamSynchronize(st));
+    return medians(ev, A, reps);
+}
+std::vector<double> alternate(cudaStream_t st, int reps, const std::vector<std::function<void()>>& arms, const std::function<void()>& between) {
+    static bool graphs = true;
+    std::vector<cudaEvent_t> ev(2 * size_t(reps) * arms.size());
+    for (auto& e : ev) cu(cudaEventCreate(&e));
+    std::vector<double> out;
+    if (graphs)
+        try {
+            out = in_graph(st, reps, arms, between, ev);
+        } catch (const std::exception& e) {
+            cudaGraph_t left;
+            cudaStreamEndCapture(st, &left), cudaGetLastError();
+            graphs = false;
+            std::printf("  (not as graphs: %s; from here launch by launch)\n", e.what());
+        }
+    if (out.empty()) out = launched(st, reps, arms, between, ev);
     for (auto& e : ev) cudaEventDestroy(e);
     return out;
 }
@@ -387,6 +420,11 @@ int main(int argc, char** argv) {
     try {
         const std::string what = argc > 1 ? argv[1] : "both";
         const int reps = argc > 2 ? std::max(1, std::atoi(argv[2])) : 40;
+        if (what == "tables") {
+            tables();
+            std::printf("ds41_iq_test tables: %d checks, %d failed\n", checks, fails);
+            return fails ? 1 : 0;
+        }
         cudaStream_t st;
         cu(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking));
         if (what == "check" || what == "both") {
