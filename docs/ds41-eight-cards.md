@@ -41,20 +41,76 @@ verdict.
 
 The same agents on four loads: **plain**; **256** and **1024**, the profile meant for serving, in which a read of at least so many new tokens shares the cards with those who write; and **quick**, plain with only the three switches
 that shorten a window's and a draft's own way (`FNX_DS41_NEXT_FIRST=1`, `FNX_DS41_DRAFT_FAST=2`, `FNX_DS41_FETCH=1`; none of them changes what is computed). The sharing arms have those three too, so what they are better than quick by is
-the sharing. No memory storm in any phase.
+the sharing and its give-way rule. No memory storm in any phase.
 
 Turns an hour at equal work, by all the engine did in the phase (`window_rate.py --arms`):
 
-ARMS_TABLE
+Two agents, a turn of 89 windows and 412 new tokens
 
-By each turn's own first word and windows (`agent_arms.py`) the sharing arms look better with three agents than they are, +7 and +11%: plain's agents happened to read 146 tokens a second there, theirs 104 and 115, and a read
-holds up everybody. Every arm is one load.
+| | Stretches of 5 s | Windows a second | Tokens read a second | Turns an hour at equal work (95%) | Against the first | First word: 19 in 20 within, the longest |
+|---|---|---|---|---|---|---|
+| plain | 30 | 26.7 | 149 | 1130 (1068 to 1169) | - | 2.6, 3.1 s |
+| quick | 39 | 26.6 | 190 | 1231 (1190 to 1260) | +9% (+4 to +16) | 2.9, 4.2 s |
+| 256 | 38 | 32.7 | 134 | 1286 (1251 to 1315) | +14% (+9 to +21) | 2.0, 2.6 s |
+| 1024 | 32 | 28.9 | 159 | 1218 (1115 to 1283) | +8% (-2 to +16) | 2.2, 2.9 s |
 
-FACTS_TABLE
+Windows a second in stretches with about as much read, and at the mix all arms have together
+
+| | 0 to 40 tokens a second | 40 to 110 tokens a second | 110 to 200 tokens a second | 200 to 330 tokens a second | 330 and more | at the common mix |
+|---|---|---|---|---|---|---|
+| plain | 37.3 (7) | 29.5 (5) | 25.4 (9) | 19.6 (7) | 13.7 (2) | 25.8 |
+| quick | 44.3 (3) | 35.6 (5) | 29.2 (12) | 22.3 (13) | 14.3 (6) | 30.0 |
+| 256 | 41.9 (12) | 37.4 (7) | 28.9 (7) | 24.0 (9) | 19.8 (3) | 30.7 |
+| 1024 | 40.8 (8) | 35.9 (4) | 25.1 (9) | 22.4 (6) | 19.0 (5) | 28.7 |
+
+Three agents, a turn of 89 windows and 286 new tokens
+
+| | Stretches of 5 s | Windows a second | Tokens read a second | Turns an hour at equal work (95%) | Against the first | First word: 19 in 20 within, the longest |
+|---|---|---|---|---|---|---|
+| plain | 51 | 33.1 | 146 | 1448 (1411 to 1477) | - | 2.6, 3.3 s |
+| quick | 39 | 35.7 | 134 | 1502 (1457 to 1540) | +4% (+0 to +8) | 2.0, 4.3 s |
+| 256 | 49 | 37.0 | 104 | 1472 (1436 to 1506) | +2% (-1 to +5) | 2.6, 3.5 s |
+| 1024 | 41 | 37.2 | 115 | 1497 (1428 to 1570) | +3% (-2 to +9) | 2.1, 4.0 s |
+
+Windows a second in stretches with about as much read, and at the mix all arms have together
+
+| | 0 to 40 tokens a second | 40 to 110 tokens a second | 110 to 200 tokens a second | 200 to 330 tokens a second | 330 and more | at the common mix |
+|---|---|---|---|---|---|---|
+| plain | 45.8 (12) | 41.0 (10) | 30.5 (12) | 22.2 (13) | 17.9 (4) | 35.0 |
+| quick | 48.1 (7) | 39.4 (9) | 33.6 (16) | 23.5 (5) | 22.8 (2) | 36.6 |
+| 256 | 42.9 (17) | 37.8 (13) | 31.6 (9) | 30.8 (10) | - | 36.3 |
+| 1024 | 48.1 (16) | 41.7 (7) | 28.5 (9) | 25.8 (5) | 19.2 (4) | 36.0 |
+
+By each turn's own first word and windows (`agent_arms.py`) it looks different, -6% for quick with two agents, +7 and +11% for the sharing arms with three: that way does not count what the others' reads cost a stream, and the arms' agents
+drew very different amounts to read (104 to 190 tokens a second). `agent_bench.py --even` ends that for later runs. Every arm is one load.
+
+| Run | Long read alone, tokens a second | Beside two agents: first word, tokens a second | Turns those two finish in that time, their first word at the median and at its longest | Experts on the cards | Least free, MiB, card by card | Cards in use, two and three agents |
+|---|---|---|---|---|---|---|
+| plain | 2432, 2560 | 47 s, 2440 | 1, 1.0 s, the longest 48 | 4351 + 3937 | 394 / 450 / 1668 / 1668 / 1250 / 432 / 996 / 996 | 72%, 71% |
+| quick | 2417, 2552 | 64 s, 1778 | 2, 1.3 s, the longest 61 | 4351 + 3937 | 394 / 450 / 1668 / 1668 / 1250 / 432 / 996 / 996 | 72%, 78% |
+| 256 | 2443, 2557 | 126 s, 907 | 26, 2.0 s, the longest 4 | 4351 + 3937 | 394 / 450 / 1668 / 1668 / 1250 / 432 / 996 / 996 | 80%, 77% |
+| 1024 | 2445, 2558 | 117 s, 975 | 18, 1.9 s, the longest 4 | 4351 + 3937 | 394 / 450 / 1668 / 1668 / 1250 / 432 / 996 / 996 | 79%, 77% |
 
 What each stage did (first, second), % of the time:
 
-STAGES_TABLE
+| | Compute | Wait-cpu | Draft | Wait-other-stage | Idle | CPU pool |
+|---|---|---|---|---|---|---|
+| two, plain | 48, 45 | 12, 9 | 0, 14 | 18, 23 | 22, 10 | 35 |
+| two, quick | 49, 46 | 12, 8 | 0, 13 | 22, 26 | 16, 6 | 36 |
+| two, 256 | 54, 51 | 12, 9 | 0, 17 | 17, 18 | 17, 5 | 37 |
+| two, 1024 | 51, 49 | 13, 8 | 0, 15 | 19, 23 | 16, 5 | 38 |
+| three, plain | 48, 44 | 15, 11 | 0, 15 | 18, 23 | 19, 7 | 42 |
+| three, quick | 51, 47 | 15, 10 | 0, 16 | 19, 23 | 15, 4 | 43 |
+| three, 256 | 52, 49 | 16, 11 | 0, 16 | 19, 21 | 14, 4 | 44 |
+| three, 1024 | 52, 49 | 15, 10 | 0, 17 | 17, 20 | 15, 4 | 44 |
 
-VERDICT_TEXT
+**Served: sharing from 256 tokens.**
+
+- **The faster host work alone brings most of the gain,** +9% (+4 to +16) with two agents and +4% (0 to +8) with three. The bottleneck study had predicted +7 and +3% before the arm ran, by replaying plain's turns.
+- **For ordinary work sharing adds nothing certain to that:** against quick, 256 makes 5% more turns with two agents (+1 to +9) and 3% fewer with three (-6 to +1). 256 and 1,024 can't be told apart with one load each.
+- **What sharing changes is who waits.** When a new conversation of 133,000 tokens arrives, the two at work wait up to 48 s (plain) or 61 s (quick) for a first word, and 4 s with sharing; its own first word comes after 126 s instead
+  of 47. The work done is the same: the two finish 26 turns in those 126 s; without sharing one in the first 47 s and, at their usual rate, 25 in the rest. Alone, a long read is as fast in every arm.
+- The sharing arms also have the newer give-way rule (`giveway_new_tokens`), plain and quick don't: how much of the 4 s is the rule's and how much the sharing's is not separated here.
+
+The replay also puts another cut between the stages within 1% of 20 + 20, so none was tried: that holds until the draft is moved or gets faster.
 
