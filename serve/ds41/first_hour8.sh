@@ -80,9 +80,10 @@ held() {   # held NAME BUILD LIMIT WORK.sh CUT VAR=...      the drafter on card 
     flock -w 7200 "$LOCK" "$here/hold.sh" "$1" "$2" "$3" "$here/$4" "FNX_STAGES=0-3:0-$5,4-7:$5-40" "FNX_DSPARK_DEVICE=${DRAFTER:-4}" "${@:6}"
 }
 
+short="FNX_DS41_BULK_QUICK=7 FNX_DS41_BULK_CPU_US=141,65,22.5"   # how short reads weigh copying an expert against computing it: the served profile's since 12-23
 turns() {   # turns BUILD CUT [VAR=...]
     held "turns8-$2" "$1" 1500 std_agents.sh "$2" "LABEL=cut$2" "PHASES=open-a one-a open-b one-b two" "ARGS=--turns 8" POOL=786432 FNX_DS41_BUSY=1 FNX_DS41_SERVER_SLOTS=1 FNX_DS41_BULK_BESIDE=8 \
-        FNX_DS41_FETCH=1 FNX_DS41_NEXT_FIRST=1 "SET=FNX_DS41_DRAFT_FAST=2 FNX_DS41_BULK_SHARED=2048" "${@:3}"
+        FNX_DS41_FETCH=1 FNX_DS41_NEXT_FIRST=1 "SET=FNX_DS41_DRAFT_FAST=2 FNX_DS41_BULK_SHARED=2048" $short "${@:3}"
 }
 
 case ${1:-} in
@@ -94,6 +95,6 @@ case ${1:-} in
         source "$BASE/cards8.env"; mapfile -t runs < <(ls -td "$BASE"/runs/*-turns8-* | head -$(( $# > 2 ? $# - 2 : 2 )))
         (cd "$here" && PYTHONDONTWRITEBYTECODE=1 python3 agent_table.py "${runs[@]}") | grep -E "^(one|two)|std|cut|turn|mean:|beside another|with reads|first word|counted";;
     turns) turns "${@:2}";;
-    candidate) held "candidate8-${3:-22}" "$2" 3000 candidate.sh "${3:-22}" "LABEL=eight" "POOL=786432" "${@:4}";;
+    candidate) held "candidate8-${3:-22}" "$2" 3000 candidate.sh "${3:-22}" "LABEL=eight" "POOL=786432" $short "${@:4}";;
     *) sed -n 2,20p "$0"; exit 2;;
 esac
