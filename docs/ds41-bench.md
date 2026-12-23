@@ -13,7 +13,7 @@ scripts of [ds41-gpu-test-plan.md](ds41-gpu-test-plan.md) and run under the same
 | `provoke.sh` | 18 | whether the server survives a read that was stopped, parked, or finds the page store full |
 | `card_checks.sh` | 35 | what only the cards can show of the second review round's fixes: a verdict a case, and the run fails when one did |
 | `soak.sh` | hours | whether it is still the same server after hours of mixed traffic |
-| `polyglot_side.sh` beside any served run | 5-6 hours for all 225 | how well it codes, on the exercises other models did here |
+| `polyglot.sh`, `polyglot_qwen.sh` with `polyglot_side.sh` beside them | 7-8 hours for all 225 | how well it codes, on the exercises other models did here |
 | `first_hour8.sh` | 60 | eight cards: the cards themselves, the kernels, the cuts by the seconds of a whole agent turn, then the server as it would serve |
 
 ## The standard agent benchmark
@@ -46,10 +46,17 @@ nothing. Run both sides twice, turn about.
 
 ## Polyglot
 
-Aider's 225 exercises in the image of the recorded Qwen runs, diff edits, two tries. `polyglot_worker.py` takes them one at a time in a fixed order whose
-every stretch has the languages in the whole set's shares, so an early read is a fair sample. Its container shares the engine's network, which is
-loopback and nothing else, and has one of the two cores the CPU pool leaves free. An interrupted exercise starts over; a finished one is not done again.
-`polyglot_read.py RUN NAME=DIR` compares the exercises done so far with other runs of the same ones.
+Aider's 225 exercises in the image of the recorded Qwen runs, diff edits, two tries. `polyglot_worker.py` takes them in a fixed order whose every stretch has
+the languages in the whole set's shares, so an early read is a fair sample. Its container shares the engine's network, which is loopback and nothing
+else, and has one of the two cores the CPU pool leaves free; two test runs at most go on at a time, however many exercises are open.
+
+- **Each model at its own card's sampling**, named in `model-settings.yml`: DeepSeek 1.0 and top_p 1.0, Qwen 1.0, 0.95 and top_k 20. 32,768 tokens a reply; the front end
+  keeps a quarter of that for the answer. Look at a real request (`/api/requests` on the server) once before a run counts.
+- **A broken-off exercise**, by a crash or by giving the cards up, begins again from its first try, counts once and says so (`broken_off` in `RUN.done.jsonl`). `RUN.open.json`:
+  what is open now, and since when.
+- **Several runs on one load:** `POLY_RUNS="qwen-high:high: qwen-medium:medium:80"`, each a name, an effort and, if not all, how many of the order. Qwen: `polyglot_qwen.sh`.
+- `polyglot_read.py RUN NAME=DIR` compares the exercises done so far with other runs of the same ones; `--table NAME=DIR ...` sets any number beside each other.
+- **More streams do not make it faster on six cards:** two exercises at a time write about 60 tokens a second together, four and six no more.
 
 Two exercises cannot be passed in this image by anybody (`javascript/affine-cipher` and `resistor-color-trio`: their tests call a function that its Jest
 no longer has), so 223 is the ceiling.
