@@ -5,6 +5,7 @@
                                            the containers' CPU time, which exercises' tests are running; ends with the container
     poly_record.py in DIR                  inside: DIR/live.jsonl, what every busy slot has read and written, once a second; DIR/requests.jsonl, every finished request as
                                            the server has it, once; DIR/texts.jsonl, its prompt, thinking and answer (the server forgets all but the last 100);
+                                           NO_TEXT=1: none of that, figures only, for somebody else's requests;
                                            DIR/log.jsonl, each new line of the engine's and the server's logs with the time it came
     poly_record.py cards OUT CONTAINER     on the box, started by the first: OUT/rec/cards.jsonl, every 10 s a V100's index, why its clock is held back (NVML's bits; 0: nothing), how much
                                            of the time its memory was used, link generation and width, memory clock, and MB/s it received and sent over PCIe
@@ -41,7 +42,7 @@ def inside(d):
                     try: r = get("/api/requests?id=" + r["id"])
                     except (OSError, ValueError): continue
                     seen.add(r["id"]); seen.add((r.get("engine") or {}).get("id"))
-                    put("texts", {k: r.get(k) for k in ("id", "input", "reasoning", "output")})
+                    if not os.environ.get("NO_TEXT"): put("texts", {k: r.get(k) for k in ("id", "input", "reasoning", "output")})
                     put("requests", {k: v for k, v in r.items() if k not in ("input", "reasoning", "output", "response")})
         for f in sorted(d.parent.glob("*.engine.log")) + sorted(d.parent.glob("*.server.log")):
             at = state.get(f.name, 0)
@@ -80,7 +81,7 @@ def host(out, name):
         time.sleep(1)
     subprocess.Popen([sys.executable, __file__, "cards", str(out), name], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
     (rec / "poly_record.py").write_text(Path(__file__).read_text())
-    subprocess.run(["docker", "exec", "-d", name, "nice", "-n", "5", "taskset", "-c", "35,71", "python3", "/out/rec/poly_record.py", "in", "/out/rec"], check=True)
+    subprocess.run(["docker", "exec", "-d", "-e", "NO_TEXT=" + os.environ.get("NO_TEXT", ""), name, "nice", "-n", "5", "taskset", "-c", "35,71", "python3", "/out/rec/poly_record.py", "in", "/out/rec"], check=True)
     groups = dict(pool0=range(0, 17), pool1=range(18, 35), spare0=(17, 53), tests=(35, 71), siblings0=range(36, 53), siblings1=range(54, 71))
     def cpu():
         r = {}
