@@ -117,6 +117,9 @@ struct BulkChunk {
     // Its last so many rows go into layer l and leave their K/V rows there. Those it computes answers and experts for are the ones that go
     // into the next.
     int kept(int l) const { return whole ? rows : int(std::clamp((long long) rows_needed(l) - behind, 0ll, (long long) rows)); }
+    // Whether a stage that begins with layer `first` has any expert to compute for it. Cut at layer 20 the second one takes every row of a chunk far behind, but only to
+    // keep them.
+    bool experts_from(int first) const { return kept(first + 1) > 0; }
     // The draft begins from the last BULK_TAPS rows of a read, whichever chunks have them; with every row in every layer a read can also end here
     // (may_stop).
     bool seeds(bool may_stop) const { return behind < BULK_TAPS || (may_stop && whole); }
