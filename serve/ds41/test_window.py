@@ -48,7 +48,7 @@ class Window(unittest.TestCase):
         script = out / "work.sh"   # (in the container its places are /out and /bench)
         script.write_text(re.sub(r"(?<![\w}])/out\b", str(out), (HERE / "window.sh").read_text()).replace("/bench/", f"{self.dir}/bench/"))
         done = subprocess.run(["bash", str(script)], cwd=self.dir / "tree", stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=300,
-                              env=dict(keep, OUT=str(out), BENCH=str(self.dir / "bench"), MODEL="model.gguf", CUDA_VISIBLE_DEVICES=cards, FAULT=fault, FNX_BDECODE_TEMP="0", **env))
+                              env=dict(keep, OUT=str(out), BENCH=str(self.dir / "bench"), MODEL="model.gguf", CUDA_VISIBLE_DEVICES=cards, FAULT=fault, FNX_BDECODE_TEMP="0", FNX_DS41_PROMPT_ROWS="32", **env))   # (these two: env.sh's)
         said = (out / "summary.txt").read_text() if (out / "summary.txt").exists() else ""
         self.asked = (out / "asked.txt").read_text() if (out / "asked.txt").exists() else ""
         return done.returncode, said + done.stdout[-1500:]
