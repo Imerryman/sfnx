@@ -444,11 +444,14 @@ class ConvCacheLog:
 
     def __init__(self):
         self.key, self.pos = None, 0
+        self.lock = threading.Lock()                    # for more than one reader (StrataEngine._forget_evicted)
         self.reset()
 
     def reset(self):
         self.state = {"parked": 0, "bytes": 0, "evictions": 0, "parks": 0, "restores": 0, "last_event": None,
                       "last_tokens": None, "last_at": None}
+        self.evicted = collections.deque(maxlen=64)     # the lengths of the last evicted ones (StrataEngine._wait_len)
+        self.missed = True                              # ... and maybe others: a new log, or lines of it never read
 
     def poll(self, path, start) -> dict:
         """The state after the log's new lines; `start` is where the engine's current run began in it."""
@@ -460,13 +463,14 @@ class ConvCacheLog:
         try:
             size = os.path.getsize(path)
             if size < self.pos:                         # the log was emptied or replaced
-                self.pos = 0
+                self.pos, self.missed = 0, True
             if size - self.pos > self.READ_MAX:
-                self.pos = size - self.READ_MAX
+                self.pos, self.missed = size - self.READ_MAX, True
             with open(path, "rb") as f:
                 f.seek(self.pos)
                 data = f.read(size - self.pos)
         except OSError:
+            self.missed = True
             return dict(self.state)
         end = data.rfind(b"\n") + 1                     # whole lines only: the rest is read next time
         self.pos += end
@@ -488,9 +492,11 @@ class ConvCacheLog:
                 st["parks"] += 1
                 st["last_event"], st["last_tokens"], st["last_at"] = "parked", int(m.group(1)), now
                 continue
-            if self.EVICTED.search(line):
+            if m := self.EVICTED.search(line):
                 self.state["parked"] = max(0, self.state["parked"] - 1)
                 self.state["evictions"] += 1
+                self.missed = self.missed or len(self.evicted) == self.evicted.maxlen
+                self.evicted.append(int(m.group(1)))
         return dict(self.state)
 
 
@@ -705,6 +711,10 @@ class StrataEngine:
         # what each slot's sessions hold (prompt + every token a window fed), so a conversation's next turn goes to
         # the slot that has its start (the engine checks it again); when the slot was last used
         self.slot_held: list[list[int]] = [[] for _ in range(self.batch)]
+        # the last conversations answered, on whatever path, as the engine holds them on a lane or in its conversation
+        # cache (_wait_len): a chat that is alone runs on the solo path and no slot knows of it.  A new engine holds none
+        self.answered: list[list[int]] = []
+        self.answered_log = ConvCacheLog()
         self.slot_used = [0.0] * self.batch
         self.slot_live: list[dict | None] = [None] * self.batch   # /metrics: the request in each slot
         # #1012: the admission state belongs to the server, not to one engine process.  restart() runs this again
@@ -1242,20 +1252,54 @@ class StrataEngine:
 
     def _wait_len(self, prompt: list[int]) -> int:
         """What a request waiting for the control lines registers for #656: its prompt's length, or with giveway_new
-        the tokens it would read - its prompt less the longest start of it a slot holds (a conversation's next turn
+        the tokens it would read - its prompt less the longest start of it the engine holds (a conversation's next turn
         reads only the new part, however long the conversation is)."""
         if not self.giveway_new:
             return len(prompt)
-        with self.slot_cv:
-            held = max((self._held_prefix(b, prompt) for b in range(self.batch)), default=0)
-        return max(1, len(prompt) - held)
+        self._forget_evicted()
+        with self.slot_cv:                              # (every admission needs it: conversations are compared without it)
+            kept = self.slot_held + self.answered       # (each a list that is replaced, never changed)
+        return max(1, len(prompt) - max((self._held_start(h, prompt) for h in kept), default=0))
 
-    def _read_left(self, prompt: list[int], seen) -> int:
+    def _note_answered(self, stream: list[int], sampling: dict | None) -> None:
+        """A request is over and the engine holds `stream`: its prompt and every token it said but the last (nothing: it
+        ended without one).  Kept for _wait_len in place of the turn before it, the last of them first, as many as there
+        are slots.  Not without a conversation cache: there the next request on its lane ends it.  A one-off request
+        (strata_checkpoint false) leaves nothing to go on from and may have taken a lane whose conversation the engine then
+        does not keep, and does not say which: after one, nothing is counted that no slot holds."""
+        self._forget_evicted()
+        if (sampling or {}).get("strata_checkpoint") is False or not (self.info or {}).get("conversation_cache_mib"):
+            with self.slot_cv:
+                self.answered = []
+        elif stream:
+            with self.slot_cv:
+                kept = list(self.answered)
+            before = [h for h in kept if self._held_start(h, stream)]
+            with self.slot_cv:
+                self.answered = [stream, *(h for h in self.answered if all(h is not b for b in before))][:self.batch]
+
+    def _forget_evicted(self) -> None:
+        """The conversations the engine has dropped from its cache since the last look, out of `answered`: its log says how
+        many tokens each was, the entry's length, or up to two windows more when the reply was stopped (the engine ends the
+        windows on their way, their tokens go nowhere).  All of them when lines of the log were missed.  Not to be called
+        with slot_cv: the log can have MiBs of new lines."""
+        log = self.answered_log
+        with log.lock:
+            log.poll(self.log_path, self.log_start)
+            gone, missed = list(log.evicted), log.missed
+            log.evicted.clear()
+            log.missed = False
+            if gone or missed:
+                with self.slot_cv:
+                    self.answered = [h for h in self.answered if not missed and not any(0 <= n - len(h) <= 32 for n in gone)]
+
+    def _read_left(self, prompt: list[int], seen, to_read: int | None = None) -> int:
         """The reading side of #656: its prompt's length, or with giveway_new what is left of this read by its last PP
         line (`seen`: (read, total) as this request last saw it; the shared self.progress is reset when a request
-        arrives), its whole length before the first."""
+        arrives). Before the first one `to_read`, what it would register if it waited: by its whole length every read
+        looked long then, and two short turns of long conversations gave way to each other."""
         if not self.giveway_new or not seen or seen[1] != len(prompt) or not 0 <= seen[0] <= seen[1]:
-            return len(prompt)
+            return len(prompt) if to_read is None else to_read
         return seen[1] - seen[0]
 
     def generate_batched(self, ids, max_new, sampling, cancel, embeddings=None):
@@ -1300,6 +1344,7 @@ class StrataEngine:
                 if alone and left > 1:
                     head = f"GENI {left}{keys} {embeddings}" if embeddings else f"GEN {left}{keys}"
                     self._last_done = None                  # (#879: this request's DONE decides below)
+                    to_read = self._wait_len(prompt)        # (_read_left)
                     self._send(f"{head} {','.join(str(int(t)) for t in prompt)}")
                     phase = "solo"
                     self._ctl_mode, self._ctl_result, self._yielded = "solo", None, None
@@ -1315,7 +1360,7 @@ class StrataEngine:
                         if self.progress:
                             seen = self.progress
                         if (reserved is None and not out and not embeddings and yields < self.YIELDS_MAX and
-                                self._shorter_waiting(self._read_left(prompt, seen))):
+                                self._shorter_waiting(self._read_left(prompt, seen, to_read))):
                             with self.slot_cv:          # the slot the part read will wait in
                                 reserved = self.pick_slot(prompt)
                                 if reserved is not None:
@@ -1416,6 +1461,7 @@ class StrataEngine:
                             "started": time.time(), "first_token": None}
                     self.slot_live[slot] = live
                     self._last_done = None                  # (#879: this admission's DONE decides below)
+                    to_read = self._wait_len(prompt)        # (_read_left; while the slot still says what it holds)
                     self._send(f"{head} {','.join(str(int(t)) for t in prompt)}")
                     self.slot_held[slot] = []               # the admission overwrites what the slot held
                     phase = "admit"
@@ -1429,7 +1475,7 @@ class StrataEngine:
                         if self.progress:
                             seen = self.progress
                         if (not asked and not embeddings and yields < self.YIELDS_MAX and
-                                self._shorter_waiting(self._read_left(prompt, seen))):
+                                self._shorter_waiting(self._read_left(prompt, seen, to_read))):
                             self._send(f"BYIELD {slot}")
                             asked = True
 
@@ -1582,6 +1628,8 @@ class StrataEngine:
             # a restart since this request's engine was started replaced the slots' state with the new engine's, whose
             # slots other requests hold now: what this one held went with its engine, so it frees, stops and sends nothing
             same_engine = self.gen == born
+            if self.giveway_new and same_engine:
+                self._note_answered(list(ids) + out[:-1] if out and phase != "lost" else [], sampling)
             if reserved is not None and same_engine:
                 with self.slot_cv:
                     self.slot_busy[reserved] = False
@@ -1633,7 +1681,10 @@ class StrataEngine:
         or the assistant header), so a prompt that agrees with the held tokens up to there is that chat's next turn
         too (#2518: it was only found by the engine's own source search, after pick_slot had sent it to another slot
         and the request in that slot had overwritten the chat whose cache the next one needed)."""
-        h = self.slot_held[b]
+        return self._held_start(self.slot_held[b], prompt)
+
+    def _held_start(self, h: list[int], prompt: list[int]) -> int:
+        """_held_prefix for any held stream."""
         if not h:
             return 0
         if len(h) < len(prompt) and prompt[:len(h)] == h:
