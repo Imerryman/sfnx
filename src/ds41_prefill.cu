@@ -157,7 +157,7 @@ void Engine::ensure_pages_of(int lane,int n){
     while(int(L.pages.size())<want){L.pages.push_back(free_pages_.back());free_pages_.pop_back();}
     if(L.pages.size()>had)for(auto* b:cb_)ds41_lane_pages(*b,lane,L.pages,had);
 }
-std::vector<int> Engine::graph_key(const std::vector<int>& lanes)const{return lanes;}
+std::vector<int> Engine::graph_key(const std::vector<int>& lanes)const{auto key=lanes;key.push_back(int(cb_[0]->win.on));return key;}   // (its cards' settings for a window's card time)
 void Engine::enqueue(int T,bool dumps){
     ds41_layers(cb_,T,false,0,dumps?std::function<void(int,const float*,int)>([&](int l,const float* p,int n){dump_dev("residual",l,p,T,n,stage(layer_stage(l)).c0);}):std::function<void(int,const float*,int)>{},staged()?&links_:nullptr,cap_slot_);
 }

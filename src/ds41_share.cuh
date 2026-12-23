@@ -10,8 +10,7 @@
 //   the router's rows are dealt out too, and the logits meet on every card.
 // The mixing numbers are read at the next boundary only: their Sinkhorn rounds run in spare blocks of a later launch (share_mix), in nobody's way.
 //
-// Words (ds41_words.cuh) have one reader, which clears them, but for z^2: all of a card's shares read it, and the next boundary, which uses the
-// other set, clears it, or share_streams where another kind of layer follows.
+// Words: ds41_words.cuh. A row's z^2 are read by all of a card's shares and stay until the launch behind clears them (share_mix).
 constexpr int SH_THREADS = 256, SH_SLOTS = SH_THREADS / 64;   // rows side by side in a block: two warps (64 columns) a row
 constexpr int SH_WORKERS = NEXP / 4;                          // on four cards a logit row each
 constexpr int SH_TASKS = 2;                                   // tasks (a share, four rows) a block has at most: two cards' 160 of 16 rows
@@ -26,40 +25,17 @@ struct ShareArgs {
 __device__ __forceinline__ unsigned long long* share_row(unsigned long long* words, const StageShare& s, int set, int t, int kind) {
     return words + ((size_t) set * s.rows + t) * ShareAt::WORDS + kind;
 }
-// a word that several read: seen, not cleared
-__device__ __forceinline__ float peek_first(unsigned long long* p, unsigned* err) {
-    const long long start = clock64();
-    unsigned long long bits;
-    while (!(bits = *(volatile unsigned long long*) p)) {
-        const long long waited = clock64() - start;
-        if (waited > 14000000000LL || (waited > 14000000LL && (*(const volatile unsigned*) err & 1u))) {
-            atomicOr(err, 1u);
-            return 0.0f;
-        }
-    }
-    return __uint_as_float((unsigned) ~bits);
-}
 // what the other cards have of a pair of neighbouring columns, the even lane's word for both
-__device__ __forceinline__ float take_mine(unsigned long long* p, unsigned* err) {
+__device__ __forceinline__ float take_mine(unsigned long long* p, Patience& patience) {
     float2 v = make_float2(0.0f, 0.0f);
-    if (!(threadIdx.x & 1)) v = take_pair(p, err);
+    if (!(threadIdx.x & 1)) v = take_pair(p, patience);
     const float second = __shfl_xor_sync(FULL, v.y, 1);
     return threadIdx.x & 1 ? second : v.x;
 }
-// eight codes of a split q8 row a word; -128 is no code, so that a cleared word holds none
-__device__ __forceinline__ unsigned long long take_codes(unsigned long long* p, unsigned* err) {
-    const long long start = clock64();
-    volatile unsigned long long* word = p;
-    unsigned long long bits;
-    while (!(bits = *word)) {
-        const long long waited = clock64() - start;
-        if (waited > 14000000000LL || (waited > 14000000LL && (*(const volatile unsigned*) err & 1u))) {
-            atomicOr(err, 1u);
-            return 0ull;
-        }
-    }
-    *word = 0ull;
-    return bits ^ 0x8080808080808080ull;
+// eight codes of a split q8 row a word; -128 is no code, so that no byte of one that is there is zero
+__device__ __forceinline__ unsigned long long take_codes(unsigned long long* p, Patience& patience) {
+    const unsigned long long bits = take_word(p, patience);
+    return bits ? bits ^ 0x8080808080808080ull : 0ull;
 }
 __device__ __forceinline__ unsigned long long code_word(int8_t q) {
     const int lane = threadIdx.x & 31;
@@ -76,10 +52,11 @@ __global__ void __launch_bounds__(SH_THREADS) k_share(ShareArgs a) {
     const StageShare& s = a.s;
     const HcArgs& h = a.h;
     const int T = h.T, b = blockIdx.x, tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, slot = warp >> 1, half = warp & 1, nt = SH_WORKERS * SH_THREADS;
+    Patience patience(s.err);
     if constexpr (KIND == SH_FFN)
         if (b == SH_WORKERS) {   // the router's last part, as k_route's last block has it
             for (int i = tid; i < T * NEXP; i += SH_THREADS) {   // a logit and the first term of its choice (RouteArgs::soft) a word
-                const float2 v = take_pair(share_row(s.words, s, a.set, i / NEXP, At::LOGIT) + i % NEXP, s.err);
+                const float2 v = take_pair(share_row(s.words, s, a.set, i / NEXP, At::LOGIT) + i % NEXP, patience);
                 a.r.logits[i] = v.x, a.r.soft[i] = v.y;
             }
             __threadfence();
@@ -92,8 +69,6 @@ __global__ void __launch_bounds__(SH_THREADS) k_share(ShareArgs a) {
     __shared__ float zsum[SH_SLOTS][2];
     const bool mixing = h.fn != nullptr, writing = h.y != nullptr;
     const int tasks = OWN * ((T + SH_SLOTS - 1) / SH_SLOTS), col0 = s.card * (N / COUNT);
-    // the other set's z^2 is read by now
-    for (int i = b * SH_THREADS + tid; i < T * HC_SHARES; i += nt) *share_row(s.words, s, a.set ^ 1, i / HC_SHARES, At::Z + i % HC_SHARES) = 0ull;
     // ---------------- ahead of the words: the first task's columns of fn, and my part of the others' chunks (pairs' first loop)
     static_assert(HC * HC_COLS == SH_THREADS, "a thread has one column of one stream, for every mixing number");
     const float* fn = h.fn + (size_t) (tid / HC_COLS) * N + col0 + tid % HC_COLS;   // (its 24 lie D apart: one address)
@@ -137,7 +112,7 @@ __global__ void __launch_bounds__(SH_THREADS) k_share(ShareArgs a) {
                 float y = h.y[(size_t) t * h.ys + e];
                 if constexpr (KIND == SH_FFN) {
 #pragma unroll
-                    for (int k = 0; k < STEPS; ++k) y += take_mine(s.in + in0 + ((size_t) k * s.in_rows + t) * LEN + (share * HC_COLS + c) / 2, s.err);
+                    for (int k = 0; k < STEPS; ++k) y += take_mine(s.in + in0 + ((size_t) k * s.in_rows + t) * LEN + (share * HC_COLS + c) / 2, patience);
                 }
                 hc_fold(X, mix, y);
 #pragma unroll
@@ -169,7 +144,7 @@ __global__ void __launch_bounds__(SH_THREADS) k_share(ShareArgs a) {
         }
         if (on) {
             float zs = 0.0f;
-            for (int i = lane; i < HC_SHARES; i += 32) zs += peek_first(share_row(s.words, s, a.set, t, At::Z) + i, s.err);
+            for (int i = lane; i < HC_SHARES; i += 32) zs += pair_of(peek_word(share_row(s.words, s, a.set, t, At::Z) + i, patience)).x;
             zs = wsum(zs);
             const float x = z * (rsqrtf(zs / (float) N + h.eps) * h.norm[e]);
             const size_t qb = (size_t) t * (N / 32) + e / 32, at = (size_t) t * N + e;
@@ -203,10 +178,10 @@ __global__ void __launch_bounds__(SH_THREADS) k_share(ShareArgs a) {
         if (q * 32 >= col0 && q * 32 < col0 + N / COUNT) continue;
         unsigned long long* from = share_row(s.words, s, a.set, t, At::X);
         if constexpr (KIND == SH_ATTN) {
-            if (lane < 4) reinterpret_cast<unsigned long long*>(h.tq + (size_t) t * N + q * 32)[lane] = take_codes(from + q * 4 + lane, s.err);
-            if (lane == 4) h.td[(size_t) t * (N / 32) + q] = take_pair(from + N / 8 + q, s.err).x;
+            if (lane < 4) reinterpret_cast<unsigned long long*>(h.tq + (size_t) t * N + q * 32)[lane] = take_codes(from + q * 4 + lane, patience);
+            if (lane == 4) h.td[(size_t) t * (N / 32) + q] = take_pair(from + N / 8 + q, patience).x;
         } else {
-            const float x = take_mine(from + (q * 32 + lane) / 2, s.err);
+            const float x = take_mine(from + (q * 32 + lane) / 2, patience);
             h.x[(size_t) t * N + q * 32 + lane] = x;
             q8_put(x, h.xq + (size_t) t * (N / 32) + q, h.tq + (size_t) t * N + q * 32, h.td + (size_t) t * (N / 32) + q);
         }
@@ -239,10 +214,7 @@ __global__ void __launch_bounds__(SH_THREADS) k_share(ShareArgs a) {
                 p = wsum(p);
                 if (lane == 0) part[t][half] = p;
             }
-            if (r.base && row == b) {
-                if (r.one_fence) __threadfence();
-                else __threadfence_system();
-            }
+            if (r.base && row == b) __threadfence_system();   // every thread that wrote some of the request, before its block says that a row of logits is done
             __syncthreads();
             if (tid < T * COUNT) {
                 const float v = part[tid / COUNT][0] + part[tid / COUNT][1];
@@ -265,7 +237,7 @@ __global__ void __launch_bounds__(SH_THREADS) k_share(ShareArgs a) {
         }
 }
 
-// ---- the mixing numbers of row t from every share's sums: k_hc's last part, by a block of 256 threads of some later launch
+// ---- the mixing numbers of row t from every share's sums: k_hc's last part, by a block of 256 threads of the next launch or a later one; the row's z^2 go with them
 struct ShareMix {
     StageShare s;
     const float *scale = nullptr, *base = nullptr;
@@ -276,13 +248,15 @@ struct ShareMix {
 __device__ __forceinline__ void share_mix(const ShareMix& a, int t) {
     __shared__ float msum[HC_THREADS / 32][32];
     const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
-    unsigned long long* dots = share_row(a.s.words, a.s, a.set, t, ShareAt::DOT);
+    Patience patience(a.s.err);
+    unsigned long long *dots = share_row(a.s.words, a.s, a.set, t, ShareAt::DOT), *z = share_row(a.s.words, a.s, a.set, t, ShareAt::Z);
+    for (int i = threadIdx.x; i < HC_SHARES; i += SH_THREADS) *static_cast<volatile unsigned long long*>(z + i) = 0ull;
     for (int g = warp; g < HC_THREADS / 32; g += SH_THREADS / 32) {   // k_hc's warp g: shares 5 g .. 5 g + 4
         float acc = 0.0f;
 #pragma unroll
         for (int q = HC_SPW * g; q < HC_SPW * (g + 1); ++q) {
             float2 v = make_float2(0.0f, 0.0f);   // (take_mine's, for the lanes that have a word)
-            if (lane < 2 * SHARE_DOTS && !(lane & 1)) v = take_pair(dots + q * SHARE_DOTS + lane / 2, a.s.err);
+            if (lane < 2 * SHARE_DOTS && !(lane & 1)) v = take_pair(dots + q * SHARE_DOTS + lane / 2, patience);
             const float second = __shfl_xor_sync(FULL, v.y, 1);
             if (lane < HC_V) acc += lane & 1 ? second : v.x;
         }
@@ -310,6 +284,7 @@ __global__ void __launch_bounds__(SH_THREADS) k_share_sum(StageShare s, float* x
     if (b >= workers) return share_mix(m, b - workers);
     const size_t in0 = (size_t) set * STEPS * s.in_rows * LEN;
     float2* v = reinterpret_cast<float2*>(x);
+    Patience patience(s.err);
     const auto own = [&](int t, int w) {   // k_combine's sum for two columns
         if constexpr (!FROM) return v[(size_t) t * (N / 2) + w];
         else {
@@ -334,7 +309,7 @@ __global__ void __launch_bounds__(SH_THREADS) k_share_sum(StageShare s, float* x
         float2 sum = own(t, s.card * LEN + j);
 #pragma unroll
         for (int k = 0; k < STEPS; ++k) {
-            const float2 other = take_pair(s.in + in0 + ((size_t) k * s.in_rows + t) * LEN + j, s.err);
+            const float2 other = take_pair(s.in + in0 + ((size_t) k * s.in_rows + t) * LEN + j, patience);
             sum.x += other.x, sum.y += other.y;
         }
         v[(size_t) t * (N / 2) + s.card * LEN + j] = sum;
@@ -342,13 +317,13 @@ __global__ void __launch_bounds__(SH_THREADS) k_share_sum(StageShare s, float* x
 }
 
 // ---- where a layer of the other kind follows (Engram's, those whose rows the draft taps), or the window's end: every card's columns of the streams on
-// all of them, and both sets' z^2 cleared
+// all of them
 template <int COUNT>
 __global__ void __launch_bounds__(SH_THREADS) k_share_streams(StageShare s, float* R, int T) {
     constexpr int LEN = N / 2 / COUNT;
     const int tid = blockIdx.x * SH_THREADS + threadIdx.x, nt = gridDim.x * SH_THREADS;
     float2* r = reinterpret_cast<float2*>(R);
-    for (int e = tid; e < 2 * T * HC_SHARES; e += nt) *share_row(s.words, s, e / HC_SHARES >= T, e / HC_SHARES % T, ShareAt::Z + e % HC_SHARES) = 0ull;
+    Patience patience(s.err);
     for (int e = tid; e < T * HC * LEN; e += nt) {
         const size_t at = (size_t) (e / LEN) * (N / 2) + s.card * LEN + e % LEN;
         const float2 v = r[at];
@@ -357,6 +332,6 @@ __global__ void __launch_bounds__(SH_THREADS) k_share_streams(StageShare s, floa
     }
     for (int e = tid; e < T * HC * (N / 2); e += nt) {
         const int j = e % (N / 2);
-        if (j < s.card * LEN || j >= (s.card + 1) * LEN) r[e] = take_pair(s.streams + e, s.err);
+        if (j < s.card * LEN || j >= (s.card + 1) * LEN) r[e] = take_pair(s.streams + e, patience);
     }
 }

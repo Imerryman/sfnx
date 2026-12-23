@@ -439,7 +439,7 @@ Engine::StageWin& Engine::stage_launch(StageKind kind, const std::vector<int>& l
     // three streams' time to record, and in the end more of a card than it had.
     const std::vector<int> split = key;
     const bool by_rows = w.by_rows;
-    if (by_rows) key = {-1};
+    if (by_rows) key = {-1, int(cb_[0]->win.on)};
 #endif
     key.push_back(-2);
     key.push_back(slot);

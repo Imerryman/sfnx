@@ -36,20 +36,11 @@ __global__ void k_candidates_share(const float* scores, const Row* rows, float* 
     bs[size_t(t) * blocks + b] = b == N - 1 && N == all ? INFINITY : v;
 }
 
-// a list's words: rank and id, inverted, so that cleared memory holds none; all ones: the list ended before
+// a list's words (ds41_words.cuh): rank and id, inverted; all ones: the list ended before. No rank is all ones (a score that is not a number is no pick), no id has its top bit
 __device__ __forceinline__ unsigned long long list_word(unsigned rank, int id) { return ~((unsigned long long) rank << 32 | unsigned(id)); }
-__device__ __forceinline__ unsigned long long take_word(unsigned long long* p, unsigned* err) {
-    volatile unsigned long long* word = p;
-    unsigned long long x = *word;
-    for (const long long start = clock64(); !x; x = *word) {   // (take_pair's rule: 10 s, and 10 ms once any word was given up on)
-        const long long waited = clock64() - start;
-        if (waited > 14000000000LL || (waited > 14000000LL && (*static_cast<const volatile unsigned*>(err) & 1u))) {
-            atomicOr(err, 1u);
-            return ~0ull;
-        }
-    }
-    *word = 0ull;
-    return x;
+__device__ __forceinline__ unsigned long long take_listed(unsigned long long* p, ds41::Patience& patience) {
+    const unsigned long long x = ds41::take_word(p, patience);
+    return x ? x : ~0ull;
 }
 // pick_in_order over the run (blockIdx.x: a part of ORDER_KEYS of it), then over the parts' lists, then over the cards'. set: which of the two sets of words;
 // two picks with no sum between them need one each
@@ -64,7 +55,15 @@ __global__ void __launch_bounds__(256) k_pick_share(const float* scores, const i
     if (ids) ids += size_t(t) * stride + r.lo + size_t(part) * ORDER_KEYS;
     const auto id_of = [&](int j) { return ids ? ids[j] : r.lo + part * ORDER_KEYS + j; };
     const auto keep = [&](int i, int j) { chosen[i] = j; };
-    for (int j = tid; j < (mine + 255) / 256 * 256; j += 256) order_room[j] = j < mine ? rank_of(order(scores[j], id_of(j))) : 0u;
+    ds41::Patience patience(s.err);
+    bool no_number = false;   // a score that is none: k_pick would order it by its bits; here it fails the window (error bit 2)
+    for (int j = tid; j < (mine + 255) / 256 * 256; j += 256) {
+        const float v = j < mine ? scores[j] : -INFINITY;
+        const int id = j < mine ? id_of(j) : -1;
+        no_number |= v != v && id >= 0;
+        order_room[j] = v == v ? rank_of(order(v, id)) : 0u;
+    }
+    if (no_number) atomicOr(s.err, 2u);
     __syncthreads();
     int got = pick_in_order(order_room, mine, k, keep);
     __syncthreads();
@@ -91,7 +90,7 @@ __global__ void __launch_bounds__(256) k_pick_share(const float* scores, const i
             return;
         }
         __syncthreads();
-        for (int i = tid; i < parts * k; i += 256) lay(i, i < k ? list[i / 256] : take_word(here + i, s.err));
+        for (int i = tid; i < parts * k; i += 256) lay(i, i < k ? list[i / 256] : take_listed(here + i, patience));
         __syncthreads();
         got = pick_in_order(order_room, parts * k, k, keep);
         __syncthreads();
@@ -105,7 +104,7 @@ __global__ void __launch_bounds__(256) k_pick_share(const float* scores, const i
     __syncthreads();
     for (int i = tid; i < s.count * L; i += 256) {
         const int c = i / L, j = i % L;
-        lay(i, c == s.card ? list[j / 256] : take_word(s.in + at + i, s.err));
+        lay(i, c == s.card ? list[j / 256] : take_listed(s.in + at + i, patience));
     }
     __syncthreads();
     got = pick_in_order(order_room, s.count * L, k, [&](int i, int j) { out[i] = int(order_room[SHARE_MERGE + j]); });

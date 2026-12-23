@@ -98,7 +98,7 @@ void dense_launch_as(const DenseArgs& a, int blocks, cudaStream_t st) {
     }
 }
 template <int R, bool MIX = false>
-void dense_launch(const DenseArgs& a, int blocks, cudaStream_t st) {
-    if (sum_halves_.load(std::memory_order_acquire)) dense_launch_as<R, MIX, true>(a, blocks, st);
+void dense_launch(const DenseArgs& a, int blocks, cudaStream_t st, bool halves) {
+    if (halves) dense_launch_as<R, MIX, true>(a, blocks, st);
     else dense_launch_as<R, MIX, false>(a, blocks, st);
 }

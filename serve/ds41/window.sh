@@ -9,7 +9,7 @@
 source /out/lib.sh
 IFS=, read -ra C <<< "$CUDA_VISIBLE_DEVICES"; echo "$CUDA_VISIBLE_DEVICES" > /out/cards.txt; n=${#C[@]} four=$(IFS=,; echo "${C[*]:0:4}") rest=$(IFS=,; echo "${C[*]:4}")
 pre=FNX; pre+=_DS41_   # (hold.sh looks up every whole name it finds in here; the ones put together below are the sources' own)
-settings="RING ROUTER16 SMALL_CODE MERGE SHARE SUM_HALVES SCORE_SHARE ENGRAM_SHARE ONE_FENCE"
+settings="RING ROUTER16 SMALL_CODE MERGE SHARE SUM_HALVES SCORE_SHARE ENGRAM_SHARE"
 declare -A needs=([SHARE]="RING MERGE ROUTER16" [SCORE_SHARE]="MERGE")   # (the engine refuses one without the ones it stands on)
 off=" ${SKIP:-} "; off=${off//,/ }; off=${off/ none / }
 t() { local n=$1 v=$2; shift 2; CUDA_VISIBLE_DEVICES=$v timeout 200 "$@" > "/out/$n.log" 2>&1; say "$n rc=$?"; }
@@ -42,8 +42,7 @@ ROUTER16 kern
 SMALL_CODE merge:small kern
 SUM_HALVES mxs dense
 SHARE share4 shareb
-SCORE_SHARE picks4 picksb
-ONE_FENCE order"
+SCORE_SHARE picks4 picksb"
     if [[ ${ONLY:-} == tests ]]; then [[ -z ${off// } ]]; exit; fi
 fi
 for k in "${!needs[@]}"; do for x in ${needs[$k]}; do [[ $off == *" $x "* && $off != *" $k "* ]] && { off+="$k "; say "$k needs $x: not in the lab"; }; done; done
@@ -52,12 +51,10 @@ say "settings in the lab:$all"
 fast_engine; fast_load
 export FNX_DS41_ADAPT=0 FNX_BDECODE_IDS=1 FNX_DS41_PHASE_TIMING=1 FNX_DS41_CPU_TRACE_CALLS=4096 FNX_DS41_BUSY=1
 arm() {   # these settings on, the others off
-    local k v; echo "@${pre}WINDOW_FAST=2"   # (any set that can work: which ones an engine takes by itself is what this lab is to say)
+    local k v; echo "@${pre}WINDOW_FAST=2"   # (any set that can work: which ones an engine takes without it is what this lab is to say)
     for k in $settings; do [[ " $* " == *" $k "* ]] && v=1 || v=0; [[ $k == RING ]] && v=$((v ? 3 : 1)); echo "@$pre$k=$v"; done
 }
-together() {   # all of them, as they are served where none is missing
-    if [[ -n ${off// } ]]; then arm $all; else for k in $settings; do echo "@$pre$k="; done; echo "@${pre}WINDOW_FAST=1"; fi
-}
+together() { arm $all; }
 has() { [[ " $all " == *" $1 "* ]]; }
 one() { has $1 && echo "$(arm ${needs[$1]:-} $1) ${*:2}"; }   # on top of what it needs
 but() {   # all but this one and what needs it

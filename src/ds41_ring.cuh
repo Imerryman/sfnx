@@ -138,9 +138,7 @@ static __global__ void direct(StageRing r, float* x, int T, const unsigned* tagp
     }
     for (int e = tid; e < T * N; e += nt) x[e] = take<false>(r.ag + ag0 + e, tag, r.err);
 }
-// direct's sum, in its order, with a pair of columns a word (ds41_words.cuh). A card is through a sum once every other has begun it, done with the
-// one before: nobody writes a word again, two sums later, before its reader has cleared it. A word that came too late for its sum would be
-// taken by a later one, but the window has failed by then, and the server with it (tools/sfnx.cpp starts a new Engine).
+// direct's sum, in its order, with a pair of columns a word (ds41_words.cuh has the rules).
 template <int COUNT>
 static __global__ void pairs(StageRing r, float* x, int T, int call) {
     constexpr int WORDS = N / 2, LEN = WORDS / COUNT, STEPS = COUNT - 1;
@@ -148,6 +146,7 @@ static __global__ void pairs(StageRing r, float* x, int T, int call) {
     const size_t in0 = size_t(call & 1) * STEPS * r.pitch * LEN, ag0 = size_t(call & 1) * r.pitch * WORDS;
     const int tid = blockIdx.x * blockDim.x + threadIdx.x, nt = gridDim.x * blockDim.x, lo = r.card * LEN;
     float2* v = reinterpret_cast<float2*>(x);
+    Patience patience(r.err);
     for (int e = tid; e < STEPS * T * LEN; e += nt) {   // my part of the others' chunks
         const int row = e / LEN, j = e - row * LEN, s = row / T, t = row - s * T, c = (r.card + STEPS - s) % COUNT;
         const float2 mine = v[size_t(t) * WORDS + c * LEN + j];
@@ -159,7 +158,7 @@ static __global__ void pairs(StageRing r, float* x, int T, int call) {
         float2 sum = v[at];
 #pragma unroll
         for (int s = 0; s < STEPS; ++s) {
-            const float2 other = take_pair(r.in + in0 + (size_t(s) * r.pitch + t) * LEN + j, r.err);
+            const float2 other = take_pair(r.in + in0 + (size_t(s) * r.pitch + t) * LEN + j, patience);
             sum.x += other.x, sum.y += other.y;
         }
         v[at] = sum;
@@ -168,7 +167,7 @@ static __global__ void pairs(StageRing r, float* x, int T, int call) {
     }
     for (int e = tid; e < T * WORDS; e += nt) {   // a word is here once its card has had my part of it: x is free to take it
         const int j = e % WORDS;
-        if (j < lo || j >= lo + LEN) v[e] = take_pair(r.ag + ag0 + e, r.err);
+        if (j < lo || j >= lo + LEN) v[e] = take_pair(r.ag + ag0 + e, patience);
     }
 }
 } // namespace ring_detail

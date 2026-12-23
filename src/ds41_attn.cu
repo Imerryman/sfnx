@@ -3,6 +3,7 @@
 #include "ds41_index_prefix.hpp"
 #include "ds41_score_grid.hpp"
 #include "ds41_attn_tree.hpp"
+#include "ds41_words.cuh"
 #include <cuda_fp16.h>
 #include <mma.h>
 #include <atomic>

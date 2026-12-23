@@ -115,8 +115,9 @@ void run() {
         ck(cudaMemcpy(rows.p, r.data(), r.size() * sizeof(da::Row), cudaMemcpyHostToDevice)), ck(cudaDeviceSynchronize());
     }
     for (const int T : {1, 6}) {
+        bool small = false;   // the boundary's 20 rounds as a loop (FNX_DS41_SMALL_CODE)
         const std::pair<const char*, std::function<void()>> steps[] = {
-            {"boundary", [&] { ds41::hc_boundary(R.p, mix.p, {y.p, N}, {fn.p, scale.p, base.p}, {norm.p, x.p, xq.p, tq.p, td.p}, nullptr, scratch.p, err.p, T, 1e-5f, 1e-8f, st); }},
+            {"boundary", [&] { ds41::hc_boundary(R.p, mix.p, {y.p, N}, {fn.p, scale.p, base.p}, {norm.p, x.p, xq.p, tq.p, td.p}, nullptr, scratch.p, err.p, T, 1e-5f, 1e-8f, st, small); }},
             {"norms and stores", [&] { da::rms(qr.p, qnorm.p, 1280, T, 1e-5f, st), ds41::quantize_rows(qr.p, 1280, 1280, nullptr, aq.p, ad.p, T, st), da::rms(kv.p, knorm.p, 512, T, 1e-5f, st), da::window_store(kv.p, rows.p, 256, T, false, st); }},
             {"attention", [&] { da::rope(q.p, rows.p, 512, HEADS, T, false, false, st), da::attention(q.p, sinks.p, rows.p, 256, 0, nullptr, part.p, att.p, HEADS / 8, T, st), da::output_input(att.p, rows.p, HEADS / 8, T, false, st); }},
             {"quantize", [&] { ds41::quantize_rows(att.p, HEADS * 512, HEADS * 512, nullptr, aq.p, ad.p, T, st); }},
@@ -143,8 +144,7 @@ void run() {
             line += t;
         }
         std::printf("  T=%d, us each behind a router, the router's own taken off: %s\n", T, line.c_str());
-        // the boundary with its 20 rounds as a loop (FNX_DS41_SMALL_CODE)
-        ds41::set_small_code(true);
+        small = true;
         const double loop = graph_us(st, 12, [&] { for (int l = 0; l < LAYERS; ++l) steps[0].second(); }) / LAYERS, behind = graph_us(st, 12, [&] { for (int l = 0; l < LAYERS; ++l) steps[0].second(), steps[4].second(); }) / LAYERS - router;
         Buf<float> soft(R16 * NEXP);
         const auto compact = [&] { ds41::route({W.p, bias.p, 1.5f, nullptr}, x.p, {logits.p, topi.p, topw.p, jobs.p, njobs.p, gmask.p, ncpu.p, counter.p, soft.p}, nullptr, T, st); };
@@ -176,7 +176,6 @@ void run() {
             std::printf("  T=%d, the compact boundary behind 96 KB of other code in six blocks and 7.9 MB of reads, us: from the first block on %.1f, from block 20 %.1f, from 40 %.1f, from 60 %.1f; six blocks of "
                         "nothing take %.1f, behind 40 that return at once %.1f\n", T, beside(0), beside(20), beside(40), beside(60), alone_us(0), alone_us(40));
         }
-        ds41::set_small_code(false);
         std::printf("  T=%d, the boundary's 20 rounds as a loop: %.1f us in a loop of its own, %.1f behind a router; the compact router alone %.1f; the sequence with both %.1f\n", T, loop, behind, alone2, all2);
     }
     ck(cudaStreamDestroy(st));
