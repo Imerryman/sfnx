@@ -61,7 +61,7 @@ sys.path.insert(0, str(ROOT / "front" / "vendor"))
 sys.path.insert(0, str(ROOT))   # run as a script as well as a module
 from front.frontend import (LATE_NOTE, ChatTemplate, Event, OutputParser, anthropic_to_messages,  # noqa: E402
                             images_of, literal_tags, mark_think_literals, openai_to_messages,
-                            template_profile, tool_choice_of, unmark_think_literals)
+                            template_profile, tool_choice_of, unmark_think_literals, without_empty_turns)
 
 
 from front.bounded_text import BoundedText, LateText  # noqa: E402
@@ -2944,7 +2944,8 @@ class Service:
         with self.status_lock:
             lost = sum(not came and any(c in self.thought_calls for c in calls) for came, calls in past.replies)
         counts = {"replies": len(past.replies), "came": sum(came for came, _ in past.replies),
-                  "written": self.profile.reasoning_written(messages, tools, self.template_kwargs(kwargs)), "lost": lost}
+                  "written": self.profile.reasoning_written(without_empty_turns(messages, self.template.keeps_thoughts), tools,
+                                                            self.template_kwargs(kwargs)), "lost": lost}
         record = getattr(self.request_trace, "record", None)
         if record is not None:
             with self.status_lock:

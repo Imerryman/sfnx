@@ -175,16 +175,40 @@ class Names(EveryModel):
 
 
 class CutWhileThinking(EveryModel):
-    """A reply that was cut or stopped before its answer is a turn with reasoning and nothing else."""
+    """A reply that was cut or stopped before its answer is a turn with reasoning and nothing else.  It stays for DeepSeek, whose own encoder
+    writes it; for a Qwen it is an example of saying nothing, and goes (#843, front/test_frontend.py)."""
 
-    def test_it_stays_in_the_prompt(self):
-        for front in self.each():
+    def test_it_stays_in_deepseeks_prompt_and_goes_from_the_others(self):
+        for model, front in self.fronts.items():
+            go = {"role": "user", "content": "go on"}
             for path, turn in ((CHAT, {"role": "assistant", "content": "", "reasoning_content": "WHY"}), (CHAT, {"role": "assistant", "content": None, "reasoning_content": "WHY"}),
-                               (MESSAGES, {"role": "assistant", "content": [{"type": "thinking", "thinking": "WHY", "signature": ""}]})):
-                with self.subTest(turn=turn):
-                    text = front.text(path, [ASKED, turn, {"role": "user", "content": "go on"}])
-                    self.assertLess(text.index("asked"), text.index("WHY"))
-                    self.assertLess(text.index("WHY"), text.index("go on"))
+                               (MESSAGES, {"role": "assistant", "content": [{"type": "thinking", "thinking": "WHY", "signature": ""}]}), (RESPONSES, SplitReply.thought("WHY"))):
+                with self.subTest(model=model, turn=turn):
+                    ids = front.prompt(path, [ASKED, turn, go])
+                    record = front.svc.request_records()[0]
+                    if model.startswith("deepseek"):
+                        self.assertIn("<｜User｜>asked<｜Assistant｜><think>WHY</think><｜end▁of▁sentence｜><｜User｜>go on", front.engine.tok.decode(ids))
+                    else:
+                        self.assertEqual(ids, front.prompt(path, [ASKED, go]))
+                    self.assertEqual((record["past_reasoning"]["came"], record["past_reasoning"]["written"]), (1, int(model.startswith("deepseek"))))
+
+    def test_of_several_in_a_row_the_last_stays(self):
+        """A history that shows it again and again teaches it (#843): the guard for DeepSeek, which keeps one."""
+        def cut(n):
+            return {"role": "assistant", "content": "", "reasoning_content": f"WHY{n}!"}
+        same, said = {"role": "user", "content": "do it"}, {"role": "assistant", "content": "Said."}
+        ran = [{"role": "assistant", "content": "", "tool_calls": CALLS}, RESULT]
+        cases = (([same, cut(1), same], [1]), ([same, cut(1), same, cut(2), same], [2]), ([same, cut(1), same, cut(2), same, cut(3), same], [3]),
+                 ([same, cut(1), {"role": "user", "content": "go on"}, cut(2), ASKED], [2]), ([same, cut(1), cut(2), same], [2]),
+                 ([same, cut(1), same, said, same, cut(2), same], [1, 2]), ([same, cut(1), same, *ran, cut(2), same], [1, 2]),
+                 ([same, cut(1), same, {"role": "assistant", "content": ""}, same], [1]))
+        for model in ("deepseek", "deepseek, written"):
+            for turns, stay in cases:
+                with self.subTest(model=model, stay=stay, turns=len(turns)):
+                    text = self.fronts[model].text(CHAT, turns)
+                    self.assertEqual([n for n in (1, 2, 3) if f"WHY{n}!" in text], stay)
+                    self.assertEqual(text.count("<｜Assistant｜>"), len(stay) + 1 + (said in turns) + (CALLS == turns[3].get("tool_calls") if len(turns) > 3 else 0))
+                    self.assertEqual(self.fronts[model].svc.request_records()[0]["past_reasoning"]["written"], len(stay))
 
     def test_deepseeks_is_what_its_own_encoder_writes(self):
         # encoding.py's encode_messages, with a tool declared and without one (its drop_thinking)
@@ -198,7 +222,7 @@ class CutWhileThinking(EveryModel):
     def test_an_empty_turn_still_goes(self):
         for front in self.each():
             want = front.prompt(CHAT, [ASKED, {"role": "user", "content": "go on"}])
-            for turn in ({"role": "assistant", "content": ""}, {"role": "assistant", "content": " ", "reasoning_content": "\n"}, {"role": "assistant", "content": None, "reasoning": ""}):
+            for turn in ({"role": "assistant", "content": ""}, {"role": "assistant", "content": []}, {"role": "assistant", "content": " ", "reasoning_content": "\n"}, {"role": "assistant", "content": None, "reasoning": ""}):
                 with self.subTest(turn=turn):
                     self.assertEqual(front.prompt(CHAT, [ASKED, turn, {"role": "user", "content": "go on"}]), want)
 
@@ -259,16 +283,18 @@ class SplitReply(EveryModel):
                  ([t("WHY"), go], [{**turn, "reasoning_content": "WHY"}, go]),
                  ([call[0], t("WHY"), out[0]], [{**turn, "reasoning_content": "WHY", "tool_calls": calls[:1]}, results[0]]),
                  ([t("WHY"), call[0], said, out[0]], [{**turn, "content": "Said.", "reasoning_content": "WHY", "tool_calls": calls[:1]}, results[0]]))
-        for front in self.each():
+        for model, front in self.fronts.items():
             for items, messages in cases:
-                with self.subTest(messages=messages):
+                with self.subTest(model=model, messages=messages):
                     want = front.text(CHAT, [ASKED, *messages])
-                    self.assertIn("WHY", want)
+                    if model.startswith("deepseek") or "tool_calls" in messages[0] or messages[0]["content"]:
+                        self.assertIn("WHY", want)
                     self.assertEqual(front.text(RESPONSES, [ASKED, *items]), want)
 
     def test_replies_with_something_between_them_stay_two(self):
         for front in self.each():
-            text = front.text(RESPONSES, [ASKED, self.thought("WHY one"), {"role": "user", "content": "go on"}, self.thought("WHY two"), {"role": "assistant", "content": "Said."}, ASKED])
+            said = {"role": "assistant", "content": "Said."}
+            text = front.text(RESPONSES, [ASKED, self.thought("WHY one"), said, {"role": "user", "content": "go on"}, self.thought("WHY two"), said, ASKED])
             self.assertLess(text.index("WHY one"), text.index("go on"))
             self.assertLess(text.index("go on"), text.index("WHY two"))
 

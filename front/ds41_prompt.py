@@ -64,7 +64,7 @@ class Ds41Prompt:
 
     def __call__(self, messages, tools, kwargs, store: bool = True):
         try:
-            return self._write(without_empty_turns(messages), tools, kwargs, store)
+            return self._write(without_empty_turns(messages, thoughts=True), tools, kwargs, store)
         except Unknown:
             return None
 

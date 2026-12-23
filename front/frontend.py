@@ -57,17 +57,30 @@ class GenerationBlock(jinja2.ext.Extension):
         return caller()
 
 
-def without_empty_turns(messages: list[dict]) -> list[dict]:
+def without_empty_turns(messages: list[dict], thoughts: bool = False) -> list[dict]:
     """Completed empty assistant turns are no examples for the next reply: they go, but for the final message.
-    (#843.  STRATA_KEEP_EMPTY_TURNS=1 renders them as before.)  One that was cut or stopped while it thought is not
-    empty: its reasoning is what there is of it, and without it the model thinks all that again."""
+    (#843.  STRATA_KEEP_EMPTY_TURNS=1 renders them as before.)  One that thought and said nothing is such an example too: a
+    Qwen that found three of them, the same question asked again after each, did the same a fourth time.
+
+    `thoughts` (ChatTemplate.keeps_thoughts, DeepSeek's): a turn that was cut or stopped while it thought stays, as the
+    model's own encoder writes it, or all of that is thought again.  But only the last of those that follow each other
+    with no real reply between them: a history that shows it twice teaches it, and what the earlier ones thought is in
+    the last one's question again."""
     if os.environ.get("STRATA_KEEP_EMPTY_TURNS") == "1":
         return list(messages)
-    return [m for i, m in enumerate(messages)
-            if i == len(messages) - 1 or not (isinstance(m, dict) and m.get("role") == "assistant"
-                                              and not m.get("tool_calls") and not _text_of(m.get("content")).strip()
-                                              and not str(m.get("reasoning_content") or "").strip()
-                                              and not _has_image(m.get("content")))]
+    kept, behind = [], False              # behind: a turn that only thought follows this one, before any real reply
+    for i in range(len(messages) - 1, -1, -1):
+        m = messages[i]
+        if isinstance(m, dict) and m.get("role") == "assistant":
+            if m.get("tool_calls") or _text_of(m.get("content")).strip() or _has_image(m.get("content")):
+                behind = False
+            else:
+                thought = bool(str(m.get("reasoning_content") or "").strip())
+                if i < len(messages) - 1 and not (thoughts and thought and not behind):
+                    continue
+                behind = behind or thought
+        kept.append(m)
+    return kept[::-1]
 
 
 class ChatTemplate:
@@ -86,11 +99,13 @@ class ChatTemplate:
         env.globals["raise_exception"] = raise_exception
         self.source = Path(path).read_text(encoding="utf-8")
         self.template = env.from_string(self.source)
+        # without_empty_turns' `thoughts`
+        self.keeps_thoughts = D_CALLS in self.source
         self.caps = self._detect_caps()
 
     def render(self, messages: list[dict], tools: list[dict] | None = None, add_generation_prompt: bool = True,
                **kwargs) -> str:
-        return self.template.render(messages=without_empty_turns(messages), tools=tools,
+        return self.template.render(messages=without_empty_turns(messages, self.keeps_thoughts), tools=tools,
                                     add_generation_prompt=add_generation_prompt, **kwargs)
 
     def _detect_caps(self) -> dict[str, bool]:
