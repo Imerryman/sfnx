@@ -186,8 +186,9 @@ IMAGE_PARTS = ("image_url", "input_image", "image")
 LATE_NOTE = "strata_late_note"
 
 # Thinking levels as clients spell them -> the client's level: low, medium, high or xhigh, or None for no thinking
-# (enable_thinking=false).  The loaded template's own spelling of each level is its TemplateProfile's.
-EFFORT = {"none": None, "off": None, "minimal": None, "disabled": None, "false": None,
+# (enable_thinking=false).  The loaded template's own spelling of each level is its TemplateProfile's; so is what
+# "minimal" means (TemplateProfile.asked).
+EFFORT = {"none": None, "off": None, "minimal": "minimal", "disabled": None, "false": None,
           "low": "low", "medium": "medium", "high": "high", "xhigh": "xhigh", "max": "xhigh", "maximum": "xhigh"}
 
 
@@ -259,8 +260,15 @@ class TemplateProfile:
     drops_reasoning: bool = False   # leaves the reasoning from before the last question out of a request without tools,
                                     # unless told `drop_thinking=false`; the other templates write all of it
 
+    def asked(self, kwargs: dict) -> dict:
+        """A client's "minimal" is a level only where the model's makers say so (`levels`); elsewhere it is no thinking."""
+        if kwargs.get("reasoning_effort") != "minimal" or "minimal" in self.levels:
+            return kwargs
+        return {**{k: v for k, v in kwargs.items() if k != "reasoning_effort"}, "enable_thinking": False}
+
     def kwargs(self, kwargs: dict) -> dict:
         """The template kwargs with the client's level in the template's spelling."""
+        kwargs = self.asked(kwargs)
         if not self.drops_reasoning:
             kwargs = {k: v for k, v in kwargs.items() if k != "drop_thinking"}
         if self.no_thinking is not None and kwargs.get("enable_thinking") is False:
@@ -316,12 +324,13 @@ NANO = TemplateProfile("nano", {"low": "low", "medium": "high", "high": "high", 
 # which it takes as enable_thinking=false), the answer right after the model's own `</think>` with no line break (so no
 # quoted-tag tell, #537), and the reasoning from before the last question dropped unless the request declares tools
 # (the template's drop_thinking, on by default: drops_reasoning).  The effort is a budget the template writes as `Reasoning Effort: n`:
-# a client's low is its low (50), medium and high its high (75: it has no level between), xhigh its max (100).  EFFORT
+# a client's minimal and low are its low (50; DeepSeek's API: "`minimal` is accepted and mapped to `low`", and only
+# `none` turns the thinking off), medium and high its high (75: it has no level between), xhigh its max (100).  EFFORT
 # folds a client's "max" into xhigh, so that is the only way to 100 (the template's own map gives xhigh 75, as
 # DeepSeek's API does; Nano's profile makes the same choice).  call_gap is 0 because the two newlines the template puts
 # between `</think>` (or the answer) and a call block are part of forced_call_dsml's opener: run() writes it after
 # `</think>` with the thinking off, where the thinking ended and after the budget's wrap-up alike.
-DS41 = TemplateProfile("deepseek", {"low": "low", "medium": "high", "high": "high", "xhigh": "max"}, "off",
+DS41 = TemplateProfile("deepseek", {"minimal": "low", "low": "low", "medium": "high", "high": "high", "xhigh": "max"}, "off",
                        "<｜Assistant｜><think>", "<｜Assistant｜></think>",
                        "</think>", f"\n\n{_WRAP_UP}</think>", 0, False, False, "deepseek",
                        output="deepseek", stop_tokens=("<｜end▁of▁sentence｜>",), turn_token="<｜User｜>",

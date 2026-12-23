@@ -3047,7 +3047,7 @@ class Service:
 
     def thinks(self, kwargs) -> bool:
         """Whether the reply may open with thinking: unless the request turned it off, in a template that can."""
-        return kwargs.get("enable_thinking", True) is not False or self.profile.no_thinking is not None
+        return self.profile.asked(kwargs).get("enable_thinking", True) is not False or self.profile.no_thinking is not None
 
     def late_notes_start(self, messages, ids):
         """-> where the closing run of LATE_NOTE messages starts in ids, or None without one."""

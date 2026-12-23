@@ -198,15 +198,15 @@ class Prompts(Bounded):
                       prompts["two_calls_results_reordered"])
 
     def test_the_levels_are_the_templates_budgets(self):
-        """A client's level is the budget the template writes: low 50, medium and high 75, xhigh (and "max", which
-        EFFORT folds into it) 100, none of them 75; "none" and its synonyms turn the thinking off."""
-        for given, budget in ((None, "75"), ("low", "50"), ("medium", "75"), ("high", "75"), ("xhigh", "100"),
+        """A client's level is the budget the template writes: minimal and low 50, medium and high 75, xhigh (and "max",
+        which EFFORT folds into it) 100, none of them 75; "none" and its synonyms turn the thinking off."""
+        for given, budget in ((None, "75"), ("minimal", "50"), ("low", "50"), ("medium", "75"), ("high", "75"), ("xhigh", "100"),
                               ("max", "100"), ("maximum", "100")):
             with self.subTest(given=given):
                 prompt = self.tok.decode(self.ids("openai", {"messages": MSG, "reasoning_effort": given}))
                 self.assertEqual(re.findall(r"Reasoning Effort: (\d+) ", prompt), [budget])
                 self.assertTrue(prompt.endswith(DS41.opens), prompt[-30:])
-        for given in ("none", "off", "minimal", "disabled", False):
+        for given in ("none", "off", "disabled", False):
             with self.subTest(given=given):
                 prompt = self.tok.decode(self.ids("openai", {"messages": MSG, "reasoning_effort": given}))
                 self.assertNotIn("Reasoning Effort", prompt)
@@ -296,6 +296,18 @@ class Replies(Bounded):
         msg, finish, prompts = self.chat(["Just this."], reasoning_effort="none")
         self.assertTrue(prompts[0].endswith("<｜Assistant｜></think>"), prompts[0][-40:])
         self.assertEqual((msg["content"], msg.get("reasoning_content"), finish), ("Just this.", None, "stop"))
+
+    def test_minimal_is_a_level_not_off(self):
+        """DeepSeek's API takes it for low: the reply thinks, and its reasoning is told from the answer."""
+        for path, asks in (("/v1/chat/completions", {"reasoning_effort": "minimal"}), ("/v1/messages", {"output_config": {"effort": "minimal"}}),
+                           ("/v1/responses", {"reasoning": {"effort": "minimal"}, "input": "hello"})):
+            with self.subTest(path=path):
+                reply, prompts = self.run_chat(["hm</think>Just this."], path=path, **asks)
+                self.assertIn("Reasoning Effort: 50 ", prompts[0])
+                self.assertTrue(prompts[0].endswith("<｜Assistant｜><think>"), prompts[0][-40:])
+                text = json.dumps(reply)
+                self.assertIn('"hm"', text)
+                self.assertIn('"Just this."', text)
 
     def test_a_forced_call_after_the_thinking(self):
         """The call opens where the thinking ended, after the template's two newlines."""
