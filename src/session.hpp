@@ -146,6 +146,7 @@ public:
     // FNX_PROMPT_CHECKPOINT=1: read() keeps the state at the end of every prompt, so that a turn whose reply comes back otherwise than it was
     // written (cut short, rendered anew) reads what is new and not the whole last message again
     bool prompt_checkpoint = false;
+    bool shared_checkpoint = false;   // FNX_SHARED_CHECKPOINT=1: and one where a prompt parts from a conversation the cache holds (session_stops.hpp)
     bool speculate = true;   // false: one row a window, no drafts (the reference the speculative sampler must match)
     // up to max_new tokens after the prompt; emit(token) for each, in order (the stopping token included); stop: checked
     // between windows. The engine keeps every emitted token but the last

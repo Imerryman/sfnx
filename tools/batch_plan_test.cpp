@@ -235,6 +235,24 @@ int stops_fail(int& cases) {
     ds.at_end = true;
     s = fnx::read_stops(p, 3750, -1, 0, true, ds);
     expect(s.at == std::vector<size_t>({6500, 11999}) && s.root == 6500, "the same with the end kept");
+    // FNX_SHARED_CHECKPOINT: the first user's text from 6,500 to 10,000, its first 9,000 tokens another conversation's too
+    ds.shared = 9000;
+    s = fnx::read_stops(p, 6500, -1, 0, true, ds);
+    expect(s.at == std::vector<size_t>({8984, 11999}) && s.shared == 8984 && !s.root, "a stop where two conversations part");
+    s = fnx::read_stops(p, 3750, -1, 0, true, ds);
+    expect(s.at == std::vector<size_t>({6500, 8984, 11999}) && s.shared == 8984 && s.root == 6500, "and one at the first message's end before it");
+    expect(fnx::read_stops(p, 6500, -1, 9500, true, ds).at == std::vector<size_t>({11999}), "none before a stopped read has come as far as it was to");
+    expect(fnx::read_stops(p, 6500, -1, 0, false, ds).at == std::vector<size_t>({11999}), "none without a cache");
+    expect(!fnx::read_stops(p, 8000, -1, 0, true, ds).shared, "none for a few tokens more than it starts from");
+    expect(!fnx::read_stops(p, 6500, 8500, 0, true, ds).shared, "none close behind another stop");
+    for (const size_t far : {size_t(10001), size_t(11999), size_t(7000)}) {
+        ds.shared = far;
+        expect(!fnx::read_stops(p, 6500, -1, 0, true, ds).shared, "none behind the first user's text, at the end, or for a little");
+    }
+    ds.shared = 9000, ds.answer = 128804;
+    auto answered = p;
+    answered[8500] = ds.answer;
+    expect(fnx::read_stops(p, 6500, -1, 0, true, ds).shared == 8984 && !fnx::read_stops(answered, 6500, -1, 0, true, ds).shared, "none in a reply that came back changed");
     return fails;
 }
 }  // namespace
