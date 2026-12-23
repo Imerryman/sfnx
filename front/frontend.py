@@ -904,6 +904,25 @@ def forced_call(tool_choice, tools: list[dict] | None) -> str | None:
     return None
 
 
+def _declared_types(schema: dict | None):
+    """The parameter schema's declared type(s) for `typed_value`, as its own `"type"` (a string or a list, read
+    unchanged, exactly as the callers read it before this): failing that, `anyOf`/`oneOf` (how a schema spells an
+    optional or nullable parameter without a plain `"type"`, e.g. `anyOf: [{"type": "string"}, {"type": "null"}]`)
+    collapsed to the union of its branches' own types, so a parameter declared only that way is not mistaken for
+    one with no declared type at all. None if nothing here names a type."""
+    schema = schema or {}
+    t = schema.get("type")
+    if t is not None:
+        return t
+    types: list[str] = []
+    for branch in (schema.get("anyOf") or schema.get("oneOf") or []):
+        bt = branch.get("type") if isinstance(branch, dict) else None
+        for x in (bt if isinstance(bt, list) else [bt]):
+            if isinstance(x, str) and x not in types:
+                types.append(x)
+    return types or None
+
+
 def parse_tool_call(body: str, schema: dict | None = None) -> ToolCall:
     """`<function=NAME>\\n<parameter=P>\\nVALUE\\n</parameter>...</function>` -> ToolCall. Values are JSON-decoded
     when the tool's schema says the parameter is not a string (or, without a schema, when they parse as JSON
@@ -926,54 +945,97 @@ def parse_tool_call(body: str, schema: dict | None = None) -> ToolCall:
             value = value[1:]
         if value.endswith("\n"):
             value = value[:-1]
-        args[pname] = typed_value(value, (props.get(pname) or {}).get("type"))
+        args[pname] = typed_value(value, _declared_types(props.get(pname)))
     return ToolCall(name=name, arguments=args)
 
 
 _PY_WORDS = {"True": True, "False": False, "None": None}
+_NO_READING = object()    # sentinel: none of the Python-reading paths matched `value`
 
 
 def _json_safe(v) -> bool:
     """`v` is valid JSON once dumped: every caller of `typed_value` hands its result straight to `json.dumps`, so a
-    `set`, `bytes`, or a NaN/Infinity float (which `json.dumps` writes as non-standard, unparseable tokens) must be
-    rejected here rather than reach that call and crash it or corrupt the stream."""
+    `set`, `bytes`, a NaN/Infinity float (which `json.dumps` writes as non-standard, unparseable tokens), or
+    recursion past Python's own limit (a `dumps` of something `loads` or `literal_eval` built right at that limit)
+    must be rejected here rather than reach that call and crash it or corrupt the stream."""
     try:
         json.dumps(v, allow_nan=False)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, RecursionError):
         return False
     return True
 
 
+def _json_type_names(v) -> set[str]:
+    """The JSON Schema type name(s) `v` itself would be read back as — `bool` before `int` (a Python `bool` is an
+    `int`), `int` matching schemas that say either `"integer"` or `"number"`."""
+    if v is None:
+        return {"null"}
+    if isinstance(v, bool):
+        return {"boolean"}
+    if isinstance(v, int):
+        return {"integer", "number"}
+    if isinstance(v, float):
+        return {"number"}
+    if isinstance(v, str):
+        return {"string"}
+    if isinstance(v, list):
+        return {"array"}
+    if isinstance(v, dict):
+        return {"object"}
+    return set()
+
+
+def _type_set(declared) -> set[str] | None:
+    """`declared` (a type name, a list of them, or None) as a set of names, or None for "nothing declared"."""
+    if isinstance(declared, str):
+        return {declared}
+    if isinstance(declared, (list, tuple, set)):
+        names = {d for d in declared if isinstance(d, str)}
+        return names or None
+    return None
+
+
 def typed_value(value: str, declared) -> object:
-    """A parameter's text as the type its schema declares. JSON first; then the Python spellings the model also
-    writes (`True`, `False`, `None`, `['a', 'b']`, `{'k': 1}`), which JSON refuses and which used to reach the tool
-    as the strings "True" / "['a']"; a string-typed parameter is never converted. A reading that is not valid JSON
-    once dumped (a set, bytes, NaN/Infinity, a non-hashable literal `ast.literal_eval` refuses) is dropped: the
-    original text comes back unchanged, as upstream (pre-conversion) behaved."""
-    if declared == "string" or (isinstance(declared, list) and "string" in declared and len(declared) == 1):
+    """A parameter's text as the type its schema declares. JSON first, exactly as upstream read it before any of
+    this: unrestricted by `declared`, since a value's own JSON syntax decides its type there regardless of what the
+    schema says. Then the Python spellings the model also writes (`True`, `False`, `None`, `['a', 'b']`, `{'k': 1}`),
+    which JSON refuses and which used to reach the tool as the strings "True" / "['a']": a pure string type (or a
+    type list naming only `"string"`) is never converted to one of these, as before; when the declared types also
+    name something besides `"string"` (including through `anyOf`/`oneOf`, see `_declared_types`), a Python-style
+    reading is kept only if its own JSON type — null for None, boolean, array, object, integer/number — is among
+    the types the schema actually names, so e.g. a `anyOf: [string, null]` parameter still reads `['a']` as the
+    text `"['a']"`, not a list. A reading that is not valid JSON once dumped (a set, bytes, NaN/Infinity, a
+    non-hashable literal `ast.literal_eval` refuses, recursion past Python's own limit) is dropped the same way as
+    a type mismatch: the original text comes back unchanged, as upstream (pre-conversion) behaved throughout."""
+    dset = _type_set(declared)
+    if dset == {"string"}:
         return value
     try:
         v = json.loads(value)
-    except ValueError:
+    except (ValueError, RecursionError):
         pass
     else:
         if _json_safe(v):
             return v
     s = value.strip()
+    reading = _NO_READING
     if s in _PY_WORDS:
-        return _PY_WORDS[s]
-    if declared in ("boolean", "bool") and s.lower() in ("true", "false"):
-        return s.lower() == "true"
-    if s[:1] in "[{(":
+        reading = _PY_WORDS[s]
+    elif declared in ("boolean", "bool") and s.lower() in ("true", "false"):
+        reading = s.lower() == "true"
+    elif s[:1] in "[{(":
         try:
             import ast
-            v = ast.literal_eval(s)
+            reading = ast.literal_eval(s)
         except (ValueError, TypeError, SyntaxError, MemoryError, RecursionError):
-            pass
+            reading = _NO_READING
         else:
-            v = list(v) if isinstance(v, tuple) else v
-            if _json_safe(v):
-                return v
+            reading = list(reading) if isinstance(reading, tuple) else reading
+    if reading is not _NO_READING:
+        if dset and "string" in dset and not (_json_type_names(reading) & dset):
+            return value
+        if _json_safe(reading):
+            return reading
     return value
 
 
@@ -1171,7 +1233,7 @@ class OutputParser:
                 name = rest[a + 10:b]
                 self.scall = ToolCall(name=name, arguments={})
                 props = ((self.schemas.get(name) or {}).get("parameters") or {}).get("properties") or {}
-                self.sdeclared = {k: (v or {}).get("type") for k, v in props.items()}
+                self.sdeclared = {k: _declared_types(v) for k, v in props.items()}
                 out.append(Event("tool_start", call=self.scall))
                 args("{")
                 self.sp += b + 1
