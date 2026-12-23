@@ -10,7 +10,8 @@
 #                                                          one agent and of two as it would serve; then the cuts beside each other (21 min a cut). What
 #                                                          counts is the seconds of a whole agent turn. 23 only if stage 0 is the full one: it waits for the other least
 #   first_hour8.sh turns BUILD8 CUT [VAR=...]              those turns with another setting: FNX_DS41_ADAPT_BACKED=100, once the box has 202 GB for it (11 min)
-#   first_hour8.sh candidate BUILD8 CUT [VAR=...]          the server as it would serve: every phase, then the captured sessions with whole replies (30 min)
+#   first_hour8.sh candidate BUILD8 CUT [VAR=...]          the server as it would serve: every phase, then the captured sessions with whole replies (30 min). Twice: as it is, and with
+#                                                          "SET=FNX_DS41_BULK_BESIDE=0", which leaves out writing beside every read (on six cards that made the first word later)
 #
 # cards: eight V100s, on each socket two of 32 GB and two of 16; all of a card's memory behind BAR1, ECC on and nothing counted, no page waiting to
 # be retired, x16, nobody on them, 60 C at most; every pair of a socket peers both ways. NEW are the ones KNOWN does not name. ACCEPT: the program of
@@ -94,5 +95,5 @@ case ${1:-} in
         (cd "$here" && PYTHONDONTWRITEBYTECODE=1 python3 agent_table.py "${runs[@]}") | grep -E "^(one|two)|std|cut|turn|mean:|beside another|with reads|first word|counted";;
     turns) turns "${@:2}";;
     candidate) held "candidate8-${3:-22}" "$2" 3000 candidate.sh "${3:-22}" "LABEL=eight" "POOL=786432" "${@:4}";;
-    *) sed -n 2,19p "$0"; exit 2;;
+    *) sed -n 2,20p "$0"; exit 2;;
 esac
