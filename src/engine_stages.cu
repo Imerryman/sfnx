@@ -19,6 +19,7 @@
 // A model that runs stages (its header defines FNX_MODEL_STAGES: card_slot, CardBuf's slots and hand-off members,
 // PIPE_ROW_BYTES) gets the code; the others' builds compile stubs, never reached (pipe.hpp refuses FNX_STAGES for them).
 #include "engine_parts.hpp"
+#include "modules.hpp"
 #include "env.hpp"
 #include "pipe.hpp"
 #include "pipe_sched.hpp"
@@ -909,3 +910,5 @@ void Engine::remote_post(uint32_t, const std::vector<int>&) { no_stages(); }
 #endif
 
 }  // namespace fnx
+
+FNX_CODE_MODULE

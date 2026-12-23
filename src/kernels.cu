@@ -1,6 +1,7 @@
 // fnx kernels. Quantized dot products come from ggml (vecdotq.cuh), the rest follows llama.cpp's qwen4exp graph
 // (src/models/qwen4exp.cpp) operation by operation.
 #include "kernels.hpp"
+#include "modules.hpp"
 #include "env.hpp"
 
 #include <cuda_fp16.h>
@@ -16,8 +17,8 @@
 #include <vector>
 
 #include "common.cuh"
-#include "vecdotq.cuh"
 #include "lost_word.cuh"
+#include "vecdotq.cuh"
 
 #include "moe_types.hpp"
 #include "xs_units.hpp"
@@ -2442,4 +2443,6 @@ void add_streams(const float* h, const float* e, float* R, int T, void* st) {
     ck_launch("add_streams");
 }
 }  // namespace fnx
+
+FNX_CODE_MODULE
 #endif

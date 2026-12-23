@@ -2,6 +2,7 @@
 // engines share is engine_common.cu's (engine_parts.hpp).
 #include <cstdlib>
 #include "engine.hpp"
+#include "modules.hpp"
 #include "engine_parts.hpp"
 #include "env.hpp"
 #include "peer_probe.hpp"
@@ -194,6 +195,7 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
         CardBuf* b = new CardBuf();
         b->dev = w.dev;
         ck(cudaSetDevice(w.dev), "cudaSetDevice");
+        load_modules();   // before a card waits for another one, and before what is free here is counted
         for (int p = 0; p < NCARD; ++p)
             if (p != c) {
                 const cudaError_t e = cudaDeviceEnablePeerAccess(p, 0);
@@ -376,7 +378,6 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
             sum_direct_clear(b->direct);
         }
         b->qx.card = c;
-        qsa_preload();
         b->qx.in = dalloc<unsigned long long>(qsax_in_words());
         b->qx.flags = dalloc<unsigned>(qsax_flag_words());
         b->qx.own = dalloc<unsigned long long>(qsax_own_words());
@@ -1763,3 +1764,5 @@ std::vector<Engine::Drafted> Engine::draft_lanes(const std::vector<DraftAsk>& as
 }
 
 }  // namespace fnx
+
+FNX_CODE_MODULE
