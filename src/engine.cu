@@ -964,7 +964,8 @@ void Engine::ffn_half(int T, int call, CardBuf& b, const CardW& w, const LayerW&
         ck(cudaStreamWaitEvent(b.st2, b.fork, 0), "fork wait");
         // a 16-bit GGUF's (F16) on the f32 rows: mixed, and swiglu's as f32
         if (L.sh_gu.s.q) q8s_gemv(L.sh_gu.s, 2 * ffs, N, b.xq, b.sh_gu, 2 * ffs, T, b.st2);
-        else gemv_f16((const uint16_t*) L.sh_gu.p, b.mixed, b.sh_gu, 2 * ffs, N, T, b.st2);
+        else if (L.sh_gu.type == T_F16) gemv_f16((const uint16_t*) L.sh_gu.p, b.mixed, b.sh_gu, 2 * ffs, N, T, b.st2);
+        else mmvq(L.sh_gu, 0, b.dense[T], nullptr, 1, b.xq, b.sh_gu, 2 * ffs, b.st2);   // Q6_K (UD-IQ4_XS's): ggml's vec_dot
         if (L.sh_down.s.q) {
             swiglu_stacked_q8_1(b.sh_gu, b.sh_hq, ffs, T, b.st2);
             q8s_gemv(L.sh_down.s, N, ffs, b.sh_hq, b.part + (size_t) P * N, N, T, b.st2);

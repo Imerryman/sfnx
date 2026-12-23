@@ -1,6 +1,7 @@
 // The parts of the Engine (engine.hpp) that do not depend on the model, for every model's build: see engine_parts.hpp.
 #include "engine_parts.hpp"
 #include "env.hpp"
+#include "xs_units.hpp"
 
 #include <cuda_runtime.h>
 
@@ -344,6 +345,17 @@ void Engine::embed_token(int tok, int cell, float* out) const {
                 out[b * 32 + j + 16] = d * (float) kv4[blk[2 + j] >> 4];
             }
         }
+        return;
+    }
+    if (te.type == T_IQ4_XS) {   // UD-IQ4_XS's: 256 values a block, as ggml's dequantize_row_iq4_xs (xs_units.hpp)
+        static const int8_t kv4[16] = {-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113};
+        const IqTabs tabs{nullptr, nullptr, nullptr, kv4};
+        for (int b = 0; b < N / 256; ++b)
+            for (int c = 0; c < 8; ++c) {
+                XIq4xs u;
+                xs_load(u, row + b * 136, c);
+                xs_decode(u, tabs, out + b * 256 + c * 32);
+            }
         return;
     }
     for (int b = 0; b < N / 32; ++b) {

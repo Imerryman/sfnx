@@ -21,15 +21,18 @@ namespace fnx {
 
 enum GgmlType : uint32_t {
     T_F32 = 0, T_F16 = 1, T_Q4_0 = 2, T_Q4_1 = 3, T_Q5_0 = 6, T_Q5_1 = 7, T_Q8_0 = 8, T_Q8_1 = 9, T_Q2_K = 10,
-    T_Q3_K = 11, T_Q4_K = 12, T_Q5_K = 13, T_Q6_K = 14, T_Q8_K = 15, T_IQ4_NL = 20, T_BF16 = 30,
+    T_Q3_K = 11, T_Q4_K = 12, T_Q5_K = 13, T_Q6_K = 14, T_Q8_K = 15, T_IQ3_XXS = 18, T_IQ4_NL = 20, T_IQ2_S = 22,
+    T_IQ4_XS = 23, T_BF16 = 30, T_Q2_0 = 42,
     T_MXFP4 = 39,   // 32 e2m1 values and one e8m0 scale (Nano's routed experts)
 };
 
-// Engine-only layouts, never read from a file (type_info refuses them): K-quant expert down matrices repacked by the
-// loader into 32-column blocks, the same values, so a card's FF slice can start at any 32 columns (moe_w.cuh has the
-// block layouts). Numbered in the range ggml leaves unused below its enum's 64.
-enum RepackType : uint32_t { T_Q5_KS = 60, T_Q6_KS = 61 };
+// Engine-only layouts, never read from a file (type_info refuses them): expert down matrices whose blocks are wider
+// than 32 columns (the K-quants' 256, Q2_0's 64) repacked by the loader into 32-column blocks, the same values, so a
+// card's FF slice can start at any 32 columns (moe_w.cuh has the block layouts). Numbered in the range ggml leaves
+// unused below its enum's 64.
+enum RepackType : uint32_t { T_Q5_KS = 60, T_Q6_KS = 61, T_Q2_0S = 62 };
 constexpr int KS_BLOCK_BYTES = 28;
+constexpr int Q2S_BLOCK_BYTES = 10;   // T_Q2_0S: f16 d, then Q2_0's 8 bytes of 2-bit codes for its 32 columns
 
 struct TypeInfo {
     int block;   // elements per block

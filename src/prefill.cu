@@ -12,6 +12,7 @@
 #include "engine_impl.hpp"
 #include "env.hpp"
 #include "pf_ring_plan.hpp"
+#include "xs_units.hpp"
 
 #include <cublas_v2.h>
 #include <cuda.h>
@@ -408,6 +409,15 @@ void pf_gemm(Engine::Pf& p, const __half* W, int rows, int cols, const __half* X
                          CUDA_R_32F, ldo, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP), "gemm");
     }
 }
+// Q6_K rows (cols values a row, 210-byte blocks of 256) to f16: d * sc * (q - 32) in f32 (xs_units.hpp), rounded
+// once, as ggml's dequantize_q6_K makes each value for the cuBLAS product
+static __global__ void k_q6k_f16(const uint8_t* __restrict__ w, int cols, size_t n, __half* __restrict__ out) {
+    const size_t row_bytes = (size_t) cols / 256 * 210;
+    for (size_t e = blockIdx.x * (size_t) blockDim.x + threadIdx.x; e < n; e += (size_t) gridDim.x * blockDim.x) {
+        const int k = (int) (e % cols);
+        out[e] = __float2half(xs_q6k_value(w + (e / cols) * row_bytes + (size_t) (k / 256) * 210, k % 256));
+    }
+}
 // out = W . xh for a split-layout Q8_0 matrix (dequantized to f16) or an F16 one (a 16-bit GGUF's, read as it is), xh: C
 // rows of cols as f16 already in p.xh
 void pf_dense_xh(Engine::Pf& p, const DW& dw, int rows, int cols, int C, float* out, int ldo, cudaStream_t s) {
@@ -418,8 +428,20 @@ void pf_dense_xh(Engine::Pf& p, const DW& dw, int rows, int cols, int C, float* 
         pf_gemm(p, reinterpret_cast<const __half*>(dw.p), rows, cols, p.xh, C, out, ldo, s);
         return;
     }
+    if (!dw.s.q && dw.type == T_Q6_K) {   // UD-IQ4_XS's: dequantized to f16 in row slices, as the split Q8_0 below
+        if (dw.n_in != cols || dw.n_out < rows || cols % 256 || (size_t) cols > PF_WH || dw.row_bytes != (size_t) cols / 256 * 210)
+            throw std::runtime_error("prefill: a Q6_K matrix of " + std::to_string(dw.n_out) + " by " + std::to_string(dw.n_in) + " read as " +
+                                     std::to_string(rows) + " by " + std::to_string(cols));
+        const int slice = (int) std::min<size_t>(rows, PF_WH / cols / 128 * 128);
+        for (int r0 = 0; r0 < rows; r0 += slice) {
+            const int nr = std::min(slice, rows - r0);
+            k_q6k_f16<<<grid_for((size_t) nr * cols), 256, 0, s>>>((const uint8_t*) dw.p + (size_t) r0 * dw.row_bytes, cols, (size_t) nr * cols, p.wh);
+            pf_gemm(p, p.wh, nr, cols, p.xh, C, out + r0, ldo, s);
+        }
+        return;
+    }
     const Q8S& w = dw.s;
-    if (!w.q) throw std::runtime_error("prefill: a dense matrix neither in the split Q8_0 layout nor F16");
+    if (!w.q) throw std::runtime_error("prefill: a dense matrix neither in the split Q8_0 layout, Q6_K nor F16");
     if (cols % 32 != 0 || (size_t) cols > PF_WH) throw std::runtime_error("prefill: a dense matrix's rows don't fit the f16 staging");
     // in slices of rows that fit the staging buffer (each slice: its rows of out)
     const int slice = (int) std::min<size_t>(rows, PF_WH / cols / 128 * 128);   // whole 128-row tiles
