@@ -4,28 +4,32 @@
 //
 // 1. Whole or not at all. Each is one naturally aligned 8-byte volatile store to a peer's memory and one such load by that peer. PTX makes a volatile operation a relaxed one at
 //    system scope, and two such operations on the same 8 bytes single-copy atomic (PTX ISA 8.4.2, 8.7, 8.10.3; the exception of 8.1.1 is for the host). The rings before this one
-//    rely on the same for a value and its tag in one word. This one could do with less: half a word that came alone would not pass for the whole.
+//    rely on the same for a value and its tag in one word.
 //
-// 2. A word is never old. It has one writer, and the card it lies on clears it once it is read. An exchange is a launch on every card of the stage in which each takes words
-//    from each of the others. Between the launch that clears a word and the launch that writes it again there is a whole exchange:
-//      the writer is through that exchange, so it has a word from the home card's launch of it; so the home card had ended every launch before that one, the clear's among
-//      them (the end of a launch comes before the start of the stream's next: PTX ISA 8.9.4); and when a launch has ended, its writes to its card's own memory are done.
-//    The tagged rings do not need this order; it is what these words rely on beyond them. Every card runs a stage's windows in one order in one stream. By hand-over:
-//      the ring's parts and sums   cleared in sum n, written again in sum n + 2; sum n + 1 lies between (two sets, by the parity of the call: 2 l, 2 l + 1, and so across windows)
-//      SHARE, a sublayer's parts   the ring's words and sets: the attention's are cleared in the FFN's boundary (set 0), the FFN's in its own sum (set 1), each written again a layer on
-//      SHARE, a row and logits     cleared in boundary n, written again in boundary n + 2 (two sets, attention 1, FFN 0); boundary n + 1 lies between
-//      SHARE, z^2 and dots         cleared in the launch behind boundary n (share_mix), written again in boundary n + 2; boundary n + 1 lies between
-//      SHARE, the streams          cleared in share_streams, written again in the next one; at least one sum lies between
-//      SCORE_SHARE                 cleared as a layer picks, written again by a later layer's picks; the first one's sums lie between. Layer 20 picks twice in a row, a set each
-//      ENGRAM_SHARE                cleared in a layer's gate, written again for the next window; the layer's own sums lie between. The writing launch is on a side stream, and waits
-//                                  there for its window's main stream to come to it
+// 2. A word is never old. It has one writer, and its home card clears it once it is read. Before the writer may write it again, the clear has to be done:
+//      WHO RELEASES   its home card, in a launch after the one that cleared it: st.release.sys on one word to the writer
+//      WHO ACQUIRES   its writer, in a launch before the one that writes it again: ld.acquire.sys, by the thread that waits for that one word
+//      WHICH SLOTS    all that the home card cleared in any launch before the release. The clear, the end of its launch, the start of the stream's next, the release; the acquire, the end of
+//                     its launch, the start of the next, the new word: each step is in PTX's base causality order (program order; 8.8's release and acquire patterns; 8.9.4's streams), and
+//                     that is transitive (8.9.5). So the clear comes before the new word in the word's own order too (8.10.1): it cannot take the new one away
+//    The rule for every set of words, then: between the launch that clears it and the next that writes it there has to be a whole launch in which each card releases to every other and
+//    acquires from it, a WITNESS. These are: a sum (the first word of each part), a boundary of SHARE (each card's first z^2), share_streams (each card's first word). What lies between:
+//      a sum's parts and sums      cleared in sum n, written again in sum n + 2 (two sets, by the parity of the call, across windows too): sum n + 1; with SHARE a boundary
+//      SHARE, attention's words    its row in its boundary, its z^2 and dots in the launch behind (share_mix), all written again in the next layer's: this layer's FFN boundary
+//      SHARE, the FFN's words      its row, logits and parts in its boundary, z^2 and dots with this layer's sum or behind it, all written again in the next layer's: that layer's attention
+//                                  boundary; where that is not shared, this layer's share_streams, which comes last
+//      SHARE, the streams          cleared in share_streams, written again in the next one: a boundary
+//    SCORE_SHARE and ENGRAM_SHARE may have an older ring's sums about them, which release nothing. They take turns: a launch that sends begins by releasing one word to every other card
+//    (put_turns), and a block sends once it has acquired theirs (take_turns). A turn is never cleared. It is the window's tag and the use, so no old one passes for it, and a card's next
+//    one goes out when that card has the words which the others sent behind its last.
 //
-// 3. A word that never comes. A thread waits 10 s in one launch, for all its words together, then flags the card (error bit 1) and goes on with zeros; once the card is flagged
-//    nobody on it waits. That word may still come, and then pass for a later one: after an error nothing between the cards is right any more. So the flag is not cleared again
-//    (CardBuf::err): the window that has it, every window queued behind it and every later one of this Engine fails before anything is taken from it.
+// 3. A word that never comes. A thread waits 10 s in one launch, for all its words together, then flags the card (error bit 1) and goes on with zeros; once the card is flagged, for
+//    whatever reason, nobody on it waits. That word may still come, and then pass for a later one: after an error nothing between the cards is right any more. So the flag is not
+//    cleared again (CardBuf::err): the window that has it, every window queued behind it and every later one of this Engine fails before anything is taken from it.
 //
 // Values that are not finite cannot travel: the writer flags them (error bit 2) and sends zeros. That ends the Engine in the same way; no bits are promised there.
 #pragma once
+#include "ds41_turns.hpp"
 #include <cuda_runtime.h>
 
 namespace fnx::ds41 {
@@ -33,41 +37,68 @@ namespace fnx::ds41 {
 struct Patience {
     unsigned* err;
     long long since = 0;   // the card's clock at the first word that was not there yet
+    unsigned flag = 0;     // the card's error word a look ago: it is on its way while the word that is waited for is looked at again
+    bool lost = false;     // a word did not come, or was not waited for
     __device__ __forceinline__ explicit Patience(unsigned* e) : err(e) {}
     __device__ __forceinline__ bool out() {
-        constexpr long long ALL = 14000000000LL, A_WHILE = 14000LL;   // 10 s; 10 us, before the flag is looked at
+        constexpr long long ALL = 14000000000LL;   // 10 s
         const long long now = clock64();
         if (!since) since = now;
-        if (now - since > ALL) atomicOr(err, 1u);
-        else if (now - since < A_WHILE || !(*static_cast<const volatile unsigned*>(err) & 1u)) return false;
-        return true;
+        if (now - since > ALL) atomicOr(err, 1u), flag = 1u;
+        if (flag) return lost = true;
+        flag = *static_cast<const volatile unsigned*>(err);
+        return false;
     }
 };
 __device__ __forceinline__ bool whole_word(unsigned long long bits) { return unsigned(bits) != 0u && unsigned(bits >> 32) != 0u; }
-// a word that others read too: seen, not cleared. 0: it never came
-__device__ __forceinline__ unsigned long long peek_word(const unsigned long long* p, Patience& patience) {
-    const volatile unsigned long long* word = p;
-    unsigned long long bits = *word;
+__device__ __forceinline__ void put_word(unsigned long long* p, unsigned long long bits, bool witness) {
+    if (witness) asm volatile("st.release.sys.global.u64 [%0], %1;" :: "l"(p), "l"(bits) : "memory");
+    else *static_cast<volatile unsigned long long*>(p) = bits;
+}
+__device__ __forceinline__ unsigned long long look(const unsigned long long* p, bool witness) {
+    unsigned long long bits;
+    if (witness) asm volatile("ld.acquire.sys.global.u64 %0, [%1];" : "=l"(bits) : "l"(p) : "memory");
+    else bits = *static_cast<const volatile unsigned long long*>(p);
+    return bits;
+}
+// a word that others read too: seen, not cleared. 0: it never came. witness: the writer released it (put_word), and what follows here is behind that
+__device__ __forceinline__ unsigned long long peek_word(const unsigned long long* p, Patience& patience, bool witness = false) {
+    unsigned long long bits = look(p, witness);
     while (!whole_word(bits)) {
         if (patience.out()) return 0ull;
-        bits = *word;
+        bits = look(p, witness);
     }
     return bits;
 }
-__device__ __forceinline__ unsigned long long take_word(unsigned long long* p, Patience& patience) {
-    const unsigned long long bits = peek_word(p, patience);
+__device__ __forceinline__ unsigned long long take_word(unsigned long long* p, Patience& patience, bool witness = false) {
+    const unsigned long long bits = peek_word(p, patience, witness);
     if (bits) *static_cast<volatile unsigned long long*>(p) = 0ull;
     return bits;
 }
+// Turns: words that stand for "I have done all that came before", one for each pair of cards. use: other in every launch that has them, so none is mistaken for the one before
+__device__ __forceinline__ unsigned long long turn_of(const Turns& t, int use) { return static_cast<unsigned long long>(*t.tag) << 32 | unsigned(use + 1); }
+// by one block of the launch, before anything else: thread c for card c
+__device__ __forceinline__ void put_turns(const Turns& t, int card, int count, int use) {
+    const int c = threadIdx.x;
+    if (c < count && c != card) put_word(t.peer[c] + card, turn_of(t, use), true);
+}
+// by every block that sends, before its first word: threads 0 .. count - 1 wait for the others' turns, and the barrier has the whole block behind them
+__device__ __forceinline__ void take_turns(const Turns& t, int card, int count, int use, Patience& patience) {
+    const int c = threadIdx.x;
+    if (c < count && c != card)
+        while (look(t.in + c, true) != turn_of(t, use))
+            if (patience.out()) break;
+    __syncthreads();
+}
 // two fp32 values a word
-__device__ __forceinline__ void put_pair(unsigned long long* p, float a, float b, unsigned* err) {
+__device__ __forceinline__ void put_pair(unsigned long long* p, float a, float b, unsigned* err, bool witness = false) {
     if (!isfinite(a) || !isfinite(b)) atomicOr(err, 2u), a = b = 0.f;
-    *static_cast<volatile unsigned long long*>(p) = ~(static_cast<unsigned long long>(__float_as_uint(b)) << 32 | __float_as_uint(a));
+    put_word(p, ~(static_cast<unsigned long long>(__float_as_uint(b)) << 32 | __float_as_uint(a)), witness);
 }
 __device__ __forceinline__ float2 pair_of(unsigned long long bits) {   // (0: zeros)
     if (!bits) return make_float2(0.f, 0.f);
     bits = ~bits;
     return make_float2(__uint_as_float(unsigned(bits)), __uint_as_float(unsigned(bits >> 32)));
 }
-__device__ __forceinline__ float2 take_pair(unsigned long long* p, Patience& patience) { return pair_of(take_word(p, patience)); }
+__device__ __forceinline__ float2 take_pair(unsigned long long* p, Patience& patience, bool witness = false) { return pair_of(take_word(p, patience, witness)); }
 }  // namespace fnx::ds41

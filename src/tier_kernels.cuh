@@ -135,7 +135,8 @@ __global__ void __launch_bounds__(PUB_THREADS) k_tier_publish(CallDev c, const i
 // before the layer's sum: nothing when the call answered itself; else spin (thread 0 of each block, acquire at system
 // scope) until the answer, a refusal (seq ^ MB_ABORT: ERR_ABORT) or limit_ns (ERR_TIMEOUT), then add every part's row
 // for each row in resp.rows onto out (T rows, os floats apart, L.n_out values: the card's VRAM experts' sum), in part
-// order; with columns, of a row's values [first, first + columns) alone. Block 0 times the wait: card 0's exposure to the CPU, by layer
+// order; with columns, of a row's values [first, first + columns) alone, and no longer than the card has flagged nothing: the
+// cards that share a layer (ds41_share.cuh) ask for nothing then, so nothing comes. Block 0 times the wait: card 0's exposure to the CPU, by layer
 __global__ void __launch_bounds__(WAIT_THREADS) k_tier_wait_add(CallDev c, int T, float* out, int os, unsigned* err, unsigned long long limit_ns, int first = 0, int columns = 0) {
     __shared__ int st;
     __shared__ uint32_t rows;
@@ -153,7 +154,7 @@ __global__ void __launch_bounds__(WAIT_THREADS) k_tier_wait_add(CallDev c, int T
         while (s == W_PENDING) {
             __nanosleep(64);
             s = wait_state(ld_acquire_sys(&a->seq), seq);
-            if (s == W_PENDING && tier_clock() - t0 > limit_ns) s = -1;
+            if (s == W_PENDING && (tier_clock() - t0 > limit_ns || (columns && *static_cast<const volatile unsigned*>(err)))) s = -1;
         }
         if (s == W_DONE) {
             rows = *(volatile uint32_t*) &a->rows;

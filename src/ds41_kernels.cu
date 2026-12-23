@@ -440,6 +440,9 @@ __global__ void __launch_bounds__(EG_THREADS) k_engram(float* R, const float* mi
 }
 __global__ void k_engram_send(EngramShare s, const float* own, int T) {
     const int len = EG_WIDTH / 2 / s.count, lo = s.card * len;
+    Patience patience(s.err);
+    if (!blockIdx.x) put_turns(s.turns, s.card, s.count, 0);   // this card's gate of the window before is through with its words
+    take_turns(s.turns, s.card, s.count, 0, patience);
     for (int e = blockIdx.x * blockDim.x + threadIdx.x; e < T * len; e += gridDim.x * blockDim.x) {
         const float2 v = reinterpret_cast<const float2*>(own)[e];
         const size_t at = (size_t) (e / len) * (EG_WIDTH / 2) + lo + e % len;
@@ -1248,8 +1251,8 @@ void engram_gate(float* R, const float* mix, const HcWrite& w, const float* kv, 
 }
 static void need_share(const EngramShare& s, const char* who) {
     bool all = s.in && s.err && (s.count == 2 || s.count == 4) && s.card >= 0 && s.card < s.count;
-    for (int c = 0; all && c < s.count; ++c) all = s.peer[c];
-    need(all, std::string(who) + ": two or four cards and their words");
+    for (int c = 0; all && c < s.count; ++c) all = s.peer[c] && s.turns.peer[c];
+    need(all && s.turns.in && s.turns.tag, std::string(who) + ": two or four cards, their words and turns");
 }
 static_assert(EG_WIDTH % (4 * 64) == 0, "a card's share of an Engram row: whole warps of whole words");
 void engram_send(const EngramShare& s, const float* own, int T, cudaStream_t st) {
@@ -1259,11 +1262,12 @@ void engram_send(const EngramShare& s, const float* own, int T, cudaStream_t st)
     k_engram_send<<<std::min(80, (T * (EG_WIDTH / 2 / s.count) + 255) / 256), 256, 0, st>>>(s, own, T);
     ck("engram_send");
 }
-void engram_gate_shared(float* R, const float* mix, const HcWrite& w, const EngramShare& s, const float* own, const float* gw, int T, float eps, cudaStream_t st) {
+void engram_gate_shared(float* R, const float* mix, const HcWrite& w, const EngramTask& t, const float* gw, int T, float eps, cudaStream_t st) {
     need_rows(T, "engram_gate");
-    need_share(s, "engram_gate");
-    need(R && mix && own && gw && (!w.y || w.ys >= N), "engram_gate: its arguments");
-    k_engram<true><<<T, EG_THREADS, 0, st>>>(R, mix, w.y, w.ys, own, EG_WIDTH / s.count, gw, eps, s);
+    need_share(t.share, "engram_gate");
+    need(R && mix && t.own && t.done && gw && (!w.y || w.ys >= N), "engram_gate: its arguments");
+    need(cudaStreamWaitEvent(st, t.done, 0) == cudaSuccess, "engram_gate: its own part's event");
+    k_engram<true><<<T, EG_THREADS, 0, st>>>(R, mix, w.y, w.ys, t.own, EG_WIDTH / t.share.count, gw, eps, t.share);
     ck("engram_gate");
 }
 

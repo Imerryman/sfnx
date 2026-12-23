@@ -785,12 +785,15 @@ void candidate_scores_share(const float* scores, const Row* r, float* bs, int* n
     k_candidates_share<<<dim3((most_run(blocks, p, T, 8) + 127) / 128, T), 128, 0, s>>>(scores, r, bs, n, stride, blocks, p);
     launched();
 }
-void top_share(const float* scores, const int* ids, const int* n, int stride, int k, int* out, int T, const PickShare& p, int set, bool blocks, cudaStream_t s) {
+void top_share(const float* scores, const int* ids, const int* n, int stride, int k, int* out, int T, const PickShare& p, int set, int use, bool blocks, cudaStream_t s) {
     shape(T);
     ready();
     const int per = blocks ? 8 : 1, parts = (most_run(stride, p, T, per) + ORDER_KEYS - 1) / ORDER_KEYS;
     need(k > 0 && k % 256 == 0 && k <= PICK_SHARE_MOST && (set == 0 || set == 1) && parts <= SHARE_CHUNKS && (parts == 1 || parts * k <= PICK_SHARE_LOCAL), "ds41 shared picks: too long a list, or picks not by the 256");
-    k_pick_share<<<dim3(parts, T), 256, ORDER_KEYS * sizeof(unsigned), s>>>(scores, ids, n, stride, k, out, p, set, per);
+    bool turns = p.in && p.err && p.turns.in && p.turns.tag;
+    for (int c = 0; turns && c < p.count; ++c) turns = p.peer[c] && p.turns.peer[c];
+    need(turns, "ds41 shared picks: every card's words and turns");
+    k_pick_share<<<dim3(parts, T), 256, ORDER_KEYS * sizeof(unsigned), s>>>(scores, ids, n, stride, k, out, p, set, per, use);
     launched();
 }
 void candidate_expand_wide(const int* blocks, const Row* r, int* ids, int* n, int T, cudaStream_t s) {

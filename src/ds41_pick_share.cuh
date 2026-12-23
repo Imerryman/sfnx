@@ -44,10 +44,11 @@ __device__ __forceinline__ unsigned long long take_listed(unsigned long long* p,
 }
 // pick_in_order over the run (blockIdx.x: a part of ORDER_KEYS of it), then over the parts' lists, then over the cards'. set: which of the two sets of words;
 // two picks with no sum between them need one each
-__global__ void __launch_bounds__(256) k_pick_share(const float* scores, const int* ids, const int* n, int stride, int k, int* out, PickShare s, int set, int per) {
+__global__ void __launch_bounds__(256) k_pick_share(const float* scores, const int* ids, const int* n, int stride, int k, int* out, PickShare s, int set, int per, int use) {
     extern __shared__ unsigned order_room[];   // [ORDER_KEYS]
     __shared__ int chosen[PICK_SHARE_MOST];
     const int t = blockIdx.y, part = blockIdx.x, tid = threadIdx.x;
+    if (!t && !part) ds41::put_turns(s.turns, s.card, s.count, use);   // this card is through with the words of its last picks
     const Run r = share_run(min(n[t], stride), s, per);
     const int parts = max(1, (r.n + ORDER_KEYS - 1) / ORDER_KEYS), mine = min(ORDER_KEYS, r.n - part * ORDER_KEYS);
     if (part >= parts) return;
@@ -96,6 +97,7 @@ __global__ void __launch_bounds__(256) k_pick_share(const float* scores, const i
         __syncthreads();
         read(L, [&](int j) { return int(order_room[SHARE_MERGE + j]); });
     }
+    ds41::take_turns(s.turns, s.card, s.count, use, patience);
     const size_t at = (size_t(set) * s.rows + t) * SHARE_MERGE;
     for (int i = tid; i < L; i += 256)
 #pragma unroll

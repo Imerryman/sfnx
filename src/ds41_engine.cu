@@ -141,7 +141,7 @@ void layer_input(CardBuf& b,int l,int T,bool pending,bool taps){
     const auto& p=b.runtime->plan.model;const auto& bl=p.blocks[l];const std::string base="blk."+std::to_string(l)+".";
     if(bl.engram>=0){
         const auto* gate=fweight(b,base+"engram_gate.weight");const ds41::HcWrite w{pending?b.bo:nullptr,N};
-        if(const auto* g=shares_engram(b,l,T)){ck(cudaStreamWaitEvent(b.st,g->done,0),"ds41 Engram wait");ds41::engram_gate_shared(b.res,b.mix,w,g->share,g->own,gate,T,p.eps,b.st);}
+        if(const auto* g=shares_engram(b,l,T))ds41::engram_gate_shared(b.res,b.mix,w,*g,gate,T,p.eps,b.st);
         else{project(b,base+"engram_kv.weight",b.ple_rows+bl.engram*6144,b.egkv,T,2*6144);ds41::engram_gate(b.res,b.mix,w,b.egkv,5*N,gate,T,p.eps,b.st);}
     }
     // ds41 WP11b: hc_boundary emits the stream mean after the pending write.
@@ -188,7 +188,7 @@ void layer_attention_merged(CardBuf& b,int l,int T,bool pending,bool taps,const 
         const bool several=b.picks.in&&T<=MAXT;const int blocks=(b.stride+7)/8;   // FNX_DS41_SCORE_SHARE
         if(several){
             ds41_attn::index_scores_share(b.iq,b.iw,at,bl.ratio,ids,bl.cand_use?b.nblocks:nullptr,b.score,stride,T,b.picks,b.st);
-            ds41_attn::top_share(b.score,ids,seen,stride,512,b.sel,T,b.picks,0,false,b.st);
+            ds41_attn::top_share(b.score,ids,seen,stride,512,b.sel,T,b.picks,0,2*l,false,b.st);
         }else{
             ds41_attn::index_scores_raw(b.iq,b.iw,at,bl.ratio,ids,bl.cand_use?b.nblocks:nullptr,b.score,stride,T,b.st);
             ds41_attn::top(b.score,ids,seen,stride,512,b.sel,T,b.st,b.runtime->index_prefix,bl.cand_use?nullptr:b.entries);   // (the candidates' room, idle until layer 20 has some)
@@ -196,7 +196,7 @@ void layer_attention_merged(CardBuf& b,int l,int T,bool pending,bool taps,const 
         if(bl.cand_src){
             if(several){
                 ds41_attn::candidate_scores_share(b.score,at,b.bscore,b.nblocks,b.stride,blocks,T,b.picks,b.st);
-                ds41_attn::top_share(b.bscore,nullptr,b.nblocks,blocks,2048,b.blocks,T,b.picks,1,true,b.st);   // (the other set of words: no sum of the stage since the picks)
+                ds41_attn::top_share(b.bscore,nullptr,b.nblocks,blocks,2048,b.blocks,T,b.picks,1,2*l+1,true,b.st);   // (the other set of words: no sum of the stage since the picks)
             }else{
                 ds41_attn::candidate_scores(b.score,at,b.bscore,b.nblocks,b.stride,blocks,T,b.st);
                 ds41_attn::top(b.bscore,nullptr,b.nblocks,blocks,2048,b.blocks,T,b.st,b.runtime->index_prefix,b.entries);
@@ -366,6 +366,7 @@ void ds41_buffers(CardBuf& b,ds41::Runtime& rt,const Gguf& g,int k){
         ds41::EngramTask t;t.layer=l;t.rows=b.ple_rows+k2*in;t.stride=2*in;t.cols=in;t.part=qweight(w);t.part.q+=size_t(k-sp.card0)*out*in;t.part.d+=size_t(k-sp.card0)*out*in/32;
         t.q=dalloc<int8_t>(MAXT*in);t.d=dalloc<float>(MAXT*in/32);t.own=dalloc<float>(size_t(MAXT)*out);
         t.share.card=k-sp.card0;t.share.count=sp.ncard;t.share.err=b.err;t.share.in=dalloc<unsigned long long>(ds41::engram_words(MAXT));
+        t.share.turns.in=dalloc<unsigned long long>(ds41::TURN_PEERS);t.share.turns.tag=(unsigned*)(b.ctl+1);
         ck(cudaEventCreate(&t.done),"ds41 Engram event");own_event(t.done);b.engram.push_back(t);
     }
     if(win.has(ds41::WIN_ROUTER16)){   // the window's routers from half the bytes, beside the F32 ones that the bulk read and the hints use
@@ -380,6 +381,7 @@ void ds41_buffers(CardBuf& b,ds41::Runtime& rt,const Gguf& g,int k){
     if(win.has(ds41::WIN_SCORE_SHARE)&&sp.ncard>1){   // 3.1 MB
         auto& q=b.picks;q.card=b.ring.card;q.count=b.ring.count;q.rows=MAXT;q.err=b.err;
         q.in=dalloc<unsigned long long>(ds41_attn::pick_share_words(MAXT));q.local=dalloc<unsigned long long>(ds41_attn::pick_share_local(MAXT));
+        q.turns.in=dalloc<unsigned long long>(ds41::TURN_PEERS);q.turns.tag=(unsigned*)(b.ctl+1);
     }
     if(win.has(ds41::WIN_SHARE)&&sp.ncard>1){   // 2.4 MB
         auto& q=b.share;q.card=b.ring.card;q.count=b.ring.count;q.rows=MAXT;q.in_rows=b.ring.pitch;q.in=b.ring.in;q.err=b.err;q.bar=dalloc<unsigned>(1);
@@ -417,8 +419,8 @@ void ds41_connect(std::vector<CardBuf*>& b){
             b[k]->ring.mode=b[k]->win.ring;
             for(int j=0;j<sp.ncard;++j){b[k]->ring.peer_in[j]=b[sp.card0+j]->ring.in;b[k]->ring.peer_ag[j]=b[sp.card0+j]->ring.ag;
                 auto& q=b[k]->share;const auto& o=b[sp.card0+j]->share;q.peer_in[j]=o.in;q.peer[j]=o.words;q.peer_streams[j]=o.streams;
-                b[k]->picks.peer[j]=b[sp.card0+j]->picks.in;
-                for(size_t e=0;e<b[k]->engram.size();++e)b[k]->engram[e].share.peer[j]=b[sp.card0+j]->engram.at(e).share.in;}
+                b[k]->picks.peer[j]=b[sp.card0+j]->picks.in;b[k]->picks.turns.peer[j]=b[sp.card0+j]->picks.turns.in;
+                for(size_t e=0;e<b[k]->engram.size();++e){auto& mine=b[k]->engram[e].share;const auto& o=b[sp.card0+j]->engram.at(e).share;mine.peer[j]=o.in;mine.turns.peer[j]=o.turns.in;}}
         }
         if(sp.ncard>1)for(const auto& s:peer_report(probe_peer_stores(dev),sp.ncard))std::fprintf(stderr,"%s\n",s.c_str());
     }
