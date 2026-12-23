@@ -40,7 +40,8 @@ void mma_launch(const MoeW& w, const BigJob* jobs, const int* njobs, int njobs_c
 #if !FNX_NANO && !FNX_DS41
     if constexpr (TYPE == GGML_TYPE_Q4_K || TYPE == GGML_TYPE_Q5_K || TYPE == GGML_TYPE_Q5_1 || TYPE == GGML_TYPE_Q8_0)
         if (short_jobs) {
-            k_moe_mma<TYPE, MM_BM, JobSize::UpTo16><<<grid, MM_THREADS, mm_smem<MM_BM, JobSize::UpTo16>(), s>>>(w, jobs, njobs, x, w.ncols, out);
+            constexpr size_t short_sm = mm_smem<MM_BM, JobSize::UpTo16>();
+            k_moe_mma<TYPE, MM_BM, JobSize::UpTo16><<<grid, MM_THREADS, short_sm, s>>>(w, jobs, njobs, x, w.ncols, out);
             k_moe_mma<TYPE, MM_BM, JobSize::Over16><<<grid, MM_THREADS, sm, s>>>(w, jobs, njobs, x, w.ncols, out);
             return;
         }

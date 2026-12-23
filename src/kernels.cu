@@ -616,19 +616,20 @@ __global__ void __launch_bounds__(HD) k_attn_part(const float* qg, const __half*
 #pragma unroll
                 for (int j = 0; j < AHEAD; ++j) kk[b + j][i] = kr[j];
             }
-        } else
+        } else {
 #pragma unroll
-        for (int pp = 0; pp < ATT_CH; ++pp) {
-            const int pos = pp < np ? (list ? list[c0 + pp] : c0 + pp) : 0;
-            if (g.q8) {
-                const size_t r = kvq_row(g, pos) + (size_t) kvl * HD + i, sc = kvq_scale(g, pos) + ((size_t) kvl * HD + i) / KV8_GROUP;
-                kk[pp][i] = pp < np ? reinterpret_cast<const int8_t*>(kc)[r] * __half2float(kc[sc]) : 0.f;
-                vr[pp] = pp < np ? reinterpret_cast<const int8_t*>(vc)[r] * __half2float(vc[sc]) : 0.f;
-                continue;
+            for (int pp = 0; pp < ATT_CH; ++pp) {
+                const int pos = pp < np ? (list ? list[c0 + pp] : c0 + pp) : 0;
+                if (g.q8) {
+                    const size_t r = kvq_row(g, pos) + (size_t) kvl * HD + i, sc = kvq_scale(g, pos) + ((size_t) kvl * HD + i) / KV8_GROUP;
+                    kk[pp][i] = pp < np ? reinterpret_cast<const int8_t*>(kc)[r] * __half2float(kc[sc]) : 0.f;
+                    vr[pp] = pp < np ? reinterpret_cast<const int8_t*>(vc)[r] * __half2float(vc[sc]) : 0.f;
+                    continue;
+                }
+                const size_t r = kvp_row(g, pos) + (size_t) kvl * HD + i;   // nkv == NKVH: a row holds both heads
+                kk[pp][i] = pp < np ? __half2float(kc[r]) : 0.f;
+                vr[pp] = pp < np ? __half2float(vc[r]) : 0.f;
             }
-            const size_t r = kvp_row(g, pos) + (size_t) kvl * HD + i;   // nkv == NKVH: a row holds both heads
-            kk[pp][i] = pp < np ? __half2float(kc[r]) : 0.f;
-            vr[pp] = pp < np ? __half2float(vc[r]) : 0.f;
         }
         __syncthreads();
         // head warp + 8 k: lane = position; its score, then the head's online-softmax step
