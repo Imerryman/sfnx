@@ -106,6 +106,7 @@ public:
             std::this_thread::yield();
         }
     }
+    int waiting() const { return waiting_.load(); }   // tests: how many ask for a turn that goes first and have none yet
     // A guess at a coming batch: its experts' weights into each part's L3 while the pool has nothing to compute. Returns at
     // once. Workers waiting for a batch read the weights a few microseconds' worth at a time, the first expert first, and
     // drop what is left when a batch or another guess comes; one that has gone to sleep (spin_us) is not woken for it. It
@@ -220,6 +221,7 @@ public:
     void wake();   // ends a nap at once (the engine calls it as a request starts after an idle spell)
     // tests: hold the thread before its next poll, and let it go (a held service is a card's timeout)
     void hold(bool on);
+    bool stopping() const { return quit_.load(); }   // tests: stop() has said so, whether or not it has returned
     struct Stats {
         uint64_t requests = 0, aborted = 0, entries = 0, rows = 0;
         double busy_us = 0;   // from seeing a request to answering it
