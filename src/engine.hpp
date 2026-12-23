@@ -186,6 +186,7 @@ public:
     // Reads the prompt twice on an empty current lane, in windows and in bulk, and says how far the lane's state is apart, layer by layer.
     // worst: the largest difference of all; that of rows that have nothing to do with each other is 1.4.
     std::string bulk_compare(const std::vector<int>& prompt, double* worst = nullptr);
+    std::string park_compare(const std::vector<int>& prompt, bool* same);   // the prompt's lane parked and brought back against itself, bit for bit
     // FNX_DS41_BUSY=1: what the stages' cards and the CPU pool did since busy_start(), as a line (ds41_busy.hpp); without it, nothing. Both with
     // no window in flight and no prompt being read.
     void busy_start();
@@ -470,6 +471,9 @@ private:
     std::vector<StageWin> wins_;               // [stage_slots()]: the window in each slot
 #if FNX_DS41
     bool graphs_by_rows_ = false, fetch_ = false, next_first_ = false;
+    struct LaneCopy;
+    std::vector<LaneCopy> lane_copy(size_t rows) const;
+    unsigned tag_end_ = TAG_END;               // FNX_DS41_RING_TAGS: the rings are cleared after so many, to have it happen in a short run
     int graph_limit_ = -1;                     // FNX_DS41_GRAPH_LIMIT: as if the cards had room for so many window graphs, to try what happens then
     int plain_windows_ = 0;                    // so many more windows without a graph before the next try to record one
     int graphs_held() const;

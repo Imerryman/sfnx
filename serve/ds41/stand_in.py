@@ -41,8 +41,8 @@ def lab():   # fnx_run MODEL lanes_decode block N RUN...
             prompt(a[0]), prompt(a[1])
             if not pathlib.Path(a[3]).parent.is_dir(): fail("no folder for " + a[3])
             print("lanes_decode logits", a[3], flush=True)
-        elif run.startswith("bulk="):
-            prompt(run[5:])
+        elif run.startswith(("bulk=", "parked=")):
+            prompt(run.split("=")[1])
             print("ds41 bulk against windows, 1 rows: a rehearsal", flush=True)
         else:
             lanes = re.split("[,>]", run)   # ">": read while the ones before it decode

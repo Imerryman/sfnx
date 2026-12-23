@@ -1447,6 +1447,7 @@ static int lanes_decode(fnx::Model& m, const fnx::Mtp* mtp, int n, const std::ve
     if (n < 1 || K < 1 || K >= fnx::MAXT) { std::fprintf(stderr, "lanes_decode: N >= 1, FNX_BDECODE_K 1..%d\n", fnx::MAXT - 1); return 2; }
     const auto policy = fnx::batch_drafts();
     if (policy == fnx::BatchDrafts::off) { std::fprintf(stderr, "lanes_decode: FNX_BATCH_DRAFTS is 0\n"); return 2; }
+    bool failed = false;   // a run that compares found a difference: the others go on, and the exit code says so
 #if FNX_DS41
     const bool phase_timing = lane_phase_timing();
     size_t run_number = 0;
@@ -1480,17 +1481,32 @@ static int lanes_decode(fnx::Model& m, const fnx::Mtp* mtp, int n, const std::ve
             continue;
         }
 #if FNX_DS41
-        // "bulk=PROMPT.bin": the prompt read in windows and in bulk (FNX_DS41_BULK_ROWS), and how far apart they leave the lane
+        // "parked=PROMPT.bin": the prompt's lane parked and brought back, on every card, against what it was
+        if (run.rfind("parked=", 0) == 0) {
+            const auto prompt = ref_tokens(run.substr(7).c_str());
+            fnx::Engine e(m, lane_context({prompt}, 256), 1);
+            bool same = false;
+            std::printf("lanes_decode %s", e.park_compare(prompt, &same).c_str());
+            failed = failed || !same;
+            std::fflush(stdout);
+            continue;
+        }
+        // "bulk=PROMPT.bin": the prompt read in windows and in bulk (FNX_DS41_BULK_ROWS, chunks of FNX_DS41_BULK_SHARED rows at most), and how far apart
+        // they leave the lane
         if (run.rfind("bulk=", 0) == 0) {
             const auto prompt = ref_tokens(run.substr(5).c_str());
             try {   // (the Model is whole after a failed read: the runs after this one go on)
                 fnx::Engine e(m, lane_context({prompt}, 256), 1);
                 double worst = 0;
+                e.bulk_most = (int) fnx::env_int("FNX_DS41_BULK_SHARED", 0);
                 std::printf("%s", e.bulk_compare(prompt, &worst).c_str());
-                if (fnx::env_int("FNX_DS41_BULK_AGAINST", 0) == 3 && worst > 0) std::printf("lanes_decode %s FAILED: a read taken up again leaves other bits\n", run.c_str());
+                const bool resumed = fnx::env_int("FNX_DS41_BULK_AGAINST", 0) == 3 && worst > 0;
+                if (resumed) std::printf("lanes_decode %s FAILED: a read taken up again leaves other bits\n", run.c_str());
                 if (worst > 1) std::printf("lanes_decode %s FAILED: rows %.2f of their size apart, as far as rows of two texts\n", run.c_str(), worst);
+                failed = failed || resumed || worst > 1;
             } catch (const std::exception& ex) {
                 std::printf("lanes_decode %s FAILED: %s\n", run.c_str(), ex.what());
+                failed = true;
             }
             std::fflush(stdout);
             continue;
@@ -1524,7 +1540,7 @@ static int lanes_decode(fnx::Model& m, const fnx::Mtp* mtp, int n, const std::ve
         if (const int rc = lanes_decode_run(e, run, prompts, n, K, LK, policy, require_block)) return rc;
 #endif
     }
-    return 0;
+    return failed ? 3 : 0;
 }
 
 extern "C" int fnx_run_cmd(fnx::Model* model, int argc, char** argv) {
