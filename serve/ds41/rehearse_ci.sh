@@ -14,4 +14,4 @@ bad=0; for w in work/*.sh; do echo "== $(basename "$w") rc=$(cat "$w.rc")"; cat 
 IN
 [[ -n ${PREFIX:-} ]] && sed -i "2i export PREFIX=$PREFIX" "$stage/scripts/ci-local.sh"   # where the runs mount this tree, if not at DeepSeek's place
 chmod +x "$stage/scripts/ci-local.sh"
-CI_REMOTE_EST_MIB=${CI_REMOTE_EST_MIB:-3072} ci-remote "$stage"
+CI_REMOTE_EST_MIB=${CI_REMOTE_EST_MIB:-3072} CI_REMOTE_EST_CPUS=${CI_REMOTE_EST_CPUS:-$((2 * $#))} ci-remote "$stage"   # (2 CPUs a script: rehearse.sh's containers)
