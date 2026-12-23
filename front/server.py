@@ -65,7 +65,7 @@ from front.frontend import (LATE_NOTE, ChatTemplate, Event, OutputParser, anthro
 
 
 from front.bounded_text import BoundedText, LateText  # noqa: E402
-from front.past_reasoning import SIGNATURE, Past, Recent, client_name, takes_signature  # noqa: E402
+from front.past_reasoning import SIGNATURE, Past, Recent, client_name, more_than_blanks, takes_signature  # noqa: E402
 from front.engine_limits import (CTX_SLACK, ENGINE_IDS, EOS_IDS, PARALLEL_MAX, PENALTY_LAST_N_DEFAULT,  # noqa: E402
                                  PENALTY_LAST_N_MAX, SEED_MAX, TOP_K_MAX)
 
@@ -3140,7 +3140,7 @@ class Service:
         try:
             for kind, x in events:
                 if kind == "event":
-                    thought = thought or x.kind == "reasoning"
+                    thought = thought or x.kind == "reasoning" and more_than_blanks(x.text)
                     if thought and x.kind in ("tool_start", "tool_call"):
                         self.thought_calls.add(x.call.id)
                 yield kind, x

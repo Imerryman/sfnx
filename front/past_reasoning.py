@@ -12,7 +12,7 @@ import threading
 from collections import Counter, OrderedDict
 from dataclasses import dataclass, field
 
-# An assistant message's fields, the first with any text wins: the later ones hold the same text again, or an empty string beside the real one
+# An assistant message's fields, the first with more than blanks wins: the others hold the same text again, or nothing beside the real one
 TEXT_FIELDS = ("reasoning_content", "reasoning", "reasoning_text", "thinking")
 PART_FIELDS = ("reasoning_details", "thinking_blocks")
 TEXT_KINDS = ("reasoning.text", "reasoning_text", "reasoning", "thinking", "text", None)   # a part's types whose text is reasoning
@@ -39,9 +39,14 @@ class Past:
                         for m in messages if m.get("role") == "assistant"]
 
 
+def more_than_blanks(text) -> bool:
+    """What counts as reasoning, in a reply that goes out and in one that comes back: blanks alone are none, most templates trim them away."""
+    return bool(str(text or "").strip())
+
+
 def has_reasoning(m: dict) -> bool:
-    """Whether a message, as a converter makes it, has any: blanks alone are none, most templates trim them away."""
-    return bool(str(m.get("reasoning_content") or "").strip())
+    """Whether a message, as a converter makes it, has any."""
+    return more_than_blanks(m.get("reasoning_content"))
 
 
 class Recent:
@@ -98,16 +103,18 @@ def _pieces(where: str, value, kinds=TEXT_KINDS) -> tuple[str, list[str]]:
 
 
 def of_message(m: dict, past: Past | None = None) -> str:
-    """The reasoning of a chat message with the role assistant."""
-    unread = []
+    """The reasoning of a chat message with the role assistant.  Where all there is are blanks they stay as sent: the model wrote them, and the
+    prompt goes on matching what the engine holds."""
+    unread, blanks = [], ""
     content = m.get("content")
     inside = [p for p in content if isinstance(p, dict) and p.get("type") in CONTENT_KINDS] if isinstance(content, list) else None
     for where, value in (*((k, m.get(k)) for k in TEXT_FIELDS + PART_FIELDS), ("content", inside)):
         text, forms = _pieces(where, value)
-        if text:
+        if more_than_blanks(text):
             return text
+        blanks = blanks or text
         unread += forms
-    return nothing_in(unread, past)
+    return nothing_in(unread, past) or blanks
 
 
 def nothing_in(forms: list[str], past: Past | None) -> str:

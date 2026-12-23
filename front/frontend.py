@@ -909,7 +909,7 @@ def anthropic_to_messages(req: dict, think_unasked: bool = True, past: past_reas
                 if block.get("tool_use_id") is not None:
                     result["tool_call_id"] = block["tool_use_id"]
                 messages.append(result)
-        if not any(reasoning):
+        if not past_reasoning.more_than_blanks("".join(reasoning)):
             past_reasoning.nothing_in(unread, past)
         if text or calls or reasoning or parts:
             # an image sent beside tool results stays in this turn instead of being dropped

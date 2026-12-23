@@ -91,22 +91,23 @@ def _content(content, param, thought: list | None = None):
 
 
 def _reasoning_text(item, param, past=None) -> str:
-    """The thinking a reasoning item carries: its reasoning_text content, else our own encrypted_content.  A summary
+    """The thinking a reasoning item carries: its reasoning_text content, else (that missing or blank) our own encrypted_content.  A summary
     alone, or another server's encrypted_content, carries none that can go back into the prompt: `past` counts it."""
     content = item.get("content") or []
     texts = [content] if isinstance(content, str) else [p.get("text") or "" for p in content if isinstance(p, dict)
                                                         and p.get("type") in ("reasoning_text", "text")]
-    if any(texts):
-        return "".join(texts)
+    text = "".join(texts)
+    if past_reasoning.more_than_blanks(text):
+        return text
     enc = item.get("encrypted_content")
     if isinstance(enc, str) and enc.startswith(ENCRYPTED_PREFIX):
         try:
-            return json.loads(base64.b64decode(enc[len(ENCRYPTED_PREFIX):], validate=True).decode("utf-8"))["text"]
+            return json.loads(base64.b64decode(enc[len(ENCRYPTED_PREFIX):], validate=True).decode("utf-8"))["text"] or text
         except (ValueError, KeyError, TypeError, UnicodeError):
             raise ResponsesError("this reasoning item's encrypted_content is damaged", param + ".encrypted_content",
                                  "invalid_encrypted_content") from None
     return past_reasoning.nothing_in(["encrypted_content of another server"] if enc else
-                                     ["a summary alone"] if item.get("summary") else [], past)
+                                     ["a summary alone"] if item.get("summary") else [], past) or text
 
 
 def _arguments(raw, param) -> dict:
@@ -148,6 +149,7 @@ def input_messages(req: dict, past: past_reasoning.Past | None = None, thoughts:
     if not isinstance(items, list):
         raise ResponsesError("input must be a string or an array of input items", "input")
     open_turn = None                                 # the assistant message that the items of one reply make
+    thoughts_as = {"item": [], "part": []}           # its reasoning so far, by the form it came in
 
     def turn():
         """A reply is one message, however its items are split: the templates write its reasoning, its text and its
@@ -156,7 +158,18 @@ def input_messages(req: dict, past: past_reasoning.Past | None = None, thoughts:
         if open_turn is None:
             open_turn = {"role": "assistant", "content": ""}
             messages.append(open_turn)
+            for pieces in thoughts_as.values():
+                pieces.clear()
         return open_turn
+
+    def think(form, pieces):
+        """Reasoning of the open turn.  A client may send one thought twice, as an item of its own and as a part of the
+        message: what the other form holds exactly, piece by piece or all of it, is not written again.  Any other piece is."""
+        t, other = turn(), thoughts_as["part" if form == "item" else "item"]
+        for piece in pieces if "".join(pieces) != "".join(other) else ():
+            if piece not in other:
+                t["reasoning_content"] = t.get("reasoning_content", "") + piece
+                thoughts_as[form].append(piece)
 
     for i, item in enumerate(items):
         param = f"input[{i}]"
@@ -173,14 +186,14 @@ def input_messages(req: dict, past: past_reasoning.Past | None = None, thoughts:
                 turn()["content"] += content if isinstance(content, str) else "".join(
                     p.get("text", "") for p in content if p.get("type") == "text")
                 if any(thought):
-                    turn()["reasoning_content"] = turn().get("reasoning_content", "") + "".join(thought)
+                    think("part", [x for x in thought if x])
             else:
                 open_turn = None
                 messages.append({"role": "system" if role == "developer" else role, "content": content})
         elif kind == "reasoning":
             text = _reasoning_text(item, param, past)
             if text:
-                turn()["reasoning_content"] = turn().get("reasoning_content", "") + text
+                think("item", [text])
         elif kind in ("function_call", "custom_tool_call"):
             name = item.get("name")
             if not isinstance(name, str) or not name:
@@ -206,10 +219,11 @@ def input_messages(req: dict, past: past_reasoning.Past | None = None, thoughts:
                                  "unsupported_parameter")
     if past is not None:
         past.saw(messages, "_call_id")
-    if not thoughts and open_turn is not None and not open_turn["content"] and not open_turn.get("tool_calls") \
-            and open_turn.get("reasoning_content"):
-        messages.pop()                               # as ever for the other models: the last question is answered anew
-        past_reasoning.nothing_in(["alone at the end of the input"], past)
+    if open_turn is not None and open_turn.get("reasoning_content") and not open_turn["content"] and not open_turn.get("tool_calls"):
+        thought = past_reasoning.has_reasoning(open_turn)
+        if not (thought and thoughts):               # as ever for the other models: the last question is answered anew
+            messages.pop()
+            past_reasoning.nothing_in(["alone at the end of the input"] if thought else [], past)
     _order_tool_results(messages)
     # leading system/developer messages (Codex: instructions, then its developer message) become one system message
     # at the start; later ones become user messages in place, as on the chat path

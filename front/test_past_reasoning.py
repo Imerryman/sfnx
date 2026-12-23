@@ -31,6 +31,7 @@ CHAT, MESSAGES, RESPONSES = "/v1/chat/completions", "/v1/messages", "/v1/respons
 TOOLS = {CHAT: [{"type": "function", "function": FN}], RESPONSES: [{"type": "function", **FN}],
          MESSAGES: [{"name": "f", "description": "It.", "input_schema": FN["parameters"]}]}
 ASKED = {"role": "user", "content": "asked"}
+OURS = "strata.r1:" + base64.b64encode(b'{"text": "WHY"}').decode()      # a reply's reasoning as /v1/responses hands it out to be sent back
 CALLS = [{"id": "c1", "type": "function", "function": {"name": "f", "arguments": '{"a": 1}'}}]
 RESULT = {"role": "tool", "tool_call_id": "c1", "content": "done"}
 
@@ -158,9 +159,23 @@ class Names(EveryModel):
         for front in self.each():
             want = self.chat(front, reasoning_content="WHY")
             for fields in ({"reasoning_content": "", "reasoning": "WHY"}, {"reasoning_content": None, "reasoning_details": [{"type": "reasoning.text", "text": "WHY"}]},
-                           {"reasoning_content": "WHY", "reasoning": "WHY", "reasoning_details": [{"type": "reasoning.text", "text": "WHY"}]}):
+                           {"reasoning_content": "WHY", "reasoning": "WHY", "reasoning_details": [{"type": "reasoning.text", "text": "WHY"}]},
+                           {"reasoning_content": "\n", "reasoning": "WHY"}, {"reasoning_content": " ", "reasoning_details": [{"type": "reasoning.text", "text": "WHY"}]},
+                           {"reasoning_details": [{"type": "reasoning.text", "text": "\n"}], "thinking_blocks": [{"type": "thinking", "thinking": "WHY"}]}):
                 with self.subTest(fields=fields):
                     self.assertEqual(self.chat(front, **fields), want)
+            item = {"type": "reasoning", "summary": [], "content": [{"type": "reasoning_text", "text": "\n"}], "encrypted_content": OURS}
+            self.assertEqual(front.text(RESPONSES, [ASKED, item, {"role": "assistant", "content": "Said."}, ASKED]),
+                             front.text(CHAT, [ASKED, {"role": "assistant", "content": "Said.", "reasoning_content": "WHY"}, ASKED]))
+
+    def test_blanks_stay_where_there_is_nothing_else(self):
+        """The model wrote them: without them the prompt would part from what the engine holds."""
+        for model in ("deepseek", "deepseek, written"):
+            front = self.fronts[model]
+            for fields in ({"reasoning_content": "\n"}, {"reasoning_content": "", "reasoning": "\n"}, {"reasoning": "\n", "reasoning_details": [{"type": "reasoning.encrypted", "data": "x"}]}):
+                with self.subTest(model=model, fields=fields):
+                    self.assertIn("<｜Assistant｜><think>\n</think>Said.", front.engine.tok.decode(self.chat(front, **fields)))
+            self.assertIn("<think>\n</think>Said.", front.text(RESPONSES, [ASKED, SplitReply.thought("\n"), {"role": "assistant", "content": "Said."}, ASKED]))
 
     def test_a_reasoning_item_whose_content_is_a_string(self):
         call = {"type": "function_call", "call_id": "c1", "name": "f", "arguments": '{"a": 1}'}
@@ -336,6 +351,34 @@ class SplitReply(EveryModel):
             text = front.text(RESPONSES, [ASKED, self.thought("WHY one"), said, {"role": "user", "content": "go on"}, self.thought("WHY two"), said, ASKED])
             self.assertLess(text.index("WHY one"), text.index("go on"))
             self.assertLess(text.index("go on"), text.index("WHY two"))
+
+    def test_one_thought_in_two_forms_is_written_once(self):
+        """As an item of its own and as a part of the message: the exact repeat goes, a piece that is another one stays."""
+        def part(text):
+            return {"type": "reasoning_text", "text": text}
+
+        def message(*content):
+            return {"type": "message", "role": "assistant", "content": [c if isinstance(c, dict) else {"type": "output_text", "text": c} for c in content]}
+        t, hidden = self.thought, {"type": "reasoning", "summary": [], "encrypted_content": OURS}
+        same = ([t("WHY"), message(part("WHY"), "Said.")], [message(part("WHY"), "Said."), t("WHY")], [message("Said.", part("WHY")), hidden], [hidden, message(part("WHY"), "Said.")],
+                [t("WH"), t("Y"), message(part("WHY"), "Said.")], [t("WHY"), message(part("WH"), part("Y"), "Said.")], [t("WHY"), message(part("WHY"), "Sa"), message(part("WHY"), "id.")])
+        other = (([t("WHY "), message(part("then"), "Said.")], "WHY then"), ([t("WHY "), message(part("WHY "), part("then"), "Said.")], "WHY then"),
+                 ([t("WHY"), t("WHY"), message("Said.")], "WHYWHY"))      # (twice in one form is what the model wrote)
+        for front in self.each():
+            def turn(why):
+                return front.text(CHAT, [ASKED, {"role": "assistant", "content": "Said.", "reasoning_content": why}, ASKED])
+            for items, why in (*((items, "WHY") for items in same), *other):
+                with self.subTest(items=items):
+                    self.assertEqual(front.text(RESPONSES, [ASKED, *items, ASKED]), turn(why))
+            twice = front.text(RESPONSES, [ASKED, *same[0], ASKED, *same[0], ASKED])     # (in the next reply it is another thought)
+            self.assertEqual(twice.count("WHY"), 2)
+
+    def test_blanks_alone_at_the_end_of_the_input_are_no_turn(self):
+        for front in self.each():
+            want = front.prompt(RESPONSES, [ASKED])
+            _, _, said = front.post(RESPONSES, {"input": [ASKED, self.thought("\n")], "tools": TOOLS[RESPONSES]}, "ends-blank/1")
+            self.assertEqual(front.engine.last_prompt, want)
+            self.assertNotIn("cannot read", said)
 
     def test_a_cut_turn_at_the_end_of_the_input(self):
         """DeepSeek's stays, as chat and messages have it; for the others the last question is answered anew, as it was, and that is said."""
@@ -513,9 +556,9 @@ class Journal(EveryModel):
     REPLIES = {"deepseek": 'WHY</think>Said.\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name="f">\n<｜DSML｜ parameter name="a" string="false">1</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls>',
                "flash-next": "WHY\n</think>\n\nSaid.\n\n<tool_call>\n<function=f>\n<parameter=a>\n1\n</parameter>\n</function>\n</tool_call>"}
 
-    def reply(self, front, model, path, thinks=True):
+    def reply(self, front, model, path, thinks=True, thought="WHY"):
         """A reply with a call as the client has it, and the call's result."""
-        text = self.REPLIES[model.split(",")[0]]
+        text = self.REPLIES[model.split(",")[0]].replace("WHY", thought, 1)
         front.play(text if thinks else text.split("</think>")[1].lstrip("\n"))
         effort = {} if thinks else {"thinking": {"type": "disabled"}} if path == MESSAGES else {"reasoning": {"effort": "none"}} if path == RESPONSES else {"reasoning_effort": "none"}
         asks = "input" if path == RESPONSES else "messages"
@@ -561,6 +604,20 @@ class Journal(EveryModel):
                     self.assertEqual(len(said(bare, f"other-{api}/1")), 1)
                     self.assertEqual(said(self.reply(front, model, path, thinks=False), "never/1"), [])   # it never had any
                     self.assertEqual(self.counts(front)["ours_without"], 0)
+
+    def test_a_reply_that_thought_only_blanks_had_none_to_lose(self):
+        """The same rule on both sides: sent back unchanged it is no reply of ours without its reasoning, and its blanks are in the prompt."""
+        for model in ("deepseek", "deepseek, written", "flash-next"):
+            front = self.fronts[model]
+            for path in (CHAT, MESSAGES, RESPONSES):
+                with self.subTest(model=model, path=path):
+                    turns = self.reply(front, model, path, thought="\n")
+                    held, asks = front.engine.last_prompt + front.engine.script, "input" if path == RESPONSES else "messages"
+                    _, _, said = front.post(path, {asks: [ASKED, *turns], "tools": TOOLS[path]}, f"blank-{path.split('/')[2]}/1")
+                    self.assertEqual(self.counts(front), {"replies": 1, "came": 0, "written": 0, "ours_without": 0})
+                    self.assertNotIn("of ours came back without", said)
+                    if model != "flash-next":                        # (its template trims them)
+                        self.assertEqual(front.engine.last_prompt[:len(held)], held)
 
     def test_a_reply_of_text_alone_is_not_seen(self):
         """It has no id of ours: the docs say so."""
@@ -687,14 +744,20 @@ class Unread(EveryModel):
             self.assertEqual(len(self.said(front, path, turns, "many/1")), 1)
 
     def test_nothing_is_said_of_a_reply_whose_reasoning_was_read(self):
-        ours = "strata.r1:" + base64.b64encode(b'{"text": "WHY"}').decode()
         for front in self.each():
             for path, turns in ((CHAT, [ASKED, {"role": "assistant", "content": "Said.", "reasoning": "WHY", "reasoning_details": [{"type": "reasoning.encrypted", "data": "x"}]}, ASKED]),
                                 (CHAT, [ASKED, {"role": "assistant", "content": "Said."}, ASKED]),
                                 (MESSAGES, [ASKED, {"role": "assistant", "content": [{"type": "redacted_thinking", "data": "x"}, {"type": "thinking", "thinking": "WHY"}, {"type": "text", "text": "Said."}]}, ASKED]),
-                                (RESPONSES, [ASKED, {"type": "reasoning", "summary": [], "encrypted_content": ours}, {"role": "assistant", "content": "Said."}, ASKED])):
+                                (RESPONSES, [ASKED, {"type": "reasoning", "summary": [], "encrypted_content": OURS}, {"role": "assistant", "content": "Said."}, ASKED])):
                 with self.subTest(path=path, turns=turns):
                     self.assertEqual(self.said(front, path, turns, "quiet/1"), [])
+
+    def test_blanks_beside_it_hide_nothing(self):
+        for front in self.each():
+            for path, turn in ((CHAT, {"role": "assistant", "content": "Said.", "reasoning_content": "\n", "reasoning_details": [{"type": "reasoning.encrypted", "data": "SECRET"}]}),
+                               (MESSAGES, {"role": "assistant", "content": [{"type": "thinking", "thinking": "\n"}, {"type": "redacted_thinking", "data": "SECRET"}, {"type": "text", "text": "Said."}]})):
+                with self.subTest(path=path):
+                    self.assertEqual(len(self.said(front, path, [ASKED, turn, ASKED], "blanks/1")), 1)
 
     def test_a_clients_name_is_its_address_and_program(self):
         for agent, name in ((None, "10.0.0.2"), ("", "10.0.0.2"), ("pi/1.4.0", "10.0.0.2 pi/1.4.0"), ("claude-cli/2.1.354 (external, cli)", "10.0.0.2 claude-cli/2.1.354"),
