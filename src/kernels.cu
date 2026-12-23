@@ -2519,15 +2519,26 @@ void l2_prefetch(const void* p, size_t bytes, void* st) {
 namespace fnx {
 namespace {
 // y[r] = x[r] / sqrt(mean(x[r]^2) + eps) * w, a block per row
-// row r takes the weight's row r % wrows
-__global__ void k_rms_norm_rows(const float* x, const float* w, float* y, int n, int wrows, float eps) {
+// row r takes the weight's row r % wrows. A thread's values all loaded at once: in a loop of a load and a store each, one
+// row of D took 11 us of every draft call
+constexpr int RN_THREADS = 1024, RN_EACH = (D + RN_THREADS - 1) / RN_THREADS;
+__global__ void __launch_bounds__(RN_THREADS) k_rms_norm_rows(const float* __restrict__ x, const float* __restrict__ w, float* __restrict__ y, int n,
+                                                              int wrows, float eps) {
     __shared__ float sh[32];
     const float* xr = x + (size_t) blockIdx.x * n;
     const float* wr = w + (size_t) (blockIdx.x % wrows) * n;
-    float s = 0.f;
-    for (int i = threadIdx.x; i < n; i += blockDim.x) s += xr[i] * xr[i];
+    float xv[RN_EACH], wv[RN_EACH], s = 0.f;
+#pragma unroll
+    for (int j = 0; j < RN_EACH; ++j) {
+        const int i = threadIdx.x + j * RN_THREADS;
+        xv[j] = i < n ? xr[i] : 0.f, wv[j] = i < n ? wr[i] : 0.f;
+    }
+#pragma unroll
+    for (int j = 0; j < RN_EACH; ++j) s += xv[j] * xv[j];
     const float r = rsqrtf(block_sum(s, sh) / (float) n + eps);
-    for (int i = threadIdx.x; i < n; i += blockDim.x) y[(size_t) blockIdx.x * n + i] = xr[i] * r * wr[i];
+#pragma unroll
+    for (int j = 0; j < RN_EACH; ++j)
+        if (const int i = threadIdx.x + j * RN_THREADS; i < n) y[(size_t) blockIdx.x * n + i] = xv[j] * r * wv[j];
 }
 // R[t][c][i] = h[t][c][i] + e[t][i]
 __global__ void k_add_streams(const float* h, const float* e, float* R) {
@@ -2538,11 +2549,12 @@ __global__ void k_add_streams(const float* h, const float* e, float* R) {
 }  // namespace
 
 void rms_norm_rows(const float* x, const float* w, float* y, int rows, int n, float eps, void* st) {
-    k_rms_norm_rows<<<rows, 1024, 0, (cudaStream_t) st>>>(x, w, y, n, 1, eps);
+    if (n > RN_EACH * RN_THREADS) throw std::runtime_error("rms_norm_rows: rows longer than D");
+    k_rms_norm_rows<<<rows, RN_THREADS, 0, (cudaStream_t) st>>>(x, w, y, n, 1, eps);
     ck_launch("rms_norm_rows");
 }
 void rms_norm_streams(const float* x, const float* w, float* y, int T, float eps, void* st) {
-    k_rms_norm_rows<<<HC * T, 1024, 0, (cudaStream_t) st>>>(x, w, y, N, HC, eps);
+    k_rms_norm_rows<<<HC * T, RN_THREADS, 0, (cudaStream_t) st>>>(x, w, y, N, HC, eps);
     ck_launch("rms_norm_streams");
 }
 void add_streams(const float* h, const float* e, float* R, int T, void* st) {
