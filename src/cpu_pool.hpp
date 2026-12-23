@@ -225,7 +225,8 @@ public:
     // published after the last sweep is never answered, and its card waits out its limit
     void stop();
     // answers every published, unanswered request with seq ^ MB_ABORT and `err` (the engine's own failure path); the
-    // thread keeps serving new ones
+    // thread keeps serving new ones: a request published after this was called is none of them, however late the thread
+    // gets to it
     void abort_pending(uint32_t err);
     void wake();   // ends a nap at once (the engine calls it as a request starts after an idle spell)
     // tests: hold the thread before its next poll, and let it go (a held service is a card's timeout)
@@ -262,6 +263,7 @@ private:
     std::vector<Box> box_;
     SvcOpts o_;
     std::vector<std::vector<uint32_t>> seen_;   // [box][slot]: the last request answered
+    std::vector<std::vector<uint32_t>> abort_at_;   // [box][slot], under mu_: the request that was there as abort_pending was called
     std::thread th_;
     std::atomic<bool> quit_{false}, hold_{false};
     std::atomic<int> abort_req_{0};
@@ -282,7 +284,8 @@ private:
     void loop();
     bool serve(int bi, int s, uint32_t seq);
     void answer_abort(int bi, int s, uint32_t seq, uint32_t err);
-    int abort_all(uint32_t err);   // the requests it answered
+    bool given_up(int bi, int s, uint32_t seq) const;   // by an abort_pending that the thread has not seen to yet
+    int abort_all(uint32_t err, const std::vector<std::vector<uint32_t>>* only = nullptr);   // only: these; the requests it answered
 };
 
 // ---------------------------------------------------------------- the kernels alone, for tools/cpu_pool_test.cpp

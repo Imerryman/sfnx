@@ -1777,6 +1777,24 @@ void test_mailbox(const Model& M, NumaArena& A, const std::vector<TB>& bs, const
         else if (!next_ok) fail(tag + ": abort_pending: the next call: " + why);
         else ok(tag + ": abort_pending: the pending call aborted, the next one served");
     }
+    {   // a call that comes after abort_pending, and before the service has got round to it: the pool is somebody else's until both are there
+        const TB& g = bs[0];
+        Mem mm(L.bytes());
+        const FakeDevice dev{L, mm.p};
+        MbService svc(pool, {{mm.p, L}}, so);
+        auto turn = pool.turn();
+        dev.publish(67, g.layer, g.T, g.xq.data(), g.ent.data(), (int) g.ent.size());
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        svc.abort_pending(MB_ERR_STOP);
+        dev.publish(68, g.layer, g.T, g.xq.data(), g.ent.data(), (int) g.ent.size());
+        turn.unlock();
+        uint32_t err = 0;
+        const FakeDevice::Wait w = dev.wait(67, 1000000000ull, now_ns, &err);
+        std::string why;
+        if (w != FakeDevice::ABORTED || err != MB_ERR_STOP) fail(tag + ": abort_pending with the pool taken: the pending call was not aborted");
+        else if (!answer_ok(dev, 68, M, A, g, want[0], why)) fail(tag + ": abort_pending: a call that came behind it: " + why);
+        else ok(tag + ": abort_pending: a call that came behind it is served");
+    }
 }
 
 // MB_ERR_POOL, the one refusal the request itself cannot cause: another thread holds run(). The service answers the
