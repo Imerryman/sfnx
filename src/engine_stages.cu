@@ -234,6 +234,7 @@ void Engine::window_errors(unsigned err, const char* what, const StageWin* w) {
     fault_ = std::string(what) + ": " + e;
     if (w && cb_[0]->win.lab) {   // for the lab in which a card comes late (serve/ds41/window_check.py): a card that has flagged this window may not lose that to one behind it
         std::string then, after;
+        stage_drain();
         for (int c = 0; c < NCARD; ++c) {
             unsigned now = 0;
             ck(cudaSetDevice(cb_[c]->dev), "set"), ck(cudaDeviceSynchronize(), "fault");
