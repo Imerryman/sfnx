@@ -103,19 +103,7 @@ void BatchDecoder::fit(const std::vector<BatchLane*>& lanes, const std::vector<i
     fit(lanes);
 }
 
-void BatchDecoder::fit(const std::vector<BatchLane*>& lanes) {
-    if ((int) lanes.size() > MAXT) throw std::runtime_error("batch decoder: more lanes than a window's rows");
-    for (;;) {
-        int rows = 0;
-        BatchLane* most = nullptr;
-        for (BatchLane* L : lanes) {
-            rows += L->rows();
-            if (!most || L->drafts.size() > most->drafts.size()) most = L;
-        }
-        if (rows <= MAXT) return;
-        most->cut(most->rows() - 1);
-    }
-}
+void BatchDecoder::fit(const std::vector<BatchLane*>& lanes) { cut_to_window(lanes, MAXT); }
 
 int BatchDecoder::draft_one(BatchLane& L, int T, bool from_main, int src_row, const std::vector<int>& toks, int pos0,
                             const std::vector<int>& pen_seq, Dist& q) {

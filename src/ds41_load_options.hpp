@@ -21,7 +21,7 @@ namespace fnx::ds41 {
 struct LoadOptions {
     bool cpu_pool = false, pipeline = false, pack8 = false, split = false, compact = false, drop_loaded = true;
     bool index_prefix = false, index_warp = false, attn_tree = false, score_grid = false;
-    int prompt_rows = MAXT, tile = 0, cut = L0_DEFAULT;
+    int prompt_rows = MAXT, tile = 0, cut = L0_DEFAULT, drafter = -1;   // drafter: DSpark's card
     long long headroom = 0, slab_mib = 0, pagecache_mib = 0, stage_threads = 0;
     std::string backing;
     AdaptOption adapt;
@@ -66,11 +66,13 @@ inline LoadOptions load_options(int prefix) {
     o.backing = backing ? backing : "ring";
     if (o.backing != "ring" && o.backing != "full" && o.backing != "sync") throw std::runtime_error("ds41: FNX_DS41_BACKING must be ring, full or sync");
     if (o.backing == "sync" && !prefix) throw std::runtime_error("ds41: FNX_DS41_BACKING=sync is the prefix checker's (host syncs cannot be captured)");
+    if (o.backing == "full" && !prefix && !o.cpu_pool) throw std::runtime_error("ds41: FNX_DS41_BACKING=full with FNX_DS41_COLD=copy is the prefix checker's (nobody looks at the cards' copy lists there: ring)");
     o.slab_mib = env_int("FNX_DS41_SLAB_MIB", 4096), o.pagecache_mib = env_int("FNX_DS41_PAGECACHE_MIB", 16384), o.stage_threads = env_int("FNX_DS41_STAGE_THREADS", 4);
     if (o.slab_mib < 0 || o.pagecache_mib < 0 || o.stage_threads < 1 || o.stage_threads > 64)
         throw std::runtime_error("ds41: FNX_DS41_SLAB_MIB and FNX_DS41_PAGECACHE_MIB must be >= 0, FNX_DS41_STAGE_THREADS 1..64");
     o.drop_loaded = env_int("FNX_DS41_DROP_LOADED", 1) != 0;
     if (prefix && (std::getenv("FNX_DSPARK") || std::getenv("FNX_DSPARK_DEVICE"))) throw std::runtime_error("ds41: the prefix checker has no DSpark source");
+    if (!prefix) o.drafter = dspark_owner(std::getenv("FNX_DSPARK_DEVICE"), std::getenv("FNX_DSPARK") != nullptr, NCARD, NCARD == 4 ? 0 : 4);
     if (!prefix) {   // the loader and the shared scheduler use exactly the same cut
         const auto& table = prompt_stage_table(o.pipeline);
         o.cut = prompt_stage_cut(table);

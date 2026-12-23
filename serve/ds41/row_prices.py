@@ -38,7 +38,8 @@ def fit(all_runs):
             for i in (0, 1):
                 for j in range(3): a[i][j] += d[i] * d[j]
     det = a[0][0] * a[1][1] - a[0][1] * a[1][0]
-    if a[1][1] < 1e-9 or abs(det) < 1e-9: low = high = a[0][2] / a[0][0]
+    if a[0][0] < 1e-9: low = high = a[1][2] / a[1][1]   # (nor with one that is not)
+    elif a[1][1] < 1e-9 or abs(det) < 1e-9: low = high = a[0][2] / a[0][0]
     else: low, high = (a[0][2] * a[1][1] - a[0][1] * a[1][2]) / det, (a[0][0] * a[1][2] - a[1][0] * a[0][2]) / det
     first = sum(n * (m[2] - low * m[0] - high * m[1]) for n, m in level) / sum(n for n, _ in level)
     return first, low, high
