@@ -114,21 +114,15 @@ through the model that many rows at a time, a layer at a time, one chunk on each
   time for the streams.
 - `FNX_DS41_BULK_BESIDE=8`: the streams' windows run between the read's layers instead, and the CPU takes the read's experts eight at a time so that a
   window waits for no more. The same bits whether anybody is there or not, other ones than without: a row's experts are added up in other pieces.
-- `FNX_DS41_BULK_APART=1` on top of it: experts on their way to the cards, the CPU's rows and the first stage's are waited for by the read's own
-  thread. Without it the cards' streams wait, and every window behind in them: 356 of the 513 ms of the first stage in a read of 180 rows. The same
-  bits.
 
   | a prompt of 191 tokens read beside streams that write, six cards, experts stay | one, code | one, prose | two, code |
   |---|---|---|---|
   | each alone | 0.92 s, 78 tok/s | 59 tok/s | 105 tok/s |
   | the streams stand still | 0.92 s, 0 | 0.92 s, 0 | |
   | `_BULK_BESIDE=8` | 1.96 s, 55 | 1.71 s, 38 | 2.07 s, 65 |
-  | ... and `_BULK_APART=1` | 2.00 s, 58 | 1.92 s, 41 | 2.29 s, 67 |
-  | ... and `_STAGE_QUEUE=1` | 2.02 s, 59 | 1.85 s, 41 | 2.86 s, 76 |
-  | ... and `_BULK_QUICK=7` | 1.98 s, 61 | 1.73 s, 41 | |
 
   Together they get 18 to 23% more done than one after the other, with two streams 4 to 7%, and with a prompt of 13,600 tokens nothing: both want the CPU and
-  its RAM. The last two settings give the streams more and the read less.
+  its RAM.
 - `FNX_DS41_BULK_BESIDE_FROM=N`: only beside a read with N rows to go or more; a shorter one has the cards to itself. In the table's last column the read takes 1.15 s
   longer, and the two streams get 0.13 s of writing more than if they had waited for it. So sharing is for long reads, beside which they would stand still for a minute.
   The same bits as without. Not measured with agents yet.
