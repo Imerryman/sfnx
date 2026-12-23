@@ -6,6 +6,7 @@
 #include "ds41_routed_tiles.hpp"
 #include "ds41_cold_alloc.hpp"
 #include "ds41_copy_list.hpp"
+#include "ds41_load_options.hpp"
 #include "ds41_index_warp.hpp"
 #include "ds41_index_prefix.hpp"
 #include "ds41_score_grid.hpp"
@@ -418,76 +419,33 @@ static void split_experts(Runtime& r) {
     std::fprintf(stderr, "ds41 experts: codes and scales in two planes\n");
 }
 std::shared_ptr<Runtime> make_runtime(const Gguf& g, int prefix) {
-    const char* cold = std::getenv("FNX_DS41_COLD");
-    const bool cpu_pool = pool_enabled();
-    // Also guard direct callers that supply an already constructed Gguf.
-    const bool staged_pool = staged_prompt_pool(cpu_pool, prefix);
-    const int prompt_rows = prompt_width_option(staged_pool);
-    const bool pipeline = prompt_pipeline_option(staged_pool);
-    const bool pack8 = pack8_option(cpu_pool && !prefix, std::getenv("FNX_DS41_PREFILL"));
-    const int tile = routed_tile_from_env(cpu_pool && !prefix);
-    const auto split = env_int("FNX_DS41_MX_SPLIT", 0);
-    if (split != 0 && split != 1) throw std::runtime_error("FNX_DS41_MX_SPLIT: 0 or 1");
-    const auto compact = env_int("FNX_DS41_COMPACT", 0), headroom = env_int("FNX_DS41_HEADROOM_MIB", 1024);
-    if (compact != 0 && compact != 1) throw std::runtime_error("FNX_DS41_COMPACT: 0 or 1");
-    if (headroom < 256 || headroom > 8192) throw std::runtime_error("FNX_DS41_HEADROOM_MIB: 256 to 8192");
-    if (const char* path = std::getenv("FNX_DS41_PREFILL"); compact && (!cpu_pool || prefix || (path && std::strcmp(path, "simple"))))
-        throw std::runtime_error("FNX_DS41_COMPACT=1 needs the full CPU pool Model and ordinary prefill");
-    // The older admission (FNX_TIER_ADMIT) copies the GGUF's blocks into a slot the kernels would read as planes.
-    if (split && (!cpu_pool || prefix || tile || tier_admit_option()))
-        throw std::runtime_error("FNX_DS41_MX_SPLIT=1 needs the full CPU pool Model, FNX_DS41_ROUTED_TILE=0 and FNX_TIER_ADMIT=0");
-    const auto adapt = adapt_option(staged_pool, split != 0, pack8);
-    const bool index_prefix = ds41_attn::index_prefix_option();
-    const bool index_warp = ds41_attn::index_warp_option();
-    const bool attn_tree = ds41_attn::attn_tree_option();
-    const bool score_grid = ds41_attn::score_grid_option(index_warp);
-    const auto staging = device_staging_plan(std::getenv("FNX_DS41_OMIT_DEVICE_STAGING"), cpu_pool && !prefix,
-                                             std::getenv("FNX_DS41_PREFILL"));
-    if (!cpu_pool && (!cold || std::string(cold)!="copy")) throw std::runtime_error("ds41: set FNX_DS41_COLD=copy or FNX_CPU_POOL=1");
+    const LoadOptions o = load_options(prefix);
+    const bool cpu_pool = o.cpu_pool, compact = o.compact;
+    const auto& adapt = o.adapt;
     auto r = std::make_shared<Runtime>();
-    const auto options = engram_options();
-    r->trace_engram = options.trace;
-    r->prompt_rows = prompt_rows;
-    r->bulk = bulk_option(staged_pool, compact != 0);
-    r->prompt_pipeline = pipeline;
-    r->routed_tile = tile;
-    r->mx_split = split != 0;
-    r->compact = compact != 0;
+    r->trace_engram = o.engram.trace;
+    r->prompt_rows = o.prompt_rows;
+    r->bulk = o.bulk;
+    r->prompt_pipeline = o.pipeline;
+    r->routed_tile = o.tile;
+    r->mx_split = o.split;
+    r->compact = compact;
     r->adapt = adapt;
-    r->index_warp = index_warp;
-    r->index_prefix = index_prefix;
-    r->score_grid = score_grid;
-    r->attn_tree = attn_tree;
-    if (attn_tree) std::fprintf(stderr, "ds41 attention: warp reduction of split dots\n");
-    if (score_grid) std::fprintf(stderr, "ds41 indexer: at most %d score blocks per query, mask suffix in parallel\n", ds41_attn::score_blocks);
-    if (index_prefix) std::fprintf(stderr, "ds41 indexer: trim masked suffix and emit full identity prefixes\n");
-    if (index_warp) std::fprintf(stderr, "ds41 indexer: one warp per score, four warps per block\n");
+    r->index_warp = o.index_warp;
+    r->index_prefix = o.index_prefix;
+    r->score_grid = o.score_grid;
+    r->attn_tree = o.attn_tree;
+    if (o.attn_tree) std::fprintf(stderr, "ds41 attention: warp reduction of split dots\n");
+    if (o.score_grid) std::fprintf(stderr, "ds41 indexer: at most %d score blocks per query, mask suffix in parallel\n", ds41_attn::score_blocks);
+    if (o.index_prefix) std::fprintf(stderr, "ds41 indexer: trim masked suffix and emit full identity prefixes\n");
+    if (o.index_warp) std::fprintf(stderr, "ds41 indexer: one warp per score, four warps per block\n");
     if (r->routed_tile) std::fprintf(stderr, "ds41 routed: target MXFP4 tile %d, full job retained\n", r->routed_tile);
-    const char* bm = std::getenv("FNX_DS41_BACKING"); const std::string mode = bm ? bm : "ring";
-    if (mode == "ring") r->mode = Backing::RING;
-    else if (mode == "full") r->mode = Backing::FULL;
-    else if (mode == "sync") {
-        if (!prefix) throw std::runtime_error("ds41: FNX_DS41_BACKING=sync is the prefix checker's (host syncs cannot be captured)");
-        r->mode = Backing::SYNC;
-    } else throw std::runtime_error("ds41: FNX_DS41_BACKING must be ring, full or sync");
+    r->mode = o.backing == "ring" ? Backing::RING : o.backing == "full" ? Backing::FULL : Backing::SYNC;
     r->bounded = r->mode == Backing::SYNC;
-    const long long slab_mib = env_int("FNX_DS41_SLAB_MIB", 4096), pc_mib = env_int("FNX_DS41_PAGECACHE_MIB", 16384);
-    const long long threads = env_int("FNX_DS41_STAGE_THREADS", 4);
-    if (slab_mib < 0 || pc_mib < 0 || threads < 1 || threads > 64)
-        throw std::runtime_error("ds41: FNX_DS41_SLAB_MIB and FNX_DS41_PAGECACHE_MIB must be >= 0, FNX_DS41_STAGE_THREADS 1..64");
-    const bool drop_loaded = env_int("FNX_DS41_DROP_LOADED", 1) != 0;
     r->donor = std::make_unique<Gguf>(paths(std::getenv("FNX_DS41_ENGRAM")));
     auto ml=layout_of(g), el=layout_of(*r->donor);
     const char* draft_path = std::getenv("FNX_DSPARK");
     const char* draft_device = std::getenv("FNX_DSPARK_DEVICE");
-    if (prefix && (draft_path || draft_device)) throw std::runtime_error("ds41: the prefix checker has no DSpark source");
-    // ds41 WP9d: the loader and shared scheduler use exactly the same cut.
-    int cut = L0_DEFAULT;
-    if (!prefix) {
-        const auto& table = prompt_stage_table(pipeline);
-        cut = prompt_stage_cut(table);
-        require_graph_room(graph_room(table, windows_at_once()), (adapt.swaps ? adapt.swaps + 2 : 0) * 10, headroom);   // (a slice of an expert is at most 10 MiB)
-    }
     const bool split_draft = draft_path && draft_split_option();
     if (split_draft && draft_device) throw std::runtime_error("ds41: FNX_DS41_DRAFT_SPLIT puts DSpark on every card of the last stage: no FNX_DSPARK_DEVICE");
     const int owner = split_draft ? (NCARD == 4 ? 0 : 4) : dspark_owner(draft_device, draft_path != nullptr, NCARD, NCARD == 4 ? 0 : 4);
@@ -501,10 +459,10 @@ std::shared_ptr<Runtime> make_runtime(const Gguf& g, int prefix) {
         r->draft_model = std::make_unique<Gguf>(draft_path);
         dl = layout_of(*r->draft_model);
     }
-    auto p=plan(ml,&el,r->draft_model?&dl:nullptr,stages_for(prefix?4:NCARD,cut),inventory);
+    auto p=plan(ml,&el,r->draft_model?&dl:nullptr,stages_for(prefix?4:NCARD,o.cut),inventory);
     if (prefix) p=prefix_plan(p,g,prefix,int(env_int("FNX_DS41_RANGE_CUT",0)),env_int("FNX_DS41_RANGE_ONE",0)!=0);
     if (NCARD == 8) {
-        reserve_eight(p, devices8, size_t(headroom) << 20);
+        reserve_eight(p, devices8, size_t(o.headroom) << 20);
     } else if (owner >= 0) {
         int visible = 0;
         check(cudaGetDeviceCount(&visible), "DSpark visible devices");
@@ -519,15 +477,15 @@ std::shared_ptr<Runtime> make_runtime(const Gguf& g, int prefix) {
         }
     }
     // Pinned mappings and graph executables consume VRAM outside the loader arena.
-    const size_t target_headroom = size_t(prefix ? 256 : headroom) << 20;
+    const size_t target_headroom = size_t(prefix ? 256 : o.headroom) << 20;
     if (NCARD != 8) for (auto& c : p.cards) {
         if (c.usable <= target_headroom) throw std::runtime_error("ds41: insufficient target headroom on logical CUDA " + std::to_string(c.dev));
         c.usable -= target_headroom;
     }
     r->plan=load_plan(p,ml,prefix?256:0,prefix?1:0,cpu_pool?pool_rank(p):std::vector<ExpertId>{},
-                      owner,owner>=0?dspark_scratch_bytes():0,staging,
+                      owner,owner>=0?dspark_scratch_bytes():0,o.staging,
                       !compact ? WindowNeed{} : [&, taps = owner >= 0](const CardPlan& c, const StagePlan& st) {
-                          return window_bytes(c, st, prompt_rows, load_context(), taps && st.head && c.dev == p.cards[st.card0].dev && c.dev != owner,
+                          return window_bytes(c, st, o.prompt_rows, load_context(), taps && st.head && c.dev == p.cards[st.card0].dev && c.dev != owner,
                                               bulk_bytes(r->bulk, c, st, load_context()));
                       }, split_draft ? DsStageSource::buffers_for(load_lanes(), p.stages.back().ncard) : 0);
     if (const auto& d = r->plan.draft; d.split())
@@ -537,11 +495,11 @@ std::shared_ptr<Runtime> make_runtime(const Gguf& g, int prefix) {
         std::fprintf(stderr, "ds41 DSpark plan: CUDA %d, taps CUDA %d, weights %zu B, buffers %zu B, graph/allocator allowance %zu B, reserve %zu B\n",
                      d.owner, d.tap_card, d.weights, d.buffers, DS_GRAPH_MARGIN, d.reserve());
     r->engram=std::make_unique<EngramView>(r->plan.model,g,r->donor.get());
-    if (const auto bytes = advise_engram(options, r->plan.model, *r->engram, *r->donor))
+    if (const auto bytes = advise_engram(o.engram, r->plan.model, *r->engram, *r->donor))
         std::fprintf(stderr, "ds41 Engram: MADV_RANDOM on %d donor tables, %zu interior bytes\n", EG_LAYERS, bytes);
-    r->engram_readers = make_engram_readers(options, g);
+    r->engram_readers = make_engram_readers(o.engram, g);
     if (r->engram_readers) {
-        std::fprintf(stderr, "ds41 Engram: %d readers including caller, mapped rows, cached token map\n", options.readers);
+        std::fprintf(stderr, "ds41 Engram: %d readers including caller, mapped rows, cached token map\n", o.engram.readers);
     }
     const auto& cards = r->plan.model.cards;
     const int n=int(cards.size());
@@ -551,10 +509,10 @@ std::shared_ptr<Runtime> make_runtime(const Gguf& g, int prefix) {
     // ring: the same number of entries on every card (every card misses the same experts), at least a layer's most
     // distinct misses, at most the cold set
     size_t per_slice=0; for (const auto& c:cards) per_slice+=c.expert;
-    size_t entries=std::max<size_t>(MAXT*TOPK,(size_t(slab_mib)*MiB)/per_slice);
+    size_t entries=std::max<size_t>(MAXT*TOPK,(size_t(o.slab_mib)*MiB)/per_slice);
     entries=std::min(entries,std::max<size_t>(nc,1));
-    if (r->mode==Backing::RING && size_t(slab_mib)*MiB<per_slice*std::min<size_t>(MAXT*TOPK,std::max<size_t>(nc,1)))
-        std::fprintf(stderr,"ds41: FNX_DS41_SLAB_MIB %lld is below a layer's misses; the slab holds %zu slices\n",slab_mib,entries);
+    if (r->mode==Backing::RING && size_t(o.slab_mib)*MiB<per_slice*std::min<size_t>(MAXT*TOPK,std::max<size_t>(nc,1)))
+        std::fprintf(stderr,"ds41: FNX_DS41_SLAB_MIB %lld is below a layer's misses; the slab holds %zu slices\n",o.slab_mib,entries);
     size_t total=0;
     for (int k=0;k<n;++k)
         total+=cards[k].expert*(r->mode==Backing::FULL?nc:r->mode==Backing::SYNC?size_t(MAXT*TOPK):entries);
@@ -565,11 +523,11 @@ std::shared_ptr<Runtime> make_runtime(const Gguf& g, int prefix) {
         throw std::runtime_error("ds41: pinned cold backing exceeds cgroup memory (FNX_DS41_BACKING=ring bounds it)");
     if (total+(size_t(3)<<30)>meminfo_kib("MemAvailable:")*1024)
         throw std::runtime_error("ds41: insufficient MemAvailable for pinned cold backing and 3 GiB reserve");
-    std::fprintf(stderr,"ds41: %s cold backing %zu MiB pinned (%zu cold slices a card), cgroup memory.max %s\n",mode.c_str(),total>>20,nc,s.c_str());
+    std::fprintf(stderr,"ds41: %s cold backing %zu MiB pinned (%zu cold slices a card), cgroup memory.max %s\n",o.backing.c_str(),total>>20,nc,s.c_str());
     if (cpu_pool) {
-        r->cpu_tier=pool_load(*r,g,pack8);
+        r->cpu_tier=pool_load(*r,g,o.pack8);
     } else if (r->mode==Backing::RING) {
-        r->stager=std::make_unique<ColdStager>(g,r->plan,int(entries),int(threads),size_t(pc_mib)*MiB);
+        r->stager=std::make_unique<ColdStager>(g,r->plan,int(entries),int(o.stage_threads),size_t(o.pagecache_mib)*MiB);
     } else for(int k=0;k<n;++k) {
         const auto& c=cards[k]; const size_t gu=2*size_t(c.fb1-c.fb0)*32*N/32*17;
         const size_t bytes=c.expert*(r->mode==Backing::SYNC?MAXT*TOPK:nc);
@@ -592,13 +550,13 @@ std::shared_ptr<Runtime> make_runtime(const Gguf& g, int prefix) {
     if (r->mx_split) split_experts(*r);
     if (r->adapt.swaps) adapt_load(*r);
     // Everything uploaded is in VRAM; what the run reads again (cold slices, embedding rows) faults back on demand.
-    if (drop_loaded) for(int sh=0;sh<g.shards();++sh){
+    if (o.drop_loaded) for(int sh=0;sh<g.shards();++sh){
         const int fd=::open(g.shard_path(sh).c_str(),O_RDONLY|O_CLOEXEC);
         if(fd>=0){drop_range(g,sh,fd,0,g.shard_size(sh));::close(fd);}
     }
     std::fprintf(stderr,"ds41: loaded with the cards' node %s for the load's page cache\n",
                  pref?("preferred (node "+std::to_string(*nodes.begin())+")").c_str():"not set (refused or cards on several nodes)");
-    print_budget(*r,g,!cpu_pool&&r->mode==Backing::RING?size_t(pc_mib)*MiB:0,drop_loaded,s);
+    print_budget(*r,g,!cpu_pool&&r->mode==Backing::RING?size_t(o.pagecache_mib)*MiB:0,o.drop_loaded,s);
     return r;
 }
 void engram_rows(const Runtime& r, const Gguf& g, int p0, int T, const std::function<int(int)>& tok, float* out) {
