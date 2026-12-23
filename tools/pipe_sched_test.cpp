@@ -387,6 +387,16 @@ int main() {
            fnx::card_has(3,27) || !fnx::card_has(4,27) || fnx::card_head(3) || !fnx::card_head(4))fail("ds41 4+2 card roles");
     }
 #endif
+    // FNX_STAGE_SLOTS as a service with stages may have left it in the environment: an engine of one stage loads all the same, with one window and one graph
+    // a size. (Read once a process: nothing above has asked for it.)
+    setenv("FNX_STAGE_SLOTS", "2", 1);
+    unsetenv("FNX_GRAPH_SLOTS");
+    try {
+        const bool on = fnx::staged();
+        if (fnx::windows_at_once() != (on ? 2 : 1) || fnx::graph_slots() != (on ? 3 : 1)) fail("the windows and graphs of a process that inherits FNX_STAGE_SLOTS=2");
+    } catch (const std::exception& e) {
+        fail(std::string("an engine that inherits FNX_STAGE_SLOTS=2: ") + e.what());
+    }
     table_tests();
     rule_tests();
     long windows = 0, clears = 0, drafts = 0, runs = 0;

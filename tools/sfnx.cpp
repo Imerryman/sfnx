@@ -440,7 +440,7 @@ struct Server {
     sfnx::ServeSched<fnx::BatchDecoder::Pending> pipe;
     std::vector<std::pair<int, fnx::Finish>> pipe_done;
 #if FNX_DS41
-    const bool pipe_on = fnx::ds41::server_pipe_option(pair_windows, fnx::nstages(), fnx::stage_slots());
+    const bool pipe_on = fnx::ds41::server_pipe_option(pair_windows, fnx::nstages(), fnx::windows_at_once());
 #else
     static constexpr bool pipe_on = false;
 #endif

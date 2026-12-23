@@ -111,7 +111,7 @@ Engine::Engine(Model& m,int max_ctx,int lanes):m_(m),max_ctx_(max_ctx){
         if(bulk_)bulk_->busy=busy_.get();
         busy_start();
     }
-    if(stage_slots()>0&&staged())stage_capture_rows();
+    if(staged())stage_capture_rows();
     for(auto* b:cb_){ck(cudaSetDevice(b->dev),"ds41 device");ck(cudaDeviceSynchronize(),"ds41 init sync");}
 }
 void Engine::clear_rings(){

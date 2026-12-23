@@ -200,14 +200,21 @@ inline int stage_slots() {
     return n;
 }
 
+// The windows that can be in flight at once in this process. Without stages nobody asks for FNX_STAGE_SLOTS: stage_slots() refuses more than one there, and a
+// service that has stages may have left it in the environment of one that has none.
+inline int windows_at_once() { return staged() ? stage_slots() : 1; }
+
 // The window graphs kept for each size: FNX_GRAPH_SLOTS, or else one, and with stages one more than the windows in flight. The cache (graph_pick) and
 // whoever counts what graphs take of a card ask here.
 constexpr int GRAPH_PLACES = 4;        // of a size, at most (CardBuf::GSLOTS)
 inline int graph_slots(bool staged, int windows) {
     const long long k = env_int("FNX_GRAPH_SLOTS", staged ? std::min(GRAPH_PLACES, windows + 1) : 1);
     if (k < 1 || k > GRAPH_PLACES) throw std::runtime_error("FNX_GRAPH_SLOTS: 1.." + std::to_string(GRAPH_PLACES) + ", got " + std::to_string(k));
+    if (!STAGES_IMPLEMENTED && k != 1)
+        throw std::runtime_error("FNX_GRAPH_SLOTS: more than one slot a size needs layers that read a slot's lane tables (Nano's, ds41's)");
     return (int) k;
 }
+inline int graph_slots() { return graph_slots(staged(), windows_at_once()); }   // this process's
 
 // a link from a stage to the next, in page-locked host memory every card maps: `slots` slots of rows_max rows of
 // row_bytes each, and per slot a flag word for each card of the sending stage (128 bytes apart). A window's rows go in
