@@ -4616,7 +4616,7 @@ def make_handler(svc: Service):
         def _responses_prepare(self, req, cancel=None):
             responses_api.check_request(req)
             past = self._past()
-            messages = responses_api.input_messages(req, past)
+            messages = responses_api.input_messages(req, past, svc.template.keeps_thoughts)
             tools, names, skipped = responses_api.request_tools(req)
             kw = responses_api.template_kwargs(req, {"reasoning_effort": svc.effort_default()}, svc.profile.minimal)
             try:

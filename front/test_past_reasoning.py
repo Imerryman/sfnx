@@ -335,13 +335,24 @@ class SplitReply(EveryModel):
             self.assertLess(text.index("WHY one"), text.index("go on"))
             self.assertLess(text.index("go on"), text.index("WHY two"))
 
-    def test_thinking_at_the_very_end_is_left_out_and_said(self):
-        """No template goes on inside a thought: the model answers the last question anew."""
-        for front in self.each():
-            want = front.prompt(RESPONSES, [ASKED])
-            _, _, said = front.post(RESPONSES, {"input": [ASKED, self.thought("WHY")], "tools": TOOLS[RESPONSES]}, "ends/1")
-            self.assertEqual(front.engine.last_prompt, want)
-            self.assertIn("(nothing behind it at the end of the input; 127.0.0.1 ends/1)", said)
+    def test_a_cut_turn_at_the_end_of_the_input(self):
+        """DeepSeek's stays, as chat and messages have it; for the others the last question is answered anew, as it was, and that is said."""
+        for model, front in self.fronts.items():
+            for path in (CHAT, MESSAGES, RESPONSES):
+                with self.subTest(model=model, path=path):
+                    turn = {CHAT: {"role": "assistant", "content": "", "reasoning_content": "WHY"}, RESPONSES: self.thought("WHY"),
+                            MESSAGES: {"role": "assistant", "content": [{"type": "thinking", "thinking": "WHY", "signature": ""}]}}[path]
+                    want = front.prompt(CHAT, [ASKED, {"role": "assistant", "content": "", "reasoning_content": "WHY"}])
+                    alone = front.prompt(CHAT, [ASKED])
+                    asks = "input" if path == RESPONSES else "messages"
+                    _, _, said = front.post(path, {asks: [ASKED, turn], "tools": TOOLS[path]}, "ends/1")
+                    ids, counts = front.engine.last_prompt, front.svc.request_records()[0]["past_reasoning"]
+                    goes = path == RESPONSES and not model.startswith("deepseek")
+                    self.assertEqual(ids, alone if goes else want)
+                    self.assertEqual((counts["came"], counts["written"]), (1, int(not goes)))
+                    self.assertEqual("(alone at the end of the input; 127.0.0.1 ends/1)" in said, goes)
+            if model.startswith("deepseek"):
+                self.assertTrue(front.engine.tok.decode(want).endswith("<｜User｜>asked<｜Assistant｜><think>WHY</think><｜end▁of▁sentence｜>"))
 
 
 class Keep(EveryModel):

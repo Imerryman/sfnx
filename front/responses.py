@@ -132,8 +132,9 @@ def _tool_output(item, param):
     return out if isinstance(out, str) else _content(out, param + ".output")
 
 
-def input_messages(req: dict, past: past_reasoning.Past | None = None) -> list[dict]:
-    """`instructions` + `input` -> the chat template's messages.  `past`: gets what the earlier replies came back with."""
+def input_messages(req: dict, past: past_reasoning.Past | None = None, thoughts: bool = False) -> list[dict]:
+    """`instructions` + `input` -> the chat template's messages.  `past`: gets what the earlier replies came back with.
+    `thoughts`: the loaded template's keeps_thoughts, for a turn that was cut while it thought and is the input's last."""
     messages = []
     instructions = req.get("instructions")
     if instructions not in (None, ""):
@@ -203,11 +204,12 @@ def input_messages(req: dict, past: past_reasoning.Past | None = None) -> list[d
         else:
             raise ResponsesError(f"input items of type {kind!r} are not supported", param + ".type",
                                  "unsupported_parameter")
-    if open_turn is not None and open_turn.keys() == {"role", "content", "reasoning_content"} and not open_turn["content"]:
-        messages.pop()                               # thinking and nothing behind it: the model begins its turn anew
-        past_reasoning.nothing_in(["nothing behind it at the end of the input"], past)
     if past is not None:
         past.saw(messages, "_call_id")
+    if not thoughts and open_turn is not None and not open_turn["content"] and not open_turn.get("tool_calls") \
+            and open_turn.get("reasoning_content"):
+        messages.pop()                               # as ever for the other models: the last question is answered anew
+        past_reasoning.nothing_in(["alone at the end of the input"], past)
     _order_tool_results(messages)
     # leading system/developer messages (Codex: instructions, then its developer message) become one system message
     # at the start; later ones become user messages in place, as on the chat path
