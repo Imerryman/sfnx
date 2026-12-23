@@ -100,7 +100,8 @@ struct BatchLane {
     std::vector<int> ctx,drafts;
     int rows() const { return 1+drafts.size(); }
     void cut(int n) { if ((int)drafts.size()>=n) drafts.resize(n-1); }
-    void start(int i,const Sampling&,const std::mt19937_64&,std::vector<int> v) { lane=i; ctx=std::move(v); }
+    static inline std::function<void()> starting;
+    void start(int i,const Sampling&,const std::mt19937_64&,std::vector<int> v) { if(starting) starting(); lane=i; ctx=std::move(v); }
 };
 struct BatchDecoder {
     Engine& e;
