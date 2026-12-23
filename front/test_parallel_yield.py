@@ -635,8 +635,15 @@ class EnoughThinking(tp.FakeEngineCase):
     """A request that reaches its thinking budget in a slot goes on with a prompt of its own. The engine is past the budget by then: the prompt has to have
     what it wrote there, for the lane has it too, and a lane does not go back."""
 
-    def ask(self, text, budget):
-        body = {"messages": [{"role": "user", "content": text}], "max_tokens": 2000, "reasoning_effort": "high", "reasoning_budget_tokens": budget}
+    def start(self, *a, **k):
+        super().start(*a, **k)
+        self.svc.hands_over = True              # as with DeepSeek's template
+
+    def logged(self):
+        return [x.split() for x in self.log.read_text().splitlines()]
+
+    def ask(self, text, budget, max_tokens=2000):
+        body = {"messages": [{"role": "user", "content": text}], "max_tokens": max_tokens, "reasoning_effort": "high", "reasoning_budget_tokens": budget}
         req = urllib.request.Request(self.base + "/v1/chat/completions", data=json.dumps(body).encode(), headers={"Content-Type": "application/json"})
         with urllib.request.urlopen(req, timeout=60) as r:
             return json.loads(r.read().decode())["choices"][0]["message"]
@@ -645,7 +652,7 @@ class EnoughThinking(tp.FakeEngineCase):
         self.start(2, more=["--nosolo", "--log-done"])
         said = self.ask("LONGREPLY please", 10)
         self.assertEqual(said["content"], "ok, " + "la " * 15 + "done.")
-        log = [x.split() for x in self.log.read_text().splitlines()]
+        log = self.logged()
         prompts = [int(x[2]) for x in log if x[0] == "BGEN"]
         written = next(int(x[2]) for x in log if x[0] == "BDONE")
         wrap = len(self.svc.tok.encode(self.svc.profile.wrap_up, parse_special=True))
@@ -663,15 +670,72 @@ class EnoughThinking(tp.FakeEngineCase):
     def test_a_stream_told_that_it_is_enough(self):
         """What it gives then is what its slot holds, but for the last token, which no window has taken in yet."""
         self.start(2, more=["--nosolo"])
-        prompt, got = list(b"LONGREPLY and more"), []
-        stream = self.engine.generate(prompt, 60, {}, threading.Event())
+        prompt, got, mine = list(b"LONGREPLY and more"), [], threading.Event()
+        stream = self.engine.generate(prompt, 60, {}, mine)
         while len(got) < 10:
             if (t := next(stream)) is not None: got.append(t)
         late = [t for t in rest_of(stream) if t is not None]
         self.assertTrue(late)
         self.assertLess(len(late), 6)
-        self.assertIn((prompt + got + late)[:-1], self.engine.slot_held)
-        self.assertFalse(any(self.engine.slot_busy))
+        slot = self.engine.slot_held.index((prompt + got + late)[:-1])
+        self.assertEqual([k for k, busy in enumerate(self.engine.slot_busy) if busy], [slot], "kept for its next prompt")
+        self.engine.let_go(threading.Event())                            # (somebody else's end)
+        self.assertTrue(self.engine.slot_busy[slot])
+        self.engine.let_go(mine)
+        self.assertEqual((any(self.engine.slot_busy), self.engine.slot_owed, self.engine.slot_kept), (False, {}, {}))
+
+    def test_another_one_waits_for_a_slot(self):
+        """Between the two prompts the slot is nobody else's. One that waits for a slot could have it, and then the whole prompt is read again elsewhere."""
+        self.start(2, more=["--nosolo", "--log-done", "--held", "400"])      # (no read is long enough to give way)
+        encode, wrap_up = self.svc.tok.encode, self.svc.profile.wrap_up
+
+        def slowly(text, **k):
+            if text == wrap_up:
+                time.sleep(0.5)
+            return encode(text, **k)
+        with mock.patch.object(self.svc.tok, "encode", slowly):
+            threads = [threading.Thread(target=self.ask, args=("LONGREPLY please", 20)), threading.Thread(target=self.chat, args=("TAG=b please", 200)),
+                       threading.Thread(target=self.chat, args=("short",))]
+            for t in threads:
+                t.start()
+                time.sleep(0.1)
+            for t in threads:
+                t.join(30)
+        log = self.logged()
+        admitted = [(x[1], int(x[2])) for x in log if x[0] == "BGEN"]
+        written = next(int(x[2]) for x in log if x[0] == "BDONE")
+        self.assertEqual(len(admitted), 4, log)
+        self.assertEqual(admitted[2], (admitted[0][0], admitted[0][1] + written + len(encode(wrap_up, parse_special=True))), log)
+        self.assertEqual((any(self.engine.slot_busy), self.engine.slot_owed, self.engine.slot_kept), (False, {}, {}))
+
+    def test_a_reply_that_ends_there(self):
+        """No room for the closing words: the request is over, and the slot that waited for its next prompt is free."""
+        self.start(2, more=["--nosolo", "--log-done"])
+        self.assertGreater(len(self.svc.tok.encode(self.svc.profile.wrap_up, parse_special=True)), 30)
+        self.assertFalse(self.ask("LONGREPLY please", 10, max_tokens=40)["content"])
+        self.assertEqual([x[0] for x in self.logged()][:2], ["BGEN", "BDONE"])
+        self.assertEqual((any(self.engine.slot_busy), self.engine.slot_owed, self.engine.slot_kept), (False, {}, {}))
+
+    def test_a_slot_is_not_kept_for_ever(self):
+        self.start(2, more=["--nosolo"])
+        e, whose = self.engine, threading.Event()
+        with e.slot_cv:
+            e.slot_busy[:], e.slot_claims = [True, True], {0, 1}
+            e.slot_owed[0], e.slot_kept[0] = whose, (whose, time.monotonic())
+            e._reap_orphan_slots()
+            self.assertTrue(e.slot_busy[0])
+            e.slot_kept[0] = (whose, time.monotonic() - e.KEPT_S)
+            e._reap_orphan_slots()
+        self.assertEqual((e.slot_busy, e.slot_claims, e.slot_owed, e.slot_kept), ([False, True], {1}, {}, {}))
+        self.assertIsNone(e._kept_for(whose))
+
+    def test_with_any_other_model_the_stream_ends_there(self):
+        """What the engine wrote past the budget is dropped, and the slot is anybody's: as ever, for nothing else was looked at with them."""
+        tp.FakeEngineCase.start(self, 2, more=["--nosolo", "--log-done"])
+        self.assertFalse(self.svc.hands_over)
+        self.assertEqual(self.ask("LONGREPLY please", 10)["content"], "ok, " + "la " * 15 + "done.")
+        prompts = [int(x[2]) for x in self.logged() if x[0] == "BGEN"]
+        self.assertEqual(prompts, [prompts[0], prompts[0] + 10 + len(self.svc.tok.encode(self.svc.profile.wrap_up, parse_special=True))])
 
 
 if __name__ == "__main__":

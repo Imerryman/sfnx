@@ -26,7 +26,8 @@ inline int lane_to_read_in(const std::vector<LaneOffer>& slots, int own) {
     }
     return best;
 }
-// A lane that its slot's last request comes back for: it gave way (BYIELD). Until its next prompt is there, or until one more BSTOP says that it has gone: cancelled, failed or at its end. stops: how many the slot has had.
+// A lane that its slot's last request comes back for: it gave way (BYIELD), or ended to go on there with more of its own (BSTOP <slot> keep). Until its next prompt
+// is there, or until one more BSTOP says that it has gone: cancelled, failed or at its end. stops: how many the slot has had.
 class Owed {
     long at_ = -1;
 public:
