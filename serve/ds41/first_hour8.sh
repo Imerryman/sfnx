@@ -20,6 +20,8 @@
 #                                                          its pages: the fewest free, who was parked, paused or waited for one (14 min)
 #   first_hour8.sh placement BUILD8 CUT [START...]         placement8.sh, a load a start: today, half, half, today (8 min each); after two it says what they differ by. Under 1% in every kind
 #                                                          of text: that is enough
+#   first_hour8.sh serve BUILD8 CUT [VAR=...]              the served profile on this box's 127.0.0.1:8097 for somebody else's clients (relay.py), 90 minutes or until runs/TIME-serve8/enough
+#                                                          is there; POOL=, MINUTES=, SHARE_FROM= (256 or 1,024, what the arms say; "plain": the plain engine)
 #   first_hour8.sh picks BUILD8 CUT                        the experts one and two agents and the captured sessions pick, for a better placement (20 min; its speed does not count)
 #
 # cards: eight V100s, on each socket two of 32 GB and two of 16; all of a card's memory behind BAR1, ECC on and nothing counted, no page waiting to
@@ -158,6 +160,9 @@ case ${1:-} in
     candidate) held "candidate8-${3:-22}" "$2" 3000 candidate.sh "${3:-22}" "LABEL=eight" "POOL=786432" $short "${@:4}";;
     arms) arms "${@:2}";;
     room) room "${@:2}";;
+    serve) if [[ ${SHARE_FROM:-1024} == plain ]]; then how=("CFG=giveway_new_tokens=false giveway_times=2" "SET=FNX_DS41_POOL_POSITIONS=${POOL:-786432}")
+           else how=($served FNX_DS41_BULK_BESIDE=8 "FNX_DS41_BULK_BESIDE_FROM=${SHARE_FROM:-1024}" "$fast FNX_DS41_POOL_POSITIONS=${POOL:-786432}" $short); fi
+        SIDE="$here/relay.py" YIELD='' held serve8 "$2" "$((60 * ${MINUTES:-90} + 1500))" polyglot.sh "$3" "STEP_LIMIT=$((60 * ${MINUTES:-90} + 600))" "${how[@]}" "${@:4}";;
     placement) placement "${@:2}";;
     picks) held picks8 "$2" 2400 candidate.sh "${3:-22}" LABEL=picks POOL=786432 "PHASES=open-a one-a open-b one-b two" FNX_DS41_ROUTE_LOG=/out/routes.txt $short "${@:4}" && bash "$here/squeeze_log.sh" "$(ls -td "$BASE"/runs/*-picks8 | head -1)/routes.txt";;
     *) sed -n '2,/^set -uo/p' "$0" | grep "^#"; exit 2;;
