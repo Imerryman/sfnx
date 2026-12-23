@@ -77,12 +77,6 @@ def lab():   # fnx_run MODEL lanes_decode block N RUN...
                   f"ring tags begun again {int(bool(now.get('FNX_DS41_RING_TAGS')))} times", flush=True)
             if now.get("FNX_BDECODE_IDS") == "1":
                 for i, p in enumerate(lanes): print(f"lanes_decode ids lane={i}:" + "".join(f" {(sum(map(ord, p)) * 7 + k * 31) % 1000}" for k in range(n)), flush=True)
-                if now.get("FNX_DS41_DRAFT_SHADOW"):   # kept_drafts.py's: two drafts a request, both right
-                    with open(now["FNX_DS41_DRAFT_SHADOW"], "a") as t:
-                        print("# a rehearsal", file=t)
-                        for i, p in enumerate(lanes):
-                            text = [(sum(map(ord, p)) * 7 + k * 31) % 1000 for k in range(n)]
-                            for k in range(0, n - 6, 6): print(i, 100 + k, text[k], *(x for t5 in (text[k + 1:k + 6],) * 2 for tok in t5 for x in (tok, 0.9)), file=t)
             if now.get("FNX_BDECODE_LEAVE_MIB"): print(f"lanes_decode {run}: 0 buffers and graphs made on the full cards, 1000 before, 16 MiB free after it", flush=True)
     settings(seen)
 

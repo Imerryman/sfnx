@@ -421,7 +421,7 @@ DeepSeek's speed settings, what they need and what they measured: [ds41-speed.md
 `_SHARED_PCT`, `_AT_ONCE`, `_BESIDE`); `_POOL_POSITIONS`; several streams `_SERVER_PIPE`, `_SERVER_SLOTS`, `_GRAPH_BY_ROWS`, `_NEXT_FIRST`, `_FETCH`;
 `_HOST_CPUS`; `_RESERVE_MIB`. For measuring and testing: `_BUSY`, `_GRAPH_LIMIT`, `_RING_TAGS`, `_BULK_TIMING`, `_BULK_AGAINST`, `_BULK_SUM32`, `_BULK_ATTN`,
 and the lab's `FNX_BDECODE_LEAVE_MIB=N`: a run on cards with N MiB left.
-For an agent's turns: `_BULK_QUICK`, `_BULK_CPU_US`, `_PROMPT_KEPT`, `_DRAFT_FIRST`, `_DRAFT_SPLIT`; `_BULK_PICKS` writes a read's picks to a file. And for
+For an agent's turns: `_BULK_QUICK`, `_BULK_CPU_US`, `_PROMPT_KEPT`, `_DRAFT_FIRST`; `_BULK_PICKS` writes a read's picks to a file. And for
 any model `FNX_PROMPT_CHECKPOINT=1`, with which the log says for every prompt how much of it the conversation cache held (`FNX_CACHE_TRACE=1`: that alone),
 and `FNX_SHARED_CHECKPOINT=1` (`docs/ds41-speed.md`).
 

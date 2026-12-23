@@ -14,18 +14,7 @@ inline int draft_fast_option() {
     if (v < 0 || v > 2) throw std::runtime_error("FNX_DS41_DRAFT_FAST: 0, 1 or 2");
     return int(v);
 }
-// What windows and lanes see of the drafter on a card: the lanes' rings there, and the seeds a window's rows leave in them
-class DsSeeds {
-public:
-    virtual ~DsSeeds() = default;
-    virtual void seed_from_trunk(int rows, const float* taps, const DsSeedRow* rows_at) = 0;
-    virtual void join_seed() {}   // the head stream after the seed: once its own work for the window is queued
-    virtual void reset(int lane, cudaStream_t owner_stream) = 0;
-    virtual std::pair<char*, size_t> lane_state(int lane) const = 0;
-    float *taps = nullptr, *tap = nullptr;   // where a window leaves its rows' three stream means, and one layer's on the way
-    DsSeedRow* seed_rows = nullptr;
-};
-class DsBlockSource : public BlockSource, public DsSeeds {
+class DsBlockSource : public BlockSource {
 public:
     DsBlockSource(const Gguf& ds, const Gguf& main, const DraftPlacement&, int lanes, cudaStream_t stream, bool mx_split = false);
     DsBlockSource(const DsparkW& weights, int device, int lanes, cudaStream_t stream);
@@ -36,12 +25,14 @@ public:
     void record() override;
     void seed(int T); // taps/seed_rows already filled on stream
     void attach_taps(int device, cudaStream_t stream);
-    void seed_from_trunk(int rows, const float*, const DsSeedRow*) override;
-    void join_seed() override;
+    void seed_from_trunk(int rows, const float*, const DsSeedRow*);
+    void join_seed();   // the head stream after the seed: once its own work for the window is queued
+    float *taps=nullptr, *tap=nullptr;
+    DsSeedRow* seed_rows=nullptr;
     DsLane* lanes=nullptr;
     ds41_attn::Window* rings=nullptr;
-    void reset(int lane, cudaStream_t owner_stream) override;
-    std::pair<char*, size_t> lane_state(int lane) const override;
+    void reset(int lane, cudaStream_t owner_stream);
+    std::pair<char*, size_t> lane_state(int lane) const;
 private:
     int device_, nlanes_;
     const int fast_ = draft_fast_option();

@@ -52,7 +52,7 @@ __device__ __forceinline__ int key_index(unsigned long long k) { return (int) (0
 // a pass's rows: each lane's block [anchor, noise x 4], the Q8_0 embedding row of each (the trunk's token_embd), each
 // block's row descriptors (qrow: the row's own position p + 1 + i, for its rope, its K/V and its output; arow: the lane's
 // main position p, the window the rows attend to with the block ahead of it), and each lane's first Markov token
-__global__ void k_ds_rows(const DsLane* lanes, const DsReq* reqs, Row* qrow, Row* arow, float* emb, const uint8_t* embd, bool by_lane, int* tok) {
+__global__ void k_ds_rows(const DsLane* lanes, const DsReq* reqs, Row* qrow, Row* arow, float* emb, const uint8_t* embd, int* tok) {
     const int t = blockIdx.x, l = t / DS_BLOCK, i = t % DS_BLOCK;
     const DsReq rq = reqs[l];
     const int token = i == 0 ? min(max(rq.anchor, 0), VOCAB - 1) : DS_NOISE;
@@ -66,7 +66,7 @@ __global__ void k_ds_rows(const DsLane* lanes, const DsReq* reqs, Row* qrow, Row
         arow[b * DS_ROWS + t] = r;
     }
     if (i == 0 && threadIdx.x == 0) tok[l] = token;
-    const uint8_t* row = embd + (size_t) (by_lane ? (i == 0 ? l + 1 : 0) : token) * (N / 32) * 34;   // Q8_0: f16 d, then 32 int8, a block of 32
+    const uint8_t* row = embd + (size_t) token * (N / 32) * 34;   // Q8_0: f16 d, then 32 int8, a block of 32
     for (int e = threadIdx.x; e < N; e += blockDim.x) {
         const uint8_t* blk = row + (size_t) (e / 32) * 34;
         const uint16_t dh = (uint16_t) (blk[0] | (blk[1] << 8));
@@ -161,41 +161,10 @@ __global__ void __launch_bounds__(256) k_ds_markov(const uint16_t* w1, const uin
     }
 }
 
-// a lane's best key of step i over every card of a split head (DsMeet): two words a key, each beside its tag, as the ring's (ds41_ring.cuh)
-__device__ unsigned long long meet(const DsMeet& m, const unsigned* pass, int i, int l, unsigned long long b) {
-    const unsigned tag = *pass * 8u + (unsigned) i + 1u;
-    const size_t at = (size_t) (i * DS_LANES + l) * RING_PEERS * 2;
-    const unsigned long long t = (unsigned long long) tag << 32;
-    for (int k = 1; k < m.count; ++k) {
-        volatile unsigned long long* p = m.box[(m.card + k) % m.count] + at + m.card * 2;
-        p[0] = t | (b >> 32);
-        p[1] = t | (b & 0xffffffffull);
-    }
-    unsigned long long start;
-    asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(start));
-    for (int k = 1; k < m.count; ++k) {
-        const volatile unsigned long long* p = m.box[m.card] + at + ((m.card + k) % m.count) * 2;
-        for (;;) {
-            const unsigned long long hi = p[0], lo = p[1];
-            if ((unsigned) (hi >> 32) == tag && (unsigned) (lo >> 32) == tag) {
-                b = max(b, hi << 32 | (lo & 0xffffffffull));
-                break;
-            }
-            unsigned long long now;
-            asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(now));
-            if (now - start > 10000000000ull) {
-                atomicOr(m.err, 1u);
-                return b;
-            }
-        }
-    }
-    return b;
-}
-
-// a warp a lane: the step's token over the blocks' bests (and the other cards'), the confidence logit of the row (its h part, then
+// a warp a lane: the step's token over the blocks' bests, the confidence logit of the row (its h part, then
 // conf[N:] . W_m1[o_i] with o_i the token before this step), and the lane's token for the next step
 __global__ void k_ds_pick(const unsigned long long* best, const uint16_t* w1, const float* conf, const float* conf_h, int i, int* tok,
-                          int* drafts, float* confo, DsMeet m, const unsigned* pass) {
+                          int* drafts, float* confo) {
     const int l = blockIdx.x, lane = threadIdx.x;
     unsigned long long b = 0ull;
     for (int k = lane; k < DS_MK_BLOCKS; k += 32) b = max(b, best[(size_t) l * DS_MK_BLOCKS + k]);
@@ -206,7 +175,6 @@ __global__ void k_ds_pick(const unsigned long long* best, const uint16_t* w1, co
     for (int r = lane; r < DS_MARKOV; r += 32) c += conf[N + r] * bf16f(w1[(size_t) cur * DS_MARKOV + r]);
     c = wsum(c);
     if (lane == 0) {
-        if (m.count > 1) b = meet(m, pass, i, l, b);
         const int v = key_index(b);
         drafts[l * DS_BLOCK + i] = v;
         confo[l * DS_BLOCK + i] = conf_h[l * DS_BLOCK + i] + c;
@@ -270,10 +238,10 @@ template <class F> void scratch_walk(int nv, F f) {
 void need_lanes(int L, const char* who) {
     need(L >= 1 && L <= DS_LANES, std::string(who) + ": " + std::to_string(L) + " lanes (1.." + std::to_string(DS_LANES) + ")");
 }
-void need_weights(const DsparkW& w, const char* who) {
-    const bool whole = w.ffs == FF && w.groups == NGRP && w.v0 == 0 && w.v1 == VOCAB;
-    need(whole ? w.ring.count < 2 && w.meet.count < 2 : w.ring.count > 1 && w.meet.count == w.ring.count && w.pass && w.meet.err,
-         std::string(who) + ": all of DSpark on the card, or a part and the way to the other cards");
+void need_whole(const DsparkW& w, const char* who) {
+    // WP11a runs the draft whole on one card; the split over a stage's cards (attention groups, FF slices, the
+    // vocabulary) and the sums between them are WP11b's
+    need(w.ffs == FF && w.v0 == 0 && w.v1 == VOCAB, std::string(who) + ": DSpark whole on the card (its split across a stage is WP11b's)");
     need(w.embd && w.markov_w1 && w.markov_w2 && w.conf && w.out_norm && w.enc_norm && w.head.q && w.fc.q, std::string(who) + ": its weights");
 }
 
@@ -311,7 +279,7 @@ void dspark_prepare(const DsScratch& s) {
 void dspark_seed(const DsparkW& w, const DsLane* lanes, const DsSeedRow* rows, int T, const float* taps, const DsScratch& s, cudaStream_t st) {
     need(T >= 1 && T <= DS_SEED_ROWS, "dspark_seed: " + std::to_string(T) + " rows (1.." + std::to_string(DS_SEED_ROWS) + ")");
     need(lanes && rows && taps, "dspark_seed: its arguments");
-    need_weights(w, "dspark_seed");
+    need_whole(w, "dspark_seed");
     k_ds_seed_rows<<<1, DS_SEED_ROWS, 0, st>>>(lanes, rows, T, s.srow);
     ck("seed rows");
     quantize_rows(taps, DS_TAP_W, DS_TAP_W, s.tq, nullptr, nullptr, T, st);
@@ -328,9 +296,9 @@ void dspark_seed(const DsparkW& w, const DsLane* lanes, const DsSeedRow* rows, i
 void dspark_rows(const DsparkW& w, const DsLane* lanes, const DsReq* reqs, int L, const DsScratch& s, cudaStream_t st) {
     need_lanes(L, "dspark_rows");
     need(lanes && reqs, "dspark_rows: lanes and requests");
-    need_weights(w, "dspark_rows");
+    need_whole(w, "dspark_rows");
     const int T = L * DS_BLOCK;
-    k_ds_rows<<<T, 256, 0, st>>>(lanes, reqs, s.qrow, s.arow, s.emb, static_cast<const uint8_t*>(w.embd), w.embd_by_lane, s.tok);
+    k_ds_rows<<<T, 256, 0, st>>>(lanes, reqs, s.qrow, s.arow, s.emb, static_cast<const uint8_t*>(w.embd), s.tok);
     ck("rows");
     hc_init(s.emb, s.R, s.mix, T, st);
 }
@@ -338,7 +306,7 @@ void dspark_rows(const DsparkW& w, const DsLane* lanes, const DsReq* reqs, int L
 void dspark_attention(const DsparkW& w, int b, int L, const DsScratch& s, cudaStream_t st) {
     need_lanes(L, "dspark_attention");
     need(b >= 0 && b < DS_BLOCKS, "dspark_attention: block " + std::to_string(b));
-    const int T = L * DS_BLOCK, G = w.groups, cols = G * (NQH * HD / NGRP);
+    const int T = L * DS_BLOCK;
     const DsBlockW& B = w.blk[b];
     const Row* qr = s.qrow + b * DS_ROWS;
     const Row* ar = s.arow + b * DS_ROWS;
@@ -355,18 +323,18 @@ void dspark_attention(const DsparkW& w, int b, int L, const DsScratch& s, cudaSt
     dense(B.q_a, N, QLR, 1, s.xq, N / 32, s.qr, QLR, T, st);
     ds41_attn::rms(s.qr, B.q_a_norm, QLR, T, w.eps, st);
     quantize_rows(s.qr, QLR, QLR, s.qrq, nullptr, nullptr, T, st);
-    dense(B.q_b, QLR, cols, 1, s.qrq, QLR / 32, s.q, cols, T, st);
-    ds41_attn::rope(s.q, qr, HD, G * GRP_H, T, false, false, st);
+    dense(B.q_b, QLR, NQH * HD, 1, s.qrq, QLR / 32, s.q, NQH * HD, T, st);
+    ds41_attn::rope(s.q, qr, HD, NQH, T, false, false, st);
     dense(B.kv, N, HD, 1, s.xq, N / 32, s.kv, HD, T, st);
     ds41_attn::rms(s.kv, B.kv_norm, HD, T, w.eps, st);
     ds41_attn::window_store(s.kv, qr, DS_RING, T, false, st);
-    ds41_attn::attention_window(s.q, B.sinks + w.g0 * GRP_H, ar, DS_RING, DS_BLOCK, s.part, s.o, G, T, st);
-    ds41_attn::output_input(s.o, qr, G, T, false, st);
-    quantize_rows(s.o, cols, cols, s.oq, nullptr, nullptr, T, st);
-    dense(B.o_a, NQH * HD / NGRP, OLR, G, s.oq, cols / 32, s.z, G * OLR, T, st);
-    quantize_rows(s.z, G * OLR, G * OLR, s.zq, nullptr, nullptr, T, st);
-    dense(B.o_b, G * OLR, N, 1, s.zq, G * OLR / 32, s.y, N, T, st);
-    if (w.ring.count > 1) stage_sum(w.ring, s.y, T, w.pass, 2 * b, st);
+    ds41_attn::attention_window(s.q, B.sinks, ar, DS_RING, DS_BLOCK, s.part, s.o, NGRP, T, st);
+    ds41_attn::output_input(s.o, qr, NGRP, T, false, st);
+    quantize_rows(s.o, NQH * HD, NQH * HD, s.oq, nullptr, nullptr, T, st);
+    dense(B.o_a, NQH * HD / NGRP, OLR, NGRP, s.oq, NQH * HD / 32, s.z, NGRP * OLR, T, st);
+    quantize_rows(s.z, NGRP * OLR, NGRP * OLR, s.zq, nullptr, nullptr, T, st);
+    dense(B.o_b, NGRP * OLR, N, 1, s.zq, NGRP * OLR / 32, s.y, N, T, st);
+    // (WP11b, split by output group: the stage's ring sums y here)
 }
 
 void dspark_ffn(const DsparkW& w, int b, int L, const DsScratch& s, cudaStream_t st) {
@@ -402,8 +370,7 @@ void dspark_ffn(const DsparkW& w, int b, int L, const DsScratch& s, cudaStream_t
     }
     shared_expert(B.sh_gu, B.sh_dn, w.ffs, s.xq, B.lim_sh, s.sgu, s.shq, s.sh, N, T, st);
     moe_combine(s.epart, N, s.gmask, s.sh, N, s.y, N, T, st, DS_TOPK);
-    if (w.ring.count > 1) stage_sum(w.ring, s.y, T, w.pass, 2 * b + 1, st);
-    // (all of DSpark's experts are on the cards; cold ones would be RouteW::slot_of and a Publish, as the trunk's)
+    // (WP11b: the stage's ring sums y; DSpark's cold experts (RouteW::slot_of, a Publish) add the CPU's part)
 }
 
 void dspark_block(const DsparkW& w, int b, int L, const DsScratch& s, cudaStream_t st) {
@@ -435,7 +402,8 @@ void dspark_chain(const DsparkW& w, int L, int* drafts, float* conf, const DsScr
     for (int i = 0; i < DS_BLOCK; ++i) {
         k_ds_markov<<<DS_MK_BLOCKS, 256, 0, st>>>(w.markov_w1, w.markov_w2, s.logits, w.v0, nv, s.tok, L, i, s.best);
         ck("markov");
-        k_ds_pick<<<L, 32, 0, st>>>(s.best, w.markov_w1, w.conf, s.conf_h, i, s.tok, drafts, conf, w.meet, w.pass);
+        // (WP11b, the vocabulary split over a stage's cards: the cards' best keys exchanged here)
+        k_ds_pick<<<L, 32, 0, st>>>(s.best, w.markov_w1, w.conf, s.conf_h, i, s.tok, drafts, conf);
         ck("pick");
     }
 }
@@ -514,10 +482,7 @@ void* DsparkDev::dev(size_t b) {
 
 DsparkDev::~DsparkDev() = default;
 
-DsparkDev::DsparkDev(const Gguf& ds, const Gguf& main, bool keep_q8, bool mx_split, const DsPart* part, const Q8S* head) {
-    const DsPart P = part ? *part : DsPart{};
-    const int ffs = (P.f1 - P.f0) * 32, G = P.g1 - P.g0, GC = NQH * HD / NGRP;
-    need(P.whole() || !keep_q8, "a card's part: no rows kept on the host");
+DsparkDev::DsparkDev(const Gguf& ds, const Gguf& main, bool keep_q8, bool mx_split) {
     cu(cudaGetDevice(&device_), "selecting DSpark weight owner");
     auto shape_is = [&](const Tensor& t, int64_t a, int64_t b, int64_t c) {
         need(t.ne[0] == a && t.ne[1] == b && t.ne[2] == c && t.ne[3] == 1, t.name + ": not the shape DSpark's loader is written for");
@@ -530,20 +495,15 @@ DsparkDev::DsparkDev(const Gguf& ds, const Gguf& main, bool keep_q8, bool mx_spl
         cu(cudaMemcpy(p, t.data, (size_t) (a * b) * 4, cudaMemcpyHostToDevice), "uploading an F32 tensor");
         return static_cast<const float*>(p);
     };
-    // rows [r0, r0 + rows) of a dense matrix, of each the columns [k0, k0 + K)
-    struct Cut {
-        int64_t all_rows, all_K, r0, rows, k0, K;
-    };
-    // a dense matrix, or a cut of it, as Q8_0 in the split layout, uploaded a slab of rows at a time from several host threads, into s
+    // a dense matrix as Q8_0 in the split layout, uploaded a slab of rows at a time from several host threads, into s
     // from its row r_at (s allocated by the caller)
-    auto q8s_into = [&](const Gguf& g, const std::string& name, const Cut& c, bool keep, Q8S s, int64_t r_at) {
+    auto q8s_into = [&](const Gguf& g, const std::string& name, int64_t rows, int64_t K, bool keep, Q8S s, int64_t r_at) {
         const Tensor& t = g.t(name);
-        const int64_t rows = c.rows, K = c.K;
-        shape_is(t, c.all_K, c.all_rows, 1);
-        need(c.all_K % 32 == 0 && c.k0 % 32 == 0 && K % 32 == 0, name + ": rows of whole blocks");
+        shape_is(t, K, rows, 1);
+        need(K % 32 == 0, name + ": rows of whole blocks");
         s.q += r_at * K;
         s.d += r_at * (K / 32);
-        const size_t qrow = (size_t) c.all_K / 32 * 34;
+        const size_t qrow = (size_t) K / 32 * 34;
         std::vector<uint8_t>* kept = nullptr;
         if (keep) {
             kept = &q8_host[name];
@@ -560,12 +520,12 @@ DsparkDev::DsparkDev(const Gguf& ds, const Gguf& main, bool keep_q8, bool mx_spl
             for (int k = 0; k < nt; ++k)
                 th.emplace_back([&, k] {
                     const int64_t a = r0 + n * k / nt, b = r0 + n * (k + 1) / nt;
-                    if (a < b) q8_rows(t, c.r0 + a, c.r0 + b, q8.data() + (size_t) (a - r0) * qrow);
+                    if (a < b) q8_rows(t, a, b, q8.data() + (size_t) (a - r0) * qrow);
                 });
             for (auto& x : th) x.join();
             for (int64_t r = 0; r < n; ++r)
                 for (int64_t bk = 0; bk < K / 32; ++bk) {
-                    const uint8_t* blk = q8.data() + (size_t) r * qrow + (size_t) (c.k0 / 32 + bk) * 34;
+                    const uint8_t* blk = q8.data() + (size_t) r * qrow + (size_t) bk * 34;
                     std::memcpy(&dsc[(size_t) (r * (K / 32) + bk)], blk, 2);
                     std::memcpy(&qs[(size_t) (r * K + bk * 32)], blk + 2, 32);
                 }
@@ -580,19 +540,16 @@ DsparkDev::DsparkDev(const Gguf& ds, const Gguf& main, bool keep_q8, bool mx_spl
         s.d = static_cast<uint16_t*>(dev((size_t) (rows * K / 32) * 2));
         return s;
     };
-    auto q8s_cut = [&](const Gguf& g, const std::string& name, const Cut& c, bool keep) {
-        const Q8S s = alloc_q8s(c.rows, c.K);
-        q8s_into(g, name, c, keep, s, 0);
+    auto q8s = [&](const Gguf& g, const std::string& name, int64_t rows, int64_t K, bool keep) {
+        const Q8S s = alloc_q8s(rows, K);
+        q8s_into(g, name, rows, K, keep, s, 0);
         return s;
     };
-    auto q8s = [&](const Gguf& g, const std::string& name, int64_t rows, int64_t K, bool keep) {
-        return q8s_cut(g, name, {rows, K, 0, rows, 0, K}, keep);
-    };
     // two dense matrices of the same input stacked into one split matrix (the shared expert's gate|up)
-    auto stack2 = [&](const std::string& a, const std::string& b, const Cut& c) {
-        const Q8S s = alloc_q8s(2 * c.rows, c.K);
-        q8s_into(ds, a, c, keep_q8, s, 0);
-        q8s_into(ds, b, c, keep_q8, s, c.rows);
+    auto stack2 = [&](const std::string& a, const std::string& b, int64_t rows, int64_t K) {
+        const Q8S s = alloc_q8s(2 * rows, K);
+        q8s_into(ds, a, rows, K, keep_q8, s, 0);
+        q8s_into(ds, b, rows, K, keep_q8, s, rows);
         return s;
     };
     auto raw = [&](const Tensor& t) -> void* {
@@ -608,8 +565,7 @@ DsparkDev::DsparkDev(const Gguf& ds, const Gguf& main, bool keep_q8, bool mx_spl
         return it->second;
     };
     const std::vector<double> ce = clamps("dflash.swiglu_clamp_exp"), cs = clamps("dflash.swiglu_clamp_shexp");
-    const size_t slab = (size_t) ffs * (N / 32) * 17;   // an expert's gate (or up) rows here, MXFP4; its down columns here are as many bytes
-    const size_t file_slab = (size_t) FF * (N / 32) * 17, gate_at = (size_t) P.f0 * 32 * (N / 32) * 17;
+    const size_t slab = (size_t) FF * (N / 32) * 17;   // an expert's gate (or up) rows, MXFP4
     for (int b = 0; b < DS_BLOCKS; ++b) {
         DsBlockW& B = w.blk[b];
         const std::string p = "blk." + std::to_string(b) + ".";
@@ -621,10 +577,10 @@ DsparkDev::DsparkDev(const Gguf& ds, const Gguf& main, bool keep_q8, bool mx_spl
         B.hc_attn = {f32(p + "hc_attn_fn.weight", D, HC_MIX), f32(p + "hc_attn_scale.weight", 3), f32(p + "hc_attn_base.weight", HC_MIX)};
         B.hc_ffn = {f32(p + "hc_ffn_fn.weight", D, HC_MIX), f32(p + "hc_ffn_scale.weight", 3), f32(p + "hc_ffn_base.weight", HC_MIX)};
         B.q_a = q8s(ds, p + "attn_q_a.weight", QLR, N, keep_q8);
-        B.q_b = q8s_cut(ds, p + "attn_q_b.weight", {NQH * HD, QLR, P.g0 * GC, G * GC, 0, QLR}, keep_q8);
+        B.q_b = q8s(ds, p + "attn_q_b.weight", NQH * HD, QLR, keep_q8);
         B.kv = q8s(ds, p + "attn_kv.weight", HD, N, keep_q8);
-        B.o_a = q8s_cut(ds, p + "attn_output_a.weight", {NGRP * OLR, GC, P.g0 * OLR, G * OLR, 0, GC}, keep_q8);
-        B.o_b = q8s_cut(ds, p + "attn_output_b.weight", {N, NGRP * OLR, 0, N, P.g0 * OLR, G * OLR}, keep_q8);
+        B.o_a = q8s(ds, p + "attn_output_a.weight", NGRP * OLR, NQH * HD / NGRP, keep_q8);
+        B.o_b = q8s(ds, p + "attn_output_b.weight", N, NGRP * OLR, keep_q8);
         B.router.W = f32(p + "ffn_gate_inp.weight", N, DS_NEXP);
         B.router.bias = f32(p + "exp_probs_b.bias", DS_NEXP);
         B.router.scale = 1.5f;
@@ -638,22 +594,11 @@ DsparkDev::DsparkDev(const Gguf& ds, const Gguf& main, bool keep_q8, bool mx_spl
         shape_is(dn, FF, N, DS_NEXP);
         char* gu = static_cast<char*>(dev(2 * slab * DS_NEXP));
         for (int e = 0; e < DS_NEXP; ++e) {
-            cu(cudaMemcpy(gu + (size_t) e * 2 * slab, g.data + (size_t) e * file_slab + gate_at, slab, cudaMemcpyHostToDevice), "uploading an expert's gate");
-            cu(cudaMemcpy(gu + (size_t) e * 2 * slab + slab, u.data + (size_t) e * file_slab + gate_at, slab, cudaMemcpyHostToDevice), "uploading an expert's up");
+            cu(cudaMemcpy(gu + (size_t) e * 2 * slab, g.data + (size_t) e * slab, slab, cudaMemcpyHostToDevice), "uploading an expert's gate");
+            cu(cudaMemcpy(gu + (size_t) e * 2 * slab + slab, u.data + (size_t) e * slab, slab, cudaMemcpyHostToDevice), "uploading an expert's up");
         }
         B.gu = {gu, 2 * slab, nullptr};
-        if (P.whole()) {
-            B.dn = {raw(dn), slab, nullptr};
-        } else {
-            char* d = static_cast<char*>(dev(slab * DS_NEXP));
-            const size_t row = (size_t) (ffs / 32) * 17, file_row = (size_t) (FF / 32) * 17;
-            std::vector<uint8_t> cols(slab);
-            for (int e = 0; e < DS_NEXP; ++e) {
-                for (int r = 0; r < N; ++r) std::memcpy(cols.data() + (size_t) r * row, dn.data + (size_t) e * file_slab + (size_t) r * file_row + (size_t) P.f0 * 17, row);
-                cu(cudaMemcpy(d + (size_t) e * slab, cols.data(), slab, cudaMemcpyHostToDevice), "uploading an expert's down columns");
-            }
-            B.dn = {d, slab, nullptr};
-        }
+        B.dn = {raw(dn), slab, nullptr};
         if (mx_split) {
             void* tmp = nullptr;
             cu(cudaMalloc(&tmp, 2 * slab), "room to turn an expert to two planes");
@@ -668,8 +613,8 @@ DsparkDev::DsparkDev(const Gguf& ds, const Gguf& main, bool keep_q8, bool mx_spl
             }
             cu(cudaDeviceSynchronize(), "the experts' planes");
         }
-        B.sh_gu = stack2(p + "ffn_gate_shexp.weight", p + "ffn_up_shexp.weight", {FF, N, P.f0 * 32, ffs, 0, N});
-        B.sh_dn = q8s_cut(ds, p + "ffn_down_shexp.weight", {N, FF, 0, N, P.f0 * 32, ffs}, keep_q8);
+        B.sh_gu = stack2(p + "ffn_gate_shexp.weight", p + "ffn_up_shexp.weight", FF, N);
+        B.sh_dn = q8s(ds, p + "ffn_down_shexp.weight", N, FF, keep_q8);
         B.lim_exp = (float) ce[(size_t) b];
         B.lim_sh = (float) cs[(size_t) b];
     }
@@ -683,25 +628,16 @@ DsparkDev::DsparkDev(const Gguf& ds, const Gguf& main, bool keep_q8, bool mx_spl
         shape_is(t, DS_MARKOV, VOCAB, 1);
     }
     w.markov_w1 = static_cast<const uint16_t*>(raw(ds.t("markov_w1.weight")));
-    if (P.whole()) {
-        w.markov_w2 = static_cast<const uint16_t*>(raw(ds.t("markov_w2.weight")));
-    } else {   // the rows of the head's here; the kernel counts them from the vocabulary's first
-        const size_t row = DS_MARKOV * sizeof(uint16_t), bytes_ = (size_t) (P.v1 - P.v0) * row;
-        auto* p = static_cast<char*>(dev(bytes_));
-        cu(cudaMemcpy(p, ds.t("markov_w2.weight").data + (size_t) P.v0 * row, bytes_, cudaMemcpyHostToDevice), "uploading the Markov head's rows");
-        w.markov_w2 = reinterpret_cast<const uint16_t*>(p - (size_t) P.v0 * row);
-    }
+    w.markov_w2 = static_cast<const uint16_t*>(raw(ds.t("markov_w2.weight")));
     const Tensor& out = main.t("output.weight");
     const Tensor& emb = main.t("token_embd.weight");
     need(out.type == T_Q8_0 && emb.type == T_Q8_0, "the trunk's head and embedding: Q8_0");
     shape_is(emb, N, VOCAB, 1);
-    w.head = head ? *head : q8s_cut(main, "output.weight", {VOCAB, N, P.v0, P.v1 - P.v0, 0, N}, false);
-    w.v0 = P.v0;
-    w.v1 = P.v1;
-    if (P.whole()) w.embd = raw(emb);   // (a part gets the pass's rows with its requests)
-    w.g0 = P.g0;
-    w.groups = G;
-    w.ffs = ffs;
+    w.head = q8s(main, "output.weight", VOCAB, N, false);
+    w.v0 = 0;
+    w.v1 = VOCAB;
+    w.embd = raw(emb);
+    w.ffs = FF;
     w.mx_split = mx_split;
     cu(cudaStreamSynchronize(0), "the draft's weights");   // (copied from pageable memory: staged is not arrived)
 }

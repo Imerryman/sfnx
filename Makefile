@@ -201,7 +201,7 @@ bin/ds41_ring_test: build/tool_ds41_ring_test.o build/peer_probe.o
 DS41_BIN += bin/ds41_dspark_test
 DS41_GOALS += bin/ds41_dspark_test bin/ds41_ref bin/ds41_ref_test   # the CPU reference is model-free: a ds41 build may make it too
 build/tool_ds41_dspark_test.o: NVFLAGS += -Xcompiler -fopenmp
-bin/ds41_dspark_test: build/tool_ds41_dspark_test.o build/ds41_dspark.o build/ds41_block.o build/ds41_stage_draft.o build/ds41_kernels.o build/ds41_attn.o build/peer_probe.o build/gguf.o $(addprefix build/kernels_p,$(addsuffix .o,0 1 2 3 4 5 6 7 8))
+bin/ds41_dspark_test: build/tool_ds41_dspark_test.o build/ds41_dspark.o build/ds41_block.o build/ds41_kernels.o build/ds41_attn.o build/peer_probe.o build/gguf.o $(addprefix build/kernels_p,$(addsuffix .o,0 1 2 3 4 5 6 7 8))
 	@mkdir -p bin
 	$(NVCC) $(NVFLAGS) -Xcompiler -fopenmp -o $@ $^ -lgomp -lpthread
 # ---- ds41 WP11 end
@@ -348,7 +348,7 @@ bin/ds41_dense_test: build/tool_ds41_dense_test.o build/ds41_kernels.o build/ds4
 # the 27B's Engine (engine.hpp's interface) is its own: s27_engine.cu and its prompt path, Nano's nano_engine.cu and
 # nano_prefill.cu with its kernels; everything else links shared
 ENG_MODEL := $(if $(filter 1,$(FNX_27B)),s27_,$(if $(filter 1,$(FNX_NANO)),nano_,$(if $(filter 1,$(FNX_DS41)),ds41_,)))
-ENG_EXTRA := $(if $(filter 1,$(FNX_NANO)),build/nano_kernels.o build/nano_model.o,) $(if $(filter 1,$(FNX_DS41)),build/ds41_kernels.o build/ds41_attn.o build/ds41_dspark.o build/ds41_block.o build/ds41_stage_draft.o build/ds41_model_loader.o build/numa_arena.o build/ds41_bulk.o build/ds41_bulk_kernels.o,)
+ENG_EXTRA := $(if $(filter 1,$(FNX_NANO)),build/nano_kernels.o build/nano_model.o,) $(if $(filter 1,$(FNX_DS41)),build/ds41_kernels.o build/ds41_attn.o build/ds41_dspark.o build/ds41_block.o build/ds41_model_loader.o build/numa_arena.o build/ds41_bulk.o build/ds41_bulk_kernels.o,)
 # ds41 WP6b: the DeepSeek pool adapter and its shared CPU policy/pool.
 ENG_EXTRA += $(if $(filter 1,$(FNX_DS41)),build/ds41_tier.o build/ds41_adapt.o build/cpu_pool.o build/expert_tier.o,)
 # ds41 (WP6): Nano's engine with its CPU expert tier (src/nano_tier.cu; off unless FNX_CPU_POOL=1) and the pool it drives

@@ -580,8 +580,7 @@ void each_card_thread(int n, const std::function<void(int)>& f) {
 // The card whose copy of a lane's state card c takes: its own, but for ds41 (state_holder).
 int Engine::state_card(int c) const {
 #if FNX_DS41
-    const int lead = stage(stage_of(c)).c0;
-    return ds41::state_holder(c, lead, cb_[(size_t) c]->draft_state != nullptr, cb_[(size_t) lead]->draft_state != nullptr);
+    return ds41::state_holder(c, stage(stage_of(c)).c0, cb_[(size_t) c]->draft_state ? c : -1);
 #else
     return c;
 #endif

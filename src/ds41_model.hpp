@@ -21,7 +21,6 @@
 // slices; ds41_load_test copies samples back against the mapped files and reports the allocation plan.
 #pragma once
 
-#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -203,45 +202,16 @@ struct Memory {
     size_t total() const { return weights + experts + pages + rings + staging + scratch + padding; }
 };
 // One init-time policy for plan and upload. The target already reserves its own graph/mapping headroom.
-constexpr size_t DS_GRAPH_MARGIN = size_t(448) << 20, DS_PART_MARGIN = size_t(128) << 20;
-// A card's part of a draft split over a stage, as the trunk's layers are: output groups, FF blocks of 32, rows of the head
-struct DsPart {
-    int card = 0, count = 1;
-    int g0 = 0, g1 = NGRP, f0 = 0, f1 = FF / 32, v0 = 0, v1 = VOCAB;
-    // an even share, and the rows of the head the card has for the trunk
-    static DsPart even(int card, int count, int v0, int v1) {
-        return {card, count, card * NGRP / count, (card + 1) * NGRP / count, card * (FF / 32) / count, (card + 1) * (FF / 32) / count, v0, v1};
-    }
-    bool whole() const { return count == 1; }
-};
-// what the loader of a part allocates for its weights (ds41_dspark.cu, in its order); the head's rows are the trunk's
-inline size_t dspark_part_weights(const DsPart& part) {
-    const size_t G = size_t(part.g1 - part.g0), ffs = size_t(part.f1 - part.f0) * 32, n = N, tiny = 256;   // (an allocation is 256 bytes at least)
-    const auto q8 = [](size_t rows, size_t cols) { return rows * cols / 32 * 34; };
-    const auto f32 = [&](size_t values) { return std::max(tiny, values * 4); };
-    const size_t slab = ffs * (n / 32) * 17;
-    size_t block = 2 * f32(n) + f32(QLR) + f32(HD) + f32(NQH) + 2 * (f32(size_t(D) * HC_MIX) + f32(3) + f32(HC_MIX));   // norms, sinks, the streams' mixes
-    block += q8(QLR, n) + q8(G * 4096, QLR) + q8(HD, n) + q8(G * OLR, 4096) + q8(n, G * OLR);
-    block += f32(n * DS_NEXP) + f32(DS_NEXP) + 3 * slab * DS_NEXP + q8(2 * ffs, n) + q8(n, ffs);
-    return DS_BLOCKS * block + q8(n, DS_TAP_W) + 2 * f32(n) + f32(n + DS_MARKOV) + size_t(VOCAB) * DS_MARKOV * 2 + size_t(part.v1 - part.v0) * DS_MARKOV * 2;
-}
+constexpr size_t DS_GRAPH_MARGIN = size_t(448) << 20;
 struct DraftPlacement {
     int owner = -1, tap_card = -1;
-    size_t weights = 0, buffers = 0;       // on the owner; split: all cards' weights, and each card's buffers
-    std::vector<DsPart> parts;             // split over the last stage's cards, from tap_card on
+    size_t weights = 0, buffers = 0;
     bool enabled() const { return owner >= 0; }
-    bool split() const { return !parts.empty(); }
     size_t reserve() const { return enabled() ? weights + buffers + DS_GRAPH_MARGIN : 0; }
-    size_t reserve(int card) const {       // what card `card` keeps for the draft
-        if (!split()) return card == owner ? reserve() : 0;
-        const int c = card - tap_card;
-        return c < 0 || c >= int(parts.size()) ? 0 : dspark_part_weights(parts[size_t(c)]) + buffers + DS_PART_MARGIN;
-    }
 };
 int dspark_owner(const char* setting, bool enabled, int ncard, int head_lead);
 size_t dspark_buffer_bytes(int lanes, size_t scratch_bytes);
 DraftPlacement dspark_placement(const Plan&, int owner, int lanes, size_t scratch_bytes);
-DraftPlacement dspark_split_placement(const Plan&, size_t part_buffers);   // FNX_DS41_DRAFT_SPLIT
 struct LoadPlan {
     Plan model;
     int context = 0, lanes = 0;
@@ -252,7 +222,6 @@ struct LoadPlan {
     std::vector<std::vector<char>> resident;  // [NL][NEXP], common to every card of a stage
 };
 int load_context();   // the context load_plan sizes for when it is given none (set_split_context)
-int load_lanes();     // and the lanes
 // What the lanes' compressed rows and index keys have room for, in positions: every lane's whole context, or with
 // FNX_DS41_POOL_POSITIONS=N as many as that for all of them, taken by a page as a lane grows. A position takes 890 bytes on a card
 // of the first stage and 356 on one of the last: six lanes of 128K are 700 MB of each first-stage card in full, 117 for one's worth.
@@ -274,8 +243,7 @@ using WindowNeed = std::function<WindowBytes(const CardPlan&, const StagePlan&)>
 void ff_refine(std::vector<int>& blocks, const std::function<int64_t(int card, int blocks)>& holds);
 DeviceStaging device_staging_plan(const char* setting, bool full_cpu_pool, const char* prefill);
 LoadPlan load_plan(const Plan&, const Layout&, int context = 0, int lanes = 0, const std::vector<ExpertId>& ranked = {},
-                   int draft_owner = -1, size_t draft_scratch = 0, DeviceStaging staging = DeviceStaging::keep, const WindowNeed& need = {},
-                   size_t draft_part_buffers = 0);   // not 0: the draft split over the last stage, with so many bytes of buffers a card
+                   int draft_owner = -1, size_t draft_scratch = 0, DeviceStaging staging = DeviceStaging::keep, const WindowNeed& need = {});
 // Diagnostic prefix on two physical cards. It retains the checked model contract,
 // but recomputes every byte count for this split before the ordinary loader runs.
 Plan prefix_plan(const Plan&, const Gguf&, int hi, int cut=0, bool one=false);

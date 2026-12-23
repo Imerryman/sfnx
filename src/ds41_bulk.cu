@@ -222,7 +222,7 @@ struct BulkStage {
     unsigned char* on = nullptr;
     std::vector<float*> out;            // by the pool's part: [rows][N]
     DsSeedRow* seeds = nullptr;
-    std::vector<cudaEvent_t> seeds_sent;   // [card]: the last chunk's have left there
+    cudaEvent_t seeds_sent = nullptr;   // the last chunk's have left there
     // the chunk, its first position, and of it the rows that are still on their way: C of them from pos0 on
     BulkChunk chunk;
     int first = 0, lane = 0;
@@ -945,39 +945,31 @@ struct BulkStage {
     }
     int tapped() const { return std::min(C, BULK_TAPS); }   // the chunk's rows the draft reads, its last
     void seed_draft() {
-        std::vector<int> feeds;   // the cards with the draft's rings: one, or all of the stage (FNX_DS41_DRAFT_SPLIT)
+        int feeds = -1;
         for (int c = 0; c < G; ++c)
-            if (b[size_t(c)]->draft_seed) feeds.push_back(c);
-        if (feeds.empty()) return;
+            if (b[size_t(c)]->draft_seed) feeds = c;
+        if (feeds < 0) return;
         const int all = tapped();
-        for (auto e : seeds_sent)
-            if (e) ck(cudaEventSynchronize(e), "ds41 bulk: the seeds of the chunk before");   // (from the same page-locked rows)
-        seeds_sent.resize(size_t(G));
+        if (seeds_sent) ck(cudaEventSynchronize(seeds_sent), "ds41 bulk: the seeds of the chunk before");   // (from the same page-locked rows)
         for (int i = 0; i < all; ++i) seeds[i] = {lane, pos0 + C - all + i};
         // each card has those of the rows it keeps
         each([&](int c, CardBuf& q, BulkCard& w) {
             const int from = std::max(0, lo(c) - (C - all)), n = lo(c) + own(c) - (C - all) - from;
-            if (n <= 0 || (feeds.size() == 1 && c == feeds[0])) return;
+            if (c == feeds || n <= 0) return;
             const size_t at = size_t(from) * DS_TAP_W;
-            for (int f : feeds)
-                if (f != c)
-                    ck(cudaMemcpyPeerAsync(k[size_t(f)].taps + at, b[size_t(f)]->dev, w.taps + at, q.dev, size_t(n) * DS_TAP_W * sizeof(float), w.st), "ds41 bulk taps");
+            ck(cudaMemcpyPeerAsync(k[size_t(feeds)].taps + at, b[size_t(feeds)]->dev, w.taps + at, q.dev, size_t(n) * DS_TAP_W * sizeof(float), w.st), "ds41 bulk taps");
             record(w.passed[0], w.st);
-            for (int f : feeds)
-                if (f != c) after(k[size_t(f)].st, w.passed[0]);
+            after(k[size_t(feeds)].st, w.passed[0]);
         });
-        for (int f : feeds) {
-            auto& q = *b[size_t(f)];
-            auto& w = k[size_t(f)];
-            ck(cudaSetDevice(q.dev), "ds41 bulk device");
-            copy(w.seeds, seeds, size_t(all) * sizeof(DsSeedRow), cudaMemcpyHostToDevice, w.st);
-            auto& sent = seeds_sent[size_t(f)];
-            if (!sent) sent = new_event(cudaEventDisableTiming | cudaEventBlockingSync);
-            record(sent, w.st);
-            for (int t = 0; t < all; t += WIDE_PROMPT) {
-                q.draft_seed->seed_from_trunk(std::min(WIDE_PROMPT, all - t), w.taps + size_t(t) * DS_TAP_W, w.seeds + t);
-                q.draft_seed->join_seed();
-            }
+        auto& q = *b[size_t(feeds)];
+        auto& w = k[size_t(feeds)];
+        ck(cudaSetDevice(q.dev), "ds41 bulk device");
+        copy(w.seeds, seeds, size_t(all) * sizeof(DsSeedRow), cudaMemcpyHostToDevice, w.st);
+        if (!seeds_sent) seeds_sent = new_event(cudaEventDisableTiming | cudaEventBlockingSync);
+        record(seeds_sent, w.st);
+        for (int t = 0; t < all; t += WIDE_PROMPT) {
+            q.draft_seed->seed_from_trunk(std::min(WIDE_PROMPT, all - t), w.taps + size_t(t) * DS_TAP_W, w.seeds + t);
+            q.draft_seed->join_seed();
         }
     }
     // after the stage's streams are empty

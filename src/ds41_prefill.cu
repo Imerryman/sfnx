@@ -10,7 +10,6 @@
 #include "ds41_engram_readers.hpp"
 #include "ds41_phase_report.hpp"
 #include "ds41_route_report.hpp"
-#include "ds41_stage_draft.hpp"
 #include "quant_host.hpp"
 #include "pipe.cuh"
 #include <algorithm>
@@ -86,31 +85,7 @@ Engine::Engine(Model& m,int max_ctx,int lanes):m_(m),max_ctx_(max_ctx){
             }
         }stages_init();
     }
-    const auto split_draft = [&](const std::vector<ds41::DsPart>& parts) {   // over the last stage's cards
-        const int last = int(rt.plan.model.stages.size()) - 1;
-        std::vector<ds41::DsStageSource::Card> cards;
-        std::vector<Q8S> heads(parts.size());
-        for (size_t i = 0; i < parts.size(); ++i) {
-            auto& b = *cb_.at(size_t(rt.plan.model.stages.back().card0) + i);
-            heads[i] = qweight(weight(b, "output.weight"));
-            cards.push_back({b.dev, b.st, parts[i], &heads[i]});
-        }
-        auto source = std::make_shared<ds41::DsStageSource>(*rt.draft_model, m.g, cards, rt.plan.lanes, rt.mx_split);
-        source->exclusive([this, last] { return bulk_gate(last); });
-        return source;
-    };
-    if (const auto& d = rt.plan.draft; d.split()) {
-        auto source = split_draft(d.parts);
-        for (size_t i = 0; i < d.parts.size(); ++i) {
-            if (source->weight_bytes(int(i)) != ds41::dspark_part_weights(d.parts[i]) || source->buffer_bytes(int(i)) != d.buffers)
-                throw std::runtime_error("DSpark: planned and allocated sizes of a part differ");
-            auto& b = *cb_[size_t(d.tap_card) + i];
-            auto& seeds = source->seeds(int(i));
-            b.draft_state = b.draft_seed = &seeds;
-            b.draft_taps = seeds.taps, b.draft_tap = seeds.tap, b.draft_rows = seeds.seed_rows;
-        }
-        block_source_ = std::move(source);
-    } else if (d.enabled()) {
+    if (const auto& d = rt.plan.draft; d.enabled()) {
         auto& owner = *cb_.at(d.owner);
         auto& head = *cb_.at(d.tap_card);
         if (owner.dev != d.owner || !rt.draft_model) throw std::runtime_error("ds41: draft upload disagrees with placement");
@@ -123,18 +98,7 @@ Engine::Engine(Model& m,int max_ctx,int lanes):m_(m),max_ctx_(max_ctx){
         }
         source->exclusive([this, s = stage_of(d.owner)] { return bulk_gate(s); });
         owner.draft_state = head.draft_seed = source.get();
-        if (const char* path = std::getenv("FNX_DS41_DRAFT_SHADOW"); path && *path) {
-            const auto& last = rt.plan.model.stages.back();
-            std::vector<ds41::DsPart> parts;
-            std::vector<int> devices;
-            for (int c = 0; c < last.ncard; ++c) {
-                const auto& card = rt.plan.model.cards[size_t(last.card0 + c)];
-                parts.push_back(ds41::DsPart::even(c, last.ncard, card.v0, card.v1)), devices.push_back(cb_.at(size_t(last.card0 + c))->dev);
-            }
-            block_source_ = std::make_shared<ds41::DsShadowSource>(std::move(source), owner.dev, split_draft(parts), devices, path);
-        } else {
-            block_source_ = std::move(source);
-        }
+        block_source_ = std::move(source);
     }
     for(int i=cb_[0]->n_pages;i-->0;)free_pages_.push_back(i);
     if(rt.bulk_now.rows)bulk_=std::make_shared<ds41::Bulk>(*m.ds41_rt,rt.bulk_now,cb_);
@@ -348,8 +312,7 @@ std::string Engine::park_compare(const std::vector<int>& prompt, bool* same) {
         drafts += !a[c].draft.empty();
         if (layers || draft) out += "  card " + std::to_string(c) + ": " + std::to_string(layers) + " layers" + (draft ? " and the draft's rows" : "") + " came back with other bits\n";
     }
-    const auto& placed = m_.ds41_rt->plan.draft;
-    *same = out.empty() && drafts == (!block_source_ ? 0 : placed.split() ? placed.parts.size() : 1);
+    *same = out.empty() && (drafts == 1) == bool(block_source_);
     return "ds41 parked and brought back, " + std::to_string(prompt.size()) + " rows, the draft's on card " + (block_source_ ? std::to_string(m_.ds41_rt->plan.draft.owner) : "none") + ": " +
            (*same ? "the same bits\n" : "FAILED\n" + out);
 }
