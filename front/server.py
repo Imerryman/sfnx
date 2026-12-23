@@ -4364,22 +4364,24 @@ def make_handler(svc: Service):
                 self._note(outcome="disconnected")
                 cancel.set()                             # client went away: stop the engine
                 chunks.close()
-            except EngineDied as e:                          # mid-stream: say so, then end the stream properly
+            # mid-stream, any of these: say so and end the stream, without [DONE], or a client that goes by it takes half an
+            # answer for a whole one (/v1/messages and /v1/responses don't end like a whole one either)
+            except EngineDied as e:
                 err = {"error": {"type": "server_error", "message": f"{e}; the next request restarts it"}}
                 self._note(error=err["error"])
-                self.wfile.write(b"data: " + json.dumps(err).encode() + b"\n\ndata: [DONE]\n\n")
+                self.wfile.write(b"data: " + json.dumps(err).encode() + b"\n\n")
             except SlotLost as e:
                 err = {"error": {"type": "server_error", "message": str(e)}}
                 self._note(error=err["error"])
-                self.wfile.write(b"data: " + json.dumps(err).encode() + b"\n\ndata: [DONE]\n\n")
+                self.wfile.write(b"data: " + json.dumps(err).encode() + b"\n\n")
             except StructuredOutputError as e:
                 err = {"error": {"type": "structured_output_failed", "code": "structured_output_failed", "message": str(e)}}
                 self._note(error=err["error"])
-                self.wfile.write(b"data: " + json.dumps(err).encode() + b"\n\ndata: [DONE]\n\n")
+                self.wfile.write(b"data: " + json.dumps(err).encode() + b"\n\n")
             except ValueError as e:                          # the engine's ERR after the stream started: the
                 err = {"error": {"type": "server_error", "message": str(e)}}   # headers are sent, so no 400 now
                 self._note(error=err["error"])
-                self.wfile.write(b"data: " + json.dumps(err).encode() + b"\n\ndata: [DONE]\n\n")
+                self.wfile.write(b"data: " + json.dumps(err).encode() + b"\n\n")
 
         def _responses(self, req):
             """#451: POST /v1/responses - OpenAI's Responses API, stateless (front/responses.py), on the chat path.

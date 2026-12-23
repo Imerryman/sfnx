@@ -230,7 +230,7 @@ class ParallelServiceYield(tp.FakeEngineCase):
         errors = [json.loads(x[6:]) for x in lines if x.startswith("data: {") and '"error"' in x]
         self.assertEqual(len(errors), 1, lines)
         self.assertIn("given to another request", errors[0]["error"]["message"])
-        self.assertEqual(lines[-1], "data: [DONE]")
+        self.assertNotIn("data: [DONE]", lines)         # half an answer does not end like a whole one
 
     def test_a_request_from_an_engine_since_restarted_leaves_the_new_ones_slots_alone(self):
         """A request whose consumer leaves only after the engine was restarted: its slot is the new engine's now, held

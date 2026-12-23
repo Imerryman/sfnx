@@ -1542,8 +1542,35 @@ class ClientHangUp(unittest.TestCase):
         self.hang_up(True)
 
 
+class ErrEngine(MockEngine):
+    """Says a few tokens and then ERR, as the engine does when a window fails."""
+
+    def generate(self, ids, max_new, sampling, cancel, embeddings=None):
+        for k, t in enumerate(super().generate(ids, max_new, sampling, cancel, embeddings)):
+            if k == 5:
+                raise ValueError("ERR window: the head's logits hold a NaN or inf")
+            yield t
+
+
 class EngineDeath(unittest.TestCase):
     """Issue #27: a dead engine is an error (not "length"), and the next request starts it again."""
+
+    def test_an_err_in_the_middle_of_a_stream_ends_it_without_done(self):
+        tok = ByteTokenizer()
+        svc = Service(ErrEngine(tok, "</think>\n\n" + ANSWER, max_context=CTX), tok, ChatTemplate(ROOT / "front/chat_template.jinja"))
+        httpd = serve(svc, port=0)
+        try:
+            body = {"model": "m", "messages": [{"role": "user", "content": "hi"}], "max_tokens": 50, "stream": True}
+            req = urllib.request.Request(f"http://127.0.0.1:{httpd.server_address[1]}/v1/chat/completions", data=json.dumps(body).encode(),
+                                         headers={"Content-Type": "application/json"})
+            with urllib.request.urlopen(req, timeout=30) as r:
+                text = r.read().decode()
+            last = text.rstrip().splitlines()[-1]
+            self.assertIn("NaN or inf", json.loads(last[len("data: "):])["error"]["message"])
+            self.assertNotIn("[DONE]", text)
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
 
     def test_error_then_restart(self):
         tok = ByteTokenizer()
@@ -1566,7 +1593,7 @@ class EngineDeath(unittest.TestCase):
             self.assertEqual(code, 200)
             self.assertIn('"error"', text)
             self.assertIn("stopped unexpectedly", text)
-            self.assertTrue(text.rstrip().endswith("data: [DONE]"))
+            self.assertNotIn("[DONE]", text)                # half an answer does not end like a whole one
             self.assertEqual(svc.metrics()["requests"][0]["finish"], "error")
             code, text = post({"model": "m", "messages": msgs, "max_tokens": 50})
             self.assertEqual(code, 200, text)
