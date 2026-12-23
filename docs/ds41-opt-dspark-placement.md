@@ -4,6 +4,11 @@
 
 For the six-card pool, use the existing CUDA order with capacities 32/32/16/16/16/16 GiB and `FNX_STAGES=0-3:0-27,4-5:27-40`. Start with logical CUDA 0 for the whole draft. CUDA 1 is a separate candidate with the same capacity. CUDA 4 keeps the original FF split and serves as a diagnostic with substantially lower stage-1 residency. The target stage assignments and CPU mailbox leads follow the existing stage table. The draft checkpoint must match the target tokenizer and DSpark metadata, with MXFP4 routed experts, BF16 Markov tables, and a Q8_0 target head and embedding. The prefix-only diagnostic has no draft source.
 
+`FNX_DS41_DRAFT_SPLIT=1` puts the draft on every card of the last stage instead, two or four, without `FNX_DSPARK_DEVICE`: each has its output groups, FF
+blocks and rows of the head, as the target's layers are divided, and all of the lanes' rings. The head's rows are the target's own and the embedding's
+come with the requests, so on four cards it takes 2.36 GB of each, 9.4 in all, where one card gives 9.9. A window seeds every card's rings from the card's
+own streams. `bin/ds41_dspark_test --split 0,1,2,3` holds it against one card's draft and times both. Not measured yet.
+
 ## VRAM and transfer
 
 The loader caps planned usable VRAM by the observed preflight free bytes and retains the target's existing 1 GiB allowance for allocations outside its arenas. On the draft owner it also reserves the upload bytes after Q8 conversion, the full-size DSpark scratch and fixed work buffers, the actual lane count's 256-row rings, and a provisional 448 MiB allowance for graph executables and allocator overhead. The 1214 layout requests 9,378,217,216 bytes for weights, including minimum allocation sizes for small tensors and the duplicated target head and embedding. At context 4096 and six lanes, weights plus work buffers are approximately 8.81 GiB before the 448 MiB allowance. The draft rings are independent of context length. Target page sizing still uses the requested context and lane count. The engine checks the draft reserve again after target setup and compares the planned and requested weight and buffer bytes after upload.

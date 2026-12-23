@@ -114,6 +114,15 @@ through the model that many rows at a time, a layer at a time, one chunk on each
   time for the streams.
 - `FNX_DS41_BULK_BESIDE=8`: the streams' windows run between the read's layers instead, and the CPU takes the read's experts eight at a time so that a
   window waits for no more. The same bits whether anybody is there or not. Its worth is not measured yet.
+- `FNX_DS41_BULK_QUICK=N`, a sum of 1, 2, 4, 8 and 16: what a short read loses between the cards and the host. All but 8 leave the same bits. 1: the
+  cards start before a chunk's Engram rows are there and wait for each table where it is read. 2: a chunk of up to 512 rows is watched, not slept on: a
+  thread takes 50 us to wake, five times a layer. 4: the CPU's part of a layer has a thread that stays. 8: such a chunk's rows go from every card to
+  every other at once and not round the ring; a sum is rounded once, not at every hop. 16: a stage's cards are launched by a thread each. Not
+  measured yet.
+- `FNX_DS41_BULK_CPU_US=141,65,22.5`: what an expert costs the CPU pool, in us: its read from RAM at least, or a part and so much a row. With the first
+  above 0 nothing is copied to the cards that RAM has no time for: an expert is read from there once whoever computes it. Not measured yet.
+- `FNX_DS41_BULK_TIMING=1` says where the cards' and the host's time in a read goes, `2` a line a layer. `FNX_DS41_BULK_PICKS=FILE` writes every layer's
+  picks and which experts were in VRAM. `lanes_decode turns=` (`serve/ds41/turn_ids.py`) reads an agent's turns over and over, setting by setting.
 
 **What limits it.** The cold experts: a layer of 190 rows wants 102 of them on the first stage, and RAM is read at 131 GB/s meanwhile, all it gives. Of
 such a read's 0.93 s the CPU computes 0.6. With 3,400 rows it is the CPU's arithmetic and the links: a layer takes 74 ms there, 41 of them for
@@ -128,6 +137,22 @@ has room for a whole context: six of 131,072 tokens are 700 MB of each first-sta
 
 **Kept conversations.** A system prompt of 1,024 tokens and more is parked on its own, for the next conversation that starts with it. A state is saved
 once a stage, not once a card: 135,822 tokens are 295 MB, parked in 186 ms and back in 57.
+
+**`FNX_PROMPT_CHECKPOINT=1`** keeps the state where every prompt ends. Without it a conversation's checkpoints lie where its last messages begin, so a turn
+whose reply comes back otherwise than it was written, cut short or rendered anew, has the whole last message read again, and that in two pieces
+with many of the cold experts read twice. Nine turns of a recorded session at 48,000 to 60,000 tokens, their replies cut: 28.8 s of reading, by the same
+run's own times 16 s from the prompts' ends in one piece. A turn whose reply comes back word for word loses nothing either way. With it a read in bulk
+makes no stop at the last message: a client that changes that message has it and one reply read again. Not measured on the cards yet.
+
+## A turn's first reply
+
+- **`FNX_DS41_DRAFT_FIRST=1`**: the first window of a reply has drafts too, as the read has left the drafter its rows. Without it that window makes one
+  token in the time of four, and other streams wait for it. Not measured yet.
+- **`FNX_DS41_PROMPT_KEPT=1`**, read by the front end: DeepSeek's prompt is written by `front/ds41_prompt.py`, a message at a time and every one once. The
+  template takes 0.2 ms a message: 144 ms a turn for a conversation of 680 short ones, before the engine has anything to read. The same prompt to
+  the last character (`front/test_ds41_prompt.py`); what that module does not know, and any other template, is left to the template.
+- Whatever the settings, a request's ids are written out in pieces kept from the turns before, and the engine reads its line in place: 134,000 ids
+  took 35 ms and 24, and take 5 and 2 (on a build machine). `serve/ds41/front_time.py` times the front end with no engine behind it.
 
 Why Maya's rate more than doubles on a long prompt (106 rows a second at 2,048 ids, 240 at 13,584): it hands the CPU 0.1% of the experts there and
 streams them to the cards in large batches, by its own log. Its lead on the graded cases was partly the same kind: its cache followed the
