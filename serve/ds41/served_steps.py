@@ -17,6 +17,7 @@ else:
                    "--conversation-cache-mib", os.environ.get("CONV_CACHE_MIB", "6144"), "--batch", os.environ.get("BATCH", "6")]
     cfg.update(exe=str(Path("bin/sfnx").resolve()), tokenizer=str(Path("data/tokenizer-ds41").resolve()), cwd=str(Path.cwd()))
     cfg.pop("gpu", None)
+    cfg.pop("env", None)   # the service's own settings would go over this run's, without a word
 cfg.update(log=str(out / f"{label}.engine.log"), port=port, host="127.0.0.1")
 (out / f"{label}.config.json").write_text(json.dumps(cfg, indent=1))
 (out / f"{label}.env").write_text("".join(f"{k}={v}\n" for k, v in sorted(os.environ.items()) if k.startswith(("FNX_", "CONV", "BATCH", "FRONT"))))

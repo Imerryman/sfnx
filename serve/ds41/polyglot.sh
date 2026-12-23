@@ -4,5 +4,5 @@ fast_serve
 unset FNX_CPU_POOL_MIX   # not proven yet
 export FNX_DS41_SERVER_PIPE=${PIPE:-1} SERVE_LIMIT=1000
 [[ -n ${REHEARSAL:-} ]] && touch /out/side.done
-python3 /bench/served_steps.py poly "14000:until [ -e /out/side.done ]; do sleep 2; done"
+python3 /bench/served_steps.py poly "${STEP_LIMIT:-14000}:until [ -e /out/side.done ]; do sleep 2; done"
 say "poly rc=$?"
