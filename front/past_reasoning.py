@@ -35,8 +35,13 @@ class Past:
     replies: list = field(default_factory=list)        # of each reply: whether it came with reasoning, and its calls' ids
 
     def saw(self, messages: list[dict], call_id: str = "id") -> None:
-        self.replies = [(bool(m.get("reasoning_content")), [c.get(call_id) for c in m.get("tool_calls") or []])
+        self.replies = [(has_reasoning(m), [c[call_id] for c in m.get("tool_calls") or [] if isinstance(c.get(call_id), str)])
                         for m in messages if m.get("role") == "assistant"]
+
+
+def has_reasoning(m: dict) -> bool:
+    """Whether a message, as a converter makes it, has any: blanks alone are none, most templates trim them away."""
+    return bool(str(m.get("reasoning_content") or "").strip())
 
 
 class Recent:

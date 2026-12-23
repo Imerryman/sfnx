@@ -970,7 +970,7 @@ function renderRequest(d) {
     ["Model", d.model],
     ["Mode", d.stream ? "streamed" : "one JSON response"],
     ["Earlier reasoning", past && past.replies ? `${fmt(past.came)} of ${fmt(past.replies)} earlier replies came with it · ${fmt(past.written)} in the prompt` +
-      (past.lost ? ` · ${fmt(past.lost)} lost by the client` : "") : null],
+      (past.ours_without ? ` · ${fmt(past.ours_without)} of ours came without` : "") : null],
     ["Waited", d.queue_s || d.load_s ? `${secs(d.queue_s)} in the queue${d.load_s ? `, ${secs(d.load_s)} restarting the engine` : ""}` : null],
     ["First token", secs(d.first_token_s)],
     ["Wall time", secs(d.wallclock_s)],

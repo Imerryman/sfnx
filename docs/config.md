@@ -56,8 +56,11 @@ stays in a request without tools as well. DeepSeek's own encoder leaves out what
 `"chat_template_kwargs": {"drop_thinking": false}`, or `true`. Kept, a turn's reasoning stays in the context for good,
 and the next prompt begins with everything the engine holds; dropped, it parts from that at the last question. What
 became of it is in each request's record (`/api/requests`, the monitor's "Earlier reasoning"), as counts: `replies`
-in the request, those that `came` with reasoning, those `written` into the prompt, and those `lost`: sent with some by
-this server and back without. The journal says the last once a client, and once each form that holds no text to read.
+in the request, those that `came` with reasoning, those `written` into the prompt, and `ours_without`: replies of ours
+that were sent with reasoning and are here without it. They are told by the ids of their tool calls, so a reply that was
+only text is not seen there, and the count does not say who lost it: another client may have had the conversation in
+between. Blanks alone count as no reasoning. The journal says `ours_without` once a client, in requests with tools, and
+once each form of reasoning that holds no text to read.
 
 The front end's own environment (names kept from Strata): `STRATA_API_KEY` and `STRATA_ALLOWED_HOSTS` (as the config's
 keys), `STRATA_DEBUG=1` (each reply's raw text in the journal; the unit sets it), `STRATA_LITERAL_STOP=0` (a stop token

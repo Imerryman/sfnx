@@ -2936,20 +2936,23 @@ class Service:
             self.prompts.forget(ids)
 
     def note_past(self, past: Past, messages, tools, kwargs) -> None:
-        """The earlier replies' reasoning in the request's record: how many replies there are, how many came with it, how
-        many of those the prompt holds, and how many were sent with some and came without.  Said once a client, kinds and
-        counts only: the last of these in a request with tools, where the model needs it, and the forms that hold no text."""
-        lost = sum(not came and any(c in self.thought_calls for c in calls) for came, calls in past.replies)
+        """The earlier replies in the request's record, in numbers: how many there are, how many came with reasoning, how many
+        of those the prompt holds, and how many are ours, were sent with some and are here without.  A reply is told to be
+        ours by its calls' ids, so one without a call is not; and it says nothing of where the reasoning went, as others may
+        have had the conversation in between.  In a request with tools, where the model needs it, the last is said once a
+        client, and so is each form that holds no text to read."""
+        bare = sum(not came and any(c in self.thought_calls for c in calls) for came, calls in past.replies)
         counts = {"replies": len(past.replies), "came": sum(came for came, _ in past.replies),
                   "written": self.profile.reasoning_written(without_empty_turns(messages, self.template.keeps_thoughts), tools,
-                                                            self.template_kwargs(kwargs)), "lost": lost}
+                                                            self.template_kwargs(kwargs)), "ours_without": bare}
         record = getattr(self.request_trace, "record", None)
         if record is not None:
             with self.status_lock:
                 record["past_reasoning"] = counts
-        if tools and lost and self.past_said.add(("lost", past.client)):
-            print(f"[sfnx] {past.path}: {lost} of {len(past.replies)} earlier replies came back without the reasoning this server sent with "
-                  f"them ({past.client}): the model thinks it all again (said once a client)", flush=True)
+        if tools and bare and self.past_said.add(("ours without", past.client)):
+            print(f"[sfnx] {past.path}: {bare} repl{'y' if bare == 1 else 'ies'} of ours came back without {'its' if bare == 1 else 'their'} "
+                  f"reasoning, of {len(past.replies)} earlier ones (in a request from {past.client}): the model thinks it all again (said once "
+                  "a client)", flush=True)
         for form, n in past.unread.items():
             if self.past_said.add((form, past.client)):
                 print(f"[sfnx] {n} earlier repl{'y' if n == 1 else 'ies'} came back with reasoning this server cannot read ({form}; "

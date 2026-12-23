@@ -74,7 +74,7 @@ def without_empty_turns(messages: list[dict], thoughts: bool = False) -> list[di
             if m.get("tool_calls") or _text_of(m.get("content")).strip() or _has_image(m.get("content")):
                 behind = False
             else:
-                thought = bool(str(m.get("reasoning_content") or "").strip())
+                thought = past_reasoning.has_reasoning(m)
                 if i < len(messages) - 1 and not (thoughts and thought and not behind):
                     continue
                 behind = behind or thought
@@ -298,7 +298,7 @@ class TemplateProfile:
                 return 0
             if not tools and kwargs.get("drop_thinking") is not False:
                 asked = max((i for i, m in enumerate(messages) if m.get("role") == "user"), default=-1)
-        return sum(bool(m.get("reasoning_content")) for m in messages[asked + 1:])
+        return sum(past_reasoning.has_reasoning(m) for m in messages[asked + 1:])
 
     def tools(self, tools):
         """The request's tools (flat: name, description, parameters) as the template reads them."""

@@ -391,8 +391,8 @@ class Keep(EveryModel):
 
 
 class Journal(EveryModel):
-    """The request's record counts the earlier replies, those that came with reasoning, those whose reasoning is in the prompt, and those that
-    were sent with some and came without; the last is said, once a client."""
+    """The request's record counts the earlier replies, those that came with reasoning, those whose reasoning is in the prompt, and those of
+    ours that were sent with some and are here without; the last is said, once a client."""
 
     def counts(self, front):
         return front.svc.request_records()[0]["past_reasoning"]
@@ -402,8 +402,9 @@ class Journal(EveryModel):
             for seed in range(25):
                 rng, turns, came = random.Random(seed), [ASKED], 0
                 for k in range(rng.randrange(1, 9)):
-                    thought = {"reasoning_content": f"WHY{k}!"} if rng.random() < 0.7 else {}
-                    came += bool(thought)
+                    why = rng.choice([f"WHY{k}!", f"WHY{k}!", f"\n WHY{k}!\n", "\n", "  ", "", None])
+                    thought = {} if why is None else {"reasoning_content": why}
+                    came += "WHY" in (why or "")                    # (blanks are none)
                     if rng.random() < 0.5:
                         turns += [{"role": "assistant", "content": rng.choice(["", "Said."]), "tool_calls": [{**CALLS[0], "id": f"c{k}"}], **thought}, {**RESULT, "tool_call_id": f"c{k}"}]
                     else:
@@ -411,7 +412,7 @@ class Journal(EveryModel):
                 more = {"reasoning_effort": rng.choice([None, "none", "low"]), "chat_template_kwargs": rng.choice([{}, {"drop_thinking": False}])}
                 with self.subTest(seed=seed):
                     text = front.text(CHAT, turns, tools=rng.random() < 0.5, **more)
-                    self.assertEqual(self.counts(front), {"replies": sum(t["role"] == "assistant" for t in turns), "came": came, "written": text.count("WHY"), "lost": 0})
+                    self.assertEqual(self.counts(front), {"replies": sum(t["role"] == "assistant" for t in turns), "came": came, "written": text.count("WHY"), "ours_without": 0})
 
     REPLIES = {"deepseek": 'WHY</think>Said.\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name="f">\n<｜DSML｜ parameter name="a" string="false">1</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls>',
                "flash-next": "WHY\n</think>\n\nSaid.\n\n<tool_call>\n<function=f>\n<parameter=a>\n1\n</parameter>\n</function>\n</tool_call>"}
@@ -439,7 +440,7 @@ class Journal(EveryModel):
             return [{k: v for k, v in t.items() if k != "reasoning_content"} for t in turns]
         return [{**t, "content": [b for b in t["content"] if b["type"] != "thinking"]} for t in turns]
 
-    def test_replies_that_lost_their_reasoning_are_said_once_a_client(self):
+    def test_replies_of_ours_without_their_reasoning_are_said_once_a_client(self):
         for model in ("deepseek", "deepseek, written", "flash-next"):
             front = self.fronts[model]
             for path in (CHAT, MESSAGES, RESPONSES):
@@ -449,21 +450,29 @@ class Journal(EveryModel):
                     def said(history, agent, tools=True):
                         _, _, out = front.post(path, {asks: [ASKED, *history], **({"tools": TOOLS[path]} if tools else {})}, agent)
                         self.assertNotIn("WHY", out)
-                        return [x for x in out.splitlines() if "came back without the reasoning" in x]
+                        return [x for x in out.splitlines() if "of ours came back without" in x]
 
                     self.assertEqual(said(turns, f"whole-{api}/1"), [])
-                    self.assertEqual(self.counts(front), {"replies": 1, "came": 1, "written": 1, "lost": 0})
+                    self.assertEqual(self.counts(front), {"replies": 1, "came": 1, "written": 1, "ours_without": 0})
                     bare = self.without_reasoning(path, turns)
                     self.assertEqual(said(bare, f"bare-{api}/1", tools=False), [])          # (nothing would be written of it)
-                    self.assertEqual(self.counts(front)["lost"], 1)
+                    self.assertEqual(self.counts(front)["ours_without"], 1)
                     lines = said(bare, f"bare-{api}/1")
                     self.assertEqual(len(lines), 1)
-                    self.assertIn(f"{path}: 1 of 1 earlier replies came back without the reasoning this server sent", lines[0])
-                    self.assertEqual(self.counts(front), {"replies": 1, "came": 0, "written": 0, "lost": 1})
+                    self.assertIn(f"{path}: 1 reply of ours came back without its reasoning, of 1 earlier ones (in a request from 127.0.0.1 bare-{api}/1)", lines[0])
+                    self.assertEqual(self.counts(front), {"replies": 1, "came": 0, "written": 0, "ours_without": 1})
                     self.assertEqual(said(bare, f"bare-{api}/1"), [])                       # once
                     self.assertEqual(len(said(bare, f"other-{api}/1")), 1)
                     self.assertEqual(said(self.reply(front, model, path, thinks=False), "never/1"), [])   # it never had any
-                    self.assertEqual(self.counts(front)["lost"], 0)
+                    self.assertEqual(self.counts(front)["ours_without"], 0)
+
+    def test_a_reply_of_text_alone_is_not_seen(self):
+        """It has no id of ours: the docs say so."""
+        front = self.fronts["deepseek"]
+        front.play("WHY</think>Said.")
+        front.post(CHAT, {"messages": [ASKED], "tools": TOOLS[CHAT]})
+        _, _, said = front.post(CHAT, {"messages": [ASKED, {"role": "assistant", "content": "Said."}, ASKED], "tools": TOOLS[CHAT]}, "text/1")
+        self.assertEqual((self.counts(front), "of ours" in said), ({"replies": 1, "came": 0, "written": 0, "ours_without": 0}, False))
 
     def test_the_ids_kept_have_an_end(self):
         front = self.fronts["deepseek"]
