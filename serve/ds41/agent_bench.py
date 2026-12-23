@@ -199,7 +199,16 @@ class Session:
         if not calls:   # said it is done, or was cut off: the user has it go on
             self.messages.append(dict(role="user", content="Go on: take the next file or question that is still open, one short step at a time." if row["finish"] == "stop"
                                       else "Your reply was cut off. Go on with one short step."))
+        if getattr(self.c.args, "even", False):   # (soak.py has none)
+            for i, m in enumerate(self.messages[-max(1, len(calls)):]): m["content"] = self.even(m["content"], EVEN[(self.at + 7 * self.seed) % len(EVEN)] if i == 0 else 0)
         return row
+
+    def even(self, text, size):   # cut to so many characters, or gone on with pieces of other files until there are so many
+        text, names, k = self.repo.cut(text.splitlines(), cap=max(100, size)) if text else "", sorted(self.repo.files), 31 * self.seed + 17 * self.at
+        while size - len(text) > 60:
+            f, k = names[k % len(names)], k + 1
+            text += f"\n\nBeside it, {f}:\n" + self.repo.files[f][:max(0, size - len(text) - len(f) - 14)]
+        return text
 
 
 def moved_on(d):   # another conversation of the same length: the same exchanges, a thought and call with its answer each, from another place on
@@ -244,6 +253,7 @@ def tier(text, stages):
                 capture_ms=cap[-1] - cap[0] if len(cap) > 1 else 0.0)
 
 
+EVEN = 0, 330, 0, 1900, 450, 0, 3400, 0, 420, 1700, 0, 2450, 500, 0, 4700, 300, 0, 2050, 750, 1500   # --even: characters a turn has to read, in turn: spread as in the first arms on eight cards, 300 tokens on the mean
 MANY = dict(four=4, five=5, six=6)   # phases of as many long sessions at once
 
 
@@ -258,6 +268,7 @@ def main():
     ap.add_argument("--think", default="high", help="none, low, high, max: as the client asks for it")
     ap.add_argument("--turns", type=int, default=12, help="of an agent alone; where several work, of the first to end twice as many")
     ap.add_argument("--secs", type=float, help="four, five, six: everybody goes on this long, instead of --turns")
+    ap.add_argument("--even", action="store_true", help="what a turn adds to read is as long in every run, whatever the model asked for (EVEN)")
     ap.add_argument("--every", type=float, default=4.0, help="returns1, returns2: seconds from one of a's requests to its next, if the one before is through")
     ap.add_argument("--returns", type=int, default=15, help="returns1, returns2: how many of them")
     ap.add_argument("--most", type=int, default=1000, help="tokens a reply may have")

@@ -167,10 +167,10 @@ case ${1:-} in
     load) held load8 "$2" 900 load8.sh "${3:-22}" "${@:4}";;
     cuts) list=("${@:3}"); (( ${#list[@]} )) || list=(20 22 22 20)
         profile "${FROM:-1024}"
-        for cut in "${list[@]}"; do held "cut$N-$cut" "$2" 1700 std_agents.sh "$cut" "LABEL=cut$cut" "PHASES=open-a open-b two beside three" "ARGS=--turns ${TURNS:-22}" POOL="$POOL" "${how[@]}" "SET=$set" ${EXTRA:-} || exit; done
+        for cut in "${list[@]}"; do held "cut$N-$cut" "$2" 1700 std_agents.sh "$cut" "LABEL=cut$cut" "PHASES=open-a open-b two beside three" "ARGS=--turns ${TURNS:-22} --even" POOL="$POOL" "${how[@]}" "SET=$set" ${EXTRA:-} || exit; done
         mapfile -t runs < <(newest "cut$N-*" "${#list[@]}"); beside "${runs[@]}"; facts "${runs[@]}"
         declare -A of; for k in "${!list[@]}"; do of[${list[k]}]+=",${runs[k]}"; done; sides=(); for cut in $(printf '%s\n' "${list[@]}" | awk '!s[$0]++'); do sides+=("cut$cut=${of[$cut]#,}"); done
-        judge --phases two,three "${sides[@]}";;
+        judge --phases two,three "${sides[@]}"; (cd "$here" && python3 window_rate.py --arms "${sides[@]}");;
     writers) held "writers8-$3" "$2" 1000 writers8.sh "$3";;
     turns) turns "${@:2}";;
     candidate) profile "${FROM:-1024}"; held "candidate$N-${3:-22}" "$2" 3000 candidate.sh "${3:-22}" LABEL=eight "POOL=$POOL" "${clean[@]}" "${@:4}";;
