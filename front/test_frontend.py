@@ -305,9 +305,9 @@ class QuotedToolCallCloser(unittest.TestCase):
         # replace a text and an alternative a mark, with a pack of over a thousand texts, some inside others, some cut short or run together
         import random
         import re as re_
-        from front.frontend import TOOL_LITERAL_TAGS, literal_tags, mark_think_literals, unmark_think_literals
+        from front.frontend import DS41, TOOL_LITERAL_TAGS, literal_tags, mark_think_literals, unmark_think_literals
         controls = [f"<｜place▁holder▁no▁{i}｜>" for i in range(1200)] + ["<｜User｜>", "<｜Assistant｜>", "<｜tool▁call▁begin｜>", "<｜tool▁calls▁begin｜>", "<|im_start|>", "｜>x", "<｜"]
-        tags = literal_tags(controls)
+        tags = literal_tags(controls, DS41)
         rng = random.Random(3)
         bits = [*controls[:3], *controls[-7:], "<think>", "</think>", "<tool_response>", "</tool_response>", "｜DSML｜", "<dsml:", "<", "｜", ">", "|", "x", " ", "é", "\n", "no▁1"]
         for role in ("user", "assistant", "tool"):

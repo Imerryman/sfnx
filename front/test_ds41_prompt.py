@@ -40,7 +40,8 @@ class Written(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.tok, cls.template = pack()
-        cls.profile, cls.tags = template_profile(cls.template), literal_tags(cls.tok.control_tokens)
+        cls.profile = template_profile(cls.template)
+        cls.tags = literal_tags(cls.tok.control_tokens, cls.profile)
 
     def rendered(self, messages, tools, kwargs):
         marked, marked_tools, quotes = mark_think_literals(messages, tools, self.tags, self.profile.tool_response_wrap)

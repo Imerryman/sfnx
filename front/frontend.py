@@ -435,8 +435,9 @@ TOOL_LITERAL_TAGS = {"</tool_call>": "\U000F0E07", "<tool_call>": "\U000F0E08", 
 # well (ids 128825, 128840, 128841), so a tool result quoting a call (a file that documents the format) handed the model
 # real markup.  The model's own encoder (encoding.py tokenize_prompt) reads the text of every message as text, the
 # assistant's too, so unlike `</tool_call>` an assistant message keeps none: its calls are written from "tool_calls".
+# No other model has such tokens, and none of their prompts is marked for them: literal_tags() adds these for DeepSeek's profile.
 DSML_TAGS = {"｜DSML｜": "\U000F0E0B", "<dsml:": "\U000F0E0C", "</dsml:": "\U000F0E0D"}
-LITERAL_TAGS = {**THINK_TAGS, **VISION_TAGS, **TOOL_LITERAL_TAGS, **DSML_TAGS}
+LITERAL_TAGS = {**THINK_TAGS, **VISION_TAGS, **TOOL_LITERAL_TAGS}
 THINK_MARKS = {v: k for k, v in LITERAL_TAGS.items()}
 CONTROL_MARK0 = 0xF0E10      # the control tokens' marks start here, clear of the two sets above
 
@@ -480,13 +481,14 @@ class LiteralTags(dict):
         return found
 
 
-def literal_tags(controls) -> dict[str, str]:
+def literal_tags(controls, profile: "TemplateProfile | None" = None) -> dict[str, str]:
     """LITERAL_TAGS plus a mark for each control token's text (`controls`: the tokenizer's CONTROL literals,
     <|im_start|>, <|im_end|>, <|endoftext|>, ...).  The rendered prompt is encoded with those literals parsed, so one
     written inside a message - a file an agent reads, a pasted chat template - opened or ended a turn there.  Longest
-    first, as the tokenizer matches them: a literal inside a longer one is not marked before it."""
-    tags = {**LITERAL_TAGS, **{c: chr(CONTROL_MARK0 + k) for k, c in enumerate(c for c in controls
-                                                                                if c not in LITERAL_TAGS)}}
+    first, as the tokenizer matches them: a literal inside a longer one is not marked before it.  `profile`: the
+    template's; DeepSeek's has DSML_TAGS too."""
+    known = {**LITERAL_TAGS, **DSML_TAGS} if profile is not None and profile.output == "deepseek" else LITERAL_TAGS
+    tags = {**known, **{c: chr(CONTROL_MARK0 + k) for k, c in enumerate(c for c in controls if c not in known)}}
     tags = dict(sorted(tags.items(), key=lambda t: -len(t[0])))
     marks = set(tags.values())
     # A literal with a mark in it may only come to be as another one is replaced: such a pack is gone through one by one.
