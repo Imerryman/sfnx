@@ -63,8 +63,14 @@ def words(ex, of):   # what only its requests say: runs of six words of its inst
 own = {(x["run"], x["ex"]): None for x in attempts}
 
 
-def whose(at, body):   # the attempt a request belongs to: by its time, and by its words where several were open
+def edited(ex, of):   # the names of the files aider lets the model edit, as its first message lists them
+    f = json.loads(text(folder(ex, of) / ".meta/config.json") or "{}").get("files", {})
+    return {Path(x).name for x in f.get("solution", []) if x not in ("CMakeLists.txt", "Cargo.toml", *f.get("test", []), *f.get("example", []))}
+
+
+def whose(at, body):   # the attempt a request belongs to: by its time, then the files it names (one exercise is there in several languages, with the same text), then its words
     open_ = [x for x in attempts if x["a"] - 1 <= at <= x["b"] + 1]
+    if m := re.search(r"modify the supplied files: ([^\\\n]+)", body): open_ = [o for o in open_ if edited(o["ex"], o["run"]) == set(m[1].split())] or open_
     if len(open_) < 2: return open_[0] if open_ else None
     x = re.findall(r"\w+", body); said = {" ".join(x[i:i + 6]) for i in range(len(x) - 6)}
     for o in open_:
