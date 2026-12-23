@@ -28,7 +28,8 @@
 
 namespace fnx::ds41 {
 
-constexpr int BULK_WATCHED = 512;
+constexpr int BULK_WATCHED = 2048;    // rows of a chunk: FNX_DS41_BULK_QUICK's second bit
+constexpr int BULK_PRICED = 512;      // and FNX_DS41_BULK_CPU_US, unless it says otherwise
 struct BulkOption {
     int rows = 0;     // a chunk's, at most; 0: off
     int least = 0;    // FNX_DS41_BULK_LEAST: shorter reads go in windows
@@ -46,7 +47,7 @@ struct BulkOption {
     // FNX_DS41_BULK_CPU_US=LEAST,EACH,ROW[,ROWS]: what an expert costs the CPU pool, us, in a chunk of up to ROWS rows (512; bulk_prices): LEAST, its
     // read from RAM, or EACH and ROW a row where that is more. cpu_pool_bench on a chunk's calls says 141,65,22.5
     double cpu_least = 0, cpu_each = 145, cpu_row = 10;
-    int cpu_rows = BULK_WATCHED;
+    int cpu_rows = BULK_PRICED;
 };
 constexpr int BULK_RAW_EXPERTS = 4;   // experts a buffer for copies from RAM holds, and a launch of them takes
 constexpr int BULK_TAPS = 128;        // the last rows of a prompt, as far back as a window, or the draft, looks

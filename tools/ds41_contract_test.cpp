@@ -1074,7 +1074,7 @@ void bulk_plan() {
         setenv("FNX_DS41_BULK_CPU_US", "141,65,22.5", 1);
         const auto o = with("2048", nullptr, nullptr);
         expect(o.cpu_least == 141 && o.cpu_each == 65 && o.cpu_row == 22.5, "other prices");
-        const auto near = bulk_prices(o, BULK_WATCHED), far = bulk_prices(o, BULK_WATCHED + 1), was = bulk_prices(BulkOption{}, 190);
+        const auto near = bulk_prices(o, BULK_PRICED), far = bulk_prices(o, BULK_PRICED + 1), was = bulk_prices(BulkOption{}, 190);
         expect(near.cpu_us(2) == 141 && near.cpu_us(10) == 290 && far.cpu_us(2) == was.cpu_us(2) && far.least_us == 0, "for short chunks only");
         setenv("FNX_DS41_BULK_CPU_US", "141,65,22.5,1600", 1);
         const auto longer = with("2048", nullptr, nullptr);
