@@ -142,6 +142,10 @@ four and 3.0 with six. A short read keeps one stage busy at a time, so the stage
 of the 1.0 s that a request waits before its own read with four agents, 0.7 s go by while somebody else's is read (six: 1.3 of 2.6 s). Reading all waiting prompts in one pass would save only 13 to 18% of the reading time: 64% of the reads find
 nobody else waiting with four agents, 41% with six.
 
+**Medium reads starve with six agents.** A read gives way to every shorter one that waits, however often (`giveway_new_tokens`, `giveway_times: 100`). With six agents 10 of 86 reads had done so; they had some 1,300 tokens to read, waited 7.5 s on the
+mean and 13.2 s at the longest, and all four of the slowest one in twenty were such reads. The longest let nine others past, among them reads of 1,233 and 644 tokens. The rule is there for long reads, and those still need it; it should
+only let clearly shorter ones past, or end after a few seconds. (The server reports such a read as one new token and the rest as cached.)
+
 **Room:** with 983,040 positions nobody was refused, parked or paused for want of pages, not even with six agents. That costs 25 experts on the cards (4,335 and 3,928).
 
 Four to six had about twice as much to read a second as two and three (216 to 259 tokens against 104 and 134), and ran on another load. The table puts them at equal work, but over that distance the ranges are wide: that there is no large gain
