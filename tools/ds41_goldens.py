@@ -148,14 +148,14 @@ def tool(cid, text):
     return {"role": "tool", "tool_call_id": cid, "content": text}
 
 
-def case(messages, official_messages=None, tools=None, effort=None, request=None, mode="thinking"):
+def case(messages, official_messages=None, tools=None, effort=None, request=None, mode="thinking", drop=True):
     """`request`: the request's own fields beside messages and tools (its level); `messages`: the request's (calls
     with JSON-text arguments, as clients send them); `official_messages`: the same with dict arguments, when they
-    differ."""
+    differ; `drop`: encoding.py's drop_thinking."""
     req = {"messages": messages, **({"tools": tools} if tools else {}), **(request or {})}
     return {"api": "openai", "request": req,
             "official": {"messages": official_messages or messages, "tools": tools, "thinking_mode": mode,
-                         "reasoning_effort": effort}}
+                         "reasoning_effort": effort, **({} if drop else {"drop_thinking": False})}}
 
 
 Q1, Q2 = "What is 2+2?", "And 3+3?"
@@ -206,6 +206,12 @@ CASES = {
                                        user(Q2)]),
     "earlier_reasoning_thinking_off": case([user(Q1), assistant("4", "Two and two."), user(Q2)], mode="chat",
                                            request={"reasoning_effort": "none"}),
+    # the same kept: the request asks for it
+    "earlier_reasoning_kept": case([{"role": "system", "content": SYS}, user(Q1), assistant("4", "Two and two."), user(Q2)],
+                                   request={"chat_template_kwargs": {"drop_thinking": False}}, drop=False),
+    # a turn that was cut while it thought has its reasoning and no answer
+    "cut_while_thinking": case([{"role": "system", "content": SYS}, user(Q1), assistant("", "Two and"), user("Go on.")], tools=TOOLS),
+    "cut_while_thinking_no_tools": case([user(Q1), assistant("", "Two and"), user("Go on.")]),
     # a tool turn in a conversation that declares no tools now: the reasoning of the current turn (since the last real
     # question) stays across the call, the one before it goes
     "current_turn_keeps_reasoning": case(
@@ -219,6 +225,13 @@ CASES = {
          user("Now this tool output."), assistant("", "Read it.", CALL1, raw=True), tool("call_a", QUOTE)],
         [{"role": "system", "content": SYS}, user(QUOTE), assistant("Sure: </think> is the end marker.", "Quoted."),
          user("Now this tool output."), assistant("", "Read it.", CALL1), tool("call_a", QUOTE)],
+        tools=TOOLS),
+    # ... and so they are inside a reasoning: a model that reads about its own format thinks about it too
+    "markers_in_reasoning_are_text": case(
+        [{"role": "system", "content": SYS}, user("What does the template write?"), assistant("Its own markup.", QUOTE), user("Go on."),
+         assistant("", QUOTE + "</think>", CALL1, raw=True), tool("call_a", "12 C")],
+        [{"role": "system", "content": SYS}, user("What does the template write?"), assistant("Its own markup.", QUOTE), user("Go on."),
+         assistant("", QUOTE + "</think>", CALL1), tool("call_a", "12 C")],
         tools=TOOLS),
     # Anthropic's shapes: a budget's level, tool_use / tool_result blocks and input_schema tools
     "anthropic_budget": {
@@ -287,7 +300,7 @@ class FastTokenizer:
 def official(enc, tok, template, c: dict) -> tuple[str, list[int]]:
     """The case's prompt (the template's render, which must equal encode_messages') and its ids (tokenize_prompt)."""
     o = c["official"]
-    kwargs = {"thinking_mode": o["thinking_mode"]}
+    kwargs = {"thinking_mode": o["thinking_mode"], "drop_thinking": o.get("drop_thinking", True)}
     if o["reasoning_effort"] is not None:
         kwargs["reasoning_effort"] = o["reasoning_effort"]
     rendered = template.render(messages=copy.deepcopy(o["messages"]), tools=copy.deepcopy(o["tools"]),
@@ -299,7 +312,8 @@ def official(enc, tok, template, c: dict) -> tuple[str, list[int]]:
         if msgs[0]["role"] != "system":
             msgs.insert(0, {"role": "system", "content": ""})
         msgs[0]["tools"] = copy.deepcopy(o["tools"])
-    prompt = enc.encode_messages(msgs, thinking_mode=o["thinking_mode"], reasoning_effort=o["reasoning_effort"])
+    prompt = enc.encode_messages(msgs, thinking_mode=o["thinking_mode"], reasoning_effort=o["reasoning_effort"],
+                                 drop_thinking=kwargs["drop_thinking"])
     if str(prompt) != rendered:
         raise SystemExit(f"ds41_goldens: the chat template and encoding.py disagree on {c}:\n--- template\n{rendered!r}"
                          f"\n--- encoding.py\n{str(prompt)!r}")

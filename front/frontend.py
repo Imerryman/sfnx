@@ -31,6 +31,8 @@ import jinja2.ext
 from jinja2 import nodes
 from jinja2.sandbox import ImmutableSandboxedEnvironment
 
+from front import past_reasoning
+
 LOGGER = logging.getLogger(__name__)
 
 
@@ -55,15 +57,29 @@ class GenerationBlock(jinja2.ext.Extension):
         return caller()
 
 
-def without_empty_turns(messages: list[dict]) -> list[dict]:
+def without_empty_turns(messages: list[dict], thoughts: bool = False) -> list[dict]:
     """Completed empty assistant turns are no examples for the next reply: they go, but for the final message.
-    (#843.  STRATA_KEEP_EMPTY_TURNS=1 renders them as before.)"""
+    (#843.  STRATA_KEEP_EMPTY_TURNS=1 renders them as before.)  One that thought and said nothing is such an example too: a
+    Qwen that found three of them, the same question asked again after each, did the same a fourth time.
+
+    `thoughts` (ChatTemplate.keeps_thoughts, DeepSeek's): a turn that was cut or stopped while it thought stays, as the
+    model's own encoder writes it, or all of that is thought again.  Of several with no real reply between them only the
+    last stays, or the history would show the model twice how to think and say nothing: the same trap."""
     if os.environ.get("STRATA_KEEP_EMPTY_TURNS") == "1":
         return list(messages)
-    return [m for i, m in enumerate(messages)
-            if i == len(messages) - 1 or not (isinstance(m, dict) and m.get("role") == "assistant"
-                                              and not m.get("tool_calls") and not _text_of(m.get("content")).strip()
-                                              and not _has_image(m.get("content")))]
+    kept, behind = [], False              # behind: a turn that only thought follows this one, before any real reply
+    for i in range(len(messages) - 1, -1, -1):
+        m = messages[i]
+        if isinstance(m, dict) and m.get("role") == "assistant":
+            if m.get("tool_calls") or _text_of(m.get("content")).strip() or _has_image(m.get("content")):
+                behind = False
+            else:
+                thought = past_reasoning.has_reasoning(m)
+                if i < len(messages) - 1 and not (thoughts and thought and not behind):
+                    continue
+                behind = behind or thought
+        kept.append(m)
+    return kept[::-1]
 
 
 class ChatTemplate:
@@ -82,11 +98,13 @@ class ChatTemplate:
         env.globals["raise_exception"] = raise_exception
         self.source = Path(path).read_text(encoding="utf-8")
         self.template = env.from_string(self.source)
+        # without_empty_turns' `thoughts`
+        self.keeps_thoughts = D_CALLS in self.source
         self.caps = self._detect_caps()
 
     def render(self, messages: list[dict], tools: list[dict] | None = None, add_generation_prompt: bool = True,
                **kwargs) -> str:
-        return self.template.render(messages=without_empty_turns(messages), tools=tools,
+        return self.template.render(messages=without_empty_turns(messages, self.keeps_thoughts), tools=tools,
                                     add_generation_prompt=add_generation_prompt, **kwargs)
 
     def _detect_caps(self) -> dict[str, bool]:
@@ -182,14 +200,16 @@ IMAGE_PARTS = ("image_url", "input_image", "image")
 LATE_NOTE = "strata_late_note"
 
 # Thinking levels as clients spell them -> the client's level: low, medium, high or xhigh, or None for no thinking
-# (enable_thinking=false).  The loaded template's own spelling of each level is its TemplateProfile's.
+# (enable_thinking=false).  The loaded template's own spelling of each level is its TemplateProfile's; so is a "minimal"
+# that is a level (TemplateProfile.minimal).
 EFFORT = {"none": None, "off": None, "minimal": None, "disabled": None, "false": None,
           "low": "low", "medium": "medium", "high": "high", "xhigh": "xhigh", "max": "xhigh", "maximum": "xhigh"}
 
 
-def effort_kwargs(value) -> dict:
+def effort_kwargs(value, minimal: str | None = None) -> dict:
     """A reasoning effort as given by a client -> the template's kwargs, in the client's levels (TemplateProfile.kwargs
-    turns them into the template's).  Unknown values are a 400, not a crash."""
+    turns them into the template's).  `minimal`: the loaded model's (TemplateProfile.minimal), known here so that it is a
+    level, or no thinking, before two fields that name an effort are put together.  Unknown values are a 400, not a crash."""
     if value is None or value == "":
         return {}
     if value is False:
@@ -197,8 +217,18 @@ def effort_kwargs(value) -> dict:
     key = str(value).strip().lower()
     if key not in EFFORT:
         raise ValueError(f"unknown reasoning effort {value!r}: use none, low, medium, high or xhigh")
-    level = EFFORT[key]
+    level = minimal if key == "minimal" else EFFORT[key]
     return {"enable_thinking": False} if level is None else {"reasoning_effort": level}
+
+
+def drop_kwargs(req: dict) -> dict:
+    """{"chat_template_kwargs": {"drop_thinking": false}}, on every API: the earlier turns' reasoning stays in a request
+    without tools as well (TemplateProfile.drops_reasoning); true: it goes, whatever the config's keep_past_reasoning says."""
+    given = req.get("chat_template_kwargs")
+    drop = given.get("drop_thinking") if isinstance(given, dict) else None
+    if drop is not None and not isinstance(drop, bool):
+        raise ValueError(f"chat_template_kwargs.drop_thinking={drop!r}: expected true or false")
+    return {} if drop is None else {"drop_thinking": drop}
 
 
 def budget_effort(tokens) -> dict:
@@ -242,9 +272,14 @@ class TemplateProfile:
     image_pad: str = "<|image_pad|>"
     image_start: str | None = "<|vision_start|>"
     image_end: str | None = None
+    drops_reasoning: bool = False   # leaves the reasoning from before the last question out of a request without tools,
+                                    # unless told `drop_thinking=false`; the other templates write all of it
+    minimal: str | None = None      # the client's level that a "minimal" is, where the model's makers say so; else no thinking
 
     def kwargs(self, kwargs: dict) -> dict:
         """The template kwargs with the client's level in the template's spelling."""
+        if not self.drops_reasoning:
+            kwargs = {k: v for k, v in kwargs.items() if k != "drop_thinking"}
         if self.no_thinking is not None and kwargs.get("enable_thinking") is False:
             kwargs = {k: v for k, v in kwargs.items() if k != "enable_thinking"}
             return {**kwargs, **dict(self.specials), "reasoning_effort": self.no_thinking}
@@ -254,6 +289,16 @@ class TemplateProfile:
         if level not in self.levels:
             raise ValueError(f"reasoning effort {level!r} has no level in the {self.name} template")
         return {**kwargs, **dict(self.specials), "reasoning_effort": self.levels[level]}
+
+    def reasoning_written(self, messages: list[dict], tools, kwargs: dict) -> int:
+        """How many of the messages' reasonings the prompt holds (`kwargs`: the template's, as kwargs() gives them)."""
+        asked = -1
+        if self.drops_reasoning:
+            if kwargs.get("enable_thinking") is False:
+                return 0
+            if not tools and kwargs.get("drop_thinking") is not False:
+                asked = max((i for i, m in enumerate(messages) if m.get("role") == "user"), default=-1)
+        return sum(past_reasoning.has_reasoning(m) for m in messages[asked + 1:])
 
     def tools(self, tools):
         """The request's tools (flat: name, description, parameters) as the template reads them."""
@@ -297,8 +342,9 @@ NANO = TemplateProfile("nano", {"low": "low", "medium": "high", "high": "high", 
 # `<think>` right after `<｜Assistant｜>` while thinking and `</think>` there with it off (the template's "chat" mode,
 # which it takes as enable_thinking=false), the answer right after the model's own `</think>` with no line break (so no
 # quoted-tag tell, #537), and the reasoning from before the last question dropped unless the request declares tools
-# (the template's drop_thinking, on by default).  The effort is a budget the template writes as `Reasoning Effort: n`:
-# a client's low is its low (50), medium and high its high (75: it has no level between), xhigh its max (100).  EFFORT
+# (the template's drop_thinking, on by default: drops_reasoning).  The effort is a budget the template writes as `Reasoning Effort: n`:
+# a client's minimal and low are its low (50; DeepSeek's API: "`minimal` is accepted and mapped to `low`", and only
+# `none` turns the thinking off), medium and high its high (75: it has no level between), xhigh its max (100).  EFFORT
 # folds a client's "max" into xhigh, so that is the only way to 100 (the template's own map gives xhigh 75, as
 # DeepSeek's API does; Nano's profile makes the same choice).  call_gap is 0 because the two newlines the template puts
 # between `</think>` (or the answer) and a call block are part of forced_call_dsml's opener: run() writes it after
@@ -307,7 +353,7 @@ DS41 = TemplateProfile("deepseek", {"low": "low", "medium": "high", "high": "hig
                        "<｜Assistant｜><think>", "<｜Assistant｜></think>",
                        "</think>", f"\n\n{_WRAP_UP}</think>", 0, False, False, "deepseek",
                        output="deepseek", stop_tokens=("<｜end▁of▁sentence｜>",), turn_token="<｜User｜>",
-                       image_pad="<｜deepseek_image｜>", image_start=None, image_end=None)
+                       image_pad="<｜deepseek_image｜>", image_start=None, image_end=None, drops_reasoning=True, minimal="low")
 PROFILES = (QWEN38, QWEN4, NANO, DS41)
 
 
@@ -377,8 +423,10 @@ def _parts_of(content):
 # The blocks a messages request may carry: text, the image parts, thinking, tool_use and tool_result.
 # redacted_thinking is allowed only to be dropped without an error: another server's encrypted reasoning, which
 # carries nothing this server can read - the same reason responses.py's _reasoning_text gives for another server's
-# encrypted_content.
+# encrypted_content.  A reply that has nothing else is counted (front/past_reasoning.py) and said once.
 ANTHROPIC_BLOCKS = ("text",) + IMAGE_PARTS + ("thinking", "tool_use", "tool_result", "redacted_thinking")
+# ... and a message of any role but the assistant's, which has no reasoning: such a block in it is left out like any other it cannot carry
+ANTHROPIC_ASKED = tuple(k for k in ANTHROPIC_BLOCKS if k not in ("thinking", "redacted_thinking"))
 
 
 def _check_parts(content, path: str, kinds):
@@ -733,8 +781,10 @@ def tool_arguments(raw) -> dict:
     return {"arguments": json.dumps(raw, ensure_ascii=False)}
 
 
-def openai_to_messages(req: dict) -> tuple[list[dict], list[dict] | None, dict]:
-    """OpenAI Chat Completions -> (template messages, template tools, template kwargs)."""
+def openai_to_messages(req: dict, past: past_reasoning.Past | None = None,
+                       minimal: str | None = None) -> tuple[list[dict], list[dict] | None, dict]:
+    """OpenAI Chat Completions -> (template messages, template tools, template kwargs).  `past`: gets what the earlier
+    replies came back with.  `minimal`: effort_kwargs'."""
     messages = []
     for i, m in enumerate(_object_list(req.get("messages"), "messages")):
         role = m.get("role")
@@ -742,13 +792,14 @@ def openai_to_messages(req: dict) -> tuple[list[dict], list[dict] | None, dict]:
             role = "system"
         # an image is read in a user, tool or assistant message; the system prompt takes text only, as _text_of reads
         images = role in ("user", "tool", "assistant")
-        content = _check_parts(m.get("content"), f"messages[{i}].content",
-                               TEXT_PARTS + IMAGE_PARTS if images else TEXT_PARTS)
+        content = _check_parts(m.get("content"), f"messages[{i}].content", (TEXT_PARTS + IMAGE_PARTS if images else TEXT_PARTS)
+                               + (past_reasoning.CONTENT_KINDS if role == "assistant" else ()))
         out = {"role": role, "content": _parts_of(content) if images else _text_of(content)}
         if role == "tool" and m.get("tool_call_id") is not None:
             out["tool_call_id"] = m["tool_call_id"]       # a template may order a call's results by it (Qwen4's)
-        if m.get("reasoning_content"):
-            out["reasoning_content"] = m["reasoning_content"]
+        reasoning = past_reasoning.of_message(m, past) if role == "assistant" else ""
+        if reasoning:
+            out["reasoning_content"] = reasoning
         if m.get("tool_calls"):
             calls = []
             for c in _object_list(m["tool_calls"], "tool_calls"):
@@ -768,13 +819,16 @@ def openai_to_messages(req: dict) -> tuple[list[dict], list[dict] | None, dict]:
     reasoning = req.get("reasoning") if isinstance(req.get("reasoning"), dict) else {}
     given = req.get("reasoning_effort")
     # `false` is a level (thinking off, effort_kwargs): an `or` between the two fields dropped it
-    kwargs.update(effort_kwargs(given if given is not None and given != "" else reasoning.get("effort")))
+    kwargs.update(effort_kwargs(given if given is not None and given != "" else reasoning.get("effort"), minimal))
     # the vLLM / llama.cpp convention: {"chat_template_kwargs": {"enable_thinking": false, "reasoning_effort": "low"}}
     for k, v in (req.get("chat_template_kwargs") or {}).items():
         if k == "enable_thinking" and not v:
             kwargs = {"enable_thinking": False}
         elif k == "reasoning_effort" and "enable_thinking" not in kwargs:
-            kwargs.update(effort_kwargs(v))
+            kwargs.update(effort_kwargs(v, minimal))
+    kwargs.update(drop_kwargs(req))
+    if past is not None:
+        past.saw(messages)
     return _late_system_to_user(messages), tools, kwargs
 
 
@@ -807,8 +861,10 @@ def pin_billing_stamp(system: str) -> str:
     return "".join(s)
 
 
-def anthropic_to_messages(req: dict, think_unasked: bool = True) -> tuple[list[dict], list[dict] | None, dict]:
-    """Anthropic Messages -> (template messages, template tools, template kwargs).  `think_unasked`: a request
+def anthropic_to_messages(req: dict, think_unasked: bool = True, past: past_reasoning.Past | None = None,
+                          minimal: str | None = None) -> tuple[list[dict], list[dict] | None, dict]:
+    """Anthropic Messages -> (template messages, template tools, template kwargs).  `past`, `minimal`: as
+    openai_to_messages'.  `think_unasked`: a request
     without "thinking", an effort or a budget gets the template's default (it thinks), as through 0.1.31; False
     renders it without thinking (#278, the config's "anthropic_thinking": "on_request")."""
     messages = []
@@ -817,7 +873,8 @@ def anthropic_to_messages(req: dict, think_unasked: bool = True) -> tuple[list[d
         messages.append({"role": "system",
                          "content": pin_billing_stamp(_text_of(_check_parts(system, "system", TEXT_PARTS)))})
     for i, m in enumerate(_object_list(req.get("messages"), "messages")):
-        content = _check_parts(m.get("content"), f"messages[{i}].content", ANTHROPIC_BLOCKS)
+        kinds = ANTHROPIC_BLOCKS if m.get("role") == "assistant" else ANTHROPIC_ASKED
+        content = _check_parts(m.get("content"), f"messages[{i}].content", kinds)
         if isinstance(content, str):
             messages.append({"role": m["role"], "content": content})
             continue
@@ -825,9 +882,11 @@ def anthropic_to_messages(req: dict, think_unasked: bool = True) -> tuple[list[d
                 isinstance(b, dict) and b.get("type") == "tool_result" for b in content):
             messages.append({"role": "user", "content": _parts_of(content)})
             continue
-        text, reasoning, calls, parts = [], [], [], []
+        text, reasoning, calls, parts, unread = [], [], [], [], []
         for j, block in enumerate(content or []):
             kind = block.get("type")
+            if kind not in kinds:
+                continue
             if kind == "text":
                 text.append(block.get("text", ""))
                 parts.append(block)
@@ -835,6 +894,8 @@ def anthropic_to_messages(req: dict, think_unasked: bool = True) -> tuple[list[d
                 parts.append(block)
             elif kind == "thinking":
                 reasoning.append(block.get("thinking", ""))
+            elif kind == "redacted_thinking":
+                unread.append(kind)
             elif kind == "tool_use":
                 call = {"function": {"name": block.get("name"), "arguments": tool_arguments(block.get("input"))}}
                 if block.get("id") is not None:
@@ -848,6 +909,8 @@ def anthropic_to_messages(req: dict, think_unasked: bool = True) -> tuple[list[d
                 if block.get("tool_use_id") is not None:
                     result["tool_call_id"] = block["tool_use_id"]
                 messages.append(result)
+        if not past_reasoning.more_than_blanks("".join(reasoning)):
+            past_reasoning.nothing_in(unread, past)
         if text or calls or reasoning or parts:
             # an image sent beside tool results stays in this turn instead of being dropped
             out = {"role": m["role"], "content": _parts_of(parts) if _has_image(parts) else "".join(text)}
@@ -871,7 +934,7 @@ def anthropic_to_messages(req: dict, think_unasked: bool = True) -> tuple[list[d
     if isinstance(thinking, dict) and thinking.get("type") == "disabled":
         kwargs["enable_thinking"] = False
     elif effort:
-        kwargs.update(effort_kwargs(effort))
+        kwargs.update(effort_kwargs(effort, minimal))
     elif isinstance(thinking, dict) and thinking.get("budget_tokens"):
         kwargs.update(budget_effort(thinking["budget_tokens"]))
     elif thinking is None and not req.get("reasoning_budget_tokens") and not think_unasked:
@@ -882,6 +945,9 @@ def anthropic_to_messages(req: dict, think_unasked: bool = True) -> tuple[list[d
         # A config's reasoning_effort still applies: Service.with_shared sets output_config before this runs.  A
         # request that gives its own reasoning_budget_tokens (#123) asks for thinking, so it thinks as before.
         kwargs["enable_thinking"] = False
+    kwargs.update(drop_kwargs(req))
+    if past is not None:
+        past.saw(messages)
     return _late_system_to_user(messages), tools, kwargs
 
 
