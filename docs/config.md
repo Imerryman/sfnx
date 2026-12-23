@@ -53,7 +53,8 @@ conversation with a 100-token turn counts as 150k and waits out any shorter cold
 `keep_past_reasoning: true` (default off; DeepSeek only, the other templates always do): the reasoning of earlier turns
 stays in a request without tools as well. DeepSeek's own encoder leaves out what comes before the last question then
 (`drop_thinking`), and keeps all of it once tools are declared. A request can say it for itself on every API, and wins:
-`"chat_template_kwargs": {"drop_thinking": false}`, or `true`. Kept, a turn's reasoning stays in the context for good,
+`"chat_template_kwargs": {"drop_thinking": false}`, or `true`; `null` is the same as not saying it, as for an effort or
+a sampling field, and anything else is a 400. Kept, a turn's reasoning stays in the context for good,
 and the next prompt begins with everything the engine holds; dropped, it parts from that at the last question. What
 became of it is in each request's record (`/api/requests`, the monitor's "Earlier reasoning"), as counts: `replies`
 in the request, those that `came` with reasoning, those `written` into the prompt, and `ours_without`: replies of ours

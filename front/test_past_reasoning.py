@@ -11,15 +11,16 @@ import functools
 import io
 import json
 import random
+import tempfile
 import unittest
 import urllib.error
 import urllib.request
 from pathlib import Path
 from unittest import mock
 
-from front.frontend import ChatTemplate, anthropic_to_messages
+from front.frontend import ChatTemplate, anthropic_to_messages, openai_to_messages
 from front.past_reasoning import SIGNATURE, client_name
-from front.server import ByteTokenizer, MockEngine, Service, load_tokenizer, serve
+from front.server import ByteTokenizer, MockEngine, Service, load_tokenizer, main, serve
 
 ROOT = Path(__file__).resolve().parents[1]
 PACK = ROOT / "data/tokenizer-ds41"
@@ -208,7 +209,8 @@ class Roles(EveryModel):
                              ([ASKED, call, {"type": "function_call_output", "call_id": "c1", "output": [part]}], "input[2].output[0].type")):
             with self.subTest(items=items):
                 status, raw, _ = self.fronts["deepseek"].post(RESPONSES, {"input": items})
-                self.assertEqual((status, json.loads(raw)["error"]["param"]), (400, param))
+                self.assertEqual(status, 400)
+                self.assertEqual(json.loads(raw)["error"]["param"], param)
 
 
 class CutWhileThinking(EveryModel):
@@ -394,6 +396,52 @@ class Keep(EveryModel):
                     self.assertEqual(self.asked(model, path), kept)
                     self.assertEqual(self.asked(model, path, True), usual)   # (a request's own word wins)
                     self.fronts[model].svc.keep_reasoning = False
+
+    def test_the_configs_key_reaches_the_service(self):
+        """main() with a run config, up to the service it starts to serve (mock engine, DeepSeek's pack)."""
+        class Started(Exception):
+            pass
+
+        def start(**cfg):
+            made, said = [], io.StringIO()
+
+            def stop(svc, **_):
+                made.append(svc)
+                raise Started
+            with tempfile.TemporaryDirectory() as d, mock.patch("front.server.serve", stop), mock.patch("front.server.lifeline.install_stop_handlers"), \
+                    contextlib.redirect_stdout(said):
+                path = Path(d) / "run.json"
+                path.write_text(json.dumps({"tokenizer": str(PACK), **cfg}))
+                with self.assertRaises(Started):
+                    main(["--engine", "mock", "--config", str(path), "--port", "0"])
+            return made[0], said.getvalue()
+
+        for cfg, kept in (({}, False), ({"keep_past_reasoning": False}, False), ({"keep_past_reasoning": True}, True)):
+            with self.subTest(cfg=cfg):
+                svc, said = start(**cfg)
+                self.assertEqual("WHY one" in svc.tok.decode(svc.encode_prompt(*openai_to_messages({"messages": self.TURNS[CHAT]}))), kept)
+                self.assertEqual("keep_past_reasoning" in said, kept)
+        for bad in ("true", 1, None):
+            with self.subTest(bad=bad), self.assertRaisesRegex(SystemExit, "keep_past_reasoning"):
+                start(keep_past_reasoning=bad)
+
+    def test_null_is_not_given(self):
+        for model in self.DEEPSEEK:
+            for keep in (False, True):
+                with self.subTest(model=model, keep=keep):
+                    self.fronts[model].svc.keep_reasoning = keep
+                    self.assertEqual(self.fronts[model].prompt(CHAT, self.TURNS[CHAT], tools=False, chat_template_kwargs={"drop_thinking": None}), self.asked(model, CHAT))
+
+    def test_the_kept_writer_writes_it_itself(self):
+        """Not the template it can fall back on, which would give the same ids and take a hundred times as long."""
+        front = self.fronts["deepseek, written"]
+        for path in self.TURNS:
+            for how in ("request", "config"):
+                with self.subTest(path=path, how=how), mock.patch.object(front.svc.template, "render", wraps=front.svc.template.render) as render:
+                    front.svc.keep_reasoning = how == "config"
+                    ids = self.asked("deepseek, written", path, False if how == "request" else None)
+                    self.assertIn("<think>WHY one</think>", front.engine.tok.decode(ids))
+                    render.assert_not_called()
 
     def test_with_the_thinking_off_there_is_none_to_keep(self):
         for model in self.DEEPSEEK:
