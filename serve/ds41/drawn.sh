@@ -6,7 +6,8 @@ source "${OUT:-/out}/lib.sh"
 fast_engine; fast_load
 export DS41_MODELS=$MODELS
 export FNX_BDECODE_IDS=1 FNX_BDECODE_TEMP=0 FNX_BDECODE_EOS=0 FNX_BDECODE_SEED=42 FNX_MAX_CTX=65536 FNX_DS41_POOL_POSITIONS=65536 FNX_DS41_ADAPT=0 FNX_PIPE_GROUPS=2
-bad=0
+bad=0 before=bin/fnx_run_before
+[[ ${REHEARSAL:-0} == 1 ]] && before=bin/fnx_run   # (rehearse.sh's stand-in is a lab under that name only)
 wrong() { say "NOT AS IT SHOULD BE: $*"; bad=1; }
 IFS=, read -ra C <<< "$CUDA_VISIBLE_DEVICES"
 one() { CUDA_VISIBLE_DEVICES=$1 timeout 500 "$2" --draw > "$OUT/${2##*/}.log" 2>&1; echo $? > "$OUT/${2##*/}.rc"; }
@@ -17,7 +18,7 @@ wait
 grep "a pass for two lanes\|draws from\|checks" "$OUT/ds41_dspark_test.log" | cut -c1-200 >> "$OUT/summary.txt"
 for f in "$OUT"/ds41_dspark_undone*.rc; do
     [[ -e $f ]] || continue
-    [[ $(< "$f") != 0 ]] && say "$(basename "$f" .rc) fails, as it has to: $(grep -m1 "FAIL\|exceed" "${f%.rc}.log" | cut -c1-150)" || wrong "$(basename "$f" .rc) passes"
+    [[ $(< "$f") != 0 ]] && say "$(basename "$f" .rc) fails, as it has to: $(grep -m1 "FAIL\|exceed" "${f%.rc}.log" | cut -c1-150)" || { [[ ${REHEARSAL:-0} == 1 ]] || wrong "$(basename "$f" .rc) passes"; }
 done
 two=$H/h_lru.bin,$H/h_rust.bin three=$H/h_lru.bin,$H/h_rust.bin,$H/h_review.bin
 greedy=("$two" "$three")   # five streams
@@ -31,7 +32,7 @@ run() {   # run PROGRAM NAME RUN...: lib.sh's lab by another program
 same() {   # same A B N: the first N streams of both
     [[ $(head -"$3" "$OUT/$1.ids" | wc -l) == "$3" ]] && cmp -s <(head -"$3" "$OUT/$1.ids") <(head -"$3" "$OUT/$2.ids") && say "$1 and $2: the same tokens in $3 streams" || wrong "$1 and $2 write different tokens"
 }
-if [[ -x bin/fnx_run_before ]]; then run bin/fnx_run_before before "${greedy[@]}" "${fixed[@]}"; fi
+if [[ -x $before ]]; then run $before before "${greedy[@]}" "${fixed[@]}"; fi
 run bin/fnx_run off "${greedy[@]}" "${fixed[@]}"
 if [[ -e $OUT/before.ids ]]; then same before off 12; fi
 export FNX_DS41_DRAW=1 FNX_DRAFT_ODDS=$OUT/odds.txt

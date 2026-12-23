@@ -16,13 +16,13 @@ if me.startswith("ds41_dspark"):
     sys.exit(int(("undone" in me) != (fault == me)))
 draw = env.get("FNX_DS41_DRAW") == "1" and fault != "the switch does nothing"
 name = "before" if me.endswith("before") else "on" if env.get("FNX_DS41_DRAW") == "1" else "off"
-for run in sys.argv[4:]:
+for run in sys.argv[5:]:   # (MODEL lanes_decode block N RUN...)
     if run[0] == "@": env.update([run[1:].split("=", 1)]); continue
     hot = env.get("FNX_BDECODE_TEMP", "0") != "0"
     print(f"lanes_decode {{run}}: 50.0 tok/s")
     for i, p in enumerate(run.split(",")):
         salt = (draw if hot else 0) + 5 * (fault == name + (" sampled" if hot else " greedy") and i == 1)
-        print(f"lanes_decode ids lane={{i}}:", *((k * 31 + i + 7 * hot + salt) % 1000 for k in range(int(sys.argv[3]))))
+        print(f"lanes_decode ids lane={{i}}:", *((k * 31 + i + 7 * hot + salt) % 1000 for k in range(int(sys.argv[4]))))
 if name == "on" and fault != "no log":
     import test_draft_odds as T
     T.log(env["FNX_DRAFT_ODDS"], 0.5, drawn_ones=fault != "the law")

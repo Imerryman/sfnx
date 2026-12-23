@@ -152,7 +152,7 @@ void numbers() {
             std::vector<int> t = l->ctx;
             for (size_t j = 0; j < l->drafts.size(); ++j) {
                 const auto [a, b] = toy::tail2(t);
-                const auto p = law(toy::target(a, b), l->s, t), q = law(toy::drafter((int) j, a, b), l->s, t);
+                const auto p = law(toy::target(a, b), l->s, t), q = law(toy::drafter((int) j, a, b), sampling(l->s.temperature), t);   // (a draft is drawn at the request's temperature, without its other rules)
                 const int d = l->drafts[j];
                 std::vector<double> v{toy::overlap(toy::chances(toy::target(a, b)), toy::chances(toy::drafter((int) j, a, b))), p[(size_t) d], toy::overlap(p, q), q[(size_t) d], *std::max_element(p.begin(), p.end())};
                 const auto shaped = [&](double warm, size_t most) {   // the drafter's best `most`, to the power 1 / warm

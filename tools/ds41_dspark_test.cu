@@ -785,6 +785,9 @@ void test_draw(cudaStream_t st) {
     std::vector<float> conf(N + RANK), logits((size_t) T * VOCAB), conf_h(T);
     for (auto& v : conf) v = rng.normal(0.05f);
     for (auto& v : logits) v = rng.normal(2.5f);
+    // a token in each row with something like half of the probability, as in a text, at the ends of the vocabulary and of its first blocks: there a key left standing or a token left out shows
+    const int per = VOCAB / K::DS_MK_BLOCKS, strong[BLK] = {0, VOCAB - 1, per - 1, per, 2 * per + 255};
+    for (int t = 0; t < T; ++t) logits[(size_t) t * VOCAB + strong[t % BLK]] = 15 + rng.normal(0.5f);
     for (auto& v : conf_h) v = rng.normal(1.0f);
     std::vector<int> tok(L);
     for (auto& v : tok) v = rng.below(VOCAB);

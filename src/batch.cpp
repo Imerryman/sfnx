@@ -288,7 +288,7 @@ std::vector<BatchDecoder::Emitted> BatchDecoder::settle_rows(const Pending& pw, 
             }
         }
         if (odds_ && !L.said.empty()) {   // (reads what the window and the source left, draws nothing, changes nothing)
-            odds_->window(L.lane, L.ctx, L.s, L.drafts, L.said, cand.data() + b, a - 1, drawn);
+            odds_->window(L.lane, L.ctx.size(), L.s, L.drafts, L.said, cand.data() + b, a - 1, drawn);
             L.said.clear();
         }
         if (!L.block && !L.drafts.empty()) {   // draft position j was reached if every draft before it stood

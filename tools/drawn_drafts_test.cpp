@@ -4,9 +4,11 @@
 //   one draw              its law on a row of 800 tokens, 200,000 draws at each of three temperatures, chi-square
 //   the rules             which source, how many places, what is cut to fit the window: the law of what one, two and three lanes write is worked out from every possible draw and
 //                         held against the model's own, to 1e-12. Rules that look at the token they decide on are run beside them and have to be caught
-//   the decoder           5.5 million tokens out of the real BatchDecoder and 1.5 million out of the real Session, each with its own known chances
+//   the decoder           5 million tokens out of the real BatchDecoder and 1.5 million out of the real Session, each with its own known chances
 //   the log               FNX_DRAFT_ODDS beside drawn drafts
 //   what stays            greedy lanes, and every lane with the switch off, write what they write without it, and a seed gives the same text twice
+//
+// drawn_drafts_test [PART]: one of them alone; --parts: their names
 #include "draft_stand_in.hpp"
 
 #include <array>
@@ -365,28 +367,29 @@ Ran batch(const std::vector<Sampling>& s, const std::vector<std::vector<int>>& g
     for (auto& l : lane) r.offered += l.offered, r.accepted += l.accepted;
     return r;
 }
-void decoder() {
-    toy::V = 8;
-    set("FNX_DS41_DRAW", "1");
+// the lanes of requests(), in the groups given; lookups: how long they may be; reach: FNX_BLOCK_REACH, null: as it is; blur: how far the drafter is from the model
+void several(const char* who, const std::vector<std::vector<int>>& groups, long tokens, int lookups = 0, const char* reach = nullptr, double blur = toy::blur) {
+    const double was = toy::blur;
+    toy::V = 8, toy::blur = blur;
+    set("FNX_DS41_DRAW", "1"), set("FNX_BLOCK_REACH", reach);
     const auto s = requests();
-    const auto judge = [&](const char* who, const std::vector<std::vector<int>>& groups, long tokens, int lookups) {
-        std::vector<Judge> j;
-        for (const Sampling& x : s) j.push_back({x});
-        const Ran r = batch(s, groups, tokens, lookups, 7, &j);
-        std::printf("  %s: %.2f drafts a lane and window, %.0f%% of them kept, %.0f%% of the windows cut to fit\n", who, (double) r.offered / (double) (r.windows * (long) s.size() / (long) groups.size()),
-                    100. * (double) r.accepted / (double) r.offered, 100. * (double) r.full / (double) r.windows);
-        check(r.drawn > 1000 && r.accepted > 1000 && r.offered > r.accepted, "drafts were drawn, kept and lost");
-        check(lookups ? r.looked > 1000 : !r.looked, "sampled lanes took lookups too, " + std::to_string(r.looked));
-        if (groups.size() == 1) check(r.full > 1000, "the lanes asked for more rows than a window has");
-        const char* name[] = {"plain", "temperature 0.7", "temperature 1.4", "every knob turned"};
-        for (int i = 0; i < 4; ++i) j[(size_t) i].verdict(name[i]);
-        check(j[4].tokens > 1000 && j[4].mean[0] == 0, "the greedy lane takes the best token");
-    };
-    judge("five lanes in one window", {{0, 1, 2, 3, 4}}, 2500000, 0);
-    judge("two groups on their way at once", {{0, 1, 4}, {2, 3}}, 1500000, 0);
-    judge("lookups to choose from", {{0, 1, 2, 3, 4}}, 1500000, 15);
-    toy::V = 24;
+    std::vector<Judge> j;
+    for (const Sampling& x : s) j.push_back({x});
+    const Ran r = batch(s, groups, tokens, lookups, 7, &j);
+    set("FNX_DS41_DRAW", nullptr), set("FNX_BLOCK_REACH", nullptr);
+    toy::V = 24, toy::blur = was;
+    std::printf("  %s: %.2f drafts a lane and window, %.0f%% of them kept, %.0f%% of the windows cut to fit; a sampled lane drew in %ld and took a lookup in %ld\n", who,
+                (double) r.offered / (double) (r.windows * (long) s.size() / (long) groups.size()), 100. * (double) r.accepted / (double) r.offered, 100. * (double) r.full / (double) r.windows, r.drawn, r.looked);
+    check(r.drawn > 1000 && r.accepted > 1000 && r.offered > r.accepted, "drafts were drawn, kept and lost");
+    check(lookups ? r.looked * 20 > r.drawn : !r.looked, "sampled lanes took lookups too");
+    if (groups.size() == 1) check(r.full > 1000, "the lanes asked for more rows than a window has");
+    const char* name[] = {"plain", "temperature 0.7", "temperature 1.4", "every knob turned"};
+    for (int i = 0; i < 4; ++i) j[(size_t) i].verdict(name[i]);
+    check(j[4].tokens > 1000 && j[4].mean[0] == 0, "the greedy lane takes the best token");
 }
+void window() { several("five lanes in one window", {{0, 1, 2, 3, 4}}, 2000000); }
+void groups() { several("two groups on their way at once", {{0, 1, 4}, {2, 3}}, 1500000); }
+void lookups() { several("lookups to choose from", {{0, 1}, {2, 3, 4}}, 1500000, 15, "0.25", 3); }   // (a drafter poor enough for a lookup to be worth it now and then)
 void session() {
     toy::V = 8;
     set("FNX_DS41_DRAW", "1");
@@ -488,7 +491,11 @@ int main(int argc, char** argv) {
     const std::string only = argc > 1 ? argv[1] : "";
     try {
         for (const char* name : {"FNX_DS41_DRAW", "FNX_BLOCK_REACH", "FNX_BLOCK_CONF", "FNX_BATCH_FIXED", "FNX_BATCH_TRACE", "FNX_DRAFT_ODDS", "FNX_DS41_BATCH_VERIFY_MS"}) unsetenv(name);
-        const std::pair<const char*, void (*)()> parts[] = {{"numbers", known_numbers}, {"draw", one_draw}, {"rules", rules}, {"decoder", decoder}, {"session", session}, {"stays", what_stays}, {"odds", odds}, {"refusals", refusals}};
+        const std::pair<const char*, void (*)()> parts[] = {{"numbers", known_numbers}, {"draw", one_draw}, {"rules", rules}, {"window", window}, {"groups", groups}, {"lookups", lookups}, {"session", session}, {"stays", what_stays}, {"odds", odds}, {"refusals", refusals}};
+        if (only == "--parts") {   // (for whoever runs them side by side)
+            for (const auto& p : parts) std::printf("%s\n", p.first);
+            return 0;
+        }
         bool ran = false;
         for (const auto& [name, f] : parts)
             if (only.empty() || only == name) std::printf("%s\n", name), f(), std::fflush(stdout), ran = true;

@@ -58,7 +58,7 @@ def test_it_is_said_whether_the_log_fits(tmp_path, capsys):
     W = D.windows([log(tmp_path / "d", 0.5, drawn_ones=True)], heads)
     assert abs(D.stood(W, heads)[3]) < 4 < D.stood(W, [{**h, "by": "best"} for h in heads])[3]
     shifted = [w[1:] + w[:1] for w in W]   # each place with the next one's numbers
-    for w in shifted: w[0] = {**w[0], "best": w[0]["best"] * 0.9}
+    for w in shifted: w[0] = {**w[0], "best": w[0]["best"] * 0.9, "drawn": w[0]["drawn"] * 0.9}
     D.report(shifted, heads)
     assert "IT DOES NOT" in capsys.readouterr().out
 

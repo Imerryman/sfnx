@@ -4,9 +4,9 @@
 // the sum of min(p, q), and that sum is what DSpark's stated chance was trained on. Both are known for every drafted row of a window, however far the window got, so one run of
 // best tokens tells what drawn ones would be worth.
 //
-// p is the row's distribution as the sampler makes it (penalties, top_k, top_p, min_p, temperature); q the drafter's best logits for the place (as many as it hands over, 64) through
-// the same. A token that is not among them counts as one it never draws. Behind the first place both are those behind the drafts before it, best tokens or drawn ones (FNX_DS41_DRAW):
-// `best` is always what the drafter's best token would do there.
+// p is the row's distribution as the sampler makes it (penalties, top_k, top_p, min_p, temperature); q the drafter's best logits for the place (as many as it hands over, 64) at the
+// request's temperature and nothing else, as FNX_DS41_DRAW draws. A token that is not among them counts as one it never draws. Behind the first place both are those behind the drafts
+// before it, best tokens or drawn ones: `best` is always what the drafter's best token would do there.
 #pragma once
 
 #include <algorithm>
@@ -24,19 +24,6 @@
 
 namespace fnx {
 
-// a row's candidates with its penalties applied on the host, as k_topk_rows does on the cards, in its order: logit descending, token ascending
-inline std::vector<std::pair<float, int>> penalized(std::vector<std::pair<float, int>> cand, const Engine::Penalties::Row& pen) {
-    if (pen.counts.empty()) return cand;
-    for (auto& [logit, token] : cand)
-        for (const auto& [t, count] : pen.counts)
-            if (t == token && count > 0) {
-                logit = logit <= 0.f ? logit * pen.repeat : logit / pen.repeat;
-                logit -= (float) count * pen.freq + pen.present;
-            }
-    std::sort(cand.begin(), cand.end(), [](const auto& a, const auto& b) { return a.first != b.first ? a.first > b.first : a.second < b.second; });
-    return cand;
-}
-
 struct PlaceOdds {
     static constexpr double WARM[] = {0.5, 0.7, 0.85, 1.25, 1.6};   // the drafter's temperature, times the request's
     double said = 0;    // the source's stated chance for the place, if the ones before it stand
@@ -48,9 +35,11 @@ struct PlaceOdds {
     double two = 0, four = 0;      // drawn from the drafter's two or four best alone
     double second = 0;             // p of the drafter's second choice
 
-    static PlaceOdds of(const BlockPosition& place, const std::vector<std::pair<float, int>>& row, const Sampling& s, const Engine::Penalties::Row& pen) {
+    static PlaceOdds of(const BlockPosition& place, const std::vector<std::pair<float, int>>& row, const Sampling& s) {
         PlaceOdds o;
-        const Dist p = make_dist(row, s), q = make_dist(penalized(place.candidates, pen), s);
+        Sampling plain;
+        plain.temperature = s.temperature, plain.top_p = 1, plain.top_k = 0, plain.min_p = 0;
+        const Dist p = make_dist(row, s), q = make_dist(place.candidates, plain);
         o.said = place.acceptance;
         o.best = p.prob(place.candidates.at(0).second);
         o.q1 = q.prob(place.candidates[0].second);
@@ -89,19 +78,16 @@ public:
         if (!blocks) throw std::runtime_error("FNX_DRAFT_ODDS: only a block source's drafts have odds to log (FNX_BATCH_DRAFTS=block)");
         return std::make_unique<DraftOdds>(std::getenv("FNX_DRAFT_ODDS"));
     }
-    // a sampled lane's window: its text so far, the drafts it offered and what the source said of them, its rows' candidates from its first row on, how many drafts stood
-    void window(int lane, const std::vector<int>& ctx, const Sampling& s, const std::vector<int>& drafts, const BlockDraft& said, const std::vector<std::pair<float, int>>* rows, int kept, bool drawn) {
+    // a sampled lane's window: how long its text is so far, the drafts it offered and what the source said of them, its rows' candidates from its first row on, how many drafts stood
+    void window(int lane, size_t tokens, const Sampling& s, const std::vector<int>& drafts, const BlockDraft& said, const std::vector<std::pair<float, int>>* rows, int kept, bool drawn) {
         if (said.size() < drafts.size()) throw std::logic_error("draft odds: a draft nobody said anything of");
-        std::string line = fixed("%c %d %zu %.3f %.3f", drawn ? 'd' : 'w', lane, ctx.size(), (double) s.temperature, (double) s.top_p) + fixed(" %zu %d", drafts.size(), kept);
-        std::vector<int> seen;   // what the penalties count: the text's last tokens, then the drafts before the place
-        if (penalizes(s)) seen.assign(ctx.size() > (size_t) s.pen_last_n ? ctx.end() - s.pen_last_n : ctx.begin(), ctx.end());
+        std::string line = fixed("%c %d %zu %.3f %.3f", drawn ? 'd' : 'w', lane, tokens, (double) s.temperature, (double) s.top_p) + fixed(" %zu %d", drafts.size(), kept);
         for (size_t j = 0; j < drafts.size(); ++j) {
             if (said[j].token != drafts[j] || said[j].candidates.empty()) throw std::logic_error("draft odds: a draft that is not what the source said, or without its candidates");
-            const PlaceOdds o = PlaceOdds::of(said[j], rows[j], s, penalizes(s) ? penalty_row(seen, s) : Engine::Penalties::Row{});
+            const PlaceOdds o = PlaceOdds::of(said[j], rows[j], s);
             line += fixed(" | %.4f %.4f %.4f %.4f %.4f", o.said, o.best, o.drawn, o.q1, o.p1);
             for (double x : o.warm) line += fixed(" %.4f", x);
             line += fixed(" %.4f %.4f %.4f", o.two, o.four, o.second);
-            if (penalizes(s)) seen.push_back(drafts[j]);
         }
         std::fprintf(f_.get(), "%s\n", line.c_str());
         if (++lines_ % 32 == 0) std::fflush(f_.get());

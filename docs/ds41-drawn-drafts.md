@@ -67,7 +67,7 @@ So would sharing the rows by what each stream asks for, or by the likeliest plac
 - one draw: 200,000 from a row of 2,000 tokens at three temperatures, chi-square;
 - the rules by full enumeration: for many small models each, with one, two and three streams, the law of what the streams write together is worked out from every possible draw and equals the model's to 1e-12. The four
   rules above are run beside it and are caught;
-- 5.5 million tokens out of the real `BatchDecoder` (five streams in one window, two groups on their way at once, and with lookups to choose from; four samplings, among them one with top_k, top_p, min_p and
+- 5 million tokens out of the real `BatchDecoder` (five streams in one window, two groups on their way at once, and with lookups to choose from; four samplings, among them one with top_k, top_p, min_p and
   penalties) and 1.5 million out of the real `Session`. Each token is held against its own known chances. The bound is printed with the result;
 - greedy streams, and all with the switch off, write what they write without it; the same seeds give the same text twice.
 
