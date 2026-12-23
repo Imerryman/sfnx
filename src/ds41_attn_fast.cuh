@@ -129,6 +129,8 @@ __device__ __forceinline__ int fp4_biased(unsigned c) {
 }
 __device__ __forceinline__ int dp4(int a, int b, int c) { return __dp4a(a, b, c); }
 constexpr int SCORE_KEYS = 256;
+// RAW: the queries and weights as they were projected: rope(), round() and the weights' 1/64 are done here too (FNX_DS41_MERGE)
+template <bool RAW>
 __global__ void __launch_bounds__(SCORE_KEYS) k_scores_fast(const float* qi, const float* w, const Row* rows, int ratio, const int* entries,
                                                             const int* counts, float* scores, int stride) {
     __shared__ int4 q8[32][8];       // [head][32 words]
@@ -144,7 +146,14 @@ __global__ void __launch_bounds__(SCORE_KEYS) k_scores_fast(const float* qi, con
     qi += size_t(t) * 32 * 128;
     w += size_t(t) * 32;
     for (int g = tid >> 5; g < 128; g += SCORE_KEYS / 32) {
-        const float v = qi[g * 32 + lane], a = lanes_max<32>(fabsf(v));
+        float v = qi[g * 32 + lane];
+        if constexpr (RAW) {
+            if (g & 2) v = rotate_lane(v, (g & 1) * 32 + lane, rows[t].pos, true, false);
+            int k;
+            unsigned code;
+            v = round_lane<Grid::IndexFP4>(v, k, code);
+        }
+        const float a = lanes_max<32>(fabsf(v));
         // The grid's largest value is 3, 4 or 6 times the group's scale, so 1/8 of the power of two at or below it
         // divides every value, 15 times at most.
         const float u = a > 0.f ? ldexpf(1.f, ilogbf(a) - 3) : 0.f;
@@ -187,7 +196,7 @@ __global__ void __launch_bounds__(SCORE_KEYS) k_scores_fast(const float* qi, con
             s = dp4(v[4], b.x, s), s = dp4(v[5], b.y, s), s = dp4(v[6], b.z, s), s = dp4(v[7], b.w, s);
             dot = fmaf(float(s) * unit[h][g], ks[g], dot);
         }
-        total = fmaf(w[h], fmaxf(dot, 0.f), total);
+        total = fmaf(RAW ? w[h] * 0x1p-6f : w[h], fmaxf(dot, 0.f), total);
     }
     out[c] = total;
 }

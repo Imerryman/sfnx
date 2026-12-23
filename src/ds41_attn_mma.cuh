@@ -71,8 +71,9 @@ struct KeySeg {
         }
     }
 };
-// PART: two tiles of the keys a block (blockIdx.z; the first wsplits blocks have the window's), and out is attention()'s part, for k_merge_fast
-template <bool PART>
+// PART: two tiles of the keys a block (blockIdx.z; the first wsplits blocks have the window's), and out is attention()'s part, for k_merge_fast.
+// TURN: the queries come as they were projected, and rope() is done here (FNX_DS41_MERGE)
+template <bool PART, bool TURN = false>
 __global__ void __launch_bounds__(BA_THREADS) k_attn_tiles(const float* __restrict__ q, const Row* __restrict__ rows, int slots, int ratio,
                                                           const int* __restrict__ picks, const float* __restrict__ sinks, float* __restrict__ out, int heads, int wsplits) {
     using namespace nvcuda;
@@ -91,7 +92,24 @@ __global__ void __launch_bounds__(BA_THREADS) k_attn_tiles(const float* __restri
     const int from = PART ? int(blockIdx.z) * BA_SPLIT : 0, tiles = PART ? from + BA_SPLIT : wtiles + (ratio ? TOP / BA_KEYS : 0);
     if (picks) picks += (size_t) t * TOP;
     q += ((size_t) t * heads + h0) * BA_DIM;
-    for (int e = tid; e < BA_HEADS * BA_DIM; e += BA_THREADS) qh[e / BA_DIM * BA_LD + e % BA_DIM] = __float2half_rn(q[e]);
+    if constexpr (TURN) {   // a head's last 64 columns are the last threads' second ones
+        const bool last = tid >= BA_THREADS - 64;
+        float c = 1.f, s = 0.f;
+        if (last) {
+            const float angle = float(r.pos) * frequencies[(ratio ? 32 : 0) + (tid - (BA_THREADS - 64)) / 2];
+            c = cosf(angle), s = sinf(angle);
+        }
+        for (int e = tid; e < BA_HEADS * BA_DIM; e += BA_THREADS) {
+            float v = q[e];
+            if (last && e % BA_DIM >= BA_DIM - 64) {
+                const float o = q[e ^ 1];
+                v = e & 1 ? o * s + v * c : v * c - o * s;
+            }
+            qh[e / BA_DIM * BA_LD + e % BA_DIM] = __float2half_rn(v);
+        }
+    } else {
+        for (int e = tid; e < BA_HEADS * BA_DIM; e += BA_THREADS) qh[e / BA_DIM * BA_LD + e % BA_DIM] = __float2half_rn(q[e]);
+    }
     if (tid < BA_HEADS) sm[tid] = -INFINITY, sz[tid] = 0.f;
     const int row = tid / 16, col = tid % 16;   // this thread's: head `row`; keys col and col + 16; columns col + 16 j
     float o[BA_DIM / 16];

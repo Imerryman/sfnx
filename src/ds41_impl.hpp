@@ -96,6 +96,7 @@ struct CardBuf {
     unsigned *gmask=nullptr,*counter=nullptr,*err=nullptr;
     Job* jobs=nullptr;
     ds41_attn::Row* desc=nullptr;
+    ds41_attn::Row* all_desc=nullptr;int *row_counts=nullptr;   // FNX_DS41_MERGE: every layer's rows (layer - the stage's first, row), and what each row sees at ratio 1, 2
     DsLane* current=nullptr; DsLane active;
     int *ctl=nullptr,*pt=nullptr,*mrope=nullptr,*row_pos=nullptr,*pipe_seq=nullptr;
     ds41::StageRing ring;
