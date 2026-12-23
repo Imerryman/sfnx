@@ -112,10 +112,11 @@ class Window(unittest.TestCase):
         self.broken("a given text's scores, but-SUM_HALVES.lgr: not today's", score + "p.write_text('others')", SKIP="none")
         self.broken("a given text's scores, but-SUM_HALVES.lgr: not today's", score + "p.unlink()", SKIP="none")
 
-        # every file cut the same way: they are alike all the same
-        cut = "if me == 'fnx_run':\n for a in args:\n  if a.startswith('logits='): p = pathlib.Path(a.split(',')[3]); p.write_bytes(p.read_bytes()[:{}])"
-        self.broken(r"today's: 680 places scored and 1 in scores-today.lgr, of 680", cut.format(20 + 520), SKIP="none")
-        self.broken(r"today's: 680 places scored and no whole file in scores-today.lgr, of 680", cut.format(20 + 520 * 679 + 100), SKIP="none")
+        # every file wrong in the same way, so that they are alike all the same: cut behind a place and within one, a place too many, places without a score; and whole, but one more than asked for
+        every = "if me == 'fnx_run':\n for a in args:\n  if a.startswith('logits='): p = pathlib.Path(a.split(',')[3]); b = p.read_bytes(); p.write_bytes({})"
+        for wrong in ("b[:20 + 520]", "b[:20 + 520 * 679 + 100]", "b + bytes(520)", "b[:4] + bytes(4) + b[8:20] + bytes(8 * 680)"):
+            self.broken(r"today's: 680 places scored and no whole file in scores-today.lgr, of 680", every.format(wrong), SKIP="none")
+        self.broken(r"today's: 680 places scored and 681 in scores-today.lgr, of 680", every.format("b[:16] + (681).to_bytes(4, 'little') + b[20:] + bytes(520)"), SKIP="none")
         self.broken(r"today's: 1 places scored and 680 in scores-today.lgr, of 680", "lines[:] = [x.replace(': 680 places', ': 1 places') for x in lines]", SKIP="none")
 
     def test_what_an_arm_did(self):

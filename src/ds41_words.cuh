@@ -101,10 +101,10 @@ __device__ __forceinline__ void put_turns(const Turns& t, int card, int count, i
 // by every block that sends, before its first word: threads 0 .. count - 1 wait for the others' turns, and the barrier has the whole block behind them
 __device__ __forceinline__ void take_turns(const Turns& t, int card, int count, int use, Patience& patience) {
     const int c = threadIdx.x;
-    if (c < count && c != card)
-        if (look<AT_TURN>(t.in + c, true) != turn_of(t, use))
-            while (look<AT_TURN, true>(t.in + c, true) != turn_of(t, use))
-                if (patience.out()) break;
+    if (c < count && c != card && look<AT_TURN>(t.in + c, true) != turn_of(t, use))
+        do {
+            if (patience.out()) break;
+        } while (look<AT_TURN, true>(t.in + c, true) != turn_of(t, use));
     __syncthreads();
 }
 // two fp32 values a word

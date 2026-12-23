@@ -61,15 +61,15 @@ def read(out, name):
 
 
 def places(path):
-    """how many places' scores a file holds, whole (fnx_run.cpp's run_logits); None: it is no such file, or ends within one or behind the last"""
+    """how many places' scores a file holds (fnx_run.cpp's run_logits, 64 a place); None: it is no such file, or holds another number of them than it says"""
     try: data = open(path, "rb").read()
     except OSError: return None
     if len(data) < 16 or data[:4] != b"LGR1": return None
     k, prompt = struct.unpack_from("<Ii", data, 4)
     at = 12 + 4 * prompt
     if prompt < 0 or len(data) < at + 4: return None
-    says, (held, rest) = struct.unpack_from("<i", data, at)[0], divmod(len(data) - at - 4, 8 + 8 * k)
-    return None if rest else held if held == says else min(held, says)
+    says = struct.unpack_from("<i", data, at)[0]
+    return says if k == 64 and len(data) - at - 4 == says * (8 + 8 * k) else None
 
 
 def fault(late, asked, cards):
