@@ -242,7 +242,7 @@ void Engine::stage_capture_rows() {
     try {
         for (int slot = 0; slot < stage_slots(); ++slot)
             for (int T = 1; T <= MAXT; ++T) {
-                const std::vector<int> key{-1, -2, slot};
+                const std::vector<int> key = rows_key(slot);
                 bool hit = false;
                 const size_t gi = graph_pick(cb_[0]->batch_graphs, T, key, hit, nullptr);
                 if (!hit) stage_capture(SW_ROWS, gi, key, {0}, {T}, T, slot, true);
@@ -439,10 +439,10 @@ Engine::StageWin& Engine::stage_launch(StageKind kind, const std::vector<int>& l
     // three streams' time to record, and in the end more of a card than it had.
     const std::vector<int> split = key;
     const bool by_rows = w.by_rows;
-    if (by_rows) key = {-1, int(cb_[0]->win.on)};
+    if (by_rows) key = rows_key(slot);
+    else
 #endif
-    key.push_back(-2);
-    key.push_back(slot);
+    key.push_back(-2), key.push_back(slot);
     const bool win = kind == SW_VERIFY && !w.by_rows;
     std::vector<size_t> busy;
     for (const StageWin& o : wins_)

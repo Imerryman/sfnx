@@ -98,6 +98,17 @@ inline WindowOption window_option() {
         throw std::runtime_error("FNX_DS41_RING=" + std::to_string(o.ring) + " with " + window_names(o.on & ~WIN_RING) + ": never run together (FNX_DS41_WINDOW_FAST=2 takes it, for a lab)");
     return o;
 }
+// A graph's key: the lanes it is for, and all that its kernels were chosen by. For the graphs of a row count, which are for any lanes (FNX_DS41_GRAPH_BY_ROWS), with their slot. These
+// are recorded before the first request and looked for with every window: both ask here.
+inline std::vector<int> window_graph_key(std::vector<int> lanes, const WindowOption& o) {
+    lanes.push_back(int(o.on)), lanes.push_back(o.ring);
+    return lanes;
+}
+inline std::vector<int> rows_graph_key(int slot, const WindowOption& o) {
+    std::vector<int> key = window_graph_key({-1}, o);
+    key.push_back(-2), key.push_back(slot);
+    return key;
+}
 // The cards of a stage deal the work out among two or four; one alone has nothing to share.
 inline void window_stage(const WindowOption& o, int cards) {
     if (o.on && cards != 1 && cards != 2 && cards != 4)
