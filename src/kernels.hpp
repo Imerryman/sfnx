@@ -45,6 +45,7 @@ void mmvq(const DW& W, size_t w_stride, const Job* jobs, const int* njobs, int n
           float* out, int out_stride, void* st);
 // out[t][r] = W[r] . y[t] for t < T: W in the split Q8_0 layout [rows][cols], y q8_1 rows of cols
 void q8s_gemv(const Q8S& w, int rows, int cols, const void* y, float* out, int out_stride, int T, void* st);
+void q8s_width(int r);   // for a bench: r (1, 2 or 4) rows a warp in every q8s_gemv from here on; 0: by the matrix, as made
 // y[t][r] = W[r] . x[t] (f32 weights [rows][n], f32 x)
 void gemv_f32(const float* W, const float* x, float* y, int rows, int n, int T, void* st);
 // y[t][r] = W[r] . x[t], W bf16 [rows][n], x f32 [T][n] (n a multiple of 8), y [T][rows]

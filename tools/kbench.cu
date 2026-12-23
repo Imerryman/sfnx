@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <random>
 #include <tuple>
 #include <vector>
@@ -95,7 +96,34 @@ static void route_from_logits(const float* logits, int T, int* topi, float* topw
     cudaMemcpy(njobs, nj, sizeof nj, cudaMemcpyHostToDevice);
 }
 
-int main() {
+// `kbench widths`: the Q8_0 matrices of a window as the build's cards hold them, by rows a warp (q8s_gemv)
+static int widths() {
+    cudaSetDevice(0);
+    void* xq;
+    cudaMalloc(&xq, (size_t) MAXT * q8_1_bytes(N));
+    cudaMemset(xq, 0, (size_t) MAXT * q8_1_bytes(N));
+    for (auto [rows, cols, label] : {std::tuple{(2 * NKH + 2 * NVH) * HS / NCARD, N, "qkvz"}, std::tuple{N, NVH * HS / NCARD, "ssm_out"},
+                                     std::tuple{N, NQH * HD / NCARD, "wo"}, std::tuple{248320 / NCARD, N, "head"}}) {
+        Q8S s;
+        float* out;
+        cudaMalloc(&s.q, (size_t) rows * cols), cudaMalloc(&s.d, (size_t) rows * cols / 32 * 2), cudaMalloc(&out, (size_t) MAXT * rows * 4);
+        cudaMemset(s.q, 1, (size_t) rows * cols), cudaMemset(s.d, 0, (size_t) rows * cols / 32 * 2);
+        for (int T = 1; T <= MAXT; ++T) {
+            std::printf("%-8s %6d x %4d, %2d rows:", label, rows, cols, T);
+            for (const int r : {0, 1, 2, 4}) {
+                q8s_width(r);
+                std::printf("  %s %6.1f", r == 0 ? "now" : r == 1 ? "1" : r == 2 ? "2" : "4", time_us([&](cudaStream_t st) { q8s_gemv(s, rows, cols, xq, out, rows, T, st); }));
+            }
+            std::puts(" us");
+        }
+        q8s_width(0);
+        cudaFree(s.q), cudaFree(s.d), cudaFree(out);
+    }
+    return 0;
+}
+
+int main(int argc, char** argv) {
+    if (argc > 1 && !std::strcmp(argv[1], "widths")) return widths();
     std::mt19937 rng(1);
     cudaSetDevice(2);
     for (int T : {1, 2, 3, 4, 5, 8, 16}) {

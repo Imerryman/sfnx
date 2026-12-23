@@ -2317,6 +2317,7 @@ void q8s_launch(const Q8Segs& g, int rows, int cols, const block_q8_1* y, int T,
     if (tq) q8s_launch<R, true, SEG>(g, rows, cols, y, tq, td, T, s);
     else q8s_launch<R, false, SEG>(g, rows, cols, y, nullptr, nullptr, T, s);
 }
+int q8s_width_ = 0;
 template <bool SEG>
 void q8s_run(const Q8Segs& g, int rows, int cols, const void* y, int T, void* st) {
     if (cols % 16) throw std::runtime_error("q8s_gemv: columns must be a multiple of 16");
@@ -2327,6 +2328,10 @@ void q8s_run(const Q8Segs& g, int rows, int cols, const void* y, int T, void* st
     if constexpr (SEG) {
         if (rows < 8192) throw std::runtime_error("q8s_gemv_segs: compiled for 8192 rows or more (q, k and v)");
         q8s_launch<4, SEG>(g, rows, cols, yq, T, s);
+    } else if (q8s_width_) {   // a bench's
+        if (q8s_width_ == 1) q8s_launch<1, SEG>(g, rows, cols, yq, T, s);
+        else if (q8s_width_ == 2) q8s_launch<2, SEG>(g, rows, cols, yq, T, s);
+        else q8s_launch<4, SEG>(g, rows, cols, yq, T, s);
     } else {
 #if FNX_27B
         // up to 4 rows by the window (the 27B's windows, bin/s27_run S27_BENCH=1: 1 row 19.4 -> 18.3 ms, 4 rows
@@ -2344,6 +2349,10 @@ void q8s_run(const Q8Segs& g, int rows, int cols, const void* y, int T, void* st
 }
 }  // namespace
 
+void q8s_width(int r) {
+    if (r != 0 && r != 1 && r != 2 && r != 4) throw std::runtime_error("q8s_width: 0, 1, 2 or 4");
+    q8s_width_ = r;
+}
 void q8s_gemv(const Q8S& w, int rows, int cols, const void* y, float* out, int out_stride, int T, void* st) {
     Q8Segs g{};
     for (int s = 0; s < Q8S_SEGS; ++s) g.q[s] = w.q, g.d[s] = w.d, g.out[s] = out, g.end[s] = rows, g.stride[s] = out_stride;
