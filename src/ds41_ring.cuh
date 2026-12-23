@@ -11,8 +11,8 @@
 //   3  the way of 2 with two values a word and no tag, half its bytes (the other models' sum_direct, in fp32)
 #pragma once
 #include "ds41_model.hpp"
+#include "ds41_window_option.hpp"
 #include "ds41_words.cuh"
-#include "env.hpp"
 #include "model.hpp"
 #include <algorithm>
 #include <cuda_runtime.h>
@@ -21,11 +21,7 @@
 namespace fnx::ds41 {
 enum RingMode : int { RING_ORDERED = 0, RING_VOLATILE = 1, RING_DIRECT = 2, RING_PAIRS = 3 };
 constexpr int RING_PEERS = 4;
-inline int ring_mode_option() {
-    const auto v = env_int("FNX_DS41_RING", RING_ORDERED);
-    if (v < RING_ORDERED || v > RING_PAIRS) throw std::runtime_error("FNX_DS41_RING: 0 to 3");
-    return int(v);
-}
+inline int ring_mode_option() { return window_option().ring; }
 struct StageRing {
     int card = 0, count = 0;
     unsigned long long *in = nullptr, *ag = nullptr;

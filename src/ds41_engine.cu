@@ -326,15 +326,11 @@ WindowBytes window_bytes(const CardPlan& c,const StagePlan& st,int rows,int cont
 }
 void ds41_buffers(CardBuf& b,ds41::Runtime& rt,const Gguf& g,int k){
     auto& lc=rt.loader->cards.at(k);const auto& cp=rt.plan.model.cards.at(k);const auto& sp=rt.plan.model.stages.at(cp.stage);
-    const auto flag=[](const char* name){const auto v=env_int(name,0);if(v!=0&&v!=1)throw std::runtime_error(std::string(name)+": 0 or 1");return v==1;};
-    const bool small=flag("FNX_DS41_SMALL_CODE");ds41::set_small_code(small);ds41::set_sum_halves(flag("FNX_DS41_SUM_HALVES"));
-    rt.merge=flag("FNX_DS41_MERGE");rt.engram_share=flag("FNX_DS41_ENGRAM_SHARE");
-    rt.score_share=flag("FNX_DS41_SCORE_SHARE");
-    if(rt.score_share&&!rt.merge)throw std::runtime_error("FNX_DS41_SCORE_SHARE=1 needs FNX_DS41_MERGE=1");
-    rt.one_fence=flag("FNX_DS41_ONE_FENCE");
-    rt.share=flag("FNX_DS41_SHARE");
-    if(rt.share&&!(rt.merge&&rt.cpu_tier&&rt.sum_first&&ds41::ring_mode_option()==ds41::RING_PAIRS&&env_int("FNX_DS41_ROUTER16",0)==1))
-        throw std::runtime_error("FNX_DS41_SHARE=1 needs FNX_DS41_MERGE, _ROUTER16 and _SUM_FIRST=1, FNX_DS41_RING=3 and the CPU pool");
+    const auto win=ds41::window_option();   // (the ring's is taken in ds41_connect)
+    const bool small=win.has(ds41::WIN_SMALL_CODE);ds41::set_small_code(small);ds41::set_sum_halves(win.has(ds41::WIN_SUM_HALVES));
+    rt.merge=win.has(ds41::WIN_MERGE);rt.engram_share=win.has(ds41::WIN_ENGRAM_SHARE);rt.share=win.has(ds41::WIN_SHARE);
+    rt.score_share=win.has(ds41::WIN_SCORE_SHARE);rt.one_fence=win.has(ds41::WIN_ONE_FENCE);
+    if(rt.share&&!(rt.cpu_tier&&rt.sum_first))throw std::runtime_error("FNX_DS41_SHARE=1 needs FNX_DS41_SUM_FIRST=1 and the CPU pool");
     if(rt.merge&&!(rt.dense_fast&&ds41_attn::fast()&&ds41_attn::mma()))throw std::runtime_error("FNX_DS41_MERGE=1 needs FNX_DS41_DENSE_FAST, _ATTN_FAST and _ATTN_MMA=1");
     b.dev=lc.device;b.logical=k;b.runtime=&rt;b.mapping=&g;b.groups=cp.g1-cp.g0;b.ffs=(cp.fb1-cp.fb0)*32;b.stride=std::max(rt.plan.context,16384);
     for(const auto& t:lc.tensors)if(t.slice.expert<0)b.weights.emplace(t.slice.name,&t);
@@ -362,7 +358,7 @@ void ds41_buffers(CardBuf& b,ds41::Runtime& rt,const Gguf& g,int k){
     q8_twin(b.xq,rows*q8_1_bytes(N),b.tq,b.td);q8_twin(b.tmpq,rows*q8_1_bytes(tmp_cols),b.tmp_tq,b.tmp_td);
     const void* xq=b.xq;const void* tmpq=b.tmpq;own([xq,tmpq]{q8_untwin(xq);q8_untwin(tmpq);});
     ds41::hc_prepare(b.hc_scratch);
-    b.err=dalloc<unsigned>(1);b.counter=dalloc<unsigned>(1);if(small||flag("FNX_DS41_SHARE"))b.soft=dalloc<float>(size_t(rows)*NEXP);
+    b.err=dalloc<unsigned>(1);b.counter=dalloc<unsigned>(1);if(small||rt.share)b.soft=dalloc<float>(size_t(rows)*NEXP);
     b.best_v=dalloc<float>(rows);b.best_i=dalloc<int>(rows);b.am_keys=dalloc<unsigned long long>(rows);
     b.ctl=dalloc<int>(2);b.row_pos=dalloc<int>(rows);b.n_pages=rt.plan.pool/KVP_POS;
     static_assert(KVP_POS==ds41::PAGE_POSITIONS&&ds41_attn::PAGE==256,"a page of positions in whole packed pages");
@@ -388,7 +384,7 @@ void ds41_buffers(CardBuf& b,ds41::Runtime& rt,const Gguf& g,int k){
         q.share.card=k-sp.card0;q.share.count=sp.ncard;q.share.err=b.err;q.share.in=dalloc<unsigned long long>(ds41::engram_words(MAXT));
         ck(cudaEventCreate(&q.done),"ds41 Engram event");own_event(q.done);
     }
-    if(flag("FNX_DS41_ROUTER16")){   // the window's routers from half the bytes, beside the F32 ones that the bulk read and the hints use
+    if(win.has(ds41::WIN_ROUTER16)){   // the window's routers from half the bytes, beside the F32 ones that the bulk read and the hints use
         b.router16=dalloc<uint16_t>(size_t(sp.hi-sp.lo)*NEXP*N);auto* lost=dalloc<unsigned>(1);unsigned n=0;
         for(int l=sp.lo;l<sp.hi;++l)ds41::narrow_router(fweight(b,"blk."+std::to_string(l)+".ffn_gate_inp.weight"),size_t(NEXP)*N,b.router16+size_t(l-sp.lo)*NEXP*N,lost,b.st);
         ck(cudaStreamSynchronize(b.st),"ds41 routers");ck(cudaMemcpy(&n,lost,4,cudaMemcpyDeviceToHost),"ds41 routers");

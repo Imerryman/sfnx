@@ -208,7 +208,7 @@ pool's own benchmark; they are not used, since that leaves the engine no core at
 ## What the settings do
 
 - **`FNX_DS41_RING=1`**: a stage's ring sums without a system fence for every 8-byte word. The same bits. `2` lets every card write to every
-  peer; it is slower from two rows on.
+  peer; it is slower from two rows on. `3`, and eight more settings that shorten a window on the cards: [ds41-window.md](ds41-window.md).
 - **`FNX_DS41_ATTN_FAST=1`**: the one key-value row a token shares between 64 heads is decoded once for eight of them, and the indexer's
   scores are integer dot products. Sums are taken in another order, so logits move by rounding. How much: about as far as the old kernels'
   own logits move when some experts change places between card and CPU (KL over 64 tokens 5e-4 against 6e-4, 1.7e-3 against 0.8e-3, 2.1e-3

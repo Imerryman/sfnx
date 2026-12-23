@@ -192,6 +192,7 @@ DS41_GOALS += bin/ds41_code_test
 bin/ds41_code_test: build/tool_ds41_code_test.o build/ds41_attn.o build/ds41_kernels.o build/ds41_model.o build/gguf.o
 	@mkdir -p bin
 	$(NVCC) $(NVFLAGS) -o $@ $^
+bin/ds41_contract_test: src/ds41_window_option.hpp   # (which of these settings run together: a check without a card)
 # the bulk read's kernels against sums on the host, the CPU arena's experts among them (one card, no model file)
 DS41_BIN += bin/ds41_bulk_test
 DS41_GOALS += bin/ds41_bulk_test
