@@ -114,6 +114,9 @@ through the model that many rows at a time, a layer at a time, one chunk on each
   time for the streams.
 - `FNX_DS41_BULK_BESIDE=8`: the streams' windows run between the read's layers instead, and the CPU takes the read's experts eight at a time so that a
   window waits for no more. The same bits whether anybody is there or not. Its worth is not measured yet.
+- `FNX_DS41_BULK_APART=1` on top of it: experts on their way to the cards, the CPU's rows and the first stage's are waited for by the read's own
+  thread. Without it the cards' streams wait, and every window behind in them: 356 of the 513 ms of the first stage in a read of 180 rows. The same
+  bits. Not measured yet.
 - `FNX_DS41_BULK_QUICK=7`, a sum of bits: what a short read loses between the cards and the host. 1: the cards start before a chunk's Engram rows are
   there and wait for each table where it is read. 2: a chunk of up to 2,048 rows is watched, not slept on: a thread takes 50 us to wake, five times a
   layer. 4: the CPU's part of a layer has a thread that stays. All three leave the same bits. Two more did not pay and are gone: such a chunk's rows from

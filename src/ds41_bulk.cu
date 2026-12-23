@@ -272,12 +272,20 @@ struct BulkStage {
     // The stage's gate (Bulk::gate), held while launching and given up wherever this waits for the cards or the CPU: a window's launch then falls
     // between two of the chunk's, the same two on every card.
     std::mutex* gate = nullptr;
-    std::unique_lock<std::mutex> held;
+    bool held = false;
+    void enter() {
+        gate->lock();
+        held = true;
+    }
+    void leave() {
+        held = false;
+        gate->unlock();
+    }
     template <class F> void aside(F wait) {
         stamp('w');
-        held.unlock();
+        leave();
         wait();
-        held.lock();
+        enter();
         stamp('r');
     }
     // For BusyLog: when the stage's first card came to its first launch of a chunk ('b') and passed the last ('e'), and to where it had nothing
@@ -305,10 +313,13 @@ struct BulkStage {
         stamped.clear();
     }
     int piece = 0, quick = 0;           // BulkOption::beside, quick
+    bool waits_apart = false;           // BulkOption::apart
+    const std::atomic<bool>* guests = nullptr;   // windows run beside the read just now
+    bool apart() const { return waits_apart && guests && guests->load(std::memory_order_relaxed); }
     BulkOption option;
     int copying = 1;
     void set(const BulkOption& o) {     // what may differ from one read to the next
-        copying = o.copy, ordered = o.ordered, piece = o.beside, quick = o.quick;
+        copying = o.copy, ordered = o.ordered, piece = o.beside, quick = o.quick, waits_apart = o.apart;
         option = o;
         timing = int(env_int("FNX_DS41_BULK_TIMING", 0)), tensor_attention = env_int("FNX_DS41_BULK_ATTN", 1) != 0, sum32 = env_int("FNX_DS41_BULK_SUM32", 0) != 0;
     }
@@ -690,32 +701,59 @@ struct BulkStage {
         });
     }
     // Copied experts a buffer's worth at a time: the next ones are on their way while the cards compute with these.
-    void copied(int l, const BulkSplit& split) {
-        const int sn = s.blocks;
-        const size_t slice = 3 * size_t(sn) * UNIT;
-        struct Group {
-            size_t buffer;
-            std::vector<int> experts;
-            std::vector<Packed> launches;
-        };
+    struct Group {
+        size_t buffer;
+        std::vector<int> experts;
+        std::vector<Packed> launches;
+    };
+    std::vector<Group> copy_groups(const BulkSplit& split) {
         std::vector<Group> groups;
         for (size_t from = 0; from < split.copied.size(); from += RAW_EXPERTS)
             groups.push_back({turn++ % size_t(RAW), {split.copied.begin() + long(from), split.copied.begin() + long(std::min(split.copied.size(), from + RAW_EXPERTS))}, {}});
+        return groups;
+    }
+    void lists_of(std::vector<Group>& groups) {   // (send_lists() after it)
         for (auto& g : groups)
             for (const auto& j : bulk_launches(picks, topw, g.experts, LAUNCH_PICKS, [](int e) { return e; })) g.launches.push_back(pack(j));
+    }
+    void compute(int l, const Group& g) {
+        const int sn = s.blocks;
+        const size_t slice = 3 * size_t(sn) * UNIT, i = g.buffer;
+        for (const auto& j : g.launches)
+            launch(j, p.clamp_exp[size_t(l)],
+                   [&](int, CardBuf&, BulkCard& w) { return bulk::Experts{w.raw[i], slice, nullptr, 2 * sn * 32, N, bulk::ExpertForm::PACKED_ROWS}; },
+                   [&](int, CardBuf&, BulkCard& w) { return bulk::Experts{w.raw[i] + 2 * size_t(sn) * UNIT, slice, nullptr, N, sn * 32, bulk::ExpertForm::PACKED_COLS}; },
+                   [&](int) { return sn * 32; });
+        each([&](int, CardBuf&, BulkCard& w) { record(w.unused[i], w.st); });
+    }
+    void copied(int l, std::vector<Group>& groups) {
+        lists_of(groups);
         send_lists();
         for (const auto& g : groups) {
-            const size_t i = g.buffer;
-            upload(l, g.experts, i);
+            upload(l, g.experts, g.buffer);
             stamp('w');
-            each([&](int, CardBuf& q, BulkCard& w) { after(w.st, w.ready[i]); });
+            each([&](int, CardBuf&, BulkCard& w) { after(w.st, w.ready[g.buffer]); });
             stamp('r');
-            for (const auto& j : g.launches)
-                launch(j, p.clamp_exp[size_t(l)],
-                       [&](int, CardBuf&, BulkCard& w) { return bulk::Experts{w.raw[i], slice, nullptr, 2 * sn * 32, N, bulk::ExpertForm::PACKED_ROWS}; },
-                       [&](int, CardBuf&, BulkCard& w) { return bulk::Experts{w.raw[i] + 2 * size_t(sn) * UNIT, slice, nullptr, N, sn * 32, bulk::ExpertForm::PACKED_COLS}; },
-                       [&](int) { return sn * 32; });
-            each([&](int, CardBuf& q, BulkCard& w) { record(w.unused[i], w.st); });
+            compute(l, g);
+        }
+    }
+    // The same beside windows (apart()): as many groups at a time as there are buffers, computed once all of them have arrived. The first are on their
+    // way before the cards' own experts are launched; `rest` is waited for along with the last.
+    static constexpr size_t AT_A_TIME = RAW;
+    void send(int l, const std::vector<Group>& groups, size_t from) {
+        for (size_t i = from; i < std::min(groups.size(), from + AT_A_TIME); ++i) upload(l, groups[i].experts, groups[i].buffer);
+    }
+    template <class Rest> void copied_apart(int l, std::vector<Group>& groups, Rest rest) {
+        for (size_t from = 0; from < groups.size(); from += AT_A_TIME) {
+            const size_t to = std::min(groups.size(), from + AT_A_TIME);
+            aside([&] {
+                if (!from) lists_of(groups);
+                each([&](int, CardBuf&, BulkCard& w) { wait_for(w.ready[groups[to - 1].buffer], "ds41 bulk experts from RAM"); });   // (the last to come)
+                if (to == groups.size()) rest();
+            });
+            send_lists();
+            for (size_t i = from; i < to; ++i) compute(l, groups[i]);
+            send(l, groups, to);
         }
     }
     void run_cpu(int l, const std::vector<BulkCpu>& works) {   // piece i's rows go to out[part] + i * C rows
@@ -813,6 +851,9 @@ struct BulkStage {
         else if (!split.cpu.empty()) computed = std::async(std::launch::async, [&] { run_cpu(l, works); });
         host("deal");
         const auto form = rt.mx_split ? bulk::ExpertForm::PLANES : bulk::ExpertForm::BLOCKS;
+        const bool aparts = apart();
+        auto from_ram = copy_groups(split);
+        if (aparts) send(l, from_ram, 0);
         std::vector<Packed> launches;
         for (const auto& j : bulk_launches(picks, topw, hot, LAUNCH_PICKS, [&](int i) { return hot[size_t(i)]; })) launches.push_back(pack(j));
         send_lists();
@@ -823,7 +864,10 @@ struct BulkStage {
                    [&](int c) { return shapes[size_t(c)].ffs; });
         mark("experts");
         host("launch experts");
-        copied(l, split);
+        const auto cpu_rows = [&] { quick & 4 ? errand->join() : computed.get(); };
+        const bool with_copies = aparts && !from_ram.empty() && !split.cpu.empty();   // the CPU's rows waited for already
+        if (!aparts) copied(l, from_ram);
+        else copied_apart(l, from_ram, [&] { if (with_copies) cpu_rows(); });
         mark("copied");
         host("launch copied");
         sum();
@@ -831,7 +875,7 @@ struct BulkStage {
         if (split.cpu.empty()) return;
         host("launch");
         const auto t0 = std::chrono::steady_clock::now();
-        aside([&] { quick & 4 ? errand->join() : computed.get(); });
+        if (!with_copies) aside(cpu_rows);
         const auto t1 = std::chrono::steady_clock::now();
         tally.wait_ms += std::chrono::duration<double, std::milli>(t1 - t0).count();
         host("cpu");
@@ -853,11 +897,14 @@ struct BulkStage {
 
     // ---- a chunk
     void run(const Hand& h, bool first_stage) {
-        held = std::unique_lock<std::mutex>(*gate);
+        if (!first_stage && apart()) {   // (stage 0's last work on it may stand behind a window there)
+            for (auto e : h.sent) ck(cudaEventSynchronize(e), "ds41 bulk rows from the first stage");
+        }
+        enter();
         struct Leave {
-            std::unique_lock<std::mutex>& l;
-            ~Leave() { if (l.owns_lock()) l.unlock(); }
-        } leave{held};
+            BulkStage& s;
+            ~Leave() { if (s.held) s.leave(); }
+        } leave{*this};
         begin(chunk.kept(sp.lo));
         errand->watch_us = chunk.rows <= BULK_WATCHED ? 20000 : 100;   // (idle, it waits for the cards' part of a layer: the pool has nothing to do then)
         tally = {};
@@ -1036,6 +1083,7 @@ struct Bulk::Impl {
     std::vector<Hand> hand;                          // chunk c's is c's rest by their number
     std::vector<uint32_t> picks;
     std::mutex gate[2];                              // by stage
+    std::atomic<bool> guests{false};                 // windows run beside the read
     std::atomic<bool> reading{false};
     std::vector<BulkStage*> all() const {
         std::vector<BulkStage*> v;
@@ -1059,7 +1107,7 @@ Bulk::Bulk(Runtime& rt, const BulkOption& o, const std::vector<CardBuf*>& cards)
             for (auto& f : impl_->first) f->k[c].boundaries = s;
         }
     impl_->picks.resize(size_t(NL) * NEXP);
-    for (auto* s : impl_->all()) s->gate = &impl_->gate[s == impl_->second.get()];
+    for (auto* s : impl_->all()) s->gate = &impl_->gate[s == impl_->second.get()], s->guests = &impl_->guests;
     const size_t C = size_t(o.rows);
     impl_->hand.resize(impl_->first.size() + 1);
     for (auto& h : impl_->hand) {
@@ -1087,6 +1135,7 @@ int Bulk::read(const Read& r) {
     // (beside windows one chunk at a time: the other's boundaries would not keep out of theirs)
     const int n = int(r.chunks.size()), ways = r.beside ? 1 : int(I.first.size()), hands = int(I.hand.size());
     if (!n) return 0;
+    I.guests = false;
     struct Reading {
         std::atomic<bool>& on;
         explicit Reading(std::atomic<bool>& f) : on(f) { on = true; }
@@ -1241,6 +1290,7 @@ int Bulk::read(const Read& r) {
             } catch (...) {
                 theirs = std::current_exception();
             }
+            I.guests = worked;
             if (worked) continue;
             std::unique_lock<std::mutex> lock(mu);
             cv.wait_for(lock, std::chrono::microseconds(500), [&] { return failed || ready(); });

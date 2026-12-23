@@ -39,6 +39,9 @@ struct BulkOption {
     // FNX_DS41_BULK_BESIDE=N: other streams' windows run on the cards between a read's layers, and the CPU pool takes a read's experts N at a time,
     // so that a window waits for no more than those (150 us each). As many whether anybody else is there or not: the same bits.
     int beside = 0;
+    // FNX_DS41_BULK_APART=1: while such windows run, whatever the read needs from elsewhere (an expert on its way to the cards, the CPU's rows, the
+    // first stage's) is waited for by the read's own thread. Without, the cards' streams wait, and every window behind in them. The same bits.
+    bool apart = false;
     bool ordered = false;   // FNX_DS41_BULK_AGAINST: a row's experts are added up in an order that other rows have no part in
     // FNX_DS41_BULK_QUICK, bits, which leave the same bits. 1: the cards start before a chunk's Engram rows are there and wait for each
     // table where it is read. 2: a chunk of up to BULK_WATCHED rows is watched, not slept on: a thread takes 50 us to wake, five times a layer. 4:
@@ -63,6 +66,9 @@ inline BulkOption bulk_option(bool staged_pool, bool compact) {
     o.ordered = env_int("FNX_DS41_BULK_AGAINST", 0) != 0;
     const auto beside = env_int("FNX_DS41_BULK_BESIDE", o.beside);
     if (beside < 0 || beside > NEXP) throw std::runtime_error("FNX_DS41_BULK_BESIDE: 0 to " + std::to_string(NEXP) + " experts");
+    const auto apart = env_int("FNX_DS41_BULK_APART", 0);
+    if ((apart != 0 && apart != 1) || (apart && !beside)) throw std::runtime_error("FNX_DS41_BULK_APART: 0 or 1, with FNX_DS41_BULK_BESIDE");
+    o.apart = apart != 0;
     if (at_once < 1 || at_once > 2) throw std::runtime_error("FNX_DS41_BULK_AT_ONCE: 1 or 2");
     const auto quick = env_int("FNX_DS41_BULK_QUICK", o.quick);
     if (quick < 0 || quick > 7) throw std::runtime_error("FNX_DS41_BULK_QUICK: 0 to 7");
