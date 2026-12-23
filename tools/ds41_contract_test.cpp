@@ -990,6 +990,11 @@ void bulk_plan() {
                 }
                 work += size_t(c.kept(l + 1));
             }
+            bool any = false;
+            for (int l = NL - 1; l >= 0; --l) {   // a stage that begins with layer l: it has experts to compute if one of its layers answers a row of the chunk
+                for (int t = end - c.rows; t < end; ++t) any = any || out[size_t(l)][size_t(t)];
+                expect(c.experts_from(l) == any, "whether a stage computes experts for a chunk");
+            }
             at += size_t(c.rows);
         }
         expect(at == n && !chunks.empty(), "the whole read");

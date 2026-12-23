@@ -480,6 +480,7 @@ struct Server {
             left.push_back(sl.max_new - sl.produced);
             ++sl.rounds;
         }
+        fnx::BatchDecoder::fit(ls);   // (where a lane sat out for want of a page the others may be in other groups than they were fitted in)
         return dec->launch(ls, left);
     }
 
@@ -796,9 +797,14 @@ struct Server {
         // with drafts, a lane's rows: within the window's MAXT, then their pages if idle lanes can give them, else its
         // drafts cut to the pages it holds (at least its first row, which the loop below sees to as without drafts)
         if (dec && !rows.empty()) {
-            std::vector<fnx::BatchLane*> ls;
-            for (int i : rows) ls.push_back(&slots[(size_t) i].bl);
-            fnx::BatchDecoder::fit(ls);
+            const auto fit = [&](const std::vector<int>& window) {
+                std::vector<fnx::BatchLane*> ls;
+                for (int i : window) ls.push_back(&slots[(size_t) i].bl);
+                fnx::BatchDecoder::fit(ls);
+            };
+            if (pipe_on && rows.size() >= 2)   // two windows, MAXT rows each
+                for (const auto& group : sfnx::two_groups(rows)) fit(group);
+            else fit(rows);
             int want = 0;
             for (int i : rows) {
                 const int lane = slots[(size_t) i].lane;

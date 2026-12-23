@@ -381,7 +381,8 @@ void print_budget(const Runtime& r, const Gguf& g, size_t pc_budget, bool droppe
     std::set<const Tensor*> tabs; size_t engram = 0;
     for (const auto* t : r.engram->tables) if (t && tabs.insert(t).second) engram += t->nbytes;
     const size_t emb = g.t("token_embd.weight").nbytes;
-    std::fprintf(stderr, "ds41 budget: host pinned %zu MiB (%s backing)\n", pinned / MiB, mode);
+    const size_t locked = pool_locked_bytes(r);
+    std::fprintf(stderr, "ds41 budget: host pinned %zu MiB (%s backing) and %zu MiB of cold experts\n", pinned / MiB, mode, locked / MiB);
     std::fprintf(stderr, "ds41 budget: host page cache: cold experts %s, token embedding <= %zu MiB and Engram rows <= %zu MiB "
                          "(read on demand); loaded weights' pages %s\n",
                  r.cpu_tier ? "read at load into the NUMA arena; no decode file reads" : r.mode != Backing::RING ? "read once at load (full) / per window (sync), not tracked"
@@ -390,14 +391,14 @@ void print_budget(const Runtime& r, const Gguf& g, size_t pc_budget, bool droppe
                  emb / MiB, engram / MiB, dropped_loaded ? "dropped after the load (FNX_DS41_DROP_LOADED=0 keeps them)" : "kept (FNX_DS41_DROP_LOADED=0)");
     const size_t pc_est = (r.mode == Backing::RING ? pc_budget : 0);
     std::fprintf(stderr, "ds41 budget: host total pinned + tracked page cache <= %zu MiB; MemAvailable %zu MiB, cgroup memory.max %s\n",
-                 (pinned + pc_est) / MiB, meminfo_kib("MemAvailable:") / 1024, cg.c_str());
+                 (pinned + locked + pc_est) / MiB, meminfo_kib("MemAvailable:") / 1024, cg.c_str());
     for (size_t k = 0; k < r.loader->cards.size(); ++k) {
         const auto& lc = r.loader->cards[k]; const auto& m = lc.memory; size_t freev = 0, total = 0;
         cudaSetDevice(lc.device); cudaMemGetInfo(&freev, &total);
         std::fprintf(stderr, "ds41 budget: card %zu VRAM (device %d, node %d): weights %zu + %zu resident experts %zu + K/V pages %zu + rings %zu + "
-                             "staging %zu + scratch %zu + padding %zu = %zu MiB of usable %zu; free now %zu of %zu MiB\n",
-                     k, lc.device, device_node(lc.device), m.weights / MiB, lc.experts.size(), m.experts / MiB, m.pages / MiB, m.rings / MiB,
-                     m.staging / MiB, m.scratch / MiB, m.padding / MiB, m.total() / MiB, cards[k].usable / MiB, freev / MiB, total / MiB);
+                             "staging %zu + scratch %zu + padding %zu = %zu MiB of usable %zu; room for %d experts more, that move; free now %zu of %zu MiB\n",
+                     k, lc.device, device_node(lc.device), m.weights / MiB, lc.experts.size() - size_t(r.adapt.swaps), m.experts / MiB, m.pages / MiB, m.rings / MiB,
+                     m.staging / MiB, m.scratch / MiB, m.padding / MiB, m.total() / MiB, cards[k].usable / MiB, r.adapt.swaps, freev / MiB, total / MiB);
     }
 }
 }  // namespace

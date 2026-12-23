@@ -491,6 +491,12 @@ std::shared_ptr<CpuTier> pool_load(Runtime& rt,const Gguf& g,bool pack8){
     t->start();return t;
 }
 size_t pool_mailbox_bytes(const Runtime& rt){size_t bytes=0;if(rt.cpu_tier)for(const auto& s:rt.cpu_tier->stage)bytes+=s.L.bytes();return bytes;}
+size_t pool_locked_bytes(const Runtime& rt) {
+    size_t bytes = 0;
+    if (rt.cpu_tier && rt.cpu_tier->pinned)
+        for (int p = 0; p < rt.cpu_tier->arena->parts(); ++p) bytes += rt.cpu_tier->arena->mem(p).bytes;
+    return bytes;
+}
 // A new Engine: its tickets start at 1 and nothing runs. What the counters hold already is not news.
 static void adapt_attach(CpuTier& t, size_t stage) {
     if (!stage) {
