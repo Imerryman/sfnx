@@ -5,10 +5,12 @@
 #   first_hour8.sh accept ACCEPT                           each new card alone: its memory under 80 patterns, its bus both ways, 30 s of fp16 products;
 #                                                          then the second socket's four copying to each other (4 min)
 #   first_hour8.sh kernels BUILD8                          every kernel test, the ring sums on both sockets' four (2 min)
-#   first_hour8.sh writers BUILD8 [CUT...]                 one writer and two at each cut, NEXT_FIRST off and on, with the phase counters (9 min a cut: 23, then 22)
 #   first_hour8.sh load BUILD8 CUT                         the server: two questions (8 min)
-#   first_hour8.sh candidate BUILD8 CUT [VAR=...]          the server as it would serve: the agents, then the captured sessions with whole replies (30 min)
-#   first_hour8.sh agents BUILD8 CUT [VAR=...]             the standard agent benchmark with other settings (25 min)
+#   first_hour8.sh cuts BUILD8 [CUT...]                    at each cut (22, then 20) one writer and two, NEXT_FIRST off and on, with the phase counters, and the turns of
+#                                                          one agent and of two as it would serve; then the cuts beside each other (21 min a cut). What
+#                                                          counts is the seconds of a whole agent turn. 23 only if stage 0 is the full one: it waits for the other least
+#   first_hour8.sh turns BUILD8 CUT [VAR=...]              those turns with another setting: FNX_DS41_ADAPT_BACKED=100, once the box has 202 GB for it (11 min)
+#   first_hour8.sh candidate BUILD8 CUT [VAR=...]          the server as it would serve: every phase, then the captured sessions with whole replies (30 min)
 #
 # cards: eight V100s, on each socket two of 32 GB and two of 16; all of a card's memory behind BAR1, ECC on and nothing counted, no page waiting to
 # be retired, x16, nobody on them, 60 C at most; every pair of a socket peers both ways. NEW are the ones KNOWN does not name. ACCEPT: the program of
@@ -77,13 +79,20 @@ held() {   # held NAME BUILD LIMIT WORK.sh CUT VAR=...      the drafter on card 
     flock -w 7200 "$LOCK" "$here/hold.sh" "$1" "$2" "$3" "$here/$4" "FNX_STAGES=0-3:0-$5,4-7:$5-40" "FNX_DSPARK_DEVICE=${DRAFTER:-4}" "${@:6}"
 }
 
+turns() {   # turns BUILD CUT [VAR=...]
+    held "turns8-$2" "$1" 1500 std_agents.sh "$2" "LABEL=cut$2" "PHASES=open-a one-a open-b one-b two" "ARGS=--turns 8" POOL=786432 FNX_DS41_BUSY=1 FNX_DS41_SERVER_SLOTS=1 FNX_DS41_BULK_BESIDE=8 \
+        FNX_DS41_FETCH=1 FNX_DS41_NEXT_FIRST=1 "SET=FNX_DS41_DRAFT_FAST=2 FNX_DS41_BULK_SHARED=2048" "${@:3}"
+}
+
 case ${1:-} in
     cards) cards;;
     accept) export BASE LOCK IMAGE KNOWN; [[ ${LOCKED:-} ]] && accept "$2" || LOCKED=1 flock -w 7200 "$LOCK" "$0" accept "$2";;
     kernels) held kernels8 "$2" 400 kernels.sh 23;;
-    writers) for cut in "${@:3}" $( (( $# > 2 )) || echo 23 22 ); do held "writers8-$cut" "$2" 1000 writers8.sh "$cut" || exit; done;;
-    load) held load8 "$2" 900 load8.sh "${3:-23}" "${@:4}";;
-    candidate) held "candidate8-${3:-23}" "$2" 3000 candidate.sh "${3:-23}" "LABEL=eight" "POOL=786432" "${@:4}";;
-    agents) held "agents8-${3:-23}" "$2" 2400 std_agents.sh "${3:-23}" "LABEL=eight" "${@:4}";;
-    *) sed -n 2,17p "$0"; exit 2;;
+    load) held load8 "$2" 900 load8.sh "${3:-22}" "${@:4}";;
+    cuts) for cut in "${@:3}" $( (( $# > 2 )) || echo 22 20 ); do held "writers8-$cut" "$2" 1000 writers8.sh "$cut" && turns "$2" "$cut" || exit; done
+        source "$BASE/cards8.env"; mapfile -t runs < <(ls -td "$BASE"/runs/*-turns8-* | head -$(( $# > 2 ? $# - 2 : 2 )))
+        (cd "$here" && PYTHONDONTWRITEBYTECODE=1 python3 agent_table.py "${runs[@]}") | grep -E "^(one|two)|std|cut|turn|mean:|beside another|with reads|first word|counted";;
+    turns) turns "${@:2}";;
+    candidate) held "candidate8-${3:-22}" "$2" 3000 candidate.sh "${3:-22}" "LABEL=eight" "POOL=786432" "${@:4}";;
+    *) sed -n 2,19p "$0"; exit 2;;
 esac
