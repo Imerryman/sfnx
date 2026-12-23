@@ -143,9 +143,10 @@ of the first stage's 401 ms with the settings above 312 are the CPU's, and RAM a
 arithmetic (63 us an expert and 28 a row) and the links. Stage 1 only has a prompt's last rows to do. Up to one chunk of rows the stages work one after the
 other; two chunks at once are for long reads (2,300 rows as two: 29% slower).
 
-**The experts that move** (`FNX_DS41_ADAPT=1`) take a quarter off that part: 389 ms of the pool's time a read where the placement of the load would need 536. More
-of them could go only with more RAM (`FNX_DS41_ADAPT_BACKED`, 32 a layer): replayed on the recorded picks, 100 a layer leave 340, and as many swaps as one likes
-in the time between two turns nothing more.
+**The experts that move** (`FNX_DS41_ADAPT=1`) take a quarter off that part: 389 ms of the pool's time a read where the placement of the load would need 536. What
+holds them is that only residents with a copy in RAM may leave (`FNX_DS41_ADAPT_BACKED`, 32 a layer, 24 GB of copies): replayed on the recorded picks, 100
+a layer leave 340 ms. Copied back to RAM as the newcomer goes up, any of them could leave, with room for a few on their way; not built yet. As many swaps as one
+likes in the time between two turns, by today's rule, gain nothing more.
 
 **The same answers.** Logits after a bulk read against windows: KL 9e-6 and 2e-5 on two forced texts (code, 2,048 and 13,600 tokens), the same
 first token at all 128 places. Seven codes hidden in texts of 8,000, 16,000, 64,000 and 128,000 tokens are all found.
