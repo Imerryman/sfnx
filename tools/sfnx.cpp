@@ -1223,9 +1223,11 @@ struct Server {
 #if FNX_DS41
             auto hints = r.hints;
             hints.go_on = [&] { return !in.stop_now && !in.yielded(i, r.seq) && !in.bstopped(i, r.seq) && (beside || !any_decoding()); };
-            // FNX_DS41_BULK_BESIDE: whoever decodes goes on between the read's layers
-            if (beside) hints.beside_end = [this] { drain_pipe(); };
-            if (beside) hints.beside = [this] {
+            // FNX_DS41_BULK_BESIDE: whoever decodes goes on between the read's layers. Where nobody does the read is told of nobody, and has two chunks on
+            // their way at once (10 to 12% of a long one): nobody begins to write while it lasts.
+            const bool company = beside && any_decoding();
+            if (company) hints.beside_end = [this] { drain_pipe(); };
+            if (company) hints.beside = [this] {
                 if (!any_decoding()) return false;
                 bool ran;
                 try {
