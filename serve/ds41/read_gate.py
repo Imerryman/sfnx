@@ -1,25 +1,30 @@
-"""What a change of how DeepSeek's prompts are read has to pass, from the table of a `turns=` run (read_gate.sh; FNX_TURNS_TABLE).
+"""What the reads of DeepSeek's prompts are worth, and what a change of them has to pass, from the table of a `turns=` run (read_gate.sh; FNX_TURNS_TABLE).
 
     python3 serve/ds41/read_gate.py TABLE [TABLE...]
 
-Arm 0 has every cold expert on the cards (FNX_DS41_BULK_COPY=2): no row is rounded to 8 bits for the CPU, the yardstick. Arm 1 is the engine as it is set, arm 2 ("moved")
-the same with some experts elsewhere: two answers of which neither is better. Every other arm is a change. Behind each read come tokens of the conversation itself. It passes when
+Arm 0 has every cold expert on the cards (FNX_DS41_BULK_COPY=2): no row is rounded to 8 bits for the CPU, the yardstick. Arm 1 is the engine as it is set, arm 2 ("moved") the same
+with some experts elsewhere: two answers of which neither is better. Then controls, if they are there: "direct", arm 1 again on the lane as it got there, not from a state put
+back (the same bits, or something is lost with it); FNX_DS41_BULK_LEAST=.., the read in decode windows, a second yardstick that has nothing in common with the first;
+FNX_DS41_BULK_SUM32=1, which changes how a sum is rounded and nothing else. Every other arm is a change. Behind each read come tokens of the conversation itself. A change passes when
   - they cost no more than arm 1's: at most two standard errors, by read, and 0.005 nat more;
   - it is no farther from the yardstick than 1.25 times arm 1, KL on the mean;
   - it is over 0.1 from arm 1 no more often than arm 2 is, and 3 positions in 1,000;
   - where it is over 0.3 from arm 1, arm 2 is over 0.1 from it too: a place that tips by itself.
-An arm with arm 1's bits (KL 0 everywhere) has passed. Its exit code is 0 when every change has."""
+An arm with arm 1's bits (KL 0 everywhere) has passed. Exit code: 0 every change passes; 1 one does not; 3 the reads themselves are in doubt: `direct` has other bits, or the
+windows agree with the yardstick and arm 1 does not."""
 import math
 import sys
-from collections import defaultdict
+from collections import defaultdict, namedtuple
 from pathlib import Path
 
 COST, FARTHER, OFTEN, TIPS = 0.005, 1.25, 3e-3, (0.3, 0.1)
+Row = namedtuple("Row", "cost entropy top lead rows kl")   # kl[k]: KL(arm k | this one)
+mean = lambda x: sum(x) / max(1, len(x))
 
 
 def table(paths):
-    """The arms' names, and {(file and its read, position): {arm: (cost, KL from the first arm's, from the second's, rows read, first choice, its lead)}}."""
-    names, at, part = {}, defaultdict(dict), 0
+    """The arms' names, the files' titles, and {((file, its read), position): {arm: Row}}, where every arm is there."""
+    names, titles, at = {}, [], defaultdict(dict)
     for path in paths:
         for line in Path(path).read_text().splitlines():
             if line.startswith("# arm "):
@@ -27,28 +32,31 @@ def table(paths):
                 if names.setdefault(int(i), name) != name:
                     raise SystemExit(f"read_gate: arm {i} is '{name}' here and '{names[int(i)]}' before")
             elif line.startswith("#"):
-                part += 1
+                titles.append(line[1:].split(":")[0].strip())
             elif line.strip():
-                turn, rows, _, j, arm, rep, cost, first, second, top, lead = line.split()
+                turn, rows, _, j, arm, rep, cost, entropy, top, lead, *kl = line.split()
                 if rep == "0":
-                    at[(part, int(turn)), int(j)][int(arm)] = (float(cost), float(first), float(second), int(rows), int(top), float(lead))
-    return names, {k: v for k, v in at.items() if len(v) == len(names)}
+                    at[(len(titles), int(turn)), int(j)][int(arm)] = Row(float(cost), float(entropy), int(top), float(lead), int(rows), [float(x) for x in kl])
+    return names, titles, {k: v for k, v in sorted(at.items()) if len(v) == len(names)}
+
+
+def between(at, a, b):   # two arms' distance, the same both ways, on the mean
+    return mean([(v[a].kl[b] + v[b].kl[a]) / 2 for v in at.values()])
 
 
 def verdict(at, arm):
     """What an arm did, and what of it is too much (nothing: it passes)."""
-    n = len(at)
-    over = lambda a, limit: sum(v[a][2] > limit for v in at.values()) / n
-    if not any(v[arm][2] for v in at.values()):
+    if not any(v[arm].kl[1] for v in at.values()):
         return dict(same=True), []
+    n = len(at)
+    over = lambda a, limit: sum(v[a].kl[1] > limit for v in at.values()) / n
     reads = defaultdict(list)
     for (read, _), v in at.items():
-        reads[read].append(v[arm][0] - v[1][0])
-    mean = [sum(x) / len(x) for x in reads.values()]
-    cost = sum(mean) / len(mean)
-    error = math.sqrt(sum((x - cost) ** 2 for x in mean) / max(1, len(mean) - 1) / len(mean))
-    far = {a: sum(v[a][1] for v in at.values()) / n for a in (1, arm)}
-    alone = [(k, v) for k, v in sorted(at.items()) if v[arm][2] > TIPS[0] and v[2][2] <= TIPS[1]]
+        reads[read].append(v[arm].cost - v[1].cost)
+    costs = [mean(x) for x in reads.values()]
+    cost = mean(costs)
+    error = math.sqrt(sum((x - cost) ** 2 for x in costs) / max(1, len(costs) - 1) / len(costs))
+    far = {a: mean([v[a].kl[0] for v in at.values()]) for a in (1, arm)}
     wrong = []
     if cost > min(2 * error, COST) + 1e-5:   # (the table's own rounding)
         wrong.append(f"the conversation's own tokens cost {cost:+.4f} nat more, {cost / error if error else math.inf:.1f} standard errors")
@@ -56,39 +64,80 @@ def verdict(at, arm):
         wrong.append(f"{far[arm] / far[1] if far[1] else math.inf:.2f} times as far from the yardstick")
     if over(arm, .1) > over(2, .1) + OFTEN:
         wrong.append(f"over 0.1 at {1e3 * over(arm, .1):.1f} positions in 1,000, arm 2 at {1e3 * over(2, .1):.1f}")
-    for ((part, turn), j), v in alone:
-        wrong.append(f"KL {v[arm][2]:.2f} at read {turn} of file {part}, token {j}, {v[arm][3]} rows: arm 2 has {v[2][2]:.3f} there, from the yardstick arm 1 {v[1][1]:.3f} and this {v[arm][1]:.3f}")
-    return dict(same=False, cost=cost, error=error, far=far[arm], times=far[arm] / far[1] if far[1] else math.inf, over=over(arm, .1), worst=max(v[arm][2] for v in at.values()),
-                other=sum(v[arm][4] != v[1][4] for v in at.values()) / n), wrong
+    for ((part, turn), j), v in at.items():
+        if v[arm].kl[1] > TIPS[0] and v[2].kl[1] <= TIPS[1]:
+            wrong.append(f"KL {v[arm].kl[1]:.2f} at read {turn} of file {part}, token {j}, {v[arm].rows} rows: arm 2 has {v[2].kl[1]:.3f} there, from the yardstick arm 1 {v[1].kl[0]:.3f} and this {v[arm].kl[0]:.3f}")
+    return dict(same=False, cost=cost, error=error, times=far[arm] / far[1] if far[1] else math.inf, over=over(arm, .1), worst=max(v[arm].kl[1] for v in at.values())), wrong
+
+
+def reads(title, at, names, windows, rounding, say):
+    """The reads themselves: every arm by what the text cost it and how far it is from the others; where the differences are. True: they are in doubt."""
+    n = len(at)
+    say(f"{title}: {len({k for k, _ in at})} reads, {n} tokens behind them")
+    refs = [(0, "yardstick"), *([(windows, "windows")] if windows is not None else []), (1, "arm 1")]
+    say(f"  {'arm':44s} cost, nat   KL to: " + " ".join(f"{t:>10s}" for _, t in refs) + "   over 0.1 from arm 1   another first choice   at a read's first token")
+    firsts = {k: v for k, v in at.items() if not k[1]}
+    for a in sorted(names):
+        say(f"  {names[a][:44]:44s} {mean([v[a].cost for v in at.values()]):8.4f}          " + " ".join(f"{between(at, a, r):10.1e}" for r, _ in refs) +
+            f"   {1e3 * mean([v[a].kl[1] > .1 for v in at.values()]):8.1f} in 1,000   {1e3 * mean([v[a].top != v[1].top for v in at.values()]):9.1f} in 1,000   "
+            f"{sum(v[a].top != v[1].top for v in firsts.values()):3d} of {len(firsts)}")
+    # Does a difference die out behind the read, and is it there where the model is sure?
+    some = [(a, t) for a, t in ((0, "yardstick"), (windows, "windows"), (rounding, "rounding"), (2, "moved")) if a is not None]
+    for what, cells in (("by place behind the read", [(f"{lo}-{hi - 1}", lambda k, v, lo=lo, hi=hi: lo <= k[1] < hi) for lo, hi in ((0, 1), (1, 4), (4, 8), (8, 16), (16, 1000))]),
+                        ("by arm 1's entropy", [(t, lambda k, v, lo=lo, hi=hi: lo <= v[1].entropy < hi) for t, lo, hi in (("under .1", -1, .1), (".1-1", .1, 1), ("1-2.5", 1, 2.5), ("more", 2.5, 99))])):
+        parts = [(t, {k: v for k, v in at.items() if f(k, v)}) for t, f in cells]
+        for a, name in some:
+            say(f"  KL {name:9s} to arm 1, {what}: " + ", ".join(f"{t} ({len(p)}) {between(p, a, 1):.1e}" for t, p in parts if p))
+    if windows is None:
+        return False
+    wy, w1, y1 = between(at, windows, 0), between(at, windows, 1), between(at, 0, 1)
+    if wy < .5 * min(w1, y1):
+        say("  THE READ IN WINDOWS AGREES WITH THE YARDSTICK AND ARM 1 DOES NOT: a fault in what is served")
+        return True
+    say("  the read in windows " + ("agrees with arm 1, the yardstick stands alone" if w1 < .5 * min(wy, y1) else "is about as far from the yardstick as from arm 1") + f" ({wy:.1e}, {w1:.1e}; those two {y1:.1e})")
+    return False
 
 
 def report(paths, say=print):
-    names, every = table(paths)
+    names, titles, every = table(paths)
     if len(names) < 4 or not every:
-        raise SystemExit("read_gate: the yardstick, the engine as it is, the same with experts moved, and a change: four arms, and tokens behind their reads")
+        raise SystemExit("read_gate: the yardstick, the engine as it is, the same with experts moved, and one more: four arms, and tokens behind their reads")
     if not names[2].startswith("moved"):
         raise SystemExit(f"read_gate: arm 2 is to be the engine with some experts elsewhere (moved), not '{names[2]}'")
-    good = True
-    for title, part in (("reads of up to 512 rows", {k: v for k, v in every.items() if v[1][3] <= 512}), ("longer reads", {k: v for k, v in every.items() if v[1][3] > 512})):
+    find = lambda f: next((i for i in sorted(names) if i > 2 and f(names[i])), None)
+    windows, rounding, direct = find(lambda x: x.startswith("FNX_DS41_BULK_LEAST=")), find(lambda x: x == "FNX_DS41_BULK_SUM32=1"), find(lambda x: x == "direct")
+    doubt, good = False, True
+    if direct is not None:
+        other = sorted({k[0] for k, v in every.items() if v[direct].kl[1]})
+        say("the lane as it got there against its state put back: " + (f"OTHER BITS at {len(other)} reads (file, read): {other[:12]}" if other else f"the same bits at all {len({k[0] for k in every})} reads"))
+        doubt = bool(other)
+    for part, title in enumerate(titles, 1):
+        if here := {k: v for k, v in every.items() if k[0][0] == part}:
+            doubt |= reads(title, here, names, windows, rounding, say)
+    for title, part in (("reads of up to 512 rows", {k: v for k, v in every.items() if v[1].rows <= 512}), ("longer reads", {k: v for k, v in every.items() if v[1].rows > 512})):
         if not part:
             continue
-        say(f"{title}: {len({k for k, _ in part})}, {len(part)} tokens behind them; arm 1 ({names[1]}) from the yardstick {sum(v[1][1] for v in part.values()) / len(part):.1e}, "
-            f"arm 2 from arm 1 {sum(v[2][2] for v in part.values()) / len(part):.1e}, at most {max(v[2][2] for v in part.values()):.2f}")
+        say(f"The gate, {title}: {len({k for k, _ in part})}, {len(part)} tokens")
         for arm in sorted(names)[2:]:
+            if arm in (windows, direct):
+                continue
             d, wrong = verdict(part, arm)
             if d["same"]:
                 say(f"  {names[arm]}: arm 1's bits: PASSES")
                 continue
-            say(f"  {names[arm]}: cost {d['cost']:+.4f} +- {d['error']:.4f} nat, {d['times']:.2f} times as far from the yardstick, over 0.1 at {1e3 * d['over']:.1f} in 1,000, at most {d['worst']:.2f}, "
-                f"another first choice at {1e3 * d['other']:.1f} in 1,000" + ("" if arm == 2 else ": PASSES" if not wrong else ": FAILS"))
-            if arm > 2:
-                good = good and not wrong
-                for w in wrong:
-                    say(f"    {w}")
-    return good
+            control = arm in (2, rounding)
+            say(f"  {names[arm]}: cost {d['cost']:+.4f} +- {d['error']:.4f} nat, {d['times']:.2f} times as far from the yardstick as arm 1, over 0.1 from it at {1e3 * d['over']:.1f} in 1,000, "
+                f"at most {d['worst']:.2f}" + (" (a control: " + ("would pass" if not wrong else "would fail") + ")" if control else ": PASSES" if not wrong else ": FAILS"))
+            if not control:
+                good &= not wrong
+            for w in wrong[:8]:
+                say(f"    {w}")
+            if len(wrong) > 8:
+                say(f"    and {len(wrong) - 8} more")
+    return 3 if doubt else 0 if good else 1
 
 
 if __name__ == "__main__":
     if len(sys.argv) < 2:
         raise SystemExit(__doc__)
-    sys.exit(0 if report(sys.argv[1:]) else 1)
+    sys.exit(report(sys.argv[1:]))

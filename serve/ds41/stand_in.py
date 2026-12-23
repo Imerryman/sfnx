@@ -56,14 +56,14 @@ def lab():   # fnx_run MODEL lanes_decode block N RUN...
             if not pathlib.Path(a[1]).is_file(): fail("no cuts " + a[1])
             for i, arm in enumerate(a[3:]):
                 for x in arm.split("+") if arm != "-" else []:
-                    if x == "moved" and arm.startswith(x): continue
+                    if x == "moved" and arm.startswith(x) or arm == "direct": continue
                     if not re.fullmatch(r"FNX_DS41_BULK_[A-Z0-9_]+=[^=]*", x): fail("no arm: " + arm)
                     seen.add(x.split("=")[0])
                 if now.get("FNX_TURNS_TABLE"):   # read_gate.py's: two reads, three tokens behind each, every answer as good as the next
                     with open(now["FNX_TURNS_TABLE"], "a") as t:
                         if not i: print("# a rehearsal", *(f"# arm {k} {x}" for k, x in enumerate(a[3:])), sep="\n", file=t)
                         for turn, rows in (1, 190), (2, 2300):
-                            for j in range(3): print(turn, rows, 1000, j, i, 0, 1.0, 1e-3 * bool(i), 1e-3 * (i != 1), 7, 1.0, file=t)
+                            for j in range(3): print(turn, rows, 1000, j, i, 0, 1.0, 0.5, 7, 1.0, *(1e-3 * (k != i and {arm, x} != {"-", "direct"}) for k, x in enumerate(a[3:])), file=t)
                 print(f"turns arm 0 {arm}: 190.0 rows a read, median 600.0 ms, mean 600.0", flush=True)
         else:
             lanes = re.split("[,>]", run)   # ">": read while the ones before it decode

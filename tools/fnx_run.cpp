@@ -1510,7 +1510,9 @@ static int lanes_decode_run(fnx::Engine& e, const std::string& run, const LanePr
 //
 // FNX_TURNS_FORCED=N: not that token alone but N of the conversation's, eight a window; FNX_TURNS_TABLE=FILE gets a line for each of them and each arm.
 // What a change of how prompts are read has to pass is made of these (serve/ds41/read_gate.sh). An arm that begins with "moved" ("moved" or
-// "moved+NAME=VALUE..") comes after the others, once windows of other text have had some experts change places.
+// "moved+NAME=VALUE..") comes after the others, once windows of other text have had some experts change places. The arm "direct" comes first, on the lane as
+// it got there: for the others the state is put back. FNX_TURNS_FRESH=1: at the end, where the first two arms were farthest apart, all that is held there is
+// read anew and the turn behind it, then all of it in one read; 2: then in windows, too. How far each arm was from these goes to the log.
 static void log_probs(float* v, size_t n) {   // of logits, in place
     const double top = *std::max_element(v, v + n);
     double sum = 0;
@@ -1518,12 +1520,16 @@ static void log_probs(float* v, size_t n) {   // of logits, in place
     const double z = top + std::log(sum);
     for (size_t i = 0; i < n; ++i) v[i] = float(double(v[i]) - z);
 }
-static double kl_of(const float* a, const float* b, size_t n) {   // KL(a | b), of log probabilities
+static double kl_of(const float* p, const float* a, const float* b, size_t n) {   // KL(a | b), of log probabilities; p: a's probabilities
     double kl = 0;
-    for (size_t i = 0; i < n; ++i)
-        if (a[i] != b[i]) kl += std::exp(double(a[i])) * (double(a[i]) - double(b[i]));
+    for (size_t i = 0; i < n; ++i) kl += double(p[i]) * (double(a[i]) - double(b[i]));
     return kl;
 }
+struct Behind {   // the tokens behind a read: their log probabilities, and those as probabilities
+    size_t arm = 0;
+    int rep = 0;
+    std::vector<float> lp, p;
+};
 static int turns_run(fnx::Model& m, const std::string& run) {
     std::vector<std::string> a;
     std::istringstream in(run.substr(6));
@@ -1549,10 +1555,11 @@ static int turns_run(fnx::Model& m, const std::string& run) {
     using Clock = std::chrono::steady_clock;
     const auto since = [](Clock::time_point t) { return std::chrono::duration<double, std::milli>(Clock::now() - t).count(); };
     std::vector<std::vector<std::pair<std::string, std::string>>> sets(arms.size());
-    std::vector<char> moved(arms.size(), 0);
+    std::vector<char> moved(arms.size(), 0), direct(arms.size(), 0);
     for (size_t i = 0; i < arms.size(); ++i) {
         std::string what = arms[i] == "-" ? "" : arms[i];
         if (what == "moved" || !what.rfind("moved+", 0)) moved[i] = 1, what.erase(0, 6);
+        if (what == "direct") direct[i] = 1, what.clear();
         std::istringstream one(what);
         for (std::string x; std::getline(one, x, '+');) {
             const size_t eq = x.find('=');
@@ -1592,7 +1599,7 @@ static int turns_run(fnx::Model& m, const std::string& run) {
     e.prefill(part(0, cuts[0].second));
     std::printf("turns %s: %d tokens read in %.1f s\n", a[0].c_str(), cuts[0].second, since(t0) / 1e3);
     if (table) {
-        std::fprintf(table.get(), "# %s %s: turn, rows read, tokens held, token behind them, arm, repeat, what it cost (nat), KL to it from the first arm's, from the second's, first choice, its lead\n",
+        std::fprintf(table.get(), "# %s %s: turn, rows read, tokens held, token behind them, arm, repeat, what the text's next token costs (nat), entropy, first choice, its lead over the second (nat), KL to it from every arm\n",
                      a[0].c_str(), a[1].c_str());
         for (size_t i = 0; i < arms.size(); ++i) std::fprintf(table.get(), "# arm %zu %s\n", i, arms[i].c_str());
     }
@@ -1602,26 +1609,48 @@ static int turns_run(fnx::Model& m, const std::string& run) {
     std::vector<int> other(arms.size(), 0);
     double window_ms = 0;
     int rows = 0;
+    // The conversation's tokens from `read` on through windows
+    const auto tokens_behind = [&](size_t arm, int rep, int read, int more) {
+        Behind b;
+        b.arm = arm, b.rep = rep;
+        for (int at = read; at < read + more; at += 8) {
+            const int T = std::min(8, read + more - at);
+            t0 = Clock::now();
+            e.window(part(at, at + T));
+            if (at == read) window_ms += since(t0) / double(size_t(reps) * arms.size() * (cuts.size() - 1));
+            const auto lg = e.last_logits(T);
+            b.lp.insert(b.lp.end(), lg.begin(), lg.end());
+        }
+        const size_t vocab = b.lp.size() / size_t(more);
+        for (int j = 0; j < more; ++j) log_probs(b.lp.data() + size_t(j) * vocab, vocab);
+        b.p.resize(b.lp.size());
+        for (size_t x = 0; x < b.p.size(); ++x) b.p[x] = std::exp(b.lp[x]);
+        return b;
+    };
+    const auto behind_at = [&](int read) { return std::max(1, std::min(int(behind), int(ids.size()) - 1 - read)); };   // (what comes after each of them is known)
+    double farthest = -1;
+    size_t far_turn = 0;
+    std::vector<Behind> far_arms;
     for (size_t t = 1; t < cuts.size(); ++t) {
         const auto [held, read] = cuts[t];
         if (e.read_to()) throw std::runtime_error("turns: a read that stopped on its way is no lane to go on from");
+        forced(std::max(e.pos(), held - 15));
+        e.hold_experts(true);   // the swaps under way end in the windows before the turn
+        const bool quiet = held - e.pos() >= 15;
         forced(held);
         const auto state = e.save_state(false);
-        e.hold_experts(true);
-        for (int i = 0; i < 3; ++i) e.window(part(e.pos(), e.pos() + 1));   // the swaps under way end
-        const int more = std::max(1, std::min(int(behind), int(ids.size()) - 1 - read));   // (what comes after each of them is known)
-        struct Behind {   // the tokens behind a read, their log probabilities
-            size_t arm;
-            int rep;
-            std::vector<float> lp;
-        };
+        if (!quiet)
+            for (int i = 0; i < 3; ++i) e.window(part(e.pos(), e.pos() + 1));
+        const int more = behind_at(read);
         std::vector<Behind> logits;
         std::vector<std::vector<double>> got(arms.size());
         std::vector<std::pair<size_t, int>> order;
+        for (size_t i = 0; i < arms.size(); ++i)
+            if (direct[i]) order.push_back({i, 0});
         for (char last : {0, 1})
             for (int r = 0; r < reps; ++r)
                 for (size_t k = 0; k < arms.size(); ++k)
-                    if (const size_t i = (k + size_t(r) + t) % arms.size(); moved[i] == last) order.push_back({i, r});
+                    if (const size_t i = (k + size_t(r) + t) % arms.size(); moved[i] == last && (!direct[i] || r)) order.push_back({i, r});
         bool elsewhere = false;
         for (const auto& [i, r] : order) {
             if (moved[i] && !std::exchange(elsewhere, true)) {
@@ -1643,45 +1672,42 @@ static int turns_run(fnx::Model& m, const std::string& run) {
                 for (size_t x = 0; x < now.size(); ++x) in += now[x] && !was[x];
                 std::printf("turns %zu: %d experts changed places\n", t, in);
             }
-            e.load_state(*state);
+            if (!direct[i] || r || !quiet) e.load_state(*state);
             std::fprintf(stderr, "turns: turn %zu, %d rows, arm %zu %s\n", t, read - held, i, arms[i].c_str());
             in_arm(i, [&, i = i] {
                 t0 = Clock::now();
                 e.prefill(part(held, read));
                 got[i].push_back(since(t0));
             });
-            Behind b{i, r, {}};
-            t0 = Clock::now();
-            for (int at = read; at < read + more; at += 8) {
-                const int T = std::min(8, read + more - at);
-                e.window(part(at, at + T));
-                if (at == read) window_ms += since(t0) / double(size_t(reps) * arms.size() * (cuts.size() - 1));
-                const auto lg = e.last_logits(T);
-                b.lp.insert(b.lp.end(), lg.begin(), lg.end());
-            }
-            for (int j = 0; j < more; ++j) log_probs(b.lp.data() + size_t(j) * (b.lp.size() / size_t(more)), b.lp.size() / size_t(more));
-            logits.push_back(std::move(b));
+            logits.push_back(tokens_behind(i, r, read, more));
         }
-        const auto of = [&](size_t arm) { return std::find_if(logits.begin(), logits.end(), [&](const Behind& x) { return x.arm == arm; })->lp.data(); };
+        const auto of = [&](size_t arm) -> const Behind& { return *std::find_if(logits.begin(), logits.end(), [&](const Behind& x) { return x.arm == arm; }); };
         const size_t vocab = logits[0].lp.size() / size_t(more);
         std::vector<double> here(arms.size(), 0);   // this turn's largest, by arm
         for (const auto& b : logits)
             for (int j = 0; j < more; ++j) {
                 const size_t at = size_t(j) * vocab;
-                const float* p = b.lp.data() + at;
-                const double d = kl_of(of(0) + at, p, vocab);
+                const float* lp = b.lp.data() + at;
+                std::vector<double> from;   // KL to it from every arm
+                for (size_t k = 0; k < arms.size(); ++k) from.push_back(kl_of(of(k).p.data() + at, of(k).lp.data() + at, lp, vocab));
                 const auto best = [&](const float* v) { return std::max_element(v, v + vocab) - v; };
-                const auto top = best(p);
-                kl[b.arm] += d / more, worst[b.arm] = std::max(worst[b.arm], d), here[b.arm] = std::max(here[b.arm], d);
-                if (!j) other[b.arm] += best(of(0)) != top;
+                const auto top = best(lp);
+                kl[b.arm] += from[0] / more, worst[b.arm] = std::max(worst[b.arm], from[0]), here[b.arm] = std::max(here[b.arm], from[0]);
+                if (!j) other[b.arm] += best(of(0).lp.data()) != top;
                 if (!table || read + j + 1 >= int(ids.size())) continue;
                 float next = -1e9f;
-                for (size_t x = 0; x < vocab; ++x)
-                    if (x != size_t(top)) next = std::max(next, p[x]);
-                std::fprintf(table.get(), "%zu %d %d %d %zu %d %.6f %.4e %.4e %ld %.4f\n", t, read - held, held, j, b.arm, b.rep, -double(p[ids[size_t(read + j) + 1]]), d,
-                             kl_of(of(std::min<size_t>(1, arms.size() - 1)) + at, p, vocab), long(top), double(p[top] - next));
+                double entropy = 0;
+                for (size_t x = 0; x < vocab; ++x) {
+                    if (x != size_t(top)) next = std::max(next, lp[x]);
+                    entropy -= double(b.p[at + x]) * double(lp[x]);
+                }
+                std::fprintf(table.get(), "%zu %d %d %d %zu %d %.6f %.4f %ld %.4f", t, read - held, held, j, b.arm, b.rep, -double(lp[ids[size_t(read + j) + 1]]), entropy, long(top),
+                             double(lp[top] - next));
+                for (double d : from) std::fprintf(table.get(), " %.4e", d);
+                std::fprintf(table.get(), "\n");
             }
         if (table) std::fflush(table.get());
+        if (arms.size() > 1 && here[1] > farthest) farthest = here[1], far_turn = t, far_arms = logits;
         std::printf("turns %zu: %d rows at %d, ms:", t, read - held, held);
         for (size_t i = 0; i < arms.size(); ++i) {
             std::printf("%s", i ? " |" : "");
@@ -1697,6 +1723,43 @@ static int turns_run(fnx::Model& m, const std::string& run) {
         e.load_state(*state);
         e.hold_experts(false);
         e.prefill(part(held, read));
+    }
+    if (const auto fresh = far_turn ? fnx::env_int("FNX_TURNS_FRESH", 0) : 0; fresh > 0) {
+        const auto [held, read] = cuts[far_turn];
+        const int more = behind_at(read);
+        e.hold_experts(true);
+        const char* const how[] = {"the context read anew, then the turn", "all in one read", "all in windows"};
+        for (int k = 0; k < std::min(3, int(fresh) + 1); ++k) {
+            const char* old = std::getenv("FNX_DS41_BULK_LEAST");
+            const std::optional<std::string> least = old ? std::optional<std::string>(old) : std::nullopt;
+            if (k == 2) setenv("FNX_DS41_BULK_LEAST", "1048576", 1), e.bulk_settings();
+            e.reset();
+            t0 = Clock::now();
+            if (!k) e.prefill(part(0, held));
+            e.prefill(part(k ? 0 : held, read));
+            const double s = since(t0) / 1e3;
+            if (k == 2) least ? setenv("FNX_DS41_BULK_LEAST", least->c_str(), 1) : unsetenv("FNX_DS41_BULK_LEAST"), e.bulk_settings();
+            const auto b = tokens_behind(arms.size(), 0, read, more);
+            const size_t vocab = b.lp.size() / size_t(more);
+            const auto cost = [&](const Behind& x) {
+                double c = 0;
+                for (int j = 0; j < more && read + j + 1 < int(ids.size()); ++j) c -= double(x.lp[size_t(j) * vocab + size_t(ids[size_t(read + j) + 1])]) / more;
+                return c;
+            };
+            std::printf("turns fresh: turn %zu, %d rows at %d, %s (%.1f s): its tokens cost %.4f nat each; KL to the arms, first token, mean of %d, worst, their cost:", far_turn, read - held, held,
+                        how[k], s, cost(b), more);
+            for (const auto& x : far_arms) {
+                double first = 0, mean = 0, most = 0;
+                for (int j = 0; j < more; ++j) {
+                    const size_t at = size_t(j) * vocab;
+                    const double d = kl_of(b.p.data() + at, b.lp.data() + at, x.lp.data() + at, vocab);
+                    mean += d / more, most = std::max(most, d), first = j ? first : d;
+                }
+                std::printf(" | %s %.1e %.1e %.1e %.4f", arms[x.arm].c_str(), first, mean, most, cost(x));
+            }
+            std::printf("\n");
+            std::fflush(stdout);
+        }
     }
     const auto middle = [](std::vector<double> v) { std::sort(v.begin(), v.end()); return v.empty() ? 0. : (v[(v.size() - 1) / 2] + v[v.size() / 2]) / 2; };
     const size_t turns = cuts.size() - 1;

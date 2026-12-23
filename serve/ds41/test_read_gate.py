@@ -1,4 +1,4 @@
-"""read_gate.py's verdict on tables made up for it: what passes, and each rule by itself. No card, no model."""
+"""read_gate.py's verdict on tables made up for it: what passes, each rule by itself, and the two signs that the reads themselves are wrong. No card, no model."""
 import random
 import sys
 import tempfile
@@ -8,70 +8,98 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from read_gate import report
 
-ARMS = ("FNX_DS41_BULK_COPY=2", "-", "moved", "FNX_DS41_BULK_X=1")
+ARMS = ("FNX_DS41_BULK_COPY=2", "-", "moved", "direct", "FNX_DS41_BULK_LEAST=4096", "FNX_DS41_BULK_SUM32=1", "FNX_DS41_BULK_X=1")
+YARD, SET, MOVED, DIRECT, WINDOWS, ROUNDING, CHANGE = range(7)
 
 
 class ReadGate(unittest.TestCase):
-    def verdict(self, change, rows=190, reads=30, arms=ARMS):
-        """`change(turn, j, line)` makes the change's (cost, KL from the yardstick, KL from arm 1) of what would be right, and arm 2's KL from arm 1."""
-        rng, said = random.Random(5), []
-        lines = ["# made up", *(f"# arm {i} {name}" for i, name in enumerate(arms))]
+    def verdict(self, change=lambda t, j, cost, kl: None, rows=190, reads=30, arms=ARMS):
+        """A table where every answer is as good as the next, but for what `change(turn, j, costs, kl)` makes of a position: kl[a][b] is KL(a | b)."""
+        rng, said, n = random.Random(5), [], len(arms)
+        lines = ["# made up: a title", *(f"# arm {i} {name}" for i, name in enumerate(arms))]
         for turn in range(1, reads + 1):
             for j in range(32):
-                cost = rng.random()
-                now = cost + rng.gauss(0, .02)
-                fair = [now + (.01 if j % 2 else -.01), 1e-3 * rng.random(), 1e-3 * rng.random()]
-                moved = 1e-3 * rng.random()
-                mine, moved = change(turn, j, fair, moved)
-                for i, (c, first, second) in enumerate(((cost, 0, 1e-3), (now, 1e-3 * rng.random(), 0), (cost, 1e-3, moved), mine)[:len(arms)]):
-                    lines.append(f"{turn} {rows} 1000 {j} {i} 0 {c:.6f} {first:.4e} {second:.4e} 7 1.0")
+                base = rng.random()
+                cost = [base + (.01 if (j + i) % 2 else -.01) for i in range(n)]
+                kl = [[0 if a == b else 1e-3 * (.5 + rng.random()) for b in range(n)] for a in range(n)]
+                if n > DIRECT:
+                    cost[DIRECT], kl[SET][DIRECT], kl[DIRECT][SET] = cost[SET], 0, 0
+                change(turn, j, cost, kl)
+                for i in range(n):
+                    lines.append(f"{turn} {rows} 1000 {j} {i} 0 {cost[i]:.6f} 0.5 7 1.0 " + " ".join(f"{kl[k][i]:.4e}" for k in range(n)))
         with tempfile.TemporaryDirectory() as d:
             (path := Path(d) / "t").write_text("\n".join(lines) + "\n")
-            good = report([path], said.append)
-        return good, "\n".join(said)
+            rc = report([path], said.append)
+        return rc, "\n".join(said)
 
     def test_a_change_as_good_as_the_engine_with_experts_elsewhere(self):
-        good, said = self.verdict(lambda t, j, fair, moved: (fair, moved))
-        self.assertTrue(good, said)
+        rc, said = self.verdict()
+        self.assertEqual(rc, 0, said)
+        self.assertIn("FNX_DS41_BULK_X=1: cost", said)
         self.assertIn("PASSES", said)
+        self.assertIn("the same bits at all 30 reads", said)
+        self.assertIn("about as far from the yardstick as from arm 1", said)
 
     def test_the_same_bits(self):
-        good, said = self.verdict(lambda t, j, fair, moved: ((fair[0], fair[1], 0), moved))
-        self.assertTrue(good and "arm 1's bits" in said, said)
+        def same(t, j, cost, kl): cost[CHANGE], kl[SET][CHANGE], kl[CHANGE][SET] = cost[SET], 0, 0
+        rc, said = self.verdict(same)
+        self.assertTrue(rc == 0 and "FNX_DS41_BULK_X=1: arm 1's bits: PASSES" in said, said)
 
     def test_tokens_that_cost_more(self):
-        good, said = self.verdict(lambda t, j, fair, moved: ((fair[0] + .02, *fair[1:]), moved))
-        self.assertFalse(good)
-        self.assertIn("nat more", said)
+        def dear(t, j, cost, kl): cost[CHANGE] += .02
+        rc, said = self.verdict(dear)
+        self.assertTrue(rc == 1 and "nat more" in said, said)
 
     def test_farther_from_the_yardstick(self):
-        good, said = self.verdict(lambda t, j, fair, moved: ((fair[0], fair[1] * 1.5, fair[2]), moved))
-        self.assertFalse(good)
-        self.assertIn("as far from the yardstick", said)
+        def far(t, j, cost, kl): kl[YARD][CHANGE] *= 1.5
+        rc, said = self.verdict(far)
+        self.assertTrue(rc == 1 and "as far from the yardstick\n" in said + "\n", said)
 
     def test_too_many_places_that_differ(self):
         # 4 of 960 positions over 0.1 are more than 3 in 1,000 when arm 2 has none; when it has two they are not
-        four = lambda t, j, fair, moved: ((*fair[:2], .2 if j == 3 and t <= 4 else fair[2]), .2 if j == 5 and t <= 2 and self.two else moved)
-        self.two = False
-        self.assertFalse(self.verdict(four)[0])
-        self.two = True
-        self.assertTrue(self.verdict(four)[0])
+        def four(also):
+            def f(t, j, cost, kl):
+                if j == 3 and t <= 4: kl[SET][CHANGE] = .2
+                if j == 5 and t <= also: kl[SET][MOVED] = .2
+            return f
+        self.assertEqual(self.verdict(four(0))[0], 1)
+        self.assertEqual(self.verdict(four(2))[0], 0)
 
     def test_one_place_that_differs_a_lot(self):
         # what the KL of 0.70 of 12-23 was: fine where arm 2 leaves arm 1, too, and named where it does not
-        one = lambda t, j, fair, moved: ((*fair[:2], .7 if (t, j) == (9, 0) else fair[2]), self.there if (t, j) == (9, 0) else moved)
-        self.there = .4
-        self.assertTrue(self.verdict(one)[0])
-        self.there = 1e-3
-        good, said = self.verdict(one, rows=2300, reads=22)
-        self.assertFalse(good)
+        def one(moved):
+            def f(t, j, cost, kl):
+                if (t, j) == (9, 0): kl[SET][CHANGE], kl[SET][MOVED] = .7, moved
+            return f
+        self.assertEqual(self.verdict(one(.4))[0], 0)
+        rc, said = self.verdict(one(1e-3), rows=2300, reads=22)
+        self.assertEqual(rc, 1)
         self.assertIn("KL 0.70 at read 9 of file 1, token 0, 2300 rows", said)
-        self.assertIn("longer reads: 22, 704 tokens", said)
+        self.assertIn("The gate, longer reads: 22, 704 tokens", said)
+
+    def test_the_windows_side_with_the_yardstick(self):
+        def far(t, j, cost, kl):   # arm 1 and all that is made like it stand apart from the two yardsticks
+            for a in (YARD, WINDOWS):
+                for b in (SET, MOVED, DIRECT, ROUNDING, CHANGE): kl[a][b] = kl[b][a] = .5
+        rc, said = self.verdict(far)
+        self.assertTrue(rc == 3 and "THE READ IN WINDOWS AGREES WITH THE YARDSTICK" in said, said)
+
+    def test_the_yardstick_stands_alone(self):
+        def odd(t, j, cost, kl):
+            for b in range(1, 7): kl[YARD][b] = kl[b][YARD] = .5
+        rc, said = self.verdict(odd)
+        self.assertTrue(rc == 0 and "agrees with arm 1, the yardstick stands alone" in said, said)
+
+    def test_a_state_that_does_not_come_back(self):
+        def lost(t, j, cost, kl):
+            if t == 7: kl[SET][DIRECT] = kl[DIRECT][SET] = 1e-3
+        rc, said = self.verdict(lost)
+        self.assertTrue(rc == 3 and "OTHER BITS at 1 reads (file, read): [(1, 7)]" in said, said)
 
     def test_arms_that_are_not_the_gates(self):
-        for arms in (ARMS[:3], (*ARMS[:2], "FNX_DS41_BULK_X=2", ARMS[3])):
+        for arms in (ARMS[:3], (*ARMS[:2], "FNX_DS41_BULK_X=2", *ARMS[3:])):
             with self.assertRaises(SystemExit):
-                self.verdict(lambda t, j, fair, moved: (fair, moved), arms=arms)
+                self.verdict(arms=arms)
 
 
 if __name__ == "__main__":

@@ -136,9 +136,10 @@ through the model that many rows at a time, a layer at a time, one chunk on each
   451), KL 7e-5 and 1e-3 on average, where the old ones have 2e-4 and 8e-4.
 - `FNX_DS41_BULK_TIMING=1` says where the cards' and the host's time in a read goes, `2` a line a layer. `FNX_DS41_BULK_PICKS=FILE` writes every layer's
   picks and which experts were in VRAM. `lanes_decode turns=` (`serve/ds41/turn_ids.py`) reads an agent's turns over and over, setting by setting.
-- **What a change of how prompts are read has to pass**: `serve/ds41/read_gate.sh`. At 52 reads the engine as it is, the same with some experts elsewhere and the
-  change are held to a read with every cold expert on the cards (`FNX_DS41_BULK_COPY=2`: no row is rounded to 8 bits for the CPU), over 32 tokens of
-  the conversation behind each. The rules are in `serve/ds41/read_gate.py`; a change that claims the same bits has KL 0 everywhere.
+- **What a change of how prompts are read has to pass**: `serve/ds41/read_gate.sh`. At 51 places the engine as it is, the same with some experts elsewhere and the
+  change are held to a read with every cold expert on the cards (`FNX_DS41_BULK_COPY=2`: no row is rounded to 8 bits for the CPU) and to one in decode
+  windows, over 32 tokens of the conversation behind each. Its controls say whether a place tips by rounding alone, and whether a lane is the same once its state has
+  been put back. The rules are in `serve/ds41/read_gate.py`; a change that claims the same bits has KL 0 everywhere.
 
 **What limits it.** The cold experts. In a read of 190 rows an expert has two rows and costs little more than its read from RAM, 167 us against 143 at 131 GB/s:
 of the first stage's 401 ms with the settings above 312 are the CPU's, and RAM alone would need 284. What the cards do by themselves is 3 ms a layer: attention
