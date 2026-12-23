@@ -7,7 +7,9 @@ For the six-card pool, use the existing CUDA order with capacities 32/32/16/16/1
 `FNX_DS41_DRAFT_SPLIT=1` puts the draft on every card of the last stage instead, two or four, without `FNX_DSPARK_DEVICE`: each has its output groups, FF
 blocks and rows of the head, as the target's layers are divided, and all of the lanes' rings. The head's rows are the target's own and the embedding's
 come with the requests, so on four cards it takes 2.36 GB of each, 9.4 in all, where one card gives 9.9. A window seeds every card's rings from the card's
-own streams. `bin/ds41_dspark_test --split 0,1,2,3` holds it against one card's draft and times both. Not measured yet.
+own streams. `bin/ds41_dspark_test --split 0,1,2,3` holds it against one card's draft. **Keep it off:** on the cards it fails that
+comparison. Of 72 lanes' passes over noise 15 leave one card's tokens, some of them for one 2 to 3 logits lower, and whether that is rounding that tips an
+expert or a fault is not known yet.
 
 ## VRAM and transfer
 
