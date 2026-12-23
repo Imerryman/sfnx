@@ -539,23 +539,30 @@ never merged and had a prompt pass's layers enqueued from a thread per card. Nob
   at 37 C, and one with kernels for more than half of the time at 47 C or more. So it was no wait inside a kernel.
 - **The host was still enqueueing.** The next thing after that line is the warm-up, and its first step a prompt pass. A pass
   that does not finish within 120 s of its last launch ends with an error, and none came.
-- **The first launch out of a code module holds the host until the card is idle.** Under `nsys`, `k_pipe_fold`'s did for 170 ms
+- **The first launch out of a code module holds the host until the card is idle.** `bin/first_launch_test` shows it on two V100s
+  (2026-12-23): behind an open wait a kernel that has run there returns after 0.02 ms, another one of its module after 0.04, and
+  the first out of a module that is not on the card is not back after a second. Under `nsys`, `k_pipe_fold`'s was held for 170 ms
   behind a queued prompt pass, and the kernel ran as the call returned. `bin/qsa_split_test` failed 11 of its 46 cases that way
   before it loaded its kernels ahead. NVIDIA's programming guide describes the deadlock under "Lazy loading".
+- **One held thread does not stop the others.** Meanwhile threads for another, idle card launch there as always, out of a module
+  that is new to it as well (16 ms, same test).
 - **The other three settings start together**, and have ever since.
 
 **Inferred:**
 
-- That it was this: a card waited in its stream for another card's part of a sum (`cuStreamWaitValue32`, which has no limit),
-  its thread was held in a module's first launch, and the thread that owed it that part could not launch either. The driver
-  seems to take one launch at a time: four threads enqueued a pass no faster than one.
+- That it was this: a card waited in its stream for another card's part of a sum (`cuStreamWaitValue32`, which has no limit)
+  while its thread was held in a module's first launch, and the thread that owed it that part was held the same way, as its own
+  card waited too. In a ring of sums every card waits for its neighbour, which closes the circle.
 - That johnfink8/sfnx #37, a server that stood still in a prompt read with one core busy inside `libcuda` and its cards idle,
   is the same. The signs are alike. But in the traces here no launch after the warm-up held the host for more than 0.5 ms.
 
 What has changed since, for Flash-Next and the 35B: every kernel of the program is on every card before the first wait
-(`src/modules.hpp`; `bin/first_launch_test`), and a prompt pass refuses to begin on a card where that is not so. A card that
-never launches ends a window in seconds, not in some 40 minutes (`src/lost_word.cuh`; `bin/lost_word_test`). The 27B's and
-Nano's prompt rings wait for each other the same way, and their engines load nothing ahead yet.
+(`src/modules.hpp`: 1,181 functions, 38 MiB a card, 51 ms for two cards), and a prompt pass refuses to begin on a card where that
+is not so. The first launches out of the other 15 modules then take 0.04 ms at most behind an open wait (`bin/first_launch_test`).
+A card that never launches ends a window in seconds, not in some 40 minutes (`src/lost_word.cuh`): with a card out, 96 exchanges
+in a row are given up on within 4.2 s on four cards and 3.3 s on two; without this, one alone took 20 s on four
+(`bin/lost_word_test`, 2026-12-23). The 27B's and Nano's prompt rings wait for each other the same way, and their engines load
+nothing ahead yet.
 
 Should one stand still again, take the stack before ending it, and `nvidia-smi`:
 `gdb -nx -batch -iex "set print frame-arguments none" -iex "set print entry-values no" -p PID -ex "thread apply all bt 16"`, or
