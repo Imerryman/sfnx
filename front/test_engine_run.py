@@ -198,10 +198,9 @@ class Scripted(unittest.TestCase):
     def tokens(g):
         return [t for t in g if t is not None]
 
-    @staticmethod
-    def take(g, n):
+    def take(self, g, n):
         """The first n tokens of a request, which then waits for whoever reads it."""
-        return list(itertools.islice((t for t in g if t is not None), n))
+        return self.go(lambda: list(itertools.islice((t for t in g if t is not None), n)))()
 
     def reports(self, *steps):
         """The report on a silent engine: the next step in its place, each time it is asked for one."""
@@ -258,6 +257,20 @@ class Watch(Scripted):
 
     def test_a_command_just_before_the_kill(self):
         self.goes_on(self.a_long_prompt)
+
+    def test_nothing_is_booked_between_the_last_look_and_the_kill(self):
+        work, held = self.engine.run.work, []
+        look = work.look
+
+        def looked():
+            now = look()
+            held.append(not self.go(work.lock.acquire, False)())    # could another thread have it?
+            return now
+        self.reports(lambda: setattr(work, "look", looked))
+        self.decoding()
+        self.silent_for(1000)
+        until(lambda: self.procs[0].kills, "its end")
+        self.assertEqual(held, [True])
 
     def test_another_engine_by_the_time_the_report_is_done(self):
         """The one that took its place has printed as many lines and owes as much: it is not the one that was looked at."""
@@ -467,25 +480,30 @@ class Requests(Scripted):
         self.taken(1)
         self.script = lambda c: ["YIELDED 0 900", "PP 900 1000", "DONE 0 900 5.0 0.0 cancel 0 0 0", "BADM 0 0"] if c.startswith("BGEN") else []
         a = self.request([1] * 1000)
-        self.assertIsNone(next(a))
+        self.assertIsNone(self.go(next, a)())
         self.restart()
         self.assertIsInstance(self.go(self.tokens, a)(), EngineDied)
 
     def test_what_was_never_sent_goes_to_the_new_engine(self):
         """As if it came now: alone there, whether that one has slots or takes one request at a time."""
-        for self.slots in (2, 0):
-            with self.subTest(slots=self.slots):
-                self.taken(0, 1)
+        e = self.engine
+        for self.slots, at_the_lines in itertools.product((2, 0), (True, False)):
+            with self.subTest(slots=self.slots, at_the_lines=at_the_lines):
+                if at_the_lines:                        # they are another request's, which does not give them back
+                    self.assertTrue(e.ctl.acquire(timeout=LONG))
+                else:
+                    self.taken(0, 1)
                 out = self.go(self.tokens, self.request([1] * 5))
-                until(lambda: self.engine.admitting == 1 and not self.engine.ctl.locked(), "the wait for a slot")
-                new = self.restart()
+                until(lambda: e.waiting == 1 if at_the_lines else e.admitting == 1 and not e.ctl.locked(), "that it waits")
+                new, slots = self.restart(), self.slots
                 until(lambda: new.sent, "its command")
                 later = self.go(self.tokens, self.request([2, 2, 2]))
-                until(lambda: self.engine.waiting == 1, "a later one, behind it")
-                self.assertEqual((new.sent, self.engine.admitting), (["GEN 9 1,1,1,1,1"], 0))
+                until(lambda: e.waiting == 1, "a later one, behind it")
+                self.assertEqual((new.sent, e.admitting), (["GEN 9 1,1,1,1,1"], 0))
                 self.script = lambda c: ["T 9", "DONE 1 3 5.0 1.0 stop 0 0 0", *(["BADM 0 0"] if c[0] == "B" else [])] if "GEN" in c else []
                 new.out(*WHOLE)
                 self.assertEqual((out(), later()), ([8], [9]))
+                self.assertEqual("STOP" in new.sent, bool(slots))   # for the one that waits, where the first can go on in a slot
                 self.script, self.slots = lambda c: [], 2
                 self.restart()
 

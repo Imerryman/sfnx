@@ -300,7 +300,7 @@ class EngineRun:
     def end(self, why: str) -> None:
         """The server ends it: killed now, and its requests hear of it now.  A process stuck in its driver may stay for
         long, its output open."""
-        self.why = self.why or why
+        self.why = why
         with contextlib.suppress(OSError):
             self.proc.kill()
         self.finished()
@@ -2190,7 +2190,7 @@ class StagedEngine(StrataEngine):
     def _pair_failure(self):
         if self.pair_stop.is_set():        # deliberate close/load, not an unexpected child exit
             return self.pair_failed
-        why = self.run.why if self.run is not None and self.run.proc is self.proc else None
+        why = getattr(self.run, "why", None)
         for name, proc in (("stage", self.stage_proc), ("engine", self.proc)):
             if proc is not None and (why or proc.poll() is not None):     # (one that the server ended may stay in its driver)
                 if not self.pair_failed:
