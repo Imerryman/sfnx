@@ -383,6 +383,8 @@ class PickSlot(unittest.TestCase):
         self.assertEqual(e._wait_len(turn), 3)
         e.slot_held[1] = chats[0] + said + [T, 1]                                   # ... but not where that part goes on from it: it is in that lane alone
         self.assertEqual(e._wait_len(turn), len(turn))
+        e.slot_held[1] = chats[0] + [61, 62, T, 1]                                  # one that was answered otherwise goes on from its own reply, not from this one
+        self.assertEqual(e._wait_len(turn), 3)
         e.slot_held[1], e.slot_owed = [], {}
         # one entry a conversation, its last turn's; as many of them as slots
         e._note_answered(chats[1] + said, None)
