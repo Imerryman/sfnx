@@ -18,7 +18,7 @@ from pathlib import Path
 from unittest import mock
 
 from front.frontend import ChatTemplate
-from front.past_reasoning import client_name, signature
+from front.past_reasoning import SIGNATURE, client_name
 from front.server import ByteTokenizer, MockEngine, Service, load_tokenizer, serve
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -484,7 +484,7 @@ class Signature(EveryModel):
         return raw
 
     def test_a_thinking_block_ends_with_one(self):
-        for agent, sign in (("pi/1.4.0", signature("WHY so.")), ("Anthropic/JS 0.99", signature("WHY so.")), (self.CLAUDE, "")):
+        for agent, sign in (("pi/1.4.0", SIGNATURE), ("Anthropic/JS 0.99", SIGNATURE), (self.CLAUDE, "")):
             with self.subTest(agent=agent):
                 raw = self.reply(agent, True)
                 kinds = [e.get("delta", e.get("content_block", e))["type"] for e in (json.loads(x[5:]) for x in raw.splitlines() if x.startswith("data:")) if e.get("index") == 0]
@@ -495,19 +495,24 @@ class Signature(EveryModel):
 
     def test_a_block_cut_while_thinking_has_one_too(self):
         block, = sent_back(MESSAGES, self.reply("pi/1.4.0", True, max_tokens=2))[0]["content"]
-        self.assertEqual(block["signature"], signature(block["thinking"]))
+        self.assertEqual((block["thinking"], block["signature"]), ("WHY", SIGNATURE))
 
-    def test_it_is_short_and_of_the_text(self):
-        self.assertRegex(signature("WHY so."), r"^sfnx1[0-9a-f]{15}$")
-        self.assertNotEqual(signature("WHY so."), signature("WHY so"))
+    def test_it_is_the_same_for_every_text(self):
+        """Made from the text it would tell two readers of signatures alone that two blocks hold the same."""
+        self.assertEqual(SIGNATURE, "sfnx1")
+        front, seen = self.fronts["deepseek"], set()
+        for text in ("WHY so.", "WHY not.", "Something else, and longer."):
+            front.play(text + "</think>Said.")
+            seen.add(sent_back(MESSAGES, front.post(MESSAGES, {"messages": [ASKED], "stream": True}, "pi/1.4.0")[1])[0]["content"][0]["signature"])
+        self.assertEqual(seen, {SIGNATURE})
 
     def test_none_is_refused(self):
         for front in self.each():
             def prompt(**block):
                 return front.prompt(MESSAGES, [ASKED, {"role": "assistant", "content": [{"type": "thinking", "thinking": "WHY", **block}, {"type": "text", "text": "Said."}]}, ASKED])
-            want = prompt(signature=signature("WHY"))
+            want = prompt(signature=SIGNATURE)
             self.assertIn("WHY", front.engine.tok.decode(want))
-            for block in ({}, {"signature": ""}, {"signature": None}, {"signature": signature("another text")}, {"signature": "EqQBCkYIBxgCKkDf" * 20}):
+            for block in ({}, {"signature": ""}, {"signature": None}, {"signature": "sfnx1" + "0" * 15}, {"signature": "EqQBCkYIBxgCKkDf" * 20}):
                 with self.subTest(block=block):
                     self.assertEqual(prompt(**block), want)
 

@@ -65,7 +65,7 @@ from front.frontend import (LATE_NOTE, ChatTemplate, Event, OutputParser, anthro
 
 
 from front.bounded_text import BoundedText, LateText  # noqa: E402
-from front.past_reasoning import Past, client_name, signature, takes_signature  # noqa: E402
+from front.past_reasoning import SIGNATURE, Past, client_name, takes_signature  # noqa: E402
 from front.engine_limits import (CTX_SLACK, ENGINE_IDS, EOS_IDS, PARALLEL_MAX, PENALTY_LAST_N_DEFAULT,  # noqa: E402
                                  PENALTY_LAST_N_MAX, SEED_MAX, TOP_K_MAX)
 
@@ -3795,13 +3795,12 @@ def anthropic_events(svc: Service, req: dict, ids, thinking, tools, max_new, can
     yield "message_start", {"type": "message_start", "message": {
         "id": mid, "type": "message", "role": "assistant", "model": svc.model, "content": [],
         "stop_reason": None, "stop_sequence": None, "usage": {"input_tokens": len(ids), "output_tokens": 0}}}
-    index, open_kind, used_tool, thought = -1, None, False, []
+    index, open_kind, used_tool = -1, None, False
 
     def close():
         if open_kind == "thinking" and sign:
             yield "content_block_delta", {"type": "content_block_delta", "index": index,
-                                          "delta": {"type": "signature_delta", "signature": signature("".join(thought))}}
-            thought.clear()
+                                          "delta": {"type": "signature_delta", "signature": SIGNATURE}}
         yield "content_block_stop", {"type": "content_block_stop", "index": index}
 
     streamed, finished = set(), set()              # calls sent piece by piece; those whose final tool_call came (#211)
@@ -3835,7 +3834,6 @@ def anthropic_events(svc: Service, req: dict, ids, thinking, tools, max_new, can
                                       ev.call.name if ev.call else "", "input": {}}}[want]
                 yield "content_block_start", {"type": "content_block_start", "index": index, "content_block": block}
             if want == "thinking":
-                thought.append(ev.text)
                 yield "content_block_delta", {"type": "content_block_delta", "index": index,
                                               "delta": {"type": "thinking_delta", "thinking": ev.text}}
             elif want == "text":
