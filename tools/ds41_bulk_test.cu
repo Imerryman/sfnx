@@ -597,15 +597,23 @@ void attention(Rng& g) {
 }
 
 // what a chunk's experts take on a card: 2,048 rows on 120 experts as a layer's picks fall, a few with hundreds of rows
+__global__ void k_bits(unsigned* p, size_t words) {   // any bits: every table entry of the i-quants, any scale
+    for (size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x; i < words; i += size_t(gridDim.x) * blockDim.x) {
+        unsigned x = unsigned(i) * 0x9e3779b1u ^ unsigned(i >> 32);
+        x ^= x >> 15, x *= 0x85ebca6bu, x ^= x >> 13, x *= 0xc2b2ae35u, x ^= x >> 16;
+        p[i] = x;
+    }
+}
+// A chunk's experts in MXFP4's planes, then in each pair of UD-Q2_K_XL's kinds, the same jobs over random bits
 void speed(Rng& g) {
     constexpr int C = 2048, NE = 120;
-    for (int ffs : {576, 928, 1152}) {
-        const size_t slice = 3 * size_t(ffs) * N / 32 * 17;
-        Dev<uint8_t> w(slice * NE);
-        cu(cudaMemset(w.p, 0x35, w.n));
-        std::vector<const char*> eg, ed;
-        for (int e = 0; e < NE; ++e) eg.push_back((const char*) w.p + size_t(e) * (slice / 256 * 256)), ed.push_back(eg.back() + slice / 3 * 2 / 256 * 256);
-        const Dev<const char*> dg(eg), dd(ed);
+    using iqh::Kind;
+    for (int ffs : {384, 608, 928, 1152}) {
+        const int nb = ffs / 32;
+        const size_t most = (3 * size_t(ffs) * N / 32 * 17 + 255) / 256 * 256;   // MXFP4's slot, the largest
+        Dev<uint8_t> w(most * NE);
+        k_bits<<<1280, 256>>>(reinterpret_cast<unsigned*>(w.p), w.n / 4);
+        cu(cudaDeviceSynchronize());
         std::vector<int> pick(size_t(C) * TOPK);
         std::vector<float> pw(pick.size(), .2f);
         for (int t = 0; t < C; ++t)
@@ -619,30 +627,44 @@ void speed(Rng& g) {
         Dev<uint16_t> x(size_t(C) * N), h(size_t(2048) * ffs);
         Dev<float> gu(size_t(2048) * 2 * ffs), part(size_t(2048) * N), bo(size_t(C) * N);
         cu(cudaMemset(x.p, 0x2e, x.n * 2));
-        double ms = 0;
-        for (int rep = 0; rep < 3; ++rep) {
-            std::vector<std::unique_ptr<Dev<int>>> ints;
-            std::vector<std::unique_ptr<Dev<fnx::BigJob>>> jobs;
-            std::vector<std::unique_ptr<Dev<float>>> ws;
-            for (const auto& l : launches) {
-                ints.push_back(std::make_unique<Dev<int>>(std::vector<int>{int(l.gu.size())}));
-                for (const auto* v : {&l.row, &l.at, &l.item}) ints.push_back(std::make_unique<Dev<int>>(*v));
-                for (const auto* v : {&l.gu, &l.dn}) jobs.push_back(std::make_unique<Dev<fnx::BigJob>>(*v));
-                ws.push_back(std::make_unique<Dev<float>>(l.w));
+        double mx = 0;
+        for (int way = -1; way < 7; ++way) {   // -1: MXFP4 in its planes
+            const iqh::Pair kinds = way < 0 ? iqh::Pair{Kind::MXFP4, Kind::MXFP4} : iqh::PAIRS[way];
+            const auto s = fnx::iq::slot(kinds.gu, kinds.dn, 0, nb, N, N);
+            const size_t down = way < 0 ? size_t(2 * ffs) * N / 32 * 17 : s.down;
+            std::vector<const char*> eg, ed;
+            for (int e = 0; e < NE; ++e) eg.push_back((const char*) w.p + size_t(e) * most), ed.push_back(eg.back() + down);
+            const Dev<const char*> dg(eg), dd(ed);
+            const auto planes = bulk::ExpertForm::PLANES;
+            const bulk::Experts gu_{nullptr, 0, dg.p, 2 * ffs, N, way < 0 ? planes : bulk::ExpertForm::IQ_ROWS, kinds.gu, 0};
+            const bulk::Experts dn_{nullptr, 0, dd.p, N, ffs, kinds.dn == Kind::MXFP4 ? planes : bulk::ExpertForm::IQ_COLS, kinds.dn, 0};
+            double ms = 0;
+            for (int rep = 0; rep < 3; ++rep) {
+                std::vector<std::unique_ptr<Dev<int>>> ints;
+                std::vector<std::unique_ptr<Dev<fnx::BigJob>>> jobs;
+                std::vector<std::unique_ptr<Dev<float>>> ws;
+                for (const auto& l : launches) {
+                    ints.push_back(std::make_unique<Dev<int>>(std::vector<int>{int(l.gu.size())}));
+                    for (const auto* v : {&l.row, &l.at, &l.item}) ints.push_back(std::make_unique<Dev<int>>(*v));
+                    for (const auto* v : {&l.gu, &l.dn}) jobs.push_back(std::make_unique<Dev<fnx::BigJob>>(*v));
+                    ws.push_back(std::make_unique<Dev<float>>(l.w));
+                }
+                cu(cudaDeviceSynchronize());
+                const auto t0 = std::chrono::steady_clock::now();
+                for (size_t i = 0; i < launches.size(); ++i) {
+                    const auto& l = launches[i];
+                    bulk::experts(gu_, jobs[2 * i]->p, ints[4 * i]->p, int(l.gu.size()), x.p, gu.p, 0);
+                    bulk::swiglu(gu.p, ffs, l.picks(), ws[i]->p, LIM, h.p, 0);
+                    bulk::experts(dn_, jobs[2 * i + 1]->p, ints[4 * i]->p, int(l.gu.size()), h.p, part.p, 0);
+                    bulk::add_items(bo.p, part.p, ints[4 * i + 1]->p, ints[4 * i + 2]->p, ints[4 * i + 3]->p, int(l.row.size()), 0);
+                }
+                cu(cudaDeviceSynchronize());
+                ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
             }
-            cu(cudaDeviceSynchronize());
-            const auto t0 = std::chrono::steady_clock::now();
-            for (size_t i = 0; i < launches.size(); ++i) {
-                const auto& l = launches[i];
-                bulk::experts({nullptr, 0, dg.p, 2 * ffs, N, bulk::ExpertForm::PLANES}, jobs[2 * i]->p, ints[4 * i]->p, int(l.gu.size()), x.p, gu.p, 0);
-                bulk::swiglu(gu.p, ffs, l.picks(), ws[i]->p, LIM, h.p, 0);
-                bulk::experts({nullptr, 0, dd.p, N, ffs, bulk::ExpertForm::PLANES}, jobs[2 * i + 1]->p, ints[4 * i]->p, int(l.gu.size()), h.p, part.p, 0);
-                bulk::add_items(bo.p, part.p, ints[4 * i + 1]->p, ints[4 * i + 2]->p, ints[4 * i + 3]->p, int(l.row.size()), 0);
-            }
-            cu(cudaDeviceSynchronize());
-            ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+            if (way < 0) mx = ms;
+            std::printf("  %d rows on %d experts of %d FF values, %s: %.1f ms, %.2f us a row, %.1f T products/s, %.2f of MXFP4's time\n", C, NE, ffs,
+                        way < 0 ? "MXFP4" : (std::string(fnx::iq::name(kinds.gu)) + " / " + fnx::iq::name(kinds.dn)).c_str(), ms, ms * 1e3 / C, double(C) * TOPK * 3 * ffs * N / ms / 1e9, ms / mx);
         }
-        std::printf("  %d rows on %d experts of %d FF values: %.1f ms, %.2f us a row, %.1f T products/s\n", C, NE, ffs, ms, ms * 1e3 / C, double(C) * TOPK * 3 * ffs * N / ms / 1e9);
     }
 }
 }  // namespace
