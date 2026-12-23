@@ -204,6 +204,7 @@ void Session::read(const std::vector<int>& prompt, GenStats& st, const std::func
         }
     }
     // the live sequence goes to host memory when the prompt leaves most of it (another conversation)
+    const auto leaves = [](size_t all, size_t used) { return used * 2 < all || all - used >= DROP_PARK_MIN; };
     auto park_live = [&] {
         if (caching) park_live_();
     };
@@ -214,14 +215,17 @@ void Session::read(const std::vector<int>& prompt, GenStats& st, const std::func
         e_.load_state(*c.kv);   // Refused, no pages for it: the lane holds what it held, and the conversation stays parked
         if (ck_parked >= 0) e_.load_state(*c.ckpts[(size_t) ck_parked]);
         // A first message is for every conversation that starts with it. Taken along by the first, the one after read it all again.
+        // And one that this only shares a beginning with may be somebody else's: it stays too, but is the first to go when the budget is short, as it
+        // may as well be what this conversation was before its last turn came back otherwise.
         if (std::exchange(c.first, false)) cache_->parked[(size_t) best_parked].used = ++cache_->clock;
+        else if (leaves(c.kv->tokens.size(), from_parked)) cache_->parked[(size_t) best_parked].used = 0;
         else cache_->parked.erase(cache_->parked.begin() + best_parked);
         c.kv.reset();
         live_ = std::move(c);
         std::fprintf(stderr, "conversation cache: restored %zu tokens in %.0f ms, parked=%zu bytes=%zu\n", from_parked, ms_since(t_load),
                      cache_->parked.size(), bytes_held());
     } else if (from_live < hist.size()) {
-        if (from_live * 2 < hist.size() || hist.size() - from_live >= DROP_PARK_MIN) park_live();
+        if (leaves(hist.size(), from_live)) park_live();
         if (ck_live >= 0) {
             e_.load_state(*live_.ckpts[(size_t) ck_live]);
         } else {
