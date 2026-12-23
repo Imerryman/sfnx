@@ -1610,9 +1610,10 @@ static int turns_run(fnx::Model& m, const std::string& run) {
             }
         const auto best = [](const std::vector<float>& v) { return std::max_element(v.begin(), v.end()) - v.begin(); };
         const auto& first = std::find_if(logits.begin(), logits.end(), [](const auto& x) { return !x.first; })->second;
+        std::vector<double> here(arms.size(), 0);   // this turn's largest, by arm
         for (const auto& [i, lg] : logits) {
             const double d = kl_of(first, lg);
-            kl[i] += d, worst[i] = std::max(worst[i], d), other[i] += best(first) != best(lg);
+            kl[i] += d, worst[i] = std::max(worst[i], d), other[i] += best(first) != best(lg), here[i] = std::max(here[i], d);
         }
         std::printf("turns %zu: %d rows at %d, ms:", t, read - held, held);
         for (size_t i = 0; i < arms.size(); ++i) {
@@ -1621,6 +1622,8 @@ static int turns_run(fnx::Model& m, const std::string& run) {
             ms[i].push_back(*std::min_element(got[i].begin(), got[i].end()));
             all[i].insert(all[i].end(), got[i].begin(), got[i].end());
         }
+        if (arms.size() > 1) std::printf("; KL:");
+        for (size_t i = 0; i < arms.size() && arms.size() > 1; ++i) std::printf(" %.0e", here[i]);
         std::printf("\n");
         std::fflush(stdout);
         rows += read - held;
