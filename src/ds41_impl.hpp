@@ -110,6 +110,7 @@ struct CardBuf {
     ExpertCache ec;
     ds41::Runtime* runtime=nullptr; const Gguf* mapping=nullptr;
     ds41::WindowOption win;   // this Engine's settings for the card time of a window, as they were when it was made
+    unsigned late=0;          // FNX_DS41_LATE_CARD: the window (its ticket) whose part this card begins 12 s after the others; 0: none
     int logical=0,groups=0,ffs=0,stride=0;
     unsigned* pipe_cnt=nullptr;
     char* pipe_records=nullptr;

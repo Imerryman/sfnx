@@ -36,7 +36,7 @@ class Window(unittest.TestCase):
             program = cls.dir / "tree/bin" / name
             program.write_text(PROGRAM.format(python=sys.executable, real=str(cls.dir / "real/bin")))
             program.chmod(0o755), (cls.dir / "real/bin" / name).chmod(0o755)
-        for f in ("held/h_story.bin", "held/h_lru.bin", "held/h_rust.bin", "long/l_128k.bin"):
+        for f in ("held/h_story.bin", "held/h_lru.bin", "held/h_rust.bin", "held/h_review.bin", "long/l_128k.bin", "long/l_8k.bin"):
             (cls.dir / "bench" / f).parent.mkdir(parents=True, exist_ok=True)
             (cls.dir / "bench" / f).touch()
 
@@ -74,7 +74,8 @@ class Window(unittest.TestCase):
         self.assertIn("BDECODE_TEMP=0.6", self.asked), self.assertIn("RING_TAGS=64", self.asked), self.assertIn("GRAPH_LIMIT=0", self.asked), self.assertIn("PIPE_GROUPS=2", self.asked)
         self.assertRegex(self.asked, r"h_rust,l_128k +all")
         self.right(cards="0,1,2,3,4,5", PARTS="alone", SKIP="none")
-        for one in ("RING", "ROUTER16", "SMALL_CODE", "MERGE", "ENGRAM_SHARE", "RING, ROUTER16, MERGE, SHARE", "MERGE, SCORE_SHARE", "SUM_HALVES"): self.assertRegex(self.asked, re.compile(rf" {one}$", re.MULTILINE))
+        for more in ("h_review +today's; DS41_BULK_ROWS=0", "h_review +all; .*BULK_ROWS=0", "h_rust>l_8k +all; .*BULK_BESIDE=8", "h_rust +all; .*ADAPT=1", "h_rust +today's; .*ADAPT=1"): self.assertRegex(self.asked, more)
+        for one in ("RING", "ROUTER16", "SMALL_CODE", "MERGE", "ENGRAM_SHARE", "RING, ROUTER16, MERGE, SHARE", "MERGE, SCORE_SHARE", "SUM_HALVES"): self.assertRegex(self.asked, re.compile(rf" {one}(;|$)", re.MULTILINE))
 
     def test_the_tests_alone(self):
         self.right(ONLY="tests")
@@ -116,6 +117,12 @@ class Window(unittest.TestCase):
         never = "lines[:] = [re.sub({!r}, {!r}, x) for x in lines]"
         self.broken("ring's tags never began again", never.format(r"begun again \d+ times", "begun again 0 times"), SKIP="none")
         self.broken("no window ran without", never.format(r"\d+ windows without", "0 windows without"), SKIP="none")
+
+    def test_a_card_that_is_late(self):
+        late = "if me == 'fnx_run':\n k = [i for i, x in enumerate(lines) if 'LATE_CARD=' in x][0]\n "
+        self.broken("the lab ended with 0, not with 1", late + "code = 0", SKIP="none", PARTS="alone")
+        self.broken("the lab ended with 1, not with 1 and", late + "errors[:] = [x.replace('P2P sum timed out', 'out of memory') for x in errors]", SKIP="none", PARTS="alone")
+        self.broken("its run gave tokens", late + "lines.append('lanes_decode ids lane=0: 1 2 3')", SKIP="none", PARTS="alone")
 
     def test_what_is_asked_for(self):
         for env in (dict(SKIP="none", ONLY="tests"), dict(PARTS="everything"), dict(SKIP="MERGEE"), dict(SKIP="RING,ROUTER16,SMALL_CODE,MERGE,ENGRAM_SHARE,SUM_HALVES")):

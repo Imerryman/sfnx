@@ -560,6 +560,9 @@ template <class Each> void Engine::stage_send(const StageWin& w, int s, Each eac
     each([&](int c) {
         CardBuf& b = *cb_[c];
         const auto& o = b.slots[(size_t) w.slot];
+#if FNX_DS41
+        if (b.late == w.id) std::this_thread::sleep_for(std::chrono::seconds(12));   // FNX_DS41_LATE_CARD
+#endif
         ck(cudaSetDevice(b.dev), "set");
         ck(cudaEventRecord(o.ev0, b.st), "event");
 #if FNX_DS41
