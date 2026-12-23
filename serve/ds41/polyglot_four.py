@@ -9,7 +9,6 @@ from pathlib import Path
 
 from polyglot_tests import tries
 
-NOBODY = {"javascript/affine-cipher", "javascript/resistor-color-trio"}
 pct = lambda a, b: f"{a} of {b} ({100 * a / b:.1f}%)" if b else "-"
 
 
@@ -38,7 +37,7 @@ first, by, kept = [], {}, []
 for a in sys.argv[1:]:
     name, _, spec = a.partition("="); P, run, more, *k = spec.split(":"); P = Path(P)
     two, on = done(P, run), done(P, more)
-    wrong = [ex for ex, r in two.items() if not any(r["outcomes"]) and ex not in NOBODY]
+    wrong = [ex for ex, r in two.items() if not any(r["outcomes"])]
     late = [ex for ex in wrong if ex not in on]
     third, fourth = sum(len(on[ex]["outcomes"]) == 3 for ex in wrong if ex in on), sum(len(on[ex]["outcomes"]) == 4 and on[ex]["outcomes"][-1] for ex in wrong if ex in on)
     right = sum(any(r["outcomes"]) for r in two.values())
@@ -55,7 +54,7 @@ for a in sys.argv[1:]:
         d, h = (x - y) / max(1, n), 1.96 * math.sqrt(max(m - (x - y) ** 2 / max(1, n), 1)) / max(1, n)
         tok = lambda d: sum(d[e].get("completion_tokens") or 0 for e in both) / max(1, n)
         kept.append([name, n, sum(r(on, e) for e in both), sum(r(with_, e) for e in both), x, y, f"{100 * d:+.0f} points ({100 * (d - h):+.0f} to {100 * (d + h):+.0f})", f"{p:.2g}", f"{tok(on):.0f}, {tok(with_):.0f}"])
-print("## A third and a fourth try\n\nWhat was wrong after two tries went on from where it stood: the same conversation, the same files, the last test output. The two exercises nobody can pass are left out of it, not out of the totals.\n")
+print("## A third and a fourth try\n\nWhat was wrong after two tries went on from where it stood: the same conversation, the same files, the last test output.\n")
 table(["", "right within two", "went on", "right on the third", "on the fourth", "still wrong", "not done", "right within four"], first)
 kinds = {"compile": "did not compile", "wording": "only the exact wording of an exception", "few": "a quarter of the tests or fewer", "tests": "more of them, or not known how many", "timeout": "ran out of time", "?": "not understood"}
 table(["what the tests had said after the second try", *(f"{n}: right within four" for n in by)], [[t, *(f"{w[k]} of {c[k]}" for c, w in by.values())] for k, t in kinds.items() if any(c[k] for c, _ in by.values())])

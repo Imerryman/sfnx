@@ -154,7 +154,8 @@ seconds and has two threads.
   the size of the whole history; the other four lie within Aider's rounding.
 - **The order.** The 199 exercises that are not C++ first, in an order whose every stretch has the languages in the same shares, then C++. All comparisons are made exercise by exercise.
 
-Two exercises cannot be passed in this image (`javascript/affine-cipher`, `javascript/resistor-color-trio`: their tests call a function its Jest no longer has). They stay in the count.
+The tests of two exercises (`javascript/affine-cipher`, `javascript/resistor-color-trio`) call `toThrowError`, which this image's Jest no longer has. Only a solution that supplies that function itself passes them. Qwen did so at the
+second try, for `resistor-color-trio` at high and for `affine-cipher` at medium; DeepSeek did for neither. So one of Qwen's 194 is of that kind. Both stay in the count.
 
 An exercise that was open when the engine or the client had to stop was begun again from its first try and counts once (`broken_off`).
 

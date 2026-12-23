@@ -27,7 +27,6 @@ run, model, workers, most, effort = sys.argv[1], sys.argv[2], int(sys.argv[3]), 
 W, SRC, stop = Path("/work"), Path("/aider/tmp.benchmarks/polyglot-benchmark"), os.environ.get("STOP_FILE", "stop")
 out = W / run
 GO_ON, KEEP, TRIES = os.environ.get("GO_ON") or None, os.environ.get("KEEP") == "1", int(os.environ.get("TRIES") or (4 if os.environ.get("GO_ON") else 2))
-NOBODY = {"javascript/affine-cipher", "javascript/resistor-color-trio"}   # their tests call a function that this image's Jest no longer has
 
 
 def result(ex, of=run):
@@ -40,7 +39,7 @@ def result(ex, of=run):
 order = [l.strip() for l in (W / "order.txt").read_text().splitlines() if l.strip()][:most]
 replies = {}   # exercise: OTHER's replies, in order
 if GO_ON:
-    order = [ex for ex in order if ex not in NOBODY and (r := result(ex, GO_ON)) and not any(r["tests_outcomes"])]
+    order = [ex for ex in order if (r := result(ex, GO_ON)) and not any(r["tests_outcomes"])]
     for l in open(W / f"{GO_ON}.replies.jsonl"): r = json.loads(l); replies.setdefault(r["ex"], []).append(r)
     if lost := [ex for ex in order if ex not in replies]:   # (a request that was refused has no reply: a compiler's output of 420,000 tokens fits no context, now as little as then)
         print(f"polyglot: not gone on with, their record is not complete: {lost}", flush=True); order = [ex for ex in order if ex not in lost]

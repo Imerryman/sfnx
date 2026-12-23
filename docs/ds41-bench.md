@@ -78,8 +78,8 @@ else, and has one of the two cores the CPU pool leaves free; two test runs at mo
 - `polyglot_read.py RUN NAME=DIR` compares the exercises done so far with other runs of the same ones; `--table NAME=DIR ...` sets any number beside each other.
 - **More streams do not make it faster on six cards:** two exercises at a time write about 60 tokens a second together, four and six no more.
 
-Two exercises cannot be passed in this image by anybody (`javascript/affine-cipher` and `resistor-color-trio`: their tests call a function that its Jest
-no longer has), so 223 is the ceiling.
+The tests of two exercises (`javascript/affine-cipher` and `resistor-color-trio`) call `toThrowError`, which this image's Jest no longer has. Only a solution that supplies that function itself passes them: Qwen did so once for
+each, at the second try. (Corrected 2026-12-23: this said that nobody could pass them.)
 
 ## Running
 
