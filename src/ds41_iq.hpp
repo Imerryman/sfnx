@@ -22,6 +22,6 @@ using ExpertKinds = cpu::LayerKinds;
 void experts_iq(ExpertKinds kinds, const MxExperts& gu, const MxExperts& dn, int fb0, int ffs, const Job* jobs, const int* njobs, int njobs_cap, int picks,
                 const int8_t* xq, const float* xd, const float* topw, float lim, float* gu_f32, void* hq, float* part, int ps, int T, cudaStream_t st,
                 int way = 0);
-constexpr int IQ_ONCE = 1, IQ_WORDS = 2, IQ_ARITH = 4, IQ_H_IN_PLACE = 8;
+constexpr int IQ_ONCE = 1, IQ_WORDS = 2, IQ_ARITH = 4, IQ_H_IN_PLACE = 8, IQ_BLOCKS = 16;   // IQ_BLOCKS: other blocks an SM than four (six, three)
 
 }  // namespace fnx::ds41
