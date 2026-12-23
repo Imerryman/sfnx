@@ -5,12 +5,12 @@ file server, inside the GPU host's shared `hold.sh`: it takes the lock on the ca
 
 | File | What it does |
 |---|---|
-| `flash.sh`, `speed.py` | The speed test, one engine a run: `ARM=llama` or `ARM=maya`. A coding task and a prose task alone, both kinds together, a 9,600-token read; llama.cpp first answers all five prompts at once with the experts' picks recorded. About 25 minutes to load, under 15 to run |
-| `slot.sh` | The same in one hold of the lock on the cards: llama.cpp, or Maya if the model does not fit llama.cpp, which it says before it reads anything |
+| `flash.sh`, `speed.py` | The speed test, one engine a run: `ARM=llama` or `ARM=maya`. What matters most comes first: a stream of code, one of prose, both kinds at once (llama.cpp only: Maya drafts only while it may serve one conversation), reads of 4,096 and 32,768 tokens; last five texts at once with the experts' picks recorded. About 25 minutes to load, about 15 to run |
+| `slot.sh` | The same in one hold of the lock on the cards, 44 minutes at most: llama.cpp, or Maya if the model does not fit llama.cpp, which it says before it reads anything. If llama.cpp crawls (under 5 tok/s for a stream of code) Maya takes over too, and only then the slot may last 74 minutes |
 | `llama-record.patch` | For llama.cpp: writes down each batch's rows, and which experts every row picked while `<record>.on` exists |
 | `picks.py` | Reads that record: what share of picks the hottest 43% and 72% of experts take, drafts kept by depth, time a pass |
 | `quality.sh`, `quality_side.sh`, `quality_gate.py`, `model-settings.yml` | The quality trial: Aider's Polyglot benchmark with the settings of the recorded Qwen and Nano runs |
-| `prompts.py`, `interleave.py` | The fixed texts; memory spread over both sockets |
+| `prompts.py`, `interleave.py` | The fixed texts; memory spread over both sockets. Flash's template cannot switch thinking off, so the timed texts begin behind an empty thought: they are code and prose from the first token |
 | `rehearse.sh`, `stand_in.py` | Either kit without cards, against a small random model with Flash's exact layout |
 
 **Needs.** The 243 GB of files, read over the network (22 to 24 minutes at 170 to 190 MB/s; from a second NVMe drive it would be two or three, and
@@ -40,5 +40,5 @@ It never stops early for success: Flash has to reach Qwen's 84.4% on all 225, an
 
 At Nano's 10,300 tokens an exercise the first 60 are 620,000 tokens: five to six hours at 35 tok/s, a night. All 225 would be about 20 hours.
 
-State: both kits passed a rehearsal on a CI machine with llama.cpp on the CPU (`rehearse.sh`), the trial with a stand-in for the bench's own script and
-Aider's image; Maya's arm passed an earlier one. Neither has run on cards.
+State: both kits passed a rehearsal on a CI machine with the engines on the CPU (`rehearse.sh`), the trial with a stand-in for the bench's own script and
+Aider's image. Neither has run on cards.

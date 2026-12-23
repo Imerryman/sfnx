@@ -1,39 +1,48 @@
 #!/bin/bash
 # rehearse.sh slot: slot.sh's order and its stop, with a stand-in for hold.sh.
-# rehearse.sh speed|quality BIN_DIR OUT: the same scripts as on the GPU host, with llama.cpp on this machine's CPU and a small random model of Flash's exact
-# layout (stand_in.py). In a throwaway container only: it makes /model, /bench and /out. IDS: the speed test's prompts as token ids; GGUF_PY: llama.cpp's
+# rehearse.sh speed|maya|quality BIN_DIR OUT: the same scripts as on the GPU host, with llama.cpp (or Maya) on this machine's CPU and a small random model of
+# Flash's exact layout (stand_in.py). In a throwaway container only: it makes /model, /bench and /out. IDS: the speed test's prompts as token ids; GGUF_PY: llama.cpp's
 # gguf-py. The answers are nonsense and nothing is offered or kept as with the real model; what is proven is that every step runs and is read back right.
 set -uo pipefail
 what=$1 bin=${2:-} out=${3:-} here=$(dirname "$(realpath "$0")") root=$(realpath "$(dirname "$(realpath "$0")")/../..")
 if [[ $what == slot ]]; then
-    try() {   # NAME, what the stand-in does with llama.cpp's arm, whom to stop, what has to have run
-        local B=/tmp/slot-$1 t0=$SECONDS; rm -rf "$B"; mkdir -p "$B/serve" "$B/runs"; touch "$B/lock"
+    try() {   # NAME, what the stand-in does with llama.cpp's arm, whom to stop, what has to have run [VAR=value ...]
+        local n=$1 does=$2 whom=$3 want=$4 B=/tmp/slot-$1 t0=$SECONDS; shift 4; rm -rf "$B"; mkdir -p "$B/serve" "$B/runs"; touch "$B/lock"
         cat > "$B/serve/hold.sh" <<'STUB'
 #!/usr/bin/env bash
 flock -n "$LOCK" true && { echo "hold: run me under flock"; exit 2; }
-d=runs/$(date -u +%H%M%S%N)-$1; mkdir -p "$d"; echo "$1 ${CARDS:-default}" >> ran; echo $$ > pid; stop=''; trap 'stop=1' TERM
+d=runs/$(date -u +%H%M%S%N)-$1; mkdir -p "$d"; echo "$1 ${CARDS:-default}" >> ran; echo $$ > pid; stop=''; trap 'stop=1' TERM; touch "$d"/{summary.txt,server.log,hold.log}
+echo "$1: $3 s; $*" >> args; e=$((${6#UNTIL=} - $(date +%s) - $3 + 60)); (( e >= -2 && e <= 2 )) || echo "WRONG END: $6" >> ran
 [[ $1 == maya || $DOES == ends ]] && exit 0
+[[ $DOES == crawls ]] && { sleep 3; echo "12:00:00 llama rc=7: it crawls" > "$d/summary.txt"; exit 3; }
 [[ $DOES == nofit ]] && { echo "failed to fit params to free device memory" > "$d/server.log"; exit 3; }
 [[ $DOES == breaks ]] && { echo "some other error" > "$d/server.log"; exit 3; }
 echo "failed to fit" > "$d/server.log"; for i in $(seq 60); do [[ -n $stop ]] && break; sleep 0.5 & wait $!; done
 sleep 1; echo "stopping: signal" > "$d/hold.log"; exit 143
 STUB
         chmod +x "$B/serve/hold.sh"
-        DOES=$2 BASE=$B LOCK=$B/lock LLAMA_CARDS=x,y bash "$here/slot.sh" > "$B/log" 2>&1 & local p=$!
-        if [[ $3 != nobody ]]; then sleep 2; if [[ $3 == slot ]]; then kill -TERM $p; else kill -TERM "$(cat "$B/pid")"; fi; fi
+        env DOES=$does BASE=$B LOCK=$B/lock LLAMA_CARDS=x,y "$@" bash "$here/slot.sh" > "$B/log" 2>&1 & local p=$!
+        if [[ $whom != nobody ]]; then sleep 2; if [[ $whom == slot ]]; then kill -TERM $p; else kill -TERM "$(cat "$B/pid")"; fi; fi
         wait $p; local rc=$? free=held; flock -n "$B/lock" true && free=free
-        [[ $(tr '\n' ';' < "$B/ran") == "$4" && $free == free ]] && echo "OK    slot, $1: ran $4 exit $rc, $((SECONDS - t0)) s, lock free" || { echo "FAIL  slot, $1: ran $(tr '\n' ';' < "$B/ran") exit $rc, lock $free"; cat "$B/log"; }
+        [[ $(tr '\n' ';' < "$B/ran") == "$want" && $free == free ]] && echo "OK    slot, $n: ran $want exit $rc, $((SECONDS - t0)) s, lock free; $(cut -d';' -f1 "$B/args" | tr '\n' ' ')" ||
+            { echo "FAIL  slot, $n: ran $(tr '\n' ';' < "$B/ran") exit $rc, lock $free"; cat "$B/log" "$B/args"; }
     }
     try fits ends nobody "llama x,y;"; try "does-not-fit" nofit nobody "llama x,y;maya default;"; try "other-error" breaks nobody "llama x,y;"
     try "stop-the-slot" waits slot "llama x,y;"; try "stop-the-hold" waits hold "llama x,y;"
+    try "crawls" crawls nobody "llama x,y;maya default;"; try "crawls-late" crawls nobody "llama x,y;maya default;" LIMIT=900
+    try "crawls-too-late" crawls nobody "llama x,y;" LIMIT=900 MORE=802; try "no-fit-too-late" nofit nobody "llama x,y;" LIMIT=1690
     exit
 fi
 : "${IDS:?}" "${GGUF_PY:?}"
 [[ -s /tmp/model/stand-in.gguf ]] || python3 "$here/stand_in.py" "$GGUF_PY" "$root/data/flash-layout/gguf_chat_template.jinja" /tmp/model || exit 1
 rm -rf /tmp/bench "$out"; mkdir -p "$out" /tmp/prefix /tmp/bench; cp "$here"/*.py "$here"/*.sh /tmp/bench/; cp "$IDS" /tmp/bench/ids.json
-sed -i "s/^SHORT, ANSWER, LONG = 300, 100, 2500/SHORT, ANSWER, LONG = 120, 40, 200/" /tmp/bench/speed.py; grep "^SHORT, ANSWER" /tmp/bench/speed.py
+sed -i "s/^FIRST, SHORT, ANSWER, LONG = 60, 300, 64, 2500/FIRST, SHORT, ANSWER, LONG = 30, 120, 32, 150/" /tmp/bench/speed.py; grep "^FIRST, SHORT" /tmp/bench/speed.py
 ln -sfn /tmp/model /model; ln -sfn /tmp/bench /bench; ln -sfn "$out" /out; ln -sfn "$bin" /tmp/prefix/bin
-export MODEL=/model/stand-in.gguf DRAFT=/model/mtp-stand-in.gguf THREADS=${THREADS:-5} LOAD_S=300 PREFIX=/tmp/prefix
+export MODEL=/model/stand-in.gguf DRAFT=/model/mtp-stand-in.gguf THREADS=${THREADS:-5} PREFIX=/tmp/prefix
+if [[ $what == maya ]]; then
+    MAYA_ON="--backend cpu" ARM=maya bash "$here/flash.sh"; echo "== exit $?"; ls -la "$out"; tail -3 "$out/maya.err"
+    exit
+fi
 if [[ $what == speed ]]; then
     ARM=llama bash "$here/flash.sh"; echo "== exit $?"
     python3 /bench/picks.py "$out/record.bin" "$out/results.jsonl" /bench/ids.json --rows "$out/rows.json"
@@ -66,7 +75,7 @@ for _ in $(seq 40); do [[ -e $POLYGLOT/stop ]] && break; sleep 1; done
 [[ -e $POLYGLOT/stop ]] && echo "stopped by the rule" || echo "NOT STOPPED"
 touch "$out/side.done"
 STUB
-export LANES=3 CTX=24576 PICKS_MIN=1 HOURS=1
+export LANES=3 CTX=24576 PICKS_MIN=1 HOURS=1 LOAD_S=300
 BENCH_SERVE=/tmp/serve POLYGLOT=/tmp/poly bash "$here/quality_side.sh" "$out" none > "$out/side.log" 2>&1 & side=$!
 bash "$here/quality.sh"; echo "== exit $?"; wait $side
 cat "$out/side.log" "$out/gate.log"; ls -la "$out"

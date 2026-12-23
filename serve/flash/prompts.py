@@ -1,4 +1,5 @@
-"""The fixed texts of the routing run: six coding tasks, four that are not, two long reads and two agent sessions.
+"""The fixed texts of the speed test and the routing run: six coding tasks, four that are not, two long reads, two agent sessions, and two reads
+of an exact length.
 
     python3 serve/flash/prompts.py OUT.json
 
@@ -68,6 +69,12 @@ TOOLS = [
 ]
 
 
+EXACT = {"read4k": (4096, 20000, 9), "read32k": (32768, 160000, 10)}   # tokens (speed.py cuts them out of the files), characters, seed
+QUESTION = ("That was the last file. Which functions above decide how much memory a card needs, and what would you look at first if a load ran out of it? Name "
+            "each function with its file, say in one sentence what it decides, and put the most important one first. Do not repeat code. If two functions decide "
+            "the same thing in different places, say so, and name the one you would keep. Keep the whole answer under 300 words.")
+
+
 def lines(p, most):   # whole lines, at most so many characters
     out, n = [], 0
     for line in p.read_text(errors="replace").splitlines():
@@ -101,15 +108,28 @@ def session(name, chars, seed):
     return dict(messages=messages, tools=TOOLS, says=says)
 
 
+def files(chars, seed):
+    """files of this repository one after the other, then a question about them"""
+    P = sorted(p for g in ("src/*.cpp", "src/*.cu", "src/*.hpp", "front/*.py") for p in R.glob(g) if p.stat().st_size > 6000)
+    random.Random(seed).shuffle(P)
+    out, n = ["Read these files of a repository. A question follows the last one."], 0
+    for p in P:
+        if n > chars: break
+        out.append(f"## {p.relative_to(R)}\n\n```\n{lines(p, 12000)}\n```"); n += len(out[-1])
+    return "\n\n".join((*out, QUESTION))
+
+
 def main():
     ask = lambda t: dict(messages=[dict(role="user", content=t)])
-    out = {n: dict(kind="code", **ask(t)) for n, t in CODE.items()} | {n: dict(kind="prose", **ask(t)) for n, t in PROSE.items()}
+    now = dict(after="[THINK][/THINK]")   # an empty thought: Flash's template cannot switch thinking off, and these are to be code and prose from the first token
+    out = {n: dict(kind="code", **now, **ask(t)) for n, t in CODE.items()} | {n: dict(kind="prose", **now, **ask(t)) for n, t in PROSE.items()}
     out["long_doc"] = dict(kind="read", **ask("Summarise the following settings reference for an operator who has five minutes. Group the settings by purpose.\n\n"
                                               + (R / "docs/config.md").read_text()[:9000]))
     out["long_py"] = dict(kind="read", **ask("Review this Python code. List the three riskiest parts, with the line that worries you and a safer version.\n\n"
                                              + (R / "front/server.py").read_text()[60000:69000]))
     out["agent_a"] = dict(kind="agent", **session("agent_a", 27000, 7))
     out["agent_b"] = dict(kind="agent", **session("agent_b", 27000, 8))
+    for n, (tokens, chars, seed) in EXACT.items(): out[n] = dict(kind="read", tokens=tokens, **ask(files(chars, seed)))
     Path(sys.argv[1]).write_text(json.dumps(out, indent=1))
     for n, p in out.items(): print(f"{n:9} {p['kind']:5} {len(p['messages']):3} messages, about {len(json.dumps(p['messages'])) // 4} tokens")
 

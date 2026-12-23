@@ -1,4 +1,4 @@
-"""What llama.cpp's record of a run says (llama-record.patch writes it): the experts' coverage, the drafts kept by depth, the time of a pass.
+"""What llama.cpp's record of a run says (llama-record.patch writes it): the speeds, the experts' coverage, the drafts kept by depth, the time of a pass.
 
     python3 serve/flash/picks.py record.bin results.jsonl ids.json [--rows OUT.json]
 
@@ -11,7 +11,7 @@ from collections import defaultdict
 from pathlib import Path
 
 UBATCH, PICKS = 0x54414255, 0x4b434950
-KIND = {"lru": "code", "toposort": "code", "letter": "prose", "plan": "prose", "agent_b": "agent"}
+KIND = {"lru": "code", "toposort": "code", "letter": "prose", "plan": "prose", "agent_b": "agent", "read4k": "read", "read32k": "read"}
 SHARES, EXPERTS = (0.43, 0.72), 512
 
 
@@ -71,15 +71,20 @@ def main():
     rec, ids = read(sys.argv[1]), json.loads(Path(sys.argv[3]).read_text())
     res = [json.loads(x) for x in Path(sys.argv[2]).read_text().splitlines()]
     trunk = passes(rec)
-    print(f"{len(rec)} ubatches, {len(trunk)} passes of the trunk, {sum(on for on, *_ in trunk)} with picks")
+    print("measured by the server")
+    for r in res:
+        if r.get("error"): print(f"  {r['part']:6} {r.get('name', ''):9} {r['error']}"); continue
+        if "read" in r: print(f"  {r['part']:6} {r['name']:9} read {r['read']:6} at {r['read_rate']:7.1f} rows/s in {r['read_s']:6.1f} s, wrote {r['wrote']:5} at {r['write_rate']:6.2f} tok/s",
+                              f"{r['kept']} of {r['offered']} drafts kept" if r.get("offered") else "")
+    print(f"\n{len(rec)} ubatches, {len(trunk)} passes of the trunk, {sum(on for on, *_ in trunk)} with picks")
 
     # the text each sequence holds: a new request starts its sequence again at position 0
     order = defaultdict(list)
-    for r in sorted((r for r in res if r.get("name")), key=lambda r: r["start"]): order[r["slot"]].append(r)
+    for r in sorted((r for r in res if r.get("name") and "start" in r), key=lambda r: r["start"]): order[r["slot"]].append(r)
     took, turn = defaultdict(int), {}
-    offered, kept, gaps, final, last = defaultdict(int), defaultdict(int), defaultdict(list), defaultdict(dict), {}
+    offered, kept, gaps, final, last, both = defaultdict(int), defaultdict(int), defaultdict(list), defaultdict(dict), {}, []
     for i, (_, start, all_rows, picks) in enumerate(trunk):
-        by = defaultdict(list)
+        by, two = defaultdict(list), {}
         for j, (tok, pos, seq) in enumerate(all_rows): by[seq].append((pos, tok, j))
         for seq, rows in by.items():
             if rows[0][0] == 0:   # a prompt begins with the start token; the server's own probe at its start does not
@@ -96,12 +101,18 @@ def main():
             if rows[0][0] >= n - 1 and len(rows) <= 4 and not again: last[seq] = (rows[0][0], len(rows) - 1)
             if picks and part == "picks":
                 for pos, _, j in rows: final[name][pos] = {l: p[10 * j:10 * j + 10] for l, p in picks.items()}
+            if part == "pair" and rows[0][0] >= n and len(rows) <= 4: two[seq] = rows[0][0]
             if part == "alone" and rows[0][0] >= n and i + 1 < len(trunk) and len(by) == 1: gaps[name].append((trunk[i + 1][1] - start) / 1e3)
+        if len(two) == 2: both.append((start, two))
     print("\ntime from one pass to the next, one stream, picks not recorded")
     for n, g in gaps.items(): g = sorted(g[2:-1]); print(f"  {n:9} {len(g)} passes, median {g[len(g) // 2]:.1f} ms" if g else f"  {n}: too few")
+    if len(both) > 2:   # the server's own rates of a pair include the time one of them reads or has ended
+        (t0, a), (t1, b) = both[0], both[-1]
+        print(f"two streams while both write: {sum(b[s] - a[s] for s in a) * 1e6 / (t1 - t0):.1f} tok/s together ({', '.join(f'{(b[s] - a[s]) * 1e6 / (t1 - t0):.1f}' for s in sorted(a))}), "
+              f"{len(both)} passes of {(t1 - t0) / 1e3 / (len(both) - 1):.1f} ms")
     print("\ndrafts kept at depth 1, 2, 3 (of those whose earlier drafts stood)")
-    for part in ("alone", "pair", "read", "picks"):
-        for k in ("code", "prose", "agent"):
+    for part in ("first", "alone", "pair", "read", "picks"):
+        for k in ("code", "prose", "agent", "read"):
             o = [offered[part, k, d] for d in (1, 2, 3)]
             if o[0]: print(f"  {part:6} {k:6}", "  ".join(f"{100 * kept[part, k, d + 1] / max(1, x):.0f}% of {x}" for d, x in enumerate(o)),
                            f"  tokens a pass {1 + sum(kept[part, k, d] for d in (1, 2, 3)) / o[0]:.2f}")
