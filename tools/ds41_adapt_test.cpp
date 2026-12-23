@@ -439,6 +439,7 @@ std::vector<std::array<int, 7>> traffic(const Traffic& t, int windows) {
     f.check_all();
     // An Engine that moves nothing: what the one before had begun has taken place when it comes, and it finds nothing to flip.
     f.run(windows / 4, t.depth);
+    for (long n = windows / 4 + 1; f.residency->stats().started == f.residency->stats().flipped && n < windows; ++n) f.run(1, t.depth, n);   // (until it has)
     unfinished += f.residency->stats().started - f.residency->stats().flipped;
     f.residency->finish();
     require(f.residency->stats().started == f.residency->stats().flipped, "swaps under way as their Engine left did not take place");
