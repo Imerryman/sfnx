@@ -32,6 +32,9 @@ def again(d, label, phases):   # what several did together, reckoned anew from t
             med = lambda k, rows=inside: st.median(v) if (v := [r[k] for r in rows if r.get(k) is not None]) else None
             m.update(together=sum(each.values()), turn100=turn100(inside), first=med("first"), speed=med("speed"), turn=med("turn"), n=med("n"), seen=med("seen"),
                      both_s=x[1] - x[0], turns_both=len(inside), each={w: round(v, 1) for w, v in each.items()})
+            begin = lambda r: r["sent"] + r["first"]   # of a reply's writing; how much of that another's read lies over
+            over = sum(min(r["last"] - begin(r), sum(max(0.0, min(r["last"], begin(o)) - max(begin(r), o["sent"])) for o in rows if o["who"] != r["who"])) for r in inside)
+            m["beside_read"] = 100 * over / max(1e-9, sum(r["last"] - begin(r) for r in inside))
             if all(w in alone and t100[w] for w in who): m.update(work=sum(each[w] / alone[w][0] for w in who), work100=sum(alone[w][1] / t100[w] for w in who))
     return phases
 
@@ -92,7 +95,7 @@ for p in order:
     if any(m.get("first") for *_, m in cols):
         lines |= {"new tokens": get("new", 0), "first word, s": get("first"), "  9 in 10 within": get("first_p90"), "  of it not the read": get("late"), "first text or call, s": get("seen"), "written": get("n", 0), "tok/s a stream": get("speed", 1),
                   "turn, s": get("turn"), "turn of 100 tokens, s": get("turn100"), "all, tok/s with reads": get("together", 1)}
-    if any("both_s" in m for *_, m in cols): lines |= {"  while all wrote, s": get("both_s", 0), "  turns in it": get("turns_both", 0), "  each, tok/s": [", ".join(f"{w} {v}" for w, v in m.get("each", {}).items()) for *_, m in cols]}
+    if any("both_s" in m for *_, m in cols): lines |= {"  while all wrote, s": get("both_s", 0), "  turns in it": get("turns_both", 0), "  of it another's read, %": get("beside_read", 0), "  each, tok/s": [", ".join(f"{w} {v}" for w, v in m.get("each", {}).items()) for *_, m in cols]}
     if any("work" in m for *_, m in cols): lines |= {"work, by tokens": get("work"), "work, by turns": get("work100")}
     if any("fan_s" in m for *_, m in cols): lines |= {"sub-agents done, s": get("fan_s", 1), "  all, tok/s with reads": get("fan_rate", 1), "then the first word, s": get("back_first")}
     lines["longest pause, s"], lines["drafts kept"], lines["calls right"] = get("pause"), get("kept"), [f"{m['calls_right']}/{m['calls']}" for *_, m in cols]
