@@ -557,12 +557,15 @@ never merged and had a prompt pass's layers enqueued from a thread per card. Nob
   is the same. The signs are alike. But in the traces here no launch after the warm-up held the host for more than 0.5 ms.
 
 What has changed since, for Flash-Next and the 35B: every kernel of the program is on every card before the first wait
-(`src/modules.hpp`: 1,181 functions, 38 MiB a card, 51 ms for two cards), and a prompt pass refuses to begin on a card where that
-is not so. The first launches out of the other 15 modules then take 0.04 ms at most behind an open wait (`bin/first_launch_test`).
-A card that never launches ends a window in seconds, not in some 40 minutes (`src/lost_word.cuh`): with a card out, 96 exchanges
-in a row are given up on within 4.2 s on four cards and 3.3 s on two; without this, one alone took 20 s on four
-(`bin/lost_word_test`, 2026-12-23). The 27B's and Nano's prompt rings wait for each other the same way, and their engines load
-nothing ahead yet.
+(`src/modules.hpp`: 1,181 of them, 38 MiB a card, 51 ms for two cards; the engine's log says so at its start), and a prompt is
+refused, before anything is launched or told to a second process, while one of the cards has not got them (`bin/modules_test`,
+`fnx_run modules`). The first launches out of the other 15 modules then take 0.04 ms at most behind an open wait
+(`bin/first_launch_test`). A card that never launches ends a window in seconds, not in some 40 minutes (`src/lost_word.cuh`): with a
+card out, 96 exchanges in a row are given up on within 4.2 s on four cards and 3.3 s on two; without this, one alone took 20 s on
+four (`bin/lost_word_test`, 2026-12-23). After the first lost word each further one still takes about 1 ms. The prompt path's
+exchanges on the copy engines wait in their streams and not in a kernel, so this does not reach them: a read that stands still
+there is ended 120 s after its last launch, as before. The 27B's and Nano's prompt rings wait for each other the same way, and
+their engines load nothing ahead yet.
 
 Should one stand still again, take the stack before ending it, and `nvidia-smi`:
 `gdb -nx -batch -iex "set print frame-arguments none" -iex "set print entry-values no" -p PID -ex "thread apply all bt 16"`, or

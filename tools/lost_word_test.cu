@@ -1,10 +1,11 @@
-// lost_word_test [N]: what a card that never launches costs the others (src/lost_word.cuh), on NCARD cards, without a model.
+// lost_word_test [N [there]]: what a card that never launches costs the others (src/lost_word.cuh), on NCARD cards, without a model.
 // Four exchanges as a window (or a prompt chunk) makes them: sums around the ring in fp16 and in fp32 words, a chunk's ring
 // with a flag a block, and attention's merge. For each:
 //   there    every card: no error, and the sums the same bits on every card
 //   missing  N in a row (default 96, a window's sums) with one card out, the first and then the last: the card behind it says
 //            so (err's bit 1), and they are over in the time one lost word takes and not in that of every word
 //   again    after a clear with every card: the bits there were before
+// "there": that part alone, 40 times: the median time and a hash of the sums, to set beside another build's
 // The direct sums have their own such test (sum_direct_test), the selection's gather qsa_split_test. Exit 1 at the first
 // that is not so. At the full time for every word one exchange alone takes some 20 s, and N of them an hour: one is tried first.
 #include <cuda_runtime.h>
@@ -115,6 +116,23 @@ std::vector<std::vector<float>> results(Kind kind) {
     return v;
 }
 
+void there_alone(Kind kind, int n) {
+    std::vector<double> took;
+    unsigned long long h = 1469598103934665603ull;
+    for (int i = 0; i < 40; ++i) {
+        clear();
+        took.push_back(run(kind, n, -1));
+        for (const auto& card : results(kind))
+            for (float f : card) {
+                unsigned u;
+                std::memcpy(&u, &f, 4);
+                h = (h ^ u) * 1099511628211ull;
+            }
+    }
+    std::sort(took.begin(), took.end());
+    std::printf("%-22s %d in a row in %.3f ms (%.3f to %.3f), sums %016llx\n", NAME[kind], n, 1e3 * took[20], 1e3 * took[2], 1e3 * took[37], h);
+}
+
 void test(Kind kind, int n) {
     clear();
     const double well = run(kind, n, -1);
@@ -180,7 +198,7 @@ int main(int argc, char** argv) {
             for (int i = 0; i < 3; ++i) k.ring[i].next_in = next.ring[i].in, k.ring[i].next_ag = next.ring[i].ag, k.ring[i].next_flags = next.ring[i].flags;
             k.att.next_in = next.att.in;
         }
-        for (int k = 0; k < KINDS; ++k) test((Kind) k, n);
+        for (int k = 0; k < KINDS; ++k) argc > 2 ? there_alone((Kind) k, n) : test((Kind) k, n);
         std::printf("lost_word_test: %d cards: ok\n", NCARD);
     } catch (const std::exception& e) {
         std::printf("lost_word_test: FAILED: %s\n", e.what());

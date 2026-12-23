@@ -4,6 +4,9 @@
 // no kernel running, no error and no time limit (cuStreamWaitValue32 has none): docs/verification.md, "A start that hung".
 #pragma once
 
+#include <atomic>
+#include <stdexcept>
+#include <string>
 #include <vector>
 
 namespace fnx {
@@ -17,10 +20,20 @@ struct CodeModule {
     explicit CodeModule(const void* kernel) { code_modules().push_back(kernel); }
 };
 
-// all the kernels of all of them onto the current card, those out of a module already on it too
-void load_modules();
-// whether that has been done for a card: asked before its streams wait for another one
-bool modules_loaded(int card);
+// the kernels of all of them that are on the current card, and how many there are
+struct KernelsHere {
+    int on = 0, of = 0;
+};
+KernelsHere kernels_here();
+// all of them onto the current card, those out of a module already on it too, and looked at then: how many
+int load_modules();
+// the cards that has been done for, a bit each (a test takes one out)
+inline std::atomic<unsigned long long> modules_on{0};
+// before the streams of these cards wait for each other: refused, nothing launched yet, when it has not been done for one of them
+inline void require_modules(const std::vector<int>& cards) {
+    for (int c : cards)
+        if (!(modules_on >> c & 1)) throw std::logic_error("card " + std::to_string(c) + " has not loaded its kernels ahead (load_modules)");
+}
 
 }  // namespace fnx
 

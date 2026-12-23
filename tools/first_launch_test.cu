@@ -83,27 +83,6 @@ struct Card {
     void written() { __atomic_store_n(word, asked, __ATOMIC_RELEASE); }
 };
 
-int loaded(int* of) {   // the functions of this program's modules on the current card
-    int n = 0;
-    *of = 0;
-    for (const void* k : fnx::code_modules()) {
-        cudaFunction_t f = nullptr;
-        ck(cudaGetFuncBySymbol(&f, k), "function");
-        CUmodule m = nullptr;
-        cu(cuFuncGetModule(&m, (CUfunction) f), "module");
-        unsigned count = 0;
-        cu(cuModuleGetFunctionCount(&count, m), "count");
-        std::vector<CUfunction> all(count);
-        cu(cuModuleEnumerateFunctions(all.data(), count, m), "functions");
-        for (CUfunction g : all) {
-            CUfunctionLoadingState s = CU_FUNCTION_LOADING_STATE_UNLOADED;
-            cu(cuFuncIsLoaded(&s, g), "loaded?");
-            n += s == CU_FUNCTION_LOADING_STATE_LOADED, ++*of;
-        }
-    }
-    return n;
-}
-
 }  // namespace
 
 FNX_CODE_MODULE
@@ -150,18 +129,17 @@ int main() {
         }
         ck(cudaSetDevice(0), "set");
         ck(cudaDeviceSynchronize(), "sync");
-        int of = 0;
-        const int before = loaded(&of);
+        const fnx::KernelsHere before = fnx::kernels_here();
         const auto t0 = std::chrono::steady_clock::now();
         size_t free0 = 0, free1 = 0, total = 0;
         ck(cudaMemGetInfo(&free0, &total), "memory");
         fnx::load_modules();
         const double took = since(t0);
         ck(cudaMemGetInfo(&free1, &total), "memory");
-        const int after = loaded(&of);
-        std::printf("load_modules(): %d of %d functions on card 0 before it, %d after, in %.0f ms and %.1f MiB\n", before, of, after, took,
+        const fnx::KernelsHere after = fnx::kernels_here();
+        std::printf("load_modules(): %d of %d functions on card 0 before it, %d after, in %.0f ms and %.1f MiB\n", before.on, before.of, after.on, took,
                     ((double) free0 - (double) free1) / 1048576);
-        if (after != of) throw std::runtime_error(std::to_string(of - after) + " functions are not on the card after load_modules()");
+        if (after.on != after.of) throw std::runtime_error(std::to_string(after.of - after.on) + " functions are not on the card after load_modules()");
         a.open_wait();
         bool held = false;
         double worst = 0;

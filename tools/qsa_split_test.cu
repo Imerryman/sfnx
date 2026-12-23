@@ -553,7 +553,10 @@ int main(int argc, char** argv) {
             run_case(seq("prompt: " + n, MAXT, maxpos - 40, 131, true), P, C, q);
         }
     }
-    {   // cards whose keys never come: the first wait gives up after its time, the ones after it at once (src/lost_word.cuh)
+    // cards whose keys (a prompt's) or lists (decode's) never come: the first wait gives up after its time, the ones after it at
+    // once (src/lost_word.cuh). One after the other, so that a full time for each ends with the second
+    for (const bool prompt : {true, false}) {
+        const char* what = prompt ? "gathers" : "merges";
         Cards C;
         C.make(8192, 256);
         int* pos0 = dev<int>(1);
@@ -562,12 +565,18 @@ int main(int argc, char** argv) {
         put(tag, std::vector<unsigned>{77});
         ck(cudaDeviceSynchronize(), "sync");
         const auto t0 = std::chrono::steady_clock::now();
-        for (int k = 0; k < 20; ++k) qsa_gather_wait(C.qx[0], pos0, 1, tag, 128 + k, C.st[0]);
-        ck(cudaStreamSynchronize(C.st[0]), "gather waits");
-        const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+        double s = 0;
+        int k = 0;
+        for (; k < 20 && s < 5; ++k) {
+            if (prompt) qsa_gather_wait(C.qx[0], pos0, 1, tag, 128 + k, C.st[0]);
+            else qsa_pick_end(C.cells[0], C.ncells[0], pos0, LaneRows{}, 1, C.qx[0], tag, 128 + k, C.st[0]);
+            ck(cudaStreamSynchronize(C.st[0]), "waits");
+            s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+        }
+        const unsigned e = get(C.err, 1)[0];
         ++g_cases;
-        if (!(get(C.err, 1)[0] & 1u) || s < 2 || s > 5) ++g_fail, std::printf("FAIL 20 gathers that never come: %.2f s, err %u\n", s, get(C.err, 1)[0]);
-        else std::printf("20 gathers that never come: given up on in %.2f s\n", s);
+        if (!(e & 1u) || s < 2 || s > 5) ++g_fail, std::printf("FAIL %d %s that never come: %.2f s, err %u\n", k, what, s, e);
+        else std::printf("%d %s that never come: given up on in %.2f s\n", k, what, s);
     }
     std::printf("%s: %d of %d cases match\n", g_fail ? "FAIL" : "PASS", g_cases - g_fail, g_cases);
     return g_fail ? 1 : 0;

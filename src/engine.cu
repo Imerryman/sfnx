@@ -190,12 +190,18 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
     if (procs())
         std::fprintf(stderr, "fnx: pipeline: K/V %d slots/page, %d context pages (%d positions), %d pages/lane block, %zu bytes/page/card\n",
                      kv_layers().count(), ctx_pages, ctx_pages * KVP_POS, lane_block_pages(), process_kvp_page(0) * sizeof(uint16_t));
+    {   // before a card waits for another one, and before what is free on them is counted
+        const auto t0 = std::chrono::steady_clock::now();
+        int kernels = 0;
+        for (const CardW& w : m.cards) ck(cudaSetDevice(w.dev), "cudaSetDevice"), kernels = load_modules();
+        std::fprintf(stderr, "fnx: %d kernels ahead on each of %d cards, in %.0f ms\n", kernels, NCARD,
+                     std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
+    }
     for (int c = 0; c < NCARD; ++c) {
         const CardW& w = m.cards[c];
         CardBuf* b = new CardBuf();
         b->dev = w.dev;
         ck(cudaSetDevice(w.dev), "cudaSetDevice");
-        load_modules();   // before a card waits for another one, and before what is free here is counted
         for (int p = 0; p < NCARD; ++p)
             if (p != c) {
                 const cudaError_t e = cudaDeviceEnablePeerAccess(p, 0);
