@@ -2,7 +2,9 @@
 
     python -m unittest front.test_context_overflow -v
 """
+import contextlib
 import http.client
+import io
 import json
 import unittest
 from pathlib import Path
@@ -19,6 +21,9 @@ APIS = (("/v1/chat/completions", "max_tokens"),
 
 
 class ContextOverflow(unittest.TestCase):
+    TOO_LONG = {"/v1/chat/completions": "exceeds the context window", "/v1/responses": "exceeds the context window",
+                "/v1/messages": "prompt is too long"}
+
     @classmethod
     def setUpClass(cls):
         tok = ByteTokenizer()
@@ -61,7 +66,8 @@ class ContextOverflow(unittest.TestCase):
                 for prompt, budget, fit, detail in cases:
                     with self.subTest(path=path, stream=stream, prompt=prompt, budget=budget, fit=fit):
                         self.svc.fit_max_tokens = fit
-                        with mock.patch.object(self.engine, "generate") as generate:
+                        said = io.StringIO()
+                        with mock.patch.object(self.engine, "generate") as generate, contextlib.redirect_stdout(said):
                             status, content_type, body = self.post(path, key, prompt, budget, stream)
                         generate.assert_not_called()
                         self.assertEqual(status, 400, body)
@@ -69,6 +75,15 @@ class ContextOverflow(unittest.TestCase):
                         error = body["error"]
                         self.assertEqual(error["type"], "invalid_request_error")
                         message = error["message"]
+                        if path == "/v1/messages":
+                            # the whole message in Anthropic's words, as Claude Code 2.1.354 looks for it; ours is in the log
+                            room = CTX - CTX_SLACK
+                            self.assertEqual(message, f"prompt is too long: {prompt} tokens > {room - 1} maximum" if prompt >= room else
+                                             f"input length and `max_tokens` exceed context limit: {prompt} + {budget} > {room}, "
+                                             "decrease input length or `max_tokens` and try again")
+                            self.assertRegex(message, r"^prompt is too long: \d+ tokens > \d+ maximum$|"
+                                                      r"input length and `max_tokens` exceed context limit: (\d+) \+ (\d+) > (\d+)")
+                            message = said.getvalue()
                         # OpenAI's established wording, recognized by client overflow classifiers.
                         self.assertIn("exceeds the context window", message)
                         self.assertIn(f"prompt ({prompt} tokens)", message)
@@ -100,7 +115,7 @@ class ContextOverflow(unittest.TestCase):
                         self.assertEqual(generate.call_args.args[1], CTX - CTX_SLACK - 1024)
                     status, _, body = self.post(path, key, CTX - CTX_SLACK, CTX, stream)
                     self.assertEqual(status, 400, body)
-                    self.assertIn("no room to answer", body["error"]["message"])
+                    self.assertIn(self.TOO_LONG[path], body["error"]["message"])
 
     def test_one_token_of_room_still_answers_but_zero_is_rejected(self):
         for path, key in APIS:
@@ -111,7 +126,7 @@ class ContextOverflow(unittest.TestCase):
                     self.assertEqual(status, 200, body)
                     status, _, body = self.post(path, key, CTX - CTX_SLACK, 1)
                     self.assertEqual(status, 400, body)
-                    self.assertIn("exceeds the context window", body["error"]["message"])
+                    self.assertIn(self.TOO_LONG[path], body["error"]["message"])
 
     def test_prepare_preserves_prompt_and_budget_limits(self):
         ids = [ord("x")] * 1024

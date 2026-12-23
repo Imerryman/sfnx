@@ -287,6 +287,16 @@ class SlotLost(RuntimeError):
 SLOT_GONE = object()
 
 
+class ContextOverflow(ValueError):
+    """The prompt, or it and the reply asked for, does not fit the context: a 400.  `anthropic`: the same in the words of
+    Anthropic's API, which /v1/messages answers with.  Claude Code compacts on those; a 400 it does not know it sends
+    again, then once more without its earlier thinking, which stays out of the conversation for good if that is taken."""
+
+    def __init__(self, message: str, anthropic: str):
+        super().__init__(message)
+        self.anthropic = anthropic
+
+
 class EngineStarting(RuntimeError):
     """The engine is (re)starting and has not said READY yet (#344): no context size to plan a request with - a 503,
     not a 400 about the prompt."""
@@ -2995,23 +3005,27 @@ class Service:
             if ctx <= 0:
                 raise EngineStarting("the engine is starting (a minute or two); try again shortly")
         room = ctx - CTX_SLACK - len(ids)
+        too_long = f"prompt is too long: {len(ids)} tokens > {ctx - CTX_SLACK - 1} maximum"
         if max_new is None or max_new <= 0 or (self.fit_max_tokens and room < 1):
             if room < 1:
                 # A prompt refused for the context is not kept (#567): the client cannot resend it unchanged.  The
                 # other refusals (engine starting, images) keep it: the same prompt comes back and its encode is reused.
                 self.forget_prompt(encoded_ids)
-                raise ValueError("request exceeds the context window: "
-                                 f"prompt ({len(ids)} tokens) leaves no room to answer in the context "
-                                 f"({ctx}); requests are never truncated")
+                raise ContextOverflow("request exceeds the context window: "
+                                      f"prompt ({len(ids)} tokens) leaves no room to answer in the context "
+                                      f"({ctx}); requests are never truncated", too_long)
             max_new = room
         elif max_new > room:
             if not self.fit_max_tokens:
                 self.forget_prompt(encoded_ids)
-                raise ValueError("request exceeds the context window: "
-                                 f"prompt ({len(ids)} tokens) + max tokens ({max_new}) exceeds the context "
-                                 f"({ctx}); requests are never truncated. Send a smaller "
-                                 f"max_tokens (at most {max(0, room)} here), or add \"fit_max_tokens\": true to the "
-                                 "server's config to shorten it to the room left (#545)")
+                raise ContextOverflow("request exceeds the context window: "
+                                      f"prompt ({len(ids)} tokens) + max tokens ({max_new}) exceeds the context "
+                                      f"({ctx}); requests are never truncated. Send a smaller "
+                                      f"max_tokens (at most {max(0, room)} here), or add \"fit_max_tokens\": true to the "
+                                      "server's config to shorten it to the room left (#545)",
+                                      too_long if room < 1 else
+                                      f"input length and `max_tokens` exceed context limit: {len(ids)} + {max_new} > "
+                                      f"{ctx - CTX_SLACK}, decrease input length or `max_tokens` and try again")
             print(f"[sfnx] max_tokens {max_new} shortened to {max(1, room)}: the prompt ({len(ids)} tokens) leaves that much "
                   f"of the context ({ctx}); \"fit_max_tokens\": false answers 400 instead", flush=True)
             max_new = max(1, room)          # a shorter completion beats a 400 (the default)
@@ -4242,7 +4256,8 @@ def make_handler(svc: Service):
                 if path == "/v1/responses":
                     self._json(400, responses_error_body(str(e)))
                 else:
-                    self._json(400, {"error": {"type": "invalid_request_error", "message": str(e)}})
+                    text = e.anthropic if path == "/v1/messages" and isinstance(e, ContextOverflow) else str(e)
+                    self._json(400, {"error": {"type": "invalid_request_error", "message": text}})
             except StructuredOutputError as e:
                 self._json(502, {"error": {"type": "structured_output_failed", "code": "structured_output_failed",
                                           "message": str(e)}})

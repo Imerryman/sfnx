@@ -167,6 +167,9 @@ class MaxTokens(unittest.TestCase):
             with self.subTest(api=api):
                 s, b, _, _ = self.call_any(api, text="y" * (CTX - overhead + 50), max_tokens=CTX)
                 self.assertEqual(s, 400, b)
+                if api == "anthropic":             # in that API's own words (front/test_context_overflow.py)
+                    self.assertRegex(b["error"]["message"], r"^prompt is too long: \d+ tokens > \d+ maximum$")
+                    continue
                 self.assertIn("exceeds the context window", b["error"]["message"])
                 self.assertIn("no room to answer", b["error"]["message"])
                 self.assertIn("never truncated", b["error"]["message"])
@@ -195,6 +198,9 @@ class MaxTokens(unittest.TestCase):
                 with self.subTest(api=api):
                     s, b, _, _ = self.call_any(api, max_tokens=CTX)
                     self.assertEqual(s, 400)
+                    if api == "anthropic":
+                        self.assertIn("input length and `max_tokens` exceed context limit: ", b["error"]["message"])
+                        continue
                     self.assertIn("exceeds the context", b["error"]["message"])
                     self.assertIn("\"fit_max_tokens\": true", b["error"]["message"])     # #545: says how to get past it
                     self.assertRegex(b["error"]["message"], r"at most \d+ here")
