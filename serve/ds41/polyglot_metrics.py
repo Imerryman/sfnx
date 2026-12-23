@@ -163,18 +163,23 @@ for part in parts:
         if len(f) == 7 and t0: cards[int(f[1])].append((t0 + int(f[0]), *map(float, f[2:])))
     host = [h for h in rows(rec / "host.jsonl") if "busy" in h]
     was = None
+
+    def around(a, b):   # what the cards and the box showed from a to b
+        seen = {}
+        for i, c in cards.items():
+            k = [bisect.bisect_left(c, (t,)) for t in (a, b)]; c = c[k[0]:k[1] + 1]
+            if c: seen[i] = dict(hot=max(v[1] for v in c), watt=round(st.mean(v[2] for v in c)), used_pct=round(st.mean(v[3] for v in c)), mem_mib=round(max(v[4] for v in c)), mhz=round(st.mean(v[5] for v in c)))
+        h = [x for x in host if a <= x["t"] <= b + 10]
+        return dict(cards=[seen[i] for i in sorted(seen)], ram_available_mib=min((x["mem_mib"]["MemAvailable"] for x in h), default=None), cpu_busy={g: round(st.mean(x["busy"][g] for x in h), 3) for g in h[0]["busy"]} if h else None)
+    if "sfnx busy " not in log and cards:   # an engine without a busy log: minutes
+        a, b = min(c[0][0] for c in cards.values()), max(c[-1][0] for c in cards.values())
+        intervals += [dict(run=run, part=part.name, start=t, end=t + 60, stage0=None, stage1=None, pool_busy_pct=None, windows=None, pass_ms=None, drains=None, cold_a_window=None, moves=None, **around(t, t + 60)) for t in range(int(a), int(b), 60)]
     for l in log.splitlines():
         if m := re.match(r"sfnx busy ([\d.]+) to ([\d.]+) s: stage 0 (.*?); stage 1 (.*?); cpu pool busy (\d+)% of (\d+) ms; windows (\d+), a pass ([\d.]+) and ([\d.]+) ms; (\d+) drains", l):
             a, b = float(m[1]) + off, float(m[2]) + off
             stage = lambda s: {k.replace("-", "_"): int(v) for k, v in re.findall(r"([\w-]+) (\d+)%", s)}
-            seen = {}
-            for i, c in cards.items():
-                k = [bisect.bisect_left(c, (t,)) for t in (a, b)]; c = c[k[0]:k[1] + 1]
-                if c: seen[i] = dict(hot=max(v[1] for v in c), watt=round(st.mean(v[2] for v in c)), used_pct=round(st.mean(v[3] for v in c)), mem_mib=round(max(v[4] for v in c)), mhz=round(st.mean(v[5] for v in c)))
-            h = [x for x in host if a <= x["t"] <= b + 10]
             intervals.append(dict(run=run, part=part.name, start=round(a, 1), end=round(b, 1), stage0=stage(m[3]), stage1=stage(m[4]), pool_busy_pct=int(m[5]), windows=int(m[7]), pass_ms=[float(m[8]), float(m[9])], drains=int(m[10]),
-                                  cold_a_window=None, moves=None, cards=[seen[i] for i in sorted(seen)], ram_available_mib=min((x["mem_mib"]["MemAvailable"] for x in h), default=None),
-                                  cpu_busy={g: round(st.mean(x["busy"][g] for x in h), 3) for g in h[0]["busy"]} if h else None))
+                                  cold_a_window=None, moves=None, **around(a, b)))
         elif m := re.match(r"ds41_hint_v1 mode=\d+ calls=(\d+) asked=(\d+)", l): now = dict(asked=int(m[2]))
         elif (m := re.match(r"ds41_adapt_v1 on=\d started=(\d+)", l)) and intervals:   # the counters so far, at a request's end: shared out over the stretches since the last one
             now["moves"] = int(m[1])
@@ -183,6 +188,9 @@ for part in parts:
                 w = sum(i["windows"] for i in some)
                 for i in some: i["cold_a_window"], i["moves"] = round((now["asked"] - was["asked"]) / w, 1), round((now["moves"] - was["moves"]) * i["windows"] / w)
             was = dict(now, i=len(intervals))
+
+lo, hi = min((a for a, b in span.values()), default=0), max((b for a, b in span.values()), default=0)
+intervals = [i for i in intervals if i["end"] > lo and i["start"] < hi]   # (two runs can share a load: qwen-high, then qwen-medium)
 
 # --- what needs the others: the try, what was read again, who else was at work
 requests.sort(key=lambda r: r["start"])
