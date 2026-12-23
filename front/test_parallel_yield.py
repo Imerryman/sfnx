@@ -156,7 +156,7 @@ class ParallelServiceYield(tp.FakeEngineCase):
         with e.slot_cv:                                 # slot 1 is someone else's: this request goes to slot 0 (BGEN)
             e.slot_busy[1] = True
             e.slot_claims.add(1)
-        g = e.generate_batched(list(b"LONGREPLY please"), 60, {}, threading.Event())
+        g = e.generate(list(b"LONGREPLY please"), 60, {}, threading.Event())
         got = []
         for t in g:
             if t is not None:
@@ -240,7 +240,7 @@ class ParallelServiceYield(tp.FakeEngineCase):
         with e.slot_cv:
             e.slot_busy[1] = True
             e.slot_claims.add(1)
-        g = e.generate_batched(list(b"LONGREPLY please"), 60, {}, threading.Event())
+        g = e.generate(list(b"LONGREPLY please"), 60, {}, threading.Event())
         got = 0
         for t in g:
             got += t is not None
