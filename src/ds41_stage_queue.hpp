@@ -10,10 +10,9 @@
 //   4. a window whose rows the stage before is still making, and only on idle cards: it would stand there and wait. Not before the part that makes them is
 //      on its cards: whoever held that stage and waited for this one's cards would wait for himself.
 //
-// Of two stretches the one that asked first; windows keep their order, whichever is seen to be ready first. Behind a window's last part the stage is kept
-// for its sampler and, where it runs there, its streams' next draft, which come from whoever settles the window: 3 ms there start 15 on the first stage.
-// Whoever must have the launching to himself, for a recording or for a draft whose parts the cards have to meet in one order, holds the queue: he is next,
-// whatever lies on the cards and whomever the stage is kept for.
+// Of two alike the one that asked first. Behind a window's last part the stage is kept for its sampler and, where it runs there, its streams' next draft,
+// which come from whoever settles the window: 3 ms there start 15 on the first stage. Whoever must have the launching to himself, for a recording or for a draft whose
+// parts the cards have to meet in one order, holds the queue: he is next, whatever lies on the cards and whomever the stage is kept for.
 //
 // No CUDA in here: a job says itself whether it has ended, and the clock can be another (tools/ds41_queue_test.cpp).
 #pragma once
@@ -43,15 +42,12 @@ struct StageAsk {
 constexpr double WINDOW_WAITS_MS = 30, KEPT_MS = 5;
 constexpr int ON_CARDS = 2;   // jobs: one that runs and one behind it
 
-// Which of them is next with `on_cards` jobs there now; -1: none yet. The windows among them in the order they were posted: only the first is asked. (Two that
-// ended on the stage before at once were seen one after the other, and the second went first: an expert would have changed places too early for the first.)
+// Which of them is next with `on_cards` jobs there now; -1: none yet.
 inline int stage_next(const std::vector<StageAsk>& asks, int on_cards, double now) {
     int best = -1, rank = 5;
-    bool window = false;
     if (on_cards >= ON_CARDS) return best;
     for (int i = 0; i < int(asks.size()); ++i) {
         const auto& a = asks[size_t(i)];
-        if (a.window && std::exchange(window, true)) continue;
         const int r = !a.ready ? 4 : !a.window ? 2 : now - a.since >= WINDOW_WAITS_MS ? 1 : 3;
         if (r == 4 && (on_cards || !a.coming)) continue;
         if (r < rank || (r == rank && a.since < asks[size_t(best)].since)) best = i, rank = r;
@@ -233,8 +229,6 @@ private:
                 told_.notify_all();
                 return;
             }
-            if (a.part.ticket <= launched_)
-                throw std::logic_error("ds41 stage queue: window " + std::to_string(a.part.ticket) + " after window " + std::to_string(launched_.load()));
             turn_ = ~0ull;   // (nobody's: this thread launches)
             l.unlock();
             Ended ended = a.part.launch();
