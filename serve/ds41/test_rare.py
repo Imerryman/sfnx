@@ -135,12 +135,13 @@ class Bits(unittest.TestCase):
     """What FNX_BDECODE_BITS=1 has the lab say, held to each other by same_tokens.py: a log in small, one stream reads `N` beside `J`."""
 
     def said(self, *arms, asked=()):
-        """arms: (settings, the bits lane 1's read left or None, the tokens it wrote if not 4 5 6)"""
+        """arms: (settings, the bits lane 1's read left or None, the tokens it wrote if not 4 5 6, None: neither lane's are there)"""
         lines = []
         for settings, bits, *wrote in arms:
             lines += [f"lanes_decode set {k}={v}" for k, v in settings.items()]
             if bits: lines += ["lanes_decode bits lane=0: 00000000000000aa", f"lanes_decode bits lane=1: {bits:016x}"]
-            lines += ["lanes_decode J.bin>N.bin (2 lanes): prompts read in 0.4 s", "lanes_decode ids lane=0: 1 2 3", f"lanes_decode ids lane=1: {wrote[0] if wrote else '4 5 6'}"]
+            lines.append("lanes_decode J.bin>N.bin (2 lanes): prompts read in 0.4 s")
+            if wrote != [None]: lines += ["lanes_decode ids lane=0: 1 2 3", f"lanes_decode ids lane=1: {wrote[0] if wrote else '4 5 6'}"]
         with tempfile.TemporaryDirectory() as d:
             log = Path(d) / "lab.log"
             log.write_text("\n".join(lines) + "\n")
@@ -161,7 +162,7 @@ class Bits(unittest.TestCase):
     def test_where_they_may_differ(self):
         """The CPU's experts in other pieces, and experts that moved."""
         for settings in ({"FNX_DS41_BULK_BESIDE": 8}, {"FNX_DS41_ADAPT": 1}):
-            code, out = self.said(({}, 7), (settings, 8))
+            code, out = self.said(({}, 7), ({}, 7), (settings, 8))
             self.assertEqual(code, 0, out)
 
     def test_other_tokens_behind_a_read_in_other_pieces(self):
@@ -171,10 +172,20 @@ class Bits(unittest.TestCase):
             self.assertEqual(code, wrong, out)
             self.assertEqual("lane 1 writes something else" in out, bool(wrong), out)
 
-    def test_a_log_with_nothing_in_it(self):
-        code, out = self.said()
-        self.assertEqual(code, 1, out)
-        self.assertIn("nothing to compare", out)
+    def test_a_log_with_nothing_to_compare(self):
+        """No run, or one, which is all there is to hold it to."""
+        for runs in ((), (({}, 7),), (({}, None),)):
+            code, out = self.said(*runs)
+            self.assertEqual(code, 1, out)
+            self.assertIn("nothing to compare", out)
+        self.assertEqual(self.said(({}, None), ({}, None))[0], 0)
+
+    def test_a_run_without_a_token(self):
+        """Nothing is not the same as nothing: a lane that wrote none has not been compared."""
+        for last in ("", None):
+            code, out = self.said(({}, 7), ({"FNX_DS41_FETCH": 1}, 7, last))
+            self.assertEqual(code, 1, out)
+            self.assertIn("J.bin>N.bin: no token of " + ("any lane" if last is None else "lane 1"), out)
 
     def test_a_run_that_does_not_say(self):
         asked = ("3", "@FNX_BDECODE_BITS=1", "J.bin>N.bin")

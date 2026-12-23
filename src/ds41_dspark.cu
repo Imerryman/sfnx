@@ -15,6 +15,7 @@
 #include <type_traits>
 
 #include "gguf.hpp"
+#include "quant_host.hpp"
 
 namespace fnx::ds41 {
 
@@ -448,7 +449,8 @@ float to_f32(uint32_t type, const uint8_t* p, int64_t i) {
     return __half2float(h);
 }
 
-// the Q8_0 rows [r0, r1) of a dense matrix: the file's own when Q8_0, else its values requantized
+// the Q8_0 rows [r0, r1) of a dense matrix: the file's own when Q8_0, else its values requantized (the trunk's head may be Q6_K, which the
+// trunk's loader rounds in the same way: ds41_model.cpp's dense_slice)
 void q8_rows(const Tensor& t, int64_t r0, int64_t r1, uint8_t* out) {
     const int64_t K = t.ne[0];
     const size_t qrow = (size_t) K / 32 * 34;
@@ -456,7 +458,12 @@ void q8_rows(const Tensor& t, int64_t r0, int64_t r1, uint8_t* out) {
         std::memcpy(out, t.data + (size_t) r0 * qrow, (size_t) (r1 - r0) * qrow);
         return;
     }
-    need(t.type == T_BF16 || t.type == T_F16 || t.type == T_F32, t.name + ": a dense type DSpark's loader reads (BF16, F16, F32, Q8_0)");
+    if (t.type == T_Q6_K) {
+        std::vector<float> row;
+        for (int64_t r = r0; r < r1; ++r) dense_row(t, r, row), quantize_q8_0(row.data(), K, out + (size_t) (r - r0) * qrow);
+        return;
+    }
+    need(t.type == T_BF16 || t.type == T_F16 || t.type == T_F32, t.name + ": a dense type DSpark's loader reads (BF16, F16, F32, Q6_K, Q8_0)");
     const size_t ebytes = t.type == T_F32 ? 4 : 2;
     std::vector<float> row((size_t) K);
     for (int64_t r = r0; r < r1; ++r) {
@@ -631,7 +638,7 @@ DsparkDev::DsparkDev(const Gguf& ds, const Gguf& main, bool keep_q8, bool mx_spl
     w.markov_w2 = static_cast<const uint16_t*>(raw(ds.t("markov_w2.weight")));
     const Tensor& out = main.t("output.weight");
     const Tensor& emb = main.t("token_embd.weight");
-    need(out.type == T_Q8_0 && emb.type == T_Q8_0, "the trunk's head and embedding: Q8_0");
+    need((out.type == T_Q8_0 || out.type == T_Q6_K) && emb.type == T_Q8_0, "the trunk's head in Q8_0 or Q6_K and its embedding in Q8_0");
     shape_is(emb, N, VOCAB, 1);
     w.head = q8s(main, "output.weight", VOCAB, N, false);
     w.v0 = 0;

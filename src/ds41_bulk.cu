@@ -37,7 +37,6 @@ constexpr int EG_ROWS = 256;                  // rows of an Engram projection (1
 constexpr int LAUNCH_PICKS = 2048;            // picks an expert launch takes: 20 KB of output each
 constexpr int RAW = 3, RAW_EXPERTS = BULK_RAW_EXPERTS;   // buffers for experts copied once their picks are known, and how many one holds
 constexpr size_t HALVES = size_t(16) << 20;   // a matrix as fp16, in slices of so many values
-constexpr size_t UNIT = size_t(N) * 17;       // 32 rows (gate, up) or 32 columns (down) of an expert
 constexpr size_t BLOB = size_t(6) << 20;      // a layer's jobs and lists on a card
 constexpr int EG_COLS_IN = 6144, RECORD = sizeof(ds41_attn::Compressed) + sizeof(ds41_attn::IndexKey);
 
@@ -45,17 +44,22 @@ struct Shape {
     int C = 0, G = 0, own = 0;      // a chunk's rows at most, the stage's cards, the rows a card keeps at most
     int groups = 0, ffs = 0;        // the card's share of a layer: output groups, FF values of the experts in VRAM
     int blocks = 0;                 // FF blocks of an expert copied from RAM: as many on every card, whatever the card's share in VRAM
+    size_t copied = 0;              // the most that a card's part of one takes
     int stride = 0, tile = 0;       // index keys a query may see; queries scored in a launch
     int ring = 0;                   // rows of the chunk's own K/V rings
     int raws = 0;                   // buffers for experts from RAM
     bool engram = false, taps = false;
 };
-Shape shape_of(const BulkOption& o, const CardPlan& c, const StagePlan& st, int context) {
+// Card c's part of a copied expert of layer l: the FF blocks [c blocks, (c + 1) blocks)
+iq::Slot copied_slot(const cpu::LayerKinds& k, int c, int blocks) { return iq::slot(k.gu, k.dn, c * blocks, (c + 1) * blocks, N, N); }
+Shape shape_of(const BulkOption& o, const Plan& p, const CardPlan& c, const StagePlan& st, int context) {
     Shape q;
     q.C = o.rows, q.G = st.ncard, q.own = (o.rows + st.ncard - 1) / st.ncard;
     q.groups = c.g1 - c.g0, q.ffs = (c.fb1 - c.fb0) * 32, q.blocks = o.copy ? FFB / st.ncard : 0;
     q.stride = std::max(context, 16384), q.tile = std::clamp((8 << 20) / q.stride, 16, 256);
     q.ring = (o.rows + 511) / 256 * 256, q.raws = o.copy ? RAW : 0;
+    for (int l = st.lo; q.blocks && l < st.hi; ++l)
+        for (int k = 0; k < st.ncard; ++k) q.copied = std::max(q.copied, copied_slot(p.kinds_of(l), k, q.blocks).bytes);
     q.engram = st.lo == 0, q.taps = st.head;
     return q;
 }
@@ -139,7 +143,7 @@ size_t carve(BulkCard& k, const Shape& s, char* base) {
         k.lg = p.take<float>(own * NEXP), k.topi = p.take<int>(own * TOPK), k.topw = p.take<float>(own * TOPK);
         k.shgu = p.take<float>(C * 2 * size_t(s.ffs)), k.shh = p.take<uint16_t>(C * size_t(s.ffs));
         k.gu = p.take<float>(P * 2 * ff), k.h16 = p.take<uint16_t>(P * ff), k.part = p.take<float>(P * N);
-        for (int i = 0; i < s.raws; ++i) k.raw[i] = p.take<char>(size_t(RAW_EXPERTS) * 3 * size_t(s.blocks) * UNIT);
+        for (int i = 0; i < s.raws; ++i) k.raw[i] = p.take<char>(size_t(RAW_EXPERTS) * s.copied);
     });
     if (s.engram)
         phase([&](Carve& p) { k.ple = p.take<float>(own * EG_COLS_IN), k.ple16 = p.take<uint16_t>(own * EG_COLS_IN), k.egkv = p.take<float>(size_t(EG_ROWS) * 5 * N); });
@@ -267,7 +271,7 @@ struct BulkStage {
     }
     struct Count {
         long copied = 0, cpu = 0, cpu_rows = 0, vram_picks = 0, copied_picks = 0;
-        double cpu_ms = 0, wait_ms = 0;
+        double cpu_ms = 0, wait_ms = 0, copied_bytes = 0;
     } tally;
 
     // The stage's gate (Bulk::gate), held while launching and given up wherever this waits for the cards or the CPU: a window's launch then falls
@@ -326,7 +330,7 @@ struct BulkStage {
 
     // slot: which of the stage's chunks at once. The first has the engine's streams, the other its own, and the room behind the first's.
     BulkStage(Runtime& r, const BulkOption& o, const std::vector<CardBuf*>& all, int si, int slot)
-        : rt(r), p(r.plan.model), sp(r.plan.model.stages[size_t(si)]), s(shape_of(o, r.plan.model.cards[size_t(sp.card0)], sp, r.plan.context)), G(sp.ncard),
+        : rt(r), p(r.plan.model), sp(r.plan.model.stages[size_t(si)]), s(shape_of(o, r.plan.model, r.plan.model.cards[size_t(sp.card0)], sp, r.plan.context)), G(sp.ncard),
           // the draft's rows, a prompt's last, mostly on the card that feeds it
           shift(sp.head && r.plan.draft.enabled() ? (2 * sp.ncard - 1 - (r.plan.draft.tap_card - sp.card0)) % sp.ncard : 0), pool(pool_direct(r)),
           all_picks(size_t(NL) * NEXP) {
@@ -334,7 +338,7 @@ struct BulkStage {
         for (int c = 0; c < G; ++c) {
             auto* q = all[size_t(sp.card0 + c)];
             b.push_back(q);
-            shapes.push_back(shape_of(o, p.cards[size_t(q->logical)], sp, r.plan.context));
+            shapes.push_back(shape_of(o, p, p.cards[size_t(q->logical)], sp, r.plan.context));
             k.emplace_back();
             auto& w = k.back();
             const size_t room = (carve(w, shapes.back(), nullptr) + 255) / 256 * 256;
@@ -672,27 +676,28 @@ struct BulkStage {
     }
     // Up to RAW_EXPERTS experts of a layer to every card, its share of each, into buffer i.
     void upload(int l, const std::vector<int>& some, size_t i) {
+        using cpu::NumaArena;
         const auto& a = *pool.arena;
-        const int sn = s.blocks;
-        const size_t slice = 3 * size_t(sn) * UNIT;
         each([&](int c, CardBuf&, BulkCard& w) {
+            const auto at = copied_slot(a.kinds(l), c, s.blocks);
             after(w.up, w.unused[i]);
             for (size_t e = 0; e < some.size(); ++e)
-                for (int m = cpu::NumaArena::GATE; m <= cpu::NumaArena::DOWN; ++m)
-                    for (int q = 0; q < a.parts(); ++q) {
-                        const int first = std::max(c * sn, a.b0(q)), end = std::min((c + 1) * sn, a.b1(q));
-                        if (first >= end) continue;
-                        ck(cudaMemcpy2DAsync(w.raw[i] + e * slice + size_t(m * sn + first - c * sn) * UNIT, UNIT, a.unit(q, l, m, first - a.b0(q), a.slot_of(l, some[e])),
-                                             a.block_stride(l, m), UNIT, size_t(end - first), cudaMemcpyHostToDevice, w.up),
-                           "ds41 bulk: an expert from RAM");
-                    }
+                for (int m = NumaArena::GATE; m <= NumaArena::DBLK; ++m) {
+                    const size_t unit = a.unit_bytes(l, m);
+                    if (!unit) continue;
+                    char* to = w.raw[i] + e * at.bytes + (m == NumaArena::UP ? at.up : m == NumaArena::DOWN ? at.down : m == NumaArena::DBLK ? at.d : 0);
+                    a.runs(l, m, a.slot_of(l, some[e]), c * s.blocks, (c + 1) * s.blocks, [&](const uint8_t* from, size_t apart, int place, int n) {
+                        ck(cudaMemcpy2DAsync(to + size_t(place) * unit, unit, from, apart, unit, size_t(n), cudaMemcpyHostToDevice, w.up), "ds41 bulk: an expert from RAM");
+                    });
+                }
             record(w.ready[i], w.up);
         });
     }
     // Copied experts a buffer's worth at a time: the next ones are on their way while the cards compute with these.
     void copied(int l, const BulkSplit& split) {
         const int sn = s.blocks;
-        const size_t slice = 3 * size_t(sn) * UNIT;
+        const auto& kinds = pool.arena->kinds(l);
+        const bool mx_gu = kinds.gu == iq::Kind::MXFP4, mx_dn = kinds.dn == iq::Kind::MXFP4;
         struct Group {
             size_t buffer;
             std::vector<int> experts;
@@ -712,8 +717,13 @@ struct BulkStage {
             stamp('r');
             for (const auto& j : g.launches)
                 launch(j, p.clamp_exp[size_t(l)],
-                       [&](int, CardBuf&, BulkCard& w) { return bulk::Experts{w.raw[i], slice, nullptr, 2 * sn * 32, N, bulk::ExpertForm::PACKED_ROWS}; },
-                       [&](int, CardBuf&, BulkCard& w) { return bulk::Experts{w.raw[i] + 2 * size_t(sn) * UNIT, slice, nullptr, N, sn * 32, bulk::ExpertForm::PACKED_COLS}; },
+                       [&](int c, CardBuf&, BulkCard& w) {
+                           return bulk::Experts{w.raw[i], copied_slot(kinds, c, sn).bytes, nullptr, 2 * sn * 32, N, mx_gu ? bulk::ExpertForm::PACKED_ROWS : bulk::ExpertForm::IQ_ROWS, kinds.gu, c * sn};
+                       },
+                       [&](int c, CardBuf&, BulkCard& w) {
+                           const auto at = copied_slot(kinds, c, sn);
+                           return bulk::Experts{w.raw[i] + at.down, at.bytes, nullptr, N, sn * 32, mx_dn ? bulk::ExpertForm::PACKED_COLS : bulk::ExpertForm::IQ_COLS, kinds.dn, c * sn};
+                       },
                        [&](int) { return sn * 32; });
             each([&](int, CardBuf& q, BulkCard& w) { record(w.unused[i], w.st); });
         }
@@ -790,7 +800,7 @@ struct BulkStage {
         const auto in_vram = [&](int e) { return pool_has(rt, l, e); };
         log_picks(l, pos0, C, topi, in_vram);
         BulkCost cost = bulk_prices(option, chunk.rows);
-        cost.copy_us = pool.pinned ? 3.0 * FFB * UNIT / (double(G) / 2 * 11.8e3) : 1e12;   // two cards share a link of 11.8 GB/s
+        cost.copy_us = pool.pinned ? double(expert_bytes(p, l)) / (double(G) / 2 * 11.8e3) : 1e12;   // two cards share a link of 11.8 GB/s
         cost.cpu_share = cpu_share;
         auto split = bulk_split(picks.count, in_vram, cost, pool.pinned ? copying : 0);
         if (ordered) std::sort(split.copied.begin(), split.copied.end());
@@ -800,7 +810,7 @@ struct BulkStage {
         std::vector<BulkCpu> works;
         for (const auto& some : bulk_pieces(split.cpu, piece, s.C / C)) works.push_back(bulk_cpu(picks, topw, some, [&](int e) { return pool.arena->slot_of(l, e); }));
         for (int e : split.copied) tally.copied_picks += picks.count[size_t(e)];
-        tally.copied += long(split.copied.size()), tally.cpu += long(split.cpu.size()), tally.cpu_rows += [&] { long n = 0; for (const auto& w : works) n += w.entry_rows; return n; }();
+        tally.copied += long(split.copied.size()), tally.copied_bytes += double(split.copied.size()) * double(expert_bytes(p, l)), tally.cpu += long(split.cpu.size()), tally.cpu_rows += [&] { long n = 0; for (const auto& w : works) n += w.entry_rows; return n; }();
         if (timing) {
             auto& y = layers.back();
             y.vram = int(hot.size()), y.copied = int(split.copied.size()), y.cpu = int(split.cpu.size());
@@ -812,14 +822,16 @@ struct BulkStage {
         if (!split.cpu.empty() && quick & 4) errand->start([&] { run_cpu(l, works); });
         else if (!split.cpu.empty()) computed = std::async(std::launch::async, [&] { run_cpu(l, works); });
         host("deal");
-        const auto form = rt.mx_split ? bulk::ExpertForm::PLANES : bulk::ExpertForm::BLOCKS;
+        const auto kinds = p.kinds_of(l);
+        const auto mx = rt.mx_split ? bulk::ExpertForm::PLANES : bulk::ExpertForm::BLOCKS;
+        const auto rows = kinds.gu == iq::Kind::MXFP4 ? mx : bulk::ExpertForm::IQ_ROWS, cols = kinds.dn == iq::Kind::MXFP4 ? mx : bulk::ExpertForm::IQ_COLS;
         std::vector<Packed> launches;
         for (const auto& j : bulk_launches(picks, topw, hot, LAUNCH_PICKS, [&](int i) { return hot[size_t(i)]; })) launches.push_back(pack(j));
         send_lists();
         for (const auto& j : launches)
             launch(j, p.clamp_exp[size_t(l)],
-                   [&](int c, CardBuf& q, BulkCard&) { return bulk::Experts{nullptr, 0, q.ec.ep_gu + l * NEXP, 2 * shapes[size_t(c)].ffs, N, form}; },
-                   [&](int c, CardBuf& q, BulkCard&) { return bulk::Experts{nullptr, 0, q.ec.ep_dn + l * NEXP, N, shapes[size_t(c)].ffs, form}; },
+                   [&](int c, CardBuf& q, BulkCard&) { return bulk::Experts{nullptr, 0, q.ec.ep_gu + l * NEXP, 2 * shapes[size_t(c)].ffs, N, rows, kinds.gu, p.cards[size_t(q.logical)].fb0}; },
+                   [&](int c, CardBuf& q, BulkCard&) { return bulk::Experts{nullptr, 0, q.ec.ep_dn + l * NEXP, N, shapes[size_t(c)].ffs, cols, kinds.dn, p.cards[size_t(q.logical)].fb0}; },
                    [&](int c) { return shapes[size_t(c)].ffs; });
         mark("experts");
         host("launch experts");
@@ -979,7 +991,7 @@ struct BulkStage {
         while (deep + 1 < sp.hi && chunk.kept(deep + 1)) ++deep;
         if (deep < sp.lo) return std::to_string(chunk.rows) + " rows, only what layer 20 kept of them: " + std::to_string(int(ms + 0.5)) + " ms";
         std::snprintf(text, sizeof text, "%d rows, layers %d-%d: %.0f ms; picks in VRAM %ld, copied %ld (%ld experts, %.1f GB), CPU %ld (%ld experts, %.0f ms, waited %.0f)", chunk.rows, sp.lo,
-                      deep, ms, tally.vram_picks, tally.copied_picks, tally.copied, double(tally.copied) * 3 * FFB * UNIT / 1e9,
+                      deep, ms, tally.vram_picks, tally.copied_picks, tally.copied, tally.copied_bytes / 1e9,
                       tally.cpu_rows, tally.cpu, tally.cpu_ms, tally.wait_ms);
         std::string line = text;
         if (names.size() < 2) return line;
@@ -1015,10 +1027,10 @@ struct BulkStage {
 
 // The second stage has little more to do than a read's last chunk.
 int bulk_at_once(const BulkOption& o, const StagePlan& st) { return st.lo == 0 ? o.at_once : 1; }
-size_t bulk_bytes(const BulkOption& o, const CardPlan& c, const StagePlan& st, int context) {
+size_t bulk_bytes(const BulkOption& o, const Plan& p, const CardPlan& c, const StagePlan& st, int context) {
     if (!o.rows) return 0;
     BulkCard k;
-    return (carve(k, shape_of(o, c, st, context), nullptr) + 255) / 256 * 256 * size_t(bulk_at_once(o, st)) + 256;
+    return (carve(k, shape_of(o, p, c, st, context), nullptr) + 255) / 256 * 256 * size_t(bulk_at_once(o, st)) + 256;
 }
 
 struct Bulk::Impl {

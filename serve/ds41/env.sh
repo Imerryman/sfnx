@@ -1,9 +1,9 @@
 # DeepSeek V4.1 Flash 1214 Q4_K_XL on 4+2 cards as it served 52.98 tok/s on 2026-12-21, before the settings of docs/ds41-speed.md. A value given to
 # hold.sh wins; eight cards: FNX_STAGES (docs/ds41-gpu-test-plan.md)
 B=$PREFIX M=$MODELS
-export MODEL=$M/DeepSeek-1214-UD-Q4_K_XL/UD-Q4_K_XL/DeepSeek-V4.1-Flash-1214-UD-Q4_K_XL-00001-of-00009.gguf
 E=$M/Engram-Q6_K-1214/DeepSeek-V4.1-Flash-1214-Maya-XS-IQ1_S
 setd() { [[ -n ${!1+x} ]] || export "$1=$2"; }   # a value given to hold.sh wins
+setd MODEL $M/DeepSeek-1214-UD-Q4_K_XL/UD-Q4_K_XL/DeepSeek-V4.1-Flash-1214-UD-Q4_K_XL-00001-of-00009.gguf
 export LD_LIBRARY_PATH=/usr/local/cuda/lib64 CUDA_MODULE_LOADING=EAGER
 setd FNX_STAGES 0-3:0-27,4-5:27-40; setd FNX_STAGE_SLOTS 2; setd FNX_GRAPH_SLOTS 4
 setd FNX_MAX_CTX 4096; setd FNX_LANES 6
