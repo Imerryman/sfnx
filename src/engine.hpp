@@ -1,5 +1,6 @@
 // fnx engine: runs windows of up to MAXT token rows through the model on all the cards (NCARD) at once.
 #pragma once
+#include "batch_drafts.hpp"
 #include "block_source.hpp"
 
 #include <chrono>
@@ -39,11 +40,7 @@ class StageQueue;
 #endif
 struct CardPool;
 
-// FNX_BATCH_DRAFTS: what a batched window carries besides each lane's next token: nothing (0: one row a lane,
-// Engine::step), the lanes' n-gram lookup drafts (lookup), or those and the draft layer's chain, the draft layer then
-// reading every batched row (1 or unset). Read once; a value it does not know throws
-enum class BatchDrafts { off, lookup, mtp, block };
-BatchDrafts batch_drafts();
+BatchDrafts batch_drafts();   // FNX_BATCH_DRAFTS (batch_drafts.hpp), read once
 #if FNX_NANO
 void nano_stage_report();   // FNX_NANO_STAGES=1: the last window's time by stage (nano_engine.cu)
 struct NanoTier;            // ds41 WP6: the CPU expert tier (src/nano_tier.hpp)

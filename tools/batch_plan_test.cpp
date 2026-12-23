@@ -11,6 +11,7 @@
 #include <stdexcept>
 #include <vector>
 
+#include "../src/batch_drafts.hpp"
 #include "../src/batch_plan.hpp"
 #include "../src/session_stops.hpp"
 #include "serve_clone.hpp"
@@ -239,12 +240,31 @@ int stops_fail(int& cases) {
 }
 }  // namespace
 
+// What each build makes of FNX_BATCH_DRAFTS. A Qwen server took `block`, started, and ended with its first batched window.
+int draft_modes() {
+    using fnx::BatchDrafts;
+    int fails = 0;
+    const auto mode = [](const char* asked) {
+        try {
+            return int(fnx::batch_drafts_option(asked));
+        } catch (const std::runtime_error&) {
+            return -1;
+        }
+    };
+    const int own = int(FNX_DS41 ? BatchDrafts::block : BatchDrafts::mtp);
+    const std::vector<std::pair<const char*, int>> wanted = {{nullptr, int(FNX_DS41 ? BatchDrafts::lookup : BatchDrafts::mtp)}, {"1", own}, {"0", int(BatchDrafts::off)}, {"lookup", int(BatchDrafts::lookup)},
+                                                             {"block", FNX_DS41 ? own : -1}, {"2", -1}, {"", -1}};
+    for (const auto& [asked, want] : wanted)
+        if (mode(asked) != want) std::printf("FNX_BATCH_DRAFTS=%s: %d, not %d\n", asked ? asked : "(unset)", mode(asked), want), ++fails;
+    return fails;
+}
+
 int main() {
     verify_profile();
     std::mt19937_64 rng(12345);
     std::uniform_real_distribution<double> u(0.0, 1.0);
     const fnx::RowCost c;
-    int fails = 0, cases = 0;
+    int fails = draft_modes(), cases = 7;
     for (int it = 0; it < 4000; ++it) {
         const int n = 1 + (int) (rng() % 6);
         std::vector<fnx::RowOffer> L((size_t) n);
