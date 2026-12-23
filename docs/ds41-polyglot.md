@@ -5,27 +5,40 @@ down that says where the time went.
 
 ## Results
 
-**DeepSeek V4.1 Flash at effort high is level with Qwen Flash-Next: 189 of the 225 exercises within two tries (84.0%) against 190 (84.4%).** Every comparison is made exercise by exercise;
-the ranges are 95% intervals.
+**DeepSeek V4.1 Flash is level with Qwen Flash-Next: 189 of the 225 exercises within two tries (84.0%) against 194 (86.2%),** both at effort high, with the same client on the same six cards and the same
+day (2026-12-23). Every comparison is made exercise by exercise; the ranges are 95% intervals.
 
-| | DeepSeek, high, 2026-12-23 | Qwen, medium, November | Difference |
+| | DeepSeek, high | Qwen, high | Difference | Qwen of November, medium |
+|---|---|---|---|---|
+| All 225: within two tries | **189 (84.0%)** | **194 (86.2%)** | -2.2 points (-7 to +3) | 190 (84.4%) |
+| All 225: first try | 104 (46.2%) | 105 (46.7%) | -0.4 (-7 to +6) | 90 (40.0%) |
+| 199 without C++: within two | **166 (83.4%)** | **170 (85.4%)** | -2.0 (-7 to +3) | 170 (85.4%) |
+| 199 without C++: first try | 87 (43.7%) | 97 (48.7%) | -5.0 (-12 to +2) | 85 (42.7%) |
+| 26 in C++: within two | 23 | 24 | -3.8 (-21 to +13) | 20 |
+| 26 in C++: first try | 17 | 8 | +35 (+13 to +56) | 5 |
+| Tokens an exercise | 8,200 | 20,000 | | 3,200 |
+
+No difference within two tries is proven, in any row. November's run had Aider's faulty lint step on in C++ (below), ran on another engine and a smaller quantization, and at effort medium.
+
+**Thinking longer does not help Qwen here.** The first 80 exercises again at effort medium, with today's client and engine:
+
+| | First try | Within two | Tokens an exercise |
 |---|---|---|---|
-| All 225: within two tries | **189 (84.0%)** | **190 (84.4%)** | -0.4 points (-5 to +4) |
-| All 225: first try | 104 (46.2%) | 90 (40.0%) | +6.2 (-1 to +13) |
-| 199 without C++: within two | **166 (83.4%)** | **170 (85.4%)** | -2.0 (-7 to +3) |
-| 199 without C++: first try | 87 (43.7%) | 85 (42.7%) | +1.0 (-6 to +8) |
-| 26 in C++: within two | 23 | 20 | +11.5 (-8 to +31) |
-| 26 in C++: first try | 17 | 5 | +46 (+27 to +65) |
+| Qwen, medium | 38 | 67 | 2,700 |
+| Qwen, high | 35 | 65 | 18,100 |
+| DeepSeek, high | 29 | 68 | 7,600 |
 
-The 199 are the fair comparison: in C++ the November run had Aider's faulty lint step on (below). Qwen's own run of 2026-12-23, at effort high, with the same client and without that step, will stand here.
+High against medium: -3.8 points on the first try (-15 to +7), -2.5 within two (-9 to +4), at seven times the tokens. In 75 of its 347 requests at high the server had to end the thinking at the limit
+(DeepSeek: 14 of 380).
 
-**DeepSeek is behind in Java** (31 against 39 of 47, p 0.04) and level or ahead elsewhere (JavaScript 46 against 42 of 49, C++ 23 against 20 of 26; Go, Python and Rust within one). Six of its 16 misses in
+**DeepSeek is behind in Java** (31 against 41 of 47) and ahead in JavaScript (46 against 41 of 49, where two cannot be passed); Go 31 and 32 of 39, Python 31 and 31 of 34, Rust 27 and 25 of 30, C++ 23
+and 24 of 26. Six of its 16 misses in
 Java failed on nothing but the wording of an exception: everything else passed, and the wanted text stood neither in the task nor in the output of the first try, because the test shows it only once
-the right kind of exception is thrown. DeepSeek tends to return an empty result first. Of Qwen's 8 misses there, one is like that.
+the right kind of exception is thrown. DeepSeek tends to return an empty result first. Of all misses, seven of DeepSeek's 36 are like that and four of Qwen's 31.
 
 **One exercise had one try only:** the compiler's output for `cpp/kindergarten-garden` was 420,000 tokens long and fits no context here. The server refused the request; the exercise counts as wrong.
 
-### Where the time goes
+### Where DeepSeek's time goes
 
 | Of the streams' time | Share | Speed of one stream | Drafts kept a window |
 |---|---|---|---|
@@ -33,8 +46,17 @@ the right kind of exception is thrown. DeepSeek tends to return an empty result 
 | reading, until the first word | 8% | 418 tokens/s | |
 | answers | 6% | 65 tokens/s | 3.8 |
 
-An exercise takes 8,250 tokens (Qwen's took 3,250), nine tenths of them thinking; the longest tenth of the exercises takes a third of the time. While both streams wrote, the first stage computed 64% of
-the time and waited for the CPU's experts 25%; the second waited for the first 56%. The CPU pool was busy half of the time, with 90 cold experts a window.
+An exercise takes 8,250 tokens, nine tenths of them thinking; the longest tenth of the exercises takes a third of the time.
+
+**What the cards did**, percent of the time by the engine's own report (`stage_share.py`), the first stage's four cards and the second stage's two:
+
+| | Computes | Waits for the CPU | Drafts | Waits for the other stage | Idle |
+|---|---|---|---|---|---|
+| The whole run (8.4 h) | 64, 24 | 25, 14 | 4, 0 | 5, 56 | 3, 6 |
+| Two streams, both thinking (3.4 h) | 70, 26 | 25, 15 | 3, 0 | 0, 54 | 2, 5 |
+
+The report asks the first card of each stage, and a card that waits for the others inside a sum across the cards counts as computing. In a trace of 209 windows that was 4% of a pass on the first stage's
+first card and 1% on the second's, but 14 to 15% on the first stage's third and fourth card. The CPU pool was busy half of the time, with 90 cold experts a window.
 
 **How much it thinks before its first answer, and what comes of it:**
 
@@ -48,7 +70,7 @@ the time and waited for the CPU's experts 25%; the second waited for the first 5
 
 Long thinking is not lost: those who think long are right at once at least as often. Where the server had to end it (24,576 tokens, 14 exercises, 22% of all tokens), 7 of 14 came out right.
 
-### The ten slowest exercises
+### DeepSeek's ten slowest exercises
 
 All ten are slow for one reason: they thought up to the limit. Four of them came out right in the end.
 
@@ -104,7 +126,7 @@ These runs sample at temperature 1.0, and a draft is kept with exactly the proba
 those that were not worth the price of a row (3 to 6.5 ms, against 13.9 ms for a token) cost 0.04 to 0.8% of the time. Right chances would matter only with a lower cut. If the last offered draft of a window
 never failed, thinking would gain 6.5%. What is left is a drafter that is better at sampled text, or rows that cost less.
 
-The figures behind this: [ds41-polyglot/](ds41-polyglot/), with the generated report (`ds41.report.md`) and the C++ exercise that was played with the lint step (`ds41-lint`).
+The figures behind this: [ds41-polyglot/](ds41-polyglot/), with a generated report for each run (`RUN.report.md`; `qwen-high`, `qwen-medium`) and the C++ exercise that was played with the lint step (`ds41-lint`).
 
 ## How the runs were made
 
