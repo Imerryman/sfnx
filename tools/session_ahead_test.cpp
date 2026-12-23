@@ -352,35 +352,41 @@ void first_message() {
     read(chat(4, 100)), read(other(6));
     parked.erase(find(chat(4, 100)));
     check(read(chat(5, 100)) == MESSAGE && parked.size() == 2, "the system message and another conversation");
-    goes(chat(5, 100), other(6), "a system message goes that was used after another conversation");
+    goes(chat(5, 100), other(6), "the conversation has to go, not the system message that was used after it");
     // the conversation that read it has a checkpoint at its end, which is as good: the message is taken, and that conversation keeps its place
     anew();
     read(other(6)), read(chat(4, 100)), s.park();
     std::swap(parked[1], parked[2]);
     check(find(chat(4, 100)) == parked.begin() + 1 && parked[2].first && read(chat(5, 100)) == MESSAGE && parked.size() == 3, "behind the system message");
-    goes(chat(5, 100), other(6), "a conversation goes before an older one, as if the system message had not been there");
+    goes(chat(5, 100), other(6), "the older conversation has to go, not the one that had read the system message");
     // without the message that checkpoint serves. The conversation stays, though next to nothing is left of it, and is the first to go
     anew();
     read(other(6)), read(chat(4, 100)), s.park();
     parked.erase(parked.begin() + 1);
     check(read(chat(5, 100)) == MESSAGE && parked.size() == 2, "a beginning shared with a parked conversation, which stays");
-    goes(chat(5, 100), chat(4, 100), "one that only lent its beginning outlives an older one");
+    goes(chat(5, 100), chat(4, 100), "the one that only lent its beginning has to go, not the older one");
     // There is no room for one that is loaded: another lane's is parked for it, and the oldest goes. What was to become of the one loaded becomes of that one,
-    // wherever it is by then: 0 it goes on and leaves the cache, 1 the system message, 2 only a checkpoint of it is used, 3 it was the oldest
+    // wherever it is by then: 0 it goes on and leaves the cache, 1 the system message, 2 only a checkpoint of it is used, 3 it was the oldest. It is known
+    // here by weak references alone: whoever loads it has to hold it, all of it, for it may be the one that goes
     for (const int kind : {0, 1, 2, 3}) {
         anew();
         read(other(6)), read(other(7)), read(chat(4, 100)), s.park();
-        const CachedConv old = parked[0], another = parked[1], mine = parked[kind == 1 ? 2 : 3];
-        parked = {old, mine};
+        const CachedConv old = parked[0], another = parked[1];
+        parked = {old, parked[kind == 1 ? 2 : 3]};
+        std::vector<std::weak_ptr<Engine::SeqState>> mine{parked[1].kv};
+        mine.insert(mine.end(), parked[1].ckpts.begin(), parked[1].ckpts.end());
         if (kind == 3) std::swap(parked[0], parked[1]);
-        e.on_pool_short = [&](int, int) { parked.push_back(another), parked.erase(parked.begin()); };
+        e.on_pool_short = [&](int, int) {
+            parked.push_back(another), parked.erase(parked.begin());
+            for (const auto& state : mine) check(!state.expired(), "nobody holds what is being loaded, kind " + std::to_string(kind));
+        };
         const bool whole = kind == 0 || kind == 3;
         check(read(whole ? chat(4, 200) : chat(5, 100)) == (whole ? MESSAGE + 100 : MESSAGE), "it is loaded, kind " + std::to_string(kind));
         e.on_pool_short = nullptr;
         check(parked.size() == (kind ? 2 : 1) && parked.back().kv == another.kv && parked.back().used == another.used,
               "the other lane's stays as it is, kind " + std::to_string(kind));
-        if (kind == 1) check(parked[0].kv == mine.kv && parked[0].used > another.used, "the system message was the last one used");
-        if (kind == 2) check(parked[0].kv == mine.kv && !parked[0].used, "it is the first to go");
+        if (kind == 1) check(parked[0].kv == mine[0].lock() && parked[0].used > another.used, "the system message was the last one used");
+        if (kind == 2) check(parked[0].kv == mine[0].lock() && !parked[0].used, "it is the first to go");
         if (kind == 3) check(parked[0].kv == old.kv && parked[0].used == old.used, "it is gone already, and nothing for it");
     }
     // reads that are stopped, one after another: each parks what the one before it left
