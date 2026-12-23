@@ -16,7 +16,12 @@ struct ExpertKinds {
 // experts_split for such a layer: the same jobs, rows of x, h between the products and outputs. gu.ep[e]: where expert e's slot begins
 // (iq::slot), dn.ep[e]: its down units, the D-blocks behind them (null: a cold expert's, no work). fb0: the card's first FF block.
 // The terms are iq_units.hpp's; a row's bits do not depend on T, on the other rows of its job or on the jobs beside it.
+// Gate and up in IQ2_XXS, IQ2_XS, IQ2_S or IQ3_XXS, down in IQ2_XXS, IQ3_XXS or IQ3_S, or either in MXFP4: what UD-Q2_K_XL has, others are
+// refused by name. way (the same bits in all): IQ_ONCE, the i-quants' weights are loaded so that the L2 gives up their lines first; IQ_WORDS, the
+// signs from tables of whole words, for comparison (ds41_iq.cuh)
 void experts_iq(ExpertKinds kinds, const MxExperts& gu, const MxExperts& dn, int fb0, int ffs, const Job* jobs, const int* njobs, int njobs_cap, int picks,
-                const int8_t* xq, const float* xd, const float* topw, float lim, float* gu_f32, void* hq, float* part, int ps, int T, cudaStream_t st);
+                const int8_t* xq, const float* xd, const float* topw, float lim, float* gu_f32, void* hq, float* part, int ps, int T, cudaStream_t st,
+                int way = 0);
+constexpr int IQ_ONCE = 1, IQ_WORDS = 2;
 
 }  // namespace fnx::ds41

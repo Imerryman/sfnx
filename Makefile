@@ -168,6 +168,13 @@ DS41_GOALS += bin/ds41_mxs_test
 bin/ds41_mxs_test: build/tool_ds41_mxs_test.o build/ds41_kernels.o build/ds41_model.o build/gguf.o
 	@mkdir -p bin
 	$(NVCC) $(NVFLAGS) -o $@ $^
+# the experts in UD-Q2_K_XL's i-quants against sums on the host, and their speed beside MXFP4's (one card, no model file)
+DS41_BIN += bin/ds41_iq_test
+DS41_GOALS += bin/ds41_iq_test
+build/tool_ds41_iq_test.o: NVFLAGS += -Xcompiler -fopenmp
+bin/ds41_iq_test: build/tool_ds41_iq_test.o build/ds41_iq_kernels.o build/ds41_kernels.o build/ds41_model.o build/gguf.o
+	@mkdir -p bin
+	$(NVCC) $(NVFLAGS) -o $@ $^ -l:libgomp.a -ldl -lpthread
 # the bulk read's kernels against sums on the host, the CPU arena's experts among them (one card, no model file)
 DS41_BIN += bin/ds41_bulk_test
 DS41_GOALS += bin/ds41_bulk_test
