@@ -351,17 +351,22 @@ def t_turn(e):
         yield f"turn/{n}", dict(ttft_ms=r["ttft_ms"], prompt_ms=r["prompt_ms"], read=r["prompt"] - r["reused"], reused=r["reused"]), [r["tokens"]]
 
 
-def t_reads(e):
+def t_reads(e, sizes=(16, 48, 100, 200, 400, 800) * 3):
     """The same by how much a turn adds, 16 to 800 tokens (a coding agent's median is about 200): what each waits for its first
     token, and the read's part of it."""
     ids = cut(20000, 500, "long114")
     r = e.solo(ids, 40, ckpt=1)
     text = prompt("long164")
-    for k, n in enumerate((16, 48, 100, 200, 400, 800) * 3):
+    for k, n in enumerate(sizes):
         said = r["tokens"] if r["tokens"][-1] == TAIL[0] else r["tokens"] + TAIL[:1]
         ids = ids + said + TAIL[1:2] + USER + text[20000 + 1000 * k:][:n] + TAIL
         r = e.solo(ids, 16, ckpt=1)
         yield f"reads/{n}", dict(ttft_ms=r["ttft_ms"], prompt_ms=r["prompt_ms"], read=r["prompt"] - r["reused"]), [r["tokens"]]
+
+
+def t_longer(e):
+    """And 1,000 to 14,000 tokens: a file read, a long log."""
+    yield from t_reads(e, (1000, 1400, 2000, 2800, 4000) * 3 + (8000, 14000) * 2)
 
 
 def t_swap(e):
