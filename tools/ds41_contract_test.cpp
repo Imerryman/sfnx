@@ -1487,6 +1487,9 @@ void copy_lists() {
     expect(fault({-1}, 3, 8) && fault({most + 1}, 3, 1 << 20), "a length that no window has");
     expect(fault({2, first, last}, 3, 1), "more than the ring holds");
     expect(fault({2, first, last + 1}, 3, 8) && fault({1, first - 1}, 3, 8), "an expert of another layer");
+    // what the card then copies by: nothing where the list was wrong, else as it was
+    std::vector<int> bad{-1, first}, good{2, first, last};
+    expect(take_copy_list(bad.data(), 3, 8) && bad[0] == 0 && !take_copy_list(good.data(), 3, 8) && good == std::vector<int>({2, first, last}), "a wrong list is an empty one from then on");
 }
 void host_threads() {
     const auto expect = [](bool ok, const char* what) { ++checks; if (!ok) failed(what); };

@@ -280,7 +280,7 @@ struct ColdStager {
     void stage(int k, int l) {
         Card& c = *cards[size_t(k)];
         const int n = c.list[0];
-        if (const char* fault = copy_list_fault(c.list, l, c.entries)) {
+        if (const char* fault = take_copy_list(c.list, l, c.entries)) {
             std::fprintf(stderr, "ds41 ring card %d layer %d: %s (%d listed, room for %d)\n", k, l, fault, n, c.entries);
             const char* none = nullptr;
             copy_fault.compare_exchange_strong(none, fault);
@@ -326,6 +326,7 @@ void stage_misses(Runtime& r, int k, int l, const int* list, const char** host_g
     auto& c = *r.stager->cards.at(size_t(k)); auto st = (cudaStream_t)stv;
     check(cudaMemcpyAsync(c.list, list, (MAXT * TOPK + 1) * sizeof(int), cudaMemcpyDeviceToHost, st), "ds41 ring list");
     check(cudaLaunchHostFunc(st, ColdStager::host_step, &c.args[l]), "ds41 ring host step");
+    check(cudaMemcpyAsync(const_cast<int*>(list), c.list, sizeof(int), cudaMemcpyHostToDevice, st), "ds41 ring list length");   // (none, where the step found a fault)
     check(cudaMemcpyAsync((void*)(host_gu + size_t(l) * NEXP), c.tab_gu + size_t(l) * NEXP, NEXP * sizeof(char*), cudaMemcpyHostToDevice, st), "ds41 ring table gu");
     check(cudaMemcpyAsync((void*)(host_dn + size_t(l) * NEXP), c.tab_dn + size_t(l) * NEXP, NEXP * sizeof(char*), cudaMemcpyHostToDevice, st), "ds41 ring table down");
 }
