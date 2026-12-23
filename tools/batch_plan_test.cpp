@@ -15,6 +15,7 @@
 #include "../src/batch_plan.hpp"
 #include "../src/session_stops.hpp"
 #include "serve_clone.hpp"
+#include "serve_sched.hpp"
 #include "serve_pages.hpp"
 
 namespace {
@@ -299,12 +300,28 @@ int draft_modes() {
     return fails;
 }
 
+// Two windows that begin together (tools/serve_sched.hpp): the server fits each group's rows before it launches them, so both have to cut the lanes alike.
+static int groups_together() {
+    int fails = 0;
+    for (int n = 1; n <= 6; ++n) {
+        std::vector<int> lanes, got;
+        for (int i = 0; i < n; ++i) lanes.push_back(10 + i);
+        const auto groups = sfnx::two_groups(lanes);
+        std::vector<std::vector<int>> launched;
+        sfnx::ServeSched<int> pipe;
+        pipe.start(lanes, [&](const std::vector<int>& g) { launched.push_back(g); return int(launched.size()); });
+        for (const auto& g : groups) got.insert(got.end(), g.begin(), g.end());
+        if (groups != launched || got != lanes || groups.size() != size_t(n > 1 ? 2 : 1) || groups[0].size() != size_t(n + 1) / 2) std::printf("FAIL two groups of %d lanes\n", n), ++fails;
+    }
+    return fails;
+}
+
 int main() {
     verify_profile();
     std::mt19937_64 rng(12345);
     std::uniform_real_distribution<double> u(0.0, 1.0);
     const fnx::RowCost c;
-    int fails = draft_modes(), cases = 7;
+    int fails = draft_modes() + groups_together(), cases = 7 + 6;
     for (int it = 0; it < 4000; ++it) {
         const int n = 1 + (int) (rng() % 6);
         std::vector<fnx::RowOffer> L((size_t) n);
