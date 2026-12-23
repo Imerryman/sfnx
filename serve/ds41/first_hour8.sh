@@ -26,6 +26,7 @@
 #                                                          new exercise begins
 #   first_hour8.sh picks BUILD8 CUT                        the experts one and two agents and the captured sessions pick, for a better placement (20 min; its speed does not count)
 #
+# CARDS_N=6: the later steps (turns, arms, room with ROOM=positions, candidate, serve, poly) on the six cards of before, cut 27, the drafter on card 0.
 # cards: eight V100s, on each socket two of 32 GB and two of 16; all of a card's memory behind BAR1, ECC on and nothing counted, no page waiting to
 # be retired, x16, nobody on them, 60 C at most; every pair of a socket peers both ways. NEW are the ones KNOWN does not name. ACCEPT: the program of
 # the acceptance test of 2026-12-14 (.scratch/v100-acceptance-2026-12-14/accept). BUILD8: a tree built with FNX_NCARD=8, newer than 63551e71 (its bulk
@@ -35,7 +36,8 @@
 set -uo pipefail
 : "${BASE:=$HOME/sfnx-test/ds41-bench}" "${LOCK:=$HOME/sfnx-test/gpu-test.lock}" "${IMAGE:=sfnx-run:cuda12.9.1}"
 : "${KNOWN:=GPU-43f1e0fb GPU-0b2d9c3f GPU-4c8e6579 GPU-178008ec GPU-61006ddf GPU-ec250723}"
-here=$(dirname "$(realpath "$0")") bad=0
+here=$(dirname "$(realpath "$0")") bad=0 N=${CARDS_N:-8}; [[ $N == 6 || $N == 8 ]] || { echo "CARDS_N: 6 or 8"; exit 2; }
+: "${POOL:=$(( N == 8 ? 786432 : 524288 ))}"
 no() { echo "NOT AS IT SHOULD BE: $*"; bad=1; }
 q() { nvidia-smi --query-gpu="$1" --format=csv,noheader,nounits "${@:2}"; }
 
@@ -89,9 +91,9 @@ accept() {   # under the lock, a card at a time (a card that fails is named, the
 }
 
 held() {   # held NAME BUILD LIMIT WORK.sh CUT VAR=...      the drafter on card 4, the second stage's first: no window runs beside it there
-    source "$BASE/cards8.env"; export CARDS BASE
+    export BASE; if (( N == 8 )); then source "$BASE/cards8.env"; export CARDS; fi   # (six: hold.sh knows them)
     [[ $4 == std_agents.sh || $4 == candidate.sh ]] && ! grep -q '"giveway_new_tokens": *true' "$2/serve/sfnx-ds41.json" && echo "note: this build's serve/sfnx-ds41.json has no giveway_new_tokens: a turn waits for the whole of another session's long read"
-    flock -w 7200 "$LOCK" "$here/hold.sh" "$1" "$2" "$3" "$here/$4" "FNX_STAGES=0-3:0-$5,4-7:$5-40" "FNX_DSPARK_DEVICE=${DRAFTER:-4}" "${@:6}"
+    flock -w 7200 "$LOCK" "$here/hold.sh" "$1" "$2" "$3" "$here/$4" "FNX_STAGES=0-3:0-$5,4-$((N - 1)):$5-40" "FNX_DSPARK_DEVICE=${DRAFTER:-$(( N == 8 ? 4 : 0 ))}" "${@:6}"
 }
 
 served="FNX_DS41_BUSY=1 FNX_BATCH_TRACE=1 FNX_DS41_SERVER_SLOTS=1 FNX_DS41_FETCH=1 FNX_DS41_NEXT_FIRST=1" fast="FNX_DS41_DRAFT_FAST=2 FNX_DS41_BULK_SHARED=2048"
@@ -106,7 +108,7 @@ profile() {   # profile FROM -> how: a run's settings, set: what goes into SET, 
 }
 turns() {   # turns BUILD CUT [VAR=...]
     profile 1024
-    held "turns8-$2" "$1" 1500 std_agents.sh "$2" "LABEL=cut$2" "PHASES=open-a one-a open-b returns1 two" "ARGS=--turns 25" POOL=786432 "${how[@]}" "SET=$set" "${@:3}"
+    held "turns$N-$2" "$1" 1500 std_agents.sh "$2" "LABEL=cut$2" "PHASES=open-a one-a open-b returns1 two" "ARGS=--turns 25" POOL="$POOL" "${how[@]}" "SET=$set" "${@:3}"
 }
 
 judge() { (cd "$here" && PYTHONDONTWRITEBYTECODE=1 python3 agent_arms.py "$@"); }   # LABEL=RUN[,RUN]...: turns an hour at equal work against the first; 7: not decided
@@ -118,19 +120,20 @@ arms() {   # arms BUILD CUT [VAR=...]
     local arm runs phases="PHASES=open-a open-b returns1 two beside returns2 three"
     one_arm() {
         profile "$1"
-        held "arm8-$1" "$2" 1600 std_agents.sh "$3" "LABEL=$1" "$phases" "ARGS=--turns 25" POOL=786432 "${how[@]}" "SET=$set" "${@:4}"
+        held "arm$N-$1" "$2" 1600 std_agents.sh "$3" "LABEL=$1" "$phases" "ARGS=--turns 25" POOL="$POOL" "${how[@]}" "SET=$set" "${@:4}"
     }
     for arm in plain 256 1024; do one_arm "$arm" "$@" || return; done
-    mapfile -t runs < <(newest "arm8-*" 3); beside "${runs[@]}"
+    mapfile -t runs < <(newest "arm$N-*" 3); beside "${runs[@]}"
     judge "plain=${runs[0]}" "256=${runs[1]}" "1024=${runs[2]}"; (( $? == 7 )) || return 0
     echo "not decided: plain once more"; one_arm plain "$@" || return
-    mapfile -t runs < <(newest "arm8-*" 4); beside "${runs[@]}"; judge "plain=${runs[0]},${runs[3]}" "256=${runs[1]}" "1024=${runs[2]}"; return 0
+    mapfile -t runs < <(newest "arm$N-*" 4); beside "${runs[@]}"; judge "plain=${runs[0]},${runs[3]}" "256=${runs[1]}" "1024=${runs[2]}"; return 0
 }
 
 room() {   # room BUILD CUT [VAR=...]; FROM: the profile
     profile "${FROM:-1024}"
-    held room8 "$1" 1800 std_agents.sh "$2" LABEL=room "PHASES=open-a open-b open-c open-d four open-e open-f six" "ARGS=--turns 8" POOL=983040 "${how[@]}" "SET=$set" "${@:3}" || return
-    local r e; r=$(newest room8 1); e=$r/room.engine.log
+    local phases="open-a open-b open-c open-d four open-e open-f six" pool=983040 r e; (( N == 8 )) || { phases="open-a open-b open-c open-d four"; pool=${ROOM:?six cards: how many positions}; }
+    held "room$N" "$1" 1800 std_agents.sh "$2" LABEL=room "PHASES=$phases" "ARGS=--turns 8" "POOL=$pool" "${how[@]}" "SET=$set" "${@:3}" || return
+    r=$(newest "room$N" 1); e=$r/room.engine.log
     beside "$r"
     echo "pages of 512: $(grep -oE 'K/V pool \([a-z0-9]+\) [0-9]+ positions free' "$e" | head -1) after the load; fewest free where it says so: $(grep -oE '[0-9]+ pages free' "$e" | sort -n | head -1 || true)"
     echo "parked because the pool was short: $(grep -c 'K/V pool short .* parked' "$e"); paused because it was full: $(grep -c 'K/V pool full' "$e"); waits for a page: $(grep -c 'waits for a page' "$e"); parked because a lane was wanted: $(grep -c 'conversation cache: parked' "$e"); admissions refused: $(grep -c 'the engine refused slot' "$r/room.server.log")"
@@ -153,20 +156,20 @@ case ${1:-} in
     load) held load8 "$2" 900 load8.sh "${3:-22}" "${@:4}";;
     cuts) list=("${@:3}"); (( ${#list[@]} )) || list=(22 20 20 22)
         for cut in "${list[@]}"; do turns "$2" "$cut" || exit; done
-        source "$BASE/cards8.env"; mapfile -t runs < <(newest "turns8-*" "${#list[@]}"); beside "${runs[@]}"
+        mapfile -t runs < <(newest "turns$N-*" "${#list[@]}"); beside "${runs[@]}"
         declare -A of; for k in "${!list[@]}"; do of[${list[k]}]+=",${runs[k]}"; done; sides=(); for cut in $(printf '%s\n' "${list[@]}" | awk '!s[$0]++'); do sides+=("cut$cut=${of[$cut]#,}"); done
         judge --phases one-a,two "${sides[@]}";;
     writers) held "writers8-$3" "$2" 1000 writers8.sh "$3";;
     turns) turns "${@:2}";;
-    candidate) profile "${FROM:-1024}"; held "candidate8-${3:-22}" "$2" 3000 candidate.sh "${3:-22}" LABEL=eight "POOL=${POOL:-786432}" "${clean[@]}" "${@:4}";;
+    candidate) profile "${FROM:-1024}"; held "candidate$N-${3:-22}" "$2" 3000 candidate.sh "${3:-22}" LABEL=eight "POOL=$POOL" "${clean[@]}" "${@:4}";;
     arms) arms "${@:2}";;
     room) room "${@:2}";;
     serve) profile "${FROM:-1024}"
-        SIDE="$here/relay.py" YIELD='' held serve8 "$2" "$((60 * ${MINUTES:-90} + 1500))" polyglot.sh "$3" "STEP_LIMIT=$((60 * ${MINUTES:-90} + 600))" "${how[@]}" "SET=${set:+$set }FNX_DS41_POOL_POSITIONS=${POOL:-786432}" "${@:4}";;
+        SIDE="$here/relay.py" YIELD='' held "serve$N" "$2" "$((60 * ${MINUTES:-90} + 1500))" polyglot.sh "$3" "STEP_LIMIT=$((60 * ${MINUTES:-90} + 600))" "${how[@]}" "SET=${set:+$set }FNX_DS41_POOL_POSITIONS=$POOL" "${@:4}";;
     poly) profile "${FROM:-1024}"; : "${POLY_RUNS:?which runs: NAME:EFFORT:MOST or NAME:EFFORT::OTHER}"; export POLY_RUNS WORKERS=${WORKERS:-2} RESTARTS=${RESTARTS:-3} MINUTES=${MINUTES:-120}
-        SIDE="$here/polyglot_side.sh" YIELD='' held poly-8 "$2" "$((60 * MINUTES + 2700))" polyglot.sh "$3" "STEP_LIMIT=$((60 * MINUTES + 1800))" FNX_DS41_ADMISSION_TIMING=1 "${how[@]}" "SET=${set:+$set }FNX_DS41_POOL_POSITIONS=${POOL:-786432}" "${@:4}";;
+        SIDE="$here/polyglot_side.sh" YIELD='' held "poly-$N" "$2" "$((60 * MINUTES + 2700))" polyglot.sh "$3" "STEP_LIMIT=$((60 * MINUTES + 1800))" FNX_DS41_ADMISSION_TIMING=1 "${how[@]}" "SET=${set:+$set }FNX_DS41_POOL_POSITIONS=$POOL" "${@:4}";;
     placement) placement "${@:2}";;
-    picks) profile "${FROM:-1024}"; held picks8 "$2" 2400 candidate.sh "${3:-22}" LABEL=picks "POOL=${POOL:-786432}" "PHASES=open-a one-a open-b one-b two" FNX_DS41_ROUTE_LOG=/out/routes.txt "${clean[@]}" "${@:4}" \
+    picks) profile "${FROM:-1024}"; held picks8 "$2" 2400 candidate.sh "${3:-22}" LABEL=picks "POOL=$POOL" "PHASES=open-a one-a open-b one-b two" FNX_DS41_ROUTE_LOG=/out/routes.txt "${clean[@]}" "${@:4}" \
             && bash "$here/squeeze_log.sh" "$(ls -td "$BASE"/runs/*-picks8 | head -1)/routes.txt";;
     *) sed -n '2,/^set -uo/p' "$0" | grep "^#"; exit 2;;
 esac
