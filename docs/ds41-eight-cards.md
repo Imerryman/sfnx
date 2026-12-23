@@ -138,8 +138,9 @@ Sharing from 256 tokens throughout. Two and three agents are the arm above (786,
 to 13.2 s. The stages even compute a little less, and nvidia-smi sees the cards in use 70 to 73% of the time with four to six agents, 77 to 80% with two and three.
 
 **The reads stand in line.** Somebody's prompt is being read 54 to 63% of the time with four to six agents, 22 to 25% with two and three. A read of under 256 tokens takes 0.3 s, but waits 0.2 s before it with two agents, 1.2 with
-four and 3.0 with six. A short read keeps one stage busy at a time, so the stages wait for each other more the more agents there are. What would help is the next read beginning in the first stage while the last one is in the second, or several
-waiting prompts read in one pass: they need many of the same experts from memory.
+four and 3.0 with six. A short read keeps one stage busy at a time, so the stages wait for each other more the more agents there are. What would help is the next read beginning in the first stage while the last one is in the second:
+of the 1.0 s that a request waits before its own read with four agents, 0.7 s go by while somebody else's is read (six: 1.3 of 2.6 s). Reading all waiting prompts in one pass would save only 13 to 18% of the reading time: 64% of the reads find
+nobody else waiting with four agents, 41% with six.
 
 **Room:** with 983,040 positions nobody was refused, parked or paused for want of pages, not even with six agents. That costs 25 experts on the cards (4,335 and 3,928).
 
