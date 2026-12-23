@@ -5,7 +5,8 @@
 # most: what is cut off starts over next time), and then writes OUT/side.done, which the served step waits for. GO=1: it begins when OUT/go is there.
 # An engine that dies is started again by the front end's next request, and aider asks again: a line in POLYGLOT/crashes.log each time (crash_note.py),
 # and after RESTARTS of them (3) the run ends. POLY_DIR: its folder (order.txt, model-settings.yml, polyglot_worker.py,
-# the caches of polyglot_caches.sh, the results). POLY_RUNS="NAME:EFFORT:MOST ...": one after the other on this load (ds41:high:); MOST: only the first so many.
+# the caches of polyglot_caches.sh, the results). POLY_RUNS="NAME:EFFORT:MOST ...": one after the other on this load (ds41:high:); MOST: only the first so many. POLY_COMMIT: BUILD's, for the
+# settings file; everything else that is written down beside a run: poly_record.py.
 set -uo pipefail
 here=$(dirname "$(realpath "$0")") out=$1 cname=$2 P=${POLY_DIR:-$HOME/sfnx-test/ds41-bench/polyglot}
 watch=''
@@ -14,6 +15,7 @@ trap 'docker kill ds41-polyglot > /dev/null 2>&1; [[ -n $watch ]] && kill $watch
 setsid nice -n 5 taskset -c "${POLY_CPUS:-35,71}" python3 "$here/poly_record.py" host "$out" "$cname" > "$out/record.log" 2>&1 < /dev/null &
 ( until [[ -e $out/routes.txt || -e $out/rc ]]; do sleep 5; done; [[ -e $out/routes.txt ]] && exec setsid taskset -c "${POLY_CPUS:-35,71}" bash "$here/squeeze_log.sh" "$out/routes.txt" ) > "$out/squeeze.log" 2>&1 < /dev/null &
 until compgen -G "$out/*.ready" > /dev/null && [[ -z ${GO:-} || -e $out/go ]]; do sleep 2; (( SECONDS < 60 )) || docker inspect "$cname" > /dev/null 2>&1 || exit 1; done
+python3 "$here/poly_record.py" settings "$out" "$P" || true
 end=$((SECONDS + 60 * ${MINUTES:-60})); rm -f "$P/stop"
 ( crashes=0
   while [[ ! -e $P/stop ]]; do

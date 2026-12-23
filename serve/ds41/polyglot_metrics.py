@@ -81,6 +81,24 @@ def asked(ex):   # what Aider asked for, in order, by its own history: for the r
     return e
 
 
+def pieces(log):
+    """A stream that is left alone goes on by itself on the engine's solo path, and back into a slot when company comes: each time stopped and begun anew where it was, with its draft count.
+    The server's record has only the last piece's; the engine's log has them all. Chains of pieces, first ones first."""
+    found, open_ = [], {}
+    for l in log.splitlines():
+        if m := re.match(r"sfnx: slot (\d+) \(lane \d+\) admitted: prompt (\d+) = (\d+) reused \+ (\d+) read in (\d+) ms", l): open_[m[1]] = dict(p=int(m[2]), read=int(m[4]), solo=False)
+        elif m := re.match(r"sfnx: slot (\d+) done: (\d+) tokens in (\d+) ms \((\w+)\)(?:.*?drafts (\d+) of (\d+))?", l):
+            if x := open_.pop(m[1], None): found.append(dict(x, n=int(m[2]), ms=int(m[3]), how=m[4], kept=int(m[5] or 0), drafts=int(m[6] or 0), lookup=0))
+        elif m := re.match(r"sfnx: slot \d+: prompt (\d+) tokens = \d+ reused \+ (\d+) read in \d+ ms, (\d+) generated in (\d+) ms \([\d.]+ tok/s\), drafts (\d+) of (\d+), (\d+) rounds \((\d+) with lookup", l):
+            found.append(dict(p=int(m[1]), read=int(m[2]), solo=True, n=int(m[3]), ms=int(m[4]), how="", kept=int(m[5]), drafts=int(m[6]), lookup=int(m[8]), rounds=int(m[7])))
+    chains = []
+    for x in found:
+        more = lambda c: x["p"] - c[-1]["p"] - c[-1]["n"]   # (where the server ends the thinking it adds a sentence of its own, and that is read)
+        c = next((c for c in reversed(chains) if -2 <= more(c) <= 120 and x["read"] <= max(0, more(c)) + 3), None)
+        c.append(x) if c else chains.append([x])
+    return chains
+
+
 # --- the engine's log and the front end's, part by part
 requests, intervals = [], []
 for part in parts:
@@ -89,21 +107,20 @@ for part in parts:
     live, progress = defaultdict(list), defaultdict(list)
     for l in rows(rec / "live.jsonl"):
         for s in l.get("slots") or []: live[s[2]].append((l["t"], s[1], s[7] or 0))
+    since = min((v[0][0] for v in live.values()), default=float("inf"))   # what began before that has only the server's log, in whole seconds
     log = "\n".join(text(f) for f in sorted(part.glob("*.engine.log")))
-    solo = {(int(m[6]), int(m[7])): dict(rounds=int(m[8]), lookup_rounds=int(m[9]), round_ms=float(m[10])) for m in re.finditer(
-        r"slot (\d+): prompt (\d+) tokens = (\d+) reused \+ (\d+) read in \d+ ms, (\d+) generated in \d+ ms \([\d.]+ tok/s\), drafts (\d+) of (\d+), (\d+) rounds \((\d+) with lookup drafts, ([\d.]+) ms a round\)", log)}
-    cut_after = [m.start() for m in re.finditer("thinking budget reached", "\n".join(text(f) for f in sorted(part.glob("*.server.log"))))]
-    # the server's running count, for requests from before the recorder: tokens and seconds of one request only grow
+    chains = pieces(log)
+    # the server's running count, for requests from before the recorder: a request's tokens and seconds only grow, and by little from line to line
     track = []
     for l in "\n".join(text(f) for f in sorted(part.glob("*.server.log"))).splitlines():
-        if m := re.match(r"\[sfnx\] (?:thinking|answering): (\d+) of .*?, ([\d.]+) tok/s, (\d+) s", l):
-            n, s = int(m[1]), int(m[3])
-            mine = next((t for t in track if t["n"] <= n and 0 <= s - t["s"] <= 60 and n - t["n"] <= 60 * 130), None)
-            if mine: mine["gap"] = max(mine["gap"], s - mine["s"]); mine.update(n=n, s=s)
-            else: track.append(dict(n=n, s=s, gap=0))
+        if m := re.match(r"\[sfnx\] (?:thinking|answering): (\d+) of .*?, [\d.]+ tok/s, (\d+) s", l):
+            n, s = int(m[1]), int(m[2])
+            near = min((t for t in track if t[-1][0] <= n and 0 <= s - t[-1][1] <= 60), key=lambda t: (n - t[-1][0], s - t[-1][1]), default=None)
+            if near and n - near[-1][0] <= 130 * (s - near[-1][1] + 1): near.append((n, s))
+            else: track.append([(n, s)])
         elif m := re.match(r"\[sfnx\] done: (\d+) tokens in (\d+) s", l):
-            t = min(track, key=lambda t: abs(t["n"] - int(m[1])) + abs(t["s"] - int(m[2])), default=None)
-            if t: progress[int(m[1])].append(t["gap"]); track.remove(t)
+            t = min((t for t in track if t[-1][0] <= int(m[1])), key=lambda t: int(m[1]) - t[-1][0] + abs(int(m[2]) - t[-1][1]), default=None)
+            if t: progress[int(m[1])].append(t); track.remove(t)
     for r in rows(rec / "requests.jsonl"):
         x, e = texts.get(r["id"]) or {}, r.get("engine") or {}
         try: body = json.loads(x.get("input") or "{}")
@@ -114,8 +131,8 @@ for part in parts:
         if ex is None or r["state"] == "disconnected" and not messages[1:]: continue   # not Aider's
         n, answer = e.get("output_tokens"), count(x.get("output") or "")
         thought = None if n is None else max(0, n - answer - (1 if x.get("reasoning") else 0))
-        steps = [(t, g) for t, s, g in live.get(e.get("id")) or [] if s == "decoding"]
-        pauses, last = [], None
+        steps = [(t, g) for t, s, g in live.get(e.get("id")) or [] if s == "decoding"] if at > since else []
+        pauses, last, slow = [], None, (progress.get(n) or [[]])[-1]   # (slow: from the server's log, in whole seconds)
         for t, g in steps:
             if last and g > last[1]: pauses.append(t - last[0])
             if not last or g > last[1]: last = (t, g)
@@ -123,10 +140,16 @@ for part in parts:
                  prompt=e.get("prompt_tokens"), held=e.get("reused"), read=None if e.get("prompt_tokens") is None else e["prompt_tokens"] - (e.get("reused") or 0), read_s=r1((e.get("prompt_ms") or 0) / 1000, 2),
                  first_word_s=r1(r.get("first_token_s"), 2), tokens=n, thinking=thought, answer=None if n is None else n - thought, thinking_cut=thought is not None and thought >= 24570,
                  drafts=e.get("drafts_offered"), kept=e.get("drafts_accepted"), decode_s=r1((e.get("decode_ms") or 0) / 1000, 2), tok_s=e.get("decode_tok_s"), finish=e.get("finish") or r["state"],
-                 longest_pause_s=r1(max(pauses), 1) if len(pauses) > 2 else (progress.get(n) or [None])[-1])
-        d["windows"] = None if n is None or d["kept"] is None else n - d["kept"]
-        s = solo.get((d["kept"], d["drafts"]))
-        d.update(alone=bool(s), lookup_windows=s and s["lookup_rounds"], messages=len(messages), _m=[str(m.get("content")) for m in messages])
+                 longest_pause_s=r1(max(pauses), 1) if len(pauses) > 2 else max((b[1] - a[1] for a, b in zip(slow, slow[1:])), default=None))
+        d["write_s"] = None if d["end"] is None or d["first_word_s"] is None else r1(d["end"] - d["start"] - d["first_word_s"], 2)   # (decode_s: of its last piece only)
+        done_thinking = next((t for t, g in steps if thought and g >= thought), None)
+        by_log = next((s for k, s in slow if k >= thought), slow[-1][1]) if thought and slow else None
+        spent = 0 if not thought else done_thinking - (at + (d["first_word_s"] or 0)) if done_thinking else None if by_log is None else by_log - (d["first_word_s"] or 0)
+        d["thinking_s"] = None if spent is None or d["write_s"] is None else r1(min(max(0, spent), d["write_s"]))
+        c = next((c for c in chains if c[0]["p"] == d["prompt"] and n is not None and abs(sum(x["n"] for x in c) - n) <= 2 * len(c) + (120 if n > 24000 else 0)), None)
+        if c: chains.remove(c); d.update(drafts=sum(x["drafts"] for x in c), kept=sum(x["kept"] for x in c))
+        d.update(pieces=c and len(c), windows=c and sum(x.get("rounds") or x["n"] - x["kept"] for x in c), alone_tokens=c and sum(x["n"] for x in c if x["solo"]), alone_windows=c and sum(x["rounds"] for x in c if x["solo"]),
+                 alone_kept=c and sum(x["kept"] for x in c if x["solo"]), lookup_windows=c and sum(x["lookup"] for x in c), messages=len(messages), _m=[str(m.get("content")) for m in messages])
         requests.append(d)
     # stretches of the engine's own busy log, with what the cards showed meanwhile
     t0 = None

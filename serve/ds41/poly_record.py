@@ -6,6 +6,8 @@
     poly_record.py in DIR                  inside: DIR/live.jsonl, what every busy slot has read and written, once a second; DIR/requests.jsonl, every finished request as
                                            the server has it, once; DIR/texts.jsonl, its prompt, thinking and answer (the server forgets all but the last 100);
                                            DIR/log.jsonl, each new line of the engine's and the server's logs with the time it came
+    poly_record.py settings OUT POLYDIR    on the box: OUT/rec/settings.json, what the run was made with: POLY_COMMIT (from the caller: a build does not say), programs, model files
+                                           with their sizes, settings, sampling, client, exercises, cards, driver
 
 Reading only. It keeps to the core the tests run on."""
 import json, os, re, subprocess, sys, time, urllib.request
@@ -18,6 +20,7 @@ def inside(d):
     files = {f: open(d / f"{f}.jsonl", "a", buffering=1 << 16) for f in ("live", "requests", "texts", "log")}
     seen = {json.loads(l)["id"] for l in open(d / "requests.jsonl")} if (d / "requests.jsonl").stat().st_size else set()
     state = json.loads((d / "at.json").read_text()) if (d / "at.json").exists() else {}   # how far each log has been read
+    (d / "clock.json").write_text(json.dumps(dict(wall_minus_monotonic=round(time.time() - time.monotonic(), 3))))   # the engine's busy log goes by the other clock
     n, failed, last, late = 0, 0, None, not state   # (lines from before it started have no time: null)
     answered = False
     while failed < (60 if answered else 1800):   # (a minute without an answer: the server is gone; before its first one it loads)
@@ -93,6 +96,31 @@ def host(out, name):
             was, t0 = now, t
 
 
+def settings(out, poly):
+    say = lambda *a: subprocess.run(a, capture_output=True, text=True).stdout.strip()
+    read = lambda f: Path(f).read_text() if Path(f).exists() else ""
+    name, build, limit, given = (read(out / "args.txt").split("\n") + [""] * 4)[:4]
+    cfg = {f.name.split(".")[0]: json.loads(f.read_text()) for f in sorted(out.glob("*.config.json"))}
+    env = {k: v for f in sorted(out.glob("*.env")) for k, v in (l.split("=", 1) for l in f.read_text().splitlines() if "=" in l)}
+    flat = json.dumps([cfg, env])
+    models = {}
+    for f in sorted(set(re.findall(r"/mnt/[^\s\",]+\.gguf|/home/[^\s\",]*mtp[^\s\",]*", flat))):
+        shards = sorted(Path(f).parent.glob(re.sub(r"-\d{5}-of-", "-*-of-", Path(f).name))) if Path(f).is_file() else sorted(p for p in Path(f).rglob("*") if p.is_file())
+        for x in shards or [Path(f)]: models[str(x)] = x.stat().st_size if x.exists() else None
+    orders = [l for l in read(poly / "order.txt").splitlines() if l.strip()]
+    cards = [dict(zip(("index", "name", "memory_mib", "bus", "power_limit_w", "ecc", "driver"), l.split(", "))) for l in say("nvidia-smi", "--query-gpu=index,name,memory.total,pci.bus_id,power.limit,ecc.mode.current,driver_version", "--format=csv,noheader,nounits").splitlines()]
+    r = dict(run=out.name, name=name, build=Path(build).name, commit=os.environ.get("POLY_COMMIT"), given=given, limit_s=limit,
+             programs={l.split()[1]: l.split()[0] for l in read(out / "bin.sha256").splitlines() if re.search(r"bin/sfnx\w*$", l)}, model_files=models, settings=env, config=cfg,
+             client=dict(image="aider-polyglot:5dc9490", image_id=say("docker", "inspect", "-f", "{{.Id}}", "aider-polyglot:5dc9490"), aider_commit="5dc9490", edit_format="diff", tries=2, test_limit_s=180, tests_at_once=2,
+                         test_cpus=os.environ.get("POLY_CPUS", "35,71"), workers=os.environ.get("WORKERS"), runs=os.environ.get("POLY_RUNS", "ds41:high:"), model_settings=read(poly / "model-settings.yml")),
+             exercises=dict(count=len(orders), order_sha256=say("sha256sum", str(poly / "order.txt")).split(" ")[0], order=orders),
+             box=dict(cards=[c for c in cards if "V100" in c["name"]], cpu=re.search(r"model name\s*: (.*)", read("/proc/cpuinfo"))[1], threads=os.cpu_count(), ram_mib=int(re.search(r"MemTotal:\s+(\d+)", read("/proc/meminfo"))[1]) >> 10,
+                      kernel=os.uname().release, docker=say("docker", "version", "-f", "{{.Server.Version}}"), engine_image=say("docker", "inspect", "-f", "{{.Id}}", "sfnx-run:cuda12.9.1")), written=time.strftime("%F %T", time.gmtime()))
+    (out / "rec").mkdir(exist_ok=True)
+    (out / "rec/settings.json").write_text(json.dumps(r, indent=1).replace(str(Path.home()), "~"))
+
+
 if __name__ == "__main__":
     if sys.argv[1] == "in": inside(Path(sys.argv[2]))
+    elif sys.argv[1] == "settings": settings(Path(sys.argv[2]).resolve(), Path(sys.argv[3]).resolve())
     else: host(Path(sys.argv[2]).resolve(), sys.argv[3])
