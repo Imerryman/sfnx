@@ -1228,7 +1228,8 @@ void bulk_flow() {
                     FlowCards cards(n, ways, late, ++seed);
                     int asked = 0;
                     cards.work.go_on = [&] { return ++asked != 2 * stop; };
-                    expect(run(cards) == stop && !cards.wrong && cards.reports == stop - 1, "a bulk read stopped between two chunks");
+                    // (its last chunk may have been told of while it was still to go on)
+                    expect(run(cards) == stop && !cards.wrong && (cards.reports == stop - 1 || cards.reports == stop), "a bulk read stopped between two chunks");
                 }
                 {   // others at the cards meanwhile; and when they fail the read is finished first
                     FlowCards cards(n, ways, late, ++seed);
