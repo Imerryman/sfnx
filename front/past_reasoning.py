@@ -45,7 +45,7 @@ def has_reasoning(m: dict) -> bool:
 
 
 class Recent:
-    """The last `most` things added, for good memory of what a long run would otherwise pile up."""
+    """The last `most` things added: a memory with an end, however long the server runs."""
 
     def __init__(self, most: int):
         self.most, self.kept, self.lock = most, OrderedDict(), threading.Lock()

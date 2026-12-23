@@ -25,6 +25,7 @@ import threading
 import unittest
 import urllib.request
 from pathlib import Path
+from unittest import mock
 
 from front.engine_limits import ENGINE_IDS
 from front.frontend import (D_CALLS, D_CALLS_END, D_INVOKE, D_INVOKE_END, D_PARAM, D_PARAM_END, DS41, ChatTemplate,
@@ -167,6 +168,8 @@ class Prompts(Bounded):
     def setUpClass(cls):
         cls.tok, cls.template = pack()
         cls.svc = Service(MockEngine(cls.tok, "ok", end_token=EOS), cls.tok, cls.template)
+        with mock.patch.dict("os.environ", FNX_DS41_PROMPT_KEPT="1"):
+            cls.kept = Service(MockEngine(cls.tok, "ok", end_token=EOS), cls.tok, cls.template)
 
     def convert(self, api, req):
         return openai_to_messages(req, minimal=DS41.minimal) if api == "openai" else \
@@ -181,10 +184,26 @@ class Prompts(Bounded):
         cases = fixture("ds41_renders.json")["cases"]
         self.assertGreaterEqual(len(cases), 20)
         for name, case in cases.items():
-            with self.subTest(case=name):
-                ids = self.ids(case["api"], case["request"])
-                self.assertEqual(self.tok.decode(ids), case["prompt"])
-                self.assertEqual(ids, case["ids"])
+            for svc in (self.svc, self.kept):       # the template, and front/ds41_prompt.py where it can
+                with self.subTest(case=name, kept=svc is self.kept):
+                    ids = svc.encode_prompt(*self.convert(case["api"], case["request"]), store=False)
+                    self.assertEqual(self.tok.decode(ids), case["prompt"])
+                    self.assertEqual(ids, case["ids"])
+
+    def test_markup_inside_a_reasoning_is_text(self):
+        """The ids are the model's own tokenizer's (the fixture), not this repository's marks compared with themselves: every
+        marker the template wrote is a token, once each, and none of the reasoning's."""
+        case = fixture("ds41_renders.json")["cases"]["markers_in_reasoning_are_text"]
+        thought = case["request"]["messages"][2]["reasoning_content"]
+        for tag in ("</think>", "<think>", "｜DSML｜", "<｜User｜>", "<｜Assistant｜>", EOS):
+            self.assertIn(tag, thought)
+        # what the template writes: two questions and a result, a reply's opening behind each, two replies' ends; the tools'
+        # instructions have two <think>, two </think> and nine DSML marks of their own, the call eight
+        self.assertEqual([case["ids"].count(i) for i in (128803, 128804, 1)], [3, 3, 2])
+        self.assertEqual([case["ids"].count(i) for i in (128821, 128822, 128825)], [3 + 2, 2 + 2, 8 + 9])
+        for svc in (self.svc, self.kept):
+            self.assertEqual(svc.encode_prompt(*self.convert("openai", case["request"]), store=False), case["ids"])
+        self.assertIsNotNone(self.kept.written(*self.convert("openai", case["request"])[:2], {}, False))   # (the kept writer's own)
 
     def test_the_golden_prompts_cover_the_brief(self):
         prompts = {k: c["prompt"] for k, c in fixture("ds41_renders.json")["cases"].items()}

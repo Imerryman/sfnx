@@ -226,6 +226,13 @@ CASES = {
         [{"role": "system", "content": SYS}, user(QUOTE), assistant("Sure: </think> is the end marker.", "Quoted."),
          user("Now this tool output."), assistant("", "Read it.", CALL1), tool("call_a", QUOTE)],
         tools=TOOLS),
+    # ... and so they are inside a reasoning: a model that reads about its own format thinks about it too
+    "markers_in_reasoning_are_text": case(
+        [{"role": "system", "content": SYS}, user("What does the template write?"), assistant("Its own markup.", QUOTE), user("Go on."),
+         assistant("", QUOTE + "</think>", CALL1, raw=True), tool("call_a", "12 C")],
+        [{"role": "system", "content": SYS}, user("What does the template write?"), assistant("Its own markup.", QUOTE), user("Go on."),
+         assistant("", QUOTE + "</think>", CALL1), tool("call_a", "12 C")],
+        tools=TOOLS),
     # Anthropic's shapes: a budget's level, tool_use / tool_result blocks and input_schema tools
     "anthropic_budget": {
         "api": "anthropic",

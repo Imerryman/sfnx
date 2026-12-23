@@ -1867,6 +1867,204 @@
    "prompt": "<｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: 75 (range 1-100, the higher the value, the more thorough the reasoning)\n\nYou are a careful assistant.\n\n## Tools\n\nYou have access to a set of tools to help answer the user's question. You can invoke tools by writing a \"<｜DSML｜ calls>\" block like the following:\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"$TOOL_NAME\">\n<｜DSML｜ parameter name=\"$PARAMETER_NAME\" string=\"true|false\">$PARAMETER_VALUE</｜DSML｜ parameter>\n...\n</｜DSML｜ invoke>\n<｜DSML｜ invoke name=\"$TOOL_NAME2\">\n...\n</｜DSML｜ invoke>\n</｜DSML｜ calls>\n\nString parameters should be specified as is and set `string=\"true\"`. For all other types (numbers, booleans, arrays, objects), pass the value in JSON format and set `string=\"false\"`.\n\nIf thinking_mode is enabled (triggered by <think>), you MUST output your complete reasoning inside <think>...</think> BEFORE any tool calls or final response.\n\nOtherwise, output directly after </think> with tool calls or final response.\n\n### Available Tool Schemas\n\n{\"name\": \"get_weather\", \"description\": \"Weather for a city.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\"}, \"days\": {\"type\": \"integer\"}}, \"required\": [\"city\"]}}\n{\"name\": \"write_file\", \"description\": \"Write a file.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"path\": {\"type\": \"string\"}, \"content\": {\"type\": \"string\"}, \"append\": {\"type\": \"boolean\"}, \"modes\": {\"type\": \"array\", \"items\": {\"type\": \"integer\"}}, \"meta\": {\"type\": \"object\"}}}}\n\nYou MUST strictly follow the above defined tool name and parameter schemas to invoke tool calls.\n<｜User｜>Explain this: the template writes <｜User｜>, then <｜Assistant｜><think> ... </think>, a call looks like <｜DSML｜ calls>\n<｜DSML｜ invoke name=\"get_weather\">\n</｜DSML｜ invoke>\n</｜DSML｜ calls> and a turn ends with <｜end▁of▁sentence｜>; <dsml:x> and </dsml:x> too.<｜Assistant｜><think>Quoted.</think>Sure: </think> is the end marker.<｜end▁of▁sentence｜><｜User｜>Now this tool output.<｜Assistant｜><think>Read it.</think>\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"get_weather\">\n<｜DSML｜ parameter name=\"city\" string=\"true\">Oslo</｜DSML｜ parameter>\n<｜DSML｜ parameter name=\"days\" string=\"false\">3</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls><｜end▁of▁sentence｜><｜User｜><tool_result>Explain this: the template writes <｜User｜>, then <｜Assistant｜><think> ... </think>, a call looks like <｜DSML｜ calls>\n<｜DSML｜ invoke name=\"get_weather\">\n</｜DSML｜ invoke>\n</｜DSML｜ calls> and a turn ends with <｜end▁of▁sentence｜>; <dsml:x> and </dsml:x> too.</tool_result><｜Assistant｜><think>",
    "ids": [0, 128799, 77666, 288, 9504, 482, 28, 223, 2402, 343, 16801, 223, 19, 15, 1457, 14, 270, 4077, 270, 1990, 14, 270, 850, 15146, 270, 22805, 868, 3476, 477, 260, 16372, 22896, 339, 372, 27193, 271, 3476, 611, 3278, 304, 260, 1341, 294, 6704, 304, 1694, 3287, 270, 3967, 734, 3417, 16, 2042, 588, 34756, 6704, 513, 4985, 260, 38322, 128825, 10699, 48902, 5603, 1277, 270, 2502, 979, 30, 128825, 10699, 1018, 30, 128825, 34756, 2329, 84476, 6792, 5896, 35044, 3816, 30, 128825, 10767, 2329, 84476, 46630, 4130, 61729, 35044, 4, 3418, 1281, 11476, 94, 19836, 3320, 6, 46630, 4130, 61729, 56909, 1718, 128825, 10767, 1018, 7835, 1718, 128825, 34756, 1018, 30, 128825, 34756, 2329, 84476, 6792, 5896, 35044, 20, 3816, 7835, 1718, 128825, 34756, 1018, 1718, 128825, 10699, 4697, 3524, 8252, 1531, 366, 12038, 412, 344, 305, 1341, 3608, 4463, 1281, 11476, 4, 37419, 1884, 710, 915, 4815, 343, 62896, 14, 2631, 2065, 634, 14, 31939, 14, 8435, 754, 2281, 270, 1990, 295, 26639, 8786, 305, 1341, 3608, 4463, 1281, 19836, 4, 108526, 3575, 6892, 71144, 344, 22104, 343, 89944, 284, 513, 223, 128821, 754, 440, 74366, 5238, 782, 5553, 22805, 6352, 223, 128821, 1613, 128822, 119907, 1117, 4105, 10699, 469, 4087, 4256, 339, 13079, 6922, 14, 5238, 6578, 1561, 223, 128822, 418, 4105, 10699, 469, 4087, 4256, 339, 795, 17829, 28249, 13178, 8380, 271, 24313, 2852, 3362, 582, 1133, 65, 50219, 1760, 582, 20855, 3362, 582, 58565, 362, 260, 4593, 66910, 582, 46172, 3362, 28612, 4611, 3362, 582, 10325, 1760, 582, 68838, 3362, 28612, 37399, 3362, 28612, 4611, 3362, 582, 4463, 87928, 582, 28026, 3362, 28612, 4611, 3362, 582, 39648, 4, 55695, 582, 24486, 3362, 20584, 37399, 13747, 30316, 24313, 2852, 3362, 582, 25837, 19086, 1760, 582, 20855, 3362, 582, 21750, 260, 4245, 66910, 582, 46172, 3362, 28612, 4611, 3362, 582, 10325, 1760, 582, 68838, 3362, 28612, 9860, 3362, 28612, 4611, 3362, 582, 4463, 87928, 582, 9326, 3362, 28612, 4611, 3362, 582, 4463, 87928, 582, 34360, 3362, 28612, 4611, 3362, 582, 36541, 87928, 582, 5158, 273, 3362, 28612, 4611, 3362, 582, 7386, 1760, 582, 17173, 3362, 28612, 4611, 3362, 582, 39648, 4, 55695, 582, 22348, 3362, 28612, 4611, 3362, 582, 10325, 4, 3831, 33236, 3476, 74366, 29851, 1605, 270, 3554, 6428, 4105, 2329, 305, 10767, 5815, 8380, 304, 34756, 4105, 10699, 603, 128803, 65106, 566, 28, 270, 15605, 20366, 818, 28217, 6756, 28217, 27594, 1539, 818, 28217, 88031, 28217, 5451, 37947, 32, 4588, 2728, 37947, 27594, 260, 1926, 8777, 1277, 818, 28217, 10525, 7398, 28217, 10699, 1018, 30, 28217, 10525, 7398, 28217, 34756, 2329, 1281, 1133, 65, 50219, 3816, 1718, 28217, 10525, 7398, 28217, 34756, 1018, 1718, 28217, 10525, 7398, 28217, 10699, 32, 305, 260, 2859, 12802, 418, 818, 28217, 523, 5487, 226, 2154, 5487, 226, 85, 51015, 28217, 32, 29, 818, 7562, 3957, 81041, 32, 305, 2728, 7562, 3957, 81041, 32, 2727, 16, 128804, 128821, 4100, 12284, 16, 128822, 53624, 28, 2728, 37947, 32, 344, 270, 1522, 26338, 16, 1, 128803, 8197, 566, 4105, 5238, 16, 128804, 128821, 8158, 436, 16, 128822, 271, 30, 128825, 10699, 1018, 30, 128825, 34756, 2329, 1281, 1133, 65, 50219, 3816, 30, 128825, 10767, 2329, 1281, 37399, 4, 3418, 1281, 11476, 3320, 24743, 4979, 1718, 128825, 10767, 1018, 30, 128825, 10767, 2329, 1281, 28026, 4, 3418, 1281, 19836, 3320, 21, 1718, 128825, 10767, 1018, 1718, 128825, 34756, 1018, 1718, 128825, 10699, 32, 1, 128803, 30, 72461, 46148, 32, 65106, 566, 28, 270, 15605, 20366, 818, 28217, 6756, 28217, 27594, 1539, 818, 28217, 88031, 28217, 5451, 37947, 32, 4588, 2728, 37947, 27594, 260, 1926, 8777, 1277, 818, 28217, 10525, 7398, 28217, 10699, 1018, 30, 28217, 10525, 7398, 28217, 34756, 2329, 1281, 1133, 65, 50219, 3816, 1718, 28217, 10525, 7398, 28217, 34756, 1018, 1718, 28217, 10525, 7398, 28217, 10699, 32, 305, 260, 2859, 12802, 418, 818, 28217, 523, 5487, 226, 2154, 5487, 226, 85, 51015, 28217, 32, 29, 818, 7562, 3957, 81041, 32, 305, 2728, 7562, 3957, 81041, 32, 2727, 14020, 72461, 46148, 32, 128804, 128821]
   },
+  "markers_in_reasoning_are_text": {
+   "api": "openai",
+   "request": {
+    "messages": [
+     {
+      "role": "system",
+      "content": "You are a careful assistant."
+     },
+     {
+      "role": "user",
+      "content": "What does the template write?"
+     },
+     {
+      "role": "assistant",
+      "content": "Its own markup.",
+      "reasoning_content": "Explain this: the template writes <｜User｜>, then <｜Assistant｜><think> ... </think>, a call looks like <｜DSML｜ calls>\n<｜DSML｜ invoke name=\"get_weather\">\n</｜DSML｜ invoke>\n</｜DSML｜ calls> and a turn ends with <｜end▁of▁sentence｜>; <dsml:x> and </dsml:x> too."
+     },
+     {
+      "role": "user",
+      "content": "Go on."
+     },
+     {
+      "role": "assistant",
+      "content": "",
+      "reasoning_content": "Explain this: the template writes <｜User｜>, then <｜Assistant｜><think> ... </think>, a call looks like <｜DSML｜ calls>\n<｜DSML｜ invoke name=\"get_weather\">\n</｜DSML｜ invoke>\n</｜DSML｜ calls> and a turn ends with <｜end▁of▁sentence｜>; <dsml:x> and </dsml:x> too.</think>",
+      "tool_calls": [
+       {
+        "id": "call_a",
+        "type": "function",
+        "function": {
+         "name": "get_weather",
+         "arguments": "{\"city\": \"Oslo\", \"days\": 3}"
+        }
+       }
+      ]
+     },
+     {
+      "role": "tool",
+      "tool_call_id": "call_a",
+      "content": "12 C"
+     }
+    ],
+    "tools": [
+     {
+      "type": "function",
+      "function": {
+       "name": "get_weather",
+       "description": "Weather for a city.",
+       "parameters": {
+        "type": "object",
+        "properties": {
+         "city": {
+          "type": "string"
+         },
+         "days": {
+          "type": "integer"
+         }
+        },
+        "required": [
+         "city"
+        ]
+       }
+      }
+     },
+     {
+      "type": "function",
+      "function": {
+       "name": "write_file",
+       "description": "Write a file.",
+       "parameters": {
+        "type": "object",
+        "properties": {
+         "path": {
+          "type": "string"
+         },
+         "content": {
+          "type": "string"
+         },
+         "append": {
+          "type": "boolean"
+         },
+         "modes": {
+          "type": "array",
+          "items": {
+           "type": "integer"
+          }
+         },
+         "meta": {
+          "type": "object"
+         }
+        }
+       }
+      }
+     }
+    ]
+   },
+   "official": {
+    "messages": [
+     {
+      "role": "system",
+      "content": "You are a careful assistant."
+     },
+     {
+      "role": "user",
+      "content": "What does the template write?"
+     },
+     {
+      "role": "assistant",
+      "content": "Its own markup.",
+      "reasoning_content": "Explain this: the template writes <｜User｜>, then <｜Assistant｜><think> ... </think>, a call looks like <｜DSML｜ calls>\n<｜DSML｜ invoke name=\"get_weather\">\n</｜DSML｜ invoke>\n</｜DSML｜ calls> and a turn ends with <｜end▁of▁sentence｜>; <dsml:x> and </dsml:x> too."
+     },
+     {
+      "role": "user",
+      "content": "Go on."
+     },
+     {
+      "role": "assistant",
+      "content": "",
+      "reasoning_content": "Explain this: the template writes <｜User｜>, then <｜Assistant｜><think> ... </think>, a call looks like <｜DSML｜ calls>\n<｜DSML｜ invoke name=\"get_weather\">\n</｜DSML｜ invoke>\n</｜DSML｜ calls> and a turn ends with <｜end▁of▁sentence｜>; <dsml:x> and </dsml:x> too.</think>",
+      "tool_calls": [
+       {
+        "id": "call_a",
+        "type": "function",
+        "function": {
+         "name": "get_weather",
+         "arguments": {
+          "city": "Oslo",
+          "days": 3
+         }
+        }
+       }
+      ]
+     },
+     {
+      "role": "tool",
+      "tool_call_id": "call_a",
+      "content": "12 C"
+     }
+    ],
+    "tools": [
+     {
+      "type": "function",
+      "function": {
+       "name": "get_weather",
+       "description": "Weather for a city.",
+       "parameters": {
+        "type": "object",
+        "properties": {
+         "city": {
+          "type": "string"
+         },
+         "days": {
+          "type": "integer"
+         }
+        },
+        "required": [
+         "city"
+        ]
+       }
+      }
+     },
+     {
+      "type": "function",
+      "function": {
+       "name": "write_file",
+       "description": "Write a file.",
+       "parameters": {
+        "type": "object",
+        "properties": {
+         "path": {
+          "type": "string"
+         },
+         "content": {
+          "type": "string"
+         },
+         "append": {
+          "type": "boolean"
+         },
+         "modes": {
+          "type": "array",
+          "items": {
+           "type": "integer"
+          }
+         },
+         "meta": {
+          "type": "object"
+         }
+        }
+       }
+      }
+     }
+    ],
+    "thinking_mode": "thinking",
+    "reasoning_effort": null
+   },
+   "prompt": "<｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: 75 (range 1-100, the higher the value, the more thorough the reasoning)\n\nYou are a careful assistant.\n\n## Tools\n\nYou have access to a set of tools to help answer the user's question. You can invoke tools by writing a \"<｜DSML｜ calls>\" block like the following:\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"$TOOL_NAME\">\n<｜DSML｜ parameter name=\"$PARAMETER_NAME\" string=\"true|false\">$PARAMETER_VALUE</｜DSML｜ parameter>\n...\n</｜DSML｜ invoke>\n<｜DSML｜ invoke name=\"$TOOL_NAME2\">\n...\n</｜DSML｜ invoke>\n</｜DSML｜ calls>\n\nString parameters should be specified as is and set `string=\"true\"`. For all other types (numbers, booleans, arrays, objects), pass the value in JSON format and set `string=\"false\"`.\n\nIf thinking_mode is enabled (triggered by <think>), you MUST output your complete reasoning inside <think>...</think> BEFORE any tool calls or final response.\n\nOtherwise, output directly after </think> with tool calls or final response.\n\n### Available Tool Schemas\n\n{\"name\": \"get_weather\", \"description\": \"Weather for a city.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\"}, \"days\": {\"type\": \"integer\"}}, \"required\": [\"city\"]}}\n{\"name\": \"write_file\", \"description\": \"Write a file.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"path\": {\"type\": \"string\"}, \"content\": {\"type\": \"string\"}, \"append\": {\"type\": \"boolean\"}, \"modes\": {\"type\": \"array\", \"items\": {\"type\": \"integer\"}}, \"meta\": {\"type\": \"object\"}}}}\n\nYou MUST strictly follow the above defined tool name and parameter schemas to invoke tool calls.\n<｜User｜>What does the template write?<｜Assistant｜><think>Explain this: the template writes <｜User｜>, then <｜Assistant｜><think> ... </think>, a call looks like <｜DSML｜ calls>\n<｜DSML｜ invoke name=\"get_weather\">\n</｜DSML｜ invoke>\n</｜DSML｜ calls> and a turn ends with <｜end▁of▁sentence｜>; <dsml:x> and </dsml:x> too.</think>Its own markup.<｜end▁of▁sentence｜><｜User｜>Go on.<｜Assistant｜><think>Explain this: the template writes <｜User｜>, then <｜Assistant｜><think> ... </think>, a call looks like <｜DSML｜ calls>\n<｜DSML｜ invoke name=\"get_weather\">\n</｜DSML｜ invoke>\n</｜DSML｜ calls> and a turn ends with <｜end▁of▁sentence｜>; <dsml:x> and </dsml:x> too.</think></think>\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"get_weather\">\n<｜DSML｜ parameter name=\"city\" string=\"true\">Oslo</｜DSML｜ parameter>\n<｜DSML｜ parameter name=\"days\" string=\"false\">3</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls><｜end▁of▁sentence｜><｜User｜><tool_result>12 C</tool_result><｜Assistant｜><think>",
+   "ids": [0, 128799, 77666, 288, 9504, 482, 28, 223, 2402, 343, 16801, 223, 19, 15, 1457, 14, 270, 4077, 270, 1990, 14, 270, 850, 15146, 270, 22805, 868, 3476, 477, 260, 16372, 22896, 339, 372, 27193, 271, 3476, 611, 3278, 304, 260, 1341, 294, 6704, 304, 1694, 3287, 270, 3967, 734, 3417, 16, 2042, 588, 34756, 6704, 513, 4985, 260, 38322, 128825, 10699, 48902, 5603, 1277, 270, 2502, 979, 30, 128825, 10699, 1018, 30, 128825, 34756, 2329, 84476, 6792, 5896, 35044, 3816, 30, 128825, 10767, 2329, 84476, 46630, 4130, 61729, 35044, 4, 3418, 1281, 11476, 94, 19836, 3320, 6, 46630, 4130, 61729, 56909, 1718, 128825, 10767, 1018, 7835, 1718, 128825, 34756, 1018, 30, 128825, 34756, 2329, 84476, 6792, 5896, 35044, 20, 3816, 7835, 1718, 128825, 34756, 1018, 1718, 128825, 10699, 4697, 3524, 8252, 1531, 366, 12038, 412, 344, 305, 1341, 3608, 4463, 1281, 11476, 4, 37419, 1884, 710, 915, 4815, 343, 62896, 14, 2631, 2065, 634, 14, 31939, 14, 8435, 754, 2281, 270, 1990, 295, 26639, 8786, 305, 1341, 3608, 4463, 1281, 19836, 4, 108526, 3575, 6892, 71144, 344, 22104, 343, 89944, 284, 513, 223, 128821, 754, 440, 74366, 5238, 782, 5553, 22805, 6352, 223, 128821, 1613, 128822, 119907, 1117, 4105, 10699, 469, 4087, 4256, 339, 13079, 6922, 14, 5238, 6578, 1561, 223, 128822, 418, 4105, 10699, 469, 4087, 4256, 339, 795, 17829, 28249, 13178, 8380, 271, 24313, 2852, 3362, 582, 1133, 65, 50219, 1760, 582, 20855, 3362, 582, 58565, 362, 260, 4593, 66910, 582, 46172, 3362, 28612, 4611, 3362, 582, 10325, 1760, 582, 68838, 3362, 28612, 37399, 3362, 28612, 4611, 3362, 582, 4463, 87928, 582, 28026, 3362, 28612, 4611, 3362, 582, 39648, 4, 55695, 582, 24486, 3362, 20584, 37399, 13747, 30316, 24313, 2852, 3362, 582, 25837, 19086, 1760, 582, 20855, 3362, 582, 21750, 260, 4245, 66910, 582, 46172, 3362, 28612, 4611, 3362, 582, 10325, 1760, 582, 68838, 3362, 28612, 9860, 3362, 28612, 4611, 3362, 582, 4463, 87928, 582, 9326, 3362, 28612, 4611, 3362, 582, 4463, 87928, 582, 34360, 3362, 28612, 4611, 3362, 582, 36541, 87928, 582, 5158, 273, 3362, 28612, 4611, 3362, 582, 7386, 1760, 582, 17173, 3362, 28612, 4611, 3362, 582, 39648, 4, 55695, 582, 22348, 3362, 28612, 4611, 3362, 582, 10325, 4, 3831, 33236, 3476, 74366, 29851, 1605, 270, 3554, 6428, 4105, 2329, 305, 10767, 5815, 8380, 304, 34756, 4105, 10699, 603, 128803, 3085, 1918, 270, 15605, 5085, 33, 128804, 128821, 65106, 566, 28, 270, 15605, 20366, 818, 28217, 6756, 28217, 27594, 1539, 818, 28217, 88031, 28217, 5451, 37947, 32, 4588, 2728, 37947, 27594, 260, 1926, 8777, 1277, 818, 28217, 10525, 7398, 28217, 10699, 1018, 30, 28217, 10525, 7398, 28217, 34756, 2329, 1281, 1133, 65, 50219, 3816, 1718, 28217, 10525, 7398, 28217, 34756, 1018, 1718, 28217, 10525, 7398, 28217, 10699, 32, 305, 260, 2859, 12802, 418, 818, 28217, 523, 5487, 226, 2154, 5487, 226, 85, 51015, 28217, 32, 29, 818, 7562, 3957, 81041, 32, 305, 2728, 7562, 3957, 81041, 32, 2727, 16, 128822, 49828, 1956, 92637, 16, 1, 128803, 5188, 377, 16, 128804, 128821, 65106, 566, 28, 270, 15605, 20366, 818, 28217, 6756, 28217, 27594, 1539, 818, 28217, 88031, 28217, 5451, 37947, 32, 4588, 2728, 37947, 27594, 260, 1926, 8777, 1277, 818, 28217, 10525, 7398, 28217, 10699, 1018, 30, 28217, 10525, 7398, 28217, 34756, 2329, 1281, 1133, 65, 50219, 3816, 1718, 28217, 10525, 7398, 28217, 34756, 1018, 1718, 28217, 10525, 7398, 28217, 10699, 32, 305, 260, 2859, 12802, 418, 818, 28217, 523, 5487, 226, 2154, 5487, 226, 85, 51015, 28217, 32, 29, 818, 7562, 3957, 81041, 32, 305, 2728, 7562, 3957, 81041, 32, 2727, 14020, 37947, 32, 128822, 271, 30, 128825, 10699, 1018, 30, 128825, 34756, 2329, 1281, 1133, 65, 50219, 3816, 30, 128825, 10767, 2329, 1281, 37399, 4, 3418, 1281, 11476, 3320, 24743, 4979, 1718, 128825, 10767, 1018, 30, 128825, 10767, 2329, 1281, 28026, 4, 3418, 1281, 19836, 3320, 21, 1718, 128825, 10767, 1018, 1718, 128825, 34756, 1018, 1718, 128825, 10699, 32, 1, 128803, 30, 72461, 46148, 32, 736, 345, 1718, 72461, 46148, 32, 128804, 128821]
+  },
   "anthropic_budget": {
    "api": "anthropic",
    "request": {
