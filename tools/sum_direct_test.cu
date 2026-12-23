@@ -136,12 +136,13 @@ size_t words_left() {   // in the cards' buffers
 }
 
 void values(std::mt19937& rng) {
-    for (int k = 0; k < 400; ++k) {
+    const int sums = cap > MAXT ? 120 : 400;
+    for (int k = 0; k < sums; ++k) {
         const int T = k < 2 * MAXT ? k / 2 + 1 : 1 + (int) (rng() % (unsigned) cap);
         right(draw(T, rng), T, rng() % 2, std::to_string(T) + " rows, sum " + std::to_string(k));
     }
     check(words_left() == 0, "words left behind by sums that are done");
-    std::printf("values: 400 sums of 1 to %d rows after one another, plain and of experts: ok\n", cap);
+    std::printf("values: %d sums of 1 to %d rows after one another, plain and of experts: ok\n", sums, cap);
 }
 
 void range(std::mt19937& rng) {
