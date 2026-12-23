@@ -24,14 +24,21 @@ inline float f16(uint16_t h) {
 struct Quant { int block, bytes; };
 inline Quant quant(int type) {
     switch(type) { case 0:return {1,4}; case 1:case 30:return {1,2}; case 8:return {32,34};
-        case 14:return {256,210}; case 39:return {32,17}; default:throw std::runtime_error("ds41_ref: unsupported weight type"); }
+        case 14:return {256,210}; case 39:return {32,17};
+        case 16:return {256,66}; case 17:return {256,74}; case 18:return {256,98}; case 21:return {256,110}; case 22:return {256,82};
+        default:throw std::runtime_error("ds41_ref: unsupported weight type"); }
 }
+// IQ2_XXS, IQ2_XS, IQ3_XXS, IQ3_S, IQ2_S: ggml's own decoder, handed in by the program that reads such a file. Its tables are not repeated here.
+inline bool is_i_quant(int type) { return type==16||type==17||type==18||type==21||type==22; }
+using Decode = void (*)(const void* blocks, float* y, int64_t n);
+inline Decode (*i_quant)(int type) = nullptr;
 inline float e2m1(unsigned q) {
     constexpr float v[]={0,.5,1,1.5,2,3,4,6}; return (q&8) ? -v[q&7] : v[q&7];
 }
 // GGUF storage, not the checkpoint's activation quantizers (kernel.py:40-204).
 inline void dequant(int type, const void* data, float* y, size_t n) {
     const auto q=quant(type); require(n%q.block==0,"dequant: incomplete block");
+    if(is_i_quant(type)) { require(i_quant,"dequant: no decoder for i-quants"); i_quant(type)(data,y,int64_t(n)); return; }
     const auto* p=static_cast<const uint8_t*>(data);
     for(size_t b=0;b<n/size_t(q.block);++b,p+=q.bytes,y+=q.block) {
         if(type==0) std::memcpy(y,p,4);
