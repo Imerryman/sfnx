@@ -44,6 +44,7 @@
 #include <iterator>
 #include <stdexcept>
 
+#include "turns_cuts.hpp"
 #include "../src/engine.hpp"
 #if FNX_DS41
 #include "../src/ds41_runtime.hpp"
@@ -1537,25 +1538,16 @@ static int turns_run(fnx::Model& m, const std::string& run) {
     const int reps = a.size() > 3 ? std::atoi(a[2].c_str()) : 0;
     if (reps < 1) { std::fprintf(stderr, "lanes_decode: turns=IDS.bin,CUTS,REPS,ARM[,ARM...], not '%s'\n", run.c_str()); return 2; }
     const auto ids = ref_tokens(a[0].c_str());
-    std::vector<std::pair<int, int>> cuts;
-    {
-        std::ifstream f(a[1]);
-        for (int held, read; f >> held >> read;) cuts.push_back({held, read});
-        int at = 0;
-        for (const auto& [held, read] : cuts)
-            if (held < at || read <= held || size_t(read) >= ids.size()) { std::fprintf(stderr, "turns: %s does not fit %s\n", a[1].c_str(), a[0].c_str()); return 2; } else at = read + 1;
-        if (cuts.empty() || cuts[0].first) { std::fprintf(stderr, "turns: no first read in %s\n", a[1].c_str()); return 2; }
-        if (cuts.size() < 2) { std::fprintf(stderr, "turns: no turn behind the first read in %s\n", a[1].c_str()); return 2; }
-    }
     const std::vector<std::string> arms(a.begin() + 3, a.end());
     const auto behind = fnx::env_int("FNX_TURNS_FORCED", 1);
     if (behind < 1 || behind > 256) { std::fprintf(stderr, "turns: FNX_TURNS_FORCED: 1 to 256 tokens\n"); return 2; }
     const char* path = std::getenv("FNX_TURNS_TABLE");
     const std::unique_ptr<std::FILE, int (*)(std::FILE*)> table(path && *path ? std::fopen(path, "ab") : nullptr, std::fclose);
     if (path && *path && !table) { std::perror(path); return 2; }
-    // so many tokens behind a read have one after them in the text, and with it a line of the table for every arm
-    const auto known = [&](int read) { return std::min(int(behind), int(ids.size()) - 1 - read); };
-    if (table && known(cuts.back().second) < 1) { std::fprintf(stderr, "turns: %s ends where its last read in %s does: nothing to hold the answers to\n", a[0].c_str(), a[1].c_str()); return 2; }
+    std::ifstream list(a[1]);
+    if (!list) { std::perror(a[1].c_str()); return 2; }
+    const auto plan = turns_cuts(list, ids.size(), int(behind), bool(table));   // (throws what is wrong with it)
+    const auto& cuts = plan.reads;
     using Clock = std::chrono::steady_clock;
     const auto since = [](Clock::time_point t) { return std::chrono::duration<double, std::milli>(Clock::now() - t).count(); };
     std::vector<std::vector<std::pair<std::string, std::string>>> sets(arms.size());
@@ -1607,7 +1599,7 @@ static int turns_run(fnx::Model& m, const std::string& run) {
                      a[0].c_str(), a[1].c_str());
         for (size_t i = 0; i < arms.size(); ++i) std::fprintf(table.get(), "# arm %zu %s\n", i, arms[i].c_str());
         std::fprintf(table.get(), "# reads");   // how many tokens behind each are to come; and "# end" when all have (read_gate.py wants both)
-        for (size_t t = 1; t < cuts.size(); ++t) std::fprintf(table.get(), " %d", known(cuts[t].second));
+        for (int tokens : plan.behind) std::fprintf(table.get(), " %d", tokens);
         std::fprintf(table.get(), "\n");
         std::fflush(table.get());
     }
@@ -1635,7 +1627,7 @@ static int turns_run(fnx::Model& m, const std::string& run) {
         for (size_t x = 0; x < b.p.size(); ++x) b.p[x] = std::exp(b.lp[x]);
         return b;
     };
-    const auto behind_at = [&](int read) { return std::max(1, known(read)); };
+    const auto behind_at = [&](size_t turn) { return std::max(1, plan.behind[turn - 1]); };
     double farthest = -1;
     size_t far_turn = 0;
     std::vector<Behind> far_arms;
@@ -1649,7 +1641,7 @@ static int turns_run(fnx::Model& m, const std::string& run) {
         const auto state = e.save_state(false);
         if (!quiet)
             for (int i = 0; i < 3; ++i) e.window(part(e.pos(), e.pos() + 1));
-        const int more = behind_at(read);
+        const int more = behind_at(t);
         std::vector<Behind> logits;
         std::vector<std::vector<double>> got(arms.size());
         std::vector<std::pair<size_t, int>> order;
@@ -1734,7 +1726,7 @@ static int turns_run(fnx::Model& m, const std::string& run) {
     }
     if (const auto fresh = far_turn ? fnx::env_int("FNX_TURNS_FRESH", 0) : 0; fresh > 0) {
         const auto [held, read] = cuts[far_turn];
-        const int more = behind_at(read);
+        const int more = behind_at(far_turn);
         e.hold_experts(true);
         const char* const how[] = {"the context read anew, then the turn", "all in one read", "all in windows"};
         for (int k = 0; k < std::min(3, int(fresh) + 1); ++k) {

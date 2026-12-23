@@ -25,6 +25,7 @@
 #include "../src/pipe.hpp"
 #include "../src/pipe_sched.hpp"
 #include "../src/gguf_layout.hpp"
+#include "turns_cuts.hpp"
 #include "../src/model.hpp"
 
 #include <algorithm>
@@ -38,6 +39,7 @@
 #include <functional>
 #include <limits>
 #include <random>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -1220,6 +1222,7 @@ void bulk_flow() {
                 for (int round = 0; round < 6; ++round) {
                     FlowCards cards(n, ways, late, ++seed);
                     expect(run(cards) == n && !cards.wrong && cards.reports == n - 1, "a bulk read's order, and a word after every chunk but the last");
+                    if (cards.wrong) return;   // (one is enough: each that waits for a word in vain takes seconds)
                 }
                 for (int stop = 1; stop < n; ++stop) {   // it is asked twice a chunk: whether to go on, and before that whether to look the next one's rows up
                     FlowCards cards(n, ways, late, ++seed);
@@ -1258,6 +1261,23 @@ void bulk_flow() {
         try { BulkFlow bad({5}, w.first, w.second, 2, false); } catch (const std::logic_error&) { refused = true; }
         expect(refused, "a bulk read without a hand to spare");
     }
+}
+
+// The lab's list of reads: what it says, and what must not pass for a run that has measured something
+void turns_lists() {
+    const auto expect = [](bool ok, const char* what) { ++checks; if (!ok) failed(what); };
+    const auto of = [](const char* text, size_t tokens, bool judged = true) { std::istringstream in(text); return turns_cuts(in, tokens, 32, judged); };
+    const auto refused = [&](const char* text, size_t tokens, const char* why, bool judged = true) {
+        try { of(text, tokens, judged); } catch (const std::runtime_error& e) { return std::strstr(e.what(), why) != nullptr; }
+        return false;
+    };
+    const auto c = of("0 100\n150 300\n340 480\n", 500);
+    expect(c.reads == std::vector<std::pair<int, int>>{{0, 100}, {150, 300}, {340, 480}} && c.behind == std::vector<int>{32, 19}, "a list of reads, and what is known behind each");
+    expect(refused("", 500, "there is none") && refused("0 100\n", 500, "a turn behind the first read is missing"), "a list without a turn");
+    expect(refused("0 100\n150 499\n", 500, "nothing to hold an answer to") && of("0 100\n150 499\n", 500, false).behind == std::vector<int>{0}, "a read with nothing behind it");
+    expect(refused("0 100\n150 500\n", 500, "reads to 500 of 500") && refused("0 100\n150 150\n", 500, "reads to 150"), "a read past the text, or of nothing");
+    expect(refused("5 100\n150 200\n", 500, "begins at 0") && refused("0 100\n100 200\n", 500, "before the read above"), "reads out of order");
+    expect(refused("0 100\n150 x\n", 500, "not two numbers") && refused("0 100\n150 200\n300", 500, "not two numbers") && refused("0 100\nx 200\n", 500, "not two numbers"), "a line that is none");
 }
 
 // The thread beside a bulk read: every job once, whether it watched or slept; a failure comes out of the join, and the next job runs
@@ -1413,6 +1433,7 @@ void test_prompt_width() {
     bulk_plan();
     errand();
     bulk_flow();
+    turns_lists();
     host_threads();
     busy_log();
     expect(state_holder(2, 0, 0) == 0 && state_holder(0, 0, 0) == 0 && state_holder(1, 0, 1) == 1 && state_holder(2, 0, 1) == 0 && state_holder(4, 4, 4) == 4 && state_holder(5, 4, 0) == 4 &&
