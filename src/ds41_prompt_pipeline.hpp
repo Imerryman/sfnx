@@ -55,6 +55,12 @@ inline int prompt_stage_cut(const StageTable& t) {
 // The server explicitly opts into one additional full window between
 // interrupt checks. This is a row bound, never a bound on elapsed time.
 constexpr int PROMPT_PAIR_ROWS = 2 * WIDE_PROMPT;
+// Rows of a prompt's next `left` that are read before anybody is told (Engine::prompt_segment): all of them in bulk, `least` or more; a pair of windows;
+// 0: neither. least 0: no bulk reads. A read that was stopped goes on to where it was going, in one.
+inline int segment_rows(size_t left, int least, bool half_read) {
+    if (half_read || (least && left >= size_t(least))) return int(std::min<size_t>(left, INT32_MAX));
+    return left >= size_t(PROMPT_PAIR_ROWS) ? PROMPT_PAIR_ROWS : 0;
+}
 
 inline bool server_prompt_pairs_option(bool capable, bool overlap, int stride) {
     const auto mode = env_int("FNX_DS41_SERVER_PROMPT_PAIRS", 0);

@@ -194,9 +194,7 @@ bool Engine::reads_in_bulk() const { return bulk_ != nullptr; }
 bool Engine::bulk_reading() const { return bulk_ && bulk_->reading(); }
 std::unique_lock<std::mutex> Engine::bulk_gate(int stage) const { return bulk_ ? std::unique_lock<std::mutex>(bulk_->gate(stage)) : std::unique_lock<std::mutex>{}; }
 int Engine::prompt_segment(size_t left) const {
-    if (!can_pair_prompt()) return 0;
-    if (bulk_ && left >= size_t(m_.ds41_rt->bulk_now.least)) return int(std::min<size_t>(left, INT_MAX));
-    return left >= size_t(ds41::PROMPT_PAIR_ROWS) ? ds41::PROMPT_PAIR_ROWS : 0;
+    return can_pair_prompt() ? ds41::segment_rows(left, bulk_ ? m_.ds41_rt->bulk_now.least : 0, read_to() != 0) : 0;
 }
 
 // The chunks of a long prompt, each through every layer it has to go through at once.
