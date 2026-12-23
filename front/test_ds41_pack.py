@@ -25,6 +25,7 @@ import threading
 import unittest
 import urllib.request
 from pathlib import Path
+from unittest import mock
 
 from front.engine_limits import ENGINE_IDS
 from front.frontend import (D_CALLS, D_CALLS_END, D_INVOKE, D_INVOKE_END, D_PARAM, D_PARAM_END, DS41, ChatTemplate,
@@ -167,9 +168,12 @@ class Prompts(Bounded):
     def setUpClass(cls):
         cls.tok, cls.template = pack()
         cls.svc = Service(MockEngine(cls.tok, "ok", end_token=EOS), cls.tok, cls.template)
+        with mock.patch.dict("os.environ", FNX_DS41_PROMPT_KEPT="1"):
+            cls.kept = Service(MockEngine(cls.tok, "ok", end_token=EOS), cls.tok, cls.template)
 
     def convert(self, api, req):
-        return openai_to_messages(req) if api == "openai" else anthropic_to_messages(json.loads(json.dumps(req)))
+        return openai_to_messages(req, minimal=DS41.minimal) if api == "openai" else \
+            anthropic_to_messages(json.loads(json.dumps(req)), minimal=DS41.minimal)
 
     def ids(self, api, req):
         return self.svc.encode_prompt(*self.convert(api, req), store=False)
@@ -180,10 +184,26 @@ class Prompts(Bounded):
         cases = fixture("ds41_renders.json")["cases"]
         self.assertGreaterEqual(len(cases), 20)
         for name, case in cases.items():
-            with self.subTest(case=name):
-                ids = self.ids(case["api"], case["request"])
-                self.assertEqual(self.tok.decode(ids), case["prompt"])
-                self.assertEqual(ids, case["ids"])
+            for svc in (self.svc, self.kept):       # the template, and front/ds41_prompt.py where it can
+                with self.subTest(case=name, kept=svc is self.kept):
+                    ids = svc.encode_prompt(*self.convert(case["api"], case["request"]), store=False)
+                    self.assertEqual(self.tok.decode(ids), case["prompt"])
+                    self.assertEqual(ids, case["ids"])
+
+    def test_markup_inside_a_reasoning_is_text(self):
+        """The ids are the model's own tokenizer's (the fixture), not this repository's marks compared with themselves: every
+        marker the template wrote is a token, once each, and none of the reasoning's."""
+        case = fixture("ds41_renders.json")["cases"]["markers_in_reasoning_are_text"]
+        thought = case["request"]["messages"][2]["reasoning_content"]
+        for tag in ("</think>", "<think>", "｜DSML｜", "<｜User｜>", "<｜Assistant｜>", EOS):
+            self.assertIn(tag, thought)
+        # what the template writes: two questions and a result, a reply's opening behind each, two replies' ends; the tools'
+        # instructions have two <think>, two </think> and nine DSML marks of their own, the call eight
+        self.assertEqual([case["ids"].count(i) for i in (128803, 128804, 1)], [3, 3, 2])
+        self.assertEqual([case["ids"].count(i) for i in (128821, 128822, 128825)], [3 + 2, 2 + 2, 8 + 9])
+        for svc in (self.svc, self.kept):
+            self.assertEqual(svc.encode_prompt(*self.convert("openai", case["request"]), store=False), case["ids"])
+        self.assertIsNotNone(self.kept.written(*self.convert("openai", case["request"])[:2], {}, False))   # (the kept writer's own)
 
     def test_the_golden_prompts_cover_the_brief(self):
         prompts = {k: c["prompt"] for k, c in fixture("ds41_renders.json")["cases"].items()}
@@ -198,15 +218,15 @@ class Prompts(Bounded):
                       prompts["two_calls_results_reordered"])
 
     def test_the_levels_are_the_templates_budgets(self):
-        """A client's level is the budget the template writes: low 50, medium and high 75, xhigh (and "max", which
-        EFFORT folds into it) 100, none of them 75; "none" and its synonyms turn the thinking off."""
-        for given, budget in ((None, "75"), ("low", "50"), ("medium", "75"), ("high", "75"), ("xhigh", "100"),
+        """A client's level is the budget the template writes: minimal and low 50, medium and high 75, xhigh (and "max",
+        which EFFORT folds into it) 100, none of them 75; "none" and its synonyms turn the thinking off."""
+        for given, budget in ((None, "75"), ("minimal", "50"), ("low", "50"), ("medium", "75"), ("high", "75"), ("xhigh", "100"),
                               ("max", "100"), ("maximum", "100")):
             with self.subTest(given=given):
                 prompt = self.tok.decode(self.ids("openai", {"messages": MSG, "reasoning_effort": given}))
                 self.assertEqual(re.findall(r"Reasoning Effort: (\d+) ", prompt), [budget])
                 self.assertTrue(prompt.endswith(DS41.opens), prompt[-30:])
-        for given in ("none", "off", "minimal", "disabled", False):
+        for given in ("none", "off", "disabled", False):
             with self.subTest(given=given):
                 prompt = self.tok.decode(self.ids("openai", {"messages": MSG, "reasoning_effort": given}))
                 self.assertNotIn("Reasoning Effort", prompt)
@@ -296,6 +316,18 @@ class Replies(Bounded):
         msg, finish, prompts = self.chat(["Just this."], reasoning_effort="none")
         self.assertTrue(prompts[0].endswith("<｜Assistant｜></think>"), prompts[0][-40:])
         self.assertEqual((msg["content"], msg.get("reasoning_content"), finish), ("Just this.", None, "stop"))
+
+    def test_minimal_is_a_level_not_off(self):
+        """DeepSeek's API takes it for low: the reply thinks, and its reasoning is told from the answer."""
+        for path, asks in (("/v1/chat/completions", {"reasoning_effort": "minimal"}), ("/v1/messages", {"output_config": {"effort": "minimal"}}),
+                           ("/v1/responses", {"reasoning": {"effort": "minimal"}, "input": "hello"})):
+            with self.subTest(path=path):
+                reply, prompts = self.run_chat(["hm</think>Just this."], path=path, **asks)
+                self.assertIn("Reasoning Effort: 50 ", prompts[0])
+                self.assertTrue(prompts[0].endswith("<｜Assistant｜><think>"), prompts[0][-40:])
+                text = json.dumps(reply)
+                self.assertIn('"hm"', text)
+                self.assertIn('"Just this."', text)
 
     def test_a_forced_call_after_the_thinking(self):
         """The call opens where the thinking ended, after the template's two newlines."""

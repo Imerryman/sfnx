@@ -117,9 +117,10 @@ class ThePrompt(Ds41):
         """--effort picks the level, and wins over the request's own reasoning_effort or Anthropic budget: none closes
         the thinking (the template's `</think>` after the assistant token), low writes its 50 budget, xhigh its 100."""
         base = FIXTURES["default_thinks"]["request"]
-        for effort, want in (("none", "thinking_off"), ("low", "level_low"), ("xhigh", "level_xhigh")):
+        for effort, want in (("none", "thinking_off"), ("minimal", "level_low"), ("low", "level_low"), ("xhigh", "level_xhigh")):
             with self.subTest(effort=effort):
                 self.assertEqual(self.tool(base, effort=effort), FIXTURES[want]["ids"])
+                self.assertEqual(self.tool({"messages": base["messages"], "reasoning_effort": effort}), FIXTURES[want]["ids"])   # as HTTP reads it
         says_low = {"messages": base["messages"], "reasoning_effort": "low"}
         off = self.tool(base, effort="none")
         self.assertEqual(self.tool(says_low, effort="none"), off)
@@ -127,6 +128,9 @@ class ThePrompt(Ds41):
         budget = {"system": "You are a careful assistant.", "messages": [{"role": "user", "content": "What is 2+2?"}],
                   "max_tokens": 64, "thinking": {"type": "enabled", "budget_tokens": 1024}}
         self.assertEqual(self.tool(budget, api="anthropic"), FIXTURES["anthropic_budget"]["ids"])
+        minimal = {k: v for k, v in budget.items() if k != "thinking"}
+        self.assertEqual(self.tool({**minimal, "output_config": {"effort": "minimal"}}, api="anthropic"), FIXTURES["anthropic_budget"]["ids"])
+        self.assertEqual(self.tool(minimal, effort="minimal", api="anthropic"), FIXTURES["anthropic_budget"]["ids"])
         self.assertEqual(self.tool(budget, effort="none", api="anthropic"),
                          self.tool({**budget, "thinking": {"type": "disabled"}}, api="anthropic"))
 

@@ -61,10 +61,11 @@ sys.path.insert(0, str(ROOT / "front" / "vendor"))
 sys.path.insert(0, str(ROOT))   # run as a script as well as a module
 from front.frontend import (LATE_NOTE, ChatTemplate, Event, OutputParser, anthropic_to_messages,  # noqa: E402
                             images_of, literal_tags, mark_think_literals, openai_to_messages,
-                            template_profile, tool_choice_of, unmark_think_literals)
+                            template_profile, tool_choice_of, unmark_think_literals, without_empty_turns)
 
 
 from front.bounded_text import BoundedText, LateText  # noqa: E402
+from front.past_reasoning import SIGNATURE, Past, Recent, client_name, more_than_blanks, takes_signature  # noqa: E402
 from front.engine_limits import (CTX_SLACK, ENGINE_IDS, EOS_IDS, PARALLEL_MAX, PENALTY_LAST_N_DEFAULT,  # noqa: E402
                                  PENALTY_LAST_N_MAX, SEED_MAX, TOP_K_MAX)
 
@@ -284,6 +285,17 @@ class SlotLost(RuntimeError):
 # put on a slot's queue when the engine admits a new request to that slot (BADM <slot> 1): whoever still reads the old
 # queue was its last occupant and is not to read on
 SLOT_GONE = object()
+
+
+class ContextOverflow(ValueError):
+    """The prompt, or it and the reply asked for, does not fit the context: a 400.  `anthropic`: the same in the words of
+    Anthropic's API, which /v1/messages answers with: what Claude Code's documentation names, with the numbers it looks for.
+    (2.1.354 compacted on the other wording as well when tried.  A 400 it does not know it sends again, by that
+    documentation, then once more without its earlier thinking, and leaves that out from then on if it is taken.)"""
+
+    def __init__(self, message: str, anthropic: str):
+        super().__init__(message)
+        self.anthropic = anthropic
 
 
 class EngineStarting(RuntimeError):
@@ -2428,6 +2440,9 @@ class Service:
         self.shared = {}                              # the web app's Chat settings for every client (POST /settings)
         self.shared_path = None                       # where they are kept between starts (next to the config)
         self.config_effort = None                     # #1641: the config's "reasoning_effort": the level for requests with none
+        self.keep_reasoning = False                   # the config's "keep_past_reasoning": requests without tools keep it too
+        self.past_said = Recent(1000)                 # note_past: (form, client) already said
+        self.thought_calls = Recent(20000)            # note_past: the ids of the calls in replies sent with reasoning
         self.fifo = threading.Lock()
 
         self.embeddings = threading.local()           # the current request's image embeddings file (GENI)
@@ -2844,13 +2859,17 @@ class Service:
                 "ram": {"used_gib": scaled(hw.get("ram_used"), 2 ** 30, 1),
                         "total_gib": scaled(hw.get("ram_total"), 2 ** 30, 1)} if hw.get("ram_total") else None}}
 
+    def template_kwargs(self, kwargs) -> dict:
+        """A request's kwargs as the loaded template takes them, the config's keep_past_reasoning in them."""
+        return self.profile.kwargs({"drop_thinking": False, **kwargs} if self.keep_reasoning else kwargs)
+
     def encode_prompt(self, messages, tools, kwargs, store: bool = True) -> list[int]:
         """The request's prompt: the template rendered and tokenized.  #537: a <think> / </think> written inside a
         message's text is encoded as the text it is, not as the model's reasoning markers (the template's own are).
         A control token's text (<|im_start|>, <|im_end|>, <|endoftext|>, ...) inside a message is text as well: only
         the control tokens the template writes are control tokens.  `store=False` (a token count) reuses the kept
         prompts without adding or replacing one."""
-        kwargs = self.profile.kwargs(kwargs)
+        kwargs = self.template_kwargs(kwargs)
         written = self.written(messages, tools, kwargs, store) if self.written else None
         if written:
             prompt, plain = written
@@ -2916,12 +2935,37 @@ class Service:
         if self.prompts is not None:
             self.prompts.forget(ids)
 
-    def prepare(self, messages, tools, kwargs, max_new=None, force=None, cancel=None):
+    def note_past(self, past: Past, messages, tools, kwargs) -> None:
+        """The earlier replies in the request's record, in numbers: how many there are, how many came with reasoning, how many
+        of those the prompt holds, and how many are ours, were sent with some and are here without.  A reply is told to be
+        ours by its calls' ids, so one without a call is not; and it says nothing of where the reasoning went, as others may
+        have had the conversation in between.  In a request with tools, where the model needs it, the last is said once a
+        client, and so is each form that holds no text to read."""
+        bare = sum(not came and any(c in self.thought_calls for c in calls) for came, calls in past.replies)
+        counts = {"replies": len(past.replies), "came": sum(came for came, _ in past.replies),
+                  "written": self.profile.reasoning_written(without_empty_turns(messages, self.template.keeps_thoughts), tools,
+                                                            self.template_kwargs(kwargs)), "ours_without": bare}
+        record = getattr(self.request_trace, "record", None)
+        if record is not None:
+            with self.status_lock:
+                record["past_reasoning"] = counts
+        if tools and bare and self.past_said.add(("ours without", past.client)):
+            print(f"[sfnx] {past.path}: {bare} repl{'y' if bare == 1 else 'ies'} of ours came back without {'its' if bare == 1 else 'their'} "
+                  f"reasoning, of {len(past.replies)} earlier ones (in a request from {past.client}): the model thinks it all again (said once "
+                  "a client)", flush=True)
+        for form, n in past.unread.items():
+            if self.past_said.add((form, past.client)):
+                print(f"[sfnx] {n} earlier repl{'y' if n == 1 else 'ies'} came back with reasoning this server cannot read ({form}; "
+                      f"{past.client}): left out of the prompt (said once a form and client)", flush=True)
+
+    def prepare(self, messages, tools, kwargs, max_new=None, force=None, cancel=None, past=None):
         """-> (ids, thinking, max_new). An unset or non-positive max_new (some clients send -1) means "unlimited":
         the rest of the context.  `force` (forced_call): without thinking the reply starts with it, so it ends the
         prompt; with thinking, Service.run writes it once the thinking is over."""
         # `cancel` (#1999): set when the client hangs up; the downloads, the wait for the turn and the encodes stop
         # between pictures and raise ClientGone
+        if past is not None:
+            self.note_past(past, messages, tools, kwargs)
         fetched = self._note_unreadable_tool_images(messages, cancel)
         ids = encoded_ids = self.encode_prompt(messages, tools, kwargs)
         if force and not self.thinks(kwargs):
@@ -2983,23 +3027,27 @@ class Service:
             if ctx <= 0:
                 raise EngineStarting("the engine is starting (a minute or two); try again shortly")
         room = ctx - CTX_SLACK - len(ids)
+        too_long = f"prompt is too long: {len(ids)} tokens > {ctx - CTX_SLACK - 1} maximum"
         if max_new is None or max_new <= 0 or (self.fit_max_tokens and room < 1):
             if room < 1:
                 # A prompt refused for the context is not kept (#567): the client cannot resend it unchanged.  The
                 # other refusals (engine starting, images) keep it: the same prompt comes back and its encode is reused.
                 self.forget_prompt(encoded_ids)
-                raise ValueError("request exceeds the context window: "
-                                 f"prompt ({len(ids)} tokens) leaves no room to answer in the context "
-                                 f"({ctx}); requests are never truncated")
+                raise ContextOverflow("request exceeds the context window: "
+                                      f"prompt ({len(ids)} tokens) leaves no room to answer in the context "
+                                      f"({ctx}); requests are never truncated", too_long)
             max_new = room
         elif max_new > room:
             if not self.fit_max_tokens:
                 self.forget_prompt(encoded_ids)
-                raise ValueError("request exceeds the context window: "
-                                 f"prompt ({len(ids)} tokens) + max tokens ({max_new}) exceeds the context "
-                                 f"({ctx}); requests are never truncated. Send a smaller "
-                                 f"max_tokens (at most {max(0, room)} here), or add \"fit_max_tokens\": true to the "
-                                 "server's config to shorten it to the room left (#545)")
+                raise ContextOverflow("request exceeds the context window: "
+                                      f"prompt ({len(ids)} tokens) + max tokens ({max_new}) exceeds the context "
+                                      f"({ctx}); requests are never truncated. Send a smaller "
+                                      f"max_tokens (at most {max(0, room)} here), or add \"fit_max_tokens\": true to the "
+                                      "server's config to shorten it to the room left (#545)",
+                                      too_long if room < 1 else
+                                      f"input length and `max_tokens` exceed context limit: {len(ids)} + {max_new} > "
+                                      f"{ctx - CTX_SLACK}, decrease input length or `max_tokens` and try again")
             print(f"[sfnx] max_tokens {max_new} shortened to {max(1, room)}: the prompt ({len(ids)} tokens) leaves that much "
                   f"of the context ({ctx}); \"fit_max_tokens\": false answers 400 instead", flush=True)
             max_new = max(1, room)          # a shorter completion beats a 400 (the default)
@@ -3085,8 +3133,22 @@ class Service:
                   f"{el:.0f} s", flush=True)
         return now
 
-    def run(self, ids, thinking, tools, max_new, sampling, cancel, force=None,
-            declared_only=False) -> Iterator[tuple[str, object]]:
+    def run(self, *args, **kw) -> Iterator[tuple[str, object]]:
+        """_run.  The ids of a reply's calls are kept if it thought before them, each before the client has it: by them note_past
+        tells a client that sends the reply back without its reasoning."""
+        thought, events = False, self._run(*args, **kw)
+        try:
+            for kind, x in events:
+                if kind == "event":
+                    thought = thought or x.kind == "reasoning" and more_than_blanks(x.text)
+                    if thought and x.kind in ("tool_start", "tool_call"):
+                        self.thought_calls.add(x.call.id)
+                yield kind, x
+        finally:
+            events.close()
+
+    def _run(self, ids, thinking, tools, max_new, sampling, cancel, force=None,
+             declared_only=False) -> Iterator[tuple[str, object]]:
         """Yields ("event", Event) as text arrives, then ("done", {"finish": .., "completion_tokens": ..}).
         `force` (forced_call): the opening of the call the reply must make - see prepare()."""
         # the model card's sampling for this thinking state, then the config's block, then the Chat settings shared with
@@ -3721,7 +3783,8 @@ def structured_chunks(chunks, validator):
 
 
 # ------------------------------------------------------------------------------------------------ Anthropic
-def anthropic_events(svc: Service, req: dict, ids, thinking, tools, max_new, cancel, force=None):
+def anthropic_events(svc: Service, req: dict, ids, thinking, tools, max_new, cancel, force=None, sign=True):
+    """The message's events.  `sign`: a thinking block ends with a signature (front/past_reasoning.py)."""
     mid = "msg_" + uuid.uuid4().hex[:24]
     yield "message_start", {"type": "message_start", "message": {
         "id": mid, "type": "message", "role": "assistant", "model": svc.model, "content": [],
@@ -3729,7 +3792,10 @@ def anthropic_events(svc: Service, req: dict, ids, thinking, tools, max_new, can
     index, open_kind, used_tool = -1, None, False
 
     def close():
-        return ("content_block_stop", {"type": "content_block_stop", "index": index})
+        if open_kind == "thinking" and sign:
+            yield "content_block_delta", {"type": "content_block_delta", "index": index,
+                                          "delta": {"type": "signature_delta", "signature": SIGNATURE}}
+        yield "content_block_stop", {"type": "content_block_stop", "index": index}
 
     streamed, finished = set(), set()              # calls sent piece by piece; those whose final tool_call came (#211)
     for kind, x in svc.run(ids, thinking, tools, max_new, req, cancel, force=force, declared_only=True):
@@ -3753,7 +3819,7 @@ def anthropic_events(svc: Service, req: dict, ids, thinking, tools, max_new, can
                 used_tool = True
             if open_kind != want or want == "tool_use":
                 if open_kind is not None:
-                    yield close()
+                    yield from close()
                 index += 1
                 open_kind = want
                 block = {"thinking": {"type": "thinking", "thinking": "", "signature": ""},
@@ -3775,7 +3841,7 @@ def anthropic_events(svc: Service, req: dict, ids, thinking, tools, max_new, can
                     "type": "input_json_delta", "partial_json": json.dumps(ev.call.arguments, ensure_ascii=False)}}
         else:
             if open_kind is not None:
-                yield close()
+                yield from close()
             stop = "stop_sequence" if x.get("stop_sequence") is not None else \
                 "tool_use" if used_tool and streamed <= finished and x["finish"] == "stop" else \
                 {"stop": "end_turn", "length": "max_tokens", "cancel": "end_turn"}[x["finish"]]
@@ -3805,8 +3871,9 @@ def anthropic_collect(events) -> dict:
             d, b = e["delta"], blocks[-1]
             if d["type"] == "text_delta":
                 b["text"] += d["text"]
-            elif d["type"] == "thinking_delta":
-                b["thinking"] += d["thinking"]
+            elif d["type"] in ("thinking_delta", "signature_delta"):
+                k = d["type"].removesuffix("_delta")
+                b[k] += d[k]
             else:                                  # input_json_delta pieces: parsed when complete
                 b["_json"] = b.get("_json", "") + d["partial_json"]
         elif name == "content_block_stop" and blocks and "_json" in blocks[-1]:
@@ -4230,7 +4297,8 @@ def make_handler(svc: Service):
                 if path == "/v1/responses":
                     self._json(400, responses_error_body(str(e)))
                 else:
-                    self._json(400, {"error": {"type": "invalid_request_error", "message": str(e)}})
+                    text = e.anthropic if path == "/v1/messages" and isinstance(e, ContextOverflow) else str(e)
+                    self._json(400, {"error": {"type": "invalid_request_error", "message": text}})
             except StructuredOutputError as e:
                 self._json(502, {"error": {"type": "structured_output_failed", "code": "structured_output_failed",
                                           "message": str(e)}})
@@ -4395,10 +4463,14 @@ def make_handler(svc: Service):
             finally:
                 items.close()
 
+        def _past(self) -> Past:
+            return Past(client_name(self.client_address[0], self.headers.get("User-Agent")), self.path.split("?")[0])
+
         def _openai(self, req):
             req = svc.with_shared(req, "openai")
 
-            messages, tools, kw = openai_to_messages(req)
+            past = self._past()
+            messages, tools, kw = openai_to_messages(req, past, svc.profile.minimal)
             self._no_local_images(messages)
             if tool_choice_of(req.get("tool_choice"))[0] == "none":   # as the Responses route: no tools are offered
                 tools = None
@@ -4414,7 +4486,7 @@ def make_handler(svc: Service):
             check_request_sampling(req)                       # ... and a sampling field of the wrong type
             cancel = threading.Event()
             self._watch_client(cancel)                       # #430 #431 (#1999: before prepare, which can take long)
-            ids, thinking, max_new = svc.prepare(messages, tools, kw, max_new, force=force, cancel=cancel)
+            ids, thinking, max_new = svc.prepare(messages, tools, kw, max_new, force=force, cancel=cancel, past=past)
             _debug_req("openai", req, messages, tools, max_new, thinking, len(ids))
             chunks = openai_chunks(svc, req, ids, thinking, tools, max_new, cancel, force=force)
             if validator is not None:
@@ -4543,9 +4615,10 @@ def make_handler(svc: Service):
 
         def _responses_prepare(self, req, cancel=None):
             responses_api.check_request(req)
-            messages = responses_api.input_messages(req)
+            past = self._past()
+            messages = responses_api.input_messages(req, past, svc.template.keeps_thoughts)
             tools, names, skipped = responses_api.request_tools(req)
-            kw = responses_api.template_kwargs(req, {"reasoning_effort": svc.effort_default()})
+            kw = responses_api.template_kwargs(req, {"reasoning_effort": svc.effort_default()}, svc.profile.minimal)
             try:
                 self._no_local_images(messages)              # as on the chat route: no file read for a foreign page
             except ValueError as e:
@@ -4580,7 +4653,7 @@ def make_handler(svc: Service):
             svc.load()
             try:
                 ids, thinking, max_new = svc.prepare(messages, tools, kw, req.get("max_output_tokens") or 0,
-                                                     cancel=cancel)
+                                                     cancel=cancel, past=past)
             except ValueError as e:                          # too long for the context, an image without vision
                 raise ResponsesError(str(e), "input", "context_length_exceeded" if "context" in str(e) else None) \
                     from None
@@ -4596,7 +4669,7 @@ def make_handler(svc: Service):
             """Anthropic's token count, which Claude Code asks for its context figures: the prompt this server would
             read for the same request, rendered and tokenized - the model does not run."""
             req = svc.with_shared(req, "anthropic")
-            messages, tools, kw = anthropic_to_messages(req, svc.anthropic_think_unasked)
+            messages, tools, kw = anthropic_to_messages(req, svc.anthropic_think_unasked, minimal=svc.profile.minimal)
             stop_strings(req)                                 # the same 400 as the request itself would get
             check_request_sampling(req)                       # ... likewise a sampling field of the wrong type
             self._json(200, {"input_tokens": len(svc.encode_prompt(messages, tools, kw, store=False))})
@@ -4604,7 +4677,8 @@ def make_handler(svc: Service):
         def _anthropic(self, req):
             svc.load()
             req = svc.with_shared(req, "anthropic")
-            messages, tools, kw = anthropic_to_messages(req, svc.anthropic_think_unasked)
+            past = self._past()
+            messages, tools, kw = anthropic_to_messages(req, svc.anthropic_think_unasked, past, svc.profile.minimal)
             self._no_local_images(messages)
             if tool_choice_of(req.get("tool_choice"))[0] == "none":   # Anthropic's {"type": "none"}: no tools offered
                 tools = None
@@ -4615,9 +4689,10 @@ def make_handler(svc: Service):
             check_request_sampling(req)                       # ... and a sampling field of the wrong type
             cancel = threading.Event()
             self._watch_client(cancel)                       # #430 #431 (#1999: before prepare, which can take long)
-            ids, thinking, max_new = svc.prepare(messages, tools, kw, max_new, force=force, cancel=cancel)
+            ids, thinking, max_new = svc.prepare(messages, tools, kw, max_new, force=force, cancel=cancel, past=past)
             _debug_req("anthropic", req, messages, tools, max_new, thinking, len(ids))
-            events = anthropic_events(svc, req, ids, thinking, tools, max_new, cancel, force=force)
+            events = anthropic_events(svc, req, ids, thinking, tools, max_new, cancel, force=force,
+                                      sign=takes_signature(self.headers.get("User-Agent")))
             events = self._capture(events, "anthropic")
             if not req.get("stream"):
                 return self._json(200, anthropic_collect(events))
@@ -4920,7 +4995,7 @@ CONFIG_KEYS = frozenset((
     "tokenizer", "model_name", "host", "port", "api_key", "allowed_hosts", "api_monitor",
     # requests
     "sampling", "reasoning_effort", "reasoning_budget_tokens", "reasoning_close_retry", "answer_room",
-    "fit_max_tokens", "repeat_stop_tokens", "anthropic_thinking",
+    "fit_max_tokens", "repeat_stop_tokens", "anthropic_thinking", "keep_past_reasoning",
     # admission
     "giveway_new_tokens"))
 # the "vision" section's keys (Vision.reader_args, vision_env and the CPU fallback read them)
@@ -5391,6 +5466,13 @@ def main(argv=None) -> int:
         print("[sfnx] API request monitor on (/api-monitor): the last 100 requests' prompts and answers are kept in "
               "memory" + ("" if svc.api_key else "; anyone who can reach this server can read them (no API key)"),
               flush=True)
+
+    if not isinstance(cfg.get("keep_past_reasoning", False), bool):
+        raise SystemExit(f"[sfnx] config \"keep_past_reasoning\" must be true or false, not {cfg['keep_past_reasoning']!r}")
+    svc.keep_reasoning = cfg.get("keep_past_reasoning", False)
+    if svc.keep_reasoning:
+        print("[sfnx] earlier turns keep their reasoning in requests without tools too (keep_past_reasoning; a request can say "
+              "otherwise: chat_template_kwargs.drop_thinking)", flush=True)
 
     mode = str(cfg.get("anthropic_thinking") or "model")   # #278: "on_request" = only when the request asks
     if mode not in ("model", "on_request"):
