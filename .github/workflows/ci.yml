@@ -119,6 +119,8 @@ jobs:
       - run: bin/graph_capture_test   # and its graph on every card: whatever fails, nothing records on or is left without an owner
       - run: bin/q8_sum_test   # an 8-bit activation block's sum past fp16's range
         if: matrix.model != 'nano' && matrix.model != 'ds41'
+      - run: bin/kld_base_test   # the reader of a divergence base (fnx_run kld)
+        if: matrix.model != 'nano' && matrix.model != 'ds41'
       - run: bin/sfnx_input_test
       - run: bin/batch_plan_test
         if: matrix.model != 'nano' && (matrix.model != 'ds41' || matrix.ncard == 6)
