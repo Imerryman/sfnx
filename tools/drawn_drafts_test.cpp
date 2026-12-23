@@ -275,7 +275,8 @@ struct Judge {
             const Engine::Penalties::Row r = penalty_row(before, s);
             for (auto [t, n] : r.counts) { float& l = z[(size_t) t]; l = (l <= 0.f ? l * r.repeat : l / r.repeat) - (float) n * r.freq - r.present; }
         }
-        const Dist d = make_dist(toy::ranked(z), s);
+        const auto cand = toy::ranked(z);
+        const Dist d = s.temperature > 0 ? make_dist(cand, s) : Dist{{cand[0].second}, {1.0}};
         const int second = d.ids.size() > 1 ? d.ids[1] : -1, drafters = toy::best(toy::drafter(0, a, b));
         double h = 0, h2 = 0;
         for (double p : d.p) h -= p * std::log(p), h2 += p * std::log(p) * std::log(p);
@@ -375,7 +376,7 @@ void decoder() {
         if (groups.size() == 1) check(r.full > 1000, "the lanes asked for more rows than a window has");
         const char* name[] = {"plain", "temperature 0.7", "temperature 1.4", "every knob turned"};
         for (int i = 0; i < 4; ++i) j[(size_t) i].verdict(name[i]);
-        for (int k = 0; k < 4; ++k) check(j[4].mean[0] > -1e-9, "the greedy lane takes the best token");
+        check(j[4].tokens > 1000 && j[4].mean[0] == 0, "the greedy lane takes the best token");
     };
     judge("five lanes in one window", {{0, 1, 2, 3, 4}}, 2500000, 0);
     judge("two groups on their way at once", {{0, 1, 4}, {2, 3}}, 1500000, 0);
