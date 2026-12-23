@@ -38,6 +38,10 @@ def lab():   # fnx_run MODEL lanes_decode block N RUN...
             print(f"ds41 window settings: {', '.join(on) or 'none'}; ring {now.get('FNX_DS41_RING') or 0}", file=sys.stderr, flush=True)
             if now.get("FNX_DS41_LATE_CARD"):
                 settings(seen)
+                words = " ".join("1 0 1 1 0 0 0 0".split()[:len(os.environ.get("CUDA_VISIBLE_DEVICES", "0,1,2,3,4,5").split(","))])
+                print(f"ds41 fault: window 41: the cards' error words {words}; when the 1 behind it are through {words}", file=sys.stderr, flush=True)
+                ways = ("last_logits", "top_tokens", "draft_block", "commit", "commit_rows", "its commit_rows", "the next one's finish")
+                print("ds41 fault: asked after it:", "; ".join(w + " refuses" for w in ways), file=sys.stderr, flush=True)
                 print("fnx_run: verify_rows: ds41 P2P sum timed out", file=sys.stderr, flush=True)
                 sys.exit(1)
         if run.startswith("@"):
@@ -62,17 +66,24 @@ def lab():   # fnx_run MODEL lanes_decode block N RUN...
             lanes = re.split("[,>]", run)   # ">": read while the ones before it decode
             for p in lanes: prompt(p)
             if leave := now.get("FNX_BDECODE_LEAVE_MIB"): print("lanes_decode: the cards are full,", " / ".join([leave] * 6), "MiB free", flush=True)
-            print(f"lanes_decode {run} ({len(lanes)} lanes): prompts read in 1.0 s; every lane in: 50.0 tok/s, 3.00 rows and 50.00 ms a window (10 windows); overall {n * len(lanes)} tokens, 50.0 tok/s, 10 windows, "
-                  "50.00 ms a window (verify 45.00), 2.50 tokens a lane a window, drafts 1 of 2", flush=True)
-            print(f"lanes_decode {run} ({len(lanes)} lanes): every lane in, a window: verify 45.00 ms, drafting 5.00 ms (1.00 draft-layer calls), the rest 0.00 ms; graph captures in 0 of 10 windows, 0.00 ms each", flush=True)
-            limit = now.get("FNX_DS41_GRAPH_LIMIT")
+            # (tools/fnx_run.cpp's lines in its order: with streams that take turns it has one of its own, and none for the windows that every stream was in)
+            groups, limit = min(int(now.get("FNX_PIPE_GROUPS") or 1), len(lanes)), now.get("FNX_DS41_GRAPH_LIMIT")
+            each = [t for t in range(max(len(lanes) // groups, 1), min(6 * len(lanes) // groups, 16) + 1)] * 2   # a stream's windows have up to six rows, one of several sixteen at most
+            if groups > 1:
+                print(f"lanes_decode {run} ({len(lanes)} lanes, {groups} groups interleaved): prompts read in 1.0 s; every lane in: 50.0 tok/s ({n} tokens in 4000 ms); overall {n * len(lanes)} tokens in "
+                      f"4100 ms, 50.0 tok/s, {len(each)} windows, {sum(each) / len(each):.2f} rows a window, 25.00 ms a window waiting for results, 5.00 ms a window drafting/planning, 10.000 cycle ms per token, "
+                      "drafts 1 of 2", flush=True)
+            else:
+                print(f"lanes_decode {run} ({len(lanes)} lanes): prompts read in 1.0 s; every lane in: 50.0 tok/s, {sum(each) / len(each):.2f} rows and 50.00 ms a window ({len(each)} windows); overall "
+                      f"{n * len(lanes)} tokens, 50.0 tok/s, {len(each)} windows, 50.00 ms a window (verify 45.00), 2.50 tokens a lane a window, drafts 1 of 2", flush=True)
+                print(f"lanes_decode {run} ({len(lanes)} lanes): every lane in, a window: verify 45.00 ms, drafting 5.00 ms (1.00 draft-layer calls), the rest 0.00 ms; graph captures in 0 of {len(each)} "
+                      "windows, 0.00 ms each", flush=True)
+            if now.get("FNX_BDECODE_TIMES") == "1": print(f"lanes_decode times {run}:" + "".join(f" {t}:50.00" for t in each), flush=True)
+            print(f"lanes_decode {run} ({len(lanes)} lanes, {groups} group{'s' if groups > 1 else ''}): 0 graphs captured, 0 ms of 4000", flush=True)
             print(f"lanes_decode {run}: {int(bool(limit))} graphs refused on a card behind the first, {int(limit not in (None, '', '0'))} dropped for room, {int(limit == '0')} windows without one, "
                   f"ring tags begun again {int(bool(now.get('FNX_DS41_RING_TAGS')))} times", flush=True)
             if now.get("FNX_BDECODE_IDS") == "1":
                 for i, p in enumerate(lanes): print(f"lanes_decode ids lane={i}:" + "".join(f" {(sum(map(ord, p)) * 7 + k * 31) % 1000}" for k in range(n)), flush=True)
-            if now.get("FNX_BDECODE_TIMES") == "1":   # one lane's windows have up to six rows, of all lanes together sixteen at most
-                rows = [t for t in range(len(lanes), min(6 * len(lanes), 16) + 1)]
-                print(f"lanes_decode times {run}:" + "".join(f" {t}:50.00" for t in rows + rows), flush=True)
             if now.get("FNX_BDECODE_LEAVE_MIB"): print(f"lanes_decode {run}: 0 buffers and graphs made on the full cards, 1000 before, 16 MiB free after it", flush=True)
     settings(seen)
 
@@ -140,6 +151,7 @@ elif me == "fnx_run": lab()
 else:
     settings(os.environ)
     print(f"{me}: a rehearsal, {' '.join(args)}"[:300])
-    source = root / "tools" / f"{me}.cu"   # a verdict for each part where the test has them, and its own
-    for part in re.findall(r'\bpart\("(\w+)"', source.read_text(errors="replace")) if source.is_file() else []: print(f"{me} {part}: PASS")
-    print(f"{me}: PASS")
+    source = root / "tools" / f"{me}.cu"   # a verdict for each part where the test has them, and its own; with the count of what it compared, where the test tells it
+    source = source.read_text(errors="replace") if source.is_file() else ""
+    for part in re.findall(r'\bpart\("(\w+)"', source): print(f"{me} {part}: PASS (3 checks)")
+    print(f"{me}: 9 checks, 0 failed" if " checks, %d failed" in source else f"{me}: PASS (9 checks)" if "PASS (" in source else f"{me}: PASS")

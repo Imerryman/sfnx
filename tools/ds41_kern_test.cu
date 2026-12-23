@@ -1632,7 +1632,7 @@ int main(int argc, char** argv) {
         if (argc == 2 && std::string(argv[1]) == "order") {
             Rng g(0xd5417ull);
             test_request_order(g, router_w(g));
-            std::printf("ds41_kern_test: %s\n", fails ? "FAILED" : "ok");
+            std::printf("ds41_kern_test: %d checks, %d failed\n", checks, fails);
             return fails ? 1 : 0;
         }
         int dev = 0;

@@ -13,6 +13,7 @@
 
 using namespace fnx;
 namespace {
+int checks = 0;   // matrices compared
 void ck(cudaError_t e) {
     if (e != cudaSuccess) throw std::runtime_error(cudaGetErrorString(e));
 }
@@ -201,6 +202,7 @@ void fused(const char* name, const std::vector<Shape>& set, const std::vector<in
                 std::vector<float> a(size_t(T) * stride[i]), b(a.size());
                 ck(cudaMemcpy(a.data(), want[i], a.size() * 4, cudaMemcpyDeviceToHost));
                 ck(cudaMemcpy(b.data(), got[i], b.size() * 4, cudaMemcpyDeviceToHost));
+                ++checks;
                 if (std::memcmp(a.data(), b.data(), a.size() * 4)) {
                     size_t at = 0, n = 0;
                     for (size_t j = a.size(); j-- > 0;)
@@ -258,7 +260,7 @@ int main() {
             fused(("outputs, " + of).c_str(), out, {groups * 4096});
             fused(("out again, " + of).c_str(), {{groups * 1024, 5120, 0, 0}}, {groups * 1024});
         }
-        std::puts("ds41_dense_test: PASS");
+        std::printf("ds41_dense_test: PASS (%d checks)\n", checks);
         return 0;
     } catch (const std::exception& e) {
         std::fprintf(stderr, "ds41_dense_test: %s\n", e.what());
