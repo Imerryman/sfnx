@@ -1,8 +1,7 @@
 # Mistral 5 Flash on six and eight V100s
 
-December 2026. Nothing here has run on a card yet. Shapes come from the headers of ggml-org's MXFP4 GGUF, rates from Nano's and DeepSeek's
-measurements. We have no figures on which experts Flash picks, so every speed is given for three cases: picks as uneven as Nano's, halfway to
-even, and even. The first is the likeliest, the last the worst. A short run on another engine is prepared (`serve/flash/`) to replace the guess.
+December 2026. The port has not run on a card yet. The model has, once: on llama.cpp and six cards, 23 December ([below](#measured-the-model-on-llamacpp)). Shapes come from
+the headers of ggml-org's MXFP4 GGUF, card times from Nano's and DeepSeek's measurements, kept drafts and expert picks from that run.
 
 **State of the port:** the sizes, the file contract, the router's and the decay's formulas, the tokenizer pack and the tools for a small test model
 are written and pass their checks on a CI machine, on upstream and on the DeepSeek branch. The kernels and the engine still know Nano only. The
@@ -10,9 +9,11 @@ checklist below says what comes next.
 
 ## In short
 
-- **Flash would not be significantly faster than DeepSeek V4.1 Flash on this box.** With the same scheduler and assumptions, on eight cards it
-  writes code 15-25% slower and prose 6-19% slower; agents get between 2% more and 33% less done. On six cards it is behind everywhere. That is the
-  best of the three cases. In the other two it is slower in every row.
+- **Flash would be level with DeepSeek V4.1 Flash at best, not significantly faster on this box.** That is the forecast for one and two streams on eight
+  cards. With drafts that stand as often as in our run, it writes code 2-7% slower with today's engine, agents get 2-5% less done, and prose comes a third
+  faster. With the scheduler planned for DeepSeek, code is 9-12% and an agent's work 11-13% slower, prose 19-29% faster.
+- **In normal operation it is likelier to be behind.** Our run was greedy, and sampled text keeps fewer drafts. With the rates assumed before the run, which for prose and conversation
+  were measured at temperature 0.6 on another engine, code is 15-19% behind, agents 13-14%, and prose is level. DeepSeek is as fast at 0.6 as greedy.
 - **It might still finish a task sooner,** because it seems to write less: 135,000 tokens a task against DeepSeek's 235,000 by Artificial Analysis,
   both at maximum effort. We have no count of our own yet.
 - **The model has to earn it first.** Nano's preview passed 73% of Aider Polyglot against Qwen's 84%, with four times Qwen's tokens. So the
@@ -21,12 +22,46 @@ checklist below says what comes next.
   pool, but not both at once, and Flash needs both. It keeps a full copy of the K/V on every card, which Flash cannot afford. Those two come
   first, proven on Nano.
 
+## Measured: the model on llama.cpp
+
+One load on six cards (2x32 and 4x16 GB), 23 December, with `serve/flash/slot.sh`: llama.cpp 3ea58b12 with 67c5ad3dd5, three drafts a pass, greedy. The model fits; loading took 27
+minutes from the file server's hard disks, though the first 60 GB were in memory already.
+
+| Six cards | Flash on llama.cpp, measured | Flash on sfnx, forecast | DeepSeek on sfnx, forecast |
+|---|---|---|---|
+| One stream of code | 14.1 tok/s | 72 tok/s | 97 tok/s |
+| One stream of prose | 11.8 tok/s | 60 tok/s | 46 tok/s |
+| Both at once | 16.3 tok/s | 78 tok/s | 69 tok/s |
+| Reading 4,096 tokens | 35 s | 4.9 s | 4.5 s, measured |
+| Reading 32,768 tokens | 479 s | 27 s | 17 s, between shorter and longer measured reads |
+
+**These speeds say next to nothing about sfnx.** llama.cpp fills the cards block by block: the first 19 of 52 lie there with their experts, the other 33 have theirs in RAM, 139 of
+216 GB. So the CPU computes about 23 of the 36 MoE blocks for every token, whichever experts it picks, and while it wrote no card was more than 16% busy. sfnx keeps the experts
+picked most on the cards and would find 66-85% of these picks there.
+
+**They are also a little too low.** The model's files stayed in the host's file cache, 1 GB a socket was really free, and the kernel tried without end to compact memory that was
+pinned. The interrupts cost about 8% with one stream and 14-16% with several, by the time of each pass against the host's own count. `flash.sh` now gives the cache back after the load.
+
+**What the run does tell about the model** goes into the forecast: how often a draft stands, and which experts are picked. Both are counts, which no interrupt changes.
+
+| Text | Draft 1 / 2 / 3 stands, if those before it did | Tokens a pass | Picks on the hottest 43% / 72% of experts |
+|---|---|---|---|
+| A class with explanations, two answers | 79 / 78 / 73% and 90 / 85 / 84% | 2.9 and 3.3 | 70 / 94% |
+| A function, code only | 97 / 95 / 89% | 3.7 | 70 / 95% |
+| A letter, two answers | 71 / 68 / 57% and 73 / 74 / 60% | 2.5 and 2.6 | 50 / 84% |
+| A bakery's plan, two answers | 75 / 69 / 69% and 72 / 73 / 64% | 2.6 | 53 / 83% |
+| An agent's answer after 9,600 tokens, thinking included | 75 / 72 / 73% | 2.7 | 79 / 96% |
+| The agent's prompt, source code | | | 78-80 / 95-96% |
+
+The experts are ranked on the other texts, as a profile would be, but five texts make a thin profile. **An empty thought does not stop Flash from thinking:** behind one it wrote the class, closed the
+thought and wrote the same class again. That second copy is left out here, as its drafts are easy.
+
 ## Flash against DeepSeek
 
 **One method for both.** The scheduler simulation behind DeepSeek's concurrency plan, with whatever differs between the models made a parameter:
-its output for DeepSeek is unchanged to the byte. DeepSeek's cold experts come from its recorded picks on 18 written prompts. Flash gets the same
-sessions, each pick moved to a Flash expert of the same popularity. Placement, moving experts, server overhead and the two-plane MXFP4 kernels are
-the same; each model has its own best cut between the stages.
+its output for DeepSeek is unchanged to the byte. DeepSeek's kept drafts and cold experts come from its recorded windows on 18 written prompts, greedy and without thinking. Flash gets
+its own, measured as above: for the four prompts both models wrote as they are, for the others from a line through those four. Placement, moving experts, server overhead
+and the two-plane MXFP4 kernels are the same; each model has its own best cut between the stages.
 
 **Checked on DeepSeek,** six cards, against measurements from the night of 22 to 23 December. Both models get the correction in every figure below.
 
@@ -38,59 +73,63 @@ the same; each model has its own best cut between the stages.
 | Two agents | 68 | 56 and 58 | 0.84 |
 | A read of 128,000 tokens, rows/s | 2,745 | 2,404 | 0.88 |
 
-**Eight cards** (4x32 and 4x16 GB), all streams together, tok/s. Flash: picks like Nano's / halfway / even.
+**Eight cards** (4x32 and 4x16 GB), all streams together, tok/s. For three and six streams (*) Flash has Nano's picks in place of its own: five short texts cannot fill them.
 
 | Streams | DeepSeek, today's engine | Flash, today's engine | DeepSeek, new schedule | Flash, new schedule |
 |---|---|---|---|---|
-| Code, 1 | 100 | 82 / 70 / 49 | 111 | 84 / 73 / 49 |
-| Code, 2 | 131 | 105 / 78 / 58 | 163 | 128 / 97 / 61 |
-| Code, 3 | 140 | 116 / 79 / 57 | 169 | 126 / 91 / 57 |
-| Code, 6 | 192 | 162 / 91 / 60 | 229 | 185 / 108 / 61 |
-| Prose, 1 | 60 | 56 / 51 / 42 | 68 | 59 / 53 / 42 |
-| Prose, 2 | 76 | 69 / 57 / 56 | 97 | 87 / 74 / 59 |
-| Prose, 3 | 83 | 72 / 63 / 57 | 102 | 84 / 73 / 58 |
-| Prose, 6 | 106 | 85 / 72 / 63 | 129 | 106 / 85 / 65 |
-| Agents, 1 | 60 | 51 / 43 / 31 | 64 | 51 / 44 / 31 |
-| Agents, 2 | 88 | 75 / 55 / 41 | 108 | 84 / 62 / 44 |
-| Agents, 3 | 102 | 91 / 60 / 44 | 131 | 90 / 67 / 47 |
-| Agents, 6 | 119 | 121 / 66 / 46 | 167 | 112 / 76 / 52 |
-| One agent's turn | 2.2 s | 2.5 / 2.9 / 4.1 s | 2.0 s | 2.5 / 2.9 / 4.1 s |
+| Code, 1 | 100 | 98 (-2%) | 111 | 97 (-12%) |
+| Code, 2 | 131 | 122 (-7%) | 163 | 148 (-9%) |
+| Code, 3 | 140 | 130* (-7%) | 169 | 142* (-16%) |
+| Code, 6 | 192 | 180* (-6%) | 229 | 205* (-10%) |
+| Prose, 1 | 60 | 80 (+35%) | 68 | 81 (+19%) |
+| Prose, 2 | 76 | 100 (+32%) | 97 | 124 (+29%) |
+| Prose, 3 | 83 | 87* (+5%) | 102 | 99* (-2%) |
+| Prose, 6 | 106 | 96* (-10%) | 129 | 116* (-10%) |
+| Agents, 1 | 60 | 57 (-5%) | 64 | 57 (-11%) |
+| Agents, 2 | 88 | 86 (-2%) | 108 | 94 (-13%) |
+| Agents, 3 | 102 | 102* (0%) | 131 | 103* (-22%) |
+| Agents, 6 | 119 | 128* (+8%) | 167 | 124* (-26%) |
+| One agent's turn | 2.2 s | 2.2 s | 2.0 s | 2.2 s |
 | A long read, rows/s | 2,460 | 2,080 | 2,460 | 2,210 |
 
-An agent's turn reads about 200 new tokens and writes 78 or 170. **Six cards**, today's engine, picks like Nano's: code 60-65 tok/s against
-81-101, prose 39-43 against 48-57, agents 38-57 against 47-70, long reads 1,490 rows/s against 2,460. With even picks code falls to 36-40.
+An agent's turn reads about 200 new tokens and writes 78 or 170. **Six cards**, today's engine, one and two streams: code 78 and 91 tok/s against 81 and 83, prose 64 and 69 against 48,
+agents 46 and 62 against 47 and 57, long reads 1,470 rows/s against 2,460. With three and more, and Nano's picks, Flash falls 10-28% behind there.
 
-**Why.** Flash's strong point is real but decides nothing on eight cards:
+**What the measurement changed.** Before it, Flash had Nano's picks and assumed drafts: 74% for code, which is Nano's, and 40% for prose and 48% for conversation, after a benchmark of Basalt's
+([jesdga95/basalt #3503](https://github.com/jesdga95/basalt/pull/3503)). That one samples at temperature 0.6 and drafts from an eighth of the vocabulary; ours is greedy with all of it. So the truth
+for normal operation lies between the second row and the last. One stream, eight cards, today's engine, against DeepSeek:
 
-- **Fewer experts on the CPU.** 68% of Flash's fit in VRAM, 56% of DeepSeek's. But Nano's picks are flatter: its hottest 68% take 97% of the
-  picks, and so do DeepSeek's hottest 56%. Flash reads 0.19 GB of RAM for a token of code and DeepSeek 0.26, and with one stream the CPU pool is
-  idle 80% of the time for either.
+| Measured | Code | Prose | Agent |
+|---|---|---|---|
+| Nothing, the old forecast | -17% | -6% | -15% |
+| The picks alone | -15% | +3% | -14% |
+| The drafts alone | -4% | +19% | -6% |
+| Both | -2% | +35% | -5% |
+
+**Why it is not faster.** Flash's strong point is real but decides nothing on eight cards:
+
+- **Fewer experts on the CPU.** 68% of Flash's fit in VRAM, 56% of DeepSeek's. Flash reads 0.19 GB of RAM for a token of code and DeepSeek 0.31, but with one stream the CPU pool is
+  idle 80 to 90% of the time for either.
 - **More work on the cards.** A window of code takes Flash's cards 27 ms and DeepSeek's 25.
-- **Fewer tokens a window.** DeepSeek's block of five drafts gives 3.4 tokens of code and 1.9 of prose, measured. For Flash's one draft layer the
-  prose and agent figures come from its author's run on another engine (jesdga95/basalt #3503, not checked by us): of every draft offered,
-  40% are kept in prose, 48% in conversation and 93% in structured text. It has none for code, so that is Nano's 74%. That makes 2.7 tokens a window for
-  code with three drafts and 1.4 for prose with one. With the point before, a token of code takes 10.0 ms of the cards against 7.2.
+- **Drafts.** DeepSeek's block of five gives 3.4 tokens a window of code and 1.9 of prose. Flash's one draft layer, asked three times, gives 3.1 of code, and asked twice 2.2 of prose. So a token of
+  code takes 8.7 ms of the cards against 7.2. In prose it is the other way round; with half of DeepSeek's reads from RAM that makes Flash's lead there.
 - Flash's prompts pass all 52 blocks. DeepSeek leaves out half its layers for rows far from the end.
 
-**What could change it.** Flash against DeepSeek on eight cards, picks like Nano's, today's engine, one stream:
+**What could change it.** Flash against DeepSeek on eight cards, today's engine, one stream:
 
 | | Code | Prose | Agent |
 |---|---|---|---|
-| As above | -17% | -6% | -15% |
-| Drafts kept 10 points less often | -26% | -11% | -22% |
-| Drafts kept 10 points more often | -4% | +1% | -9% |
-| Kernels a fifth faster and a small draft vocabulary, for Flash alone | -7% | +2% | -8% |
-| Both of the good ones | +8% | +9% | -1% |
-| No expert ever in RAM | -16% | +3% | -15% |
+| As above | -2% | +35% | -5% |
+| Drafts kept 10 points less often | -16% | +21% | -13% |
+| Drafts kept 10 points more often | +14% | +56% | +4% |
+| Kernels a fifth faster and a small draft vocabulary, for Flash alone | +12% | +52% | +5% |
+| Both of the good ones | +30% | +77% | +14% |
+| No expert ever in RAM | -3% | +35% | -6% |
 
-So better routing than Nano's cannot make Flash faster for code or agents, whatever a profile shows. It would help several streams of prose, up
-to +10% at two and +36% at six.
-
-**Per finished task.** Time is tokens over speed. For one agent, Flash ends first if it writes less than 0.85 / 0.71 / 0.51 times DeepSeek's tokens
-(like Nano / halfway / even). Artificial Analysis counts [135,000 output tokens a task for Flash](https://artificialanalysis.ai/models/mistral-5-0-flash)
-and [235,000 for DeepSeek V4.1 Flash 1214](https://artificialanalysis.ai/models/deepseek-v4-1-flash), a ratio of 0.58; by the plain totals of that
-index it is 0.79. Then Flash would take 7-32% less time with picks like Nano's, 11% more to 18% less halfway, and 14-55% more with even ones.
-That is at maximum effort and on another mix of tasks, so it is a reason to count tokens on our own tasks, not a result.
+**Per finished task.** Time is tokens over speed. One agent on Flash ends first if it writes less than 0.95 times DeepSeek's tokens. Artificial Analysis counts
+[135,000 output tokens a task for Flash](https://artificialanalysis.ai/models/mistral-5-0-flash) and [235,000 for DeepSeek V4.1 Flash 1214](https://artificialanalysis.ai/models/deepseek-v4-1-flash),
+a ratio of 0.58; by the plain totals of that index it is 0.79. Then Flash would take 17-39% less time. That is at maximum effort and on another mix of tasks, so it is a reason
+to count tokens on our own tasks, not a result.
 
 ## What a token needs
 
@@ -184,8 +223,8 @@ upstream also at the attention output. GDP steps, the K/V store, the top 2,048, 
 bias, over their sum, times 3.16. The decay is exp(clamp(softplus(alpha + dt) · a, -20, 0)). A decay of e^-20 is 2e-9, so logits would not show a
 missing floor: the kernel needs its own test.
 
-**Where the files live.** The GPU host has room for the small model, not for 243 GB, and no free slot for a second drive. The file server's own NVMe drive has the room
-and would serve the files in about four minutes instead of 22 to 24; it also carries other machines' disks, so that is the owner's decision.
+**Where the files live.** The GPU host has room for the small model, not for 243 GB, and no free slot for a second drive. The file server's own NVMe drive has the room, but it
+also carries other machines' disks, and a steady copy onto it doubled the time of their small writes. So the files stay on its hard disks: 27 minutes a load in the one run.
 
 **Not open:** the chat template. Four shapes of conversation render differently by the GGUF's template and by Nano's, which mirrors Mistral's own
 library (a picture after its text, an answer ending in a space, the same before a call, thinking sent as `reasoning`). The pack takes Nano's.
@@ -198,11 +237,15 @@ prompt chunk the same. So heads can stay even, which needs no code.
 ## Risks
 
 1. **Quality.** Mistral's own card puts Flash level with DeepSeek overall and behind it on coding.
-2. **Disk.** The files are 243 GB and the GPU host has 101 GB free. A run on another engine reads them once from the file server's disks, 22
-   to 24 minutes; an engine under development needs a faster home for them.
-3. **The comparison.** DeepSeek's agents measured 16% below the method's figure and six streams 29% below. Flash gets the same correction, but its
-   own error may differ. Its card times rest on Nano's kernels, which have had less work than DeepSeek's.
+2. **Disk.** The files are 243 GB and the GPU host has about 80 GB free. A run on another engine reads them once from the file server's hard disks, 22
+   to 27 minutes; an engine under development needs a faster home for them.
+3. **The forecast.** Flash's drafts and picks come from five greedy texts, and the rates of eight more texts from a line through four. Sampling and longer thinking are not in it. The quality
+   trial would settle that: it samples at temperature 1.0 and counts the drafts.
+   DeepSeek's agents measured 16% below the method's figure and six streams 29% below; Flash gets the same correction, but its own error may differ. Its
+   card times rest on Nano's kernels, which have had less work than DeepSeek's.
 4. **Untested base.** Nano's stages and CPU tier wait for their first run on cards (an older two-process version of the stages gained 17-22% on
    six cards with six streams), refuse to run together, and upstream has since changed the same files (#50, #51).
-5. **Exactness.** CPU and card round experts differently, so a token can change when an expert moves. DeepSeek has the same property; its
+5. **Memory.** On six cards 130 GB of experts are pinned in RAM. Whatever else fills it, a file cache is enough, can set off the kernel's compaction: up to 3 million interrupts a second, seen
+   with llama.cpp here and worse with another engine. Give the cache back after a load, and keep some GB free on each socket.
+6. **Exactness.** CPU and card round experts differently, so a token can change when an expert moves. DeepSeek has the same property; its
    KL bars apply.
