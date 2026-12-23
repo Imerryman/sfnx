@@ -95,6 +95,7 @@ def lab():   # fnx_run MODEL lanes_decode block N RUN...
                 print(f"lanes_decode times {run}:" + "".join(f" {t}:50.00" for t in rows + rows), flush=True)
             if now.get("FNX_BDECODE_LEAVE_MIB"): print(f"lanes_decode {run}: 0 buffers and graphs made on the full cards, 1000 before, 16 MiB free after it", flush=True)
     settings(seen)
+    sys.exit(int(os.environ.get("STAND_IN_RC", 0)))   # (a test's: a lab that has done all of its work and fails)
 
 
 def serve():

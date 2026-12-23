@@ -20,9 +20,9 @@ grep "^turns arm\|FAILED" /out/gate.log | cut -c1-900 >> /out/summary.txt
 worst=0
 (( ran == 0 )) || { say "THE GATE IS VOID: the lab's rc=$ran"; worst=3; }
 for t in turns long; do
-    [[ $t == turns ]] && runs=2 || runs=3
+    [[ $t == turns ]] && runs=2 arms=$ARMS || runs=3 arms=$LONG
     also=(); [[ $t == turns && -s /out/rest.txt ]] && also=(--also /out/rest.txt)
-    python3 serve/ds41/read_gate.py "/out/$t.txt" --runs $runs "${also[@]}" > "/out/$t.out" 2>&1; rc=$?
+    python3 serve/ds41/read_gate.py "/out/$t.txt" --arms="$arms" --runs $runs "${also[@]}" > "/out/$t.out" 2>&1; rc=$?
     (( rc > worst )) && worst=$rc
     cat "/out/$t.out" >> /out/summary.txt
 done

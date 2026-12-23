@@ -39,6 +39,9 @@ struct BulkOption {
     // FNX_DS41_BULK_BESIDE=N: other streams' windows run on the cards between a read's layers, and the CPU pool takes a read's experts N at a time,
     // so that a window waits for no more than those (150 us each). As many whether anybody else is there or not: the same bits.
     int beside = 0;
+    // FNX_DS41_BULK_BESIDE_FROM=N: only beside a read with N rows to go or more. A shorter one has the cards to itself, and the streams wait: 191 rows took 2.1 s
+    // beside two that wrote and 0.9 alone, and gave the two 0.1 s of writing for that.
+    int beside_from = 0;
     // FNX_DS41_BULK_APART=1: while such windows run, whatever the read needs from elsewhere (an expert on its way to the cards, the CPU's rows, the
     // first stage's) is waited for by the read's own thread. Without, the cards' streams wait, and every window behind in them. The same bits.
     bool apart = false;
@@ -66,6 +69,9 @@ inline BulkOption bulk_option(bool staged_pool, bool compact) {
     o.ordered = env_int("FNX_DS41_BULK_AGAINST", 0) != 0;
     const auto beside = env_int("FNX_DS41_BULK_BESIDE", o.beside);
     if (beside < 0 || beside > NEXP) throw std::runtime_error("FNX_DS41_BULK_BESIDE: 0 to " + std::to_string(NEXP) + " experts");
+    const auto from = env_int("FNX_DS41_BULK_BESIDE_FROM", 0);
+    if (from < 0 || from > 1 << 20 || (from && !beside)) throw std::runtime_error("FNX_DS41_BULK_BESIDE_FROM: 0 to 1048576 rows, with FNX_DS41_BULK_BESIDE");
+    o.beside_from = int(from);
     const auto apart = env_int("FNX_DS41_BULK_APART", 0);
     if ((apart != 0 && apart != 1) || (apart && !beside)) throw std::runtime_error("FNX_DS41_BULK_APART: 0 or 1, with FNX_DS41_BULK_BESIDE");
     o.apart = apart != 0;

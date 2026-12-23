@@ -44,7 +44,7 @@
 #include <iterator>
 #include <stdexcept>
 
-#include "turns_cuts.hpp"
+#include "turns.hpp"
 #include "../src/engine.hpp"
 #if FNX_DS41
 #include "../src/ds41_runtime.hpp"
@@ -1440,6 +1440,7 @@ static int lanes_decode_run(fnx::Engine& e, const std::string& run, const LanePr
                 return any;
             };
             e.bulk_beside_end = drain;
+            if ((int) prompts[(size_t) joined].size() <= e.bulk_beside_from()) e.bulk_beside = nullptr, e.bulk_beside_end = nullptr;   // (as a short one in the server)
 #endif
             read_lane(joined);
 #if FNX_DS41
@@ -1515,7 +1516,7 @@ static int lanes_decode_run(fnx::Engine& e, const std::string& run, const LanePr
             const auto t0 = std::chrono::steady_clock::now();
             const long had = std::accumulate(got.begin(), got.end(), 0L), was = windows;
 #if FNX_DS41
-            e.bulk_beside = window;
+            if ((int) prompts[(size_t) joined].size() > e.bulk_beside_from()) e.bulk_beside = window;
 #endif
             read_lane(joined);
 #if FNX_DS41
@@ -1588,11 +1589,12 @@ static int turns_run(fnx::Model& m, const std::string& run) {
     const auto behind = fnx::env_int("FNX_TURNS_FORCED", 1);
     if (behind < 1 || behind > 256) { std::fprintf(stderr, "turns: FNX_TURNS_FORCED: 1 to 256 tokens\n"); return 2; }
     const char* path = std::getenv("FNX_TURNS_TABLE");
-    const std::unique_ptr<std::FILE, int (*)(std::FILE*)> table(path && *path ? std::fopen(path, "ab") : nullptr, std::fclose);
-    if (path && *path && !table) { std::perror(path); return 2; }
+    const std::unique_ptr<std::FILE, int (*)(std::FILE*)> file(path && *path ? std::fopen(path, "ab") : nullptr, std::fclose);
+    if (path && *path && !file) { std::perror(path); return 2; }
+    const bool moves = std::any_of(arms.begin(), arms.end(), [](const std::string& arm) { return arm == "moved" || !arm.rfind("moved+", 0); });
     std::ifstream list(a[1]);
     if (!list) { std::perror(a[1].c_str()); return 2; }
-    const auto plan = turns_cuts(list, ids.size(), int(behind), bool(table));   // (throws what is wrong with it)
+    const auto plan = turns_cuts(list, ids.size(), int(behind), bool(file), moves);   // (throws what is wrong with it)
     const auto& cuts = plan.reads;
     using Clock = std::chrono::steady_clock;
     const auto since = [](Clock::time_point t) { return std::chrono::duration<double, std::milli>(Clock::now() - t).count(); };
@@ -1640,15 +1642,8 @@ static int turns_run(fnx::Model& m, const std::string& run) {
     auto t0 = Clock::now();
     e.prefill(part(0, cuts[0].second));
     std::printf("turns %s: %d tokens read in %.1f s\n", a[0].c_str(), cuts[0].second, since(t0) / 1e3);
-    if (table) {
-        std::fprintf(table.get(), "# %s %s: turn, rows read, tokens held, token behind them, arm, repeat, what the text's next token costs (nat), entropy, first choice, its lead over the second (nat), KL to it from every arm\n",
-                     a[0].c_str(), a[1].c_str());
-        for (size_t i = 0; i < arms.size(); ++i) std::fprintf(table.get(), "# arm %zu %s\n", i, arms[i].c_str());
-        std::fprintf(table.get(), "# reads");   // how many tokens behind each are to come; and "# end" when all have (read_gate.py wants both)
-        for (int tokens : plan.behind) std::fprintf(table.get(), " %d", tokens);
-        std::fprintf(table.get(), "\n");
-        std::fflush(table.get());
-    }
+    std::optional<TurnsTable> table;
+    if (file) table.emplace(file.get(), a[0] + " " + a[1], arms, plan.behind, reps);
     std::vector<std::vector<double>> ms(arms.size());   // [arm]: a turn's best read, by turn
     std::vector<std::vector<double>> all(arms.size());
     std::vector<double> kl(arms.size(), 0), worst(arms.size(), 0);
@@ -1686,7 +1681,7 @@ static int turns_run(fnx::Model& m, const std::string& run) {
         forced(held);
         const auto state = e.save_state(false);
         if (!quiet)
-            for (int i = 0; i < 3; ++i) e.window(part(e.pos(), e.pos() + 1));
+            for (int i = 0; i < turns_settling(ids.size(), held); ++i) e.window(part(e.pos(), e.pos() + 1));
         const int more = behind_at(t);
         std::vector<Behind> logits;
         std::vector<std::vector<double>> got(arms.size());
@@ -1709,10 +1704,10 @@ static int turns_run(fnx::Model& m, const std::string& run) {
                 const auto was = placed();
                 e.load_state(*state);
                 e.hold_experts(false);
-                const int from = int((1000 + 500 * t) % size_t(std::max(1, held - 100)));
+                const int from = turns_moved_from(t, held);
                 for (int k = 0; k < 16; ++k) e.window(part(from + 5 * k, from + 5 * k + 5));
                 e.hold_experts(true);
-                for (int k = 80; k < 83; ++k) e.window(part(from + k, from + k + 1));
+                for (int k = 80; k < TURNS_MOVED; ++k) e.window(part(from + k, from + k + 1));
                 const auto now = placed();
                 int in = 0;
                 for (size_t x = 0; x < now.size(); ++x) in += now[x] && !was[x];
@@ -1747,12 +1742,9 @@ static int turns_run(fnx::Model& m, const std::string& run) {
                     if (x != size_t(top)) next = std::max(next, lp[x]);
                     entropy -= double(b.p[at + x]) * double(lp[x]);
                 }
-                std::fprintf(table.get(), "%zu %d %d %d %zu %d %.6f %.4f %ld %.4f", t, read - held, held, j, b.arm, b.rep, -double(lp[ids[size_t(read + j) + 1]]), entropy, long(top),
-                             double(lp[top] - next));
-                for (double d : from) std::fprintf(table.get(), " %.4e", d);
-                std::fprintf(table.get(), "\n");
+                table->row({t, read - held, held, j, b.arm, b.rep, -double(lp[ids[size_t(read + j) + 1]]), entropy, long(top), double(lp[top] - next), from});
             }
-        if (table) std::fflush(table.get());
+        if (table) table->flush();
         if (arms.size() > 1 && here[1] > farthest) farthest = here[1], far_turn = t, far_arms = logits;
         std::printf("turns %zu: %d rows at %d, ms:", t, read - held, held);
         for (size_t i = 0; i < arms.size(); ++i) {
@@ -1818,7 +1810,7 @@ static int turns_run(fnx::Model& m, const std::string& run) {
         std::printf("turns arm %zu %s: %.1f rows a read, median %.1f ms, mean %.1f, best of each turn %.1f; against the first %+.1f +- %.1f; logits' KL to its first read mean %.1e worst %.1e, %d of %.0f another first token\n",
                     i, arms[i].c_str(), double(rows) / double(turns), middle(all[i]), mean, middle(ms[i]), apart, turns > 1 ? std::sqrt(spread / double(turns - 1) / double(turns)) : 0., kl[i] / n, worst[i], other[i], n);
     }
-    if (table && (std::fprintf(table.get(), "# end\n") < 0 || std::fflush(table.get()) || std::ferror(table.get()))) { std::fprintf(stderr, "turns: %s could not be written\n", path); return 1; }
+    if (table && !table->whole()) { std::fprintf(stderr, "turns: %s is not whole\n", path); return 1; }
     std::printf("turns: the window behind a read %.1f ms\n", window_ms);   // (its first, with FNX_TURNS_FORCED)
     std::fflush(stdout);
     return 0;

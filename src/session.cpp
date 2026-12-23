@@ -157,7 +157,17 @@ Session::Session(Engine& e, int K, int lookup_k, std::vector<int> eos, int turn,
 
 bool Session::is_eos(int t) const { return std::find(eos_.begin(), eos_.end(), t) != eos_.end(); }
 
+// A read that is stopped on its way, or fails, leaves by a throw. What it has put into the cache by then takes of the budget like everything else
 void Session::read(const std::vector<int>& prompt, GenStats& st, const std::function<void(int, int)>& progress, const ReadHints& hints) {
+    try {
+        read_prompt_(prompt, st, progress, hints);
+    } catch (...) {
+        evict(0);
+        throw;
+    }
+}
+
+void Session::read_prompt_(const std::vector<int>& prompt, GenStats& st, const std::function<void(int, int)>& progress, const ReadHints& hints) {
     if (prompt.empty()) throw std::runtime_error("session: an empty prompt");
     e_.use_lane(lane_);
     if ((int) prompt.size() + 1 > e_.max_ctx()) throw Refused("session: the prompt does not fit the context");
@@ -236,7 +246,7 @@ void Session::read(const std::vector<int>& prompt, GenStats& st, const std::func
         live_ = std::move(c);
         std::fprintf(stderr, "conversation cache: restored %zu tokens in %.0f ms, parked=%zu bytes=%zu\n", from_parked, ms_since(t_load),
                      cache_->parked.size(), bytes_held());
-    } else if (from_live < hist.size()) {
+    } else if (from_live < hist.size() || e_.read_to() == Engine::LANE_LOST) {   // (a lost lane has to go back, be it to a checkpoint at its very end, or be it empty)
         if (from_live * 2 < hist.size() || hist.size() - from_live >= DROP_PARK_MIN) park_live();
         if (ck_live >= 0) {
             const auto t_load = std::chrono::steady_clock::now();
@@ -284,7 +294,7 @@ void Session::read(const std::vector<int>& prompt, GenStats& st, const std::func
                 ~GoOn() { e.bulk_go_on = nullptr, e.bulk_beside = nullptr, e.bulk_beside_end = nullptr, e.bulk_most = 0; }
             } asked{e_};
             e_.bulk_go_on = hints.go_on;
-            e_.bulk_beside = hints.beside, e_.bulk_beside_end = hints.beside_end;
+            if (int(body - at) >= hints.beside_from) e_.bulk_beside = hints.beside, e_.bulk_beside_end = hints.beside_end;
             e_.bulk_most = hints.chunk_rows ? hints.chunk_rows() : 0;
             struct Told {
                 Engine& e;
@@ -359,23 +369,33 @@ void Session::checkpoint(Conv& c, GenStats& st) {
     st.save_ms += ms_since(t0);
 }
 
-size_t Session::bytes_held() const {
-    std::set<const Engine::SeqState*> held;   // once each: a first message shares its checkpoints with the conversations that start from it, on any lane
+// Everything the cache's sessions hold, on their lanes and parked, each state once: a first message shares its checkpoints with the conversations that start from
+// it. How many of them are checkpoints
+size_t Session::held_(size_t& bytes) const {
+    std::set<const Engine::SeqState*> whole, inside;
     const auto add = [&](const Conv& c) {
-        if (c.kv) held.insert(c.kv.get());
-        for (const State& s : c.ckpts) held.insert(s.get());
+        if (c.kv) whole.insert(c.kv.get());
+        for (const State& s : c.ckpts) inside.insert(s.get());
     };
     for (const Conv* c : cache_->live) add(*c);
     for (const Conv& c : cache_->parked) add(c);
-    size_t t = 0;
-    for (const auto* s : held) t += s->total();
-    return t;
+    bytes = 0;
+    for (const auto* s : whole) bytes += s->total();
+    for (const auto* s : inside) bytes += s->total();
+    return inside.size();
+}
+
+size_t Session::bytes_held() const {
+    size_t bytes = 0;
+    held_(bytes);
+    return bytes;
 }
 
 // the live sequence to host memory, if it is long enough to be worth the copy
 void Session::park_live_() {
     const std::vector<int>& hist = e_.history();
     if (cache_->budget == 0 || hist.size() < PARK_MIN) return;
+    if (e_.read_to() == Engine::LANE_LOST && live_.ckpts.empty()) return;   // (nothing to begin from in it)
     for (const Conv& p : cache_->parked)   // already parked as it is (a conversation brought back and left unchanged)
         if (p.kv->tokens == hist) return;
     Conv c;
@@ -424,9 +444,9 @@ void Session::clone_from(const Session& donor, size_t upto) {
 #if FNX_DS41
     e_.refuse_half_read(donor.lane_, "clone_from");
 #endif
-    const State* at = nullptr;
+    State at;   // (held here: park() may put it out of the donor's checkpoints, when the budget is short)
     for (const State& s : donor.live_.ckpts)
-        if (s->tokens.size() <= upto && (!at || s->tokens.size() > (*at)->tokens.size())) at = &s;
+        if (s->tokens.size() <= upto && (!at || s->tokens.size() > at->tokens.size())) at = s;
     if (!at) throw std::runtime_error("session: clone_from: the donor has no checkpoint inside " + std::to_string(upto) + " tokens");
     const int was = e_.lane();
     try {
@@ -435,10 +455,10 @@ void Session::clone_from(const Session& donor, size_t upto) {
         std::shared_ptr<Engine::SeqState> state = e_.save_state(true);
         e_.use_lane(lane_);
         e_.load_state(*state);
-        e_.load_state(**at);   // back to the checkpoint; the pages past it go back to the pool
+        e_.load_state(*at);   // back to the checkpoint; the pages past it go back to the pool
         live_ = donor.live_;   // the checkpoints are immutable and apply to the copied K/V too
         live_.kv.reset();
-        const size_t keep = (*at)->tokens.size();
+        const size_t keep = at->tokens.size();
         live_.ckpts.erase(std::remove_if(live_.ckpts.begin(), live_.ckpts.end(), [&](const State& s) { return s->tokens.size() > keep; }),
                           live_.ckpts.end());
         e_.use_lane(was);
@@ -470,10 +490,8 @@ void Session::evict(size_t need) {
 
 CacheStats Session::cache_stats() const {
     CacheStats s;
-    s.checkpoints = (int) live_.ckpts.size();
-    for (const Conv& c : cache_->parked) s.checkpoints += (int) c.ckpts.size();
+    s.checkpoints = (int) held_(s.bytes);
     s.parked = (int) cache_->parked.size();
-    s.bytes = bytes_held();
     s.evictions = cache_->evictions;
     return s;
 }

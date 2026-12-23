@@ -5,6 +5,7 @@
 
 #include <chrono>
 #include <functional>
+#include <optional>
 #include <random>
 #include <vector>
 
@@ -106,5 +107,17 @@ private:
     void draft_next(const std::vector<BatchLane*>& lanes, const std::vector<int>& going, const std::vector<int>& r0,
                     const std::vector<std::vector<int>>& got, const std::vector<int>& limit);
 };
+
+// A slot's prompt has been read, and it decodes from here on. first: its reply's first token, where a window of its own has made that; else the next window makes it,
+// with drafts like every window after it (FNX_DS41_DRAFT_FIRST). x: its lane's next row. tools/sfnx.cpp's slots, and one of tools/ds41_session_test.cpp's
+template <class Slot> void start_decoding(Slot& slot, BatchDecoder* dec, const Sampling& s, int max_new, std::vector<int> prompt, std::optional<int> first) {
+    if (first) prompt.push_back(*first);
+    slot.decoding = true;
+    slot.max_new = max_new;
+    slot.produced = first ? 1 : 0;
+    slot.rounds = 0;
+    slot.x = prompt.back();
+    if (dec) dec->join(slot.bl, slot.lane, s, slot.rng, std::move(prompt), first ? 0 : max_new);
+}
 
 }  // namespace fnx

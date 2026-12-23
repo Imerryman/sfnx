@@ -76,13 +76,14 @@ struct ReadHints {
     std::function<bool()> go_on;   // whether a read of many rows should start another chunk (Engine::bulk_go_on); null: yes
     std::function<bool()> beside;   // what else the cards may do between a bulk read's layers (Engine::bulk_beside); null: nothing
     std::function<void()> beside_end;   // Engine::bulk_beside_end
+    int beside_from = 0;                // both only for a read with so many tokens to go: a shorter one has the cards to itself
     std::function<int()> chunk_rows;   // how many rows its next chunks may have (Engine::bulk_most); null: 0, as configured
     // read's progress, tokens of all: only to be told. Where it begins, then between a bulk read's chunks, where the lane is not there yet; null: nobody asks
     std::function<void(int, int)> under_way;
 #endif
 };
 
-struct CacheStats {
+struct CacheStats {   // of the whole cache, whichever of its sessions is asked: what they have on their lanes and what is parked, a state shared by several once
     int checkpoints = 0, parked = 0;
     size_t bytes = 0;
     long evictions = 0;
@@ -98,7 +99,7 @@ struct CachedConv {
     bool first = false;   // a first message (system prompt, tools) on its own: it stays parked when a conversation starts from it
 };
 // the parked conversations of one engine, shared by its sessions: a conversation parked from one lane can come back on
-// another
+// another. All of them, and the sessions, belong to the thread that calls the engine: nothing here is locked, and a session makes room in another's checkpoints
 struct ConvCache {
     std::vector<CachedConv> parked;
     std::vector<CachedConv*> live;   // what its sessions have on their lanes: those checkpoints take of the budget as well
@@ -149,6 +150,9 @@ public:
             if (s->tokens.size() <= tokens) best = std::max(best, s->tokens.size());
         return best;
     }
+    // of a prompt that goes along with this lane for `shared` tokens, how many need not be read again: all of them, or, if a read of the lane has failed
+    // (Engine::LANE_LOST), up to its last checkpoint within the prompt's body, the tokens before its last
+    size_t reusable(size_t shared, size_t body) const { return e_.lane_lost(lane_) ? checkpoint_within(std::min(shared, body)) : shared; }
     // FNX_PROMPT_CHECKPOINT=1: read() keeps the state at the end of every prompt, so that a turn whose reply comes back otherwise than it was
     // written (cut short, rendered anew) reads what is new and not the whole last message again
     bool prompt_checkpoint = false;
@@ -169,6 +173,8 @@ private:
     using State = std::shared_ptr<Engine::SeqState>;
     using Conv = CachedConv;
     Conv live_;
+    void read_prompt_(const std::vector<int>& prompt, GenStats& st, const std::function<void(int, int)>& progress, const ReadHints& hints);
+    size_t held_(size_t& bytes) const;
     size_t bytes_held() const;
     void evict(size_t need);
     void park_live_();

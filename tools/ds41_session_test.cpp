@@ -2,6 +2,7 @@
 #include "../src/batch.hpp"
 #include "../src/ds41_admit_overlap.hpp"
 #include "../src/ds41_bulk_flow.hpp"
+#include "../src/ds41_bulk_lane.hpp"
 #include "../src/ds41_prompt_pipeline.hpp"
 #include "../src/ds41_verify_timing.hpp"
 #include "lanes_decode_report.hpp"
@@ -12,6 +13,7 @@
 #include <cstdlib>
 #include <deque>
 #include <map>
+#include <new>
 #include <numeric>
 #include <thread>
 
@@ -58,6 +60,8 @@ struct PromptExercise {
     bool active = false, capable = true, leave_ticket = false, in_bulk = false;   // in_bulk: what the engine says of itself
     int bulk = 0;            // reads of so many rows and more go in bulk, chunks of 50
     bool stops_short = false;   // a bulk read that ends early though nobody asked it to
+    bool no_memory = false;     // nor is there any, once it is through, for the history to grow
+    bool loses_lane = false;    // a read in windows: its lane is lost behind the first of them, before its callback hears of it
     int outstanding = 0;
     std::vector<int> pair_starts, checkpoints, bulk_reads, bulk_limits;
     std::vector<int> prompt, parked, loaded;   // prompt: any tokens, not the count from one; positions whole states were saved at, and put back
@@ -75,7 +79,39 @@ constexpr int eos = 99;
 void require(bool ok, const char* message) {
     if (!ok) throw std::runtime_error(std::string(script.name) + ": " + message);
 }
+
+struct Interrupt {};   // a caller's progress that ends the read
+std::atomic<size_t> no_memory_from{0};   // the next allocation of so many bytes or more fails (0: none does)
+
+// What the cards hold of a lane's last rows: their tokens, each over the one RING rows before it. A saved state takes them along as they are.
+constexpr int RING = 64;
+std::map<int, std::vector<int>> rings;   // [lane]
+std::map<const Engine::SeqState*, std::vector<int>> saved_rings;
+void ring_rows(int lane, int from, const std::vector<int>& tokens, int first, int n) {
+    auto& ring = rings[lane];
+    ring.resize(RING, -1);
+    for (int t = first; t < first + n; ++t) ring[size_t(from + t) % RING] = tokens[size_t(t)];
+}
+bool ring_holds(int lane, const std::vector<int>& history) {
+    auto& ring = rings[lane];
+    ring.resize(RING, -1);
+    for (size_t t = history.size() > RING ? history.size() - RING : 0; t < history.size(); ++t)
+        if (ring[t % RING] != history[t]) return false;
+    return true;
+}
 }  // namespace
+
+// (every allocation of this program: one of them may be made to fail)
+void* operator new(std::size_t n) {
+    if (const size_t from = no_memory_from; from && n >= from) {
+        no_memory_from = 0;
+        throw std::bad_alloc();
+    }
+    if (void* p = std::malloc(n ? n : 1)) return p;
+    throw std::bad_alloc();
+}
+void operator delete(void* p) noexcept { std::free(p); }
+void operator delete(void* p, std::size_t) noexcept { std::free(p); }
 
 namespace fnx {
 // Link stand-ins for Engine and its unused model handles. Session itself is compiled
@@ -87,11 +123,13 @@ Model::Model(const std::string& path, Load, Store*, const std::string*) : g(path
 Engine::Engine(Model& model, int context, int lanes) : m_(model), max_ctx_(context) {
     lanes_.resize((size_t) lanes);
     for (auto& lane : lanes_) lane.pages.push_back(0);
+    rings.clear();
 }
 Engine::~Engine() = default;
 
 void Engine::use_lane(int lane) {
     require(lane >= 0 && (size_t) lane < lanes_.size(), "unexpected lane");
+    if (lane != cur_ && !pending_.empty()) throw std::runtime_error("use_lane: a window is not committed");   // (as the engine does)
     lanes_[cur_].pos = pos_, lanes_[cur_].history = std::move(history_);
     pos_ = lanes_[lane].pos, history_ = std::move(lanes_[lane].history);
     cur_ = lane;
@@ -115,41 +153,55 @@ int Engine::in_flight() const { return prompt_test.outstanding; }
 void Engine::start_next() {}
 
 void Engine::prefill(const std::vector<int>& tokens, int after) {
+    const PromptPhase phase(*this);
     if (prompt_test.active) {
         const auto& p = prompt_test.prompt;
         if (p.empty()) require(tokens.front() == pos_ + 1 && after == pos_ + int(tokens.size()) + 1, "wrong segment or seed");
         else require(std::equal(tokens.begin(), tokens.end(), p.begin() + pos_) && after == p[size_t(pos_) + tokens.size()], "wrong segment or seed");
         require(!read_to() || pos_ + int(tokens.size()) >= read_to(), "a lane whose read was stopped is asked to stop before that read's end");   // (the engine's rule)
+        require(ring_holds(cur_, history_), "a read goes on behind rows that are not the lane's own");
         if (!on_prefill_chunk && prompt_test.bulk && int(tokens.size()) >= prompt_test.bulk) {
-            lanes_[size_t(cur_)].read_to = std::max(lanes_[size_t(cur_)].read_to, pos_ + int(tokens.size()));
-            // The real read's order of things with nothing for the cards to do: where it stops and what it says of itself is not made up here. A chunk ends once
-            // the one before it has been told of, if anybody is.
-            std::vector<int> chunks;
-            for (int left = int(tokens.size()); left > 0; left -= chunks.back()) chunks.push_back(std::min(50, left));
-            std::atomic<int> told{0};
-            ds41::BulkWork work;
-            work.free = work.embed = [](int) {};
-            work.engram = work.first = [](int, int) {};
-            work.second = [&](int c) {
-                for (int ms = 0; bulk_through && told < 50 * c; ++ms) {
-                    if (ms == 5000) throw std::runtime_error("a chunk is through and nobody says so");
-                    std::this_thread::sleep_for(std::chrono::milliseconds(1));
-                }
-            };
-            work.go_on = [&] { return !prompt_test.stops_short && (!bulk_go_on || bulk_go_on()); };
-            if (bulk_through) work.through = [&](int rows) { bulk_through(rows), told = rows; };
-            ds41::BulkFlow flow(chunks, 1, 2, 2, false);
-            const int read = flow.run(work);
-            if (flow.failed()) std::rethrow_exception(flow.failed());
-            const int rows = std::accumulate(chunks.begin(), chunks.begin() + read, 0);
+            // The real read's order of things (ds41_bulk_flow.hpp) and what it does with the lane (ds41_bulk_lane.hpp), with nothing for the cards to do but to put its
+            // rows into the ring. A chunk ends once the one before it has been told of, if anybody is.
+            std::vector<int> chunks, at{0};
+            for (int left = int(tokens.size()); left > 0; left -= chunks.back()) chunks.push_back(std::min(50, left)), at.push_back(at.back() + chunks.back());
+            std::exception_ptr theirs;
+            const int rows = bulk_on_lane(tokens, false, bulk_beside, [&](const std::function<bool()>& beside) {
+                const int lane = cur_, from = pos_;
+                std::atomic<int> told{0}, others{0};
+                const auto wait = [](auto ready, const char* why) {
+                    for (int ms = 0; !ready(); ++ms) {
+                        if (ms == 5000) throw std::runtime_error(why);
+                        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                    }
+                };
+                ds41::BulkWork work;
+                work.free = work.embed = [](int) {};
+                work.engram = [](int, int) {};
+                work.first = [&](int, int c) { ring_rows(lane, from, tokens, at[size_t(c)], chunks[size_t(c)]); };
+                work.second = [&](int c) {
+                    wait([&] { return !bulk_through || told >= at[size_t(c)]; }, "a chunk is through and nobody says so");
+                    if (beside && c + 1 == int(chunks.size())) wait([&] { return others > 0; }, "nobody else gets the cards");
+                };
+                work.go_on = [&] { return !prompt_test.stops_short && (!bulk_go_on || bulk_go_on()); };
+                if (bulk_through) work.through = [&](int n) { told = n, bulk_through(n); };
+                if (beside) work.beside = [&] { return ++others, beside(); };
+                ds41::BulkFlow flow(chunks, 1, 2, 2, false);
+                const int read = flow.run(work);
+                if (flow.failed()) std::rethrow_exception(flow.failed());
+                theirs = flow.beside_failed;
+                if (prompt_test.no_memory) history_.shrink_to_fit(), no_memory_from = 10000;
+                return at[size_t(read)];
+            });
             prompt_test.bulk_reads.push_back(rows), prompt_test.bulk_limits.push_back(bulk_most);
-            history_.insert(history_.end(), tokens.begin(), tokens.begin() + rows);
-            pos_ += rows;
+            if (theirs) std::rethrow_exception(theirs);
             return;
         }
         if (!on_prefill_chunk) {
             require((tokens.size() == 64 || read_to()) && can_pair_prompt() && !in_flight(), "bad pair submission");
+            { const PromptRows own(*this); refuse_window(cur_, "verify"); }   // (its windows)
             prompt_test.pair_starts.push_back(pos_);
+            ring_rows(cur_, pos_, tokens, 0, int(tokens.size()));
             history_.insert(history_.end(), tokens.begin(), tokens.end());
             pos_ += int(tokens.size());
             prompt_test.outstanding = int(prompt_test.leave_ticket);
@@ -157,9 +209,12 @@ void Engine::prefill(const std::vector<int>& tokens, int after) {
         }
         for (size_t i = 0; i < tokens.size();) {
             const int n = ds41::prompt_chunk(tokens.size() - i, 32);
+            { const PromptRows own(*this); refuse_window(cur_, "verify"); }
+            ring_rows(cur_, pos_ - int(i), tokens, int(i), n);
             history_.insert(history_.end(), tokens.begin() + i, tokens.begin() + i + n);
             pos_ += n;
             i += n;
+            if (prompt_test.loses_lane) lanes_[size_t(cur_)].read_to = LANE_LOST;
             on_prefill_chunk(int(i));
         }
         return;
@@ -186,7 +241,7 @@ void Engine::prefill(const std::vector<int>& tokens, int after) {
 }
 
 std::vector<int> Engine::verify(const std::vector<int>& rows) {
-    refuse_half_read(cur_, "verify");
+    refuse_window(cur_, "verify");   // (the engine's own question, stage_launch)
     require(pending_.empty(), "verify with an uncommitted window");
     require(!rows.empty() && pos_ + (int) rows.size() <= max_ctx_, "verify exceeds context");
     require(script.verified < script.windows.size(), "unexpected verify call");
@@ -225,7 +280,7 @@ Engine::Ticket Engine::launch_rows(const std::vector<int>& lanes, const std::vec
     require(!lanes.empty() && lanes.size() == counts.size() && rows.size() <= MAXT, "invalid verify shape");
     size_t total = 0;
     for (size_t i = 0; i < lanes.size(); ++i) {
-        refuse_half_read(lanes[i], "launch_rows");
+        refuse_window(lanes[i], "launch_rows");
         require(counts[i] > 0 && lane_pos(lanes[i]) + counts[i] <= max_ctx_, "invalid verify count");
         total += counts[i];
         for (const auto& window : pending)
@@ -272,6 +327,7 @@ std::shared_ptr<Engine::SeqState> Engine::save_state(bool kv) {
     if (!prompt_test.active || (kv && prompt_test.prompt.empty()) || in_flight()) throw std::logic_error("unexpected save_state");
     auto saved = std::make_shared<SeqState>();
     saved->tokens = history_, saved->read_to = lanes_[size_t(cur_)].read_to;
+    saved_rings[saved.get()] = rings[cur_];
     if (!kv) refuse_half_read(cur_, "save_state");   // (as the engine does)
     (kv ? prompt_test.parked : prompt_test.checkpoints).push_back(pos_);
     return saved;
@@ -279,6 +335,7 @@ std::shared_ptr<Engine::SeqState> Engine::save_state(bool kv) {
 void Engine::load_state(const SeqState& s) {
     if (prompt_test.prompt.empty()) throw std::logic_error("unexpected load_state");
     history_ = s.tokens;
+    rings[cur_] = saved_rings.at(&s);
     pos_ = int(s.tokens.size());
     lanes_[size_t(cur_)].read_to = s.read_to;
     prompt_test.loaded.push_back(pos_);
@@ -328,7 +385,6 @@ void test_idle_prompt_pairs() {
     }
     std::vector<int> input;
     for (int i = 1; i <= 166; ++i) input.push_back(i);
-    struct Interrupt {};
     for (int scenario = 0; scenario < 7; ++scenario) {
         prompt_test = {};
         prompt_test.active = true;
@@ -404,6 +460,8 @@ void test_idle_prompt_pairs() {
         catch (const Interrupt&) { ended = true; }
         catch (const std::runtime_error& e) { fatal = std::string(e.what()).find("did not settle") != std::string::npos; }
         require(!engine.bulk_through && (scenario || told == std::vector<int>({0, 50, 100, 150})), "a long read says where it begins, and after every chunk how far it is");
+        // (stopped behind a chunk, it may have told of that one's launch, and says the same again once its rows are held: twice, but never backwards)
+        if (scenario == 1 || scenario == 2) require(std::is_sorted(told.begin(), told.end()) && (told.empty() || told.back() <= seen.at(0)), "a chunk's end, told and then held");
         require(!engine.bulk_go_on && !engine.bulk_most && ended == (scenario == 2) && fatal == (scenario == 3), "how a bulk read ended");
         require(prompt_test.bulk_limits.front() == (scenario == 1 ? 777 : 0), "a chunk's rows as the caller wants them");
         if (scenario == 3) continue;
@@ -761,6 +819,160 @@ void test_idle_prompt_pairs() {
     std::puts("DS41 idle prompt pairs, reads in bulk, 6-slot refusals, checkpoint, interrupt, reuse, tail and drain: PASS");
 }
 
+// Reads that fail, or are stopped, and what is left of the lane and of the cache then.
+void test_reads_cut_short() {
+    constexpr int USER = 128803;
+    using Tokens = std::vector<int>;
+    script = {"reads cut short", {}, {}};
+    // n tokens, a message beginning at every one of `users`; two with the same salt are alike as far as both go. system: up to the first of these it is the system's
+    const auto prompt = [](int salt, std::vector<size_t> users, size_t n, bool system = false) {
+        Tokens p{0, system ? 128799 : 5};
+        while (p.size() < n) p.push_back(1000 * salt + 7 * int(p.size()) % 5000);
+        for (size_t at : users) p[at] = USER;
+        return p;
+    };
+    Model model("");
+    Engine engine(model, 32768, 3);
+    auto cache = std::make_shared<ConvCache>();
+    std::vector<std::unique_ptr<Session>> lane(3);
+    const auto begin = [&] {   // everything empty, and room for all
+        for (auto& l : lane) l = nullptr;
+        prompt_test = {};
+        prompt_test.active = prompt_test.in_bulk = true, prompt_test.bulk = 100;
+        cache = std::make_shared<ConvCache>();
+        cache->budget = size_t(1) << 30;
+        for (int l = 0; l < 3; ++l) lane[size_t(l)] = std::make_unique<Session>(engine, 3, 3, Tokens{eos}, USER, cache, l), engine.use_lane(l), engine.reset();
+    };
+    ReadHints hints;
+    hints.pair_prompt = true;
+    std::string failed;
+    const auto read = [&](int l, const Tokens& p, std::function<void(int, int)> progress = [](int, int) {}) {   // how many tokens it had; -1: it failed (`failed`: with what)
+        prompt_test.prompt = p, prompt_test.loaded = {};
+        GenStats stats;
+        try { lane[size_t(l)]->read(p, stats, progress, hints); }
+        catch (const Interrupt&) { failed = "stopped"; return -1; }
+        catch (const std::exception& e) { failed = e.what(); return -1; }
+        require(engine.lane() == l && engine.history() == Tokens(p.begin(), p.end() - 1) && !engine.read_to(), "the lane holds the prompt whole");
+        return stats.reused;
+    };
+    const auto lost = [&](auto f) { try { f(); } catch (const std::logic_error& e) { return std::string(e.what()).find("lost its state") != std::string::npos; } return false; };
+
+    // A read that fails behind its first chunk has rows of its own over the lane's old ones, and the history knows nothing of it. The prompt asked again begins at the checkpoint
+    // before, on this lane or, brought back, on another; without a checkpoint it is read anew.
+    for (const int then : {0, 1, 2}) {
+        begin();
+        const auto first = prompt(1, then == 2 ? std::vector<size_t>{} : std::vector<size_t>{2000}, 3000), more = prompt(1, then == 2 ? std::vector<size_t>{} : std::vector<size_t>{2000}, 3600);
+        require(read(0, first) == 0 && lane[0]->checkpoint_within(2999) == (then == 2 ? 0u : 2000u), "a first prompt");
+        hints.under_way = [&](int done, int) { if (done > engine.pos()) throw std::runtime_error("a chunk that fails"); };   // (not where the read begins)
+        require(read(0, more) == -1 && failed == "a chunk that fails", "a read that fails says so");
+        hints.under_way = nullptr;
+        require(engine.history() == Tokens(first.begin(), first.end() - 1) && !ring_holds(0, engine.history()), "its history as it was, its rows not");
+        require(engine.half_read(0) && lost([&] { engine.verify({7}); }) && lost([&] { engine.draft_block({0}, {7}); }) && lost([&] { engine.save_state(false); }), "a lane nobody goes on from");
+        if (then == 1) {
+            require(read(0, prompt(2, {}, 2500)) <= 1 && cache->parked.size() == 1, "another conversation takes the lane");
+            require(read(1, more) == 2000 && prompt_test.loaded == Tokens({2999, 2000}), "brought back it begins at its checkpoint");
+        } else require(read(0, more) == (then == 2 ? 0 : 2000) && cache->parked.empty(), "asked again it begins at the checkpoint, or anew, and what is lost is not kept");
+    }
+    // The same with a checkpoint at the very end of what the lane holds, and with nothing in it at all: it is no lane to go on from either way
+    for (const bool empty : {false, true}) {
+        begin();
+        lane[0]->prompt_checkpoint = true;
+        const auto first = prompt(1, {2000}, 3000), more = prompt(1, {2000}, 3600);
+        if (!empty) read(0, first);
+        require(lane[0]->checkpoint_within(2999) == (empty ? 0u : 2999u), "a checkpoint at the prompt's end");
+        hints.under_way = [&](int done, int) { if (done > engine.pos()) throw std::runtime_error("a chunk that fails"); };   // (not where the read begins)
+        require(read(0, more) == -1 && engine.half_read(0) && engine.lane_pos(0) == (empty ? 0 : 2999), "a read that fails there");
+        hints.under_way = nullptr;
+        require(read(0, more) == (empty ? 0 : 2999) && prompt_test.loaded == (empty ? Tokens{} : Tokens{2999}), "and the lane can be read into again");
+    }
+    // Nor is one whose read went well and whose history could not grow with it: the rows are on the cards, and nothing here knows of them
+    begin();
+    const auto body = prompt(1, {2000}, 3000), longer = prompt(1, {2000}, 3600);
+    read(0, body), prompt_test.no_memory = true;
+    require(read(0, longer) == -1 && failed == std::bad_alloc().what() && !no_memory_from && engine.lane_lost(0) && engine.lane_pos(0) == 2999, "no memory behind a read");
+    prompt_test.no_memory = false;
+    require(lane[0]->reusable(2999, 3599) == 2000 && lane[0]->reusable(1999, 3599) == 0 && lane[0]->reusable(2000, 1999) == 0 && read(0, longer) == 2000 && lane[0]->reusable(2999, 3599) == 2999, "it goes back, and is taken for no more than that before");
+    // While a prompt is read in windows its callbacks may have windows over other lanes: not over a lost one, nor over one that was read half. That one is read on by its own prompt
+    begin();
+    read(0, body);
+    hints.under_way = [&](int done, int) { if (done > engine.pos()) throw std::runtime_error("a chunk that fails"); };
+    read(0, longer), hints.under_way = nullptr;
+    hints.go_on = [n = 0]() mutable { return ++n != 6; };
+    const auto half = prompt(5, {}, 230);
+    require(read(2, half, [](int, int) { throw Interrupt{}; }) == -1 && engine.lane_pos(2) == 150 && engine.half_read(2) && engine.lane_lost(0), "a lane that is lost, and one read half");
+    hints.go_on = nullptr;
+    const auto launch = [&](int l) -> std::string { try { engine.launch_rows({l}, {1}, {7}); } catch (const std::logic_error& e) { return e.what(); } return "launched"; };
+    std::string over[2];
+    require(read(1, prompt(6, {}, 40), [&](int, int) { if (over[0].empty()) over[0] = launch(0), over[1] = launch(2); }) == 0, "a prompt read in windows");
+    require(over[0].find("lane 0 lost its state") != std::string::npos && over[1].find("lane 2's prompt read was stopped at 150 of 229") != std::string::npos, "its callback's windows over them");
+    // nor over its own: the rest of the half-read one in windows, and behind the first of them, 47 tokens short of its end, the callback wants one in between
+    std::string own;
+    prompt_test.prompt = half;
+    engine.use_lane(2), engine.on_prefill_chunk = [&](int done) { if (done == 32) own = launch(2); };
+    engine.prefill(Tokens(half.begin() + 150, half.end() - 1), half.back()), engine.on_prefill_chunk = nullptr;
+    require(own.find("lane 2's prompt read was stopped at 182 of 229") != std::string::npos && engine.history() == Tokens(half.begin(), half.end() - 1) && !engine.read_to(), "a callback's window over its own lane");
+    // and one that is lost on its way: neither the callback's window nor the prompt's next one
+    own.clear(), prompt_test.loses_lane = true;
+    require(read(1, prompt(7, {}, 60), [&](int, int) { if (own.empty()) own = launch(1); }) == -1 && own.find("lane 1 lost its state") != std::string::npos && failed.find("verify: lane 1 lost its state") != std::string::npos, "a lane lost on its way");
+    prompt_test.loses_lane = false;
+    require(read(2, half) == 229 && read(1, prompt(7, {}, 60)) == 0 && read(0, longer) == 2000, "each goes on by its own prompt");
+    // Others' windows beside a read, and they fail on a lane of theirs: the read is finished, for its own lane
+    begin();
+    const auto theirs = prompt(3, {}, 1500), mine = prompt(4, {}, 1200);
+    read(1, theirs);
+    hints.beside = [&]() -> bool { engine.use_lane(1); throw std::runtime_error("theirs"); };
+    require(read(0, mine) == -1 && failed == "theirs", "what failed beside a read is said behind it");
+    require(engine.lane() == 0 && engine.history() == Tokens(mine.begin(), mine.end() - 1) && ring_holds(0, engine.history()) && !engine.read_to(), "the read is its own lane's");
+    require(engine.lane_history(1) == Tokens(theirs.begin(), theirs.end() - 1), "and theirs is as it was");
+    hints.beside = nullptr;
+    require(read(0, mine) == 1199, "nothing is left to read");
+    // Only beside a read with enough to go, whatever its lane holds already: a shorter one has the cards to itself
+    for (const int from : {1200, 1199, 401, 400}) {
+        begin();
+        int turns = 0;
+        if (from <= 401) read(0, prompt(4, {}, 800));   // (then 400 of the 1,199 are to go)
+        hints.beside = [&] { return ++turns, false; }, hints.beside_from = from;
+        require(read(0, mine) == (from <= 401 ? 799 : 0) && (turns > 0) == (from == 1199 || from == 400), "who runs beside a read with that much to go");
+        hints.beside = nullptr, hints.beside_from = 0;
+    }
+    begin(), read(1, theirs), read(0, mine);
+    // and in the middle of a window, so that their lane cannot be left: what was read is not put down to it, and the lane it was for has to begin again
+    script = {"a window beside a read that hangs", {{{7}, {8}}}, {}};
+    hints.beside = [&]() -> bool { engine.use_lane(1), engine.verify({7}); throw std::runtime_error("theirs"); };
+    require(read(0, prompt(4, {}, 1900)) == -1 && failed == "theirs" && engine.lane() == 1 && engine.history() == Tokens(theirs.begin(), theirs.end() - 1), "a window that hangs");
+    hints.beside = nullptr;
+    engine.commit(1);
+    require(engine.half_read(0) && engine.lane_pos(0) == 1199 && read(0, prompt(4, {}, 1900)) == 0, "the lane that was read for");
+    script = {"reads cut short", {}, {}};
+
+    // A lane copied from another's checkpoint, while making room for what it held puts that checkpoint out of the cache
+    begin();
+    read(0, prompt(1, {4000}, 5000)), read(0, prompt(1, {4000, 8000}, 9000));
+    require(lane[0]->checkpoint_within(5000) == 4000 && lane[0]->checkpoint_within(8999) == 8000, "a donor with two checkpoints");
+    read(1, prompt(2, {}, 3000));
+    cache->budget = size_t(9000) * sizeof(int);   // for the donor's second
+    lane[1]->clone_from(*lane[0], 5000);
+    require(engine.lane_pos(1) == 4000 && engine.lane_history(1) == Tokens(engine.lane_history(0).begin(), engine.lane_history(0).begin() + 4000), "the copy stands where it was asked to");
+    require(!lane[0]->checkpoint_within(5000) && lane[0]->checkpoint_within(8999) == 8000 && lane[0]->cache_stats().bytes <= cache->budget, "the budget had the older one out");
+    require(read(1, prompt(1, {4000}, 5000)) == 4000, "and is read on from there");
+
+    // Prompts stopped once their system message is in the cache, one after another: the cache stays within its budget
+    begin();
+    cache->budget = size_t(50000) * sizeof(int);
+    size_t kept = 0;
+    for (int k = 1; k <= 5; ++k) {
+        require(read(k % 3, prompt(k, {18500}, 19500, true), [](int done, int) { if (done > 18500) throw Interrupt{}; }) == -1 && failed == "stopped", "a prompt stopped behind its system message");
+        const auto stats = lane[0]->cache_stats();
+        require(stats.bytes <= cache->budget && !engine.lane_history(k % 3).empty(), "a stopped read has made room for what it left in the cache");
+        kept = std::max(kept, size_t(stats.parked));
+        for (const auto& l : lane) require(l->cache_stats().checkpoints == stats.checkpoints && l->cache_stats().bytes == stats.bytes, "whoever is asked, the same totals");
+    }
+    require(kept > 0, "a system message of a stopped prompt stays, as far as there is room");
+    for (auto& l : lane) l = nullptr;
+    prompt_test = {};
+    std::puts("DS41 reads that fail or are stopped: the lane begins again, others' lanes stay theirs, the cache within its budget: PASS");
+}
+
 void test_declined_prompt_submission() {
     script.name = "submission hook without user progress";
     for (const char* name : {"FNX_GRAPH_SLOTS", "FNX_DS41_PREFILL", "FNX_DS41_ADMIT_OVERLAP"})
@@ -873,6 +1085,42 @@ void first_window() {
         else require(dec.last_rows == 1 && made == std::vector<int>({101}), "the first window has none");
         require(block_lanes == std::vector<std::vector<int>>{{2}}, "drafted for once, before this window or for the next");
     }
+}
+
+// The same as a server's slot has it (start_decoding): its prompt has been read, and either a window of its own has made the reply's first token or the next one does
+void slot_starts() {
+    struct Slot {
+        int lane = 2;
+        bool decoding = false;
+        int max_new = 0, produced = 9, rounds = 9, x = -1;
+        std::mt19937_64 rng;
+        BatchLane bl;
+    };
+    script = {"a slot that begins to decode", {}, {}};
+    set_batch_clip(false);
+    Model model("");
+    const auto from = [&](std::vector<int> prompt, int max_new, std::optional<int> first, std::vector<int> made) {
+        block_lanes.clear();
+        Engine engine(model, 64, 5);
+        BatchDecoder dec(engine, 5, 0, {eos}, BatchDrafts::block);
+        Slot slot;
+        auto held = prompt;   // the lane holds the prompt but for its last token, and that one too once a window has gone over it
+        if (!first) held.pop_back();
+        engine.use_lane(2);
+        if (!held.empty()) engine.prefill(held, 0);
+        start_decoding(slot, &dec, {}, max_new, prompt, first);
+        require(slot.decoding && slot.max_new == max_new && slot.produced == (first ? 1 : 0) && !slot.rounds && slot.x == (first ? *first : prompt.back()), "what the slot knows of its reply");
+        std::vector<int> out;
+        dec.window({&slot.bl}, {max_new - slot.produced}, [&](int, int t) { out.push_back(t); });
+        require(out == made, "its first batched window");
+    };
+    from({40, 41, 100}, 6, std::nullopt, {101, 102, 103, 104, 105, 106});   // all of it in that window: the drafts are there
+    from({40, 41, 100}, 6, 101, {102});
+    from({40, 41, 100}, 1, std::nullopt, {101});
+    from({123}, 2, std::nullopt, {124});   // a prompt of one token: nothing was read, so there is nothing to draft from, and the window makes the first token as ever
+    Slot alone;
+    start_decoding(alone, nullptr, {}, 3, {5, 6}, 7);   // (a server without batched drafts)
+    require(alone.decoding && alone.x == 7 && alone.produced == 1 && alone.bl.lane == -1, "a slot without a decoder");
 }
 
 BatchResult run_batch(bool clip, bool grouped) {
@@ -1146,10 +1394,12 @@ int main() {
         if (setenv("FNX_BLOCK_CONF", "0.7", 1) != 0) throw std::runtime_error("cannot set test block threshold");
         test_declined_prompt_submission();
         test_idle_prompt_pairs();
+        test_reads_cut_short();
         int failures = 0;
         require(unsetenv("FNX_DS41_BATCH_VERIFY_MS") == 0 && setenv("FNX_BATCH_FIXED", "5", 1) == 0,
                 "could not configure batch test");
         first_window();
+        slot_starts();
         GenStats stats;
         failures += !run("first lookup round, all drafts rejected at length", stats,
                          {initial, rejected_lookup}, {{12, 30}, Finish::length, 1});
