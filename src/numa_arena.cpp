@@ -398,9 +398,16 @@ void ExpertShape::check() const {
 
 // ---------------------------------------------------------------- the arena
 NumaArena::NumaArena(const ExpertShape& s, const std::vector<int>& part_nodes, const std::vector<int>& slots,
-                     const AllocOpts& o)
-    : s_(s), pack8_(o.pack8), slots_(slots) {
+                     const AllocOpts& o, const std::vector<LayerKinds>& kinds)
+    : s_(s), pack8_(o.pack8), slots_(slots), kinds_(kinds.empty() ? std::vector<LayerKinds>(slots.size()) : kinds) {
     s_.check();
+    if (kinds_.size() != slots_.size())
+        throw std::runtime_error("NumaArena: kinds of " + std::to_string(kinds_.size()) + " layers for " + std::to_string(slots_.size()));
+    for (const LayerKinds& k : kinds_) {
+        const bool gu = k.gu != iq::Kind::MXFP4, dn = k.dn != iq::Kind::MXFP4;
+        if ((gu && (!s_.gated || s_.k_in % iq::BLOCK)) || (dn && s_.ff % iq::BLOCK))
+            throw std::runtime_error(std::string("NumaArena: ") + iq::name(gu ? k.gu : k.dn) + " needs a gate and rows of whole 256-value blocks");
+    }
     const int P = (int) part_nodes.size(), nb = s_.nb();
     if (P < 1 || P > 4) throw std::runtime_error("NumaArena: 1 to 4 parts, not " + std::to_string(P));
     if (nb < P) throw std::runtime_error("NumaArena: " + std::to_string(nb) + " FF blocks over " + std::to_string(P) + " parts");
@@ -414,10 +421,12 @@ NumaArena::NumaArena(const ExpertShape& s, const std::vector<int>& part_nodes, c
         // the first parts one block more when they do not divide evenly (card_split.hpp's rule)
         pt.b0 = p * (nb / P) + std::min(p, nb % P);
         pt.b1 = (p + 1) * (nb / P) + std::min(p + 1, nb % P);
-        const size_t per_slot = (size_t) (pt.b1 - pt.b0) * ((has(GATE) ? 2 : 1) * unit_bytes(UP) + unit_bytes(DOWN));
         size_t off = 0;
         for (size_t l = 0; l < slots_.size(); ++l) {
             pt.layer_off.push_back(off);
+            size_t per_slot = 0;
+            for (int m = GATE; m <= DBLK; ++m)
+                if (has(m)) per_slot += (size_t) units(p, m) * unit_bytes((int) l, m);
             off += (size_t) slots_[l] * per_slot;
             off = (off + 63) / 64 * 64;
         }
@@ -478,16 +487,16 @@ NumaArena::~NumaArena() {
 }
 
 size_t NumaArena::mat_off(int p, int l, int m) const {
-    const size_t span = (size_t) nbp(p) * (size_t) slots_[(size_t) l] * unit_bytes(UP);
-    if (m == GATE) return 0;
-    if (m == UP) return s_.gated ? span : 0;
-    return s_.gated ? 2 * span : span;
+    size_t off = 0;
+    for (int k = GATE; k < m; ++k)
+        if (has(k)) off += span_bytes(p, l, k);
+    return off;
 }
 
 const uint8_t* NumaArena::unit(int p, int l, int m, int b, int s) const {
     const Part& pt = part_[(size_t) p];
     return (const uint8_t*) pt.mem.p + pt.layer_off[(size_t) l] + mat_off(p, l, m) +
-           ((size_t) b * (size_t) slots_[(size_t) l] + (size_t) s) * unit_bytes(m);
+           ((size_t) b * (size_t) slots_[(size_t) l] + (size_t) s) * unit_bytes(l, m);
 }
 uint8_t* NumaArena::unit(int p, int l, int m, int b, int s) {
     return const_cast<uint8_t*>(static_cast<const NumaArena*>(this)->unit(p, l, m, b, s));
@@ -510,10 +519,16 @@ void NumaArena::fill_part(int p, int l, int s, const void* gate, const void* up,
     if (!up || !down || (s_.gated != (gate != nullptr)))
         throw std::runtime_error("NumaArena::fill: the expert's matrices do not match the shape (gate, up, down)");
     const Part& pt = part_[(size_t) p];
+    const LayerKinds& kd = kinds(l);
     const size_t rb = s_.row_bytes_in(), rd = s_.row_bytes_ff();
     for (int m = GATE; m <= UP; ++m) {
         if (!has(m)) continue;
         const uint8_t* src = (const uint8_t*) (m == GATE ? gate : up);
+        if (kd.gu != iq::Kind::MXFP4) {
+            const size_t row = (size_t) s_.k_in / iq::BLOCK * iq::block_bytes(kd.gu);
+            for (int b = 0; b < nbp(p); ++b) iq::pack_gu(kd.gu, src + (size_t) (pt.b0 + b) * 32 * row, s_.k_in, unit(p, l, m, b, s));
+            continue;
+        }
         for (int b = 0; b < nbp(p); ++b) {
             const uint8_t* first = src + (size_t) (pt.b0 + b) * 32 * rb;
             uint8_t* dst = unit(p, l, m, b, s);
@@ -528,6 +543,11 @@ void NumaArena::fill_part(int p, int l, int s, const void* gate, const void* up,
     }
     // down: row n's block b of the part to unit b's row n
     const uint8_t* src = (const uint8_t*) down;
+    if (kd.dn != iq::Kind::MXFP4) {
+        for (int b = 0; b < nbp(p); ++b) iq::pack_dn(kd.dn, src, s_.n_out, s_.ff, pt.b0 + b, unit(p, l, DOWN, b, s));
+        for (int b = d0(p); b < d1(p); ++b) iq::pack_d(kd.dn, src, s_.n_out, s_.ff, b, unit(p, l, DBLK, b - d0(p), s));
+        return;
+    }
     std::vector<uint8_t*> u((size_t) nbp(p));
     for (int b = 0; b < nbp(p); ++b) u[(size_t) b] = unit(p, l, DOWN, b, s);
     if (pack8_) {

@@ -1,9 +1,11 @@
 // src/iq_units.hpp against ggml's own dequantize_row_* (its ggml-quants.c), on the CPU alone: every value of every kind bit for bit in f32
 // through the engine's layout, in both cuts (gate and up by rows, down by columns at every FF block), the file's bytes back out of it, and
-// the whole-number sum a row-unit makes with int8 activations against the same values taken one by one.
+// the whole-number sum a row-unit makes with int8 activations against the same values taken one by one; then the CPU pool's arena with the
+// file's pairs of kinds, every unit of every expert against the same cut made straight from its matrices.
 //   bin/iq_units_test                          blocks of random bits and the edge cases of d
 //   bin/iq_units_test MODEL.gguf [EXPERTS]     and a file's routed experts, whole matrices (default 2 a layer; 0: all of them)
 #include "../src/iq_units.hpp"
+#include "../src/numa_arena.hpp"
 #if FNX_DS41
 #include "../src/gguf.hpp"
 #endif
@@ -14,6 +16,7 @@
 #include "ggml-common.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -136,6 +139,57 @@ void sums(Kind k, std::mt19937& g) {
     check(true, "");
     std::printf("  %s: the largest sum %ld of 2^24 = 16777216, 4 units make a slot of %zu bytes\n", name(k), most_seen, slot(k, k, 0, 4, N, N).bytes);
 }
+// Two parts, two experts a layer, all filled before any is looked at: a unit in another's place would show.
+void arena(std::mt19937& g) {
+    using fnx::cpu::NumaArena;
+    const std::vector<fnx::cpu::LayerKinds> kinds{{Kind::IQ2_XS, Kind::MXFP4},   {Kind::IQ2_XXS, Kind::IQ2_XXS}, {Kind::IQ2_XXS, Kind::IQ3_XXS}, {Kind::IQ2_S, Kind::MXFP4},
+                                                  {Kind::IQ2_S, Kind::IQ3_S},    {Kind::IQ3_XXS, Kind::IQ3_S},   {Kind::IQ3_XXS, Kind::IQ3_XXS}, {Kind::MXFP4, Kind::MXFP4}};
+    fnx::cpu::ExpertShape shape;
+    shape.k_in = 512, shape.ff = FF, shape.n_out = 64, shape.nexp = 2;
+    fnx::cpu::AllocOpts o;
+    o.pack8 = true, o.hugetlb = false;
+    const std::vector<int> slots(kinds.size(), 2), nodes(2, fnx::cpu::topology().nodes.at(0));
+    NumaArena a(shape, nodes, slots, o, kinds), mx(shape, nodes, slots, o);   // mx: MXFP4 as it was, for the matrices that are
+    using Bytes = std::vector<uint8_t>;
+    const auto random = [&](Kind k, int rows, int cols) {
+        Bytes m(size_t(rows) * cols / BLOCK * block_bytes(k));
+        for (auto& x : m) x = uint8_t(g());
+        return m;
+    };
+    std::vector<std::array<Bytes, 3>> all;
+    for (size_t l = 0; l < kinds.size(); ++l)
+        for (int s = 0; s < 2; ++s) {
+            all.push_back({random(kinds[l].gu, FF, shape.k_in), random(kinds[l].gu, FF, shape.k_in), random(kinds[l].dn, shape.n_out, FF)});
+            const auto& x = all.back();
+            a.fill(int(l), s, x[0].data(), x[1].data(), x[2].data());
+            const Bytes none(size_t(FF) * shape.k_in / 32 * 17), nodown(size_t(FF) * shape.n_out / 32 * 17);
+            const bool gu = kinds[l].gu == Kind::MXFP4, dn = kinds[l].dn == Kind::MXFP4;
+            mx.fill(int(l), s, gu ? x[0].data() : none.data(), gu ? x[1].data() : none.data(), dn ? x[2].data() : nodown.data());
+        }
+    for (size_t l = 0; l < kinds.size(); ++l)
+        for (int s = 0; s < 2; ++s)
+            for (int p = 0; p < a.parts(); ++p)
+                for (int m = NumaArena::GATE; m <= NumaArena::DBLK; ++m) {
+                    const Kind k = m <= NumaArena::UP ? kinds[l].gu : kinds[l].dn;
+                    const size_t bytes = a.unit_bytes(int(l), m);
+                    if (!bytes) continue;
+                    const Bytes& x = all[l * 2 + size_t(s)][size_t(std::min(m, 2))];
+                    Bytes want(bytes);
+                    bool ok = true;
+                    for (int b = 0; b < a.units(p, m); ++b) {
+                        const uint8_t* got = a.unit(p, int(l), m, b, s);
+                        if (k == Kind::MXFP4) ok = ok && bytes == mx.unit_bytes(m) && !std::memcmp(got, mx.unit(p, int(l), m, b, s), bytes);
+                        else {
+                            if (m <= NumaArena::UP) pack_gu(k, x.data() + size_t(a.b0(p) + b) * 32 * (size_t(shape.k_in) / BLOCK * block_bytes(k)), shape.k_in, want.data());
+                            else if (m == NumaArena::DOWN) pack_dn(k, x.data(), shape.n_out, FF, a.b0(p) + b, want.data());
+                            else pack_d(k, x.data(), shape.n_out, FF, a.d0(p) + b, want.data());
+                            ok = ok && !std::memcmp(got, want.data(), bytes);
+                        }
+                    }
+                    check(ok, "the arena: layer " + std::to_string(l) + ", slot " + std::to_string(s) + ", part " + std::to_string(p) + ", matrix " + std::to_string(m));
+                }
+    check(a.d0(0) == 0 && a.d1(0) == 5 && a.d0(1) == 4 && a.d1(1) == 9, "the D-blocks of two parts cut at FF block 36");
+}
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -161,6 +215,7 @@ int main(int argc, char** argv) {
         }
         check(gu_unit(Kind::MXFP4, N) == size_t(N) * 17 && dn_unit(Kind::MXFP4, N) == size_t(N) * 17 && slot(Kind::MXFP4, Kind::MXFP4, 0, FF / 32, N, N).bytes == size_t(3) * N * FF / 32 * 17,
               "MXFP4's units and expert");
+        arena(g);
 #if FNX_DS41
         if (argc > 1) {
             const fnx::Gguf file(fnx::split_shards_present(argv[1]));

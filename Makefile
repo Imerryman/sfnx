@@ -305,7 +305,7 @@ bin/split_plan: tools/split_plan.cpp src/ff_split.hpp src/ff_split_gguf.hpp src/
 # the kernels to it bit for bit). The test's dequant reference is ggml's MXFP4 to_float, compiled from $(LLAMA)'s
 # ggml-quants.c. bin/cpu_pool_bench loads both sockets' memory bandwidth: a test window's, never beside prod
 CPU_POOL_DEP := src/cpu_pool.cpp src/cpu_pool.hpp src/cpu_mx.inc src/cpu_mx_ref.hpp src/cpu_mailbox.hpp src/numa_arena.cpp \
-                src/numa_arena.hpp src/env.hpp
+                src/numa_arena.hpp src/iq_units.hpp src/xs_units.hpp src/env.hpp
 CPU_POOL_FLAGS := -O2 -std=c++17 -Wall -mavx2 -mfma -mf16c -ffp-contract=off -pthread
 build/ggml_quants_ref.o: $(GG)/src/ggml-quants.c
 	@mkdir -p build
@@ -313,8 +313,8 @@ build/ggml_quants_ref.o: $(GG)/src/ggml-quants.c
 bin/cpu_pool_test: tools/cpu_pool_test.cpp $(CPU_POOL_DEP) build/ggml_quants_ref.o src/ds41_tier_report.hpp src/ds41_phase_report.hpp src/ds41_migration.hpp src/ds41_model.hpp src/tier_dev.hpp src/ds41_cold_alloc.hpp src/ds41_guess.hpp
 	mkdir -p bin && g++-14 $(CPU_POOL_FLAGS) $(MODEL_DEFS) -o $@ tools/cpu_pool_test.cpp src/cpu_pool.cpp src/numa_arena.cpp build/ggml_quants_ref.o
 # the i-quant experts' layout (src/iq_units.hpp) against ggml's own decoders, on the CPU alone; with a model file its experts too
-bin/iq_units_test: tools/iq_units_test.cpp src/iq_units.hpp src/xs_units.hpp src/gguf.cpp src/gguf.hpp build/ggml_quants_ref.o build/model
-	mkdir -p bin && g++-14 -O2 -std=c++17 -Wall -Wextra -mfma -mf16c -ffp-contract=off -pthread $(MODEL_DEFS) -I$(GG)/include -I$(GG)/src -o $@ tools/iq_units_test.cpp src/gguf.cpp build/ggml_quants_ref.o -lm
+bin/iq_units_test: tools/iq_units_test.cpp src/iq_units.hpp src/xs_units.hpp src/numa_arena.cpp src/numa_arena.hpp src/gguf.cpp src/gguf.hpp build/ggml_quants_ref.o build/model
+	mkdir -p bin && g++-14 -O2 -std=c++17 -Wall -Wextra -mfma -mf16c -ffp-contract=off -pthread $(MODEL_DEFS) -I$(GG)/include -I$(GG)/src -o $@ tools/iq_units_test.cpp src/gguf.cpp src/numa_arena.cpp build/ggml_quants_ref.o -lm
 bin/cpu_pool_bench: tools/cpu_pool_bench.cpp $(CPU_POOL_DEP)
 	mkdir -p bin && g++-14 $(CPU_POOL_FLAGS) -o $@ tools/cpu_pool_bench.cpp src/cpu_pool.cpp src/numa_arena.cpp
 # ---- end ds41 (WP3)
