@@ -16,7 +16,7 @@
 #                                                          profile with reads of 256 tokens and more sharing the cards with writers, then of 1,024 and more; plain again if that does not
 #                                                          decide it. Short reads beside one writer and two, two agents, two beside a long read, three (15 min each). Turns an hour at
 #                                                          equal work, with two and three agents, decide (agent_arms.py): a profile that does not beat plain is not served
-#   first_hour8.sh arm PROFILE BUILD8 CUT [VAR=...]        one more of them: quick is plain with the next window before the drafts, faster drafts and fetching ahead, and nothing of the sharing
+#   first_hour8.sh arm PROFILE BUILD8 CUT [VAR=...]        one more of them (PHASES="open-a open-b beside": only what a long read does to two others, 8 min): quick is plain with the next window before the drafts, faster drafts and fetching ahead, and nothing of the sharing
 #   first_hour8.sh room BUILD8 CUT [VAR=...]               room for six long conversations (983,040 positions): four agents at 133,000 tokens, five and six, each two and a half
 #                                                          minutes at once (SECS=): turns an hour at equal work and the stages' shares, beside two and three from the arms; and
 #                                                          what the engine says about its pages: the fewest free, who was parked, paused or waited for one (18 min)
@@ -110,8 +110,9 @@ profile() {   # profile FROM -> how: a run's settings, set: what goes into SET, 
         plain) how=("CFG=giveway_new_tokens=false giveway_times=2" FNX_DS41_BUSY=1 FNX_BATCH_TRACE=1) set='' clean=(PLAIN=1 "${how[@]}");;   # as in the run of 2026-12-23 00:17 (std-b65)
         guard) how=(FNX_DS41_BUSY=1 FNX_BATCH_TRACE=1) set='' clean=(PLAIN=1 "${how[@]}");;                                                    # plain, but a long read gives way to shorter ones
         quick) how=("CFG=giveway_new_tokens=false giveway_times=2" FNX_DS41_BUSY=1 FNX_BATCH_TRACE=1 FNX_DS41_FETCH=1 FNX_DS41_NEXT_FIRST=1) set=FNX_DS41_DRAFT_FAST=2 clean=(PLAIN=1 "${how[@]}" "SET=$set");;   # plain, and only what makes a window's and a draft's own way shorter: nothing about sharing
+        quickguard) how=(FNX_DS41_BUSY=1 FNX_BATCH_TRACE=1 FNX_DS41_FETCH=1 FNX_DS41_NEXT_FIRST=1) set=FNX_DS41_DRAFT_FAST=2 clean=(PLAIN=1 "${how[@]}" "SET=$set");;   # quick, and a long read gives way to shorter ones (the build's own config)
         [0-9]*) how=($served FNX_DS41_BULK_BESIDE=8 "FNX_DS41_BULK_BESIDE_FROM=$1" $short) set=$fast clean=(FNX_BATCH_TRACE=1 "FNX_DS41_BULK_BESIDE_FROM=$1" $short);;
-        *) echo "a profile is plain, guard, quick, or the least tokens of a read that shares the cards (256, 1024): not '$1'"; exit 2;;
+        *) echo "a profile is plain, guard, quick, quickguard, or the least tokens of a read that shares the cards (256, 1024): not '$1'"; exit 2;;
     esac
 }
 turns() {   # turns BUILD CUT [VAR=...]
@@ -128,7 +129,7 @@ newest() { ls -td "$BASE"/runs/*-$1 2> /dev/null | head -"$2" | tac; }   # the l
 
 one_arm() {   # one_arm PROFILE BUILD CUT [VAR=...]
     profile "$1"
-    held "arm$N-$1" "$2" 1600 std_agents.sh "$3" "LABEL=$1" "PHASES=open-a open-b returns1 two beside returns2 three" "ARGS=--turns 25" POOL="$POOL" "${how[@]}" "SET=$set" "${@:4}"
+    held "arm$N-$1" "$2" 1600 std_agents.sh "$3" "LABEL=$1" "PHASES=${PHASES:-open-a open-b returns1 two beside returns2 three}" "ARGS=--turns 25" POOL="$POOL" "${how[@]}" "SET=$set" "${@:4}"
 }
 arms() {   # arms BUILD CUT [VAR=...]      (each arm's run is found by its own name: another arm8-* may begin the moment these end)
     local arm p a b
