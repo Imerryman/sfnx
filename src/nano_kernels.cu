@@ -19,6 +19,7 @@
 #include <type_traits>
 
 #include "common.cuh"
+#include "nano_math.hpp"
 #include "vecdotq.cuh"
 
 #ifdef FNX_MX_BAND
@@ -312,7 +313,7 @@ __global__ void __launch_bounds__(GDP_THREADS) k_gdp(const float* __restrict__ g
         if (tid == 0) {
             const float x = gin[(size_t) (r0 + t) * gs + gdp_alpha_off(g) + h] + dt[h];
             const float sp = x > 20.0f ? x : log1pf(expf(x));
-            gate_s[0] = expf(sp * ssm_a[h]);
+            gate_s[0] = expf(nano::decay_exponent(sp, ssm_a[h]));
         } else if (tid <= GR) {
             gate_s[tid] = sigmoid_(gin[(size_t) (r0 + t) * gs + gdp_beta_off(g) + (tid - 1) * g + h]);
         }
@@ -437,7 +438,7 @@ __global__ void __launch_bounds__(GDP_THREADS) k_gdp_pf_prep(const float* __rest
     if (tid == 0) {
         const float x = gin[(size_t) t * gs + gdp_alpha_off(g) + h] + dt[h];
         const float sp = x > 20.0f ? x : log1pf(expf(x));
-        out[GDP_HCH] = expf(sp * ssm_a[h]);
+        out[GDP_HCH] = expf(nano::decay_exponent(sp, ssm_a[h]));
     } else if (tid <= GR) {
         out[GDP_HCH + tid] = sigmoid_(gin[(size_t) t * gs + gdp_beta_off(g) + (tid - 1) * g + h]);
     }
@@ -1311,7 +1312,7 @@ __global__ void __launch_bounds__(NEXP) k_nano_route(const float* lg, int ls, co
     __shared__ float pw[TOPK];
     const int t = blockIdx.x, e = threadIdx.x, warp = e >> 5, lane = e & 31;
     const float p = sigmoid_(lg[(size_t) t * ls + e]);
-    float sel = p + bias[e];
+    float sel = nano::select_score(lg[(size_t) t * ls + e], p, bias[e]);
     for (int k = 0; k < TOPK; ++k) {
         float v = sel;
         int i = e;
