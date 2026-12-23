@@ -37,11 +37,12 @@ static void rules() {
     expect(stage_next({window(90), stretch(95)}, 1, 100) == 1, "a read's stretch before a window that has just come");
     expect(stage_next({stretch(60), window(70)}, 1, 100) == 1, "a window that has waited 30 ms before a stretch");
     expect(stage_next({stretch(60), window(71)}, 1, 100) == 0, "29 ms are not 30");
-    expect(stage_next({window(95), window(90)}, 0, 100) == 1 && stage_next({stretch(95), stretch(90)}, 0, 100) == 1, "of two alike the first to ask");
-    expect(stage_next({window(60), window(65)}, 0, 100) == 0, "of two that waited too long the first");
+    expect(stage_next({stretch(95), stretch(90)}, 0, 100) == 1, "of two stretches the first to ask");
+    expect(stage_next({window(95), window(90)}, 0, 100) == 0 && stage_next({window(90), window(60)}, 1, 100) == 0, "windows in their order, whenever they were seen to be ready");
     expect(stage_next({window(10), stretch(20)}, 2, 100) == -1, "two on the cards are enough");
     expect(stage_next({early}, 0, 100) == 0 && stage_next({early}, 1, 100) == -1, "a window without its rows only in front of idle cards");
-    expect(stage_next({early, window(99)}, 0, 100) == 1 && stage_next({early, stretch(99)}, 0, 100) == 1, "and behind everybody who has all he needs");
+    expect(stage_next({early, stretch(99)}, 0, 100) == 1, "and behind a stretch that has all it needs");
+    expect(stage_next({early, window(99)}, 0, 100) == 0 && stage_next({early, window(60)}, 1, 100) == -1, "but never behind a later window");
     const StageAsk earlier{true, false, 0, false};
     expect(stage_next({earlier}, 0, 100) == -1 && stage_next({earlier, stretch(99)}, 0, 100) == 1, "one whose rows nobody makes yet not even there");
 }
