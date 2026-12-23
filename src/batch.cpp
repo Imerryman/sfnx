@@ -413,11 +413,11 @@ void BatchDecoder::draft_next(const std::vector<BatchLane*>& lanes, const std::v
             blocked_streak_ = 0;
         }
     }
-    if (trace_) {   // FNX_BATCH_TRACE: each lane's offer (chain or lookup, reach by position) and its plan
+    if (trace_) {   // FNX_BATCH_TRACE: each lane's offer (a block source's, chain or lookup, reach by position) and its plan
         std::string s = "batch plan:";
         for (size_t g = 0; g < offers.size(); ++g) {
             char buf[64];
-            std::snprintf(buf, sizeof buf, " | %s d=%d", offers[g].chain ? "chain" : "look", plan[g]);
+            std::snprintf(buf, sizeof buf, " | %s d=%d", use_block[g] ? "block" : offers[g].chain ? "chain" : "look", plan[g]);
             s += buf;
             for (size_t j = 0; j < offers[g].reach.size() && j < 6; ++j) {
                 std::snprintf(buf, sizeof buf, " %.2f", offers[g].reach[j]);

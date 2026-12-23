@@ -1126,7 +1126,7 @@ int Bulk::read(const Read& r) {
     }
     std::vector<std::string> report[2] = {std::vector<std::string>(size_t(n)), std::vector<std::string>(size_t(n))};
     // a stage has the CPU pool to itself while the other has nothing to do: by the plan, not by the clock
-    const auto works = [&](const BulkStage& s, int c) { return c >= 0 && c < n && r.chunks[size_t(c)].kept(s.sp.lo) > 0; };
+    const auto works = [&](const BulkStage& s, int c) { return c >= 0 && c < n && r.chunks[size_t(c)].experts_from(s.sp.lo); };
     const auto take = [&](BulkStage& S, int s, int c) {
         const auto begin = Clock::now();
         S.chunk = r.chunks[size_t(c)], S.first = at[size_t(c)], S.lane = lane;
