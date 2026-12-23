@@ -81,9 +81,34 @@ int main(int argc, char** argv) {
         for (int c = 0; c < peers; ++c) {
             ring[c].mode = mode;
             ck(cudaSetDevice(c));
-            ck(cudaMemset(ring[c].in, 0, ring_in_words(peers, ROWS) * 8));
-            ck(cudaMemset(ring[c].ag, 0, ring_ag_words(ROWS) * 8));
+            ring_clear(ring[c]);
         }
+        // Tags come round: the same tag twice, other numbers under it, and the engine's clear between them
+        for (int round = 0; round < 40; ++round) {
+            const unsigned seq = 4242;
+            std::vector<std::vector<float>> input(peers);
+            for (int c = 0; c < peers; ++c) {
+                input[c].resize(size_t(ROWS) * N);
+                for (size_t e = 0; e < input[c].size(); ++e) input[c][e] = float((int(e) * 11 + c * 5 + round * 17) % 127 - 63) / 8;
+                ck(cudaSetDevice(c));
+                ring_clear(ring[c]);
+                ck(cudaMemcpy(x[c], input[c].data(), input[c].size() * 4, cudaMemcpyHostToDevice));
+                ck(cudaMemcpy(tag[c], &seq, 4, cudaMemcpyHostToDevice));
+                ck(cudaDeviceSynchronize());
+            }
+            for (int c = 0; c < peers; ++c) { ck(cudaSetDevice(c)); stage_sum(ring[c], x[c], ROWS, tag[c], 0, st[c]); }
+            for (int c = 0; c < peers; ++c) {
+                ck(cudaSetDevice(c)); ck(cudaStreamSynchronize(st[c]));
+                std::vector<float> got(size_t(ROWS) * N);
+                ck(cudaMemcpy(got.data(), x[c], got.size() * 4, cudaMemcpyDeviceToHost));
+                for (size_t e = 0; e < got.size(); ++e) {
+                    float sum = 0;
+                    for (int p = 0; p < peers; ++p) sum += input[p][e];
+                    if (got[e] != sum) throw std::runtime_error("ring mode " + std::to_string(mode) + ": words of the last round under the same tag passed for this one's");
+                }
+            }
+        }
+        std::printf("%d peers mode %d: a tag that comes round finds nothing of its last time\n", peers, mode);
         // Speed: 40 sums in a graph, as a window's; the slowest card's time a sum
         for (int T : {1,2,4,6,16,32}) {
             constexpr int CALLS = 40, REPS = 12;

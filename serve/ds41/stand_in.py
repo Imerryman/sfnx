@@ -45,7 +45,7 @@ def lab():   # fnx_run MODEL lanes_decode block N RUN...
             prompt(run[5:])
             print("ds41 bulk against windows, 1 rows: a rehearsal", flush=True)
         else:
-            lanes = run.split(",")
+            lanes = re.split("[,>]", run)   # ">": read while the ones before it decode
             for p in lanes: prompt(p)
             print(f"lanes_decode {run} ({len(lanes)} lanes): prompts read in 1.0 s; every lane in: 50.0 tok/s, 3.00 rows and 50.00 ms a window (10 windows); overall {n * len(lanes)} tokens, 50.0 tok/s, 10 windows, "
                   "50.00 ms a window (verify 45.00), 2.50 tokens a lane a window, drafts 1 of 2", flush=True)

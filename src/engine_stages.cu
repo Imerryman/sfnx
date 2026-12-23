@@ -98,6 +98,7 @@ void Engine::stages_init() {
 #if FNX_DS41
         h.ple = halloc<float>((size_t) capacity * 2 * 6144); // ds41 WP9d
         h.tables = halloc<const int*>((size_t) NCARD * LANE_ROW_COLS * MAXT);
+        h.at = halloc<int>((size_t) 3 * MAXT);
 #endif
         h.ctl = halloc<int>(2);
         h.seq = halloc<int>(1);
@@ -119,6 +120,105 @@ Engine::StageWin& Engine::stage_win(Ticket t) {
         if (t && w.id == t) return w;
     throw std::runtime_error("pipe: no window in flight has ticket " + std::to_string(t));
 }
+
+// The graph of T rows into its place gi on every card, for a window kind in slot `slot`, over these lanes and row counts. Capturing queues no
+// work. Its ms.
+double Engine::stage_capture(StageKind kind, size_t gi, const std::vector<int>& key, const std::vector<int>& lanes, const std::vector<int>& counts, int T, int slot) {
+    const bool win = kind == SW_VERIFY;
+    const int nl = (int) lanes.size();
+    const auto tc = std::chrono::steady_clock::now();
+#if FNX_DS41
+    const auto first = bulk_gate(0), second = bulk_gate(1);   // (what anybody else launched on these streams now would be captured too)
+#endif
+    gtab_ = gi, cap_slot_ = slot, cap_seq_ = 0;
+    const RowSegs sg = row_segs(counts);
+    GraphCapture<NCARD> capture;
+    for (int c = 0; c < NCARD; ++c) {
+        CardBuf& b = *cb_[c];
+        ck(cudaSetDevice(b.dev), "set");
+        card_slot(b, slot);
+        if (kind == SW_ROWS && !b.row_pos) b.row_pos = dalloc<int>(MAXT);
+        if (kind == SW_STEP) {   // step's lane tables (engine_common.cu step)
+            if (!b.lane_rows[gi]) b.lane_rows[gi] = dalloc<const int*>((size_t) LANE_ROW_COLS * MAXT);
+            std::vector<const int*> rows((size_t) LANE_ROW_COLS * MAXT, nullptr);
+            for (int r = 0; r < T; ++r) {
+                const LaneDev& LD = b.lanes[(size_t) lanes[(size_t) r]];
+                rows[(size_t) r] = LD.ctl;
+                rows[(size_t) (MAXT + r)] = LD.pt;
+                lane_row_extra(rows.data(), r, LD);
+            }
+            ck(cudaMemcpy(b.lane_rows[gi], rows.data(), rows.size() * sizeof(const int*), cudaMemcpyHostToDevice), "lane rows");
+            if (!b.lane_gdn[gi]) b.lane_gdn[gi] = dalloc<float*>((size_t) 2 * NL * MAXT);
+            std::vector<float*> gdn((size_t) 2 * NL * MAXT, nullptr);
+            for (int l = 0; l < NL; ++l)
+                for (int r = 0; r < T; ++r) {
+                    gdn[(size_t) l * MAXT + r] = b.lanes[(size_t) lanes[(size_t) r]].S[(size_t) l];
+                    gdn[(size_t) (NL + l) * MAXT + r] = b.lanes[(size_t) lanes[(size_t) r]].chist[(size_t) l];
+                }
+            ck(cudaMemcpy(b.lane_gdn[gi], gdn.data(), gdn.size() * sizeof(float*), cudaMemcpyHostToDevice), "lane recurrent rows");
+        } else if (kind == SW_ROWS) {   // verify_rows' (engine_common.cu verify_rows)
+            if (!b.lane_rows[gi]) b.lane_rows[gi] = dalloc<const int*>((size_t) LANE_ROW_COLS * MAXT);
+            std::vector<const int*> rows((size_t) LANE_ROW_COLS * MAXT, nullptr);
+            for (int r = 0; r < T; ++r) {
+                const LaneDev& LD = b.lanes[(size_t) lanes[(size_t) sg.row_lane[(size_t) r]]];
+                rows[(size_t) r] = b.row_pos + r;
+                rows[(size_t) (MAXT + r)] = LD.pt;
+                lane_row_extra(rows.data(), r, LD);
+            }
+            ck(cudaMemcpy(b.lane_rows[gi], rows.data(), rows.size() * sizeof(const int*), cudaMemcpyHostToDevice), "lane rows");
+            if (!b.lane_gdn[gi]) b.lane_gdn[gi] = dalloc<float*>((size_t) 2 * NL * MAXT);
+            if (!b.seg_ctl[gi]) b.seg_ctl[gi] = dalloc<const int*>(MAXT);
+            if (!b.seg_row0[gi]) b.seg_row0[gi] = dalloc<int>(MAXT);
+            std::vector<float*> gdn((size_t) 2 * NL * MAXT, nullptr);
+            std::vector<const int*> sctl((size_t) MAXT, nullptr);
+            std::vector<int> srow0((size_t) MAXT, 0);
+            for (int s = 0; s < nl; ++s) {
+                const int i = sg.order[(size_t) s];
+                const LaneDev& LD = b.lanes[(size_t) lanes[(size_t) i]];
+                for (int l = 0; l < NL; ++l) {
+                    gdn[(size_t) l * MAXT + s] = LD.S[(size_t) l];
+                    gdn[(size_t) (NL + l) * MAXT + s] = LD.chist[(size_t) l];
+                }
+                sctl[(size_t) s] = LD.ctl;
+                srow0[(size_t) s] = sg.r0[(size_t) i];
+            }
+            ck(cudaMemcpy(b.lane_gdn[gi], gdn.data(), gdn.size() * sizeof(float*), cudaMemcpyHostToDevice), "lane recurrent rows");
+            ck(cudaMemcpy(b.seg_ctl[gi], sctl.data(), sctl.size() * sizeof(const int*), cudaMemcpyHostToDevice), "segment ctl");
+            ck(cudaMemcpy(b.seg_row0[gi], srow0.data(), srow0.size() * sizeof(int), cudaMemcpyHostToDevice), "segment rows");
+        }
+        capture.begin(c, b.dev, b.st);
+    }
+    if (kind == SW_VERIFY) enqueue(T, false);
+    else if (kind == SW_STEP) enqueue_batch(lanes);
+    else enqueue_rows(lanes, counts);
+    for (int c = 0; c < NCARD; ++c) {
+        CardBuf& b = *cb_[c];
+        ck(cudaSetDevice(b.dev), "set");
+        auto& graph = (win ? b.win_graphs : b.batch_graphs)[gi];
+        capture.install(c, graph.exec);
+        graph.key = key;
+    }
+    const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tc).count();
+    (win ? captures_solo : captures_batched) += 1;
+    captures_ms += ms;
+    stage_select(out_slot_);
+    return ms;
+}
+
+#if FNX_DS41
+// FNX_DS41_GRAPH_BY_ROWS=1: every graph a batched window can ask for, one a row count and slot, before anybody waits for one (25 to 50 ms each)
+void Engine::stage_capture_rows() {
+    if (!graphs_by_rows_) return;
+    std::vector<size_t> busy;
+    for (int slot = 0; slot < stage_slots(); ++slot)
+        for (int T = 1; T <= MAXT; ++T) {
+            const std::vector<int> key{-1, -2, slot};
+            bool hit = false;
+            const size_t gi = graph_pick(cb_[0]->batch_graphs, T, key, hit, &busy);
+            if (!hit) stage_capture(SW_ROWS, gi, key, {0}, {T}, T, slot);
+        }
+}
+#endif
 
 Engine::StageWin& Engine::stage_launch(StageKind kind, const std::vector<int>& lanes_in, const std::vector<int>& counts_in,
                                        const std::vector<int>& tokens) {
@@ -154,6 +254,10 @@ Engine::StageWin& Engine::stage_launch(StageKind kind, const std::vector<int>& l
     const int nl = (int) lanes.size();
     // the checks verify, step and verify_rows make, before anything changes
     if (!pending_.empty() || sync_rows_) throw std::runtime_error(what + ": the last window is not committed");
+#if FNX_DS41
+    for (int lane : lanes)   // (the layers miss rows of a half-read lane that its next ones would read)
+        if (!admission_prefill_ && lane >= 0 && lane < (int) lanes_.size()) refuse_half_read(lane, what.c_str());
+#endif
     std::vector<int> counts;
     int T = 0, bucket = 0;
     if (kind == SW_VERIFY) {
@@ -275,11 +379,6 @@ Engine::StageWin& Engine::stage_launch(StageKind kind, const std::vector<int>& l
     std::vector<size_t> busy;
     for (const StageWin& o : wins_)
         if (o.id && (o.kind == SW_VERIFY) == win) busy.push_back(o.gi);
-    for (CardBuf* b : cb_)
-        if (kind == SW_ROWS && !b->row_pos) {
-            ck(cudaSetDevice(b->dev), "set");
-            b->row_pos = dalloc<int>(MAXT);
-        }
     bool hit = false;
     w.gi = graph_pick(win ? cb_[0]->win_graphs : cb_[0]->batch_graphs, win ? bucket : T, key, hit, &busy);
     cap_slot_ = slot;
@@ -313,81 +412,7 @@ Engine::StageWin& Engine::stage_launch(StageKind kind, const std::vector<int>& l
         wins_[(size_t) slot] = std::move(w);
         return wins_[(size_t) slot];
     }
-    if (!hit) {   // capturing queues no work
-        const auto tc = std::chrono::steady_clock::now();
-        gtab_ = w.gi;
-        const RowSegs sg = row_segs(counts);
-        GraphCapture<NCARD> capture;
-        for (int c = 0; c < NCARD; ++c) {
-            CardBuf& b = *cb_[c];
-            ck(cudaSetDevice(b.dev), "set");
-            card_slot(b, slot);
-            const size_t gi = w.gi;
-            if (kind == SW_STEP) {   // step's lane tables (engine_common.cu step)
-                if (!b.lane_rows[gi]) b.lane_rows[gi] = dalloc<const int*>((size_t) LANE_ROW_COLS * MAXT);
-                std::vector<const int*> rows((size_t) LANE_ROW_COLS * MAXT, nullptr);
-                for (int r = 0; r < T; ++r) {
-                    const LaneDev& LD = b.lanes[(size_t) lanes[(size_t) r]];
-                    rows[(size_t) r] = LD.ctl;
-                    rows[(size_t) (MAXT + r)] = LD.pt;
-                    lane_row_extra(rows.data(), r, LD);
-                }
-                ck(cudaMemcpy(b.lane_rows[gi], rows.data(), rows.size() * sizeof(const int*), cudaMemcpyHostToDevice), "lane rows");
-                if (!b.lane_gdn[gi]) b.lane_gdn[gi] = dalloc<float*>((size_t) 2 * NL * MAXT);
-                std::vector<float*> gdn((size_t) 2 * NL * MAXT, nullptr);
-                for (int l = 0; l < NL; ++l)
-                    for (int r = 0; r < T; ++r) {
-                        gdn[(size_t) l * MAXT + r] = b.lanes[(size_t) lanes[(size_t) r]].S[(size_t) l];
-                        gdn[(size_t) (NL + l) * MAXT + r] = b.lanes[(size_t) lanes[(size_t) r]].chist[(size_t) l];
-                    }
-                ck(cudaMemcpy(b.lane_gdn[gi], gdn.data(), gdn.size() * sizeof(float*), cudaMemcpyHostToDevice), "lane recurrent rows");
-            } else if (kind == SW_ROWS) {   // verify_rows' (engine_common.cu verify_rows)
-                if (!b.lane_rows[gi]) b.lane_rows[gi] = dalloc<const int*>((size_t) LANE_ROW_COLS * MAXT);
-                std::vector<const int*> rows((size_t) LANE_ROW_COLS * MAXT, nullptr);
-                for (int r = 0; r < T; ++r) {
-                    const LaneDev& LD = b.lanes[(size_t) lanes[(size_t) sg.row_lane[(size_t) r]]];
-                    rows[(size_t) r] = b.row_pos + r;
-                    rows[(size_t) (MAXT + r)] = LD.pt;
-                    lane_row_extra(rows.data(), r, LD);
-                }
-                ck(cudaMemcpy(b.lane_rows[gi], rows.data(), rows.size() * sizeof(const int*), cudaMemcpyHostToDevice), "lane rows");
-                if (!b.lane_gdn[gi]) b.lane_gdn[gi] = dalloc<float*>((size_t) 2 * NL * MAXT);
-                if (!b.seg_ctl[gi]) b.seg_ctl[gi] = dalloc<const int*>(MAXT);
-                if (!b.seg_row0[gi]) b.seg_row0[gi] = dalloc<int>(MAXT);
-                std::vector<float*> gdn((size_t) 2 * NL * MAXT, nullptr);
-                std::vector<const int*> sctl((size_t) MAXT, nullptr);
-                std::vector<int> srow0((size_t) MAXT, 0);
-                for (int s = 0; s < nl; ++s) {
-                    const int i = sg.order[(size_t) s];
-                    const LaneDev& LD = b.lanes[(size_t) lanes[(size_t) i]];
-                    for (int l = 0; l < NL; ++l) {
-                        gdn[(size_t) l * MAXT + s] = LD.S[(size_t) l];
-                        gdn[(size_t) (NL + l) * MAXT + s] = LD.chist[(size_t) l];
-                    }
-                    sctl[(size_t) s] = LD.ctl;
-                    srow0[(size_t) s] = sg.r0[(size_t) i];
-                }
-                ck(cudaMemcpy(b.lane_gdn[gi], gdn.data(), gdn.size() * sizeof(float*), cudaMemcpyHostToDevice), "lane recurrent rows");
-                ck(cudaMemcpy(b.seg_ctl[gi], sctl.data(), sctl.size() * sizeof(const int*), cudaMemcpyHostToDevice), "segment ctl");
-                ck(cudaMemcpy(b.seg_row0[gi], srow0.data(), srow0.size() * sizeof(int), cudaMemcpyHostToDevice), "segment rows");
-            }
-            capture.begin(c, b.dev, b.st);
-        }
-        if (kind == SW_VERIFY) enqueue(T, false);
-        else if (kind == SW_STEP) enqueue_batch(lanes);
-        else enqueue_rows(lanes, counts);
-        for (int c = 0; c < NCARD; ++c) {
-            CardBuf& b = *cb_[c];
-            ck(cudaSetDevice(b.dev), "set");
-            auto& graph = (win ? b.win_graphs : b.batch_graphs)[w.gi];
-            capture.install(c, graph.exec);
-            graph.key = key;
-        }
-        w.capture_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tc).count();
-        (win ? captures_solo : captures_batched) += 1;
-        captures_ms += w.capture_ms;
-        stage_select(out_slot_);
-    }
+    if (!hit) w.capture_ms = stage_capture(kind, w.gi, key, lanes, counts, T, slot);
 #if FNX_DS41
     if (by_rows) {
         table_split_.resize(cb_[0]->batch_graphs.size());
@@ -416,7 +441,8 @@ Engine::StageWin& Engine::stage_launch(StageKind kind, const std::vector<int>& l
     unsigned oldest = W.id;
     for (const auto& t : sched_->tickets())
         if (!t.finished) oldest = std::min(oldest, t.id);
-    ds41::adapt_decide(*m_.ds41_rt, W.id, oldest, W.slot);
+    // Beside a bulk read no expert starts to move: its launches would have to be waited for as a window's are.
+    if (!bulk_reading()) ds41::adapt_decide(*m_.ds41_rt, W.id, oldest, W.slot, false);
 #endif
     return W;
 }
@@ -427,8 +453,13 @@ void Engine::stage_part(StageWin& w, int s) {
     const int T = (int) w.tokens.size();
 #if FNX_DS41
     h_.ple = H.ple; // ds41 WP9d: select this ticket's Engram rows
+    const auto gate = bulk_gate(s);
     ds41::adapt_flip(*m_.ds41_rt, s, w.id);
-    if (s == 0) ds41::pool_window(*m_.ds41_rt, H.ctl, w.tokens, admission_prefill_);
+    if (s == 0) {
+        ds41::pool_window(*m_.ds41_rt, H.ctl, w.tokens, admission_prefill_);
+        if (w.kind != SW_VERIFY) std::copy(w.lane_ctl.begin(), w.lane_ctl.end(), H.at);
+        if (w.kind == SW_ROWS) std::copy(w.row_pos.begin(), w.row_pos.end(), H.at + 2 * MAXT);
+    }
 #endif
     h_.R0 = H.R0;
     auto part = [&](int c) {
@@ -436,13 +467,31 @@ void Engine::stage_part(StageWin& w, int s) {
         ck(cudaSetDevice(b.dev), "set");
         card_slot(b, w.slot);
         ck(cudaEventRecord(b.slots[(size_t) w.slot].ev0, b.st), "event");
+#if FNX_DS41
+        ds41::Fetch in[ds41::FETCHES];   // FNX_DS41_FETCH=1: what goes in, for one kernel to fetch
+        int nin = 0;
+        const auto upload = [&](void* dst, const void* host, size_t bytes, const char* what) {
+            if (fetch_) in[nin++] = {dst, host, bytes};
+            else ck(cudaMemcpyAsync(dst, host, bytes, cudaMemcpyHostToDevice, b.st), what);
+        };
+        if (s == 0 && fetch_) {
+            upload(b.R, H.R0, (size_t) T * N * 4, "embeddings");
+            upload(b.ple_rows, H.ple, (size_t) T * 2 * 6144 * 4, "Engram rows");
+        } else
+#else
+        const auto upload = [&](void* dst, const void* host, size_t bytes, const char* what) { ck(cudaMemcpyAsync(dst, host, bytes, cudaMemcpyHostToDevice, b.st), what); };
+#endif
         if (s == 0) rows_upload(b, T);
-        ck(cudaMemcpyAsync(b.ctl, H.ctl, 2 * sizeof(int), cudaMemcpyHostToDevice, b.st), "ctl");
-        ck(cudaMemcpyAsync(b.pipe_seq, H.seq, sizeof(int), cudaMemcpyHostToDevice, b.st), "pipe seq");
+        upload(b.ctl, H.ctl, 2 * sizeof(int), "ctl");
+        upload(b.pipe_seq, H.seq, sizeof(int), "pipe seq");
+#if FNX_DS41
+        const int *lane_ctl = H.at, *row_pos = H.at + 2 * MAXT;   // (page-locked)
+#else
+        const int *lane_ctl = w.lane_ctl.data(), *row_pos = w.row_pos.data();
+#endif
         if (w.kind != SW_VERIFY)
-            for (size_t i = 0; i < w.lanes.size(); ++i)
-                ck(cudaMemcpyAsync(b.lanes[(size_t) w.lanes[i]].ctl, &w.lane_ctl[2 * i], 2 * sizeof(int), cudaMemcpyHostToDevice, b.st), "lane ctl");
-        if (w.kind == SW_ROWS) ck(cudaMemcpyAsync(b.row_pos, w.row_pos.data(), (size_t) T * sizeof(int), cudaMemcpyHostToDevice, b.st), "row positions");
+            for (size_t i = 0; i < w.lanes.size(); ++i) upload(b.lanes[(size_t) w.lanes[i]].ctl, lane_ctl + 2 * i, 2 * sizeof(int), "lane ctl");
+        if (w.kind == SW_ROWS) upload(b.row_pos, row_pos, (size_t) T * sizeof(int), "row positions");
 #if FNX_DS41
         if (w.new_table) {   // (the window before that read the old one is through: it had this slot)
             const int** t = H.tables + (size_t) c * LANE_ROW_COLS * MAXT;
@@ -452,8 +501,9 @@ void Engine::stage_part(StageWin& w, int s) {
                     t[r] = b.row_pos + r, t[MAXT + r] = lane.pt;
                     lane_row_extra(t, (int) r, lane);
                 }
-            ck(cudaMemcpyAsync(b.lane_rows[w.gi], t, (size_t) LANE_ROW_COLS * MAXT * sizeof(const int*), cudaMemcpyHostToDevice, b.st), "lane rows");
+            upload(b.lane_rows[w.gi], t, (size_t) LANE_ROW_COLS * MAXT * sizeof(const int*), "lane rows");
         }
+        if (nin) ds41::fetch(in, nin, b.st);
 #endif
         ck(cudaGraphLaunch((w.kind == SW_VERIFY ? b.win_graphs : b.batch_graphs)[w.gi].exec, b.st), "graph launch");
         if (card_head(c)) {
@@ -476,6 +526,13 @@ void Engine::stage_part(StageWin& w, int s) {
     }
 }
 
+void Engine::start_next() {
+#if FNX_DS41
+    if (!next_first_ || !sched_) return;
+    for (const PipeSched::Part& p : sched_->next()) stage_part(stage_win(p.first), p.second);
+#endif
+}
+
 std::vector<int> Engine::stage_finish(StageWin& w) {
 #if FNX_DS41
     using Timing = ds41::VerifyTiming;
@@ -488,6 +545,8 @@ std::vector<int> Engine::stage_finish(StageWin& w) {
 #endif
     for (const PipeSched::Part& p : sched_->due(w.id)) stage_part(stage_win(p.first), p.second);
 #if FNX_DS41
+    const bool first_out = std::none_of(sched_->tickets().begin(), sched_->tickets().end(), [&](const PipeSched::Ticket& t) { return !t.finished && t.id < w.id; });
+    if (first_out && !bulk_reading()) ds41::adapt_decide(*m_.ds41_rt, sched_->last(), w.id, w.slot, true);
     const auto completion_begin = timed ? Timing::Clock::now() : Timing::Clock::time_point{};
 #endif
     SlotHost& H = slot_host_[(size_t) w.slot];
@@ -505,6 +564,17 @@ std::vector<int> Engine::stage_finish(StageWin& w) {
     }
 #if FNX_DS41
     const auto completion_end = timed ? Timing::Clock::now() : Timing::Clock::time_point{};
+    if (busy_) {
+        double from[2], to[2];
+        for (int s = 0; s < 2; ++s) {
+            const CardBuf& b = *cb_[(size_t) stage(s).c0];
+            ck(cudaSetDevice(b.dev), "set");
+            from[s] = busy_->when(s, b.slots[(size_t) w.slot].ev0), to[s] = busy_->when(s, b.slots[(size_t) w.slot].ev1);
+        }
+        busy_->log.stage[0].windows.push_back({from[0], to[0]});
+        // (the second stage's graph may start at once, and waits inside for the first's rows)
+        busy_->log.stage[1].windows.push_back({std::max(from[1], to[0]), to[1]});
+    }
 #endif
     sched_->finished(w.id);
     w.finished = true;
@@ -557,6 +627,34 @@ std::vector<int> Engine::stage_finish(StageWin& w) {
     }
     return out;
 }
+
+#if FNX_DS41
+void Engine::busy_start() {
+    if (!busy_) return;
+    auto& B = *busy_;
+    const auto& plan = m_.ds41_rt->plan;
+    B.log = {};
+    if (plan.draft.enabled()) B.log.draft_stage = stage_of(plan.draft.owner);
+    for (int s = 0; s < 2; ++s) {
+        const CardBuf& b = *cb_[(size_t) stage(s).c0];
+        ck(cudaSetDevice(b.dev), "set");
+        ck(cudaEventRecord(B.mark[s], b.st), "busy mark");
+        ck(cudaEventSynchronize(B.mark[s]), "busy mark");
+        B.at[s] = B.now();
+    }
+    B.began = ds41::pool_busy(*m_.ds41_rt);
+    B.from = B.now();
+}
+std::string Engine::busy_report() {
+    if (!busy_) return {};
+    auto& B = *busy_;
+    const double to = B.now();
+    const auto counts = ds41::pool_busy(*m_.ds41_rt);
+    for (int s = 0; s < 2; ++s) B.log.stage[s].window_wait = double(counts.polled_ns[s] - B.began.polled_ns[s]) / 1e6;
+    B.log.pool_ms = counts.pool_ms - B.began.pool_ms;
+    return B.log.text(B.from, to);
+}
+#endif
 
 void Engine::stage_drain() {
     if (!sched_) return;
@@ -640,6 +738,7 @@ void Engine::stages_init() {}
 void Engine::stage_select(int) {}
 Engine::StageWin& Engine::stage_launch(StageKind, const std::vector<int>&, const std::vector<int>&, const std::vector<int>&) { no_stages(); }
 void Engine::stage_part(StageWin&, int) { no_stages(); }
+void Engine::start_next() {}
 std::vector<int> Engine::stage_finish(StageWin&) { no_stages(); }
 void Engine::stage_drain() {}
 void Engine::stage_commit(StageWin&, const std::vector<int>&) { no_stages(); }

@@ -30,6 +30,7 @@ run reads 1800
 run streams 1200
 run served 2700
 run agents 1500
+run served 2700 B=table                                                 # the table at the top of ds41-speed.md again
 run served 2700 A=new B=new-more MORE_more="FNX_DS41_GRAPH_BY_ROWS=1"   # one more setting on top
 ```
 

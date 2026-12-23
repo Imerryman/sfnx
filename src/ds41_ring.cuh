@@ -34,6 +34,12 @@ struct StageRing {
 };
 inline size_t ring_in_words(int count, int pitch = MAXT) { return size_t(2) * (count - 1) * pitch * ((N + count - 1) / count); }
 inline size_t ring_ag_words(int pitch = MAXT) { return size_t(2) * pitch * N; }
+// Tags come round (Engine::tags_room), and a word that still lies there from the last time one was used would pass for this time's: all cards' rings
+// are cleared then, with nothing running. On the ring's card.
+inline void ring_clear(const StageRing& r) {
+    if (cudaMemset(r.in, 0, ring_in_words(r.count, r.pitch) * 8) != cudaSuccess || cudaMemset(r.ag, 0, ring_ag_words(r.pitch) * 8) != cudaSuccess)
+        throw std::runtime_error("ds41 ring: clear");
+}
 
 namespace ring_detail {
 template <bool Ordered>

@@ -1,8 +1,9 @@
 // The batched drafts' row plan (src/batch_plan.hpp) on the CPU: it stays within the rows and each lane's offer, it finds
 // the most tokens per ms a brute force finds over every split (random offers of 1..6 lanes), and for one lane it picks
-// the chain length Session::generate's chain_len picks alone.
+// the chain length Session::generate's chain_len picks alone. And where a prompt's read stops (src/session_stops.hpp).
 //
 //   batch_plan_test   (make bin/batch_plan_test; no card, no model)
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <functional>
@@ -11,6 +12,8 @@
 #include <vector>
 
 #include "../src/batch_plan.hpp"
+#include "../src/session_stops.hpp"
+#include "serve_pages.hpp"
 
 namespace {
 constexpr int ROWS = 16;   // MAXT
@@ -102,6 +105,104 @@ void verify_profile() {
         throw std::runtime_error(std::string("accepted malformed verify profile: ") + bad);
     }
     std::puts("nonlinear verify profile, legacy parity, held layout and invalid tables: PASS");
+}
+}  // namespace
+
+namespace {
+// Flash-Next's stops as they were before other rules came: a first message is parked by a read from the prompt's start alone
+std::vector<size_t> plain_stops(const std::vector<int>& prompt, size_t at, int keep, int turn, size_t& root) {
+    const size_t body = prompt.size() - 1;
+    std::vector<size_t> cps;
+    for (size_t i = body; i-- > at + 1;)
+        if (prompt[i] == turn) {
+            cps.push_back(i);
+            break;
+        }
+    if (keep > (int) at && (size_t) keep < body) cps.push_back((size_t) keep);
+    root = 0;
+    if (at == 0 && body > 1 && prompt[0] == turn && (prompt[1] == 8678 || prompt[1] == 33259))
+        for (size_t i = 1; i < body; ++i)
+            if (prompt[i] == turn) {
+                if (i >= 1024) {
+                    root = i;
+                    cps.push_back(i);
+                    for (size_t k = 4096; k < root; k += 4096) cps.push_back(k);
+                }
+                break;
+            }
+    std::sort(cps.begin(), cps.end());
+    cps.erase(std::unique(cps.begin(), cps.end()), cps.end());
+    cps.push_back(body);
+    return cps;
+}
+
+// Lanes short of pages: a lone one beside a prompt being read waits, where it once ended the server
+int pages_fail(int& cases) {
+    int fails = 0;
+    using sfnx::PageTurn;
+    const auto is = [&](const std::vector<int>& lanes, int free, bool reading, const std::vector<int>& needy, PageTurn::What what, const std::vector<int>& run) {
+        const auto t = sfnx::page_turn(lanes, free, reading, [&](int i) { return std::count(needy.begin(), needy.end(), i) > 0; });
+        ++cases;
+        if (t.what != what || t.lanes != run) ++fails, std::printf("pages: %zu lanes, %d free%s: another turn than expected\n", lanes.size(), free, reading ? ", one reading" : "");
+    };
+    for (const bool reading : {false, true}) {
+        is({3}, 1, reading, {3}, PageTurn::run, {3});
+        is({3}, 0, reading, {}, PageTurn::run, {3});
+        is({0, 3, 5}, 1, reading, {0, 5}, PageTurn::run, {0, 3});
+        is({0, 3}, 0, reading, {0}, PageTurn::run, {3});
+        is({0, 3}, 0, reading, {0, 3}, PageTurn::pause, {});
+    }
+    is({3}, 0, true, {3}, PageTurn::wait, {});
+    is({3}, 0, false, {3}, PageTurn::full, {});
+    return fails;
+}
+
+int stops_fail(int& cases) {
+    int fails = 0;
+    const auto expect = [&](bool ok, const char* what) {
+        ++cases;
+        if (!ok && ++fails < 9) std::printf("stops: %s\n", what);
+    };
+    std::mt19937 g(5);
+    const auto draw = [&](int n) { return int(g() % unsigned(n)); };
+    fnx::StopRules qwen, ds;
+    qwen.turn = 248045;
+    qwen.system[0][0] = qwen.system[1][0] = 248045, qwen.system[0][1] = 8678, qwen.system[1][1] = 33259;
+    ds.turn = 128803;
+    ds.system[0][1] = ds.system[1][1] = 128799, ds.inside = ds.bulk = true;
+    // a first message of `first` tokens, then turns that begin where `turns` says
+    const auto prompt = [&](const fnx::StopRules& r, int role, size_t first, const std::vector<size_t>& turns, size_t n) {
+        std::vector<int> p(n, 7);
+        p[0] = r.system[0][0], p[1] = role;
+        for (size_t t : turns) if (t < n) p[t] = r.turn;
+        if (first < n) p[first] = r.turn;
+        return p;
+    };
+    for (int it = 0; it < 3000; ++it) {
+        const size_t n = 2 + size_t(draw(20000)), first = 2 + size_t(draw(it % 2 ? 1500 : 15000));
+        const std::vector<size_t> turns{first + size_t(draw(6000)), first + size_t(draw(6000)), n - 1 - size_t(draw(int(std::min<size_t>(n - 1, 60))))};
+        const size_t at = draw(3) ? size_t(draw(int(n))) : 0;
+        const int keep = draw(3) ? -1 : draw(int(n) + 5);
+        const auto p = prompt(qwen, draw(3) ? 8678 : draw(2) ? 33259 : 5, first, turns, n);
+        size_t root = 0;
+        const auto want = plain_stops(p, at, keep, qwen.turn, root);
+        const auto got = fnx::read_stops(p, at, keep, 0, true, qwen);
+        expect(got.at == want && got.root == root, "Flash-Next's are no longer what they were");
+        const auto q = prompt(ds, 128799, first, turns, n);
+        const int unfinished = draw(2) ? int(at) + draw(int(n - at)) : 0;
+        const auto s = fnx::read_stops(q, at, keep, unfinished, true, ds);
+        expect(s.at.back() == n - 1 && std::is_sorted(s.at.begin(), s.at.end()) && std::adjacent_find(s.at.begin(), s.at.end()) == s.at.end(), "in order, the end last");
+        expect(s.at.front() >= size_t(unfinished) || s.at.size() == 1, "one before a stopped read has come as far as it was to");
+        expect(!s.root || (std::count(s.at.begin(), s.at.end(), s.root) == 1 && q[s.root] == ds.turn), "a first message parked where it does not end");
+        expect(fnx::read_stops(q, at, keep, unfinished, false, ds).at == std::vector<size_t>{n - 1}, "stops without a cache");
+    }
+    // a system message of 7,500 tokens, its read stopped after 3,750; then a prompt that shares those, whose own ends at 6,500
+    const auto p = prompt(ds, 128799, 6500, {10000}, 12000);
+    auto s = fnx::read_stops(p, 3750, -1, 7500, true, ds);
+    expect(s.at == std::vector<size_t>({10000, 11999}) && !s.root, "a stop inside what a stopped read has yet to make up");
+    s = fnx::read_stops(p, 3750, -1, 0, true, ds);
+    expect(s.at == std::vector<size_t>({6500, 10000, 11999}) && s.root == 6500, "a first message begun and read on");
+    return fails;
 }
 }  // namespace
 
@@ -249,6 +350,7 @@ int main() {
         std::printf("an offer without its reach was taken\n");
         ++fails;
     }
+    fails += stops_fail(cases) + pages_fail(cases);
     std::printf("%d cases, %d failures: %s\n", cases, fails, fails ? "FAIL" : "ok");
     return fails ? 1 : 0;
 }

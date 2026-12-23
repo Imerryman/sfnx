@@ -8,7 +8,7 @@ read, a short request right behind it, then the long one again, whose answer has
 conversations (0). FRONT_CPUS=17,53: where the front end's threads run (the engine picks its own). tok/s of a request: (completion tokens - 1) / (first to last content event); first reply: the first
 content event after the request was sent. The server takes its settings from this process's environment.
 """
-import http.client, json, os, signal, statistics as st, subprocess, sys, threading, time
+import http.client, json, os, re, signal, statistics as st, subprocess, sys, threading, time
 from pathlib import Path
 
 label, groups = sys.argv[1], sys.argv[2:] or ["serial", "burst", "held", "heldburst", "long"]
@@ -119,6 +119,22 @@ class Agent:   # a conversation: what it asks next, what came back, and the tool
         self.at += 1
 
 
+def busy(begin, end):
+    """What the engine's cards and CPU pool did from begin to end (time.monotonic), by its lines of FNX_DS41_BUSY=1; empty without them."""
+    sums, whole = {}, 0
+    for m in re.finditer(r"^sfnx busy ([\d.]+) to ([\d.]+) s: (.*)", (out / f"{label}.engine.log").read_text(errors="replace"), re.M):
+        t = min(end, float(m[2])) - max(begin, float(m[1]))
+        if t <= 0: continue
+        whole += t
+        for part in m[3].split("; "):
+            who = "the CPU pool" if part.startswith("cpu pool") else part[:7]
+            for what, pct in re.findall(r"([a-z-]+) (\d+)%", part): sums[who, what] = sums.get((who, what), 0) + t * int(pct)
+    return "; ".join(f"{who} " + ", ".join(f"{what} {v / whole:.0f}%" for (w, what), v in sums.items() if w == who) for who in dict.fromkeys(w for w, _ in sums)) if whole else ""
+
+
+alone = {}   # agent: tokens a second over whole turns, reads and all, with nobody beside it
+
+
 def agents(name, who, turns):   # all of `who` at once, each as fast as it can; the first request of each is its long read
     rows = []
     def play(a):
@@ -129,21 +145,29 @@ def agents(name, who, turns):   # all of `who` at once, each as fast as it can; 
     with open(out / f"{label}.jsonl", "a") as f:
         for r in rows: f.write(json.dumps(dict(r, group=name)) + "\n")
     ok = [r for r in rows if "error" not in r and r.get("timings")]
-    short = [r for r in ok if r["prompt"] - r["cached"] < 2000]
     line = f"{label} {name}: {len(ok)} of {turns * len(who)} turns"
-    # What all of them wrote a second while every one was at it, reads and all: a turn that goes on past the first to end counts by its share
-    ends = {a.name: max((r["last"] for r in ok if r["label"].startswith(a.name)), default=0) for a in who}
-    begin, end = min((r["first"] - r["ttft"] for r in ok), default=0), min(ends.values())
-    share = lambda r: min(1, max(0, (end - r["first"] + r["ttft"]) / (r["last"] - r["first"] + r["ttft"])))
-    together = sum(r["n"] * share(r) for r in ok) / (end - begin) if end > begin else 0
     for r in ok:
-        if r not in short: line += f"; {r['label']} read {r['prompt'] - r['cached']} of {r['prompt']} tokens in {r['timings']['prompt_ms'] / 1e3:.1f} s"
+        if r["prompt"] - r["cached"] >= 2000: line += f"; {r['label']} read {r['prompt'] - r['cached']} of {r['prompt']} tokens in {r['timings']['prompt_ms'] / 1e3:.1f} s"
+    short = [r for r in ok if r["prompt"] - r["cached"] < 2000]
+    # What all of them wrote a second while every one was at it, reads and all: a turn that goes on past the first to end counts by its share
+    sent = lambda r: r["first"] - r["ttft"]
+    mine = {a.name: [r for r in short if r["label"].startswith(a.name)] for a in who}
+    begin = max((min(sent(r) for r in m) for m in mine.values() if m), default=0)
+    end = min((max(r["last"] for r in m) for m in mine.values() if m), default=0)
+    share = lambda r: max(0, min(end, r["last"]) - max(begin, sent(r))) / (r["last"] - sent(r))
+    wrote = {k: sum(r["n"] * share(r) for r in m) for k, m in mine.items()}
+    together = sum(wrote.values()) / (end - begin) if end > begin else 0
+    short = [r for r in short if share(r) == 1]
     if short:
         med = lambda f: st.median(f(r) for r in short)
         line += (f"; the {len(short)} short turns, medians: {med(lambda r: r['prompt'] - r['cached']):.0f} new tokens of {med(lambda r: r['prompt']):.0f}, first reply {med(lambda r: r['ttft']):.2f} s"
                  f" (read {med(lambda r: r['timings']['prompt_ms']) / 1e3:.2f}), {med(lambda r: r['n']):.0f} written at {med(lambda r: r['timings']['predicted_per_second']):.1f} tok/s,"
                  f" a turn {med(lambda r: r['last'] - r['first'] + r['ttft']):.2f} s; all written tokens over all of these turns' time {sum(r['n'] for r in short) / sum(r['last'] - r['first'] + r['ttft'] for r in short):.1f} a second and stream")
-        if len(short) == len(ok): line += f"; {len(who)} agent{'s' if len(who) > 1 else ''} together {together:.1f} tok/s, reads included"
+        if len(who) == 1: alone[who[0].name] = together
+        line += f"; {'both agents together' if len(who) > 1 else 'the agent'} {together:.1f} tok/s, reads included"
+        if len(who) > 1 and all(a.name in alone for a in who):
+            line += f", {sum(n / alone[k] for k, n in wrote.items()) / (end - begin):.2f} times what they write one after the other"
+        if use := busy(begin, end): line += f"; meanwhile {use}"
     print(line, flush=True)
     with open(out / "summary.txt", "a") as f: f.write(line + "\n")
     return len(ok) == turns * len(who)
@@ -166,7 +190,9 @@ def group(name, sets):
                 f" max {max(r['tps'] for r in ok):.1f}; first reply median {st.median(r['ttft'] for r in ok):.2f} s; {sum(r['n'] for r in ok)} tokens"
         for i in sorted({r["set"] for r in ok}):
             b = [r for r in ok if r["set"] == i]
-            if len(b) > 1: line += f"; set {i}: {(sum(r['n'] for r in b) - len(b)) / (max(r['last'] for r in b) - min(r['first'] for r in b)):.1f} tok/s together"
+            if len(b) > 1:
+                line += f"; set {i}: {(sum(r['n'] for r in b) - len(b)) / (max(r['last'] for r in b) - min(r['first'] for r in b)):.1f} tok/s together"
+                if use := busy(min(r["first"] for r in b), max(r["last"] for r in b)): line += f" ({use})"
     if bad: line += f"; FIRST ERROR {bad[0]['label']} {bad[0]['error'][:200]}"
     print(line, flush=True)
     with open(out / "summary.txt", "a") as f: f.write(line + "\n")
@@ -195,7 +221,7 @@ try:
     turns, ok = int(os.environ.get("AGENT_TURNS", "12")), True
     for g in groups:
         if g == "agent1": a = Agent("a"); ok &= agents(g, [a], turns)
-        elif g == "agent2": b = Agent("b"); ok &= agents(g + " second conversation", [b], 2) and agents(g, [a, b], turns)
+        elif g == "agent2": b = Agent("b"); ok &= agents(g + " second conversation", [b], max(2, turns * 2 // 3)) and agents(g, [a, b], turns)
         elif g == "cancel": ok &= cancel()
         else: ok &= group(g, sets[g])
     rc = 0 if ok else 1

@@ -103,14 +103,16 @@ public:
     // All below on the engine's thread.
     void settled(const uint32_t* counts);    // a settled window's picks [NL * NEXP]
     // After window `launched` was launched, `oldest` being the oldest one not settled: free what no window reads any more
-    // and start the swaps the settled picks ask for.
-    void decide(long launched, long oldest);
+    // and start the swaps the settled picks ask for, on one stage or (-1) on all.
+    void decide(long launched, long oldest, int stage = -1);
     // Before stage `stage` gets window `ticket`: the swaps its cards' tables take first. The host's tables have them.
     const std::vector<Flip>& flips(int stage, long ticket);
     // No window is in flight and tickets start again: the swaps under way flip before the first one.
     void restart();
     // No window is in flight and no Engine's tables exist: the placement the Model was loaded with, and no heat.
     void reset();
+    // The same moment, for an Engine that moves nothing: the swaps under way take place now, and it finds none to flip.
+    void finish();
     void wait_copies();
 
     const Stats& stats() const { return stats_; }
@@ -140,7 +142,7 @@ private:
     std::vector<Flip> flips_;
     std::set<std::pair<int, int>> moved_;
     Stats stats_;
-    bool fresh_ = false;   // picks settled since the last decide
+    std::vector<char> fresh_;   // [stage]: picks settled since its last decide
 
     std::mutex m_;
     std::condition_variable work_, done_;

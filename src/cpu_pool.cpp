@@ -424,6 +424,11 @@ void CpuPool::run(const Batch* bs, int nb, uint32_t* masks, Last* dispatch) {
         std::atomic<bool>& f;
         ~Idle() { f.store(false, std::memory_order_release); }
     } idle{busy_};
+    struct Spent {
+        std::atomic<uint64_t>& ns;
+        const std::chrono::steady_clock::time_point t0 = std::chrono::steady_clock::now();
+        ~Spent() { ns.fetch_add(uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count()), std::memory_order_relaxed); }
+    } spent{busy_ns_};
     const ExpertShape& s = a_.shape();
     Plan& P = *plan_;
     auto bad = [](const std::string& m) { throw std::runtime_error("CpuPool::run: " + m); };
@@ -1068,7 +1073,7 @@ bool MbService::serve(int bi, int s, uint32_t seq) {
         for (int p = 0; p < pool_.parts(); ++p) b.out[p] = L.part(a, p, 0);
         b.out_stride = L.part_row();
         try {
-            const auto turn = pool_.turn();
+            const auto turn = pool_.turn(true);
             mask = pool_.run(b, tracing ? &dispatch : nullptr);
         } catch (const std::exception& ex) {
             std::fprintf(stderr, "cpu pool: request %u (layer %d): %s\n", seq, layer, ex.what());
@@ -1094,7 +1099,13 @@ bool MbService::serve(int bi, int s, uint32_t seq) {
         ++trace_end_;
     }
     lk.unlock();
-    if (o_.after) o_.after(seq, layer, ent, nent);
+    // The card has its answer, and what goes wrong from here on is no reason to take it back: a callback that throws is not asked again.
+    if (o_.after) try {
+        o_.after(seq, layer, ent, nent);
+    } catch (const std::exception& ex) {
+        std::fprintf(stderr, "cpu pool: after request %u (layer %d): %s\n", seq, layer, ex.what());
+        o_.after = nullptr;
+    }
     return true;
 }
 
@@ -1133,7 +1144,12 @@ void MbService::loop() {
             polls = 0;
             continue;
         }
-        if (o_.idle) o_.idle();
+        if (o_.idle) try {
+            o_.idle();
+        } catch (const std::exception& ex) {
+            std::fprintf(stderr, "cpu pool: between requests: %s\n", ex.what());
+            o_.idle = nullptr;
+        }
         if ((++polls & 63u) == 0 && std::chrono::steady_clock::now() - last > std::chrono::microseconds(o_.idle_us)) {
             std::unique_lock<std::mutex> lk(mu_);
             cv_.wait_for(lk, std::chrono::microseconds(o_.nap_us),

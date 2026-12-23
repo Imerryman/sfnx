@@ -103,6 +103,13 @@ public:
                 }
         return v;
     }
+    // the same for the oldest window that isn't finished: once the later stages have what follows the one before it (its commit's copies, its
+    // lanes' drafts), nothing keeps this one from them, and the caller need not wait until it wants the results
+    std::vector<Part> next() {
+        for (const Ticket& t : t_)
+            if (!t.finished) return due(t.id);
+        return {};
+    }
     // every part not yet enqueued, of every ticket (before a ring clear: every card must go idle)
     std::vector<Part> drain() { return t_.empty() ? std::vector<Part>{} : due(t_.back().id); }
     // its results read: every part enqueued (due) and done

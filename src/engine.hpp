@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -32,6 +33,7 @@ struct PoolPhaseSnapshot;
 struct RouteSnapshot;
 struct VerifyTiming;
 class Bulk;
+struct BusyClock;
 }
 #endif
 struct CardPool;
@@ -137,6 +139,13 @@ public:
     // window by block, admission's swaps, since the last call (since_last) or the engine's start; "" when the tier is off
     std::string tier_line(bool since_last = true);
 #endif
+    // The current lane's prompt read was to go as far as this and was stopped on the way; 0: the lane is whole, as it always is for every model but
+    // DeepSeek. A bulk read of its leaves out what the last tokens do not need of the early ones (FNX_DS41_BULK_SKIP): stopped short by bulk_go_on, the
+    // lane is good for one thing, reading on to there or further.
+    int read_to() const {
+        const int end = lanes_[(size_t) cur_].read_to;
+        return pos_ < end ? end : 0;
+    }
 #if FNX_DS41
     // DS41 paired server only. After the prompt's first stage has been queued,
     // optionally launch disjoint decoder rows. Drain them in on_prefill_chunk.
@@ -144,19 +153,28 @@ public:
     bool can_pair_prompt() const;   // two whole 32-row windows before the next progress callback
     // rows to read before it: that pair, or all that is left (FNX_DS41_BULK_ROWS); 0: neither
     int prompt_segment(size_t left) const;
+    // read_to() for any lane. A half-read one may be read on or parked, mark and all; who would take it for whole (a window, a checkpoint, a copy to
+    // go on from) asks here first.
+    bool half_read(int lane) const { return lanes_[(size_t) lane].read_to > lane_pos(lane); }
+    void refuse_half_read(int lane, const char* what) const {
+        if (half_read(lane))
+            throw std::logic_error(std::string(what) + ": lane " + std::to_string(lane) + "'s prompt read was stopped at " + std::to_string(lane_pos(lane)) + " of " +
+                                   std::to_string(lanes_[(size_t) lane].read_to) + " tokens; it is good for reading on and nothing else");
+    }
     // A bulk read asks this before each chunk after its first (null: always yes). At a no, prefill() returns with what was started
     // read and committed: pos() says how far.
     std::function<bool()> bulk_go_on;
     int bulk_most = 0;   // rows of a chunk at most in the bulk reads to come; 0: as FNX_DS41_BULK_ROWS says
+    std::function<bool()> bulk_beside;   // ds41_bulk.hpp: other lanes' windows while one reads; false: none just now. Null: nothing runs beside it
+    bool bulk_reading() const;   // right now (asked by what runs beside the read)
     bool reads_in_bulk() const;
-    // A bulk read leaves out what its last tokens do not need of a long prompt's early ones (FNX_DS41_BULK_SKIP). Stopped short by
-    // bulk_go_on, the current lane is good for one thing, reading on to this position or further; 0: for anything.
-    int read_to() const {
-        const int end = lanes_[(size_t) cur_].read_to;
-        return pos_ < end ? end : 0;
-    }
     // Reads the prompt twice on an empty current lane, in windows and in bulk, and says how far the lane's state is apart, layer by layer.
-    std::string bulk_compare(const std::vector<int>& prompt);
+    // worst: the largest difference of all; that of rows that have nothing to do with each other is 1.4.
+    std::string bulk_compare(const std::vector<int>& prompt, double* worst = nullptr);
+    // FNX_DS41_BUSY=1: what the stages' cards and the CPU pool did since busy_start(), as a line (ds41_busy.hpp); without it, nothing. Both with
+    // no window in flight and no prompt being read.
+    void busy_start();
+    std::string busy_report();
     // Lab callers sample only after all expert-counter writers have completed.
     ds41::PoolPhaseSnapshot pool_phase_snapshot() const;
     ds41::RouteSnapshot frozen_routes() const;
@@ -207,6 +225,9 @@ public:
     Ticket launch_rows(const std::vector<int>& lanes, const std::vector<int>& counts, const std::vector<int>& tokens);
     std::vector<int> finish(Ticket t);
     void commit_rows(Ticket t, const std::vector<int>& keep);
+    // FNX_DS41_NEXT_FIRST=1, after a window's commit and its lanes' drafts: the other group's window gets its part on the later stages now. Without, it
+    // waits there until finish() asks for it, 3 to 4 ms on: the next window's launch and the choice of experts to move come in between.
+    void start_next();
     int in_flight() const;   // windows launched and not yet committed
     // ---- end pipeline stages
     // the row counts of each verify_rows() graph held for these lanes in this order (one graph a row total): a window
@@ -418,6 +439,7 @@ private:
 #if FNX_DS41
         float* ple = nullptr;                  // ds41 WP9d: Engram inputs survive another group's launch
         const int** tables = nullptr;          // by card: the rows' lanes, on their way to a graph's table
+        int* at = nullptr;                     // [2 * MAXT] the lanes' positions and tags, [MAXT] the rows' positions
 #endif
         int pitch = MAXT;                      // capacity of this slot's input and per-card result arrays
         float* R0 = nullptr;                   // pitch rows of ROW_W
@@ -430,7 +452,7 @@ private:
     std::unique_ptr<PipeSched> sched_;         // tickets, their lanes and slots (null without stages)
     std::vector<StageWin> wins_;               // [stage_slots()]: the window in each slot
 #if FNX_DS41
-    bool graphs_by_rows_ = false;
+    bool graphs_by_rows_ = false, fetch_ = false, next_first_ = false;
     std::vector<std::vector<int>> table_split_;   // [batched graph]: the lanes and row counts its cards' tables hold
 #endif
     std::vector<SlotHost> slot_host_;          // [stage_slots()]
@@ -446,8 +468,15 @@ private:
     bool solo_done_ = false;
     std::vector<int> solo_out_;
     void stages_init();                        // the scheduler, links and slots' host buffers (the model's Engine ctor)
+#if FNX_DS41
+    std::unique_lock<std::mutex> bulk_gate(int stage) const;   // held around a window's launch on the stage's cards: a bulk read launches there too
+#endif
     void stage_select(int slot);               // every card's window outputs pointed at slot's (the model's card_slot)
     StageWin& stage_launch(StageKind kind, const std::vector<int>& lanes, const std::vector<int>& counts, const std::vector<int>& tokens);
+    double stage_capture(StageKind kind, size_t gi, const std::vector<int>& key, const std::vector<int>& lanes, const std::vector<int>& counts, int T, int slot);
+#if FNX_DS41
+    void stage_capture_rows();
+#endif
     void stage_part(StageWin& w, int s);       // stage s's part of w on its cards: uploads, graph launch, downloads
     std::vector<int> stage_finish(StageWin& w);   // its later stages' parts (and earlier windows' due), wait, its tokens
     void stage_drain();                        // every window's parts enqueued and done: every card idle (a ring clear)
@@ -455,6 +484,7 @@ private:
     StageWin& stage_win(Ticket t);
     bool stage_busy() const { return sched_ && sched_->in_flight() > 0; }
 #if FNX_DS41
+    std::shared_ptr<ds41::BusyClock> busy_;
     int prompt_bulk(const std::vector<int>& tokens);   // FNX_DS41_BULK_ROWS (ds41_bulk.cu); 0: too short for it
     std::shared_ptr<ds41::Bulk> bulk_;
 #endif

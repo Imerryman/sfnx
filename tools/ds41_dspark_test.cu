@@ -44,6 +44,12 @@
 #include <thread>
 #include <vector>
 
+namespace fnx {
+void ck(cudaError_t e, const char* what) {   // (engine_common.cu's: graph_capture.hpp calls it)
+    if (e != cudaSuccess) throw std::runtime_error(std::string(what) + ": " + cudaGetErrorString(e));
+}
+}  // namespace fnx
+
 namespace {
 
 namespace K = fnx::ds41;
@@ -284,6 +290,27 @@ void test_placement(int owner, int head) {
             direct.seed(count);
         }
         cu(cudaStreamSynchronize(owner_stream), "direct seed");
+        {
+            // The draft on the taps' own card, seeded from buffers that are not the source's, as a bulk read's are. In the source's lie another lane's rows.
+            K::DsBlockSource local(w, owner, 6, owner_stream);
+            local.attach_taps(owner, owner_stream);
+            Dev<float> from(T * K::DS_TAP_W);
+            Dev<K::DsSeedRow> which(T);
+            const std::vector<float> others(size_t(T) * K::DS_TAP_W, 7.f / 64);
+            cu(cudaMemcpy(local.taps, others.data(), others.size() * 4, cudaMemcpyHostToDevice), "another lane's taps");
+            cu(cudaMemcpy(local.seed_rows, ids.data(), T * sizeof(K::DsSeedRow), cudaMemcpyHostToDevice), "another window's rows");
+            for (int window = 0; window < 2; ++window) {
+                const int count = window ? 6 : T;
+                cu(cudaMemcpy(from.p, values.data() + window * T * K::DS_TAP_W, size_t(count) * K::DS_TAP_W * 4, cudaMemcpyHostToDevice), "a read's taps");
+                cu(cudaMemcpy(which.p, ids.data() + window * T, count * sizeof(K::DsSeedRow), cudaMemcpyHostToDevice), "a read's rows");
+                local.seed_from_trunk(count, from.p, which.p);
+                local.join_seed();
+                cu(cudaStreamSynchronize(owner_stream), "local seed");
+            }
+            bool same = true;
+            for (int lane = 0; lane < 6; ++lane) same = same && read_lane(local, lane) == read_lane(direct, lane);
+            check(same, "a draft on the taps' own card is seeded from the buffers it is given");
+        }
 
         // The owner's trunk stream is itself being captured. It must remain independent of the head graph.
         cu(cudaStreamBeginCapture(owner_stream, cudaStreamCaptureModeRelaxed), "begin owner capture");

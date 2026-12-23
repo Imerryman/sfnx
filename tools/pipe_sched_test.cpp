@@ -130,7 +130,7 @@ static void rule_tests() {
     // b's results first: a's part of stage 1 goes in before b's
     const std::vector<PipeSched::Part> d = p.due(b);
     if (d != std::vector<PipeSched::Part>{{a, 1}, {b, 1}}) fail("rules: due(b) is not a's stage 1 then b's");
-    if (!p.due(a).empty()) fail("rules: due(a) after due(b) enqueued something again");
+    if (!p.due(a).empty() || !p.next().empty()) fail("rules: due(a) after due(b) enqueued something again");
     p.finished(b);
     if (!throws([&] { p.finished(b); })) fail("rules: finished twice");
     p.committed(b);
@@ -141,8 +141,12 @@ static void rule_tests() {
     p.committed(a);
     const unsigned e = p.launch({0});
     if (p.get(e).slot != 0) fail("rules: the lowest free slot (0) was not taken");
+    if (p.next() != std::vector<PipeSched::Part>{{c, 1}}) fail("rules: next() is not the oldest window's stage 1 alone");
     const std::vector<PipeSched::Part> dr = p.drain();
-    if (dr != std::vector<PipeSched::Part>{{c, 1}, {e, 1}}) fail("rules: the drain is not c's stage 1 then e's");
+    if (dr != std::vector<PipeSched::Part>{{e, 1}}) fail("rules: the drain is not the rest, e's stage 1");
+    PipeSched whole(2, 2);
+    const unsigned f = whole.launch({0}), g = whole.launch({1});
+    if (whole.drain() != std::vector<PipeSched::Part>{{f, 1}, {g, 1}}) fail("rules: the drain is not each one's stage 1");
     // three stages: stage by stage, each in ticket order
     PipeSched q(3, 3);
     const unsigned x = q.launch({0}), y = q.launch({1});
@@ -369,6 +373,8 @@ struct Sim {
         commit(id, rng() % 3 != 0);
         const int nd = (int) (rng() % 4);
         for (int k = 0; k < nd; ++k) draft(id);
+        if (rng() % 2)   // (Engine::start_next)
+            for (const PipeSched::Part& d : p.next()) enqueue_part(d.first, d.second);
     }
 };
 

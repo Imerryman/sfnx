@@ -369,7 +369,7 @@ void hc_against_ref(const std::string& tag, const HcIn& in, int r0, int T, const
     check(o.err == 0, tag + ": no barrier timeout (err " + std::to_string(o.err) + ")");
 }
 
-void test_hc(Rng& g, float* scratch, float* scratch_walk) {
+void test_hc(Rng& g, float* scratch, float* scratch_walk, float* scratch_apart) {
     std::printf("hyper-connections (hc_init, hc_boundary, head_collapse)\n");
     for (int T : ROWS) {
         const HcIn in = hc_inputs(T, g);
@@ -382,6 +382,14 @@ void test_hc(Rng& g, float* scratch, float* scratch_walk) {
         check(same_bytes(full.R, walk.R) && same_bytes(full.mix, walk.mix) && same_bytes(full.x, walk.x) && same_bytes(full.xq, walk.xq) &&
                   same_bytes(full.tap, walk.tap),
               "boundary " + tT + ": 37 blocks walking the 80 shares give the same bits as 80");
+        // and in two launches without a barrier, whatever it is asked for
+        for (int what = 0; what < 4; ++what) {
+            const bool write = what != 1, mix = what < 2, read = what != 3, tap = what == 0 || what == 3;
+            const HcOut one = hc_run(in, 0, T, write, mix, read, tap, scratch), two = hc_run(in, 0, T, write, mix, read, tap, scratch_apart);
+            check(same_bytes(one.R, two.R) && same_bytes(one.mix, two.mix) && (!read || (same_bytes(one.x, two.x) && same_bytes(one.xq, two.xq) && same_bytes(one.tq, two.tq))) &&
+                      (!tap || same_bytes(one.tap, two.tap)) && !two.err,
+                  "boundary " + tT + " in two launches, " + (write ? "write " : "") + (mix ? "mix " : "") + (read ? "read" : "") + ": the same bits as in one");
+        }
         // a row alone gives the bits it gets in the window
         if (T > 1) {
             bool same = true;
@@ -1411,7 +1419,7 @@ template <class F> double graph_us(cudaStream_t st, int reps, F body) {
 
 // The launchers one at a time in graphs, at 1 and 16 rows, on the build's widest FF slice: what WP9 starts from. The
 // experts' weights: NS distinct experts behind the 384 ids, each larger than L2, so a job's read comes from DRAM
-void test_speed(Rng& g, const std::vector<Expert>& xs, const Shared& sh, const std::vector<Card>& cards, float* scratch) {
+void test_speed(Rng& g, const std::vector<Expert>& xs, const Shared& sh, const std::vector<Card>& cards, float* scratch, float* scratch_apart, float* scratch_one) {
     std::printf("speed (V100, one launch at a time in a graph; printed, not checked)\n");
     int wide = 0;
     for (size_t c = 0; c < cards.size(); ++c)
@@ -1450,10 +1458,13 @@ void test_speed(Rng& g, const std::vector<Expert>& xs, const Shared& sh, const s
         const unsigned tag = 9;
         TG.put(&tag, 1);
         K::quantize_rows(X.p, N, N, XQ.p, nullptr, nullptr, T, st);
-        const double hc = graph_us(st, 200, [&](cudaStream_t s) {
-            K::hc_boundary(R.p, M.p, K::HcWrite{Y.p, N}, K::HcMix{F.p, S.p, Bs.p}, K::HcRead{Nm.p, X.p, XQ.p, nullptr, nullptr}, nullptr, scratch,
-                           E.p, T, EPS, HC_EPS, s);
-        });
+        const auto boundary_us = [&](float* with) {
+            return graph_us(st, 200, [&](cudaStream_t s) {
+                K::hc_boundary(R.p, M.p, K::HcWrite{Y.p, N}, K::HcMix{F.p, S.p, Bs.p}, K::HcRead{Nm.p, X.p, XQ.p, nullptr, nullptr}, nullptr, with,
+                               E.p, T, EPS, HC_EPS, s);
+            });
+        };
+        const double hc = boundary_us(scratch), hc_apart = boundary_us(scratch_apart), hc_one = boundary_us(scratch_one);
         // the boundary above rewrote x: the router's input is its read, as in a layer
         K::Publish pub;
         pub.base = mb.base, pub.L = mb.L, pub.xq = XQ.p, pub.tag = TG.p, pub.call = 1, pub.layer = 1;
@@ -1471,9 +1482,9 @@ void test_speed(Rng& g, const std::vector<Expert>& xs, const Shared& sh, const s
         const double shx = graph_us(st, 100, [&](cudaStream_t s) { K::shared_expert(cs.gu, cs.dn, ffs, XQ.p, LIM, GU.p, SHQ.p, SO.p, N, T, s); });
         const double ebytes = (double) nj * (2.0 * ffs * (N / 32 * 17) + (double) N * nb * 17);
         const double sbytes = 3.0 * ffs * N * 34.0 / 32;
-        std::printf("  T=%-2d boundary %.1f us; route %.1f us (%.1f us with a quarter cold and the request); FF slice %d: %d experts "
+        std::printf("  T=%-2d boundary %.1f us (in two launches %.1f, one block walking %.1f); route %.1f us (%.1f us with a quarter cold and the request); FF slice %d: %d experts "
                     "%.1f us (%.0f GB/s of weights), shared %.1f us (%.0f GB/s)\n",
-                    T, hc, rt, rtp, ffs, nj, ex, ebytes / ex / 1e3, shx, sbytes / shx / 1e3);
+                    T, hc, hc_apart, hc_one, rt, rtp, ffs, nj, ex, ebytes / ex / 1e3, shx, sbytes / shx / 1e3);
         check(E.get()[0] == 0, "speed T=" + std::to_string(T) + ": no barrier timeout");
     }
     cudaStreamDestroy(st);
@@ -1504,18 +1515,21 @@ int main() {
         std::vector<Expert> xs;
         for (int i = 0; i < NS; ++i) xs.push_back(rand_expert(g));
         const Shared sh = rand_shared(g);
-        Dev<float> scratch(K::hc_scratch_floats(K::TMAX)), scratch_walk(K::hc_scratch_floats(K::TMAX));
+        Dev<float> scratch(K::hc_scratch_floats(K::TMAX)), scratch_walk(K::hc_scratch_floats(K::TMAX)), scratch_apart(K::hc_scratch_floats(K::TMAX));
         K::hc_prepare(scratch.p);
         K::hc_prepare(scratch_walk.p, 37);
+        K::hc_prepare(scratch_apart.p, K::HC_APART);
+        Dev<float> scratch_one(K::hc_scratch_floats(K::TMAX));
+        K::hc_prepare(scratch_one.p, 1);
         test_q8(g);
-        test_hc(g, scratch.p, scratch_walk.p);
+        test_hc(g, scratch.p, scratch_walk.p, scratch_apart.p);
         test_engram(g);
         test_route(g);
         test_experts(g, xs, shapes, cards);
         test_shared(g, sh, shapes, cards);
         test_moe(g, xs, sh, cards);
         test_graph(g, xs, sh, cards, scratch.p);
-        test_speed(g, xs, sh, cards, scratch.p);
+        test_speed(g, xs, sh, cards, scratch.p, scratch_apart.p, scratch_one.p);
         const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
         std::printf("ds41_kern_test: %d checks, %d failed (%.0f s)\n", checks, fails, s);
         if (fails) {

@@ -49,7 +49,9 @@ constexpr size_t Q8_ROW = q8_1_bytes(N);  // a q8_1 row of N (5760 bytes)
 // the grid is the card's SMs, at most HC_SHARES, and nothing else may run on the card beside it (fork side streams
 // after it). A card with fewer SMs walks the shares, the same sums in the same order: the same bits. A barrier that
 // waits too long sets bit 4 of err (Ring::err's bit for an hc barrier). scratch: hc_scratch_floats(T) floats a card's
-// stream, hc_prepare'd once before its first boundary (its first word is the barrier's counter, kept between launches)
+// stream, hc_prepare'd once before its first boundary (its first word is the barrier's counter, kept between launches).
+// Prepared with HC_APART it is two launches, cut where the barrier is: no block waits for another, so anything may run beside
+// it, for the price of a launch. The same sums in the same order.
 constexpr int HC_SHARES = 80, HC_COLS = N / HC_SHARES;
 static_assert(N % HC_SHARES == 0 && HC_COLS == 64, "a share: two q8_1 blocks of each stream's columns");
 struct HcWrite {
@@ -68,6 +70,7 @@ struct HcRead {
     int8_t* tq = nullptr;           // its split twin, or null
     float* td = nullptr;
 };
+constexpr int HC_APART = -1;        // for hc_prepare's cap
 size_t hc_scratch_floats(int T);
 // sizes the boundary's grid to the current card and zeroes the barrier counter (before a capture: a host sync). cap > 0:
 // at most cap blocks, as a card with that many SMs would run (the test of the walk)
@@ -114,6 +117,15 @@ struct RouteOut {
     int* ncpu = nullptr;       // [1]: the CPU pool's entries this window (0: nothing published)
     unsigned* counter = nullptr;
 };
+// Page-locked host words to the card by a kernel's own loads. A card takes its copies from the host through one engine, in the order they
+// come: a window's few hundred KB waited there behind megabytes of an expert on its way.
+struct Fetch {
+    void* dst;
+    const void* host;
+    size_t bytes;   // whole words
+};
+constexpr int FETCHES = 24;
+void fetch(const Fetch* what, int n, cudaStream_t st);
 // The picks alone, from the logits of T rows (any number): topi and topw as route() writes them.
 void top_experts(const float* logits, const float* bias, float scale, int T, int* topi, float* topw, cudaStream_t st);
 struct Publish {

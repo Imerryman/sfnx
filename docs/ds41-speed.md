@@ -1,8 +1,9 @@
 # DeepSeek V4.1 Flash: speed settings
 
 Everything here is off by default but the batch planner's row prices. Measured on the box's six V100s (stage 0: 2x32 GB + 2x16 GB on NUMA
-node 0, layers 0-26; stage 1: 2x16 GB on node 1, layers 27-39), UD-Q4_K_XL, 34 CPU threads, DSpark drafts of five. `fast_serve` in
-`serve/ds41/lib.sh` is the whole set for a server.
+node 0, layers 0-26; stage 1: 2x16 GB on node 1, layers 27-39), UD-Q4_K_XL, 34 CPU threads, DSpark drafts of five. In
+`serve/ds41/lib.sh`, `fast_serve` is the whole set for a server and `table_serve` the smaller one this table was measured with
+(`serve/ds41/served.sh`, `A=old B=table`).
 
 | Through the server, two loads each, in the order old, new, new, old | Old stack | New settings | Maya v1.2.35 |
 |---|---|---|---|
@@ -14,9 +15,9 @@ node 0, layers 0-26; stage 1: 2x16 GB on node 1, layers 27-39), UD-Q4_K_XL, 34 C
 | 6 long answers, six clients | 51.1 | 91.0 |  |
 | 6 graded cases at once, all together, four bursts | 44.5 / 47.6 / 44.8 / 48.6 | 75.2 / 80.2 / 76.0 / 81.2 | 39.5 / 47.0 |
 
-That was at 4,096 tokens of context for six lanes, greedy, without the settings of the next two sections and without `FNX_DS41_ATTN_MMA`,
-`_TOP_FAST` and `_ADAPT`. With all of them, 262,144 tokens of context and temperature 0.6 for all but the graded cases, one load: held-out
-65.1 tok/s (43-98), first reply 0.47 s; graded 113.5 (91-123), 0.63 s.
+That was at 4,096 tokens of context for six lanes, greedy, with experts that stay where they are and prompts read in windows. With `fast_serve`,
+262,144 tokens of context and temperature 0.6 for all but the graded cases, one load (`serve/ds41/agents.sh`): held-out 65.1 tok/s (43-98), first
+reply 0.47 s; graded 113.5 (91-123), 0.63 s.
 
 One stream's rate is from its first token to its last; "all together" counts every token from the first request to the last token, prompts
 included. The expert placement is the shipped one in every arm of the table. The graded cases are five tasks three times over; the new
@@ -86,12 +87,14 @@ the cards work, make a window shorter.
 
 | Tokens | Rows a second | Prompt windows, new settings | Old stack | Maya v1.2.35 |
 |---|---|---|---|---|
-| 2,047 | 767 | 154 | 94-99 | 106 |
-| 2,915 | 983 |  |  |  |
-| 13,583 | 1,534 |  |  | 240 |
-| 63,833 | 1,871 |  |  |  |
-| 133,240, through the server | 1,803 |  |  |  |
-| 190 behind 134,000, through the server | 300 |  |  |  |
+| 190, on the placement of the load | 204 | 154 | 94-99 |  |
+| 2,047 | 853 to 910 |  |  | 106 |
+| 2,915 | 1,058 |  |  |  |
+| 13,583 | 1,705 and 1,739; 1,904 and 1,916 two chunks at once |  |  | 240 |
+| 63,833 | 2,087; 2,342 |  |  |  |
+| 128,833 | 2,404 two at once |  |  |  |
+| 133,240, through the server, before the pool's loops were rewritten | 1,803 |  |  |  |
+| 190 behind 134,000, the same | 300 |  |  |  |
 
 **`FNX_DS41_BULK_ROWS=4096`** (512 to 8,192; needs `FNX_DS41_COMPACT=1`, `FNX_DS41_PROMPT_ROWS=32` and `FNX_DS41_PROMPT_PIPELINE=1`) takes a prompt
 through the model that many rows at a time, a layer at a time, one chunk on each stage.
@@ -103,13 +106,18 @@ through the model that many rows at a time, a layer at a time, one chunk on each
   prompt's last 128 rows and 127 more for every layer above it: all of them up to layer 20, 2,414 at layer 21, 128 at layer 39. What is
   kept does not change by a bit; the contract test walks what reads what and holds the rule to it. 2,047 rows go 1.26 times as fast for it, 2,915 1.37
   times. A read stopped on the way is good for one thing, reading on, until it has reached the end it was planned for.
+- `FNX_DS41_BULK_AT_ONCE=2`: two chunks go through the first stage at once, one computing while the other waits for its experts. 10 to 12% faster
+  from two chunks on, for a second set of buffers on the first stage's cards. The same tokens.
 - `FNX_DS41_BULK_LEAST` (64) is the shortest read that goes this way; 32 is better with experts that move, which learn from it.
 - `FNX_DS41_BULK_SHARED=1024`: the server reads this way beside streams that decode too, in chunks of so many rows, each followed by as much
   time for the streams.
+- `FNX_DS41_BULK_BESIDE=8`: the streams' windows run between the read's layers instead, and the CPU takes the read's experts eight at a time so that a
+  window waits for no more. The same bits whether anybody is there or not. Its worth is not measured yet.
 
-**What limits it.** A chunk of 3,400 rows takes 74 ms a layer on stage 0: 41 for the cold experts, 52 of them copied while the CPU computes
-101, then 30 for the cards. Stage 1 only has a prompt's last rows to do. Up to one chunk of rows the stages work one after the other: at 2,047 rows stage 0 1.9 s,
-then stage 1 0.7 s. A turn of 60 rows takes 0.4 s, 60% of it 1,700 cold experts at a read each.
+**What limits it.** The cold experts: a layer of 190 rows wants 102 of them on the first stage, and RAM is read at 131 GB/s meanwhile, all it gives. Of
+such a read's 0.93 s the CPU computes 0.6. With 3,400 rows it is the CPU's arithmetic and the links: a layer takes 74 ms there, 41 of them for
+52 experts copied while the CPU computes 101, then 30 for the cards. Stage 1 only has a prompt's last rows to do. Up to one chunk of rows
+the stages work one after the other.
 
 **The same answers.** Logits after a bulk read against windows: KL 9e-6 and 2e-5 on two forced texts (code, 2,048 and 13,600 tokens), the same
 first token at all 128 places. Seven codes hidden in texts of 8,000, 16,000, 64,000 and 128,000 tokens are all found.
@@ -126,21 +134,35 @@ five tasks, 62 tok/s on the first pass and 80 and 81 on the next two, while the 
 
 ## Several streams
 
-160 tokens a stream at temperature 0.6, all streams together, tok/s:
+160 tokens a stream, all streams together, tok/s. Two runs of one sample each, at temperature 0.6 and 0, experts moving: a few percent are noise.
 
-| | one window for all | two groups, a window each |
-|---|---|---|
-| 2, code | 86.3 | 82.8 |
-| 2, code and prose | 55.7 | 54.3 |
-| 3 | 81.2 | 82.8 |
-| 6 | 80.0 | 92.2 |
+| | one window for all | two groups, a window each | two groups, one graph a row count |
+|---|---|---|---|
+| 2, code | 86.3, 75.7 | 82.8, 85.0 | 85.7 |
+| 2, code and prose | 55.7, 53.2 | 54.3, 51.4 | 51.5 |
+| 3 | 81.2, 77.8 | 82.8, 74.6 | 80.8 |
+| 6 | 80.0, 70.7 | 92.2, 75.9 | 82.6 |
+
+**Where the time goes.** With two groups the first stage's cards are in windows 79 to 89% of the time, a third of that waiting for the CPU, and the
+second's about 20 to 27%; the CPU pool computes 46 to 65%. With one group the first stage is at 45 to 50%. So the first stage is full, with 27 of
+the 40 layers and the drafter on one of its cards. `FNX_DS41_BUSY=1` says as much of any run: what each stage's cards did with the time and how long
+the pool computed, a line a run in the lab and one every five seconds in the server's log.
 
 - **`FNX_DS41_SERVER_PIPE=1`**: the server keeps two groups of streams going, one group's window on the second stage while the first works for the
   other, from two streams on and at any temperature.
-- **`FNX_DS41_GRAPH_BY_ROWS=1`**: one graph a row count serves every split of the rows between streams. A graph for each split took 10 to 14% of
-  the time of two and three streams to record. Its own effect is not measured yet.
-- **The planner's row prices** are DeepSeek's: 29 ms for a window of one row, 4.6 for each more, 7 past the sixth. With Flash-Next's (10.8, 1.5
-  and 1.8) it checked too many drafts: 48.5 tok/s against 49.6 over ten held-out prompts. `FNX_DS41_BATCH_VERIFY_MS` sets others.
+- **`FNX_DS41_GRAPH_BY_ROWS=1`**: one graph a row count serves every split of the rows between streams, and all of them (32) are recorded as the
+  engine starts. A graph for each split took 8 to 16% of the time of two to six streams.
+- **`FNX_DS41_NEXT_FIRST=1`**: with two groups, the other one's window goes on to the second stage as soon as this one's draft is back. Without it
+  that waits until this group's next window is launched and the experts to move are chosen, 3 to 4 ms in which the second stage stands still.
+  The same tokens. Not measured yet.
+- **`FNX_DS41_FETCH=1`**: what a window and a draft get from the host is fetched by a kernel. A card takes copies from the host through one engine
+  in their order, so those few hundred KB waited behind an expert on its way. Not measured yet.
+- **`FNX_DS41_DRAFT_FAST=2`**: a draft beside a window no longer walks its boundaries through one block, which makes it 9.5 ms and not 4.9. Not measured yet.
+- **`FNX_DS41_SERVER_SLOTS=1`**: a stream stays in its slot. Without it one whose neighbour has ended leaves it, and stands still while the next
+  prompt is read. `FNX_DS41_BULK_BESIDE` needs it to have anybody beside the read.
+- **The planner's row prices** are DeepSeek's: 29 ms for a window of one row, 4.6 for each more, 7 past the sixth (Flash-Next's: 10.8, 1.5, 1.8). For
+  one stream that makes no difference that shows: 2% faster over ten held-out prompts in one run, 4% slower in another.
+  `FNX_DS41_BATCH_VERIFY_MS` sets others.
 
 ## Which cores do what
 
@@ -152,8 +174,8 @@ Two sockets of 18 cores with two threads each; CPUs 36 to 71 are the second thre
 | 17 and 35, with their second threads 53 and 71 | left free by the pool, for everything else |
 
 The process has some twenty threads more (stage launches, Engram readers, the driver's, the front end's), which nothing pins: they may land on
-the pool's cores. `FNX_DS41_HOST_CPUS=17,35,53,71` keeps the engine's on the free ones and `FRONT_CPUS` of `serve_ab.py` the front end's. Whether
-that steadies a window is not measured yet. Both threads of every core in the pool, 36 a socket, computed a read's experts 9 to 14% faster in the
+the pool's cores. `FNX_DS41_HOST_CPUS=17,35,53,71` keeps the engine's on the free ones and `FRONT_CPUS` of `serve_ab.py` the front end's. It
+makes no difference: over five prompts, twice, the same windows are 0.5 ms shorter to 0.5 ms longer, and spread as widely. Both threads of every core in the pool, 36 a socket, computed a read's experts 9 to 14% faster in the
 pool's own benchmark; they are not used, since that leaves the engine no core at all.
 
 ## What the settings do

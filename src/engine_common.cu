@@ -3,6 +3,8 @@
 #include "env.hpp"
 #include "graph_capture.hpp"
 #if FNX_DS41
+#include "ds41_busy_clock.hpp"
+#include "ds41_prompt_pipeline.hpp"
 #include "ds41_verify_timing.hpp"
 #endif
 #include "pipe.hpp"
@@ -398,9 +400,16 @@ std::vector<BlockDraft> Engine::draft_block(const std::vector<int>& lanes,const 
         rq.push_back({lanes[i],p-1,anchors[i]});
     }
     const auto t0=std::chrono::steady_clock::now();
+#if FNX_DS41
+    block_source_->alone(in_flight()==0&&!bulk_reading());
+#else
     block_source_->alone(in_flight()==0);
+#endif
     auto out=block_source_->draft(rq);
     last_draft_ms=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-t0).count();
+#if FNX_DS41
+    if(busy_){const double end=ds41::BusyClock::now();busy_->log.drafts.push_back({end-last_draft_ms,end});}
+#endif
     return out;
 }
 // ---- end ds41 WP11b
@@ -577,11 +586,10 @@ void each_card_thread(int n, const std::function<void(int)>& f) {
         if (e) std::rethrow_exception(e);
 }
 
-// The card whose copy of a lane's state card c takes: its own, but for ds41, whose stages hold a lane alike on each of their
-// cards (the first one's has the draft's rows behind the rest).
+// The card whose copy of a lane's state card c takes: its own, but for ds41 (state_holder).
 int Engine::state_card(int c) const {
 #if FNX_DS41
-    return stage(stage_of(c)).c0;
+    return ds41::state_holder(c, stage(stage_of(c)).c0, cb_[(size_t) c]->draft_state ? c : -1);
 #else
     return c;
 #endif
@@ -590,6 +598,10 @@ int Engine::state_card(int c) const {
 std::shared_ptr<Engine::SeqState> Engine::save_state(bool kv) {
     if (rec_on()) rec_line("X");
     if (!pending_.empty() || !rows_pending_.lanes.empty() || sync_rows_ || stage_busy()) throw std::runtime_error("save_state: a window is not committed");
+#if FNX_DS41
+    // A parked lane takes the mark of a stopped read along, and whoever loads it reads on. A checkpoint is for going on from as it is.
+    if (!kv) refuse_half_read(cur_, "save_state");
+#endif
     auto s = std::make_shared<SeqState>();
     s->tokens = history_;
     s->read_to = lanes_[(size_t) cur_].read_to;

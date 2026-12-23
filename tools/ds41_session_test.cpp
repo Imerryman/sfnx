@@ -96,6 +96,7 @@ void Engine::reset() {
     require(pending_.empty(), "reset with an uncommitted window");
     history_.clear();
     pos_ = 0;
+    lanes_[size_t(cur_)].read_to = 0;
 }
 
 bool Engine::can_pair_prompt() const {
@@ -108,14 +109,17 @@ int Engine::prompt_segment(size_t left) const {
     return left >= size_t(ds41::PROMPT_PAIR_ROWS) ? ds41::PROMPT_PAIR_ROWS : 0;
 }
 int Engine::in_flight() const { return prompt_test.outstanding; }
+void Engine::start_next() {}
 
 void Engine::prefill(const std::vector<int>& tokens, int after) {
     if (prompt_test.active) {
         const auto& p = prompt_test.prompt;
         if (p.empty()) require(tokens.front() == pos_ + 1 && after == pos_ + int(tokens.size()) + 1, "wrong segment or seed");
         else require(std::equal(tokens.begin(), tokens.end(), p.begin() + pos_) && after == p[size_t(pos_) + tokens.size()], "wrong segment or seed");
+        require(!read_to() || pos_ + int(tokens.size()) >= read_to(), "a lane whose read was stopped is asked to stop before that read's end");   // (the engine's rule)
         if (!on_prefill_chunk && prompt_test.bulk && int(tokens.size()) >= prompt_test.bulk) {
             int rows = 0;
+            lanes_[size_t(cur_)].read_to = std::max(lanes_[size_t(cur_)].read_to, pos_ + int(tokens.size()));
             while (rows < int(tokens.size())) {
                 if (rows && ((bulk_go_on && !bulk_go_on()) || prompt_test.stops_short)) break;
                 rows = std::min(rows + 50, int(tokens.size()));
@@ -164,6 +168,7 @@ void Engine::prefill(const std::vector<int>& tokens, int after) {
 }
 
 std::vector<int> Engine::verify(const std::vector<int>& rows) {
+    refuse_half_read(cur_, "verify");
     require(pending_.empty(), "verify with an uncommitted window");
     require(!rows.empty() && pos_ + (int) rows.size() <= max_ctx_, "verify exceeds context");
     require(script.verified < script.windows.size(), "unexpected verify call");
@@ -201,6 +206,7 @@ Engine::Ticket Engine::launch_rows(const std::vector<int>& lanes, const std::vec
     require(!lanes.empty() && lanes.size() == counts.size() && rows.size() <= MAXT, "invalid verify shape");
     size_t total = 0;
     for (size_t i = 0; i < lanes.size(); ++i) {
+        refuse_half_read(lanes[i], "launch_rows");
         require(counts[i] > 0 && lane_pos(lanes[i]) + counts[i] <= max_ctx_, "invalid verify count");
         total += counts[i];
         for (const auto& window : pending)
@@ -246,7 +252,8 @@ Engine::SeqState::~SeqState() = default;
 std::shared_ptr<Engine::SeqState> Engine::save_state(bool kv) {
     if (!prompt_test.active || (kv && prompt_test.prompt.empty()) || in_flight()) throw std::logic_error("unexpected save_state");
     auto saved = std::make_shared<SeqState>();
-    saved->tokens = history_;
+    saved->tokens = history_, saved->read_to = lanes_[size_t(cur_)].read_to;
+    if (!kv) refuse_half_read(cur_, "save_state");   // (as the engine does)
     (kv ? prompt_test.parked : prompt_test.checkpoints).push_back(pos_);
     return saved;
 }
@@ -254,6 +261,7 @@ void Engine::load_state(const SeqState& s) {
     if (prompt_test.prompt.empty()) throw std::logic_error("unexpected load_state");
     history_ = s.tokens;
     pos_ = int(s.tokens.size());
+    lanes_[size_t(cur_)].read_to = s.read_to;
     prompt_test.loaded.push_back(pos_);
 }
 size_t Engine::SeqState::total() const {
@@ -425,6 +433,56 @@ void test_idle_prompt_pairs() {
         auto anew = prompt(2, 150);
         anew[18950] = 7;
         require(read(anew) == 18899 && prompt_test.loaded == std::vector<int>({18899}), "a turn asked again");
+    }
+    // A read stopped half way through a system message of 7,500 tokens. Then: 0 the same prompt again, 1 a shorter one, 2 another conversation in its lane first
+    for (int then = 0; then < 3; ++then) {
+        constexpr int USER = 128803;
+        const auto prompt = [&](size_t system, size_t turn, size_t n, int salt) {
+            std::vector<int> p{0, 128799};
+            while (p.size() < n) p.push_back((p.size() < 4000 ? 1000 : 9000 + salt) + int(p.size()) % 5000);
+            p[system] = USER;
+            if (turn) p[turn] = USER;
+            return p;
+        };
+        prompt_test = {};
+        prompt_test.active = prompt_test.in_bulk = true, prompt_test.bulk = 100;
+        Model model("");
+        Engine engine(model, 32768);
+        Session session(engine, 3, 3, {eos}, USER, size_t(1) << 30);
+        ReadHints hints;
+        hints.pair_prompt = true;
+        int chunks = 0, stop_after = 0;
+        hints.go_on = [&] { return ++chunks != stop_after; };
+        const auto read = [&](const std::vector<int>& p, int stop) {   // stop: after so many chunks of 50, for good
+            prompt_test.prompt = p, prompt_test.parked = prompt_test.loaded = {};
+            chunks = 0, stop_after = stop;
+            GenStats stats;
+            try { session.read(p, stats, [&](int, int) { if (stop) throw Interrupt{}; }, hints); }
+            catch (const Interrupt&) { return -1; }
+            require(engine.history() == std::vector<int>(p.begin(), p.end() - 1) && !engine.read_to(), "the lane holds the prompt whole");
+            return stats.reused;
+        };
+        const auto first = prompt(7500, 0, 8000, 1), other = prompt(1500, 0, 6000, 2);
+        require(read(first, 75) == -1 && engine.pos() == 3750 && engine.read_to() == 7500, "a read stopped half way");
+        // good for nothing but reading on
+        const auto refused = [&](auto f) { try { f(); } catch (const std::logic_error& e) { return std::string(e.what()).find("3750 of 7500") != std::string::npos; } return false; };
+        require(refused([&] { engine.verify({7}); }) && refused([&] { engine.launch_rows({0}, {1}, {7}); }), "a window of a half-read lane");
+        require(refused([&] { engine.save_state(false); }) && refused([&] { session.unload(); }), "a half-read lane saved as a whole one");
+        if (then == 0) {
+            require(read(first, 0) == 3750 && prompt_test.checkpoints.back() == 7500, "a stopped read taken up again");
+            continue;
+        }
+        if (then == 2) {
+            auto away = other;
+            away[1] = 5;   // (shares nothing)
+            require(read(away, 0) <= 1 && prompt_test.parked == std::vector<int>({3750}), "what a stopped read left is parked");
+        }
+        // shorter than what the stopped read was to reach: nothing of it may be used
+        require(read(prompt(5000, 0, 6000, 3), 0) <= 1, "a half-read lane taken for a whole one");
+        if (then == 1) continue;
+        // it shares the 3,750 tokens; its own system message ends at 6,500, and its next stop comes at 10,000
+        const int reused = read(prompt(6500, 10000, 12000, 4), 0);
+        require(reused == 3750 && prompt_test.parked.back() != 6500, "a stopped read goes on past the stops of another prompt");
     }
     prompt_test = {};
     std::puts("DS41 idle prompt pairs, reads in bulk, 6-slot refusals, checkpoint, interrupt, reuse, tail and drain: PASS");

@@ -289,6 +289,17 @@ class QuotedToolCallCloser(unittest.TestCase):
         marked, _, _ = mark_think_literals([{"role": "user", "content": "what is <tool_response>?"}], None, self.tags)
         self.assertNotIn("<tool_response>", marked[0]["content"])
 
+    def test_a_literal_with_a_mark_in_it_is_found_after_the_other_is_marked(self):
+        """No pack has one: "<a>" is marked first, and only then is there a "[mark of <a>]b" to find."""
+        from front.frontend import literal_tags, mark_think_literals
+        mark = literal_tags(["<longest>"])["<longest>"]
+        tags = literal_tags(["<longest>", mark + "b"])
+        self.assertEqual(tags["<longest>"], mark)
+        for role in ("user", "assistant"):
+            said, _, changed = mark_think_literals([{"role": role, "content": "x <longest>b y"}], None, tags)
+            self.assertTrue(changed)
+            self.assertEqual(said[0]["content"], "x " + tags[mark + "b"] + " y")
+
     def test_marks_are_those_of_a_plain_search_for_each_text(self):
         # LiteralTags finds the texts by their first characters, and unmark looks for all marks at once: the same prompts and spans as a
         # replace a text and an alternative a mark, with a pack of over a thousand texts, some inside others, some cut short or run together

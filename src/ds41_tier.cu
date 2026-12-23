@@ -749,9 +749,11 @@ void adapt_load(Runtime& rt) {
 void adapt_reset(Runtime& rt) {
     const auto on = env_int("FNX_DS41_ADAPT_RESET", 0);
     if (on != 0 && on != 1) throw std::runtime_error("FNX_DS41_ADAPT_RESET: 0 or 1");
-    if (!on || !rt.cpu_tier || !rt.cpu_tier->residency) return;
+    if (!rt.cpu_tier || !rt.cpu_tier->residency) return;
     auto& t = *rt.cpu_tier;
-    t.residency->reset();
+    if (on) t.residency->reset();
+    else if (env_int("FNX_DS41_ADAPT", 0) == 0) t.residency->finish();   // what the Engine before had begun to move
+    else return;
     for (int l = 0; l < NL; ++l)
         for (int e = 0; e < NEXP; ++e) t.in_vram[size_t(l) * NEXP + e] = char(rt.plan.resident[l][e] != 0);
 }
@@ -799,22 +801,28 @@ void adapt_settled(Runtime& rt, int slot) {
     }
     t.residency->settled(t.picks_new.data());
 }
-void adapt_decide(Runtime& rt, unsigned launched, unsigned oldest, int slot) {
+// Uploads slow a window that runs meanwhile, on the cards and in RAM. A window alone keeps the first stage busy for its first half and the
+// second for the rest: the second's cards take their experts as it is launched, the first's when it has left them. With another window on its way
+// the second stage has its pause once the older one is through it, and is asked as that one's last part is queued; the first has none,
+// and its experts follow the window just launched there all the same.
+void adapt_decide(Runtime& rt, unsigned launched, unsigned oldest, int slot, bool settling) {
     if (!rt.cpu_tier || !rt.cpu_tier->adapting || rt.cpu_tier->warming) return;
     auto& t = *rt.cpu_tier;
-    if (t.swap_copies->queued()) {
-        // Alone, the window keeps the first stage busy for its first half and the second for the rest: the second's cards take their
-        // experts now, the first's when they are through. With other windows running no stage stands still, and all start now.
-        const auto& stages = rt.plan.model.stages;
-        const bool alone = t.swap_idle && oldest == launched && stages.size() == 2;
-        for (size_t s = 0; s < stages.size(); ++s)
-            for (int k = stages[s].card0; k < stages[s].card0 + stages[s].ncard; ++k)
-                t.swap_copies->cards[size_t(k)].behind = alone && !s ? t.cards.at(size_t(k))->slots.at(size_t(slot)).ev1 : nullptr;
+    const auto& stages = rt.plan.model.stages;
+    const bool alone = oldest == launched || stages.size() != 2;
+    if (alone && settling) return;   // seen to at its launch
+    for (int s = 0; s < int(stages.size()); ++s) {
+        if (!alone && s != (settling ? 1 : 0)) continue;
+        // For these swaps only: the event is the Engine's, and the Model outlives it.
+        const auto wait_for = [&](bool window) {
+            for (int k = stages[size_t(s)].card0; k < stages[size_t(s)].card0 + stages[size_t(s)].ncard; ++k)
+                t.swap_copies->cards[size_t(k)].behind = window ? t.cards.at(size_t(k))->slots.at(size_t(slot)).ev1 : nullptr;
+        };
+        const bool behind = t.swap_copies->queued() && t.swap_idle && stages.size() == 2 && (!s || !alone);
+        if (behind) wait_for(true);
+        t.residency->decide(launched, oldest, s);
+        if (behind) wait_for(false);
     }
-    t.residency->decide(launched, oldest);
-    // For these swaps alone: the event is the Engine's, and the Model outlives it.
-    if (t.swap_copies->queued())
-        for (auto& c : t.swap_copies->cards) c.behind = nullptr;
 }
 void adapt_read(Runtime& rt, const uint32_t* picks) {
     if (rt.cpu_tier && rt.cpu_tier->adapting) rt.cpu_tier->residency->settled(picks);
@@ -932,6 +940,20 @@ RouteSnapshot pool_route_snapshot(const Runtime& rt) {
             std::fprintf(stderr, "ds41 route counters device restore: %s\n", cudaGetErrorString(status));
         throw;
     }
+}
+
+BusyCounts pool_busy(Runtime& rt) {
+    if (!rt.cpu_tier) throw std::runtime_error("ds41 pool: none");
+    auto& t = *rt.cpu_tier;
+    BusyCounts out;
+    out.pool_ms = t.pool->busy_ms();
+    for (size_t i = 0; i < t.stage.size() && i < 2; ++i) {
+        std::array<unsigned long long, tier::S_N> stats{};
+        ck(cudaSetDevice(t.stage[i].lead->dev), "pool counts device");
+        ck(cudaMemcpy(stats.data(), t.stage[i].stats, sizeof stats, cudaMemcpyDeviceToHost), "pool counts");
+        out.polled_ns[i] = stats[tier::S_WAIT_NS];
+    }
+    return out;
 }
 
 PoolPhaseSnapshot pool_phase_snapshot(Runtime& rt) {

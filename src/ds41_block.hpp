@@ -7,11 +7,12 @@
 namespace fnx::ds41 {
 // FNX_DS41_DRAFT_FAST=1: a remote draft with no target window in flight runs its boundaries on the whole card (3.6 ms of
 // a 9.7 ms pass went to walking them through one block, which only an occupied card needs), the head no longer waits for
-// the rings' seed, and the 64 best logits a position, which no caller reads, are left out.
-inline bool draft_fast_option() {
+// the rings' seed, and the 64 best logits a position, which no caller reads, are left out. 2: the same, and a boundary is two launches
+// that wait for nothing on the card, so that a draft beside a window is as fast.
+inline int draft_fast_option() {
     const auto v = env_int("FNX_DS41_DRAFT_FAST", 0);
-    if (v != 0 && v != 1) throw std::runtime_error("FNX_DS41_DRAFT_FAST: 0 or 1");
-    return v == 1;
+    if (v < 0 || v > 2) throw std::runtime_error("FNX_DS41_DRAFT_FAST: 0, 1 or 2");
+    return int(v);
 }
 class DsBlockSource : public BlockSource {
 public:
@@ -32,7 +33,7 @@ public:
     std::pair<char*, size_t> lane_state(int lane) const;
 private:
     int device_, nlanes_;
-    const bool fast_ = draft_fast_option();
+    const int fast_ = draft_fast_option();
     bool alone_ = false, seed_open_ = false;
     cudaStream_t stream_;
     int tap_device_ = -1;
@@ -43,7 +44,8 @@ private:
     DsparkW w_;
     void init();
     DsScratch scratch_;
-    DsReq* reqs_=nullptr;
+    const bool fetch_ = env_int("FNX_DS41_FETCH", 0) == 1;   // small arrays from the host by a kernel (ds41_kernels.hpp)
+    DsReq *reqs_=nullptr, *reqs_host_=nullptr;               // the latter page-locked
     int *tokens_=nullptr, *indices_=nullptr, *zero_=nullptr;
     float *confidence_=nullptr, *values_=nullptr, *pen_=nullptr;
     std::vector<std::shared_ptr<void>> allocations_;

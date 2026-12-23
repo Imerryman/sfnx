@@ -1163,13 +1163,15 @@ static void fence_lane_cards(const fnx::ds41::Plan& plan, const char* what) {
 // (default 2 with stages and two lanes or more, else 1; the run's lanes dealt in order), each group's windows launched and settled apart
 // (BatchDecoder::launch / settle) in turn, so one group's window runs on a later stage while the next group's runs on the
 // stage before. A run "@FNX_NAME=VALUE" sets that setting for the runs after it, "logits=PROMPT.bin,CONT.lgr,T,OUT.lgr"
-// scores forced text (mode logits), "bulk=PROMPT.bin" holds a bulk read to windows (ds41); FNX_BDECODE_IDS=1 prints each lane's tokens
+// scores forced text (mode logits), "bulk=PROMPT.bin" holds a bulk read to windows (ds41); FNX_BDECODE_IDS=1 prints each lane's tokens.
+// "A.bin>B.bin": B is read when A's lane has made FNX_BDECODE_LATE (40) tokens, A's windows going on beside the read if the engine lets
+// them (FNX_DS41_BULK_BESIDE): A's tokens are those it makes alone.
 using LanePrompts = std::vector<std::vector<int>>;
 
 static LanePrompts lane_prompts(const std::string& run) {
     LanePrompts prompts;
     for (size_t a = 0, b; a <= run.size(); a = b + 1) {
-        b = run.find(',', a);
+        b = run.find_first_of(",>", a);
         if (b == std::string::npos) b = run.size();
         const std::string one = run.substr(a, b - a);
         if (one.empty()) continue;
@@ -1220,14 +1222,16 @@ static int lanes_decode_run(fnx::Engine& e, const std::string& run, const LanePr
     if (telemetry) telemetry->begin = e.pool_phase_snapshot();
 #endif
     const auto tr = std::chrono::steady_clock::now();
-    for (int r = 0; r < nl; ++r) {
+    const int first = run.find('>') == std::string::npos ? nl : 1 + (int) std::count(run.begin(), run.begin() + (long) run.find('>'), ',');   // lanes there from the start
+    const auto read_lane = [&](int r) {
         e.use_lane(lanes[(size_t) r]);
         e.reset();
         fnx::Session sess(e, K, LK, eos, turn, 0, lanes[(size_t) r]);
         fnx::GenStats st;
         sess.read(prompts[(size_t) r], st);
         bl[(size_t) r].start(lanes[(size_t) r], s, std::mt19937_64(seed0 + r), prompts[(size_t) r]);
-    }
+    };
+    for (int r = 0; r < first; ++r) read_lane(r);
     const double read_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - tr).count();
 #if FNX_DS41
     // DS41 prefill finishes each target window on every card and commits its entire width.
@@ -1264,7 +1268,7 @@ static int lanes_decode_run(fnx::Engine& e, const std::string& run, const LanePr
         std::fflush(stdout);
     };
     // Pipeline groups use wall time from the first launch, both through the first lane finishing and overall.
-    const int G = (int) fnx::env_int("FNX_PIPE_GROUPS", fnx::staged() ? std::min(2, nl) : 1);
+    const int G = first < nl ? 1 : (int) fnx::env_int("FNX_PIPE_GROUPS", fnx::staged() ? std::min(2, nl) : 1);
     if (G < 1 || G > nl || G > fnx::stage_slots()) {
         std::fprintf(stderr, "lanes_decode: FNX_PIPE_GROUPS 1..%d (at most the run's %d lanes and FNX_STAGE_SLOTS, %d)\n",
                      std::min(nl, fnx::stage_slots()), nl, fnx::stage_slots());
@@ -1280,8 +1284,14 @@ static int lanes_decode_run(fnx::Engine& e, const std::string& run, const LanePr
         std::printf("lanes_decode_sequence arm=%zu context=%d lanes=%d groups=%d stage_slots=%d n=%d k=%d lookup_k=%d "
                     "temperature=%.9g seed=%d clip_output=%d\n",
                     phase->arm, e.max_ctx(), nl, G, fnx::stage_slots(), n, K, LK, s.temperature, seed0, dec.clips_output(s));
+#if FNX_DS41
+    e.busy_start();
+#endif
     const auto captured = [&, n0 = e.captures_batched, ms0 = e.captures_ms](double wall) {
         std::printf("lanes_decode %s (%d lanes, %d group%s): %llu graphs captured, %.0f ms of %.0f\n", run.c_str(), nl, G, G > 1 ? "s" : "", e.captures_batched - n0, e.captures_ms - ms0, wall);
+#if FNX_DS41
+        if (const auto line = e.busy_report(); !line.empty()) std::printf("lanes_decode busy %s: %s\n", run.c_str(), line.c_str());
+#endif
     };
     if (G > 1) {
         std::vector<std::vector<int>> grp((size_t) G);
@@ -1356,16 +1366,17 @@ static int lanes_decode_run(fnx::Engine& e, const std::string& run, const LanePr
     std::string times;   // FNX_BDECODE_TIMES=1: every window's rows and ms, for comparing two arms window by window
     const bool each = fnx::env_int("FNX_BDECODE_TIMES", 0) != 0;
     const auto td = std::chrono::steady_clock::now();
-    for (;;) {
+    int joined = first;   // lanes 0 .. joined - 1 have their prompts
+    const auto window = [&] {   // one of all the lanes there are and still going; false: there is none
         std::vector<fnx::BatchLane*> ls;
         std::vector<int> idx, limit;
-        for (int r = 0; r < nl; ++r)
+        for (int r = 0; r < joined; ++r)
             if (!ended[(size_t) r] && got[(size_t) r] < n) {
                 ls.push_back(&bl[(size_t) r]);
                 idx.push_back(r);
                 limit.push_back(n - got[(size_t) r]);
             }
-        if (ls.empty()) break;
+        if (ls.empty()) return false;
         dec.fit(ls, limit);
         if (require_block) record_offers(idx, limit);
         long emitted = 0;
@@ -1389,6 +1400,27 @@ static int lanes_decode_run(fnx::Engine& e, const std::string& run, const LanePr
             if (require_block) block_report.record_prefix(idx[i], out[i].n);
             if (out[i].eos) ended[(size_t) idx[i]] = true;
         }
+        return true;
+    };
+    const int late = (int) fnx::env_int("FNX_BDECODE_LATE", 40);
+    for (;;) {
+        if (joined < nl && *std::min_element(got.begin(), got.begin() + joined) >= std::min(late, n)) {
+            const auto t0 = std::chrono::steady_clock::now();
+            const long had = std::accumulate(got.begin(), got.end(), 0L), was = windows;
+#if FNX_DS41
+            e.bulk_beside = window;
+#endif
+            read_lane(joined);
+#if FNX_DS41
+            e.bulk_beside = nullptr;
+#endif
+            const double took = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+            const long made = std::accumulate(got.begin(), got.end(), 0L) - had;
+            std::printf("lanes_decode %s: lane %d's %zu tokens read in %.0f ms; beside it %ld windows, %ld tokens, %.1f a second\n", run.c_str(), joined, prompts[(size_t) joined].size(), took, windows - was,
+                        made, made * 1e3 / took);
+            ++joined;
+        }
+        if (!window()) break;
     }
     const double decode_wall_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - td).count();
     long tokens = 0, offered = 0, accepted = 0;
@@ -1404,7 +1436,7 @@ static int lanes_decode_run(fnx::Engine& e, const std::string& run, const LanePr
                     run.c_str(), nl, full_verify / full, full_draft / full, (double) full_calls / full,
                     (full_ms - full_verify - full_draft) / full, full_captures, full, full_captures ? full_capture / full_captures : 0.0);
     if (each) std::printf("lanes_decode times %s:%s\n", run.c_str(), times.c_str());
-    if (nl > 1) captured(decode_wall_s * 1e3);
+    captured(decode_wall_s * 1e3);
     report(decode_wall_s, ms / 1000.0, tokens, "sum_window_wall");
     return 0;
 }
@@ -1453,7 +1485,10 @@ static int lanes_decode(fnx::Model& m, const fnx::Mtp* mtp, int n, const std::ve
             const auto prompt = ref_tokens(run.substr(5).c_str());
             try {   // (the Model is whole after a failed read: the runs after this one go on)
                 fnx::Engine e(m, lane_context({prompt}, 256), 1);
-                std::printf("%s", e.bulk_compare(prompt).c_str());
+                double worst = 0;
+                std::printf("%s", e.bulk_compare(prompt, &worst).c_str());
+                if (fnx::env_int("FNX_DS41_BULK_AGAINST", 0) == 3 && worst > 0) std::printf("lanes_decode %s FAILED: a read taken up again leaves other bits\n", run.c_str());
+                if (worst > 1) std::printf("lanes_decode %s FAILED: rows %.2f of their size apart, as far as rows of two texts\n", run.c_str(), worst);
             } catch (const std::exception& ex) {
                 std::printf("lanes_decode %s FAILED: %s\n", run.c_str(), ex.what());
             }

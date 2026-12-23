@@ -98,7 +98,7 @@ void planes_from_blocks(const uint8_t* src, size_t blocks, uint8_t* dst) {
 }
 
 Residency::Residency(LoadPlan& plan, std::vector<LoadedCard>& cards, const cpu::NumaArena& arena, CardCopies& copies, const Options& o)
-    : plan_(plan), cards_(cards), arena_(arena), copies_(copies), o_(o), loaded_(plan.resident), heat_(size_t(NL) * NEXP), held_(size_t(NL) * NEXP) {
+    : plan_(plan), cards_(cards), arena_(arena), copies_(copies), o_(o), loaded_(plan.resident), heat_(size_t(NL) * NEXP), held_(size_t(NL) * NEXP), fresh_(plan.model.stages.size()) {
     const auto& stages = plan.model.stages;
     if (!arena.packed8() || o.swaps < 1 || (o.threads < 1) != copies.queued() || cards.size() != plan.model.cards.size())
         throw std::runtime_error("ds41 residency: needs packed cold experts, a swap and a thread, or cards that order the copies");
@@ -228,7 +228,7 @@ void Residency::settled(const uint32_t* counts) {
     const float keep = std::pow(o_.decay, float(windows));
     const float each = windows == 1 ? 1.f : (1.f - keep) / (float(windows) * (1.f - o_.decay));
     for (size_t i = 0; i < heat_.size(); ++i) heat_[i] = heat_[i] * keep + float(counts[i]) * each;
-    fresh_ = true;
+    std::fill(fresh_.begin(), fresh_.end(), char(1));
 }
 
 // The hottest cold expert of a layer and the coldest resident that may go, if the first is that much hotter.
@@ -286,13 +286,13 @@ void Residency::retire(long oldest) {
     }
 }
 
-void Residency::decide(long launched, long oldest) {
+void Residency::decide(long launched, long oldest, int stage) {
     retire(oldest);
-    if (!fresh_) return;
-    fresh_ = false;
     const long due = launched + (oldest < launched ? 2 : 1);
     const auto& stages = plan_.model.stages;
     for (size_t s = 0; s < stages.size(); ++s) {
+        if ((stage >= 0 && size_t(stage) != s) || !fresh_[s]) continue;
+        fresh_[s] = 0;
         std::vector<Best> b;
         for (int l = stages[s].lo; l < stages[s].hi; ++l) b.push_back(best(l));
         while (!free_slots_[s].empty()) {
@@ -335,30 +335,30 @@ const std::vector<Residency::Flip>& Residency::flips(int stage, long ticket) {
 void Residency::restart() {
     retire(std::numeric_limits<long>::max());
     for (auto& sw : swaps_) sw.due = 0;
-    fresh_ = false;
+    std::fill(fresh_.begin(), fresh_.end(), char(0));
+}
+
+void Residency::finish() {
+    for (auto& sw : swaps_)
+        if (sw.at < 0) wait(sw), flip(sw, 0);
+    retire(std::numeric_limits<long>::max());
+    copies_.settle();
+    std::fill(fresh_.begin(), fresh_.end(), char(0));
 }
 
 void Residency::reset() {
-    const auto settle = [&] {
-        for (auto& sw : swaps_)
-            if (sw.at < 0) wait(sw), flip(sw, 0);
-        retire(std::numeric_limits<long>::max());
-    };
-    settle();
-    copies_.settle();
+    finish();
     for (int l = plan_.model.stages.front().lo; l < plan_.model.stages.back().hi; ++l) {
         std::vector<int> back, away;
         for (int e = 0; e < NEXP; ++e)
             if (bool(plan_.resident[l][e]) != bool(loaded_[l][e])) (loaded_[l][e] ? back : away).push_back(e);
         for (size_t i = 0; i < back.size(); ++i) {
-            if (free_slots_[stage_of(l)].empty()) settle();
+            if (free_slots_[stage_of(l)].empty()) finish();
             start(l, back[i], away.at(i), 0);
         }
     }
-    settle();
-    copies_.settle();
+    finish();
     std::fill(heat_.begin(), heat_.end(), 0.f);
-    fresh_ = false;
 }
 
 }  // namespace fnx::ds41
