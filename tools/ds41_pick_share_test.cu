@@ -29,6 +29,8 @@ template <class T> struct Buf {
     std::vector<T> get(size_t count) const { std::vector<T> v(count); ck(cudaDeviceSynchronize()), ck(cudaMemcpy(v.data(), p, count * sizeof(T), cudaMemcpyDeviceToHost)); return v; }
 };
 constexpr int CTX = 262144, CAND = 16384, ROWS = MAXT;
+int compared = 0;
+__global__ void k_window(unsigned* tag) { if (!threadIdx.x) ++*tag; }   // a graph that runs again is another window: its turns are new
 struct Card {
     Buf<da::IndexKey> keys{size_t(CTX)};
     Buf<da::IndexKey*> pages{size_t(CTX / da::PAGE)};
@@ -36,7 +38,9 @@ struct Card {
     Buf<float> q{size_t(ROWS) * 4096}, w{size_t(ROWS) * 32}, scores{size_t(ROWS) * CTX}, among{size_t(ROWS) * CAND}, bs{size_t(ROWS) * CTX / 8};
     Buf<int> seen{size_t(ROWS)}, nb{size_t(ROWS)}, picks{size_t(ROWS) * 512}, blocks{size_t(ROWS) * 2048}, entries{size_t(ROWS) * CAND}, later{size_t(ROWS) * 512};
     Buf<unsigned long long> in{da::pick_share_words(ROWS)}, local{da::pick_share_local(ROWS)};
-    Buf<unsigned> err{1};
+    Buf<unsigned> err{1}, tag{1};
+    Buf<unsigned long long> turns{size_t(ds41::TURN_PEERS)};
+    int use = 0;   // another one for each call
     Buf<char> room{size_t(ROWS) * da::PICK_SCRATCH};
     da::PickShare share;
     cudaStream_t st = nullptr;
@@ -46,16 +50,16 @@ using Cards = std::vector<std::unique_ptr<Card>>;
 template <class F> void each(Cards& c, F f) { for (int k = 0; k < int(c.size()); ++k) ck(cudaSetDevice(k)), f(*c[size_t(k)], k); }
 // a source layer; layer 20's choice of blocks (ratio 1); a later layer's picks among them
 void source(Card& b, int ratio, int T, bool together, int set) {
-    if (together) da::index_scores_share(b.q.p, b.w.p, b.rows.p, ratio, nullptr, nullptr, b.scores.p, CTX, T, b.share, b.st), da::top_share(b.scores.p, nullptr, b.seen.p, CTX, 512, b.picks.p, T, b.share, set, false, b.st);
+    if (together) da::index_scores_share(b.q.p, b.w.p, b.rows.p, ratio, nullptr, nullptr, b.scores.p, CTX, T, b.share, b.st), da::top_share(b.scores.p, nullptr, b.seen.p, CTX, 512, b.picks.p, T, b.share, set, b.use++, false, b.st);
     else da::index_scores_raw(b.q.p, b.w.p, b.rows.p, ratio, nullptr, nullptr, b.scores.p, CTX, T, b.st), da::top(b.scores.p, nullptr, b.seen.p, CTX, 512, b.picks.p, T, b.st, false, b.room.p);
 }
 void choice(Card& b, int T, bool together, int set) {
-    if (together) da::candidate_scores_share(b.scores.p, b.rows.p, b.bs.p, b.nb.p, CTX, CTX / 8, T, b.share, b.st), da::top_share(b.bs.p, nullptr, b.nb.p, CTX / 8, 2048, b.blocks.p, T, b.share, set, true, b.st);
+    if (together) da::candidate_scores_share(b.scores.p, b.rows.p, b.bs.p, b.nb.p, CTX, CTX / 8, T, b.share, b.st), da::top_share(b.bs.p, nullptr, b.nb.p, CTX / 8, 2048, b.blocks.p, T, b.share, set, b.use++, true, b.st);
     else da::candidate_scores(b.scores.p, b.rows.p, b.bs.p, b.nb.p, CTX, CTX / 8, T, b.st), da::top(b.bs.p, nullptr, b.nb.p, CTX / 8, 2048, b.blocks.p, T, b.st, false, b.room.p);
     da::candidate_expand_wide(b.blocks.p, b.rows.p, b.entries.p, b.nb.p, T, b.st);
 }
 void later(Card& b, int T, bool together, int set) {
-    if (together) da::index_scores_share(b.q.p, b.w.p, b.rows.p, 1, b.entries.p, b.nb.p, b.among.p, CAND, T, b.share, b.st), da::top_share(b.among.p, b.entries.p, b.nb.p, CAND, 512, b.later.p, T, b.share, set, false, b.st);
+    if (together) da::index_scores_share(b.q.p, b.w.p, b.rows.p, 1, b.entries.p, b.nb.p, b.among.p, CAND, T, b.share, b.st), da::top_share(b.among.p, b.entries.p, b.nb.p, CAND, 512, b.later.p, T, b.share, set, b.use++, false, b.st);
     else da::index_scores_raw(b.q.p, b.w.p, b.rows.p, 1, b.entries.p, b.nb.p, b.among.p, CAND, T, b.st), da::top(b.among.p, b.entries.p, b.nb.p, CAND, 512, b.later.p, T, b.st);
 }
 void run(int cards) {
@@ -74,7 +78,8 @@ void run(int cards) {
         for (int i = 0; i < CTX / da::PAGE; ++i) pages.push_back(b.keys.p + size_t(i) * da::PAGE);
         b.pages.put(pages);
         b.share.card = k, b.share.count = cards, b.share.rows = ROWS, b.share.in = b.in.p, b.share.local = b.local.p, b.share.err = b.err.p;
-        for (int p = 0; p < cards; ++p) b.share.peer[p] = c[size_t(p)]->in.p;
+        b.share.turns.in = b.turns.p, b.share.turns.tag = b.tag.p;
+        for (int p = 0; p < cards; ++p) b.share.peer[p] = c[size_t(p)]->in.p, b.share.turns.peer[p] = c[size_t(p)]->turns.p;
     });
     const auto keys = [&](int distinct) {   // distinct keys, then the same ones again
         std::vector<da::IndexKey> some(static_cast<size_t>(distinct)), all(static_cast<size_t>(CTX));
@@ -140,6 +145,7 @@ void run(int cards) {
     }
     each(c, [](Card& b, int) { for (const auto* w : {&b.in, &b.local}) for (const auto x : w->get(w->n)) if (x) throw std::runtime_error("a word was left behind"); });
     std::printf("%d cards: %d comparisons, the same picks\n", cards, checks);
+    compared = checks;
     // times in a graph, the slowest card's: a source layer, layer 20 whole, a later layer
     keys(CTX);
     for (const int p : {2100, 16000, 66000, 133000, 262000}) {
@@ -157,6 +163,7 @@ void run(int cards) {
                     each(c, [&](Card& b, int k) {
                         cudaGraph_t g;
                         ck(cudaStreamBeginCapture(b.st, cudaStreamCaptureModeThreadLocal));
+                        k_window<<<1, 32, 0, b.st>>>(b.tag.p);
                         for (int i = 0; i < CALLS; ++i) {   // (each call the other set of words than the one before)
                             if (layer < 2) source(b, 1, T, way, layer == 1 ? 0 : i & 1);
                             if (layer == 1) choice(b, T, way, 1);
@@ -204,7 +211,15 @@ void run(int cards) {
     const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     for (int k = 0; k + 1 < cards; ++k) if (!(gone[size_t(k)] & 1u)) throw std::runtime_error("card " + std::to_string(k) + " did not notice that one never came");
     if (s < 8 || s > 13) throw std::runtime_error("three picks without one card took " + std::to_string(s) + " s, not the 10 of one wait");
-    std::printf("  %d cards: one that never comes ends three picks after %.1f s; a score that is no number flags its card\n", cards, s);
+    // flagged for something else before it: nobody waits at all
+    each(c, [](Card& b, int) { b.err.put({2u}); });
+    const auto t1 = std::chrono::steady_clock::now();
+    each(c, [&](Card& b, int k) { if (k + 1 < cards) source(b, 1, int(long_ones.size()), true, 0); });
+    const auto known = flags();
+    const double at_once = std::chrono::duration<double>(std::chrono::steady_clock::now() - t1).count();
+    if (at_once > 1 || std::any_of(known.begin(), known.end(), [](unsigned e) { return e != 2u; })) throw std::runtime_error("flagged cards waited " + std::to_string(at_once) + " s for one that never comes");
+    compared += 4;
+    std::printf("  %d cards: one that never comes ends three picks after %.1f s, or at once where the cards are flagged already; a score that is no number flags its card\n", cards, s);
     each(c, [](Card& b, int) { cudaStreamDestroy(b.st); });
 }
 }  // namespace
@@ -215,7 +230,7 @@ int main(int argc, char** argv) {
         const int cards = argc == 2 ? std::atoi(argv[1]) : 0;
         if ((cards != 2 && cards != 4) || devices != cards) throw std::runtime_error("ds41_pick_share_test 2|4, with that many visible cards");
         run(cards);
-        std::printf("ds41_pick_share_test: PASS\n");
+        std::printf("ds41_pick_share_test: PASS (%d checks)\n", compared);
         return 0;
     } catch (const std::exception& e) {
         std::printf("ds41_pick_share_test: FAILED: %s\n", e.what());

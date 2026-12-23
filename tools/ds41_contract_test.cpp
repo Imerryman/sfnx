@@ -46,6 +46,7 @@
 #include <fstream>
 #include <functional>
 #include <limits>
+#include <map>
 #include <memory>
 #include <random>
 #include <regex>
@@ -2611,7 +2612,9 @@ void test_window_option() {
     ++checks;
     if (in != int(std::size(WINDOW_TRIED)) || broken + lab != 256) failed("window option: " + std::to_string(in) + " sets let in, " + std::to_string(broken) + " that cannot work, " + std::to_string(lab) + " for a lab");
     // all of them have not run together yet: the one switch is refused, and takes what is left out
-    untried(got({{all, "1"}}));
+    std::string names;
+    for (const auto& w : WINDOW_SWITCHES) if (w.bit != WIN_RING) names += (names.empty() ? "" : ", ") + std::string(w.name);
+    expect(got({{all, "1"}}), "FNX_DS41_RING=3 with " + names + ": never run together (FNX_DS41_WINDOW_FAST=2 takes it, for a lab)");   // (it is all eight that it turns on)
     expect(got({{all, "1"}, {merge, "0"}}), "FNX_DS41_SHARE needs FNX_DS41_RING, FNX_DS41_ROUTER16, FNX_DS41_MERGE (the ring's 3)");
     expect(got({{all, "1"}, {share, "0"}, {merge, "0"}}), "FNX_DS41_SCORE_SHARE needs FNX_DS41_MERGE");
     untried(got({{ring, "2"}, {merge, "1"}})), untried(got({{merge, "1"}}));   // (an older ring than the one they ran beside)
@@ -2645,18 +2648,37 @@ void test_window_option() {
         try { window_stage(o, cards); } catch (const std::runtime_error& e) { said = e.what(); }
         if (said != (cards == 3 || cards == 5 ? "FNX_DS41_MERGE: for stages of two or four cards, not " + std::to_string(cards) : "")) failed("window option: a stage of " + std::to_string(cards) + " cards: '" + said + "'");
     }
+    {   // a graph's key: the ones recorded before the first request are found by every window after it, with nothing on and with anything; another set or ring never finds them
+        std::map<std::vector<int>, std::string> whose;
+        for (unsigned on = 0; on <= WIN_ALL; ++on)
+            for (int r = 0; r < 4; ++r) {
+                if (((on & WIN_RING) != 0) != (r == 3)) continue;
+                WindowOption o;
+                o.on = on, o.ring = r;
+                for (int slot = 0; slot < 2; ++slot)
+                    for (const auto& [key, what] : {std::pair{rows_graph_key(slot, o), "rows " + std::to_string(slot)}, std::pair{window_graph_key({slot, 3}, o), "lanes " + std::to_string(slot)}}) {
+                        ++checks;
+                        if (!whose.emplace(key, what + " of " + std::to_string(on) + "/" + std::to_string(r)).second) failed("window option: two graphs with one key, " + what);
+                    }
+            }
+        std::ifstream in(std::string(FNX_DIR) + "/src/engine_stages.cu");   // and whoever records or looks for a row count's graph asks the one that makes the key
+        const std::string text((std::istreambuf_iterator<char>(in)), {});
+        const auto count = [&](const std::string& s) { int n = 0; for (size_t at = 0; (at = text.find(s, at)) != std::string::npos; ++at) ++n; return n; };
+        ++checks;
+        if (count("rows_key(slot)") != 2 || count("key{-1") || count("key = {-1")) failed("engine_stages.cu: a row count's graph is recorded or looked for under a key of its own");
+    }
     {   // the card that is late on purpose, for a lab
         const auto late = [&](const char* v, bool lab, int card) {
             setenv("FNX_DS41_LATE_CARD", v, 1);
             WindowOption o;
             o.lab = lab;
             std::string said;
-            try { said = std::to_string(late_window(o, card)); } catch (const std::runtime_error& e) { said = std::string(e.what()).substr(0, 25); }
+            try { said = std::to_string(late_window(o, card)); } catch (const std::runtime_error& e) { said = e.what(); }
             unsetenv("FNX_DS41_LATE_CARD");
             return said;
         };
-        expect(late("1,40", true, 1), "40"), expect(late("1,40", true, 0), "0"), expect(late("", false, 1), "0"), expect(late("1,40", false, 0), "FNX_DS41_LATE_CARD needs F");
-        for (const char* v : {"1", "1,", ",4", "1,0", "-1,4", "1,2,3", "a,b"}) expect(late(v, true, 1), "FNX_DS41_LATE_CARD: CARD,W");
+        expect(late("1,40", true, 1), "40"), expect(late("1,40", true, 0), "0"), expect(late("", false, 1), "0"), expect(late("1,40", false, 0), "FNX_DS41_LATE_CARD needs FNX_DS41_WINDOW_FAST=2: it makes a window fail");
+        for (const char* v : {"1", "1,", ",4", "1,0", "-1,4", "1,2,3", "a,b"}) expect(late(v, true, 1), "FNX_DS41_LATE_CARD: CARD,WINDOW");
     }
     clear();
 }

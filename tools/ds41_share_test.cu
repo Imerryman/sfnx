@@ -152,7 +152,8 @@ void attention_now(Card& b, int T, int l, bool whole, const Mailbox* box) {
     ds41::share_attention(b.share, s.R.p, s.mix.p, {s.y.p, N}, b.attn(), {b.w.norm_a.p, nullptr, nullptr, s.tq.p, s.td.p}, T, EPS, HC_EPS, b.st);
     ds41::dense_rows_mixing(&p, 1, T, b.share, after_attn, b.st);
 }
-void window(Cards& c, int T, const Mailbox& old_box, const Mailbox& now_box, unsigned tag) {
+// late: in the first layer every card begins so many seconds after the one before it
+void window(Cards& c, int T, const Mailbox& old_box, const Mailbox& now_box, unsigned tag, double late = 0) {
     constexpr int LAYERS = 4, WHOLE = 1;
     const auto R = normals(size_t(T) * D), mix = normals(size_t(T) * ds41::HC_MIX, .3f);
     each(c, [&](Card& b, int) { for (Side* s : {&b.old, &b.now}) s->R.put(R), s->mix.put(mix); b.tag.put({tag}), b.ctl.put({0, int(tag)}); });
@@ -164,7 +165,10 @@ void window(Cards& c, int T, const Mailbox& old_box, const Mailbox& now_box, uns
         draw();
         each(c, [&](Card& b, int k) { ffn_old(b, T, {l, k == 0, &old_box}); });
         idle();
-        each(c, [&](Card& b, int k) { ffn_now(b, T, {l, k == 0, &now_box}); });
+        each(c, [&](Card& b, int k) {
+            if (late > 0 && !l && k) std::this_thread::sleep_for(std::chrono::duration<double>(late));
+            ffn_now(b, T, {l, k == 0, &now_box});
+        });
         each(c, [&](Card& b, int k) {
             const std::string at = head + ", FFN, card " + std::to_string(k) + ": ";
             errors(b, at);
@@ -314,26 +318,41 @@ void live(Cards& c, int T, unsigned& tag) {
 void faults(Cards& c, unsigned tag) {
     const Mailbox box;
     const auto flags = [&] { std::vector<unsigned> e; each(c, [&](Card& b, int) { ck(cudaStreamSynchronize(b.st)), e.push_back(b.err.get(1)[0]); }); return e; };
-    const auto layer = [&](Card& b, int k, int l) { ffn_now(b, 2, {l, k == 0, &box}), attention_now(b, 2, l, false, nullptr); };
+    // cpu: the wait for its answer too, which never comes
+    const auto layer = [&](Card& b, int k, int l, bool cpu) { ffn_now(b, 2, {l, k == 0, &box}), attention_now(b, 2, l, false, cpu ? &box : nullptr); };
+    const auto asked = [&](int l) { const uint32_t seq = tier::call_seq(tag, l); return __atomic_load_n(&box.L.req(box.base, box.L.slot_of(seq))->seq, __ATOMIC_ACQUIRE) == seq; };
+    const auto since = [](std::chrono::steady_clock::time_point t) { return std::chrono::duration<double>(std::chrono::steady_clock::now() - t).count(); };
     const auto R = normals(size_t(2) * D), mix = normals(size_t(2) * ds41::HC_MIX, .3f);
     each(c, [&](Card& b, int k) {
         auto y = normals(size_t(2) * N, .5f);
         if (k == 1) y[size_t(N) + 7] = INFINITY;
-        b.now.R.put(R), b.now.mix.put(mix), b.now.y.put(y), b.tag.put({tag}), b.ctl.put({0, int(tag)});
+        b.now.R.put(R), b.now.mix.put(mix), b.now.y.put(y), b.tag.put({tag}), b.ctl.put({0, int(tag)}), b.w.slot.put(std::vector<int>(size_t(NEXP), -1));   // (all experts cold: every layer asks)
     });
-    each(c, [&](Card& b, int k) { layer(b, k, 0); });
+    each(c, [&](Card& b, int k) { layer(b, k, 0, false); });
     const auto bad = flags();
     ++checks;
     if (!(bad[1] & 2u) || std::any_of(bad.begin(), bad.end(), [](unsigned e) { return e & 1u; })) throw std::runtime_error("a value that is not finite: its card has to say so, and nobody waits for it");
-    // the last card stays away: the others give up once, not once a word or a launch, and stay flagged
+    if (!asked(0)) throw std::runtime_error("the first card had every logit and asked the CPU for nothing");
+    // the last card stays away: the others give up once, not once a word or a launch, and stay flagged; none asks the CPU for a row without all of its logits, or waits for the answer
     const auto t0 = std::chrono::steady_clock::now();
-    each(c, [&](Card& b, int k) { for (int l = 1; l < 4 && k + 1 < int(c.size()); ++l) layer(b, k, l); });
+    each(c, [&](Card& b, int k) { for (int l = 1; l < 4 && k + 1 < int(c.size()); ++l) layer(b, k, l, true); });
     const auto gone = flags();
-    const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-    ++checks;
-    for (size_t k = 0; k + 1 < gone.size(); ++k) if (!(gone[k] & 1u)) throw std::runtime_error("card " + std::to_string(k) + " did not notice that one never came");
-    if (s < 8 || s > 14) throw std::runtime_error("three layers without one card took " + std::to_string(s) + " s, not the 10 of one wait");
-    std::printf("  %d cards: one that never comes ends three layers after %.1f s, the others stay flagged; a value that is not finite flags its card\n", int(c.size()), s);
+    const double s = since(t0);
+    checks += 3;
+    for (size_t k = 0; k + 1 < gone.size(); ++k) if (k != 1 && !(gone[k] & 1u)) throw std::runtime_error("card " + std::to_string(k) + " did not notice that one never came");   // (card 1 is flagged already, and waits for nobody)
+    for (int l = 1; l < 4; ++l) if (asked(l)) throw std::runtime_error("layer " + std::to_string(l) + ": a request to the CPU from a row whose logits had not all come");
+    if (s < 8 || s > 13) throw std::runtime_error("three layers without one card took " + std::to_string(s) + " s, not the 10 of one wait");
+    // flagged for something else before it: nobody waits at all
+    each(c, [](Card& b, int) { b.err.put({2u}); });
+    const auto t1 = std::chrono::steady_clock::now();
+    each(c, [&](Card& b, int k) { for (int l = 4; l < 7 && k + 1 < int(c.size()); ++l) layer(b, k, l, true); });
+    const auto known = flags();
+    const double at_once = since(t1);
+    checks += 2;
+    if (at_once > 2 || std::any_of(known.begin(), known.end(), [](unsigned e) { return e & 1u; })) throw std::runtime_error("flagged cards waited " + std::to_string(at_once) + " s for one that never comes");
+    for (int l = 4; l < 7; ++l) if (asked(l)) throw std::runtime_error("layer " + std::to_string(l) + ": a request to the CPU from a flagged card");
+    std::printf("  %d cards: one that never comes ends three layers after %.1f s, the others stay flagged and ask the CPU for nothing; cards flagged before it are through in %.0f ms; a value that is not "
+                "finite flags its card\n", int(c.size()), s, at_once * 1e3);
 }
 void run(int cards) {
     Cards c;
@@ -368,7 +387,8 @@ void run(int cards) {
     const Mailbox old_box, now_box;
     unsigned tag = 1;
     for (const int T : {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 1, 16}) for (int again = 0; again < 2; ++again) window(c, T, old_box, now_box, tag++);
-    std::printf("%d cards: %d comparisons, every byte the same\n", cards, checks);
+    window(c, 6, old_box, now_box, tag++, 2.5);
+    std::printf("%d cards: %d comparisons, every byte the same, in a window too for which each card came 2.5 s after the one before it\n", cards, checks);
     for (const int T : cards == 4 ? std::vector<int>{1, 2, 5, 16} : std::vector<int>{1, 2, 8, 16}) live(c, T, tag);
     each(c, [&](Card& b, int) { b.w.slot.put(slot); });
     each(c, [](Card& b, int) { for (Side* s : {&b.old, &b.now}) s->y.put(std::vector<float>(s->y.n)); });   // (the attention's is added up in place, layer after layer)

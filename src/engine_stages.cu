@@ -228,6 +228,25 @@ double Engine::stage_capture(StageKind kind, size_t gi, const std::vector<int>& 
 }
 
 #if FNX_DS41
+void Engine::window_errors(unsigned err, const char* what, const StageWin* w) {
+    fault_check();
+    const char* e = window_error(err, false);
+    if (!e) return;
+    fault_ = std::string(what) + ": " + e;
+    if (w && cb_[0]->win.lab) {   // for the lab in which a card comes late (serve/ds41/window_check.py): a card that has flagged this window may not lose that to one behind it
+        std::string then, after;
+        stage_drain();
+        for (int c = 0; c < NCARD; ++c) {
+            unsigned now = 0;
+            ck(cudaSetDevice(cb_[c]->dev), "set"), ck(cudaDeviceSynchronize(), "fault");
+            ck(cudaMemcpy(&now, err_word(*cb_[c]), 4, cudaMemcpyDeviceToHost), "fault");
+            then += " " + std::to_string(slot_host_[(size_t) w->slot].err[c]), after += " " + std::to_string(now);
+        }
+        const auto behind = std::count_if(wins_.begin(), wins_.end(), [&](const StageWin& o) { return o.id > w->id; });
+        std::fprintf(stderr, "ds41 fault: window %u: the cards' error words%s; when the %ld behind it are through%s\n", w->id, then.c_str(), long(behind), after.c_str());
+    }
+    fault_check();
+}
 int Engine::graphs_held() const {
     int n = 0;
     for (const auto* v : {&cb_[0]->batch_graphs, &cb_[0]->win_graphs})
@@ -243,7 +262,7 @@ void Engine::stage_capture_rows() {
     try {
         for (int slot = 0; slot < stage_slots(); ++slot)
             for (int T = 1; T <= MAXT; ++T) {
-                const std::vector<int> key{-1, -2, slot};
+                const std::vector<int> key = rows_key(slot);
                 bool hit = false;
                 const size_t gi = graph_pick(cb_[0]->batch_graphs, T, key, hit, nullptr);
                 if (!hit) stage_capture(SW_ROWS, gi, key, {0}, {T}, T, slot, true);
@@ -440,10 +459,10 @@ Engine::StageWin& Engine::stage_launch(StageKind kind, const std::vector<int>& l
     // three streams' time to record, and in the end more of a card than it had.
     const std::vector<int> split = key;
     const bool by_rows = w.by_rows;
-    if (by_rows) key = {-1, int(cb_[0]->win.on)};
+    if (by_rows) key = rows_key(slot);
+    else
 #endif
-    key.push_back(-2);
-    key.push_back(slot);
+    key.push_back(-2), key.push_back(slot);
     const bool win = kind == SW_VERIFY && !w.by_rows;
     std::vector<size_t> busy;
     for (const StageWin& o : wins_)
@@ -719,6 +738,7 @@ void Engine::start_next() {
 
 std::vector<int> Engine::stage_finish(StageWin& w) {
 #if FNX_DS41
+    fault_check();
     using Timing = ds41::VerifyTiming;
     const bool timed = verify_timing_ && w.kind == SW_ROWS;
     const auto settle_begin = timed ? Timing::Clock::now() : Timing::Clock::time_point{};
@@ -765,12 +785,17 @@ std::vector<int> Engine::stage_finish(StageWin& w) {
         busy_->log.stage[1].windows.push_back({std::max(from[1], to[0]), to[1]});
     }
 #endif
+    const char* name = w.kind == SW_VERIFY ? "window" : w.kind == SW_STEP ? "step" : "verify_rows";
+#if FNX_DS41
+    window_errors(err, name, &w);   // (before this ticket counts as finished, and before its slot is the one that is read)
+#endif
     sched_->finished(w.id);
     w.finished = true;
     out_slot_ = w.slot;
     stage_select(w.slot);
-    const char* name = w.kind == SW_VERIFY ? "window" : w.kind == SW_STEP ? "step" : "verify_rows";
+#if !FNX_DS41
     if (const char* e = window_error(err, false)) throw std::runtime_error(std::string(name) + ": " + e);
+#endif
     const int T = (int) w.tokens.size();
     std::vector<int> out((size_t) T);
     for (int t = 0; t < T; ++t) {
@@ -861,6 +886,9 @@ void Engine::stage_drain() {
 // histories from the window's slot's snapshots, on each card for its stage's recurrent layers; then the lanes and the
 // slot are free
 void Engine::stage_commit(StageWin& w, const std::vector<int>& keep) {
+#if FNX_DS41
+    fault_check();
+#endif
     if (w.kind != SW_ROWS || !w.finished) throw std::runtime_error("commit_rows: ticket " + std::to_string(w.id) + " is not a finished window");
     const int nl = (int) w.lanes.size();
     if ((int) keep.size() != nl) throw std::runtime_error("commit_rows: a kept count per lane");

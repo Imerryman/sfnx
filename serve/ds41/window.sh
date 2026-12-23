@@ -20,10 +20,10 @@ declare -A needs=([SHARE]="RING MERGE ROUTER16" [SCORE_SHARE]="MERGE")   # (the 
 off=" ${SKIP:-} "; off=${off//,/ }; off=${off/ none / }
 for k in $off; do [[ " $settings " == *" $k "* ]] || { miss "SKIP=$k is no setting"; exit 2; }; done
 t() { local n=$1 v=$2 rc; shift 2; CUDA_VISIBLE_DEVICES=$v timeout 300 "$@" > "/out/$n.log" 2>&1; rc=$?; echo $rc > "/out/$n.rc"; say "$n rc=$rc"; }
-passed() {   # LOG, or LOG:PART where a test has a verdict for each part: the program ended well and said so, or that part did
+passed() {   # LOG, or LOG:PART where a test has a verdict for each part: the program ended well and says how many comparisons it made, or that part does; none is no verdict
     local x; for x; do
-        if [[ $x == *:* ]]; then grep -q "_test ${x#*:}: PASS" "/out/${x%:*}.log" || return 1
-        else [[ $(< "/out/$x.rc") == 0 ]] && grep -qE "_test: (PASS|ok)|checks, 0 failed" "/out/$x.log" || return 1; fi
+        if [[ $x == *:* ]]; then grep -qE "_test ${x#*:}: PASS \([1-9][0-9]* checks\)" "/out/${x%:*}.log" || return 1
+        else [[ $(< "/out/$x.rc") == 0 ]] && grep -qE "_test: (PASS \([1-9][0-9]* checks\)|[1-9][0-9]* checks, 0 failed)" "/out/$x.log" || return 1; fi
     done
 }
 if [[ -z ${SKIP:-} ]]; then

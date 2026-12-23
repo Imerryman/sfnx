@@ -25,6 +25,7 @@
 #include <chrono>
 #include <deque>
 #include <fstream>
+#include <functional>
 #include <random>
 #include <sstream>
 #include <cstdio>
@@ -1402,6 +1403,8 @@ static int lanes_decode_run(fnx::Engine& e, const std::string& run, const LanePr
         bool all_in = first == nl;
         long tok_all = 0, windows = 0, rows = 0;
         double t_all = 0, wait_ms = 0, draft_ms = 0;
+        std::string times;   // FNX_BDECODE_TIMES=1: as below, in the order the windows were settled
+        const bool each = fnx::env_int("FNX_BDECODE_TIMES", 0) != 0;
         const auto settle = [&] {   // the oldest window; its group
             Fly f = std::move(fly.front());
             fly.pop_front();
@@ -1409,6 +1412,7 @@ static int lanes_decode_run(fnx::Engine& e, const std::string& run, const LanePr
             const auto out = dec.settle(f.p, f.limit, [&](int i, int) { ++got[(size_t) f.idx[(size_t) i]], ++emitted; });
             ++windows, rows += dec.last_rows, wait_ms += dec.last_verify_ms;
             draft_ms += dec.last_draft_ms;
+            if (each) times += " " + std::to_string(dec.last_rows) + ":" + std::to_string(dec.last_verify_ms).substr(0, 6) + (e.last_capture_ms > 0 ? "c" : "");
             for (size_t i = 0; i < out.size(); ++i) {
                 if (require_block) block_report.record_prefix(f.idx[i], out[i].n);
                 if (out[i].eos) ended[(size_t) f.idx[i]] = true;
@@ -1463,6 +1467,7 @@ static int lanes_decode_run(fnx::Engine& e, const std::string& run, const LanePr
                     run.c_str(), nl, G, read_s, t_all > 0 ? tok_all * 1000.0 / t_all : 0.0, tok_all, t_all, tokens, wall,
                     wall > 0 ? tokens * 1000.0 / wall : 0.0, windows, windows ? (double) rows / windows : 0.0, windows ? wait_ms / windows : 0.0,
                     windows ? draft_ms / windows : 0.0, tokens ? wall / tokens : 0.0, accepted, offered);
+        if (each) std::printf("lanes_decode times %s:%s\n", run.c_str(), times.c_str());
         captured(wall, windows);
         report(wall / 1000.0, wall / 1000.0, tokens, "grouped_wall");
         return verdict();
@@ -1550,6 +1555,24 @@ static int lanes_decode_run(fnx::Engine& e, const std::string& run, const LanePr
 }
 
 #if FNX_DS41
+// FNX_DS41_LATE_CARD=CARD,WINDOW made a window fail: from then on all that gives out or keeps a window's result has to refuse, for that reason and no other, whatever a caller makes of
+// the exception. The window behind it (its ticket is the next) is on the cards by then. serve/ds41/window_check.py reads the line.
+static void ask_after_fault(fnx::Engine& e, const std::string& fault) {
+    const char* v = std::getenv("FNX_DS41_LATE_CARD");
+    const char* comma = v ? std::strchr(v, ',') : nullptr;
+    if (!comma) return;
+    const auto late = (fnx::Engine::Ticket) std::atoi(comma + 1);
+    const std::pair<const char*, std::function<void()>> ways[] = {
+        {"last_logits", [&] { e.last_logits(1); }}, {"top_tokens", [&] { e.top_tokens(1, {}); }}, {"draft_block", [&] { e.draft_block({0}, {1}); }}, {"commit", [&] { e.commit(1); }},
+        {"commit_rows", [&] { e.commit_rows({1}); }}, {"its commit_rows", [&] { e.commit_rows(late, {1}); }}, {"the next one's finish", [&] { e.finish(late + 1); }}};
+    std::string said;
+    for (const auto& [name, ask] : ways) {
+        std::string why = "gives";
+        try { ask(); } catch (const std::exception& ex) { why = fault == ex.what() ? "refuses" : std::string("fails otherwise (") + ex.what() + ")"; }
+        said += (said.empty() ? "" : "; ") + std::string(name) + " " + why;
+    }
+    std::fprintf(stderr, "ds41 fault: asked after it: %s\n", said.c_str());
+}
 // "turns=IDS.bin,CUTS,REPS,ARM[,ARM...]": an agent's conversation (serve/ds41/turn_ids.py), for measuring the short reads at the start of its turns.
 // The first line of CUTS says how much is read first; each line after it how many tokens the lane held when the turn came and how far it was then
 // read. What the model wrote in between goes in five tokens a window. Each read is made REPS times in every arm, "-" or NAME=VALUE+NAME=VALUE.. of
@@ -1914,9 +1937,14 @@ static int lanes_decode(fnx::Model& m, const fnx::Mtp* mtp, int n, const std::ve
         fnx::Engine e(m, lane_context(prompts, n), nl);
         if (mtp) e.mtp_attach(*mtp);
 #if FNX_DS41
-        if (const int rc = lanes_decode_run(e, run, prompts, n, K, LK, policy, require_block, nullptr,
-                                            telemetry ? &*telemetry : nullptr); rc == 3) failed = true;
-        else if (rc) return rc;
+        try {
+            if (const int rc = lanes_decode_run(e, run, prompts, n, K, LK, policy, require_block, nullptr,
+                                                telemetry ? &*telemetry : nullptr); rc == 3) failed = true;
+            else if (rc) return rc;
+        } catch (const std::exception& ex) {
+            ask_after_fault(e, ex.what());
+            throw;
+        }
         if (fnx::env_int("FNX_DS41_CPU_TRACE_CALLS", 0) > 0) {
             if (e.in_flight()) throw std::runtime_error("lanes_decode: uncommitted tickets at pool report");
             fence_lane_cards(m.ds41_rt->plan.model, "lanes_decode: pool report drain");

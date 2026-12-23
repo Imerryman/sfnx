@@ -36,8 +36,13 @@ Each has a switch of its own, to try it alone or to take it back out. The times 
 **An engine takes only sets that have run together**, and refuses the others at its start: none, each one alone on top of what it needs (but `_SCORE_SHARE`), and `_RING=3` with `_MERGE` and
 `_ROUTER16`. A misspelt name of one of them is refused too. `FNX_DS41_WINDOW_FAST=2` turns nothing on and takes any set that can work. It is for a lab; the server refuses it.
 
-**When a card does not answer.** After 10 s the window fails, with every window behind it, before a token of theirs is given out, and the server ends. A value between the cards that is not finite
-does the same: the bits are promised for finite numbers. The rules are at the top of `src/ds41_words.cuh`.
+**When a card does not answer.** After 10 s the window fails, with every window behind it. Nothing more comes out of that Engine: no tokens, scores or drafts, and no commit. No request goes to
+the CPU from a card that lacks a word, nobody waits any longer once a card has flagged an error, whatever it was, and the server ends. A value between the cards that is not finite does the same:
+the bits are promised for finite numbers. The error stays without the eight settings, too.
+
+**Why no word is lost.** These words carry no tag. The card that reads one clears it, and its writer may write there again only once that clear is done. So between a clear and the next write
+there is always a whole launch in which every card releases to every other and acquires from it. Which one, for every kind of word: `src/ds41_words.cuh`. No test can show that (a lost word is
+a matter of luck). `tools/ds41_words_ptx.py` looks that the compiler made one whole 64-bit operation of every word, and that the releases and acquires are there.
 
 ## What it has been held to
 
@@ -46,11 +51,11 @@ does the same: the bits are promised for finite numbers. The rules are at the to
 - **The kernels' own tests** compare every byte against the kernels they stand for: the sums, the merged kernels, the shared boundaries and picks, the router and the experts, at up to 16 rows
   and more. Lanes of different lengths in one window: three for the merged kernels, sixteen between 3 and 262,100 rows for the picks.
 - **Not run yet:** eight cards; experts that move; a prompt read in bulk beside streams; a temperature above 0 (the sampler reads the 64 best scores); a short and a long conversation in one whole
-  window; whole windows of 13 to 16 rows. And that lab had three more settings on, which are gone since: the eight
-  alone have not run together. The words between the cards have new rules since then, too (a deadline for each launch, an error that stays).
+  window; whole windows of 13 to 16 rows. That lab had three more settings on, which are gone since, so the eight alone have not run together either. The words between the cards have new rules since then, too (a release and an acquire before a slot is used again, a deadline for each launch, an error that stays).
 
 `serve/ds41/window.sh` does all of it but the first three, the kernels' tests first: `PARTS=sets` with today's settings, all of them and all but one in 25 minutes, `PARTS=alone` with one at a time,
-experts that move, a read beside a stream, every kernel's times, and a card that comes 12 s late. It ends with 0 only if every test passed and every run came with the settings, tokens, scores and window sizes it was asked for.
+experts that move, a read beside a stream, every kernel's times, and a card that comes 12 s late. It ends with 0 only if every test passed (and says how much it compared) and every run came
+with the settings, tokens, scores, groups of streams and window sizes it was asked for, and recorded no graph: they are there before the first request.
 
 ## Why less code is faster
 

@@ -338,14 +338,16 @@ void engram(int cards) {
         Buf<__half> wd;
         Buf<float> gate, ple{size_t(MAXT) * 2 * IN}, R{size_t(MAXT) * D}, mix{size_t(MAXT) * ds41::HC_MIX}, y{size_t(MAXT) * N}, full{size_t(MAXT) * OUT}, own, xd{size_t(MAXT) * NB};
         Buf<int8_t> xq{size_t(MAXT) * IN};
-        Buf<unsigned long long> words{ds41::engram_words(MAXT)};
-        Buf<unsigned> err{1};
-        ds41::EngramShare s;
+        Buf<unsigned long long> words{ds41::engram_words(MAXT)}, turns{size_t(ds41::TURN_PEERS)};
+        Buf<unsigned> err{1}, tag{1};
+        ds41::EngramTask task;
+        ds41::EngramShare& s = task.share;
         cudaStream_t st = nullptr, side = nullptr;
-        cudaEvent_t fork = nullptr, done = nullptr;
+        cudaEvent_t fork = nullptr;
         Card(const std::vector<int8_t>& a, const std::vector<__half>& b, const std::vector<float>& g, int share) : wq(a), wd(b), gate(g), own(size_t(MAXT) * share) {
             for (auto* x : {&st, &side}) ck(cudaStreamCreateWithFlags(x, cudaStreamNonBlocking));
-            for (auto* x : {&fork, &done}) ck(cudaEventCreate(x));
+            for (auto* x : {&fork, &task.done}) ck(cudaEventCreate(x));
+            task.own = own.p, s.turns.in = turns.p, s.turns.tag = tag.p;
         }
     };
     const auto gate = normals(size_t(HC) * N);
@@ -358,15 +360,17 @@ void engram(int cards) {
     for (int k = 0; k < cards; ++k) {
         auto& s = c[size_t(k)]->s;
         s.card = k, s.count = cards, s.in = c[size_t(k)]->words.p, s.err = c[size_t(k)]->err.p;
-        for (int p = 0; p < cards; ++p) s.peer[p] = c[size_t(p)]->words.p;
+        for (int p = 0; p < cards; ++p) s.peer[p] = c[size_t(p)]->words.p, s.turns.peer[p] = c[size_t(p)]->turns.p;
     }
     const auto weights = [&](Card& b) { return Q8S{b.wq.p, reinterpret_cast<uint16_t*>(b.wd.p), nullptr}; };
+    unsigned tag = 0;
     for (const int T : {1, 2, 5, 6, 12, 16}) {
         double whole = 0, ahead = 0, gated = 0;
         for (const bool pending : {false, true})
             for (int window = 0; window < WINDOWS; ++window) {   // the same words again and again
                 const auto ple = normals(size_t(T) * 2 * IN), R = normals(size_t(T) * D), mix = normals(size_t(T) * ds41::HC_MIX, .3f), y = normals(size_t(T) * N);
-                for (auto& b : c) ck(cudaSetDevice(b->gate.dev)), b->ple.put(ple), b->R.put(R), b->mix.put(mix), b->y.put(y);
+                ++tag;   // a window of its own
+                for (auto& b : c) ck(cudaSetDevice(b->gate.dev)), b->ple.put(ple), b->R.put(R), b->mix.put(mix), b->y.put(y), b->tag.put({tag});
                 Card& one = *c[0];
                 ck(cudaSetDevice(0));
                 const ds41::HcWrite w{pending ? one.y.p : nullptr, N};
@@ -393,8 +397,8 @@ void engram(int cards) {
                     Card& b = *c[k];
                     ck(cudaSetDevice(int(k)));
                     for (auto* e : {&e0[k], &e1[k], &e2[k]}) ck(cudaEventCreate(e));
-                    ck(cudaEventRecord(e0[k], b.side)), prepare(b), ck(cudaEventRecord(b.done, b.side)), ck(cudaEventRecord(e1[k], b.side)), ck(cudaStreamWaitEvent(b.st, b.done, 0));
-                    ds41::engram_gate_shared(b.R.p, b.mix.p, {pending ? b.y.p : nullptr, N}, b.s, b.own.p, b.gate.p, T, EPS, b.st);
+                    ck(cudaEventRecord(e0[k], b.side)), prepare(b), ck(cudaEventRecord(b.task.done, b.side)), ck(cudaEventRecord(e1[k], b.side));
+                    ds41::engram_gate_shared(b.R.p, b.mix.p, {pending ? b.y.p : nullptr, N}, b.task, b.gate.p, T, EPS, b.st);
                     ck(cudaEventRecord(e2[k], b.st));
                 }
                 for (size_t k = 0; k < c.size(); ++k) {
@@ -413,12 +417,15 @@ void engram(int cards) {
             }
         std::printf("  Engram, %d cards, T=%-2d: the same bits on each; a card alone %.0f us, its share %.0f beside other work, then %.0f\n", cards, T, whole, ahead, gated);
     }
-    for (auto& b : c) { ck(cudaSetDevice(b->gate.dev)); for (auto x : {b->st, b->side}) cudaStreamDestroy(x); for (auto x : {b->fork, b->done}) cudaEventDestroy(x); }
+    for (auto& b : c) { ck(cudaSetDevice(b->gate.dev)); for (auto x : {b->st, b->side}) cudaStreamDestroy(x); for (auto x : {b->fork, b->task.done}) cudaEventDestroy(x); }
 }
+float bits_of(unsigned n) { float f; std::memcpy(&f, &n, 4); return f; }
+__global__ void k_slow(int cycles) { const int t = clock(); while (clock() - t < cycles); }
 // The same through a stage's layers, as the engine runs them: ds41::engram_ahead decides beside which layer a part is made, on a side stream that waits for the window's; each layer has
 // its two sums; one window goes behind the other without a wait, each with other rows. Two Engram layers, their rows side by side in the window's
 void engram_in_layers(int cards) {
     constexpr int IN = 64, OUT = ds41::EG_WIDTH, NB = IN / 32, HI = 6, WINDOWS = 4;   // (a narrow matrix: what is asked is who makes what when)
+    unsigned windows = 0;
     for (const std::vector<int>& at : {std::vector<int>{1, 4}, std::vector<int>{2, 3}, std::vector<int>{1, 2}}) {
         const int lo = at[0] == 2 ? 1 : 0, share = OUT / cards;
         struct Card {
@@ -428,7 +435,7 @@ void engram_in_layers(int cards) {
             Buf<int8_t> xq{size_t(MAXT) * IN};
             std::vector<std::unique_ptr<Buf<float>>> kept, own, d;
             std::vector<std::unique_ptr<Buf<int8_t>>> q;
-            std::vector<std::unique_ptr<Buf<unsigned long long>>> words;
+            std::vector<std::unique_ptr<Buf<unsigned long long>>> words, turns;
             Buf<unsigned long long> in, ag;
             Buf<unsigned> err{1}, tag{1};
             ds41::StageRing ring;
@@ -454,11 +461,12 @@ void engram_in_layers(int cards) {
             for (size_t i = 0; i < at.size(); ++i) {
                 b.own.push_back(std::make_unique<Buf<float>>(size_t(MAXT) * share)), b.d.push_back(std::make_unique<Buf<float>>(size_t(MAXT) * NB));
                 b.q.push_back(std::make_unique<Buf<int8_t>>(size_t(MAXT) * IN)), b.words.push_back(std::make_unique<Buf<unsigned long long>>(ds41::engram_words(MAXT)));
+                b.turns.push_back(std::make_unique<Buf<unsigned long long>>(size_t(ds41::TURN_PEERS)));
                 ds41::EngramTask t;
                 t.layer = at[i], t.rows = b.ple.p + i * IN, t.stride = 2 * IN, t.cols = IN;
                 t.part = Q8S{b.wq.p + size_t(k) * share * IN, reinterpret_cast<uint16_t*>(b.wd.p) + size_t(k) * share * NB, nullptr};
                 t.q = b.q.back()->p, t.d = b.d.back()->p, t.own = b.own.back()->p;
-                t.share.card = k, t.share.count = cards, t.share.in = b.words.back()->p, t.share.err = b.err.p;
+                t.share.card = k, t.share.count = cards, t.share.in = b.words.back()->p, t.share.err = b.err.p, t.share.turns.in = b.turns.back()->p, t.share.turns.tag = b.tag.p;
                 ck(cudaEventCreate(&t.done));
                 b.tasks.push_back(t);
             }
@@ -469,7 +477,7 @@ void engram_in_layers(int cards) {
             b.ring.next_in = c[size_t((k + 1) % cards)]->in.p, b.ring.next_ag = c[size_t((k + 1) % cards)]->ag.p;
             for (int p = 0; p < cards; ++p) {
                 b.ring.peer_in[p] = c[size_t(p)]->in.p, b.ring.peer_ag[p] = c[size_t(p)]->ag.p;
-                for (size_t i = 0; i < at.size(); ++i) b.tasks[i].share.peer[p] = c[size_t(p)]->words[i]->p;
+                for (size_t i = 0; i < at.size(); ++i) b.tasks[i].share.peer[p] = c[size_t(p)]->words[i]->p, b.tasks[i].share.turns.peer[p] = c[size_t(p)]->turns[i]->p;
             }
         }
         for (const int T : {1, 6, 16}) {
@@ -489,18 +497,19 @@ void engram_in_layers(int cards) {
                 }
                 ck(cudaStreamSynchronize(one.st)), want.push_back(one.R.get());
             }
-            std::vector<Locked> rows, streams;
-            for (int w = 0; w < WINDOWS; ++w) rows.emplace_back(ple[size_t(w)]), streams.emplace_back(R[size_t(w)]);
+            std::vector<Locked> rows, streams, tags;
+            for (int w = 0; w < WINDOWS; ++w) rows.emplace_back(ple[size_t(w)]), streams.emplace_back(R[size_t(w)]), tags.emplace_back(std::vector<float>{bits_of(++windows)});
             for (int k = 0; k < cards; ++k) {   // the first card is asked for all its windows before the last has begun
                 Card& b = *c[size_t(k)];
                 ck(cudaSetDevice(k)), b.mix.put(mix);
                 for (int w = 0; w < WINDOWS; ++w) {
-                    rows[size_t(w)].to(b.ple.p, b.st), streams[size_t(w)].to(b.R.p, b.st);
+                    rows[size_t(w)].to(b.ple.p, b.st), streams[size_t(w)].to(b.R.p, b.st), tags[size_t(w)].to(reinterpret_cast<float*>(b.tag.p), b.st);
                     for (int l = lo; l < HI; ++l) {
                         for (const auto& t : b.tasks)
-                            if (t.layer == l) ck(cudaStreamWaitEvent(b.st, t.done, 0)), ds41::engram_gate_shared(b.R.p, b.mix.p, {nullptr, N}, t.share, t.own, b.gate.p, T, EPS, b.st);
+                            if (t.layer == l) ds41::engram_gate_shared(b.R.p, b.mix.p, {nullptr, N}, t, b.gate.p, T, EPS, b.st);
                         ds41::stage_sum(b.ring, b.sum.p, T, b.tag.p, 2 * l, b.st);
                         ck(cudaEventRecord(b.fork, b.st)), ck(cudaStreamWaitEvent(b.side, b.fork, 0));
+                        k_slow<<<1, 32, 0, b.side>>>(600000);   // 0.4 ms: its gate would come long before the part, if it did not wait
                         ds41::engram_ahead(b.tasks.data(), int(b.tasks.size()), lo, l, T, b.side, w & 1);
                         ds41::stage_sum(b.ring, b.sum.p, T, b.tag.p, 2 * l + 1, b.st);
                     }

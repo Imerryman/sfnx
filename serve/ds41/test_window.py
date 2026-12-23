@@ -74,7 +74,7 @@ class Window(unittest.TestCase):
         self.assertIn("BDECODE_TEMP=0.6", self.asked), self.assertIn("RING_TAGS=64", self.asked), self.assertIn("GRAPH_LIMIT=0", self.asked), self.assertIn("PIPE_GROUPS=2", self.asked)
         self.assertRegex(self.asked, r"h_rust,l_128k +all")
         self.right(cards="0,1,2,3,4,5", PARTS="alone", SKIP="none")
-        for more in ("h_review +today's; DS41_BULK_ROWS=0", "h_review +all; .*BULK_ROWS=0", "h_rust>l_8k +all; .*BULK_BESIDE=8", "h_rust +all; .*ADAPT=1", "h_rust +today's; .*ADAPT=1"): self.assertRegex(self.asked, more)
+        for more in ("h_review +today's; .*BULK_ROWS=0", "h_review +all; .*BULK_ROWS=0", "h_rust>l_8k +all; .*BULK_BESIDE=8", "h_rust +all; .*ADAPT=1", "h_rust +today's; .*ADAPT=1"): self.assertRegex(self.asked, more)
         for one in ("RING", "ROUTER16", "SMALL_CODE", "MERGE", "ENGRAM_SHARE", "RING, ROUTER16, MERGE, SHARE", "MERGE, SCORE_SHARE", "SUM_HALVES"): self.assertRegex(self.asked, re.compile(rf" {one}(;|$)", re.MULTILINE))
 
     def test_the_tests_alone(self):
@@ -85,11 +85,15 @@ class Window(unittest.TestCase):
     def test_a_test_that_fails(self):
         said = self.broken("SHARE failed its test: not in the lab", "if me == 'ds41_share_test': code = 1")   # it says PASS, and ended with 1
         self.assertIn("settings in the lab: RING ROUTER16 SMALL_CODE MERGE ENGRAM_SHARE SCORE_SHARE SUM_HALVES", said)
-        said = self.broken("MERGE failed its test", "lines[:] = [x.replace('layers: PASS', 'layers: FAILED: 3 of 4 differ') for x in lines]\nif me == 'ds41_merge_test': code = 1")
+        said = self.broken("MERGE failed its test", "lines[:] = [x.replace('layers: PASS (3 checks)', 'layers: FAILED: 3 of 4 differ') for x in lines]\nif me == 'ds41_merge_test': code = 1")
         self.assertIn("SCORE_SHARE needs MERGE", said), self.assertIn("settings in the lab: RING ROUTER16 SMALL_CODE ENGRAM_SHARE SUM_HALVES", said)
         self.broken("the test order", "if me == 'ds41_kern_test' and args == ['order']: lines[:] = []", ONLY="tests")   # says nothing at all
         self.broken("the test ringb", "if me == 'ds41_ring_test': time.sleep(3); code = 124", ONLY="tests")
         self.broken("the program code", "if me == 'ds41_code_test': code = 1", ONLY="tests")
+        # it ends well and says PASS, and has compared nothing; so does a part
+        self.broken("RING failed its test", "if me == 'ds41_ring_test': lines[:] = [x.replace('(9 checks)', '(0 checks)') for x in lines]", ONLY="tests")
+        self.broken("ROUTER16 failed its test", "if me == 'ds41_kern_test': lines[:] = [x.replace('9 checks', '0 checks') for x in lines]", ONLY="tests")
+        self.broken("ENGRAM_SHARE failed its test", "lines[:] = [x.replace('engram: PASS (3 checks)', 'engram: PASS (0 checks)') for x in lines]", ONLY="tests")
 
     def test_how_the_lab_ends(self):
         self.broken("the lab ended with 3", "if me == 'fnx_run': code = 3", SKIP="none")
@@ -113,7 +117,11 @@ class Window(unittest.TestCase):
         self.broken("its Engine did not say", "if me == 'fnx_run': errors[:] = []", SKIP="none")
         self.broken("no window of 13, 14, 15, 16 rows with all settings", "lines[:] = [re.sub(r' 1[3-6]:\\S+', '', x) for x in lines]", SKIP="none")
         self.broken("does not say how many rows", "lines[:] = [x for x in lines if ' times ' not in x]", SKIP="none")
-        self.broken("no window was a replay", "lines[:] = [re.sub(r':50.00', ':50.00c', x) if ' times ' in x else x for x in lines]", SKIP="none")
+        # the graphs recorded before the first request are the ones that the windows look for; streams that take turns; the same tokens in the same windows
+        self.broken("7 windows did not find the graph recorded for them", "k = [i for i, x in enumerate(lines) if ': 0 graphs captured' in x]\nif k: lines[k[4]] = lines[k[4]].replace(' 0 ', ' 7 ')", SKIP="none")
+        self.broken("does not say how many graphs", "lines[:] = [x for x in lines if 'graphs captured' not in x]", SKIP="none")
+        self.broken(": 1 groups of streams", "lines[:] = [x.replace(', 2 groups interleaved', '') for x in lines]", SKIP="none")
+        self.broken("its windows had other rows", "k = [i for i, x in enumerate(lines) if ' times ' in x]\nif k: lines[k[-1]] = lines[k[-1]].rsplit(' ', 1)[0]", SKIP="none")
         never = "lines[:] = [re.sub({!r}, {!r}, x) for x in lines]"
         self.broken("ring's tags never began again", never.format(r"begun again \d+ times", "begun again 0 times"), SKIP="none")
         self.broken("no window ran without", never.format(r"\d+ windows without", "0 windows without"), SKIP="none")
@@ -122,6 +130,10 @@ class Window(unittest.TestCase):
         late = "if me == 'fnx_run':\n k = [i for i, x in enumerate(lines) if 'LATE_CARD=' in x][0]\n "
         self.broken("the lab ended with 0, not with 1", late + "code = 0", SKIP="none", PARTS="alone")
         self.broken("the lab ended with 1, not with 1 and", late + "errors[:] = [x.replace('P2P sum timed out', 'out of memory') for x in errors]", SKIP="none", PARTS="alone")
+        self.broken("cards 0, 2, 3 lost their flag to a window behind it", late + "errors[:] = [x.replace('are through 1 0 1 1', 'are through 0 1 0 0') for x in errors]", SKIP="none", PARTS="alone")
+        self.broken("no window was queued behind", late + "errors[:] = [x.replace('when the 1 behind', 'when the 0 behind') for x in errors]", SKIP="none", PARTS="alone")
+        self.broken("after it top_tokens gives", late + "errors[:] = [x.replace('top_tokens refuses', 'top_tokens gives') for x in errors]", SKIP="none", PARTS="alone")
+        self.broken("not a word of which cards", late + "errors[:] = [x for x in errors if 'ds41 fault' not in x]", SKIP="none", PARTS="alone")
         self.broken("its run gave tokens", late + "lines.append('lanes_decode ids lane=0: 1 2 3')", SKIP="none", PARTS="alone")
 
     def test_what_is_asked_for(self):

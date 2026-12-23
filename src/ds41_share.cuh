@@ -55,13 +55,21 @@ __global__ void __launch_bounds__(SH_THREADS) k_share(ShareArgs a) {
     Patience patience(s.err);
     if constexpr (KIND == SH_FFN)
         if (b == SH_WORKERS) {   // the router's last part, as k_route's last block has it
+            __shared__ bool missing;
+            if (!tid) missing = false;
+            __syncthreads();
             for (int i = tid; i < T * NEXP; i += SH_THREADS) {   // a logit and the first term of its choice (RouteArgs::soft) a word
-                const float2 v = take_pair(share_row(s.words, s, a.set, i / NEXP, At::LOGIT) + i % NEXP, patience);
+                // (this card's own of the first row say that some of the request is written: release and acquire)
+                const bool writes = a.r.base && i < NEXP && i / ROWS == s.card;
+                const float2 v = take_pair(share_row(s.words, s, a.set, i / NEXP, At::LOGIT) + i % NEXP, patience, writes);
                 a.r.logits[i] = v.x, a.r.soft[i] = v.y;
             }
+            if (patience.lost || *static_cast<const volatile unsigned*>(s.err)) missing = true;   // (or one of the other blocks', which flagged it before its first logit)
             __threadfence();
             __syncthreads();
-            route_block<NEXP, TOPK, true>(a.r);
+            RouteArgs r = a.r;
+            if (missing) r.base = nullptr;   // no request to the CPU from a row that is not whole; the wait for its answer sees the flag (k_tier_wait_add)
+            route_block<NEXP, TOPK, true>(r);
             return;
         }
     __shared__ float fs[HC_MIX * HC * HC_COLS];              // a share's columns of fn: [mix][stream][column]
@@ -123,7 +131,7 @@ __global__ void __launch_bounds__(SH_THREADS) k_share(ShareArgs a) {
             if (lane == 0) zsum[slot][half] = zz;
         }
         __syncthreads();
-        if (on && half == 0 && lane < COUNT) put_pair(share_row(s.peer[lane], s, a.set, t, At::Z) + s.card * OWN + share, zsum[slot][0] + zsum[slot][1], 0.0f, s.err);
+        if (on && half == 0 && lane < COUNT) put_pair(share_row(s.peer[lane], s, a.set, t, At::Z) + s.card * OWN + share, zsum[slot][0] + zsum[slot][1], 0.0f, s.err, !t && !share);   // (the witness, ds41_words.cuh)
         if (mixing && on) {   // while the z^2 of the others are on their way
             float v[32];
 #pragma unroll
@@ -144,7 +152,7 @@ __global__ void __launch_bounds__(SH_THREADS) k_share(ShareArgs a) {
         }
         if (on) {
             float zs = 0.0f;
-            for (int i = lane; i < HC_SHARES; i += 32) zs += pair_of(peek_word(share_row(s.words, s, a.set, t, At::Z) + i, patience)).x;
+            for (int i = lane; i < HC_SHARES; i += 32) zs += pair_of(peek_word(share_row(s.words, s, a.set, t, At::Z) + i, patience, !t && i % OWN == 0)).x;
             zs = wsum(zs);
             const float x = z * (rsqrtf(zs / (float) N + h.eps) * h.norm[e]);
             const size_t qb = (size_t) t * (N / 32) + e / 32, at = (size_t) t * N + e;
@@ -218,7 +226,7 @@ __global__ void __launch_bounds__(SH_THREADS) k_share(ShareArgs a) {
             __syncthreads();
             if (tid < T * COUNT) {
                 const float v = part[tid / COUNT][0] + part[tid / COUNT][1];
-                put_pair(share_row(s.peer[tid % COUNT], s, a.set, tid / COUNT, At::LOGIT) + e, v, sqrt_softplus(v), s.err);
+                put_pair(share_row(s.peer[tid % COUNT], s, a.set, tid / COUNT, At::LOGIT) + e, v, sqrt_softplus(v), s.err, r.base && tid == s.card);   // (behind this block's part of the request)
             }
             __syncthreads();
         }
@@ -302,14 +310,14 @@ __global__ void __launch_bounds__(SH_THREADS) k_share_sum(StageShare s, float* x
     for (int e = b * SH_THREADS + tid; e < STEPS * T * LEN; e += nt) {
         const int row = e / LEN, j = e - row * LEN, k = row / T, t = row - k * T, c = (s.card + STEPS - k) % COUNT;
         const float2 mine = own(t, c * LEN + j);
-        put_pair(s.peer_in[c] + in0 + ((size_t) k * s.in_rows + t) * LEN + j, mine.x, mine.y, s.err);
+        put_pair(s.peer_in[c] + in0 + ((size_t) k * s.in_rows + t) * LEN + j, mine.x, mine.y, s.err, !t && !j);
     }
     for (int e = b * SH_THREADS + tid; e < T * LEN; e += nt) {
         const int t = e / LEN, j = e - t * LEN;
         float2 sum = own(t, s.card * LEN + j);
 #pragma unroll
         for (int k = 0; k < STEPS; ++k) {
-            const float2 other = take_pair(s.in + in0 + ((size_t) k * s.in_rows + t) * LEN + j, patience);
+            const float2 other = take_pair(s.in + in0 + ((size_t) k * s.in_rows + t) * LEN + j, patience, !t && !j);
             sum.x += other.x, sum.y += other.y;
         }
         v[(size_t) t * (N / 2) + s.card * LEN + j] = sum;
@@ -328,10 +336,10 @@ __global__ void __launch_bounds__(SH_THREADS) k_share_streams(StageShare s, floa
         const size_t at = (size_t) (e / LEN) * (N / 2) + s.card * LEN + e % LEN;
         const float2 v = r[at];
 #pragma unroll
-        for (int k = 1; k < COUNT; ++k) put_pair(s.peer_streams[(s.card + k) % COUNT] + at, v.x, v.y, s.err);
+        for (int k = 1; k < COUNT; ++k) put_pair(s.peer_streams[(s.card + k) % COUNT] + at, v.x, v.y, s.err, !e);   // (a witness too: no boundary follows before the next one writes its z^2 again)
     }
     for (int e = tid; e < T * HC * (N / 2); e += nt) {
         const int j = e % (N / 2);
-        if (j < s.card * LEN || j >= (s.card + 1) * LEN) r[e] = take_pair(s.streams + e, patience);
+        if (j < s.card * LEN || j >= (s.card + 1) * LEN) r[e] = take_pair(s.streams + e, patience, e < N / 2 && j % LEN == 0);
     }
 }
