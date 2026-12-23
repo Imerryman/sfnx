@@ -312,9 +312,9 @@ struct IqArgs {
     bool once;               // the weights' 16-byte loads as iq_load16 has them
 };
 
-// a block's start: its tables, the number of jobs and its own job in one trip. Null: no job, or a cold expert's
+// a block's start: its tables, the number of jobs and its own job in one trip. False: no job
 template <iq::Kind K, bool C>
-__device__ __forceinline__ const char* iq_start(const IqArgs& a, Job& jb, unsigned* sm) {
+__device__ __forceinline__ bool iq_start(const IqArgs& a, Job& jb, unsigned* sm) {
     constexpr int QUADS = IqTab<K, C>::WORDS / 4, TRIPS = (QUADS + IQ_THREADS - 1) / IQ_THREADS;
     const int tid = threadIdx.x;
     uint4 t[TRIPS];
@@ -323,13 +323,15 @@ __device__ __forceinline__ const char* iq_start(const IqArgs& a, Job& jb, unsign
         if (tid + i * IQ_THREADS < QUADS) t[i] = IqTab<K, C>::at()[tid + i * IQ_THREADS];
     const unsigned jobs = *a.njobs;
     if (tid == 0) jb = a.jobs[blockIdx.y];
-    if (blockIdx.y >= jobs) return nullptr;
+    if (blockIdx.y >= jobs) return false;
 #pragma unroll
     for (int i = 0; i < TRIPS; ++i)
         if (tid + i * IQ_THREADS < QUADS) reinterpret_cast<uint4*>(sm)[tid + i * IQ_THREADS] = t[i];
     __syncthreads();
-    return a.ep ? a.ep[jb.w] : a.base + size_t(jb.w) * a.stride;
+    return true;
 }
+// where the job's expert lies (null: a cold one)
+__device__ __forceinline__ const char* iq_expert(const IqArgs& a, const Job& jb) { return a.ep ? a.ep[jb.w] : a.base + size_t(jb.w) * a.stride; }
 
 // ---- gate and up: a warp a part of a band of eight rows, lane c + 8 p its units 8 k + c of the rows 2 p and 2 p + 1: 512 bytes of A side by
 // side a step. One or two rows of a job: the weights of the next step are on their way while a step is summed. More rows: four at a time, two
@@ -417,7 +419,8 @@ __global__ void __launch_bounds__(IQ_THREADS, 4) k_iq_gu(IqArgs a, int rows) {
     __shared__ Job jb;
     extern __shared__ uint4 iq_sm4[];   // (16-byte aligned: its tables are stored sixteen bytes at a time)
     unsigned* iq_sm = reinterpret_cast<unsigned*>(iq_sm4);
-    const char* m = iq_start<K, C>(a, jb, iq_sm);
+    if (!iq_start<K, C>(a, jb, iq_sm)) return;
+    const char* m = iq_expert(a, jb);
     if (!m) return;
     float* part = reinterpret_cast<float*>(iq_sm + IqTab<K, C>::WORDS);
     if (jb.n == 1) iq_gu_rows<K, 1, C>(a, jb, m, rows, 0, iq_sm, part);
@@ -436,25 +439,30 @@ struct IqH {
     const float* e;
     const int* c;
 };
+// lane l's piece of unit u: rows `row` + 2 l and + 2 l + 1 (row: the first of the warp's 64)
+template <iq::Kind K>
+__device__ __forceinline__ IqPiece iq_dn_piece(const IqArgs& a, const char* m, int row, int u) {
+    const int lane = threadIdx.x & 31, e8 = row / 8 + (lane >> 2), nb = a.ffs / 32;
+    const char* unit = m + size_t(u) * iq::dn_unit(K, N);
+    const char* rest = unit + size_t(N / 8) * iq::A_BYTES + size_t(e8) * iq::rest_bytes(K);
+    const char* d = m + size_t(nb) * iq::dn_unit(K, N) + size_t((a.fb0 + u) / 8 - a.fb0 / 8) * iq::d_block(K, N) + size_t(row + 2 * lane) * 2;
+    return iq_piece<K>(unit + size_t(e8) * iq::A_BYTES, rest, lane & 3, d, a.once);
+}
+// soon: the first piece of the first pass, asked for before h was there
 template <iq::Kind K, int TT, bool C>
-__device__ __forceinline__ void iq_dn_rows(const IqArgs& a, const Job& jb, const char* m, int rows, int first, const unsigned* t, const IqH& h, float* part) {
+__device__ __forceinline__ void iq_dn_rows(const IqArgs& a, const Job& jb, const char* m, int rows, int first, const unsigned* t, const IqH& h, float* part, const IqPiece& soon) {
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, sec = warp % IQ_PARTS, two = warp / IQ_PARTS, nb = a.ffs / 32, n = jb.n;
     const int u0 = sec * nb / IQ_PARTS, u1 = (sec + 1) * nb / IQ_PARTS;
 #pragma unroll 1
     for (int at = 0; at < rows; at += IQ_DN_ROWS) {
         if (at || first) __syncthreads();
-        const int row = blockIdx.x * rows + at + two * 64, e8 = row / 8 + (lane >> 2);
-        const auto piece = [&](int u) {
-            const char* A = m + size_t(u) * iq::dn_unit(K, N) + size_t(e8) * iq::A_BYTES;
-            const char* rest = m + size_t(u) * iq::dn_unit(K, N) + size_t(N / 8) * iq::A_BYTES + size_t(e8) * iq::rest_bytes(K);
-            const char* d = m + size_t(nb) * iq::dn_unit(K, N) + size_t((a.fb0 + u) / 8 - a.fb0 / 8) * iq::d_block(K, N) + size_t(row + 2 * lane) * 2;
-            return iq_piece<K>(A, rest, lane & 3, d, a.once);
-        };
+        const int row = blockIdx.x * rows + at + two * 64;
+        const auto piece = [&](int u) { return iq_dn_piece<K>(a, m, row, u); };
         float acc[2 * TT];
 #pragma unroll
         for (int i = 0; i < 2 * TT; ++i) acc[i] = 0.0f;
-        IqPiece next;
-        if (u0 < u1) next = piece(u0);
+        IqPiece next = soon;
+        if ((at || first) && u0 < u1) next = piece(u0);
 #pragma unroll 1
         for (int u = u0; u < u1; ++u) {
             const IqPiece s = next;
@@ -490,29 +498,38 @@ __global__ void __launch_bounds__(IQ_THREADS, 4) k_iq_dn(IqArgs a, int rows) {
     __shared__ Job jb;
     extern __shared__ uint4 iq_sm4[];   // (16-byte aligned: its tables are stored sixteen bytes at a time)
     unsigned* iq_sm = reinterpret_cast<unsigned*>(iq_sm4);
-    const char* m = iq_start<K, C>(a, jb, iq_sm);
-    if (!m) return;
-    const int nb = a.ffs / 32, items = jb.n * nb;
+    if (!iq_start<K, C>(a, jb, iq_sm)) return;
+    const char* m = iq_expert(a, jb);
+    const int tid = threadIdx.x, nb = a.ffs / 32, items = jb.n * nb, sec = tid / 32 % IQ_PARTS;
     float* part = reinterpret_cast<float*>(iq_sm + IqTab<K, C>::WORDS);
     int4* hq = reinterpret_cast<int4*>(part + IQ_PARTS * IQ_DN_ROWS * CAP);
     float* he = reinterpret_cast<float*>(hq + 2 * items);
     int* hc = reinterpret_cast<int*>(he + items);
-#pragma unroll 1
-    for (int i = threadIdx.x; i < items; i += IQ_THREADS) {
+    // The job's rows of h come with the expert's address, and its first weights are asked for before they are stored: a trip less
+    const auto ask = [&](int i) {
         const size_t pick = jb.out[i / nb];
         const int4* q = reinterpret_cast<const int4*>(a.h + pick * a.ffs) + 2 * (i % nb);
-        IqX x{q[0], q[1], a.hd[pick * nb + i % nb], 0};
+        return IqX{q[0], q[1], a.hd[pick * nb + i % nb], 0};
+    };
+    IqX x{};
+    if (tid < items) x = ask(tid);
+    if (!m) return;
+    IqPiece soon{};
+    if (sec * nb / IQ_PARTS < (sec + 1) * nb / IQ_PARTS) soon = iq_dn_piece<K>(a, m, blockIdx.x * rows + tid / 32 / IQ_PARTS * 64, sec * nb / IQ_PARTS);
+#pragma unroll 1
+    for (int i = tid; i < items; i += IQ_THREADS) {
+        if (i != tid) x = ask(i);
         iq_order<K>(x);
         hq[2 * i] = x.a, hq[2 * i + 1] = x.b, he[i] = x.e;
         if constexpr (K == iq::Kind::IQ3_S) hc[i] = x.c;
     }
     __syncthreads();
     const IqH h{hq, he, hc};
-    if (jb.n == 1) iq_dn_rows<K, 1, C>(a, jb, m, rows, 0, iq_sm, h, part);
+    if (jb.n == 1) iq_dn_rows<K, 1, C>(a, jb, m, rows, 0, iq_sm, h, part, soon);
     else if constexpr (CAP > 1) {
-        if (jb.n == 2) iq_dn_rows<K, 2, C>(a, jb, m, rows, 0, iq_sm, h, part);
+        if (jb.n == 2) iq_dn_rows<K, 2, C>(a, jb, m, rows, 0, iq_sm, h, part, soon);
         else if constexpr (CAP > 2)
-            for (int first = 0; first < jb.n; first += 4) iq_dn_rows<K, 4, C>(a, jb, m, rows, first, iq_sm, h, part);
+            for (int first = 0; first < jb.n; first += 4) iq_dn_rows<K, 4, C>(a, jb, m, rows, first, iq_sm, h, part, soon);
     }
 }
 template <iq::Kind K, bool C>
