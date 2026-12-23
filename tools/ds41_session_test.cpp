@@ -61,6 +61,7 @@ struct PromptExercise {
     int bulk = 0;            // reads of so many rows and more go in bulk, chunks of 50
     bool stops_short = false;   // a bulk read that ends early though nobody asked it to
     bool no_memory = false;     // nor is there any, once it is through, for the history to grow
+    bool loses_lane = false;    // a read in windows: its lane is lost behind the first of them, before its callback hears of it
     int outstanding = 0;
     std::vector<int> pair_starts, checkpoints, bulk_reads, bulk_limits;
     std::vector<int> prompt, parked, loaded;   // prompt: any tokens, not the count from one; positions whole states were saved at, and put back
@@ -198,7 +199,7 @@ void Engine::prefill(const std::vector<int>& tokens, int after) {
         }
         if (!on_prefill_chunk) {
             require((tokens.size() == 64 || read_to()) && can_pair_prompt() && !in_flight(), "bad pair submission");
-            refuse_window(cur_, "verify");   // (its windows)
+            { const PromptRows own(*this); refuse_window(cur_, "verify"); }   // (its windows)
             prompt_test.pair_starts.push_back(pos_);
             ring_rows(cur_, pos_, tokens, 0, int(tokens.size()));
             history_.insert(history_.end(), tokens.begin(), tokens.end());
@@ -208,11 +209,12 @@ void Engine::prefill(const std::vector<int>& tokens, int after) {
         }
         for (size_t i = 0; i < tokens.size();) {
             const int n = ds41::prompt_chunk(tokens.size() - i, 32);
-            refuse_window(cur_, "verify");
+            { const PromptRows own(*this); refuse_window(cur_, "verify"); }
             ring_rows(cur_, pos_ - int(i), tokens, int(i), n);
             history_.insert(history_.end(), tokens.begin() + i, tokens.begin() + i + n);
             pos_ += n;
             i += n;
+            if (prompt_test.loses_lane) lanes_[size_t(cur_)].read_to = LANE_LOST;
             on_prefill_chunk(int(i));
         }
         return;
@@ -888,20 +890,31 @@ void test_reads_cut_short() {
     read(0, body), prompt_test.no_memory = true;
     require(read(0, longer) == -1 && failed == std::bad_alloc().what() && !no_memory_from && engine.lane_lost(0) && engine.lane_pos(0) == 2999, "no memory behind a read");
     prompt_test.no_memory = false;
-    require(lane[0]->reusable(2999) == 2000 && lane[0]->reusable(1999) == 0 && read(0, longer) == 2000 && lane[0]->reusable(2999) == 2999, "it goes back, and is taken for no more than that before");
+    require(lane[0]->reusable(2999, 3599) == 2000 && lane[0]->reusable(1999, 3599) == 0 && lane[0]->reusable(2000, 1999) == 0 && read(0, longer) == 2000 && lane[0]->reusable(2999, 3599) == 2999, "it goes back, and is taken for no more than that before");
     // While a prompt is read in windows its callbacks may have windows over other lanes: not over a lost one, nor over one that was read half. That one is read on by its own prompt
     begin();
     read(0, body);
     hints.under_way = [](int, int) { throw std::runtime_error("a chunk that fails"); };
     read(0, longer), hints.under_way = nullptr;
-    hints.go_on = [n = 0]() mutable { return ++n != 8; };
-    require(read(2, prompt(5, {}, 230), [](int, int) { throw Interrupt{}; }) == -1 && engine.lane_pos(2) == 200 && engine.half_read(2) && engine.lane_lost(0), "a lane that is lost, and one read half");
+    hints.go_on = [n = 0]() mutable { return ++n != 6; };
+    const auto half = prompt(5, {}, 230);
+    require(read(2, half, [](int, int) { throw Interrupt{}; }) == -1 && engine.lane_pos(2) == 150 && engine.half_read(2) && engine.lane_lost(0), "a lane that is lost, and one read half");
     hints.go_on = nullptr;
     const auto launch = [&](int l) -> std::string { try { engine.launch_rows({l}, {1}, {7}); } catch (const std::logic_error& e) { return e.what(); } return "launched"; };
     std::string over[2];
     require(read(1, prompt(6, {}, 40), [&](int, int) { if (over[0].empty()) over[0] = launch(0), over[1] = launch(2); }) == 0, "a prompt read in windows");
-    require(over[0].find("lane 0 lost its state") != std::string::npos && over[1].find("lane 2's prompt read was stopped at 200 of 229") != std::string::npos, "its callback's windows over them");
-    require(read(2, prompt(5, {}, 230)) == 200 && read(0, longer) == 2000, "each goes on by its own prompt");
+    require(over[0].find("lane 0 lost its state") != std::string::npos && over[1].find("lane 2's prompt read was stopped at 150 of 229") != std::string::npos, "its callback's windows over them");
+    // nor over its own: the rest of the half-read one in windows, and behind the first of them, 47 tokens short of its end, the callback wants one in between
+    std::string own;
+    prompt_test.prompt = half;
+    engine.use_lane(2), engine.on_prefill_chunk = [&](int done) { if (done == 32) own = launch(2); };
+    engine.prefill(Tokens(half.begin() + 150, half.end() - 1), half.back()), engine.on_prefill_chunk = nullptr;
+    require(own.find("lane 2's prompt read was stopped at 182 of 229") != std::string::npos && engine.history() == Tokens(half.begin(), half.end() - 1) && !engine.read_to(), "a callback's window over its own lane");
+    // and one that is lost on its way: neither the callback's window nor the prompt's next one
+    own.clear(), prompt_test.loses_lane = true;
+    require(read(1, prompt(7, {}, 60), [&](int, int) { if (own.empty()) own = launch(1); }) == -1 && own.find("lane 1 lost its state") != std::string::npos && failed.find("verify: lane 1 lost its state") != std::string::npos, "a lane lost on its way");
+    prompt_test.loses_lane = false;
+    require(read(2, half) == 229 && read(1, prompt(7, {}, 60)) == 0 && read(0, longer) == 2000, "each goes on by its own prompt");
     // Others' windows beside a read, and they fail on a lane of theirs: the read is finished, for its own lane
     begin();
     const auto theirs = prompt(3, {}, 1500), mine = prompt(4, {}, 1200);

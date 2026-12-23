@@ -993,7 +993,7 @@ struct Server {
             if (slots[(size_t) i].lane >= 0) {
                 e.use_lane(slots[(size_t) i].lane);
                 k = common_prefix(e.history(), ids);
-                if (slots[(size_t) i].sess) k = slots[(size_t) i].sess->reusable(k);
+                if (slots[(size_t) i].sess) k = slots[(size_t) i].sess->reusable(k, ids.empty() ? 0 : ids.size() - 1);
             }
             if (best < 0 || k > best_n || (k == best_n && i == prefer)) {
                 best_n = k;

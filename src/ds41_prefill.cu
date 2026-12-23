@@ -419,6 +419,10 @@ void Engine::prefill(const std::vector<int>& all,int after){
     const bool plain=!on_prefill_chunk&&!on_prefill_submitted&&!dump;
     if(plain&&bulk_&&rt.bulk_now.rows&&prompt_bulk(all))return;   // all of it, or as much as bulk_go_on let it
     const auto& tokens=all;
+    const auto launch_own=[&](StageKind kind,const std::vector<int>& rows)->StageWin&{
+        const PromptRows own(*this);
+        return stage_launch(kind,{},{},rows);
+    };
     const int chain=ds41::chained_windows(rt.prompt_pipeline, bool(on_prefill_chunk),
                                           bool(on_prefill_submitted), bool(dump), tokens.size(), width);
     if (chain) {
@@ -431,7 +435,7 @@ void Engine::prefill(const std::vector<int>& all,int after){
         auto launch = [&](int n) {
             const auto start=tokens.begin()+n*width;
             const StageKind kind=n?SW_PROMPT_NEXT:(width==ds41::WIDE_PROMPT?SW_PROMPT32:SW_VERIFY);
-            return stage_launch(kind, {}, {}, std::vector<int>(start,start+width)).id;
+            return launch_own(kind, std::vector<int>(start,start+width)).id;
         };
         auto submit = [&](Ticket t) {
             for(const auto& p:sched_->due(t)) stage_part(stage_win(p.first),p.second);
@@ -456,15 +460,16 @@ void Engine::prefill(const std::vector<int>& all,int after){
         const size_t end=i+ds41::prompt_chunk(tokens.size()-i,width);
         const std::vector<int> chunk(tokens.begin()+i,tokens.begin()+end);
         if (chunk.size() == ds41::WIDE_PROMPT) {
-            stage_finish(stage_launch(SW_PROMPT32, {}, {}, chunk));
+            stage_finish(launch_own(SW_PROMPT32, chunk));
             commit(ds41::WIDE_PROMPT);
         } else if (!on_prefill_submitted) {
+            const PromptRows own(*this);   // (no callback in there)
             window(chunk);
         } else {
             if (!staged() || !on_prefill_chunk) throw std::runtime_error("ds41 overlap: missing stages or chunk callback");
             // This is window(chunk) split at the first-stage submission. Keep
             // SW_VERIFY and the ordinary prefix history and graph keys intact.
-            auto& prompt = stage_launch(SW_VERIFY, {}, {}, chunk);
+            auto& prompt = launch_own(SW_VERIFY, chunk);
             try {
                 on_prefill_submitted(int(chunk.size()));
                 stage_finish(prompt);

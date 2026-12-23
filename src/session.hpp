@@ -147,9 +147,9 @@ public:
             if (s->tokens.size() <= tokens) best = std::max(best, s->tokens.size());
         return best;
     }
-    // of a prompt that goes along with this lane for `shared` tokens, how many need not be read again: all of them, or up to its last checkpoint if a read of the
-    // lane has failed (Engine::LANE_LOST)
-    size_t reusable(size_t shared) const { return e_.lane_lost(lane_) ? checkpoint_within(shared) : shared; }
+    // of a prompt that goes along with this lane for `shared` tokens, how many need not be read again: all of them, or, if a read of the lane has failed
+    // (Engine::LANE_LOST), up to its last checkpoint within the prompt's body, the tokens before its last
+    size_t reusable(size_t shared, size_t body) const { return e_.lane_lost(lane_) ? checkpoint_within(std::min(shared, body)) : shared; }
     // FNX_PROMPT_CHECKPOINT=1: read() keeps the state at the end of every prompt, so that a turn whose reply comes back otherwise than it was
     // written (cut short, rendered anew) reads what is new and not the whole last message again
     bool prompt_checkpoint = false;
