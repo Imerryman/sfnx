@@ -492,7 +492,7 @@ std::shared_ptr<Runtime> make_runtime(const Gguf& g, int prefix) {
     r->engram=std::make_unique<EngramView>(r->plan.model,g,r->donor.get());
     if (const auto bytes = advise_engram(o.engram, r->plan.model, *r->engram, *r->donor))
         std::fprintf(stderr, "ds41 Engram: MADV_RANDOM on %d donor tables, %zu interior bytes\n", EG_LAYERS, bytes);
-    r->engram_readers = make_engram_readers(o.engram, g);
+    r->engram_readers = make_engram_readers(o.engram, *r->engram);
     if (r->engram_readers) {
         std::fprintf(stderr, "ds41 Engram: %d readers including caller, mapped rows, cached token map\n", o.engram.readers);
     }

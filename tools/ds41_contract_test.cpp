@@ -2042,7 +2042,7 @@ void test_engram_readers(Plan p) {
         } else {
             rejects([&] { advise_engram(advise, p, view, g); }, "per-layer donor");
         }
-        auto baseline = make_engram_readers(defaults, g);
+        auto baseline = make_engram_readers(defaults, view);
         expect(!baseline, "default path created readers");
         rejects([&] { view.row(-1, 0, 0); }, "layer/head");
         rejects([&] { view.row(0, EG_COLS, 0); }, "layer/head");
@@ -2055,7 +2055,7 @@ void test_engram_readers(Plan p) {
             setenv(count, std::to_string(n).c_str(), 1);
             const auto options = engram_options();
             unsetenv(count);
-            auto pool = make_engram_readers(options, g);
+            auto pool = make_engram_readers(options, view);
             expect(!options.trace && (pool ? pool->readers() : 0) == n, "reader routing");
             // A nonzero start with an n-gram crossing the 16-row seam.
             std::vector<float> tiled(32 * stride + 2, -7.f), single = tiled;
