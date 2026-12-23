@@ -223,7 +223,7 @@ class MaxTokens(unittest.TestCase):
                 text = "y" * (CTX - CTX_SLACK - overhead - over)
                 s, b, _, _ = self.call(api, text=text)
                 self.assertEqual(s, 400, b)
-                self.assertIn("no room to answer", b["error"]["message"])
+                self.assertIn("no room to answer" if api == "openai" else "prompt is too long: ", b["error"]["message"])
 
     def test_debug_log_shows_the_resolved_budget(self):
         import contextlib
