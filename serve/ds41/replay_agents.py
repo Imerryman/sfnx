@@ -4,6 +4,10 @@ bench/six/replay.py), so that the figures stand beside each other: ten turns of 
 
     replay_agents.py --url http://127.0.0.1:8097 [--set /bench/replay] [--label replay] [PHASE...]        PHASE: a:10  a:20,b:30  b:10 (the default: the first two)
 
+--free N: replies end where the model ends them, N tokens at most, instead of at the recorded length. A reply that was cut is no whole turn: the engine
+goes on from its last checkpoint and reads up to 2,300 tokens again, which a client that lets it finish never sees (run 1222-235320-replay: DeepSeek's
+turns read 2,297 new tokens at the median, recorded were 1,185).
+
 SET/NAME.json: {"body": the opening request, "first": {"out"}, "turns": [{"after": messages, "gap_s", "out": the recorded reply's tokens, ours at
 most}]}. They are what somebody's client sent: only figures leave this program, never text, and the files stay on the box."""
 import argparse, http.client, json, os, statistics as st, sys, threading, time, urllib.parse
@@ -16,11 +20,11 @@ class Session:
         self.name, self.body, self.turns, self.at = name, d["body"], [dict(after=[], gap_s=0.0, out=d["first"]["out"])] + d["turns"], 0
         self.body.update(model=model, stream=True, stream_options=dict(include_usage=True))
 
-    def turn(self, host, port, label, phase):
+    def turn(self, host, port, label, phase, free=0):
         t, k = self.turns[self.at], self.at
         time.sleep(t["gap_s"])
         self.body["messages"] += t["after"]
-        self.body.update(max_completion_tokens=max(16, t["out"]), seed=1000 + k)
+        self.body.update(max_completion_tokens=free or max(16, t["out"]), seed=1000 + k)
         at, fin, usage, timings, said, thought, calls = [], None, {}, {}, [], [], {}
         conn, sent = http.client.HTTPConnection(host, port, timeout=900), time.monotonic()
         try:
@@ -64,6 +68,7 @@ def main():
     ap.add_argument("--set", default="/bench/replay")
     ap.add_argument("--out", default="/out")
     ap.add_argument("--label", default="replay")
+    ap.add_argument("--free", type=int, default=0)
     ap.add_argument("--model", default="deepseek-v4.1-flash-1214-ud-q4_k_xl")
     a = ap.parse_args()
     u, out, sessions, failed = urllib.parse.urlparse(a.url), Path(a.out), {}, 0
@@ -80,7 +85,7 @@ def main():
             try:
                 for _ in range(n):
                     if s.at == len(s.turns) or errors: return
-                    r = s.turn(u.hostname, u.port, a.label, phase)
+                    r = s.turn(u.hostname, u.port, a.label, phase, a.free)
                     with lock: rows.append(r)
             except Exception as x:
                 errors.append(f"{s.name}, turn {s.at}: {x!r}"[:300])
@@ -93,8 +98,9 @@ def main():
         line = f"{a.label} {i + 1} {phase}: {len(rows)} turns, {sum(r['n'] for r in rows)} tokens" + (f" in {max(r['last'] for r in rows) - min(r['sent'] for r in rows):.0f} s" if rows else "")
         if opened: line += "; opened " + ", ".join(f"{r['who']} {r['prompt']} in {r['first']:.1f} s" for r in opened)
         if late and fast:
-            line += (f"; {len(late)} short turns: new p50 {q([r['new'] for r in late], .5)}, out p50 {q([r['n'] for r in late], .5)}, first word p50 {q([r['first'] for r in late], .5):.2f} s, "
-                     f"p90 {q([r['first'] for r in late], .9):.2f}; tok/s median {st.median(r['speed'] for r in fast):.1f}, over all {sum(r['n'] - 1 for r in fast) / sum((r['n'] - 1) / r['speed'] for r in fast):.1f}; "
+            whole = [r for r in late if r["finish"] == "tool_calls"]
+            line += (f"; {len(late)} short turns ({len(whole)} ended in a call): new p50 {q([r['new'] for r in late], .5)}, out p50 {q([r['n'] for r in late], .5)}, first word p50 {q([r['first'] for r in late], .5):.2f} s, "
+                     f"p90 {q([r['first'] for r in late], .9):.2f}, not the read {st.median(r['first'] - (r['read_ms'] or 0) / 1e3 for r in late):.2f}; tok/s median {st.median(r['speed'] for r in fast):.1f}, over all {sum(r['n'] - 1 for r in fast) / sum((r['n'] - 1) / r['speed'] for r in fast):.1f}; "
                      f"a turn {st.mean(r['last'] - r['sent'] for r in late):.2f} s on average; longest pause {max(r['pause'] for r in late):.2f} s, {sum(r['pause'] > 0.5 for r in late)} over half a second")
         if errors: line, failed = line + f"; ERROR {errors[0]}", failed + 1
         print(line, flush=True)
