@@ -898,6 +898,37 @@ void test_guess() {
     if (fails == before) ok("expert guesses: tokens, the last window, heat, VRAM and restarts");
 }
 
+// Which cores the parts of a node get, for every small node: all of them, each once, in order; with some spared the last ones of a part, but not its only one; and
+// a part without any where there are fewer cores than parts. Then settings that an int cannot hold.
+void test_part_cores() {
+    const int before = fails;
+    for (int nc = 0; nc <= 40; ++nc)
+        for (int k = 1; k <= 5; ++k) {
+            int next = 0;
+            for (int i = 0; i < k; ++i) {
+                const auto [a, b] = part_cores(nc, k, i, 0);
+                if (a != next || b < a || b > nc || b - a != nc / k + (i < nc % k)) fail("part " + std::to_string(i) + " of " + std::to_string(k) + " on " + std::to_string(nc) + " cores: " + std::to_string(a) + " to " + std::to_string(b));
+                next = b;
+                for (int spare : {1, 2, 17, std::numeric_limits<int>::max()}) {
+                    const auto [c, d] = part_cores(nc, k, i, spare);
+                    if (c != a || d != (a == b ? a : std::max((long long) a + 1, (long long) b - spare))) fail("spare " + std::to_string(spare) + ", part " + std::to_string(i) + " of " + std::to_string(k) + " on " + std::to_string(nc) + " cores: to " + std::to_string(d));
+                }
+            }
+            if (next != nc) fail(std::to_string(nc) + " cores in " + std::to_string(k) + " parts: " + std::to_string(next) + " given out");
+        }
+    for (const char* name : {"FNX_CPU_POOL_THREADS", "FNX_CPU_POOL_SPARE", "FNX_CPU_POOL_SPIN_US", "FNX_CPU_POOL_GU_SPLIT", "FNX_CPU_POOL_DN_ROWS", "FNX_CPU_POOL_PF", "FNX_CPU_POOL_MIX"})
+        for (const char* v : {"4294967296", "-4294967296", "2147483648"}) {
+            const char* was = std::getenv(name);
+            const std::string old = was ? was : "";
+            setenv(name, v, 1);
+            bool refused = false;
+            try { PoolOpts::from_env(); } catch (const std::runtime_error&) { refused = true; }
+            was ? setenv(name, old.c_str(), 1) : unsetenv(name);
+            if (!refused) fail(std::string(name) + "=" + v + " is taken for another number");
+        }
+    if (fails == before) ok("the parts' cores, and settings no int can hold");
+}
+
 // part p's worker CPUs as CpuPool::describe() lists them ("... 3 threads, workers on CPUs 18 19 20")
 std::vector<int> described_cpus(const std::string& desc, int p) {
     const std::string head = "part " + std::to_string(p) + ":", key = "workers on CPUs";
@@ -2028,6 +2059,7 @@ int main(int argc, char** argv) {
         std::printf("\n");
         const int node = topo.nodes[0];
         if (!topo.mem_ok(node)) throw std::runtime_error("the process may not take memory from its CPUs' node");
+        test_part_cores();
         if (argc == 2 && std::strcmp(argv[1], "--service-trace") == 0) {
             test_service_trace(node);
             return fails ? 1 : 0;

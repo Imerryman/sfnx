@@ -22,7 +22,6 @@
 #include "ds41_bulk.hpp"
 #include "ds41_adapt.hpp"
 #include "ds41_dspark.hpp"
-#include "ds41_stage_draft.hpp"
 #include <cuda_runtime.h>
 #include <fcntl.h>
 #include <pthread.h>
@@ -446,9 +445,7 @@ std::shared_ptr<Runtime> make_runtime(const Gguf& g, int prefix) {
     auto ml=layout_of(g), el=layout_of(*r->donor);
     const char* draft_path = std::getenv("FNX_DSPARK");
     const char* draft_device = std::getenv("FNX_DSPARK_DEVICE");
-    const bool split_draft = draft_path && draft_split_option();
-    if (split_draft && draft_device) throw std::runtime_error("ds41: FNX_DS41_DRAFT_SPLIT puts DSpark on every card of the last stage: no FNX_DSPARK_DEVICE");
-    const int owner = split_draft ? (NCARD == 4 ? 0 : 4) : dspark_owner(draft_device, draft_path != nullptr, NCARD, NCARD == 4 ? 0 : 4);
+    const int owner = dspark_owner(draft_device, draft_path != nullptr, NCARD, NCARD == 4 ? 0 : 4);
     CudaInventory devices8;
     std::vector<Card> inventory;
     if (NCARD == 8) {
@@ -487,11 +484,8 @@ std::shared_ptr<Runtime> make_runtime(const Gguf& g, int prefix) {
                       !compact ? WindowNeed{} : [&, taps = owner >= 0](const CardPlan& c, const StagePlan& st) {
                           return window_bytes(c, st, o.prompt_rows, load_context(), taps && st.head && c.dev == p.cards[st.card0].dev && c.dev != owner,
                                               bulk_bytes(r->bulk, c, st, load_context()));
-                      }, split_draft ? DsStageSource::buffers_for(load_lanes(), p.stages.back().ncard) : 0);
-    if (const auto& d = r->plan.draft; d.split())
-        std::fprintf(stderr, "ds41 DSpark plan: split over CUDA %d..%d, weights %zu B in all, buffers %zu B a card, reserve %zu B on the first\n",
-                     d.tap_card, d.tap_card + int(d.parts.size()) - 1, d.weights, d.buffers, d.reserve(d.tap_card));
-    else if (d.enabled())
+                      });
+    if (const auto& d = r->plan.draft; d.enabled())
         std::fprintf(stderr, "ds41 DSpark plan: CUDA %d, taps CUDA %d, weights %zu B, buffers %zu B, graph/allocator allowance %zu B, reserve %zu B\n",
                      d.owner, d.tap_card, d.weights, d.buffers, DS_GRAPH_MARGIN, d.reserve());
     r->engram=std::make_unique<EngramView>(r->plan.model,g,r->donor.get());

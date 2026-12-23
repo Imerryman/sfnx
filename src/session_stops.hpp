@@ -29,7 +29,7 @@ struct StopRules {
     bool inside = false;        // the first message is parked by a read that starts inside it, too
     bool bulk = false;          // reads go in bulk
     bool at_end = false;        // FNX_PROMPT_CHECKPOINT: the lane's state is kept where every read ends (Session::read)
-    size_t shared = 0;          // FNX_SHARED_CHECKPOINT: how many of its tokens some conversation in the cache begins with (0: nobody asks)
+    std::vector<size_t> shared; // FNX_SHARED_CHECKPOINT: how many of its tokens each conversation of the cache begins with
 };
 struct Stops {
     std::vector<size_t> at;     // ascending, the read's end last
@@ -68,8 +68,15 @@ inline Stops read_stops(const std::vector<int>& prompt, size_t at, int keep, int
             while (i < body && prompt[i] != r.turn && (!r.answer || prompt[i] != r.answer)) ++i;
             return i;
         };
-        if (r.shared > SHARED_BACK && r.shared < body && r.shared <= mark(mark(1) + 1)) {   // (nobody has answered yet)
-            const size_t end = r.shared - SHARED_BACK;
+        // the longest of them that parts before anybody has answered (one that goes on into the reply does not hide it)
+        size_t parts = 0;
+        if (!r.shared.empty()) {
+            const size_t answered = mark(mark(1) + 1);
+            for (const size_t x : r.shared)
+                if (x < body && x <= answered) parts = std::max(parts, x);
+        }
+        if (parts > SHARED_BACK) {
+            const size_t end = parts - SHARED_BACK;
             size_t from = at;   // what the next one could start from without it
             for (size_t x : s.at)
                 if (x <= end) from = std::max(from, x);

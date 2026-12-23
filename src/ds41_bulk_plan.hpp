@@ -76,7 +76,8 @@ inline BulkOption bulk_option(bool staged_pool, bool compact) {
     if (const char* us = std::getenv("FNX_DS41_BULK_CPU_US"))
         if (char end; (std::sscanf(us, "%lf,%lf,%lf,%d%c", &o.cpu_least, &o.cpu_each, &o.cpu_row, &o.cpu_rows, &end) != 4 &&
                        std::sscanf(us, "%lf,%lf,%lf%c", &o.cpu_least, &o.cpu_each, &o.cpu_row, &end) != 3) ||
-                      !(o.cpu_least >= 0 && o.cpu_each >= 0 && o.cpu_row > 0) || o.cpu_rows < 64 || o.cpu_rows > 8192)
+                      !(o.cpu_least >= 0 && o.cpu_least <= 1e6 && o.cpu_each >= 0 && o.cpu_each <= 1e6 && o.cpu_row > 0 && o.cpu_row <= 1e6) ||   // (nor inf, nor nan)
+                      o.cpu_rows < 64 || o.cpu_rows > 8192)
             throw std::runtime_error("FNX_DS41_BULK_CPU_US: LEAST,EACH,ROW us, and up to how many rows a chunk (64 to 8192)");
     if (!staged_pool || !compact) throw std::runtime_error("FNX_DS41_BULK_ROWS needs two stages, the full CPU pool and FNX_DS41_COMPACT=1 (the plan makes room for it)");
     o.rows = int(rows), o.least = int(least), o.copy = int(copy), o.skip = int(skip), o.at_once = int(at_once), o.beside = int(beside), o.quick = int(quick);

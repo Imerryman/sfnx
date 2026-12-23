@@ -16,6 +16,7 @@
 // so a batch gives the same bits at any thread count and any entry order (src/cpu_mx_ref.hpp states them).
 #pragma once
 
+#include <algorithm>
 #include <functional>
 #include <atomic>
 #include <condition_variable>
@@ -67,6 +68,13 @@ struct PoolOpts {
     // FNX_CPU_POOL_THREADS, _SPARE, _SPIN_US, _GU_SPLIT, _DN_ROWS, _PF, _MIX over these defaults (env.hpp: a bad value throws)
     static PoolOpts from_env();
 };
+
+// Part idx of the k that share a node of nc cores: those from first to before second, contiguous runs, the first parts one more. The last `spare` of them are
+// left to others, but one stays of a part that has any; a part that has none has none (the constructor says so).
+inline std::pair<int, int> part_cores(int nc, int k, int idx, int spare) {
+    const int from = idx * (nc / k) + std::min(idx, nc % k), to = (idx + 1) * (nc / k) + std::min(idx + 1, nc % k);
+    return {from, std::max(std::min(from + 1, to), to - spare)};
+}
 
 class CpuPool {
 public:

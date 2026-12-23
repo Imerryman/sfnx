@@ -21,6 +21,7 @@ def tokens(path):   # tools/ids_prompt.py's file: a name, one dimension, how man
 def reply_cuts(ids, first, last=None, together=1):
     begins = [i for i, x in enumerate(ids) if x == REPLY]
     ends = [next((j for j in range(i, len(ids)) if ids[j] == END), len(ids)) for i in begins]
+    begins = [i for i in begins if i + 2 < len(ids)]   # (a prompt's end is no reply: there is nothing to hold an answer to)
     last = len(begins) - 1 if last is None else min(last, len(begins) - 1)
     if not 0 <= first <= last or together < 1:
         raise SystemExit(f"reply_cuts: replies {first} to {last} of {len(begins)}")

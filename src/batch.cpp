@@ -321,11 +321,12 @@ std::vector<BatchDecoder::Emitted> BatchDecoder::settle_rows(const Pending& pw, 
     return out;
 }
 
-void BatchDecoder::draft_first(BatchLane& lane, int limit) {
-    if (mode_ != BatchDrafts::block || limit < 2) return;
+void BatchDecoder::join(BatchLane& lane, int id, const Sampling& s, const std::mt19937_64& rng, std::vector<int> ctx, int first) {
+    lane.start(id, s, rng, std::move(ctx));
+    if (mode_ != BatchDrafts::block || first < 2) return;
     const int was = e_.lane();
     const std::vector<BatchLane*> one(1, &lane);
-    const std::vector<int> it(1, 0), room(1, limit);
+    const std::vector<int> it(1, 0), room(1, first);
     draft_next(one, it, it, std::vector<std::vector<int>>(1), room);   // (nothing emitted yet)
     e_.use_lane(was);
 }

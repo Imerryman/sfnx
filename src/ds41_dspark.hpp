@@ -41,7 +41,6 @@
 
 #include "ds41_attn.hpp"
 #include "ds41_kernels.hpp"
-#include "ds41_ring.cuh"
 
 namespace fnx {
 class Gguf;
@@ -62,14 +61,6 @@ struct DsBlockW {
     Q8S sh_gu, sh_dn;                // the shared expert: gate|up [2 ffs][5120], down [5120][ffs]
     float lim_exp = 10, lim_sh = 10; // SwiGLU clamps (Plan::ds_clamp_exp / ds_clamp_shexp)
 };
-// Where the cards of a split head tell each other their best token of a step: a card writes its key into every other's box, [step][lane][card],
-// and all take the largest. No box is written again before its card has read it: a card's next pass waits for the others' last step
-struct DsMeet {
-    int card = 0, count = 1;
-    unsigned long long* box[RING_PEERS] = {};   // every card's, this one's too
-    unsigned* err = nullptr;
-};
-constexpr size_t DS_MEET_WORDS = size_t(DS_BLOCK) * DS_LANES * RING_PEERS * 2;
 struct DsparkW {
     DsBlockW blk[DS_BLOCKS];
     Q8S fc;                                           // main_proj [5120][15360]
@@ -78,13 +69,7 @@ struct DsparkW {
     Q8S head;                                         // the trunk's output.weight rows [v0, v1)
     int v0 = 0, v1 = VOCAB;
     const void* embd = nullptr;   // the trunk's token_embd, Q8_0 rows as the GGUF holds them: device or mapped host memory
-    bool embd_by_lane = false;    // embd holds the pass's rows alone: the noise token's, then each lane's anchor's
-    int g0 = 0, groups = NGRP;    // the output groups here (8 query heads each)
     int ffs = FF;                 // the experts' and shared expert's FF slice here (WP11a: all of it)
-    // the other cards of a split pass: the trunk's ring for the sublayers' sums, the Markov chain's meeting place, and the pass's number
-    StageRing ring;
-    DsMeet meet;
-    const unsigned* pass = nullptr;
     bool mx_split = false;        // the routed experts in two planes (mx_split_planes): the FFN runs experts_split
     float eps = 1e-20f, hc_eps = 1e-6f;
 };
@@ -174,8 +159,7 @@ struct DsparkDev {
     DsparkW w;
     size_t bytes = 0;
     std::map<std::string, std::vector<uint8_t>> q8_host;
-    // part: a card's slices of it (null: all), without an embedding; head: its rows of the trunk's, already on the card (null: loaded here)
-    DsparkDev(const Gguf& dspark, const Gguf& main, bool keep_q8 = false, bool mx_split = false, const DsPart* part = nullptr, const Q8S* head = nullptr);
+    DsparkDev(const Gguf& dspark, const Gguf& main, bool keep_q8 = false, bool mx_split = false);
     ~DsparkDev();
     DsparkDev(const DsparkDev&) = delete;
     DsparkDev& operator=(const DsparkDev&) = delete;

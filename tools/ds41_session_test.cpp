@@ -1,14 +1,19 @@
 // Run the real DS41 Session and BatchDecoder against deterministic windows, with no model load or GPU.
 #include "../src/batch.hpp"
 #include "../src/ds41_admit_overlap.hpp"
+#include "../src/ds41_bulk_flow.hpp"
 #include "../src/ds41_prompt_pipeline.hpp"
 #include "../src/ds41_verify_timing.hpp"
 #include "lanes_decode_report.hpp"
 
+#include <atomic>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <deque>
 #include <map>
+#include <numeric>
+#include <thread>
 
 #if !FNX_DS41
 #error "build this test with FNX_MODEL=ds41"
@@ -116,13 +121,27 @@ void Engine::prefill(const std::vector<int>& tokens, int after) {
         else require(std::equal(tokens.begin(), tokens.end(), p.begin() + pos_) && after == p[size_t(pos_) + tokens.size()], "wrong segment or seed");
         require(!read_to() || pos_ + int(tokens.size()) >= read_to(), "a lane whose read was stopped is asked to stop before that read's end");   // (the engine's rule)
         if (!on_prefill_chunk && prompt_test.bulk && int(tokens.size()) >= prompt_test.bulk) {
-            int rows = 0;
             lanes_[size_t(cur_)].read_to = std::max(lanes_[size_t(cur_)].read_to, pos_ + int(tokens.size()));
-            while (rows < int(tokens.size())) {
-                if (rows && bulk_through) bulk_through(rows);
-                if (rows && ((bulk_go_on && !bulk_go_on()) || prompt_test.stops_short)) break;
-                rows = std::min(rows + 50, int(tokens.size()));
-            }
+            // The real read's order of things with nothing for the cards to do: where it stops and what it says of itself is not made up here. A chunk ends once
+            // the one before it has been told of, if anybody is.
+            std::vector<int> chunks;
+            for (int left = int(tokens.size()); left > 0; left -= chunks.back()) chunks.push_back(std::min(50, left));
+            std::atomic<int> told{0};
+            ds41::BulkWork work;
+            work.free = work.embed = [](int) {};
+            work.engram = work.first = [](int, int) {};
+            work.second = [&](int c) {
+                for (int ms = 0; bulk_through && told < 50 * c; ++ms) {
+                    if (ms == 5000) throw std::runtime_error("a chunk is through and nobody says so");
+                    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                }
+            };
+            work.go_on = [&] { return !prompt_test.stops_short && (!bulk_go_on || bulk_go_on()); };
+            if (bulk_through) work.through = [&](int rows) { bulk_through(rows), told = rows; };
+            ds41::BulkFlow flow(chunks, 1, 2, 2, false);
+            const int read = flow.run(work);
+            if (flow.failed()) std::rethrow_exception(flow.failed());
+            const int rows = std::accumulate(chunks.begin(), chunks.begin() + read, 0);
             prompt_test.bulk_reads.push_back(rows), prompt_test.bulk_limits.push_back(bulk_most);
             history_.insert(history_.end(), tokens.begin(), tokens.begin() + rows);
             pos_ += rows;
@@ -370,8 +389,9 @@ void test_idle_prompt_pairs() {
         ReadHints hints;
         hints.pair_prompt = true;
         int asked = 0;
-        if (scenario == 1) hints.go_on = [&] { return ++asked != 2; }, hints.chunk_rows = [] { return 777; };
-        if (scenario == 2) hints.go_on = [&] { return ++asked > 1; };
+        // (asked once for every chunk behind the first, and once before that whether to look its rows up ahead)
+        if (scenario == 1) hints.go_on = [&] { return ++asked != 4; }, hints.chunk_rows = [] { return 777; };
+        if (scenario == 2) hints.go_on = [&] { return ++asked != 2; };
         std::vector<int> seen, told;
         hints.under_way = [&](int done, int all) { require(all == int(input.size()) && engine.pos() <= done, "how far a read under way is"), told.push_back(done); };
         const auto progress = [&](int done, int) {
@@ -389,8 +409,9 @@ void test_idle_prompt_pairs() {
         if (scenario == 3) continue;
         if (scenario == 2) {
             require(engine.pos() == 50 && seen == std::vector<int>({50}), "a stopped bulk read keeps its first chunk");
+            told.clear();   // (the first may have said that its chunk was through before it was to stop, or not)
             session.read(input, stats, progress, hints);
-            require(stats.reused == 50 && told == std::vector<int>({0, 50, 50, 100, 150}), "what a stopped bulk read left is used again");
+            require(stats.reused == 50 && told == std::vector<int>({50, 100, 150}), "what a stopped bulk read left is used again, and the read says so");
         }
         const std::vector<int> want = scenario == 0 ? std::vector<int>{165} : scenario == 1 ? std::vector<int>{100, 165} : std::vector<int>{50, 165};
         require(engine.pos() == 165 && seen == want, "a bulk read's progress");
@@ -470,7 +491,7 @@ void test_idle_prompt_pairs() {
         for (int l = 1; l < 4; ++l) {
             require(read(l, prompt(l + 1, 0)) == 18500 && prompt_test.loaded == Tokens({18500}) && prompt_test.bulk_reads == Tokens({399}), "every other starts behind it");
             require(cache->parked.size() == 1 && cache->parked[0].kv == message.lock() && prompt_test.parked.empty(), "and leaves it there");
-            require(lane[size_t(l)]->cache_stats().bytes == (18500 + 8192) * sizeof(int), "a state shared by two is counted once");
+            require(lane[size_t(l)]->cache_stats().bytes == (18500 + 8192 + 18500) * sizeof(int), "a state shared by all is counted once, the first lane's own at the message's end with it");
         }
         // a conversation that comes back leaves the cache as ever, for the lane it goes on in: one copy of it
         lane[1]->park();
@@ -485,7 +506,7 @@ void test_idle_prompt_pairs() {
         // eviction: the message goes, with what is inside it once no lane has that either
         cache->budget = 1;
         read(2, prompt(3, 150));
-        require(cache->parked.empty() && message.expired() && !inside.expired(), "the budget takes the message");
+        require(cache->parked.empty() && message.expired() && inside.expired(), "the budget takes the message, and what every lane has of it");
         for (auto& s : lane) s->park();
         require(cache->parked.empty() && inside.expired() && lane[0]->cache_stats().bytes == 0, "and nothing of it is left");
         // Without the message there: a checkpoint at its end in another conversation does as well, and that one, 3,400 tokens longer, stays parked whole
@@ -502,6 +523,63 @@ void test_idle_prompt_pairs() {
         lane[0]->park();
         cache->budget = size_t(60000) * sizeof(int);
         require(read(3, prompt(4, 0)) == 18500 && cache->parked.size() == 1 && cache->parked[0].kv->tokens.size() == 4999, "a conversation only begun from goes first");
+    }
+    {   // One budget for all lanes, a state that ends short of the end, and one where nothing was left to read
+        constexpr int USER = 128803;
+        const auto prompt = [&](int salt, int turn, int n) {   // no system message: nothing of these is parked on its own
+            std::vector<int> p;
+            for (int i = 0; i < n; ++i) p.push_back(40000 + salt * 10000 + i);
+            if (turn) p[size_t(turn)] = USER;
+            return p;
+        };
+        prompt_test = {};
+        prompt_test.active = prompt_test.in_bulk = true, prompt_test.bulk = 100;
+        Model model("");
+        Engine engine(model, 32768, 4);
+        const auto cache = std::make_shared<ConvCache>();
+        cache->budget = size_t(1) << 30;
+        std::vector<std::unique_ptr<Session>> lane;
+        for (int l = 0; l < 4; ++l) lane.push_back(std::make_unique<Session>(engine, 3, 3, std::vector<int>{eos}, USER, cache, l));
+        ReadHints hints;
+        hints.pair_prompt = true;
+        const auto read = [&](int l, const std::vector<int>& p) {
+            prompt_test.prompt = p, prompt_test.checkpoints = prompt_test.parked = prompt_test.loaded = prompt_test.bulk_reads = {};
+            GenStats stats;
+            lane[size_t(l)]->read(p, stats, [](int, int) {}, hints);
+            require(engine.lane() == l && engine.history() == std::vector<int>(p.begin(), p.end() - 1), "the lane holds the prompt");
+            return stats.reused;
+        };
+        // 10,000 tokens with a checkpoint at 9,000, parked. Another prompt leaves it after 9,500: it begins at the checkpoint, and the conversation is all there when it
+        // comes back, though only 999 tokens lie behind that
+        const auto first = prompt(1, 9000, 10000);
+        require(read(0, first) == 0 && lane[0]->checkpoint_within(9999) == 9000, "a checkpoint at the last message");
+        lane[0]->park();
+        auto other = first;
+        for (size_t i = 9500; i < other.size(); ++i) other[i] = 7;
+        require(cache->parked.size() == 1 && read(1, other) == 9000 && cache->parked.size() == 1 && cache->parked[0].len == 9999, "a conversation another one begins from, a little before its end");
+        auto on = first;
+        for (int i = 0; i < 200; ++i) on.push_back(i ? 30000 + i : USER);
+        require(read(2, on) == 9999 && cache->parked.empty(), "goes on where it was");
+        // the checkpoints of all lanes are in the budget: two that would fit one by one
+        for (auto& s : lane) s = nullptr;
+        require(cache->live.empty(), "sessions that are gone have nothing there");
+        cache->parked.clear();
+        for (int l = 0; l < 4; ++l) lane[size_t(l)] = std::make_unique<Session>(engine, 3, 3, std::vector<int>{eos}, USER, cache, l), lane[size_t(l)]->prompt_checkpoint = true, engine.use_lane(l), engine.reset();
+        cache->budget = size_t(7500) * sizeof(int);
+        read(0, prompt(2, 0, 5000));
+        require(lane[0]->checkpoint_within(4999) == 4999, "one of 4,999 tokens fits");
+        read(1, prompt(3, 0, 5000));
+        require(lane[1]->checkpoint_within(4999) == 4999 && !lane[0]->checkpoint_within(4999), "of two the one read last stays");
+        require(lane[0]->cache_stats().bytes <= cache->budget && lane[1]->cache_stats().bytes == lane[0]->cache_stats().bytes, "whoever is asked, the same bytes, within the budget");
+        // the end of a prompt that the lane held already is kept, too
+        cache->budget = size_t(1) << 30;
+        const auto held = prompt(4, 0, 6000);
+        lane[2]->prompt_checkpoint = false;
+        read(2, held);
+        require(!lane[2]->checkpoint_within(5999), "not asked for");
+        lane[2]->prompt_checkpoint = true;
+        require(read(2, held) == 5999 && lane[2]->checkpoint_within(5999) == 5999 && prompt_test.checkpoints == std::vector<int>({5999}), "nothing to read, and its end is kept");
+        require(read(2, held) == 5999 && prompt_test.checkpoints.empty(), "once");
     }
     // FNX_SHARED_CHECKPOINT: conversations that go on alike far into the first user's text. The second stops where they part, and the third begins there
     for (const bool on : {false, true}) {
@@ -550,6 +628,21 @@ void test_idle_prompt_pairs() {
         const size_t parked = cache->parked.size();
         read(1, turn);
         require(prompt_test.parked.empty() && prompt_test.loaded == Tokens({ALIKE}) && cache->parked.size() == parked, "a reply that came back changed");
+        {   // the longest match goes on into the reply, and must not hide the one that parts within the user's text
+            const auto fresh = std::make_shared<ConvCache>();
+            fresh->budget = size_t(1) << 30;
+            for (int l = 0; l < 4; ++l) lane[size_t(l)] = std::make_unique<Session>(engine, 3, 3, std::vector<int>{eos}, USER, fresh, l), engine.use_lane(l), engine.reset();
+            const auto answered = [&](int own) {
+                auto p = prompt(9, 3000);
+                p.push_back(ANSWER);
+                for (int i = 0; i < 300; ++i) p.push_back(i < 50 ? 31000 + i : own + i);
+                return p;
+            };
+            read(0, prompt(8, 3000)), read(1, answered(32000));
+            require(fresh->parked.size() == 1, "the system message, nobody asked for more");
+            lane[2]->shared_checkpoint = true;
+            require(read(2, answered(33000)) == 18500 && prompt_test.parked == Tokens({ALIKE}) && fresh->parked.size() == 2, "the longest match that a third one can begin from");
+        }
     }
     // A read stopped half way through a system message of 7,500 tokens. Then: 0 the same prompt again, 1 a shorter one, 2 another conversation in its lane first
     for (int then = 0; then < 3; ++then) {
@@ -569,7 +662,7 @@ void test_idle_prompt_pairs() {
         ReadHints hints;
         hints.pair_prompt = true;
         int chunks = 0, stop_after = 0;
-        hints.go_on = [&] { return ++chunks != stop_after; };
+        hints.go_on = [&] { return ++chunks != 2 * stop_after; };   // (two questions a chunk)
         const auto read = [&](const std::vector<int>& p, int stop) {   // stop: after so many chunks of 50, for good
             prompt_test.prompt = p, prompt_test.parked = prompt_test.loaded = {};
             chunks = 0, stop_after = stop;
@@ -758,6 +851,29 @@ struct BatchResult {
     int verified = 0;
     long offered = 0, accepted = 0;
 };
+
+// FNX_DS41_DRAFT_FIRST: a lane that joins with no token made has drafts in its first window. One whose first token came out of a window of its own, or that is to make one
+// token only, has none before the next.
+void first_window() {
+    for (const int first : {6, 1, 0}) {
+        script = {"the first window's drafts", {}, {}};
+        block_lanes.clear();
+        set_batch_clip(false);
+        Model model("");
+        Engine engine(model, 64, 5);
+        BatchDecoder dec(engine, 5, 0, {eos}, BatchDrafts::block);
+        BatchLane lane;
+        engine.use_lane(2), engine.prefill({40, 41}, 100);   // its prompt but for the last token
+        engine.use_lane(1);
+        dec.join(lane, 2, {}, {}, {40, 41, 100}, first);
+        require(engine.lane() == 1 && lane.lane == 2 && lane.ctx == std::vector<int>({40, 41, 100}), "a lane that joins leaves the current one");
+        std::vector<int> made;
+        dec.window({&lane}, {6}, [&](int, int t) { made.push_back(t); });
+        if (first > 1) require(dec.last_rows == 6 && lane.accepted == 5 && made == std::vector<int>({101, 102, 103, 104, 105, 106}), "the first window has drafts");
+        else require(dec.last_rows == 1 && made == std::vector<int>({101}), "the first window has none");
+        require(block_lanes == std::vector<std::vector<int>>{{2}}, "drafted for once, before this window or for the next");
+    }
+}
 
 BatchResult run_batch(bool clip, bool grouped) {
     script = {clip ? "clipped block offers" : "legacy block offers", {}, {}};
@@ -1033,6 +1149,7 @@ int main() {
         int failures = 0;
         require(unsetenv("FNX_DS41_BATCH_VERIFY_MS") == 0 && setenv("FNX_BATCH_FIXED", "5", 1) == 0,
                 "could not configure batch test");
+        first_window();
         GenStats stats;
         failures += !run("first lookup round, all drafts rejected at length", stats,
                          {initial, rejected_lookup}, {{12, 30}, Finish::length, 1});

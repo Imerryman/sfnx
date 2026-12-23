@@ -1,10 +1,13 @@
 """What the reads of DeepSeek's prompts are worth, and what a change of them has to pass, from the table of a `turns=` run (read_gate.sh; FNX_TURNS_TABLE).
 
-    python3 serve/ds41/read_gate.py TABLE [TABLE...] [--also TABLE...]
+    python3 serve/ds41/read_gate.py TABLE [TABLE...] [--runs N] [--also TABLE...]
 
 It judges only reads that end where the model's own reply begins; the tokens behind them are that reply's. Text it did not write (a file in a tool's answer) it may predict badly and
 be sure of itself: 4 nats a token at an entropy of 1 behind 124,000 tokens of an agent's conversation, and there any two ways of reading are most of a nat apart, however little
 they differ. Such places go behind --also: listed, not judged.
+
+Nothing is judged by what is left of a run that failed: a run writes down first how many tokens are to come behind each of its reads and, when all have come, that it is through
+(tools/fnx_run.cpp, turns_run). The gate is void when a line of an arm is missing, a run did not get to its end, or there are not N of them.
 
 Arm 0 has every cold expert on the cards (FNX_DS41_BULK_COPY=2): no row is rounded to 8 bits for the CPU, the yardstick. Arm 1 is the engine as it is set, arm 2 ("moved") the same
 with some experts elsewhere: two answers of which neither is better. Then controls: FNX_DS41_BULK_SUM32=1, which changes how a sum is rounded and nothing
@@ -17,6 +20,7 @@ Every other arm is a change. Behind each read come tokens of the conversation it
   - where it is over 0.3 from arm 1, arm 2 is over 0.1 from it too: a place that tips by itself.
 An arm with arm 1's bits (KL 0 everywhere) has passed. Exit code: 0 every change passes; 1 one does not; 3 the gate is void, or the reads themselves are in doubt: `direct` has
 other bits, or the windows agree with the yardstick and arm 1 does not."""
+import argparse
 import math
 import sys
 from collections import defaultdict, namedtuple
@@ -27,22 +31,52 @@ Row = namedtuple("Row", "cost entropy top lead rows kl")   # kl[k]: KL(arm k | t
 mean = lambda x: sum(x) / max(1, len(x))
 
 
-def table(paths):
-    """The arms' names, the files' titles, and {((file, its read), position): {arm: Row}}, where every arm is there."""
-    names, titles, at = {}, [], defaultdict(dict)
+def read(paths):
+    """The arms' names, the runs' titles, {((run, its read), position): {arm: Row}}, and what of the runs is not there."""
+    names, titles, at, wanted, through = {}, [], defaultdict(dict), {}, set()
     for path in paths:
         for line in Path(path).read_text().splitlines():
             if line.startswith("# arm "):
                 _, _, i, name = line.split(maxsplit=3)
                 if names.setdefault(int(i), name) != name:
                     raise SystemExit(f"read_gate: arm {i} is '{name}' here and '{names[int(i)]}' before")
+            elif line.startswith("# reads"):
+                wanted[len(titles)] = [int(x) for x in line.split()[2:]]
+            elif line.strip() == "# end":
+                through.add(len(titles))
             elif line.startswith("#"):
                 titles.append(line[1:].split(":")[0].strip())
             elif line.strip():
                 turn, rows, _, j, arm, rep, cost, entropy, top, lead, *kl = line.split()
                 if rep == "0":
                     at[(len(titles), int(turn)), int(j)][int(arm)] = Row(float(cost), float(entropy), int(top), float(lead), int(rows), [float(x) for x in kl])
-    return names, titles, {k: v for k, v in sorted(at.items()) if len(v) == len(names)}
+    missing = []
+    for part, title in enumerate(titles, 1):
+        behind = wanted.get(part)
+        if not behind:
+            missing.append(f"{title}: how many reads it was to have")
+            continue
+        if part not in through:
+            missing.append(f"{title}: its end, the lab did not get there")
+        lack = [(turn, j) for turn, n in enumerate(behind, 1) for j in range(n) if len(at.get(((part, turn), j), ())) != len(names)]
+        if lack:
+            missing.append(f"{title}: a line or more at {len(lack)} of {sum(behind)} tokens, the first behind read {lack[0][0]}, token {lack[0][1]}")
+    return names, titles, dict(sorted(at.items())), missing
+
+
+def table(paths):
+    """The same without the last, and only positions where every arm is there."""
+    names, titles, at, _ = read(paths)
+    return names, titles, {k: v for k, v in at.items() if len(v) == len(names)}
+
+
+def prices(name):
+    """An arm's prices for cold experts reach so far (src/ds41_bulk_plan.hpp, BULK_PRICED): said beside its verdict, what is served may stop earlier."""
+    for x in name.split("+"):
+        if x.startswith("FNX_DS41_BULK_CPU_US="):
+            v = x.split("=")[1].split(":")
+            return f" (its prices for chunks of up to {v[3] if len(v) > 3 else 512} rows)"
+    return ""
 
 
 def between(at, a, b):   # two arms' distance, the same both ways, on the mean
@@ -103,8 +137,11 @@ def reads(title, at, names, windows, rounding, say):
     return False
 
 
-def report(paths, say=print, also=()):
-    names, titles, every = table(paths)
+def report(paths, say=print, also=(), runs=None):
+    names, titles, every, missing = read(paths)
+    if runs is not None and len(titles) != runs:
+        missing.append(f"{len(titles)} runs are there and not {runs}")
+    every = {k: v for k, v in every.items() if len(v) == len(names)}
     if len(names) < 4 or not every:
         raise SystemExit("read_gate: the yardstick, the engine as it is, the same with experts moved, and one more: four arms, and tokens behind their reads")
     if not names[2].startswith("moved"):
@@ -113,6 +150,8 @@ def report(paths, say=print, also=()):
     windows, rounding, direct = find(lambda x: x.startswith("FNX_DS41_BULK_LEAST=")), find(lambda x: x == "FNX_DS41_BULK_SUM32=1"), find(lambda x: x == "direct")
     if rounding is None:
         raise SystemExit("read_gate: no arm FNX_DS41_BULK_SUM32=1. Without a change that can do no harm nobody knows whether these places can tell one that does")
+    if not any(i > 2 and i not in (windows, rounding, direct) for i in names):
+        raise SystemExit("read_gate: no change among the arms, nothing to judge")
     doubt, good, void = False, True, []
     if direct is not None:
         other = sorted({k[0] for k, v in every.items() if v[direct].kl[1]})
@@ -130,12 +169,12 @@ def report(paths, say=print, also=()):
                 continue
             d, wrong = verdict(part, arm)
             if d["same"]:
-                say(f"  {names[arm]}: arm 1's bits: PASSES")
+                say(f"  {names[arm]}{prices(names[arm])}: arm 1's bits: PASSES")
                 continue
             control = arm in (2, rounding)
             if arm == rounding and wrong:
                 void.append(title)
-            say(f"  {names[arm]}: cost {d['cost']:+.4f} +- {d['error']:.4f} nat, {d['times']:.2f} times as far from the yardstick as arm 1, over 0.1 from it at {1e3 * d['over']:.1f} in 1,000, "
+            say(f"  {names[arm]}{prices(names[arm])}: cost {d['cost']:+.4f} +- {d['error']:.4f} nat, {d['times']:.2f} times as far from the yardstick as arm 1, over 0.1 from it at {1e3 * d['over']:.1f} in 1,000, "
                 f"at most {d['worst']:.2f}" + (" (a control: " + ("would pass" if not wrong else "would fail") + ")" if control else ": PASSES" if not wrong else ": FAILS"))
             if not control:
                 good &= not wrong
@@ -143,6 +182,8 @@ def report(paths, say=print, also=()):
                 say(f"    {w}")
             if len(wrong) > 8:
                 say(f"    and {len(wrong) - 8} more")
+    if missing:
+        say("THE GATE IS VOID, no verdict above counts. Not in the table: " + "; ".join(missing))
     if void:
         say(f"THE GATE IS VOID ({' and '.join(void)}): a sum rounded otherwise fails it too. These places tip by themselves; no verdict above counts")
     if also:
@@ -153,11 +194,13 @@ def report(paths, say=print, also=()):
         for part, title in enumerate(titles, 1):
             if here := {k: v for k, v in every.items() if k[0][0] == part}:
                 reads(title, here, names, windows, rounding, say)
-    return 3 if doubt or void else 0 if good else 1
+    return 3 if doubt or void or missing else 0 if good else 1
 
 
 if __name__ == "__main__":
-    at = sys.argv.index("--also") if "--also" in sys.argv else len(sys.argv)
-    if at < 2:
-        raise SystemExit(__doc__)
-    sys.exit(report(sys.argv[1:at], also=sys.argv[at + 1:]))
+    ask = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ask.add_argument("tables", nargs="+")
+    ask.add_argument("--runs", type=int)
+    ask.add_argument("--also", nargs="+", default=[])
+    given = ask.parse_args()
+    sys.exit(report(given.tables, also=given.also, runs=given.runs))

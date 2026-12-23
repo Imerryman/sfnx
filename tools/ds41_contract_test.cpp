@@ -18,6 +18,7 @@
 #include "../src/ds41_prefill_plan.hpp"
 #include "../src/ds41_bulk_plan.hpp"
 #include "../src/ds41_busy.hpp"
+#include "../src/ds41_bulk_flow.hpp"
 #include "../src/ds41_crew.hpp"
 #include "../src/ds41_host_cpus.hpp"
 #include "../src/ds41_prompt_pipeline.hpp"
@@ -27,6 +28,7 @@
 #include "../src/pipe.hpp"
 #include "../src/pipe_sched.hpp"
 #include "../src/gguf_layout.hpp"
+#include "turns_cuts.hpp"
 #include "../src/model.hpp"
 
 #include <algorithm>
@@ -39,11 +41,15 @@
 #include <fstream>
 #include <functional>
 #include <limits>
+#include <random>
 #include <regex>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <sys/wait.h>
 #include <thread>
+#include <utility>
+#include <vector>
 #include <unistd.h>
 
 // fnx's shared names (src/model.hpp) and ds41's overlap (NL, N, ...): ds41's are the test's, fnx's are named
@@ -1097,7 +1103,7 @@ void bulk_plan() {
         setenv("FNX_DS41_BULK_CPU_US", "141,65,22.5,1600", 1);
         const auto longer = with("2048", nullptr, nullptr);
         expect(bulk_prices(longer, 1600).cpu_us(2) == 141 && bulk_prices(longer, 1601).least_us == 0, "for chunks as long as one says");
-        for (const char* v : {"", "1,2", "1,2,3,4", "1,2,3,9000", "1,2,3,", "1,2,3,600x", "1,2,0", "1,2,0,600", "a,b,c", "1,2,3x"}) setenv("FNX_DS41_BULK_CPU_US", v, 1), refuse([&] { with("2048", nullptr, nullptr); });
+        for (const char* v : {"", "1,2", "1,2,3,4", "1,2,3,9000", "1,2,3,", "1,2,3,600x", "1,2,0", "1,2,0,600", "a,b,c", "1,2,3x", "inf,65,22.5", "141,inf,22.5", "141,65,inf", "nan,65,22.5", "141,65,nan"}) setenv("FNX_DS41_BULK_CPU_US", v, 1), refuse([&] { with("2048", nullptr, nullptr); });
         unsetenv("FNX_DS41_BULK_CPU_US");
         for (const char* v : {"-1", "8", "16", "31"}) setenv("FNX_DS41_BULK_QUICK", v, 1), refuse([&] { with("2048", nullptr, nullptr); });
         setenv("FNX_DS41_BULK_QUICK", "7", 1), expect(with("2048", nullptr, nullptr).quick == 7, "all three");
@@ -1153,6 +1159,144 @@ void busy_log() {
             expect(is(r.compute, n[0] / all) && is(r.cpu, n[1] / all) && is(r.draft, n[2] / all) && is(r.other, n[3] / all) && is(r.still, n[4] / all), "random days");
         }
     }
+}
+
+// A bulk read's order of things with cards that only look whether it is kept (ds41_bulk_flow.hpp): a table's rows are whole when a stage gets them, a hand is written again
+// only when both stages are through with it, a chunk never overtakes the one before it in the first stage, the second has them in order, and the caller hears of every
+// chunk that is through while the next one is on its way. Then reads that stop between chunks, and whoever may fail.
+struct FlowCards {
+    static constexpr int LAYERS = 5, ROWS = 64;   // the layers 1 and 3 fetch the tables 0 and 1
+    const int n, ways, hands;
+    const bool late;
+    std::vector<int> rows, ends;
+    std::vector<std::vector<float>> emb, ple;     // [hand]
+    std::vector<std::atomic<int>> layers, first_done, second_done;   // [chunk]
+    std::atomic<int> told{0}, wrong{0};
+    int reports = 0, throw_at = -1;               // (throw_at: the chunk where the one named by `fails` does)
+    std::string fails;
+    BulkWork work;
+    FlowCards(int n_, int ways_, bool late_, uint32_t seed)
+        : n(n_), ways(ways_), hands(ways_ + 1), late(late_), emb(size_t(hands), std::vector<float>(ROWS, -1)), ple(size_t(hands), std::vector<float>(2 * ROWS, -1)), layers(size_t(n_)),
+          first_done(size_t(n_)), second_done(size_t(n_)) {
+        std::mt19937 rng(seed);
+        for (int c = 0; c < n; ++c) rows.push_back(10 + int(rng() % 90)), ends.push_back((c ? ends.back() : 0) + rows.back());
+        const auto nap = [seed](int c, int what) { if (const auto t = (seed * 31u + uint32_t(c) * 17u + uint32_t(what) * 7u) % 5; t > 1) std::this_thread::sleep_for(std::chrono::microseconds(60 * t)); };
+        const auto look = [this](bool ok) { if (!ok) ++wrong; };
+        const auto may_fail = [this](const char* who, int c) { if (fails == who && c == throw_at) throw std::runtime_error(who); };
+        const auto write = [nap](float* to, float v, int c, int what) {   // half of it, a pause, the rest
+            std::fill(to, to + ROWS / 2, v), nap(c, what), std::fill(to + ROWS / 2, to + ROWS, v);
+        };
+        const auto all = [](const float* from, float v) { return std::all_of(from, from + ROWS, [&](float x) { return x == v; }); };
+        work.free = [=](int c) { may_fail("free", c), look(second_done[size_t(c - hands)] && first_done[size_t(c - hands)]); };
+        work.embed = [=](int c) { may_fail("embed", c), write(emb[size_t(c % hands)].data(), float(c), c, 1); };
+        work.engram = [=](int c, int e) { may_fail("engram", c), write(ple[size_t(c % hands)].data() + e * ROWS, float(100 * c + e), c, 2 + e); };
+        work.first = [=](int way, int c) {
+            look(way == c % ways && all(emb[size_t(c % hands)].data(), float(c)));
+            for (int l = 0; l < LAYERS; ++l) {
+                if (l == 2) may_fail("first", c);
+                if (ways > 1) flow->before(c, l), look(!c || layers[size_t(c) - 1] > l);
+                if (l & 1) look(all(flow->table(c, l / 2, ple[size_t(c % hands)].data() + l / 2 * ROWS), float(100 * c + l / 2)));
+                nap(c, 5 + l), layers[size_t(c)] = l + 1;
+                flow->rows_in(c, l);
+            }
+            first_done[size_t(c)] = 1;
+        };
+        work.second = [=](int c) {
+            may_fail("second", c);
+            look(first_done[size_t(c)] && (!c || second_done[size_t(c) - 1]) && all(emb[size_t(c % hands)].data(), float(c)));
+            for (int ms = 0; c && told < ends[size_t(c) - 1] && fails.empty(); ++ms) {   // it is not through before the caller has been told of the one before it
+                if (ms == 3000) { look(false); break; }
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+            nap(c, 11), second_done[size_t(c)] = 1;
+        };
+        work.through = [=](int r) {
+            may_fail("through", reports);
+            look(reports < n - 1 && r == ends[size_t(reports)]), ++reports, told = r;
+        };
+    }
+    BulkFlow* flow = nullptr;
+};
+void bulk_flow() {
+    const auto expect = [](bool ok, const char* what) { ++checks; if (!ok) failed(what); };
+    const auto run = [](FlowCards& cards, std::string* why = nullptr, int no_thread = -1) {   // how many chunks; why: what failed
+        BulkFlow flow(cards.rows, cards.ways, cards.hands, 2, cards.late);
+        cards.flow = &flow;
+        if (no_thread >= 0)
+            flow.thread = [no_thread](std::function<void()> f) mutable {
+                if (!no_thread--) throw std::runtime_error("no thread");
+                return std::thread(std::move(f));
+            };
+        const int n = flow.run(cards.work);
+        if (why && flow.failed()) try { std::rethrow_exception(flow.failed()); } catch (const std::exception& e) { *why = e.what(); }
+        else if (flow.failed()) ++cards.wrong;
+        if (why && flow.beside_failed) *why += "beside";
+        return n;
+    };
+    uint32_t seed = 0;
+    for (const int ways : {1, 2})
+        for (const bool late : {false, true})
+            for (int n = 1; n <= 6; ++n) {
+                for (int round = 0; round < 6; ++round) {
+                    FlowCards cards(n, ways, late, ++seed);
+                    expect(run(cards) == n && !cards.wrong && cards.reports == n - 1, "a bulk read's order, and a word after every chunk but the last");
+                    if (cards.wrong) return;   // (one is enough: each that waits for a word in vain takes seconds)
+                }
+                for (int stop = 1; stop < n; ++stop) {   // it is asked twice a chunk: whether to go on, and before that whether to look the next one's rows up
+                    FlowCards cards(n, ways, late, ++seed);
+                    int asked = 0;
+                    cards.work.go_on = [&] { return ++asked != 2 * stop; };
+                    // (its last chunk may have been told of while it was still to go on)
+                    expect(run(cards) == stop && !cards.wrong && (cards.reports == stop - 1 || cards.reports == stop), "a bulk read stopped between two chunks");
+                }
+                {   // others at the cards meanwhile; and when they fail the read is finished first
+                    FlowCards cards(n, ways, late, ++seed);
+                    int turns = 0;
+                    std::string why;
+                    cards.work.beside = [&] { if (++turns == 3) throw std::runtime_error("theirs"); return turns & 1; };
+                    expect(run(cards, &why) == n && !cards.wrong && why == (turns >= 3 ? "beside" : ""), "what runs beside a read");
+                }
+                for (const char* who : {"free", "embed", "engram", "first", "second", "through"})
+                    for (int at = 0; at < n; ++at) {
+                        if (!std::strcmp(who, "free") && at < ways + 1) continue;
+                        if (!std::strcmp(who, "through") && at == n - 1) continue;
+                        FlowCards cards(n, ways, late, ++seed);
+                        cards.fails = who, cards.throw_at = at;
+                        std::string why;
+                        run(cards, &why);
+                        // (of a chunk's progress more than one may be told at once when nobody waits for it)
+                        expect(why == who || (!std::strcmp(who, "through") && why.empty()), "a bulk read that failed says who did");
+                    }
+                for (int k = 0; k < ways + 2; ++k) {
+                    FlowCards cards(n, ways, late, ++seed);
+                    cards.fails = "nobody";
+                    std::string why;
+                    run(cards, &why, k);
+                    expect(why == "no thread", "a thread that cannot start ends the read, and the others with it");
+                }
+            }
+    for (const auto& w : std::vector<std::pair<int, int>>{{0, 1}, {1, 1}, {2, 2}}) {
+        bool refused = false;
+        try { BulkFlow bad({5}, w.first, w.second, 2, false); } catch (const std::logic_error&) { refused = true; }
+        expect(refused, "a bulk read without a hand to spare");
+    }
+}
+
+// The lab's list of reads: what it says, and what must not pass for a run that has measured something
+void turns_lists() {
+    const auto expect = [](bool ok, const char* what) { ++checks; if (!ok) failed(what); };
+    const auto of = [](const char* text, size_t tokens, bool judged = true) { std::istringstream in(text); return turns_cuts(in, tokens, 32, judged); };
+    const auto refused = [&](const char* text, size_t tokens, const char* why, bool judged = true) {
+        try { of(text, tokens, judged); } catch (const std::runtime_error& e) { return std::strstr(e.what(), why) != nullptr; }
+        return false;
+    };
+    const auto c = of("0 100\n150 300\n340 480\n", 500);
+    expect(c.reads == std::vector<std::pair<int, int>>{{0, 100}, {150, 300}, {340, 480}} && c.behind == std::vector<int>{32, 19}, "a list of reads, and what is known behind each");
+    expect(refused("", 500, "there is none") && refused("0 100\n", 500, "a turn behind the first read is missing"), "a list without a turn");
+    expect(refused("0 100\n150 499\n", 500, "nothing to hold an answer to") && of("0 100\n150 499\n", 500, false).behind == std::vector<int>{0}, "a read with nothing behind it");
+    expect(refused("0 100\n150 500\n", 500, "reads to 500 of 500") && refused("0 100\n150 150\n", 500, "reads to 150"), "a read past the text, or of nothing");
+    expect(refused("5 100\n150 200\n", 500, "begins at 0") && refused("0 100\n100 200\n", 500, "before the read above"), "reads out of order");
+    expect(refused("0 100\n150 x\n", 500, "not two numbers") && refused("0 100\n150 200\n300", 500, "not two numbers") && refused("0 100\nx 200\n", 500, "not two numbers"), "a line that is none");
 }
 
 // The thread beside a bulk read: every job once, whether it watched or slept; a failure comes out of the join, and the next job runs
@@ -1365,17 +1509,12 @@ void test_prompt_width() {
     errand();
     copy_lists();
     served_profile();
+    bulk_flow();
+    turns_lists();
     host_threads();
     busy_log();
-    const auto holder = [](int card, int lead, const std::vector<int>& drafters) {
-        const auto has = [&](int c) { return std::find(drafters.begin(), drafters.end(), c) != drafters.end(); };
-        return state_holder(card, lead, has(card), has(lead));
-    };
-    expect(holder(2, 0, {0}) == 0 && holder(0, 0, {0}) == 0 && holder(1, 0, {1}) == 1 && holder(2, 0, {1}) == 0 && holder(4, 4, {4}) == 4 && holder(5, 4, {0}) == 4 &&
-               holder(3, 0, {}) == 0, "a saved lane's rows of the draft go with the drafter's card");
-    for (int c = 4; c < 8; ++c)
-        expect(holder(c, 4, {4, 5, 6, 7}) == 4 && holder(c - 4, 0, {4, 5, 6, 7}) == 0, "a draft split over a stage is saved once, from the stage's first card");
-    expect(holder(4, 4, {4, 5}) == 4 && holder(5, 4, {4, 5}) == 4, "a draft split over two cards is saved once");
+    expect(state_holder(2, 0, 0) == 0 && state_holder(0, 0, 0) == 0 && state_holder(1, 0, 1) == 1 && state_holder(2, 0, 1) == 0 && state_holder(4, 4, 4) == 4 && state_holder(5, 4, 0) == 4 &&
+               state_holder(3, 0, -1) == 0, "a saved lane's rows of the draft go with the drafter's card");
     ff_split_refined();
     for (auto value : {"0", "1", "17", "31", "33", "64", "-1", "32x", ""}) {
         setenv(key, value, 1);
@@ -2055,15 +2194,6 @@ void test_eight(const Layout& main, const Layout& eg, const Layout& draft) {
         expect(p.stages[1].card0 == 4 && p.stages[1].lo == cut && p.stages[1].hi == 40, "4+4 head stage");
         if (!mixed) test_device_staging(p, main);
         reserve_eight(p, d);
-        {
-            const auto parts = load_plan(p, main, 4096, 6, {}, -1, 0, DeviceStaging::keep, {}, scratch);
-            size_t kept = 0;
-            for (int k = 0; k < 8; ++k) {
-                kept += parts.draft.reserve(k);
-                expect(parts.model.cards[k].usable + parts.draft.reserve(k) == p.cards[k].usable && (parts.draft.reserve(k) > 0) == (k >= 4), "four parts, a head card each");
-            }
-            expect(parts.draft.parts.size() == 4 && kept < 9926905256ull && parts.model.cards[7].fb1 == FFB, "which take no more than one card's draft");
-        }
         const auto load = load_plan(p, main, 4096, 6, {{cut-1,383},{cut,383}}, owner, scratch);
         const auto& q = load.model;
         expect(load.draft.tap_card == 4 && load.draft.owner == owner && load.draft.reserve() == 9926905256ull &&
@@ -2186,23 +2316,6 @@ void test_draft_placement(Plan p, const Layout& main, const Plan& no_draft) {
             refuses([] { pool_positions(4096, 6); }, "FNX_DS41_POOL_POSITIONS");
         }
         unsetenv("FNX_DS41_POOL_POSITIONS");
-    }
-    {   // FNX_DS41_DRAFT_SPLIT: a part of the draft on every card of the last stage
-        const size_t head = size_t(VOCAB) * N / 32 * 34;
-        expect(dspark_part_weights(DsPart{}) + 2 * head == p.dspark_device_weights, "all of the draft but the trunk's head and embedding");
-        const size_t buffers = 90000000;
-        const auto load = load_plan(p, main, 4096, 6, {}, -1, 0, DeviceStaging::keep, {}, buffers);
-        const auto& d = load.draft;
-        expect(d.split() && d.enabled() && d.owner == 4 && d.tap_card == 4 && d.parts.size() == 2 && d.buffers == buffers, "two parts from the head stage's first card on");
-        expect(d.parts[0].g1 == d.parts[1].g0 && d.parts[1].g1 == NGRP && d.parts[0].f1 == d.parts[1].f0 && d.parts[1].f1 == FFB && d.parts[0].v1 == d.parts[1].v0 && d.parts[1].v1 == VOCAB,
-               "the parts are the whole");
-        expect(d.weights == dspark_part_weights(d.parts[0]) + dspark_part_weights(d.parts[1]) && d.weights < p.dspark_device_weights, "their weights, without a second head and embedding");
-        for (int k = 0; k < 6; ++k) {
-            const size_t keeps = k < 4 ? 0 : dspark_part_weights(d.parts[size_t(k - 4)]) + buffers + DS_PART_MARGIN;
-            expect(d.reserve(k) == keeps && load.model.cards[k].usable == p.cards[k].usable - keeps && load.memory[k].total() <= load.model.cards[k].usable, "each card keeps its part's room");
-        }
-        expect(load.model.stages[0].resident == off.model.stages[0].resident && load.model.cards[5].fb1 == FFB && load.model.cards[4].fb1 == load.model.cards[5].fb0, "the first stage's experts are as without");
-        refuses([&] { load_plan(p, main, 4096, 6, {}, -1, 0, DeviceStaging::keep, {}, size_t(40) << 30); }, "a DSpark part exceeds");
     }
     for (const char* setting : {"0", "1", "2", "3", "4", "5"}) {
         const int owner = dspark_owner(setting, true, 6, 4);

@@ -101,6 +101,7 @@ struct CachedConv {
 // another
 struct ConvCache {
     std::vector<CachedConv> parked;
+    std::vector<CachedConv*> live;   // what its sessions have on their lanes: those checkpoints take of the budget as well
     long clock = 0, evictions = 0;
     size_t budget = 0;   // bytes of host memory for parked conversations and checkpoints
 };
@@ -113,6 +114,9 @@ public:
     // turn: the token that opens a message (checkpoints at message boundaries); cache_bytes: the host memory budget of
     // checkpoints and parked conversations
     Session(Engine& e, int K, int lookup_k, std::vector<int> eos, int turn = 248045, size_t cache_bytes = 0, int lane = 0);
+    ~Session();
+    Session(const Session&) = delete;   // (the cache knows where live_ is)
+    Session& operator=(const Session&) = delete;
     int lane() const { return lane_; }
     // the prompt (at least one token): every token but the last is read, starting from the longest usable cached state
     // (the live sequence when the prompt extends it, else a checkpoint at a message boundary, of the live sequence or

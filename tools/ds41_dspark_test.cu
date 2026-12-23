@@ -17,11 +17,9 @@
 //   Printed: a pass's time at each lane count.
 // Part 3 (--dump, written by bin/ds41_ref --draft --dump-draft from the trunk's own run): six rounds' real taps; the
 // card's drafts against the acceptance run's F32 drafts, equal wherever that run's top-2 gap is wide.
-// --split D,D[,D,D]: only the draft split over these cards (src/ds41_stage_draft.*) against one card's (the first of them), and both timed.
 // Each bar is stated where it is checked, from the numerics. Exit 0 when every check passes.
 #include "../src/ds41_dspark.hpp"
 #include "../src/ds41_block.hpp"
-#include "../src/ds41_stage_draft.hpp"
 #include "../src/gguf.hpp"
 #pragma nv_diag_suppress 550   // ds41_ref.hpp's round_grid sets a code it never reads (its (void) quiets g++, not nvcc)
 #include "../src/ds41_ref.hpp"
@@ -1420,217 +1418,6 @@ void part3(const std::string& path, const K::DsparkW& gw, const P::Weights& w, C
                 total, prefix, total, wide);
 }
 
-// The draft split over cards: six lanes seeded alike on one card and on every part, then the same requests of both. The parts' sums round otherwise than
-// one card's, so a pass may leave its tokens: no more often and no farther than one card leaves its own for an ulp in the taps. Only the first such place of
-// a block says anything (the ones after it follow another token). Then a pass's time.
-void test_split(const fnx::Gguf& ds, const fnx::Gguf& main, const std::vector<int>& devices) {
-    const int n = (int) devices.size();
-    cu(cudaSetDevice(devices[0]), "device");
-    cudaStream_t st;
-    cu(cudaStreamCreate(&st), "stream");
-    A::init();
-    const K::DsparkDev whole(ds, main, false, true);
-    std::vector<K::DsStageSource::Card> cards;
-    for (int i = 0; i < n; ++i) {
-        cu(cudaSetDevice(devices[(size_t) i]), "device");
-        cudaStream_t own;
-        cu(cudaStreamCreateWithFlags(&own, cudaStreamNonBlocking), "stream");
-        A::init();
-        cards.push_back({devices[(size_t) i], own, K::DsPart::even(i, n, VOCAB * i / n, VOCAB * (i + 1) / n), nullptr});
-    }
-    K::DsStageSource split(ds, main, cards, K::DS_LANES, true);
-    for (int i = 0; i < n; ++i) {
-        const auto& p = cards[(size_t) i].part;
-        const size_t head = (size_t) (p.v1 - p.v0) * N / 32 * 34;   // (here a part loads its rows of the head itself)
-        check(split.weight_bytes(i) == K::dspark_part_weights(p) + head, "a part's weights take what the plan counts");
-        check(split.buffer_bytes(i) == K::DsStageSource::buffers_for(K::DS_LANES, n), "and its buffers");
-    }
-    cu(cudaSetDevice(devices[0]), "device");
-    Card c;
-    Card near;   // one card too, from taps an ulp away
-    K::DsBlockSource one(whole.w, devices[0], K::DS_LANES, st);
-    std::vector<Lane> lanes = {{3, 0}, {126, 0}, {127, 0}, {128, 0}, {700, 0}, {131000, 0}};
-    std::printf("the draft over %d cards: %.2f GB of weights on the first, %.0f MB of buffers (one card: %.2f GB)\n", n, split.weight_bytes(0) / 1e9, split.buffer_bytes(0) / 1e6, whole.bytes / 1e9);
-    for (int l = 0; l < K::DS_LANES; ++l) {
-        for (int p = std::max(0, lanes[(size_t) l].pos - 127); p <= lanes[(size_t) l].pos;) {
-            const int T = std::min(K::DS_SEED_ROWS, lanes[(size_t) l].pos - p + 1);
-            std::vector<K::DsSeedRow> rows;
-            std::vector<float> taps;
-            for (int t = 0; t < T; ++t) {
-                rows.push_back({l, p + t});
-                Rng r(1000003ull * (uint64_t) l + (uint64_t) (p + t));
-                for (int k = 0; k < K::DS_TAP_W; ++k) taps.push_back(r.normal(1.0f));
-            }
-            auto fill = [&](float* t, K::DsSeedRow* s) {
-                cu(cudaMemcpy(t, taps.data(), taps.size() * 4, cudaMemcpyHostToDevice), "taps");
-                cu(cudaMemcpy(s, rows.data(), rows.size() * sizeof(rows[0]), cudaMemcpyHostToDevice), "seed rows");
-                cu(cudaStreamSynchronize(0), "both in place");   // (the parts' streams do not wait for the default one)
-            };
-            cu(cudaSetDevice(devices[0]), "device");
-            fill(c.taps.p, c.seed_rows.p);
-            K::dspark_seed(whole.w, c.lanes.p, c.seed_rows.p, T, c.taps.p, c.s, st);
-            fill(one.taps, one.seed_rows);
-            one.seed(T);
-            const auto exact = taps;
-            for (size_t k = 0; k < taps.size(); k += 2) taps[k] = std::nextafter(taps[k], 1e9f);
-            fill(near.taps.p, near.seed_rows.p);
-            K::dspark_seed(whole.w, near.lanes.p, near.seed_rows.p, T, near.taps.p, near.s, st);
-            taps = exact;
-            cu(cudaStreamSynchronize(st), "seed");
-            for (int i = 0; i < n; ++i) {
-                cu(cudaSetDevice(devices[(size_t) i]), "device");
-                auto& s = split.seeds(i);
-                fill(s.taps, s.seed_rows);
-                s.seed_from_trunk(T, s.taps, s.seed_rows);
-                cu(cudaStreamSynchronize(cards[(size_t) i].stream), "seed");
-            }
-            p += T;
-        }
-    }
-    auto ring = [&](int i, int lane) {
-        const auto [p, bytes] = split.seeds(i).lane_state(lane);
-        std::vector<char> v(bytes);
-        cu(cudaMemcpy(v.data(), p, bytes, cudaMemcpyDeviceToHost), "ring");
-        return v;
-    };
-    for (int l = 0; l < K::DS_LANES; ++l) {
-        for (int i = 1; i < n; ++i) check(ring(i, l) == ring(0, l), "every card's rings are the same bytes");
-        cu(cudaSetDevice(devices[0]), "device");
-        const auto [p, bytes] = one.lane_state(l);
-        std::vector<char> v(bytes);
-        cu(cudaMemcpy(v.data(), p, bytes, cudaMemcpyDeviceToHost), "ring");
-        check(v == ring(0, l), "and one card's");
-    }
-    std::vector<int> use;   // the lanes of the pass at hand
-    // The parts' sums are rounded in another order, and every layer rounds its input to 8 bits again: a value on the edge of a step falls the other way,
-    // some more in the layers behind, and with them two experts or two tokens that are nearly level. How far that goes from an ulp is what `near` shows,
-    // and the split draft may go no farther. A part with a wrong weight would: its rows are off with one card's experts, too.
-    // The first expert a pass took for one of one card's: how far apart the two are for one card's router, which the pass is run again for. Nothing but rounding
-    // is different before that, so it can only be next to nothing.
-    const auto keys_apart = [&](size_t b, size_t row, const std::array<int, TK>& got, const std::array<int, TK>& want) {
-        const int L = (int) use.size();
-        K::dspark_rows(whole.w, c.lanes.p, c.reqs.p, L, c.s, st);
-        for (int k = 0; k <= (int) b; ++k) K::dspark_attention(whole.w, k, L, c.s, st), K::dspark_ffn(whole.w, k, L, c.s, st);
-        cu(cudaStreamSynchronize(st), "a pass as far as a router");
-        std::vector<float> lg((size_t) K::DS_NEXP);
-        cu(cudaMemcpy(lg.data(), c.s.rlogits + row * K::DS_NEXP, lg.size() * 4, cudaMemcpyDeviceToHost), "a router's logits");
-        const auto* bias = reinterpret_cast<const float*>(ds.t("blk." + std::to_string(b) + ".exp_probs_b.bias").data);
-        const auto key = [&](int e) { return std::sqrt(lg[(size_t) e] > 20 ? (double) lg[(size_t) e] : std::log1p(std::exp((double) lg[(size_t) e]))) + bias[e]; };
-        double lost = 1e9, came = -1e9;
-        for (int e : want)
-            if (std::find(got.begin(), got.end(), e) == got.end()) lost = std::min(lost, key(e));
-        for (int e : got)
-            if (std::find(want.begin(), want.end(), e) == want.end()) came = std::max(came, key(e));
-        return lost - came;
-    };
-    struct Apart {
-        const char* who;
-        int passes = 0, tipped = 0, other = 0, bare = 0;   // lanes' passes; with another expert somewhere; with another token; with another token and no other expert, not a tie
-        std::vector<double> level;                         // how far apart the first two experts were that changed places (keys_apart)
-        double far = 0, conf = 0;                          // where all experts are alike: a row's h from one card's, of its length, at most; the confidences
-        std::vector<double> rows;                          // the same of every such row
-        std::string farthest;
-        std::vector<double> below;                         // how far below one card's best the first other token is
-        void add(const Out& got, const Out& want, size_t lane, int round, const std::function<double(size_t, size_t, const std::array<int, TK>&, const std::array<int, TK>&)>& keys_apart) {
-            ++passes;
-            bool same = true;
-            std::string first;
-            for (size_t b = 0; b < (size_t) NB; ++b)
-                for (size_t row = lane * BLK; row < (lane + 1) * BLK; ++row) {
-                    std::array<int, TK> x, y;
-                    std::copy_n(got.topi.begin() + long((b * K::DS_ROWS + row) * TK), TK, x.begin()), std::copy_n(want.topi.begin() + long((b * K::DS_ROWS + row) * TK), TK, y.begin());
-                    std::sort(x.begin(), x.end()), std::sort(y.begin(), y.end());
-                    if (!same || x == y) continue;
-                    same = false, level.push_back(keys_apart(b, row, x, y));
-                    char text[96];
-                    std::snprintf(text, sizeof text, "block %zu row %zu took another expert, %.1e of a key from its own", b, row - lane * BLK, level.back());
-                    first = text;
-                }
-            tipped += !same;
-            for (size_t row = lane * BLK; same && row < (lane + 1) * BLK; ++row) {
-                double d = 0, n = 0;
-                for (size_t k = row * N; k < (row + 1) * N; ++k) d += (double(got.h[k]) - want.h[k]) * (double(got.h[k]) - want.h[k]), n += double(want.h[k]) * want.h[k];
-                rows.push_back(std::sqrt(d / n));
-                if (rows.back() > far) far = rows.back(), farthest = "round " + std::to_string(round) + " lane " + std::to_string(lane) + " row " + std::to_string(row - lane * BLK);
-            }
-            for (size_t row = lane * BLK; row < (lane + 1) * BLK; ++row) {
-                if (got.drafts[row] != want.drafts[row]) {
-                    const double gap = double(want.logits[row * VOCAB + (size_t) want.drafts[row]]) - want.logits[row * VOCAB + (size_t) got.drafts[row]];
-                    ++other, below.push_back(gap), bare += same && gap > 0.05;
-                    if (gap > 1) std::printf("  %s: round %d lane %zu place %zu, a token %.2f below its best: %s\n", who, round, lane, row - lane * BLK, gap, same ? "with the same experts" : first.c_str());
-                    return;
-                }
-                if (same) conf = std::max(conf, std::fabs((double) fnx::block_acceptance(got.conf[row]) - (double) fnx::block_acceptance(want.conf[row])));
-            }
-        }
-        void print() {
-            std::sort(below.begin(), below.end()), std::sort(rows.begin(), rows.end()), std::sort(level.begin(), level.end());
-            const auto at = [](const std::vector<double>& v, double q) { return v.empty() ? 0. : v[std::min(v.size() - 1, size_t(double(v.size()) * q))]; };
-            std::printf("  %-28s of %d lanes' passes %d have another expert somewhere (the first %.1e, %.1e of a key from its own: half of them, all), %d another token (half of them %.2f below its best, at most %.2f), %d of those with the same experts and no tie; "
-                        "with the same experts h apart by %.1e, %.1e, %.1e of its length (half of the rows, 90%%, all: %s), confidences by %.1e\n",
-                        who, passes, tipped, at(level, .5), at(level, 1), other, at(below, .5), at(below, 1), bare, at(rows, .5), at(rows, .9), far, farthest.c_str(), conf);
-        }
-    } parts{"the split draft:"}, ulp{"one card, taps an ulp away:"};
-    const auto left = [&](int i, int L, const std::vector<fnx::BlockDraft>& got) {   // a pass's Out as part i has it (the logits are one card's to say)
-        const auto& s = split.scratch(i);
-        Out o;
-        cu(cudaSetDevice(devices[(size_t) i]), "device");
-        o.topi.resize((size_t) NB * K::DS_ROWS * TK), o.h.resize((size_t) L * BLK * N), o.conf.resize((size_t) L * BLK);
-        cu(cudaMemcpy(o.topi.data(), s.topi, o.topi.size() * 4, cudaMemcpyDeviceToHost), "picks");
-        cu(cudaMemcpy(o.h.data(), s.h, o.h.size() * 4, cudaMemcpyDeviceToHost), "h");
-        cu(cudaMemcpy(o.conf.data(), split.confidences(i), o.conf.size() * 4, cudaMemcpyDeviceToHost), "confidences");
-        for (const auto& lane : got)
-            for (const auto& p : lane) o.drafts.push_back(p.token);
-        cu(cudaSetDevice(devices[0]), "device");
-        return o;
-    };
-    Rng rng(77);
-    for (int round = 0; round < 96; ++round) {
-        for (auto& l : lanes) l.anchor = rng.below(VOCAB);
-        const int L = std::array<int, 4>{1, 2, 3, 6}[(size_t) round % 4];
-        use.clear();
-        std::vector<fnx::BlockRequest> rq;
-        for (int k = 0; k < L; ++k) {
-            const int l = (round + k * 5) % K::DS_LANES;
-            use.push_back(l);
-            rq.push_back({l, lanes[(size_t) l].pos, lanes[(size_t) l].anchor});
-        }
-        cu(cudaSetDevice(devices[0]), "device");
-        card_pass(whole.w, c, lanes, use, st), card_pass(whole.w, near, lanes, use, st);
-        const Out want = pass_out(c, L), close = pass_out(near, L);
-        const auto got = split.draft(rq);
-        const Out first = left(0, L, got);
-        for (int i = 1; i < n; ++i) {
-            const Out o = left(i, L, got);
-            check(o.topi == first.topi && o.h == first.h && o.conf == first.conf, "every card has the same picks, h and confidences");
-        }
-        for (size_t k = 0; k < (size_t) L; ++k) parts.add(first, want, k, round, keys_apart), ulp.add(close, want, k, round, keys_apart);
-    }
-    ulp.print(), parts.print();
-    check(parts.level.empty() || parts.level.back() <= 3 * std::max(.003, ulp.level.empty() ? 0. : ulp.level.back()), "experts change places that were as good as level");
-    check(parts.far <= 3 * std::max(1e-4, ulp.far), "with the same experts the rows are as near as an ulp leaves them");
-    // (288 passes: chance alone moves such a count by up to 7)
-    check(parts.tipped <= 1.5 * ulp.tipped + 14, "experts tip no more often than from an ulp");
-    check(parts.other <= 1.5 * ulp.other + 14, "nor tokens");
-    auto time = [&](fnx::BlockSource& s, int L) {
-        std::vector<fnx::BlockRequest> rq;
-        for (int l = 0; l < L; ++l) rq.push_back({l, lanes[(size_t) l].pos, lanes[(size_t) l].anchor});
-        s.draft(rq);
-        std::vector<double> ms;
-        for (int k = 0; k < 60; ++k) {
-            const auto t0 = std::chrono::steady_clock::now();
-            s.draft(rq);
-            ms.push_back(std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
-        }
-        std::sort(ms.begin(), ms.end());
-        return std::array<double, 2>{ms[30], ms[54]};
-    };
-    for (int L : {1, 2, 3, 6}) {
-        const auto a = time(one, L), b = time(split, L);
-        std::printf("  %d lanes: one card %.2f ms (90%%: %.2f), split %.2f (%.2f)\n", L, a[0], a[1], b[0], b[1]);
-    }
-}
-
 // A CUDA call that never comes back would keep the cards from everybody: the process ends by itself then.
 void ends_within(unsigned seconds) {
     std::signal(SIGALRM, [](int) {
@@ -1656,22 +1443,12 @@ int main(int argc, char** argv) {
         }
         std::string models = std::getenv("DS41_MODELS") ? std::getenv("DS41_MODELS") : "/mnt/qwen-test/maya-models-2026-12-15", dump;
         bool no_model = false;
-        std::vector<int> split;
         for (int i = 1; i < argc; ++i) {
             const std::string a = argv[i];
             if (a == "--models" && i + 1 < argc) models = argv[++i];
             else if (a == "--dump" && i + 1 < argc) dump = argv[++i];
             else if (a == "--no-model") no_model = true;
-            else if (a == "--split" && i + 1 < argc)
-                for (const char* p = argv[++i]; *p; p += *p == ',') split.push_back((int) std::strtol(p, const_cast<char**>(&p), 10));
-            else throw std::runtime_error("usage: ds41_dspark_test [--models DIR] [--dump FILE] [--no-model] | --split D,D[,D,D] | --placement OWNER HEAD");
-        }
-        const std::string shard1 = models + "/DeepSeek-1214-UD-Q4_K_XL/UD-Q4_K_XL/DeepSeek-V4.1-Flash-1214-UD-Q4_K_XL-00001-of-00009.gguf";
-        const std::string dsp = models + "/DeepSeek-1214-DSpark/dspark/dspark-DeepSeek-V4.1-Flash-1214-BF16.gguf";
-        if (!split.empty()) {
-            test_split(fnx::Gguf(std::vector<std::string>{dsp}), fnx::Gguf(fnx::split_shards_present(shard1)), split);
-            std::printf("ds41_dspark_test split: %d checks, %d failed\n", checks, fails);
-            return fails != 0;
+            else throw std::runtime_error("usage: ds41_dspark_test [--models DIR] [--dump FILE] [--no-model] | --placement OWNER HEAD");
         }
         cudaDeviceProp prop{};
         cu(cudaGetDeviceProperties(&prop, 0), "device");
@@ -1687,6 +1464,8 @@ int main(int argc, char** argv) {
         test_attention(st);
         test_chain(st);
         if (!no_model) {
+            const std::string shard1 = models + "/DeepSeek-1214-UD-Q4_K_XL/UD-Q4_K_XL/DeepSeek-V4.1-Flash-1214-UD-Q4_K_XL-00001-of-00009.gguf";
+            const std::string dsp = models + "/DeepSeek-1214-DSpark/dspark/dspark-DeepSeek-V4.1-Flash-1214-BF16.gguf";
             const fnx::Gguf main(fnx::split_shards_present(shard1));
             const fnx::Gguf ds(std::vector<std::string>{dsp});
             auto tl = std::chrono::steady_clock::now();
