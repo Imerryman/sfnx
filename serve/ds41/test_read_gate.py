@@ -7,13 +7,14 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from read_gate import report
+from reply_cuts import END, REPLY, reply_cuts
 
 ARMS = ("FNX_DS41_BULK_COPY=2", "-", "moved", "direct", "FNX_DS41_BULK_LEAST=4096", "FNX_DS41_BULK_SUM32=1", "FNX_DS41_BULK_X=1")
 YARD, SET, MOVED, DIRECT, WINDOWS, ROUNDING, CHANGE = range(7)
 
 
 class ReadGate(unittest.TestCase):
-    def verdict(self, change=lambda t, j, cost, kl: None, rows=190, reads=30, arms=ARMS):
+    def verdict(self, change=lambda t, j, cost, kl: None, rows=190, reads=30, arms=ARMS, also=None):
         """A table where every answer is as good as the next, but for what `change(turn, j, costs, kl)` makes of a position: kl[a][b] is KL(a | b)."""
         rng, said, n = random.Random(5), [], len(arms)
         lines = ["# made up: a title", *(f"# arm {i} {name}" for i, name in enumerate(arms))]
@@ -27,9 +28,16 @@ class ReadGate(unittest.TestCase):
                 change(turn, j, cost, kl)
                 for i in range(n):
                     lines.append(f"{turn} {rows} 1000 {j} {i} 0 {cost[i]:.6f} 0.5 7 1.0 " + " ".join(f"{kl[k][i]:.4e}" for k in range(n)))
+        text = "\n".join(lines) + "\n"
+        if also == "made":
+            return text
         with tempfile.TemporaryDirectory() as d:
-            (path := Path(d) / "t").write_text("\n".join(lines) + "\n")
-            rc = report([path], said.append)
+            (path := Path(d) / "t").write_text(text)
+            rest = []
+            if also:
+                rest = [Path(d) / "u"]
+                rest[0].write_text(also)
+            rc = report([path], said.append, rest)
         return rc, "\n".join(said)
 
     def test_a_change_as_good_as_the_engine_with_experts_elsewhere(self):
@@ -90,6 +98,22 @@ class ReadGate(unittest.TestCase):
         rc, said = self.verdict(odd)
         self.assertTrue(rc == 0 and "agrees with arm 1, the yardstick stands alone" in said, said)
 
+    def test_places_that_tip_by_themselves(self):
+        def tips(t, j, cost, kl):   # any two arms far apart, one that only rounds otherwise as well
+            for a in range(7):
+                for b in range(7):
+                    if a != b and {a, b} != {SET, DIRECT} and (t + j + a * b) % 3 == 0: kl[a][b] = .8
+        rc, said = self.verdict(tips)
+        self.assertEqual(rc, 3)
+        self.assertIn("THE GATE IS VOID (reads of up to 512 rows)", said)
+        # the same places for the record: they are listed, and the verdict is the other table's
+        rc, said = self.verdict(also=self.verdict(tips, also="made"))
+        self.assertEqual(rc, 0, said)
+        self.assertIn("For the record, not judged:\nmade up: 30 reads, 960 tokens behind them", said)
+        self.assertNotIn("VOID", said)
+        def dear(t, j, cost, kl): cost[CHANGE] += .02
+        self.assertEqual(self.verdict(dear, also=self.verdict(also="made"))[0], 1)
+
     def test_a_state_that_does_not_come_back(self):
         def lost(t, j, cost, kl):
             if t == 7: kl[SET][DIRECT] = kl[DIRECT][SET] = 1e-3
@@ -97,9 +121,25 @@ class ReadGate(unittest.TestCase):
         self.assertTrue(rc == 3 and "OTHER BITS at 1 reads (file, read): [(1, 7)]" in said, said)
 
     def test_arms_that_are_not_the_gates(self):
-        for arms in (ARMS[:3], (*ARMS[:2], "FNX_DS41_BULK_X=2", *ARMS[3:])):
+        for arms in (ARMS[:3], (*ARMS[:2], "FNX_DS41_BULK_X=2", *ARMS[3:]), (*ARMS[:5], "FNX_DS41_BULK_X=2", ARMS[6])):   # (the last: no control that only rounds)
             with self.assertRaises(SystemExit):
                 self.verdict(arms=arms)
+
+
+class ReplyCuts(unittest.TestCase):
+    def test_reads_that_end_where_a_reply_begins(self):
+        ids = [0, 5, 5]
+        for n in (3, 1, 4, 2):   # a user's text, then a reply of n tokens
+            ids += [7] * 10 + [REPLY, 9] + [6] * n + [END]
+        begins = [i for i, x in enumerate(ids) if x == REPLY]
+        cuts = reply_cuts(ids, 0)
+        self.assertEqual([read for _, read in cuts], [b + 1 for b in begins])   # (what is held then ends with REPLY)
+        self.assertEqual([ids[held] for held, _ in cuts[1:]], [END] * 3)        # (the reply is held but for its last token)
+        self.assertEqual(cuts[0][0], 0)
+        self.assertEqual(reply_cuts(ids, 1, 3, 2), [(0, begins[1] + 1), (cuts[2][0], begins[3] + 1)])
+        for first, last in ((4, None), (2, 1), (-1, 2)):
+            with self.assertRaises(SystemExit):
+                reply_cuts(ids, first, last)
 
 
 if __name__ == "__main__":
