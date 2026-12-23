@@ -391,14 +391,7 @@ std::vector<std::function<void()>> take_owned() {
 // ---- ds41 WP11b: model-independent block-source dispatch
 std::vector<BlockDraft> Engine::draft_block(const std::vector<int>& lanes,const std::vector<int>& anchors) {
     if(!block_source_)throw std::runtime_error("draft_block: no block source attached");
-    if(lanes.empty()||lanes.size()!=anchors.size())throw std::runtime_error("draft_block: lanes and anchors differ");
-    std::vector<BlockRequest> rq;
-    for(size_t i=0;i<lanes.size();++i){
-        if(lanes[i]<0||lanes[i]>=int(lanes_.size()))throw std::runtime_error("draft_block: invalid lane");
-        const int p=lane_pos(lanes[i]);
-        if(p<1)throw std::runtime_error("draft_block: lane has no seeded position");
-        rq.push_back({lanes[i],p-1,anchors[i]});
-    }
+    const auto rq=block_requests(lanes,anchors);
     const auto t0=std::chrono::steady_clock::now();
 #if FNX_DS41
     block_source_->alone(in_flight()==0&&!bulk_reading());

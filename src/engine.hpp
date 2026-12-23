@@ -114,6 +114,21 @@ public:
               bool cands = false);
     // ds41 WP11b: one block pass for several conversations; deterministic proposals.
     std::vector<BlockDraft> draft_block(const std::vector<int>& lanes, const std::vector<int>& anchors);
+    // What such a draft starts from: each lane's last position and the token behind it, for lanes that have one and hold all of their prompt.
+    std::vector<BlockRequest> block_requests(const std::vector<int>& lanes, const std::vector<int>& anchors) const {
+        if (lanes.empty() || lanes.size() != anchors.size()) throw std::runtime_error("draft_block: lanes and anchors differ");
+        std::vector<BlockRequest> out;
+        for (size_t i = 0; i < lanes.size(); ++i) {
+            if (lanes[i] < 0 || lanes[i] >= (int) lanes_.size()) throw std::runtime_error("draft_block: invalid lane");
+#if FNX_DS41
+            refuse_half_read(lanes[i], "draft_block");
+#endif
+            const int p = lane_pos(lanes[i]);
+            if (p < 1) throw std::runtime_error("draft_block: lane has no seeded position");
+            out.push_back({lanes[i], p - 1, anchors[i]});
+        }
+        return out;
+    }
     std::vector<std::pair<float, int>> last_draft_cands;
     double last_draft_ms = 0.0;       // wall time of the last draft()
     double last_draft_gpu_ms = 0.0;   // its graph's GPU time (the slowest card)

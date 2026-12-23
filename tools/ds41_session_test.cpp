@@ -187,6 +187,7 @@ void Engine::commit(int n) {
 
 BatchDrafts batch_drafts() { return script.block ? BatchDrafts::block : BatchDrafts::lookup; }
 std::vector<BlockDraft> Engine::draft_block(const std::vector<int>& lanes, const std::vector<int>& anchors) {
+    (void) block_requests(lanes, anchors);   // (the engine's own checks)
     if (script.block) {
         require(lanes == std::vector<int>{0} && anchors == std::vector<int>{12}, "unexpected block request");
         ++script.block_calls;
@@ -465,6 +466,7 @@ void test_idle_prompt_pairs() {
         // good for nothing but reading on
         const auto refused = [&](auto f) { try { f(); } catch (const std::logic_error& e) { return std::string(e.what()).find("3750 of 7500") != std::string::npos; } return false; };
         require(refused([&] { engine.verify({7}); }) && refused([&] { engine.launch_rows({0}, {1}, {7}); }), "a window of a half-read lane");
+        require(refused([&] { engine.draft_block({0}, {7}); }), "a draft for a half-read lane");
         require(refused([&] { engine.save_state(false); }) && refused([&] { session.unload(); }), "a half-read lane saved as a whole one");
         if (then == 0) {
             require(read(first, 0) == 3750 && prompt_test.checkpoints.back() == 7500, "a stopped read taken up again");
