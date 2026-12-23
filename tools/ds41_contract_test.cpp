@@ -2671,10 +2671,10 @@ void test_frozen_routes() {
 }
 
 // Unsloth's UD-Q2_K_XL: the MXFP4 file's keys and shapes with experts of seven sizes, and dense matrices in three types
-void test_q2(const Layout& us, const Layout& me, const Layout& ds) {
+void test_q2(const Layout& us, const Layout& me, const Layout& ds, int cut) {
     using fnx::iq::Kind;
     const Layout q2 = read_layout(DIR + "unsloth-UD-Q2_K_XL.txt");
-    const auto stages = stages_for(fnx::NCARD, L0_DEFAULT);
+    const auto stages = stages_for(fnx::NCARD, cut);
     const auto box = fnx::NCARD == 8 ? example_eight_cards() : std::vector<Card>{};
     const Plan p = plan(q2, &me, &ds, stages, box), mx = plan(us, &me, &ds, stages, box);
     const auto expect = [&](bool ok, const std::string& what) {
@@ -2739,7 +2739,7 @@ void test_q2(const Layout& us, const Layout& me, const Layout& ds) {
             tight = tight || c.usable - m.total() < largest * size_t(c.fb1 - c.fb0) / FFB + fnx::iq::d_block(Kind::IQ3_S, N);
         }
         expect(tight, "stage " + std::to_string(si) + " has room for more");
-        std::printf("UD-Q2_K_XL on %d cards, stage %zu: %lld of %lld experts on the cards (MXFP4: %lld)\n", fnx::NCARD, si, (long long) hot, (long long) st.experts, (long long) was.model.stages[si].resident);
+        std::printf("UD-Q2_K_XL on %d cards cut at %d, stage %zu: %lld of %lld experts on the cards (MXFP4: %lld)\n", fnx::NCARD, cut, si, (long long) hot, (long long) st.experts, (long long) was.model.stages[si].resident);
     }
     const auto refuse = [&](const char* what, const std::function<void(Layout&, Layout&)>& f, const std::string& msg) {
         Layout m = q2, d = ds;
@@ -2785,7 +2785,8 @@ int main() {
         test_draft_placement(p6, us, plan(us, &me, nullptr, two));
         test_shared_load(p4, p6);
         test_other_types();
-        test_q2(us, me, ds);
+        test_q2(us, me, ds, L0_DEFAULT);
+        if (fnx::NCARD == 8) test_q2(us, me, ds, 20);   // (as eight cards are served)
         passes("without DSpark on 4 cards", us, &me, nullptr, one);
         passes("without DSpark on 4+2 cards", us, &me, nullptr, two);
         for (int l0 = 1; l0 < NL; ++l0) passes("4+2 cards from layer " + std::to_string(l0), us, &me, &ds, stages_for(6, l0));
