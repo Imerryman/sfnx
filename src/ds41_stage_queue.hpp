@@ -15,13 +15,9 @@
 // Whoever must have the launching to himself, for a recording or for a draft whose parts the cards have to meet in one order, holds the queue: he is next,
 // whatever lies on the cards and whomever the stage is kept for.
 //
-// Nobody waits here for ever: when somebody has asked for 20 s, all who wait are told who waits for what, and the engine fails. (A card that waits for
-// another one inside its kernels gives up after 10 s, which fails the window and gives the stage back.)
-//
 // No CUDA in here: a job says itself whether it has ended, and the clock can be another (tools/ds41_queue_test.cpp).
 #pragma once
 
-#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -44,7 +40,7 @@ struct StageAsk {
     double since = 0;      // ms: ready since then
     bool coming = true;    // what it waits for is being made
 };
-constexpr double WINDOW_WAITS_MS = 30, KEPT_MS = 5, IN_VAIN_MS = 20000;
+constexpr double WINDOW_WAITS_MS = 30, KEPT_MS = 5;
 constexpr int ON_CARDS = 2;   // jobs: one that runs and one behind it
 
 // Which of them is next with `on_cards` jobs there now; -1: none yet. The windows among them in the order they were posted: only the first is asked. (Two that
@@ -90,7 +86,7 @@ public:
         tell([&] {
             if (p.ticket <= posted_) throw std::logic_error("ds41 stage queue: window " + std::to_string(p.ticket) + " posted after " + std::to_string(posted_));
             posted_ = p.ticket;
-            asks_.push_back({{true, false, 0}, 0, std::move(p), false, clock_()});
+            asks_.push_back({{true, false, 0}, 0, std::move(p), false});
         });
     }
     // The caller's turn to launch a stretch of its own on the stage's cards, until done(). `ended`: of all of it; `ticket`: it was that window's part,
@@ -152,7 +148,6 @@ private:
         uint64_t taker = 0;   // who waits in take() or hold(); 0: a window's part
         Part part;
         bool holds = false;
-        double asked = 0;
     };
     struct Job {
         Ended ended;
@@ -163,8 +158,7 @@ private:
     void turn(bool holds) {
         std::unique_lock<std::mutex> l(m_);
         const auto me = ++takers_;
-        const double now = clock_();
-        asks_.push_back({{false, true, now}, me, {}, holds, now});
+        asks_.push_back({{false, true, clock_()}, me, {}, holds});
         news_ = true, work_.notify_all();
         told_.wait(l, [&] { return failed_ || turn_ == me; });
         if (failed_) std::rethrow_exception(failed_);
@@ -189,7 +183,6 @@ private:
             if (failed_) continue;
             try {
                 look(l);
-                in_vain();
                 again_ = false;
                 // (who still asks now cannot be launched: his rows are not being made)
                 if (pause_ && !turn_ && !kept_ && (cards_.empty() || (cards_.size() == 1 && cards_.front().ready && !cards_.front().ready()))) {
@@ -206,19 +199,6 @@ private:
                 told_.notify_all();
             }
         }
-    }
-    void in_vain() const {
-        const double now = clock_();
-        if (std::none_of(asks_.begin(), asks_.end(), [&](const Ask& a) { return now - a.asked > IN_VAIN_MS; })) return;
-        std::string all;
-        for (const auto& a : asks_) {
-            all += (all.empty() ? "" : ", ") + (a.taker ? std::string(a.holds ? "somebody who must launch alone" : "a read") : "window " + std::to_string(a.part.ticket));
-            if (a.part.ready && !a.part.ready()) all += !a.part.coming || a.part.coming() ? " (its rows are being made)" : " (nobody makes its rows yet)";
-            all += " for " + std::to_string(int(now - a.asked)) + " ms";
-        }
-        throw std::runtime_error("ds41 stage queue: nobody is next. Asking: " + all + ". On the cards: " + std::to_string(cards_.size()) + ". Windows posted, launched, through: " + std::to_string(posted_) +
-                                 ", " + std::to_string(launched_.load()) + ", " + std::to_string(through_.load()) + (turn_ ? ". Somebody has the turn" : "") +
-                                 (kept_ ? ". Kept for window " + std::to_string(kept_) : ""));
     }
     // Jobs that have ended leave the cards. Before every launch too: a window is posted once the one before it in its slot has ended, and marks its own
     // end with the same events, which the old one must not be asked about any more.

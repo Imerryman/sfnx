@@ -2,7 +2,7 @@
 // moves it and jobs that end when it says so: that a window beside a read that always has work waits its 30 ms and no more, that nothing comes between a
 // window and its draft, that whoever holds the queue has the launching to himself, that what is left for a pause finds one and disturbs nobody. Then
 // everything at once, windows, a read and drafts against cards that are a clock: no more than two jobs on the cards, windows in their order, none lost.
-// And a launch that fails is told to whoever waits, as is a wait that is in vain.
+// And a launch that fails is told to whoever waits.
 // No check depends on how fast this machine is or what else it does.
 #include "../src/ds41_stage_queue.hpp"
 
@@ -180,38 +180,6 @@ static void a_second_part() {
     made = true, b.end('w');
 }
 
-// Twenty seconds without a turn are too many, for a window whose rows never come and for one behind somebody who keeps his turn. Not a millisecond less, and
-// not all together: each of these two gets there with others having come and gone.
-static void in_vain() {
-    const auto told = [](Bench& b, unsigned ticket) {
-        try {
-            b.q.launched(ticket);
-        } catch (const std::runtime_error& e) {
-            return std::string(e.what());
-        }
-        return std::string("nothing");
-    };
-    {
-        Bench b;
-        b.q.post({1, [&b] { return b.job('w'); }, [] { return false; }, false, [] { return false; }});
-        b.ms = 10100, b.stretch('r'), b.went("r"), b.end('r');
-        b.ms = 100 + IN_VAIN_MS, b.wait(1, "a window whose rows may yet come");
-        b.ms = 101 + IN_VAIN_MS;
-        const auto why = told(b, 1);
-        expect(why.find("window 1 (nobody makes its rows yet) for 20001 ms") != std::string::npos, "a window that waited in vain heard: " + why);
-    }
-    {
-        Bench b;
-        b.q.hold();
-        b.ms = 5000, b.window(1, 'w');
-        b.ms = 5000 + IN_VAIN_MS, b.wait(1, "a window behind somebody who has the turn");
-        b.ms = 5001 + IN_VAIN_MS;
-        const auto why = told(b, 1);
-        expect(why.find("window 1 for 20001 ms") != std::string::npos && why.find("Somebody has the turn") != std::string::npos, "a window behind a turn that never ended heard: " + why);
-        b.q.done({});
-    }
-}
-
 // The cards: jobs one after another, each as long as it says. Two windows' ends are marked in two places in turn, as the engine's are by slot: whoever
 // asks about a window once its place is another's gets that one's answer.
 struct Cards {
@@ -337,7 +305,6 @@ int main() {
     a_recording();
     a_pause();
     a_second_part();
-    in_vain();
     for (unsigned seed = 1; seed <= 6; ++seed) traffic(seed, false), traffic(seed, true);
     failures();
     for (const auto& [what, n] : failed) std::printf("FAIL, %d times: %s\n", n, what.c_str());
