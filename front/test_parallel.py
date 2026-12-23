@@ -105,8 +105,10 @@ while True:
         if b in active:
             active[b][1] = 0
             stopped.add(b)
-        elif log:                             # nothing runs there: whoever its lane waits for is not coming
-            log.write(f"GONE {b}\n"); log.flush()
+        continue
+    if line.startswith("BGONE "):             # whoever a lane waits for is not coming
+        if log:
+            log.write(line[1:] + "\n"); log.flush()
         continue
     if line.startswith(("GEN ", "BGEN ")):
         f = line.split()
@@ -118,7 +120,7 @@ while True:
             continue
         # #1994: the engine's own view of its slots differs: BUSYSLOT is refused once, BUSYALL always
         pbx = bytes(int(x) & 255 for x in ids)
-        if slot is not None and (b"BUSYALL" in pbx or (b"BUSYSLOT" in pbx and "busyslot" not in fired)):
+        if slot is not None and (slot in active or b"BUSYALL" in pbx or (b"BUSYSLOT" in pbx and "busyslot" not in fired)):
             fired.add("busyslot")
             print(f"ERR BGEN: no such free slot (--batch {slots}) or a bad max_new", flush=True)
             if log:
@@ -169,6 +171,8 @@ while True:
             print(f"DONE 0 {len(ids)} 5.0 0.0 cancel 0 0 {reused(ids)}", flush=True)
             if slot is not None:
                 print(f"BADM {slot} 0", flush=True)
+            if b"SQUAT" in pbx:               # ... and the slot has a stream nobody knows of when it comes back (#1994)
+                active[given[0]] = [list(b"z" * 60) + [257], 200, 0]
             continue
         if slot is not None and joined and not stop.is_set():
             print(f"DONE 0 {len(ids)} 5.0 0.0 length 0 0 {reused(ids)}", flush=True)
@@ -321,12 +325,15 @@ class PickSlot(unittest.TestCase):
         self.assertEqual(e._read_left(cold, (100_000, 99_999)), len(cold))
         self.assertEqual(e._read_left(cold, None), len(cold))
         # the decision: the returning turn (100) is under half of the cold read's rest (75k); by lengths it was not
-        e.wait_lens = [[e._wait_len(returning)]]
+        e.wait_lens = [[returning, None, ()]]
         self.assertTrue(e._shorter_waiting(e._read_left(cold, (100_000, len(cold)))))
-        e.wait_lens = [[len(returning)]]
+        e.giveway_new = False
         self.assertFalse(e._shorter_waiting(len(cold)))
+        e.giveway_new = True
+        e.slot_owed = {1: whose}                               # since it began to wait, a part read waits where its start is
+        self.assertFalse(e._shorter_waiting(75_000))
+        e.slot_owed = {}
         # nor does a read nearly done give way to a turn that would cost more than the rest
-        e.wait_lens = [[100]]
         self.assertFalse(e._shorter_waiting(e._read_left(cold, (len(cold) - 150, len(cold)))))
         # before its first PP line a read counts as it did while it waited, and not by its whole length
         self.assertEqual(e._read_left(returning, None, e._wait_len(returning)), 100)
@@ -336,7 +343,7 @@ class PickSlot(unittest.TestCase):
         self.assertFalse(e._shorter_waiting(e.GIVEWAY_LEAST - 1))
         self.assertTrue(e._shorter_waiting(e.GIVEWAY_LEAST))
         me, other = object(), object()
-        e.wait_lens = [[100, other, {me}]]
+        e.wait_lens = [[returning, other, {me}]]
         self.assertFalse(e._shorter_waiting(5_000, me))
         self.assertTrue(e._shorter_waiting(5_000, object()))
 

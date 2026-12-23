@@ -46,6 +46,8 @@ first, left, same, other, equal = {}, {}, 0, 0, 0
 for r in runs:
     if "ids" not in r: continue
     names, moving = re.split("[,>]", r["name"]), r["env"].get("FNX_DS41_ADAPT", "0") != "0"
+    empty = ", ".join(f"lane {lane}" for lane, ids in sorted(r["ids"].items()) if not ids) or ("" if r["ids"] else "any lane")
+    if empty: missing.append(f"{r['name']}: no token of {empty} to compare (FNX_BDECODE_IDS=1)")
     greedy = float(r["env"].get("FNX_BDECODE_TEMP", "0.6")) == 0   # (0.6: the lab's own)
     rest = sorted((k, v) for k, v in r["env"].items() if k not in FREE)
     for lane, ids in sorted(r["ids"].items()):

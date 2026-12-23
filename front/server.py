@@ -288,7 +288,6 @@ SLOT_GONE = object()
 # Sent into a stream of tokens (generator.send) by a reader that has enough and will go on from here with a prompt of its own. By then the engine is a window or
 # two further, and its lane holds what it wrote there: a stream out of a slot stops the engine and hands those tokens over before it ends, so that the next
 # prompt can have them and finds all of itself in the lane. Without them the lane was past the prompt by a token, and up to 28,000 were read again, 26 to 51 s.
-# The slot stays the request's until that prompt (or let_go): another one that waits for a slot could take it in between, and then all of it is read again elsewhere.
 # Any other stream ends at once, as if it had been closed. Only an engine whose streams know the word says so (`hands_over`).
 ENOUGH = object()
 END = object()   # (what next() gives at a stream's end)
@@ -742,10 +741,9 @@ class StrataEngine:
         self.slot_releasing: set[int] = set()
         self._orphan_seen: dict[int, float] = {}
         # slot -> whose its lane is although nothing runs in it: a request that gave way and comes back for the part it
-        # read, or (slot_kept, by its cancel event, and since when) one between two passes of its own.  The engine
-        # reads nobody else's prompt there either, until that request is back or one more BSTOP says that it is not coming.
+        # read.  The engine reads nobody else's prompt there either, until that request is back or BGONE says that it is
+        # not coming.
         self.slot_owed: dict[int, object] = {}
-        self.slot_kept: dict[int, tuple[object, float]] = {}
         # what each slot's sessions hold (prompt + every token a window fed), so a conversation's next turn goes to
         # the slot that has its start (the engine checks it again); when the slot was last used
         self.slot_held: list[list[int]] = [[] for _ in range(self.batch)]
@@ -759,7 +757,7 @@ class StrataEngine:
             self.slot_cv = threading.Condition()
             self.waiting = 0                            # requests waiting for the control lines (ctl)
             self.admitting = 0                          # #1603: ... and those that gave the lines back to wait for a slot
-            self.wait_lens: list[list[int]] = []        # ... their prompt lengths (a long read gives way to short ones)
+            self.wait_lens: list[list] = []             # ... their prompts (a long read gives way to short ones)
             self.ctl_epoch = 0                          # how often the control lines were taken
             self.ctl = threading.Lock()                 # one admission or solo request on the control lines at a time
         self.gen = self.__dict__.get("gen", 0) + 1      # which engine process this is (a request notes its own)
@@ -1185,36 +1183,14 @@ class StrataEngine:
         t.daemon = True
         t.start()
 
-    KEPT_S = 10.0   # a slot kept for a request between two passes is given to one that waits for a slot after so long
-
     def _gone(self, slot: int) -> None:
-        """Whoever `slot`'s lane is owed to does not come back for it: the engine may read any prompt there.  Before the
-        slot is given to anybody else: a BSTOP behind the next one's BGEN would stop that."""
+        """Whoever `slot`'s lane is owed to does not come back for it: the engine may read any prompt there.  (Before the
+        slot is given to anybody else: it goes for all that came before it.)"""
         self.slot_owed.pop(slot, None)
         try:
-            self._send(f"BSTOP {slot}")
+            self._send(f"BGONE {slot}")
         except (EngineDied, OSError, ValueError):       # (a new engine owes nobody anything)
             pass
-
-    def _kept_for(self, cancel) -> int | None:
-        """The slot kept for the request with this cancel event since it had ENOUGH, if there is one: its own again."""
-        with self.slot_cv:
-            slot = next((b for b, (whose, _) in self.slot_kept.items() if whose is cancel), None)
-            if slot is not None:
-                del self.slot_kept[slot]
-            return slot
-
-    def let_go(self, cancel) -> None:
-        """The request with this cancel event is over: a slot kept for its next pass is free."""
-        if "slot_cv" not in self.__dict__:              # (an engine that never started)
-            return
-        slot = self._kept_for(cancel)
-        if slot is not None:
-            self._gone(slot)
-            with self.slot_cv:
-                self.slot_busy[slot] = False
-                self.slot_claims.discard(slot)
-                self.slot_cv.notify_all()
 
     ORPHAN_SLOT_S = 3.0   # #1603: a busy flag nobody owns this long is a leak and is given back
 
@@ -1226,12 +1202,6 @@ class StrataEngine:
         owner registers is never taken."""
         now = time.monotonic()
         freed = []
-        for b in [b for b, (_, since) in self.slot_kept.items() if now - since >= self.KEPT_S]:
-            del self.slot_kept[b]                       # (its request goes on elsewhere, should it still come)
-            self._gone(b)
-            self.slot_busy[b] = False
-            self.slot_claims.discard(b)
-            self.slot_cv.notify_all()
         for b, busy in enumerate(self.slot_busy):
             if busy and b not in self.slot_claims and b not in self.slot_releasing:
                 first = self._orphan_seen.setdefault(b, now)
@@ -1258,13 +1228,14 @@ class StrataEngine:
         now = time.monotonic()
         return next((e for e in self.wait_lens if self.ctl_epoch - e[3] >= self.TURNS_MAX and now - e[4] < 2.0), entry)
 
-    def _take_control(self, cancel, plen: int, after_epoch: int | None = None, who=None, let_in=()):
+    def _take_control(self, cancel, prompt: list[int], after_epoch: int | None = None, who=None, let_in=()):
         """Waits for the control lines (one prompt read at a time), yielding None heartbeats; False when cancelled.
+        `prompt`: what it wants to read there; a read under way looks at it (_shorter_waiting).
         `after_epoch`: a request whose read gave way lets the requests waiting then go first; `let_in`: those (each
         is some object, `who`), none of which gives way to it in turn."""
         with self.slot_cv:
-            # its prompt length (_shorter_waiting); since which turn it waits, and when it last looked (_overdue)
-            entry = [plen, who, let_in, self.ctl_epoch, time.monotonic()]
+            # (since which turn it waits, and when it last looked: _overdue)
+            entry = [prompt, who, let_in, self.ctl_epoch, time.monotonic()]
             self.waiting += 1
             self.wait_lens.append(entry)
         beat = time.monotonic()
@@ -1323,14 +1294,16 @@ class StrataEngine:
     def _shorter_waiting(self, plen: int, who=None) -> bool:
         """#656: someone waits for the control lines with a prompt under half this one's: worth giving way to.
         With giveway_new both sides are the tokens to read: the waiters' from _wait_len, this read's from _read_left.
+        The waiters' as it is now: since one began to wait, the lane with its start may have become somebody else's.
         Not someone who gave way to this request (`who`): two would go on sending each other back."""
         if self.giveway_new and plen < self.GIVEWAY_LEAST:
             return False
         with self.slot_cv:
-            return any(e[0] * 2 <= plen and (who is None or who not in e[2]) for e in self.wait_lens)
+            others = [(e[0], e[1]) for e in self.wait_lens if who is None or who not in e[2]]
+        return any(self._wait_len(prompt, whose) * 2 <= plen for prompt, whose in others)
 
     def _wait_len(self, prompt: list[int], who=None) -> int:
-        """What a request waiting for the control lines registers for #656: its prompt's length, or with giveway_new
+        """What a request waiting for the control lines counts as for #656: its prompt's length, or with giveway_new
         the tokens it would read - its prompt less the longest start of it a slot holds (a conversation's next turn
         reads only the new part, however long the conversation is).  Not one in a lane that is owed to somebody else
         than `who`: the engine does not read there, and counted as short this one would be let in for nothing."""
@@ -1369,12 +1342,13 @@ class StrataEngine:
         reused0 = None      # the first read's reused tokens: a continued leg's count includes this request's own output
         carry = {}          # #1869: the figures of the legs that ended in a hand-back to the solo path (the final DONE adds to them)
         me = object()       # this request among those that wait (_take_control)
-        holding = False     # the control lines
-        slot, gen0, reserved = self._kept_for(cancel), None, None
-        owed = slot is not None   # the slot's lane is this request's although nothing of its runs there (slot_owed)
-        if owed:
-            self.slot_owed[slot] = me
-        enough = asked = False      # its reader has enough for now (ENOUGH); a BYIELD went out for the read in its slot
+        ok = yield from self._take_control(cancel, prompt, who=me)
+        if not ok:
+            return
+        holding, born = True, self.gen                  # (the engine it now has the control lines of)
+        btrace("ctl acquired")
+        slot, gen0, reserved = None, None, None
+        owed = asked = False      # the slot's lane is this request's although nothing of its runs there (slot_owed); a BYIELD went out for the read in it
         sq = None         # the queue of the slot it was admitted to (BADM <slot> 1): its lines alone
         phase = "none"            # solo -> (admit -> slot) ; "done" once the engine has finished with this request
         stop_sent = False
@@ -1383,13 +1357,10 @@ class StrataEngine:
         try:
             while True:   # a request in a slot that is left alone goes back to the solo path
                 if not holding:
-                    ok = yield from self._take_control(cancel, self._wait_len(prompt, me), who=me)
+                    ok = yield from self._take_control(cancel, prompt, who=me)
                     if not ok:
                         return
-                    if slot is not None and self.gen != born:       # started again meanwhile: the slot was the old engine's
-                        slot, owed = None, False
                     holding, born = True, self.gen                  # (the engine it now has the control lines of)
-                    btrace("ctl acquired")
                 with self.slot_cv:
                     alone = not any(self.slot_busy) and self.waiting == 0
                 if alone and left > 1 and self._has_solo_path():
@@ -1492,7 +1463,7 @@ class StrataEngine:
                             if cancel.is_set():
                                 return
                             if not holding:
-                                ok = yield from self._take_control(cancel, self._wait_len(prompt, me), who=me)
+                                ok = yield from self._take_control(cancel, prompt, who=me)
                                 if not ok:
                                     return
                                 holding, born = True, self.gen
@@ -1508,7 +1479,7 @@ class StrataEngine:
                         holding = False
                         with self.slot_cv:
                             epoch = self.ctl_epoch
-                        ok = yield from self._take_control(cancel, self._wait_len(prompt, me), after_epoch=epoch, who=me, let_in=let_in)
+                        ok = yield from self._take_control(cancel, prompt, after_epoch=epoch, who=me, let_in=let_in)
                         if not ok:
                             return
                         if self.gen != born:                            # started again meanwhile: the slot was the old engine's
@@ -1627,9 +1598,10 @@ class StrataEngine:
                                 self._send(f"BSTOP {slot}")
                                 stop_sent = True
                             continue
-                        if (yield t) is ENOUGH:             # what comes until the BDONE is handed over, and the slot
-                            self._send(f"BSTOP {slot} keep")    # stays this request's until its next prompt is there
-                            enough, stop_sent, going_solo = True, True, False
+                        if (yield t) is ENOUGH:             # what comes until the BDONE is handed over
+                            if not (stop_sent or going_solo):
+                                self._send(f"BSTOP {slot}")
+                            stop_sent, going_solo = True, False
                         if not going_solo and not stop_sent and self._may_go_solo(int(max_new) - len(out), solo_again,
                                                                                   embeddings):
                             self._send(f"BSTOP {slot}")         # alone now: on with the drafts (below)
@@ -1708,19 +1680,13 @@ class StrataEngine:
                     self.slot_claims.discard(reserved)
                     self.slot_cv.notify_all()
             if slot is not None and phase != "lost" and same_engine:
-                keep = enough and not cancel.is_set() and (phase == "none" or bdone_in)
-                if (owed or asked or enough) and not keep:
+                if owed or asked:
                     self._gone(slot)                    # cancelled, failed or at its end: it does not come back for its lane
                 self.slot_live[slot] = None
                 self.slot_used[slot] = time.time()
                 if phase == "slot" and bdone_in:
                     stream = list(prompt) + out[gen0:] if gen0 is not None else None
                     self.slot_held[slot] = stream[:-1] if stream else []     # as the BDONE wait leaves it
-                if keep:                                # (busy and claimed as it is: _kept_for, let_go)
-                    with self.slot_cv:
-                        self.slot_owed[slot] = cancel
-                        self.slot_kept[slot] = (cancel, time.monotonic())
-                elif phase == "slot" and bdone_in:
                     with self.slot_cv:
                         self.slot_busy[slot] = False
                         self.slot_claims.discard(slot)
@@ -2532,7 +2498,7 @@ class Service:
                  fit_max_tokens: bool = True):
         self.engine, self.tok, self.template, self.model, self.vision = engine, tokenizer, template, model_name, vision
         self.profile = template_profile(template)     # the levels and thinking closes this template takes
-        self.hands_over = self.profile.output == "deepseek"   # at the thinking budget: what is past it, and the slot, are the next pass's (ENOUGH)
+        self.hands_over = self.profile.output == "deepseek"   # at the thinking budget: what is past it goes to the next pass (ENOUGH)
         self.literals = literal_tags(getattr(tokenizer, "control_tokens", ()), self.profile)   # texts that stay text inside a message
         self.fit_max_tokens = fit_max_tokens          # default: clamp the output cap to the room left; False (--no-fit-max-tokens) = 400
 
@@ -3546,8 +3512,6 @@ class Service:
                     finish = "disconnect"
                     raise
                 finally:
-                    if (let_go := getattr(self.engine, "let_go", None)) is not None:
-                        let_go(cancel)                  # no pass of this request comes any more
                     # #266: settle this request's status, history and totals while still holding the fifo: once
                     # it is released the next request sets its own status, which this must not record or clear
                     with self.status_lock:

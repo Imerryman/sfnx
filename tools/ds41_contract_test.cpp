@@ -1424,8 +1424,8 @@ void errand() {
 // FNX_DS41_HOST_CPUS: threads that nothing has pinned go to its CPUs, a pinned one stays, and unset again they are back
 // The profile that is served (serve/sfnx-ds41.json), taken by what the engine and the server read their settings with, in a process of its own: only the front
 // end's keys used to be checked, and it started no engine. (Six cards, eight by the same settings; four have no pool to serve from.)
-// Whether an engine starts with these settings alone, as far as that can be said without a card or a file.
-bool starts(const std::vector<std::pair<std::string, std::string>>& env, bool say) {
+// What f answers with these settings alone, in a process of its own: a load settles the stages for the one it is in.
+int apart(const std::vector<std::pair<std::string, std::string>>& env, const std::function<int()>& f) {
     std::fflush(stdout);
     const pid_t child = fork();
     if (!child) {
@@ -1434,6 +1434,15 @@ bool starts(const std::vector<std::pair<std::string, std::string>>& env, bool sa
             if (!std::strncmp(*e, "FNX_", 4)) had.emplace_back(*e, std::strchr(*e, '='));
         for (const auto& name : had) unsetenv(name.c_str());
         for (const auto& [name, value] : env) setenv(name.c_str(), value.c_str(), 1);
+        const int answer = f();
+        std::fflush(stdout), _exit(answer);
+    }
+    int status = -1;
+    return child > 0 && waitpid(child, &status, 0) == child && WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+}
+// Whether an engine starts with them, as far as that can be said without a card or a file.
+bool starts(const std::vector<std::pair<std::string, std::string>>& env, bool say) {
+    return !apart(env, [&]() -> int {
         const char* wrong = nullptr;
         try {
             const auto o = load_options(0);
@@ -1448,10 +1457,8 @@ bool starts(const std::vector<std::pair<std::string, std::string>>& env, bool sa
             wrong = "is refused";
         }
         if (wrong && say) std::printf("serve/sfnx-ds41.json: the served profile %s\n", wrong);
-        std::fflush(stdout), _exit(wrong != nullptr);
-    }
-    int status = -1;
-    return child > 0 && waitpid(child, &status, 0) == child && !status;
+        return wrong != nullptr;
+    });
 }
 void served_profile() {
     if (fnx::NCARD < 6) return;
@@ -1466,7 +1473,8 @@ void served_profile() {
     }
     ++checks;
     if (env.empty() || !starts(env, true)) return failed("serve/sfnx-ds41.json starts no engine");
-    const std::pair<const char*, const char*> wrongs[] = {{"FNX_DSPARK_DEVICE", "99"}, {"FNX_DSPARK_DEVICE", "one"}, {"FNX_DS41_BULK_BESIDE_FROM", "-1"}, {"FNX_DS41_ADAPT_LEAD", "65"}};
+    const std::string beyond = std::to_string(fnx::NCARD);
+    const std::pair<const char*, const char*> wrongs[] = {{"FNX_DSPARK_DEVICE", beyond.c_str()}, {"FNX_DSPARK_DEVICE", "one"}, {"FNX_DS41_BULK_BESIDE_FROM", "-1"}, {"FNX_DS41_ADAPT_LEAD", "65"}};
     for (const auto& wrong : wrongs) {   // the same with one of its settings wrong
         auto other = env;
         const auto at = std::find_if(other.begin(), other.end(), [&](const auto& e) { return e.first == wrong.first; });
@@ -1487,6 +1495,12 @@ void copy_lists() {
     expect(fault({-1}, 3, 8) && fault({most + 1}, 3, 1 << 20), "a length that no window has");
     expect(fault({2, first, last}, 3, 1), "more than the ring holds");
     expect(fault({2, first, last + 1}, 3, 8) && fault({1, first - 1}, 3, 8), "an expert of another layer");
+    // and a Model whose lists nobody looks at is not loaded: its cold experts all page-locked, and no CPU pool
+    for (const auto& [backing, answer] : {std::pair{"ring", 0}, {"full", 1}})
+        expect(apart({{"FNX_DS41_COLD", "copy"}, {"FNX_DS41_ENGRAM", "none"}, {"FNX_DS41_BACKING", backing}}, [] {
+                   try { load_options(0); } catch (const std::exception& e) { return std::strstr(e.what(), "copy lists") ? 1 : 2; }
+                   return 0;
+               }) == answer, "FNX_DS41_BACKING without the CPU pool");
     // what the card then copies by: nothing where the list was wrong, else as it was
     std::vector<int> bad{-1, first}, good{2, first, last};
     expect(take_copy_list(bad.data(), 3, 8) && bad[0] == 0 && !take_copy_list(good.data(), 3, 8) && good == std::vector<int>({2, first, last}), "a wrong list is an empty one from then on");

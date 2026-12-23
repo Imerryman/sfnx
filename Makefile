@@ -270,7 +270,7 @@ build/tool_ds41_migration_gpu_test.o: tools/ds41_migration_test.cpp src/ds41_mig
 bin/ds41_migration_gpu_test: build/tool_ds41_migration_gpu_test.o build/ds41_model.o build/gguf.o build/expert_tier.o build/numa_arena.o
 	@mkdir -p bin
 	$(NVCC) $(NVFLAGS) -o $@ $^ -lpthread
-bin/sfnx_input_test: tools/sfnx_input_test.cpp tools/sfnx_input.hpp tools/serve_clone.hpp src/env.hpp
+bin/sfnx_input_test: tools/sfnx_input_test.cpp tools/sfnx_input.hpp src/env.hpp
 	mkdir -p bin && g++-14 -O2 -std=c++17 -Wall -pthread -o $@ tools/sfnx_input_test.cpp
 # the batched drafts' row plan, on the CPU alone
 bin/batch_plan_test: tools/batch_plan_test.cpp src/batch_drafts.hpp src/batch_plan.hpp src/session_stops.hpp tools/serve_pages.hpp tools/serve_clone.hpp tools/serve_sched.hpp src/env.hpp build/model
