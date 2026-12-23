@@ -33,12 +33,34 @@ refused "not '81'" ARCH=81
 refused "not 'sm_86'" ARCH=sm_86
 refused "FNX_NCARD: one value, not '3 4'" "FNX_NCARD=3 4"
 refused "not '5'" FNX_NCARD=5
-refused "FNX_MODEL: fnx, 35b or 27b, not 'q4'" FNX_MODEL=q4
+refused "FNX_MODEL: fnx, 35b, 27b or nano, not 'q4'" FNX_MODEL=q4
 refused "FNX_MODEL=27b: two, three or four cards" FNX_MODEL=27b FNX_NCARD=6
 # each model's programs asked of the other's build, which would otherwise rewrite build/model on the way to refusing
 refused "make FNX_MODEL=27b" FNX_MODEL=fnx bin/s27_bw_probe
 refused "Flash-Next's and the 35B's, not FNX_MODEL=27b's" FNX_MODEL=27b lab
 refused "make FNX_MODEL=27b" FNX_MODEL=35b bin/s27_run
+# a Nano build refuses the Qwen layers' programs by name, and its own programs are refused in the other builds
+refused "FNX_MODEL=nano builds" FNX_MODEL=nano bin/batch_test
+refused "FNX_MODEL=nano builds" FNX_MODEL=nano lab
+refused "FNX_MODEL=nano builds" FNX_MODEL=nano test-bin
+refused "make FNX_MODEL=nano" FNX_MODEL=35b bin/nano_probe
+refused "make FNX_MODEL=nano" FNX_MODEL=fnx bin/nano_top_test
+# A portable build can also pass the Nano contract. Check which kernels the server links.
+refused "requires FNX_MODEL=nano" FNX_MODEL=35b install CONFIG=serve/sfnx-nano.json
+if [ "$model" = nano ]; then
+    plan=$(make -Bn ARCH="$arch" FNX_NCARD="$ncard" install CONFIG=serve/sfnx-nano.json 2>&1) ||
+        failed "cannot install the Nano config"
+    case "$plan" in
+        *build/nano_engine.o*"unit runs serve/sfnx-nano.json"*) ;;
+        *) failed "Nano install did not select the Nano engine and config" ;;
+    esac
+    plan=$(make -Bn ARCH="$arch" FNX_NCARD="$ncard" FNX_MODEL=nano bin/sfnx 2>&1) ||
+        failed "cannot inspect the Nano build"
+    case "$plan" in
+        *build/nano_experts.o*) [ "$arch-$ncard" = 70-3 ] || failed "V100 schedule on sm_$arch with $ncard cards" ;;
+        *) [ "$arch-$ncard" != 70-3 ] || failed "missing three-card V100 schedule" ;;
+    esac
+fi
 # the same settings padded with spaces, from the command line and from the environment
 make -n ARCH=" $arch " FNX_NCARD=" $ncard" FNX_MODEL=" $model " build/arch > /dev/null 2>&1 ||
     failed "make with ARCH=' $arch ' FNX_NCARD=' $ncard' FNX_MODEL=' $model ' stopped"
