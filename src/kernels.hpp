@@ -342,9 +342,20 @@ void ple_post(float* R, const float* key, const float* value, const float* nk, c
 // in a slot take one, CLOCK, the layer's tables updated) and writes list (1 + MAXT * TOPK ints: how many took a slot,
 // then their ids) for moe_cache's copy.
 // sh_gu (rows sh_rows < 4096): the shared expert's gate|up over the q8_1 rows sh_y into sh_out, in the same launch
+// W16: W's values as BF16, where every one is such a value, in its place (W null): the same bits from half the memory
+// share (with W16; tag, call as ring_sum's): the card makes its part of the logit rows and writes them into every card's
+// logits, then waits for the others'. Two of these need a sum between them, as a window's layers have: a card is through
+// that only once every other is done with the logits before it
+struct RouterShare {
+    int card = 0;
+    float* logits[NCARD] = {};     // every card's
+    unsigned* flags[NCARD] = {};   // every card's [NCARD from], zeroed: a card's rows are there
+    unsigned* err = nullptr;       // the ring's: bit 1, a card's rows never came
+};
 void router_route(const float* W, const float* x, float* logits, int T, int* topi, float* topw, Job* jobs_gu, Job* jobs_dn,
                   int* njobs, void* st, const ExpertCache* ec = nullptr, int layer = -1, int* list = nullptr, const Q8S* sh_gu = nullptr,
-                  int sh_rows = 0, const void* sh_y = nullptr, float* sh_out = nullptr);
+                  int sh_rows = 0, const void* sh_y = nullptr, float* sh_out = nullptr, const uint16_t* W16 = nullptr,
+                  const RouterShare* share = nullptr, const unsigned* tag = nullptr, int call = 0);
 // gu rows of 2*ffs: [gate | up] (A: per-expert stacked rows, stride sa). sh_down (Q4_K experts only): the shared
 // expert's swiglu of sh_gu ([T][2 * sh_ffs]) and down (N rows) into sh_out (row stride N), in the same launch
 void moe_gate_up(const DW& A, size_t sa, const Job* jobs, const int* njobs, int njobs_max, const void* xq, float* gu, void* st,

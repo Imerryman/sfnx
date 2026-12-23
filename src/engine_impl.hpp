@@ -86,6 +86,8 @@ struct CardBuf {
     Ring ring;
     SumDirect direct;                 // FNX_RING_DIRECT: the windows' sums in the ring's place (in: null without)
     HcShare hc_share;                 // FNX_HC_SHARE: the hyper-connection reads' exchange (in: null without)
+    RouterShare router_share;         // FNX_ROUTER_SHARE: the logits' exchange (flags: null without)
+    unsigned* router_flags = nullptr;
     AttRing att_ring;   // the attention partials' merge
     QsaX qx;            // QSA's selection across the cards (each card scores its own blocks)
     int* ctl;                         // [0] window position, [1] ring tag (as unsigned)

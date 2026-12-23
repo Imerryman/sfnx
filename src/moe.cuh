@@ -71,27 +71,72 @@ __device__ void cache_plan(E expert, int nj, int layer, const ExpertCache& ec, i
     }
 }
 
+// the cards' parts of the logit rows (RouterShare): card c makes [rr_lo(c), rr_lo(c + 1))
+__host__ __device__ constexpr int rr_lo(int c) { return c * (NEXP + 1) / NCARD; }
+
+// this card's rows of the logits, whole here now, into every other card's, a token's together; then the others' are here.
+// The protocol is the selection lists' (qx_wait): the writes, a system fence, the block's barrier, the flag
 template <int T>
-__global__ void __launch_bounds__(RR_THREADS) k_router_route(const float* __restrict__ W, const float* __restrict__ x,
+__device__ void router_swap(const RouterShare& sh, const float* logits, unsigned tag) {
+    constexpr int L = NEXP + 1;
+    const int e = threadIdx.x, c = sh.card, lo = rr_lo(c), n = rr_lo(c + 1) - lo;
+    for (int q = e; q < T * n; q += RR_THREADS) {
+        const size_t at = (size_t) (q / n) * L + lo + q % n;
+        const float v = __ldcg(logits + at);
+#pragma unroll
+        for (int g = 1; g < NCARD; ++g) sh.logits[(c + g) % NCARD][at] = v;
+    }
+    __threadfence_system();
+    __syncthreads();
+    if (e < NCARD && e != c) {
+        *(volatile unsigned*) (sh.flags[e] + c) = tag;
+        const long long t0 = clock64();
+        while (*(const volatile unsigned*) (sh.flags[c] + e) != tag)
+            if (clock64() - t0 > 4000000000LL) {
+                atomicOr(sh.err, 1u);
+                break;
+            }
+        __threadfence_system();
+    }
+    __syncthreads();
+}
+
+// W16 (BF16): W's values from 16-bit words, each the upper half of its float. SHARE: the router's blocks make the card's
+// rows alone, and the last of them swaps them for the other cards'
+template <int T, bool BF16, bool SHARE>
+__global__ void __launch_bounds__(RR_THREADS) k_router_route(const float* __restrict__ W, const uint16_t* __restrict__ W16, const float* __restrict__ x,
                                                             float* __restrict__ logits, int* __restrict__ topi,
                                                             float* __restrict__ topw, Job* __restrict__ gu, Job* __restrict__ dn,
                                                             int* __restrict__ njobs, unsigned* __restrict__ counter,
-                                                            const ExpertCache ec, int layer, int* list, const ShexpUp su) {
+                                                            const ExpertCache ec, int layer, int* list, const ShexpUp su, const RouterShare sh,
+                                                            const unsigned* tagp, int call) {
     static_assert(RR_THREADS == Q8S_THREADS, "the shared expert's q8s blocks in the router's launch");
     constexpr int NC = N / 4 / 32 / RR_WPR, L = NEXP + 1;   // float4 chunks per lane
+    const int lo = SHARE ? rr_lo(sh.card) : 0, hi = SHARE ? rr_lo(sh.card + 1) : L;   // the rows made here
     const int nrr = (int) gridDim.x - su.blocks;              // the router's own blocks; the shared expert's after them
     if ((int) blockIdx.x >= nrr) {
         shexp_up_block<T>(su, blockIdx.x - nrr);
         return;
     }
     const int e = threadIdx.x, warp = e >> 5, lane = e & 31, rw = warp / RR_WPR, half = warp % RR_WPR;
-    const int row = blockIdx.x * RR_ROWS + rw;
+    const int row = lo + blockIdx.x * RR_ROWS + rw;
     __shared__ float rsum[T][RR_THREADS / 32];
-    if (row < L) {
-        const float4* w4 = reinterpret_cast<const float4*>(W + (size_t) row * N) + half * NC * 32;
+    if (row < hi) {
         float4 wv[NC];
+        if constexpr (BF16) {
+            const uint2* w2 = reinterpret_cast<const uint2*>(W16 + (size_t) row * N) + half * NC * 32;
+            uint2 u[NC];
 #pragma unroll
-        for (int i = 0; i < NC; ++i) wv[i] = __ldg(w4 + i * 32 + lane);
+            for (int i = 0; i < NC; ++i) u[i] = __ldg(w2 + i * 32 + lane);
+#pragma unroll
+            for (int i = 0; i < NC; ++i)
+                wv[i] = make_float4(__uint_as_float(u[i].x << 16), __uint_as_float(u[i].x & 0xffff0000u), __uint_as_float(u[i].y << 16),
+                                    __uint_as_float(u[i].y & 0xffff0000u));
+        } else {
+            const float4* w4 = reinterpret_cast<const float4*>(W + (size_t) row * N) + half * NC * 32;
+#pragma unroll
+            for (int i = 0; i < NC; ++i) wv[i] = __ldg(w4 + i * 32 + lane);
+        }
         // unrolled over the tokens: each pair's x loads and sums run beside the others' (rolled, the pairs waited on
         // each other: one wave of blocks, so latency set the time). Each logit's summation order is unchanged
 #pragma unroll
@@ -116,8 +161,8 @@ __global__ void __launch_bounds__(RR_THREADS) k_router_route(const float* __rest
     }
     __syncthreads();
     for (int q = e; q < T * RR_ROWS; q += RR_THREADS) {
-        const int t = q / RR_ROWS, r = q % RR_ROWS, lrow = blockIdx.x * RR_ROWS + r;
-        if (lrow < L) logits[(size_t) t * L + lrow] = rsum[t][r * RR_WPR] + rsum[t][r * RR_WPR + 1];
+        const int t = q / RR_ROWS, r = q % RR_ROWS, lrow = lo + blockIdx.x * RR_ROWS + r;
+        if (lrow < hi) logits[(size_t) t * L + lrow] = rsum[t][r * RR_WPR] + rsum[t][r * RR_WPR + 1];
     }
     __shared__ bool last;
     __threadfence();
@@ -126,6 +171,7 @@ __global__ void __launch_bounds__(RR_THREADS) k_router_route(const float* __rest
     __syncthreads();
     if (!last) return;
     __threadfence();
+    if constexpr (SHARE) router_swap<T>(sh, logits, *tagp * 256u + (unsigned) call + 1u);
     // top 10 per token: warp w takes tokens w, w + 8, ...; lane l holds experts l + 32 i
     __shared__ int ex[MAXT * TOPK];
     static_assert(T * TOPK < RR_THREADS, "a thread per pick and one more (the job count) below");

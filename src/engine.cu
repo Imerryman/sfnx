@@ -277,6 +277,7 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
         b->best_i = dalloc<int>(MAXT);
         b->am_keys = dalloc<unsigned long long>(MAXT);
         if (c == 0 && env_flag("FNX_PREFETCH_PROBE")) {
+            if (env_flag("FNX_ROUTER16")) throw std::runtime_error("FNX_PREFETCH_PROBE reads the router as floats: without FNX_ROUTER16");
             b->probe_logits = dalloc<float>((size_t) MAXT * NEXP);
             b->probe_guess = dalloc<int>((size_t) NL * MAXT * TOPK);
             b->probe_cnt = dalloc<unsigned long long>(7);
@@ -387,6 +388,7 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
             b->hc_share.in = dalloc<unsigned long long>(hc_share_words());
             ck(cudaMemset(b->hc_share.in, 0, hc_share_words() * sizeof(unsigned long long)), "hc share");
         }
+        if (router_share_rows()) b->router_flags = dalloc<unsigned>(NCARD), b->router_share.card = c, b->router_share.err = b->ring.err;
         b->qx.card = c;
         qsa_preload();
         b->qx.in = dalloc<unsigned long long>(qsax_in_words());
@@ -418,6 +420,7 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
             cb_[c]->direct.peer_in[k] = cb_[k]->direct.in;
             cb_[c]->direct.peer_ag[k] = cb_[k]->direct.ag;
             cb_[c]->hc_share.peer[k] = cb_[k]->hc_share.in;
+            cb_[c]->router_share.logits[k] = cb_[k]->logits, cb_[c]->router_share.flags[k] = cb_[k]->router_flags;
             cb_[c]->qx.peer_in[k] = cb_[k]->qx.in;
             cb_[c]->qx.peer_flags[k] = cb_[k]->qx.flags;
             cb_[c]->qx.peer_keys[k] = cb_[k]->qx.keys;
@@ -602,6 +605,7 @@ void Engine::clear_rings() {
         ck(cudaMemset(b.att_ring.in, 0, att_ring_words() * sizeof(unsigned long long)), "ring clear");
         if (b.direct.in) sum_direct_clear(b.direct);
         if (b.hc_share.in) ck(cudaMemset(b.hc_share.in, 0, hc_share_words() * sizeof(unsigned long long)), "ring clear");
+        if (b.router_flags) ck(cudaMemset(b.router_flags, 0, NCARD * sizeof(unsigned)), "ring clear");
         ck(cudaMemset(b.qx.flags, 0, qsax_flag_words() * sizeof(unsigned)), "ring clear");
         ck(cudaMemset(b.qx.gflags, 0, NCARD * sizeof(unsigned)), "ring clear");
         ck(cudaMemset(b.qx.gcount, 0, sizeof(unsigned)), "ring clear");
@@ -1138,7 +1142,8 @@ void Engine::ffn_half(int T, int call, CardBuf& b, const CardW& w, const LayerW&
     const bool live = cache_live() && lyr >= 0 && lyr < NL;
     const bool plan_in_router = live && !b.probe_cnt;
     router_route(L.router, b.mixed, b.logits, T, b.topi, b.topw, b.jobs_gu, b.jobs_dn, b.njobs, b.st, plan_in_router ? &w.ec : nullptr,
-                 lyr, b.cache_list, sh_in ? &L.sh_gu.s : nullptr, 2 * ffs, b.xq, b.sh_gu);
+                 lyr, b.cache_list, sh_in ? &L.sh_gu.s : nullptr, 2 * ffs, b.xq, b.sh_gu, L.router16,
+                 b.router_flags && L.router16 && T >= router_share_rows() ? &b.router_share : nullptr, (const unsigned*) (ctl + 1), call);
     if (const int l = lyr; l >= 0 && l < NL) {
         if (b.route_cnt) route_count(b.topi, P, b.route_cnt + (size_t) l * NEXP, b.st);
         if (b.route_trace) fnx::route_trace(b.topi, P, l, b.route_trace, b.route_trace_len, b.route_trace_cap, b.st);

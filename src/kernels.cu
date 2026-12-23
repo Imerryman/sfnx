@@ -2095,8 +2095,13 @@ namespace fnx {
 #if FNX_KPART == 8
 void router_route(const float* W, const float* x, float* logits, int T, int* topi, float* topw, Job* jobs_gu, Job* jobs_dn,
                   int* njobs, void* st, const ExpertCache* ec, int layer, int* list, const Q8S* sh_gu, int sh_rows, const void* sh_y,
-                  float* sh_out) {
+                  float* sh_out, const uint16_t* W16, const RouterShare* share, const unsigned* tag, int call) {
     cudaStream_t s = (cudaStream_t) st;
+    if (!W == !W16) throw std::runtime_error("router_route: the weights as floats or as BF16");
+#if FNX_27B || FNX_35B || FNX_NANO || FNX_DS41
+    if (W16 || share) throw std::runtime_error("router_route: BF16 weights and shared rows are Flash-Next's");
+#endif
+    if (share && (!W16 || !tag || NCARD < 2 || call < 0 || call >= RING_CALLS)) throw std::runtime_error("router_route: shared, it takes BF16 weights, a tag and two cards or more");
     ShexpUp su;
     if (sh_gu) {
         if (sh_rows < 1 || sh_rows >= 4096) throw std::runtime_error("router_route: the shared gate|up takes 1..4095 rows");
@@ -2108,11 +2113,18 @@ void router_route(const float* W, const float* x, float* logits, int T, int* top
         twin_of(sh_y, N, tq, td);
         su.tq = tq, su.td = td;
     }
-    const int grid = (NEXP + 1 + RR_ROWS - 1) / RR_ROWS + su.blocks;
+    const int rows = share ? rr_lo(share->card + 1) - rr_lo(share->card) : NEXP + 1;
+    const int grid = (rows + RR_ROWS - 1) / RR_ROWS + su.blocks;
+    const RouterShare alone;
     unsigned* counter = (unsigned*) (njobs + 1);
     const ExpertCache none{};
     if (ec && (layer < 0 || layer >= NL || !list)) throw std::runtime_error("router_route: a cache plan needs its layer and list");
-#define FNX_RR(t) k_router_route<t><<<grid, RR_THREADS, 0, s>>>(W, x, logits, topi, topw, jobs_gu, jobs_dn, njobs, counter, ec ? *ec : none, layer, list, su)
+#define FNX_RR_(t, b, sh) k_router_route<t, b, sh><<<grid, RR_THREADS, 0, s>>>(W, W16, x, logits, topi, topw, jobs_gu, jobs_dn, njobs, counter, ec ? *ec : none, layer, list, su, share ? *share : alone, tag, call)
+#if FNX_27B || FNX_35B || FNX_NANO || FNX_DS41
+#define FNX_RR(t) FNX_RR_(t, false, false)
+#else
+#define FNX_RR(t) if (share) FNX_RR_(t, true, true); else if (W16) FNX_RR_(t, true, false); else FNX_RR_(t, false, false)
+#endif
     switch (T) {
         case 1: FNX_RR(1); break;
         case 2: FNX_RR(2); break;
@@ -2132,6 +2144,7 @@ void router_route(const float* W, const float* x, float* logits, int T, int* top
         case 16: FNX_RR(16); break;
         default: throw std::runtime_error("router_route: T out of range");
     }
+#undef FNX_RR_
 #undef FNX_RR
     ck_launch("router_route");
 }

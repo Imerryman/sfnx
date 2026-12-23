@@ -315,6 +315,9 @@ bin/s27_bw_probe: build/tool_s27_bw_probe.o
 bin/kbench bin/s27_probe bin/s27_ring_test bin/moe_mma_bench bin/topk_test bin/qsa_split_test bin/kv_page_test: bin/%: build/tool_%.o $(KERN_OBJ) build/moe_mma.o
 	@mkdir -p bin
 	$(NVCC) $(NVFLAGS) -o $@ $^
+bin/router_share_bench: build/tool_router_share_bench.o build/sum_direct.o $(KERN_OBJ) build/moe_mma.o
+	@mkdir -p bin
+	$(NVCC) $(NVFLAGS) -o $@ $^
 bin/hc_share_bench: build/tool_hc_share_bench.o build/hc_share.o build/sum_direct.o $(KERN_OBJ) build/moe_mma.o
 	@mkdir -p bin
 	$(NVCC) $(NVFLAGS) -o $@ $^

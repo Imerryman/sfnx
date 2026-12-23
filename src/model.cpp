@@ -195,6 +195,11 @@ DW& ec_gu(LayerW& L) { return L.gu_e; }
 DW& ec_dn(LayerW& L) { return L.down_e; }
 #endif
 
+bool on_router16() {   // router16() below, in the file's own order
+    static const bool v = env_flag("FNX_ROUTER16");
+    if (v && (FNX_27B || FNX_35B || FNX_NANO || FNX_DS41)) throw std::runtime_error("FNX_ROUTER16: Flash-Next's engine only");
+    return v;
+}
 struct Up {
     CardW& c;
     Store* store = nullptr;               // the lab's holder: the shared memory instead of cudaMalloc / cudaHostAlloc
@@ -723,14 +728,30 @@ struct Up {
         return w;
     }
     // f32 tensors' rows one after another
-    float* f32_cat(const Tensor& t1, const Tensor& t2, size_t row_floats) {
+    std::vector<float> f32_cat(const Tensor& t1, const Tensor& t2, size_t row_floats) {
         if (t1.type != T_F32 || t2.type != T_F32 || t1.ne[0] != t2.ne[0]) throw std::runtime_error(t1.name + " and " + t2.name + " do not stack");
         if ((size_t) t1.ne[0] != row_floats)
             throw std::runtime_error(t1.name + " is " + std::to_string(t1.ne[0]) + " floats a row, not the " + std::to_string(row_floats) +
                                      " its reader takes");
         std::vector<float> h((const float*) t1.data, (const float*) t1.data + t1.ne[0] * t1.ne[1]);
         h.insert(h.end(), (const float*) t2.data, (const float*) t2.data + t2.ne[0] * t2.ne[1]);
-        return put<float>(h.data(), h.size() * 4);
+        return h;
+    }
+    // n F32 values as BF16, when every one is such a value (its lower half zero: a BF16 checkpoint's); null when not
+    uint16_t* bf16_exact(const float* v, size_t n) {
+        std::vector<uint16_t> h(n);
+        for (size_t i = 0; i < n; ++i) {
+            uint32_t u;
+            std::memcpy(&u, v + i, 4);
+            if (u & 0xffffu) return nullptr;
+            h[i] = (uint16_t) (u >> 16);
+        }
+        return put<uint16_t>(h.data(), h.size() * 2);
+    }
+    // the router's rows and the shared expert's gate under them: router16 with FNX_ROUTER16=1 where it is exact, else router
+    template <class Layer> void router(Layer& w, const std::vector<float>& h) {
+        if (on_router16()) w.router16 = bf16_exact(h.data(), h.size());
+        if (!w.router16) w.router = put<float>(h.data(), h.size() * 4);
     }
     // per expert: every row, input blocks [b0, b1) (down), expert-major
     DW expert_cols(const Tensor& t, int b0, int b1, size_t& stride, const char** host_of = nullptr) {
@@ -1466,7 +1487,7 @@ void load_card(Stager& st, CardW& c, const std::vector<std::vector<char>>& resid
             throw std::runtime_error("fnx: " + gi.name + " holds " + std::to_string(gi.ne[1]) + " rows and " + gs.name + " " +
                                      std::to_string(gs.ne[1]) + ", not the " + std::to_string(NEXP) +
                                      " gate rows and 1 shared row k_router_route reads");
-        w.router = up.f32_cat(gi, gs, N);
+        up.router(w, up.f32_cat(gi, gs, N));
         if (!is_attn(l)) {
             constexpr int QKV_ROWS = 2 * NKH * HS + NVH * HS;
             if (st.has(l, blk + "attn_qkv_gate.weight")) {   // q | k | v rows, then the gate's
@@ -1905,7 +1926,7 @@ void load_mtp_card(const Model& m, const MtpFiles& f, const CardW& c, const std:
         };
         floats(r, (size_t) NEXP * N, h.data());
         floats(sg, (size_t) N, h.data() + (size_t) NEXP * N);
-        w.router = up.put<float>(h.data(), h.size() * 4);
+        up.router(w, h);
     }
     w.wq = up.dense(up.rows(f["self_attn.q_proj.weight"], qrows_all));
     w.wk = up.dense(up.rows(f["self_attn.k_proj.weight"], kvrows_all));
@@ -2757,7 +2778,7 @@ void card_ptrs(CardW& c, F f) {
         f(c.ple_norm_query), f(c.ple_norm_conv), f(c.ple_conv);
     for (LayerW& w : c.L) {
         for (int h = 0; h < 2; ++h) f(w.hc_norm[h]), q8(w.hc_down[h]), q8(w.hc_up[h]), f(w.hc_inj[h]);
-        f(w.router), dw(w.qkv), dw(w.z), dw(w.ssm_out), dw(w.qkvz), f(w.ab), f(w.conv), f(w.alpha), f(w.beta), f(w.ssm_a),
+        f(w.router), f(w.router16), dw(w.qkv), dw(w.z), dw(w.ssm_out), dw(w.qkvz), f(w.ab), f(w.conv), f(w.alpha), f(w.beta), f(w.ssm_a),
             f(w.dt_bias), f(w.ssm_norm);
         dw(w.wq), dw(w.wk), dw(w.wv), dw(w.wo), f(w.q_norm), f(w.k_norm), f(w.idx_wq), f(w.idx_wk), dw(w.idx_qk), f(w.idx_qn),
             f(w.idx_kn);
@@ -2767,7 +2788,7 @@ void card_ptrs(CardW& c, F f) {
     for (const char*& p : c.ec_host_dn) f(p);
 }
 #if !FNX_27B
-static_assert(sizeof(LayerW) == 1096, "LayerW changed: put its new addresses in card_ptrs, then update this size");
+static_assert(sizeof(LayerW) == 1104, "LayerW changed: put its new addresses in card_ptrs, then update this size");
 #endif
 }  // namespace
 

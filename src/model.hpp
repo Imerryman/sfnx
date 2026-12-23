@@ -252,6 +252,7 @@ struct LayerW {
     uint16_t* hc_inj[2] = {};          // bf16 [HC][D], or null with hc_inj_q8
     bool hc_inj_q8[2] = {};            // the GGUF's hc_*_down_inject: the inject rows are hc_down's last HC (Q8_0 or 16-bit)
     float* router = nullptr;           // f32 [NEXP + 1][N]: the router's rows, then the shared expert's gate
+    uint16_t* router16 = nullptr;      // the same as BF16 in its place (router null), where every value is one (FNX_ROUTER16=1)
     // recurrent slice: this card's key heads and their value heads
     DW qkv, z, ssm_out;                // qkv rows: q (nk*HS), k (nk*HS), v (nv*HS); ssm_out: [N][nv*HS]
     DW qkvz;                           // qkv rows then z rows, one matrix
