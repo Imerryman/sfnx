@@ -10,6 +10,7 @@
 #include "pipe.cuh"          // ds41 WP5b
 #include "pipe_remote.hpp"   // ds41 WP5b
 #include "prompt_passes.hpp"
+#include "modules.hpp"
 #include "sum_direct.hpp"
 #include "pf_common.cuh"
 #include "engine.hpp"
@@ -1609,3 +1610,5 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
 }
 
 }  // namespace fnx
+
+FNX_CODE_MODULE

@@ -1,6 +1,7 @@
 // The prompt path's routed experts on the tensor cores (moe_mma.cuh), in an object of their own so a change to them
 // recompiles in seconds.
 #include "kernels.hpp"
+#include "modules.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -104,3 +105,5 @@ void moe_down_mma(const DW& A, size_t sa, const BigJob* jobs, const int* njobs, 
 }
 
 }  // namespace fnx
+
+FNX_CODE_MODULE

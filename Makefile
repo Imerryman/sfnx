@@ -48,7 +48,7 @@ MAKEFLAGS += --no-builtin-rules
 build: bin/sfnx bin/sfnx-vision
 test-bin: bin/fnx_run bin/batch_test bin/cache_test bin/sample_test bin/gguf_test bin/topk_test bin/qsa_split_test bin/sfnx_input_test bin/batch_plan_test \
           bin/stage_test bin/pf_ring_plan_test bin/rope_test bin/card_check_test bin/ple_test bin/ff_split_test bin/split_plan bin/kv_layout_test \
-          bin/xfer_bench bin/sum_direct_test bin/lost_word_test
+          bin/xfer_bench bin/sum_direct_test bin/lost_word_test bin/first_launch_test
 CONFIG ?= serve/sfnx.json
 # The config is checked as the front end checks it before loading anything (front.check_config), so a config it would
 # refuse stops the install rather than a boot; what needs the model (the context against its trained length) the engine
@@ -282,7 +282,7 @@ KERN_OBJ := $(foreach p,$(KPARTS),build/kernels_p$(p).o)
 ENG_MODEL := $(if $(filter 1,$(FNX_27B)),s27_,$(if $(filter 1,$(FNX_NANO)),nano_,))
 ENG_EXTRA := $(if $(filter 1,$(FNX_NANO)),build/nano_kernels.o build/nano_model.o,)
 ENG_OBJ := build/gguf.o build/model.o build/ple_io.o build/store.o $(KERN_OBJ) build/moe_mma.o build/$(ENG_MODEL)engine.o build/engine_common.o build/peer_probe.o build/$(ENG_MODEL)prefill.o build/session.o build/batch.o $(ENG_EXTRA)
-ENG_OBJ += build/seq_state.o
+ENG_OBJ += build/seq_state.o build/modules.o
 ENG_OBJ += $(if $(ENG_MODEL),,build/sum_direct.o build/hc_share.o build/q_share.o)   # FNX_RING_DIRECT, FNX_HC_SHARE and FNX_Q_SHARE, engine.cu's windows
 ENG_OBJ += build/engine_stages.o   # ds41 (WP5): the pipeline stages' windows (a model without stages compiles its stubs)
 PIC := -Xcompiler -fPIC
@@ -321,6 +321,10 @@ bin/router_share_bench: build/tool_router_share_bench.o build/sum_direct.o $(KER
 bin/hc_share_bench: build/tool_hc_share_bench.o build/hc_share.o build/sum_direct.o $(KERN_OBJ) build/moe_mma.o
 	@mkdir -p bin
 	$(NVCC) $(NVFLAGS) -o $@ $^
+# what a first launch waits for, and every module loaded ahead (src/modules.hpp), on one or two cards
+bin/first_launch_test: build/tool_first_launch_test.o build/modules.o build/sum_direct.o $(KERN_OBJ) build/moe_mma.o
+	@mkdir -p bin
+	$(NVCC) $(NVFLAGS) -o $@ $^ -lcuda -lpthread
 # the sums straight to every card (src/sum_direct.cu) on the cards: values, their range, a card that never comes
 bin/xfer_bench bin/sum_direct_test: bin/%: build/tool_%.o build/sum_direct.o $(KERN_OBJ) build/moe_mma.o
 	@mkdir -p bin
@@ -341,7 +345,7 @@ bin/fnx_run bin/sample_test bin/cache_test bin/lanes_test bin/batch_test bin/nan
 # model's code (gguf, model) to the library
 LAB_OBJ := $(KERN_OBJ) build/moe_mma.o build/engine.o build/engine_common.o build/peer_probe.o build/prefill.o build/session.o build/batch.o build/pic/tool_fnx_run.o
 LAB_OBJ += build/engine_stages.o   # ds41 (WP5)
-LAB_OBJ += build/sum_direct.o build/hc_share.o build/q_share.o
+LAB_OBJ += build/sum_direct.o build/hc_share.o build/q_share.o build/modules.o
 LAB_OBJ += build/seq_state.o       # shared host state accounting/destruction must resolve inside the lab too
 build/pic/tool_fnx_run.o: tools/fnx_run.cpp $(STAMPS)
 	@mkdir -p build/pic

@@ -527,6 +527,38 @@ With the setting on and no guess made (`FNX_AHEAD_MIN=2`), 1,536 sampled tokens 
 windows' own. Not run: `lab.sh exact` on long64, and eight cards; the four-card last stage has run on six cards, two
 first and four last (`two-four`, in 21 bits: code1 99.00%, 5.74e-4; edit1 100.00%, 1.00e-5).
 
+## A start that hung
+
+On 2026-12-18 a served start on four V100s stood still after its arena line, until it was ended by hand 7 minutes later. Four
+settings were on together for the first time: `FNX_PAR_LAUNCH`, `FNX_READ_DECODE_SHARE`, `giveway_new_tokens`, and one that was
+never merged and had a prompt pass's layers enqueued from a thread per card. Nobody took a stack.
+
+**Certain:**
+
+- **No card was running a kernel.** The hottest one cooled to 35 C and stayed there. On these cards a loaded, idle one settles
+  at 37 C, and one with kernels for more than half of the time at 47 C or more. So it was no wait inside a kernel.
+- **The host was still enqueueing.** The next thing after that line is the warm-up, and its first step a prompt pass. A pass
+  that does not finish within 120 s of its last launch ends with an error, and none came.
+- **The first launch out of a code module holds the host until the card is idle.** Under `nsys`, `k_pipe_fold`'s did for 170 ms
+  behind a queued prompt pass, and the kernel ran as the call returned. `bin/qsa_split_test` failed 11 of its 46 cases that way
+  before it loaded its kernels ahead. NVIDIA's programming guide describes the deadlock under "Lazy loading".
+- **The other three settings start together**, and have ever since.
+
+**Inferred:**
+
+- That it was this: a card waited in its stream for another card's part of a sum (`cuStreamWaitValue32`, which has no limit),
+  its thread was held in a module's first launch, and the thread that owed it that part could not launch either. The driver
+  seems to take one launch at a time: four threads enqueued a pass no faster than one.
+- That johnfink8/sfnx #37, a server that stood still in a prompt read with one core busy inside `libcuda` and its cards idle,
+  is the same. The signs are alike. But in the traces here no launch after the warm-up held the host for more than 0.5 ms.
+
+What has changed since: every kernel of the program is on every card before the first wait (`src/modules.hpp`;
+`bin/first_launch_test`). A card that never launches ends a window in seconds, not in some 40 minutes (`src/lost_word.cuh`;
+`bin/lost_word_test`). The front end ends an engine that owes an answer and says nothing (`engine_silence_s`).
+
+Should one stand still again, take the stack before ending it: `gdb -p PID -batch -ex "thread apply all bt"`, or
+`/proc/PID/task/*/stack` as root, and `nvidia-smi`.
+
 ## Other GPUs
 
 `ARCH=80`, `89`, `90`, `100` and `120` ([docs/config.md](config.md#other-gpus)) have never run: every object compiles

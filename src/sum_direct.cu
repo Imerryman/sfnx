@@ -1,4 +1,5 @@
 #include "sum_direct.hpp"
+#include "modules.hpp"
 #include "lost_word.cuh"
 
 #include <cuda_fp16.h>
@@ -111,3 +112,5 @@ void sum_direct(const SumDirect& s, float* x, int T, int call, void* st, const R
 }
 
 }  // namespace fnx
+
+FNX_CODE_MODULE

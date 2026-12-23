@@ -1,4 +1,5 @@
 #include "q_share.hpp"
+#include "modules.hpp"
 #include "lost_word.cuh"
 
 #include <cuda_runtime.h>
@@ -44,3 +45,5 @@ void q_swap(const QShare& s, int T, const unsigned* tag, int call, void* st) {
 }
 
 }  // namespace fnx
+
+FNX_CODE_MODULE

@@ -1,4 +1,5 @@
 #include "hc_share.hpp"
+#include "modules.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -9,8 +10,8 @@
 #include <vector>
 
 #include "common.cuh"
-
 #include "lost_word.cuh"
+
 namespace fnx {
 
 struct Q8Twin {   // kernels.cu's
@@ -322,3 +323,5 @@ void hc_read_shared(float* R, const float* bo, const float* inj_prev, const floa
 }
 
 }  // namespace fnx
+
+FNX_CODE_MODULE
