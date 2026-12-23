@@ -408,9 +408,8 @@ std::vector<BlockDraft> Engine::draft_block(const std::vector<int>& lanes,const 
     const auto t0=std::chrono::steady_clock::now();
 #if FNX_DS41
     block_source_->alone(in_flight()==0&&!bulk_reading());
-    // The sampler is through, and this draft runs on the first stage's cards: once it has its rows from the last stage, that has nothing to wait for. Not
-    // before: a draft behind the other streams' next window there took 37 ms and not 7, and once it had come to that it stayed so.
-    if(stage_of(m_.ds41_rt->plan.draft.owner)!=nstages()-1){block_source_->gather();start_next();}
+    // The sampler is through, and this draft runs on the first stage's cards: the last stage has nothing to wait for.
+    if(stage_of(m_.ds41_rt->plan.draft.owner)!=nstages()-1)start_next();
 #else
     block_source_->alone(in_flight()==0);
 #endif

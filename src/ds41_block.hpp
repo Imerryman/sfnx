@@ -22,7 +22,6 @@ public:
     std::vector<BlockDraft> draft(const std::vector<BlockRequest>&) override;
     void alone(bool yes) override { alone_ = yes; }
     void exclusive(std::function<Hold()> lock) override { lock_ = std::move(lock); }
-    void gather() override;
     void record() override;
     void seed(int T); // taps/seed_rows already filled on stream
     void attach_taps(int device, cudaStream_t stream);
@@ -37,7 +36,7 @@ public:
 private:
     int device_, nlanes_;
     const int fast_ = draft_fast_option();
-    bool alone_ = false, seed_open_ = false, gathered_ = false;
+    bool alone_ = false, seed_open_ = false;
     cudaStream_t stream_;
     int tap_device_ = -1;
     cudaStream_t tap_stream_ = nullptr, seed_stream_ = nullptr, remote_draft_stream_ = nullptr;
