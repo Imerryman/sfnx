@@ -31,24 +31,24 @@ int block_rows(int rows, int jobs, int least) {
     while (n > least && rows / n * jobs < 320) n /= 2;
     return n;
 }
-template <iq::Kind K, bool C>
+template <iq::Kind K, int V>
 void go_gu(const IqArgs& a, int jobs, int cap, cudaStream_t st) {
     const int rows = block_rows(2 * a.ffs, jobs, IQ_GU_ROWS);
     const dim3 grid(2 * a.ffs / rows, jobs);
     switch (cap) {
-        case 1: k_iq_gu<K, 1, C><<<grid, IQ_THREADS, iq_gu_smem<K, C>(1), st>>>(a, rows); break;
-        case 2: k_iq_gu<K, 2, C><<<grid, IQ_THREADS, iq_gu_smem<K, C>(2), st>>>(a, rows); break;
-        default: k_iq_gu<K, 4, C><<<grid, IQ_THREADS, iq_gu_smem<K, C>(4), st>>>(a, rows);
+        case 1: k_iq_gu<K, 1, V><<<grid, IQ_THREADS, iq_gu_smem<K, V>(1), st>>>(a, rows); break;
+        case 2: k_iq_gu<K, 2, V><<<grid, IQ_THREADS, iq_gu_smem<K, V>(2), st>>>(a, rows); break;
+        default: k_iq_gu<K, 4, V><<<grid, IQ_THREADS, iq_gu_smem<K, V>(4), st>>>(a, rows);
     }
 }
-template <iq::Kind K, bool C>
+template <iq::Kind K, int V>
 void go_dn(const IqArgs& a, int jobs, int cap, int n, cudaStream_t st) {
     const int rows = block_rows(N, jobs, IQ_DN_ROWS), nb = a.ffs / 32;
     const dim3 grid(N / rows, jobs);
     switch (cap) {
-        case 1: k_iq_dn<K, 1, C><<<grid, IQ_THREADS, iq_dn_smem<K, C>(1, n, nb), st>>>(a, rows); break;
-        case 2: k_iq_dn<K, 2, C><<<grid, IQ_THREADS, iq_dn_smem<K, C>(2, n, nb), st>>>(a, rows); break;
-        default: k_iq_dn<K, 4, C><<<grid, IQ_THREADS, iq_dn_smem<K, C>(4, n, nb), st>>>(a, rows);
+        case 1: k_iq_dn<K, 1, V><<<grid, IQ_THREADS, iq_dn_smem<K, V>(1, n, nb), st>>>(a, rows); break;
+        case 2: k_iq_dn<K, 2, V><<<grid, IQ_THREADS, iq_dn_smem<K, V>(2, n, nb), st>>>(a, rows); break;
+        default: k_iq_dn<K, 4, V><<<grid, IQ_THREADS, iq_dn_smem<K, V>(4, n, nb), st>>>(a, rows);
     }
 }
 
@@ -61,7 +61,7 @@ void experts_iq(ExpertKinds kinds, const MxExperts& gu, const MxExperts& dn, int
     need((gu.p || gu.ep) && (dn.p || dn.ep) && jobs && njobs && njobs_cap >= 1 && picks >= 1 && xq && xd && topw && gu_f32 && hq && part && ps >= N, "its arguments");
     need((size_t) xq % 16 == 0 && (size_t) hq % 16 == 0, "16-byte aligned rows");
     const int n = std::min(T, JOB_ROWS), cap = n <= 2 ? n : 4, nb = ffs / 32;
-    const bool words = way & IQ_WORDS;
+    const int v = way & IQ_WORDS ? 0 : way & IQ_ARITH ? 2 : 1;
     const auto* h = static_cast<const int8_t*>(hq);
     IqArgs a{};
     a.fb0 = fb0, a.ffs = ffs, a.jobs = jobs, a.njobs = njobs, a.x = xq, a.xd = xd, a.gu = gu_f32, a.h = h, a.out = part, a.os = ps, a.once = way & IQ_ONCE;
@@ -69,10 +69,10 @@ void experts_iq(ExpertKinds kinds, const MxExperts& gu, const MxExperts& dn, int
     a.base = static_cast<const char*>(gu.p), a.stride = gu.stride, a.ep = gu.ep;
     switch (kinds.gu) {
         case iq::Kind::MXFP4: experts_split_gu(gu, ffs, jobs, njobs, njobs_cap, xq, xd, gu_f32, T, st); break;
-        case iq::Kind::IQ2_XXS: words ? go_gu<iq::Kind::IQ2_XXS, false>(a, njobs_cap, cap, st) : go_gu<iq::Kind::IQ2_XXS, true>(a, njobs_cap, cap, st); break;
-        case iq::Kind::IQ2_XS: words ? go_gu<iq::Kind::IQ2_XS, false>(a, njobs_cap, cap, st) : go_gu<iq::Kind::IQ2_XS, true>(a, njobs_cap, cap, st); break;
-        case iq::Kind::IQ2_S: words ? go_gu<iq::Kind::IQ2_S, false>(a, njobs_cap, cap, st) : go_gu<iq::Kind::IQ2_S, true>(a, njobs_cap, cap, st); break;
-        case iq::Kind::IQ3_XXS: go_gu<iq::Kind::IQ3_XXS, true>(a, njobs_cap, cap, st); break;   // (the same table either way)
+        case iq::Kind::IQ2_XXS: v == 0 ? go_gu<iq::Kind::IQ2_XXS, 0>(a, njobs_cap, cap, st) : v == 1 ? go_gu<iq::Kind::IQ2_XXS, 1>(a, njobs_cap, cap, st) : go_gu<iq::Kind::IQ2_XXS, 2>(a, njobs_cap, cap, st); break;
+        case iq::Kind::IQ2_XS: v == 0 ? go_gu<iq::Kind::IQ2_XS, 0>(a, njobs_cap, cap, st) : v == 1 ? go_gu<iq::Kind::IQ2_XS, 1>(a, njobs_cap, cap, st) : go_gu<iq::Kind::IQ2_XS, 2>(a, njobs_cap, cap, st); break;
+        case iq::Kind::IQ2_S: v == 0 ? go_gu<iq::Kind::IQ2_S, 0>(a, njobs_cap, cap, st) : go_gu<iq::Kind::IQ2_S, 1>(a, njobs_cap, cap, st); break;   // (1 and 2 are the same here)
+        case iq::Kind::IQ3_XXS: go_gu<iq::Kind::IQ3_XXS, 1>(a, njobs_cap, cap, st); break;   // (and all three here)
         default: need(false, std::string("no kernel for gate and up in ") + iq::name(kinds.gu));
     }
     ck("experts_iq: gate and up");
@@ -80,9 +80,9 @@ void experts_iq(ExpertKinds kinds, const MxExperts& gu, const MxExperts& dn, int
     a.base = static_cast<const char*>(dn.p), a.stride = dn.stride, a.ep = dn.ep;
     switch (kinds.dn) {
         case iq::Kind::MXFP4: experts_split_down(dn, ffs, jobs, njobs, njobs_cap, picks, hq, part, ps, T, st); break;
-        case iq::Kind::IQ2_XXS: words ? go_dn<iq::Kind::IQ2_XXS, false>(a, njobs_cap, cap, n, st) : go_dn<iq::Kind::IQ2_XXS, true>(a, njobs_cap, cap, n, st); break;
-        case iq::Kind::IQ3_XXS: go_dn<iq::Kind::IQ3_XXS, true>(a, njobs_cap, cap, n, st); break;
-        case iq::Kind::IQ3_S: words ? go_dn<iq::Kind::IQ3_S, false>(a, njobs_cap, cap, n, st) : go_dn<iq::Kind::IQ3_S, true>(a, njobs_cap, cap, n, st); break;
+        case iq::Kind::IQ2_XXS: v == 0 ? go_dn<iq::Kind::IQ2_XXS, 0>(a, njobs_cap, cap, n, st) : v == 1 ? go_dn<iq::Kind::IQ2_XXS, 1>(a, njobs_cap, cap, n, st) : go_dn<iq::Kind::IQ2_XXS, 2>(a, njobs_cap, cap, n, st); break;
+        case iq::Kind::IQ3_XXS: go_dn<iq::Kind::IQ3_XXS, 1>(a, njobs_cap, cap, n, st); break;
+        case iq::Kind::IQ3_S: v == 0 ? go_dn<iq::Kind::IQ3_S, 0>(a, njobs_cap, cap, n, st) : go_dn<iq::Kind::IQ3_S, 1>(a, njobs_cap, cap, n, st); break;
         default: need(false, std::string("no kernel for down in ") + iq::name(kinds.dn));
     }
     ck("experts_iq: down");

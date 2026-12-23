@@ -6,12 +6,13 @@
 // A block copies its kind's tables into shared memory (they come with its job: one trip), as words that need one lookup for eight values:
 //   IQ2_*    E[index]: nibble j = 2 x (0, 1 or 2 for 8, 25, 43); S[sign index or byte]: nibble j = 1 where value j is negative.
 //            Their OR picks each value out of 8, -8, 25, -25, 43, -43 by one byte permute a word: signed bytes, no bias.
-//            Compact (C): S in 16 bits, one multiplication from the nibbles (IQ2_XXS, IQ2_XS: 64 words, two at most in a bank), and
-//            IQ2_S's sign bytes spread by two multiplications without a table: less for the load unit, a little more to compute
+//            Three ways (V) to its signs, the same bits, from more lookups to more arithmetic: 0, S as above. 1, S in 16 bits, one
+//            multiplication from the nibbles (64 words, two at most in a bank), and IQ2_S's sign bytes spread by two multiplications.
+//            2, no table: IQ2_XXS's and IQ2_XS's four sign indices to bytes with their eighth signs, spread like IQ2_S's
 //   IQ3_XXS  W[index | 4 signs << 8]: four signed bytes, one lookup a word (16 KB)
 //   IQ3_S    K[index]: nibbles 8 + k of the values 2 k + 1, for a group's first and second four; F[sign byte]: 15 in the nibbles of the
 //            negative ones. (K | K') ^ F has c with the value 2 c - 15, so a group's sum is 2 x the sum of c q - 15 x the sum of q: its
-//            even and its odd nibbles are bytes by a mask, and q lies in that order (iq_order). Compact: F by arithmetic
+//            even and its odd nibbles are bytes by a mask, and q lies in that order (iq_order). V 1 and 2: F by arithmetic
 //
 // How a row's terms are added is the same for every job, window and block size, so its bits depend on nothing else:
 //   gate, up   the 160 units in four parts of 40; in a part eight lanes take the units 8 k + lane one after another (fma), then a tree over
@@ -63,6 +64,16 @@ constexpr IqTable<576> iq_table_2xs_c() {
     for (int i = 0; i < 128; ++i) t.w[512 + i / 2] |= iq_half(iq_even(i)) << 16 * (i % 2);
     return t;
 }
+constexpr IqTable<256> iq_table_2xxs_e() {
+    IqTable<256> t{};
+    for (int i = 0; i < 256; ++i) t.w[i] = IQ_E_XXS[i];
+    return t;
+}
+constexpr IqTable<512> iq_table_2xs_e() {
+    IqTable<512> t{};
+    for (int i = 0; i < 512; ++i) t.w[i] = IQ_E_XS[i];
+    return t;
+}
 constexpr IqTable<1024> iq_table_2s_c() {
     IqTable<1024> t{};
     for (int i = 0; i < 1024; ++i) t.w[i] = IQ_E_S[i];
@@ -102,6 +113,8 @@ constexpr IqTable<1280> iq_table_3s() {
     for (int i = 0; i < 256; ++i) t.w[1024 + i] = iq_spread(i, 15);
     return t;
 }
+__device__ constexpr IqTable<256> IQ_T_2XXS_E = iq_table_2xxs_e();
+__device__ constexpr IqTable<512> IQ_T_2XS_E = iq_table_2xs_e();
 __device__ constexpr IqTable<320> IQ_T_2XXS_C = iq_table_2xxs_c();
 __device__ constexpr IqTable<576> IQ_T_2XS_C = iq_table_2xs_c();
 __device__ constexpr IqTable<1024> IQ_T_2S_C = iq_table_2s_c();
@@ -112,22 +125,27 @@ __device__ constexpr IqTable<1280> IQ_T_2S = iq_table_2s();
 __device__ constexpr IqTable<4096> IQ_T_3XXS = iq_table_3xxs();
 __device__ constexpr IqTable<1280> IQ_T_3S = iq_table_3s();
 
-template <iq::Kind K, bool C> struct IqTab;
-#define FNX_IQ_TAB(kind, compact, words, table)                                                                   \
-    template <> struct IqTab<iq::Kind::kind, compact> {                                                            \
+template <iq::Kind K, int V> struct IqTab;
+#define FNX_IQ_TAB(kind, way, words, table)                                                                       \
+    template <> struct IqTab<iq::Kind::kind, way> {                                                                \
         static constexpr int WORDS = words;                                                                        \
         __device__ __forceinline__ static const uint4* at() { return reinterpret_cast<const uint4*>(table.w); }  \
     };
-FNX_IQ_TAB(IQ2_XXS, false, 384, IQ_T_2XXS)
-FNX_IQ_TAB(IQ2_XS, false, 640, IQ_T_2XS)
-FNX_IQ_TAB(IQ2_S, false, 1280, IQ_T_2S)
-FNX_IQ_TAB(IQ3_XXS, false, 4096, IQ_T_3XXS)
-FNX_IQ_TAB(IQ3_S, false, 1280, IQ_T_3S)
-FNX_IQ_TAB(IQ2_XXS, true, 320, IQ_T_2XXS_C)
-FNX_IQ_TAB(IQ2_XS, true, 576, IQ_T_2XS_C)
-FNX_IQ_TAB(IQ2_S, true, 1024, IQ_T_2S_C)
-FNX_IQ_TAB(IQ3_XXS, true, 4096, IQ_T_3XXS)
-FNX_IQ_TAB(IQ3_S, true, 1024, IQ_T_3S_C)
+FNX_IQ_TAB(IQ2_XXS, 0, 384, IQ_T_2XXS)
+FNX_IQ_TAB(IQ2_XS, 0, 640, IQ_T_2XS)
+FNX_IQ_TAB(IQ2_S, 0, 1280, IQ_T_2S)
+FNX_IQ_TAB(IQ3_XXS, 0, 4096, IQ_T_3XXS)
+FNX_IQ_TAB(IQ3_S, 0, 1280, IQ_T_3S)
+FNX_IQ_TAB(IQ2_XXS, 1, 320, IQ_T_2XXS_C)
+FNX_IQ_TAB(IQ2_XS, 1, 576, IQ_T_2XS_C)
+FNX_IQ_TAB(IQ2_S, 1, 1024, IQ_T_2S_C)
+FNX_IQ_TAB(IQ3_XXS, 1, 4096, IQ_T_3XXS)
+FNX_IQ_TAB(IQ3_S, 1, 1024, IQ_T_3S_C)
+FNX_IQ_TAB(IQ2_XXS, 2, 256, IQ_T_2XXS_E)
+FNX_IQ_TAB(IQ2_XS, 2, 512, IQ_T_2XS_E)
+FNX_IQ_TAB(IQ2_S, 2, 1024, IQ_T_2S_C)
+FNX_IQ_TAB(IQ3_XXS, 2, 4096, IQ_T_3XXS)
+FNX_IQ_TAB(IQ3_S, 2, 1024, IQ_T_3S_C)
 #undef FNX_IQ_TAB
 
 // ---- a row-unit
@@ -178,12 +196,22 @@ __device__ __forceinline__ IqPiece iq_piece(const char* a, const char* rest, int
 __device__ __forceinline__ unsigned iq_nibbles(unsigned s) { return ((s * 0x00040201u) & 0x03007007u) * 0x49u & 0x11111111u; }
 // a sign index's nibbles from the compact table (h: its 16 bits)
 __device__ __forceinline__ unsigned iq_unhalf(unsigned h) { return h * 0x8001u & 0x11111111u; }
+// the four sign indices of a row-unit as bytes, each with the eighth sign that makes its negative ones even in number
+template <iq::Kind K>
+__device__ __forceinline__ unsigned iq_sign_bytes(unsigned lo, unsigned hi) {
+    unsigned n;
+    if constexpr (K == iq::Kind::IQ2_XS) n = (lo >> 9 & 0x007f007fu) | (hi >> 1 & 0x7f007f00u);   // each above its grid index: groups 0, 2, 1, 3
+    else n = (hi & 0x7fu) | (hi << 1 & 0x7f00u) | (hi << 2 & 0x7f0000u) | (hi << 3 & 0x7f000000u);  // IQ2_XXS, IQ3_XXS: seven bits after seven
+    unsigned odd = n ^ n >> 4;
+    odd ^= odd >> 2, odd ^= odd >> 1;
+    return n | (odd & 0x01010101u) << 7;
+}
 // its row r as eight words of signed bytes (IQ3_S: c of a group's even and odd values) and the weights 2 s + 1 of the values 0..15 and 16..31
 struct IqUnit {
     int v[8], w0, w1;
     float D;
 };
-template <iq::Kind K, bool C>
+template <iq::Kind K, int V>
 __device__ __forceinline__ IqUnit iq_unit(const IqPiece& s, int r, const unsigned* t) {
     using iq::Kind;
     IqUnit u;
@@ -191,21 +219,24 @@ __device__ __forceinline__ IqUnit iq_unit(const IqPiece& s, int r, const unsigne
     u.D = iq::unit_scale(K, uint16_t(s.d >> 16 * r));
     if constexpr (iq::grid8(K)) {
         const unsigned e = K == Kind::IQ2_XXS ? 0 : s.r[0] >> (K == Kind::IQ2_XS ? 8 : 16) * r;   // this row's R
+        const unsigned n = V == 2 && K != Kind::IQ2_S ? iq_sign_bytes<K>(lo, hi) : 0;
 #pragma unroll
         for (int g = 0; g < 4; ++g) {
             unsigned x;
             if constexpr (K == Kind::IQ2_XXS) {
                 x = t[lo >> 8 * g & 255];
-                if constexpr (C) x |= iq_unhalf(reinterpret_cast<const uint16_t*>(t + 256)[hi >> 7 * g & 127]);
+                if constexpr (V == 2) x |= iq_nibbles(__byte_perm(n, 0u, 0x4440u + g));
+                else if constexpr (V == 1) x |= iq_unhalf(reinterpret_cast<const uint16_t*>(t + 256)[hi >> 7 * g & 127]);
                 else x |= t[256 + (hi >> 7 * g & 127)];
             } else if constexpr (K == Kind::IQ2_XS) {
                 const unsigned h = (g < 2 ? lo : hi) >> 16 * (g & 1);
                 x = t[h & 511];
-                if constexpr (C) x |= iq_unhalf(reinterpret_cast<const uint16_t*>(t + 512)[h >> 9 & 127]);
+                if constexpr (V == 2) x |= iq_nibbles(__byte_perm(n, 0u, 0x4440u + (g & 1) * 2 + g / 2));   // (bytes of groups 0, 2, 1, 3)
+                else if constexpr (V == 1) x |= iq_unhalf(reinterpret_cast<const uint16_t*>(t + 512)[h >> 9 & 127]);
                 else x |= t[512 + (h >> 9 & 127)];
             } else {
                 x = t[(lo >> 8 * g & 255) | (e >> 2 * g & 3) << 8];
-                if constexpr (C) x |= iq_nibbles(__byte_perm(hi, 0u, 0x4440u + g));
+                if constexpr (V != 0) x |= iq_nibbles(__byte_perm(hi, 0u, 0x4440u + g));
                 else x |= t[1024 + (hi >> 8 * g & 255)];
             }
             u.v[2 * g] = iq_pick(0xe719f808u, 0x0000d52bu, x);
@@ -215,12 +246,7 @@ __device__ __forceinline__ IqUnit iq_unit(const IqPiece& s, int r, const unsigne
         else if constexpr (K == Kind::IQ2_XS) u.w0 = 2 * (e & 15) + 1, u.w1 = 2 * (e >> 4 & 15) + 1;
         else u.w0 = 2 * (e >> 8 & 15) + 1, u.w1 = 2 * (e >> 12 & 15) + 1;
     } else if constexpr (K == Kind::IQ3_XXS) {
-        const unsigned e = s.r[r], i = e & 0x0fffffffu;
-        // the four sign indices in a byte each, their eighth signs in its top bit
-        unsigned n = (i & 0x7f) | (i << 1 & 0x7f00) | (i << 2 & 0x7f0000) | (i << 3 & 0x7f000000);
-        unsigned odd = n ^ n >> 4;
-        odd ^= odd >> 2, odd ^= odd >> 1;
-        n |= (odd & 0x01010101) << 7;
+        const unsigned e = s.r[r], n = iq_sign_bytes<K>(0u, e);
 #pragma unroll
         for (int k = 0; k < 8; ++k) u.v[k] = t[((k < 4 ? lo : hi) >> 8 * (k & 3) & 255) | (n >> 4 * k & 15) << 8];
         u.w0 = u.w1 = 2 * (e >> 28) + 1;
@@ -230,7 +256,7 @@ __device__ __forceinline__ IqUnit iq_unit(const IqPiece& s, int r, const unsigne
         for (int g = 0; g < 4; ++g) {
             const unsigned h = (g < 2 ? lo : hi) >> 16 * (g & 1);
             unsigned f;
-            if constexpr (C) f = iq_nibbles(__byte_perm(signs, 0u, 0x4440u + g)) * 15u;
+            if constexpr (V != 0) f = iq_nibbles(__byte_perm(signs, 0u, 0x4440u + g)) * 15u;
             else f = t[1024 + (signs >> 8 * g & 255)];
             const unsigned c = (t[(h & 255) | (e >> 2 * g & 1) << 8] | t[512 + ((h >> 8 & 255) | (e >> (2 * g + 1) & 1) << 8)]) ^ f;
             u.v[2 * g] = c & 0x0f0f0f0f, u.v[2 * g + 1] = c >> 4 & 0x0f0f0f0f;
@@ -313,14 +339,14 @@ struct IqArgs {
 };
 
 // a block's start: its tables, the number of jobs and its own job in one trip. False: no job
-template <iq::Kind K, bool C>
+template <iq::Kind K, int V>
 __device__ __forceinline__ bool iq_start(const IqArgs& a, Job& jb, unsigned* sm) {
-    constexpr int QUADS = IqTab<K, C>::WORDS / 4, TRIPS = (QUADS + IQ_THREADS - 1) / IQ_THREADS;
+    constexpr int QUADS = IqTab<K, V>::WORDS / 4, TRIPS = (QUADS + IQ_THREADS - 1) / IQ_THREADS;
     const int tid = threadIdx.x;
     uint4 t[TRIPS];
 #pragma unroll
     for (int i = 0; i < TRIPS; ++i)
-        if (tid + i * IQ_THREADS < QUADS) t[i] = IqTab<K, C>::at()[tid + i * IQ_THREADS];
+        if (tid + i * IQ_THREADS < QUADS) t[i] = IqTab<K, V>::at()[tid + i * IQ_THREADS];
     const unsigned jobs = *a.njobs;
     if (tid == 0) jb = a.jobs[blockIdx.y];
     if (blockIdx.y >= jobs) return false;
@@ -343,7 +369,7 @@ __device__ __forceinline__ IqX iq_x(const IqArgs& a, int at) {   // at: a row's 
     iq_order<K>(x);
     return x;
 }
-template <iq::Kind K, int TT, bool C>
+template <iq::Kind K, int TT, int V>
 __device__ __forceinline__ void iq_gu_rows(const IqArgs& a, const Job& jb, const char* m, int rows, int first, const unsigned* t, float* part) {
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, c = lane & 7, p = lane >> 3, sec = warp % IQ_PARTS, two = warp / IQ_PARTS, n = jb.n;
     const int k0 = sec * (IQ_KB / IQ_PARTS), k1 = k0 + IQ_KB / IQ_PARTS;
@@ -375,7 +401,7 @@ __device__ __forceinline__ void iq_gu_rows(const IqArgs& a, const Job& jb, const
                 __syncwarp();   // the loads before the sums
 #pragma unroll
                 for (int r = 0; r < 2; ++r) {
-                    const IqUnit u = iq_unit<K, C>(s, r, t);
+                    const IqUnit u = iq_unit<K, V>(s, r, t);
 #pragma unroll
                     for (int j = 0; j < TT; ++j) acc[r * TT + j] = iq_term<K>(u, x[j], acc[r * TT + j]);
                 }
@@ -383,7 +409,7 @@ __device__ __forceinline__ void iq_gu_rows(const IqArgs& a, const Job& jb, const
                 s = piece(k);
                 IqX x[2] = {iq_x<K>(a, from[0] + 8 * k + c), iq_x<K>(a, from[1] + 8 * k + c)};
                 __syncwarp();
-                const IqUnit u[2] = {iq_unit<K, C>(s, 0, t), iq_unit<K, C>(s, 1, t)};
+                const IqUnit u[2] = {iq_unit<K, V>(s, 0, t), iq_unit<K, V>(s, 1, t)};
 #pragma unroll
                 for (int j0 = 0; j0 < TT; j0 += 2) {
                     if (j0) {
@@ -414,23 +440,23 @@ __device__ __forceinline__ void iq_gu_rows(const IqArgs& a, const Job& jb, const
         }
     }
 }
-template <iq::Kind K, int CAP, bool C>
+template <iq::Kind K, int CAP, int V>
 __global__ void __launch_bounds__(IQ_THREADS, 4) k_iq_gu(IqArgs a, int rows) {
     __shared__ Job jb;
     extern __shared__ uint4 iq_sm4[];   // (16-byte aligned: its tables are stored sixteen bytes at a time)
     unsigned* iq_sm = reinterpret_cast<unsigned*>(iq_sm4);
-    if (!iq_start<K, C>(a, jb, iq_sm)) return;
+    if (!iq_start<K, V>(a, jb, iq_sm)) return;
     const char* m = iq_expert(a, jb);
     if (!m) return;
-    float* part = reinterpret_cast<float*>(iq_sm + IqTab<K, C>::WORDS);
-    if (jb.n == 1) iq_gu_rows<K, 1, C>(a, jb, m, rows, 0, iq_sm, part);
+    float* part = reinterpret_cast<float*>(iq_sm + IqTab<K, V>::WORDS);
+    if (jb.n == 1) iq_gu_rows<K, 1, V>(a, jb, m, rows, 0, iq_sm, part);
     else if constexpr (CAP > 1) {
-        if (jb.n == 2) iq_gu_rows<K, 2, C>(a, jb, m, rows, 0, iq_sm, part);
+        if (jb.n == 2) iq_gu_rows<K, 2, V>(a, jb, m, rows, 0, iq_sm, part);
         else if constexpr (CAP > 2)
-            for (int first = 0; first < jb.n; first += 4) iq_gu_rows<K, 4, C>(a, jb, m, rows, first, iq_sm, part);
+            for (int first = 0; first < jb.n; first += 4) iq_gu_rows<K, 4, V>(a, jb, m, rows, first, iq_sm, part);
     }
 }
-template <iq::Kind K, bool C> constexpr size_t iq_gu_smem(int cap) { return size_t(IqTab<K, C>::WORDS + IQ_PARTS * IQ_GU_ROWS * cap) * 4; }
+template <iq::Kind K, int V> constexpr size_t iq_gu_smem(int cap) { return size_t(IqTab<K, V>::WORDS + IQ_PARTS * IQ_GU_ROWS * cap) * 4; }
 
 // ---- down: a warp a part of the slice's units for 64 rows, lane l the rows 2 l and 2 l + 1: 512 bytes of A side by side a step, one unit of h for
 // all lanes. A job's rows of h are in shared memory, in iq_order's order. The weights of the next step on their way while a step is summed
@@ -449,7 +475,7 @@ __device__ __forceinline__ IqPiece iq_dn_piece(const IqArgs& a, const char* m, i
     return iq_piece<K>(unit + size_t(e8) * iq::A_BYTES, rest, lane & 3, d, a.once);
 }
 // soon: the first piece of the first pass, asked for before h was there
-template <iq::Kind K, int TT, bool C>
+template <iq::Kind K, int TT, int V>
 __device__ __forceinline__ void iq_dn_rows(const IqArgs& a, const Job& jb, const char* m, int rows, int first, const unsigned* t, const IqH& h, float* part, const IqPiece& soon) {
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, sec = warp % IQ_PARTS, two = warp / IQ_PARTS, nb = a.ffs / 32, n = jb.n;
     const int u0 = sec * nb / IQ_PARTS, u1 = (sec + 1) * nb / IQ_PARTS;
@@ -468,7 +494,7 @@ __device__ __forceinline__ void iq_dn_rows(const IqArgs& a, const Job& jb, const
             const IqPiece s = next;
             if (u + 1 < u1) next = piece(u + 1);
             __syncwarp();
-            const IqUnit w[2] = {iq_unit<K, C>(s, 0, t), iq_unit<K, C>(s, 1, t)};
+            const IqUnit w[2] = {iq_unit<K, V>(s, 0, t), iq_unit<K, V>(s, 1, t)};
 #pragma unroll
             for (int j = 0; j < TT; ++j)
                 if (TT == 1 || first + j < n) {
@@ -493,15 +519,15 @@ __device__ __forceinline__ void iq_dn_rows(const IqArgs& a, const Job& jb, const
         }
     }
 }
-template <iq::Kind K, int CAP, bool C>
+template <iq::Kind K, int CAP, int V>
 __global__ void __launch_bounds__(IQ_THREADS, 4) k_iq_dn(IqArgs a, int rows) {
     __shared__ Job jb;
     extern __shared__ uint4 iq_sm4[];   // (16-byte aligned: its tables are stored sixteen bytes at a time)
     unsigned* iq_sm = reinterpret_cast<unsigned*>(iq_sm4);
-    if (!iq_start<K, C>(a, jb, iq_sm)) return;
+    if (!iq_start<K, V>(a, jb, iq_sm)) return;
     const char* m = iq_expert(a, jb);
     const int tid = threadIdx.x, nb = a.ffs / 32, items = jb.n * nb, sec = tid / 32 % IQ_PARTS;
-    float* part = reinterpret_cast<float*>(iq_sm + IqTab<K, C>::WORDS);
+    float* part = reinterpret_cast<float*>(iq_sm + IqTab<K, V>::WORDS);
     int4* hq = reinterpret_cast<int4*>(part + IQ_PARTS * IQ_DN_ROWS * CAP);
     float* he = reinterpret_cast<float*>(hq + 2 * items);
     int* hc = reinterpret_cast<int*>(he + items);
@@ -525,14 +551,14 @@ __global__ void __launch_bounds__(IQ_THREADS, 4) k_iq_dn(IqArgs a, int rows) {
     }
     __syncthreads();
     const IqH h{hq, he, hc};
-    if (jb.n == 1) iq_dn_rows<K, 1, C>(a, jb, m, rows, 0, iq_sm, h, part, soon);
+    if (jb.n == 1) iq_dn_rows<K, 1, V>(a, jb, m, rows, 0, iq_sm, h, part, soon);
     else if constexpr (CAP > 1) {
-        if (jb.n == 2) iq_dn_rows<K, 2, C>(a, jb, m, rows, 0, iq_sm, h, part, soon);
+        if (jb.n == 2) iq_dn_rows<K, 2, V>(a, jb, m, rows, 0, iq_sm, h, part, soon);
         else if constexpr (CAP > 2)
-            for (int first = 0; first < jb.n; first += 4) iq_dn_rows<K, 4, C>(a, jb, m, rows, first, iq_sm, h, part, soon);
+            for (int first = 0; first < jb.n; first += 4) iq_dn_rows<K, 4, V>(a, jb, m, rows, first, iq_sm, h, part, soon);
     }
 }
-template <iq::Kind K, bool C>
+template <iq::Kind K, int V>
 constexpr size_t iq_dn_smem(int cap, int n, int nb) {   // n: the most rows of a job
-    return (size_t(IqTab<K, C>::WORDS) + size_t(IQ_PARTS * IQ_DN_ROWS) * cap + size_t(n) * nb * 10) * 4;
+    return (size_t(IqTab<K, V>::WORDS) + size_t(IQ_PARTS * IQ_DN_ROWS) * cap + size_t(n) * nb * 10) * 4;
 }

@@ -144,7 +144,7 @@ void check_pair(const Pair& p, int fb0, int ffs, Rng& g, cudaStream_t st) {
     }
     Dev<const char*> GP(gp), DP(dp);
     for (int T : {1, 2, 3, 4, 6, 8, 11, 16})
-        for (int way : {0, IQ_ONCE, IQ_WORDS}) {
+        for (int way : {0, IQ_ONCE, IQ_WORDS, IQ_ARITH}) {
             if (way && T != 1 && T != 4) continue;
             // rows of one job: up to 16 of 9 experts at 16 rows of a window (hot ones), and every size below
             const Picks pk = picks(T, EXPERTS, T % 2 ? 3 : 0, g);
@@ -167,7 +167,7 @@ void check_pair(const Pair& p, int fb0, int ffs, Rng& g, cudaStream_t st) {
             cu(cudaStreamSynchronize(st));
             const auto q = Q.get(), h = H.get(), h2 = H2.get();
             const auto xd = D.get(), gu = GU.get(), part = P.get();
-            const std::string tag = name(p) + " fb0 " + std::to_string(fb0) + " ffs " + std::to_string(ffs) + " T=" + std::to_string(T) + (way == IQ_ONCE ? " once" : way ? " words" : "");
+            const std::string tag = name(p) + " fb0 " + std::to_string(fb0) + " ffs " + std::to_string(ffs) + " T=" + std::to_string(T) + (way == IQ_ONCE ? " once" : way == IQ_WORDS ? " words" : way ? " arithmetic" : "");
             check(same(h.data(), h2.data(), size_t(np) * ffs) && same(h.data() + size_t(np) * ffs, h2.data() + size_t(np) * ffs, size_t(np) * nb * 4), tag + ": h");
             std::vector<fnx::Job> rows;   // a job a row
             for (const auto& j : pk.jobs)
@@ -336,6 +336,66 @@ std::vector<double> alternate(cudaStream_t st, int reps, const std::vector<std::
     for (auto& e : ev) cudaEventDestroy(e);
     return out;
 }
+// What an instruction of a warp costs an SM, all its 64 warps at it: four independent chains a thread, each step's operand from the step before.
+// Lookups in shared memory: 4 bytes of 1,024 words at random (the grids) or of 4,096 (IQ3_XXS's), 2 bytes of 64 words (the compact signs), every
+// lane a bank of its own, one word for all lanes; 16 bytes of x from the L1; and arithmetic
+constexpr const char* COST[] = {"lookup, 1,024 words", "lookup, 4,096 words", "lookup, 2 of 64 words", "lookup, a bank a lane", "lookup, one word", "16 bytes of x (L1)", "multiply-add", "dot product of 4", "int to float"};
+template <int M>
+__global__ void __launch_bounds__(256, 8) k_cost(const uint4* small, int reps, unsigned* sink) {
+    extern __shared__ unsigned cost_tab[];
+    constexpr unsigned WORDS = M == 0 ? 1024 : M == 1 ? 4096 : M == 2 ? 64 : 32;
+    const auto mix = [](unsigned v) { v *= 0x9e3779b1u; v ^= v >> 15; v *= 0x85ebca6bu; return v ^ v >> 13; };
+    if constexpr (M <= 4)
+        for (unsigned i = threadIdx.x; i < WORDS; i += 256) cost_tab[i] = M >= 3 ? (i + 1) % WORDS : mix(i + 77);
+    __syncthreads();
+    const unsigned lane = threadIdx.x & 31, id = threadIdx.x + 256 * blockIdx.x;
+    unsigned x[4], salt[4], rest = 0;
+#pragma unroll
+    for (int c = 0; c < 4; ++c) x[c] = M == 3 ? (lane + c) % WORDS : M == 4 ? c : M == 5 ? c * 40 : mix(4 * id + c), salt[c] = mix(4 * id + c + 12345) | 1u;
+#pragma unroll 1
+    for (int r = 0; r < reps; ++r)
+#pragma unroll
+        for (int k = 0; k < 4; ++k)
+#pragma unroll
+            for (int c = 0; c < 4; ++c) {
+                if constexpr (M == 0 || M == 1) x[c] = cost_tab[(x[c] + salt[c]) & (WORDS - 1)];
+                else if constexpr (M == 2) x[c] = reinterpret_cast<unsigned short*>(cost_tab)[(x[c] + salt[c]) & (2 * WORDS - 1)];
+                else if constexpr (M == 3 || M == 4) x[c] = cost_tab[x[c]];
+                else if constexpr (M == 5) { const uint4 v = small[x[c] + (lane & 7)]; x[c] = v.x, rest ^= v.y ^ v.z ^ v.w; }   // (an entry's x: the next group's first, one for all eight)
+                else if constexpr (M == 6) x[c] = x[c] * salt[c] + 0x3c6ef372u;
+                else if constexpr (M == 7) x[c] = __dp4a(int(x[c]), int(salt[c]), int(x[c]));
+                else x[c] = __float_as_uint(float(int(x[c])));
+            }
+    if ((x[0] ^ x[1] ^ x[2] ^ x[3] ^ rest) == 0x5a17e0ddu) *sink = x[0];
+}
+template <int M> double cost(cudaStream_t st, const uint4* small, unsigned* sink) {
+    constexpr int BLOCKS = 80 * 8, PER = 4 * 4;   // eight blocks an SM; instructions a turn
+    const size_t sm = M <= 4 ? 4 * (M == 1 ? 4096 : M == 0 ? 1024 : 64) : 0;
+    int reps = 50;
+    cudaEvent_t a, b;
+    cu(cudaEventCreate(&a)), cu(cudaEventCreate(&b));
+    float ms = 0;
+    for (int turn = 0; turn < 3; ++turn) {   // the second and third long enough to time
+        cu(cudaEventRecord(a, st));
+        k_cost<M><<<BLOCKS, 256, sm, st>>>(small, reps, sink);
+        cu(cudaEventRecord(b, st)), cu(cudaEventSynchronize(b)), cu(cudaEventElapsedTime(&ms, a, b));
+        if (turn < 2 && ms < 2.f) reps = std::max(reps, int(reps * 3.f / std::max(ms, 0.01f)));
+    }
+    cudaEventDestroy(a), cudaEventDestroy(b);
+    return ms * 1e-3 * 1.38e9 / (double(BLOCKS) / 80 * 8 * PER * reps);   // cycles at 1,380 MHz, a warp instruction and SM
+}
+void costs(cudaStream_t st) {
+    std::vector<uint4> s(256);
+    Rng g;
+    for (size_t i = 0; i < s.size(); ++i) s[i] = {unsigned(i / 8 * 5 % 32 * 8), g.bits(), g.bits(), g.bits()};
+    Dev<uint4> small(s);
+    Dev<unsigned> sink(1);
+    const double c[] = {cost<0>(st, small.p, sink.p), cost<1>(st, small.p, sink.p), cost<2>(st, small.p, sink.p), cost<3>(st, small.p, sink.p), cost<4>(st, small.p, sink.p),
+                        cost<5>(st, small.p, sink.p), cost<6>(st, small.p, sink.p), cost<7>(st, small.p, sink.p), cost<8>(st, small.p, sink.p)};
+    std::printf("\ncycles an instruction of a warp keeps an SM (at 1,380 MHz; a lookup's address, a mask and an add are in it):\n");
+    for (int i = 0; i < 9; ++i) std::printf("  %-24s %6.2f\n", COST[i], c[i]);
+    std::fflush(stdout);
+}
 void timing(int reps, cudaStream_t st) {
     constexpr int POOL = 48, BIG = 1152;
     constexpr int SLICES[] = {608, 928, 384, 1152, 832, 320};
@@ -357,7 +417,8 @@ void timing(int reps, cudaStream_t st) {
     const auto between = [&] { k_flush<<<320, 256, 0, st>>>(other.p, other.n, sink.p); };
     std::map<std::pair<int, int>, std::vector<std::array<double, 2>>> all;   // (slice, rows): each pair's ratios, to today and to lean
     std::printf("\nus of gate and up, h and down of a window's experts, a launch each in turn (%d times, medians), behind 16 MB of other reads\n", reps);
-    std::printf("%-19s %5s %4s %4s %4s | %8s %8s %8s %8s %8s | %6s %6s\n", "gate and up / down", "slice", "rows", "jobs", "exp.", "today", "lean", "iq", "iq once", "iq words", "today", "lean");
+    std::printf("%-19s %5s %4s %4s %4s | %8s %8s %8s %8s %8s %8s | %6s %6s\n", "gate and up / down", "slice", "rows", "jobs", "exp.", "today", "lean", "iq", "iq once", "iq words", "iq arith", "today",
+                "lean");
     for (int ffs : SLICES)
         for (int T : ROWS) {
             Rng gp;   // the same picks for every pair
@@ -384,16 +445,16 @@ void timing(int reps, cudaStream_t st) {
                 const auto run = [&](int way) { experts_iq({p.gu, p.dn}, ig, id, 0, ffs, J.p, NJ.p, cap, np, Q.p, D.p, W.p, LIM, GU.p, H.p, P.p, N, T, st, way); };
                 const auto us = alternate(st, reps, {[&] { experts_split(mxg, mxd, ffs, J.p, NJ.p, cap, np, Q.p, D.p, W.p, LIM, GU.p, H.p, P.p, N, T, st); },
                                                      [&] { lean::experts(mxg, mxd, ffs, J.p, NJ.p, cap, np, Q.p, D.p, W.p, LIM, GU.p, H.p, P.p, N, T, st); },
-                                                     [&] { run(0); }, [&] { run(IQ_ONCE); }, [&] { run(IQ_WORDS); }}, between);
-                const double best = std::min(us[2], us[3]);
+                                                     [&] { run(0); }, [&] { run(IQ_ONCE); }, [&] { run(IQ_WORDS); }, [&] { run(IQ_ARITH); }}, between);
+                const double best = *std::min_element(us.begin() + 2, us.end());
                 all[{ffs, T}].push_back({best / us[0], best / us[1]});
-                std::printf("%-19s %5d %4d %4zu %4d | %8.1f %8.1f %8.1f %8.1f %8.1f | %6.3f %6.3f\n", name(p).c_str(), ffs, T, pk.jobs.size(), pk.distinct, us[0], us[1], us[2], us[3], us[4],
+                std::printf("%-19s %5d %4d %4zu %4d | %8.1f %8.1f %8.1f %8.1f %8.1f %8.1f | %6.3f %6.3f\n", name(p).c_str(), ffs, T, pk.jobs.size(), pk.distinct, us[0], us[1], us[2], us[3], us[4], us[5],
                             best / us[0], best / us[1]);
                 std::fflush(stdout);
             }
         }
     // a stage's mean: its layers' times over its layers' MXFP4 times (one MXFP4 time a slice and rows, so the mean of the ratios by layers)
-    std::printf("\nratio to MXFP4 (iq: the better of plain and once), by layers: the first stage of six cards (0-26), its second (27-39), all 40\n");
+    std::printf("\nratio to MXFP4 (iq: its best way for each), by layers: the first stage of six cards (0-26), its second (27-39), all 40\n");
     std::printf("%5s %4s | %-22s | %-22s\n", "slice", "rows", "to today", "to lean");
     double worst = 0;
     for (int ffs : SLICES)
@@ -441,7 +502,7 @@ int main(int argc, char** argv) {
             std::printf("ds41_iq_test: %d checks, %d failed\n", checks, fails);
             if (fails) return 1;
         }
-        if (what == "time" || what == "both") timing(reps, st);
+        if (what == "time" || what == "both") costs(st), timing(reps, st);
         cu(cudaStreamDestroy(st));
         return 0;
     } catch (const std::exception& e) {
