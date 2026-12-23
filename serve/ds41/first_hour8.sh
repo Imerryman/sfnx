@@ -71,6 +71,7 @@ accept() {   # under the lock, a card at a time (a card that fails is named, the
 
 held() {   # held NAME BUILD LIMIT WORK.sh CUT VAR=...      the drafter on card 4, the second stage's first: no window runs beside it there
     source "$BASE/cards8.env"; export CARDS BASE
+    [[ $4 == std_agents.sh || $4 == load8.sh ]] && ! grep -q '"giveway_new_tokens": *true' "$2/serve/sfnx-ds41.json" && echo "note: this build's serve/sfnx-ds41.json has no giveway_new_tokens: a turn waits for the whole of another session's long read"
     flock -w 7200 "$LOCK" "$here/hold.sh" "$1" "$2" "$3" "$here/$4" "FNX_STAGES=0-3:0-$5,4-7:$5-40" "FNX_DSPARK_DEVICE=${DRAFTER:-4}" "${@:6}"
 }
 
