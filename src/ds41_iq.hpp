@@ -1,0 +1,22 @@
+// DeepSeek's routed experts in the file's i-quants (src/iq_units.hpp has their layout) on a card: what the engine calls for a layer whose
+// matrices are not both MXFP4. The kernels are ds41_iq_kernels.cu's; the prompt path's products are bulk::experts' (ds41_bulk_kernels.hpp).
+#pragma once
+
+#include "ds41_kernels.hpp"
+#include "iq_units.hpp"
+
+namespace fnx::ds41 {
+
+// A layer's: gate and up are of one kind, down of its own. An MXFP4 matrix is in two planes (FNX_DS41_MX_SPLIT=1, which such a file needs).
+struct ExpertKinds {
+    iq::Kind gu = iq::Kind::MXFP4, dn = iq::Kind::MXFP4;
+    bool mx() const { return gu == iq::Kind::MXFP4 && dn == iq::Kind::MXFP4; }   // experts_split's
+};
+
+// experts_split for such a layer: the same jobs, rows of x, h between the products and outputs. gu.ep[e]: where expert e's slot begins
+// (iq::slot), dn.ep[e]: its down units, the D-blocks behind them (null: a cold expert's, no work). fb0: the card's first FF block.
+// The terms are iq_units.hpp's; a row's bits do not depend on T, on the other rows of its job or on the jobs beside it.
+void experts_iq(ExpertKinds kinds, const MxExperts& gu, const MxExperts& dn, int fb0, int ffs, const Job* jobs, const int* njobs, int njobs_cap, int picks,
+                const int8_t* xq, const float* xd, const float* topw, float lim, float* gu_f32, void* hq, float* part, int ps, int T, cudaStream_t st);
+
+}  // namespace fnx::ds41
