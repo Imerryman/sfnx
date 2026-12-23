@@ -9,6 +9,10 @@ hour AT EQUAL WORK, for every run the mean reply and the mean tool answer of all
 A window is what the engine writes for a stream in one step (the bursts agent_bench.py counts); how many tokens fit in one hangs on how well a text can be guessed, and texts differ from run
 to run, so that too is taken as the common mean ("tokens a window" shows what it was: a setting that changes the drafts shows there). Runs without bursts are compared by tokens a second.
 over the turns that lie wholly in the time in which all agents were at it. The intervals (95%) come from drawing the turns anew, 2,000 times; what differs from load to load is not in them.
+RUN_DIR@PHASE: that phase of the run, whatever is being compared. So "does more load fill the cards?" is
+
+    agent_arms.py --phases load two=RUN@two three=RUN@three four=OTHER@four six=OTHER@six
+
 It ends with 7 when for the best of the others some phase's interval still has 0 in it, or the difference is under 5%: not decided. Standard library only."""
 import json, random, statistics as st, sys
 from pathlib import Path
@@ -22,8 +26,11 @@ arms = {k: v.split(",") for k, v in (a.split("=", 1) for a in args if a != "--ph
 if not arms: sys.exit(__doc__)
 
 
+def at(d, p): return d.split("@") if "@" in d else (d, p)
+
+
 def turns(d, p):   # -> one tuple a turn: first word, new tokens, written, seconds of writing, the client's pause before it, bursts; and how many agents
-    out, n = [], 0
+    (d, p), out, n = at(d, p), [], 0
     for f in Path(d).glob("*.turns.jsonl"):
         rows = [r for r in map(json.loads, open(f)) if r["phase"] == p and "error" not in r and r["new"] < 4000]
         who = sorted({r["who"] for r in rows})
@@ -50,7 +57,7 @@ def an_hour(g, n, new, written, k):
 
 
 def stages(ds, p):   # what each stage of cards did in this phase, over an arm's runs: "computes 41, 19" ... (stage 0, stage 1), or nothing without the engine's report
-    x = [share(found, *spans[p]) for d in ds for _, found, spans in stage_phases(d) if p in spans]
+    x = [share(found, *spans[q]) for d, q in (at(d, p) for d in ds) for _, found, spans in stage_phases(d) if q in spans]
     x = [y for y in x if y]
     if not x: return ""
     mean = lambda s, k: sum(y.get((s, k), 0) * y["secs"] for y in x) / sum(y["secs"] for y in x)
@@ -63,17 +70,17 @@ def between(v): v = sorted(v); return v[round(.025 * (len(v) - 1))], v[round(.97
 rnd, verdict = random.Random(1), {}
 for p in phases:
     data = {k: [turns(d, p) for d in ds] for k, ds in arms.items()}
-    G, n = {k: [r for t, _ in v for r in t] for k, v in data.items()}, max((m for v in data.values() for _, m in v), default=0)
+    G, N = {k: [r for t, _ in v for r in t] for k, v in data.items()}, {k: max((m for _, m in v), default=0) for k, v in data.items()}
     for k in [k for k, g in G.items() if len(g) < 5]: print(f"\n{p}: {k} has {len(G.pop(k))} turns: too few to say anything")
     if not G: continue
     every = [r for g in G.values() for r in g]
     windows = all(r[5] for r in every)
     new, written, k_new = st.fmean(r[1] for r in every), st.fmean(r[5 if windows else 2] for r in every), slope(G.values())
-    print(f"\n{p}: {n} agents, a turn of {new:.0f} new tokens and {st.fmean(r[2] for r in every):.0f} written" + (f" in {written:.0f} windows" if windows else ""))
-    print(f"  {'':12s}{'turns':>7}{'an hour at equal work':>28}{'against the first':>28}   first word, s   tok/s each   ms a window   tokens a window   each run")
+    print(f"\n{p}: {', '.join(str(n) for n in dict.fromkeys(N[k] for k in G))} agents, a turn of {new:.0f} new tokens and {st.fmean(r[2] for r in every):.0f} written" + (f" in {written:.0f} windows" if windows else ""))
+    print(f"  {'':12s}{'turns':>7}{'an hour at equal work':>28}{'against the first':>28}   a turn, s   first word, s   tok/s each   ms a window   tokens a window   each run")
     base, first = None, next(iter(arms))   # (the control may be missing: then nobody is held against anything)
     for name, g in G.items():
-        x = an_hour(g, n, new, written, k_new)
+        n = N[name]; x = an_hour(g, n, new, written, k_new)
         drawn = [an_hour([g[rnd.randrange(len(g))] for _ in g], n, new, written, k_new) for _ in range(2000)]
         lo, hi = between(drawn)
         if name == first: base, line = (x, drawn), ""
@@ -82,7 +89,7 @@ for p in phases:
             a, b = between([100 * (i / j - 1) for i, j in zip(drawn, base[1])]); d = 100 * (x / base[0] - 1)
             line = f"{d:+.0f}% ({a:+.0f} to {b:+.0f})"; verdict.setdefault(name, []).append((d, a, b))
         each = ", ".join(f"{an_hour(t, m, new, written, k_new):.0f}" for t, m in data[name] if len(t) > 4)
-        print(f"  {name:12s}{len(g):7d}{f'{x:.0f} ({lo:.0f} to {hi:.0f})':>28}{line:>28}{st.fmean(r[0] for r in g):16.2f}{sum(r[2] for r in g) / sum(r[3] for r in g):13.1f}" + (f"{1e3 * sum(r[3] for r in g) / sum(r[5] for r in g):14.1f}{sum(r[2] for r in g) / sum(r[5] for r in g):18.2f}" if windows else f"{'-':>14}{'-':>18}") + f"   {each}")
+        print(f"  {name:12s}{len(g):7d}{f'{x:.0f} ({lo:.0f} to {hi:.0f})':>28}{line:>28}{3600 * n / x:12.2f}{st.fmean(r[0] for r in g) + k_new * (new - st.fmean(r[1] for r in g)):16.2f}{sum(r[2] for r in g) / sum(r[3] for r in g):13.1f}" + (f"{1e3 * sum(r[3] for r in g) / sum(r[5] for r in g):14.1f}{sum(r[2] for r in g) / sum(r[5] for r in g):18.2f}" if windows else f"{'-':>14}{'-':>18}") + f"   {each}")
 report = [(p, name, w) for p in phases for name, ds in arms.items() if (w := stages(ds, p))]
 if report:
     print("\nwhat the cards did, % of the time (first stage, second stage), by the engine's own report; waits inside a sum across the cards count as computing")

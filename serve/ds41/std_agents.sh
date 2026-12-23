@@ -6,6 +6,6 @@ fast_serve
 unset FNX_CPU_POOL_MIX   # not proven yet
 export FNX_DS41_POOL_POSITIONS=${POOL:-524288} CONV_CACHE_MIB=${CACHE:-6144} FNX_DS41_SERVER_PIPE=${PIPE:-1} SERVE_LIMIT=1000
 L=${LABEL:-std}
-[[ -n ${REHEARSAL:-} ]] && PHASES="open-a one-a open-b one-b returns1 two beside one-c returns2 three fan3 fan5 open-d four open-e open-f six" ARGS="--turns 2 --returns 2 --every 1"   # every phase there is
+[[ -n ${REHEARSAL:-} ]] && PHASES="open-a one-a open-b one-b returns1 two beside one-c returns2 three fan3 fan5 open-d four open-e five open-f six" ARGS="--turns 2 --returns 2 --every 1 --secs 2"   # every phase there is
 python3 /bench/served_steps.py "$L" "1700:python3 /bench/agent_bench.py --label $L ${ARGS:-} ${PHASES:-}"
 say "$L rc=$? $(tail -1 /bench/agent/set.txt)"

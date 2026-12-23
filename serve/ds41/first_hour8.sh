@@ -16,8 +16,9 @@
 #                                                          profile with reads of 256 tokens and more sharing the cards with writers, then of 1,024 and more; plain again if that does not
 #                                                          decide it. Short reads beside one writer and two, two agents, two beside a long read, three (15 min each). Turns an hour at
 #                                                          equal work, with two and three agents, decide (agent_arms.py): a profile that does not beat plain is not served
-#   first_hour8.sh room BUILD8 CUT [VAR=...]               room for six long conversations (983,040 positions): four agents at 133,000 tokens, then six, and what the engine says about
-#                                                          its pages: the fewest free, who was parked, paused or waited for one (14 min)
+#   first_hour8.sh room BUILD8 CUT [VAR=...]               room for six long conversations (983,040 positions): four agents at 133,000 tokens, five and six, each two and a half
+#                                                          minutes at once (SECS=): turns an hour at equal work and the stages' shares, beside two and three from the arms; and
+#                                                          what the engine says about its pages: the fewest free, who was parked, paused or waited for one (18 min)
 #   first_hour8.sh placement BUILD8 CUT [START...]         placement8.sh, a load a start: today, half, half, today (8 min each); after two it says what they differ by. Under 1% in every kind
 #                                                          of text: that is enough
 #   first_hour8.sh serve BUILD8 CUT [VAR=...]              the served profile on this box's 127.0.0.1:8097 for somebody else's clients (relay.py), 90 minutes or until runs/TIME-serve8/enough
@@ -118,7 +119,7 @@ turns() {   # turns BUILD CUT [VAR=...]
 judge() { (cd "$here" && PYTHONDONTWRITEBYTECODE=1 python3 agent_arms.py "$@"); }   # LABEL=RUN[,RUN]...: turns an hour at equal work against the first; 7: not decided
 beside() { (cd "$here" && PYTHONDONTWRITEBYTECODE=1 python3 agent_table.py "$@"); }
 # shellcheck disable=SC2086   # (a pattern on purpose)
-newest() { ls -td "$BASE"/runs/*-$1 | head -"$2" | tac; }   # the last so many runs of a kind, the oldest first
+newest() { ls -td "$BASE"/runs/*-$1 2> /dev/null | head -"$2" | tac; }   # the last so many runs of a kind, the oldest first
 
 arms() {   # arms BUILD CUT [VAR=...]
     local arm runs phases="PHASES=open-a open-b returns1 two beside returns2 three"
@@ -135,10 +136,12 @@ arms() {   # arms BUILD CUT [VAR=...]
 
 room() {   # room BUILD CUT [VAR=...]; FROM: the profile
     profile "${FROM:-1024}"
-    local phases="open-a open-b open-c open-d four open-e open-f six" pool=983040 r e; (( N == 8 )) || { phases="open-a open-b open-c open-d four"; pool=${ROOM:?six cards: how many positions}; }
-    held "room$N" "$1" 1800 std_agents.sh "$2" LABEL=room "PHASES=$phases" "ARGS=--turns 8" "POOL=$pool" "${how[@]}" "SET=$set" "${@:3}" || return
+    local phases="open-a open-b open-c open-d four open-e five open-f six" pool=983040 r e c load; (( N == 8 )) || { phases="open-a open-b open-c open-d four"; pool=${ROOM:?six cards: how many positions}; }
+    held "room$N" "$1" 1800 std_agents.sh "$2" LABEL=room "PHASES=$phases" "ARGS=--turns 8 --secs ${SECS:-150}" "POOL=$pool" "${how[@]}" "SET=$set" "${@:3}" || return
     r=$(newest "room$N" 1); e=$r/room.engine.log
     beside "$r"
+    c=$(newest "arm$N-${FROM:-1024}" 1); [[ -n $c ]] && load="two=$c@two three=$c@three"   # (the same profile with two and three agents, from the arms)
+    echo; echo "Does more load fill the cards?"; judge --phases load ${load:-} "four=$r@four" $( (( N == 8 )) && echo "five=$r@five six=$r@six")
     echo "pages of 512: $(grep -oE 'K/V pool \([a-z0-9]+\) [0-9]+ positions free' "$e" | head -1) after the load; fewest free where it says so: $(grep -oE '[0-9]+ pages free' "$e" | sort -n | head -1 || true)"
     echo "parked because the pool was short: $(grep -c 'K/V pool short .* parked' "$e"); paused because it was full: $(grep -c 'K/V pool full' "$e"); waits for a page: $(grep -c 'waits for a page' "$e"); parked because a lane was wanted: $(grep -c 'conversation cache: parked' "$e"); admissions refused: $(grep -c 'the engine refused slot' "$r/room.server.log")"
 }

@@ -13,8 +13,9 @@ order given (default: all):
                                                                         system prompt, four turns each and a report; then a reads the reports
 and only when asked for:
   returns1, returns2   a gets a tool's answer of about 190 tokens every --every seconds, as if its tools took that long, while b (and c) write at length: the figures
-                       are a's, the writers' speed and longest gap beside them      open-d, open-e, open-f, four, six   as many long sessions: d, e and f are a, b and
-                       c from another place on, the same length, sharing only the system prompt and the task
+                       are a's, the writers' speed and longest gap beside them
+  open-d, open-e, open-f, four, five, six   as many long sessions, --turns each or for --secs: d, e and f are a, b and c from another place on,
+                       the same length, sharing only the system prompt and the task
 
 p95: nineteen in twenty stay within it. turns an hour: finished in the time every one of them was at it.
 LABEL.turns.jsonl has a line a request, LABEL.phases.jsonl one a phase, summary.txt the same in words. first: from the request to the first piece
@@ -243,6 +244,9 @@ def tier(text, stages):
                 capture_ms=cap[-1] - cap[0] if len(cap) > 1 else 0.0)
 
 
+MANY = dict(four=4, five=5, six=6)   # phases of as many long sessions at once
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("phases", nargs="*")
@@ -253,6 +257,7 @@ def main():
     ap.add_argument("--model")
     ap.add_argument("--think", default="high", help="none, low, high, max: as the client asks for it")
     ap.add_argument("--turns", type=int, default=12, help="of an agent alone; where several work, of the first to end twice as many")
+    ap.add_argument("--secs", type=float, help="four, five, six: everybody goes on this long, instead of --turns")
     ap.add_argument("--every", type=float, default=4.0, help="returns1, returns2: seconds from one of a's requests to its next, if the one before is through")
     ap.add_argument("--returns", type=int, default=15, help="returns1, returns2: how many of them")
     ap.add_argument("--most", type=int, default=1000, help="tokens a reply may have")
@@ -264,23 +269,24 @@ def main():
     folder, out = Path(a.set), Path(a.out)
     every = ["open-a", "one-a", "open-b", "one-b", "two", "beside", "one-c", "three", "fan3", "fan5"]
     phases = a.phases or every
-    if bad := [p for p in phases if p not in every + ["open-d", "open-e", "open-f", "four", "six", "returns1", "returns2"]]: sys.exit(f"no such phase: {bad}")
+    if bad := [p for p in phases if p not in every + ["open-d", "open-e", "open-f", *MANY, "returns1", "returns2"]]: sys.exit(f"no such phase: {bad}")
     c, repo = Client(a), Repo(json.loads((folder / "repo.json").read_text()))
     subs = json.loads((folder / "subs.json").read_text())
     s = {n: Session(c, n, json.loads((folder / f"{n}.json").read_text()), repo, i + 1) for i, n in enumerate("abc")}
-    if any(p in ("open-d", "open-e", "open-f", "four", "six") for p in phases):
+    if any(p in ("open-d", "open-e", "open-f", *MANY) for p in phases):
         s.update({n: Session(c, n, moved_on(json.loads((folder / f"{of}.json").read_text())), repo, i + 4) for i, (n, of) in enumerate(zip("def", "abc"))})
     alone = {}   # session: (tokens a second, seconds of a turn of 100) with nobody beside it
     stages = [tuple(map(int, x.split(":")[1].split("-"))) for x in os.environ.get("FNX_STAGES", "").split(",") if ":" in x]
     log = Path(a.engine_log) if a.engine_log else None
     failed, yielded = 0, False
 
-    def play(phase, plan, until=None):   # plan: {session: turns}; until: an event that ends the others' turns
+    def play(phase, plan, until=None, secs=None):   # plan: {session: turns}; until: an event that ends the others' turns; secs: turns begin until then, however many
         rows, lock, ended = [], threading.Lock(), threading.Event()   # (ended: one is through; what the others do from there on tells nothing)
+        end = time.monotonic() + secs if secs else None
 
         def go(name, n):
             k = 0
-            while (k < n and not ended.is_set() if until is None or name == "c" else not until.is_set() or k < 2):
+            while (time.monotonic() < end and not ended.is_set() if end else k < n and not ended.is_set() if until is None or name == "c" else not until.is_set() or k < 2):
                 r = s[name].turn(phase)
                 with lock: rows.append(r)
                 k += 1
@@ -357,7 +363,7 @@ def main():
         elif p == "two": rows = play(p, {"a": 2 * a.turns, "b": 2 * a.turns})
         elif p == "beside": rows = play(p, {"a": 0, "b": 0, "c": 1}, threading.Event())
         elif p == "three": rows = play(p, {"a": 2 * a.turns, "b": 2 * a.turns, "c": 2 * a.turns})
-        elif p in ("four", "six"): rows = play(p, {w: a.turns for w in "abcdef"[:4 if p == "four" else 6]})
+        elif p in MANY: rows = play(p, {w: a.turns for w in "abcdef"[:MANY[p]]}, secs=a.secs)
         elif p.startswith("returns"): rows, extra = returns(p, "bc"[:int(p[7:])])
         else: rows, extra = fan(p, int(p[3:]))
         ok, bad = [r for r in rows if "error" not in r], [r for r in rows if "error" in r]

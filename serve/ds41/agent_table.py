@@ -31,7 +31,7 @@ def again(d, label, phases):   # what several did together, reckoned anew from t
         who = sorted({r["who"] for r in rows})
         if p.startswith("one") and rows: alone[p[-1]] = together(rows, who)[p[-1]], turn100(rows)
         if p.startswith("one") and rows: m["split"] = tuple(st.mean(v) for v in zip(*((r["first"] - (r.get("prompt_ms") or 0) / 1e3, (r.get("prompt_ms") or 0) / 1e3, r["last"] - r["sent"] - r["first"], 0.0) for r in rows)))
-        if p in ("two", "beside", "three", "four", "six") and (x := both(rows, who)):
+        if p in ("two", "beside", "three", "four", "five", "six") and (x := both(rows, who)):
             inside = [r for r in rows if min(x[1], r["last"]) - max(x[0], r["sent"]) > (r["last"] - r["sent"]) / 2]
             each, t100 = together(rows, who), {w: turn100([r for r in inside if r["who"] == w]) if any(r["who"] == w for r in inside) else None for w in who}
             med = lambda k, rows=inside: st.median(v) if (v := [r[k] for r in rows if r.get(k) is not None]) else None
@@ -93,7 +93,7 @@ def cards(d, phase):   # -> per stage: utilization, watts
 num = lambda x, d=2: "-" if x is None else f"{x:.{d}f}"
 all_ = list(runs())
 if not all_: sys.exit(__doc__)
-order = [p for p in ("open-a", "one-a", "open-b", "one-b", "two", "beside", "one-c", "three", "fan3", "fan5", "returns1", "returns2", "open-d", "four", "open-e", "open-f", "six") if any(p in r[2] for r in all_)]
+order = [p for p in ("open-a", "one-a", "open-b", "one-b", "two", "beside", "one-c", "three", "fan3", "fan5", "returns1", "returns2", "open-d", "four", "open-e", "five", "open-f", "six") if any(p in r[2] for r in all_)]
 for p in order:
     cols = [(d, l, r[p]) for d, l, r in all_ if p in r]
     lines = {"": [f"{d.name[12:]}/{l}"[:26] for d, l, _ in cols]}
