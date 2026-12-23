@@ -11,6 +11,7 @@
 #include "ds41_bulk_flow.hpp"
 #include "ds41_bulk_kernels.hpp"
 #include "ds41_crew.hpp"
+#include "ds41_iq_prices.hpp"
 #include "ds41_tier.hpp"
 #include "engine_parts.hpp"
 #include "env.hpp"
@@ -799,7 +800,7 @@ struct BulkStage {
         for (int e = 0; e < NEXP; ++e) all_picks[size_t(l) * NEXP + size_t(e)] += uint32_t(picks.count[size_t(e)]);
         const auto in_vram = [&](int e) { return pool_has(rt, l, e); };
         log_picks(l, pos0, C, topi, in_vram);
-        BulkCost cost = bulk_prices(option, chunk.rows);
+        BulkCost cost = iq_prices(bulk_prices(option, chunk.rows), p.kinds_of(l), expert_bytes(p, l));
         cost.copy_us = pool.pinned ? double(expert_bytes(p, l)) / (double(G) / 2 * 11.8e3) : 1e12;   // two cards share a link of 11.8 GB/s
         cost.cpu_share = cpu_share;
         auto split = bulk_split(picks.count, in_vram, cost, pool.pinned ? copying : 0);
