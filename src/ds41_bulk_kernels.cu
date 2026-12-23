@@ -17,6 +17,7 @@
 
 #include "pf_common.cuh"
 #include "xs_units.hpp"
+#include "ds41_iq_tables.hpp"
 
 namespace fnx {
 namespace {
