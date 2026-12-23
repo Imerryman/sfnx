@@ -131,5 +131,46 @@ for i, x in enumerate(lines):
         self.broken("ring's tags never began again", "lines[:] = [x for x in lines if 'graphs refused' not in x]")   # an engine that does not say
 
 
+class Bits(unittest.TestCase):
+    """What FNX_BDECODE_BITS=1 has the lab say, held to each other by same_tokens.py: a log in small, one stream reads `N` beside `J`."""
+
+    def said(self, *arms, asked=()):
+        """arms: (settings, the bits lane 1's read left or None)"""
+        lines = []
+        for settings, bits in arms:
+            lines += [f"lanes_decode set {k}={v}" for k, v in settings.items()]
+            if bits: lines += ["lanes_decode bits lane=0: 00000000000000aa", f"lanes_decode bits lane=1: {bits:016x}"]
+            lines += ["lanes_decode J.bin>N.bin (2 lanes): prompts read in 0.4 s", "lanes_decode ids lane=0: 1 2 3", "lanes_decode ids lane=1: 4 5 6"]
+        with tempfile.TemporaryDirectory() as d:
+            log = Path(d) / "lab.log"
+            log.write_text("\n".join(lines) + "\n")
+            env = {**{k: v for k, v in os.environ.items() if not k.startswith("FNX_")}, "FNX_BDECODE_TEMP": "0"}
+            r = subprocess.run([sys.executable, HERE / "same_tokens.py", str(log), *asked], env=env, capture_output=True, text=True)
+        return r.returncode, r.stdout
+
+    def test_the_same_in_every_arm(self):
+        code, out = self.said(({}, 7), ({"FNX_DS41_STAGE_QUEUE": 1}, 7), ({"FNX_DS41_BULK_APART": 1}, 7))
+        self.assertEqual(code, 0, out)
+        self.assertIn("6 reads left the bits of the first with their prompt", out)
+
+    def test_other_bits(self):
+        code, out = self.said(({}, 7), ({"FNX_DS41_STAGE_QUEUE": 1}, 8))
+        self.assertEqual(code, 1, out)
+        self.assertIn("lane 1: its read left other bits; DS41_STAGE_QUEUE=1", out)
+
+    def test_where_they_may_differ(self):
+        """The CPU's experts in other pieces, and experts that moved."""
+        for settings in ({"FNX_DS41_BULK_BESIDE": 8}, {"FNX_DS41_ADAPT": 1}):
+            code, out = self.said(({}, 7), (settings, 8))
+            self.assertEqual(code, 0, out)
+
+    def test_a_run_that_does_not_say(self):
+        asked = ("3", "@FNX_BDECODE_BITS=1", "J.bin>N.bin")
+        self.assertEqual(self.said(({"FNX_BDECODE_BITS": 1}, 7), asked=asked)[0], 0)
+        code, out = self.said(({"FNX_BDECODE_BITS": 1}, None), asked=asked)
+        self.assertEqual(code, 1, out)
+        self.assertIn("does not say what bits", out)
+
+
 if __name__ == "__main__":
     unittest.main()

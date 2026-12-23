@@ -360,6 +360,30 @@ std::vector<Engine::LaneCopy> Engine::lane_copy(size_t rows) const {
     return out;
 }
 
+uint64_t Engine::lane_bits() const {
+    uint64_t h = 14695981039346656037ull;
+    const auto add = [&](const void* from, size_t bytes) {
+        const auto* p = static_cast<const unsigned char*>(from);
+        for (uint64_t w = 0; bytes; p += std::min<size_t>(8, bytes), bytes -= std::min<size_t>(8, bytes)) {
+            w = 0, std::memcpy(&w, p, std::min<size_t>(8, bytes));
+            h = (h ^ w) * 1099511628211ull, h ^= h >> 29;
+        }
+    };
+    const size_t end = size_t(pos_);
+    const auto last_of = [&](const ds41_attn::Window* ring, size_t length) {   // (older places of a ring hold what was there before)
+        for (size_t i = end - std::min({end, length, size_t(128)}); i < end; ++i) add(ring + i % length, sizeof *ring);
+    };
+    for (const auto& c : lane_copy(end)) {
+        for (int l = 0; l < NL; ++l) {
+            if (!c.window[l].empty()) last_of(c.window[l].data(), c.window[l].size());
+            add(c.rows[l].data(), c.rows[l].size() * sizeof(ds41_attn::Compressed)), add(c.keys[l].data(), c.keys[l].size() * sizeof(ds41_attn::IndexKey));
+        }
+        const size_t ring = c.draft.size() / ds41::DS_BLOCKS;
+        for (size_t d = 0; ring && d < size_t(ds41::DS_BLOCKS); ++d) last_of(c.draft.data() + d * ring, ring);
+    }
+    return h;
+}
+
 // A lane parked and brought back, on every card and on the drafter's too: the same bits, or what differs.
 std::string Engine::park_compare(const std::vector<int>& prompt, bool* same) {
     reset();

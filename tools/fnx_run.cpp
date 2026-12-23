@@ -1285,6 +1285,10 @@ static int lanes_decode_run(fnx::Engine& e, const std::string& run, const LanePr
         fnx::Session sess(e, K, LK, eos, turn, 0, lanes[(size_t) r]);
         fnx::GenStats st;
         sess.read(prompts[(size_t) r], st);
+#if FNX_DS41
+        // FNX_BDECODE_BITS=1: what the read left, for serve/ds41/same_tokens.py to hold to other arms' (experts that stay, FNX_DS41_BULK_BESIDE alike)
+        if (fnx::env_int("FNX_BDECODE_BITS", 0)) std::printf("lanes_decode bits lane=%d: %016llx\n", r, (unsigned long long) e.lane_bits());
+#endif
         bl[(size_t) r].start(lanes[(size_t) r], s, std::mt19937_64(seed0 + r), prompts[(size_t) r]);
     };
     for (int r = 0; r < first; ++r) read_lane(r);

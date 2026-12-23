@@ -195,6 +195,9 @@ public:
     // worst: the largest difference of all; that of rows that have nothing to do with each other is 1.4.
     std::string bulk_compare(const std::vector<int>& prompt, double* worst = nullptr);
     std::string park_compare(const std::vector<int>& prompt, bool* same);   // the prompt's lane parked and brought back against itself, bit for bit
+    // All that a later row can see of the current lane, on every card and the drafter's too, as one number: two reads of a prompt that give the same number
+    // left the same bits. No window in flight.
+    uint64_t lane_bits() const;
     // FNX_DS41_BUSY=1: what the stages' cards and the CPU pool did since busy_start(), as a line (ds41_busy.hpp); without it, nothing. Both with
     // no window in flight and no prompt being read.
     void busy_start();
