@@ -537,6 +537,26 @@ def t_beside(e):
                               lane_gap_max_ms=1e3 * max(gaps, default=0), wall_ms=b["wall_ms"]), [x["tokens"] for x in b["rows"]]
 
 
+def t_clone(e):
+    """While a lane decodes behind a long prompt: the same prompt again, which its conversation can be copied for, then one
+    that parts from it near the end of a long message, so that its last usable checkpoint is the system text's end."""
+    body = prompt("long164")[3:-9]
+    system = [248045, 8678, 198] + body[90000:91500] + [248046, 198]
+    a = system + USER + body[:30000] + TAIL
+    parts = system + USER + body[:29800] + body[95000:95200] + TAIL
+    b = e.batch([(a, 900, dict(ckpt=1)), (a, 100, dict(ckpt=1)), (parts, 24, dict(ckpt=1))], timeout=150, at_token={1: 0, 2: 1})
+    lane, same, other = b["rows"]
+    copies = [x.split("sfnx: ")[1] for x in e.logs["first"].read_text(errors="replace").splitlines() if " cloned " in x]
+
+    def gap(r):   # the longest the decoding lane stood still while r was admitted
+        t = [x for x in lane["times"] if x <= r["sent"]][-1:] + [x for x in lane["times"] if r["sent"] < x < r["times"][0]] + [r["times"][0]]
+        return 1e3 * max(y - x for x, y in zip(t, t[1:]))
+
+    yield "clone", dict(prompt=len(a), first_ms=lane["ttft_ms"], same_ttft_ms=same["ttft_ms"], same_reused=same["reused"], same_gap_ms=gap(same),
+                        same_answer=same["tokens"] == lane["tokens"][:len(same["tokens"])], parts_ttft_ms=other["ttft_ms"], parts_reused=other["reused"],
+                        parts_gap_ms=gap(other), copies=copies), [r["tokens"] for r in b["rows"]]
+
+
 def t_cancel(e):
     """A stop during decode, a stop during a long read, then the same question as before: the same answer."""
     want = e.solo(prompt("code1"), 48)["tokens"]

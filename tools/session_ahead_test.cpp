@@ -299,6 +299,7 @@ void stopped_reads() {
     }
     check(at_boundary > 200 && at_note > 100, "reads stopped at the boundary and at the note");
     std::printf("stopped reads: 4000 prompts stopped %ld times, %ld at the last boundary, %ld at keep=N\n", stops, at_boundary, at_note);
+}
 
 // a reply of one token to a prompt whose tail its first window read, parked, brought back and gone on with
 void parked() {
