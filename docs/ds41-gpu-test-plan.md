@@ -79,13 +79,20 @@ as many experts either way (table), and a stage's sums stay on one socket in bot
 | 2x32 + 2x16 a socket, 21 | about 4,250 + 4,740; 3,671 + 4,172 without the compact plan | 72, 141 (11 and 22 ms) |
 | 4x32 on node 0, 4x16 on node 1, 27 | 5,398 + 2,472 without the compact plan | 93, 166 (the row above without it: 102, 171) |
 
-**Where to cut: 20.** Layer 20 makes the last compressed rows, so with it on the second stage nothing goes from one socket to the other but a row's
-streams, and both stages have 20 layers. Replayed on the recorded picks, a window alone takes 29.7 ms for code and 33.7 for other text, 30.3
-and 34.1 at 21, 31.1 and 35.6 at 14; two streams with a window each finish 1.96 times as many as one at 20, 1.70 at 21, 1.36 at 14. That is
-simulated; the cards decide.
+**Where to cut: 22, then 20.** The recorded picks replayed for two streams with a window each, the drafter on the second stage's first card and experts that
+move, 8,600 of them in VRAM (derived: on six cards the same model's waits are within a third of what was measured):
 
-The first row's experts are measured; the others are the planner's. The last column counts the recorded picks of 14 prompts no setting was chosen
-on against each placement, at the 0.158 ms a cold expert takes.
+| | cut 22: ms between windows; how long each stage waits for the CPU | cut 20 |
+|---|---|---|
+| two that write code | 20.2; 7% and 2% | 21.4; 4% and 4% |
+| code and prose | 20.4; 17% and 9% | 21.5; 12% and 12% |
+| two that write prose | 20.8; 31% and 19% | 22.3; 24% and 24% |
+
+The draft's 4.6 ms are the second stage's, so it gets fewer layers. At 20 nothing goes from one socket to the other but a row's streams, for layer 20 makes the last
+compressed rows, and a short read is quicker. What counts is a whole turn of an agent; the cards decide.
+
+The first row's experts in the table above are measured; the others are the planner's. Its last column counts the recorded picks of 14 prompts no setting was
+chosen on against each placement, at the 0.158 ms a cold expert takes, with experts that stay.
 
 **Peers.** `nvidia-smi topo -p2p w` must say OK between all four cards of a socket. Between sockets it says TNS (not supported) on this board;
 nothing needs it: a stage is a socket, and the rows between stages go through host memory once a window (0.2 ms).
@@ -95,13 +102,13 @@ nothing needs it: a stage is a socket, and the rows between stages go through ho
 ```sh
 make -j18 ARCH=70 FNX_MODEL=ds41 FNX_NCARD=8 bin/fnx_run bin/sfnx bin/ds41_{ring,attn,mxs,dense,kern}_test
 export CARDS=...        # eight full UUIDs, node 0's four first, a 32 GB card first of all (it holds the draft)
-export FNX_STAGES=0-3:0-20,4-7:20-40   # node 1's cards a 32 GB one first too
+export FNX_STAGES=0-3:0-22,4-7:22-40   # node 1's cards a 32 GB one first too
 export FNX_DSPARK_DEVICE=4              # the drafter on the last stage's first card, where no window runs beside it; 0 is the first stage's
 ```
 
 Then the same runs in the same order. `kernels.sh` comes first: it sums over four cards on node 1, which nothing has done yet. In the
 load's log look for: `peer stores` OK on both stages, both arena parts on their own node, and at least 700 MiB free on every card.
 
-**What to expect.** For code the CPU's part falls from 28 to about 11 ms a window and the cards take about as long, so both sides matter;
-for other text the CPU still leads. Two 250 W cards take the places of two 250 W cards. The P100 runs the voice
+**What to expect.** The first stage waited for the CPU 29 to 43% of its time on six cards. For code that nearly goes away, and the cards decide; for prose a good
+part stays. An expert that moves costs the first stage's cards 0.5 ms, ten a window do: for code that is more than the wait they save. Two 250 W cards take the places of two 250 W cards. The P100 runs the voice
 containers today; they need another home first.
