@@ -2,6 +2,7 @@
 // Both settle at this chunk boundary, before another prompt or request can be admitted.
 #pragma once
 
+#include "ds41_tier_admit.hpp"
 #include "ds41_pool_option.hpp"
 
 #include <algorithm>
@@ -18,7 +19,7 @@ inline bool admit_overlap_option(bool paired, int stride, bool pool_loaded) {
     if (flag == 0) return false;
     const auto* path = std::getenv("FNX_DS41_PREFILL");
     if (flag != 1 || !paired || stride != 1 || !pool_loaded || !pool_enabled() ||
-        env_int("FNX_TIER_ADMIT", 1) != 0 || (path && std::strcmp(path, "simple") != 0))
+        tier_admit_option() || (path && std::strcmp(path, "simple") != 0))
         throw std::runtime_error("FNX_DS41_ADMIT_OVERLAP: expected 0 or 1 (paired server, stride 1, frozen CPU pool, ordinary prefill)");
     return true;
 }

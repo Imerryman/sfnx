@@ -1,3 +1,4 @@
+#include "ds41_tier_admit.hpp"
 #include "ds41_prompt_pipeline.hpp"
 #include "ds41_four_plus_four.hpp"
 #include "ds41_runtime.hpp"
@@ -428,7 +429,7 @@ std::shared_ptr<Runtime> make_runtime(const Gguf& g, int prefix) {
     if (const char* path = std::getenv("FNX_DS41_PREFILL"); compact && (!cpu_pool || prefix || (path && std::strcmp(path, "simple"))))
         throw std::runtime_error("FNX_DS41_COMPACT=1 needs the full CPU pool Model and ordinary prefill");
     // The older admission (FNX_TIER_ADMIT) copies the GGUF's blocks into a slot the kernels would read as planes.
-    if (split && (!cpu_pool || prefix || tile || env_int("FNX_TIER_ADMIT", 1) != 0))
+    if (split && (!cpu_pool || prefix || tile || tier_admit_option()))
         throw std::runtime_error("FNX_DS41_MX_SPLIT=1 needs the full CPU pool Model, FNX_DS41_ROUTED_TILE=0 and FNX_TIER_ADMIT=0");
     const auto adapt = adapt_option(staged_pool, split != 0, pack8);
     const bool index_prefix = ds41_attn::index_prefix_option();

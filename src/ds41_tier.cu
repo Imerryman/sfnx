@@ -10,6 +10,7 @@
 #include "cpu_pool.hpp"
 #include "expert_tier.hpp"
 #include "tier_kernels.cuh"
+#include "ds41_tier_admit.hpp"
 #include "env.hpp"
 #include <algorithm>
 #include <array>
@@ -325,8 +326,7 @@ std::shared_ptr<CpuTier> pool_load(Runtime& rt,const Gguf& g,bool pack8){
     auto ho = tier::HeatOpts::from_env();
     if (!std::getenv("FNX_TIER_MARGIN")) ho.margin = 2;
     if (!std::getenv("FNX_TIER_PLUS")) ho.plus = 4;
-    const auto admit = env_int("FNX_TIER_ADMIT", 1);
-    if (admit != 0 && admit != 1) throw std::runtime_error("FNX_TIER_ADMIT: 0 or 1");
+    const bool admit = tier_admit_option();
     if (pack8 && admit) throw std::runtime_error("ds41 pool: cannot migrate packed experts");
     size_t staging_bytes = admit && ho.inflight ? Migration::bytes_for(rt.plan.model) : 0;
     std::vector<std::vector<int>> backed;   // residents that keep a place in RAM, so that a swap may let them go

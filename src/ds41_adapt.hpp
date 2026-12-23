@@ -18,6 +18,7 @@
 // idle half, the one after.
 #pragma once
 
+#include "ds41_tier_admit.hpp"
 #include "ds41_model.hpp"
 #include "env.hpp"
 #include "numa_arena.hpp"
@@ -43,7 +44,7 @@ inline AdaptOption adapt_option(bool full_pool, bool split, bool pack8) {
     const auto on = env_int("FNX_DS41_ADAPT", 0), swaps = env_int("FNX_DS41_ADAPT_SWAPS", 16), backed = env_int("FNX_DS41_ADAPT_BACKED", 32);
     if (on != 0 && on != 1) throw std::runtime_error("FNX_DS41_ADAPT: 0 or 1");
     if (!on) return {};
-    if (!full_pool || !split || !pack8 || env_int("FNX_TIER_ADMIT", 1) != 0)
+    if (!full_pool || !split || !pack8 || tier_admit_option())
         throw std::runtime_error("FNX_DS41_ADAPT=1 needs the full CPU pool, FNX_DS41_MX_SPLIT=1, packed CPU experts and FNX_TIER_ADMIT=0");
     if (swaps < 1 || swaps > 64 || backed < 1 || backed > NEXP)
         throw std::runtime_error("FNX_DS41_ADAPT_SWAPS: 1 to 64, FNX_DS41_ADAPT_BACKED: 1 to 384");

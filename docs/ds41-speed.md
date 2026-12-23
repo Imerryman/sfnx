@@ -300,7 +300,7 @@ pool's own benchmark; they are not used, since that leaves the engine no core at
   pass: 7,424 to 55 us at 133,000 tokens. The same picks.
 - **`FNX_DS41_DENSE_FAST=1`**: the projections whose inputs are ready together share a launch. The same bits.
 - **`FNX_DS41_MX_SPLIT=1`**: the experts in VRAM as two planes, codes and scales: 1.5 times the speed at 5-6 rows, 1.8 at 16. The same bits.
-  Needs the full CPU pool and `FNX_TIER_ADMIT=0`.
+  Needs the full CPU pool, and not `FNX_TIER_ADMIT=1`.
 - **`FNX_DS41_DRAFT_FAST=1`**: DSpark's pass uses its whole card when no window is in flight: 9.5 to 4.6 ms.
 - **`FNX_DS41_SUM_FIRST=1`**: the cards sum their own experts while the CPU still computes; then each adds the CPU's part.
 - **`FNX_DS41_WARM=K`** (0 to 8; 3 is best here): while the cards compute a layer's attention, RAM is idle; the K cold experts the next

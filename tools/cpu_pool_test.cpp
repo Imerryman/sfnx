@@ -693,8 +693,9 @@ void test_pack8_config() {
     setenv(flag, "0", 1);
     if (pack8_option(false, "fast")) fail("packing on when disabled");
     setenv(flag, "1", 1);
-    refuse(true, nullptr);
+    if (!pack8_option(true, nullptr)) fail("packing refused with nothing said about the older admission");
     setenv(admit, "1", 1);
+    refuse(true, nullptr);
     refuse(true, "simple");
     setenv(admit, "0", 1);
     refuse(false, nullptr);

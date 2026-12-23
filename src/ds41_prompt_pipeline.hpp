@@ -2,6 +2,7 @@
 // A successor always reads from the same lane. Its input IDs are known before
 // inference and its predecessor can only be committed whole.
 #pragma once
+#include "ds41_tier_admit.hpp"
 #include "ds41_prefill_plan.hpp"
 #include "pipe.hpp"
 #include <vector>
@@ -14,7 +15,7 @@ namespace fnx::ds41 {
 constexpr int state_holder(int card, int lead, bool draft, bool lead_draft) { return draft && !lead_draft ? card : lead; }
 inline bool staged_prompt_pool(bool cpu_pool, int prefix) {
     const bool staged_pool = (NCARD == 6 || NCARD == 8) && cpu_pool && !prefix;
-    if (NCARD == 8 && (!staged_pool || env_int("FNX_TIER_ADMIT", 1) != 0))
+    if (NCARD == 8 && (!staged_pool || tier_admit_option()))
         throw std::runtime_error("ds41: 4+4 requires the full frozen CPU pool");
     return staged_pool;
 }
@@ -23,7 +24,7 @@ inline bool prompt_pipeline_option(bool full_pool) {
     const auto mode = env_int("FNX_DS41_PROMPT_PIPELINE", 0);
     if (!mode) return false;
     const char* path = std::getenv("FNX_DS41_PREFILL");
-    if (mode != 1 || !full_pool || env_int("FNX_TIER_ADMIT", 1) != 0 ||
+    if (mode != 1 || !full_pool || tier_admit_option() ||
         env_int("FNX_DS41_ADMIT_OVERLAP", 0) || (path && std::strcmp(path, "simple")) ||
         env_int("FNX_GRAPH_SLOTS", 3) < 2)
         throw std::runtime_error("FNX_DS41_PROMPT_PIPELINE: need 1, staged frozen CPU, ordinary prefill, no overlap hook, >=2 graphs");

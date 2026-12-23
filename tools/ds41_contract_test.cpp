@@ -443,8 +443,10 @@ void test_admit_overlap() {
     expect(option() == -1, "fast overlap");
     setenv("FNX_DS41_PREFILL","simple",1);
     expect(option() == 1, "simple overlap");
-    unsetenv("FNX_TIER_ADMIT");
+    setenv("FNX_TIER_ADMIT","1",1);
     expect(option() == -1, "moving overlap");
+    unsetenv("FNX_TIER_ADMIT");
+    expect(option() == 1, "experts stay unless they are told to move");
     setenv("FNX_TIER_ADMIT","0",1);
     unsetenv("FNX_CPU_POOL");
     expect(option() == -1, "device copy overlap");
@@ -742,7 +744,10 @@ void test_prompt_pipeline() {
         refuse([] { prompt_pipeline_option(true); });
     }
     setenv(mode, "1", 1);
+    setenv("FNX_TIER_ADMIT", "1", 1);
     refuse([] { prompt_pipeline_option(true); });
+    unsetenv("FNX_TIER_ADMIT");
+    require(prompt_pipeline_option(true), "the chain with nothing said about the older admission");
     setenv("FNX_TIER_ADMIT", "0", 1);
     refuse([] { prompt_pipeline_option(false); });
     for (auto setting : {"FNX_GRAPH_SLOTS","FNX_DS41_ADMIT_OVERLAP","FNX_DS41_PREFILL","FNX_TIER_ADMIT"}) {
@@ -1241,7 +1246,10 @@ void test_prompt_width() {
     unsetenv("FNX_DS41_PREFILL");
     expect(prompt_width_option(false) == 16, "default prompt width");
     setenv(key, "32", 1);
+    setenv("FNX_TIER_ADMIT", "1", 1);
     refuse([] { prompt_width_option(true); });
+    unsetenv("FNX_TIER_ADMIT");
+    expect(prompt_width_option(true) == 32, "wide prompts with nothing said about the older admission");
     setenv("FNX_TIER_ADMIT", "0", 1);
     refuse([] { prompt_width_option(false); });
     setenv("FNX_DS41_PREFILL", "fast", 1);

@@ -1,6 +1,7 @@
 // DS41 loader only. Other arenas and inference workers keep their existing settings.
 #pragma once
 
+#include "ds41_tier_admit.hpp"
 #include "env.hpp"
 #include "numa_arena.hpp"
 
@@ -12,7 +13,7 @@ inline bool pack8_option(bool full_pool, const char* prefill) {
     const auto v = env_int("FNX_DS41_CPU_PACK8", 0);
     if (v == 0) return false;
     if (v != 1) throw std::runtime_error("FNX_DS41_CPU_PACK8: expected 0 or 1");
-    if (!full_pool || env_int("FNX_TIER_ADMIT", 1) != 0 || (prefill && std::strcmp(prefill, "simple") != 0))
+    if (!full_pool || tier_admit_option() || (prefill && std::strcmp(prefill, "simple") != 0))
         throw std::runtime_error("FNX_DS41_CPU_PACK8=1 requires full CPU pool, FNX_TIER_ADMIT=0 and ordinary prefill");
     return true;
 }

@@ -407,10 +407,10 @@ all allowed CPU/memory nodes, or `FNX_CPU_POOL_NODES=0,1`. All stage mailboxes u
 one service and one pool. `FNX_CPU_POOL_WAIT_MS` defaults to 2000 (range 1–2000).
 The batch planner caps each window's total lanes and drafts at 16 rows; larger
 plans use later windows. The ds41 loop and WP7 publisher both check this bound.
-Heat admission runs between windows, with ds41 defaults `FNX_TIER_MARGIN=2` and
-`FNX_TIER_PLUS=4`; `FNX_TIER_ADMIT=0` disables it. Promotion reads the arena and
-demotion reads VRAM. Copies and table changes complete before the next window;
-admission is currently synchronous and has no measured performance claim.
+`FNX_TIER_ADMIT=1` moves experts by heat between windows (ds41 defaults `FNX_TIER_MARGIN=2` and
+`FNX_TIER_PLUS=4`). Off unless asked for: every copy completes before the next window starts,
+and `FNX_DS41_ADAPT`, which moves them while windows run, refuses to run beside it, as the
+experts in planes and the bulk reads do.
 Request completion logs per-layer hit percentage and CPU-exposed milliseconds
 since the previous log. Concurrent requests share those window counters.
 <!-- ds41 WP6b end -->

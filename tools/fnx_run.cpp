@@ -1052,7 +1052,7 @@ static std::vector<fnx::BatchDrafts> ds41_lane_sequence(std::string_view list) {
         throw std::runtime_error("lanes_decode_sequence: FNX_BATCH_DRAFTS must allow loaded drafts (lookup or block)");
     const char* checkpoint = std::getenv("FNX_DSPARK");
     if (!checkpoint || !*checkpoint) throw std::runtime_error("lanes_decode_sequence: set FNX_DSPARK=GGUF");
-    if (fnx::env_int("FNX_TIER_ADMIT", 1) != 0)
+    if (fnx::ds41::tier_admit_option())
         throw std::runtime_error("lanes_decode_sequence: set FNX_TIER_ADMIT=0 to freeze expert residency");
     return policies;
 }
@@ -2180,7 +2180,7 @@ extern "C" int fnx_run_cmd(fnx::Model* model, int argc, char** argv) {
         std::ofstream solo_logits, batch_logits;
 #if FNX_DS41
         if (const char* prefix = std::getenv("FNX_DS41_LANE_LOGITS")) {
-            if (!*prefix || L > 6 || n > 32 || fnx::env_int("FNX_TIER_ADMIT", 1) != 0)
+            if (!*prefix || L > 6 || n > 32 || fnx::ds41::tier_admit_option())
                 throw std::runtime_error("FNX_DS41_LANE_LOGITS needs an output prefix, L <= 6, N <= 32 and FNX_TIER_ADMIT=0");
             teacher = true;
             for (auto* out : {&solo_logits, &batch_logits}) out->exceptions(std::ios::failbit | std::ios::badbit);
