@@ -97,7 +97,7 @@ held() {   # held NAME BUILD LIMIT WORK.sh CUT VAR=...      the drafter on card 
     local rc r
     flock -w 7200 "$LOCK" "$here/hold.sh" "$1" "$2" "$3" "$here/$4" "FNX_STAGES=0-3:0-$5,4-$((N - 1)):$5-40" "FNX_DSPARK_DEVICE=${DRAFTER:-$(( N == 8 ? 4 : 0 ))}" "${@:6}"; rc=$?
     r=$(newest "$1" 1)   # how quiet the box's memory was, beside every result (memwatch.py keeps the record)
-    [[ -d $r ]] && { echo "vm.compaction_proactiveness $(cat /proc/sys/vm/compaction_proactiveness) at the end; $(python3 "$here/memsum.py" "$r" 2>&1 | tail -1)"; } | tee "$r/memory.txt"
+    [[ -d $r ]] && { echo "vm.compaction_proactiveness $(cat /proc/sys/vm/compaction_proactiveness) at the end; $(python3 "$here/memsum.py" "$r" 2>&1 | tail -1)"; python3 "$here/phasemem.py" "$r" 2>&1 | tail -1; } | tee "$r/memory.txt"   # (every load is noisy: what counts is the phases)
     return $rc
 }
 
