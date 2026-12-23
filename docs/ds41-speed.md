@@ -128,25 +128,35 @@ through the model that many rows at a time, a layer at a time, one chunk on each
 - `FNX_DS41_BULK_BESIDE_FROM=N`: only beside a read with N rows to go or more; a shorter one has the cards to itself. In the table's last column the read takes 1.15 s
   longer, and the two streams get 0.13 s of writing more than if they had waited for it. So sharing is for long reads, beside which they would stand still for a minute.
   The same bits as without. Not measured with agents yet.
-- **`FNX_DS41_BULK_TRACK=1`** (with `_BULK_BESIDE`): the read's kernels have streams of their own on the cards. With `_BULK_BESIDE` alone they stand in the windows' stream, behind each
-  whole pass; so while a window waits for the CPU, a fifth to two fifths of the first stage's time, the cards do nothing for the read. On a track of its own it computes then, and a
-  window computes while the read waits. Two groups of streams stay on their way beside it instead of ending between two layers. Pieces of four experts (`_BULK_BESIDE=4`) suit it better
-  than eight: a window waits for one at most. The same bits as `_BULK_BESIDE` with the same pieces.
+- `FNX_DS41_BULK_TRACK=1` (with `_BULK_BESIDE`): **tried, and it does not pay. Leave it off** (#57, closed; this branch only). With `_BULK_BESIDE` alone the read's kernels stand in the windows'
+  stream, behind each whole pass. On streams of their own they would compute while a window waits for the CPU, was the idea. But on eight cards a stage waits for it only 2 to 9% of the time;
+  mostly both want the cards, and there they slow each other down more than taking turns would: a window beside the read takes twice as long as alone.
 
-  Not measured yet (`serve/ds41/track.sh`). A replay of recorded windows says that a read of 191 tokens and a stream that writes get 1.45 times as much done together as one after the other, and
-  1.2 to 1.3 times with `_BULK_BESIDE` alone.
+  | a prompt of 191 tokens read beside streams that write, eight cards (4+4 at layer 20), experts stay | one, code | one, prose | two, code | done together |
+  |---|---|---|---|---|
+  | each alone | 0.46 s, 113 tok/s | 81 tok/s | 157 tok/s | 1 |
+  | `_BULK_BESIDE=8` | 1.24 s, 89 | 1.11 s, 63 | 1.16 s, 109 | 1.15 |
+  | `_BULK_BESIDE=4` | 1.32 s, 91 | 1.12 s, 55 | 1.13 s, 100 | 1.09 |
+  | `_BULK_BESIDE=4`, `_BULK_TRACK=1` | 0.68 s, 54 | 0.68 s, 29 | 0.71 s, 92 | 1.14 |
+  | `_BULK_BESIDE=4`, `_BULK_TRACK=5` | 0.75 s, 60 | 0.70 s, 37 | 0.71 s, 103 | 1.18 |
 
-  The bits 2 and 4 are for trying: the windows' boundaries cut in two launches, so that none waits on a card for all of its blocks (3), and the windows' streams with a higher priority (5);
-  7 is both.
+  Done together: how much of both in that time, against one after the other. The read is through 40% sooner and the streams pay for it. A gain of 0.15 had been set as the least that is worth
+  the code; two runs of a setting lie up to 0.05 apart. The same tokens and bits everywhere. The likely cause, not traced: a pass is hundreds of small kernels one after the other, and each
+  stands behind whatever large one of the read's is running. Not measured: 3 and 7, and six cards. A test without a model had promised 1.4 and a replay 1.4 to 1.5: for two jobs on one card
+  only the engine itself counts (2026-12-23, `serve/ds41/track.sh`).
 
-  Two streams on a card can stand still for ever, or compute with the wrong expert, where one cannot. What keeps them from it:
+  The bits 2 and 4: the windows' boundaries cut in two launches, so that none waits on a card for all of its blocks (3), and the windows' streams with a higher priority (5); 7 is both.
+
+  Two streams on a card can stand still for ever, or compute with the wrong expert, where one cannot. What is meant to keep them from it:
   - None of the read's kernels waits for anything. Many of a window's do: for the other cards' part of a sum, for the CPU, a boundary's blocks for each other. So the read's boundaries are
     always cut, and its sums are copies behind events.
   - Every stream has a hardware queue of its own. The driver gives a program 8 and a card has 12 to 14 streams; streams in one queue wait for each other, across cards in a circle. The server
     asks for 32 (`CUDA_DEVICE_MAX_CONNECTIONS`) when the setting is on, and an engine refuses it with fewer. That does not prove that none is shared: how many a launched graph's branches take
-    is the driver's affair. `track_stress.sh` is the proof there is.
+    is the driver's affair.
   - No expert changes its place in the cards' tables while such a read is under way. None is sent on its way during a read; one that was sent before comes with the first window after it.
   - Not with `_BULK_AT_ONCE=2`: an engine refuses that.
+
+  Nothing stood still on six cards in 16,700 windows beside 57,000 layers of a read, without a model (`ds41_track_test`), nor in the runs above. `track_stress.sh` with a model has not been run.
 - `FNX_DS41_BULK_QUICK=7`, a sum of bits: what a short read loses between the cards and the host. 1: the cards start before a chunk's Engram rows are
   there and wait for each table where it is read. 2: a chunk of up to 2,048 rows is watched, not slept on: a thread takes 50 us to wake, five times a
   layer. 4: the CPU's part of a layer has a thread that stays. All three leave the same bits. Two more did not pay and are gone: such a chunk's rows from
