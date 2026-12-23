@@ -557,13 +557,29 @@ class Requests(Scripted):
         self.assertEqual(str(out()), "the engine said nothing for 1000 s while it owed an answer; the server ended it")
         self.assertEqual((new.sent, new.kills), (["GEN 9 1,1,1,1,1"], 1))
 
-    def test_a_request_that_cannot_be_written_leaves_the_lines_free(self):
-        for self.slots in (2, 0):
-            with self.subTest(slots=self.slots):
-                self.restart()
-                a = self.engine.generate([1] * 5, 9, {"temperature": 10 ** 400}, threading.Event())
-                self.assertIsInstance(self.go(next, a)(), OverflowError)
-                self.assertFalse(self.engine.ctl.locked())
+    def test_a_request_that_fails_before_its_command_leaves_the_lines_free(self):
+        """By a number too large for a float, a length without an end, or a trace that raises whenever it is asked for."""
+        raises = mock.patch.object(server, "btrace", side_effect=RuntimeError("no trace"))
+        for self.slots, max_new, sampling, trace, error in ((2, 9, {"temperature": 10 ** 400}, None, OverflowError),
+                                                            (0, 9, {"temperature": 10 ** 400}, None, OverflowError),
+                                                            (2, float("inf"), {}, None, OverflowError),
+                                                            (0, float("inf"), {}, None, OverflowError), (2, 9, {}, raises, RuntimeError)):
+            with self.subTest(slots=self.slots, max_new=max_new, sampling=sampling, trace=trace):
+                p = self.restart()
+                with trace or contextlib.nullcontext():
+                    self.assertIs(type(self.go(next, self.engine.generate([1] * 5, max_new, sampling, threading.Event()))()), error)
+                self.assertEqual((p.sent, self.engine.ctl.locked()), ([], False))
+
+    def test_a_trace_that_cannot_be_written_is_no_requests_business(self):
+        class Closed(io.StringIO):
+            def write(self, text):
+                raise BrokenPipeError
+        self.script = lambda c: ["T 7"] if c.startswith("GEN") else ["DONE 1 5 5.0 1.0 cancel 0 0 0"] if c == "STOP" else []
+        with mock.patch.object(server, "_BTRACE", True), contextlib.redirect_stderr(Closed()):
+            a = self.request([1] * 5)
+            self.assertEqual(self.take(a, 1), [7])
+            self.assertIsNone(self.go(a.close)())
+        self.assertEqual((self.procs[0].sent, self.engine.ctl.locked()), (["GEN 9 1,1,1,1,1", "STOP"], False))
 
     def test_whether_a_reply_is_over_is_not_read_from_figures_that_others_write(self):
         """`last` is every request's on an engine without slots: here it says that somebody else's reply was over."""

@@ -730,7 +730,8 @@ _BTRACE = bool(os.environ.get("STRATA_BATCH_TRACE"))
 
 def btrace(*a):
     if _BTRACE:
-        print("[batch-trace]", threading.get_ident() % 10000, *a, file=sys.stderr, flush=True)
+        with contextlib.suppress(OSError, ValueError):   # nobody reads it, or it is closed: no request's business
+            print("[batch-trace]", threading.get_ident() % 10000, *a, file=sys.stderr, flush=True)
 
 
 class StrataEngine:
@@ -1458,18 +1459,18 @@ class StrataEngine:
         taken its place."""
         out: list[int] = []
         pending: list[int] = []
-        prompt, left = list(ids), int(max_new)
         reused0 = None      # the first read's reused tokens: a continued leg's count includes this request's own output
         carry = {}          # #1869: the figures of the legs that ended in a hand-back to the solo path (the final DONE adds to them)
         holding = True
-        btrace("ctl acquired")
         slot, gen0, reserved = None, None, None
         sq = None         # the queue of the slot it was admitted to (BADM <slot> 1): its lines alone
         phase = "none"            # solo -> (admit -> slot) ; "done" once the engine has finished with this request
         stop_sent = False
         yields, solo_again, refused = 0, 0, 0
         admit_wait, admit_since, admit_said = False, 0.0, False   # #1603: waiting for a slot, since when, said
-        try:
+        try:   # it has the control lines: nothing that can fail stands before this
+            btrace("ctl acquired")
+            prompt, left = list(ids), int(max_new)
             keys = self.sampling_keys(sampling or {}) + self.keep_key(ids)
             while True:   # a request in a slot that is left alone goes back to the solo path
                 if not holding:
@@ -1727,7 +1728,7 @@ class StrataEngine:
                         return
         finally:
             # a consumer that left early (or an error): keep the engine and this server in step
-            btrace("finally phase", phase, "slot", slot, "holding", holding)
+            ended_in = phase, slot, holding
             try:
                 if phase in ("solo", "admit") and self._gone(run):
                     phase = "none"                      # #1012: its engine is gone: nothing to stop or drain
@@ -1762,6 +1763,7 @@ class StrataEngine:
                 self.last = add_carry(carry, self.last)
             if holding:
                 run.ctl.release()
+            btrace("finally phase, slot, holding", *ended_in)
             if admit_wait:
                 with self.slot_cv:
                     self.admitting = max(0, self.admitting - 1)
