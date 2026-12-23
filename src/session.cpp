@@ -1,4 +1,5 @@
 #include "session.hpp"
+#include "drawn_drafts.hpp"
 #include "session_stops.hpp"
 #include "env.hpp"
 #if FNX_DS41
@@ -78,6 +79,25 @@ int draw(const Dist& d, double u) {
         if (u < cum) return d.ids[i];
     }
     return d.ids.back();
+}
+
+bool draws_drafts(BatchDrafts mode) {
+    const long long v = env_int("FNX_DS41_DRAW", 0);
+    if (v < 0 || v > 1) throw std::runtime_error("FNX_DS41_DRAW: 0 or 1");
+    if (v && mode != BatchDrafts::block) throw std::runtime_error("FNX_DS41_DRAW: only a block source's drafts can be drawn (FNX_BATCH_DRAFTS=block)");
+    return v == 1;
+}
+double drawn_least() {
+    const double least = env_num("FNX_BLOCK_REACH", 0.35);
+    if (!(least > 0 && least <= 1)) throw std::runtime_error("FNX_BLOCK_REACH: a chance above 0, 1 at most");
+    return least;
+}
+Dist drawn_dist(Engine& e, int lane, int place, int token, const std::vector<std::pair<float, int>>& row) {
+    Dist q;
+    q.ids.push_back(token);
+    for (const auto& c : row) q.ids.push_back(c.second);
+    q.p = e.draft_chances(lane, place, q.ids);
+    return q;
 }
 
 namespace {
@@ -579,10 +599,14 @@ Finish Session::generate(int max_new, const Sampling& s, const std::function<voi
         return d;
     };
 #if FNX_DS41
-    // ---- ds41 WP11b: plain sampling has no draft call; lookup and block
-    // proposals are point masses handled by the same rejection sampler below.
+    // ---- ds41 WP11b: plain sampling has no draft call; a lookup and a block source's
+    // best tokens are point masses handled by the same rejection sampler below, and so
+    // are drawn ones (FNX_DS41_DRAW), with the distribution they were drawn from.
+    const bool draw_drafts = draws_drafts(batch_drafts()) && sample;
+    const double least = drawn_least();
+    bool drawn = false;   // this window's drafts
     const auto ds41_drafts = [&] {
-        ds41_lookup_round = false;
+        ds41_lookup_round = drawn = false;
         drafts.clear();qs.clear();mtp_round=false;
         if(!speculate)return;
         drafts=lookup(ctx,-1);
@@ -591,10 +615,26 @@ Finish Session::generate(int max_new, const Sampling& s, const std::function<voi
         if(int(drafts.size())>ds_room)drafts.resize(ds_room);
         if(batch_drafts()==BatchDrafts::block){
             const auto ds_t0=std::chrono::steady_clock::now();
-            auto block=e_.draft_block({lane_},{x}).at(0);
+            std::vector<BlockDraw> how;
+            if (draw_drafts) how.push_back({s.temperature, rng()});
+            auto block=e_.draft_block({lane_},{x},how).at(0);
             st.draft_ms+=ms_since(ds_t0);++st.draft_calls;
-            auto reach=block_reach(block,float(env_num("FNX_BLOCK_CONF",0.7)),std::min(K_,ds_room));
             double lk=0,lp=.8;for(size_t j=0;j<drafts.size();++j){lk+=lp;lp*=.8;}
+            const int places = std::min(K_, ds_room);
+            if (draw_drafts) {   // (as BatchDecoder::draft_next: the source by the first chance, the places by the chances up to them)
+                const std::vector<double> chances = stated(block);
+                if (chances.empty() || drawn_expected(chances[0], least, places) >= lk) {
+                    ds41_lookup_round = false;
+                    drafts.clear();
+                    const size_t n = drawn_reach(chances, least, places).size();
+                    for (size_t j = 0; j < n; ++j) drafts.push_back(block[j].token);
+                    drawn = n > 0;
+                    if (drawn) e_.keep_drafts(lane_, (int) n);
+                }
+                qs.assign(drafts.size(), Dist{});
+                return;
+            }
+            auto reach=block_reach(block,float(env_num("FNX_BLOCK_CONF",0.7)),places);
             if (block_expected(reach) > lk) {
                 ds41_lookup_round = false;
                 drafts.clear();
@@ -643,6 +683,9 @@ Finish Session::generate(int max_new, const Sampling& s, const std::function<voi
                 }
             }
             const auto cand = e_.top_tokens(T, pen);
+#if FNX_DS41
+            for (int j = 0; drawn && j + 1 < T; ++j) qs[(size_t) j] = drawn_dist(e_, lane_, j, rows[(size_t) j + 1], cand[(size_t) j]);
+#endif
             for (n = 0; n < T; ++n) {
                 Dist d = make_dist(cand[n], s);
                 if (n + 1 < T) {

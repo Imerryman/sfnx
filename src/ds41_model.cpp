@@ -1109,7 +1109,8 @@ size_t dspark_buffer_bytes(int lanes, size_t scratch_bytes) {
     const size_t rings = size_t(lanes) * DS_BLOCKS * (DS_RING * DS_WINDOW_BYTES + sizeof(void*));
     const size_t inputs = DS_SEED_ROWS * ((DS_TAP_W + N) * sizeof(float) + 2 * sizeof(int)) + DS_LANES * 3 * sizeof(int);
     const size_t outputs = DS_ROWS * (66 * sizeof(int) + 68 * sizeof(float));  // 64 candidates, token/confidence and penalties
-    const size_t fixed = rings + inputs + outputs;
+    const size_t draws = env_flag("FNX_DS41_DRAW") ? DS_DRAW_ROOM : 0;   // (DsBlockSource::draw_init)
+    const size_t fixed = rings + inputs + outputs + draws;
     if (scratch_bytes > std::numeric_limits<size_t>::max() - fixed) throw std::runtime_error("DSpark: buffer size overflow");
     return scratch_bytes + fixed;
 }

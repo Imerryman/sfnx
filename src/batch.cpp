@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdlib>
+#include <limits>
 #include <stdexcept>
 #include <string>
 
@@ -52,9 +53,11 @@ void BatchLane::start(int lane_, const Sampling& s_, const std::mt19937_64& rng_
     qs.clear();
     chain = false;
     block = false;
+    drawn = false;
     chains = 0;
     shadow = -1;
     shadow_q = Dist{};
+    said.clear();
     tried.assign(MAXT, 1.0);
     stood.assign(MAXT, CHAIN_PRIOR);
     lk_tried.assign(MAXT, 1.0);
@@ -83,6 +86,9 @@ BatchDecoder::BatchDecoder(Engine& e, int K, int lookup_k, std::vector<int> eos,
     if (horizon < 1 || horizon > 1000) throw std::runtime_error("FNX_BATCH_HORIZON: 1 to 1000 windows");
     horizon_ = (double) horizon;
     trace_ = env_int("FNX_BATCH_TRACE", 0) != 0;
+    odds_ = DraftOdds::asked(mode_ == BatchDrafts::block);
+    draw_ = draws_drafts(mode_);
+    least_ = drawn_least();
 #if FNX_DS41
     if (const char* profile = std::getenv("FNX_DS41_BATCH_VERIFY_MS"))
         cost_ = RowCost::from_verify_profile(profile, MAXT);
@@ -230,6 +236,10 @@ std::vector<BatchDecoder::Emitted> BatchDecoder::settle_rows(const Pending& pw, 
         BatchLane& L = *lanes[(size_t) i];
         const int k = counts[(size_t) i], b = r0[(size_t) i];
         std::vector<int> oi(o.begin() + b, o.begin() + b + k);
+        if (L.drawn) {   // a drawn draft is judged with the distribution it came from, as far as its row's candidates go
+            for (int j = 0; j + 1 < k; ++j) L.qs[(size_t) j] = drawn_dist(e_, L.lane, j, rows[(size_t) (b + j + 1)], cand[(size_t) (b + j)]);
+            L.drawn = false;
+        }
         if (L.shadow >= 0) {   // no drafts this window: the draft layer's unverified first draft, scored as it would have stood
             double stand;
             if (L.s.temperature <= 0.f) {
@@ -276,6 +286,10 @@ std::vector<BatchDecoder::Emitted> BatchDecoder::settle_rows(const Pending& pw, 
                 ++a;
                 break;
             }
+        }
+        if (odds_ && !L.said.empty()) {   // (reads what the window and the source left, draws nothing, changes nothing)
+            odds_->window(L.lane, L.ctx, L.s, L.drafts, L.said, cand.data() + b, a - 1);
+            L.said.clear();
         }
         if (!L.block && !L.drafts.empty()) {   // draft position j was reached if every draft before it stood
             std::vector<double>& tr = L.chain ? L.tried : L.lk_tried;
@@ -343,7 +357,10 @@ void BatchDecoder::draft_next(const std::vector<BatchLane*>& lanes, const std::v
     if(mode_==BatchDrafts::block){
         std::vector<int> ids,anchors;
         for(int i:going){ids.push_back(lanes[i]->lane);anchors.push_back(lanes[i]->ctx.back());}
-        blocks=e_.draft_block(ids,anchors);++last_calls;
+        std::vector<BlockDraw> how;   // (none: every lane its best tokens)
+        if (draw_)
+            for (int i : going) how.push_back(lanes[(size_t) i]->s.temperature > 0.f ? BlockDraw{lanes[(size_t) i]->s.temperature, lanes[(size_t) i]->rng()} : BlockDraw{});
+        blocks=e_.draft_block(ids,anchors,how);++last_calls;
         e_.start_next();   // (nothing below runs on the cards)
         if(blocks.size()!=going.size())throw std::runtime_error("block source: missing lane");
     }
@@ -352,6 +369,8 @@ void BatchDecoder::draft_next(const std::vector<BatchLane*>& lanes, const std::v
     std::vector<std::vector<int>> look(going.size());
     std::vector<int> chain_room(going.size());
     std::vector<RowOffer> offers(going.size());
+    std::vector<std::vector<double>> reach(going.size());   // the lanes whose drafts are drawn: the chances of the places they would offer
+    std::vector<bool> draws(going.size(), false);
     for (size_t g = 0; g < going.size(); ++g) {
         const size_t i = (size_t) going[g];
         BatchLane& L = *lanes[i];
@@ -370,7 +389,16 @@ void BatchDecoder::draft_next(const std::vector<BatchLane*>& lanes, const std::v
         chain_room[g] = std::min({K_, page_room, row_room});
         RowOffer& of = offers[g];
         L.block=false;
-        if(!blocks.empty()){
+        if (draw_ && !blocks.empty() && L.s.temperature > 0.f) {
+            // the source by the first chance, the places by the chances up to them: nothing here knows the token it decides on
+            const int room = std::min(K_, row_room);
+            const std::vector<double> chances = stated(blocks[g]);
+            if (chances.empty() || drawn_expected(chances[0], least_, room) >= block_expected(reach_of(L.lk_tried, L.lk_stood, std::min(int(look[g].size()), row_room)))) {
+                draws[g] = use_block[g] = true;
+                reach[g] = drawn_reach(chances, fixed_ < 0 ? least_ : std::numeric_limits<double>::min(), fixed_ < 0 ? room : std::min(room, fixed_));
+                continue;
+            }
+        } else if(!blocks.empty()){
             auto br=block_reach(blocks[g],confidence,std::min(K_,row_room));
             const int lk=std::min(int(look[g].size()),row_room);
             auto lr=reach_of(L.lk_tried,L.lk_stood,lk);
@@ -391,7 +419,15 @@ void BatchDecoder::draft_next(const std::vector<BatchLane*>& lanes, const std::v
     const int ng = (int) going.size();
     const double base = cost_.round_ms + cost_.rows_ms(ng) + (mtp ? cost_.call_ms * ng : blocks.empty() ? 0.0 : e_.last_draft_ms);
     std::vector<int> plan;
-    if (fixed_ >= 0) {
+    if (std::find(draws.begin(), draws.end(), true) != draws.end()) {
+        // The lanes that draw offer what those chances say, and the others are planned without looking at them; fit() cuts what is too much for a window (drawn_drafts.hpp says why so).
+        std::vector<RowOffer> others;
+        for (size_t g = 0; g < draws.size(); ++g) if (!draws[g]) others.push_back(offers[g]);
+        std::vector<int> rest;
+        if (fixed_ >= 0) for (const RowOffer& of : others) rest.push_back(std::min(fixed_, of.avail));
+        else if (!others.empty()) rest = choose_rows(others, MAXT - (ng - (int) others.size()), base, cost_, {}, 0.0);
+        for (size_t g = 0, o = 0; g < draws.size(); ++g) plan.push_back(draws[g] ? (int) reach[g].size() : rest[o++]);
+    } else if (fixed_ >= 0) {
         for (const RowOffer& of : offers) plan.push_back(std::min(fixed_, of.avail));
     } else {
         std::vector<int> ids;
@@ -417,10 +453,11 @@ void BatchDecoder::draft_next(const std::vector<BatchLane*>& lanes, const std::v
         std::string s = "batch plan:";
         for (size_t g = 0; g < offers.size(); ++g) {
             char buf[64];
-            std::snprintf(buf, sizeof buf, " | %s d=%d", use_block[g] ? "block" : offers[g].chain ? "chain" : "look", plan[g]);
+            std::snprintf(buf, sizeof buf, " | %s d=%d", draws[g] ? "drawn" : use_block[g] ? "block" : offers[g].chain ? "chain" : "look", plan[g]);
             s += buf;
-            for (size_t j = 0; j < offers[g].reach.size() && j < 6; ++j) {
-                std::snprintf(buf, sizeof buf, " %.2f", offers[g].reach[j]);
+            const std::vector<double>& r = draws[g] ? reach[g] : offers[g].reach;
+            for (size_t j = 0; j < r.size() && j < 6; ++j) {
+                std::snprintf(buf, sizeof buf, " %.2f", r[j]);
                 s += buf;
             }
         }
@@ -433,7 +470,11 @@ void BatchDecoder::draft_next(const std::vector<BatchLane*>& lanes, const std::v
         if(use_block[g]){
             L.block=true;L.drafts.clear();
             for(int j=0;j<d;++j)L.drafts.push_back(blocks[g][j].token);
-            L.qs.assign(size_t(d),Dist{});continue;
+            L.qs.assign(size_t(d),Dist{});
+            L.drawn = draws[g] && d > 0;
+            if (L.drawn) e_.keep_drafts(L.lane, d);
+            if (odds_ && L.s.temperature > 0.f) L.said.assign(blocks[g].begin(), blocks[g].begin() + d);
+            continue;
         }
         if (!mtp) {
             L.drafts.assign(look[g].begin(), look[g].begin() + d);

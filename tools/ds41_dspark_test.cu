@@ -790,6 +790,139 @@ void test_chain(cudaStream_t st) {
     std::printf("  chain: %d near ties (gap < 1e-4) left unchecked\n", ties);
 }
 
+// the chain where some lanes draw (FNX_DS41_DRAW): the greedy ones beside them keep every bit, the drawing ones take the token that src/ds41_draw.hpp's race gives on the host, each step
+// goes on from it, the normalizers are the rows' own; and over many passes the drawn tokens follow the rows' softmax
+void test_draw(cudaStream_t st) {
+    std::printf("drawn drafts in the Markov chain: lanes 0, 2 and 5 of 6\n");
+    Rng rng(15);
+    const int L = K::DS_LANES, T = L * BLK;
+    std::vector<uint16_t> w1((size_t) VOCAB * RANK), w2((size_t) VOCAB * RANK);
+    for (auto& v : w1) v = bf16(rng.normal(0.3f));
+    for (auto& v : w2) v = bf16(rng.normal(0.3f));
+    std::vector<float> conf(N + RANK), logits((size_t) T * VOCAB), conf_h(T);
+    for (auto& v : conf) v = rng.normal(0.05f);
+    for (auto& v : logits) v = rng.normal(2.5f);
+    for (auto& v : conf_h) v = rng.normal(1.0f);
+    std::vector<int> tok(L);
+    for (auto& v : tok) v = rng.below(VOCAB);
+    Dev<uint16_t> d1(w1.size()), d2(w2.size());
+    Dev<float> dc(conf.size()), fresh(logits.size());
+    d1.put(w1), d2.put(w2), dc.put(conf), fresh.put(logits);
+    Dev<char> sb(K::dspark_scratch_bytes());
+    K::DsScratch s = K::dspark_scratch(sb.p);
+    K::DsparkW w;
+    w.markov_w1 = d1.p, w.markov_w2 = d2.p, w.conf = dc.p;
+    Dev<int> dd((size_t) T);
+    Dev<float> dcf((size_t) T);
+    Dev<K::Draw> draws((size_t) L);
+    Dev<K::Mass> mass((size_t) T * K::DS_MK_BLOCKS);
+    const auto pass = [&](bool draw) {
+        cu(cudaMemcpyAsync(s.logits, fresh.p, logits.size() * 4, cudaMemcpyDeviceToDevice, st), "logits");
+        cu(cudaMemcpyAsync(s.conf_h, conf_h.data(), conf_h.size() * 4, cudaMemcpyHostToDevice, st), "conf_h");
+        cu(cudaMemcpyAsync(s.tok, tok.data(), tok.size() * 4, cudaMemcpyHostToDevice, st), "tok");
+        s.draws = draw ? draws.p : nullptr, s.mass = draw ? mass.p : nullptr;
+        K::dspark_chain(w, L, dd.p, dcf.p, s, st);
+    };
+    const auto rows = [&] {
+        std::vector<float> z(logits.size());
+        cu(cudaMemcpy(z.data(), s.logits, z.size() * 4, cudaMemcpyDeviceToHost), "biased rows");
+        return z;
+    };
+    pass(false);
+    cu(cudaStreamSynchronize(st), "greedy chain");
+    const auto best = dd.get((size_t) T);
+    const auto best_conf = dcf.get((size_t) T);
+    const std::vector<float> best_rows = rows();
+    std::vector<K::Draw> how((size_t) L);
+    how[0] = {1.f, {11, 22}}, how[2] = {1 / 0.7f, {33, 44}}, how[5] = {1 / 1.4f, {55, 66}};
+    draws.put(how);
+    pass(true);
+    cu(cudaStreamSynchronize(st), "chain with draws");
+    const auto drafts = dd.get((size_t) T);
+    const auto cf = dcf.get((size_t) T);
+    const std::vector<float> z = rows();
+    const auto pieces = mass.get((size_t) T * K::DS_MK_BLOCKS);
+    int same = 0, ties = 0, other = 0;
+    Bar norm("a drawn row's normalizer, ln"), bias("the step after a draw goes on from the drawn token"), cb("and its chance");
+    for (int l = 0; l < L; ++l) {
+        int cur = tok[(size_t) l];
+        for (int i = 0; i < BLK; ++i) {
+            const size_t t = (size_t) l * BLK + i;
+            const float* row = z.data() + t * VOCAB;
+            if (how[(size_t) l].heat == 0) {
+                same += drafts[t] == best[t] && !std::memcmp(&cf[t], &best_conf[t], 4) && !std::memcmp(row, best_rows.data() + t * VOCAB, (size_t) VOCAB * 4);
+                continue;
+            }
+            Vec e(RANK);
+            for (int r = 0; r < RANK; ++r) e[(size_t) r] = bf16f(w1[(size_t) cur * RANK + r]);
+            for (int v = i; v < VOCAB; v += 997) {
+                double b = logits[t * VOCAB + v], mag = std::fabs(b);
+                for (int r = 0; r < RANK; ++r) b += (double) bf16f(w2[(size_t) v * RANK + r]) * e[(size_t) r], mag += std::fabs((double) bf16f(w2[(size_t) v * RANK + r]) * e[(size_t) r]);
+                bias.see(std::fabs(row[v] - b), 1e-5 * mag);
+            }
+            double c = conf_h[t], cmag = std::fabs(conf_h[t]);
+            for (int r = 0; r < RANK; ++r) c += (double) conf[(size_t) (N + r)] * e[(size_t) r], cmag += std::fabs(conf[(size_t) (N + r)] * e[(size_t) r]);
+            cb.see(std::fabs(cf[t] - c), 1e-5 * cmag + 1e-6);
+            const float heat = how[(size_t) l].heat;
+            int win = 0;
+            float r1 = -HUGE_VALF, r2 = -HUGE_VALF, mine = 0;
+            double top = -HUGE_VAL, sum = 0;
+            for (int v = 0; v < VOCAB; ++v) top = std::max(top, (double) heat * row[v]);
+            for (int v = 0; v < VOCAB; ++v) {
+                sum += std::exp((double) heat * row[v] - top);
+                const float r = K::race(row[v], heat, K::draw_numbers(how[(size_t) l].key, i, (uint32_t) v >> 2).x[v & 3]);
+                if (v == drafts[t]) mine = r;
+                if (r > r1) r2 = r1, r1 = r, win = v;
+                else if (r > r2) r2 = r;
+            }
+            norm.see(std::fabs(K::log_mass(pieces.data() + t * K::DS_MK_BLOCKS, K::DS_MK_BLOCKS) - (top + std::log(sum))), 1e-5);
+            if (drafts[t] != win) {   // (the two logarithms differ in their last digits)
+                ++ties;
+                check(r1 - mine < 1e-4f, "drawn: lane " + std::to_string(l) + " step " + std::to_string(i) + " drew " + std::to_string(drafts[t]) + ", the host " + std::to_string(win));
+            }
+            other += drafts[t] != best[t];
+            cur = drafts[t];
+        }
+    }
+    check(same == 3 * BLK, "greedy lanes beside drawing ones: " + std::to_string(same) + " of " + std::to_string(3 * BLK) + " places bit for bit");
+    check(other > 0, "a draw is not always the best token");
+    norm.done(), bias.done(), cb.done();
+    std::printf("  %d near ties between the host's race and the card's\n", ties);
+
+    // the law on the card: no bias, so that every pass draws from the same rows, new keys each time
+    cu(cudaMemset(d1.p, 0, w1.size() * 2), "no bias");
+    for (int l = 0; l < L; ++l) how[(size_t) l].heat = 1 / (0.7f + 0.15f * (float) l);
+    constexpr int PASSES = 4000;
+    std::vector<std::map<int, int>> seen((size_t) T);
+    std::mt19937_64 keys(16);
+    for (int k = 0; k < PASSES; ++k) {
+        for (auto& h : how) { const uint64_t x = keys(); h.key[0] = (uint32_t) x, h.key[1] = (uint32_t) (x >> 32); }
+        draws.put(how);
+        pass(true);
+        const auto d = dd.get((size_t) T);   // (st is a blocking stream: the copy waits for it)
+        for (int t = 0; t < T; ++t) ++seen[(size_t) t][d[(size_t) t]];
+    }
+    double x2 = 0, df = 0;
+    for (int t = 0; t < T; ++t) {
+        const float heat = how[(size_t) (t / BLK)].heat, *row = logits.data() + (size_t) t * VOCAB;
+        double top = -HUGE_VAL, sum = 0, rest = PASSES, rest_n = PASSES;
+        for (int v = 0; v < VOCAB; ++v) top = std::max(top, (double) heat * row[v]);
+        for (int v = 0; v < VOCAB; ++v) sum += std::exp((double) heat * row[v] - top);
+        for (int v = 0; v < VOCAB; ++v) {
+            const double want = PASSES * std::exp((double) heat * row[v] - top) / sum;
+            if (want < 10) continue;
+            const auto it = seen[(size_t) t].find(v);
+            const double n = it == seen[(size_t) t].end() ? 0 : it->second;
+            x2 += (n - want) * (n - want) / want, ++df, rest -= want, rest_n -= n;
+        }
+        if (rest > 10) x2 += (rest_n - rest) * (rest_n - rest) / rest;
+        else --df;
+    }
+    const double off = (x2 - df) / std::sqrt(2 * df);
+    std::printf("  %d draws from %d rows: chi-square %.0f for %.0f degrees of freedom, %+.1f\n", PASSES * T, T, x2, df, off);
+    check(df > 100 && std::fabs(off) < 4.5, "the law of the drawn tokens");
+}
+
 // ---------------------------------------------------------------- parts 2 and 3: the real weights
 // the reference's weights: the card's own (the requantized Q8_0 rows) where q8, else the file's
 P::Weights ref_weights(const fnx::Gguf& ds, const fnx::Gguf& main, const K::DsparkDev& dev, bool q8) {
@@ -1237,6 +1370,86 @@ void block_adapter(const K::DsparkW& gw,Card& c,const std::vector<Lane>& lanes,
     std::printf("  block adapter: seeded taps, counts 1..%zu, reversed lanes and two graph replays PASS\n",lanes.size());
 }
 
+// drawn drafts through the engine's adapter (FNX_DS41_DRAW): greedy requests keep their drafts to the bit, with the switch on and beside drawing ones; and what a draft was drawn from is
+// known when its window comes back, though the other group's pass has written over its rows by then, and is the softmax of those rows
+void drawn_source(const K::DsparkW& gw, cudaStream_t st) {
+    constexpr int L = 4, SEEN = K::DS_SEED_ROWS, ROUNDS = 60;
+    const char* was = std::getenv("FNX_DS41_DRAW");
+    const std::string before = was ? was : "";
+    const auto made = [&](const char* draw) {
+        setenv("FNX_DS41_DRAW", draw, 1);
+        auto s = std::make_unique<K::DsBlockSource>(gw, 0, L, st);
+        Rng r(31);
+        for (int l = 0; l < L; ++l) {
+            std::vector<K::DsSeedRow> rows;
+            std::vector<float> taps((size_t) SEEN * K::DS_TAP_W);
+            for (int p = 0; p < SEEN; ++p) rows.push_back({l, p});
+            for (float& x : taps) x = r.normal(1.f);
+            cu(cudaMemcpyAsync(s->seed_rows, rows.data(), rows.size() * sizeof rows[0], cudaMemcpyHostToDevice, st), "drawn: rows");
+            cu(cudaMemcpyAsync(s->taps, taps.data(), taps.size() * 4, cudaMemcpyHostToDevice, st), "drawn: taps");
+            s->seed(SEEN);
+            cu(cudaStreamSynchronize(st), "drawn: seed");
+        }
+        return s;
+    };
+    const auto off = made("0"), on = made("1");
+    was ? setenv("FNX_DS41_DRAW", before.c_str(), 1) : unsetenv("FNX_DS41_DRAW");
+    // the k-th pass: two groups by turns, a greedy lane and a drawing one in each
+    const auto ask = [&](int k, bool draw) {
+        const int g = 2 * (k % 2);
+        std::vector<fnx::BlockRequest> rq{{g, SEEN - 1, (k * 7919 + 11) % VOCAB, {}}, {g + 1, SEEN - 1, (k * 6101 + 13) % VOCAB, {}}};
+        if (draw) rq[1].draw = {g ? 0.7f : 1.f, 0x9E3779B97F4A7C15ull * (uint64_t) (k + 1)};
+        return rq;
+    };
+    const auto same = [](const fnx::BlockDraft& a, const fnx::BlockDraft& b, int places) {
+        for (int j = 0; j < places; ++j) if (a[(size_t) j].token != b[(size_t) j].token || a[(size_t) j].acceptance != b[(size_t) j].acceptance || a[(size_t) j].candidates != b[(size_t) j].candidates) return false;
+        return true;
+    };
+    std::vector<double> ms[3];
+    const auto timed = [&](int which, K::DsBlockSource& s, const std::vector<fnx::BlockRequest>& rq) {
+        const auto t0 = std::chrono::steady_clock::now();
+        auto out = s.draft(rq);
+        ms[which].push_back(std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
+        return out;
+    };
+    struct Kept { fnx::BlockDraft block; int places = 0; float heat = 0; } kept[2];
+    std::vector<int> all(VOCAB);
+    for (int v = 0; v < VOCAB; ++v) all[(size_t) v] = v;
+    Bar ratio("a candidate's chance against the best one's, by their logits"), whole("the chances of a whole row, summed");
+    int others = 0;
+    for (int k = 0; k < ROUNDS; ++k) {
+        const auto best = timed(0, *off, ask(k, false)), still = timed(1, *on, ask(k, false)), drawn = timed(2, *on, ask(k, true));
+        check(same(best[0], still[0], BLK) && same(best[1], still[1], BLK), "greedy requests with the switch on");
+        check(same(best[0], drawn[0], BLK), "a greedy request beside a drawing one");
+        check(best[1][0].candidates == drawn[1][0].candidates && best[1][0].acceptance == drawn[1][0].acceptance, "the first place of a drawing one, where nothing is drawn yet");
+        for (int j = 0; j < BLK; ++j) others += drawn[1][(size_t) j].token != best[1][(size_t) j].token;
+        // the other group's window comes back: this pass has written over its rows
+        const int lane = 2 * ((k + 1) % 2) + 1;
+        const Kept& o = kept[(k + 1) % 2];
+        for (int j = 0; j < o.places; ++j) {
+            const auto& c = o.block[(size_t) j].candidates;
+            std::vector<int> ids{o.block[(size_t) j].token};
+            for (const auto& x : c) ids.push_back(x.second);
+            const std::vector<double> q = on->chances(lane, j, ids);
+            check(q[0] > 0, "a drawn token had a chance");
+            for (size_t i = 0; i < c.size(); ++i) ratio.see(std::fabs(std::log(q[i + 1] / q[1]) - o.heat * ((double) c[i].first - c[0].first)), 1e-5);
+            if (k % 10 > 1) continue;
+            double sum = 0;
+            for (double x : on->chances(lane, j, all)) sum += x;
+            whole.see(std::fabs(sum - 1), 1e-4);
+        }
+        bool refused = false;
+        try { on->chances(lane, o.places, {0}); } catch (const std::logic_error&) { refused = true; }
+        check(refused, "the chances of a place that was not kept");
+        kept[k % 2] = {drawn[1], k % (BLK + 1), k % 2 ? 1 / 0.7f : 1.f};
+        on->keep(2 * (k % 2) + 1, kept[k % 2].places);
+    }
+    check(others > ROUNDS, "a draw is often another token than the best");
+    ratio.done(), whole.done();
+    for (auto& t : ms) std::sort(t.begin(), t.end());
+    std::printf("  a pass for two lanes: %.2f ms without the switch, %.2f with it, %.2f with one of them drawing (medians of %d)\n", ms[0][ROUNDS / 2], ms[1][ROUNDS / 2], ms[2][ROUNDS / 2], ROUNDS);
+}
+
 void part2(const K::DsparkW& gw, const P::Weights& w, Card& c, cudaStream_t st) {
     std::printf("part 2: the real weights, random taps, against the reference on the card's weights and q8_1 rows\n");
     const std::vector<Lane> lanes = {{3, 0}, {126, 0}, {127, 0}, {128, 0}, {700, 0}, {2000, 0}};
@@ -1442,13 +1655,14 @@ int main(int argc, char** argv) {
             return fails != 0;
         }
         std::string models = std::getenv("DS41_MODELS") ? std::getenv("DS41_MODELS") : "/mnt/qwen-test/maya-models-2026-12-15", dump;
-        bool no_model = false;
+        bool no_model = false, draw_only = false;
         for (int i = 1; i < argc; ++i) {
             const std::string a = argv[i];
             if (a == "--models" && i + 1 < argc) models = argv[++i];
             else if (a == "--dump" && i + 1 < argc) dump = argv[++i];
             else if (a == "--no-model") no_model = true;
-            else throw std::runtime_error("usage: ds41_dspark_test [--models DIR] [--dump FILE] [--no-model] | --placement OWNER HEAD");
+            else if (a == "--draw") draw_only = true;
+            else throw std::runtime_error("usage: ds41_dspark_test [--draw] [--models DIR] [--dump FILE] [--no-model] | --placement OWNER HEAD");
         }
         cudaDeviceProp prop{};
         cu(cudaGetDeviceProperties(&prop, 0), "device");
@@ -1459,10 +1673,13 @@ int main(int argc, char** argv) {
         cu(cudaStreamCreate(&st), "stream");
         A::init();
         const auto t0 = std::chrono::steady_clock::now();
-        test_dense(st);
-        test_router(st);
-        test_attention(st);
-        test_chain(st);
+        if (!draw_only) {
+            test_dense(st);
+            test_router(st);
+            test_attention(st);
+            test_chain(st);
+        }
+        test_draw(st);
         if (!no_model) {
             const std::string shard1 = models + "/DeepSeek-1214-UD-Q4_K_XL/UD-Q4_K_XL/DeepSeek-V4.1-Flash-1214-UD-Q4_K_XL-00001-of-00009.gguf";
             const std::string dsp = models + "/DeepSeek-1214-DSpark/dspark/dspark-DeepSeek-V4.1-Flash-1214-BF16.gguf";
@@ -1472,11 +1689,14 @@ int main(int argc, char** argv) {
             const K::DsparkDev dev(ds, main, true);
             std::printf("loaded DSpark and the trunk's head and embedding: %.2f GB on the card (%.1f s)\n", dev.bytes / 1e9,
                         std::chrono::duration<double>(std::chrono::steady_clock::now() - tl).count());
-            const P::Weights w = ref_weights(ds, main, dev, true);
-            Card c;
-            std::printf("scratch: %.1f MB\n", K::dspark_scratch_bytes() / 1e6);
-            part2(dev.w, w, c, st);
-            if (!dump.empty()) part3(dump, dev.w, w, c, st);
+            drawn_source(dev.w, st);
+            if (!draw_only) {
+                const P::Weights w = ref_weights(ds, main, dev, true);
+                Card c;
+                std::printf("scratch: %.1f MB\n", K::dspark_scratch_bytes() / 1e6);
+                part2(dev.w, w, c, st);
+                if (!dump.empty()) part3(dump, dev.w, w, c, st);
+            }
         }
         std::printf("ds41_dspark_test: %d checks, %d failed (%.0f s)\n", checks, fails,
                     std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
