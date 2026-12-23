@@ -209,7 +209,11 @@ void Engine::prefill(const std::vector<int>& tokens, int after) {
         }
         for (size_t i = 0; i < tokens.size();) {
             const int n = ds41::prompt_chunk(tokens.size() - i, 32);
-            { const PromptRows own(*this); refuse_window(cur_, "verify"); }
+            {
+                const PromptRows own(*this);
+                refuse_window(cur_, "verify");
+                if (dump) dump_rows("R0", -1, n, 1, std::vector<float>(size_t(n)));
+            }
             ring_rows(cur_, pos_ - int(i), tokens, int(i), n);
             history_.insert(history_.end(), tokens.begin() + i, tokens.begin() + i + n);
             pos_ += n;
@@ -326,7 +330,7 @@ Engine::SeqState::~SeqState() = default;
 std::shared_ptr<Engine::SeqState> Engine::save_state(bool kv) {
     if (!prompt_test.active || (kv && prompt_test.prompt.empty()) || in_flight()) throw std::logic_error("unexpected save_state");
     auto saved = std::make_shared<SeqState>();
-    saved->tokens = history_, saved->read_to = lanes_[size_t(cur_)].read_to;
+    saved->tokens = history_, saved->read_to = lanes_[size_t(cur_)].read_to, saved->kv = kv;
     saved_rings[saved.get()] = rings[cur_];
     if (!kv) refuse_half_read(cur_, "save_state");   // (as the engine does)
     (kv ? prompt_test.parked : prompt_test.checkpoints).push_back(pos_);
@@ -334,6 +338,7 @@ std::shared_ptr<Engine::SeqState> Engine::save_state(bool kv) {
 }
 void Engine::load_state(const SeqState& s) {
     if (prompt_test.prompt.empty()) throw std::logic_error("unexpected load_state");
+    if (s.kv && on_pool_short) on_pool_short(cur_, 1);   // (room for its pages, as Qwen's and Nano's engines ask for it)
     history_ = s.tokens;
     rings[cur_] = saved_rings.at(&s);
     pos_ = int(s.tokens.size());
@@ -905,10 +910,13 @@ void test_reads_cut_short() {
     require(read(1, prompt(6, {}, 40), [&](int, int) { if (over[0].empty()) over[0] = launch(0), over[1] = launch(2); }) == 0, "a prompt read in windows");
     require(over[0].find("lane 0 lost its state") != std::string::npos && over[1].find("lane 2's prompt read was stopped at 150 of 229") != std::string::npos, "its callback's windows over them");
     // nor over its own: the rest of the half-read one in windows, and behind the first of them, 47 tokens short of its end, the callback wants one in between
-    std::string own;
+    std::string own, hook;
+    engine.dump = [&](const std::string&, int, int, int, const std::vector<float>&) { if (hook.empty()) hook = launch(2) + launch(1); };   // (nor may dump's hook, over any lane)
     prompt_test.prompt = half;
     engine.use_lane(2), engine.on_prefill_chunk = [&](int done) { if (done == 32) own = launch(2); };
-    engine.prefill(Tokens(half.begin() + 150, half.end() - 1), half.back()), engine.on_prefill_chunk = nullptr;
+    engine.prefill(Tokens(half.begin() + 150, half.end() - 1), half.back()), engine.on_prefill_chunk = nullptr, engine.dump = nullptr;
+    const std::string no = "launch_rows: from Engine::dump's hook, in the middle of another window's launch";
+    require(hook == no + no, "a window out of dump's hook");
     require(own.find("lane 2's prompt read was stopped at 182 of 229") != std::string::npos && engine.history() == Tokens(half.begin(), half.end() - 1) && !engine.read_to(), "a callback's window over its own lane");
     // and one that is lost on its way: neither the callback's window nor the prompt's next one
     own.clear(), prompt_test.loses_lane = true;
@@ -944,6 +952,34 @@ void test_reads_cut_short() {
     require(engine.lane_pos(1) == 4000 && engine.lane_history(1) == Tokens(engine.lane_history(0).begin(), engine.lane_history(0).begin() + 4000), "the copy stands where it was asked to");
     require(!lane[0]->checkpoint_within(5000) && lane[0]->checkpoint_within(8999) == 8000 && lane[0]->cache_stats().bytes <= cache->budget, "the budget had the older one out");
     require(read(1, prompt(1, {4000}, 5000)) == 4000, "and is read on from there");
+
+    // Loading a parked conversation may ask for room: another lane's is parked for it, the budget puts the oldest out, and the entry it was loaded from has another place in the
+    // list than when it was chosen, or none. 0 it goes on and leaves the cache, 1 a system message, 2 one of which only a checkpoint is used, 3 it is the oldest itself
+    for (const int kind : {0, 1, 2, 3}) {
+        begin();
+        const auto body = [](const Tokens& p) { return Tokens(p.begin(), p.end() - 1); };
+        const auto old = prompt(1, {}, 3000), other = prompt(2, {}, 2000), mine = kind == 1 ? prompt(3, {1500}, 3000, true) : prompt(3, kind == 2 ? std::vector<size_t>{2000} : std::vector<size_t>{}, 3000);
+        if (kind != 3) read(0, old), lane[0]->park();
+        read(0, mine);
+        if (kind != 1) lane[0]->park();   // (its system message is there as it is)
+        if (kind == 3) read(0, old), lane[0]->park();
+        read(1, other);
+        require(cache->parked.size() == 2 && cache->parked[1].first == (kind == 1), "two of them parked");
+        cache->budget = lane[0]->cache_stats().bytes - (2999 - 1999 - 100) * sizeof(int);   // for all there is and the other lane's, without the oldest
+        int asked = 0;
+        engine.on_pool_short = [&](int l, int) { if (!asked++) lane[1]->park(), engine.use_lane(l), cache->budget = size_t(1) << 30; };
+        auto next = kind == 1 ? prompt(3, {1500}, 3600, true) : prompt(3, kind == 2 ? std::vector<size_t>{2000} : std::vector<size_t>{}, 3600);
+        if (kind == 1 || kind == 2) for (size_t i = 2500; i < next.size(); ++i) next[i] = 7;
+        const size_t before = lane[0]->cache_stats().evictions;
+        require(read(2, next) == (kind == 1 ? 1500 : kind == 2 ? 2000 : 2999) && asked == 1, "it is restored, whatever became of the entry");
+        engine.on_pool_short = nullptr;
+        const auto& p = cache->parked;
+        require(size_t(lane[0]->cache_stats().evictions) == before + 1, "one had to go");
+        if (kind == 0) require(p.size() == 1 && p[0].kv->tokens == body(other), "it has left the cache, and the other lane's has not");
+        if (kind == 1) require(p.size() == 2 && p[0].first && p[0].used > p[1].used && p[1].kv->tokens == body(other), "the system message was the one used just now");
+        if (kind == 2) require(p.size() == 2 && p[0].kv->tokens == body(mine) && !p[0].used && p[1].used && p[1].kv->tokens == body(other), "it is the first to go, not the other lane's");
+        if (kind == 3) require(p.size() == 2 && p[0].kv->tokens == body(old) && p[1].kv->tokens == body(other), "it was put out, and no other for it");
+    }
 
     // Prompts stopped once their system message is in the cache, one after another: the cache stays within its budget
     begin();

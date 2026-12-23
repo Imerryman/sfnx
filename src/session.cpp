@@ -194,7 +194,10 @@ void Session::read_prompt_(const std::vector<int>& prompt, GenStats& st, const s
 #endif
     // how much of a conversation the prompt can start from: all of it when the prompt extends it, else its longest
     // checkpoint inside the shared prefix (ck: that checkpoint, -1 for all). read_to: a read that was stopped (Engine::
-    // read_to): all of it is only good to a read that goes at least that far, and stops nowhere before (read_stops)
+    // read_to): all of it is only good to a read that goes at least that far, and stops nowhere before (read_stops).
+    // Where the draft layer pairs a row with the token after it (Qwen's, Nano's; not DeepSeek's), the last such row of a
+    // state has the token that came next in its time, and a prompt that goes on otherwise gets it too. A first draft may be
+    // worse for it. The output is not: a draft counts only where the model accepts it. Reading the state again would cost more
     auto usable = [&](const std::vector<int>& toks, const std::vector<State>& ckpts, int read_to, int& ck) -> size_t {
         size_t c = 0;
         while (c < toks.size() && c < body && toks[c] == prompt[c]) ++c;
@@ -238,9 +241,14 @@ void Session::read_prompt_(const std::vector<int>& prompt, GenStats& st, const s
         // A first message is for every conversation that starts with it. Taken along by the first, the one after read it all again.
         // And one that this only shares a beginning with, down to a checkpoint of it, may be somebody else's: it stays whole too, but is the first to go
         // when the budget is short, as it may as well be what this conversation was before its last turn came back otherwise.
-        if (std::exchange(c.first, false)) cache_->parked[(size_t) best_parked].used = ++cache_->clock;
-        else if (ck_parked >= 0) cache_->parked[(size_t) best_parked].used = 0;
-        else cache_->parked.erase(cache_->parked.begin() + best_parked);
+        // (found again: making room for it may have parked another lane's conversation, and put others out)
+        const auto own = std::find_if(cache_->parked.begin(), cache_->parked.end(), [&](const Conv& p) { return p.kv == c.kv; });
+        if (own != cache_->parked.end()) {
+            if (own->first) own->used = ++cache_->clock;
+            else if (ck_parked >= 0) own->used = 0;
+            else cache_->parked.erase(own);
+        }
+        c.first = false;
         st.restore_ms += ms_since(t_load);
         c.kv.reset();
         live_ = std::move(c);
