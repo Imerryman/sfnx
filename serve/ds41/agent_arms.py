@@ -55,24 +55,26 @@ rnd, verdict = random.Random(1), {}
 for p in phases:
     data = {k: [turns(d, p) for d in ds] for k, ds in arms.items()}
     G, n = {k: [r for t, _ in v for r in t] for k, v in data.items()}, max((m for v in data.values() for _, m in v), default=0)
-    G = {k: g for k, g in G.items() if len(g) > 4}
-    if len(G) < 1: continue
+    for k in [k for k, g in G.items() if len(g) < 5]: print(f"\n{p}: {k} has {len(G.pop(k))} turns: too few to say anything")
+    if not G: continue
     every = [r for g in G.values() for r in g]
     windows = all(r[5] for r in every)
     new, written, k_new = st.fmean(r[1] for r in every), st.fmean(r[5 if windows else 2] for r in every), slope(G.values())
     print(f"\n{p}: {n} agents, a turn of {new:.0f} new tokens and {st.fmean(r[2] for r in every):.0f} written" + (f" in {written:.0f} windows" if windows else ""))
     print(f"  {'':12s}{'turns':>7}{'an hour at equal work':>28}{'against the first':>28}   first word, s   tok/s each   ms a window   tokens a window   each run")
-    base, first = None, next(iter(G))
+    base, first = None, next(iter(arms))   # (the control may be missing: then nobody is held against anything)
     for name, g in G.items():
         x = an_hour(g, n, new, written, k_new)
         drawn = [an_hour([g[rnd.randrange(len(g))] for _ in g], n, new, written, k_new) for _ in range(2000)]
         lo, hi = between(drawn)
         if name == first: base, line = (x, drawn), ""
+        elif base is None: line = "-"
         else:
             a, b = between([100 * (i / j - 1) for i, j in zip(drawn, base[1])]); d = 100 * (x / base[0] - 1)
             line = f"{d:+.0f}% ({a:+.0f} to {b:+.0f})"; verdict.setdefault(name, []).append((d, a, b))
         each = ", ".join(f"{an_hour(t, m, new, written, k_new):.0f}" for t, m in data[name] if len(t) > 4)
         print(f"  {name:12s}{len(g):7d}{f'{x:.0f} ({lo:.0f} to {hi:.0f})':>28}{line:>28}{st.fmean(r[0] for r in g):16.2f}{sum(r[2] for r in g) / sum(r[3] for r in g):13.1f}" + (f"{1e3 * sum(r[3] for r in g) / sum(r[5] for r in g):14.1f}{sum(r[2] for r in g) / sum(r[5] for r in g):18.2f}" if windows else f"{'-':>14}{'-':>18}") + f"   {each}")
+if len(arms) > 1 and (not verdict or any(len(v) < len(phases) for v in verdict.values())): print("\nnot decided: a part is missing"); sys.exit(7)
 if verdict:
     best = max(verdict, key=lambda k: st.fmean(v[0] for v in verdict[k]))
     open_ = any(a <= 0 <= b or abs(d) < 5 for d, a, b in verdict[best])
