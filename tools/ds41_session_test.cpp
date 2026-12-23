@@ -485,6 +485,20 @@ void test_idle_prompt_pairs() {
         require(cache->parked.empty() && message.expired() && !inside.expired(), "the budget takes the message");
         for (auto& s : lane) s->park();
         require(cache->parked.empty() && inside.expired() && lane[0]->cache_stats().bytes == 0, "and nothing of it is left");
+        // Without the message there: a checkpoint at its end in another conversation does as well, and that one, 3,400 tokens longer, stays parked whole
+        cache->budget = size_t(1) << 30;
+        read(0, prompt(1, 3000));
+        lane[0]->park();
+        cache->parked.erase(cache->parked.begin());
+        require(cache->parked.size() == 1 && read(1, prompt(2, 0)) == 18500 && prompt_test.loaded == Tokens({21899, 18500}) && cache->parked.size() == 1, "a beginning shared with a parked conversation");
+        const auto other = [](int n) { std::vector<int> p; for (int i = 0; i < n; ++i) p.push_back(40000 + i); return p; };
+        read(2, other(5000));
+        lane[2]->park();
+        require(read(0, prompt(1, 3100)) == 21899 && cache->parked.size() == 1, "which goes on where it was");
+        // the same with the budget short: it goes before one that nobody has asked for since
+        lane[0]->park();
+        cache->budget = size_t(60000) * sizeof(int);
+        require(read(3, prompt(4, 0)) == 18500 && cache->parked.size() == 1 && cache->parked[0].kv->tokens.size() == 4999, "a conversation only begun from goes first");
     }
     // A read stopped half way through a system message of 7,500 tokens. Then: 0 the same prompt again, 1 a shorter one, 2 another conversation in its lane first
     for (int then = 0; then < 3; ++then) {
