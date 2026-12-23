@@ -849,6 +849,18 @@ void test_reads_cut_short() {
             require(read(1, more) == 2000 && prompt_test.loaded == Tokens({2999, 2000}), "brought back it begins at its checkpoint");
         } else require(read(0, more) == (then == 2 ? 0 : 2000) && cache->parked.empty(), "asked again it begins at the checkpoint, or anew, and what is lost is not kept");
     }
+    // The same with a checkpoint at the very end of what the lane holds, and with nothing in it at all: it is no lane to go on from either way
+    for (const bool empty : {false, true}) {
+        begin();
+        lane[0]->prompt_checkpoint = true;
+        const auto first = prompt(1, {2000}, 3000), more = prompt(1, {2000}, 3600);
+        if (!empty) read(0, first);
+        require(lane[0]->checkpoint_within(2999) == (empty ? 0u : 2999u), "a checkpoint at the prompt's end");
+        hints.under_way = [](int, int) { throw std::runtime_error("a chunk that fails"); };
+        require(read(0, more) == -1 && engine.half_read(0) && engine.lane_pos(0) == (empty ? 0 : 2999), "a read that fails there");
+        hints.under_way = nullptr;
+        require(read(0, more) == (empty ? 0 : 2999) && prompt_test.loaded == (empty ? Tokens{} : Tokens{2999}), "and the lane can be read into again");
+    }
     // Others' windows beside a read, and they fail on a lane of theirs: the read is finished, for its own lane
     begin();
     const auto theirs = prompt(3, {}, 1500), mine = prompt(4, {}, 1200);

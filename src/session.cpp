@@ -246,7 +246,7 @@ void Session::read_prompt_(const std::vector<int>& prompt, GenStats& st, const s
         live_ = std::move(c);
         std::fprintf(stderr, "conversation cache: restored %zu tokens in %.0f ms, parked=%zu bytes=%zu\n", from_parked, ms_since(t_load),
                      cache_->parked.size(), bytes_held());
-    } else if (from_live < hist.size()) {
+    } else if (from_live < hist.size() || e_.read_to() == Engine::LANE_LOST) {   // (a lost lane has to go back, be it to a checkpoint at its very end, or be it empty)
         if (from_live * 2 < hist.size() || hist.size() - from_live >= DROP_PARK_MIN) park_live();
         if (ck_live >= 0) {
             const auto t_load = std::chrono::steady_clock::now();
