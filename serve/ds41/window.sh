@@ -3,9 +3,9 @@
 #   a lab on one load: today's settings and all of the new ones; all but one, as one that has to go would leave them; one at a time; today's again in between. Windows of 1.4
 #   rows (a story), 4 (Rust), 7 and up to 12 (two writers of code), up to 16 (three), two windows on their way, a prompt of 128,000 tokens, alone and beside a short one, and a
 #   temperature above 0. At the end every kernel's times in a window, traced, with all settings and with today's (BENCH/libtracer.so, where there is one).
-# A run costs 10 seconds before its first token: an Engine of its own, and with it the drafter's 9 GB. ONLY=tests: the first part alone. SKIP=NAME,NAME (or SKIP=none): the lab
-# alone, without those settings; the tests were run before. HOLD: the seconds there are, the lab's last arms are cut off. The experts stay where the load put them: with the same
-# bits every arm runs the same windows.
+# A run costs 10 seconds before its first token: an Engine of its own, and with it the drafter's 9 GB. ONLY=tests: the first part alone, exit 1 where a test failed; another lab
+# can ask that before it turns the settings on. SKIP=NAME,NAME (or SKIP=none): the lab alone, without those settings; the tests were run before. HOLD: the seconds there are, the
+# lab's last arms are cut off. The experts stay where the load put them: with the same bits every arm runs the same windows.
 source /out/lib.sh
 IFS=, read -ra C <<< "$CUDA_VISIBLE_DEVICES"; echo "$CUDA_VISIBLE_DEVICES" > /out/cards.txt; n=${#C[@]} four=$(IFS=,; echo "${C[*]:0:4}") rest=$(IFS=,; echo "${C[*]:4}")
 pre=FNX; pre+=_DS41_   # (hold.sh looks up every whole name it finds in here; the ones put together below are the sources' own)
@@ -44,7 +44,7 @@ SUM_HALVES mxs dense
 SHARE share4 shareb
 SCORE_SHARE picks4 picksb
 ONE_FENCE order"
-    [[ ${ONLY:-} == tests ]] && exit 0
+    if [[ ${ONLY:-} == tests ]]; then [[ -z ${off// } ]]; exit; fi
 fi
 for k in "${!needs[@]}"; do for x in ${needs[$k]}; do [[ $off == *" $x "* && $off != *" $k "* ]] && { off+="$k "; say "$k needs $x: not in the lab"; }; done; done
 all=; for k in $settings; do [[ $off == *" $k "* ]] || all+=" $k"; done
