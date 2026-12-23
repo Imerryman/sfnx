@@ -127,29 +127,6 @@ size_t graph_pick(std::vector<CardBuf::GraphSlot>& v, int T, const std::vector<i
 }
 size_t graph_pick(std::vector<CardBuf::GraphSlot>& v, int T, const std::vector<int>& key, bool& hit) { return graph_pick(v, T, key, hit, nullptr); }
 
-static void install_exec(cudaGraphExec_t& exec, cudaGraph_t g) {
-    if (exec) {
-        cudaGraphExecUpdateResultInfo info{};
-        if (cudaGraphExecUpdate(exec, g, &info) == cudaSuccess) {
-            ck(cudaGraphDestroy(g), "graph destroy");
-            return;
-        }
-        cudaGetLastError();   // a different shape: a new executable in its place
-        ck(cudaGraphExecDestroy(exec), "graph exec destroy");
-        exec = nullptr;
-    }
-    ck(cudaGraphInstantiate(&exec, g, 0), "instantiate");
-    ck(cudaGraphDestroy(g), "graph destroy");
-}
-void install_graph(CardBuf::GraphSlot& s, cudaGraph_t g, const std::vector<int>& key, const std::vector<cudaGraph_t>& rest) {
-    s.key.clear();
-    install_exec(s.exec, g);
-    for (; s.rest.size() > rest.size(); s.rest.pop_back()) ck(cudaGraphExecDestroy(s.rest.back()), "graph exec destroy");
-    s.rest.resize(rest.size(), nullptr);
-    for (size_t i = 0; i < rest.size(); ++i) install_exec(s.rest[i], rest[i]);
-    s.key = key;
-}
-
 // FNX_PAR_LAUNCH=1: step() and verify_rows() upload, launch and download on every card at once (CardPool), as verify()
 // does, the graph captured before the uploads when the layout has none. Off (0, the default): one card after another,
 // as before - which started the last card ~2.3 ms after the first on three cards (engine.hpp, pool_), every other card

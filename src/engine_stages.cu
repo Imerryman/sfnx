@@ -709,40 +709,28 @@ Engine::StageWin& Engine::stage_launch(StageKind kind, const std::vector<int>& l
         const auto tc = std::chrono::steady_clock::now();
         gtab_ = w.gi;
         const RowSegs sg = row_segs(counts);
-        std::vector<std::vector<cudaGraph_t>> parts((size_t) NCARD);
-        auto cut = [&](bool more) {
-            for (int c = 0; c < NCARD; ++c) {
-                if (!card_mine(c)) continue;
-                ck(cudaSetDevice(cb_[c]->dev), "set");
-                cudaGraph_t g;
-                ck(cudaStreamEndCapture(cb_[c]->st, &g), "end capture");
-                parts[(size_t) c].push_back(g);
-                if (more) ck(cudaStreamBeginCapture(cb_[c]->st, cudaStreamCaptureModeRelaxed), "begin capture");
-            }
-        };
-        if (kind == SW_VERIFY && cut_every_) capture_cut_ = [&] { cut(true); };
-        capture([&] {
-            for (int c = 0; c < NCARD; ++c) {
-                if (!card_mine(c)) continue;
+        record_on_cards<NCARD>([&](const std::function<void()>& record) { capture(record); },
+            [&](auto&& f) {
+                for (int c = 0; c < NCARD; ++c)
+                    if (card_mine(c)) {
+                        ck(cudaSetDevice(cb_[c]->dev), "set");
+                        f((size_t) c);
+                    }
+            },
+            [&](size_t c) {
                 CardBuf& b = *cb_[c];
-                ck(cudaSetDevice(b.dev), "set");
                 card_slot(b, slot);
                 if (kind != SW_VERIFY) lane_tables(b, kind == SW_STEP, w.gi, lanes, sg, T, LANE_ROW_COLS, CardRoom{});
                 if (kind != SW_VERIFY) ck(cudaStreamSynchronize(0), "lane tables");   // on the legacy stream, which b.st does not wait for
-                ck(cudaStreamBeginCapture(b.st, cudaStreamCaptureModeRelaxed), "begin capture");
-            }
-            if (kind == SW_VERIFY) enqueue(T, false);
-            else if (kind == SW_STEP) enqueue_batch(lanes);
-            else enqueue_rows(lanes, counts);
-            cut(false);
-            for (int c = 0; c < NCARD; ++c) {
-                if (!card_mine(c)) continue;
-                ck(cudaSetDevice(cb_[c]->dev), "set");
-                const std::vector<cudaGraph_t>& p = parts[(size_t) c];
-                install_graph((win ? cb_[c]->win_graphs : cb_[c]->batch_graphs)[w.gi], p[0], key, std::vector<cudaGraph_t>(p.begin() + 1, p.end()));
-            }
-        });
-        capture_cut_ = nullptr;
+                return std::make_pair(b.dev, b.st);
+            },
+            [&] {
+                if (kind == SW_VERIFY) enqueue(T, false);
+                else if (kind == SW_STEP) enqueue_batch(lanes);
+                else enqueue_rows(lanes, counts);
+            },
+            [&](size_t c) -> CardBuf::GraphSlot& { return (win ? cb_[c]->win_graphs : cb_[c]->batch_graphs)[w.gi]; }, key,
+            kind == SW_VERIFY && cut_every_ ? &capture_cut_ : nullptr);
         w.capture_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tc).count();
         (win ? captures_solo : captures_batched) += 1;
         captures_ms += w.capture_ms;
