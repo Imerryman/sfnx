@@ -390,6 +390,7 @@ struct Slot {
     bool paused = false;
     std::shared_ptr<fnx::Engine::SeqState> held;
     int sat_out = 0;   // windows in a row it was left out of for want of a free page
+    bool waits = false;   // its lane holds the part read of a request that gave way (BYIELD) and comes back for it: no other prompt is read there
     fnx::BatchLane bl;   // with FNX_BATCH_DRAFTS: its next row, drafts and sampler (x and recent are not used)
     bool free() const { return !decoding && !paused; }
 };
@@ -984,23 +985,9 @@ struct Server {
     // the idle slot whose lane holds the longest prefix of the prompt (prefer on a tie; -1: no idle slot)
     int best_slot(const std::vector<int>& ids, int prefer) {
         drain_pipe();
-        int best = -1;
-        size_t best_n = 0;
-        const int was = e.lane();
-        for (int i = 0; i < (int) slots.size(); ++i) {
-            if (!slots[(size_t) i].free()) continue;
-            size_t k = 0;
-            if (slots[(size_t) i].lane >= 0) {
-                e.use_lane(slots[(size_t) i].lane);
-                k = common_prefix(e.history(), ids);
-            }
-            if (best < 0 || k > best_n || (k == best_n && i == prefer)) {
-                best_n = k;
-                best = i;
-            }
-        }
-        e.use_lane(was);
-        return best;
+        std::vector<sfnx::LaneOffer> offers;
+        for (const Slot& o : slots) offers.push_back({o.free(), o.waits, o.free() && o.lane >= 0 ? common_prefix(e.lane_history(o.lane), ids) : 0});
+        return sfnx::lane_to_read_in(offers, prefer);
     }
 
     void done_line(const fnx::GenStats& st, fnx::Finish f) {
@@ -1038,6 +1025,7 @@ struct Server {
         drain_pipe();
         const Running running(in, r.seq);
         yield_said = false;
+        for (Slot& o : slots) o.waits = false;   // (no slot is anybody's when the front end sends a GEN: who gave way has gone)
         int slot = best_slot(r.ids, 0);
         if (slot < 0) {   // the front end sends GEN only when no slot decodes
             say("ERR GEN: every slot is decoding");
@@ -1085,6 +1073,7 @@ struct Server {
                     slot = to;
                 }
                 slots[(size_t) slot].idle_since = std::chrono::steady_clock::now();
+                slots[(size_t) slot].waits = true;
                 std::fprintf(stderr, "sfnx: solo read gave way after %d of %zu tokens; slot %d holds them\n", it.read, r.ids.size(), slot);
                 say("YIELDED " + std::to_string(slot) + " " + std::to_string(it.read));
             }
@@ -1137,6 +1126,7 @@ struct Server {
         }
         const Running running(in, r.seq);
         const int i = r.slot;
+        slots[(size_t) i].waits = false;   // (whose part read it was has come for it, or never will)
         // the slot takes the idle lane that holds most of the prompt (the front end picks slots by what it believes they
         // hold; the lanes are sFNX's to deal)
         const int k = best_slot(r.ids, i);
@@ -1172,9 +1162,10 @@ struct Server {
             decode_step();
             drain_pipe();
         }
-        // best_slot only considers idle lanes. If a decoding lane holds nearly the same sequence, clone its committed
-        // state instead of re-reading the whole prompt beside it. The server is single-threaded here, so no window is
-        // in flight and the donor can resume decoding as soon as the transient host copy has finished.
+        // best_slot only considers idle lanes. If a decoding lane holds nearly the same sequence, or one with a part read
+        // that waits, clone its committed state instead of re-reading the whole prompt beside it. The server is
+        // single-threaded here, so no window is in flight and the donor can go on as soon as the transient host copy has
+        // finished.
         auto shared_prefix = [&](int lane) { return common_prefix(e.lane_history(lane), r.ids); };
         // clone_n: what the lane would hold to continue from, the target's own shared prefix (at most) or a donor's
         // checkpoint, where a clone lands
@@ -1182,7 +1173,10 @@ struct Server {
         int donor = -1;
         for (int j = 0; j < (int) slots.size(); ++j) {
             const Slot& o = slots[(size_t) j];
-            if (!o.decoding || o.paused || o.lane < 0 || !o.sess) continue;
+            if ((!o.decoding && !o.waits) || o.paused || o.lane < 0 || !o.sess) continue;
+#if FNX_DS41
+            if (e.half_read(o.lane)) continue;   // (cut inside a chunk: only good to be read on)
+#endif
             // read() continues a prompt from at most its length - 1 tokens, so that caps the reusable prefix
             const size_t k = std::min(shared_prefix(o.lane), r.ids.size() - 1), h = e.lane_history(o.lane).size();
             // the clone lands at the donor's last checkpoint inside the shared prefix (none: read() would throw the
@@ -1250,7 +1244,10 @@ struct Server {
             reading = -1;
         } catch (const Interrupted& it) {
             reading = -1;
-            if (in.yielded(i, r.seq)) say("YIELDED " + std::to_string(i) + " " + std::to_string(it.read));
+            if (in.yielded(i, r.seq)) {
+                sl.waits = true;
+                say("YIELDED " + std::to_string(i) + " " + std::to_string(it.read));
+            }
             st.prompt_tokens = it.read;
             st.prompt_ms += clone_ms;   // the copy was paid even though the read was cut short
             done_line(st, fnx::Finish::cancel);

@@ -518,6 +518,43 @@ class ParallelServiceYield(tp.FakeEngineCase):
         self.assertEqual(self.get("/metrics")["live"]["queued"], 0)
 
 
+class GiveWayByNewTokens(tp.FakeEngineCase):
+    """giveway_new_tokens, for agents behind one system prompt: a read is as long as what it has to read, from its first moment on."""
+
+    def together(self, *new, least=None):
+        """Prompts of so many tokens each behind 2,000 that every slot holds, all at once; -> how often one gave way. A piece takes 0.6 s: the front end asks for
+        a way after half a second of silence, before the first progress line."""
+        self.start(4, more=["--nosolo", "--held", "2000", "--pace", "0.12", "--pp-every", "5"])
+        self.engine.giveway_new, self.engine.YIELDS_MAX = True, 100
+        if least is not None:
+            self.engine.GIVEWAY_LEAST = least
+        begin, said = list(b"x" * 2000), [None] * len(new)
+        self.engine.slot_held = [list(begin) for _ in self.engine.slot_held]
+
+        def go(k):
+            stream = self.engine.generate(begin + [97 + k] * new[k], 60, {}, threading.Event())
+            said[k] = bytes(t for t in stream if t is not None and t < 256)
+        threads = [threading.Thread(target=go, args=(k,)) for k in range(len(new))]
+        for t in threads:
+            t.start()
+            time.sleep(0.05)
+        for t in threads:
+            t.join(60)
+        self.assertEqual(said, [b"ok, done."] * len(new))
+        self.assertFalse(any(self.engine.slot_busy))
+        return sum(x.startswith("YIELD ") for x in self.log.read_text().splitlines())
+
+    def test_two_short_ones_do_not_send_each_other_back(self):
+        """602 and 554 tokens behind 18,609 held ones took 170 s: each looked 19,000 long until its first progress line, and gave way to the other."""
+        self.assertEqual(self.together(602, 554), 0)
+
+    def test_nor_by_the_count_alone(self):
+        self.assertEqual(self.together(602, 554, least=0), 0)
+
+    def test_a_long_one_gives_way_once_and_is_not_let_in_again(self):
+        self.assertEqual(self.together(1500, 100), 1)
+
+
 class EnoughThinking(tp.FakeEngineCase):
     """A request that reaches its thinking budget in a slot goes on with a prompt of its own. The engine is past the budget by then: the prompt has to have
     what it wrote there, for the lane has it too, and a lane does not go back."""

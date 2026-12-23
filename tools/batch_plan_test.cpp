@@ -177,6 +177,25 @@ int clones_fail() {
     return fails;
 }
 
+// Which lane a prompt is read into (tools/serve_clone.hpp).
+int lanes_fail() {
+    using Slots = std::vector<sfnx::LaneOffer>;
+    struct Case { Slots slots; int own, lane; const char* what; };
+    const Case all[] = {
+        {{{true, false, 0}, {true, false, 500}, {true, false, 90}}, 0, 1, "the one with most of the prompt"},
+        {{{true, false, 500}, {true, false, 0}, {true, false, 500}}, 2, 2, "its own slot's, where another has no more"},
+        {{{true, false, 500}, {true, false, 500}, {true, false, 0}}, 2, 0, "of two others the first"},
+        {{{false, false, 900}, {true, false, 0}}, 1, 1, "not one that decodes"},
+        {{{true, true, 18609}, {true, false, 0}}, 1, 1, "not one in which another request's part read waits"},
+        {{{true, true, 18771}, {true, true, 18609}}, 0, 0, "the part read's own request goes on with it"},
+        {{{false, false, 900}, {false, false, 0}}, 1, -1, "none is free"},
+    };
+    int fails = 0;
+    for (const auto& c : all)
+        if (sfnx::lane_to_read_in(c.slots, c.own) != c.lane) std::printf("FAIL lane: %s\n", c.what), ++fails;
+    return fails;
+}
+
 int stops_fail(int& cases) {
     int fails = 0;
     const auto expect = [&](bool ok, const char* what) {
@@ -421,7 +440,7 @@ int main() {
         std::printf("an offer without its reach was taken\n");
         ++fails;
     }
-    fails += stops_fail(cases) + pages_fail(cases) + clones_fail();
+    fails += stops_fail(cases) + pages_fail(cases) + clones_fail() + lanes_fail();
     std::printf("%d cases, %d failures: %s\n", cases, fails, fails ? "FAIL" : "ok");
     return fails ? 1 : 0;
 }

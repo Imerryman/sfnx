@@ -252,6 +252,7 @@ void Session::read(const std::vector<int>& prompt, GenStats& st, const std::func
     live_.used = ++cache_->clock;
     st.prompt_tokens = n;
     st.reused = (int) at;
+    if (hints.under_way) hints.under_way((int) at, n);   // how much there is to read, before any of it is
     // the rest in the pieces between its stops
     if (shared_checkpoint) {
         rules.shared = size_t(st.matched);

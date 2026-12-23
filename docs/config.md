@@ -47,8 +47,10 @@ The front end reads these keys and stops at start on any other, naming it: `exe`
 
 `giveway_new_tokens: true` (default off): a long prompt read gives way to a waiting request (#656) by the tokens each
 would read, not their prompts' lengths: the waiter's prompt less the longest start of it a batch slot holds (a
-conversation's next turn), against what is left of the read by its last progress line. Off, a returning 150k-token
-conversation with a 100-token turn counts as 150k and waits out any shorter cold read.
+conversation's next turn), against what is left of the read by its last progress line, or before the first one what it
+has to read, counted the same way. A read with under 1,024 tokens to go gives way to nobody, and none to a request that
+gave way to it. Off, a returning 150k-token conversation with a 100-token turn counts as 150k and waits out any shorter
+cold read.
 
 `giveway_times: N` (default 2): how often one read gives way. Beside a read of a minute, agents ask for dozens of short turns, and from the third on
 they waited for its end.

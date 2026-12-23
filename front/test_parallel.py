@@ -85,6 +85,9 @@ def window():        # one batch window: every active slot one token
             active[b] = [left, max_new, produced]
 log = open(args[args.index("--log") + 1], "a") if "--log" in args else None
 PPK = int(args[args.index("--pp-every") + 1]) if "--pp-every" in args else 1
+PACE = float(args[args.index("--pace") + 1]) if "--pace" in args else STEP / 2       # seconds a chunk
+HELD = int(args[args.index("--held") + 1]) if "--held" in args else 0                # every slot holds so many tokens of any prompt,
+kept = {}                                                                            # and what it read of one that gave way
 REUSE = "--reuse" in args     # DONE's reused field as the engine gives it: a continued prompt is all held but its last
 def reused(ids):              # token (the request's own output included), a fresh one the first 3 tokens
     return 0 if not REUSE else len(ids) - 1 if continued(ids)[1] else 3
@@ -124,10 +127,13 @@ while True:
         toks = reply(ids)
         stop.clear()
         # the prompt read: CH tokens a chunk, a PP line each; a BYIELD <s> gives way at a chunk boundary
-        given = None
-        for q in range(CH, len(ids) - 1, CH):
-            time.sleep(STEP / 2)
-            if (q // CH) % PPK:   # --pp-every K: a PP line and a boundary every K chunks
+        given, at = None, HELD
+        part = kept.pop(slot, None)
+        if part and ids[:len(part)] == part:
+            at = len(part)
+        for q in range(at + CH, len(ids) - 1, CH):
+            time.sleep(PACE)
+            if ((q - at) // CH) % PPK:   # --pp-every K: a PP line and a boundary every K chunks
                 continue
             print(f"PP {q} {len(ids)} 1 1", flush=True)
             held = []
@@ -153,6 +159,8 @@ while True:
             if active and (q // CH) % 4 == 0:     # the slots decode between the prompt's chunks (as the engine)
                 window()
         if given:
+            if HELD:
+                kept[given[0]] = ids[:given[1]]
             if log:
                 log.write(f"YIELD {given[0]} {given[1]}\n"); log.flush()
             print(f"YIELDED {given[0]} {given[1]}", flush=True)
@@ -312,6 +320,17 @@ class PickSlot(unittest.TestCase):
         # nor does a read nearly done give way to a turn that would cost more than the rest
         e.wait_lens = [[100]]
         self.assertFalse(e._shorter_waiting(e._read_left(cold, (len(cold) - 150, len(cold)))))
+        # before its first PP line a read counts as it did while it waited, and not by its whole length
+        self.assertEqual(e._read_left(returning, None, e._wait_len(returning)), 100)
+        self.assertEqual(e._read_left(returning, (0, 7), 100), 100)
+        self.assertEqual(e._read_left(cold, (100_000, len(cold)), len(cold)), 75_000)
+        # one that is soon over gives way to nobody, and one that was let in not to who let it in
+        self.assertFalse(e._shorter_waiting(e.GIVEWAY_LEAST - 1))
+        self.assertTrue(e._shorter_waiting(e.GIVEWAY_LEAST))
+        me, other = object(), object()
+        e.wait_lens = [[100, other, {me}]]
+        self.assertFalse(e._shorter_waiting(5_000, me))
+        self.assertTrue(e._shorter_waiting(5_000, object()))
 
     def test_slots_view(self):
         e = self.engine(2)

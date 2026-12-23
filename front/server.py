@@ -1205,11 +1205,13 @@ class StrataEngine:
         return freed
 
     YIELDS_MAX = 2   # #656: how often one request's prompt read gives way to a shorter waiting one (config "giveway_times")
+    GIVEWAY_LEAST = 1024   # with giveway_new: a read with less to go gives way to nobody, it is soon over
 
-    def _take_control(self, cancel, plen: int, after_epoch: int | None = None):
+    def _take_control(self, cancel, plen: int, after_epoch: int | None = None, who=None, let_in=()):
         """Waits for the control lines (one prompt read at a time), yielding None heartbeats; False when cancelled.
-        `after_epoch`: a request whose read gave way lets the requests waiting then go first."""
-        entry = [plen]                                  # its prompt length (_shorter_waiting)
+        `after_epoch`: a request whose read gave way lets the requests waiting then go first; `let_in`: those (each
+        is some object, `who`), none of which gives way to it in turn."""
+        entry = [plen, who, let_in]                     # its prompt length (_shorter_waiting)
         with self.slot_cv:
             self.waiting += 1
             self.wait_lens.append(entry)
@@ -1264,11 +1266,14 @@ class StrataEngine:
         with self.slot_cv:
             return sum(1 for b in self.slot_busy if b) == 1 and self.waiting == 0
 
-    def _shorter_waiting(self, plen: int) -> bool:
+    def _shorter_waiting(self, plen: int, who=None) -> bool:
         """#656: someone waits for the control lines with a prompt under half this one's: worth giving way to.
-        With giveway_new both sides are the tokens to read: the waiters' from _wait_len, this read's from _read_left."""
+        With giveway_new both sides are the tokens to read: the waiters' from _wait_len, this read's from _read_left.
+        Not someone who gave way to this request (`who`): two would go on sending each other back."""
+        if self.giveway_new and plen < self.GIVEWAY_LEAST:
+            return False
         with self.slot_cv:
-            return any(e[0] * 2 <= plen for e in self.wait_lens)
+            return any(e[0] * 2 <= plen and (who is None or who not in e[2]) for e in self.wait_lens)
 
     def _wait_len(self, prompt: list[int]) -> int:
         """What a request waiting for the control lines registers for #656: its prompt's length, or with giveway_new
@@ -1280,12 +1285,13 @@ class StrataEngine:
             held = max((self._held_prefix(b, prompt) for b in range(self.batch)), default=0)
         return max(1, len(prompt) - held)
 
-    def _read_left(self, prompt: list[int], seen) -> int:
+    def _read_left(self, prompt: list[int], seen, to_read: int | None = None) -> int:
         """The reading side of #656: its prompt's length, or with giveway_new what is left of this read by its last PP
         line (`seen`: (read, total) as this request last saw it; the shared self.progress is reset when a request
-        arrives), its whole length before the first."""
+        arrives). Before the first one `to_read`, what it would register if it waited: by its whole length every read
+        looked long then, and two of 602 and 554 tokens behind 18,609 held ones gave way to each other 100 times."""
         if not self.giveway_new or not seen or seen[1] != len(prompt) or not 0 <= seen[0] <= seen[1]:
-            return len(prompt)
+            return len(prompt) if to_read is None else to_read
         return seen[1] - seen[0]
 
     def generate_batched(self, ids, max_new, sampling, cancel, embeddings=None):
@@ -1307,7 +1313,8 @@ class StrataEngine:
         prompt, left = list(ids), int(max_new)
         reused0 = None      # the first read's reused tokens: a continued leg's count includes this request's own output
         carry = {}          # #1869: the figures of the legs that ended in a hand-back to the solo path (the final DONE adds to them)
-        ok = yield from self._take_control(cancel, self._wait_len(prompt))
+        me = object()       # this request among those that wait (_take_control)
+        ok = yield from self._take_control(cancel, self._wait_len(prompt), who=me)
         if not ok:
             return
         holding, born = True, self.gen                  # (the engine it now has the control lines of)
@@ -1321,7 +1328,7 @@ class StrataEngine:
         try:
             while True:   # a request in a slot that is left alone goes back to the solo path
                 if not holding:
-                    ok = yield from self._take_control(cancel, self._wait_len(prompt))
+                    ok = yield from self._take_control(cancel, self._wait_len(prompt), who=me)
                     if not ok:
                         return
                     holding, born = True, self.gen                  # (the engine it now has the control lines of)
@@ -1330,6 +1337,7 @@ class StrataEngine:
                 if alone and left > 1 and self._has_solo_path():
                     head = f"GENI {left}{keys} {embeddings}" if embeddings else f"GEN {left}{keys}"
                     self._last_done = None                  # (#879: this request's DONE decides below)
+                    to_read = self._wait_len(prompt)        # (_read_left)
                     self._send(f"{head} {ids_text(prompt)}")
                     phase = "solo"
                     self._ctl_mode, self._ctl_result, self._yielded = "solo", None, None
@@ -1345,7 +1353,7 @@ class StrataEngine:
                         if self.progress:
                             seen = self.progress
                         if (reserved is None and not out and not embeddings and yields < self.YIELDS_MAX and
-                                self._shorter_waiting(self._read_left(prompt, seen))):
+                                self._shorter_waiting(self._read_left(prompt, seen, to_read), me)):
                             with self.slot_cv:          # the slot the part read will wait in
                                 reserved = self.pick_slot(prompt)
                                 if reserved is not None:
@@ -1426,7 +1434,7 @@ class StrataEngine:
                             if cancel.is_set():
                                 return
                             if not holding:
-                                ok = yield from self._take_control(cancel, self._wait_len(prompt))
+                                ok = yield from self._take_control(cancel, self._wait_len(prompt), who=me)
                                 if not ok:
                                     return
                                 holding, born = True, self.gen
@@ -1434,11 +1442,13 @@ class StrataEngine:
                         self.slot_held[slot] = list(prompt[:self._yielded[1]])
                         self._yielded = None
                         yields += 1
+                        with self.slot_cv:
+                            let_in = {e[1] for e in self.wait_lens}
                         self.ctl.release()
                         holding = False
                         with self.slot_cv:
                             epoch = self.ctl_epoch
-                        ok = yield from self._take_control(cancel, self._wait_len(prompt), after_epoch=epoch)
+                        ok = yield from self._take_control(cancel, self._wait_len(prompt), after_epoch=epoch, who=me, let_in=let_in)
                         if not ok:
                             return
                         holding, born = True, self.gen                  # (the engine it now has the control lines of)
@@ -1449,6 +1459,7 @@ class StrataEngine:
                     self.slot_live[slot] = live
                     self._last_done = None                  # (#879: this admission's DONE decides below)
                     gen0 = len(out)                         # what the slot makes counts from here
+                    to_read = self._wait_len(prompt)        # (_read_left; while the slot still says what it holds)
                     self._send(f"{head} {ids_text(prompt)}")
                     self.slot_held[slot] = []               # the admission overwrites what the slot held
                     phase = "admit"
@@ -1462,7 +1473,7 @@ class StrataEngine:
                         if self.progress:
                             seen = self.progress
                         if (not asked and not embeddings and yields < self.YIELDS_MAX and
-                                self._shorter_waiting(self._read_left(prompt, seen))):
+                                self._shorter_waiting(self._read_left(prompt, seen, to_read), me)):
                             self._send(f"BYIELD {slot}")
                             asked = True
 

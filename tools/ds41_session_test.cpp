@@ -373,7 +373,7 @@ void test_idle_prompt_pairs() {
         if (scenario == 1) hints.go_on = [&] { return ++asked != 2; }, hints.chunk_rows = [] { return 777; };
         if (scenario == 2) hints.go_on = [&] { return ++asked > 1; };
         std::vector<int> seen, told;
-        hints.under_way = [&](int done, int all) { require(all == int(input.size()) && engine.pos() < done, "how far a read under way is"), told.push_back(done); };
+        hints.under_way = [&](int done, int all) { require(all == int(input.size()) && engine.pos() <= done, "how far a read under way is"), told.push_back(done); };
         const auto progress = [&](int done, int) {
             require(engine.pos() == done && std::vector<int>(input.begin(), input.begin() + done) == engine.history(), "progress is not what was read");
             seen.push_back(done);
@@ -383,14 +383,14 @@ void test_idle_prompt_pairs() {
         try { session.read(input, stats, progress, hints); }
         catch (const Interrupt&) { ended = true; }
         catch (const std::runtime_error& e) { fatal = std::string(e.what()).find("did not settle") != std::string::npos; }
-        require(!engine.bulk_through && (scenario || told == std::vector<int>({50, 100, 150})), "a long read says after every chunk how far it is");
+        require(!engine.bulk_through && (scenario || told == std::vector<int>({0, 50, 100, 150})), "a long read says where it begins, and after every chunk how far it is");
         require(!engine.bulk_go_on && !engine.bulk_most && ended == (scenario == 2) && fatal == (scenario == 3), "how a bulk read ended");
         require(prompt_test.bulk_limits.front() == (scenario == 1 ? 777 : 0), "a chunk's rows as the caller wants them");
         if (scenario == 3) continue;
         if (scenario == 2) {
             require(engine.pos() == 50 && seen == std::vector<int>({50}), "a stopped bulk read keeps its first chunk");
             session.read(input, stats, progress, hints);
-            require(stats.reused == 50, "what a stopped bulk read left is used again");
+            require(stats.reused == 50 && told == std::vector<int>({0, 50, 50, 100, 150}), "what a stopped bulk read left is used again");
         }
         const std::vector<int> want = scenario == 0 ? std::vector<int>{165} : scenario == 1 ? std::vector<int>{100, 165} : std::vector<int>{50, 165};
         require(engine.pos() == 165 && seen == want, "a bulk read's progress");
