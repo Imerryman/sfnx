@@ -714,7 +714,7 @@ class StrataEngine:
             self.slot_cv = threading.Condition()
             self.waiting = 0                            # requests waiting for the control lines (ctl)
             self.admitting = 0                          # #1603: ... and those that gave the lines back to wait for a slot
-            self.wait_lens: list[list[int]] = []        # ... their prompt lengths (a long read gives way to short ones)
+            self.wait_lens: list[list] = []             # ... their prompt lengths (a long read gives way to short ones), last looks
             self.ctl_epoch = 0                          # how often the control lines were taken
             self.ctl = threading.Lock()                 # one admission or solo request on the control lines at a time
         self.gen = self.__dict__.get("gen", 0) + 1      # which engine process this is (a request notes its own)
@@ -1166,15 +1166,23 @@ class StrataEngine:
         return freed
 
     YIELDS_MAX = 2   # #656: how often one request's prompt read gives way to a shorter waiting one
+    BEAT_S = 10.0    # a request that waits for the control lines gives its reader a heartbeat to write every so often
+    LOOKS_S = 2.0    # who waits for them looks every half a second; one that has not for so long stands still: its reader is
+                     # stuck in a write to its client, and nobody is to wait for that
+
+    def _looks(self, entry: list) -> bool:
+        """Whether that request, one of wait_lens, would take the control lines if they were free."""
+        return time.monotonic() - entry[1] < self.LOOKS_S
 
     def _take_control(self, cancel, plen: int, after_epoch: int | None = None):
         """Waits for the control lines (one prompt read at a time), yielding None heartbeats; False when cancelled.
-        `after_epoch`: a request whose read gave way lets the requests waiting then go first."""
-        entry = [plen]                                  # its prompt length (_shorter_waiting)
+        `after_epoch`: a request whose read gave way lets the requests waiting then go first, or whichever of them does
+        not stand still."""
+        entry = [plen, time.monotonic()]                # its prompt length, and when it last looked (_shorter_waiting)
         with self.slot_cv:
             self.waiting += 1
             self.wait_lens.append(entry)
-        beat = time.monotonic()
+        beat, alone = time.monotonic(), None            # alone: since when nobody else looks
         try:
             while True:
                 if not self.alive() and not getattr(self, "starting", False):
@@ -1183,7 +1191,11 @@ class StrataEngine:
                     # restart is under way it keeps waiting and goes on with the new engine.
                     raise EngineDied("the engine stopped while this request waited; it was not sent")
                 with self.slot_cv:
-                    turn = after_epoch is None or self.ctl_epoch > after_epoch or self.waiting <= 1
+                    entry[1] = now = time.monotonic()
+                    # (for a second, two looks of theirs: when this whole process has stood still everybody's last one is old)
+                    alone = None if any(e is not entry and self._looks(e) for e in self.wait_lens) else alone or now
+                    turn = (after_epoch is None or self.ctl_epoch > after_epoch or self.waiting <= 1 or
+                            (alone is not None and now - alone >= 1.0))
                 if turn and self.ctl.acquire(timeout=0.5):
                     if self.alive():
                         break
@@ -1194,7 +1206,7 @@ class StrataEngine:
                         self.slot_cv.wait(timeout=0.5)
                 if cancel.is_set():
                     return False
-                if time.monotonic() - beat >= 10.0:     # a heartbeat every 10 s, as the engine's own wait
+                if time.monotonic() - beat >= self.BEAT_S:   # as the engine's own wait
                     beat = time.monotonic()
                     yield None
         finally:
@@ -1221,9 +1233,10 @@ class StrataEngine:
             return sum(1 for b in self.slot_busy if b) == 1 and self.waiting == 0
 
     def _shorter_waiting(self, plen: int) -> bool:
-        """#656: someone waits for the control lines with a prompt under half this one's: worth giving way to."""
+        """#656: someone waits for the control lines with a prompt under half this one's: worth giving way to.  Not one
+        that stands still: it would not come."""
         with self.slot_cv:
-            return any(e[0] * 2 <= plen for e in self.wait_lens)
+            return any(e[0] * 2 <= plen and self._looks(e) for e in self.wait_lens)
 
     def generate_batched(self, ids, max_new, sampling, cancel, embeddings=None):
         """--batch.  Alone (no slot busy, nobody waiting): the solo path (GEN, with drafts: the fastest stream)
@@ -1365,10 +1378,10 @@ class StrataEngine:
                         self.slot_held[slot] = list(prompt[:self._yielded[1]])
                         self._yielded = None
                         yields += 1
+                        with self.slot_cv:              # (the turn is counted while it is still this one's: whoever takes the
+                            epoch = self.ctl_epoch      # lines next counts as gone first, however late this thread runs on)
                         self.ctl.release()
                         holding = False
-                        with self.slot_cv:
-                            epoch = self.ctl_epoch
                         ok = yield from self._take_control(cancel, len(prompt), after_epoch=epoch)
                         if not ok:
                             return
