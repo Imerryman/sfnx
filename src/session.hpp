@@ -88,6 +88,7 @@ struct CachedConv {
     std::vector<std::shared_ptr<Engine::SeqState>> ckpts;
     size_t len = 0;   // its tokens
     long used = 0;    // last use, for eviction
+    bool first = false;   // a first message (system prompt, tools) on its own: it stays parked when a conversation starts from it
 };
 // the parked conversations of one engine, shared by its sessions: a conversation parked from one lane can come back on
 // another

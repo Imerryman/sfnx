@@ -6,8 +6,10 @@
 #include <random>
 #include <chrono>
 #include <cstdio>
+#include <set>
 #include <stdexcept>
 #include <string>
+#include <utility>
 
 namespace fnx {
 
@@ -194,7 +196,8 @@ void Session::read(const std::vector<int>& prompt, GenStats& st, const std::func
     for (size_t i = 0; i < cache_->parked.size(); ++i) {
         int ck = -1;
         const size_t u = usable(cache_->parked[i].kv->tokens, cache_->parked[i].ckpts, ck);
-        if (u > from_parked) {
+        // (no better than a first message on its own: that, it stays where it is, and a conversation leaves the cache for this one)
+        if (u > from_parked || (u && u == from_parked && cache_->parked[i].first)) {
             from_parked = u;
             best_parked = (int) i;
             ck_parked = ck;
@@ -206,16 +209,13 @@ void Session::read(const std::vector<int>& prompt, GenStats& st, const std::func
     };
     if (from_parked > from_live) {
         park_live();
-        Conv c = std::move(cache_->parked[(size_t) best_parked]);
-        cache_->parked.erase(cache_->parked.begin() + best_parked);
+        Conv c = cache_->parked[(size_t) best_parked];   // (its states are shared, not copied)
         const auto t_load = std::chrono::steady_clock::now();
-        try {
-            e_.load_state(*c.kv);
-        } catch (const Refused&) {   // no pages for it: the lane holds what it held, and the conversation stays parked
-            cache_->parked.push_back(std::move(c));
-            throw;
-        }
+        e_.load_state(*c.kv);   // Refused, no pages for it: the lane holds what it held, and the conversation stays parked
         if (ck_parked >= 0) e_.load_state(*c.ckpts[(size_t) ck_parked]);
+        // A first message is for every conversation that starts with it. Taken along by the first, the one after read it all again.
+        if (std::exchange(c.first, false)) cache_->parked[(size_t) best_parked].used = ++cache_->clock;
+        else cache_->parked.erase(cache_->parked.begin() + best_parked);
         c.kv.reset();
         live_ = std::move(c);
         std::fprintf(stderr, "conversation cache: restored %zu tokens in %.0f ms, parked=%zu bytes=%zu\n", from_parked, ms_since(t_load),
@@ -294,6 +294,7 @@ void Session::read(const std::vector<int>& prompt, GenStats& st, const std::func
                     if (s->tokens.size() < root) c.ckpts.push_back(s);
                 c.len = root;
                 c.used = ++cache_->clock;
+                c.first = true;
                 cache_->parked.push_back(std::move(c));
                 std::fprintf(stderr, "conversation cache: the first message (%zu tokens) parked on its own with %zu checkpoints inside, in %.0f ms\n",
                              root, cache_->parked.back().ckpts.size(), ms_since(t_root));
@@ -313,12 +314,15 @@ void Session::checkpoint(Conv& c) {
 }
 
 size_t Session::bytes_held() const {
+    std::set<const Engine::SeqState*> held;   // (once each: a first message shares its checkpoints with the conversations that start from it)
+    const auto add = [&](const Conv& c) {
+        if (c.kv) held.insert(c.kv.get());
+        for (const State& s : c.ckpts) held.insert(s.get());
+    };
+    add(live_);
+    for (const Conv& c : cache_->parked) add(c);
     size_t t = 0;
-    for (const State& s : live_.ckpts) t += s->total();
-    for (const Conv& c : cache_->parked) {
-        t += c.kv->total();
-        for (const State& s : c.ckpts) t += s->total();
-    }
+    for (const auto* s : held) t += s->total();
     return t;
 }
 
