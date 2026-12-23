@@ -128,13 +128,14 @@ one_arm() {   # one_arm PROFILE BUILD CUT [VAR=...]
     profile "$1"
     held "arm$N-$1" "$2" 1600 std_agents.sh "$3" "LABEL=$1" "PHASES=open-a open-b returns1 two beside returns2 three" "ARGS=--turns 25" POOL="$POOL" "${how[@]}" "SET=$set" "${@:4}"
 }
-arms() {   # arms BUILD CUT [VAR=...]
-    local arm runs
+arms() {   # arms BUILD CUT [VAR=...]      (each arm's run is found by its own name: another arm8-* may begin the moment these end)
+    local arm p a b
+    last() { newest "arm$N-$1" "${2:-1}" | paste -sd,; }
     for arm in plain 256 1024; do one_arm "$arm" "$@" || return; done
-    mapfile -t runs < <(newest "arm$N-*" 3); beside "${runs[@]}"
-    judge "plain=${runs[0]}" "256=${runs[1]}" "1024=${runs[2]}"; (( $? == 7 )) || return 0
+    p=$(last plain) a=$(last 256) b=$(last 1024); beside "$p" "$a" "$b"
+    judge "plain=$p" "256=$a" "1024=$b"; (( $? == 7 )) || return 0
     echo "not decided: plain once more"; one_arm plain "$@" || return
-    mapfile -t runs < <(newest "arm$N-*" 4); beside "${runs[@]}"; judge "plain=${runs[0]},${runs[3]}" "256=${runs[1]}" "1024=${runs[2]}"; return 0
+    p=$(last plain 2); beside ${p//,/ } "$a" "$b"; judge "plain=$p" "256=$a" "1024=$b"; return 0
 }
 
 room() {   # room BUILD CUT [VAR=...]; FROM: the profile
