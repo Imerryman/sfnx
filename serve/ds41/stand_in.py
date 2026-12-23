@@ -29,11 +29,12 @@ def settings(names):
 
 def lab():   # fnx_run MODEL lanes_decode block N RUN...
     if args[1:3] != ["lanes_decode", "block"] or not args[3].isdigit(): fail("only `lanes_decode block N RUN...` is rehearsed: " + " ".join(args)[:200])
-    n, seen = int(args[3]), set(os.environ)
+    n, seen, now = int(args[3]), set(os.environ), {}
     prompt = lambda p: [f for f in (p, f"ref/{p}.bin", f"ref/{p}") if (root / f).is_file() or pathlib.Path(f).is_file()] or fail(f"no prompt {p}")
     for run in args[4:]:
         if run.startswith("@"):
             seen.add(run[1:].split("=")[0])
+            now[run[1:].split("=")[0]] = run.split("=", 1)[1]
             print("lanes_decode set", run[1:], flush=True)
         elif run.startswith("logits="):
             a = run[7:].split(",")
@@ -43,13 +44,15 @@ def lab():   # fnx_run MODEL lanes_decode block N RUN...
             print("lanes_decode logits", a[3], flush=True)
         elif run.startswith(("bulk=", "parked=")):
             prompt(run.split("=")[1])
-            print("ds41 bulk against windows, 1 rows: a rehearsal", flush=True)
+            print("lanes_decode ds41 parked and brought back, 1 rows, the draft's on card 0: the same bits" if run.startswith("parked=") else
+                  "ds41 bulk, stopped, parked and read on against at once, 1 rows: a rehearsal" if now.get("FNX_DS41_BULK_AGAINST") == "3" else "ds41 bulk against windows, 1 rows: a rehearsal", flush=True)
         else:
             lanes = re.split("[,>]", run)   # ">": read while the ones before it decode
             for p in lanes: prompt(p)
             print(f"lanes_decode {run} ({len(lanes)} lanes): prompts read in 1.0 s; every lane in: 50.0 tok/s, 3.00 rows and 50.00 ms a window (10 windows); overall {n * len(lanes)} tokens, 50.0 tok/s, 10 windows, "
                   "50.00 ms a window (verify 45.00), 2.50 tokens a lane a window, drafts 1 of 2", flush=True)
             print(f"lanes_decode {run} ({len(lanes)} lanes): every lane in, a window: verify 45.00 ms, drafting 5.00 ms (1.00 draft-layer calls), the rest 0.00 ms; graph captures in 0 of 10 windows, 0.00 ms each", flush=True)
+            for i in range(len(lanes)): print(f"lanes_decode ids lane={i}: 1 2 3", flush=True)
     settings(seen)
 
 
