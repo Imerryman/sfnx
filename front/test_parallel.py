@@ -89,7 +89,6 @@ def window():        # one batch window: every active slot one token
             active[b] = [left, max_new, produced]
 log = open(args[args.index("--log") + 1], "a") if "--log" in args else None
 PPK = int(args[args.index("--pp-every") + 1]) if "--pp-every" in args else 1
-PACE = float(args[args.index("--pace") + 1]) if "--pace" in args else STEP / 2       # seconds a chunk
 HELD = int(args[args.index("--held") + 1]) if "--held" in args else 0                # every slot holds so many tokens of any prompt,
 kept = {}                                                                            # and what it read of one that gave way
 REUSE = "--reuse" in args     # DONE's reused field as the engine gives it: a continued prompt is all held but its last

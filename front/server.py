@@ -1733,13 +1733,12 @@ class StrataEngine:
                         run.slot_held[slot] = list(prompt[:run._yielded[1]])
                         claim, run._yielded = run._yielded, None
                         yields += 1
-                        with self.slot_cv:
-                            run.slot_owed[slot] = me
+                        with self.slot_cv:              # (the turn is counted while it is still this one's: whoever takes the
+                            run.slot_owed[slot] = me    # lines next counts as gone first, however late this thread runs on)
                             let_in = {e[1] for e in self.wait_lens}
+                            epoch = self.ctl_epoch
                         run.ctl.release()
                         holding = False
-                        with self.slot_cv:
-                            epoch = self.ctl_epoch
                         if (yield from self._take_control(cancel, prompt, after_epoch=epoch, who=me, let_in=let_in)) is None:
                             return
                         holding = True

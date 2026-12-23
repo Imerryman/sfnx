@@ -772,6 +772,44 @@ class OwedLanes(tp.FakeEngineCase):
                 t.join(20)
             self.assertEqual((order[0], len(order)), ("long", 21))
 
+    def test_two_that_gave_way_do_not_wait_for_each_other(self):
+        """A read gives way to a shorter one, and that to a third, and neither gets on until the third has the control lines. Counted only then, the turn that both
+        let go first is the third's own, and when it is through they wait for one that nobody is there to take."""
+        self.start(3, more=["--nosolo", "--pace", "0.02"])
+        e, late, until = self.engine, set(), self.until
+
+        class Lines:                                    # the control lines' lock, and who gives them back for the first time stands still
+            real = e.ctl
+
+            def acquire(self, **k):
+                return self.real.acquire(**k)
+
+            def release(self):
+                me = threading.current_thread().name
+                if me == "third":                       # both are waiting then, and neither stands at the lock since it was the only one
+                    until(lambda: e.waiting == 2)
+                    time.sleep(0.7)
+                self.real.release()
+                if me in ("first", "second") and me not in late:
+                    late.add(me)
+                    while e.ctl_epoch < 3:
+                        time.sleep(0.005)
+        e.ctl = e.run.ctl = Lines()
+        self.assertEqual(e.ctl_epoch, 0)
+        said = {}
+
+        def ask(name, n):
+            said[name] = [t for t in e.generate(list(b"x" * n), 60, {}, threading.Event()) if t is not None]
+        threads = []
+        for k, (name, n) in enumerate((("first", 3000), ("second", 1200), ("third", 300))):
+            self.until(lambda: e.ctl_epoch == k)        # (each comes while the one before it reads)
+            threads.append(threading.Thread(target=ask, args=(name, n), name=name, daemon=True))
+            threads[-1].start()
+        for t in threads:
+            t.join(20)
+        self.assertEqual((late, sorted(said)), ({"first", "second"}, ["first", "second", "third"]), "they wait for each other")
+        self.assertFalse(any(e.slot_busy))
+
     def test_one_that_does_not_look_holds_nobody_up(self):
         """A request whose client takes nothing more stands still in the middle of its wait: its turn is not waited for."""
         self.start(2, more=["--nosolo"])
