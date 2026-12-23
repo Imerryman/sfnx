@@ -116,9 +116,9 @@ through the model that many rows at a time, a layer at a time, one chunk on each
   window waits for no more. The same bits whether anybody is there or not. Its worth is not measured yet.
 - `FNX_DS41_BULK_QUICK=7`, a sum of bits: what a short read loses between the cards and the host. 1: the cards start before a chunk's Engram rows are
   there and wait for each table where it is read. 2: a chunk of up to 512 rows is watched, not slept on: a thread takes 50 us to wake, five times a
-  layer. 4: the CPU's part of a layer has a thread that stays. These three leave the same bits. Two more do not pay: 8, such a chunk's rows from every
-  card to every other at once and not round the ring (more goes over the links two cards share), and 16, a stage's cards launched by a thread each (the
-  cards were not waiting for that).
+  layer. 4: the CPU's part of a layer has a thread that stays. All three leave the same bits. Two more did not pay and are gone: such a chunk's rows from
+  every card to every other at once and not round the ring (12 ms slower, more goes over the links two cards share), and a thread for each card's
+  launches (the cards were not waiting for them).
 - `FNX_DS41_BULK_CPU_US=141,65,22.5`: what an expert costs the CPU pool in a chunk of up to 512 rows, in us: its read from RAM at least, or a part and
   so much a row. With the first above 0 nothing is copied to the cards that RAM has no time for: an expert is read from there once whoever computes
   it. A short read then copies 116 experts to the first stage's cards and not 330, which had them wait for each other. Longer chunks are dealt out
@@ -128,9 +128,8 @@ through the model that many rows at a time, a layer at a time, one chunk on each
   |---|---:|---:|
   | without either | 632 | |
   | `QUICK=1`; `3`; `7` | 622; 620; 613 | -10; -12; -19, each ± 2 |
-  | `QUICK=15`; `31` | 625; 626 | -7; -6 |
   | the prices | 559 | -73 ± 4 |
-  | the prices and `QUICK=31` | 539 | -93 ± 2 |
+  | the prices and `QUICK=7`, the two that are gone on top | 539 | -93 ± 2 |
 
   All settings read the same turns from the same state with the same experts in VRAM. The Engram rows were in the page cache already: a server waits 22 to
   25 ms for them, which `QUICK=1` saves on top. Logits after two forced texts read with both: every first choice that of a read in windows (451 of

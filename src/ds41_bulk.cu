@@ -367,7 +367,7 @@ struct BulkStage {
         for (int q = 0; q < pool.arena->parts(); ++q) out.push_back(node_floats(rows * N, pool.arena->node(q)));
         if (s.taps) seeds = halloc<DsSeedRow>(BULK_TAPS);
         lo_.resize(size_t(G)), own_.resize(size_t(G));
-        errand = std::make_unique<Crew>(0, 1);
+        errand = std::make_unique<Errand>();
     }
 
     int part(int c) const { return (c + shift) % G; }
@@ -396,24 +396,12 @@ struct BulkStage {
             w.x16 += size_t(d) * N, w.at += d, w.visible += d, w.sel += size_t(d) * ds41_attn::TOP;
         }
     }
-    std::shared_ptr<Crew> crew;         // the stage's: a thread for each card but the first (whoever launches has the gate)
-    std::unique_ptr<Crew> errand;       // one thread, for a layer's experts on the CPU
-    template <class F> void in_turn(F f) {
+    std::unique_ptr<Errand> errand;     // a layer's experts on the CPU
+    template <class F> void each(F f) {
         for (int c = 0; c < G; ++c) {
             ck(cudaSetDevice(b[size_t(c)]->dev), "ds41 bulk device");
             f(c, *b[size_t(c)], k[size_t(c)]);
         }
-    }
-    // f(c, the card's buffers, the read's) for every card, all launched when this returns. What one card waits for of another's has to be
-    // launched by an each() before.
-    template <class F> void each(F f) {
-        if (!(quick & 16) || !held.owns_lock()) return in_turn(f);
-        const auto one = [&](int c) { f(c, *b[size_t(c)], k[size_t(c)]); };
-        crew->start(one);
-        CrewJoined joined{*crew};       // (one and f are this frame's)
-        ck(cudaSetDevice(b[0]->dev), "ds41 bulk device");
-        one(0);
-        crew->join();
     }
     BulkCard& before(int c) { return k[size_t((c + G - 1) % G)]; }
     void mark(const char* what) {
@@ -429,24 +417,6 @@ struct BulkStage {
     // rows of the card h + 1 places behind it.
     // As fp16: a sum's rows take half the links' time, and copies of experts want the same links. (FNX_DS41_BULK_SUM32=1: as fp32.)
     void sum() {
-        if (direct()) {
-            each([&](int c, CardBuf& q, BulkCard& w) {
-                bulk::to_f16(w.bo, N, N, C, w.x16, w.err, w.st);   // (the layer's input has done its work)
-                for (int h = 0; h + 1 < G; ++h) {
-                    const int to = (c + 1 + h) % G;
-                    if (const size_t n = size_t(own(to)) * N)
-                        ck(cudaMemcpyPeerAsync(k[size_t(to)].in[h], b[size_t(to)]->dev, w.x16 + size_t(lo(to)) * N, q.dev, n * sizeof(uint16_t), w.st), "ds41 bulk sum");
-                }
-                record(w.passed[0], w.st);
-            });
-            each([&](int c, CardBuf&, BulkCard& w) {
-                if (!own(c)) return;
-                const uint16_t* parts[8] = {};
-                for (int h = 0; h + 1 < G; ++h) after(w.st, k[size_t((c + 1 + h) % G)].passed[0]), parts[h] = reinterpret_cast<const uint16_t*>(w.in[h]);
-                bulk::add_parts(w.bo_own, w.bo + size_t(lo(c)) * N, parts, G - 1, size_t(own(c)) * N, w.st);
-            });
-            return;
-        }
         if (!sum32) {
             for (int h = 0; h + 1 < G; ++h)
                 each([&](int c, CardBuf& q, BulkCard& w) {
@@ -480,25 +450,8 @@ struct BulkStage {
             if (own(c)) bulk::add(w.bo_own, w.bo + size_t(lo(c)) * N, w.in[G - 2], size_t(own(c)) * N, w.st);
         });
     }
-    // A short read's rows are a few hundred KB a card: what costs is the chain of hops round the ring, each waiting for the one before. All at
-    // once instead, everybody to everybody.
-    bool direct() const { return (quick & 8) && !sum32 && C <= BULK_WATCHED; }
     // Every card's part of an array of the chunk's rows to all the others.
     template <class Of> void share(Of rows, size_t bytes) {
-        if (direct()) {
-            each([&](int c, CardBuf& q, BulkCard& w) {
-                const size_t at = size_t(lo(c)) * bytes;
-                for (int h = 1; h < G && own(c); ++h) {
-                    const int to = (c + h) % G;
-                    ck(cudaMemcpyPeerAsync(rows(k[size_t(to)]) + at, b[size_t(to)]->dev, rows(w) + at, q.dev, size_t(own(c)) * bytes, w.st), "ds41 bulk share");
-                }
-                record(w.shared[0], w.st);
-            });
-            each([&](int c, CardBuf&, BulkCard& w) {
-                for (int h = 1; h < G; ++h) after(w.st, k[size_t((c + h) % G)].shared[0]);
-            });
-            return;
-        }
         for (int h = 0; h + 1 < G; ++h)
             each([&](int c, CardBuf& q, BulkCard& w) {
                 const int to = (c + 1) % G, owner = (c - h + G) % G;
@@ -828,7 +781,7 @@ struct BulkStage {
         });
         mark("shared");
         host("launch");
-        aside([&] { in_turn([&](int, CardBuf&, BulkCard& w) { wait_for(w.picked, "ds41 bulk picks"); }); });
+        aside([&] { each([&](int, CardBuf&, BulkCard& w) { wait_for(w.picked, "ds41 bulk picks"); }); });
         host("picks");
         // Everything launched for the layer before is through: the page-locked lists are free.
         blob_at = blob_sent = 0;
@@ -854,9 +807,9 @@ struct BulkStage {
             for (const auto& w : works) y.cpu_rows += w.entry_rows;
         }
         std::future<void> computed;
-        CrewJoined joined{*errand};     // (works and l are this frame's)
+        ErrandJoined joined{*errand};   // (works and l are this frame's)
         const auto given = std::chrono::steady_clock::now();
-        if (!split.cpu.empty() && quick & 4) errand->start([&](int) { run_cpu(l, works); });
+        if (!split.cpu.empty() && quick & 4) errand->start([&] { run_cpu(l, works); });
         else if (!split.cpu.empty()) computed = std::async(std::launch::async, [&] { run_cpu(l, works); });
         host("deal");
         const auto form = rt.mx_split ? bulk::ExpertForm::PLANES : bulk::ExpertForm::BLOCKS;
@@ -906,9 +859,7 @@ struct BulkStage {
             ~Leave() { if (l.owns_lock()) l.unlock(); }
         } leave{held};
         begin(chunk.kept(sp.lo));
-        // Between a layer's launches the crew watches for the next. While the CPU computes it sleeps, watching would take cores from the pool, and is
-        // woken once a layer. The errand's own idle time is the cards' part of a layer, when the pool has nothing to do either.
-        crew->watch_us = 300, errand->watch_us = chunk.rows <= BULK_WATCHED ? 20000 : 100;
+        errand->watch_us = chunk.rows <= BULK_WATCHED ? 20000 : 100;   // (idle, it waits for the cards' part of a layer: the pool has nothing to do then)
         tally = {};
         names.clear(), mark_layer.clear(), layers.clear();
         host(nullptr);
@@ -1003,8 +954,8 @@ struct BulkStage {
             if (e) ck(cudaEventSynchronize(e), "ds41 bulk: the seeds of the chunk before");   // (from the same page-locked rows)
         seeds_sent.resize(size_t(G));
         for (int i = 0; i < all; ++i) seeds[i] = {lane, pos0 + C - all + i};
-        // each card has those of the rows it keeps (one card after another: the last line is the feeding card's stream)
-        in_turn([&](int c, CardBuf& q, BulkCard& w) {
+        // each card has those of the rows it keeps
+        each([&](int c, CardBuf& q, BulkCard& w) {
             const int from = std::max(0, lo(c) - (C - all)), n = lo(c) + own(c) - (C - all) - from;
             if (n <= 0 || (feeds.size() == 1 && c == feeds[0])) return;
             const size_t at = size_t(from) * DS_TAP_W;
@@ -1109,12 +1060,6 @@ Bulk::Bulk(Runtime& rt, const BulkOption& o, const std::vector<CardBuf*>& cards)
         }
     impl_->picks.resize(size_t(NL) * NEXP);
     for (auto* s : impl_->all()) s->gate = &impl_->gate[s == impl_->second.get()];
-    for (auto* s : {impl_->first[0].get(), impl_->second.get()}) {
-        std::vector<int> devices;
-        for (const auto* q : s->b) devices.push_back(q->dev);
-        s->crew = std::make_shared<Crew>(1, int(devices.size()) - 1, [devices](int c) { ck(cudaSetDevice(devices[size_t(c)]), "ds41 bulk device"); });
-    }
-    for (auto& f : impl_->first) f->crew = impl_->first[0]->crew;
     const size_t C = size_t(o.rows);
     impl_->hand.resize(impl_->first.size() + 1);
     for (auto& h : impl_->hand) {

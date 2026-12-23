@@ -38,10 +38,9 @@ struct BulkOption {
     // so that a window waits for no more than those (150 us each). As many whether anybody else is there or not: the same bits.
     int beside = 0;
     bool ordered = false;   // FNX_DS41_BULK_AGAINST: a row's experts are added up in an order that other rows have no part in
-    // FNX_DS41_BULK_QUICK, bits; all but 8 leave the same ones. 1: the cards start before a chunk's Engram rows are there and wait for each
+    // FNX_DS41_BULK_QUICK, bits, which leave the same bits. 1: the cards start before a chunk's Engram rows are there and wait for each
     // table where it is read. 2: a chunk of up to BULK_WATCHED rows is watched, not slept on: a thread takes 50 us to wake, five times a layer. 4:
-    // the CPU's part has a thread that stays, not a new one a layer (ds41_crew.hpp). 8: such a chunk's rows go from every card to every other at
-    // once, not round the ring: a sum is rounded once, not at every hop. 16: a stage's cards are launched by a thread each.
+    // the CPU's part has a thread that stays, not a new one a layer (ds41_crew.hpp).
     int quick = 0;
     // FNX_DS41_BULK_CPU_US=LEAST,EACH,ROW: what an expert costs the CPU pool, us, in a chunk of up to BULK_WATCHED rows (bulk_prices): LEAST, its
     // read from RAM, or EACH and ROW a row where that is more. cpu_pool_bench on a chunk's calls says 141,65,22.5
@@ -64,7 +63,7 @@ inline BulkOption bulk_option(bool staged_pool, bool compact) {
     if (beside < 0 || beside > NEXP) throw std::runtime_error("FNX_DS41_BULK_BESIDE: 0 to " + std::to_string(NEXP) + " experts");
     if (at_once < 1 || at_once > 2) throw std::runtime_error("FNX_DS41_BULK_AT_ONCE: 1 or 2");
     const auto quick = env_int("FNX_DS41_BULK_QUICK", o.quick);
-    if (quick < 0 || quick > 31) throw std::runtime_error("FNX_DS41_BULK_QUICK: 0 to 31");
+    if (quick < 0 || quick > 7) throw std::runtime_error("FNX_DS41_BULK_QUICK: 0 to 7");
     if (skip < 0 || skip > 2) throw std::runtime_error("FNX_DS41_BULK_SKIP: 0, 1 or 2");
     if (const char* us = std::getenv("FNX_DS41_BULK_CPU_US"))
         if (char end; std::sscanf(us, "%lf,%lf,%lf%c", &o.cpu_least, &o.cpu_each, &o.cpu_row, &end) != 3 || !(o.cpu_least >= 0 && o.cpu_each >= 0 && o.cpu_row > 0))

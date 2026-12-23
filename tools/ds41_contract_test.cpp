@@ -1078,7 +1078,8 @@ void bulk_plan() {
         expect(near.cpu_us(2) == 141 && near.cpu_us(10) == 290 && far.cpu_us(2) == was.cpu_us(2) && far.least_us == 0, "for short chunks only");
         for (const char* v : {"", "1,2", "1,2,3,4", "1,2,0", "a,b,c", "1,2,3x"}) setenv("FNX_DS41_BULK_CPU_US", v, 1), refuse([&] { with("2048", nullptr, nullptr); });
         unsetenv("FNX_DS41_BULK_CPU_US");
-        for (const char* v : {"-1", "32"}) setenv("FNX_DS41_BULK_QUICK", v, 1), refuse([&] { with("2048", nullptr, nullptr); });
+        for (const char* v : {"-1", "8", "16", "31"}) setenv("FNX_DS41_BULK_QUICK", v, 1), refuse([&] { with("2048", nullptr, nullptr); });
+        setenv("FNX_DS41_BULK_QUICK", "7", 1), expect(with("2048", nullptr, nullptr).quick == 7, "all three");
         unsetenv("FNX_DS41_BULK_QUICK");
         with(nullptr, nullptr, nullptr);
     }
@@ -1133,48 +1134,41 @@ void busy_log() {
     }
 }
 
-// A bulk read's threads: every member does every job once, asleep or watching; a failure comes out of the join and the next job runs
-void crew() {
+// The thread beside a bulk read: every job once, whether it watched or slept; a failure comes out of the join, and the next job runs
+void errand() {
     const auto expect = [](bool ok, const char* what) { ++checks; if (!ok) failed(what); };
-    std::atomic<int> began{0};
-    Crew c(1, 3, [&](int i) { began += i; });
-    std::vector<int> done(4, 0);
+    Errand thread;
+    int done = 0;   // (nobody but the job touches it between start and join)
     for (int watch : {0, 1, 1000})
         for (int k = 0; k < 3000; ++k) {
-            c.watch_us = watch;
+            thread.watch_us = watch;
             const int add = k % 7;
-            c.start([&, add](int i) { done[size_t(i)] += add; });
-            c.join();
+            thread.start([&, add] { done += add; });
+            thread.join();
             if (k % 1000 == 999) std::this_thread::sleep_for(std::chrono::milliseconds(2));
         }
-    const int sum = 3 * (3000 / 7 * 21 + 0 + 1 + 2 + 3);
-    expect(began == 6 && done == std::vector<int>({0, sum, sum, sum}), "every member, every job, once");
+    expect(done == 3 * (3000 / 7 * 21 + 0 + 1 + 2 + 3), "every job, once");
     bool threw = false;
-    c.start([&](int i) { if (i == 2) throw std::runtime_error("two"); done[size_t(i)] = -1; });
-    try { c.join(); } catch (const std::runtime_error& e) { threw = !std::strcmp(e.what(), "two"); }
-    expect(threw && done == std::vector<int>({0, -1, sum, -1}), "a member that failed, and the others' part");
-    c.start([&](int i) { done[size_t(i)] = i; });
+    thread.start([] { throw std::runtime_error("two"); });
+    try { thread.join(); } catch (const std::runtime_error& e) { threw = !std::strcmp(e.what(), "two"); }
+    expect(threw, "a job that failed");
+    thread.start([&] { done = 1; });
     threw = false;
-    try { c.start([](int) {}); } catch (const std::logic_error&) { threw = true; }
-    c.join(), c.join();
-    expect(threw && done == std::vector<int>({0, 1, 2, 3}), "the job after a failure, and one job at a time");
+    try { thread.start([] {}); } catch (const std::logic_error&) { threw = true; }
+    thread.join(), thread.join();
+    expect(threw && done == 1, "the job after a failure, and one job at a time");
     try {
-        c.start([&](int i) { std::this_thread::sleep_for(std::chrono::milliseconds(i)); done[size_t(i)] = 10; });
-        CrewJoined joined{c};
+        thread.start([&] { std::this_thread::sleep_for(std::chrono::milliseconds(3)); done = 10; });
+        ErrandJoined joined{thread};
         throw 1;
     } catch (int) {}
-    expect(done == std::vector<int>({0, 10, 10, 10}), "joined on the way out of a scope that failed");
-    Crew unfit(0, 2, [](int i) { if (i) throw std::runtime_error("no card"); });
-    for (int k = 0; k < 2; ++k) {
-        threw = false;
-        unfit.start([](int) {});
-        try { unfit.join(); } catch (const std::runtime_error&) { threw = true; }
-        expect(threw, "a thread that could not begin does no job");
+    expect(done == 10, "joined on the way out of a scope that failed");
+    for (int k = 0; k < 200; ++k) {
+        Errand brief;
+        brief.watch_us = k % 2 * 1000;
+        if (k % 4 > 1) brief.start([&] { ++done; }), brief.join();
     }
-    Crew nobody(1, 0);
-    nobody.start([&](int) { threw = false; });
-    nobody.join();
-    expect(threw, "a stage of one card");
+    expect(done == 110, "threads that go watching, asleep, and without ever a job");
 }
 
 // FNX_DS41_HOST_CPUS: threads that nothing has pinned go to its CPUs, a pinned one stays, and unset again they are back
@@ -1291,7 +1285,7 @@ void test_prompt_width() {
     expect(reserve_option() == 16, "the least reserve");
     unsetenv("FNX_DS41_RESERVE_MIB");
     bulk_plan();
-    crew();
+    errand();
     host_threads();
     busy_log();
     const auto holder = [](int card, int lead, const std::vector<int>& drafters) {
