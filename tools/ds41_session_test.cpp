@@ -13,6 +13,7 @@
 #include <cstdlib>
 #include <deque>
 #include <map>
+#include <new>
 #include <numeric>
 #include <thread>
 
@@ -59,6 +60,7 @@ struct PromptExercise {
     bool active = false, capable = true, leave_ticket = false, in_bulk = false;   // in_bulk: what the engine says of itself
     int bulk = 0;            // reads of so many rows and more go in bulk, chunks of 50
     bool stops_short = false;   // a bulk read that ends early though nobody asked it to
+    bool no_memory = false;     // nor is there any, once it is through, for the history to grow
     int outstanding = 0;
     std::vector<int> pair_starts, checkpoints, bulk_reads, bulk_limits;
     std::vector<int> prompt, parked, loaded;   // prompt: any tokens, not the count from one; positions whole states were saved at, and put back
@@ -78,6 +80,7 @@ void require(bool ok, const char* message) {
 }
 
 struct Interrupt {};   // a caller's progress that ends the read
+std::atomic<size_t> no_memory_from{0};   // the next allocation of so many bytes or more fails (0: none does)
 
 // What the cards hold of a lane's last rows: their tokens, each over the one RING rows before it. A saved state takes them along as they are.
 constexpr int RING = 64;
@@ -96,6 +99,18 @@ bool ring_holds(int lane, const std::vector<int>& history) {
     return true;
 }
 }  // namespace
+
+// (every allocation of this program: one of them may be made to fail)
+void* operator new(std::size_t n) {
+    if (const size_t from = no_memory_from; from && n >= from) {
+        no_memory_from = 0;
+        throw std::bad_alloc();
+    }
+    if (void* p = std::malloc(n ? n : 1)) return p;
+    throw std::bad_alloc();
+}
+void operator delete(void* p) noexcept { std::free(p); }
+void operator delete(void* p, std::size_t) noexcept { std::free(p); }
 
 namespace fnx {
 // Link stand-ins for Engine and its unused model handles. Session itself is compiled
@@ -137,6 +152,7 @@ int Engine::in_flight() const { return prompt_test.outstanding; }
 void Engine::start_next() {}
 
 void Engine::prefill(const std::vector<int>& tokens, int after) {
+    const PromptPhase phase(*this);
     if (prompt_test.active) {
         const auto& p = prompt_test.prompt;
         if (p.empty()) require(tokens.front() == pos_ + 1 && after == pos_ + int(tokens.size()) + 1, "wrong segment or seed");
@@ -173,6 +189,7 @@ void Engine::prefill(const std::vector<int>& tokens, int after) {
                 const int read = flow.run(work);
                 if (flow.failed()) std::rethrow_exception(flow.failed());
                 theirs = flow.beside_failed;
+                if (prompt_test.no_memory) history_.shrink_to_fit(), no_memory_from = 10000;
                 return at[size_t(read)];
             });
             prompt_test.bulk_reads.push_back(rows), prompt_test.bulk_limits.push_back(bulk_most);
@@ -181,6 +198,7 @@ void Engine::prefill(const std::vector<int>& tokens, int after) {
         }
         if (!on_prefill_chunk) {
             require((tokens.size() == 64 || read_to()) && can_pair_prompt() && !in_flight(), "bad pair submission");
+            refuse_window(cur_, "verify");   // (its windows)
             prompt_test.pair_starts.push_back(pos_);
             ring_rows(cur_, pos_, tokens, 0, int(tokens.size()));
             history_.insert(history_.end(), tokens.begin(), tokens.end());
@@ -190,6 +208,7 @@ void Engine::prefill(const std::vector<int>& tokens, int after) {
         }
         for (size_t i = 0; i < tokens.size();) {
             const int n = ds41::prompt_chunk(tokens.size() - i, 32);
+            refuse_window(cur_, "verify");
             ring_rows(cur_, pos_ - int(i), tokens, int(i), n);
             history_.insert(history_.end(), tokens.begin() + i, tokens.begin() + i + n);
             pos_ += n;
@@ -220,7 +239,7 @@ void Engine::prefill(const std::vector<int>& tokens, int after) {
 }
 
 std::vector<int> Engine::verify(const std::vector<int>& rows) {
-    refuse_half_read(cur_, "verify");
+    refuse_window(cur_, "verify");   // (the engine's own question, stage_launch)
     require(pending_.empty(), "verify with an uncommitted window");
     require(!rows.empty() && pos_ + (int) rows.size() <= max_ctx_, "verify exceeds context");
     require(script.verified < script.windows.size(), "unexpected verify call");
@@ -259,7 +278,7 @@ Engine::Ticket Engine::launch_rows(const std::vector<int>& lanes, const std::vec
     require(!lanes.empty() && lanes.size() == counts.size() && rows.size() <= MAXT, "invalid verify shape");
     size_t total = 0;
     for (size_t i = 0; i < lanes.size(); ++i) {
-        refuse_half_read(lanes[i], "launch_rows");
+        refuse_window(lanes[i], "launch_rows");
         require(counts[i] > 0 && lane_pos(lanes[i]) + counts[i] <= max_ctx_, "invalid verify count");
         total += counts[i];
         for (const auto& window : pending)
@@ -439,6 +458,8 @@ void test_idle_prompt_pairs() {
         catch (const Interrupt&) { ended = true; }
         catch (const std::runtime_error& e) { fatal = std::string(e.what()).find("did not settle") != std::string::npos; }
         require(!engine.bulk_through && (scenario || told == std::vector<int>({50, 100, 150})), "a long read says after every chunk how far it is");
+        // (stopped behind a chunk, it may have told of that one's launch, and says the same again once its rows are held: twice, but never backwards)
+        if (scenario == 1 || scenario == 2) require(std::is_sorted(told.begin(), told.end()) && (told.empty() || told.back() <= seen.at(0)), "a chunk's end, told and then held");
         require(!engine.bulk_go_on && !engine.bulk_most && ended == (scenario == 2) && fatal == (scenario == 3), "how a bulk read ended");
         require(prompt_test.bulk_limits.front() == (scenario == 1 ? 777 : 0), "a chunk's rows as the caller wants them");
         if (scenario == 3) continue;
@@ -861,6 +882,26 @@ void test_reads_cut_short() {
         hints.under_way = nullptr;
         require(read(0, more) == (empty ? 0 : 2999) && prompt_test.loaded == (empty ? Tokens{} : Tokens{2999}), "and the lane can be read into again");
     }
+    // Nor is one whose read went well and whose history could not grow with it: the rows are on the cards, and nothing here knows of them
+    begin();
+    const auto body = prompt(1, {2000}, 3000), longer = prompt(1, {2000}, 3600);
+    read(0, body), prompt_test.no_memory = true;
+    require(read(0, longer) == -1 && failed == std::bad_alloc().what() && !no_memory_from && engine.lane_lost(0) && engine.lane_pos(0) == 2999, "no memory behind a read");
+    prompt_test.no_memory = false;
+    require(lane[0]->reusable(2999) == 2000 && lane[0]->reusable(1999) == 0 && read(0, longer) == 2000 && lane[0]->reusable(2999) == 2999, "it goes back, and is taken for no more than that before");
+    // While a prompt is read in windows its callbacks may have windows over other lanes: not over a lost one, nor over one that was read half. That one is read on by its own prompt
+    begin();
+    read(0, body);
+    hints.under_way = [](int, int) { throw std::runtime_error("a chunk that fails"); };
+    read(0, longer), hints.under_way = nullptr;
+    hints.go_on = [n = 0]() mutable { return ++n != 8; };
+    require(read(2, prompt(5, {}, 230), [](int, int) { throw Interrupt{}; }) == -1 && engine.lane_pos(2) == 200 && engine.half_read(2) && engine.lane_lost(0), "a lane that is lost, and one read half");
+    hints.go_on = nullptr;
+    const auto launch = [&](int l) -> std::string { try { engine.launch_rows({l}, {1}, {7}); } catch (const std::logic_error& e) { return e.what(); } return "launched"; };
+    std::string over[2];
+    require(read(1, prompt(6, {}, 40), [&](int, int) { if (over[0].empty()) over[0] = launch(0), over[1] = launch(2); }) == 0, "a prompt read in windows");
+    require(over[0].find("lane 0 lost its state") != std::string::npos && over[1].find("lane 2's prompt read was stopped at 200 of 229") != std::string::npos, "its callback's windows over them");
+    require(read(2, prompt(5, {}, 230)) == 200 && read(0, longer) == 2000, "each goes on by its own prompt");
     // Others' windows beside a read, and they fail on a lane of theirs: the read is finished, for its own lane
     begin();
     const auto theirs = prompt(3, {}, 1500), mine = prompt(4, {}, 1200);

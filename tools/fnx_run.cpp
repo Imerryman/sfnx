@@ -1634,7 +1634,7 @@ static int turns_run(fnx::Model& m, const std::string& run) {
         forced(held);
         const auto state = e.save_state(false);
         if (!quiet)
-            for (int i = 0; i < 3; ++i) e.window(part(e.pos(), e.pos() + 1));
+            for (int i = 0; i < turns_settling(ids.size(), held); ++i) e.window(part(e.pos(), e.pos() + 1));
         const int more = behind_at(t);
         std::vector<Behind> logits;
         std::vector<std::vector<double>> got(arms.size());

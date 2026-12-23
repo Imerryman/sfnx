@@ -412,12 +412,7 @@ void Engine::prefill(const std::vector<int>& all,int after){
     if(pos_+int(all.size())>max_ctx_)throw Refused("ds41 prefill: context full");
     if(read_to()==LANE_LOST)refuse_half_read(cur_,"ds41 prefill");
     if(read_to()&&pos_+int(all.size())<read_to())throw std::logic_error("ds41 prefill: a lane whose read stopped has to be read on to "+std::to_string(read_to()));
-    struct PrefillPhase {
-        bool& active;
-        bool previous = active;
-        ~PrefillPhase() { active = previous; }
-    } phase{admission_prefill_};
-    admission_prefill_ = true;
+    const PromptPhase phase(*this);
     const int width=m_.ds41_rt->prompt_rows;
     const auto& rt=*m_.ds41_rt;
     ensure_pages(ds41::read_room(pos_,all.size(),max_ctx_));   // all of them or none, before anybody beside it takes one

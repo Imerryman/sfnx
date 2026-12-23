@@ -317,7 +317,7 @@ Engine::StageWin& Engine::stage_launch(StageKind kind, const std::vector<int>& l
     if (!pending_.empty() || sync_rows_) throw std::runtime_error(what + ": the last window is not committed");
 #if FNX_DS41
     for (int lane : lanes)   // (the layers miss rows of a half-read lane that its next ones would read)
-        if (!admission_prefill_ && lane >= 0 && lane < (int) lanes_.size()) refuse_half_read(lane, what.c_str());
+        if (lane >= 0 && lane < (int) lanes_.size()) refuse_window(lane, what.c_str());
 #endif
     std::vector<int> counts;
     int T = 0, bucket = 0;
