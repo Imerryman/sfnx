@@ -18,6 +18,7 @@
 
 #include "common.cuh"
 #include "lost_word.cuh"
+#include "q8_sum.hpp"
 #include "vecdotq.cuh"
 
 #include "moe_types.hpp"
@@ -110,7 +111,7 @@ __global__ void k_quantize(const float* x, block_q8_1* q, int n, int8_t* tq, flo
     const int8_t qv = amax == 0.0f ? 0 : (int8_t) roundf(xi / d);
     block_q8_1& y = q[(size_t) row * (n / 32) + b];
     y.qs[lane] = qv;
-    if (lane == 0) y.ds = make_half2(__float2half(d), __float2half(sum));
+    if (lane == 0) y.ds = make_half2(__float2half(d), q8_sum(sum));
     if (tq) {
         tq[(size_t) row * n + b * 32 + lane] = qv;
         if (lane == 0) td[(size_t) row * (n / 32) + b] = __half2float(__float2half(d));
@@ -390,7 +391,7 @@ __global__ void k_swiglu_q8(const float* g, const float* u, block_q8_1* q, int n
     const float d = amax / 127.0f;
     block_q8_1& y = q[(size_t) row * (n / 32) + b];
     y.qs[lane] = amax == 0.0f ? 0 : (int8_t) roundf(xi / d);
-    if (lane == 0) y.ds = make_half2(__float2half(d), __float2half(sum));
+    if (lane == 0) y.ds = make_half2(__float2half(d), q8_sum(sum));
 }
 
 __global__ void k_combine(const float* part, const float* topw, const float* sh, const float* sh_logit, float* out) {
@@ -2236,7 +2237,7 @@ __global__ void k_swiglu_stacked(const float* gu, block_q8_1* hq, int ffs, int8_
     block_q8_1& y = hq[(size_t) t * (ffs / 32) + b];
     const int8_t qv = amax == 0.0f ? 0 : (int8_t) roundf(xi / d);
     y.qs[lane] = qv;
-    if (lane == 0) y.ds = make_half2(__float2half(d), __float2half(sum));
+    if (lane == 0) y.ds = make_half2(__float2half(d), q8_sum(sum));
     if (tq) {
         tq[(size_t) t * ffs + b * 32 + lane] = qv;
         if (lane == 0) td[(size_t) t * (ffs / 32) + b] = __half2float(__float2half(d));
