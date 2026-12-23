@@ -110,26 +110,56 @@ class ParallelServiceYield(tp.FakeEngineCase):
         self.assertEqual(yields[:1], [[admitted[0][1], str(80 * 32)]], log)
         self.assertFalse(any(self.engine.slot_busy))
 
-    def test_a_long_read_gives_way_to_the_next_turn_of_a_chat_no_slot_holds(self):
-        """giveway_new_tokens: a chat answered alone ran on the solo path, so no slot holds it, but the engine does. Its next
-        turn waits with the few tokens it adds, not with its whole length, and another's long read gives way to it."""
-        self.start(2)
+    # giveway_new_tokens and a chat that is answered alone: it runs on the solo path, so no slot holds it, but the engine does.
+    # The chat is longer than half of the other prompt: by lengths its next turn waits for all of that one's read
+    CHAT = [{"role": "user", "content": "word " * 440}]
+
+    def _alone(self, **more):
+        self.start(2, engine_log=True, more=["--convcache"], **more)
         self.engine.giveway_new = True
         self.engine.TURN_ID = 256                       # the test tokenizer's <|im_start|>
-        talk = [{"role": "user", "content": "word " * 440}]
-        reply = self.chat(talk)["choices"][0]["message"]["content"]
+        reply = self.chat(self.CHAT)["choices"][0]["message"]["content"]
         self.assertFalse(any(self.engine.slot_held))    # solo
+        return self.CHAT + [{"role": "assistant", "content": reply}, {"role": "user", "content": "and then?"}]
+
+    def _behind_a_long_read(self, messages):
+        """`messages` sent while a cold prompt is read: whether that read gave way, and by how much they ended before it."""
         ended = {}
         cold = threading.Thread(target=lambda: (self.chat("long " * 600), ended.setdefault("cold", time.time())))
         cold.start()
         time.sleep(0.15)
-        self.chat(talk + [{"role": "assistant", "content": reply}, {"role": "user", "content": "and then?"}])
-        ended.setdefault("turn", time.time())
+        self.chat(messages)
+        ended["turn"] = time.time()
         cold.join(30)
-        # the chat is longer than half of the cold prompt: by lengths it would have waited for all of that
-        log = self.log.read_text().splitlines()
-        self.assertEqual(len([x for x in log if x.startswith("YIELD ")]), 1, log)
-        self.assertLess(ended["turn"], ended["cold"] - 0.3, ended)
+        return any(x.startswith("YIELD ") for x in self.log.read_text().splitlines()), ended["cold"] - ended["turn"]
+
+    def test_a_long_read_gives_way_to_the_next_turn_of_a_chat_answered_alone(self):
+        gave_way, before = self._behind_a_long_read(self._alone())
+        self.assertTrue(gave_way)
+        self.assertGreater(before, 0.3)
+
+    def test_but_not_to_another_conversation_as_long(self):
+        turn = self._alone()
+        other = [{"role": "user", "content": "work " * 440}, *turn[1:]]
+        gave_way, before = self._behind_a_long_read(other)
+        self.assertFalse(gave_way)
+        self.assertLess(before, 0)
+
+    def test_nor_once_the_engine_has_evicted_the_chat(self):
+        turn = self._alone()
+        self.chat("EVICT=%05d" % len(self.engine.answered[0]))
+        gave_way, before = self._behind_a_long_read(turn)
+        self.assertFalse(gave_way)
+        self.assertLess(before, 0)
+
+    def test_nor_after_the_engine_was_started_again(self):
+        turn = self._alone()
+        with self.fake():
+            self.engine.restart()
+        self.engine.giveway_new = True
+        gave_way, before = self._behind_a_long_read(turn)
+        self.assertFalse(gave_way)
+        self.assertLess(before, 0)
 
     def test_no_way_given_to_a_long_one(self):
         """Two prompts of about the same length: no BYIELD (it only goes to a much shorter one)."""
