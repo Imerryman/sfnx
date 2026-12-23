@@ -109,6 +109,7 @@ std::shared_ptr<Engine::SeqState> Engine::save_state(bool kv) {
 }
 void Engine::load_state(const SeqState& s) {
     check(s.kv || (s.tokens.size() <= history_.size() && std::equal(s.tokens.begin(), s.tokens.end(), history_.begin())), "a checkpoint of another sequence");
+    if (s.kv && on_pool_short) on_pool_short(0, 1);   // (no pages for it)
     history_ = s.tokens, pos_ = (int) history_.size();
     toy.read = toy.saved.at(history_);
 }
@@ -340,61 +341,121 @@ void parked() {
     std::puts("parked: 40 one-token replies parked and gone on with, every row read by the draft layer: ok");
 }
 
-// A system prompt parked on its own is there for every conversation that starts with it, not for the first alone, and a parked conversation is not cut
-// down to the beginning that another one shares with it. The budget still takes either.
+// The conversation cache behind one system message: parked on its own it is there for every conversation that starts with it, and a parked conversation of
+// which another one uses a beginning stays whole. Also which of them goes when the budget (here: so many states) takes one, what becomes of the cache when it
+// changes while a conversation is loaded, and what reads that are stopped leave in it.
+constexpr int TURN = 1, SYSTEM = 8678, MESSAGE = 1500;   // (how a system message begins: Session::read)
 void first_message() {
-    static constexpr int TURN = 1;
+    using Tokens = std::vector<int>;
+    struct Stop {};
     toy = Toy{};
     toy.make(30, 3, 0.3f);
+    toy.chunk = 512;
     Engine e(no_model(), 16384);
     const auto cache = std::make_shared<ConvCache>();
-    cache->budget = 1 << 20;
     Session s(e, 4, 0, {EOS}, TURN, cache, 0);
-    const auto prompt = [](int who, int own) {
-        std::vector<int> p{TURN, 8678};   // (how a system message begins: Session::read)
-        while (p.size() < 1500) p.push_back(2 + (int) (p.size() % 20));
-        p.push_back(TURN);
-        for (int i = 0; i < own; ++i) p.push_back(3 + (who * 7 + i) % 20);
+    auto& parked = cache->parked;
+    const auto text = [](Tokens p, int upto, int who) {
+        while ((int) p.size() < upto) p.push_back(3 + (who * 7 + (int) p.size()) % 20);
         return p;
     };
-    const auto read = [&](const std::vector<int>& p) {
+    const auto chat = [&](int who, int own, int message = MESSAGE) {
+        Tokens p = text({TURN, SYSTEM}, message, 0);
+        p.push_back(TURN);
+        return text(p, message + 1 + own, who);
+    };
+    const auto other = [&](int who) { return text({TURN, 2}, 1600, who); };   // nothing in common with those, and no checkpoint
+    const auto read = [&](const Tokens& p) {
         GenStats st;
         s.read(p, st);
-        check(e.history() == std::vector<int>(p.begin(), p.end() - 1), "the engine holds the prompt");
+        check(e.history() == Tokens(p.begin(), p.end() - 1), "the engine holds the prompt");
         return st.reused;
     };
-    check(read(prompt(1, 4000)) == 0 && cache->parked.size() == 1, "the first conversation leaves the system message in the cache");
-    const std::weak_ptr<Engine::SeqState> message = cache->parked[0].kv;
+    const auto find = [&](const Tokens& p) {
+        return std::find_if(parked.begin(), parked.end(), [&](const CachedConv& c) { return c.kv->tokens == Tokens(p.begin(), p.end() - 1); });
+    };
+    const auto anew = [&] { s.park(), parked.clear(), cache->budget = 1 << 20; };
+    // a state too many at the end of a read that adds none: `who` goes, and nobody else
+    const auto goes = [&](Tokens live, const Tokens& who, const std::string& what) {
+        const size_t had = parked.size();
+        check(find(who) != parked.end(), "it is parked");
+        cache->budget = s.cache_stats().bytes - 1;
+        live.push_back(7);
+        read(live);
+        check(parked.size() == had - 1 && find(who) == parked.end(), what);
+    };
+
+    anew();
+    check(read(chat(1, 4000)) == 0 && parked.size() == 1 && parked[0].first, "the first conversation leaves the system message in the cache");
+    const std::weak_ptr<Engine::SeqState> message = parked[0].kv;
     for (int who = 2; who < 5; ++who) {
         s.park();
-        cache->parked.erase(cache->parked.begin() + 1, cache->parked.end());   // (nothing else to start from)
-        check(read(prompt(who, 100)) == 1500 && !message.expired(), "conversation " + std::to_string(who) + " starts behind the system message");
+        parked.erase(parked.begin() + 1, parked.end());   // (nothing else to start from)
+        check(read(chat(who, 100)) == MESSAGE && !message.expired(), "conversation " + std::to_string(who) + " starts behind the system message");
     }
-    // another conversation parked before it, with a checkpoint at its end: the message is taken, and that one stays whole
     s.park();
-    std::swap(cache->parked[0], cache->parked[1]);
-    check(read(prompt(5, 100)) == 1500 && cache->parked.size() == 2, "a conversation cut down for what the system message had");
-    // without it, a checkpoint at its end in another conversation does as well; that one goes on where it was
-    s.park();
-    cache->parked.clear();
-    check(read(prompt(1, 4000)) == 0, "read anew");
-    s.park();
-    cache->parked.erase(cache->parked.begin());
-    check(cache->parked.size() == 1 && read(prompt(5, 100)) == 1500 && cache->parked.size() == 1, "a beginning shared with a parked conversation");
-    s.park();
-    check(read(prompt(1, 4100)) == 5500, "which is all there");
-    cache->budget = 1;
-    read(prompt(1, 4200));
-    check(cache->parked.empty() && s.cache_stats().bytes <= 1, "the budget takes what is parked");
-    // a long one has checkpoints inside it, which are the first conversation's too: three states are held then, not four
-    s.park();
-    cache->parked.clear(), cache->budget = 1 << 20;
-    std::vector<int> p{TURN, 8678};
-    while (p.size() < 5000) p.push_back(2 + (int) (p.size() % 20));
-    p.insert(p.end(), {TURN, 3, 4, 5});
-    check(read(p) == 0 && cache->parked.size() == 1 && cache->parked[0].ckpts.size() == 1, "a long system message with a checkpoint inside");
+    check(read(chat(5, 100, MESSAGE + 200)) == MESSAGE, "so does one whose system message only begins like it");
+    // every use of it counts: what was read before the last one goes first
+    anew();
+    read(chat(4, 100)), read(other(6));
+    parked.erase(find(chat(4, 100)));
+    check(read(chat(5, 100)) == MESSAGE && parked.size() == 2, "the system message and another conversation");
+    goes(chat(5, 100), other(6), "the conversation has to go, not the system message that was used after it");
+    // the conversation that read it has a checkpoint at its end, which is as good: the message is taken, and that conversation keeps its place
+    anew();
+    read(other(6)), read(chat(4, 100)), s.park();
+    std::swap(parked[1], parked[2]);
+    check(find(chat(4, 100)) == parked.begin() + 1 && parked[2].first && read(chat(5, 100)) == MESSAGE && parked.size() == 3, "behind the system message");
+    goes(chat(5, 100), other(6), "the older conversation has to go, not the one that had read the system message");
+    // without the message that checkpoint serves. The conversation stays, though next to nothing is left of it, and is the first to go
+    anew();
+    read(other(6)), read(chat(4, 100)), s.park();
+    parked.erase(parked.begin() + 1);
+    check(read(chat(5, 100)) == MESSAGE && parked.size() == 2, "a beginning shared with a parked conversation, which stays");
+    goes(chat(5, 100), chat(4, 100), "the one that only lent its beginning has to go, not the older one");
+    // There is no room for one that is loaded: another lane's is parked for it, and the oldest goes. What was to become of the one loaded becomes of that one,
+    // wherever it is by then: 0 it goes on and leaves the cache, 1 the system message, 2 only a checkpoint of it is used, 3 it was the oldest. It is known
+    // here by weak references alone: whoever loads it has to hold it, all of it, for it may be the one that goes
+    for (const int kind : {0, 1, 2, 3}) {
+        anew();
+        read(other(6)), read(other(7)), read(chat(4, 100)), s.park();
+        const CachedConv old = parked[0], another = parked[1];
+        parked = {old, parked[kind == 1 ? 2 : 3]};
+        std::vector<std::weak_ptr<Engine::SeqState>> mine{parked[1].kv};
+        mine.insert(mine.end(), parked[1].ckpts.begin(), parked[1].ckpts.end());
+        if (kind == 3) std::swap(parked[0], parked[1]);
+        e.on_pool_short = [&](int, int) {
+            parked.push_back(another), parked.erase(parked.begin());
+            for (const auto& state : mine) check(!state.expired(), "nobody holds what is being loaded, kind " + std::to_string(kind));
+        };
+        const bool whole = kind == 0 || kind == 3;
+        check(read(whole ? chat(4, 200) : chat(5, 100)) == (whole ? MESSAGE + 100 : MESSAGE), "it is loaded, kind " + std::to_string(kind));
+        e.on_pool_short = nullptr;
+        check(parked.size() == (kind ? 2 : 1) && parked.back().kv == another.kv && parked.back().used == another.used,
+              "the other lane's stays as it is, kind " + std::to_string(kind));
+        if (kind == 1) check(parked[0].kv == mine[0].lock() && parked[0].used > another.used, "the system message was the last one used");
+        if (kind == 2) check(parked[0].kv == mine[0].lock() && !parked[0].used, "it is the first to go");
+        if (kind == 3) check(parked[0].kv == old.kv && parked[0].used == old.used, "it is gone already, and nothing for it");
+    }
+    // reads that are stopped, one after another: each parks what the one before it left
+    anew();
+    cache->budget = 2;
+    for (int who = 6; who < 12; ++who) {
+        GenStats st;
+        try {
+            s.read(other(who), st, [](int done, int) {
+                if (done >= 1024) throw Stop{};
+            });
+            check(false, "nobody stopped it");
+        } catch (const Stop&) {
+        }
+        check(e.pos() == 1024 && s.cache_stats().bytes == (size_t) std::min(who - 6, 2), "the cache is not within its budget after a read that was stopped");
+    }
+    // a long system message has checkpoints inside it, which are the first conversation's too: three states are held then, not four
+    anew();
+    check(read(chat(1, 3, 5000)) == 0 && parked.size() == 1 && parked[0].ckpts.size() == 1, "a long system message with a checkpoint inside");
     check(s.cache_stats().bytes == 3, "a state that two conversations share is held once, not " + std::to_string(s.cache_stats().bytes) + " in all");
-    std::puts("first message: four conversations behind one system prompt, one begun from another's checkpoint, shared states held once: ok");
+    std::puts("first message: conversations behind one, which goes first, a load that needs room, reads that are stopped, states held once: ok");
 }
 
 // how often each sequence of n tokens (or up to the end) should come, exactly
