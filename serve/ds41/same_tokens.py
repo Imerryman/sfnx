@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""same_tokens.py LOG [N RUN...]: does each stream of a lab log write what its prompt was answered with first? FNX_BDECODE_IDS=1, greedy, FNX_DS41_ADAPT=0.
+"""same_tokens.py LOG [N RUN...]: does each stream of a lab log write what its prompt was answered with first? FNX_BDECODE_IDS=1.
 
-A shorter answer is another one. Runs with experts that move, or at a temperature, are compared among their own kind; experts that move have a stream's
-tokens depend on what ran before. What the script exported counts as set, so this is to run where the lab ran.
+A shorter answer is another one. At temperature 0 a prompt has one answer, whoever it shares its windows with. A sampled stream draws by its windows, from the
+lane's own seed: it is held to the first run of the same lanes under the same settings but those that no token may depend on (FREE). Experts that move have a
+stream's tokens depend on what ran before: those are compared, and may differ. What the script exported counts as set, so this is to run where the lab ran.
 
 N RUN...: the lab's own arguments. Then each of those runs has to be in the log, in their order, with N tokens from every lane; each comparison has to be
 there and to have held; and what a setting is there to provoke has to have happened: the ring's tags begun again (FNX_DS41_RING_TAGS), a graph refused on a
@@ -14,36 +15,43 @@ import re
 import sys
 
 log, asked = sys.argv[1], sys.argv[2:]
-KIND = ("FNX_DS41_ADAPT", "FNX_BDECODE_TEMP")
+FREE = {"FNX_DS41_RING_TAGS", "FNX_DS41_GRAPH_LIMIT", "FNX_BDECODE_LEAVE_MIB"}
 COMPARED = {"1": "rows shed against none", "2": "whole chunks against", "3": "stopped, parked and read on", "0": "against windows", "": "against windows"}
-missing, runs = [], []   # runs: what the log has, in order
-env = {k: os.environ.get(k, "") for k in KIND}
+missing, runs, changed, full = [], [], {}, None   # runs: what the log has, in order; changed: what the log itself has set by then
+env = {k: v for k, v in os.environ.items() if k.startswith("FNX_") and v}
 for line in open(log, errors="replace"):
     line = line.rstrip("\n")
     if "FAILED" in line: missing.append("a comparison failed: " + line[:200])
-    if m := re.match(r"lanes_decode set (\w+)=(.*)", line): env[m[1]] = m[2]
+    if m := re.match(r"lanes_decode set (\w+)=(.*)", line):
+        env = {**{k: v for k, v in env.items() if k != m[1]}, **({m[1]: m[2]} if m[2] else {})}
+        changed = {**changed, m[1]: m[2]}
     elif re.match(r"ds41 bulk.*? rows:", line): runs.append(dict(name="bulk=", said=line))
     elif line.startswith("lanes_decode ds41 parked and brought back"): runs.append(dict(name="parked=", said=line))
     elif line.startswith("lanes_decode logits "): runs.append(dict(name="logits=", said=line))
+    elif m := re.match(r"lanes_decode: the cards are full, ([\d /]+) MiB free", line): full = [int(x) for x in m[1].split("/")]   # (for the run that comes)
     elif m := re.match(r"lanes_decode (\S+) \((\d+) lanes", line):
-        if not runs or runs[-1]["name"] != m[1] or runs[-1]["ids"]: runs.append(dict(name=m[1], lanes=int(m[2]), env=dict(env), ids={}, did=None, took=None))
+        if not runs or runs[-1]["name"] != m[1] or runs[-1]["ids"]: runs.append(dict(name=m[1], env=env, changed=changed, ids={}, did=None, took=None, full=full)); full = None
     elif runs and "ids" in runs[-1]:
         if m := re.match(r"lanes_decode ids lane=(\d+):(.*)", line): runs[-1]["ids"][int(m[1])] = m[2].split()
         elif m := re.match(r"lanes_decode \S+: (\d+) graphs refused .*?, (\d+) dropped .*?, (\d+) windows without one, ring tags begun again (\d+) times", line):
             runs[-1]["did"] = dict(zip(("refused", "dropped", "plain", "tags"), map(int, m.groups())))
-        elif m := re.match(r"lanes_decode \S+: (\d+) allocations on the full cards and (\d+) graphs", line): runs[-1]["took"] = int(m[1]) + int(m[2])
+        elif m := re.match(r"lanes_decode \S+: (\d+) buffers and graphs made on the full cards", line): runs[-1]["took"] = int(m[1])
 
 first, same, other = {}, 0, 0
 for r in runs:
-    names = re.split("[,>]", r["name"])
-    for lane, ids in sorted(r.get("ids", {}).items()):
-        kind = [r["env"].get(k, "") for k in KIND]
-        want = first.setdefault((names[lane], *kind), ids)
+    if "ids" not in r: continue
+    names, moving = re.split("[,>]", r["name"]), r["env"].get("FNX_DS41_ADAPT", "0") != "0"
+    greedy = float(r["env"].get("FNX_BDECODE_TEMP", "0.6")) == 0   # (0.6: the lab's own)
+    rest = sorted((k, v) for k, v in r["env"].items() if k not in FREE)
+    for lane, ids in sorted(r["ids"].items()):
+        key = (names[lane], moving) if greedy else (r["name"], lane, *rest)
+        if key not in first and any(r["env"].get(k) for k in FREE): missing.append(f"{r['name']} lane {lane}: no run before it without " + ", ".join(sorted(FREE & r["env"].keys())))
+        want = first.setdefault(key, ids)
         at = next((i for i, (a, b) in enumerate(zip(want, ids)) if a != b), None if len(want) == len(ids) else min(len(want), len(ids)))
         same, other = same + (at is None), other + (at is not None)
         if at is not None:
-            print(f"  {r['name']} lane {lane}: other tokens from {at} of {len(want)}; " + " ".join(k.replace("FNX_", "") + "=" + v for k, v in r["env"].items() if v))
-            if kind[0] == "0" and kind[1] in ("", "0"): missing.append(f"{r['name']} lane {lane} writes something else")
+            print(f"  {r['name']} lane {lane}: other tokens from {at} of {len(want)}; " + " ".join(k.replace("FNX_", "") + "=" + v for k, v in r["changed"].items() if v))
+            if not moving: missing.append(f"{r['name']} lane {lane} writes something else")
 
 if asked:
     n, env, want = int(asked[0]), {}, []
@@ -66,7 +74,9 @@ if asked:
         if limit := env.get("FNX_DS41_GRAPH_LIMIT"):
             if not did.get("refused"): missing.append(f"{where}: no graph was refused on a card behind the first")
             if not did.get("dropped" if int(limit) else "plain"): missing.append(f"{where}: " + ("no graph was dropped for another" if int(limit) else "no window ran without a graph"))
-        if env.get("FNX_BDECODE_LEAVE_MIB") and r["took"] != 0: missing.append(f"{where}: took {r['took']} pieces of the full cards" if r["took"] else f"{where}: does not say what it took of the full cards")
+        if leave := int(env.get("FNX_BDECODE_LEAVE_MIB") or 0):
+            if not r["full"] or not all(leave <= mib <= leave + 3 for mib in r["full"]): missing.append(f"{where}: the cards were not full: {r['full']} MiB free")
+            if r["took"] != 0: missing.append(f"{where}: took {r['took']} pieces of the full cards" if r["took"] else f"{where}: does not say what it took of the full cards")
     if len(runs) > len(want): missing.append(f"{len(runs)} runs in the log, {len(want)} asked for")
     if not want: missing.append("no run was asked for")
 for m in missing: print("NOT AS IT SHOULD BE:", m)

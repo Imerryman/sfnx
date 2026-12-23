@@ -7,7 +7,7 @@
 # test_rare.py feeds it logs of which that is not so.
 source "${OUT:-/out}/lib.sh"
 fast_engine; fast_load
-export FNX_BDECODE_IDS=1 FNX_MAX_CTX=65536 FNX_DS41_POOL_POSITIONS=65536 FNX_DS41_ADAPT=0 FNX_PIPE_GROUPS=2
+export FNX_BDECODE_IDS=1 FNX_BDECODE_TEMP=0 FNX_BDECODE_EOS=0 FNX_BDECODE_SEED=42 FNX_MAX_CTX=65536 FNX_DS41_POOL_POSITIONS=65536 FNX_DS41_ADAPT=0 FNX_PIPE_GROUPS=2
 bad=0
 h() { local r=""; for x in "$@"; do r="$r,$H/h_$x.bin"; done; echo "${r#,}"; }
 two=$(h lru rust) three=$(h lru rust review) L=$BENCH/long/l_13584.bin C=ref/ds41_code2048.bin
