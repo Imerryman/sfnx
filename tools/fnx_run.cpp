@@ -1801,7 +1801,7 @@ extern "C" int fnx_run_cmd(fnx::Model* model, int argc, char** argv) {
         e.mtp_attach(*mtp_mode);
         if (!e.can_ahead()) { std::fprintf(stderr, "park: FNX_AHEAD=1 with two processes\n"); return 2; }
         const std::vector<int> more{248046, 198, 248045, 846, 198};   // the turn's end and the next one's opening
-        struct Turn { std::vector<int> out; fnx::GenStats st; };
+        struct Turn { std::vector<int> out; fnx::GenStats st; bool over_guess = false; };   // over_guess: a guess ran behind its last window
         struct Chat { Turn one, two; int held = 0; long let_go = 0; std::string rows; };
         auto same = [](const Turn& a, const Turn& b) {
             return a.out == b.out && a.st.rounds == b.st.rounds && a.st.drafts_offered == b.st.drafts_offered && a.st.drafts_accepted == b.st.drafts_accepted &&
@@ -1813,9 +1813,15 @@ extern "C" int fnx_run_cmd(fnx::Model* model, int argc, char** argv) {
             fnx::Session s(e, 6, 15, {}, 248045, (size_t) 8 << 30);   // no token ends a reply: the lengths are these
             auto turn = [&](const std::vector<int>& prompt, int max_new, bool guesses) {
                 Turn t;
+                int round = 0, before = 0, now = 0;   // guesses run up to the window before this one, and with it
                 s.ahead = guesses;
                 s.read(prompt, t.st);
-                s.generate(max_new, fnx::Sampling{}, [&](int x) { t.out.push_back(x); }, nullptr, t.st);
+                s.generate(max_new, fnx::Sampling{}, [&](int x) {
+                    t.out.push_back(x);
+                    if (t.st.rounds != round) round = t.st.rounds, before = now;
+                    now = t.st.ahead;
+                }, nullptr, t.st);
+                t.over_guess = now > before;   // the reply ended with that window: its guess was let go, whatever it was
                 return t;
             };
             Chat c;
@@ -1856,19 +1862,21 @@ extern "C" int fnx_run_cmd(fnx::Model* model, int argc, char** argv) {
             return std::to_string(st.rounds) + " rounds, " + std::to_string(st.drafts_accepted) + " of " + std::to_string(st.drafts_offered) + " drafts, " +
                    std::to_string(st.draft_calls) + " draft calls";
         };
-        int bad = 0;
+        int bad = 0, over = 0;
         for (int k = 0; k < 8; ++k) {
             const int page = ((P + C) / fnx::KVP_POS + 1) * fnx::KVP_POS - P;   // a reply that long ends one row before a page does
             const int len = k < 6 ? C + k : page - 6 + k;
             const Chat plain = chat(len, false), guessed = chat(len, true);
             const bool ok = same(plain.two, guessed.two) && plain.one.out == guessed.one.out && plain.held == guessed.held, bytes = plain.rows == guessed.rows;
-            std::printf("park: a reply of %d, parked at %d (%d past a block's start, %d past a page's), %ld guesses let go in it: then %d tokens, %s; plain: %s: %s; "
+            std::printf("park: a reply of %d, parked at %d (%d past a block's start, %d past a page's), %ld guesses let go in it%s: then %d tokens, %s; plain: %s: %s; "
                         "a given text's logits and drafts %s\n", len,
-                        guessed.held, guessed.held % 4, guessed.held % fnx::KVP_POS, guessed.let_go, guessed.two.st.generated, drafted(guessed.two.st).c_str(),
-                        drafted(plain.two.st).c_str(), ok ? "the same" : "DIFFERS", bytes ? "the same" : "DIFFER");
+                        guessed.held, guessed.held % 4, guessed.held % fnx::KVP_POS, guessed.let_go, guessed.one.over_guess ? ", the last behind its last window" : "",
+                        guessed.two.st.generated, drafted(guessed.two.st).c_str(), drafted(plain.two.st).c_str(), ok ? "the same" : "DIFFERS", bytes ? "the same" : "DIFFER");
             bad += !ok + !bytes + !guessed.let_go + (plain.let_go != 0);
+            over += guessed.one.over_guess;
         }
-        return bad ? 1 : 0;
+        std::printf("park: %d of 8 replies ended over a guess\n", over);
+        return bad || !over ? 1 : 0;
     } else if (mode == "drop") {
         // what a process does with a saved state whose drop finds no room: the last stage's process hangs, stopped here by a
         // signal, with the command ring full. The pair ends there. This process says why at its next call and where it only looks,
