@@ -2,7 +2,7 @@
 """memwatch.py OUT.jsonl [HOURS]: every ten seconds, how much memory is really free on each socket and how hard the kernel works at making room (page scans for compaction, failed moves, direct
 reclaim, TLB shootdowns a second). On 2026-12-23 a file cache left over from two other jobs brought an engine from 400 to 20 tokens a second that way: 2.7 million TLB shootdowns a second, the cards
 idle. Numbers only, no root. It ends after HOURS (14) or when OUT.stop is there."""
-import json, os, sys, time
+import json, sys, time
 from pathlib import Path
 out, hours = Path(sys.argv[1]), float(sys.argv[2]) if len(sys.argv) > 2 else 14
 KEYS = ("compact_migrate_scanned", "pgmigrate_fail", "compact_stall", "allocstall_normal", "pgscan_direct", "pgfault", "pgmajfault", "numa_miss")
