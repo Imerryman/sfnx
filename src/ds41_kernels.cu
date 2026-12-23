@@ -8,6 +8,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <mutex>
 #include <stdexcept>
@@ -168,6 +169,7 @@ __device__ __forceinline__ float hc_collapse(const float* pre, const float (&X)[
 // lanes 8 + 4 j .. 8 + 4 j + 3), a softmax over each source, + eps, then each destination column over its sources and
 // 19 rounds of rows then columns, a lane its own value, the sums by shuffles. (Every lane holding the whole 4 x 4 and
 // normalizing it by reciprocals measured slower: a boundary of one row 13.8 -> 22.5 us.) Every lane takes part
+template <bool LOOP = false>
 __device__ __forceinline__ float hc_split(float mv, const float* scale, const float* base, float hc_eps) {
     const int lane = threadIdx.x & 31;
     float c = lane >= 8 && lane < 24 ? mv * scale[2] + base[lane] : 0.0f;
@@ -177,10 +179,15 @@ __device__ __forceinline__ float hc_split(float mv, const float* scale, const fl
     const float mx = fmaxf(fmaxf(row_v(c, 0), row_v(c, 1)), fmaxf(row_v(c, 2), row_v(c, 3)));
     c = expf(c - mx);
     c = __fdiv_rn(c, ((row_v(c, 0) + row_v(c, 1)) + row_v(c, 2)) + row_v(c, 3)) + hc_eps;
-    for (int it = 0; it < SINKHORN; ++it) {
-        if (it) c = __fdiv_rn(c, (((hc_eps + row_v(c, 0)) + row_v(c, 1)) + row_v(c, 2)) + row_v(c, 3));
+    const auto round = [&](bool rows) {
+        if (rows) c = __fdiv_rn(c, (((hc_eps + row_v(c, 0)) + row_v(c, 1)) + row_v(c, 2)) + row_v(c, 3));
         c = __fdiv_rn(c, (((hc_eps + col_v(c, 0)) + col_v(c, 1)) + col_v(c, 2)) + col_v(c, 3));
-    }
+    };
+    if constexpr (LOOP) {
+#pragma unroll 1
+        for (int it = 0; it < SINKHORN; ++it) round(it > 0);
+    } else
+        for (int it = 0; it < SINKHORN; ++it) round(it > 0);
     if (lane < 4) return sigm(mv * scale[0] + base[lane]) + hc_eps;
     if (lane < 8) return 2.0f * sigm(mv * scale[1] + base[lane]);
     return c;
@@ -189,7 +196,8 @@ __device__ __forceinline__ float hc_split(float mv, const float* scale, const fl
 // WALK: the grid is short of HC_SHARES and each block takes shares blockIdx.x + k * gridDim.x in turn. PART: 0 all of it; 1 up to the
 // barrier, 2 from there on (HC_APART): what the second needs of the first is in memory, the rows' old pre behind the sums (the mixes are
 // written over it while other blocks still read)
-template <bool WALK, int PART = 0>
+// LOOP: the 20 rounds of the mixes as a loop, not one after the other in the code, and fn's addresses not worked out number by number (FNX_DS41_SMALL_CODE)
+template <bool WALK, int PART = 0, bool LOOP = false>
 __global__ void __launch_bounds__(HC_THREADS, 1) k_hc(HcArgs a) {
     __shared__ float fs[HC_MIX * HC * HC_COLS];   // the share's columns of fn: [mix][stream][column]
     __shared__ float red[TMAX][2][HC_V];          // a row's sums from each of its two warps
@@ -211,11 +219,18 @@ __global__ void __launch_bounds__(HC_THREADS, 1) k_hc(HcArgs a) {
     if (PART != 2) for (int s = blockIdx.x; s < HC_SHARES; s += grid) {
         if (s != (int) blockIdx.x) __syncthreads();   // the last share's sums are out of red, fs is free
         const int e0 = s * HC_COLS;
-        if (mixing)
-            for (int i = tid; i < HC_MIX * HC * HC_COLS; i += HC_THREADS) {
-                const int m = i / (HC * HC_COLS), k = i / HC_COLS % HC, c = i % HC_COLS;
-                fs[i] = a.fn[(size_t) m * D + k * N + e0 + c];
-            }
+        if (mixing) {
+            if constexpr (LOOP) {   // the same numbers from one address: a thread's lie two mixing numbers apart
+                static_assert(HC_THREADS == 2 * HC * HC_COLS, "a thread has one column of one stream, for every other mixing number");
+                const float* from = a.fn + (size_t) (tid / (HC * HC_COLS)) * D + tid / HC_COLS % HC * N + e0 + tid % HC_COLS;
+#pragma unroll
+                for (int m = 0; m < HC_MIX / 2; ++m) fs[m * HC_THREADS + tid] = from[(size_t) m * 2 * D];
+            } else
+                for (int i = tid; i < HC_MIX * HC * HC_COLS; i += HC_THREADS) {
+                    const int m = i / (HC * HC_COLS), k = i / HC_COLS % HC, c = i % HC_COLS;
+                    fs[i] = a.fn[(size_t) m * D + k * N + e0 + c];
+                }
+        }
         __syncthreads();
         const int c = half * 32 + lane, e = e0 + c;
         for (int t = slot; t < T; t += HC_SLOTS) {
@@ -304,7 +319,7 @@ __global__ void __launch_bounds__(HC_THREADS, 1) k_hc(HcArgs a) {
                     for (int w = 0; w < HC_THREADS / 32; ++w) tot += msum[w][lane];
                 const float sq = __shfl_sync(FULL, tot, HC_SQ);
                 const float mv = __shfl_sync(FULL, tot, (HC_DOT + lane) & 31) * rsqrtf(sq / (float) D + a.eps);
-                const float v = hc_split(mv, a.scale, a.base, a.hc_eps);
+                const float v = hc_split<LOOP>(mv, a.scale, a.base, a.hc_eps);
                 if (lane < HC_MIX) a.mix[(size_t) t * HC_MIX + lane] = v;
             }
             __syncthreads();
@@ -420,6 +435,7 @@ struct RouteArgs {
     float scale;
     const int* slot_of;
     float* logits;
+    float* soft;         // sqrt(softplus(logits)), made with them; null: by the last block (k_route's SMALL)
     int* topi;
     float* topw;
     Job* jobs;
@@ -439,13 +455,13 @@ __device__ __forceinline__ bool in_vram(const int* slot_of, int e) { return !slo
 __device__ __forceinline__ float sqrt_softplus(float l) { return __fsqrt_rn(l > 20.0f ? l : log1pf(expf(l))); }
 
 // a row's K best experts by sqrt(softplus(logit)) + bias, a warp's work: their ids, the first term (their weight) and the sum
-template <int NE, int K>
+template <int NE, int K, bool SOFT = false>   // SOFT: logits has the first term
 __device__ __forceinline__ void route_top(const float* logits, const float* bias, int lane, int* ids, float* sv, float* vv) {
     float s[NE / 32], v[NE / 32];
 #pragma unroll
     for (int i = 0; i < NE / 32; ++i) {
         const int e = lane + 32 * i;
-        s[i] = sqrt_softplus(__ldcg(logits + e));
+        s[i] = SOFT ? __ldcg(logits + e) : sqrt_softplus(__ldcg(logits + e));
         v[i] = s[i] + bias[e];
     }
     unsigned taken = 0;
@@ -471,7 +487,17 @@ __device__ __forceinline__ void route_top(const float* logits, const float* bias
 
 // the last block: the selection (a warp a row), the picks' places among their expert's picks (in pick order), the jobs
 // and the entries, the request
-template <int NE, int TK>
+// f(i) for i from `from` below `to`: as the compiler likes it, or (ONE) once in the code. Most of route_block's loops go round once at most, and it does not know
+template <bool ONE, class F>
+__device__ __forceinline__ void steps(int from, int to, int by, F f) {
+    if constexpr (ONE) {
+#pragma unroll 1
+        for (int i = from; i < to; i += by) f(i);
+    } else
+        for (int i = from; i < to; i += by) f(i);
+}
+// SMALL: the same steps in less code (FNX_DS41_SMALL_CODE; RouteArgs::soft)
+template <int NE, int TK, bool SMALL = false>
 __device__ void route_block(const RouteArgs& a) {
     constexpr int RT_PICKS = RtShape<NE, TK>::PICKS;
     __shared__ int ex[RT_PICKS];          // the picks' experts, t * TK + k
@@ -482,11 +508,25 @@ __device__ void route_block(const RouteArgs& a) {
     __shared__ int nj, ne;
     __shared__ uint32_t seq;
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, T = a.T, P = T * TK;
-    for (int t = warp; t < T; t += RT_THREADS / 32) {
+    steps<SMALL>(warp, T, RT_THREADS / 32, [&](int t) {
         int ids[TK];
         float sv[TK], vv[TK];
-        route_top<NE, TK>(a.logits + (size_t) t * NE, a.bias, lane, ids, sv, vv);
-        if (lane == 0) {
+        route_top<NE, TK, SMALL>((SMALL ? a.soft : a.logits) + (size_t) t * NE, a.bias, lane, ids, sv, vv);
+        if constexpr (SMALL) {   // a lane a pick: every lane has all of them, and the division stands here once
+            float sum = 1e-20f, s = 0.0f;
+            int id = 0;
+#pragma unroll
+            for (int k = 0; k < TK; ++k) {
+                sum += sv[k];
+                if (lane == k) id = ids[k], s = sv[k];
+            }
+            if (lane < TK) {
+                const int p = t * TK + lane;
+                const float w = __fdiv_rn(s, sum) * a.scale;
+                a.topi[p] = ex[p] = id;
+                a.topw[p] = pw[p] = w;
+            }
+        } else if (lane == 0) {
             float sum = 1e-20f;
             for (int k = 0; k < TK; ++k) sum += sv[k];
             for (int k = 0; k < TK; ++k) {
@@ -498,13 +538,13 @@ __device__ void route_block(const RouteArgs& a) {
                 pw[p] = w;
             }
         }
-    }
-    for (int i = tid; i < NE; i += RT_THREADS) cnt[i] = 0;
+    });
+    steps<SMALL>(tid, NE, RT_THREADS, [&](int i) { cnt[i] = 0; });
     if (tid == 0) seq = a.base ? *a.tag * 64u + (uint32_t) a.call : 0u;
     __syncthreads();
     // each pick's place among its expert's picks: 32 picks at a time in order, an expert's picks in one step by match
     if (warp == 0)
-        for (int p0 = 0; p0 < P; p0 += 32) {
+        steps<SMALL>(0, P, 32, [&](int p0) {
             const int p = p0 + lane;
             const bool on = p < P;
             const int e = on ? ex[p] : -1 - lane;
@@ -513,13 +553,13 @@ __device__ void route_block(const RouteArgs& a) {
             __syncwarp();
             if (on && (peers >> lane) == 1u) cnt[e] += __popc(peers);   // the expert's last pick in the step
             __syncwarp();
-        }
+        });
     __syncthreads();
     // jobs numbered by their first pick, entries by their expert's first pick
     if (warp == 0) {
         int jn = 0, en = 0;
         const unsigned lt = (1u << lane) - 1u;
-        for (int p0 = 0; p0 < P; p0 += 32) {
+        steps<SMALL>(0, P, 32, [&](int p0) {
             const int p = p0 + lane;
             const bool on = p < P;
             const int e = on ? ex[p] : 0, r = on ? rank[p] : 1;
@@ -530,7 +570,7 @@ __device__ void route_block(const RouteArgs& a) {
             if (es) jof[e][0] = en + __popc(be & lt);
             jn += __popc(bj);
             en += __popc(be);
-        }
+        });
         if (lane == 0) {
             nj = jn;
             ne = en;
@@ -540,7 +580,7 @@ __device__ void route_block(const RouteArgs& a) {
     cpu::MbReqHead* req = a.base ? a.L.req(a.base, a.L.slot_of(seq)) : nullptr;
     const bool publish = req && ne > 0;
     bool wrote = false;   // this thread wrote some of the request
-    for (int p = tid; p < P; p += RT_THREADS) {
+    steps<SMALL>(tid, P, RT_THREADS, [&](int p) {
         const int e = ex[p], r = rank[p], t = p / TK;
         if (in_vram(a.slot_of, e)) {
             Job& jb = a.jobs[jof[e][r / JOB_ROWS]];
@@ -561,13 +601,13 @@ __device__ void route_block(const RouteArgs& a) {
             }
             wrote = true;
         }
-    }
-    for (int t = tid; t < T; t += RT_THREADS) {
+    });
+    steps<SMALL>(tid, T, RT_THREADS, [&](int t) {
         unsigned m = 0;
         for (int k = 0; k < TK; ++k)
             if (in_vram(a.slot_of, ex[t * TK + k])) m |= 1u << k;
         a.gmask[t] = m;
-    }
+    });
     if (tid == 0) {
         *a.njobs = nj;
         *a.ncpu = ne;
@@ -631,7 +671,7 @@ __device__ __forceinline__ float4 weights4(const uint2& v) {
 }
 // this block's RT_ROWS rows of the logits: W . x, for T rows; ratio: x's columns scaled first, or null. Q: float4, or uint2 for W as BF16
 template <int NE, class Q = float4>
-__device__ __forceinline__ void route_logits(const void* W, const float* x, const float* ratio, int T, float* logits) {
+__device__ __forceinline__ void route_logits(const void* W, const float* x, const float* ratio, int T, float* logits, float* soft = nullptr) {
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, rw = warp / RT_WPR, hf = warp % RT_WPR;
     __shared__ float rsum[TMAX][RT_THREADS / 32];
     {
@@ -670,11 +710,14 @@ __device__ __forceinline__ void route_logits(const void* W, const float* x, cons
     __syncthreads();
     for (int i = tid; i < T * RT_ROWS; i += RT_THREADS) {
         const int t = i / RT_ROWS, r = i % RT_ROWS;
-        logits[(size_t) t * NE + blockIdx.x * RT_ROWS + r] = rsum[t][r * RT_WPR] + rsum[t][r * RT_WPR + 1];
+        const size_t at = (size_t) t * NE + blockIdx.x * RT_ROWS + r;
+        const float v = rsum[t][r * RT_WPR] + rsum[t][r * RT_WPR + 1];
+        logits[at] = v;
+        if (soft) soft[at] = sqrt_softplus(v);
     }
 }
 
-template <int NE, int TK, bool HALF = false>
+template <int NE, int TK, bool HALF = false, bool SMALL = false>
 __global__ void __launch_bounds__(RT_THREADS) k_route(RouteArgs a) {
     const int tid = threadIdx.x, T = a.T;
     // the request's q8_1 rows of x: this block's share of them into the call's slot (whether or not a cold expert
@@ -687,7 +730,7 @@ __global__ void __launch_bounds__(RT_THREADS) k_route(RouteArgs a) {
         const int i0 = (int) ((long long) n16 * blockIdx.x / gridDim.x), i1 = (int) ((long long) n16 * (blockIdx.x + 1) / gridDim.x);
         for (int i = i0 + tid; i < i1; i += RT_THREADS) dst[i] = a.xq[i], wrote = true;
     }
-    route_logits<NE, std::conditional_t<HALF, uint2, float4>>(a.W, a.x, nullptr, T, a.logits);
+    route_logits<NE, std::conditional_t<HALF, uint2, float4>>(a.W, a.x, nullptr, T, a.logits, SMALL ? a.soft : nullptr);
     __shared__ bool last;
     if (wrote) __threadfence_system();
     else __threadfence();
@@ -696,7 +739,7 @@ __global__ void __launch_bounds__(RT_THREADS) k_route(RouteArgs a) {
     __syncthreads();
     if (!last) return;
     __threadfence();
-    route_block<NE, TK>(a);
+    route_block<NE, TK, SMALL>(a);
 }
 
 // ---------------------------------------------------------------- a guess at the next layer's cold experts
@@ -1106,6 +1149,8 @@ void need_ffs(int ffs, const char* who) {
 // ---------------------------------------------------------------- launchers
 size_t hc_scratch_floats(int T) { return HC_PART0 + (size_t) T * (HC_SHARES * HC_V + HC); }
 
+static std::atomic<bool> small_code_{false};
+void set_small_code(bool on) { small_code_.store(on, std::memory_order_release); }
 void hc_prepare(float* scratch, int cap) {
     need(scratch && (cap >= 0 || cap == HC_APART), "hc_prepare: no scratch");
     int dev = -1, sms = 0;
@@ -1146,6 +1191,7 @@ void hc_boundary(float* R, float* mix, const HcWrite& w, const HcMix& m, const H
         k_hc<false, 1><<<HC_SHARES, HC_THREADS, 0, st>>>(a);
         if (a.fn || a.norm) k_hc<false, 2><<<HC_SHARES, HC_THREADS, 0, st>>>(a);
     } else if (grid < HC_SHARES) k_hc<true><<<grid, HC_THREADS, 0, st>>>(a);
+    else if (small_code_.load(std::memory_order_acquire)) k_hc<false, 0, true><<<HC_SHARES, HC_THREADS, 0, st>>>(a);
     else k_hc<false><<<HC_SHARES, HC_THREADS, 0, st>>>(a);
     ck("hc_boundary");
 }
@@ -1187,7 +1233,7 @@ void route(const RouteW& w, const float* x, const RouteOut& o, const Publish* pu
     need((nexp == NEXP && topk == TOPK) || (nexp == DS_NEXP && topk == DS_TOPK),
          "route: " + std::to_string(nexp) + " experts, top " + std::to_string(topk) + " (compiled: the trunk's 384 / 6, DSpark's 128 / 3)");
     need((w.W || w.W16) && w.bias && x && o.logits && o.topi && o.topw && o.jobs && o.njobs && o.gmask && o.ncpu && o.counter, "route: its arguments");
-    RouteArgs a{w.W16 ? (const void*) w.W16 : w.W, x, w.bias, w.scale, w.slot_of, o.logits, o.topi, o.topw, o.jobs, o.njobs, o.gmask, o.ncpu, o.counter,
+    RouteArgs a{w.W16 ? (const void*) w.W16 : w.W, x, w.bias, w.scale, w.slot_of, o.logits, o.soft, o.topi, o.topw, o.jobs, o.njobs, o.gmask, o.ncpu, o.counter,
                 nullptr, cpu::MbLayout{}, nullptr, nullptr, 0, 0, T};
     if (pub) {
         const cpu::MbLayout& L = pub->L;
@@ -1207,6 +1253,8 @@ void route(const RouteW& w, const float* x, const RouteOut& o, const Publish* pu
     }
     need(nexp == NEXP || !w.W16, "route: DSpark's routers as F32");
     if (nexp != NEXP) k_route<DS_NEXP, DS_TOPK><<<RtShape<DS_NEXP, DS_TOPK>::BLOCKS, RT_THREADS, 0, st>>>(a);
+    else if (o.soft && w.W16) k_route<NEXP, TOPK, true, true><<<RtShape<NEXP, TOPK>::BLOCKS, RT_THREADS, 0, st>>>(a);
+    else if (o.soft) k_route<NEXP, TOPK, false, true><<<RtShape<NEXP, TOPK>::BLOCKS, RT_THREADS, 0, st>>>(a);
     else if (w.W16) k_route<NEXP, TOPK, true><<<RtShape<NEXP, TOPK>::BLOCKS, RT_THREADS, 0, st>>>(a);
     else k_route<NEXP, TOPK><<<RtShape<NEXP, TOPK>::BLOCKS, RT_THREADS, 0, st>>>(a);
     ck("route");

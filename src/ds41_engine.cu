@@ -260,7 +260,7 @@ void layer_route(CardBuf& b,int l,int T,const ds41::Publish& pub){
     auto route_experts=[&]{
     // ds41 WP6b: only residents become GPU jobs; the lead publishes all cold picks.
     const auto* narrow=b.router16?b.router16+size_t(l-p.stages[p.cards[b.logical].stage].lo)*NEXP*N:nullptr;
-    ds41::route({fweight(b,base+"ffn_gate_inp.weight"),fweight(b,base+"exp_probs_b.bias"),p.expert_scale,pool?b.ec.slot_of+l*NEXP:nullptr,narrow},b.x,{b.lg,b.topi,b.topw,b.jobs,b.njobs,b.gmask,b.ncpu,b.counter},pool&&b.logical==b.runtime->plan.model.stages[p.cards[b.logical].stage].card0?&pub:nullptr,T,b.st);
+    ds41::route({fweight(b,base+"ffn_gate_inp.weight"),fweight(b,base+"exp_probs_b.bias"),p.expert_scale,pool?b.ec.slot_of+l*NEXP:nullptr,narrow},b.x,{b.lg,b.topi,b.topw,b.jobs,b.njobs,b.gmask,b.ncpu,b.counter,b.soft},pool&&b.logical==b.runtime->plan.model.stages[p.cards[b.logical].stage].card0?&pub:nullptr,T,b.st);
     if(pool)ds41::pool_record(b,l,T);
     };
     // ds41 WP6b: publish before shared work can occupy the SMs; overlap the CPU with both GPU experts.
@@ -302,6 +302,7 @@ WindowBytes window_bytes(const CardPlan& c,const StagePlan& st,int rows,int cont
 void ds41_buffers(CardBuf& b,ds41::Runtime& rt,const Gguf& g,int k){
     auto& lc=rt.loader->cards.at(k);const auto& cp=rt.plan.model.cards.at(k);const auto& sp=rt.plan.model.stages.at(cp.stage);
     const auto flag=[](const char* name){const auto v=env_int(name,0);if(v!=0&&v!=1)throw std::runtime_error(std::string(name)+": 0 or 1");return v==1;};
+    const bool small=flag("FNX_DS41_SMALL_CODE");ds41::set_small_code(small);
     rt.merge=flag("FNX_DS41_MERGE");rt.engram_share=flag("FNX_DS41_ENGRAM_SHARE");
     if(rt.merge&&!(rt.dense_fast&&ds41_attn::fast()&&ds41_attn::mma()))throw std::runtime_error("FNX_DS41_MERGE=1 needs FNX_DS41_DENSE_FAST, _ATTN_FAST and _ATTN_MMA=1");
     b.dev=lc.device;b.logical=k;b.runtime=&rt;b.mapping=&g;b.groups=cp.g1-cp.g0;b.ffs=(cp.fb1-cp.fb0)*32;b.stride=std::max(rt.plan.context,16384);
@@ -330,7 +331,7 @@ void ds41_buffers(CardBuf& b,ds41::Runtime& rt,const Gguf& g,int k){
     q8_twin(b.xq,rows*q8_1_bytes(N),b.tq,b.td);q8_twin(b.tmpq,rows*q8_1_bytes(tmp_cols),b.tmp_tq,b.tmp_td);
     const void* xq=b.xq;const void* tmpq=b.tmpq;own([xq,tmpq]{q8_untwin(xq);q8_untwin(tmpq);});
     ds41::hc_prepare(b.hc_scratch);
-    b.err=dalloc<unsigned>(1);b.counter=dalloc<unsigned>(1);
+    b.err=dalloc<unsigned>(1);b.counter=dalloc<unsigned>(1);if(small)b.soft=dalloc<float>(size_t(rows)*NEXP);
     b.best_v=dalloc<float>(rows);b.best_i=dalloc<int>(rows);b.am_keys=dalloc<unsigned long long>(rows);
     b.ctl=dalloc<int>(2);b.row_pos=dalloc<int>(rows);b.n_pages=rt.plan.pool/KVP_POS;
     static_assert(KVP_POS==ds41::PAGE_POSITIONS&&ds41_attn::PAGE==256,"a page of positions in whole packed pages");

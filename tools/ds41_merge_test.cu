@@ -290,6 +290,7 @@ void gaps(cudaStream_t st) {
                 for (int i = 1; i < EACH / 2; ++i) tiny(st, x.p);
                 if (order && joined) ck(cudaStreamWaitEvent(st, join, 0));
             }
+            if (order && !joined) ck(cudaStreamWaitEvent(st, join, 0));   // (a recording has to end with everything joined: once, behind it all)
         }) / (LAYERS * EACH);
     };
     const double chain = run(0, false), forked = run(1, false), joined = run(1, true), later = run(2, false), later_joined = run(2, true);
@@ -389,6 +390,27 @@ void engram(int cards) {
     }
     for (auto& b : c) { ck(cudaSetDevice(b->gate.dev)); for (auto x : {b->st, b->side}) cudaStreamDestroy(x); for (auto x : {b->fork, b->done}) cudaEventDestroy(x); }
 }
+// ---- a boundary with the rounds of its mixes as a loop
+void small_code(cudaStream_t st) {
+    Buf<float> fn(normals(size_t(ds41::HC_MIX) * D, .02f)), scale(std::vector<float>{1.1f, .9f, 1.3f}), base(normals(ds41::HC_MIX, .5f)), norm(normals(N, .2f)), scratch(ds41::hc_scratch_floats(ROWS));
+    Buf<unsigned> err(1);
+    ds41::hc_prepare(scratch.p);
+    for (const int T : {1, 2, 5, 12, 16, 32})
+        for (int again = 0; again < 3; ++again) {
+            const auto R = normals(size_t(T) * D), mix = normals(size_t(T) * ds41::HC_MIX, .3f), y = normals(size_t(T) * N);
+            Buf<float> R0(R), R1(R), m0(mix), m1(mix), Y(y), x0(size_t(T) * N), x1(x0.n), d0(size_t(T) * N / 32), d1(d0.n);
+            Buf<char> q0(size_t(T) * ds41::Q8_ROW), q1(q0.n);
+            Buf<int8_t> t0(size_t(T) * N), t1(t0.n);
+            const ds41::HcMix m{fn.p, scale.p, base.p};
+            ds41::hc_boundary(R0.p, m0.p, {Y.p, N}, m, {norm.p, x0.p, q0.p, t0.p, d0.p}, nullptr, scratch.p, err.p, T, 1e-5f, 1e-8f, st);
+            ds41::set_small_code(true);
+            ds41::hc_boundary(R1.p, m1.p, {Y.p, N}, m, {norm.p, x1.p, q1.p, t1.p, d1.p}, nullptr, scratch.p, err.p, T, 1e-5f, 1e-8f, st);
+            ds41::set_small_code(false);
+            const std::string at = "a boundary with a loop, T=" + std::to_string(T) + ": ";
+            same(R0, R1, at + "streams"), same(m0, m1, at + "mixing numbers"), same(x0, x1, at + "the row"), same(q0, q1, at + "its q8_1 blocks"), same(t0, t1, at + "codes"), same(d0, d1, at + "scales");
+            if (err.get()[0]) throw std::runtime_error(at + "error bits");
+        }
+}
 }  // namespace
 int main() {
     try {
@@ -398,11 +420,26 @@ int main() {
         da::set_fast(true), da::set_mma(true), da::set_pick(true);
         cudaStream_t st;
         ck(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking));
-        layers(st);
-        gaps(st);
+        // a verdict for each part: what one of them trips over says nothing about the others
+        bool failed = false;
+        const auto part = [&](const char* name, auto&& run) {
+            const int before = checks;
+            try {
+                run();
+                std::printf("ds41_merge_test %s: PASS (%d checks)\n", name, checks - before);
+            } catch (const std::exception& e) {
+                std::printf("ds41_merge_test %s: FAILED: %s\n", name, e.what()), failed = true;
+            }
+        };
+        part("layers", [&] { layers(st); });
+        part("small", [&] { small_code(st); });
+        if (cards == 2 || cards == 4) {
+            part("engram", [&] { engram(cards); });
+        }
+        part("gaps", [&] { ck(cudaSetDevice(0)), gaps(st); });
         ck(cudaStreamDestroy(st));
-        if (cards == 2 || cards == 4) engram(cards);
-        std::printf("ds41_merge_test: PASS (%d checks)\n", checks);
+        std::printf("ds41_merge_test: %s (%d checks)\n", failed ? "FAILED" : "PASS", checks);
+        if (failed) return 1;
         return 0;
     } catch (const std::exception& e) {
         std::printf("ds41_merge_test: FAILED: %s\n", e.what());

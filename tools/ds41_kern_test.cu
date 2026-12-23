@@ -666,7 +666,7 @@ void request_check(const std::string& tag, const Mailbox& mb, uint32_t seq, int 
 }
 
 RouteRun route_run(const RouterW& rw, const std::vector<float>& x, int T, const std::vector<int>* slot_of, Mailbox* mb, unsigned tag, int call,
-                   int layer, std::vector<Q81>* xq_out = nullptr, bool narrow = false) {
+                   int layer, std::vector<Q81>* xq_out = nullptr, bool narrow = false, bool compact = false) {
     Dev<float> W(rw.W.size()), B(NEXP), X(x.size()), L((size_t) T * NEXP), TW((size_t) T * TOPK);
     Dev<int> TI((size_t) T * TOPK), NJ(1), NC(1), SL(NEXP);
     Dev<fnx::Job> J(K::route_jobs_cap(T));
@@ -687,6 +687,8 @@ RouteRun route_run(const RouterW& rw, const std::vector<float>& x, int T, const 
         w.W16 = W16.p, w.W = nullptr;
     }
     K::RouteOut o{L.p, TI.p, TW.p, J.p, NJ.p, GM.p, NC.p, CT.p};
+    Dev<float> soft(compact ? L.n : 0);
+    o.soft = soft.p;
     K::Publish pub;
     if (mb) {
         pub.base = mb->base;
@@ -813,9 +815,24 @@ void test_route(Rng& g) {
         }
         // the same values by their high halves
         const RouteRun f = route_run(half, x, T, &slot, nullptr, 0, 0, 0), h = route_run(half, x, T, &slot, nullptr, 0, 0, 0, nullptr, true);
-        bool same = same_bytes(f.logits, h.logits) && same_bytes(f.topw, h.topw) && f.topi == h.topi && f.njobs == h.njobs && f.ncpu == h.ncpu && f.gmask == h.gmask && h.counter == 0;
-        for (int j = 0; same && j < f.njobs; ++j) same = same_job(f.jobs[(size_t) j], h.jobs[(size_t) j]);
-        check(same, tT + ": BF16 weights read as such give the bits they give as F32");
+        const auto alike = [&](const RouteRun& o) {
+            bool same = same_bytes(f.logits, o.logits) && same_bytes(f.topw, o.topw) && f.topi == o.topi && f.njobs == o.njobs && f.ncpu == o.ncpu && f.gmask == o.gmask && o.counter == 0;
+            for (int j = 0; same && j < f.njobs; ++j) same = same_job(f.jobs[(size_t) j], o.jobs[(size_t) j]);
+            return same;
+        };
+        check(alike(h), tT + ": BF16 weights read as such give the bits they give as F32");
+        // the compact form (RouteOut::soft)
+        for (const bool narrow : {false, true}) {
+            const std::string what = tT + (narrow ? " compact, BF16" : " compact");
+            check(alike(route_run(half, x, T, &slot, nullptr, 0, 0, 0, nullptr, narrow, true)), what + ": the bits of the other");
+            if (T > fnx::cpu::MB_ROWS) continue;
+            const unsigned tag = narrow ? 104u : 103u;
+            std::vector<Q81> xq;
+            const RouteRun o = route_run(half, x, T, &slot, &mb, tag, 7, 9, &xq, narrow, true);
+            CpuRoute c;
+            route_check(what + ", published", half, x, T, &slot, o, &c);
+            request_check(what + ", its request", mb, tag * 64u + 7u, 9, T, xq, o, c);
+        }
     }
 }
 
@@ -1495,6 +1512,11 @@ void test_speed(Rng& g, const std::vector<Expert>& xs, const Shared& sh, const s
         K::narrow_router(W.p, rw.W.size(), W16.p, lost.p, st);   // (random weights lose their low halves: another router, as fast)
         const double rth = graph_us(st, 200, [&](cudaStream_t s) { K::route(K::RouteW{nullptr, B.p, SCALE, nullptr, W16.p}, X.p, ro, nullptr, T, s); });
         const double rthp = graph_us(st, 200, [&](cudaStream_t s) { K::route(K::RouteW{nullptr, B.p, SCALE, SL.p, W16.p}, X.p, ro, &pub, T, s); });
+        Dev<float> soft((size_t) T * NEXP);
+        K::RouteOut rs = ro;
+        rs.soft = soft.p;
+        const double rtc = graph_us(st, 200, [&](cudaStream_t s) { K::route(K::RouteW{nullptr, B.p, SCALE, nullptr, W16.p}, X.p, rs, nullptr, T, s); });
+        const double rtcp = graph_us(st, 200, [&](cudaStream_t s) { K::route(K::RouteW{nullptr, B.p, SCALE, SL.p, W16.p}, X.p, rs, &pub, T, s); });
         // the experts on the jobs of a window with every expert in VRAM
         K::route(K::RouteW{W.p, B.p, SCALE, nullptr}, X.p, ro, nullptr, T, st);
         cu(cudaStreamSynchronize(st), "route");
@@ -1506,9 +1528,9 @@ void test_speed(Rng& g, const std::vector<Expert>& xs, const Shared& sh, const s
         const double shx = graph_us(st, 100, [&](cudaStream_t s) { K::shared_expert(cs.gu, cs.dn, ffs, XQ.p, LIM, GU.p, SHQ.p, SO.p, N, T, s); });
         const double ebytes = (double) nj * (2.0 * ffs * (N / 32 * 17) + (double) N * nb * 17);
         const double sbytes = 3.0 * ffs * N * 34.0 / 32;
-        std::printf("  T=%-2d boundary %.1f us (in two launches %.1f, one block walking %.1f); route %.1f us (%.1f us with a quarter cold and the request), as BF16 %.1f (%.1f); FF slice %d: %d experts "
+        std::printf("  T=%-2d boundary %.1f us (in two launches %.1f, one block walking %.1f); route %.1f us (%.1f us with a quarter cold and the request), as BF16 %.1f (%.1f), compact too %.1f (%.1f); FF slice %d: %d experts "
                     "%.1f us (%.0f GB/s of weights), shared %.1f us (%.0f GB/s)\n",
-                    T, hc, hc_apart, hc_one, rt, rtp, rth, rthp, ffs, nj, ex, ebytes / ex / 1e3, shx, sbytes / shx / 1e3);
+                    T, hc, hc_apart, hc_one, rt, rtp, rth, rthp, rtc, rtcp, ffs, nj, ex, ebytes / ex / 1e3, shx, sbytes / shx / 1e3);
         check(E.get()[0] == 0, "speed T=" + std::to_string(T) + ": no barrier timeout");
     }
     cudaStreamDestroy(st);

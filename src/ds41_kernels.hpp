@@ -75,6 +75,9 @@ size_t hc_scratch_floats(int T);
 // sizes the boundary's grid to the current card and zeroes the barrier counter (before a capture: a host sync). cap > 0:
 // at most cap blocks, as a card with that many SMs would run (the test of the walk)
 void hc_prepare(float* scratch, int cap = 0);
+// FNX_DS41_SMALL_CODE: boundaries whose code is half as long, the same steps. An SM keeps 128 KB of code and a layer's kernels have 280 to 408, so a window
+// fetches each kernel's again: the 20 rounds of the mixes laid out one after the other make a boundary 64 KB, a loop of them 34. For the launches after the call
+void set_small_code(bool on);
 // the window's start: every row's four streams its token's embedding (emb [T][N]), pre = (1, 0, 0, 0)
 void hc_init(const float* emb, float* R, float* mix, int T, cudaStream_t st);
 void hc_boundary(float* R, float* mix, const HcWrite& w, const HcMix& m, const HcRead& r, float* tap, float* scratch, unsigned* err,
@@ -134,6 +137,7 @@ struct RouteOut {
     unsigned* gmask = nullptr; // [T]
     int* ncpu = nullptr;       // [1]: the CPU pool's entries this window (0: nothing published)
     unsigned* counter = nullptr;
+    float* soft = nullptr;     // [T][NEXP], room of its own: the same picks from 20 KB less code, for the trunk's routers (FNX_DS41_SMALL_CODE)
 };
 // Page-locked host words to the card by a kernel's own loads. A card takes its copies from the host through one engine, in the order they
 // come: a window's few hundred KB waited there behind megabytes of an expert on its way.
