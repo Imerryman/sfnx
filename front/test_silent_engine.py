@@ -4,6 +4,7 @@ What counts as work (EngineWork) on its own; then the real StrataEngine and Serv
 front/test_parallel.py behind them.  front/test_engine_run.py has the races, step by step.  No GPU or model."""
 import contextlib
 import io
+import os
 import sys
 import tempfile
 import threading
@@ -171,17 +172,20 @@ class Silent(FakeEngineCase):
         self.ended_and_back("slot 0: ", "slot 1: ", "tokens written")
 
     def test_a_journal_that_is_not_read_holds_no_503_up(self):
-        self.up("--hush", "read")
+        """Held until the answers are there: from the engine's end on nothing gets into it.  Both had tokens by then, which
+        STRATA_DEBUG (as in the service's unit) writes down at a request's end."""
+        self.up("--hush", "window")
         free, engine = threading.Event(), self.engine
         self.addCleanup(free.set)
 
         class Full(io.StringIO):
             def write(self, text):
                 if engine.run.why:
-                    free.wait(30)
+                    free.wait()
                 return len(text)
-        with contextlib.redirect_stdout(Full()):
-            self.refused("x" * 200)
+        with contextlib.redirect_stdout(Full()), mock.patch.dict(os.environ, {"STRATA_DEBUG": "1"}):
+            out = self._two_at_once("LONGREPLY too")
+            self.assertEqual([(out[k][0], out[k][1]) for k in "ab"], [("http", 503)] * 2, out)
             self.assertFalse(free.is_set())
             free.set()
 

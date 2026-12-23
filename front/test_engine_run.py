@@ -18,7 +18,8 @@ from pathlib import Path
 from unittest import mock
 
 import front.server as server
-from front.server import EngineDied, StrataEngine
+from front.frontend import ChatTemplate
+from front.server import ByteTokenizer, EngineDied, Service, StrataEngine
 
 LONG = 20.0         # s: what must happen is waited for this long; nothing here is expected to take any of it
 SECRET = "hunter2"
@@ -259,18 +260,18 @@ class Watch(Scripted):
         self.goes_on(self.a_long_prompt)
 
     def test_nothing_is_booked_between_the_last_look_and_the_kill(self):
-        work, held = self.engine.run.work, []
-        look = work.look
+        p, work, held = self.procs[0], self.engine.run.work, []
+        look, kill = work.look, p.kill
 
-        def looked():
-            now = look()
+        def then(what):
             held.append(not self.go(work.lock.acquire, False)())    # could another thread have it?
-            return now
-        self.reports(lambda: setattr(work, "look", looked))
+            return what()
+        self.reports(lambda: setattr(work, "look", lambda: then(look)))
+        p.kill = lambda: then(kill)
         self.decoding()
         self.silent_for(1000)
-        until(lambda: self.procs[0].kills, "its end")
-        self.assertEqual(held, [True])
+        until(lambda: p.kills, "its end")
+        self.assertEqual(held, [True, True])
 
     def test_another_engine_by_the_time_the_report_is_done(self):
         """The one that took its place has printed as many lines and owes as much: it is not the one that was looked at."""
@@ -286,6 +287,25 @@ class Watch(Scripted):
         self.assertEqual((new[0].kills, self.engine.alive(), self.engine.run.why, run.why), (0, True, None, None))
         self.assertEqual(self.reported, [[old.pid]])
         self.assertIn("all of the report", self.log.read_text())    # though the restart closed the old engine's log
+
+    def test_two_watches_do_not_start_two_reports(self):
+        """Whether one is under way and the start of the next are one step: the lock is held at both."""
+        held, start = [], threading.Thread.start
+
+        def probe():
+            held.append(not self.go(self.engine.slot_cv.acquire, False)())
+
+        def started(thread):
+            if thread is self.engine.reporter:
+                probe()
+            start(thread)
+        self.engine.reporter = mock.Mock(is_alive=probe)            # (None: it is not)
+        self.reports()
+        with mock.patch.object(threading.Thread, "start", started):
+            self.decoding()
+            self.silent_for(1000)
+            until(lambda: self.procs[0].kills, "its end")
+        self.assertEqual(held, [True, True])
 
     def test_one_report_at_a_time(self):
         """One that is held up, by its log or by the driver, holds up neither the end nor the next engine's, which has none."""
@@ -444,18 +464,30 @@ class Requests(Scripted):
                 self.a_short_one_waits()
                 return ["PP 900 1000"]
             return ["YIELDED 0 900", "DONE 0 900 5.0 0.0 cancel 0 0 0"] if c.startswith("BYIELD") else []
-        e = self.engine
-        for script, ids, waits in ((stopped, [1] * 5, lambda: e.admitting == 1), (gives_way, [1] * 1000, lambda: e.waiting == 2)):
-            with self.subTest(script.__name__):
-                self.script = script
-                out = self.go(self.tokens, self.request(ids, 50))
-                until(waits, "that it waits")
-                self.script = lambda c: []
-                new = self.restart()
+        e, gone = self.engine, self.engine._gone
+
+        def seen(run):                                  # its engine is there, it sees; and then it is not
+            there = not gone(run)
+            if there and not left and waits():
+                left.append(self.restart())
                 self.taken(0)
+            return not there
+        for (script, ids, waits), just_then in itertools.product(((stopped, [1] * 5, lambda: e.admitting == 1),
+                                                                  (gives_way, [1] * 1000, lambda: e.waiting == 2)), (False, True)):
+            with self.subTest(script.__name__, just_then=just_then):
+                self.script, left = script, []
+                if just_then:
+                    e._gone = seen
+                out = self.go(self.tokens, self.request(ids, 50))
+                until(lambda: left if just_then else waits(), "that it waits")
+                self.script = lambda c: []
+                if not just_then:
+                    left.append(self.restart())
+                    self.taken(0)
                 self.assertIsInstance(out(), EngineDied)
-                self.untouched(new)
-                e.waiting, e.wait_lens[:] = 0, []
+                self.untouched(left[0])
+                self.assertFalse(e.ctl.locked())        # nor does it leave with the new one's lines
+                e._gone, e.waiting, e.wait_lens[:] = gone, 0, []
                 self.assertEqual(e.admitting, 0)
                 self.restart()
 
@@ -508,16 +540,59 @@ class Requests(Scripted):
                 self.restart()
 
 
+class Replies(Scripted):
+    """What the service makes of it: one reply may take more than one request to the engine."""
+
+    def reply(self, thinking, sampling):
+        svc = Service(self.engine, ByteTokenizer(), ChatTemplate(Path(__file__).parent / "chat_template.jinja"))
+        return svc.run([1] * 5, thinking, None, 400, sampling, threading.Event())
+
+    def test_both_passes_of_a_thinking_budget_go_to_one_engine(self):
+        """The first ends at the budget; while the wrap-up goes out, its engine is replaced."""
+        self.script = lambda c: [f"T {b}" for b in b"so it goes on"] if c.startswith("GEN") else \
+            ["DONE 13 5 5.0 1.0 cancel 0 0 0"] if c == "STOP" else []
+        events = self.reply(True, {"reasoning_budget_tokens": 3})
+        self.go(lambda: next(e for e in events if "thinking budget reached" in self.said.getvalue()))()
+        new = self.restart()
+        self.assertIsInstance(self.go(list, events)(), EngineDied)
+        self.assertEqual(new.sent, [])
+
+    def test_a_reply_that_has_its_end_is_whole(self):
+        """Its stop string has come, and the engine is ended over the STOP that follows: the client has all of the text, and
+        would get no other one for asking again.  Its lines and its slot are free."""
+        self.reports()
+        for in_a_slot in (False, True):
+            with self.subTest(in_a_slot=in_a_slot):
+                run, p, text = self.engine.run, self.procs[-1], b"all of it END and more"
+                lines = [f"T {b}" for b in text]
+                if in_a_slot:
+                    self.taken(1)
+                    lines = [lines[0], "DONE 1 5 5.0 1.0 length 0 0 0", "BADM 0 1", *(f"BT 0 {b}" for b in text[1:])]
+                self.script = lambda c: lines if c.startswith(("GEN", "BGEN")) else []
+                out = self.go(list, self.reply(False, {"stop": ["END"]}))
+                until(lambda: {"STOP", "BSTOP 0"} & set(p.sent), "its STOP")
+                self.silent_for(1000)
+                until(run.over.is_set, "the engine's end")
+                events = out()
+                self.assertEqual("".join(e.text for kind, e in events if kind == "event" and e.kind == "content"), "all of it ")
+                self.assertEqual((events[-1][0], events[-1][1]["finish"]), ("done", "stop"))
+                until(lambda: not run.slot_busy[0], "its slot given back")
+                self.assertEqual((0 in run.slot_claims, run.slot_releasing, run.slot_held[0], run.ctl.locked()), (False, set(), [], False))
+                self.restart()
+
+
 class Admission(Scripted):
     def test_a_badm_that_answers_nothing_ends_the_engine(self):
         """Where it comes in: no slot changes hands, and no request after it reads it.  With an admission to slot 0 under way,
-        and at rest."""
-        for line in ("BADM", "BADM 0", "BADM 7 1", "BADM 1 1", "BADM 0 2", "BADM 0 1 1", "BADM x 1", "BADM -1 1", None):
-            with self.subTest(line=line):
+        and at rest, where an engine without slots may as well send one."""
+        bad = ("BADM", "BADM 0", "BADM 7 1", "BADM 1 1", "BADM 0 2", "BADM 0 1 1", "BADM x 1", "BADM -1 1", " BADM 0 1")
+        for line, at_rest, self.slots in (*((x, False, 2) for x in bad), ("BADM 0 0", True, 2), (" BADM 0 0", True, 2), ("BADM 0 0", True, 0)):
+            with self.subTest(line=line, at_rest=at_rest, slots=self.slots):
+                self.restart()
                 run, p = self.engine.run, self.procs[-1]
                 queues = list(run.slot_q)
-                if line is None:
-                    p.out("BADM 0 0")
+                if at_rest:
+                    p.out(line)
                     until(run.over.is_set, "its end")
                 else:
                     self.taken(1)
@@ -528,7 +603,6 @@ class Admission(Scripted):
                 self.assertTrue(all(q is was for q, was in zip(run.slot_q, queues)))
                 self.assertNotIn("BADM", str(list(run.lines.queue)))
                 self.script = lambda c: []
-                self.restart()
 
 
 if __name__ == "__main__":
