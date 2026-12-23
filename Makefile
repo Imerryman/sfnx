@@ -247,7 +247,7 @@ bin/nano_contract_test: tools/nano_contract_test.cpp src/nano_layout.hpp $(NANO_
 # DeepSeek-V4.1-Flash's loader contract on the CPU: the real files (ds41_probe: their headers, the plan for the build's
 # cards) and their layouts, whole and broken (ds41_contract_test; it also holds src/model.hpp's ds41 names and
 # card_split.hpp's tables to the build)
-DS41_SRC := src/ds41_model.cpp src/ds41_model.hpp src/ds41_four_plus_four.hpp src/gguf_layout.hpp src/gguf.cpp src/gguf.hpp build/model build/ncard
+DS41_SRC := src/ds41_model.cpp src/ds41_model.hpp src/ds41_four_plus_four.hpp src/gguf_layout.hpp src/gguf.cpp src/gguf.hpp src/numa_arena.hpp src/iq_units.hpp src/xs_units.hpp src/quant_host.hpp build/model build/ncard
 bin/ds41_probe: tools/ds41_probe.cpp $(DS41_SRC)
 	mkdir -p bin && g++-14 -O2 -std=c++17 -Wall $(MODEL_DEFS) -DFNX_NCARD=$(FNX_NCARD) -o $@ tools/ds41_probe.cpp src/ds41_model.cpp src/gguf.cpp
 # ds41 WP9a: CUDA is linked only by the stage loader; contract tools remain CPU-only.

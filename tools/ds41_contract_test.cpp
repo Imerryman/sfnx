@@ -17,6 +17,7 @@
 #include "../src/ds41_load_options.hpp"
 #include "../src/ds41_prefill_plan.hpp"
 #include "../src/ds41_bulk_plan.hpp"
+#include "../src/ds41_iq_prices.hpp"
 #include "../src/ds41_busy.hpp"
 #include "../src/ds41_bulk_flow.hpp"
 #include "../src/ds41_crew.hpp"
@@ -2697,6 +2698,14 @@ void test_q2(const Layout& us, const Layout& me, const Layout& ds) {
             all += ours * NEXP, file += in_file * NEXP;
         }
     expect(file == 191138365440ull && double(all) < 1.005 * double(file), "all experts: " + std::to_string(all) + " bytes, " + std::to_string(file) + " in the file");
+    // What the CPU pool asks for a cold expert in a prompt's chunk: MXFP4's own prices stay, an i-quant's follow its bytes and its kinds
+    for (int l = 0; l < NL; ++l) {
+        const auto was = bulk_prices(BulkOption{}, 4096), same = iq_prices(was, mx.kinds_of(l), expert_bytes(mx, l)), c = iq_prices(was, p.kinds_of(l), expert_bytes(p, l));
+        expect(same.least_us == was.least_us && same.each_us == was.each_us && same.row_us == was.row_us, "MXFP4's prices");
+        expect(c.least_us == double(expert_bytes(p, l)) / 133e3 && c.each_us > 60 && c.each_us < 170 && c.row_us > 15 && c.row_us < 30 && c.copy_us == was.copy_us && c.cpu_share == was.cpu_share,
+               "layer " + std::to_string(l) + "'s prices: " + std::to_string(c.least_us) + ", " + std::to_string(c.each_us) + ", " + std::to_string(c.row_us));
+        expect(c.cpu_us(1) < 1.2 * 141 && c.cpu_us(50) > 6 * c.cpu_us(1), "one row, and fifty");
+    }
     // The dense matrices are on the cards what the MXFP4 file's are
     for (size_t k = 0; k < p.cards.size(); ++k)
         expect(p.cards[k].copied == mx.cards[k].copied && p.cards[k].head == mx.cards[k].head && p.cards[k].g0 == mx.cards[k].g0, "card " + std::to_string(k) + "'s dense matrices");
