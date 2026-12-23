@@ -322,6 +322,9 @@ void Session::read_prompt_(const std::vector<int>& prompt, GenStats& st, const s
     const auto [cps, root, shared] = read_stops(prompt, at, hints.keep, e_.read_to(), caching, rules);
     if (in_bulk && caching && at && !e_.read_to() && !prompt_checkpoint)   // (no stop for a boundary that near: read_stops)
         if (const size_t i = last_turn(prompt, turn_, at, body); i && i <= at + STOP_NEAR) checkpoint(live_, st);
+    // and none to come where the last read of this prompt was stopped right there, by its progress, before it took one
+    const bool keeps = at && (at == (size_t) std::max(0, hints.keep) || (prompt[at] == turn_ && !last_turn(prompt, turn_, at, body)));
+    if (caching && keeps && at < body && !e_.read_to() && (live_.ckpts.empty() || live_.ckpts.back()->tokens.size() < at)) checkpoint(live_, st);
     size_t pos = at;
     for (size_t end : cps) {
         if (end == body && end - pos <= (size_t) read_tail() && !(prompt_checkpoint && caching) &&   // (that one keeps the state behind all of the prompt)
