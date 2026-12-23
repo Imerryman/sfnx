@@ -285,6 +285,24 @@ class SlotLost(RuntimeError):
 # queue was its last occupant and is not to read on
 SLOT_GONE = object()
 
+# Sent into a stream of tokens (generator.send) by a reader that has enough and will go on from here with a prompt of its own. By then the engine is a window or
+# two further, and its lane holds what it wrote there: a stream out of a slot stops the engine and hands those tokens over before it ends, so that the next
+# prompt can have them and finds all of itself in the lane. Without them the lane was past the prompt by a token, and up to 28,000 were read again, 26 to 51 s.
+# Any other stream ends at once, as if it had been closed. Only an engine whose streams know the word says so (`hands_over`).
+ENOUGH = object()
+END = object()   # (what next() gives at a stream's end)
+
+
+def rest_of(stream):
+    """What a stream still has to give once its reader has enough."""
+    try:
+        t = stream.send(ENOUGH)
+        while True:
+            yield t
+            t = next(stream)
+    except StopIteration:
+        return
+
 
 class EngineStarting(RuntimeError):
     """The engine is (re)starting and has not said READY yet (#344): no context size to plan a request with - a 503,
@@ -583,6 +601,7 @@ class StrataEngine:
     (`temperature=F top_p=F top_k=N seed=N`, the engine's own spelling).  An absent temperature keeps the
     engine's default, which is greedy; `temperature=0` means the same thing, so it is not forwarded.
     """
+    hands_over = True                    # its streams know ENOUGH
     silence_s = ENGINE_SILENCE_S         # #481: main() sets the config's engine_silence_s (survives restart())
     silent_note = None                   # #481: why the server ended a silent engine (death_note says it)
     gpu_busy = None                      # #1317: () -> bool, "the GPU is working" (the telemetry's reading); a GPU at work is not frozen
@@ -1337,7 +1356,8 @@ class StrataEngine:
                         while pending:
                             t = pending.pop(0)
                             out.append(t)
-                            yield t
+                            if (yield t) is ENOUGH:
+                                return
                         if x is None:                       # a heartbeat (False: a token, flushed above)
                             give_way()
                             yield None
@@ -1345,7 +1365,8 @@ class StrataEngine:
                     while pending:
                         t = pending.pop(0)
                         out.append(t)
-                        yield t
+                        if (yield t) is ENOUGH:
+                            return
                     if self._yielded is not None and reserved is not None and self._yielded[0] == reserved:
                         slot, reserved = reserved, None     # gave way: the read goes on in that slot (below)
                     elif reserved is not None:              # it did not give way: the slot is free again
@@ -1454,7 +1475,8 @@ class StrataEngine:
                             while pending:
                                 t = pending.pop(0)
                                 out.append(t)
-                                yield t
+                                if (yield t) is ENOUGH:
+                                    return
                             if x is None:
                                 ask()
                                 note_progress()
@@ -1485,7 +1507,8 @@ class StrataEngine:
                     while pending:
                         t = pending.pop(0)
                         out.append(t)
-                        yield t
+                        if (yield t) is ENOUGH:
+                            return
                     if not cont and self._yielded is not None and self._yielded[0] == slot and not cancel.is_set():
                         continue                            # gave way: again once the shorter request is in
                     break
@@ -1524,7 +1547,10 @@ class StrataEngine:
                                 self._send(f"BSTOP {slot}")
                                 stop_sent = True
                             continue
-                        yield t
+                        if (yield t) is ENOUGH:             # what comes until the BDONE is handed over
+                            if not (stop_sent or going_solo):
+                                self._send(f"BSTOP {slot}")
+                            stop_sent, going_solo = True, False
                         if not going_solo and not stop_sent and self._may_go_solo(int(max_new) - len(out), solo_again,
                                                                                   embeddings):
                             self._send(f"BSTOP {slot}")         # alone now: on with the drafts (below)
@@ -1744,7 +1770,8 @@ class StrataEngine:
                     allow = silence
                     if cancel.is_set():
                         return
-                    yield int(line[2:])
+                    if (yield int(line[2:])) is ENOUGH:
+                        return
                 elif line.startswith("PP "):
                     f = line.split()
                     if len(f) >= 3 and f[1].isdigit() and f[2].isdigit():
@@ -3240,7 +3267,8 @@ class Service:
                             # generated; a client's idle timeout then ends the request.  Send the same keep-alive
                             # the engine's heartbeat sends when nothing has gone out for KEEPALIVE_S.
                             last_out = time.perf_counter()
-                            for t in gen:
+                            stream = gen
+                            while (t := next(stream, END)) is not END:
                                 if t is None:               # heartbeat while the engine is quiet
                                     last_print = self._progress(last_print, st=st)
                                     last_out = time.perf_counter()
@@ -3290,12 +3318,14 @@ class Service:
                                 if stops is not None and stops.hit is not None:
                                     finish = "stop"         # gen.close() below STOPs the engine, as for a stop token
                                     break
-                                if budget and parser.state == "reasoning":
+                                if budget and not wrap and parser.state == "reasoning":
                                     thought += 1
                                     # at a clean point: no tag held back, no character split across tokens
                                     if thought >= budget and not parser.buf and not detok.pending():
                                         wrap = True
-                                        break
+                                        if not getattr(self.engine, "hands_over", False):
+                                            break
+                                        stream = rest_of(gen)   # what the engine has written past here is in its lane
                                 if force:
                                     if any(ev.kind in ("tool_start", "tool_call") for ev in evs):
                                         force = None    # the model is writing a call of its own
@@ -3330,6 +3360,21 @@ class Service:
                             segment_done = getattr(self.engine, "last", None)
                             if segment_done is not None and segment_done is not segment_before:
                                 segments.append(dict(segment_done))
+                        if wrap and stops is not None and stops.hit is not None:
+                            wrap = False                        # a stop string among the last tokens: the reply ends there
+                        elif wrap and finish == "stop" and parser.state == "reasoning" and not parser.buf and not detok.pending():
+                            raw_ids.pop()                       # the model stopped in its thinking: closed and answered
+                            finish, literal = "length", None    # as if the budget had come first
+                        elif wrap and not cancel.is_set() and not repeated and max_new - n >= 1 \
+                                and (parser.state != "reasoning" or parser.buf or detok.pending()):
+                            # The last tokens ended the thinking themselves, or end inside a character or a tag: on from
+                            # there, and in the second case the next clean point closes it.
+                            wrap = False
+                            if parser.state == "content":
+                                budget = st["thinking_budget"] = None
+                            if not opens and finish != "stop":
+                                prompt = prompt + seg
+                                continue
                         if literal is not None and not cancel.is_set() and max_new - n - len(literal) >= 1:
                             literal_left -= 1
                             print("[sfnx] a stop token inside an open code span: the model quoted the marker; "

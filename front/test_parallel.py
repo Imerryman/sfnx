@@ -54,6 +54,8 @@ def continued(ids):        # (the whole reply, how much of it the prompt already
     if tag >= 0:
         c = chr(ids[tag + 4])
         R = list("".join(f"{c}{i:02d} " for i in range(40)).encode()) + [257]
+    elif bytes(x & 255 for x in ids).find(b"BRIEFLY") >= 0:     # (its thinking ends by itself, with the template's own mark)
+        R = list(b"hm, hm</think>ok, done.") + [257]
     else:
         R = list(b"ok, " + b"la " * 15 + b"done." if long_one else b"ok, done.") + [257]
     return R, max(k for k in range(len(R)) if k == 0 or ids[-k:] == R[:k])
@@ -76,6 +78,8 @@ def window():        # one batch window: every active slot one token
             fin = 'stop' if t == 257 else 'cancel' if b in stopped else 'length'
             stopped.discard(b)
             print(f"BDONE {b} {produced} {fin} 1.0 0 0 {produced}", flush=True)
+            if "--log-done" in args:
+                log.write(f"BDONE {b} {produced}\n"); log.flush()
             del active[b]
         else:
             active[b] = [left, max_new, produced]

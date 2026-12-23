@@ -12,6 +12,7 @@ import urllib.request
 from pathlib import Path
 from unittest import mock
 from front import test_parallel as tp
+from front.server import rest_of
 
 
 class ParallelServiceYield(tp.FakeEngineCase):
@@ -515,6 +516,49 @@ class ParallelServiceYield(tp.FakeEngineCase):
         t.join(60)
         self.assertEqual(res["r"]["choices"][0]["message"]["content"], "ok, done.")
         self.assertEqual(self.get("/metrics")["live"]["queued"], 0)
+
+
+class EnoughThinking(tp.FakeEngineCase):
+    """A request that reaches its thinking budget in a slot goes on with a prompt of its own. The engine is past the budget by then: the prompt has to have
+    what it wrote there, for the lane has it too, and a lane does not go back."""
+
+    def ask(self, text, budget):
+        body = {"messages": [{"role": "user", "content": text}], "max_tokens": 2000, "reasoning_effort": "high", "reasoning_budget_tokens": budget}
+        req = urllib.request.Request(self.base + "/v1/chat/completions", data=json.dumps(body).encode(), headers={"Content-Type": "application/json"})
+        with urllib.request.urlopen(req, timeout=60) as r:
+            return json.loads(r.read().decode())["choices"][0]["message"]
+
+    def test_the_next_prompt_has_all_that_the_lane_has(self):
+        self.start(2, more=["--nosolo", "--log-done"])
+        said = self.ask("LONGREPLY please", 10)
+        self.assertEqual(said["content"], "ok, " + "la " * 15 + "done.")
+        log = [x.split() for x in self.log.read_text().splitlines()]
+        prompts = [int(x[2]) for x in log if x[0] == "BGEN"]
+        written = next(int(x[2]) for x in log if x[0] == "BDONE")
+        wrap = len(self.svc.tok.encode(self.svc.profile.wrap_up, parse_special=True))
+        self.assertGreater(written, 10, log)                             # (else nothing is tested)
+        self.assertEqual(prompts, [prompts[0], prompts[0] + written + wrap], log)
+        self.assertTrue(said["reasoning_content"].startswith(("ok, " + "la " * 15)[:written]), said)
+        self.assertFalse(any(self.engine.slot_busy))
+
+    def test_thinking_that_ends_by_itself_at_the_budget(self):
+        """The tokens handed over begin the closing mark: no wrap-up into the middle of it."""
+        self.start(2, more=["--nosolo", "--log-done"])
+        said = self.ask("BRIEFLY please", 6)
+        self.assertEqual((said["reasoning_content"], said["content"]), ("hm, hm", "ok, done."))
+
+    def test_a_stream_told_that_it_is_enough(self):
+        """What it gives then is what its slot holds, but for the last token, which no window has taken in yet."""
+        self.start(2, more=["--nosolo"])
+        prompt, got = list(b"LONGREPLY and more"), []
+        stream = self.engine.generate(prompt, 60, {}, threading.Event())
+        while len(got) < 10:
+            if (t := next(stream)) is not None: got.append(t)
+        late = [t for t in rest_of(stream) if t is not None]
+        self.assertTrue(late)
+        self.assertLess(len(late), 6)
+        self.assertIn((prompt + got + late)[:-1], self.engine.slot_held)
+        self.assertFalse(any(self.engine.slot_busy))
 
 
 if __name__ == "__main__":
