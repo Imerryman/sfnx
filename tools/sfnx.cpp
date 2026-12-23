@@ -568,9 +568,10 @@ struct Server {
         for (int i = 1; i < a.batch; ++i) lane_for(i);
         if (a.batch > 1 && fnx::batch_drafts() != fnx::BatchDrafts::off)
             dec = std::make_unique<fnx::BatchDecoder>(e, a.K, a.lookup, EOS, fnx::batch_drafts());
+#if !FNX_DS41
         e.warm_graphs();
-#if FNX_DS41
-        vram_watch();
+#else
+        vram_watch(fnx::ds41::warm_then_measure(e).mib);
         const long reserve = fnx::ds41::reserve_option(), headroom = (long) fnx::env_int("FNX_DS41_HEADROOM_MIB", 1024);
         for (size_t c = 0; c < vram_low.size(); ++c)
             if (vram_low[c] < reserve)
@@ -583,8 +584,8 @@ struct Server {
     // The least memory each card had free so far, looked at after the load and as each request ends. K/V pages, rings and graphs are all there by
     // then, so it should stand still.
     std::vector<long> vram_low;
-    void vram_watch() {
-        const auto now = e.free_vram_mib();
+    void vram_watch() { vram_watch(e.free_vram_mib()); }
+    void vram_watch(const std::vector<long>& now) {
         const auto was = vram_low;
         if (was.empty()) vram_low = now;
         for (size_t c = 0; c < now.size(); ++c) vram_low[c] = std::min(vram_low[c], now[c]);

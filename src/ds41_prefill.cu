@@ -196,6 +196,7 @@ bool Engine::can_pair_prompt() const {
 
 bool Engine::reads_in_bulk() const { return bulk_ != nullptr; }
 bool Engine::bulk_reading() const { return bulk_ && bulk_->reading(); }
+Engine::VramLeft Engine::vram_left() const { return {free_vram_mib(), device_allocations + captures_solo + captures_batched + captures_draft}; }
 std::unique_lock<std::mutex> Engine::bulk_gate(int stage) const { return bulk_ ? std::unique_lock<std::mutex>(bulk_->gate(stage)) : std::unique_lock<std::mutex>{}; }
 int Engine::prompt_segment(size_t left) const {
     return can_pair_prompt() ? ds41::segment_rows(left, bulk_ ? m_.ds41_rt->bulk_now.least : 0, read_to() != 0) : 0;
