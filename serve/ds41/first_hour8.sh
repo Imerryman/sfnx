@@ -26,6 +26,7 @@
 #                                                          is there; MINUTES=
 #   first_hour8.sh poly BUILD8 CUT [VAR=...]               Polyglot runs with the served profile, POLY_RUNS="ds41-low:low:80" (polyglot_side.sh says what else), WORKERS=2, MINUTES=120 until no
 #                                                          new exercise begins
+#   first_hour8.sh soak BUILD8 CUT [VAR=...]               HOURS= (3) of mixed traffic with the served profile (soak.sh); it gives the cards up when somebody waits for them
 #   first_hour8.sh picks BUILD8 CUT                        the experts one and two agents and the captured sessions pick, for a better placement (20 min; its speed does not count)
 #
 # CARDS_N=6: the later steps (turns, arms, room with ROOM=positions, candidate, serve, poly) on the six cards of before, cut 27, the drafter on card 0.
@@ -181,6 +182,7 @@ case ${1:-} in
         SIDE="$here/relay.py" YIELD='' held "serve$N" "$2" "$((60 * ${MINUTES:-90} + 1500))" polyglot.sh "$3" "STEP_LIMIT=$((60 * ${MINUTES:-90} + 600))" "${how[@]}" "SET=${set:+$set }FNX_DS41_POOL_POSITIONS=$POOL" "${@:4}";;
     poly) profile "${FROM:-1024}"; : "${POLY_RUNS:?which runs: NAME:EFFORT:MOST or NAME:EFFORT::OTHER}"; export POLY_RUNS WORKERS=${WORKERS:-2} RESTARTS=${RESTARTS:-3} MINUTES=${MINUTES:-120}
         SIDE="$here/polyglot_side.sh" YIELD='' held "poly-$N" "$2" "$((60 * MINUTES + 2700))" polyglot.sh "$3" "STEP_LIMIT=$((60 * MINUTES + 1800))" FNX_DS41_ADMISSION_TIMING=1 "${how[@]}" "SET=${set:+$set }FNX_DS41_POOL_POSITIONS=$POOL" "${@:4}";;
+    soak) profile "${FROM:-1024}"; YIELD=1 held "soak$N" "$2" "$((3600 * ${HOURS:-3} + 1500))" soak.sh "$3" "HOURS=${HOURS:-3}" "${how[@]}" "SET=${set:+$set }FNX_DS41_POOL_POSITIONS=$POOL" "${@:4}";;
     placement) placement "${@:2}";;
     picks) profile "${FROM:-1024}"; held picks8 "$2" 2400 candidate.sh "${3:-22}" LABEL=picks "POOL=$POOL" "PHASES=open-a one-a open-b one-b two" FNX_DS41_ROUTE_LOG=/out/routes.txt "${clean[@]}" "${@:4}" \
             && bash "$here/squeeze_log.sh" "$(ls -td "$BASE"/runs/*-picks8 | head -1)/routes.txt";;
