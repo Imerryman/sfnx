@@ -66,18 +66,18 @@ def test_rules_rank_as_the_share_says(tmp_path):
     for share in (0.0, 1.0):
         W = D.windows([log(tmp_path / str(share), share)])
         c = D.curve(W[1::2]); a, b = D.COST["eight, one"]
-        value[share] = {rule: (lambda t, r: t / (a + b * r))(*D.play(W[::2], c, rule)) for rule in ("today", "best", "last", "drawn", "either")}
+        value[share] = {rule: (lambda t, r: t / (a + b * r))(*D.mean(D.play(W[::2], c, rule))) for rule in ("today", "best", "last", "drawn", "either")}
     assert value[1.0]["drawn"] > value[1.0]["last"] > value[1.0]["best"] >= value[1.0]["today"] * 0.99
     assert value[0.0]["either"] == pytest.approx(value[0.0]["best"], rel=0.02)
     # drawing wins above 0.6 and loses below: taking whichever stands more often beats both
     W = D.windows([log(tmp_path / "x", lambda said: 1.0 if said > 0.6 else -1.0)])
     c = D.curve(W[1::2])
-    v = {rule: (lambda t, r: t / (22.5 + 3.2 * r))(*D.play(W[::2], c, rule)) for rule in ("best", "drawn", "either")}
+    v = {rule: (lambda t, r: t / (22.5 + 3.2 * r))(*D.mean(D.play(W[::2], c, rule))) for rule in ("best", "drawn", "either")}
     assert v["either"] > max(v["best"], v["drawn"])
 
 
 def test_the_surer_of_the_two(tmp_path):
-    rate = lambda W, rule: (lambda t, r: t / (22.5 + 3.2 * r))(*D.play(W, None, rule))
+    rate = lambda W, rule: (lambda t, r: t / (22.5 + 3.2 * r))(*D.mean(D.play(W, None, rule)))
     same = D.windows([log(tmp_path / "a", 0.7)])   # q1 never above what is said: every draft drawn
     assert D.play(same, None, "surer") == D.play(same, None, "drawn")
     # a draw loses under 0.6, and there q1 is above what is said: the best token is taken

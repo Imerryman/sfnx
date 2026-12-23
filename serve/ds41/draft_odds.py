@@ -64,21 +64,37 @@ def offers(w, least=LEAST):
     return out
 
 
-def interval(W, heads, size=200, times=2000):
-    """95% of the shares that other stretches of the same kind would have given: stretches of up to `size` windows of one reply, drawn anew"""
-    parts, on = [], {}
-    for k, w in enumerate(W):
+def stretches(W, heads, size=200):
+    """each window's stretch: up to `size` windows of one reply. What is said of the text is as sure as these are many, not the windows"""
+    of, on, n = [], {}, 0
+    for k in range(len(W)):
         h = heads[k] if heads else {"lane": 0, "tokens": k}
         last = on.get(h["lane"])
-        if last is None or h["tokens"] < last[0] or last[2] == size: parts.append([0.0] * 4); last = [0, len(parts) - 1, 0]
-        for i, v in enumerate(total(offers(w))): parts[last[1]][i] += v
-        on[h["lane"]] = [h["tokens"], last[1], last[2] + 1]
-    r = random.Random(1); got = []
-    for _ in range(times):
-        n, said, best, drawn = (sum(c) for c in zip(*r.choices(parts, k=len(parts))))
-        if n: got.append(share(said / n, best / n, drawn / n))
-    got = sorted(g for g in got if g == g)
-    return (got[len(got) * 25 // 1000], got[len(got) * 975 // 1000], len(parts)) if len(parts) > 9 and got else None
+        if last is None or h["tokens"] < last[0] or last[2] == size: last = [0, n, 0]; n += 1
+        of.append(last[1]); on[h["lane"]] = [h["tokens"], last[1], last[2] + 1]
+    return of
+
+
+def summed(of, rows):
+    """rows of numbers, one a window, summed by stretch"""
+    out = [[0.0] * len(rows[0]) for _ in range(max(of) + 1)]
+    for s, row in zip(of, rows):
+        for i, v in enumerate(row): out[s][i] += v
+    return out
+
+
+def spread(parts, value, times=600):
+    """95% of what `value` says of the sums over other stretches of the same kind: as many as there are, drawn anew, the same ones at every call"""
+    if len(parts) < 10: return None
+    r = random.Random(1); got = sorted(v for v in (value([sum(c) for c in zip(*r.choices(parts, k=len(parts)))]) for _ in range(times)) if v == v)
+    return (got[len(got) * 25 // 1000], got[len(got) * 975 // 1000]) if got else None
+
+
+def interval(W, heads, size=200, times=600):
+    """the share's, and how many stretches it is from"""
+    parts = summed(stretches(W, heads, size), [total(offers(w)) for w in W])
+    sure = spread(parts, lambda s: share(s[1] / s[0], s[2] / s[0], s[3] / s[0]) if s[0] else float("nan"), times)
+    return sure and (*sure, len(parts))
 
 
 def total(rows):
@@ -118,8 +134,8 @@ def at(curve_, j, said, which):
 
 
 def play(W, know, rule, least=LEAST):
-    """expected tokens and rows a window by a rule. A place is offered by what is known before its draw: what is said, its number, the curves `know`"""
-    tokens = rows = 0.0
+    """each window's expected tokens and rows by a rule. A place is offered by what is known before its draw: what is said, its number, the curves `know`"""
+    out = []
     for w in W:
         p = kept = 1.0; n = 0; seen = 1.0   # kept: the chance that all before stand, by the rule's own reckoning; p: as it is
         if rule == "last":   # the best tokens, only the last of them drawn: the length by the best rate
@@ -127,12 +143,16 @@ def play(W, know, rule, least=LEAST):
             for j in range(len(w)): best = max(best, (sofar + r * s[j] - least * (j + 1), j + 1)); sofar += r * f[j]; r *= f[j]
             n = best[1]; t = 1.0; r = 1.0
             for j in range(n): r *= w[j]["best" if j < n - 1 else "drawn"]; t += r
-            tokens += t; rows += 1 + n; continue
+            out.append((t, 1 + n)); continue
+        if rule == "today":   # src/batch_plan.hpp: chances of 0.7 and more, of these as many as its own prices say
+            r = t = 1.0; best = (1 / 33.6, 0)
+            for j, x in enumerate(w):
+                if x["said"] < 0.7: break
+                r *= x["said"]; t += r; best = max(best, (t / (33.6 + 4.6 * (j + 1)), j + 1))
+            w = w[:best[1]]
         t = 1.0
         for j, x in enumerate(w):
-            if rule == "today":
-                if x["said"] < 0.7: break
-                stands = x["best"]
+            if rule == "today": stands = x["best"]
             elif rule == "best":
                 kept *= at(know, j, x["said"], 1)
                 if kept < least: break
@@ -150,8 +170,11 @@ def play(W, know, rule, least=LEAST):
                 if kept < least: break
                 stands = x["drawn"] if s > f else x["best"]
             p *= stands; t += p; n += 1
-        tokens += t; rows += 1 + n
-    return tokens / len(W), rows / len(W)
+        out.append((t, 1 + n))
+    return out
+
+
+def mean(played): return tuple(sum(c) / len(played) for c in zip(*played))
 
 
 def report(W, heads=()):
@@ -165,10 +188,10 @@ def report(W, heads=()):
     print("**By place**\n"); print(table(["place", "reached", "said", "best token stands", "drawn one would", "share"], [line(str(j + 1), [(p, x) for k, p, x in P if k == j]) for j in range(5)]))
     print("**By what is said**\n"); print(table(["said", "reached", "said", "best", "drawn", "share"], [line(f"{b / 10:.1f} to {b / 10 + .1:.1f}", [(p, x) for _, p, x in P if min(9, int(10 * x["said"])) == b]) for b in range(10)]))
     by = lambda lo, hi: [(p, x) for _, p, x in P if lo <= x["q1"] - x["said"] < hi]
-    mean = lambda rows: f"{100 * sum(p * x['q1'] for p, x in rows) / max(1e-9, sum(p for p, _ in rows)):.1f}%"
+    q1 = lambda rows: f"{100 * sum(p * x['q1'] for p, x in rows) / max(1e-9, sum(p for p, _ in rows)):.1f}%"
     edges = ((-2, -.2), (-.2, -.1), (-.1, 0), (0, .1), (.1, .2), (.2, 2))
     print("**By how much more probability the drafter gives its best token than it says a draw has** (q1 - said)\n")
-    print(table(["q1 - said", "reached", "said", "best", "drawn", "share", "q1"], [line(f"{max(lo, -1):+.1f} to {min(hi, 1):+.1f}", by(lo, hi)) + [mean(by(lo, hi))] for lo, hi in edges]))
+    print(table(["q1 - said", "reached", "said", "best", "drawn", "share", "q1"], [line(f"{max(lo, -1):+.1f} to {min(hi, 1):+.1f}", by(lo, hi)) + [q1(by(lo, hi))] for lo, hi in edges]))
     zone = lambda lo, hi: [(p, x) for _, p, x in P if lo <= x["said"] < hi]
     offered = [o for w in W for o in offers(w)]
     print("**Where it counts**\n"); print(table(["places", "reached", "said", "best", "drawn", "share"], [line("offered today (0.7 and more)", zone(.7, 2)), line("0.35 to 0.7", zone(.35, .7)), line("under 0.35", zone(0, .35)), line(f"offered by the product of {LEAST}", offered)]))
@@ -176,7 +199,7 @@ def report(W, heads=()):
     print("**A sharper or flatter draw, or one among a few** (what stands at the places reached)\n")
     print(table(["the drafter's temperature x 0.5", "0.7", "0.85", "1", "1.25", "1.6", "its two best", "four", "the model's own best token", "the drafter's second choice, as a row of its own"],
                 [[f"{100 * sum(p * x[c] for _, p, x in P) / n:.1f}%" for c in ("w0.5", "w0.7", "w0.85", "drawn", "w1.25", "w1.6", "two", "four", "p1", "second")]]))
-    a, b = W[::2], W[1::2]; ka, kb = curve(a), curve(b); base, played = {}, {}
+    a, b = W[::2], W[1::2]; ka, kb = curve(a), curve(b); base, played, of = {}, {}, stretches(W, heads)
     def one(half, know, rule, g):   # (the same for every price)
         key = (half is a, know is ka, rule, g)
         if key not in played: played[key] = play(half, know, rule, g)
@@ -187,12 +210,13 @@ def report(W, heads=()):
         cells = []
         for cost, (u, v) in COST.items():
             grid = (LEAST,) if rule in ("today", "drawn", "surer") else (.2, .25, .3, .35, .4)
-            rate = lambda tr: tr[0] / (u + v * tr[1])
+            rate = lambda played: (lambda t, r: t / (u + v * r))(*mean(played))
             ga = max(grid, key=lambda g: rate(one(b, kb, rule, g))); gb = max(grid, key=lambda g: rate(one(a, ka, rule, g)))   # (the price limit too from the other half)
-            x, y = one(a, kb, rule, ga), one(b, ka, rule, gb); mean = [(x[i] * len(a) + y[i] * len(b)) / len(W) for i in (0, 1)]
-            r = rate(mean); base.setdefault(cost, r); cells.append(f"{100 * (r / base[cost] - 1):+.1f}%")
-        rows.append([name, f"{mean[0]:.2f}, {mean[1] - 1:.2f}", *cells])
-    print("**What the rules would bring** (tokens a second against today's rule, where the windows of this log began)\n"); print(table(["rule", "tokens, drafts a window (eight, one)", *COST], rows))
+            it = [None] * len(W); it[::2], it[1::2] = one(a, kb, rule, ga), one(b, ka, rule, gb); now = base.setdefault(cost, it)
+            gain = lambda s: 100 * (s[0] / (u * s[4] + v * s[1]) * (u * s[4] + v * s[3]) / s[2] - 1); parts = summed(of, [(*x, *y, 1.0) for x, y in zip(it, now)])
+            sure = spread(parts, gain); cells.append(f"{gain([sum(c) for c in zip(*parts)]):+.1f}%" + (f" ({sure[0]:+.1f} to {sure[1]:+.1f})" if sure and it is not now else ""))
+        t, r = mean(it); rows.append([name, f"{t:.2f}, {r - 1:.2f}", *cells])
+    print("**What the rules would bring** (tokens a second against today's rule, where the windows of this log began; 95% intervals over its stretches of text)\n"); print(table(["rule", "tokens, drafts a window (eight, one)", *COST], rows))
     s = total(offered); win = share(s[1] / s[0], s[2] / s[0], s[3] / s[0])
     sure = interval(W, heads)
     print(f"**The share, over the places number 1 would offer: {win:.2f}" + (f" ({sure[0]:.2f} to {sure[1]:.2f}, 95%, from {sure[2]} stretches of text)" if sure else "") + ".** Under 0.3: stop; 0.3 to 0.5: number 2 first; above: number 1.")

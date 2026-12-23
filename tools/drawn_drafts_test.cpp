@@ -409,6 +409,11 @@ void session() {
             rounds += st.rounds, kept += st.drafts_accepted, offered += st.drafts_offered;
         }
         check(offered > 1000 && kept > 1000 && offered > kept, "the lone path drew drafts");
+        // Its law would be right as well if it judged a drawn draft as a certain one; only fewer would stand. So they have to stand as often as the decoder's, whose log says how often they should
+        const Ran one = batch({s0}, {{0}}, 200000, 0, 11);
+        const double here = (double) kept / (double) offered, there = (double) one.accepted / (double) one.offered;
+        std::printf("  %.4f of its drafts stood, %.4f of a lone lane's in the decoder\n", here, there);
+        check(std::abs(here - there) < 0.01, "the lone path keeps as many drafts as the decoder");
         j.verdict("alone, temperature " + std::to_string(s0.temperature).substr(0, 3));
     }
     toy::V = 24;
