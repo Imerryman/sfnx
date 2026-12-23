@@ -6,7 +6,7 @@
 //            so (err's bit 1), and they are over in the time one lost word takes and not in that of every word
 //   again    after a clear with every card: the bits there were before
 // The direct sums have their own such test (sum_direct_test), the selection's gather qsa_split_test. Exit 1 at the first
-// that is not so. At the full time for every word one exchange alone takes some 20 s: `lost_word_test 1` shows that too.
+// that is not so. At the full time for every word one exchange alone takes some 20 s, and N of them an hour: one is tried first.
 #include <cuda_runtime.h>
 
 #include <algorithm>
@@ -120,6 +120,8 @@ void test(Kind kind, int n) {
     const double well = run(kind, n, -1);
     const auto want = results(kind);
     double worst = 0;
+    clear();
+    if (const double s = run(kind, 1, 0); s > 8) throw std::runtime_error("card 0 out: one alone took " + std::to_string(s) + " s, " + std::to_string(n) + " are not tried");
     for (int out = 0; out < NCARD; out += NCARD - 1) {
         clear();
         const double s = run(kind, n, out);
