@@ -5,7 +5,8 @@
 // A STEP is a row-unit of each of eight rows: 64 bytes of A and what the kind keeps in R. A 32-bit lane is a row throughout: vector e (0 .. 7)
 // has values 4 e .. 4 e + 3 of the rows and meets these four activations in every lane, so a row's sum never leaves its lane.
 //
-// The grids come by vpgatherdd, eight entries in about 7 cycles on Broadwell (loads by index from general registers, three ways of them: 8 to 9).
+// The grids come by vpgatherdd. On Broadwell a step of IQ3_XXS took 10 to 16% longer with loads by index from general registers (three ways of
+// them), and gathers in runs of two or four, with no other work between them, were no faster.
 // IQ2's entries are kept as eight 4-bit codes, so that one gather brings two vectors, and a code takes its sign by xor (IQ2_CODE). IQ3's are
 // four bytes, and their signs go to the activations (vpsignb) or, from three rows on, to the weights once.
 //
