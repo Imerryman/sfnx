@@ -33,22 +33,27 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <csignal>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <functional>
+#include <future>
 #include <map>
 #include <mutex>
 #include <random>
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <unistd.h>
 #include <vector>
 
 namespace fnx {
-void ck(cudaError_t e, const char* what) {   // (engine_common.cu's: graph_capture.hpp calls it)
+static std::function<void(const char*)> at_step;   // a check's look into a recording, from the thread that records: after each step below has gone well
+void ck(cudaError_t e, const char* what) {   // (engine_common.cu's: GraphCapture has each of its steps checked by it, graph_capture.hpp)
     if (e != cudaSuccess) throw std::runtime_error(std::string(what) + ": " + cudaGetErrorString(e));
+    if (at_step) at_step(what);
 }
 }  // namespace fnx
 
@@ -323,26 +328,61 @@ void test_placement(int owner, int head) {
             cu(cudaMemcpy(&n, launches.p, sizeof n, cudaMemcpyDeviceToHost), "launches that ran");
             return n;
         };
-        {
-            K::DsBlockSource source(w, owner, 6, owner_stream);
+        std::mutex turn;
+        const auto shares_its_stream = [&](K::DsBlockSource& source) {
             source.attach_taps(owner, owner_stream);
-            std::mutex turn;
             source.exclusive([&] { return std::unique_lock<std::mutex>(turn); });
             const auto [to, bytes] = source.lane_state(5);
             cu(cudaMemcpy(to, direct.lane_state(5).first, bytes, cudaMemcpyDeviceToDevice), "a seeded lane");
+        };
+        const std::vector<fnx::BlockRequest> one{{5, 266, 0}};
+        // What a draft goes through that records its graph and installs it. Without room for the graph it ends after the second, and goes on without one.
+        const std::vector<std::string> recorded{"begin capture", "end capture", "instantiate", "graph destroy"};
+        struct Look {
+            explicit Look(std::function<void(const char*)> f) { fnx::at_step = std::move(f); }
+            ~Look() { fnx::at_step = nullptr; }
+        };
+        bool locked = false;
+        {
+            // For certain, whichever thread runs when: the recording stands still at each of its steps while another thread asks for the lock.
+            K::DsBlockSource source(w, owner, 6, owner_stream);
+            shares_its_stream(source);
+            const auto anybodys = [&] {
+                return std::async(std::launch::async, [&] { return std::unique_lock<std::mutex>(turn, std::try_to_lock).owns_lock(); }).get();
+            };
+            std::vector<std::string> steps;
+            size_t refused = 0;
+            const Look look([&](const char* step) { steps.push_back(step), refused += !anybodys(); });
+            check(anybodys(), "another thread gets the lock before a draft");
+            source.draft(one);
+            locked = check(!steps.empty() && refused == steps.size(), "another thread is refused the lock while a draft is recorded, from its beginning to its end");
+            check(steps == recorded, "that draft's graph is installed");
+            check(anybodys(), "another thread gets the lock after a draft");
+            steps.clear();
+            source.draft(one);
+            check(steps.empty(), "the next draft replays it");
+            source.record();   // (as at the load: those for the other numbers of lanes)
+            locked = check(steps.size() == 5 * recorded.size() && refused == recorded.size() + steps.size(), "nor does it get the lock while they are recorded ahead") && locked;
+        }
+        if (locked) {   // (without the lock two threads would launch into one recording, which CUDA does not survive)
+            // And as it happens: another thread launches all the time.
+            K::DsBlockSource source(w, owner, 6, owner_stream);
+            shares_its_stream(source);
             launches.put(std::vector<int>{0});
             cu(cudaDeviceSynchronize(), "the count's zero");
-            const std::vector<fnx::BlockRequest> one{{5, 266, 0}};
+            std::vector<std::string> steps;
+            const Look look([&](const char* step) { steps.push_back(step); });
             std::atomic<bool> stop{false};
-            std::atomic<int> launched{0}, refused{0};
+            std::atomic<int> launched{0}, error{cudaSuccess};   // error: what ended the other thread's launches
             std::string threw;
             {
                 std::thread other([&] {
-                    cudaSetDevice(owner);
-                    while (!stop) {
-                        std::lock_guard<std::mutex> one(turn);
+                    const auto fine = [&](cudaError_t e) { return e == cudaSuccess || (error = e, false); };
+                    for (bool on = fine(cudaSetDevice(owner)); on && !stop;) {
+                        std::lock_guard<std::mutex> mine(turn);
                         count_launch<<<1, 1, 0, owner_stream>>>(launches.p);
-                        cudaGetLastError() == cudaSuccess ? ++launched : ++refused;
+                        on = fine(cudaGetLastError());
+                        launched += on;
                     }
                 });
                 struct Joined {   // (whatever the draft throws, nobody leaves before the other thread has)
@@ -350,7 +390,7 @@ void test_placement(int owner, int head) {
                     std::thread& t;
                     ~Joined() { stop = true, t.join(); }
                 } joined{stop, other};
-                while (launched + refused < 200) std::this_thread::yield();
+                while (launched < 200 && error == cudaSuccess) std::this_thread::yield();
                 try {
                     source.draft(one);
                 } catch (const std::exception& e) {
@@ -358,7 +398,9 @@ void test_placement(int owner, int head) {
                 }
             }
             if (!threw.empty()) std::printf("  a draft beside another's launches threw: %s\n", threw.c_str());
-            check(threw.empty() && !refused, "a draft is recorded beside another's launches, and they go on");
+            if (error != cudaSuccess) std::printf("  another's launches ended: %s\n", cudaGetErrorString(cudaError_t(error.load())));
+            check(threw.empty() && error == cudaSuccess, "a draft is recorded beside another's launches, and they go on");
+            check(steps == recorded, "its graph is installed");
             const int before = ran();
             if (threw.empty()) source.draft(one), source.draft(one);
             const int after = ran();
@@ -1355,11 +1397,25 @@ void part3(const std::string& path, const K::DsparkW& gw, const P::Weights& w, C
                 total, prefix, total, wide);
 }
 
+// A CUDA call that never comes back would keep the cards from everybody: the process ends by itself then.
+void ends_within(unsigned seconds) {
+    std::signal(SIGALRM, [](int) {
+        static const char line[] = "FAIL: ds41_dspark_test has not ended in time, a CUDA call may be stuck\n";
+        const auto told = write(STDOUT_FILENO, line, sizeof line - 1);
+        (void) told;
+        _exit(1);
+    });
+    alarm(seconds);
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
+    std::setvbuf(stdout, nullptr, _IOLBF, 0);   // (a failed check's line is out before CUDA may crash)
+    const bool placement = argc == 4 && std::string(argv[1]) == "--placement";
+    ends_within(placement ? 120 : 3600);        // (the placement takes 4 s)
     try {
-        if (argc == 4 && std::string(argv[1]) == "--placement") {
+        if (placement) {
             test_placement(std::stoi(argv[2]), std::stoi(argv[3]));
             std::printf("ds41_dspark_test placement: %d checks, %d failed\n", checks, fails);
             return fails != 0;
