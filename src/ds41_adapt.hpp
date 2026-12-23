@@ -14,8 +14,8 @@
 // links and RAM from the window that runs, and the flip waits for them on the host.
 //
 // The window a flip comes before follows from the windows alone, never from how long a copy took: the same requests in the same order
-// get the same residency, and so the same tokens. It is the next one, or with another window still running, when neither stage has an
-// idle half, the one after.
+// get the same residency, and so the same tokens. (Two in flight have an order of their own: which of them ends first. Two runs of one
+// setting parted by that.) It is the next one, or with another window still running, when neither stage has an idle half, the one after.
 #pragma once
 
 #include "ds41_tier_admit.hpp"
