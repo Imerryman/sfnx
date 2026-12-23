@@ -351,6 +351,13 @@ struct IqArgs {
 };
 // a / b = a x iq_per(b) >> 20 for a < 2^20 / b: a job's rows have 16 x 72 units at most
 constexpr unsigned iq_per(int units) { return (1u << 20) / unsigned(units) + 1; }
+constexpr bool iq_per_divides() {
+    for (int units = 1; units <= 72; ++units)
+        for (int i = 0; i < 16 * units; ++i)
+            if (int(unsigned(i) * iq_per(units) >> 20) != i / units) return false;
+    return true;
+}
+static_assert(iq_per_divides(), "every unit of a job's rows, on every slice");
 
 // a block's start: its tables, the number of jobs and its own job in one trip. False: no job
 template <iq::Kind K, int V>
