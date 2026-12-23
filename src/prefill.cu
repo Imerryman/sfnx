@@ -601,6 +601,20 @@ int pf_sum_rows() {
     }();
     return n;
 }
+// FNX_PF_EVEN=N, FNX_PF_TAIL=N (0, the default: never): how a prompt is cut into passes (prompt_passes.hpp PassCut)
+size_t pf_cut_rows(const char* name) {
+    const long long v = env_int(name, 0);
+    if (v < 0 || v > 1 << 20) throw std::runtime_error(std::string(name) + ": 0 (never) or a number of rows, got " + std::to_string(v));
+    return (size_t) v;
+}
+size_t pf_even_rows() {
+    static const size_t n = pf_cut_rows("FNX_PF_EVEN");
+    return n;
+}
+size_t pf_tail_rows() {
+    static const size_t n = pf_cut_rows("FNX_PF_TAIL");
+    return n;
+}
 // the sum of x (C rows of N) over the cards on card g, one way round (each card's link is busy both ways already: it
 // sends to g + 1 while it takes from g - 1; measured, the other direction at once halves both)
 void pf_ring(Engine::Pf& p, int g, float* x, int C, const RingMoe* m, unsigned* err, cudaStream_t s) {
@@ -1084,8 +1098,11 @@ void Engine::prefill(const std::vector<int>& tokens, int after) {
         trim_pages();
         remote_post(PK_PAGES, {lane_pages(cur_)});
     };
+    PassCut cut;
+    cut.chunk = (size_t) pf_c_, cut.per_pass = K, cut.ramp = ramp, cut.group = MAXT, cut.even = pf_even_rows();
+    if (remote_next() && !staging) cut.tail = pf_tail_rows();   // each pass brings the experts in RAM again
     try {
-        prompt_passes(tokens, after, (size_t) pf_c_, K, ramp, steps);
+        prompt_passes(tokens, after, cut, steps);
     } catch (const std::exception& x) {
         if (remote_next()) remote_->chan.fail(std::string("the first stage's prompt read failed: ") + x.what());   // ds41 WP5b
         throw;

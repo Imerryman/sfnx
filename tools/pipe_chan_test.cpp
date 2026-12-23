@@ -7,7 +7,8 @@
 //   4. the other process taking a command and never answering: every wait of the engine's ends at the channel's limit; the
 //      other process gone (killed, its parent having reaped it or not): the waiter's exception says so;
 //   5. a stale pair: a process with another FNX_PIPE_ID does not attach;
-//   6. prompts read through Engine::prefill's own loop, windows and ended reads between their passes (read_prompts).
+//   6. how a prompt is cut into passes (cuts), and prompts read through Engine::prefill's own loop, windows and ended reads
+//      between their passes (read_prompts).
 // A step limit (alarm) turns a hang into a failure. Exit 0 when all pass.
 #include <signal.h>
 #include <sys/wait.h>
@@ -153,6 +154,56 @@ int child(const std::string& path, uint64_t id) {
     }
 }
 
+// pass_plan: the cuts as they are by default, and what FNX_PF_EVEN and FNX_PF_TAIL make of them
+void cuts() {
+    using Plan = std::vector<std::vector<int>>;
+    auto cut = [](size_t chunk, bool ramp, size_t even, size_t tail) { return PassCut{chunk, 2, ramp, even, 16, tail}; };
+    auto is = [&](size_t nt, const PassCut& c, const Plan& want, const char* what) {
+        const Plan got = pass_plan(nt, c);
+        std::string s;
+        for (const auto& p : got) {
+            s += " [";
+            for (const int n : p) s += " " + std::to_string(n);
+            s += " ]";
+        }
+        check(got == want, std::string(what) + ": " + std::to_string(nt) + " rows as" + s);
+    };
+    is(0, cut(4096, true, 1200, 3072), {}, "no rows, no pass");
+    is(20000, cut(4096, true, 0, 0), {{4096}, {4096, 4096}, {4096, 3616}}, "one chunk, then two a pass");
+    is(20000, cut(4096, false, 0, 0), {{4096, 4096}, {4096, 4096}, {3616}}, "two chunks a pass");
+    is(1199, cut(4096, true, 1200, 0), {{1199}}, "too short for two chunks");
+    is(1373, cut(4096, true, 1200, 0), {{688, 685}}, "a pass of one chunk in two");
+    is(12688, cut(4096, true, 1200, 0), {{2048, 2048}, {4096, 4096}, {400}}, "the last pass too short");
+    is(4396, cut(4096, false, 1200, 0), {{2208, 2188}}, "two chunks of one size");
+    is(4096, cut(4096, true, 0, 3072), {{2864}, {1232}}, "the last pass three tenths");
+    is(3071, cut(4096, true, 0, 3072), {{3071}}, "too short for a last pass of its own");
+    is(20000, cut(4096, true, 1200, 3072), {{2048, 2048}, {4096, 4096}, {2704, 2688}, {1168, 1152}}, "both");
+    std::mt19937 rng(3);
+    for (int k = 0; k < 20000; ++k) {
+        const size_t chunk = 16 * (1 + rng() % 256), nt = rng() % 3 ? rng() % (6 * chunk) : rng() % 64;
+        PassCut c{chunk, 1 + (int) (rng() % 4), rng() % 2 == 0, rng() % 2 ? rng() % (2 * chunk) : 0, 16, rng() % 2 ? rng() % (2 * chunk) : 0};
+        size_t left = nt, cap = c.ramp ? chunk : c.per_pass * chunk;
+        bool ok = true;
+        for (const auto& p : pass_plan(nt, c)) {
+            size_t rows = 0;
+            for (size_t j = 0; j < p.size(); ++j) {
+                ok = ok && p[j] > 0 && (size_t) p[j] <= chunk && (j + 1 == p.size() || p[j] % 16 == 0);
+                rows += (size_t) p[j];
+            }
+            ok = ok && rows > 0 && rows <= std::min(left, cap) && p.size() <= (size_t) c.per_pass;
+            // as many as fit, but for a tail's sake
+            ok = ok && (rows == std::min(left, cap) ||
+                        (c.tail && left >= c.tail && (rows == 16 || (rows * 10 + 160 > left * 7 && rows * 10 <= left * 7))));
+            ok = ok && (!c.even || rows < c.even || c.per_pass < 2 || rows <= 16 || (p.size() > 1 && p[0] - p.back() < 16 * (int) p.size()));
+            left -= std::min(left, rows), cap = std::min(c.per_pass * chunk, 2 * cap);
+        }
+        check(ok && left == 0, "a plan of " + std::to_string(nt) + " rows in chunks of " + std::to_string(chunk) + ", " + std::to_string(c.per_pass) + " a pass, even " +
+                                   std::to_string(c.even) + ", tail " + std::to_string(c.tail));
+        if (fails > 5) break;
+    }
+    std::printf("how prompts are cut into passes: 10 plans, 20000 drawn: %s\n", fails ? "FAIL" : "ok");
+}
+
 // Prompts read by Engine::prefill's own loop (prompt_passes) over the real channel. Here a pass "runs" by raising its chunks'
 // flags in the link, as the cards do once their rows are in it, and a lane that decodes beside the read has a window after
 // every chunk. What is checked, against the chunks that ran, counted there and not where they are told:
@@ -172,8 +223,9 @@ void read_prompts(const std::shared_ptr<PipeRemote>& r) {
         const PipeMsg out = r->wait(r->post(PK_WINDOW, w), PK_TOKENS, 5);
         check(out.w == w.w, "a window's answer");
     };
-    for (const bool late : {false, true})
-        for (const bool ramp : {false, true})
+    // as they are by default, and with even chunks and a last pass of its own
+    for (const PassCut& cut : {PassCut{8, 2, false}, PassCut{8, 2, true}, PassCut{8, 2, true, 6, 2, 12}})
+        for (const bool late : {false, true})
             for (const int rows : {1, 8, 11, 16, 43, 64})
                 for (const int stop : {0, 1, 2, 3}) {   // a report that ends the read: none, or the one after so many chunks
                     std::vector<int> prompt;
@@ -217,7 +269,7 @@ void read_prompts(const std::shared_ptr<PipeRemote>& r) {
                     };
                     bool ended = false;
                     try {
-                        prompt_passes(prompt, token + rows, 8, 2, ramp, f);
+                        prompt_passes(prompt, token + rows, cut, f);
                     } catch (const Ended&) {
                         ended = true;
                     }
@@ -235,7 +287,7 @@ void read_prompts(const std::shared_ptr<PipeRemote>& r) {
         {{{500, 501, 502, 503, 504, 505, 506, 507}, 508, 0, true}}, 90, [&](int) { return rows.data(); }, [&](int) { return last.data(); }, embed_two,
         [&](size_t) { ++drafts; });
     check(rows == was && last[0] == 508 && last[1] == 98 && drafts == 1, "an embedded chunk's rows for the draft layer");
-    std::printf("prompt reads: 96, %u chunks through the link, each pass told in its turn, a window after every chunk: %s\n", ran, fails ? "FAIL" : "ok");
+    std::printf("prompt reads: 144, %u chunks through the link, each pass told in its turn, a window after every chunk: %s\n", ran, fails ? "FAIL" : "ok");
 }
 
 pid_t spawn(const std::string& path, uint64_t id) {
@@ -249,6 +301,7 @@ pid_t spawn(const std::string& path, uint64_t id) {
 static int run() {
     alarm(240);   // the step limit: a hang is a failure
     const std::string path = "/dev/shm/pipe_chan_test." + std::to_string(getpid());
+    cuts();
     // ---- 1 and 2
     {
         auto r = std::make_shared<PipeRemote>();
