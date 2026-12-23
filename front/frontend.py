@@ -425,6 +425,8 @@ def _parts_of(content):
 # carries nothing this server can read - the same reason responses.py's _reasoning_text gives for another server's
 # encrypted_content.  A reply that has nothing else is counted (front/past_reasoning.py) and said once.
 ANTHROPIC_BLOCKS = ("text",) + IMAGE_PARTS + ("thinking", "tool_use", "tool_result", "redacted_thinking")
+# ... and a message of any role but the assistant's, which has no reasoning: such a block in it is left out like any other it cannot carry
+ANTHROPIC_ASKED = tuple(k for k in ANTHROPIC_BLOCKS if k not in ("thinking", "redacted_thinking"))
 
 
 def _check_parts(content, path: str, kinds):
@@ -871,7 +873,8 @@ def anthropic_to_messages(req: dict, think_unasked: bool = True, past: past_reas
         messages.append({"role": "system",
                          "content": pin_billing_stamp(_text_of(_check_parts(system, "system", TEXT_PARTS)))})
     for i, m in enumerate(_object_list(req.get("messages"), "messages")):
-        content = _check_parts(m.get("content"), f"messages[{i}].content", ANTHROPIC_BLOCKS)
+        kinds = ANTHROPIC_BLOCKS if m.get("role") == "assistant" else ANTHROPIC_ASKED
+        content = _check_parts(m.get("content"), f"messages[{i}].content", kinds)
         if isinstance(content, str):
             messages.append({"role": m["role"], "content": content})
             continue
@@ -882,6 +885,8 @@ def anthropic_to_messages(req: dict, think_unasked: bool = True, past: past_reas
         text, reasoning, calls, parts, unread = [], [], [], [], []
         for j, block in enumerate(content or []):
             kind = block.get("type")
+            if kind not in kinds:
+                continue
             if kind == "text":
                 text.append(block.get("text", ""))
                 parts.append(block)

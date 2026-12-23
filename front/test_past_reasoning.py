@@ -17,7 +17,7 @@ import urllib.request
 from pathlib import Path
 from unittest import mock
 
-from front.frontend import ChatTemplate
+from front.frontend import ChatTemplate, anthropic_to_messages
 from front.past_reasoning import SIGNATURE, client_name
 from front.server import ByteTokenizer, MockEngine, Service, load_tokenizer, serve
 
@@ -161,10 +161,6 @@ class Names(EveryModel):
                 with self.subTest(fields=fields):
                     self.assertEqual(self.chat(front, **fields), want)
 
-    def test_only_a_reply_has_reasoning(self):
-        for front in self.each():
-            self.assertEqual(front.prompt(CHAT, [{**ASKED, "reasoning": "WHY"}]), front.prompt(CHAT, [ASKED]))
-
     def test_a_reasoning_item_whose_content_is_a_string(self):
         call = {"type": "function_call", "call_id": "c1", "name": "f", "arguments": '{"a": 1}'}
         out = {"type": "function_call_output", "call_id": "c1", "output": "done"}
@@ -172,6 +168,47 @@ class Names(EveryModel):
             want = front.prompt(RESPONSES, [ASKED, {"type": "reasoning", "content": [{"type": "reasoning_text", "text": "WHY"}]}, call, out])
             self.assertIn("WHY", front.engine.tok.decode(want))
             self.assertEqual(front.prompt(RESPONSES, [ASKED, {"type": "reasoning", "summary": [], "content": "WHY"}, call, out]), want)
+
+
+class Roles(EveryModel):
+    """Only a reply has reasoning, and its reasoning is never its text."""
+
+    def test_nobody_elses_message_gets_any(self):
+        thinks, wants = {"type": "thinking", "thinking": "WHY", "signature": ""}, {"type": "text", "text": "asked"}
+        said = {"role": "assistant", "content": "Said."}
+        result = {"type": "tool_result", "tool_use_id": "c1", "content": [thinks, {"type": "text", "text": "done"}]}
+        call = {"role": "assistant", "content": [{"type": "tool_use", "id": "c1", "name": "f", "input": {"a": 1}}]}
+        for front in self.each():
+            plain = front.prompt(MESSAGES, [ASKED, said, ASKED])
+            cases = [(MESSAGES, [{"role": "user", "content": [thinks, wants]}, said, ASKED]), (MESSAGES, [ASKED, said, {"role": "user", "content": [wants, thinks, {"type": "redacted_thinking", "data": "WHY"}]}]),
+                     *((CHAT, [{**ASKED, name: "WHY"}, said, ASKED]) for name in ("reasoning_content", "reasoning", "thinking")),
+                     (CHAT, [{**ASKED, "reasoning_details": [{"type": "reasoning.text", "text": "WHY"}]}, said, ASKED]), (CHAT, [{"role": "user", "content": [thinks, wants]}, said, ASKED])]
+            for path, turns in cases:
+                with self.subTest(turns=turns):
+                    self.assertEqual(front.prompt(path, turns), plain)
+                    self.assertEqual(front.svc.request_records()[0]["past_reasoning"], {"replies": 1, "came": 0, "written": 0, "ours_without": 0})
+            self.assertNotIn("WHY", front.text(MESSAGES, [ASKED, call, {"role": "user", "content": [result]}]))
+            self.assertNotIn("WHY", front.text(CHAT, [ASKED, {"role": "assistant", "content": "", "tool_calls": CALLS}, {**RESULT, "reasoning_content": "WHY"}]))
+        messages, _, _ = anthropic_to_messages({"messages": [{"role": "user", "content": [thinks, wants]}, {"role": "user", "content": [thinks]}]})
+        self.assertEqual(messages, [{"role": "user", "content": "asked"}])       # (not even beside its text, where a template could find it)
+
+    def test_a_replys_reasoning_part_on_responses_is_reasoning(self):
+        part, text = {"type": "reasoning_text", "text": "WHY"}, {"type": "output_text", "text": "Said."}
+        for front in self.each():
+            want = front.prompt(RESPONSES, [ASKED, SplitReply.thought("WHY"), {"role": "assistant", "content": [text]}, ASKED])
+            self.assertIn("WHY", front.engine.tok.decode(want))
+            for content in ([part, text], [text, part]):
+                with self.subTest(content=content):
+                    self.assertEqual(front.prompt(RESPONSES, [ASKED, {"type": "message", "role": "assistant", "content": content}, ASKED]), want)
+
+    def test_on_responses_nobody_else_may_send_one(self):
+        part = {"type": "reasoning_text", "text": "WHY"}
+        call = {"type": "function_call", "call_id": "c1", "name": "f", "arguments": "{}"}
+        for items, param in (([{"role": "user", "content": [part]}], "input[0].content[0].type"), ([{"role": "developer", "content": [part]}, ASKED], "input[0].content[0].type"),
+                             ([ASKED, call, {"type": "function_call_output", "call_id": "c1", "output": [part]}], "input[2].output[0].type")):
+            with self.subTest(items=items):
+                status, raw, _ = self.fronts["deepseek"].post(RESPONSES, {"input": items})
+                self.assertEqual((status, json.loads(raw)["error"]["param"]), (400, param))
 
 
 class CutWhileThinking(EveryModel):

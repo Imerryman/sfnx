@@ -56,8 +56,9 @@ def new_id(prefix: str) -> str:
 
 
 # ------------------------------------------------------------------------------------------------ request -> chat
-def _content(content, param):
-    """A message's (or a tool output's) content -> the template's form: a string, or text and image parts."""
+def _content(content, param, thought: list | None = None):
+    """A message's (or a tool output's) content -> the template's form: a string, or text and image parts.  `thought`: a
+    reply's, which gets the text of its reasoning_text parts; they are no text of the message, and nobody else has any."""
     if content is None:
         return ""
     if isinstance(content, str):
@@ -72,8 +73,10 @@ def _content(content, param):
         if not isinstance(part, dict):
             raise ResponsesError("expected a content part object", f"{param}[{j}]")
         kind = part.get("type")
-        if kind in ("input_text", "output_text", "text", "summary_text", "reasoning_text"):
+        if kind in ("input_text", "output_text", "text", "summary_text"):
             parts.append({"type": "text", "text": part.get("text") or ""})
+        elif kind == "reasoning_text" and thought is not None:
+            thought.append(part.get("text") or "")
         elif kind == "refusal":
             parts.append({"type": "text", "text": part.get("refusal") or ""})
         elif kind in ("input_image", "image_url"):
@@ -163,10 +166,13 @@ def input_messages(req: dict, past: past_reasoning.Past | None = None) -> list[d
             role = item.get("role")
             if role not in ("user", "assistant", "system", "developer"):
                 raise ResponsesError(f"unknown message role {role!r}", param + ".role")
-            content = _content(item.get("content"), param + ".content")
+            thought = [] if role == "assistant" else None
+            content = _content(item.get("content"), param + ".content", thought)
             if role == "assistant":
                 turn()["content"] += content if isinstance(content, str) else "".join(
                     p.get("text", "") for p in content if p.get("type") == "text")
+                if any(thought):
+                    turn()["reasoning_content"] = turn().get("reasoning_content", "") + "".join(thought)
             else:
                 open_turn = None
                 messages.append({"role": "system" if role == "developer" else role, "content": content})
