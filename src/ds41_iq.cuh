@@ -537,7 +537,11 @@ __global__ void __launch_bounds__(IQ_THREADS, B) k_iq_gu(IqArgs a, int rows) {
         else if constexpr (CAP > 1) {
             if (jb.n == 2) iq_gu_rows_x<K, 2, V>(a, jb, m, rows, 0, iq_sm, part, xq, xe, xc);
             else if constexpr (CAP > 2)
-                for (int first = 0; first < jb.n; first += 4) iq_gu_rows_x<K, 4, V>(a, jb, m, rows, first, iq_sm, part, xq, xe, xc);
+                for (int first = 0; first < jb.n; first += 4) {   // four at a time, what is left by its own number
+                    if (jb.n - first == 1) iq_gu_rows_x<K, 1, V>(a, jb, m, rows, first, iq_sm, part, xq, xe, xc);
+                    else if (jb.n - first == 2) iq_gu_rows_x<K, 2, V>(a, jb, m, rows, first, iq_sm, part, xq, xe, xc);
+                    else iq_gu_rows_x<K, 4, V>(a, jb, m, rows, first, iq_sm, part, xq, xe, xc);
+                }
         }
         return;
     }
@@ -545,7 +549,11 @@ __global__ void __launch_bounds__(IQ_THREADS, B) k_iq_gu(IqArgs a, int rows) {
     else if constexpr (CAP > 1) {
         if (jb.n == 2) iq_gu_rows<K, 2, V>(a, jb, m, rows, 0, iq_sm, part);
         else if constexpr (CAP > 2)
-            for (int first = 0; first < jb.n; first += 4) iq_gu_rows<K, 4, V>(a, jb, m, rows, first, iq_sm, part);
+            for (int first = 0; first < jb.n; first += 4) {   // four at a time, what is left by its own number
+                if (jb.n - first == 1) iq_gu_rows<K, 1, V>(a, jb, m, rows, first, iq_sm, part);
+                else if (jb.n - first == 2) iq_gu_rows<K, 2, V>(a, jb, m, rows, first, iq_sm, part);
+                else iq_gu_rows<K, 4, V>(a, jb, m, rows, first, iq_sm, part);
+            }
     }
 }
 template <iq::Kind K, int V> constexpr size_t iq_gu_smem(int cap, bool x = false) {
@@ -698,7 +706,11 @@ __global__ void __launch_bounds__(IQ_THREADS, B) k_iq_dn(IqArgs a, int rows) {
     else if constexpr (CAP > 1) {
         if (jb.n == 2) iq_dn_rows<K, 2, V>(a, jb, m, rows, 0, iq_sm, h, part, soon);
         else if constexpr (CAP > 2)
-            for (int first = 0; first < jb.n; first += 4) iq_dn_rows<K, 4, V>(a, jb, m, rows, first, iq_sm, h, part, soon);
+            for (int first = 0; first < jb.n; first += 4) {
+                if (jb.n - first == 1) iq_dn_rows<K, 1, V>(a, jb, m, rows, first, iq_sm, h, part, soon);
+                else if (jb.n - first == 2) iq_dn_rows<K, 2, V>(a, jb, m, rows, first, iq_sm, h, part, soon);
+                else iq_dn_rows<K, 4, V>(a, jb, m, rows, first, iq_sm, h, part, soon);
+            }
     }
 }
 template <iq::Kind K, int V>
