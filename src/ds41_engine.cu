@@ -259,7 +259,8 @@ void layer_route(CardBuf& b,int l,int T,const ds41::Publish& pub){
     const bool pool=bool(b.runtime->cpu_tier);
     auto route_experts=[&]{
     // ds41 WP6b: only residents become GPU jobs; the lead publishes all cold picks.
-    ds41::route({fweight(b,base+"ffn_gate_inp.weight"),fweight(b,base+"exp_probs_b.bias"),p.expert_scale,pool?b.ec.slot_of+l*NEXP:nullptr},b.x,{b.lg,b.topi,b.topw,b.jobs,b.njobs,b.gmask,b.ncpu,b.counter},pool&&b.logical==b.runtime->plan.model.stages[p.cards[b.logical].stage].card0?&pub:nullptr,T,b.st);
+    const auto* narrow=b.router16?b.router16+size_t(l-p.stages[p.cards[b.logical].stage].lo)*NEXP*N:nullptr;
+    ds41::route({fweight(b,base+"ffn_gate_inp.weight"),fweight(b,base+"exp_probs_b.bias"),p.expert_scale,pool?b.ec.slot_of+l*NEXP:nullptr,narrow},b.x,{b.lg,b.topi,b.topw,b.jobs,b.njobs,b.gmask,b.ncpu,b.counter},pool&&b.logical==b.runtime->plan.model.stages[p.cards[b.logical].stage].card0?&pub:nullptr,T,b.st);
     if(pool)ds41::pool_record(b,l,T);
     };
     // ds41 WP6b: publish before shared work can occupy the SMs; overlap the CPU with both GPU experts.
@@ -354,6 +355,12 @@ void ds41_buffers(CardBuf& b,ds41::Runtime& rt,const Gguf& g,int k){
         q.q=dalloc<int8_t>(MAXT*in);q.d=dalloc<float>(MAXT*in/32);q.own=dalloc<float>(size_t(MAXT)*(ds41::EG_WIDTH/sp.ncard));
         q.share.card=k-sp.card0;q.share.count=sp.ncard;q.share.err=b.err;q.share.in=dalloc<unsigned long long>(ds41::engram_words(MAXT));
         ck(cudaEventCreate(&q.done),"ds41 Engram event");own_event(q.done);
+    }
+    if(flag("FNX_DS41_ROUTER16")){   // the window's routers from half the bytes, beside the F32 ones that the bulk read and the hints use
+        b.router16=dalloc<uint16_t>(size_t(sp.hi-sp.lo)*NEXP*N);auto* lost=dalloc<unsigned>(1);unsigned n=0;
+        for(int l=sp.lo;l<sp.hi;++l)ds41::narrow_router(fweight(b,"blk."+std::to_string(l)+".ffn_gate_inp.weight"),size_t(NEXP)*N,b.router16+size_t(l-sp.lo)*NEXP*N,lost,b.st);
+        ck(cudaStreamSynchronize(b.st),"ds41 routers");ck(cudaMemcpy(&n,lost,4,cudaMemcpyDeviceToHost),"ds41 routers");
+        if(n)throw std::runtime_error("FNX_DS41_ROUTER16=1: "+std::to_string(n)+" of the routers' values are not BF16");
     }
     card_lane(b,b.lanes[0]);
     b.ring.card=k-sp.card0;b.ring.count=sp.ncard;b.ring.err=b.err;b.ring.pitch=rows;

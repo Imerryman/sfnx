@@ -121,7 +121,10 @@ struct RouteW {
     const float* bias = nullptr;    // [NEXP]: exp_probs_b
     float scale = 1.5f;             // expert_weights_scale
     const int* slot_of = nullptr;   // [NEXP]: this layer's VRAM slots (ExpertCache::slot_of + layer * NEXP); null: all in VRAM
+    const uint16_t* W16 = nullptr;  // W's values by their high halves, when that is all of them (narrow_router): read in W's place, the same bits
 };
+// W of n values as BF16 into to; adds to *lost the values that are none. V4.1 Flash's routers (7.9 MB each) are BF16 throughout
+void narrow_router(const float* W, size_t n, uint16_t* to, unsigned* lost, cudaStream_t st);
 struct RouteOut {
     float* logits = nullptr;   // [T][NEXP]
     int* topi = nullptr;       // [T][TOPK]

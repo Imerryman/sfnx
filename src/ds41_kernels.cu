@@ -12,6 +12,7 @@
 #include <mutex>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 #include <vector>
 
 #include "common.cuh"
@@ -413,7 +414,7 @@ template <int NE, int TK> struct RtShape {
 static_assert(TMAX % JOB_ROWS == 0, "an expert's picks in whole jobs");
 
 struct RouteArgs {
-    const float* W;
+    const void* W;       // F32, or BF16 (k_route's HALF)
     const float* x;
     const float* bias;
     float scale;
@@ -590,6 +591,12 @@ __device__ void route_block(const RouteArgs& a) {
     if (tid == 0) *a.counter = 0u;
 }
 
+__global__ void k_narrow(const unsigned* W, size_t n, uint16_t* to, unsigned* lost) {
+    unsigned bad = 0;
+    for (size_t e = (size_t) blockIdx.x * blockDim.x + threadIdx.x; e < n; e += (size_t) gridDim.x * blockDim.x) to[e] = (uint16_t) (W[e] >> 16), bad += (W[e] & 0xffffu) != 0;
+    if (bad) atomicAdd(lost, bad);
+}
+
 struct FetchArgs {
     unsigned* dst[FETCHES];
     const unsigned* host[FETCHES];
@@ -617,15 +624,20 @@ __global__ void k_top_experts(const float* logits, const float* bias, float scal
     for (int k = 0; k < TOPK; ++k) topi[t * TOPK + k] = ids[k], topw[t * TOPK + k] = __fdiv_rn(sv[k], sum) * scale;
 }
 
-// this block's RT_ROWS rows of the logits: W . x, for T rows; ratio: x's columns scaled first, or null
-template <int NE>
-__device__ __forceinline__ void route_logits(const float* W, const float* x, const float* ratio, int T, float* logits) {
+// four columns of a weight row, as they are or by the high halves of their values
+__device__ __forceinline__ float4 weights4(const float4& v) { return v; }
+__device__ __forceinline__ float4 weights4(const uint2& v) {
+    return make_float4(__uint_as_float(v.x << 16), __uint_as_float(v.x & 0xffff0000u), __uint_as_float(v.y << 16), __uint_as_float(v.y & 0xffff0000u));
+}
+// this block's RT_ROWS rows of the logits: W . x, for T rows; ratio: x's columns scaled first, or null. Q: float4, or uint2 for W as BF16
+template <int NE, class Q = float4>
+__device__ __forceinline__ void route_logits(const void* W, const float* x, const float* ratio, int T, float* logits) {
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, rw = warp / RT_WPR, hf = warp % RT_WPR;
     __shared__ float rsum[TMAX][RT_THREADS / 32];
     {
         const int row = blockIdx.x * RT_ROWS + rw;
-        const float4* w4 = reinterpret_cast<const float4*>(W + (size_t) row * N) + hf * RT_NC * 32;
-        float4 wv[RT_NC];
+        const Q* w4 = static_cast<const Q*>(W) + (size_t) row * (N / 4) + hf * RT_NC * 32;
+        Q wv[RT_NC];
 #pragma unroll
         for (int i = 0; i < RT_NC; ++i) wv[i] = __ldg(w4 + i * 32 + lane);
         // two rows at a time (their loads side by side); a row's sum in the same order whichever it is paired with
@@ -643,8 +655,9 @@ __device__ __forceinline__ void route_logits(const float* W, const float* x, con
                     b.x *= q4.x, b.y *= q4.y, b.z *= q4.z, b.w *= q4.w;
                     d.x *= q4.x, d.y *= q4.y, d.z *= q4.z, d.w *= q4.w;
                 }
-                p += wv[i].x * b.x + wv[i].y * b.y + wv[i].z * b.z + wv[i].w * b.w;
-                q += wv[i].x * d.x + wv[i].y * d.y + wv[i].z * d.z + wv[i].w * d.w;
+                const float4 w = weights4(wv[i]);
+                p += w.x * b.x + w.y * b.y + w.z * b.z + w.w * b.w;
+                q += w.x * d.x + w.y * d.y + w.z * d.z + w.w * d.w;
             }
             p = wsum(p);
             q = wsum(q);
@@ -661,7 +674,7 @@ __device__ __forceinline__ void route_logits(const float* W, const float* x, con
     }
 }
 
-template <int NE, int TK>
+template <int NE, int TK, bool HALF = false>
 __global__ void __launch_bounds__(RT_THREADS) k_route(RouteArgs a) {
     const int tid = threadIdx.x, T = a.T;
     // the request's q8_1 rows of x: this block's share of them into the call's slot (whether or not a cold expert
@@ -674,7 +687,7 @@ __global__ void __launch_bounds__(RT_THREADS) k_route(RouteArgs a) {
         const int i0 = (int) ((long long) n16 * blockIdx.x / gridDim.x), i1 = (int) ((long long) n16 * (blockIdx.x + 1) / gridDim.x);
         for (int i = i0 + tid; i < i1; i += RT_THREADS) dst[i] = a.xq[i], wrote = true;
     }
-    route_logits<NE>(a.W, a.x, nullptr, T, a.logits);
+    route_logits<NE, std::conditional_t<HALF, uint2, float4>>(a.W, a.x, nullptr, T, a.logits);
     __shared__ bool last;
     if (wrote) __threadfence_system();
     else __threadfence();
@@ -1173,8 +1186,8 @@ void route(const RouteW& w, const float* x, const RouteOut& o, const Publish* pu
     need_rows(T, "route");
     need((nexp == NEXP && topk == TOPK) || (nexp == DS_NEXP && topk == DS_TOPK),
          "route: " + std::to_string(nexp) + " experts, top " + std::to_string(topk) + " (compiled: the trunk's 384 / 6, DSpark's 128 / 3)");
-    need(w.W && w.bias && x && o.logits && o.topi && o.topw && o.jobs && o.njobs && o.gmask && o.ncpu && o.counter, "route: its arguments");
-    RouteArgs a{w.W, x, w.bias, w.scale, w.slot_of, o.logits, o.topi, o.topw, o.jobs, o.njobs, o.gmask, o.ncpu, o.counter,
+    need((w.W || w.W16) && w.bias && x && o.logits && o.topi && o.topw && o.jobs && o.njobs && o.gmask && o.ncpu && o.counter, "route: its arguments");
+    RouteArgs a{w.W16 ? (const void*) w.W16 : w.W, x, w.bias, w.scale, w.slot_of, o.logits, o.topi, o.topw, o.jobs, o.njobs, o.gmask, o.ncpu, o.counter,
                 nullptr, cpu::MbLayout{}, nullptr, nullptr, 0, 0, T};
     if (pub) {
         const cpu::MbLayout& L = pub->L;
@@ -1192,9 +1205,16 @@ void route(const RouteW& w, const float* x, const RouteOut& o, const Publish* pu
         a.call = pub->call;
         a.layer = pub->layer;
     }
-    if (nexp == NEXP) k_route<NEXP, TOPK><<<RtShape<NEXP, TOPK>::BLOCKS, RT_THREADS, 0, st>>>(a);
-    else k_route<DS_NEXP, DS_TOPK><<<RtShape<DS_NEXP, DS_TOPK>::BLOCKS, RT_THREADS, 0, st>>>(a);
+    need(nexp == NEXP || !w.W16, "route: DSpark's routers as F32");
+    if (nexp != NEXP) k_route<DS_NEXP, DS_TOPK><<<RtShape<DS_NEXP, DS_TOPK>::BLOCKS, RT_THREADS, 0, st>>>(a);
+    else if (w.W16) k_route<NEXP, TOPK, true><<<RtShape<NEXP, TOPK>::BLOCKS, RT_THREADS, 0, st>>>(a);
+    else k_route<NEXP, TOPK><<<RtShape<NEXP, TOPK>::BLOCKS, RT_THREADS, 0, st>>>(a);
     ck("route");
+}
+void narrow_router(const float* W, size_t n, uint16_t* to, unsigned* lost, cudaStream_t st) {
+    need(W && n && to && lost, "narrow_router: its arguments");
+    k_narrow<<<(int) std::min<size_t>(1280, (n + 255) / 256), 256, 0, st>>>(reinterpret_cast<const unsigned*>(W), n, to, lost);
+    ck("narrow_router");
 }
 
 void fetch(const Fetch* what, int n, cudaStream_t st) {
