@@ -233,9 +233,11 @@ double layer_us(Cards& c, int T, bool now, const Mailbox& box) {
 }
 // ---- requests taken by a host thread the moment their number shows: each has other rows, and every byte of them has to be there. The host wipes what it took and answers, so the card
 // goes on: layers one after the other, as in a window, with their sums and the answer added on each card's own columns. All experts are cold: no request without entries
+// What a layer adds to the streams is turned by a number of its own. (The same direction every time, only more or less of it, and after some thousand layers the row, which is normalized
+// and rounded to eight bits, no longer changed: 86 of 6,000 were the layer's before, on the card itself.)
 __global__ void k_stir(const float* from, float* y, int n, const int* ctl, int l) {
-    const float by = 1.f + float((ctl[1] * 4 + l) % 97) / 97.f;
-    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += gridDim.x * blockDim.x) y[i] = from[i] * by;
+    const int by = int((unsigned(ctl[1]) * 4u + unsigned(l)) * 2654435761u >> 8) % n;
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += gridDim.x * blockDim.x) y[i] = from[(i + by) % n];
 }
 __global__ void k_next(unsigned* tag, int* ctl) { if (!threadIdx.x) ++*tag, ++ctl[1]; }
 unsigned long long weigh(unsigned w, int i) { return (unsigned long long) w * (2u * unsigned(i) + 1u); }
@@ -305,12 +307,14 @@ void live(Cards& c, int T, unsigned& tag) {
     const double us = 1e6 * std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count() / REQUESTS;
     ck(cudaSetDevice(0));
     const auto card = seen->get(size_t(REQUESTS));
+    // off: the rows that the host took against the card's own, each request's. An early look finds zeros in the slot, which the host left there after the last request in it, or some of them
+    // still: the card's own rows against its own of the layer before. None of what the host took is in this: rows that are the same twice could not tell an old one
     int off = 0, still = 0;
     for (size_t i = 0; i < card.size(); ++i) off += card[i] != took[i], still += i && card[i] == card[i - 1];
     each(c, [&](Card& b, int k) { if (const unsigned e = b.err.get(1)[0]) wrong += (wrong.empty() ? "" : "; ") + std::string("card ") + std::to_string(k) + ": error bits " + std::to_string(e); });
     ++checks;
     if (!wrong.empty() || off || still) throw std::runtime_error("T=" + std::to_string(T) + ", requests as their number shows: " + (wrong.empty() ? "" : wrong + "; ") + std::to_string(off) + " of " + std::to_string(REQUESTS) +
-                                                                " had other rows than the card's, " + std::to_string(still) + " the rows of the one before");
+                                                                " were taken with other rows than the card's; on the card " + std::to_string(still) + " layers made the row of the layer before again, which this test could not tell from an old one");
     std::printf("  %d cards, T=%-2d: %d requests taken as their number showed, each whole; %.0f us a layer with the host's answer\n", int(c.size()), T, REQUESTS, us);
     tag = first + unsigned(WINDOWS);
 }
