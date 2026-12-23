@@ -35,33 +35,41 @@ def count(s):
     return memo[s]
 
 
-# --- the exercises: when each was open, and what is in its folder
-begun, done = defaultdict(list), {r["ex"]: r for r in rows(P / f"{run}.done.jsonl")}
-for b in rows(P / f"{run}.begun.jsonl"): begun[b["ex"]].append(b["at"])
-order = [l.strip() for l in open(P / "order.txt") if l.strip()]
-span = {ex: (begun[ex][-1], done[ex]["at"] if ex in done else time.time()) for ex in begun}   # its counted attempt
+# --- the exercises: every attempt at one, in this run and in others of the same folder (a client can have been switched while the server ran on), and what is in its folder
+done, order = {r["ex"]: r for r in rows(P / f"{run}.done.jsonl")}, [l.strip() for l in open(P / "order.txt") if l.strip()]
+clients = sorted(json.loads(text(f))["client_since"] for p in parts for f in (p / "rec").glob("settings*.json"))   # when a client began: whatever the one before had open ended there
+attempts = []
+for f in P.glob("*.begun.jsonl"):
+    name = f.name[:-len(".begun.jsonl")]
+    fin, mine = {r["ex"]: r["at"] for r in rows(P / f"{name}.done.jsonl")}, rows(f)
+    for i, b in enumerate(mine):
+        again = next((x["at"] for x in mine[i + 1:] if x["ex"] == b["ex"]), None)
+        last = again is None and b["ex"] in fin
+        attempts.append(dict(run=name, ex=b["ex"], a=b["at"], b=fin[b["ex"]] if last else min([c for c in clients if c > b["at"]] + [again or time.time()]), last=last))
+span = {x["ex"]: (x["a"], x["b"]) for x in attempts if x["run"] == run and (x["last"] or x["ex"] not in done)}
 
 
-def folder(ex): return P / run / ex.split("/")[0] / "exercises/practice" / ex.split("/")[1]
+def folder(ex, of=run): return P / of / ex.split("/")[0] / "exercises/practice" / ex.split("/")[1]
 
 
-def words(ex):   # what only its requests say: runs of six words of its instructions and of its files
-    d, w = folder(ex), []
+def words(ex, of):   # what only its requests say: runs of six words of its instructions and of its files
+    d, w = folder(ex, of), []
     for f in [*d.glob(".docs/*.md"), *(p for p in d.rglob("*") if p.is_file() and p.suffix in (".py", ".rs", ".go", ".js", ".java", ".cpp", ".h") and p.stat().st_size < 60000 and "node_modules" not in p.parts)]:
         x = re.findall(r"\w+", text(f)); w += [" ".join(x[i:i + 6]) for i in range(0, len(x) - 6, 3)]
     return set(w)
 
 
-own = {ex: words(ex) for ex in span}
+own = {(x["run"], x["ex"]): None for x in attempts}
 
 
-def whose(at, body):
-    open_ = [ex for ex, (a, b) in span.items() if a - 1 <= at <= b + 1]
+def whose(at, body):   # the attempt a request belongs to: by its time, and by its words where several were open
+    open_ = [x for x in attempts if x["a"] - 1 <= at <= x["b"] + 1]
     if len(open_) < 2: return open_[0] if open_ else None
     x = re.findall(r"\w+", body); said = {" ".join(x[i:i + 6]) for i in range(len(x) - 6)}
-    score = {ex: len(own[ex] & said) for ex in open_}
-    best = max(score, key=score.get)
-    return best if score[best] > 0 else None
+    for o in open_:
+        if own[k := (o["run"], o["ex"])] is None: own[k] = words(o["ex"], o["run"])
+    score = [len(own[o["run"], o["ex"]] & said) for o in open_]
+    return open_[score.index(max(score))] if max(score) else None
 
 
 def kind(messages):   # what Aider asks for
@@ -127,8 +135,9 @@ for part in parts:
         except ValueError: body = {}   # (cut off at 65,536 characters)
         messages = body.get("messages") or []
         raw, at = x.get("input") or "", r["started_at"]
-        ex = whose(at + 1, raw) if messages or raw else None
-        if ex is None or r["state"] == "disconnected" and not messages[1:]: continue   # not Aider's
+        it = whose(at + 1, raw) if raw else None
+        if it is None or it["run"] != run or r["state"] == "disconnected" and not messages[1:]: continue   # not Aider's, or another run's
+        ex = it["ex"]
         n, answer = e.get("output_tokens"), count(x.get("output") or "")
         thought = None if n is None else max(0, n - answer - (1 if x.get("reasoning") else 0))
         steps = [(t, g) for t, s, g in live.get(e.get("id")) or [] if s == "decoding"] if at > since else []
@@ -136,7 +145,7 @@ for part in parts:
         for t, g in steps:
             if last and g > last[1]: pauses.append(t - last[0])
             if not last or g > last[1]: last = (t, g)
-        d = dict(run=run, part=part.name, id=r["id"], ex=ex, kind=kind(messages) if messages else "summary" if "summarize this partial conversation" in raw[:4000] else None, start=round(at, 2), end=r1(r.get("finished_at"), 2), queue_s=r1(r.get("queue_s"), 2),
+        d = dict(run=run, part=part.name, id=r["id"], ex=ex, broken_off=not it["last"] and ex in done, kind=kind(messages) if messages else "summary" if "summarize this partial conversation" in raw[:4000] else None, start=round(at, 2), end=r1(r.get("finished_at"), 2), queue_s=r1(r.get("queue_s"), 2),
                  prompt=e.get("prompt_tokens"), held=e.get("reused"), read=None if e.get("prompt_tokens") is None else e["prompt_tokens"] - (e.get("reused") or 0), read_s=r1((e.get("prompt_ms") or 0) / 1000, 2),
                  first_word_s=r1(r.get("first_token_s"), 2), tokens=n, thinking=thought, answer=None if n is None else n - thought, thinking_cut=thought is not None and thought >= 24570,
                  drafts=e.get("drafts_offered"), kept=e.get("drafts_accepted"), decode_s=r1((e.get("decode_ms") or 0) / 1000, 2), tok_s=e.get("decode_tok_s"), finish=e.get("finish") or r["state"],
@@ -196,8 +205,7 @@ intervals = [i for i in intervals if i["end"] > lo and i["start"] < hi]   # (two
 requests.sort(key=lambda r: r["start"])
 by = defaultdict(list)
 for r in requests:
-    if r["start"] >= span[r["ex"]][0] - 1: by[r["ex"]].append(r)   # (an attempt that was broken off is not the exercise's)
-    else: r["broken_off"] = True
+    if not r["broken_off"]: by[r["ex"]].append(r)   # (an attempt that was broken off is not the exercise's)
 for ex, rs in by.items():
     second, before, mine, sent = False, [], [r for r in rs if r["kind"] != "summary"], asked(ex)
     if any(r["kind"] is None for r in mine) and len(mine) <= len(sent):   # (an open exercise's history can be ahead by one)

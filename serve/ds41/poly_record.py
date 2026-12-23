@@ -135,7 +135,7 @@ def settings(out, poly):
                          test_cpus=os.environ.get("POLY_CPUS", "35,71"), workers=os.environ.get("WORKERS"), runs=os.environ.get("POLY_RUNS", "ds41:high:"), model_settings=read(poly / "model-settings.yml")),
              exercises=dict(count=len(orders), order_sha256=say("sha256sum", str(poly / "order.txt")).split(" ")[0], order=orders),
              box=dict(cards=[c for c in cards if "V100" in c["name"]], cpu=re.search(r"model name\s*: (.*)", read("/proc/cpuinfo"))[1], threads=os.cpu_count(), ram_mib=int(re.search(r"MemTotal:\s+(\d+)", read("/proc/meminfo"))[1]) >> 10,
-                      kernel=os.uname().release, docker=say("docker", "version", "-f", "{{.Server.Version}}"), engine_image=say("docker", "inspect", "-f", "{{.Id}}", "sfnx-run:cuda12.9.1")), written=time.strftime("%F %T", time.gmtime()))
+                      kernel=os.uname().release, docker=say("docker", "version", "-f", "{{.Server.Version}}"), engine_image=say("docker", "inspect", "-f", "{{.Id}}", "sfnx-run:cuda12.9.1")), client_since=round(time.time(), 1), written=time.strftime("%F %T", time.gmtime()))
     (out / "rec").mkdir(exist_ok=True)
     (out / "rec/settings.json").write_text(json.dumps(r, indent=1).replace(str(Path.home()), "~"))
 
