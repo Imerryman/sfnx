@@ -4,7 +4,8 @@
     speed.py llama URL IDS.json OUT_DIR [--record FILE]    against llama-server; with --record the same prompts again, picks recorded, answers to their end
     speed.py maya IDS.json OUT_DIR -- COMMAND ...          against maya-nemochonk --serve on its stdin and stdout; the same prompts again, to their end
 
-Both engines get the same ids, greedy. Maya drafts only while it serves one conversation, so there the pair runs one after the other. A line per answer goes to OUT_DIR/results.jsonl as it ends. Only the standard library is used."""
+Both engines get the same ids, greedy. Maya drafts only while it serves one conversation, so there the pair runs one after the other. A line per
+answer goes to OUT_DIR/results.jsonl as it ends. Only the standard library is used."""
 import json, subprocess, sys, threading, time, urllib.error, urllib.request
 from pathlib import Path
 
@@ -36,7 +37,7 @@ def ids(url, prompts, out):
     P, I = json.loads(Path(prompts).read_text()), {}
     for n in (*ALONE, *PAIR, READ):
         text = post(url, "/apply-template", {k: P[n][k] for k in ("messages", "tools") if k in P[n]}, 60)["prompt"]
-        I[n] = post(url, "/tokenize", dict(content=text, add_special=False, parse_special=True), 60)["tokens"]
+        I[n] = post(url, "/tokenize", dict(content=text, add_special=True, parse_special=True), 60)["tokens"]   # the server leaves <s> to the tokenizer
         print(n, len(I[n]), "tokens, starts", I[n][:4], "ends", I[n][-4:])
         assert I[n][0] == 1 and I[n].count(1) == 1, "one beginning-of-text token, from the template"
     Path(out).write_text(json.dumps(I))

@@ -31,6 +31,19 @@ def read(path):
             assert c == len(out[-1][3]), f"layer {a}: {c} rows of picks for {len(out[-1][3])} rows"
             out[-1][4][a] = p
         else: raise SystemExit(f"{path}: not a record at byte {at - 16}")
+    whole = max((len(u[4]) for u in out if not u[0]), default=0)
+    if out and out[-1][1] and not out[-1][0] and len(out[-1][4]) < whole: out.pop()   # the server was stopped in the middle of it
+    return out
+
+
+def passes(rec):
+    """the trunk's passes: llama.cpp cuts one whose sequences differ in length into several ubatches; a run of the draft block ends it"""
+    out, new = [], True
+    for draft, on, start, rows, picks in rec:
+        if draft: new = True; continue
+        if new: out.append((on, start, [], defaultdict(lambda: array("H"))))
+        out[-1][2].extend(rows); new = False
+        for l, p in picks.items(): out[-1][3][l].extend(p)
     return out
 
 
@@ -57,28 +70,33 @@ def add(*cs): return {l: [sum(x) for x in zip(*(c[l] for c in cs), strict=True)]
 def main():
     rec, ids = read(sys.argv[1]), json.loads(Path(sys.argv[3]).read_text())
     res = [json.loads(x) for x in Path(sys.argv[2]).read_text().splitlines()]
-    trunk = [u for u in rec if not u[0]]
-    print(f"{len(rec)} ubatches, {len(trunk)} of the trunk, {sum(u[1] for u in trunk)} with picks")
+    trunk = passes(rec)
+    print(f"{len(rec)} ubatches, {len(trunk)} passes of the trunk, {sum(on for on, *_ in trunk)} with picks")
 
     # the text each sequence holds: a new request starts its sequence again at position 0
     order = defaultdict(list)
     for r in sorted((r for r in res if r.get("name")), key=lambda r: r["start"]): order[r["slot"]].append(r)
     took, turn = defaultdict(int), {}
     offered, kept, gaps, final, last = defaultdict(int), defaultdict(int), defaultdict(list), defaultdict(dict), {}
-    for i, u in enumerate(trunk):
+    for i, (_, start, all_rows, picks) in enumerate(trunk):
         by = defaultdict(list)
-        for j, (tok, pos, seq) in enumerate(u[3]): by[seq].append((pos, tok, j))
+        for j, (tok, pos, seq) in enumerate(all_rows): by[seq].append((pos, tok, j))
         for seq, rows in by.items():
-            if rows[0][0] == 0: turn[seq] = order[seq][took[seq]]; took[seq] += 1; last.pop(seq, None)
+            if rows[0][0] == 0:   # a prompt begins with the start token; the server's own probe at its start does not
+                turn[seq] = order[seq][took[seq]] if rows[0][1] == 1 and took[seq] < len(order[seq]) else None
+                took[seq] += rows[0][1] == 1; last.pop(seq, None)
+            if turn.get(seq) is None: continue
             t = turn[seq]; name, part, n = t["name"], t["part"], len(ids[t["name"]])
             if seq in last:   # what the pass before this one kept: the positions this one goes on from
-                p0, m = last.pop(seq); k = min(rows[0][0] - p0 - 1, m)
+                p0, m = last.pop(seq); again = rows[0][0] == p0
+                k = len(rows) - 2 if again else min(rows[0][0] - p0 - 1, m)   # again: a build without rollback reads what it kept and the new token
                 for d in range(m):
                     if d <= k: offered[part, KIND[name], d + 1] += 1; kept[part, KIND[name], d + 1] += d < k
-            if rows[0][0] >= n - 1 and len(rows) <= 4: last[seq] = (rows[0][0], len(rows) - 1)
-            if u[4] and part == "picks":
-                for pos, _, j in rows: final[name][pos] = {l: p[10 * j:10 * j + 10] for l, p in u[4].items()}
-            if part == "alone" and rows[0][0] >= n and i + 1 < len(trunk) and len(by) == 1: gaps[name].append((trunk[i + 1][2] - u[2]) / 1e3)
+            else: again = False
+            if rows[0][0] >= n - 1 and len(rows) <= 4 and not again: last[seq] = (rows[0][0], len(rows) - 1)
+            if picks and part == "picks":
+                for pos, _, j in rows: final[name][pos] = {l: p[10 * j:10 * j + 10] for l, p in picks.items()}
+            if part == "alone" and rows[0][0] >= n and i + 1 < len(trunk) and len(by) == 1: gaps[name].append((trunk[i + 1][1] - start) / 1e3)
     print("\ntime from one pass to the next, one stream, picks not recorded")
     for n, g in gaps.items(): g = sorted(g[2:-1]); print(f"  {n:9} {len(g)} passes, median {g[len(g) // 2]:.1f} ms" if g else f"  {n}: too few")
     print("\ndrafts kept at depth 1, 2, 3 (of those whose earlier drafts stood)")

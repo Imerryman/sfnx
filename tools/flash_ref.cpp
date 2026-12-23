@@ -182,7 +182,7 @@ int record(int argc, char** argv) {
     if (T < 70) throw std::runtime_error("the text needs 70 tokens or more");
 
     llama_backend_init();
-    ggml_backend_load_all();
+    ggml_backend_load_all_from_path(GGML_LIB);   // by itself it looks beside this program
     llama_model_params mp = llama_model_default_params();
     mp.n_gpu_layers = std::atoi(opt["ngl"].c_str());
     mp.use_extra_bufts = false;   // the experts stay as the file has them: no repacked copy of them in RAM

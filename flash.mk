@@ -37,7 +37,8 @@ bin/flash_math_test: tools/flash_math_test.cpp $(HDR)
 	$(CPU) -I$(GGML)/ggml/include -o $@ tools/flash_math_test.cpp -L$(GGML_LIB) -Wl,-rpath,$(GGML_LIB) -lggml-cpu -lggml-base -lpthread
 bin/flash_ref: tools/flash_ref.cpp flash.mk
 	@mkdir -p bin
-	g++-14 -O2 -std=c++17 -Wall -I$(GGML)/include -I$(GGML)/common -I$(GGML)/ggml/include -I$(GGML)/vendor -o $@ $< -L$(GGML_LIB) -Wl,-rpath,$(GGML_LIB) \
+	g++-14 -O2 -std=c++17 -Wall -DGGML_LIB='"$(GGML_LIB)"' -I$(GGML)/include -I$(GGML)/common -I$(GGML)/ggml/include -I$(GGML)/vendor -o $@ $< \
+	    -L$(GGML_LIB) -Wl,-rpath,$(GGML_LIB) \
 	    -lllama-common -lllama -lggml -lggml-base
 $(O)/%.o: src/%.cpp $(HDR)
 	@mkdir -p $(O)

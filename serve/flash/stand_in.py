@@ -39,6 +39,7 @@ def write(layout, out, template, seed):
         if kind == "kv" and name.startswith("nemochonk."):
             key = name.removeprefix("nemochonk.")
             if f[0] == "ints": w.add_array(name, [SIZE.get(int(v), int(v)) for v in f[1:]])
+            elif key == "expert_weights_norm": w.add_bool(name, f[1] == "1")   # a bool in the file, a number in the layout's text
             elif f[0] == "int": w.add_uint32(name, KEYS.get(key, int(f[1])))
             elif f[0] == "float": w.add_float32(name, float(f[1]))
             else: w.add_string(name, f[1])
