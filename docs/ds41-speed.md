@@ -281,6 +281,40 @@ five seconds in the server's log.
   one stream that makes no difference that shows: 2% faster over ten held-out prompts in one run, 4% slower in another, the same in a third.
   `FNX_DS41_BATCH_VERIFY_MS` sets others.
 
+## The start
+
+Which experts are in VRAM as the engine starts comes from a file, `FNX_EXPERT_ROUTES`: a ranking of all 15,360, of which each stage's cards take as many as
+they hold. The one in `data/` was tallied over coding runs. **It is not something the moves of `FNX_DS41_ADAPT` make up for**: only the last 32 residents
+of a layer may ever leave (`_BACKED`), and what comes takes the place of one of them, so three of four residents on six cards, and five of six on eight, are
+there until the next load. `serve/ds41/placement.py` makes such a file from recorded picks (`FNX_DS41_ROUTE_LOG`, `FNX_DS41_BULK_PICKS`).
+
+All of this is replayed with the rules above, on texts that the files under test were made without, a session or an exercise left out as a whole. The
+replay itself has been held to the first 60,000 windows of a run on six cards: 18.1% of the picks on the CPU against 18.4% counted there, 9.0 experts moved a
+window against 9.2.
+
+- **What many kinds of text use a little is worth more than what one kind uses a lot**, as that comes in by itself. So the file's score is a mean of the
+  sources' shares to the power of 1/4. A plain average of the same sources takes about half as much off, and 30% of eighteen short texts averaged into
+  today's file costs an agent's replies 10 to 27% more cold experts.
+- **It lasts.** The difference is the same right after the load, after 100, 1,000 and 10,000 windows of other work, and after 77,000.
+- **A kind of text that no source has gains nothing.** `half` weighs today's file as much as six sources together (thinking, code, prose, answers with code,
+  an agent's replies and its short reads); `even` weighs all seven alike, wins more, and costs kinds it does not know up to 19%, where `half` costs 5% at the
+  most. Its sources hold only two agents' sessions, which share a system prompt and tools.
+
+  | cold experts a window, today's file and `half` | six cards | eight, cut 22 | eight, cut 20 |
+  |---|---|---|---|
+  | two streams that think | 107 to 96 | 40 to 34 | 37 to 31 |
+  | code | 145 to 144 | 52 to 49 | 49 to 46 |
+  | prose | 132 to 119 | 65 to 53 | 64 to 53 |
+  | an agent's replies | 150 to 116 | 59 to 43 | 53 to 38 |
+  | the pool's part of a read of 190 rows, ms | 378 to 336 | 185 to 158 | 171 to 144 |
+
+- **In time it is worth less on eight cards than on six.** On six, two streams that think lose 0.16 ms between two windows for every cold expert (that run's
+  stretches, +- 0.01), so `half` should take 5 to 6% off them. For eight there is only a model, which is a third too low on six: 2% off thinking,
+  agents and answers, 5% off prose, 1% off code, and 8% off a short read. Not measured: `serve/ds41/placement8.sh` does it, one load a start.
+
+The files change nothing but which experts the CPU computes, and with that the rounding. They were made from picks of Polyglot's first 60 exercises among
+others: speeds of those exercises say nothing about them.
+
 ## What a server is safe for
 
 **Six streams at once** (the lanes it is started with; further requests wait at the front end), **262,144 tokens in one conversation, and

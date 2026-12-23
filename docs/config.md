@@ -403,7 +403,8 @@ toolkit outside the library path, `"lib_dirs"`.
 DeepSeek's CPU tier (`src/ds41_tier.cu`) is enabled with `FNX_CPU_POOL=1` and
 `FNX_DS41_COLD=pool` (or with the latter unset). `FNX_DS41_COLD=copy` always selects
 the copy fallback. The loader ranks residency from `data/expert-routes-ds41.bin`
-(`FNX_EXPERT_ROUTES` overrides that path), using smoothed decode share per byte.
+(`FNX_EXPERT_ROUTES` overrides that path; `serve/ds41/placement.py` makes such a file from recorded picks), using smoothed decode
+share per byte.
 Cold experts fill one NUMA arena from the read-only GGUF; its default parts are
 all allowed CPU/memory nodes, or `FNX_CPU_POOL_NODES=0,1`. All stage mailboxes use
 one service and one pool. `FNX_CPU_POOL_WAIT_MS` defaults to 2000 (range 1–2000).
