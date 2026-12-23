@@ -161,11 +161,12 @@ def chunk(m, stages, res, share, cuts, rows=4096):
         nc, t = len(cards), 0.0
         gdp = heads(m, (cards, lo, hi), cut)
         for b in range(lo, hi):
-            card = (m.ffn(b) / nc + (1 / nc if b in m.mqa else max(gdp)) * m.mixer(b) + m.copied(b)) / Q8 * rows / GEMM
+            hd = [1 / nc] * nc if b in m.mqa else gdp
+            each = [(m.ffn(b) / nc + h * m.mixer(b) + m.copied(b)) / Q8 * rows / GEMM for h in hd]
             cold = []
             if m.moe(b):   # residents by the stage's cut, copies evenly
                 hot = sum(share[b][e] for e in res.get(b, ()))
-                card += 10 * rows * (m.expert / 17 * 32) * (hot * max(cut) + (1 - hot) / nc) / GEMM
+                each = [x + 10 * rows * (m.expert / 17 * 32) * (hot * c + (1 - hot) / nc) / GEMM for x, c in zip(each, cut, strict=True)]
                 for e in range(512):
                     r = share[b][e] * 10 * rows
                     if e not in res.get(b, ()) and r > 0:
@@ -180,7 +181,7 @@ def chunk(m, stages, res, share, cuts, rows=4096):
                     cpu, i = a, i + 1
                 else:
                     copy, j = c, j - 1
-            t += max(card, cpu, copy)
+            t += max(*each, cpu, copy)
         out.append(t / 1e6)
     return out
 
