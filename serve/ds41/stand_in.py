@@ -61,10 +61,12 @@ def lab():   # fnx_run MODEL lanes_decode block N RUN...
                     seen.add(x.split("=")[0])
                 if now.get("FNX_TURNS_TABLE"):   # read_gate.py's: two reads, three tokens behind each, every answer as good as the next
                     with open(now["FNX_TURNS_TABLE"], "a") as t:
-                        if not i: print("# a rehearsal", *(f"# arm {k} {x}" for k, x in enumerate(a[3:])), sep="\n", file=t)
+                        if not i: print("# a rehearsal", *(f"# arm {k} {x}" for k, x in enumerate(a[3:])), "# reads 3 3", sep="\n", file=t)
                         for turn, rows in (1, 190), (2, 2300):
                             for j in range(3): print(turn, rows, 1000, j, i, 0, 1.0, 0.5, 7, 1.0, *(1e-3 * (k != i and {arm, x} != {"-", "direct"}) for k, x in enumerate(a[3:])), file=t)
                 print(f"turns arm 0 {arm}: 190.0 rows a read, median 600.0 ms, mean 600.0", flush=True)
+            if now.get("FNX_TURNS_TABLE"):
+                with open(now["FNX_TURNS_TABLE"], "a") as t: print("# end", file=t)
         else:
             lanes = re.split("[,>]", run)   # ">": read while the ones before it decode
             for p in lanes: prompt(p)

@@ -14,10 +14,10 @@ YARD, SET, MOVED, DIRECT, WINDOWS, ROUNDING, CHANGE = range(7)
 
 
 class ReadGate(unittest.TestCase):
-    def verdict(self, change=lambda t, j, cost, kl: None, rows=190, reads=30, arms=ARMS, also=None):
+    def verdict(self, change=lambda t, j, cost, kl: None, rows=190, reads=30, arms=ARMS, also=None, edit=lambda lines: None, runs=None):
         """A table where every answer is as good as the next, but for what `change(turn, j, costs, kl)` makes of a position: kl[a][b] is KL(a | b)."""
         rng, said, n = random.Random(5), [], len(arms)
-        lines = ["# made up: a title", *(f"# arm {i} {name}" for i, name in enumerate(arms))]
+        lines = ["# made up: a title", *(f"# arm {i} {name}" for i, name in enumerate(arms)), "# reads" + " 32" * reads]
         for turn in range(1, reads + 1):
             for j in range(32):
                 base = rng.random()
@@ -28,6 +28,8 @@ class ReadGate(unittest.TestCase):
                 change(turn, j, cost, kl)
                 for i in range(n):
                     lines.append(f"{turn} {rows} 1000 {j} {i} 0 {cost[i]:.6f} 0.5 7 1.0 " + " ".join(f"{kl[k][i]:.4e}" for k in range(n)))
+        lines.append("# end")
+        edit(lines)
         text = "\n".join(lines) + "\n"
         if also == "made":
             return text
@@ -37,7 +39,7 @@ class ReadGate(unittest.TestCase):
             if also:
                 rest = [Path(d) / "u"]
                 rest[0].write_text(also)
-            rc = report([path], said.append, rest)
+            rc = report([path], said.append, rest, runs)
         return rc, "\n".join(said)
 
     def test_a_change_as_good_as_the_engine_with_experts_elsewhere(self):
@@ -98,6 +100,30 @@ class ReadGate(unittest.TestCase):
         rc, said = self.verdict(odd)
         self.assertTrue(rc == 0 and "agrees with arm 1, the yardstick stands alone" in said, said)
 
+    def test_what_a_failed_run_left_is_not_judged(self):
+        def gone(lines): del lines[next(i for i, x in enumerate(lines) if x.startswith("9 190 1000 4 6 "))]   # one line of the change
+        def cut(lines): del lines[len(lines) // 2:]                                                            # the lab stopped half way
+        def no_end(lines): lines.pop()
+        def old(lines): lines.remove("# reads" + " 32" * 30)
+        for edit, said_so in ((gone, "a line or more at 1 of 960 tokens, the first behind read 9, token 4"), (cut, "its end, the lab did not get there"), (no_end, "its end"),
+                              (old, "how many reads it was to have")):
+            rc, said = self.verdict(edit=edit)
+            self.assertEqual(rc, 3, said)
+            self.assertIn("THE GATE IS VOID, no verdict above counts. Not in the table: made up: ", said)
+            self.assertIn(said_so, said)
+        self.assertEqual(self.verdict(runs=1)[0], 0)
+        rc, said = self.verdict(runs=2)
+        self.assertTrue(rc == 3 and "1 runs are there and not 2" in said, said)
+
+    def test_nothing_to_judge(self):
+        with self.assertRaises(SystemExit):
+            self.verdict(arms=ARMS[:CHANGE])
+
+    def test_the_prices_an_arm_has(self):
+        name = "FNX_DS41_BULK_CPU_US=141:65:22.5"
+        for arm, rows in ((name, 512), (name + ":8192+FNX_DS41_BULK_QUICK=7", 8192)):
+            self.assertIn(f"{arm} (its prices for chunks of up to {rows} rows): cost", self.verdict(arms=(*ARMS[:CHANGE], arm))[1])
+
     def test_places_that_tip_by_themselves(self):
         def tips(t, j, cost, kl):   # any two arms far apart at a quarter of the places, the one that only rounds otherwise at others than arm 2
             for a in range(7):
@@ -137,6 +163,7 @@ class ReplyCuts(unittest.TestCase):
         self.assertEqual([ids[held] for held, _ in cuts[1:]], [END] * 3)        # (the reply is held but for its last token)
         self.assertEqual(cuts[0][0], 0)
         self.assertEqual(reply_cuts(ids, 1, 3, 2), [(0, begins[1] + 1), (cuts[2][0], begins[3] + 1)])
+        self.assertEqual(reply_cuts(ids + [7] * 10 + [REPLY, 9], 0), cuts)   # (a prompt that waits for its reply)
         for first, last in ((4, None), (2, 1), (-1, 2)):
             with self.assertRaises(SystemExit):
                 reply_cuts(ids, first, last)
