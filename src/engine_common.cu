@@ -349,6 +349,9 @@ void Engine::warm_graphs() {
             verify_rows(std::vector<int>(lanes.begin(), lanes.begin() + n), counts, std::vector<int>((size_t) T, tok));
             commit_rows(std::vector<int>((size_t) n, 1));
         }
+#if FNX_DS41
+    top_tokens(1, {});   // the sampler's buffers on every card: the first request at a temperature finds no room for them on one that has given all it had
+#endif
     for (int i : lanes) {
         use_lane(i);
         reset();

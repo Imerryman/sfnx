@@ -1208,6 +1208,14 @@ void test_prompt_width() {
     setenv("FNX_GRAPH_SLOTS", "2", 1);
     expect(graph_by_rows_option(2), "two for two");
     unsetenv("FNX_GRAPH_SLOTS");
+    expect(reserve_option() == 128, "the reserve");
+    for (const char* mib : {"15", "0", "-1"}) {
+        setenv("FNX_DS41_RESERVE_MIB", mib, 1);
+        refuse([] { reserve_option(); });
+    }
+    setenv("FNX_DS41_RESERVE_MIB", "16", 1);
+    expect(reserve_option() == 16, "the least reserve");
+    unsetenv("FNX_DS41_RESERVE_MIB");
     bulk_plan();
     host_threads();
     busy_log();

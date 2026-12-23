@@ -52,6 +52,7 @@
 #include <iomanip>
 #include <sstream>
 #include "../src/graph_capture.hpp"
+#include "../src/owned.hpp"
 #endif
 #include "batch_check.hpp"
 #include "lanes_decode_report.hpp"
@@ -1187,6 +1188,32 @@ static int lane_context(const LanePrompts& prompts, int n) {
     return env_ctx(int(longest) + n + 256);
 }
 
+#if FNX_DS41
+// All of every card but `leave` MiB, taken: what runs on them now has as little to spare as a server that was started so.
+static std::shared_ptr<void> fill_cards(long long leave) {
+    auto held = std::make_shared<std::vector<std::pair<int, void*>>>();
+    std::shared_ptr<void> back(held.get(), [held](void*) {
+        for (const auto& [card, p] : *held) cudaSetDevice(card), cudaFree(p);
+    });
+    std::string left;
+    for (int c = 0; c < fnx::NCARD; ++c) {
+        fnx::ck(cudaSetDevice(c), "fill: device");
+        size_t free = 0, total = 0;
+        for (size_t step = size_t(1) << 30; step >= size_t(2) << 20;) {
+            fnx::ck(cudaMemGetInfo(&free, &total), "fill: free");
+            void* p = nullptr;
+            if (free >= (size_t(leave) << 20) + step && cudaMalloc(&p, step) == cudaSuccess) held->emplace_back(c, p);
+            else cudaGetLastError(), step /= 2;
+        }
+        left += (c ? " / " : "") + std::to_string(free >> 20);
+        if (free >> 20 < size_t(leave) || free >> 20 > size_t(leave) + 3)
+            throw std::runtime_error("FNX_BDECODE_LEAVE_MIB: card " + std::to_string(c) + " has " + std::to_string(free >> 20) + " MiB free, not " + std::to_string(leave));
+    }
+    std::printf("lanes_decode: the cards are full, %s MiB free\n", left.c_str());
+    return back;
+}
+#endif
+
 struct LaneDecodePhase {
     size_t arm;
     double prefill_s = 0, decode_wall_s = 0, native_decode_s = 0;
@@ -1216,6 +1243,31 @@ static int lanes_decode_run(fnx::Engine& e, const std::string& run, const LanePr
     fnx::Sampling s;
     s.temperature = float(fnx::env_num("FNX_BDECODE_TEMP",0.6)), s.top_p = 0.95f, s.pen_present = 1.0f;
     fnx::BatchDecoder dec(e, K, LK, eos, policy);
+#if FNX_DS41
+    // FNX_BDECODE_LEAVE_MIB=N: this run on cards with N MiB left, once all is there that a server takes before its first request (warm_graphs). It takes
+    // nothing more, or it has failed.
+    const auto graphs_made = [&] { return e.captures_solo + e.captures_batched + e.captures_draft; };
+    std::shared_ptr<void> filled;
+    unsigned long long had = 0, had_graphs = 0;
+    if (const auto leave = fnx::env_int("FNX_BDECODE_LEAVE_MIB", 0); leave > 0) {
+        e.warm_graphs();
+        filled = fill_cards(leave);
+        had = fnx::device_allocations, had_graphs = graphs_made();
+    }
+#endif
+    const auto verdict = [&]() -> int {   // 3: the runs after this one go on, and the lab ends with it
+#if FNX_DS41
+        if (filled) {
+            const auto more = fnx::device_allocations - had, graphs = graphs_made() - had_graphs;
+            std::string left;
+            for (const long mib : e.free_vram_mib()) left += (left.empty() ? "" : " / ") + std::to_string(mib);
+            std::printf("lanes_decode %s: %llu allocations on the full cards and %llu graphs, %s MiB free after it%s\n", run.c_str(), more, graphs, left.c_str(), more || graphs ? ": FAILED" : "");
+            std::fflush(stdout);
+            if (more || graphs) return 3;
+        }
+#endif
+        return 0;
+    };
     const int seed0 = (int) fnx::env_int("FNX_BDECODE_SEED", 1000);   // lane r's sampling seed: seed0 + r
     std::vector<fnx::BatchLane> bl((size_t) nl);
 #if FNX_DS41
@@ -1356,7 +1408,7 @@ static int lanes_decode_run(fnx::Engine& e, const std::string& run, const LanePr
                     windows ? draft_ms / windows : 0.0, tokens ? wall / tokens : 0.0, accepted, offered);
         captured(wall);
         report(wall / 1000.0, wall / 1000.0, tokens, "grouped_wall");
-        return 0;
+        return verdict();
     }
     // ---- end pipeline stages
     int windows = 0, rows = 0, full = 0, full_rows = 0;
@@ -1438,7 +1490,7 @@ static int lanes_decode_run(fnx::Engine& e, const std::string& run, const LanePr
     if (each) std::printf("lanes_decode times %s:%s\n", run.c_str(), times.c_str());
     captured(decode_wall_s * 1e3);
     report(decode_wall_s, ms / 1000.0, tokens, "sum_window_wall");
-    return 0;
+    return verdict();
 }
 
 static int lanes_decode(fnx::Model& m, const fnx::Mtp* mtp, int n, const std::vector<std::string>& runs, bool require_block) {
@@ -1527,7 +1579,8 @@ static int lanes_decode(fnx::Model& m, const fnx::Mtp* mtp, int n, const std::ve
         if (mtp) e.mtp_attach(*mtp);
 #if FNX_DS41
         if (const int rc = lanes_decode_run(e, run, prompts, n, K, LK, policy, require_block, nullptr,
-                                            telemetry ? &*telemetry : nullptr)) return rc;
+                                            telemetry ? &*telemetry : nullptr); rc == 3) failed = true;
+        else if (rc) return rc;
         if (fnx::env_int("FNX_DS41_CPU_TRACE_CALLS", 0) > 0) {
             if (e.in_flight()) throw std::runtime_error("lanes_decode: uncommitted tickets at pool report");
             fence_lane_cards(m.ds41_rt->plan.model, "lanes_decode: pool report drain");

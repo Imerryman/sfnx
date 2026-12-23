@@ -6,6 +6,7 @@
 
 #include <cuda_runtime.h>
 
+#include <atomic>
 #include <functional>
 #include <vector>
 
@@ -20,7 +21,9 @@ inline int current_card() {
     cudaGetDevice(&d);
     return d;
 }
+inline std::atomic<unsigned long long> device_allocations{0};   // so far: the lab holds a run to it that may not make any
 inline void own_dev(void* p) {
+    ++device_allocations;
     const int d = current_card();
     own([d, p] { cudaSetDevice(d); cudaFree(p); });
 }

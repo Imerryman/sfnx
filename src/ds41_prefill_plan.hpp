@@ -66,6 +66,13 @@ inline void require_graph_room(const GraphRoom& r, int moving, long long headroo
                              ") and FNX_DS41_ADAPT_SWAPS' slots come to take " + std::to_string(r.mib + moving) + " MiB of a card, and it leaves " + std::to_string(headroom));
 }
 
+// What a server wants free on every card once all is there that requests need. Not under 16 MiB, whatever is asked for: the driver's own.
+inline long reserve_option() {
+    const auto mib = env_int("FNX_DS41_RESERVE_MIB", 128);
+    if (mib < 16 || mib > 8192) throw std::runtime_error("FNX_DS41_RESERVE_MIB: 16 to 8192");
+    return long(mib);
+}
+
 // No zero-row graph exists. Its bucket in each solo graph set is reserved
 // for the 32-row prompt. The graph key still includes the lane and link slot.
 inline int prompt_bucket(int rows, bool wide, int capacity) {
