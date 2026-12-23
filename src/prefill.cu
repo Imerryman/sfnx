@@ -1167,6 +1167,8 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
     std::vector<int> pos0((size_t) nk);
     for (int j = 0; j < nk; ++j) pos0[(size_t) j] = pos_ + rows, rows += (int) chunks[(size_t) j].tokens.size();
     if (pos_ + rows > max_ctx_) throw Refused("prefill: context full");
+    for (const CardBuf* b : cb_)   // their streams are about to wait for each other, without a limit
+        if (!modules_loaded(b->dev)) throw std::logic_error("prefill: card " + std::to_string(b->dev) + " has not loaded its kernels ahead (load_modules)");
     ensure_pages(pos_ + rows);
     // ---- ds41 WP5b: two processes: the pass's chunks' hand-off numbers (both count them alike); the first writes their
     // link slots once the last has read the chunks that used them before

@@ -1,5 +1,5 @@
-// first_launch_test: what a kernel's first launch waits for, and what load_modules() (src/modules.hpp) changes about it. On one
-// card, and with a second for the part about other cards. No model.
+// first_launch_test: what a kernel's first launch waits for, and what load_modules() (src/modules.hpp) changes about it, in a
+// program with every module of the engine. On one card, and with a second for the part about other cards. No model.
 //
 // A card has an open wait when one of its streams waits for a word nobody has written yet (cuStreamWaitValue32, as the prompt
 // path's ring and attention exchange wait for the other cards). Launches are made then, each from a thread of its own, and

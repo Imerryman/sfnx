@@ -259,9 +259,6 @@ void qsa_index(const float* y, const float* qn, const float* kn, uint16_t* ring,
 // its kernel, which can wait for the context's running kernels)
 void qsa_gather_send(const uint16_t* pooled, const KvPages& g, const QsaX& qx, const int* pos0, int T, const unsigned* tag, int call, void* st);
 void qsa_gather_wait(const QsaX& qx, const int* pos0, int T, const unsigned* tag, int call, void* st);
-// QSA's kernels loaded into the current device's context now, not at a first launch that may come while a card waits
-// for another (lazy loading, CUDA 12's default)
-void qsa_preload();
 void qsa_select(const float* q, const QsaX& qx, float* scores, int* cells, int* n_cells, int max_pools, const int* pos0, int T, int card, void* st);
 // FNX_QSA_SPLIT=1 (0, the default): a chunk's rows dealt to the cards, qsa_split_rows() of them each (a multiple of MAXT; the last
 // fewer). A card scores and picks for its own rows only and writes every card's lists of them (qsa_select_all), says so

@@ -1376,19 +1376,6 @@ void qsa_lists_wait(const QsaX& qx, const int* pos0, int T, const unsigned* tag,
     ck_launch("qsa_lists_wait");
 }
 
-void qsa_preload() {
-    const void* fns[] = {(const void*) k_idx_prep, (const void*) k_idx_pool, (const void*) k_idx_prep_pool, (const void*) k_idx_score_own,
-                         (const void*) k_idx_score_tc, qsa_sampled() ? (const void*) k_idx_select<true> : (const void*) k_idx_select<false>,
-                         qsa_sampled() ? (const void*) k_idx_pick_send<true> : (const void*) k_idx_pick_send<false>,
-                         (const void*) k_idx_pick_merge, (const void*) k_idx_gather, (const void*) k_idx_gather_wait,
-                         (const void*) k_idx_select_all, (const void*) k_idx_lists_sent};
-    for (const void* f : fns) {
-        cudaFuncAttributes a;
-        const cudaError_t e = cudaFuncGetAttributes(&a, f);
-        if (e != cudaSuccess) throw std::runtime_error(std::string("qsa_preload: ") + cudaGetErrorString(e));
-    }
-}
-
 void qsa_select(const float* q, const QsaX& qx, float* scores, int* cells, int* n_cells, int max_pools, const int* pos0, int T, int card, void* st) {
     cudaStream_t s = (cudaStream_t) st;
     const __half* keys = reinterpret_cast<const __half*>(qx.keys);
@@ -2565,6 +2552,6 @@ void add_streams(const float* h, const float* e, float* R, int T, void* st) {
     ck_launch("add_streams");
 }
 }  // namespace fnx
-
-FNX_CODE_MODULE
 #endif
+
+FNX_CODE_MODULE   // of every part (FNX_KPART): each is one

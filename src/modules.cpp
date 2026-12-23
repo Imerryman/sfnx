@@ -3,10 +3,16 @@
 #include <cuda.h>
 #include <cuda_runtime.h>
 
+#include <atomic>
 #include <stdexcept>
 #include <string>
 
 namespace fnx {
+
+namespace {
+std::atomic<unsigned long long> done{0};   // a bit for each card
+}
+bool modules_loaded(int card) { return done >> card & 1; }
 
 void load_modules() {
     auto cu = [](CUresult r, const char* what) {
@@ -25,6 +31,9 @@ void load_modules() {
         cu(cuModuleEnumerateFunctions(all.data(), n, m), "its functions");
         for (CUfunction g : all) cu(cuFuncLoad(g), "loading one");
     }
+    int card = 0;
+    if (const cudaError_t e = cudaGetDevice(&card); e != cudaSuccess) throw std::runtime_error(std::string("load_modules: ") + cudaGetErrorString(e));
+    done |= 1ull << card;
 }
 
 }  // namespace fnx
