@@ -593,6 +593,42 @@ class OwedLanes(tp.FakeEngineCase):
         self.assertEqual([x[1] for x in self.logged() if x[0] == "BGEN"], ["0", "1"])
         self.assertEqual((e.slot_busy, e.slot_claims), ([True, False], {0}))
 
+    def test_nobody_waits_for_ever(self):
+        """The control lines are whoever's comes first. One that has seen TURNS_MAX others go since it began to wait is the next, however many there are."""
+        self.start(2, more=["--nosolo"])
+        e, order = self.engine, []
+
+        def wait(name):
+            for _ in e._take_control(threading.Event(), 10, who=name):
+                pass
+            order.append(name)
+            e.ctl.release()
+        for _ in range(3):
+            order.clear()
+            e.ctl.acquire()
+            threads = [threading.Thread(target=wait, args=(name,)) for name in [*range(20), "long"]]
+            for k, t in enumerate(threads):
+                t.start()
+                self.until(lambda: len(e.wait_lens) == k + 1)
+            with e.slot_cv:
+                e.wait_lens[-1][3] -= e.TURNS_MAX       # so many have gone before it
+            time.sleep(0.7)                             # (they look every half a second)
+            e.ctl.release()
+            for t in threads:
+                t.join(20)
+            self.assertEqual((order[0], len(order)), ("long", 21))
+
+    def test_one_that_does_not_look_holds_nobody_up(self):
+        """A request whose client takes nothing more stands still in the middle of its wait: its turn is not waited for."""
+        self.start(2, more=["--nosolo"])
+        e = self.engine
+        with e.slot_cv:
+            e.wait_lens.append([100, object(), (), e.ctl_epoch - e.TURNS_MAX, time.monotonic() - 2.5])
+            e.waiting += 1
+        t0 = time.time()
+        self.assertTrue([t for t in e.generate(list(b"another"), 60, {}, threading.Event()) if t is not None])
+        self.assertLess(time.time() - t0, 2.0)
+
 
 class GiveWayByNewTokens(tp.FakeEngineCase):
     """giveway_new_tokens, for agents behind one system prompt: a read is as long as what it has to read, from its first moment on."""

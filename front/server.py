@@ -1249,12 +1249,22 @@ class StrataEngine:
 
     YIELDS_MAX = 2   # #656: how often one request's prompt read gives way to a shorter waiting one (config "giveway_times")
     GIVEWAY_LEAST = 1024   # with giveway_new: a read with less to go gives way to nobody, it is soon over
+    TURNS_MAX = 8   # a request that has seen so many others take the control lines since it began to wait is the next one
+
+    def _overdue(self, entry: list) -> list:
+        """Whose turn at the control lines it is (the caller holds slot_cv): `entry`'s own as much as anybody's, for the
+        lock takes whoever comes - unless one has seen TURNS_MAX others go first: a long read among short ones could wait
+        for ever.  Not one that has not looked for two seconds: its reader may be stuck in a write to its client."""
+        now = time.monotonic()
+        return next((e for e in self.wait_lens if self.ctl_epoch - e[3] >= self.TURNS_MAX and now - e[4] < 2.0), entry)
+
     def _take_control(self, cancel, plen: int, after_epoch: int | None = None, who=None, let_in=()):
         """Waits for the control lines (one prompt read at a time), yielding None heartbeats; False when cancelled.
         `after_epoch`: a request whose read gave way lets the requests waiting then go first; `let_in`: those (each
         is some object, `who`), none of which gives way to it in turn."""
-        entry = [plen, who, let_in]                     # its prompt length (_shorter_waiting)
         with self.slot_cv:
+            # its prompt length (_shorter_waiting); since which turn it waits, and when it last looked (_overdue)
+            entry = [plen, who, let_in, self.ctl_epoch, time.monotonic()]
             self.waiting += 1
             self.wait_lens.append(entry)
         beat = time.monotonic()
@@ -1266,7 +1276,9 @@ class StrataEngine:
                     # restart is under way it keeps waiting and goes on with the new engine.
                     raise EngineDied("the engine stopped while this request waited; it was not sent")
                 with self.slot_cv:
+                    entry[4] = time.monotonic()
                     turn = after_epoch is None or self.ctl_epoch > after_epoch or self.waiting <= 1
+                    turn = turn and self._overdue(entry) is entry
                 if turn and self.ctl.acquire(timeout=0.5):
                     if self.alive():
                         break
