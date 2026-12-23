@@ -29,6 +29,10 @@ inline int prompt_chunk(size_t left, int width) {
     return left >= size_t(width) ? width : int(std::min<size_t>(left, MAXT));
 }
 
+// The positions a lane has pages for before `rows` more of a prompt are read into it: theirs and the next one. A body that ends at a page's edge leaves
+// the reply's first token without a page otherwise, and by then the streams beside it may have taken the last.
+inline int read_room(int pos, size_t rows, int context) { return int(std::min<size_t>(size_t(pos) + rows + 1, size_t(context))); }
+
 // What the window graphs may come to take on a card. One took 9.2 MiB on a card with 27 of the 40 layers, 5 to 6 on one with 13. With
 // FNX_DS41_GRAPH_BY_ROWS there is one for each of the 16 row counts and two slots, recorded as the engine starts, and a few for the prompt
 // windows of 32 rows. Without, one is recorded whenever a window's lanes and row counts first come up, and FNX_GRAPH_SLOTS are kept for each of the 17

@@ -206,7 +206,6 @@ int Engine::prompt_bulk(const std::vector<int>& tokens) {
     r.chunks = ds41::bulk_chunks(tokens.size(), o);
     if (r.chunks.empty()) return 0;
     if (nstages() != 2 || !rt.cpu_tier || stage_busy()) throw std::runtime_error("ds41 bulk: two idle stages and the CPU pool");
-    ensure_pages(pos_ + int(tokens.size()));
     const auto held = history_;   // (beside the read other lanes become the current one)
     const auto token = [&](int q) { return q < int(held.size()) ? held[size_t(q)] : tokens[size_t(q) - held.size()]; };
     r.pos0 = pos_;
@@ -371,6 +370,7 @@ void Engine::prefill(const std::vector<int>& all,int after){
     admission_prefill_ = true;
     const int width=m_.ds41_rt->prompt_rows;
     const auto& rt=*m_.ds41_rt;
+    ensure_pages(ds41::read_room(pos_,all.size(),max_ctx_));   // all of them or none, before anybody beside it takes one
     const bool plain=!on_prefill_chunk&&!on_prefill_submitted&&!dump;
     if(plain&&bulk_&&rt.bulk_now.rows&&prompt_bulk(all))return;   // all of it, or as much as bulk_go_on let it
     const auto& tokens=all;
@@ -379,10 +379,9 @@ void Engine::prefill(const std::vector<int>& all,int after){
     if (chain) {
         if (!rt.cpu_tier || !sched_ || sched_->stages()!=2 || sched_->slots()<2 || stage_busy())
             throw std::runtime_error("ds41: invalid prompt pipeline configuration");
-        // Refuse insufficient pages and clear any nearly exhausted tag space
-        // before launch. A full commit advances host history without rollback
-        // copies. Each stage sees this lane's writes in stream order.
-        ensure_pages(pos_+int(tokens.size()));
+        // Clear any nearly exhausted tag space before launch. A full commit
+        // advances host history without rollback copies. Each stage sees this
+        // lane's writes in stream order.
         tags_room(unsigned(chain)+3u);
         auto launch = [&](int n) {
             const auto start=tokens.begin()+n*width;

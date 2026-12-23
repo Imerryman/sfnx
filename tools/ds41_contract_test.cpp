@@ -955,6 +955,13 @@ void bulk_plan() {
         expect(at == n && !chunks.empty(), "the whole read");
         if (n == 9000) expect(double(work) / double(n * NL) < .57, "a long read's early rows stop half way");
     }
+    // a lane has the page of the reply's first token before the prompt's rows are read
+    for (int pos : {0, 1, 511, 512, 20480})
+        for (size_t n : {size_t(1), size_t(511), size_t(512), size_t(1024), size_t(61440)}) {
+            const auto pages = [](int positions) { return (positions + 511) / 512; };
+            expect(pages(read_room(pos, n, 1 << 20)) >= pages(pos + int(n) + 1), "a first token without a page");
+            expect(read_room(pos, n, pos + int(n)) == pos + int(n), "a page past the context");
+        }
     unsigned s = 12345;
     const auto rnd = [&](int n) { s = s * 1664525u + 1013904223u; return int((unsigned long long) (s >> 4) * unsigned(n) >> 28); };
     for (int C : {1, 31, 33, 700, 2048}) {

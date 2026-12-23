@@ -1264,7 +1264,13 @@ struct Server {
         }
         // the first token: the prompt's last through a window of this lane alone
         const auto t1 = std::chrono::steady_clock::now();
-        const std::vector<int> o = e.step({sl.lane}, {r.ids.back()});
+        std::vector<int> o;
+        try {
+            o = e.step({sl.lane}, {r.ids.back()});
+        } catch (const fnx::Refused& ex) {   // (no page for it: DeepSeek's reads take that one along) this request fails, and nobody else's
+            read_refused(i, ex, "BGEN");
+            return;
+        }
         sl.s = r.s;
         sl.rng.seed(r.s.seed ? *r.s.seed : std::random_device{}());
         sl.recent = tail(r.ids, std::max(1, r.s.pen_last_n));
