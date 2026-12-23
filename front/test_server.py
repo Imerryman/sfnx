@@ -3418,7 +3418,7 @@ class SilentEngine(unittest.TestCase):
         engine.proc.poll.return_value = None
         engine.lines, engine.can_stop, engine.max_context = queue.Queue(), can_stop, 4096
         engine.silence_s, engine.log_path = silence, None
-        engine._activity = lambda: None                 # no process to read: the stall guard has nothing to decide on
+        engine._activity = lambda run: None                 # no process to read: the stall guard has nothing to decide on
         return engine
 
     def later(self, engine, delay, *lines):
@@ -3490,7 +3490,7 @@ class SilentEngine(unittest.TestCase):
         from front.server import EngineSilent
         engine = self.bare(300.0)
         engine.lines.put("T 5")
-        engine._activity = lambda: (12.0, 4096)                  # the same reading every time: no work
+        engine._activity = lambda run: (12.0, 4096)                  # the same reading every time: no work
         with mock.patch.object(server, "ENGINE_STALL_S", 1.0):
             gen = engine.generate([1], 10, {}, threading.Event())
             self.assertEqual(next(gen), 5)
@@ -3505,7 +3505,7 @@ class SilentEngine(unittest.TestCase):
         from front import server
         engine = self.bare(300.0)
         ticks = iter(range(10 ** 6))
-        engine._activity = lambda: (float(next(ticks)), 0)       # CPU time advances: it is working
+        engine._activity = lambda run: (float(next(ticks)), 0)       # CPU time advances: it is working
         self.later(engine, 3.0, "T 7", "DONE 1 1 1 1 length 0 0 0")
         with mock.patch.object(server, "ENGINE_STALL_S", 1.0):
             self.assertEqual(list(engine.generate([1], 10, {}, threading.Event())), [7])
@@ -3515,7 +3515,7 @@ class SilentEngine(unittest.TestCase):
         # #1317: no CPU and no disk, but the GPU is at work (a long prompt chunk on a slow card): not ended
         from front import server
         engine = self.bare(300.0)
-        engine._activity = lambda: (12.0, 4096)
+        engine._activity = lambda run: (12.0, 4096)
         engine.gpu_busy = lambda: True
         self.later(engine, 2.5, "T 7", "DONE 1 1 1 1 length 0 0 0")
         with mock.patch.object(server, "ENGINE_STALL_S", 1.0):
@@ -3524,7 +3524,7 @@ class SilentEngine(unittest.TestCase):
 
     def test_no_reading_means_no_kill_and_zero_is_off(self):
         from front import server
-        for stall, act in ((1.0, lambda: None), (0, lambda: (1.0, 1))):
+        for stall, act in ((1.0, lambda run: None), (0, lambda run: (1.0, 1))):
             engine = self.bare(300.0)
             engine._activity = act
             self.later(engine, 2.5, "T 7", "DONE 1 1 1 1 length 0 0 0")

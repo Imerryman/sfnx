@@ -541,11 +541,65 @@ class Requests(Scripted):
                 self.restart()
 
 
+    def test_whether_a_reply_is_over_is_not_read_from_figures_that_others_write(self):
+        """`last` is every request's on an engine without slots: here it says that somebody else's reply was over."""
+        def script(c):
+            if c.startswith("GEN"):
+                self.a_short_one_waits()
+                return ["T 7"]
+            return ["DONE 1 5 5.0 1.0 cancel 0 0 0"] if c == "STOP" else [*WHOLE, "BADM 0 0"] if c.startswith("BGEN") else []
+        self.script = script
+        with mock.patch.object(StrataEngine, "last", property(lambda e: {"finish": "stop"}, lambda e, v: None)):
+            self.assertEqual(self.go(self.tokens, self.request([1] * 5))(), [7, 8])
+
+    def test_a_serial_reply_ends_with_its_engine_too(self):
+        """It waited for a slot, and went to an engine that takes one request at a time, which is replaced in the middle of the
+        reply: the next request's lines are not for it, nor is that one's to be stopped when its consumer leaves."""
+        for leaves in (False, True):
+            with self.subTest(leaves=leaves):
+                self.taken(0, 1)
+                a = self.request([1] * 5)
+                first = self.go(self.take, a, 1)
+                until(lambda: self.engine.admitting == 1 and not self.engine.ctl.locked(), "that it waits")
+                self.slots = 0
+                old = self.restart()
+                until(lambda: old.sent, "its command")
+                old.out("T 7")
+                self.assertEqual(first(), [7])
+                new = self.restart()
+                b = self.go(self.tokens, self.request([2, 2, 2]))
+                until(lambda: new.sent, "the next one's command")
+                if leaves:
+                    self.go(a.close)()
+                else:
+                    self.assertIsInstance(self.go(next, a)(), EngineDied)
+                new.out("T 9", "DONE 1 3 5.0 1.0 stop 0 0 0")
+                self.assertEqual((b(), new.sent), ([9], ["GEN 9 2,2,2"]))
+                self.slots = 2
+                self.restart()
+
+    def test_a_slot_is_given_back_though_its_end_mark_is_read(self):
+        """The engine is ended while a reply that has its stop token waits for its BDONE: that reads the one mark there is, as
+        the process stays in its driver."""
+        run, end = self.engine.run, min(self.engine.eos_ids)
+        self.procs[0].unkillable = True
+        self.reports()
+        self.taken(1)
+        self.script = lambda c: [*ADMITTED, "BT 0 9", f"BT 0 {end}"] if c.startswith("BGEN") else []
+        a = self.request([1] * 5, 50)
+        self.assertEqual(self.take(a, 3), [7, 9, end])
+        out = self.go(a.close)
+        self.silent_for(1000)
+        out()
+        self.assertEqual((run.why is None, run.slot_busy, run.slot_claims, run.slot_releasing), (False, [False, True], {1}, set()))
+
+
 class Replies(Scripted):
     """What the service makes of it: one reply may take more than one request to the engine."""
 
-    def reply(self, thinking, sampling):
+    def reply(self, thinking, sampling, retry=False):
         svc = Service(self.engine, ByteTokenizer(), ChatTemplate(Path(__file__).parent / "chat_template.jinja"))
+        svc.reasoning_close_retry = retry
         return svc.run([1] * 5, thinking, None, 400, sampling, threading.Event())
 
     def test_both_passes_of_a_thinking_budget_go_to_one_engine(self):
@@ -557,6 +611,33 @@ class Replies(Scripted):
         new = self.restart()
         self.assertIsInstance(self.go(list, events)(), EngineDied)
         self.assertEqual(new.sent, [])
+
+    def test_a_further_pass_looks_for_its_engine_first(self):
+        """The engine is ended over the STOP between two passes, and nobody reads the journal: the error comes all the same, and
+        no word of what the next pass would have begun with.  A thinking budget, a reply that ends inside its thinking, and a
+        stop token in open code."""
+        self.reports()
+        for thinking, sampling, retry, said in ((True, {"reasoning_budget_tokens": 3}, False, b"so it goes on"),
+                                                (True, {}, True, b"hm\x00"), (False, {}, False, b"see `\x00")):
+            with self.subTest(said=said):
+                run, p, free, got = self.engine.run, self.procs[-1], threading.Event(), []
+                self.addCleanup(free.set)
+
+                class Full(io.StringIO):
+                    def write(self, text):
+                        if run.why:                     # held from the engine's end on
+                            free.wait()
+                        return len(text)
+                self.script = lambda c: [f"T {b or 257}" for b in said] if c.startswith("GEN") else []
+                with contextlib.redirect_stdout(Full()):
+                    out = self.go(lambda: got.extend(e.text for kind, e in self.reply(thinking, sampling, retry) if kind == "event"))
+                    until(lambda: "STOP" in p.sent, "its STOP")
+                    self.silent_for(1000)
+                    self.assertIsInstance(out(), EngineDied)
+                    self.assertFalse(free.is_set())
+                    self.assertTrue(said.startswith("".join(got).encode()), got)
+                    free.set()
+                self.restart()
 
     def test_a_reply_that_has_its_end_is_whole(self):
         """Its stop string has come, and the engine is ended over the STOP that follows: the client has all of the text, and
