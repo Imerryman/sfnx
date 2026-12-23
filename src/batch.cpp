@@ -323,7 +323,7 @@ std::vector<BatchDecoder::Emitted> BatchDecoder::settle_rows(const Pending& pw, 
 
 void BatchDecoder::join(BatchLane& lane, int id, const Sampling& s, const std::mt19937_64& rng, std::vector<int> ctx, int first) {
     lane.start(id, s, rng, std::move(ctx));
-    if (mode_ != BatchDrafts::block || first < 2) return;
+    if (mode_ != BatchDrafts::block || first < 2 || e_.lane_pos(id) < 1) return;   // (a prompt of one token: nothing was read, so there is nothing to draft from)
     const int was = e_.lane();
     const std::vector<BatchLane*> one(1, &lane);
     const std::vector<int> it(1, 0), room(1, first);
