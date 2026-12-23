@@ -417,7 +417,12 @@ void options() {
     require(with("0", "16", "32", "1").swaps == 0 && with("1", "8", "24", "0").swaps == 8 && with("1", "8", "24", "0").backed == 24, "the options");
     require(refused("2", "16", "32", "0") && refused("1", "0", "32", "0") && refused("1", "65", "32", "0") && refused("1", "16", "0", "0") && refused("1", "16", "32", "1"),
             "an option that cannot work was taken");
-    for (const char* k : {"FNX_DS41_ADAPT", "FNX_DS41_ADAPT_SWAPS", "FNX_DS41_ADAPT_BACKED", "FNX_TIER_ADMIT"}) unsetenv(k);
+    require(with("1", "8", "24", "0").lead == 1, "a newcomer's lead, unset");
+    setenv("FNX_DS41_ADAPT_LEAD", "3", 1);
+    require(with("1", "8", "24", "0").lead == 3, "a newcomer's lead");
+    setenv("FNX_DS41_ADAPT_LEAD", "65", 1);
+    require(refused("1", "16", "32", "0"), "a lead nothing ever has was taken");
+    for (const char* k : {"FNX_DS41_ADAPT", "FNX_DS41_ADAPT_SWAPS", "FNX_DS41_ADAPT_BACKED", "FNX_DS41_ADAPT_LEAD", "FNX_TIER_ADMIT"}) unsetenv(k);
     // Backed: the last residents in rank order, no more than asked for, none where nothing is cold.
     std::vector<std::vector<char>> resident(3, std::vector<char>(6, 1));
     resident[0] = {1, 0, 1, 1, 0, 1}, resident[2] = {0, 1, 0, 0, 0, 0};
@@ -465,11 +470,38 @@ std::vector<std::array<int, 7>> traffic(const Traffic& t, int windows) {
                 (unsigned long long) s.flipped, windows + windows / 2, (unsigned long long) s.late, s.late_ms);
     return f.history;
 }
+// Engines with rules of their own on one kind of load.
+void rules() {
+    const auto run = [](int swaps, float plus) {
+        Fixture f({2, 0, -1, true});
+        f.residency->rule(swaps, plus);
+        f.run(80, 2);
+        f.check_all();
+        const auto& s = f.residency->stats();
+        require(s.by_stage[0] + s.by_stage[1] == s.flipped, "the flips of the stages are not all there are");
+        return f.history;
+    };
+    const auto most = [](const std::vector<std::array<int, 7>>& flips) {   // of one stage before one window
+        std::map<std::pair<int, int>, int> n;
+        int top = 0;
+        for (const auto& f : flips) top = std::max(top, ++n[{f[0], f[1]}]);
+        return top;
+    };
+    const auto all = run(spares, 1), one = run(1, 1);
+    require(most(all) > 1 && most(one) == 1, "a rule of one swap at once: " + std::to_string(most(one)) + ", and " + std::to_string(most(all)) + " without it");
+    require(run(spares, 8).size() < all.size(), "a longer lead moved as many experts");
+    require(run(spares, 1e6f).empty(), "an expert came in without the lead it needs");
+    bool refused = false;
+    try { run(spares + 1, 1); } catch (const std::runtime_error&) { refused = true; }
+    require(refused, "a rule of more swaps at once than the load has free slots");
+    std::printf("rules of an Engine's own: %zu experts moved, %zu one at a time PASS\n", all.size(), one.size());
+}
 }  // namespace
 
 int main() try {
     options();
     conversions();
+    rules();
     for (int depth : {1, 2}) {
         const auto a = traffic({depth, 0}, 80), b = traffic({depth, 1}, 80), c = traffic({depth, 2}, 80);
         require(a == b && a == c, "the copies' timing changed when an expert moved");

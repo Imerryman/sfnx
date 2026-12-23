@@ -4,6 +4,7 @@
 #include "ds41_busy_clock.hpp"
 #include "ds41_pool_option.hpp"
 #include "ds41_kernels.hpp"
+#include <array>
 namespace fnx { struct CardBuf; }
 namespace fnx::cpu {
 class NumaArena;
@@ -65,4 +66,5 @@ void adapt_reset(Runtime&);                                   // FNX_DS41_ADAPT_
 void adapt_decide(Runtime&, unsigned launched, unsigned oldest, int slot, bool settling);
 void adapt_read(Runtime&, const uint32_t* picks);              // a prompt read in bulk, no window in flight: its picks [NL * NEXP]
 void adapt_hold(Runtime&, bool on);                            // the placement stays, whatever is asked for; swaps under way still end
+std::array<uint64_t, 3> adapt_moves(const Runtime&);           // experts that have changed places since the load, by stage, and those of them a window had to wait for
 }

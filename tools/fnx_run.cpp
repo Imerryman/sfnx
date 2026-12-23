@@ -1343,14 +1343,20 @@ static int lanes_decode_run(fnx::Engine& e, const std::string& run, const LanePr
 #if FNX_DS41
     e.busy_start();
     const auto refused0 = e.graphs_refused, dropped0 = e.graphs_dropped, plain0 = e.windows_plain, restarts0 = e.ring_restarts;
+    const auto moved0 = e.experts_moved();
 #endif
-    const auto captured = [&, n0 = e.captures_batched, ms0 = e.captures_ms](double wall) {
+    const auto captured = [&, n0 = e.captures_batched, ms0 = e.captures_ms](double wall, long windows) {
         std::printf("lanes_decode %s (%d lanes, %d group%s): %llu graphs captured, %.0f ms of %.0f\n", run.c_str(), nl, G, G > 1 ? "s" : "", e.captures_batched - n0, e.captures_ms - ms0, wall);
 #if FNX_DS41
         // (serve/ds41/same_tokens.py reads it: a run that is there to provoke one of these has to have done so)
         std::printf("lanes_decode %s: %llu graphs refused on a card behind the first, %llu dropped for room, %llu windows without one, ring tags begun again %llu times\n", run.c_str(),
                     e.graphs_refused - refused0, e.graphs_dropped - dropped0, e.windows_plain - plain0, e.ring_restarts - restarts0);
         if (const auto line = e.busy_report(); !line.empty()) std::printf("lanes_decode busy %s: %s\n", run.c_str(), line.c_str());
+        if (const auto now = e.experts_moved(); now != moved0 && windows)
+            std::printf("lanes_decode moves %s: %.1f experts a window on stage 0 and %.1f on stage 1, %llu waited for\n", run.c_str(), double(now[0] - moved0[0]) / double(windows),
+                        double(now[1] - moved0[1]) / double(windows), (unsigned long long) (now[2] - moved0[2]));
+#else
+        (void) windows;
 #endif
     };
     if (G > 1) {
@@ -1414,7 +1420,7 @@ static int lanes_decode_run(fnx::Engine& e, const std::string& run, const LanePr
                     run.c_str(), nl, G, read_s, t_all > 0 ? tok_all * 1000.0 / t_all : 0.0, tok_all, t_all, tokens, wall,
                     wall > 0 ? tokens * 1000.0 / wall : 0.0, windows, windows ? (double) rows / windows : 0.0, windows ? wait_ms / windows : 0.0,
                     windows ? draft_ms / windows : 0.0, tokens ? wall / tokens : 0.0, accepted, offered);
-        captured(wall);
+        captured(wall, windows);
         report(wall / 1000.0, wall / 1000.0, tokens, "grouped_wall");
         return verdict();
     }
@@ -1496,7 +1502,7 @@ static int lanes_decode_run(fnx::Engine& e, const std::string& run, const LanePr
                     run.c_str(), nl, full_verify / full, full_draft / full, (double) full_calls / full,
                     (full_ms - full_verify - full_draft) / full, full_captures, full, full_captures ? full_capture / full_captures : 0.0);
     if (each) std::printf("lanes_decode times %s:%s\n", run.c_str(), times.c_str());
-    captured(decode_wall_s * 1e3);
+    captured(decode_wall_s * 1e3, windows);
     report(decode_wall_s, ms / 1000.0, tokens, "sum_window_wall");
     return verdict();
 }

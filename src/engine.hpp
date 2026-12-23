@@ -3,6 +3,7 @@
 #include "batch_drafts.hpp"
 #include "block_source.hpp"
 
+#include <array>
 #include <chrono>
 #include <cstdint>
 #include <functional>
@@ -151,6 +152,9 @@ public:
     // ds41 WP6: with the CPU expert tier (FNX_CPU_POOL=1) its line: hit rate, calls to the pool, the CPU-exposed time a
     // window by block, admission's swaps, since the last call (since_last) or the engine's start; "" when the tier is off
     std::string tier_line(bool since_last = true);
+#endif
+#if FNX_DS41
+    std::array<uint64_t, 3> experts_moved() const;   // ds41::adapt_moves
 #endif
     // The current lane's prompt read was to go as far as this and was stopped on the way; 0: the lane is whole, as it always is for every model but
     // DeepSeek. A bulk read of its leaves out what the last tokens do not need of the early ones (FNX_DS41_BULK_SKIP): stopped short by bulk_go_on, the

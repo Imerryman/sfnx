@@ -174,6 +174,7 @@ void Engine::arena_churn(){
     ds41::pool_tick(*m_.ds41_rt, admission_prefill_ ? ds41::AdmissionPhase::prefill : ds41::AdmissionPhase::window, stage_busy());
 }
 std::string Engine::tier_line(bool delta){return ds41::pool_stats(*m_.ds41_rt,delta);}
+std::array<uint64_t, 3> Engine::experts_moved() const { return ds41::adapt_moves(*m_.ds41_rt); }
 ds41::PoolPhaseSnapshot Engine::pool_phase_snapshot() const {
     if (in_flight() || !pending_.empty() || !rows_pending_.lanes.empty())
         throw std::runtime_error("ds41 phase timing: uncommitted window at snapshot");
