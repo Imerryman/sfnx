@@ -194,6 +194,7 @@ public:
     bool stage_queues() const { return !queues_.empty(); }   // FNX_DS41_STAGE_QUEUE=1: windows may stay in flight between two calls of bulk_beside
     bool bulk_reading() const;   // right now (asked by what runs beside the read)
     bool reads_in_bulk() const;
+    int bulk_beside_from() const;   // FNX_DS41_BULK_BESIDE_FROM
     // For the lab. The FNX_DS41_BULK_* settings again, for the reads to come (not the rows and the chunks at once: they have their room); and
     // FNX_DS41_ADAPT's experts held where they are, so that reads made one after another find the same ones in VRAM.
     void bulk_settings();

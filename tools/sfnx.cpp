@@ -1224,6 +1224,7 @@ struct Server {
             // FNX_DS41_BULK_BESIDE: whoever decodes goes on between the read's layers. Where nobody does the read is told of nobody, and has two chunks on
             // their way at once (10 to 12% of a long one): nobody begins to write while it lasts.
             const bool company = beside && any_decoding();
+            hints.beside_from = e.bulk_beside_from();
             if (company) hints.beside_end = [this] { drain_pipe(); };
             if (company) hints.beside = [this] {
                 if (!any_decoding()) return false;

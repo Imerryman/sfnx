@@ -911,6 +911,13 @@ void bulk_plan() {
     expect(!with("2048", nullptr, nullptr).apart, "FNX_DS41_BULK_APART off");
     for (const char* v : {"-1", "385"}) setenv("FNX_DS41_BULK_BESIDE", v, 1), refuse([&] { with("2048", nullptr, nullptr); });
     setenv("FNX_DS41_BULK_BESIDE", "8", 1);
+    for (const char* v : {"-1", "1048577"}) setenv("FNX_DS41_BULK_BESIDE_FROM", v, 1), refuse([&] { with("2048", nullptr, nullptr); });
+    setenv("FNX_DS41_BULK_BESIDE_FROM", "1024", 1);
+    expect(with("2048", nullptr, nullptr).beside_from == 1024, "FNX_DS41_BULK_BESIDE_FROM");
+    unsetenv("FNX_DS41_BULK_BESIDE");
+    refuse([&] { with("2048", nullptr, nullptr); });   // (beside nothing)
+    unsetenv("FNX_DS41_BULK_BESIDE_FROM"), setenv("FNX_DS41_BULK_BESIDE", "8", 1);
+    expect(!with("2048", nullptr, nullptr).beside_from, "beside every read, if nothing is said");
     expect(with("2048", nullptr, nullptr).beside == 8 && with(nullptr, nullptr, nullptr).beside == 0, "a read beside windows");
     unsetenv("FNX_DS41_BULK_BESIDE");
     for (int n : {1, 7, 8, 9, 61, 200})   // the CPU's experts in pieces: each in one, none much larger than asked for unless there is no room for more

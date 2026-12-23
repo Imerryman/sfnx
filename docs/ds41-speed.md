@@ -129,6 +129,9 @@ through the model that many rows at a time, a layer at a time, one chunk on each
 
   Together they get 18 to 23% more done than one after the other, with two streams 4 to 7%, and with a prompt of 13,600 tokens nothing: both want the CPU and
   its RAM. The last two settings give the streams more and the read less.
+- `FNX_DS41_BULK_BESIDE_FROM=N`: only beside a read with N rows to go or more; a shorter one has the cards to itself. In the table's last column the read takes 1.15 s
+  longer, and the two streams get 0.13 s of writing more than if they had waited for it. So sharing is for long reads, beside which they would stand still for a minute.
+  The same bits as without. Not measured with agents yet.
 - `FNX_DS41_BULK_QUICK=7`, a sum of bits: what a short read loses between the cards and the host. 1: the cards start before a chunk's Engram rows are
   there and wait for each table where it is read. 2: a chunk of up to 2,048 rows is watched, not slept on: a thread takes 50 us to wake, five times a
   layer. 4: the CPU's part of a layer has a thread that stays. All three leave the same bits. Two more did not pay and are gone: such a chunk's rows from

@@ -294,7 +294,7 @@ void Session::read_prompt_(const std::vector<int>& prompt, GenStats& st, const s
                 ~GoOn() { e.bulk_go_on = nullptr, e.bulk_beside = nullptr, e.bulk_beside_end = nullptr, e.bulk_most = 0; }
             } asked{e_};
             e_.bulk_go_on = hints.go_on;
-            e_.bulk_beside = hints.beside, e_.bulk_beside_end = hints.beside_end;
+            if (int(body - at) >= hints.beside_from) e_.bulk_beside = hints.beside, e_.bulk_beside_end = hints.beside_end;
             e_.bulk_most = hints.chunk_rows ? hints.chunk_rows() : 0;
             struct Told {
                 Engine& e;

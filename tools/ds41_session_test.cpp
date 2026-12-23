@@ -872,6 +872,16 @@ void test_reads_cut_short() {
     require(engine.lane_history(1) == Tokens(theirs.begin(), theirs.end() - 1), "and theirs is as it was");
     hints.beside = nullptr;
     require(read(0, mine) == 1199, "nothing is left to read");
+    // Only beside a read with enough to go, whatever its lane holds already: a shorter one has the cards to itself
+    for (const int from : {1200, 1199, 401, 400}) {
+        begin();
+        int turns = 0;
+        if (from <= 401) read(0, prompt(4, {}, 800));   // (then 400 of the 1,199 are to go)
+        hints.beside = [&] { return ++turns, false; }, hints.beside_from = from;
+        require(read(0, mine) == (from <= 401 ? 799 : 0) && (turns > 0) == (from == 1199 || from == 400), "who runs beside a read with that much to go");
+        hints.beside = nullptr, hints.beside_from = 0;
+    }
+    begin(), read(1, theirs), read(0, mine);
     // and in the middle of a window, so that their lane cannot be left: what was read is not put down to it, and the lane it was for has to begin again
     script = {"a window beside a read that hangs", {{{7}, {8}}}, {}};
     hints.beside = [&]() -> bool { engine.use_lane(1), engine.verify({7}); throw std::runtime_error("theirs"); };

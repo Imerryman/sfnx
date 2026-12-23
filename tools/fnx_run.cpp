@@ -1440,6 +1440,7 @@ static int lanes_decode_run(fnx::Engine& e, const std::string& run, const LanePr
                 return any;
             };
             e.bulk_beside_end = drain;
+            if ((int) prompts[(size_t) joined].size() <= e.bulk_beside_from()) e.bulk_beside = nullptr, e.bulk_beside_end = nullptr;   // (as a short one in the server)
 #endif
             read_lane(joined);
 #if FNX_DS41
@@ -1515,7 +1516,7 @@ static int lanes_decode_run(fnx::Engine& e, const std::string& run, const LanePr
             const auto t0 = std::chrono::steady_clock::now();
             const long had = std::accumulate(got.begin(), got.end(), 0L), was = windows;
 #if FNX_DS41
-            e.bulk_beside = window;
+            if ((int) prompts[(size_t) joined].size() > e.bulk_beside_from()) e.bulk_beside = window;
 #endif
             read_lane(joined);
 #if FNX_DS41
