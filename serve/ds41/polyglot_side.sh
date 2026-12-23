@@ -10,6 +10,9 @@ set -uo pipefail
 here=$(dirname "$(realpath "$0")") out=$1 cname=$2 P=${POLY_DIR:-$HOME/sfnx-test/ds41-bench/polyglot}
 watch=''
 trap 'docker kill ds41-polyglot > /dev/null 2>&1; [[ -n $watch ]] && kill $watch 2> /dev/null; touch "$out/side.done"' EXIT
+# what goes on, written down from the outside (poly_record.py; a route log, if there is one, kept small): both end by themselves after the run
+setsid nice -n 5 taskset -c "${POLY_CPUS:-35,71}" python3 "$here/poly_record.py" host "$out" "$cname" > "$out/record.log" 2>&1 < /dev/null &
+( until [[ -e $out/routes.txt || -e $out/rc ]]; do sleep 5; done; [[ -e $out/routes.txt ]] && exec setsid taskset -c "${POLY_CPUS:-35,71}" bash "$here/squeeze_log.sh" "$out/routes.txt" ) > "$out/squeeze.log" 2>&1 < /dev/null &
 until compgen -G "$out/*.ready" > /dev/null && [[ -z ${GO:-} || -e $out/go ]]; do sleep 2; (( SECONDS < 60 )) || docker inspect "$cname" > /dev/null 2>&1 || exit 1; done
 end=$((SECONDS + 60 * ${MINUTES:-60})); rm -f "$P/stop"
 ( crashes=0

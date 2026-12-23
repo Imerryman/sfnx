@@ -7,7 +7,7 @@ container's network (loopback and nothing else), so that the code it tests reach
 Each exercise goes through benchmark.py's own run_test, as the recorded Qwen runs did (diff edits, two tries, the same tests), and leaves
 /work/RUN/LANG/exercises/practice/NAME/.aider.results.json where aider_stats.py looks for it. One that was interrupted, by a crash of the engine (a line in
 /work/crashes.log) or with the run, starts over from the pristine exercise and its first try, counts once, and says so (broken_off in RUN.done.jsonl);
-what is done is not done again. RUN.open.json: what each worker is on, and since when. Unlike there: a call may take an hour (the recorded engines never came near aider's ten
+what is done is not done again. RUN.open.json: what each worker is on, and since when. RUN.tests.jsonl: every run of an exercise's tests. Unlike there: a call may take an hour (the recorded engines never came near aider's ten
 minutes), and temperature and most tokens are the client's (model-settings: 0.6, 0.95, 32768)."""
 import json, os, shutil, sys, threading, time, traceback
 from pathlib import Path
@@ -30,8 +30,17 @@ lock, taken = threading.Lock(), set()
 two, tests = threading.Semaphore(2), benchmark.run_unit_tests   # tests at the same time, however many exercises: each has the CPU it has with two workers
 
 
-def in_turn(*x, **k):
-    with two: return tests(*x, **k)
+def in_turn(source, folder, *x, **k):   # and each written down: RUN.tests.jsonl
+    asked = time.time()
+    with two:
+        t, how = time.time(), "timed out"   # (that one is raised)
+        try:
+            why = tests(source, folder, *x, **k)
+            how = "failed" if why else "passed"
+            return why
+        finally:
+            with lock, open(W / f"{run}.tests.jsonl", "a") as f:
+                f.write(json.dumps(dict(ex=f"{Path(folder).parts[-4]}/{Path(folder).name}", at=t, waited=round(t - asked, 1), secs=round(time.time() - t, 1), how=how)) + "\n")
 
 
 benchmark.run_unit_tests = in_turn

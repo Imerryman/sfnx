@@ -1,0 +1,211 @@
+#!/usr/bin/env python3
+"""A Polyglot run in tidy tables (docs/ds41-bench.md says what each field is):
+
+    polyglot_metrics.py RUN POLYDIR OUTDIR PART...      PART: hold.sh's folders of the run, with poly_record.py's rec/ in them, in order
+
+OUTDIR/RUN.requests.jsonl, RUN.exercises.jsonl, RUN.intervals.jsonl: a line a request to the server, an exercise, and a stretch of the engine's own busy log.
+Numbers and names only, no text of a prompt or an answer. It needs the front end's tokenizer (front/vendor, TOKENIZER=data/tokenizer-...), so it runs where the
+server's image is: serve/ds41/polyglot_metrics.sh. A field nothing was measured for is null."""
+import bisect, json, os, re, statistics as st, sys, time
+from collections import defaultdict
+from pathlib import Path
+
+root = Path(__file__).resolve().parent.parent.parent
+sys.path.insert(0, str(root / "front/vendor"))
+run, P, dest, parts = sys.argv[1], Path(sys.argv[2]), Path(sys.argv[3]), [Path(p) for p in sys.argv[4:]]
+rows = lambda f: [json.loads(l) for l in open(f, errors="replace") if l.strip()] if Path(f).exists() else []
+text = lambda f: Path(f).read_text(errors="replace") if Path(f).exists() else ""
+r1 = lambda x, n=1: None if x is None else round(x, n)
+
+
+def tokenizer(d):
+    import strata_tokenizer as ST
+    vocab = json.loads((d / "vocab.json").read_text())
+    names = [None] * len(vocab)
+    for k, i in vocab.items(): names[i] = k
+    return ST.Tokenizer(names, (d / "merges.txt").read_text().split("\n"), json.loads((d / "token_type.json").read_text()), pre=json.loads((d / "tokenizer.json").read_text())["pre"])
+
+
+tok = tokenizer(Path(os.environ.get("TOKENIZER", root / "data/tokenizer-ds41")))
+memo = {}
+
+
+def count(s):
+    if s not in memo: memo[s] = len(tok.encode(s)) if s else 0
+    return memo[s]
+
+
+# --- the exercises: when each was open, and what is in its folder
+begun, done = defaultdict(list), {r["ex"]: r for r in rows(P / f"{run}.done.jsonl")}
+for b in rows(P / f"{run}.begun.jsonl"): begun[b["ex"]].append(b["at"])
+order = [l.strip() for l in open(P / "order.txt") if l.strip()]
+span = {ex: (begun[ex][-1], done[ex]["at"] if ex in done else time.time()) for ex in begun}   # its counted attempt
+
+
+def folder(ex): return P / run / ex.split("/")[0] / "exercises/practice" / ex.split("/")[1]
+
+
+def words(ex):   # what only its requests say: runs of six words of its instructions and of its files
+    d, w = folder(ex), []
+    for f in [*d.glob(".docs/*.md"), *(p for p in d.rglob("*") if p.is_file() and p.suffix in (".py", ".rs", ".go", ".js", ".java", ".cpp", ".h") and p.stat().st_size < 60000 and "node_modules" not in p.parts)]:
+        x = re.findall(r"\w+", text(f)); w += [" ".join(x[i:i + 6]) for i in range(0, len(x) - 6, 3)]
+    return set(w)
+
+
+own = {ex: words(ex) for ex in span}
+
+
+def whose(at, body):
+    open_ = [ex for ex, (a, b) in span.items() if a - 1 <= at <= b + 1]
+    if len(open_) < 2: return open_[0] if open_ else None
+    x = re.findall(r"\w+", body); said = {" ".join(x[i:i + 6]) for i in range(len(x) - 6)}
+    score = {ex: len(own[ex] & said) for ex in open_}
+    best = max(score, key=score.get)
+    return best if score[best] > 0 else None
+
+
+def kind(messages):   # what Aider asks for
+    first, last = str(messages[0].get("content")), str(messages[-1].get("content"))
+    if "summarize this partial conversation" in first: return "summary"      # its own history, when that gets long
+    if "Fix any errors below, if possible" in last: return "lint"             # what its lint step reports
+    if "failed to match" in last or "SEARCH/REPLACE block" in last and "# Fix" in last or "did not conform" in last: return "edit"
+    if "See the testing errors above" in last: return "tests"                 # the second try
+    return "first"
+
+
+def asked(ex):   # what Aider asked for, in order, by its own history: for the requests whose text the server kept only the beginning of
+    e = ["first"]
+    for m in re.finditer(r"^> # Fix (any errors) below|^#### See the (testing) errors above|^> #.*SEARCH/REPLACE blocks? (failed)|^> Only \d+ (reflections) allowed", text(folder(ex) / ".aider.chat.history.md"), re.M):
+        if m[4]: e.pop()   # that one was not sent
+        else: e.append("lint" if m[1] else "tests" if m[2] else "edit")
+    return e
+
+
+# --- the engine's log and the front end's, part by part
+requests, intervals = [], []
+for part in parts:
+    rec = part / "rec"
+    texts, off = {r["id"]: r for r in rows(rec / "texts.jsonl")}, json.loads(text(rec / "clock.json") or "{}").get("wall_minus_monotonic", 1797474935.6414)
+    live, progress = defaultdict(list), defaultdict(list)
+    for l in rows(rec / "live.jsonl"):
+        for s in l.get("slots") or []: live[s[2]].append((l["t"], s[1], s[7] or 0))
+    log = "\n".join(text(f) for f in sorted(part.glob("*.engine.log")))
+    solo = {(int(m[6]), int(m[7])): dict(rounds=int(m[8]), lookup_rounds=int(m[9]), round_ms=float(m[10])) for m in re.finditer(
+        r"slot (\d+): prompt (\d+) tokens = (\d+) reused \+ (\d+) read in \d+ ms, (\d+) generated in \d+ ms \([\d.]+ tok/s\), drafts (\d+) of (\d+), (\d+) rounds \((\d+) with lookup drafts, ([\d.]+) ms a round\)", log)}
+    cut_after = [m.start() for m in re.finditer("thinking budget reached", "\n".join(text(f) for f in sorted(part.glob("*.server.log"))))]
+    # the server's running count, for requests from before the recorder: tokens and seconds of one request only grow
+    track = []
+    for l in "\n".join(text(f) for f in sorted(part.glob("*.server.log"))).splitlines():
+        if m := re.match(r"\[sfnx\] (?:thinking|answering): (\d+) of .*?, ([\d.]+) tok/s, (\d+) s", l):
+            n, s = int(m[1]), int(m[3])
+            mine = next((t for t in track if t["n"] <= n and 0 <= s - t["s"] <= 60 and n - t["n"] <= 60 * 130), None)
+            if mine: mine["gap"] = max(mine["gap"], s - mine["s"]); mine.update(n=n, s=s)
+            else: track.append(dict(n=n, s=s, gap=0))
+        elif m := re.match(r"\[sfnx\] done: (\d+) tokens in (\d+) s", l):
+            t = min(track, key=lambda t: abs(t["n"] - int(m[1])) + abs(t["s"] - int(m[2])), default=None)
+            if t: progress[int(m[1])].append(t["gap"]); track.remove(t)
+    for r in rows(rec / "requests.jsonl"):
+        x, e = texts.get(r["id"]) or {}, r.get("engine") or {}
+        try: body = json.loads(x.get("input") or "{}")
+        except ValueError: body = {}   # (cut off at 65,536 characters)
+        messages = body.get("messages") or []
+        raw, at = x.get("input") or "", r["started_at"]
+        ex = whose(at + 1, raw) if messages or raw else None
+        if ex is None or r["state"] == "disconnected" and not messages[1:]: continue   # not Aider's
+        n, answer = e.get("output_tokens"), count(x.get("output") or "")
+        thought = None if n is None else max(0, n - answer - (1 if x.get("reasoning") else 0))
+        steps = [(t, g) for t, s, g in live.get(e.get("id")) or [] if s == "decoding"]
+        pauses, last = [], None
+        for t, g in steps:
+            if last and g > last[1]: pauses.append(t - last[0])
+            if not last or g > last[1]: last = (t, g)
+        d = dict(run=run, part=part.name, id=r["id"], ex=ex, kind=kind(messages) if messages else "summary" if "summarize this partial conversation" in raw[:4000] else None, start=round(at, 2), end=r1(r.get("finished_at"), 2), queue_s=r1(r.get("queue_s"), 2),
+                 prompt=e.get("prompt_tokens"), held=e.get("reused"), read=None if e.get("prompt_tokens") is None else e["prompt_tokens"] - (e.get("reused") or 0), read_s=r1((e.get("prompt_ms") or 0) / 1000, 2),
+                 first_word_s=r1(r.get("first_token_s"), 2), tokens=n, thinking=thought, answer=None if n is None else n - thought, thinking_cut=thought is not None and thought >= 24570,
+                 drafts=e.get("drafts_offered"), kept=e.get("drafts_accepted"), decode_s=r1((e.get("decode_ms") or 0) / 1000, 2), tok_s=e.get("decode_tok_s"), finish=e.get("finish") or r["state"],
+                 longest_pause_s=r1(max(pauses), 1) if len(pauses) > 2 else (progress.get(n) or [None])[-1])
+        d["windows"] = None if n is None or d["kept"] is None else n - d["kept"]
+        s = solo.get((d["kept"], d["drafts"]))
+        d.update(alone=bool(s), lookup_windows=s and s["lookup_rounds"], messages=len(messages), _m=[str(m.get("content")) for m in messages])
+        requests.append(d)
+    # stretches of the engine's own busy log, with what the cards showed meanwhile
+    t0 = None
+    if m := re.search(r"^(\d+):(\d+):(\d+) run ", text(part / "hold.log"), re.M):
+        day = time.gmtime(part.stat().st_mtime); year, (mon, dd) = day.tm_year, (int(part.name[:2]), int(part.name[2:4]))
+        import calendar
+        t0 = calendar.timegm((year, mon, dd, int(m[1]), int(m[2]), int(m[3])))
+    cards = defaultdict(list)
+    for l in text(part / "gpu.csv").splitlines()[1:]:
+        f = l.split(",")
+        if len(f) == 7 and t0: cards[int(f[1])].append((t0 + int(f[0]), *map(float, f[2:])))
+    host = [h for h in rows(rec / "host.jsonl") if "busy" in h]
+    was = None
+    for l in log.splitlines():
+        if m := re.match(r"sfnx busy ([\d.]+) to ([\d.]+) s: stage 0 (.*?); stage 1 (.*?); cpu pool busy (\d+)% of (\d+) ms; windows (\d+), a pass ([\d.]+) and ([\d.]+) ms; (\d+) drains", l):
+            a, b = float(m[1]) + off, float(m[2]) + off
+            stage = lambda s: {k.replace("-", "_"): int(v) for k, v in re.findall(r"([\w-]+) (\d+)%", s)}
+            seen = {}
+            for i, c in cards.items():
+                k = [bisect.bisect_left(c, (t,)) for t in (a, b)]; c = c[k[0]:k[1] + 1]
+                if c: seen[i] = dict(hot=max(v[1] for v in c), watt=round(st.mean(v[2] for v in c)), used_pct=round(st.mean(v[3] for v in c)), mem_mib=round(max(v[4] for v in c)), mhz=round(st.mean(v[5] for v in c)))
+            h = [x for x in host if a <= x["t"] <= b + 10]
+            intervals.append(dict(run=run, part=part.name, start=round(a, 1), end=round(b, 1), stage0=stage(m[3]), stage1=stage(m[4]), pool_busy_pct=int(m[5]), windows=int(m[7]), pass_ms=[float(m[8]), float(m[9])], drains=int(m[10]),
+                                  cold_a_window=None, moves=None, cards=[seen[i] for i in sorted(seen)], ram_available_mib=min((x["mem_mib"]["MemAvailable"] for x in h), default=None),
+                                  cpu_busy={g: round(st.mean(x["busy"][g] for x in h), 3) for g in h[0]["busy"]} if h else None))
+        elif m := re.match(r"ds41_hint_v1 mode=\d+ calls=(\d+) asked=(\d+)", l): now = dict(asked=int(m[2]))
+        elif (m := re.match(r"ds41_adapt_v1 on=\d started=(\d+)", l)) and intervals:   # the counters so far, at a request's end: shared out over the stretches since the last one
+            now["moves"] = int(m[1])
+            if was is not None:
+                some = [i for i in intervals[was["i"]:] if i["windows"]]
+                w = sum(i["windows"] for i in some)
+                for i in some: i["cold_a_window"], i["moves"] = round((now["asked"] - was["asked"]) / w, 1), round((now["moves"] - was["moves"]) * i["windows"] / w)
+            was = dict(now, i=len(intervals))
+
+# --- what needs the others: the try, what was read again, who else was at work
+requests.sort(key=lambda r: r["start"])
+by = defaultdict(list)
+for r in requests:
+    if r["start"] >= span[r["ex"]][0] - 1: by[r["ex"]].append(r)   # (an attempt that was broken off is not the exercise's)
+    else: r["broken_off"] = True
+for ex, rs in by.items():
+    second, before, mine, sent = False, [], [r for r in rs if r["kind"] != "summary"], asked(ex)
+    if any(r["kind"] is None for r in mine) and len(mine) <= len(sent):   # (an open exercise's history can be ahead by one)
+        for r, k in zip(mine, sent): r["kind"] = r["kind"] or k
+    for r in rs:
+        second = second or r["kind"] == "tests"
+        r["try"] = 2 if second else 1
+        shared = 0
+        for b in before:   # the leading messages both have, in tokens, and as far into the first that differs as they agree
+            k = 0
+            for x, y in zip(b, r["_m"]):
+                if x == y: k += count(x) + 4; continue
+                k += count(os.path.commonprefix([x, y])); break
+            shared = max(shared, k)
+        r["read_again"] = None if r["read"] is None or not r["_m"] else max(0, min(r["read"], shared - (r["held"] or 0)))
+        before.append(r["_m"])
+for r in requests:
+    a, b = r["start"] + (r["first_word_s"] or 0), r["end"] or r["start"]
+    lap = lambda x, y: max(0, min(b, y) - max(a, x))
+    others = [o for o in requests if o is not r and o["end"] and o["start"] < b and o["end"] > a]
+    r["beside_writer_s"] = r1(sum(lap(o["start"] + (o["first_word_s"] or 0), o["end"]) for o in others))
+    r["beside_read_s"] = r1(sum(lap(o["start"] + (o["queue_s"] or 0), o["start"] + (o["first_word_s"] or 0)) for o in others))
+    del r["_m"]
+
+tests = defaultdict(list)
+for t in rows(P / f"{run}.tests.jsonl"): tests[t["ex"]].append(t)
+exercises = []
+for i, ex in enumerate(order):
+    if ex not in done: continue
+    r, q, h = done[ex], by.get(ex) or [], text(folder(ex) / ".aider.chat.history.md")
+    res = json.loads(text(folder(ex) / ".aider.results.json") or "{}")
+    model, ran = sum((x["end"] or x["start"]) - x["start"] for x in q), [t for t in tests.get(ex, []) if t["at"] >= span[ex][0]]
+    exercises.append(dict(run=run, ex=ex, lang=ex.split("/")[0], place=i + 1, build=r.get("build"), effort=r.get("effort") or "high", outcomes=r.get("outcomes"), passed_first=bool((r.get("outcomes") or [0])[0]), passed=any(r.get("outcomes") or []),
+                          start=round(r["at"] - r["secs"], 1), wall_s=r["secs"], model_s=r1(model), tests_s=r1(sum(t["secs"] for t in ran)) if ran else None, else_s=r1(r["secs"] - model),
+                          requests=len(q), lint_rounds=sum(x["kind"] == "lint" for x in q), edit_rounds=sum(x["kind"] == "edit" for x in q), summaries=sum(x["kind"] == "summary" for x in q),
+                          tokens=r.get("completion_tokens"), thinking=sum(x["thinking"] or 0 for x in q), answer=sum(x["answer"] or 0 for x in q), prompt_tokens=r.get("prompt_tokens"), read=sum(x["read"] or 0 for x in q), read_again=sum(x.get("read_again") or 0 for x in q),
+                          thinking_cut=sum(x["thinking_cut"] for x in q), malformed_edits=r.get("num_malformed_responses"), test_timeouts=r.get("test_timeouts"), context_full=r.get("num_exhausted_context_windows"),
+                          syntax_errors=res.get("syntax_errors"), broken_off=r.get("broken_off", 0), lint_messages=h.count("# Fix any errors below, if possible")))
+dest.mkdir(parents=True, exist_ok=True)
+for name, table in (("requests", requests), ("exercises", exercises), ("intervals", intervals)):
+    (dest / f"{run}.{name}.jsonl").write_text("".join(json.dumps(x, separators=(",", ":")) + "\n" for x in table))
+print(f"{run}: {len(exercises)} exercises, {len(requests)} requests, {len(intervals)} stretches; requests without an exercise's name dropped, {sum(bool(r.get('broken_off')) for r in requests)} of attempts that were broken off")
