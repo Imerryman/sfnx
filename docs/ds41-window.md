@@ -49,7 +49,8 @@ does the same: the bits are promised for finite numbers. The rules are at the to
   window; whole windows of 13 to 16 rows. And that lab had three more settings on, which are gone since: the eight
   alone have not run together. The words between the cards have new rules since then, too (a deadline for each launch, an error that stays).
 
-`serve/ds41/window.sh` does all of it but the first three in 28 minutes, the kernels' tests first.
+`serve/ds41/window.sh` does all of it but the first three, the kernels' tests first: `PARTS=sets` with today's settings, all of them and all but one in 25 minutes, `PARTS=alone` with one at a time
+and every kernel's times. It ends with 0 only if every test passed and every run came with the settings, tokens, scores and window sizes it was asked for.
 
 ## Why less code is faster
 

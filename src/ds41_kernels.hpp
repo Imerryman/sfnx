@@ -106,6 +106,21 @@ struct EngramShare {
 inline size_t engram_words(int rows) { return size_t(rows) * (EG_WIDTH / 2); }
 void engram_send(const EngramShare& s, const float* own, int T, cudaStream_t st);
 void engram_gate_shared(float* R, const float* mix, const HcWrite& w, const EngramShare& s, const float* own, const float* gw, int T, float eps, cudaStream_t st);
+// One Engram layer's projection, as a stage's cards make it together
+struct EngramTask {
+    int layer = -1;                        // the layer that begins with its gate; the stage's first layer has nobody before it and is no task
+    const float* rows = nullptr;           // the window's Engram rows for it, [T] at this stride
+    int stride = 0, cols = 0;
+    Q8S part;                              // this card's EG_WIDTH / count rows of the matrix
+    int8_t* q = nullptr;                   // [T][cols], and [T][cols / 32]: the rows, rounded
+    float *d = nullptr, *own = nullptr;    // [T][EG_WIDTH / count]: this card's share, the gate's too
+    EngramShare share;
+    cudaEvent_t done = nullptr;            // its gate waits for this
+};
+// The layer beside whose experts it is made: two before its own, or the stage's first (lo)
+inline int engram_maker(const EngramTask& t, int lo) { return t.layer - 2 > lo ? t.layer - 2 : lo; }
+// Beside layer l of a window: what is due there, on the side stream, which has to wait for the window's stream to come to this layer
+void engram_ahead(const EngramTask* tasks, int n, int lo, int l, int T, cudaStream_t side, bool halves = false);
 
 // ---------------------------------------------------------------- the router (SPEC 6.1) and the CPU pool's request
 // logits = W . x (f32, every card the whole router), s = sqrt(softplus(logits)), the top TOPK of s + bias (ties: the

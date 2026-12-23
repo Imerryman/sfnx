@@ -1267,6 +1267,22 @@ void engram_gate_shared(float* R, const float* mix, const HcWrite& w, const Engr
     ck("engram_gate");
 }
 
+void engram_ahead(const EngramTask* tasks, int n, int lo, int l, int T, cudaStream_t side, bool halves) {
+    need_rows(T, "engram_ahead");
+    need(tasks && n >= 0 && l >= lo, "engram_ahead: the stage's tasks and one of its layers");
+    for (int i = 0; i < n; ++i) {
+        const EngramTask& t = tasks[i];
+        need(t.layer > lo && t.rows && t.cols > 0 && t.cols % 32 == 0 && t.stride >= t.cols && t.part.q && t.part.d && t.q && t.d && t.own && t.done, "engram_ahead: a task's layer, rows and room");
+        if (engram_maker(t, lo) != l) continue;
+        const int out = EG_WIDTH / t.share.count;
+        quantize_rows(t.rows, t.stride, t.cols, nullptr, t.q, t.d, T, side);
+        const DenseSeg s{t.part, t.q, t.d, t.own, out, t.cols, t.cols, out};
+        dense_rows(&s, 1, T, side, 0, halves);
+        engram_send(t.share, t.own, T, side);
+        need(cudaEventRecord(t.done, side) == cudaSuccess, "engram_ahead: the event its gate waits for");
+    }
+}
+
 static RouteArgs route_args(const RouteW& w, const float* x, const RouteOut& o, const Publish* pub, int T, int nexp, int topk) {
     need_rows(T, "route");
     need((nexp == NEXP && topk == TOPK) || (nexp == DS_NEXP && topk == DS_TOPK),
