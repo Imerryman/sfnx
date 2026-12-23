@@ -10,6 +10,7 @@
 
 #include "kernels.hpp"
 #include "hc_share.hpp"
+#include "q_share.hpp"
 #include "sum_direct.hpp"
 #include "model.hpp"
 #include "owned.hpp"
@@ -88,6 +89,8 @@ struct CardBuf {
     HcShare hc_share;                 // FNX_HC_SHARE: the hyper-connection reads' exchange (in: null without)
     RouterShare router_share;         // FNX_ROUTER_SHARE: the logits' exchange (flags: null without)
     unsigned* router_flags = nullptr;
+    QShare q_share;                   // FNX_Q_SHARE: the queries' exchange (q_flags: null without)
+    unsigned* q_flags = nullptr;
     AttRing att_ring;   // the attention partials' merge
     QsaX qx;            // QSA's selection across the cards (each card scores its own blocks)
     int* ctl;                         // [0] window position, [1] ring tag (as unsigned)

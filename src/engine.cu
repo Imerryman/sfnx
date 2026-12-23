@@ -389,6 +389,7 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
             ck(cudaMemset(b->hc_share.in, 0, hc_share_words() * sizeof(unsigned long long)), "hc share");
         }
         if (router_share_rows()) b->router_flags = dalloc<unsigned>(NCARD), b->router_share.card = c, b->router_share.err = b->ring.err;
+        if (q_share_rows()) b->q_flags = dalloc<unsigned>(NCARD + 1), b->q_share.card = c, b->q_share.err = b->ring.err;
         b->qx.card = c;
         qsa_preload();
         b->qx.in = dalloc<unsigned long long>(qsax_in_words());
@@ -421,6 +422,7 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
             cb_[c]->direct.peer_ag[k] = cb_[k]->direct.ag;
             cb_[c]->hc_share.peer[k] = cb_[k]->hc_share.in;
             cb_[c]->router_share.logits[k] = cb_[k]->logits, cb_[c]->router_share.flags[k] = cb_[k]->router_flags;
+            cb_[c]->q_share.qg[k] = cb_[k]->qg, cb_[c]->q_share.flags[k] = cb_[k]->q_flags;
             cb_[c]->qx.peer_in[k] = cb_[k]->qx.in;
             cb_[c]->qx.peer_flags[k] = cb_[k]->qx.flags;
             cb_[c]->qx.peer_keys[k] = cb_[k]->qx.keys;
@@ -606,6 +608,7 @@ void Engine::clear_rings() {
         if (b.direct.in) sum_direct_clear(b.direct);
         if (b.hc_share.in) ck(cudaMemset(b.hc_share.in, 0, hc_share_words() * sizeof(unsigned long long)), "ring clear");
         if (b.router_flags) ck(cudaMemset(b.router_flags, 0, NCARD * sizeof(unsigned)), "ring clear");
+        if (b.q_flags) ck(cudaMemset(b.q_flags, 0, NCARD * sizeof(unsigned)), "ring clear");
         ck(cudaMemset(b.qx.flags, 0, qsax_flag_words() * sizeof(unsigned)), "ring clear");
         ck(cudaMemset(b.qx.gflags, 0, NCARD * sizeof(unsigned)), "ring clear");
         ck(cudaMemset(b.qx.gcount, 0, sizeof(unsigned)), "ring clear");
@@ -1088,6 +1091,31 @@ void Engine::ple_dense(const CardW& w, CardBuf& b, int T) {
     dense(w.ple_value, b.ple_emb, b.xq, b.ple_val, b, T);
 }
 
+// q (with its gates), k and v of a window's rows: every head's, or with FNX_Q_SHARE q and gates of the card's own heads and
+// the others' q from their cards; one_launch: the three matrices in one launch, where they are of the size it is compiled for
+void Engine::qkv(CardBuf& b, const LayerW& L, int T, const unsigned* tag, int call, bool one_launch) {
+    const bool q8 = L.wq.s.q && L.wk.s.q && L.wv.s.q && !L.wq.s.h && !L.wk.s.h && !L.wv.s.h && L.wq.n_in == L.wk.n_in && L.wq.n_in == L.wv.n_in;
+    const int stride[3] = {L.wq.n_out, L.wk.n_out, L.wv.n_out};
+    if (b.q_flags && T >= q_share_rows() && q8) {
+        const size_t h0 = (size_t) qhead_lo(NCARD, b.q_share.card) * 2 * HD, n = (size_t) qhead_hi(NCARD, b.q_share.card) * 2 * HD - h0;
+        Q8S own = L.wq.s;
+        own.q += h0 * L.wq.n_in, own.d += h0 * (L.wq.n_in / 32);
+        const Q8S ws[3] = {own, L.wk.s, L.wv.s};
+        const int rows[3] = {(int) n, L.wk.n_out, L.wv.n_out};
+        float* const outs[3] = {b.qg + h0, b.k, b.v};
+        q8s_gemv_segs(ws, rows, outs, stride, 3, L.wq.n_in, b.xq, T, b.st);
+        q_swap(b.q_share, T, tag, call, b.st);
+    } else if (one_launch && q8 && stride[0] + stride[1] + stride[2] >= 8192) {   // compiled for 8192 rows and more
+        const Q8S ws[3] = {L.wq.s, L.wk.s, L.wv.s};
+        float* const outs[3] = {b.qg, b.k, b.v};
+        q8s_gemv_segs(ws, stride, outs, stride, 3, L.wq.n_in, b.xq, T, b.st);
+    } else {
+        dense(L.wq, b.mixed, b.xq, b.qg, b, T);
+        dense(L.wk, b.mixed, b.xq, b.k, b, T);
+        dense(L.wv, b.mixed, b.xq, b.v, b, T);
+    }
+}
+
 // an attention layer's mixer after its hc read (mixed in b.xq): q/k/v, the window's K/V into kc/vc at ctl[0], the
 // attention, the output projection into b.bo_a
 void Engine::attention(int T, CardBuf& b, const CardW& w, const LayerW& L, uint16_t* kc, uint16_t* vc, const int* ctl,
@@ -1098,17 +1126,7 @@ void Engine::attention(int T, CardBuf& b, const CardW& w, const LayerW& L, uint1
     const unsigned* tag = (const unsigned*) (ctl + 1);
     qsa_head(L.idx_wq, L.idx_wk, b.mixed, b.qsa_y, L.idx_qn, L.idx_kn, qsa_ring, qsa_pooled, b.pg, b.qsa_q, b.qsa_scores, max_ctx_ / 4, ctl, T,
              m_.eps, rope_of(b.mrope), b.qx, tag, call, b.st);
-    if (L.wq.s.q && L.wk.s.q && L.wv.s.q && L.wq.n_in == L.wk.n_in && L.wq.n_in == L.wv.n_in &&
-        L.wq.n_out + L.wk.n_out + L.wv.n_out >= 8192) {   // q, k and v in one launch (compiled for 8192 rows and more)
-        const Q8S ws[3] = {L.wq.s, L.wk.s, L.wv.s};
-        const int rows[3] = {L.wq.n_out, L.wk.n_out, L.wv.n_out};
-        float* const outs[3] = {b.qg, b.k, b.v};
-        q8s_gemv_segs(ws, rows, outs, rows, 3, L.wq.n_in, b.xq, T, b.st);
-    } else {
-        dense(L.wq, b.mixed, b.xq, b.qg, b, T);
-        dense(L.wk, b.mixed, b.xq, b.k, b, T);
-        dense(L.wv, b.mixed, b.xq, b.v, b, T);
-    }
+    qkv(b, L, T, tag, call, true);
     attn_prep_append(b.qg, b.k, b.v, L.q_norm, L.k_norm, kc, vc, b.pg, b.att_ring.card, T, ctl, m_.eps, rope_of(b.mrope), b.st);
     qsa_pick_end(b.qsa_cells, b.qsa_ncells, ctl, LaneRows{}, T, b.qx, tag, call, b.st);
     attn(b.qg, kc, vc, b.pg, b.att, b.att_ring, tag, call, ctl, T, b.att_part, b.st, b.qsa_cells, b.qsa_ncells);
@@ -1302,9 +1320,7 @@ void Engine::enqueue_batch(const std::vector<int>& lanes) {
             } else {
                 if (!L.idx_wq) dense(L.idx_qk, b.mixed, b.xq, b.qsa_y, b, T);
                 else qsa_proj(L.idx_wq, L.idx_wk, b.mixed, b.qsa_y, T, b.st);
-                dense(L.wq, b.mixed, b.xq, b.qg, b, T);
-                dense(L.wk, b.mixed, b.xq, b.k, b, T);
-                dense(L.wv, b.mixed, b.xq, b.v, b, T);
+                qkv(b, L, T, (const unsigned*) (b.ctl + 1), 128 + l, false);
                 const int mp = max_ctx_ / 4;
                 for (int r = 0; r < T; ++r) {   // every row's indexer query and keys, then its selection list sent
                     const LaneDev& LD = b.lanes[(size_t) lanes[r]];
@@ -1402,9 +1418,7 @@ void Engine::enqueue_rows(const std::vector<int>& lanes, const std::vector<int>&
             } else {
                 if (!L.idx_wq) dense(L.idx_qk, b.mixed, b.xq, b.qsa_y, b, T);
                 else qsa_proj(L.idx_wq, L.idx_wk, b.mixed, b.qsa_y, T, b.st);
-                dense(L.wq, b.mixed, b.xq, b.qg, b, T);
-                dense(L.wk, b.mixed, b.xq, b.k, b, T);
-                dense(L.wv, b.mixed, b.xq, b.v, b, T);
+                qkv(b, L, T, (const unsigned*) (b.ctl + 1), 128 + l, false);
                 const int mp = max_ctx_ / 4;
                 for (int i = 0; i < nl; ++i) {   // every lane's indexer rows, then the selection lists sent
                     const LaneDev& LD = b.lanes[(size_t) lanes[i]];
@@ -1606,9 +1620,7 @@ void Engine::mtp_enqueue_lanes(int c, const std::vector<DraftAsk>& asks) {
     hc_mix(b, b.mtp_R, nullptr, nullptr, L.hc_norm[0], L.hc_down[0], L.hc_up[0], L.hc_inj[0], L.hc_inj_q8[0], eps, b.inj_a, T, tag, 0);
     if (!L.idx_wq) dense(L.idx_qk, b.mixed, b.xq, b.qsa_y, b, T);
     else qsa_proj(L.idx_wq, L.idx_wk, b.mixed, b.qsa_y, T, b.st);
-    dense(L.wq, b.mixed, b.xq, b.qg, b, T);
-    dense(L.wk, b.mixed, b.xq, b.k, b, T);
-    dense(L.wv, b.mixed, b.xq, b.v, b, T);
+    qkv(b, L, T, tag, 128, false);
     each_lane([&](const LaneDev& LD, const KvPages& pg, size_t r, int k, const int* ctl) {
         qsa_index(b.qsa_y + r * qsa_rows(), L.idx_qn, L.idx_kn, LD.mtp_ring, b.mtp_qsa_pooled, pg, b.qsa_q + r * 512, ctl, k, eps, rope_of(LD.mrope), b.att_ring.card,
                   b.st);

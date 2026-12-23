@@ -2324,10 +2324,12 @@ void q8s_run(const Q8Segs& g, int rows, int cols, const void* y, int T, void* st
     const block_q8_1* yq = (const block_q8_1*) y;
     cudaStream_t s = (cudaStream_t) st;
     // rows per warp: four for big matrices (activation loads shared by more rows), one when that leaves few blocks. The
-    // segmented variant only for its one use, q/k/v (8192 rows and more): fewer kernels to compile
+    // segmented variant only for its two uses, q/k/v (8192 rows and more) and a card's part of them (FNX_Q_SHARE: half
+    // of that or more): fewer kernels to compile
     if constexpr (SEG) {
-        if (rows < 8192) throw std::runtime_error("q8s_gemv_segs: compiled for 8192 rows or more (q, k and v)");
-        q8s_launch<4, SEG>(g, rows, cols, yq, T, s);
+        if (rows < 4096) throw std::runtime_error("q8s_gemv_segs: compiled for 4096 rows or more (q, k and v, or a card's part)");
+        if (rows >= 8192) q8s_launch<4, SEG>(g, rows, cols, yq, T, s);
+        else q8s_launch<2, SEG>(g, rows, cols, yq, T, s);
     } else if (q8s_width_) {   // a bench's
         if (q8s_width_ == 1) q8s_launch<1, SEG>(g, rows, cols, yq, T, s);
         else if (q8s_width_ == 2) q8s_launch<2, SEG>(g, rows, cols, yq, T, s);

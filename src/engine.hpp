@@ -50,6 +50,9 @@ int hc_share_rows();
 // FNX_ROUTER_SHARE=R: in windows of R rows or more each card makes its part of the router's rows, for all of them
 // (kernels.hpp RouterShare; it needs FNX_ROUTER16=1); 0, the default: every card makes every row. Read once
 int router_share_rows();
+// FNX_Q_SHARE=R: in windows of R rows or more each card makes the queries of its own heads, for all of them (q_share.hpp);
+// 0, the default: every card makes every head's. Read once
+int q_share_rows();
 // FNX_ROPE_SCALE=S: YaRN over the trained length, so the context can reach trained x S; 0 when it is not set or 1.
 // Read at each call like ring_f32 (the Engine and the lab's identity record); anything else not above 1 throws
 double rope_scale();
@@ -520,6 +523,7 @@ private:
     // xf: the f32 rows xq was quantized from, which an F16 matrix reads (null where only Q8_0 is loaded)
     void dense(const DW& W, const float* xf, const void* xq, float* out, CardBuf& b, int T);
     void ple_dense(const CardW& w, CardBuf& b, int T);
+    void qkv(CardBuf& b, const LayerW& L, int T, const unsigned* tag, int call, bool one_launch);
     void attention(int T, CardBuf& b, const CardW& w, const LayerW& L, uint16_t* kc, uint16_t* vc, const int* ctl,
                    uint16_t* qsa_ring, uint16_t* qsa_pooled, int call);
     void ffn_half(int T, int call, CardBuf& b, const CardW& w, const LayerW& L, float* R, const int* ctl);

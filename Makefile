@@ -283,7 +283,7 @@ ENG_MODEL := $(if $(filter 1,$(FNX_27B)),s27_,$(if $(filter 1,$(FNX_NANO)),nano_
 ENG_EXTRA := $(if $(filter 1,$(FNX_NANO)),build/nano_kernels.o build/nano_model.o,)
 ENG_OBJ := build/gguf.o build/model.o build/ple_io.o build/store.o $(KERN_OBJ) build/moe_mma.o build/$(ENG_MODEL)engine.o build/engine_common.o build/peer_probe.o build/$(ENG_MODEL)prefill.o build/session.o build/batch.o $(ENG_EXTRA)
 ENG_OBJ += build/seq_state.o
-ENG_OBJ += $(if $(ENG_MODEL),,build/sum_direct.o build/hc_share.o)   # FNX_RING_DIRECT and FNX_HC_SHARE, engine.cu's windows
+ENG_OBJ += $(if $(ENG_MODEL),,build/sum_direct.o build/hc_share.o build/q_share.o)   # FNX_RING_DIRECT, FNX_HC_SHARE and FNX_Q_SHARE, engine.cu's windows
 ENG_OBJ += build/engine_stages.o   # ds41 (WP5): the pipeline stages' windows (a model without stages compiles its stubs)
 PIC := -Xcompiler -fPIC
 build/kernels_p%.o: src/kernels.cu $(STAMPS)
@@ -341,7 +341,7 @@ bin/fnx_run bin/sample_test bin/cache_test bin/lanes_test bin/batch_test bin/nan
 # model's code (gguf, model) to the library
 LAB_OBJ := $(KERN_OBJ) build/moe_mma.o build/engine.o build/engine_common.o build/peer_probe.o build/prefill.o build/session.o build/batch.o build/pic/tool_fnx_run.o
 LAB_OBJ += build/engine_stages.o   # ds41 (WP5)
-LAB_OBJ += build/sum_direct.o build/hc_share.o
+LAB_OBJ += build/sum_direct.o build/hc_share.o build/q_share.o
 LAB_OBJ += build/seq_state.o       # shared host state accounting/destruction must resolve inside the lab too
 build/pic/tool_fnx_run.o: tools/fnx_run.cpp $(STAMPS)
 	@mkdir -p build/pic

@@ -1310,6 +1310,16 @@ int router_share_rows() {
     return rows;
 }
 
+int q_share_rows() {
+    static const int rows = [] {
+        const long long v = env_int("FNX_Q_SHARE", 0);
+        if (v < 0 || v > MAXT) throw std::runtime_error("FNX_Q_SHARE: 0 (off) to " + std::to_string(MAXT) + " rows, got " + std::to_string(v));
+        if (v && (NCARD < 2 || FNX_27B || FNX_35B || FNX_NANO || FNX_DS41)) throw std::runtime_error("FNX_Q_SHARE: Flash-Next's engine on two cards or more");
+        return (int) v;
+    }();
+    return rows;
+}
+
 bool ring_direct() {
     const long long v = env_int("FNX_RING_DIRECT", 0);
     if (v != 0 && v != 1) throw std::runtime_error("FNX_RING_DIRECT: 0 or 1, got " + std::to_string(v));
