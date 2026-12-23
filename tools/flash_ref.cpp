@@ -10,7 +10,7 @@
 //   ids [T]; at.streams, at.indexer, at.logits, at.whole, at.draft: the rows the others below are for
 //   streams.B [16][3][N]     block B's residual streams, one after the other
 //   picks.B, weights.B [T][10], edge.B [T][2]   experts in order, their weights, and the 10th and 11th best of logit + bias: a near tie may flip
-//   indexer.B [64][top k]    the positions kept, ascending (texts longer than that)
+//   indexer.B [64][2048]     the positions kept, ascending: for rows that have more than that to choose from, so none in a shorter text
 //   top.ids, top.logits [64][64]; whole [5][vocabulary]
 //   draft.ids [64][3], draft.D.ids, draft.D.logits [64][64], draft.D.hidden [64][N]   for D = 1, 2, 3: the draft chain after each row of at.draft,
 //                            greedy; picks, weights and edge of the draft block are for the rows before those
@@ -193,7 +193,12 @@ int record(int argc, char** argv) {
 
     File out;
     Hook h, hd;
-    h.streams = spread(T, 16), h.indexer = spread(T, 64);
+    char kept[32] = "";
+    llama_model_meta_val_str(model.get(), "nemochonk.attention.indexer.top_k", kept, sizeof kept);
+    const int K = std::atoi(kept);
+    if (K < 1) throw std::runtime_error(std::string(argv[2]) + " does not say how many positions its indexer keeps");
+    h.streams = spread(T, 16), h.indexer = spread(std::max(0, T - K), 64);
+    for (int32_t& r : h.indexer) r += K;
     std::vector<int32_t> steps, whole;
     for (int r = T - 64; r < T; ++r) steps.push_back(r);
     for (int k = 0; k < 5; ++k) whole.push_back(T - 64 + k * 63 / 4);
