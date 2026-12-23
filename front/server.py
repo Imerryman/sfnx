@@ -292,8 +292,9 @@ SLOT_GONE = object()
 
 class ContextOverflow(ValueError):
     """The prompt, or it and the reply asked for, does not fit the context: a 400.  `anthropic`: the same in the words of
-    Anthropic's API, which /v1/messages answers with.  Claude Code compacts on those; a 400 it does not know it sends
-    again, then once more without its earlier thinking, which stays out of the conversation for good if that is taken."""
+    Anthropic's API, which /v1/messages answers with: what Claude Code's documentation names, with the numbers it looks for.
+    (2.1.354 compacted on the other wording as well when tried.  A 400 it does not know it sends again, by that
+    documentation, then once more without its earlier thinking, and leaves that out from then on if it is taken.)"""
 
     def __init__(self, message: str, anthropic: str):
         super().__init__(message)
