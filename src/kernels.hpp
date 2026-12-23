@@ -128,10 +128,12 @@ size_t attn_scratch_floats(int nq);
 __host__ __device__ inline int kv_card(int j) { return j % NCARD; }
 __host__ __device__ inline int kv_local_block(int j) { return j / NCARD; }
 // The paged K/V pool (per card): a page holds 192 positions (48 blocks, 48 / NCARD on each card: this card's kvp_rows local rows)
-// for every attention layer and the draft layer: per layer its K rows, V rows (NKVH * HD f16 each) and the 48 pooled
-// QSA keys (128 f16 each; every card holds every block's). A sequence's page table maps its logical pages to
-// physical ones; a layer's K, V and pooled pointers are the pool plus their offsets in a page, and an index is placed
-// by page: K/V local row r at page pt[r / rows], pooled block b at page pt[b / 48].
+// for every attention layer and the draft layer: per layer its K rows, V rows (NKVH * HD f16 each) and the pooled QSA
+// keys (128 f16 each) of the card's own 48 / NCARD blocks: a block's key is kept with its positions, on kv_card(block)
+// only (QSA scores each block on its own card and the cards merge their selections, qsa.cuh). A sequence's page table
+// maps its logical pages to physical ones; a layer's K, V and pooled pointers are the pool plus their offsets in a page,
+// and an index is placed by page: K/V local row r at page pt[r / rows], pooled block b at page pt[b / 48], place
+// (b % 48) / NCARD.
 // int8 K/V (the default; FNX_KV8=0: f16): the K and V rows int8 in groups of 32 with an f16 scale each (llama.cpp's
 // q8_0); a layer's slot holds its K rows (int8), their scales, the V rows, their scales, then the pooled keys (f16
 // either way: QSA's block selection reads them). The pool then has as many more pages as fit in the f16 pool's bytes.
@@ -159,7 +161,7 @@ inline size_t kvp_rows_halves(int card, bool q8) {
     return q8 ? (size_t) kvp_rows(card) * NKVH * HD / 2 + (size_t) kvp_rows(card) * NKVH * HD / KV8_GROUP
               : (size_t) kvp_rows(card) * NKVH * HD;
 }
-inline size_t kvp_slot(int card, bool q8) { return 2 * kvp_rows_halves(card, q8) + (size_t) KVP_BLOCKS * 128; }   // halves
+inline size_t kvp_slot(int card, bool q8) { return 2 * kvp_rows_halves(card, q8) + (size_t) KVP_BLOCKS / NCARD * 128; }   // halves
 inline size_t kvp_page(int card, bool q8) { return KVP_SLOTS * kvp_slot(card, q8); }                            // halves
 inline size_t kvp_slot(int card) { return kvp_slot(card, kv_q8()); }
 inline size_t kvp_page(int card) { return kvp_page(card, kv_q8()); }
@@ -181,10 +183,13 @@ __device__ __forceinline__ size_t kvq_row(const KvPages& g, int r) {
 __device__ __forceinline__ size_t kvq_scale(const KvPages& g, int r) {
     return (size_t) g.pt[r / g.rows] * g.page + (size_t) g.rows * NKVH * HD / 2 + (size_t) (r % g.rows) * NKVH * HD / KV8_GROUP;
 }
+// block b's pooled key, on its own card (kv_card(b)): the page's own blocks in order
 __device__ __forceinline__ size_t kvp_block(const KvPages& g, int b) {
-    return (size_t) g.pt[b / KVP_BLOCKS] * g.page + (size_t) (b % KVP_BLOCKS) * 128;
+    return (size_t) g.pt[b / KVP_BLOCKS] * g.page + (size_t) ((b % KVP_BLOCKS) / NCARD) * 128;
 }
 #endif
+// how many of the blocks [0, nv) card c holds
+__host__ __device__ inline int kv_owned_blocks(int nv, int c) { return nv > c ? (nv - c + NCARD - 1) / NCARD : 0; }
 // a batched window's rows, each from a lane of its own: device arrays of a row's lane's ctl (its first word is the
 // row's position) and page table. Empty (pos null): the rows are one sequence's, at *pos0 + t, on the KvPages' table
 struct LaneRows {
@@ -199,26 +204,55 @@ __device__ __forceinline__ KvPages row_pages(KvPages g, const LaneRows& lr, int 
 }
 #endif
 // QSA (see qsa.cuh): the indexer's projection (from wq/wk on x, or y already holding it when wq is null), its query,
-// the raw key into ring (QSA_RING x 128 f16), a completed block's pooled key into pooled (f16 rows of 128), and for
-// rows seeing more than 512 blocks the scores and the selected positions: cells[t] (qsa_maxsel() each), n_cells[t]
-// (-1: dense)
+// the raw key into ring (QSA_RING x 128 f16), a completed block's pooled key into pooled on the block's own card (f16
+// rows of 128), and for rows seeing more than 512 blocks the selected positions: cells[t] (qsa_maxsel() each, this
+// card's local positions), n_cells[t] (-1: dense)
 int qsa_maxsel();
 int qsa_rows();
 int qsa_ring_rows();
 // the prompt path's rows per chunk, before any raw-key ring is allocated (the rings hold a chunk and a block back)
 void set_prompt_rows(int rows);
+// QSA's selection across the cards. Decode: each card scores its own blocks, sends its QSA_TOP highest (key | local block
+// << 32 words) into every other card's slot and raises a flag there (the call's tag); each card merges the lists. The
+// prompt path: each card copies its own blocks' keys into every card's keys (flat, [block][128] f16) and raises a flag;
+// the selection then scores every block as before. Receive slots and flags are this card's; peer_* every card's (P2P;
+// peer_x[card] is this card's own). Flags are cleared with the rings (their tags restart)
+struct QsaX {
+    int card = 0;
+    unsigned long long* in = nullptr;     // [2 sets][NCARD from][MAXT][QSA_TOP]
+    unsigned* flags = nullptr;            // [2 sets][NCARD from][MAXT]
+    unsigned long long* own = nullptr;    // [MAXT][QSA_TOP]: this card's list
+    uint16_t* keys = nullptr;             // the prompt path's gathered keys: [max_pools + 64][128] f16
+    unsigned* gflags = nullptr;           // [NCARD from]
+    unsigned* gcount = nullptr;           // the gather's finished blocks (reset by the last)
+    unsigned* err = nullptr;              // the ring's: bit 1, a peer's list or keys never came
+    unsigned long long* peer_in[NCARD] = {};
+    unsigned* peer_flags[NCARD] = {};
+    uint16_t* peer_keys[NCARD] = {};
+    unsigned* peer_gflags[NCARD] = {};
+};
+size_t qsax_in_words();
+size_t qsax_flag_words();
+size_t qsax_own_words();
+size_t qsax_keys_halves(int max_pools);
+// the decode path's per-row scores of this card's own blocks: [MAXT][qsa_own_ld(max_pools)] floats
+int qsa_own_ld(int max_pools);
 // the indexer's per-row steps alone, for rows already projected (y): the query, the raw keys, the completed blocks
 void qsa_index(const float* y, const float* qn, const float* kn, uint16_t* ring, uint16_t* pooled, const KvPages& g, float* q, const int* pos0, int T,
-               float eps, Rope base, void* st);
-// the scores and the selection of rows whose query is in q
-void qsa_select(const float* q, const uint16_t* pooled, const KvPages& g, float* scores, int* cells, int* n_cells, int max_pools, const int* pos0, int T,
-                int card, void* st);
-// the same with the decode path's scores (qsa's), for a batched window's T rows of their own lanes (lr)
-void qsa_select_lanes(const float* q, const uint16_t* pooled, const KvPages& g, float* scores, int* cells, int* n_cells, int max_pools,
-                      const LaneRows& lr, int T, int card, void* st);
-void qsa(const uint16_t* wq, const uint16_t* wk, const float* x, float* y, const float* qn, const float* kn, uint16_t* ring,
-         uint16_t* pooled, const KvPages& g, float* q, float* scores, int* cells, int* n_cells, int max_pools, const int* pos0, int T, float eps,
-         Rope base, int card, void* st);
+               float eps, Rope base, int card, void* st);
+// the prompt path: every card's keys of the blocks the chunk's T rows see (from *pos0), onto every card's qx.keys, and
+// the wait for the other cards' (tag: the chunk's; call: the layer's). Then qsa_select scores and selects as before
+void qsa_gather(const uint16_t* pooled, const KvPages& g, const QsaX& qx, const int* pos0, int T, const unsigned* tag, int call, void* st);
+void qsa_select(const float* q, const QsaX& qx, float* scores, int* cells, int* n_cells, int max_pools, const int* pos0, int T, int card, void* st);
+// decode: the projection (wq not null), the query and keys, then this card's scores and its list sent (qsa_pick_begin);
+// the cells after qsa_pick_end (the other cards' lists merged). Between the two the card can do work of its own while
+// the lists travel. ls: [MAXT][qsa_own_ld] floats. Rows of one sequence (pos0) or of lanes (lr, qsa_pick_begin_lanes)
+void qsa_head(const uint16_t* wq, const uint16_t* wk, const float* x, float* y, const float* qn, const float* kn, uint16_t* ring,
+              uint16_t* pooled, const KvPages& g, float* q, float* ls, int max_pools, const int* pos0, int T, float eps, Rope base,
+              const QsaX& qx, const unsigned* tag, int call, void* st);
+void qsa_pick_begin(const float* q, const uint16_t* pooled, const KvPages& g, float* ls, int max_pools, const int* pos0, const LaneRows& lr,
+                    int T, const QsaX& qx, const unsigned* tag, int call, void* st);
+void qsa_pick_end(int* cells, int* n_cells, const int* pos0, const LaneRows& lr, int T, const QsaX& qx, const unsigned* tag, int call, void* st);
 // the merge of the cards' attention partials: this card's receive slots ([2 sets][NCARD - 1 steps][ATT_ROWS][ATT_OWN heads][HD + 2] fp32
 // words) and the next card's
 struct AttRing {

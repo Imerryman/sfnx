@@ -77,6 +77,7 @@ struct CardBuf {
     float* ple_hsnap;
     Ring ring;
     AttRing att_ring;   // the attention partials' merge
+    QsaX qx;            // QSA's selection across the cards (each card scores its own blocks)
     int* ctl;                         // [0] window position, [1] ring tag (as unsigned)
     int* mrope = nullptr;             // the current lane's rotary table (its LaneDev::mrope)
     cudaEvent_t ev0, ev1;

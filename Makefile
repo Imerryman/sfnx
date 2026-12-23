@@ -6,7 +6,7 @@
 #   make install    the systemd unit (serve/sfnx.service.in for this checkout and user, port 8080), enabled at boot;
 #                   CONFIG=path runs that config instead of serve/sfnx.json (it may live outside the checkout)
 #   make test-bin   the test programs (bin/fnx_run, bin/batch_test, bin/cache_test, bin/sample_test, bin/gguf_test,
-#                   bin/topk_test, bin/sfnx_input_test, bin/batch_plan_test, bin/stage_test,
+#                   bin/topk_test, bin/qsa_split_test, bin/sfnx_input_test, bin/batch_plan_test, bin/stage_test,
 #                   bin/pf_ring_plan_test, bin/rope_test, bin/card_check_test)
 #   make ref        llama.cpp's reference tools (ref/fnx_ref, ref/fnx_logref, ref/img_logref, ref/mmid_bench)
 #   make trace      the CUPTI kernel tracer for `tools/lab.sh trace` and the *_trace.sh scripts
@@ -45,7 +45,7 @@ tools/trace/libcupti_trace.so: tools/trace/cupti_trace.cpp
 MAKEFLAGS += --no-builtin-rules
 .SUFFIXES:
 build: bin/sfnx bin/sfnx-vision
-test-bin: bin/fnx_run bin/batch_test bin/cache_test bin/sample_test bin/gguf_test bin/topk_test bin/sfnx_input_test bin/batch_plan_test \
+test-bin: bin/fnx_run bin/batch_test bin/cache_test bin/sample_test bin/gguf_test bin/topk_test bin/qsa_split_test bin/sfnx_input_test bin/batch_plan_test \
           bin/stage_test bin/pf_ring_plan_test bin/rope_test bin/card_check_test bin/ple_test
 CONFIG ?= $(if $(filter nano,$(FNX_MODEL)),serve/sfnx-nano.json,serve/sfnx.json)
 # The config is checked as the front end checks it before loading anything (front.check_config), so a config it would
@@ -223,7 +223,7 @@ bin/s27_run: build/tool_s27_run.o $(ENG_OBJ)
 bin/s27_bw_probe: build/tool_s27_bw_probe.o
 	@mkdir -p bin
 	$(NVCC) $(NVFLAGS) -o $@ $^
-bin/kbench bin/s27_probe bin/s27_ring_test bin/moe_mma_bench bin/topk_test: bin/%: build/tool_%.o $(KERN_OBJ) build/moe_mma.o
+bin/kbench bin/s27_probe bin/s27_ring_test bin/moe_mma_bench bin/topk_test bin/qsa_split_test: bin/%: build/tool_%.o $(KERN_OBJ) build/moe_mma.o
 	@mkdir -p bin
 	$(NVCC) $(NVFLAGS) -o $@ $^
 bin/sfnx: build/tool_sfnx.o $(ENG_OBJ)

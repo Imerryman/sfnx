@@ -242,7 +242,7 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
         b->qsa_pooled.assign(NL, nullptr);
         b->qsa_y = dalloc<float>((size_t) MAXT * qsa_rows());
         b->qsa_q = dalloc<float>((size_t) MAXT * 512);
-        b->qsa_scores = dalloc<float>((size_t) MAXT * (max_ctx / 4));
+        b->qsa_scores = dalloc<float>((size_t) MAXT * qsa_own_ld(max_ctx / 4));   // this card's blocks' scores
         b->qsa_cells = dalloc<int>((size_t) MAXT * qsa_maxsel());
         b->qsa_ncells = dalloc<int>(MAXT);
         const size_t snap_floats = (size_t) (MAXT - 1) * w.nv() * HS * HS;
@@ -272,6 +272,17 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
         b->att_ring.card = c;
         b->att_ring.in = dalloc<unsigned long long>(att_ring_words());
         b->att_ring.err = b->ring.err;
+        b->qx.card = c;
+        b->qx.in = dalloc<unsigned long long>(qsax_in_words());
+        b->qx.flags = dalloc<unsigned>(qsax_flag_words());
+        b->qx.own = dalloc<unsigned long long>(qsax_own_words());
+        b->qx.keys = dalloc<uint16_t>(qsax_keys_halves(max_ctx / 4));
+        b->qx.gflags = dalloc<unsigned>(NCARD);
+        b->qx.gcount = dalloc<unsigned>(1);
+        b->qx.err = b->ring.err;
+        ck(cudaMemset(b->qx.flags, 0, qsax_flag_words() * sizeof(unsigned)), "qsa flags");
+        ck(cudaMemset(b->qx.gflags, 0, NCARD * sizeof(unsigned)), "qsa flags");
+        ck(cudaMemset(b->qx.gcount, 0, sizeof(unsigned)), "qsa flags");
         cb_.push_back(b);
     }
     // every link carries a probe's stores before the ring's (src/peer_probe.hpp): one that drops them stops the engine
@@ -285,6 +296,12 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
         cb_[c]->ring.next_in = cb_[(c + 1) % NCARD]->ring.in;
         cb_[c]->ring.next_ag = cb_[(c + 1) % NCARD]->ring.ag;
         cb_[c]->att_ring.next_in = cb_[(c + 1) % NCARD]->att_ring.in;
+        for (int k = 0; k < NCARD; ++k) {   // QSA's exchange writes to every card
+            cb_[c]->qx.peer_in[k] = cb_[k]->qx.in;
+            cb_[c]->qx.peer_flags[k] = cb_[k]->qx.flags;
+            cb_[c]->qx.peer_keys[k] = cb_[k]->qx.keys;
+            cb_[c]->qx.peer_gflags[k] = cb_[k]->qx.gflags;
+        }
     }
     // the prompt path's buffers now, so the arena below is sized from what is left after them
     prefill_alloc();
@@ -439,6 +456,9 @@ void Engine::clear_rings() {
         ck(cudaMemset(b.ring.in, 0, ring_in_words(MAXT) * sizeof(unsigned long long)), "ring clear");
         ck(cudaMemset(b.ring.ag, 0, ring_ag_words(MAXT) * sizeof(unsigned long long)), "ring clear");
         ck(cudaMemset(b.att_ring.in, 0, att_ring_words() * sizeof(unsigned long long)), "ring clear");
+        ck(cudaMemset(b.qx.flags, 0, qsax_flag_words() * sizeof(unsigned)), "ring clear");
+        ck(cudaMemset(b.qx.gflags, 0, NCARD * sizeof(unsigned)), "ring clear");
+        ck(cudaMemset(b.qx.gcount, 0, sizeof(unsigned)), "ring clear");
         if (!pf_.empty()) pf_clear_ring(c);
     }
     for (CardBuf* b : cb_) { ck(cudaSetDevice(b->dev), "set"); ck(cudaDeviceSynchronize(), "ring clear sync"); }
@@ -929,10 +949,12 @@ void Engine::ple_dense(const CardW& w, CardBuf& b, int T) {
 // attention, the output projection into b.bo_a
 void Engine::attention(int T, CardBuf& b, const CardW& w, const LayerW& L, uint16_t* kc, uint16_t* vc, const int* ctl,
                        uint16_t* qsa_ring, uint16_t* qsa_pooled, int call) {
-    // the indexer first (it reads mixed / its q8 copy, which the projections below leave as they are)
+    // the indexer first (it reads mixed / its q8 copy, which the projections below leave as they are): this card's
+    // selection list goes to the other cards while q, k and v are made and written; the lists are merged after
     if (!L.idx_wq) dense(L.idx_qk, b.mixed, b.xq, b.qsa_y, b, T);
-    qsa(L.idx_wq, L.idx_wk, b.mixed, b.qsa_y, L.idx_qn, L.idx_kn, qsa_ring, qsa_pooled, b.pg, b.qsa_q, b.qsa_scores, b.qsa_cells,
-        b.qsa_ncells, max_ctx_ / 4, ctl, T, m_.eps, rope_of(b.mrope), b.att_ring.card, b.st);
+    const unsigned* tag = (const unsigned*) (ctl + 1);
+    qsa_head(L.idx_wq, L.idx_wk, b.mixed, b.qsa_y, L.idx_qn, L.idx_kn, qsa_ring, qsa_pooled, b.pg, b.qsa_q, b.qsa_scores, max_ctx_ / 4, ctl, T,
+             m_.eps, rope_of(b.mrope), b.qx, tag, call, b.st);
     if (L.wq.s.q && L.wk.s.q && L.wv.s.q && L.wq.n_in == L.wk.n_in && L.wq.n_in == L.wv.n_in &&
         L.wq.n_out + L.wk.n_out + L.wv.n_out >= 8192) {   // q, k and v in one launch (compiled for 8192 rows and more)
         const Q8S ws[3] = {L.wq.s, L.wk.s, L.wv.s};
@@ -945,7 +967,8 @@ void Engine::attention(int T, CardBuf& b, const CardW& w, const LayerW& L, uint1
         dense(L.wv, b.mixed, b.xq, b.v, b, T);
     }
     attn_prep_append(b.qg, b.k, b.v, L.q_norm, L.k_norm, kc, vc, b.pg, b.att_ring.card, T, ctl, m_.eps, rope_of(b.mrope), b.st);
-    attn(b.qg, kc, vc, b.pg, b.att, b.att_ring, (const unsigned*) (ctl + 1), call, ctl, T, b.att_part, b.st, b.qsa_cells, b.qsa_ncells);
+    qsa_pick_end(b.qsa_cells, b.qsa_ncells, ctl, LaneRows{}, T, b.qx, tag, call, b.st);
+    attn(b.qg, kc, vc, b.pg, b.att, b.att_ring, tag, call, ctl, T, b.att_part, b.st, b.qsa_cells, b.qsa_ncells);
     quantize_q8_1(b.att, b.xq, w.nq * HD, T, b.st);
     dense(L.wo, b.att, b.xq, b.bo_a, b, T);
 }
@@ -1124,22 +1147,30 @@ void Engine::enqueue_batch(const std::vector<int>& lanes) {
                 dense(L.wk, b.mixed, b.xq, b.k, b, T);
                 dense(L.wv, b.mixed, b.xq, b.v, b, T);
                 const int mp = max_ctx_ / 4;
-                for (int r = 0; r < T; ++r) {
+                for (int r = 0; r < T; ++r) {   // every row's indexer query and keys, then its selection list sent
                     const LaneDev& LD = b.lanes[(size_t) lanes[r]];
                     KvPages pg = b.pg;   // the card's page size and rows, the lane's table
                     pg.pt = LD.pt;
                     qsa_index(b.qsa_y + (size_t) r * qsa_rows(), L.idx_qn, L.idx_kn, LD.ring[l], b.qsa_pooled[l], pg, b.qsa_q + (size_t) r * 512,
-                              LD.ctl, 1, eps, rope_of(LD.mrope), b.st);
+                              LD.ctl, 1, eps, rope_of(LD.mrope), b.att_ring.card, b.st);
+                }
+                // every row's selection and attention partials at once, each on its lane's position and pages; the
+                // other cards' lists come in while the K/V rows are written
+                const LaneRows lr{b.lane_rows[(size_t) T], b.lane_rows[(size_t) T] + MAXT};
+                const unsigned* tag = (const unsigned*) (b.ctl + 1);
+                qsa_pick_begin(b.qsa_q, b.qsa_pooled[l], b.pg, b.qsa_scores, mp, nullptr, lr, T, b.qx, tag, 128 + l, b.st);
+                for (int r = 0; r < T; ++r) {
+                    const LaneDev& LD = b.lanes[(size_t) lanes[r]];
+                    KvPages pg = b.pg;
+                    pg.pt = LD.pt;
                     attn_prep(b.qg + (size_t) r * NQH * 2 * HD, b.k + (size_t) r * NKVH * HD, L.q_norm, L.k_norm, NQH, NKVH, LD.ctl, 1, eps,
                               rope_of(LD.mrope), b.st);
                     kv_append(b.k + (size_t) r * NKVH * HD, b.v + (size_t) r * NKVH * HD, b.kc[l], b.vc[l], pg, b.att_ring.card, 1, LD.ctl,
                               b.st);
                 }
-                // every row's selection and attention partials at once, each on its lane's position and pages
-                const LaneRows lr{b.lane_rows[(size_t) T], b.lane_rows[(size_t) T] + MAXT};
-                qsa_select_lanes(b.qsa_q, b.qsa_pooled[l], b.pg, b.qsa_scores, b.qsa_cells, b.qsa_ncells, mp, lr, T, b.att_ring.card, b.st);
+                qsa_pick_end(b.qsa_cells, b.qsa_ncells, nullptr, lr, T, b.qx, tag, 128 + l, b.st);
                 attn_part_lanes(b.qg, b.kc[l], b.vc[l], b.pg, lr, T, b.att_part, b.st, b.qsa_cells, b.qsa_ncells, b.att_ring.card);
-                attn_finish(b.qg, b.att, b.att_ring, (const unsigned*) (b.ctl + 1), 128 + l, T, b.att_part, b.st);
+                attn_finish(b.qg, b.att, b.att_ring, tag, 128 + l, T, b.att_part, b.st);
                 quantize_q8_1(b.att, b.xq, w.nq * HD, T, b.st);
                 dense(L.wo, b.att, b.xq, b.bo_a, b, T);
             }
@@ -1207,22 +1238,31 @@ void Engine::enqueue_rows(const std::vector<int>& lanes, const std::vector<int>&
                 dense(L.wk, b.mixed, b.xq, b.k, b, T);
                 dense(L.wv, b.mixed, b.xq, b.v, b, T);
                 const int mp = max_ctx_ / 4;
-                for (int i = 0; i < nl; ++i) {
+                for (int i = 0; i < nl; ++i) {   // every lane's indexer rows, then the selection lists sent
                     const LaneDev& LD = b.lanes[(size_t) lanes[i]];
                     KvPages pg = b.pg;   // the card's page size and rows, the lane's table
                     pg.pt = LD.pt;
                     const size_t r = (size_t) sg.r0[(size_t) i];
                     const int k = counts[(size_t) i];
                     qsa_index(b.qsa_y + r * qsa_rows(), L.idx_qn, L.idx_kn, LD.ring[l], b.qsa_pooled[l], pg, b.qsa_q + r * 512, LD.ctl, k, eps,
-                              rope_of(LD.mrope), b.st);
+                              rope_of(LD.mrope), b.att_ring.card, b.st);
+                }
+                const LaneRows lr{b.lane_rows[(size_t) T], b.lane_rows[(size_t) T] + MAXT};
+                const unsigned* tag = (const unsigned*) (b.ctl + 1);
+                qsa_pick_begin(b.qsa_q, b.qsa_pooled[l], b.pg, b.qsa_scores, mp, nullptr, lr, T, b.qx, tag, 128 + l, b.st);
+                for (int i = 0; i < nl; ++i) {   // the K/V rows while the other cards' lists come in
+                    const LaneDev& LD = b.lanes[(size_t) lanes[i]];
+                    KvPages pg = b.pg;
+                    pg.pt = LD.pt;
+                    const size_t r = (size_t) sg.r0[(size_t) i];
+                    const int k = counts[(size_t) i];
                     attn_prep(b.qg + r * NQH * 2 * HD, b.k + r * NKVH * HD, L.q_norm, L.k_norm, NQH, NKVH, LD.ctl, k, eps,
                               rope_of(LD.mrope), b.st);
                     kv_append(b.k + r * NKVH * HD, b.v + r * NKVH * HD, b.kc[l], b.vc[l], pg, b.att_ring.card, k, LD.ctl, b.st);
                 }
-                const LaneRows lr{b.lane_rows[(size_t) T], b.lane_rows[(size_t) T] + MAXT};
-                qsa_select_lanes(b.qsa_q, b.qsa_pooled[l], b.pg, b.qsa_scores, b.qsa_cells, b.qsa_ncells, mp, lr, T, b.att_ring.card, b.st);
+                qsa_pick_end(b.qsa_cells, b.qsa_ncells, nullptr, lr, T, b.qx, tag, 128 + l, b.st);
                 attn_part_lanes(b.qg, b.kc[l], b.vc[l], b.pg, lr, T, b.att_part, b.st, b.qsa_cells, b.qsa_ncells, b.att_ring.card);
-                attn_finish(b.qg, b.att, b.att_ring, (const unsigned*) (b.ctl + 1), 128 + l, T, b.att_part, b.st);
+                attn_finish(b.qg, b.att, b.att_ring, tag, 128 + l, T, b.att_part, b.st);
                 quantize_q8_1(b.att, b.xq, w.nq * HD, T, b.st);
                 dense(L.wo, b.att, b.xq, b.bo_a, b, T);
             }

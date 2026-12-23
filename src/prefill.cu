@@ -901,7 +901,7 @@ void Engine::prefill_draft(int C, int set) {
         } else {
             pf_dense(p, L.idx_qk, qsa_rows(), N, p.mixed, C, p.yidx, qsa_rows(), s);
         }
-        qsa_index(p.yidx, L.idx_qn, L.idx_kn, b.mtp_qsa_ring, b.mtp_qsa_pooled, b.pg, p.qidx, p.ctl, C, eps, rope_of(b.mrope), s);
+        qsa_index(p.yidx, L.idx_qn, L.idx_kn, b.mtp_qsa_ring, b.mtp_qsa_pooled, b.pg, p.qidx, p.ctl, C, eps, rope_of(b.mrope), b.att_ring.card, s);
         pf_dense(p, L.wk, NKVH * HD, N, p.mixed, C, p.k, NKVH * HD, s);
         pf_dense(p, L.wv, NKVH * HD, N, p.mixed, C, p.v, NKVH * HD, s);
         attn_prep(nullptr, p.k, L.q_norm, L.k_norm, 0, NKVH, p.ctl, C, eps, rope_of(b.mrope), s);
@@ -1146,14 +1146,17 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
                     k_bf16_f32<<<grid_for((size_t) 512 * N), 256, 0, s>>>(L.idx_wq, (size_t) 512 * N, p.widx);
                     k_bf16_f32<<<grid_for((size_t) 128 * N), 256, 0, s>>>(L.idx_wk, (size_t) 128 * N, p.widx + (size_t) 512 * N);
                     pf_sgemm(p, p.widx, qsa_rows(), N, p.mixed, C, p.yidx, qsa_rows());
-                    qsa_index(p.yidx, L.idx_qn, L.idx_kn, b.qsa_ring[l], b.qsa_pooled[l], b.pg, p.qidx, p.ctl, C, eps, rope_of(b.mrope), s);
+                    qsa_index(p.yidx, L.idx_qn, L.idx_kn, b.qsa_ring[l], b.qsa_pooled[l], b.pg, p.qidx, p.ctl, C, eps, rope_of(b.mrope),
+                              b.att_ring.card, s);
+                    // every card's keys of the blocks this chunk sees onto every card (each card keeps its own blocks')
+                    qsa_gather(b.qsa_pooled[l], b.pg, b.qx, p.ctl, C, (const unsigned*) (p.ctl + 1), 128 + l, s);
                     // groups of rows (each with the position and tag of its first MAXT group) for QSA's block selection:
                     // qsa_pf_rows (FNX_PF_QSA_ROWS), or attn_rows() when the decode attention takes the groups too
                     const int AR = p.attn_dec ? attn_rows() : p.qsa_pf_rows;
                     for (int g = 0; g * AR < C; ++g) {
                         const int r0 = g * AR, Tg = std::min(AR, C - r0);
                         const int* gctl = p.ctl + 2 + 2 * (r0 / MAXT);
-                        qsa_select(p.qidx + (size_t) r0 * 512, b.qsa_pooled[l], b.pg, p.scores, p.cells + (size_t) r0 * qsa_maxsel(),
+                        qsa_select(p.qidx + (size_t) r0 * 512, b.qx, p.scores, p.cells + (size_t) r0 * qsa_maxsel(),
                                    p.ncells + r0, max_ctx_ / 4, gctl, Tg, b.att_ring.card, s);
                         if (!p.attn_dec) continue;
                         attn(p.qg + (size_t) r0 * NQH * 2 * HD, b.kc[l], b.vc[l], b.pg, p.att + (size_t) r0 * w.nq * HD, b.att_ring,
