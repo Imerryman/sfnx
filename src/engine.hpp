@@ -114,6 +114,21 @@ public:
               bool cands = false);
     // ds41 WP11b: one block pass for several conversations; deterministic proposals.
     std::vector<BlockDraft> draft_block(const std::vector<int>& lanes, const std::vector<int>& anchors);
+    // What such a draft starts from: each lane's last position and the token behind it, for lanes that have one and hold all of their prompt.
+    std::vector<BlockRequest> block_requests(const std::vector<int>& lanes, const std::vector<int>& anchors) const {
+        if (lanes.empty() || lanes.size() != anchors.size()) throw std::runtime_error("draft_block: lanes and anchors differ");
+        std::vector<BlockRequest> out;
+        for (size_t i = 0; i < lanes.size(); ++i) {
+            if (lanes[i] < 0 || lanes[i] >= (int) lanes_.size()) throw std::runtime_error("draft_block: invalid lane");
+#if FNX_DS41
+            refuse_half_read(lanes[i], "draft_block");
+#endif
+            const int p = lane_pos(lanes[i]);
+            if (p < 1) throw std::runtime_error("draft_block: lane has no seeded position");
+            out.push_back({lanes[i], p - 1, anchors[i]});
+        }
+        return out;
+    }
     std::vector<std::pair<float, int>> last_draft_cands;
     double last_draft_ms = 0.0;       // wall time of the last draft()
     double last_draft_gpu_ms = 0.0;   // its graph's GPU time (the slowest card)
@@ -171,6 +186,7 @@ public:
     // Reads the prompt twice on an empty current lane, in windows and in bulk, and says how far the lane's state is apart, layer by layer.
     // worst: the largest difference of all; that of rows that have nothing to do with each other is 1.4.
     std::string bulk_compare(const std::vector<int>& prompt, double* worst = nullptr);
+    std::string park_compare(const std::vector<int>& prompt, bool* same);   // the prompt's lane parked and brought back against itself, bit for bit
     // FNX_DS41_BUSY=1: what the stages' cards and the CPU pool did since busy_start(), as a line (ds41_busy.hpp); without it, nothing. Both with
     // no window in flight and no prompt being read.
     void busy_start();
@@ -233,7 +249,7 @@ public:
     // the row counts of each verify_rows() graph held for these lanes in this order (one graph a row total): a window
     // with one of these layouts runs without a capture (last_capture_ms: the cost of one without)
     std::vector<std::vector<int>> held_layouts(const std::vector<int>& lanes) const;
-    // FNX_DS41_GRAPH_BY_ROWS=1: a batched window's graph serves every split of its rows between lanes: none costs a capture of its own
+    // FNX_DS41_GRAPH_BY_ROWS=1: a window's graph serves every lane and every split of its rows between lanes: none costs a capture of its own
 #if FNX_DS41
     bool graphs_by_rows() const { return graphs_by_rows_; }
 #else
@@ -278,7 +294,7 @@ public:
     double last_capture_ms = 0.0;   // the last verify_rows()'s graph capture (0: its layout's graph was cached)
     // graph captures since the engine was made (a window or draft call whose size and lanes had no graph held): one
     // lane's windows (verify), batched windows (step, verify_rows), draft-layer windows, and their host time in all
-    unsigned long long captures_solo = 0, captures_batched = 0, captures_draft = 0;
+    unsigned long long captures_solo = 0, captures_batched = 0, captures_draft = 0, graphs_dropped = 0;
     double captures_ms = 0.0;
 
 private:
@@ -421,7 +437,9 @@ private:
         StageKind kind = SW_ROWS;
         int slot = 0;
         std::vector<int> lanes, counts, tokens;
-        size_t gi = 0;                         // its graph's place (win_graphs for a verify, batch_graphs else)
+        size_t gi = 0;                         // its graph's place (win_graphs for a verify not by_rows, batch_graphs else)
+        bool by_rows = false;                  // run by the graph of its row count, its lanes in that graph's table (graphs_by_rows)
+        bool plain = false;                    // no card has room for its graph: its kernels are launched one by one
         int ctl[2] = {0, 0};                   // [0] its position (a verify's), [1] its ring tag
         std::vector<int> lane_ctl, row_pos;    // its uploads: each lane's position and tag, each row's position
         unsigned seq = 0;                      // its hand-off number
@@ -453,6 +471,13 @@ private:
     std::vector<StageWin> wins_;               // [stage_slots()]: the window in each slot
 #if FNX_DS41
     bool graphs_by_rows_ = false, fetch_ = false, next_first_ = false;
+    struct LaneCopy;
+    std::vector<LaneCopy> lane_copy(size_t rows) const;
+    unsigned tag_end_ = TAG_END;               // FNX_DS41_RING_TAGS: the rings are cleared after so many, to have it happen in a short run
+    int graph_limit_ = -1;                     // FNX_DS41_GRAPH_LIMIT: as if the cards had room for so many window graphs, to try what happens then
+    int plain_windows_ = 0;                    // so many more windows without a graph before the next try to record one
+    int graphs_held() const;
+    bool drop_graph();
     std::vector<std::vector<int>> table_split_;   // [batched graph]: the lanes and row counts its cards' tables hold
 #endif
     std::vector<SlotHost> slot_host_;          // [stage_slots()]
@@ -473,7 +498,7 @@ private:
 #endif
     void stage_select(int slot);               // every card's window outputs pointed at slot's (the model's card_slot)
     StageWin& stage_launch(StageKind kind, const std::vector<int>& lanes, const std::vector<int>& counts, const std::vector<int>& tokens);
-    double stage_capture(StageKind kind, size_t gi, const std::vector<int>& key, const std::vector<int>& lanes, const std::vector<int>& counts, int T, int slot);
+    double stage_capture(StageKind kind, size_t gi, const std::vector<int>& key, const std::vector<int>& lanes, const std::vector<int>& counts, int T, int slot, bool room);
 #if FNX_DS41
     void stage_capture_rows();
 #endif

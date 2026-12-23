@@ -28,10 +28,11 @@ run switches 1500
 run quality 1200
 run reads 1800
 run streams 1200
+run rare 1500
 run served 2700
 run agents 1500
 run served 2700 B=table                                                 # the table at the top of ds41-speed.md again
-run served 2700 A=new B=new-more MORE_more="FNX_DS41_GRAPH_BY_ROWS=1"   # one more setting on top
+run served 2700 A=new B=new-more MORE_more="FNX_DS41_FETCH=1"           # one more setting on top
 ```
 
 `hold.sh` takes no script that was not rehearsed: `serve/ds41/rehearse.sh BUILD BENCH WORK.sh`, on a box with docker and without the cards, runs it
@@ -45,6 +46,7 @@ the client in `bench/` voids the stamp. A missing file or a wrong group shows th
 | `quality` | 12 min | old and new attention on the same forced texts, against the CPU reference | the new one is further from the reference than the old |
 | `reads` | 25 min | prompts in bulk from 190 to 128,000 tokens; what leaving rows out changes beside what other chunks change anyway; logits against the windows' | a rate falls; the difference is larger than the other chunks' |
 | `streams` | 15 min | two, three and six streams: one window or two, a graph a split or one a row count | two groups are slower; the graphs change a token |
+| `rare` | 20 min | what a server seldom meets: stopped reads, parked lanes, short last chunks, ring tags that come round, cards without room for graphs, the drafter on another card | a comparison fails (the lab ends with 3), or a token differs |
 | `agents` | 15 min | two agents with 133,000 tokens each, alone and together; a client that hangs up; held-out and graded prompts at temperature 0.6 | a turn or the pair is slower |
 | `served` | 42 min | the whole stack through the server in both orders: 27 graded, 18 extended and 12 held-out requests | a graded case fails, a request errors, or one client is slower |
 

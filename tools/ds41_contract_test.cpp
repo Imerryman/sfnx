@@ -955,6 +955,39 @@ void bulk_plan() {
         expect(at == n && !chunks.empty(), "the whole read");
         if (n == 9000) expect(double(work) / double(n * NL) < .57, "a long read's early rows stop half way");
     }
+    // The draft begins from a prompt's last 128 rows, whichever chunks have them: small ones too (FNX_DS41_BULK_SHARED), with a read that is stopped behind
+    // any chunk and taken up by a prompt that goes as far or somewhat further.
+    for (int rows : {64, 100, 127, 200, 512, 4096})
+        for (int skip : {1, 0})
+            for (int n = BULK_LEAST; n < 1400; n += n < 300 ? 1 : 97)
+                for (int more : {0, 1, 40, 130})
+                    for (int stop = -1; stop + 1 < (n + rows - 1) / rows; ++stop) {
+                        auto small = o;
+                        small.rows = rows, small.skip = skip;
+                        std::vector<char> seeded(size_t(n + more), 0);
+                        const auto read = [&](int from, int to, int last) {
+                            const auto chunks = bulk_chunks(size_t(to - from), small);
+                            if (chunks.empty()) std::fill(seeded.begin() + from, seeded.begin() + to, char(1));   // (in windows, which seed every row)
+                            int at = from;
+                            for (size_t c = 0; c < chunks.size(); ++c) {
+                                at += chunks[c].rows;
+                                const int all = std::min(chunks[c].kept(NL - 1), BULK_TAPS);
+                                if (chunks[c].seeds(stop >= 0)) std::fill(seeded.begin() + at - all, seeded.begin() + at, char(1));
+                                if (int(c) == last) return at;
+                            }
+                            return to;
+                        };
+                        const int at = read(0, stop < 0 ? n + more : n, stop);
+                        if (at < n + more) read(at, n + more, -1);
+                        expect(std::count(seeded.end() - std::min(n + more, BULK_TAPS), seeded.end(), 1) == std::min(n + more, BULK_TAPS), "a hole in the rows the draft begins from");
+                    }
+    // a lane has the page of the reply's first token before the prompt's rows are read
+    for (int pos : {0, 1, 511, 512, 20480})
+        for (size_t n : {size_t(1), size_t(511), size_t(512), size_t(1024), size_t(61440)}) {
+            const auto pages = [](int positions) { return (positions + 511) / 512; };
+            expect(pages(read_room(pos, n, 1 << 20)) >= pages(pos + int(n) + 1), "a first token without a page");
+            expect(read_room(pos, n, pos + int(n)) == pos + int(n), "a page past the context");
+        }
     unsigned s = 12345;
     const auto rnd = [&](int n) { s = s * 1664525u + 1013904223u; return int((unsigned long long) (s >> 4) * unsigned(n) >> 28); };
     for (int C : {1, 31, 33, 700, 2048}) {
@@ -1145,8 +1178,24 @@ void test_prompt_width() {
     refuse([] { prompt_width_option(true); });
     setenv("FNX_DS41_ADMIT_OVERLAP", "0", 1);
     expect(prompt_width_option(true) == 32, "explicit prompt width");
-    // the room four graphs a size take on a card: 640 MiB ran out in a server, the 1,024 default does not
-    expect(graph_room_mib(4) > 640 && graph_room_mib(4) < 1024 && graph_room_mib(1) < 256 && graph_room_mib(3) < graph_room_mib(4), "room for the graphs");
+    // what window graphs take of a card at 9.2 MiB each: one a row count fits in the 1,024 the default leaves, with the moving experts' 180; four of each
+    // size, for one lane and for several, do not (a server died of the 80th)
+    unsetenv("FNX_DS41_GRAPH_BY_ROWS");
+    unsetenv("FNX_GRAPH_SLOTS");
+    expect(graph_by_rows_option(2) && graph_room_mib(true, 4) + 180 < 1024 && graph_room_mib(true, 4) >= 90 + 32 * 9.2 && graph_room_mib(false, 4) >= 90 + 136 * 9.2 &&
+               graph_room_mib(false, 1) < graph_room_mib(false, 4) && graph_room_mib(true, 1) == graph_room_mib(true, 4), "room for the graphs");
+    setenv("FNX_DS41_GRAPH_BY_ROWS", "0", 1);
+    expect(!graph_by_rows_option(2), "a graph a split when asked for");
+    setenv("FNX_DS41_GRAPH_BY_ROWS", "2", 1);
+    refuse([] { graph_by_rows_option(2); });
+    unsetenv("FNX_DS41_GRAPH_BY_ROWS");
+    // two windows of one size in flight need two graphs of it: the second launch would find none
+    setenv("FNX_GRAPH_SLOTS", "1", 1);
+    refuse([] { graph_by_rows_option(2); });
+    expect(graph_by_rows_option(1), "one graph a size for one window at a time");
+    setenv("FNX_GRAPH_SLOTS", "2", 1);
+    expect(graph_by_rows_option(2), "two for two");
+    unsetenv("FNX_GRAPH_SLOTS");
     bulk_plan();
     host_threads();
     busy_log();

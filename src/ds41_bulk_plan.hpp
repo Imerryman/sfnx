@@ -85,6 +85,9 @@ struct BulkChunk {
     // Its last so many rows go into layer l and leave their K/V rows there. Those it computes answers and experts for are the ones that go
     // into the next.
     int kept(int l) const { return whole ? rows : int(std::clamp((long long) rows_needed(l) - behind, 0ll, (long long) rows)); }
+    // The draft begins from the last BULK_TAPS rows of a read, whichever chunks have them; with every row in every layer a read can also end here
+    // (may_stop).
+    bool seeds(bool may_stop) const { return behind < BULK_TAPS || (may_stop && whole); }
 };
 // A read of n rows in chunks of nearly one size, none over the option's: a short one would leave a stage waiting. Empty: too short.
 inline std::vector<BulkChunk> bulk_chunks(size_t n, const BulkOption& o) {

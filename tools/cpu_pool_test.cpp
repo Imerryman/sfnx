@@ -1408,6 +1408,27 @@ void test_service_trace(int node) {
         if (!kept || asked != 1 || stats.requests != 2 || stats.aborted) fail(std::string("a service whose callback throws ") + (idle ? "between requests" : "after an answer"));
         else ok(std::string("a callback that throws ") + (idle ? "between requests" : "after an answer") + ": the answers stand, the next request is served");
     }
+    for (const bool stop : {true, false}) {   // a request that waits for the pool while the service is stopped, or the calls in flight are given up: no answer as if nothing were
+        Mem m(layout.bytes());
+        MbService svc(pool, {{m.p, layout}}, so);
+        const FakeDevice dev{layout, m.p};
+        std::thread stopper;
+        {
+            const auto held = pool.turn();
+            dispatch(dev, 64, small);
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));   // (it has it, and waits)
+            if (stop) stopper = std::thread([&] { svc.stop(); });
+            else svc.abort_pending(MB_ERR_POOL);
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        const auto* a = layout.resp(m.p, 0);
+        for (int w = 0; w < 2000 && !__atomic_load_n(&a->seq, __ATOMIC_ACQUIRE); ++w) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        if (stop) stopper.join();
+        const bool refused = __atomic_load_n(&a->seq, __ATOMIC_ACQUIRE) == (64u ^ MB_ABORT) && a->err == uint32_t(stop ? MB_ERR_STOP : MB_ERR_POOL);
+        const std::string what = stop ? "the service stops" : "the calls in flight are given up";
+        if (!refused || svc.stats().requests) fail("a request that waits for the pool as " + what + " was answered as if nothing were");
+        else ok("a request that waits for the pool as " + what + ": aborted, with the reason");
+    }
     so.trace_calls = 2;
     Mem m0(layout.bytes()), m1(layout.bytes());
     const FakeDevice d0{layout, m0.p}, d1{layout, m1.p};

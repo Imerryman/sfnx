@@ -1,6 +1,6 @@
 # DeepSeek V4.1 Flash: speed settings
 
-Everything here is off by default but the batch planner's row prices. Measured on the box's six V100s (stage 0: 2x32 GB + 2x16 GB on NUMA
+Everything here is off by default but the batch planner's row prices and the one graph a row count (`FNX_DS41_GRAPH_BY_ROWS`). Measured on the box's six V100s (stage 0: 2x32 GB + 2x16 GB on NUMA
 node 0, layers 0-26; stage 1: 2x16 GB on node 1, layers 27-39), UD-Q4_K_XL, 34 CPU threads, DSpark drafts of five. In
 `serve/ds41/lib.sh`, `fast_serve` is the whole set for a server and `table_serve` the smaller one this table was measured with
 (`serve/ds41/served.sh`, `A=old B=table`).
@@ -104,7 +104,8 @@ through the model that many rows at a time, a layer at a time, one chunk on each
   them out so that both sides end together; 0 copies none, 2 all.
 - **Rows nobody will read again are left out** (`FNX_DS41_BULK_SKIP=1`). Above layer 20 a row is seen only by the 127 behind it, so a layer needs a
   prompt's last 128 rows and 127 more for every layer above it: all of them up to layer 20, 2,414 at layer 21, 128 at layer 39. What is
-  kept does not change by a bit; the contract test walks what reads what and holds the rule to it. 2,047 rows go 1.26 times as fast for it, 2,915 1.37
+  kept does not change by a bit; the contract test walks what reads what and holds the rule to it. The draft begins from the last 128 rows,
+  whichever chunks have them. 2,047 rows go 1.26 times as fast for it, 2,915 1.37
   times. A read stopped on the way is good for one thing, reading on, until it has reached the end it was planned for.
 - `FNX_DS41_BULK_AT_ONCE=2`: two chunks go through the first stage at once, one computing while the other waits for its experts. 10 to 12% faster
   from two chunks on, for a second set of buffers on the first stage's cards. The same tokens.
@@ -150,8 +151,9 @@ the pool computed, a line a run in the lab and one every five seconds in the ser
 
 - **`FNX_DS41_SERVER_PIPE=1`**: the server keeps two groups of streams going, one group's window on the second stage while the first works for the
   other, from two streams on and at any temperature.
-- **`FNX_DS41_GRAPH_BY_ROWS=1`**: one graph a row count serves every split of the rows between streams, and all of them (32) are recorded as the
-  engine starts. A graph for each split took 8 to 16% of the time of two to six streams.
+- **`FNX_DS41_GRAPH_BY_ROWS=0`** goes back to a graph for every lane and every split of the rows between streams, recorded when it first comes up:
+  8 to 16% of the time of two to six streams, and up to 136 graphs of 9 MiB. By default one graph a row count serves them all, and the 32 there are
+  get recorded as the engine starts.
 - **`FNX_DS41_NEXT_FIRST=1`**: with two groups, the other one's window goes on to the second stage as soon as this one's draft is back. Without it
   that waits until this group's next window is launched and the experts to move are chosen, 3 to 4 ms in which the second stage stands still.
   The same tokens. Not measured yet.
@@ -163,6 +165,21 @@ the pool computed, a line a run in the lab and one every five seconds in the ser
 - **The planner's row prices** are DeepSeek's: 29 ms for a window of one row, 4.6 for each more, 7 past the sixth (Flash-Next's: 10.8, 1.5, 1.8). For
   one stream that makes no difference that shows: 2% faster over ten held-out prompts in one run, 4% slower in another.
   `FNX_DS41_BATCH_VERIFY_MS` sets others.
+
+## What a server is safe for
+
+**Six streams at once** (the lanes it is started with; further requests wait at the front end), **262,144 tokens in one conversation, and
+`FNX_DS41_POOL_POSITIONS` tokens in all those that are on the cards**: 393,216 with `fast_serve`. Past that, conversations that wait for their next request
+go to the host's memory (0.2 s for 140,000 tokens, 0.06 s back), then the stream that came last stops until there is room; a prompt that fits
+nowhere is refused with a 503.
+
+What requests need of the cards is taken before the first one: the K/V pages, the rings, the buffers, the graphs. The load then wants
+`FNX_DS41_RESERVE_MIB` (128) free on every card, or it ends and says which setting to change; the log has the least each card had free since (`sfnx: VRAM
+free at its lowest`). Before that was so, a server with 244 MiB free after its load ran out at its 80th graph, as a third long session began to
+write.
+
+Should a graph find no room all the same, the ones used longest ago go, and at the worst a window runs without one, its kernels launched one by one. The same
+tokens. `FNX_DS41_GRAPH_LIMIT=N` makes it so, as if there were room for N graphs.
 
 ## Which cores do what
 
@@ -209,8 +226,8 @@ pool's own benchmark; they are not used, since that leaves the engine no core at
 - **`FNX_CPU_POOL_MIX=2`**: two experts take turns in the pool, one with many rows beside one with few. 1 to 9% off a chunk's calls in the
   pool's benchmark. The same bits.
 - **`FNX_DS41_COMPACT=1`**: window buffers are counted instead of reserved for 4,096-row prompts, and the room goes to experts: 5,304 in VRAM
-  on six cards, not 4,624. `FNX_DS41_HEADROOM_MIB` (1,024) stays free on every card. A server needs it: each layout of lanes and row counts it
-  meets gets a graph of 4.2 MiB a card, up to 136 of them. With 640 one ran out of memory after 163 captures; now that is refused at the load.
+  on six cards, not 4,624. `FNX_DS41_HEADROOM_MIB` (1,024) is left on every card for the driver, the graphs (9 MiB each on a card with 27 layers)
+  and the slots of the experts that move. A load that leaves too little is refused.
 - **`FNX_DS41_ENGRAM_AHEAD=1`**: every Engram row of a window is asked for before any is read. New text cost 7-9 ms a window to launch, now 1-2.5.
 - **`FNX_DS41_ARENA_BIND=1`**: the CPU's experts stay on their own socket. Preferred only, 3 to 12% of one half went to the other while the
   page cache was full.

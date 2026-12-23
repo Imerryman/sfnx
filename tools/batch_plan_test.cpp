@@ -13,6 +13,7 @@
 
 #include "../src/batch_plan.hpp"
 #include "../src/session_stops.hpp"
+#include "serve_clone.hpp"
 #include "serve_pages.hpp"
 
 namespace {
@@ -154,6 +155,24 @@ int pages_fail(int& cases) {
     }
     is({3}, 0, true, {3}, PageTurn::wait, {});
     is({3}, 0, false, {3}, PageTurn::full, {});
+    return fails;
+}
+
+// Copying a decoding lane for a prompt (tools/serve_clone.hpp): what lies behind the checkpoint it lands on is thrown away, and that is what must stay
+// small, not what lies behind the tokens the two share.
+int clones_fail() {
+    struct Case { size_t history, checkpoint, own; bool pays; const char* what; };
+    const Case all[] = {
+        {20000, 19900, 0, true, "a donor a hundred tokens past its checkpoint"},
+        {20000, 10000, 0, false, "19,900 tokens shared, the last checkpoint among them at 10,000: half of the copy is for nothing"},
+        {19900 + 4096, 19900, 0, true, "as far past it as is allowed"},
+        {19901 + 4096, 19900, 0, false, "and a token more"},
+        {20000, 1023, 0, false, "too little to pay"},
+        {20000, 19900, 19900, false, "no more than its own lane holds"},
+    };
+    int fails = 0;
+    for (const auto& c : all)
+        if (sfnx::clone_pays(c.history, c.checkpoint, c.own) != c.pays) std::printf("FAIL clone: %s\n", c.what), ++fails;
     return fails;
 }
 
@@ -350,7 +369,7 @@ int main() {
         std::printf("an offer without its reach was taken\n");
         ++fails;
     }
-    fails += stops_fail(cases) + pages_fail(cases);
+    fails += stops_fail(cases) + pages_fail(cases) + clones_fail();
     std::printf("%d cases, %d failures: %s\n", cases, fails, fails ? "FAIL" : "ok");
     return fails ? 1 : 0;
 }

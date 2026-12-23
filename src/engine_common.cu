@@ -337,7 +337,7 @@ void Engine::warm_graphs() {
     }
     if (mtp_)
         for (int T = 1; T <= MAXT; ++T) draft(T, true, 0, std::vector<int>((size_t) T, tok), 0);
-    for (int n = 1; n <= std::min((int) lanes.size(), MAXT); ++n)
+    for (int n = 1; n <= std::min((int) lanes.size(), MAXT) && !(graphs_by_rows() && batch_drafts() != BatchDrafts::off); ++n)   // (nobody will ask for one there)
         step(std::vector<int>(lanes.begin(), lanes.begin() + n), std::vector<int>((size_t) n, tok));
     // batched windows with drafts (they share step()'s graph slots, one per row count): 2 .. MAXT rows over as many lanes
     // as there are, up to the rows, dealt out evenly
@@ -391,14 +391,7 @@ std::vector<std::function<void()>> take_owned() {
 // ---- ds41 WP11b: model-independent block-source dispatch
 std::vector<BlockDraft> Engine::draft_block(const std::vector<int>& lanes,const std::vector<int>& anchors) {
     if(!block_source_)throw std::runtime_error("draft_block: no block source attached");
-    if(lanes.empty()||lanes.size()!=anchors.size())throw std::runtime_error("draft_block: lanes and anchors differ");
-    std::vector<BlockRequest> rq;
-    for(size_t i=0;i<lanes.size();++i){
-        if(lanes[i]<0||lanes[i]>=int(lanes_.size()))throw std::runtime_error("draft_block: invalid lane");
-        const int p=lane_pos(lanes[i]);
-        if(p<1)throw std::runtime_error("draft_block: lane has no seeded position");
-        rq.push_back({lanes[i],p-1,anchors[i]});
-    }
+    const auto rq=block_requests(lanes,anchors);
     const auto t0=std::chrono::steady_clock::now();
 #if FNX_DS41
     block_source_->alone(in_flight()==0&&!bulk_reading());

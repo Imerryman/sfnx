@@ -104,9 +104,7 @@ bool Engine::can_pair_prompt() const {
 }
 bool Engine::reads_in_bulk() const { return prompt_test.in_bulk; }
 int Engine::prompt_segment(size_t left) const {
-    if (!can_pair_prompt()) return 0;
-    if (prompt_test.bulk && left >= size_t(prompt_test.bulk)) return int(left);
-    return left >= size_t(ds41::PROMPT_PAIR_ROWS) ? ds41::PROMPT_PAIR_ROWS : 0;
+    return can_pair_prompt() ? ds41::segment_rows(left, prompt_test.bulk, read_to() != 0) : 0;
 }
 int Engine::in_flight() const { return prompt_test.outstanding; }
 void Engine::start_next() {}
@@ -130,7 +128,7 @@ void Engine::prefill(const std::vector<int>& tokens, int after) {
             return;
         }
         if (!on_prefill_chunk) {
-            require(tokens.size() == 64 && can_pair_prompt() && !in_flight(), "bad pair submission");
+            require((tokens.size() == 64 || read_to()) && can_pair_prompt() && !in_flight(), "bad pair submission");
             prompt_test.pair_starts.push_back(pos_);
             history_.insert(history_.end(), tokens.begin(), tokens.end());
             pos_ += int(tokens.size());
@@ -189,6 +187,7 @@ void Engine::commit(int n) {
 
 BatchDrafts batch_drafts() { return script.block ? BatchDrafts::block : BatchDrafts::lookup; }
 std::vector<BlockDraft> Engine::draft_block(const std::vector<int>& lanes, const std::vector<int>& anchors) {
+    (void) block_requests(lanes, anchors);   // (the engine's own checks)
     if (script.block) {
         require(lanes == std::vector<int>{0} && anchors == std::vector<int>{12}, "unexpected block request");
         ++script.block_calls;
@@ -390,7 +389,7 @@ void test_idle_prompt_pairs() {
             session.read(input, stats, progress, hints);
             require(stats.reused == 50, "what a stopped bulk read left is used again");
         }
-        const std::vector<int> want = scenario == 0 ? std::vector<int>{165} : scenario == 1 ? std::vector<int>{100, 164, 165} : std::vector<int>{50, 165};
+        const std::vector<int> want = scenario == 0 ? std::vector<int>{165} : scenario == 1 ? std::vector<int>{100, 165} : std::vector<int>{50, 165};
         require(engine.pos() == 165 && seen == want, "a bulk read's progress");
         require(prompt_test.bulk_reads == (scenario == 0 ? std::vector<int>{165} : scenario == 1 ? std::vector<int>{100} : std::vector<int>{50, 115}), "rows read in bulk");
     }
@@ -467,6 +466,7 @@ void test_idle_prompt_pairs() {
         // good for nothing but reading on
         const auto refused = [&](auto f) { try { f(); } catch (const std::logic_error& e) { return std::string(e.what()).find("3750 of 7500") != std::string::npos; } return false; };
         require(refused([&] { engine.verify({7}); }) && refused([&] { engine.launch_rows({0}, {1}, {7}); }), "a window of a half-read lane");
+        require(refused([&] { engine.draft_block({0}, {7}); }), "a draft for a half-read lane");
         require(refused([&] { engine.save_state(false); }) && refused([&] { session.unload(); }), "a half-read lane saved as a whole one");
         if (then == 0) {
             require(read(first, 0) == 3750 && prompt_test.checkpoints.back() == 7500, "a stopped read taken up again");

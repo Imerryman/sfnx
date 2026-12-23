@@ -46,6 +46,7 @@
 #include "../src/env.hpp"
 #include "../src/session.hpp"
 #include "sfnx_input.hpp"
+#include "serve_clone.hpp"
 #include "serve_pages.hpp"
 #include "serve_sched.hpp"
 #if FNX_DS41
@@ -406,11 +407,7 @@ constexpr int RESUME_ROOM = 16;
 constexpr int ADMIT_REPLY = 2048;
 // a second request for a sequence already live on another lane: copy it only when nearly all of it is reusable. A short
 // shared system prompt, or a long reply after the shared part, is cheaper to read normally than to copy in full.
-// Measured on 4x RTX 3090s: the copy runs at ~100K tokens/s (153 ms for a 10K-token shared prefix, 1.34 s at 128K)
-// against ~2K tokens/s for a cold re-prefill (64.8 s at 128K). MIN keeps the copy off shared prefixes too short for
-// it to pay (~15 ms at 1K, which the read path's own checkpoint reuse serves); TAIL stops copying a donor whose
-// reply has run so far past the shared prefix that most of what would be copied is state the newcomer drops.
-constexpr size_t LIVE_CLONE_MIN = 1024, LIVE_CLONE_TAIL = 4096;
+// When it pays, and what it costs: serve_clone.hpp.
 // FNX_ARENA: while experts are lent to the K/V pool, a lane idle this long has its conversation parked to host memory
 // (an agent between tool calls comes back within seconds; an ended conversation never does), so the pages free and
 // the slots go back to the experts; the upkeep runs at most this often
@@ -572,7 +569,33 @@ struct Server {
         if (a.batch > 1 && fnx::batch_drafts() != fnx::BatchDrafts::off)
             dec = std::make_unique<fnx::BatchDecoder>(e, a.K, a.lookup, EOS, fnx::batch_drafts());
         e.warm_graphs();
+#if FNX_DS41
+        vram_watch();
+        const long reserve = (long) fnx::env_int("FNX_DS41_RESERVE_MIB", 128), headroom = (long) fnx::env_int("FNX_DS41_HEADROOM_MIB", 1024);
+        for (size_t c = 0; c < vram_low.size(); ++c)
+            if (vram_low[c] < reserve)
+                throw std::runtime_error("card " + std::to_string(c) + " has " + std::to_string(vram_low[c]) + " MiB free with all in place that requests can need, and FNX_DS41_RESERVE_MIB asks for " +
+                                         std::to_string(reserve) + ": FNX_DS41_HEADROOM_MIB=" + std::to_string(headroom + reserve - vram_low[c]) + " leaves it");
+#endif
     }
+
+#if FNX_DS41
+    // The least memory each card had free so far, looked at after the load and as each request ends. K/V pages, rings and graphs are all there by
+    // then, so it should stand still.
+    std::vector<long> vram_low;
+    void vram_watch() {
+        const auto now = e.free_vram_mib();
+        const auto was = vram_low;
+        if (was.empty()) vram_low = now;
+        for (size_t c = 0; c < now.size(); ++c) vram_low[c] = std::min(vram_low[c], now[c]);
+        if (vram_low == was) return;
+        std::string low;
+        for (const long v : vram_low) low += (low.empty() ? "" : " / ") + std::to_string(v);
+        std::fprintf(stderr, "sfnx: VRAM free at its lowest %s MiB\n", low.c_str());
+    }
+#else
+    void vram_watch() {}
+#endif
 
     // the slot's lane and session, made on first use (lane 0 is slot 0's from the start, but lanes move between
     // slots, so any slot may be the one without; a new lane takes pool pages)
@@ -723,6 +746,7 @@ struct Server {
 #if FNX_NANO || FNX_DS41   // ds41 WP6: the CPU expert tier's hit rate and exposed time since the last line (the decoding slots share windows)
         if (const std::string t = e.tier_line(true); !t.empty()) std::fprintf(stderr, "sfnx: slot %d: %s\n", i, t.c_str());
 #endif
+        vram_watch();
         save_routes();
     }
 
@@ -1099,6 +1123,7 @@ struct Server {
 #if FNX_NANO || FNX_DS41   // ds41 WP6: the CPU expert tier's hit rate and exposed time over this request (its prompt windows and decode)
         if (const std::string t = e.tier_line(true); !t.empty()) std::fprintf(stderr, "sfnx: slot %d: %s\n", slot, t.c_str());
 #endif
+        vram_watch();
         slots[(size_t) slot].idle_since = std::chrono::steady_clock::now();
         save_routes();
     }
@@ -1162,7 +1187,7 @@ struct Server {
             // the clone lands at the donor's last checkpoint inside the shared prefix (none: read() would throw the
             // copy away and re-read the whole prompt, the log still saying "cloned"), so that is what must pay
             const size_t c = o.sess->checkpoint_within(k);
-            if (c >= LIVE_CLONE_MIN && h - k <= LIVE_CLONE_TAIL && c > clone_n) {
+            if (sfnx::clone_pays(h, c, clone_n)) {
                 donor = j;
                 clone_n = c;
                 donor_tokens = h;
@@ -1239,7 +1264,13 @@ struct Server {
         }
         // the first token: the prompt's last through a window of this lane alone
         const auto t1 = std::chrono::steady_clock::now();
-        const std::vector<int> o = e.step({sl.lane}, {r.ids.back()});
+        std::vector<int> o;
+        try {
+            o = e.step({sl.lane}, {r.ids.back()});
+        } catch (const fnx::Refused& ex) {   // (no page for it: DeepSeek's reads take that one along) this request fails, and nobody else's
+            read_refused(i, ex, "BGEN");
+            return;
+        }
         sl.s = r.s;
         sl.rng.seed(r.s.seed ? *r.s.seed : std::random_device{}());
         sl.recent = tail(r.ids, std::max(1, r.s.pen_last_n));

@@ -29,11 +29,26 @@ inline int prompt_chunk(size_t left, int width) {
     return left >= size_t(width) ? width : int(std::min<size_t>(left, MAXT));
 }
 
-// What a card must have free when it is loaded: a graph is captured when a window's lanes and row counts first come up, and
-// FNX_GRAPH_SLOTS are kept for each of the 17 window sizes, for one lane and for several. A graph takes 4.2 MiB on a card of a
-// four-card stage, and the driver takes 90 MiB between the plan and the first window. With 640 MiB left a server of six lanes
-// ran out after 163 captures.
-inline int graph_room_mib(int graph_slots) { return 90 + 2 * (MAXT + 1) * graph_slots * 43 / 10; }
+// The positions a lane has pages for before `rows` more of a prompt are read into it: theirs and the next one. A body that ends at a page's edge leaves
+// the reply's first token without a page otherwise, and by then the streams beside it may have taken the last.
+inline int read_room(int pos, size_t rows, int context) { return int(std::min<size_t>(size_t(pos) + rows + 1, size_t(context))); }
+
+// What the window graphs may come to take on a card. One took 9.2 MiB on a card with 27 of the 40 layers, 5 to 6 on one with 13. With
+// FNX_DS41_GRAPH_BY_ROWS there is one for each of the 16 row counts and two slots, recorded as the engine starts, and a few for the prompt
+// windows of 32 rows. Without, one is recorded whenever a window's lanes and row counts first come up, and FNX_GRAPH_SLOTS are kept for each of the 17
+// sizes, for one lane and for several: a server with 1,024 MiB to spare died of the 80th. The driver takes 90 MiB beside them.
+// windows: as many as can be in flight at once, each with the graphs of its own slot (FNX_STAGE_SLOTS).
+inline bool graph_by_rows_option(int windows) {
+    const auto on = env_int("FNX_DS41_GRAPH_BY_ROWS", 1);
+    if (on != 0 && on != 1) throw std::runtime_error("FNX_DS41_GRAPH_BY_ROWS: 0 or 1");
+    if (on && env_int("FNX_GRAPH_SLOTS", windows) < windows)
+        throw std::runtime_error("FNX_GRAPH_SLOTS: FNX_DS41_GRAPH_BY_ROWS=1 has a graph of each size for each of the " + std::to_string(windows) + " windows FNX_STAGE_SLOTS allows at once: " +
+                                 std::to_string(windows) + " or more");
+    return on == 1;
+}
+inline int graph_room_mib(bool by_rows, int graph_slots) {
+    return 90 + (by_rows ? 2 * MAXT + 4 : 2 * (MAXT + 1) * graph_slots) * 95 / 10;
+}
 
 // No zero-row graph exists. Its bucket in each solo graph set is reserved
 // for the 32-row prompt. The graph key still includes the lane and link slot.

@@ -1074,6 +1074,9 @@ bool MbService::serve(int bi, int s, uint32_t seq) {
         b.out_stride = L.part_row();
         try {
             const auto turn = pool_.turn(true);
+            // Stopped, or its card's window given up, while it waited for the pool: like a request that nobody has begun with.
+            if (quit_.load(std::memory_order_acquire)) return refuse(MB_ERR_STOP);
+            if (abort_req_.load(std::memory_order_acquire)) return refuse(abort_err_.load());
             mask = pool_.run(b, tracing ? &dispatch : nullptr);
         } catch (const std::exception& ex) {
             std::fprintf(stderr, "cpu pool: request %u (layer %d): %s\n", seq, layer, ex.what());

@@ -111,8 +111,9 @@ public:
     void restart();
     // No window is in flight and no Engine's tables exist: the placement the Model was loaded with, and no heat.
     void reset();
-    // The same moment, for an Engine that moves nothing: the swaps under way take place now, and it finds none to flip.
-    void finish();
+    // The same moment, for an Engine that moves nothing: it gets the placement the last window ran with. What had begun to move is let go: its copies
+    // arrive, and nobody uses them.
+    void drop();
     void wait_copies();
 
     const Stats& stats() const { return stats_; }
@@ -161,6 +162,7 @@ private:
     void flip(Swap&, long ticket);
     bool wait(Swap&);   // true when it had to
     void retire(long oldest);
+    void finish();   // no window is in flight: the swaps under way take place now
     void run(int thread);
     void copy(const Swap&, int card, int thread);
 };

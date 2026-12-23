@@ -21,6 +21,8 @@ public:
     ~DsBlockSource();
     std::vector<BlockDraft> draft(const std::vector<BlockRequest>&) override;
     void alone(bool yes) override { alone_ = yes; }
+    void exclusive(std::function<std::unique_lock<std::mutex>()> lock) override { lock_ = std::move(lock); }
+    void record() override;
     void seed(int T); // taps/seed_rows already filled on stream
     void attach_taps(int device, cudaStream_t stream);
     void seed_from_trunk(int rows, const float*, const DsSeedRow*);
@@ -51,6 +53,10 @@ private:
     std::vector<std::shared_ptr<void>> allocations_;
     size_t buffer_bytes_ = 0;
     cudaGraphExec_t graphs_[2][DS_LANES+1]={};   // [on the whole card][lanes]
+    std::function<std::unique_lock<std::mutex>()> lock_;
+    std::unique_lock<std::mutex> lock() const { return lock_ && !remote_draft_stream_ ? lock_() : std::unique_lock<std::mutex>{}; }
+    void pass(int lanes, bool solo);
+    void record(int lanes, bool solo);
     template<class T>T* alloc(size_t n);
 };
 }
