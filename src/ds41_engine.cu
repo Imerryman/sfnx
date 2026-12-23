@@ -1,5 +1,6 @@
 #include "engine_parts.hpp"
 #include "peer_probe.hpp"
+#include "ds41_iq.hpp"
 #include "ds41_runtime.hpp"
 #include "quant_host.hpp"
 #include "env.hpp"
@@ -196,7 +197,9 @@ void layer_experts(CardBuf& b,int l,int T){
     if(!b.runtime->cpu_tier){cache_backing(b,l,T);cache_plan_topi(b.topi,T*TOPK,l,b.ec,b.cache_list,b.st);
     ds41::stage_misses(*b.runtime,b.logical,l,b.cache_list,(const char**)b.ec.host_gu,(const char**)b.ec.host_dn,b.st);moe_cache(l,b.ec.dn_off[0],b.ec.slot_bytes[0]-b.ec.dn_off[0],b.ec,b.cache_list,b.st);}
     const ds41::MxExperts gu{nullptr,0,b.ec.ep_gu+l*NEXP},dn{nullptr,0,b.ec.ep_dn+l*NEXP};
-    if(b.runtime->mx_split)ds41::experts_split(gu,dn,b.ffs,b.jobs,b.njobs,T*TOPK,T*TOPK,b.tq,b.td,b.topw,p.clamp_exp[l],b.gu,b.ehq,b.part,N,T,b.st);
+    const auto kinds=p.kinds_of(l);
+    if(!kinds.mx())ds41::experts_iq(kinds,gu,dn,p.cards[b.logical].fb0,b.ffs,b.jobs,b.njobs,T*TOPK,T*TOPK,b.tq,b.td,b.topw,p.clamp_exp[l],b.gu,b.ehq,b.part,N,T,b.st);
+    else if(b.runtime->mx_split)ds41::experts_split(gu,dn,b.ffs,b.jobs,b.njobs,T*TOPK,T*TOPK,b.tq,b.td,b.topw,p.clamp_exp[l],b.gu,b.ehq,b.part,N,T,b.st);
     else{ds41::experts_gu(gu,b.ffs,b.jobs,b.njobs,T*TOPK,b.xq,b.topw,p.clamp_exp[l],b.gu,b.ehq,T,b.st,b.runtime->routed_tile);
         ds41::experts_down(dn,b.ffs,b.jobs,b.njobs,T*TOPK,b.ehq,b.part,N,T,b.st,b.runtime->routed_tile);}
     ck(cudaStreamWaitEvent(b.st,b.join,0),"ds41 shared join");ds41::moe_combine(b.part,N,b.gmask,b.shout,N,b.bo,N,T,b.st);
@@ -240,7 +243,7 @@ void ds41_buffers(CardBuf& b,ds41::Runtime& rt,const Gguf& g,int k){
     const int rows=rt.prompt_rows;
     const auto& draft = rt.plan.draft;
     window_scratch(b, scratch, rows, cp.v1-cp.v0, draft.enabled() && k == draft.tap_card && k != draft.owner,
-                   ds41::bulk_bytes(rt.bulk, cp, sp, rt.plan.context));
+                   ds41::bulk_bytes(rt.bulk, rt.plan.model, cp, sp, rt.plan.context));
     ck(cudaMemset(lc.rings,0,lc.memory.rings),"ds41 rings clear");ck(cudaMemset(lc.pages,0,lc.memory.pages),"ds41 pages clear");
     const int tmp_cols=std::max(6144,b.groups*1024);
     q8_twin(b.xq,rows*q8_1_bytes(N),b.tq,b.td);q8_twin(b.tmpq,rows*q8_1_bytes(tmp_cols),b.tmp_tq,b.tmp_td);

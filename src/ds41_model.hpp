@@ -30,6 +30,7 @@
 
 #include "gguf.hpp"
 #include "gguf_layout.hpp"
+#include "numa_arena.hpp"
 
 namespace fnx::ds41 {
 struct Runtime;
@@ -133,7 +134,7 @@ struct CardPlan {
     size_t copied = 0;        // the stage's copied tensors (the Engram projections among them)
     size_t sliced = 0;        // its slices: attention groups and the shared expert's blocks
     size_t head = 0;          // the output rows and norm
-    size_t expert = 0;        // one routed expert's slice here
+    size_t expert = 0;        // one routed expert's slice here (the mean of its stage's layers, where the file's differ in size: expert_bytes())
     int64_t room = 0;         // routed experts whose slices fit beside the weights and keep
     size_t dense() const { return copied + sliced + head; }
 };
@@ -150,6 +151,7 @@ struct StagePlan {
 
 struct Plan {
     std::vector<Block> blocks;     // the trunk's
+    std::vector<cpu::LayerKinds> kinds;   // its routed experts' types, by block: MXFP4, or the i-quants of src/iq_units.hpp
     std::vector<int> ratios;       // compress_ratios: the trunk's blocks, then DSpark's
     float eps = 0, hc_eps = 0;     // the RMS norms' (1e-20: statistics in f32), the hyper-connections' Sinkhorn
     float expert_scale = 0;
@@ -168,6 +170,7 @@ struct Plan {
     std::vector<float> ds_clamp_exp, ds_clamp_shexp;   // ds41 WP11: DSpark's SwiGLU clamps a block, routed and shared
     std::vector<StagePlan> stages;
     std::vector<CardPlan> cards;
+    cpu::LayerKinds kinds_of(int l) const { return kinds.empty() ? cpu::LayerKinds{} : kinds.at((size_t) l); }
     std::string pattern() const;   // a letter a block: . window only, K K/V and index source, C also the candidate source, I index source, r reads its sources'
     std::string ratio_row() const; // compress_ratios, a digit a block
 };
@@ -178,6 +181,11 @@ struct Plan {
 // the main GGUF's hash describes, a DSpark of another checkpoint, a card count or stage it cannot run
 Plan plan(const Layout& main, const Layout* engram, const Layout* dspark, const std::vector<StageSpec>& stages,
           const std::vector<Card>& eight = {});
+
+// A routed expert of block l as the cards and the CPU's RAM keep it (iq::slot says where its pieces lie), whole and a card's slice of it.
+size_t expert_bytes(const Plan&, int l);
+size_t expert_bytes(const Plan&, int l, const CardPlan&);
+bool experts_mxfp4(const Plan&);   // all of them
 
 // Each stage has its own ring.
 constexpr bool ncard_ok(int n) { return n == 4 || n == 6 || n == 8; }
@@ -194,8 +202,9 @@ struct Slice {
     std::string name;
     int layer = -1, expert = -1;
     int r0 = 0, rows = 0, c0 = 0, cols = 0;
-    size_t bytes = 0;
-    bool stack_shared_up = false;  // a Q8_0 shared gate followed by its up slice
+    size_t bytes = 0;              // as it lies on a card, in this type:
+    uint32_t type = 0;             // Q8_0 for every dense matrix, whatever the file has it in; else the file's
+    bool stack_shared_up = false;  // a shared gate followed by its up slice
 };
 struct Memory {
     size_t weights = 0, experts = 0, pages = 0, rings = 0, staging = 0, scratch = 0, padding = 0;
@@ -263,13 +272,19 @@ struct ColdRange {
 std::vector<ColdRange> cold_ranges(const LoadPlan&, const Gguf&, int stage);
 }  // namespace fnx::ds41
 
-#include "numa_arena.hpp"
 #include <memory>
 namespace fnx::ds41 {
+// A dense matrix's slice as Q8_0, which is what the projections multiply: the file's own blocks, or its values (Q6_K, BF16, F16, F32) rounded as
+// ggml's quantize_row_q8_0 does. A block of 32 is rounded by itself: a slice has the blocks that the whole row would have.
+std::vector<uint8_t> dense_slice(const Tensor&, const Slice&);
+// An i-quant expert matrix's slice in the layout of src/iq_units.hpp: its FF blocks' units, down's D-blocks behind them.
+std::vector<uint8_t> iq_slice(const Tensor&, const Slice&);
+// A card's slice of an expert as the loader uploads it: gate, up and down one after another (iq::slot), an MXFP4 matrix in the file's blocks.
+std::vector<uint8_t> expert_on_card(const Plan&, const Gguf&, const CardPlan&, int l, int e);
 struct DeviceTensor {
     Slice slice;
     uint32_t type = 0;
-    void* p = nullptr;  // native F32/F16/MXFP4 (BF16 converted to F16); null for Q8_0
+    void* p = nullptr;  // F32, or an expert's; null for Q8_0
     void* q = nullptr;  // Nano's split Q8_0: codes, then separate f16 scales
     void* d = nullptr;
 };
@@ -280,8 +295,9 @@ std::array<DeviceTensor, 2> load_shared_q8(const Tensor& gate, const Slice& gs, 
                                           const std::function<void(void*, const void*, size_t)>& upload);
 struct DeviceExpert {
     int layer, expert;
-    void* gu;    // gate | up, contiguous MXFP4 rows (same slice width)
-    void* down;  // MXFP4 column slice, row-major [N][local FF/32][17]
+    void* gu;    // gate | up, contiguous MXFP4 rows (same slice width), or iq::slot's gate and up units
+    void* down;  // MXFP4 column slice, row-major [N][local FF/32][17], or its down units and D-blocks
+    cpu::LayerKinds kinds;   // its layer's; of a free slot, whose layers' experts it takes
 };
 struct LoadedCard {
     int logical = 0, device = 0;

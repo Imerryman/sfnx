@@ -8,13 +8,14 @@ static void check(bool ok,const char* msg){require(ok,msg);}
 static void near(float x,float y,float tol,const char* msg){if(!(std::abs(x-y)<=tol)){std::fprintf(stderr,"%s: %.9g != %.9g\n",msg,x,y);throw std::runtime_error(msg);}}
 static void dequant_test(){
     std::mt19937 rng(1441);
-    for(int type:{0,1,30,8,14,39}) {
-        auto q=quant(type);int n=256*8;std::vector<uint8_t> data(n/q.block*q.bytes);Vec got(n),ref(n);
+    i_quant=[](int type)->Decode{return ggml_get_type_traits(ggml_type(type))->to_float;};
+    for(int type:{0,1,30,8,14,39,16,17,18,21,22}) {
+        auto q=quant(type);int n=256*8;check(q.block==ggml_blck_size(ggml_type(type))&&size_t(q.bytes)==ggml_type_size(ggml_type(type)),"a type's block");std::vector<uint8_t> data(n/q.block*q.bytes);Vec got(n),ref(n);
         for(int trial=0;trial<32;++trial){for(auto& c:data)c=rng();
             // Finite scales and scalars; exercise signs, subnormals and all packed codes.
             if(type==0)for(int i=0;i<n;++i){float v=float(int(rng()%20001)-10000)/32;std::memcpy(data.data()+4*i,&v,4);}
             if(type==1||type==30)for(int i=0;i<n;++i){uint16_t v=uint16_t(rng());if(type==1 && (v&0x7c00)==0x7c00)v^=0x400;if(type==30 && (v&0x7f80)==0x7f80)v^=0x80;std::memcpy(data.data()+2*i,&v,2);}
-            if(type==8||type==14)for(int b=0;b<n/q.block;++b){uint16_t h=uint16_t(0x1800+rng()%0x4000);std::memcpy(data.data()+b*q.bytes+(type==14?208:0),&h,2);}
+            if(type==8||type==14||is_i_quant(type))for(int b=0;b<n/q.block;++b){uint16_t h=uint16_t(0x1800+rng()%0x4000);std::memcpy(data.data()+b*q.bytes+(type==14?208:0),&h,2);}
             if(type==39)for(int b=0;b<n/32;++b)data[b*17]=uint8_t(rng()%245);
             dequant(type,data.data(),got.data(),n);
             auto* tr=ggml_get_type_traits(ggml_type(type));check(tr,"ggml missing type");if(type==0)std::memcpy(ref.data(),data.data(),n*4);else{check(tr->to_float,"ggml missing decoder");tr->to_float(data.data(),ref.data(),n);}

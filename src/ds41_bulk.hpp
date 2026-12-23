@@ -18,7 +18,7 @@ struct Runtime;
 struct BusyClock;
 
 // The room it takes in a card's scratch arena, whatever part of the chunk's rows the card keeps.
-size_t bulk_bytes(const BulkOption&, const CardPlan&, const StagePlan&, int context);
+size_t bulk_bytes(const BulkOption&, const Plan&, const CardPlan&, const StagePlan&, int context);
 
 // The present Engine's bulk reader. No window is in flight as a read starts.
 class Bulk {

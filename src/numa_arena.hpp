@@ -23,6 +23,7 @@
 // are (move_pages, else /proc/self/numa_maps).
 #pragma once
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <string>
@@ -116,6 +117,8 @@ struct ExpertShape {
 // ---------------------------------------------------------------- the arena
 struct LayerKinds {   // a layer's matrices: gate and up of one kind, down of its own
     iq::Kind gu = iq::Kind::MXFP4, dn = iq::Kind::MXFP4;
+    bool mx() const { return gu == iq::Kind::MXFP4 && dn == iq::Kind::MXFP4; }
+    bool operator==(const LayerKinds& o) const { return gu == o.gu && dn == o.dn; }
 };
 class NumaArena {
 public:
@@ -155,6 +158,18 @@ public:
     // a layer's span of matrix m in part p: blocks [0, nbp(p)) of every slot (the prompt path's copies)
     const uint8_t* span(int p, int l, int m) const { return unit(p, l, m, 0, 0); }
     size_t span_bytes(int p, int l, int m) const { return (size_t) units(p, m) * block_stride(l, m); }
+    // Slot s's units of matrix m that FF blocks [b0, b1) take (DBLK: the D-blocks they touch), a run of them for each part that has some:
+    // f(the run's first unit, how far apart they lie, its place among the units asked for, how many)
+    template <class F> void runs(int l, int m, int s, int b0, int b1, F f) const {
+        const bool d = m == DBLK;
+        const int from = d ? iq::d_first(b0) : b0, to = d ? from + iq::d_count(b0, b1) : b1;
+        for (int p = 0, next = from; p < parts() && next < to; ++p) {
+            const int first = d ? d0(p) : this->b0(p), end = std::min(to, d ? d1(p) : this->b1(p));
+            if (next >= end) continue;   // (two parts can have the same D-block: the first one's)
+            f(unit(p, l, m, next - first, s), block_stride(l, m), next - from, end - next);
+            next = end;
+        }
+    }
 
     // one expert's matrices, in the GGUF's layout (gate / up: ff rows of k_in / 32 blocks; down: n_out rows of
     // ff / 32 blocks; gate null when the shape has none), into slot s of layer l, every part (or part p alone: a

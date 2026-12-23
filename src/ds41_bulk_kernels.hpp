@@ -4,6 +4,7 @@
 #pragma once
 
 #include "ds41_attn.hpp"
+#include "iq_units.hpp"
 #include "kernels.hpp"
 #include "model.hpp"
 
@@ -29,6 +30,8 @@ enum class ExpertForm {
     BLOCKS,        // in VRAM, the GGUF's 17-byte blocks
     PACKED_ROWS,   // gate and up as the CPU's arena packs them, eight rows a group, straight from RAM
     PACKED_COLS,   // and down: a run of 5,120 rows for every 32 columns
+    IQ_ROWS,       // an i-quant's gate and up (src/iq_units.hpp), its units one after another, in VRAM as in RAM
+    IQ_COLS,       // and down: its units, the D-blocks that its FF blocks touch behind them
 };
 struct Experts {
     const void* base = nullptr;          // expert job.w at ep[job.w], or at base + job.w * stride
@@ -36,6 +39,8 @@ struct Experts {
     const char* const* ep = nullptr;
     int rows = 0, cols = 0;
     ExpertForm form = ExpertForm::PLANES;
+    iq::Kind kind = iq::Kind::MXFP4;     // IQ_*: which
+    int fb0 = 0;                         // IQ_COLS: the first of its FF blocks
 };
 // out[job.out[j]][0 .. rows) = expert x x[job.y[j]]; njobs: how many there are, on the card too
 void experts(const Experts& w, const BigJob* jobs, const int* njobs_dev, int njobs, const uint16_t* x, float* out, cudaStream_t);
