@@ -1444,7 +1444,7 @@ class StrataEngine:
             return len(prompt)
         return seen[1] - seen[0]
 
-    def generate_batched(self, ids, max_new, sampling, cancel, embeddings=None):
+    def generate_batched(self, run, ids, max_new, sampling, cancel, embeddings=None):
         """--batch.  Alone (no slot busy, nobody waiting): the solo path (GEN, with drafts: the fastest stream)
         - and when another request arrives meanwhile, this one is STOPped and continues in a batch slot (BGEN with
         its prompt + what it generated: the engine reuses that prefix).  Otherwise: BGEN into a free slot, then the
@@ -1453,20 +1453,14 @@ class StrataEngine:
         with a much shorter prompt (#656: `BYIELD <slot>`; the part read waits in a slot and the read goes on after).
         A consumer that stops early leaves the engine in step: the solo request is STOPped and read to its DONE, an
         admission to its BADM, a slot is BSTOPped and freed at its BDONE.
-        `run`: the engine process it is sent to.  Its lines, its slots and every command go by that one, and it ends with
-        that one: the consumer may resume this, or end it, after another process has taken its place."""
-        if not self.alive():
-            raise EngineDied("the engine is unavailable; this request was not sent")
-        self.progress, self.progress_ms, self.reused = None, 0, 0
-        keys = self.sampling_keys(sampling or {}) + self.keep_key(ids)
+        `run`: the engine process it is sent to, whose control lines it has and gives back.  Its lines, its slots and every
+        command go by that one, and it ends with that one: the consumer may resume this, or end it, after another process has
+        taken its place."""
         out: list[int] = []
         pending: list[int] = []
         prompt, left = list(ids), int(max_new)
         reused0 = None      # the first read's reused tokens: a continued leg's count includes this request's own output
         carry = {}          # #1869: the figures of the legs that ended in a hand-back to the solo path (the final DONE adds to them)
-        run = yield from self._take_control(cancel, self._wait_len(prompt))
-        if run is None:
-            return
         holding = True
         btrace("ctl acquired")
         slot, gen0, reserved = None, None, None
@@ -1476,8 +1470,7 @@ class StrataEngine:
         yields, solo_again, refused = 0, 0, 0
         admit_wait, admit_since, admit_said = False, 0.0, False   # #1603: waiting for a slot, since when, said
         try:
-            if not run.slot_q:                          # (it waited, and this one takes one request at a time)
-                raise EngineReplaced
+            keys = self.sampling_keys(sampling or {}) + self.keep_key(ids)
             while True:   # a request in a slot that is left alone goes back to the solo path
                 if not holding:
                     if (yield from self._take_control(cancel, self._wait_len(prompt))) is None:
@@ -1862,24 +1855,25 @@ class StrataEngine:
             raise e
         if not self.alive():
             raise EngineDied("the engine is unavailable; this request was not sent")
-
-        if getattr(self, "batch", 0):
-            try:
-                yield from self.generate_batched(ids, max_new, sampling, cancel, embeddings)
-            except EngineReplaced:
-                yield from self.generate(ids, max_new, sampling, cancel, embeddings)
-            return
         if self.run is None:                            # (an engine put together by a test)
             yield from self._generate_alone(self, ids, max_new, sampling, cancel, embeddings)
             return
-        # the service lets one request at a time in here, but for one that waited for a slot of the engine before
-        run = yield from self._take_control(cancel, len(ids))
-        if run is not None:
-            cancel._strata_run = run
+        self.progress, self.progress_ms, self.reused = None, 0, 0
+        run = yield from self._take_control(cancel, self._wait_len(list(ids)))
+        if run is None:
+            return
+        # with slots or one at a time: as the process has it whose control lines these are, whatever it came to
+        if run.slot_q:
             try:
-                yield from self._generate_alone(run, ids, max_new, sampling, cancel, embeddings)
-            finally:
-                run.ctl.release()
+                yield from self.generate_batched(run, ids, max_new, sampling, cancel, embeddings)
+            except EngineReplaced:
+                yield from self.generate(ids, max_new, sampling, cancel, embeddings)
+            return
+        cancel._strata_run = run
+        try:
+            yield from self._generate_alone(run, ids, max_new, sampling, cancel, embeddings)
+        finally:
+            run.ctl.release()
 
     def _generate_alone(self, run, ids, max_new, sampling, cancel, embeddings):
         """... on `run`, whose control lines it has: read, written, stopped and ended is that process and no other."""

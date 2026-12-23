@@ -15,6 +15,7 @@ import threading
 import time
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 
 import front.server as server
@@ -540,6 +541,29 @@ class Requests(Scripted):
                 self.script, self.slots = lambda c: [], 2
                 self.restart()
 
+    def test_the_engine_whose_lines_it_gets_says_which_way_it_goes(self):
+        """Not the one it came to: that one takes one request at a time, and it waits there.  The next one has slots, so it goes by
+        that one's books, and a silence ends it."""
+        self.reports()
+        self.slots = 0
+        self.restart()
+        self.assertTrue(self.engine.ctl.acquire(timeout=LONG))      # another request's, which does not give them back
+        out = self.go(self.tokens, self.request([1] * 5))
+        until(lambda: self.engine.waiting == 1, "that it waits")
+        self.slots = 2
+        new = self.restart()
+        until(lambda: new.sent, "its command")
+        self.silent_for(1000)
+        self.assertEqual(str(out()), "the engine said nothing for 1000 s while it owed an answer; the server ended it")
+        self.assertEqual((new.sent, new.kills), (["GEN 9 1,1,1,1,1"], 1))
+
+    def test_a_request_that_cannot_be_written_leaves_the_lines_free(self):
+        for self.slots in (2, 0):
+            with self.subTest(slots=self.slots):
+                self.restart()
+                a = self.engine.generate([1] * 5, 9, {"temperature": 10 ** 400}, threading.Event())
+                self.assertIsInstance(self.go(next, a)(), OverflowError)
+                self.assertFalse(self.engine.ctl.locked())
 
     def test_whether_a_reply_is_over_is_not_read_from_figures_that_others_write(self):
         """`last` is every request's on an engine without slots: here it says that somebody else's reply was over."""
@@ -577,6 +601,40 @@ class Requests(Scripted):
                 self.assertEqual((b(), new.sent), ([9], ["GEN 9 2,2,2"]))
                 self.slots = 2
                 self.restart()
+
+    def test_a_serial_request_has_one_engine_to_its_end(self):
+        """That one is replaced just before the command goes out, or in a wait in which nothing comes: then the stall check, the
+        time-out or the one after a STOP is about the old one.  The new one hears nothing, is not looked at and goes on."""
+        clock, looked = [0.0], []
+
+        def process(pid):
+            looked.append(pid)
+            return SimpleNamespace(cpu_times=lambda: SimpleNamespace(user=1.0, system=0.0),
+                                   io_counters=lambda: SimpleNamespace(read_bytes=0, write_bytes=0))
+        self.enterContext(mock.patch.object(server.psutil, "Process", process))
+        self.enterContext(mock.patch.object(server, "time", SimpleNamespace(**{**vars(time), "monotonic": lambda: clock[0]})))
+        self.slots, self.script = 0, lambda c: ["T 7"] if c.startswith("GEN") else []
+        for said, waits, looks, kills in (("stopped unexpectedly", [], 0, 0), ("used no CPU or disk", [1, 100], 2, 1),
+                                          ("during the request", [1000], 1, 1), ("after it was stopped", [1000], 0, 1)):
+            with self.subTest(said):
+                old, new, a = self.restart(), [], self.request([1] * 5)
+                looked.clear()
+
+                def nothing_comes(timeout):
+                    clock[0] += waits.pop(0)
+                    if not waits:
+                        new.append(self.restart())
+                    raise queue.Empty
+                if waits:
+                    self.assertEqual(self.take(a, 1), [7])
+                    self.engine.run.lines.get = nothing_comes
+                    error = self.go(a.close if "stopped" in said else lambda: next(a))()
+                else:
+                    with mock.patch.object(StrataEngine, "keep_key", lambda e, ids: new.append(self.restart()) or ""):
+                        error = self.go(next, a)()
+                self.assertIn(said, str(error))
+                self.assertEqual((looked, old.kills), ([old.pid] * looks, kills))
+                self.assertEqual((new[0].sent, new[0].kills, self.engine.alive()), ([], 0, True))
 
     def test_a_slot_is_given_back_though_its_end_mark_is_read(self):
         """The engine is ended while a reply that has its stop token waits for its BDONE: that reads the one mark there is, as
