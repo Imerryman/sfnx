@@ -10,8 +10,12 @@
 #                                                          one agent and of two as it would serve; then the cuts beside each other (21 min a cut). What
 #                                                          counts is the seconds of a whole agent turn. 23 only if stage 0 is the full one: it waits for the other least
 #   first_hour8.sh turns BUILD8 CUT [VAR=...]              those turns with another setting: FNX_DS41_ADAPT_BACKED=100, once the box has 202 GB for it (11 min)
-#   first_hour8.sh candidate BUILD8 CUT [VAR=...]          the server as it would serve: every phase, then the captured sessions with whole replies (30 min). Twice: as it is, and with
-#                                                          "SET=FNX_DS41_BULK_BESIDE=0", which leaves out writing beside every read (on six cards that made the first word later)
+#   first_hour8.sh candidate BUILD8 CUT [VAR=...]          the server as it would serve: every phase, then the captured sessions with whole replies (30 min)
+#   first_hour8.sh arms BUILD8 CUT [VAR=...]               may others write beside a read: always (as it would serve), never, beside those of 1,024 tokens and more; two agents, two beside
+#                                                          a long read, three (15 min each). On six cards "always" made the first word later: the whole turn decides, and the longest wait
+#   first_hour8.sh placement BUILD8 CUT [START...]         placement8.sh, a load a start: today, half, half, today (8 min each); after two it says what they differ by. Under 1% in every kind
+#                                                          of text: that is enough
+#   first_hour8.sh picks BUILD8 CUT                        the experts one and two agents and the captured sessions pick, for a better placement (20 min; its speed does not count)
 #
 # cards: eight V100s, on each socket two of 32 GB and two of 16; all of a card's memory behind BAR1, ECC on and nothing counted, no page waiting to
 # be retired, x16, nobody on them, 60 C at most; every pair of a socket peers both ways. NEW are the ones KNOWN does not name. ACCEPT: the program of
@@ -86,6 +90,26 @@ turns() {   # turns BUILD CUT [VAR=...]
         FNX_DS41_FETCH=1 FNX_DS41_NEXT_FIRST=1 "SET=FNX_DS41_DRAFT_FAST=2 FNX_DS41_BULK_SHARED=2048" $short "${@:3}"
 }
 
+served="FNX_DS41_BUSY=1 FNX_DS41_SERVER_SLOTS=1 FNX_DS41_FETCH=1 FNX_DS41_NEXT_FIRST=1 POOL=786432"
+arms() {   # arms BUILD CUT [VAR=...]
+    local a
+    for a in always:FNX_DS41_BULK_BESIDE=8 never:FNX_DS41_BULK_BESIDE=0 long:FNX_DS41_BULK_BESIDE=8,FNX_DS41_BULK_BESIDE_FROM=1024; do
+        held "arm8-${a%%:*}" "$1" 1500 std_agents.sh "$2" "LABEL=${a%%:*}" "PHASES=open-a open-b two beside one-c three" $served $(tr , ' ' <<< "${a#*:}") "SET=FNX_DS41_DRAFT_FAST=2 FNX_DS41_BULK_SHARED=2048" $short "${@:3}" || return
+    done
+    mapfile -t runs < <(ls -td "$BASE"/runs/*-arm8-* | head -3)
+    (cd "$here" && PYTHONDONTWRITEBYTECODE=1 python3 agent_table.py "${runs[2]}" "${runs[1]}" "${runs[0]}")
+}
+
+placement() {   # placement BUILD CUT [START...]
+    local s n=0 runs=()
+    for s in "${@:3}" $( (( $# > 2 )) || echo today half half today ); do
+        held "placement-$s" "$1" 600 placement8.sh "$2" "START=$s" || return
+        runs+=("$(ls -td "$BASE"/runs/*-placement-"$s" | head -1)"); n=$((n + 1))
+        (( n % 2 == 0 )) && python3 "$BASE/bench/placement_table.py" "${runs[@]}"
+        (( n == 2 && $# < 3 )) && { echo "under 1% in every kind of text? then stop here (Ctrl-C within 20 s)"; sleep 20; }
+    done; return 0
+}
+
 case ${1:-} in
     cards) cards;;
     accept) export BASE LOCK IMAGE KNOWN; [[ ${LOCKED:-} ]] && accept "$2" || LOCKED=1 flock -w 7200 "$LOCK" "$0" accept "$2";;
@@ -96,5 +120,8 @@ case ${1:-} in
         (cd "$here" && PYTHONDONTWRITEBYTECODE=1 python3 agent_table.py "${runs[@]}") | grep -E "^(one|two)|std|cut|turn|mean:|beside another|with reads|first word|counted";;
     turns) turns "${@:2}";;
     candidate) held "candidate8-${3:-22}" "$2" 3000 candidate.sh "${3:-22}" "LABEL=eight" "POOL=786432" $short "${@:4}";;
-    *) sed -n 2,20p "$0"; exit 2;;
+    arms) arms "${@:2}";;
+    placement) placement "${@:2}";;
+    picks) held picks8 "$2" 2400 candidate.sh "${3:-22}" LABEL=picks POOL=786432 "PHASES=open-a one-a open-b one-b two" FNX_DS41_ROUTE_LOG=/out/routes.txt $short "${@:4}" && bash "$here/squeeze_log.sh" "$(ls -td "$BASE"/runs/*-picks8 | head -1)/routes.txt";;
+    *) sed -n '2,/^set -uo/p' "$0" | grep "^#"; exit 2;;
 esac
