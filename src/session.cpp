@@ -9,7 +9,6 @@
 #include <set>
 #include <stdexcept>
 #include <string>
-#include <utility>
 
 namespace fnx {
 
@@ -166,6 +165,15 @@ Session::Session(Engine& e, int K, int lookup_k, std::vector<int> eos, int turn,
 bool Session::is_eos(int t) const { return std::find(eos_.begin(), eos_.end(), t) != eos_.end(); }
 
 void Session::read(const std::vector<int>& prompt, GenStats& st, const std::function<void(int, int)>& progress, const ReadHints& hints) {
+    try {
+        read_prompt_(prompt, st, progress, hints);
+    } catch (...) {
+        evict(0);
+        throw;
+    }
+}
+
+void Session::read_prompt_(const std::vector<int>& prompt, GenStats& st, const std::function<void(int, int)>& progress, const ReadHints& hints) {
     if (prompt.empty()) throw std::runtime_error("session: an empty prompt");
     e_.use_lane(lane_);
     if ((int) prompt.size() + 1 > e_.max_ctx()) throw Refused("session: the prompt does not fit the context");
@@ -174,7 +182,10 @@ void Session::read(const std::vector<int>& prompt, GenStats& st, const std::func
     const size_t body = (size_t) n - 1;   // the tokens the engine is to hold before generate()
     const bool caching = cache_->budget > 0 && hints.cache;
     // how much of a conversation the prompt can start from: all of it when the prompt extends it, else its longest
-    // checkpoint inside the shared prefix (ck: that checkpoint, -1 for all)
+    // checkpoint inside the shared prefix (ck: that checkpoint, -1 for all).
+    // Where the draft layer pairs a row with the token after it (Qwen's, Nano's; not DeepSeek's), the last such row of a
+    // state has the token that came next in its time, and a prompt that goes on otherwise gets it too. The first drafts may be
+    // worse for it. The output is not: a draft counts only where the model accepts it. Reading the state again would cost more
     auto usable = [&](const std::vector<int>& toks, const std::vector<State>& ckpts, int& ck) -> size_t {
         size_t c = 0;
         while (c < toks.size() && c < body && toks[c] == prompt[c]) ++c;
@@ -216,9 +227,14 @@ void Session::read(const std::vector<int>& prompt, GenStats& st, const std::func
         // A first message is for every conversation that starts with it. Taken along by the first, the one after read it all again.
         // And one that this only shares a beginning with, down to a checkpoint of it, may be somebody else's: it stays whole too, but is the first to go
         // when the budget is short, as it may as well be what this conversation was before its last turn came back otherwise.
-        if (std::exchange(c.first, false)) cache_->parked[(size_t) best_parked].used = ++cache_->clock;
-        else if (ck_parked >= 0) cache_->parked[(size_t) best_parked].used = 0;
-        else cache_->parked.erase(cache_->parked.begin() + best_parked);
+        // (found again: making room for it may have parked another lane's conversation, and put others out)
+        const auto own = std::find_if(cache_->parked.begin(), cache_->parked.end(), [&](const Conv& p) { return p.kv == c.kv; });
+        if (own != cache_->parked.end()) {
+            if (own->first) own->used = ++cache_->clock;
+            else if (ck_parked >= 0) own->used = 0;
+            else cache_->parked.erase(own);
+        }
+        c.first = false;
         c.kv.reset();
         live_ = std::move(c);
         std::fprintf(stderr, "conversation cache: restored %zu tokens in %.0f ms, parked=%zu bytes=%zu\n", from_parked, ms_since(t_load),
