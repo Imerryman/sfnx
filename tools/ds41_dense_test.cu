@@ -179,14 +179,14 @@ void fused(const char* name, const std::vector<Shape>& set, const std::vector<in
                     q8s_gemv(w[i], s.rows, s.cols, packed[i] + size_t(t) * q8_1_bytes(s.cols), want[i] + size_t(t) * stride[i], stride[i], std::min(16, T - t), st);
             }
         };
-        const auto now = [&](int per_warp) {
+        const auto now = [&](int per_warp, bool halves = false) {
             for (size_t k = 0; k < widths.size(); ++k) ds41::quantize_rows(f32[k], all[k], all[k], nullptr, tq[k], td[k], T, st);
             std::vector<ds41::DenseSeg> segs;
             for (size_t i = 0; i < set.size(); ++i) {
                 const auto& s = set[i];
                 segs.push_back({w[i], tq[s.input] + s.at, td[s.input] + s.at / 32, got[i], s.rows, s.cols, all[s.input], stride[i]});
             }
-            ds41::dense_rows(segs.data(), int(segs.size()), T, st, per_warp);
+            ds41::dense_rows(segs.data(), int(segs.size()), T, st, per_warp, halves);
         };
         // cudaMemcpy from pageable memory returns once the data is staged, and a non-blocking stream does not wait for the rest:
         // without this the first launch read the input's last 48 KB before they arrived.
@@ -195,9 +195,7 @@ void fused(const char* name, const std::vector<Shape>& set, const std::vector<in
         ck(cudaStreamSynchronize(st));
         for (const bool halves : {false, true})   // (FNX_DS41_SUM_HALVES)
         for (int per_warp : {0, 1, 2, 4}) {
-            ds41::set_sum_halves(halves);
-            now(per_warp);
-            ds41::set_sum_halves(false);
+            now(per_warp, halves);
             ck(cudaStreamSynchronize(st));
             for (size_t i = 0; i < set.size(); ++i) {
                 std::vector<float> a(size_t(T) * stride[i]), b(a.size());
@@ -229,9 +227,7 @@ void fused(const char* name, const std::vector<Shape>& set, const std::vector<in
             const double a = graph_us(st, 60, old);
             std::printf("  %-22s T=%-2d apart %6.1f us (%3.0f GB/s); one launch", name, T, a, bytes / a / 1e3);
             {
-                ds41::set_sum_halves(true);
-                const double b = graph_us(st, 60, [&] { now(0); });
-                ds41::set_sum_halves(false);
+                const double b = graph_us(st, 60, [&] { now(0, true); });
                 std::printf(" sums by halves: %5.1f us (%3.0f GB/s)", b, bytes / b / 1e3);
             }
             for (int per_warp : {0, 1, 2, 4}) {

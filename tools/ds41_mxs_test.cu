@@ -183,10 +183,8 @@ void run(int ffs, Rng& g, cudaStream_t st) {
             Dev<float> GU4(GU.n), P4(P.n), SG3(SG.n), SO3(SO.n);
             Dev<Q81> HQ4(HQ.n), SH3(SH.n);
             auto halves = [&] {
-                set_sum_halves(true);
-                shared_expert(sgu, sdn, ffs, XQ.p, LIM, SG3.p, SH3.p, SO3.p, N, T, st);
-                experts_split({nullptr, 0, gu.ep_planes->p}, {nullptr, 0, dn.ep_planes->p}, ffs, J.p, NJ.p, cap, np, Q.p, D.p, W.p, LIM, GU4.p, HQ4.p, P4.p, N, T, st);
-                set_sum_halves(false);
+                shared_expert(sgu, sdn, ffs, XQ.p, LIM, SG3.p, SH3.p, SO3.p, N, T, st, true);
+                experts_split({nullptr, 0, gu.ep_planes->p}, {nullptr, 0, dn.ep_planes->p}, ffs, J.p, NJ.p, cap, np, Q.p, D.p, W.p, LIM, GU4.p, HQ4.p, P4.p, N, T, st, true);
             };
             halves();
             cu(cudaStreamSynchronize(st));
@@ -218,7 +216,7 @@ void run(int ffs, Rng& g, cudaStream_t st) {
                     }
                 }) / 4;
                 std::printf("            and the shared expert beside them, combined: %.1f us a layer; the experts alone %.1f, sums by halves %.1f\n", beside, b,
-                            graph_us(st, 40, [&] { set_sum_halves(true); split(); set_sum_halves(false); }));
+                            graph_us(st, 40, [&] { experts_split({nullptr, 0, gu.ep_planes->p}, {nullptr, 0, dn.ep_planes->p}, ffs, J.p, NJ.p, cap, np, Q.p, D.p, W.p, LIM, GU4.p, HQ4.p, P4.p, N, T, st, true); }));
             }
         }
     }

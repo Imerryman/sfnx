@@ -1,7 +1,9 @@
 # DeepSeek V4.1 Flash: the card time of a decode window
 
-`FNX_DS41_WINDOW_FAST=1` turns on nine settings that take time off the cards in every decode window. The results are the same bits. Off by default, read when an Engine is made. It
-needs `FNX_DS41_DENSE_FAST`, `_ATTN_FAST`, `_ATTN_MMA` and `_SUM_FIRST=1` and the CPU pool, and about 115 MB more on each card.
+`FNX_DS41_WINDOW_FAST=1` turns on eight settings that take time off the cards in every decode window. The results are the same bits. Off by default, read once as an Engine is made and kept
+by it. It needs `FNX_DS41_DENSE_FAST`, `_ATTN_FAST`, `_ATTN_MMA` and `_SUM_FIRST=1`, the CPU pool, stages of two or four cards, and about 115 MB more on each card.
+
+**No engine takes it yet:** the eight have only run together beside three more settings that are gone since. Until a lab has run them alone, `serve/ds41/window.sh` is the way to run them.
 
 Six V100s, one load, 192 tokens a stream, temperature 0, experts that stay where they are (2026-12-23). A range is two or three runs, everything else one:
 
@@ -16,7 +18,7 @@ Six V100s, one load, 192 tokens a stream, temperature 0, experts that stay where
 The first stage's cards compute 19 to 26% less. The window gets shorter by less than that, since on six cards the CPU ends nearly every layer of the first stage: only what a layer does
 before its request for the CPU counts there. That part went from 298 to 207 us a layer at one row, and from 447 to 309 at five and more.
 
-## The nine
+## The eight
 
 Each has a switch of its own, to try it alone or to take it back out. The times are what one run each took off the first stage's cards, in ms a window: story, Rust, two writers.
 
@@ -29,12 +31,13 @@ Each has a switch of its own, to try it alone or to take it back out. The times 
 | `FNX_DS41_SMALL_CODE` | the boundary and the router in less code | 0.5, 0.5, 0.5 | |
 | `FNX_DS41_SHARE` | the cards share the hyper-connections and the router, in windows of up to 2 rows on four cards and 8 on two; needs `_RING=3`, `_MERGE`, `_ROUTER16` | 0.6, 0.2 | 2.4 MB |
 | `FNX_DS41_SCORE_SHARE` | the cards share the indexer's scores and picks where a query sees more than 4,096 compressed rows; needs `_MERGE` | 2.0 at 128,000 tokens | 3.1 MB |
-| `FNX_DS41_ONE_FENCE` | a request for the CPU behind its last store alone | within the noise | |
 | `FNX_DS41_SUM_HALVES` | a warp adds its partial sums up by halves | 0.1, 0.7, 1.5 | |
 
-**An engine takes only sets that have run together**, and refuses the others at its start: none, each one alone on top of what it needs (but `_SCORE_SHARE`), `_RING=3` with `_MERGE` and
-`_ROUTER16`, all nine, all but `_SCORE_SHARE`. To undo a single one of the others, turn `FNX_DS41_WINDOW_FAST` off until that set has run too. `FNX_DS41_WINDOW_FAST=2` turns nothing on and takes any
-set that can work, for a lab.
+**An engine takes only sets that have run together**, and refuses the others at its start: none, each one alone on top of what it needs (but `_SCORE_SHARE`), and `_RING=3` with `_MERGE` and
+`_ROUTER16`. A misspelt name of one of them is refused too. `FNX_DS41_WINDOW_FAST=2` turns nothing on and takes any set that can work. It is for a lab; the server refuses it.
+
+**When a card does not answer.** After 10 s the window fails, with every window behind it, before a token of theirs is given out, and the server ends. A value between the cards that is not finite
+does the same: the bits are promised for finite numbers. The rules are at the top of `src/ds41_words.cuh`.
 
 ## What it has been held to
 
@@ -43,7 +46,8 @@ set that can work, for a lab.
 - **The kernels' own tests** compare every byte against the kernels they stand for: the sums, the merged kernels, the shared boundaries and picks, the router and the experts, at up to 16 rows
   and more. Lanes of different lengths in one window: three for the merged kernels, sixteen between 3 and 262,100 rows for the picks.
 - **Not run yet:** eight cards; experts that move; a prompt read in bulk beside streams; a temperature above 0 (the sampler reads the 64 best scores); a short and a long conversation in one whole
-  window; whole windows of 13 to 16 rows. And that lab had two more settings on, which are gone since: without them the nine have not run together.
+  window; whole windows of 13 to 16 rows. And that lab had three more settings on, which are gone since: the eight
+  alone have not run together. The words between the cards have new rules since then, too (a deadline for each launch, an error that stays).
 
 `serve/ds41/window.sh` does all of it but the first three in 28 minutes, the kernels' tests first.
 
@@ -55,6 +59,8 @@ place is paid for in the next.
 
 ## Tried and left out
 
+- A request for the CPU behind the fence of its last store alone: 5 to 9 us less for a request, within the noise in windows, and it was not shown that the host sees what the other blocks
+  wrote.
 - Picks without a sort: 26 to 16 us for a list of 2,100 rows, but no window got shorter by more than the noise, and it is 120 lines.
 - The experts' down products with a row over four lanes, for narrow slices: 7 to 18% less for a layer's experts at one row, 0.3 ms a window, near the noise; 90 lines.
 - All three parts of a layer's experts in one launch: 2.4 times as long.

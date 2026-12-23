@@ -3,6 +3,7 @@
 #pragma once
 #include "ds41_copy_list.hpp"
 #include "ds41_runtime.hpp"
+#include "ds41_window_option.hpp"
 #include "ds41_kernels.hpp"
 #include "ds41_attn.hpp"
 #include "ds41_ring.cuh"
@@ -112,6 +113,7 @@ struct CardBuf {
     ds41::StageRing ring;
     ExpertCache ec;
     ds41::Runtime* runtime=nullptr; const Gguf* mapping=nullptr;
+    ds41::WindowOption win;   // this Engine's settings for the card time of a window, as they were when it was made
     int logical=0,groups=0,ffs=0,stride=0;
     unsigned* pipe_cnt=nullptr;
     char* pipe_records=nullptr;

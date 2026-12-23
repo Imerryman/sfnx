@@ -39,6 +39,10 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
+#include <iterator>
+#include <regex>
+#include <set>
 #include <fstream>
 #include <functional>
 #include <limits>
@@ -2481,53 +2485,95 @@ void test_frozen_routes() {
     reject([&]{ sample(1); }, "missing layer");
 }
 
-// FNX_DS41_WINDOW_FAST and the nine switches beside it: what is on, and which sets an engine refuses.
+// FNX_DS41_WINDOW_FAST and the eight switches beside it: what is on, which sets an engine refuses, and names that are nearly theirs.
 void test_window_option() {
     const auto clear = [] {
-        unsetenv("FNX_DS41_WINDOW_FAST");
+        unsetenv(WINDOW_FAST);
         for (const auto& w : WINDOW_SWITCHES) unsetenv(w.name);
     };
+    using Env = std::vector<std::pair<std::string, std::string>>;
     // the settings that are on and the ring, or why not
-    const auto got = [&](const std::vector<std::pair<const char*, const char*>>& env) {
+    const auto got = [&](const Env& env) {
         clear();
-        for (const auto& [name, value] : env) setenv(name, value, 1);
+        for (const auto& [name, value] : env) setenv(name.c_str(), value.c_str(), 1);
+        std::string said;
         try {
             const auto o = window_option();
-            return std::to_string(o.on) + " ring " + std::to_string(o.ring);
-        } catch (const std::runtime_error& e) { return std::string(e.what()); }
+            said = std::to_string(o.on) + " ring " + std::to_string(o.ring) + (o.lab ? " lab" : "");
+        } catch (const std::runtime_error& e) { said = e.what(); }
+        for (const auto& [name, value] : env) unsetenv(name.c_str());
+        return said;
     };
     const auto expect = [&](const std::string& got, const std::string& want) { ++checks; if (got != want) failed("window option: '" + got + "', want '" + want + "'"); };
     const auto untried = [&](const std::string& got) { ++checks; if (got.find("never run together") == std::string::npos) failed("window option: '" + got + "' for a set that never ran"); };
-    const char *all = "FNX_DS41_WINDOW_FAST", *ring = "FNX_DS41_RING", *router = "FNX_DS41_ROUTER16", *merge = "FNX_DS41_MERGE", *share = "FNX_DS41_SHARE", *scores = "FNX_DS41_SCORE_SHARE";
+    const std::string all = WINDOW_FAST, ring = "FNX_DS41_RING", router = "FNX_DS41_ROUTER16", merge = "FNX_DS41_MERGE", share = "FNX_DS41_SHARE", scores = "FNX_DS41_SCORE_SHARE";
+    const auto name = [](unsigned bit) { for (const auto& w : WINDOW_SWITCHES) if (w.bit == bit) return std::string(w.name); return std::string(); };
+    // the settings of a set, each by its own switch, over the ring that is served today
+    const auto each = [&](unsigned on, const char* fast) {
+        Env env{{all, fast}, {ring, on & WIN_RING ? "3" : "1"}};
+        for (const auto& w : WINDOW_SWITCHES) if (w.bit != WIN_RING) env.emplace_back(w.name, on & w.bit ? "1" : "0");
+        return got(env);
+    };
+    const auto says = [](unsigned on) { return std::to_string(on) + " ring " + (on & WIN_RING ? "3" : "1"); };
+    unsigned every = 0;
+    for (const auto& w : WINDOW_SWITCHES) every |= w.bit;
+    ++checks;
+    if (every != WIN_ALL || int(std::size(WINDOW_SWITCHES)) != __builtin_popcount(every)) failed("window option: the switches and WIN_ALL");
     expect(got({}), "0 ring 0");
     for (const char* mode : {"0", "1", "2"}) expect(got({{ring, mode}}), std::string("0 ring ") + mode);
     expect(got({{all, "0"}, {ring, "3"}}), "1 ring 3");
-    expect(got({{all, "1"}}), "511 ring 3");
-    expect(got({{all, "1"}, {ring, "3"}}), "511 ring 3");
-    // each of them alone, on top of what it needs
-    for (const auto& w : WINDOW_SWITCHES) {
-        std::vector<std::pair<const char*, const char*>> env{{ring, "1"}};
-        for (const auto& x : WINDOW_SWITCHES) if ((w.needs | w.bit) & x.bit) env.emplace_back(x.name, x.bit == WIN_RING ? "3" : "1");
-        const auto has = got(env);
-        if (w.bit == WIN_SCORE_SHARE) untried(has);   // (it ran with everything else only)
-        else expect(has, std::to_string(w.needs | w.bit) + " ring " + ((w.needs | w.bit) & WIN_RING ? "3" : "1"));
+    // every set there is, by single switches: what ran is let in, what lacks something another stands on is refused, the rest is for a lab alone
+    int in = 0, broken = 0, lab = 0;
+    for (unsigned on = 0; on <= WIN_ALL; ++on) {
+        std::string lacks;
+        for (const auto& w : WINDOW_SWITCHES) if ((on & w.bit) && (on & w.needs) != w.needs && lacks.empty()) lacks = w.name;
+        const bool ran = std::find(std::begin(WINDOW_TRIED), std::end(WINDOW_TRIED), on) != std::end(WINDOW_TRIED);
+        if (!lacks.empty()) {
+            ++broken, ++checks;
+            for (const char* fast : {"0", "1", "2"}) if (each(on, fast).find(lacks + " needs ") != 0) failed("window option: a set where " + lacks + " lacks something");
+            continue;
+        }
+        if (ran) expect(each(on, "0"), says(on)), expect(each(on, "1"), says(on)), ++in;
+        else untried(each(on, "0")), untried(each(on, "1"));
+        expect(each(on, "2"), says(on) + " lab"), ++lab;
     }
-    // all of them but one: what ran is let in, a set that lacks what another stands on never is, the rest only for a lab
-    expect(got({{all, "1"}, {scores, "0"}}), std::to_string(WIN_ALL & ~WIN_SCORE_SHARE) + " ring 3");
+    ++checks;
+    if (in != int(std::size(WINDOW_TRIED)) || broken + lab != 256) failed("window option: " + std::to_string(in) + " sets let in, " + std::to_string(broken) + " that cannot work, " + std::to_string(lab) + " for a lab");
+    // all of them have not run together yet: the one switch is refused, and takes what is left out
+    untried(got({{all, "1"}}));
     expect(got({{all, "1"}, {merge, "0"}}), "FNX_DS41_SHARE needs FNX_DS41_RING, FNX_DS41_ROUTER16, FNX_DS41_MERGE (the ring's 3)");
-    expect(got({{all, "1"}, {ring, "1"}}), "FNX_DS41_SHARE needs FNX_DS41_RING, FNX_DS41_ROUTER16, FNX_DS41_MERGE (the ring's 3)");
     expect(got({{all, "1"}, {share, "0"}, {merge, "0"}}), "FNX_DS41_SCORE_SHARE needs FNX_DS41_MERGE");
-    for (const char* one : {router, merge, ring}) untried(got({{all, "1"}, {share, "0"}, {scores, "0"}, {one, one == ring ? "1" : "0"}}));
-    for (const char* one : {"FNX_DS41_SMALL_CODE", "FNX_DS41_ENGRAM_SHARE", "FNX_DS41_ONE_FENCE", "FNX_DS41_SUM_HALVES", share}) untried(got({{all, "1"}, {one, "0"}}));
-    untried(got({{ring, "1"}, {router, "1"}, {"FNX_DS41_SMALL_CODE", "1"}}));
     untried(got({{ring, "2"}, {merge, "1"}})), untried(got({{merge, "1"}}));   // (an older ring than the one they ran beside)
-    // a lab: nothing by itself, any set that can work
-    expect(got({{all, "2"}}), "0 ring 0");
-    expect(got({{all, "2"}, {ring, "2"}, {merge, "1"}, {router, "1"}}), std::to_string(WIN_MERGE | WIN_ROUTER16) + " ring 2");
-    expect(got({{all, "2"}, {merge, "0"}, {scores, "1"}}), "FNX_DS41_SCORE_SHARE needs FNX_DS41_MERGE");
+    expect(got({{all, "2"}}), "0 ring 0 lab");
     for (const char* v : {"3", "-1", "", "1x", "4294967297"}) { ++checks; if (got({{all, v}}).find("FNX_DS41_WINDOW_FAST: ") != 0) failed(std::string("FNX_DS41_WINDOW_FAST=") + v); }
-    for (const char* v : {"2", "-1", "x"}) { ++checks; if (got({{all, "1"}, {merge, v}}).find("FNX_DS41_MERGE: ") != 0) failed(std::string("FNX_DS41_MERGE=") + v); }
+    for (const char* v : {"2", "-1", "x"}) { ++checks; if (got({{merge, v}}).find("FNX_DS41_MERGE: ") != 0) failed(std::string("FNX_DS41_MERGE=") + v); }
     for (const char* v : {"4", "-1"}) { ++checks; if (got({{ring, v}}).find("FNX_DS41_RING: 0 to 3") != 0) failed(std::string("FNX_DS41_RING=") + v); }
+    // a slip of the pen is refused, whatever its value, and says what was meant
+    for (const auto& [slip, meant] : Env{{"FNX_DS41_WINDOW_FSAT", all}, {"FNX_DS41_WINDOWFAST", all}, {"FNX_DS41_RINGS", ring}, {"FNX_DS41_RNG", ring}, {"FNX_DS41_ROUTER_16", router}, {"FNX_DS41_MEREG", merge}, {"FNX_DS41_SMAL_CODE", name(WIN_SMALL_CODE)},
+                                         {"FNX_DS41_SCORES_SHARE", scores}, {"FNX_DS41_ENGRAM_SHAER", name(WIN_ENGRAM_SHARE)}, {"FNX_DS41_SUM_HALFS", name(WIN_SUM_HALVES)}, {"FNX_DS41_SHAR", share}})
+        for (const char* v : {"1", ""}) expect(got({{slip, v}}), slip + ": no setting of this name; " + meant + "?");
+    // and no other setting that the sources read is taken for one
+    std::set<std::string> known;
+    for (const char* dir : {"src", "tools", "serve", "serve/ds41"})
+        for (const auto& f : std::filesystem::directory_iterator(std::string(FNX_DIR) + "/" + dir)) {
+            if (!f.is_regular_file() || f.path().filename() == "ds41_contract_test.cpp") continue;
+            std::ifstream in(f.path());
+            const std::string text((std::istreambuf_iterator<char>(in)), {});
+            const std::regex one("FNX_DS41_[A-Z0-9_]*[A-Z0-9]");
+            for (std::sregex_iterator i(text.begin(), text.end(), one), end; i != end; ++i) known.insert(i->str());
+        }
+    checks += int(known.size());
+    if (known.size() < 60) failed("window option: only " + std::to_string(known.size()) + " settings found in the sources");
+    for (const auto& k : known) if (const char* meant = window_slip(k)) failed("window option: " + k + " is taken for " + meant);
+    for (const int cards : {1, 2, 3, 4, 5}) {
+        ++checks;
+        std::string said;
+        WindowOption o;
+        try { window_stage(o, cards); } catch (const std::runtime_error&) { failed("window option: none of them on is refused for a stage of " + std::to_string(cards)); }
+        o.on = WIN_MERGE;
+        try { window_stage(o, cards); } catch (const std::runtime_error& e) { said = e.what(); }
+        if (said != (cards == 3 || cards == 5 ? "FNX_DS41_MERGE: for stages of two or four cards, not " + std::to_string(cards) : "")) failed("window option: a stage of " + std::to_string(cards) + " cards: '" + said + "'");
+    }
     clear();
 }
 int main() {

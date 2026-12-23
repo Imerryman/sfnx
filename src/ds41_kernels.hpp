@@ -75,18 +75,15 @@ size_t hc_scratch_floats(int T);
 // sizes the boundary's grid to the current card and zeroes the barrier counter (before a capture: a host sync). cap > 0:
 // at most cap blocks, as a card with that many SMs would run (the test of the walk)
 void hc_prepare(float* scratch, int cap = 0);
-// FNX_DS41_SMALL_CODE: boundaries whose code is half as long, the same steps. An SM keeps 128 KB of code and a layer's kernels have 280 to 408, so a window
-// fetches each kernel's again: the 20 rounds of the mixes laid out one after the other make a boundary 64 KB, a loop of them 34. For the launches after the call
-void set_small_code(bool on);
-// FNX_DS41_SUM_HALVES: the projections and the experts add up a warp's sums by halves, all at once in the same trees: at 16 rows 62 shuffles for 320
-void set_sum_halves(bool on);
 // the window's start: every row's four streams its token's embedding (emb [T][N]), pre = (1, 0, 0, 0)
 void hc_init(const float* emb, float* R, float* mix, int T, cudaStream_t st);
+// small: the same steps in half the code (FNX_DS41_SMALL_CODE). An SM keeps 128 KB of code and a layer's kernels have 280 to 408, so a window fetches each kernel's again:
+// the 20 rounds of the mixes laid out one after the other make a boundary 64 KB, a loop of them 34.
 void hc_boundary(float* R, float* mix, const HcWrite& w, const HcMix& m, const HcRead& r, float* tap, float* scratch, unsigned* err,
-                 int T, float eps, float hc_eps, cudaStream_t st);
+                 int T, float eps, float hc_eps, cudaStream_t st, bool small = false);
 // the head's input (SPEC 9): layer 39's FFN write folded in, then h = sum_k pre[k] X[k] with that FFN's pre, RMS-normed
 // with output_norm into x / xq (and its twin); the boundary without mixes
-void head_collapse(float* R, float* mix, const HcWrite& w, const HcRead& r, float* scratch, unsigned* err, int T, float eps, cudaStream_t st);
+void head_collapse(float* R, float* mix, const HcWrite& w, const HcRead& r, float* scratch, unsigned* err, int T, float eps, cudaStream_t st, bool small = false);
 
 // ---------------------------------------------------------------- Engram (SPEC 8.3), before blocks 1 and 14
 // The pending write folded in (w, as hc_boundary's), then each stream k gated by its normalized dot with key k:
@@ -159,10 +156,6 @@ struct Publish {
     const unsigned* tag = nullptr;   // the window's tag (ctl + 1)
     int call = 0;                    // 0 .. 63: this FFN's call in the window
     int layer = 0;
-    // FNX_DS41_ONE_FENCE: a request is made visible to the host by the store of its number alone. A fence at system scope waits for the writes before it to
-    // reach the host's memory; three stood one behind the other. The writes of other threads and blocks come before that store in PTX's causality order
-    // (a fence at the card's scope and a word taken after it, a block's barrier), which goes through narrower scopes, so its release covers them too.
-    bool one_fence = false;
 };
 inline int route_jobs_cap(int T, int topk = TOPK) { return T * topk; }
 // ds41 WP11: nexp / topk 384 / 6 (the trunk's) or 128 / 3 (DSpark's, ds41::DS_NEXP / DS_TOPK): the same kernels, templated;
@@ -259,7 +252,7 @@ void mx_join_planes(const void* src, void* dst, size_t blocks, cudaStream_t st);
 void mx_unpack_planes(const void* packed, int blocks, void* gu, void* down, cudaStream_t st);
 void experts_split(const MxExperts& gu, const MxExperts& dn, int ffs, const Job* jobs, const int* njobs, int njobs_cap, int picks,
                    const int8_t* xq, const float* xd, const float* topw, float lim, float* gu_f32, void* hq, float* part, int ps, int T,
-                   cudaStream_t st);
+                   cudaStream_t st, bool halves = false);   // halves: a warp's sums by halves, all at once in the same trees (FNX_DS41_SUM_HALVES; below too)
 // out[t] = sh[t] + sum over row t's picks on the cards (gmask), in pick order (sh null: 0). Rows at their strides
 void moe_combine(const float* part, int ps, const unsigned* gmask, const float* sh, int shs, float* out, int os, int T, cudaStream_t st,
                  int topk = TOPK);   // ds41 WP11: topk 6 (the trunk's) or 3 (DSpark's)
@@ -271,7 +264,7 @@ void moe_combine(const float* part, int ps, const unsigned* gmask, const float* 
 // launches, the routed experts' kernels on the split layout (run it on the card's second stream beside the router:
 // then its scratch is its own, not the routed experts' gu_f32 / hq)
 void shared_expert(const Q8S& gu, const Q8S& dn, int ffs, const void* xq, float lim, float* gu_f32, void* hq, float* out, int os, int T,
-                   cudaStream_t st);
+                   cudaStream_t st, bool halves = false);
 
 // ---------------------------------------------------------------- ds41 WP11: dense Q8_0 projections
 // y[t][g nout + o] = W[g nout + o] . x[t][g K .. (g + 1) K) for groups g (a block-diagonal matrix: the output LoRA's
@@ -293,9 +286,9 @@ struct DenseSeg {
 };
 constexpr int DENSE_SEGS = 6;
 // up to DENSE_SEGS of them in one launch, per_warp (1, 2, 4; 0: by their size) rows a warp: q8s_gemv's bits for each
-void dense_rows(const DenseSeg* s, int n, int T, cudaStream_t st, int per_warp = 0);
+void dense_rows(const DenseSeg* s, int n, int T, cudaStream_t st, int per_warp = 0, bool halves = false);
 // and in spare blocks of the same launch a boundary's mixing numbers (T <= MAXT)
-void dense_rows_mixing(const DenseSeg* s, int n, int T, const StageShare& share, const ShareMixing& m, cudaStream_t st);
+void dense_rows_mixing(const DenseSeg* s, int n, int T, const StageShare& share, const ShareMixing& m, cudaStream_t st, bool halves = false);
 
 // ---------------------------------------------------------------- q8_1 rows
 // q8_1 rows of n (a multiple of 32) from f32 rows at stride xs (and the split twin when tq is not null; q null: it alone)
