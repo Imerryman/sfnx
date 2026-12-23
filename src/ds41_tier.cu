@@ -306,8 +306,6 @@ struct CpuTier {
     std::atomic<std::FILE*> request_log{nullptr};
     std::unique_ptr<ExpertGuess> guess;   // FNX_DS41_WARM; the service's callbacks use it
     std::atomic<int> warm{0};             // the present Engine's: experts guessed a layer
-    std::atomic<bool> warm_each{false};   // and whether each stage keeps its guess while the other's calls come between
-    std::array<int, 2> guessed{-1, -1};   // the service's: the layer of each stage's last guess
     std::atomic<int> hint{0};             // the present Engine's
     std::array<Hint, NL> hinted{};        // the service's: the last one it read, by layer
     HintScore score;
@@ -439,9 +437,7 @@ std::shared_ptr<CpuTier> pool_load(Runtime& rt,const Gguf& g,bool pack8){
                 if (slot(first->expert[i]) >= 0) e[n++] = first->expert[i];
         if (n < most) n += p->guess->guess(tag, layer, most - n, e + n, [&](int x) { return slot(x) >= 0 && std::find(e, e + n, x) == e + n; });
         for (int i = 0; i < n; ++i) e[i] = slot(e[i]);
-        if (!n) return;
-        const int who = p->warm_each.load(std::memory_order_relaxed) && layer >= p->rt.plan.model.stages.front().hi ? 1 : 0;
-        p->pool->warm(layer, e, n, who), p->guessed[size_t(who)] = layer;
+        if (n) p->pool->warm(layer, e, n);
     };
     const auto read_hints = [p = t.get(), warm_layer] {
         for (auto& s : p->stage) {
@@ -474,9 +470,6 @@ std::shared_ptr<CpuTier> pool_load(Runtime& rt,const Gguf& g,bool pack8){
                 sc.right[i].fetch_add(uint64_t(right), std::memory_order_relaxed);
             }
         }
-        if (p->warm_each.load(std::memory_order_relaxed))   // this call was what the stage's guess was for
-            for (int who = 0; who < 2; ++who)
-                if (p->guessed[size_t(who)] == layer) p->pool->forget(who), p->guessed[size_t(who)] = -1;
         if (p->warm.load(std::memory_order_relaxed)) {
             p->guess->learn(seq / 64, layer, ent, nent);
             // the next layer's hint is there already or comes while the pool is idle; a stage's first layer has none
@@ -537,13 +530,10 @@ void pool_attach(CardBuf& b){auto& t=*b.runtime->cpu_tier;
         if (path && !t.request_log) throw std::runtime_error(std::string("FNX_DS41_REQUEST_LOG: cannot write ") + path);
         const auto warm = env_int("FNX_DS41_WARM", 0);
         if (warm < 0 || warm > cpu::CpuPool::WARM_MAX) throw std::runtime_error("FNX_DS41_WARM: 0 to 8 experts a layer");
-        const auto each = env_int("FNX_DS41_WARM_EACH", 0);
-        if ((each != 0 && each != 1) || (each && !warm)) throw std::runtime_error("FNX_DS41_WARM_EACH: 0 or 1, with FNX_DS41_WARM");
         const auto hint = env_int("FNX_DS41_HINT", 0);
         if (hint < 0 || hint > 2) throw std::runtime_error("FNX_DS41_HINT: 0, 1 or 2");
         t.guess->restart();
         t.warm = int(warm);
-        t.warm_each = each == 1, t.pool->keep_guesses(each == 1);
         t.hint = int(hint);
         t.score.calls = t.score.asked = t.score.named = 0;
         for (auto& r : t.score.right) r = 0;

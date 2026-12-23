@@ -854,37 +854,6 @@ void test_warm(const Model& M, NumaArena& A, const std::vector<TB>& bs, const st
             fail(tag + ": " + std::to_string(pool.warmed() - before) + " bytes read for " + std::to_string(held) + " experts of " + std::to_string(expert));
     }
     if (!fails) ok(tag + ": one left alone reads its experts whole");
-    // Two who take turns. One's guess is not lost to the other's, nor to a batch in between; a second one of the same one's is.
-    const auto after = [&](uint64_t want) {   // the bytes read once `want` are, or never will be, and nobody reads any more
-        for (int w = 0; w < 4000 && pool.warmed() < want; ++w) std::this_thread::sleep_for(std::chrono::milliseconds(1));
-        for (uint64_t now = pool.warmed(), then = now + 1; now != then; now = pool.warmed()) then = now, std::this_thread::sleep_for(std::chrono::milliseconds(20));
-        return pool.warmed();
-    };
-    const std::vector<int> a{3, 0}, b{5, 1}, c{4};
-    std::vector<int> id(bs[0].ent.size());
-    for (size_t q = 0; q < id.size(); ++q) id[q] = (int) q;
-    const auto both = [&] {   // and a batch right behind them
-        pool.warm(0, a.data(), 2, 0), pool.warm(0, b.data(), 2, 1);
-        std::string why;
-        if (!compare(run_pool(pool, M, bs[0], id), want[0], A.parts(), no, why)) fail(tag + ", with two who guess: " + why);
-    };
-    uint64_t at = after(0);
-    pool.keep_guesses(true);
-    for (int k = 0; k < 20; ++k) {
-        both();
-        const uint64_t was = at;
-        if (at = after(was + 4 * expert); at - was != 4 * expert) fail(tag + ": " + std::to_string(at - was) + " bytes read of two guesses of 2 experts of " + std::to_string(expert));
-    }
-    pool.warm(0, a.data(), 2, 0), pool.warm(0, c.data(), 1, 0);
-    if (const uint64_t was = at; (at = after(was + expert)) < was + expert || at > was + 3 * expert) fail(tag + ": " + std::to_string(at - was) + " bytes read of a guess that another replaced, and of that one");
-    pool.warm(0, a.data(), 2, 0), pool.warm(0, b.data(), 2, 1), pool.forget(0), pool.forget(1);
-    at = after(0);
-    pool.warm(0, c.data(), 1, 1);
-    if (const uint64_t was = at; (at = after(was + expert)) != was + expert) fail(tag + ": a guess after a forgotten one");
-    pool.keep_guesses(false);
-    for (int k = 0; k < 20; ++k) both();
-    if (const uint64_t was = at; (at = after(0)) > was + 80 * expert) fail(tag + ": more read than was guessed");
-    if (!fails) ok(tag + ": two who take turns keep theirs");
 }
 
 void test_guess() {
