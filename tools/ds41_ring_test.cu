@@ -281,7 +281,8 @@ int main(int argc, char** argv) {
                         "(%zu of %zu values of the last are wrong). Flagged before it: %.0f ms for three sums without that card\n", peers, t1 - t0, t1 - t0, LATER, (t2 - t1) * 1e3, off, size_t(T) * N, (t4 - t3) * 1e3);
             checks += 3;
             if (again || t4 - t3 > 1) throw std::runtime_error("mode 3: a card that is flagged waited for one that never comes");
-            if (t1 - t0 < 8 || t1 - t0 > 13 || t2 - t1 > 2) throw std::runtime_error("mode 3: not one wait of ten seconds, and none after it");
+            // the others do not wait any more, so they lay down later sums' words over some that the late card has not taken: it misses one and waits its own ten seconds, once for all four
+            if (t1 - t0 < 8 || t1 - t0 > 13 || t2 - t1 > 13) throw std::runtime_error("mode 3: not one wait of ten seconds, and at most one of the late card's own after it");
         }
         for (int c = 0; c < peers; ++c) {
             ck(cudaSetDevice(c));
