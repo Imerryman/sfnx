@@ -25,7 +25,6 @@ struct BatchLane {
     std::vector<int> drafts;   // the next window's rows after its first
     std::vector<Dist> qs;      // per draft, the distribution it was drawn from; empty: a fixed draft (a lookup, an argmax)
     bool block = false;        // ds41 WP11b: a block source's drafts
-    bool drawn = false;        // and they were drawn (FNX_DS41_DRAW): the source holds what each came from until their window is settled
     bool chain = false;        // the drafts are a draft-layer chain (else lookups)
     int chains = 0;            // chains drafted so far (every 4th explores one draft further where that is free)
     // with no drafts planned, the draft layer's first draft for the next window and its distribution, not verified but

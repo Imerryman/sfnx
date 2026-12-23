@@ -71,7 +71,8 @@ private:
     struct Drawn {
         cudaEvent_t copied = nullptr;
         int request = -1;                             // its place in the last pass, while its rows are still there
-        int kept = 0;                                 // places whose rows are on their way or here
+        int kept = 0;                                 // places whose rows are on their way
+        bool here = false;                            // and have arrived
         float heat = 0;
         double log_mass[DS_BLOCK] = {};
     };

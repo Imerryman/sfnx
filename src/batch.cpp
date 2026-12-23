@@ -53,7 +53,6 @@ void BatchLane::start(int lane_, const Sampling& s_, const std::mt19937_64& rng_
     qs.clear();
     chain = false;
     block = false;
-    drawn = false;
     chains = 0;
     shadow = -1;
     shadow_q = Dist{};
@@ -224,10 +223,6 @@ std::vector<BatchDecoder::Emitted> BatchDecoder::settle_rows(const Pending& pw, 
         BatchLane& L = *lanes[(size_t) i];
         const int k = counts[(size_t) i], b = r0[(size_t) i];
         std::vector<int> oi(o.begin() + b, o.begin() + b + k);
-        const bool drawn = L.drawn;
-        L.drawn = false;
-        if (drawn)   // a drawn draft is judged with the distribution it came from, as far as its row's candidates go
-            for (int j = 0; j + 1 < k; ++j) L.qs[(size_t) j] = drawn_dist(e_, L.lane, j, rows[(size_t) (b + j + 1)], cand[(size_t) (b + j)]);
         if (L.shadow >= 0) {   // no drafts this window: the draft layer's unverified first draft, scored as it would have stood
             double stand;
             if (L.s.temperature <= 0.f) {
@@ -276,7 +271,7 @@ std::vector<BatchDecoder::Emitted> BatchDecoder::settle_rows(const Pending& pw, 
             }
         }
         if (odds_ && !L.said.empty()) {   // (reads what the window and the source left, draws nothing, changes nothing)
-            odds_->window(L.lane, L.ctx.size(), L.s, L.drafts, L.said, cand.data() + b, a - 1, drawn);
+            odds_->window(L.lane, L.ctx.size(), L.s, L.drafts, L.said, cand.data() + b, a - 1, !L.qs.empty() && L.qs[0].from);
             L.said.clear();
         }
         if (!L.block && !L.drafts.empty()) {   // draft position j was reached if every draft before it stood
@@ -345,10 +340,14 @@ void BatchDecoder::draft_next(const std::vector<BatchLane*>& lanes, const std::v
     if(mode_==BatchDrafts::block){
         std::vector<int> ids,anchors;
         for(int i:going){ids.push_back(lanes[i]->lane);anchors.push_back(lanes[i]->ctx.back());}
-        std::vector<BlockDraw> how;   // (none: every lane its best tokens)
-        if (draw_)
+#if FNX_DS41
+        if (draw_) {
+            std::vector<BlockDraw> how;
             for (int i : going) how.push_back(lanes[(size_t) i]->s.temperature > 0.f ? BlockDraw{lanes[(size_t) i]->s.temperature, lanes[(size_t) i]->rng()} : BlockDraw{});
-        blocks=e_.draft_block(ids,anchors,how);++last_calls;
+            blocks = e_.draft_block(ids, anchors, how);
+        } else
+#endif
+        blocks=e_.draft_block(ids,anchors);++last_calls;
         e_.start_next();   // (nothing below runs on the cards)
         if(blocks.size()!=going.size())throw std::runtime_error("block source: missing lane");
     }
@@ -459,8 +458,10 @@ void BatchDecoder::draft_next(const std::vector<BatchLane*>& lanes, const std::v
             L.block=true;L.drafts.clear();
             for(int j=0;j<d;++j)L.drafts.push_back(blocks[g][j].token);
             L.qs.assign(size_t(d),Dist{});
-            L.drawn = draws[g] && d > 0;
-            if (L.drawn) e_.keep_drafts(L.lane, d);
+#if FNX_DS41
+            for (int j = 0; draws[g] && j < d; ++j) L.qs[(size_t) j] = drawn_from(e_, L.lane, j, L.drafts[(size_t) j]);
+            if (draws[g] && d) e_.keep_drafts(L.lane, d);
+#endif
             if (odds_ && L.s.temperature > 0.f) L.said.assign(blocks[g].begin(), blocks[g].begin() + d);
             continue;
         }

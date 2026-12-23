@@ -395,9 +395,12 @@ std::vector<double> Engine::draft_chances(int lane, int place, const std::vector
     if (!block_source_) throw std::runtime_error("draft_chances: no block source attached");
     return block_source_->chances(lane, place, tokens);
 }
+std::vector<BlockDraft> Engine::draft_block(const std::vector<int>& lanes,const std::vector<int>& anchors) { return draft_block(lanes,anchors,{}); }
 std::vector<BlockDraft> Engine::draft_block(const std::vector<int>& lanes,const std::vector<int>& anchors,const std::vector<BlockDraw>& draws) {
     if(!block_source_)throw std::runtime_error("draft_block: no block source attached");
-    const auto rq=block_requests(lanes,anchors,draws);
+    if(!draws.empty()&&draws.size()!=lanes.size())throw std::runtime_error("draft_block: lanes and their draws differ");
+    auto rq=block_requests(lanes,anchors);
+    for(size_t i=0;i<draws.size();++i)rq[i].draw=draws[i];
     const auto t0=std::chrono::steady_clock::now();
 #if FNX_DS41
     block_source_->alone(in_flight()==0&&!bulk_reading());

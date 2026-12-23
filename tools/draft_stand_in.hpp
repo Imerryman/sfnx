@@ -74,6 +74,7 @@ inline std::map<fnx::Engine::Ticket, Window> flying;
 inline fnx::Engine::Ticket last_ticket = 0;
 inline std::vector<Logits> outputs;   // the rows of the window finished last
 inline Counters asked;
+inline size_t candidates = 1 << 20;   // of a row, how many the sampler gets to see (the cards': 64)
 inline bool best64 = true;            // whether a draft comes with its candidates (FNX_DS41_DRAFT_FAST=0)
 inline std::vector<std::vector<int>> texts;   // each lane's tokens, committed
 struct Drawn {                                // what a lane's drafts were drawn from: the last pass's rows, gone with the next one unless kept
@@ -172,8 +173,11 @@ void Engine::commit(int n) {
     pos_ += n, pending_.clear();
 }
 BatchDrafts batch_drafts() { return BatchDrafts::block; }
+std::vector<BlockDraft> Engine::draft_block(const std::vector<int>& lanes, const std::vector<int>& anchors) { return draft_block(lanes, anchors, {}); }
 std::vector<BlockDraft> Engine::draft_block(const std::vector<int>& lanes, const std::vector<int>& anchors, const std::vector<BlockDraw>& draws) {
-    const auto rq = block_requests(lanes, anchors, draws);
+    auto rq = block_requests(lanes, anchors);
+    toy::require(draws.empty() || draws.size() == rq.size(), "stand-in: lanes and their draws");
+    for (size_t i = 0; i < draws.size(); ++i) rq[i].draw = draws[i];
     ++toy::asked.drafts;
     for (auto& [lane, d] : toy::drawn) if (!d.kept) d.rows.clear();   // (the pass writes over the last one's rows)
     std::vector<BlockDraft> out;
@@ -234,7 +238,10 @@ Engine::SeqState::~SeqState() = default;
 std::shared_ptr<Engine::SeqState> Engine::save_state(bool) { throw std::logic_error("stand-in: no saved states"); }
 void Engine::load_state(const SeqState&) { throw std::logic_error("stand-in: no saved states"); }
 size_t Engine::SeqState::total() const { return tokens.size() * sizeof(int); }
-int Engine::draft(int, bool, int, const std::vector<int>&, int, const Penalties::Row*, bool) { throw std::logic_error("stand-in: no draft layer"); }
+int Engine::draft(int, bool from_main, int, const std::vector<int>&, int, const Penalties::Row*, bool cands) {   // (there is no draft layer; main has it read the last rows of a reply, whose draft nobody takes)
+    toy::require(from_main && !cands, "stand-in: a draft of a draft layer");
+    return 0;
+}
 std::vector<std::vector<std::pair<float, int>>> Engine::top_tokens(int T, const Penalties& pen) {
     toy::require(T == (int) toy::outputs.size() && (pen.rows.empty() || (int) pen.rows.size() == T), "stand-in: candidates of other rows than the last window's");
     std::vector<std::vector<std::pair<float, int>>> out;
@@ -246,7 +253,19 @@ std::vector<std::vector<std::pair<float, int>>> Engine::top_tokens(int T, const 
                 l = (l <= 0.f ? l * pen.rows[(size_t) t].repeat : l / pen.rows[(size_t) t].repeat) - (float) n * pen.rows[(size_t) t].freq - pen.rows[(size_t) t].present;
             }
         out.push_back(toy::ranked(z));
+        out.back().resize(std::min(out.back().size(), toy::candidates));
     }
     return out;
 }
+#if __has_include("../src/seq_state.cpp")
+// main's engine, where this one comes to it: windows ahead of a lone reply's, and one draft call for several lanes. This one says it has neither, and nobody may ask for one.
+bool Engine::can_ahead() const { return false; }
+bool Engine::drafts_lanes() { return false; }
+bool Engine::ahead_fits(int) const { throw std::logic_error("stand-in: no window ahead"); }
+bool Engine::ahead(const std::vector<int>&) { throw std::logic_error("stand-in: no window ahead"); }
+void Engine::verify_launch(const std::vector<int>&) { throw std::logic_error("stand-in: no window in two parts"); }
+std::vector<int> Engine::verify_finish() { throw std::logic_error("stand-in: no window in two parts"); }
+void Engine::commit(int, bool) { throw std::logic_error("stand-in: no window in two parts"); }
+std::vector<Engine::Drafted> Engine::draft_lanes(const std::vector<DraftAsk>&, bool, bool) { throw std::logic_error("stand-in: no draft layer"); }
+#endif
 }  // namespace fnx

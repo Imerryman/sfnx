@@ -6,6 +6,7 @@
 //                         held against the model's own, to 1e-12. Rules that look at the token they decide on are run beside them and have to be caught
 //   the decoder           5 million tokens out of the real BatchDecoder and 1.5 million out of the real Session, each with its own known chances
 //   the log               FNX_DRAFT_ODDS beside drawn drafts
+//   the first window      with drafts, and with rows of the prompt before them where the engine has such windows
 //   what stays            greedy lanes, and every lane with the switch off, write what they write without it, and a seed gives the same text twice
 //
 // drawn_drafts_test [PART]: one of them alone; --parts: their names
@@ -17,6 +18,7 @@
 #include <fstream>
 #include <set>
 #include <sstream>
+#include <sys/wait.h>
 #include <unistd.h>
 
 using namespace fnx;
@@ -286,7 +288,8 @@ struct Judge {
             const Engine::Penalties::Row r = penalty_row(before, s);
             for (auto [t, n] : r.counts) { float& l = z[(size_t) t]; l = (l <= 0.f ? l * r.repeat : l / r.repeat) - (float) n * r.freq - r.present; }
         }
-        const auto cand = toy::ranked(z);
+        auto cand = toy::ranked(z);
+        cand.resize(std::min(cand.size(), toy::candidates));
         const Dist d = s.temperature > 0 ? make_dist(cand, s) : Dist{{cand[0].second}, {1.0}};
         const int second = d.ids.size() > 1 ? d.ids[1] : -1, drafters = toy::best(toy::drafter(0, a, b));
         double h = 0, h2 = 0;
@@ -349,7 +352,7 @@ Ran batch(const std::vector<Sampling>& s, const std::vector<std::vector<int>>& g
         std::vector<BatchLane*> l;
         int rows = 0;
         for (int i : groups[g]) {
-            l.push_back(&lane[(size_t) i]), rows += l.back()->rows(), r.drawn += l.back()->drawn;
+            l.push_back(&lane[(size_t) i]), rows += l.back()->rows(), r.drawn += !l.back()->qs.empty() && l.back()->qs[0].from;
             r.looked += !l.back()->drafts.empty() && !l.back()->block && s[(size_t) i].temperature > 0;
         }
         r.full += rows > MAXT, ++r.windows;
@@ -424,6 +427,49 @@ void session() {
     toy::V = 24;
 }
 
+// The first window of a reply. It has drafts too (FNX_DS41_DRAFT_FIRST), and it may begin with rows of the prompt: main's FNX_READ_TAIL leaves a turn's last few tokens to it, and the
+// drafts' places are shifted by them then. Each draft has to be judged with what it was drawn from all the same. Many short replies in conversations that go on, each token against its own
+// chances; the sampler sees four candidates a row of eight, so that another row's would show. An engine without the setting has no such rows, and one that refuses it with DeepSeek says so.
+template <class S> auto left(const S& s, int) -> decltype((int) s.unread().size()) { return (int) s.unread().size() - 1; }   // the prompt's rows it left, where there is such a thing
+template <class S> int left(const S&, long) { return -1; }
+void opening() {
+    toy::V = 8, toy::candidates = 4;
+    set("FNX_DS41_DRAW", "1"), set("FNX_DS41_DRAFT_FIRST", "1"), set("FNX_READ_TAIL", "5");
+    std::string refused;
+    try { Model model(""); Engine e(model, 1 << 16, 1); Session one(e, 5, 0, {99}, 77); }
+    catch (const std::runtime_error& x) { refused = x.what(); }
+    check(refused.empty() || refused.find("FNX_READ_TAIL") != std::string::npos, "a session is refused: " + refused);
+    if (!refused.empty()) set("FNX_READ_TAIL", nullptr);
+    Judge j{sampling(1)};
+    std::mt19937_64 rng(9);
+    long replies = 0, begun = 0, rows = 0, offered = 0, kept = 0;
+    bool knows = false;
+    for (uint64_t talk = 0; j.tokens < 400000; ++talk) {
+        Model model("");
+        Engine e(model, 1 << 16, 1);
+        Session one(e, 5, 0, {99}, 77);
+        Text x{1, 2, 3, 4, 5, 6, 7, 0, 1, 2};
+        for (int turn = 0; turn < 40; ++turn) {
+            GenStats st;
+            Sampling s = sampling(1);
+            s.seed = talk * 1000 + (uint64_t) turn;
+            one.read(x, st);
+            const int l = left(one, 0);
+            knows = knows || l >= 0, begun += l > 0, rows += std::max(0, l), ++replies;
+            one.generate(7, s, [&](int t) { j.see(x, t); x.push_back(t); }, nullptr, st);   // (two windows, or three)
+            offered += st.drafts_offered, kept += st.drafts_accepted;
+            for (uint64_t n = 1 + rng() % 3; n--;) x.push_back((int) (rng() % 8));   // what somebody answers
+        }
+    }
+    set("FNX_DS41_DRAW", nullptr), set("FNX_DS41_DRAFT_FIRST", nullptr), set("FNX_READ_TAIL", nullptr);
+    toy::V = 24, toy::candidates = 1 << 20;
+    std::printf("  %ld replies, %ld of them begun with rows of the prompt, %.1f on average%s; %.0f%% of %ld drafts stood\n", replies, begun, (double) rows / (double) std::max(1l, begun),
+                !refused.empty() ? " (this engine refuses them with DeepSeek)" : knows ? "" : " (this engine leaves none)", 100. * (double) kept / (double) offered, offered);
+    check(!knows || !refused.empty() || begun > replies * 9 / 10, "nearly every reply had to begin with rows of the prompt");
+    check(offered > 10000 && kept > 10000 && offered > kept, "the first windows had drafts, kept and lost");
+    j.verdict("short replies");
+}
+
 void what_stays() {
     const auto s = requests();
     const std::vector<Sampling> greedy(5, sampling(0));
@@ -495,25 +541,37 @@ void refusals() {
     check(throws([] { drawn_reach({0.5, 1.5}, 0.1, 5); }) && throws([] { drawn_reach({0.5}, 0, 5); }) && throws([] { drawn_reach({0.5}, 0.1, -1); }), "chances that are none");
     check(drawn_reach({0.9, 0.5, 0.9}, 0.4, 5) == std::vector<double>({0.9, 0.9 * 0.5, 0.9 * 0.5 * 0.9}) && drawn_reach({0.9, 0.4, 1}, 0.4, 5).size() == 1 && drawn_reach({0.9, 0.9}, 0.4, 1).size() == 1, "the places offered");
 }
+int run(const char* name, void (*part)()) {
+    int bad = 0;
+    try {
+        std::printf("%s\n", name), part();
+        std::printf("drawn_drafts_test: %d checks PASS\n", checks);
+    } catch (const std::exception& e) {
+        std::fflush(stdout);
+        std::fprintf(stderr, "FAIL: %s\n", e.what()), bad = 1;
+    }
+    std::fflush(stdout);
+    return bad;
+}
 }  // namespace
 
 int main(int argc, char** argv) {
     const std::string only = argc > 1 ? argv[1] : "";
-    try {
-        for (const char* name : {"FNX_DS41_DRAW", "FNX_BLOCK_REACH", "FNX_BLOCK_CONF", "FNX_BATCH_FIXED", "FNX_BATCH_TRACE", "FNX_DRAFT_ODDS", "FNX_DS41_BATCH_VERIFY_MS"}) unsetenv(name);
-        const std::pair<const char*, void (*)()> parts[] = {{"numbers", known_numbers}, {"draw", one_draw}, {"rules", rules}, {"window", window}, {"groups", groups}, {"lookups", lookups}, {"session", session}, {"stays", what_stays}, {"odds", odds}, {"refusals", refusals}};
-        if (only == "--parts") {   // (for whoever runs them side by side)
-            for (const auto& p : parts) std::printf("%s\n", p.first);
-            return 0;
-        }
-        bool ran = false;
-        for (const auto& [name, f] : parts)
-            if (only.empty() || only == name) std::printf("%s\n", name), f(), std::fflush(stdout), ran = true;
-        if (!ran) throw std::runtime_error("no part '" + only + "'");
-        std::printf("drawn_drafts_test: %d checks PASS\n", checks);
-    } catch (const std::exception& e) {
+    for (const char* name : {"FNX_DS41_DRAW", "FNX_BLOCK_REACH", "FNX_BLOCK_CONF", "FNX_BATCH_FIXED", "FNX_BATCH_TRACE", "FNX_DRAFT_ODDS", "FNX_DS41_BATCH_VERIFY_MS", "FNX_DS41_DRAFT_FIRST", "FNX_READ_TAIL"}) unsetenv(name);
+    const std::pair<const char*, void (*)()> parts[] = {{"numbers", known_numbers}, {"draw", one_draw}, {"rules", rules}, {"window", window}, {"groups", groups}, {"lookups", lookups}, {"session", session},
+                                                        {"opening", opening}, {"stays", what_stays}, {"odds", odds}, {"refusals", refusals}};
+    int bad = 0, ran = 0;
+    for (const auto& [name, part] : parts) {
+        if (only == "--parts") { std::printf("%s\n", name), ++ran; continue; }   // (for whoever runs them side by side)
+        if (!only.empty() && only != name) continue;
+        ++ran;
+        if (!only.empty()) { bad += run(name, part); continue; }
         std::fflush(stdout);
-        std::fprintf(stderr, "FAIL: %s\n", e.what());
-        return 1;
+        const pid_t child = fork();   // each in a process of its own: the engine reads some settings once
+        if (child == 0) _exit(run(name, part));
+        int status = 0;
+        bad += child < 0 || waitpid(child, &status, 0) != child || status != 0;
     }
+    if (!ran) std::fprintf(stderr, "FAIL: no part '%s'\n", only.c_str());
+    return bad || !ran;
 }

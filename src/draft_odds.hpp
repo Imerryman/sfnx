@@ -80,6 +80,7 @@ public:
     }
     // a sampled lane's window: how long its text is so far, the drafts it offered and what the source said of them, its rows' candidates from its first row on, how many drafts stood
     void window(int lane, size_t tokens, const Sampling& s, const std::vector<int>& drafts, const BlockDraft& said, const std::vector<std::pair<float, int>>* rows, int kept, bool drawn) {
+        if (drafts.empty()) return;   // (cut to fit its window)
         if (said.size() < drafts.size()) throw std::logic_error("draft odds: a draft nobody said anything of");
         std::string line = fixed("%c %d %zu %.3f %.3f", drawn ? 'd' : 'w', lane, tokens, (double) s.temperature, (double) s.top_p) + fixed(" %zu %d", drafts.size(), kept);
         for (size_t j = 0; j < drafts.size(); ++j) {

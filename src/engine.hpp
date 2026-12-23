@@ -111,14 +111,11 @@ public:
     // the draft head's TOPK_N highest (penalized) logits for that token into last_draft_cands as top_tokens() gives them
     int draft(int T, bool from_main, int src_row, const std::vector<int>& tokens, int pos0, const Penalties::Row* pen = nullptr,
               bool cands = false);
-    // ds41 WP11b: one block pass for several conversations. draws: how each lane's drafts are chosen (block_source.hpp); empty: every one its best tokens.
-    std::vector<BlockDraft> draft_block(const std::vector<int>& lanes, const std::vector<int>& anchors, const std::vector<BlockDraw>& draws = {});
-    // a lane's last drafts were drawn and the first `places` go into its next window (called before the next draft_block); the source's probability of tokens at one of those places
-    void keep_drafts(int lane, int places);
-    std::vector<double> draft_chances(int lane, int place, const std::vector<int>& tokens);
+    // ds41 WP11b: one block pass for several conversations; deterministic proposals.
+    std::vector<BlockDraft> draft_block(const std::vector<int>& lanes, const std::vector<int>& anchors);
     // What such a draft starts from: each lane's last position and the token behind it, for lanes that have one and hold all of their prompt.
-    std::vector<BlockRequest> block_requests(const std::vector<int>& lanes, const std::vector<int>& anchors, const std::vector<BlockDraw>& draws = {}) const {
-        if (lanes.empty() || lanes.size() != anchors.size() || (!draws.empty() && draws.size() != lanes.size())) throw std::runtime_error("draft_block: lanes and anchors differ");
+    std::vector<BlockRequest> block_requests(const std::vector<int>& lanes, const std::vector<int>& anchors) const {
+        if (lanes.empty() || lanes.size() != anchors.size()) throw std::runtime_error("draft_block: lanes and anchors differ");
         std::vector<BlockRequest> out;
         for (size_t i = 0; i < lanes.size(); ++i) {
             if (lanes[i] < 0 || lanes[i] >= (int) lanes_.size()) throw std::runtime_error("draft_block: invalid lane");
@@ -127,10 +124,15 @@ public:
 #endif
             const int p = lane_pos(lanes[i]);
             if (p < 1) throw std::runtime_error("draft_block: lane has no seeded position");
-            out.push_back({lanes[i], p - 1, anchors[i], draws.empty() ? BlockDraw{} : draws[i]});
+            out.push_back({lanes[i], p - 1, anchors[i]});
         }
         return out;
     }
+    // Drawn drafts (FNX_DS41_DRAW): the same pass with each lane's drafts chosen as `draws` says (block_source.hpp). Then the first `places` of a lane whose drafts were drawn go into its next
+    // window (called before the next pass), and the source's probability of tokens at one of them.
+    std::vector<BlockDraft> draft_block(const std::vector<int>& lanes, const std::vector<int>& anchors, const std::vector<BlockDraw>& draws);
+    void keep_drafts(int lane, int places);
+    std::vector<double> draft_chances(int lane, int place, const std::vector<int>& tokens);
     std::vector<std::pair<float, int>> last_draft_cands;
     double last_draft_ms = 0.0;       // wall time of the last draft()
     double last_draft_gpu_ms = 0.0;   // its graph's GPU time (the slowest card)

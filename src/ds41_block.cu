@@ -287,7 +287,7 @@ std::vector<BlockDraft> DsBlockSource::draft(const std::vector<BlockRequest>& re
     for (int l = 0; l < L && draws; ++l) {
         if (!(requests[size_t(l)].draw.temperature > 0)) continue;
         Drawn& d = drawn_[size_t(requests[size_t(l)].lane)];
-        d.request = l, d.kept = 0, d.heat = draws_host_[l].heat;
+        d.request = l, d.kept = 0, d.here = false, d.heat = draws_host_[l].heat;
         for (int j = 0; j < DS_BLOCK; ++j) d.log_mass[j] = log_mass(mass.data() + size_t(l * DS_BLOCK + j) * DS_MK_BLOCKS, DS_MK_BLOCKS);
     }
     std::vector<BlockDraft> out(L);
@@ -313,8 +313,9 @@ void DsBlockSource::keep(int lane, int places) {
 }
 std::vector<double> DsBlockSource::chances(int lane, int place, const std::vector<int>& tokens) {
     if (lane < 0 || lane >= nlanes_ || place < 0 || drawn_.empty() || place >= drawn_[size_t(lane)].kept) throw std::logic_error("DSpark: chances of a draft nobody kept");
-    const Drawn& d = drawn_[size_t(lane)];
-    check(cudaEventSynchronize(d.copied), "DSpark rows on the host");
+    Drawn& d = drawn_[size_t(lane)];
+    if (!d.here) check(cudaEventSynchronize(d.copied), "DSpark rows on the host");
+    d.here = true;
     const float* row = rows_host_ + (size_t(lane) * DS_BLOCK + size_t(place)) * VOCAB;
     std::vector<double> q;
     for (int t : tokens) {
