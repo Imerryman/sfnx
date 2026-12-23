@@ -7,7 +7,6 @@ line goes when its work is in main.
 
 | What | What it costs today | Where |
 | --- | --- | --- |
-| A lone chat's next short turn waits for another session's long read, with `"giveway_new_tokens"` | up to the whole read, 23 s in a replayed session | #41 |
 | A start-up can hang: a kernel file is loaded for the first time while another card waits for this one. Likely cause of the hang of 2026-12-18 | rare. The silence limit does not see it, as no request is waiting yet | #51 |
 | A lost word between two cards: every further wait of that window runs into its own time limit of about 2.9 s | some 40 minutes until such a window fails, by count, never seen | #51 |
 | The lane's own conversation goes into the cache before there is room for the one that comes back | one conversation read again, now and then | #56 |
