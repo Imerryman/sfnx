@@ -45,11 +45,11 @@ struct AdaptOption {
 inline AdaptOption adapt_option(bool full_pool, bool split, bool pack8) {
     const auto on = env_int("FNX_DS41_ADAPT", 0), swaps = env_int("FNX_DS41_ADAPT_SWAPS", 16), backed = env_int("FNX_DS41_ADAPT_BACKED", 32), lead = env_int("FNX_DS41_ADAPT_LEAD", 1);
     if (on != 0 && on != 1) throw std::runtime_error("FNX_DS41_ADAPT: 0 or 1");
+    if (swaps < 1 || swaps > 64 || backed < 1 || backed > NEXP || lead < 0 || lead > 64)
+        throw std::runtime_error("FNX_DS41_ADAPT_SWAPS: 1 to 64, FNX_DS41_ADAPT_BACKED: 1 to 384, FNX_DS41_ADAPT_LEAD: 0 to 64");
     if (!on) return {};
     if (!full_pool || !split || !pack8 || tier_admit_option())
         throw std::runtime_error("FNX_DS41_ADAPT=1 needs the full CPU pool, FNX_DS41_MX_SPLIT=1, packed CPU experts and FNX_TIER_ADMIT=0");
-    if (swaps < 1 || swaps > 64 || backed < 1 || backed > NEXP || lead < 0 || lead > 64)
-        throw std::runtime_error("FNX_DS41_ADAPT_SWAPS: 1 to 64, FNX_DS41_ADAPT_BACKED: 1 to 384, FNX_DS41_ADAPT_LEAD: 0 to 64");
     return {int(swaps), int(backed), int(lead)};
 }
 // The residents of each layer that keep a place in RAM: the `backed` last of them in `rank` (best first), in layers with cold experts.

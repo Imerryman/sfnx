@@ -327,6 +327,9 @@ class Replies(Bounded):
         self.assertTrue(prompts[0].endswith(D_CALLS + "\n" + D_INVOKE), prompts[0][-60:])
         self.assertEqual((self.calls(msg), finish), ([("g", {"a": 5})], "tool_calls"))
 
+    def test_the_budget_hands_the_tokens_over(self):
+        self.assertTrue(Service(MockEngine(pack()[0], "a"), *pack()).hands_over)
+
     def test_the_budget_wraps_up_with_the_deepseek_close(self):
         msg, _, prompts = self.chat(["one two three four five six</think>late", "four"], reasoning_budget_tokens=3)
         self.assertTrue(prompts[1].endswith(DS41.wrap_up), prompts[1][-80:])

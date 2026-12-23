@@ -62,6 +62,7 @@ struct PromptExercise {
     bool stops_short = false;   // a bulk read that ends early though nobody asked it to
     bool no_memory = false;     // nor is there any, once it is through, for the history to grow
     bool loses_lane = false;    // a read in windows: its lane is lost behind the first of them, before its callback hears of it
+    size_t room = 0;            // the positions there are pages for when a parked conversation comes back (0: enough)
     int outstanding = 0;
     std::vector<int> pair_starts, checkpoints, bulk_reads, bulk_limits;
     std::vector<int> prompt, parked, loaded;   // prompt: any tokens, not the count from one; positions whole states were saved at, and put back
@@ -342,6 +343,7 @@ std::shared_ptr<Engine::SeqState> Engine::save_state(bool kv) {
 void Engine::load_state(const SeqState& s) {
     if (prompt_test.prompt.empty()) throw std::logic_error("unexpected load_state");
     if (s.kv && on_pool_short) on_pool_short(cur_, 1);   // (room for its pages, as Qwen's and Nano's engines ask for it)
+    if (s.kv && prompt_test.room && s.tokens.size() > prompt_test.room) throw Refused("no pages for " + std::to_string(s.tokens.size()));
     history_ = s.tokens;
     rings[cur_] = saved_rings.at(&s);
     pos_ = int(s.tokens.size());
@@ -993,6 +995,33 @@ void test_reads_cut_short() {
         if (kind == 1) require(p.size() == 2 && p[0].first && p[0].used > p[1].used && p[1].kv->tokens == body(other), "the system message was the one used just now");
         if (kind == 2) require(p.size() == 2 && p[0].kv->tokens == body(mine) && !p[0].used && p[1].used && p[1].kv->tokens == body(other), "it is the first to go, not the other lane's");
         if (kind == 3) require(p.size() == 2 && p[0].kv->tokens == body(old) && p[1].kv->tokens == body(other), "it was put out, and no other for it");
+    }
+
+    // A parked conversation comes back whole, be it for a checkpoint near its beginning. With no pages for all of it a prompt that fits goes on from the next best start: 0 none,
+    // 1 another parked one, 2 what the lane holds. The one passed over stays in the cache as it was, and the read does not hold on to it
+    for (const int start : {0, 1, 2}) {
+        begin();
+        auto small = prompt(1, {1000}, 2600), mine = prompt(1, {1000, 2000}, 3200);
+        for (size_t i = 1001; i < small.size(); ++i) small[i] = 9;
+        for (size_t i = 2001; i < mine.size(); ++i) mine[i] = 7;
+        if (start) read(1, small);
+        if (start == 1) lane[1]->park();
+        read(0, prompt(1, {1000, 2000}, 6000)), lane[0]->park();
+        const auto big = [&] { return std::find_if(cache->parked.begin(), cache->parked.end(), [](const auto& c) { return c.kv->tokens.size() == 5999; }); };
+        require(big() != cache->parked.end(), "a long one is parked");
+        big()->used = 7;
+        const std::weak_ptr<Engine::SeqState> passed = big()->kv;
+        prompt_test.room = 4000;
+        std::string there;
+        const int had = read(start == 2 ? 1 : 2, mine, [&](int, int) {   // the cache lets it go while the prompt is read
+            if (!there.empty()) return;
+            const auto still = big();
+            there = still == cache->parked.end() ? "gone" : still->used == 7 ? "as it was" : "used";
+            if (still != cache->parked.end()) cache->parked.erase(still);
+            if (!passed.expired()) there += ", held on to";
+        });
+        require(had == (start ? 1000 : 0), "a prompt that fits is read from the next best start");
+        require(there == "as it was", "the one without room is left alone");
     }
 
     // Prompts stopped once their system message is in the cache, one after another: the cache stays within its budget
