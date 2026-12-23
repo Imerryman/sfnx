@@ -175,7 +175,7 @@ void DsBlockSource::pass(int lanes, bool solo) {
     DsScratch work = scratch_;
     if (solo) work.hc = scratch_.hc_solo;
     dspark_draft(w_, this->lanes, reqs_, lanes, tokens_, confidence_, work, st);
-    if (!fast_) top_tokens(scratch_.logits, VOCAB, lanes * DS_BLOCK, 0, zero_, zero_, zero_, 1, pen_, values_, indices_, scratch_.err, st);
+    if (ranked_) top_tokens(scratch_.logits, VOCAB, lanes * DS_BLOCK, 0, zero_, zero_, zero_, 1, pen_, values_, indices_, scratch_.err, st);
 }
 void DsBlockSource::record(int lanes, bool solo) {
     const auto st = remote_draft_stream_ ? remote_draft_stream_ : stream_;
@@ -236,7 +236,7 @@ std::vector<BlockDraft> DsBlockSource::draft(const std::vector<BlockRequest>& re
     else pass(L, solo);
     check(cudaMemcpyAsync(ids.data(),tokens_,ids.size()*4,cudaMemcpyDeviceToHost,draft_stream),"DSpark tokens");
     check(cudaMemcpyAsync(cf.data(),confidence_,cf.size()*4,cudaMemcpyDeviceToHost,draft_stream),"DSpark confidence");
-    if (!fast_) {
+    if (ranked_) {
         check(cudaMemcpyAsync(idx.data(),indices_,idx.size()*4,cudaMemcpyDeviceToHost,draft_stream),"DSpark candidates");
         check(cudaMemcpyAsync(v.data(),values_,v.size()*4,cudaMemcpyDeviceToHost,draft_stream),"DSpark logits");
     }
@@ -250,7 +250,7 @@ std::vector<BlockDraft> DsBlockSource::draft(const std::vector<BlockRequest>& re
         std::fprintf(stderr, "ds41 DSpark CUDA %d: observed free %zu B after first %d-lane draft graph replay\n", device_, free, L);
     }
     std::vector<BlockDraft> out(L);
-    for(int l=0;l<L;++l)for(int j=0;j<DS_BLOCK;++j){int row=l*DS_BLOCK+j;BlockPosition p;p.token=ids[row];p.acceptance=block_acceptance(cf[row]);if(!fast_)for(int k=0;k<TOPK_N;++k)p.candidates.emplace_back(v[row*TOPK_N+k],idx[row*TOPK_N+k]);out[l].push_back(std::move(p));}
+    for(int l=0;l<L;++l)for(int j=0;j<DS_BLOCK;++j){int row=l*DS_BLOCK+j;BlockPosition p;p.token=ids[row];p.acceptance=block_acceptance(cf[row]);if(ranked_)for(int k=0;k<TOPK_N;++k)p.candidates.emplace_back(v[row*TOPK_N+k],idx[row*TOPK_N+k]);out[l].push_back(std::move(p));}
     return out;
 }
 }

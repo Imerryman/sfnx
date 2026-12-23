@@ -37,6 +37,7 @@ public:
 private:
     int device_, nlanes_;
     const int fast_ = draft_fast_option();
+    const bool ranked_ = !fast_ || wants_candidates();   // the 64 best logits a position come along
     bool alone_ = false, seed_open_ = false, gathered_ = false;
     cudaStream_t stream_;
     int tap_device_ = -1;

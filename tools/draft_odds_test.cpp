@@ -213,19 +213,20 @@ void share() {
 void refusals() {
     Model model("");
     Engine e(model, 512, 1);
-    const auto refused = [&](const char* path, const char* fast, BatchDrafts mode, const char* why) {
-        set("FNX_DRAFT_ODDS", path), set("FNX_DS41_DRAFT_FAST", fast);
+    const auto refused = [&](const char* path, BatchDrafts mode, const char* why) {
+        set("FNX_DRAFT_ODDS", path);
         std::string said;
         try { BatchDecoder dec(e, 5, 0, {99}, mode); }
         catch (const std::runtime_error& x) { said = x.what(); }
-        set("FNX_DS41_DRAFT_FAST", nullptr);
         check(why ? said.find(why) != std::string::npos : said.empty(), std::string("said '") + said + "' for " + (why ? why : "nothing"));
     };
-    refused(file().c_str(), "0", BatchDrafts::block, nullptr);
-    refused(nullptr, "1", BatchDrafts::block, nullptr);
-    refused(file().c_str(), "1", BatchDrafts::block, "FNX_DS41_DRAFT_FAST=0");
-    refused(file().c_str(), nullptr, BatchDrafts::lookup, "block source");
-    refused("/no/such/folder/x", nullptr, BatchDrafts::block, "cannot write");
+    refused(file().c_str(), BatchDrafts::block, nullptr);
+    check(wants_candidates(), "a source hears of it");
+    refused(nullptr, BatchDrafts::block, nullptr);
+    refused("", BatchDrafts::lookup, nullptr);
+    check(!wants_candidates(), "nobody asked");
+    refused(file().c_str(), BatchDrafts::lookup, "block source");
+    refused("/no/such/folder/x", BatchDrafts::block, "cannot write");
     set("FNX_DRAFT_ODDS", file().c_str());
     toy::best64 = false;
     bool threw = false;
@@ -237,7 +238,7 @@ void refusals() {
 
 int main() {
     try {
-        for (const char* name : {"FNX_DRAFT_ODDS", "FNX_DS41_DRAFT_FAST", "FNX_BLOCK_CONF", "FNX_BATCH_FIXED", "FNX_BATCH_TRACE"}) unsetenv(name);
+        for (const char* name : {"FNX_DRAFT_ODDS", "FNX_BLOCK_CONF", "FNX_BATCH_FIXED", "FNX_BATCH_TRACE"}) unsetenv(name);
         nothing_changes();
         numbers();
         share();

@@ -19,7 +19,6 @@
 #include <vector>
 
 #include "block_source.hpp"
-#include "env.hpp"
 #include "session.hpp"
 
 namespace fnx {
@@ -85,13 +84,9 @@ public:
     }
     // null: nobody asked. blocks: whether the drafts come from a block source, the only one that states chances and has a best token to offer
     static std::unique_ptr<DraftOdds> asked(bool blocks) {
-        const char* path = std::getenv("FNX_DRAFT_ODDS");
-        if (!path || !*path) return nullptr;
+        if (!wants_candidates()) return nullptr;
         if (!blocks) throw std::runtime_error("FNX_DRAFT_ODDS: only a block source's drafts have odds to log (FNX_BATCH_DRAFTS=block)");
-#if FNX_DS41
-        if (env_int("FNX_DS41_DRAFT_FAST", 0) != 0) throw std::runtime_error("FNX_DRAFT_ODDS needs the drafter's 64 best a place, which FNX_DS41_DRAFT_FAST=0 alone hands over");
-#endif
-        return std::make_unique<DraftOdds>(path);
+        return std::make_unique<DraftOdds>(std::getenv("FNX_DRAFT_ODDS"));
     }
     // a sampled lane's window: its text so far, the drafts it offered and what the source said of them, its rows' candidates from its first row on, how many drafts stood
     void window(int lane, const std::vector<int>& ctx, const Sampling& s, const std::vector<int>& drafts, const BlockDraft& said, const std::vector<std::pair<float, int>>* rows, int kept) {

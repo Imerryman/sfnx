@@ -1,6 +1,7 @@
 // Batched block proposals, independent of a model's taps, block width and head.
 #pragma once
 #include <cmath>
+#include <cstdlib>
 #include <functional>
 #include <memory>
 #include <stdexcept>
@@ -16,6 +17,11 @@ struct BlockPosition {
     std::vector<std::pair<float,int>> candidates;
 };
 using BlockDraft = std::vector<BlockPosition>;
+// FNX_DRAFT_ODDS (draft_odds.hpp) wants to know what else the source had in mind: its best candidates a place, which nobody reads otherwise.
+inline bool wants_candidates() {
+    const char* path = std::getenv("FNX_DRAFT_ODDS");
+    return path && *path;
+}
 class BlockSource {
 public:
     virtual ~BlockSource() = default;
