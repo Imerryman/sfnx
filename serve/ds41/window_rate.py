@@ -38,9 +38,18 @@ def rates(run):   # -> {phase: dict(secs, windows, passes, offered, kept, tokens
     return out
 
 
+def really_new(T):   # a read that gave way to a shorter one comes back as "1 new token" and the rest cached: its real size is the prompt less what the agent's turn before had left in the lane; it was read somewhere between
+    last = {}        # the request and the first word
+    for r in sorted(T, key=lambda r: r["sent"]):
+        w, before = r["who"], last.get(r["who"])
+        last[w] = r
+        if r["new"] <= 2 and before and (real := r["prompt"] - before["prompt"] - before["n"]) > 20: r["new"], r["prompt_ms"] = real, 1e3 * r["first"]
+    return T
+
+
 def stretches(run, phase):   # -> ([(windows a second, tokens read a second)], [(windows, new tokens) a turn], [seconds to a first word])
     for t in Path(run).glob("*.turns.jsonl"):
-        log, T = t.with_name(t.name[:-len(".turns.jsonl")] + ".engine.log"), [r for r in map(json.loads, open(t)) if "error" not in r and r["phase"] == phase and r["new"] < 4000]
+        log, T = t.with_name(t.name[:-len(".turns.jsonl")] + ".engine.log"), [r for r in really_new([r for r in map(json.loads, open(t)) if "error" not in r]) if r["phase"] == phase and r["new"] < 4000]
         who = sorted({r["who"] for r in T})
         if not log.exists() or not who or not (x := both(T, who)): continue
         reads, out, n = [(r["sent"] + r["first"] - max(1.0, r.get("prompt_ms") or 0) / 1e3, r["sent"] + r["first"], r["new"]) for r in T], [], 0

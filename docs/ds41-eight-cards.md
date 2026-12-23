@@ -45,41 +45,41 @@ the sharing and its give-way rule. No memory storm in any phase.
 
 Turns an hour at equal work, by all the engine did in the phase (`window_rate.py --arms`):
 
-Two agents, a turn of 89 windows and 412 new tokens
+Two agents, a turn of 89 windows and 439 new tokens
 
 | | Stretches of 5 s | Windows a second | Tokens read a second | Turns an hour at equal work (95%) | Against the first | First word: 19 in 20 within, the longest |
 |---|---|---|---|---|---|---|
-| plain | 30 | 26.7 | 149 | 1130 (1068 to 1169) | - | 2.6, 3.1 s |
-| quick | 39 | 26.6 | 190 | 1231 (1190 to 1260) | +9% (+4 to +16) | 2.9, 4.2 s |
-| 256 | 38 | 32.7 | 134 | 1286 (1251 to 1315) | +14% (+9 to +21) | 2.0, 2.6 s |
-| 1024 | 32 | 28.9 | 159 | 1218 (1115 to 1283) | +8% (-2 to +16) | 2.2, 2.9 s |
+| plain | 30 | 26.7 | 149 | 1114 (1055 to 1151) | - | 2.6, 3.1 s |
+| quick | 39 | 26.6 | 190 | 1210 (1171 to 1237) | +9% (+4 to +15) | 2.9, 4.2 s |
+| 256 | 38 | 32.7 | 140 | 1279 (1255 to 1300) | +15% (+11 to +22) | 2.0, 2.6 s |
+| 1024 | 32 | 28.9 | 199 | 1271 (1225 to 1303) | +14% (+9 to +21) | 2.2, 2.9 s |
 
 Windows a second in stretches with about as much read, and at the mix all arms have together
 
 | | 0 to 40 tokens a second | 40 to 110 tokens a second | 110 to 200 tokens a second | 200 to 330 tokens a second | 330 and more | at the common mix |
 |---|---|---|---|---|---|---|
-| plain | 37.3 (7) | 29.5 (5) | 25.4 (9) | 19.6 (7) | 13.7 (2) | 25.8 |
-| quick | 44.3 (3) | 35.6 (5) | 29.2 (12) | 22.3 (13) | 14.3 (6) | 30.0 |
-| 256 | 41.9 (12) | 37.4 (7) | 28.9 (7) | 24.0 (9) | 19.8 (3) | 30.7 |
-| 1024 | 40.8 (8) | 35.9 (4) | 25.1 (9) | 22.4 (6) | 19.0 (5) | 28.7 |
+| plain | 37.3 (7) | 29.5 (5) | 25.4 (9) | 19.6 (7) | 13.7 (2) | 25.4 |
+| quick | 44.3 (3) | 35.6 (5) | 29.2 (12) | 22.3 (13) | 14.3 (6) | 29.4 |
+| 256 | 41.9 (12) | 37.4 (7) | 30.6 (6) | 24.0 (9) | 19.5 (4) | 30.7 |
+| 1024 | 40.8 (8) | 35.9 (4) | 31.3 (5) | 23.1 (6) | 17.8 (9) | 29.9 |
 
-Three agents, a turn of 89 windows and 286 new tokens
+Three agents, a turn of 89 windows and 291 new tokens
 
 | | Stretches of 5 s | Windows a second | Tokens read a second | Turns an hour at equal work (95%) | Against the first | First word: 19 in 20 within, the longest |
 |---|---|---|---|---|---|---|
-| plain | 51 | 33.1 | 146 | 1448 (1411 to 1477) | - | 2.6, 3.3 s |
-| quick | 39 | 35.7 | 134 | 1502 (1457 to 1540) | +4% (+0 to +8) | 2.0, 4.3 s |
-| 256 | 49 | 37.0 | 104 | 1472 (1436 to 1506) | +2% (-1 to +5) | 2.6, 3.5 s |
-| 1024 | 41 | 37.2 | 115 | 1497 (1428 to 1570) | +3% (-2 to +9) | 2.1, 4.0 s |
+| plain | 51 | 33.1 | 146 | 1443 (1406 to 1472) | - | 2.6, 3.3 s |
+| quick | 39 | 35.7 | 134 | 1497 (1452 to 1535) | +4% (+0 to +8) | 2.0, 4.3 s |
+| 256 | 49 | 37.0 | 112 | 1484 (1453 to 1514) | +3% (-0 to +6) | 2.6, 3.5 s |
+| 1024 | 41 | 37.2 | 120 | 1504 (1441 to 1569) | +4% (-1 to +10) | 2.1, 4.0 s |
 
 Windows a second in stretches with about as much read, and at the mix all arms have together
 
 | | 0 to 40 tokens a second | 40 to 110 tokens a second | 110 to 200 tokens a second | 200 to 330 tokens a second | 330 and more | at the common mix |
 |---|---|---|---|---|---|---|
-| plain | 45.8 (12) | 41.0 (10) | 30.5 (12) | 22.2 (13) | 17.9 (4) | 35.0 |
-| quick | 48.1 (7) | 39.4 (9) | 33.6 (16) | 23.5 (5) | 22.8 (2) | 36.6 |
-| 256 | 42.9 (17) | 37.8 (13) | 31.6 (9) | 30.8 (10) | - | 36.3 |
-| 1024 | 48.1 (16) | 41.7 (7) | 28.5 (9) | 25.8 (5) | 19.2 (4) | 36.0 |
+| plain | 45.8 (12) | 41.0 (10) | 30.5 (12) | 22.2 (13) | 17.9 (4) | 34.6 |
+| quick | 48.1 (7) | 39.4 (9) | 33.6 (16) | 23.5 (5) | 22.8 (2) | 36.3 |
+| 256 | 43.7 (16) | 39.4 (11) | 31.9 (10) | 30.1 (12) | - | 36.7 |
+| 1024 | 48.1 (16) | 41.7 (7) | 29.7 (8) | 25.8 (5) | 19.1 (5) | 36.0 |
 
 By each turn's own first word and windows (`agent_arms.py`) it looks different, -6% for quick with two agents, +7 and +11% for the sharing arms with three: that way does not count what the others' reads cost a stream, and the arms' agents
 drew very different amounts to read (104 to 190 tokens a second). `agent_bench.py --even` ends that for later runs. Every arm is one load.
@@ -106,8 +106,9 @@ What each stage did (first, second), % of the time:
 
 **Served: sharing from 256 tokens.**
 
-- **The faster host work alone brings most of the gain,** +9% (+4 to +16) with two agents and +4% (0 to +8) with three. The bottleneck study had predicted +7 and +3% before the arm ran, by replaying plain's turns.
-- **For ordinary work sharing adds nothing certain to that:** against quick, 256 makes 5% more turns with two agents (+1 to +9) and 3% fewer with three (-6 to +1). 256 and 1,024 can't be told apart with one load each.
+- **The faster host work alone brings most of the gain,** +9% (+4 to +15) with two agents and +4% (0 to +8) with three. The bottleneck study had predicted +7 and +3% before the arm ran, by replaying plain's turns.
+- **For ordinary work sharing adds a little with two agents and nothing with three:** against quick, 256 makes 6% more turns with two (+3 to +10) and 1% fewer with three (-4 to +2); 1,024 does the same, 5% and 0%. The two can't be told
+  apart with one load each.
 - **What sharing changes is who waits.** When a new conversation of 133,000 tokens arrives, the two at work wait up to 48 s (plain) or 61 s (quick) for a first word, and 4 s with sharing; its own first word comes after 126 s instead
   of 47. The work done is the same: the two finish 26 turns in those 126 s; without sharing one in the first 47 s and, at their usual rate, 25 in the rest. Alone, a long read is as fast in every arm.
 - The sharing arms also have the newer give-way rule (`giveway_new_tokens`), plain and quick don't: how much of the 4 s is the rule's and how much the sharing's is not separated here.
@@ -120,11 +121,11 @@ Sharing from 256 tokens throughout. Two and three agents are the arm above (786,
 
 | | Stretches of 5 s | Windows a second | Tokens read a second | Turns an hour at equal work (95%) | Against the first | First word: 19 in 20 within, the longest | One agent's turn, s |
 |---|---|---|---|---|---|---|---|
-| two | 38 | 32.7 | 134 | 1674 (1630 to 1711) | - | 2.0, 2.6 s | 4.3 |
-| three | 49 | 37.0 | 104 | 1778 (1731 to 1826) | +6% (+3 to +10) | 2.6, 3.5 s | 6.1 |
-| four | 21 | 28.6 | 259 | 1675 (1382 to 1914) | +0% (-18 to +14) | 4.2, 7.0 s | 8.6 |
-| five | 21 | 29.8 | 216 | 1725 (1613 to 1936) | +3% (-4 to +16) | 4.1, 6.6 s | 10.4 |
-| six | 20 | 29.4 | 216 | 1641 (1306 to 1867) | -2% (-22 to +12) | 6.6, 13.2 s | 13.2 |
+| two | 38 | 32.7 | 140 | 1637 (1608 to 1662) | - | 2.0, 2.6 s | 4.4 |
+| three | 49 | 37.0 | 112 | 1737 (1685 to 1781) | +6% (+3 to +10) | 2.6, 3.5 s | 6.2 |
+| four | 21 | 28.6 | 281 | 1754 (1507 to 1920) | +7% (-8 to +18) | 4.2, 7.0 s | 8.2 |
+| five | 21 | 29.8 | 247 | 1772 (1688 to 1864) | +8% (+3 to +14) | 4.1, 6.6 s | 10.2 |
+| six | 20 | 29.4 | 298 | 1834 (1626 to 1948) | +12% (-1 to +19) | 6.6, 13.2 s | 11.8 |
 
 | | Compute | Wait-cpu | Draft | Wait-other-stage | Idle | CPU pool |
 |---|---|---|---|---|---|---|
@@ -134,8 +135,8 @@ Sharing from 256 tokens throughout. Two and three agents are the arm above (786,
 | five | 49, 46 | 16, 15 | 0, 10 | 26, 25 | 9, 3 | 48 |
 | six | 47, 44 | 17, 18 | 0, 9 | 29, 27 | 7, 3 | 49 |
 
-**More load does not fill the cards.** From two agents on the server does about the same in all, and every further one only makes the others wait: one agent's turn grows from 4.3 to 13.2 s, the longest wait for a first word from 2.6
-to 13.2 s. The stages even compute a little less, and nvidia-smi sees the cards in use 70 to 73% of the time with four to six agents, 77 to 80% with two and three.
+**More load hardly fills the cards.** Three agents get 6% more done in all than two, six 12% (-1 to +19), and every further one mostly makes the others wait: one agent's turn grows from 4.4 to 11.8 s, the longest wait for a first
+word from 2.6 to 13.2 s. The stages even compute a little less, and nvidia-smi sees the cards in use 70 to 73% of the time with four to six agents, 77 to 80% with two and three.
 
 **The reads stand in line.** Somebody's prompt is being read 54 to 63% of the time with four to six agents, 22 to 25% with two and three. A read of under 256 tokens takes 0.3 s, but waits 0.2 s before it with two agents, 1.2 with
 four and 3.0 with six. A short read keeps one stage busy at a time, so the stages wait for each other more the more agents there are. What would help is the next read beginning in the first stage while the last one is in the second:
@@ -148,8 +149,8 @@ only let clearly shorter ones past, or end after a few seconds. (The server repo
 
 **Room:** with 983,040 positions nobody was refused, parked or paused for want of pages, not even with six agents. That costs 25 experts on the cards (4,335 and 3,928).
 
-Four to six had about twice as much to read a second as two and three (216 to 259 tokens against 104 and 134), and ran on another load. The table puts them at equal work, but over that distance the ranges are wide: that there is no large gain
-is certain, whether it is -5% or +5% is not.
+Four to six had about twice as much to read a second as two and three (247 to 298 tokens against 112 and 140), and ran on another load. The table puts them at equal work, but over that distance the ranges are wide. (An earlier
+form of this table had no gain at all from four agents on: it took the reads that had given way for one token each, as the server reports them.)
 
 ## Thinking and answers apart
 
