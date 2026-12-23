@@ -38,7 +38,8 @@ struct Engine {
     std::vector<std::string> actions;
     std::function<void()> after_settle;
     int current=0, available=100, serial=0, parks=0, reclaims=0;
-    bool lent=false, eos=false;
+    bool lent=false, eos=false, stopped=false;   // stopped: the pair of processes, on an error
+    void check_pair() const { if(stopped) throw std::runtime_error("the pair was stopped"); }
     unsigned long long captures_solo=0,captures_batched=0,captures_draft=0;
     double captures_ms=0;
     std::function<void(int,int)> on_pool_short;
@@ -100,7 +101,8 @@ struct BatchLane {
     std::vector<int> ctx,drafts;
     int rows() const { return 1+drafts.size(); }
     void cut(int n) { if ((int)drafts.size()>=n) drafts.resize(n-1); }
-    void start(int i,const Sampling&,const std::mt19937_64&,std::vector<int> v) { lane=i; ctx=std::move(v); }
+    static inline std::function<void()> starting;
+    void start(int i,const Sampling&,const std::mt19937_64&,std::vector<int> v) { if(starting) starting(); lane=i; ctx=std::move(v); }
 };
 struct BatchDecoder {
     Engine& e;

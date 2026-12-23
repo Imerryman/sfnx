@@ -1008,6 +1008,7 @@ void Engine::prefill(const std::vector<int>& tokens, int after) {
     // ends (a stop, a way given) gives back what it did not get to, which the request it made way for may need; and after
     // every read the two processes hold the lane alike: the last, which takes pages pass by pass, checks its own
     if (remote_next()) {
+        if (!nt) return;   // no pass for the last to take a page by, so none here
         if (pos_ + (int) nt > max_ctx_) throw Refused("prefill: context full");
         ensure_pages(pos_ + (int) nt);
     }

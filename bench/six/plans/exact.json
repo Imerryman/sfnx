@@ -1,10 +1,11 @@
 {
- "about": "windows ahead against plain ones, every row's logits byte for byte: experts all in VRAM, then some in RAM; a conversation parked after a reply that ended over a guess, against plain windows all along; a prompt's read stopped after each pass; the first window and draft on K/V pages just lent (one process on four cards)",
+ "about": "windows ahead against plain ones, every row's logits byte for byte: experts all in VRAM, then some in RAM; a conversation parked after a reply that ended over a guess, against plain windows all along; a prompt's read stopped after each pass, and one of no tokens; a saved state that cannot be dropped, which ends both processes; the first window and draft on K/V pages just lent (one process on four cards)",
  "order": [
   "vram",
   "ram",
   "park",
   "stopped",
+  "drop",
   "lent-first"
  ],
  "tests": [],
@@ -99,6 +100,30 @@
     "--batch": "2"
    },
    "tool": "bin/fnx_run MODEL stopped ref/long2.bin 5000 48"
+  },
+  "drop": {
+   "cards": 6,
+   "split": 36,
+   "env": {
+    "FNX_ARENA": "1",
+    "FNX_AHEAD": "1",
+    "FNX_PAR_CAPTURE": "1",
+    "FNX_RING_DIRECT": "1",
+    "FNX_PIPE_REPLY_S": "5"
+   },
+   "env2": {
+    "FNX_ARENA": "1",
+    "FNX_PAR_CAPTURE": "1",
+    "FNX_RING_DIRECT": "1"
+   },
+   "args": {
+    "--max-context": "16384",
+    "--batch": "2"
+   },
+   "tool": "bin/fnx_run MODEL drop ref/long2.bin 2000",
+   "ends": {
+    "last": 1
+   }
   },
   "lent-first": {
    "cards": 4,

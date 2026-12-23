@@ -1095,19 +1095,16 @@ struct Server {
         st.generated = 1;
         st.decode_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t1).count();
         const bool more = !is_eos(tok) && r.max_new > 1;
-        // the draft layer over the window's rows before the admission is answered: should the last stage's process fail there,
-        // no request was told that it succeeded
-        if (dec) {
-            const bool drafts = rows > 1 || fnx::reads_last_rows();
-            if (more) {
-                std::vector<int> ctx(r.ids);
-                ctx.push_back(tok);
-                sl.bl.start(sl.lane, r.s, sl.rng, std::move(ctx));
-                if (drafts) dec->open(sl.bl, first, p0);
-            } else if (drafts) {
-                dec->read(sl.lane, first, p0, tok);
-            }
-        }
+        // the draft layer over the window's rows, where it reads them, before the admission is answered: should the last stage's
+        // process fail there, no request was told that it succeeded. Else the answer comes first, and the reply's state after it
+        const bool drafts = dec && (rows > 1 || fnx::reads_last_rows());
+        const auto start = [&] {
+            std::vector<int> ctx(r.ids);
+            ctx.push_back(tok);
+            sl.bl.start(sl.lane, r.s, sl.rng, std::move(ctx));
+        };
+        if (drafts && more) start(), dec->open(sl.bl, first, p0);
+        else if (drafts) dec->read(sl.lane, first, p0, tok);
         done_line(st, is_eos(tok) ? fnx::Finish::stop : fnx::Finish::length);
         say("BADM " + std::to_string(i) + (more ? " 1" : " 0"));
         if (!more) {
@@ -1120,6 +1117,7 @@ struct Server {
         sl.rounds = 0;
         sl.x = tok;
         sl.recent.push_back(tok);
+        if (dec && !drafts) start();
         sl.t0 = t1;
         int busy = 0;
         for (const Slot& o : slots) busy += o.decoding;
@@ -1133,6 +1131,7 @@ struct Server {
         for (;;) {
             // requests first; the decoding slots' window when none is waiting
             upkeep();
+            if (!any_decoding()) e.check_pair();   // idle: no call finds out that the two processes' pair was stopped
             if (!in.next(line, seq, !any_decoding(), std::chrono::duration_cast<std::chrono::milliseconds>(UPKEEP))) {
                 if (in.closed()) { drain_pipe(); return; }
                 decode_step();

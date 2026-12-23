@@ -22,10 +22,13 @@
 //                                             window, and draft, on pages just lent
 // fnx_run MODEL.gguf stopped REF.bin C N      two processes: a prompt of C tokens whose read its progress ends after each pass in
 //                                             turn: the pages of what was read, then the rest of it and the logits of a read
-//                                             in one go (FNX_PF_ROWS=1024 FNX_PF_PASS=1 for short passes)
+//                                             in one go (FNX_PF_ROWS=1024 FNX_PF_PASS=1 for short passes); one of no tokens before
 // fnx_run MODEL.gguf park REF.bin C N DRAFT VOCAB OTHER.bin  windows ahead (FNX_AHEAD=1): a conversation parked after a reply that
 //                                             ended over a guess, brought back and gone on with: the plain windows' reply,
 //                                             rounds and drafts
+// fnx_run MODEL.gguf drop REF.bin C           two processes: a saved state that cannot be dropped, the last stage's process held
+//                                             still with the command ring full, stops the pair: this process says so at once,
+//                                             the other ends (exit code 1) without what was sent before (a short FNX_PIPE_REPLY_S)
 // fnx_run MODEL.gguf exact|read|decode|batch|compare ...   the lab's standard checks (lab_check below)
 #include <cmath>
 #include <numeric>
@@ -57,6 +60,7 @@
 #include <stdexcept>
 
 #include "../src/engine.hpp"
+#include "../src/pipe_chan.hpp"
 #include "batch_check.hpp"
 #include "ref_tokens.hpp"
 #include "../src/env.hpp"
@@ -1033,7 +1037,7 @@ static bool args_ok(int argc, char** argv) {
     const std::string mode = argc >= 3 ? argv[2] : "";
     const bool plain = mode == "check" || mode == "gen" || mode == "rows" || mode == "bench" || mode == "bench_step" || mode == "mtp" ||
                        mode == "spec" || mode == "logits" || mode == "lanes_greedy" || mode == "prompt" || mode == "lanes_decode" || mode == "ahead" ||
-                       mode == "arena" || mode == "stopped" || mode == "park";
+                       mode == "arena" || mode == "stopped" || mode == "park" || mode == "drop";
 #if FNX_NANO
     // the lab modes read Flash-Next's prompts, draft vocabulary, stop tokens and references
     if (lab_mode(mode) && mode != "compare") {
@@ -1048,7 +1052,7 @@ static bool args_ok(int argc, char** argv) {
                "  check REF.bin OUT.bin [W] | gen REF.bin N | rows REF.bin T N | bench REF.bin T N | bench_step REF.bin L N C [step]\n"
                "  mtp RT_DIR REF.bin N K [VOCAB [LK]] | spec REF.bin GEN.txt K [BAD%] | logits PROMPT.bin CONT.lgr T OUT.lgr\n"
                "  lanes_greedy REF.bin L N | prompt REF.bin N [N...] | lanes_decode DRAFT N RUN [RUN...] | ahead REF.bin C N [SEED]\n"
-               "  arena REF.bin N [DRAFT VOCAB] | stopped REF.bin C N | park REF.bin C N DRAFT VOCAB OTHER.bin\n"
+               "  arena REF.bin N [DRAFT VOCAB] | stopped REF.bin C N | park REF.bin C N DRAFT VOCAB OTHER.bin | drop REF.bin C\n"
                "  exact [NAME] | read N [N...] | decode [N] [K] [LK] [SAMPLES] | bdecode [LANES] [N] [PROMPTS] | cache2 | batch [GEN] | compare REF.lgr OTHER.lgr\n",
                stderr);
     return false;
@@ -1722,11 +1726,11 @@ extern "C" int fnx_run_cmd(fnx::Model* model, int argc, char** argv) {
         auto tok = [&](int i) { return toks[(size_t) i % toks.size()]; };
         std::vector<int> prompt;
         for (int i = 0; i < C; ++i) prompt.push_back(tok(i));
-        auto rows = [&] {   // the N after the prompt: their logits
+        auto rows_from = [&](int at) {   // N of the text's from `at` on: their logits
             std::string out;
             for (int i = 0; i < n;) {
                 std::vector<int> w;
-                while ((int) w.size() < fnx::MAXT && i < n) w.push_back(tok(C + i++));
+                while ((int) w.size() < fnx::MAXT && i < n) w.push_back(tok(at + i++));
                 e.verify(w);
                 const std::vector<float> l = e.last_logits((int) w.size());
                 out.append((const char*) l.data(), l.size() * sizeof(float));
@@ -1734,8 +1738,19 @@ extern "C" int fnx_run_cmd(fnx::Model* model, int argc, char** argv) {
             }
             return out;
         };
+        auto rows = [&] { return rows_from(C); };
         const int two = e.add_lane(), all = e.free_pages();
         int reports = 0, bad = 0;
+        // a prompt of no tokens on a lane that has read nothing: the last process is told of no pass, so neither takes a page for
+        // it, and the next windows go through both
+        e.prefill({}, tok(0));
+        const int none = e.lane_pages(0);
+        const std::string after_none = rows_from(0);
+        e.reset();
+        const bool as_ever = after_none == rows_from(0);
+        e.reset();
+        std::printf("stopped: a prompt of no tokens: %d pages held%s; the windows after it %s\n", none, none ? " (WRONG)" : "", as_ever ? "the same" : "DIFFER");
+        bad += none + !as_ever;
         e.on_prefill_chunk = [&](int) { ++reports; };
         e.prefill(prompt, tok(C));
         const std::string want = rows();
@@ -1786,7 +1801,7 @@ extern "C" int fnx_run_cmd(fnx::Model* model, int argc, char** argv) {
         e.mtp_attach(*mtp_mode);
         if (!e.can_ahead()) { std::fprintf(stderr, "park: FNX_AHEAD=1 with two processes\n"); return 2; }
         const std::vector<int> more{248046, 198, 248045, 846, 198};   // the turn's end and the next one's opening
-        struct Turn { std::vector<int> out; fnx::GenStats st; };
+        struct Turn { std::vector<int> out; fnx::GenStats st; bool over_guess = false; };   // over_guess: a guess ran behind its last window
         struct Chat { Turn one, two; int held = 0; long let_go = 0; std::string rows; };
         auto same = [](const Turn& a, const Turn& b) {
             return a.out == b.out && a.st.rounds == b.st.rounds && a.st.drafts_offered == b.st.drafts_offered && a.st.drafts_accepted == b.st.drafts_accepted &&
@@ -1798,9 +1813,15 @@ extern "C" int fnx_run_cmd(fnx::Model* model, int argc, char** argv) {
             fnx::Session s(e, 6, 15, {}, 248045, (size_t) 8 << 30);   // no token ends a reply: the lengths are these
             auto turn = [&](const std::vector<int>& prompt, int max_new, bool guesses) {
                 Turn t;
+                int round = 0, before = 0, now = 0;   // guesses run up to the window before this one, and with it
                 s.ahead = guesses;
                 s.read(prompt, t.st);
-                s.generate(max_new, fnx::Sampling{}, [&](int x) { t.out.push_back(x); }, nullptr, t.st);
+                s.generate(max_new, fnx::Sampling{}, [&](int x) {
+                    t.out.push_back(x);
+                    if (t.st.rounds != round) round = t.st.rounds, before = now;
+                    now = t.st.ahead;
+                }, nullptr, t.st);
+                t.over_guess = now > before;   // the reply ended with that window: its guess was let go, whatever it was
                 return t;
             };
             Chat c;
@@ -1841,19 +1862,66 @@ extern "C" int fnx_run_cmd(fnx::Model* model, int argc, char** argv) {
             return std::to_string(st.rounds) + " rounds, " + std::to_string(st.drafts_accepted) + " of " + std::to_string(st.drafts_offered) + " drafts, " +
                    std::to_string(st.draft_calls) + " draft calls";
         };
-        int bad = 0;
+        int bad = 0, over = 0;
         for (int k = 0; k < 8; ++k) {
             const int page = ((P + C) / fnx::KVP_POS + 1) * fnx::KVP_POS - P;   // a reply that long ends one row before a page does
             const int len = k < 6 ? C + k : page - 6 + k;
             const Chat plain = chat(len, false), guessed = chat(len, true);
             const bool ok = same(plain.two, guessed.two) && plain.one.out == guessed.one.out && plain.held == guessed.held, bytes = plain.rows == guessed.rows;
-            std::printf("park: a reply of %d, parked at %d (%d past a block's start, %d past a page's), %ld guesses let go in it: then %d tokens, %s; plain: %s: %s; "
+            std::printf("park: a reply of %d, parked at %d (%d past a block's start, %d past a page's), %ld guesses let go in it%s: then %d tokens, %s; plain: %s: %s; "
                         "a given text's logits and drafts %s\n", len,
-                        guessed.held, guessed.held % 4, guessed.held % fnx::KVP_POS, guessed.let_go, guessed.two.st.generated, drafted(guessed.two.st).c_str(),
-                        drafted(plain.two.st).c_str(), ok ? "the same" : "DIFFERS", bytes ? "the same" : "DIFFER");
+                        guessed.held, guessed.held % 4, guessed.held % fnx::KVP_POS, guessed.let_go, guessed.one.over_guess ? ", the last behind its last window" : "",
+                        guessed.two.st.generated, drafted(guessed.two.st).c_str(), drafted(plain.two.st).c_str(), ok ? "the same" : "DIFFERS", bytes ? "the same" : "DIFFER");
             bad += !ok + !bytes + !guessed.let_go + (plain.let_go != 0);
+            over += guessed.one.over_guess;
         }
-        return bad ? 1 : 0;
+        std::printf("park: %d of 8 replies ended over a guess\n", over);
+        return bad || !over ? 1 : 0;
+    } else if (mode == "drop") {
+        // what a process does with a saved state whose drop finds no room: the last stage's process hangs, stopped here by a
+        // signal, with the command ring full. The pair ends there. This process says why at its next call and where it only looks,
+        // at once; the other, running again, stops for the same reason, with nothing carried out of what was sent before
+        if (argc < 5) { std::fprintf(stderr, "drop needs C\n"); return 2; }
+        if (!fnx::procs()) { std::fprintf(stderr, "drop: two processes\n"); return 2; }
+        const int C = std::atoi(argv[4]);
+        if (C < 1 || C + 1 > e.max_ctx()) { std::fprintf(stderr, "drop: C of 1 or more, within FNX_MAX_CTX\n"); return 2; }
+        std::vector<int> prompt;
+        for (int i = 0; i < C; ++i) prompt.push_back(toks[(size_t) i % toks.size()]);
+        (void) e.add_lane();
+        e.prefill(prompt, toks[(size_t) C % toks.size()]);
+        std::shared_ptr<fnx::Engine::SeqState> state = e.save_state(true);
+        const int fd = ::open(std::getenv("FNX_PIPE_SHM"), O_RDONLY);
+        void* at = fd < 0 ? MAP_FAILED : ::mmap(nullptr, sizeof(fnx::PipeHdr), PROT_READ, MAP_SHARED, fd, 0);
+        if (at == MAP_FAILED) { std::perror("drop: the pair's file"); return 1; }
+        const fnx::PipeHdr* h = (const fnx::PipeHdr*) at;
+        while (fnx::pipe_ld(&h->cmd_r) != fnx::pipe_ld(&h->cmd_w)) ::usleep(1000);
+        ::usleep(100 * 1000);
+        const pid_t other = h->pid[1];
+        if (::kill(other, SIGSTOP) != 0) { std::perror("drop: the last stage's process"); return 1; }
+        ::usleep(100 * 1000);
+        auto says = [](const std::function<void()>& f) {
+            try {
+                f();
+            } catch (const std::exception& x) {
+                return std::string(x.what());
+            }
+            return std::string();
+        };
+        int sent = 0;
+        while (says([&] { e.use_lane(e.lane() ^ 1); }).empty()) ++sent;
+        state.reset();
+        const auto t0 = std::chrono::steady_clock::now();
+        const std::string look = says([&] { e.check_pair(); }), call = says([&] { e.use_lane(e.lane() ^ 1); });
+        const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+        const uint64_t taken = fnx::pipe_ld(&h->cmd_r), done = fnx::pipe_ld(&h->done);
+        ::kill(other, SIGCONT);
+        for (int i = 0; i < 30000 && !fnx::pipe_ended(other); ++i) ::usleep(1000);
+        const bool ended = fnx::pipe_ended(other), nothing = fnx::pipe_ld(&h->cmd_r) == taken && fnx::pipe_ld(&h->done) == done;
+        const bool told = look.find("could not be dropped") != std::string::npos && call.find("could not be dropped") != std::string::npos && s < 1.0;
+        std::printf("drop: %d commands behind a process held still, then a state freed; this process at its next look and call, after %.1f ms: \"%s\", \"%s\"%s; the "
+                    "other, running again: %s, %s of the %d carried out\n", sent, 1e3 * s, look.c_str(), call.c_str(), told ? "" : " (WRONG)",
+                    ended ? "ended" : "RUNS ON", nothing ? "none" : "SOME", sent);
+        return told && ended && nothing && sent > 0 ? 0 : 1;
     } else if (mode == "lanes_greedy") {
         // L lanes, each the prompt rotated by 97 r tokens: N greedy tokens each alone (one lane at a time, a row a window),
         // then the same N on L more lanes decoding together (step: a row a lane). Exit 1 unless every lane's tokens match
