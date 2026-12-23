@@ -264,6 +264,7 @@ The ones that change results or are worth knowing. The rest are kernel-level tun
 | `FNX_PF_PASS=N` | chunks of 1,024 rows through each layer before the next: default 4 with an expert cache, 2 without, at most 8 |
 | `FNX_PF_STAGE_MIB=N` | each of the two VRAM stages that hold a layer's experts not in a slot while the layer before computes (default 384) |
 | `FNX_PF_STAGE_ROWS=N` | reads shorter than this take the experts in place instead of staging them (default 2,048) |
+| `FNX_PAR_CAPTURE=0` or `1` | a window's graph captured on every card at once, a thread a card (1), or one card after another (0, the default). A window whose size, lanes or rows a lane have no graph held waits for its capture, ~10 ms on four V100s. The same graphs either way. Flash-Next's and the 35B's engine only |
 
 **Sums between the cards**
 

@@ -294,6 +294,11 @@ private:
     // ~2.3 ms after card 0, which waited at its first ring sum
     std::shared_ptr<CardPool> pool_;
     void on_cards(const std::function<void(int)>& f);
+    // record captures a window's graph on every card, one after another; with FNX_PAR_CAPTURE=1 (engine.cu's models) it runs
+    // on a thread a card, its loops over the cards and the enqueue functions' keeping to that thread's own (card_mine)
+    void capture(const std::function<void()>& record);
+    static thread_local int capture_card_;   // -1: every card
+    static bool card_mine(int c) { return capture_card_ < 0 || c == capture_card_; }
     std::vector<int> history_;   // every token so far (the PLE n-grams read the two before)
     std::vector<int> pending_;   // the last verify's tokens, until its commit
     struct Pinned {              // per-window host copies, page-locked

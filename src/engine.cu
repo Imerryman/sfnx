@@ -1013,6 +1013,7 @@ void Engine::enqueue(int T, bool dumps) {
     int call = 0;
     auto each = [&](auto&& f) {
         for (int c = 0; c < NCARD; ++c) {
+            if (!card_mine(c)) continue;   // capture()
             ck(cudaSetDevice(cb_[c]->dev), "set");
             f(c, *cb_[c], m_.cards[c]);
         }
@@ -1090,6 +1091,7 @@ void Engine::enqueue_batch(const std::vector<int>& lanes) {
     int call = 0;
     auto each = [&](auto&& f) {
         for (int c = 0; c < NCARD; ++c) {
+            if (!card_mine(c)) continue;   // capture()
             ck(cudaSetDevice(cb_[c]->dev), "set");
             f(c, *cb_[c], m_.cards[c]);
         }
@@ -1167,6 +1169,7 @@ void Engine::enqueue_rows(const std::vector<int>& lanes, const std::vector<int>&
     int call = 0;
     auto each = [&](auto&& f) {
         for (int c = 0; c < NCARD; ++c) {
+            if (!card_mine(c)) continue;   // capture()
             ck(cudaSetDevice(cb_[c]->dev), "set");
             f(c, *cb_[c], m_.cards[c]);
         }
