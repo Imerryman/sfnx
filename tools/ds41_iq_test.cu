@@ -109,8 +109,8 @@ Picks picks(int T, int n, int hot, Rng& g) {
 }
 
 // The rows a job has in a layer of a decode window: for each number of rows, the recorded layer whose jobs lie nearest the mean of all of its kind
-// (served Polyglot exercises of 2026-12-23, 8,000 windows of an agent: .scratch/ds41-q2-20261223/tools/typical_jobs.py). An expert's rows are the
-// ones that still want the most experts, so that every row has its six
+// (8,000 windows of an agent at Polyglot exercises, served on 2026-12-23). An expert's rows are the ones that still want the most experts, so that
+// every row has its six
 Picks recorded_picks(int T, int n, Rng& g) {
     static const std::map<int, std::vector<int>> LAYERS{
         {1, {1, 1, 1, 1, 1, 1}},
