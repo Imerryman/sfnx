@@ -25,7 +25,7 @@ end=$((SECONDS + 60 * ${MINUTES:-60})); rm -f "$P/stop"
     touch "$P/stop"; echo "$(date -u +%T) no new exercise"
   done
   last=$((SECONDS + 900)); while (( SECONDS < last )) && docker inspect "$cname" > /dev/null 2>&1; do sleep 5; done; docker kill ds41-polyglot > /dev/null 2>&1 ) & watch=$!   # nobody to answer it any more, or long enough
-docker run --rm --pull=never --name ds41-polyglot --network "container:$cname" --cpuset-cpus "${POLY_CPUS:-35,71}" --memory 7g --memory-swap 7g --pids-limit 2048 --cgroup-parent=tests.slice \
+docker run --rm --pull=never --name ds41-polyglot --network "container:$cname" --cpuset-cpus "${POLY_CPUS:-35,71}" --memory 6g --memory-swap 6g --pids-limit 2048 --cgroup-parent=tests.slice \
     --security-opt no-new-privileges --cap-drop ALL --cap-add CHOWN --cap-add DAC_OVERRIDE -u "$(id -u):$(id -g)" -v "$P:/work" -w /aider \
     -e AIDER_DOCKER=1 -e AIDER_BENCHMARK_DIR=/work -e OPENAI_API_BASE=http://127.0.0.1:8097/v1 -e OPENAI_BASE_URL=http://127.0.0.1:8097/v1 -e OPENAI_API_KEY=none -e HOME=/work \
     -e PYTHONPATH= -e BUILD="$(basename "$(sed -n 2p "$out/args.txt")")" -e CARGO_HOME=/work/cargo -e GRADLE_USER_HOME=/work/gradle-home -e CARGO_NET_OFFLINE=true -e AIDER_ANALYTICS=false -e LITELLM_LOCAL_MODEL_COST_MAP=True "${POLY_IMAGE:-aider-polyglot:5dc9490}" \
