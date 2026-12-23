@@ -4,6 +4,7 @@
 #include "env.hpp"
 #include "ds41_tier.hpp"
 #include "ds41_bulk.hpp"
+#include "ds41_bulk_lane.hpp"
 #include "ds41_host_cpus.hpp"
 #include "ds41_prompt_pipeline.hpp"
 #include "ds41_stage_queue.hpp"
@@ -241,36 +242,26 @@ int Engine::prompt_bulk(const std::vector<int>& tokens) {
     r.engram = [&](int row0, int n, int table, float* ple) { ds41::engram_table(rt, m_.g, table, r.pos0 + row0, n, token, ple); };
     r.go_on = bulk_go_on;
     r.through = bulk_through;
-    if (bulk_beside && o.beside)
-        r.beside = [&, was = cur_, theirs = bulk_beside] {
+    bulk_->lane = cur_;
+    const int rows = bulk_on_lane(tokens, r.chunks[0].whole, o.beside ? bulk_beside : nullptr, [&](const std::function<bool()>& beside) {
+        r.beside = beside;
+        const auto settled = [&, was = cur_] {   // no window of theirs is in flight once this returns, whatever became of the read
+            if (!beside || !bulk_beside_end) return;
             admission_prefill_ = false;
-            const bool any = theirs();
+            bulk_beside_end();
             use_lane(was);
             admission_prefill_ = true;
-            return any;
         };
-    bulk_->lane = cur_;
-    auto& lane = lanes_[size_t(cur_)];
-    const int end = pos_ + int(tokens.size());
-    // Cut short, or failed half way, what was left out counts from this read's end.
-    if (!r.chunks[0].whole) lane.read_to = std::max(lane.read_to, end);
-    int rows = 0;
-    const auto settled = [&, was = cur_] {   // no window of theirs is in flight once this returns, whatever became of the read
-        if (!r.beside || !bulk_beside_end) return;
-        admission_prefill_ = false;
-        bulk_beside_end();
-        use_lane(was);
-        admission_prefill_ = true;
-    };
-    try {
-        rows = bulk_->read(r);
-    } catch (...) {
+        int through = 0;
+        try {
+            through = bulk_->read(r);
+        } catch (...) {
+            settled();
+            throw;
+        }
         settled();
-        throw;
-    }
-    settled();
-    history_.insert(history_.end(), tokens.begin(), tokens.begin() + rows);
-    pos_ += rows;
+        return through;
+    });
     if (bulk_->beside_failed) std::rethrow_exception(std::exchange(bulk_->beside_failed, nullptr));
     ds41::adapt_read(rt, bulk_->picks().data());   // what the prompt asked for, its answer will
     return rows;
@@ -479,6 +470,7 @@ void Engine::prefill(const std::vector<int>& all,int after){
     (void)after;
     if(!pending_.empty()||!rows_pending_.lanes.empty()||sync_rows_||stage_busy())throw std::runtime_error("ds41 prefill: uncommitted window");
     if(pos_+int(all.size())>max_ctx_)throw Refused("ds41 prefill: context full");
+    if(read_to()==LANE_LOST)refuse_half_read(cur_,"ds41 prefill");
     if(read_to()&&pos_+int(all.size())<read_to())throw std::logic_error("ds41 prefill: a lane whose read stopped has to be read on to "+std::to_string(read_to()));
     struct PrefillPhase {
         bool& active;

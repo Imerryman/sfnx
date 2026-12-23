@@ -82,7 +82,7 @@ struct ReadHints {
 #endif
 };
 
-struct CacheStats {
+struct CacheStats {   // of the whole cache, whichever of its sessions is asked: what they have on their lanes and what is parked, a state shared by several once
     int checkpoints = 0, parked = 0;
     size_t bytes = 0;
     long evictions = 0;
@@ -98,7 +98,7 @@ struct CachedConv {
     bool first = false;   // a first message (system prompt, tools) on its own: it stays parked when a conversation starts from it
 };
 // the parked conversations of one engine, shared by its sessions: a conversation parked from one lane can come back on
-// another
+// another. All of them, and the sessions, belong to the thread that calls the engine: nothing here is locked, and a session makes room in another's checkpoints
 struct ConvCache {
     std::vector<CachedConv> parked;
     std::vector<CachedConv*> live;   // what its sessions have on their lanes: those checkpoints take of the budget as well
@@ -169,6 +169,8 @@ private:
     using State = std::shared_ptr<Engine::SeqState>;
     using Conv = CachedConv;
     Conv live_;
+    void read_prompt_(const std::vector<int>& prompt, GenStats& st, const std::function<void(int, int)>& progress, const ReadHints& hints);
+    size_t held_(size_t& bytes) const;
     size_t bytes_held() const;
     void evict(size_t need);
     void park_live_();

@@ -83,6 +83,7 @@ def lab():   # fnx_run MODEL lanes_decode block N RUN...
                 for i, p in enumerate(lanes): print(f"lanes_decode ids lane={i}:" + "".join(f" {(sum(map(ord, p)) * 7 + k * 31) % 1000}" for k in range(n)), flush=True)
             if now.get("FNX_BDECODE_LEAVE_MIB"): print(f"lanes_decode {run}: 0 buffers and graphs made on the full cards, 1000 before, 16 MiB free after it", flush=True)
     settings(seen)
+    sys.exit(int(os.environ.get("STAND_IN_RC", 0)))   # (a test's: a lab that has done all of its work and fails)
 
 
 def serve():

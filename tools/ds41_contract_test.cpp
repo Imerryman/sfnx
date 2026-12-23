@@ -28,7 +28,7 @@
 #include "../src/pipe.hpp"
 #include "../src/pipe_sched.hpp"
 #include "../src/gguf_layout.hpp"
-#include "turns_cuts.hpp"
+#include "turns.hpp"
 #include "../src/model.hpp"
 
 #include <algorithm>
@@ -41,6 +41,7 @@
 #include <fstream>
 #include <functional>
 #include <limits>
+#include <memory>
 #include <random>
 #include <regex>
 #include <sstream>
@@ -1264,8 +1265,7 @@ void bulk_flow() {
                         cards.fails = who, cards.throw_at = at;
                         std::string why;
                         run(cards, &why);
-                        // (of a chunk's progress more than one may be told at once when nobody waits for it)
-                        expect(why == who || (!std::strcmp(who, "through") && why.empty()), "a bulk read that failed says who did");
+                        expect(why == who, "a bulk read that failed says who did");
                     }
                 for (int k = 0; k < ways + 2; ++k) {
                     FlowCards cards(n, ways, late, ++seed);
@@ -1275,6 +1275,24 @@ void bulk_flow() {
                     expect(why == "no thread", "a thread that cannot start ends the read, and the others with it");
                 }
             }
+    // Chunks that end one right after the other, while the caller is busy with something else: it hears of every one's end, in order, but the last's
+    for (const int n : {2, 3, 5}) {
+        std::atomic<bool> over{false};   // the second stage's thread has nothing left to do
+        std::vector<int> heard, ends;
+        for (int c = 1; c < n; ++c) ends.push_back(10 * c);
+        BulkWork work;
+        work.free = work.embed = work.second = [](int) {};
+        work.engram = work.first = [](int, int) {};
+        work.beside = [&] { while (!over) std::this_thread::sleep_for(std::chrono::microseconds(50)); return false; };
+        work.through = [&](int rows) { heard.push_back(rows); };
+        BulkFlow flow(std::vector<int>(size_t(n), 10), n, n + 1, 2, false);   // (all of them at once: nothing to wait for before the last is given out)
+        int threads = 0;
+        flow.thread = [&](std::function<void()> f) {
+            const bool second = ++threads == n + 2;
+            return std::thread([&over, second, f] { f(); if (second) over = true; });
+        };
+        expect(flow.run(work) == n && !flow.failed() && heard == ends, "chunks that end together are told of one by one");
+    }
     for (const auto& w : std::vector<std::pair<int, int>>{{0, 1}, {1, 1}, {2, 2}}) {
         bool refused = false;
         try { BulkFlow bad({5}, w.first, w.second, 2, false); } catch (const std::logic_error&) { refused = true; }
@@ -1285,18 +1303,50 @@ void bulk_flow() {
 // The lab's list of reads: what it says, and what must not pass for a run that has measured something
 void turns_lists() {
     const auto expect = [](bool ok, const char* what) { ++checks; if (!ok) failed(what); };
-    const auto of = [](const char* text, size_t tokens, bool judged = true) { std::istringstream in(text); return turns_cuts(in, tokens, 32, judged); };
-    const auto refused = [&](const char* text, size_t tokens, const char* why, bool judged = true) {
-        try { of(text, tokens, judged); } catch (const std::runtime_error& e) { return std::strstr(e.what(), why) != nullptr; }
+    const auto of = [](const char* text, size_t tokens, bool judged = true, bool moved = false) { std::istringstream in(text); return turns_cuts(in, tokens, 32, judged, moved); };
+    const auto refused = [&](const char* text, size_t tokens, const char* why, bool judged = true, bool moved = false) {
+        try { of(text, tokens, judged, moved); } catch (const std::runtime_error& e) { return std::strstr(e.what(), why) != nullptr; }
         return false;
     };
-    const auto c = of("0 100\n150 300\n340 480\n", 500);
-    expect(c.reads == std::vector<std::pair<int, int>>{{0, 100}, {150, 300}, {340, 480}} && c.behind == std::vector<int>{32, 19}, "a list of reads, and what is known behind each");
+    using Reads = std::vector<std::pair<int, int>>;
+    const auto c = of("0 100\n150 300\n\n 340\t480 \r\n", 500);
+    expect(c.reads == Reads{{0, 100}, {150, 300}, {340, 480}} && c.behind == std::vector<int>{32, 19} && of("0 100\n150 300", 500).reads == Reads{{0, 100}, {150, 300}}, "a list of reads, and what is known behind each");
     expect(refused("", 500, "there is none") && refused("0 100\n", 500, "a turn behind the first read is missing"), "a list without a turn");
     expect(refused("0 100\n150 499\n", 500, "nothing to hold an answer to") && of("0 100\n150 499\n", 500, false).behind == std::vector<int>{0}, "a read with nothing behind it");
     expect(refused("0 100\n150 500\n", 500, "reads to 500 of 500") && refused("0 100\n150 150\n", 500, "reads to 150"), "a read past the text, or of nothing");
-    expect(refused("5 100\n150 200\n", 500, "begins at 0") && refused("0 100\n100 200\n", 500, "before the read above"), "reads out of order");
-    expect(refused("0 100\n150 x\n", 500, "not two numbers") && refused("0 100\n150 200\n300", 500, "not two numbers") && refused("0 100\nx 200\n", 500, "not two numbers"), "a line that is none");
+    expect(refused("5 100\n150 200\n", 500, "begins at 0") && refused("0 100\n100 200\n", 500, "before the one above"), "reads out of order");
+    for (const char* last : {"150 x\n", "x 200\n", "150 200\n300", "150 200\n99999999999999999999", "150 200\n99999999999999999999 300", "150 200\n300 99999999999999999999", "150 200 7\n", "150 20.5\n"})
+        expect(refused(("0 100\n" + std::string(last)).c_str(), 500, "not two numbers"), "a line that is no read, the last one too");
+    // an arm that has experts change places goes over other text of the conversation first, all of it before the turn
+    expect(refused("0 4\n5 8\n", 20, "83 tokens before it, and there are 5", true, true) && of("0 4\n5 8\n", 20).reads.size() == 2 && of("0 70\n83 90\n", 100, true, true).reads.size() == 2, "a turn too early for it");
+    for (int held = TURNS_MOVED; held < 3000; ++held)
+        for (size_t turn : {1, 2, 7, 40})
+            if (const int from = turns_moved_from(turn, held); from < 0 || from + TURNS_MOVED > held) return expect(false, "other text past the turn");
+}
+
+// The lab's table (serve/ds41/test_read_gate.py reads the same one): it ends when every line that was to come has, and not before
+void turns_tables() {
+    const auto expect = [](bool ok, const char* what) { ++checks; if (!ok) failed(what); };
+    const std::unique_ptr<std::FILE, int (*)(std::FILE*)> file(std::tmpfile(), std::fclose);
+    const auto text = [&] {
+        std::string s;
+        std::rewind(file.get());
+        for (int c; (c = std::fgetc(file.get())) != EOF;) s += char(c);
+        return s;
+    };
+    TurnsTable table(file.get(), "ids.bin a.cuts", {"-", "FNX_X=1"}, {2, 1}, 1);
+    std::string lines;
+    for (const auto& [turn, token] : std::vector<std::pair<int, int>>{{1, 0}, {1, 1}, {2, 0}})
+        for (int arm = 0; arm < 2; ++arm) {
+            expect(!table.whole() && text().find("# end") == std::string::npos, "a table that lacks a line has no end");
+            table.row({size_t(turn), 190, 4000 * turn, token, size_t(arm), 0, 1.25 + arm, 0.5, 7, 2, {0.001 * arm, 0.001 - 0.001 * arm}});
+            lines += std::to_string(turn) + " 190 " + std::to_string(4000 * turn) + " " + std::to_string(token) + (arm ? " 1 0 2.250000 0.5000 7 2.0000 1.0000e-03 0.0000e+00\n" : " 0 0 1.250000 0.5000 7 2.0000 0.0000e+00 1.0000e-03\n");
+        }
+    expect(table.whole() && text() == "# ids.bin a.cuts: turn, rows read, tokens held, token behind them, arm, repeat, what the text's next token costs (nat), entropy, first choice, its lead over the second (nat), KL to it "
+                                      "from every arm\n# arm 0 -\n# arm 1 FNX_X=1\n# reads 2 1\n" + lines + "# end\n", "the lab's table, line for line");
+    bool threw = false;
+    try { table.row({3, 1, 1, 0, 0, 0, 0, 0, 0, 0, {}}); } catch (const std::logic_error&) { threw = true; }
+    expect(threw, "a line more than it was to have");
 }
 
 // The thread beside a bulk read: every job once, whether it watched or slept; a failure comes out of the join, and the next job runs
@@ -1511,6 +1561,7 @@ void test_prompt_width() {
     served_profile();
     bulk_flow();
     turns_lists();
+    turns_tables();
     host_threads();
     busy_log();
     expect(state_holder(2, 0, 0) == 0 && state_holder(0, 0, 0) == 0 && state_holder(1, 0, 1) == 1 && state_holder(2, 0, 1) == 0 && state_holder(4, 4, 4) == 4 && state_holder(5, 4, 0) == 4 &&

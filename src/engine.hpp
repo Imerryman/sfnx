@@ -7,6 +7,7 @@
 #include <chrono>
 #include <cstdint>
 #include <functional>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <stdexcept>
@@ -158,7 +159,9 @@ public:
 #endif
     // The current lane's prompt read was to go as far as this and was stopped on the way; 0: the lane is whole, as it always is for every model but
     // DeepSeek. A bulk read of its leaves out what the last tokens do not need of the early ones (FNX_DS41_BULK_SKIP): stopped short by bulk_go_on, the
-    // lane is good for one thing, reading on to there or further.
+    // lane is good for one thing, reading on to there or further. LANE_LOST: a bulk read of it failed half way (ds41_bulk_lane.hpp), and no read goes that
+    // far: load_state() and reset() make it a lane again.
+    static constexpr int LANE_LOST = std::numeric_limits<int>::max();
     int read_to() const {
         const int end = lanes_[(size_t) cur_].read_to;
         return pos_ < end ? end : 0;
@@ -174,9 +177,12 @@ public:
     // go on from) asks here first.
     bool half_read(int lane) const { return lanes_[(size_t) lane].read_to > lane_pos(lane); }
     void refuse_half_read(int lane, const char* what) const {
-        if (half_read(lane))
-            throw std::logic_error(std::string(what) + ": lane " + std::to_string(lane) + "'s prompt read was stopped at " + std::to_string(lane_pos(lane)) + " of " +
-                                   std::to_string(lanes_[(size_t) lane].read_to) + " tokens; it is good for reading on and nothing else");
+        if (!half_read(lane)) return;
+        const int to = lanes_[(size_t) lane].read_to;
+        const std::string of = std::string(what) + ": lane " + std::to_string(lane);
+        if (to == LANE_LOST) throw std::logic_error(of + " lost its state when a read of it failed; it has to go back to a checkpoint, or begin anew");
+        throw std::logic_error(of + "'s prompt read was stopped at " + std::to_string(lane_pos(lane)) + " of " + std::to_string(to) +
+                               " tokens; it is good for reading on and nothing else");
     }
     // A bulk read asks this before each chunk after its first (null: always yes). At a no, prefill() returns with what was started
     // read and committed: pos() says how far.
@@ -544,6 +550,7 @@ private:
 #if FNX_DS41
     std::shared_ptr<ds41::BusyClock> busy_;
     int prompt_bulk(const std::vector<int>& tokens);   // FNX_DS41_BULK_ROWS (ds41_bulk.cu); 0: too short for it
+    template <class Read> int bulk_on_lane(const std::vector<int>& tokens, bool whole, const std::function<bool()>& theirs, Read read);   // ds41_bulk_lane.hpp
     std::shared_ptr<ds41::Bulk> bulk_;
 #endif
     // ---- end pipeline stages

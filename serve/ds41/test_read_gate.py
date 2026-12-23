@@ -1,12 +1,17 @@
-"""read_gate.py's verdict on tables made up for it: what passes, each rule by itself, and the two signs that the reads themselves are wrong. No card, no model."""
+"""read_gate.py's verdict on tables made up for it: what passes, each rule by itself, and the two signs that the reads themselves are wrong. And read_gate.sh with a lab that fails
+though its tables are whole. No card, no model."""
+import os
 import random
+import shutil
+import struct
+import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from read_gate import report
+from read_gate import read, report
 from reply_cuts import END, REPLY, reply_cuts
 
 ARMS = ("FNX_DS41_BULK_COPY=2", "-", "moved", "direct", "FNX_DS41_BULK_LEAST=4096", "FNX_DS41_BULK_SUM32=1", "FNX_DS41_BULK_X=1")
@@ -14,8 +19,9 @@ YARD, SET, MOVED, DIRECT, WINDOWS, ROUNDING, CHANGE = range(7)
 
 
 class ReadGate(unittest.TestCase):
-    def verdict(self, change=lambda t, j, cost, kl: None, rows=190, reads=30, arms=ARMS, also=None, edit=lambda lines: None, runs=None):
-        """A table where every answer is as good as the next, but for what `change(turn, j, costs, kl)` makes of a position: kl[a][b] is KL(a | b)."""
+    def verdict(self, change=lambda t, j, cost, kl: None, rows=190, reads=30, arms=ARMS, also=None, edit=lambda lines: None, runs=None, asked=None):
+        """A table where every answer is as good as the next, but for what `change(turn, j, costs, kl)` makes of a position: kl[a][b] is KL(a | b). asked: the arms the lab was
+        to have, where the table has others."""
         rng, said, n = random.Random(5), [], len(arms)
         lines = ["# made up: a title", *(f"# arm {i} {name}" for i, name in enumerate(arms)), "# reads" + " 32" * reads]
         for turn in range(1, reads + 1):
@@ -39,7 +45,7 @@ class ReadGate(unittest.TestCase):
             if also:
                 rest = [Path(d) / "u"]
                 rest[0].write_text(also)
-            rc = report([path], said.append, rest, runs)
+            rc = report([path], list(asked or arms), said.append, rest, runs)
         return rc, "\n".join(said)
 
     def test_a_change_as_good_as_the_engine_with_experts_elsewhere(self):
@@ -115,6 +121,41 @@ class ReadGate(unittest.TestCase):
         rc, said = self.verdict(runs=2)
         self.assertTrue(rc == 3 and "1 runs are there and not 2" in said, said)
 
+    def test_a_change_that_was_asked_for_and_is_in_no_run(self):
+        rc, said = self.verdict(asked=(*ARMS, "FNX_DS41_BULK_X=2"))
+        self.assertTrue(rc == 3 and "Not in the table: made up: the arms it was asked for, FNX_DS41_BULK_X=2" in said, said)
+        rc, said = self.verdict(asked=(*ARMS[:3], *ARMS[4:], "direct"))
+        self.assertTrue(rc == 3 and "the arms it was asked for, in their order" in said, said)
+
+    def test_values_that_are_no_numbers(self):
+        # they are not over any limit, and so none of the rules would say a word: one in a line of the change, in its cost, its entropy, a KL; one left out; half a line
+        at = next(i for i, x in enumerate(self.verdict(also="made").splitlines()) if x.startswith("9 190 1000 4 6 "))
+        def put(column, value):
+            def f(lines): lines[at] = " ".join(value if i == column else x for i, x in enumerate(lines[at].split()))
+            return f
+        def short(lines): lines[at] = lines[at].rsplit(" ", 1)[0]
+        def half(lines): lines[at] = lines[at][:14]
+        for edit in (put(6, "nan"), put(6, "-inf"), put(7, "nan"), put(9, "inf"), put(10, "nan"), put(16, "inf"), put(11, "x"), short, half):
+            rc, said = self.verdict(edit=edit)
+            self.assertTrue(rc == 3 and "made up: 1 lines with a value that is no number, or without one" in said, said)
+        def all_of_it(lines):
+            for i, x in enumerate(lines):
+                if x.split()[4:5] == ["6"] and x[0] != "#": lines[i] = " ".join([*x.split()[:6], "nan", "0.5", "7", "1.0", *["nan"] * 7])
+        rc, said = self.verdict(edit=all_of_it)
+        self.assertTrue(rc == 3 and "nothing left to judge. Not in the table: made up: 960 lines with a value that is no number" in said, said)
+
+    def test_the_lab_s_own_table(self):
+        # line for line what tools/ds41_contract_test.cpp has the lab's writer make (turns_tables)
+        rows = "".join(f"{turn} 190 {4000 * turn} {j} {arm} 0 {1.25 + arm:.6f} 0.5000 7 2.0000 {('0.0000e+00 1.0000e-03', '1.0000e-03 0.0000e+00')[arm]}\n" for turn, j in ((1, 0), (1, 1), (2, 0)) for arm in (0, 1))
+        text = ("# ids.bin a.cuts: turn, rows read, tokens held, token behind them, arm, repeat, what the text's next token costs (nat), entropy, first choice, its lead over the second (nat), KL to it "
+                "from every arm\n# arm 0 -\n# arm 1 FNX_X=1\n# reads 2 1\n" + rows)
+        with tempfile.TemporaryDirectory() as d:
+            for end, missing in (("# end\n", 0), ("", 1)):
+                (path := Path(d) / "t").write_text(text + end)
+                names, titles, at, lacks = read([path], ["-", "FNX_X=1"])
+                self.assertEqual((names, titles, len(at), len(lacks)), ({0: "-", 1: "FNX_X=1"}, ["ids.bin a.cuts"], 3, missing), lacks)
+            self.assertEqual(at[(1, 2), 0][1], (2.25, .5, 7, 2., 190, [1e-3, 0.]))
+
     def test_nothing_to_judge(self):
         with self.assertRaises(SystemExit):
             self.verdict(arms=ARMS[:CHANGE])
@@ -150,6 +191,35 @@ class ReadGate(unittest.TestCase):
         for arms in (ARMS[:3], (*ARMS[:2], "FNX_DS41_BULK_X=2", *ARMS[3:]), (*ARMS[:5], "FNX_DS41_BULK_X=2", ARMS[6])):   # (the last: no control that only rounds)
             with self.assertRaises(SystemExit):
                 self.verdict(arms=arms)
+
+
+class TheScript(unittest.TestCase):
+    def run_it(self, code):
+        """read_gate.sh as a hold runs it, stand_in.py for the lab: its tables are whole and pass, and then it ends with `code`. -> the script's exit code, and what it wrote down"""
+        here = Path(__file__).resolve().parent
+        with tempfile.TemporaryDirectory() as d:
+            out, turns, tree = Path(d) / "out", Path(d) / "bench/turns", Path(d) / "tree"
+            for x in (out, turns, tree / "bin", tree / "serve"): x.mkdir(parents=True)
+            for top in ("src", "tools", "front"): (tree / top).symlink_to(here.parent.parent / top)
+            (tree / "serve/ds41").symlink_to(here)
+            shutil.copy(here / "stand_in.py", tree / "bin/fnx_run")
+            (tree / "bin/fnx_run").chmod(0o755)
+            ids = [0] + [x for _ in range(46) for x in [*[7] * 10, REPLY, 9, *[6] * 40, END]]
+            for name in "ab": (turns / f"{name}.bin").write_bytes(struct.pack("<I3sIq", 3, b"ids", 1, len(ids)) + struct.pack(f"<{len(ids)}f", *ids))
+            for name in ("lib.sh", "read_gate.sh"): (out / name).write_text((here / name).read_text().replace("/out", str(out)).replace("/bench", str(turns.parent)))
+            env = {k: v for k, v in os.environ.items() if not k.startswith("FNX_")}
+            r = subprocess.run(["bash", str(out / "read_gate.sh")], cwd=tree, env=dict(env, MODEL="none", STAND_IN_RC=str(code)), capture_output=True, text=True, timeout=120)
+            return r.returncode, "\n".join(p.read_text() if (p := out / n).exists() else f"no {n}" for n in ("summary.txt", "gate.err")) + r.stderr
+
+    def test_a_lab_that_fails_with_whole_tables(self):
+        rc, said = self.run_it(0)
+        self.assertEqual(rc, 0, said)
+        self.assertEqual(said.count(": PASSES"), 4, said)   # (reads of both lengths in both tables)
+        for code in (3, 124):
+            rc, said = self.run_it(code)
+            self.assertEqual(rc, 3, said)
+            self.assertIn(f"THE GATE IS VOID: the lab's rc={code}", said)
+            self.assertEqual(said.count(": PASSES"), 4, said)   # (nothing but that code says so)
 
 
 class ReplyCuts(unittest.TestCase):

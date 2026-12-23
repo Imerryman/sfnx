@@ -24,7 +24,8 @@ struct BulkWork {
     std::function<void(int c)> second;             // and through the second
     std::function<bool()> go_on;                   // whether another chunk is wanted, asked before each after the first, and once more to look its rows up ahead (null: yes)
     std::function<bool()> beside;                  // something else for the cards while there is nothing to do here; false: nothing just now (null: never)
-    std::function<void(int rows)> through;         // so many of the read's rows are through both stages: told as chunks end, not for the last (null: nobody asks)
+    std::function<void(int rows)> through;         // the second stage has launched the last of the read's rows up to here: at every chunk's end, in order, but the
+                                                   // last's (null: nobody asks). How far the read is, for whoever looks on; what is on the cards still, their events say
 };
 
 class BulkFlow {
@@ -33,9 +34,9 @@ class BulkFlow {
     const bool late_;
     std::mutex mu_;
     std::condition_variable cv_;
-    // Rows in place, sent, taken: by launch, the events on the cards say the rest.
-    int chunks_, wanted_ = 0, started_ = 0, taken_ = 0;   // chunks to be read; those to look up; those the first stage was given; those the second has launched the reads of
-    int told_ = 0;                                        // and those `through` knows of
+    // Rows in place, sent, launched: what the host has given the cards to do. That it is done, their events say.
+    int chunks_, wanted_ = 0, started_ = 0, launched_ = 0;   // chunks to be read; those to look up; those the first stage was given; those the second has launched, all of them
+    int told_ = 0;                                           // and those `through` knows of
     std::vector<int> there_, in_place_;                   // [chunk]: 1 the host has its embeddings, 2 and the first table's rows, ..; the first stage's layers whose rings have its rows
     std::vector<char> sent_;                              // [chunk]: it is through the first stage
     std::exception_ptr failed_;
@@ -66,7 +67,7 @@ class BulkFlow {
             until([&] { return (asked = wanted_ > c) || c >= chunks_; });
             if (!asked) return;
             if (c >= hands_) {
-                until([&] { return taken_ > c - hands_; });
+                until([&] { return launched_ > c - hands_; });
                 w.free(c);
             }
             w.embed(c);
@@ -93,7 +94,7 @@ class BulkFlow {
             until([&] { return (here = sent_[size_t(c)]) || c >= chunks_; });
             if (!here) return;
             w.second(c);
-            tell([&] { taken_ = c + 1; });
+            tell([&] { launched_ = c + 1; });
         }
     }
     // The caller's thread until ready() holds: it says how far the read is, and has others at the cards meanwhile where they may. If what runs beside the read
@@ -102,16 +103,15 @@ class BulkFlow {
         std::unique_lock<std::mutex> lock(mu_);
         for (;;) {
             if (failed_) throw std::runtime_error("ds41 bulk: another thread failed");
-            if (taken_ > told_) {
-                told_ = taken_;
-                const int rows = told_ < chunks_ ? ends_[size_t(told_) - 1] : 0;
+            if (launched_ > told_) {
+                const int rows = ++told_ < chunks_ ? ends_[size_t(told_) - 1] : 0;   // (one at a time: two may have ended since)
                 lock.unlock();
                 if (rows && w.through) w.through(rows);
                 lock.lock();
                 continue;
             }
             if (ready()) return;
-            const auto news = [&] { return failed_ || ready() || taken_ > told_; };
+            const auto news = [&] { return failed_ || ready() || launched_ > told_; };
             if (!others || !w.beside || beside_failed) {
                 cv_.wait(lock, news);
                 continue;
@@ -140,7 +140,7 @@ class BulkFlow {
             // (where the read is to stop after this one, as it stands, nothing is looked up in vain)
             if (c + 1 < n_ && (!w.go_on || w.go_on())) tell([&] { wanted_ = c + 2; });
         }
-        idle(w, true, [&] { return taken_ >= chunks_; });
+        idle(w, true, [&] { return launched_ >= chunks_; });
     }
 
 public:

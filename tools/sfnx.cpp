@@ -1268,17 +1268,11 @@ struct Server {
         sl.s = r.s;
         sl.rng.seed(r.s.seed ? *r.s.seed : std::random_device{}());
         sl.recent = tail(r.ids, std::max(1, r.s.pen_last_n));
-        // the slot decodes from here on: x its lane's next row, the last of ctx; made: its tokens so far
-        const auto join = [&](int x, std::vector<int> ctx, int made) {
-            sl.decoding = true;
-            sl.max_new = r.max_new;
-            sl.produced = made;
-            sl.rounds = 0;
+        const auto join = [&](std::optional<int> first) {   // the slot decodes from here on
+            fnx::start_decoding(sl, dec.get(), r.s, r.max_new, r.ids, first);
 #if FNX_DS41
             sl.paired_rounds = 0;
 #endif
-            sl.x = x;
-            if (dec) dec->join(sl.bl, sl.lane, r.s, sl.rng, std::move(ctx), made ? 0 : r.max_new);
             sl.t0 = t1;
             int busy = 0;
             for (const Slot& o : slots) busy += o.decoding;
@@ -1292,7 +1286,7 @@ struct Server {
             st.decode_ms = 0;
             done_line(st, fnx::Finish::length);
             say("BADM " + std::to_string(i) + " 1");
-            join(r.ids.back(), r.ids, 0);   // (with drafts: BatchDecoder::join)
+            join(std::nullopt);
             return;
         }
 #endif
@@ -1321,9 +1315,7 @@ struct Server {
             return;
         }
         sl.recent.push_back(tok);
-        std::vector<int> ctx(r.ids);
-        ctx.push_back(tok);
-        join(tok, std::move(ctx), 1);
+        join(tok);
     }
 
     void run() {
