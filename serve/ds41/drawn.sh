@@ -41,6 +41,7 @@ same off on 5
 if [[ ${REHEARSAL:-0} != 1 ]]; then   # (the stand-in draws nothing and writes no log)
     cmp -s <(sed -n 6,10p "$OUT/off.ids") <(sed -n 6,10p "$OUT/on.ids") && wrong "the switch does nothing"
     python3 serve/ds41/draft_odds.py "$OUT/odds.txt" > "$OUT/odds.md" 2>&1 || wrong "the log: $(tail -1 "$OUT/odds.md")"
+    grep -q "^d " "$OUT/odds.txt" || wrong "no drawn drafts in the log"
     grep -h "Does the log fit\|The share" "$OUT/odds.md" >> "$OUT/summary.txt"
     grep -q "IT DOES NOT" "$OUT/odds.md" && wrong "drawn drafts do not stand as often as their distributions say"
 fi

@@ -25,7 +25,10 @@ for run in sys.argv[5:]:   # (MODEL lanes_decode block N RUN...)
         print(f"lanes_decode ids lane={{i}}:", *((k * 31 + i + 7 * hot + salt) % 1000 for k in range(int(sys.argv[4]))))
 if name == "on" and fault != "no log":
     import test_draft_odds as T
-    T.log(env["FNX_DRAFT_ODDS"], 0.5, drawn_ones=fault != "the law")
+    T.log(env["FNX_DRAFT_ODDS"], 1.0, n=400, drawn_ones=fault not in ("the law", "best ones"))
+    if fault == "the law":   # called drawn, and they stand as best tokens do
+        text = open(env["FNX_DRAFT_ODDS"]).read().replace("\\nw ", "\\nd ")
+        open(env["FNX_DRAFT_ODDS"], "w").write(text)
 sys.exit(3 if fault == name + " fails" else 0)
 '''
 
@@ -56,7 +59,7 @@ def test_a_build_without_the_extras(tmp_path):
 
 @pytest.mark.parametrize("fault, why", [("ds41_dspark_test", "the draw on the card"), ("ds41_dspark_undone2", "undone2 passes"), ("off greedy", "before and off write"), ("off sampled", "before and off write"),
                                         ("on greedy", "off and on write"), ("before fails", "before ended with 3"), ("on fails", "on ended with 3"), ("the switch does nothing", "the switch does nothing"),
-                                        ("the law", "do not stand as often"), ("no log", "the log:")])
+                                        ("the law", "do not stand as often"), ("best ones", "no drawn drafts"), ("no log", "the log:")])
 def test_each_fault(tmp_path, fault, why):
     rc, said = run(tmp_path, fault)
     assert rc != 0 and why in said and "NOT AS IT SHOULD BE" in said, said

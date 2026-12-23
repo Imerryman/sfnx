@@ -176,17 +176,20 @@ def report(W, heads=()):
     print("**A sharper or flatter draw, or one among a few** (what stands at the places reached)\n")
     print(table(["the drafter's temperature x 0.5", "0.7", "0.85", "1", "1.25", "1.6", "its two best", "four", "the model's own best token", "the drafter's second choice, as a row of its own"],
                 [[f"{100 * sum(p * x[c] for _, p, x in P) / n:.1f}%" for c in ("w0.5", "w0.7", "w0.85", "drawn", "w1.25", "w1.6", "two", "four", "p1", "second")]]))
-    a, b = W[::2], W[1::2]; ka, kb = curve(a), curve(b); base = {}
+    a, b = W[::2], W[1::2]; ka, kb = curve(a), curve(b); base, played = {}, {}
+    def one(half, know, rule, g):   # (the same for every price)
+        key = (half is a, know is ka, rule, g)
+        if key not in played: played[key] = play(half, know, rule, g)
+        return played[key]
     names = (("today", "today: best token, 0.7 and more"), ("best", "best token, corrected chances, by price (no. 4)"), ("last", "only the last draft drawn (no. 2)"), ("drawn", "all drawn, product of what is said (no. 1)"), ("surer", "the surer of the two at every place"), ("either", "best or drawn, whichever stands more often there"))
     rows = []
     for rule, name in names:
         cells = []
         for cost, (u, v) in COST.items():
             grid = (LEAST,) if rule in ("today", "drawn", "surer") else (.2, .25, .3, .35, .4)
-            one = lambda half, know, g: play(half, know, rule, g)
             rate = lambda tr: tr[0] / (u + v * tr[1])
-            ga = max(grid, key=lambda g: rate(one(b, kb, g))); gb = max(grid, key=lambda g: rate(one(a, ka, g)))   # (the price limit too from the other half)
-            x, y = one(a, kb, ga), one(b, ka, gb); mean = [(x[i] * len(a) + y[i] * len(b)) / len(W) for i in (0, 1)]
+            ga = max(grid, key=lambda g: rate(one(b, kb, rule, g))); gb = max(grid, key=lambda g: rate(one(a, ka, rule, g)))   # (the price limit too from the other half)
+            x, y = one(a, kb, rule, ga), one(b, ka, rule, gb); mean = [(x[i] * len(a) + y[i] * len(b)) / len(W) for i in (0, 1)]
             r = rate(mean); base.setdefault(cost, r); cells.append(f"{100 * (r / base[cost] - 1):+.1f}%")
         rows.append([name, f"{mean[0]:.2f}, {mean[1] - 1:.2f}", *cells])
     print("**What the rules would bring** (tokens a second against today's rule, where the windows of this log began)\n"); print(table(["rule", "tokens, drafts a window (eight, one)", *COST], rows))

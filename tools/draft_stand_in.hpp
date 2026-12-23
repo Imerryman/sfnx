@@ -93,7 +93,7 @@ inline std::pair<int, int> tail2(const std::vector<int>& t) {
     return {t.size() > 1 ? t[t.size() - 2] : 0, t.back()};
 }
 inline std::vector<Logits> rows_of(const std::vector<int>& text, const std::vector<int>& rows) {
-    std::vector<int> t = text;
+    std::vector<int> t(text.end() - (long) std::min<size_t>(2, text.size()), text.end());   // (all that a row hangs on; the texts of the long tests have millions of tokens)
     std::vector<Logits> out;
     for (int r : rows) t.push_back(r), out.push_back(target(tail2(t).first, tail2(t).second));
     return out;

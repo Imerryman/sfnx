@@ -61,18 +61,21 @@ So would sharing the rows by what each stream asks for, or by the likeliest plac
 
 ## How it is tested
 
-`bin/drawn_drafts_test` (no cards; the draw, the rules and the decoder are the engine's own code, the model is made up and its chances are known):
+`bin/drawn_drafts_test` (no cards; the draw, the rules and the decoder are the engine's own code, the model is made up and its chances are known; `--parts` names its parts, which run side by side):
 
-- the random numbers against the published ones;
-- one draw: 200,000 from a row of 2,000 tokens at three temperatures, chi-square;
-- the rules by full enumeration: for many small models each, with one, two and three streams, the law of what the streams write together is worked out from every possible draw and equals the model's to 1e-12. The four
-  rules above are run beside it and are caught;
-- 5 million tokens out of the real `BatchDecoder` (five streams in one window, two groups on their way at once, and with lookups to choose from; four samplings, among them one with top_k, top_p, min_p and
-  penalties) and 1.5 million out of the real `Session`. Each token is held against its own known chances. The bound is printed with the result;
-- greedy streams, and all with the switch off, write what they write without it; the same seeds give the same text twice.
-
-On the cards: `bin/ds41_dspark_test --draw --no-model` (seconds): greedy lanes beside drawing ones bit for bit, the card's draw against the host's, the normalizers, and the law of 120,000 draws from rows of the whole
-vocabulary. Without `--no-model` DSpark's own weights too: greedy requests keep their drafts to the bit with the switch on, and what a draft was drawn from is still known after another group's pass has written over its
-rows; it prints what a pass costs with and without drawing.
+- the random numbers against the published ones, and 200,000 draws from a row of 800 tokens at each of three temperatures, chi-square;
+- the rules by full enumeration: for many small models each, with one, two and three streams, the law of what the streams write together is worked out from every possible draw. It is the model's own to 4e-16. The four
+  rules above are run beside it and are caught, off by 0.13 to 0.25 at most;
+- 5 million tokens out of the real `BatchDecoder` in three settings (five streams in one window, all of them cut to fit; two groups on their way at once; lookups to choose from), each with four samplings, among them one
+  with top_k, top_p, min_p and penalties; and 1.5 million out of the real `Session`. Each token is held against its own known chances, in four sums whose expectation is known whatever came before, and by the two tokens
+  before it. Of 48 sums the largest was off by 2.7 standard errors. The test ends with an error at 4.5; it would show a shift of 0.4 points in the best token's share;
+- greedy streams, and all with the switch off, write what they write without it; the same seeds give the same text twice; the log beside drawn drafts changes nothing, and they stand as often as it says.
 
 `bin/draft_odds_test` (no cards): the log's numbers against the known chances, and that it changes nothing in what is written.
+
+On the cards, `serve/ds41/drawn.sh`, 12 minutes:
+
+- `bin/ds41_dspark_test --draw`: greedy lanes beside drawing ones bit for bit, the card's draw against the host's, the normalizers, the law of 120,000 draws from rows of the whole vocabulary; then with DSpark's own weights
+  that greedy requests keep their drafts to the bit with the switch on, and that what a draft was drawn from is still known after another group's pass has written over its rows. It prints what a pass costs with and
+  without drawing;
+- the lab: with the switch off the tokens of the engine before it, greedy and at temperatures; with it on the same greedy tokens, and drawn drafts that stand as often as their distributions say.
