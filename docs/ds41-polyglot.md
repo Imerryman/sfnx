@@ -100,6 +100,10 @@ From the engine's trace of 518,802 windows (`draft_windows.py`; the exercises af
 
 These runs sample at temperature 1.0, and a draft is kept with exactly the probability the model gives that token.
 
+**Tuning the plan does not reach this lever.** The engine offers no draft under a confidence of 0.7 (`FNX_BLOCK_CONF`), and that keeps the doubtful ones out: of the 890,311 positions offered in thinking,
+those that were not worth the price of a row (3 to 6.5 ms, against 13.9 ms for a token) cost 0.04 to 0.8% of the time. Right chances would matter only with a lower cut. If the last offered draft of a window
+never failed, thinking would gain 6.5%. What is left is a drafter that is better at sampled text, or rows that cost less.
+
 The figures behind this: [ds41-polyglot/](ds41-polyglot/), with the generated report (`ds41.report.md`) and the C++ exercise that was played with the lint step (`ds41-lint`).
 
 ## How the runs were made
