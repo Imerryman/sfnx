@@ -319,8 +319,12 @@ void first_message() {
         cache->parked.erase(cache->parked.begin() + 1, cache->parked.end());   // (nothing else to start from)
         check(read(prompt(who, 100)) == 1500 && !message.expired(), "conversation " + std::to_string(who) + " starts behind the system message");
     }
-    // another conversation parked before it, with a checkpoint at its end: the message is taken, and that one stays whole
+    // another conversation parked before it, one that has read it and so has a checkpoint at its end: the message is taken, and that one stays whole
     s.park();
+    cache->parked.clear();
+    check(read(prompt(4, 100)) == 0, "read anew");
+    s.park();
+    check(cache->parked.size() == 2, "the message and the conversation that read it");
     std::swap(cache->parked[0], cache->parked[1]);
     check(read(prompt(5, 100)) == 1500 && cache->parked.size() == 2, "a conversation cut down for what the system message had");
     // without it, a checkpoint at its end in another conversation does as well; that one goes on where it was
