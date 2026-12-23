@@ -2,7 +2,7 @@
 """stand_in.py: what rehearse.sh puts in the place of every program in bin/. No model and no card: it takes the same arguments, opens every file
 they name, wants every FNX_ setting to be one the sources know, and says what the scripts and the front end read. As sfnx it speaks the front
 end's protocol (front/test_parallel.py): six slots, a sentence and a tool call a request, a token every 10 ms."""
-import os, pathlib, queue, re, sys, threading, time
+import os, pathlib, queue, re, struct, sys, threading, time
 
 me, args = pathlib.Path(sys.argv[0]).name, sys.argv[1:]
 root = pathlib.Path(sys.argv[0]).absolute().parent.parent
@@ -40,7 +40,7 @@ def lab():   # fnx_run MODEL lanes_decode block N RUN...
                 settings(seen)
                 words = " ".join("1 0 1 1 0 0 0 0".split()[:len(os.environ.get("CUDA_VISIBLE_DEVICES", "0,1,2,3,4,5").split(","))])
                 print(f"ds41 fault: window {now['FNX_DS41_LATE_CARD'].split(',')[1]}: the cards' error words {words}; when the 1 behind it are through {words}", file=sys.stderr, flush=True)
-                print("lanes_decode: a window failed with 0 of its tokens given out", file=sys.stderr, flush=True)
+                print(f"lanes_decode: ticket {now['FNX_DS41_LATE_CARD'].split(',')[1]} failed with 0 of its tokens given out", file=sys.stderr, flush=True)
                 ways = ("last_logits", "top_tokens", "draft_block", "commit", "commit_rows", "its commit_rows", "the next one's finish", "launch_rows")
                 print("ds41 fault: asked after it:", "; ".join(w + " refuses" for w in ways), file=sys.stderr, flush=True)
                 print("fnx_run: verify_rows: ds41 P2P sum timed out", file=sys.stderr, flush=True)
@@ -54,9 +54,11 @@ def lab():   # fnx_run MODEL lanes_decode block N RUN...
             if len(a) != 4: fail("logits= takes a prompt, a text, a count and an output: " + run)
             prompt(a[0]), a[1].startswith("last:") or prompt(a[1])
             if not pathlib.Path(a[3]).parent.is_dir(): fail("no folder for " + a[3])
-            pathlib.Path(a[3]).write_text("a rehearsal\n")
+            if not re.fullmatch(r"\d+", a[2]) or int(a[2]) > 16 or a[1].startswith("last:") and not re.fullmatch(r"last:[1-9]\d*", a[1]): fail("logits= takes whole numbers: " + run)
+            places = int(a[1][5:]) if a[1].startswith("last:") else 128   # (a file as fnx_run writes them: 64 scores for each place)
+            pathlib.Path(a[3]).write_bytes(b"LGR1" + struct.pack("<Iiii", 64, 1, 7, places) + bytes(520 * places))
             sizes = [t for t in range(1, 17) for _ in range(5)] if a[2] == "0" else [int(a[2])] * 12
-            print(f"lanes_decode logits {a[3]}: windows" + "".join(f" {t}:{sizes.count(t)}" for t in sorted(set(sizes))), flush=True)
+            print(f"lanes_decode logits {a[3]}: {places} places, windows" + "".join(f" {t}:{sizes.count(t)}" for t in sorted(set(sizes))), flush=True)
         elif run.startswith("bulk="):
             prompt(run[5:])
             what = {"1": ", rows shed against none", "2": ", whole chunks against whole ones", "3": ", stopped, parked and read on against at once"}.get(now.get("FNX_DS41_BULK_AGAINST"), " against windows")

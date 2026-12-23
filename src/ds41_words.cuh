@@ -63,12 +63,14 @@ __device__ __forceinline__ void put_word(unsigned long long* p, unsigned long lo
         }
     *static_cast<volatile unsigned long long*>(p) = bits;
 }
-template <Site AT = PLAIN>
+// AGAIN: not the first look but one after it, and the word that is seen then needs its acquire no less: marked apart, so that neither stands for the other
+template <Site AT = PLAIN, bool AGAIN = false>
 __device__ __forceinline__ unsigned long long look(const unsigned long long* p, bool witness = false) {
     if constexpr (AT != PLAIN)
         if (witness) {
             unsigned long long bits;
-            asm volatile("ld.acquire.sys.global.u64 %0, [%1]; // site %2" : "=l"(bits) : "l"(p), "n"((int) AT) : "memory");
+            if constexpr (AGAIN) asm volatile("ld.acquire.sys.global.u64 %0, [%1]; // site %2 again" : "=l"(bits) : "l"(p), "n"((int) AT) : "memory");
+            else asm volatile("ld.acquire.sys.global.u64 %0, [%1]; // site %2" : "=l"(bits) : "l"(p), "n"((int) AT) : "memory");
             return bits;
         }
     return *static_cast<const volatile unsigned long long*>(p);
@@ -79,7 +81,7 @@ __device__ __forceinline__ unsigned long long peek_word(const unsigned long long
     unsigned long long bits = look<AT>(p, witness);
     while (!whole_word(bits)) {
         if (patience.out()) return 0ull;
-        bits = look<AT>(p, witness);
+        bits = look<AT, true>(p, witness);
     }
     return bits;
 }
@@ -100,8 +102,9 @@ __device__ __forceinline__ void put_turns(const Turns& t, int card, int count, i
 __device__ __forceinline__ void take_turns(const Turns& t, int card, int count, int use, Patience& patience) {
     const int c = threadIdx.x;
     if (c < count && c != card)
-        while (look<AT_TURN>(t.in + c, true) != turn_of(t, use))
-            if (patience.out()) break;
+        if (look<AT_TURN>(t.in + c, true) != turn_of(t, use))
+            while (look<AT_TURN, true>(t.in + c, true) != turn_of(t, use))
+                if (patience.out()) break;
     __syncthreads();
 }
 // two fp32 values a word

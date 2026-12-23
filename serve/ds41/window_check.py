@@ -1,14 +1,15 @@
 #!/usr/bin/env python3
 """window_check.py list N RUN...          the arms and runs that window.sh asks for, a line each
-window_check.py OUT NAME N RUN...      did they happen as asked? OUT/NAME.log and .err, FNX_BDECODE_TIMES=1 (N, the tokens a stream, is same_tokens.py's to check)
+window_check.py OUT NAME N [late=CARD,WINDOW] RUN...      did they happen as asked? OUT/NAME.log and .err, FNX_BDECODE_TIMES=1 (N, the tokens a stream, is same_tokens.py's to check)
 
 For every run: the settings its Engine really had (its own line in the .err), how many groups of streams took turns, how many rows each window had, and whether a window had to record its
 graph (they are recorded before the first request, and every window has to find its own). For every arm, which is a set of settings: windows of each size from 1 to 16 rows, by its own runs.
-Where a run asks for more, that it came: a prompt in windows of 32 rows, experts that moved and were compared with the file, windows beside a read. Of the run whose card is late: that the
-window asked for failed and no other, that every card's flag is there and stays, that nothing was given out of it, and that all refuses afterwards. Exit 1 when anything of that is missing, or
+Where a run asks for more, that it came: a prompt in windows of 32 rows, experts that moved and were compared with the file, windows beside a read. Of a text's scores: that all places
+are there, in the file too. Of the run whose card is late (late=, as the shell asked for it): that the runner was given that card and window, that this window failed and no other, that every card's flag is there and stays, that nothing was given out of it, and that all refuses afterwards. Exit 1 when anything of that is missing, or
 a run with new settings has none with today's before it to be held to, or had other windows than that one. (same_tokens.py compares the tokens, window.sh the scores.)"""
 import collections
 import re
+import struct
 import sys
 
 SETTINGS = "RING ROUTER16 SMALL_CODE MERGE ENGRAM_SHARE SHARE SCORE_SHARE SUM_HALVES".split()
@@ -43,10 +44,11 @@ def read(out, name):
         elif m := re.match(r"ds41 fault: window (\d+): the cards' error words([ \d]+); when the (\d+) behind it are through([ \d]+)", line):
             late.update(window=int(m[1]), then=[int(x) for x in m[2].split()], behind=int(m[3]), after=[int(x) for x in m[4].split()])
         elif m := re.match(r"ds41 fault: asked after it: (.*)", line): late["asked"] = m[1].split("; ")
-        elif m := re.match(r"lanes_decode: a window failed with (\d+) of its tokens given out", line): late["given"] = int(m[1])
+        elif m := re.match(r"lanes_decode: ticket (\d+) failed with (\d+) of its tokens given out", line): late["counted"], late["given"] = int(m[1]), int(m[2])
     for line in open(f"{out}/{name}.log", errors="replace"):
-        if m := re.match(r"lanes_decode set FNX_DS41_LATE_CARD=\d+,(\d+)", line): late["asked for"] = int(m[1])
-        elif m := re.match(r"lanes_decode logits \S+: windows(.*)", line): runs.append(dict(run="logits=", rows=[int(t) for x in m[1].split() for t in [x.split(":")[0]] * int(x.split(":")[1])]))
+        if m := re.match(r"lanes_decode set FNX_DS41_LATE_CARD=(.*)", line): late["told"] = m[1].strip()
+        elif m := re.match(r"lanes_decode logits \S+: (\d+) places, windows(.*)", line):
+            runs.append(dict(run="logits=", places=int(m[1]), rows=[int(t) for x in m[2].split() for t in [x.split(":")[0]] * int(x.split(":")[1])]))
         elif m := re.match(r"lanes_decode (\S+): lane \d+'s \d+ tokens read in .*; beside it (\d+) windows", line): beside = int(m[2])   # (it comes before its run's own line)
         elif m := re.match(r"lanes_decode (\S+) \(\d+ lanes(?:, (\d+) groups interleaved)?\): prompts read", line):
             runs.append(dict(run=m[1], groups=int(m[2] or 1), rows=[], new=None, moved=None, beside=beside))
@@ -58,11 +60,26 @@ def read(out, name):
     return runs, engines, late
 
 
-def fault(late, cards):
-    """what is wrong with the run whose card came late"""
-    if "then" not in late: return ["not a word of which cards flagged the window"]
-    wrong = []
-    if late["window"] != late["asked for"]: wrong.append(f"window {late['window']} failed, not {late['asked for']}")
+def places(path):
+    """how many places' scores a file holds, whole (fnx_run.cpp's run_logits); None: it is no such file, or ends within one or behind the last"""
+    try: data = open(path, "rb").read()
+    except OSError: return None
+    if len(data) < 16 or data[:4] != b"LGR1": return None
+    k, prompt = struct.unpack_from("<Ii", data, 4)
+    at = 12 + 4 * prompt
+    if prompt < 0 or len(data) < at + 4: return None
+    says, (held, rest) = struct.unpack_from("<i", data, at)[0], divmod(len(data) - at - 4, 8 + 8 * k)
+    return None if rest else held if held == says else min(held, says)
+
+
+def fault(late, asked, cards):
+    """what is wrong with the run whose card came late; asked: CARD,WINDOW, as the shell wanted it"""
+    if not asked: return ["nobody asked for one"]
+    wrong, window = [], int(asked.split(",")[1])
+    if late.get("told") != asked: wrong.append(f"the runner was given {late.get('told', 'none')}, not {asked}")
+    if "then" not in late: return wrong + ["not a word of which cards flagged the window"]
+    if late["window"] != window: wrong.append(f"window {late['window']} failed, not {window}")
+    if late.get("counted") != window: wrong.append(f"the tokens given out were counted for window {late.get('counted', 'none')}, not {window}")
     if len(late["then"]) != cards or len(late["after"]) != cards: wrong.append(f"{len(late['then'])} cards' error words and {len(late['after'])} after it, of {cards} cards")
     if not any(late["then"]): wrong.append("no card flagged the window")
     if lost := [str(c) for c in range(min(len(late["then"]), len(late["after"]))) if late["then"][c] & ~late["after"][c]]: wrong.append(f"cards {', '.join(lost)} lost their flag to a window behind it")
@@ -76,8 +93,9 @@ def main():
     if sys.argv[1] == "list":
         for i, (run, env) in enumerate(asked(sys.argv[3:]), 1): print(f"{i:3d}  {short(run):28s} {told(arm(env)[0])}{''.join('; ' + m for m in arm(env)[1])}")
         return 0
-    out, name, want = sys.argv[1], sys.argv[2], asked(sys.argv[4:])
-    runs, had, late = read(out, name)
+    out, name, args = sys.argv[1], sys.argv[2], sys.argv[4:]
+    who = args.pop(0)[5:] if args and args[0].startswith("late=") else ""
+    want, (runs, had, late) = asked(args), read(out, name)
     wrong, arms, first = [], {}, {}   # arms: the rows of all windows with a set of settings; first: each run's rows, window by window, the first time it ran
     today, compared = set(), 0
     for i, (run, env) in enumerate(want):   # what each run's tokens are held to: its prompts' at temperature 0, and the same run's above
@@ -100,6 +118,9 @@ def main():
         rows = collections.Counter(r["rows"])
         arms.setdefault(on, collections.Counter()).update(rows)
         if "new" not in r:   # (a given text's scores)
+            _, text, _, file = run.split("=", 1)[1].split(",")
+            whole, held = int(text.split(":")[1]) if text.startswith("last:") else None, places(file)
+            if whole and (r["places"], held) != (whole, whole): wrong.append(f"{where}: {r['places']} places scored and {'no whole file' if held is None else held} in {file.split('/')[-1]}, of {whole}")
             print(f"  {'scores':28s} {len(r['rows']):7d} {'':8s}  {' '.join(f'{t}:{c}' for t, c in sorted(rows.items()))}   {told(on)}")
             continue
         if r["groups"] != int(env.get("FNX_PIPE_GROUPS") or 1): wrong.append(f"{where}: {r['groups']} groups of streams")
@@ -116,8 +137,8 @@ def main():
             elif key not in first: first[key] = r["rows"]   # (three streams and the pair of a long and a short one run with the new settings first)
             if r["rows"] != first.get(key, r["rows"]): wrong.append(where + ": its windows had other rows than the run it is held to")
         print(f"  {short(run):28s} {len(r['rows']):7d} {r['new'] if r['new'] is not None else '?':>8}  {' '.join(f'{t}:{c}' for t, c in sorted(rows.items()))}   {told(on)}{''.join('; ' + m for m in more)}")
-    if late: wrong += ["a card that is late: " + x for x in fault(late, len(open(f"{out}/cards.txt").read().split(",")))]
-    if len(had) > len(want) + bool(late) or len(runs) > len(want): wrong.append(f"{len(runs)} runs and {len(had)} Engines in the log, {len(want)} asked for")
+    if late or who: wrong += ["a card that is late: " + x for x in fault(late, who, len(open(f"{out}/cards.txt").read().split(",")))]
+    if len(had) > len(want) + bool(who) or len(runs) > len(want): wrong.append(f"{len(runs)} runs and {len(had)} Engines in the log, {len(want)} asked for")
     for on, rows in arms.items():
         if gone := [str(t) for t in range(1, 17) if not rows[t]]: wrong.append(f"no window of {', '.join(gone)} rows with {told(on)}")
     for w in wrong: print("NOT AS IT SHOULD BE:", w)

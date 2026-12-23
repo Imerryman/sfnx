@@ -57,6 +57,7 @@
 #include "batch_check.hpp"
 #include "lanes_decode_report.hpp"
 #include "ref_tokens.hpp"
+#include "score_args.hpp"
 #include "../src/env.hpp"
 
 // the draft layer's runtime: Flash-Next's files, or the 27B's and the 35B's own layer in their GGUF (Mtp's "nextn")
@@ -80,16 +81,14 @@ static double median(std::vector<double> v) {
 
 // the reference prompt (through the prompt path when prefill, else in windows of MAXT), then the continuation of
 // REF.lgr in windows of T: the top 64 logits of each step to OUT.lgr (fnx_logref's format)
-// T 0: windows of 1, 2 .. MAXT rows by turns. ref_path "last:N": no file, but the prompt's own last N tokens are what is scored. sizes: how many windows of each size
+// T, ref_path: score_args.hpp's. sizes: how many windows of each size; [0]: the places scored
 static int run_logits(fnx::Model& m, fnx::Engine& e, const char* prompt_path, const char* ref_path, int T, const char* out_path,
                       bool prefill, std::vector<int>* sizes = nullptr) {
     std::vector<int> prompt = ref_tokens(prompt_path);
-    if (T < 0 || T > fnx::MAXT) { std::fprintf(stderr, "T: 1..%d, or 0 for all of them by turns\n", fnx::MAXT); return 2; }
     // the continuation's tokens (fnx_logref's records)
     std::vector<int> cont;
-    if (!std::strncmp(ref_path, "last:", 5)) {
-        const int n = std::atoi(ref_path + 5);
-        if (n < 1 || (size_t) n >= prompt.size()) { std::fprintf(stderr, "%s: 1 to %zu tokens\n", ref_path, prompt.size() - 1); return 2; }
+    if (const int n = score_last(ref_path)) {
+        if ((size_t) n >= prompt.size()) { std::fprintf(stderr, "%s: of a prompt of %zu tokens\n", ref_path, prompt.size()); return 2; }
         cont.assign(prompt.end() - n, prompt.end()), prompt.resize(prompt.size() - (size_t) n);
     } else {
         std::FILE* f = std::fopen(ref_path, "rb");
@@ -203,6 +202,12 @@ static int run_logits(fnx::Model& m, fnx::Engine& e, const char* prompt_path, co
         std::fprintf(stderr, "logits: %s: a write failed\n", out_path);
         return 1;
     }
+    if (written != ns) {   // (a file that ends early would still be like another that ends there)
+        std::fclose(out);
+        std::fprintf(stderr, "logits: %s: %d of %d places scored\n", out_path, written, ns);
+        return 1;
+    }
+    if (sizes) sizes->resize(fnx::MAXT + 1), (*sizes)[0] = written;
     if (std::fclose(out) != 0) {
         std::fprintf(stderr, "logits: %s: close failed (a buffered write did not reach the disk)\n", out_path);
         return 1;
@@ -1398,10 +1403,11 @@ static int lanes_decode_run(fnx::Engine& e, const std::string& run, const LanePr
             fly.pop_front();
             long emitted = 0;
             std::vector<fnx::BatchDecoder::Emitted> out;
+            const auto ticket = f.p.t;
             try {
                 out = dec.settle(f.p, f.limit, [&](int i, int) { ++got[(size_t) f.idx[(size_t) i]], ++emitted; });
             } catch (...) {   // (counted here, where a caller would have sent them on: a window that fails has to fail before its first)
-                std::fprintf(stderr, "lanes_decode: a window failed with %ld of its tokens given out\n", emitted);
+                std::fprintf(stderr, "lanes_decode: ticket %u failed with %ld of its tokens given out\n", (unsigned) ticket, emitted);
                 throw;
             }
             ++windows, rows += dec.last_rows, wait_ms += dec.last_verify_ms;
@@ -1572,10 +1578,12 @@ static int lanes_decode(fnx::Model& m, const fnx::Mtp* mtp, int n, const std::ve
             std::istringstream in(run.substr(7));
             for (std::string x; std::getline(in, x, ',');) a.push_back(x);
             if (a.size() != 4) { std::fprintf(stderr, "lanes_decode: logits=PROMPT.bin,CONT.lgr|last:N,T,OUT.lgr, not '%s'\n", run.c_str()); return 2; }
+            const int rows = score_rows(a[2], fnx::MAXT);   // (before an Engine is made for it)
+            (void) score_last(a[1]);
             fnx::Engine e(m, lane_context({ref_tokens(a[0].c_str())}, 512), 1);
             std::vector<int> sizes;
-            if (const int rc = run_logits(m, e, a[0].c_str(), a[1].c_str(), std::atoi(a[2].c_str()), a[3].c_str(), true, &sizes)) return rc;
-            std::printf("lanes_decode logits %s: windows", a[3].c_str());
+            if (const int rc = run_logits(m, e, a[0].c_str(), a[1].c_str(), rows, a[3].c_str(), true, &sizes)) return rc;
+            std::printf("lanes_decode logits %s: %d places, windows", a[3].c_str(), sizes[0]);
             for (size_t t = 1; t < sizes.size(); ++t) if (sizes[t]) std::printf(" %zu:%d", t, sizes[t]);
             std::printf("\n");
             std::fflush(stdout);
@@ -1679,7 +1687,7 @@ extern "C" int fnx_run_cmd(fnx::Model* model, int argc, char** argv) {
 #endif
     if (mode == "logits") {
         if (argc < 7) { std::fprintf(stderr, "logits needs PROMPT.bin CONT.lgr T OUT.lgr\n"); return 2; }
-        return run_logits(m, e, argv[3], argv[4], std::atoi(argv[5]), argv[6],
+        return run_logits(m, e, argv[3], argv[4], score_rows(argv[5], fnx::MAXT), argv[6],
                           fnx::env_flag("FNX_PREFILL"));
     }
     if (mode == "mtp") {
