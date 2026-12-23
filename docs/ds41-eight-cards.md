@@ -12,13 +12,17 @@ The load takes 225 to 230 s. **8,288 of the 15,360 experts stay on the cards (4,
 
 ## Agents at 133,000 tokens, plain engine
 
-| | Six cards, 27 + 13 layers | Eight cards, 20 + 20 |
-|---|---|---|
-| Two agents together, tokens a second with their reads | 46 | **86** |
-| Three agents together | 55 | **102** |
-| First word at the median, two and three agents | 1.2, 1.3 s | 0.64, 0.90 s |
-| 100 tokens of a turn, two and three agents | 3.6, 4.1 s | 2.0, 3.0 s |
-| 133,000 tokens read | 70 s | 46 to 56 s |
+At equal work (`agent_arms.py`: the same reply length and tool answers for both; six cards with 27 + 13 layers):
+
+| | Six cards | Eight cards, 20 + 20 | Difference |
+|---|---|---|---|
+| Two agents, turns an hour | 1,195 (three loads) | 1,463 (one load) | **+22% (+9 to +39)** |
+| Three agents, turns an hour | 1,224 (one load) | 1,470 (one load) | +20% (-7 to +55) |
+| First word, two agents, mean | 1.18 s | 0.95 s | |
+| 133,000 tokens read | 70 s | 46 to 56 s | |
+
+Tokens a second (86 and 102 together on eight cards, 46 and 55 on six) say much more than that and are wrong here: the replies happened to be 280 tokens long in the new run and about 100 in the old one. The
+texts differ too, and with them how well they can be drafted; the same texts on both are the labs' business.
 
 What the stages do, percent of the time (first stage, second stage; a wait inside a sum across the cards counts as computing):
 
