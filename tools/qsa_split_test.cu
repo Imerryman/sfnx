@@ -1,6 +1,6 @@
 // qsa_split_test: QSA's selection across the cards (src/qsa.cuh: each card scores its own blocks, the cards swap their
 // QSA_TOP-highest lists and merge them; the prompt path gathers every card's keys onto every card) against the
-// single-card selection it replaces (31998ee's kernels, kept below as the reference, every key on every card): every
+// single-card selection it replaces (its kernels are kept below as the reference, every key on every card): every
 // card's n_cells and cells must match exactly. Rows are built to tie (every score zero; a run of equal keys across the
 // threshold, with and without higher keys above it), to sit just past QSA_TOP visible blocks (each card sends all its
 // blocks) and far past it (each card selects), at every tail, one sequence's rows and lanes at their own positions on
@@ -32,7 +32,7 @@ constexpr int QSA_POOL = 4, QSA_TOP = QSA_TOP_K / QSA_POOL, QSA_DIM = QSA_KEY;
 constexpr int QSA_MAXSEL = QSA_TOP * QSA_POOL + QSA_POOL - 1;
 constexpr int QSA_SEL_THREADS = 1024;
 
-// 31998ee's layout: every card held every block's key, 48 a page
+// the layout before: every card held every block's key, 48 a page
 __device__ __forceinline__ size_t old_kvp_block(const KvPages& g, int b) {
     return (size_t) g.pt[b / KVP_BLOCKS] * g.page + (size_t) (b % KVP_BLOCKS) * 128;
 }
@@ -442,10 +442,12 @@ void run_case(const Case& cs, const Pool& P, Cards& C, const std::vector<float>&
     }
     // the split path
     for (int c = 0; c < NCARD; ++c) ck(cudaMemset(C.ncells[c], 0x7f, T * sizeof(int)), "clear");
-    if (cs.prompt) {   // every card on its own stream: each one's gather waits for the others'
+    if (cs.prompt) {   // as the prompt path: every card's send, then each card's wait and selection (one stream)
+        for (int c = 0; c < NCARD; ++c)
+            qsa_gather_send(reinterpret_cast<const uint16_t*>(P.own[c]), P.own_pages(0), C.qx[c], pos0, T, tag, cs.call, C.st[0]);
         for (int c = 0; c < NCARD; ++c) {
-            qsa_gather(reinterpret_cast<const uint16_t*>(P.own[c]), P.own_pages(0), C.qx[c], pos0, T, tag, cs.call, C.st[c]);
-            qsa_select(q, C.qx[c], C.pf_scores[c], C.cells[c], C.ncells[c], MP, pos0, T, c, C.st[c]);
+            qsa_gather_wait(C.qx[c], pos0, T, tag, cs.call, C.st[0]);
+            qsa_select(q, C.qx[c], C.pf_scores[c], C.cells[c], C.ncells[c], MP, pos0, T, c, C.st[0]);
         }
     } else {           // every card's lists sent, then every card's merge (one stream: the sends come first)
         for (int c = 0; c < NCARD; ++c)
@@ -489,6 +491,7 @@ int main(int argc, char** argv) {
     const unsigned seed = argc > 1 ? (unsigned) std::strtoul(argv[1], nullptr, 10) : 1u;
     std::mt19937 rng(seed);
     ck(cudaSetDevice(0), "device");
+    qsa_preload();
     std::printf("qsa_split_test: %d cards on one GPU, QSA_TOP %d, seed %u\n", NCARD, QSA_TOP, seed);
     for (int MP : {8192, 65536}) {
         Pool P;

@@ -273,6 +273,7 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
         b->att_ring.in = dalloc<unsigned long long>(att_ring_words());
         b->att_ring.err = b->ring.err;
         b->qx.card = c;
+        qsa_preload();
         b->qx.in = dalloc<unsigned long long>(qsax_in_words());
         b->qx.flags = dalloc<unsigned>(qsax_flag_words());
         b->qx.own = dalloc<unsigned long long>(qsax_own_words());

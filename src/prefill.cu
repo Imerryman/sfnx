@@ -1148,8 +1148,16 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
                     pf_sgemm(p, p.widx, qsa_rows(), N, p.mixed, C, p.yidx, qsa_rows());
                     qsa_index(p.yidx, L.idx_qn, L.idx_kn, b.qsa_ring[l], b.qsa_pooled[l], b.pg, p.qidx, p.ctl, C, eps, rope_of(b.mrope),
                               b.att_ring.card, s);
-                    // every card's keys of the blocks this chunk sees onto every card (each card keeps its own blocks')
-                    qsa_gather(b.qsa_pooled[l], b.pg, b.qx, p.ctl, C, (const unsigned*) (p.ctl + 1), 128 + l, s);
+                    // every card's keys of the blocks this chunk sees onto every card (each card keeps its own blocks'):
+                    // sent here; each card waits for the others' below, once every card's send is enqueued
+                    qsa_gather_send(b.qsa_pooled[l], b.pg, b.qx, p.ctl, C, (const unsigned*) (p.ctl + 1), 128 + l, s);
+                }
+            });
+            if (is_attn(l))
+                each([&](int c, CardBuf& b, const CardW& w, Pf& p) {
+                    const LayerW& L = w.L[l];
+                    cudaStream_t s = b.st;
+                    qsa_gather_wait(b.qx, p.ctl, C, (const unsigned*) (p.ctl + 1), 128 + l, s);
                     // groups of rows (each with the position and tag of its first MAXT group) for QSA's block selection:
                     // qsa_pf_rows (FNX_PF_QSA_ROWS), or attn_rows() when the decode attention takes the groups too
                     const int AR = p.attn_dec ? attn_rows() : p.qsa_pf_rows;
@@ -1170,8 +1178,7 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
                         if (!p.attn_dec) pf_attention(p, b, b.kc[l], b.vc[l], c, C, s);
                         pf_dense(p, L.wo, N, w.nq * HD, p.att, C, p.bo_a, N, s);
                     }
-                }
-            });
+                });
             if (l == NL - 1 && !mtp_) continue;   // the last layer's FFN half changes no state
             each([&](int c, CardBuf& b, const CardW&, Pf& p) {
                 if (p.ring_sm) ring_sum(p.ring, p.bo_a, C, (const unsigned*) (p.ctl + 1), 2 * l, b.st);
