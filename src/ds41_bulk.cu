@@ -198,6 +198,7 @@ struct BulkStage {
     unsigned char* on = nullptr;
     std::vector<float*> out;            // by the pool's part: [rows][N]
     DsSeedRow* seeds = nullptr;
+    cudaEvent_t seeds_sent = nullptr;   // the last chunk's have left there
     // the chunk, its first position, and of it the rows that are still on their way: C of them from pos0 on
     BulkChunk chunk;
     int first = 0, lane = 0;
@@ -857,6 +858,7 @@ struct BulkStage {
             if (b[size_t(c)]->draft_seed) feeds = c;
         if (feeds < 0) return;
         const int all = tapped();
+        if (seeds_sent) ck(cudaEventSynchronize(seeds_sent), "ds41 bulk: the seeds of the chunk before");   // (from the same page-locked rows)
         for (int i = 0; i < all; ++i) seeds[i] = {lane, pos0 + C - all + i};
         // each card has those of the rows it keeps
         each([&](int c, CardBuf& q, BulkCard& w) {
@@ -871,6 +873,8 @@ struct BulkStage {
         auto& w = k[size_t(feeds)];
         ck(cudaSetDevice(q.dev), "ds41 bulk device");
         copy(w.seeds, seeds, size_t(all) * sizeof(DsSeedRow), cudaMemcpyHostToDevice, w.st);
+        if (!seeds_sent) seeds_sent = new_event(cudaEventDisableTiming | cudaEventBlockingSync);
+        record(seeds_sent, w.st);
         for (int t = 0; t < all; t += WIDE_PROMPT) {
             q.draft_seed->seed_from_trunk(std::min(WIDE_PROMPT, all - t), w.taps + size_t(t) * DS_TAP_W, w.seeds + t);
             q.draft_seed->join_seed();
@@ -1035,8 +1039,7 @@ int Bulk::read(const Read& r) {
         const auto begin = Clock::now();
         S.chunk = r.chunks[size_t(c)], S.first = at[size_t(c)], S.lane = lane;
         S.cpu_share = (s ? works(*I.first[0], c + 1) : works(*I.second, c - 1)) ? 0.5 : 1;
-        // (with every row in every layer any chunk may turn out to be the last)
-        S.seed = S.s.taps && I.rt.plan.draft.enabled() && S.chunk.kept(NL - 1) && (c + 1 == n || (r.go_on && S.chunk.whole));
+        S.seed = S.s.taps && I.rt.plan.draft.enabled() && S.chunk.kept(NL - 1) && S.chunk.seeds(bool(r.go_on));
         S.run(I.hand[size_t(c % hands)], !s);
         if (S.timing) {
             ck(cudaSetDevice(S.b[0]->dev), "ds41 bulk device");

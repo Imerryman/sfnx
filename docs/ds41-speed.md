@@ -104,7 +104,8 @@ through the model that many rows at a time, a layer at a time, one chunk on each
   them out so that both sides end together; 0 copies none, 2 all.
 - **Rows nobody will read again are left out** (`FNX_DS41_BULK_SKIP=1`). Above layer 20 a row is seen only by the 127 behind it, so a layer needs a
   prompt's last 128 rows and 127 more for every layer above it: all of them up to layer 20, 2,414 at layer 21, 128 at layer 39. What is
-  kept does not change by a bit; the contract test walks what reads what and holds the rule to it. 2,047 rows go 1.26 times as fast for it, 2,915 1.37
+  kept does not change by a bit; the contract test walks what reads what and holds the rule to it. The draft begins from the last 128 rows,
+  whichever chunks have them. 2,047 rows go 1.26 times as fast for it, 2,915 1.37
   times. A read stopped on the way is good for one thing, reading on, until it has reached the end it was planned for.
 - `FNX_DS41_BULK_AT_ONCE=2`: two chunks go through the first stage at once, one computing while the other waits for its experts. 10 to 12% faster
   from two chunks on, for a second set of buffers on the first stage's cards. The same tokens.
