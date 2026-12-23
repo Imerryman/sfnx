@@ -1123,6 +1123,7 @@ struct Server {
                      st.prompt_tokens, st.reused, st.prompt_tokens - st.reused, st.prompt_ms, busy);
     }
 
+    std::chrono::milliseconds look_every = UPKEEP;   // run(), with nothing asked and nothing decoding (sfnx_server_test: sooner)
     void run() {
         std::string line;
         long seq = 0;
@@ -1130,7 +1131,7 @@ struct Server {
             // requests first; the decoding slots' window when none is waiting
             upkeep();
             if (!any_decoding()) e.check_pair();   // idle: no call finds out that the two processes' pair was stopped
-            if (!in.next(line, seq, !any_decoding(), std::chrono::duration_cast<std::chrono::milliseconds>(UPKEEP))) {
+            if (!in.next(line, seq, !any_decoding(), look_every)) {
                 if (in.closed()) { drain_pipe(); return; }
                 decode_step();
                 continue;

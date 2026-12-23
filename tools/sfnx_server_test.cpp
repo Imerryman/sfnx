@@ -93,11 +93,20 @@ int main() {
             Fixture f; f.launch(); if(quit) { std::istringstream commands("QUIT\n"); f.input.run(commands); } else f.input.eof=true;
             f.server->run(); f.idle(); check(f.engine.commits.size()==2,"QUIT/EOF did not commit both groups");
         }
-        for(bool decoding:{false,true}) {   // a pair stopped with nothing decoding is found out before the next request, by windows else
-            Fixture f; if(!decoding) f.server->slots[0].decoding=f.server->slots[1].decoding=false;
-            f.engine.stopped=true; f.input.eof=true; bool ended=false;
-            try { f.server->run(); } catch(const std::exception&) { ended=true; }
-            check(ended==!decoding,"a server that waits for its next request with a stopped pair"); }
+        {   // stdin open and nothing asked: the pair is well at the first look and stopped after it, and the next look says so
+            Fixture f; f.server->slots[0].decoding=f.server->slots[1].decoding=false;
+            f.server->look_every=std::chrono::milliseconds(50); f.engine.well=1;
+            std::atomic<bool> over{false}; bool ended=false;
+            std::thread late([&] {   // stdin closed after 5 s: a server that looks no more would wait for ever
+                for(int i=0;i<500 && !over;++i) usleep(10000);
+                { std::lock_guard<std::mutex> lk(f.input.mu); f.input.eof=true; } f.input.cv.notify_one(); });
+            const auto t0=std::chrono::steady_clock::now();
+            try { f.server->run(); } catch(const std::exception& ex) { ended=std::strstr(ex.what(),"the pair was stopped"); }
+            const double ms=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-t0).count();
+            over=true; late.join();
+            check(ended && f.engine.looks==2 && ms>=50 && ms<4000,"a pair stopped while the server waits for its next request"); }
+        {   // while windows run they find out: no look of its own
+            Fixture f; f.engine.well=0; f.input.eof=true; f.server->run(); f.idle(); check(!f.engine.looks,"a look at the pair between windows"); }
         { Fixture f; f.engine.histories[0].resize(190); f.engine.histories[1].resize(190);
           f.engine.available=0; f.launch(); f.engine.queried_pending.clear(); f.server->decode_step(); f.idle();
           check(std::find(f.engine.queried_pending.begin(),f.engine.queried_pending.end(),1)!=f.engine.queried_pending.end(),"shortage not tested with other group in flight");
