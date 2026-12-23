@@ -25,16 +25,16 @@ void need(bool ok, const std::string& what) {
     if (!ok) throw std::runtime_error("ds41 experts_iq: " + what);
 }
 // The rows a block takes: up to four times `least`, as long as a card of 80 SMs still gets four blocks an SM for a window's most jobs. More rows
-// share a block's start; how a row's terms are added does not depend on it
-int block_rows(int rows, int jobs, int least) {
+// share a block's start; how a row's terms are added does not depend on it. wide (an experiment): two blocks an SM are enough
+int block_rows(int rows, int jobs, int least, bool wide) {
     int n = 4 * least;
-    while (n > least && rows / n * jobs < 320) n /= 2;
+    while (n > least && rows / n * jobs < (wide ? 160 : 320)) n /= 2;
     return n;
 }
 // Experiments, for the compact signs (V 1) alone. blocks: six blocks an SM at one row a job, three at more than two. shared: x in shared memory
 template <iq::Kind K, int V>
-void go_gu(const IqArgs& a, int jobs, int cap, cudaStream_t st, bool blocks, bool shared) {
-    const int rows = block_rows(2 * a.ffs, jobs, IQ_GU_ROWS);
+void go_gu(const IqArgs& a, int jobs, int cap, cudaStream_t st, bool blocks, bool shared, bool wide) {
+    const int rows = block_rows(2 * a.ffs, jobs, IQ_GU_ROWS, wide);
     const dim3 grid(2 * a.ffs / rows, jobs);
     if constexpr (V == 1) {
         if (shared) {
@@ -58,8 +58,8 @@ void go_gu(const IqArgs& a, int jobs, int cap, cudaStream_t st, bool blocks, boo
     }
 }
 template <iq::Kind K, int V, bool H = false>
-void go_dn(const IqArgs& a, int jobs, int cap, int n, cudaStream_t st, bool blocks) {
-    const int rows = block_rows(N, jobs, IQ_DN_ROWS), nb = a.ffs / 32;
+void go_dn(const IqArgs& a, int jobs, int cap, int n, cudaStream_t st, bool blocks, bool wide) {
+    const int rows = block_rows(N, jobs, IQ_DN_ROWS, wide), nb = a.ffs / 32;
     const dim3 grid(N / rows, jobs);
     if constexpr (V == 1 && !H)
         if (blocks && cap != 2) {
@@ -85,7 +85,7 @@ void experts_iq(ExpertKinds kinds, const MxExperts& gu, const MxExperts& dn, int
     const int n = std::min(T, JOB_ROWS), cap = n <= 2 ? n : 4;
     const int v = way & IQ_WORDS ? 0 : way & IQ_ARITH ? 2 : 1;
     const bool in_place = way & IQ_H_IN_PLACE && kinds.dn != iq::Kind::MXFP4;
-    const bool blocks = way & IQ_BLOCKS, shared = way & IQ_X_SHARED;
+    const bool blocks = way & IQ_BLOCKS, shared = way & IQ_X_SHARED, wide = way & IQ_WIDE;
     const auto* h = static_cast<const int8_t*>(hq);
     IqArgs a{};
     a.fb0 = fb0, a.ffs = ffs, a.jobs = jobs, a.njobs = njobs, a.x = xq, a.xd = xd, a.gu = gu_f32, a.h = h, a.out = part, a.os = ps, a.once = way & IQ_ONCE, a.per = iq_per(ffs / 32);
@@ -93,10 +93,10 @@ void experts_iq(ExpertKinds kinds, const MxExperts& gu, const MxExperts& dn, int
     a.base = static_cast<const char*>(gu.p), a.stride = gu.stride, a.ep = gu.ep;
     switch (kinds.gu) {
         case iq::Kind::MXFP4: experts_split_gu(gu, ffs, jobs, njobs, njobs_cap, xq, xd, gu_f32, T, st); break;
-        case iq::Kind::IQ2_XXS: v == 0 ? go_gu<iq::Kind::IQ2_XXS, 0>(a, njobs_cap, cap, st, blocks, shared) : v == 1 ? go_gu<iq::Kind::IQ2_XXS, 1>(a, njobs_cap, cap, st, blocks, shared) : go_gu<iq::Kind::IQ2_XXS, 2>(a, njobs_cap, cap, st, blocks, shared); break;
-        case iq::Kind::IQ2_XS: v == 0 ? go_gu<iq::Kind::IQ2_XS, 0>(a, njobs_cap, cap, st, blocks, shared) : v == 1 ? go_gu<iq::Kind::IQ2_XS, 1>(a, njobs_cap, cap, st, blocks, shared) : go_gu<iq::Kind::IQ2_XS, 2>(a, njobs_cap, cap, st, blocks, shared); break;
-        case iq::Kind::IQ2_S: v == 0 ? go_gu<iq::Kind::IQ2_S, 0>(a, njobs_cap, cap, st, blocks, shared) : go_gu<iq::Kind::IQ2_S, 1>(a, njobs_cap, cap, st, blocks, shared); break;   // (1 and 2 are the same here)
-        case iq::Kind::IQ3_XXS: go_gu<iq::Kind::IQ3_XXS, 1>(a, njobs_cap, cap, st, blocks, shared); break;   // (and all three here)
+        case iq::Kind::IQ2_XXS: v == 0 ? go_gu<iq::Kind::IQ2_XXS, 0>(a, njobs_cap, cap, st, blocks, shared, wide) : v == 1 ? go_gu<iq::Kind::IQ2_XXS, 1>(a, njobs_cap, cap, st, blocks, shared, wide) : go_gu<iq::Kind::IQ2_XXS, 2>(a, njobs_cap, cap, st, blocks, shared, wide); break;
+        case iq::Kind::IQ2_XS: v == 0 ? go_gu<iq::Kind::IQ2_XS, 0>(a, njobs_cap, cap, st, blocks, shared, wide) : v == 1 ? go_gu<iq::Kind::IQ2_XS, 1>(a, njobs_cap, cap, st, blocks, shared, wide) : go_gu<iq::Kind::IQ2_XS, 2>(a, njobs_cap, cap, st, blocks, shared, wide); break;
+        case iq::Kind::IQ2_S: v == 0 ? go_gu<iq::Kind::IQ2_S, 0>(a, njobs_cap, cap, st, blocks, shared, wide) : go_gu<iq::Kind::IQ2_S, 1>(a, njobs_cap, cap, st, blocks, shared, wide); break;   // (1 and 2 are the same here)
+        case iq::Kind::IQ3_XXS: go_gu<iq::Kind::IQ3_XXS, 1>(a, njobs_cap, cap, st, blocks, shared, wide); break;   // (and all three here)
         default: need(false, std::string("no kernel for gate and up in ") + iq::name(kinds.gu));
     }
     ck("experts_iq: gate and up");
@@ -104,9 +104,9 @@ void experts_iq(ExpertKinds kinds, const MxExperts& gu, const MxExperts& dn, int
     a.base = static_cast<const char*>(dn.p), a.stride = dn.stride, a.ep = dn.ep;
     switch (kinds.dn) {
         case iq::Kind::MXFP4: experts_split_down(dn, ffs, jobs, njobs, njobs_cap, picks, hq, part, ps, T, st); break;
-        case iq::Kind::IQ2_XXS: in_place ? go_dn<iq::Kind::IQ2_XXS, 1, true>(a, njobs_cap, cap, n, st, blocks) : v == 0 ? go_dn<iq::Kind::IQ2_XXS, 0>(a, njobs_cap, cap, n, st, blocks) : v == 1 ? go_dn<iq::Kind::IQ2_XXS, 1>(a, njobs_cap, cap, n, st, blocks) : go_dn<iq::Kind::IQ2_XXS, 2>(a, njobs_cap, cap, n, st, blocks); break;
-        case iq::Kind::IQ3_XXS: in_place ? go_dn<iq::Kind::IQ3_XXS, 1, true>(a, njobs_cap, cap, n, st, blocks) : go_dn<iq::Kind::IQ3_XXS, 1>(a, njobs_cap, cap, n, st, blocks); break;
-        case iq::Kind::IQ3_S: in_place ? go_dn<iq::Kind::IQ3_S, 1, true>(a, njobs_cap, cap, n, st, blocks) : v == 0 ? go_dn<iq::Kind::IQ3_S, 0>(a, njobs_cap, cap, n, st, blocks) : go_dn<iq::Kind::IQ3_S, 1>(a, njobs_cap, cap, n, st, blocks); break;
+        case iq::Kind::IQ2_XXS: in_place ? go_dn<iq::Kind::IQ2_XXS, 1, true>(a, njobs_cap, cap, n, st, blocks, wide) : v == 0 ? go_dn<iq::Kind::IQ2_XXS, 0>(a, njobs_cap, cap, n, st, blocks, wide) : v == 1 ? go_dn<iq::Kind::IQ2_XXS, 1>(a, njobs_cap, cap, n, st, blocks, wide) : go_dn<iq::Kind::IQ2_XXS, 2>(a, njobs_cap, cap, n, st, blocks, wide); break;
+        case iq::Kind::IQ3_XXS: in_place ? go_dn<iq::Kind::IQ3_XXS, 1, true>(a, njobs_cap, cap, n, st, blocks, wide) : go_dn<iq::Kind::IQ3_XXS, 1>(a, njobs_cap, cap, n, st, blocks, wide); break;
+        case iq::Kind::IQ3_S: in_place ? go_dn<iq::Kind::IQ3_S, 1, true>(a, njobs_cap, cap, n, st, blocks, wide) : v == 0 ? go_dn<iq::Kind::IQ3_S, 0>(a, njobs_cap, cap, n, st, blocks, wide) : go_dn<iq::Kind::IQ3_S, 1>(a, njobs_cap, cap, n, st, blocks, wide); break;
         default: need(false, std::string("no kernel for down in ") + iq::name(kinds.dn));
     }
     ck("experts_iq: down");
