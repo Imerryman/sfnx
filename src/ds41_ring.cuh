@@ -150,7 +150,7 @@ static __global__ void pairs(StageRing r, float* x, int T, int call) {
     for (int e = tid; e < STEPS * T * LEN; e += nt) {   // my part of the others' chunks
         const int row = e / LEN, j = e - row * LEN, s = row / T, t = row - s * T, c = (r.card + STEPS - s) % COUNT;
         const float2 mine = v[size_t(t) * WORDS + c * LEN + j];
-        put_pair(r.peer_in[c] + in0 + (size_t(s) * r.pitch + t) * LEN + j, mine.x, mine.y, r.err, !t && !j);   // (the first word of each part is the witness, ds41_words.cuh)
+        put_pair<AT_SUM>(r.peer_in[c] + in0 + (size_t(s) * r.pitch + t) * LEN + j, mine.x, mine.y, r.err, !t && !j);   // (the first word of each part is the witness, ds41_words.cuh)
     }
     for (int e = tid; e < T * LEN; e += nt) {   // my chunk, for everybody
         const int t = e / LEN, j = e - t * LEN;
@@ -158,7 +158,7 @@ static __global__ void pairs(StageRing r, float* x, int T, int call) {
         float2 sum = v[at];
 #pragma unroll
         for (int s = 0; s < STEPS; ++s) {
-            const float2 other = take_pair(r.in + in0 + (size_t(s) * r.pitch + t) * LEN + j, patience, !t && !j);
+            const float2 other = take_pair<AT_SUM>(r.in + in0 + (size_t(s) * r.pitch + t) * LEN + j, patience, !t && !j);
             sum.x += other.x, sum.y += other.y;
         }
         v[at] = sum;
