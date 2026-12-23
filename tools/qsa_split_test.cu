@@ -17,6 +17,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <functional>
@@ -637,6 +638,22 @@ int main(int argc, char** argv) {
             run_case(seq("prompt: " + n, MAXT, maxpos - 40, 131, true), P, C, q);
         }
         if (MP == 65536 && argc > 2 && std::string(argv[2]) == "time") timing(P, C, rng);
+    }
+    {   // cards whose keys never come: the first wait gives up after its time, the ones after it at once (src/lost_word.cuh)
+        Cards C;
+        C.make(8192, 256);
+        int* pos0 = dev<int>(1);
+        unsigned* tag = dev<unsigned>(1);
+        put(pos0, std::vector<int>{4 * QSA_TOP + 100});
+        put(tag, std::vector<unsigned>{77});
+        ck(cudaDeviceSynchronize(), "sync");
+        const auto t0 = std::chrono::steady_clock::now();
+        for (int k = 0; k < 20; ++k) qsa_gather_wait(C.qx[0], pos0, 1, tag, 128 + k, C.st[0]);
+        ck(cudaStreamSynchronize(C.st[0]), "gather waits");
+        const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+        ++g_cases;
+        if (!(get(C.err, 1)[0] & 1u) || s < 2 || s > 5) ++g_fail, std::printf("FAIL 20 gathers that never come: %.2f s, err %u\n", s, get(C.err, 1)[0]);
+        else std::printf("20 gathers that never come: given up on in %.2f s\n", s);
     }
     std::printf("%s: %d of %d cases match\n", g_fail ? "FAIL" : "PASS", g_cases - g_fail, g_cases);
     return g_fail ? 1 : 0;

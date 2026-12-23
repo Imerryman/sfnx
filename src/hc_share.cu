@@ -10,6 +10,7 @@
 
 #include "common.cuh"
 
+#include "lost_word.cuh"
 namespace fnx {
 
 struct Q8Twin {   // kernels.cu's
@@ -65,10 +66,7 @@ __device__ __forceinline__ unsigned take(const unsigned long long* p, unsigned t
     for (;;) {
         const unsigned long long w = *(const volatile unsigned long long*) p;
         if ((unsigned) (w >> 32) == tag) return (unsigned) w;
-        if (clock64() - t0 > 4000000000LL) {
-            atomicOr(err, 1u);
-            return 0;
-        }
+        if (word_lost(t0, err)) return 0;
     }
 }
 

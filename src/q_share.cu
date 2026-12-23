@@ -1,4 +1,5 @@
 #include "q_share.hpp"
+#include "lost_word.cuh"
 
 #include <cuda_runtime.h>
 
@@ -29,10 +30,7 @@ __global__ void __launch_bounds__(HD) k_q_swap(QShare s, const unsigned* tagp, i
     *(volatile unsigned*) (s.flags[i] + c) = tag;
     const long long t0 = clock64();
     while (*(const volatile unsigned*) (s.flags[c] + i) != tag)
-        if (clock64() - t0 > 4000000000LL) {
-            atomicOr(s.err, 1u);
-            break;
-        }
+        if (word_lost(t0, s.err)) break;
     __threadfence_system();
 }
 

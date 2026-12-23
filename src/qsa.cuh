@@ -450,10 +450,7 @@ __global__ void __launch_bounds__(QSA_SEL_THREADS) k_idx_select_all(const float*
 // __ldcg
 __device__ __forceinline__ bool qx_wait(const unsigned* flag, unsigned tag, unsigned* err, long long t0) {
     while (*(const volatile unsigned*) flag != tag)
-        if (clock64() - t0 > 4000000000LL) {
-            atomicOr(err, 1u);
-            return false;
-        }
+        if (word_lost(t0, err)) return false;
     return true;
 }
 __device__ __forceinline__ size_t qx_slot(int set, int from, int t) { return ((size_t) set * NCARD + from) * MAXT + t; }

@@ -92,10 +92,7 @@ __device__ void router_swap(const RouterShare& sh, const float* logits, unsigned
         *(volatile unsigned*) (sh.flags[e] + c) = tag;
         const long long t0 = clock64();
         while (*(const volatile unsigned*) (sh.flags[c] + e) != tag)
-            if (clock64() - t0 > 4000000000LL) {
-                atomicOr(sh.err, 1u);
-                break;
-            }
+            if (word_lost(t0, sh.err)) break;
         __threadfence_system();
     }
     __syncthreads();

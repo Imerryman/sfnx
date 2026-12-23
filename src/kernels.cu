@@ -17,6 +17,7 @@
 
 #include "common.cuh"
 #include "vecdotq.cuh"
+#include "lost_word.cuh"
 
 #include "moe_types.hpp"
 #include "xs_units.hpp"
@@ -729,7 +730,7 @@ __global__ void __launch_bounds__(HD) k_att_merge(AttRing r, const float* qg, co
         for (;;) {
             w = *(const volatile unsigned long long*) p;
             if ((unsigned) (w >> 32) == tag) break;
-            if (clock64() - t0 > 4000000000LL) { atomicOr(r.err, 1u); break; }
+            if (word_lost(t0, r.err)) break;
         }
         return __uint_as_float((unsigned) w);
     };
@@ -861,7 +862,7 @@ __device__ __forceinline__ float rtake1(const unsigned long long* p, unsigned ta
     for (;;) {
         w = *(const volatile unsigned long long*) p;
         if ((unsigned) (w >> 32) == tag) break;
-        if (clock64() - t0 > 4000000000LL) { atomicOr(err, 1u); break; }
+        if (word_lost(t0, err)) break;
     }
     return __uint_as_float((unsigned) w);
 }
@@ -876,7 +877,7 @@ __device__ __forceinline__ float2 rtake(const unsigned long long* p, unsigned ta
     for (;;) {
         w = *(const volatile unsigned long long*) p;
         if ((unsigned) (w >> 32) == tag) break;
-        if (clock64() - t0 > 4000000000LL) { atomicOr(err, 1u); break; }
+        if (word_lost(t0, err)) break;
     }
     const unsigned lo = (unsigned) w;
     return __half22float2(*reinterpret_cast<const __half2*>(&lo));
@@ -1573,7 +1574,7 @@ __device__ __forceinline__ void rb_wait(const unsigned* flag, unsigned tag, unsi
     if (threadIdx.x == 0) {
         const long long t0 = clock64();
         while (*(const volatile unsigned*) flag != tag)
-            if (clock64() - t0 > 4000000000LL) { atomicOr(err, 1u); break; }
+            if (word_lost(t0, err)) break;
         __threadfence_system();
     }
     __syncthreads();
