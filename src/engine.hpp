@@ -3,6 +3,7 @@
 
 #include <chrono>
 #include <cstdint>
+#include <exception>
 #include <functional>
 #include <memory>
 #include <stdexcept>
@@ -12,6 +13,8 @@
 
 #include "kernels.hpp"
 #include "model.hpp"
+#include "pipe.hpp"
+#include "pipe_sched.hpp"
 
 namespace fnx {
 
@@ -30,9 +33,17 @@ struct CardPool;
 // reading every batched row (1 or unset). Read once; a value it does not know throws
 enum class BatchDrafts { off, lookup, mtp };
 BatchDrafts batch_drafts();
+#if FNX_NANO
+void nano_stage_report();   // FNX_NANO_STAGES=1: the last window's time by stage (nano_engine.cu)
+#endif
+struct PipeRemote;          // ds41 WP5b: the channel between two processes' stages (pipe_remote.hpp)
+struct PfChunk;             // a chunk of a prompt pass (prompt_passes.hpp)
 // FNX_RING_F32: decode's sums between cards as fp32 (true) or fp16 pairs; fp16 pairs by default.
 // Read at each call (an Engine reads it when it is made; the lab's identity records reads it too); not 0 or 1 throws
 bool ring_f32();
+// FNX_RING_DIRECT=1 (0, the default): a window's sums go straight to the cards that need them, not around the ring
+// (sum_direct.hpp). Read at each call like ring_f32
+bool ring_direct();
 // FNX_ROPE_SCALE=S: YaRN over the trained length, so the context can reach trained x S; 0 when it is not set or 1.
 // Read at each call like ring_f32 (the Engine and the lab's identity record); anything else not above 1 throws
 double rope_scale();
@@ -52,6 +63,19 @@ public:
     void ngram_prefetch(const std::vector<int>& tokens) const;
     bool ngram_reads_ahead() const;   // ngram_prefetch reads anything: PleRows::reads_ahead, Flash-Next
     void commit(int n);
+    // verify in two halves, for a lane alone on two pipeline stages: verify_launch starts the window on the first stage,
+    // verify_finish runs it through the later ones and returns what verify does. Between them the draft layer may run
+    // (draft), and ahead(tokens) may start the lane's next window behind it, on a guess: that every row of the window
+    // stands and tokens follow them. commit(n, true) then keeps that window, launched already (verify_finish is next for
+    // it); it needs n to be every row. commit(n) drops it: the later stages never see it, and the lane goes back to after row
+    // n - 1. ahead gives false, and launches nothing, when there is no room for it (a slot, the context, free pages).
+    // can_ahead: this engine runs such windows (two stages and two slots); else verify_launch only keeps the tokens
+    void verify_launch(const std::vector<int>& tokens);
+    bool ahead(const std::vector<int>& tokens);
+    bool ahead_fits(int T) const;   // room for ahead(T tokens) now, no page taken from the experts or another lane for it
+    std::vector<int> verify_finish();
+    void commit(int n, bool keep_ahead);
+    bool can_ahead() const;
     // the last window's head logits, T rows of the whole vocabulary (the cards' slices put together)
     std::vector<float> last_logits(int T) const;
     // the sampler's penalties for top_tokens(): per row, each penalized token once with its count in the row's window
@@ -71,6 +95,9 @@ public:
     // attached it reads the rows too, each paired with the token after it (`after`: the one after the last row)
     void prefill(const std::vector<int>& tokens, int after = -1);
     std::function<void(int)> on_prefill_chunk;   // after each chunk of prefill(): the rows read so far
+    // whether the next on_prefill_chunk calls will run windows (other lanes decoding): with two processes the pass they
+    // follow is then told to the last stage after them, so neither stage waits out the other's pass (null: they will not)
+    std::function<bool()> prefill_windows;
     // images. Token ids at or above IMAGE_TOK are image cells: the caller gives each picture's cells ids made from its
     // hash, so a prefix match tells pictures apart. The PLE n-grams read them as the model's image token
     static constexpr int IMAGE_TOK = 1 << 30;
@@ -96,6 +123,21 @@ public:
     int draft(int T, bool from_main, int src_row, const std::vector<int>& tokens, int pos0, const Penalties::Row* pen = nullptr,
               bool cands = false);
     std::vector<std::pair<float, int>> last_draft_cands;
+    // the same for several lanes in one draft-layer window (FNX_DRAFT_LANES=1, Flash-Next's engine): each lane's rows as
+    // draft()'s, src its first source row in the last batched window (from_main) or in the last call, whose rows are its
+    // asks' one after another. A draft an ask, its candidates with cands: what draft() gives the lane alone
+    struct DraftAsk {
+        int lane = 0, src = 0, pos0 = 0;
+        std::vector<int> tokens;
+        bool pen = false;
+        Penalties::Row row;
+    };
+    struct Drafted {
+        int tok = 0;
+        std::vector<std::pair<float, int>> cands;
+    };
+    std::vector<Drafted> draft_lanes(const std::vector<DraftAsk>& asks, bool from_main, bool cands);
+    static bool drafts_lanes();
     double last_draft_ms = 0.0;       // wall time of the last draft()
     double last_draft_gpu_ms = 0.0;   // its graph's GPU time (the slowest card)
     // lanes: sequences held on the engine at once. Lane 0 exists from the start; add_lane() makes another, its
@@ -127,7 +169,7 @@ public:
     std::function<void(int lane, int pages)> on_pool_short;
     // FNX_ARENA: the K/V pool's top (pages [0, w) are K/V); slots go back to the experts once the pages at the top are
     // free and no lend came in the last hold_s seconds (the top falls to the highest page in use); the slots each card
-    // lends now
+    // lends now, then (two processes) 1 while the last stage's may be lending: arena_reclaim asks it too
     int arena_pages() const { return arena_w_; }
     void arena_reclaim(double hold_s = 30.0);
     void arena_churn();   // FNX_ARENA_CHURN=1: a lend and a give-back before every window (a test)
@@ -146,6 +188,32 @@ public:
     // from the lane's first row). Needs the current lane committed
     std::vector<int> verify_rows(const std::vector<int>& lanes, const std::vector<int>& counts, const std::vector<int>& tokens);
     void commit_rows(const std::vector<int>& keep);
+    // ---- pipeline stages (pipe.hpp, FNX_STAGES; ds41 WP5): a batched window launched and finished apart.
+    // launch_rows puts its rows in as verify_rows does and starts it on the first stage; finish(t) runs it through the
+    // later stages (after what the host put on them since: the draft layer's calls for the window finished before) and
+    // returns each row's greedy token, the rows' logits and head read then staying for top_tokens() and draft() until
+    // the next finish; commit_rows(t, keep) as commit_rows(keep). Windows of distinct lanes may be in flight together,
+    // up to stage_slots() (FNX_STAGE_SLOTS), each finished and committed before its lanes go in another: one lane
+    // group's window runs on a later stage while the next group's runs on the stage before. Without stages launch_rows
+    // runs the whole window (verify_rows) and finish hands its tokens back: one at a time. While a window is in flight
+    // the engine takes no verify, step, prefill, reset, saved state or warm_graphs; use_lane, top_tokens and draft (for
+    // the window finished last, before its slot goes to another launch) are fine
+    using Ticket = unsigned;
+    Ticket launch_rows(const std::vector<int>& lanes, const std::vector<int>& counts, const std::vector<int>& tokens);
+    std::vector<int> finish(Ticket t);
+    void commit_rows(Ticket t, const std::vector<int>& keep);
+    int in_flight() const;   // windows launched and not yet committed
+    // ---- ds41 WP5b: the last stage's process (tools/sfnx_stage.cpp) as it carries out the first's calls: the next
+    // window's hand-off number (its window must be the one the first numbered so), and a prompt read in the first's
+    // chunks (pass by pass, each chunk's rows) with each chunk's rows from the prompt link
+    void pipe_expect(unsigned seq) { expect_seq_ = seq; }
+    // the last of two processes, a prompt read over or stopped (PK_PAGES): the current lane keeps the pages up to its position's,
+    // as in the first, where that is `pages`; another number here, and the two are out of step
+    void pages_told(int pages);
+    std::vector<int> pipe_ready() const { return {ready_pages_, lane_block_pages(), pf_c_, ready_own_}; }   // PK_READY's numbers
+    void prefill_in(const std::vector<int>& tokens, int after, const std::vector<std::vector<int>>& passes);
+    // ---- end ds41 WP5b
+    // ---- end pipeline stages
     // the row counts of each verify_rows() graph held for these lanes in this order (one graph a row total): a window
     // with one of these layouts runs without a capture (last_capture_ms: the cost of one without)
     std::vector<std::vector<int>> held_layouts(const std::vector<int>& lanes) const;
@@ -166,6 +234,10 @@ public:
         bool kv = false;
         std::vector<void*> host;      // per card
         std::vector<size_t> bytes;    // per card
+        // ds41 WP5b: two processes (pipe.hpp FNX_LAYERS): the last stage's copy, kept there under this id until freed
+        uint64_t remote_id = 0;
+        size_t remote_bytes = 0;
+        std::shared_ptr<PipeRemote> remote;
         size_t total() const;
         SeqState() = default;
         SeqState(const SeqState&) = delete;
@@ -173,6 +245,8 @@ public:
         ~SeqState();
     };
     std::shared_ptr<SeqState> save_state(bool kv);
+    void stop_remote();   // served process: acknowledge the last stage's stop before _Exit
+    void check_pair() const;   // two processes: throws when their pair was stopped, or the last stage's is gone (for a caller with nothing to ask)
     // the engine at the state's end: a kv state replaces everything; a checkpoint needs the engine's own K/V to hold
     // the state's tokens already (its history must start with them)
     void load_state(const SeqState& s);
@@ -183,8 +257,12 @@ public:
     double last_embed_ms = 0.0;  // its host embedding (token and PLE rows from the mapping)
     double last_gpu_ms = 0.0;    // its GPU time: the slowest card, from the inputs' upload to the results' download
     double last_card_ms[NCARD] = {};   // each card's (a card that starts first waits at the first ring sum for the others)
-    double last_launch_ms = 0.0; // the host time of its three graph launches
+    double last_launch_ms = 0.0; // the host time of the last window's uploads and graph launches (verify, step, verify_rows)
     double last_capture_ms = 0.0;   // the last verify_rows()'s graph capture (0: its layout's graph was cached)
+    // graph captures since the engine was made (a window or draft call whose size and lanes had no graph held): one
+    // lane's windows (verify), batched windows (step, verify_rows), draft-layer windows, and their host time in all
+    unsigned long long captures_solo = 0, captures_batched = 0, captures_draft = 0;
+    double captures_ms = 0.0;
 
 private:
     Model& m_;
@@ -234,6 +312,7 @@ private:
     int arena_slots_for(int c, int w) const;   // the arena pool's slots card c lends for a top of w pages
     void ensure_pages(int n_pos);   // the current lane's pages cover positions 0 .. n_pos - 1
     void ensure_pages_of(int lane, int n_pos);
+    void trim_pages();                   // the current lane's pages past its position back to the pool
     void release_pages();
     std::vector<CardBuf*> cb_;
     // f(c) for every card at once: cards after 0 on threads of their own (each with its device current), card 0 on the
@@ -241,6 +320,11 @@ private:
     // ~2.3 ms after card 0, which waited at its first ring sum
     std::shared_ptr<CardPool> pool_;
     void on_cards(const std::function<void(int)>& f);
+    // record captures a window's graph on every card, one after another; with FNX_PAR_CAPTURE=1 (Flash-Next's engine) it runs
+    // on a thread a card, its loops over the cards and the enqueue functions' keeping to that thread's own (card_mine)
+    void capture(const std::function<void()>& record);
+    static thread_local int capture_card_;   // -1: every card
+    static bool card_mine(int c) { return capture_card_ < 0 || c == capture_card_; }
     std::vector<int> history_;   // every token so far (the PLE n-grams read the two before)
     std::vector<int> pending_;   // the last verify's tokens, until its commit
     struct Pinned {              // per-window host copies, page-locked
@@ -290,18 +374,118 @@ private:
     std::vector<int> graph_key(const std::vector<int>& lanes) const;   // a window graph's: the lanes, their tables, cache_live()
     // the expert cache can miss: experts in RAM, or an arena lending (with nothing lent every expert is in a slot and
     // the windows skip the plan and copy)
-    bool cache_live() const {
-        const ExpertCache& ec = m_.cards[0].ec;
-        return ec.n_slots && (!arena_cap_ || !ec.arena_full || arena_w_ > arena_base_);
+    bool cache_live() const {   // any card's: with per-card residency card 0 can hold every expert while others miss
+        for (const CardW& w : m_.cards) {
+            const ExpertCache& ec = w.ec;
+            int every = 0;   // the process's experts: a pipeline stage's layers alone have a pool
+            for (int l = 0; l < NL; ++l) every += ec.pool_of[l] >= 0 ? NEXP : 0;
+            if (ec.n_slots && (ec.n_slots != every || arena_w_ > arena_base_)) return true;
+        }
+        return false;
     }
-    void dump_dev(const std::string& name, int layer, const float* p, int T, int n);
+    // card: the one to read p from (a pipeline stage's first card holds its layers' values; 0 without stages)
+    void dump_dev(const std::string& name, int layer, const float* p, int T, int n, int card = 0);
     void enqueue(int T, bool dumps);
     void enqueue_batch(const std::vector<int>& lanes);   // step()'s window: one row per lane
     void enqueue_rows(const std::vector<int>& lanes, const std::vector<int>& counts);   // verify_rows()'s
+    size_t gtab_ = 0;   // the batch_graphs slot (and its lane tables) the batched window being captured uses
     struct RowsWindow {          // verify_rows()'s window until its commit_rows()
         std::vector<int> lanes, counts, tokens;
     } rows_pending_;
+    // ---- pipeline stages (engine_stages.cu, pipe.hpp; ds41 WP5): with stages every window goes through these, the
+    // single-window calls (verify, step, verify_rows) a window launched and finished at once
+    enum StageKind { SW_VERIFY, SW_STEP, SW_ROWS };
+    struct StageWin {                          // a window from its launch to its commit
+        Ticket id = 0;                         // 0: the slot is free
+        StageKind kind = SW_ROWS;
+        int slot = 0;
+        std::vector<int> lanes, counts, tokens;
+        size_t gi = 0;                         // its graph's place (win_graphs for a verify, batch_graphs else)
+        int ctl[2] = {0, 0};                   // [0] its position (a verify's), [1] its ring tag
+        std::vector<int> lane_ctl, row_pos;    // its uploads: each lane's position and tag, each row's position
+        unsigned seq = 0;                      // its hand-off number
+        uint64_t cmd = 0;                      // ds41 WP5b: its command to the last stage's process (0: not posted yet)
+        std::exception_ptr late_err;           // a verify's n-gram rows failed after its launch: rethrown at its finish
+        std::vector<int> before;               // ahead: the rows of the window it is a guess behind (not in the history yet)
+        int pieces = 1, piece = 0, passed = 0; // its graph's pieces: in all, launched, and seen through by the host (stage_idle)
+        bool finished = false;
+        std::vector<int> out;                  // each row's greedy token, once finished
+        std::chrono::steady_clock::time_point t0;
+        double embed_ms = 0, capture_ms = 0, launch_ms = 0;
+    };
+    struct SlotHost {                          // a slot's page-locked inputs and results
+        float* R0 = nullptr;                   // its rows' embeddings, MAXT rows of ROW_W
+        float* ple = nullptr;                  // and their PLE rows (Flash-Next's): the window before may not have uploaded its own yet
+        float* late = nullptr;                 // FNX_NGRAM=disk: a verify's, read after its launch (Pinned::ngram_late, ngram_flag)
+        unsigned* late_flag = nullptr;
+        bool dropped = false;                  // its last window was a guess let go: the cards may still read these
+        int* ctl = nullptr;                    // [2]
+        int* seq = nullptr;                    // its hand-off number
+        float* bv = nullptr;                   // [NCARD][MAXT] each row's best logit and token on each card
+        int* bi = nullptr;
+        unsigned* err = nullptr;               // [NCARD] each card's error word
+        std::vector<cudaEvent_t> piece_ev;     // the first card's, after each piece of a window's graph
+        void* seal_jobs = nullptr;             // stage_seal's copies, a card after another
+        std::vector<void*> seal_dev;           // [NCARD]: on the cards
+        std::vector<cudaEvent_t> seal_ev;      // [NCARD]: read up there
+    };
+    std::unique_ptr<PipeSched> sched_;         // tickets, their lanes and slots (null without stages)
+    std::vector<StageWin> wins_;               // [stage_slots()]: the window in each slot
+    std::vector<SlotHost> slot_host_;          // [stage_slots()]
+    std::vector<PipeLink> links_;              // [stage s to s + 1]: windows' rows
+    std::vector<PipeLink> pf_links_;           // the same for prompt chunks (the model's prompt path fills it)
+    unsigned pipe_seq_ = 0;                    // hand-off numbers, from 1 (a prompt chunk takes one too)
+    int out_slot_ = 0;                         // the slot whose outputs top_tokens and draft read: the window finished last
+    int cut_every_ = 0;                        // a verify's graph is captured in pieces of so many layers (0: whole):
+    std::function<void()> capture_cut_;        // enqueue calls this between two of them, while one is captured
+    int cap_slot_ = 0;                         // the slot of the window being enqueued: its outputs, its link slot
+    unsigned cap_seq_ = 0;                     // a prompt chunk's hand-off number (by value); 0: a window's (the card's pipe_seq)
+    Ticket sync_rows_ = 0;                     // verify_rows' window, until its commit_rows
+    Ticket sync_verify_ = 0;                   // verify's window, until its commit
+    std::vector<int> launched_;                // verify_launch's tokens, without stages
+    Ticket solo_t_ = 0, solo_n_ = 0;           // without stages: launch_rows' window (verify_rows run whole), tickets made
+    bool solo_done_ = false;
+    std::vector<int> solo_out_;
+    void stages_init();                        // the scheduler, links and slots' host buffers (the model's Engine ctor)
+    void stage_select(int slot);               // every card's window outputs pointed at slot's (the model's card_slot)
+    // on: the window the new one is a guess behind (ahead)
+    StageWin& stage_launch(StageKind kind, const std::vector<int>& lanes, const std::vector<int>& counts, const std::vector<int>& tokens,
+                           StageWin* on = nullptr);
+    void stage_seal(const StageWin& w);        // the lane's state as w leaves it into w's slot, as its last row's snapshot
+    void stage_let_go(int slot);               // the guess dropped in the slot, if one was, seen through on every card: its last pieces run on
+    void stage_inputs(int slot);               // the model's page-locked inputs (h_) are slot's
+    int stage_token(const StageWin& w, int q) const;   // the token at position q as a verify's window w reads it
+    void stage_part(StageWin& w, int s);       // stage s's part of w on its cards: uploads, graph launch, downloads
+    // a guess's graph goes to its cards piece by piece, one waiting behind the one that runs, so that little of it is left
+    // to run once it is dropped: stage_push launches up to piece `to` (and, after the last, the downloads), stage_idle
+    // the next ones as they come due while the host waits for the last stage, stage_pieces a card's
+    void stage_push(StageWin& w, int to);
+    void stage_idle();
+    void stage_pieces(StageWin& w, int c, int from, int to);
+    std::vector<int> stage_finish(StageWin& w);   // its later stages' parts (and earlier windows' due), wait, its tokens
+    void stage_drain();                        // every window's parts enqueued and done: every card idle (a ring clear)
+    void stage_commit(StageWin& w, const std::vector<int>& keep);   // a rows window's commit (commit_rows' copies) and its release
+    StageWin& stage_win(Ticket t);
+    bool stage_busy() const { return sched_ && sched_->in_flight() > 0; }
+    // ---- ds41 WP5b: two processes (pipe.hpp FNX_LAYERS, pipe_remote.hpp): the channel, the window number the last
+    // stage's worker expects next, the first's calls carried to the last (remote_post)
+    std::shared_ptr<PipeRemote> remote_;
+    unsigned expect_seq_ = 0;
+    void remote_open();                         // the file made (first) or taken over (last), the links, hello / ready
+    void remote_ready(int cap, int own);        // the first waits for the last's engine; the lanes' pages each can hold
+    int lanes_param_ = 1;                       // the Engine's lanes argument (the last's engine is made with the same)
+    int ready_pages_ = 0, ready_own_ = 0;       // the last's engine: the lanes' pages its pool can hold, and before it lends (PK_READY)
+    int last_own_ = 0;                          // the first: the last's ready_own_
+    bool last_lent_ = false;                    // and whether it may have experts lent (last_lends), since when at the latest
+    std::chrono::steady_clock::time_point last_lend_{};
+    bool last_lends(bool grew);
+    int pf_pass() const;                        // the prompt path's chunks a pass, at most (prefill.cu; its link's size)
+    void remote_post(uint32_t kind, const std::vector<int>& words = {});
+    bool mtp_here() const { return mtp_ && !remote_next(); }   // the draft layer's cards and state are this process's
+    // ---- end ds41 WP5b
+    // ---- end pipeline stages
     void mtp_enqueue(int T);
+    void mtp_enqueue_lanes(int c, const std::vector<DraftAsk>& asks);   // one card's part of draft_lanes
     const Mtp* mtp_ = nullptr;
     std::vector<Pf*> pf_;
     // the prompt path's rows per chunk (FNX_PF_ROWS, a multiple of MAXT up to 8192, default 4096: prompts over 1k tokens
@@ -316,16 +500,13 @@ private:
     // experts not in a slot are copied into VRAM once per pass); a chunk's rows are embedded in its pinned set already.
     // `between` runs on the host while the cards work
     static constexpr int PF_PASS = 8, PF_SETS = 2 * PF_PASS;
-    struct PfChunk {
-        std::vector<int> tokens;
-        int after, set;
-    };
     void prefill_pass(const std::vector<PfChunk>& chunks, bool staging, const std::function<void()>& between);
     float* pf_emb_[PF_SETS] = {};   // pinned, a set per chunk of two passes: its token embeddings and PLE rows (PF_C rows of N), (position, tag)s
     float* pf_ple_[PF_SETS] = {};
     int* pf_ctl_[PF_SETS] = {};
     float* pf_after_[PF_SETS] = {};   // pinned: the embedding of the token after a chunk's last row (the draft layer's)
     void prefill_draft(int C, int set);
+    bool prefill_tell_late() const;   // two processes: this pass goes to the last after its progress calls
     // draft(), from per-card source rows (T rows of D on each card)
     int draft_rows(const std::vector<const float*>& src, int T, const std::vector<int>& tokens, int pos0,
                    const Penalties::Row* pen = nullptr, bool cands = false);
@@ -337,11 +518,22 @@ private:
     void attention(int T, CardBuf& b, const CardW& w, const LayerW& L, uint16_t* kc, uint16_t* vc, const int* ctl,
                    uint16_t* qsa_ring, uint16_t* qsa_pooled, int call);
     void ffn_half(int T, int call, CardBuf& b, const CardW& w, const LayerW& L, float* R, const int* ctl);
-#if FNX_27B
-    // the 27B's window (s27_engine.cu): the layers and head over T rows, one sequence's or a batched window's (lanes),
-    // with the recurrent core each kind runs
+#if FNX_27B || FNX_NANO
+    // the 27B's window (s27_engine.cu) and Nano's (nano_engine.cu): the layers and head over T rows, one sequence's or a
+    // batched window's (lanes), with the recurrent core each kind runs
     using GdnFn = std::function<void(CardBuf&, const CardW&, const LayerW&, int)>;
     void enqueue_layers(int T, bool lanes, const GdnFn& gdn, bool dumps);
+#endif
+#if FNX_NANO
+    // TA rows on cb_ (a window, or a prompt chunk); with TB, a second prompt chunk of TB rows on the twins (cbh_).
+    // Pipeline stages (pipe.hpp): the parts of stages [s_from, s_to) only (a prompt chunk's stage by stage)
+    void nano_layers(int TA, int TB, bool lanes, const GdnFn& gdn, bool dumps, bool head, int s_from = 0, int s_to = PIPE_MAX_STAGES);
+    // nano_prefill.cu: a prompt pass at pos_, committed: one chunk of up to NANO_PFR rows, or two (b non-empty) whose
+    // sums cross the cards while the other computes
+    void nano_prompt_pass(const std::vector<int>& a, const std::vector<int>& b);
+    // nano_prefill.cu, with pipeline stages: the prompt in chunks of NANO_PFR rows, each stage on its own chunk
+    void nano_prompt_staged(const std::vector<int>& tokens, int after);
+    std::vector<CardBuf*> cbh_;   // each card's twin buffers for a pass's second chunk
 #endif
 };
 

@@ -111,28 +111,102 @@ int BatchDecoder::draft_one(BatchLane& L, int T, bool from_main, int src_row, co
     return d;
 }
 
-std::vector<BatchDecoder::Emitted> BatchDecoder::window(const std::vector<BatchLane*>& lanes, const std::vector<int>& limit,
-                                                        const std::function<void(int, int)>& emit) {
-    const auto t0 = std::chrono::steady_clock::now();
+void BatchDecoder::open(BatchLane& L, const std::vector<int>& rows, int p0) {
+    if (mode_ != BatchDrafts::mtp || rows.empty()) return;
+    if (!L.drafts.empty() || L.ctx.empty()) throw std::runtime_error("batch decoder: open a lane just started");
+    std::vector<int> next(rows.begin() + 1, rows.end());   // the token after each row
+    next.push_back(L.ctx.back());
+    std::vector<int> pen_seq;
+    if (pen_drafts_ && penalizes(L.s)) pen_seq = tail(L.ctx, L.s.pen_last_n);
+    const int was = e_.lane();
+    e_.use_lane(L.lane);
+    Dist q;
+    const int d = draft_one(L, (int) rows.size(), true, 0, next, p0, pen_seq, q);
+    e_.use_lane(was);
+    L.drafts = {d};
+    L.qs = {std::move(q)};
+    L.chain = true;
+    ++L.chains;
+}
+
+void BatchDecoder::read(int lane, const std::vector<int>& rows, int p0, int next) {
+    if (mode_ != BatchDrafts::mtp || rows.empty()) return;
+    std::vector<int> after(rows.begin() + 1, rows.end());
+    after.push_back(next);
+    const int was = e_.lane();
+    e_.use_lane(lane);
+    (void) e_.draft((int) rows.size(), true, 0, after, p0);
+    e_.use_lane(was);
+}
+
+// the window's rows from its lanes as they stand (window, launch); limit: each lane's room (window's; null: launch's,
+// checked when it settles)
+void BatchDecoder::prepare(const std::vector<BatchLane*>& lanes, const std::vector<int>* limit, Pending& p) const {
     const int n = (int) lanes.size();
-    if (n < 1 || (int) limit.size() != n) throw std::runtime_error("batch decoder: one lane or more, a limit each");
-    std::vector<int> ids, counts, rows, r0;
+    if (n < 1 || (limit && (int) limit->size() != n)) throw std::runtime_error("batch decoder: one lane or more, a limit each");
+    p.lanes = lanes;
     for (int i = 0; i < n; ++i) {
         const BatchLane& L = *lanes[(size_t) i];
-        if (L.ctx.empty() || limit[(size_t) i] < 1) throw std::runtime_error("batch decoder: a lane without its next token or room for one");
+        if (L.ctx.empty() || (limit && (*limit)[(size_t) i] < 1)) throw std::runtime_error("batch decoder: a lane without its next token or room for one");
         if (L.qs.size() != L.drafts.size()) throw std::runtime_error("batch decoder: a lane's drafts without their distributions");
-        ids.push_back(L.lane);
-        counts.push_back(L.rows());
-        r0.push_back((int) rows.size());
-        rows.push_back(L.ctx.back());
-        rows.insert(rows.end(), L.drafts.begin(), L.drafts.end());
+        p.ids.push_back(L.lane);
+        p.counts.push_back(L.rows());
+        p.r0.push_back((int) p.rows.size());
+        p.rows.push_back(L.ctx.back());
+        p.rows.insert(p.rows.end(), L.drafts.begin(), L.drafts.end());
     }
-    const int T = (int) rows.size();
+}
+
+std::vector<BatchDecoder::Emitted> BatchDecoder::window(const std::vector<BatchLane*>& lanes, const std::vector<int>& limit,
+                                                        const std::function<void(int, int)>& emit) {
+    Pending p;
+    p.t0 = std::chrono::steady_clock::now();
+    prepare(lanes, &limit, p);
+    const int T = (int) p.rows.size();
     const auto tv = std::chrono::steady_clock::now();
-    const std::vector<int> o = e_.verify_rows(ids, counts, rows);
+    const std::vector<int> o = e_.verify_rows(p.ids, p.counts, p.rows);
     last_verify_ms = ms_since(tv);
     last_rows = T;
     if (e_.last_capture_ms > 0.0) capture_ms_ = 0.8 * capture_ms_ + 0.2 * e_.last_capture_ms;
+    return settle_rows(p, o, limit, emit, [&](const std::vector<int>& keep) { e_.commit_rows(keep); });
+}
+
+// ---- pipeline stages (ds41 WP5): a window launched and settled apart (Engine::launch_rows / finish / commit_rows)
+BatchDecoder::Pending BatchDecoder::launch(const std::vector<BatchLane*>& lanes) {
+    Pending p;
+    p.t0 = std::chrono::steady_clock::now();
+    prepare(lanes, nullptr, p);
+    p.t = e_.launch_rows(p.ids, p.counts, p.rows);
+    return p;
+}
+
+std::vector<BatchDecoder::Emitted> BatchDecoder::settle(Pending& p, const std::vector<int>& limit, const std::function<void(int, int)>& emit) {
+    if (!p.t) throw std::runtime_error("batch decoder: settle a window launch() made");
+    if (limit.size() != p.lanes.size()) throw std::runtime_error("batch decoder: a limit each lane");
+    for (int x : limit)
+        if (x < 1) throw std::runtime_error("batch decoder: a lane without room for a token");
+    const auto tv = std::chrono::steady_clock::now();
+    const std::vector<int> o = e_.finish(p.t);
+    last_verify_ms = ms_since(tv);   // the wait for its results
+    last_rows = (int) p.rows.size();
+    if (e_.last_capture_ms > 0.0) capture_ms_ = 0.8 * capture_ms_ + 0.2 * e_.last_capture_ms;
+    const Engine::Ticket t = p.t;
+    p.t = 0;
+    return settle_rows(p, o, limit, emit, [&](const std::vector<int>& keep) { e_.commit_rows(t, keep); });
+}
+// ---- end pipeline stages
+
+// after the window ran (each row's greedy token o): each lane's tokens accepted and emitted, the rows kept committed
+// (commit), the drafts for the lanes still going (window's text from here on, unchanged)
+std::vector<BatchDecoder::Emitted> BatchDecoder::settle_rows(const Pending& pw, const std::vector<int>& o, const std::vector<int>& limit,
+                                                             const std::function<void(int, int)>& emit,
+                                                             const std::function<void(const std::vector<int>&)>& commit) {
+    const std::vector<BatchLane*>& lanes = pw.lanes;
+    const std::vector<int>& counts = pw.counts;
+    const std::vector<int>& rows = pw.rows;
+    const std::vector<int>& r0 = pw.r0;
+    const auto t0 = pw.t0;
+    const int n = (int) lanes.size(), T = (int) rows.size();
     bool sample = false, pen = false;
     for (const BatchLane* L : lanes) {
         sample = sample || L->s.temperature > 0.f;
@@ -239,11 +313,18 @@ std::vector<BatchDecoder::Emitted> BatchDecoder::window(const std::vector<BatchL
         L.chain = false;
         if (!out[(size_t) i].eos && used < limit[(size_t) i]) going.push_back(i);
     }
-    e_.commit_rows(keep);
+    commit(keep);
     const int was = e_.lane();
     const auto td = std::chrono::steady_clock::now();
     last_calls = 0;
     draft_next(lanes, going, r0, got);
+    if (mode_ == BatchDrafts::mtp && reads_last_rows())   // the replies that ended here: their last rows too (Session::generate)
+        for (int i = 0; i < n; ++i) {
+            if (std::find(going.begin(), going.end(), i) != going.end()) continue;
+            e_.use_lane(lanes[(size_t) i]->lane);
+            (void) e_.draft(keep[(size_t) i], true, r0[(size_t) i], got[(size_t) i], e_.pos() - keep[(size_t) i]);
+            ++last_calls;
+        }
     last_draft_ms = ms_since(td);
     e_.use_lane(was);
     last_ms = ms_since(t0);
@@ -266,7 +347,11 @@ void BatchDecoder::draft_next(const std::vector<BatchLane*>& lanes, const std::v
         // (taking a page here could find the pool empty; the next window's own pages come before it runs). Either way
         // the window's rows take positions pos .. pos + drafts, inside the context (as Session::generate clamps them)
         const int pos = e_.lane_pos(L.lane), ctx_room = std::max(0, e_.max_ctx() - pos - 1);
-        chain_room[g] = std::min({K_, e_.lane_pages(L.lane) * KVP_POS - pos, ctx_room});
+        const int page_room = e_.lane_pages(L.lane) * KVP_POS - pos;
+        if (page_room < 0)
+            throw std::logic_error("batch: lane " + std::to_string(L.lane) + " at position " + std::to_string(pos) + " holds " +
+                                   std::to_string(e_.lane_pages(L.lane)) + " pages of " + std::to_string(KVP_POS) + " positions");
+        chain_room[g] = std::min({K_, page_room, ctx_room});
         RowOffer& of = offers[g];
         if (!look[g].empty() || !mtp) {
             of.avail = std::min({(int) look[g].size(), MAXT - 1, ctx_room});
@@ -279,7 +364,11 @@ void BatchDecoder::draft_next(const std::vector<BatchLane*>& lanes, const std::v
         }
     }
     const int ng = (int) going.size();
-    const double base = cost_.round_ms + cost_.rows_ms(ng) + (mtp ? cost_.call_ms * ng : 0.0);
+    // together, the lanes' draft calls are one a position of the longest chain: a lane's draft costs its share of one
+    const bool together = mtp && ng > 1 && Engine::drafts_lanes();
+    RowCost cost = cost_;
+    if (together) cost.chain_ms /= ng;
+    const double base = cost_.round_ms + cost_.rows_ms(ng) + (mtp ? cost_.call_ms * (together ? 1 : ng) : 0.0);
     std::vector<int> plan;
     if (fixed_ >= 0) {
         for (const RowOffer& of : offers) plan.push_back(std::min(fixed_, of.avail));
@@ -287,11 +376,11 @@ void BatchDecoder::draft_next(const std::vector<BatchLane*>& lanes, const std::v
         std::vector<int> ids;
         for (int i : going) ids.push_back(lanes[(size_t) i]->lane);
         const std::vector<std::vector<int>> held = e_.held_layouts(ids);
-        plan = choose_rows(offers, MAXT, base, cost_, held, capture_ms_ / horizon_);
+        plan = choose_rows(offers, MAXT, base, cost, held, capture_ms_ / horizon_);
         // what the plan would be with captures free: the same one blocked by the capture's charge SWITCH_AFTER windows
         // in a row is a lasting preference (the first windows' priors can hold a layout that never pays), so it goes in
         // and the capture is paid once
-        const std::vector<int> free_plan = choose_rows(offers, MAXT, base, cost_, held, 0.0);
+        const std::vector<int> free_plan = choose_rows(offers, MAXT, base, cost, held, 0.0);
         if (free_plan != plan) {
             blocked_streak_ = free_plan == blocked_ ? blocked_streak_ + 1 : 1;
             blocked_ = free_plan;
@@ -316,6 +405,7 @@ void BatchDecoder::draft_next(const std::vector<BatchLane*>& lanes, const std::v
         }
         std::fprintf(stderr, "%s\n", s.c_str());
     }
+    if (together) return draft_together(lanes, going, r0, got, look, chain_room, plan);
     for (size_t g = 0; g < going.size(); ++g) {
         const int i = going[g];
         BatchLane& L = *lanes[(size_t) i];
@@ -355,6 +445,89 @@ void BatchDecoder::draft_next(const std::vector<BatchLane*>& lanes, const std::v
             Dist q;
             L.drafts.push_back(draft_one(L, 1, false, j == 1 ? used - 1 : 0, {L.drafts.back()}, p + used - 1 + j, pen_seq, q));
             L.qs.push_back(std::move(q));
+        }
+    }
+}
+
+// as the loop above lane by lane: the same calls' rows, the lane's own draws in the same order, so the same drafts
+void BatchDecoder::draft_together(const std::vector<BatchLane*>& lanes, const std::vector<int>& going, const std::vector<int>& r0,
+                                  const std::vector<std::vector<int>>& got, const std::vector<std::vector<int>>& look,
+                                  const std::vector<int>& chain_room, const std::vector<int>& plan) {
+    struct Chain {
+        BatchLane* L;
+        int k = 0, src = 0, pos = 0;   // its drafts in all; the row its next one goes on from, and that one's cell
+        std::vector<int> pen_seq;
+    };
+    std::vector<Chain> at(going.size());
+    bool any_samp = false;
+    auto samples = [&](const BatchLane& L) { return samp_drafts_ && L.s.temperature > 0.f; };
+    auto ask = [&](Chain& c, std::vector<int> toks, int src, int pos0) {
+        Engine::DraftAsk a;
+        a.lane = c.L->lane, a.src = src, a.pos0 = pos0, a.tokens = std::move(toks);
+        if ((a.pen = pen_drafts_ && penalizes(c.L->s))) a.row = penalty_row(c.pen_seq, c.L->s);
+        return a;
+    };
+    auto take = [&](BatchLane& L, const Engine::Drafted& d, Dist& q) {
+        q = Dist{};
+        if (!samples(L)) return d.tok;
+        std::uniform_real_distribution<double> unif(0.0, 1.0);
+        q = make_dist(d.cands, L.s);
+        return draw(q, unif(L.rng));
+    };
+    std::vector<Engine::DraftAsk> asks;
+    for (size_t g = 0; g < going.size(); ++g) {
+        const int i = going[g], used = (int) got[(size_t) i].size();
+        Chain& c = at[g];
+        c.L = lanes[(size_t) i];
+        c.pos = e_.lane_pos(c.L->lane) - used;   // the lane's position before the window
+        any_samp = any_samp || samples(*c.L);
+        if (pen_drafts_ && penalizes(c.L->s)) c.pen_seq = tail(c.L->ctx, c.L->s.pen_last_n);
+        asks.push_back(ask(c, got[(size_t) i], r0[(size_t) i], c.pos));
+    }
+    std::vector<Engine::Drafted> r = e_.draft_lanes(asks, true, any_samp);
+    ++last_calls;
+    int row = 0;
+    for (size_t g = 0; g < going.size(); ++g) {
+        Chain& c = at[g];
+        BatchLane& L = *c.L;
+        const int used = (int) got[(size_t) going[g]].size(), d = plan[g];
+        row += used;
+        c.src = row - 1;
+        c.pos += used;   // its first chain draft's cell
+        Dist q1;
+        const int d1 = take(L, r[g], q1);
+        if (d == 0) L.shadow = d1, L.shadow_q = q1;
+        if (!look[g].empty() && look[g][0] == d1) {   // the lookup stands behind the draft layer's d1, as alone
+            L.drafts.assign(look[g].begin(), look[g].begin() + d);
+            L.qs.assign((size_t) d, Dist{});
+            if (d > 0) L.qs[0] = std::move(q1);
+            continue;
+        }
+        c.k = std::min(d, chain_room[g]);
+        if (c.k == 0) continue;
+        ++L.chains;
+        L.chain = true;
+        L.drafts = {d1};
+        L.qs.clear();
+        L.qs.push_back(std::move(q1));
+    }
+    for (int j = 1;; ++j) {
+        std::vector<Chain*> on;
+        for (Chain& c : at)
+            if (j < c.k) on.push_back(&c);
+        if (on.empty()) return;
+        asks.clear();
+        for (Chain* c : on) {
+            if (pen_drafts_ && penalizes(c->L->s)) c->pen_seq.push_back(c->L->drafts.back());
+            asks.push_back(ask(*c, {c->L->drafts.back()}, c->src, c->pos - 1 + j));
+        }
+        r = e_.draft_lanes(asks, false, any_samp);
+        ++last_calls;
+        for (size_t n = 0; n < on.size(); ++n) {
+            Dist q;
+            on[n]->L->drafts.push_back(take(*on[n]->L, r[n], q));
+            on[n]->L->qs.push_back(std::move(q));
+            on[n]->src = (int) n;
         }
     }
 }

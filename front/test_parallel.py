@@ -60,6 +60,8 @@ active = {}          # slot -> [tokens left, max_new, produced]
 stopped = set()      # BSTOPped slots: they end "cancel"
 fired = set()
 def window():        # one batch window: every active slot one token
+    if len(active) >= 2 and all(produced > 2 for _, _, produced in active.values()):
+        hush("window")
     if fail and len(active) >= 2:     # as the engine: the reason on stdout, then exit code 1
         print("ERR verify batch: layer 34 never rang (graph finished)", flush=True)
         sys.exit(1)
@@ -80,6 +82,14 @@ PPK = int(args[args.index("--pp-every") + 1]) if "--pp-every" in args else 1
 REUSE = "--reuse" in args     # DONE's reused field as the engine gives it: a continued prompt is all held but its last
 def reused(ids):              # token (the request's own output included), a fresh one the first 3 tokens
     return 0 if not REUSE else len(ids) - 1 if continued(ids)[1] else 3
+def opt(name, default):
+    return args[args.index(name) + 1] if name in args else default
+PACE = float(opt("--pace", STEP / 2))         # a prompt chunk's time
+def hush(at):                 # --hush read|window: silent there once in all its starts (--mark FILE: whether it was), as one
+    import os                 # stuck inside a CUDA call: no line, deaf to every command
+    if opt("--hush", None) == at and not os.path.exists(opt("--mark", "")):
+        open(opt("--mark", ""), "w").close()
+        time.sleep(1e6)
 while True:
     try:
         line = lines.get(timeout=STEP if active else None)
@@ -118,10 +128,11 @@ while True:
         # the prompt read: CH tokens a chunk, a PP line each; a BYIELD <s> gives way at a chunk boundary
         given = None
         for q in range(CH, len(ids) - 1, CH):
-            time.sleep(STEP / 2)
+            time.sleep(PACE)
             if (q // CH) % PPK:   # --pp-every K: a PP line and a boundary every K chunks
                 continue
             print(f"PP {q} {len(ids)} 1 1", flush=True)
+            hush("read")
             held = []
             while True:
                 try:
@@ -243,6 +254,37 @@ class PickSlot(unittest.TestCase):
         # the whole held stream continued is still the longer match
         e.slot_held = [held_a, held_b + [T, 1, 2]]
         self.assertEqual(e.pick_slot(held_b + [T, 1, 2, 3, 4]), 1)
+
+    def test_give_way_by_tokens_to_read(self):
+        # giveway_new_tokens (#656 by new tokens): a returning conversation whose slot holds all but its new turn
+        # registers the turn, not the conversation; off, its whole length, as before
+        T = StrataEngine.TURN_ID
+        conv = list(range(10_000, 160_000))                    # a 150k-token conversation held in slot 1
+        e = self.engine(3)
+        e.slot_cv = threading.Condition()                      # (a batch engine's, made at its start)
+        e.slot_held = [[], conv + [T, 7, 8], list(range(500))]
+        returning = conv + [T, 7, 8] + list(range(1, 101))     # its next turn: 100 new tokens
+        cold = list(range(200_000, 375_000))                   # a 175k-token prompt no slot holds
+        self.assertEqual(e._wait_len(returning), len(returning))   # off: lengths
+        self.assertEqual(e._read_left(cold, (100_000, len(cold))), len(cold))
+        e.giveway_new = True
+        self.assertEqual(e._wait_len(returning), 100)
+        self.assertEqual(e._wait_len(cold), len(cold))         # nothing held: all of it
+        self.assertEqual(e._wait_len([5]), 1)                  # never 0
+        e.slot_busy[1] = True                                  # its slot busy now: still what it would find there
+        self.assertEqual(e._wait_len(returning), 100)
+        # the reader: what is left of its read by its own last PP line; another read's line, or none: its length
+        self.assertEqual(e._read_left(cold, (100_000, len(cold))), 75_000)
+        self.assertEqual(e._read_left(cold, (100_000, 99_999)), len(cold))
+        self.assertEqual(e._read_left(cold, None), len(cold))
+        # the decision: the returning turn (100) is under half of the cold read's rest (75k); by lengths it was not
+        e.wait_lens = [[e._wait_len(returning)]]
+        self.assertTrue(e._shorter_waiting(e._read_left(cold, (100_000, len(cold)))))
+        e.wait_lens = [[len(returning)]]
+        self.assertFalse(e._shorter_waiting(len(cold)))
+        # nor does a read nearly done give way to a turn that would cost more than the rest
+        e.wait_lens = [[100]]
+        self.assertFalse(e._shorter_waiting(e._read_left(cold, (len(cold) - 150, len(cold)))))
 
     def test_slots_view(self):
         e = self.engine(2)

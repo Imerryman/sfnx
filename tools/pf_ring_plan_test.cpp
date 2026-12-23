@@ -5,7 +5,11 @@
 //      the two buffer sets and the sequence-numbered flags the streams use, in many random interleavings: every sum's
 //      parts hold every card's addend once, nothing is read on a card before the flag that covers it for that sum, no
 //      slot is written twice in a sum or over a previous sum's contents before they were read, no deadlock, and no
-//      more flags than PF_RING_STEPS holds.
+//      more flags than PF_RING_STEPS holds;
+//   3. pipeline stages (src/pipe.hpp, ds41 WP5): a stage's ring is its own cards (4 and 2 on the box's six), its plan
+//      pf_ring_plan(n, the card's place in the stage) and its flags laid out as the build's ring's (pf_ring_run indexes
+//      set * pf_ring_steps(NCARD) + step): every stage size this build can have runs as in 2, in that layout, and the
+//      FNX_STAGES tables of the box (4+2 on six cards, 2+2 on four, 1+1 on two) give each stage's cards their places.
 // Exit 0 when all pass; each failure printed.
 #include <cstdio>
 #include <random>
@@ -14,6 +18,7 @@
 
 #include "../src/model.hpp"   // card_split.hpp: the supported counts
 #include "../src/pf_ring_plan.hpp"
+#include "../src/pipe.hpp"    // the stage table (ds41 WP5)
 
 using fnx::PfRingOp;
 using K = PfRingOp::Kind;
@@ -64,12 +69,19 @@ struct Slot {
 // set seq & 1, a signal writes seq into the flag (cuStreamWriteValue32) and a wait passes once the flag is >= seq
 // (CU_STREAM_WAIT_VALUE_GEQ). Each card's steps are one stream (in order); the cards interleave as the random order
 // picks, so a card may run sums ahead of a slower one as far as the flags let it. Returns false after a failure.
-static bool simulate(int n, int sums, unsigned seed) {
-    const std::string tag = std::to_string(n) + " cards, order " + std::to_string(seed) + ": ";
+// stride: the flags a set takes in memory (a stage's ring keeps the build's layout); 0: the ring's own count
+static bool simulate(int n, int sums, unsigned seed, int stride = 0) {
+    const std::string tag = std::to_string(n) + " cards" + (stride ? " in a " + std::to_string(stride) + "-flag layout" : std::string()) +
+                            ", order " + std::to_string(seed) + ": ";
     const unsigned all = (1u << n) - 1;
     std::vector<std::vector<PfRingOp>> plan(n);
     for (int g = 0; g < n; ++g) plan[g] = fnx::pf_ring_plan(n, g);
-    const int steps = fnx::pf_ring_steps(n);
+    const int own = fnx::pf_ring_steps(n);
+    if (stride && own > stride) {
+        fail(tag + "the ring's " + std::to_string(own) + " flags do not fit the layout's " + std::to_string(stride));
+        return false;
+    }
+    const int steps = stride ? stride : own;
     struct Copied {
         bool ag;
         int i;
@@ -111,7 +123,7 @@ static bool simulate(int n, int sums, unsigned seed) {
             left = true;
             const PfRingOp& o = plan[g][c.pc];
             if (o.k == K::WAIT) {
-                if (o.step < 0 || o.step >= steps) { fail(tag + "a flag past PF_RING_STEPS"); return false; }
+                if (o.step < 0 || o.step >= own) { fail(tag + "a flag past PF_RING_STEPS"); return false; }
                 if (c.flag[(size_t) ((c.seq & 1) * steps + o.step)] < c.seq) continue;
             }
             ready.push_back(g);
@@ -168,7 +180,7 @@ static bool simulate(int n, int sums, unsigned seed) {
             ag(nx, o.part) = s;
             c.pending.push_back({true, o.part});
         } else if (o.k == K::SIGNAL) {
-            if (o.step < 0 || o.step >= steps) { fail(at + "a flag past PF_RING_STEPS"); return false; }
+            if (o.step < 0 || o.step >= own) { fail(at + "a flag past PF_RING_STEPS"); return false; }
             nx.flag[(size_t) (set * steps + o.step)] = c.seq;
             for (const Copied& p : c.pending) (p.ag ? ag(nx, p.i) : in(nx, p.i)).step = o.step;
             c.pending.clear();
@@ -214,12 +226,41 @@ int main() {
                 if (!simulate(n, SUMS, seed)) break;
             ++counts;
         }
+    // pipeline stages: every stage size this build can have (2 to NCARD; a stage of one card has no ring), in the build's
+    // flag layout, and the box's stage tables giving each card its stage, its place and the next card of its ring
+    const int stride = fnx::pf_ring_steps(fnx::NCARD);
+    int stage_sizes = 0;
+    for (int n = 2; n <= fnx::NCARD; ++n) {
+        for (unsigned seed = 0; seed < ORDERS / 5; ++seed)
+            if (!simulate(n, SUMS, seed, stride)) break;
+        ++stage_sizes;
+    }
+    struct Box {
+        int ncard;
+        const char* spec;
+        std::vector<int> nc, pos, next;
+    };
+    const std::vector<Box> boxes = {{6, "0-3:0-30,4-5:30-40", {4, 4, 4, 4, 2, 2}, {0, 1, 2, 3, 0, 1}, {1, 2, 3, 0, 5, 4}},
+                                    {4, "0-1:0-20,2-3:20-40", {2, 2, 2, 2}, {0, 1, 0, 1}, {1, 0, 3, 2}},
+                                    {2, "0:0-20,1:20-40", {1, 1}, {0, 0}, {0, 1}}};
+    for (const Box& b : boxes) {
+        const fnx::StageTable t = fnx::parse_stages(b.spec, b.ncard, 40);
+        for (int c = 0; c < b.ncard; ++c) {
+            const fnx::Stage& s = t.of_card(c);
+            const int pos = c - s.c0, next = s.c0 + (pos + 1) % s.nc;
+            if (s.nc != b.nc[(size_t) c] || pos != b.pos[(size_t) c] || next != b.next[(size_t) c])
+                fail(std::string(b.spec) + ": card " + std::to_string(c) + " is " + std::to_string(pos) + " of " + std::to_string(s.nc) +
+                     ", next " + std::to_string(next));
+            if (s.nc > 1 && fnx::pf_ring_plan(s.nc, pos).front().part != pos) fail(std::string(b.spec) + ": a stage plan starts off its card's part");
+        }
+    }
     if (fails) {
         std::printf("%d failures\n", fails);
         return 1;
     }
     std::printf("pf ring plan: two and three cards as written; %d counts (2 to %d): %d sums in a row over the two buffer "
-                "sets complete, %d random orders each\n",
-                counts, fnx::NCARD_MAX, SUMS, ORDERS);
+                "sets complete, %d random orders each; pipeline stages: %d stage sizes (2 to %d) in the build's %d-flag layout, "
+                "the box's stage tables (4+2, 2+2, 1+1) place every card\n",
+                counts, fnx::NCARD_MAX, SUMS, ORDERS, stage_sizes, fnx::NCARD, stride);
     return 0;
 }

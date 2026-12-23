@@ -1,15 +1,19 @@
 # fnx build: CUDA 12.9, sm_70, gcc-14 (prod's V100s; ARCH=86 for RTX 3090s, other arches below)
 #   make            the engine and the picture encoder (bin/sfnx, bin/sfnx-vision; llama.cpp's libraries first if missing)
-#                   for Qwen4-35B-A3B; FNX_MODEL=fnx for Qwen3.8-Flash-Next, FNX_MODEL=27b for Qwen3.8-27B
+#                   for Qwen4-35B-A3B; FNX_MODEL=fnx for Qwen3.8-Flash-Next, FNX_MODEL=27b for Qwen3.8-27B;
+#                   FNX_MODEL=nano for Mistral 5 Nano (bin/sfnx, bin/sfnx-vision, bin/fnx_run and its contract's
+#                   programs; the Qwen layers' programs are refused); FNX_MODEL=ds41 for DeepSeek-V4.1-Flash at
+#                   FNX_NCARD=4 or 6 (its loader contract's programs only: the engine is not written yet)
 #   make install    the systemd unit (serve/sfnx.service.in for this checkout and user, port 8080), enabled at boot;
 #                   CONFIG=path runs that config instead of serve/sfnx.json (it may live outside the checkout)
 #   make test-bin   the test programs (bin/fnx_run, bin/batch_test, bin/cache_test, bin/sample_test, bin/gguf_test,
-#                   bin/topk_test, bin/sfnx_input_test, bin/batch_plan_test, bin/stage_test,
+#                   bin/topk_test, bin/qsa_split_test, bin/sfnx_input_test, bin/batch_plan_test, bin/stage_test,
 #                   bin/pf_ring_plan_test, bin/rope_test, bin/card_check_test)
 #   make ref        llama.cpp's reference tools (ref/fnx_ref, ref/fnx_logref, ref/img_logref, ref/mmid_bench)
 #   make trace      the CUPTI kernel tracer for `tools/lab.sh trace` and the *_trace.sh scripts
 #   LLAMA=path      llama.cpp at a37cc46 somewhere other than ./llama.cpp
-#   LLAMA_REF=path  the llama.cpp the references and the picture encoder link: LLAMA, or ./llama.cpp-qwen4 for 35b
+#   LLAMA_REF=path  the llama.cpp the references and the picture encoder link: LLAMA, ./llama.cpp-qwen4 for 35b,
+#                   ./llama.cpp-nano for nano
 #   ARCH=86         the cards' compute capability: 70 (V100, prod, the default), 86 (RTX 3090), or 80, 89, 90, 100, 120
 #                   (build, never run)
 #   CUDA=path       the CUDA toolkit, /usr/local/cuda by default: nvcc, CUPTI and llama.cpp's build all come from it
@@ -31,7 +35,7 @@ override ARCH := $(strip $(ARCH))
 $(if $(word 2,$(ARCH)),$(error ARCH: one value, not '$(ARCH)'))
 $(if $(filter 75,$(ARCH)),$(error ARCH: 75 (Turing) gives a block 64 KB of shared memory, and the prompt path's recurrent kernel takes ~73 KB))
 $(if $(filter 70 80 86 89 90 100 120,$(ARCH)),,$(error ARCH: 70 (V100), 86 (RTX 3090), or 80, 89, 90, 100, 120 (build, never run); not '$(ARCH)'))
-ref: ref/fnx_ref ref/fnx_logref ref/img_logref ref/mmid_bench bin/ks_check
+ref: ref/fnx_ref ref/fnx_logref ref/img_logref ref/mmid_bench bin/ks_check bin/xs_check
 trace: tools/trace/libcupti_trace.so
 CUPTI := $(CUDA)/extras/CUPTI
 tools/trace/libcupti_trace.so: tools/trace/cupti_trace.cpp
@@ -42,8 +46,9 @@ tools/trace/libcupti_trace.so: tools/trace/cupti_trace.cpp
 MAKEFLAGS += --no-builtin-rules
 .SUFFIXES:
 build: bin/sfnx bin/sfnx-vision
-test-bin: bin/fnx_run bin/batch_test bin/cache_test bin/sample_test bin/gguf_test bin/topk_test bin/sfnx_input_test bin/batch_plan_test \
-          bin/stage_test bin/pf_ring_plan_test bin/rope_test bin/card_check_test bin/ple_test
+test-bin: bin/fnx_run bin/batch_test bin/cache_test bin/sample_test bin/gguf_test bin/topk_test bin/qsa_split_test bin/sfnx_input_test bin/batch_plan_test \
+          bin/stage_test bin/pf_ring_plan_test bin/rope_test bin/card_check_test bin/ple_test bin/ff_split_test bin/split_plan bin/kv_layout_test \
+          bin/xfer_bench bin/sum_direct_test
 CONFIG ?= serve/sfnx.json
 # The config is checked as the front end checks it before loading anything (front.check_config), so a config it would
 # refuse stops the install rather than a boot; what needs the model (the context against its trained length) the engine
@@ -69,7 +74,8 @@ GG := $(LLAMA)/ggml
 # the llama.cpp the reference tools (ref/) and the picture encoder link: they load the model itself, and the 35B's GGUF
 # (fused tensors, the "qwen4" pre-tokenizer) needs one with its support (ggml-org/llama.cpp#33626; a274a3948 here): a
 # checkout in llama.cpp-qwen4/, or LLAMA_REF=path. The engine's kernels keep the ggml headers above for every model
-LLAMA_REF ?= $(if $(filter 35b,$(FNX_MODEL)),$(CURDIR)/llama.cpp-qwen4,$(LLAMA))
+# Nano's ("nemochonk", ggml-org/llama.cpp#35028, its draft block in the GGUF #35052) is 3ea58b12 or later, in llama.cpp-nano/
+LLAMA_REF ?= $(if $(filter 35b,$(FNX_MODEL)),$(CURDIR)/llama.cpp-qwen4,$(if $(filter nano,$(FNX_MODEL)),$(CURDIR)/llama.cpp-nano,$(LLAMA)))
 NVFLAGS := -DFNX_DIR='"$(CURDIR)"' -O3 --use_fast_math -std=c++17 -arch=sm_$(ARCH) -ccbin g++-14 -Wno-deprecated-gpu-targets -I$(GG)/src/ggml-cuda -I$(GG)/src -I$(GG)/include --expt-relaxed-constexpr
 # the cards every layer is split across (src/model.hpp): 3 (prod), or 2, 4, 6 or 8 (make FNX_NCARD=4 ...; the counts
 # the model's shapes divide by, src/card_split.hpp; above three untested on hardware). build/ncard holds the count the
@@ -81,17 +87,39 @@ override FNX_NCARD := $(strip $(FNX_NCARD))
 $(if $(word 2,$(FNX_NCARD)),$(error FNX_NCARD: one value, not '$(FNX_NCARD)'))
 $(if $(filter 2 3 4 6 8,$(FNX_NCARD)),,$(error FNX_NCARD: 2, 3, 4, 6 or 8 (src/card_split.hpp; at most 8 for CUDA's peers a card), not '$(FNX_NCARD)'))
 NVFLAGS += -DFNX_NCARD=$(FNX_NCARD) -DFNX_ARCH=$(ARCH)
+# The experts' FF split is chosen at load (src/ff_split.hpp; FNX_FF_BLOCKS=a,b,.. or auto in the environment). The build
+# sets its default and its widest slice (src/card_split.hpp): FNX_FF_BLOCKS=7,7,3,3 the default split (unset: even),
+# FNX_FF_AUTO=1 auto the default instead, FNX_FF_MAX_BLOCKS=n the widest slice a card may take (unset: 12, clamped)
+FNX_FF_BLOCKS ?=
+override FNX_FF_BLOCKS := $(strip $(FNX_FF_BLOCKS))
+FNX_FF_AUTO ?=
+override FNX_FF_AUTO := $(strip $(FNX_FF_AUTO))
+$(if $(filter-out 1,$(FNX_FF_AUTO)),$(error FNX_FF_AUTO: 1 or unset, not '$(FNX_FF_AUTO)'))
+$(if $(and $(FNX_FF_AUTO),$(FNX_FF_BLOCKS)),$(error FNX_FF_AUTO=1 and FNX_FF_BLOCKS=$(FNX_FF_BLOCKS): one default split))
+FNX_FF_MAX_BLOCKS ?=
+override FNX_FF_MAX_BLOCKS := $(strip $(FNX_FF_MAX_BLOCKS))
+# nvcc splits option values on commas: escape them (\\, as the recipe shell leaves nvcc \,; the g++ lines below take plain commas)
+comma := ,
+SPLIT_DEFS = $(if $(FNX_FF_MAX_BLOCKS),-DFNX_FF_MAX_BLOCKS=$(FNX_FF_MAX_BLOCKS)) $(if $(FNX_FF_AUTO),-DFNX_FF_AUTO=1)
+NVFLAGS += $(if $(FNX_FF_BLOCKS),-DFNX_FF_BLOCKS=$(subst $(comma),\\$(comma),$(FNX_FF_BLOCKS))) $(SPLIT_DEFS)
+# the CPU tests' flags: the count, the split's settings and the model
+CPU_DEFS = -DFNX_NCARD=$(FNX_NCARD) $(if $(FNX_FF_BLOCKS),-DFNX_FF_BLOCKS=$(FNX_FF_BLOCKS)) $(SPLIT_DEFS) $(MODEL_DEFS)
 # the model (src/model.hpp): 35b (Qwen4-35B-A3B, prod: Flash-Next's architecture at smaller shapes, the same
 # engine), fnx (Qwen3.8-Flash-Next: serve/sfnx-fnx.json and its variants) or 27b (Qwen3.8-27B: src/s27_*,
 # bin/s27_run). build/model holds it as build/ncard holds the count; the 27B is built for two, three or four cards
-# (src/s27_attn.cuh: every card reads as many KV heads), other counts refused
+# (src/s27_attn.cuh: every card reads as many KV heads), other counts refused. nano (Mistral 5 Nano: src/nano_*,
+# the goals below). ds41 (DeepSeek-V4.1-Flash: src/ds41_*, the goals below) on four cards (one stage, node0's) or six
+# (two stages: node0's four, node1's two; the sockets share no peer access)
 FNX_MODEL ?= 35b
 override FNX_MODEL := $(strip $(FNX_MODEL))
-$(if $(filter fnx 35b 27b,$(FNX_MODEL)),,$(error FNX_MODEL: fnx, 35b or 27b, not '$(FNX_MODEL)'))
+$(if $(filter fnx 35b 27b nano ds41,$(FNX_MODEL)),,$(error FNX_MODEL: fnx, 35b, 27b, nano or ds41, not '$(FNX_MODEL)'))
 $(if $(and $(filter 27b,$(FNX_MODEL)),$(filter-out 2 3 4,$(FNX_NCARD))),$(error FNX_MODEL=27b: two, three or four cards (its K/V heads are placed for those), not FNX_NCARD=$(FNX_NCARD)))
+$(if $(and $(filter ds41,$(FNX_MODEL)),$(filter-out 4 6,$(FNX_NCARD))),$(error FNX_MODEL=ds41: four cards (one stage, node0's) or six (two stages: node0's four and node1's two), not FNX_NCARD=$(FNX_NCARD)))
 FNX_27B := $(if $(filter 27b,$(FNX_MODEL)),1,0)
 FNX_35B := $(if $(filter 35b,$(FNX_MODEL)),1,0)
-MODEL_DEFS := -DFNX_27B=$(FNX_27B) -DFNX_35B=$(FNX_35B)
+FNX_NANO := $(if $(filter nano,$(FNX_MODEL)),1,0)
+FNX_DS41 := $(if $(filter ds41,$(FNX_MODEL)),1,0)
+MODEL_DEFS := -DFNX_27B=$(FNX_27B) -DFNX_35B=$(FNX_35B) -DFNX_NANO=$(FNX_NANO) -DFNX_DS41=$(FNX_DS41)
 NVFLAGS += $(MODEL_DEFS)
 # the 27B's own programs (make FNX_MODEL=27b), and the lab, which holds Flash-Next or the 35B (the 27B loads plain); refused
 # before the stamps below, which a refused make must leave as they were
@@ -99,11 +127,43 @@ S27_BIN := bin/s27_run bin/s27_probe bin/s27_ring_test bin/s27_bw_probe
 FNX_BIN := lab bin/fnx_lab bin/fnx_hold build/libfnx_lab.so
 $(if $(and $(filter 0,$(FNX_27B)),$(filter $(S27_BIN),$(MAKECMDGOALS))),$(error $(filter $(S27_BIN),$(MAKECMDGOALS)): make FNX_MODEL=27b))
 $(if $(and $(filter 1,$(FNX_27B)),$(filter $(FNX_BIN),$(MAKECMDGOALS))),$(error $(filter $(FNX_BIN),$(MAKECMDGOALS)): Flash-Next's and the 35B's, not FNX_MODEL=27b's))
+# what a Nano build makes: its contract's programs, the engine process, the picture encoder and fnx_run, the
+# model-free CPU tests and the reference tools; every other goal (the lab, the Qwen layers' tests) is refused by
+# name, and the bare make makes the contract's programs, the engine and the encoder
+NANO_BIN := bin/nano_probe bin/nano_contract_test bin/nano_top_test
+NANO_GOALS := nano $(NANO_BIN) bin/sfnx bin/sfnx-vision bin/fnx_run bin/gguf_test bin/sfnx_input_test bin/rope_test ref/fnx_logref ref/fnx_ref
+# ds41 (WP3): the CPU expert pool's programs are model-free; a Nano build makes them too (window 0 runs Nano's experts on
+# the pool)
+NANO_GOALS += bin/cpu_pool_test bin/cpu_pool_bench
+# ds41 (WP5): the pipeline stages' CPU checks (src/pipe.hpp, src/pipe_sched.hpp, the prompt ring per stage) and their GPU
+# check without a model (tools/pipe_gpu_test.cu: the hand-off and a stage's ring on two cards)
+NANO_GOALS += bin/pipe_sched_test bin/pf_ring_plan_test bin/pipe_gpu_test
+NANO_GOALS += bin/kv_layout_test bin/sfnx_server_test
+$(if $(and $(filter 0,$(FNX_NANO)),$(filter $(NANO_BIN),$(MAKECMDGOALS))),$(error $(filter $(NANO_BIN),$(MAKECMDGOALS)): make FNX_MODEL=nano))
+$(if $(and $(filter 1,$(FNX_NANO)),$(filter-out $(NANO_GOALS) build/%,$(MAKECMDGOALS))),$(error FNX_MODEL=nano builds $(NANO_GOALS), not $(filter-out $(NANO_GOALS) build/%,$(MAKECMDGOALS))))
+ifeq ($(FNX_NANO),1)
+.DEFAULT_GOAL := nano
+endif
+.PHONY: nano
+nano: $(NANO_BIN) bin/sfnx bin/sfnx-vision bin/fnx_run
+# what a ds41 build makes: its loader contract's programs and the model-free CPU tests. The engine (bin/sfnx, fnx_run,
+# the lab) does not exist yet: every other goal is refused by name, and the bare make makes the contract's programs
+DS41_BIN := bin/ds41_probe bin/ds41_contract_test
+DS41_GOALS := ds41 $(DS41_BIN) bin/gguf_test bin/sfnx_input_test bin/rope_test
+DS41_GOALS += bin/pipe_sched_test   # ds41 (WP5): the pipeline stages' scheduling, model-free
+DS41_GOALS += bin/kv_layout_test bin/sfnx_server_test
+$(if $(and $(filter 0,$(FNX_DS41)),$(filter $(DS41_BIN),$(MAKECMDGOALS))),$(error $(filter $(DS41_BIN),$(MAKECMDGOALS)): make FNX_MODEL=ds41))
+$(if $(and $(filter 1,$(FNX_DS41)),$(filter-out $(DS41_GOALS) build/%,$(MAKECMDGOALS))),$(error FNX_MODEL=ds41 builds $(DS41_GOALS) (its loader contract: the engine is not written yet), not $(filter-out $(DS41_GOALS) build/%,$(MAKECMDGOALS))))
+ifeq ($(FNX_DS41),1)
+.DEFAULT_GOAL := ds41
+endif
+.PHONY: ds41
+ds41: $(DS41_BIN)
 # the stamps, written with make's own $(file) (4.2 and later), not a shell, so no setting's text runs as one; and only
 # when their text changes, as a rewritten stamp rebuilds everything. stamp(file,text)
 stamp = $(if $(and $(findstring x$(2)x,x$(file <$(1))x),$(findstring x$(file <$(1))x,x$(2)x)),,$(file >$(1),$(2)))
 $(shell mkdir -p build)
-$(call stamp,build/ncard,$(FNX_NCARD))
+$(call stamp,build/ncard,$(FNX_NCARD) $(FNX_FF_BLOCKS)$(if $(FNX_FF_AUTO), auto)$(if $(FNX_FF_MAX_BLOCKS), max=$(FNX_FF_MAX_BLOCKS)))
 $(call stamp,build/arch,$(ARCH))
 $(call stamp,build/model,$(FNX_MODEL))
 # nvcc's last version line, "none" when there is none: the CPU tests still build, anything CUDA fails at its first nvcc.
@@ -121,29 +181,110 @@ bin/ple_test: tools/ple_test.cpp tools/ref_tokens.hpp src/ple_io.cpp src/ple_io.
 	mkdir -p bin && g++-14 -O2 -std=c++17 -Wall -pthread $(MODEL_DEFS) -o $@ tools/ple_test.cpp src/ple_io.cpp src/gguf.cpp
 bin/stage_test: tools/stage_test.cpp src/gguf.cpp src/gguf.hpp build/model
 	mkdir -p bin && g++-14 -O2 -std=c++17 $(MODEL_DEFS) -o $@ tools/stage_test.cpp src/gguf.cpp -lpthread
+# Nano's loader contract on the CPU: a real file (nano_probe) and the downloaded files' layouts, whole and broken (nano_contract_test)
+NANO_SRC := src/nano_model.cpp src/nano_model.hpp src/gguf_layout.hpp src/gguf.cpp src/gguf.hpp build/model
+bin/nano_probe: tools/nano_probe.cpp $(NANO_SRC) build/ncard
+	mkdir -p bin && g++-14 -O2 -std=c++17 -Wall $(MODEL_DEFS) -DFNX_NCARD=$(FNX_NCARD) -o $@ tools/nano_probe.cpp src/nano_model.cpp src/gguf.cpp
+bin/nano_contract_test: tools/nano_contract_test.cpp src/nano_layout.hpp $(NANO_SRC) $(wildcard data/nano-layout/*.txt)
+	mkdir -p bin && g++-14 -O2 -std=c++17 -Wall $(MODEL_DEFS) -DFNX_DIR='"$(CURDIR)"' -o $@ tools/nano_contract_test.cpp src/nano_model.cpp src/gguf.cpp
+# DeepSeek-V4.1-Flash's loader contract on the CPU: the real files (ds41_probe: their headers, the plan for the build's
+# cards) and their layouts, whole and broken (ds41_contract_test; it also holds src/model.hpp's ds41 names and
+# card_split.hpp's tables to the build)
+DS41_SRC := src/ds41_model.cpp src/ds41_model.hpp src/gguf_layout.hpp src/gguf.cpp src/gguf.hpp build/model build/ncard
+bin/ds41_probe: tools/ds41_probe.cpp $(DS41_SRC)
+	mkdir -p bin && g++-14 -O2 -std=c++17 -Wall $(MODEL_DEFS) -DFNX_NCARD=$(FNX_NCARD) -o $@ tools/ds41_probe.cpp src/ds41_model.cpp src/gguf.cpp
+bin/ds41_contract_test: tools/ds41_contract_test.cpp src/model.hpp src/card_split.hpp src/ple_io.hpp $(DS41_SRC) $(wildcard data/ds41-layout/*.txt)
+	mkdir -p bin && g++-14 -O2 -std=c++17 -Wall $(MODEL_DEFS) -DFNX_NCARD=$(FNX_NCARD) -DFNX_DIR='"$(CURDIR)"' -o $@ tools/ds41_contract_test.cpp src/ds41_model.cpp src/gguf.cpp
 bin/sfnx_input_test: tools/sfnx_input_test.cpp tools/sfnx_input.hpp
 	mkdir -p bin && g++-14 -O2 -std=c++17 -Wall -pthread -o $@ tools/sfnx_input_test.cpp
 # the batched drafts' row plan, on the CPU alone
 bin/batch_plan_test: tools/batch_plan_test.cpp src/batch_plan.hpp build/model
 	mkdir -p bin && g++-14 -O2 -std=c++17 -Wall $(MODEL_DEFS) -o $@ tools/batch_plan_test.cpp
 # the prompt path's ring plan against the two- and three-card sequences, and every supported count's sum, on the CPU
-bin/pf_ring_plan_test: tools/pf_ring_plan_test.cpp src/pf_ring_plan.hpp src/card_split.hpp src/model.hpp src/gguf.hpp build/ncard build/model
-	mkdir -p bin && g++-14 -O2 -std=c++17 -Wall -DFNX_NCARD=$(FNX_NCARD) $(MODEL_DEFS) -o $@ tools/pf_ring_plan_test.cpp
+bin/pf_ring_plan_test: tools/pf_ring_plan_test.cpp src/pf_ring_plan.hpp src/pipe.hpp src/card_split.hpp src/model.hpp src/gguf.hpp build/ncard build/model
+	mkdir -p bin && g++-14 -O2 -std=c++17 -Wall $(CPU_DEFS) -o $@ tools/pf_ring_plan_test.cpp
+# ---- ds41 (WP5): the pipeline stages' table and their windows' scheduling (tickets, lane groups, slots, tag and commit
+# order) on the CPU alone
+bin/pipe_sched_test: tools/serve_sched.hpp tools/pipe_sched_test.cpp src/pipe.hpp src/pipe_sched.hpp src/model.hpp src/card_split.hpp src/gguf.hpp build/ncard build/model
+	mkdir -p bin && g++-14 -O2 -std=c++17 -Wall $(CPU_DEFS) -o $@ tools/pipe_sched_test.cpp
+test-bin: bin/pipe_sched_test
+# the stages' hand-off and a stage's ring on real cards without a model (make FNX_MODEL=nano; NCARD cards, pair3's two)
+bin/pipe_gpu_test: build/tool_pipe_gpu_test.o
+	@mkdir -p bin
+	$(NVCC) $(NVFLAGS) -o $@ $^
+# ---- end ds41 (WP5)
+# ---- ds41 (WP5b): two processes (src/pipe.hpp FNX_LAYERS): the last stage's process (Flash-Next's engine, a build of
+# its own card count), the channel between the processes on the CPU (two processes, no cards), and the hand-off and
+# channel between two processes on real cards without a model (pair3's two: one card each)
+bin/pipe_chan_test: tools/pipe_chan_test.cpp src/prompt_passes.hpp src/pipe_chan.hpp src/pipe_remote.hpp src/pipe.hpp src/model.hpp src/card_split.hpp src/gguf.hpp build/ncard build/model
+	mkdir -p bin && g++-14 -O2 -std=c++17 -Wall $(CPU_DEFS) -o $@ tools/pipe_chan_test.cpp -lpthread
+
+# Real served control flow with instrumented Engine/Session operations; no CUDA headers or model.
+bin/sfnx_server_test: tools/sfnx_server_test.cpp tools/sfnx.cpp tools/sfnx_server_fake.hpp tools/sfnx_input.hpp tools/serve_sched.hpp src/env.hpp
+	mkdir -p bin && g++-14 -O2 -std=c++17 -Wall -pthread -o $@ tools/sfnx_server_test.cpp
+bin/pipe_state_test: tools/pipe_state_test.cpp src/seq_state.cpp src/engine.hpp src/pipe_state.hpp src/pipe_chan.hpp src/pipe_remote.hpp build/ncard build/model
+	mkdir -p bin && g++-14 -O2 -std=c++17 -Wall -I$(CUDA)/include $(CPU_DEFS) -pthread -o $@ tools/pipe_state_test.cpp src/seq_state.cpp
+# a lone lane's reply with windows ahead (FNX_AHEAD): the real session over an engine made of two small tables
+bin/session_ahead_test: tools/session_ahead_test.cpp src/session.cpp src/seq_state.cpp src/session.hpp src/engine.hpp src/env.hpp build/ncard build/model
+	mkdir -p bin && g++-14 -O2 -std=c++17 -Wall -I$(CUDA)/include $(CPU_DEFS) -pthread -o $@ tools/session_ahead_test.cpp src/session.cpp src/seq_state.cpp
+test-bin: bin/sfnx_server_test bin/pipe_state_test bin/session_ahead_test
+bin/batch_together_test: tools/batch_together_test.cpp src/batch.cpp src/session.cpp src/seq_state.cpp src/batch.hpp src/batch_plan.hpp src/session.hpp src/engine.hpp src/env.hpp build/ncard build/model
+	mkdir -p bin && g++-14 -O2 -std=c++17 -Wall -I$(CUDA)/include $(CPU_DEFS) -pthread -o $@ tools/batch_together_test.cpp src/batch.cpp src/session.cpp src/seq_state.cpp
+test-bin: bin/batch_together_test
+
+bin/pipe2_gpu_test: build/tool_pipe2_gpu_test.o
+	@mkdir -p bin
+	$(NVCC) $(NVFLAGS) -o $@ $^
+test-bin: bin/pipe_chan_test
+ifeq ($(FNX_27B)$(FNX_NANO)$(FNX_DS41),000)
+test-bin: bin/sfnx_stage
+endif
+# ---- end ds41 (WP5b)
 # YaRN's band, angles and magnitude against ggml's, on the CPU alone
 bin/rope_test: tools/rope_test.cpp src/rope.hpp
 	mkdir -p bin && g++-14 -O2 -std=c++17 -Wall -o $@ tools/rope_test.cpp
 # the start-up card checks against real cards' numbers and sysfs text, on the CPU alone
 bin/card_check_test: tools/card_check_test.cpp src/card_check.hpp src/peer_probe.hpp src/model.hpp src/card_split.hpp src/gguf.hpp build/ncard build/model
-	mkdir -p bin && g++-14 -O2 -std=c++17 -Wall -DFNX_NCARD=$(FNX_NCARD) $(MODEL_DEFS) -o $@ tools/card_check_test.cpp
+	mkdir -p bin && g++-14 -O2 -std=c++17 -Wall $(CPU_DEFS) -o $@ tools/card_check_test.cpp
+# the FF split's rule (src/ff_split.hpp) against the V100 box's numbers, and the split a GGUF would get on given cards
+# (bin/split_plan MODEL.gguf FREE_MIB,...: the budget src/ff_split_gguf.hpp reads, no CUDA), on the CPU alone
+bin/ff_split_test: tools/ff_split_test.cpp src/gguf.cpp src/ff_split_gguf.hpp src/kv_capacity.hpp src/pipe.hpp src/ff_split.hpp src/card_split.hpp src/model.hpp build/ncard build/model
+	mkdir -p bin && g++-14 -O2 -std=c++17 -Wall $(CPU_DEFS) -o $@ tools/ff_split_test.cpp src/gguf.cpp
+bin/split_plan: tools/split_plan.cpp src/ff_split.hpp src/ff_split_gguf.hpp src/kv_capacity.hpp src/pipe.hpp src/card_split.hpp src/model.hpp src/gguf.cpp src/gguf.hpp src/ple_io.hpp build/ncard build/model
+	mkdir -p bin && g++-14 -O2 -std=c++17 -Wall $(CPU_DEFS) -o $@ tools/split_plan.cpp src/gguf.cpp
+bin/kv_capacity: tools/kv_capacity.cpp src/kv_capacity.hpp src/kernels.hpp src/model.hpp src/card_split.hpp build/ncard build/model
+	mkdir -p bin && g++-14 -O2 -std=c++17 -Wall -I$(CUDA)/include $(CPU_DEFS) -o $@ tools/kv_capacity.cpp
+bin/kv_layout_test: tools/kv_layout_test.cpp src/kv_capacity.hpp src/kernels.hpp src/model.hpp src/card_split.hpp build/ncard build/model
+	mkdir -p bin && g++-14 -O2 -std=c++17 -Wall -I$(CUDA)/include $(CPU_DEFS) -o $@ tools/kv_layout_test.cpp
+# ---- ds41 (WP3): the CPU expert pool on the CPU alone (g++, no CUDA): src/cpu_pool.*, src/numa_arena.*. Its kernels are
+# Broadwell's AVX2 tier; fp-contract off keeps every product and sum where src/cpu_mx_ref.hpp states them (the test holds
+# the kernels to it bit for bit). The test's dequant reference is ggml's MXFP4 to_float, compiled from $(LLAMA)'s
+# ggml-quants.c. bin/cpu_pool_bench loads both sockets' memory bandwidth: a test window's, never beside prod
+CPU_POOL_DEP := src/cpu_pool.cpp src/cpu_pool.hpp src/cpu_mx.inc src/cpu_mx_ref.hpp src/cpu_mailbox.hpp src/numa_arena.cpp \
+                src/numa_arena.hpp src/env.hpp
+CPU_POOL_FLAGS := -O2 -std=c++17 -Wall -mavx2 -mfma -mf16c -ffp-contract=off -pthread
+build/ggml_quants_ref.o: $(GG)/src/ggml-quants.c
+	@mkdir -p build
+	gcc-14 -O2 -std=c11 -c -o $@ $< -I$(GG)/include -I$(GG)/src -I$(GG)/src/ggml-cpu
+bin/cpu_pool_test: tools/cpu_pool_test.cpp $(CPU_POOL_DEP) build/ggml_quants_ref.o
+	mkdir -p bin && g++-14 $(CPU_POOL_FLAGS) -o $@ tools/cpu_pool_test.cpp src/cpu_pool.cpp src/numa_arena.cpp build/ggml_quants_ref.o
+bin/cpu_pool_bench: tools/cpu_pool_bench.cpp $(CPU_POOL_DEP)
+	mkdir -p bin && g++-14 $(CPU_POOL_FLAGS) -o $@ tools/cpu_pool_bench.cpp src/cpu_pool.cpp src/numa_arena.cpp
+# ---- end ds41 (WP3)
 
 # one object per source in build/ (headers tracked by nvcc's own dependency files), so a change recompiles only the
 # objects it touches; every engine program and the lab's library link the same objects (position independent).
 # kernels.cu compiles as KPARTS objects in parallel (make -j), each with its share of the launchers (FNX_KPART)
 KPARTS := 0 1 2 3 4 5 6 7 8
 KERN_OBJ := $(foreach p,$(KPARTS),build/kernels_p$(p).o)
-# the 27B's Engine (engine.hpp's interface) is its own: s27_engine.cu and its prompt path; everything else links shared
-ENG_MODEL := $(if $(filter 1,$(FNX_27B)),s27_,)
-ENG_OBJ := build/gguf.o build/model.o build/ple_io.o build/store.o $(KERN_OBJ) build/moe_mma.o build/$(ENG_MODEL)engine.o build/engine_common.o build/peer_probe.o build/$(ENG_MODEL)prefill.o build/session.o build/batch.o
+# the 27B's Engine (engine.hpp's interface) is its own: s27_engine.cu and its prompt path, Nano's nano_engine.cu and
+# nano_prefill.cu with its kernels; everything else links shared
+ENG_MODEL := $(if $(filter 1,$(FNX_27B)),s27_,$(if $(filter 1,$(FNX_NANO)),nano_,))
+ENG_EXTRA := $(if $(filter 1,$(FNX_NANO)),build/nano_kernels.o build/nano_model.o,)
+ENG_OBJ := build/gguf.o build/model.o build/ple_io.o build/store.o $(KERN_OBJ) build/moe_mma.o build/$(ENG_MODEL)engine.o build/engine_common.o build/peer_probe.o build/$(ENG_MODEL)prefill.o build/session.o build/batch.o $(ENG_EXTRA)
+ENG_OBJ += build/seq_state.o
+ENG_OBJ += $(if $(ENG_MODEL),,build/sum_direct.o)   # FNX_RING_DIRECT, engine.cu's windows
+ENG_OBJ += build/engine_stages.o   # ds41 (WP5): the pipeline stages' windows (a model without stages compiles its stubs)
 PIC := -Xcompiler -fPIC
 build/kernels_p%.o: src/kernels.cu $(STAMPS)
 	@mkdir -p build
@@ -171,13 +312,21 @@ bin/s27_run: build/tool_s27_run.o $(ENG_OBJ)
 bin/s27_bw_probe: build/tool_s27_bw_probe.o
 	@mkdir -p bin
 	$(NVCC) $(NVFLAGS) -o $@ $^
-bin/kbench bin/s27_probe bin/s27_ring_test bin/moe_mma_bench bin/topk_test: bin/%: build/tool_%.o $(KERN_OBJ) build/moe_mma.o
+bin/kbench bin/s27_probe bin/s27_ring_test bin/moe_mma_bench bin/topk_test bin/qsa_split_test bin/kv_page_test: bin/%: build/tool_%.o $(KERN_OBJ) build/moe_mma.o
+	@mkdir -p bin
+	$(NVCC) $(NVFLAGS) -o $@ $^
+# the sums straight to every card (src/sum_direct.cu) on the cards: values, their range, a card that never comes
+bin/xfer_bench bin/sum_direct_test: bin/%: build/tool_%.o build/sum_direct.o $(KERN_OBJ) build/moe_mma.o
 	@mkdir -p bin
 	$(NVCC) $(NVFLAGS) -o $@ $^
 bin/sfnx: build/tool_sfnx.o $(ENG_OBJ)
 	@mkdir -p bin
 	$(NVCC) $(NVFLAGS) -o $@ $^ -lcublas -lcuda -lpthread
-bin/fnx_run bin/sample_test bin/cache_test bin/lanes_test bin/batch_test: bin/%: build/tool_%.o $(ENG_OBJ)
+# ds41 (WP5b): the last stage's process of two (tools/sfnx_stage.cpp; Flash-Next's engine)
+bin/sfnx_stage: build/tool_sfnx_stage.o $(ENG_OBJ)
+	@mkdir -p bin
+	$(NVCC) $(NVFLAGS) -o $@ $^ -lcublas -lcuda -lpthread
+bin/fnx_run bin/sample_test bin/cache_test bin/lanes_test bin/batch_test bin/nano_top_test: bin/%: build/tool_%.o $(ENG_OBJ)
 	@mkdir -p bin
 	$(NVCC) $(NVFLAGS) -o $@ $^ -lcublas -lcuda -lpthread
 
@@ -185,6 +334,9 @@ bin/fnx_run bin/sample_test bin/cache_test bin/lanes_test bin/batch_test: bin/%:
 # which holds the engine and is reloaded after a rebuild; both use the shared CUDA runtime, and the lab exports the
 # model's code (gguf, model) to the library
 LAB_OBJ := $(KERN_OBJ) build/moe_mma.o build/engine.o build/engine_common.o build/peer_probe.o build/prefill.o build/session.o build/batch.o build/pic/tool_fnx_run.o
+LAB_OBJ += build/engine_stages.o   # ds41 (WP5)
+LAB_OBJ += build/sum_direct.o
+LAB_OBJ += build/seq_state.o       # shared host state accounting/destruction must resolve inside the lab too
 build/pic/tool_fnx_run.o: tools/fnx_run.cpp $(STAMPS)
 	@mkdir -p build/pic
 	$(NVCC) $(NVFLAGS) -Xcompiler -fPIC -DFNX_LAB_LIB -MD -MF build/pic/tool_fnx_run.d -c -o $@ $<
@@ -204,7 +356,7 @@ lab: bin/fnx_lab bin/fnx_hold build/libfnx_lab.so
 # (tools/lab_proto.hpp). A new hash names a new stamp file, which rebuilds both objects. A count other than 3 joins the
 # hash (a two-card worker refuses a three-card holder); three cards' hash is the sources' alone, so prod's holder
 # stamp follows only the loader's code
-LOADER_SRC := src/model.cpp src/model.hpp src/ple_io.cpp src/ple_io.hpp src/card_split.hpp src/gguf.cpp src/gguf.hpp src/store.cpp src/store.hpp tools/lab_proto.hpp
+LOADER_SRC := src/model.cpp src/model.hpp src/ple_io.cpp src/ple_io.hpp src/card_split.hpp src/ff_split.hpp src/ff_split_gguf.hpp src/kv_capacity.hpp src/pipe_chan.hpp src/pipe_state.hpp src/gguf.cpp src/gguf.hpp src/store.cpp src/store.hpp tools/lab_proto.hpp
 $(if $(filter-out $(wildcard $(LOADER_SRC)),$(LOADER_SRC)),$(error loader sources missing: $(filter-out $(wildcard $(LOADER_SRC)),$(LOADER_SRC))))
 LOADER_REV := $(shell { cat $(LOADER_SRC); [ $(FNX_NCARD) = 3 ] || echo ncard $(FNX_NCARD); } | sha1sum | cut -c1-16)
 build/loader_rev.$(LOADER_REV):
@@ -261,11 +413,26 @@ ref/mmid_bench: ref/mmid_bench.cpp $(LU)/build/bin/libmtmd.so | llama-check
 bin/ks_check: tools/ks_check.cpp src/quant_host.hpp src/gguf.cpp src/gguf.hpp $(LU)/build/bin/libmtmd.so build/model | llama-check
 	mkdir -p bin && g++-14 -O2 -std=c++17 $(MODEL_DEFS) -I$(LU)/ggml/include -o $@ tools/ks_check.cpp src/gguf.cpp \
 	    -L$(LU)/build/bin -Wl,-rpath,$(LU)/build/bin -lggml-base
+# the UD-IQ4_XS decoders (src/xs_units.hpp) against ggml's: XS_GGML=dir of a libggml-base (a CPU-only build will do:
+# cmake -S $(LU) -B dir -DGGML_CUDA=OFF && cmake --build dir --target ggml-base) instead of $(LU)'s
+XS_GGML ?= $(LU)/build/bin
+bin/xs_check: tools/xs_check.cpp src/quant_host.hpp src/xs_units.hpp src/gguf.cpp src/gguf.hpp build/model
+	mkdir -p bin && g++-14 -O2 -std=c++17 -Wall $(MODEL_DEFS) -I$(LU)/ggml/include -I$(LU)/ggml/src -o $@ tools/xs_check.cpp src/gguf.cpp \
+	    -L$(XS_GGML) -Wl,-rpath,$(XS_GGML) -lggml-base
 
 # llama.cpp's libraries, built in its own tree with CUDA for ARCH
 $(LU)/build/bin/libmtmd.so:
-	test -d $(LU)/.git || { echo "clone llama.cpp into $(LU) first (a37cc46; a274a3948 or later for FNX_MODEL=35b), or make LLAMA=path / LLAMA_REF=path" >&2; exit 1; }
+	test -e $(LU)/.git || { echo "clone llama.cpp into $(LU) first (a37cc46; a274a3948 or later for FNX_MODEL=35b; 3ea58b12 or later for FNX_MODEL=nano), or make LLAMA=path / LLAMA_REF=path" >&2; exit 1; }
 	cmake -S $(LU) -B $(LU)/build -G Ninja -DGGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=$(ARCH) -DCMAKE_BUILD_TYPE=Release \
 	    -DCMAKE_C_COMPILER=gcc-14 -DCMAKE_CXX_COMPILER=g++-14 -DCMAKE_CUDA_HOST_COMPILER=g++-14 \
 	    -DCMAKE_CUDA_COMPILER=$(NVCC)
 	cmake --build $(LU)/build --target mtmd llama
+
+# ds41 CPU reference: independent of FNX_MODEL and all CUDA objects.
+DS41_REF_FLAGS = -O3 -std=c++17 -Wall -Wextra -Wno-misleading-indentation -ffp-contract=off -I$(GG)/include -I$(GG)/src
+bin/ds41_ref_test: tools/ds41_ref_test.cpp src/ds41_ref.hpp
+	mkdir -p bin
+	g++-14 $(DS41_REF_FLAGS) -fopenmp -march=haswell -o $@ $< -L$(LLAMA)/build/bin -Wl,-rpath,$(LLAMA)/build/bin -lggml-cpu -lggml-base -pthread
+bin/ds41_ref: tools/ds41_ref.cpp src/ds41_ref.hpp
+	mkdir -p bin
+	g++-14 $(DS41_REF_FLAGS) -fopenmp -march=haswell -o $@ $< -L$(LLAMA)/build/bin -Wl,-rpath,$(LLAMA)/build/bin -lggml-base -pthread

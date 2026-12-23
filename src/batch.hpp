@@ -3,6 +3,7 @@
 // back lane by lane as Session::generate does alone; the rows shared out where they are expected to pay (batch_plan.hpp).
 #pragma once
 
+#include <chrono>
 #include <functional>
 #include <random>
 #include <vector>
@@ -50,6 +51,26 @@ public:
     // lane's last. Then each lane still going (neither at an end-of-reply nor at its limit) drafts for its next window.
     // The engine's current lane is left as it was
     std::vector<Emitted> window(const std::vector<BatchLane*>& lanes, const std::vector<int>& limit, const std::function<void(int, int)>& emit);
+    // a lane just started whose first window its caller ran and committed (rows, all of the prompt, from position p0): the
+    // draft layer reads those rows, its draft for the token after ctx's last going in the lane's first batched window
+    void open(BatchLane& L, const std::vector<int>& rows, int p0);
+    // the same rows of a reply that ended with `next`, its first token: no draft is wanted, but the lane's next turn goes on
+    // from them, in the draft layer too
+    void read(int lane, const std::vector<int>& rows, int p0, int next);
+    // ---- pipeline stages (ds41 WP5): window() in two halves, a window launched (Engine::launch_rows) and later settled
+    // (finish, then as window(): the tokens accepted and emitted, the commit, the drafts for the lanes' next window), so
+    // lane groups interleave: launch(A), launch(B); settle(A), launch(A'); settle(B), launch(B'); ... With pipeline stages
+    // (FNX_STAGES) one group's window runs on a later stage while the next group's runs on the stage before. A lane is in
+    // one pending window at a time; the engine takes stage_slots() of them at once
+    struct Pending {
+        std::vector<BatchLane*> lanes;
+        std::vector<int> ids, counts, rows, r0;
+        Engine::Ticket t = 0;
+        std::chrono::steady_clock::time_point t0;
+    };
+    Pending launch(const std::vector<BatchLane*>& lanes);
+    std::vector<Emitted> settle(Pending& p, const std::vector<int>& limit, const std::function<void(int, int)>& emit);
+    // ---- end pipeline stages
     // the last window's wall time, its verify_rows' share and its drafting's (the draft layer's calls for the next window)
     double last_ms = 0.0, last_verify_ms = 0.0, last_draft_ms = 0.0;
     int last_rows = 0, last_calls = 0;
@@ -69,6 +90,12 @@ private:
     std::vector<int> blocked_;               // the plan the capture's charge last blocked
     int blocked_streak_ = 0;
     bool is_eos(int t) const;
+    void prepare(const std::vector<BatchLane*>& lanes, const std::vector<int>* limit, Pending& p) const;
+    std::vector<Emitted> settle_rows(const Pending& pw, const std::vector<int>& o, const std::vector<int>& limit,
+                                     const std::function<void(int, int)>& emit, const std::function<void(const std::vector<int>&)>& commit);
+    // the lanes' first drafts and chains, every lane still drafting in one call (Engine::draft_lanes): draft_next's last part
+    void draft_together(const std::vector<BatchLane*>& lanes, const std::vector<int>& going, const std::vector<int>& r0, const std::vector<std::vector<int>>& got,
+                        const std::vector<std::vector<int>>& look, const std::vector<int>& chain_room, const std::vector<int>& plan);
     // one draft from the draft layer for lane L's next token after pen_seq (the penalty window before it), q its
     // distribution when the draft is drawn from it
     int draft_one(BatchLane& L, int T, bool from_main, int src_row, const std::vector<int>& toks, int pos0, const std::vector<int>& pen_seq,

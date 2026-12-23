@@ -14,7 +14,10 @@ third of **every** layer:
 - **Recurrent (Gated DeltaNet) layers.** 16 value heads per card.
 - **Attention.** The K/V cache is split by position: blocks of 4 positions dealt to cards 0, 1, 2 in turn, a third
   each. Every card attends over its own positions and the partial results merge. Thirds rather than halves for card 2
-  read 30k tokens 2.5% faster.
+  read 30k tokens 2.5% faster. A block's QSA key (the indexer's pooled key) lives with its positions, on one card:
+  in decode each card scores its own blocks, sends the others its 512 highest, and merges the lists into the same
+  selection one card would make over every key ([src/qsa.cuh](../src/qsa.cuh)); the prompt path, with many rows to
+  score, copies every card's keys onto every card for the chunk's scores instead.
 - **Output head.** A third of the vocabulary per card.
 - **Copied on every card.** The hyper-connection mixes, the router, the embeddings.
 
@@ -25,7 +28,8 @@ count does not divide 20; the query heads and K/V blocks 1/n each, the vocabular
 and three cards have run.
 
 Between the cards: two sums per layer, 96 per window, passed around a ring as fp16 pairs. On n cards a sum takes n - 1 hops
-to reduce and n - 1 to spread. A value past fp16's range is an error, never a silent overflow. `FNX_RING_F32=1` sends
+to reduce and n - 1 to spread; `FNX_RING_DIRECT=1` sends each part straight to where it is needed, two hops on any count
+(`src/sum_direct.cu`). A value past fp16's range is an error, never a silent overflow. `FNX_RING_F32=1` sends
 decode's sums as fp32, at ~30% of one request's decode: KL 5.75e-4 → 4.38e-4 on the code prompt on three cards, and on
 two it is what brings code and edit within the exactness bar.
 

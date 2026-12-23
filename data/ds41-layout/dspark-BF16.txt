@@ -1,0 +1,136 @@
+kv dflash.attention.compress_ratios ints 0 0 0
+kv dflash.attention.head_count int 64
+kv dflash.attention.head_count_kv int 1
+kv dflash.attention.key_length int 512
+kv dflash.attention.layer_norm_rms_epsilon float 9.999999682655225e-21
+kv dflash.attention.output_group_count int 8
+kv dflash.attention.output_lora_rank int 1024
+kv dflash.attention.q_lora_rank int 1280
+kv dflash.attention.sliding_window int 128
+kv dflash.attention.value_length int 512
+kv dflash.block_count int 3
+kv dflash.block_size int 5
+kv dflash.context_length int 1048576
+kv dflash.embedding_length int 5120
+kv dflash.expert_count int 128
+kv dflash.expert_feed_forward_length int 2304
+kv dflash.expert_gating_func int 4
+kv dflash.expert_shared_count int 1
+kv dflash.expert_used_count int 3
+kv dflash.expert_weights_norm int 1
+kv dflash.expert_weights_scale float 1.5
+kv dflash.feed_forward_length int 2304
+kv dflash.has_confidence_head int 1
+kv dflash.hyper_connection.count int 4
+kv dflash.hyper_connection.epsilon float 9.999999974752427e-07
+kv dflash.hyper_connection.single_pass int 1
+kv dflash.hyper_connection.sinkhorn_iterations int 20
+kv dflash.rope.dimension_count int 64
+kv dflash.rope.freq_base float 10000.0
+kv dflash.sample_from_anchor int 1
+kv dflash.swiglu_clamp_exp floats 10.0 10.0 10.0
+kv dflash.swiglu_clamp_shexp floats 10.0 10.0 10.0
+kv dflash.target_layers ints 37 38 39
+kv general.architecture str dflash
+kv general.basename str DeepSeek-V4.1-Flash
+kv general.file_type int 38
+kv general.license str mit
+kv general.name str DeepSeek V4.1 Flash 1214
+kv general.quantization_version int 2
+kv general.quantized_by str Unsloth
+kv general.repo_url str https://huggingface.co/unsloth
+kv general.size_label str 128x742M
+kv general.tags other
+kv general.type str model
+kv general.version str 1214
+kv tokenizer.chat_template other
+kv tokenizer.ggml.add_bos_token int 0
+kv tokenizer.ggml.add_eos_token int 0
+kv tokenizer.ggml.bos_token_id int 0
+kv tokenizer.ggml.eos_token_id int 1
+kv tokenizer.ggml.mask_token_id int 128799
+kv tokenizer.ggml.merges other
+kv tokenizer.ggml.model str gpt2
+kv tokenizer.ggml.padding_token_id int 1
+kv tokenizer.ggml.pre str joyai-llm
+kv tokenizer.ggml.token_type other
+kv tokenizer.ggml.tokens shash 129280 165aeb56480012d6
+f 0 1 78 78
+t blk.0.attn_kv.weight BF16 5120 512
+t blk.0.attn_kv_a_norm.weight F32 512
+t blk.0.attn_norm.weight F32 5120
+t blk.0.attn_output_a.weight BF16 4096 8192
+t blk.0.attn_output_b.weight BF16 8192 5120
+t blk.0.attn_q_a.weight BF16 5120 1280
+t blk.0.attn_q_a_norm.weight F32 1280
+t blk.0.attn_q_b.weight BF16 1280 32768
+t blk.0.attn_sinks.weight F32 64
+t blk.0.exp_probs_b.bias F32 128
+t blk.0.ffn_down_exps.weight MXFP4 2304 5120 128
+t blk.0.ffn_down_shexp.weight BF16 2304 5120
+t blk.0.ffn_gate_exps.weight MXFP4 5120 2304 128
+t blk.0.ffn_gate_inp.weight F32 5120 128
+t blk.0.ffn_gate_shexp.weight BF16 5120 2304
+t blk.0.ffn_norm.weight F32 5120
+t blk.0.ffn_up_exps.weight MXFP4 5120 2304 128
+t blk.0.ffn_up_shexp.weight BF16 5120 2304
+t blk.0.hc_attn_base.weight F32 24
+t blk.0.hc_attn_fn.weight F32 20480 24
+t blk.0.hc_attn_scale.weight F32 3
+t blk.0.hc_ffn_base.weight F32 24
+t blk.0.hc_ffn_fn.weight F32 20480 24
+t blk.0.hc_ffn_scale.weight F32 3
+t blk.1.attn_kv.weight BF16 5120 512
+t blk.1.attn_kv_a_norm.weight F32 512
+t blk.1.attn_norm.weight F32 5120
+t blk.1.attn_output_a.weight BF16 4096 8192
+t blk.1.attn_output_b.weight BF16 8192 5120
+t blk.1.attn_q_a.weight BF16 5120 1280
+t blk.1.attn_q_a_norm.weight F32 1280
+t blk.1.attn_q_b.weight BF16 1280 32768
+t blk.1.attn_sinks.weight F32 64
+t blk.1.exp_probs_b.bias F32 128
+t blk.1.ffn_down_exps.weight MXFP4 2304 5120 128
+t blk.1.ffn_down_shexp.weight BF16 2304 5120
+t blk.1.ffn_gate_exps.weight MXFP4 5120 2304 128
+t blk.1.ffn_gate_inp.weight F32 5120 128
+t blk.1.ffn_gate_shexp.weight BF16 5120 2304
+t blk.1.ffn_norm.weight F32 5120
+t blk.1.ffn_up_exps.weight MXFP4 5120 2304 128
+t blk.1.ffn_up_shexp.weight BF16 5120 2304
+t blk.1.hc_attn_base.weight F32 24
+t blk.1.hc_attn_fn.weight F32 20480 24
+t blk.1.hc_attn_scale.weight F32 3
+t blk.1.hc_ffn_base.weight F32 24
+t blk.1.hc_ffn_fn.weight F32 20480 24
+t blk.1.hc_ffn_scale.weight F32 3
+t blk.2.attn_kv.weight BF16 5120 512
+t blk.2.attn_kv_a_norm.weight F32 512
+t blk.2.attn_norm.weight F32 5120
+t blk.2.attn_output_a.weight BF16 4096 8192
+t blk.2.attn_output_b.weight BF16 8192 5120
+t blk.2.attn_q_a.weight BF16 5120 1280
+t blk.2.attn_q_a_norm.weight F32 1280
+t blk.2.attn_q_b.weight BF16 1280 32768
+t blk.2.attn_sinks.weight F32 64
+t blk.2.exp_probs_b.bias F32 128
+t blk.2.ffn_down_exps.weight MXFP4 2304 5120 128
+t blk.2.ffn_down_shexp.weight BF16 2304 5120
+t blk.2.ffn_gate_exps.weight MXFP4 5120 2304 128
+t blk.2.ffn_gate_inp.weight F32 5120 128
+t blk.2.ffn_gate_shexp.weight BF16 5120 2304
+t blk.2.ffn_norm.weight F32 5120
+t blk.2.ffn_up_exps.weight MXFP4 5120 2304 128
+t blk.2.ffn_up_shexp.weight BF16 5120 2304
+t blk.2.hc_attn_base.weight F32 24
+t blk.2.hc_attn_fn.weight F32 20480 24
+t blk.2.hc_attn_scale.weight F32 3
+t blk.2.hc_ffn_base.weight F32 24
+t blk.2.hc_ffn_fn.weight F32 20480 24
+t blk.2.hc_ffn_scale.weight F32 3
+t conf_proj.weight F32 5376 1
+t enc.output_norm.weight F32 5120
+t fc.weight BF16 15360 5120
+t markov_w1.weight BF16 256 129280
+t markov_w2.weight BF16 256 129280
+t output_norm.weight F32 5120

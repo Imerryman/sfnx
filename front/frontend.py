@@ -99,16 +99,29 @@ class ChatTemplate:
         tools = [{"name": f"strata_caps_call_{i}", "description": "strata_caps_description",
                   "parameters": {"type": "object", "properties": {"arg": {"type": "string"}}}}
                  for i in range(2)]
+        # a template that reads OpenAI's nested tools (Nano's) gets them so; Qwen's take them flat
+        nested = [{"type": "function", "function": t} for t in tools]
         tool_prompt = render([user], tools)
+        if "strata_caps_call_0" not in tool_prompt:
+            tool_prompt, tools = render([user], nested), nested
 
         def calls_supported(count):
             calls = [{"name": f"strata_caps_call_{i}", "arguments": {"arg": f"strata_caps_arg_{i}"}}
                      for i in range(count)]
+            ids = [f"stratacp{i}" for i in range(count)]   # Mistral's call ids: nine letters and digits
             messages = [user, {"role": "assistant", "content": "",
-                               "tool_calls": [{"function": call} for call in calls]}]
+                               "tool_calls": [{"type": "function", "id": d, "function": call} for d, call in zip(ids, calls)]}]
             replies = [f"strata_caps_result_{i}" for i in range(count)]
-            messages += [{"role": "tool", "content": reply} for reply in replies] + [user]
+            messages += [{"role": "tool", "content": reply, "tool_call_id": d} for d, reply in zip(ids, replies)] + [user]
             prompt = render(messages, tools)
+            # Mistral's format: [TOOL_CALLS]name[ARGS]{json} for each call
+            mistral = re.findall(r"\[TOOL_CALLS\](strata_caps_call_\d+)\[ARGS\](\{[^\[]*?\})(?=\[TOOL_CALLS\]|</s>|\[)", prompt)
+            if mistral:
+                try:
+                    got = [{"name": n, "arguments": json.loads(a)} for n, a in mistral]
+                except ValueError:
+                    return False
+                return got == calls and all(reply in prompt for reply in replies)
             # Instructions include example XML and literal tag names, which are not model output. Parse only
             # complete calls to our probe functions, using the same body parser as OutputParser.
             bodies = re.findall(r"<tool_call>\s*(<function=strata_caps_call_\d+>.*?</function>)\s*</tool_call>",
@@ -122,8 +135,8 @@ class ChatTemplate:
 
         history = [user, {"role": "assistant", "content": "strata_caps_answer",
                           "reasoning_content": "strata_caps_reasoning"}, user]
-        return {"supports_tools": all(s in tool_prompt for s in
-                                      ("strata_caps_call_0", "strata_caps_description", "<tool_call>", "<function=")),
+        return {"supports_tools": all(s in tool_prompt for s in ("strata_caps_call_0", "strata_caps_description")) and (
+                    all(s in tool_prompt for s in ("<tool_call>", "<function=")) or "[AVAILABLE_TOOLS]" in tool_prompt),
                 "supports_tool_calls": calls_supported(1),
                 "supports_system_role": "strata_caps_system" in render(
                     [{"role": "system", "content": "strata_caps_system"}, user]),
@@ -199,15 +212,46 @@ class TemplateProfile:
                                   # (right after a quote) is the model quoting the tag
     tool_response_wrap: bool      # a user turn that is all <tool_response>...</tool_response> is a tool result here
     model_card: str               # MODEL_CARD_SAMPLING's family
+    # the format's output: "qwen" (OutputParser, forced_call) or "mistral" (MistralOutputParser, forced_call_mistral)
+    output: str = "qwen"
+    stop_tokens: tuple[str, ...] = ("<|endoftext|>", "<|im_end|>")   # end the reply (the engine's EOS)
+    turn_token: str = "<|im_start|>"   # opens each message: the engine checkpoints where the last one starts
+    specials: tuple[tuple[str, str], ...] = ()   # template globals the template reads (bos_token, eos_token)
+    nested_tools: bool = False    # the template reads OpenAI's {"type": "function", "function": {...}} tools
+    no_thinking: str | None = None   # with no switch to turn thinking off: the template level a client's "none" gets
+    # a picture: the token the template writes for it (one, expanded to one per encoder row), the token right before it
+    # that marks it as the template's (None: every one is, the message text's copies being marked as literals), and the
+    # token after its rows (None: the template writes the close)
+    image_pad: str = "<|image_pad|>"
+    image_start: str | None = "<|vision_start|>"
+    image_end: str | None = None
 
     def kwargs(self, kwargs: dict) -> dict:
         """The template kwargs with the client's level in the template's spelling."""
+        if self.no_thinking is not None and kwargs.get("enable_thinking") is False:
+            kwargs = {k: v for k, v in kwargs.items() if k != "enable_thinking"}
+            return {**kwargs, **dict(self.specials), "reasoning_effort": self.no_thinking}
         level = kwargs.get("reasoning_effort")
         if level is None:
-            return kwargs
+            return {**kwargs, **dict(self.specials)}
         if level not in self.levels:
             raise ValueError(f"reasoning effort {level!r} has no level in the {self.name} template")
-        return {**kwargs, "reasoning_effort": self.levels[level]}
+        return {**kwargs, **dict(self.specials), "reasoning_effort": self.levels[level]}
+
+    def tools(self, tools):
+        """The request's tools (flat: name, description, parameters) as the template reads them."""
+        if not self.nested_tools or not tools:
+            return tools
+        return [{"type": "function", "function": t} for t in tools]
+
+    def parser(self, thinking: bool, tools, **kw):
+        """The output parser for this format.  A template that cannot turn thinking off may always open it."""
+        if self.output == "mistral":
+            return MistralOutputParser(thinking=thinking or self.no_thinking is not None, tools=tools, **kw)
+        return OutputParser(thinking=thinking, tools=tools, quoted_think_end=self.quoted_think_end, **kw)
+
+    def forced_call(self, tool_choice, tools):
+        return (forced_call_mistral if self.output == "mistral" else forced_call)(tool_choice, tools)
 
 
 _WRAP_UP = "I have thought about this long enough; time to give my answer."
@@ -219,7 +263,14 @@ QWEN38 = TemplateProfile("qwen3.8", {"low": "low", "medium": "medium", "high": "
 QWEN4 = TemplateProfile("qwen4", {"low": "low", "medium": "high", "high": "high", "xhigh": "xhigh"}, "medium",
                         "<|im_start|>assistant\n<think>", "<|im_start|>assistant\n<think></think>",
                         "</think>", f"\n\n{_WRAP_UP}</think>", 0, False, False, "qwen4")
-PROFILES = (QWEN38, QWEN4)
+# Mistral 5 Nano (data/tokenizer-nano, mistral_common v15): no generation prompt (the model opens [THINK] itself), the
+# effort in [MODEL_SETTINGS] as low, high or max, and no way to turn the thinking off: a client's "none" gets low
+NANO = TemplateProfile("nano", {"low": "low", "medium": "high", "high": "high", "xhigh": "max"}, "medium",
+                       "[/INST]", "[/INST]", "[/THINK]", f"\n\n{_WRAP_UP}[/THINK]", 0, False, False, "nano",
+                       output="mistral", stop_tokens=("</s>",), turn_token="[INST]",
+                       specials=(("bos_token", "<s>"), ("eos_token", "</s>")), nested_tools=True, no_thinking="low",
+                       image_pad="[IMG]", image_start=None, image_end="[IMG_END]")
+PROFILES = (QWEN38, QWEN4, NANO)
 
 
 def template_profile(template: ChatTemplate) -> TemplateProfile:
@@ -318,8 +369,8 @@ def _check_parts(content, path: str, kinds):
 
 
 def images_of(messages: list[dict]) -> list[str]:
-    """The image sources of the rendered conversation, in prompt order (the template renders one
-    <|vision_start|><|image_pad|><|vision_end|> per image item, message by message)."""
+    """The image sources of the rendered conversation, in prompt order (the template renders one image marker per
+    image item, message by message: Qwen's <|vision_start|><|image_pad|><|vision_end|>, Nano's [IMG])."""
     return [item["source"] for m in messages if isinstance(m.get("content"), list)
             for item in m["content"] if item.get("type") == "image"]
 
@@ -853,6 +904,58 @@ def forced_call(tool_choice, tools: list[dict] | None) -> str | None:
     return None
 
 
+_UNION_DEPTH = 32   # a schema nesting anyOf/oneOf past this is read as allowing a string instead of recursed into
+
+
+def _declared_types(schema, _depth: int = 0):
+    """The parameter schema's declared type(s) for `typed_value`, as its own `"type"` (a string or a list, read
+    unchanged, exactly as a plain schema always has been); failing that, `anyOf`/`oneOf` (how a schema spells an
+    optional or nullable parameter without a plain `"type"`, e.g. `anyOf: [{"type": "string"}, {"type": "null"}]`)
+    collapsed to the union of its branches' own types — recursively, since a branch can itself be a further
+    `anyOf`/`oneOf` with no plain `"type"`, down to `_UNION_DEPTH`: past that depth the schema is read as allowing
+    a string (so `typed_value` keeps the text, the side that never invents a type it cannot see) rather than as
+    undeclared (which would convert freely). An empty `anyOf` does not hide a sibling `oneOf`: either one missing,
+    not a list, or empty falls through to the other, exactly as a schema with neither does. A union naming nothing
+    but `"string"` (every branch's own type is `"string"`, however deep) reads the same as a plain `"string"`
+    type: `typed_value` then never converts at all, not even JSON's own `42` — on purpose, since that is what the
+    schema actually says, though it differs from how a plain `"string"` type and no type at all otherwise agree
+    (JSON is read regardless of the declared type there; see `typed_value`). `$ref`, `allOf`, `enum` and `const`
+    are not read here either, so they also come out as undeclared, same as a schema with no `"type"` at all. A
+    schema that is not an object (JSON Schema's boolean schemas, `true`/`false`, are legal and name nothing) or
+    whose `anyOf`/`oneOf` is not a list (and not empty) is undeclared too — never raised, whatever shape a
+    client's schema actually took. None if nothing here names a type."""
+    if _depth > _UNION_DEPTH:
+        return "string"
+    if not isinstance(schema, dict):
+        return None
+    t = schema.get("type")
+    if t is not None:
+        return t
+    branches = schema.get("anyOf")
+    if not isinstance(branches, list) or not branches:
+        branches = schema.get("oneOf")
+    if not isinstance(branches, list):
+        return None
+    types: list[str] = []
+    for branch in branches:
+        bt = _declared_types(branch, _depth + 1)
+        for x in (bt if isinstance(bt, list) else [bt]):
+            if isinstance(x, str) and x not in types:
+                types.append(x)
+    return types or None
+
+
+def _schema_properties(schema) -> dict:
+    """`schema["parameters"]["properties"]`, tolerating a client's malformed schema at any level — not an object,
+    `"parameters"` not an object, `"properties"` not an object — as "no properties declared" instead of raising;
+    shared by `parse_tool_call` and the streamed path so both treat the same malformed shapes the same way."""
+    schema = schema if isinstance(schema, dict) else {}
+    params = schema.get("parameters")
+    params = params if isinstance(params, dict) else {}
+    props = params.get("properties")
+    return props if isinstance(props, dict) else {}
+
+
 def parse_tool_call(body: str, schema: dict | None = None) -> ToolCall:
     """`<function=NAME>\\n<parameter=P>\\nVALUE\\n</parameter>...</function>` -> ToolCall. Values are JSON-decoded
     when the tool's schema says the parameter is not a string (or, without a schema, when they parse as JSON
@@ -862,10 +965,12 @@ def parse_tool_call(body: str, schema: dict | None = None) -> ToolCall:
         raise ValueError("malformed tool call: " + body[:80])
     name = body[len("<function="):body.index(">")].strip()      # `<function= capture>`: the model's stray space
     rest = body[body.index(">") + 1:]
-    props = ((schema or {}).get("parameters") or {}).get("properties") or {}
+    props = _schema_properties(schema)
     args = {}
     while "<parameter=" in rest:
         rest = rest[rest.index("<parameter=") + len("<parameter="):]
+        if ">" not in rest:      # an opened <parameter= that is cut off before its own ">": end the call here,
+            break                 # as the streamed parser would wait rather than invent the rest
         pname = rest[:rest.index(">")]
         rest = rest[rest.index(">") + 1:]
         end = param_end(rest, final=True)
@@ -875,15 +980,129 @@ def parse_tool_call(body: str, schema: dict | None = None) -> ToolCall:
             value = value[1:]
         if value.endswith("\n"):
             value = value[:-1]
-        declared = (props.get(pname) or {}).get("type")
-        if declared == "string":
-            args[pname] = value
-        else:
-            try:
-                args[pname] = json.loads(value)
-            except ValueError:
-                args[pname] = value
+        args[pname] = typed_value(value, _declared_types(props.get(pname)))
     return ToolCall(name=name, arguments=args)
+
+
+_PY_WORDS = {"True": True, "False": False, "None": None}
+_NO_READING = object()    # sentinel: none of the Python-reading paths matched `value`
+
+
+def _json_safe(v) -> bool:
+    """`v` reaches the wire the way its callers actually send it: `json.dumps(v, ensure_ascii=False)`, then that
+    text UTF-8 encoded (OutputParser's streamed path, and front/server.py's streamed and whole paths all dump
+    arguments with `ensure_ascii=False`, never the default). A `set`, `bytes`, a NaN/Infinity float (`json.dumps`
+    would write the non-standard, unparseable `Infinity`/`NaN` tokens), a lone UTF-16 surrogate half (`json.dumps`
+    accepts it fine with `ensure_ascii=False` — it only escapes everything when that is NOT given — but the UTF-8
+    encode that follows cannot: `UnicodeEncodeError`, a `ValueError`), or recursion past Python's own limit must be
+    rejected here rather than reach that encode and crash it or corrupt the stream."""
+    try:
+        json.dumps(v, ensure_ascii=False, allow_nan=False).encode("utf-8")
+    except (TypeError, ValueError, RecursionError):
+        return False
+    return True
+
+
+def _no_bad_dict_keys(v) -> bool:
+    """True unless a Python literal `v` holds a `dict` with a non-string key anywhere inside it, in a `list` or a
+    `tuple` at any depth (the top-level tuple a `literal_eval` reading returns becomes a list before this is ever
+    called, but a tuple nested *inside* a list or dict, as `[({1: "a"},)]`, is not, and `json.dumps` writes a
+    tuple exactly as it writes a list - so one has to be walked here too, or its own bad key would slip through).
+    JSON's own text never has this problem (an object's keys are always strings by the grammar), but `json.dumps`
+    silently turns an `int`/`float`/`bool`/`None` dict key into the matching text instead of refusing it —
+    `{1: "a", "1": "b"}` dumps as `{"1": "a", "1": "b"}`, and reparsing that silently keeps only the second "1",
+    dropping the first value with no error anywhere. Checked only for a `literal_eval` reading, since that is the
+    only path that can produce such a key at all. Recursion past Python's own limit (a structure deep enough that
+    `literal_eval` itself returned, but walking it here still exhausts the stack already in use by then) is
+    treated as not safe, the same as finding a bad key."""
+    try:
+        return _no_bad_dict_keys_walk(v)
+    except RecursionError:
+        return False
+
+
+def _no_bad_dict_keys_walk(v) -> bool:
+    if isinstance(v, dict):
+        return all(isinstance(k, str) and _no_bad_dict_keys_walk(x) for k, x in v.items())
+    if isinstance(v, (list, tuple)):
+        return all(_no_bad_dict_keys_walk(x) for x in v)
+    return True
+
+
+def _json_type_names(v) -> set[str]:
+    """The JSON Schema type name(s) `v` itself would be read back as — `bool` before `int` (a Python `bool` is an
+    `int`), `int` matching schemas that say either `"integer"` or `"number"`."""
+    if v is None:
+        return {"null"}
+    if isinstance(v, bool):
+        return {"boolean"}
+    if isinstance(v, int):
+        return {"integer", "number"}
+    if isinstance(v, float):
+        return {"number"}
+    if isinstance(v, str):
+        return {"string"}
+    if isinstance(v, list):
+        return {"array"}
+    if isinstance(v, dict):
+        return {"object"}
+    return set()
+
+
+def _type_set(declared) -> set[str] | None:
+    """`declared` (a type name, a list of them, or None) as a set of names, or None for "nothing declared"."""
+    if isinstance(declared, str):
+        return {declared}
+    if isinstance(declared, (list, tuple, set)):
+        names = {d for d in declared if isinstance(d, str)}
+        return names or None
+    return None
+
+
+def typed_value(value: str, declared) -> object:
+    """A parameter's text as the type its schema declares. JSON first, exactly as upstream read it before any of
+    this: unrestricted by `declared`, since a value's own JSON syntax decides its type there regardless of what the
+    schema says. Then the Python spellings the model also writes (`True`, `False`, `None`, `['a', 'b']`, `{'k': 1}`),
+    which JSON refuses and which used to reach the tool as the strings "True" / "['a']": a pure string type (or a
+    type list naming only `"string"`) is never converted to one of these, as before; when the declared types also
+    name something besides `"string"` (including through `anyOf`/`oneOf`, see `_declared_types`), a Python-style
+    reading is kept only if its own JSON type — null for None, boolean, array, object, integer/number — is among
+    the types the schema actually names, so e.g. a `anyOf: [string, null]` parameter still reads `['a']` as the
+    text `"['a']"`, not a list. A reading that is not valid JSON once dumped (a set, bytes, NaN/Infinity, a lone
+    surrogate, a non-hashable literal `ast.literal_eval` refuses, recursion past Python's own limit), or a
+    `literal_eval` dict with a non-string key anywhere inside it (`_no_bad_dict_keys`: `json.dumps` would silently
+    stringify it, which can collide with a sibling key already spelled that way), is dropped the same way as a
+    type mismatch: the original text comes back unchanged, as upstream (pre-conversion) behaved throughout."""
+    dset = _type_set(declared)
+    if dset == {"string"}:
+        return value
+    try:
+        v = json.loads(value)
+    except (ValueError, RecursionError):
+        pass
+    else:
+        if _json_safe(v):
+            return v
+    s = value.strip()
+    reading = _NO_READING
+    if s in _PY_WORDS:
+        reading = _PY_WORDS[s]
+    elif declared in ("boolean", "bool") and s.lower() in ("true", "false"):
+        reading = s.lower() == "true"
+    elif s[:1] in "[{(":
+        try:
+            import ast
+            reading = ast.literal_eval(s)
+        except (ValueError, TypeError, SyntaxError, MemoryError, RecursionError):
+            reading = _NO_READING
+        else:
+            reading = list(reading) if isinstance(reading, tuple) else reading
+    if reading is not _NO_READING:
+        if dset and "string" in dset and not (_json_type_names(reading) & dset):
+            return value
+        if _no_bad_dict_keys(reading) and _json_safe(reading):
+            return reading
+    return value
 
 
 RCALL_MAX = 32768        # the most of a `<tool_call>` inside the reasoning that is held while waiting for its end (#804)
@@ -892,6 +1111,7 @@ RCALL_MAX = 32768        # the most of a `<tool_call>` inside the reasoning that
 class OutputParser:
     """Incremental parser of the model's text. Feed deltas; get events. A tag split across deltas is held back
     until it is complete, so clients never see `<tool_` or `</thi`."""
+    think_end = THINK_END          # what ends the thinking in this format (the server's held-end checks)
 
     def __init__(self, thinking: bool = True, tools: list[dict] | None = None, stream_tools: bool = False,
                  declared_only: bool = False, quoted_think_end: bool = True):
@@ -1047,6 +1267,7 @@ class OutputParser:
         self.sfirst = True
         self.sval_started = False
         self.sdeclared = {}
+        self.spname = ""
 
     def _wrapped_call_end(self) -> int:
         # Without a closing tag the structural walk cannot finish. Search only
@@ -1075,10 +1296,10 @@ class OutputParser:
                 b = rest.find(">", a + 10) if a >= 0 else -1
                 if b < 0:
                     return out
-                name = rest[a + 10:b]
+                name = rest[a + 10:b].strip()      # `<function= capture>`: the model's stray space, as parse_tool_call
                 self.scall = ToolCall(name=name, arguments={})
-                props = ((self.schemas.get(name) or {}).get("parameters") or {}).get("properties") or {}
-                self.sdeclared = {k: (v or {}).get("type") for k, v in props.items()}
+                props = _schema_properties(self.schemas.get(name))
+                self.sdeclared = {k: _declared_types(v) for k, v in props.items()}
                 out.append(Event("tool_start", call=self.scall))
                 args("{")
                 self.sp += b + 1
@@ -1091,6 +1312,7 @@ class OutputParser:
                     if b < 0:
                         return out
                     pname = stripped[11:b]
+                    self.spname = pname
                     args(("" if self.sfirst else ",") + json.dumps(pname) + ":")
                     self.sfirst = False
                     self.sp += b + 1
@@ -1139,10 +1361,8 @@ class OutputParser:
                     value = value[1:]
                 if value.endswith("\n"):
                     value = value[:-1]
-                try:
-                    v = json.loads(value)
-                except ValueError:
-                    v = value
+                # the declared type, as parse_tool_call: Python spellings (True, ['a']) become JSON values
+                v = typed_value(value, self.sdeclared.get(self.spname))
                 args(json.dumps(v, ensure_ascii=False))
                 self.sp += end + len(PARAM_END)
                 self.ss = "between"
@@ -1401,3 +1621,190 @@ class OutputParser:
         self._reset_scan()
         self.state, self.lead = "content", True
         return [Event("tool_call", call=call)]
+
+
+# Mistral's format (Nano, mistral_common v15): the model opens its thinking itself, `[THINK]...[/THINK]`, then answers,
+# then writes its calls as `[TOOL_CALLS]NAME[ARGS]{JSON}`, one after another, and ends.  Each tag is one control token.
+M_THINK, M_THINK_END = "[THINK]", "[/THINK]"
+M_CALLS, M_ARGS, M_CALL_ID = "[TOOL_CALLS]", "[ARGS]", "[CALL_ID]"
+M_NAME_MAX = 256                # a name longer than this before `[ARGS]` is text that looked like a call
+
+
+def json_end(text: str) -> int:
+    """The end of the JSON object `text` starts with (after whitespace): the index after its closing brace, -1 while it
+    is open, -2 when the text does not start an object."""
+    i = len(text) - len(text.lstrip())
+    if i == len(text):
+        return -1
+    if text[i] != "{":
+        return -2
+    depth, in_str, esc = 0, False, False
+    for j in range(i, len(text)):
+        c = text[j]
+        if in_str:
+            if esc:
+                esc = False
+            elif c == "\\":
+                esc = True
+            elif c == '"':
+                in_str = False
+        elif c == '"':
+            in_str = True
+        elif c in "{[":
+            depth += 1
+        elif c in "}]":
+            depth -= 1
+            if depth == 0:
+                return j + 1
+    return -1
+
+
+def forced_call_mistral(tool_choice, tools: list[dict] | None) -> str | None:
+    """forced_call for Mistral's format: `[TOOL_CALLS]` for any tool, `[TOOL_CALLS]NAME[ARGS]` for a named one."""
+    kind, name = tool_choice_of(tool_choice)
+    names = {t.get("name") for t in tools or [] if isinstance(t, dict)}
+    if kind in ("auto", "none"):
+        return None
+    if kind == "required" and len(names) == 1:
+        kind, name = "named", next(iter(names))
+    if kind == "required" and names:
+        return M_CALLS
+    if kind == "named" and name in names:
+        return M_CALLS + name + M_ARGS
+    print(f"[sfnx] tool_choice {json.dumps(tool_choice)[:200]} is not supported here (or names no tool of the "
+          "request): the model decides, as with \"auto\"", flush=True)
+    return None
+
+
+class MistralOutputParser(OutputParser):
+    """OutputParser's events and counters for Mistral's format.  Before the first token it is undecided (state
+    "content", nothing emitted): a leading `[THINK]` makes it "reasoning", anything else is the answer.  A call's
+    arguments are streamed as the model writes them (they are JSON already) and the call is whole when its object
+    closes.  A call for a tool the request did not declare (OutputParser._callable), a name that never reaches
+    `[ARGS]`, or arguments that are not a JSON object come back as text (`unread`)."""
+    think_end = M_THINK_END
+
+    def __init__(self, thinking: bool = True, tools: list[dict] | None = None, stream_tools: bool = False,
+                 declared_only: bool = False, quoted_think_end: bool = False):
+        super().__init__(False, tools, stream_tools, declared_only, False)
+        self.opening = thinking         # the model may still open its thinking
+        self.cname = None               # the call being read: its name once `[ARGS]` is seen
+        self.csent = 0                  # how much of its arguments went out as tool_args
+
+    def _text(self, kind: str, text: str) -> list[Event]:
+        return [Event(kind, self._track(text))] if text else []
+
+    def _not_call(self, raw: str) -> list[Event]:
+        self.unread += 1
+        self.state, self.cname, self.scall, self.csent = "content", None, None, 0
+        return self._text("content", raw)
+
+    def feed(self, delta: str) -> list[Event]:
+        self.buf += delta
+        out: list[Event] = []
+        while True:
+            if self.opening:
+                if self.buf.startswith(M_THINK):
+                    self.buf, self.state = self.buf[len(M_THINK):], "reasoning"
+                elif M_THINK.startswith(self.buf):
+                    return out
+                self.opening = False
+            if self.state == "reasoning":
+                i, c = self.buf.find(M_THINK_END), self.buf.find(M_CALLS)
+                if i < 0 and c < 0:
+                    keep = self._hold(self.buf, (M_THINK_END, M_CALLS))
+                    out += self._text("reasoning", self.buf[:len(self.buf) - keep])
+                    self.buf = self.buf[len(self.buf) - keep:]
+                    return out
+                if c >= 0 and (i < 0 or c < i):     # a call written before `[/THINK]` ends the thinking: an act
+                    out += self._text("reasoning", self.buf[:c])
+                    self.buf = self.buf[c:]
+                    self.state = "content"
+                    continue
+                out += self._text("reasoning", self.buf[:i])
+                self.buf = self.buf[i + len(M_THINK_END):]
+                self.state, self.lead = "content", True
+                self.fence, self.line, self.ticks = "", "", 0
+            elif self.state == "content":
+                if self.lead:
+                    stripped = self.buf.lstrip("\n")
+                    if not stripped:
+                        self.buf = ""
+                        return out
+                    self.buf, self.lead = stripped, False
+                i = self.buf.find(M_CALLS)
+                if i < 0:
+                    j = len(self.buf) - self._hold(self.buf, (M_CALLS,))
+                    while j > 0 and self.buf[j - 1] == "\n":
+                        j -= 1
+                    out += self._text("content", self.buf[:j])
+                    self.buf = self.buf[j:]
+                    return out
+                if self.buf[:i].strip():
+                    out += self._text("content", self.buf[:i].rstrip("\n"))
+                self.buf = self.buf[i + len(M_CALLS):]
+                self.state, self.cname, self.csent = "call", None, 0
+            else:                               # "call": self.buf is what follows `[TOOL_CALLS]`
+                if self.cname is None:
+                    a = self.buf.find(M_ARGS)
+                    if a < 0:
+                        if "\n" in self.buf or len(self.buf) > M_NAME_MAX + len(M_CALL_ID) + 64:
+                            raw, self.buf = M_CALLS + self.buf, ""
+                            out += self._not_call(raw)
+                        return out
+                    name = self.buf[:a].partition(M_CALL_ID)[0].strip()
+                    if not name or len(name) > M_NAME_MAX or not self._callable(name):
+                        raw, self.buf = M_CALLS + self.buf[:a + len(M_ARGS)], self.buf[a + len(M_ARGS):]
+                        out += self._not_call(raw)
+                        continue
+                    self.cname, self.buf = name, self.buf[a + len(M_ARGS):]
+                end = json_end(self.buf)
+                if end == -2:                   # arguments that are not an object: never a call
+                    raw, self.buf = M_CALLS + self.cname + M_ARGS + self.buf, ""
+                    out += self._not_call(raw)
+                    continue
+                if not self.buf.strip():        # announced once its object opens
+                    return out
+                if self.stream_tools and self.scall is None:
+                    self.scall = ToolCall(name=self.cname, arguments={})
+                    out.append(Event("tool_start", call=self.scall))
+                upto = len(self.buf) if end < 0 else end
+                if self.stream_tools and self.scall is not None and upto > self.csent:
+                    piece = self.buf[self.csent:upto]
+                    if self.csent == 0:
+                        piece = piece.lstrip()
+                    if piece:
+                        out.append(Event("tool_args", piece, call=self.scall))
+                    self.csent = upto
+                if end < 0:
+                    return out
+                body, self.buf = self.buf[:end], self.buf[end:]
+                try:
+                    args = json.loads(body)
+                except ValueError:
+                    args = None
+                if not isinstance(args, dict):  # streamed already when announced: it stays unfinished (#211)
+                    out += self._not_call("" if self.scall is not None else M_CALLS + self.cname + M_ARGS + body)
+                    continue
+                call = ToolCall(name=self.cname, arguments=args)
+                if self.scall is not None:
+                    call.id = self.scall.id
+                out.append(Event("tool_call", call=call))
+                self.state, self.lead, self.cname, self.scall, self.csent = "content", True, None, None, 0
+
+    def finish(self, reason: str | None = None) -> list[Event]:
+        """End of generation: what is held goes out as text; a call the output ended inside stays unfinished when it
+        was announced (no "tool_call" follows it, #211), else it is text."""
+        out = []
+        if self.state == "call":
+            if self.scall is None:
+                name = "" if self.cname is None else self.cname + M_ARGS
+                out += self._not_call(M_CALLS + name + self.buf)
+            self.buf, self.state, self.cname, self.scall, self.csent = "", "content", None, None, 0
+            return out
+        if self.opening and self.buf:
+            self.opening = False
+        if self.buf:
+            out.append(Event("reasoning" if self.state == "reasoning" else "content", self.buf))
+            self.buf = ""
+        return out

@@ -1,0 +1,88 @@
+{
+ "exe": "bin/sfnx",
+ "args": [
+  "--native",
+  "models/UD-Q4_K_XL/Qwen3.8-Flash-Next-UD-Q4_K_XL-00001-of-00004.gguf",
+  "--mtp",
+  "data/mtp-rt",
+  "--draft-vocab",
+  "data/draft_vocab_en.bin",
+  "--max-context",
+  "262144",
+  "--spec",
+  "6",
+  "--lookup",
+  "15",
+  "--conversation-cache-mib",
+  "24576",
+  "--batch",
+  "6"
+ ],
+ "cwd": ".",
+ "env": {
+  "FNX_NGRAM": "disk",
+  "FNX_PF_PASS": "2",
+  "FNX_FF_BLOCKS": "auto",
+  "FNX_EXPERT_PROFILE": "data/expert-routes.bin",
+  "FNX_PAR_LAUNCH": "1",
+  "FNX_DRAFT_GRAPHS": "1",
+  "FNX_ARENA": "1",
+  "FNX_READ_TAIL": "15",
+  "FNX_READ_DECODE_SHARE": "0.2",
+  "FNX_AHEAD": "1",
+  "FNX_PAR_CAPTURE": "1",
+  "FNX_RING_DIRECT": "1",
+  "FNX_DRAFT_LANES": "1"
+ },
+ "tokenizer": "data/tokenizer",
+ "model_name": "qwen3.8-flash-next-unsloth-ud-q4_k_xl",
+ "log": "serve/sfnx-8card.log",
+ "lib_dirs": [
+  "/usr/local/cuda/bin",
+  "/usr/local/cuda/lib64"
+ ],
+ "port": 8095,
+ "gpu": [
+  0,
+  1,
+  2,
+  3
+ ],
+ "sampling": {
+  "temperature": 0.6,
+  "top_p": 0.95,
+  "presence_penalty": 1.0
+ },
+ "reasoning_close_retry": true,
+ "giveway_new_tokens": true,
+ "stage": {
+  "exe": "bin/sfnx_stage_f4",
+  "gpu": [
+   4,
+   5,
+   6,
+   7
+  ],
+  "split": 26,
+  "args": [
+   "--native",
+   "models/UD-Q4_K_XL/Qwen3.8-Flash-Next-UD-Q4_K_XL-00001-of-00004.gguf",
+   "--mtp",
+   "data/mtp-rt",
+   "--draft-vocab",
+   "data/draft_vocab_en.bin"
+  ],
+  "env": {
+   "FNX_NGRAM": "disk",
+   "FNX_PF_PASS": "2",
+   "FNX_FF_BLOCKS": "auto",
+   "FNX_EXPERT_PROFILE": "data/expert-routes.bin",
+   "FNX_PAR_LAUNCH": "1",
+   "FNX_DRAFT_GRAPHS": "1",
+   "FNX_ARENA": "1",
+   "FNX_PAR_CAPTURE": "1",
+   "FNX_RING_DIRECT": "1"
+  },
+  "cpus": "18-35,54-71"
+ }
+}

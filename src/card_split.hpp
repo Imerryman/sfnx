@@ -38,15 +38,76 @@ constexpr int qhead_lo(int n, int c) { return run_lo(NQH, n, c); }
 constexpr int qhead_hi(int n, int c) { return run_lo(NQH, n, c + 1); }
 // the most query heads a card owns: what the merge's buffers and grids are sized for
 constexpr int QH_CARD_MAX = (NQH + NCARD - 1) / NCARD;
-// The FF width in whole 32-value blocks, dealt as the heads are: card c's slice [ff_lo, ff_hi). Flash-Next on three
-// cards: 224, 224, 192; the 35B: 192, 160, 160
+// The FF width in whole 32-value blocks, dealt as the heads are: card c's even slice [ff_lo, ff_hi). Flash-Next on
+// three cards: 224, 224, 192; the 35B: 192, 160, 160. This is the rule the checks below hold; the split a load uses is
+// chosen at load (Model, src/ff_split.hpp): FNX_FF_BLOCKS=a,b,... or auto in the environment, else the build's
+// default below. Only the experts' FF width moves: heads, K/V positions and the vocabulary stay even
 constexpr int ff_lo(int n, int c) { return 32 * run_lo(FF / 32, n, c); }
 constexpr int ff_hi(int n, int c) { return ff_lo(n, c + 1); }
+constexpr int FF_BLOCKS = FF / 32;
+// The widest slice a card may take, in blocks: what the down kernels' per-card buffers are sized for (model.hpp's
+// FF_CARD_MAX). make FNX_FF_MAX_BLOCKS=n; by default 12 (Flash-Next on four cards: 7,7,3,3 and 9,9,1,1 both fit),
+// at least the even slice and at most what leaves every other card one block. Wider costs the down kernel shared
+// memory (moe.cuh's DN_MAXB), never results
+constexpr int ff_even_max(int n) { return (FF_BLOCKS + n - 1) / n; }
+#ifdef FNX_FF_MAX_BLOCKS
+constexpr int FF_MAX_BLOCKS = FNX_FF_MAX_BLOCKS;
+#elif FNX_27B
+constexpr int FF_MAX_BLOCKS = ff_even_max(NCARD);   // no routed experts: the even split only
+#else
+constexpr int FF_MAX_BLOCKS = 12 < ff_even_max(NCARD) ? ff_even_max(NCARD) : 12 > FF_BLOCKS - NCARD + 1 ? FF_BLOCKS - NCARD + 1 : 12;
+#endif
+static_assert(FF_MAX_BLOCKS >= ff_even_max(NCARD) && FF_MAX_BLOCKS <= FF_BLOCKS - NCARD + 1,
+              "FNX_FF_MAX_BLOCKS: from the even slice (FF / 32 / NCARD, rounded up) to FF / 32 - (NCARD - 1)");
+// The build's default split, in blocks a card. make FNX_FF_BLOCKS=a,b,... (one count per card, summing to FF / 32,
+// each 1 to FF_MAX_BLOCKS): cards of unequal VRAM hold expert slices in proportion (2 x 32 GB + 2 x 16 GB: 7,7,3,3).
+// Unset: the even rule. make FNX_FF_AUTO=1 makes auto the default instead (Model; src/ff_split.hpp)
+#ifdef FNX_FF_BLOCKS
+constexpr int FF_BLOCKS_W[] = {FNX_FF_BLOCKS};
+static_assert(sizeof(FF_BLOCKS_W) / sizeof(FF_BLOCKS_W[0]) == NCARD, "FNX_FF_BLOCKS: one count per card");
+constexpr bool ff_blocks_ok() {
+    int s = 0;
+    for (int c = 0; c < NCARD; ++c) {
+        if (FF_BLOCKS_W[c] < 1 || FF_BLOCKS_W[c] > FF_MAX_BLOCKS) return false;
+        s += FF_BLOCKS_W[c];
+    }
+    return s == FF_BLOCKS;
+}
+static_assert(ff_blocks_ok(), "FNX_FF_BLOCKS: every card 1 to FF_MAX_BLOCKS blocks (FNX_FF_MAX_BLOCKS), the counts summing to FF / 32");
+constexpr int ff_default_blocks(int c) { return FF_BLOCKS_W[c]; }
+#else
+constexpr int ff_default_blocks(int c) { return (ff_hi(NCARD, c) - ff_lo(NCARD, c)) / 32; }
+#endif
+#if defined(FNX_FF_AUTO) && defined(FNX_FF_BLOCKS)
+#error "FNX_FF_AUTO and FNX_FF_BLOCKS are both set: one default split"
+#endif
 
 namespace split_check {
 // the two- and three-card splits the lab's bases (and prod's logits) are made with, written out: the rule above must
 // give exactly these, value heads in this order. Q: query heads
-#if FNX_35B
+#if FNX_NANO
+// Nano: 24 GDP heads, one value head a key head (8 a card on three); FF the experts' 4096 (43 / 43 / 42 blocks)
+constexpr int K3[3][2] = {{0, 8}, {8, 8}, {16, 8}};
+constexpr int V3[3][8] = {{0, 1, 2, 3, 4, 5, 6, 7}, {8, 9, 10, 11, 12, 13, 14, 15}, {16, 17, 18, 19, 20, 21, 22, 23}};
+constexpr int F3[3][2] = {{0, 1376}, {1376, 2752}, {2752, 4096}};
+constexpr int Q3[3][2] = {{0, 6}, {6, 11}, {11, 16}};
+constexpr int K2[2][2] = {{0, 12}, {12, 12}};
+constexpr int V2[2][12] = {{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11}, {12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23}};
+constexpr int F2[2][2] = {{0, 2048}, {2048, 4096}};
+constexpr int Q2[2][2] = {{0, 8}, {8, 16}};
+#elif FNX_DS41
+// ds41: no recurrent heads; its 8 attention output groups stand in (one "value head" a "key head": 3 / 3 / 2 on three
+// cards); FF the experts' 2304 (24 blocks a card on three); 64 query heads. Its stages run on four cards (2 groups and
+// 16 heads a card) and two (4 and 32), its FF blocks weighted by each card's room (src/ds41_model.cpp)
+constexpr int K3[3][2] = {{0, 3}, {3, 3}, {6, 2}};
+constexpr int V3[3][3] = {{0, 1, 2}, {3, 4, 5}, {6, 7, -1}};
+constexpr int F3[3][2] = {{0, 768}, {768, 1536}, {1536, 2304}};
+constexpr int Q3[3][2] = {{0, 22}, {22, 43}, {43, 64}};
+constexpr int K2[2][2] = {{0, 4}, {4, 4}};
+constexpr int V2[2][4] = {{0, 1, 2, 3}, {4, 5, 6, 7}};
+constexpr int F2[2][2] = {{0, 1152}, {1152, 2304}};
+constexpr int Q2[2][2] = {{0, 32}, {32, 64}};
+#elif FNX_35B
 constexpr int K3[3][2] = {{0, 6}, {5, 6}, {11, 5}};
 constexpr int V3[3][11] = {{0, 1, 2, 3, 4, 5, 16, 17, 18, 19, 20},
                            {6, 7, 8, 9, 10, 21, 22, 23, 24, 25, 26},

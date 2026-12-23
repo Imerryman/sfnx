@@ -1,9 +1,9 @@
 // What every model's Engine (engine.hpp) is built from besides its own layers: engine_common.cu holds the parts that do
 // not depend on the model (lanes and their pages, windows over one lane or many, commits, saved states, the draft
 // layer's window, the sampler's candidates, the window graphs), written against the names this header gives. Each
-// model's engine (engine.cu: Flash-Next; s27_engine.cu: the 27B) supplies its CardBuf and LaneDev and the few helpers
-// below in its own header (engine_impl.hpp, s27_impl.hpp), and its layers, embeddings and prompt path in its own files.
-// A third model is a third header and engine file: nothing here changes for it.
+// model's engine (engine.cu: Flash-Next; s27_engine.cu: the 27B; nano_engine.cu: Mistral 5 Nano) supplies its CardBuf
+// and LaneDev and the few helpers below in its own header (engine_impl.hpp, s27_impl.hpp, nano_impl.hpp), and its layers,
+// embeddings and prompt path in its own files.
 #pragma once
 
 #include <cuda_runtime.h>
@@ -17,6 +17,8 @@
 #include "engine.hpp"
 #if FNX_27B
 #include "s27_impl.hpp"
+#elif FNX_NANO
+#include "nano_impl.hpp"
 #else
 #include "engine_impl.hpp"
 #endif
@@ -37,12 +39,14 @@ namespace fnx {
 //   err_word(b)                 the window's error bits on card b
 //   window_error(err, draft)    their message (null when no bit is set)
 //   state_pieces(...)           a sequence's device state on one card as (pointer, bytes) pieces, in a fixed order
+//   state_floats(w)             a recurrent layer's state on card w, floats (reset, commits)
 
 void ck(cudaError_t e, const char* what);
 float h2f(uint16_t h);   // an fp16 bit pattern's value
 // a graph just captured into its slot: the slot's executable updated in place when it has one (the same kernels with
 // other pointers: no new memory), else instantiated; key: what it was captured for
-void install_graph(CardBuf::GraphSlot& s, cudaGraph_t g, const std::vector<int>& key);
+// rest: the pieces after the first of a window captured in several (Engine::stage_launch)
+void install_graph(CardBuf::GraphSlot& s, cudaGraph_t g, const std::vector<int>& key, const std::vector<cudaGraph_t>& rest = {});
 // MemAvailable from /proc/meminfo, in MiB (-1 if unreadable): what a failed page-locked allocation had to work with
 long host_available_mib();
 
@@ -60,6 +64,9 @@ template <typename T> T* dalloc(size_t n) {
                                  cudaGetErrorString(e) + " (" + std::to_string(free_b >> 20) + " MiB free)");
     }
     ck(cudaMemset(p, 0, n * sizeof(T)), "cudaMemset");
+    // cudaMemset runs on the legacy default stream, which the engine's non-blocking streams do not wait for: the zeros
+    // must land before a kernel or a copy on b->st writes the buffer, or they land over what it wrote
+    ck(cudaStreamSynchronize(0), "cudaMemset sync");
     own_dev(p);
     return (T*) p;
 }

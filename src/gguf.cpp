@@ -33,6 +33,11 @@ TypeInfo type_info(uint32_t t) {
         case T_Q5_K: return {256, 176};
         case T_Q6_K: return {256, 210};
         case T_IQ4_NL: return {32, 18};
+        case T_IQ3_XXS: return {256, 98};
+        case T_IQ2_S: return {256, 82};
+        case T_IQ4_XS: return {256, 136};
+        case T_Q2_0: return {64, 18};
+        case T_MXFP4: return {32, 17};
     }
     throw std::runtime_error("gguf: unknown ggml type " + std::to_string(t));
 }
@@ -55,6 +60,11 @@ std::string type_name(uint32_t t) {
         case T_Q6_K: return "Q6_K";
         case T_Q8_K: return "Q8_K";
         case T_IQ4_NL: return "IQ4_NL";
+        case T_IQ3_XXS: return "IQ3_XXS";
+        case T_IQ2_S: return "IQ2_S";
+        case T_IQ4_XS: return "IQ4_XS";
+        case T_Q2_0: return "Q2_0";
+        case T_MXFP4: return "MXFP4";
     }
     return "type " + std::to_string(t);
 }
@@ -125,6 +135,27 @@ Gguf::Gguf(const std::string& first) {
     }
 }
 
+Gguf::Gguf(const std::vector<std::string>& files) {
+    if (files.empty()) throw std::runtime_error("gguf: an empty file set");
+    for (size_t i = 0; i < files.size(); ++i) load_shard(files[i], i == 0, true);
+}
+
+std::vector<std::string> split_shards_present(const std::string& first) {
+    std::smatch m;
+    static const std::regex split(R"((.*-)(\d{5})(-of-)(\d{5})(\.gguf)$)");
+    if (!std::regex_match(first, m, split)) return {first};
+    std::vector<std::string> v;
+    const int n = std::stoi(m[4]);
+    for (int i = 1; i <= n; ++i) {
+        char num[16];
+        std::snprintf(num, sizeof num, "%05d", i);
+        const std::string p = m[1].str() + num + m[3].str() + m[4].str() + m[5].str();
+        struct stat st;
+        if (stat(p.c_str(), &st) == 0) v.push_back(p);
+    }
+    return v;
+}
+
 Gguf::~Gguf() {
     for (Map& mp : maps_) {
         if (mp.base) munmap(mp.base, mp.size);
@@ -132,7 +163,7 @@ Gguf::~Gguf() {
     }
 }
 
-void Gguf::load_shard(const std::string& path, bool meta) {
+void Gguf::load_shard(const std::string& path, bool meta, bool unique) {
     Map mp;
     mp.path = path;
     mp.fd = open(path.c_str(), O_RDONLY);
@@ -148,6 +179,8 @@ void Gguf::load_shard(const std::string& path, bool meta) {
     c.get<uint32_t>();
     const uint64_t n_t = c.get<uint64_t>(), n_kv = c.get<uint64_t>();
     uint64_t align = 32;
+    Split sp;
+    bool split_keys = false;
     for (uint64_t i = 0; i < n_kv; ++i) {
         const std::string key = c.str();
         if (meta) keys_.insert(key);
@@ -159,7 +192,7 @@ void Gguf::load_shard(const std::string& path, bool meta) {
             const uint32_t et = c.get<uint32_t>();
             const uint64_t n = c.get<uint64_t>();
             if (et == 8) {
-#if FNX_27B   // the tokenizer's tokens: the 27B finds its image-pad token there (Flash-Next's GGUF names it)
+#if FNX_27B || FNX_NANO || FNX_DS41   // the tokenizer's tokens: the 27B and Nano find their image-pad token there, ds41's contract compares DSpark's with the trunk's
                 if (meta && key == "tokenizer.ggml.tokens") {
                     std::vector<std::string> v(n);
                     for (uint64_t k = 0; k < n; ++k) v[k] = c.str();
@@ -170,7 +203,12 @@ void Gguf::load_shard(const std::string& path, bool meta) {
             } else {
                 const int sz = scalar_size(et);
                 if (sz < 0) throw std::runtime_error("gguf: nested array in " + key);
-                if (meta && et != 6 && et != 12) {
+                if (meta && (et == 6 || et == 12)) {
+                    if ((uint64_t) (c.end - c.p) / (uint64_t) sz < n) throw std::runtime_error("gguf: truncated array " + key);
+                    std::vector<double> v(n);
+                    for (uint64_t k = 0; k < n; ++k) v[k] = et == 6 ? (double) c.get<float>() : c.get<double>();
+                    float_arrays_[key] = std::move(v);
+                } else if (meta) {
                     std::vector<int64_t> v(n);
                     for (uint64_t k = 0; k < n; ++k) v[k] = read_int(c, et);
                     int_arrays_[key] = std::move(v);
@@ -191,8 +229,14 @@ void Gguf::load_shard(const std::string& path, bool meta) {
                 if (v < 1) throw std::runtime_error("gguf: general.alignment " + std::to_string(v) + " in " + path);
                 align = (uint64_t) v;
             }
+            if (key == "split.no") sp.no = v, split_keys = true;
+            if (key == "split.count") sp.count = v, split_keys = true;
+            if (key == "split.tensors.count") sp.tensors = v, split_keys = true;
         }
     }
+    sp.held = (int) n_t;
+    if (!split_keys) sp.tensors = (int64_t) n_t;
+    maps_.back().split = sp;
     std::vector<Tensor> ts;
     std::vector<uint64_t> offs;
     for (uint64_t i = 0; i < n_t; ++i) {
@@ -231,6 +275,11 @@ void Gguf::load_shard(const std::string& path, bool meta) {
         t.data = (const uint8_t*) mp.base + data0 + offs[i];
         t.shard = (int) maps_.size() - 1;
         t.offset = data0 + offs[i];
+        if (unique) {
+            auto it = tensors_.find(t.name);
+            if (it != tensors_.end())
+                throw std::runtime_error("gguf: tensor " + t.name + " is in both " + maps_[(size_t) it->second.shard].path + " and " + path);
+        }
         tensors_[t.name] = t;
     }
 }
@@ -259,7 +308,7 @@ const std::string& Gguf::s(const std::string& key) const {
     if (it == strs_.end()) throw std::runtime_error("gguf: no string key " + key);
     return it->second;
 }
-#if FNX_27B
+#if FNX_27B || FNX_NANO || FNX_DS41
 const std::vector<std::string>& Gguf::tokens() const {
     auto it = str_arrays_.find("tokenizer.ggml.tokens");
     if (it == str_arrays_.end()) throw std::runtime_error("gguf: no tokenizer.ggml.tokens");

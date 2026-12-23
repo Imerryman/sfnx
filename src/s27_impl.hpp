@@ -88,17 +88,24 @@ struct CardBuf {
     std::vector<LaneDev> lanes;
     struct GraphSlot {
         cudaGraphExec_t exec = nullptr;
+        std::vector<cudaGraphExec_t> rest;   // a window's graph in pieces (FNX_AHEAD): those after the first
         std::vector<int> key;
+        unsigned long long used = 0;   // when it last ran (engine_common.cu graph_pick: the least recently run)
     };
-    std::vector<GraphSlot> win_graphs = std::vector<GraphSlot>(MAXT + 1), mtp_graphs = std::vector<GraphSlot>(MAXT + 1),
-                           batch_graphs = std::vector<GraphSlot>(MAXT + 1);
+    // GSLOTS slots a size, [s * (MAXT + 1) + T] (engine_common.cu graph_slot): FNX_GRAPH_SLOTS of them used (default 1, one
+    // graph a size at [T]), so windows that alternate between lane sets (the pipeline prototype's lane groups) keep a
+    // graph each; a batched slot's lane tables below are indexed alike
+    static constexpr int GSLOTS = 4;
+    std::vector<GraphSlot> win_graphs = std::vector<GraphSlot>((MAXT + 1) * GSLOTS), mtp_graphs = std::vector<GraphSlot>((MAXT + 1) * GSLOTS),
+                           batch_graphs = std::vector<GraphSlot>((MAXT + 1) * GSLOTS);
+    std::vector<std::vector<GraphSlot>> mtp_lane_graphs;   // FNX_DRAFT_GRAPHS=1: [lane][T] (engine_impl.hpp)
     // batch_graphs[T]'s rows (LaneRows): [MAXT] each row's position word, then [MAXT] its page table; and their
     // recurrent state then conv history per layer (GdnLanes): [NL][MAXT] S, then [NL][MAXT] hist
-    std::vector<const int**> lane_rows = std::vector<const int**>(MAXT + 1, nullptr);
-    std::vector<float**> lane_gdn = std::vector<float**>(MAXT + 1, nullptr);
+    std::vector<const int**> lane_rows = std::vector<const int**>((MAXT + 1) * GSLOTS, nullptr);
+    std::vector<float**> lane_gdn = std::vector<float**>((MAXT + 1) * GSLOTS, nullptr);
     int* row_pos = nullptr;
-    std::vector<const int**> seg_ctl = std::vector<const int**>(MAXT + 1, nullptr);
-    std::vector<int*> seg_row0 = std::vector<int*>(MAXT + 1, nullptr);
+    std::vector<const int**> seg_ctl = std::vector<const int**>((MAXT + 1) * GSLOTS, nullptr);
+    std::vector<int*> seg_row0 = std::vector<int*>((MAXT + 1) * GSLOTS, nullptr);
     CopyJob* rows_commit_jobs = nullptr;
     CopyJob* commit_jobs = nullptr;
     cudaEvent_t commit_ev = nullptr, rows_commit_ev = nullptr;
@@ -111,6 +118,12 @@ struct CardBuf {
     float* mtp_tk_v = nullptr;
     int *mtp_tk_i = nullptr, *mtp_zero = nullptr;
     unsigned* mtp_tk_err = nullptr;
+    // the pipeline prototype (pipe.hpp): this window's number (uploaded with ctl), the hand-off's block count (card 0 of
+    // a stage that sends), the shared slots' flags and rows as this card addresses them
+    int* pipe_seq = nullptr;
+    unsigned* pipe_cnt = nullptr;
+    unsigned* pipe_flags = nullptr;
+    float* pipe_rows = nullptr;
 };
 
 // what engine_common.cu reads of this model (engine_parts.hpp says what each is)
@@ -128,6 +141,8 @@ constexpr int HIST_JOBS = 0;
 inline int hist_jobs(CopyJob*, const CardBuf&, const LaneDev*, size_t) { return 0; }
 inline const float* draft_src(const CardBuf& b, bool from_main) { return from_main ? b.hfin : b.mtp_out; }
 constexpr bool MTP_HEAD_EVERY_ROW = false;   // mtp_enqueue: the last row through the head
+// a lane's recurrent state on a card, floats a layer
+inline size_t state_floats(const CardW& w) { return (size_t) w.nv() * HS * HS; }
 inline unsigned* err_word(CardBuf& b) { return b.err; }
 inline const char* window_error(unsigned err, bool draft) {
     if (err & 1u) return "a ring sum timed out";

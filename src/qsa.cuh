@@ -5,7 +5,11 @@
 // with its indexer query (4 heads, each RMS-normed and rotated to p): sum over heads of relu(q_h . k) / sqrt(128),
 // and keeps the QSA_TOP highest (the lower block on a tie; llama.cpp's CUDA top-k takes tied blocks in atomic order,
 // so any choice among exact ties is one it can make). With QSA_TOP or fewer visible blocks every block is kept: the
-// attention is dense. Every card computes the same selection from the same inputs.
+// attention is dense. A block's key is kept on its own card (kv_card) only. Decode: each card scores its own blocks
+// and takes its QSA_TOP highest in that order; the cards swap those lists and each takes the union's QSA_TOP highest,
+// which are the visible blocks' (a block among the QSA_TOP highest of all has fewer than QSA_TOP above it, so fewer on
+// its own card): every card ends with the selection it computed alone when every card held every key. The prompt
+// path gathers every card's keys onto every card for its rows' scores instead (many rows: the keys are fewer bytes).
 namespace {
 
 constexpr int QSA_POOL = 4, QSA_TOP = QSA_TOP_K / QSA_POOL, QSA_DIM = QSA_KEY, QSA_ROT = NROT;
@@ -80,18 +84,19 @@ __global__ void __launch_bounds__(QSA_DIM) k_idx_prep(const float* __restrict__ 
 }
 
 // a row whose position completes a block pools it: the mean of the members' raw keys (f16), normed, rotated to the
-// first member, stored f16
+// first member, stored f16 on the block's own card
 __global__ void __launch_bounds__(QSA_DIM) k_idx_pool(const __half* ring, int ring_rows, const float* __restrict__ kn, __half* pooled, KvPages g,
-                                                      const int* pos0p, float eps, Rope base) {
+                                                      const int* pos0p, float eps, Rope base, int card) {
     const int t = blockIdx.x, i = threadIdx.x, p = *pos0p + t;
     if ((p + 1) % QSA_POOL != 0) return;
+    const int j = (p + 1) / QSA_POOL - 1;
+    if (kv_card(j) != card) return;
     __shared__ float sh[32];
     __shared__ float buf[QSA_DIM];
     float v = 0.f;
 #pragma unroll
     for (int m = 0; m < QSA_POOL; ++m) v += __half2float(ring[(size_t) ((p - (QSA_POOL - 1) + m) % ring_rows) * QSA_DIM + i]);
     v *= 1.0f / (float) QSA_POOL;
-    const int j = (p + 1) / QSA_POOL - 1;
     pooled[kvp_block(g, j) + i] = __float2half_rn(idx_norm_rope(v, kn, p - (QSA_POOL - 1), eps, base, sh, buf));
 }
 
@@ -99,7 +104,7 @@ __global__ void __launch_bounds__(QSA_DIM) k_idx_pool(const __half* ring, int ri
 // takes the window's own raw keys from y (rounded to f16 as the ring holds them) and the earlier ones from the ring
 __global__ void __launch_bounds__(QSA_DIM) k_idx_prep_pool(const float* __restrict__ y, const float* __restrict__ qn,
                                                            const float* __restrict__ kn, __half* ring, int ring_rows, float* __restrict__ q,
-                                                           __half* pooled, KvPages g, const int* pos0p, float eps, Rope base) {
+                                                           __half* pooled, KvPages g, const int* pos0p, float eps, Rope base, int card) {
     const int t = blockIdx.x, part = blockIdx.y, i = threadIdx.x, pos0 = *pos0p, p = pos0 + t;
     __shared__ float sh[32];
     __shared__ float buf[QSA_DIM];
@@ -110,6 +115,8 @@ __global__ void __launch_bounds__(QSA_DIM) k_idx_prep_pool(const float* __restri
         ring[(size_t) (p % ring_rows) * QSA_DIM + i] = __float2half_rn(yt[QSA_HEADS * QSA_DIM + i]);
     } else {
         if ((p + 1) % QSA_POOL != 0) return;
+        const int j = (p + 1) / QSA_POOL - 1;
+        if (kv_card(j) != card) return;
         float v = 0.f;
 #pragma unroll
         for (int m = 0; m < QSA_POOL; ++m) {
@@ -118,23 +125,25 @@ __global__ void __launch_bounds__(QSA_DIM) k_idx_prep_pool(const float* __restri
                                          : ring[(size_t) (pm % ring_rows) * QSA_DIM + i]);
         }
         v *= 1.0f / (float) QSA_POOL;
-        const int j = (p + 1) / QSA_POOL - 1;
         pooled[kvp_block(g, j) + i] = __float2half_rn(idx_norm_rope(v, kn, p - (QSA_POOL - 1), eps, base, sh, buf));
     }
 }
 
-// scores[t][j] for the visible blocks j of rows with more than QSA_TOP of them: a thread per block
-__global__ void __launch_bounds__(256) k_idx_score(const float* __restrict__ q, const __half* __restrict__ pooled, KvPages g,
-                                                   float* __restrict__ scores, int max_pools, const int* pos0p, LaneRows lr) {
+// decode: the scores of this card's visible blocks (block jl * NCARD + card at local index jl) for rows with more than
+// QSA_TOP of them, into ls[t][jl]: a thread per block, each score as the single-card selection computed it
+__global__ void __launch_bounds__(256) k_idx_score_own(const float* __restrict__ q, const __half* __restrict__ pooled, KvPages g,
+                                                       float* __restrict__ ls, int ld, const int* pos0p, LaneRows lr, int card) {
     const int t = blockIdx.y, p = row_pos(lr, pos0p, t), nv = (p + 1) / QSA_POOL;
     if (nv <= QSA_TOP) return;
+    const int nl = kv_owned_blocks(nv, card);
+    if ((int) (blockIdx.x * blockDim.x) >= nl) return;
     g = row_pages(g, lr, t);
     __shared__ float qs[QSA_HEADS * QSA_DIM];
     for (int k = threadIdx.x; k < QSA_HEADS * QSA_DIM; k += blockDim.x) qs[k] = q[(size_t) t * QSA_HEADS * QSA_DIM + k];
     __syncthreads();
-    const int j = blockIdx.x * blockDim.x + threadIdx.x;
-    if (j >= nv) return;
-    const uint4* kr = reinterpret_cast<const uint4*>(pooled + kvp_block(g, j));
+    const int jl = blockIdx.x * blockDim.x + threadIdx.x;
+    if (jl >= nl) return;
+    const uint4* kr = reinterpret_cast<const uint4*>(pooled + kvp_block(g, jl * NCARD + card));
     float d[QSA_HEADS] = {};
 #pragma unroll 4
     for (int c = 0; c < QSA_DIM / 8; ++c) {
@@ -152,14 +161,15 @@ __global__ void __launch_bounds__(256) k_idx_score(const float* __restrict__ q, 
     float s = 0.f;
 #pragma unroll
     for (int h = 0; h < QSA_HEADS; ++h) s += fmaxf(d[h], 0.f) * w;
-    scores[(size_t) t * max_pools + j] = s;
+    ls[(size_t) t * ld + jl] = s;
 }
 
-// the same for a prompt's rows on the tensor cores: a block takes 16 rows (their 4 heads: 64 rows of q, in f16 high and
-// low halves) against 64 blocks' keys (f16 already), f32 accumulation; each key is read once per 16 rows instead of once
-// per row. Columns past a row's visible blocks get scores too (the select reads only the visible ones)
+// the prompt path's scores on the tensor cores, from the gathered keys (every visible block's, keys[j]): a block takes
+// 16 rows (their 4 heads: 64 rows of q, in f16 high and low halves) against 64 blocks' keys (f16 already), f32
+// accumulation; each key is read once per 16 rows instead of once per row. Columns past a row's visible blocks get
+// scores too (the select reads only the visible ones)
 constexpr int QSC_ROWS = 16, QSC_KEYS = 64, QSC_LD = QSA_DIM + 8, QSC_SLD = 16 + 4;
-__global__ void __launch_bounds__(256) k_idx_score_tc(const float* __restrict__ q, const __half* __restrict__ pooled, KvPages g,
+__global__ void __launch_bounds__(256) k_idx_score_tc(const float* __restrict__ q, const __half* __restrict__ keys,
                                                       float* __restrict__ scores, int max_pools, const int* pos0p, int T) {
     using namespace nvcuda;
     const int t0 = blockIdx.y * QSC_ROWS, j0 = blockIdx.x * QSC_KEYS, tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
@@ -189,7 +199,7 @@ __global__ void __launch_bounds__(256) k_idx_score_tc(const float* __restrict__ 
         wmma::fill_fragment(fs, 0.f);
 #pragma unroll
         for (int d0 = 0; d0 < QSA_DIM; d0 += 16) {
-            wmma::load_matrix_sync(fb, pooled + kvp_block(g, jt) + d0, QSA_DIM);   // 16 blocks never cross a page (48)
+            wmma::load_matrix_sync(fb, keys + (size_t) jt * QSA_DIM + d0, QSA_DIM);   // keys has room for a tile past the last block
             wmma::load_matrix_sync(fa, &qh[rt * 16][d0], QSC_LD);
             wmma::mma_sync(fs, fa, fb, fs);
             wmma::load_matrix_sync(fa, &ql[rt * 16][d0], QSC_LD);
@@ -197,7 +207,7 @@ __global__ void __launch_bounds__(256) k_idx_score_tc(const float* __restrict__ 
         }
         wmma::store_matrix_sync(&st[warp][0][0], fs, QSC_SLD, wmma::mem_row_major);
         __syncwarp();
-        // the tile's 4 rows x 16 keys: the heads' relus summed in k_idx_score's order
+        // the tile's 4 rows x 16 keys: the heads' relus summed in k_idx_score_own's order
         for (int e = lane; e < 4 * 16; e += 32) {
             const int r = e / 16, c = e % 16, t = t0 + rt * 4 + r, j = jt + c;
             if (t >= T || j >= max_pools) continue;
@@ -210,31 +220,25 @@ __global__ void __launch_bounds__(256) k_idx_score_tc(const float* __restrict__ 
     }
 }
 
-// row t's attended positions on this card (block j owned by card kv_card(j)), as local indices kv_local_block(j) * 4 + p % 4, ascending,
-// into cells[t] (n_cells[t] of them), or n_cells[t] = -1 when every visible block is kept (dense). A block per row: a radix select of the QSA_TOP-th highest score (scores >= 0: their bits
-// order as unsigned), then the blocks above it and the first ties by index, in index order, then the tail.
 constexpr int QSA_SEL_THREADS = 1024;
-__global__ void __launch_bounds__(QSA_SEL_THREADS) k_idx_select(const float* __restrict__ scores, int* __restrict__ cells,
-                                                                int* __restrict__ n_cells, int max_pools, const int* pos0p,
-                                                                int card, LaneRows lr) {
-    const int t = blockIdx.x, tid = threadIdx.x, p = row_pos(lr, pos0p, t), nv = (p + 1) / QSA_POOL, n_tail = (p + 1) % QSA_POOL;
-    if (nv <= QSA_TOP) {
-        if (tid == 0) n_cells[t] = -1;
-        return;
-    }
-    const unsigned* key = reinterpret_cast<const unsigned*>(scores + (size_t) t * max_pools);
+
+// the want-th largest of the n keys key(i) (as unsigned) in a block of QSA_SEL_THREADS threads, want <= n: thr, the
+// threshold key, and want_eq, how many of the keys equal to it are among the want largest. Four 8-bit radix passes
+// (scores share their high bits: per key, the first pass's atomics all hit two or three bins and queue, so a warp's
+// keys of one bin are counted with one atomic)
+template <class Key>
+__device__ __forceinline__ void qsa_radix(const Key& key, int n, unsigned want0, unsigned& thr, unsigned& want_eq) {
+    const int tid = threadIdx.x;
     __shared__ unsigned hist[256];
     __shared__ unsigned prefix_s, want_s;
-    unsigned prefix = 0, mask = 0, want = QSA_TOP;   // find the want-th largest among keys matching prefix on mask
+    unsigned prefix = 0, mask = 0, want = want0;   // find the want-th largest among keys matching prefix on mask
     for (int shift = 24; shift >= 0; shift -= 8) {
         for (int b = tid; b < 256; b += QSA_SEL_THREADS) hist[b] = 0;
         __syncthreads();
-        // a warp's keys of one bin counted with one atomic (scores share their high bits: per key, the first pass's
-        // atomics all hit two or three bins and queue)
-        for (int j0 = 0; j0 < nv; j0 += QSA_SEL_THREADS) {
+        for (int j0 = 0; j0 < n; j0 += QSA_SEL_THREADS) {
             const int j = j0 + tid;
-            const unsigned k = j < nv ? key[j] : 0u;
-            const bool in = j < nv && (k & mask) == prefix;
+            const unsigned k = j < n ? key(j) : 0u;
+            const bool in = j < n && (k & mask) == prefix;
             const unsigned bin = in ? (k >> shift) & 255u : 256u;
             const unsigned peers = __match_any_sync(0xffffffffu, bin);
             if (in && (tid & 31) == __ffs(peers) - 1) atomicAdd(&hist[bin], (unsigned) __popc(peers));
@@ -275,8 +279,38 @@ __global__ void __launch_bounds__(QSA_SEL_THREADS) k_idx_select(const float* __r
         mask |= 255u << shift;
         __syncthreads();
     }
-    // prefix: the threshold key; `want` ties at it are kept (the first by index). Contiguous chunks per thread
-    const unsigned thr = prefix;
+    thr = prefix;
+    want_eq = want;
+}
+
+// in-place inclusive scan of s[0 .. QSA_SEL_THREADS) (Hillis-Steele over the block)
+__device__ __forceinline__ void qsa_scan(int* s) {
+    const int tid = threadIdx.x;
+    for (int o = 1; o < QSA_SEL_THREADS; o <<= 1) {
+        const int a = tid >= o ? s[tid - o] : 0;
+        __syncthreads();
+        s[tid] += a;
+        __syncthreads();
+    }
+}
+
+// the prompt path's selection (every card scores every block on the gathered keys): row t's attended positions on this
+// card (block j owned by card kv_card(j)), as local indices kv_local_block(j) * 4 + p % 4, ascending, into cells[t]
+// (n_cells[t] of them), or n_cells[t] = -1 when every visible block is kept (dense). A block per row: the QSA_TOP-th
+// highest score (scores >= 0: their bits order as unsigned), then the blocks above it and the first ties by index, in
+// index order, then the tail.
+__global__ void __launch_bounds__(QSA_SEL_THREADS) k_idx_select(const float* __restrict__ scores, int* __restrict__ cells,
+                                                                int* __restrict__ n_cells, int max_pools, const int* pos0p,
+                                                                int card, LaneRows lr) {
+    const int t = blockIdx.x, tid = threadIdx.x, p = row_pos(lr, pos0p, t), nv = (p + 1) / QSA_POOL, n_tail = (p + 1) % QSA_POOL;
+    if (nv <= QSA_TOP) {
+        if (tid == 0) n_cells[t] = -1;
+        return;
+    }
+    const unsigned* key = reinterpret_cast<const unsigned*>(scores + (size_t) t * max_pools);
+    unsigned thr, want;
+    qsa_radix([&](int j) { return key[j]; }, nv, QSA_TOP, thr, want);
+    // `want` ties at thr are kept (the first by index). Contiguous chunks per thread
     const int chunk = (nv + QSA_SEL_THREADS - 1) / QSA_SEL_THREADS, j0 = min(nv, tid * chunk), j1 = min(nv, j0 + chunk);
     int n_gt = 0, n_eq = 0;
     for (int j = j0; j < j1; ++j) {
@@ -288,14 +322,7 @@ __global__ void __launch_bounds__(QSA_SEL_THREADS) k_idx_select(const float* __r
     s_gt[tid] = n_gt;
     s_eq[tid] = n_eq;
     __syncthreads();
-    // exclusive scans (Hillis-Steele over the block)
-    for (int o = 1; o < QSA_SEL_THREADS; o <<= 1) {
-        const int a = tid >= o ? s_gt[tid - o] : 0, e = tid >= o ? s_eq[tid - o] : 0;
-        __syncthreads();
-        s_gt[tid] += a;
-        s_eq[tid] += e;
-        __syncthreads();
-    }
+    qsa_scan(s_eq);
     // which blocks of the chunk are taken (ties: the first `want` by index), then how many of them this card owns
     const int eq_start = s_eq[tid] - n_eq;
     int own = 0;
@@ -311,12 +338,7 @@ __global__ void __launch_bounds__(QSA_SEL_THREADS) k_idx_select(const float* __r
     __syncthreads();
     s_gt[tid] = own;
     __syncthreads();
-    for (int o = 1; o < QSA_SEL_THREADS; o <<= 1) {
-        const int a = tid >= o ? s_gt[tid - o] : 0;
-        __syncthreads();
-        s_gt[tid] += a;
-        __syncthreads();
-    }
+    qsa_scan(s_gt);
     int out = s_gt[tid] - own;   // owned selected blocks before this chunk
     int* row = cells + (size_t) t * QSA_MAXSEL;
     {
@@ -338,6 +360,187 @@ __global__ void __launch_bounds__(QSA_SEL_THREADS) k_idx_select(const float* __r
         if (kv_card(jt) == card)
             for (int m = 0; m < n_tail; ++m) row[n++] = kv_local_block(jt) * QSA_POOL + (p - n_tail + 1 + m) % QSA_POOL;
         n_cells[t] = n;
+    }
+}
+
+// the exchange's flag protocol (as the chunk ring's rb_signal / rb_wait): the block's writes, a barrier, one system
+// fence, the flag; the reader spins on the flag (a peer that never writes sets err bit 1), fences, then reads with
+// __ldcg
+__device__ __forceinline__ bool qx_wait(const unsigned* flag, unsigned tag, unsigned* err, long long t0) {
+    while (*(const volatile unsigned*) flag != tag)
+        if (clock64() - t0 > 4000000000LL) {
+            atomicOr(err, 1u);
+            return false;
+        }
+    return true;
+}
+__device__ __forceinline__ size_t qx_slot(int set, int from, int t) { return ((size_t) set * NCARD + from) * MAXT + t; }
+
+// decode, part 1, rows with more than QSA_TOP visible blocks: this card's list, its QSA_TOP highest blocks (key
+// descending, then index ascending: k_idx_select's order) in index order as words key | local block << 32, into its own
+// list and every other card's slot, then its flag on each. A card with QSA_TOP or fewer visible blocks sends them all
+__global__ void __launch_bounds__(QSA_SEL_THREADS) k_idx_pick_send(const float* __restrict__ ls, int ld, QsaX x, const int* pos0p, LaneRows lr,
+                                                                  const unsigned* tagp, int call) {
+    const unsigned tag = *tagp * 256u + (unsigned) call + 1u;
+    const int t = blockIdx.x, tid = threadIdx.x, g = x.card, set = tag & 1, p = row_pos(lr, pos0p, t), nv = (p + 1) / QSA_POOL;
+    if (nv <= QSA_TOP) return;
+    const int nl = kv_owned_blocks(nv, g);
+    const unsigned* key = reinterpret_cast<const unsigned*>(ls + (size_t) t * ld);
+    unsigned long long* own = x.own + (size_t) t * QSA_TOP;
+    auto put = [&](int i, unsigned k, int jl) {
+        const unsigned long long w = (unsigned long long) k | ((unsigned long long) (unsigned) jl << 32);
+        own[i] = w;
+#pragma unroll
+        for (int c = 1; c < NCARD; ++c) x.peer_in[(g + c) % NCARD][qx_slot(set, g, t) * QSA_TOP + i] = w;
+    };
+    if (nl <= QSA_TOP) {
+        for (int jl = tid; jl < nl; jl += QSA_SEL_THREADS) put(jl, key[jl], jl);
+    } else {
+        unsigned thr, want;
+        qsa_radix([&](int j) { return key[j]; }, nl, QSA_TOP, thr, want);
+        const int chunk = (nl + QSA_SEL_THREADS - 1) / QSA_SEL_THREADS, j0 = min(nl, tid * chunk), j1 = min(nl, j0 + chunk);
+        int n_eq = 0;
+        for (int j = j0; j < j1; ++j) n_eq += key[j] == thr;
+        __shared__ int s_eq[QSA_SEL_THREADS], s_tk[QSA_SEL_THREADS];
+        s_eq[tid] = n_eq;
+        __syncthreads();
+        qsa_scan(s_eq);
+        const int eq_start = s_eq[tid] - n_eq;
+        int took = 0;
+        {
+            int eq_before = eq_start;
+            for (int j = j0; j < j1; ++j) {
+                const unsigned k = key[j];
+                took += k > thr || (k == thr && eq_before++ < (int) want);
+            }
+        }
+        s_tk[tid] = took;
+        __syncthreads();
+        qsa_scan(s_tk);
+        int out = s_tk[tid] - took, eq_before = eq_start;
+        for (int j = j0; j < j1; ++j) {
+            const unsigned k = key[j];
+            if (k > thr || (k == thr && eq_before++ < (int) want)) put(out++, k, j);
+        }
+    }
+    __syncthreads();
+    if (tid == 0) {
+        __threadfence_system();
+#pragma unroll
+        for (int c = 1; c < NCARD; ++c) *(volatile unsigned*) (x.peer_flags[(g + c) % NCARD] + qx_slot(set, g, t)) = tag;
+    }
+}
+
+// decode, part 2: the other cards' lists (their flags at the call's tag) and this card's, then the union's QSA_TOP
+// highest in k_idx_select's order: keys above the threshold, and of the keys at it the lowest block indices (a second
+// select, over the indices, when not all of them are taken). This card's taken blocks (its list is in index order) and
+// the tail into cells, as k_idx_select writes them; dense rows: n_cells -1
+__global__ void __launch_bounds__(QSA_SEL_THREADS) k_idx_pick_merge(QsaX x, int* __restrict__ cells, int* __restrict__ n_cells,
+                                                                   const int* pos0p, LaneRows lr, const unsigned* tagp, int call) {
+    const unsigned tag = *tagp * 256u + (unsigned) call + 1u;
+    const int t = blockIdx.x, tid = threadIdx.x, g = x.card, set = tag & 1, p = row_pos(lr, pos0p, t), nv = (p + 1) / QSA_POOL,
+              n_tail = (p + 1) % QSA_POOL;
+    if (nv <= QSA_TOP) {
+        if (tid == 0) n_cells[t] = -1;
+        return;
+    }
+    __shared__ unsigned uk[NCARD * QSA_TOP], uj[NCARD * QSA_TOP];
+    __shared__ int off[NCARD + 1], s_tk[QSA_SEL_THREADS];
+    __shared__ unsigned n_eq_s;
+    if (tid == 0) {
+        int o = 0;
+        for (int k = 0; k < NCARD; ++k) {
+            off[k] = o;
+            o += min(QSA_TOP, kv_owned_blocks(nv, k));
+        }
+        off[NCARD] = o;
+        n_eq_s = 0;
+        const long long t0 = clock64();
+        for (int c = 1; c < NCARD; ++c)
+            if (!qx_wait(x.flags + qx_slot(set, (g + c) % NCARD, t), tag, x.err, t0)) break;
+        __threadfence_system();
+    }
+    __syncthreads();
+    for (int k = 0; k < NCARD; ++k) {
+        const int n = off[k + 1] - off[k];
+        const unsigned long long* src = k == g ? x.own + (size_t) t * QSA_TOP : x.in + qx_slot(set, k, t) * QSA_TOP;
+        for (int i = tid; i < n; i += QSA_SEL_THREADS) {
+            const unsigned long long w = __ldcg(src + i);
+            uk[off[k] + i] = (unsigned) w;
+            uj[off[k] + i] = (unsigned) (w >> 32) * NCARD + k;
+        }
+    }
+    __syncthreads();
+    const int U = off[NCARD];
+    unsigned thr, want;
+    qsa_radix([&](int i) { return uk[i]; }, U, QSA_TOP, thr, want);
+    {
+        unsigned e = 0;
+        for (int i = tid; i < U; i += QSA_SEL_THREADS) e += uk[i] == thr;
+        if (e) atomicAdd(&n_eq_s, e);
+    }
+    __syncthreads();
+    unsigned jthr = 0xffffffffu;   // ties at thr with an index up to jthr are taken
+    if (want < n_eq_s) {
+        unsigned t2, w2;
+        qsa_radix([&](int i) { return uk[i] == thr ? ~uj[i] : 0u; }, U, want, t2, w2);
+        jthr = ~t2;
+    }
+    const int n_own = off[g + 1] - off[g];
+    const int i = off[g] + tid;
+    const bool take = tid < n_own && (uk[i] > thr || (uk[i] == thr && uj[i] <= jthr));
+    s_tk[tid] = take;
+    __syncthreads();
+    qsa_scan(s_tk);
+    int* row = cells + (size_t) t * QSA_MAXSEL;
+    if (take) {
+        const int out = s_tk[tid] - 1, jl = (int) uj[i] / NCARD;
+#pragma unroll
+        for (int m = 0; m < QSA_POOL; ++m) row[out * QSA_POOL + m] = jl * QSA_POOL + m;
+    }
+    if (tid == 0) {
+        int n = s_tk[QSA_SEL_THREADS - 1] * QSA_POOL;
+        const int jt = p / QSA_POOL;   // the tail's block (incomplete)
+        if (kv_card(jt) == g)
+            for (int m = 0; m < n_tail; ++m) row[n++] = kv_local_block(jt) * QSA_POOL + (p - n_tail + 1 + m) % QSA_POOL;
+        n_cells[t] = n;
+    }
+}
+
+// the prompt path: this card's keys of the blocks the chunk's T rows see into every card's keys (its own too), 16
+// threads a key; the last block to finish raises this card's flag on the others. Chunks seeing QSA_TOP or fewer blocks
+// need no keys (dense): no copy, no flag, no wait
+__global__ void __launch_bounds__(256) k_idx_gather(const __half* __restrict__ pooled, KvPages g, QsaX x, const int* pos0p, int T,
+                                                   const unsigned* tagp, int call) {
+    const unsigned tag = *tagp * 256u + (unsigned) call + 1u;
+    const int card = x.card, nv = (*pos0p + T) / QSA_POOL;
+    if (nv <= QSA_TOP) return;
+    const int nl = kv_owned_blocks(nv, card), part = threadIdx.x % 16;
+    for (int jl = blockIdx.x * 16 + threadIdx.x / 16; jl < nl; jl += gridDim.x * 16) {
+        const int j = jl * NCARD + card;
+        const uint4 v = *reinterpret_cast<const uint4*>(pooled + kvp_block(g, j) + part * 8);
+#pragma unroll
+        for (int k = 0; k < NCARD; ++k) *reinterpret_cast<uint4*>(x.peer_keys[k] + (size_t) j * QSA_DIM + part * 8) = v;
+    }
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        __threadfence_system();
+        if (atomicAdd(x.gcount, 1u) == gridDim.x - 1) {   // every block's copies are out
+            *x.gcount = 0;
+            __threadfence_system();
+#pragma unroll
+            for (int c = 1; c < NCARD; ++c) *(volatile unsigned*) (x.peer_gflags[(card + c) % NCARD] + card) = tag;
+        }
+    }
+}
+__global__ void k_idx_gather_wait(QsaX x, const int* pos0p, int T, const unsigned* tagp, int call) {
+    const unsigned tag = *tagp * 256u + (unsigned) call + 1u;
+    if ((*pos0p + T) / QSA_POOL <= QSA_TOP) return;
+    if (threadIdx.x == 0) {
+        const long long t0 = clock64();
+        for (int c = 1; c < NCARD; ++c)
+            if (!qx_wait(x.gflags + (x.card + c) % NCARD, tag, x.err, t0)) break;
+        __threadfence_system();
     }
 }
 

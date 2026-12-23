@@ -41,18 +41,30 @@
 #include <thread>
 #include <vector>
 
+#ifdef SFNX_SERVER_TEST
+#include "sfnx_server_fake.hpp"
+#else
 #include "../src/batch.hpp"
 #include "../src/engine.hpp"
-#include "../src/env.hpp"
 #include "../src/session.hpp"
+#endif
+#include "../src/env.hpp"
 #include "sfnx_input.hpp"
+#include "serve_sched.hpp"
 
 namespace {
 
 using sfnx::Input;
 using sfnx::MAX_SLOTS;
 using sfnx::Running;
+// the reply's end and the token that opens each message (the turn checkpoints): front/engine_limits.py ENGINE_IDS
+#if FNX_NANO
+const std::vector<int> EOS{2};   // </s>
+constexpr int TURN = 3;          // [INST]
+#else
 const std::vector<int> EOS{248044, 248046};
+constexpr int TURN = 248045;
+#endif
 
 std::mutex out_mu;
 void say(const std::string& line) {
@@ -380,7 +392,7 @@ constexpr int ADMIT_REPLY = 2048;
 // Measured on 4x RTX 3090s: the copy runs at ~100K tokens/s (153 ms for a 10K-token shared prefix, 1.34 s at 128K)
 // against ~2K tokens/s for a cold re-prefill (64.8 s at 128K). MIN keeps the copy off shared prefixes too short for
 // it to pay (~15 ms at 1K, which the read path's own checkpoint reuse serves); TAIL stops copying a donor whose
-// reply has run so far past the shared prefix that most of what would be copied is state the newcomer drops.
+// history runs so far past the usable checkpoint that most of what would be copied is state the newcomer drops.
 constexpr size_t LIVE_CLONE_MIN = 1024, LIVE_CLONE_TAIL = 4096;
 // FNX_ARENA: while experts are lent to the K/V pool, a lane idle this long has its conversation parked to host memory
 // (an agent between tool calls comes back within seconds; an ended conversation never does), so the pages free and
@@ -395,8 +407,63 @@ struct Server {
     std::shared_ptr<fnx::ConvCache> cache;
     std::vector<Slot> slots;
     long clock = 0;
+    // FNX_READ_DECODE_SHARE=s (0 to 0.5; default 0, one window after each chunk): while a long prompt is read, the decoding
+    // lanes get about s of the time: after each pass but the last, windows until they have run s / (1 - s) of the pass's
+    const double read_share = [] {
+        const double v = fnx::env_num("FNX_READ_DECODE_SHARE", 0.0);
+        if (!(v >= 0.0 && v <= 0.5)) throw std::runtime_error("FNX_READ_DECODE_SHARE: 0 to 0.5");
+        return v;
+    }();
     int reading = -1;   // the slot whose prompt is being read (its lane is never parked for room)
     std::unique_ptr<fnx::BatchDecoder> dec;   // FNX_BATCH_DRAFTS: the batched windows carry drafts
+
+    sfnx::ServeSched<fnx::BatchDecoder::Pending> pipe;
+    std::vector<std::pair<int, fnx::Finish>> pipe_done;
+
+    void settle_pipe(fnx::BatchDecoder::Pending& p, const std::vector<int>& rows) {
+        std::vector<int> limit;
+        for (int i : rows) limit.push_back(slots[(size_t) i].max_new - slots[(size_t) i].produced);
+        const auto got = dec->settle(p, limit, [&](int r, int tok) {
+            Slot& sl = slots[(size_t) rows[(size_t) r]];
+            say("BT " + std::to_string(rows[(size_t) r]) + " " + std::to_string(tok));
+            ++sl.produced;
+        });
+        for (size_t r = 0; r < rows.size(); ++r) {
+            const int i = rows[r];
+            const Slot& sl = slots[(size_t) i];
+            if (got[r].eos) pipe_done.emplace_back(i, fnx::Finish::stop);
+            else if (sl.produced >= sl.max_new || slot_stopped(i))
+                pipe_done.emplace_back(i, slot_stopped(i) ? fnx::Finish::cancel : fnx::Finish::length);
+        }
+    }
+
+    void drain_pipe() {
+        pipe.drain([&](auto& p, const auto& rows) { settle_pipe(p, rows); });
+        // finish_slot reads route counters too: only after every window is committed.
+        const auto done = std::move(pipe_done);
+        pipe_done.clear();
+        for (const auto& d : done) finish_slot(d.first, d.second);
+    }
+
+    fnx::BatchDecoder::Pending launch_pipe(const std::vector<int>& rows) {
+        std::vector<fnx::BatchLane*> ls;
+        for (int i : rows) { ls.push_back(&slots[(size_t) i].bl); ++slots[(size_t) i].rounds; }
+        return dec->launch(ls);
+    }
+
+    bool pipe_ready(const std::vector<int>& rows) {
+        if (!pipe_done.empty()) return false;
+        std::vector<fnx::BatchLane*> ls;
+        for (int i : rows) ls.push_back(&slots[(size_t) i].bl);
+        fnx::BatchDecoder::fit(ls);
+        int want = 0;
+        for (int i : rows) {
+            const Slot& sl = slots[(size_t) i];
+            want += std::max(0, pages_for(e.lane_pos(sl.lane) + sl.bl.rows()) - e.lane_pages(sl.lane));
+        }
+        // A shortage goes through the ordinary admission/parking path after a drain.
+        return want <= e.free_pages();
+    }
 
     // slot i's request is ended by BSTOP <i>, or by a STOP that came while it was the latest request line (STOP acts on
     // the latest request, which here decodes in a slot)
@@ -408,6 +475,7 @@ struct Server {
     // free pool pages until `need` are free: the idle lanes' conversations to host memory, least recently used first
     // (never slot `keep`'s); false when the idle lanes do not hold enough
     bool make_room(int need, int keep) {
+        drain_pipe();
         while (e.free_pages() < need) {
             int k = -1;
             for (int i = 0; i < (int) slots.size(); ++i) {
@@ -434,6 +502,7 @@ struct Server {
         bool lent = false;
         for (int v : e.arena_lent()) lent = lent || v > 0;
         if (!lent) return;
+        drain_pipe();
         const int was = e.lane();
         for (int i = 0; i < (int) slots.size(); ++i) {
             Slot& s = slots[(size_t) i];
@@ -451,11 +520,12 @@ struct Server {
         cache->budget = (size_t) a.cache_mib << 20;
         slots.resize((size_t) a.batch);
         slots[0].lane = 0;
-        slots[0].sess = std::make_unique<fnx::Session>(e, a.K, a.lookup, EOS, 248045, cache, 0);
+        slots[0].sess = std::make_unique<fnx::Session>(e, a.K, a.lookup, EOS, TURN, cache, 0);
         // every lane and every window graph now: what they take, taken before the first request
         for (int i = 1; i < a.batch; ++i) lane_for(i);
         if (a.batch > 1 && fnx::batch_drafts() != fnx::BatchDrafts::off)
             dec = std::make_unique<fnx::BatchDecoder>(e, a.K, a.lookup, EOS, fnx::batch_drafts());
+        e.prefill_windows = [this] { return any_decoding(); };   // progress() below runs their windows
         e.warm_graphs();
     }
 
@@ -465,7 +535,7 @@ struct Server {
         Slot& sl = slots[(size_t) slot];
         if (sl.lane < 0) {
             sl.lane = e.add_lane();
-            sl.sess = std::make_unique<fnx::Session>(e, a.K, a.lookup, EOS, 248045, cache, sl.lane);
+            sl.sess = std::make_unique<fnx::Session>(e, a.K, a.lookup, EOS, TURN, cache, sl.lane);
         }
         return *sl.sess;
     }
@@ -578,13 +648,30 @@ struct Server {
         sl.idle_since = std::chrono::steady_clock::now();
         int busy = 0;
         for (const Slot& o : slots) busy += o.decoding;
-        std::fprintf(stderr, "sfnx: slot %d done: %d tokens in %.0f ms (%s), %d slots decoding%s\n", i, sl.produced, ms, fnx::finish_name(f), busy,
-                     dec ? (", drafts " + std::to_string(sl.bl.accepted) + " of " + std::to_string(sl.bl.offered)).c_str() : "");
+        std::fprintf(stderr, "sfnx: slot %d done: %d tokens in %.0f ms (%s), %d slots decoding%s; graph captures so far %llu solo, %llu batched, "
+                             "%llu draft, %.0f ms\n",
+                     i, sl.produced, ms, fnx::finish_name(f), busy,
+                     dec ? (", drafts " + std::to_string(sl.bl.accepted) + " of " + std::to_string(sl.bl.offered)).c_str() : "", e.captures_solo,
+                     e.captures_batched, e.captures_draft, e.captures_ms);
         save_routes();
     }
 
     // one window for every decoding slot: a row each
     void decode_step() {
+        if (!pipe.empty()) {
+            bool stopped = false;
+            for (int i = 0; i < (int) slots.size(); ++i)
+                stopped = stopped || ((slots[(size_t) i].decoding || slots[(size_t) i].paused) && slot_stopped(i));
+            if (stopped) drain_pipe();
+            else {
+                bool ready = true;
+                pipe.step([&](auto& p, const auto& rows) { settle_pipe(p, rows); },
+                          [&](const auto& rows) { return ready = pipe_ready(rows); },
+                          [&](const auto& rows) { return launch_pipe(rows); });
+                if (!ready || !pipe_done.empty()) drain_pipe();
+                return;
+            }
+        }
         for (int i = 0; i < (int) slots.size(); ++i)
             if (slots[(size_t) i].paused && slot_stopped(i)) {
                 slots[(size_t) i].paused = false;
@@ -664,11 +751,17 @@ struct Server {
                 ls.push_back(&slots[(size_t) i].bl);
                 limit.push_back(slots[(size_t) i].max_new - slots[(size_t) i].produced);
             }
+            if (fnx::staged() && fnx::stage_slots() >= 2 && ls.size() >= 2) {
+                pipe.start(rows, [&](const auto& group) { return launch_pipe(group); });
+                return;
+            }
             for (int i : rows) ++slots[(size_t) i].rounds;
-            const auto got = dec->window(ls, limit, [&](int r, int tok) {
+            auto emit = [&](int r, int tok) {
                 say("BT " + std::to_string(rows[(size_t) r]) + " " + std::to_string(tok));
                 ++slots[(size_t) rows[(size_t) r]].produced;
-            });
+            };
+            std::vector<fnx::BatchDecoder::Emitted> got;
+            got = dec->window(ls, limit, emit);
             for (size_t r = 0; r < rows.size(); ++r) {
                 const int i = rows[r];
                 if (got[r].eos) finish_slot(i, fnx::Finish::stop);
@@ -715,21 +808,34 @@ struct Server {
     // batch read; slot -1, a solo read, ends on a BYIELD it can give way to), the decoding slots' windows. A decoding
     // window that finds no room is no failure of the read's request: it ends the engine, as it does outside a read
     std::function<void(int, int)> progress(int slot, long seq) {
-        return [this, slot, seq](int done, int total) {
+        auto since = std::make_shared<std::chrono::steady_clock::time_point>(std::chrono::steady_clock::now());
+        return [this, slot, seq, since](int done, int total) {
             say("PP " + std::to_string(done) + " " + std::to_string(total));
             if (in.stop_now) throw Interrupted{done};
             if (slot >= 0 ? in.yielded(slot, seq) || in.bstopped(slot, seq) : solo_yield_to(seq) >= 0) throw Interrupted{done};
             if (!any_decoding()) return;
+            const auto t0 = std::chrono::steady_clock::now();
+            const std::chrono::duration<double> pass = t0 - *since;
+            // nothing after the last pass (at most a first window's rows left): the read's first token is next, and then its
+            // lane decodes with the others. A prompt of one pass reads as fast as without a share. A pass's chunks are
+            // reported one by one once all of it is read: what the lane holds by now says whether it was the last
+            const int read = std::max(done, e.lane_pos(e.lane()));
+            const double budget_s = read < total - fnx::MAXT ? pass.count() * read_share / (1.0 - read_share) : 0.0;
             try {
-                decode_step();
+                do {
+                    decode_step();
+                } while (any_decoding() && !in.stop_now && std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count() < budget_s);
+                drain_pipe();   // the next prompt chunk/checkpoint may call Engine
             } catch (const fnx::Refused& ex) {
                 throw std::runtime_error(std::string("a decoding window during a prompt read: ") + ex.what());
             }
+            *since = std::chrono::steady_clock::now();
         };
     }
 
     // the idle slot whose lane holds the longest prefix of the prompt (prefer on a tie; -1: no idle slot)
     int best_slot(const std::vector<int>& ids, int prefer) {
+        drain_pipe();
         int best = -1;
         size_t best_n = 0;
         const int was = e.lane();
@@ -781,6 +887,7 @@ struct Server {
     }
 
     void solo(const GenReq& r) {
+        drain_pipe();
         const Running running(in, r.seq);
         yield_said = false;
         int slot = best_slot(r.ids, 0);
@@ -836,15 +943,26 @@ struct Server {
         const fnx::Finish f = s.generate(r.max_new, r.s, [&](int t) { say("T " + std::to_string(t)); }, &in.stop_now, st);
         done_line(st, f);
         std::fprintf(stderr, "sfnx: slot %d: prompt %d tokens = %d reused + %d read in %.0f ms, %d generated in %.0f ms (%.1f tok/s), "
-                             "drafts %ld of %ld, %d rounds (%d with lookup drafts, %.2f ms a round)\n",
+                             "drafts %ld of %ld, %d rounds (%d with lookup drafts, %.2f ms a round); graph captures so far %llu solo, "
+                             "%llu batched, %llu draft, %.0f ms\n",
                      slot, st.prompt_tokens, st.reused, st.prompt_tokens - st.reused, st.prompt_ms, st.generated, st.decode_ms,
                      st.generated * 1000.0 / std::max(1.0, st.decode_ms), st.drafts_accepted, st.drafts_offered, st.rounds, st.lookup_rounds,
-                     st.decode_ms / std::max(1, st.rounds));
+                     st.decode_ms / std::max(1, st.rounds), e.captures_solo, e.captures_batched, e.captures_draft, e.captures_ms);
+        // FNX_DECODE_TIMING=1: where its rounds went (with two processes the windows' card time is the first stage's)
+        static const bool timing = fnx::env_flag("FNX_DECODE_TIMING");
+        if (timing && st.rounds)
+            std::fprintf(stderr, "sfnx: slot %d: a round: verify %.2f ms (cards %.2f, launch %.2f), %.2f draft calls %.2f ms (cards %.2f), commit %.2f, "
+                                 "the rest %.2f; %.2f rows a window; %d windows started ahead, %d kept\n",
+                         slot, st.verify_ms / st.rounds, st.verify_gpu_ms / st.rounds, st.launch_ms / st.rounds, (double) st.draft_calls / st.rounds,
+                         st.draft_ms / st.rounds, st.draft_gpu_ms / st.rounds, st.commit_ms / st.rounds,
+                         (st.decode_ms - st.verify_ms - st.draft_ms - st.commit_ms) / st.rounds, 1.0 + (double) st.drafts_offered / st.rounds,
+                         st.ahead, st.ahead_kept);
         slots[(size_t) slot].idle_since = std::chrono::steady_clock::now();
         save_routes();
     }
 
     void admit(const GenReq& r) {
+        drain_pipe();
         if (r.slot < 0 || r.slot >= (int) slots.size() || !slots[(size_t) r.slot].free()) {
             say("ERR BGEN: no such free slot " + std::to_string(r.slot) + " (--batch " + std::to_string(slots.size()) + ")");
             return;
@@ -884,6 +1002,7 @@ struct Server {
                 return;
             }
             decode_step();
+            drain_pipe();
         }
         // best_slot only considers idle lanes. If a decoding lane holds nearly the same sequence, clone its committed
         // state instead of re-reading the whole prompt beside it. The server is single-threaded here, so no window is
@@ -901,7 +1020,7 @@ struct Server {
             // the clone lands at the donor's last checkpoint inside the shared prefix (none: read() would throw the
             // copy away and re-read the whole prompt, the log still saying "cloned"), so that is what must pay
             const size_t c = o.sess->checkpoint_within(k);
-            if (c >= LIVE_CLONE_MIN && h - k <= LIVE_CLONE_TAIL && c > clone_n) {
+            if (c >= LIVE_CLONE_MIN && h - c <= LIVE_CLONE_TAIL && c > clone_n) {
                 donor = j;
                 clone_n = c;
                 donor_tokens = h;
@@ -952,22 +1071,38 @@ struct Server {
             sl.idle_since = std::chrono::steady_clock::now();
             return;
         }
-        // the first token: the prompt's last through a window of this lane alone
+        // the first token: the prompt's last through a window of this lane alone, with what the read left before it
         const auto t1 = std::chrono::steady_clock::now();
-        const std::vector<int> o = e.step({sl.lane}, {r.ids.back()});
+        const std::vector<int> first = s.unread();
+        const int rows = (int) first.size(), p0 = e.lane_pos(sl.lane);
+        const std::vector<int> o = rows == 1 ? e.step({sl.lane}, first) : e.verify_rows({sl.lane}, {rows}, first);
         sl.s = r.s;
         sl.rng.seed(r.s.seed ? *r.s.seed : std::random_device{}());
         sl.recent = tail(r.ids, std::max(1, r.s.pen_last_n));
-        int tok = o[0];
+        int tok = o.back();
         if (r.s.temperature > 0.f) {
             fnx::Engine::Penalties pen;
-            if (fnx::penalizes(r.s)) pen.rows.push_back(fnx::penalty_row(sl.recent, r.s));
-            tok = fnx::sample_token(e.top_tokens(1, pen)[0], r.s, sl.rng);
+            if (fnx::penalizes(r.s)) {
+                pen.rows.resize((size_t) rows);   // only the last row picks
+                pen.rows.back() = fnx::penalty_row(sl.recent, r.s);
+            }
+            tok = fnx::sample_token(e.top_tokens(rows, pen).back(), r.s, sl.rng);
         }
+        if (rows > 1) e.commit_rows({rows});
         say("T " + std::to_string(tok));
         st.generated = 1;
         st.decode_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t1).count();
         const bool more = !is_eos(tok) && r.max_new > 1;
+        // the draft layer over the window's rows, where it reads them, before the admission is answered: should the last stage's
+        // process fail there, no request was told that it succeeded. Else the answer comes first, and the reply's state after it
+        const bool drafts = dec && fnx::batch_drafts() == fnx::BatchDrafts::mtp && (rows > 1 || fnx::reads_last_rows());
+        const auto start = [&] {
+            std::vector<int> ctx(r.ids);
+            ctx.push_back(tok);
+            sl.bl.start(sl.lane, r.s, sl.rng, std::move(ctx));
+        };
+        if (drafts && more) start(), dec->open(sl.bl, first, p0);
+        else if (drafts) dec->read(sl.lane, first, p0, tok);
         done_line(st, is_eos(tok) ? fnx::Finish::stop : fnx::Finish::length);
         say("BADM " + std::to_string(i) + (more ? " 1" : " 0"));
         if (!more) {
@@ -980,11 +1115,7 @@ struct Server {
         sl.rounds = 0;
         sl.x = tok;
         sl.recent.push_back(tok);
-        if (dec) {
-            std::vector<int> ctx(r.ids);
-            ctx.push_back(tok);
-            sl.bl.start(sl.lane, r.s, sl.rng, std::move(ctx));
-        }
+        if (dec && !drafts) start();
         sl.t0 = t1;
         int busy = 0;
         for (const Slot& o : slots) busy += o.decoding;
@@ -992,20 +1123,22 @@ struct Server {
                      st.prompt_tokens, st.reused, st.prompt_tokens - st.reused, st.prompt_ms, busy);
     }
 
+    std::chrono::milliseconds look_every = UPKEEP;   // run(), with nothing asked and nothing decoding (sfnx_server_test: sooner)
     void run() {
         std::string line;
         long seq = 0;
         for (;;) {
             // requests first; the decoding slots' window when none is waiting
             upkeep();
-            if (!in.next(line, seq, !any_decoding(), std::chrono::duration_cast<std::chrono::milliseconds>(UPKEEP))) {
-                if (in.closed()) return;
+            if (!any_decoding()) e.check_pair();   // idle: no call finds out that the two processes' pair was stopped
+            if (!in.next(line, seq, !any_decoding(), look_every)) {
+                if (in.closed()) { drain_pipe(); return; }
                 decode_step();
                 continue;
             }
             if (line.empty()) continue;
             const std::string cmd = line.substr(0, line.find(' '));
-            if (cmd == "QUIT") return;
+            if (cmd == "QUIT") { drain_pipe(); return; }
             if (cmd != "GEN" && cmd != "BGEN" && cmd != "GENI" && cmd != "BGENI") {
                 say("ERR " + cmd + ": not supported by sfnx");
                 continue;
@@ -1067,6 +1200,7 @@ void check_test_prompt() {
 
 }  // namespace
 
+#ifndef SFNX_SERVER_TEST
 int main(int argc, char** argv) {
     Args a;
     try {
@@ -1083,6 +1217,7 @@ int main(int argc, char** argv) {
     std::optional<fnx::Mtp> mtp;
     std::optional<fnx::Engine> e;
     try {
+        fnx::set_split_context(a.max_ctx, a.batch, true);   // what the auto FF split budgets for (FNX_FF_BLOCKS=auto)
         m.emplace(a.gguf.c_str());
         mtp.emplace(*m, a.mtp_dir, a.draft_vocab);
         e.emplace(*m, a.max_ctx, a.batch);
@@ -1099,7 +1234,7 @@ int main(int argc, char** argv) {
                      "sfnx: loaded in %.1f s, context %d, MTP K=%d, lookup %d, %d slot(s); %d cards, sums between them %s; K/V pool "
                      "(%s) %d positions free; VRAM free %s MiB\n",
                      std::chrono::duration<double>(std::chrono::steady_clock::now() - t_load).count(), a.max_ctx, a.K, a.lookup, a.batch,
-                     fnx::NCARD, fnx::ring_f32() ? "fp32" : "fp16",
+                     fnx::NCARD, fnx::ring_f32() ? "fp32" : fnx::ring_direct() ? "fp16, straight to every card" : "fp16",
 #if FNX_27B
                      "f16", e->free_pages() * fnx::S27_PP, vfree.c_str());
 #else
@@ -1108,7 +1243,7 @@ int main(int argc, char** argv) {
         if (fnx::NCARD > 3)
             std::fprintf(stderr, "sfnx: %d cards builds and passes the CPU checks but has not been validated on hardware "
                                  "(docs/verification.md, \"Other card counts\")\n", fnx::NCARD);
-        say("INFO engine=sfnx version=0.2 spec=" + std::to_string(a.K) + " conversation_cache_mib=" + std::to_string(a.cache_mib) +
+        say("INFO engine=sfnx version=0.2 spec=" + std::to_string(a.K) + " conversation_cache_mib=" + std::to_string(a.cache_mib) + " turn=" + std::to_string(TURN) +
             (a.batch > 1 ? " batch_slots=" + std::to_string(a.batch) + " slot_cache=1" : ""));
         say("READY " + std::to_string(a.max_ctx) + " stop");
         std::thread reader([&] { in.run(); });
@@ -1121,6 +1256,15 @@ int main(int argc, char** argv) {
     } catch (const std::exception& ex) {
         fail(ex);
     }
+    // _Exit skips PipeFirst's destructor. Stop its worker explicitly after sessions
+    // have dropped their saved states and run() has drained every window.
+    if (fnx::remote_next()) try {
+        e->stop_remote();
+    } catch (const std::exception& ex) {
+        fail(ex);
+    }
     std::fflush(stdout);
     std::_Exit(0);
 }
+
+#endif

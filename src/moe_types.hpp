@@ -10,8 +10,12 @@
 namespace fnx {
 
 // gate|up: whole rows of N columns, as stored
-constexpr bool moe_gu_type_ok(uint32_t t) { return t == T_Q4_K || t == T_Q5_K || t == T_Q5_1 || t == T_Q8_0 || t == T_Q6_K; }
-// down: a card's 32-column blocks, the K-quants repacked (T_Q5_KS, T_Q6_KS)
-constexpr bool moe_down_type_ok(uint32_t t) { return t == T_Q5_1 || t == T_Q8_0 || t == T_Q5_KS || t == T_Q6_KS; }
+constexpr bool moe_gu_type_ok(uint32_t t) {
+    return t == T_Q4_K || t == T_Q5_K || t == T_Q5_1 || t == T_Q8_0 || t == T_Q6_K || t == T_IQ3_XXS || t == T_IQ2_S || t == T_IQ4_XS;
+}
+// down: a card's 32-column blocks, the K-quants and Q2_0 repacked (T_Q5_KS, T_Q6_KS, T_Q2_0S)
+constexpr bool moe_down_type_ok(uint32_t t) {
+    return t == T_Q5_1 || t == T_Q8_0 || t == T_Q5_KS || t == T_Q6_KS || t == T_Q5_0 || t == T_IQ4_NL || t == T_Q2_0S;
+}
 
 }  // namespace fnx

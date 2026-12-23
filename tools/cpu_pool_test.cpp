@@ -1,0 +1,987 @@
+// The CPU expert pool on the CPU alone (src/cpu_pool.hpp, src/numa_arena.hpp, src/cpu_mailbox.hpp):
+//   - each AVX2 kernel against its scalar twin (src/cpu_mx_ref.hpp), bit for bit;
+//   - the arena's units against the experts they were filled from, its slot table, its pages' NUMA node;
+//   - whole batches at DeepSeek's shape (5120 -> 2304 -> 5120, SwiGLU clamped at 10) and Nano's (768 -> 4096 -> 768,
+//     relu(16 tanh(x/16))^2), on one part and on two, bit for bit against the scalar reference at 1, 2, 4, 8 and 18
+//     threads, every gate / up split and several down bands, with the entries in other orders;
+//   - batches back to back through an oversubscribed pool, workers sleeping or spinning between them (the handoff);
+//   - the same batches against the f32 math of the dequantized weights (ggml's MXFP4 to_float, $LLAMA's
+//     ggml-quants.c): the tolerance;
+//   - the mailbox through FakeDevice: sequence numbers over slots and tags, self-answered calls, two stages at once,
+//     every refusal, the card's timeout, the service held, stopped and aborted;
+//   - calibration runs and gives numbers (their values are the bench's, in a test window).
+// What the box cannot show (one NUMA node, mbind or move_pages refused) is printed as NOT CHECKED. Exits 1 after
+// reporting every failure.
+//   bin/cpu_pool_test
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <memory>
+#include <stdexcept>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include "../src/cpu_mailbox.hpp"
+#include "../src/cpu_mx_ref.hpp"
+#include "../src/cpu_pool.hpp"
+#include "../src/numa_arena.hpp"
+
+// ggml-quants.c at $LLAMA (llama.cpp a37cc46), compiled from its source (the Makefile): ggml's own MXFP4
+// dequantization, the f32 reference's weights. Its other functions call these four of ggml.c's; the test calls only
+// dequantize_row_mxfp4, which needs none of them, so they stop the test if they are ever reached
+extern "C" {
+void dequantize_row_mxfp4(const void* x, float* y, int64_t k);
+[[noreturn]] void ggml_abort(const char* file, int line, const char*, ...) {
+    std::fprintf(stderr, "cpu_pool_test: ggml_abort at %s:%d\n", file, line);
+    std::abort();
+}
+[[noreturn]] size_t ggml_row_size(int, int64_t) {
+    std::fprintf(stderr, "cpu_pool_test: ggml_row_size reached\n");
+    std::abort();
+}
+[[noreturn]] const char* ggml_type_name(int) {
+    std::fprintf(stderr, "cpu_pool_test: ggml_type_name reached\n");
+    std::abort();
+}
+[[noreturn]] size_t ggml_type_size(int) {
+    std::fprintf(stderr, "cpu_pool_test: ggml_type_size reached\n");
+    std::abort();
+}
+}
+
+using namespace fnx::cpu;
+
+namespace {
+
+int fails = 0;
+void fail(const std::string& m) {
+    std::printf("FAIL: %s\n", m.c_str());
+    ++fails;
+}
+void not_checked(const std::string& m) { std::printf("NOT CHECKED: %s\n", m.c_str()); }
+void ok(const std::string& m) { std::printf("ok: %s\n", m.c_str()); }
+
+uint64_t now_ns() {
+    return (uint64_t) std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
+struct Rng {
+    uint64_t s;
+    explicit Rng(uint64_t seed) : s(seed * 0x9E3779B97F4A7C15ull + 0x632BE59BD9B4E019ull) {}
+    uint32_t u32() {
+        s ^= s << 13;
+        s ^= s >> 7;
+        s ^= s << 17;
+        return (uint32_t) (s >> 32);
+    }
+    float uni() { return (float) (u32() >> 8) * (1.0f / 16777216.0f); }
+    float sym() { return uni() * 2.0f - 1.0f; }
+    float normal() {
+        const float a = std::max(uni(), 1e-7f), b = uni();
+        return std::sqrt(-2.0f * std::log(a)) * std::cos(6.28318531f * b);
+    }
+    int below(int n) { return (int) (u32() % (uint32_t) n); }
+};
+
+bool same_bits(const float* a, const float* b, size_t n, size_t* at) {
+    for (size_t i = 0; i < n; ++i)
+        if (std::memcmp(&a[i], &b[i], 4) != 0) {
+            if (at) *at = i;
+            return false;
+        }
+    return true;
+}
+
+// ---------------------------------------------------------------- the kernels against their twins
+void test_kernels() {
+    Rng r(1);
+    {   // exp: a sweep, the clamps, signed zeros, tiny and huge values
+        std::vector<float> x;
+        for (int i = -20000; i <= 20000; ++i) x.push_back((float) i * 0.005f);
+        for (float v : {0.0f, -0.0f, 86.0f, -86.0f, 88.0f, -88.0f, 87.99f, -86.01f, 1e-30f, -1e-30f, 1e30f, -1e30f, 0.34657359f, -0.34657359f})
+            x.push_back(v);
+        for (int i = 0; i < 4096; ++i) x.push_back(r.sym() * 120.0f);
+        while (x.size() % 8) x.push_back(0.5f);
+        std::vector<float> y(x.size());
+        kern::exp(x.data(), y.data(), (int) x.size());
+        int bad = 0;
+        double worst = 0;
+        for (size_t i = 0; i < x.size(); ++i) {
+            const float t = ref::exp_twin(x[i]);
+            if (std::memcmp(&t, &y[i], 4) != 0 && bad++ < 3)
+                fail("exp(" + std::to_string(x[i]) + "): AVX2 " + std::to_string(y[i]) + ", twin " + std::to_string(t));
+            if (x[i] >= -86.0f && x[i] <= 88.0f) worst = std::max(worst, std::fabs((double) t / std::exp((double) x[i]) - 1.0));
+        }
+        if (!bad) ok("exp: AVX2 = twin on " + std::to_string(x.size()) + " values");
+        if (worst > 3e-7) fail("exp: relative error " + std::to_string(worst) + " against e^x");
+        else ok("exp: relative error " + std::to_string(worst) + " against e^x on [-86, 88]");
+    }
+    {   // activations, both kinds, clamped and not
+        const int n = 8192;
+        std::vector<float> g(n), u(n), h(n);
+        for (int i = 0; i < n; ++i) {
+            const float sc = i % 4 == 0 ? 40.0f : i % 4 == 1 ? 3.0f : i % 4 == 2 ? 0.01f : 200.0f;
+            g[(size_t) i] = r.sym() * sc;
+            u[(size_t) i] = r.sym() * sc;
+        }
+        g[0] = u[0] = 0.0f;
+        g[1] = -0.0f;
+        u[1] = -0.0f;
+        g[2] = 10.0f;
+        u[2] = -10.0f;
+        struct K {
+            Act a;
+            float lim;
+            const char* name;
+        };
+        for (const K& k : {K{Act::SWIGLU, 10.0f, "SwiGLU, clamp 10"}, K{Act::SWIGLU, 0.0f, "SwiGLU, no clamp"},
+                           K{Act::RELU2, 16.0f, "relu(16 tanh(x/16))^2"}, K{Act::RELU2, 0.0f, "relu^2"}}) {
+            kern::act(k.a, k.lim, k.a == Act::SWIGLU ? g.data() : nullptr, u.data(), h.data(), n);
+            int bad = 0;
+            for (int i = 0; i < n; ++i) {
+                const float t = ref::act(k.a, k.lim, g[(size_t) i], u[(size_t) i]);
+                if (std::memcmp(&t, &h[(size_t) i], 4) != 0 && bad++ < 3)
+                    fail(std::string(k.name) + " at g " + std::to_string(g[(size_t) i]) + " u " + std::to_string(u[(size_t) i]) + ": AVX2 " +
+                         std::to_string(h[(size_t) i]) + ", twin " + std::to_string(t));
+            }
+            if (!bad) ok(std::string("activation ") + k.name + ": AVX2 = twin on " + std::to_string(n) + " values");
+        }
+    }
+    {   // h blocks: random, zero, exact ties (round half away from zero), one large value
+        int bad = 0, n = 0;
+        auto one = [&](const float* h, const char* what) {
+            int8_t q1[32], q2[32];
+            float d1, d2;
+            int32_t c1, c2;
+            kern::quant32(h, q1, &d1, &c1);
+            ref::quant_h(h, q2, &d2, &c2);
+            ++n;
+            if ((std::memcmp(q1, q2, 32) || std::memcmp(&d1, &d2, 4) || c1 != c2) && bad++ < 3) fail(std::string("h block (") + what + "): AVX2 and twin differ");
+        };
+        float h[32];
+        for (int k = 0; k < 2000; ++k) {
+            const float sc = k % 3 == 0 ? 1e-3f : k % 3 == 1 ? 7.0f : 300.0f;
+            for (float& v : h) v = r.normal() * sc;
+            one(h, "random");
+        }
+        for (float& v : h) v = 0.0f;
+        one(h, "zero");
+        for (int j = 0; j < 32; ++j) h[j] = (float) (j - 16) + 0.5f;   // amax 15.5: ties once scaled? use 127 below
+        h[0] = 127.0f;                                                 // d = 1: every x.5 is a tie
+        one(h, "ties");
+        {
+            int8_t q[32];
+            float d;
+            int32_t c;
+            kern::quant32(h, q, &d, &c);
+            if (q[1] != -15 || q[31] != 16 || q[17] != 2) fail("h block ties: not rounded half away from zero (q[1] " + std::to_string(q[1]) + ")");
+        }
+        for (float& v : h) v = r.sym();
+        h[5] = -1e6f;
+        one(h, "one large value");
+        if (!bad) ok("h blocks: AVX2 = twin on " + std::to_string(n) + " blocks (ties away from zero)");
+    }
+    {   // q8_1 rows' scales and sums, extremes and f16 subnormal scales included
+        const int kb = 160;
+        std::vector<uint8_t> row((size_t) kb * 36);
+        for (int b = 0; b < kb; ++b) {
+            uint8_t* blk = row.data() + (size_t) b * 36;
+            const uint16_t hd = b % 7 == 0 ? (uint16_t) (1 + r.below(1023)) : ref::float_to_half(r.uni() * 0.1f);
+            std::memcpy(blk, &hd, 2);
+            for (int j = 0; j < 32; ++j) blk[4 + j] = (uint8_t) (int8_t) (b % 5 == 0 ? (j % 2 ? 127 : -127) : r.below(255) - 127);
+        }
+        std::vector<float> d((size_t) kb);
+        std::vector<int32_t> c((size_t) kb);
+        kern::prep_row(row.data(), kb, d.data(), c.data());
+        int bad = 0;
+        for (int b = 0; b < kb; ++b) {
+            const uint8_t* blk = row.data() + (size_t) b * 36;
+            uint16_t hd;
+            std::memcpy(&hd, blk, 2);
+            int s = 0;
+            for (int j = 0; j < 32; ++j) s += (int8_t) blk[4 + j];
+            const float dr = ref::half_to_float(hd);
+            if ((std::memcmp(&dr, &d[(size_t) b], 4) || c[(size_t) b] != -12 * s) && bad++ < 3) fail("q8_1 row block " + std::to_string(b));
+        }
+        if (!bad) ok("q8_1 rows: scales and sums as the twin's on " + std::to_string(kb) + " blocks");
+    }
+}
+
+// ---------------------------------------------------------------- models: shapes, random experts, arenas
+struct Src {
+    std::vector<uint8_t> gate, up, down;   // the GGUF's layouts
+};
+void rand_mx(std::vector<uint8_t>& v, size_t blocks, Rng& r, int e0, int e1) {
+    v.resize(blocks * 17);
+    for (size_t b = 0; b < blocks; ++b) {
+        uint8_t* p = v.data() + b * 17;
+        p[0] = (uint8_t) (e0 + r.below(e1 - e0 + 1));
+        for (int j = 1; j < 17; j += 4) {
+            const uint32_t w = r.u32();
+            for (int k = 0; k < 4 && j + k < 17; ++k) p[j + k] = (uint8_t) (w >> (8 * k));
+        }
+    }
+}
+
+struct Model {
+    const char* name = "";
+    ExpertShape s;
+    float lim = 0;
+    int layers = 0, slots = 0;
+    std::vector<Src> src;                    // [layer * slots + slot]
+    std::vector<std::vector<int>> expert;    // [layer][slot]: the expert it holds
+    const Src& of(int l, int sl) const { return src[(size_t) (l * slots + sl)]; }
+};
+
+Model make_model(const char* name, const ExpertShape& s, float lim, int layers, int slots, uint64_t seed) {
+    Model M;
+    M.name = name;
+    M.s = s;
+    M.lim = lim;
+    M.layers = layers;
+    M.slots = slots;
+    Rng r(seed);
+    for (int l = 0; l < layers; ++l) {
+        std::vector<int> ids((size_t) s.nexp);
+        for (int e = 0; e < s.nexp; ++e) ids[(size_t) e] = e;
+        for (int e = s.nexp - 1; e > 0; --e) std::swap(ids[(size_t) e], ids[(size_t) r.below(e + 1)]);
+        M.expert.emplace_back(ids.begin(), ids.begin() + slots);
+        for (int sl = 0; sl < slots; ++sl) {
+            Src x;
+            if (s.gated) rand_mx(x.gate, (size_t) s.ff * s.kb(), r, 118, 123);
+            rand_mx(x.up, (size_t) s.ff * s.kb(), r, 118, 123);
+            rand_mx(x.down, (size_t) s.n_out * s.nb(), r, 118, 123);
+            M.src.push_back(std::move(x));
+        }
+    }
+    return M;
+}
+
+std::unique_ptr<NumaArena> make_arena(const Model& M, const std::vector<int>& nodes) {
+    auto A = std::make_unique<NumaArena>(M.s, nodes, std::vector<int>((size_t) M.layers, M.slots));
+    for (int l = 0; l < M.layers; ++l)
+        for (int sl = 0; sl < M.slots; ++sl) {
+            const Src& x = M.of(l, sl);
+            A->fill(l, sl, M.s.gated ? x.gate.data() : nullptr, x.up.data(), x.down.data());
+            A->set_slot(l, M.expert[(size_t) l][(size_t) sl], sl);
+        }
+    return A;
+}
+
+void test_arena(const Model& M, const NumaArena& A) {
+    const ExpertShape& s = M.s;
+    const size_t rb = s.row_bytes_in(), rd = s.row_bytes_ff();
+    int bad = 0;
+    int cover = 0;
+    for (int p = 0; p < A.parts(); ++p) {
+        if (A.b0(p) != cover) fail(std::string(M.name) + " arena: part " + std::to_string(p) + " starts at block " + std::to_string(A.b0(p)));
+        cover = A.b1(p);
+        for (int l = 0; l < M.layers; ++l) {
+            for (int m = NumaArena::GATE; m <= NumaArena::DOWN; ++m) {
+                if (!A.has(m)) continue;
+                if (A.span(p, l, m) != A.unit(p, l, m, 0, 0) || A.span_bytes(p, l, m) != (size_t) A.nbp(p) * A.slots(l) * A.unit_bytes(m))
+                    fail("span of part " + std::to_string(p) + " layer " + std::to_string(l));
+                if (l + 1 < M.layers && m == NumaArena::DOWN && A.unit(p, l, m, A.nbp(p) - 1, A.slots(l) - 1) + A.unit_bytes(m) > A.unit(p, l + 1, NumaArena::GATE + !A.has(NumaArena::GATE), 0, 0))
+                    fail("layer " + std::to_string(l) + "'s units overlap the next layer's");
+            }
+            for (int sl = 0; sl < M.slots; ++sl) {
+                const Src& x = M.of(l, sl);
+                for (int b = 0; b < A.nbp(p); ++b) {
+                    const size_t off = (size_t) (A.b0(p) + b) * 32 * rb;
+                    if (s.gated && std::memcmp(A.unit(p, l, NumaArena::GATE, b, sl), x.gate.data() + off, 32 * rb) && bad++ < 3)
+                        fail("gate unit differs from its expert's rows");
+                    if (std::memcmp(A.unit(p, l, NumaArena::UP, b, sl), x.up.data() + off, 32 * rb) && bad++ < 3) fail("up unit differs");
+                    const uint8_t* u = A.unit(p, l, NumaArena::DOWN, b, sl);
+                    for (int n = 0; n < s.n_out; ++n)
+                        if (std::memcmp(u + (size_t) n * 17, x.down.data() + (size_t) n * rd + (size_t) (A.b0(p) + b) * 17, 17) && bad++ < 3)
+                            fail("down unit row " + std::to_string(n) + " differs");
+                }
+            }
+        }
+    }
+    if (cover != s.nb()) fail(std::string(M.name) + " arena: parts cover blocks to " + std::to_string(cover) + " of " + std::to_string(s.nb()));
+    if (!bad) ok(std::string(M.name) + " arena, " + std::to_string(A.parts()) + " part(s): every unit holds its expert's bytes");
+}
+
+void test_slots(NumaArena& A) {
+    const int e0 = A.expert_of(0, 0), e1 = A.expert_of(0, 1);
+    bool threw = false;
+    try {
+        A.set_slot(0, e1, 0);   // slot 0 holds e0
+    } catch (const std::exception&) {
+        threw = true;
+    }
+    if (!threw) fail("set_slot: a slot holding another expert was given away");
+    A.set_slot(0, e0, -1);
+    if (A.slot_of(0, e0) != -1 || A.expert_of(0, 0) != -1) fail("set_slot: clearing");
+    A.set_slot(0, e1, 0);   // e1 moves from slot 1 to slot 0
+    if (A.slot_of(0, e1) != 0 || A.expert_of(0, 1) != -1 || A.expert_of(0, 0) != e1) fail("set_slot: moving an expert");
+    A.set_slot(0, e1, 1);
+    A.set_slot(0, e0, 0);
+    if (A.slot_of(0, e0) != 0 || A.slot_of(0, e1) != 1) fail("set_slot: back");
+    ok("slot table: give, refuse, clear, move");
+}
+
+void test_placement(const NumaArena& A, const char* what) {
+    for (int p = 0; p < A.parts(); ++p) {
+        const Placement pl = A.placement(p);
+        const NodeMem& m = A.mem(p);
+        const std::string tag = std::string(what) + " part " + std::to_string(p) + " (node " + std::to_string(A.node(p)) + ")";
+        if (!m.mbind) not_checked(tag + ": mbind (refused: " + m.mbind_err + "); the first touch from the node's CPUs placed the pages");
+        if (!pl.checked) {
+            not_checked(tag + ": where its pages are (" + pl.method + ")");
+            continue;
+        }
+        if (!pl.ok()) fail(tag + ": pages off the node: " + pl.detail + " by " + pl.method);
+        else ok(tag + ": every page on its node (" + pl.method + ": " + pl.detail + "), " + std::to_string(pl.huge_bytes >> 20) + " MiB on huge pages");
+    }
+}
+
+// ---------------------------------------------------------------- batches
+struct TB {
+    int layer = 0, T = 0;
+    std::vector<MbEnt> ent;
+    std::vector<int> slot;
+    std::vector<float> x;      // [T][k_in], the f32 rows
+    std::vector<uint8_t> xq;   // [T] q8_1 rows
+    std::string what;
+};
+
+TB make_batch(const Model& M, Rng& r, int layer, int T, const std::vector<int>& nrows, const std::string& what, float xscale = 1.0f) {
+    TB b;
+    b.layer = layer;
+    b.T = T;
+    b.what = what;
+    const int ne = (int) nrows.size();
+    std::vector<int> sl((size_t) M.slots);
+    for (int i = 0; i < M.slots; ++i) sl[(size_t) i] = i;
+    for (int i = M.slots - 1; i > 0; --i) std::swap(sl[(size_t) i], sl[(size_t) r.below(i + 1)]);
+    for (int i = 0; i < ne; ++i) {
+        MbEnt e{};
+        e.expert = M.expert[(size_t) layer][(size_t) sl[(size_t) i]];
+        e.n = nrows[(size_t) i];
+        std::vector<int> rows((size_t) T);
+        for (int t = 0; t < T; ++t) rows[(size_t) t] = t;
+        for (int t = T - 1; t > 0; --t) std::swap(rows[(size_t) t], rows[(size_t) r.below(t + 1)]);
+        for (int k = 0; k < e.n; ++k) {
+            e.row[k] = (uint8_t) rows[(size_t) k];
+            e.w[k] = 0.05f + 0.5f * r.uni();
+        }
+        b.ent.push_back(e);
+        b.slot.push_back(sl[(size_t) i]);
+    }
+    const size_t qr = (size_t) M.s.kb() * 36;
+    b.x.resize((size_t) T * M.s.k_in);
+    b.xq.resize((size_t) T * qr);
+    for (int t = 0; t < T; ++t) {
+        const float sc = xscale * (t % 3 == 2 ? 4.0f : 1.0f);   // some rows past the SwiGLU clamp
+        for (int k = 0; k < M.s.k_in; ++k) b.x[(size_t) t * M.s.k_in + k] = r.normal() * sc;
+        ref::q81_row(&b.x[(size_t) t * M.s.k_in], M.s.k_in, b.xq.data() + (size_t) t * qr);
+    }
+    return b;
+}
+
+constexpr uint32_t SENTINEL = 0x7fc0deadu;
+
+struct Out {
+    std::vector<float> v;   // [parts][MB_ROWS][n_out]
+    uint32_t mask = 0;
+};
+
+Out reference(const Model& M, const NumaArena& A, const TB& b) {
+    Out o;
+    const size_t no = (size_t) M.s.n_out;
+    o.v.assign((size_t) A.parts() * MB_ROWS * no, 0.0f);
+    std::vector<ref::Expert> ex;
+    for (size_t i = 0; i < b.ent.size(); ++i) {
+        const Src& x = M.of(b.layer, b.slot[i]);
+        ex.push_back({M.s.gated ? x.gate.data() : nullptr, x.up.data(), x.down.data()});
+    }
+    int b0[MB_MAX_PARTS], b1[MB_MAX_PARTS];
+    float* out[MB_MAX_PARTS];
+    for (int p = 0; p < A.parts(); ++p) {
+        b0[p] = A.b0(p);
+        b1[p] = A.b1(p);
+        out[p] = o.v.data() + (size_t) p * MB_ROWS * no;
+    }
+    o.mask = ref::batch(M.s, M.lim, A.parts(), b0, b1, b.xq.data(), (size_t) M.s.kb() * 36, b.ent.data(), (int) b.ent.size(), ex.data(), out, no);
+    return o;
+}
+
+Out run_pool(CpuPool& pool, const Model& M, const TB& b, const std::vector<int>& order) {
+    Out o;
+    const size_t no = (size_t) M.s.n_out;
+    float sv;
+    std::memcpy(&sv, &SENTINEL, 4);
+    o.v.assign((size_t) pool.parts() * MB_ROWS * no, sv);
+    std::vector<MbEnt> ent;
+    std::vector<int> slot;
+    for (int i : order) {
+        ent.push_back(b.ent[(size_t) i]);
+        slot.push_back(b.slot[(size_t) i]);
+    }
+    Batch bt;
+    bt.layer = b.layer;
+    bt.nrows = b.T;
+    bt.xq = b.xq.data();
+    bt.xq_row = (size_t) M.s.kb() * 36;
+    bt.ent = ent.data();
+    bt.slot = slot.data();
+    bt.nent = (int) ent.size();
+    bt.lim = M.lim;
+    for (int p = 0; p < pool.parts(); ++p) bt.out[p] = o.v.data() + (size_t) p * MB_ROWS * no;
+    bt.out_stride = no;
+    o.mask = pool.run(bt);
+    return o;
+}
+
+// rows in the mask bit for bit; the rest untouched
+bool compare(const Out& got, const Out& want, int parts, size_t no, std::string& why) {
+    if (got.mask != want.mask) {
+        why = "rows mask " + std::to_string(got.mask) + ", want " + std::to_string(want.mask);
+        return false;
+    }
+    for (int p = 0; p < parts; ++p)
+        for (int t = 0; t < MB_ROWS; ++t) {
+            const float* g = got.v.data() + ((size_t) p * MB_ROWS + t) * no;
+            const float* w = want.v.data() + ((size_t) p * MB_ROWS + t) * no;
+            size_t at = 0;
+            if (want.mask >> t & 1) {
+                if (!same_bits(g, w, no, &at)) {
+                    char buf[160];
+                    std::snprintf(buf, sizeof buf, "part %d row %d value %zu: %.9g, reference %.9g", p, t, at, g[at], w[at]);
+                    why = buf;
+                    return false;
+                }
+            } else {
+                for (size_t i = 0; i < no; ++i)
+                    if (std::memcmp(&g[i], &SENTINEL, 4) != 0) {
+                        why = "part " + std::to_string(p) + " row " + std::to_string(t) + " (no entry) was written";
+                        return false;
+                    }
+            }
+        }
+    return true;
+}
+
+std::vector<TB> batches(const Model& M, uint64_t seed) {
+    Rng r(seed);
+    std::vector<TB> v;
+    v.push_back(make_batch(M, r, 0, 1, {1}, "1 row, 1 expert"));
+    v.push_back(make_batch(M, r, 1 % M.layers, 2, {2, 1}, "2 rows, 2 experts"));
+    v.push_back(make_batch(M, r, 0, 4, {3, 1, 2, 4, 1}, "4 rows, 5 experts"));
+    v.push_back(make_batch(M, r, 1 % M.layers, 16, {16, 9, 1, 5, 2, 12}, "16 rows, 6 experts (16 and 9 rows among them)"));
+    v.push_back(make_batch(M, r, 0, 6, {1, 1, 1, 1, 1, 1, 1, 1}, "6 rows, 8 one-row experts"));
+    return v;
+}
+
+void test_batches(const Model& M, NumaArena& A, const std::vector<TB>& bs, const std::vector<Out>& want, const std::vector<int>& thread_counts) {
+    const size_t no = (size_t) M.s.n_out;
+    const std::string tag = std::string(M.name) + ", " + std::to_string(A.parts()) + " part(s)";
+    struct Cfg {
+        int threads, gu_split, dn_rows;
+    };
+    std::vector<Cfg> cfgs;
+    for (int th : thread_counts) cfgs.push_back({th, 0, 0});
+    const int mid = thread_counts.size() > 2 ? thread_counts[2] : thread_counts.back();
+    for (int sp : {1, 2, 4}) cfgs.push_back({mid, sp, 0});
+    for (int dr : {8, 40, M.s.n_out}) cfgs.push_back({mid, 0, dr});
+    for (const Cfg& c : cfgs) {
+        PoolOpts po;
+        po.threads = c.threads;
+        po.gu_split = c.gu_split;
+        po.dn_rows = c.dn_rows;
+        po.spin_us = 2000;
+        std::unique_ptr<CpuPool> pool;
+        try {
+            pool = std::make_unique<CpuPool>(A, po);
+        } catch (const std::exception& e) {
+            fail(tag + ": pool of " + std::to_string(c.threads) + " threads: " + e.what());
+            continue;
+        }
+        int bad = 0, runs = 0;
+        for (size_t i = 0; i < bs.size(); ++i) {
+            const TB& b = bs[i];
+            const int ne = (int) b.ent.size();
+            std::vector<std::vector<int>> orders;
+            std::vector<int> id((size_t) ne);
+            for (int k = 0; k < ne; ++k) id[(size_t) k] = k;
+            orders.push_back(id);
+            std::vector<int> rev(id.rbegin(), id.rend());
+            orders.push_back(rev);
+            Rng r(1000 + i);
+            std::vector<int> sh = id;
+            for (int k = ne - 1; k > 0; --k) std::swap(sh[(size_t) k], sh[(size_t) r.below(k + 1)]);
+            orders.push_back(sh);
+            for (const auto& ord : orders) {
+                const Out got = run_pool(*pool, M, b, ord);
+                ++runs;
+                std::string why;
+                if (!compare(got, want[i], A.parts(), no, why) && bad++ < 3)
+                    fail(tag + ", " + std::to_string(c.threads) + " threads, gu_split " + std::to_string(c.gu_split) + ", dn_rows " +
+                         std::to_string(c.dn_rows) + ", " + b.what + ": " + why);
+            }
+        }
+        if (!bad)
+            ok(tag + ": " + std::to_string(runs) + " runs bit for bit as the reference at " + std::to_string(c.threads) + " threads/part" +
+               (c.gu_split ? ", gu_split " + std::to_string(c.gu_split) : "") + (c.dn_rows ? ", dn_rows " + std::to_string(c.dn_rows) : "") +
+               " (entries in 3 orders)");
+    }
+}
+
+// back-to-back batches through one pool with more threads than the box has CPUs, its workers sleeping after every
+// batch (spin 0) and spinning (spin 20 ms): every handoff from a batch to the next (the generation, the ticket, the
+// sleepers' wake) under preemption, a worker waking late for a batch already done included; each result bit for bit
+void test_back_to_back(const Model& M, NumaArena& A, const std::vector<TB>& bs, const std::vector<Out>& want) {
+    const size_t no = (size_t) M.s.n_out;
+    const std::string tag = std::string(M.name) + ", " + std::to_string(A.parts()) + " part(s), back to back";
+    const int pick[4] = {0, 1, 0, 4};   // the small batches: 1 row x 1 expert, 2 x 2, 1 x 1, 6 rows x 8 one-row experts
+    for (int spin : {0, 20000}) {
+        PoolOpts po;
+        po.threads = 18;
+        po.spin_us = spin;
+        CpuPool pool(A, po);
+        int bad = 0, runs = 0;
+        for (int k = 0; k < 600; ++k) {
+            const int i = pick[k % 4];
+            const TB& b = bs[(size_t) i];
+            std::vector<int> id(b.ent.size());
+            for (size_t q = 0; q < id.size(); ++q) id[q] = (int) q;
+            const Out got = run_pool(pool, M, b, id);
+            ++runs;
+            std::string why;
+            if (!compare(got, want[(size_t) i], A.parts(), no, why) && bad++ < 3)
+                fail(tag + ", workers spinning " + std::to_string(spin) + " us, batch " + std::to_string(k) + ": " + why);
+        }
+        if (!bad)
+            ok(tag + ": " + std::to_string(runs) + " batches bit for bit, 18 threads a part, workers spinning " + std::to_string(spin) + " us");
+    }
+}
+
+// ---------------------------------------------------------------- the f32 math of the dequantized weights
+double act_f64(Act a, double lim, double g, double u) {
+    if (a == Act::SWIGLU) {
+        if (lim > 0) {
+            g = std::min(g, lim);
+            u = std::max(std::min(u, lim), -lim);
+        }
+        return g / (1.0 + std::exp(-g)) * u;
+    }
+    double r = lim > 0 ? lim * std::tanh(u / lim) : u;
+    r = std::max(r, 0.0);
+    return r * r;
+}
+
+// sum over parts of the pool's partials against the f32 / f64 math, for every row of every batch: x as the device
+// had it in f32 (the whole int8 path's error) and x as its q8_1 rows say (the CPU's own: h's int8 and the sums' order)
+void test_tolerance(const Model& M, const NumaArena& A, const std::vector<TB>& bs, const std::vector<Out>& got, double bar_x, double bar_q) {
+    const ExpertShape& s = M.s;
+    const size_t no = (size_t) s.n_out, rb = s.row_bytes_in(), rd = s.row_bytes_ff();
+    double worst_x = 0, worst_q = 0, sum_x = 0, sum_q = 0;
+    int nrow = 0;
+    std::vector<float> wg((size_t) s.ff * s.k_in), wu((size_t) s.ff * s.k_in), wd((size_t) s.n_out * s.ff);
+    for (size_t bi = 0; bi < bs.size(); ++bi) {
+        const TB& b = bs[bi];
+        std::vector<double> rx((size_t) b.T * no, 0.0), rq((size_t) b.T * no, 0.0);
+        // x as dequantized from its q8_1 rows
+        std::vector<float> xd((size_t) b.T * s.k_in);
+        for (int t = 0; t < b.T; ++t)
+            for (int k = 0; k < s.kb(); ++k) {
+                const uint8_t* blk = b.xq.data() + ((size_t) t * s.kb() + k) * 36;
+                uint16_t hd;
+                std::memcpy(&hd, blk, 2);
+                for (int j = 0; j < 32; ++j) xd[(size_t) t * s.k_in + k * 32 + j] = ref::half_to_float(hd) * (float) (int8_t) blk[4 + j];
+            }
+        for (size_t i = 0; i < b.ent.size(); ++i) {
+            const Src& e = M.of(b.layer, b.slot[i]);
+            for (int r = 0; r < s.ff; ++r) {
+                if (s.gated) dequantize_row_mxfp4(e.gate.data() + (size_t) r * rb, &wg[(size_t) r * s.k_in], s.k_in);
+                dequantize_row_mxfp4(e.up.data() + (size_t) r * rb, &wu[(size_t) r * s.k_in], s.k_in);
+            }
+            for (int n = 0; n < s.n_out; ++n) dequantize_row_mxfp4(e.down.data() + (size_t) n * rd, &wd[(size_t) n * s.ff], s.ff);
+            const MbEnt& en = b.ent[i];
+            for (int k = 0; k < en.n; ++k) {
+                const int t = en.row[k];
+                for (int which = 0; which < 2; ++which) {
+                    const float* x = which ? &xd[(size_t) t * s.k_in] : &b.x[(size_t) t * s.k_in];
+                    std::vector<double> h((size_t) s.ff);
+                    for (int r = 0; r < s.ff; ++r) {
+                        double g = 0, u = 0;
+                        const float* pu = &wu[(size_t) r * s.k_in];
+                        const float* pg = &wg[(size_t) r * s.k_in];
+                        for (int c = 0; c < s.k_in; ++c) {
+                            u += (double) pu[c] * x[c];
+                            if (s.gated) g += (double) pg[c] * x[c];
+                        }
+                        h[(size_t) r] = act_f64(s.act, M.lim, g, u);
+                    }
+                    double* out = (which ? rq.data() : rx.data()) + (size_t) t * no;
+                    for (int n = 0; n < s.n_out; ++n) {
+                        double y = 0;
+                        const float* pd = &wd[(size_t) n * s.ff];
+                        for (int r = 0; r < s.ff; ++r) y += (double) pd[r] * h[(size_t) r];
+                        out[n] += (double) en.w[k] * y;
+                    }
+                }
+            }
+        }
+        for (int t = 0; t < b.T; ++t) {
+            if (!(got[bi].mask >> t & 1)) continue;
+            double ex = 0, eq = 0, nx = 0, nq = 0;
+            for (size_t n = 0; n < no; ++n) {
+                double v = 0;
+                for (int p = 0; p < A.parts(); ++p) v += got[bi].v[((size_t) p * MB_ROWS + t) * no + n];
+                ex += (v - rx[(size_t) t * no + n]) * (v - rx[(size_t) t * no + n]);
+                eq += (v - rq[(size_t) t * no + n]) * (v - rq[(size_t) t * no + n]);
+                nx += rx[(size_t) t * no + n] * rx[(size_t) t * no + n];
+                nq += rq[(size_t) t * no + n] * rq[(size_t) t * no + n];
+            }
+            const double rel_x = std::sqrt(ex / nx), rel_q = std::sqrt(eq / nq);
+            worst_x = std::max(worst_x, rel_x);
+            worst_q = std::max(worst_q, rel_q);
+            sum_x += rel_x;
+            sum_q += rel_q;
+            ++nrow;
+        }
+    }
+    char buf[320];
+    std::snprintf(buf, sizeof buf,
+                  "%s: relative L2 error a row against ggml-dequantized f32 math, %d rows: x as f32 worst %.4f%% mean %.4f%% (bar %.2f%%); "
+                  "x as its q8_1 rows worst %.4f%% mean %.4f%% (bar %.2f%%)",
+                  M.name, nrow, 100 * worst_x, 100 * sum_x / nrow, 100 * bar_x, 100 * worst_q, 100 * sum_q / nrow, 100 * bar_q);
+    if (worst_x > bar_x || worst_q > bar_q) fail(buf);
+    else ok(buf);
+}
+
+// ---------------------------------------------------------------- the mailbox
+struct Mem {
+    void* p = nullptr;
+    explicit Mem(size_t n) {
+        p = std::aligned_alloc(64, (n + 63) / 64 * 64);
+        if (!p) throw std::runtime_error("aligned_alloc");
+        std::memset(p, 0, (n + 63) / 64 * 64);
+    }
+    ~Mem() { std::free(p); }
+};
+
+// one call through the mailbox: publish, wait, check against the reference
+bool call_ok(const FakeDevice& dev, uint32_t seq, const Model& M, const NumaArena& A, const TB& b, const Out& want, std::string& why) {
+    dev.publish(seq, b.layer, b.T, b.xq.data(), b.ent.data(), (int) b.ent.size());
+    uint32_t err = 0;
+    const FakeDevice::Wait w = dev.wait(seq, 5000000000ull, now_ns, &err);
+    if (w != FakeDevice::DONE) {
+        why = "seq " + std::to_string(seq) + ": " + (w == FakeDevice::ABORTED ? "aborted, err " + std::to_string(err) : std::string("timed out"));
+        return false;
+    }
+    MbRespHead* a = dev.L.resp(dev.base, dev.L.slot_of(seq));
+    if (a->err != 0 || a->parts != (uint32_t) A.parts()) {
+        why = "seq " + std::to_string(seq) + ": err " + std::to_string(a->err) + ", parts " + std::to_string(a->parts);
+        return false;
+    }
+    Out got;
+    const size_t no = (size_t) M.s.n_out;
+    got.mask = a->rows;
+    got.v.resize((size_t) A.parts() * MB_ROWS * no);
+    for (int p = 0; p < A.parts(); ++p)
+        for (int t = 0; t < MB_ROWS; ++t) {
+            float* dst = got.v.data() + ((size_t) p * MB_ROWS + t) * no;
+            if (got.mask >> t & 1) std::memcpy(dst, dev.L.part(a, p, t), no * 4);
+            else   // (a row not in the mask is not the response's: compare only the mask's rows)
+                for (size_t i = 0; i < no; ++i) std::memcpy(&dst[i], &SENTINEL, 4);
+        }
+    return compare(got, want, A.parts(), no, why);
+}
+
+void test_mailbox(const Model& M, NumaArena& A, const std::vector<TB>& bs, const std::vector<Out>& want) {
+    const std::string tag = std::string("mailbox (") + M.name + ", " + std::to_string(A.parts()) + " parts)";
+    PoolOpts po;
+    po.threads = 4;
+    po.spin_us = 2000;
+    CpuPool pool(A, po);
+    MbLayout L;
+    L.k_in = M.s.k_in;
+    L.n_out = M.s.n_out;
+    L.parts = A.parts();
+    L.max_ent = 64;
+    L.slots = 8;
+    SvcOpts so;
+    so.lim = {M.lim};
+    so.idle_us = 20000;
+    {   // sequence: two stages' mailboxes, one service; tags and calls over the slots, a quarter of the calls answered
+        // by the device itself (no cold expert), both stages' devices at once
+        Mem m0(L.bytes()), m1(L.bytes());
+        MbService svc(pool, {{m0.p, L}, {m1.p, L}}, so);
+        std::vector<std::string> errs(2);
+        std::vector<int> done(2, 0), selfs(2, 0);
+        auto dev_thread = [&](int stage) {
+            const FakeDevice dev{L, stage ? m1.p : m0.p};
+            Rng r(77 + stage);
+            for (uint32_t tag = 1; tag <= 6 && errs[(size_t) stage].empty(); ++tag)
+                for (uint32_t call = 0; call < 12 && errs[(size_t) stage].empty(); ++call) {
+                    const uint32_t seq = tag * 64 + call + (uint32_t) stage * 20;
+                    if (r.below(4) == 0) {   // a call with no cold expert: the card answers itself
+                        dev.self_answer(seq);
+                        uint32_t err = 0;
+                        if (dev.wait(seq, 1000000000ull, now_ns, &err) != FakeDevice::DONE) errs[(size_t) stage] = "self-answer not seen";
+                        ++selfs[(size_t) stage];
+                        continue;
+                    }
+                    const size_t bi = (size_t) r.below((int) bs.size());
+                    std::string why;
+                    if (!call_ok(dev, seq, M, A, bs[bi], want[bi], why)) errs[(size_t) stage] = why;
+                    ++done[(size_t) stage];
+                }
+        };
+        std::thread t0(dev_thread, 0), t1(dev_thread, 1);
+        t0.join();
+        t1.join();
+        for (int st = 0; st < 2; ++st)
+            if (!errs[(size_t) st].empty()) fail(tag + ", stage " + std::to_string(st) + ": " + errs[(size_t) st]);
+        const MbService::Stats sv = svc.stats();
+        if (errs[0].empty() && errs[1].empty())
+            ok(tag + ": " + std::to_string(done[0] + done[1]) + " calls over 2 stages x 8 slots x 6 tags bit for bit, " +
+               std::to_string(selfs[0] + selfs[1]) + " self-answered; service " + std::to_string(sv.requests) + " requests, mean " +
+               std::to_string(sv.requests ? sv.busy_us / (double) sv.requests : 0.0) + " us, max " + std::to_string(sv.max_us) + " us");
+        if (sv.requests != (uint64_t) (done[0] + done[1])) fail(tag + ": the service counted " + std::to_string(sv.requests) + " requests");
+    }
+    {   // refusals: each answered seq ^ MB_ABORT with its reason, and the next good call served
+        Mem mm(L.bytes());
+        MbService svc(pool, {{mm.p, L}}, so);
+        const FakeDevice dev{L, mm.p};
+        const TB& g = bs[2];
+        uint32_t seq = 64;
+        int bad = 0, n = 0;
+        // a request written field by field (a count may say more than the slot holds), then its seq
+        auto raw = [&](uint32_t sq, int layer, int nrows, int nent, const TB& b) {
+            MbReqHead* r = L.req(mm.p, L.slot_of(sq));
+            r->layer = (uint16_t) layer;
+            r->nrows = (uint16_t) nrows;
+            r->nent = (uint16_t) nent;
+            r->flags = 0;
+            MbEnt* e = L.ent(r);
+            for (size_t i = 0; i < b.ent.size() && (int) i < L.max_ent; ++i) e[i] = b.ent[i];
+            std::memcpy(L.q8(r), b.xq.data(), (size_t) b.T * L.q8_row());
+            __atomic_store_n(&r->seq, sq, __ATOMIC_RELEASE);
+        };
+        auto expect_abort = [&](const char* what, uint32_t want_err, auto&& mutate) {
+            TB b = g;
+            int layer = b.layer, nrows = b.T, nent = (int) b.ent.size();
+            mutate(b, layer, nrows, nent);
+            ++seq;
+            raw(seq, layer, nrows, nent, b);
+            uint32_t err = 0;
+            const FakeDevice::Wait w = dev.wait(seq, 2000000000ull, now_ns, &err);
+            ++n;
+            if ((w != FakeDevice::ABORTED || err != want_err) && bad++ < 4)
+                fail(tag + ": " + what + ": " + (w == FakeDevice::DONE ? "answered" : w == FakeDevice::TIMEOUT ? "timed out" : "aborted with err " + std::to_string(err)) +
+                     ", want abort " + std::to_string(want_err));
+            ++seq;
+            std::string why;
+            if (!call_ok(dev, seq, M, A, g, want[2], why) && bad++ < 4) fail(tag + ": the good call after '" + what + "': " + why);
+        };
+        expect_abort("layer past the arena's", MB_ERR_LAYER, [&](TB&, int& l, int&, int&) { l = A.layers(); });
+        expect_abort("0 rows", MB_ERR_ROWS, [&](TB&, int&, int& t, int&) { t = 0; });
+        expect_abort("17 rows", MB_ERR_ROWS, [&](TB&, int&, int& t, int&) { t = 17; });
+        expect_abort("more entries than the slot holds", MB_ERR_NENT, [&](TB&, int&, int&, int& ne) { ne = L.max_ent + 1; });
+        expect_abort("expert id past the layer's", MB_ERR_EXPERT, [&](TB& b, int&, int&, int&) { b.ent[0].expert = M.s.nexp; });
+        expect_abort("one expert twice", MB_ERR_EXPERT, [&](TB& b, int&, int&, int&) { b.ent[1].expert = b.ent[0].expert; });
+        expect_abort("an expert with no RAM copy", MB_ERR_COLD, [&](TB& b, int&, int&, int&) {
+            for (int e = 0; e < M.s.nexp; ++e)
+                if (A.slot_of(b.layer, e) < 0) {
+                    b.ent[0].expert = e;
+                    break;
+                }
+        });
+        expect_abort("an entry of 0 rows", MB_ERR_ENTRY, [&](TB& b, int&, int&, int&) { b.ent[0].n = 0; });
+        expect_abort("an entry of 17 rows", MB_ERR_ENTRY, [&](TB& b, int&, int&, int&) { b.ent[0].n = 17; });
+        expect_abort("a row past the window's", MB_ERR_ENTRY, [&](TB& b, int&, int&, int&) { b.ent[0].row[0] = (uint8_t) b.T; });
+        expect_abort("a row twice", MB_ERR_ENTRY, [&](TB& b, int&, int&, int&) {
+            b.ent[0].n = 2;
+            b.ent[0].row[1] = b.ent[0].row[0];
+        });
+        expect_abort("a NaN weight", MB_ERR_WEIGHT, [&](TB& b, int&, int&, int&) { b.ent[0].w[0] = std::nanf(""); });
+        expect_abort("an infinite weight", MB_ERR_WEIGHT, [&](TB& b, int&, int&, int&) { b.ent[0].w[0] = INFINITY; });
+        {   // a seq in the wrong slot, and one at MB_SEQ_END: refused in the slot it sits in
+            int s = 3;
+            for (uint32_t bad_seq : {(uint32_t) (8 * 40 + 5), MB_SEQ_END + 3u}) {
+                MbReqHead* r = L.req(mm.p, s);
+                r->layer = (uint16_t) g.layer;
+                r->nrows = (uint16_t) g.T;
+                r->nent = 0;
+                __atomic_store_n(&r->seq, bad_seq, __ATOMIC_RELEASE);
+                MbRespHead* a = L.resp(mm.p, s);
+                const uint64_t t0 = now_ns();
+                while (__atomic_load_n(&a->seq, __ATOMIC_ACQUIRE) != (bad_seq ^ MB_ABORT) && now_ns() - t0 < 2000000000ull) std::this_thread::yield();
+                ++n;
+                if (a->seq != (bad_seq ^ MB_ABORT) || a->err != MB_ERR_SEQ) fail(tag + ": seq " + std::to_string(bad_seq) + " in slot " + std::to_string(s) + " not refused as MB_ERR_SEQ");
+                s = (int) (MB_SEQ_END + 3u) % L.slots;
+            }
+        }
+        if (!bad) ok(tag + ": " + std::to_string(n) + " malformed requests refused, each with its reason; good calls served between them");
+    }
+    {   // the card's limit: no service at all, then a held one (answered late once let go)
+        Mem mm(L.bytes());
+        const FakeDevice dev{L, mm.p};
+        const TB& g = bs[0];
+        dev.publish(64, g.layer, g.T, g.xq.data(), g.ent.data(), (int) g.ent.size());
+        uint64_t t0 = now_ns();
+        FakeDevice::Wait w = dev.wait(64, 30000000ull, now_ns);
+        const double ms = (double) (now_ns() - t0) / 1e6;
+        if (w != FakeDevice::TIMEOUT || ms < 29.0) fail(tag + ": no service: the wait did not time out at its limit");
+        else ok(tag + ": no service: the card's wait timed out at its limit (" + std::to_string(ms) + " ms)");
+        Mem m2(L.bytes());
+        MbService svc(pool, {{m2.p, L}}, so);
+        const FakeDevice d2{L, m2.p};
+        svc.hold(true);
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        d2.publish(65, g.layer, g.T, g.xq.data(), g.ent.data(), (int) g.ent.size());
+        w = d2.wait(65, 30000000ull, now_ns);
+        if (w != FakeDevice::TIMEOUT) fail(tag + ": held service: the call was answered");
+        svc.hold(false);
+        w = d2.wait(65, 5000000000ull, now_ns);
+        if (w != FakeDevice::DONE) fail(tag + ": held service let go: the call was not answered");
+        else ok(tag + ": held service: the card timed out, then the late answer came once the service was let go");
+    }
+    {   // stopped and aborted with calls pending: the card sees seq ^ MB_ABORT, not its limit
+        const TB& g = bs[0];
+        Mem mm(L.bytes());
+        const FakeDevice dev{L, mm.p};
+        {
+            MbService svc(pool, {{mm.p, L}}, so);
+            svc.hold(true);
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+            dev.publish(66, g.layer, g.T, g.xq.data(), g.ent.data(), (int) g.ent.size());
+            svc.stop();
+        }
+        uint32_t err = 0;
+        FakeDevice::Wait w = dev.wait(66, 1000000000ull, now_ns, &err);
+        if (w != FakeDevice::ABORTED || err != MB_ERR_STOP) fail(tag + ": stop with a call pending: not aborted with MB_ERR_STOP");
+        else ok(tag + ": stop with a call pending: aborted (MB_ERR_STOP)");
+        Mem m2(L.bytes());
+        const FakeDevice d2{L, m2.p};
+        MbService svc(pool, {{m2.p, L}}, so);
+        svc.hold(true);
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        d2.publish(67, g.layer, g.T, g.xq.data(), g.ent.data(), (int) g.ent.size());
+        svc.abort_pending(MB_ERR_STOP);
+        w = d2.wait(67, 1000000000ull, now_ns, &err);
+        svc.hold(false);
+        std::string why;
+        const bool next_ok = call_ok(d2, 68, M, A, g, want[0], why);
+        if (w != FakeDevice::ABORTED || err != MB_ERR_STOP) fail(tag + ": abort_pending: the pending call was not aborted");
+        else if (!next_ok) fail(tag + ": abort_pending: the next call: " + why);
+        else ok(tag + ": abort_pending: the pending call aborted, the next one served");
+    }
+}
+
+void test_calibration(NumaArena& A, float lim) {
+    PoolOpts po;
+    po.threads = 4;
+    po.spin_us = 2000;
+    CpuPool pool(A, po);
+    CalibOpts co;
+    co.rows = {1, 4};
+    co.experts = {1, 2};
+    co.reps = 3;
+    co.warm_ms = 5;
+    const Calib c = calibrate(pool, 0, lim, co);
+    bool good = std::isfinite(c.call_us) && c.call_us >= 0 && c.gbps > 0 && c.points.size() == 4;
+    for (int r = 1; r <= MB_ENT_ROWS; ++r) good = good && std::isfinite(c.expert_us[r]) && c.expert_us[r] > 0;
+    if (!good) fail("calibration: " + c.report());
+    else ok("calibration runs (numbers from a busy shared box, not a measurement): " + c.report());
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+    (void) argc;
+    (void) argv;
+    // a hang (a lost wake, a job never claimed) fails the test rather than holding the shared build lock: the whole
+    // test takes about a minute on a busy box
+    std::thread([] {
+        std::this_thread::sleep_for(std::chrono::seconds(900));
+        std::printf("FAIL: cpu_pool_test still running after 900 s (a hang?)\n");
+        std::fflush(stdout);
+        std::_Exit(2);
+    }).detach();
+    try {
+        const Topology topo = topology();
+        std::printf("cpu_pool_test: CPUs on nodes");
+        for (size_t i = 0; i < topo.nodes.size(); ++i) std::printf(" %d (%zu cores)", topo.nodes[i], topo.cores[i].size());
+        std::printf(", memory from nodes");
+        for (int m : topo.mems) std::printf(" %d", m);
+        std::printf("\n");
+        const int node = topo.nodes[0];
+        if (!topo.mem_ok(node)) throw std::runtime_error("the process may not take memory from its CPUs' node");
+        test_kernels();
+
+        ExpertShape ds;
+        ds.k_in = 5120;
+        ds.ff = 2304;
+        ds.n_out = 5120;
+        ds.nexp = 384;
+        ds.gated = true;
+        ds.act = Act::SWIGLU;
+        ExpertShape nano;
+        nano.k_in = 768;
+        nano.ff = 4096;
+        nano.n_out = 768;
+        nano.nexp = 512;
+        nano.gated = false;
+        nano.act = Act::RELU2;
+        const Model mds = make_model("DeepSeek 5120-2304-5120", ds, 10.0f, 2, 8, 11);
+        const Model mnano = make_model("Nano 768-4096-768", nano, 16.0f, 2, 12, 12);
+
+        for (const Model* M : {&mds, &mnano}) {
+            const std::vector<TB> bs = batches(*M, M == &mds ? 21 : 22);
+            for (int parts : {1, 2}) {
+                // (two parts on one node when the box has one: the parts' code, not their placement)
+                std::vector<int> nodes((size_t) parts, node);
+                auto A = make_arena(*M, nodes);
+                std::printf("%s arena:\n%s", M->name, A->describe().c_str());
+                test_arena(*M, *A);
+                test_placement(*A, M->name);
+                if (M == &mds && parts == 1) test_slots(*A);
+                std::vector<Out> want;
+                for (const TB& b : bs) want.push_back(reference(*M, *A, b));
+                const std::vector<int> th = parts == 1 ? std::vector<int>{1, 2, 4, 8, 18} : std::vector<int>{1, 2, 4, 9};
+                test_batches(*M, *A, bs, want, th);
+                if (M == &mnano && parts == 2) test_back_to_back(*M, *A, bs, want);
+                if (parts == 2) {
+                    std::vector<Out> got;
+                    {
+                        PoolOpts po;
+                        po.spin_us = 2000;
+                        CpuPool pool(*A, po);
+                        for (const TB& b : bs) {
+                            std::vector<int> id(b.ent.size());
+                            for (size_t k = 0; k < id.size(); ++k) id[k] = (int) k;
+                            got.push_back(run_pool(pool, *M, b, id));
+                        }
+                    }
+                    test_tolerance(*M, *A, bs, got, 0.03, 0.02);
+                    test_mailbox(*M, *A, bs, want);
+                }
+                if (M == &mnano && parts == 1) test_calibration(*A, M->lim);
+            }
+        }
+        // two nodes' placement, where the box gives two
+        if (topo.mems.size() >= 2) {
+            ExpertShape small = nano;
+            const Model m2 = make_model("Nano (two nodes)", small, 16.0f, 1, 2, 13);
+            auto A = make_arena(m2, {topo.mems[0], topo.mems[1]});
+            test_placement(*A, "two-node arena");
+        } else {
+            not_checked("two-node placement: this process may take memory from node " + std::to_string(topo.mems.empty() ? 0 : topo.mems[0]) +
+                        " only (the two-node check runs in a test window)");
+        }
+    } catch (const std::exception& e) {
+        fail(std::string("exception: ") + e.what());
+    }
+    std::printf("cpu_pool_test: %s\n", fails ? (std::to_string(fails) + " FAILED").c_str() : "all passed");
+    return fails ? 1 : 0;
+}

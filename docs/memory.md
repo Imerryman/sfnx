@@ -13,7 +13,9 @@ The arena is on unless something turns it off: `serve/sfnx-fnx.json` (Flash-Next
   one allocation with the K/V pool, right above the pool's own pages and ordered coldest first by a routing profile
   (`data/expert-routes.bin`).
 - The pool's own pages are as many as the cards' free VRAM holds beside the slots and a reserve, sized after the
-  engine's decode and prompt buffers and the draft layer are allocated. The reserve covers only what comes later — the
+  engine's decode and prompt buffers and the draft layer are allocated (no longer capped at the context's pages:
+  `FNX_ARENA_OWN_CAP=ctx` restores that cap). With `FNX_FF_BLOCKS=auto` the FF split is chosen so that pool keeps at
+  least `FNX_KV_MIN_POSITIONS` (default the context) beside every expert, when some split can. The reserve covers only what comes later — the
   window graphs, cuBLAS's workspaces — 512 MiB ([docs/config.md](config.md)).
 - A card short of even the smallest own pool (another process holding VRAM on it) does not stop the engine: it puts
   that many slots' worth more of the coldest experts in RAM, places them again and says so
@@ -57,7 +59,13 @@ On Q4_K_XL, output was identical to all experts in VRAM (KL 0), and decode on `r
 155.5 / 146.7 tok/s with 8 / 16 / 24 GiB in RAM.
 
 **K/V as int8.** `FNX_KV8=1` stores K/V rows as int8 (q8_0 groups; pooled QSA keys stay f16): 449,856 positions in the
-f16 pool's bytes. KL against llama.cpp CUDA with f16 K/V, teacher-forced:
+f16 pool's bytes (before the keys were kept on their own cards only).
+
+**QSA keys on their own cards.** A block's pooled QSA key (128 f16 per attention layer and the draft layer) is kept on
+the card that holds the block's positions, not on every card: on four cards a page is 718,848 bytes a card instead of
+838,656 (int8 K/V), 14% more positions in the same pool before experts are lent. Decode swaps each card's 512
+highest-scoring blocks per row and attention layer (4 KB a row to each other card); the prompt path copies every card's
+keys onto every card once per chunk and attention layer (a 16 MB buffer a card at 262k). KL against llama.cpp CUDA with f16 K/V, teacher-forced:
 
 | Prompt | int8 K/V | f16 K/V | llama.cpp q8_0 K/V |
 | --- | --- | --- | --- |

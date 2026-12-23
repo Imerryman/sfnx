@@ -1,0 +1,27 @@
+[
+ {
+  "id": "python-aliases",
+  "prompt": "What does the following Python 3 program print? Reply with the exact one-line output, with no explanation.\n\na = [1, 2]\nb = a\na = a + [3]\nb.append(4)\nprint(sum(a), sum(b), a is b)",
+  "answer": "6 7 False"
+ },
+ {
+  "id": "half-open",
+  "prompt": "A scheduler uses half-open intervals [start,end). Which other interval IDs overlap T=[6,9)? A=[3,6), B=[5,7), C=[6,9), D=[7,8), E=[9,10), F=[8,11). Reply with only the concatenated uppercase IDs in alphabetical order.",
+  "answer": "BCDF"
+ },
+ {
+  "id": "bash-parameter",
+  "prompt": "In Bash, what exact one-line output does this produce? Reply with only that line.\n\nunset x\nprintf '%s ' \"${x-word}\"\nx=''\nprintf '%s\\n' \"${x:-fallback}\"",
+  "answer": "word fallback"
+ },
+ {
+  "id": "sql-null",
+  "prompt": "In SQLite, table t(x) contains exactly these rows: NULL, 1, 1, 2. What three integers does SELECT COUNT(*), COUNT(x), COUNT(DISTINCT x) FROM t return? Reply with the three integers separated by single spaces, and nothing else.",
+  "answer": "4 3 2"
+ },
+ {
+  "id": "toposort",
+  "prompt": "A job runner has jobs A through E. A and B have no dependencies; C requires B; D requires A and C; E requires A. At every step run the lexicographically smallest available job. Return only the five job letters in run order, without separators.",
+  "answer": "ABCDE"
+ }
+]

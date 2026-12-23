@@ -1,0 +1,365 @@
+{
+ "about": "is it right: the sums straight to every card on their own, a value past their range and a card that never comes among them (sum_direct_test, no model), the same seeds with guesses, with none and on plain windows, the logits against llama.cpp's (ref/lgr, made with ref/fnx_logref), six cards' and four's, a second lane on pages the pool has lent (fnx_run arena), lanes together against each alone (batch_test), drafting apart and in one call, with penalties of their own, also with a lend and a give-back before every window, four minutes of traffic, serve/sfnx-6card.json through the front end with clients that leave and engines that die, a picture described, the coding check's answers, and sampled output with windows ahead against plain sampling (sample_test)",
+ "order": [
+  "direct",
+  "direct-last",
+  "plain",
+  "never",
+  "ahead",
+  "exact",
+  "lent-lane",
+  "kl-code1",
+  "kl-edit1",
+  "kl-picture",
+  "kl-code1-four",
+  "kl-edit1-four",
+  "batch",
+  "batch-lanes",
+  "churn",
+  "soak",
+  "front-six",
+  "front-four",
+  "picture-six",
+  "picture-four",
+  "panel-six",
+  "panel-four",
+  "sampling"
+ ],
+ "tests": [
+  "sampled"
+ ],
+ "layouts": {
+  "plain": {
+   "cards": 6,
+   "split": 36,
+   "env": {
+    "FNX_ARENA": "1",
+    "FNX_READ_TAIL": "15",
+    "FNX_AHEAD": "0",
+    "FNX_DECODE_TIMING": "1",
+    "FNX_PAR_CAPTURE": "1",
+    "FNX_RING_DIRECT": "1"
+   },
+   "env2": {
+    "FNX_ARENA": "1",
+    "FNX_PAR_CAPTURE": "1",
+    "FNX_RING_DIRECT": "1"
+   }
+  },
+  "never": {
+   "cards": 6,
+   "split": 36,
+   "env": {
+    "FNX_ARENA": "1",
+    "FNX_READ_TAIL": "15",
+    "FNX_AHEAD": "1",
+    "FNX_DECODE_TIMING": "1",
+    "FNX_AHEAD_MIN": "2",
+    "FNX_PAR_CAPTURE": "1",
+    "FNX_RING_DIRECT": "1"
+   },
+   "env2": {
+    "FNX_ARENA": "1",
+    "FNX_PAR_CAPTURE": "1",
+    "FNX_RING_DIRECT": "1"
+   }
+  },
+  "ahead": {
+   "cards": 6,
+   "split": 36,
+   "env": {
+    "FNX_ARENA": "1",
+    "FNX_READ_TAIL": "15",
+    "FNX_AHEAD": "1",
+    "FNX_DECODE_TIMING": "1",
+    "FNX_PAR_CAPTURE": "1",
+    "FNX_RING_DIRECT": "1"
+   },
+   "env2": {
+    "FNX_ARENA": "1",
+    "FNX_PAR_CAPTURE": "1",
+    "FNX_RING_DIRECT": "1"
+   },
+   "rec": true
+  },
+  "front-six": {
+   "serve": "sfnx-6card.json",
+   "front": true
+  },
+  "front-four": {
+   "cards": 4,
+   "front": true
+  },
+  "panel-six": {
+   "serve": "sfnx-6card.json",
+   "tests": [
+    "panel"
+   ]
+  },
+  "panel-four": {
+   "cards": 4,
+   "tests": [
+    "panel"
+   ]
+  },
+  "sampling": {
+   "cards": 6,
+   "split": 36,
+   "env": {
+    "FNX_ARENA": "1",
+    "FNX_READ_TAIL": "15",
+    "FNX_AHEAD": "1",
+    "FNX_DECODE_TIMING": "1",
+    "FNX_AHEAD_MIN": "0",
+    "FNX_PAR_CAPTURE": "1",
+    "FNX_RING_DIRECT": "1"
+   },
+   "env2": {
+    "FNX_ARENA": "1",
+    "FNX_PAR_CAPTURE": "1",
+    "FNX_RING_DIRECT": "1"
+   },
+   "tool": "bin/sample_test MODEL DRAFT VOCAB ref/open1.bin 600 24",
+   "args": {
+    "--max-context": "32768",
+    "--batch": "1"
+   }
+  },
+  "kl-code1": {
+   "cards": 6,
+   "split": 36,
+   "env": {
+    "FNX_ARENA": "1",
+    "FNX_READ_TAIL": "15",
+    "FNX_AHEAD": "1",
+    "FNX_PREFILL": "1",
+    "FNX_PAR_CAPTURE": "1",
+    "FNX_RING_DIRECT": "1"
+   },
+   "env2": {
+    "FNX_ARENA": "1",
+    "FNX_PAR_CAPTURE": "1",
+    "FNX_RING_DIRECT": "1"
+   },
+   "tool": "bin/fnx_run MODEL logits ref/code1.bin ref/lgr/llama_cuda_code1.lgr 5 /out/code1.lgr",
+   "args": {
+    "--max-context": "65536",
+    "--batch": "1"
+   },
+   "nodraft": true
+  },
+  "kl-edit1": {
+   "cards": 6,
+   "split": 36,
+   "env": {
+    "FNX_ARENA": "1",
+    "FNX_READ_TAIL": "15",
+    "FNX_AHEAD": "1",
+    "FNX_PREFILL": "1",
+    "FNX_PAR_CAPTURE": "1",
+    "FNX_RING_DIRECT": "1"
+   },
+   "env2": {
+    "FNX_ARENA": "1",
+    "FNX_PAR_CAPTURE": "1",
+    "FNX_RING_DIRECT": "1"
+   },
+   "tool": "bin/fnx_run MODEL logits ref/edit1.bin ref/lgr/llama_cuda_edit1.lgr 5 /out/edit1.lgr",
+   "args": {
+    "--max-context": "65536",
+    "--batch": "1"
+   },
+   "nodraft": true
+  },
+  "kl-picture": {
+   "cards": 6,
+   "split": 36,
+   "env": {
+    "FNX_ARENA": "1",
+    "FNX_READ_TAIL": "15",
+    "FNX_AHEAD": "1",
+    "FNX_PREFILL": "1",
+    "FNX_PAR_CAPTURE": "1",
+    "FNX_RING_DIRECT": "1",
+    "FNX_IMAGES": "ref/img/sphinx.sve"
+   },
+   "env2": {
+    "FNX_ARENA": "1",
+    "FNX_PAR_CAPTURE": "1",
+    "FNX_RING_DIRECT": "1"
+   },
+   "tool": "bin/fnx_run MODEL logits ref/img/sphinx.bin ref/img/sphinx.lgr 5 /out/picture.lgr",
+   "args": {
+    "--max-context": "65536",
+    "--batch": "1"
+   },
+   "nodraft": true
+  },
+  "kl-code1-four": {
+   "cards": 4,
+   "env": {
+    "FNX_PREFILL": "1"
+   },
+   "args": {
+    "--max-context": "65536",
+    "--batch": "1"
+   },
+   "tool": "bin/fnx_run MODEL logits ref/code1.bin ref/lgr/llama_cuda_code1.lgr 5 /out/code1-four.lgr"
+  },
+  "kl-edit1-four": {
+   "cards": 4,
+   "env": {
+    "FNX_PREFILL": "1"
+   },
+   "args": {
+    "--max-context": "65536",
+    "--batch": "1"
+   },
+   "tool": "bin/fnx_run MODEL logits ref/edit1.bin ref/lgr/llama_cuda_edit1.lgr 5 /out/edit1-four.lgr"
+  },
+  "soak": {
+   "serve": "sfnx-6card.json",
+   "tests": [
+    "soak"
+   ]
+  },
+  "batch": {
+   "cards": 6,
+   "split": 36,
+   "env": {
+    "FNX_ARENA": "1",
+    "FNX_AHEAD": "1",
+    "FNX_BATCH_DRAFTS": "1",
+    "FNX_PAR_CAPTURE": "1",
+    "FNX_RING_DIRECT": "1"
+   },
+   "env2": {
+    "FNX_ARENA": "1",
+    "FNX_BATCH_DRAFTS": "1",
+    "FNX_PAR_CAPTURE": "1",
+    "FNX_RING_DIRECT": "1"
+   },
+   "args": {
+    "--max-context": "65536",
+    "--batch": "6"
+   },
+   "tool": "bin/batch_test MODEL DRAFT VOCAB 64 ref/long2.bin ref/code1.bin ref/long2.bin"
+  },
+  "exact": {
+   "cards": 6,
+   "split": 36,
+   "env": {
+    "FNX_ARENA": "1",
+    "FNX_AHEAD": "1",
+    "FNX_PAR_CAPTURE": "1",
+    "FNX_RING_DIRECT": "1"
+   },
+   "env2": {
+    "FNX_ARENA": "1",
+    "FNX_PAR_CAPTURE": "1",
+    "FNX_RING_DIRECT": "1"
+   },
+   "args": {
+    "--max-context": "8192",
+    "--batch": "1"
+   },
+   "tool": "bin/fnx_run MODEL ahead ref/long2.bin 700 3000 5"
+  },
+  "churn": {
+   "cards": 6,
+   "split": 36,
+   "env": {
+    "FNX_ARENA": "1",
+    "FNX_AHEAD": "1",
+    "FNX_BATCH_DRAFTS": "1",
+    "FNX_ARENA_CHURN": "1",
+    "FNX_PAR_CAPTURE": "1",
+    "FNX_RING_DIRECT": "1"
+   },
+   "env2": {
+    "FNX_ARENA": "1",
+    "FNX_BATCH_DRAFTS": "1",
+    "FNX_ARENA_CHURN": "1",
+    "FNX_PAR_CAPTURE": "1",
+    "FNX_RING_DIRECT": "1"
+   },
+   "args": {
+    "--max-context": "65536",
+    "--batch": "6"
+   },
+   "tool": "bin/batch_test MODEL DRAFT VOCAB 24 ref/long2.bin ref/code1.bin ref/long2.bin"
+  },
+  "picture-six": {
+   "serve": "sfnx-6card.json",
+   "tests": [
+    "picture"
+   ],
+   "args": {
+    "--vision": null
+   }
+  },
+  "picture-four": {
+   "cards": 4,
+   "tests": [
+    "picture"
+   ],
+   "args": {
+    "--vision": null
+   }
+  },
+  "direct": {
+   "cards": 4,
+   "tool": "bin/sum_direct_test"
+  },
+  "direct-last": {
+   "cards": 4,
+   "gpus": "4,5",
+   "tool": "bin/sum_direct_test_f2"
+  },
+  "lent-lane": {
+   "cards": 6,
+   "split": 36,
+   "env": {
+    "FNX_ARENA": "1",
+    "FNX_AHEAD": "1",
+    "FNX_PAR_CAPTURE": "1",
+    "FNX_RING_DIRECT": "1",
+    "FNX_ARENA_BASE_PAGES": "2"
+   },
+   "env2": {
+    "FNX_ARENA": "1",
+    "FNX_PAR_CAPTURE": "1",
+    "FNX_RING_DIRECT": "1",
+    "FNX_ARENA_BASE_PAGES": "2"
+   },
+   "args": {
+    "--max-context": "16384",
+    "--batch": "1"
+   },
+   "tool": "bin/fnx_run MODEL arena ref/long2.bin 48"
+  },
+  "batch-lanes": {
+   "cards": 6,
+   "split": 36,
+   "env": {
+    "FNX_ARENA": "1",
+    "FNX_AHEAD": "1",
+    "FNX_BATCH_DRAFTS": "1",
+    "FNX_PAR_CAPTURE": "1",
+    "FNX_RING_DIRECT": "1",
+    "FNX_DRAFT_LANES": "1"
+   },
+   "env2": {
+    "FNX_ARENA": "1",
+    "FNX_BATCH_DRAFTS": "1",
+    "FNX_PAR_CAPTURE": "1",
+    "FNX_RING_DIRECT": "1"
+   },
+   "args": {
+    "--max-context": "65536",
+    "--batch": "6"
+   },
+   "tool": "bin/batch_test MODEL DRAFT VOCAB 64 ref/long2.bin ref/code1.bin ref/long2.bin"
+  }
+ }
+}

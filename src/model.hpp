@@ -23,13 +23,35 @@ namespace fnx {
 constexpr int NCARD = FNX_NCARD;
 // the model a build is for (make FNX_MODEL=27b: Qwen3.8-27B, dense, src/s27.*; the default: Flash-Next). Unset is a
 // build made outside the Makefile, as with FNX_NCARD
-#if !defined(FNX_27B) || !defined(FNX_35B)
-#error "FNX_27B or FNX_35B is unset: build through the Makefile (make FNX_MODEL=fnx, 35b or 27b)"
+#if !defined(FNX_27B) || !defined(FNX_35B) || !defined(FNX_NANO) || !defined(FNX_DS41)
+#error "FNX_27B, FNX_35B, FNX_NANO or FNX_DS41 is unset: build through the Makefile (make FNX_MODEL=fnx, 35b, 27b, nano or ds41)"
 #endif
-#if FNX_27B && FNX_35B
-#error "FNX_27B and FNX_35B are both set"
+#if FNX_27B + FNX_35B + FNX_NANO + FNX_DS41 > 1
+#error "more than one of FNX_27B, FNX_35B, FNX_NANO and FNX_DS41 is set"
 #endif
-#if FNX_27B
+#if FNX_NANO
+}  // namespace fnx
+#include "nano_model.hpp"
+namespace fnx {
+// Mistral 5 Nano (src/nano_model.hpp holds its shapes and its loader's contract): the names the shared code reads, in
+// Nano's terms. The recurrent mixer's 24 GDP heads are both NKH and NVH (one value head a key head), split as the
+// Qwen layers' are; FF is the experts' and the shared expert's width, FFD the dense FFN's. HC, D and LR are the shared
+// hyper-connection kernels' (written for four streams, never launched for Nano, whose three streams are
+// nano::NSTREAM with static mixes). NKVH and NROT are the shared attention kernels' likewise: Nano's MQA (one K/V head,
+// no rotary) is its own (src/nano_attn.cuh)
+constexpr int N = nano::N, HC = 4, D = N * HC, LR = 256;
+constexpr int NL = 40, NEXP = nano::NEXP, TOPK = nano::TOPK, FF = nano::FFE, FF_SH = nano::FFE;
+constexpr int NKH = nano::GH, NVH = nano::GH, HS = nano::GK;
+constexpr int NQH = nano::NQH, NKVH = 2, HD = nano::HD, NROT = 64;
+constexpr int FFD = nano::FFD, LAT = nano::LAT, GV = nano::GV, GR = nano::GR, GK_ = nano::GK;
+constexpr int ffd_lo(int n, int c) { return 32 * (c * (FFD / 32 / n) + (c < FFD / 32 % n ? c : FFD / 32 % n)); }
+constexpr int FFD_CARD_MAX = (FFD + 32 * NCARD - 1) / (32 * NCARD) * 32;
+// which blocks are MQA, and which FFN each has (the layout nano::plan holds a GGUF to: Mistral's hybrid_layer_pattern)
+constexpr bool nano_mqa(int l) { return l == 3 || l == 7 || l == 12 || l == 17 || l == 22 || l == 27 || l == 32 || l == 36; }
+constexpr bool nano_dense(int l) { return l == 0 || l == 1 || l == 38 || l == 39; }
+constexpr bool nano_noffn(int l) { return l == 2 || l == 6 || l == 11 || l == 16 || l == 21 || l == 26 || l == 31 || l == 35; }
+constexpr bool nano_moe(int l) { return !nano_dense(l) && !nano_noffn(l); }
+#elif FNX_27B
 constexpr int N = 5120, HC = 4, D = N * HC, LR = 320;
 constexpr int NL = 64, NEXP = 512, TOPK = 10, FF = 640, FF_SH = 640;
 constexpr int NKH = 16, NVH = 48, HS = 128;            // recurrent: key heads, value heads, head size
@@ -45,6 +67,21 @@ constexpr int N = 2048, HC = 4, D = N * HC, LR = 256;
 constexpr int NL = 40, NEXP = 256, TOPK = 8, FF = 512, FF_SH = 512;
 constexpr int NKH = 16, NVH = 32, HS = 128;            // recurrent: key heads, value heads, head size
 constexpr int NQH = 16, NKVH = 2, HD = 256, NROT = 64; // attention
+#elif FNX_DS41
+}  // namespace fnx
+#include "ds41_model.hpp"
+namespace fnx {
+// DeepSeek-V4.1-Flash (src/ds41_model.hpp holds its shapes, its loader's contract and its stage plan; no engine yet, so
+// the build makes the contract's programs): the names the shared code reads, in ds41's terms. It has no recurrent
+// mixer: its 8 attention output groups stand in as NKH / NVH, so card_split.hpp's rule deals them as ds41 splits them.
+// HC, D and LR are the shared hyper-connection kernels' (four streams of N, as the 27B's; ds41's mixes are its own,
+// with Sinkhorn); NKVH, HD and NROT the shared attention kernels', never launched: ds41's one K=V row is 512 wide
+// (ds41::HD), its own kernels'
+constexpr int N = ds41::N, HC = ds41::HC, D = N * HC, LR = 320;
+constexpr int NL = ds41::NL, NEXP = ds41::NEXP, TOPK = ds41::TOPK, FF = ds41::FF, FF_SH = ds41::FF;
+constexpr int NKH = ds41::NGRP, NVH = ds41::NGRP, HS = 128;
+constexpr int NQH = ds41::NQH, NKVH = 2, HD = 256, NROT = 64;
+static_assert(D == ds41::D, "four streams of N");
 #else
 constexpr int N = 2560, HC = 4, D = N * HC, LR = 320;
 constexpr int NL = 48, NEXP = 512, TOPK = 10, FF = 640, FF_SH = 640;
@@ -67,14 +104,19 @@ constexpr int PLE_LAYER = 1, PLE_ORDERS = 3, PLE_HEADS = 16, PLE_DIM = N / PLE_H
 namespace fnx {
 
 static_assert(ncard_ok(NCARD), "FNX_NCARD: 2, 3, 4, 6 or 8 cards (card_split.hpp, ncard_ok)");
-// the widest FF slice a card gets: FF in whole 32-value blocks, the first cards one block wider when they do not divide
-// evenly (card_split.hpp's ff_lo / ff_hi, checked against this in Model::Model): what the down kernels' per-card
-// buffers are sized for. 320 on two cards, 224 on three, 160 on four, 128 on six, 96 on eight
-constexpr int FF_CARD_MAX = (FF + 32 * NCARD - 1) / (32 * NCARD) * 32;
+// the widest FF slice a card may get (card_split.hpp's FF_MAX_BLOCKS; the split itself is chosen at load, Model::Model
+// checks it against this): what the down kernels' per-card buffers are sized for. 384 by default
+constexpr int FF_CARD_MAX = 32 * FF_MAX_BLOCKS;
 // the shared expert's FF slice on a card, at most, for its fused path inside the routed launches (dense.cuh)
 constexpr int SH_MAXF = FF_CARD_MAX > 256 ? FF_CARD_MAX : 256;
 
+#if FNX_NANO
+inline bool is_attn(int l) { return nano_mqa(l); }
+#elif FNX_DS41
+inline bool is_attn(int) { return true; }   // every block attends (the window, and from block 2 compressed rows)
+#else
 inline bool is_attn(int l) { return (l + 1) % 4 == 0; }
+#endif
 
 // Q8_0 split for kernels that read 8 values at a time: int8 values [rows][n], f16 scale bits [rows][n / 32]. A 16-bit
 // GGUF's matrix (F16, or BF16 rounded to F16: exact in F16's normal range; Up::f16_all) is h, f16 [rows][n], with q and
@@ -103,7 +145,7 @@ struct DW {
 // window's experts that are not in a slot take one of their pool's (CLOCK: the first slot not used since the pool's
 // hand last passed), copied in from RAM, and the layer's tables (LayerW gu_e.ep / down_e.ep: rows of ep_gu / ep_dn)
 // follow. All device memory; the same steps on every card.
-constexpr int EC_POOLS = 4;
+constexpr int EC_POOLS = 8;   // UD-IQ4_XS: 6 (its gate|up and down type pairs)
 struct ExpertCache {
     int n_slots = 0;                     // all pools'
     int n_pools = 0;
@@ -127,6 +169,81 @@ struct ExpertCache {
     int* lent = nullptr;                 // [EC_POOLS]
 };
 
+#if FNX_NANO
+// Nano's weights on one card: copied (every card the whole) or this card's slice, as named. Dense matrices are Q8_0 in
+// the split layout (Q8S, q8s_gemv); the routed experts stay MXFP4 blocks as the GGUF holds them
+// the hyper-connection weights of a block, one f32 array a block: its offsets
+constexpr int HCW_ATTN_READ = 0, HCW_ATTN_WRITE = 3, HCW_ATTN_MIX = 6, HCW_FFN_READ = 15, HCW_FFN_WRITE = 18, HCW_FFN_MIX = 21,
+              HCW_MOE_READ = 30, HCW_N = 33;
+// the GDP input projection's rows on a card of g heads: q [g][128], k [3][g][128], v [3][g][64], gate [g][64], alpha [g],
+// beta [3][g]; the conv's channels are its first q | k | v rows, in that order
+struct LayerW {
+    float* hc = nullptr;                 // [HCW_N] (copied)
+    const float* attn_norm = nullptr;    // [N]
+    const float* ffn_norm = nullptr;     // [N] (blocks with an FFN)
+    const float* pre_exp_norm = nullptr; // [N] (MoE blocks: the routed path's read)
+    // GDP (this card's heads [gh0, gh0 + ngh))
+    DW g_in, g_out;                      // g_in: the rows above, [N] each; g_out: [N][ngh * 64]
+    float* conv = nullptr;               // [conv channels][4]
+    float* dt_bias = nullptr;            // [ngh]
+    float* ssm_a = nullptr;              // [ngh]
+    float* ssm_norm = nullptr;           // [ngh * 64]
+    // MQA (this card's query heads [q0, q0 + nq); the K/V head and the indexer copied)
+    DW a_q, a_kv, a_out;                 // a_q: [nq * 256][N]; a_kv: k (256) | v (256) | indexer k (128); a_out: [N][nq * 256]
+    float* idx_proj = nullptr;           // f32 [4][N]: the indexer's head weights
+    DW idx_qb;                           // [4 * 128][N], on the indexer's own LayerNorm of the input
+    float *idx_kn_w = nullptr, *idx_kn_b = nullptr;   // [128]
+    float *idx_qn_w = nullptr, *idx_qn_b = nullptr;   // [N]
+    // MoE (the experts' and the shared expert's FF slice [ff0, ff1); the router and the latent copied)
+    float* router = nullptr;             // f32 [512][N], on the routed path's read
+    DW lat_dn;                           // [768][N], on the routed path's read
+    float* probs_b = nullptr;            // [512]: the selection bias
+    float* routed_norm = nullptr;        // [768]
+    DW lat_up;                           // [N][768]
+    DW e_up, e_dn;                       // MXFP4: per expert [ffs][768] rows, [768][ffs] rows; expert e at p + e * stride
+    size_t e_up_stride = 0, e_dn_stride = 0;
+    DW sh_up, sh_dn;                     // [ffs][N], [N][ffs]
+    // dense FFN (its slice [fd0, fd1))
+    DW d_up, d_dn;                       // [fds][N], [N][fds]
+};
+
+struct CardW {
+    int dev = 0;
+    int gh0 = 0, ngh = 0;              // GDP heads
+    int q0 = 0, nq = 0;                // MQA query heads
+    int ff0 = 0, ff1 = 0;              // the experts' (and shared expert's) FF slice
+    int fd0 = 0, fd1 = 0;              // the dense FFN's
+    int v0 = 0, v1 = 0;                // output vocabulary
+    // the GDP conv's channels on this card: q, then k's 3 steps, then v's
+    int conv_ch() const { return ngh * (GK_ + GR * (GK_ + GV)); }
+    int nv() const { return ngh; }
+    std::vector<LayerW> L;
+    float* hc_head = nullptr;          // [3]: the head's read
+    const float* out_norm = nullptr;
+    DW out;                            // output head rows [v0, v1)
+    size_t bytes = 0;
+    size_t host_bytes = 0;
+    ExpertCache ec;                    // n_slots 0: every routed expert in VRAM
+    std::vector<const char*> ec_host_gu, ec_host_dn;
+    std::vector<int> ec_owner0, ec_slot0;
+    std::vector<void*> expert_mem;
+    size_t expert_bytes = 0;
+};
+
+// the draft layer (blk.40: the main GGUF's, or a GGUF of its own) on one card: an MQA block and a MoE as the trunk's
+// (no streams), its input projection [e | h] -> N (copied), its norms, and this card's rows [dv0, dv1) of the draft head
+struct MtpCard {
+    LayerW L;
+    DW eh;
+    const float* enorm = nullptr;
+    const float* hnorm = nullptr;
+    const float* head_norm = nullptr;  // shared_head_norm
+    DW head;
+    int dv0 = 0, dv1 = 0;
+    int dev = 0;
+    std::vector<void*> allocs;
+};
+#else
 struct LayerW {
     // copied
     const float* hc_norm[2] = {};      // attn, ffn: [hc*n] f32
@@ -228,6 +345,7 @@ struct MtpCard {
     int dev = 0;
     std::vector<void*> allocs;         // this card's device memory, freed with the Mtp
 };
+#endif
 
 struct Model;
 // its device memory is freed with it: an engine it is attached to must not run the draft layer after that
@@ -235,7 +353,8 @@ struct Mtp {
     std::vector<MtpCard> cards;        // one per Model card, on the same devices
     std::vector<int> vocab;            // the draft vocabulary: head row -> token id
     // vocab_file: the draft vocabulary (int32 token ids); empty: rt_dir/draft_vocab.bin. The 27B: rt_dir "nextn" (its
-    // layer is the GGUF's), vocab_file required
+    // layer is the GGUF's), vocab_file required. Nano: rt_dir "nextn" (the main GGUF's draft block) or the draft GGUF's path,
+    // vocab_file empty (the whole vocabulary)
     Mtp(const Model& m, const std::string& rt_dir, const std::string& vocab_file = "");
     ~Mtp();
     Mtp(const Mtp&) = delete;
@@ -248,6 +367,10 @@ struct Store;
 // tools/fnx_lab.cpp: the holder's memory already mapped by the Store, its cards' tables from image, the experts placed
 // here by this process's settings)
 enum class Load { PLAIN, HOLD, ATTACH };
+// What the engine a Model is loaded for will hold, for the auto FF split's budget (FNX_FF_BLOCKS=auto; src/ff_split.hpp):
+// its context, lanes and whether a draft layer loads beside it. Set before the Model is made (bin/sfnx does, from its
+// arguments); unset, the environment's FNX_MAX_CTX (else 262144) and FNX_LANES (else 1), a draft layer counted
+void set_split_context(int max_ctx, int lanes, bool mtp);
 struct Model {
     Gguf g;
     std::vector<CardW> cards;
@@ -257,19 +380,36 @@ struct Model {
     std::unique_ptr<PleRows> ple_rows;   // the table's rows, from RAM or the disk (FNX_NGRAM); none for Load::HOLD
     int64_t ple_image = 0;   // what the PLE n-grams read for an image cell (the 27B: its image-pad token)
     float eps = 1e-6f, rope_base = 1e7f;
+#if FNX_NANO
+    float eps_ln = 0, expert_scale = 0;   // the indexer's LayerNorms; the routed experts' weights after normalizing
+    nano::Plan plan;
+#endif
     int ctx_train = 0;   // the GGUF's context_length: the longest context the engine takes unscaled, and YaRN's n_ctx_orig
     double yarn_factor = 0;   // the GGUF's own YaRN (rope.scaling.type yarn): its factor, 0 for none
     int yarn_orig = 0;        // and its original_context_length, 0 when it names none (choose_rope, src/rope.hpp)
     int vocab = 0;
-    // [NL][NEXP]: the routed experts in VRAM at the start (empty: all, no ExpertCache). FNX_EXPERT_RAM_GIB=G (default 3;
-    // off: no cache) leaves the coldest G GiB of them (whole experts, all cards' slices) out, ranked by
-    // FNX_EXPERT_PROFILE (FNX_ROUTE_COUNT's tallies; default data/expert-routes.bin)
+#if FNX_NANO
+    // [NL][NEXP]: the routed experts in VRAM at the start (empty: all, no ExpertCache), one set for every card (Nano's
+    // loader, model.cpp). FNX_EXPERT_RAM_GIB=G leaves the coldest G GiB of them out, ranked by FNX_EXPERT_PROFILE
     std::vector<std::vector<char>> resident;
-    int ram_extra = 0;                   // more of the coldest in RAM than FNX_EXPERT_RAM_GIB's (the engine, VRAM short)
+#else
+    // [NCARD][NL][NEXP]: each card's routed experts (its slices of them) in VRAM at the start (empty: all, no
+    // ExpertCache). FNX_EXPERT_RAM_GIB=G (default 3; off: no cache) leaves the coldest G GiB of them (whole experts) out
+    // on every card, ranked by FNX_EXPERT_PROFILE (FNX_ROUTE_COUNT's tallies; default data/expert-routes.bin). One
+    // ranking for every card, so a card's RAM set holds every card's with less ram_extra: a card with VRAM to spare
+    // (a 32 GB card beside 16 GB ones, FNX_FF_BLOCKS) keeps experts the short cards stream
+    std::vector<std::vector<std::vector<char>>> resident;
+#endif
+    bool ram_extra_env = false;   // FNX_EXPERT_RAM_EXTRA read into ram_extra (model.cpp)
+    std::vector<int> ram_extra = std::vector<int>(NCARD, 0);   // each card's more of the coldest in RAM than FNX_EXPERT_RAM_GIB's (the engine, VRAM short)
     // the arena (the default; FNX_ARENA=0: none): every expert resident at the start, the largest pool's slots in the
     // engine's arena and lent to the K/V pool coldest first as it grows (score: the profile's, per byte; higher is hotter)
     bool arena = false;
     std::vector<double> score;           // [NL * NEXP]
+    // the split's blocks a card (cards[c].ff0 / 32 to ff1 / 32), and the auto split's expected own K/V pages (the
+    // tightest card's room in pages; -1: not an auto split), which the engine's arena line prints beside its own
+    std::vector<int> ff_blocks;
+    int split_pages = -1;
     explicit Model(const std::string& gguf_first_shard, Load how = Load::PLAIN, Store* store = nullptr, const std::string* image = nullptr);
     // the residency and arena settings (FNX_EXPERT_RAM_GIB, FNX_ARENA, FNX_EXPERT_PROFILE) read again
     void choose_residency();
@@ -280,6 +420,9 @@ struct Model {
     std::string image() const;          // HOLD: the cards' tables for a worker
     // ATTACH: the holder's tables, every address in them moved to where store mapped the holder's memory
     void restore(const std::string& image, const Store& store);
+
+private:
+    std::vector<int> pick_ff_split(Load how);   // FNX_FF_BLOCKS (a list or auto), else the build's default (Model::Model)
 };
 
 }  // namespace fnx

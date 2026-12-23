@@ -11,6 +11,7 @@
 #include <vector>
 
 #include "gguf.hpp"
+#include "xs_units.hpp"
 
 namespace fnx {
 
@@ -98,8 +99,23 @@ inline void ks_block(uint32_t type, const uint8_t* sb, int sub, uint8_t* dst) {
     }
 }
 inline uint32_t ks_type(uint32_t type) { return type == T_Q5_K ? T_Q5_KS : type == T_Q6_K ? T_Q6_KS : 0; }
+// the layout the loader stores a routed down matrix of `type` in: its repack (32-column blocks), or 0 for as stored
+inline uint32_t down_repack(uint32_t type) { return ks_type(type) ? ks_type(type) : type == T_Q2_0 ? T_Q2_0S : 0; }
 
-// every value of a tensor as f32 (the draft layer's matrices, which the loader requantizes)
+// Half `half` (0: values 0..31, 1: 32..63) of a Q2_0 block (f16 d, qs[16]: value j is bits 2 (j % 4) of byte j / 4) as
+// one T_Q2_0S block (moe_w.cuh): the block's d, then the half's 8 code bytes. Value = (c - 1) d either way
+inline void q2s_block(const uint8_t* blk, int half, uint8_t* dst) {
+    std::memcpy(dst, blk, 2);
+    std::memcpy(dst + 2, blk + 2 + 8 * half, 8);
+}
+
+inline const int8_t* kvalues_iq4nl_host() {
+    static const int8_t kv[16] = {-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113};
+    return kv;
+}
+
+// every value of a tensor as f32 (the draft layer's matrices, which the loader requantizes; the checks' references).
+// Each as ggml's dequantize_row_* makes it
 inline std::vector<float> dequant(const Tensor& t) {
     const int64_t n = t.ne[0] * t.nrows();
     const TypeInfo ti = type_info(t.type);
@@ -158,6 +174,53 @@ inline std::vector<float> dequant(const Tensor& t) {
                 }
             break;
         }
+        case T_Q5_0:
+            for (int64_t b = 0; b < n / 32; ++b) {
+                const uint8_t* p = t.data + b * 22;
+                uint16_t dh;
+                uint32_t qh;
+                std::memcpy(&dh, p, 2);
+                std::memcpy(&qh, p + 2, 4);
+                const float d = f16_to_f32(dh);
+                for (int j = 0; j < 16; ++j) {
+                    const int x0 = ((p[6 + j] & 0x0F) | (((qh >> j) << 4) & 0x10)) - 16;
+                    const int x1 = ((p[6 + j] >> 4) | ((qh >> (j + 12)) & 0x10)) - 16;
+                    y[(size_t) (b * 32 + j)] = x0 * d;
+                    y[(size_t) (b * 32 + j + 16)] = x1 * d;
+                }
+            }
+            break;
+        case T_IQ4_NL:
+            for (int64_t b = 0; b < n / 32; ++b) {
+                const uint8_t* p = t.data + b * 18;
+                uint16_t dh;
+                std::memcpy(&dh, p, 2);
+                const float d = f16_to_f32(dh);
+                for (int j = 0; j < 16; ++j) {
+                    y[(size_t) (b * 32 + j)] = d * kvalues_iq4nl_host()[p[2 + j] & 0xf];
+                    y[(size_t) (b * 32 + j + 16)] = d * kvalues_iq4nl_host()[p[2 + j] >> 4];
+                }
+            }
+            break;
+        case T_IQ4_XS: {   // the decoder the host's embedding runs (xs_units.hpp)
+            const IqTabs tabs{nullptr, nullptr, nullptr, kvalues_iq4nl_host()};
+            for (int64_t b = 0; b < n / 256; ++b)
+                for (int c = 0; c < 8; ++c) {
+                    XIq4xs u;
+                    xs_load(u, t.data + b * 136, c);
+                    xs_decode(u, tabs, &y[(size_t) (b * 256 + c * 32)]);
+                }
+            break;
+        }
+        case T_Q2_0:
+            for (int64_t b = 0; b < n / 64; ++b) {
+                const uint8_t* p = t.data + b * 18;
+                uint16_t dh;
+                std::memcpy(&dh, p, 2);
+                const float d = f16_to_f32(dh);
+                for (int j = 0; j < 64; ++j) y[(size_t) (b * 64 + j)] = (float) (((p[2 + j / 4] >> (2 * (j % 4))) & 3) - 1) * d;
+            }
+            break;
         default: throw std::runtime_error(t.name + ": type " + std::to_string(t.type) + " is not dequantized here");
     }
     return y;
