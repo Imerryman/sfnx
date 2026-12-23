@@ -21,21 +21,12 @@
 #include "env.hpp"
 
 #if !defined(__AVX2__) || !defined(__FMA__) || !defined(__F16C__)
-#error "src/cpu_pool.cpp needs -mavx2 -mfma -mf16c (the pool's kernels are Broadwell's AVX2 tier)"
+#error "src/cpu_pool.cpp needs -mavx2 -mfma -mf16c"
 #endif
 
 namespace fnx::cpu {
 
 namespace {
-
-const float* e8tab() {
-    static const std::array<float, 256> t = [] {
-        std::array<float, 256> a{};
-        for (int e = 0; e < 256; ++e) a[(size_t) e] = ref::e8_half((uint8_t) e);
-        return a;
-    }();
-    return t.data();
-}
 
 double now_us() {
     return std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now().time_since_epoch()).count();
@@ -57,67 +48,29 @@ void spin_until(const std::atomic<int>& a, int n) {
 
 #include "cpu_mx.inc"
 
-namespace {
-
-template <bool Packed>
-void rows8_n(int nt, const uint8_t* w, size_t rb, int kb, const mx::Rows& x, int t0, float* const* y, int pf, const float* e8, const uint8_t* next) {
-    switch (nt) {
-        case 1: mx::rows8<1, Packed>(w, rb, kb, x, t0, y, pf, e8, next); break;
-        case 2: mx::rows8<2, Packed>(w, rb, kb, x, t0, y, pf, e8, next); break;
-        case 3: mx::rows8<3, Packed>(w, rb, kb, x, t0, y, pf, e8, next); break;
-        case 4: mx::rows8<4, Packed>(w, rb, kb, x, t0, y, pf, e8, next); break;
-        case 5: mx::rows8<5, Packed>(w, rb, kb, x, t0, y, pf, e8, next); break;
-        case 6: mx::rows8<6, Packed>(w, rb, kb, x, t0, y, pf, e8, next); break;
-        case 7: mx::rows8<7, Packed>(w, rb, kb, x, t0, y, pf, e8, next); break;
-        default: mx::rows8<8, Packed>(w, rb, kb, x, t0, y, pf, e8, next); break;
-    }
-}
-template <bool Packed>
-void band8_n(int nt, const uint8_t* w0, size_t bs, int nb, int ng, const mx::Rows& x, int t0, float* const* out, int pf, const float* e8) {
-    switch (nt) {
-        case 1: mx::band8<1, Packed>(w0, bs, nb, ng, x, t0, out, pf, e8); break;
-        case 2: mx::band8<2, Packed>(w0, bs, nb, ng, x, t0, out, pf, e8); break;
-        case 3: mx::band8<3, Packed>(w0, bs, nb, ng, x, t0, out, pf, e8); break;
-        case 4: mx::band8<4, Packed>(w0, bs, nb, ng, x, t0, out, pf, e8); break;
-        case 5: mx::band8<5, Packed>(w0, bs, nb, ng, x, t0, out, pf, e8); break;
-        case 6: mx::band8<6, Packed>(w0, bs, nb, ng, x, t0, out, pf, e8); break;
-        case 7: mx::band8<7, Packed>(w0, bs, nb, ng, x, t0, out, pf, e8); break;
-        default: mx::band8<8, Packed>(w0, bs, nb, ng, x, t0, out, pf, e8); break;
-    }
-}
-
-}  // namespace
-
 // ---------------------------------------------------------------- the pool
 struct CpuPool::Part {
     int node = -1, b0 = 0, nbp = 0, ffp = 0;
     int nthreads = 0;             // its threads (part 0: its workers and run()'s caller)
     std::vector<int> cpus;        // its workers' CPUs, in order
-    std::vector<std::thread> th;
-    alignas(64) std::atomic<uint64_t> ticket{0};   // generation << 32 | the next job
-    alignas(64) std::atomic<uint32_t> gen{0};
-    alignas(64) std::atomic<int> done{0};          // jobs done
     alignas(64) std::atomic<int> prep{0};          // the counters reset and the window rows prepared
-    alignas(64) std::atomic<int> njobs{0};   // (read by a worker that may wake late for an older batch)
-    alignas(64) std::atomic<uint32_t> warm_gen{0};
-    alignas(64) std::atomic<uint64_t> warm_ticket{0};   // guess << 32 | its next chunk
-    std::atomic<int> sleeping{0};
-    std::mutex mu;
-    std::condition_variable cv;
     // scratch on the part's node
     NodeMem mem;
     float* px_d = nullptr;    // [max_batches * MB_ROWS][kb]: the window rows' block scales
-    int32_t* px_c = nullptr;  // [max_batches * MB_ROWS][kb]: -12 x their block sums
+    mx::Aux* px_a = nullptr;  // [max_batches * MB_ROWS][kb]: and what else the kernels want of them
     float* hf = nullptr;      // [max_rows][ffp]: h, f32
     int8_t* hq = nullptr;     // [max_rows][ffp]: h, int8
     float* hd = nullptr;      // [max_rows][nbp]
-    int32_t* hc = nullptr;    // [max_rows][nbp]
+    mx::Aux* ha = nullptr;    // [max_rows][nbp]
     float* y = nullptr;       // [max_rows][n_out]: each entry row's down partial
     std::atomic<int>* gu_done = nullptr;       // [max_ent]: an entry's gate / up jobs done
     std::atomic<int>* band_cnt = nullptr;      // [n_out / 8]: a band's down jobs done
     std::atomic<uint8_t>* blk_cnt = nullptr;   // [max_ent][nbp]: an FF block's gate / up jobs done (gu_split > 1)
     ~Part() { node_free(mem); }   // (a later part's allocation failing in the constructor; node_free runs once)
 };
+
+// TO BE WRITTEN: who does which job when. Whatever the four functions below need to keep, a part's share of it too.
+struct CpuPool::Dispatch {};
 
 // A run's batches as one: its window rows in the batches' order, an entry a distinct expert.
 struct CpuPool::Plan {
@@ -164,7 +117,7 @@ PoolOpts PoolOpts::from_env() {
 CpuPool::CpuPool(const NumaArena& a, const PoolOpts& o) : a_(a), o_(o), plan_(std::make_unique<Plan>()) {
     __builtin_cpu_init();
     if (!__builtin_cpu_supports("avx2") || !__builtin_cpu_supports("fma") || !__builtin_cpu_supports("f16c"))
-        throw std::runtime_error("CpuPool: this CPU lacks AVX2, FMA or F16C (the pool's kernels are Broadwell's AVX2 tier)");
+        throw std::runtime_error("CpuPool: this CPU lacks AVX2, FMA or F16C (the pool's kernels use them)");
     const ExpertShape& s = a.shape();
     const int P = a.parts();
     std::string bad;
@@ -232,17 +185,17 @@ CpuPool::CpuPool(const NumaArena& a, const PoolOpts& o) : a_(a), o_(o), plan_(st
         // the scratch, on the part's node
         const size_t kb = (size_t) s.kb(), R = (size_t) o.max_rows, E = (size_t) o.max_ent, nb = (size_t) pt->nbp;
         auto al = [](size_t n) { return (n + 63) / 64 * 64; };
-        const size_t sz_px = al((size_t) o.max_batches * MB_ROWS * kb * 4), sz_hf = al(R * pt->ffp * 4), sz_hq = al(R * pt->ffp), sz_hd = al(R * nb * 4),
+        const size_t sz_px = al((size_t) o.max_batches * MB_ROWS * kb * 4), sz_pa = al((size_t) o.max_batches * MB_ROWS * kb * sizeof(mx::Aux)), sz_hf = al(R * pt->ffp * 4), sz_hq = al(R * pt->ffp), sz_hd = al(R * nb * 4), sz_ha = al(R * nb * sizeof(mx::Aux)),
                      sz_y = al(R * (size_t) s.n_out * 4), sz_gu = al(E * sizeof(std::atomic<int>)),
                      sz_bc = al((size_t) s.n_out / 8 * sizeof(std::atomic<int>)), sz_bk = al(E * nb);
-        pt->mem = node_alloc(2 * sz_px + sz_hf + sz_hq + 2 * sz_hd + sz_y + sz_gu + sz_bc + sz_bk, pt->node);
+        pt->mem = node_alloc(sz_px + sz_pa + sz_hf + sz_hq + sz_hd + sz_ha + sz_y + sz_gu + sz_bc + sz_bk, pt->node);
         char* m = (char*) pt->mem.p;
         pt->px_d = (float*) m, m += sz_px;
-        pt->px_c = (int32_t*) m, m += sz_px;
+        pt->px_a = (mx::Aux*) m, m += sz_pa;
         pt->hf = (float*) m, m += sz_hf;
         pt->hq = (int8_t*) m, m += sz_hq;
         pt->hd = (float*) m, m += sz_hd;
-        pt->hc = (int32_t*) m, m += sz_hd;
+        pt->ha = (mx::Aux*) m, m += sz_ha;
         pt->y = (float*) m, m += sz_y;
         pt->gu_done = (std::atomic<int>*) m, m += sz_gu;
         pt->band_cnt = (std::atomic<int>*) m, m += sz_bc;
@@ -274,35 +227,11 @@ CpuPool::CpuPool(const NumaArena& a, const PoolOpts& o) : a_(a), o_(o), plan_(st
     pl.entry.resize((size_t) s.nexp);
     pl.mark.assign((size_t) s.nexp, 0);
     pl.seen.assign((size_t) s.nexp, 0);
-    try {
-        for (int p = 0; p < P; ++p)
-            for (int cpu : part_[(size_t) p]->cpus) part_[(size_t) p]->th.emplace_back([this, p, cpu] { worker(p, cpu); });
-    } catch (...) {
-        quit_.store(true);
-        for (auto& pt : part_) {
-            {
-                std::lock_guard<std::mutex> lk(pt->mu);
-            }
-            pt->cv.notify_all();
-            for (auto& t : pt->th) t.join();
-        }
-        for (auto& pt : part_) node_free(pt->mem);
-        throw;
-    }
+    dispatch_ = std::make_unique<Dispatch>();
+    start_workers();   // (throws with none of them left running; the parts free their memory themselves)
 }
 
-CpuPool::~CpuPool() {
-    quit_.store(true);
-    for (auto& pt : part_) {
-        {
-            std::lock_guard<std::mutex> lk(pt->mu);
-        }
-        pt->cv.notify_all();
-    }
-    for (auto& pt : part_)
-        for (auto& t : pt->th) t.join();
-    for (auto& pt : part_) node_free(pt->mem);
-}
+CpuPool::~CpuPool() { stop_workers(); }
 
 int CpuPool::threads(int p) const { return part_[(size_t) p]->nthreads; }
 
@@ -325,108 +254,28 @@ std::string CpuPool::describe() const {
     return os.str();
 }
 
-void CpuPool::worker(int p, int cpu) {
-    // (checked against the process's CPUs in the constructor; a refusal leaves the worker wherever the kernel runs it)
-    if (!pin_self(cpu)) std::fprintf(stderr, "CpuPool: part %d: a worker could not pin itself to CPU %d\n", p, cpu);
-    fp_default();
-    Part& Q = *part_[(size_t) p];
-    uint32_t seen = 0, guess = 0;
-    for (;;) {
-        uint32_t g = 0;
-        auto t0 = std::chrono::steady_clock::now();
-        for (unsigned spin = 0;;) {
-            g = Q.gen.load(std::memory_order_acquire);
-            if (g != seen || quit_.load(std::memory_order_relaxed)) break;
-            if (const uint32_t w = Q.warm_gen.load(std::memory_order_acquire); w != guess) {
-                guess = w;
-                warm_work(p, w, seen);
-                continue;
-            }
-            _mm_pause();
-            // the clock read every 256 spins only (a spin is a few ns; the clock costs more)
-            if ((++spin & 255u) == 0 && std::chrono::steady_clock::now() - t0 > std::chrono::microseconds(o_.spin_us)) {
-                std::unique_lock<std::mutex> lk(Q.mu);
-                Q.sleeping.fetch_add(1);
-                Q.cv.wait(lk, [&] { return Q.gen.load() != seen || quit_.load(); });
-                Q.sleeping.fetch_sub(1);
-                t0 = std::chrono::steady_clock::now();
-            }
-        }
-        if (quit_.load()) return;
-        seen = g;
-        work(p, g);
-    }
+// ---------------------------------------------------------------- who does which job when: TO BE WRITTEN (SPEC.md)
+// a thread for each of every part's Part::cpus, pinned to it, waiting for jobs. Throws with none left running
+void CpuPool::start_workers() { mx::not_written("CpuPool::start_workers"); }
+
+// ends and joins them; does nothing when there are none
+void CpuPool::stop_workers() noexcept {}
+
+// every part p's jobs 0 .. jobs[p] - 1, each done once by job(p, j), begun in that order; this thread works in part 0. Back
+// when the last one is done
+void CpuPool::run_jobs(const int* jobs) {
+    (void) jobs;
+    mx::not_written("CpuPool::run_jobs");
 }
 
 void CpuPool::warm(int layer, const int* slots, int n) {
-    if (layer < 0 || layer >= a_.layers()) return;
-    if (++warm_gen_ == 0) warm_gen_ = 1;
-    Warm& w = warm_[warm_gen_ % std::size(warm_)];
-    w.gen.store(0, std::memory_order_relaxed);
-    std::atomic_thread_fence(std::memory_order_release);
-    int k = 0;
-    for (int i = 0; i < n && k < WARM_MAX; ++i)
-        if (slots[i] >= 0 && slots[i] < a_.slots(layer)) w.slot[k++].store(slots[i], std::memory_order_relaxed);
-    w.layer.store(layer, std::memory_order_relaxed);
-    w.n.store(k, std::memory_order_relaxed);
-    w.gen.store(warm_gen_, std::memory_order_release);
-    for (auto& q : part_) {
-        q->warm_ticket.store((uint64_t) warm_gen_ << 32, std::memory_order_release);
-        q->warm_gen.store(warm_gen_, std::memory_order_release);
-    }
-}
-
-void CpuPool::warm_work(int p, uint32_t guess, uint32_t seen) {
-    Part& Q = *part_[(size_t) p];
-    const Warm& w = warm_[guess % std::size(warm_)];
-    if (guess == 0 || w.gen.load(std::memory_order_acquire) != guess) return;
-    int slot[WARM_MAX];
-    const int layer = w.layer.load(std::memory_order_relaxed), n = w.n.load(std::memory_order_relaxed);
-    for (int i = 0; i < n; ++i) slot[i] = w.slot[i].load(std::memory_order_relaxed);
-    std::atomic_thread_fence(std::memory_order_acquire);
-    if (w.gen.load(std::memory_order_relaxed) != guess) return;   // rewritten meanwhile: what was read may be of two guesses
-    // A unit in chunks of about 21 KB: 5 us of one thread's memory bandwidth, the longest a batch can wait for one.
-    constexpr int CHUNKS = 4;
-    const int first = a_.has(NumaArena::GATE) ? NumaArena::GATE : NumaArena::UP, mats = NumaArena::DOWN - first + 1, an_expert = mats * Q.nbp * CHUNKS;
-    uint64_t bytes = 0;
-    for (;;) {
-        if (Q.gen.load(std::memory_order_acquire) != seen || Q.warm_gen.load(std::memory_order_relaxed) != guess || quit_.load(std::memory_order_relaxed)) break;
-        uint64_t t = Q.warm_ticket.load(std::memory_order_acquire);
-        const uint32_t i = (uint32_t) t;
-        if ((uint32_t) (t >> 32) != guess || i >= (uint32_t) (n * an_expert)) break;
-        if (!Q.warm_ticket.compare_exchange_weak(t, t + 1, std::memory_order_acq_rel)) continue;
-        const int j = (int) i % an_expert, unit = j / CHUNKS, m = first + unit / Q.nbp;
-        const size_t all = a_.unit_bytes(m), size = (all / CHUNKS + 63) / 64 * 64, at = (size_t) (j % CHUNKS) * size;
-        const uint8_t* a = a_.unit(p, layer, m, unit % Q.nbp, slot[i / an_expert]);
-        __m256i x = _mm256_setzero_si256();   // loads, not prefetches: a full fill buffer drops those
-        for (size_t o = at; o < std::min(all, at + size); o += 64) x = _mm256_xor_si256(x, _mm256_loadu_si256((const __m256i*) (a + o)));
-        asm volatile("" : : "x"(x));
-        bytes += std::min(all, at + size) - std::min(all, at);
-    }
-    if (bytes) warmed_.fetch_add(bytes, std::memory_order_relaxed);
-}
-
-// jobs of generation g, one ticket at a time: a worker that wakes late for an older batch fails its CAS and finds the
-// generation changed, so it never takes a job of this one (Maya's ds4_pool.hpp design, MIT)
-void CpuPool::work(int p, uint32_t g) {
-    Part& Q = *part_[(size_t) p];
-    const int n = Q.njobs.load(std::memory_order_acquire);
-    int local = 0;
-    for (;;) {
-        uint64_t t = Q.ticket.load(std::memory_order_acquire);
-        if ((uint32_t) (t >> 32) != g) break;
-        const uint32_t i = (uint32_t) t;
-        if (i >= (uint32_t) n) break;
-        if (!Q.ticket.compare_exchange_weak(t, t + 1, std::memory_order_acq_rel)) continue;
-        job(p, (int) i);
-        ++local;
-    }
-    if (local) Q.done.fetch_add(local, std::memory_order_release);
+    (void) layer, (void) slots, (void) n;
+    mx::not_written("CpuPool::warm");
 }
 
 void CpuPool::run(const Batch* bs, int nb, uint32_t* masks, Last* dispatch) {
-    // one run at a time: the pool holds one run's plan and counters (Maya #1421: two callers at once mixed their
-    // batches). A second caller is a bug in the caller, so it throws rather than waits
+    // one run at a time: the pool holds one run's plan and counters. A second caller is a bug in the caller, so it throws
+    // rather than waits
     if (busy_.exchange(true, std::memory_order_acquire)) throw std::logic_error("CpuPool::run: called from two threads at once");
     struct Idle {
         std::atomic<bool>& f;
@@ -551,39 +400,15 @@ void CpuPool::run(const Batch* bs, int nb, uint32_t* masks, Last* dispatch) {
     }
 
     const double t0 = now_us();
-    if (++gen_ == 0) gen_ = 1;
-    const uint32_t g = gen_;
-    for (int p = 0; p < parts(); ++p) {
-        Part& Q = *part_[(size_t) p];
-        // the ticket first, to this generation with no job left (Maya's ds4_pool.hpp start(), MIT): a worker that woke
-        // late for the last batch (it read the old gen, then stalled) and reads the new job count below then finds a
-        // ticket of another generation and takes nothing. Stored after the count, the old ticket (its last batch's
-        // count) could pass the new count's bound, and that worker run a job of this plan under the old generation
-        Q.ticket.store((uint64_t) g << 32 | 0x7fffffffu, std::memory_order_seq_cst);
-        Q.done.store(0, std::memory_order_relaxed);
-        Q.prep.store(0, std::memory_order_relaxed);
-        Q.njobs.store(P.jobs[p], std::memory_order_release);   // (work() reads it with acquire: then the ticket above too)
-        Q.ticket.store((uint64_t) g << 32, std::memory_order_release);
-        Q.gen.store(g, std::memory_order_release);
-    }
-    // (the store above, then the sleepers' count: a worker going to sleep counts itself first, then rereads gen)
-    std::atomic_thread_fence(std::memory_order_seq_cst);
-    for (int p = 0; p < parts(); ++p) {
-        Part& Q = *part_[(size_t) p];
-        if (Q.sleeping.load() > 0) {
-            std::lock_guard<std::mutex> lk(Q.mu);
-            Q.cv.notify_all();
-        }
-    }
-    // the caller's jobs in the workers' rounding (to nearest, no flush to zero), whatever its own MXCSR, so the bits
-    // never depend on which thread ran a job
-    const unsigned csr = _mm_getcsr();
-    fp_default();
-    work(0, g);
-    _mm_setcsr(csr);
-    for (int p = 0; p < parts(); ++p) {
-        Part& Q = *part_[(size_t) p];
-        spin_until(Q.done, P.jobs[p]);
+    for (int p = 0; p < parts(); ++p) part_[(size_t) p]->prep.store(0, std::memory_order_relaxed);
+    {   // this thread's jobs in the workers' rounding (to nearest, no flush to zero), whatever its own MXCSR, so the bits
+        // never depend on which thread ran a job
+        struct Rounding {
+            const unsigned csr = _mm_getcsr();
+            Rounding() { fp_default(); }
+            ~Rounding() { _mm_setcsr(csr); }
+        } rounding;
+        run_jobs(P.jobs);
     }
     last_.jobs = 0;
     for (int p = 0; p < parts(); ++p) last_.jobs += P.jobs[p];
@@ -626,7 +451,7 @@ void CpuPool::job(int p, int j) {
     }
     j -= gu_all;
     const auto [ei, band] = place(j, P.nbands);
-    // flow: this entry's gate / up jobs were claimed before any down job, so they are running or done
+    // flow: this entry's gate / up jobs come before any down job, so somebody has them or has done them
     spin_until(Q.gu_done[P.lpt[(size_t) ei]], P.gu_e[p]);
     job_dn(p, ei, band);
 }
@@ -637,7 +462,7 @@ void CpuPool::job_prep(int p, int t) {
     if (P.rl_at[(size_t) t] == P.rl_at[(size_t) t + 1]) return;   // a row with no cold expert, or past its batch's last
     const Batch& B = P.b[P.of[(size_t) t]];
     const int kb = a_.shape().kb();
-    mx::prep_row((const uint8_t*) B.xq + (size_t) P.t0(t) * B.xq_row, kb, Q.px_d + (size_t) t * kb, Q.px_c + (size_t) t * kb);
+    mx::prep_row((const uint8_t*) B.xq + (size_t) P.t0(t) * B.xq_row, kb, Q.px_d + (size_t) t * kb, Q.px_a + (size_t) t * kb);
 }
 
 void CpuPool::job_gu(int p, int ei, int b, int hh) {
@@ -648,7 +473,6 @@ void CpuPool::job_gu(int p, int ei, int b, int hh) {
     const int R = 32 / P.split, r0 = hh * R, kb = s.kb();
     const size_t rb = s.row_bytes_in();
     const float lim = P.b[0].lim;
-    const float* e8 = e8tab();
     // MB_ENT_ROWS rows at a time: the block's weights stay in the core's L2 for the next ones
     for (int f = 0; f < all; f += MB_ENT_ROWS) {
         const int n = std::min(MB_ENT_ROWS, all - f), s0 = P.slot0[(size_t) e] + f;
@@ -659,7 +483,7 @@ void CpuPool::job_gu(int p, int ei, int b, int hh) {
             const Batch& B = P.b[P.of[(size_t) row]];
             x.q[i] = (const int8_t*) ((const uint8_t*) B.xq + (size_t) P.t0(row) * B.xq_row + 4);
             x.d[i] = Q.px_d + (size_t) row * kb;
-            x.c[i] = Q.px_c + (size_t) row * kb;
+            x.a[i] = Q.px_a + (size_t) row * kb;
         }
         alignas(32) float yv[2][MB_ENT_ROWS][32];   // [gate, up][entry row][the block's FF row]
         for (int mi = 0; mi < 2; ++mi) {
@@ -674,8 +498,7 @@ void CpuPool::job_gu(int p, int ei, int b, int hh) {
                     for (int t = 0; t < nt; ++t) yo[t] = &yv[mi][t0 + t][r0 + g * 8];
                     const uint8_t* group = w + (size_t) g * 8 * rb;
                     const uint8_t* next = f ? nullptr : g + 1 < R / 8 ? group + 8 * rb : then;   // (f: a later pass over the block, from the L2)
-                    if (a_.packed8()) rows8_n<true>(nt, group, rb, kb, x, t0, yo, f ? 0 : o_.pf, e8, next);
-                    else rows8_n<false>(nt, group, rb, kb, x, t0, yo, o_.pf, e8, next);
+                    mx::gate_up8(nt, a_.packed8(), group, rb, kb, x, t0, yo, f ? 0 : o_.pf, next);
                 }
         }
         for (int i = 0; i < n; ++i) {
@@ -691,7 +514,7 @@ void CpuPool::job_gu(int p, int ei, int b, int hh) {
     if (P.split == 1 || Q.blk_cnt[(size_t) e * Q.nbp + b].fetch_add(1, std::memory_order_acq_rel) == P.split - 1)
         for (int i = 0; i < all; ++i) {
             const size_t sl = (size_t) (P.slot0[(size_t) e] + i);
-            mx::quant32(Q.hf + sl * Q.ffp + (size_t) b * 32, Q.hq + sl * Q.ffp + (size_t) b * 32, Q.hd + sl * Q.nbp + b, Q.hc + sl * Q.nbp + b);
+            mx::quant32(Q.hf + sl * Q.ffp + (size_t) b * 32, Q.hq + sl * Q.ffp + (size_t) b * 32, Q.hd + sl * Q.nbp + b, Q.ha + sl * Q.nbp + b);
         }
     Q.gu_done[e].fetch_add(1, std::memory_order_release);
 }
@@ -713,13 +536,12 @@ void CpuPool::job_dn(int p, int ei, int band) {
             const size_t sl = (size_t) (s0 + i);
             h.q[i] = Q.hq + sl * Q.ffp;
             h.d[i] = Q.hd + sl * Q.nbp;
-            h.c[i] = Q.hc + sl * Q.nbp;
+            h.a[i] = Q.ha + sl * Q.nbp;
             yo[i] = Q.y + sl * s.n_out + n0;
         }
         for (int t0 = 0; t0 < n; t0 += 8) {
             const int nt = std::min(8, n - t0);
-            if (a_.packed8()) band8_n<true>(nt, w0, bs, Q.nbp, nr / 8, h, t0, yo + t0, o_.pf, e8tab());
-            else band8_n<false>(nt, w0, bs, Q.nbp, nr / 8, h, t0, yo + t0, o_.pf, e8tab());
+            mx::down8(nt, a_.packed8(), w0, bs, Q.nbp, nr / 8, h, t0, yo + t0, o_.pf);
         }
     }
     // the band's last job (of every entry): each window row's entries, weighted, by ascending expert id
@@ -1209,8 +1031,14 @@ void act(Act a, float lim, const float* g, const float* u, float* h, int n) {
     for (int i = 0; i < n; i += 8)
         _mm256_storeu_ps(h + i, mx::act8(a, lim, g ? _mm256_loadu_ps(g + i) : _mm256_setzero_ps(), _mm256_loadu_ps(u + i)));
 }
-void quant32(const float* h, int8_t* q, float* d, int32_t* c) { mx::quant32(h, q, d, c); }
-void prep_row(const uint8_t* q81, int kb, float* d, int32_t* c) { mx::prep_row(q81, kb, d, c); }
+void quant32(const float* h, int8_t* q, float* d) {
+    mx::Aux a;
+    mx::quant32(h, q, d, &a);
+}
+void prep_row(const uint8_t* q81, int kb, float* d) {
+    std::vector<mx::Aux> a((size_t) kb);
+    mx::prep_row(q81, kb, d, a.data());
+}
 }  // namespace kern
 
 }  // namespace fnx::cpu
