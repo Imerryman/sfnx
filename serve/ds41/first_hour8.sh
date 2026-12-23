@@ -117,7 +117,8 @@ profile() {   # profile FROM -> how: a run's settings, set: what goes into SET, 
         quick) how=("CFG=giveway_new_tokens=false giveway_times=2" FNX_DS41_BUSY=1 FNX_BATCH_TRACE=1 FNX_DS41_FETCH=1 FNX_DS41_NEXT_FIRST=1) set=FNX_DS41_DRAFT_FAST=2 clean=(PLAIN=1 "${how[@]}" "SET=$set");;   # plain, and only what makes a window's and a draft's own way shorter: nothing about sharing
         quickguard) how=(FNX_DS41_BUSY=1 FNX_BATCH_TRACE=1 FNX_DS41_FETCH=1 FNX_DS41_NEXT_FIRST=1) set=FNX_DS41_DRAFT_FAST=2 clean=(PLAIN=1 "${how[@]}" "SET=$set");;   # quick, and a long read gives way to shorter ones (the build's own config)
         [0-9]*) how=($served FNX_DS41_BULK_BESIDE=8 "FNX_DS41_BULK_BESIDE_FROM=$1" $short) set=$fast clean=(FNX_BATCH_TRACE=1 "FNX_DS41_BULK_BESIDE_FROM=$1" $short);;
-        *) echo "a profile is plain, guard, quick, quickguard, or the least tokens of a read that shares the cards (256, 1024): not '$1'"; exit 2;;
+        kernels) profile 256; set="$fast FNX_DS41_RING=3 FNX_DS41_WINDOW_FAST=1" clean+=("SET=$set");;   # 256 with the approved kernel set (#48), on a build that lets it in
+        *) echo "a profile is plain, guard, quick, quickguard, kernels, or the least tokens of a read that shares the cards (256, 1024): not '$1'"; exit 2;;
     esac
 }
 turns() {   # turns BUILD CUT [VAR=...]
