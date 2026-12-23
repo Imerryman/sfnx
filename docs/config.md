@@ -51,8 +51,8 @@ The front end reads these keys and stops at start on any other, naming it: `exe`
 would read, not their prompts' lengths: the waiter's prompt less the longest start of it the engine holds (a
 conversation's next turn), against what is left of the read by its last progress line. The engine holds what a batch slot
 holds and, with a conversation cache, the last conversations answered, as many as there are slots, those that ran alone
-among them; one that its log says was evicted no longer counts. Off, a returning 150k-token conversation with a 100-token
-turn counts as 150k and waits out any shorter cold read.
+among them; one that its log says was evicted no longer counts, and none does once part of that log was missed. Off, a
+returning 150k-token conversation with a 100-token turn counts as 150k and waits out any shorter cold read.
 
 `engine_silence_s` (seconds; 0: never): an engine that owes a request something and prints nothing for this long is ended, its
 requests end with an error, and the next one starts it again, as after a crash (a `stage` pair ends the front end, whose unit

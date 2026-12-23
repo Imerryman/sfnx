@@ -12,6 +12,7 @@ import urllib.request
 from pathlib import Path
 from unittest import mock
 from front import test_parallel as tp
+from front.server import StrataEngine
 
 
 class ParallelServiceYield(tp.FakeEngineCase):
@@ -160,6 +161,63 @@ class ParallelServiceYield(tp.FakeEngineCase):
         gave_way, before = self._behind_a_long_read(turn)
         self.assertFalse(gave_way)
         self.assertLess(before, 0)
+
+    def test_an_answer_from_a_slot_counts_too(self):
+        """... once another request has taken that slot: the engine keeps the conversation in its cache."""
+        self.start(2, engine_log=True, more=["--convcache"])
+        self.engine.giveway_new = True
+        self.engine.TURN_ID = 256
+        beside = threading.Thread(target=lambda: self.chat("LONGREPLY " * 30, max_tokens=60))
+        beside.start()
+        time.sleep(0.15)
+        reply = self.chat(self.CHAT)["choices"][0]["message"]["content"]
+        beside.join(30)
+        self.assertTrue(any(x.startswith("BGEN ") and int(x.split()[2]) > 2000 for x in self.log.read_text().splitlines()))
+        for b in range(2):
+            self.engine.slot_held[b] = []
+        self.log.write_text("")
+        gave_way, before = self._behind_a_long_read(self.CHAT + [{"role": "assistant", "content": reply}, {"role": "user", "content": "and then?"}])
+        self.assertTrue(gave_way)
+        self.assertGreater(before, 0.3)
+
+    def test_a_one_off_request_that_ends_without_a_word_leaves_nothing_to_count_on(self):
+        """It may have taken the lane of a conversation that the engine then does not keep, and does not say which."""
+        self._alone()
+        self.assertEqual(len(self.engine.answered), 1)
+        for one_off in (False, True):                   # (any other request: the engine parks what the lane held)
+            cancel = threading.Event()
+            threading.Timer(0.2, cancel.set).start()
+            said = [t for t in self.engine.generate([1] * 3000, 8, {"strata_checkpoint": not one_off}, cancel) if t is not None]
+            self.assertEqual(said, [])
+            self.assertEqual(len(self.engine.answered), 0 if one_off else 1)
+
+    def test_nothing_is_kept_with_the_setting_off(self):
+        self.start(2, engine_log=True, more=["--convcache"])
+        with mock.patch.object(StrataEngine, "_note_answered") as note:
+            self.chat(self.CHAT)
+        note.assert_not_called()
+
+    def test_a_read_gives_way_twice_at_most_whatever_becomes_of_the_others(self):
+        """Short requests that the engine refuses cost the read nothing but the way it gave: the third still waits it out."""
+        self.start(2)
+        read = threading.Thread(target=self.chat, args=("long " * 600,))
+        read.start()
+        took = {}
+
+        def ask(k):
+            t0 = time.time()
+            with self.assertRaises(urllib.error.HTTPError):
+                self.chat(f"REFUSEME {k}")
+            took[k] = time.time() - t0
+        short = []
+        for k in range(4):
+            time.sleep(0.12)
+            short.append(threading.Thread(target=ask, args=(k,)))
+            short[-1].start()
+        for t in (read, *short):
+            t.join(30)
+        self.assertEqual(sum(x.startswith("YIELD ") for x in self.log.read_text().splitlines()), 2)
+        self.assertGreater(min(took[2], took[3]), max(took[0], took[1]) + 0.3, took)
 
     def test_no_way_given_to_a_long_one(self):
         """Two prompts of about the same length: no BYIELD (it only goes to a much shorter one)."""

@@ -339,6 +339,69 @@ class PickSlot(unittest.TestCase):
             self.assertEqual(e._wait_len(b + [T, 1]), 2)
             log.close()
 
+    def test_give_way_forgets_all_when_part_of_the_log_was_missed(self):
+        # who was evicted in the part nobody read is not known
+        T = StrataEngine.TURN_ID
+        chat = [T, 1] + list(range(9_000, 13_000)) + [T, 7]
+        for how in ("cut", "skipped", "started again", "crowded", "gone"):
+            with self.subTest(how=how), tempfile.TemporaryDirectory() as d:
+                e = self.engine(3)
+                e.slot_cv = threading.Condition()
+                e.giveway_new = True
+                path = Path(d) / "engine.log"
+                path.write_text("a line\n" * 20)
+                e.log_path, e.log_start = str(path), 0
+                e._note_answered(chat, {})
+                self.assertEqual(e._wait_len(chat + [T, 1]), 2)
+                read_max = ConvCacheLog.READ_MAX
+                if how == "cut":
+                    path.write_text("a line\n")
+                elif how == "skipped":
+                    read_max = 50
+                    path.write_text("a line\n" * 40)
+                elif how == "started again":
+                    e.log_start = 70
+                elif how == "crowded":
+                    path.write_text("a line\n" * 20 + "conversation cache: evicted 9 tokens\n" * 65)
+                else:
+                    path.unlink()
+                with mock.patch.object(ConvCacheLog, "READ_MAX", read_max):
+                    self.assertEqual(e._wait_len(chat + [T, 1]), len(chat) + 2)
+                if how != "gone":                                                   # read on from there: known again
+                    e._note_answered(chat, {})
+                    self.assertEqual(e._wait_len(chat + [T, 1]), 2)
+
+    def test_the_log_is_read_and_conversations_compared_beside_the_admissions(self):
+        # slot_cv is what every admission and every look for a shorter one waiting needs; a log can be MiBs behind, a
+        # conversation 130k tokens long
+        T = StrataEngine.TURN_ID
+        e = self.engine(3)
+        e.slot_cv = threading.Condition()
+        e.giveway_new = True
+        others_get_it = []
+
+        def seen_by_another(f):
+            def g(*args):
+                def look():
+                    got = e.slot_cv.acquire(timeout=1)
+                    others_get_it.append((f.__name__, got))
+                    if got:
+                        e.slot_cv.release()
+                t = threading.Thread(target=look)
+                t.start()
+                t.join()
+                return f(*args)
+            return g
+        chats = [[T, c] + list(range(1_000 * c, 1_000 * c + 50)) + [T, 7] for c in (1, 2)]
+        e.slot_held[0] = chats[0]
+        with (mock.patch.object(ConvCacheLog, "poll", seen_by_another(ConvCacheLog.poll)),
+              mock.patch.object(StrataEngine, "_held_start", seen_by_another(StrataEngine._held_start))):
+            e._note_answered(chats[0], {})
+            e._note_answered(chats[1], {})
+            self.assertEqual(e._wait_len(chats[1] + [T, 1]), 2)
+        self.assertEqual({name for name, _ in others_get_it}, {"poll", "_held_start"})
+        self.assertTrue(all(got for _, got in others_get_it), others_get_it)
+
     def test_slots_view(self):
         e = self.engine(2)
         e.slot_held[1] = [1, 2]
