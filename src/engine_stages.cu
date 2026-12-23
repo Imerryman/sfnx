@@ -613,6 +613,9 @@ void Engine::stage_part(StageWin& w, int s) {
         card_slot(b, out_slot_);   // between calls the outputs top_tokens and draft read: the window finished last
     };
     const auto part = [&](int c) {
+#if FNX_DS41
+        if (cb_[c]->late == w.id) std::this_thread::sleep_for(std::chrono::seconds(12));   // FNX_DS41_LATE_CARD
+#endif
         in(c);
         ck(cudaGraphLaunch((w.kind == SW_VERIFY && !w.by_rows ? cb_[c]->win_graphs : cb_[c]->batch_graphs)[w.gi].exec, cb_[c]->st), "graph launch");
         out(c);

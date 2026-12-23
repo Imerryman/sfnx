@@ -10,7 +10,7 @@ import re
 import sys
 
 SETTINGS = "RING ROUTER16 SMALL_CODE MERGE ENGRAM_SHARE SHARE SCORE_SHARE SUM_HALVES".split()
-short = lambda run: "scores" if run.startswith("logits=") else ",".join(re.sub(r".*/|\.bin$", "", p) for p in run.split(","))
+short = lambda run: "scores" if run.startswith("logits=") else re.sub(r"[^,>]*/|\.bin(?=[,>]|$)", "", run)
 
 
 def asked(runs):
@@ -37,11 +37,12 @@ def main():
         for i, (run, env) in enumerate(asked(sys.argv[3:]), 1): print(f"{i:3d}  {short(run):28s} {told(arm(env)[0])}{''.join('; ' + m for m in arm(env)[1])}")
         return 0
     out, name, want = sys.argv[1], sys.argv[2], asked(sys.argv[4:])
-    wrong, runs, had = [], [], []
+    wrong, runs, had, late = [], [], [], 0   # late: the run behind them all that has to fail (FNX_DS41_LATE_CARD), whose Engine speaks, too
     for line in open(f"{out}/{name}.err", errors="replace"):
         if m := re.match(r"ds41 window settings: (.*); ring (\d)", line): had.append((frozenset(x.replace("FNX_DS41_", "") for x in m[1].split(", ") if x != "none"), int(m[2])))
     for line in open(f"{out}/{name}.log", errors="replace"):
-        if line.startswith("lanes_decode logits "): runs.append(dict(run="logits=", rows=[]))
+        if line.startswith("lanes_decode set FNX_DS41_LATE_CARD="): late = 1
+        elif line.startswith("lanes_decode logits "): runs.append(dict(run="logits=", rows=[]))
         elif m := re.match(r"lanes_decode (\S+) \(\d+ lanes.*prompts read", line): runs.append(dict(run=m[1], rows=[], new=0, plain=0))
         elif not runs or "new" not in runs[-1]: continue
         elif m := re.match(r"lanes_decode times \S+?:( .*)", line):
@@ -54,7 +55,7 @@ def main():
     today, compared = set(), 0
     for i, (run, env) in enumerate(want):   # what each run's tokens are held to: its prompts' at temperature 0, and the same run's above
         if run.startswith("logits="): continue
-        keys = set(run.split(",")) if float(env.get("FNX_BDECODE_TEMP") or 0) == 0 else {(run, env["FNX_BDECODE_TEMP"])}
+        keys = set(re.split("[,>]", run)) if float(env.get("FNX_BDECODE_TEMP") or 0) == 0 else {(run, env["FNX_BDECODE_TEMP"])}
         if not arm(env)[0]: today |= keys
         elif keys <= today: compared += 1
         else: wrong.append(f"run {i + 1} of {len(want)}, {short(run)}: no run with today's settings before it")
@@ -76,7 +77,7 @@ def main():
         rows = collections.Counter(r["rows"])
         if on in (frozenset(), most): seen["today's" if not on else "all"].update(rows)
         print(f"  {short(run):28s} {len(r['rows']):7d} {again:7d}  {' '.join(f'{t}:{c}' for t, c in sorted(rows.items()))}   {told(on)}{''.join('; ' + m for m in more)}")
-    if len(had) > len(want) or len(runs) > len(want): wrong.append(f"{len(runs)} runs and {len(had)} Engines in the log, {len(want)} asked for")
+    if len(had) > len(want) + late or len(runs) > len(want): wrong.append(f"{len(runs)} runs and {len(had)} Engines in the log, {len(want)} asked for")
     for who, rows in seen.items():
         if gone := [str(t) for t in range(1, 17) if not rows[t]]: wrong.append(f"no window of {', '.join(gone)} rows with {who} settings")
     for w in wrong: print("NOT AS IT SHOULD BE:", w)

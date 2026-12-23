@@ -2279,6 +2279,19 @@ void test_window_option() {
         try { window_stage(o, cards); } catch (const std::runtime_error& e) { said = e.what(); }
         if (said != (cards == 3 || cards == 5 ? "FNX_DS41_MERGE: for stages of two or four cards, not " + std::to_string(cards) : "")) failed("window option: a stage of " + std::to_string(cards) + " cards: '" + said + "'");
     }
+    {   // the card that is late on purpose, for a lab
+        const auto late = [&](const char* v, bool lab, int card) {
+            setenv("FNX_DS41_LATE_CARD", v, 1);
+            WindowOption o;
+            o.lab = lab;
+            std::string said;
+            try { said = std::to_string(late_window(o, card)); } catch (const std::runtime_error& e) { said = std::string(e.what()).substr(0, 25); }
+            unsetenv("FNX_DS41_LATE_CARD");
+            return said;
+        };
+        expect(late("1,40", true, 1), "40"), expect(late("1,40", true, 0), "0"), expect(late("", false, 1), "0"), expect(late("1,40", false, 0), "FNX_DS41_LATE_CARD needs F");
+        for (const char* v : {"1", "1,", ",4", "1,0", "-1,4", "1,2,3", "a,b"}) expect(late(v, true, 1), "FNX_DS41_LATE_CARD: CARD,W");
+    }
     clear();
 }
 int main() {

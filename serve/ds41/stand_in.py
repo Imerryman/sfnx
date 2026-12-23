@@ -33,9 +33,13 @@ def lab():   # fnx_run MODEL lanes_decode block N RUN...
     prompt = lambda p: [f for f in (p, f"ref/{p}.bin", f"ref/{p}") if (root / f).is_file() or pathlib.Path(f).is_file()] or fail(f"no prompt {p}")
     window = [f"FNX_DS41_{k}" for k in "RING ROUTER16 SMALL_CODE MERGE ENGRAM_SHARE SHARE SCORE_SHARE SUM_HALVES".split()]   # (src/ds41_window_option.hpp)
     for run in args[4:]:
-        if not run.startswith("@"):   # what each Engine says of itself
+        if not run.startswith("@"):   # what each Engine says of itself, and how a window ends that a card came to 12 s late
             on = [k for k in window if now.get(k) == ("3" if k == "FNX_DS41_RING" else "1")]
             print(f"ds41 window settings: {', '.join(on) or 'none'}; ring {now.get('FNX_DS41_RING') or 0}", file=sys.stderr, flush=True)
+            if now.get("FNX_DS41_LATE_CARD"):
+                settings(seen)
+                print("fnx_run: verify_rows: ds41 P2P sum timed out", file=sys.stderr, flush=True)
+                sys.exit(1)
         if run.startswith("@"):
             seen.add(run[1:].split("=")[0])
             now[run[1:].split("=")[0]] = run.split("=", 1)[1]

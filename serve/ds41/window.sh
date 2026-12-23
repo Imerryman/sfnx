@@ -2,7 +2,8 @@
 #   the kernels' own tests and times on the cards, without a model (three minutes);
 #   PARTS=sets, a lab of 21 minutes: today's settings, all of the new ones, and all but one, as one that has to go would leave them. Windows of 1 to 16 rows (a story, Rust, two and
 #   three writers of code), two windows on their way, a prompt of 128,000 tokens, alone and beside a short one, a temperature above 0, rings cleared on the way, no graphs;
-#   PARTS=alone, 13 minutes: one setting at a time, and at the end every kernel's times in a window, traced (BENCH/libtracer.so, where there is one).
+#   PARTS=alone, 16 minutes: one setting at a time; a prompt read in windows of 32 rows, one read in bulk beside a stream, experts that move; every kernel's times in a window,
+#   traced (BENCH/libtracer.so, where there is one); and last a card that begins a window 12 s after the others: the lab has to end there, without a token of that run.
 # It ends with 0 only if every test passed and every run came, with the settings, tokens, scores and sizes it was asked for. Where a test fails its setting stays out of the lab, with
 # what needs it, and the end is 1 all the same. So is a lab that ran out of time (HOLD: the seconds there are).
 # ONLY=tests: the first part alone; another lab can ask that before it turns the settings on. SKIP=NAME,NAME (or SKIP=none): no tests, the lab without those settings.
@@ -56,9 +57,9 @@ for k in "${!needs[@]}"; do for x in ${needs[$k]}; do [[ $off == *" $x "* && $of
 all=; for k in $settings; do [[ $off == *" $k "* ]] || all+=" $k"; done
 say "settings in the lab:$all"; [[ -n $all ]] || { miss "no setting is left"; exit 1; }
 fast_engine; fast_load
-export FNX_DS41_ADAPT=0 FNX_BDECODE_IDS=1 FNX_BDECODE_TIMES=1 FNX_DS41_PHASE_TIMING=1 FNX_DS41_CPU_TRACE_CALLS=4096 FNX_DS41_BUSY=1
+export FNX_DS41_ADAPT=$([[ $PARTS == *alone ]] && echo 1 || echo 0) FNX_BDECODE_IDS=1 FNX_BDECODE_TIMES=1 FNX_DS41_PHASE_TIMING=1 FNX_DS41_CPU_TRACE_CALLS=4096 FNX_DS41_BUSY=1
 arm() {   # these settings on, the others off
-    local k v; echo "@${pre}WINDOW_FAST=2"   # (any set that can work: which ones an engine takes without it is what this lab is to say)
+    local k v; echo "@FNX_DS41_ADAPT=0 @FNX_DS41_ADAPT_RESET=1 @${pre}WINDOW_FAST=2"   # (any set that can work: which ones an engine takes without it is what this lab is to say)
     for k in $settings; do [[ " $* " == *" $k "* ]] && v=1 || v=0; [[ $k == RING ]] && v=$((v ? 3 : 1)); echo "@$pre$k=$v"; done
 }
 has() { [[ " $all " == *" $1 "* ]]; }
@@ -94,16 +95,25 @@ fi
 if [[ $PARTS == *alone ]]; then
     for k in $settings; do runs+=" $(one $k $Q)"; done
     runs+=" $(arm) $Q $(arm $all) $Q $three $(arm) $three"
+    other="@FNX_DS41_BULK_ROWS=0 $H/h_review.bin @FNX_DS41_BULK_ROWS=4096 @FNX_DS41_BULK_BESIDE=8 $R>/bench/long/l_8k.bin @FNX_DS41_BULK_BESIDE="
+    other+=" @FNX_DS41_ADAPT_CHECK=1 @FNX_DS41_ADAPT=1 $R $P @FNX_DS41_ADAPT=0 @FNX_DS41_ADAPT_CHECK="   # (experts that move: what they are is checked; when they move may differ)
+    runs+=" $other $(arm $all) $other"
     if [[ -e /bench/libtracer.so ]]; then   # it records while the gate is there: over the last four runs (what comes after it runs 0.4 to 0.9 ms a window longer)
         export CUDA_INJECTION64_PATH=/bench/libtracer.so CUPTI_TRACE_OUT=/out/trace CUPTI_TRACE_GATE=/out/trace.on
         before=$(tr ' ' '\n' <<< "$runs" | grep -vc '^@\|^$\|^logits='); echo "$before 4" > /out/traced.txt; runs+=" $(arm $all) $S $P $(arm) $S $P"
         seen() { local x; until x=$(grep -c overall /out/window.log 2> /dev/null); (( ${x:-0} >= $1 )); do sleep .1; done; }
         (seen $before; touch /out/trace.on; seen $((before + 4)); rm -f /out/trace.on) & gate=$!
     fi
+    late="$(arm $all) @FNX_DS41_LATE_CARD=1,40 @FNX_PIPE_GROUPS=2 $P"
 fi
 export FNX_MAX_CTX=262144 FNX_DS41_POOL_POSITIONS=262144
 python3 serve/ds41/window_check.py list 192 $runs > /out/asked.txt; say "$(wc -l < /out/asked.txt) runs asked for (asked.txt)"
-LAB_LIMIT=$((${HOLD:-1680} - SECONDS - 40)) watched window 192 $runs || miss "the lab ended with $? (124: out of time)"
+LAB_LIMIT=$((${HOLD:-1680} - SECONDS - 40)) watched window 192 $runs ${late:-}; rc=$?
+if [[ -z ${late:-} ]]; then [[ $rc == 0 ]] || miss "the lab ended with $rc (124: out of time)"
+else   # the last run has to fail, for its own reason, and to leave nothing
+    [[ $rc == 1 ]] && grep -q "fnx_run: .*P2P sum timed out" /out/window.err || miss "a card that is late: the lab ended with $rc, not with 1 and \"P2P sum timed out\""
+    [[ $(sed -n '/^lanes_decode set FNX_DS41_LATE_CARD=/,$p' /out/window.log | grep -c "prompts read in\|ids lane=") == 0 ]] || miss "a card that is late: its run gave tokens"
+fi
 [[ -n ${gate:-} ]] && kill $gate 2> /dev/null; gzip -1 /out/trace.*.csv 2> /dev/null
 if [[ $PARTS == sets* ]]; then
     if [[ -s /out/scores-today.lgr && -s /out/scores-all.lgr ]] && cmp -s /out/scores-today.lgr /out/scores-all.lgr; then say "a given text's scores with all of them on: today's, bit for bit"
