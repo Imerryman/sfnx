@@ -1,5 +1,5 @@
 {
- "about": "the eight-card day, part two, #46's build on 4 + 4, cut 26. What already has six-card numbers, together against the settings as they are: the code vocabulary on both processes, the hyper-connection reads shared, the quicker block pick (solo, and 133k tokens in). On top of that the weight reads marked as read once (another build, ABAB) and the router in 16 bits. And the prompt path's switches all together on turns of 16 to 14,000 tokens",
+ "about": "the eight-card day, part two, #46's build on 4 + 4, cut 26. What already has six-card numbers, together against the settings as they are: the code vocabulary on both processes, the hyper-connection reads shared, the quicker block pick (solo, and 133k tokens in). On top of that the weight reads marked as read once (another build, ABAB) and the router in 16 bits. And the prompt path's switches all together on turns of 16 to 14,000 tokens. room: the experts split 6,6,4,4 in place of evenly, which leaves the 16 GB cards about two and a half times the K/V: what that costs in speed",
  "layouts": {
   "plain": {
    "serve": "sfnx-8card.json",
@@ -30,7 +30,9 @@
     "FNX_QSA_PICK": "1"
    },
    "tests": [
-    "solo"
+    "both_room",
+    "solo",
+    "lanes"
    ],
    "vocab": "data/draft_vocab_code.bin"
   },
@@ -123,12 +125,35 @@
    "cards": 4,
    "gpus": "0",
    "tool": "bin/kbench_s_fu6 widths"
+  },
+  "room": {
+   "serve": "sfnx-8card.json",
+   "bin": "bin/sfnx_fu6",
+   "bin2": "bin/sfnx_stage_fu6",
+   "env": {
+    "FNX_DECODE_TIMING": "1",
+    "FNX_HC_SHARE": "1",
+    "FNX_QSA_PICK": "1",
+    "FNX_FF_BLOCKS": "6,6,4,4"
+   },
+   "env2": {
+    "FNX_HC_SHARE": "1",
+    "FNX_QSA_PICK": "1",
+    "FNX_FF_BLOCKS": "4,4,6,6"
+   },
+   "tests": [
+    "both_room",
+    "solo",
+    "lanes"
+   ],
+   "vocab": "data/draft_vocab_code.bin"
   }
  },
  "order": [
   "plain",
   "best",
   "best-s",
+  "room",
   "best",
   "best-s",
   "best-long",

@@ -527,6 +527,16 @@ With the setting on and no guess made (`FNX_AHEAD_MIN=2`), 1,536 sampled tokens 
 windows' own. Not run: `lab.sh exact` on long64, and eight cards; the four-card last stage has run on six cards, two
 first and four last (`two-four`, in 21 bits: code1 99.00%, 5.74e-4; edit1 100.00%, 1.00e-5).
 
+## Against the unquantized model
+
+The checks above compare two engines on the same quantized file, so an error both make does not show. `fnx_run kld BASE.kld`
+compares with the unquantized model's own probabilities (`tools/kld_base.hpp`): a file that llama.cpp's `llama-perplexity
+--kl-divergence-base` wrote from the BF16 weights. For Flash-Next there is a public one, 100 pieces of 512 tokens of
+wikitext-2 (Hugging Face, `jesdga/basalt-kld-bases`, `flashnext-bf16-base.kld`, 12.7 GB, under the model's own licence). Of each piece the first
+half is read as a prompt and the rest forced through windows of three rows. It says the KL divergence over the whole vocabulary,
+the perplexities, and how often both have the same likeliest token; `tools/kld_compare.py` sets two runs side by side, with
+the error from piece to piece. Not run yet. It cannot see what this text does not have: more than 2,048 positions, chat, code.
+
 ## A start that hung
 
 On 2026-12-18 a served start on four V100s stood still after its arena line, until it was ended by hand 7 minutes later. Four

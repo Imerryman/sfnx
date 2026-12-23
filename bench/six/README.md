@@ -32,7 +32,7 @@ sign of life.
 | `sums` | 7 | what the rounding of the sums between cards does to the logits, against fp32 sums, over nine texts |
 | `eight`, `two-four` | 75, 4 | below |
 | `eighttwo` | 16 | eight cards as two engines of four, a socket each, both loaded and at work at the same time, against one of 4 + 4: 1 to 8 streams, the same after 50k tokens each, an agent's turn and a 73k prompt beside writers, room for long conversations (`MEM_GIB=160`: two engines keep experts in RAM) |
-| `eightmore` | 15 | this branch's switches on eight cards, those with six-card numbers together, then one at a time |
+| `eightmore` | 18 | this branch's switches on eight cards, those with six-card numbers together, then one at a time |
 
 `exact` and `right` pass or fail (the run's exit code; the coding answers are for reading). A run holds the cards from its
 first load to its last: where they are shared, one run in the queue at a time, and short plans together in it, whole or in

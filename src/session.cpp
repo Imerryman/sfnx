@@ -463,6 +463,24 @@ std::vector<int> lookup_drafts(const std::vector<int>& ctx, int lk, int d1) {
     return r;
 }
 
+namespace {
+// FNX_DRAFT_LOG=1: what a draft said of itself and what the model says of it, " | q most H p overlap": the chance it was drawn
+// with, the largest chance in that distribution and its entropy (nats), the model's chance of it, and how likely any draft
+// drawn there was to stand, the sum of min(p, q). A lookup's draft has only p. Each as if every draft before it stood
+std::string draft_said(int draft, const Dist& q, const Dist& p) {
+    char b[96];
+    if (q.ids.empty()) {
+        std::snprintf(b, sizeof b, " | - - - %.4f -", p.prob(draft));
+        return b;
+    }
+    double entropy = 0.0, overlap = 0.0;
+    for (double v : q.p) entropy -= v > 0.0 ? v * std::log(v) : 0.0;
+    for (size_t i = 0; i < p.ids.size(); ++i) overlap += std::min(p.p[i], q.prob(p.ids[i]));
+    std::snprintf(b, sizeof b, " | %.4f %.4f %.3f %.4f %.4f", q.prob(draft), *std::max_element(q.p.begin(), q.p.end()), entropy, p.prob(draft), overlap);
+    return b;
+}
+}  // namespace
+
 Finish Session::generate(int max_new, const Sampling& s, const std::function<void(int)>& emit, const std::atomic<bool>* stop,
                          GenStats& st) {
     if (prompt_.empty()) throw std::runtime_error("session: generate without a prompt read");
@@ -580,6 +598,9 @@ Finish Session::generate(int max_new, const Sampling& s, const std::function<voi
         }
     };
     Finish fin = Finish::length;
+    const bool log_drafts = sample && env_flag("FNX_DRAFT_LOG");
+    std::string said;
+    double logged_ms = 0.0;   // of the draft layer's time, in the lines so far
     for (;;) {
         const bool stopping = stop && stop->load();
         if (stopping && !launched) {   // a window on its way is finished first
@@ -632,6 +653,11 @@ Finish Session::generate(int max_new, const Sampling& s, const std::function<voi
                 }
             }
             const auto cand = e_.top_tokens(T, pen);
+            said.clear();
+            for (int j = h; log_drafts && j < T; ++j) {
+                if (j + 1 < T) said += draft_said(rows[j + 1], qs[(size_t) (j - h)], make_dist(cand[j], s));
+                else if (!guess.empty()) said += " | ahead" + draft_said(guess[0], gqs[0], make_dist(cand[j], s)).substr(2);
+            }
             for (n = h; n < T; ++n) {
                 Dist d = make_dist(cand[n], s);
                 const bool more = n + 1 < T;
@@ -695,6 +721,11 @@ Finish Session::generate(int max_new, const Sampling& s, const std::function<voi
             }
         }
         const auto tc = std::chrono::steady_clock::now();
+        if (log_drafts) {   // place, kind (M the draft layer's chain, L a lookup), drafts, those that stood, the window's and the drafting ms
+            std::fprintf(stderr, "draft: %d %c %zu %d %.2f %.2f%s\n", p + h, mtp_round ? 'M' : drafts.empty() ? '-' : 'L', drafts.size(), n - 1 - h,
+                         std::chrono::duration<double, std::milli>(tc - tv).count(), st.draft_ms - logged_ms, said.c_str());
+            logged_ms = st.draft_ms;
+        }
         hit = hit && !done;
         if (two) e_.commit(h + used, hit);
         else e_.commit(h + used);
