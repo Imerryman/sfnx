@@ -35,13 +35,13 @@
 namespace fnx::ds41 {
 // one thread's patience for one launch
 struct Patience {
+    static constexpr long long ALL = 14000000000LL;   // of the SM's cycles: about 10 s at full clock, longer on a card that is slowed down
     unsigned* err;
     long long since = 0;   // the card's clock at the first word that was not there yet
     unsigned flag = 0;     // the card's error word a look ago: it is on its way while the word that is waited for is looked at again
     bool lost = false;     // a word did not come, or was not waited for
     __device__ __forceinline__ explicit Patience(unsigned* e) : err(e) {}
     __device__ __forceinline__ bool out() {
-        constexpr long long ALL = 14000000000LL;   // of the SM's cycles: about 10 s at full clock, longer on a card that is slowed down
         const long long now = clock64();
         if (!since) since = now;
         if (now - since > ALL) atomicOr(err, 1u), flag = 1u;

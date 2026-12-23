@@ -195,7 +195,7 @@ __global__ void __launch_bounds__(SH_THREADS) k_share(ShareArgs a) {
         }
     }
     if constexpr (KIND == SH_FFN) {
-        grid_sync(s.bar, s.err, SH_WORKERS);   // the whole row is here
+        grid_sync(s.bar, s.err, SH_WORKERS, Patience::ALL + 2000000000LL);   // the whole row is here; a block that needs no other card's words is here at once and waits for those that wait for a late card
         const RouteArgs& r = a.r;
         // the request's rows on their way to the host; fenced below, before a word that the router's last block waits for
         if (r.base) {
