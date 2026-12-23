@@ -97,6 +97,7 @@ serve/ds41/background.sh $BASE/queue.txt                               # or a li
 - **Look at the box's memory before a run whose speed counts.** File cache left by other jobs can fill it so that a freshly loaded engine finds no room: the kernel then keeps moving pages around the
   pinned ones, the cards stand idle, and 400 tokens a second became 20 (2026-12-23, for 13 minutes, until 86 GB of cache were given back). `uncache.py PATH...` says what of a model's files lies in the
   cache, `--drop` gives it back, without root. `memwatch.py OUT.jsonl` writes down every ten seconds how hard the kernel works at it: `tlb` (shootdowns a second) is a few hundred on a quiet box. `phasemem.py RUN` says it phase by phase: every load is noisy, so what counts is whether the phases are.
+- `window_rate.py RUN...`: windows a second in each phase, how many streams share a pass and how many rows a window carries, from the engine's trace. The replies' lengths and how well a text can be guessed don't move it.
 - `run_facts.py RUN...`: what else a setting changes, a row a run: a long read alone and beside two agents, the turns those two finish meanwhile, the experts on the cards, the least free card memory. `gpu_use.py RUN...`:
   each card's use and power by phase, as nvidia-smi sees them.
 - `stage_share.py RUN`: how much of the time each stage of cards computes, waits for the CPU or for the other stage, a row a phase; `agent_arms.py` prints it for every arm.
