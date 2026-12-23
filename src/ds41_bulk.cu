@@ -10,6 +10,7 @@
 #include "cpu_pool.hpp"
 #include "ds41_bulk_kernels.hpp"
 #include "ds41_crew.hpp"
+#include "ds41_stage_queue.hpp"
 #include "ds41_tier.hpp"
 #include "engine_parts.hpp"
 #include "env.hpp"
@@ -272,14 +273,39 @@ struct BulkStage {
     // The stage's gate (Bulk::gate), held while launching and given up wherever this waits for the cards or the CPU: a window's launch then falls
     // between two of the chunk's, the same two on every card.
     std::mutex* gate = nullptr;
+    // With FNX_DS41_STAGE_QUEUE=1 the stage's queue in the gate's place: whoever waited longest, or needs the cards for least, comes in between.
+    StageQueue* queue = nullptr;
     bool held = false;
+    std::vector<std::vector<cudaEvent_t>> turn_ends;   // by card, for the turns still on the cards: two at most, and the one that comes
+    size_t turns = 0;
     void enter() {
-        gate->lock();
+        if (queue) queue->take();
+        else gate->lock();
         held = true;
     }
     void leave() {
         held = false;
-        gate->unlock();
+        if (!queue) return gate->unlock();
+        if (turn_ends.empty()) {
+            turn_ends.resize(ON_CARDS + 2);
+            for (auto& t : turn_ends)
+                for (const auto* q : b) ck(cudaSetDevice(q->dev), "ds41 bulk device"), t.push_back(new_event(cudaEventDisableTiming));
+        }
+        const auto& ends = turn_ends[turns++ % turn_ends.size()];
+        try {
+            each([&](int c, CardBuf&, BulkCard& w) { record(ends[size_t(c)], w.st); });
+        } catch (...) {
+            queue->done({});   // (or nobody has another turn)
+            throw;
+        }
+        queue->done([&ends] {
+            for (auto e : ends) {
+                const auto state = cudaEventQuery(e);
+                if (state == cudaErrorNotReady) return false;
+                ck(state, "a read's turn on the cards");
+            }
+            return true;
+        });
     }
     template <class F> void aside(F wait) {
         stamp('w');
@@ -903,7 +929,12 @@ struct BulkStage {
         enter();
         struct Leave {
             BulkStage& s;
-            ~Leave() { if (s.held) s.leave(); }
+            ~Leave() {
+                try {
+                    if (s.held) s.leave();
+                } catch (...) {   // (a card that fails says so at the next call)
+                }
+            }
         } leave{*this};
         begin(chunk.kept(sp.lo));
         errand->watch_us = chunk.rows <= BULK_WATCHED ? 20000 : 100;   // (idle, it waits for the cards' part of a layer: the pool has nothing to do then)
@@ -1126,6 +1157,9 @@ Bulk::Bulk(Runtime& rt, const BulkOption& o, const std::vector<CardBuf*>& cards)
                  most >> 20);
 }
 Bulk::~Bulk() = default;
+void Bulk::queues(StageQueue* first, StageQueue* second) {
+    for (auto* s : impl_->all()) s->queue = s == impl_->second.get() ? second : first;
+}
 void Bulk::settings(const BulkOption& o) {
     for (auto* s : impl_->all()) s->set(o);
 }

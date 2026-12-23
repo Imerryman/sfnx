@@ -43,6 +43,7 @@
 #include <functional>
 #include <future>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <random>
 #include <stdexcept>
@@ -333,7 +334,7 @@ void test_placement(int owner, int head) {
         std::mutex turn;
         const auto shares_its_stream = [&](K::DsBlockSource& source) {
             source.attach_taps(owner, owner_stream);
-            source.exclusive([&] { return std::unique_lock<std::mutex>(turn); });
+            source.exclusive([&] { return std::make_shared<std::unique_lock<std::mutex>>(turn); });
             const auto [to, bytes] = source.lane_state(5);
             cu(cudaMemcpy(to, direct.lane_state(5).first, bytes, cudaMemcpyDeviceToDevice), "a seeded lane");
         };

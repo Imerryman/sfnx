@@ -52,7 +52,12 @@ void pool_window(Runtime&, const int* ctl, const std::vector<int>& tokens, bool 
 // FNX_DS41_ADAPT=1 (ds41_adapt.hpp). A Model loaded with it follows the traffic in every Engine made while the setting is
 // 1, and keeps the placement it has reached in one made while it is 0. No-ops for a Model loaded without it.
 void adapt_load(Runtime&);                                    // the cards' free slots, after the experts are in planes
-void adapt_flip(Runtime&, int stage, unsigned ticket);        // before the stage's part of a window, on the engine's thread
+void adapt_flip(Runtime&, int stage, unsigned ticket);        // before the stage's part of a window, on the engine's thread: both of the next two
+// The swaps that take place before the stage's part of window `ticket`, windows in their order, on the engine's thread; and the cards' tables taking
+// them, by whoever launches that part, in front of it.
+struct ExpertSwap { int layer, in, out, slot; };
+std::vector<ExpertSwap> adapt_due(Runtime&, int stage, unsigned ticket);
+void adapt_apply(Runtime&, int stage, const std::vector<ExpertSwap>&);
 void adapt_heat(CardBuf&, int slot);                          // in a card's part, after its graph: the picks so far to the host
 void adapt_settled(Runtime&, int slot);
 void adapt_reset(Runtime&);                                   // FNX_DS41_ADAPT_RESET=1, as an Engine is made: the placement of the load

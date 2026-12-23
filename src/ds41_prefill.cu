@@ -6,6 +6,7 @@
 #include "ds41_bulk.hpp"
 #include "ds41_host_cpus.hpp"
 #include "ds41_prompt_pipeline.hpp"
+#include "ds41_stage_queue.hpp"
 #include "ds41_routed_tiles.hpp"
 #include "ds41_engram_readers.hpp"
 #include "ds41_phase_report.hpp"
@@ -67,6 +68,9 @@ Engine::Engine(Model& m,int max_ctx,int lanes):m_(m),max_ctx_(max_ctx){
     const auto next=env_int("FNX_DS41_NEXT_FIRST",0);
     if(next!=0&&next!=1)throw std::runtime_error("FNX_DS41_NEXT_FIRST: 0 or 1");
     next_first_=next==1;
+    const auto queued=env_int("FNX_DS41_STAGE_QUEUE",0);
+    if(queued!=0&&queued!=1)throw std::runtime_error("FNX_DS41_STAGE_QUEUE: 0 or 1");
+    if(queued&&!staged())throw std::runtime_error("FNX_DS41_STAGE_QUEUE=1 needs stages");
     ds41::host_cpus();
     ds41::adapt_reset(*m.ds41_rt);   // before the cards' tables are made
     for(int c=0;c<NCARD;++c){auto* b=new CardBuf;cb_.push_back(b);ds41_buffers(*b,*m.ds41_rt,m.g,c);m.cards[c].ec=b->ec;}
@@ -96,7 +100,7 @@ Engine::Engine(Model& m,int max_ctx,int lanes):m_(m),max_ctx_(max_ctx){
             cards.push_back({b.dev, b.st, parts[i], &heads[i]});
         }
         auto source = std::make_shared<ds41::DsStageSource>(*rt.draft_model, m.g, cards, rt.plan.lanes, rt.mx_split);
-        source->exclusive([this, last] { return bulk_gate(last); });
+        source->exclusive([this, last] { return stage_hold(last); });
         return source;
     };
     if (const auto& d = rt.plan.draft; d.split()) {
@@ -121,7 +125,7 @@ Engine::Engine(Model& m,int max_ctx,int lanes):m_(m),max_ctx_(max_ctx){
             head.draft_tap = source->tap;
             head.draft_rows = source->seed_rows;
         }
-        source->exclusive([this, s = stage_of(d.owner)] { return bulk_gate(s); });
+        source->exclusive([this, s = stage_of(d.owner)] { return stage_hold(s); });
         owner.draft_state = head.draft_seed = source.get();
         if (const char* path = std::getenv("FNX_DS41_DRAFT_SHADOW"); path && *path) {
             const auto& last = rt.plan.model.stages.back();
@@ -146,6 +150,11 @@ Engine::Engine(Model& m,int max_ctx,int lanes):m_(m),max_ctx_(max_ctx){
         for(int s=0;s<2;++s){ck(cudaSetDevice(cb_[size_t(stage(s).c0)]->dev),"ds41 device");ck(cudaEventCreate(&busy_->mark[s]),"ds41 busy mark");own_event(busy_->mark[s]);}
         if(bulk_)bulk_->busy=busy_.get();
         busy_start();
+    }
+    if(queued){
+        stage_pools_.resize(size_t(nstages()));
+        for(int s=0;s<nstages();++s)queues_.push_back(std::make_shared<ds41::StageQueue>());
+        if(bulk_)bulk_->queues(queues_.front().get(),queues_.back().get());
     }
     if(staged())stage_capture_rows();
     for(auto* b:cb_){ck(cudaSetDevice(b->dev),"ds41 device");ck(cudaDeviceSynchronize(),"ds41 init sync");}
@@ -233,7 +242,16 @@ bool Engine::can_pair_prompt() const {
 bool Engine::reads_in_bulk() const { return bulk_ != nullptr; }
 bool Engine::bulk_reading() const { return bulk_ && bulk_->reading(); }
 Engine::VramLeft Engine::vram_left() const { return {free_vram_mib(), device_allocations + captures_solo + captures_batched + captures_draft}; }
-std::unique_lock<std::mutex> Engine::bulk_gate(int stage) const { return bulk_ ? std::unique_lock<std::mutex>(bulk_->gate(stage)) : std::unique_lock<std::mutex>{}; }
+std::unique_lock<std::mutex> Engine::bulk_gate(int stage) const { return bulk_ && queues_.empty() ? std::unique_lock<std::mutex>(bulk_->gate(stage)) : std::unique_lock<std::mutex>{}; }
+// Nobody else launches on the stage's cards while the caller has this: a bulk read by the stage's gate, or whoever has a turn of its queue.
+std::shared_ptr<void> Engine::stage_hold(int s) const {
+    if (!queues_.empty()) {
+        auto* q = queues_[size_t(s)].get();
+        q->hold();
+        return {q, [](ds41::StageQueue* q) { q->done({}); }};
+    }
+    return bulk_ ? std::make_shared<std::unique_lock<std::mutex>>(bulk_->gate(s)) : nullptr;
+}
 int Engine::prompt_segment(size_t left) const {
     return can_pair_prompt() ? ds41::segment_rows(left, bulk_ ? m_.ds41_rt->bulk_now.least : 0, read_to() != 0) : 0;
 }
@@ -268,7 +286,21 @@ int Engine::prompt_bulk(const std::vector<int>& tokens) {
     const int end = pos_ + int(tokens.size());
     // Cut short, or failed half way, what was left out counts from this read's end.
     if (!r.chunks[0].whole) lane.read_to = std::max(lane.read_to, end);
-    const int rows = bulk_->read(r);
+    int rows = 0;
+    const auto settled = [&, was = cur_] {   // no window of theirs is in flight once this returns, whatever became of the read
+        if (!r.beside || !bulk_beside_end) return;
+        admission_prefill_ = false;
+        bulk_beside_end();
+        use_lane(was);
+        admission_prefill_ = true;
+    };
+    try {
+        rows = bulk_->read(r);
+    } catch (...) {
+        settled();
+        throw;
+    }
+    settled();
     history_.insert(history_.end(), tokens.begin(), tokens.begin() + rows);
     pos_ += rows;
     if (bulk_->beside_failed) std::rethrow_exception(std::exchange(bulk_->beside_failed, nullptr));

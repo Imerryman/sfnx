@@ -28,7 +28,7 @@ public:
     ~DsStageSource();
     std::vector<BlockDraft> draft(const std::vector<BlockRequest>&) override;
     void record() override;
-    void exclusive(std::function<std::unique_lock<std::mutex>()> lock) override { lock_ = std::move(lock); }   // for all of the stage's streams
+    void exclusive(std::function<Hold()> lock) override { lock_ = std::move(lock); }   // for all of the stage's streams
     DsSeeds& seeds(int card);
     // For the test: what the last pass left on a card, every row's picks and h, the card's rows of the logits; and the confidences, on the card
     const DsScratch& scratch(int card) const;
@@ -39,8 +39,8 @@ public:
 private:
     struct Part;
     std::vector<std::unique_ptr<Part>> parts_;
-    std::function<std::unique_lock<std::mutex>()> lock_;
-    std::unique_lock<std::mutex> lock() const { return lock_ ? lock_() : std::unique_lock<std::mutex>{}; }
+    std::function<Hold()> lock_;
+    Hold lock() const { return lock_ ? lock_() : nullptr; }
     const Gguf& main_;
     int nlanes_;
     unsigned pass_ = 0;

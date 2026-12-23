@@ -265,10 +265,10 @@ void Session::read(const std::vector<int>& prompt, GenStats& st, const std::func
             const size_t next = pos + size_t(rows);
             struct GoOn {   // a bulk read may stop short of `next` when asked to
                 Engine& e;
-                ~GoOn() { e.bulk_go_on = nullptr, e.bulk_beside = nullptr, e.bulk_most = 0; }
+                ~GoOn() { e.bulk_go_on = nullptr, e.bulk_beside = nullptr, e.bulk_beside_end = nullptr, e.bulk_most = 0; }
             } asked{e_};
             e_.bulk_go_on = hints.go_on;
-            e_.bulk_beside = hints.beside;
+            e_.bulk_beside = hints.beside, e_.bulk_beside_end = hints.beside_end;
             e_.bulk_most = hints.chunk_rows ? hints.chunk_rows() : 0;
             e_.prefill(std::vector<int>(prompt.begin() + pos, prompt.begin() + next), prompt[next]);
             const size_t got = size_t(e_.pos());

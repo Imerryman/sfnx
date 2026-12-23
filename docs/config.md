@@ -424,7 +424,7 @@ DeepSeek's speed settings, what they need and what they measured: [ds41-speed.md
 [ds41-gpu-test-plan.md](ds41-gpu-test-plan.md). All but `FNX_DS41_GRAPH_BY_ROWS` are off by default: `FNX_DS41_RING`, `_ATTN_FAST`, `_ATTN_MMA`, `_TOP_FAST`, `_DENSE_FAST`,
 `_MX_SPLIT`, `_DRAFT_FAST`, `_SUM_FIRST`, `_WARM`, `_HINT`, `_COMPACT`, `_HEADROOM_MIB`, `_ENGRAM_AHEAD`, `_ARENA_BIND`, `_LOAD_THREADS`; experts that move
 `_ADAPT` (`_SWAPS`, `_BACKED`, `_THREADS`, `_IDLE`, `_RESET`, `_CHECK`), `_PIN`; prompts read in bulk `_BULK_ROWS` (`_LEAST`, `_COPY`, `_SKIP`, `_SHARED`,
-`_SHARED_PCT`, `_AT_ONCE`, `_BESIDE`, `_APART`); `_POOL_POSITIONS`; several streams `_SERVER_PIPE`, `_SERVER_SLOTS`, `_GRAPH_BY_ROWS`, `_NEXT_FIRST`, `_FETCH`;
+`_SHARED_PCT`, `_AT_ONCE`, `_BESIDE`, `_APART`); `_POOL_POSITIONS`; several streams `_SERVER_PIPE`, `_SERVER_SLOTS`, `_GRAPH_BY_ROWS`, `_NEXT_FIRST`, `_STAGE_QUEUE`, `_FETCH`;
 `_HOST_CPUS`; `_RESERVE_MIB`. For measuring and testing: `_BUSY`, `_GRAPH_LIMIT`, `_RING_TAGS`, `_BULK_TIMING`, `_BULK_AGAINST`, `_BULK_SUM32`, `_BULK_ATTN`,
 and the lab's `FNX_BDECODE_LEAVE_MIB=N`: a run on cards with N MiB left.
 For an agent's turns: `_BULK_QUICK`, `_BULK_CPU_US`, `_PROMPT_KEPT`, `_DRAFT_FIRST`, `_DRAFT_SPLIT`; `_BULK_PICKS` writes a read's picks to a file. And for

@@ -1224,12 +1224,13 @@ struct Server {
             auto hints = r.hints;
             hints.go_on = [&] { return !in.stop_now && !in.yielded(i, r.seq) && !in.bstopped(i, r.seq) && (beside || !any_decoding()); };
             // FNX_DS41_BULK_BESIDE: whoever decodes goes on between the read's layers
+            if (beside) hints.beside_end = [this] { drain_pipe(); };
             if (beside) hints.beside = [this] {
                 if (!any_decoding()) return false;
                 bool ran;
                 try {
                     ran = decode_step();
-                    drain_pipe();
+                    if (!e.stage_queues()) drain_pipe();
                 } catch (const fnx::Refused& ex) {
                     throw std::runtime_error(std::string("a decoding window beside a prompt read: ") + ex.what());
                 }
