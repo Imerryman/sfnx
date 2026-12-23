@@ -26,6 +26,9 @@ public:
     // launch of theirs can end up in a graph that a draft records, and run again with every draft after.
     using Hold = std::shared_ptr<void>;
     virtual void exclusive(std::function<Hold()>) {}
+    // Once this returns the next draft() has all it reads. A source whose windows' rows come from another card waits here for everything on the stream they
+    // come by: before anybody else may launch there, that is. draft() calls it if nobody did.
+    virtual void gather() {}
     // What draft() would otherwise record on first use, now.
     virtual void record() {}
 };
