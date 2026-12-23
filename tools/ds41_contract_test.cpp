@@ -2741,6 +2741,18 @@ void test_q2(const Layout& us, const Layout& me, const Layout& ds, int cut) {
         expect(tight, "stage " + std::to_string(si) + " has room for more");
         std::printf("UD-Q2_K_XL on %d cards cut at %d, stage %zu: %lld of %lld experts on the cards (MXFP4: %lld)\n", fnx::NCARD, cut, si, (long long) hot, (long long) st.experts, (long long) was.model.stages[si].resident);
     }
+    // Whichever card of a stage has the least room decides how many experts the stage holds: each card in turn, by what it is to keep free
+    for (size_t k = 0; k < p.cards.size(); ++k) {
+        std::string keep;
+        for (size_t i = 0; i < p.cards.size(); ++i) keep += (i ? "," : "") + std::string(i == k ? "1500" : "0");
+        setenv("FNX_EXPERT_RAM_EXTRA", keep.c_str(), 1);
+        const auto l = load_plan(p, q2, 4096, 6, rank);
+        unsetenv("FNX_EXPERT_RAM_EXTRA");
+        const auto& c = l.model.cards[k];
+        const auto now = l.model.stages[size_t(c.stage)].resident, before = load.model.stages[size_t(c.stage)].resident;
+        expect(l.memory[k].total() + 1500 * c.expert <= c.usable && now < before && now > 0,
+               "room for 1,500 experts kept on card " + std::to_string(k) + ": " + std::to_string(now) + " residents, " + std::to_string(before) + " without");
+    }
     const auto refuse = [&](const char* what, const std::function<void(Layout&, Layout&)>& f, const std::string& msg) {
         Layout m = q2, d = ds;
         f(m, d);
