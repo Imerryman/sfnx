@@ -894,6 +894,7 @@ MbService::MbService(CpuPool& pool, const std::vector<Box>& boxes, const SvcOpts
         if (L.parts != pool.parts()) throw std::runtime_error(w + std::to_string(L.parts) + " parts, the pool has " + std::to_string(pool.parts()));
         seen_.emplace_back((size_t) L.slots, 0u);
         for (int sl = 0; sl < L.slots; ++sl) seen_.back()[(size_t) sl] = __atomic_load_n(&L.req(box_[i].base, sl)->seq, __ATOMIC_ACQUIRE);
+        abort_at_.push_back(seen_.back());
         ent_copy_.resize(std::max(ent_copy_.size(), (size_t) L.max_ent));
         q8_copy_.resize(std::max(q8_copy_.size(), (size_t) MB_ROWS * L.q8_row()));
     }
@@ -927,9 +928,20 @@ void MbService::stop() {
 }
 
 void MbService::abort_pending(uint32_t err) {
-    abort_err_.store(err);
-    abort_req_.store(1, std::memory_order_release);
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        for (size_t bi = 0; bi < box_.size(); ++bi)
+            for (int s = 0; s < box_[bi].layout.slots; ++s) abort_at_[bi][(size_t) s] = __atomic_load_n(&box_[bi].layout.req(box_[bi].base, s)->seq, __ATOMIC_ACQUIRE);
+        abort_err_.store(err);
+        abort_req_.store(1, std::memory_order_release);
+    }
     wake();
+}
+
+bool MbService::given_up(int bi, int s, uint32_t seq) const {
+    if (!abort_req_.load(std::memory_order_acquire)) return false;
+    std::lock_guard<std::mutex> lk(mu_);
+    return abort_at_[(size_t) bi][(size_t) s] == seq;
 }
 
 void MbService::wake() {
@@ -1002,13 +1014,13 @@ void MbService::answer_abort(int bi, int s, uint32_t seq, uint32_t err) {
     ++st_.aborted;
 }
 
-int MbService::abort_all(uint32_t err) {
+int MbService::abort_all(uint32_t err, const std::vector<std::vector<uint32_t>>* only) {
     int n = 0;
     for (size_t bi = 0; bi < box_.size(); ++bi) {
         const MbLayout& L = box_[bi].layout;
         for (int s = 0; s < L.slots; ++s) {
             const uint32_t seq = __atomic_load_n(&L.req(box_[bi].base, s)->seq, __ATOMIC_ACQUIRE);
-            if (seq == seen_[bi][(size_t) s]) continue;
+            if (seq == seen_[bi][(size_t) s] || (only && seq != (*only)[bi][(size_t) s])) continue;
             seen_[bi][(size_t) s] = seq;
             answer_abort((int) bi, s, seq, err);
             ++n;
@@ -1084,7 +1096,7 @@ bool MbService::serve(int bi, int s, uint32_t seq) {
             const auto turn = pool_.turn(true);
             // Stopped, or its card's window given up, while it waited for the pool: like a request that nobody has begun with.
             if (quit_.load(std::memory_order_acquire)) return refuse(MB_ERR_STOP);
-            if (abort_req_.load(std::memory_order_acquire)) return refuse(abort_err_.load());
+            if (given_up(bi, s, seq)) return refuse(abort_err_.load());
             mask = pool_.run(b, tracing ? &dispatch : nullptr);
         } catch (const std::exception& ex) {
             std::fprintf(stderr, "cpu pool: request %u (layer %d): %s\n", seq, layer, ex.what());
@@ -1126,7 +1138,12 @@ void MbService::loop() {
     auto last = std::chrono::steady_clock::now();
     unsigned polls = 0;
     while (!quit_.load(std::memory_order_relaxed)) {
-        if (abort_req_.exchange(0, std::memory_order_acq_rel)) abort_all(abort_err_.load());
+        if (abort_req_.exchange(0, std::memory_order_acq_rel)) {
+            std::unique_lock<std::mutex> lk(mu_);
+            const auto at = abort_at_;
+            lk.unlock();
+            abort_all(abort_err_.load(), &at);
+        }
         if (hold_.load(std::memory_order_relaxed)) {
             std::this_thread::sleep_for(std::chrono::microseconds(100));
             continue;
