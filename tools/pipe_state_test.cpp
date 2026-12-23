@@ -22,7 +22,7 @@ static PipeLayout layout() {
     return l;
 }
 constexpr uint32_t ASK_HELD = 900;   // how many states the worker holds, and how many it has loaded
-enum class Worker { good, silent, wrong, refuses };
+enum class Worker { good, silent, wrong, refuses, hangs };
 
 static int worker(const std::string& path, Worker mode) {
     PipeRemote r;
@@ -35,6 +35,8 @@ static int worker(const std::string& path, Worker mode) {
             uint64_t number;
             PipeMsg msg;
             r.chan.next_cmd(kind, number, msg);
+            if (mode == Worker::hangs)
+                for (;;) pause();
             if (kind == PK_STOP) return 0;
             if (kind == ASK_HELD) {
                 PipeMsg o;
@@ -70,7 +72,8 @@ static int worker(const std::string& path, Worker mode) {
     }
 }
 
-// what(remote) against a worker, which must end with `code`: 0 told to stop, 5 stopped by an error of its own or the pair's
+// what(remote) against a worker, which must end with `code`: 0 told to stop, 5 stopped by an error of its own or the pair's,
+// -1 not by itself
 static void with(Worker mode, int code, const std::function<void(const std::shared_ptr<PipeRemote>&)>& what) {
     auto remote = std::make_shared<PipeRemote>();
     const std::string path = "/dev/shm/pipe_state_test." + std::to_string(getpid());
@@ -92,6 +95,7 @@ static void with(Worker mode, int code, const std::function<void(const std::shar
     } reap{child};
     what(remote);
     if (code == 0) remote->post(PK_STOP, PipeMsg{});
+    if (code < 0) return (void) unlink(path.c_str());
     int status = 0;
     waitpid(child, &status, 0);
     reap.pid = 0;
@@ -167,6 +171,34 @@ int main() {
         with(Worker::wrong, 0, [](const std::shared_ptr<PipeRemote>& remote) {
             Engine::SeqState state;
             check(says(error_of([&] { pipe_save_remote(remote, state, true, 2); }), "kind"), "a save's wrong answer is an error");
+        });
+        // no time named, as the engine's calls: the channel's limit, FNX_PIPE_REPLY_S
+        with(Worker::silent, 5, [](const std::shared_ptr<PipeRemote>& remote) {
+            remote->chan.limit_s = 0.3;
+            const auto t0 = std::chrono::steady_clock::now();
+            Engine::SeqState state;
+            check(says(error_of([&] { pipe_save_remote(remote, state, true); }), "waiting for"), "a save's wait has the channel's limit");
+            check(says(error_of([&] { pipe_load_remote(*remote, 1, 0, [] {}); }), "half of a restored state"), "and so has a load's");
+            const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+            check(s > 0.5 && s < 10, "each of them that limit");
+        });
+        // a drop that finds no room in its time: the other process holds a state that nobody will ask for again, and the pair
+        // stops for it instead of going on
+        with(Worker::hangs, -1, [](const std::shared_ptr<PipeRemote>& remote) {
+            remote->post(PK_SAVE, PipeMsg{});   // taken, and nothing after it
+            remote->chan.wait([&] { return pipe_ld(&remote->chan.hdr()->cmd_r) == pipe_ld(&remote->chan.hdr()->cmd_w); }, "the worker", 10);
+            {
+                Engine::SeqState state;
+                state.remote_id = 7, state.remote = remote;
+                PipeMsg fill;
+                fill.w.assign(1000, 0);
+                remote->chan.limit_s = 0.2;
+                while (error_of([&] { remote->post(800, fill); }).empty()) {}
+                fill.w.clear();
+                while (error_of([&] { remote->post(800, fill); }).empty()) {}   // to the last bytes
+                check(pipe_ld32(&remote->chan.hdr()->abort) == 0, "a full ring alone stops nobody");
+            }
+            check(pipe_ld32(&remote->chan.hdr()->abort) == 1 && says(remote->chan.hdr()->err, "could not be dropped"), "a drop that is not delivered stops the pair");
         });
         // a half that does not come back: the pair stops, so the lane never decodes on from it
         with(Worker::refuses, 5, [](const std::shared_ptr<PipeRemote>& remote) {

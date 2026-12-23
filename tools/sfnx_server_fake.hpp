@@ -6,6 +6,8 @@ namespace fnx {
 constexpr int N = 8, MAXT = 16, KVP_POS = 192;
 inline double rope_scale() { return 1; }
 inline bool staged() { return true; }
+inline bool new_settings=false;   // reads_last_rows(): two processes, or FNX_READ_TAIL
+inline bool reads_last_rows() { return new_settings; }
 inline int stage_slots() { return 2; }
 enum class BatchDrafts { off, lookup, mtp };
 inline BatchDrafts batch_drafts() { return BatchDrafts::mtp; }
@@ -82,8 +84,9 @@ struct Session {
     void park() { e.idle("park"); ++e.parks; e.available+=e.pages[id]; e.pages[id]=0; e.histories[id].clear(); }
     std::shared_ptr<Engine::SeqState> unload() { e.idle("unload"); auto s=std::make_shared<Engine::SeqState>(); s->tokens=e.histories[id]; park(); return s; }
     void reload(const Engine::SeqState& s) { e.idle("reload"); e.histories[id]=s.tokens; }
-    void clone_from(const Session&,size_t) { e.idle("clone"); }
-    size_t checkpoint_within(size_t) const { return 0; }
+    size_t checkpoint=0, cloned_at=0; const Session* cloned=nullptr;   // its last one; where a clone into this one landed, and whose it is
+    void clone_from(const Session& from,size_t upto) { e.idle("clone"); cloned=&from; cloned_at=upto; e.histories[id].assign(e.histories[from.id].begin(),e.histories[from.id].begin()+(long)upto); }
+    size_t checkpoint_within(size_t n) const { return checkpoint<=n ? checkpoint : 0; }
     CacheStats cache_stats() const { return {}; }
     std::vector<int> prompt; int held=0;   // held: the tail a read leaves to the first window (FNX_READ_TAIL)
     std::vector<int> unread() const { return std::vector<int>(prompt.end()-1-held,prompt.end()); }
@@ -102,9 +105,11 @@ struct BatchLane {
 struct BatchDecoder {
     Engine& e;
     std::vector<int> opened; int opened_at=-1;
-    void open(BatchLane& l,const std::vector<int>& rows,int p0) { e.idle("open"); if(l.ctx.empty()) throw std::runtime_error("open before start"); opened=rows; opened_at=p0; }
+    bool peer_gone=false;   // the last stage's process, at the draft layer's next call
+    void draft_call() const { if(peer_gone) throw std::runtime_error("the last stage is gone"); }
+    void open(BatchLane& l,const std::vector<int>& rows,int p0) { e.idle("open"); draft_call(); if(l.ctx.empty()) throw std::runtime_error("open before start"); opened=rows; opened_at=p0; }
     std::vector<int> read_rows; int read_at=-1,read_next=-1,read_lane=-1;
-    void read(int lane,const std::vector<int>& rows,int p0,int next) { e.idle("read"); read_rows=rows; read_at=p0; read_next=next; read_lane=lane; }
+    void read(int lane,const std::vector<int>& rows,int p0,int next) { e.idle("read"); draft_call(); read_rows=rows; read_at=p0; read_next=next; read_lane=lane; }
     BatchDecoder(Engine& e,int,int,std::vector<int>,BatchDrafts):e(e) {}
     struct Pending { int ticket; std::vector<BatchLane*> lanes; };
     struct Emitted { int n; bool eos; };

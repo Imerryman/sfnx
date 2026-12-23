@@ -213,6 +213,9 @@ public:
     // window's hand-off number (its window must be the one the first numbered so), and a prompt read in the first's
     // chunks (pass by pass, each chunk's rows) with each chunk's rows from the prompt link
     void pipe_expect(unsigned seq) { expect_seq_ = seq; }
+    // the last of two processes, a prompt read over or stopped (PK_PAGES): the current lane keeps the pages up to its position's,
+    // as in the first, where that is `pages`; another number here, and the two are out of step
+    void pages_told(int pages);
     std::vector<int> pipe_ready() const { return {ready_pages_, lane_block_pages(), pf_c_, ready_own_}; }   // PK_READY's numbers
     void prefill_in(const std::vector<int>& tokens, int after, const std::vector<std::vector<int>>& passes);
     // ---- end ds41 WP5b

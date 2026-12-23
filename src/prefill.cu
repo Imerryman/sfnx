@@ -1004,7 +1004,9 @@ void Engine::prefill(const std::vector<int>& tokens, int after) {
     // than its GPU time (~0.1 ms of reads against ~0.26 ms a row), and a one-chunk pass followed by a whole one did not
     // (2.0 s for the one chunk's 1.06)
     const bool ramp = m_.ple_rows->mode() == PleRows::Mode::DISK;
-    // Reserve the whole prompt before sending any pass. A refusal must leave both stages idle.
+    // Reserve the whole prompt before sending any pass. A refusal must leave both stages idle. A read that its progress
+    // ends (a stop, a way given) gives back what it did not get to, which the request it made way for may need; and after
+    // every read the two processes hold the lane alike: the last, which takes pages pass by pass, checks its own
     if (remote_next()) {
         if (pos_ + (int) nt > max_ctx_) throw Refused("prefill: context full");
         ensure_pages(pos_ + (int) nt);
@@ -1024,12 +1026,21 @@ void Engine::prefill(const std::vector<int>& tokens, int after) {
     steps.report = [&](int rows) {
         if (on_prefill_chunk) on_prefill_chunk(rows);
     };
+    const auto settle = [&] {
+        if (!remote_next()) return;
+        trim_pages();
+        remote_post(PK_PAGES, {lane_pages(cur_)});
+    };
     try {
         prompt_passes(tokens, after, (size_t) pf_c_, K, ramp, steps);
     } catch (const std::exception& x) {
         if (remote_next()) remote_->chan.fail(std::string("the first stage's prompt read failed: ") + x.what());   // ds41 WP5b
         throw;
+    } catch (...) {   // ended by its progress, at a pass's end
+        settle();
+        throw;
     }
+    settle();
 }
 
 // ---- ds41 WP5b: the last of two processes: a prompt in the first's chunks, pass by pass (a pass of the first's split
@@ -1428,14 +1439,24 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
         }
     // ---- end ds41 WP5b
     static const bool draft8 = env_flag("FNX_PF_DRAFT8");
-    if (mtp_here() && !draft8)
+    if (mtp_here() && !draft8) {
+        // the rows embedded here, a cell each: the last of two processes every row's next token, else the ones after each
+        // chunk alone (the others are embedded with the chunks), in order from the lane's position on, up to the pass's end
+        int made = 0, cell_before = (int) history_.size();
         prompt_drafts<N>(
             chunks, pos0[0], [&](int s) { return pf_emb_[s]; }, [&](int s) { return pf_after_[s]; },
-            [&](int tok, int cell, float* row) { embed_token(tok, cell, row); },
+            [&](int tok, int cell, float* row) {
+                if (remote_prev() ? cell != cell_before + 1 : cell <= cell_before) throw std::logic_error("prefill: a draft row at cell " + std::to_string(cell));
+                cell_before = cell, ++made;
+                embed_token(tok, cell, row);
+            },
             [&](size_t j) {
                 use((int) j);
                 prefill_draft(C, set);
             });
+        if (made != (remote_prev() ? rows : nk) || cell_before != (int) history_.size() + rows)
+            throw std::logic_error("prefill: " + std::to_string(made) + " draft rows embedded, up to cell " + std::to_string(cell_before));
+    }
     const auto t_enq = std::chrono::steady_clock::now();
     // the next pass's rows (FNX_NGRAM=disk reads them, and a read can fail): its error waits until this pass has drained,
     // so no caller that survives it (the lab's worker) goes on beside a pass still running

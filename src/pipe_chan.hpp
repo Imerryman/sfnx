@@ -34,7 +34,7 @@
 namespace fnx {
 
 constexpr uint64_t PIPE_SHM_MAGIC = 0x3270'6970'786e'6673ull;   // "sfnxpip2", little-endian
-constexpr uint32_t PIPE_SHM_VERSION = 4;
+constexpr uint32_t PIPE_SHM_VERSION = 5;
 
 // the command and result kinds (tools/sfnx_stage.cpp carries the commands out)
 enum PipeKind : uint32_t {
@@ -43,7 +43,7 @@ enum PipeKind : uint32_t {
     PK_USE_LANE,       // use_lane(i)
     PK_RESET,          // reset()
     PK_WINDOW,         // a window: kind (0 verify, 1 step, 2 rows), its hand-off number, lanes, counts, tokens -> PK_TOKENS
-    PK_COMMIT,         // commit(n), and the pages the lane then holds (-1: the first runs its next window already)
+    PK_COMMIT,         // commit(n), and the pages the lane then holds (-1: the first runs its next window already; version 5)
     PK_COMMIT_ROWS,    // commit_rows(keep)
     PK_DRAFT,          // draft(...) -> PK_DRAFTED
     PK_TOP,            // top_tokens(T, penalties) -> PK_TOPS
@@ -59,6 +59,7 @@ enum PipeKind : uint32_t {
     PK_END,            // that engine is gone
     PK_RECLAIM,        // arena_reclaim(hold_s): the last lends its own experts, by the same lanes' pages (version 3)
     PK_DRAFT_LANES,    // draft_lanes(...) -> PK_DRAFTED_LANES (version 4)
+    PK_PAGES,          // pages_told(n): a prompt read is over, or stopped: the pages the lane holds (version 5)
     // results
     PK_TOKENS = 64,
     PK_DRAFTED,
@@ -379,8 +380,9 @@ public:
 
     // ---- the rings. post: the first's command (its number); next_cmd: the last's next one (blocks)
     uint64_t post(uint32_t kind, const PipeMsg& m) {
-        put(hdr()->cmd_off, (uint64_t) hdr()->lay.cmd_bytes, &hdr()->cmd_w, &hdr()->cmd_r, kind, ++posted_, m, "room in the command ring");
-        return posted_;
+        // numbered once it is in the ring: one that found no room leaves no gap for the next
+        put(hdr()->cmd_off, (uint64_t) hdr()->lay.cmd_bytes, &hdr()->cmd_w, &hdr()->cmd_r, kind, posted_ + 1, m, "room in the command ring");
+        return ++posted_;
     }
     uint64_t posted() const { return posted_; }
     void next_cmd(uint32_t& kind, uint64_t& num, PipeMsg& m) {

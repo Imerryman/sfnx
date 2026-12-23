@@ -4,7 +4,8 @@
 // lane's own, of the window just committed or of the call before, and the cells follow them. With the drafts a lane fixed,
 // both ways must give the same windows: every lane's drafts, the distributions they were drawn from, its tokens and its
 // random draws, greedy and sampled, with penalties and without. With the row plan, greedy lanes must reply the model's own
-// tokens either way. And both ways the draft layer reads every row a lane keeps, those of the window its reply ends in too.
+// tokens either way. And both ways the draft layer reads every row a lane keeps, those of the window its reply ends in too,
+// with FNX_READ_TAIL or two processes; one process without it makes no call for a reply that is over, as ever.
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
@@ -12,6 +13,9 @@
 #include <stdexcept>
 #include <string>
 #include <vector>
+
+#include <sys/wait.h>
+#include <unistd.h>
 
 #include "../src/batch.hpp"
 #include "../src/engine.hpp"
@@ -35,6 +39,7 @@ struct Toy {
     Rows win, cells;                  // its rows; the draft layer's last ones
     std::vector<std::vector<float>> head;
     long apart_calls = 0, together_calls = 0, shared = 0;   // shared: calls for more than one lane
+    int after = 0, ended = 0;         // draft calls since the last window; the replies that one ended
 
     void make(int v, uint64_t seed, float noise) {
         vocab = v;
@@ -112,6 +117,7 @@ bool Engine::drafts_lanes() { return toy.together; }
 std::vector<std::vector<int>> Engine::held_layouts(const std::vector<int>&) const { return {}; }
 std::vector<int> Engine::verify_rows(const std::vector<int>& lanes, const std::vector<int>& counts, const std::vector<int>& tokens) {
     toy.lanes = lanes, toy.counts = counts, toy.win.clear(), toy.head.clear();
+    toy.after = 0;
     std::vector<int> out;
     size_t r = 0;
     for (size_t i = 0; i < lanes.size(); ++i) {
@@ -151,6 +157,7 @@ int Engine::draft(int T, bool from_main, int src, const std::vector<int>& t, int
     const Drafted d = ask(cur_, src, t, pos0, from_main, pen, cands, now);
     toy.cells = std::move(now);
     ++(toy.together ? toy.together_calls : toy.apart_calls);
+    ++toy.after;
     last_draft_cands = d.cands;
     return d.tok;
 }
@@ -238,9 +245,11 @@ Played play(const Case& c, bool together) {
             left[(size_t) going[k]] -= got[k].n;
             if (!got[k].eos && left[(size_t) going[k]] > 0) still.push_back(going[k]);
         }
+        toy.ended = (int) (going.size() - still.size());   // the last time round: all there were
         going = still;
     }
-    for (int i = 0; i < n; ++i) {
+    check(toy.after == (reads_last_rows() ? toy.ended : 0), "a draft call for each reply over, where there are to be any");
+    for (int i = 0; reads_last_rows() && i < n; ++i) {
         const std::vector<bool>& cells = toy.read[(size_t) i];
         const size_t held = toy.hist[(size_t) i].size();
         check(cells.size() >= held && std::all_of(cells.begin(), cells.begin() + (long) held, [](bool b) { return b; }),
@@ -301,6 +310,22 @@ void run() {
 
 int main() {
     try {
+        std::fflush(stdout);
+        if (const pid_t kid = fork(); kid == 0) {   // the setting is read once a process: without it here
+            try {
+                run();
+                std::fflush(stdout);
+                _exit(reads_last_rows());
+            } catch (const std::exception& x) {
+                std::fprintf(stderr, "batch_together_test: one process: %s\n", x.what());
+                _exit(1);
+            }
+        } else {
+            int st = 0;
+            check(kid > 0 && waitpid(kid, &st, 0) == kid && WIFEXITED(st) && WEXITSTATUS(st) == 0, "one process without the settings");
+        }
+        setenv("FNX_READ_TAIL", "15", 1);
+        check(reads_last_rows(), "FNX_READ_TAIL has the draft layer read a reply's last rows");
         run();
     } catch (const std::exception& x) {
         std::printf("batch_together_test: FAILED: %s\n", x.what());

@@ -318,7 +318,7 @@ std::vector<BatchDecoder::Emitted> BatchDecoder::settle_rows(const Pending& pw, 
     const auto td = std::chrono::steady_clock::now();
     last_calls = 0;
     draft_next(lanes, going, r0, got);
-    if (mode_ == BatchDrafts::mtp)   // the replies that ended here: their last rows too (Session::generate)
+    if (mode_ == BatchDrafts::mtp && reads_last_rows())   // the replies that ended here: their last rows too (Session::generate)
         for (int i = 0; i < n; ++i) {
             if (std::find(going.begin(), going.end(), i) != going.end()) continue;
             e_.use_lane(lanes[(size_t) i]->lane);

@@ -670,6 +670,9 @@ void Engine::arena_fill(int c, cudaStream_t st) {
     }
     int* dlist = dalloc<int>(list.size());
     ck(cudaMemcpy(dlist, list.data(), list.size() * sizeof(int), cudaMemcpyHostToDevice), "arena: fill list");
+    // the list (and the tables above) came by cudaMemcpy from pageable memory, which may return before its DMA lands, on
+    // the legacy stream, which st (non-blocking) does not wait for
+    ck(cudaStreamSynchronize(0), "arena: fill list");
     cache_copy(ec, p, dlist, st);
     ck(cudaMemcpyAsync(ec.ep_gu, epg.data(), epg.size() * sizeof(char*), cudaMemcpyHostToDevice, st), "arena: tables");
     // no wait here: the cards fill at once, and the constructor syncs every card before the engine is used (the tables
@@ -730,6 +733,7 @@ void Engine::arena_refill(int c, int from, int to) {
     ck(cudaMemcpy(ec.ep_dn, epd.data(), epd.size() * sizeof(char*), cudaMemcpyHostToDevice), "arena: tables");
     ck(cudaMemcpy(ec.slot_of, slot_of.data(), slot_of.size() * sizeof(int), cudaMemcpyHostToDevice), "arena: slots");
     ck(cudaMemcpy(ec.owner + s0 + to, owner.data(), owner.size() * sizeof(int), cudaMemcpyHostToDevice), "arena: owners");
+    ck(cudaStreamSynchronize(0), "arena: tables");   // as arena_fill's list: landed before the next window's kernels read them
 }
 
 // lending: the slots' experts to RAM (their tables first), then K/V may write there; giving back: the pages are free,
@@ -753,11 +757,12 @@ void Engine::arena_set(int w) {
     if (w > arena_w_) {
         for (int pg = arena_w_; pg < w; ++pg) free_pages_.push_back(pg);
         // zeroed: they held expert weights, and the draft layer reads K/V it never wrote (batched windows skip it), which
-        // as int8 rows and scales could be inf or NaN (the own pages only ever held finite K/V or zeros)
+        // as int8 rows and scales could be inf or NaN (the own pages only ever held finite K/V or zeros). On the windows'
+        // stream, as the page table's entries (ensure_pages_of): before anything that writes or reads there
         for (int c = 0; c < NCARD; ++c) {
             ck(cudaSetDevice(cb_[c]->dev), "set");
             const size_t page = process_kvp_page(c) * sizeof(uint16_t);
-            ck(cudaMemset((char*) cb_[c]->pool + (size_t) arena_w_ * page, 0, (size_t) (w - arena_w_) * page), "arena: zero");
+            ck(cudaMemsetAsync((char*) cb_[c]->pool + (size_t) arena_w_ * page, 0, (size_t) (w - arena_w_) * page, cb_[c]->st), "arena: zero");
         }
         arena_last_lend_ = std::chrono::steady_clock::now();
     } else {
@@ -926,7 +931,7 @@ int Engine::add_lane() {
         const CardW& w = m_.cards[c];
         ck(cudaSetDevice(b.dev), "set");
         char* at = (char*) (b.pool + (size_t) start * process_kvp_page(c));
-        ck(cudaMemset(at, 0, (size_t) n * page_bytes(c)), "lane block");
+        ck(cudaMemsetAsync(at, 0, (size_t) n * page_bytes(c), b.st), "lane block");
         auto take = [&](size_t bytes) {
             char* p = at;
             at += (bytes + 255) & ~(size_t) 255;

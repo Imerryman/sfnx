@@ -392,7 +392,7 @@ constexpr int ADMIT_REPLY = 2048;
 // Measured on 4x RTX 3090s: the copy runs at ~100K tokens/s (153 ms for a 10K-token shared prefix, 1.34 s at 128K)
 // against ~2K tokens/s for a cold re-prefill (64.8 s at 128K). MIN keeps the copy off shared prefixes too short for
 // it to pay (~15 ms at 1K, which the read path's own checkpoint reuse serves); TAIL stops copying a donor whose
-// reply has run so far past the shared prefix that most of what would be copied is state the newcomer drops.
+// history runs so far past the usable checkpoint that most of what would be copied is state the newcomer drops.
 constexpr size_t LIVE_CLONE_MIN = 1024, LIVE_CLONE_TAIL = 4096;
 // FNX_ARENA: while experts are lent to the K/V pool, a lane idle this long has its conversation parked to host memory
 // (an agent between tool calls comes back within seconds; an ended conversation never does), so the pages free and
@@ -1022,7 +1022,7 @@ struct Server {
             // the clone lands at the donor's last checkpoint inside the shared prefix (none: read() would throw the
             // copy away and re-read the whole prompt, the log still saying "cloned"), so that is what must pay
             const size_t c = o.sess->checkpoint_within(k);
-            if (c >= LIVE_CLONE_MIN && h - k <= LIVE_CLONE_TAIL && c > clone_n) {
+            if (c >= LIVE_CLONE_MIN && h - c <= LIVE_CLONE_TAIL && c > clone_n) {
                 donor = j;
                 clone_n = c;
                 donor_tokens = h;
@@ -1095,10 +1095,22 @@ struct Server {
         st.generated = 1;
         st.decode_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t1).count();
         const bool more = !is_eos(tok) && r.max_new > 1;
+        // the draft layer over the window's rows before the admission is answered: should the last stage's process fail there,
+        // no request was told that it succeeded
+        if (dec) {
+            const bool drafts = rows > 1 || fnx::reads_last_rows();
+            if (more) {
+                std::vector<int> ctx(r.ids);
+                ctx.push_back(tok);
+                sl.bl.start(sl.lane, r.s, sl.rng, std::move(ctx));
+                if (drafts) dec->open(sl.bl, first, p0);
+            } else if (drafts) {
+                dec->read(sl.lane, first, p0, tok);
+            }
+        }
         done_line(st, is_eos(tok) ? fnx::Finish::stop : fnx::Finish::length);
         say("BADM " + std::to_string(i) + (more ? " 1" : " 0"));
         if (!more) {
-            if (dec && rows > 1) dec->read(sl.lane, first, p0, tok);
             sl.idle_since = std::chrono::steady_clock::now();
             return;
         }
@@ -1108,12 +1120,6 @@ struct Server {
         sl.rounds = 0;
         sl.x = tok;
         sl.recent.push_back(tok);
-        if (dec) {
-            std::vector<int> ctx(r.ids);
-            ctx.push_back(tok);
-            sl.bl.start(sl.lane, r.s, sl.rng, std::move(ctx));
-            if (rows > 1) dec->open(sl.bl, first, p0);
-        }
         sl.t0 = t1;
         int busy = 0;
         for (const Slot& o : slots) busy += o.decoding;

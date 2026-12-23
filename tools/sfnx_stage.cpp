@@ -225,6 +225,12 @@ int main(int argc, char** argv) {
                     eng().prefill_in(tokens, after, passes);
                     break;
                 }
+                case fnx::PK_PAGES: {
+                    const int pages = c.get();
+                    c.done();
+                    eng().pages_told(pages);
+                    break;
+                }
                 case fnx::PK_SAVE: {
                     fnx::pipe_save_reply(*r, num, c, states, [&](bool kv) { return eng().save_state(kv); });
                     break;

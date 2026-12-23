@@ -358,6 +358,7 @@ void Engine::set_images(const std::vector<Image>& images) {
         LaneDev& D = b->lanes[(size_t) cur_];
         if (!D.mrope_buf) D.mrope_buf = dalloc<int>(tab.size());
         ck(cudaMemcpy(D.mrope_buf, tab.data(), tab.size() * sizeof(int), cudaMemcpyHostToDevice), "rotary table");
+        ck(cudaStreamSynchronize(0), "rotary table");   // on the legacy stream, from pageable memory: landed before b->st reads it
         b->mrope = D.mrope = D.mrope_buf;
     }
 }
@@ -655,7 +656,7 @@ std::shared_ptr<Engine::SeqState> Engine::save_state(bool kv) {
         });
     };
     if (remote_next()) {   // ds41 WP5b: the last stage's process keeps its layers' part under an id (freed with s)
-        pipe_save_remote(remote_, *s, kv, 60, copy);
+        pipe_save_remote(remote_, *s, kv, 0, copy);
     } else {
         copy();
     }
@@ -686,7 +687,7 @@ void Engine::load_state(const SeqState& s) {
             stage_copy(*cb_[c], pieces[(size_t) c], (char*) s.host[c], s.bytes[c], false);
         });
     };
-    if (remote_next()) pipe_load_remote(*remote_, s.remote_id, 60, copy);   // ds41 WP5b: the last stage's part, kept under the state's id, meanwhile
+    if (remote_next()) pipe_load_remote(*remote_, s.remote_id, 0, copy);   // ds41 WP5b: the last stage's part, kept under the state's id, meanwhile
     else copy();
     history_ = s.tokens;
     pos_ = pos;
@@ -701,6 +702,13 @@ void Engine::trim_pages() {
     free_pages_.insert(free_pages_.end(), L.pages.begin() + (long) keep, L.pages.end());
     L.pages.resize(keep);
     std::sort(free_pages_.begin(), free_pages_.end(), std::greater<int>());
+}
+
+void Engine::pages_told(int pages) {
+    trim_pages();
+    if (lane_pages(cur_) != pages)
+        throw std::runtime_error("lane " + std::to_string(cur_) + " holds " + std::to_string(lane_pages(cur_)) + " pages at position " + std::to_string(pos_) +
+                                 ", " + std::to_string(pages) + " in the first stage's process");
 }
 
 void Engine::reset() {
@@ -794,9 +802,19 @@ void Engine::commit(int n, bool keep_ahead) {
         sync_verify_ = keep_ahead ? guess : 0;
     }
     // Two processes: the lane goes on with the pages its rows fill, in both of them, whatever the rows cut back, a dropped
-    // guess and the draft layer's calls for one had taken. What those wrote past the rows that stand (K/V, the blocks'
-    // keys, the raw keys' ring) is at cells the next windows write again before they read them. A dropped guess may still
-    // run on the cards for a few layers: it is seen through before a page it wrote goes to another lane
+    // guess and the draft layer's calls for one had taken. What those wrote past the rows that stand stays in the page the
+    // lane ends in and in the raw keys' rings, and in a state saved from it (kv_state_pieces: whole pages, whole rings).
+    // Nothing reads it before it is written over, in the main layers and in the draft layer:
+    //   K/V: a row reads cells up to its own (kv_owned, k_idx_select), and a window or draft call writes its rows' before
+    //     they are read; the cells before those were written last by the call that put their rows in the lane (the draft
+    //     layer reads every row that stands: reads_last_rows);
+    //   raw keys: read when the row of a block's last position pools the block (k_idx_prep_pool, k_idx_pool): its own
+    //     window's from that window, the up to three before it from the ring, where those rows' own window wrote last;
+    //   a block's pooled key: scored by rows that see all four positions alone (nv = (p + 1) / 4). The first of them is the
+    //     row of its last position, whose window pools the block anew before anything is scored: a block that straddles
+    //     the last row kept is made again from the rows that stand and those that follow them.
+    // A dropped guess may still run on the cards for a few layers: it is seen through before a page it wrote goes to
+    // another lane
     if (procs() && !keep_ahead && (int) lanes_[(size_t) cur_].pages.size() > pos_ / KVP_POS + 1) {
         if (let_go >= 0) stage_let_go(let_go);
         trim_pages();
@@ -1164,6 +1182,7 @@ std::vector<int> Engine::step(const std::vector<int>& lanes, const std::vector<i
                         gdn[(size_t) (NL + l) * MAXT + r] = b.lanes[(size_t) lanes[r]].chist[(size_t) l];
                     }
                 ck(cudaMemcpy(b.lane_gdn[bgi], gdn.data(), gdn.size() * sizeof(float*), cudaMemcpyHostToDevice), "lane recurrent rows");
+                ck(cudaStreamSynchronize(0), "lane tables");   // as the rotary table; once a capture
                 ck(cudaStreamBeginCapture(b.st, cudaStreamCaptureModeRelaxed), "begin capture");
             });
             enqueue_batch(lanes);
@@ -1429,6 +1448,7 @@ std::vector<int> Engine::verify_rows(const std::vector<int>& lanes, const std::v
                 ck(cudaMemcpy(b.lane_gdn[gi], gdn.data(), gdn.size() * sizeof(float*), cudaMemcpyHostToDevice), "lane recurrent rows");
                 ck(cudaMemcpy(b.seg_ctl[gi], sctl.data(), sctl.size() * sizeof(const int*), cudaMemcpyHostToDevice), "segment ctl");
                 ck(cudaMemcpy(b.seg_row0[gi], srow0.data(), srow0.size() * sizeof(int), cudaMemcpyHostToDevice), "segment rows");
+                ck(cudaStreamSynchronize(0), "lane tables");   // as the rotary table; once a capture
                 ck(cudaStreamBeginCapture(b.st, cudaStreamCaptureModeRelaxed), "begin capture");
             });
             enqueue_rows(lanes, counts);
