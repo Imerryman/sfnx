@@ -451,7 +451,7 @@ __device__ __forceinline__ void iq_gu_rows(const IqArgs& a, const Job& jb, const
     }
 }
 // B: how many blocks an SM the registers leave room for: 4 (62 a thread) for one or two rows of a job, 3 (85) for more
-template <iq::Kind K, int CAP, int V, int B>
+template <iq::Kind K, int CAP, int V, int B = 4>
 __global__ void __launch_bounds__(IQ_THREADS, B) k_iq_gu(IqArgs a, int rows) {
     __shared__ Job jb;
     extern __shared__ uint4 iq_sm4[];   // (16-byte aligned: its tables are stored sixteen bytes at a time)
@@ -577,7 +577,7 @@ __device__ __forceinline__ void iq_make_h(const IqArgs& a, const Job& jb, int it
         }
     }
 }
-template <iq::Kind K, int CAP, int V, bool H, int B>
+template <iq::Kind K, int CAP, int V, bool H, int B = 4>
 __global__ void __launch_bounds__(IQ_THREADS, B) k_iq_dn(IqArgs a, int rows) {
     __shared__ Job jb;
     extern __shared__ uint4 iq_sm4[];   // (16-byte aligned: its tables are stored sixteen bytes at a time)
