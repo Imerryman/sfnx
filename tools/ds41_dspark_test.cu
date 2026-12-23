@@ -79,7 +79,10 @@ bool check(bool ok, const std::string& what) {
     return ok;
 }
 void cu(cudaError_t e, const char* what) {
-    if (e != cudaSuccess) throw std::runtime_error(std::string(what) + ": " + cudaGetErrorString(e));
+    if (e == cudaSuccess) return;
+    const auto why = std::string(what) + ": " + cudaGetErrorString(e);
+    std::printf("ds41_dspark_test: %s\n", why.c_str());   // (now: thrown out of a recording it would end in a destructor that ends the process)
+    throw std::runtime_error(why);
 }
 // an error against its bar, worst over many values
 struct Bar {
@@ -438,6 +441,7 @@ void test_placement(int owner, int head) {
                                cudaMemcpyDeviceToDevice, head_stream), "trunk taps");
             cu(cudaMemcpyAsync(rows.p, descriptors.p + window * T, count * sizeof(K::DsSeedRow), cudaMemcpyDeviceToDevice, head_stream), "trunk rows");
             remote.seed_from_trunk(count, tap.p, rows.p);
+            remote.join_seed();   // (as the engine does: with FNX_DS41_DRAFT_FAST it is left open until the window's own work is queued)
             cudaGraph_t graph = nullptr;
             cu(cudaStreamEndCapture(head_stream, &graph), "end head capture");
             cu(cudaGraphInstantiate(&windows[window], graph, nullptr, nullptr, 0), "instantiate head graph");
