@@ -2,15 +2,17 @@
 every message once: an agent sends its whole conversation again each turn, and the template takes 0.2 ms a message, so
 680 short ones were 144 ms before the engine had anything to read.
 
-What it does not know (pictures, a system message in the middle, tool namespaces, any other template) is left to the
-template: None.  front/test_ds41_prompt.py holds the two against each other."""
+What it does not know (pictures, a system message in the middle, tool namespaces, a character that stands for a quoted
+tag on the way through the template, any other template) is left to the template: None.  front/test_ds41_prompt.py holds the two against each other."""
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
 import threading
 
-from front.frontend import LATE_NOTE, mark_think_literals, unmark_think_literals, without_empty_turns
+from front.frontend import (LATE_NOTE, LiteralTags, mark_think_literals, unmark_think_literals,
+                            without_empty_turns)
 
 TEMPLATE = "0bafd715f47eba5e428028ee0f274e4774c9b15f4aae5bc31195b32c6eeb6b74"   # sha256 of the template this is
 BOS, EOS, SYSTEM, USER = "<｜begin▁of▁sentence｜>", "<｜end▁of▁sentence｜>", "<｜System｜>", "<｜User｜>"
@@ -55,7 +57,9 @@ class Ds41Prompt:
 
     def __init__(self, tags: dict[str, str], keep: int = 4):
         self.tags, self.keep, self.lock = tags, keep, threading.Lock()
-        self.kept: list[tuple[list, list, list]] = []   # (messages, their calls as Python writes them, their parts)
+        self.marks = (tags if isinstance(tags, LiteralTags) else LiteralTags(tags)).marks[1]
+        # (messages as they were, their calls as Python writes them, their parts)
+        self.kept: list[tuple[list, list, list]] = []
         self.tools: list[tuple[str, tuple]] = []        # the same for the tools
 
     def __call__(self, messages, tools, kwargs, store: bool = True):
@@ -64,11 +68,17 @@ class Ds41Prompt:
         except Unknown:
             return None
 
+    def _unmarked(self, x) -> None:
+        """The template's way turns every such character of the prompt into its tag once a tag is quoted anywhere in it,
+        in another message as well: that cannot be written a message at a time."""
+        _known(not self.marks.search(json.dumps(x, ensure_ascii=False)))
+
     def _part(self, m: dict):
         """A message as it stands in any prompt: (text, spans), and before it a result's id, or an assistant message's
         reasoning and its calls' ids."""
         role = m.get("role")
         _known(m.keys() <= MESSAGE_KEYS and role in ("system", "user", "assistant", "tool"))
+        self._unmarked(m)
         (m,), _, quotes = mark_think_literals([m], None, self.tags, False)
 
         def literal(text):
@@ -115,8 +125,10 @@ class Ds41Prompt:
             calls = (old[1][:n] if old else []) + [repr(m["tool_calls"]) if m.get("tool_calls") else None
                                                    for m in messages[n:]]
             gone = old if old and 2 * n > len(old[0]) else None   # this conversation's last turn
+            # (copies: the caller may go on with its own messages, and what is kept has to be what was written)
+            as_they_were = (old[0][:n] if old else []) + copy.deepcopy(messages[n:])
             with self.lock:
-                self.kept = [(messages, calls, parts)] + [k for k in self.kept if k is not gone][:self.keep - 1]
+                self.kept = [(as_they_were, calls, parts)] + [k for k in self.kept if k is not gone][:self.keep - 1]
         return parts
 
     def _tools(self, tools: list[dict]):
@@ -128,6 +140,7 @@ class Ds41Prompt:
                 return written
         for t in tools:
             _known(isinstance(t.get("name"), str) and "::" not in t["name"] and not t.keys() & {"function", "namespace"})
+        self._unmarked(tools)
         _, marked, quotes = mark_think_literals([], tools, self.tags, False)
         text = TOOLS[0] + "\n".join(json.dumps(t, ensure_ascii=False) for t in marked) + TOOLS[1]
         written = unmark_think_literals(text, self.tags) if quotes else (text, ())

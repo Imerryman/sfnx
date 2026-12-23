@@ -22,7 +22,7 @@ from front.server import MockEngine, Service, load_tokenizer
 ROOT = Path(__file__).resolve().parents[1]
 PACK = ROOT / "data/tokenizer-ds41"
 TEXTS = ["", " ", "hello", "a longer line of text\nand a second one", "é 你好 🙂", "<think>", "</think> quoted", "<tool_call>",
-         "<｜User｜> and <｜end▁of▁sentence｜>", "</｜DSML｜ invoke>", "<think>all of it</think>the answer", "\U000F0E07 </think>",
+         "<｜User｜> and <｜end▁of▁sentence｜>", "</｜DSML｜ invoke>", "<think>all of it</think>the answer", "\uE123 </think>",
          "<tool_result>x</tool_result>", "  <think>led by spaces</think> then </think>", "{\"a\": 1}", "x" * 300]
 VALUES = [1, 1.0, True, None, "1", "", [1, "</think>", {"b": "<｜User｜>"}], {"z": 1, "a": "é"}, 1e-7, "two\nlines"]
 TOOLS = [{"type": "function", "function": {"name": n, "description": d, "parameters": {
@@ -123,7 +123,34 @@ class Written(unittest.TestCase):
                 self.check(write, conv(args), None, {})
 
     def test_a_private_character_of_the_users_own_stays(self):
-        self.check(Ds41Prompt(self.tags), [{"role": "user", "content": "icon \U000F0E07"}], None, {})
+        self.check(Ds41Prompt(self.tags), [{"role": "user", "content": "icon \uE123"}], None, {})
+
+    def test_a_character_that_stands_for_a_tag_is_the_templates(self):
+        # alone it stays as it is; with a tag quoted anywhere, in another message too, the template's way takes it for one
+        mark = "\U000F0E07"
+        self.assertIn(mark, self.tags.values())
+        icon, asks = {"role": "user", "content": "icon " + mark}, {"role": "user", "content": "what does </think> do?"}
+        says = {"role": "assistant", "content": "it ends the reasoning"}
+        with mock.patch.dict("os.environ", FNX_DS41_PROMPT_KEPT="1"):
+            fast = Service(MockEngine(self.tok, "ok"), self.tok, self.template)
+        plain = Service(MockEngine(self.tok, "ok"), self.tok, self.template)
+        for messages, tools in (([icon], None), ([icon, says, asks], None), ([asks, says, icon], None),
+                                ([asks], [{"name": "f", "description": mark}]),
+                                ([asks, {**says, "tool_calls": [{"id": "c", "function": {"name": "f", "arguments": {"a": mark}}}]},
+                                  {"role": "tool", "content": "r", "tool_call_id": "c"}], None)):
+            with self.subTest(messages=messages, tools=tools):
+                self.assertIsNone(Ds41Prompt(self.tags)(messages, tools, {}))
+                self.assertEqual(fast.encode_prompt(messages, tools, {}), plain.encode_prompt(messages, tools, {}))
+
+    def test_a_message_changed_in_place_is_written_anew(self):
+        write = Ds41Prompt(self.tags)
+        call = {"id": "c", "function": {"name": "f", "arguments": {"a": [1]}}}
+        messages = [{"role": "user", "content": "alpha"}, {"role": "assistant", "content": "", "tool_calls": [call]},
+                    {"role": "tool", "content": "r", "tool_call_id": "c"}]
+        for change in (lambda: None, lambda: messages[0].update(content="beta"), lambda: call["function"]["arguments"]["a"].append(2),
+                       lambda: messages[2].update(content="another"), lambda: messages[0].update(content="gamma")):
+            change()
+            self.assertEqual(write(messages, None, {})[0], self.rendered(messages, None, {})[0])   # (the same objects every time)
 
     def test_a_turn_writes_only_what_is_new(self):
         write = Ds41Prompt(self.tags)
