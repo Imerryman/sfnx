@@ -1758,21 +1758,21 @@ void test_engram_readers(Plan p) {
             // A nonzero start with an n-gram crossing the 16-row seam.
             std::vector<float> tiled(32 * stride + 2, -7.f), single = tiled;
             prompt_tiles(32, [&](int r, int rows) {
-                gather_engram_rows(pool.get(), p, view, g, 247+r, rows, token, tiled.data()+1+r*stride);
+                gather_engram_rows(pool.get(), p, view, 247+r, rows, token, tiled.data()+1+r*stride);
             });
             for (int r = 0; r < 32; ++r)
-                gather_engram_rows(nullptr, p, view, g, 247+r, 1, token, single.data()+1+r*stride);
+                gather_engram_rows(nullptr, p, view, 247+r, 1, token, single.data()+1+r*stride);
             expect(tiled == single && tiled.front() == -7 && tiled.back() == -7, "tiled prompt Engram history");
             std::vector<float> scratch(fnx::MAXT * stride);
             const auto invalid = [&](int pos, int width) {
-                rejects([&] { gather_engram_rows(pool.get(), p, view, g, pos, width, token, scratch.data()); }, "invalid Engram window");
+                rejects([&] { gather_engram_rows(pool.get(), p, view, pos, width, token, scratch.data()); }, "invalid Engram window");
             };
             invalid(-1, 1);
             invalid(limit - 1, 2);
             invalid(0, 0);
             invalid(0, fnx::MAXT + 1);
-            rejects([&] { gather_engram_rows(pool.get(), p, view, g, 0, 1, token, nullptr); }, "invalid Engram window");
-            rejects([&] { gather_engram_rows(pool.get(), p, view, g, 0, 1, [](int) { return VOCAB; }, scratch.data()); }, "token out of range");
+            rejects([&] { gather_engram_rows(pool.get(), p, view, 0, 1, token, nullptr); }, "invalid Engram window");
+            rejects([&] { gather_engram_rows(pool.get(), p, view, 0, 1, [](int) { return VOCAB; }, scratch.data()); }, "token out of range");
             if (pool) {   // a prompt read in bulk: each table's rows in one call, any number of tokens
                 std::vector<float> bulk(32 * stride + 2, -7.f);
                 for (int e : {1, 0}) pool->gather(p, view, e, 247, 32, token, bulk.data() + 1);
@@ -1785,7 +1785,7 @@ void test_engram_readers(Plan p) {
             auto tensor = *view.tables[0];
             tensor.type = fnx::T_Q4_0;
             wrong.tables[0] = &tensor;
-            rejects([&] { gather_engram_rows(pool.get(), p, wrong, g, 0, 1, token, scratch.data()); }, "not dequantized");
+            rejects([&] { gather_engram_rows(pool.get(), p, wrong, 0, 1, token, scratch.data()); }, "not dequantized");
             // Keep the pool and mappings alive across independent output and history lifetimes; the same rows when they are
             // asked for first, and again when they are not.
             for (bool ahead : {false, true, false})
@@ -1793,8 +1793,8 @@ void test_engram_readers(Plan p) {
                 if (pool) pool->ahead = ahead;
                 const int pos = width == 6 ? 98 : 0;
                 std::vector<float> got(width * stride + 2, -1.f), ref = got;
-                gather_engram_rows(baseline.get(), p, view, g, pos, width, token, ref.data()+1);
-                gather_engram_rows(pool.get(), p, view, g, pos, width, token, got.data()+1);
+                gather_engram_rows(baseline.get(), p, view, pos, width, token, ref.data()+1);
+                gather_engram_rows(pool.get(), p, view, pos, width, token, got.data()+1);
                 expect(ref.front() == -1.f && ref.back() == -1.f &&
                            std::memcmp(got.data(), ref.data(), ref.size()*sizeof(float)) == 0, "Engram serial parity or guard");
             }

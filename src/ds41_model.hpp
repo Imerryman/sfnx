@@ -285,6 +285,7 @@ struct EngramView {
     const uint8_t* row(int layer, int head, int64_t index) const;
     const Tensor* tables[EG_LAYERS] = {};
     int64_t offsets[EG_LAYERS * EG_COLS] = {}, sizes[EG_LAYERS * EG_COLS] = {};
+    std::vector<int64_t> token_map;   // a compressed id for each token: a MiB, read from the file once
 };
 struct ColdRange {
     int layer, expert, matrix, shard;

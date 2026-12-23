@@ -1362,6 +1362,7 @@ LoadPlan load_plan(const Plan& base, const Layout& g, int context, int lanes, co
 EngramView::EngramView(const Plan& p, const Gguf& main, const Gguf* donor) {
     if (p.engram.from == Role::ENGRAM && !donor) throw std::runtime_error("ds41 Engram donor missing");
     const Gguf& file = p.engram.from == Role::MAIN ? main : *donor;
+    token_map = main.ia("deepseek41.engram.token_map");
     for (int l = 0; l < EG_LAYERS; ++l) {
         tables[l] = &file.t(p.engram.per_layer ? table_name(l) : TABLE_ALL);
         const auto& t = *tables[l];

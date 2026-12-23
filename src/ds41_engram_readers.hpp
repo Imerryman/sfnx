@@ -267,12 +267,11 @@ inline std::unique_ptr<EngramReaders> make_engram_readers(EngramOptions options,
     return readers;
 }
 
-inline void gather_engram_rows(EngramReaders* readers, const Plan& p, const EngramView& view, const Gguf& g,
+inline void gather_engram_rows(EngramReaders* readers, const Plan& p, const EngramView& view,
                                int p0, int T, const std::function<int(int)>& tok, float* out) {
     if (readers) return readers->gather(p, view, p0, T, tok, out);
     check_engram_window(p0, T, out);
-    // Keep the default path independent of the cached token map and descriptor construction.
-    const auto map = g.ia("deepseek41.engram.token_map");
+    const auto& map = view.token_map;
     for (int t = 0; t < T; ++t) for (int e = 0; e < EG_LAYERS; ++e) {
         uint64_t ids[4];
         for (int j = 0; j < 4; ++j) {

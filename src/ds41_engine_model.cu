@@ -598,7 +598,7 @@ std::shared_ptr<Runtime> make_runtime(const Gguf& g, int prefix) {
 }
 void engram_rows(const Runtime& r, const Gguf& g, int p0, int T, const std::function<int(int)>& tok, float* out) {
     const auto gather = [&] {
-        gather_engram_rows(r.engram_readers.get(), r.plan.model, *r.engram, g, p0, T, tok, out);
+        gather_engram_rows(r.engram_readers.get(), r.plan.model, *r.engram, p0, T, tok, out);
     };
     if (!r.trace_engram) return gather();
     // Process counters include helpers and any other thread active during this interval.
