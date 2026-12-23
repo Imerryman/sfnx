@@ -6,7 +6,8 @@ For every run: the settings its Engine really had (its own line in the .err), ho
 graph (they are recorded before the first request, and every window has to find its own). For every arm, which is a set of settings: windows of each size from 1 to 16 rows, by its own runs.
 Where a run asks for more, that it came: a prompt in windows of 32 rows, experts that moved and were compared with the file, windows beside a read. Of a text's scores: that all places
 are there, in the file too. Of the run whose card is late (late=, as the shell asked for it): that the runner was given that card and window, that this window failed and no other, that every card's flag is there and stays, that nothing was given out of it, and that all refuses afterwards. Exit 1 when anything of that is missing, or
-a run with new settings has none with today's before it to be held to, or had other windows than that one. (same_tokens.py compares the tokens, window.sh the scores.)"""
+a run with new settings has none with today's before it to be held to, or took a tenth more windows than that one. (Not the same rows in every window: the planner counts what the last draft pass took, batch.cpp,
+so between several streams a row more or less can hang on a clock; which runs that befell is told. same_tokens.py compares the tokens, window.sh the scores.)"""
 import collections
 import re
 import struct
@@ -132,10 +133,12 @@ def main():
         if int(env.get("FNX_DS41_ADAPT_CHECK") or 0) and int(env.get("FNX_DS41_ADAPT") or 0) and not (r["moved"] and all(r["moved"])): wrong.append(where + ": no expert moved, or none was compared")
         # the same tokens in the same windows: a read that ends beside them, and experts that move, make them others
         if ">" not in run and not int(env.get("FNX_DS41_ADAPT") or 0):
-            key = (run, *(env.get(k) or "" for k in ("FNX_PIPE_GROUPS", "FNX_BDECODE_TEMP", "FNX_DS41_BULK_ROWS")))
+            key = (run, *(float(env.get(k) or usual) for k, usual in (("FNX_PIPE_GROUPS", 1), ("FNX_BDECODE_TEMP", 0), ("FNX_DS41_BULK_ROWS", 4096))))   # (set back is as never set)
             if not on: first.setdefault(key, r["rows"])
             elif key not in first: first[key] = r["rows"]   # (three streams and the pair of a long and a short one run with the new settings first)
-            if r["rows"] != first.get(key, r["rows"]): wrong.append(where + ": its windows had other rows than the run it is held to")
+            held = first.get(key, r["rows"])
+            if len(r["rows"]) > 1.1 * len(held): wrong.append(f"{where}: {len(r['rows'])} windows, and {len(held)} in the run it is held to")
+            elif r["rows"] != held: more = [*more, f"other rows in its windows than the run it is held to ({len(held)} there)"]
         print(f"  {short(run):28s} {len(r['rows']):7d} {r['new'] if r['new'] is not None else '?':>8}  {' '.join(f'{t}:{c}' for t, c in sorted(rows.items()))}   {told(on)}{''.join('; ' + m for m in more)}")
     if late or who: wrong += ["a card that is late: " + x for x in fault(late, who, len(open(f"{out}/cards.txt").read().split(",")))]
     if len(had) > len(want) + bool(who) or len(runs) > len(want): wrong.append(f"{len(runs)} runs and {len(had)} Engines in the log, {len(want)} asked for")

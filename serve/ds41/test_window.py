@@ -125,11 +125,14 @@ class Window(unittest.TestCase):
         # one arm alone without the widest windows: the others' do not make up for it
         self.broken("no window of 13, 14, 15, 16 rows with all but SUM_HALVES$", "k = [i for i, x in enumerate(lines) if 'decode logits' in x]\nif k: lines[k[-1]] = re.sub(r' 1[3-6]:\\S+', '', lines[k[-1]])", SKIP="none")
         self.broken("does not say how many rows", "lines[:] = [x for x in lines if ' times ' not in x]", SKIP="none")
-        # the graphs recorded before the first request are the ones that the windows look for; streams that take turns; the same tokens in the same windows
+        # the graphs recorded before the first request are the ones that the windows look for; streams that take turns
         self.broken("7 windows did not find the graph recorded for them", "k = [i for i, x in enumerate(lines) if ': 0 graphs captured' in x]\nif k: lines[k[4]] = lines[k[4]].replace(' 0 ', ' 7 ')", SKIP="none")
         self.broken("does not say how many graphs", "lines[:] = [x for x in lines if 'graphs captured' not in x]", SKIP="none")
         self.broken(": 1 groups of streams", "lines[:] = [x.replace(', 2 groups interleaved', '') for x in lines]", SKIP="none")
-        self.broken("its windows had other rows", "k = [i for i, x in enumerate(lines) if ' times ' in x]\nif k: lines[k[-1]] = lines[k[-1]].rsplit(' ', 1)[0]", SKIP="none")
+        # the same tokens in other windows: the planner counts what the last draft pass took, so a row more or less is told, and no fault. Many more windows are one
+        times = "k = [i for i, x in enumerate(lines) if ' times ' in x]\nif k: lines[k[-1]] = {}"
+        self.assertRegex(self.right(fault=times.format("lines[k[-1]].rsplit(' ', 1)[0]"), SKIP="none"), r"other rows in its windows than the run it is held to \(\d+ there\)")
+        self.broken(r"\d+ windows, and \d+ in the run it is held to", times.format("lines[k[-1]] + ' 2:50.00' * lines[k[-1]].count(':50.00')"), SKIP="none")
         never = "lines[:] = [re.sub({!r}, {!r}, x) for x in lines]"
         self.broken("ring's tags never began again", never.format(r"begun again \d+ times", "begun again 0 times"), SKIP="none")
         self.broken("no window ran without", never.format(r"\d+ windows without", "0 windows without"), SKIP="none")
