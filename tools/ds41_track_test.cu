@@ -1,11 +1,16 @@
 // Two tracks on a stage's cards, without a model (FNX_DS41_BULK_TRACK, src/ds41_bulk_plan.hpp). One stream a card has windows, as graphs: boundaries whose blocks wait for each other,
-// sums whose kernels wait for the other cards', kernels that wait for the CPU. Another has a read: its boundaries cut, its work in large launches, its sums as copies behind events, a
-// few rows handed to the windows' stream and back at its end. A thread launches each, the cards in any order and at any moment. Neither may stand still for ever, and both have to
-// compute what they do alone.
+// sums whose kernels wait for the other cards', kernels that wait for the CPU. Another has a read: its boundaries cut, its work in large launches, its sums from card to card, at every
+// hop a kernel and a copy behind it, a few rows handed to the windows' stream and back at its end. A thread launches each, the cards in any order and at any moment. Neither may stand
+// still for ever, and both have to compute what they do alone.
 //
-//   ds41_track_test CARDS [SECONDS [HOW]]     CARDS: a stage's, 0,1,2,3. HOW, the settings' other forms: cut (3: the windows' boundaries cut, too), first (5: their streams first), both (7)
-//                                             or a rule to break, and then it has to stand still:  whole    the read's boundaries wait for their own blocks, too
-//                                                                                                   shared   all streams have one hardware queue
+//   ds41_track_test CARDS [SECONDS [HOW]]     CARDS: a stage's, 0,1,2,3
+//   HOW, the setting's other forms: cut (3: the windows' boundaries cut, too), first (5: their streams first), both (7)
+//   or with a rule broken, and then it passes when it has stood still:
+//     shared        all streams of a card in one hardware queue
+//     crowded       in the driver's 8, the read's stream made as the ninth of its card
+//     whole         the read's boundaries wait for all of their own blocks, as the windows' do. On V100s that does not stand still, 170,000 windows' boundaries beside 38,000 of a read's:
+//                   a card gives out all blocks of one kernel before it begins with the next one's
+//     whole-first   the same with the windows' streams first, which may come in between
 #include "../src/ds41_kernels.hpp"
 #include "../src/ds41_ring.cuh"
 #include <algorithm>
@@ -68,13 +73,8 @@ __global__ void k_heavy(const float* x, float* y, int n, int loops) {
         y[e] = v;
     }
 }
-struct Parts { const float* p[RING_PEERS]; };         // every card's, in their order: the same sum on each
-__global__ void k_add(Parts a, int cards, float* y, int n, float more) {
-    for (int e = blockIdx.x * blockDim.x + threadIdx.x; e < n; e += gridDim.x * blockDim.x) {
-        float v = 0;
-        for (int c = 0; c < cards; ++c) v += a.p[c][e];
-        y[e] = v / float(cards) + more;
-    }
+__global__ void k_add(const float* own, const float* come, float* y, int n, float by, float more) {   // come: what the card before sent, or null
+    for (int e = blockIdx.x * blockDim.x + threadIdx.x; e < n; e += gridDim.x * blockDim.x) y[e] = (own[e] + (come ? come[e] : 0.f)) * by + more;
 }
 
 struct Track {   // one stream's things on a card
@@ -90,7 +90,7 @@ struct Card {
     Track win, read;
     StageRing ring;
     cudaGraphExec_t graph = nullptr;
-    float *own = nullptr, *in[RING_PEERS - 1] = {}, *spare = nullptr;
+    float *own = nullptr, *in[RING_PEERS - 1] = {}, *on_way[RING_PEERS - 1] = {}, *spare = nullptr;
     cudaEvent_t passed[RING_PEERS] = {}, dealt = nullptr, handed = nullptr, back = nullptr, done[2] = {};
 };
 template <class T> T* room(size_t n) {
@@ -119,7 +119,7 @@ struct Stage {
     std::atomic<long> passes{0}, layers{0};
     unsigned pass = 0, chunk = 0;
 
-    Stage(const std::vector<int>& devs, const std::string& how) : cards(devs.size()), whole(how == "whole"), cut(how == "cut" || how == "both"), first(how == "first" || how == "both") {
+    Stage(const std::vector<int>& devs, const std::string& how) : cards(devs.size()), whole(how == "whole" || how == "whole-first"), cut(how == "cut" || how == "both"), first(how == "first" || how == "both" || how == "whole-first") {
         const int G = int(devs.size());
         void* p = nullptr;
         ck(cudaHostAlloc(&p, 256, cudaHostAllocPortable | cudaHostAllocMapped), "the CPU's words");
@@ -140,7 +140,14 @@ struct Stage {
             for (Track* t : {&k.win, &k.read}) {
                 const bool w = t == &k.win;
                 const size_t rows = size_t(w ? ROWS : CHUNK);
+                if (!w && how == "crowded")
+                    for (int i = 0; i < 7; ++i) {   // (a stream has its queue from its first work on)
+                        cudaStream_t other;
+                        ck(cudaStreamCreateWithFlags(&other, cudaStreamNonBlocking), "stream");
+                        k_turn<<<1, 256, 0, other>>>(k.win.y, k.win.y, N, 1.f);
+                    }
                 ck(cudaStreamCreateWithPriority(&t->st, cudaStreamNonBlocking, w && first ? -1 : 0), "stream");
+                if (how == "crowded") k_turn<<<1, 256, 0, t->st>>>(k.norm, k.norm, N, 1.f);
                 t->emb = filled(g, rows * N * KINDS, -1.f, 1.f), t->now = room<float>(rows * N), t->R = room<float>(rows * D), t->mix = room<float>(rows * HC_MIX);
                 t->x = room<float>(rows * N), t->y = room<float>(rows * N), t->kept = room<float>(rows * N * KINDS);
                 t->hc = room<float>(hc_scratch_floats(TMAX)), t->err = room<unsigned>(1), t->wrong = room<unsigned>(1), t->ctl = room<Ctl>(1);
@@ -150,7 +157,7 @@ struct Stage {
             k.ring.card = c, k.ring.count = G, k.ring.mode = RING_VOLATILE;
             k.ring.in = room<unsigned long long>(ring_in_words(G)), k.ring.ag = room<unsigned long long>(ring_ag_words()), k.ring.err = k.win.err;
             k.own = room<float>(BULK), k.spare = room<float>(WIN);
-            for (int h = 0; h + 1 < G; ++h) k.in[h] = room<float>(BULK);
+            for (int h = 0; h + 1 < G; ++h) k.in[h] = room<float>(BULK), k.on_way[h] = room<float>(BULK);
             for (auto* e : {&k.passed[0], &k.passed[1], &k.passed[2], &k.passed[3], &k.handed, &k.back}) ck(cudaEventCreateWithFlags(e, cudaEventDisableTiming), "event");
             for (auto* e : {&k.dealt, &k.done[0], &k.done[1]}) ck(cudaEventCreateWithFlags(e, cudaEventDisableTiming | cudaEventBlockingSync), "event");
         }
@@ -233,29 +240,30 @@ struct Stage {
         });
         for (int l = 0; l < DEEP && !stop; ++l) {
             const int blocks = 80 << g() % 5;
-            each([&](int c, Card& k, Track& r) {
+            each([&](int, Card& k, Track& r) {
                 for (int t = 0; t < CHUNK; t += TMAX)
                     hc_boundary(r.R + size_t(t) * D, r.mix + size_t(t) * HC_MIX, {l ? r.y + size_t(t) * N : nullptr, N}, {k.fn, k.scale, k.base}, reads(k, r.x + size_t(t) * N), nullptr, r.hc,
                                 r.err, TMAX, 1e-6f, 1e-6f, r.st);
-                k_heavy<<<blocks, 256, 0, r.st>>>(r.x, k.own, BULK, 48 + 16 * c);
                 ck(cudaEventRecord(k.dealt, r.st), "event");
             });
             for (auto& k : cards) ck(cudaEventSynchronize(k.dealt), "a layer's picks");   // the host waits for the cards (and nobody adds up the last layer's parts any more)
-            // the sum, a hop at a time: every hop's copies are launched behind those of the hop before
+            each([&](int c, Card& k, Track& r) { k_heavy<<<blocks, 256, 0, r.st>>>(r.x, k.own, BULK, 48 + 16 * c); });
+            // The sum as BulkStage::sum has it: hop h of a card adds its own part to what has come and sends that on. A kernel, a copy behind it, and the next card's kernel behind that
+            // copy: where such a kernel stands in one hardware queue with a window's, the window's stands in its way
             for (int h = 0; h + 1 < G; ++h)
                 for (int c = 0; c < G; ++c) {
                     auto &k = cards[size_t(c)], &to = cards[size_t((c + 1) % G)], &from = cards[size_t((c + G - 1) % G)];
                     ck(cudaSetDevice(k.dev), "device");
                     if (h) ck(cudaStreamWaitEvent(k.read.st, from.passed[h - 1], 0), "a hop");
-                    ck(cudaMemcpyPeerAsync(to.in[h], to.dev, h ? k.in[h - 1] : k.own, k.dev, size_t(BULK) * 4, k.read.st), "a hop's copy");
+                    k_add<<<80, 256, 0, k.read.st>>>(k.own, h ? k.in[h - 1] : nullptr, k.on_way[h], BULK, 1.f, 0.f);
+                    ck(cudaMemcpyPeerAsync(to.in[h], to.dev, k.on_way[h], k.dev, size_t(BULK) * 4, k.read.st), "a hop's copy");
                     ck(cudaEventRecord(k.passed[h], k.read.st), "event");
+                    if (compare) nap(g, 20);
                 }
-            nap(g, 300);   // the CPU's part
+            if (g() % 2) nap(g, 300);   // the CPU's part
             each([&](int c, Card& k, Track& r) {
                 ck(cudaStreamWaitEvent(r.st, cards[size_t((c + G - 1) % G)].passed[G - 2], 0), "the last hop");
-                Parts a{};
-                for (int p = 0; p < G; ++p) a.p[p] = p == c ? k.own : k.in[(c - 1 - p + G) % G];
-                k_add<<<blocks, 256, 0, r.st>>>(a, G, r.y, BULK, .01f * float(l));
+                k_add<<<blocks, 256, 0, r.st>>>(k.own, k.in[G - 2], r.y, BULK, 1.f / float(G), .01f * float(l));
             });
             ++layers;
         }
@@ -338,10 +346,10 @@ int main(int argc, char** argv) {
         for (std::string d; std::getline(list, d, ',');) devs.push_back(std::atoi(d.c_str()));
         const double seconds = argc > 2 ? std::atof(argv[2]) : 20;
         const std::string how = argc > 3 ? argv[3] : "";
-        const bool breaks = how == "whole" || how == "shared";
+        const bool breaks = how == "whole" || how == "whole-first" || how == "shared" || how == "crowded";
         if ((devs.size() != 2 && devs.size() != 4) || !(seconds > 0) || argc > 4 || (!how.empty() && !breaks && how != "cut" && how != "first" && how != "both"))
-            throw std::runtime_error("usage: ds41_track_test CARDS [SECONDS [cut|first|both|whole|shared]], two or four cards of a stage");
-        ::setenv("CUDA_DEVICE_MAX_CONNECTIONS", how == "shared" ? "1" : "32", 1);   // (before the first call of CUDA)
+            throw std::runtime_error("usage: ds41_track_test CARDS [SECONDS [cut|first|both|shared|crowded|whole|whole-first]], two or four cards of a stage");
+        ::setenv("CUDA_DEVICE_MAX_CONNECTIONS", how == "shared" ? "1" : how == "crowded" ? "8" : "32", 1);   // (before the first call of CUDA)
         Stage s(devs, how);
         s.run(true, false, 0, 1, false), s.run(false, true, 0, 2, false);   // what every kind of input comes to
         const auto alone_w = s.run(true, false, std::min(seconds / 4, 5.), 3).first, alone_r = s.run(false, true, std::min(seconds / 4, 5.), 4).second;
@@ -353,7 +361,7 @@ int main(int argc, char** argv) {
         std::printf("ds41_track_test: %ld windows and %ld layers beside each other, error word %u, %u other values%s%s\n", s.passes.load(), s.layers.load(), s.trouble.load(), s.other_bits(),
                     s.failed.empty() ? "" : ", ", s.failed.c_str());
         const bool good = breaks ? stood : !stood && s.failed.empty() && !s.other_bits();
-        std::printf("ds41_track_test: %s\n", good ? (breaks ? "PASS (it stood still, as it has to)" : "PASS") : breaks ? "FAIL: the rule was broken and nothing stood still" : "FAIL");
+        std::printf("ds41_track_test: %s\n", good ? (breaks ? "PASS (a rule was broken, and it stood still)" : "PASS") : breaks ? "a rule was broken, and nothing stood still" : "FAIL");
         return !good;
     } catch (const std::exception& e) {
         std::printf("ds41_track_test: FAIL: %s\n", e.what());

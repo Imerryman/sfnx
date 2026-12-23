@@ -108,7 +108,7 @@ class Script(unittest.TestCase):
             code, said = self.run_it("track_stress.sh", PARTS=parts, FAILS="none-of-them" if fails == "none" else fails)
             self.assertEqual(code, want, (parts, fails, said))
             self.assertEqual("reads beside others" in said, parts == "reads", said)
-        for change, fails in (("o = o.replace(', 0 left other bits', ', 1 left other bits: FAILED', 1)", "x"), ("o = re.sub('lanes_decode moves.*', '', o)", "x"), ("", "whole"), ("", "none")):
+        for change, fails in (("o = o.replace(', 0 left other bits', ', 1 left other bits: FAILED', 1)", "x"), ("o = re.sub('lanes_decode moves.*', '', o)", "x"), ("", "shared"), ("", "none")):
             code, said = self.run_it("track_stress.sh", change=change, FAILS=fails)
             self.assertEqual(code, 1, (change, fails, said))
             self.assertIn("NOT AS IT SHOULD BE", said)

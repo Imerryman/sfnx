@@ -19,7 +19,10 @@ runs="$one $J $V $two $one $(arm 0 0 1) $N $side $(arm 8 0 1) $side $(arm 4 0 1)
     $(arm 4 0 0) $side $(arm 4 1 0) $side $(arm 4 7 0) $side $(arm 4 7 1) $side $(arm 4 1 1) $side $(arm 4 0 1) $side
     @FNX_DS41_BULK_SHARED=1024 $(arm 0 0 1) $two>$M $(arm 8 0 1) $two>$M $(arm 4 1 1) $two>$M $(arm 4 5 1) $two>$M $(arm 4 7 1) $two>$M"
 bad=0
+# when each line of the log was there (the time of day, lines by then): what else the box did during an arm can be looked up
+while sleep 1; do echo "$(date -u +%T) $(wc -l 2> /dev/null < "$OUT/track.log" || echo 0)"; done > "$OUT/track.times" & clock=$!
 LAB_LIMIT=${LAB_LIMIT:-1000} lab track 200 $runs || bad=1
+kill $clock 2> /dev/null
 python3 serve/ds41/same_tokens.py "$OUT/track.log" 200 $runs > "$OUT/track.same" 2>&1 || bad=1
 say "the same tokens and bits: $(tail -1 "$OUT/track.same")"; grep "NOT AS" "$OUT/track.same" | cut -c1-220 | head -12 >> "$OUT/summary.txt"
 python3 serve/ds41/track_verdict.py "$OUT/track.log" l_190 > "$OUT/track.verdict" 2>&1 || bad=1
