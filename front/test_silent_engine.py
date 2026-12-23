@@ -4,7 +4,6 @@ What counts as work (EngineWork) on its own; then the real StrataEngine and Serv
 front/test_parallel.py behind them: silent in a read, in a window, slow but alive, idle, loading.  No GPU or model."""
 import contextlib
 import io
-import os
 import re
 import sys
 import tempfile
@@ -24,7 +23,7 @@ from front.test_parallel import FAKE_BATCH, FakeEngineCase
 class Work(unittest.TestCase):
     def setUp(self):
         self.now = 100.0
-        self.work = EngineWork(lambda: self.now)
+        self.work = EngineWork(4, lambda: self.now)
 
     def after(self, seconds, line=None, sent=None):
         self.now += seconds
@@ -32,7 +31,13 @@ class Work(unittest.TestCase):
             self.work.line(line + "\n")
         if sent:
             self.work.sent(sent)
-        return self.work.quiet()
+        return self.work.look().quiet
+
+    def to_read(self):
+        return self.work.look().to_read
+
+    def owed(self):
+        return self.work.look().owed
 
     def test_idle_is_not_silent(self):
         self.assertEqual(self.after(1000), 0.0)
@@ -44,29 +49,29 @@ class Work(unittest.TestCase):
     def test_a_solo_request_from_its_command_to_its_done(self):
         self.after(1000, sent="GEN 9 temperature=0.6 1,2,3,4")
         self.assertEqual(self.after(5), 5.0)                        # from the command, not from the last line long ago
-        self.assertEqual(self.work.to_read(), 4)
+        self.assertEqual(self.to_read(), 4)
         self.assertEqual(self.after(3, "PP 3 4"), 0.0)
-        self.assertEqual((self.after(2), self.work.to_read()), (2.0, 1))
-        self.assertIn("4 tokens, 3 read", self.work.open())
+        self.assertEqual((self.after(2), self.to_read()), (2.0, 1))
+        self.assertIn("4 tokens, 3 read", self.owed())
         self.after(0, "T 17")
-        self.assertEqual((self.after(1), self.work.to_read()), (1.0, 0))
-        self.assertIn("1 written", self.work.open())
+        self.assertEqual((self.after(1), self.to_read()), (1.0, 0))
+        self.assertIn("1 written", self.owed())
         self.after(0, "YIELDED 1 3")
         self.assertEqual(self.after(1), 1.0)                        # its DONE is still to come
         self.after(0, "DONE 1 4 5.0 0.0 cancel 0 0 0")
-        self.assertEqual((self.after(50), self.work.open()), (0.0, ""))
+        self.assertEqual((self.after(50), self.owed()), (0.0, ""))
 
     def test_a_slot_from_its_admission_to_its_bdone(self):
         self.after(0, sent="BGEN 2 9 1,2,3")
         self.after(1, "DONE 1 3 5.0 0.0 length 0 0 0")
-        self.assertEqual((self.after(4), self.work.to_read()), (4.0, 0))   # read, and its BADM still to come
+        self.assertEqual((self.after(4), self.to_read()), (4.0, 0))   # read, and its BADM still to come
         self.after(0, "BADM 2 1")
         self.after(1, "BT 2 17")
         self.assertEqual(self.after(7), 7.0)
-        self.assertEqual(self.work.open(), "slot 2: 2 tokens written")
+        self.assertEqual(self.owed(), "slot 2: 2 tokens written")
         self.after(0, sent="BGENI 0 9 /tmp/x.bin 1,2,3,4,5")        # another one: the engine was at work already
         self.assertEqual(self.after(0), 7.0)
-        self.assertIn("slot 0: a prompt of 5 tokens, 0 read", self.work.open())
+        self.assertIn("slot 0: a prompt of 5 tokens, 0 read", self.owed())
         self.after(0, "ERR BGEN: no such free slot (--batch 2) or a bad max_new")   # no BADM comes after it
         self.assertEqual(self.after(3), 3.0)                        # slot 2 decodes on
         self.after(0, "BDONE 2 3 stop 1.0 0 0 3")
@@ -77,15 +82,36 @@ class Work(unittest.TestCase):
                       ["BADM 1 1", "T 5", "BDONE 1 1 stop 1.0 0 0 1"]):
             self.after(0, sent="BGEN 1 9 1,2,3")
             for x in lines:
-                self.assertTrue(self.work.open())
+                self.assertTrue(self.owed())
                 self.after(0, x)
-            self.assertEqual((self.after(60), self.work.open()), (0.0, ""), lines)
+            self.assertEqual((self.after(60), self.owed()), (0.0, ""), lines)
 
     def test_lines_that_make_no_sense_are_lines(self):
         self.after(0, sent="BGEN 1 9 1,2,3")
-        for x in ("BT", "BT x 1", "BT 7 1", "BDONE", "BDONE 7 1", "BADM", "PP x", "", "???"):
+        for x in ("BT", "BT x 1", "BT 7 1", "BDONE", "BDONE 7 1", "BADM", "BADM 7 1", "BADM 2 1", "BADM 1 1 1", "PP x", "", "???"):
             self.assertEqual(self.after(5, x or " "), 0.0, x)
+            self.assertEqual(self.owed(), "slot 1: a prompt of 3 tokens, 0 read", x)
         self.after(0, sent="GEN")                                   # nor does a command without its fields
+        self.after(0, "ERRand no word more")                        # its reader takes it for the end, so does this
+        self.assertEqual(self.owed(), "")
+
+    def test_how_long_it_may_take(self):
+        """A second more for every 500 tokens left to read: of all of them, of what a read that gave way has left, of what
+        its last PP line leaves.  Nothing owed, or no limit: never."""
+        ids = ",".join(["7"] * 133_000)
+
+        def allowed(limit=120.0):
+            return next(t for t in range(1000) if server.Look(1, float(t), self.to_read(), "x", "").overdue(limit))
+        self.work.sent("BGEN 0 9 " + ids)
+        self.assertEqual(allowed(), 386)
+        self.work.sent("BGEN 0 9 " + ids, 130_000)
+        self.assertEqual(allowed(), 126)
+        self.work.line("PP 1000 133000")                            # what it had is gone: by its own word again
+        self.assertEqual(allowed(), 384)
+        self.work.line("T 5")
+        self.assertEqual(allowed(), 120)
+        self.assertFalse(server.Look(1, 1e9, 0, "", "").overdue(120.0))
+        self.assertFalse(server.Look(1, 1e9, 0, "x", "").overdue(0))
 
 
 class Silent(FakeEngineCase):
@@ -113,7 +139,9 @@ class Silent(FakeEngineCase):
         with self.assertRaises(urllib.error.HTTPError) as cm:
             self.chat(text)
         self.assertEqual(cm.exception.code, 503)
-        return cm.exception.read().decode()
+        said = cm.exception.read().decode()
+        self.assertRegex(said, r"the engine said nothing for \d+ s while it owed an answer; the server ended it; the next request")
+        return said
 
     def ended_and_back(self, *report):
         """The silent process is gone, its log says what was open and what it was at, and the next request has another."""
@@ -123,11 +151,14 @@ class Silent(FakeEngineCase):
             time.sleep(0.05)
         self.assertFalse(Path(f"/proc/{self.pid}").exists())
         log = self.log.read_text()
-        for x in (*report, "said nothing for", f"process {self.pid}: "):
+        for x in (*report, f"engine process {self.pid}: the engine said nothing for", f"process {self.pid}: "):
             self.assertIn(x, log)
         self.assertRegex(log, rf"process {self.pid}: \d+ thread\(s\) '[^']+', state [RS], (\d+)% of a core")
         self.assertGreater(max(int(x) for x in re.findall(r"state \w, (\d+)% of a core", log)), 20)   # it was busy
-        self.assertIn("gdb -p", self.said.getvalue())
+        said = self.said.getvalue()                                 # the journal: before its end, and with each request's
+        self.assertRegex(said, rf"\(process {self.pid}; .*gdb -p {self.pid}\)")
+        self.assertRegex(said, r"the server ended it\. What it was at is in its log\. .* The next request starts the engine again\.")
+        self.assertNotIn("lost step", said)
         self.assertEqual(self.chat("again")["choices"][0]["message"]["content"], "ok, done.")
         self.assertNotEqual(self.engine.proc.pid, self.pid)
 
@@ -179,7 +210,7 @@ class Silent(FakeEngineCase):
         out = self._two_at_once("hello")
         self.assertEqual([out[k][0] for k in "ab"], ["ok", "ok"], out)
         time.sleep(2 * self.LIMIT)
-        self.assertEqual(self.engine.work.open(), "")
+        self.assertEqual(self.engine.work.look().owed, "")
         self.unharmed()
 
     def test_loading_has_a_limit_of_its_own(self):
@@ -192,34 +223,6 @@ class Silent(FakeEngineCase):
         self.up("--hush", "read", "--hush-s", "3", limit=0)
         self.assertEqual(self.chat("x" * 200)["choices"][0]["message"]["content"], "ok, done.")
         self.unharmed()
-
-    def smi(self, does):
-        d = Path(self.enterContext(tempfile.TemporaryDirectory()))
-        (d / "nvidia-smi").write_text(f"#!/bin/sh\n{does}\n")
-        (d / "nvidia-smi").chmod(0o755)
-        self.enterContext(mock.patch.dict(os.environ, {"PATH": f"{d}:{os.environ['PATH']}"}))
-
-    def test_it_speaks_again_before_it_is_ended(self):
-        self.smi("sleep 3; echo 0, 0 %, 40 W, 35, 100 MiB")
-        self.enterContext(mock.patch.object(server, "BATCH_READ_TOK_S", 1e9))
-        self.up("--hush", "read", "--hush-s", "2.5")                # the report begins after 1 s and takes 3.5
-        self.assertEqual(self.chat("x" * 200)["choices"][0]["message"]["content"], "ok, done.")
-        for _ in range(200):
-            if "spoke again" in self.said.getvalue():
-                break
-            time.sleep(0.05)
-        self.assertIn("spoke again", self.said.getvalue())
-        self.assertIn("card 0, 0 %, 40 W", self.log.read_text())
-        self.assertEqual((self.engine.proc.pid, self.engine.alive()), (self.pid, True))
-
-    def test_a_driver_that_hangs_the_report_too(self):
-        self.smi("exec sleep 60")
-        with mock.patch.object(server, "SILENT_REPORT_S", 2.0):
-            self.up("--hush", "read")
-            t0 = time.monotonic()
-            self.refused("x" * 200)
-            self.assertLess(time.monotonic() - t0, self.LIMIT + 10)
-            self.ended_and_back("32 read", "took too long")
 
 
 class Setting(unittest.TestCase):

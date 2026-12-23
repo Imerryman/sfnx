@@ -243,7 +243,8 @@ def test_front_exits_nonzero_on_either_child_death(setup, side):
             else:
                 os.kill(rows[side]['pid'], signal.SIGKILL)
             assert front.wait(timeout=10) != 0
-            assert ('said nothing for' in (root / 'engine.log').read_text()) == (side == 'silent')
+            for log_of in ('engine', 'front'):          # what it was at, and why the pair ends
+                assert ('said nothing for' in (root / (log_of + '.log')).read_text()) == (side == 'silent'), log_of
             for row in rows.values():
                 with pytest.raises(ProcessLookupError):
                     os.kill(row['pid'], 0)
@@ -270,7 +271,7 @@ def test_a_first_stage_that_falls_silent_ends_the_pair(setup):
             text = (root / 'engine.log').read_text()
             assert 'slot 0: a prompt of 3 tokens, 0 read' in text
             assert all(f'process {pid}: 1 thread(s)' in text for pid in pids)
-            with pytest.raises(S.EngineDied, match='stopping the staged pair'):
+            with pytest.raises(S.EngineDied, match='said nothing for .* stopping the staged pair'):
                 engine.restart()
         finally:
             engine.close()

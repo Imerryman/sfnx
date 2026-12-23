@@ -55,7 +55,7 @@ class DoneLine(unittest.TestCase):
         (the next request starts the engine again), and `last` keeps what it had."""
         proc = mock.Mock()
         e = SimpleNamespace(proc=proc, ended=False, last={})
-        e._out_of_step = lambda what: StrataEngine._out_of_step(e, what)
+        e._out_of_step = lambda what, run=None: StrataEngine._out_of_step(e, what, run)
         done = StrataEngine._parse_done(e, "DONE 4 20 40.0 30.0 stop 7 12 5")
         self.assertEqual((done.generated, e.last["reused"]), (4, 5))
         with self.assertRaises(EngineDied) as cm:

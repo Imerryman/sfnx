@@ -55,12 +55,13 @@ conversation with a 100-token turn counts as 150k and waits out any shorter cold
 `engine_silence_s` (seconds; 0: never): an engine that owes a request something and prints nothing for this long is ended, and
 the next request starts it again, as after a crash (a `stage` pair ends the front end, whose unit starts both). One stuck
 inside a CUDA call would hold every request for good: its process lives, and may even keep a core busy. With batch slots the
-default is 120, and a second more for every 500 tokens it has yet to read of the prompt it is at. Every line it prints
-counts, so a slow read that tells its progress goes on, and nothing counts while it is idle or loads. With one request at a
-time the default is 300, and the first prompt chunk's time at 50 tokens a second. Before it is ended, what was open goes to
-its `log`, with every thread's state, CPU use and wait, the cards' use and, where gdb is installed and may attach, the
-stacks. To look at a stuck engine by hand, set it to 0 and take `gdb -p PID -batch -ex "thread apply all bt"` and
-`nvidia-smi` before ending it.
+default is 120, and a second more for every 500 tokens it has yet to read of the prompt it is at; a read that gave way counts
+from where it stopped. Every line it prints counts, so a slow read that tells its progress goes on, and nothing counts while
+it is idle or loads. With one request at a time the default is 300, and the first prompt chunk's time at 50 tokens a second.
+Before its end, half a minute at most, what it was at goes to its `log`: what was open, every thread's state, CPU use and
+wait, the stacks where gdb is installed and may attach (names and places, no argument's value), and the cards' use. A line
+that comes meanwhile keeps it alive. To look at a stuck engine by hand, set this to 0 and take
+`gdb -p PID -batch -ex "thread apply all bt"` and `nvidia-smi` before ending it.
 
 `capture: {"dir": "/abs/dir", "max_gib": 8}` (default off): each finished request's prompt and output token ids, with
 the figures the server keeps for it (finish, reused tokens, prompt and decode times, drafts offered and accepted, the
