@@ -173,13 +173,23 @@ the pool computed, a line a run in the lab and one every five seconds in the ser
 go to the host's memory (0.2 s for 140,000 tokens, 0.06 s back), then the stream that came last stops until there is room; a prompt that fits
 nowhere is refused with a 503.
 
-What requests need of the cards is taken before the first one: the K/V pages, the rings, the buffers, the graphs. The load then wants
-`FNX_DS41_RESERVE_MIB` (128) free on every card, or it ends and says which setting to change; the log has the least each card had free since (`sfnx: VRAM
-free at its lowest`). Before that was so, a server with 244 MiB free after its load ran out at its 80th graph, as a third long session began to
-write.
+What requests need of the cards is taken before the first one: the K/V pages, the rings, the buffers, the sampler's among them, the kernels' code and the
+graphs. The load then wants `FNX_DS41_RESERVE_MIB` (128; 16 at least) free on every card, or it ends and says which setting to change; the log has the
+least each card had free since (`sfnx: VRAM free at its lowest`). Before that was so, a server with 244 MiB free after its load ran out at its 80th
+graph, as a third long session began to write.
 
-Should a graph find no room all the same, the ones used longest ago go, and at the worst a window runs without one, its kernels launched one by one. The same
-tokens. `FNX_DS41_GRAPH_LIMIT=N` makes it so, as if there were room for N graphs.
+With other settings than `fast_serve`'s, graphs are still recorded while requests run, 25 to 50 ms and up to 9 MiB each:
+
+- **with bulk reads off** (`FNX_DS41_BULK_ROWS=0`), or for a prompt under `FNX_DS41_BULK_LEAST`, and `FNX_DS41_PROMPT_ROWS=32`: one for a lane's windows of
+  32 rows, of which three are kept (`FNX_GRAPH_SLOTS`);
+- **with `FNX_DS41_GRAPH_BY_ROWS=0`**, or cards in one stage: one, and its tables, whenever a window's lanes and row counts come up that no kept graph has.
+
+`FNX_DS41_HEADROOM_MIB` counts them all, and a load that leaves them too little is refused.
+
+Should a card have no memory for a graph all the same, those used longest ago go, and at the worst a window runs without one, its kernels launched one by
+one. The same tokens. That is the way back from one failure only: CUDA's out of memory as a recorded graph is made ready on a card
+(`cudaGraphInstantiate`). Any other error while one is recorded, or no memory for the tables beside it, ends the engine as before.
+`FNX_DS41_GRAPH_LIMIT=N` has it happen as if there were room for N graphs, on another card each time and never the first, so that some have theirs already.
 
 ## Which cores do what
 
