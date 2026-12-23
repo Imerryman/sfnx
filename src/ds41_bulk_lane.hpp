@@ -22,22 +22,20 @@ template <class Read> int Engine::bulk_on_lane(const std::vector<int>& tokens, b
     // and yet there is no going on from here: only from a checkpoint, or anew.
     to() = LANE_LOST;
     std::exception_ptr stuck;   // theirs failed within a window: their lane cannot be left, and this one's tokens are not for it
-    // back: this lane is the current one again behind it. With a window of theirs in flight none can be taken up, so where theirs_end says when that is over it is once, then:
-    // nothing of the read asks which lane is the current one.
-    const auto as_theirs = [&](const std::function<bool()>& work, bool back) {
+    const auto as_theirs = [&](const std::function<bool()>& work) {   // (this lane is the current one again behind it, whatever of theirs is on its way through the stages)
         std::exception_ptr failed;
         bool any = false;
         admission_prefill_ = false;
         try { any = work(); } catch (...) { failed = std::current_exception(); }
         admission_prefill_ = true;
-        if (back) try { use_lane(was); } catch (...) { stuck = failed ? failed : std::current_exception(); }
+        try { use_lane(was); } catch (...) { stuck = failed ? failed : std::current_exception(); }
         if (failed || stuck) std::rethrow_exception(failed ? failed : stuck);
         return any;
     };
     std::function<bool()> beside;
     std::function<void()> beside_end;
-    if (theirs) beside = [&] { return as_theirs(theirs, !theirs_end); };
-    if (theirs && theirs_end) beside_end = [&] { as_theirs([&] { return theirs_end(), true; }, true); };
+    if (theirs) beside = [&] { return as_theirs(theirs); };
+    if (theirs && theirs_end) beside_end = [&] { as_theirs([&] { return theirs_end(), true; }); };
     const int rows = read(beside, beside_end);
     if (stuck) std::rethrow_exception(stuck);
     history_.insert(history_.end(), tokens.begin(), tokens.begin() + rows);
