@@ -31,6 +31,8 @@ import jinja2.ext
 from jinja2 import nodes
 from jinja2.sandbox import ImmutableSandboxedEnvironment
 
+from front import past_reasoning
+
 LOGGER = logging.getLogger(__name__)
 
 
@@ -377,7 +379,7 @@ def _parts_of(content):
 # The blocks a messages request may carry: text, the image parts, thinking, tool_use and tool_result.
 # redacted_thinking is allowed only to be dropped without an error: another server's encrypted reasoning, which
 # carries nothing this server can read - the same reason responses.py's _reasoning_text gives for another server's
-# encrypted_content.
+# encrypted_content.  A reply that has nothing else is counted (front/past_reasoning.py) and said once.
 ANTHROPIC_BLOCKS = ("text",) + IMAGE_PARTS + ("thinking", "tool_use", "tool_result", "redacted_thinking")
 
 
@@ -733,8 +735,9 @@ def tool_arguments(raw) -> dict:
     return {"arguments": json.dumps(raw, ensure_ascii=False)}
 
 
-def openai_to_messages(req: dict) -> tuple[list[dict], list[dict] | None, dict]:
-    """OpenAI Chat Completions -> (template messages, template tools, template kwargs)."""
+def openai_to_messages(req: dict, past: past_reasoning.Past | None = None) -> tuple[list[dict], list[dict] | None, dict]:
+    """OpenAI Chat Completions -> (template messages, template tools, template kwargs).  `past`: gets what the earlier
+    replies came back with."""
     messages = []
     for i, m in enumerate(_object_list(req.get("messages"), "messages")):
         role = m.get("role")
@@ -742,13 +745,14 @@ def openai_to_messages(req: dict) -> tuple[list[dict], list[dict] | None, dict]:
             role = "system"
         # an image is read in a user, tool or assistant message; the system prompt takes text only, as _text_of reads
         images = role in ("user", "tool", "assistant")
-        content = _check_parts(m.get("content"), f"messages[{i}].content",
-                               TEXT_PARTS + IMAGE_PARTS if images else TEXT_PARTS)
+        content = _check_parts(m.get("content"), f"messages[{i}].content", (TEXT_PARTS + IMAGE_PARTS if images else TEXT_PARTS)
+                               + (past_reasoning.CONTENT_KINDS if role == "assistant" else ()))
         out = {"role": role, "content": _parts_of(content) if images else _text_of(content)}
         if role == "tool" and m.get("tool_call_id") is not None:
             out["tool_call_id"] = m["tool_call_id"]       # a template may order a call's results by it (Qwen4's)
-        if m.get("reasoning_content"):
-            out["reasoning_content"] = m["reasoning_content"]
+        reasoning = past_reasoning.of_message(m, past) if role == "assistant" else ""
+        if reasoning:
+            out["reasoning_content"] = reasoning
         if m.get("tool_calls"):
             calls = []
             for c in _object_list(m["tool_calls"], "tool_calls"):
@@ -807,8 +811,10 @@ def pin_billing_stamp(system: str) -> str:
     return "".join(s)
 
 
-def anthropic_to_messages(req: dict, think_unasked: bool = True) -> tuple[list[dict], list[dict] | None, dict]:
-    """Anthropic Messages -> (template messages, template tools, template kwargs).  `think_unasked`: a request
+def anthropic_to_messages(req: dict, think_unasked: bool = True,
+                          past: past_reasoning.Past | None = None) -> tuple[list[dict], list[dict] | None, dict]:
+    """Anthropic Messages -> (template messages, template tools, template kwargs).  `past`: as openai_to_messages'.
+    `think_unasked`: a request
     without "thinking", an effort or a budget gets the template's default (it thinks), as through 0.1.31; False
     renders it without thinking (#278, the config's "anthropic_thinking": "on_request")."""
     messages = []
@@ -825,7 +831,7 @@ def anthropic_to_messages(req: dict, think_unasked: bool = True) -> tuple[list[d
                 isinstance(b, dict) and b.get("type") == "tool_result" for b in content):
             messages.append({"role": "user", "content": _parts_of(content)})
             continue
-        text, reasoning, calls, parts = [], [], [], []
+        text, reasoning, calls, parts, unread = [], [], [], [], []
         for j, block in enumerate(content or []):
             kind = block.get("type")
             if kind == "text":
@@ -835,6 +841,8 @@ def anthropic_to_messages(req: dict, think_unasked: bool = True) -> tuple[list[d
                 parts.append(block)
             elif kind == "thinking":
                 reasoning.append(block.get("thinking", ""))
+            elif kind == "redacted_thinking":
+                unread.append(kind)
             elif kind == "tool_use":
                 call = {"function": {"name": block.get("name"), "arguments": tool_arguments(block.get("input"))}}
                 if block.get("id") is not None:
@@ -848,6 +856,8 @@ def anthropic_to_messages(req: dict, think_unasked: bool = True) -> tuple[list[d
                 if block.get("tool_use_id") is not None:
                     result["tool_call_id"] = block["tool_use_id"]
                 messages.append(result)
+        if not any(reasoning):
+            past_reasoning.nothing_in(unread, past)
         if text or calls or reasoning or parts:
             # an image sent beside tool results stays in this turn instead of being dropped
             out = {"role": m["role"], "content": _parts_of(parts) if _has_image(parts) else "".join(text)}

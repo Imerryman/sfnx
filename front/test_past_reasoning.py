@@ -1,0 +1,184 @@
+"""front/test_past_reasoning.py - an earlier reply's reasoning on its way back into the prompt: every name a client gives it, for every model
+this server knows and both writers of DeepSeek's prompt, over real requests (mock engine, no GPU).
+
+    python -m pytest -q front/test_past_reasoning.py
+"""
+from __future__ import annotations
+
+import base64
+import contextlib
+import functools
+import io
+import json
+import unittest
+import urllib.error
+import urllib.request
+from pathlib import Path
+from unittest import mock
+
+from front.frontend import ChatTemplate
+from front.past_reasoning import client_name
+from front.server import ByteTokenizer, MockEngine, Service, load_tokenizer, serve
+
+ROOT = Path(__file__).resolve().parents[1]
+PACK = ROOT / "data/tokenizer-ds41"
+TEMPLATES = {"deepseek": PACK, "deepseek, written": PACK, "flash-next": ROOT / "front", "35b": ROOT / "data/tokenizer-35b",
+             "nano": ROOT / "data/tokenizer-nano"}
+FN = {"name": "f", "description": "It.", "parameters": {"type": "object", "properties": {"a": {"type": "integer"}}}}
+CHAT, MESSAGES, RESPONSES = "/v1/chat/completions", "/v1/messages", "/v1/responses"
+TOOLS = {CHAT: [{"type": "function", "function": FN}], RESPONSES: [{"type": "function", **FN}],
+         MESSAGES: [{"name": "f", "description": "It.", "input_schema": FN["parameters"]}]}
+ASKED = {"role": "user", "content": "asked"}
+CALLS = [{"id": "c1", "type": "function", "function": {"name": "f", "arguments": '{"a": 1}'}}]
+RESULT = {"role": "tool", "tool_call_id": "c1", "content": "done"}
+
+
+@functools.cache
+def tokenizer(model):
+    return load_tokenizer(PACK) if model.startswith("deepseek") else ByteTokenizer()
+
+
+class Front:
+    """One model's front end on a port: what a request puts into the prompt, and what the server says about it."""
+
+    def __init__(self, model):
+        tok = tokenizer(model)
+        self.engine = MockEngine(tok, "ok", end_token="<｜end▁of▁sentence｜>" if model.startswith("deepseek") else "<|im_end|>")
+        with mock.patch.dict("os.environ", FNX_DS41_PROMPT_KEPT="1" if model == "deepseek, written" else "0"):
+            self.svc = Service(self.engine, tok, ChatTemplate(TEMPLATES[model] / "chat_template.jinja"))
+        self.httpd = serve(self.svc, port=0)
+
+    def post(self, path, body, agent="tester/1.0"):
+        """-> (status, the reply's body, what the server said)"""
+        body = {"model": "m", "max_output_tokens" if path == RESPONSES else "max_tokens": 50, **body}
+        req = urllib.request.Request(f"http://127.0.0.1:{self.httpd.server_address[1]}{path}", json.dumps(body).encode(),
+                                     {"Content-Type": "application/json", "User-Agent": agent})
+        self.engine.last_prompt, said = [], io.StringIO()
+        with contextlib.redirect_stdout(said):
+            try:
+                with urllib.request.urlopen(req, timeout=60) as r:
+                    status, raw = r.status, r.read()
+            except urllib.error.HTTPError as e:
+                with e:
+                    status, raw = e.code, e.read()
+        return status, raw.decode(), said.getvalue()
+
+    def prompt(self, path, turns, tools=True, **more):
+        """The ids of the prompt these messages (or input items) make."""
+        status, raw, _ = self.post(path, {"input" if path == RESPONSES else "messages": turns,
+                                          **({"tools": TOOLS[path]} if tools else {}), **more})
+        if status != 200:
+            raise AssertionError(f"HTTP {status}: {raw}")
+        return self.engine.last_prompt
+
+    def text(self, *a, **k):
+        return self.engine.tok.decode(self.prompt(*a, **k))
+
+
+class EveryModel(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.fronts = {model: Front(model) for model in TEMPLATES}
+
+    @classmethod
+    def tearDownClass(cls):
+        for f in cls.fronts.values():
+            f.httpd.shutdown()
+            f.httpd.server_close()
+
+    def each(self):
+        for model, front in self.fronts.items():
+            with self.subTest(model=model):
+                yield front
+
+
+class Names(EveryModel):
+    """A client that names the field itself, or brings a conversation begun at another server, loses nothing."""
+
+    def chat(self, front, **fields):
+        return front.prompt(CHAT, [ASKED, {"role": "assistant", "content": "Said.", "tool_calls": CALLS, **fields}, RESULT])
+
+    def test_every_name_gives_the_prompt_reasoning_content_gives(self):
+        text = "WHY one, WHY two"
+        forms = [{"reasoning": text}, {"reasoning_text": text}, {"thinking": text},
+                 {"reasoning_details": [{"type": "reasoning.text", "text": "WHY one, ", "index": 0}, {"type": "reasoning.text", "text": "WHY two", "signature": "x"}]},
+                 {"reasoning_details": [{"type": "reasoning.encrypted", "data": "gAAA"}, {"type": "reasoning.text", "text": text}]},
+                 {"thinking_blocks": [{"type": "thinking", "thinking": text, "signature": "x"}]},
+                 {"reasoning_content": [{"type": "text", "text": "WHY one, "}, {"type": "text", "text": "WHY two"}]},
+                 {"content": [{"type": "thinking", "thinking": text}, {"type": "text", "text": "Said."}]},
+                 {"content": [{"type": "thinking", "thinking": [{"type": "text", "text": text}]}, {"type": "text", "text": "Said."}]},
+                 {"content": [{"type": "reasoning", "text": text}, {"type": "text", "text": "Said."}]}]
+        for front in self.each():
+            want = self.chat(front, reasoning_content=text)
+            self.assertEqual(front.engine.tok.decode(want).count("WHY"), 2)
+            for fields in forms:
+                with self.subTest(fields=fields):
+                    self.assertEqual(self.chat(front, **fields), want)
+
+    def test_the_first_with_text_is_it_and_an_empty_one_hides_none(self):
+        for front in self.each():
+            want = self.chat(front, reasoning_content="WHY")
+            for fields in ({"reasoning_content": "", "reasoning": "WHY"}, {"reasoning_content": None, "reasoning_details": [{"type": "reasoning.text", "text": "WHY"}]},
+                           {"reasoning_content": "WHY", "reasoning": "WHY", "reasoning_details": [{"type": "reasoning.text", "text": "WHY"}]}):
+                with self.subTest(fields=fields):
+                    self.assertEqual(self.chat(front, **fields), want)
+
+    def test_only_a_reply_has_reasoning(self):
+        for front in self.each():
+            self.assertEqual(front.prompt(CHAT, [{**ASKED, "reasoning": "WHY"}]), front.prompt(CHAT, [ASKED]))
+
+    def test_a_reasoning_item_whose_content_is_a_string(self):
+        call = {"type": "function_call", "call_id": "c1", "name": "f", "arguments": '{"a": 1}'}
+        out = {"type": "function_call_output", "call_id": "c1", "output": "done"}
+        for front in self.each():
+            want = front.prompt(RESPONSES, [ASKED, {"type": "reasoning", "content": [{"type": "reasoning_text", "text": "WHY"}]}, call, out])
+            self.assertIn("WHY", front.engine.tok.decode(want))
+            self.assertEqual(front.prompt(RESPONSES, [ASKED, {"type": "reasoning", "summary": [], "content": "WHY"}, call, out]), want)
+
+
+class Unread(EveryModel):
+    """What holds no text is left out, and said: once a form and client, how many, and never a word of it."""
+
+    CASES = (
+        (CHAT, "reasoning_details reasoning.encrypted", [ASKED, {"role": "assistant", "content": "Said.", "reasoning_details": [{"type": "reasoning.encrypted", "data": "SECRET"}]}, ASKED]),
+        (CHAT, "reasoning_details reasoning.summary", [ASKED, {"role": "assistant", "content": "Said.", "reasoning_details": [{"type": "reasoning.summary", "summary": "SECRET"}]}, ASKED]),
+        (CHAT, "thinking_blocks redacted_thinking", [ASKED, {"role": "assistant", "content": "Said.", "thinking_blocks": [{"type": "redacted_thinking", "data": "SECRET"}]}, ASKED]),
+        (CHAT, "reasoning as dict", [ASKED, {"role": "assistant", "content": "Said.", "reasoning": {"SECRET": 1}}, ASKED]),
+        (MESSAGES, "redacted_thinking", [ASKED, {"role": "assistant", "content": [{"type": "redacted_thinking", "data": "SECRET"}, {"type": "text", "text": "Said."}]}, ASKED]),
+        (RESPONSES, "encrypted_content of another server", [ASKED, {"type": "reasoning", "summary": [], "encrypted_content": "SECRET"}, {"role": "assistant", "content": "Said."}, ASKED]),
+        (RESPONSES, "a summary alone", [ASKED, {"type": "reasoning", "summary": [{"type": "summary_text", "text": "SECRET"}]}, {"role": "assistant", "content": "Said."}, ASKED]))
+
+    def said(self, front, path, turns, agent):
+        status, raw, said = front.post(path, {"input" if path == RESPONSES else "messages": turns}, agent)
+        self.assertEqual(status, 200, raw)
+        self.assertNotIn("SECRET", said + front.engine.tok.decode(front.engine.last_prompt))
+        return [line for line in said.splitlines() if "cannot read" in line]
+
+    def test_each_form_is_said_once_a_client(self):
+        for front in self.each():
+            for path, form, turns in self.CASES:
+                with self.subTest(form=form):
+                    line, = self.said(front, path, turns, "one/1.0 (its machine)")
+                    self.assertIn(f"1 earlier reply came back with reasoning this server cannot read ({form}; 127.0.0.1 one/1.0)", line)
+                    self.assertEqual(self.said(front, path, turns, "one/1.0 (its machine)"), [])
+                    self.assertIn("2 earlier replies", self.said(front, path, turns + turns[1:], "another/2")[0])
+
+    def test_nothing_is_said_of_a_reply_whose_reasoning_was_read(self):
+        ours = "strata.r1:" + base64.b64encode(b'{"text": "WHY"}').decode()
+        for front in self.each():
+            for path, turns in ((CHAT, [ASKED, {"role": "assistant", "content": "Said.", "reasoning": "WHY", "reasoning_details": [{"type": "reasoning.encrypted", "data": "x"}]}, ASKED]),
+                                (CHAT, [ASKED, {"role": "assistant", "content": "Said."}, ASKED]),
+                                (MESSAGES, [ASKED, {"role": "assistant", "content": [{"type": "redacted_thinking", "data": "x"}, {"type": "thinking", "thinking": "WHY"}, {"type": "text", "text": "Said."}]}, ASKED]),
+                                (RESPONSES, [ASKED, {"type": "reasoning", "summary": [], "encrypted_content": ours}, {"role": "assistant", "content": "Said."}, ASKED])):
+                with self.subTest(path=path, turns=turns):
+                    self.assertEqual(self.said(front, path, turns, "quiet/1"), [])
+
+    def test_a_clients_name_is_its_address_and_program(self):
+        for agent, name in ((None, "10.0.0.2"), ("", "10.0.0.2"), ("pi/1.4.0", "10.0.0.2 pi/1.4.0"), ("claude-cli/2.1.354 (external, cli)", "10.0.0.2 claude-cli/2.1.354"),
+                            ("\x1b[31mred", "10.0.0.2"), ("x" * 90, "10.0.0.2 " + "x" * 40)):
+            with self.subTest(agent=agent):
+                self.assertEqual(client_name("10.0.0.2", agent), name)
+
+
+if __name__ == "__main__":
+    unittest.main()

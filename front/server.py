@@ -65,6 +65,7 @@ from front.frontend import (LATE_NOTE, ChatTemplate, Event, OutputParser, anthro
 
 
 from front.bounded_text import BoundedText, LateText  # noqa: E402
+from front.past_reasoning import Past, client_name  # noqa: E402
 from front.engine_limits import (CTX_SLACK, ENGINE_IDS, EOS_IDS, PARALLEL_MAX, PENALTY_LAST_N_DEFAULT,  # noqa: E402
                                  PENALTY_LAST_N_MAX, SEED_MAX, TOP_K_MAX)
 
@@ -2428,6 +2429,7 @@ class Service:
         self.shared = {}                              # the web app's Chat settings for every client (POST /settings)
         self.shared_path = None                       # where they are kept between starts (next to the config)
         self.config_effort = None                     # #1641: the config's "reasoning_effort": the level for requests with none
+        self.past_said = set()                        # note_past: (form, client) already said
         self.fifo = threading.Lock()
 
         self.embeddings = threading.local()           # the current request's image embeddings file (GENI)
@@ -2916,12 +2918,22 @@ class Service:
         if self.prompts is not None:
             self.prompts.forget(ids)
 
-    def prepare(self, messages, tools, kwargs, max_new=None, force=None, cancel=None):
+    def note_past(self, past: Past) -> None:
+        """The forms of earlier reasoning that hold no text to read, said once a form and client: kinds and counts."""
+        for form, n in past.unread.items():
+            if (form, past.client) not in self.past_said:
+                self.past_said.add((form, past.client))
+                print(f"[sfnx] {n} earlier repl{'y' if n == 1 else 'ies'} came back with reasoning this server cannot read ({form}; "
+                      f"{past.client}): left out of the prompt (said once a form and client)", flush=True)
+
+    def prepare(self, messages, tools, kwargs, max_new=None, force=None, cancel=None, past=None):
         """-> (ids, thinking, max_new). An unset or non-positive max_new (some clients send -1) means "unlimited":
         the rest of the context.  `force` (forced_call): without thinking the reply starts with it, so it ends the
         prompt; with thinking, Service.run writes it once the thinking is over."""
         # `cancel` (#1999): set when the client hangs up; the downloads, the wait for the turn and the encodes stop
         # between pictures and raise ClientGone
+        if past is not None:
+            self.note_past(past)
         fetched = self._note_unreadable_tool_images(messages, cancel)
         ids = encoded_ids = self.encode_prompt(messages, tools, kwargs)
         if force and not self.thinks(kwargs):
@@ -4395,10 +4407,14 @@ def make_handler(svc: Service):
             finally:
                 items.close()
 
+        def _past(self) -> Past:
+            return Past(client_name(self.client_address[0], self.headers.get("User-Agent")))
+
         def _openai(self, req):
             req = svc.with_shared(req, "openai")
 
-            messages, tools, kw = openai_to_messages(req)
+            past = self._past()
+            messages, tools, kw = openai_to_messages(req, past)
             self._no_local_images(messages)
             if tool_choice_of(req.get("tool_choice"))[0] == "none":   # as the Responses route: no tools are offered
                 tools = None
@@ -4414,7 +4430,7 @@ def make_handler(svc: Service):
             check_request_sampling(req)                       # ... and a sampling field of the wrong type
             cancel = threading.Event()
             self._watch_client(cancel)                       # #430 #431 (#1999: before prepare, which can take long)
-            ids, thinking, max_new = svc.prepare(messages, tools, kw, max_new, force=force, cancel=cancel)
+            ids, thinking, max_new = svc.prepare(messages, tools, kw, max_new, force=force, cancel=cancel, past=past)
             _debug_req("openai", req, messages, tools, max_new, thinking, len(ids))
             chunks = openai_chunks(svc, req, ids, thinking, tools, max_new, cancel, force=force)
             if validator is not None:
@@ -4543,7 +4559,8 @@ def make_handler(svc: Service):
 
         def _responses_prepare(self, req, cancel=None):
             responses_api.check_request(req)
-            messages = responses_api.input_messages(req)
+            past = self._past()
+            messages = responses_api.input_messages(req, past)
             tools, names, skipped = responses_api.request_tools(req)
             kw = responses_api.template_kwargs(req, {"reasoning_effort": svc.effort_default()})
             try:
@@ -4580,7 +4597,7 @@ def make_handler(svc: Service):
             svc.load()
             try:
                 ids, thinking, max_new = svc.prepare(messages, tools, kw, req.get("max_output_tokens") or 0,
-                                                     cancel=cancel)
+                                                     cancel=cancel, past=past)
             except ValueError as e:                          # too long for the context, an image without vision
                 raise ResponsesError(str(e), "input", "context_length_exceeded" if "context" in str(e) else None) \
                     from None
@@ -4604,7 +4621,8 @@ def make_handler(svc: Service):
         def _anthropic(self, req):
             svc.load()
             req = svc.with_shared(req, "anthropic")
-            messages, tools, kw = anthropic_to_messages(req, svc.anthropic_think_unasked)
+            past = self._past()
+            messages, tools, kw = anthropic_to_messages(req, svc.anthropic_think_unasked, past)
             self._no_local_images(messages)
             if tool_choice_of(req.get("tool_choice"))[0] == "none":   # Anthropic's {"type": "none"}: no tools offered
                 tools = None
@@ -4615,7 +4633,7 @@ def make_handler(svc: Service):
             check_request_sampling(req)                       # ... and a sampling field of the wrong type
             cancel = threading.Event()
             self._watch_client(cancel)                       # #430 #431 (#1999: before prepare, which can take long)
-            ids, thinking, max_new = svc.prepare(messages, tools, kw, max_new, force=force, cancel=cancel)
+            ids, thinking, max_new = svc.prepare(messages, tools, kw, max_new, force=force, cancel=cancel, past=past)
             _debug_req("anthropic", req, messages, tools, max_new, thinking, len(ids))
             events = anthropic_events(svc, req, ids, thinking, tools, max_new, cancel, force=force)
             events = self._capture(events, "anthropic")

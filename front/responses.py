@@ -27,6 +27,7 @@ import json
 import time
 import uuid
 
+from front import past_reasoning
 from front.frontend import Event, _late_system_to_user, _parts_of, effort_kwargs
 from front.structured import StructuredOutputError, jsonschema_modules, prepare_format, validated_json
 
@@ -86,12 +87,13 @@ def _content(content, param):
     return _parts_of(parts)
 
 
-def _reasoning_text(item, param) -> str:
+def _reasoning_text(item, param, past=None) -> str:
     """The thinking a reasoning item carries: its reasoning_text content, else our own encrypted_content.  A summary
-    alone, or another server's encrypted_content, carries none that can go back into the prompt."""
-    texts = [p.get("text") or "" for p in item.get("content") or [] if isinstance(p, dict)
-             and p.get("type") in ("reasoning_text", "text")]
-    if texts:
+    alone, or another server's encrypted_content, carries none that can go back into the prompt: `past` counts it."""
+    content = item.get("content") or []
+    texts = [content] if isinstance(content, str) else [p.get("text") or "" for p in content if isinstance(p, dict)
+                                                        and p.get("type") in ("reasoning_text", "text")]
+    if any(texts):
         return "".join(texts)
     enc = item.get("encrypted_content")
     if isinstance(enc, str) and enc.startswith(ENCRYPTED_PREFIX):
@@ -100,7 +102,8 @@ def _reasoning_text(item, param) -> str:
         except (ValueError, KeyError, TypeError, UnicodeError):
             raise ResponsesError("this reasoning item's encrypted_content is damaged", param + ".encrypted_content",
                                  "invalid_encrypted_content") from None
-    return ""
+    return past_reasoning.nothing_in(["encrypted_content of another server"] if enc else
+                                     ["a summary alone"] if item.get("summary") else [], past)
 
 
 def _arguments(raw, param) -> dict:
@@ -126,8 +129,8 @@ def _tool_output(item, param):
     return out if isinstance(out, str) else _content(out, param + ".output")
 
 
-def input_messages(req: dict) -> list[dict]:
-    """`instructions` + `input` -> the chat template's messages."""
+def input_messages(req: dict, past: past_reasoning.Past | None = None) -> list[dict]:
+    """`instructions` + `input` -> the chat template's messages.  `past`: gets what the earlier replies came back with."""
     messages = []
     instructions = req.get("instructions")
     if instructions not in (None, ""):
@@ -170,7 +173,7 @@ def input_messages(req: dict) -> list[dict]:
                 thinking.clear()
                 messages.append({"role": "system" if role == "developer" else role, "content": content})
         elif kind == "reasoning":
-            text = _reasoning_text(item, param)
+            text = _reasoning_text(item, param, past)
             if text:
                 if open_turn is not None and (open_turn.get("tool_calls") or open_turn["content"]):
                     open_turn = None                 # thinking starts a new model turn
