@@ -48,7 +48,7 @@ struct Toy {
     std::vector<bool> read;                         // the engine's cells it has read with the row that stands there
     std::map<std::vector<int>, std::vector<bool>> saved;   // the same of the states saved, by their tokens
     int after = 0;                                  // draft calls since the last commit
-    size_t room = 0;                                // the positions there are pages for (0: enough)
+    size_t room = 0, held = 0;                      // the positions there are pages for (0: enough), and those taken ahead of a load
     long aheads = 0, kept = 0, dropped = 0, asked = 0;
 
     void make(int v, uint64_t seed, float noise) {
@@ -106,10 +106,16 @@ std::shared_ptr<Engine::SeqState> Engine::save_state(bool kv) {
     toy.saved[history_] = toy.read;
     return s;
 }
+void Engine::ensure_pages(int n_pos) {
+    if ((size_t) n_pos <= toy.held) return;
+    if (on_pool_short) on_pool_short(0, 1);   // (there are none left)
+    if (toy.room && (size_t) n_pos > toy.room) throw Refused("no pages for " + std::to_string(n_pos));
+    toy.held = (size_t) n_pos;
+}
 void Engine::load_state(const SeqState& s) {
     check(s.kv || (s.tokens.size() <= history_.size() && std::equal(s.tokens.begin(), s.tokens.end(), history_.begin())), "a checkpoint of another sequence");
-    if (s.kv && on_pool_short) on_pool_short(0, 1);   // (no pages for it)
-    if (s.kv && toy.room && s.tokens.size() > toy.room) throw Refused("no pages for " + std::to_string(s.tokens.size()));
+    if (s.kv) ensure_pages((int) s.tokens.size());
+    toy.held = 0;
     history_ = s.tokens, pos_ = (int) history_.size();
     toy.read = toy.saved.at(history_);
 }
@@ -443,6 +449,15 @@ void first_message() {
         }
         toy.room = 0;
     }
+    // the lane's own is not copied for one that finds no room: the budget takes the checkpoint this read adds, and nothing more
+    anew();
+    read(second(4, 5500)), read(chat(6, 400));
+    parked.erase(std::find_if(parked.begin(), parked.end(), [](const CachedConv& c) { return c.first; }));
+    find(second(4, 5500))->used = 7;
+    cache->budget = s.cache_stats().bytes + 1;
+    toy.room = 3500;
+    check(read(second(5, 3200)) == MESSAGE && find(second(4, 5500)) != parked.end(), "the one that found no room was put out by a copy made for nothing");
+    toy.room = 0;
     // a long system message has checkpoints inside it, which are the first conversation's too: three states are held then, not four
     anew();
     check(read(chat(1, 3, 5000)) == 0 && parked.size() == 1 && parked[0].ckpts.size() == 1, "a long system message with a checkpoint inside");
