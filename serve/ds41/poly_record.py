@@ -6,6 +6,8 @@
     poly_record.py in DIR                  inside: DIR/live.jsonl, what every busy slot has read and written, once a second; DIR/requests.jsonl, every finished request as
                                            the server has it, once; DIR/texts.jsonl, its prompt, thinking and answer (the server forgets all but the last 100);
                                            DIR/log.jsonl, each new line of the engine's and the server's logs with the time it came
+    poly_record.py cards OUT CONTAINER     on the box, started by the first: OUT/rec/cards.jsonl, every 10 s a V100's index, why its clock is held back (NVML's bits; 0: nothing), how much
+                                           of the time its memory was used, link generation and width, memory clock, and MB/s it received and sent over PCIe
     poly_record.py settings OUT POLYDIR    on the box: OUT/rec/settings.json, what the run was made with: POLY_COMMIT (from the caller: a build does not say), programs, model files
                                            with their sizes, settings, sampling, client, exercises, cards, driver
 
@@ -47,19 +49,36 @@ def inside(d):
             new = new[:new.rfind(b"\n") + 1]
             if not new: continue
             state[f.name] = at + len(new)
-            for l in new.decode(errors="replace").splitlines():   # the server's running count is in live.jsonl
-                if not re.match(r"\[sfnx\] (thinking|answering|reading the prompt): ", l): put("log", dict(t=None if late else round(t, 2), of=f.name.split(".")[-2], l=l))
+            for l in new.decode(errors="replace").splitlines():   # the server's running count is in live.jsonl, FNX_BATCH_TRACE's line a window stays in the engine's log
+                if not re.match(r"\[sfnx\] (thinking|answering|reading the prompt): |batch plan:", l): put("log", dict(t=None if late else round(t, 2), of=f.name.split(".")[-2], l=l))
             (d / "at.json").write_text(json.dumps(state))
         n += 1; late = False
         time.sleep(max(.05, 1 - (time.time() - t)))
 
 
+def running(name): return subprocess.run(["docker", "inspect", "-f", "{{.State.Running}}", name], capture_output=True, text=True).stdout.strip() == "true"
+
+
+def cards(out, name):
+    ask = lambda *a: subprocess.run(["nvidia-smi", *a], capture_output=True, text=True, timeout=30).stdout.splitlines()
+    with open(out / "rec/cards.jsonl", "a") as f:
+        while running(name):
+            t = time.time()
+            try:
+                link = {l.split()[0]: list(map(int, l.split()[1:3])) for l in ask("dmon", "-s", "t", "-c", "1") if re.match(r"\s*\d+\s+\d+\s+\d+\s*$", l)}
+                rows = [l.split(", ") for l in ask("--query-gpu=index,name,clocks_event_reasons.active,utilization.memory,pcie.link.gen.gpucurrent,pcie.link.width.current,clocks.mem", "--format=csv,noheader,nounits")]
+                print(json.dumps(dict(t=round(t, 1), cards=[[int(r[0]), int(r[2], 16), *map(int, r[3:]), *link.get(r[0], [None, None])] for r in rows if "V100" in r[1]])), file=f, flush=True)
+            except (subprocess.TimeoutExpired, ValueError, IndexError): pass   # (this reading is missing)
+            time.sleep(max(1, 10 - (time.time() - t)))
+
+
 def host(out, name):
     rec = out / "rec"; rec.mkdir(exist_ok=True)
-    up = lambda: subprocess.run(["docker", "inspect", "-f", "{{.State.Running}}", name], capture_output=True, text=True).stdout.strip() == "true"
+    up = lambda: running(name)
     for _ in range(60):
         if up(): break
         time.sleep(1)
+    subprocess.Popen([sys.executable, __file__, "cards", str(out), name], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
     (rec / "poly_record.py").write_text(Path(__file__).read_text())
     subprocess.run(["docker", "exec", "-d", name, "nice", "-n", "5", "taskset", "-c", "35,71", "python3", "/out/rec/poly_record.py", "in", "/out/rec"], check=True)
     groups = dict(pool0=range(0, 17), pool1=range(18, 35), spare0=(17, 53), tests=(35, 71), siblings0=range(36, 53), siblings1=range(54, 71))
@@ -123,5 +142,6 @@ def settings(out, poly):
 
 if __name__ == "__main__":
     if sys.argv[1] == "in": inside(Path(sys.argv[2]))
+    elif sys.argv[1] == "cards": cards(Path(sys.argv[2]).resolve(), sys.argv[3])
     elif sys.argv[1] == "settings": settings(Path(sys.argv[2]).resolve(), Path(sys.argv[3]).resolve())
     else: host(Path(sys.argv[2]).resolve(), sys.argv[3])
