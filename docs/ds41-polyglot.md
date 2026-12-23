@@ -3,7 +3,78 @@
 The 225 exercises of Aider's Polyglot benchmark, played against a served engine by `serve/ds41/polyglot_worker.py` (see [ds41-bench.md](ds41-bench.md)), with everything written
 down that says where the time went.
 
-RESULTS_COME_HERE
+## Results
+
+**DeepSeek V4.1 Flash at effort high is level with Qwen Flash-Next: 189 of the 225 exercises within two tries (84.0%) against 190 (84.4%).** Every comparison is made exercise by exercise;
+the ranges are 95% intervals.
+
+| | DeepSeek, high, 2026-12-23 | Qwen, medium, November | Difference |
+|---|---|---|---|
+| All 225: within two tries | **189 (84.0%)** | **190 (84.4%)** | -0.4 points (-5 to +4) |
+| All 225: first try | 104 (46.2%) | 90 (40.0%) | +6.2 (-1 to +13) |
+| 199 without C++: within two | **166 (83.4%)** | **170 (85.4%)** | -2.0 (-7 to +3) |
+| 199 without C++: first try | 87 (43.7%) | 85 (42.7%) | +1.0 (-6 to +8) |
+| 26 in C++: within two | 23 | 20 | +11.5 (-8 to +31) |
+| 26 in C++: first try | 17 | 5 | +46 (+27 to +65) |
+
+The 199 are the fair comparison: in C++ the November run had Aider's faulty lint step on (below). Qwen's own run of 2026-12-23, at effort high, with the same client and without that step, will stand here.
+
+**DeepSeek is behind in Java** (31 against 39 of 47, p 0.04) and level or ahead elsewhere (JavaScript 46 against 42 of 49, C++ 23 against 20 of 26; Go, Python and Rust within one). Six of its 16 misses in
+Java failed on nothing but the wording of an exception: everything else passed, and the wanted text stood neither in the task nor in the output of the first try, because the test shows it only once
+the right kind of exception is thrown. DeepSeek tends to return an empty result first. Of Qwen's 8 misses there, one is like that.
+
+**One exercise had one try only:** the compiler's output for `cpp/kindergarten-garden` was 420,000 tokens long and fits no context here. The server refused the request; the exercise counts as wrong.
+
+### Where the time goes
+
+| Of the streams' time | Share | Speed of one stream | Drafts kept a window |
+|---|---|---|---|
+| thinking | 86% | 36 tokens/s | 1.4 |
+| reading, until the first word | 8% | 418 tokens/s | |
+| answers | 6% | 65 tokens/s | 3.8 |
+
+An exercise takes 8,250 tokens (Qwen's took 3,250), nine tenths of them thinking; the longest tenth of the exercises takes a third of the time. While both streams wrote, the first stage computed 64% of
+the time and waited for the CPU's experts 25%; the second waited for the first 56%. The CPU pool was busy half of the time, with 90 cold experts a window.
+
+**How much it thinks before its first answer, and what comes of it:**
+
+| Tokens of thinking | Exercises | Right at once | Right within two | Share of all tokens |
+|---|---|---|---|---|
+| under 2,000 | 72 | 30 | 64 | 13% |
+| 2,000 to 4,000 | 45 | 21 | 37 | 10% |
+| 4,000 to 8,000 | 54 | 22 | 46 | 27% |
+| 8,000 to 16,000 | 35 | 20 | 27 | 25% |
+| over 16,000 | 19 | 11 | 15 | 25% |
+
+Long thinking is not lost: those who think long are right at once at least as often. Where the server had to end it (24,576 tokens, 14 exercises, 22% of all tokens), 7 of 14 came out right.
+
+### The ten slowest exercises
+
+All ten are slow for one reason: they thought up to the limit. Four of them came out right in the end.
+
+| Exercise | | Minutes | Tokens |
+|---|---|---|---|
+| go/robot-simulator | wrong | 23 | 44,257 |
+| go/hexadecimal | wrong | 17 | 35,005 |
+| rust/alphametics | wrong | 16 | 34,211 |
+| java/variable-length-quantity | wrong, two edits did not fit | 15 | 33,587 |
+| go/counter | right | 14 | 25,510 |
+| rust/scale-generator | wrong | 14 | 27,912 |
+| javascript/grep | right, second try | 14 | 27,283 |
+| java/bowling | wrong | 13 | 27,460 |
+| java/book-store | right | 13 | 25,212 |
+| rust/decimal | right | 13 | 27,494 |
+
+### What is worth optimizing for this kind of work
+
+1. **Drafts while it thinks.** If thinking could be drafted as well as answers are, the same work would take about 40% less time. Nothing else comes near.
+2. **The first stage's wait for the CPU** (25% of its time). More experts on the cards, as with eight of them, shorten it.
+3. **The cut between the stages:** the second stage idles for more than half of the time.
+4. **A lower limit for the thinking is not worth it.** 16,384 tokens would save 8% of all tokens and touch 27 of 380 requests, 8,192 a quarter and 63. Whether the exercises would still come out right is not known;
+   those above 16,000 are right about as often as the others (15 of 19 against 174 of 206).
+5. **Reading** is 8%, and it is short prompts that cost it.
+
+The figures behind this: [ds41-polyglot/](ds41-polyglot/), with the generated report (`ds41.report.md`) and the C++ exercise that was played with the lint step (`ds41-lint`).
 
 ## How the runs were made
 
@@ -64,4 +135,4 @@ it can be more than `wall_s`), `tests_s` (null in DeepSeek's first part), `else_
 stretch in `compute`, `wait_cpu`, `draft`, `wait_other_stage`, `idle`; `pool_busy_pct`; `windows`; `pass_ms` of each stage; `cold_a_window` (experts asked of the CPU a window), `moves` (experts moved);
 `cards`: each card's highest temperature, mean power, use and clock, and memory; `ram_available_mib`; `cpu_busy`: share of the pool's cores, their siblings, the spare ones and the tests' two.
 
-**`RUN.settings.json`**: build, commit and programs' checksums, model files with sizes, every setting, sampling, client, exercise order, cards and driver.
+`RUN.intervals.jsonl` lies here compressed. **`RUN.settings.json`**: build, commit and programs' checksums, model files with sizes, every setting, sampling, client, exercise order, cards and driver.

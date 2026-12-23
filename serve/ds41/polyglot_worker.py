@@ -42,7 +42,8 @@ replies = {}   # exercise: OTHER's replies, in order
 if GO_ON:
     order = [ex for ex in order if ex not in NOBODY and (r := result(ex, GO_ON)) and not any(r["tests_outcomes"])]
     for l in open(W / f"{GO_ON}.replies.jsonl"): r = json.loads(l); replies.setdefault(r["ex"], []).append(r)
-    if lost := [ex for ex in order if ex not in replies]: sys.exit(f"polyglot: no recorded replies for {lost}")
+    if lost := [ex for ex in order if ex not in replies]:   # (a request that was refused has no reply: a compiler's output of 420,000 tokens fits no context, now as little as then)
+        print(f"polyglot: not gone on with, their record is not complete: {lost}", flush=True); order = [ex for ex in order if ex not in lost]
 models.register_litellm_models([benchmark.importlib_resources.files("aider.resources").joinpath("model-metadata.json")])
 models.register_models([str(W / "model-settings.yml")])
 sendchat.RETRY_TIMEOUT = base_coder.RETRY_TIMEOUT = models.RETRY_TIMEOUT = 24 * 60 * 60

@@ -71,6 +71,9 @@ else, and has one of the two cores the CPU pool leaves free; two test runs at mo
   keeps a quarter of that for the answer. Look at a real request (`/api/requests` on the server) once before a run counts.
 - **A broken-off exercise**, by a crash or by giving the cards up, begins again from its first try, counts once and says so (`broken_off` in `RUN.done.jsonl`). `RUN.open.json`:
   what is open now, and since when.
+- **A third and fourth try** of what a run got wrong, reported beside the score and never in it: `polyglot_replies.py` collects the recorded replies, `POLY_RUNS="ds41-more:high::ds41"` lets aider play
+  its first two tries again with them and asks the server from the third on, and `polyglot_four.py` says what came of it. `ds41-kept:high::ds41+thoughts`: the same with the thinking of the earlier
+  replies sent along, which aider never does; that needs a front end that lets `drop_thinking` through (#52). Tried against a stand-in: every conversation goes on word for word where it stood.
 - **Several runs on one load:** `POLY_RUNS="qwen-high:high: qwen-medium:medium:80"`, each a name, an effort and, if not all, how many of the order. Qwen: `polyglot_qwen.sh`.
 - `polyglot_read.py RUN NAME=DIR` compares the exercises done so far with other runs of the same ones; `--table NAME=DIR ...` sets any number beside each other.
 - **More streams do not make it faster on six cards:** two exercises at a time write about 60 tokens a second together, four and six no more.
