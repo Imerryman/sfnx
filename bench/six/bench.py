@@ -21,6 +21,7 @@ after another in one hold of the cards. An entry of the order may name its own t
   tool    a command of the tree in the server's place ("bin/fnx_run MODEL ahead ref/code1.bin 64 600"; MODEL, DRAFT and
           VOCAB are filled in): it runs to its end, its words the result; nodraft: the last stage without the draft layer; draft: its files, in the tree
           (fnx_run logits has none)
+  ends    the exit codes a tool's processes should have where they are not 0 ({"last": 1})
 Each layout of the order is a fresh load, so a layout named twice is a repeat; ABBA orders cancel a drift. Everything
 goes to /out: results.jsonl (one test a line), tokens.jsonl (what each request answered), the processes' logs.
 """
@@ -272,7 +273,7 @@ class Engine:
                 said, _ = self.p.communicate(timeout=2)   # again after a timeout: nothing it said is lost
             except subprocess.TimeoutExpired:
                 for name, p in self.procs:   # one that fails before it opens the pair's file is waited for by the other for half an hour
-                    if p.poll():
+                    if p.poll() not in (None, self.spec.get("ends", {}).get(name, 0)):
                         raise RuntimeError(f"{self.label}: the {name} process ended ({p.returncode}): {self.tail(name)}") from None
                 if time.monotonic() - self.t_start > 1200:
                     raise RuntimeError(f"{self.label}: not through in 1200 s: {self.tail('first')}") from None
@@ -667,7 +668,7 @@ def main():
                     put(test, metrics)
                     log(f"{label} {test}: " + " ".join(f"{k}={v}" for k, v in metrics.items()))
                 codes = e.close()
-                if any(codes.values()):
+                if codes != {n: spec.get("ends", {}).get(n, 0) for n in codes}:
                     raise RuntimeError(f"{label}: exit codes {codes}")
                 continue
             ready = [x for x in e.logs["first"].read_text(errors="replace").splitlines() if "loaded in" in x]

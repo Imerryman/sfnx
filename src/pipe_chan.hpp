@@ -9,9 +9,10 @@
 // calls in its order, each numbered from 1; a command that answers (a window's tokens, top_tokens, logits, a draft, an
 // engine made) gets its result record. Each engine the first process makes starts with PK_ENGINE (its settings; the
 // last makes its own engine with them and answers PK_READY) and ends with PK_END, so one pair of processes serves engine
-// after engine (fnx_run's runs). Either process that stops on an error says why in the header and sets the abort word;
-// the other's waits throw with that reason, also when the other process has ended (its pid), and when what they wait for
-// does not come in limit_s: a process can hang without ending. The last's wait for its next command alone has no limit.
+// after engine (fnx_run's runs). Either process that stops on an error says why in the header and sets the abort word:
+// from then on every wait of both throws with that reason, whatever is ready for it. A wait throws as well when the other
+// process has ended (its pid), and when what it waits for does not come in limit_s: a process can hang without ending. The
+// last's wait for its next command alone has no limit.
 #pragma once
 
 #include <fcntl.h>
@@ -322,7 +323,7 @@ public:
     int me() const { return me_; }
 
     // ---- stopping and liveness
-    // this process stops on an error: the reason for the other (the first reason wins)
+    // the pair stops on an error of this process: the reason, for both (the first one wins)
     void fail(const std::string& why) {
         PipeHdr* h = hdr();
         if (!h) return;
@@ -333,18 +334,22 @@ public:
             __atomic_thread_fence(__ATOMIC_RELEASE);
         }
     }
-    // throws when the other process stopped (its reason) or is gone
-    void check_peer() const {
+    // throws when the pair was stopped, by either process: one that goes on after its own fail() (a destructor's) as well
+    void check_stopped() const {
         const PipeHdr* h = hdr();
-        const int32_t a = pipe_ld32(&h->abort);
-        if (a && a != 1 + me_) throw std::runtime_error(std::string("pipeline stage ") + std::to_string(a - 1) + " stopped: " + h->err);
-        const int32_t pid = __atomic_load_n(&h->pid[1 - me_], __ATOMIC_ACQUIRE);
+        if (const int32_t a = pipe_ld32(&h->abort)) throw std::runtime_error(std::string("pipeline stage ") + std::to_string(a - 1) + " stopped: " + h->err);
+    }
+    // and when the other process is gone
+    void check_peer() const {
+        check_stopped();
+        const int32_t pid = __atomic_load_n(&hdr()->pid[1 - me_], __ATOMIC_ACQUIRE);
         if (pid > 0 && pipe_ended(pid))
             throw std::runtime_error("pipeline stage " + std::to_string(1 - me_) + "'s process " + std::to_string(pid) + " is gone");
     }
     // until done(): a spin, then yielding the core for the first 50 ms (a window's answer comes within that: a sleep's
     // wake-up would add ~50 us to every round trip), then 20 us sleeps (an idle process); the other process checked every
-    // ~20 ms; what: for the messages; at most timeout_s (0: limit_s)
+    // ~20 ms; what: for the messages; at most timeout_s (0: limit_s). A pair that was stopped gives nothing, not what is
+    // ready either: a process that hung and runs again must not carry out what was sent before the other gave up on it
     static constexpr double NO_LIMIT = -1.0;
     // longer than anything the other process does between two answers: a few prompt passes (~1 s each), a window's first
     // capture, a state of tens of GB, experts read back from disk. FNX_PIPE_REPLY_S (PipeRemote)
@@ -352,15 +357,20 @@ public:
     std::function<void()> idle;   // called over and over by a wait: the caller's other work (Engine::stage_idle)
     template <typename F> void wait(F done, const char* what, double timeout_s = 0) const {
         if (timeout_s == 0) timeout_s = limit_s;
+        const auto ready = [&] {
+            if (!done()) return false;
+            check_stopped();
+            return true;
+        };
         for (int i = 0; i < 4096; ++i) {
-            if (done()) return;
+            if (ready()) return;
             if (idle) idle();
             __builtin_ia32_pause();
         }
         const auto t0 = std::chrono::steady_clock::now();
         auto last = t0;
         for (;;) {
-            if (done()) return;
+            if (ready()) return;
             if (idle) idle();
             const auto now = std::chrono::steady_clock::now();
             if (now - last > std::chrono::milliseconds(20)) {

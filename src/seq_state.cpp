@@ -16,7 +16,9 @@ Engine::SeqState::~SeqState() {
             PipeMsg m;
             m.put_u64(remote_id);
             remote->post(PK_DROP, m);
-        } catch (const std::exception& e) {   // gone, and nothing to free there; or it hangs, and must not go on with a state nobody asks for
+        } catch (const std::exception& e) {
+            // gone, and nothing to free there; or it hangs, and must not go on with a state nobody asks for: the pair stops, this
+            // process at its next call, or where it looks (check_pair)
             remote->chan.fail(std::string("a saved state could not be dropped: ") + e.what());
         }
     }

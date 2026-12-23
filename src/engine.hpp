@@ -246,6 +246,7 @@ public:
     };
     std::shared_ptr<SeqState> save_state(bool kv);
     void stop_remote();   // served process: acknowledge the last stage's stop before _Exit
+    void check_pair() const;   // two processes: throws when their pair was stopped, or the last stage's is gone (for a caller with nothing to ask)
     // the engine at the state's end: a kv state replaces everything; a checkpoint needs the engine's own K/V to hold
     // the state's tokens already (its history must start with them)
     void load_state(const SeqState& s);

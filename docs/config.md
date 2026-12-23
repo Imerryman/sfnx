@@ -273,7 +273,9 @@ its contract's programs and tests, and refuses every other program by name.
   on both. `FNX_PIPE_WAIT_S` (default 1800) bounds the waits for the other process to load, `FNX_PIPE_REPLY_S` (default
   60) every other one: an answer, a free slot in the links, the other half of a saved state. A process that hangs, or
   that ended without its parent noticing, ends the pair with a message in place of a wait without end; only the last
-  stage waits for its next call as long as it takes. A prompt goes to the last
+  stage waits for its next call as long as it takes. Once either gives up on the other, both are done: each ends at its
+  next wait, whatever is ready for it, so a process that hung and runs again carries out nothing of what it was sent, and
+  a server that decodes nothing looks every 5 s. A prompt goes to the last
   stage a pass at a time; while other lanes decode beside it, each pass is told after the windows of its progress calls,
   which then wait only for what the last stage has left of the pass before (`FNX_PIPE_TELL=0`: before them, and the two
   stages take turns). Unset, a build is the one it always was.

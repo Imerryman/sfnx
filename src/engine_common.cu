@@ -540,6 +540,10 @@ void Engine::stop_remote() {
     remote_->chan.wait([&] { return pipe_ld(&remote_->chan.hdr()->done) >= n; }, "last stage stop", 60);
 }
 
+void Engine::check_pair() const {
+    if (remote_) remote_->chan.check_peer();
+}
+
 void stage_copy(CardBuf& b, const std::vector<std::pair<char*, size_t>>& pieces, char* host, size_t total, bool to_host) {
     if (!b.stage[0]) {
         for (int k = 0; k < 2; ++k) {

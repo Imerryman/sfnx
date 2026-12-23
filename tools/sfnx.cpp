@@ -1129,6 +1129,7 @@ struct Server {
         for (;;) {
             // requests first; the decoding slots' window when none is waiting
             upkeep();
+            if (!any_decoding()) e.check_pair();   // idle: no call finds out that the two processes' pair was stopped
             if (!in.next(line, seq, !any_decoding(), std::chrono::duration_cast<std::chrono::milliseconds>(UPKEEP))) {
                 if (in.closed()) { drain_pipe(); return; }
                 decode_step();
