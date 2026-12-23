@@ -39,8 +39,9 @@ def lab():   # fnx_run MODEL lanes_decode block N RUN...
             if now.get("FNX_DS41_LATE_CARD"):
                 settings(seen)
                 words = " ".join("1 0 1 1 0 0 0 0".split()[:len(os.environ.get("CUDA_VISIBLE_DEVICES", "0,1,2,3,4,5").split(","))])
-                print(f"ds41 fault: window 41: the cards' error words {words}; when the 1 behind it are through {words}", file=sys.stderr, flush=True)
-                ways = ("last_logits", "top_tokens", "draft_block", "commit", "commit_rows", "its commit_rows", "the next one's finish")
+                print(f"ds41 fault: window {now['FNX_DS41_LATE_CARD'].split(',')[1]}: the cards' error words {words}; when the 1 behind it are through {words}", file=sys.stderr, flush=True)
+                print("lanes_decode: a window failed with 0 of its tokens given out", file=sys.stderr, flush=True)
+                ways = ("last_logits", "top_tokens", "draft_block", "commit", "commit_rows", "its commit_rows", "the next one's finish", "launch_rows")
                 print("ds41 fault: asked after it:", "; ".join(w + " refuses" for w in ways), file=sys.stderr, flush=True)
                 print("fnx_run: verify_rows: ds41 P2P sum timed out", file=sys.stderr, flush=True)
                 sys.exit(1)
@@ -51,10 +52,11 @@ def lab():   # fnx_run MODEL lanes_decode block N RUN...
         elif run.startswith("logits="):
             a = run[7:].split(",")
             if len(a) != 4: fail("logits= takes a prompt, a text, a count and an output: " + run)
-            prompt(a[0]), prompt(a[1])
+            prompt(a[0]), a[1].startswith("last:") or prompt(a[1])
             if not pathlib.Path(a[3]).parent.is_dir(): fail("no folder for " + a[3])
             pathlib.Path(a[3]).write_text("a rehearsal\n")
-            print("lanes_decode logits", a[3], flush=True)
+            sizes = [t for t in range(1, 17) for _ in range(5)] if a[2] == "0" else [int(a[2])] * 12
+            print(f"lanes_decode logits {a[3]}: windows" + "".join(f" {t}:{sizes.count(t)}" for t in sorted(set(sizes))), flush=True)
         elif run.startswith("bulk="):
             prompt(run[5:])
             what = {"1": ", rows shed against none", "2": ", whole chunks against whole ones", "3": ", stopped, parked and read on against at once"}.get(now.get("FNX_DS41_BULK_AGAINST"), " against windows")
@@ -68,6 +70,8 @@ def lab():   # fnx_run MODEL lanes_decode block N RUN...
             if leave := now.get("FNX_BDECODE_LEAVE_MIB"): print("lanes_decode: the cards are full,", " / ".join([leave] * 6), "MiB free", flush=True)
             # (tools/fnx_run.cpp's lines in its order: with streams that take turns it has one of its own, and none for the windows that every stream was in)
             groups, limit = min(int(now.get("FNX_PIPE_GROUPS") or 1), len(lanes)), now.get("FNX_DS41_GRAPH_LIMIT")
+            if now.get("FNX_DS41_BULK_ROWS") == "0" and now.get("FNX_DS41_PROMPT_ROWS") == "32": print("ds41 prompt pipeline: full_windows=70 width=32 successors=69 tail=23", file=sys.stderr, flush=True)
+            if ">" in run: print(f"lanes_decode {run}: lane 1's 13584 tokens read in 6000 ms; beside it {9 if now.get('FNX_DS41_BULK_BESIDE') else 0} windows, 30 tokens, 5.0 a second", flush=True)
             each = [t for t in range(max(len(lanes) // groups, 1), min(6 * len(lanes) // groups, 16) + 1)] * 2   # a stream's windows have up to six rows, one of several sixteen at most
             if groups > 1:
                 print(f"lanes_decode {run} ({len(lanes)} lanes, {groups} groups interleaved): prompts read in 1.0 s; every lane in: 50.0 tok/s ({n} tokens in 4000 ms); overall {n * len(lanes)} tokens in "
@@ -84,6 +88,8 @@ def lab():   # fnx_run MODEL lanes_decode block N RUN...
                   f"ring tags begun again {int(bool(now.get('FNX_DS41_RING_TAGS')))} times", flush=True)
             if now.get("FNX_BDECODE_IDS") == "1":
                 for i, p in enumerate(lanes): print(f"lanes_decode ids lane={i}:" + "".join(f" {(sum(map(ord, p)) * 7 + k * 31) % 1000}" for k in range(n)), flush=True)
+            if now.get("FNX_DS41_ADAPT_CHECK") and now.get("FNX_DS41_ADAPT") == "1":
+                print("ds41 adapt: 20 card slices in VRAM and 32 in RAM of 8 of the 8 experts moved, all as in the file", flush=True)
             if now.get("FNX_BDECODE_LEAVE_MIB"): print(f"lanes_decode {run}: 0 buffers and graphs made on the full cards, 1000 before, 16 MiB free after it", flush=True)
     settings(seen)
 

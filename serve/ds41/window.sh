@@ -1,9 +1,10 @@
 # The card time of a decode window (FNX_DS41_WINDOW_FAST, docs/ds41-window.md):
 #   the kernels' own tests and times on the cards, without a model (three minutes);
-#   PARTS=sets, a lab of 21 minutes: today's settings, all of the new ones, and all but one, as one that has to go would leave them. Windows of 1 to 16 rows (a story, Rust, two and
-#   three writers of code), two windows on their way, a prompt of 128,000 tokens, alone and beside a short one, a temperature above 0, rings cleared on the way, no graphs;
-#   PARTS=alone, 16 minutes: one setting at a time; a prompt read in windows of 32 rows, one read in bulk beside a stream, experts that move; every kernel's times in a window,
-#   traced (BENCH/libtracer.so, where there is one); and last a card that begins a window 12 s after the others: the lab has to end there, without a token of that run.
+#   PARTS=sets, a lab of 22 minutes: today's settings, all of the new ones, and all but one, as one that has to go would leave them. Every one of these arms scores a text in windows of
+#   1 to 16 rows. A story, Rust, two and three writers of code, two windows on their way, a prompt of 128,000 tokens, alone and beside a short one, a temperature above 0, rings cleared on
+#   the way, no graphs;
+#   PARTS=alone, 19 minutes: one setting at a time, the text scored with each; a prompt read in windows of 32 rows, one read in bulk beside a stream, experts that move; every kernel's times
+#   in a window, traced (BENCH/libtracer.so, where there is one); and last a card that begins a window 12 s after the others: the lab has to end there, without a token of that window.
 # It ends with 0 only if every test passed and every run came, with the settings, tokens, scores and sizes it was asked for. Where a test fails its setting stays out of the lab, with
 # what needs it, and the end is 1 all the same. So is a lab that ran out of time (HOLD: the seconds there are).
 # ONLY=tests: the first part alone; another lab can ask that before it turns the settings on. SKIP=NAME,NAME (or SKIP=none): no tests, the lab without those settings.
@@ -83,19 +84,19 @@ watched() {
 }
 S="$H/h_story.bin" R="$H/h_rust.bin" P="$H/h_lru.bin,$H/h_rust.bin" L=/bench/long/l_128k.bin
 G="@FNX_PIPE_GROUPS=2 $P @FNX_PIPE_GROUPS=1" Q="$S $R $P" three="$P,$H/h_rust.bin" mixed="$R,$L" warm="@FNX_BDECODE_TEMP=0.6 $P @FNX_BDECODE_TEMP=0"
-scores() { echo "logits=ref/ds41_code2048.bin,ref/ds41_code2048-cont.lgr,11,/out/scores-$1.lgr"; }   # a given text in windows of 11: the 64 best scores of every position
+scores() { echo "logits=ref/ds41_code2048.bin,last:680,0,/out/scores-$1.lgr"; }   # the last 680 tokens of a text in windows of 1, 2 .. 16 rows by turns: the 64 best scores of every place
 rare="@FNX_DS41_RING_TAGS=64 $R @FNX_DS41_RING_TAGS= @FNX_DS41_GRAPH_LIMIT=0 $R @FNX_DS41_GRAPH_LIMIT="   # rings cleared on the way; no graphs
 # (the texts' Engram rows come from the disk the first time: that run of a text is no reference for the time)
-runs="$(arm) $Q"
+runs="$(arm) $Q $(scores today)"
 if [[ $PARTS == sets* ]]; then
-    runs+=" $G $L $(scores today) $warm $(arm $all) $Q $G $L $(scores all) $warm $three $mixed $rare $(arm) $three $mixed $Q"
-    for k in $settings; do runs+=" $(but $k $R $P)"; [[ $k == SCORE_SHARE ]] && has $k && runs+=" $L"; done
+    runs+=" $G $L $warm $(arm $all) $Q $G $L $(scores all) $warm $three $mixed $rare $(arm) $three $mixed $Q"
+    for k in $settings; do runs+=" $(but $k $P $(scores but-$k))"; [[ $k == SCORE_SHARE ]] && has $k && runs+=" $L"; done
     runs+=" $(arm $all) $Q $(arm) $Q"
 fi
 if [[ $PARTS == *alone ]]; then
-    for k in $settings; do runs+=" $(one $k $Q)"; done
+    for k in $settings; do runs+=" $(one $k $Q $(scores one-$k))"; done
     runs+=" $(arm) $Q $(arm $all) $Q $three $(arm) $three"
-    other="@FNX_DS41_BULK_ROWS=0 $H/h_review.bin @FNX_DS41_BULK_ROWS=4096 @FNX_DS41_BULK_BESIDE=8 $R>/bench/long/l_8k.bin @FNX_DS41_BULK_BESIDE="
+    other="@FNX_DS41_BULK_ROWS=0 $H/h_long_py.bin @FNX_DS41_BULK_ROWS=4096 @FNX_DS41_BULK_BESIDE=8 $R>/bench/long/l_13584.bin @FNX_DS41_BULK_BESIDE="
     other+=" @FNX_DS41_ADAPT_CHECK=1 @FNX_DS41_ADAPT=1 $R $P @FNX_DS41_ADAPT=0 @FNX_DS41_ADAPT_CHECK="   # (experts that move: what they are is checked; when they move may differ)
     runs+=" $other $(arm $all) $other"
     if [[ -e /bench/libtracer.so ]]; then   # it records while the gate is there: over the last four runs (what comes after it runs 0.4 to 0.9 ms a window longer)
@@ -112,13 +113,14 @@ LAB_LIMIT=$((${HOLD:-1680} - SECONDS - 40)) watched window 192 $runs ${late:-}; 
 if [[ -z ${late:-} ]]; then [[ $rc == 0 ]] || miss "the lab ended with $rc (124: out of time)"
 else   # the last run has to fail, for its own reason, and to leave nothing
     [[ $rc == 1 ]] && grep -q "fnx_run: .*P2P sum timed out" /out/window.err || miss "a card that is late: the lab ended with $rc, not with 1 and \"P2P sum timed out\""
-    [[ $(sed -n '/^lanes_decode set FNX_DS41_LATE_CARD=/,$p' /out/window.log | grep -c "prompts read in\|ids lane=") == 0 ]] || miss "a card that is late: its run gave tokens"
+    [[ $(sed -n '/^lanes_decode set FNX_DS41_LATE_CARD=/,$p' /out/window.log | grep -c "prompts read in\|ids lane=") == 0 ]] || miss "a card that is late: its run came to an end"
 fi
 [[ -n ${gate:-} ]] && kill $gate 2> /dev/null; gzip -1 /out/trace.*.csv 2> /dev/null
-if [[ $PARTS == sets* ]]; then
-    if [[ -s /out/scores-today.lgr && -s /out/scores-all.lgr ]] && cmp -s /out/scores-today.lgr /out/scores-all.lgr; then say "a given text's scores with all of them on: today's, bit for bit"
-    else miss "a given text's scores with all of them on are not today's, or are not there"; fi
-fi
+same=0
+for f in $(tr ' ' '\n' <<< "$runs" | grep -oE '/out/scores-[^ ]*' | sort -u); do
+    if [[ -s /out/scores-today.lgr ]] && cmp -s /out/scores-today.lgr "$f"; then same=$((same + 1)); else miss "a given text's scores, ${f##*/scores-}: not today's, or not there"; fi
+done
+say "a given text's scores: the same bits in $same arms, today's among them"
 python3 serve/ds41/table.py /out window >> /out/summary.txt
 grep busy /out/window.log | cut -c1-260 >> /out/summary.txt
 python3 serve/ds41/window_check.py /out window 192 $runs >> /out/summary.txt || miss "the settings or the windows of the lab"
