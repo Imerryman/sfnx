@@ -222,7 +222,8 @@ its contract's programs and tests, and refuses every other program by name.
   `src/expert_tier.hpp`); each window's cold experts go to the pool as one entry each with every row that picked them;
   card 0 adds the pool's part before the block's sum, and a block with no cold pick never waits; between windows heat
   admission swaps a hot cold expert in for its block's coldest resident. Prompts read through windows (no prompt path),
-  and there are no per-card host copies. `FNX_CPU_POOL_THREADS` (a part's threads; default its node's cores less one),
+  and there are no per-card host copies. `FNX_CPU_POOL_THREADS` (a part's threads; default its node's cores less one), `FNX_CPU_POOL_SPARE` (so many of its last cores it leaves alone; with
+  twice the other cores for `_THREADS` both threads of each compute),
   `FNX_CPU_POOL_NODES=a,b` (the arena's parts; default every node the process may use), `FNX_CPU_POOL_WAIT_MS` (card 0's
   wait for an answer, default 1000), `FNX_CPU_POOL_CALIB=0` (skip the load-time calibration), `FNX_TIER_ADMIT=0` (no
   swaps), `FNX_TIER_INFLIGHT` (swaps at once and spare slots a card, default 8), `FNX_TIER_MARGIN` / `_PLUS` / `_DECAY`

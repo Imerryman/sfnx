@@ -145,6 +145,7 @@ struct CpuPool::Plan {
 PoolOpts PoolOpts::from_env() {
     PoolOpts o;
     o.threads = (int) env_int("FNX_CPU_POOL_THREADS", o.threads);
+    o.spare = (int) env_int("FNX_CPU_POOL_SPARE", o.spare);
     o.spin_us = (int) env_int("FNX_CPU_POOL_SPIN_US", o.spin_us);
     o.gu_split = (int) env_int("FNX_CPU_POOL_GU_SPLIT", o.gu_split);
     o.dn_rows = (int) env_int("FNX_CPU_POOL_DN_ROWS", o.dn_rows);
@@ -163,6 +164,7 @@ CpuPool::CpuPool(const NumaArena& a, const PoolOpts& o) : a_(a), o_(o), plan_(st
     auto no = [&](const std::string& m) { bad += (bad.empty() ? "" : "; ") + m; };
     if (o.threads < 0 || o.threads > 256) no("threads " + std::to_string(o.threads));
     if (!o.cpus.empty() && (int) o.cpus.size() != P) no(std::to_string(o.cpus.size()) + " CPU lists for " + std::to_string(P) + " parts");
+    if (o.spare < 0) no("spare " + std::to_string(o.spare));
     if (o.spin_us < 0) no("spin_us " + std::to_string(o.spin_us));
     if (o.gu_split != 0 && o.gu_split != 1 && o.gu_split != 2 && o.gu_split != 4) no("gu_split " + std::to_string(o.gu_split) + " (1, 2 or 4)");
     if (o.dn_rows < 0 || o.dn_rows % 8) no("dn_rows " + std::to_string(o.dn_rows) + " (a multiple of 8)");
@@ -196,7 +198,7 @@ CpuPool::CpuPool(const NumaArena& a, const PoolOpts& o) : a_(a), o_(o), plan_(st
                 if (a.node(q) == pt->node) (q < p ? idx : k) += 1;
             k += idx;
             const int nc = (int) cs.size();
-            const int c0 = idx * (nc / k) + std::min(idx, nc % k), c1 = (idx + 1) * (nc / k) + std::min(idx + 1, nc % k);
+            const int c0 = idx * (nc / k) + std::min(idx, nc % k), c1 = std::max(c0 + 1, (idx + 1) * (nc / k) + std::min(idx + 1, nc % k) - o.spare);
             cores = c1 - c0;
             for (size_t lv = 0; lv < 8; ++lv)   // the cores' first CPUs, then their SMT siblings
                 for (int c = c0; c < c1; ++c)
