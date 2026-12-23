@@ -214,6 +214,17 @@ int stops_fail(int& cases) {
         expect(s.at.front() >= size_t(unfinished) || s.at.size() == 1, "one before a stopped read has come as far as it was to");
         expect(!s.root || (std::count(s.at.begin(), s.at.end(), s.root) == 1 && q[s.root] == ds.turn), "a first message parked where it does not end");
         expect(fnx::read_stops(q, at, keep, unfinished, false, ds).at == std::vector<size_t>{n - 1}, "stops without a cache");
+        // FNX_PROMPT_CHECKPOINT: a read in windows stops where it did, one in bulk no longer at the last turn for its own sake
+        auto kept = qwen;
+        kept.at_end = true;
+        const auto same = fnx::read_stops(p, at, keep, 0, true, kept);
+        expect(same.at == want && same.root == root, "windows with the end kept");
+        kept = ds, kept.at_end = true;
+        const auto less = fnx::read_stops(q, at, keep, unfinished, true, kept);
+        auto left = s.at;
+        const size_t turn = fnx::last_turn(q, ds.turn, at, n - 1);
+        if (turn != size_t(keep) && turn != s.root) left.erase(std::remove(left.begin(), left.end(), turn), left.end());
+        expect(less.at == left && less.root == s.root, "a bulk read with the end kept");
     }
     // a system message of 7,500 tokens, its read stopped after 3,750; then a prompt that shares those, whose own ends at 6,500
     const auto p = prompt(ds, 128799, 6500, {10000}, 12000);
@@ -221,6 +232,9 @@ int stops_fail(int& cases) {
     expect(s.at == std::vector<size_t>({10000, 11999}) && !s.root, "a stop inside what a stopped read has yet to make up");
     s = fnx::read_stops(p, 3750, -1, 0, true, ds);
     expect(s.at == std::vector<size_t>({6500, 10000, 11999}) && s.root == 6500, "a first message begun and read on");
+    ds.at_end = true;
+    s = fnx::read_stops(p, 3750, -1, 0, true, ds);
+    expect(s.at == std::vector<size_t>({6500, 11999}) && s.root == 6500, "the same with the end kept");
     return fails;
 }
 }  // namespace

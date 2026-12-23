@@ -484,6 +484,68 @@ void test_idle_prompt_pairs() {
         const int reused = read(prompt(6500, 10000, 12000, 4), 0);
         require(reused == 3750 && prompt_test.parked.back() != 6500, "a stopped read goes on past the stops of another prompt");
     }
+    // FNX_PROMPT_CHECKPOINT: a turn whose reply comes back otherwise than it was written. With the state kept at the last prompt's end it reads on from there,
+    // at once; without, from before the last message, in two pieces.
+    for (bool kept : {false, true}) {
+        constexpr int USER = 128803;
+        kept ? setenv("FNX_PROMPT_CHECKPOINT", "1", 1) : unsetenv("FNX_PROMPT_CHECKPOINT");
+        prompt_test = {};
+        prompt_test.active = prompt_test.in_bulk = true, prompt_test.bulk = 100;
+        Model model("");
+        Engine engine(model, 32768);
+        Session session(engine, 3, 3, {eos}, USER, size_t(1) << 30);
+        ReadHints hints;
+        hints.pair_prompt = true;
+        const auto text = [](std::vector<int> p, int n, int from) {
+            for (int i = 0; i < n; ++i) p.push_back(from + i % 3000);
+            return p;
+        };
+        int stop = 0;
+        const auto read = [&](const std::vector<int>& p) {
+            prompt_test.prompt = p, prompt_test.checkpoints = prompt_test.parked = prompt_test.loaded = prompt_test.bulk_reads = {};
+            GenStats stats;
+            hints.go_on = [&] { return !stop; };
+            session.read(p, stats, [&](int, int) { if (stop) throw Interrupt{}; }, hints);
+            require(stats.saved == int(prompt_test.checkpoints.size()), "the checkpoints a read says it made");
+            return std::pair<int, int>{stats.reused, stats.matched};
+        };
+        const auto said = [&](const std::vector<int>& after) {   // the lane goes on by the prompt's last token and a reply of 119
+            prompt_test.prompt = after;
+            const auto at = after.begin() + engine.pos();
+            engine.prefill(std::vector<int>(at, at + 120), at[120]);
+        };
+        using Tokens = std::vector<int>;
+        const auto first = text(text({5}, 3000, 1000), 500, USER);           // a last message of 500 tokens, from 3,001 on
+        auto one = first;
+        for (size_t i = 3002; i < one.size(); ++i) one[i] = 7000 + int(i);
+        require(read(one).first == 0 && prompt_test.bulk_reads == (kept ? Tokens{3500} : Tokens{3001, 499}) && prompt_test.checkpoints == Tokens{kept ? 3500 : 3001}, "a first prompt");
+        said(text(one, 200, 20000));
+        const int len = int(one.size());
+        // ten tokens of the reply, then something else, a tool's answer of 600
+        auto two = text(text(one, 10, 20000), 30, 40000);
+        two.push_back(USER), two = text(two, 600, 50000);
+        const int end = int(two.size()) - 1;
+        const auto [reused, matched] = read(two);
+        require(matched == len + 10 && reused == (kept ? len - 1 : 3001) && prompt_test.loaded == Tokens{reused}, "where a changed reply goes on from");
+        require(prompt_test.bulk_reads == (kept ? Tokens{end - reused} : Tokens{len + 40 - 3001, 600}) && prompt_test.checkpoints == Tokens{kept ? end : len + 40}, "in how many pieces");
+        // the tool's answer itself comes changed
+        auto three = two;
+        three[size_t(end) - 300] = 6;
+        require(read(three).first == (kept ? len - 1 : len + 40), "a changed last message");
+        // the reply as it was written: all of the lane, and one piece either way
+        auto four = text(three, 150, 21000);
+        said(four), four.resize(size_t(engine.pos()) + 1), four.push_back(USER), four = text(four, 300, 60000);   // (a reply's last token is not in the lane yet)
+        require(read(four).first == end + 120 && prompt_test.bulk_reads == Tokens{301} && prompt_test.checkpoints == Tokens{kept ? int(four.size()) - 1 : end + 120}, "a reply as it was written");
+        // a read stopped on its way keeps nothing, and the prompt is read on
+        auto five = text(four, 900, 30000);
+        stop = 1;
+        bool stopped = false;
+        try { read(five); } catch (const Interrupt&) { stopped = true; }
+        require(stopped && prompt_test.checkpoints.empty() && engine.read_to() == int(five.size()) - 1, "a stopped read");
+        stop = 0;
+        require(read(five).first == int(four.size()) - 1 + 50 && prompt_test.checkpoints == (kept ? Tokens{int(five.size()) - 1} : Tokens{}), "and read on");
+    }
+    unsetenv("FNX_PROMPT_CHECKPOINT");
     prompt_test = {};
     std::puts("DS41 idle prompt pairs, reads in bulk, 6-slot refusals, checkpoint, interrupt, reuse, tail and drain: PASS");
 }

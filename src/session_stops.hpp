@@ -22,6 +22,7 @@ struct StopRules {
                                 // message stays with its conversation (copying it on its own cost 2 s of a 114k read)
     bool inside = false;        // the first message is parked by a read that starts inside it, too
     bool bulk = false;          // reads go in bulk
+    bool at_end = false;        // FNX_PROMPT_CHECKPOINT: the lane's state is kept where every read ends (Session::read)
 };
 struct Stops {
     std::vector<size_t> at;     // ascending, the read's end last
@@ -40,7 +41,9 @@ inline Stops read_stops(const std::vector<int>& prompt, size_t at, int keep, int
     const size_t body = prompt.size() - 1;
     Stops s;
     if (caching) {
-        if (const size_t i = last_turn(prompt, r.turn, at, body); i > at + (r.bulk ? STOP_NEAR : 0)) s.at.push_back(i);
+        // With the state kept at every read's end, a client that sends its last message changed goes on from the end of the prompt before: that
+        // message and one reply again. A bulk read then need not stop at the message for it, which costs it many cold experts a second time.
+        if (const size_t i = last_turn(prompt, r.turn, at, body); i > at + (r.bulk ? STOP_NEAR : 0) && !(r.bulk && r.at_end)) s.at.push_back(i);
         if (keep > (int) at && (size_t) keep < body) s.at.push_back((size_t) keep);
         const bool system = body > 1 && std::any_of(std::begin(r.system), std::end(r.system), [&](const int (&t)[2]) { return prompt[0] == t[0] && prompt[1] == t[1]; });
         if (system && (at == 0 || r.inside)) {

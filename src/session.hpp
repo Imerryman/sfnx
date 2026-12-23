@@ -60,6 +60,10 @@ struct GenStats {
     // layer's calls, wall and GPU; commits. The rest of decode_ms is the session's own host work
     double verify_ms = 0, verify_gpu_ms = 0, launch_ms = 0, draft_ms = 0, draft_gpu_ms = 0, commit_ms = 0;
     int draft_calls = 0;
+    // the conversation cache's part in a read: tokens of the prompt that some conversation held (more than reused: the rest had to be read
+    // again), and the checkpoints made
+    int matched = 0, saved = 0;
+    double save_ms = 0, restore_ms = 0;
 };
 
 // a prompt's cache hints (Strata's GEN keys)
@@ -137,6 +141,9 @@ public:
             if (s->tokens.size() <= tokens) best = std::max(best, s->tokens.size());
         return best;
     }
+    // FNX_PROMPT_CHECKPOINT=1: read() keeps the state at the end of every prompt, so that a turn whose reply comes back otherwise than it was
+    // written (cut short, rendered anew) reads what is new and not the whole last message again
+    bool prompt_checkpoint = false;
     bool speculate = true;   // false: one row a window, no drafts (the reference the speculative sampler must match)
     // up to max_new tokens after the prompt; emit(token) for each, in order (the stopping token included); stop: checked
     // between windows. The engine keeps every emitted token but the last
@@ -156,7 +163,7 @@ private:
     size_t bytes_held() const;
     void evict(size_t need);
     void park_live_();
-    void checkpoint(Conv& c);
+    void checkpoint(Conv& c, GenStats& st);
     std::vector<int> prompt_;   // the prompt being answered (its last token not yet in the engine)
     GenStats* timing_ = nullptr;   // generate()'s stats while it runs
     bool is_eos(int t) const;

@@ -138,6 +138,9 @@ Session::Session(Engine& e, int K, int lookup_k, std::vector<int> eos, int turn,
     if (K_ < 1 || K_ + 1 > MAXT) throw std::runtime_error("session: K must be 1.." + std::to_string(MAXT - 1));
     if (LK_ < 0 || LK_ + 1 > MAXT) throw std::runtime_error("session: lookup drafts must be 0.." + std::to_string(MAXT - 1));
     if (!cache_) throw std::runtime_error("session: no cache");
+    const auto ends = env_int("FNX_PROMPT_CHECKPOINT", 0);
+    if (ends != 0 && ends != 1) throw std::runtime_error("FNX_PROMPT_CHECKPOINT: 0 or 1");
+    prompt_checkpoint = ends == 1;
 }
 
 Session::Session(Engine& e, int K, int lookup_k, std::vector<int> eos, int turn, size_t cache_bytes, int lane)
@@ -155,6 +158,8 @@ void Session::read(const std::vector<int>& prompt, GenStats& st, const std::func
     const int n = (int) prompt.size();
     const size_t body = (size_t) n - 1;   // the tokens the engine is to hold before generate()
     const bool caching = cache_->budget > 0 && hints.cache;
+    st.matched = st.saved = 0;
+    st.save_ms = st.restore_ms = 0;
 #if FNX_DS41
     const bool in_bulk = e_.reads_in_bulk();
 #else
@@ -162,6 +167,7 @@ void Session::read(const std::vector<int>& prompt, GenStats& st, const std::func
 #endif
     StopRules rules;
     rules.turn = turn_;
+    rules.at_end = prompt_checkpoint;
 #if FNX_DS41
     rules.system[0][0] = rules.system[1][0] = 0, rules.system[0][1] = rules.system[1][1] = 128799;   // <BOS><|System|>; the turn token is <|User|>
     rules.inside = true, rules.bulk = in_bulk;
@@ -174,6 +180,7 @@ void Session::read(const std::vector<int>& prompt, GenStats& st, const std::func
     auto usable = [&](const std::vector<int>& toks, const std::vector<State>& ckpts, int read_to, int& ck) -> size_t {
         size_t c = 0;
         while (c < toks.size() && c < body && toks[c] == prompt[c]) ++c;
+        st.matched = std::max(st.matched, (int) c);
         ck = -1;
         if (c == toks.size() && body >= (size_t) read_to) return c;
         size_t best = 0;
@@ -214,6 +221,7 @@ void Session::read(const std::vector<int>& prompt, GenStats& st, const std::func
             throw;
         }
         if (ck_parked >= 0) e_.load_state(*c.ckpts[(size_t) ck_parked]);
+        st.restore_ms += ms_since(t_load);
         c.kv.reset();
         live_ = std::move(c);
         std::fprintf(stderr, "conversation cache: restored %zu tokens in %.0f ms, parked=%zu bytes=%zu\n", from_parked, ms_since(t_load),
@@ -221,7 +229,9 @@ void Session::read(const std::vector<int>& prompt, GenStats& st, const std::func
     } else if (from_live < hist.size()) {
         if (from_live * 2 < hist.size() || hist.size() - from_live >= DROP_PARK_MIN) park_live();
         if (ck_live >= 0) {
+            const auto t_load = std::chrono::steady_clock::now();
             e_.load_state(*live_.ckpts[(size_t) ck_live]);
+            st.restore_ms += ms_since(t_load);
         } else {
             e_.reset();
             live_ = Conv{};
@@ -236,8 +246,8 @@ void Session::read(const std::vector<int>& prompt, GenStats& st, const std::func
     st.reused = (int) at;
     // the rest in the pieces between its stops
     const auto [cps, root] = read_stops(prompt, at, hints.keep, e_.read_to(), caching, rules);
-    if (in_bulk && caching && at && !e_.read_to())   // (no stop for a boundary that near: read_stops)
-        if (const size_t i = last_turn(prompt, turn_, at, body); i && i <= at + STOP_NEAR) checkpoint(live_);
+    if (in_bulk && caching && at && !e_.read_to() && !prompt_checkpoint)   // (no stop for a boundary that near: read_stops)
+        if (const size_t i = last_turn(prompt, turn_, at, body); i && i <= at + STOP_NEAR) checkpoint(live_, st);
     size_t pos = at;
     for (size_t end : cps) {
 #if FNX_DS41
@@ -301,17 +311,25 @@ void Session::read(const std::vector<int>& prompt, GenStats& st, const std::func
                              root, cache_->parked.back().ckpts.size(), ms_since(t_root));
             }
         }
-        checkpoint(live_);
+        checkpoint(live_, st);
     }
+    // (a read that was stopped on its way has left by a throw: what it left is no state to go on from)
+    if (prompt_checkpoint && caching && body > at) checkpoint(live_, st);
     live_.len = body;
     evict(0);
     prompt_ = prompt;
     st.prompt_ms = ms_since(t0);
+    if (st.matched > st.reused || prompt_checkpoint || env_flag("FNX_CACHE_TRACE"))
+        std::fprintf(stderr, "conversation cache: lane %d prompt %d matched %d reused %d reread %d saved %d in %.2f ms restored in %.2f ms\n", lane_, n,
+                     st.matched, st.reused, std::max(0, st.matched - st.reused), st.saved, st.save_ms, st.restore_ms);
 }
 
-void Session::checkpoint(Conv& c) {
+void Session::checkpoint(Conv& c, GenStats& st) {
+    const auto t0 = std::chrono::steady_clock::now();
     c.ckpts.push_back(e_.save_state(false));
     while (c.ckpts.size() > MAX_CKPTS) c.ckpts.erase(c.ckpts.begin());
+    ++st.saved;
+    st.save_ms += ms_since(t0);
 }
 
 size_t Session::bytes_held() const {
