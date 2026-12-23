@@ -65,7 +65,7 @@ from front.frontend import (LATE_NOTE, ChatTemplate, Event, OutputParser, anthro
 
 
 from front.bounded_text import BoundedText, LateText  # noqa: E402
-from front.past_reasoning import SIGNATURE, Past, client_name, takes_signature  # noqa: E402
+from front.past_reasoning import SIGNATURE, Past, Recent, client_name, takes_signature  # noqa: E402
 from front.engine_limits import (CTX_SLACK, ENGINE_IDS, EOS_IDS, PARALLEL_MAX, PENALTY_LAST_N_DEFAULT,  # noqa: E402
                                  PENALTY_LAST_N_MAX, SEED_MAX, TOP_K_MAX)
 
@@ -79,9 +79,6 @@ from front.responses import ResponsesError, error_body as responses_error_body  
 
 IM_START = "<|im_start|>"
 IM_END = "<|im_end|>"
-
-
-THOUGHT_CALLS_MAX = 20000   # the calls of our own replies that thought, by their ids: enough for every conversation still going on
 
 
 # How long close() gives the engine at each step of ending it (seconds). Module values so that a test can shorten them.
@@ -2444,8 +2441,8 @@ class Service:
         self.shared_path = None                       # where they are kept between starts (next to the config)
         self.config_effort = None                     # #1641: the config's "reasoning_effort": the level for requests with none
         self.keep_reasoning = False                   # the config's "keep_past_reasoning": requests without tools keep it too
-        self.past_said = set()                        # note_past: (form, client) already said
-        self.thought_calls = collections.OrderedDict()   # ids of the calls in replies sent with reasoning (note_past), oldest first
+        self.past_said = Recent(1000)                 # note_past: (form, client) already said
+        self.thought_calls = Recent(20000)            # note_past: the ids of the calls in replies sent with reasoning
         self.fifo = threading.Lock()
 
         self.embeddings = threading.local()           # the current request's image embeddings file (GENI)
@@ -2942,8 +2939,7 @@ class Service:
         """The earlier replies' reasoning in the request's record: how many replies there are, how many came with it, how
         many of those the prompt holds, and how many were sent with some and came without.  Said once a client, kinds and
         counts only: the last of these in a request with tools, where the model needs it, and the forms that hold no text."""
-        with self.status_lock:
-            lost = sum(not came and any(c in self.thought_calls for c in calls) for came, calls in past.replies)
+        lost = sum(not came and any(c in self.thought_calls for c in calls) for came, calls in past.replies)
         counts = {"replies": len(past.replies), "came": sum(came for came, _ in past.replies),
                   "written": self.profile.reasoning_written(without_empty_turns(messages, self.template.keeps_thoughts), tools,
                                                             self.template_kwargs(kwargs)), "lost": lost}
@@ -2951,13 +2947,11 @@ class Service:
         if record is not None:
             with self.status_lock:
                 record["past_reasoning"] = counts
-        if tools and lost and ("lost", past.client) not in self.past_said:
-            self.past_said.add(("lost", past.client))
+        if tools and lost and self.past_said.add(("lost", past.client)):
             print(f"[sfnx] {past.path}: {lost} of {len(past.replies)} earlier replies came back without the reasoning this server sent with "
                   f"them ({past.client}): the model thinks it all again (said once a client)", flush=True)
         for form, n in past.unread.items():
-            if (form, past.client) not in self.past_said:
-                self.past_said.add((form, past.client))
+            if self.past_said.add((form, past.client)):
                 print(f"[sfnx] {n} earlier repl{'y' if n == 1 else 'ies'} came back with reasoning this server cannot read ({form}; "
                       f"{past.client}): left out of the prompt (said once a form and client)", flush=True)
 
@@ -3145,10 +3139,7 @@ class Service:
                 if kind == "event":
                     thought = thought or x.kind == "reasoning"
                     if thought and x.kind in ("tool_start", "tool_call"):
-                        with self.status_lock:
-                            self.thought_calls[x.call.id] = None
-                            while len(self.thought_calls) > THOUGHT_CALLS_MAX:
-                                self.thought_calls.popitem(last=False)
+                        self.thought_calls.add(x.call.id)
                 yield kind, x
         finally:
             events.close()

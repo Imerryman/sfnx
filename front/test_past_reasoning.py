@@ -467,9 +467,9 @@ class Journal(EveryModel):
 
     def test_the_ids_kept_have_an_end(self):
         front = self.fronts["deepseek"]
-        with mock.patch("front.server.THOUGHT_CALLS_MAX", 3):
+        with mock.patch.object(front.svc.thought_calls, "most", 3):
             ids = [self.reply(front, "deepseek", CHAT)[1]["tool_call_id"] for _ in range(5)]
-        self.assertEqual(list(front.svc.thought_calls), ids[-3:])
+        self.assertEqual(list(front.svc.thought_calls.kept), ids[-3:])
 
 
 class Signature(EveryModel):
@@ -548,7 +548,9 @@ class Unread(EveryModel):
         (CHAT, "reasoning_details reasoning.encrypted", [ASKED, {"role": "assistant", "content": "Said.", "reasoning_details": [{"type": "reasoning.encrypted", "data": "SECRET"}]}, ASKED]),
         (CHAT, "reasoning_details reasoning.summary", [ASKED, {"role": "assistant", "content": "Said.", "reasoning_details": [{"type": "reasoning.summary", "summary": "SECRET"}]}, ASKED]),
         (CHAT, "thinking_blocks redacted_thinking", [ASKED, {"role": "assistant", "content": "Said.", "thinking_blocks": [{"type": "redacted_thinking", "data": "SECRET"}]}, ASKED]),
-        (CHAT, "reasoning as dict", [ASKED, {"role": "assistant", "content": "Said.", "reasoning": {"SECRET": 1}}, ASKED]),
+        (CHAT, "reasoning_details other", [ASKED, {"role": "assistant", "content": "Said.", "reasoning_details": [{"type": "SECRET as a type", "data": "x"}]}, ASKED]),
+        (CHAT, "thinking_blocks other", [ASKED, {"role": "assistant", "content": "Said.", "thinking_blocks": [{"type": ["SECRET"]}, 5]}, ASKED]),
+        (CHAT, "reasoning other", [ASKED, {"role": "assistant", "content": "Said.", "reasoning": {"SECRET": 1}}, ASKED]),
         (MESSAGES, "redacted_thinking", [ASKED, {"role": "assistant", "content": [{"type": "redacted_thinking", "data": "SECRET"}, {"type": "text", "text": "Said."}]}, ASKED]),
         (RESPONSES, "encrypted_content of another server", [ASKED, {"type": "reasoning", "summary": [], "encrypted_content": "SECRET"}, {"role": "assistant", "content": "Said."}, ASKED]),
         (RESPONSES, "a summary alone", [ASKED, {"type": "reasoning", "summary": [{"type": "summary_text", "text": "SECRET"}]}, {"role": "assistant", "content": "Said."}, ASKED]))
@@ -568,6 +570,16 @@ class Unread(EveryModel):
                     self.assertIn(f"1 earlier reply came back with reasoning this server cannot read ({form}; 127.0.0.1 one/1.0)", lines[0])
                     self.assertEqual(self.said(front, path, turns, "one/1.0 (its machine)"), [])
                     self.assertIn("2 earlier replies", self.said(front, path, turns + turns[1:], "another/2")[0])
+
+    def test_what_was_said_is_not_remembered_for_ever(self):
+        """A client names itself, and a new version is a new name: the oldest go, and are said again."""
+        front, (path, _, turns) = self.fronts["deepseek"], self.CASES[0]
+        with mock.patch.object(front.svc.past_said, "most", 3):
+            for n in (1, 2, 3, 4):
+                self.assertEqual(len(self.said(front, path, turns, f"many/{n}")), 1)
+            self.assertEqual(len(front.svc.past_said.kept), 3)
+            self.assertEqual(self.said(front, path, turns, "many/4"), [])
+            self.assertEqual(len(self.said(front, path, turns, "many/1")), 1)
 
     def test_nothing_is_said_of_a_reply_whose_reasoning_was_read(self):
         ours = "strata.r1:" + base64.b64encode(b'{"text": "WHY"}').decode()

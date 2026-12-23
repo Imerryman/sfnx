@@ -8,7 +8,8 @@ What holds no text to read (encrypted for another server, a summary alone) is co
 from __future__ import annotations
 
 import re
-from collections import Counter
+import threading
+from collections import Counter, OrderedDict
 from dataclasses import dataclass, field
 
 # An assistant message's fields, the first with any text wins: the later ones hold the same text again, or an empty string beside the real one
@@ -16,6 +17,9 @@ TEXT_FIELDS = ("reasoning_content", "reasoning", "reasoning_text", "thinking")
 PART_FIELDS = ("reasoning_details", "thinking_blocks")
 TEXT_KINDS = ("reasoning.text", "reasoning_text", "reasoning", "thinking", "text", None)   # a part's types whose text is reasoning
 CONTENT_KINDS = ("thinking", "reasoning", "reasoning_text", "redacted_thinking")           # ... and those that are reasoning inside a content
+# Types that hold no text to read, by the names other servers give them.  Only these are said by name: a type is the client's own text, and
+# any other is "other"
+UNREAD_KINDS = ("reasoning.encrypted", "reasoning.summary", "encrypted", "summary", "redacted_thinking")
 
 # A thinking block's signature on /v1/messages: a mark with its version, the same for every block, so it tells nothing of the text.  A block
 # without one, or with another server's, is read all the same.
@@ -33,6 +37,26 @@ class Past:
     def saw(self, messages: list[dict], call_id: str = "id") -> None:
         self.replies = [(bool(m.get("reasoning_content")), [c.get(call_id) for c in m.get("tool_calls") or []])
                         for m in messages if m.get("role") == "assistant"]
+
+
+class Recent:
+    """The last `most` things added, for good memory of what a long run would otherwise pile up."""
+
+    def __init__(self, most: int):
+        self.most, self.kept, self.lock = most, OrderedDict(), threading.Lock()
+
+    def add(self, x) -> bool:
+        """Whether it was not there."""
+        with self.lock:
+            new = x not in self.kept
+            self.kept[x] = None
+            while len(self.kept) > self.most:
+                self.kept.popitem(last=False)
+            return new
+
+    def __contains__(self, x) -> bool:
+        with self.lock:
+            return x in self.kept
 
 
 def client_name(address: str, agent: str | None) -> str:
@@ -53,7 +77,7 @@ def _pieces(where: str, value, kinds=TEXT_KINDS) -> tuple[str, list[str]]:
     if value is None or isinstance(value, str):
         return value or "", []
     if not isinstance(value, list):
-        return "", [f"{where} as {type(value).__name__}"]
+        return "", [f"{where} other"]
     text, unread = [], []
     for part in value:
         if isinstance(part, str):
@@ -63,7 +87,8 @@ def _pieces(where: str, value, kinds=TEXT_KINDS) -> tuple[str, list[str]]:
             text.append(more)                          # (Mistral's `thinking` is a list of text parts again)
             unread += forms
         else:
-            unread.append(f"{where} {part.get('type')}" if isinstance(part, dict) else f"{where} as {type(part).__name__}")
+            kind = part.get("type") if isinstance(part, dict) else None
+            unread.append(f"{where} {kind if kind in UNREAD_KINDS else 'other'}")
     return "".join(text), unread
 
 
