@@ -22,7 +22,8 @@ At equal work (`agent_arms.py`: the same reply length and tool answers for both;
 | 133,000 tokens read | 70 s | 46 to 56 s | |
 
 Tokens a second (86 and 102 together on eight cards, 46 and 55 on six) say much more than that and are wrong here: the replies happened to be 280 tokens long in the new run and about 100 in the old one. The
-texts differ too, and with them how well they can be drafted; the same texts on both are the labs' business.
+texts differ too, and with them how well they can be drafted and how much there is to read; the runs on six cards wrote no line a window, so the others' reads can't be counted here as they are below, and the ranges are
+too narrow. The same texts on both are the labs' business.
 
 What the stages do, percent of the time (first stage, second stage; a wait inside a sum across the cards counts as computing):
 

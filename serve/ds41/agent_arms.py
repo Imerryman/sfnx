@@ -13,6 +13,9 @@ over the turns that lie wholly in the time in which all agents were at it. The i
 
     agent_arms.py --phases load two=RUN@two three=RUN@three four=OTHER@four six=OTHER@six
 
+TWO FAULTS (found 2026-12-23 on the arms on eight cards, by the bottleneck study and here): the time a stream stands still while somebody else's prompt is read stays in "ms a window", and bursts are not quite the engine's
+windows (88% of them in one arm, 94 to 96% in the others). An arm whose agents drew more to read came out at -6% where it is +6 to +9. With FNX_BATCH_TRACE=1 take window_rate.py --arms, and agent_bench.py --even.
+
 It ends with 7 when for the best of the others some phase's interval still has 0 in it, or the difference is under 5%: not decided. Standard library only."""
 import json, random, statistics as st, sys
 from pathlib import Path
