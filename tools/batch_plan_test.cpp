@@ -335,12 +335,50 @@ static int owed_lanes() {
     return fails;
 }
 
+// The rows and pages of what begins now (sfnx::fit_windows), as the server has them. A lane that offers `drafts`, at a position, with pages of 256.
+static int windows_fit() {
+    struct Lane {
+        int drafts, pos, pages;
+        int rows() const { return 1 + drafts; }
+        void cut(int n) { drafts = std::max(0, std::min(drafts, n - 1)); }
+    };
+    int fails = 0;
+    const auto expect = [&](bool ok, const char* what) { if (!ok) std::printf("FAIL windows: %s\n", what), ++fails; };
+    const auto pages_for = [](int n) { return (n + 255) / 256; };
+    const auto rows = [](const std::vector<Lane>& v, size_t from, size_t to) { int n = 0; for (size_t i = from; i < to; ++i) n += v[i].rows(); return n; };
+    int asked = 0;
+    const auto room = [&](bool given) { return [&asked, given](int want) { return asked = want, given; }; };
+    {   // six streams with five drafts each: sixteen rows for either window, and for one window alone
+        std::vector<Lane> two(6, {5, 100, 1}), one = two;
+        sfnx::fit_windows(two, true, 16, 256, pages_for, room(true)), sfnx::fit_windows(one, false, 16, 256, pages_for, room(true));
+        expect(rows(two, 0, 3) == 16 && rows(two, 3, 6) == 16, "two windows have sixteen rows each");
+        expect(rows(one, 0, 6) == 16, "one has sixteen");
+        expect(asked == 0, "nobody is asked for pages that nobody needs");
+    }
+    {   // two of three at the end of their pages, and none to be had: they go as far as their pages, the third as it was
+        const std::vector<Lane> at{{5, 253, 1}, {5, 100, 1}, {5, 510, 2}};
+        auto given = at, refused = at;
+        sfnx::fit_windows(given, true, 16, 256, pages_for, room(true));
+        expect(asked == 2 && given[0].rows() == 6 && given[2].rows() == 6, "a page for each of the two");
+        sfnx::fit_windows(refused, true, 16, 256, pages_for, room(false));
+        expect(refused[0].rows() == 2 && refused[1].rows() == 6 && refused[2].rows() == 1, "refused, the drafts end with the pages");
+        for (const auto& l : refused) expect(l.rows() >= 1 && pages_for(l.pos + l.rows()) <= l.pages, "and every lane can go on in what it has");
+    }
+    {   // the cut to sixteen comes first: without it a page more would be asked for
+        std::vector<Lane> v{{5, 251, 1}, {5, 0, 1}, {5, 0, 1}, {5, 0, 1}};
+        asked = 0;
+        sfnx::fit_windows(v, false, 16, 256, pages_for, room(true));
+        expect(rows(v, 0, 4) == 16 && asked == 0, "pages for the rows that run");
+    }
+    return fails;
+}
+
 int main() {
     verify_profile();
     std::mt19937_64 rng(12345);
     std::uniform_real_distribution<double> u(0.0, 1.0);
     const fnx::RowCost c;
-    int fails = draft_modes() + groups_together() + owed_lanes(), cases = 7 + 6 + 6;
+    int fails = draft_modes() + groups_together() + owed_lanes() + windows_fit(), cases = 7 + 6 + 6 + 9;
     for (int it = 0; it < 4000; ++it) {
         const int n = 1 + (int) (rng() % 6);
         std::vector<fnx::RowOffer> L((size_t) n);

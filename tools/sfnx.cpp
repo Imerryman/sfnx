@@ -798,24 +798,15 @@ struct Server {
         // with drafts, a lane's rows: within the window's MAXT, then their pages if idle lanes can give them, else its
         // drafts cut to the pages it holds (at least its first row, which the loop below sees to as without drafts)
         if (dec && !rows.empty()) {
-            const auto fit = [&](const std::vector<int>& window) {
-                std::vector<fnx::BatchLane*> ls;
-                for (int i : window) ls.push_back(&slots[(size_t) i].bl);
-                fnx::BatchDecoder::fit(ls);
+            struct Window {   // a lane's part in what begins now
+                fnx::BatchLane& bl;
+                int pos, pages;
+                int rows() const { return bl.rows(); }
+                void cut(int n) { bl.cut(n); }
             };
-            if (pipe_on && rows.size() >= 2)   // two windows, MAXT rows each
-                for (const auto& group : sfnx::two_groups(rows)) fit(group);
-            else fit(rows);
-            int want = 0;
-            for (int i : rows) {
-                const int lane = slots[(size_t) i].lane;
-                want += std::max(0, pages_for(e.lane_pos(lane) + slots[(size_t) i].bl.rows()) - e.lane_pages(lane));
-            }
-            if (want > 0 && !make_room(want, -1))
-                for (int i : rows) {
-                    const int lane = slots[(size_t) i].lane;
-                    slots[(size_t) i].bl.cut(std::max(1, e.lane_pages(lane) * fnx::KVP_POS - 1 - e.lane_pos(lane)));
-                }
+            std::vector<Window> now;
+            for (int i : rows) now.push_back({slots[(size_t) i].bl, e.lane_pos(slots[(size_t) i].lane), e.lane_pages(slots[(size_t) i].lane)});
+            sfnx::fit_windows(now, pipe_on, fnx::MAXT, fnx::KVP_POS, pages_for, [&](int want) { return make_room(want, -1); });
         }
         auto rows_of = [&](int i) { return dec ? slots[(size_t) i].bl.rows() : 1; };
         // a lane that crosses into a new page needs one free: idle lanes are parked for it, else it sits this window out;
