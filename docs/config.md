@@ -426,7 +426,9 @@ DeepSeek's speed settings, what they need and what they measured: [ds41-speed.md
 `_ADAPT` (`_SWAPS`, `_LEAD`, `_BACKED`, `_THREADS`, `_IDLE`, `_RESET`, `_CHECK`), `_PIN`; prompts read in bulk `_BULK_ROWS` (`_LEAST`, `_COPY`, `_SKIP`, `_SHARED`,
 `_SHARED_PCT`, `_AT_ONCE`, `_BESIDE`, `_APART`); `_POOL_POSITIONS`; several streams `_SERVER_PIPE`, `_SERVER_SLOTS`, `_GRAPH_BY_ROWS`, `_NEXT_FIRST`, `_STAGE_QUEUE`, `_FETCH`;
 `_HOST_CPUS`; `_RESERVE_MIB`. For measuring and testing: `_BUSY`, `_GRAPH_LIMIT`, `_RING_TAGS`, `_BULK_TIMING`, `_BULK_AGAINST`, `_BULK_SUM32`, `_BULK_ATTN`,
-and the lab's `FNX_BDECODE_LEAVE_MIB=N`: a run on cards with N MiB left.
+the requests to the CPU `_REQUEST_LOG=FILE`, and the lab's: `FNX_BDECODE_LEAVE_MIB=N`, a run on cards with N MiB left; `FNX_BDECODE_TIMES=1`, every window's rows and
+time (`serve/ds41/row_prices.py`); `FNX_BDECODE_BITS=1`, a number for all that a lane's prompt left on the cards: equal numbers are equal bits
+(`serve/ds41/same_tokens.py`).
 For an agent's turns: `_BULK_QUICK`, `_BULK_CPU_US`, `_PROMPT_KEPT`, `_DRAFT_FIRST`, `_DRAFT_SPLIT`; `_BULK_PICKS` writes a read's picks to a file. And for
 any model `FNX_PROMPT_CHECKPOINT=1`, with which the log says for every prompt how much of it the conversation cache held (`FNX_CACHE_TRACE=1`: that alone),
 and `FNX_SHARED_CHECKPOINT=1` (`docs/ds41-speed.md`).
