@@ -43,8 +43,8 @@ struct BulkOption {
     // the CPU's part has a thread that stays, not a new one a layer (ds41_crew.hpp). 8: such a chunk's rows go from every card to every other at
     // once, not round the ring: a sum is rounded once, not at every hop. 16: a stage's cards are launched by a thread each.
     int quick = 0;
-    // FNX_DS41_BULK_CPU_US=LEAST,EACH,ROW: what an expert costs the CPU pool, us: LEAST, its read from RAM, or EACH and ROW a row where that is
-    // more. cpu_pool_bench on a chunk's calls says 141,65,22.5
+    // FNX_DS41_BULK_CPU_US=LEAST,EACH,ROW: what an expert costs the CPU pool, us, in a chunk of up to BULK_WATCHED rows (bulk_prices): LEAST, its
+    // read from RAM, or EACH and ROW a row where that is more. cpu_pool_bench on a chunk's calls says 141,65,22.5
     double cpu_least = 0, cpu_each = 145, cpu_row = 10;
 };
 constexpr int BULK_WATCHED = 512;
@@ -124,6 +124,14 @@ struct BulkCost {
     double cpu_share = 0.5;              // of the pool's time that is this stage's: the other one works on its own chunk meanwhile
     double cpu_us(int rows) const { return std::max(least_us, each_us + row_us * rows); }
 };
+// What a chunk of so many rows is dealt out by. FNX_DS41_BULK_CPU_US is for the short ones: an expert has two rows there and costs its read from RAM whoever
+// computes it, so a copy only takes the cards' time (190 rows: 632 ms, 559 with 141,65,22.5). With thousands of rows it is the CPU's arithmetic and the
+// links, and dealt out by those prices 64,000 rows took 8% longer, two chunks at once on the same links.
+inline BulkCost bulk_prices(const BulkOption& o, int rows) {
+    BulkCost c;
+    if (rows <= BULK_WATCHED) c.least_us = o.cpu_least, c.each_us = o.cpu_each, c.row_us = o.cpu_row;
+    return c;
+}
 struct BulkSplit {
     std::vector<int> copied, cpu;        // copied: the most rows first; cpu: ascending
     double copy_us = 0, cpu_us = 0;
