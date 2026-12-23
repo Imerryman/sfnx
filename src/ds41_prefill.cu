@@ -119,7 +119,7 @@ void Engine::clear_rings(){
     for(auto* b:cb_){ck(cudaSetDevice(b->dev),"ds41 device");ck(cudaDeviceSynchronize(),"ds41 clear sync");}
     for(auto* b:cb_){ck(cudaSetDevice(b->dev),"ds41 device");ds41::ring_clear(b->ring);}
 }
-void Engine::tags_room(unsigned n){if(tag_max_+n+1>=tag_end_){clear_rings();ds41::pool_restart(*m_.ds41_rt);tag_max_=1;}}
+void Engine::tags_room(unsigned n){if(tag_max_+n+1>=tag_end_){clear_rings();ds41::pool_restart(*m_.ds41_rt);tag_max_=1;++ring_restarts;}}
 void Engine::pf_clear_ring(int){}
 void Engine::pf_seq_reset(unsigned){}
 void Engine::prefill_alloc(){}

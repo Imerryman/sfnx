@@ -3,6 +3,7 @@
 #pragma once
 #include "env.hpp"
 #include "model.hpp"
+#include "pipe.hpp"
 #include <algorithm>
 #include <cstring>
 #include <stdexcept>
@@ -33,10 +34,6 @@ inline int prompt_chunk(size_t left, int width) {
 // the reply's first token without a page otherwise, and by then the streams beside it may have taken the last.
 inline int read_room(int pos, size_t rows, int context) { return int(std::min<size_t>(size_t(pos) + rows + 1, size_t(context))); }
 
-// What the window graphs may come to take on a card. One took 9.2 MiB on a card with 27 of the 40 layers, 5 to 6 on one with 13. With
-// FNX_DS41_GRAPH_BY_ROWS there is one for each of the 16 row counts and two slots, recorded as the engine starts, and a few for the prompt
-// windows of 32 rows. Without, one is recorded whenever a window's lanes and row counts first come up, and FNX_GRAPH_SLOTS are kept for each of the 17
-// sizes, for one lane and for several: a server with 1,024 MiB to spare died of the 80th. The driver takes 90 MiB beside them.
 // windows: as many as can be in flight at once, each with the graphs of its own slot (FNX_STAGE_SLOTS).
 inline bool graph_by_rows_option(int windows) {
     const auto on = env_int("FNX_DS41_GRAPH_BY_ROWS", 1);
@@ -46,8 +43,34 @@ inline bool graph_by_rows_option(int windows) {
                                  std::to_string(windows) + " or more");
     return on == 1;
 }
-inline int graph_room_mib(bool by_rows, int graph_slots) {
-    return 90 + (by_rows ? 2 * MAXT + 4 : 2 * (MAXT + 1) * graph_slots) * 95 / 10;
+// What the window graphs may come to take on a card. One took 9.2 MiB on a card with 27 of the 40 layers, 5 to 6 on one with 13: 2, and 0.28 a layer.
+// With FNX_DS41_GRAPH_BY_ROWS there is one for each of the 16 row counts and each window that can be in flight, recorded as the engine starts, and a few
+// for the prompt windows of 32 rows. Without, and with one stage, one is recorded whenever a window's lanes and row counts first come up, and `slots` are
+// kept for each of the 17 sizes, for one lane and for several: a server with 1,024 MiB to spare died of the 80th. The driver takes 90 MiB beside them.
+struct GraphRoom {
+    bool by_rows;
+    int slots, mib;
+};
+// The stages are an argument: who asks stages() before the loader has said which are the default ones (prompt_stage_table) settles it for good that there is one.
+inline GraphRoom graph_room(const StageTable& stages, int windows) {
+    GraphRoom r{stages.on() && graph_by_rows_option(windows), graph_slots(stages.on(), windows), 0};
+    int layers = 0;
+    for (int s = 0; s < stages.n; ++s) layers = std::max(layers, stages.st[s].hi - stages.st[s].lo);
+    r.mib = 90 + (r.by_rows ? windows * MAXT + r.slots : 2 * (MAXT + 1) * r.slots) * (200 + 28 * layers) / 100;
+    return r;
+}
+// A load that would leave them too little is refused before it begins. moving: MiB for the slots of experts on the move (FNX_DS41_ADAPT_SWAPS)
+inline void require_graph_room(const GraphRoom& r, int moving, long long headroom) {
+    if (headroom >= r.mib + moving) return;
+    throw std::runtime_error("FNX_DS41_HEADROOM_MIB: the window graphs (" + (r.by_rows ? std::string("one a row count and window in flight") : std::to_string(r.slots) + " for every size, FNX_GRAPH_SLOTS") +
+                             ") and FNX_DS41_ADAPT_SWAPS' slots come to take " + std::to_string(r.mib + moving) + " MiB of a card, and it leaves " + std::to_string(headroom));
+}
+
+// What a server wants free on every card once all is there that requests need. Not under 16 MiB, whatever is asked for: the driver's own.
+inline long reserve_option() {
+    const auto mib = env_int("FNX_DS41_RESERVE_MIB", 128);
+    if (mib < 16 || mib > 8192) throw std::runtime_error("FNX_DS41_RESERVE_MIB: 16 to 8192");
+    return long(mib);
 }
 
 // No zero-row graph exists. Its bucket in each solo graph set is reserved

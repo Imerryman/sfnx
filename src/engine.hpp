@@ -295,6 +295,10 @@ public:
     // graph captures since the engine was made (a window or draft call whose size and lanes had no graph held): one
     // lane's windows (verify), batched windows (step, verify_rows), draft-layer windows, and their host time in all
     unsigned long long captures_solo = 0, captures_batched = 0, captures_draft = 0, graphs_dropped = 0;
+#if FNX_DS41
+    unsigned long long graphs_refused = 0, windows_plain = 0;   // recordings FNX_DS41_GRAPH_LIMIT let fail; windows run without a graph
+    unsigned long long ring_restarts = 0;                       // how often the ring's tags began again (tags_room)
+#endif
     double captures_ms = 0.0;
 
 private:

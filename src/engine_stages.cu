@@ -191,8 +191,11 @@ double Engine::stage_capture(StageKind kind, size_t gi, const std::vector<int>& 
     const auto place = [&](CardBuf& b) -> CardBuf::GraphSlot& { return (win ? b.win_graphs : b.batch_graphs)[gi]; };
     try {
         if (!room) throw NoGraphRoom("not tried");
+        int full = -1;
 #if FNX_DS41
-        if (graph_limit_ >= 0 && graphs_held() - !!place(*cb_[0]).exec >= graph_limit_) throw NoGraphRoom("FNX_DS41_GRAPH_LIMIT");
+        // Past FNX_DS41_GRAPH_LIMIT a card has no room, another one each time and never the first: those before it have their graph by then, and those behind it
+        // are still recording.
+        if (graph_limit_ >= 0 && graphs_held() - !!place(*cb_[0]).exec >= graph_limit_) full = 1 + int(graphs_refused++ % (NCARD - 1));
 #endif
         GraphCapture<NCARD> capture;
         for (int c = 0; c < NCARD; ++c) {
@@ -204,7 +207,7 @@ double Engine::stage_capture(StageKind kind, size_t gi, const std::vector<int>& 
         else enqueue_rows(lanes, counts);
         for (int c = 0; c < NCARD; ++c) {
             ck(cudaSetDevice(cb_[c]->dev), "set");
-            capture.install(c, place(*cb_[c]).exec);
+            capture.install(c, place(*cb_[c]).exec, c == full);
             place(*cb_[c]).key = key;
         }
     } catch (const NoGraphRoom&) {
@@ -488,6 +491,7 @@ Engine::StageWin& Engine::stage_launch(StageKind kind, const std::vector<int>& l
         } catch (const NoGraphRoom& e) {
             if (room && drop_graph()) continue;
             w.plain = true;
+            ++windows_plain;
             plain_windows_ = room ? 64 : plain_windows_ - 1;
             if (room) std::fprintf(stderr, "ds41: a card has no room for a window's graph (%s): the window runs without\n", e.what());
             break;

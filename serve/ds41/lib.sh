@@ -1,7 +1,8 @@
 # Shared by the work scripts (sourced from /out/lib.sh, in the container).
+: "${OUT:=/out}" "${BENCH:=/bench}"
 P3="ds41_intervals ds41_toposort ds41_edits"
-H=/bench/held
-say() { echo "$*" | tee -a /out/summary.txt; }
+H=$BENCH/held
+say() { echo "$*" | tee -a "$OUT/summary.txt"; }
 # The new settings together (docs/ds41-speed.md), for a load; `fast_engine` alone is what an Engine reads when it is made.
 fast_engine() {
     export FNX_PAR_LAUNCH=1 FNX_DS41_RING=1 FNX_DS41_ATTN_FAST=1 FNX_DS41_ATTN_MMA=1 FNX_DS41_TOP_FAST=1 FNX_DS41_DENSE_FAST=1 FNX_DS41_DRAFT_FAST=1 FNX_DS41_SUM_FIRST=1
@@ -20,9 +21,12 @@ fast_serve() {
     export FNX_MAX_CTX=262144 FNX_DS41_POOL_POSITIONS=393216 CONV_CACHE_MIB=6144
     export FNX_DS41_SERVER_PROMPT_PAIRS=1 FNX_DS41_ADMIT_STRIDE=1 FNX_DS41_ADMIT_OVERLAP=0 FNX_DS41_BULK_SHARED=1024 FNX_DS41_SERVER_PIPE=1
 }
-lab() {   # lab NAME N RUN...: fnx_run lanes_decode block N RUN... on one load, to /out/NAME.log and .err
-    local name=$1 n=$2 t0=$SECONDS; shift 2
-    timeout "${LAB_LIMIT:-900}" stdbuf -oL bin/fnx_run "$MODEL" lanes_decode block "$n" "$@" > "/out/$name.log" 2> "/out/$name.err"
-    say "$name rc=$? $((SECONDS - t0)) s"
-    grep -i "error\|exceed\|refus\|throw\|fail" "/out/$name.err" | head -5 >> /out/summary.txt
+# lab NAME N RUN...: fnx_run lanes_decode block N RUN... on one load, to OUT/NAME.log and .err. Its exit code is the lab's: 3 when a comparison failed, 124
+# when LAB_LIMIT ran out.
+lab() {
+    local name=$1 n=$2 t0=$SECONDS rc; shift 2
+    timeout "${LAB_LIMIT:-900}" stdbuf -oL bin/fnx_run "$MODEL" lanes_decode block "$n" "$@" > "$OUT/$name.log" 2> "$OUT/$name.err"; rc=$?
+    say "$name rc=$rc $((SECONDS - t0)) s"
+    grep -i "error\|exceed\|refus\|throw\|fail" "$OUT/$name.err" | head -5 >> "$OUT/summary.txt"
+    return $rc
 }

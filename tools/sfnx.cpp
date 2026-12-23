@@ -571,7 +571,7 @@ struct Server {
         e.warm_graphs();
 #if FNX_DS41
         vram_watch();
-        const long reserve = (long) fnx::env_int("FNX_DS41_RESERVE_MIB", 128), headroom = (long) fnx::env_int("FNX_DS41_HEADROOM_MIB", 1024);
+        const long reserve = fnx::ds41::reserve_option(), headroom = (long) fnx::env_int("FNX_DS41_HEADROOM_MIB", 1024);
         for (size_t c = 0; c < vram_low.size(); ++c)
             if (vram_low[c] < reserve)
                 throw std::runtime_error("card " + std::to_string(c) + " has " + std::to_string(vram_low[c]) + " MiB free with all in place that requests can need, and FNX_DS41_RESERVE_MIB asks for " +
@@ -1401,6 +1401,9 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "sfnx: %s\n", e.what());
         return 2;
     }
+#if FNX_DS41
+    ::setenv("CUDA_MODULE_LOADING", "EAGER", 0);   // every kernel's code is on the cards before the reserve is looked at, and not with its first launch
+#endif
     const auto t_load = std::chrono::steady_clock::now();
     // made in place and failed like the rest, so a card or link refused at load ends with its reason too
     std::optional<fnx::Model> m;

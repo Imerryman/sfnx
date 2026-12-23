@@ -17,12 +17,14 @@
 // recorder (FNX_REC) stays: recordings made here still replay there.
 #pragma once
 
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <stdexcept>
 #include <string>
 #include <vector>
 
+#include "env.hpp"
 #include "model.hpp"
 
 namespace fnx {
@@ -196,6 +198,15 @@ inline int stage_slots() {
         return (int) v;
     }();
     return n;
+}
+
+// The window graphs kept for each size: FNX_GRAPH_SLOTS, or else one, and with stages one more than the windows in flight. The cache (graph_pick) and
+// whoever counts what graphs take of a card ask here.
+constexpr int GRAPH_PLACES = 4;        // of a size, at most (CardBuf::GSLOTS)
+inline int graph_slots(bool staged, int windows) {
+    const long long k = env_int("FNX_GRAPH_SLOTS", staged ? std::min(GRAPH_PLACES, windows + 1) : 1);
+    if (k < 1 || k > GRAPH_PLACES) throw std::runtime_error("FNX_GRAPH_SLOTS: 1.." + std::to_string(GRAPH_PLACES) + ", got " + std::to_string(k));
+    return (int) k;
 }
 
 // a link from a stage to the next, in page-locked host memory every card maps: `slots` slots of rows_max rows of

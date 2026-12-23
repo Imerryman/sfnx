@@ -97,11 +97,11 @@ constexpr size_t STAGE_BYTES = (size_t) 32 << 20;
 size_t graph_slot(int T, int s) { return (size_t) s * (MAXT + 1) + (size_t) T; }
 size_t graph_pick(std::vector<CardBuf::GraphSlot>& v, int T, const std::vector<int>& key, bool& hit, const std::vector<size_t>* busy) {
     static const int n = [] {
-        const long long k = env_int("FNX_GRAPH_SLOTS", staged() ? std::min(CardBuf::GSLOTS, stage_slots() + 1) : 1);
-        if (k < 1 || k > CardBuf::GSLOTS) throw std::runtime_error("FNX_GRAPH_SLOTS: 1.." + std::to_string(CardBuf::GSLOTS) + ", got " + std::to_string(k));
+        static_assert(CardBuf::GSLOTS == GRAPH_PLACES);
+        const int k = graph_slots(staged(), stage_slots());
         if (!STAGES_IMPLEMENTED && k != 1)
             throw std::runtime_error("FNX_GRAPH_SLOTS: more than one slot a size needs layers that read a slot's lane tables (Nano's, ds41's)");
-        return (int) k;
+        return k;
     }();
     static unsigned long long clock = 0;
     auto held = [&](int k) { return busy && std::find(busy->begin(), busy->end(), graph_slot(T, k)) != busy->end(); };
@@ -349,6 +349,9 @@ void Engine::warm_graphs() {
             verify_rows(std::vector<int>(lanes.begin(), lanes.begin() + n), counts, std::vector<int>((size_t) T, tok));
             commit_rows(std::vector<int>((size_t) n, 1));
         }
+#if FNX_DS41
+    top_tokens(1, {});   // the sampler's buffers on every card: the first request at a temperature finds no room for them on one that has given all it had
+#endif
     for (int i : lanes) {
         use_lane(i);
         reset();

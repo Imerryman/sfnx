@@ -1178,13 +1178,25 @@ void test_prompt_width() {
     refuse([] { prompt_width_option(true); });
     setenv("FNX_DS41_ADMIT_OVERLAP", "0", 1);
     expect(prompt_width_option(true) == 32, "explicit prompt width");
-    // what window graphs take of a card at 9.2 MiB each: one a row count fits in the 1,024 the default leaves, with the moving experts' 180; four of each
-    // size, for one lane and for several, do not (a server died of the 80th)
+    // What window graphs take of a card, against the 1,024 MiB the default leaves and the moving experts' 180. One took 9.2 on a card with 27 layers.
     unsetenv("FNX_DS41_GRAPH_BY_ROWS");
     unsetenv("FNX_GRAPH_SLOTS");
-    expect(graph_by_rows_option(2) && graph_room_mib(true, 4) + 180 < 1024 && graph_room_mib(true, 4) >= 90 + 32 * 9.2 && graph_room_mib(false, 4) >= 90 + 136 * 9.2 &&
-               graph_room_mib(false, 1) < graph_room_mib(false, 4) && graph_room_mib(true, 1) == graph_room_mib(true, 4), "room for the graphs");
+    using fnx::graph_slots;
+    const auto four = fnx::one_stage(4, 40), six = fnx::parse_stages("0-3:0-27,4-5:27-40", 6, 40);
+    const auto alone = graph_room(four, 1), rows = graph_room(six, 2), rows4 = graph_room(six, 4);
+    expect(!alone.by_rows && alone.slots == 1 && alone.slots == graph_slots(false, 1), "four cards in one stage keep one graph a size");
+    require_graph_room(alone, 180, 1024);   // (throws when it refuses: four cards loaded with nothing set)
+    expect(alone.mib >= 90 + 34 * 12.6, "a graph of all 40 layers is larger");   // (9.2 with 27 of them, 5.5 with 13)
+    expect(rows.by_rows && rows.slots == graph_slots(true, 2) && rows.mib >= 90 + 32 * 9.2, "one a row count and window");
+    expect(rows4.mib >= 90 + 64 * 9.2 && rows4.mib > rows.mib, "four windows in flight have a graph each of every size");
+    require_graph_room(rows4, 180, 1024);
+    refuse([&] { require_graph_room(rows, 180, rows.mib + 179); });
+    setenv("FNX_GRAPH_SLOTS", "4", 1);
+    refuse([&] { require_graph_room(graph_room(four, 1), 0, 1024); });
     setenv("FNX_DS41_GRAPH_BY_ROWS", "0", 1);
+    expect(graph_room(six, 2).mib >= 90 + 136 * 9.2, "four of each size for lanes alone and four for several (a server died of the 80th)");
+    refuse([&] { require_graph_room(graph_room(six, 2), 0, 1024); });
+    unsetenv("FNX_GRAPH_SLOTS");
     expect(!graph_by_rows_option(2), "a graph a split when asked for");
     setenv("FNX_DS41_GRAPH_BY_ROWS", "2", 1);
     refuse([] { graph_by_rows_option(2); });
@@ -1196,6 +1208,14 @@ void test_prompt_width() {
     setenv("FNX_GRAPH_SLOTS", "2", 1);
     expect(graph_by_rows_option(2), "two for two");
     unsetenv("FNX_GRAPH_SLOTS");
+    expect(reserve_option() == 128, "the reserve");
+    for (const char* mib : {"15", "0", "-1"}) {
+        setenv("FNX_DS41_RESERVE_MIB", mib, 1);
+        refuse([] { reserve_option(); });
+    }
+    setenv("FNX_DS41_RESERVE_MIB", "16", 1);
+    expect(reserve_option() == 16, "the least reserve");
+    unsetenv("FNX_DS41_RESERVE_MIB");
     bulk_plan();
     host_threads();
     busy_log();

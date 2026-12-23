@@ -430,12 +430,6 @@ std::shared_ptr<Runtime> make_runtime(const Gguf& g, int prefix) {
     if (split && (!cpu_pool || prefix || tile || env_int("FNX_TIER_ADMIT", 1) != 0))
         throw std::runtime_error("FNX_DS41_MX_SPLIT=1 needs the full CPU pool Model, FNX_DS41_ROUTED_TILE=0 and FNX_TIER_ADMIT=0");
     const auto adapt = adapt_option(staged_pool, split != 0, pack8);
-    // (a slice of an expert is at most 10 MiB)
-    const bool by_rows = staged() && graph_by_rows_option(stage_slots());
-    if (const int need = graph_room_mib(by_rows, int(env_int("FNX_GRAPH_SLOTS", 4))) + (adapt.swaps ? adapt.swaps + 2 : 0) * 10; !prefix && headroom < need)
-        throw std::runtime_error("FNX_DS41_HEADROOM_MIB: a server's window graphs" + std::string(by_rows ? "" : " (FNX_GRAPH_SLOTS, 4 when unset, for every size)") +
-                                 " and FNX_DS41_ADAPT_SWAPS' slots come to take " + std::to_string(need) + " MiB of a card" +
-                                 (by_rows ? "" : "; FNX_DS41_GRAPH_BY_ROWS=1 needs fewer"));
     const bool index_prefix = ds41_attn::index_prefix_option();
     const bool index_warp = ds41_attn::index_warp_option();
     const bool attn_tree = ds41_attn::attn_tree_option();
@@ -481,7 +475,12 @@ std::shared_ptr<Runtime> make_runtime(const Gguf& g, int prefix) {
     const char* draft_device = std::getenv("FNX_DSPARK_DEVICE");
     if (prefix && (draft_path || draft_device)) throw std::runtime_error("ds41: the prefix checker has no DSpark source");
     // ds41 WP9d: the loader and shared scheduler use exactly the same cut.
-    const int cut = prefix ? L0_DEFAULT : prompt_stage_cut(prompt_stage_table(pipeline));
+    int cut = L0_DEFAULT;
+    if (!prefix) {
+        const auto& table = prompt_stage_table(pipeline);
+        cut = prompt_stage_cut(table);
+        require_graph_room(graph_room(table, stage_slots()), (adapt.swaps ? adapt.swaps + 2 : 0) * 10, headroom);   // (a slice of an expert is at most 10 MiB)
+    }
     const int owner = dspark_owner(draft_device, draft_path != nullptr, NCARD, NCARD == 4 ? 0 : 4);
     CudaInventory devices8;
     std::vector<Card> inventory;
