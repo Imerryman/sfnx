@@ -38,5 +38,5 @@ if not best[0]: sys.exit("track_verdict: no read between whole windows in this l
 for t in (1, 3, 5, 7):
     if not best[t]: continue
     step = best[t][0] - best[0][0]
-    print(f"{NAMES[t]}: {best[t][0]:.2f} against {best[0][0]:.2f}, a step of {step:+.2f} (the replay: +0.26 to +0.29): {'GO' if step >= 0.15 else 'STOP' if step < 0.07 else 'NEITHER'}")
+    print(f"{NAMES[t]}: {best[t][0]:.2f} against {best[0][0]:.2f}, a step of {step:+.2f} (a replay, made before: +0.15 to +0.29 on six cards, +0.28 to +0.39 on eight): {'GO' if step >= 0.15 else 'STOP' if step < 0.07 else 'NEITHER'}")
 if not best[1]: sys.exit("track_verdict: no read on streams of its own in this log")

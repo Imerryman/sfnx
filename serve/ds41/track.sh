@@ -1,5 +1,5 @@
 # Does a read that has streams of its own on the cards (FNX_DS41_BULK_TRACK) leave the writer beside it its speed and get through sooner than one that stands between its whole
-# windows? One load, then about 7 minutes. With experts that stay, so that every arm reads and writes the same. A read of 191 tokens beside a writer of code, one of prose, and
+# windows? One load, then about 6 minutes. With experts that stay, so that every arm reads and writes the same. A read of 191 tokens beside a writer of code, one of prose, and
 # two of code. track_verdict.py says how much of it got done together, and one word. Last, and not in the word, a read of 13,584 tokens in the server's chunks beside two writers: its
 # kernels are five times as long, and the writers are not to starve ("at most without one": the longest time without a window).
 source "${OUT:-/out}/lib.sh"
@@ -14,10 +14,11 @@ J=$H/h_js.bin V=$H/h_review.bin L=$H/h_lru.bin R=$H/h_rust.bin N=$BENCH/long/l_1
 two="@FNX_PIPE_GROUPS=2 $L,$R" one="@FNX_PIPE_GROUPS=1"   # (two writers have a window each, as in the server)
 side="$J>$N $V>$N $two>$N $one"
 arm() { echo "@FNX_DS41_BULK_BESIDE=$1 @FNX_DS41_BULK_TRACK=$2 @FNX_DS41_BULK_COPY=$3"; }   # pieces of so many experts for the CPU; the track; copies of cold experts
-# 1: a stream of its own; 3: and the windows' boundaries cut; 5: the windows' streams first; 7: both. There and back, so that a drift would show
-runs="$one $J $V $two $one $(arm 0 0 1) $N $side $(arm 8 0 1) $side $(arm 4 0 1) $N $side $(arm 4 1 1) $N $side $(arm 4 3 1) $side $(arm 4 5 1) $side $(arm 4 7 1) $N $side
-    $(arm 4 0 0) $side $(arm 4 1 0) $side $(arm 4 7 0) $side $(arm 4 7 1) $side $(arm 4 1 1) $side $(arm 4 0 1) $side
-    @FNX_DS41_BULK_SHARED=1024 $(arm 0 0 1) $two>$M $(arm 8 0 1) $two>$M $(arm 4 1 1) $two>$M $(arm 4 5 1) $two>$M $(arm 4 7 1) $two>$M"
+# 1: a stream of its own; 3: and the windows' boundaries cut; 5: the windows' streams first; 7: both. What the word needs comes first and twice, and what can be spared last, so that a
+# run that LAB_LIMIT ends has it. The served profile has pieces of eight
+runs="$one $J $V $two $one $(arm 0 0 1) $N $side $(arm 8 0 1) $side $(arm 4 1 1) $N $side $(arm 4 0 1) $N $side $(arm 4 5 1) $side $(arm 8 0 1) $side $(arm 4 1 1) $side
+    @FNX_DS41_BULK_SHARED=1024 $(arm 8 0 1) $two>$M $(arm 4 1 1) $two>$M $(arm 4 5 1) $two>$M $(arm 0 0 1) $two>$M $one @FNX_DS41_BULK_SHARED=
+    $(arm 4 1 0) $side $(arm 4 0 0) $side $(arm 4 3 1) $side $(arm 4 7 1) $N $side $(arm 4 0 1) $side"
 bad=0
 # when each line of the log was there (the time of day, lines by then): what else the box did during an arm can be looked up
 while sleep 1; do echo "$(date -u +%T) $(wc -l 2> /dev/null < "$OUT/track.log" || echo 0)"; done > "$OUT/track.times" & clock=$!
