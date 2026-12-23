@@ -312,11 +312,13 @@ double ghz() {   // the core's clock at this moment: a chain of dependent adds
     return 3200000.0 / (double) std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count();
 }
 // The least of many short spells, as a shared box only ever adds time. A spell counts when the clock was the same before and after: one whose clock
-// was read low, because something else had the core just then, would come out with too few cycles
+// was read low, because something else had the core just then, would come out with too few cycles. f runs unmeasured for a moment first: a core
+// that did without 256-bit instructions for a while, as here while its clock is read, is several times slower with the first ones
 template <class F> double cycles(F&& f, double steps) {
     double best = 1e30;
     for (int k = 0, good = 0; k < 400 && good < 80; ++k) {
         const double g0 = ghz();
+        for (const auto from = std::chrono::steady_clock::now(); std::chrono::steady_clock::now() - from < std::chrono::microseconds(50);) f();
         const auto t0 = std::chrono::steady_clock::now();
         for (int i = 0; i < 8; ++i) f();
         const double ns = (double) std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count() / 8, g1 = ghz();
