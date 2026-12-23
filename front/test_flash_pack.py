@@ -1,6 +1,7 @@
-"""front/test_flash_pack.py - the Mistral 5 Flash pack (data/tokenizer-flash) through the front end. Its tokens are Nano's (links to that pack);
-its chat template is the one ggml-org's GGUF files carry, another text than Nano's for the same format, so what is held here is that both write
-the same prompt for everything the front end sends.
+"""front/test_flash_pack.py - the Mistral 5 Flash pack (data/tokenizer-flash) through the front end. It is Nano's pack: the same tokens, and the
+same chat template, which mirrors mistral_common's tokenizer v15. The GGUF files carry another template for that format
+(data/flash-layout/gguf_chat_template.jinja). Held here: both write the same prompt for what the front end usually sends, and the four shapes
+on which they part, so that a prompt of llama.cpp's can be compared knowing them.
 
     python -m unittest front.test_flash_pack
 """
@@ -15,7 +16,7 @@ from front.frontend import NANO, ChatTemplate, anthropic_to_messages, openai_to_
 from front.server import MockEngine, Service, check_pack_ids, load_tokenizer
 
 ROOT = Path(__file__).resolve().parents[1]
-FLASH, NANO_PACK = ROOT / "data/tokenizer-flash", ROOT / "data/tokenizer-nano"
+FLASH, GGUF = ROOT / "data/tokenizer-flash", ROOT / "data/flash-layout/gguf_chat_template.jinja"
 TOOLS = [{"type": "function", "function": {"name": "f", "description": "d é", "parameters": {
     "type": "object", "properties": {"a": {"type": "integer"}}}}}]
 
@@ -52,38 +53,53 @@ CHATS = {
 
 @functools.cache
 def services():
-    out = []
-    for pack in (FLASH, NANO_PACK):
-        tok = load_tokenizer(pack)
-        out.append(Service(MockEngine(tok, "ok", end_token="</s>"), tok, ChatTemplate(pack / "chat_template.jinja")))
-    return out
+    tok = load_tokenizer(FLASH)
+    return [Service(MockEngine(tok, "ok", end_token="</s>"), tok, ChatTemplate(t)) for t in (FLASH / "chat_template.jinja", GGUF)]
 
 
 class Pack(unittest.TestCase):
-    def test_the_template_is_the_gguf_files(self):
-        self.assertEqual(hashlib.sha256((FLASH / "chat_template.jinja").read_bytes()).hexdigest()[:16], "4cd6d842cba2a13e")
+    def test_the_files_are_nanos_and_the_gguf_template_the_files_own(self):
+        for f in ("vocab.json", "merges.txt", "token_type.json", "tokenizer.json", "chat_template.jinja"):
+            self.assertEqual((FLASH / f).resolve(), ROOT / "data/tokenizer-nano" / f)
+        self.assertEqual(hashlib.sha256(GGUF.read_bytes()).hexdigest()[:16], "4cd6d842cba2a13e")
 
     def test_the_profile_is_nanos(self):
-        self.assertIs(template_profile(ChatTemplate(FLASH / "chat_template.jinja")), NANO)
+        for t in (FLASH / "chat_template.jinja", GGUF):
+            self.assertIs(template_profile(ChatTemplate(t)), NANO)
         check_pack_ids(load_tokenizer(FLASH).ids, NANO)
 
-    def test_prompts_are_nanos(self):
-        flash, nano = services()
+    def test_prompts_are_the_gguf_templates(self):
+        flash, gguf = services()
         for name, req in CHATS.items():
             for level in (None, "low", "medium", "high", "xhigh"):
                 with self.subTest(chat=name, level=level):
                     ids = [s.encode_prompt(*openai_to_messages({**req, **({"reasoning_effort": level} if level else {})}), store=False)
-                           for s in (flash, nano)]
+                           for s in (flash, gguf)]
                     self.assertEqual(ids[0], ids[1])
                     self.assertEqual((ids[0][0], ids[0].count(1)), (1, 1))   # one <s>
 
+    def test_where_the_two_part(self):
+        flash, gguf = (ChatTemplate(t) for t in (FLASH / "chat_template.jinja", GGUF))
+        picture = [{"role": "user", "content": [{"type": "text", "text": "look"}, {"type": "image"}]}]
+        space = [user("a"), {"role": "assistant", "content": "b "}, user("c")]
+        for name, messages, tools, ours, theirs in (
+                ("a picture after its text", picture, None, "[INST][IMG]look[/INST]", "[INST]look[IMG][/INST]"),
+                ("an answer ending in a space", space, None, "[/INST]b</s>", "[/INST]b </s>"),
+                ("the same before a call", [user("a"), {**calls("aaaaaaaaa"), "content": "b "}, result("aaaaaaaaa", "1")], TOOLS,
+                 "b[TOOL_CALLS]", "b [TOOL_CALLS]"),
+                ("thinking kept as `reasoning`", [user("a"), {"role": "assistant", "content": "b", "reasoning": "why"}, user("c")], None,
+                 "[/INST][THINK]why[/THINK]b</s>", "[/INST]b</s>")):
+            with self.subTest(shape=name):
+                self.assertIn(ours, flash.render(messages, tools=tools, **NANO.kwargs({})))
+                self.assertIn(theirs, gguf.render(messages, tools=tools, **NANO.kwargs({})))
+
     def test_the_messages_api_too(self):
-        flash, nano = services()
+        flash, gguf = services()
         req = {"system": "be brief", "messages": [
             user("a"), {"role": "assistant", "content": [{"type": "text", "text": "t"}, {"type": "tool_use", "id": "toolu_1", "name": "f", "input": {"a": 1}}]},
             {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_1", "content": "42"}]}],
             "tools": [{"name": "f", "input_schema": {"type": "object", "properties": {"a": {"type": "integer"}}}}]}
-        a, b = (s.encode_prompt(*anthropic_to_messages(req), store=False) for s in (flash, nano))
+        a, b = (s.encode_prompt(*anthropic_to_messages(req), store=False) for s in (flash, gguf))
         self.assertEqual(a, b)
 
 

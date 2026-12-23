@@ -78,16 +78,20 @@ def pool_us(m, rows):
     return k * (x + (y - x) * (rows - a) / (b - a))
 
 
-def heads(m, slices, rows=3):
-    """a MoE block's mixer heads the other way, so that a card with a wide slice of the experts has few: each card's mixer
-    and routed experts, summed together, end together as far as they can"""
-    mix, exp = m.mixer(0) / DENSE_BW, 0.9 * 10 * rows * m.expert / EXPERT_BW
-    lo, hi = 0.0, mix + exp
-    for _ in range(60):
-        t = (lo + hi) / 2
-        lo, hi = (lo, t) if sum(max(0.0, t - s * exp) for s in slices) > mix else (t, hi)
-    h = [max(0.0, hi - s * exp) for s in slices]
-    return [x / sum(h) for x in h]
+def heads(m, stage, slices, rows=3):
+    """each card's part of the GDP heads: one split for every block of the stage, as the engine keeps it, in whole heads, at most 16 a card (the
+    prompt kernels' block). Of the splits that give the cards with wide expert slices fewer, the one whose blocks end first"""
+    cards, lo, hi = stage
+    nc = len(cards)
+    if nc < 4 or m.gh != 40 or min(slices) == max(slices):
+        return [1 / nc] * nc   # even; on two cards that is 20 heads, which the prompt kernels do not take yet
+    exp, best = 0.9 * 10 * rows * m.expert / EXPERT_BW, None
+    for a in range(4, 11):     # the two wide cards' heads, 20 - a the narrow ones'
+        h = [(a if x == max(slices) else 20 - a) / 40 for x in slices]
+        t = sum(max(g * m.mixer(b) / DENSE_BW + (x * exp if m.moe(b) else 0) for g, x in zip(h, slices, strict=True)) for b in range(lo, hi) if b not in m.mqa)
+        if best is None or t < best[0]:
+            best = t, h
+    return best[1]
 
 
 def place(m, stages, rank, positions, scratch=1.5, left=1.0):
@@ -116,12 +120,12 @@ def window(m, stages, res, share, rows, cuts=None, seed=1, reps=6):
     for i, (cards, lo, hi) in enumerate(stages):
         nc, t = len(cards), 0.0
         cut = cuts[i] if cuts else [1 / nc] * nc
-        hd = heads(m, cut)
+        gdp, even = heads(m, stages[i], cut), [1 / nc] * nc
         for b in range(lo, hi):
             base = FIXED[nc][b in m.bare] + (m.ffn(b) / nc + m.copied(b)) / DENSE_BW + (rows - 1) * m.row_us
-            mix = m.mixer(b) / DENSE_BW
+            mix, hd = m.mixer(b) / DENSE_BW, even if b in m.mqa else gdp
             if not m.moe(b):
-                t += base + mix / nc   # no experts to balance: even heads
+                t += base + mix * max(hd)
                 continue
             for _ in range(reps):
                 cnt = {}
@@ -155,9 +159,9 @@ def chunk(m, stages, res, share, cuts, rows=4096):
     out = []
     for (cards, lo, hi), cut in zip(stages, cuts):
         nc, t = len(cards), 0.0
-        hd = heads(m, cut)
+        gdp = heads(m, (cards, lo, hi), cut)
         for b in range(lo, hi):
-            card = (m.ffn(b) / nc + (max(hd) if m.moe(b) else 1 / nc) * m.mixer(b) + m.copied(b)) / Q8 * rows / GEMM
+            card = (m.ffn(b) / nc + (1 / nc if b in m.mqa else max(gdp)) * m.mixer(b) + m.copied(b)) / Q8 * rows / GEMM
             cold = []
             if m.moe(b):   # residents by the stage's cut, copies evenly
                 hot = sum(share[b][e] for e in res.get(b, ()))
@@ -204,15 +208,15 @@ def main():
         res, info, cuts = place(m, stages, rank, 393216)
         print("\n%s: experts in VRAM %s of %d, %.0f%%; %.0f GB in RAM" % (name, " + ".join(str(n) for n, _ in info), sum(k for _, k in info),
               100 * sum(n for n, _ in info) / sum(k for _, k in info), sum(k - n for n, k in info) * m.expert / 1e9))
-        for cut in cuts:
-            print("  a stage's cards: %s of every expert, %s of a MoE block's heads" % (
-                " ".join("%.0f%%" % (100 * x) for x in cut), " ".join("%.0f%%" % (100 * x) for x in heads(m, cut))))
+        for st, cut in zip(stages, cuts, strict=True):
+            print("  a stage's cards: %s of every expert, GDP heads %s" % (
+                " ".join("%.0f%%" % (100 * x) for x in cut), " ".join("%.0f" % (m.gh * x) for x in heads(m, st, cut))))
         for label, share in (("Nano's routing", seen), ("even routing", even)):
             best = {}
             for spec in range(0, 6):
                 w, pool, cold, ram = window(m, stages, res, share, spec + 1, cuts)
                 rnd = sum(w) + spec * draft_ms(m, len(stages[-1][0]), 1 / 8) + 1.0
-                for kind, p in (("code", 0.74), ("prose", 0.5)):   # drafts accepted: Nano's Polyglot run; its prose rounds
+                for kind, p in (("code", 0.74), ("prose", 0.4)):   # a draft's chance: Nano's Polyglot run; jesdga95/basalt #3503 on Flash
                     rate = sum(p ** k for k in range(spec + 1)) / rnd * 1e3
                     if rate > best.get(kind, (0,))[0]:
                         best[kind] = (rate, spec, rnd)
