@@ -346,7 +346,11 @@ struct IqArgs {
     float* out;              // [pick] rows at stride os
     int os;
     bool once;               // the weights' 16-byte loads as iq_load16 has them
+    unsigned per;            // unit i of a job's rows of h lies in its row i x per >> 20 (iq_per): a division would be 25 instructions, and code that is not
+                             // in the caches costs more than what it computes
 };
+// a / b = a x iq_per(b) >> 20 for a < 2^20 / b: a job's rows have 16 x 72 units at most
+constexpr unsigned iq_per(int units) { return (1u << 20) / unsigned(units) + 1; }
 
 // a block's start: its tables, the number of jobs and its own job in one trip. False: no job
 template <iq::Kind K, int V>
@@ -358,8 +362,12 @@ __device__ __forceinline__ bool iq_start(const IqArgs& a, Job& jb, unsigned* sm)
     for (int i = 0; i < TRIPS; ++i)
         if (tid + i * IQ_THREADS < QUADS) t[i] = IqTab<K, V>::at()[tid + i * IQ_THREADS];
     const unsigned jobs = *a.njobs;
-    if (tid == 0) jb = a.jobs[blockIdx.y];
+    constexpr int WORDS = sizeof(Job) / 4;   // a thread a word: one load and one store in the code
+    static_assert(WORDS * 4 == sizeof(Job) && WORDS <= IQ_THREADS);
+    int word = 0;
+    if (tid < WORDS) word = reinterpret_cast<const int*>(a.jobs + blockIdx.y)[tid];
     if (blockIdx.y >= jobs) return false;
+    if (tid < WORDS) reinterpret_cast<int*>(&jb)[tid] = word;
 #pragma unroll
     for (int i = 0; i < TRIPS; ++i)
         if (tid + i * IQ_THREADS < QUADS) reinterpret_cast<uint4*>(sm)[tid + i * IQ_THREADS] = t[i];
@@ -519,6 +527,22 @@ __device__ __forceinline__ void iq_gu_rows_x(const IqArgs& a, const Job& jb, con
         }
     }
 }
+// A job's n rows in passes of four, what is left by its own number (three as four). CAP: the most that can come; each kind of pass stands in the code once
+template <int TT> struct IqRows { static constexpr int value = TT; };
+template <int CAP, class F>
+__device__ __forceinline__ void iq_passes(int n, const F& pass) {
+    if constexpr (CAP == 1) pass(IqRows<1>{}, 0);
+    else if constexpr (CAP == 2) {
+        if (n == 1) pass(IqRows<1>{}, 0);
+        else pass(IqRows<2>{}, 0);
+    } else
+#pragma unroll 1
+        for (int first = 0; first < n; first += 4) {
+            if (n - first == 1) pass(IqRows<1>{}, first);
+            else if (n - first == 2) pass(IqRows<2>{}, first);
+            else pass(IqRows<4>{}, first);
+        }
+}
 // B: how many blocks an SM the registers leave room for: 4 (62 a thread) for one or two rows of a job, 3 (85) for more
 template <iq::Kind K, int CAP, int V, int B = 4, bool X = false>
 __global__ void __launch_bounds__(IQ_THREADS, B) k_iq_gu(IqArgs a, int rows) {
@@ -533,28 +557,10 @@ __global__ void __launch_bounds__(IQ_THREADS, B) k_iq_gu(IqArgs a, int rows) {
         int4* xq = reinterpret_cast<int4*>(part + IQ_PARTS * IQ_GU_ROWS * CAP);
         float* xe = reinterpret_cast<float*>(xq + 2 * CAP * IQ_KU);
         int* xc = reinterpret_cast<int*>(xe + CAP * IQ_KU);
-        if (jb.n == 1) iq_gu_rows_x<K, 1, V>(a, jb, m, rows, 0, iq_sm, part, xq, xe, xc);
-        else if constexpr (CAP > 1) {
-            if (jb.n == 2) iq_gu_rows_x<K, 2, V>(a, jb, m, rows, 0, iq_sm, part, xq, xe, xc);
-            else if constexpr (CAP > 2)
-                for (int first = 0; first < jb.n; first += 4) {   // four at a time, what is left by its own number
-                    if (jb.n - first == 1) iq_gu_rows_x<K, 1, V>(a, jb, m, rows, first, iq_sm, part, xq, xe, xc);
-                    else if (jb.n - first == 2) iq_gu_rows_x<K, 2, V>(a, jb, m, rows, first, iq_sm, part, xq, xe, xc);
-                    else iq_gu_rows_x<K, 4, V>(a, jb, m, rows, first, iq_sm, part, xq, xe, xc);
-                }
-        }
+        iq_passes<CAP>(jb.n, [&](auto tt, int first) { iq_gu_rows_x<K, decltype(tt)::value, V>(a, jb, m, rows, first, iq_sm, part, xq, xe, xc); });
         return;
     }
-    if (jb.n == 1) iq_gu_rows<K, 1, V>(a, jb, m, rows, 0, iq_sm, part);
-    else if constexpr (CAP > 1) {
-        if (jb.n == 2) iq_gu_rows<K, 2, V>(a, jb, m, rows, 0, iq_sm, part);
-        else if constexpr (CAP > 2)
-            for (int first = 0; first < jb.n; first += 4) {   // four at a time, what is left by its own number
-                if (jb.n - first == 1) iq_gu_rows<K, 1, V>(a, jb, m, rows, first, iq_sm, part);
-                else if (jb.n - first == 2) iq_gu_rows<K, 2, V>(a, jb, m, rows, first, iq_sm, part);
-                else iq_gu_rows<K, 4, V>(a, jb, m, rows, first, iq_sm, part);
-            }
-    }
+    iq_passes<CAP>(jb.n, [&](auto tt, int first) { iq_gu_rows<K, decltype(tt)::value, V>(a, jb, m, rows, first, iq_sm, part); });
 }
 template <iq::Kind K, int V> constexpr size_t iq_gu_smem(int cap, bool x = false) {
     return size_t(IqTab<K, V>::WORDS + IQ_PARTS * IQ_GU_ROWS * cap + (x ? cap * IQ_KU * (K == iq::Kind::IQ3_S ? 10 : 9) : 0)) * 4;
@@ -635,11 +641,14 @@ __device__ __forceinline__ void iq_make_h(const IqArgs& a, const Job& jb, int it
 #pragma unroll 1
     for (int i0 = warp; i0 < items; i0 += IQ_THREADS / 32 * AHEAD) {
         float g[AHEAD], u[AHEAD];
+        int pick[AHEAD];
 #pragma unroll
         for (int k = 0; k < AHEAD; ++k) {
             const int i = i0 + k * (IQ_THREADS / 32);
             if (i < items) {
-                const float* f = a.gu + size_t(jb.out[i / nb]) * 2 * a.ffs + 32 * (i % nb) + lane;
+                const int j = int(unsigned(i) * a.per >> 20);
+                pick[k] = jb.out[j];
+                const float* f = a.gu + size_t(pick[k]) * 2 * a.ffs + 32 * (i - j * nb) + lane;
                 g[k] = f[0], u[k] = f[a.ffs];
             }
         }
@@ -649,7 +658,7 @@ __device__ __forceinline__ void iq_make_h(const IqArgs& a, const Job& jb, int it
             const int i = i0 + k * (IQ_THREADS / 32);
             if (i >= items) break;
             const float gv = fminf(g[k], a.lim), uv = fminf(fmaxf(u[k], -a.lim), a.lim);
-            const float v = gv * iq_sigm(gv) * uv * a.pw[jb.out[i / nb]];
+            const float v = gv * iq_sigm(gv) * uv * a.pw[pick[k]];
             float amax = fabsf(v);
 #pragma unroll
             for (int o = 16; o; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(IQ_FULL, amax, o));
@@ -675,16 +684,17 @@ __global__ void __launch_bounds__(IQ_THREADS, B) k_iq_dn(IqArgs a, int rows) {
     unsigned* iq_sm = reinterpret_cast<unsigned*>(iq_sm4);
     if (!iq_start<K, V>(a, jb, iq_sm)) return;
     const char* m = iq_expert(a, jb);
-    const int tid = threadIdx.x, nb = a.ffs / 32, items = jb.n * nb, sec = tid / 32 % IQ_PARTS;
+    const int tid = threadIdx.x, nb = a.ffs / 32, items = CAP == 1 ? nb : jb.n * nb, sec = tid / 32 % IQ_PARTS;
     float* part = reinterpret_cast<float*>(iq_sm + IqTab<K, V>::WORDS);
     int4* hq = reinterpret_cast<int4*>(part + IQ_PARTS * IQ_DN_ROWS * CAP);
     float* he = reinterpret_cast<float*>(hq + 2 * items);
     int* hc = reinterpret_cast<int*>(he + items);
     // The job's rows of h come with the expert's address, and its first weights are asked for before they are stored: a trip less
     const auto ask = [&](int i) {
-        const size_t pick = jb.out[i / nb];
-        const int4* q = reinterpret_cast<const int4*>(a.h + pick * a.ffs) + 2 * (i % nb);
-        return IqX{q[0], q[1], a.hd[pick * nb + i % nb], 0};
+        const int j = CAP == 1 ? 0 : int(unsigned(i) * a.per >> 20), u = i - j * nb;
+        const size_t pick = jb.out[j];
+        const int4* q = reinterpret_cast<const int4*>(a.h + pick * a.ffs) + 2 * u;
+        return IqX{q[0], q[1], a.hd[pick * nb + u], 0};
     };
     IqX x{};
     if (!H && tid < items) x = ask(tid);
@@ -695,23 +705,16 @@ __global__ void __launch_bounds__(IQ_THREADS, B) k_iq_dn(IqArgs a, int rows) {
     else
 #pragma unroll 1
     for (int i = tid; i < items; i += IQ_THREADS) {
-        if (i != tid) x = ask(i);
+        if constexpr (CAP > 2)
+            if (i != tid) x = ask(i);
         iq_order<K>(x);
         hq[2 * i] = x.a, hq[2 * i + 1] = x.b, he[i] = x.e;
         if constexpr (K == iq::Kind::IQ3_S) hc[i] = x.c;
+        if constexpr (CAP <= 2) break;   // two rows of h are one trip (2 x 72 units at most)
     }
     __syncthreads();
     const IqH h{hq, he, hc};
-    if (jb.n == 1) iq_dn_rows<K, 1, V>(a, jb, m, rows, 0, iq_sm, h, part, soon);
-    else if constexpr (CAP > 1) {
-        if (jb.n == 2) iq_dn_rows<K, 2, V>(a, jb, m, rows, 0, iq_sm, h, part, soon);
-        else if constexpr (CAP > 2)
-            for (int first = 0; first < jb.n; first += 4) {
-                if (jb.n - first == 1) iq_dn_rows<K, 1, V>(a, jb, m, rows, first, iq_sm, h, part, soon);
-                else if (jb.n - first == 2) iq_dn_rows<K, 2, V>(a, jb, m, rows, first, iq_sm, h, part, soon);
-                else iq_dn_rows<K, 4, V>(a, jb, m, rows, first, iq_sm, h, part, soon);
-            }
-    }
+    iq_passes<CAP>(jb.n, [&](auto tt, int first) { iq_dn_rows<K, decltype(tt)::value, V>(a, jb, m, rows, first, iq_sm, h, part, soon); });
 }
 template <iq::Kind K, int V>
 constexpr size_t iq_dn_smem(int cap, int n, int nb) {   // n: the most rows of a job

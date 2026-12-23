@@ -88,7 +88,7 @@ void experts_iq(ExpertKinds kinds, const MxExperts& gu, const MxExperts& dn, int
     const bool blocks = way & IQ_BLOCKS, shared = way & IQ_X_SHARED;
     const auto* h = static_cast<const int8_t*>(hq);
     IqArgs a{};
-    a.fb0 = fb0, a.ffs = ffs, a.jobs = jobs, a.njobs = njobs, a.x = xq, a.xd = xd, a.gu = gu_f32, a.h = h, a.out = part, a.os = ps, a.once = way & IQ_ONCE;
+    a.fb0 = fb0, a.ffs = ffs, a.jobs = jobs, a.njobs = njobs, a.x = xq, a.xd = xd, a.gu = gu_f32, a.h = h, a.out = part, a.os = ps, a.once = way & IQ_ONCE, a.per = iq_per(ffs / 32);
     a.hd = reinterpret_cast<const float*>(h + (size_t) picks * ffs), a.pw = topw, a.lim = lim;
     a.base = static_cast<const char*>(gu.p), a.stride = gu.stride, a.ep = gu.ep;
     switch (kinds.gu) {
