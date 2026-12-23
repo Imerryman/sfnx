@@ -43,9 +43,13 @@ def ask(name, req, sink, gate=None, leave=None):   # leave: hang up after so man
         if leave:
             time.sleep(leave)
             raise EOFError("hung up")
+        whole = False
         while line := r.readline():
             now = time.monotonic()
-            if not line.startswith(b"data:") or b"[DONE]" in line: continue
+            if not line.startswith(b"data:"): continue
+            if line[5:].strip() == b"[DONE]":
+                whole = True
+                break
             f = json.loads(line[5:])
             if "error" in f: raise RuntimeError(str(f["error"])[:300])
             c = f["choices"][0]
@@ -56,6 +60,7 @@ def ask(name, req, sink, gate=None, leave=None):   # leave: hang up after so man
                 call = calls.setdefault(d["index"], dict(id="", type="function", function=dict(name="", arguments="")))
                 call["id"] = d.get("id") or call["id"]
                 for k, v in d.get("function", {}).items(): call["function"][k] += v
+        if not whole: raise RuntimeError("the stream ended before its [DONE]")
         n = usage["completion_tokens"]
         row.update(n=n, prompt=usage["prompt_tokens"], finish=fin, ttft=t[0] - start, first=t[0], last=t[-1], cached=usage["prompt_tokens_details"]["cached_tokens"],
                    tps=(n - 1) / (t[-1] - t[0]) if n > 1 and t[-1] > t[0] else None, text="".join(parts), calls=list(calls.values()), timings=timings)

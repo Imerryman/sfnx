@@ -1,13 +1,16 @@
 """What the reads of DeepSeek's prompts are worth, and what a change of them has to pass, from the table of a `turns=` run (read_gate.sh; FNX_TURNS_TABLE).
 
-    python3 serve/ds41/read_gate.py TABLE [TABLE...] [--runs N] [--also TABLE...]
+    python3 serve/ds41/read_gate.py TABLE [TABLE...] --arms=ARM,ARM.. [--runs N] [--also TABLE...]
+
+--arms: what the lab was asked for, as `turns=` had it. What a table says of itself does not show what is lacking in all of it.
 
 It judges only reads that end where the model's own reply begins; the tokens behind them are that reply's. Text it did not write (a file in a tool's answer) it may predict badly and
 be sure of itself: 4 nats a token at an entropy of 1 behind 124,000 tokens of an agent's conversation, and there any two ways of reading are most of a nat apart, however little
 they differ. Such places go behind --also: listed, not judged.
 
 Nothing is judged by what is left of a run that failed: a run writes down first how many tokens are to come behind each of its reads and, when all have come, that it is through
-(tools/fnx_run.cpp, turns_run). The gate is void when a line of an arm is missing, a run did not get to its end, or there are not N of them.
+(tools/turns.hpp). The gate is void when a line of an arm is missing or has a value that is no number, a run has other arms than it was asked for or did not get to its end, or
+there are not N of them.
 
 Arm 0 has every cold expert on the cards (FNX_DS41_BULK_COPY=2): no row is rounded to 8 bits for the CPU, the yardstick. Arm 1 is the engine as it is set, arm 2 ("moved") the same
 with some experts elsewhere: two answers of which neither is better. Then controls: FNX_DS41_BULK_SUM32=1, which changes how a sum is rounded and nothing
@@ -23,7 +26,7 @@ other bits, or the windows agree with the yardstick and arm 1 does not."""
 import argparse
 import math
 import sys
-from collections import defaultdict, namedtuple
+from collections import Counter, defaultdict, namedtuple
 from pathlib import Path
 
 COST, FARTHER, OFTEN, TIPS = 0.005, 1.25, 3e-3, (0.3, 0.1)
@@ -31,15 +34,16 @@ Row = namedtuple("Row", "cost entropy top lead rows kl")   # kl[k]: KL(arm k | t
 mean = lambda x: sum(x) / max(1, len(x))
 
 
-def read(paths):
-    """The arms' names, the runs' titles, {((run, its read), position): {arm: Row}}, and what of the runs is not there."""
-    names, titles, at, wanted, through = {}, [], defaultdict(dict), {}, set()
+def read(paths, asked=None):
+    """The arms' names, the runs' titles, {((run, its read), position): {arm: Row}}, and what of the runs is not there. asked: the arms every one was to have (None: not checked)"""
+    names, titles, at, wanted, through, arms, broken = {}, [], defaultdict(dict), {}, set(), defaultdict(dict), Counter()
     for path in paths:
         for line in Path(path).read_text().splitlines():
             if line.startswith("# arm "):
                 _, _, i, name = line.split(maxsplit=3)
                 if names.setdefault(int(i), name) != name:
                     raise SystemExit(f"read_gate: arm {i} is '{name}' here and '{names[int(i)]}' before")
+                arms[len(titles)][int(i)] = name
             elif line.startswith("# reads"):
                 wanted[len(titles)] = [int(x) for x in line.split()[2:]]
             elif line.strip() == "# end":
@@ -47,11 +51,22 @@ def read(paths):
             elif line.startswith("#"):
                 titles.append(line[1:].split(":")[0].strip())
             elif line.strip():
-                turn, rows, _, j, arm, rep, cost, entropy, top, lead, *kl = line.split()
-                if rep == "0":
-                    at[(len(titles), int(turn)), int(j)][int(arm)] = Row(float(cost), float(entropy), int(top), float(lead), int(rows), [float(x) for x in kl])
+                try:
+                    turn, rows, _, j, arm, rep, top = (int(line.split()[i]) for i in (0, 1, 2, 3, 4, 5, 8))
+                    cost, entropy, _, lead, *kl = map(float, line.split()[6:])
+                    if len(kl) != len(arms[len(titles)]) or not all(map(math.isfinite, (cost, entropy, lead, *kl))):
+                        raise ValueError
+                except (ValueError, IndexError):   # (nan and inf are neither more nor less than any limit: they would pass)
+                    broken[len(titles)] += 1
+                    continue
+                if not rep:
+                    at[(len(titles), turn), j][arm] = Row(cost, entropy, top, lead, rows, kl)
     missing = []
     for part, title in enumerate(titles, 1):
+        if asked is not None and arms[part] != dict(enumerate(asked)):
+            missing.append(f"{title}: the arms it was asked for, {' and '.join(sorted(set(asked) - set(arms[part].values()))) or 'in their order'}")
+        if broken[part]:
+            missing.append(f"{title}: {broken[part]} lines with a value that is no number, or without one")
         behind = wanted.get(part)
         if not behind:
             missing.append(f"{title}: how many reads it was to have")
@@ -62,12 +77,6 @@ def read(paths):
         if lack:
             missing.append(f"{title}: a line or more at {len(lack)} of {sum(behind)} tokens, the first behind read {lack[0][0]}, token {lack[0][1]}")
     return names, titles, dict(sorted(at.items())), missing
-
-
-def table(paths):
-    """The same without the last, and only positions where every arm is there."""
-    names, titles, at, _ = read(paths)
-    return names, titles, {k: v for k, v in at.items() if len(v) == len(names)}
 
 
 def prices(name):
@@ -137,8 +146,8 @@ def reads(title, at, names, windows, rounding, say):
     return False
 
 
-def report(paths, say=print, also=(), runs=None):
-    names, titles, every, missing = read(paths)
+def report(paths, arms, say=print, also=(), runs=None):
+    names, titles, every, missing = read(paths, arms)
     if runs is not None and len(titles) != runs:
         missing.append(f"{len(titles)} runs are there and not {runs}")
     every = {k: v for k, v in every.items() if len(v) == len(names)}
@@ -187,10 +196,11 @@ def report(paths, say=print, also=(), runs=None):
     if void:
         say(f"THE GATE IS VOID ({' and '.join(void)}): a sum rounded otherwise fails it too. These places tip by themselves; no verdict above counts")
     if also:
-        names, titles, every = table(also)
+        names, titles, every, lacks = read(also)
+        every = {k: v for k, v in every.items() if len(v) == len(names)}
         find = lambda f: next((i for i in sorted(names) if i > 2 and f(names[i])), None)
         windows, rounding = find(lambda x: x.startswith("FNX_DS41_BULK_LEAST=")), find(lambda x: x == "FNX_DS41_BULK_SUM32=1")
-        say("For the record, not judged:")
+        say("For the record, not judged" + (" (not all of it is there)" if lacks else "") + ":")
         for part, title in enumerate(titles, 1):
             if here := {k: v for k, v in every.items() if k[0][0] == part}:
                 reads(title, here, names, windows, rounding, say)
@@ -200,7 +210,8 @@ def report(paths, say=print, also=(), runs=None):
 if __name__ == "__main__":
     ask = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ask.add_argument("tables", nargs="+")
+    ask.add_argument("--arms", required=True)
     ask.add_argument("--runs", type=int)
     ask.add_argument("--also", nargs="+", default=[])
     given = ask.parse_args()
-    sys.exit(report(given.tables, also=given.also, runs=given.runs))
+    sys.exit(report(given.tables, given.arms.split(","), also=given.also, runs=given.runs))
