@@ -1426,13 +1426,16 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
                 if (b.route_cnt) route_count(p.topi, P, b.route_cnt + (size_t) (NL + l) * NEXP, s);
                 k_pf_jobbase<<<1, NEXP, 0, s>>>(p.cnt, p.jbase, p.njobs);
                 k_pf_fill<<<NEXP, PF_FILL_THREADS, 0, s>>>(p.topi, P, p.cnt, p.jbase, p.jobs_gu, p.jobs_dn);
+                // the jobs this chunk can have at most, which the launches below are sized to (blocks past the real count end at
+                // once, 50 a job of them): an expert's pairs in jobs of PF_JOB, its last one part full
+                const int jobs_cap = std::min(pf_jobs_, P / PF_JOB + std::min(P, NEXP));
                 if (p.moe_q8) {
-                    moe_gate_up_big(gu_e, L.gu_e_stride, p.jobs_gu, p.njobs, pf_jobs_, p.xq, p.gu, s);
-                    moe_down_big(down_e, L.down_e_stride, p.jobs_dn, p.njobs, pf_jobs_, p.gu, p.part, s);
+                    moe_gate_up_big(gu_e, L.gu_e_stride, p.jobs_gu, p.njobs, jobs_cap, p.xq, p.gu, s);
+                    moe_down_big(down_e, L.down_e_stride, p.jobs_dn, p.njobs, jobs_cap, p.gu, p.part, s);
                 } else {
-                    moe_gate_up_mma(gu_e, L.gu_e_stride, p.jobs_gu, p.njobs, pf_jobs_, reinterpret_cast<const uint16_t*>(p.xh), p.gu, s);
+                    moe_gate_up_mma(gu_e, L.gu_e_stride, p.jobs_gu, p.njobs, jobs_cap, reinterpret_cast<const uint16_t*>(p.xh), p.gu, s);
                     swiglu_h16(p.gu, ffs, P, p.h16, s);
-                    moe_down_mma(down_e, L.down_e_stride, p.jobs_dn, p.njobs, pf_jobs_, p.h16, p.part, s);
+                    moe_down_mma(down_e, L.down_e_stride, p.jobs_dn, p.njobs, jobs_cap, p.h16, p.part, s);
                 }
                 if (staging && j == nk - 1) ckc(cudaEventRecord(p.ev_done[l & 1], s), "stage done");
                 // the shared expert: rows P + t of part
