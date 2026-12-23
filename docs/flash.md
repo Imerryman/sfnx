@@ -5,7 +5,8 @@ measurements. We have no figures on which experts Flash picks, so every speed is
 even, and even. The first is the likeliest, the last the worst. A short run on another engine is prepared (`serve/flash/`) to replace the guess.
 
 **State of the port:** the sizes, the file contract, the router's and the decay's formulas, the tokenizer pack and the tools for a small test model
-are written; none of it has met a compiler yet. The kernels and the engine still know Nano only. The checklist below says what comes next.
+are written and pass their checks on a CI machine, on upstream and on the DeepSeek branch. The kernels and the engine still know Nano only. The
+checklist below says what comes next.
 
 ## In short
 
@@ -153,7 +154,7 @@ a day, M a few days, L a week or more.
 
 | | Step | Files | Proof | Waits for |
 |---|---|---|---|---|
-| 1 | Sizes, file contract, logit bias and decay floor, tokenizer pack. *Written* (S) | `nano_model.hpp`, `nano_math.hpp`, `model.hpp`, `card_split.hpp`, `model.cpp`, `data/flash-layout`, `data/tokenizer-flash`, `flash.mk` | `flash_contract_test`, `flash_math_test` against llama.cpp's operators, `test_flash_pack`; Nano's kernels the same PTX as before | a CI run |
+| 1 | Sizes, file contract, logit bias and decay floor, tokenizer pack. *Written* (S) | `nano_model.hpp`, `nano_math.hpp`, `model.hpp`, `card_split.hpp`, `model.cpp`, `data/flash-layout`, `data/tokenizer-flash`, `flash.mk` | `flash_contract_test`, `flash_math_test` against llama.cpp's operators, `test_flash_pack`: they pass. Nano's kernels the same PTX as before | nothing |
 | 2 | A test model of five blocks: 0-4, the draft block, embeddings, head. Every kind of block in 23.1 GB. *Written* (S) | `tools/gguf_cut.py`, `FNX_FLASH_BLOCKS=5` | llama.cpp's streams after blocks 0-4 are the whole model's | 23 GB of room on the GPU host |
 | 3 | llama.cpp's reference values: streams, picks with the gap to the eleventh, the indexer's rows, logits, the draft chain, the GDP state. *Written* (S) | `tools/flash_ref.cpp` | two chunk sizes agree; CPU against cards gives the bar (Nano's KL: 3.3e-3 to 3.8e-3) | step 2 |
 | 4 | **The quality score**, on llama.cpp (S, then a night of cards or two) | `serve/flash/quality.sh` | right within two tries: Qwen has 84.4%, DeepSeek its own on the same order | a llama.cpp build; the cards |

@@ -40,4 +40,5 @@ It never stops early for success: Flash has to reach Qwen's 84.4% on all 225, an
 
 At Nano's 10,300 tokens an exercise the first 60 are 620,000 tokens: five to six hours at 35 tok/s, a night. All 225 would be about 20 hours.
 
-State: the speed test's scripts passed a rehearsal on a CI VM with maya-nemochonk on the CPU. The quality trial has not been rehearsed.
+State: both kits passed a rehearsal on a CI machine with llama.cpp on the CPU (`rehearse.sh`), the trial with a stand-in for the bench's own script and
+Aider's image; Maya's arm passed an earlier one. Neither has run on cards.
