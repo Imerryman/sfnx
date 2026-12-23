@@ -269,11 +269,6 @@ five seconds in the server's log.
 - **`FNX_DS41_NEXT_FIRST=1`**: with two groups, the other one's window goes on to the second stage as soon as this one's draft is back. Without it
   that waits until this group's next window is launched and the experts to move are chosen, 3 to 4 ms in which the second stage stands still.
   The same tokens. No gain on six cards, whose first stage is the one that is full; it is for a second stage with the drafter and as much to do.
-- **`FNX_DS41_STAGE_QUEUE=1`**: a queue for each stage gives its cards out (`src/ds41_stage_queue.hpp`), and a window's parts are launched on the
-  queue's thread. One job runs and one lies behind it. A window that has waited 30 ms comes first, then a read's layer that has all it needs, then
-  other windows; behind a window's last part the stage is kept for its draft. It includes `_NEXT_FIRST`, and two groups' windows go on
-  beside a read. Somebody who waits there for 20 s fails the engine, with a line that says who waits for what. The same tokens with a fixed placement.
-  Nothing on six cards, whose first stage is never idle: there is nothing to give out better. Eight cards are to be measured.
 - **`FNX_DS41_FETCH=1`**: what a window and a draft get from the host is fetched by a kernel. A card takes copies from the host through one engine
   in their order, so those few hundred KB waited behind an expert on its way. 0 to 1%.
 - **`FNX_DS41_DRAFT_FAST=2`**: a draft beside a window no longer walks its boundaries through one block, which makes it 9.5 ms and not 4.9. 6% for two streams

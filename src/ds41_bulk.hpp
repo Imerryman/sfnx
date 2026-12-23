@@ -16,7 +16,6 @@ struct CardBuf;
 namespace ds41 {
 struct Runtime;
 struct BusyClock;
-class StageQueue;
 
 // The room it takes in a card's scratch arena, whatever part of the chunk's rows the card keeps.
 size_t bulk_bytes(const BulkOption&, const CardPlan&, const StagePlan&, int context);
@@ -47,7 +46,6 @@ public:
     // Whoever launches on a stage's cards holds its gate, for all of them together: a window's cards wait for each other inside their kernels,
     // and must find the read's launches before or after them alike.
     std::mutex& gate(int stage);
-    void queues(StageQueue* first, StageQueue* second);   // FNX_DS41_STAGE_QUEUE=1: the stages' turns are given out by these, and nobody asks for the gates
     std::exception_ptr beside_failed;   // what the last read's `beside` threw. The read was finished all the same.
     bool reading() const;
     int lane = 0;                   // the current lane's number, for the draft

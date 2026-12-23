@@ -5,7 +5,6 @@
 #if FNX_DS41
 #include "ds41_busy_clock.hpp"
 #include "ds41_prompt_pipeline.hpp"
-#include "ds41_stage_queue.hpp"
 #include "ds41_verify_timing.hpp"
 #endif
 #include "pipe.hpp"
@@ -157,10 +156,10 @@ struct CardPool {
     unsigned gen = 0;
     int left = 0;
     bool quit = false;
-    std::vector<std::exception_ptr> err;
+    std::exception_ptr err[NCARD];
     int dev0 = 0;
-    explicit CardPool(const std::vector<int>& devs) : err(devs.size()), dev0(devs[0]) {
-        for (int c = 1; c < (int) devs.size(); ++c)
+    explicit CardPool(const std::vector<int>& devs) : dev0(devs[0]) {
+        for (int c = 1; c < NCARD; ++c)
             th.emplace_back([this, c, d = devs[(size_t) c]] {
                 const cudaError_t set = cudaSetDevice(d);
                 unsigned seen = 0;
@@ -176,7 +175,7 @@ struct CardPool {
                     try {
                         if (set != cudaSuccess) throw std::runtime_error(std::string("card pool: cudaSetDevice: ") + cudaGetErrorString(set));
                         (*f)(c);
-                    } catch (...) { err[(size_t) c] = std::current_exception(); }
+                    } catch (...) { err[c] = std::current_exception(); }
                     std::lock_guard<std::mutex> l(mu);
                     if (--left == 0) done.notify_one();
                 }
@@ -194,7 +193,7 @@ struct CardPool {
         {
             std::lock_guard<std::mutex> l(mu);
             job = &f;
-            left = (int) th.size();
+            left = NCARD - 1;
             ++gen;
             for (auto& e : err) e = nullptr;
         }
@@ -222,20 +221,6 @@ void Engine::on_cards(const std::function<void(int)>& f) {
     }
     pool_->run(f);
 }
-
-#if FNX_DS41
-// The same for one stage's cards, on threads of the stage's own: two callers may each launch on a stage.
-void Engine::on_stage(int s, const std::function<void(int)>& f) {
-    auto& pool = stage_pools_.at((size_t) s);
-    const int c0 = stage(s).c0;
-    if (!pool) {
-        std::vector<int> devs;
-        for (int i = 0; i < stage(s).nc; ++i) devs.push_back(cb_[(size_t) (c0 + i)]->dev);
-        pool = std::make_shared<CardPool>(devs);
-    }
-    pool->run([&](int i) { f(c0 + i); });
-}
-#endif
 
 unsigned Engine::ring_tag() {
     tags_room(1);
@@ -408,8 +393,6 @@ std::vector<BlockDraft> Engine::draft_block(const std::vector<int>& lanes,const 
     const auto t0=std::chrono::steady_clock::now();
 #if FNX_DS41
     block_source_->alone(in_flight()==0&&!bulk_reading());
-    // The sampler is through, and this draft runs on the first stage's cards: the last stage has nothing to wait for.
-    if(stage_of(m_.ds41_rt->plan.draft.owner)!=nstages()-1)start_next();
 #else
     block_source_->alone(in_flight()==0);
 #endif
@@ -423,9 +406,6 @@ std::vector<BlockDraft> Engine::draft_block(const std::vector<int>& lanes,const 
 // ---- end ds41 WP11b
 // Every card idle before releasing graphs, block source and owned allocations.
 Engine::~Engine() {
-#if FNX_DS41
-    while (!queues_.empty()) queues_.pop_back();   // (their threads launch on the cards, and a later stage's asks the one before)
-#endif
     cudaError_t first = cudaSuccess;
     auto remember = [&](cudaError_t status) {
         if (first == cudaSuccess) first = status;

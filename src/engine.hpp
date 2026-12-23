@@ -37,7 +37,6 @@ struct RouteSnapshot;
 struct VerifyTiming;
 class Bulk;
 struct BusyClock;
-class StageQueue;
 }
 #endif
 struct CardPool;
@@ -196,8 +195,6 @@ public:
     int bulk_most = 0;   // rows of a chunk at most in the bulk reads to come; 0: as FNX_DS41_BULK_ROWS says
     std::function<void(int)> bulk_through;   // ds41_bulk.hpp: how many rows of a bulk read are through, a chunk at a time; pos() stays where it was till the end
     std::function<bool()> bulk_beside;   // ds41_bulk.hpp: other lanes' windows while one reads; false: none just now. Null: nothing runs beside it
-    std::function<void()> bulk_beside_end;   // the read is over: what bulk_beside has left in flight is settled. Null: it leaves nothing
-    bool stage_queues() const { return !queues_.empty(); }   // FNX_DS41_STAGE_QUEUE=1: windows may stay in flight between two calls of bulk_beside
     bool bulk_reading() const;   // right now (asked by what runs beside the read)
     bool reads_in_bulk() const;
     int bulk_beside_from() const;   // FNX_DS41_BULK_BESIDE_FROM
@@ -516,14 +513,6 @@ private:
     struct LaneCopy;
     std::vector<LaneCopy> lane_copy(size_t rows) const;
     unsigned tag_end_ = TAG_END;               // FNX_DS41_RING_TAGS: the rings are cleared after so many, to have it happen in a short run
-    // FNX_DS41_STAGE_QUEUE=1: a stage's cards are given out by its queue (ds41_stage_queue.hpp), and a window's parts are launched on that queue's
-    // thread. Empty: whoever launches first has them.
-    std::vector<std::shared_ptr<ds41::StageQueue>> queues_;   // by stage
-    std::vector<std::shared_ptr<CardPool>> stage_pools_;
-    Ticket settled_ = 0;                       // the window finished last
-    void on_stage(int s, const std::function<void(int)>& f);
-    void stage_post(StageWin& w);
-    std::function<bool()> stage_ended(const StageWin& w, int s) const;
     int graph_limit_ = -1;                     // FNX_DS41_GRAPH_LIMIT: as if the cards had room for so many window graphs, to try what happens then
     int plain_windows_ = 0;                    // so many more windows without a graph before the next try to record one
     int graphs_held() const;
@@ -545,7 +534,6 @@ private:
     void stages_init();                        // the scheduler, links and slots' host buffers (the model's Engine ctor)
 #if FNX_DS41
     std::unique_lock<std::mutex> bulk_gate(int stage) const;   // held around a window's launch on the stage's cards: a bulk read launches there too
-    std::shared_ptr<void> stage_hold(int stage) const;         // for a recording or a draft there, with a stage queue too
 #endif
     void stage_select(int slot);               // every card's window outputs pointed at slot's (the model's card_slot)
     StageWin& stage_launch(StageKind kind, const std::vector<int>& lanes, const std::vector<int>& counts, const std::vector<int>& tokens);
@@ -553,10 +541,7 @@ private:
 #if FNX_DS41
     void stage_capture_rows();
 #endif
-    void stage_inputs(StageWin& w);
     void stage_part(StageWin& w, int s);       // stage s's part of w on its cards: uploads, graph launch, downloads
-    template <class Each> void stage_send(const StageWin& w, int s, Each each);
-    void stage_results(const StageWin& w, int card);
     std::vector<int> stage_finish(StageWin& w);   // its later stages' parts (and earlier windows' due), wait, its tokens
     void stage_drain();                        // every window's parts enqueued and done: every card idle (a ring clear)
     void stage_commit(StageWin& w, const std::vector<int>& keep);   // a rows window's commit (commit_rows' copies) and its release

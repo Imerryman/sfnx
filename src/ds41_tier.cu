@@ -767,16 +767,11 @@ void adapt_reset(Runtime& rt) {
     for (int l = 0; l < NL; ++l)
         for (int e = 0; e < NEXP; ++e) t.in_vram[size_t(l) * NEXP + e] = char(rt.plan.resident[l][e] != 0);
 }
-std::vector<ExpertSwap> adapt_due(Runtime& rt, int stage, unsigned ticket) {
-    std::vector<ExpertSwap> out;
-    if (rt.cpu_tier && rt.cpu_tier->residency)
-        for (const auto& f : rt.cpu_tier->residency->flips(stage, ticket)) out.push_back({f.layer, f.in, f.out, f.slot});
-    return out;
-}
-void adapt_flip(Runtime& rt, int stage, unsigned ticket) { adapt_apply(rt, stage, adapt_due(rt, stage, ticket)); }
-void adapt_apply(Runtime& rt, int stage, const std::vector<ExpertSwap>& due) {
-    if (due.empty()) return;
+void adapt_flip(Runtime& rt, int stage, unsigned ticket) {
+    if (!rt.cpu_tier || !rt.cpu_tier->residency) return;
     auto& t = *rt.cpu_tier;
+    const auto& due = t.residency->flips(stage, ticket);
+    if (due.empty()) return;
     for (const auto& d : due) t.in_vram[size_t(d.layer) * NEXP + d.in] = 1, t.in_vram[size_t(d.layer) * NEXP + d.out] = 0;
     const auto& st = rt.plan.model.stages[stage];
     for (int k = st.card0; k < st.card0 + st.ncard; ++k) {
