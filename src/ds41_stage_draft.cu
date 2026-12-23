@@ -182,6 +182,8 @@ void DsStageSource::record() {
         for (auto& p : parts_) p->record(L);
 }
 DsSeeds& DsStageSource::seeds(int card) { return *parts_.at(size_t(card)); }
+const DsScratch& DsStageSource::scratch(int card) const { return parts_.at(size_t(card))->scratch; }
+const float* DsStageSource::confidences(int card) const { return parts_.at(size_t(card))->out->confidence; }
 size_t DsStageSource::weight_bytes(int card) const { return parts_.at(size_t(card))->weights->bytes; }
 size_t DsStageSource::buffer_bytes(int card) const { return parts_.at(size_t(card))->bytes; }
 size_t DsStageSource::buffers_for(int lanes, int cards) {

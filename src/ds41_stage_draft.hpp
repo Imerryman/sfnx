@@ -26,6 +26,9 @@ public:
     void record() override;
     void exclusive(std::function<std::unique_lock<std::mutex>()> lock) override { lock_ = std::move(lock); }   // for all of the stage's streams
     DsSeeds& seeds(int card);
+    // For the test: what the last pass left on a card, every row's picks and h, the card's rows of the logits; and the confidences, on the card
+    const DsScratch& scratch(int card) const;
+    const float* confidences(int card) const;
     size_t weight_bytes(int card) const;
     size_t buffer_bytes(int card) const;
     static size_t buffers_for(int lanes, int cards);   // what a part takes on its card beside its weights
