@@ -18,13 +18,13 @@ class ControlCancelTest(unittest.TestCase):
         for l in lines:
             eng.lines.put(l)
         eng.sent = []
-        eng._send = eng.sent.append
+        eng._send = lambda text, run=None: eng.sent.append(text)
         eng._ctl_mode = "solo"
         eng._ctl_result = None
         eng.progress = None
         eng.prefill_tok_s_mean = None
         eng._last_done = None
-        eng._parse_done = lambda line: None
+        eng._parse_done = lambda line, run=None: None
         return eng
 
     def test_stop_during_prompt_read(self):

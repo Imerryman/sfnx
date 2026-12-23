@@ -88,6 +88,7 @@ struct CachedConv {
     std::vector<std::shared_ptr<Engine::SeqState>> ckpts;
     size_t len = 0;   // its tokens
     long used = 0;    // last use, for eviction
+    bool first = false;   // a first message (system prompt, tools) on its own: it stays parked when a conversation starts from it
 };
 // the parked conversations of one engine, shared by its sessions: a conversation parked from one lane can come back on
 // another
@@ -161,6 +162,7 @@ private:
     size_t bytes_held() const;
     void evict(size_t need);
     void park_live_();
+    void read_prompt_(const std::vector<int>& prompt, GenStats& st, const std::function<void(int, int)>& progress, const ReadHints& hints);
     void checkpoint(Conv& c);
     std::vector<int> prompt_;   // the prompt being answered (its last token not yet in the engine)
     GenStats* timing_ = nullptr;   // generate()'s stats while it runs

@@ -207,7 +207,7 @@ class ParallelServiceYield(tp.FakeEngineCase):
         with e.slot_cv:                                 # slot 1 is someone else's: this request goes to slot 0 (BGEN)
             e.slot_busy[1] = True
             e.slot_claims.add(1)
-        g = e.generate_batched(list(b"LONGREPLY please"), 60, {}, threading.Event())
+        g = e.generate(list(b"LONGREPLY please"), 60, {}, threading.Event())
         got = []
         for t in g:
             if t is not None:
@@ -281,7 +281,7 @@ class ParallelServiceYield(tp.FakeEngineCase):
         errors = [json.loads(x[6:]) for x in lines if x.startswith("data: {") and '"error"' in x]
         self.assertEqual(len(errors), 1, lines)
         self.assertIn("given to another request", errors[0]["error"]["message"])
-        self.assertEqual(lines[-1], "data: [DONE]")
+        self.assertEqual(json.loads(lines[-1][6:]), errors[0])          # the last word: no [DONE], as after a whole reply
 
     def test_a_request_from_an_engine_since_restarted_leaves_the_new_ones_slots_alone(self):
         """A request whose consumer leaves only after the engine was restarted: its slot is the new engine's now, held
@@ -291,7 +291,7 @@ class ParallelServiceYield(tp.FakeEngineCase):
         with e.slot_cv:
             e.slot_busy[1] = True
             e.slot_claims.add(1)
-        g = e.generate_batched(list(b"LONGREPLY please"), 60, {}, threading.Event())
+        g = e.generate(list(b"LONGREPLY please"), 60, {}, threading.Event())
         got = 0
         for t in g:
             got += t is not None

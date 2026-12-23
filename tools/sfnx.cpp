@@ -1095,7 +1095,7 @@ struct Server {
         const bool more = !is_eos(tok) && r.max_new > 1;
         // the draft layer over the window's rows, where it reads them, before the admission is answered: should the last stage's
         // process fail there, no request was told that it succeeded. Else the answer comes first, and the reply's state after it
-        const bool drafts = dec && (rows > 1 || fnx::reads_last_rows());
+        const bool drafts = dec && fnx::batch_drafts() == fnx::BatchDrafts::mtp && (rows > 1 || fnx::reads_last_rows());
         const auto start = [&] {
             std::vector<int> ctx(r.ids);
             ctx.push_back(tok);
@@ -1123,6 +1123,7 @@ struct Server {
                      st.prompt_tokens, st.reused, st.prompt_tokens - st.reused, st.prompt_ms, busy);
     }
 
+    std::chrono::milliseconds look_every = UPKEEP;   // run(), with nothing asked and nothing decoding (sfnx_server_test: sooner)
     void run() {
         std::string line;
         long seq = 0;
@@ -1130,7 +1131,7 @@ struct Server {
             // requests first; the decoding slots' window when none is waiting
             upkeep();
             if (!any_decoding()) e.check_pair();   // idle: no call finds out that the two processes' pair was stopped
-            if (!in.next(line, seq, !any_decoding(), std::chrono::duration_cast<std::chrono::milliseconds>(UPKEEP))) {
+            if (!in.next(line, seq, !any_decoding(), look_every)) {
                 if (in.closed()) { drain_pipe(); return; }
                 decode_step();
                 continue;

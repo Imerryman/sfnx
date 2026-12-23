@@ -7,18 +7,24 @@
 //   4. the other process taking a command and never answering: every wait of the engine's ends at the channel's limit; the
 //      other process gone (killed, its parent having reaped it or not): the waiter's exception says so;
 //   5. a stale pair: a process with another FNX_PIPE_ID does not attach;
-//   6. prompts read through Engine::prefill's own loop, windows and ended reads between their passes (read_prompts).
+//   6. prompts read through Engine::prefill's own loop, windows and ended reads between their passes (read_prompts);
+//   7. a stop's reason: waited for by a process that looks while it is written, and a stop without one, its process killed
+//      over it.
 // A step limit (alarm) turns a hang into a failure. Exit 0 when all pass.
 #include <signal.h>
+#include <sys/mman.h>
+#include <sys/resource.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <random>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "../src/pipe_remote.hpp"
@@ -237,6 +243,39 @@ void read_prompts(const std::shared_ptr<PipeRemote>& r) {
     check(rows == was && last[0] == 508 && last[1] == 98 && drafts == 1, "an embedded chunk's rows for the draft layer");
     std::printf("prompt reads: 96, %u chunks through the link, each pass told in its turn, a window after every chunk: %s\n", ran, fails ? "FAIL" : "ok");
 }
+
+// A reason in a page that cannot be read: hold(until), and whoever copies it stands still there for 50 ms, less when until()
+// comes true (`early`); hold(nullptr), and it is killed there
+struct Slow {
+    static inline char* page = nullptr;
+    static inline std::function<bool()> waiting;
+    static inline bool copied = false, early = false;
+    std::string text;
+    Slow() {
+        text.assign((size_t) 64 << 20, 'w');    // so long that malloc maps pages of its own for it
+        text[sizeof(PipeHdr::err) - 2] = '!';   // the last that fits
+        page = (char*) ((uintptr_t) text.data() & ~(uintptr_t) 4095);
+        if (text.data() - page > 64) throw std::runtime_error("the reason shares its first page");
+    }
+    void hold(std::function<bool()> until) {
+        waiting = std::move(until), copied = early = false;
+        struct sigaction sa = {};
+        sa.sa_flags = SA_SIGINFO, sa.sa_sigaction = fault;
+        if (waiting) sigaction(SIGSEGV, &sa, nullptr);
+        else signal(SIGSEGV, SIG_DFL);
+        if (mprotect(page, 4096, PROT_NONE)) throw std::runtime_error("mprotect");
+    }
+    static void fault(int, siginfo_t* at, void*) {
+        if ((char*) at->si_addr < page || (char*) at->si_addr >= page + 4096) {
+            signal(SIGSEGV, SIG_DFL);   // somebody else's: it faults again
+            return;
+        }
+        copied = true;
+        for (int i = 0; i < 50 && !early; ++i) usleep(1000), early = waiting();
+        mprotect(page, 4096, PROT_READ | PROT_WRITE);
+        signal(SIGSEGV, SIG_DFL);
+    }
+};
 
 pid_t spawn(const std::string& path, uint64_t id) {
     const pid_t p = fork();
@@ -468,6 +507,54 @@ static int run() {
         a.hdr()->version = PIPE_SHM_VERSION;
         PipeChan same;
         same.attach(path, 10, 1);
+    }
+    // ---- 7: the reason a pair stopped for is there with the stop
+    {
+        auto said = [](const PipeChan& ch) {
+            try {
+                ch.check_stopped();
+            } catch (const std::exception& e) {
+                return std::string(e.what());
+            }
+            return std::string();
+        };
+        Slow why;
+        {
+            PipeChan a, b;
+            a.create(path, small_layout(), 12);
+            b.attach(path, 12, 1);
+            std::string heard;
+            std::atomic<bool> back{false};
+            std::thread other([&] {   // looks all the time
+                while ((heard = said(b)).empty()) {}
+                back = true;
+            });
+            why.hold([&] { return back.load(); });
+            a.fail(why.text);
+            other.join();
+            check(Slow::copied && !Slow::early, "the stop was told of before its reason was written");
+            check(heard == "pipeline stage 0 stopped: " + why.text.substr(0, sizeof(PipeHdr::err) - 1), "the whole reason, not: " + heard.substr(0, 60));
+        }
+        // and one whose process is killed over it
+        PipeChan a, b;
+        a.create(path, small_layout(), 13);
+        b.attach(path, 13, 1);
+        const pid_t gone = fork();
+        if (gone == 0) {
+            const struct rlimit no_core = {0, 0};
+            setrlimit(RLIMIT_CORE, &no_core);
+            why.hold(nullptr);
+            a.fail(why.text);
+            _exit(0);
+        }
+        int st = 0;
+        waitpid(gone, &st, 0);
+        const auto t0 = std::chrono::steady_clock::now();
+        const std::string none = said(b);
+        const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+        check(WIFSIGNALED(st) && none == "pipeline stage 0 stopped: it did not get to say why" && s < 5,
+              "a stop that never says why: '" + none.substr(0, 60) + "' after " + std::to_string(s) + " s");
+        std::printf("a stop's reason: waited for while it is written, and for %.1f s when its process ended over it: %s\n", s, fails ? "FAIL" : "ok");
     }
     unlink(path.c_str());
     std::printf(fails ? "pipe_chan_test: %d failure(s)\n" : "pipe_chan_test: ok\n", fails);

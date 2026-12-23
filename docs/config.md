@@ -8,7 +8,7 @@ lands off by default until the GPU checks pass ([docs/verification.md](verificat
 
 | File | What it is |
 | --- | --- |
-| `serve/sfnx.json` | prod: Qwen4-35B-A3B Q8_0, for the default build ([Model](#model)): 262,144 context, 6 lanes, int8 K/V and the arena, every expert in VRAM, its own draft layer (`--mtp nextn`), `--spec 6`, `--lookup 15`, conversation cache 131072 MiB, vision on card 2. The unit runs it on port 8080. `models` must point at the folder holding `Q8_0/Qwen4-35B-A3B-Q8_0-00001-of-00002.gguf` and its `mmproj-F16.gguf` |
+| `serve/sfnx.json` | prod: Qwen4-35B-A3B Q8_0, for the default build ([Model](#model)): 262,144 context, 6 lanes, int8 K/V and the arena, every expert in VRAM, its own draft layer (`--mtp nextn`), `--spec 6`, `--lookup 15`, conversation cache 131072 MiB, vision on card 2 with 2.5 GiB a card kept from the arena's own pool for it (`FNX_ARENA_RESERVE_MIB`, so the encoder still fits on card 2 if it restarts). The unit runs it on port 8080. `models` must point at the folder holding `Q8_0/Qwen4-35B-A3B-Q8_0-00001-of-00002.gguf` and its `mmproj-F16.gguf` |
 | `serve/sfnx-fnx.json` | Qwen3.8-Flash-Next UD-Q4_K_XL, for an engine built with `make FNX_MODEL=fnx`: 262,144 context, 6 lanes, int8 K/V and the arena, conversation cache 131072 MiB, vision on card 2, port 8095. `models` must point at the folder holding Flash-Next's `UD-Q4_K_XL/` and its `mmproj-F16.gguf`. The configs below up to the 27B's are Flash-Next's too, for the same build |
 | `serve/sfnx-q8.json` | Flash-Next's Q8_0: 58 GiB of experts in RAM, int8 K/V, a 64 GiB conversation cache ([docs/memory.md](memory.md)) |
 | `serve/sfnx-gap.json` | a check config: prod's 262k context with a 440-page own pool (`FNX_ARENA_BASE_PAGES`), so reads and decodes lend |
@@ -53,6 +53,17 @@ conversation's next turn), against what is left of the read by its last progress
 holds and, with a conversation cache, the last conversations answered, as many as there are slots, those that ran alone
 among them; one that its log says was evicted no longer counts. Off, a returning 150k-token conversation with a 100-token
 turn counts as 150k and waits out any shorter cold read.
+
+`engine_silence_s` (seconds; 0: never): an engine that owes a request something and prints nothing for this long is ended, its
+requests end with an error, and the next one starts it again, as after a crash (a `stage` pair ends the front end, whose unit
+starts both). One stuck inside a CUDA call would hold every request for good: its process lives. With batch slots the default
+is 120, and a second more for every 500 tokens of the prompt it is at that no progress line has told of yet: a prompt it holds
+in its cache counts whole until then. Every line it prints counts, and nothing does while it is idle or loads. With one
+request at a time the default is 300, and the first prompt chunk's time at 50 tokens a second. With batch slots its `log` gets
+a report first, in 30 seconds at most: what was open, its threads' states, the stacks where gdb is installed and may attach,
+the cards' use. To look at a stuck engine by hand, set this to 0 and take `nvidia-smi` and
+`gdb -nx -batch -iex "set print frame-arguments none" -iex "set print entry-values no" -p PID -ex "thread apply all bt 16"`
+(without those two settings a stack shows arguments, a prompt's text among them).
 
 `capture: {"dir": "/abs/dir", "max_gib": 8}` (default off): each finished request's prompt and output token ids, with
 the figures the server keeps for it (finish, reused tokens, prompt and decode times, drafts offered and accepted, the
@@ -302,7 +313,7 @@ The ones that change results or are worth knowing. The rest are kernel-level tun
 | Setting | Effect |
 | --- | --- |
 | `FNX_ARENA=0` | turn the arena off: the pool is fixed and conversations park instead of borrowing expert memory. On unless set — prod sets nothing for it, `serve/sfnx-q8.json` sets 0 |
-| `FNX_ARENA_RESERVE_MIB=N` | VRAM held back for what is allocated after the arena: the window graphs captured at first use, cuBLAS's workspaces, the lanes' page tables. The decode and prompt buffers and the draft layer are allocated before the arena is sized, so they need no share of it. Default 512: those took ~270 MiB a card on three cards and ~340 on two, through one to six lanes with batched drafts and a 114k prompt; 768 on a first stage with `FNX_AHEAD=1`, which captures a lone lane's windows twice |
+| `FNX_ARENA_RESERVE_MIB=N` | VRAM held back for what is allocated after the arena: the window graphs captured at first use, cuBLAS's workspaces, the lanes' page tables. The decode and prompt buffers and the draft layer are allocated before the arena is sized, so they need no share of it. Default 512: those took ~270 MiB a card on three cards and ~340 on two, through one to six lanes with batched drafts and a 114k prompt; 768 on a first stage with `FNX_AHEAD=1`, which captures a lone lane's windows twice. The default stays 512 even though it also sets the ceiling `FNX_ARENA_OWN_CAP=vram` (the default) fills the own pool's tightest card to — prod already runs it. A config whose `vision` section shares a card with the arena (`serve/sfnx.json`, `-fnx`, `-gap`, `-4card`) needs more: with only 512 free, the picture encoder fits once at startup but not if it restarts later (the arena has since grown to fill the gap), and pictures move to the CPU for good — `serve/sfnx-q8.json` also has a `vision` section but is not exposed this way, since it sets `FNX_ARENA=0`. `serve/sfnx.json` raises it to 2560, as `serve/sfnx-27b.json` and `serve/sfnx-nano.json` raise their own `FNX_KV_RESERVE_MIB` to 2560 and 2048 for the same reason; `-fnx`, `-gap` and `-4card` have not been changed |
 | `FNX_ARENA_BASE_PAGES=N` | the pool's own pages, fixed — for the checks |
 | `FNX_ARENA_OWN_CAP=ctx` | cap the pool's own pages at the context's and the lanes' blocks, as before; default `vram`: every page the tightest card holds past its slots and the reserve |
 | `FNX_EXPERT_RAM_GIB=N` | keep the coldest N GiB of experts in page-locked RAM. Needs `FNX_EXPERT_PROFILE` |

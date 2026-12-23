@@ -98,7 +98,7 @@ class Structured(unittest.TestCase):
                 _, raw = self.chat(script, stream=True)
                 self.assertIn('"structured_output_failed"', raw)
                 self.assertNotIn('"delta"', raw)
-                self.assertIn("data: [DONE]", raw)
+                self.assertNotIn("[DONE]", raw)
 
     def test_object_mode_strict_json_and_truncation(self):
         fmt = {"type": "json_object"}

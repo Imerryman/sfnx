@@ -52,12 +52,12 @@ else:
             sys.exit(8)
     if os.environ.get('HOLD_READY'):
         time.sleep(5)
-    print('INFO turn=248045', flush=True)
+    print('INFO turn=248045' + os.environ.get('INFO_MORE', ''), flush=True)
     print('READY 4096 stop', flush=True)
     for line in sys.stdin:
         if line.strip() == 'QUIT':
             break
-        if line.startswith('GEN '):
+        if line.startswith('GEN ') and not os.environ.get('DEAF'):
             print('DONE 0 0 0', flush=True)
 '''
 
@@ -205,9 +205,12 @@ def test_stage_keys_and_valid_config(setup):
         S.check_config_keys(cfg, 'test')
 
 
-@pytest.mark.parametrize('side', ['engine', 'stage'])
+@pytest.mark.parametrize('side', ['engine', 'stage', 'silent'])
 def test_front_exits_nonzero_on_either_child_death(setup, side):
     root, port, cfg = setup
+    if side == 'silent':        # the front's own doing: an engine deaf to its request, and the config's limit
+        cfg['env'].update(INFO_MORE=' batch_slots=2', DEAF='1')
+        cfg.update(parallel=2, engine_silence_s=.5)
     tok = root / 'tok'
     tok.mkdir()
     (tok / 'vocab.json').write_text('{}')
@@ -232,8 +235,16 @@ def test_front_exits_nonzero_on_either_child_death(setup, side):
                     return False
             wait_for(loaded)
             rows = {s: json.loads((root / (s + '.json')).read_text()) for s in ('engine', 'stage')}
-            os.kill(rows[side]['pid'], signal.SIGKILL)
+            if side == 'silent':
+                body = json.dumps(dict(messages=[dict(role='user', content='hello')], max_tokens=9)).encode()
+                with pytest.raises(OSError):    # refused, or cut off as the front ends
+                    urllib.request.urlopen(urllib.request.Request(f'http://127.0.0.1:{port}/v1/chat/completions', body,
+                                                                  {'Content-Type': 'application/json'}), timeout=20)
+            else:
+                os.kill(rows[side]['pid'], signal.SIGKILL)
             assert front.wait(timeout=10) != 0
+            for log_of in ('engine', 'front'):          # what it was at, and why the pair ends
+                assert ('said nothing for' in (root / (log_of + '.log')).read_text()) == (side == 'silent'), log_of
             for row in rows.values():
                 with pytest.raises(ProcessLookupError):
                     os.kill(row['pid'], 0)
@@ -242,6 +253,29 @@ def test_front_exits_nonzero_on_either_child_death(setup, side):
             if front.poll() is None:
                 front.terminate()
                 front.wait(timeout=10)
+
+
+def test_a_first_stage_that_falls_silent_ends_the_pair(setup):
+    root, port, cfg = setup
+    cfg['env']['INFO_MORE'] = ' batch_slots=2'
+    cfg['parallel'] = 2
+    with patch.object(S.StrataEngine, 'batch_silence_s', .5):
+        engine = launch(cfg, port)
+        try:
+            pids = [engine.proc.pid, engine.stage_proc.pid]
+            time.sleep(1)
+            assert engine.alive()                       # nothing asked of it
+            engine.proc.kill = engine.proc.terminate = lambda: None     # stuck in its driver: it does not go
+            engine._send('BGEN 0 5 1,2,3')              # the stand-in answers GEN alone
+            wait_for(lambda: engine.pair_failed and engine.stage_proc.poll() is not None)
+            assert engine.proc.poll() is None and not engine.alive()
+            text = (root / 'engine.log').read_text()
+            assert 'slot 0: a prompt of 3 tokens, 0 read' in text
+            assert all(f'process {pid}: 1 thread(s)' in text for pid in pids)
+            with pytest.raises(S.EngineDied, match='said nothing for .* stopping the staged pair'):
+                engine.restart()
+        finally:
+            engine.close()
 
 
 def test_stage_cpus_outside_container_uses_allowed_cpus(setup, capsys):
@@ -326,7 +360,7 @@ def test_deliberate_reload_preserves_waiters_synchronization(setup):
     import threading
     root, port, cfg = setup
     engine = launch(cfg, port)
-    cv, ctl, lengths = engine.slot_cv, engine.ctl, engine.wait_lens
+    cv, lengths = engine.slot_cv, engine.wait_lens
     old_gen = engine.gen
     ready, woke = threading.Event(), threading.Event()
     engine.waiting = 1
@@ -342,7 +376,7 @@ def test_deliberate_reload_preserves_waiters_synchronization(setup):
     try:
         engine.close()
         engine.restart()
-        assert engine.slot_cv is cv and engine.ctl is ctl and engine.wait_lens is lengths
+        assert engine.slot_cv is cv and engine.wait_lens is lengths
         assert engine.waiting == 1 and lengths == [[42]]
         assert woke.wait(2)
     finally:

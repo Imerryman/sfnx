@@ -61,6 +61,8 @@ active = {}          # slot -> [tokens left, max_new, produced]
 stopped = set()      # BSTOPped slots: they end "cancel"
 fired = set()
 def window():        # one batch window: every active slot one token
+    if len(active) >= 2 and all(produced > 2 for _, _, produced in active.values()):
+        hush("window")
     if fail and len(active) >= 2:     # as the engine: the reason on stdout, then exit code 1
         print("ERR verify batch: layer 34 never rang (graph finished)", flush=True)
         sys.exit(1)
@@ -81,6 +83,14 @@ PPK = int(args[args.index("--pp-every") + 1]) if "--pp-every" in args else 1
 REUSE = "--reuse" in args     # DONE's reused field as the engine gives it: a continued prompt is all held but its last
 def reused(ids):              # token (the request's own output included), a fresh one the first 3 tokens
     return 0 if not REUSE else len(ids) - 1 if continued(ids)[1] else 3
+def opt(name, default):
+    return args[args.index(name) + 1] if name in args else default
+PACE = float(opt("--pace", STEP / 2))         # a prompt chunk's time
+def hush(at):                 # --hush read|window: silent there once in all its starts (--mark FILE: whether it was), as one
+    import os                 # stuck inside a CUDA call: no line, deaf to every command
+    if opt("--hush", None) == at and not os.path.exists(opt("--mark", "")):
+        open(opt("--mark", ""), "w").close()
+        time.sleep(1e6)
 while True:
     try:
         line = lines.get(timeout=STEP if active else None)
@@ -121,10 +131,11 @@ while True:
         # the prompt read: CH tokens a chunk, a PP line each; a BYIELD <s> gives way at a chunk boundary
         given = None
         for q in range(CH, len(ids) - 1, CH):
-            time.sleep(STEP / 2)
+            time.sleep(PACE)
             if (q // CH) % PPK:   # --pp-every K: a PP line and a boundary every K chunks
                 continue
             print(f"PP {q} {len(ids)} 1 1", flush=True)
+            hush("read")
             held = []
             while True:
                 try:
