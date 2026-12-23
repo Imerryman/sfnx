@@ -3,7 +3,7 @@
 #   PARTS=sets, a lab of 22 minutes: today's settings, all of the new ones, and all but one, as one that has to go would leave them. Every one of these arms scores a text in windows of
 #   1 to 16 rows. A story, Rust, two and three writers of code, two windows on their way, a prompt of 128,000 tokens, alone and beside a short one, a temperature above 0, rings cleared on
 #   the way, no graphs;
-#   PARTS=alone, 19 minutes: one setting at a time, the text scored with each; a prompt read in windows of 32 rows, one read in bulk beside a stream, experts that move; every kernel's times
+#   PARTS=alone, 20 minutes: one setting at a time, the text scored with each; rings cleared on the way, no graphs; a prompt read in windows of 32 rows, one read in bulk beside a stream, experts that move; every kernel's times
 #   in a window, traced (BENCH/libtracer.so, where there is one); and last a card that begins a window 12 s after the others: the lab has to end there, without a token of that window.
 # It ends with 0 only if every test passed and every run came, with the settings, tokens, scores and sizes it was asked for. Where a test fails its setting stays out of the lab, with
 # what needs it, and the end is 1 all the same. So is a lab that ran out of time (HOLD: the seconds there are).
@@ -95,7 +95,7 @@ if [[ $PARTS == sets* ]]; then
 fi
 if [[ $PARTS == *alone ]]; then
     for k in $settings; do runs+=" $(one $k $Q $(scores one-$k))"; done
-    runs+=" $(arm) $Q $(arm $all) $Q $three $(arm) $three"
+    runs+=" $(arm) $Q $(arm $all) $Q $rare $three $(arm) $three"
     other="@FNX_DS41_BULK_ROWS=0 $H/h_long_py.bin @FNX_DS41_BULK_ROWS=4096 @FNX_DS41_BULK_BESIDE=8 $R>/bench/long/l_13584.bin @FNX_DS41_BULK_BESIDE="
     other+=" @FNX_DS41_ADAPT_CHECK=1 @FNX_DS41_ADAPT=1 $R $P @FNX_DS41_ADAPT=0 @FNX_DS41_ADAPT_CHECK="   # (experts that move: what they are is checked; when they move may differ)
     runs+=" $other $(arm $all) $other"
