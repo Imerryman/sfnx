@@ -91,7 +91,7 @@ held() {   # held NAME BUILD LIMIT WORK.sh CUT VAR=...      the drafter on card 
     flock -w 7200 "$LOCK" "$here/hold.sh" "$1" "$2" "$3" "$here/$4" "FNX_STAGES=0-3:0-$5,4-7:$5-40" "FNX_DSPARK_DEVICE=${DRAFTER:-4}" "${@:6}"
 }
 
-served="FNX_DS41_BUSY=1 FNX_DS41_SERVER_SLOTS=1 FNX_DS41_FETCH=1 FNX_DS41_NEXT_FIRST=1" fast="SET=FNX_DS41_DRAFT_FAST=2 FNX_DS41_BULK_SHARED=2048"
+served="FNX_DS41_BUSY=1 FNX_BATCH_TRACE=1 FNX_DS41_SERVER_SLOTS=1 FNX_DS41_FETCH=1 FNX_DS41_NEXT_FIRST=1" fast="SET=FNX_DS41_DRAFT_FAST=2 FNX_DS41_BULK_SHARED=2048"
 short="FNX_DS41_BULK_QUICK=7 FNX_DS41_BULK_CPU_US=141,65,22.5"   # how short reads weigh copying an expert against computing it: the served profile's since 12-23
 turns() {   # turns BUILD CUT [VAR=...]
     held "turns8-$2" "$1" 1500 std_agents.sh "$2" "LABEL=cut$2" "PHASES=open-a one-a open-b returns1 two" "ARGS=--turns 25" $served POOL=786432 FNX_DS41_BULK_BESIDE=8 FNX_DS41_BULK_BESIDE_FROM=1024 "$fast" $short "${@:3}"
@@ -106,7 +106,7 @@ arms() {   # arms BUILD CUT [VAR=...]
     local arm runs phases="PHASES=open-a open-b returns1 two beside returns2 three"
     one_arm() {
         local how=()
-        if [[ $1 == plain ]]; then how=("CFG=giveway_new_tokens=false giveway_times=2" FNX_DS41_BUSY=1)   # as in the run of 2026-12-23 00:17 (std-b65)
+        if [[ $1 == plain ]]; then how=("CFG=giveway_new_tokens=false giveway_times=2" FNX_DS41_BUSY=1 FNX_BATCH_TRACE=1)   # as in the run of 2026-12-23 00:17 (std-b65)
         else how=($served FNX_DS41_BULK_BESIDE=8 "FNX_DS41_BULK_BESIDE_FROM=$1" "$fast" $short); fi
         held "arm8-$1" "$2" 1600 std_agents.sh "$3" "LABEL=$1" "$phases" "ARGS=--turns 25" POOL=786432 "${how[@]}" "${@:4}"
     }
@@ -147,13 +147,13 @@ case ${1:-} in
         judge --phases one-a,two "${sides[@]}";;
     writers) held "writers8-$3" "$2" 1000 writers8.sh "$3";;
     turns) turns "${@:2}";;
-    candidate) held "candidate8-${3:-22}" "$2" 3000 candidate.sh "${3:-22}" "LABEL=eight" "POOL=786432" $short "${@:4}";;
+    candidate) held "candidate8-${3:-22}" "$2" 3000 candidate.sh "${3:-22}" "LABEL=eight" "POOL=786432" FNX_BATCH_TRACE=1 $short "${@:4}";;
     arms) arms "${@:2}";;
     room) room "${@:2}";;
-    serve) if [[ ${SHARE_FROM:-1024} == plain ]]; then how=("CFG=giveway_new_tokens=false giveway_times=2" "SET=FNX_DS41_POOL_POSITIONS=${POOL:-786432}")
+    serve) if [[ ${SHARE_FROM:-1024} == plain ]]; then how=("CFG=giveway_new_tokens=false giveway_times=2" FNX_DS41_BUSY=1 FNX_BATCH_TRACE=1 "SET=FNX_DS41_POOL_POSITIONS=${POOL:-786432}")
            else how=($served FNX_DS41_BULK_BESIDE=8 "FNX_DS41_BULK_BESIDE_FROM=${SHARE_FROM:-1024}" "$fast FNX_DS41_POOL_POSITIONS=${POOL:-786432}" $short); fi
         SIDE="$here/relay.py" YIELD='' held serve8 "$2" "$((60 * ${MINUTES:-90} + 1500))" polyglot.sh "$3" "STEP_LIMIT=$((60 * ${MINUTES:-90} + 600))" "${how[@]}" "${@:4}";;
     placement) placement "${@:2}";;
-    picks) held picks8 "$2" 2400 candidate.sh "${3:-22}" LABEL=picks POOL=786432 "PHASES=open-a one-a open-b one-b two" FNX_DS41_ROUTE_LOG=/out/routes.txt $short "${@:4}" && bash "$here/squeeze_log.sh" "$(ls -td "$BASE"/runs/*-picks8 | head -1)/routes.txt";;
+    picks) held picks8 "$2" 2400 candidate.sh "${3:-22}" LABEL=picks POOL=786432 "PHASES=open-a one-a open-b one-b two" FNX_BATCH_TRACE=1 FNX_DS41_ROUTE_LOG=/out/routes.txt $short "${@:4}" && bash "$here/squeeze_log.sh" "$(ls -td "$BASE"/runs/*-picks8 | head -1)/routes.txt";;
     *) sed -n '2,/^set -uo/p' "$0" | grep "^#"; exit 2;;
 esac

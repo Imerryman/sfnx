@@ -67,12 +67,38 @@ All ten are slow for one reason: they thought up to the limit. Four of them came
 
 ### What is worth optimizing for this kind of work
 
-1. **Drafts while it thinks.** If thinking could be drafted as well as answers are, the same work would take about 40% less time. Nothing else comes near.
+1. **Drafts while it thinks.** If thinking could be drafted as well as answers are, the same work would take about 40% less time. Nothing else comes near, in this kind of work: here nine tenths of the
+   tokens are thinking, in the agent benchmark a third. The windows (below) say where it is lost.
 2. **The first stage's wait for the CPU** (25% of its time). More experts on the cards, as with eight of them, shorten it.
 3. **The cut between the stages:** the second stage idles for more than half of the time.
 4. **A lower limit for the thinking is not worth it.** 16,384 tokens would save 8% of all tokens and touch 27 of 380 requests, 8,192 a quarter and 63. Whether the exercises would still come out right is not known;
    those above 16,000 are right about as often as the others (15 of 19 against 174 of 206).
 5. **Reading** is 8%, and it is short prompts that cost it.
+
+### Drafts, window by window
+
+From the engine's trace of 518,802 windows (`draft_windows.py`; the exercises after 09:00, 245 of 251 requests):
+
+| | Thinking | Answers |
+|---|---|---|
+| tokens a window | 2.43 | 5.29 |
+| drafts offered, kept | 1.90, 1.43 (76%) | 4.49, 4.29 (95%) |
+| windows with none offered | 24% | 3% |
+| windows in which every one offered was kept | 48% | 87% |
+| first draft kept, where offered | 78% | 98% |
+| fifth draft offered at all | 15% | 80% |
+
+**In thinking the engine's chances promise too much, in answers they are right:**
+
+| The engine's chance for a position | Thinking: said, kept | Answers: said, kept |
+|---|---|---|
+| 0.5 to 0.6 | 55%, 42% | 55%, 55% |
+| 0.6 to 0.7 | 65%, 52% | 65%, 63% |
+| 0.7 to 0.8 | 75%, 58% | 75%, 71% |
+| 0.8 to 0.9 | 84%, 74% | 85%, 82% |
+| 0.9 to 1.0 | 98%, 97% | 99%, 99% |
+
+These runs sample at temperature 1.0, and a draft is kept only if the sampled token is the drafted one.
 
 The figures behind this: [ds41-polyglot/](ds41-polyglot/), with the generated report (`ds41.report.md`) and the C++ exercise that was played with the lint step (`ds41-lint`).
 
