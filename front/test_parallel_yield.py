@@ -110,6 +110,103 @@ class ParallelServiceYield(tp.FakeEngineCase):
         self.assertEqual(yields[:1], [[admitted[0][1], str(80 * 32)]], log)
         self.assertFalse(any(self.engine.slot_busy))
 
+    def until(self, what):
+        """Waits for `what()`, 20 s at most."""
+        end = time.monotonic() + 20
+        while not what():
+            self.assertLess(time.monotonic(), end, "it never came")
+            time.sleep(0.005)
+
+    def logged(self):
+        return [x.split()[0] for x in self.log.read_text().splitlines()] if self.log.exists() else []
+
+    def ask(self, n, said, key):
+        """A request of n tokens on a thread of its own; its tokens go to said[key] when it is through."""
+        def go():
+            said[key] = [t for t in self.engine.generate(list(b"x" * n), 60, {}, threading.Event()) if t is not None]
+        t = threading.Thread(target=go, name=key, daemon=True)
+        t.start()
+        return t
+
+    def test_two_that_gave_way_do_not_wait_for_each_other(self):
+        """A read gives way to a shorter one, and that to a third, and neither runs on until the third has the control lines.  Had
+        they counted the turns only then, the turn that both let go first would be the third's own, and once it was through they
+        would wait for one that nobody is there to take."""
+        self.start(3)
+        e, late, until = self.engine, set(), self.until
+
+        class Lines:                                    # the control lines' lock; who gives them back for the first time stands still
+            real = e.ctl
+
+            def acquire(self, **k):
+                return self.real.acquire(**k)
+
+            def release(self):
+                me = threading.current_thread().name
+                if me == "third":                       # both are waiting then, and neither was the only one as it last looked
+                    until(lambda: e.waiting == 2)
+                    time.sleep(0.7)
+                self.real.release()
+                if me in ("first", "second") and me not in late:
+                    late.add(me)
+                    while e.ctl_epoch < 3:
+                        time.sleep(0.005)
+        e.ctl = Lines()
+        self.assertEqual(e.ctl_epoch, 0)
+        said, threads = {}, []
+        for k, (name, n) in enumerate((("first", 3000), ("second", 1200), ("third", 300))):
+            self.until(lambda: e.ctl_epoch == k)        # (each comes while the one before it reads)
+            threads.append(self.ask(n, said, name))
+        for t in threads:
+            t.join(20)
+        self.assertEqual((late, sorted(said)), ({"first", "second"}, ["first", "second", "third"]), "they wait for each other")
+        self.assertFalse(any(e.slot_busy))
+
+    def test_a_read_does_not_wait_for_one_that_stands_still(self):
+        """It gave way to a shorter one whose reader hangs in the write of a heartbeat: that one never takes the lines.  The read
+        goes on after a few seconds and does not give way to it again.  When its reader comes back it takes its turn."""
+        self.start(2)
+        e, said = self.engine, {}
+        e.BEAT_S, e.YIELDS_MAX = 0.1, 100
+        e.ctl.acquire()
+        still = e._take_control(threading.Event(), 100)
+        self.assertIsNone(next(still))                  # it waits, and here its reader stops
+        e.ctl.release()
+        self.ask(3000, said, "read").join(20)
+        self.assertTrue(said.get("read"), "it waits for one that does not come")
+        self.assertEqual(self.logged(), ["BGEN", "YIELD", "BGEN"])
+        self.assertEqual((e.waiting, len(e.wait_lens)), (1, 1))
+        while (got := next(still, "gone")) is None:
+            pass
+        self.assertEqual((got, e.waiting, e.wait_lens), ("gone", 0, []))
+        e.ctl.release()                                 # (it had them)
+
+    def test_nor_overtakes_one_that_looks(self):
+        """Not even when the whole server has stood still for a while, and everybody's last look is old."""
+        self.start(2)
+        e, said = self.engine, {}
+        entry = [100, time.monotonic() + 3600]          # a shorter one that looks all the time
+        with e.slot_cv:
+            e.wait_lens.append(entry)
+            e.waiting += 1
+        read = self.ask(3000, said, "read")
+        self.until(lambda: self.logged() == ["BGEN", "YIELD"])
+        time.sleep(3.5)
+        self.assertEqual(self.logged(), ["BGEN", "YIELD"])
+        entry[1] = time.monotonic() - 3
+        time.sleep(0.7)                                 # (the read has looked meanwhile)
+        entry[1] = time.monotonic() + 3600
+        time.sleep(1.0)
+        self.assertEqual(self.logged(), ["BGEN", "YIELD"])
+        with e.slot_cv:                                 # it had its turn
+            e.wait_lens.remove(entry)
+            e.waiting -= 1
+            e.ctl_epoch += 1
+            e.slot_cv.notify_all()
+        read.join(20)
+        self.assertTrue(said.get("read"))
+        self.assertEqual(self.logged(), ["BGEN", "YIELD", "BGEN"])
+
     def test_no_way_given_to_a_long_one(self):
         """Two prompts of about the same length: no BYIELD (it only goes to a much shorter one)."""
         self.start(2)
