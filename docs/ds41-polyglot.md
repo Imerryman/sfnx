@@ -98,7 +98,7 @@ From the engine's trace of 518,802 windows (`draft_windows.py`; the exercises af
 | 0.8 to 0.9 | 84%, 74% | 85%, 82% |
 | 0.9 to 1.0 | 98%, 97% | 99%, 99% |
 
-These runs sample at temperature 1.0, and a draft is kept only if the sampled token is the drafted one.
+These runs sample at temperature 1.0, and a draft is kept with exactly the probability the model gives that token.
 
 The figures behind this: [ds41-polyglot/](ds41-polyglot/), with the generated report (`ds41.report.md`) and the C++ exercise that was played with the lint step (`ds41-lint`).
 
