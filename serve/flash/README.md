@@ -10,15 +10,17 @@ file server, inside the GPU host's shared `hold.sh`: it takes the lock on the ca
 | `llama-record.patch` | For llama.cpp: writes down each batch's rows, and which experts every row picked while `<record>.on` exists |
 | `picks.py` | Reads that record: what share of picks the hottest 43% and 72% of experts take, drafts kept by depth, time a pass |
 | `quality.sh`, `quality_side.sh`, `quality_gate.py`, `model-settings.yml` | The quality trial: Aider's Polyglot benchmark with the settings of the recorded Qwen and Nano runs |
-| `prompts.py`, `stand_in.py`, `interleave.py` | The fixed texts; a small random model with Flash's exact layout, for rehearsals without cards; memory spread over both sockets |
+| `prompts.py`, `interleave.py` | The fixed texts; memory spread over both sockets |
+| `rehearse.sh`, `stand_in.py` | Either kit without cards, against a small random model with Flash's exact layout |
 
 **Needs.** The 243 GB of files, read over the network (22 to 24 minutes at 170 to 190 MB/s; from a second NVMe drive it would be two or three, and
 the trial could stop and go on between other work). On six cards about 130 GiB of host memory for the experts that do not fit in VRAM. No copy on
-the GPU host's disk.
+the GPU host's disk. For llama.cpp a 32 GB card last (`CARDS`): it puts the draft block, the head and every layer whose experts stay in RAM there.
 
 **llama.cpp's build.** Commit 3ea58b12 with 67c5ad3dd5 on top (before it, every rejected draft cost a second pass) and the patch: `cmake
--DGGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=70 -DGGML_BACKEND_DL=ON -DBUILD_SHARED_LIBS=ON -DGGML_NATIVE=OFF`, targets `llama-server ggml-cuda ggml-cpu`. **Maya's:** project-maya pull request 1979 at d03d170c, `-DMAYA_NEMOCHONK_ONLY=ON
--DMAYA_ENABLE_CUDA=ON -DNC_CUDA_ARCHITECTURES=70`. It drafts only while it serves one conversation.
+-DGGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=70 -DGGML_BACKEND_DL=ON -DBUILD_SHARED_LIBS=ON -DGGML_NATIVE=OFF`, targets `llama-server ggml-cuda
+ggml-cpu`. **Maya's:** project-maya pull request 1979 at d03d170c, `-DMAYA_NEMOCHONK_ONLY=ON -DMAYA_ENABLE_CUDA=ON -DNC_CUDA_ARCHITECTURES=70`. It
+drafts only while it serves one conversation.
 
 ## The quality trial
 

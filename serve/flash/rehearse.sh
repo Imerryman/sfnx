@@ -1,9 +1,33 @@
 #!/bin/bash
+# rehearse.sh slot: slot.sh's order and its stop, with a stand-in for hold.sh.
 # rehearse.sh speed|quality BIN_DIR OUT: the same scripts as on the GPU host, with llama.cpp on this machine's CPU and a small random model of Flash's exact
 # layout (stand_in.py). In a throwaway container only: it makes /model, /bench and /out. IDS: the speed test's prompts as token ids; GGUF_PY: llama.cpp's
 # gguf-py. The answers are nonsense and nothing is offered or kept as with the real model; what is proven is that every step runs and is read back right.
 set -uo pipefail
-what=$1 bin=$2 out=$3 here=$(dirname "$(realpath "$0")") root=$(realpath "$(dirname "$(realpath "$0")")/../..")
+what=$1 bin=${2:-} out=${3:-} here=$(dirname "$(realpath "$0")") root=$(realpath "$(dirname "$(realpath "$0")")/../..")
+if [[ $what == slot ]]; then
+    try() {   # NAME, what the stand-in does with llama.cpp's arm, whom to stop, what has to have run
+        local B=/tmp/slot-$1 t0=$SECONDS; rm -rf "$B"; mkdir -p "$B/serve" "$B/runs"; touch "$B/lock"
+        cat > "$B/serve/hold.sh" <<'STUB'
+#!/usr/bin/env bash
+flock -n "$LOCK" true && { echo "hold: run me under flock"; exit 2; }
+d=runs/$(date -u +%H%M%S%N)-$1; mkdir -p "$d"; echo "$1 ${CARDS:-default}" >> ran; echo $$ > pid; stop=''; trap 'stop=1' TERM
+[[ $1 == maya || $DOES == ends ]] && exit 0
+[[ $DOES == nofit ]] && { echo "failed to fit params to free device memory" > "$d/server.log"; exit 3; }
+[[ $DOES == breaks ]] && { echo "some other error" > "$d/server.log"; exit 3; }
+echo "failed to fit" > "$d/server.log"; for i in $(seq 60); do [[ -n $stop ]] && break; sleep 0.5 & wait $!; done
+sleep 1; echo "stopping: signal" > "$d/hold.log"; exit 143
+STUB
+        chmod +x "$B/serve/hold.sh"
+        DOES=$2 BASE=$B LOCK=$B/lock LLAMA_CARDS=x,y bash "$here/slot.sh" > "$B/log" 2>&1 & local p=$!
+        if [[ $3 != nobody ]]; then sleep 2; if [[ $3 == slot ]]; then kill -TERM $p; else kill -TERM "$(cat "$B/pid")"; fi; fi
+        wait $p; local rc=$? free=held; flock -n "$B/lock" true && free=free
+        [[ $(tr '\n' ';' < "$B/ran") == "$4" && $free == free ]] && echo "OK    slot, $1: ran $4 exit $rc, $((SECONDS - t0)) s, lock free" || { echo "FAIL  slot, $1: ran $(tr '\n' ';' < "$B/ran") exit $rc, lock $free"; cat "$B/log"; }
+    }
+    try fits ends nobody "llama x,y;"; try "does-not-fit" nofit nobody "llama x,y;maya default;"; try "other-error" breaks nobody "llama x,y;"
+    try "stop-the-slot" waits slot "llama x,y;"; try "stop-the-hold" waits hold "llama x,y;"
+    exit
+fi
 : "${IDS:?}" "${GGUF_PY:?}"
 [[ -s /tmp/model/stand-in.gguf ]] || python3 "$here/stand_in.py" "$GGUF_PY" "$root/data/flash-layout/gguf_chat_template.jinja" /tmp/model || exit 1
 rm -rf /tmp/bench "$out"; mkdir -p "$out" /tmp/prefix /tmp/bench; cp "$here"/*.py "$here"/*.sh /tmp/bench/; cp "$IDS" /tmp/bench/ids.json
