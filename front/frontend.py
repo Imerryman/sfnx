@@ -933,16 +933,32 @@ def parse_tool_call(body: str, schema: dict | None = None) -> ToolCall:
 _PY_WORDS = {"True": True, "False": False, "None": None}
 
 
+def _json_safe(v) -> bool:
+    """`v` is valid JSON once dumped: every caller of `typed_value` hands its result straight to `json.dumps`, so a
+    `set`, `bytes`, or a NaN/Infinity float (which `json.dumps` writes as non-standard, unparseable tokens) must be
+    rejected here rather than reach that call and crash it or corrupt the stream."""
+    try:
+        json.dumps(v, allow_nan=False)
+    except (TypeError, ValueError):
+        return False
+    return True
+
+
 def typed_value(value: str, declared) -> object:
     """A parameter's text as the type its schema declares. JSON first; then the Python spellings the model also
     writes (`True`, `False`, `None`, `['a', 'b']`, `{'k': 1}`), which JSON refuses and which used to reach the tool
-    as the strings "True" / "['a']"; a string-typed parameter is never converted."""
+    as the strings "True" / "['a']"; a string-typed parameter is never converted. A reading that is not valid JSON
+    once dumped (a set, bytes, NaN/Infinity, a non-hashable literal `ast.literal_eval` refuses) is dropped: the
+    original text comes back unchanged, as upstream (pre-conversion) behaved."""
     if declared == "string" or (isinstance(declared, list) and "string" in declared and len(declared) == 1):
         return value
     try:
-        return json.loads(value)
+        v = json.loads(value)
     except ValueError:
         pass
+    else:
+        if _json_safe(v):
+            return v
     s = value.strip()
     if s in _PY_WORDS:
         return _PY_WORDS[s]
@@ -952,9 +968,12 @@ def typed_value(value: str, declared) -> object:
         try:
             import ast
             v = ast.literal_eval(s)
-            return list(v) if isinstance(v, tuple) else v
-        except (ValueError, SyntaxError, MemoryError, RecursionError):
+        except (ValueError, TypeError, SyntaxError, MemoryError, RecursionError):
             pass
+        else:
+            v = list(v) if isinstance(v, tuple) else v
+            if _json_safe(v):
+                return v
     return value
 
 
