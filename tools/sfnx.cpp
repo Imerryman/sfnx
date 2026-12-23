@@ -1236,13 +1236,12 @@ struct Server {
             // their way at once (10 to 12% of a long one): nobody begins to write while it lasts.
             const bool company = beside && any_decoding();
             hints.beside_from = e.bulk_beside_from();
-            if (company) hints.beside_end = [this] { drain_pipe(); };
             if (company) hints.beside = [this] {
                 if (!any_decoding()) return false;
                 bool ran;
                 try {
                     ran = decode_step();
-                    if (!e.stage_queues()) drain_pipe();
+                    drain_pipe();
                 } catch (const fnx::Refused& ex) {
                     throw std::runtime_error(std::string("a decoding window beside a prompt read: ") + ex.what());
                 }

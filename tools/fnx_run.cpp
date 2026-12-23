@@ -1182,7 +1182,7 @@ static void fence_lane_cards(const fnx::ds41::Plan& plan, const char* what) {
 // FNX_BDECODE_IDS=1 prints each lane's tokens.
 // "A.bin>B.bin": B is read when A's lane has made FNX_BDECODE_LATE (40) tokens, A's windows going on beside the read if the engine lets
 // them (FNX_DS41_BULK_BESIDE): A's tokens are those it makes alone. "A.bin,B.bin>C.bin" with FNX_PIPE_GROUPS=2: A's and B's windows are apart and go on so
-// beside the read, a window settled and the next launched at a time as the server does it (FNX_DS41_STAGE_QUEUE=1), or both started and both settled.
+// beside the read, both started and both settled at a time as the server does it.
 using LanePrompts = std::vector<std::vector<int>>;
 
 static LanePrompts lane_prompts(const std::string& run) {
@@ -1372,11 +1372,9 @@ static int lanes_decode_run(fnx::Engine& e, const std::string& run, const LanePr
         std::printf("lanes_decode %s: %llu graphs refused on a card behind the first, %llu dropped for room, %llu windows without one, ring tags begun again %llu times\n", run.c_str(),
                     e.graphs_refused - refused0, e.graphs_dropped - dropped0, e.windows_plain - plain0, e.ring_restarts - restarts0);
         if (const auto line = e.busy_report(); !line.empty()) std::printf("lanes_decode busy %s: %s\n", run.c_str(), line.c_str());
-        if (const auto now = e.experts_moved(); now != moved0 && windows) {
-            const auto more = [&](size_t i) { return (unsigned long long) (now[i] - moved0[i]); };
-            std::printf("lanes_decode moves %s: %.1f experts a window on stage 0 and %.1f on stage 1, %llu waited for, %llu and %llu copied in a pause\n", run.c_str(),
-                        double(more(0)) / double(windows), double(more(1)) / double(windows), more(2), more(3), more(4));
-        }
+        if (const auto now = e.experts_moved(); now != moved0 && windows)
+            std::printf("lanes_decode moves %s: %.1f experts a window on stage 0 and %.1f on stage 1, %llu waited for\n", run.c_str(), double(now[0] - moved0[0]) / double(windows),
+                        double(now[1] - moved0[1]) / double(windows), (unsigned long long) (now[2] - moved0[2]));
 #else
         (void) windows;
 #endif
@@ -1414,7 +1412,7 @@ static int lanes_decode_run(fnx::Engine& e, const std::string& run, const LanePr
         start();
         bool all_in = first == nl;
         long tok_all = 0, windows = 0, rows = 0;
-        double t_all = 0, wait_ms = 0, draft_ms = 0;
+        double t_all = 0, wait_ms = 0, draft_ms = 0, last = 0, longest = 0;   // when the last window came, the longest time between two
         std::string times;   // FNX_BDECODE_TIMES=1: as below, in the order the windows were settled
         const bool each = fnx::env_int("FNX_BDECODE_TIMES", 0) != 0;
         const auto settle = [&] {   // the oldest window; its group
@@ -1430,6 +1428,7 @@ static int lanes_decode_run(fnx::Engine& e, const std::string& run, const LanePr
                 throw;
             }
             ++windows, rows += dec.last_rows, wait_ms += dec.last_verify_ms;
+            longest = std::max(longest, since() - last), last = since();
             draft_ms += dec.last_draft_ms;
             if (each) times += " " + std::to_string(dec.last_rows) + ":" + std::to_string(dec.last_verify_ms).substr(0, 6) + (e.last_capture_ms > 0 ? "c" : "");
             for (size_t i = 0; i < out.size(); ++i) {
@@ -1454,25 +1453,25 @@ static int lanes_decode_run(fnx::Engine& e, const std::string& run, const LanePr
             const auto t0 = since();
             const long had = std::accumulate(got.begin(), got.end(), 0L), was = windows;
 #if FNX_DS41
-            // One step a call. The server's windows stay in flight between two calls only where the stages have queues (Engine::stage_queues).
-            e.bulk_beside = [&] {
-                if (!fly.empty()) launch_g(settle());
-                else start();
+            // One step a call, and no window in flight between two, as in the server.
+            if ((int) prompts[(size_t) joined].size() > e.bulk_beside_from()) e.bulk_beside = [&] {
+                start();
                 const bool any = !fly.empty();
-                if (!e.stage_queues()) drain();
+                drain();
                 return any;
             };
-            e.bulk_beside_end = drain;
-            if ((int) prompts[(size_t) joined].size() <= e.bulk_beside_from()) e.bulk_beside = nullptr, e.bulk_beside_end = nullptr;   // (as a short one in the server)
+            e.bulk_most = (int) fnx::env_int("FNX_DS41_BULK_SHARED", 0);   // (and in its chunks)
 #endif
+            last = t0, longest = 0;
             read_lane(joined);
 #if FNX_DS41
-            e.bulk_beside = nullptr, e.bulk_beside_end = nullptr;
+            e.bulk_beside = nullptr, e.bulk_most = 0;
 #endif
             const double took = since() - t0;
+            longest = std::max(longest, since() - last);
             const long made = std::accumulate(got.begin(), got.end(), 0L) - had;
-            std::printf("lanes_decode %s: lane %d's %zu tokens read in %.0f ms; beside it %ld windows, %ld tokens, %.1f a second\n", run.c_str(), joined, prompts[(size_t) joined].size(), took,
-                        windows - was, made, made * 1e3 / took);
+            std::printf("lanes_decode %s: lane %d's %zu tokens read in %.0f ms; beside it %ld windows, %ld tokens, %.1f a second, %.0f ms at most without one\n", run.c_str(), joined,
+                        prompts[(size_t) joined].size(), took, windows - was, made, made * 1e3 / took, longest);
             std::min_element(grp.begin(), grp.end(), [](const auto& a, const auto& b) { return a.size() < b.size(); })->push_back(joined++);
             start();
         }
@@ -1500,6 +1499,12 @@ static int lanes_decode_run(fnx::Engine& e, const std::string& run, const LanePr
     const bool each = fnx::env_int("FNX_BDECODE_TIMES", 0) != 0;
     const auto td = std::chrono::steady_clock::now();
     int joined = first;   // lanes 0 .. joined - 1 have their prompts
+    auto last = td;   // when the last window came, and the longest time between two
+    double longest = 0;
+    const auto another = [&] {
+        const auto now = std::chrono::steady_clock::now();
+        longest = std::max(longest, std::chrono::duration<double, std::milli>(now - last).count()), last = now;
+    };
     const auto window = [&] {   // one of all the lanes there are and still going; false: there is none
         std::vector<fnx::BatchLane*> ls;
         std::vector<int> idx, limit;
@@ -1514,6 +1519,7 @@ static int lanes_decode_run(fnx::Engine& e, const std::string& run, const LanePr
         if (require_block) record_offers(idx, limit);
         long emitted = 0;
         const auto out = dec.window(ls, limit, [&](int i, int) { ++got[(size_t) idx[(size_t) i]], ++emitted; });
+        another();
         ms += dec.last_ms;
         verify_ms += dec.last_verify_ms;
         ++windows;
@@ -1541,15 +1547,18 @@ static int lanes_decode_run(fnx::Engine& e, const std::string& run, const LanePr
             const long had = std::accumulate(got.begin(), got.end(), 0L), was = windows;
 #if FNX_DS41
             if ((int) prompts[(size_t) joined].size() > e.bulk_beside_from()) e.bulk_beside = window;
+            e.bulk_most = (int) fnx::env_int("FNX_DS41_BULK_SHARED", 0);
 #endif
+            last = t0, longest = 0;
             read_lane(joined);
+            another();
 #if FNX_DS41
-            e.bulk_beside = nullptr;
+            e.bulk_beside = nullptr, e.bulk_most = 0;
 #endif
             const double took = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
             const long made = std::accumulate(got.begin(), got.end(), 0L) - had;
-            std::printf("lanes_decode %s: lane %d's %zu tokens read in %.0f ms; beside it %ld windows, %ld tokens, %.1f a second\n", run.c_str(), joined, prompts[(size_t) joined].size(), took, windows - was,
-                        made, made * 1e3 / took);
+            std::printf("lanes_decode %s: lane %d's %zu tokens read in %.0f ms; beside it %ld windows, %ld tokens, %.1f a second, %.0f ms at most without one\n", run.c_str(), joined,
+                        prompts[(size_t) joined].size(), took, windows - was, made, made * 1e3 / took, longest);
             ++joined;
         }
         if (!window()) break;
