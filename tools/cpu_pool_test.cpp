@@ -1435,11 +1435,14 @@ void test_service_trace(int node) {
         }   // (whatever came of it, the pool is free before anybody waits for the service: its thread may stand in line for it)
         uint32_t err = 0;
         const auto got = dev.wait(64, NEVER, now_ns, &err);
-        if (stop) stopper.join();
         const std::string what = std::string("a request that waits for the pool as ") + (stop ? "the service stops" : "the calls in flight are given up");
-        if (!asked || !told) fail(what + (asked ? ": the service was never told" : " never asked for it"));
-        else if (got == FakeDevice::ABORTED && err == reason) ok(what + ": refused, with the reason");
-        else fail(what + (got == FakeDevice::DONE ? " was computed all the same" : got == FakeDevice::TIMEOUT ? " was never answered" : " was refused with reason " + std::to_string(err)));
+        if (!asked || !told || got == FakeDevice::TIMEOUT) {   // (a service that does not go on will not end either: nobody waits for its thread)
+            fail(what + (!asked ? " never asked for it" : !told ? ": the service was never told" : " was never answered"));
+            std::fflush(stdout), std::_Exit(1);
+        }
+        if (stop) stopper.join();   // (it has answered, and has nothing left to wait for)
+        if (got == FakeDevice::ABORTED && err == reason) ok(what + ": refused, with the reason");
+        else fail(what + (got == FakeDevice::DONE ? " was computed all the same" : " was refused with reason " + std::to_string(err)));
     }
     so.trace_calls = 2;
     Mem m0(layout.bytes()), m1(layout.bytes());
