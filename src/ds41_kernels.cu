@@ -2,6 +2,7 @@
 // q8_1 rows are made as kernels.cu's k_quantize makes them.
 #include "ds41_kernels.hpp"
 #include "ds41_routed_tiles.hpp"
+#include "ds41_words.cuh"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -324,14 +325,27 @@ __global__ void k_hc_init(const float* emb, float* R, float* mix) {
 constexpr int EG_THREADS = 1024, EG_PER = N / EG_THREADS;
 static_assert(N % EG_THREADS == 0, "a row's columns split evenly over the threads");
 
+// SHARE: kv is this card's share of the row, the others' come as words (engram_send)
+template <bool SHARE>
 __global__ void __launch_bounds__(EG_THREADS) k_engram(float* R, const float* mix, const float* y, int ys, const float* kv, int kvs,
-                                                      const float* gw, float eps) {
+                                                      const float* gw, float eps, EngramShare s) {
     __shared__ float red[EG_THREADS / 32][3 * HC];
     __shared__ float gate[HC];
     const int t = blockIdx.x, tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
     float* Rt = R + (size_t) t * D;
     const float* kt = kv + (size_t) t * kvs;
+    const int len = SHARE ? EG_WIDTH / s.count : 0, lo = SHARE ? s.card * len : 0;
+    const auto value = [&](int j) {   // (each j once; a warp's 32 lie in one card's share)
+        if constexpr (SHARE) {
+            if (j >= lo && j < lo + len) return kt[j - lo];
+            float2 v = make_float2(0.0f, 0.0f);   // two neighbours a word: the first takes it for both
+            if (!(lane & 1)) v = take_pair(s.in + ((size_t) t * EG_WIDTH + j) / 2, s.err);
+            const float second = __shfl_xor_sync(FULL, v.y, 1);
+            return lane & 1 ? second : v.x;
+        } else return kt[j];
+    };
     float X[EG_PER][HC];
+    float val[EG_PER];
     float p[3 * HC];   // a stream's dot, its sum of squares, its key's sum of squares
 #pragma unroll
     for (int j = 0; j < 3 * HC; ++j) p[j] = 0.0f;
@@ -343,11 +357,12 @@ __global__ void __launch_bounds__(EG_THREADS) k_engram(float* R, const float* mi
         if (y) hc_fold(X[i], mix + (size_t) t * HC_MIX, y[(size_t) t * ys + e]);
 #pragma unroll
         for (int k = 0; k < HC; ++k) {
-            const float h = X[i][k], key = kt[k * N + e];
+            const float h = X[i][k], key = value(k * N + e);
             p[3 * k] += h * gw[k * N + e] * key;
             p[3 * k + 1] += h * h;
             p[3 * k + 2] += key * key;
         }
+        if constexpr (SHARE) val[i] = value(HC * N + e);
     }
 #pragma unroll
     for (int j = 0; j < 3 * HC; ++j) {
@@ -369,9 +384,17 @@ __global__ void __launch_bounds__(EG_THREADS) k_engram(float* R, const float* mi
 #pragma unroll
     for (int i = 0; i < EG_PER; ++i) {
         const int e = tid + i * EG_THREADS;
-        const float val = kt[HC * N + e];
+        if constexpr (!SHARE) val[i] = kt[HC * N + e];
 #pragma unroll
-        for (int k = 0; k < HC; ++k) Rt[k * N + e] = X[i][k] + gate[k] * val;
+        for (int k = 0; k < HC; ++k) Rt[k * N + e] = X[i][k] + gate[k] * val[i];
+    }
+}
+__global__ void k_engram_send(EngramShare s, const float* own, int T) {
+    const int len = EG_WIDTH / 2 / s.count, lo = s.card * len;
+    for (int e = blockIdx.x * blockDim.x + threadIdx.x; e < T * len; e += gridDim.x * blockDim.x) {
+        const float2 v = reinterpret_cast<const float2*>(own)[e];
+        const size_t at = (size_t) (e / len) * (EG_WIDTH / 2) + lo + e % len;
+        for (int k = 1; k < s.count; ++k) put_pair(s.peer[(s.card + k) % s.count] + at, v.x, v.y, s.err);
     }
 }
 
@@ -1122,7 +1145,27 @@ void head_collapse(float* R, float* mix, const HcWrite& w, const HcRead& r, floa
 void engram_gate(float* R, const float* mix, const HcWrite& w, const float* kv, int kvs, const float* gw, int T, float eps, cudaStream_t st) {
     need_rows(T, "engram_gate");
     need(R && mix && kv && gw && kvs >= (HC + 1) * N && (!w.y || w.ys >= N), "engram_gate: its arguments");
-    k_engram<<<T, EG_THREADS, 0, st>>>(R, mix, w.y, w.ys, kv, kvs, gw, eps);
+    k_engram<false><<<T, EG_THREADS, 0, st>>>(R, mix, w.y, w.ys, kv, kvs, gw, eps, EngramShare{});
+    ck("engram_gate");
+}
+static void need_share(const EngramShare& s, const char* who) {
+    bool all = s.in && s.err && (s.count == 2 || s.count == 4) && s.card >= 0 && s.card < s.count;
+    for (int c = 0; all && c < s.count; ++c) all = s.peer[c];
+    need(all, std::string(who) + ": two or four cards and their words");
+}
+static_assert(EG_WIDTH % (4 * 64) == 0, "a card's share of an Engram row: whole warps of whole words");
+void engram_send(const EngramShare& s, const float* own, int T, cudaStream_t st) {
+    need_rows(T, "engram_send");
+    need_share(s, "engram_send");
+    need(own, "engram_send: the card's share");
+    k_engram_send<<<std::min(80, (T * (EG_WIDTH / 2 / s.count) + 255) / 256), 256, 0, st>>>(s, own, T);
+    ck("engram_send");
+}
+void engram_gate_shared(float* R, const float* mix, const HcWrite& w, const EngramShare& s, const float* own, const float* gw, int T, float eps, cudaStream_t st) {
+    need_rows(T, "engram_gate");
+    need_share(s, "engram_gate");
+    need(R && mix && own && gw && (!w.y || w.ys >= N), "engram_gate: its arguments");
+    k_engram<true><<<T, EG_THREADS, 0, st>>>(R, mix, w.y, w.ys, own, EG_WIDTH / s.count, gw, eps, s);
     ck("engram_gate");
 }
 

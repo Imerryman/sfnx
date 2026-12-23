@@ -168,7 +168,7 @@ DS41_GOALS += bin/ds41_mxs_test
 bin/ds41_mxs_test: build/tool_ds41_mxs_test.o build/ds41_kernels.o build/ds41_model.o build/gguf.o
 	@mkdir -p bin
 	$(NVCC) $(NVFLAGS) -o $@ $^
-# a layer's merged small kernels against what they stand for, bit for bit, and the times (no model file)
+# a layer's merged small kernels and the shared Engram projection against what they stand for, bit for bit, and the times (no model file)
 DS41_BIN += bin/ds41_merge_test
 DS41_GOALS += bin/ds41_merge_test
 bin/ds41_merge_test: build/tool_ds41_merge_test.o build/ds41_attn.o build/ds41_kernels.o build/ds41_model.o build/gguf.o

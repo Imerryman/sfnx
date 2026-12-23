@@ -1,13 +1,16 @@
-// FNX_DS41_MERGE against the kernels they stand for, without a model.
+// FNX_DS41_MERGE and FNX_DS41_ENGRAM_SHARE against the kernels they stand for, without a model.
 //
 //   the first card: what stands between a layer's projections, for every kind of layer, by the separate kernels and by the merged ones, on two
-//   copies of the same caches: every byte either leaves behind; then their times, and what a launch costs in a graph with and without a side stream.
+//   copies of the same caches: every byte either leaves behind; then their times, and what a launch costs in a graph with and without a side stream;
+//   all cards, when two or four of one socket are visible: an Engram layer's projection made by the cards together against one card's own.
 #include "../src/ds41_attn.hpp"
 #include "../src/ds41_kernels.hpp"
 #include "../src/kernels.hpp"
+#include <cuda_fp16.h>
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
+#include <memory>
 #include <random>
 #include <stdexcept>
 #include <string>
@@ -295,9 +298,102 @@ void gaps(cudaStream_t st) {
     cudaEventDestroy(fork), cudaEventDestroy(join), cudaStreamDestroy(side);
 }
 
+// ---- an Engram layer on a stage's cards
+void engram(int cards) {
+    constexpr int IN = 6144, OUT = ds41::EG_WIDTH, NB = IN / 32, WINDOWS = 3;
+    const int share = OUT / cards;
+    std::vector<int8_t> q(size_t(OUT) * IN);
+    unsigned bits = 5;
+    for (auto& v : q) bits = bits * 1664525u + 1013904223u, v = int8_t(int(bits >> 24) - 128 | 1);
+    std::vector<__half> d(size_t(OUT) * NB);
+    for (size_t i = 0; i < d.size(); ++i) d[i] = __float2half((1 + int(i * 7 % 5)) / 4096.f);
+    struct Card {
+        Buf<int8_t> wq;
+        Buf<__half> wd;
+        Buf<float> gate, ple{size_t(MAXT) * 2 * IN}, R{size_t(MAXT) * D}, mix{size_t(MAXT) * ds41::HC_MIX}, y{size_t(MAXT) * N}, full{size_t(MAXT) * OUT}, own, xd{size_t(MAXT) * NB};
+        Buf<int8_t> xq{size_t(MAXT) * IN};
+        Buf<unsigned long long> words{ds41::engram_words(MAXT)};
+        Buf<unsigned> err{1};
+        ds41::EngramShare s;
+        cudaStream_t st = nullptr, side = nullptr;
+        cudaEvent_t fork = nullptr, done = nullptr;
+        Card(const std::vector<int8_t>& a, const std::vector<__half>& b, const std::vector<float>& g, int share) : wq(a), wd(b), gate(g), own(size_t(MAXT) * share) {
+            for (auto* x : {&st, &side}) ck(cudaStreamCreateWithFlags(x, cudaStreamNonBlocking));
+            for (auto* x : {&fork, &done}) ck(cudaEventCreate(x));
+        }
+    };
+    const auto gate = normals(size_t(HC) * N);
+    std::vector<std::unique_ptr<Card>> c;
+    for (int k = 0; k < cards; ++k) {
+        ck(cudaSetDevice(k));
+        for (int p = 0; p < cards; ++p) if (p != k) { const auto e = cudaDeviceEnablePeerAccess(p, 0); if (e != cudaErrorPeerAccessAlreadyEnabled) ck(e); cudaGetLastError(); }
+        c.push_back(std::make_unique<Card>(q, d, gate, share));
+    }
+    for (int k = 0; k < cards; ++k) {
+        auto& s = c[size_t(k)]->s;
+        s.card = k, s.count = cards, s.in = c[size_t(k)]->words.p, s.err = c[size_t(k)]->err.p;
+        for (int p = 0; p < cards; ++p) s.peer[p] = c[size_t(p)]->words.p;
+    }
+    const auto weights = [&](Card& b) { return Q8S{b.wq.p, reinterpret_cast<uint16_t*>(b.wd.p), nullptr}; };
+    for (const int T : {1, 2, 5, 6, 12, 16}) {
+        double whole = 0, ahead = 0, gated = 0;
+        for (const bool pending : {false, true})
+            for (int window = 0; window < WINDOWS; ++window) {   // the same words again and again
+                const auto ple = normals(size_t(T) * 2 * IN), R = normals(size_t(T) * D), mix = normals(size_t(T) * ds41::HC_MIX, .3f), y = normals(size_t(T) * N);
+                for (auto& b : c) ck(cudaSetDevice(b->gate.dev)), b->ple.put(ple), b->R.put(R), b->mix.put(mix), b->y.put(y);
+                Card& one = *c[0];
+                ck(cudaSetDevice(0));
+                const ds41::HcWrite w{pending ? one.y.p : nullptr, N};
+                const auto alone = [&] {
+                    ds41::quantize_rows(one.ple.p + IN, 2 * IN, IN, nullptr, one.xq.p, one.xd.p, T, one.st);
+                    const ds41::DenseSeg s{weights(one), one.xq.p, one.xd.p, one.full.p, OUT, IN, IN, OUT};
+                    ds41::dense_rows(&s, 1, T, one.st);
+                    ds41::engram_gate(one.R.p, one.mix.p, w, one.full.p, OUT, one.gate.p, T, EPS, one.st);
+                };
+                if (!window && !pending) whole = graph_us(one.st, 10, alone), one.R.put(R);
+                alone();
+                const auto want = one.R.get();
+                one.R.put(R);
+                const auto prepare = [&](Card& b) {
+                    ds41::quantize_rows(b.ple.p + IN, 2 * IN, IN, nullptr, b.xq.p, b.xd.p, T, b.side);
+                    auto m = weights(b);
+                    m.q += size_t(b.s.card) * share * IN, m.d += size_t(b.s.card) * share * NB;
+                    const ds41::DenseSeg s{m, b.xq.p, b.xd.p, b.own.p, share, IN, IN, share};
+                    ds41::dense_rows(&s, 1, T, b.side);
+                    ds41::engram_send(b.s, b.own.p, T, b.side);
+                };
+                std::vector<cudaEvent_t> e0(c.size()), e1(c.size()), e2(c.size());
+                for (size_t k = 0; k < c.size(); ++k) {   // the first card's gate is asked for before the last card has sent
+                    Card& b = *c[k];
+                    ck(cudaSetDevice(int(k)));
+                    for (auto* e : {&e0[k], &e1[k], &e2[k]}) ck(cudaEventCreate(e));
+                    ck(cudaEventRecord(e0[k], b.side)), prepare(b), ck(cudaEventRecord(b.done, b.side)), ck(cudaEventRecord(e1[k], b.side)), ck(cudaStreamWaitEvent(b.st, b.done, 0));
+                    ds41::engram_gate_shared(b.R.p, b.mix.p, {pending ? b.y.p : nullptr, N}, b.s, b.own.p, b.gate.p, T, EPS, b.st);
+                    ck(cudaEventRecord(e2[k], b.st));
+                }
+                for (size_t k = 0; k < c.size(); ++k) {
+                    Card& b = *c[k];
+                    ck(cudaSetDevice(int(k))), ck(cudaStreamSynchronize(b.st));
+                    float x, y2;
+                    ck(cudaEventElapsedTime(&x, e0[k], e1[k])), ck(cudaEventElapsedTime(&y2, e1[k], e2[k]));
+                    if (k + 1 == c.size()) ahead = x * 1000, gated = y2 * 1000;   // (nobody is behind the last card)
+                    for (auto e : {e0[k], e1[k], e2[k]}) cudaEventDestroy(e);
+                    ++checks;
+                    if (b.err.get()[0]) throw std::runtime_error("Engram share: error bits " + std::to_string(b.err.get()[0]));
+                    const auto got = b.R.get();
+                    if (std::memcmp(got.data(), want.data(), want.size() * 4)) throw std::runtime_error("Engram share: T=" + std::to_string(T) + ", card " + std::to_string(k) + ": other bits than one card's own");
+                    for (const auto word : b.words.get()) if (word) throw std::runtime_error("Engram share: a word was left");
+                }
+            }
+        std::printf("  Engram, %d cards, T=%-2d: the same bits on each; a card alone %.0f us, its share %.0f beside other work, then %.0f\n", cards, T, whole, ahead, gated);
+    }
+    for (auto& b : c) { ck(cudaSetDevice(b->gate.dev)); for (auto x : {b->st, b->side}) cudaStreamDestroy(x); for (auto x : {b->fork, b->done}) cudaEventDestroy(x); }
+}
 }  // namespace
 int main() {
     try {
+        int cards = 0;
+        ck(cudaGetDeviceCount(&cards));
         da::init();
         da::set_fast(true), da::set_mma(true), da::set_pick(true);
         cudaStream_t st;
@@ -305,6 +401,7 @@ int main() {
         layers(st);
         gaps(st);
         ck(cudaStreamDestroy(st));
+        if (cards == 2 || cards == 4) engram(cards);
         std::printf("ds41_merge_test: PASS (%d checks)\n", checks);
         return 0;
     } catch (const std::exception& e) {

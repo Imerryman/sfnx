@@ -97,6 +97,11 @@ struct CardBuf {
     Job* jobs=nullptr;
     ds41_attn::Row* desc=nullptr;
     ds41_attn::Row* all_desc=nullptr;int *row_counts=nullptr;   // FNX_DS41_MERGE: every layer's rows (layer - the stage's first, row), and what each row sees at ratio 1, 2
+    struct EngramBufs {   // FNX_DS41_ENGRAM_SHARE, an Engram layer's: its projection's input, this card's share of the output, the words between the cards
+        int8_t* q=nullptr;float *d=nullptr,*own=nullptr;
+        ds41::EngramShare share;
+        cudaEvent_t done=nullptr;
+    } engram[2];
     DsLane* current=nullptr; DsLane active;
     int *ctl=nullptr,*pt=nullptr,*mrope=nullptr,*row_pos=nullptr,*pipe_seq=nullptr;
     ds41::StageRing ring;

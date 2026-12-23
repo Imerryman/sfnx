@@ -89,6 +89,21 @@ void head_collapse(float* R, float* mix, const HcWrite& w, const HcRead& r, floa
 // kv: [T] rows at stride kvs of the engram_kv projection of the row's 24 table rows: key [HC][N] then value [N].
 // gw: engram_gate [HC][N] (q_weight * k_weight). One block a row; a boundary without a write follows it.
 void engram_gate(float* R, const float* mix, const HcWrite& w, const float* kv, int kvs, const float* gw, int T, float eps, cudaStream_t st);
+// The projection is the same on every card of a stage, 157 MB of weights a card: 228 us, twice a window. FNX_DS41_ENGRAM_SHARE=1: each card makes
+// its share of the row, values [card, card + 1) EG_WIDTH / count, ahead of time beside another layer's experts, and engram_send stores
+// it on the others (it waits for nobody); the gate then takes theirs as it reads them (own: this card's share, [T][EG_WIDTH / count]). The
+// same bits. A set of words serves one Engram layer, once a window: a card sends the next window's after its own window has ended,
+// which had to wait, at this layer's attention sum, until every other card was past this gate and had cleared its words.
+constexpr int EG_WIDTH = (HC + 1) * N;
+struct EngramShare {
+    int card = 0, count = 0;
+    unsigned long long* in = nullptr;         // this card's words, engram_words(rows) of them, cleared once
+    unsigned long long* peer[4] = {};         // every card's
+    unsigned* err = nullptr;                  // StageRing::err
+};
+inline size_t engram_words(int rows) { return size_t(rows) * (EG_WIDTH / 2); }
+void engram_send(const EngramShare& s, const float* own, int T, cudaStream_t st);
+void engram_gate_shared(float* R, const float* mix, const HcWrite& w, const EngramShare& s, const float* own, const float* gw, int T, float eps, cudaStream_t st);
 
 // ---------------------------------------------------------------- the router (SPEC 6.1) and the CPU pool's request
 // logits = W . x (f32, every card the whole router), s = sqrt(softplus(logits)), the top TOPK of s + bias (ties: the
