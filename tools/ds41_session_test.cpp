@@ -340,7 +340,7 @@ std::vector<std::vector<int>> Engine::held_layouts(const std::vector<int>&) cons
 bool Engine::ngram_reads_ahead() const { return false; }
 void Engine::ngram_prefetch(const std::vector<int>&) const { throw std::logic_error("unexpected n-gram prefetch"); }
 Engine::SeqState::~SeqState() = default;
-std::shared_ptr<Engine::SeqState> Engine::save_state(bool kv) {
+std::shared_ptr<Engine::SeqState> Engine::save_state(bool kv, bool) {
     if (!prompt_test.active || (kv && prompt_test.prompt.empty()) || in_flight()) throw std::logic_error("unexpected save_state");
     auto saved = std::make_shared<SeqState>();
     saved->tokens = history_, saved->read_to = lanes_[size_t(cur_)].read_to, saved->kv = kv;

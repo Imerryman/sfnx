@@ -87,6 +87,9 @@ struct ReadHints {
 // processes, and with FNX_READ_TAIL, which leaves a prompt's last tokens to such a window; else, one process as it always
 // was, those cells of the draft layer stay unread
 bool reads_last_rows();
+int read_tail();   // FNX_READ_TAIL: so many of a prompt's last tokens may be left to its first window
+// FNX_JOIN_AT_ONCE: with two processes nobody waits either, at a read's end, for the last stage's half of the checkpoint there: it is saved in its turn (Engine::save_state)
+bool saves_later();
 
 struct CacheStats {   // of the whole cache, whichever of its sessions is asked: what they have on their lanes and what is parked, a state shared by several once
     int checkpoints = 0, parked = 0;

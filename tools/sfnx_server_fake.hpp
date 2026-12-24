@@ -9,6 +9,8 @@ inline bool two_groups=true;   // (a build or a setting without them)
 inline bool staged() { return two_groups; }
 inline bool new_settings=false;   // reads_last_rows(): two processes, or FNX_READ_TAIL
 inline bool reads_last_rows() { return new_settings; }
+inline int tail_rows=0;   // FNX_READ_TAIL
+inline int read_tail() { return tail_rows; }
 inline int stage_slots() { return 2; }
 enum class BatchDrafts { off, lookup, mtp };
 inline BatchDrafts drafts_from=BatchDrafts::mtp;
@@ -75,7 +77,7 @@ struct Engine {
     std::vector<int> opened;   // the rows of the last prompt-tail window
     std::vector<int> verify_rows(const std::vector<int>& lanes,const std::vector<int>& counts,const std::vector<int>& rows) {
         idle("verify_rows"); if(lanes.size()!=1 || counts!=std::vector<int>{(int)rows.size()}) throw std::runtime_error("one lane's rows");
-        opened=rows; for(int t:rows) histories[lanes[0]].push_back(t); return std::vector<int>(rows.size(),17);
+        opened=rows; for(int t:rows) histories[lanes[0]].push_back(t); std::vector<int> o(rows.size(),17); o.back()=says(lanes[0]); return o;
     }
     void commit_rows(const std::vector<int>& keep) { idle("commit_rows"); if(keep!=std::vector<int>{(int)opened.size()}) throw std::runtime_error("a prompt's rows all stay"); }
     std::vector<std::vector<std::pair<float,int>>> top_tokens(int n,const Penalties&) { idle("top"); return std::vector<std::vector<std::pair<float,int>>>(n,{{1,17}}); }
@@ -99,20 +101,23 @@ struct Session {
     size_t reusable(size_t shared,size_t) const { return shared; }   // (no read of a lane fails here)
     CacheStats cache_stats() const { return {}; }
     std::vector<int> prompt; int held=0;   // held: the tail a read leaves to the first window (FNX_READ_TAIL)
+    static inline std::function<void()> read_over;   // as the others stand when a read ends
     std::vector<int> unread() const { return std::vector<int>(prompt.end()-1-held,prompt.end()); }
     void read(const std::vector<int>& ids,GenStats& st,const std::function<void(int,int)>& progress,const ReadHints&) {
-        prompt=ids; e.idle("read-start"); if(e.telling) e.histories[id].assign(ids.begin(),ids.end()-1);
+        prompt=ids; e.idle("read-start"); if(e.telling) e.histories[id].assign(ids.begin(),ids.end()-1-held);
         if(progress) progress(ids.size(),ids.size()); e.idle("read-checkpoint"); st.prompt_tokens=ids.size();
+        if(read_over) read_over();
     }
     Finish generate(int,const Sampling&,const std::function<void(int)>&,const std::atomic<bool>*,GenStats&) { e.idle("generate"); return Finish::length; }
 };
 struct BatchLane {
     int lane=-1; long accepted=0,offered=0;
     std::vector<int> ctx,drafts;
-    int rows() const { return 1+drafts.size(); }
-    void cut(int n) { if ((int)drafts.size()>=n) drafts.resize(n-1); }
+    int lead=0;
+    int rows() const { return lead+1+drafts.size(); }
+    void cut(int n) { const int d=std::max(0,n-1-lead); if ((int)drafts.size()>d) drafts.resize(d); }
     static inline std::function<void()> starting;
-    void start(int i,const Sampling&,const std::mt19937_64&,std::vector<int> v) { if(starting) starting(); lane=i; ctx=std::move(v); }
+    void start(int i,const Sampling&,const std::mt19937_64&,std::vector<int> v) { if(starting) starting(); lane=i; ctx=std::move(v); lead=0; }
 };
 struct BatchDecoder {
     Engine& e;
@@ -123,19 +128,22 @@ struct BatchDecoder {
     std::vector<int> read_rows; int read_at=-1,read_next=-1,read_lane=-1;
     void read(int lane,const std::vector<int>& rows,int p0,int next) { if(batch_drafts()!=BatchDrafts::mtp) return; e.idle("read"); draft_call(); read_rows=rows; read_at=p0; read_next=next; read_lane=lane; }
     BatchDecoder(Engine& e,int,int,std::vector<int>,BatchDrafts):e(e) {}
-    struct Pending { int ticket; std::vector<BatchLane*> lanes; std::vector<int> fed; };   // fed: each lane's row
+    struct Pending { int ticket; std::vector<BatchLane*> lanes; std::vector<std::vector<int>> fed; };   // fed: each lane's rows, first what its read left of the prompt
     struct Emitted { int n; bool eos; };
     static void fit(const std::vector<BatchLane*>&) {}
     void join(BatchLane& l,int id,const Sampling& s,const std::mt19937_64& rng,std::vector<int> ctx,int first) { l.start(id,s,rng,std::move(ctx)); l.drafts.assign(first>1 ? 2 : 0,0); }
     Pending launch(const std::vector<BatchLane*>& lanes,const std::vector<int>& ={}) {
         if(e.tickets.size()==2) throw std::runtime_error("too many pending groups");
-        e.groups.emplace_back(); std::vector<int> fed; for(const auto* l:lanes) e.groups.back().push_back(l->lane), fed.push_back(l->ctx.empty() ? 17 : l->ctx.back());
+        e.groups.emplace_back(); std::vector<std::vector<int>> fed;
+        for(const auto* l:lanes) e.groups.back().push_back(l->lane), fed.push_back(l->ctx.empty() ? std::vector<int>{17} : std::vector<int>(l->ctx.end()-1-l->lead,l->ctx.end()));
         int id=++e.serial; e.tickets.push_back(id); return {id,lanes,fed};
     }
     std::vector<Emitted> settle(Pending& p,const std::vector<int>&,const std::function<void(int,int)>& emit) {
         if(e.tickets.empty() || e.tickets.front()!=p.ticket) throw std::runtime_error("non-FIFO commit");
         e.tickets.pop_front(); e.commits.push_back(p.ticket);
-        for(size_t i=0;i<p.lanes.size();++i) { auto& l=*p.lanes[i]; e.histories[l.lane].push_back(p.fed[i]); const int token=e.says(l.lane); l.ctx.push_back(token); emit(i,token); }
+        for(size_t i=0;i<p.lanes.size();++i) {
+            auto& l=*p.lanes[i]; auto& h=e.histories[l.lane]; h.insert(h.end(),p.fed[i].begin(),p.fed[i].end()); l.lead=0;
+            const int token=e.says(l.lane); l.ctx.push_back(token); emit(i,token); }
         if(e.after_settle) e.after_settle();
         return std::vector<Emitted>(p.lanes.size(),{1,e.eos});
     }

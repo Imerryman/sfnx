@@ -99,7 +99,7 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) { la
 Engine::~Engine() = default;
 void Engine::use_lane(int i) { check(i == 0, "one lane"); }
 void Engine::set_images(const std::vector<Image>& images) { check(images.empty(), "no images"); }
-std::shared_ptr<Engine::SeqState> Engine::save_state(bool kv) {
+std::shared_ptr<Engine::SeqState> Engine::save_state(bool kv, bool) {
     check(!toy.launched && !toy.finished, "a state saved with a window on its way");
     auto s = std::make_shared<SeqState>();
     s->tokens = history_, s->kv = kv, s->bytes = {1};

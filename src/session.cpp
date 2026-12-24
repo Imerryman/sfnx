@@ -27,6 +27,8 @@ constexpr size_t MAX_CKPTS = 6;     // checkpoints kept per conversation
 double ms_since(std::chrono::steady_clock::time_point t0) {
     return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
 }
+}  // namespace
+
 // FNX_READ_TAIL=N (0, off, to MAXT - 1): a prompt's last tokens, N at most, that a read would give a pass of their own go
 // in the first window instead, before its last token. A chat's turn ends in the assistant's opening (3 to 9 tokens past
 // the checkpoint at its boundary): every layer once more for them, 60 to 130 ms on four V100s, against ~1.5 ms a row.
@@ -41,9 +43,11 @@ int read_tail() {
     }();
     return n;
 }
-}  // namespace
-
 bool reads_last_rows() { return procs() || read_tail() > 0; }
+bool saves_later() {
+    static const bool on = env_int("FNX_JOIN_AT_ONCE", 0) > 0;   // (tools/sfnx.cpp checks its value)
+    return on;
+}
 
 double Dist::prob(int id) const {
     for (size_t i = 0; i < ids.size(); ++i)
@@ -412,7 +416,7 @@ void Session::read_prompt_(const std::vector<int>& prompt, GenStats& st, const s
 
 void Session::checkpoint(Conv& c, GenStats& st) {
     const auto t0 = std::chrono::steady_clock::now();
-    c.ckpts.push_back(e_.save_state(false));
+    c.ckpts.push_back(e_.save_state(false, saves_later()));
     while (c.ckpts.size() > MAX_CKPTS) c.ckpts.erase(c.ckpts.begin());
     ++st.saved;
     st.save_ms += ms_since(t0);
