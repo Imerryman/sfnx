@@ -1,4 +1,4 @@
-// A lab's recording of real drafts with all that the drafter's blocks read (FNX_DS41_DRAFT_RECORD=FILE; FNX_DS41_DRAFT_RECORD_MOST drafts, 1200): each lane's position and anchor, its last 128 rows of the three rings, and the
+// A lab's recording of real drafts with all that the drafter's blocks read (FNX_DS41_DRAFT_RECORD=FILE; every FNX_DS41_DRAFT_RECORD_EVERY-th, FNX_DS41_DRAFT_RECORD_MOST of them, 1200): each lane's position and anchor, its last 128 rows of the three rings, and the
 // five words and confidences that came of them. bin/ds41_dspark_test --replay drafts the same again, in every way that there is. It makes a draft some ms longer: not for a run whose times count.
 #pragma once
 #include "ds41_attn.hpp"
@@ -27,9 +27,10 @@ struct DraftRecord {
 constexpr int DRAFT_RECORD_MAGIC = 0x31525344;   // "DSR1"
 class DraftRecorder {
 public:
-    DraftRecorder(const std::string& path, long most) : out_(path, std::ios::binary | std::ios::app), left_(most) {
+    DraftRecorder(const std::string& path, long most, long every) : out_(path, std::ios::binary | std::ios::app), left_(most), every_(every) {
         if (!out_) throw std::runtime_error("FNX_DS41_DRAFT_RECORD: cannot write " + path);
     }
+    bool turn() { return seen_++ % every_ == 0; }   // asked once for each draft: this one?
     bool put(const DraftRecord& r) {   // false: that was the last one
         const int head[] = {DRAFT_RECORD_MAGIC, int(r.pos.size())};
         const auto all = [&](const auto& v) { out_.write(reinterpret_cast<const char*>(v.data()), std::streamsize(v.size() * sizeof(v[0]))); };
@@ -42,13 +43,14 @@ public:
 
 private:
     std::ofstream out_;
-    long left_;
+    long left_, every_, seen_ = 0;
 };
 inline std::unique_ptr<DraftRecorder> draft_recorder() {
     const char* path = std::getenv("FNX_DS41_DRAFT_RECORD");
     const auto most = env_int("FNX_DS41_DRAFT_RECORD_MOST", 1200);
-    if (most < 1) throw std::runtime_error("FNX_DS41_DRAFT_RECORD_MOST: one draft at least");
-    return path && *path ? std::make_unique<DraftRecorder>(path, long(most)) : nullptr;
+    const auto every = env_int("FNX_DS41_DRAFT_RECORD_EVERY", 1);
+    if (most < 1 || every < 1) throw std::runtime_error("FNX_DS41_DRAFT_RECORD_MOST and _EVERY: one draft at least");
+    return path && *path ? std::make_unique<DraftRecorder>(path, long(most), long(every)) : nullptr;
 }
 inline std::vector<DraftRecord> read_draft_records(const std::string& path) {
     std::ifstream in(path, std::ios::binary);
