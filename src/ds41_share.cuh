@@ -221,6 +221,7 @@ __global__ void __launch_bounds__(SH_THREADS) k_share(ShareArgs a) {
         }
         // my rows of the logits: route_logits' sums, two warps a row of weights and four rows of x side by side
         __shared__ float part[MAXT][2];
+        static_assert(SH_WORKERS <= ROWS, "every block that writes some of the request has a row of logits to release it with (docs/ds41-one-fence.md)");
         for (int row = b; row < ROWS; row += SH_WORKERS) {
             const int e = s.card * ROWS + row;
             const auto* w4 = static_cast<const uint2*>(r.W) + (size_t) e * (N / 4) + half * RT_NC * 32;

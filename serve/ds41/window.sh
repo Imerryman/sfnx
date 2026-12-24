@@ -142,7 +142,7 @@ if [[ $PARTS == more ]]; then
 fi
 if [[ $PARTS == rest ]]; then   # what PARTS=alone does with the eight, with all fourteen
     runs="$(arm) $Q $warm $(scores today) $other $(arm $all $more) $warm$with $Q $(scores with) $other $rare"   # (the sampled pair before WITH: such a stream draws by its windows, and the planner cuts them by the time of a draft pass)
-    who=1,40 late="$(arm $all $more)$with @FNX_DS41_LATE_CARD=1,40 @FNX_PIPE_GROUPS=2 $P"
+    who=${LATE:-1,40} late="$(arm $all $more)$with @FNX_DS41_LATE_CARD=${LATE:-1,40} @FNX_PIPE_GROUPS=2 $P"
 fi
 if [[ $PARTS == store ]]; then
     X="$R $P $G $three"; kl() { echo "logits=ref/ds41_code2048.bin,last:680,0,/out/kl-$1.lgr"; }
