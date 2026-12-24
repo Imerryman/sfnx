@@ -1935,6 +1935,33 @@ static int lanes_decode(fnx::Model& m, const fnx::Mtp* mtp, int n, const std::ve
             continue;
         }
 #if FNX_DS41
+        // "states=PROMPT.bin,last:N,T,OUT.bin": the hidden streams behind every tenth layer for the prompt's last N tokens, in windows of T rows; what comes before them is read as ever. OUT: records of three int32
+        // (layers done, rows, numbers a row) and the rows as fp32. For how far two settings drift apart, and whether it grows with the layers
+        if (run.rfind("states=", 0) == 0) {
+            std::vector<std::string> a;
+            std::istringstream in(run.substr(7));
+            for (std::string x; std::getline(in, x, ',');) a.push_back(x);
+            const std::vector<int> toks = a.size() == 4 ? ref_tokens(a[0].c_str()) : std::vector<int>{};
+            const int last = a.size() == 4 ? score_last(a[1]) : 0, rows = a.size() == 4 ? score_rows(a[2], fnx::MAXT) : 0;
+            if (last < 1 || rows < 1 || size_t(last) + 1 >= toks.size()) { std::fprintf(stderr, "lanes_decode: states=PROMPT.bin,last:N,T,OUT.bin with fewer tokens than the prompt has, not '%s'\n", run.c_str()); return 2; }
+            std::unique_ptr<std::FILE, int (*)(std::FILE*)> out(std::fopen(a[3].c_str(), "wb"), std::fclose);
+            if (!out) { std::perror(a[3].c_str()); return 1; }
+            fnx::Engine e(m, lane_context({toks}, 256), 1);
+            const auto from = toks.end() - last;
+            e.prefill(std::vector<int>(toks.begin(), from));
+            int records = 0;
+            e.dump = [&](const std::string& name, int layer, int T, int width, const std::vector<float>& v) {
+                if (name != "residual" || (layer + 1) % 10) return;
+                const int32_t head[3] = {layer + 1, T, width};
+                std::fwrite(head, 4, 3, out.get()), std::fwrite(v.data(), 4, v.size(), out.get()), ++records;
+            };
+            for (auto at = from; at != toks.end();) { const auto to = at + std::min<std::ptrdiff_t>(rows, toks.end() - at); e.window(std::vector<int>(at, to)), at = to; }
+            e.dump = nullptr;
+            if (std::ferror(out.get()) || std::fflush(out.get())) { std::fprintf(stderr, "%s: a write failed\n", a[3].c_str()); return 1; }
+            std::printf("lanes_decode states %s: %d records\n", a[3].c_str(), records);
+            std::fflush(stdout);
+            continue;
+        }
         // "parked=PROMPT.bin": the prompt's lane parked and brought back, on every card, against what it was
         if (run.rfind("parked=", 0) == 0) {
             const auto prompt = ref_tokens(run.substr(7).c_str());

@@ -59,6 +59,12 @@ def lab():   # fnx_run MODEL lanes_decode block N RUN...
             pathlib.Path(a[3]).write_bytes(b"LGR1" + struct.pack("<Iiii", 64, 1, 7, places) + bytes(520 * places))
             sizes = [t for t in range(1, 17) for _ in range(5)] if a[2] == "0" else [int(a[2])] * 12
             print(f"lanes_decode logits {a[3]}: {places} places, windows" + "".join(f" {t}:{sizes.count(t)}" for t in sorted(set(sizes))), flush=True)
+        elif run.startswith("states="):
+            a = run[7:].split(",")
+            if len(a) != 4 or not re.fullmatch(r"last:[1-9]\d*", a[1]) or not re.fullmatch(r"[1-9]|1[0-6]", a[2]): fail("states= takes a prompt, last:N, rows and an output: " + run)
+            prompt(a[0])
+            pathlib.Path(a[3]).write_bytes(struct.pack("<iii", 10, 1, 4) + bytes(16))
+            print(f"lanes_decode states {a[3]}: 1 records", flush=True)
         elif run.startswith("bulk="):
             prompt(run[5:])
             what = {"1": ", rows shed against none", "2": ", whole chunks against whole ones", "3": ", stopped, parked and read on against at once"}.get(now.get("FNX_DS41_BULK_AGAINST"), " against windows")

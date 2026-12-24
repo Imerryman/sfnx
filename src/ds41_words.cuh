@@ -161,7 +161,7 @@ __host__ __device__ __forceinline__ unsigned long long quad_bits(float4 v) {   /
 #endif
     if (e < -32) e = -32;   // most < 2^e
     const float up = quad_power(13 - e);
-    const auto whole = [&](float f) { const int q = int(rintf(f * up)); return unsigned(q > 8191 ? 8191 : q) & 0x3fffu; };
+    const auto whole = [&](float f) { const int q = int(rintf(f * up)); return unsigned(q > 8191 ? 8191 : q < -8191 ? -8191 : q) & 0x3fffu; };   // (so a word that is read and written again stays as it is)
     const unsigned p = unsigned(e + 32), lo = whole(v.x) | whole(v.y) << 14 | (p & 7u) << 28 | 1u << 31, hi = whole(v.z) | whole(v.w) << 14 | (p >> 3) << 28 | 1u << 31;
     return static_cast<unsigned long long>(hi) << 32 | lo;
 }
