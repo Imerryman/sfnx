@@ -195,6 +195,8 @@ while True:
             active[slot] = [toks, max_new, 0]
             print(f"BADM {slot} 1", flush=True)
             continue
+        if slot is not None and active and not stop.is_set():       # a window for the others at a read's end, however short it was: requests one behind another hold nobody up
+            window()
         n = 1 if slot is not None else max_new
         out = 0
         for t in toks[:n]:

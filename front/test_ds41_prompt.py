@@ -10,6 +10,7 @@ import copy
 import functools
 import json
 import random
+import re
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -122,6 +123,17 @@ class Written(unittest.TestCase):
                      {"a": {"y": [True], "x": False}}):
             with self.subTest(args=args):
                 self.check(write, conv(args), None, {})
+
+    def test_two_calls_of_one_tool_come_back_as_they_were(self):
+        """The next turn's prompt says of each value what the model said of it."""
+        for values in (("3", 3), (3, "3")):
+            messages = [{"role": "user", "content": "q"}, {"role": "assistant", "content": "", "tool_calls": [
+                {"id": f"c{i}", "function": {"name": "f", "arguments": {"s": v}}} for i, v in enumerate(values)]}, *(
+                {"role": "tool", "content": "r", "tool_call_id": f"c{i}"} for i in range(2))]
+            with self.subTest(values=values):
+                self.check(Ds41Prompt(self.tags), messages, None, {})
+                text = self.rendered(messages, None, {})[0]
+                self.assertEqual([text.index(f'name="s" string="{str(isinstance(v, str)).lower()}">3<') for v in values], sorted(m.start() for m in re.finditer('name="s"', text)))
 
     def test_a_private_character_of_the_users_own_stays(self):
         self.check(Ds41Prompt(self.tags), [{"role": "user", "content": "icon \uE123"}], None, {})
