@@ -34,6 +34,7 @@
 # be retired, x16, nobody on them, 60 C at most; every pair of a socket peers both ways. NEW are the ones KNOWN does not name. ACCEPT: the program of
 # the acceptance test of 2026-12-14 (.scratch/v100-acceptance-2026-12-14/accept). BUILD8: a tree built with FNX_NCARD=8, newer than 63551e71 (its bulk
 # reads seed the drafter from the wrong buffers on card 4). A cut at 14 is refused: the second stage has no Engram rows for layer 14.
+# ADD="FNX_...=VALUE ...": settings beside any profile's own, for a single test (they go into SET, after lib.sh's).
 # After the arms: FROM=plain, guard (plain, but a long read gives way to shorter ones), 256 or 1024, and POOL= (983040 once room has passed), for room, candidate, serve and picks.
 # FNX_DS41_BULK_BESIDE with the drafter on card 4 needs e498cd9: a draft and a read share a stream there.
 set -uo pipefail
@@ -121,6 +122,7 @@ profile() {   # profile FROM -> how: a run's settings, set: what goes into SET, 
         package) profile kernels; set+=" $(printf 'FNX_DS41_%s=1 ' WITNESS_APART SHARED_PLANES LOADS_FIRST WEIGHTS_ONCE SHARE_ONE LEAN_ATTENTION DRAFT_AHEAD)"; clean+=("SET=$set");;   # and the kernels agent's second package
         *) echo "a profile is plain, guard, quick, quickguard, kernels, package, or the least tokens of a read that shares the cards (256, 1024): not '$1'"; exit 2;;
     esac
+    [[ -z ${ADD:-} || ${FUNCNAME[1]} == profile ]] || { set="${set:+$set }$ADD"; clean+=("SET=$set"); }   # ADD="NAME=VALUE ...": a setting more, for a single test
 }
 turns() {   # turns BUILD CUT [VAR=...]
     profile 1024
