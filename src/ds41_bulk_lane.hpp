@@ -60,6 +60,7 @@ template <class Post> long Engine::line_lend(const std::vector<int>& tokens, boo
 // It is through: its lane is the current one, and holds its tokens.
 inline void Engine::line_settle(long id) {
     LineLane& l = in_line_.at(id);
+    fault_check();   // (as in bulk_on_lane: its lane stays lost)
     use_lane(l.lane);
     history_.insert(history_.end(), l.tokens.begin(), l.tokens.end());
     pos_ += int(l.tokens.size());

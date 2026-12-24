@@ -629,7 +629,7 @@ private:
     //   - the second stage's part of younger windows (stage_drain): finish and commit refuse; picks count for moving experts only as their window settles, behind its error words
     //     (adapt_settled), and what lies in the cards' counters goes before the next Engine on this model counts (pool_failed);
     //   - the chunks of a long read beside them: its lane is lost from the first one on, and its history, position and picks come behind fault_check (bulk_on_lane, prompt_bulk). How far
-    //     the read has come is still told;
+    //     the read has come is still told. A prompt in line ends the same way (line_settle, line_book);
     //   - page tables for a prompt whose window is then refused: room that the lane has, with nothing in it.
     std::string fault_;
     void fault_check() const { if (!fault_.empty()) throw std::runtime_error(fault_); }
