@@ -299,6 +299,134 @@ class Watch(Scripted):
         self.assertEqual(self.reported, [[old.pid]])
         self.assertIn("all of the report", self.log.read_text())    # though the restart closed the old engine's log
 
+    def test_the_word_of_one_that_waits_is_for_the_books_alone(self):
+        """Among the lines of whoever is at the control lines it would put off the heartbeat of a request that hears nothing else."""
+        self.procs[0].out("BWAIT 1")
+        self.assertTrue(self.engine.run.lines.empty())
+
+    WAYS = (([*ADMITTED, "BT 0 9"], lambda w: 0 in w.slots and w.slots[0]["written"] == 2, "BSTOP 0", "slot 0"),        # a request in its slot, or in its read
+            (["PP 2 5"], lambda w: w.command and w.command["read"] == 2, "STOP", "the prompt it reads"))
+    ENDS = {"STOP": ["DONE 0 2 5.0 0.0 cancel 0 0 0", "BADM 0 0"], "BSTOP 0": ["BDONE 0 2 cancel 1.0 0 0 2"]}
+
+    def one_gets_stuck(self, lines, there, obeys=True):
+        """An engine that says who waits.  A request in slot 0, of which it says nothing more while it goes on in slot 1.  -> (the request, unread so far; what makes 360 s pass)"""
+        self.slots = "2 waits=1"
+        self.enterContext(mock.patch.object(StrataEngine, "batch_silence_s", 1000))
+        self.enterContext(mock.patch.object(StrataEngine, "stream_silence_s", 300))
+        p = self.restart()
+        self.taken(1)
+        self.decoding(1)
+        ends = dict(self.ENDS) if obeys else {}
+        self.script = lambda c: lines if c.startswith("BGEN 0") else ends.pop(c, [])       # (told twice it says it once)
+
+        def passes(n=6):
+            until(lambda: there(self.engine.run.work), "its last word")
+            for _ in range(n):
+                self.silent_for(60)
+                p.out("BT 1 7")
+        self.kept = self.request([1] * 5, 50)               # (until the engine is gone: closed before that, by a test that fails, it would wait for its end)
+        return self.kept, passes
+
+    def test_a_request_told_that_it_is_stuck(self):
+        """It ends with an error, and the engine is told once to stop it.  A word meant for another request is nobody's: neither the one that had the lines or the slot before, nor the next."""
+        for lines, there, sent, why in self.WAYS:
+            with self.subTest(why=why):
+                a, passes = self.one_gets_stuck(lines, there)
+                run, p, out = self.engine.run, self.procs[-1], self.go(self.tokens, a)
+                until(lambda: there(run.work), "its last word")
+                mine = (run.work.slots.get(0) or run.work.command)["number"]
+                for q in (run.lines, run.slot_q[0]):
+                    q.put(f"STUCK {mine - 1} somebody else")
+                    q.put(f"STUCK {mine + 1} somebody else")
+                time.sleep(0.1)
+                passes()
+                self.assertIsInstance(out(), server.StreamStuck)
+                self.assertRegex(str(out()), f"^the engine went on but said nothing of {why} for 3[06]0 s$")
+                until(lambda: not run.slot_busy[0], "its slot given back")
+                self.assertEqual((sent in p.sent, p.kills, run.ctl.locked(), run.slot_releasing, run.work.command, list(run.work.slots)), (True, 0, False, set(), None, [1]))
+
+    def test_nobody_has_to_read_that(self):
+        """Its reader is in a write to a client that takes nothing: the engine is told all the same, and has ended it before anybody reads on; or it does not, and is ended itself."""
+        for lines, there, sent, why in self.WAYS:
+            for obeys in (True, False):
+                with self.subTest(why=why, obeys=obeys):
+                    a, passes = self.one_gets_stuck(lines, there, obeys)
+                    self.take(a, 2) if sent != "STOP" else self.go(lambda: next(a))()       # ... and from here on nobody reads it
+                    run, p = self.engine.run, self.procs[-1]
+                    passes()
+                    until(lambda: sent in p.sent, "its stop")
+                    if obeys:
+                        until(lambda: run.work.command is None and list(run.work.slots) == [1], "that the engine has ended it")
+                        self.assertEqual((p.kills, run.slot_busy[0]), (0, True))            # (nobody else's as long as its reader has not let go)
+                    else:
+                        passes(10)
+                        until(lambda: p.kills, "the engine's end")
+                        self.assertEqual(run.why, f"the engine did not say in 600 s that {why} is over, which it was told to stop; the server ended it")
+                    self.go(a.close)()
+                    until(lambda: not run.slot_busy[0], "its slot given back")
+                    self.assertFalse(run.ctl.locked())
+
+    def test_it_is_told_in_one_step(self):
+        """Between the look at the books and its stop in there nothing can come in, neither its end nor somebody else in its slot: the books are locked, for its reader's word as well."""
+        a, passes = self.one_gets_stuck(*self.WAYS[0][:2])
+        out, run, held = self.go(self.tokens, a), self.engine.run, []
+        until(lambda: 0 in run.work.slots, "its slot")
+        put, sent = run.slot_q[0].put, run.work.sent
+        run.slot_q[0].put = lambda x, *k: (held.append(run.work.lock._is_owned()) if str(x).startswith("STUCK") else None, put(x, *k))
+        run.work.sent = lambda text: (held.append(run.work.lock._is_owned()) if text.startswith("BSTOP") and not held else None, sent(text))[1]
+        passes()
+        self.assertIsInstance(out(), server.StreamStuck)
+        self.assertEqual(held, [True, True])
+
+    def test_whoever_has_the_slot_next_is_not_stopped(self):
+        """Somebody is writing to the engine just then, and by the time the stop's turn comes the stuck one has ended and its slot is another's: it is not told to anybody."""
+        a, passes = self.one_gets_stuck(*self.WAYS[0][:2])
+        self.take(a, 2)                                         # (and nobody reads it any further, or it would say so itself)
+        run, p, asked = self.engine.run, self.procs[-1], []
+        number = run.work.number
+        run.work.number = lambda slot: (asked.append(slot), number(slot))[1]
+        with run.wlock:
+            passes()
+            until(lambda: run.work.slots[0]["stop"] is not None, "its stop, in the books")
+            p.out("BDONE 0 2 cancel 1.0 0 0 2")
+            run.work.sent("BGEN 0 9 1,2,3")
+            p.out("BADM 0 1")
+            self.assertEqual(asked, [])
+        until(lambda: asked and not run.wlock.locked(), "that the watch has had its turn")
+        self.assertEqual((asked, [x for x in p.sent if x.startswith("BSTOP")]), ([0], []))
+        p.out("BDONE 0 1 stop 1.0 0 0 1")
+
+    def test_an_engine_that_takes_no_command_is_ended_too(self):
+        """The stop cannot be written: it reads nothing any more.  That holds up neither the watch nor the engine's lines."""
+        a, passes = self.one_gets_stuck(*self.WAYS[0][:2], obeys=False)
+        out, run, p, full = self.go(self.tokens, a), self.engine.run, self.procs[-1], threading.Event()
+        until(lambda: 0 in run.work.slots, "its slot")
+        write, kill = p.write, p.kill
+        p.write = lambda text: full.wait(LONG) and write(text) if text.startswith("BSTOP") else write(text)
+        p.kill = lambda: (kill(), full.set())
+        passes()
+        until(lambda: run.work.slots[0]["stop"] is not None, "its stop, in the books")
+        passes(10)
+        until(lambda: p.kills, "the engine's end")
+        self.assertIsInstance(out(), (server.StreamStuck, EngineDied))
+
+    def test_a_command_that_the_engine_does_not_take(self):
+        """It reads nothing any more, and a long prompt stands in the pipe: whoever writes it has the turn to write, and nobody can tell the engine anything. Others go on. The prompt's time
+        counts all the same, and then the time for its end."""
+        a, passes = self.one_gets_stuck([], lambda w: w.command)
+        p, full = self.procs[-1], threading.Event()
+        write, kill = p.write, p.kill
+        p.write = lambda text: full.wait(LONG) and write(text) if text.startswith("BGEN 0") else write(text)
+        p.kill = lambda: (kill(), full.set())
+        out, run = self.go(self.tokens, a), self.engine.run
+        until(lambda: run.work.command and run.wlock.locked(), "that it is written")
+        passes()
+        until(lambda: run.work.command["stop"] is not None, "its stop, in the books")
+        self.assertEqual(p.kills, 0)
+        passes(10)
+        until(lambda: p.kills, "the engine's end")
+        self.assertIsInstance(out(), EngineDied)
+
     def test_two_watches_do_not_start_two_reports(self):
         """Whether one is under way and the start of the next are one step: the lock is held at both."""
         held, start = [], threading.Thread.start

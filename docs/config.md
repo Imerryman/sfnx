@@ -46,7 +46,7 @@ Engine arguments in the JSON: `--native` (the model's first shard), `--mtp` (the
 (lanes), `--conversation-cache-mib`, `--vision`.
 
 The front end reads these keys and stops at start on any other, naming it: `exe`, `args`, `cwd`, `env`, `lib_dirs`,
-`log`, `gpu` (the cards, as `CUDA_VISIBLE_DEVICES`), `gpu_uuids`, `parallel`, `engine_silence_s`, `vision`, `stage`, `tokenizer`,
+`log`, `gpu` (the cards, as `CUDA_VISIBLE_DEVICES`), `gpu_uuids`, `parallel`, `engine_silence_s`, `stream_silence_s`, `vision`, `stage`, `tokenizer`,
 `model_name`, `host`, `port`, `api_key`, `allowed_hosts`, `api_monitor`, `sampling`, `reasoning_effort`,
 `kept_texts`,
 `reasoning_budget_tokens`, `reasoning_close_retry`, `answer_room`, `fit_max_tokens`, `repeat_stop_tokens`,
@@ -103,6 +103,15 @@ the cards' use. To look at a stuck engine by hand, set this to 0 and take `nvidi
 (without those two settings a stack shows arguments, a prompt's text among them).
 A request that is told to stop, for its client has gone, keeps its slot and its turn at the engine until the engine says that it is over, whoever waits for them: else the engine's next words
 of it could reach the next request. An engine that doesn't say so within ten minutes is ended too, unless `engine_silence_s` is 0.
+
+`stream_silence_s` (seconds; default 300, 30 at least, 0: never), with batch slots: the same for one request while the engine goes on with others. Behind a stream that writes on, one that gets nothing
+more would wait for good, for every line of the engine counts for the limit above. That request ends with an error, the engine is told to stop it, and nobody else notices. What is no silence:
+somebody's prompt, a second more for every 500 tokens read since the stream's last word or still to be read, though never more than for one prompt of full length. And a wait that the engine
+knows of: with the K/V pool full it says every ten seconds who has to wait (`BWAIT`). That line counts for those requests only, not as a sign that the engine goes on. An older engine that doesn't announce this (`INFO waits=1`) is not looked at request by request. In 8,479
+turns that were recorded no stream stood still for more than 1.6 s.
+
+A client that takes not one byte for two minutes while there is something for it is treated as gone, though its connection stands: its request ends, and its slot is free. One that takes a
+long answer slowly keeps it.
 
 `capture: {"dir": "/abs/dir", "max_gib": 8}` (default off): each finished request's prompt and output token ids, with
 the figures the server keeps for it (finish, reused tokens, prompt and decode times, drafts offered and accepted, the
