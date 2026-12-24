@@ -461,7 +461,7 @@ struct Server {
 #else
     static constexpr bool reads_on_way() { return false; }
 #endif
-    std::chrono::steady_clock::time_point wrote;   // when whoever decodes had the last window
+    std::chrono::steady_clock::time_point wrote = std::chrono::steady_clock::now();   // when whoever decodes had the last window
     std::unique_ptr<fnx::BatchDecoder> dec;   // FNX_BATCH_DRAFTS: the batched windows carry drafts
 #if FNX_DS41
     const bool pair_windows = fnx::ds41::paired_server_option();
