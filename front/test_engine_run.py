@@ -733,6 +733,58 @@ class Requests(Scripted):
         self.assertEqual(str(out()), "the engine said nothing for 1000 s while it owed an answer; the server ended it")
         self.assertEqual((new.sent, new.kills), (["GEN 9 1,1,1,1,1"], 1))
 
+    def test_who_comes_has_the_read_look_at_once(self):
+        """giveway_wake.  The engine says nothing, and here no half a second of silence ever passes, after which a read looks by itself: it asks the engine for the way because
+        somebody has come, after its command went out, or before it had the lines itself.  Alone on the solo path, or in a slot.  Without the setting it looks at the next
+        line of its progress."""
+        e = self.engine
+        for alone, before, wake in itertools.product((False, True), repeat=3):
+            with self.subTest(alone=alone, before=before, wake=wake), mock.patch.object(e, "giveway_wake", wake):
+                run, sent, back, looked = e.run, self.procs[-1].sent, [], []
+                run.lines.get = lambda timeout=None, get=run.lines.get: get()     # (a look only for a line, or a word from who comes)
+
+                def script(c):
+                    if c.startswith("BYIELD"):
+                        return [f"YIELDED {c.split()[1]} 900 1", "DONE 0 900 5.0 0.0 cancel 0 0 0", *([] if alone else [f"BADM {c.split()[1]} 0"])]
+                    if c.startswith("BGEN") and any(x.startswith("BYIELD") for x in sent):
+                        return ["T 7", "DONE 1 3000 5.0 1.0 stop 0 0 900", f"BADM {c.split()[1]} 0"]      # back again: it ends
+                    return []
+                self.script = script
+                if not alone:
+                    self.taken(1)
+                asks = StrataEngine._send
+
+                def send(engine, text, *of):
+                    if before and "GEN" in text and not back:       # it came while the lines were free, and this one got them
+                        self.a_short_one_waits()
+                        back.append(e.wait_lens[-1])
+                    if text.startswith("BYIELD"):
+                        looked.append(e.progress)                   # how far the read was when it asked
+                    asks(engine, text, *of)
+                with mock.patch.object(StrataEngine, "_send", send):
+                    out = self.go(self.tokens, self.request([1] * 3000, 9))
+                    until(lambda: any("GEN" in x for x in sent), "the read's command")
+                    if not before:
+                        self.a_short_one_comes()
+                    if not wake:
+                        self.procs[-1].out("PP 900 3000")
+                    until(lambda: any(x.startswith("BYIELD") for x in sent), "that it asks for the way")
+                    self.assertEqual(looked, [None if wake else (900, 3000)])
+                    if before:
+                        with e.slot_cv:                     # the short one is through
+                            e.wait_lens.remove(back[0])
+                            e.waiting -= 1
+                            e.slot_cv.notify_all()
+                    self.assertEqual(out(), [7])
+                self.assertEqual((e.waiting, e.wait_lens, e.ctl.locked()), (0, [], False))
+                self.restart()
+
+    def a_short_one_comes(self):
+        """... by the way that every request takes; it gives the lines back as soon as it has them."""
+        e = self.engine
+        self.go(lambda: (list(e._take_control(threading.Event(), [0] * 10, who="short")), e.ctl.release()))
+        until(lambda: e.waiting, "that it waits")
+
     def test_a_request_that_fails_before_its_command_leaves_the_lines_free(self):
         """By a number too large for a float, a length without an end, or a trace that raises whenever it is asked for."""
         raises = mock.patch.object(server, "btrace", side_effect=RuntimeError("no trace"))

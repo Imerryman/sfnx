@@ -187,7 +187,8 @@ struct Hand {
 };
 
 // FNX_DS41_BULK_PICKS=FILE: every layer's picks as they reach the host, for replaying placements: "PICK", the layer, its first row's position,
-// how many rows, a bit for each expert in VRAM (48 bytes), then the picks [rows][6], 16 bits each.
+// how many rows, a bit for each expert in VRAM (48 bytes), then the picks [rows][6], 16 bits each. All that reached the host: also of a read that was thrown away afterwards, because a card flagged a window
+// beside it. The Engine is done then, so such picks can only be the last ones of its run.
 void log_picks(int l, int pos, int rows, const int* ex, const std::function<bool(int)>& in_vram) {
     static std::mutex m;
     static std::string open;   // (the setting can change between reads)
