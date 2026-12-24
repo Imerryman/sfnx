@@ -103,7 +103,7 @@ def plan(src, dest):
 
 
 def check(run, M):   # -> dict(id, set, who, n, faults, phases, rows, free, env, span): what is wrong with a load, before anything is calculated
-    d, bad = Path(run).resolve(), []; out = dict(run=d.name, dir=d, id=None, set=None, who=None, n=None, faults=bad, phases={}, rows={}, free=None, span=span(d), replaced=None)
+    d, bad = Path(run).resolve(), []; out = dict(run=d.name, dir=d, id=None, set=None, who=None, n=None, faults=bad, phases={}, rows={}, free=None, short=0, span=span(d), replaced=None)
     try: X = [json.loads(l) for f in d.glob("*.k.jsonl") for l in open(f)]
     except ValueError: X = []
     head = [x for x in X if "script" in x]; asked = re.findall(r"--load[ =](\S+)", (d / "client.txt").read_text()) if (d / "client.txt").is_file() else []
@@ -157,6 +157,7 @@ def check(run, M):   # -> dict(id, set, who, n, faults, phases, rows, free, env,
     if len(s) != 1 or not (int(s[0][0]) == int(s[0][1]) == len(R)) or s[0][2] != "0": bad.append(f"the engine's count of replies from the file isn't the client's {len(R)}: {s}")
     lost = [g for g in {*hits, *asked} if any(list(g) != S["keys"][w][k][:2] or not set(hits[g]) <= set(S["keys"][w][k][2]) for w, k in asked[g]) or not asked[g] or sorted(hits[g].values()) != sorted(asked[g].values())]
     if lost: bad.append(f"{len(lost)} requests without the engine's own hit for that very prompt: {lost[0][1]} tokens to a prompt of {lost[0][0]}")
+    out["short"] = len(re.findall(r"K/V pool (?:short|full)", log))   # (no fault, all have the same work; but conversations are parked then, and the figures scatter)
     v = re.findall(r"VRAM free at its lowest ([\d /]+) MiB", log); free = [int(x) for x in v[-1].split("/")] if v else []
     if len(free) != 8: bad.append(f"free memory of {len(free)} cards, not eight")
     else: out["free"] = min(free)
@@ -289,6 +290,6 @@ if __name__ == "__main__":
     if a[:1] == ["calibrate"] and len(a) > 3: sys.exit(calibrate(a[1], a[2], a[3:]))
     if a[:1] == ["score"] and len(a) > 2: sys.exit(score_(a[1], a[2:]))
     if a[:1] == ["check"] and len(a) > 2:
-        M = manifest(a[1]); L = [check(r, M) for r in a[2:]]; [print(f"{x['run']}: " + (f"{x['set']} {x['who']} {x['n']} " if x["id"] else "") + ("counts" if not x["faults"] else "VOID: " + "; ".join(x["faults"]))) for x in L]; sys.exit(3 if any(x["faults"] for x in L) else 0)
+        M = manifest(a[1]); L = [check(r, M) for r in a[2:]]; [print(f"{x['run']}: " + (f"{x['set']} {x['who']} {x['n']} " if x["id"] else "") + ("counts" if not x["faults"] else "VOID: " + "; ".join(x["faults"])) + (f"; THE K/V POOL RAN SHORT {x['short']} times" if x["short"] else "")) for x in L]; sys.exit(3 if any(x["faults"] for x in L) else 0)
     if a[:1] == ["replace"] and len(a) > 3: sys.exit(replace(a[1], a[2], " ".join(a[3:])))
     sys.exit(__doc__)

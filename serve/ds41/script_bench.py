@@ -37,7 +37,7 @@ def layout(piece, behind):   # -> {phase: {agent: its first counted turn}}, {age
     return first, at
 
 
-SIZES = dict(real=(10, 6), short=(40, 20), tiny=(2, 6), check=(2, 2))   # turns that count, turns behind them; tiny: a rehearsal's; check: a first try of a build on the cards
+SIZES = dict(real=(10, 6), short=(30, 15), tiny=(2, 6), check=(2, 2))   # turns that count, turns behind them; tiny: a rehearsal's; check: a first try of a build on the cards
 
 
 class Writer(B.Session):   # an agent as agent_bench.py has them, whose replies are as long as real ones were
@@ -156,7 +156,7 @@ def play(a):
 def main():
     ap = argparse.ArgumentParser(); ap.add_argument("what", choices=("record", "play")); ap.add_argument("phases", nargs="*", default=[])
     ap.add_argument("--url", default=os.environ.get("SERVER_URL", "http://127.0.0.1:8097")); ap.add_argument("--set", default="/bench/agent"); ap.add_argument("--script"); ap.add_argument("--load", default="none", help="play: the load's number in the referee's manifest"); ap.add_argument("--out", default="/out"); ap.add_argument("--label", default="script")
-    ap.add_argument("--lengths", choices=tuple(SIZES), default="short", help="record: replies as they come (short: pieces of 40 turns; check: of 2), as long as real agents wrote (real: 10 turns; tiny: 2)")
+    ap.add_argument("--lengths", choices=tuple(SIZES), default="short", help="record: replies as they come (short: pieces of 30 turns; check: of 2), as long as real agents wrote (real: 10 turns; tiny: 2)")
     ap.add_argument("--model"); ap.add_argument("--think", default="high"); ap.add_argument("--most", type=int, default=1000); ap.add_argument("--temp", type=float, default=0.6); ap.add_argument("--top-p", type=float, default=0.95); ap.add_argument("--limit", type=float, default=600)
     a = ap.parse_args(); a.even, a.large = True, False; a.phases = a.phases or list(ORDER)
     if bad := [p for p in a.phases if p not in ORDER]: sys.exit(f"no such phase: {bad}")
