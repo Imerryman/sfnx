@@ -70,7 +70,7 @@ class Repo:   # the tools' side, from the set's snapshot: the same question has 
         hits, t0 = [], time.monotonic()
         for f, text in self.files.items():
             if path and not f.startswith(path): continue
-            if time.monotonic() - t0 > 0.4: break
+            if len(hits) >= 5000 or time.monotonic() - t0 > 5: break   # (0.4 s until 24 Dec 13:00: the answer then hung on how busy the box was, at 6 of 483 turns with six agents)
             for i, l in enumerate(text.splitlines(), 1):
                 try:
                     if find(l, **(dict(timeout=0.05) if regex else {})): hits.append(f"{f}:{i}: {l.strip()[:160]}")
