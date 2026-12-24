@@ -206,9 +206,10 @@ long Session::line_begin(const std::vector<int>& prompt, GenStats& st, const Rea
         auto b = std::make_unique<Begun>();
         begin_(*b, prompt, st, hints);
         const size_t n = b->body - b->at;
-        if (b->stops.at.size() != 1 || e_.read_to() || n < (size_t) e_.line_least() || n > (size_t) std::min(most, e_.line_most()) || !hints.images.empty() ||
+        if (b->stops.at.size() > 1 || e_.read_to() || n > (size_t) std::min(most, e_.line_most()) || !hints.images.empty() ||
             std::any_of(prompt.begin() + (long) b->at, prompt.end(), [](int t) { return t >= Engine::IMAGE_TOK; }))
-            return 0;
+            return ALONE;
+        if (n < (size_t) e_.line_least()) return IN_WINDOWS;
         if (b->near) checkpoint(live_, st);
         b->prompt = prompt;
         b->id = e_.line_post(std::vector<int>(prompt.begin() + (long) b->at, prompt.begin() + (long) b->body));

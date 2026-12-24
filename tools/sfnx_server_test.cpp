@@ -108,6 +108,10 @@ void reads_in_line() {
         t.run(); const std::string all=t.said();
         const auto at=[&](const char* what) { const auto& a=t.e.actions; return std::find(a.begin(),a.end(),what)-a.begin(); };
         check(t.failed.empty() && all.rfind("DONE 300 length; BADM 0 1; BT 0 17; ",0)==0 && at("line-end")<at("read-start") && at("read-start")<(long)t.e.actions.size() && t.e.waits.size()==3,"a prompt of more pieces waits for those in line"); }
+    {   // One so short that it is read in windows waits for nobody on their way, and nobody for it: it has its answer and its first word as ever
+        InLine t; t.bgen(0,200);
+        t.steps={[&] { t.e.in_line.at(1).begun=true; }, [&] { t.bgen(1,20); }, [&] { check(t.e.in_line.size()==1 && t.s.slots[1].decoding,"it writes, and the other is still being read"); t.e.in_line.at(1).through=true; t.ask("QUIT"); }};
+        t.run(); t.expect("DONE 200 length; BADM 0 1; PP 20 20; T 17; DONE 20 length; BADM 1 1; BT 0 17","a prompt of a few tokens"); }
     {   // The lane of one on its way is nobody's: not for a prompt that begins as it does, nor to be parked
         InLine t; auto& s=t.s; const auto mine=[&](int n) { std::vector<int> v; std::istringstream is(t.ids(n,1)); for(std::string x; std::getline(is,x,',');) v.push_back(std::stoi(x)); return v; };
         t.e.histories[0]=mine(120); t.bgen(0,300);

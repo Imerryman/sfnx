@@ -1848,8 +1848,9 @@ static int turns_run(fnx::Model& m, const std::string& run) {
 #endif
 
 #if FNX_DS41
-// "line=PROMPT.bin,PROMPT.bin[,PROMPT.bin...]", a lane each (FNX_DS41_READ_LINE has to be on): the last tokens of every prompt, 2,048, 1,000, 500 and 200 in turn, read one after another as ever, then in
-// line one behind the other, and in line while one more lane goes on writing. What each way leaves in the lanes, bit for bit on every card, and the first word behind it. The experts stay where they are.
+// "line=PROMPT.bin,PROMPT.bin[,PROMPT.bin...]", a lane each (FNX_DS41_READ_LINE has to be on): the last tokens of every prompt, 2,048, 1,000, 500, 200 and 20 in turn, read
+// one after another as ever, then in line one behind the other, and in line while one more lane goes on writing. (20 are too few for the line: they are read in windows,
+// between the others' layers.) What each way leaves in the lanes, bit for bit on every card, and the first word behind it. The experts stay where they are.
 static bool line_run(fnx::Model& m, const std::string& run) {
     using Clock = std::chrono::steady_clock;
     const auto since = [](Clock::time_point t) { return std::chrono::duration<double, std::milli>(Clock::now() - t).count(); };
@@ -1863,7 +1864,7 @@ static bool line_run(fnx::Model& m, const std::string& run) {
     std::vector<std::shared_ptr<fnx::Engine::SeqState>> held;
     for (int r = 0; r < nl; ++r) {
         const auto& p = prompts[(size_t) r];
-        const int sizes[] = {2048, 1000, 500, 200}, n = std::min({sizes[r % 4], e.line_most(), (int) p.size() - 2});
+        const int sizes[] = {2048, 1000, 500, 200, 20}, n = std::min({sizes[r % 5], e.line_most(), (int) p.size() - 2});
         e.use_lane(r), e.reset();
         e.prefill(std::vector<int>(p.begin(), p.end() - n - 1));
         tail.emplace_back(p.end() - n - 1, p.end() - 1), last.push_back(p.back());
@@ -1915,7 +1916,10 @@ static bool line_run(fnx::Model& m, const std::string& run) {
                 line.pop_front();
                 e.line_book(id), got[(size_t) r] = left(r);
             } else if (next < nl && line.size() < 2 && (line.empty() || e.line_begun(line.back().second))) {
-                e.use_lane(next), line.push_back({next, e.line_post(tail[(size_t) next])}), ++next, both += line.size() == 2;
+                e.use_lane(next);
+                if ((int) tail[(size_t) next].size() < e.line_least()) e.prefill(tail[(size_t) next]), got[(size_t) next] = left(next), both += !line.empty();
+                else line.push_back({next, e.line_post(tail[(size_t) next])}), both += line.size() == 2;
+                ++next;
             } else if (writes) write(), longest = std::max(longest, since(t0) - wrote), wrote = since(t0);
             else e.line_wait(seen, 1000);
         }

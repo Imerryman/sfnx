@@ -244,7 +244,8 @@ long Engine::line_post(const std::vector<int>& tokens) {
     if (!bulk_ || !read_line_.how) throw std::logic_error("ds41 read line: FNX_DS41_READ_LINE is off");
     if (!pending_.empty() || !rows_pending_.lanes.empty() || sync_rows_ || stage_busy()) throw std::runtime_error("ds41 read line: uncommitted window");
     if (n < line_least() || n > line_most()) throw std::logic_error("ds41 read line: " + std::to_string(n) + " tokens are not one piece");
-    if (std::any_of(tokens.begin(), tokens.end(), [](int t) { return t >= IMAGE_TOK; })) throw std::logic_error("ds41 read line: text only");   // (whose picture it is goes by the current lane)
+    // (whose picture a token is goes by the current lane)
+    if (std::any_of(tokens.begin(), tokens.end(), [](int t) { return t >= IMAGE_TOK; })) throw std::logic_error("ds41 read line: text only");
     if (read_to()) refuse_half_read(cur_, "ds41 read line");
     if (pos0 + n > max_ctx_) throw Refused("ds41 read line: context full");
     ensure_pages(ds41::read_room(pos0, size_t(n), max_ctx_));

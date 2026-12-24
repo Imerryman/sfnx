@@ -116,10 +116,10 @@ struct Session {
         prompt=ids; e.idle("read-start"); if(progress) progress(ids.size(),ids.size()); e.idle("read-checkpoint"); st.prompt_tokens=ids.size();
     }
     // read() in two halves: line_begin, and once it is through line_end
-    long line=0; bool refused=false;   // refused: no pages for it
+    static constexpr long ALONE=0, IN_WINDOWS=-1; long line=0; bool refused=false;   // refused: no pages for it
     long line_begin(const std::vector<int>& ids,GenStats& st,const ReadHints&,int most) {
         e.idle("line-begin"); if(line) throw std::logic_error("two prompts in one lane"); e.current=id; st.prompt_tokens=ids.size(); st.reused=std::min(e.histories[id].size(),ids.size()-1);
-        const size_t n=ids.size()-1-size_t(st.reused); if(n<2 || n>size_t(most)) return 0;
+        const size_t n=ids.size()-1-size_t(st.reused); if(n>size_t(most)) return ALONE; if(n<33) return IN_WINDOWS;
         if(refused) throw Refused("no pages");
         prompt=ids; line=++e.posted; e.in_line[line].lane=id; e.in_line[line].tokens=n; return line;
     }

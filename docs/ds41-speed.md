@@ -131,7 +131,8 @@ through the model that many rows at a time, a layer at a time, one chunk on each
 - **`FNX_DS41_READ_LINE=2`** (off by default; needs `_BULK_BESIDE` and `_BULK_SHARED`): short reads one behind the other. A read has one stage at a time, and the other
   four cards stand still; with six agents some read or other is waiting most of the time. So a request is answered as soon as its read has begun, the front end sends
   the next one, and that begins on the first stage while the last is on the second. At most two are on their way.
-  - It is for text of one piece, up to `_BULK_SHARED` tokens, with no stop to keep a state at on the way. Everything else is read as before, once those on their way are through.
+  - It is for text of one piece, `_BULK_LEAST` to `_BULK_SHARED` tokens, with no stop to keep a state at on the way. A shorter one is read in windows, between the others' layers.
+    Everything else is read as before, once those on their way are through.
   - `=1` only has the next request ready, which then begins when the last one is through.
   - Whoever writes stands still for `FNX_DS41_READ_LINE_STAND_MS` (250) at most. Then everybody has a window between two of the reads' layers, whatever else waits.
     Beside a single read of `_BULK_BESIDE_FROM` rows or more they go on all the time, as without.

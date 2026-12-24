@@ -132,9 +132,12 @@ public:
     void read(const std::vector<int>& prompt, GenStats& st, const std::function<void(int, int)>& progress = {},
               const ReadHints& hints = {});
 #if FNX_DS41
-    // FNX_DS41_READ_LINE: read() in two halves, for a prompt of text whose rest is one piece of up to `most` tokens and has no stop on its way. line_begin puts it in line behind the others on their
-    // way through the stages (Engine::line_post) and returns its number there. 0: it is no such prompt, and read() is to read it; what the lane is to begin from is on it by then, where read()
-    // finds it. Refused, as from read(). When the piece is through line_end() books it, and the session is where read() leaves it. line_drop(): it had not begun, and is out of the line
+    // FNX_DS41_READ_LINE: read() in two halves, for a prompt of text whose rest is one piece of up to `most` tokens and has no stop on its way. line_begin puts it in
+    // line behind the others on their way through the stages (Engine::line_post) and returns its number there. IN_WINDOWS: it is too short for that, and read() is to
+    // read it, in windows that may go between the others' layers. ALONE: read() is to, with nobody on the way. What the lane is to begin from is on it by then, where
+    // read() finds it. Refused, as from read(). When the piece is through line_end() books it, and the session is where read() leaves it. line_drop(): it had not
+    // begun, and is out of the line
+    static constexpr long ALONE = 0, IN_WINDOWS = -1;
     long line_begin(const std::vector<int>& prompt, GenStats& st, const ReadHints& hints, int most);
     void line_end(GenStats& st);
     bool line_drop();

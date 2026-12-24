@@ -40,7 +40,8 @@ template <class Read> int Engine::bulk_on_lane(const std::vector<int>& tokens, b
     return rows;
 }
 
-// The same for a prompt in line (FNX_DS41_READ_LINE): it is posted at one time and booked at another, and in between other lanes are the current one. post(): Bulk::post, its number in line.
+// The same for a prompt in line (FNX_DS41_READ_LINE): it is posted at one time and booked at another, and in between other lanes are the current one. post():
+// Bulk::post, its number in line.
 template <class Post> long Engine::line_lend(const std::vector<int>& tokens, bool whole, Post post) {
     int& to = lanes_[size_t(cur_)].read_to;
     LineLane l{cur_, tokens, to, whole ? to : std::max(to, pos_ + int(tokens.size()))};

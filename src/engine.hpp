@@ -245,10 +245,11 @@ public:
     std::function<void(int)> bulk_through;   // ds41_bulk.hpp: how many rows of a bulk read are through, a chunk at a time; pos() stays where it was till the end
     std::function<bool()> bulk_beside;   // ds41_bulk.hpp: other lanes' windows while one reads; false: none just now. Null: nothing runs beside it
     bool bulk_reading() const;   // right now (asked by what runs beside the read)
-    // FNX_DS41_READ_LINE (ds41_visits.hpp): prompts of several lanes, one behind the other on their way through the stages. line_post: the current lane's next tokens, text in one piece of line_least()
-    // to line_most(). It takes their pages, all of them or none (Refused), and returns their number. From then on the lane is lost to everybody (LANE_LOST), until line_book() has put the tokens into its
-    // history or line_drop() has taken the piece back, which it does for one that has not begun. All of them, but line_poke(), on the engine's thread, and without a window in flight where a lane
-    // changes. Windows of other lanes may run in between, and other lanes be loaded, saved and emptied.
+    // FNX_DS41_READ_LINE (ds41_visits.hpp): prompts of several lanes, one behind the other on their way through the stages. line_post: the current lane's next tokens,
+    // text in one piece of line_least() to line_most(). It takes their pages, all of them or none (Refused), and returns their number. From then on the lane is lost to
+    // everybody (LANE_LOST), until line_book() has put the tokens into its history or line_drop() has taken the piece back, which it does for one that has not begun.
+    // All of them, but line_poke(), on the engine's thread, and without a window in flight where a lane changes. Windows of other lanes may run in between, and other
+    // lanes be loaded, saved and emptied.
     const ds41::ReadLine& read_line() const { return read_line_; }
     int line_least() const;
     int line_most() const;

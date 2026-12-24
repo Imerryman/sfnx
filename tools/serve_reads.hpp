@@ -1,6 +1,6 @@
-// While prompts are on their way through the stages one behind the other (FNX_DS41_READ_LINE, tools/sfnx.cpp): what the server's thread does next. It is the one thread that calls the
-// engine, and so has everything between two pieces of a read to do: windows for whoever writes, a read's end and its first word, and the next request. Host arithmetic:
-// tools/ds41_visits_test.cpp.
+// While prompts are on their way through the stages one behind the other (FNX_DS41_READ_LINE, tools/sfnx.cpp): what the server's thread does next. It is the one thread
+// that calls the engine, and so has everything between two pieces of a read to do: windows for whoever writes, a read's end and its first word, and the next request.
+// Host arithmetic: tools/ds41_visits_test.cpp.
 #pragma once
 
 #include <algorithm>

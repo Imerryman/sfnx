@@ -440,8 +440,9 @@ struct Server {
     }();
     int reading = -1;   // the slot whose prompt is being read (its lane is never parked for room)
 #if READS_IN_LINE
-    // FNX_DS41_READ_LINE: prompts of one piece, one behind the other on their way through the stages. Nothing stops a piece that has begun, and it ends where its prompt does: its request can have
-    // no better answer later on, and has it then (DONE, BADM), so that the front end sends the next one. All that follows goes by the slot: its tokens as BT, its end as BDONE.
+    // FNX_DS41_READ_LINE: prompts of one piece, one behind the other on their way through the stages. Nothing stops a piece that has begun, and it ends where its
+    // prompt does: its request can have no better answer later on, and has it then (DONE, BADM), so that the front end sends the next one. All that follows goes by the
+    // slot: its tokens as BT, its end as BDONE.
     struct InLine {
         int slot;
         long id;        // its number in line
@@ -602,7 +603,8 @@ struct Server {
 #if READS_IN_LINE
         if (e.read_line().how) {
 #if FNX_DS41
-            if (!shared.rows || overlap || pair_windows) throw std::runtime_error("FNX_DS41_READ_LINE needs FNX_DS41_BULK_SHARED, and neither FNX_DS41_ADMIT_OVERLAP nor paired windows");
+            if (!shared.rows || overlap || pair_windows)
+                throw std::runtime_error("FNX_DS41_READ_LINE needs FNX_DS41_BULK_SHARED, and neither FNX_DS41_ADMIT_OVERLAP nor paired windows");
             line_most = std::min(shared.rows, e.line_most());
 #else
             line_most = e.line_most();
@@ -1275,12 +1277,13 @@ struct Server {
         if (on != line_was) std::fprintf(stderr, "sfnx: %.3f s: prompts go %s from here on\n", now, on ? "in line" : "one at a time");
         return line_was = on;
     }
-    // The request's prompt in line behind those on their way, if it is one piece and there is room for it as things stand: the line has the request then. false: admit() has to do it, and finds
-    // nothing it could not have found before
-    bool admit_in_line(GenReq& r) {
+    // The request's prompt in line behind those on their way, if it is one piece and there is room for it as things stand: the line has the request then. Else admit()
+    // has to do it, and finds nothing it could not have found before: in windows, so short is it, which may go between the others' layers, or with the stages to itself
+    enum class Way { in_line, in_windows, alone };
+    Way admit_in_line(GenReq& r) {
         const int i = r.slot;
         fnx::Session& s = seat(r);
-        if (!make_room(pages_to_admit(r), i) || donor_for(r).slot >= 0) return false;
+        if (!make_room(pages_to_admit(r), i) || donor_for(r).slot >= 0) return Way::alone;
         InLine f{i, 0, {}, {}, 0, false};
         auto hints = r.hints;
 #if FNX_DS41
@@ -1292,17 +1295,17 @@ struct Server {
         } catch (const fnx::Refused& ex) {
             in.end();
             read_refused(i, ex, "BGEN");
-            return true;
+            return Way::in_line;   // (it is dealt with)
         }
-        if (!f.id) {
+        if (f.id <= 0) {
             in.end();
-            return false;
+            return f.id == fnx::Session::IN_WINDOWS ? Way::in_windows : Way::alone;
         }
         f.r = std::move(r);
         f.tokens = f.st.prompt_tokens - 1 - f.st.reused;
         slots[(size_t) i].on_way = true;
         line.push_back(std::move(f));
-        return true;
+        return Way::in_line;
     }
     // Its piece has begun, and that is all there is to say on the control lines. How long it takes is not known yet: 0 ms, and whoever sent it has a clock.
     void answer(InLine& f) {
@@ -1394,8 +1397,9 @@ struct Server {
         }
 #if READS_IN_LINE
         if (line_most) {
-            if (!images && line_on() && admit_in_line(r)) return;
-            while (reads_step(false)) {}   // (any other read has the stages to itself, once those on their way are through)
+            const Way way = images || !line_on() ? Way::alone : admit_in_line(r);
+            if (way == Way::in_line) return;
+            while (way == Way::alone && reads_step(false)) {}   // (once those on their way are through)
             drain_pipe();
         }
 #endif
@@ -1504,7 +1508,8 @@ struct Server {
         first_word(r, st, false);
     }
 
-    // The prompt is read: its first token, and the slot decodes from here on. answered: the request has had its DONE and BADM as its read began, and all that is said of it goes by the slot
+    // The prompt is read: its first token, and the slot decodes from here on. answered: the request has had its DONE and BADM as its read began, and all that is said
+    // of it goes by the slot
     void first_word(const GenReq& r, fnx::GenStats& st, bool answered) {
         const int i = r.slot;
         Slot& sl = slots[(size_t) i];

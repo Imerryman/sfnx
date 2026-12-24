@@ -44,8 +44,8 @@ public:
     // The lane's state is then what the same rows leave through windows (to rounding), on the cards when this returns. How many rows. When
     // go_on stopped it short, rows whose layers were left out by their distance from the end planned are only good for reading on to there.
     int read(const Read&);
-    // FNX_DS41_READ_LINE: prompts of one chunk each, of several lanes, one behind the other on their way through the stages (ds41_visits.hpp has the order). All on the engine's thread, as
-    // everything here. No read() while one is in line, and none in line while read() is at work.
+    // FNX_DS41_READ_LINE: prompts of one chunk each, of several lanes, one behind the other on their way through the stages (ds41_visits.hpp has the order). All on the
+    // engine's thread, as everything here. No read() while one is in line, and none in line while read() is at work.
     struct Prompt {
         int lane = 0, pos0 = 0;    // the lane's position; its pages hold the rows to come
         BulkChunk chunk;

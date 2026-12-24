@@ -27,9 +27,10 @@
 namespace fnx::ds41 {
 
 // FNX_DS41_READ_LINE=1: the next prompt is made ready while one is being read. 2: and it begins on the first stage as soon as that is free. 0: neither.
-// FNX_DS41_READ_LINE_STAND_MS: how long whoever writes stands still at most for reads that have the cards to themselves; then everybody has a window between a read's layers.
-// FNX_DS41_READ_LINE_IN_TURN=S, for measuring: for S seconds of the box's monotonic clock the server reads so and for as many as without, over and over, and the log says when. Two loads of
-// one setting differ by as much as this is to be judged by.
+// FNX_DS41_READ_LINE_STAND_MS: how long whoever writes stands still at most for reads that have the cards to themselves; then everybody has a window between a read's
+// layers.
+// FNX_DS41_READ_LINE_IN_TURN=S, for measuring: for S seconds of the box's monotonic clock the server reads so and for as many as without, over and over, and the log
+// says when. Two loads of one setting differ by as much as this is to be judged by.
 struct ReadLine {
     int how = 0;
     int stand_ms = 250;
@@ -42,7 +43,8 @@ inline ReadLine read_line_option(bool bulk) {
     if (how < 0 || how > 2) throw std::runtime_error("FNX_DS41_READ_LINE: 0, 1 or 2");
     if (stand < 20 || stand > 10000) throw std::runtime_error("FNX_DS41_READ_LINE_STAND_MS: 20 to 10000");
     if (turn < 0 || turn > 3600) throw std::runtime_error("FNX_DS41_READ_LINE_IN_TURN: 0 to 3600 seconds");
-    if (how && !bulk) throw std::runtime_error("FNX_DS41_READ_LINE needs FNX_DS41_BULK_ROWS, _BULK_SHARED and _BULK_BESIDE: such reads go in bulk, and whoever writes gets in between their layers");
+    if (how && !bulk)
+        throw std::runtime_error("FNX_DS41_READ_LINE needs FNX_DS41_BULK_ROWS, _BULK_SHARED and _BULK_BESIDE: such reads go in bulk, and whoever writes gets in between their layers");
     return {int(how), int(stand), int(turn)};
 }
 

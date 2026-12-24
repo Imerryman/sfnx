@@ -1205,7 +1205,8 @@ void test_reads_in_line() {
         before();
         prompt_test.prompt = last;
         GenStats st;
-        require(!lane[0]->line_begin(last, st, hints, 2048) && on_way.empty() && !engine.lane_lost(0), "it does not go in line");
+        const long way = lane[0]->line_begin(last, st, hints, 2048);
+        require(way == (kind == 0 ? Session::IN_WINDOWS : Session::ALONE) && on_way.empty() && !engine.lane_lost(0), "it does not go in line, and only the short one may be read beside others");
         require(left(0, read(0, last)).at(0) == want.at(0), "and is read as ever");
     }
 
