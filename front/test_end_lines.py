@@ -93,9 +93,9 @@ class EndLines(Scripted):
         self.later_than_anybody_waits(*self.LATE["it is let in after all"], "BDONE 0 2 cancel 1.0 0 0 2")
 
     def test_a_reader_that_reads_on(self):
-        """A reply that is not streamed is read to its end, also when its client has gone: in its read or in its slot, the time counts from the stop all the same."""
-        for lines, stop, what in ((READ, "STOP", "the prompt it reads"), (["T 7", *IN, "BT 0 9"], "BSTOP 0", "slot 0")):
-            with self.subTest(what=what), mock.patch.object(server.queue.Queue, "get", self.short(server.queue.Queue.get)):
+        """A reply that is not streamed is read to its end, also when its client has gone: in its read, in its slot, or let into that after its stop, the time counts from the stop."""
+        for lines, stop, late, what in ((READ, "STOP", [], "the prompt it reads"), (READ, "STOP", ["T 7", *IN], "slot 0"), (["T 7", *IN, "BT 0 9"], "BSTOP 0", [], "slot 0")):
+            with self.subTest(stop=stop, late=late), mock.patch.object(server.queue.Queue, "get", self.short(server.queue.Queue.get)):
                 cancel = threading.Event()
                 self.answers["BGEN"] = list(lines)
                 a, stops = self.go(self.tokens, self.request([1] * 5, 50, cancel)), len(self.sent(stop))
@@ -105,7 +105,9 @@ class EndLines(Scripted):
                 self.passes(self.LIMIT - 10)
                 self.looks()
                 self.assertEqual(self.p.kills, 0)
-                self.engine._send(stop)                     # (told again, which puts nothing off)
+                self.p.out(*late)
+                until(lambda: self.engine.run.lines.empty(), "that it has them")
+                self.engine._send("BSTOP 0" if late else stop)      # (told again, which puts nothing off)
                 self.passes(10)
                 until(lambda: self.p.kills, "the engine's end")
                 self.assertIsInstance(a(), EngineDied)

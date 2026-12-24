@@ -268,7 +268,7 @@ class EngineWork:
                 self.command = None
                 if m[2] == "0":
                     return None
-                self.slots[cmd["slot"]] = {"written": 1, "number": cmd["number"], "stop": None}
+                self.slots[cmd["slot"]] = {"written": 1, "number": cmd["number"], "stop": cmd["stop"]}
                 return cmd["slot"]
             try:
                 if kind == "BT" and int(f[1]) in self.slots:
@@ -2289,10 +2289,12 @@ class StrataEngine:
             if run.over.wait(min(1.0, limit / 4) if limit > 0 else 1.0):
                 return
             with run.work.lock:                         # (no line is booked in between: its end is in the books by now, or it has none)
-                if limit > 0 and (what := run.work.unended(self.END_LINE_S)):
+                what = run.work.unended(self.END_LINE_S) if limit > 0 else ""
+                if what:
                     run.end(f"the engine did not say in {self.END_LINE_S:.0f} s that {what} is over, which it was told to stop; the server ended it")
-                    print(f"[sfnx] engine process {run.proc.pid}: {run.why}", flush=True)
-                    return
+            if what:
+                print(f"[sfnx] engine process {run.proc.pid}: {run.why}", flush=True)
+                return
             look = run.work.look()
             if not look.overdue(limit):
                 continue
