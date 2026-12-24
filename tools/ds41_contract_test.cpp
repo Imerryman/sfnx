@@ -3184,11 +3184,40 @@ void test_settings_fit() {
     s.win.on = 0;
     expect(settings_told(0, 1, s).find("in another shape: none;") != std::string::npos, "the line that says that nothing is on");
     {   // the process's, not an Engine's: a second one beside the first has the same ones, and after it any
-        auto first = hold_tries(TRY_SHORT_JOBS, 1), second = hold_tries(TRY_SHORT_JOBS, 1);
-        const auto other = [] { try { hold_tries(0, 1); } catch (const std::exception&) { return false; } return true; };
+        const ProcessWide jobs{TRY_SHORT_JOBS, 1, true, true, true};
+        auto first = hold_tries(jobs), second = hold_tries(jobs);
+        const auto other = [] { try { hold_tries({0, 1, true, true, true}); } catch (const std::exception&) { return false; } return true; };
         expect(tried(TRY_SHORT_JOBS) && !other() && tried(TRY_SHORT_JOBS), "a second Engine changes the first one's kernels");
+        for (ProcessWide w : {ProcessWide{TRY_SHORT_JOBS, 1, false, true, true}, ProcessWide{TRY_SHORT_JOBS, 1, true, false, true}, ProcessWide{TRY_SHORT_JOBS, 1, true, true, false}, ProcessWide{TRY_SHORT_JOBS, 512, true, true, true}}) {
+            bool in = true;
+            try { hold_tries(w); } catch (const std::exception&) { in = false; }
+            expect(!in, "a second Engine with another attention than the first");
+        }
         first.reset(), expect(!other(), "the second Engine is still there");
         second.reset(), expect(other() && !tried(TRY_SHORT_JOBS), "an Engine that is gone holds its settings");
+    }
+    {   // and the Engine asks before it writes: as it is made, and where a lab's arm changes a loaded one. Read in the source, since an Engine needs cards
+        std::ifstream in(std::string(FNX_DIR) + "/src/ds41_prefill.cu");
+        const std::string text((std::istreambuf_iterator<char>(in)), {});
+        const auto part = [&](const char* from) { const auto a = text.find(from); return a == std::string::npos ? std::string() : text.substr(a, text.find("\n}\n", a) - a); };
+        const auto behind = [&](const std::string& s, const char* first, std::initializer_list<const char*> then) {
+            const auto a = s.find(first);
+            bool ok = a != std::string::npos;
+            for (const char* t : then) ok = ok && s.find(t) != std::string::npos && s.find(t) > a;
+            return ok;
+        };
+        const auto made = part("Engine::Engine(Model& m"), arm = part("void Engine::bulk_settings()");
+        expect(behind(made, "ds41::settings_fit(", {"ds41::hold_tries("}) && behind(made, "ds41::hold_tries(", {"set_fast(", "set_mma(", "set_pick(", "ds41_rt->dense_fast=", "ds41_rt->sum_first=", "ds41_rt->bulk_now="}),
+               "an Engine writes what another one uses before it has been let in");
+        expect(behind(arm, "ds41::settings_fit(", {"rt.bulk_now = o", "bulk_->settings(o)"}), "a lab's arm changes a loaded Engine without asking what its settings stand on");
+        Stands arm_of;
+        arm_of.planes = arm_of.fast = arm_of.win.lab = true, arm_of.win.on = WIN_ALL;
+        const auto fits = [&](int rows, bool tiles) {
+            arm_of.bulk_rows = rows, arm_of.bulk_tiles = tiles;
+            try { settings_fit(TRY_TILE_BY_KEY, 2048, arm_of); } catch (const std::exception&) { return false; }
+            return true;
+        };
+        expect(fits(4096, true) && fits(2048, true) && !fits(1024, true) && !fits(4096, false), "an arm of a lab beside FNX_DS41_TILE_BY_KEY=2048");
     }
 }
 

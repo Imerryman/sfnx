@@ -26,15 +26,22 @@ inline std::atomic<unsigned> tries_on{0};
 constexpr int TILE_ROWS_LEAST = 512;
 inline std::atomic<int> tile_from{1};   // rows of a chunk from which on TRY_TILE_BY_KEY counts (1: in all, for the kernels' own test alone)
 inline void set_tries(unsigned bits, int tile_rows = 1) { tile_from.store(tile_rows, std::memory_order_relaxed), tries_on.store(bits, std::memory_order_release); }
-// They are the process's, not an Engine's: a launch that is in no graph looks here. So two Engines that are alive at once have the same ones, or the second is refused. What this returns, an Engine keeps
-inline std::shared_ptr<const std::pair<unsigned, int>> hold_tries(unsigned bits, int tile_rows) {
+// They are the process's, not an Engine's, like the attention's own three (ds41_attn::set_fast, set_mma, set_pick): a launch that is in no graph looks here. So two Engines that are alive at once have the
+// same ones, or the second is refused, and that before it has set any of them. What this returns, an Engine keeps
+struct ProcessWide {
+    unsigned tries = 0;
+    int tile_rows = 1;
+    bool fast = false, mma = false, pick = false;
+    bool operator==(const ProcessWide& o) const { return tries == o.tries && tile_rows == o.tile_rows && fast == o.fast && mma == o.mma && pick == o.pick; }
+};
+inline std::shared_ptr<const ProcessWide> hold_tries(const ProcessWide& w) {
     static std::mutex mu;
-    static std::weak_ptr<const std::pair<unsigned, int>> now;
+    static std::weak_ptr<const ProcessWide> now;
     std::lock_guard<std::mutex> l(mu);
     auto held = now.lock();
-    if (held && *held != std::pair(bits, tile_rows)) throw std::runtime_error("ds41: an Engine is alive with other settings of ds41_tries.hpp, and they are the whole process's");
-    if (!held) now = held = std::make_shared<const std::pair<unsigned, int>>(bits, tile_rows);
-    set_tries(bits, tile_rows);
+    if (held && !(*held == w)) throw std::runtime_error("ds41: an Engine is alive with other settings of the attention or of ds41_tries.hpp, and they are the whole process's");
+    if (!held) now = held = std::make_shared<const ProcessWide>(w);
+    set_tries(w.tries, w.tile_rows);
     return held;
 }
 inline bool tried(Try t) { return (tries_on.load(std::memory_order_acquire) & t) != 0; }
