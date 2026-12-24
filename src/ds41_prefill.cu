@@ -69,7 +69,10 @@ Engine::Engine(Model& m,int max_ctx,int lanes):m_(m),max_ctx_(max_ctx){
     next_first_=next==1;
     ds41::host_cpus();
     ds41::adapt_reset(*m.ds41_rt);   // before the cards' tables are made
+    m.ds41_rt->fp16={};
     for(int c=0;c<NCARD;++c){auto* b=new CardBuf;cb_.push_back(b);ds41_buffers(*b,*m.ds41_rt,m.g,c);m.cards[c].ec=b->ec;}
+    std::fprintf(stderr,"ds41 as fp16: K = V at most %.0f (%.0f fit), a query %.0f (%.0f), a weight %.3g\n",rt.fp16.keys.most,ds41::WINDOW_FP16,rt.fp16.queries.most,ds41::FP16_MOST,rt.fp16.weights.most);
+    ds41::need_fp16(rt.fp16,mma!=0,rt.bulk_now.rows>0,env_int("FNX_DS41_BULK_ATTN",1)!=0);
     ds41_connect(cb_);lanes_.emplace_back();
     const int rows=rt.prompt_rows;
     if (rows != MAXT && (!staged() || !rt.cpu_tier))
@@ -254,6 +257,7 @@ void Engine::bulk_settings() {
     if (!bulk_) throw std::runtime_error("ds41 bulk: an Engine without FNX_DS41_BULK_ROWS");
     auto o = ds41::bulk_option(true, rt.compact);
     if (!o.rows || o.rows > rt.bulk_now.rows) throw std::runtime_error("ds41 bulk: more rows than the Engine has room for");
+    ds41::need_fp16(rt.fp16, false, true, env_int("FNX_DS41_BULK_ATTN", 1) != 0);   // (it may have been off as the Engine was made)
     o.at_once = rt.bulk_now.at_once;
     rt.bulk_now = o;
     bulk_->settings(o);

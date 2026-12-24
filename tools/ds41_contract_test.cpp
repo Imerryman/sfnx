@@ -27,6 +27,7 @@
 #include "../src/ds41_route_report.hpp"
 #include "../src/ds41_server_pair.hpp"
 #include "../src/ds41_admit_overlap.hpp"
+#include "../src/ds41_attn_range.hpp"
 #include "../src/pipe.hpp"
 #include "../src/pipe_sched.hpp"
 #include "../src/gguf_layout.hpp"
@@ -1801,6 +1802,55 @@ void test_prompt_width() {
     }
 }
 
+// ds41_attn_range.hpp: what fits into fp16 and what does not, to the last weight that does; and only for the paths that are on
+void test_fp16_range(const Layout& file) {
+    const auto expect = [&](bool ok, const std::string& what) { ++checks; if (!ok) failed("fp16 range: " + what); };
+    // the real file's names: every layer's own query matrix is found, nothing else is, and its two norms are there, as long as they are read
+    int layers = 0;
+    for (const auto& [name, t] : file.tensors) {
+        const std::string layer = query_layer(name);
+        if (layer.empty()) continue;
+        ++layers;
+        for (const auto& [norm, n] : {std::pair<const char*, int64_t>{".attn_q_a_norm.weight", QLR}, {".attn_kv_a_norm.weight", HD}}) {
+            const auto it = file.tensors.find(layer + norm);
+            expect(it != file.tensors.end() && it->second.type == fnx::T_F32 && it->second.ne[0] == n, name + ": no norm " + layer + norm + " of " + std::to_string(n) + " values");
+        }
+    }
+    expect(layers == NL && file.tensors.count("blk.14.indexer.attn_q_b.weight") && query_layer("blk.14.indexer.attn_q_b.weight").empty() && query_layer("blk.14.attn_q_b.weight") == "blk.14" && query_layer("output.weight").empty(),
+           std::to_string(layers) + " query matrices found, not one for each layer");
+    enum { WINDOW = 1, BULK = 2, ATTENTION = 4 };
+    // the paths, of the eight ways to have them on, that refuse r; and each refusal names the tensor and a setting that leads around it
+    const auto refused = [&](const Fp16Range& r, const std::string& tensor) {
+        std::string ways;
+        for (int on = 0; on < 8; ++on) {
+            try { need_fp16(r, on & WINDOW, on & BULK, on & ATTENTION); } catch (const std::runtime_error& e) {
+                const std::string said = e.what();
+                expect(said.find(tensor) != std::string::npos && (said.find("FNX_DS41_ATTN_MMA=0") != std::string::npos || said.find("FNX_DS41_BULK_") != std::string::npos), said);
+                ways += std::to_string(on);
+            }
+        }
+        return ways;
+    };
+    std::vector<float> norm(512, .7f);
+    norm[448] = -5.71875f;   // layer 39's, V4.1 Flash 1214
+    const float served = normed_most(norm.data(), 512);
+    expect(served > 129.3f && served < 129.5f, "the served file's norm gives " + std::to_string(served));
+    const auto with = [](float keys, float queries, float weights) { Fp16Range r; r.keys.add(keys, "K"), r.queries.add(queries, "Q"), r.weights.add(weights, "W"); return r; };
+    expect(refused(with(served, 1300.f, 3.f), "").empty(), "the served file");
+    norm[3] = 2534.f, expect(refused(with(normed_most(norm.data(), 512), 1.f, 1.f), "K").empty(), "a norm of 2,534 still fits");
+    norm[3] = -2535.f, expect(refused(with(normed_most(norm.data(), 512), 1.f, 1.f), "K") == "13567", "2,535 does not: a window on the tensor cores, a bulk read with its attention there");
+    for (const float v : {float(NAN), INFINITY, -INFINITY}) norm[3] = v, expect(refused(with(normed_most(norm.data(), 512), 1.f, 1.f), "K") == "13567", "a norm that is not finite");
+    std::vector<float> q(1280, 1.f);
+    q[9] = 2.547f;
+    expect(refused(with(1.f, query_most(423.f, q.data(), 1280), 1.f), "Q").empty() && refused(with(1.f, query_most(424.f, q.data(), 1280), 1.f), "Q") == "13567", "the longest row that fits, and one more");
+    expect(refused(with(1.f, query_most(NAN, q.data(), 1280), 1.f), "Q") == "13567", "a row that is not a number");
+    q[9] = 1e7f;   // the queries themselves fit with a small matrix, what they are made from does not
+    expect(refused(with(1.f, query_most(1e-6f, q.data(), 1280), 1.f), "Q").empty() && refused(with(1.f, normed_most(q.data(), 1280), 1.f), "Q") == "13567", "a norm of ten million before a small matrix");
+    expect(refused(with(1.f, 1.f, 65504.f), "W").empty() && refused(with(1.f, 1.f, 65536.f), "W") == "2367", "a weight: the bulk read alone, wherever its attention is made");
+    Fp16Range all = with(served, 700.f, 3.f);   // the cards' together: the worst of each, by its name, and a number that is none stays
+    all.add(with(10.f, 1300.f, 65536.f)), all.add(with(20.f, 1.f, NAN)), all.add(with(1.f, 1.f, 1.f));
+    expect(all.keys.most == served && all.queries.most == 1300.f && std::isinf(all.weights.most), "the worst of several cards");
+}
 void test_attn_tree() {
     namespace da = fnx::ds41_attn;
     const char* key = "FNX_DS41_ATTN_TREE";
@@ -3012,6 +3062,7 @@ int main() {
         test_score_args();
         test_frozen_routes();
         const Layout us = read_layout(DIR + "unsloth-UD-Q4_K_XL.txt");
+        test_fp16_range(us), test_fp16_range(read_layout(DIR + "unsloth-UD-Q2_K_XL.txt"));
         const Layout me = read_layout(DIR + "maya-engram-Q6_K.txt");
         const Layout ds = read_layout(DIR + "dspark-BF16.txt");
         shard8 = read_layout(DIR + "unsloth-UD-Q4_K_XL-shard8.txt");
