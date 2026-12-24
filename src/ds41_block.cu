@@ -390,6 +390,26 @@ void DsBlockSource::record() {
             if (!graphs_[solo][n]) record(n, solo);
 }
 
+// A lab's: this draft with all that its blocks read, while nobody writes there
+void DsBlockSource::keep(const std::vector<DsReq>& rq, const std::vector<int>& words, const std::vector<float>& confidence) {
+    DraftRecord r;
+    for (const auto& q : rq) r.pos.push_back(q.pos), r.anchor.push_back(q.anchor);
+    r.words = words, r.confidence = confidence;
+    r.rows.resize(r.row_count());
+    auto* at = r.rows.data();
+    std::vector<ds41_attn::Window> ring(DS_BLOCKS * DS_RING);
+    check(cudaSetDevice(device_), "DSpark device");
+    const auto st = remote_draft_stream_ ? remote_draft_stream_ : stream_;
+    for (const auto& q : rq) {
+        const auto [p, bytes] = lane_state(q.lane);
+        check(cudaMemcpyAsync(ring.data(), p, bytes, cudaMemcpyDeviceToHost, st), "DSpark record");
+        check(cudaStreamSynchronize(st), "DSpark record");
+        for (int b = 0; b < DS_BLOCKS; ++b)
+            for (int k = DraftRecord::first(q.pos); k <= q.pos; ++k) *at++ = ring[size_t(b) * DS_RING + size_t(k % DS_RING)];
+    }
+    if (!record_->put(r)) record_.reset();
+}
+
 std::vector<BlockDraft> DsBlockSource::draft(const std::vector<BlockRequest>& requests){
     const int L=int(requests.size());if(L<1||L>DS_LANES)throw std::runtime_error("DSpark: 1..6 requests");
     if (lost_) throw std::runtime_error("DSpark: a draft over the stage's cards has failed, and none after it can be trusted");
@@ -450,6 +470,7 @@ std::vector<BlockDraft> DsBlockSource::draft(const std::vector<BlockRequest>& re
         check(cudaMemGetInfo(&free, &total), "DSpark free after graph warmup");
         std::fprintf(stderr, "ds41 DSpark CUDA %d: observed free %zu B after first %d-lane draft graph replay\n", device_, free, L);
     }
+    if (record_ && record_->turn()) keep(rq, ids, cf);
     std::vector<BlockDraft> out(L);
     for(int l=0;l<L;++l)for(int j=0;j<DS_BLOCK;++j){int row=l*DS_BLOCK+j;BlockPosition p;p.token=ids[row];p.acceptance=block_acceptance(cf[row]);if(!fast_)for(int k=0;k<TOPK_N;++k)p.candidates.emplace_back(v[row*TOPK_N+k],idx[row*TOPK_N+k]);out[l].push_back(std::move(p));}
     return out;

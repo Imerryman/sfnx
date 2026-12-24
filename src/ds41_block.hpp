@@ -2,6 +2,7 @@
 #pragma once
 #include "block_source.hpp"
 #include "ds41_draft_cards.hpp"
+#include "ds41_draft_record.hpp"
 #include "ds41_dspark.hpp"
 #include "env.hpp"
 #include <memory>
@@ -93,6 +94,8 @@ private:
     struct Got { int tokens[DS_ROWS]; float confidence[DS_ROWS]; unsigned err; } *got_ = nullptr;
     cudaEvent_t end_ = nullptr;
     bool lost_ = false;                          // from a draft's first launch over the cards until its results are there and right
+    std::unique_ptr<DraftRecorder> record_ = draft_recorder();
+    void keep(const std::vector<DsReq>&, const std::vector<int>& words, const std::vector<float>& confidence);
     void wait_cards(cudaEvent_t) const;           // patience_s at the most
     void drain_card(size_t card);                 // what its stream has so far, waited for the same way
     void front(int lanes);
