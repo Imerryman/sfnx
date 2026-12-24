@@ -128,6 +128,11 @@ public:
         }
         return out;
     }
+    // Drawn drafts (FNX_DS41_DRAW): the same pass with each lane's drafts chosen as `draws` says (block_source.hpp). Then the first `places` of a lane whose drafts were drawn go into its next
+    // window (called before the next pass), and the source's probability of tokens at one of them.
+    std::vector<BlockDraft> draft_block(const std::vector<int>& lanes, const std::vector<int>& anchors, const std::vector<BlockDraw>& draws);
+    void keep_drafts(int lane, int places);
+    std::vector<double> draft_chances(int lane, int place, const std::vector<int>& tokens);
     std::vector<std::pair<float, int>> last_draft_cands;
     double last_draft_ms = 0.0;       // wall time of the last draft()
     double last_draft_gpu_ms = 0.0;   // its graph's GPU time (the slowest card)

@@ -449,6 +449,14 @@ For the optional DeepSeek block draft, see [DS41 DSpark placement](ds41-opt-dspa
 
 ### DS41 batched draft experiments
 
+- `FNX_DS41_DRAW=1` (default 0) draws the DSpark drafts of a request with a temperature from the drafter's own
+  distribution, instead of offering its best token at every place; the replies keep the model's distribution, greedy
+  requests run as before. It needs `FNX_BATCH_DRAFTS=block`. `FNX_BLOCK_REACH` (default 0.35, above 0 and up to 1) is the
+  product of stated chances down to which such a place is offered; `FNX_BLOCK_CONF` stays the limit for best tokens.
+  Why, how, and what was measured: [ds41-drawn-drafts.md](ds41-drawn-drafts.md).
+- `FNX_DRAFT_ODDS=FILE` writes a line of numbers a window and sampled stream: what DSpark said of each draft, how likely
+  the model held it, how often a drawn one would stand. No token and no text. With `FNX_BLOCK_CONF=0 FNX_BATCH_FIXED=5`
+  every place is seen. `serve/ds41/draft_odds.py FILE` makes the tables.
 - `FNX_DS41_BATCH_VERIFY_MS` accepts 16 comma-separated decimal numbers for total warm target verification
   wall time in milliseconds, ordered by window width 1 through 16. A width counts every lane's anchor and
   all proposed rows. `serve/ds41/row_prices.py` makes the list from a lab log. Use values from 0.001 to 60000 ms inclusive. A missing width or invalid value fails
