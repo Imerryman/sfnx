@@ -53,7 +53,8 @@ The front end reads these keys and stops at start on any other, naming it: `exe`
 `min_tokens`, `cuda_device`, and needs `--vision` in `args`. Unknown `sampling` keys stop the start too.
 
 `gpu_uuids: true` (default off): the engine gets the cards of `gpu` by their UUIDs, which the front end asks nvidia-smi for at the start, and not by number. DeepSeek's
-engine for eight cards takes nothing but eight full UUIDs, in its order: a number can come to mean another board. Without `gpu` in the config any engine has
+engine for eight cards takes nothing but eight full UUIDs, in its order: a number can come to mean another board. With `stage`, `true` is refused, for the two
+processes get their cards by number; `false` is allowed there. Without `gpu` in the config any engine has
 `CUDA_VISIBLE_DEVICES` as the environment gives it, so whoever starts the server can name the cards there instead.
 
 `giveway_new_tokens: true` (default off): a long prompt read gives way to a waiting request (#656) by the tokens each
