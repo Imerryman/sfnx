@@ -29,6 +29,7 @@
 #include "../src/ds41_route_report.hpp"
 #include "../src/ds41_server_pair.hpp"
 #include "../src/ds41_admit_overlap.hpp"
+#include "../src/ds41_draft_cards.hpp"
 #include "../src/pipe.hpp"
 #include "../src/pipe_sched.hpp"
 #include "../src/gguf_layout.hpp"
@@ -2484,6 +2485,28 @@ void test_eight(const Layout& main, const Layout& eg, const Layout& draft) {
         reject([&] { reserve_eight(limited,tight); }, "VRAM");
         tight.available[7] = tight.props[7].bytes+1;
         reject([&] { reserve_eight(limited,tight); }, "VRAM");
+        {   // FNX_DS41_DRAFT_CARDS=1: the last stage's other cards keep room for their part of the drafter's head and chain, and nothing else changes
+            const auto with = [&] { return load_plan(p,main,4096,6,{},owner,scratch); };
+            setenv("FNX_DS41_DRAFT_CARDS", "1", 1);
+            reject(with, "FNX_DS41_DRAFT_AHEAD=1");
+            setenv("FNX_DS41_DRAFT_AHEAD", "1", 1), setenv("FNX_DS41_DRAFT_FAST", "2", 1);
+            if (owner != 4) reject(with, "the drafter on the last stage's first card");
+            else {
+                const auto shared = with();
+                expect(load.draft.part == 0 && shared.draft.part == draft_card_weights(VOCAB / 4) + draft_card_buffers(VOCAB / 4) + DRAFT_CARD_MARGIN && shared.draft.part < (size_t(56) << 20) &&
+                       shared.draft.reserve() == load.draft.reserve(), "what a card's part of the draft takes");
+                for (int k = 0; k < 8; ++k) {
+                    expect(shared.model.cards[k].usable == q.cards[k].usable - (k > 4 ? shared.draft.part : 0), "room kept on the last stage's other cards alone");
+                    expect(shared.memory[k].total() <= shared.model.cards[k].usable, "the shared draft's plan fits");
+                }
+                const auto lost = q.stages[1].resident - shared.model.stages[1].resident;
+                expect(shared.model.stages[0].resident == q.stages[0].resident && lost >= 0 && lost <= 24, "a few experts of the last stage at most");
+                std::printf("synthetic mixed=%d split=%d the draft's head and chain over four cards: %zu MiB each, %lld experts fewer\n", mixed, cut, shared.draft.part >> 20, (long long) lost);
+            }
+            setenv("FNX_DS41_DRAFT_CARDS", "2", 1);
+            reject(with, "0 or 1");
+            for (const char* v : {"FNX_DS41_DRAFT_CARDS", "FNX_DS41_DRAFT_AHEAD", "FNX_DS41_DRAFT_FAST"}) unsetenv(v);
+        }
         p.cards[owner].usable = load.draft.reserve();
         reject([&] { load_plan(p,main,4096,6,{},owner,scratch); }, "reserve exceeds");
     }
@@ -3029,6 +3052,36 @@ void test_faulted_engine() {
     ++checks;
     if (seen != want) { std::string s; for (const auto& n : seen) s += " " + n; failed("the functions that launch are others than this test knows:" + s); }
 }
+// What the card scripts set, asked of the engine's own rule: a mix that it refuses shows here, and not behind a load on the cards. A script sets what fast_engine and fast_load do (lib.sh), and its own on top
+void script_settings() {
+    const auto read = [](const std::string& name) {
+        std::ifstream in(std::string(FNX_DIR) + "/serve/ds41/" + name);
+        return std::string((std::istreambuf_iterator<char>(in)), {});
+    };
+    const auto lib = read("lib.sh");
+    const auto body = [&](const std::string& f) { const auto a = lib.find("\n" + f + "() {"); return a == std::string::npos ? std::string() : lib.substr(a, std::min(lib.find("\n}", a), lib.find("; }\n", a)) - a); };
+    for (const char* script : {"draft_cards.sh"}) {
+        ++checks;
+        std::set<std::string> set;
+        std::string said;
+        const auto take = [&](const std::string& text) {
+            std::istringstream lines(text);
+            for (std::string l; std::getline(lines, l);) {
+                if (l.find("export ") == std::string::npos) continue;
+                static const std::regex one("(FNX_[A-Z0-9_]+)=([A-Za-z0-9,.]+)");
+                for (std::sregex_iterator m(l.begin(), l.end(), one), end; m != end; ++m) setenv((*m)[1].str().c_str(), (*m)[2].str().c_str(), 1), set.insert((*m)[1].str());
+            }
+        };
+        const auto text = read(script);
+        if (text.find("fast_engine; fast_load") == std::string::npos || body("fast_engine").empty()) said = "does not begin with fast_engine; fast_load";
+        take(body("fast_engine")), take(body("fast_load")), take(text);
+        try {
+            if (said.empty() && window_option().on != (WIN_ALL | WIN_MORE)) said = "not all fourteen settings of a window";
+        } catch (const std::runtime_error& e) { said = e.what(); }
+        for (const auto& n : set) unsetenv(n.c_str());
+        if (!said.empty()) failed(std::string("serve/ds41/") + script + ": " + said);
+    }
+}
 // what a run that scores a text is asked for: whole numbers or nothing ("wide" as atoi reads it, 0, is every width by turns)
 void test_score_args() {
     const auto rows = [](const char* s) { try { return score_rows(s, 16); } catch (const std::runtime_error&) { return -1; } };
@@ -3158,6 +3211,7 @@ int main() {
         test_asking_card();
         test_request_diff();
         test_faulted_engine();
+        script_settings();
         if (fnx::NCARD == 8) test_eight(us, me, ds);
         else test_device_staging(fnx::NCARD == 4 ? p4 : p6, us);
         test_draft_placement(p6, us, plan(us, &me, nullptr, two));

@@ -440,7 +440,17 @@ std::vector<BlockDraft> Engine::draft_block(const std::vector<int>& lanes,const 
 #else
     block_source_->alone(in_flight()==0);
 #endif
+#if FNX_DS41
+    std::vector<BlockDraft> out;
+    try {
+        out=block_source_->draft(rq);
+    } catch(const std::exception& e) {
+        if(block_source_->lost()&&fault_.empty())fault_=std::string("draft: ")+e.what();   // (what the cards tell each other can't be trusted any more: nothing after it is taken from them)
+        throw;
+    }
+#else
     auto out=block_source_->draft(rq);
+#endif
     last_draft_ms=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-t0).count();
 #if FNX_DS41
     if(busy_){const double end=ds41::BusyClock::now();busy_->log.drafts.push_back({end-last_draft_ms,end});}

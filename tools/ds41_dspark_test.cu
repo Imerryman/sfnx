@@ -41,8 +41,10 @@
 #include <functional>
 #include <future>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <random>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -213,9 +215,12 @@ struct BusyTarget {
         } while (std::chrono::steady_clock::now() < deadline);
         throw std::runtime_error("target fixture kernel did not start");
     }
-    ~BusyTarget() {
+    void release() {
         cudaSetDevice(device);
         if (control) release_target<<<1, 1, 0, control>>>(flags.p);
+    }
+    ~BusyTarget() {
+        release();
         cudaStreamSynchronize(target);
         if (done) cudaEventDestroy(done);
         if (control) {
@@ -502,6 +507,314 @@ void test_placement(int owner, int head) {
     cu(cudaStreamDestroy(head_stream), "free head stream");
     cu(cudaSetDevice(owner), "owner device");
     cu(cudaStreamDestroy(owner_stream), "free owner stream");
+}
+
+// ---------------------------------------------------------------- the head and the chain over a stage's cards (FNX_DS41_DRAFT_CARDS)
+// --cards D,D[,D,D]: one card's drafts (the first of them) against the same over all, bit for bit: words, confidences, every score. The rows to score are given, the drafter's blocks are left out: they run on one card
+// either way. A head and tables made up here; with --models the real ones; with --inputs FILE rows that the drafter's blocks left in real windows (the recording of a lab: a record is the lanes, then lane, position and
+// anchor of each, its five words and confidences, its rows), and the words drafted then have to come out, too.
+struct HeadTables {
+    std::vector<int8_t> q;             // [VOCAB][N]
+    std::vector<uint16_t> d, w1, w2;   // [VOCAB][N / 32], [VOCAB][RANK] twice
+    std::vector<float> conf;           // [N + RANK]
+};
+void test_cards(const std::vector<int>& devices, const HeadTables& h, const std::string& inputs, bool made_up) {
+    const int n = (int) devices.size();
+    const auto border = [&](int c) { return VOCAB / n * c; };
+    std::vector<cudaStream_t> st(devices.size());
+    for (int c = 0; c < n; ++c) {
+        cu(cudaSetDevice(devices[(size_t) c]), "device");
+        cu(cudaStreamCreateWithFlags(&st[(size_t) c], cudaStreamNonBlocking), "a card's stream");
+    }
+    cu(cudaSetDevice(devices[0]), "device");
+    cudaStream_t alone;
+    cu(cudaStreamCreateWithFlags(&alone, cudaStreamNonBlocking), "one card's stream");
+    Dev<int8_t> q(h.q.size());
+    Dev<uint16_t> d(h.d.size()), w1(h.w1.size()), w2(h.w2.size());
+    Dev<float> conf(h.conf.size());
+    q.put(h.q), d.put(h.d), w1.put(h.w1), w2.put(h.w2), conf.put(h.conf);
+    K::DsparkW w;
+    w.head = {q.p, d.p}, w.markov_w1 = w1.p, w.markov_w2 = w2.p, w.conf = conf.p;
+    std::vector<std::unique_ptr<Dev<int8_t>>> qs;
+    std::vector<std::unique_ptr<Dev<uint16_t>>> ds;
+    struct On { int device; ~On() { cudaSetDevice(device); } } last{devices[0]};
+    std::vector<K::DsBlockSource::Card> others;
+    for (int c = 1; c < n; ++c) {
+        cu(cudaSetDevice(devices[(size_t) c]), "device");
+        const size_t v0 = (size_t) border(c), nv = (size_t) (border(c + 1) - border(c));
+        qs.push_back(std::make_unique<Dev<int8_t>>(nv * N)), ds.push_back(std::make_unique<Dev<uint16_t>>(nv * N / 32));
+        qs.back()->put(&h.q[v0 * N], nv * N), ds.back()->put(&h.d[v0 * N / 32], nv * N / 32);
+        cu(cudaStreamSynchronize(0), "a card's rows of the head");
+        others.push_back({devices[(size_t) c], st[(size_t) c], {qs.back()->p, ds.back()->p}, border(c), border(c + 1)});
+    }
+    cu(cudaSetDevice(devices[0]), "device");
+    setenv("FNX_DS41_DRAFT_AHEAD", "1", 1), setenv("FNX_DS41_DRAFT_FAST", "1", 1);
+    const int LANES = K::DS_LANES;
+    Dev<char> rows((size_t) K::DS_ROWS * K::Q8_ROW);
+    Dev<int> words((size_t) LANES);
+    const auto source = [&](cudaStream_t s) {
+        auto x = std::make_unique<K::DsBlockSource>(w, devices[0], LANES, s);
+        x->given_rows = rows.p, x->given_words = words.p;
+        return x;
+    };
+    auto one = source(alone), all = source(st[0]);
+    const K::DsBlockSource::Card first{devices[0], st[0], {}, 0, border(1)};
+    all->attach_cards(first, others, h.w1.data(), h.w2.data());
+    all->record();
+    const auto ask = [&](int L) {
+        std::vector<fnx::BlockRequest> r;
+        for (int l = 0; l < L; ++l) r.push_back({l, 200 + l, 1});   // (what the blocks would ask for: they are left out)
+        return r;
+    };
+    const auto give = [&](const std::vector<char>& x, const std::vector<int>& before) {
+        cu(cudaSetDevice(devices[0]), "device");
+        rows.put(x.data(), x.size()), words.put(before.data(), before.size());
+        cu(cudaDeviceSynchronize(), "the rows in place");
+    };
+    long drafts = 0, differ = 0;
+    const auto same = [&](int L, const std::string& what, bool scores) {
+        const auto a = one->draft(ask(L)), b = all->draft(ask(L));
+        bool ok = true;
+        for (int l = 0; l < L; ++l)
+            for (int i = 0; i < BLK; ++i) {
+                const auto &x = a[(size_t) l][(size_t) i], &y = b[(size_t) l][(size_t) i];
+                ok = ok && x.token == y.token && !std::memcmp(&x.acceptance, &y.acceptance, 4);
+            }
+        if (scores)
+            for (int c = 0; c < n; ++c) {   // every score behind the chain, whoever has it
+                const int nv = border(c + 1) - border(c);
+                std::vector<float> got((size_t) (L * BLK) * (size_t) nv), want((size_t) nv);
+                cu(cudaSetDevice(devices[(size_t) c]), "device");
+                cu(cudaDeviceSynchronize(), "a card's scores");
+                cu(cudaMemcpy(got.data(), all->card_part((size_t) c).first->logits, got.size() * 4, cudaMemcpyDeviceToHost), "a card's scores");
+                cu(cudaSetDevice(devices[0]), "device");
+                for (int t = 0; t < L * BLK; ++t) {
+                    cu(cudaMemcpy(want.data(), one->all_scores() + (size_t) t * VOCAB + border(c), want.size() * 4, cudaMemcpyDeviceToHost), "one card's scores");
+                    ok = ok && !std::memcmp(want.data(), &got[(size_t) t * (size_t) nv], want.size() * 4);
+                }
+            }
+        drafts += L, differ += !ok;
+        check(ok, what + ": the cards draft something else than one");
+        return a;
+    };
+    Rng rng(2612);
+    const auto any_rows = [&](int L) {   // rows as the head reads them: 32 values and their scale, the sum behind it unread
+        std::vector<char> x((size_t) (L * BLK) * K::Q8_ROW);
+        for (size_t b = 0; b < x.size(); b += 36) {
+            const uint16_t s = h16(rng.uni(1e-3f, 3e-2f));
+            std::memcpy(&x[b], &s, 2);
+            for (int k = 0; k < 32; ++k) x[b + 4 + (size_t) k] = (char) (rng.below(255) - 127);
+        }
+        return x;
+    };
+    for (int round = 0; round < 48; ++round) {
+        const int L = std::array<int, 5>{1, 2, 3, 6, 5}[(size_t) round % 5];
+        std::vector<int> before;
+        for (int l = 0; l < L; ++l) before.push_back(rng.below(VOCAB));
+        give(any_rows(L), before);
+        same(L, "made-up rows, round " + std::to_string(round), round < 10);
+    }
+    std::printf("  made-up rows: %ld lanes' drafts, %ld of the passes differ\n", drafts, differ);
+    if (made_up) {
+        // Words that are equal to the bit, on both sides of the cards' borders and at the ends: the lowest number wins, as on one card. Their rows of the head point where the row to score does, and the chain's table adds
+        // nothing to them
+        const auto x = any_rows(1);
+        std::vector<int8_t> best((size_t) N);
+        for (int b = 0; b < N / 32; ++b)
+            for (int k = 0; k < 32; ++k) best[(size_t) (b * 32 + k)] = x[(size_t) b * 36 + 4 + (size_t) k] >= 0 ? 127 : -127;
+        std::vector<char> five;
+        for (int i = 0; i < BLK; ++i) five.insert(five.end(), x.begin(), x.begin() + (long) K::Q8_ROW);
+        const std::vector<uint16_t> scale((size_t) N / 32, h16(1.f)), none((size_t) RANK, 0);
+        const auto put_word = [&](int v, const int8_t* codes, const uint16_t* sc, const uint16_t* second) {
+            const int c = std::min(n - 1, v / border(1));
+            cu(cudaSetDevice(devices[0]), "device");
+            cu(cudaMemcpy(q.p + (size_t) v * N, codes, (size_t) N, cudaMemcpyHostToDevice), "a word's row"), cu(cudaMemcpy(d.p + (size_t) v * N / 32, sc, (size_t) N / 16, cudaMemcpyHostToDevice), "a word's row");
+            cu(cudaMemcpy(w2.p + (size_t) v * RANK, second, (size_t) RANK * 2, cudaMemcpyHostToDevice), "a word's row");
+            cu(cudaDeviceSynchronize(), "a word's row");
+            if (!c) return;
+            cu(cudaSetDevice(devices[(size_t) c]), "device");
+            const size_t at = (size_t) (v - border(c));
+            cu(cudaMemcpy(qs[(size_t) c - 1]->p + at * N, codes, (size_t) N, cudaMemcpyHostToDevice), "a word's row"), cu(cudaMemcpy(ds[(size_t) c - 1]->p + at * N / 32, sc, (size_t) N / 16, cudaMemcpyHostToDevice), "a word's row");
+            cu(cudaMemcpy(const_cast<uint16_t*>(all->card_part((size_t) c).first->w2) + at * RANK, second, (size_t) RANK * 2, cudaMemcpyHostToDevice), "a word's row");
+            cu(cudaDeviceSynchronize(), "a word's row");
+        };
+        std::vector<std::vector<int>> sets{{0, VOCAB - 1}, {VOCAB - 2, VOCAB - 1}, {0, 1}};
+        for (int c = 1; c < n; ++c) sets.push_back({border(c) - 1, border(c)}), sets.push_back({border(c), border(c) + 1, VOCAB - 1}), sets.push_back({border(c - 1) + 7, border(c) + 3});
+        std::vector<int> every;
+        for (int c = 1; c < n; ++c) every.push_back(border(c) - 1), every.push_back(border(c));
+        sets.push_back(every);
+        int right = 0;
+        for (const auto& set : sets) {
+            for (int v : set) put_word(v, best.data(), scale.data(), none.data());
+            give(five, {rng.below(VOCAB)});
+            const auto got = same(1, "words that are level", false);
+            const int low = *std::min_element(set.begin(), set.end());
+            for (int i = 0; i < BLK; ++i) right += check(got[0][(size_t) i].token == low, "of words that are level the lowest number wins: " + std::to_string(got[0][(size_t) i].token) + ", not " + std::to_string(low));
+            for (int v : set) put_word(v, &h.q[(size_t) v * N], &h.d[(size_t) v * N / 32], &h.w2[(size_t) v * RANK]);
+        }
+        std::printf("  level words over %d sets of places, the cards' borders among them: %d of %zu steps take the lowest number\n", (int) sets.size(), right, sets.size() * BLK);
+    }
+    if (!inputs.empty()) {
+        std::ifstream f(inputs, std::ios::binary);
+        if (!f) throw std::runtime_error("cannot read " + inputs);
+        long lanes = 0, passes = 0, before = differ, recorded = 0;
+        for (int L; f.read(reinterpret_cast<char*>(&L), 4);) {
+            if (L < 0) continue;   // (another drafter begins)
+            if (L < 1 || L > LANES) throw std::runtime_error(inputs + ": not such a recording");
+            std::vector<int> req((size_t) L * 3), ids((size_t) L * BLK), at;
+            std::vector<float> cf((size_t) L * BLK);
+            std::vector<char> x((size_t) (L * BLK) * K::Q8_ROW);
+            f.read(reinterpret_cast<char*>(req.data()), (long) req.size() * 4), f.read(reinterpret_cast<char*>(ids.data()), (long) ids.size() * 4), f.read(reinterpret_cast<char*>(cf.data()), (long) cf.size() * 4);
+            if (!f.read(x.data(), (long) x.size())) break;
+            for (int l = 0; l < L; ++l) at.push_back(req[(size_t) l * 3 + 2]);
+            give(x, at);
+            const auto got = same(L, "recorded rows, pass " + std::to_string(passes), passes % 64 == 0);
+            bool as_then = true;
+            for (int l = 0; l < L; ++l)
+                for (int i = 0; i < BLK; ++i) as_then = as_then && got[(size_t) l][(size_t) i].token == ids[(size_t) (l * BLK + i)];
+            recorded += as_then, lanes += L, ++passes;
+        }
+        check(passes > 0, "a recording without a pass");
+        check(recorded == passes, "recorded rows: other words than were drafted then");
+        std::printf("  recorded rows: %ld passes, %ld lanes; %ld differ over the cards, %ld gave the words of then\n", passes, lanes, differ - before, recorded);
+    }
+    // the tags' numbers begin again
+    {
+        auto few = source(st[0]);
+        few->attach_cards(first, others, h.w1.data(), h.w2.data());
+        few->pass_end = 4;
+        std::swap(few, all);
+        for (int k = 0; k < 11; ++k) give(any_rows(2), {rng.below(VOCAB), rng.below(VOCAB)}), same(2, "passes that begin again, " + std::to_string(k), false);
+        std::swap(few, all);
+    }
+    cudaDeviceProp prop{};
+    // A card that is still busy with something else: nobody begins, and the draft is right
+    for (int c = 0; c < n; ++c) {
+        const std::string what = "card " + std::to_string(c) + " busy with something else";
+        give(any_rows(2), {rng.below(VOCAB), rng.below(VOCAB)});
+        const float mark = 1234.5f;
+        for (int o = 1; o < n; ++o) {
+            cu(cudaSetDevice(devices[(size_t) o]), "device");
+            cu(cudaMemcpy(all->card_part((size_t) o).first->logits, &mark, 4, cudaMemcpyHostToDevice), "a mark"), cu(cudaDeviceSynchronize(), "a mark");
+        }
+        cu(cudaSetDevice(devices[(size_t) c]), "device");
+        cu(cudaGetDeviceProperties(&prop, devices[(size_t) c]), "properties");
+        {
+            BusyTarget busy(devices[(size_t) c], st[(size_t) c]);
+            busy.start(prop.clockRate);
+            int begun = 0;
+            std::thread look([&] {   // while it is held
+                std::this_thread::sleep_for(std::chrono::milliseconds(150));
+                for (int o = 1; o < n; ++o) {
+                    float now = 0;
+                    cudaStream_t s;
+                    begun += cudaSetDevice(devices[(size_t) o]) || cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking) || cudaMemcpyAsync(&now, all->card_part((size_t) o).first->logits, 4, cudaMemcpyDeviceToHost, s) ||
+                             cudaStreamSynchronize(s) || cudaStreamDestroy(s) || now != mark;
+                }
+                busy.release();
+            });
+            const auto b = all->draft(ask(2));
+            look.join();
+            check(begun == 0, what + ": another card has begun, and would wait for it with all its threads");
+            const auto a = one->draft(ask(2));
+            bool ok = true;
+            for (int l = 0; l < 2; ++l) for (int i = 0; i < BLK; ++i) ok = ok && a[(size_t) l][(size_t) i].token == b[(size_t) l][(size_t) i].token;
+            check(ok, what + ": other words");
+        }
+        cu(cudaSetDevice(devices[0]), "device");
+    }
+    // Times: the head and the chain on one card and over all, and of that the five comparisons
+    const auto median = [](std::vector<double> v) { std::sort(v.begin(), v.end()); return std::pair{v[v.size() / 2], v[v.size() * 9 / 10]}; };
+    for (int L : {1, 2, 3, 6}) {
+        std::vector<int> before((size_t) L, 11);
+        give(any_rows(L), before);
+        std::vector<double> t[2], meets;
+        for (int k = 0; k < 400; ++k) {
+            const int way = (k + 1) / 2 % 2;   // off, on, on, off
+            const auto t0 = std::chrono::steady_clock::now();
+            (way ? all : one)->draft(ask(L));
+            t[way].push_back(std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count());
+        }
+        std::vector<cudaEvent_t> ready((size_t) n);
+        cudaEvent_t from, to;
+        cu(cudaSetDevice(devices[0]), "device"), cu(cudaEventCreate(&from), "event"), cu(cudaEventCreate(&to), "event");
+        for (int c = 0; c < n; ++c) cu(cudaSetDevice(devices[(size_t) c]), "device"), cu(cudaEventCreateWithFlags(&ready[(size_t) c], cudaEventDisableTiming), "event");
+        unsigned* number;
+        cu(cudaHostAlloc(&number, 4, cudaHostAllocPortable), "a pass's number");
+        for (int k = 0; k < 100; ++k) {
+            *number = 500000000u + (unsigned) (L * 1000 + k);   // (none that a draft here has)
+            for (int c = 0; c < n; ++c) {
+                const auto [p, s] = all->card_part((size_t) c);
+                cu(cudaSetDevice(devices[(size_t) c]), "device"), cu(cudaMemcpyAsync(p->pass, number, 4, cudaMemcpyHostToDevice, s), "a pass's number"), cu(cudaEventRecord(ready[(size_t) c], s), "ready");
+            }
+            for (int c = 0; c < n; ++c) {
+                const auto [p, s] = all->card_part((size_t) c);
+                cu(cudaSetDevice(devices[(size_t) c]), "device");
+                for (int o = 0; o < n; ++o) if (o != c) cu(cudaStreamWaitEvent(s, ready[(size_t) o], 0), "wait");
+                if (!c) cu(cudaEventRecord(from, s), "from");
+                K::dspark_meets(*p, L, s);
+                if (!c) cu(cudaEventRecord(to, s), "to");
+            }
+            for (int c = 0; c < n; ++c) cu(cudaSetDevice(devices[(size_t) c]), "device"), cu(cudaStreamSynchronize(st[(size_t) c]), "meets");
+            float ms = 0;
+            cu(cudaSetDevice(devices[0]), "device"), cu(cudaEventElapsedTime(&ms, from, to), "meets");
+            meets.push_back(ms * 1e3);
+        }
+        cudaFreeHost(number);
+        cudaEventDestroy(from), cudaEventDestroy(to);
+        for (int c = 0; c < n; ++c) cudaSetDevice(devices[(size_t) c]), cudaEventDestroy(ready[(size_t) c]);
+        cu(cudaSetDevice(devices[0]), "device");
+        const auto a = median(t[0]), b = median(t[1]), m = median(meets);
+        std::printf("  %d lanes, head and chain with launch and results: one card %.0f us (90%%: %.0f), over %d cards %.0f (%.0f), %.0f less; the five comparisons alone %.1f us (%.1f)\n", L, a.first, a.second, n, b.first, b.second,
+                    a.first - b.first, m.first, m.second);
+    }
+    // Last, since nothing works after it: a card that never comes
+    all->leave_out = n - 1;
+    const auto t0 = std::chrono::steady_clock::now();
+    std::string said;
+    try { all->draft(ask(1)); } catch (const std::exception& e) { said = e.what(); }
+    const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    std::printf("  a card that never comes: after %.1f s \"%s\"\n", s, said.c_str());
+    check(said.find("did not come") != std::string::npos && s > 5 && s < 25 && all->lost(), "a card that never comes ends the draft in some 10 s");
+    all->leave_out = -1, said.clear();
+    try { all->draft(ask(1)); } catch (const std::exception& e) { said = e.what(); }
+    check(said.find("can be trusted") != std::string::npos, "and nobody drafts over the cards after it");
+    all.reset(), one.reset();
+    for (int c = 0; c < n; ++c) cu(cudaSetDevice(devices[(size_t) c]), "device"), cu(cudaStreamDestroy(st[(size_t) c]), "free a stream");
+    cu(cudaSetDevice(devices[0]), "device"), cu(cudaStreamDestroy(alone), "free a stream");
+    for (int c = 1; c < n; ++c) cudaSetDevice(devices[(size_t) c]), qs[(size_t) c - 1].reset(), ds[(size_t) c - 1].reset();
+    cudaSetDevice(devices[0]);
+}
+HeadTables made_up_tables() {
+    HeadTables h;
+    Rng rng(41);
+    h.q.resize((size_t) VOCAB * N), h.d.resize((size_t) VOCAB * N / 32), h.w1.resize((size_t) VOCAB * RANK), h.w2.resize((size_t) VOCAB * RANK), h.conf.resize((size_t) N + RANK);
+    std::mt19937_64 bits(9);
+    for (size_t i = 0; i + 8 <= h.q.size(); i += 8) { const uint64_t b = bits(); std::memcpy(&h.q[i], &b, 8); }
+    for (auto& v : h.q) v = std::max<int8_t>(v, -127);
+    for (auto& v : h.d) v = h16(rng.uni(1e-3f, 6e-3f));
+    for (auto& v : h.w1) v = bf16(rng.normal(0.2f));
+    for (auto& v : h.w2) v = bf16(rng.normal(0.2f));
+    for (auto& v : h.conf) v = rng.normal(0.05f);
+    return h;
+}
+HeadTables real_tables(const fnx::Gguf& ds, const fnx::Gguf& main) {
+    HeadTables h;
+    const auto& out = main.t("output.weight");
+    if (out.type != fnx::T_Q8_0 || out.ne[0] != N || out.ne[1] != VOCAB) throw std::runtime_error("output.weight: Q8_0 [129280][5120]");
+    h.q.resize((size_t) VOCAB * N), h.d.resize((size_t) VOCAB * N / 32);
+#pragma omp parallel for
+    for (long b = 0; b < (long) h.d.size(); ++b) std::memcpy(&h.d[(size_t) b], out.data + b * 34, 2), std::memcpy(&h.q[(size_t) b * 32], out.data + b * 34 + 2, 32);
+    const auto table = [&](const char* name, std::vector<uint16_t>& to) {
+        const auto& t = ds.t(name);
+        if (t.type != fnx::T_BF16 || t.nbytes != (size_t) VOCAB * RANK * 2) throw std::runtime_error(std::string(name) + ": BF16 [129280][256]");
+        to.resize((size_t) VOCAB * RANK), std::memcpy(to.data(), t.data, t.nbytes);
+    };
+    table("markov_w1.weight", h.w1), table("markov_w2.weight", h.w2);
+    const auto& c = ds.t("conf_proj.weight");
+    if (c.type != fnx::T_F32 || c.nbytes != ((size_t) N + RANK) * 4) throw std::runtime_error("conf_proj.weight: F32 [5376]");
+    h.conf.resize((size_t) N + RANK), std::memcpy(h.conf.data(), c.data, c.nbytes);
+    return h;
 }
 
 void test_dense(cudaStream_t st) {
@@ -1463,13 +1776,33 @@ int main(int argc, char** argv) {
             return fails != 0;
         }
         std::string models = std::getenv("DS41_MODELS") ? std::getenv("DS41_MODELS") : "/mnt/qwen-test/maya-models-2026-12-15", dump;
-        bool no_model = false;
+        bool no_model = false, with_models = false;
+        std::string inputs;
+        std::vector<int> cards;
         for (int i = 1; i < argc; ++i) {
             const std::string a = argv[i];
-            if (a == "--models" && i + 1 < argc) models = argv[++i];
+            if (a == "--models" && i + 1 < argc) models = argv[++i], with_models = true;
+            else if (a == "--inputs" && i + 1 < argc) inputs = argv[++i];
+            else if (a == "--cards" && i + 1 < argc) {
+                std::stringstream in(argv[++i]);
+                for (std::string x; std::getline(in, x, ',');) cards.push_back(std::stoi(x));
+            }
             else if (a == "--dump" && i + 1 < argc) dump = argv[++i];
             else if (a == "--no-model") no_model = true;
-            else throw std::runtime_error("usage: ds41_dspark_test [--models DIR] [--dump FILE] [--no-model] | --placement OWNER HEAD");
+            else throw std::runtime_error("usage: ds41_dspark_test [--models DIR] [--dump FILE] [--no-model] | --placement OWNER HEAD | --cards D,D[,D,D] [--models DIR] [--inputs FILE]");
+        }
+        if (!cards.empty()) {
+            if (cards.size() != 2 && cards.size() != 4) throw std::runtime_error("--cards: two or four");
+            ends_within(400);
+            if (!inputs.empty() && !with_models) throw std::runtime_error("--inputs needs --models: the words drafted then are the real head's");
+            if (inputs.empty()) std::printf("a made-up head over %zu cards\n", cards.size()), test_cards(cards, made_up_tables(), "", true);
+            if (with_models) {
+                const fnx::Gguf main(fnx::split_shards_present(models + "/DeepSeek-1214-UD-Q4_K_XL/UD-Q4_K_XL/DeepSeek-V4.1-Flash-1214-UD-Q4_K_XL-00001-of-00009.gguf"));
+                const fnx::Gguf ds(std::vector<std::string>{models + "/DeepSeek-1214-DSpark/dspark/dspark-DeepSeek-V4.1-Flash-1214-BF16.gguf"});
+                std::printf("the model's own head over %zu cards\n", cards.size()), test_cards(cards, real_tables(ds, main), inputs, false);
+            }
+            std::printf("ds41_dspark_test cards: %d checks, %d failed\n", checks, fails);
+            return fails != 0;
         }
         cudaDeviceProp prop{};
         cu(cudaGetDeviceProperties(&prop, 0), "device");
