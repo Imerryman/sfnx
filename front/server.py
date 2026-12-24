@@ -809,6 +809,7 @@ class StrataEngine:
     batch = 0                            # --batch: the engine's batch slots (0: one request at a time)
     giveway_new = False                  # config "giveway_new_tokens": a read gives way by the tokens left to read (#656)
 
+    in_order = False                     # config "reads_in_order": who waits for the control lines gets them in the order they came (_next)
     # `last`: the figures of the engine's last DONE line.  With batch slots several requests run at once, each on its
     # own thread, so each one reads its own request's figures (Service.run records them); one at a time, the one dict.
     @property
@@ -1451,11 +1452,16 @@ class StrataEngine:
         """Whether that request, one of wait_lens, would take the control lines if they were free."""
         return time.monotonic() - entry[4] < self.LOOKS_S
 
-    def _overdue(self, entry: list) -> list:
+    def _next(self, entry: list) -> list:
         """Whose turn at the control lines it is (the caller holds slot_cv): `entry`'s own as much as anybody's, for the
         lock takes whoever comes - unless one has seen TURNS_MAX others go first: a long read among short ones could wait
-        for ever.  Not one that stands still."""
-        return next((e for e in self.wait_lens if self.ctl_epoch - e[3] >= self.TURNS_MAX and self._looks(e)), entry)
+        for ever.  Not one that stands still.
+        With in_order it is the first's that came (wait_lens is in that order).  Not a read's that gave way before somebody else
+        has had them, and it lines up at the end; nor one's that stands still, but that one keeps its place for when it looks again."""
+        late = next((e for e in self.wait_lens if self.ctl_epoch - e[3] >= self.TURNS_MAX and self._looks(e)), None)
+        if late is not None or not self.in_order:
+            return late or entry
+        return next((e for e in self.wait_lens if e is entry or (self._looks(e) and (e[5] is None or self.ctl_epoch > e[5]))), entry)
 
     def _take_control(self, cancel, prompt: list[int], after_epoch: int | None = None, who=None, let_in=()):
         """Waits for the control lines (one prompt read at a time), yielding None heartbeats.  -> the engine process they
@@ -1466,8 +1472,8 @@ class StrataEngine:
         that one's lines and ends with it; without one any process will do."""
         run = getattr(cancel, "_strata_run", None)
         with self.slot_cv:
-            # (since which turn it waits, and when it last looked: _overdue)
-            entry = [prompt, who, let_in, self.ctl_epoch, time.monotonic()]
+            # (since which turn it waits, when it last looked, and which turn it lets go by: _next)
+            entry = [prompt, who, let_in, self.ctl_epoch, time.monotonic(), after_epoch]
             self.waiting += 1
             self.wait_lens.append(entry)
         beat, alone = time.monotonic(), None            # alone: since when nobody else looks
@@ -1491,7 +1497,7 @@ class StrataEngine:
                         alone = now
                     turn = (after_epoch is None or self.ctl_epoch > after_epoch or self.waiting <= 1 or
                             (alone is not None and now - alone >= 1.0))
-                    turn = turn and self._overdue(entry) is entry
+                    turn = turn and self._next(entry) is entry
                 of = run or self.run
                 if turn and of.ctl.acquire(timeout=0.5):
                     if not self._gone(of):
@@ -5597,7 +5603,7 @@ CONFIG_KEYS = frozenset((
     "sampling", "reasoning_effort", "reasoning_budget_tokens", "reasoning_close_retry", "answer_room",
     "fit_max_tokens", "repeat_stop_tokens", "anthropic_thinking", "keep_past_reasoning",
     # admission
-    "giveway_new_tokens", "giveway_times",
+    "giveway_new_tokens", "giveway_times", "reads_in_order",
     # offline: each finished request's prompt and output tokens to a directory (front/capture.py)
     "capture"))
 # the "vision" section's keys (Vision.reader_args, vision_env and the CPU fallback read them)
@@ -6138,6 +6144,7 @@ def main(argv=None) -> int:
     svc.answer_room = cfg.get("answer_room") is not False
     svc.reasoning_close_retry = cfg.get("reasoning_close_retry") is True    # #1053: opt-in, off by default
     StrataEngine.giveway_new = cfg.get("giveway_new_tokens") is True          # #656 by tokens to read: opt-in, off by default
+    StrataEngine.in_order = cfg.get("reads_in_order") is True                 # first come, first served: opt-in, off by default
     try:                                                # each finished request's tokens to a directory: opt-in
         svc.capture = RequestCapture.from_config(cfg.get("capture"))
     except (ValueError, OSError) as e:
