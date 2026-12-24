@@ -381,6 +381,10 @@ void ds41_buffers(CardBuf& b,ds41::Runtime& rt,const Gguf& g,int k){
     }
     if(win.has(ds41::WIN_MERGE)){b.all_desc=dalloc<ds41_attn::Row>(size_t(sp.hi-sp.lo)*rows);b.row_counts=dalloc<int>(size_t(2)*rows);}
     const auto turns=[&](ds41::Turns& t,int sets){t.in=dalloc<unsigned long long>(sets*ds41::TURN_PEERS);t.tag=(unsigned*)(b.ctl+1);b.turn_words.push_back({t.in,sets});};
+    if(const auto least=env_int("FNX_DS41_ANSWER_HALVES",0);least&&sp.ncard>1&&rt.cpu_tier){
+        if(least<1||least>rows||sp.ncard%2||!rt.sum_first)throw std::runtime_error("FNX_DS41_ANSWER_HALVES: rows of a window, for stages of two or four cards with FNX_DS41_SUM_FIRST=1");
+        b.halves.rows=int(least);turns(b.halves.turns,ds41::ANSWER_TURNS);
+    }
     if(win.has(ds41::WIN_ENGRAM_SHARE)&&sp.ncard>1)for(int l=sp.lo+1;l<sp.hi;++l)if(const int k2=rt.plan.model.blocks[l].engram;k2>=0){   // for the windows that decode: 4.3 MB on a card of four
         const auto& w=weight(b,"blk."+std::to_string(l)+".engram_kv.weight");const int in=w.slice.cols,out=ds41::EG_WIDTH/sp.ncard;
         ds41::EngramTask t;t.layer=l;t.rows=b.ple_rows+k2*in;t.stride=2*in;t.cols=in;t.part=qweight(w);t.part.q+=size_t(k-sp.card0)*out*in;t.part.d+=size_t(k-sp.card0)*out*in/32;
@@ -439,8 +443,10 @@ void ds41_connect(std::vector<CardBuf*>& b){
             for(int j=sp.card0;j<sp.card0+sp.ncard;++j)if(j!=k){auto e=cudaDeviceEnablePeerAccess(b[j]->dev,0);if(e!=cudaSuccess&&e!=cudaErrorPeerAccessAlreadyEnabled)ck(e,"ds41 peer enable");cudaGetLastError();}
             int next=sp.card0+(k-sp.card0+1)%sp.ncard;b[k]->ring.next_in=b[next]->ring.in;b[k]->ring.next_ag=b[next]->ring.ag;
             b[k]->ring.mode=b[k]->win.ring;
+            if(auto& h=b[k]->halves;h.rows)h.theirs=b[sp.card0+((k-sp.card0)^1)]->bo;
             for(int j=0;j<sp.ncard;++j){b[k]->ring.peer_in[j]=b[sp.card0+j]->ring.in;b[k]->ring.peer_ag[j]=b[sp.card0+j]->ring.ag;b[k]->ring.turns.peer[j]=b[sp.card0+j]->ring.turns.in;
                 auto& q=b[k]->share;const auto& o=b[sp.card0+j]->share;q.peer_in[j]=o.in;q.peer[j]=o.words;q.peer_streams[j]=o.streams;q.turns.peer[j]=o.turns.in;
+                b[k]->halves.turns.peer[j]=b[sp.card0+j]->halves.turns.in;
                 b[k]->picks.peer[j]=b[sp.card0+j]->picks.in;b[k]->picks.turns.peer[j]=b[sp.card0+j]->picks.turns.in;
                 for(size_t e=0;e<b[k]->engram.size();++e){auto& mine=b[k]->engram[e].share;const auto& o=b[sp.card0+j]->engram.at(e).share;mine.peer[j]=o.in;mine.turns.peer[j]=o.turns.in;}}
         }
