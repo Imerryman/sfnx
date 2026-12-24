@@ -174,6 +174,12 @@ through the model that many rows at a time, a layer at a time, one chunk on each
   All settings read the same turns from the same state with the same experts in VRAM. The Engram rows were in the page cache already: a server waits 22 to
   25 ms for them, which `QUICK=1` saves on top. Logits after two forced texts read with both: every first choice that of a read in windows (451 of
   451), KL 7e-5 and 1e-3 on average, where the old ones have 2e-4 and 8e-4.
+  With a fourth number of 1024, chunks of 513 to 1,024 rows go by the prices, too: 11.9% less for reads of so many tokens in the gate below (18 of 18 shorter,
+  2026-12-24), nothing for shorter and longer ones, and as far from a read without the CPU as moved experts are. It passed, and is a value of this setting alone.
+- `FNX_DS41_BULK_UNPACK=1`: a layer's Q8_0 matrices become fp16 one layer earlier, behind the present one's shared expert, while the cards wait for the host to
+  deal out the picks. They lie behind the chunk's rows in arrays that have room for the longest one: all of them up to 512 rows, half at 2,048, none at 4,096.
+  The same bits. Reads of 96 to 540 tokens behind 118,000 take 7.3 ms less on the mean, 640 to 1,100 tokens 9 to 14 (eight cards, 48 reads an arm,
+  2026-12-24); a read of 118,000 tokens takes as long as before. Off by default.
 - `FNX_DS41_BULK_TIMING=1` says where the cards' and the host's time in a read goes, `2` a line a layer. `FNX_DS41_BULK_PICKS=FILE` writes every layer's
   picks and which experts were in VRAM, also of a read that is thrown away because a window beside it failed. `lanes_decode turns=` (`serve/ds41/turn_ids.py`) reads an agent's turns over and over, setting by setting.
 - **What a change of how prompts are read has to pass**: `serve/ds41/read_gate.sh`. It reads up to where one of the model's replies begins, 50 times, 170 to 9,000

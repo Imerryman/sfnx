@@ -20,6 +20,7 @@ constexpr Meets MEETS[] = {
     {"FNX_DS41_SHORT_JOBS", "1", "FNX_DS41_BULK_ROWS", "512", "it is a bulk read's"},
     {"FNX_DS41_SHORT_JOBS", "1", "FNX_DS41_MX_SPLIT", "1", "its kernels read the experts in planes"},
     {"FNX_DS41_TILE_BY_KEY", "512", "FNX_DS41_BULK_ROWS", "512", "it is a bulk read's"},
+    {"FNX_DS41_BULK_UNPACK", "1", "FNX_DS41_BULK_ROWS", "512", "it is a bulk read's"},
 };
 // A setting's number, or its first one ("4,1"); 0 where it is not set
 inline double first_number(const char* name) {
