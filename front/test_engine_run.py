@@ -662,6 +662,34 @@ class Requests(Scripted):
                 self.assertEqual((looked, old.kills), ([old.pid] * looks, kills))
                 self.assertEqual((new[0].sent, new[0].kills, self.engine.alive()), ([], 0, True))
 
+    def test_the_end_that_was_said_counts_with_another_engine_running(self):
+        """A reply has its stop token, and before it leaves its engine is replaced.  Had that one said the slot's end, the request's figures are the slot's; if not, nobody waits."""
+        end = min(self.engine.eos_ids)
+        for said in (True, False):
+            with self.subTest(said=said):
+                run, new = self.engine.run, threading.Event()
+                self.taken(1)
+                self.script = lambda c: [*ADMITTED, "BT 0 9", f"BT 0 {end}", *["BDONE 0 3 stop 70.0 4 6 2"] * said] if c.startswith("BGEN") else []
+
+                def reads():
+                    a = self.request([1] * 5, 50)
+                    got = list(itertools.islice((t for t in a if t is not None), 3))
+                    new.wait(LONG)
+                    began = time.monotonic()
+                    a.close()
+                    return got, [self.engine.last.get(k) for k in ("finish", "generated", "decode_ms", "drafts_accepted", "drafts_offered", "rounds")], time.monotonic() - began
+                a = self.go(reads)
+                until(lambda: run.slot_live[0] and run.slot_live[0].get("generated") == 3, "its stop token")
+                self.restart()
+                self.taken(0)                           # (somebody else's in the new engine)
+                new.set()
+                got, figures, took = a()
+                self.assertEqual(got, [7, 9, end])
+                self.assertEqual(figures == ["stop", 3, 70.0, 4, 6, 2], said, figures)
+                self.assertLess(took, 1)
+                self.untouched(self.procs[-1])
+                self.restart()
+
     def test_a_slot_is_given_back_though_its_end_mark_is_read(self):
         """The engine is ended while a reply that has its stop token waits for its BDONE: that reads the one mark there is, as
         the process stays in its driver."""
