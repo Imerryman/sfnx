@@ -44,7 +44,7 @@ The front end reads these keys and stops at start on any other, naming it: `exe`
 `log`, `gpu` (the cards, as `CUDA_VISIBLE_DEVICES`), `parallel`, `engine_silence_s`, `vision`, `stage`, `tokenizer`,
 `model_name`, `host`, `port`, `api_key`, `allowed_hosts`, `api_monitor`, `sampling`, `reasoning_effort`,
 `reasoning_budget_tokens`, `reasoning_close_retry`, `answer_room`, `fit_max_tokens`, `repeat_stop_tokens`,
-`anthropic_thinking`, `keep_past_reasoning`, `giveway_new_tokens`, `giveway_times`, `capture`. The `vision` section takes `exe`, `cpu_exe`, `mmproj`, `model`, `gpu`, `threads`, `max_tokens`,
+`anthropic_thinking`, `keep_past_reasoning`, `giveway_new_tokens`, `giveway_times`, `giveway_wake`, `capture`. The `vision` section takes `exe`, `cpu_exe`, `mmproj`, `model`, `gpu`, `threads`, `max_tokens`,
 `min_tokens`, `cuda_device`, and needs `--vision` in `args`. Unknown `sampling` keys stop the start too.
 
 `giveway_new_tokens: true` (default off): a long prompt read gives way to a waiting request (#656) by the tokens each
@@ -58,6 +58,9 @@ and waits out any shorter cold read.
 
 `giveway_times: N` (default 2): how often one read gives way. Beside a read of a minute, agents ask for dozens of short turns, and from the third on
 they waited for its end. A request that has seen about eight others go first since it began to wait is the next one, so a long read among short ones comes to its end.
+
+`giveway_wake: true` (default off): a request that comes to wait has the one that reads look at it at once. Else that one looks at the read's progress lines and after every half second
+without one, and a read gives way only between two pieces: who came in the last half second of a piece waited for the next one as well, 1.2 s on eight V100s.
 
 A read that gave way leaves its part in its lane, and nobody else's prompt is read there until it is back, or has gone. Only when the K/V pool runs short is such a
 lane parked like any idle one: the part then comes back from the conversation cache. With the cache off (`--conversation-cache-mib 0`) the read begins anew.
