@@ -6,6 +6,7 @@ are those of a full encode, and a turn reuses the previous one's.
 from __future__ import annotations
 
 import json
+import os
 import random
 import re
 import sys
@@ -195,6 +196,10 @@ class KeptTexts(unittest.TestCase):
                     main(["--engine", "mock", "--config", str(path), "--port", "0"])
             return made[0].prompts.keep
         self.assertEqual([start(), start(kept_texts=12)], [4, 12])
+        with mock.patch.dict(os.environ, {"FNX_KEPT_TEXTS": "12"}):   # (the environment, where the config has no such key)
+            self.assertEqual([start(), start(kept_texts=5)], [12, 5])
+        with mock.patch.dict(os.environ, {"FNX_KEPT_TEXTS": "a few"}), self.assertRaisesRegex(SystemExit, "kept_texts"):
+            start()
         for bad in (0, -1, "12", True, None, 1.5):
             with self.subTest(bad=bad), self.assertRaisesRegex(SystemExit, "kept_texts"):
                 start(kept_texts=bad)

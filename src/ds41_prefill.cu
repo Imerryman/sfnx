@@ -103,6 +103,8 @@ Engine::Engine(Model& m,int max_ctx,int lanes):m_(m),max_ctx_(max_ctx){
     }
     for(int i=cb_[0]->n_pages;i-->0;)free_pages_.push_back(i);
     if(rt.bulk_now.rows)bulk_=std::make_shared<ds41::Bulk>(*m.ds41_rt,rt.bulk_now,cb_);
+    read_line_=ds41::read_line_option(bulk_&&rt.bulk_now.beside);
+    if(read_line_.how)bulk_->line(2,read_line_.together());
     const auto busy=env_int("FNX_DS41_BUSY",0);
     if(busy!=0&&busy!=1)throw std::runtime_error("FNX_DS41_BUSY: 0 or 1");
     if(busy){
@@ -233,6 +235,49 @@ int Engine::prompt_bulk(const std::vector<int>& tokens) {
     ds41::adapt_read(rt, bulk_->picks().data());   // what the prompt asked for, its answer will
     return rows;
 }
+
+int Engine::line_least() const { return std::max(2, m_.ds41_rt->bulk_now.least); }
+int Engine::line_most() const { return m_.ds41_rt->bulk_now.rows; }
+long Engine::line_post(const std::vector<int>& tokens) {
+    const auto& rt = *m_.ds41_rt;
+    const int n = int(tokens.size()), pos0 = pos_;
+    if (!bulk_ || !read_line_.how) throw std::logic_error("ds41 read line: FNX_DS41_READ_LINE is off");
+    if (!pending_.empty() || !rows_pending_.lanes.empty() || sync_rows_ || stage_busy()) throw std::runtime_error("ds41 read line: uncommitted window");
+    if (n < line_least() || n > line_most()) throw std::logic_error("ds41 read line: " + std::to_string(n) + " tokens are not one piece");
+    // (whose picture a token is goes by the current lane)
+    if (std::any_of(tokens.begin(), tokens.end(), [](int t) { return t >= IMAGE_TOK; })) throw std::logic_error("ds41 read line: text only");
+    if (read_to()) refuse_half_read(cur_, "ds41 read line");
+    if (pos0 + n > max_ctx_) throw Refused("ds41 read line: context full");
+    ensure_pages(ds41::read_room(pos0, size_t(n), max_ctx_));
+    auto all = std::make_shared<std::vector<int>>();   // (another lane may be the current one by the time they are looked up)
+    all->reserve(history_.size() + tokens.size());
+    all->assign(history_.begin(), history_.end());
+    all->insert(all->end(), tokens.begin(), tokens.end());
+    ds41::Bulk::Prompt p;
+    p.lane = cur_, p.pos0 = pos0;
+    p.chunk = {n, 0, rt.bulk_now.skip != 1};
+    p.embed = [this, all, pos0, n](float* emb) {
+        for (int t = 0; t < n; ++t) embed_token((*all)[size_t(pos0 + t)], pos0 + t, emb + size_t(t) * N);
+    };
+    p.engram = [this, all, pos0, n](int table, float* ple) { ds41::engram_table(*m_.ds41_rt, m_.g, table, pos0, n, [&](int q) { return (*all)[size_t(q)]; }, ple); };
+    return line_lend(tokens, p.chunk.whole, [&] { return bulk_->post(p); });
+}
+bool Engine::line_drop(long id) {
+    if (!bulk_->drop(id)) return false;
+    line_return(id);
+    return true;
+}
+void Engine::line_book(long id) {
+    if (!pending_.empty() || !rows_pending_.lanes.empty() || sync_rows_ || stage_busy()) throw std::runtime_error("ds41 read line: uncommitted window");
+    bulk_->collect(id);
+    line_settle(id);
+    ds41::adapt_read(*m_.ds41_rt, bulk_->picks().data());
+}
+bool Engine::line_begun(long id) const { return bulk_->in_line().begun(id); }
+bool Engine::line_through(long id) const { return bulk_->in_line().through(id); }
+uint64_t Engine::line_news() const { return bulk_->in_line().news(); }
+void Engine::line_wait(uint64_t seen, double ms) { bulk_->in_line().wait(seen, ms); }
+void Engine::line_poke() { bulk_->in_line().poke(); }
 
 void Engine::bulk_settings() {
     auto& rt = *m_.ds41_rt;

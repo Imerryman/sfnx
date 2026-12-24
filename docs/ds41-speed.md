@@ -148,6 +148,23 @@ through the model that many rows at a time, a layer at a time, one chunk on each
   Whoever puts kernels on another stream beside the windows all the same: none of them may wait on the card, not for another card, the CPU or its own other blocks (`HC_APART`); every stream
   should have a hardware queue of its own (the driver gives a program 8, a card has 12 to 14 streams; `CUDA_DEVICE_MAX_CONNECTIONS=32` before its first call); and no expert may change its place in
   the cards' tables while such kernels look at them.
+- **`FNX_DS41_READ_LINE=2`** (off by default; needs `_BULK_BESIDE` and `_BULK_SHARED`): short reads one behind the other. A read has one stage at a time, and the other
+  four cards stand still; with six agents some read or other is waiting most of the time. So a request is answered as soon as its read has begun, the front end sends
+  the next one, and that begins on the first stage while the last is on the second. At most two are on their way, with `FNX_DS41_READ_LINE_ROWS` (2,048) tokens together: a window
+  that gets in between waits for the CPU's part in a layer of both. A larger second one waits until the first is through.
+  - It is for text of one piece, `_BULK_LEAST` to `_BULK_SHARED` tokens, with no stop to keep a state at on the way. A shorter one is read in windows, between the others' layers.
+    Everything else is read as before, once those on their way are through.
+  - `=1` only has the next request ready, which then begins when the last one is through.
+  - Whoever writes stands still for `FNX_DS41_READ_LINE_STAND_MS` (250) at most. Then everybody has a window between two of the reads' layers, whatever else waits.
+    Beside a single read of `_BULK_BESIDE_FROM` rows or more they go on all the time, as without.
+  - The same bits as reads one after the other, as long as no expert changes its place: none does while a read is on its way, and the CPU's part of a read does not
+    depend on who else reads. `lanes_decode line=A.bin,B.bin` compares them; on eight cards they were the same in every lane, also beside one that writes. Prompts of 2,048,
+    1,000, 500 and 200 tokens took 2.9 s there with their first words, the reads alone one after another 3.6 s.
+  - `_READ_LINE_IN_TURN=60`, for measuring: on for a minute and off for a minute, over and over, and the log says when (`sfnx: 1234.567 s: prompts go in line from here on`). Two loads of
+    one server differ by a few percent, more than some of the limits it is judged by.
+  - The answer comes too early for the read's time: `DONE` says 0 ms, and `BDONE` has the milliseconds as one word more.
+  - A stream that was paused for want of pages comes back once no read is on its way, which can take longer than without.
+  - A request that nobody wants any more leaves the line if its read has not begun. Otherwise the read ends, as nothing stops a chunk, and its lane keeps the tokens.
 - `FNX_DS41_BULK_QUICK=7`, a sum of bits: what a short read loses between the cards and the host. 1: the cards start before a chunk's Engram rows are
   there and wait for each table where it is read. 2: a chunk of up to 2,048 rows is watched, not slept on: a thread takes 50 us to wake, five times a
   layer. 4: the CPU's part of a layer has a thread that stays. All three leave the same bits. Two more did not pay and are gone: such a chunk's rows from

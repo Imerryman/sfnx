@@ -46,10 +46,10 @@ The front end reads these keys and stops at start on any other, naming it: `exe`
 `log`, `gpu` (the cards, as `CUDA_VISIBLE_DEVICES`), `parallel`, `engine_silence_s`, `vision`, `stage`, `tokenizer`, `kept_texts`,
 `model_name`, `host`, `port`, `api_key`, `allowed_hosts`, `api_monitor`, `sampling`, `reasoning_effort`,
 `reasoning_budget_tokens`, `reasoning_close_retry`, `answer_room`, `fit_max_tokens`, `repeat_stop_tokens`,
-`anthropic_thinking`, `keep_past_reasoning`, `giveway_new_tokens`, `giveway_times`, `reads_in_order`, `capture`. The `vision` section takes `exe`, `cpu_exe`, `mmproj`, `model`, `gpu`, `threads`, `max_tokens`,
+`anthropic_thinking`, `keep_past_reasoning`, `giveway_new_tokens`, `giveway_times`, `giveway_patience_s`, `reads_in_order`, `capture`. The `vision` section takes `exe`, `cpu_exe`, `mmproj`, `model`, `gpu`, `threads`, `max_tokens`,
 `min_tokens`, `cuda_device`, and needs `--vision` in `args`. Unknown `sampling` keys stop the start too.
 
-`kept_texts: N` (default 4): how many conversations' prompts the front end keeps as text and tokens. A returning conversation that is among them has only its new turn written and
+`kept_texts: N` (default 4; `FNX_KEPT_TEXTS` in the environment where the config has no such key): how many conversations' prompts the front end keeps as text and tokens. A returning conversation that is among them has only its new turn written and
 tokenized, any other all of it again. With more agents than that taking turns it is always the one that comes back which has just been dropped: of the recorded turns of five agents one in
 eight, of six one in three. Twice the slots is a good number. With six conversations of 133,000 tokens on the server's own CPUs, preparing a turn takes 31 ms and not 196 (19 in 20) with 12 kept,
 and 7 MiB more for all of them.
@@ -66,11 +66,20 @@ and waits out any shorter cold read.
 `giveway_times: N` (default 2): how often one read gives way. Beside a read of a minute, agents ask for dozens of short turns, and from the third on
 they waited for its end. A request that has seen about eight others go first since it began to wait is the next one, so a long read among short ones comes to its end.
 
-`reads_in_order: true` (default off): requests that wait to be read get their turn in the order they came. Without it whoever wakes first has it, which is close to chance,
+`reads_in_order: true` (default off; `FNX_READS_IN_ORDER=1` in the environment where the config has no such key): requests that wait to be read get their turn in the order they came. Without it whoever wakes first has it, which is close to chance,
 for everybody who waits lines up anew every half second. The rules above come first: a read that gave way lets somebody else go before it, and lines up at the end. One whose
 client takes nothing any more is passed over after two seconds, and keeps its place for when it goes on.
 Beside a long read, with two streams that write and three conversations of short turns (DeepSeek, eight V100s), 19 in 20 first words came within 2.5 s and not 5.8, the mean was
 1.8 s and not 2.5, and the long read took 6% longer, for more of the short ones got in.
+
+`giveway_patience_s: N` (default 0: never; with `giveway_new_tokens`): a read that has stood in line for N seconds in all gives way no more, if it had at most 20,000
+tokens to read at first and has at most 8,192 left. Without it several short reads can go first between any two pieces of a middling one. A longer read gives way to its
+end as before, for whoever comes during its rest would wait for all of that. Replayed for DeepSeek on eight V100s, with the pauses of six recorded agents and read sizes
+from production, 5 seconds bring reads of 2,048 to 20,000 tokens from 12.9 to 11.8 s in the mean and 19 in 20 of them from 33 to 26 s; the short ones wait 0.1 s longer.
+With two or three agents it changes nothing.
+
+With `FNX_READ_KEEPS_TURN=1` (and with `FNX_DS41_READ_LINE`) a DeepSeek read that has only its last few tokens to go keeps its turn, whatever the settings here say: all it
+still waits for is its first token.
 
 A read that gave way leaves its part in its lane, and nobody else's prompt is read there until it is back, or has gone. Only when the K/V pool runs short is such a
 lane parked like any idle one: the part then comes back from the conversation cache. With the cache off (`--conversation-cache-mib 0`) the read begins anew.
@@ -568,7 +577,7 @@ DeepSeek's speed settings, what they need and what they measured: [ds41-speed.md
 the requests to the CPU `_REQUEST_LOG=FILE`, and the lab's: `FNX_BDECODE_LEAVE_MIB=N`, a run on cards with N MiB left; `FNX_BDECODE_TIMES=1`, every window's rows and
 time (`serve/ds41/row_prices.py`); `FNX_BDECODE_BITS=1`, a number for all that a lane's prompt left on the cards: equal numbers are equal bits
 (`serve/ds41/same_tokens.py`).
-For an agent's turns: `_BULK_QUICK`, `_BULK_CPU_US`, `_PROMPT_KEPT`, `_DRAFT_FIRST`; `_BULK_PICKS` writes a read's picks to a file. And for
+For an agent's turns: `_BULK_QUICK`, `_BULK_CPU_US`, `_READ_LINE` (`_ROWS`, `_STAND_MS`; `_IN_TURN`, for measuring), `_PROMPT_KEPT`, `_DRAFT_FIRST`; `_BULK_PICKS` writes a read's picks to a file. And for
 any model `FNX_PROMPT_CHECKPOINT=1`, with which the log says for every prompt how much of it the conversation cache held (`FNX_CACHE_TRACE=1`: that alone),
 and `FNX_SHARED_CHECKPOINT=1` (`docs/ds41-speed.md`).
 
