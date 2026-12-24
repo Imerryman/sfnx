@@ -912,7 +912,7 @@ void bulk_plan() {
     expect(!with("2048", nullptr, nullptr).beside_from, "beside every read, if nothing is said");
     unsetenv("FNX_DS41_BULK_BESIDE");
     // a value out of its range is refused where what it belongs to is off, too
-    const std::pair<const char*, const char*> wrongs[] = {{"FNX_DS41_BULK_BESIDE_FROM", "-1"}, {"FNX_DS41_BULK_BESIDE", "385"}, {"FNX_DS41_BULK_QUICK", "8"}, {"FNX_DS41_BULK_SKIP", "3"},
+    const std::pair<const char*, const char*> wrongs[] = {{"FNX_DS41_BULK_BESIDE_FROM", "-1"}, {"FNX_DS41_BULK_BESIDE", "385"}, {"FNX_DS41_BULK_QUICK", "8"}, {"FNX_DS41_BULK_SKIP", "3"}, {"FNX_DS41_BULK_RAWS", "2"}, {"FNX_DS41_BULK_RAWS", "7"},
                                                           {"FNX_DS41_BULK_AT_ONCE", "3"}, {"FNX_DS41_BULK_CPU_US", "x"}, {"FNX_DS41_BULK_SHARED_PCT", "0"}, {"FNX_DS41_ADAPT_LEAD", "65"},
                                                           {"FNX_DS41_ADAPT_SWAPS", "0"}, {"FNX_DS41_ADAPT_BACKED", "385"}};
     const auto off = [&] { with(nullptr, nullptr, nullptr), bulk_share_option(false), adapt_option(true, true, true); };
@@ -1115,6 +1115,7 @@ void bulk_plan() {
                 const auto end = [&, base = taken](int k) { return std::max(room, base + size_t(k) * each); };
                 expect(n >= 3 && n <= 6 && end(n) == end(3), "more room for copied experts than three buffers take");
                 expect(n == 6 || end(n + 1) > end(3), "a buffer for copied experts that would have cost nothing");
+                expect(bulk_raws(room, taken, each, 3) == 3 && bulk_raws(room, taken, each, 5) == std::min(n, 5), "no more of them than asked for");
             }
     {   // an expert of a row or three costs its read whoever has it: none of those are copied, and of the busy ones as many as shorten the wait
         std::vector<int> count(NEXP, 0);

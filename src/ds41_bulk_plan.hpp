@@ -52,14 +52,15 @@ struct BulkOption {
     // read from RAM, or EACH and ROW a row where that is more. cpu_pool_bench on a chunk's calls says 141,65,22.5
     double cpu_least = 0, cpu_each = 145, cpu_row = 10;
     int cpu_rows = BULK_PRICED;
+    int raws = 3;           // FNX_DS41_BULK_RAWS: buffers a card for experts copied from RAM, at most (bulk_raws)
 };
 constexpr int BULK_RAW_EXPERTS = 4;   // experts a buffer for copies from RAM holds, and a launch of them takes
-// Such buffers a card, of `each` bytes: three at least, and up to six in the `room` that a layer's attention half has taken there anyway, behind the `taken` bytes of the
+// Such buffers a card, of `each` bytes: three at least, and up to `most` in the `room` that a layer's attention half has taken there anyway, behind the `taken` bytes of the
 // experts' half, which lies in the same place. A buffer is free once its experts are computed, and the first are computed behind all those in VRAM: with three the
 // fourth copy waited for them, and a layer of 4,000 rows copies seven buffers' worth on eight cards.
 constexpr int BULK_RAWS_LEAST = 3, BULK_RAWS = 6;
-constexpr int bulk_raws(size_t room, size_t taken, size_t each) {
-    return int(std::clamp(room > taken ? (room - taken) / each : size_t(0), size_t(BULK_RAWS_LEAST), size_t(BULK_RAWS)));
+constexpr int bulk_raws(size_t room, size_t taken, size_t each, int most = BULK_RAWS) {
+    return int(std::clamp(room > taken ? (room - taken) / each : size_t(0), size_t(BULK_RAWS_LEAST), size_t(most)));
 }
 constexpr int BULK_TAPS = 128;        // the last rows of a prompt, as far back as a window, or the draft, looks
 constexpr int BULK_LEAST = 64;        // rows: two windows'
@@ -80,6 +81,8 @@ inline BulkOption bulk_option(bool staged_pool, bool compact) {
     const auto quick = env_int("FNX_DS41_BULK_QUICK", o.quick);
     if (quick < 0 || quick > 7) throw std::runtime_error("FNX_DS41_BULK_QUICK: 0 to 7");
     if (skip < 0 || skip > 2) throw std::runtime_error("FNX_DS41_BULK_SKIP: 0, 1 or 2");
+    const auto raws = env_int("FNX_DS41_BULK_RAWS", o.raws);
+    if (raws < BULK_RAWS_LEAST || raws > BULK_RAWS) throw std::runtime_error("FNX_DS41_BULK_RAWS: 3 to 6 buffers");
     if (const char* us = std::getenv("FNX_DS41_BULK_CPU_US"))
         if (char end; (std::sscanf(us, "%lf,%lf,%lf,%d%c", &o.cpu_least, &o.cpu_each, &o.cpu_row, &o.cpu_rows, &end) != 4 &&
                        std::sscanf(us, "%lf,%lf,%lf%c", &o.cpu_least, &o.cpu_each, &o.cpu_row, &end) != 3) ||
@@ -88,7 +91,7 @@ inline BulkOption bulk_option(bool staged_pool, bool compact) {
             throw std::runtime_error("FNX_DS41_BULK_CPU_US: LEAST,EACH,ROW us, and up to how many rows a chunk (64 to 8192)");
     if (!rows) return {};   // (the others are in their ranges, too)
     if (!staged_pool || !compact) throw std::runtime_error("FNX_DS41_BULK_ROWS needs two stages, the full CPU pool and FNX_DS41_COMPACT=1 (the plan makes room for it)");
-    o.rows = int(rows), o.least = int(least), o.copy = int(copy), o.skip = int(skip), o.at_once = int(at_once), o.beside = int(beside), o.quick = int(quick);
+    o.rows = int(rows), o.least = int(least), o.copy = int(copy), o.skip = int(skip), o.at_once = int(at_once), o.beside = int(beside), o.quick = int(quick), o.raws = int(raws);
     return o;
 }
 

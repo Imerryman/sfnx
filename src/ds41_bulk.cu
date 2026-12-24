@@ -56,7 +56,7 @@ Shape shape_of(const BulkOption& o, const CardPlan& c, const StagePlan& st, int 
     q.C = o.rows, q.G = st.ncard, q.own = (o.rows + st.ncard - 1) / st.ncard;
     q.groups = c.g1 - c.g0, q.ffs = (c.fb1 - c.fb0) * 32, q.blocks = o.copy ? FFB / st.ncard : 0;
     q.stride = std::max(context, 16384), q.tile = std::clamp((8 << 20) / q.stride, 16, 256);
-    q.ring = (o.rows + 511) / 256 * 256, q.raws = o.copy ? RAW : 0;
+    q.ring = (o.rows + 511) / 256 * 256, q.raws = o.copy ? o.raws : 0;
     q.engram = st.lo == 0, q.taps = st.head;
     return q;
 }
@@ -142,7 +142,7 @@ size_t carve(BulkCard& k, const Shape& s, char* base) {
         k.lg = p.take<float>(own * NEXP), k.topi = p.take<int>(own * TOPK), k.topw = p.take<float>(own * TOPK);
         k.shgu = p.take<float>(C * 2 * size_t(s.ffs)), k.shh = p.take<uint16_t>(C * size_t(s.ffs));
         k.gu = p.take<float>(P * 2 * ff), k.h16 = p.take<uint16_t>(P * ff), k.part = p.take<float>(P * N);
-        k.raws = s.raws ? bulk_raws(attention, (p.at + 255) / 256 * 256, raw) : 0;
+        k.raws = s.raws ? bulk_raws(attention, (p.at + 255) / 256 * 256, raw, s.raws) : 0;
         for (int i = 0; i < k.raws; ++i) k.raw[i] = p.take<char>(raw);
     });
     if (s.engram)
@@ -249,6 +249,7 @@ struct BulkStage {
     int raws = RAW;                     // as many as every card has
     // where the time went (FNX_DS41_BULK_TIMING=1; 2: a line for every layer too), on the stage's first card and on the host
     int timing = 0;
+    bool rows_once = false;             // FNX_DS41_BULK_ROWS_ONCE=1: what the CPU computed of a layer goes into the rows by one launch
     bool tensor_attention = true, sum32 = false;   // (FNX_DS41_BULK_ATTN=0: the windows' kernel)
     std::vector<cudaEvent_t> marks;
     std::vector<const char*> names;
@@ -317,6 +318,7 @@ struct BulkStage {
         copying = o.copy, ordered = o.ordered, piece = o.beside, quick = o.quick;
         option = o;
         timing = int(env_int("FNX_DS41_BULK_TIMING", 0)), tensor_attention = env_int("FNX_DS41_BULK_ATTN", 1) != 0, sum32 = env_int("FNX_DS41_BULK_SUM32", 0) != 0;
+        rows_once = env_int("FNX_DS41_BULK_ROWS_ONCE", 0) != 0;
     }
     std::function<const float*(int)> table_rows;   // the chunk's rows of an Engram table, once the host has them all (BulkFlow::table)
     void wait_for(cudaEvent_t e, const char* what) const {
@@ -855,7 +857,13 @@ struct BulkStage {
             bulk::CpuRows from;
             for (const float* o : out) from.out[from.parts++] = o + r0 * N;
             from.on = on + r0, from.pieces = int(works.size()), from.apart = C;
-            bulk::add_rows(w.bo_own, from, int(m), w.st);
+            if (rows_once) return bulk::add_rows(w.bo_own, from, int(m), w.st);
+            for (size_t i = 0; i < works.size(); ++i)   // (a launch for each)
+                for (const float* o : out) {
+                    bulk::CpuRows one;
+                    one.out[0] = o + (i * size_t(C) + r0) * N, one.parts = 1, one.on = on + i * size_t(C) + r0, one.pieces = 1;
+                    bulk::add_rows(w.bo_own, one, int(m), w.st);
+                }
         });
         mark("cpu");
     }

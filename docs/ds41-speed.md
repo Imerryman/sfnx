@@ -153,8 +153,6 @@ through the model that many rows at a time, a layer at a time, one chunk on each
   layer. 4: the CPU's part of a layer has a thread that stays. All three leave the same bits. Two more did not pay and are gone: such a chunk's rows from
   every card to every other at once and not round the ring (12 ms slower, more goes over the links two cards share), and a thread for each card's
   launches (the cards were not waiting for them).
-- What the CPU computed of a layer goes into a read's rows by one launch, not one for every piece and socket (some ten a layer; Astra's idea). The same bits, and reads of 170 to 202
-  rows take 322 ms and not 331 on eight cards (19 turns, three times each, 9.2 ± 0.5 ms less, every turn faster).
 - `FNX_DS41_BULK_CPU_US=141,65,22.5`: what an expert costs the CPU pool in a chunk of up to 512 rows (a fourth number is another limit), in us: its read
   from RAM at least, or a part and so much a row. With the first above 0 nothing is copied to the cards that RAM has no time for: an expert is read from there once whoever computes
   it. A short read then copies 116 experts to the first stage's cards and not 330, which had them wait for each other. Longer chunks are dealt out
