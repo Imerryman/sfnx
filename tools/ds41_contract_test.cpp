@@ -12,6 +12,7 @@
 #include "../src/ds41_index_prefix.hpp"
 #include "../src/ds41_score_grid.hpp"
 #include "../src/ds41_window_option.hpp"
+#include "../src/ds41_counts.hpp"
 #include "../src/ds41_attn_tree.hpp"
 #include "../src/batch_drafts.hpp"
 #include "../src/ds41_copy_list.hpp"
@@ -2771,6 +2772,44 @@ void test_asking_card() {
     expect(fits(WIN_SHARE, true, false, true), "FNX_DS41_SHARE=1 needs FNX_DS41_SUM_FIRST=1 and the CPU pool"), expect(fits(WIN_SHARE, false, true, true), "FNX_DS41_SHARE=1 needs FNX_DS41_SUM_FIRST=1 and the CPU pool");
     expect(fits(WIN_SHARE, true, true, true), ""), expect(fits(WIN_MERGE, true, true, false), "FNX_DS41_MERGE=1 needs FNX_DS41_DENSE_FAST, _ATTN_FAST and _ATTN_MMA=1"), expect(fits(WIN_MERGE, false, false, true), "");
     expect(fits(WIN_ALL | WIN_MORE | WIN_ASK_NARROW | WIN_ONE_FENCE, true, true, true), ""), expect(fits(0, false, false, false), "");
+    // The counts on their way from card to card, with every call failing once: they are always there, in one buffer, and nothing else is left behind
+    struct Cards {
+        std::map<unsigned*, std::pair<int, std::vector<unsigned>>> alive;
+        int calls = 0, fails_at = -1;
+        std::string wrong;
+        void step() { if (calls++ == fails_at) throw std::runtime_error("no"); }
+        std::vector<unsigned>& at(int card, const unsigned* p) {
+            const auto it = alive.find(const_cast<unsigned*>(p));
+            static std::vector<unsigned> none;
+            if (it == alive.end() || it->second.first != card) { wrong = "a buffer that is not on that card"; return none; }
+            return it->second.second;
+        }
+        unsigned* make(int card) { step(); auto* p = new unsigned; alive[p] = {card, {99, 99, 99}}; return p; }   // (as it was found)
+        void zero(int card, unsigned* p) { step(), at(card, p) = {0, 0, 0}; }
+        std::vector<unsigned> read(int card, const unsigned* p) { step(); return at(card, p); }
+        void write(int card, unsigned* p, const std::vector<unsigned>& v) { step(), at(card, p) = v; }
+        void drop(int card, unsigned* p) { at(card, p), alive.erase(p); delete p; }
+    };
+    for (int fails_at = -1; fails_at < 5; ++fails_at)
+        for (const bool moves : {false, true}) {
+            Cards cards;
+            unsigned* at = nullptr;
+            int on = -1;
+            const auto go = [&](int card) { try { counts_to(cards, at, on, card); return true; } catch (const std::runtime_error&) { return false; } };
+            if (moves) go(0), cards.at(0, at) = {7, 8, 9};
+            cards.calls = 0, cards.fails_at = fails_at;
+            const std::vector<unsigned> want = moves ? std::vector<unsigned>{7, 8, 9} : std::vector<unsigned>{0, 0, 0};
+            const bool went = go(3), last = fails_at < 0 || fails_at >= (moves ? 3 : 2);
+            const std::string what = std::string(moves ? "counts that move" : "new counts") + ", call " + std::to_string(fails_at) + " failing: ";
+            checks += 4;
+            if (went != last) failed(what + "went " + std::to_string(went));
+            if (cards.alive.size() != (went || moves ? 1u : 0u)) failed(what + std::to_string(cards.alive.size()) + " buffers alive");
+            if (moves || went) { if (!at || on != (went ? 3 : 0) || cards.at(on, at) != want) failed(what + "the counts are gone"); }
+            else if (at) failed(what + "a buffer that is none");
+            cards.fails_at = -1;   // and the next Engine gets them
+            if (!go(3) || on != 3 || cards.at(3, at) != want || cards.alive.size() != 1 || !cards.wrong.empty()) failed(what + "not there for the next one " + cards.wrong);
+            cards.drop(on, at);
+        }
 }
 // what a run that scores a text is asked for: whole numbers or nothing ("wide" as atoi reads it, 0, is every width by turns)
 void test_score_args() {

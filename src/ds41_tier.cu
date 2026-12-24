@@ -6,6 +6,7 @@
 #include "ds41_phase_report.hpp"
 #include "ds41_migration_cuda.cuh"
 #include "ds41_adapt.hpp"
+#include "ds41_counts.hpp"
 #include "ds41_guess.hpp"
 #include "cpu_pool.hpp"
 #include "expert_tier.hpp"
@@ -538,30 +539,25 @@ void pool_attach(CardBuf& b){auto& t=*b.runtime->cpu_tier;
             before = norm;
         }
     }
-    std::vector<unsigned> counted;
-    if (s.heat && s.heat_dev != b.dev) {   // another card asks than in the Engine before: the counts move with it
-        counted.resize(heat_bytes / sizeof(unsigned));
-        ck(cudaSetDevice(s.heat_dev), "ds41 pool heat device");
-        ck(cudaMemcpy(counted.data(), s.heat, heat_bytes, cudaMemcpyDeviceToHost), "ds41 pool heat moves"), ck(cudaFree(s.heat), "ds41 pool heat moves");
-        ck(cudaSetDevice(b.dev), "ds41 pool attach device");
-        s.heat = nullptr;
-    }
-    if (!s.heat) {
-        unsigned* heat = nullptr;
-        ck(cudaMalloc(&heat, heat_bytes), "ds41 pool heat allocation");
-        try {
-            if (counted.empty()) ck(cudaMemsetAsync(heat, 0, heat_bytes, b.st), "ds41 pool heat init");
-            else ck(cudaMemcpyAsync(heat, counted.data(), heat_bytes, cudaMemcpyHostToDevice, b.st), "ds41 pool heat moved");
-            ck(cudaStreamSynchronize(b.st), "ds41 pool heat init sync");
-        } catch (...) {
-            const auto released = cudaFree(heat);
-            if (released != cudaSuccess)
-                std::fprintf(stderr, "ds41 pool heat cleanup: %s\n", cudaGetErrorString(released));
-            throw;
+    struct Cards {
+        unsigned* make(int card) const { unsigned* p = nullptr; ck(cudaSetDevice(card), "ds41 pool heat device"), ck(cudaMalloc(&p, heat_bytes), "ds41 pool heat allocation"); return p; }
+        void zero(int card, unsigned* p) const { ck(cudaSetDevice(card), "ds41 pool heat device"), ck(cudaMemset(p, 0, heat_bytes), "ds41 pool heat init"), ck(cudaStreamSynchronize(0), "ds41 pool heat init sync"); }
+        std::vector<unsigned> read(int card, const unsigned* p) const {
+            std::vector<unsigned> v(heat_bytes / sizeof(unsigned));
+            ck(cudaSetDevice(card), "ds41 pool heat device"), ck(cudaMemcpy(v.data(), p, heat_bytes, cudaMemcpyDeviceToHost), "ds41 pool heat moves");
+            return v;
         }
-        s.heat_dev = b.dev;
-        s.heat = heat;
-    }
+        void write(int card, unsigned* p, const std::vector<unsigned>& v) const {
+            ck(cudaSetDevice(card), "ds41 pool heat device"), ck(cudaMemcpy(p, v.data(), heat_bytes, cudaMemcpyHostToDevice), "ds41 pool heat moves"), ck(cudaStreamSynchronize(0), "ds41 pool heat moves");
+        }
+        void drop(int card, unsigned* p) const noexcept {
+            auto gone = cudaSetDevice(card);
+            if (gone == cudaSuccess) gone = cudaFree(p);
+            if (gone != cudaSuccess) std::fprintf(stderr, "ds41 pool heat cleanup: %s\n", cudaGetErrorString(gone));
+        }
+    };
+    counts_to(Cards{}, s.heat, s.heat_dev, b.dev);
+    ck(cudaSetDevice(b.dev), "ds41 pool attach device");
     adapt_attach(t, size_t(si));
     s.paused = dalloc<unsigned>(1);
     ck(set_heat_pause(s.paused, false, b.st), "ds41 pool heat gate init");
