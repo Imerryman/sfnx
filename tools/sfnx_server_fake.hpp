@@ -5,7 +5,8 @@
 namespace fnx {
 constexpr int N = 8, MAXT = 16, KVP_POS = 192;
 inline double rope_scale() { return 1; }
-inline bool staged() { return true; }
+inline bool two_groups=true;   // (a build or a setting without them)
+inline bool staged() { return two_groups; }
 inline bool new_settings=false;   // reads_last_rows(): two processes, or FNX_READ_TAIL
 inline bool reads_last_rows() { return new_settings; }
 inline int stage_slots() { return 2; }
@@ -41,6 +42,9 @@ struct Engine {
     std::function<void()> after_settle;
     int current=0, available=100, serial=0, parks=0, reclaims=0;
     bool lent=false, eos=false;
+    // telling: a token says whose row made it and where: 1000 a lane and the position, and a read leaves its prompt but the last token in its lane
+    bool telling=false;
+    int says(int lane) const { return telling ? 1000*(lane+1)+int(histories.at(lane).size()) : 17; }
     mutable int looks=0; int well=1<<30;   // looks at the pair of processes; it is stopped after the first `well` of them
     void check_pair() const { if(++looks>well) throw std::runtime_error("the pair was stopped"); }
     unsigned long long captures_solo=0,captures_batched=0,captures_draft=0;
@@ -96,7 +100,8 @@ struct Session {
     std::vector<int> prompt; int held=0;   // held: the tail a read leaves to the first window (FNX_READ_TAIL)
     std::vector<int> unread() const { return std::vector<int>(prompt.end()-1-held,prompt.end()); }
     void read(const std::vector<int>& ids,GenStats& st,const std::function<void(int,int)>& progress,const ReadHints&) {
-        prompt=ids; e.idle("read-start"); if(progress) progress(ids.size(),ids.size()); e.idle("read-checkpoint"); st.prompt_tokens=ids.size();
+        prompt=ids; e.idle("read-start"); if(e.telling) e.histories[id].assign(ids.begin(),ids.end()-1);
+        if(progress) progress(ids.size(),ids.size()); e.idle("read-checkpoint"); st.prompt_tokens=ids.size();
     }
     Finish generate(int,const Sampling&,const std::function<void(int)>&,const std::atomic<bool>*,GenStats&) { e.idle("generate"); return Finish::length; }
 };
@@ -129,7 +134,7 @@ struct BatchDecoder {
     std::vector<Emitted> settle(Pending& p,const std::vector<int>&,const std::function<void(int,int)>& emit) {
         if(e.tickets.empty() || e.tickets.front()!=p.ticket) throw std::runtime_error("non-FIFO commit");
         e.tickets.pop_front(); e.commits.push_back(p.ticket);
-        for(size_t i=0;i<p.lanes.size();++i) { e.histories[p.lanes[i]->lane].push_back(17); emit(i,17); }
+        for(size_t i=0;i<p.lanes.size();++i) { const int lane=p.lanes[i]->lane, token=e.says(lane); e.histories[lane].push_back(token); emit(i,token); }
         if(e.after_settle) e.after_settle();
         return std::vector<Emitted>(p.lanes.size(),{1,e.eos});
     }

@@ -580,6 +580,13 @@ struct Server {
         for (int i = 1; i < a.batch; ++i) lane_for(i);
         if (a.batch > 1 && fnx::batch_drafts() != fnx::BatchDrafts::off)
             dec = std::make_unique<fnx::BatchDecoder>(e, a.K, a.lookup, EOS, fnx::batch_drafts());
+#if FNX_DS41 || defined(SFNX_SERVER_TEST)
+        const bool joins = pipe_on && dec;
+#else
+        const bool joins = false;
+#endif
+        if (join_at_once && !joins)
+            throw std::runtime_error("FNX_JOIN_AT_ONCE needs DeepSeek's two groups of streams: FNX_DS41_SERVER_PIPE=1, FNX_BATCH_DRAFTS and --batch 2 or more");
         e.prefill_windows = [this] { return any_decoding(); };   // progress() below runs their windows
 #if !FNX_DS41
         e.warm_graphs();
@@ -916,7 +923,8 @@ struct Server {
         return true;
     }
 
-    // FNX_JOIN_AT_ONCE=MS (0, off): behind a read's last piece the others get no window of their own any more, and its first token is next, unless they have had none for so long.
+    // FNX_JOIN_AT_ONCE=MS (0, off): behind a slot's read, when nothing of it is left but the first window's row, the others get no window of their own any more, and its first
+    // token is next, unless they have had none for so long. (A stop for a checkpoint a few rows before the end is not the end: another piece comes behind it.)
     // That window and the wait until nothing is on its way took 53 ms with one other writing and 83 to 116 with two to four, on eight V100s with DeepSeek, behind 257 of 273
     // reads of four to six agents. (Astra's idea) With two groups (DeepSeek's) its first token comes out of the others' next window, in which it has one row: nobody waits for
     // anything more. A window of its own in front of theirs brought it 59 ms sooner, but made their longest pause 7 to 45 ms longer.
@@ -926,8 +934,8 @@ struct Server {
         return (int) v;
     }();
     std::chrono::steady_clock::time_point window_at = std::chrono::steady_clock::now();   // when the decoding slots last had one
-    bool joins_now(int done, int total) const {
-        return join_at_once && total - done <= fnx::MAXT && std::chrono::steady_clock::now() - window_at <= std::chrono::milliseconds(join_at_once);
+    bool joins_now(int slot, int done, int total) const {
+        return join_at_once && slot >= 0 && total - done <= 1 && std::chrono::steady_clock::now() - window_at <= std::chrono::milliseconds(join_at_once);
     }
 
     int newcomer = -1;   // in a decode_step: the slot of a stream that has had no window yet, and goes with the first one now (admit)
@@ -1006,7 +1014,7 @@ struct Server {
             const double budget_s = read < total - fnx::MAXT ? pass.count() * read_share / (1.0 - read_share) : 0.0;
 #endif
             try {
-                if (joins_now(done, total)) {
+                if (joins_now(slot, done, total)) {
                     drain_pipe();
                     return;
                 }
