@@ -672,6 +672,7 @@ void Engine::pf_seq_reset(unsigned start) {
 
 void Engine::prefill_alloc() {
     if (!pf_.empty()) throw std::runtime_error("prefill_alloc: the prompt path's buffers exist already");
+    pf_even_rows(), pf_tail_rows(), pf_brief_rows();   // a wrong value ends the start, not the first prompt
     pf_.resize(NCARD);
     for (int c = 0; c < NCARD; ++c) {
         CardBuf& b = *cb_[c];
