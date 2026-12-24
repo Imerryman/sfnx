@@ -314,11 +314,12 @@ Head and chain are now at the memory's limit. Only fewer bytes make them faster.
 | **together** | **1,909** | |
 
 Two fifths of the time go into experts that aren't on the cards, and the same ones are fetched again for the next chunk.
+That holds for the six cards of this table. On eight cards the first stage computes about 76% of a long read and waits 18 to 20% (m).
 
 ## Part 3: what follows
 
 **How gains are counted.** Finished turns an hour at equal work with two or three agents. One ms less in the row check, draft, host of the second stage has been worth 2 to 3% in the replay (0.9 ms off the draft: +2.0, +2.8 and +2.9% for 2, 3 and 4 agents). The gains don't add up fully.
-None of the items changes what the model computes, but three of them add in another order. Those are marked.
+None of the items changes what the model computes, but two of them, 2 and 3, add in another order.
 
 | # | What | Less a window | Turns an hour | Output | Effort | Risk |
 |---:|---|---|---|---|---|---|
@@ -328,7 +329,7 @@ None of the items changes what the model computes, but three of them add in anot
 | 4 | Three launches a layer less | 0.3 to 0.4 ms (d) | +0.7 to 1% (d) | bit-identical | 3 to 4 days (g) | low |
 | 5 | The seed goes behind the head | 0.20 to 0.26 ms (m, as delay) | about +0.5% (d) | bit-identical | 1 day (g) | low |
 | 6 | Shared boundaries in layers 37-39 and at the Engram layers | 0.2 to 0.4 ms, windows of 1 or 2 rows only (d) | +0.2 to 0.5% (d) | bit-identical | 3 days (g) | low |
-| 7 | Long prompts: a cold expert copied once for several chunks | nothing in a window | about 0; first word of a new 133,000-token conversation 48 → 33 to 40 s (d) | same model, other rounding | first a setting, then 1 to 2 weeks (g) | medium |
+| 7 | Long prompts: six upload buffers and not three | nothing in a window | about 0; first word of a new 133,000-token conversation 48 → 43 to 44 s (r) | bit-identical | one constant, being built | low |
 
 ### 1. The drafter scores a short word list
 
@@ -382,9 +383,15 @@ None of the items changes what the model computes, but three of them add in anot
 
 ### 7. Long prompts
 
-- Up to layer 20 a chunk needs from the chunk before it only what that left in the same layer. So several chunks can go through a layer one after another before the next layer begins, and an expert copied for the first is still there for the last.
-- With four chunks at a time up to three quarters of the 567 + 223 ms a chunk could go (d, on six cards' shares). It takes about 0.7 GB more on each card (d), some 2% of the resident experts, unless the room is lent.
-- **Kill test, no code:** the same prompt with `FNX_DS41_BULK_ROWS=8192`, which exists: two loads of 133,000 tokens. An earlier estimate expected 8% at most. Stop if it is under 10%.
+*Corrected on 2026-12-24 with the prompt reader's own replay. The first version applied six cards' shares to eight and promised 33 to 40 s.*
+
+- **The brake is three buffers for experts on their way to a card** (`RAW` in `src/ds41_bulk.cu`, four experts each). A layer of a 4,000-token chunk copies about 29 experts. From the fourth group on a copy waits until the card has computed its resident
+  experts. Six buffers make a long read 8 to 10% shorter (r), with the same launches in the same order and no more card memory. Then the CPU is the next limit: were it a fifth slower than assumed, 3 to 7% would be left (r).
+- **How good the replay is:** 1.45 s a chunk on eight cards against 1.52 measured. On six cards it gives the measured effect of longer chunks exactly, 17.8% less time a row from 1,940 to 3,396 rows.
+- **Kill test:** the 111,553-token first read of the agent benchmark, alone, in 41.4 s or less, with the same replies. Today it takes 43.5 to 43.8 s (m, five runs).
+- **Several chunks a layer:** up to layer 20 a chunk needs from the one before it only what that left in the same layer. So several can go through a layer one after another, and an expert copied for the first is still there for the last. Four at a time bring 8 to 10%
+  with three buffers and about 17% with twelve (r), some 8 points more than six buffers alone. That takes about 0.7 GB more on each card (d) and 1 to 2 weeks (g).
+- **`FNX_DS41_BULK_ROWS=8192` isn't worth a test:** 4 to 5% (r), for 470 MiB a card taken from the resident experts (d).
 
 ### Looked at, and out
 
@@ -405,7 +412,7 @@ None of the items changes what the model computes, but three of them add in anot
 
 ### Order
 
-5 and 1 first: a day and three days, no risk for the text. 7's setting costs nothing but two loads. Then 4 and 6. 3 needs a trace of agents' windows. 2 is the largest and the least certain; its test comes before any building.
+5 and 1 first: a day and three days, no risk for the text. 7 is one constant and already being built. Then 4 and 6. 3 needs a trace of agents' windows. 2 is the largest and the least certain; its test comes before any building.
 
 ## Part 4: how it behaves on real text
 
