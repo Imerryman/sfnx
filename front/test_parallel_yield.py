@@ -591,5 +591,105 @@ class ParallelServiceYield(tp.FakeEngineCase):
         self.assertEqual(self.get("/metrics")["live"]["queued"], 0)
 
 
+class WhoComesNext(tp.FakeEngineCase):
+    """A read that gave way lets others have the control lines first, and has them back whatever becomes of those."""
+
+    def until(self, what):
+        end = time.time() + 20
+        while not what():
+            self.assertLess(time.time(), end, self.logged())
+            time.sleep(0.01)
+
+    def logged(self):
+        return [x.split() for x in self.log.read_text().splitlines()] if self.log.exists() else []
+
+    def reads(self, n, said):
+        return threading.Thread(target=lambda: said.extend(t for t in self.engine.generate(list(b"x" * n), 60, {}, threading.Event()) if t is not None), daemon=True)
+
+    def test_two_that_gave_way_do_not_wait_for_each_other(self):
+        """A read gives way to a shorter one, and that to a third, and neither gets on until the third has the control lines. Counted only then, the turn that both
+        let go first is the third's own, and when it is through they wait for one that nobody is there to take."""
+        self.start(3, more=["--pace", "0.02"])
+        e, late, until = self.engine, set(), self.until
+
+        class Lines:                                    # the control lines' lock, and who gives them back for the first time stands still
+            real = e.ctl
+
+            def acquire(self, **k):
+                return self.real.acquire(**k)
+
+            def release(self):
+                me = threading.current_thread().name
+                if me == "third":                       # both are waiting then, and neither stands at the lock since it was the only one
+                    until(lambda: e.waiting == 2)
+                    time.sleep(0.7)
+                self.real.release()
+                if me in ("first", "second") and me not in late:
+                    late.add(me)
+                    while e.ctl_epoch < 3:
+                        time.sleep(0.005)
+        e.ctl = e.run.ctl = Lines()
+        self.assertEqual(e.ctl_epoch, 0)
+        said = {}
+
+        def ask(name, n):
+            said[name] = [t for t in e.generate(list(b"x" * n), 60, {}, threading.Event()) if t is not None]
+        threads = []
+        for k, (name, n) in enumerate((("first", 3000), ("second", 1200), ("third", 300))):
+            self.until(lambda: e.ctl_epoch == k)        # (each comes while the one before it reads)
+            threads.append(threading.Thread(target=ask, args=(name, n), name=name, daemon=True))
+            threads[-1].start()
+        for t in threads:
+            t.join(20)
+        self.assertEqual((late, sorted(said)), ({"first", "second"}, ["first", "second", "third"]), "they wait for each other")
+        self.assertFalse(any(e.slot_busy))
+
+    def test_a_read_does_not_wait_for_one_that_stands_still(self):
+        """It gave way to a shorter one whose reader hangs in the write of a heartbeat: that one never takes the lines. The read goes on after a few seconds, and does
+        not give way to it again. When its reader comes back it waits its turn like anybody."""
+        self.start(2, more=["--pace", "0.02"])
+        e, said = self.engine, []
+        e.BEAT_S, e.YIELDS_MAX = 0.1, 100
+        e.ctl.acquire()
+        still = e._take_control(threading.Event(), 100)
+        self.assertIsNone(next(still))                  # it waits, and here its reader stops
+        e.ctl.release()
+        read = self.reads(3000, said)
+        read.start()
+        read.join(20)
+        self.assertTrue(said, "it waits for one that does not come")
+        self.assertEqual([x[0] for x in self.logged()], ["BGEN", "YIELD", "BGEN"])
+        self.assertEqual((e.waiting, len(e.wait_lens)), (1, 1))
+        while (got := next(still, "gone")) is None:
+            pass
+        self.assertEqual((got, e.waiting, e.wait_lens), ("gone", 0, []))
+        e.ctl.release()                                 # (it had them)
+
+    def test_nor_overtakes_one_that_looks(self):
+        """Not even when the whole server has stood still, and everybody's last look is old."""
+        self.start(2, more=["--pace", "0.02"])
+        e, said, entry = self.engine, [], [100, time.monotonic() + 3600]   # (a shorter one that looks all the time: the test itself)
+        with e.slot_cv:
+            e.wait_lens.append(entry)
+            e.waiting += 1
+        read = self.reads(4000, said)
+        read.start()
+        self.until(lambda: any(x[0] == "YIELD" for x in self.logged()))
+        time.sleep(3.5)
+        self.assertEqual([x[0] for x in self.logged()], ["BGEN", "YIELD"])
+        entry[1] = time.monotonic() - 3
+        time.sleep(0.7)                                 # (the read has looked meanwhile)
+        entry[1] = time.monotonic() + 3600
+        time.sleep(1.0)
+        self.assertEqual([x[0] for x in self.logged()], ["BGEN", "YIELD"])
+        with e.slot_cv:                                 # the shorter one is through
+            e.wait_lens.remove(entry)
+            e.waiting -= 1
+            e.slot_cv.notify_all()
+        read.join(20)
+        self.assertTrue(said)
+        self.assertEqual([x[0] for x in self.logged()], ["BGEN", "YIELD", "BGEN"])
+
+
 if __name__ == "__main__":
     unittest.main()

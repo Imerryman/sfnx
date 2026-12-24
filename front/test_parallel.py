@@ -13,6 +13,7 @@ import unittest
 import urllib.error
 import urllib.request
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 
 from front.frontend import ChatTemplate
@@ -283,12 +284,15 @@ class PickSlot(unittest.TestCase):
         self.assertEqual(e._read_left(cold, (100_000, 99_999)), len(cold))
         self.assertEqual(e._read_left(cold, None), len(cold))
         # the decision: the returning turn (100) is under half of the cold read's rest (75k); by lengths it was not
-        e.wait_lens = [[e._wait_len(returning)]]
+        alive = time.monotonic() + 3600                        # (who waits looks all the time)
+        e.wait_lens = [[e._wait_len(returning), alive]]
         self.assertTrue(e._shorter_waiting(e._read_left(cold, (100_000, len(cold)))))
-        e.wait_lens = [[len(returning)]]
+        e.wait_lens = [[e._wait_len(returning), time.monotonic() - 3]]   # (nor to one that stands still)
+        self.assertFalse(e._shorter_waiting(e._read_left(cold, (100_000, len(cold)))))
+        e.wait_lens = [[len(returning), alive]]
         self.assertFalse(e._shorter_waiting(len(cold)))
         # nor does a read nearly done give way to a turn that would cost more than the rest
-        e.wait_lens = [[100]]
+        e.wait_lens = [[100, alive]]
         self.assertFalse(e._shorter_waiting(e._read_left(cold, (len(cold) - 150, len(cold)))))
 
     def test_give_way_counts_what_no_slot_holds(self):
@@ -401,6 +405,37 @@ class PickSlot(unittest.TestCase):
             self.assertEqual(e._wait_len(chats[1] + [T, 1]), 2)
         self.assertEqual({name for name, _ in others_get_it}, {"poll", "_held_start"})
         self.assertTrue(all(got for _, got in others_get_it), others_get_it)
+
+    def test_one_that_looks_is_not_overtaken_when_all_stand_still(self):
+        """The clock by hand, and every look: a read that gave way finds the other's last look old and begins to count. The other looks again, then the whole server
+        stands still, and the read is the first to go on. It has not looked for as long itself: it counts from the beginning, and the other one gets the lines."""
+        import front.server as server
+        for pause, looks in ((3.0, True), (0.0, False)):
+            e = self.engine(2)
+            e.slot_cv, e.waiting, e.wait_lens, e.ctl_epoch, e.BEAT_S = threading.Condition(), 0, [], 0, 0.0   # (a heartbeat a look)
+            e.slot_cv.wait = lambda timeout=None: None
+            e.gen, e.run, e.alive = 1, SimpleNamespace(ctl=threading.Lock(), gen=1), lambda: True
+            clock = [1_000.0]
+            with mock.patch.object(server.time, "monotonic", lambda: clock[0]):
+                other = e._take_control(threading.Event(), 10)
+                read = e._take_control(threading.Event(), 1_000, after_epoch=0)
+                with e.run.ctl:                         # (somebody else has them, so the other only looks)
+                    self.assertIsNone(next(other))
+                for _ in range(5):                      # 2.5 s in which only the read looks
+                    self.assertIsNone(next(read))
+                    clock[0] += 0.5
+                if looks:
+                    with e.run.ctl:
+                        self.assertIsNone(next(other))
+                    clock[0] += pause
+                    self.assertIsNone(next(read), "it takes the lines before one that looks")
+                    self.assertEqual(next(other, "has them"), "has them")
+                    continue
+                for k in range(10):                     # nobody has looked but the read: it goes on by itself, and soon
+                    if next(read, "has them") == "has them":
+                        break
+                    clock[0] += 0.5
+                self.assertLess(k, 3)
 
     def test_slots_view(self):
         e = self.engine(2)
