@@ -1107,6 +1107,15 @@ void bulk_plan() {
             expect(std::all_of(got.begin(), got.end(), [](int n) { return n == 1; }), "every pick once");
         }
     }
+    // The buffers for copied experts: three, and up to six as long as a card's room is not a byte larger for them than with three; and none left out that fits
+    for (const size_t each : {size_t(1) << 20, size_t(4 * 3 * 18 * 17) * N, size_t(4 * 3 * 36 * 17) * N})
+        for (const size_t taken : {size_t(0), each / 2, 5 * each, 9 * each + 256})
+            for (size_t room = 0; room <= 20 * each; room += each / 4) {
+                const int n = bulk_raws(room, taken, each);
+                const auto end = [&, base = taken](int k) { return std::max(room, base + size_t(k) * each); };
+                expect(n >= 3 && n <= 6 && end(n) == end(3), "more room for copied experts than three buffers take");
+                expect(n == 6 || end(n + 1) > end(3), "a buffer for copied experts that would have cost nothing");
+            }
     {   // an expert of a row or three costs its read whoever has it: none of those are copied, and of the busy ones as many as shorten the wait
         std::vector<int> count(NEXP, 0);
         const auto none = [](int) { return false; };
