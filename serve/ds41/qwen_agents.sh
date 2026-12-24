@@ -6,6 +6,6 @@ source /out/lib.sh
 for v in $(compgen -e | grep "^FNX_"); do unset "$v"; done   # env.sh's are DeepSeek's
 export CONFIG=${QCONFIG:-/bench/qwen6.json} SERVE_LIMIT=900
 L=${LABEL:-qwen}
-[[ -n ${REHEARSAL:-} ]] && PHASES="open-a open-b two open-c three open-d open-e open-f six" ARGS="--turns 2 --secs 2 --even --most 4000 --think medium"
+[[ -n ${REHEARSAL:-} ]] && PHASES="open-a open-b two open-c three open-d open-e open-f six" ARGS="--turns 2 --secs 2 --timed --even --most 4000 --think medium"
 python3 /bench/served_steps.py "$L" "1700:python3 /bench/agent_bench.py --label $L ${ARGS:-} ${PHASES:-}"
 say "$L rc=$? $(tail -1 /bench/agent/set.txt)"
