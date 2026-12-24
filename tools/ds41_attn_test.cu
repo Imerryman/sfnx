@@ -748,7 +748,7 @@ int main() {
         }
         depth();
         check(cudaDeviceSynchronize());
-        std::cout << "ds41_attn_test: PASS\n";
+        std::cout << "ds41_attn_test: PASS (" << required << " checks)\n";
         return 0;
     } catch (const std::exception& e) {
         std::cerr << "FAIL: " << e.what() << '\n';
