@@ -297,6 +297,7 @@ class EngineRun:
         # the request at the control lines, how far it is (_control); `_yielded`: (slot, tokens read, its number in
         # the engine), it gave way
         self._ctl_mode, self._ctl_result, self._ctl_erred, self._yielded, self._last_done = "", None, False, None, None
+        self.company = float("-inf")                    # when one of its requests last had somebody beside it (_alone)
         self.why: str | None = None                     # the server ended it: what for
         self.over = threading.Event()                   # it has ended
 
@@ -1518,6 +1519,9 @@ class StrataEngine:
 
     SOLO_AGAIN_MAX = 2      # how often a request left alone in a slot goes back to the solo path
     SOLO_AGAIN_MIN_LEFT = 32  # ... only with at least this many tokens still allowed (max_tokens)
+    # Seconds since there was somebody beside it before a request takes the solo path (config "solo_after").  Agents that take turns leave one of
+    # them alone for some milliseconds at a time, and there and back again costs its reply and the next turn two prompt lines and two windows
+    SOLO_AFTER = 0.5
 
     def _has_solo_path(self) -> bool:
         """Whether a request alone runs outside the slots (GEN).  An engine whose slots do all that path does says INFO
@@ -1528,11 +1532,23 @@ class StrataEngine:
         """A request decoding in a slot that is alone now (no other slot busy, nobody waiting) goes back to the solo
         path with its MTP drafts: the engine continues it from the slot's sessions (its slot cache; INFO
         slot_cache=1).  STRATA_PARALLEL_SOLO=0 keeps it in the slot."""
-        if (embeddings or times >= self.SOLO_AGAIN_MAX or left < self.SOLO_AGAIN_MIN_LEFT or not self._has_solo_path() or
-                not (self.info or {}).get("slot_cache") or os.environ.get("STRATA_PARALLEL_SOLO") == "0"):
-            return False
+        alone = self._alone(run, 1, self.SOLO_AFTER)    # (looked at in any case: it notes the company there is)
+        return (alone and not embeddings and times < self.SOLO_AGAIN_MAX and left >= self.SOLO_AGAIN_MIN_LEFT and
+                self._has_solo_path() and self._slots_give_back())
+
+    def _slots_give_back(self) -> bool:
+        """Whether a request in a slot can go on on the solo path."""
+        return bool((self.info or {}).get("slot_cache")) and os.environ.get("STRATA_PARALLEL_SOLO") != "0"
+
+    def _alone(self, run, mine: int, after: float) -> bool:
+        """Whether a request has the engine to itself, nobody waiting and nobody in a slot but itself (`mine`: 1 when it is in one), and has had
+        it so for `after` seconds."""
+        now = time.monotonic()
         with self.slot_cv:
-            return sum(1 for b in run.slot_busy if b) == 1 and self.waiting == 0
+            if self.waiting or sum(1 for b in run.slot_busy if b) > mine:
+                run.company = now
+                return False
+            return now - run.company >= after
 
     def _shorter_waiting(self, plen: int, who=None) -> bool:
         """#656: someone waits for the control lines with a prompt under half this one's: worth giving way to.
@@ -1640,9 +1656,9 @@ class StrataEngine:
                     if (yield from self._take_control(cancel, prompt, who=me)) is None:
                         return
                     holding = True
-                with self.slot_cv:
-                    alone = not any(run.slot_busy) and self.waiting == 0
-                if alone and left > 1 and self._has_solo_path():
+                # (no waiting in a slot for a request that would have to stay there)
+                after = self.SOLO_AFTER if self._slots_give_back() and not embeddings else 0.0
+                if self._alone(run, 0, after) and left > 1 and self._has_solo_path():
                     head = f"GENI {left}{keys} {embeddings}" if embeddings else f"GEN {left}{keys}"
                     run._last_done = None                  # (#879: this request's DONE decides below)
                     cancel._strata_run = run
@@ -5597,7 +5613,7 @@ CONFIG_KEYS = frozenset((
     "sampling", "reasoning_effort", "reasoning_budget_tokens", "reasoning_close_retry", "answer_room", "kept_texts",
     "fit_max_tokens", "repeat_stop_tokens", "anthropic_thinking", "keep_past_reasoning",
     # admission
-    "giveway_new_tokens", "giveway_times",
+    "giveway_new_tokens", "giveway_times", "solo_after",
     # offline: each finished request's prompt and output tokens to a directory (front/capture.py)
     "capture"))
 # the "vision" section's keys (Vision.reader_args, vision_env and the CPU fallback read them)
@@ -6155,6 +6171,10 @@ def main(argv=None) -> int:
     if not isinstance(times, int) or isinstance(times, bool) or times < 0:
         raise SystemExit(f"[sfnx] config giveway_times: a count, not {times!r}")
     StrataEngine.YIELDS_MAX = times
+    after = cfg.get("solo_after", StrataEngine.SOLO_AFTER)
+    if not isinstance(after, (int, float)) or isinstance(after, bool) or not 0 <= after <= 60:
+        raise SystemExit(f"[sfnx] config solo_after: 0 to 60 seconds, not {after!r}")
+    StrataEngine.SOLO_AFTER = float(after)
     if cfg.get("reasoning_effort") is not None:         # #1641: the thinking level of requests that name none
         try:
             svc.config_effort = clean_shared_defaults({"reasoning_effort": cfg["reasoning_effort"]}).get("reasoning_effort")

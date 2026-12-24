@@ -259,11 +259,12 @@ class ParallelServiceYield(tp.FakeEngineCase):
         from its slot - only with an engine that keeps the slots' conversations (INFO slot_cache=1)."""
         self.start(2, slot_cache=True)
         res = {}
-        long = threading.Thread(target=lambda: res.setdefault("long", self.chat("LONGREPLY please", max_tokens=200)))
-        long.start()
-        time.sleep(0.05)
-        short = self.chat("short", max_tokens=200)
-        long.join(30)
+        with mock.patch.object(tp.StrataEngine, "SOLO_AFTER", 0.1):
+            long = threading.Thread(target=lambda: res.setdefault("long", self.chat("LONGREPLY please", max_tokens=200)))
+            long.start()
+            time.sleep(0.05)
+            short = self.chat("short", max_tokens=200)
+            long.join(30)
         self.assertEqual(short["choices"][0]["message"]["content"], "ok, done.")
         self.assertEqual(res["long"]["choices"][0]["message"]["content"], "ok, " + "la " * 15 + "done.")
         kinds = [x.split()[0] for x in self.log.read_text().splitlines()]
@@ -273,6 +274,58 @@ class ParallelServiceYield(tp.FakeEngineCase):
         self.assertFalse(any(self.engine.slot_busy))
         with self.svc.status_lock:
             self.assertEqual(len(self.svc.history), 2)
+
+    def _agents(self, n, turns, pause=0.0):
+        """`n` clients at once, each `turns` requests one after the other.  -> the kinds of the engine's prompt lines"""
+        def agent(k):
+            for i in range(turns):
+                self.assertEqual(self.chat(f"turn {i} of {k}", max_tokens=200)["choices"][0]["message"]["content"], "ok, done.")
+                time.sleep(pause)
+        threads = [threading.Thread(target=agent, args=(k,)) for k in range(n)]
+        for t in threads:
+            t.start()
+            time.sleep(0.05)
+        for t in threads:
+            t.join(60)
+        return [x.split()[0] for x in self.log.read_text().splitlines()]
+
+    def test_agents_that_take_turns_stay_in_their_slots(self):
+        """Between two turns one of them is alone for milliseconds: nobody changes the path for that.  One prompt line a request, and one more
+        for the first, which was alone until the second came."""
+        self.start(2, slot_cache=True)
+        kinds = self._agents(2, 6)
+        self.assertEqual((kinds.count("GEN"), kinds.count("BGEN")), (1, 12), kinds)
+
+    def test_one_client_is_on_the_solo_path_from_its_first_request_on(self):
+        """It never has company: the engine gets the same lines as without the setting, however quickly its requests follow one another."""
+        said = []
+        for after in (0.5, 0.0):
+            self.start(2, slot_cache=True)
+            with mock.patch.object(tp.StrataEngine, "SOLO_AFTER", after):
+                self._agents(1, 6)
+            said.append(self.log.read_text())
+            self.tearDown()
+        self.assertEqual([x.split()[0] for x in said[0].splitlines()], ["GEN"] * 6)
+        self.assertEqual(*said)
+
+    def test_company_is_over_after_a_while(self):
+        """A request that comes later than that is alone again from its start; one that comes sooner begins in a slot and goes on on the solo path."""
+        self.start(2, slot_cache=True)
+        with mock.patch.object(tp.StrataEngine, "SOLO_AFTER", 0.3):
+            self._agents(2, 1)
+            before = len(self.log.read_text().splitlines())
+            self.chat("LONGREPLY please", max_tokens=200)
+            time.sleep(0.4)
+            self.chat("short", max_tokens=200)
+        self.assertEqual([x.split()[0] for x in self.log.read_text().splitlines()[before:]], ["BGEN", "GEN", "GEN"])
+
+    def test_nobody_waits_in_a_slot_that_would_keep_him(self):
+        """An engine that cannot hand a slot's conversation back (no slot_cache): alone means the solo path at once, as before."""
+        self.start(2)
+        self._agents(2, 1)
+        before = len(self.log.read_text().splitlines())
+        self.chat("short", max_tokens=200)
+        self.assertEqual([x.split()[0] for x in self.log.read_text().splitlines()[before:]], ["GEN"])
 
     def test_without_a_solo_path_every_request_stays_in_its_slot(self):
         """INFO solo=0: a request alone starts in a slot, and one whose neighbour finished goes on in it."""

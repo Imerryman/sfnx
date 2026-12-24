@@ -44,7 +44,7 @@ The front end reads these keys and stops at start on any other, naming it: `exe`
 `log`, `gpu` (the cards, as `CUDA_VISIBLE_DEVICES`), `parallel`, `engine_silence_s`, `vision`, `stage`, `tokenizer`, `kept_texts`,
 `model_name`, `host`, `port`, `api_key`, `allowed_hosts`, `api_monitor`, `sampling`, `reasoning_effort`,
 `reasoning_budget_tokens`, `reasoning_close_retry`, `answer_room`, `fit_max_tokens`, `repeat_stop_tokens`,
-`anthropic_thinking`, `keep_past_reasoning`, `giveway_new_tokens`, `giveway_times`, `capture`. The `vision` section takes `exe`, `cpu_exe`, `mmproj`, `model`, `gpu`, `threads`, `max_tokens`,
+`anthropic_thinking`, `keep_past_reasoning`, `giveway_new_tokens`, `giveway_times`, `solo_after`, `capture`. The `vision` section takes `exe`, `cpu_exe`, `mmproj`, `model`, `gpu`, `threads`, `max_tokens`,
 `min_tokens`, `cuda_device`, and needs `--vision` in `args`. Unknown `sampling` keys stop the start too.
 
 `kept_texts: N` (default 4): how many conversations' prompts the front end keeps as text and tokens. A returning conversation that is among them has only its new turn written and
@@ -60,6 +60,11 @@ conversations answered, as many as there are slots, those that ran alone among t
 longer counts, and none does once part of that log was missed. A read with under 1,024 tokens to go gives way to nobody,
 and none to a request that gave way to it. Off, a returning 150k-token conversation with a 100-token turn counts as 150k
 and waits out any shorter cold read.
+
+`solo_after: S` (default 0.5): how many seconds a request must have been without company before it takes the solo path, the fastest one for a single
+stream (windows ahead, all its drafts). Agents that take turns leave one of them alone for a few milliseconds again and again. Each change of path costs
+its reply and the next turn two prompt lines and two windows. A client that sends one request at a time never has company and is on the solo path from its
+first token, as with 0. Only for engines with a solo path (not DeepSeek's).
 
 `giveway_times: N` (default 2): how often one read gives way. Beside a read of a minute, agents ask for dozens of short turns, and from the third on
 they waited for its end. A request that has seen about eight others go first since it began to wait is the next one, so a long read among short ones comes to its end.

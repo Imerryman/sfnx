@@ -507,7 +507,8 @@ class Requests(Scripted):
         self.taken(1)
         a = self.request([1] * 5, 50)
         self.assertEqual(self.take(a, 2), [7, 9])
-        self.engine.slot_busy[1] = False                # alone now
+        self.engine.slot_busy[1] = False                # alone now, and for long enough
+        self.engine.run.company = 0.0
         self.assertIsInstance(self.go(next, a)(), EngineDied)
         self.untouched(self.procs[1])
 
