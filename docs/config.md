@@ -594,7 +594,7 @@ DeepSeek's speed settings, what they need and what they measured: [ds41-speed.md
 [ds41-gpu-test-plan.md](ds41-gpu-test-plan.md). All but `FNX_DS41_GRAPH_BY_ROWS` are off by default: `FNX_DS41_RING`, `_ATTN_FAST`, `_ATTN_MMA`, `_TOP_FAST`, `_DENSE_FAST`,
 `_MX_SPLIT`, `_DRAFT_FAST`, `_SUM_FIRST`, `_WARM`, `_HINT`, `_COMPACT`, `_HEADROOM_MIB`, `_ENGRAM_AHEAD`, `_ARENA_BIND`, `_LOAD_THREADS`; experts that move
 `_ADAPT` (`_SWAPS`, `_LEAD`, `_BACKED`, `_THREADS`, `_IDLE`, `_RESET`, `_CHECK`), `_PIN`; prompts read in bulk `_BULK_ROWS` (`_LEAST`, `_COPY`, `_SKIP`, `_SHARED`,
-`_SHARED_PCT`, `_AT_ONCE`, `_BESIDE`, `_BESIDE_FROM`); `_POOL_POSITIONS`; several streams `_SERVER_PIPE`, `_SERVER_SLOTS`, `_GRAPH_BY_ROWS`, `_NEXT_FIRST`, `_FETCH`;
+`_SHARED_PCT`, `_AT_ONCE`, `_BESIDE`, `_BESIDE_FROM`), `_SHORT_JOBS`, `_TILE_BY_KEY`; `_POOL_POSITIONS`; several streams `_SERVER_PIPE`, `_SERVER_SLOTS`, `_GRAPH_BY_ROWS`, `_NEXT_FIRST`, `_FETCH`;
 `_HOST_CPUS`; `_RESERVE_MIB`. For measuring and testing: `_BUSY`, `_GRAPH_LIMIT`, `_RING_TAGS`, `_BULK_TIMING`, `_BULK_AGAINST`, `_BULK_SUM32`, `_BULK_ATTN`,
 the requests to the CPU `_REQUEST_LOG=FILE`, and the lab's: `FNX_BDECODE_LEAVE_MIB=N`, a run on cards with N MiB left; `FNX_BDECODE_TIMES=1`, every window's rows and
 time (`serve/ds41/row_prices.py`); `FNX_BDECODE_BITS=1`, a number for all that a lane's prompt left on the cards: equal numbers are equal bits
