@@ -133,6 +133,10 @@ memory (`src/ds41_guh.cuh`). The same bits. It needs `_SUM_HALVES`, and a server
 
 A layer that waits for the CPU gains nothing by it.
 
+A setting is about jobs of one row, which most of a window's are: at four rows, 17.6 experts have the 24 picks. Off by default, the same bits:
+
+- **`FNX_DS41_LIVE_SUMS=1`** (needs `_H_INSIDE`; windows of three rows and more): that kernel adds up the rows that a job has, not the window's four or eight.
+
 ## What it has been held to
 
 - **Whole windows of 1 to 16 rows** against today's settings, on six cards and on eight: a story, Rust, two and three writers of code, two windows on their way, 128,000 tokens alone and beside a

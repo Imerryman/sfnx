@@ -4,6 +4,7 @@
 #include "ds41_weights.cuh"
 #include "ds41_routed_tiles.hpp"
 #include "ds41_words.cuh"
+#include "ds41_tries.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -1547,7 +1548,10 @@ void mx_unpack_planes(const void* packed, int nb, void* gu, void* down, cudaStre
 }
 static void mxs_launch_guh(const MxsArgs& g, int jobs, int cap, cudaStream_t st) {
     const dim3 grid(g.ffs / 32, jobs);
-    switch (cap) {
+    if (cap > 2 && tried(TRY_LIVE_SUMS)) {
+        if (cap == 4) k_mxs_guh<4, true><<<grid, GU_THREADS, guh_smem(4, true), st>>>(g, GU_KB);
+        else k_mxs_guh<8, true><<<grid, GU_THREADS, guh_smem(8, true), st>>>(g, GU_KB);
+    } else switch (cap) {
         case 1: k_mxs_guh<1><<<grid, GU_THREADS, guh_smem(1), st>>>(g, GU_KB); break;
         case 2: k_mxs_guh<2><<<grid, GU_THREADS, guh_smem(2), st>>>(g, GU_KB); break;
         case 4: k_mxs_guh<4><<<grid, GU_THREADS, guh_smem(4), st>>>(g, GU_KB); break;
