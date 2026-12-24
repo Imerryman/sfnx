@@ -60,13 +60,18 @@ dpid=$!
 exec 9> "$out/ctl"
 side=''
 if [[ -n ${SIDE:-} ]]; then "$SIDE" "$out" "$cname" > "$out/side.log" 2>&1 9>&- & side=$!; fi
-t0=$SECONDS stop='' bad=0 n=0 id=''
-# how often the container has come to its memory limit so far, and how long everybody in it has waited for memory: at the limit the kernel clears the pages of mapped files inside the engine's own page faults, and it stands still for up to seconds
+t0=$SECONDS stop='' bad=0 n=0 id='' answers=''
+# How often the container has come to its memory limit, and how long everybody in it has waited for memory: at the limit the kernel clears the pages of mapped files inside the engine's own page faults, and it stands still for up to seconds. A load reads the whole model
+# through that memory and always comes to it; what counts is the time from when a server answers.
 limit_seen() {
-    [[ -n $id ]] || id=$(docker inspect -f '{{.Id}}' "$cname" 2> /dev/null); local g=/sys/fs/cgroup/system.slice/docker-$id.scope
+    [[ -n $id ]] || id=$(docker inspect -f '{{.Id}}' "$cname" 2> /dev/null); local g=/sys/fs/cgroup/system.slice/docker-$id.scope n w
     [[ -n $id && -r $g/memory.events && -r $g/memory.pressure ]] || return 0
-    printf 'memory limit reached %s times, everybody waited %s s\n' "$(awk '$1 == "max" {print $2}' "$g/memory.events")" "$(awk -F'total=' '/^full/ {printf "%.1f", $2 / 1e6}' "$g/memory.pressure")" > "$out/limit.txt"
+    n=$(awk '$1 == "max" {print $2}' "$g/memory.events") w=$(awk -F'total=' '/^full/ {printf "%d", $2 / 1e5}' "$g/memory.pressure")
+    [[ -z $answers ]] && compgen -G "$out/*.ready" > /dev/null && answers="$n $w"
+    if [[ -n $answers ]]; then printf 'memory limit reached %s times while serving, everybody waited %s s; before that %s times, %s s\n' $((n - ${answers% *})) "$(tenths $((w - ${answers#* })))" "${answers% *}" "$(tenths "${answers#* }")"
+    else printf 'memory limit reached %s times, everybody waited %s s\n' "$n" "$(tenths "$w")"; fi > "$out/limit.txt"
 }
+tenths() { printf '%d.%d' $(($1 / 10)) $(($1 % 10)); }
 trap 'stop=signal' TERM INT HUP PIPE
 say "run $name in $cname, out $out, limit ${limit}s, host $(avail_gib) GiB available, disk $(disk_gib) GiB"
 echo "t,idx,temp,power,util,mem,sm_mhz" > "$out/gpu.csv"

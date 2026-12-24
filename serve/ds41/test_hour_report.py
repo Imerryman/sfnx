@@ -11,7 +11,7 @@ import hour_report as H
 T0 = 1_800_000_000.0
 
 
-def hour(d, pauses=(), minutes=60, slow_third=1.0, grow=0.0, limit=0, failed=0, waits=(), reads=(), silent=(), seconds_missing=0):
+def hour(d, pauses=(), minutes=60, slow_third=1.0, grow=0.0, limit=0, failed=0, waits=(), reads=(), silent=(), seconds_missing=0, says=()):
     """pauses: (second, length, who); waits: (second, ms everybody waited); reads: (end second, ms); silent: seconds in which the engine wrote nothing"""
     (d / "rec").mkdir(parents=True)
     n, quarter = minutes * 60, minutes * 15
@@ -37,6 +37,7 @@ def hour(d, pauses=(), minutes=60, slow_third=1.0, grow=0.0, limit=0, failed=0, 
     (d / "hour.turns.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows))
     quiet = {x for s in silent for x in range(int(s[0]), int(s[1]))}
     log = [(s + .9, f"batch acceptance: lane {k} source block offered 3 accepted 3 tokens 30") for s in range(n) if s not in quiet for k in range(4)]
+    log += list(says)
     log += [(s, f"ds41 bulk: 900 rows at 140000 in 1 chunks, {ms} ms, 700 rows/s") for s, ms in reads]
     (d / "rec/log.jsonl").write_text("".join(json.dumps(dict(t=T0 + t, of="engine", l=x)) + "\n" for t, x in sorted(log)))
 
@@ -52,6 +53,9 @@ CASES = [
     ("it grows", dict(grow=2.0), 1, "memory grew by"),
     ("slower in the third quarter", dict(slow_third=.8), 1, "the third quarter -"),
     ("a request failed", dict(failed=1), 1, "1 requests failed"),
+    ("a request's clock fired", dict(says=[(900, "[sfnx] engine process 7: the engine went on but said nothing of slot 2 for 301 s: that request ends, the others go on"), (901, "sfnx: slot 2 done: 88 tokens in 9000 ms (cancel), 3 slots decoding")]), 1, "a clock of the server fired 1 times"),
+    ("stops are counted", dict(says=[(900 + s, "sfnx: slot 2 done: 88 tokens in 9000 ms (cancel), 3 slots decoding") for s in range(7)] + [(950, "[sfnx] done: 88 tokens in 9 s (9 tok/s) (disconnect, cancel=True)")]), 0, "7 x stopped: the engine ended a reply before its end: 08:15:00"),
+    ("the engine said nothing", dict(says=[(900, "[sfnx] engine process 7 said nothing for 600 s (2 slots): ended")]), 1, "1 x the engine's clock"),
     ("too short", dict(minutes=30), 3, "less than forty minutes"),
     ("the memory's record has a hole", dict(seconds_missing=900), 3, "NOT TO BE JUDGED"),
 ]

@@ -157,7 +157,7 @@ def check(run, M):   # -> dict(id, set, who, n, faults, phases, rows, free, env,
     if len(s) != 1 or not (int(s[0][0]) == int(s[0][1]) == len(R)) or s[0][2] != "0": bad.append(f"the engine's count of replies from the file isn't the client's {len(R)}: {s}")
     lost = [g for g in {*hits, *asked} if any(list(g) != S["keys"][w][k][:2] or not set(hits[g]) <= set(S["keys"][w][k][2]) for w, k in asked[g]) or not asked[g] or sorted(hits[g].values()) != sorted(asked[g].values())]
     if lost: bad.append(f"{len(lost)} requests without the engine's own hit for that very prompt: {lost[0][1]} tokens to a prompt of {lost[0][0]}")
-    out["limit"] = (m := re.search(r"reached ([1-9]\d*) times, everybody waited ([\d.]+) s", text("limit.txt"))) and m[0]
+    out["limit"] = (m := re.search(r"reached [1-9]\d* times while serving, everybody waited [\d.]+ s", text("limit.txt"))) and m[0]
     out["short"] = len(re.findall(r"K/V pool (?:short|full)", log))   # (no fault, all have the same work; but conversations are parked then, and the figures scatter)
     v = re.findall(r"VRAM free at its lowest ([\d /]+) MiB", log); free = [int(x) for x in v[-1].split("/")] if v else []
     if len(free) != 8: bad.append(f"free memory of {len(free)} cards, not eight")
