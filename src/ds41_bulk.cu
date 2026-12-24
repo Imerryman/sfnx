@@ -1033,7 +1033,7 @@ struct Bulk::Impl {
     std::vector<Hand> hand;                          // chunk c's is c's rest by their number
     std::vector<uint32_t> picks;
     std::mutex gate[2];                              // by stage
-    std::atomic<bool> reading{false};
+    std::atomic<bool> reading{false}, broken{false};   // broken: a read has failed (BulkFlow)
     std::vector<BulkStage*> all() const {
         std::vector<BulkStage*> v;
         for (const auto& s : first) v.push_back(s.get());
@@ -1085,13 +1085,17 @@ int Bulk::read(const Read& r) {
     // (beside windows one chunk at a time: the other's boundaries would not keep out of theirs)
     const int n = int(r.chunks.size()), ways = r.beside ? 1 : int(I.first.size()), hands = int(I.hand.size());
     if (!n) return 0;
-    BulkReading reading(I.reading);
+    struct Reading {
+        std::atomic<bool>& on;
+        explicit Reading(std::atomic<bool>& f) : on(f) { on = true; }
+        ~Reading() { on = false; }
+    } reading(I.reading);
     std::vector<int> at{r.pos0}, of;   // [chunk]: its first position, its rows
     for (const auto& c : r.chunks) at.push_back(at.back() + c.rows), of.push_back(c.rows);
     using Clock = std::chrono::steady_clock;
     const auto since = [](Clock::time_point t) { return std::chrono::duration<double, std::milli>(Clock::now() - t).count(); };
     const bool late = I.second->quick & 1;
-    BulkFlow flow(of, ways, hands, EG_LAYERS, late);
+    BulkFlow flow(I.broken, of, ways, hands, EG_LAYERS, late);
     BulkWork work;
     work.go_on = r.go_on, work.through = r.through;
     if (r.beside) work.beside = [&] {
@@ -1157,38 +1161,18 @@ int Bulk::read(const Read& r) {
     };
     work.second = [&](int c) { take(*I.second, 1, c); };
     const int chunks = flow.run(work);
-    // Empty streams whatever happened, of every chunk at once on every card: a failure must leave nothing running behind the caller.
-    std::vector<std::pair<int, cudaStream_t>> streams;   // on its device
-    for (auto* S : I.all()) {
-        S->before_rows = nullptr, S->rows_in_place = nullptr, S->table_rows = nullptr;
-        for (size_t c = 0; c < S->b.size(); ++c)
-            for (auto st : {S->k[c].up, S->k[c].down, S->k[c].lists, S->k[c].boundaries, S->k[c].st})
-                if (st) streams.push_back({S->b[c]->dev, st});
-    }
-    const auto drained = bulk_drain(int(streams.size()), bool(flow.failed()), std::chrono::seconds(5),   // (what is launched ahead is a layer's, a fraction of a second)
-        [&](int i) {
-            ck(cudaSetDevice(streams[size_t(i)].first), "ds41 bulk device");
-            ck(cudaStreamSynchronize(streams[size_t(i)].second), "ds41 bulk sync");
-        },
-        [&](int i) {
-            ck(cudaSetDevice(streams[size_t(i)].first), "ds41 bulk device");
-            const auto s = cudaStreamQuery(streams[size_t(i)].second);
-            if (s != cudaErrorNotReady) ck(s, "ds41 bulk sync");
-            return s == cudaSuccess;
-        });
-    if (drained.left) {
-        reading.left = true;
-        std::fprintf(stderr, "ds41 bulk: behind a failed read %d of %zu streams did not come to their end\n", drained.left, streams.size());
-    }
-    if (const auto why = flow.failed() ? flow.failed() : drained.failed) std::rethrow_exception(why);   // (what failed first)
+    if (flow.failed()) std::rethrow_exception(flow.failed());   // (no waiting: a card that has failed may never answer, and nobody has these rooms again)
     unsigned err = 0;
-    for (auto* S : I.all())
+    for (auto* S : I.all()) {   // empty streams: nothing is left running behind the caller
+        S->before_rows = nullptr, S->rows_in_place = nullptr, S->table_rows = nullptr;
         for (size_t c = 0; c < S->b.size(); ++c) {
             unsigned e = 0;
             ck(cudaSetDevice(S->b[c]->dev), "ds41 bulk device");
+            for (auto st : {S->k[c].up, S->k[c].down, S->k[c].lists, S->k[c].st}) ck(cudaStreamSynchronize(st), "ds41 bulk sync");
             ck(cudaMemcpy(&e, S->k[c].err, 4, cudaMemcpyDeviceToHost), "ds41 bulk error word");
             err |= e;
         }
+    }
     if (busy)
         for (auto* S : I.all()) {
             const int stage = S == I.second.get();

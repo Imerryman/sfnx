@@ -1249,11 +1249,12 @@ struct FlowCards {
         };
     }
     BulkFlow* flow = nullptr;
+    std::atomic<bool> broken{false};
 };
 void bulk_flow() {
     const auto expect = [](bool ok, const char* what) { ++checks; if (!ok) failed(what); };
-    const auto run = [](FlowCards& cards, std::string* why = nullptr, int no_thread = -1) {   // how many chunks; why: what failed
-        BulkFlow flow(cards.rows, cards.ways, cards.hands, 2, cards.late);
+    const auto run = [&](FlowCards& cards, std::string* why = nullptr, int no_thread = -1) {   // how many chunks; why: what failed
+        BulkFlow flow(cards.broken, cards.rows, cards.ways, cards.hands, 2, cards.late);
         cards.flow = &flow;
         if (no_thread >= 0)
             flow.thread = [no_thread](std::function<void()> f) mutable {
@@ -1264,6 +1265,9 @@ void bulk_flow() {
         if (why && flow.failed()) try { std::rethrow_exception(flow.failed()); } catch (const std::exception& e) { *why = e.what(); }
         else if (flow.failed()) ++cards.wrong;
         if (why && flow.beside_failed) *why += "beside";
+        bool refused = false;
+        try { BulkFlow next(cards.broken, cards.rows, cards.ways, cards.hands, 2, cards.late); } catch (const std::runtime_error&) { refused = true; }
+        expect(cards.broken == bool(flow.failed()) && refused == cards.broken, "a read that failed is the last one; one that was stopped, or beside which something failed, is not");
         return n;
     };
     uint32_t seed = 0;
@@ -1320,92 +1324,22 @@ void bulk_flow() {
         work.second = [&](int) { until(busy); };
         work.beside = [&] { busy = true, until(over); return false; };
         work.through = [&](int rows) { heard.push_back(rows); };
-        BulkFlow flow(std::vector<int>(size_t(n), 10), n, n + 1, 2, false);   // (all of them at once: nothing to wait for before the last is given out)
+        std::atomic<bool> broken{false};
+        BulkFlow flow(broken, std::vector<int>(size_t(n), 10), n, n + 1, 2, false);   // (all of them at once: nothing to wait for before the last is given out)
         int threads = 0;
         flow.thread = [&](std::function<void()> f) {
             const bool second = ++threads == n + 2;
             return std::thread([&over, second, f] { f(); if (second) over = true; });
         };
         expect(flow.run(work) == n && !flow.failed() && busy && heard == ends, "chunks that end together are told of one by one");
+        try { BulkFlow late(broken, {5}, 1, 2, 2, false); throw std::runtime_error("a card, behind the last chunk"); } catch (const std::runtime_error&) {}
+        expect(broken, "what fails where the cards are waited for ends it, too");
     }
     for (const auto& w : std::vector<std::pair<int, int>>{{0, 1}, {1, 1}, {2, 2}}) {
         bool refused = false;
-        try { BulkFlow bad({5}, w.first, w.second, 2, false); } catch (const std::logic_error&) { refused = true; }
+        std::atomic<bool> broken{false};
+        try { BulkFlow bad(broken, {5}, w.first, w.second, 2, false); } catch (const std::logic_error&) { refused = true; }
         expect(refused, "a bulk read without a hand to spare");
-    }
-}
-
-// Behind a read all of its streams come to their end before anybody hears of it, whoever of them fails, and one that never ends does not hold it up for ever (bulk_drain). As many
-// streams here as two chunks at once and the second stage have on two cards; one is over when it has been asked so many times, or waited for
-void bulk_drains() {
-    const auto expect = [](bool ok, const char* what) { ++checks; if (!ok) failed(what); };
-    using namespace std::chrono;
-    constexpr int STREAMS = 30, NEVER = 1 << 30;
-    struct Streams {
-        std::vector<int> takes = std::vector<int>(STREAMS, 0), asked = takes, waited = takes;
-        std::vector<char> over = std::vector<char>(STREAMS, 0), fails = over;
-        BulkDrain drain(bool before, milliseconds limit) {
-            const auto end = [this](int i) { over[size_t(i)] = 1; if (fails[size_t(i)]) throw std::runtime_error(std::to_string(i)); };
-            return bulk_drain(STREAMS, before, limit, [&](int i) { ++waited[size_t(i)], end(i); }, [&](int i) {
-                if (++asked[size_t(i)] <= takes[size_t(i)]) return false;
-                end(i);
-                return true;
-            });
-        }
-    };
-    const auto why = [](const BulkDrain& d) -> std::string {
-        if (d.failed) try { std::rethrow_exception(d.failed); } catch (const std::exception& e) { return e.what(); }
-        return "";
-    };
-    const auto all = [](const std::vector<char>& v) { return std::all_of(v.begin(), v.end(), [](char x) { return x != 0; }); };
-    {
-        Streams s;
-        const auto d = s.drain(false, milliseconds(0));
-        expect(!d.failed && !d.left && s.waited == std::vector<int>(STREAMS, 1) && s.asked == std::vector<int>(STREAMS, 0), "nothing has failed: every stream is waited for, once and without a limit");
-    }
-    for (int first = 0; first < STREAMS; ++first)
-        for (int second = first + 1; second <= STREAMS; ++second) {   // (STREAMS: only one fails)
-            Streams s;
-            for (int i = 0; i < STREAMS; ++i) s.takes[size_t(i)] = (7 * i + first) % 4;
-            s.fails[size_t(first)] = 1;
-            if (second < STREAMS) s.fails[size_t(second)] = 1, s.takes[size_t(second)] = 0;
-            const auto d = s.drain(false, seconds(20));
-            expect(all(s.over) && !d.left, "a stream that fails keeps no other from being waited for");
-            expect(why(d) == std::to_string(first), "what failed first is what one hears of");
-            bool asked = true;
-            for (int i = 0; i < STREAMS; ++i) asked = asked && s.waited[size_t(i)] == (i <= first) && s.asked[size_t(i)] == (i <= first ? 0 : s.takes[size_t(i)] + 1);
-            expect(asked, "behind a failure no stream is waited for without a limit");
-        }
-    for (const int never : {0, 1, STREAMS - 1})
-        for (const bool before : {false, true}) {   // before: the read itself has failed. A stream waits for a card that will never come
-            Streams s;
-            for (int i = 0; i < STREAMS; ++i) s.takes[size_t(i)] = i % 9;
-            s.takes[size_t(never)] = NEVER;
-            if (!before) s.fails[0] = 1, s.takes[size_t(never ? never : 1)] = NEVER, s.takes[0] = 0;
-            const auto t0 = steady_clock::now();
-            const auto d = s.drain(before, milliseconds(30));
-            const auto took = steady_clock::now() - t0;
-            expect(d.left == 1 && std::count(s.over.begin(), s.over.end(), 1) == STREAMS - 1, "one stream that never ends, and all the others are over");
-            expect(took >= milliseconds(30) && took < seconds(10), "the limit for what is left behind a failure");
-            expect(why(d) == (before ? "" : "0") && (!before || s.waited == std::vector<int>(STREAMS, 0)), "a read that has failed waits for nobody without a limit");
-        }
-    {   // The first chunk's stream fails at once while a copy of the other chunk's, on a card that is well, is still writing: it is over before the read is
-        std::atomic<bool> on{false}, over{false};
-        std::atomic<int> written{0};
-        std::thread copy([&] { for (int k = 0; k < 40; ++k) std::this_thread::sleep_for(milliseconds(1)), ++written; over = true; });
-        int then = -1;
-        std::string what;
-        try {
-            BulkReading reading(on);
-            const auto d = bulk_drain(2, false, seconds(20), [&](int i) { if (!i) throw std::runtime_error("the first"); while (!over) std::this_thread::yield(); }, [&](int i) { return !i || over; });
-            reading.left = d.left > 0;
-            if (!on) what = "off too early";
-            if (d.failed) std::rethrow_exception(d.failed);
-        } catch (const std::exception& e) { then = written, what += e.what(); }
-        copy.join();
-        expect(then == 40 && what == "the first" && !on, "nothing writes any more once a failed read is over");
-        { BulkReading reading(on); reading.left = true; }
-        expect(on, "a read whose streams were left behind is never over");
     }
 }
 
@@ -1708,7 +1642,6 @@ void test_prompt_width() {
     copy_lists();
     served_profile();
     bulk_flow();
-    bulk_drains();
     turns_lists();
     turns_windows();
     turns_tables();
