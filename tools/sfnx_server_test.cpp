@@ -163,6 +163,18 @@ int main() {
             check(pass(4000)<=4,"nor is its first of two chunks"); }
         { Fixture f; f.launch(); GenReq r; r.slot=2; r.seq=3; r.max_new=1; r.ids={11,12,13}; f.server->admit(r); f.idle(); }
         { Fixture f; f.launch(); GenReq r; r.seq=3; r.max_new=1; r.ids={11,12,13}; f.server->solo(r); f.idle(); }
+        for(bool early:{false,true}) {   // FNX_DONE_EARLY: a stream that is through is reported before the other group's window has settled, once, and its slot is taken back after that as ever
+            if(early) setenv("FNX_DONE_EARLY","1",1); Capture output; Fixture f; unsetenv("FNX_DONE_EARLY");
+            const auto ends=[&] { const std::string said=output.read(); int n=0; for(size_t at=0;(at=said.find("BDONE 0 ",at))!=std::string::npos;++at) ++n; return n; };
+            f.server->slots[0].max_new=2; f.server->slots[1].max_new=1<<30; f.launch();
+            int settled=0, told=-1; bool kept=false;
+            f.engine.after_settle=[&] { if(++settled==2) { told=ends(); kept=f.server->slots[0].decoding; } };   // (as the other group's has settled)
+            f.server->decode_step(); f.idle(); f.engine.after_settle=nullptr;
+            check(settled>=2 && kept,"a slot was given back with a window on its way");
+            check(told==(early ? 1 : 0),early ? "the end waited for the other group's window" : "the end was told early, though it is off");
+            check(ends()==1 && !f.server->slots[0].decoding,"one end, and the slot taken back");
+            auto& sl=f.server->slots[0]; sl.decoding=true; sl.produced=1; f.launch(); f.server->decode_step(); f.idle();   // the next one in it
+            check(ends()==2 && !sl.decoding,"the next stream in that slot has an end as well"); }
         for(int held:{0,2}) for(float temperature:{0.f,1.f}) {   // a read that leaves the prompt's tail: its rows in the first window, all kept, then the draft layer's
             Fixture f; f.server->slots[2].sess->held=held; f.engine.histories[2]={}; GenReq r; r.slot=2; r.seq=3; r.max_new=9; r.ids={11,12,13,14}; r.s.temperature=temperature; f.server->admit(r);
             const std::vector<int> rows=held ? std::vector<int>{12,13,14} : std::vector<int>{};
