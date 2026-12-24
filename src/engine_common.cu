@@ -991,6 +991,9 @@ std::vector<std::vector<std::pair<float, int>>> Engine::top_tokens(int T, const 
 
 std::vector<int> Engine::verify(const std::vector<int>& tokens) {
     if (staged()) return stage_finish(stage_launch(SW_VERIFY, {}, {}, tokens));   // pipeline stages (engine_stages.cu)
+#if FNX_DS41
+    fault_check();   // (before the experts move or anything goes to a card)
+#endif
     const int T = (int) tokens.size();
     if (!pending_.empty() || !rows_pending_.lanes.empty()) throw std::runtime_error("verify: the last window is not committed");
     if (T < 1 || T > MAXT) throw std::runtime_error("window: 1..MAXT tokens");
@@ -1143,6 +1146,9 @@ std::vector<int> Engine::verify(const std::vector<int>& tokens) {
 std::vector<int> Engine::step(const std::vector<int>& lanes, const std::vector<int>& tokens) {
     if (rec_on()) rec_line("S " + rec_ints(lanes) + " " + rec_ints(tokens));
     if (staged()) return stage_finish(stage_launch(SW_STEP, lanes, {}, tokens));   // pipeline stages (engine_stages.cu)
+#if FNX_DS41
+    fault_check();   // (before the experts move or anything goes to a card)
+#endif
     const int T = (int) lanes.size();
     if (T < 1 || T > MAXT || (int) tokens.size() != T) throw std::runtime_error("step: 1..MAXT lanes, a token each");
     if (!pending_.empty() || !rows_pending_.lanes.empty()) throw std::runtime_error("step: the current lane's window is not committed");
@@ -1361,6 +1367,7 @@ std::vector<int> Engine::verify_rows(const std::vector<int>& lanes, const std::v
         return stage_finish(w);
     }
 #if FNX_DS41
+    fault_check();   // (before the experts move or anything goes to a card)
     using Timing = ds41::VerifyTiming;
     const auto submit_begin = verify_timing_ ? Timing::Clock::now() : Timing::Clock::time_point{};
 #endif

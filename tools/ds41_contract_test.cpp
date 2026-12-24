@@ -2735,6 +2735,36 @@ void test_window_option() {
     }
     clear();
 }
+// Once a card has flagged an error nothing more goes to the cards (Engine::fault_), whoever asks and however many stages there are: every function of an Engine that launches a window asks fault_check before it
+// moves an expert, writes to a card or launches. Read in the sources, since an Engine needs cards.
+void test_faulted_engine() {
+    const std::set<std::string> others = {"stage_pieces", "draft_rows"};   // (for the one stage_launch has asked; the other this model refuses)
+    std::set<std::string> seen;
+    for (const char* file : {"engine_common.cu", "engine_stages.cu"}) {
+        std::ifstream in(std::string(FNX_DIR) + "/src/" + file);
+        std::string line, name, body;
+        while (std::getline(in, line)) {
+            std::smatch m;
+            if (static const std::regex head(R"(^[A-Za-z].*\bEngine::(\w+)\(.*)"); name.empty() && std::regex_match(line, m, head) && line.find(';') == std::string::npos) name = m[1], body.clear();
+            if (name.empty()) continue;
+            body += line + "\n";
+            const auto braces = [&](char c) { return std::count(line.begin(), line.end(), c); };
+            if (line != "}" && !(body.find('\n') + 1 == body.size() && braces('{') && braces('{') == braces('}'))) continue;   // (the function goes on; some are one line)
+            const size_t launch = body.find("cudaGraphLaunch(");
+            if (launch != std::string::npos || name == "stage_launch") {
+                ++checks, seen.insert(name);
+                size_t first = std::min(launch, body.size());
+                for (const char* goes : {"arena_churn()", "cudaMemcpyAsync(", "capture(", "sched_->"}) first = std::min(first, body.find(goes));
+                const size_t asks = body.find("fault_check()");
+                if (!others.count(name) && (asks == std::string::npos || asks > first)) failed(std::string(file) + ": Engine::" + name + " sends to the cards without asking fault_check first");
+            }
+            name.clear();
+        }
+    }
+    const std::set<std::string> want = {"verify", "step", "verify_rows", "stage_launch", "stage_pieces", "draft_rows"};
+    ++checks;
+    if (seen != want) { std::string s; for (const auto& n : seen) s += " " + n; failed("the functions that launch are others than this test knows:" + s); }
+}
 // what a run that scores a text is asked for: whole numbers or nothing ("wide" as atoi reads it, 0, is every width by turns)
 void test_score_args() {
     const auto rows = [](const char* s) { try { return score_rows(s, 16); } catch (const std::runtime_error&) { return -1; } };
@@ -2779,6 +2809,7 @@ int main() {
         test_admission_progress();
         test_admit_overlap();
         test_window_option();
+        test_faulted_engine();
         if (fnx::NCARD == 8) test_eight(us, me, ds);
         else test_device_staging(fnx::NCARD == 4 ? p4 : p6, us);
         test_draft_placement(p6, us, plan(us, &me, nullptr, two));
