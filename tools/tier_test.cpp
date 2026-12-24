@@ -1,14 +1,14 @@
 // The expert tier on the CPU alone (src/expert_tier.hpp, src/tier_dev.hpp, with the CPU pool of src/cpu_pool.hpp):
-//   placement   Maya's Q4 layout (three TP2 groups: layers 0-15, 16-27, 28-39 with 2420, 1017 and 972 VRAM slots, one
-//               spare a layer) on the Q4 pack's profile (data/expert-routes-ds41.bin): her predicted static coverage,
-//               0.892 over the 40 layers (MAYA-OFFLOAD App. B's 0.89) and each group's; App. B's top-k rows from both
-//               profiles; per byte with unequal experts; smoothing; ties; a budget that fits nothing
+//   placement   DeepSeek's start (data/expert-routes-ds41.bin; where it comes from: data/ds41-start/README.md): the
+//               file is whole and the one that was judged; the share its layers' first 5 .. 75% of experts have, and
+//               what our stages hold of it on six cards and on eight, against figures worked out from the file apart
+//               from this code; per byte with unequal experts; smoothing; ties; a budget that fits nothing
 //   admission   the rule's cases: a lone cold pick never evicts, hysteresis, one swap a layer in flight, the cap, the
 //               rotation, the decay, finish and cancel
 //   replay      DeepSeek-shaped traffic (40 layers x 384 experts, 6 picks a row, windows of 6 rows), swaps landing a
-//               window apart as the engine's two flips do: placement from Maya's seed profile
-//               (data/expert-routes-ds41-seed.bin) with Q4's slots and traffic from the Q4 pack's profile (admission's
-//               gain); traffic from the placement's own profile (no loss); traffic whose hot set moves halfway through
+//               window apart as the engine's two flips do, on six cards' stages with traffic from the start's scores:
+//               a placement that takes a quarter of the experts for their neighbours (admission's gain); the start
+//               itself (no loss); traffic whose hot set moves halfway through
 //   mailbox     the cards' side (src/tier_dev.hpp, the publish and wait kernels' own functions, through FakeCard)
 //               against the real pool and service at Nano's expert shape (768 -> 4096 -> 768, relu(16 tanh(x/16))^2),
 //               two arena parts: windows' picks into entries (against a plain grouping: one entry a distinct cold expert
@@ -35,6 +35,7 @@
 #include <deque>
 #include <map>
 #include <memory>
+#include <numeric>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -63,9 +64,9 @@ void fail(const std::string& m) {
 }
 void ok(const std::string& m) { std::printf("ok: %s\n", m.c_str()); }
 void check(bool c, const std::string& m) { c ? ok(m) : fail(m); }
-std::string f3(double x) {
+std::string f4(double x) {
     char b[32];
-    std::snprintf(b, sizeof b, "%.3f", x);
+    std::snprintf(b, sizeof b, "%.4f", x);
     return b;
 }
 std::string f1(double x) {
@@ -96,8 +97,9 @@ struct Rng {
     int below(int n) { return (int) (u32() % (uint32_t) n); }
 };
 
-// ---------------------------------------------------------------- DeepSeek's profiles (40 layers x 384 experts)
+// ---------------------------------------------------------------- DeepSeek's start (40 layers x 384 experts)
 constexpr int DS_NL = 40, DS_NE = 384, DS_K = 6;
+const char* const START = FNX_DIR "/data/expert-routes-ds41.bin";
 using Counts = std::vector<std::vector<double>>;   // [layer][expert]
 
 Counts decode_counts(const std::string& path) {
@@ -105,6 +107,17 @@ Counts decode_counts(const std::string& path) {
     Counts c((size_t) DS_NL, std::vector<double>((size_t) DS_NE));
     for (int l = 0; l < DS_NL; ++l)
         for (int e = 0; e < DS_NE; ++e) c[(size_t) l][(size_t) e] = p[(size_t) l * DS_NE + e];
+    return c;
+}
+
+// The start's scores as traffic. What a layer's scores lack of 2^31 lies on its first expert (data/ds41-start), which is
+// picked about as often as the second.
+Counts as_traffic(Counts c) {
+    for (std::vector<double>& x : c) {
+        const auto first = std::max_element(x.begin(), x.end());
+        *first = 0;
+        *first = *std::max_element(x.begin(), x.end());
+    }
     return c;
 }
 
@@ -117,75 +130,71 @@ double topk_cover(const std::vector<double>& c, double frac) {
     return t > 0 ? kk / t : 0;
 }
 
-// Maya's Q4 layout (MAYA-OFFLOAD section 2): TP2 groups of layers with their VRAM slots, one a layer kept spare
-struct Group {
-    int l0, l1, slots;
+// Our stages: layers, and the experts their cards held in loads of 23 December 2026
+struct Stage {
+    int l0, l1, experts;
 };
-const Group Q4_GROUPS[3] = {{0, 16, 2420}, {16, 28, 1017}, {28, 40, 972}};
+using Stages = std::vector<Stage>;
+const Stages SIX = {{0, 27, 3856}, {27, 40, 1335}}, EIGHT = {{0, 20, 4351}, {20, 40, 3937}};
 
-// placement of whole layers' experts by group (every DeepSeek expert the same bytes: the budget counts statics)
-std::vector<std::vector<char>> place_groups(const Counts& c, double* group_cover = nullptr) {
-    std::vector<std::vector<char>> keep((size_t) DS_NL);
-    for (int g = 0; g < 3; ++g) {
-        const Group& G = Q4_GROUPS[g];
+// placement by stage (every DeepSeek expert the same bytes: the budget counts experts)
+std::vector<std::vector<char>> place_stages(const Counts& c, const Stages& stages) {
+    std::vector<std::vector<char>> keep;
+    for (const Stage& S : stages) {
         std::vector<tier::PlaceLayer> L;
-        for (int l = G.l0; l < G.l1; ++l) L.push_back({1.0, c[(size_t) l]});
-        const auto k = tier::place(L, (double) (G.slots - (G.l1 - G.l0)));
-        double cov = 0;
-        for (int l = G.l0; l < G.l1; ++l) {
-            keep[(size_t) l] = k[(size_t) (l - G.l0)];
-            cov += tier::coverage(c[(size_t) l], keep[(size_t) l]);
-        }
-        if (group_cover) group_cover[g] = cov / (G.l1 - G.l0);
+        for (int l = S.l0; l < S.l1; ++l) L.push_back({1.0, c[(size_t) l]});
+        for (std::vector<char>& k : tier::place(L, S.experts)) keep.push_back(std::move(k));
     }
     return keep;
 }
 
 void test_placement() {
-    const Counts q4 = decode_counts(FNX_DIR "/data/expert-routes-ds41.bin");
-    const Counts seed = decode_counts(FNX_DIR "/data/expert-routes-ds41-seed.bin");
-    {   // App. B: mean over layers of the share the top 5 .. 75% of a layer's experts take
-        const double fr[7] = {0.05, 0.10, 0.20, 0.27, 0.37, 0.50, 0.75};
-        const double want_seed[7] = {0.77, 0.85, 0.92, 0.94, 0.96, 0.98, 0.997}, want_q4[7] = {0.66, 0.75, 0.84, 0.88, 0.92, 0.96, 0.99};
-        for (int which = 0; which < 2; ++which) {
-            const Counts& c = which ? seed : q4;
-            const double* want = which ? want_seed : want_q4;
-            std::string got;
-            bool good = true;
-            for (int i = 0; i < 7; ++i) {
-                double m = 0;
-                for (int l = 0; l < DS_NL; ++l) m += topk_cover(c[(size_t) l], fr[i]);
-                m /= DS_NL;
-                got += " " + f3(m);
-                good = good && std::fabs(m - want[i]) <= (want[i] > 0.99 && which ? 0.0006 : 0.006);
-            }
-            check(good, std::string("App. B's top-k coverage of the ") + (which ? "seed" : "Q4 pack's") + " profile:" + got);
-        }
+    {   // damaged, or another file: that one needs its own figures here
+        const std::vector<uint32_t> p = tier::read_profile(START, DS_NL, DS_NE);
+        uint64_t sum = 0xcbf29ce484222325ull;   // FNV-1a over the file's bytes
+        for (uint32_t x : p)
+            for (int i = 0; i < 32; i += 8) sum = (sum ^ (x >> i & 255)) * 0x100000001b3ull;
+        int whole = 0;
+        for (int l = 0; l < DS_NL; ++l)
+            whole += std::accumulate(p.begin() + l * DS_NE, p.begin() + (l + 1) * DS_NE, (uint64_t) 0) == 1ull << 31;
+        check(whole == DS_NL, "the start's scores add up to 2^31 in " + std::to_string(whole) + " of 40 layers");
+        check(sum == 0x69837ff0725f41daull, "the start is the file that was judged, byte for byte");
     }
-    {   // Maya's prediction: 0.911 / 0.868 / 0.889 by group, 0.892 over the layers (her greedy, printed to 3 places)
-        double gc[3];
-        const auto keep = place_groups(q4, gc);
-        const double want[3] = {0.911, 0.868, 0.889};
-        double all = 0;
-        bool counts_ok = true;
-        for (int g = 0; g < 3; ++g) {
-            const Group& G = Q4_GROUPS[g];
-            long n = 0;
-            for (int l = G.l0; l < G.l1; ++l) n += std::count(keep[(size_t) l].begin(), keep[(size_t) l].end(), 1);
-            counts_ok = counts_ok && n == G.slots - (G.l1 - G.l0);
-            all += gc[g] * (G.l1 - G.l0);
+    const Counts start = decode_counts(START), traffic = as_traffic(start);
+    auto near = [](double x, double want) { return std::fabs(x - want) <= 0.00006; };
+    {   // mean over layers of the share the top 5 .. 75% of a layer's experts take
+        const double fr[7] = {0.05, 0.10, 0.20, 0.27, 0.37, 0.50, 0.75};
+        const double want[7] = {0.3874, 0.5403, 0.7262, 0.8089, 0.8876, 0.9496, 0.9939};
+        std::string got;
+        bool good = true;
+        for (int i = 0; i < 7; ++i) {
+            double m = 0;
+            for (const std::vector<double>& x : traffic) m += topk_cover(x, fr[i]) / DS_NL;
+            got += " " + f4(m);
+            good = good && near(m, want[i]);
         }
-        all /= DS_NL;
-        check(counts_ok, "placement fills each group's statics exactly (2404, 1005, 960)");
-        bool good = std::fabs(all - 0.892) <= 0.0006;
-        for (int g = 0; g < 3; ++g) good = good && std::fabs(gc[g] - want[g]) <= 0.0006;
-        check(good, "Maya's predicted static coverage on the Q4 profile: groups " + f3(gc[0]) + " " + f3(gc[1]) + " " + f3(gc[2]) +
-                        " (Maya 0.911 0.868 0.889), " + f3(all) + " over the 40 layers (Maya 0.892; App. B 0.89)");
-        // the same placement evaluated on the profile it was not made from: what admission has to make up
-        double cross = 0;
-        const auto ks = place_groups(seed);
-        for (int l = 0; l < DS_NL; ++l) cross += tier::coverage(q4[(size_t) l], ks[(size_t) l]);
-        std::printf("   placement from the seed profile covers %s of the Q4 profile's picks (statically)\n", f3(cross / DS_NL).c_str());
+        check(good, "top-k coverage of the start's scores:" + got);
+    }
+    for (const bool eight : {false, true}) {   // what the stages hold
+        const Stages& stages = eight ? EIGHT : SIX;
+        const double want[2][2] = {{0.8811, 0.8421}, {0.9612, 0.9680}};
+        const auto keep = place_stages(start, stages);
+        std::string got;
+        bool good = true, full = true;
+        for (size_t s = 0; s < stages.size(); ++s) {
+            double cov = 0;
+            long n = 0;
+            for (int l = stages[s].l0; l < stages[s].l1; ++l) {
+                cov += tier::coverage(traffic[(size_t) l], keep[(size_t) l]) / (stages[s].l1 - stages[s].l0);
+                n += std::count(keep[(size_t) l].begin(), keep[(size_t) l].end(), 1);
+            }
+            got += " " + f4(cov);
+            good = good && near(cov, want[eight][s]);
+            full = full && n == stages[s].experts;
+        }
+        const std::string cards = eight ? "eight cards" : "six cards";
+        check(full, cards + ": every stage holds as many experts as it has room for");
+        check(good, cards + ": the stages hold" + got + " of the start's scores");
     }
     {   // per byte: A's experts cost 2, B's 1; no smoothing
         std::vector<tier::PlaceLayer> L = {{2.0, {8, 4, 2, 1, 1}}, {1.0, {4, 4, 4, 2, 1}}};
@@ -351,12 +360,15 @@ ReplayOut replay(const std::vector<std::vector<char>>& place0, const std::vector
 }
 
 void test_replay() {
-    const Counts q4 = decode_counts(FNX_DIR "/data/expert-routes-ds41.bin");
-    const Counts seed = decode_counts(FNX_DIR "/data/expert-routes-ds41-seed.bin");
-    Counts moved = q4;   // the Q4 profile with every layer's experts renumbered: the same skew, another hot set
-    for (int l = 0; l < DS_NL; ++l)
-        for (int e = 0; e < DS_NE; ++e) moved[(size_t) l][(size_t) ((e + 192 + 37 * l) % DS_NE)] = q4[(size_t) l][(size_t) e];
-    const Dist dq4(q4), dmoved(moved);
+    const Counts start = decode_counts(START), traffic = as_traffic(start);
+    // moved: every layer's experts renumbered, the same skew with another hot set. mistaken: two of eight experts have
+    // each other's scores
+    Counts moved = traffic, mistaken = start;
+    for (int l = 0; l < DS_NL; ++l) {
+        for (int e = 0; e < DS_NE; ++e) moved[(size_t) l][(size_t) ((e + 192 + 37 * l) % DS_NE)] = traffic[(size_t) l][(size_t) e];
+        for (int e = 0; e < DS_NE; e += 8) std::swap(mistaken[(size_t) l][(size_t) e], mistaken[(size_t) l][(size_t) e + 1]);
+    }
+    const Dist ours(traffic), dmoved(moved);
     const int W = 12000, ROWS = 6;
     const tier::HeatOpts o;
     const auto t0 = std::chrono::steady_clock::now();
@@ -364,16 +376,16 @@ void test_replay() {
         std::printf("   %s: hit static %s%% -> with admission %s%% (second half %s%% -> %s%%), %llu swaps\n", what, f1(100 * r.stat_all).c_str(),
                     f1(100 * r.adm_all).c_str(), f1(100 * r.stat_late).c_str(), f1(100 * r.adm_late).c_str(), (unsigned long long) r.swaps);
     };
-    const ReplayOut a = replay(place_groups(seed), {&dq4}, W, W, ROWS, o, 1);
-    line("placed by the seed profile, Q4 traffic", a);
-    check(a.adm_late - a.stat_late >= 0.01, "admission's gain: placement from Maya's seed profile under the Q4 pack's traffic, +" +
+    const ReplayOut a = replay(place_stages(mistaken, SIX), {&ours}, W, W, ROWS, o, 1);
+    line("a quarter of the experts mistaken for their neighbours", a);
+    check(a.adm_late - a.stat_late >= 0.01, "admission's gain: a quarter of the experts mistaken for their neighbours, +" +
                                                 f1(100 * (a.adm_late - a.stat_late)) + " points of hit rate (second half, " + std::to_string(W) +
                                                 " windows of 6 rows)");
-    const ReplayOut b = replay(place_groups(q4), {&dq4}, W, W, ROWS, o, 2);
-    line("placed by the Q4 profile, Q4 traffic", b);
+    const ReplayOut b = replay(place_stages(start, SIX), {&ours}, W, W, ROWS, o, 2);
+    line("placed by the start, its own traffic", b);
     check(b.adm_late - b.stat_late >= -0.003, "no loss on the placement's own traffic: " + f1(100 * (b.adm_late - b.stat_late)) + " points");
-    const ReplayOut c = replay(place_groups(q4), {&dq4, &dmoved}, W / 2, W, ROWS, o, 3);
-    line("placed by the Q4 profile, the hot set moved halfway", c);
+    const ReplayOut c = replay(place_stages(start, SIX), {&ours, &dmoved}, W / 2, W, ROWS, o, 3);
+    line("placed by the start, the hot set moved halfway", c);
     check(c.adm_late - c.stat_late >= 0.10, "after the hot set moves, admission recovers " + f1(100 * (c.adm_late - c.stat_late)) +
                                                 " points over the static placement");
     // not a check: Maya's margin swaps often on traffic that does not change (each swap a copy over PCIe); a stricter
@@ -381,10 +393,10 @@ void test_replay() {
     tier::HeatOpts strict;
     strict.margin = 2.0;
     strict.plus = 4.0;
-    const ReplayOut a2 = replay(place_groups(seed), {&dq4}, W, W, ROWS, strict, 1);
-    line("margin 2 + 4: placed by the seed profile, Q4 traffic", a2);
-    const ReplayOut b2 = replay(place_groups(q4), {&dq4}, W, W, ROWS, strict, 2);
-    line("margin 2 + 4: placed by the Q4 profile, Q4 traffic", b2);
+    const ReplayOut a2 = replay(place_stages(mistaken, SIX), {&ours}, W, W, ROWS, strict, 1);
+    line("margin 2 + 4: a quarter of the experts mistaken for their neighbours", a2);
+    const ReplayOut b2 = replay(place_stages(start, SIX), {&ours}, W, W, ROWS, strict, 2);
+    line("margin 2 + 4: placed by the start, its own traffic", b2);
     std::printf("   (replays took %.1f s)\n", std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
 }
 

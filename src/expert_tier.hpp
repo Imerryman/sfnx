@@ -1,6 +1,6 @@
 // The expert tier's policy on the host, for any model whose routed experts outnumber VRAM (Nano now, DeepSeek next):
 // which experts VRAM holds at load (placement), and which cold expert to swap in between windows (heat admission).
-// Plain functions and state, no CUDA: tools/tier_test.cpp holds them to Maya's predicted coverage and replays traffic
+// Plain functions and state, no CUDA: tools/tier_test.cpp holds them to figures worked out apart and replays traffic
 // through them; src/nano_tier.cu drives them for the engine.
 //
 // Placement (the idea of Maya's place_experts per-byte queue, src/ds4/ds4_model.cu:8584 and ds4_place.hpp at f8cbd3e,

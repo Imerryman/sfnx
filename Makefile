@@ -357,9 +357,9 @@ bin/cpu_pool_bench: tools/cpu_pool_bench.cpp $(CPU_POOL_DEP)
 # ---- end ds41 (WP3)
 # ---- ds41 (WP6): the expert tier. Its policy (src/expert_tier.*: placement by route share per byte, heat admission) and
 # the cards' side of the mailbox (src/tier_dev.hpp, the kernels' own functions), tested on the CPU with the pool and
-# Maya's profiles (data/expert-routes-ds41*.bin); Nano's engine links them with the pool (src/nano_tier.cu, FNX_CPU_POOL=1)
+# DeepSeek's start (data/expert-routes-ds41.bin); Nano's engine links them with the pool (src/nano_tier.cu, FNX_CPU_POOL=1)
 TIER_DEP := src/expert_tier.cpp src/expert_tier.hpp src/tier_dev.hpp src/env.hpp
-bin/tier_test: tools/tier_test.cpp tools/ref_tokens.hpp $(TIER_DEP) $(CPU_POOL_DEP) data/expert-routes-ds41.bin data/expert-routes-ds41-seed.bin
+bin/tier_test: tools/tier_test.cpp tools/ref_tokens.hpp $(TIER_DEP) $(CPU_POOL_DEP) data/expert-routes-ds41.bin
 	mkdir -p bin && g++-14 $(CPU_POOL_FLAGS) -DFNX_DIR='"$(CURDIR)"' -o $@ tools/tier_test.cpp src/expert_tier.cpp src/cpu_pool.cpp src/numa_arena.cpp
 # the engine's objects of the pool and the policy: g++ with the pool's own flags (its AVX2 kernels, no contraction)
 build/cpu_pool.o: src/cpu_pool.cpp $(CPU_POOL_DEP) $(STAMPS)
