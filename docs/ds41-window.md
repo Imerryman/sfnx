@@ -86,11 +86,12 @@ What each of them gives was measured one by one in a lab's build, one run each (
 | `FNX_DS41_WEIGHTS_ONCE` | weights are loaded as what nobody reads twice, so that the L2 gives them up first and keeps the kernels' code; needs the two above, `_ROUTER16` and `_SMALL_CODE` | a window 0.3, 0.2, 0.1 ms |
 | `FNX_DS41_LEAN_ATTENTION` | the attention's tiles in less code, its inputs all at once; needs `_MERGE` | a window 0.0, 0.2, 0.3 ms |
 
-## Kernels in another shape, for a lab
+## Kernels in another shape
 
 From a review by Astra 6.3 (2026-12-24), each with the bits of the kernel it stands in for and a setting of its own: `src/ds41_tries.hpp`. Off, a launch takes the kernel that it always took, with the same
 machine code (but for `k_norms`, whose registers nvcc deals out otherwise as soon as there is more beside it). The first two are in a window's
-launches: a server refuses them until they have run in one of its sets, like the window's own settings (`src/ds41_sets.hpp`); `FNX_DS41_WINDOW_FAST=2` takes them.
+launches: a server takes them only both together, with `_WINDOW_FAST=1`, the six above, `_ASK_NARROW`, `_ONE_FENCE` and `_H_INSIDE`, the set they have run in, and that set only with them
+(`src/ds41_sets.hpp`). `FNX_DS41_WINDOW_FAST=2` takes others, for a lab.
 
 The kernels alone, on V100s on 2026-12-24, every byte the same; us over all launches of a check through the 40 layers, behind 96 KB of other code and 14 MB of other reads:
 
@@ -109,10 +110,10 @@ In the engine, on eight cards on 2026-12-24, off / on / on / off on one load:
 
 `bin/ds41_tries_attn_test` compares every byte with today's kernels (`check`) and times both by turns (`time`); one card, no model.
 
-## A lab's: gate, up and h in one launch
+## Gate, up and h in one launch
 
 `FNX_DS41_H_INSIDE=1` takes a launch out of every layer's routed experts. A block sums 32 rows of gate and the 32 of up that go with them, and makes h's 32 values of them in its shared
-memory (`src/ds41_guh.cuh`). The same bits. It needs `_SUM_HALVES`, and only `FNX_DS41_WINDOW_FAST=2` takes it. A layer's routed experts on one V100, slices of 832 columns, with
+memory (`src/ds41_guh.cuh`). The same bits. It needs `_SUM_HALVES`, and a server takes it only in the set named above. A layer's routed experts on one V100, slices of 832 columns, with
 `_SUM_HALVES` and `_WEIGHTS_ONCE`, 2026-12-24:
 
 | Rows of a window | 1 | 2 | 3 | 4 | 6 | 8 | 12 | 16 |

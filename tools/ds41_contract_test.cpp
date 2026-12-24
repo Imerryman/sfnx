@@ -2775,9 +2775,9 @@ void test_window_option() {
     unsigned every = 0;
     for (const auto& w : WINDOW_SWITCHES) every |= w.bit;
     ++checks;
-    if (every != (WIN_ALL | WIN_MORE | WIN_ASK | WIN_LAB) || __builtin_popcount(WIN_ALL) + __builtin_popcount(WIN_MORE) + __builtin_popcount(WIN_ASK) + __builtin_popcount(WIN_LAB) != __builtin_popcount(every) ||
+    if (every != (WIN_WHOLE | WIN_LAB) || __builtin_popcount(WIN_ALL) + __builtin_popcount(WIN_MORE) + __builtin_popcount(WIN_ASK) + __builtin_popcount(WIN_H_INSIDE) + __builtin_popcount(WIN_LAB) != __builtin_popcount(every) ||
         int(std::size(WINDOW_SWITCHES)) != __builtin_popcount(every))
-        failed("window option: the switches, WIN_ALL, WIN_MORE, WIN_ASK and WIN_LAB");
+        failed("window option: the switches, WIN_ALL, WIN_MORE, WIN_ASK, WIN_H_INSIDE and WIN_LAB");
     for (const auto& w : WINDOW_SWITCHES)
         if (w.bit & WIN_LAB) {   // (none of them has run in a server, not even over all the others)
             ++checks;
@@ -2815,6 +2815,13 @@ void test_window_option() {
             else untried(each(on, "0")), untried(each(on, "1"));
             expect(each(on, "2"), says(on) + " lab");
         }
+    // h inside gate's and up's launch: it has run in a server over all the others, and only so
+    for (const unsigned under : {unsigned(WIN_SUM_HALVES), unsigned(WIN_ALL), unsigned(WIN_ALL | WIN_MORE), unsigned(WIN_ALL | WIN_MORE | WIN_ASK_NARROW), unsigned(WIN_ALL | WIN_MORE | WIN_ONE_FENCE), unsigned(WIN_ALL | WIN_MORE | WIN_ASK)}) {
+        const unsigned on = under | WIN_H_INSIDE;
+        if (on == WIN_WHOLE) expect(each(on, "0"), says(on)), expect(each(on, "1"), says(on)), ++in;
+        else untried(each(on, "0")), untried(each(on, "1"));
+        expect(each(on, "2"), says(on) + " lab");
+    }
     ++checks;
     if (in != int(std::size(WINDOW_TRIED)) || broken + lab != int(sets.size())) failed("window option: " + std::to_string(in) + " sets let in, " + std::to_string(broken) + " that cannot work, " + std::to_string(lab) + " for a lab");
     // all of them have run together: the one switch turns them on, and takes what is left out. What has not is refused by its names
@@ -3192,8 +3199,9 @@ void test_settings_meet() {
     const unsigned both = TRY_GRID_CARRY | TRY_QUERY_ONCE, reads = TRY_TILE_BY_KEY | TRY_SHORT_JOBS;
     expect(fits(both | reads, WIN_MERGE, true) && fits(TRY_GRID_CARRY, 0, true) && !fits(TRY_QUERY_ONCE, WIN_ALL ^ WIN_MERGE, true), "a lab's windows");
     for (const unsigned on : WINDOW_TRIED) {
-        expect(fits(0, on, false) && fits(reads, on, false), "a server's reads beside " + window_names(on));
-        for (const unsigned some : {unsigned(TRY_GRID_CARRY), unsigned(TRY_QUERY_ONCE), both}) expect(!fits(some, on, false), "a server's windows beside " + window_names(on));
+        const unsigned ran = on == WIN_WHOLE ? both : 0u;   // both, in the one set they have run in, and there not without them
+        for (const unsigned some : {0u, unsigned(TRY_GRID_CARRY), unsigned(TRY_QUERY_ONCE), both})
+            for (const unsigned more : {0u, reads}) expect(fits(some | more, on, false) == (some == ran), "a server's kernels " + std::to_string(some | more) + " beside " + window_names(on));
     }
 }
 

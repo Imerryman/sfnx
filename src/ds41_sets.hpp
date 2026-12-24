@@ -41,6 +41,7 @@ inline void settings_meet() {
 constexpr unsigned TRY_WINDOW = TRY_GRID_CARRY | TRY_QUERY_ONCE;
 inline void tries_fit(unsigned tries, const WindowOption& o) {
     if ((tries & TRY_QUERY_ONCE) && !o.has(WIN_MERGE)) throw std::runtime_error("FNX_DS41_QUERY_ONCE=1 needs FNX_DS41_MERGE=1 (FNX_DS41_WINDOW_FAST=1 has it)");
-    if (!o.lab && (tries & TRY_WINDOW)) throw std::runtime_error("FNX_DS41_GRID_CARRY, FNX_DS41_QUERY_ONCE: a lab's (FNX_DS41_WINDOW_FAST=2)");
+    if (!o.lab && (tries & TRY_WINDOW) != (o.on == WIN_WHOLE ? TRY_WINDOW : 0))
+        throw std::runtime_error("FNX_DS41_GRID_CARRY and FNX_DS41_QUERY_ONCE have run with " + window_names(WIN_WHOLE) + ", all of them, and that set only with both (FNX_DS41_WINDOW_FAST=2 takes others, for a lab)");
 }
 }  // namespace fnx::ds41
