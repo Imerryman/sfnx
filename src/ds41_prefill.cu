@@ -117,10 +117,24 @@ Engine::Engine(Model& m,int max_ctx,int lanes):m_(m),max_ctx_(max_ctx){
     if(staged())stage_capture_rows();
     for(auto* b:cb_){ck(cudaSetDevice(b->dev),"ds41 device");ck(cudaDeviceSynchronize(),"ds41 init sync");}
 }
+// Where a lab has the tags begin again (FNX_DS41_RING_TAGS): is an old turn left in anything that this card's kernels are given? Asked of those, not of the list that was cleared
+static void turns_gone(const CardBuf& b){
+    const auto look=[](const ds41::Turns& t,int sets,const char* whose){
+        if(!t.in)return;
+        std::vector<unsigned long long> words(size_t(sets)*ds41::TURN_PEERS);
+        ck(cudaMemcpy(words.data(),t.in,words.size()*8,cudaMemcpyDeviceToHost),"ds41 turns");
+        for(const auto w:words)if(w)throw std::runtime_error(std::string("ds41: an old turn of ")+whose+" is left where the tags begin again");
+    };
+    look(b.ring.turns,2,"the ring");look(b.share.turns,ds41::SHARE_WITNESSES,"the shared boundaries");look(b.picks.turns,1,"the picks");for(const auto& t:b.engram)look(t.share.turns,1,"the Engram rows");
+}
 void Engine::clear_rings(){
     stage_drain();
     for(auto* b:cb_){ck(cudaSetDevice(b->dev),"ds41 device");ck(cudaDeviceSynchronize(),"ds41 clear sync");}
-    for(auto* b:cb_){ck(cudaSetDevice(b->dev),"ds41 device");ds41::ring_clear(b->ring);}
+    for(auto* b:cb_){
+        ck(cudaSetDevice(b->dev),"ds41 device");ds41::ring_clear(b->ring);
+        for(const auto& [words,sets]:b->turn_words)if(words!=b->ring.turns.in){ds41::Turns t;t.in=words;ds41::turns_clear(t,sets);}   // (they say the tag, too; ring_clear has seen to its own)
+        if(tag_end_!=TAG_END)turns_gone(*b);
+    }
 }
 void Engine::tags_room(unsigned n){if(tag_max_+n+1>=tag_end_){clear_rings();ds41::pool_restart(*m_.ds41_rt);tag_max_=1;++ring_restarts;}}
 void Engine::pf_clear_ring(int){}
@@ -161,7 +175,8 @@ void Engine::ensure_pages_of(int lane,int n){
     while(int(L.pages.size())<want){L.pages.push_back(free_pages_.back());free_pages_.pop_back();}
     if(L.pages.size()>had)for(auto* b:cb_)ds41_lane_pages(*b,lane,L.pages,had);
 }
-std::vector<int> Engine::graph_key(const std::vector<int>& lanes)const{return lanes;}
+std::vector<int> Engine::graph_key(const std::vector<int>& lanes)const{return ds41::window_graph_key(lanes,cb_[0]->win);}
+std::vector<int> Engine::rows_key(int slot)const{return ds41::rows_graph_key(slot,cb_[0]->win);}
 void Engine::enqueue(int T,bool dumps){
     ds41_layers(cb_,T,false,0,dumps?std::function<void(int,const float*,int)>([&](int l,const float* p,int n){dump_dev("residual",l,p,T,n,stage(layer_stage(l)).c0);}):std::function<void(int,const float*,int)>{},staged()?&links_:nullptr,cap_slot_);
 }

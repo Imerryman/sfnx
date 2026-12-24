@@ -113,7 +113,9 @@ struct Input {
             }
             if (line.compare(0, 6, "BGONE ") == 0) {
                 long who = 0;
-                if (std::sscanf(line.c_str(), "BGONE %d %ld", &slot, &who) == 2 && slot >= 0 && slot < MAX_SLOTS && who > 0) owed[slot].compare_exchange_strong(who, 0);
+                int end = 0;
+                if (std::sscanf(line.c_str(), "BGONE %d %ld%n", &slot, &who, &end) == 2 && end == (int) line.size() && slot >= 0 && slot < MAX_SLOTS && who > 0)
+                    owed[slot].compare_exchange_strong(who, 0);
                 else std::fprintf(stderr, "sfnx: '%s': want a slot (0..%d) and a request's number: nobody has gone\n", line.c_str(), MAX_SLOTS - 1);
                 continue;
             }

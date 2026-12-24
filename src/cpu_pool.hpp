@@ -5,8 +5,8 @@
 // once for every row, the sFNX engine's batched decode carried to the CPU. MbService serves a stage's mailbox
 // (src/cpu_mailbox.hpp) with it.
 //
-// The jobs of a batch, a part (each claimed one at a time by a 64-bit ticket, as Maya's ds4_pool.hpp, MIT):
-//   1. the window rows' q8_1 scales and sums (one job a row), plus the part's counters;
+// The jobs of a batch, a part, begun in this order, each done by one thread:
+//   1. the window rows made ready (one job a row), plus the part's counters;
 //   2. gate / up: an entry's FF block (or half / quarter of it, gu_split), both matrices, the activation, and the
 //      block's int8 h once its rows are all done;
 //   3. down: an entry's band of output rows over the part's blocks, once the entry's gate / up jobs are done (flow:
@@ -143,29 +143,22 @@ public:
 private:
     struct Part;
     struct Plan;
+    struct Dispatch;
     const NumaArena& a_;
     PoolOpts o_;
     std::vector<std::unique_ptr<Part>> part_;
     std::unique_ptr<Plan> plan_;
+    std::unique_ptr<Dispatch> dispatch_;
     Last last_;
-    uint32_t gen_ = 0;
-    std::atomic<bool> quit_{false};
     std::atomic<bool> busy_{false};   // run() in progress
     std::mutex turn_;
     std::atomic<int> waiting_{0};     // of those who go first
     std::atomic<uint64_t> busy_ns_{0};
     std::atomic<bool> svc_claimed_{false};   // an MbService owns this pool
-    // The last guesses. A worker late for one finds its number gone from here or from the tickets, and takes nothing.
-    struct Warm {
-        std::atomic<uint32_t> gen{0};
-        std::atomic<int> layer{0}, n{0}, slot[WARM_MAX] = {};
-    };
-    Warm warm_[8];
-    uint32_t warm_gen_ = 0;
     std::atomic<uint64_t> warmed_{0};
-    void warm_work(int p, uint32_t guess, uint32_t seen);
-    void worker(int p, int cpu);
-    void work(int p, uint32_t gen);
+    void start_workers();
+    void stop_workers() noexcept;
+    void run_jobs(const int* jobs);
     void job(int p, int j);
     void job_prep(int p, int t);
     void job_gu(int p, int ei, int b, int hh);
@@ -225,7 +218,8 @@ public:
     // published after the last sweep is never answered, and its card waits out its limit
     void stop();
     // answers every published, unanswered request with seq ^ MB_ABORT and `err` (the engine's own failure path); the
-    // thread keeps serving new ones
+    // thread keeps serving new ones: a request published after this was called is none of them, however late the thread
+    // gets to it
     void abort_pending(uint32_t err);
     void wake();   // ends a nap at once (the engine calls it as a request starts after an idle spell)
     // tests: hold the thread before its next poll, and let it go (a held service is a card's timeout)
@@ -262,6 +256,7 @@ private:
     std::vector<Box> box_;
     SvcOpts o_;
     std::vector<std::vector<uint32_t>> seen_;   // [box][slot]: the last request answered
+    std::vector<std::vector<uint32_t>> abort_at_;   // [box][slot], under mu_: the request that was there as abort_pending was called
     std::thread th_;
     std::atomic<bool> quit_{false}, hold_{false};
     std::atomic<int> abort_req_{0};
@@ -282,7 +277,8 @@ private:
     void loop();
     bool serve(int bi, int s, uint32_t seq);
     void answer_abort(int bi, int s, uint32_t seq, uint32_t err);
-    int abort_all(uint32_t err);   // the requests it answered
+    bool given_up(int bi, int s, uint32_t seq) const;   // by an abort_pending that the thread has not seen to yet
+    int abort_all(uint32_t err, const std::vector<std::vector<uint32_t>>* only = nullptr);   // only: these; the requests it answered
 };
 
 // ---------------------------------------------------------------- the kernels alone, for tools/cpu_pool_test.cpp
@@ -291,8 +287,8 @@ namespace kern {
 void packed_scales(const uint8_t* src, float* out);                                 // eight E8M0 scale bytes
 void exp(const float* x, float* y, int n);                                          // n a multiple of 8
 void act(Act a, float lim, const float* g, const float* u, float* h, int n);        // n a multiple of 8
-void quant32(const float* h, int8_t* q, float* d, int32_t* c);                      // one h block
-void prep_row(const uint8_t* q81, int kb, float* d, int32_t* c);                    // one q8_1 row's scales, -12 x sums
+void quant32(const float* h, int8_t* q, float* d);                                  // one h block
+void prep_row(const uint8_t* q81, int kb, float* d);                                // one q8_1 row's scales
 }  // namespace kern
 
 }  // namespace fnx::cpu

@@ -18,6 +18,8 @@ lands off by default until the GPU checks pass ([docs/verification.md](verificat
 | `serve/sfnx-6card.json` | six cards as two processes (`stage`, below): layers 0 to 35 on `"gpu": [0, 1, 2, 3]` (`make FNX_MODEL=fnx FNX_NCARD=4 bin/sfnx`), the rest, the head and the draft layer on 4 and 5 (`make FNX_MODEL=fnx FNX_NCARD=2 bin/sfnx_stage`, copied to `bin/sfnx_stage_f2`); no vision, a 24 GiB conversation cache, port 8095. For 2 x 32 + 2 x 16 GB V100s and 2 x 16 GB ones on the other socket (`stage.cpus` is its cores), measured with [bench/six](../bench/six/README.md) |
 | `serve/sfnx-8card.json` | eight cards as two equal stages of four, a socket each: layers 0 to 25 on cards 0 to 3, the rest, the head and the draft layer on 4 to 7 (`make FNX_MODEL=fnx FNX_NCARD=4 bin/sfnx bin/sfnx_stage`, the second copied to `bin/sfnx_stage_f4`) and `FNX_DRAFT_LANES=1`, else as the six cards'. For 2 x 32 + 2 x 16 GB V100s on both sockets; not run yet (its last stage's program has, on six cards) |
 | `serve/sfnx-27b.json` | Qwen3.8-27B (dense) Q8_0, for an engine built with `make FNX_MODEL=27b` ([Model](#model)): 262,144 context, 6 lanes, f16 K/V, its own draft layer (`--mtp nextn`), `--spec 4`, vision on card 2 with 2.5 GiB a card kept from the K/V pool for it (`FNX_KV_RESERVE_MIB`), port 8096. `models` must point at the folder holding `Q8_0/Qwen3.8-27B-Q8_0.gguf` and its `mmproj-F16.gguf` |
+| `serve/sfnx-ds41.json` | DeepSeek V4.1 Flash 1214 (UD-Q4_K_XL) on six cards (`make FNX_MODEL=ds41 FNX_NCARD=6`): layers 0 to 26 on cards 0 to 3, the rest on 4 and 5, the drafter on card 0 |
+| `serve/sfnx-ds41-8card.json` | DeepSeek V4.1 Flash 1214 (UD-Q4_K_XL) on eight cards, for an engine built with `make FNX_MODEL=ds41 FNX_NCARD=8`: two stages of four, layers 0 to 19 and 20 to 39, a socket each, the drafter on the second stage's first card; 262,144 context, 6 lanes, a 6 GiB conversation cache, port 8097. For 2 x 32 + 2 x 16 GB V100s on both sockets, the 32 GB cards first in each half of `"gpu"` (nvidia-smi's numbers, so with the box's cards 6 and 7 come before 4 and 5); the engine gets their UUIDs (`gpu_uuids`, below). The cards keep 983,040 tokens of all conversations together; what happens past that is in [docs/ds41-speed.md](ds41-speed.md#what-a-server-is-safe-for). A read with 256 tokens or more to go shares the cards with whoever writes (`FNX_DS41_BULK_BESIDE_FROM`) |
 | `serve/sfnx.service.in` | the systemd unit's template: `make install` fills in the checkout (`@ROOT@`), the config (`@CONFIG@`: `serve/sfnx.json`, or `make install CONFIG=path`) and whoever runs it (`@USER@`, `@GROUP@`) and writes `/etc/systemd/system/sfnx.service`. It overrides the config's port with `--port 8080` |
 | `serve/run.sh [CONFIG]` | the same as a transient unit on the config's own port (8095 for `sfnx.json`), with `LimitMEMLOCK` raised |
 
@@ -25,6 +27,9 @@ Every path in these configs is relative to the checkout — `cwd` is `.`, the en
 `serve/sfnx.log` — so a second worktree serves from its own tree. The GGUFs come through a `models` link in the
 checkout, pointing at the model's folder (its quants' folders, `Q8_0/` and the others, and its `mmproj-F16.gguf`):
 one model a checkout, the one it was built for.
+
+DeepSeek's two profiles, `serve/sfnx-ds41.json` and `serve/sfnx-ds41-8card.json`, are the exception. Each names three things by absolute paths of the machine they were written on, and those have
+to be changed anywhere else: the model's first shard (`--native` in `args`), the two files with the Engram tables (`FNX_DS41_ENGRAM` in `env`) and the drafter (`FNX_DSPARK` in `env`).
 
 **Your own config.** Keep it outside the checkout (`/etc/sfnx/sfnx.json` or `~/sfnx.json`, any path the service's
 user can read), starting from a copy of `serve/sfnx.json`: its relative paths still resolve against the checkout,
@@ -41,11 +46,16 @@ Engine arguments in the JSON: `--native` (the model's first shard), `--mtp` (the
 (lanes), `--conversation-cache-mib`, `--vision`.
 
 The front end reads these keys and stops at start on any other, naming it: `exe`, `args`, `cwd`, `env`, `lib_dirs`,
-`log`, `gpu` (the cards, as `CUDA_VISIBLE_DEVICES`), `parallel`, `engine_silence_s`, `vision`, `stage`, `tokenizer`,
+`log`, `gpu` (the cards, as `CUDA_VISIBLE_DEVICES`), `gpu_uuids`, `parallel`, `engine_silence_s`, `vision`, `stage`, `tokenizer`,
 `model_name`, `host`, `port`, `api_key`, `allowed_hosts`, `api_monitor`, `sampling`, `reasoning_effort`,
 `reasoning_budget_tokens`, `reasoning_close_retry`, `answer_room`, `fit_max_tokens`, `repeat_stop_tokens`,
 `anthropic_thinking`, `keep_past_reasoning`, `giveway_new_tokens`, `giveway_times`, `giveway_patience_s`, `capture`. The `vision` section takes `exe`, `cpu_exe`, `mmproj`, `model`, `gpu`, `threads`, `max_tokens`,
 `min_tokens`, `cuda_device`, and needs `--vision` in `args`. Unknown `sampling` keys stop the start too.
+
+`gpu_uuids: true` (default off): the engine gets the cards of `gpu` by their UUIDs, which the front end asks nvidia-smi for at the start, and not by number. DeepSeek's
+engine for eight cards takes nothing but eight full UUIDs, in its order: a number can come to mean another board. With `stage`, `true` is refused, for the two
+processes get their cards by number; `false` is allowed there. Without `gpu` in the config any engine has
+`CUDA_VISIBLE_DEVICES` as the environment gives it, so whoever starts the server can name the cards there instead.
 
 `giveway_new_tokens: true` (default off): a long prompt read gives way to a waiting request (#656) by the tokens each
 would read, not their prompts' lengths: the waiter's prompt less the longest start of it the engine holds (a
@@ -352,7 +362,7 @@ its contract's programs and tests, and refuses every other program by name.
   / `_DECAY_ROWS` (the rule: in when heat > 1.25 x out's + 1, heat x 0.9 every 256 rows), `FNX_TIER_COPY_IDLE=1` (swap
   copies only between windows). The `sfnx: slot N: cpu tier: ...` line after each request gives the hit rate, the calls
   to the pool and the CPU-exposed ms a window by block. `data/expert-routes-ds41.bin` is ds41's profile in the same
-  format (Maya's Q4 pack profile after our Aider run; `-seed`: Maya's seed profile).
+  format, made of our own recordings (`data/ds41-start/README.md`).
 
 ## Engine settings
 
@@ -400,7 +410,7 @@ The ones that change results or are worth knowing. The rest are kernel-level tun
 | `FNX_PF_STAGE_MIB=N` | each of the two VRAM stages that hold a layer's experts not in a slot while the layer before computes (default 384) |
 | `FNX_PF_STAGE_ROWS=N` | reads shorter than this take the experts in place instead of staging them (default 2,048). The last of two processes goes by each pass's rows and not the whole prompt's; it matters only with experts of its own in RAM |
 | `FNX_READ_DECODE_SHARE=S` | 0 to 0.5 (default 0): while a long prompt is read, the lanes that decode get about this share of the time: windows after each prompt pass (`FNX_PF_PASS` chunks) but the last, at least one; the read takes longer by about as much. After the last pass, and with 0 after every pass, one window a chunk |
-| `FNX_READ_TAIL=N` | (not DeepSeek; with `FNX_PROMPT_CHECKPOINT=1` and a conversation cache the tail is read all the same, for the state behind it) the last N tokens of a prompt at most (0 to 15; default 0) go in its first window, before its last token, when they would be a prompt pass of their own: a chat turn's end past the checkpoint at its last message (the assistant's opening, 3 to 9 tokens) |
+| `FNX_READ_TAIL=N` | (not DeepSeek; with `FNX_PROMPT_CHECKPOINT=1` the tail is read all the same, for the state behind it, where the request uses the conversation cache: one is set, and the request does not say `strata_checkpoint: false`) the last N tokens of a prompt at most (0 to 15; default 0) go in its first window, before its last token, when they would be a prompt pass of their own: a chat turn's end past the checkpoint at its last message (the assistant's opening, 3 to 9 tokens) |
 
 **Sums between the cards**
 
@@ -530,6 +540,10 @@ DeepSeek's CPU tier (`src/ds41_tier.cu`) is enabled with `FNX_CPU_POOL=1` and
 `FNX_DS41_COLD=pool` (or with the latter unset). `FNX_DS41_COLD=copy` always selects
 the copy fallback. The loader ranks residency from `data/expert-routes-ds41.bin`
 (`FNX_EXPERT_ROUTES` overrides that path), using smoothed decode share per byte.
+Most of what it ranks first stays in VRAM until the next load: only the last `FNX_DS41_ADAPT_BACKED` residents of a layer
+(32) may leave. So the file has to know the kinds of text the engine is used for. A kind that is missing from its
+recordings has many more cold experts a window than it needs to: code 30% more on six cards and 44% on eight, an agent's
+replies 43 and 71%, prose 8 and 14% (replayed; `data/ds41-start/README.md`, which also says how to add a kind).
 Cold experts fill one NUMA arena from the read-only GGUF; its default parts are
 all allowed CPU/memory nodes, or `FNX_CPU_POOL_NODES=0,1`. All stage mailboxes use
 one service and one pool. `FNX_CPU_POOL_WAIT_MS` defaults to 2000 (range 1–2000).
@@ -563,6 +577,8 @@ and `FNX_SHARED_CHECKPOINT=1` (`docs/ds41-speed.md`).
 
 See [DS41 CPU service timing](ds41-cpu-service.md) for the optional
 `FNX_DS41_CPU_TRACE_CALLS` mailbox trace.
+
+The card time of a decode window: `FNX_DS41_WINDOW_FAST`, the eight settings it turns on and which of them run together, [ds41-window.md](ds41-window.md).
 
 For the optional DeepSeek block draft, see [DS41 DSpark placement](ds41-opt-dspark-placement.md) for `FNX_DSPARK`, `FNX_DSPARK_DEVICE` and the six-card memory budget.
 

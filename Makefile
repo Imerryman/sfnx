@@ -171,6 +171,31 @@ DS41_GOALS += bin/ds41_mxs_test
 bin/ds41_mxs_test: build/tool_ds41_mxs_test.o build/ds41_kernels.o build/ds41_model.o build/gguf.o
 	@mkdir -p bin
 	$(NVCC) $(NVFLAGS) -o $@ $^
+# a stage's boundaries, sums and router by its cards together against each card's own, bit for bit, and the times (two or four cards of one socket; no model file)
+DS41_BIN += bin/ds41_share_test
+DS41_GOALS += bin/ds41_share_test
+bin/ds41_share_test: build/tool_ds41_share_test.o build/ds41_kernels.o build/ds41_model.o build/gguf.o
+	@mkdir -p bin
+	$(NVCC) $(NVFLAGS) -o $@ $^
+# the indexer's scores and picks by a stage's cards together against one card's own, and the times (two or four cards of one socket; no model file)
+DS41_BIN += bin/ds41_pick_share_test
+DS41_GOALS += bin/ds41_pick_share_test
+bin/ds41_pick_share_test: build/tool_ds41_pick_share_test.o build/ds41_attn.o build/ds41_model.o build/gguf.o
+	@mkdir -p bin
+	$(NVCC) $(NVFLAGS) -o $@ $^
+# a layer's merged small kernels and the shared Engram projection against what they stand for, bit for bit, and the times (no model file)
+DS41_BIN += bin/ds41_merge_test
+DS41_GOALS += bin/ds41_merge_test
+bin/ds41_merge_test: build/tool_ds41_merge_test.o build/ds41_attn.o build/ds41_kernels.o build/ds41_model.o build/gguf.o
+	@mkdir -p bin
+	$(NVCC) $(NVFLAGS) -o $@ $^
+
+# what a kernel costs for coming after others (prints; no model file)
+DS41_GOALS += bin/ds41_code_test
+bin/ds41_code_test: build/tool_ds41_code_test.o build/ds41_attn.o build/ds41_kernels.o build/ds41_model.o build/gguf.o
+	@mkdir -p bin
+	$(NVCC) $(NVFLAGS) -o $@ $^
+bin/ds41_contract_test: src/ds41_window_option.hpp tools/score_args.hpp   # (which of these settings run together; what a scoring run is asked for: checks without a card)
 # the bulk read's kernels against sums on the host, the CPU arena's experts among them (one card, no model file)
 DS41_BIN += bin/ds41_bulk_test
 DS41_GOALS += bin/ds41_bulk_test
@@ -234,6 +259,8 @@ $(if $(NVCC_VERSION),,$(if $(wildcard $(NVCC)),$(warning nvcc at $(NVCC) gave no
     $(warning no nvcc at $(NVCC) (CUDA=$(CUDA)): only the CPU tests can build)))
 $(call stamp,build/cuda,$(NVCC_ID))
 STAMPS := build/ncard build/arch build/cuda build/model
+
+
 
 bin/gguf_test: tools/gguf_test.cpp src/gguf.cpp src/gguf.hpp src/rope_gguf.hpp build/model
 	mkdir -p bin && g++-14 -O2 -std=c++17 $(MODEL_DEFS) -o $@ tools/gguf_test.cpp src/gguf.cpp
@@ -361,9 +388,9 @@ bin/cpu_pool_bench: tools/cpu_pool_bench.cpp $(CPU_POOL_DEP)
 # ---- end ds41 (WP3)
 # ---- ds41 (WP6): the expert tier. Its policy (src/expert_tier.*: placement by route share per byte, heat admission) and
 # the cards' side of the mailbox (src/tier_dev.hpp, the kernels' own functions), tested on the CPU with the pool and
-# Maya's profiles (data/expert-routes-ds41*.bin); Nano's engine links them with the pool (src/nano_tier.cu, FNX_CPU_POOL=1)
+# DeepSeek's start (data/expert-routes-ds41.bin); Nano's engine links them with the pool (src/nano_tier.cu, FNX_CPU_POOL=1)
 TIER_DEP := src/expert_tier.cpp src/expert_tier.hpp src/tier_dev.hpp src/env.hpp
-bin/tier_test: tools/tier_test.cpp tools/ref_tokens.hpp $(TIER_DEP) $(CPU_POOL_DEP) data/expert-routes-ds41.bin data/expert-routes-ds41-seed.bin
+bin/tier_test: tools/tier_test.cpp tools/ref_tokens.hpp $(TIER_DEP) $(CPU_POOL_DEP) data/expert-routes-ds41.bin
 	mkdir -p bin && g++-14 $(CPU_POOL_FLAGS) -DFNX_DIR='"$(CURDIR)"' -o $@ tools/tier_test.cpp src/expert_tier.cpp src/cpu_pool.cpp src/numa_arena.cpp
 # the engine's objects of the pool and the policy: g++ with the pool's own flags (its AVX2 kernels, no contraction)
 build/cpu_pool.o: src/cpu_pool.cpp $(CPU_POOL_DEP) $(STAMPS)
