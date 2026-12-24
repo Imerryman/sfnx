@@ -134,9 +134,12 @@ void tile_bytes(cudaStream_t st) {
             }
     fnx::ds41::set_tries(0);
 }
-void grid_bytes(cudaStream_t st) {
+template <class F> void carry_both(F run) {
     using namespace fnx::ds41;
-    const auto both = [&](auto run) { set_tries(0), run(0), set_tries(TRY_GRID_CARRY), run(1), set_tries(0); };
+    set_tries(0), run(0), set_tries(TRY_GRID_CARRY), run(1), set_tries(0);
+}
+void grid_bytes(cudaStream_t st) {
+    const auto both = [&](auto run) { carry_both(run); };
     for (int again = 0; again < 12; ++again) {
         const int T = 16, n = 16384;
         const auto v = groups(size_t(T) * n, again % 2);
@@ -146,6 +149,9 @@ void grid_bytes(cudaStream_t st) {
             same(a, b, "round, grid " + std::to_string(int(g)) + ", draw " + std::to_string(again));
         }
     }
+}
+void row_bytes(cudaStream_t st) {
+    const auto both = [&](auto run) { carry_both(run); };
     const Buf<float> ones(std::vector<float>(1280, 1.f)), sinks(normals(HEADS));
     for (int again = 0; again < 6; ++again)
         for (const int T : {1, 2, 5, 8, 12, 16}) {
@@ -191,12 +197,18 @@ void grid_bytes(cudaStream_t st) {
                 aq0.zero(), aq1.zero(), ad0.zero(), ad1.zero();
             }
         }
-    // scores of queries as projected, and the picks among them, ties too
+}
+// scores of queries as projected, over all keys and over candidates, and the picks among them, ties too: by the carry, or (once) from queries that are made once, by either way. Every buffer is cleared
+// before a kernel writes to it: what one leaves alone, the other has to leave alone too
+void score_bytes(cudaStream_t st, bool once) {
+    using namespace fnx::ds41;
     Caches c(true);
     const int ids = STRIDE / 4;
-    std::vector<int> entries(size_t(ROWS) * ids, -1), counts(ROWS, ids), seen(ROWS);
-    Buf<int> E(entries.size()), N(counts), S(ROWS), p0(size_t(ROWS) * 512), p1(p0.n);
+    std::vector<int> entries(size_t(ROWS) * ids, -1), seen(ROWS);
+    Buf<int> E(entries.size()), N(std::vector<int>(ROWS, ids)), S(ROWS), p0(size_t(ROWS) * 512), p1(p0.n);
     Buf<float> s0(size_t(ROWS) * STRIDE), s1(s0.n);
+    Buf<int4> room(size_t(ROWS) * da::INDEX_QUERY_BYTES / 16);
+    size_t kept = 0, scored = 0;
     for (int again = 0; again < 6; ++again)
         for (const int T : {1, 4, 12, 16})
             for (const int pos : {0, 300, 9000, 40000}) {
@@ -207,26 +219,27 @@ void grid_bytes(cudaStream_t st) {
                     for (int j = 0, id = 0; j < ids; ++j, id += 1 + int(rng() % 4)) entries[size_t(t) * ids + j] = j % 11 == 3 ? -1 : id;
                 }
                 E.put(entries), S.put(seen);
-                Buf<float> iq(groups(size_t(ROWS) * 4096, false)), iw(normals(size_t(ROWS) * 32));
-                const std::string at = " from " + std::to_string(pos) + " at T=" + std::to_string(T) + ", draw " + std::to_string(again);
-                both([&](int i) { da::index_scores_raw(iq.p, iw.p, c.rows.p, ratio, nullptr, nullptr, i ? s1.p : s0.p, STRIDE, T, st), da::top(i ? s1.p : s0.p, nullptr, S.p, STRIDE, 512, i ? p1.p : p0.p, T, st); });
-                same(s0, s1, "scores" + at), same(p0, p1, "picks" + at);
-                both([&](int i) { da::index_scores_raw(iq.p, iw.p, c.rows.p, ratio, E.p, N.p, i ? s1.p : s0.p, ids, T, st), da::top(i ? s1.p : s0.p, E.p, N.p, ids, 512, i ? p1.p : p0.p, T, st); });
-                Buf<int4> room(size_t(ROWS) * da::INDEX_QUERY_BYTES / 16);
-                Buf<float> s2(s0.n);
-                for (const unsigned way : {0u, unsigned(TRY_GRID_CARRY)}) {   // the queries made once, either way
-                    const int* e[] = {nullptr, E.p};
-                    for (int among = 0; among < 2; ++among) {
-                        const int stride = among ? ids : STRIDE;
-                        s0.zero(), s2.zero();
-                        da::index_scores_raw(iq.p, iw.p, c.rows.p, ratio, e[among], among ? N.p : nullptr, s0.p, stride, T, st);
-                        set_tries(way), da::index_query(iq.p, c.rows.p, room.p, T, st), da::index_scores_raw(reinterpret_cast<const float*>(room.p), iw.p, c.rows.p, ratio, e[among], among ? N.p : nullptr, s2.p, stride, T, st, true), set_tries(0);
-                        same(s0, s2, "scores from queries made once" + at);
+                Buf<float> iq(again < 2 ? uneven(size_t(ROWS) * 4096) : groups(size_t(ROWS) * 4096, false)), iw(normals(size_t(ROWS) * 32));
+                const auto run = [&](unsigned way, bool made, bool among, Buf<float>& s, Buf<int>& p) {
+                    const int stride = among ? ids : STRIDE;
+                    s.zero(), p.zero(), set_tries(way);
+                    if (made) da::index_query(iq.p, c.rows.p, room.p, T, st);
+                    da::index_scores_raw(made ? reinterpret_cast<const float*>(room.p) : iq.p, iw.p, c.rows.p, ratio, among ? E.p : nullptr, among ? N.p : nullptr, s.p, stride, T, st, made);
+                    set_tries(0), da::top(s.p, among ? E.p : nullptr, among ? N.p : S.p, stride, 512, p.p, T, st);
+                };
+                for (const bool among : {false, true}) {
+                    const std::string at = std::string(among ? " of candidates" : "") + " from " + std::to_string(pos) + " at T=" + std::to_string(T) + ", draw " + std::to_string(again);
+                    run(0, false, among, s0, p0);
+                    for (const unsigned way : {0u, unsigned(TRY_GRID_CARRY)}) {
+                        if (!once && !way) continue;
+                        run(way, once, among, s1, p1);
+                        same(s0, s1, "scores" + at), same(p0, p1, "picks" + at);
                     }
+                    if (again < 2) for (const float x : s0.get()) kept += x != 0.f && std::isfinite(x), scored += x != 0.f;
                 }
-                both([&](int i) { da::index_scores_raw(iq.p, iw.p, c.rows.p, ratio, E.p, N.p, i ? s1.p : s0.p, ids, T, st); });
-                same(s0, s1, "scores of candidates" + at), same(p0, p1, "picks among them" + at);
             }
+    std::printf("  scores that are finite and not zero, in the draws with ordinary queries: %zu (%zu with those that see nothing)\n", kept, scored);
+    if (kept < 1000000) throw std::runtime_error("next to no scores to compare: this part shows nothing");
 }
 void times(cudaStream_t st) {
     using namespace fnx::ds41;
@@ -272,7 +285,7 @@ void times(cudaStream_t st) {
     for (const int T : {1, 2, 4, 8, 12}) {
         c.at(5000, T), picks.put(some_picks(5000, T, 1, false));
         tiles<true, true, false>(q, c, 1, picks, part, T, st);
-        Pair all, once_all, once_carry;   // (four source layers with an index key each)
+        Pair all, once_all, once_carry, two;   // (four source layers with an index key each)
         all.add(carry("norms and the window's store", T, [&] { norms(T, 0); }), 36);
         all.add(carry("  ... of a source layer", T, [&] { norms(T, 1); }), 4);
         all.add(carry("an index key's row", T, [&] { da::key_rows(key.p, ones.p, c.rows.p, 1, T, 1e-5f, st); }), 4);
@@ -282,6 +295,7 @@ void times(cudaStream_t st) {
                 else da::k_attn_out<true><<<dim3(T, HEADS), 512, 0, st>>>(part.p, sinks.p, c.rows.p, HEADS, splits, true, aq.p, ad.p);
             }), splits == 2 ? 2 : 38);
         // a card's quarter of the keys that 144,000 rows leave: 18,000 where two rows make a key, 36,000 where each does, and 4,096 of the candidates' 16,384
+        const Pair rest = all;   // (all but the scores)
         for (const int n : {4096, 18000, 36000}) {
             const int times = n == 4096 ? 4 : n == 18000 ? 3 : 1;   // (the lists of 24, 28, 32 and 36; the keys of 2, 8 and 14; layer 20's)
             c.at(n - T, T);
@@ -295,8 +309,10 @@ void times(cudaStream_t st) {
                     set_tries(0);
                 });
             };
+            two.add(once("  both against today", 0, TRY_GRID_CARRY), times);
             once_all.add(once("  QUERY_ONCE against today", 0, 0), times), once_carry.add(once("  QUERY_ONCE behind GRID_CARRY", TRY_GRID_CARRY, TRY_GRID_CARRY), times);
         }
+        two.add(rest, 1), a_check("BOTH", T, two);
         a_check("GRID_CARRY", T, all), a_check("QUERY_ONCE", T, once_all), a_check("  after CARRY", T, once_carry);
     }
 }
@@ -306,6 +322,8 @@ int main(int argc, char** argv) {
         const std::string what = argc > 1 ? argv[1] : "check";
         if (argc > 2 || (what != "check" && what != "time")) throw std::runtime_error("usage: ds41_tries_attn_test [check|time]");
         da::init(), da::set_fast(true), da::set_mma(true), da::set_pick(true);
+        ck(cudaFuncSetAttribute((da::k_attn_tiles<true, true, false, true>), cudaFuncAttributeMaxDynamicSharedMemorySize, int(da::BA_SMEM)));
+        ck(cudaFuncSetAttribute((da::k_attn_tiles<true, true, true, true>), cudaFuncAttributeMaxDynamicSharedMemorySize, int(da::BA_SMEM)));   // (a window's tiles by key: no engine has them)
         cudaStream_t st;
         ck(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking));
         Parts part;
@@ -313,6 +331,9 @@ int main(int argc, char** argv) {
             part("every exponent", [&] { every(st); });
             part("tiles by key", [&] { tile_bytes(st); });
             part("grids by a carry", [&] { grid_bytes(st); });
+            part("grids by a carry: rows and outputs", [&] { row_bytes(st); });
+            part("grids by a carry: scores", [&] { score_bytes(st, false); });
+            part("queries made once: scores", [&] { score_bytes(st, true); });
         } else part("times", [&] { times(st); });
         ck(cudaStreamDestroy(st));
         std::printf("ds41_tries_attn_test %s: %s\n", what.c_str(), part.failed ? "FAILED" : "PASS");

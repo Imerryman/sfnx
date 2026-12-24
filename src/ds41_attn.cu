@@ -578,8 +578,6 @@ void init() {
     ck(cudaFuncSetAttribute((k_attn_tiles<true, true>), cudaFuncAttributeMaxDynamicSharedMemorySize, int(BA_SMEM)));
     ck(cudaFuncSetAttribute((k_attn_tiles<true, true, true>), cudaFuncAttributeMaxDynamicSharedMemorySize, int(BA_SMEM)));
     ck(cudaFuncSetAttribute((k_attn_tiles<false, false, false, true>), cudaFuncAttributeMaxDynamicSharedMemorySize, int(BA_SMEM)));
-    ck(cudaFuncSetAttribute((k_attn_tiles<true, true, false, true>), cudaFuncAttributeMaxDynamicSharedMemorySize, int(BA_SMEM)));
-    ck(cudaFuncSetAttribute((k_attn_tiles<true, true, true, true>), cudaFuncAttributeMaxDynamicSharedMemorySize, int(BA_SMEM)));
     initialized[d].store(true, std::memory_order_release);
 }
 void linear(const float* x, const float* w, float* y, int in, int out, int T, cudaStream_t s) {
@@ -838,10 +836,8 @@ void attention_rows(float* q, const float* sink, const Row* r, int slots, int ra
     need(slots >= 256 && ratio >= 0 && ratio <= 2 && (!ratio || sel) && q && sink && r && part && tq && td, "ds41 attention_rows storage/ratio");
     const int w = af_window(0), splits = w + (ratio ? AF_PICKS : 0), heads = groups * 8;
     const dim3 blocks(T, heads / BA_HEADS, splits);
-    const bool by_key = ds41::tried(ds41::TRY_TILE_BY_KEY), carry = ds41::tried(ds41::TRY_GRID_CARRY);
-    if (heads % BA_HEADS == 0 && lean && by_key) k_attn_tiles<true, true, true, true><<<blocks, BA_THREADS, BA_SMEM, s>>>(q, r, slots, ratio, sel, nullptr, part, heads, w);
-    else if (heads % BA_HEADS == 0 && by_key) k_attn_tiles<true, true, false, true><<<blocks, BA_THREADS, BA_SMEM, s>>>(q, r, slots, ratio, sel, nullptr, part, heads, w);
-    else if (heads % BA_HEADS == 0 && lean) k_attn_tiles<true, true, true><<<blocks, BA_THREADS, BA_SMEM, s>>>(q, r, slots, ratio, sel, nullptr, part, heads, w);
+    const bool carry = ds41::tried(ds41::TRY_GRID_CARRY);
+    if (heads % BA_HEADS == 0 && lean) k_attn_tiles<true, true, true><<<blocks, BA_THREADS, BA_SMEM, s>>>(q, r, slots, ratio, sel, nullptr, part, heads, w);
     else if (heads % BA_HEADS == 0) k_attn_tiles<true, true><<<blocks, BA_THREADS, BA_SMEM, s>>>(q, r, slots, ratio, sel, nullptr, part, heads, w);
     else {   // an odd group of eight heads: the tiles take sixteen
         rope(q, r, HD, heads, T, ratio != 0, false, s);

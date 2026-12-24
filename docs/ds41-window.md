@@ -93,7 +93,7 @@ with the same machine code (but for `k_norms`, whose registers nvcc deals out ot
 
 | Setting | What it does | Where |
 |---|---|---|
-| `FNX_DS41_TILE_BY_KEY` | the attention's tile of keys is filled by lanes that lie key by key. Today eight neighbours store into one of shared memory's eight groups of banks, 32 turns for a store of 4 | every layer's attention, a read's too |
+| `FNX_DS41_TILE_BY_KEY` | the attention's tile of keys is filled by lanes that lie key by key. Today eight neighbours store into one of shared memory's eight groups of banks, 32 turns for a store of 4 | a bulk read's attention |
 | `FNX_DS41_GRID_CARRY` | a scale's exponent from the largest value's bits by one addition, for a division and `ilogbf`; index queries go straight from their codes to int8 | the fp8 and fp4 grids |
 | `FNX_DS41_QUERY_ONCE` | an index query is turned, rounded and packed by one launch, not again by every block of 256 keys | the eight index sources; needs `_MERGE` |
 | `FNX_DS41_NORM_PLANE` | the 80 parts of a boundary's z^2 side by side for the read, not 104 bytes apart; 320 bytes a row more of scratch | boundaries of more than two rows |

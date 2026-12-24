@@ -1,6 +1,7 @@
 // Settings of a lab's: kernels in another shape, one by one, each with the bits of the one it stands in for (tools/ds41_tries_test.cu). Off, and a launch takes the kernel that it always took,
 // whose code is what it was. Process-wide like ds41_attn::set_fast, read where an Engine is made (ds41_prefill.cu); a graph keeps the kernels that it was recorded with.
-//   FNX_DS41_TILE_BY_KEY    the lanes that fill the attention's tile of keys dealt out key by key: neighbours store to eight groups of banks, not to one (ds41_attn_mma.cuh)
+//   FNX_DS41_TILE_BY_KEY    a bulk read's attention alone: the lanes that fill its tile of keys dealt out key by key, so neighbours store to eight groups of banks, not to one (ds41_attn_mma.cuh).
+//                           A window's tiles got no shorter by it (2026-12-24)
 //   FNX_DS41_GRID_CARRY     a power-of-two scale from the largest value's own bits by one addition, where a division and ilogbf stand (ds41_attn_fast.cuh)
 //   FNX_DS41_QUERY_ONCE     an index query turned, rounded and packed by one launch for all the blocks that score keys with it, not by each of them again (ds41_attn_fast.cuh)
 //   FNX_DS41_NORM_PLANE     a boundary's 80 parts of z^2 side by side for the read, not 104 bytes apart (ds41_kernels.cu, k_hc)
