@@ -160,6 +160,24 @@ held against the first:
 The longest wait is 2.4 s with two and 6.5 s with three agents (one turn; 19 in 20 within 2.8 s). The stages compute 46 and 44% of the time then and wait for each other 25 and 29%: faster kernels meet the reads and the hand-over between
 the stages.
 
+**With four and six agents** (`room` with the three profiles, equal reads, one load each, 983,040 positions; w46-serve8, whose window witness has a known fault after the tags begin again, so for speed only), each against today at the same work:
+
+| Agents | #48: by windows, by the clients' tokens | #48 and the package |
+|---|---|---|
+| 2 | +7% (+2 to +11), +6% | **+10% (+7 to +13), +14%** |
+| 3 | +5% (+1 to +9), +6% | **+15% (+12 to +18), +17%** |
+| 4 | +4% (0 to +9), +4% | **+8% (+4 to +13), +7%** |
+| 6 | +5% (+1 to +11), +3% | +4% (0 to +9), +1% |
+
+Turns an hour of all agents together, all twelve cases at one common turn (41 windows and 336 new tokens; shorter than the one of the table of two to six agents above): today 2,413, 2,454, 2,616, 2,806 with two, three, four and six; #48 2,432, 2,588,
+2,755, 2,964; the package 2,698, 2,792, 2,861, 2,929.
+
+First words, 19 in 20 within and the longest, seconds: today 2.1, 2.5 / 3.1, 3.9 / 3.5, 6.1 / 4.7, 9.3; #48 2.2, 2.4 / 3.2, 5.2 / 3.8, 5.4 / 5.2, 8.1; the package 2.2, 2.4 / 2.9, 6.5 / 4.0, 6.1 / 5.3, 9.1. They neither grow nor shrink with the
+kernels: a read waits for the one before it.
+
+**The gain fades with the agents because the cards then wait for the CPU:** with six the first stage computes 43% of the time instead of 48 and waits 22% for the CPU instead of 18, the second 41 for 46 and 18 for 16; the CPU pool is busy 53% of the
+time (49). Two loads of the same profile agree within 2% on the turns with four and six agents; their waits do not (19 in 20 within 6.6 s in one, 4.7 in the other, the longest 13.2 and 9.3).
+
 ## Do the CPUs sleep between two jobs?
 
 No (2026-12-24, four agents at work, three times ten seconds, `idle_states.py`). The pool's cores are awake 97 to 100% of the time; they go into C6, out of which a core comes after 133 us, 1 to 8 times a second and then stay there for
