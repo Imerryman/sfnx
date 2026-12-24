@@ -610,6 +610,7 @@ private:
     //     the read has come is still told;
     //   - page tables for a prompt whose window is then refused: room that the lane has, with nothing in it.
     std::string fault_;
+    std::shared_ptr<const void> tries_held_;   // (ds41_tries.hpp: no other Engine beside this one with other ones)
     void fault_check() const { if (!fault_.empty()) throw std::runtime_error(fault_); }
     void window_errors(unsigned err, const char* what, const StageWin* w = nullptr);   // the cards' error words behind a window, before anything of it is taken: throws, and from then on fault_check does
     bool graphs_by_rows_ = false, fetch_ = false, next_first_ = false;

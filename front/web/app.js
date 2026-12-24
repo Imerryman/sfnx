@@ -655,8 +655,8 @@ function updateAssistant(el, m, streaming) {
   }
   const bubble = el.querySelector(".st-bubble");
   if (m.error) {
-    bubble.innerHTML = `<div class="msg-error"></div>`;
-    bubble.firstChild.textContent = m.error;
+    bubble.innerHTML = `${m.text ? markdown(m.text) : ""}<div class="msg-error"></div>`;      // (what came before it stays)
+    bubble.lastElementChild.textContent = m.error;
   } else if (!m.text && streaming) {
     bubble.innerHTML = m.reasoning ? `<span class="muted cursor">Writing</span>` : `<span class="cursor"></span>`;
   } else {
@@ -759,7 +759,7 @@ async function send() {
       throw new Error(msg);
     }
     const reader = r.body.getReader(), dec = new TextDecoder();
-    let buf = "";
+    let buf = "", whole = false;
     for (;;) {
       const {value, done} = await reader.read();
       if (done) break;
@@ -770,7 +770,7 @@ async function send() {
         buf = buf.slice(nl + 1);
         if (!line.startsWith("data:")) continue;              // ": keep-alive" comments while a long prompt is read
         const data = line.slice(5).trim();
-        if (data === "[DONE]") continue;
+        if (data === "[DONE]") { whole = true; continue; }
         let j;
         try { j = JSON.parse(data); } catch (e) { continue; }
         if (j.error) throw new Error(j.error.message || "the engine reported an error");
@@ -789,6 +789,7 @@ async function send() {
         if (!frame) frame = requestAnimationFrame(paint);
       }
     }
+    if (!whole) throw new Error("The answer broke off: the connection ended before it was complete.");
   } catch (e) {
     if (e.name === "AbortError") m.stopped = true;
     else { m.error = e.message || String(e); toast("error", "The request failed", m.error, 6000); }
@@ -829,7 +830,7 @@ $("new-btn").onclick = () => {
 $("export-btn").onclick = () => {
   if (!messages.length) { toast("info", "Nothing to save yet"); return; }
   const md = messages.map((m) => m.role === "user" ? `## You\n\n${m.text}\n` :
-    `## ${health.model}\n\n${m.reasoning ? `<details><summary>Thinking</summary>\n\n${m.reasoning}\n\n</details>\n\n` : ""}${m.text || m.error || ""}\n`).join("\n");
+    `## ${health.model}\n\n${m.reasoning ? `<details><summary>Thinking</summary>\n\n${m.reasoning}\n\n</details>\n\n` : ""}${[m.text, m.error].filter(Boolean).join("\n\n")}\n`).join("\n");
   const a = document.createElement("a");
   a.href = URL.createObjectURL(new Blob([md], {type: "text/markdown"}));
   a.download = `sfnx-chat-${new Date().toISOString().slice(0, 16).replace(/[:T]/g, "-")}.md`;
