@@ -1,5 +1,6 @@
 // Real stage peers, independent of the build count. Default: pair3's two.
 // Pass 4 only in the coordinator's node0 window, with four visible devices.
+// "quads" behind the count: only the pairs and the rounded quads (FNX_DS41_SUM_QUADS), and none of the cards that come late, 10 s instead of 100.
 #include "../src/ds41_ring.cuh"
 #include "../src/peer_probe.hpp"
 #include <algorithm>
@@ -35,11 +36,67 @@ __global__ void k_witness(fnx::ds41::Turns t, int card, int count, int which, in
     fnx::ds41::witness_apart(t, card, count, which, use, patience);
 }
 constexpr int RING_APART = fnx::ds41::RING_PAIRS + 1;   // in this test alone: the pairs with their witness in a block of its own (StageRing::apart)
+constexpr int RING_QUADS = RING_APART + 1, RING_QUADS_APART = RING_APART + 2;   // four rounded values a word (StageRing::quads), the witness in its place and apart
+// What the quads have to give: the owner's part of a word as it is, the others' as their words carry them, in the order of the slots, and the sum through a word once more
+static std::vector<float> rounded(const std::vector<std::vector<float>>& v) {
+    using namespace fnx::ds41;
+    const size_t peers = v.size(), len = N / peers;
+    std::vector<float> out(v[0].size());
+    for (size_t at = 0; at < out.size(); at += 4) {
+        const auto load = [&](size_t card) { float4 f; std::memcpy(&f, &v[card][at], 16); return f; };
+        const size_t c = at % N / len;
+        float4 sum = load(c);
+        for (size_t s = 0; s + 1 < peers; ++s) {
+            const float4 o = quad_of(quad_bits(load((c + 1 + s) % peers)));
+            sum.x += o.x, sum.y += o.y, sum.z += o.z, sum.w += o.w;
+        }
+        sum = quad_of(quad_bits(sum));
+        std::memcpy(&out[at], &sum, 16);
+    }
+    return out;
+}
+// The words by themselves: how far off each value is, against 2^-13 of the largest of its four; that no half is ever zero; what does not fit
+static int quad_words() {
+    using namespace fnx::ds41;
+    unsigned seed = 12345u;
+    const auto next = [&] { return seed = seed * 1664525u + 1013904223u; };
+    double worst = 0, square = 0, all = 0;
+    long n = 0;
+    const auto look = [&](float4 v) {
+        const unsigned long long bits = quad_bits(v);
+        const float4 r = quad_of(bits);
+        const float in[4] = {v.x, v.y, v.z, v.w}, is[4] = {r.x, r.y, r.z, r.w};
+        double most = 0;
+        for (float f : in) most = std::max(most, double(std::fabs(f)));
+        if (!unsigned(bits) || !unsigned(bits >> 32) || !quad_holds(v)) throw std::runtime_error("a word with a half of zeros, or refused");
+        const unsigned long long twice = quad_bits(r);
+        const float4 r2 = quad_of(twice);
+        if (std::memcmp(&r, &r2, 16)) throw std::runtime_error("a rounded word that changes when it is rounded again");
+        for (int k = 0; k < 4; ++k) {
+            const double off = std::fabs(double(in[k]) - double(is[k]));
+            if (off > std::max(most / 8192, std::ldexp(1., -45))) throw std::runtime_error("a value is off by " + std::to_string(off) + " beside " + std::to_string(most));
+            worst = std::max(worst, most ? off / most : 0), square += off * off, all += double(in[k]) * in[k], ++n;
+        }
+    };
+    for (int k = 0; k < 400000; ++k) {   // about normal, of one scale after the other
+        const auto normal = [&] { float s = 0; for (int i = 0; i < 6; ++i) s += float(next() >> 8) / 16777216.f - .5f; return std::ldexp(s * 1.4f, k % 24 - 12); };
+        look({normal(), normal(), normal(), normal()});
+    }
+    const double noise = std::sqrt(square / all);
+    for (const float big : {8191.f, 8191.4f, 8191.5f, 8191.6f, 8192.f, 1.f, .99999f, 2147483520.f, 1e-9f, 1e-38f, 1e-45f, 0.f})
+        for (const float small : {0.f, -0.f, 1.f, -big, big * .49999f, -big * 1e-4f, 1e-30f}) if (std::fabs(small) <= big) look({big, small, -small, small}), look({small, small, small, -big});
+    checks += 4;
+    if (quad_holds({1.f, HUGE_VALF, 0.f, 0.f}) || quad_holds({NAN, 0.f, 0.f, 0.f}) || quad_holds({0.f, 0.f, 0.f, 2147483648.f}) || quad_holds({0.f, 0.f, -NAN, 0.f})) throw std::runtime_error("a word takes what it cannot hold");
+    std::printf("quads: %ld values within 2^-13 of the largest of their four (worst 2^%.2f); the noise is 2^%.2f of the values (fp16's would be 2^-12.6)\n", n, std::log2(worst), std::log2(noise));
+    return 0;
+}
 int main(int argc, char** argv) {
     using namespace fnx::ds41;
     try {
-        const std::string count = argc == 2 ? argv[1] : "2";
-        if (argc > 2 || (count != "2" && count != "4")) throw std::runtime_error("usage: ds41_ring_test [2|4]");
+        const std::string count = argc >= 2 ? argv[1] : "2";
+        const bool quick = argc == 3 && std::string(argv[2]) == "quads";
+        if (argc > 3 || (argc == 3 && !quick) || (count != "2" && count != "4")) throw std::runtime_error("usage: ds41_ring_test [2|4] [quads]");
+        quad_words();
         const int peers = count == "2" ? 2 : 4;
         int devices;
         ck(cudaGetDeviceCount(&devices));
@@ -75,8 +132,11 @@ int main(int argc, char** argv) {
         }
         // Rounding shows the order of the additions, so the ways to move the words are held to each other bit for bit.
         std::vector<std::vector<float>> first;
-        const auto way = [&](int c, int mode) { ring[c].mode = std::min(mode, int(RING_PAIRS)), ring[c].apart = mode == RING_APART; };
-        for (int mode : {int(RING_ORDERED), int(RING_VOLATILE), int(RING_DIRECT), int(RING_PAIRS), RING_APART}) {
+        const auto way = [&](int c, int mode) { ring[c].mode = std::min(mode, int(RING_PAIRS)), ring[c].apart = mode == RING_APART || mode == RING_QUADS_APART, ring[c].quads = mode >= RING_QUADS; };
+        const std::vector<int> modes = quick ? std::vector<int>{RING_PAIRS, RING_APART, RING_QUADS, RING_QUADS_APART}
+                                             : std::vector<int>{RING_ORDERED, RING_VOLATILE, RING_DIRECT, RING_PAIRS, RING_APART, RING_QUADS, RING_QUADS_APART};
+        for (int mode : modes) {
+            std::vector<std::vector<float>> all;
             for (int c = 0; c < peers; ++c) {
                 way(c, mode);
                 ck(cudaSetDevice(c));
@@ -84,6 +144,7 @@ int main(int argc, char** argv) {
                 std::vector<float> v(size_t(ROWS) * N);
                 unsigned bits = 77u + unsigned(c), seq = 4096u + unsigned(mode);
                 for (float& f : v) { bits = bits * 1664525u + 1013904223u; f = (float(bits >> 8) / 16777216.f - .5f) * float(1 << (bits & 7)); }
+                all.push_back(v);
                 ck(cudaMemcpy(x[c], v.data(), v.size() * 4, cudaMemcpyHostToDevice));
                 ck(cudaMemcpy(tag[c], &seq, 4, cudaMemcpyHostToDevice));
                 ck(cudaDeviceSynchronize());   // staged is not arrived, and st[c] does not wait for it
@@ -95,11 +156,32 @@ int main(int argc, char** argv) {
                 ck(cudaMemcpy(got.data(), x[c], got.size() * 4, cudaMemcpyDeviceToHost));
                 if (first.empty()) first.push_back(got);
                 ++checks;
-                if (std::memcmp(got.data(), first[0].data(), got.size() * 4)) throw std::runtime_error("ring mode " + std::to_string(mode) + ": other bits");
+                if (mode < RING_QUADS) {
+                    if (std::memcmp(got.data(), first[0].data(), got.size() * 4)) throw std::runtime_error("ring mode " + std::to_string(mode) + ": other bits");
+                    continue;
+                }
+                const std::vector<float> want = rounded(all);   // the same on every card
+                if (std::memcmp(got.data(), want.data(), got.size() * 4)) throw std::runtime_error("the quads on card " + std::to_string(c) + ": not what the host makes of the same words");
+                if (c) continue;
+                double off = 0, size = 0;
+                for (size_t e = 0; e < got.size(); ++e) off += std::pow(double(got[e]) - first[0][e], 2), size += std::pow(double(first[0][e]), 2);
+                std::printf("%d peers mode %d: a sum is off by 2^%.2f of its size\n", peers, mode, .5 * std::log2(off / size));
+            }
+        }
+        if (peers > 1) {   // what does not fit a word flags the card that has it
+            for (int c = 0; c < peers; ++c) {
+                way(c, RING_QUADS_APART), ck(cudaSetDevice(c)), ring_clear(ring[c]), ck(cudaMemset(x[c], 0, size_t(ROWS) * N * 4)), ck(cudaDeviceSynchronize());
+                if (c == 1) { const float big = HUGE_VALF; ck(cudaMemcpy(x[c] + 7, &big, 4, cudaMemcpyHostToDevice)); }
+            }
+            for (int c = 0; c < peers; ++c) ck(cudaSetDevice(c)), stage_sum(ring[c], x[c], 2, tag[c], 0, st[c]);
+            for (int c = 0; c < peers; ++c, ++checks) {
+                unsigned e = 0;
+                ck(cudaSetDevice(c)), ck(cudaStreamSynchronize(st[c])), ck(cudaMemcpy(&e, ring[c].err, 4, cudaMemcpyDeviceToHost)), ck(cudaMemset(ring[c].err, 0, 4)), ck(cudaDeviceSynchronize());
+                if (e != (c == 1 ? 2u : 0u)) throw std::runtime_error("quads: a value that is not finite: card " + std::to_string(c) + " says " + std::to_string(e));
             }
         }
         std::printf("%d peers: every mode gives the same bits on every card\n", peers);
-        for (int mode : {int(RING_ORDERED), int(RING_VOLATILE), int(RING_DIRECT), int(RING_PAIRS), RING_APART}) {
+        for (int mode : modes) {
         // The tags below repeat for every mode, and a stale word with the right tag would pass for a new one.
         for (int c = 0; c < peers; ++c) {
             way(c, mode);
@@ -196,7 +278,8 @@ int main(int argc, char** argv) {
             std::printf("%d peers mode %d T=%d: four sums, buffer reuse, graph replay and tag boundaries exact\n", peers, mode, T);
         }
         }
-        for (const int mode : {int(RING_VOLATILE), int(RING_PAIRS), RING_APART}) {
+        if (quick) { std::printf("ds41_ring_test: PASS (%d checks)\n", checks); return 0; }   // (the cards' memory goes with the process)
+        for (const int mode : {int(RING_VOLATILE), int(RING_PAIRS), RING_APART, RING_QUADS_APART}) {
             // One card never comes. The others find out after ten seconds, and then all the sums of a window end, not each word ten seconds later.
             constexpr int CALLS = 54;
             const unsigned seq = 777777;
@@ -269,7 +352,7 @@ int main(int argc, char** argv) {
             sums("again");
             std::printf("%d peers mode %d: the rings cleared and the same tag again: three sums right each time, and no release from before the clear is taken for a new one\n", peers, RING_APART);
         }
-        for (const int late_mode : {int(RING_PAIRS), RING_APART}) {
+        for (const int late_mode : {int(RING_PAIRS), RING_APART, RING_QUADS_APART}) {
             // Words without a tag (mode 3, and 4 with the witness apart): a card that comes after the others have given up leaves its old words behind, and a later sum may take them for its own. So the error has to stay
             // through all that is queued, since it alone keeps a window's result from being taken (ds41_words.cuh), and nobody may wait again.
             constexpr int T = 6, LATER = 4;

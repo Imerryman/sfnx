@@ -442,7 +442,7 @@ void ds41_connect(std::vector<CardBuf*>& b){
         for(int k=sp.card0;k<sp.card0+sp.ncard;++k){ck(cudaSetDevice(b[k]->dev),"ds41 device");dev.push_back(b[k]->dev);
             for(int j=sp.card0;j<sp.card0+sp.ncard;++j)if(j!=k){auto e=cudaDeviceEnablePeerAccess(b[j]->dev,0);if(e!=cudaSuccess&&e!=cudaErrorPeerAccessAlreadyEnabled)ck(e,"ds41 peer enable");cudaGetLastError();}
             int next=sp.card0+(k-sp.card0+1)%sp.ncard;b[k]->ring.next_in=b[next]->ring.in;b[k]->ring.next_ag=b[next]->ring.ag;
-            b[k]->ring.mode=b[k]->win.ring;
+            b[k]->ring.mode=b[k]->win.ring;b[k]->ring.quads=b[k]->win.has(ds41::WIN_SUM_QUADS);
             if(auto& h=b[k]->halves;h.rows)h.theirs=b[sp.card0+((k-sp.card0)^1)]->bo;
             for(int j=0;j<sp.ncard;++j){b[k]->ring.peer_in[j]=b[sp.card0+j]->ring.in;b[k]->ring.peer_ag[j]=b[sp.card0+j]->ring.ag;b[k]->ring.turns.peer[j]=b[sp.card0+j]->ring.turns.in;
                 auto& q=b[k]->share;const auto& o=b[sp.card0+j]->share;q.peer_in[j]=o.in;q.peer[j]=o.words;q.peer_streams[j]=o.streams;q.turns.peer[j]=o.turns.in;
