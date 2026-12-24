@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """window_check.py list N RUN...          the arms and runs that window.sh asks for, a line each
-window_check.py OUT NAME N [late=CARD,WINDOW] RUN...      did they happen as asked? With late= the last of them is the one whose card comes late. OUT/NAME.log and .err, FNX_BDECODE_TIMES=1 (N, the tokens a stream, is same_tokens.py's to check)
+window_check.py OUT NAME N [old] [late=CARD,WINDOW] RUN...      did they happen as asked? With late= the last of them is the one whose card comes late. OUT/NAME.log and .err, FNX_BDECODE_TIMES=1 (N, the tokens a stream, is same_tokens.py's to check)
 
 For every run: the settings its Engine really had (its own line in the .err), how many groups of streams took turns, how many rows each window had, and whether a window had to record its
 graph (they are recorded before the first request, and every window has to find its own). For every text that is scored: windows of each size from 1 to 16 rows, in that very run.
@@ -102,9 +102,18 @@ def main():
         for i, (run, env) in enumerate(asked(sys.argv[3:]), 1): print(f"{i:3d}  {short(run):28s} {told(arm(env)[0])}{''.join('; ' + m for m in arm(env)[1])}")
         return 0
     out, name, args = sys.argv[1], sys.argv[2], sys.argv[4:]
+    old = args[:1] == ["old"]   # a build whose log does not say in how many parts the CPU answers. Then nobody knows it, and the summary says so; without this word a log that is silent is a fault
+    args = args[old:]
     who = args.pop(0)[5:] if args and args[0].startswith("late=") else ""
     want, (runs, had, late) = asked(args), read(out, name)
     last = want.pop() if who else None   # (it gives nothing, so it isn't one of the runs in the log)
+    # In how many parts the CPU answers: one where the pool adds its two up, then two everywhere else; in a lab without that setting the same everywhere
+    summed = lambda env: env.get("FNX_DS41_ANSWER_SUM") == "1"
+    plain = 2 if any(summed(env) for _, env in [*want, *([last] if last else [])]) else had[0]["parts"] if had else None
+    def answers(engine, env):
+        want = 1 if summed(env) else plain
+        if engine["parts"] is None: return "" if old else "its Engine did not say in how many parts the CPU answers"
+        return "" if engine["parts"] == want else f"the CPU's answers came in {engine['parts']} parts, not {want}"
     wrong, first = [], {}   # first: each run's rows, window by window, the first time it ran
     today, compared = set(), 0
     for i, (run, env) in enumerate(want):   # what each run's tokens are held to: its prompts' at temperature 0, and the same run's above
@@ -124,7 +133,7 @@ def main():
         r = runs[i]
         if i >= len(had): wrong.append(where + ": its Engine did not say what it had on")
         elif had[i]["on"] != on or (had[i]["ring"] == 3) != ("RING" in on): wrong.append(f"{where}: its Engine had {told(had[i]['on'])} on, ring {had[i]['ring']}")
-        elif had[i]["parts"] != (parts := 1 if env.get("FNX_DS41_ANSWER_SUM") == "1" else 2): wrong.append(f"{where}: the CPU's answers came in {had[i]['parts'] or 'nobody knows how many'} parts, not {parts}")
+        elif said := answers(had[i], env): wrong.append(f"{where}: {said}")
         rows = collections.Counter(r["rows"])
         if "new" not in r:   # (a given text's scores)
             if gone := [str(t) for t in range(1, 17) if not rows[t]]: wrong.append(f"{where}: no window of {', '.join(gone)} rows")
@@ -154,10 +163,11 @@ def main():
         on, mine = arm(last[1])[0], had[len(want)] if len(had) > len(want) else None
         if not mine: wrong.append("a card that is late: its Engine did not say what it had on")
         elif mine["on"] != on: wrong.append(f"a card that is late: its Engine had {told(mine['on'])} on, not {told(on)}")
-        elif mine["parts"] != (1 if last[1].get("FNX_DS41_ANSWER_SUM") == "1" else 2): wrong.append(f"a card that is late: the CPU's answers came in {mine['parts'] or 'nobody knows how many'} parts")
+        elif said := answers(mine, last[1]): wrong.append(f"a card that is late: {said}")
         elif "ASK_NARROW" in on and int(who.split(",")[0]) not in mine["asks"]: wrong.append(f"a card that is late: card {who.split(',')[0]} asks the CPU for nothing, {' and '.join(map(str, mine['asks'])) or 'nobody knows which'} do")
     if late or who: wrong += ["a card that is late: " + x for x in fault(late, who, len(open(f"{out}/cards.txt").read().split(",")))]
     if len(had) > len(want) + bool(who) or len(runs) > len(want): wrong.append(f"{len(runs)} runs and {len(had)} Engines in the log, {len(want)} asked for")
+    if silent := sum(e["parts"] is None for e in had): print(f"NOT PROVEN: in how many parts the CPU answered in {silent} of {len(had)} Engines, which do not say it (OLD=1: an older build)")
     for w in wrong: print("NOT AS IT SHOULD BE:", w)
     print(f"{min(len(runs), len(want))} of {len(want)} runs, {compared} of them held to today's settings, {sum(len(r['rows']) for r in runs)} windows")
     return int(bool(wrong))

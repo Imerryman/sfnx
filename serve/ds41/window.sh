@@ -12,6 +12,7 @@
 #   SAME=NAME,NAME: window settings on top that may change nothing: not a bit of the scores, not a token of the greedy texts, and not a token of a sampled pair, which draws by its windows. WITH's come behind
 #   them, everything once more with those on; there the sampled pair is held to nothing (another draft pass, another plan), it only has to come to its end.
 #   ROUNDED=1: WITH has a setting that adds in another order (FNX_DS41_ANSWER_SUM). Then its scores are judged by their distance from today's: KL (0.0003 nats a place) and FIRST (0.995 of the first choices). They may not be the same bits: that setting would not have been on.
+#   OLD=1: a build from before the log said in how many parts the CPU answers (FNX_DS41_ANSWER_SUM). The lab passes without that, and its summary says that it is not proven.
 # It ends with 0 only if every test passed and every run came, with the settings, tokens, scores and sizes it was asked for. Where a test fails its setting stays out of the lab, with
 # what needs it, and the end is 1 all the same. So is a lab that ran out of time (HOLD: the seconds there are).
 # ONLY=tests: the first part alone; another lab can ask that before it turns the settings on. SKIP=NAME,NAME (or SKIP=none): no tests, the lab without those settings.
@@ -72,6 +73,15 @@ fi
 for turn in 1 2 3; do for k in "${!needs[@]}"; do for x in ${needs[$k]}; do [[ $off == *" $x "* && $off != *" $k "* ]] && { off+="$k "; say "$k needs $x: not in the lab"; }; done; done; done   # (one that is out takes along what stands on it, and that what stands on that)
 all=; for k in $settings; do [[ $off == *" $k "* ]] || all+=" $k"; done
 say "settings in the lab:$all"; [[ -n $all ]] || { miss "no setting is left"; exit 1; }
+# A clean start. What a run depends on stands in here, in lib.sh and in env.sh, or is given for the whole load by one of these names. Anything else that is set around the lab would be in every arm, and none would
+# say so: a temperature, and the runs that are to be greedy have nothing greedy before them to be held to
+load="FNX_STAGES FNX_DSPARK_DEVICE FNX_EXPERT_ROUTES ${pre}DRAFT_CARDS" foreign=0
+plain=$(env -i PATH="$PATH" PREFIX="${PREFIX:-}" MODELS="${MODELS:-}" bash -c '. /out/env.sh; env' | grep '^FNX_')
+while IFS= read -r v; do
+    grep -qxF -- "$v" <<< "$plain" && continue
+    if [[ " $load " == *" ${v%%=*} "* ]]; then say "for the whole load: $v"; else miss "$v is set around the lab, for every arm: name it in SAME or WITH"; foreign=1; fi
+done < <(env | grep '^FNX_' | LC_ALL=C sort)
+[[ $foreign == 0 ]] || exit 2
 fast_engine; fast_load
 export FNX_DS41_ADAPT=$([[ $PARTS == *alone || $PARTS == rest ]] && echo 1 || echo 0) FNX_BDECODE_IDS=1 FNX_BDECODE_TIMES=1 FNX_DS41_PHASE_TIMING=1 FNX_DS41_CPU_TRACE_CALLS=4096 FNX_DS41_BUSY=1
 # off in every arm that does not turn them on again, whatever the lab was started with: the settings around the window's own, and all that SAME and WITH name
@@ -163,7 +173,7 @@ if [[ ${ROUNDED:-0} != 0 ]]; then
     python3 serve/ds41/judge.py --limit ${KL:-0.0003},${FIRST:-0.995} - /out/scores-today.lgr /out/kl-with.lgr > /out/judge.txt 2>&1 || miss "the scores with WITH's settings are too far from today's, or not there"
     sed -e 's#/out/##g' -e 's#\.lgr##g' /out/judge.txt | cut -c1-200 >> /out/summary.txt
 fi
-python3 serve/ds41/window_check.py /out window 192 ${who:+late=$who} $runs ${late:-} >> /out/summary.txt || miss "the settings or the windows of the lab"
+python3 serve/ds41/window_check.py /out window 192 ${OLD:+old} ${who:+late=$who} $runs ${late:-} >> /out/summary.txt || miss "the settings or the windows of the lab"
 python3 serve/ds41/same_tokens.py /out/window.log 192 $runs >> /out/summary.txt || miss "the lab's runs: what of them stands above"
 say "window: $([[ $bad == 0 ]] && echo "all as it should be" || echo "NOT AS IT SHOULD BE")"
 exit $bad
