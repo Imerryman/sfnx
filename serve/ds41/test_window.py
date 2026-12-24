@@ -43,12 +43,13 @@ class Window(unittest.TestCase):
     def window(self, fault="", cards="0,1,2,3,4,5,6,7", **env):
         """window.sh's exit code and what it wrote to the summary"""
         out = Path(tempfile.mkdtemp(dir=self.dir))
-        shutil.copy(HERE / "lib.sh", out)
+        shutil.copy(HERE / "lib.sh", out), shutil.copy(HERE / "env.sh", out)
         keep = {k: v for k, v in os.environ.items() if not k.startswith("FNX_")}
         script = out / "work.sh"   # (in the container its places are /out and /bench)
         script.write_text(re.sub(r"(?<![\w}])/out\b", str(out), (HERE / "window.sh").read_text()).replace("/bench/", f"{self.dir}/bench/"))
         done = subprocess.run(["bash", str(script)], cwd=self.dir / "tree", stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=300,
-                              env=dict(keep, OUT=str(out), BENCH=str(self.dir / "bench"), MODEL="model.gguf", CUDA_VISIBLE_DEVICES=cards, FAULT=fault, FNX_BDECODE_TEMP="0", FNX_DS41_PROMPT_ROWS="32", **env))   # (these two: env.sh's)
+                              env={**keep, "OUT": str(out), "BENCH": str(self.dir / "bench"), "PREFIX": str(self.dir / "tree"), "MODELS": "/models", "MODEL": "model.gguf", "CUDA_VISIBLE_DEVICES": cards, "FAULT": fault,
+                                   "FNX_BDECODE_TEMP": "0", "FNX_DS41_PROMPT_ROWS": "32", **env})   # (these two: env.sh's)
         said = (out / "summary.txt").read_text() if (out / "summary.txt").exists() else ""
         self.asked = (out / "asked.txt").read_text() if (out / "asked.txt").exists() else ""
         return done.returncode, said + done.stdout[-1500:]
@@ -98,6 +99,65 @@ class Window(unittest.TestCase):
         self.broken("writes something else", "if me == 'fnx_run':\n t = 0\n for i, x in enumerate(lines):\n  if x.startswith('lanes_decode set FNX_BDECODE_TEMP='): t += x.endswith('0.6')\n"
                                              "  if t == 2 and ' ids lane=1' in x: lines[i] = re.sub(r' \\d+$', ' 1000', x); break", PARTS="rest", SKIP="none")
 
+    def test_settings_on_top_of_the_rest(self):
+        """window.sh's closing run for three settings: two that may change nothing, one that adds in another order, and the card that asks the CPU comes late"""
+        served = dict(PARTS="rest", SKIP="none", LATE="3,40", SAME="ASK_NARROW,ONE_FENCE", WITH="FNX_DS41_ANSWER_SUM=1", ROUNDED="1")
+        said = self.right(**served)
+        self.assertRegex(said, "scores-today vs kl-with: KL mean .* first choice agrees 680 of 680")
+        two = "all and more and ASK_NARROW, ONE_FENCE"
+        for run in (rf"h_lru,h_rust +{two}; BDECODE_TEMP=0.6; [^A]*ADAPT=0; ADAPT_RESET=1; BULK_ROWS=4096$", rf"scores +{two}; ADAPT=0; ADAPT_RESET=1; BULK_ROWS=4096$", rf"h_rust +{two}; ADAPT=0; ADAPT_RESET=1; BULK_ROWS=4096$",
+                    rf"h_lru,h_rust +{two}; BDECODE_TEMP=0.6; .*ANSWER_SUM=1", rf"scores +{two}; .*ANSWER_SUM=1", rf"h_story +{two}; .*ANSWER_SUM=1.*RING_TAGS=64"): self.assertRegex(self.asked, re.compile(run, re.MULTILINE))
+        third = "if me == 'fnx_run':\n t = 0\n for i, x in enumerate(lines):\n  if x.startswith('lanes_decode set FNX_BDECODE_TEMP='): t += x.endswith('0.6')\n  if t == {} and ' ids lane=1' in x: lines[i] = re.sub(r' \\d+$', ' 1000', x); break"
+        self.broken("writes something else", third.format(3), **served)   # the sampled pair with the two that may change nothing
+        self.right(**{**served, "fault": third.format(4)})                # and with the sum, too: that one is of its own kind, and may write what it likes
+        scores = "if me == 'fnx_run':\n f = pathlib.Path([x.split(',')[-1] for x in args if x.startswith('logits=') and '{}' in x][0]); d = bytearray(f.read_bytes()); {}; f.write_bytes(d)"
+        self.broken("a given text's scores, same.lgr: not today's", scores.format("scores-same", "d[-1] ^= 1"), **served)
+        self.broken("too far from today's", scores.format("kl-with", "[d.__setitem__(slice(28 + 520 * i, 32 + 520 * i), bytes([9, 0, 0, 0])) for i in range(4)]"), **served)   # (four other first choices in 680)
+        self.broken("today's to the last bit: what should add in another order was not on", scores.format("kl-with", "d[-1] = 0"), **served)
+        self.broken("too far from today's, or not there", "if me == 'fnx_run':\n pathlib.Path([x.split(',')[-1] for x in args if 'kl-with' in x][0]).unlink()", **served)
+        for fault, says in (("lines[:] = [x.replace('LATE_CARD=3,40', 'LATE_CARD=1,40') for x in lines]", "the runner was given 1,40, not 3,40"),
+                            ("errors[:] = [x.replace('cards 3 7 ask', 'cards 0 4 ask') for x in errors]", "card 3 asks the CPU for nothing, 0 and 4 do"),
+                            ("errors[:] = [x.replace('; cards 3 7 ask the CPU', '') for x in errors]", "card 3 asks the CPU for nothing, nobody knows which do"),
+                            ("k = [i for i, x in enumerate(errors) if 'window settings' in x][-1]; errors[k] = errors[k].replace(', FNX_DS41_ASK_NARROW', '')", "a card that is late: its Engine had all and more and ONE_FENCE on")):
+            self.broken(says, "if me == 'fnx_run':\n " + fault, **served)
+        # what is set around the lab would be in every arm: only what is for the whole load may be, and is told
+        self.assertRegex(self.right(**served, FNX_STAGES="0-3:0-20,4-7:20-40", FNX_DSPARK_DEVICE="4"), "for the whole load: FNX_DSPARK_DEVICE=4\nfor the whole load: FNX_STAGES=0-3:0-20,4-7:20-40")
+        for name, value in (("FNX_BDECODE_TEMP", "0.6"), ("FNX_DS41_ASK_NARROW", "1"), ("FNX_DS41_ANSWER_SUM", "1"), ("FNX_DS41_RING", "3"), ("FNX_DS41_PROMPT_ROWS", "16")):
+            self.broken(f"{name}={value} is set around the lab", "", **{**served, name: value})
+            self.assertEqual(self.asked, "")   # (nothing has been run)
+        for at, was, now, says in ((0, "answers in 2 parts", "answers in 1 part", "h_story, today's: the CPU's answers came in 1 parts, not 2"),
+                                   (-1, "answers in 1 part", "answers in 2 parts", "a card that is late: the CPU's answers came in 2 parts, not 1"),
+                                   (-2, "answers in 1 part", "answers in 2 parts", "h_rust, all and more and ASK_NARROW, ONE_FENCE: the CPU's answers came in 2 parts, not 1")):
+            self.broken(says, f"if me == 'fnx_run':\n k = [i for i, x in enumerate(errors) if 'ds41 pool: answers' in x][{at}]; errors[k] = errors[k].replace('{was}', '{now}')", **served)
+        # a log that says nothing of the parts proves nothing: a fault, unless the lab is told that the build is an old one, and then the summary says so. What it does say has to be right all the same
+        silent = "if me == 'fnx_run': errors[:] = [x for x in errors if 'ds41 pool: answers' not in x]"
+        self.broken("h_story, today's: its Engine did not say in how many parts the CPU answers", silent, **served)
+        self.broken("a card that is late: its Engine did not say in how many parts the CPU answers", silent, **served)
+        self.broken("its Engine did not say in how many parts the CPU answers", silent, PARTS="rest", SKIP="none")   # (also where nobody asks for the sum)
+        said = self.right(**served, OLD="1", fault=silent)
+        self.assertRegex(said, r"NOT PROVEN: in how many parts the CPU answered in (\d+) of \1 Engines")
+        self.assertNotIn("NOT PROVEN", self.right(**served, OLD="1"))
+        self.broken("the CPU's answers came in 1 parts, not 2", "if me == 'fnx_run': errors[:] = [x.replace('answers in 2 parts', 'answers in 1 part') for x in errors]", **served, OLD="1")
+        # each scored text has every size by itself: another arm's do not stand for it
+        sizes = "if me == 'fnx_run':\n k = [i for i, x in enumerate(lines) if 'decode logits' in x][{}]; lines[k] = re.sub(r' 1[3-6]:\\S+', '', lines[k])"
+        for at, arm in ((0, "today's"), (1, "all and more and ASK_NARROW, ONE_FENCE"), (2, "all and more and ASK_NARROW, ONE_FENCE")): self.broken(f"scores, {arm}: no window of 13, 14, 15, 16 rows", sizes.format(at), **served)
+        code, said = self.window(**{**served, "PARTS": "more"})
+        self.assertNotEqual(code, 0, said)
+
+    def test_a_reference_for_every_prompt(self):
+        """same_tokens.py by itself: a prompt that is answered with settings that may not change a token has to have been answered without them before, greedily"""
+        ids = "lanes_decode {} (1 lanes): prompts read\nlanes_decode ids lane=0: 1 2 3\n"
+        a, b, on, sum_on = ids.format("a.bin"), ids.format("b.bin"), "lanes_decode set FNX_DS41_ASK_NARROW=1\n", "lanes_decode set FNX_DS41_ANSWER_SUM=1\n"
+        cold, warm = "lanes_decode set FNX_BDECODE_TEMP=0\n", "lanes_decode set FNX_BDECODE_TEMP=0.6\n"
+        for log, right in ((cold + a + b + on + a + b, True), (cold + a + on + a + b, False),   # b.bin never without it
+                           (warm + a + cold + on + a, False), (warm + a + cold + a + on + a, True),   # what was drawn is no reference
+                           (cold + a + on + a + sum_on + a, True)):                                    # (another kind of sum writes texts of its own)
+            with tempfile.NamedTemporaryFile("w", suffix=".log") as f:
+                f.write(log), f.flush()
+                done = subprocess.run([sys.executable, str(HERE / "same_tokens.py"), f.name], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, env={k: v for k, v in os.environ.items() if not k.startswith("FNX_")})
+            self.assertEqual(done.returncode == 0, right, log + done.stdout)
+            self.assertEqual("nobody has answered this prompt before" not in done.stdout, right, log + done.stdout)
+
     def test_the_tests_alone(self):
         self.right(ONLY="tests")
         self.assertEqual(self.asked, "")
@@ -144,7 +204,7 @@ class Window(unittest.TestCase):
         self.broken("its Engine had .* on", "if me == 'fnx_run': errors[:] = [x.replace(', FNX_DS41_SUM_HALVES', '') for x in errors]", SKIP="none")
         self.broken("its Engine did not say", "if me == 'fnx_run': errors[:] = []", SKIP="none")
         # one arm alone without the widest windows: the others' do not make up for it
-        self.broken("no window of 13, 14, 15, 16 rows with all but SUM_HALVES$", "k = [i for i, x in enumerate(lines) if 'decode logits' in x]\nif k: lines[k[-1]] = re.sub(r' 1[3-6]:\\S+', '', lines[k[-1]])", SKIP="none")
+        self.broken("scores, all but SUM_HALVES: no window of 13, 14, 15, 16 rows$", "k = [i for i, x in enumerate(lines) if 'decode logits' in x]\nif k: lines[k[-1]] = re.sub(r' 1[3-6]:\\S+', '', lines[k[-1]])", SKIP="none")
         self.broken("does not say how many rows", "lines[:] = [x for x in lines if ' times ' not in x]", SKIP="none")
         # the graphs recorded before the first request are the ones that the windows look for; streams that take turns
         self.broken("7 windows did not find the graph recorded for them", "k = [i for i, x in enumerate(lines) if ': 0 graphs captured' in x]\nif k: lines[k[4]] = lines[k[4]].replace(' 0 ', ' 7 ')", SKIP="none")

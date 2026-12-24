@@ -18,7 +18,7 @@ from types import SimpleNamespace
 from unittest import mock
 
 from front.frontend import ChatTemplate
-from front.server import (PARALLEL_MAX, ByteTokenizer, ConvCacheLog, Service, StrataEngine, engine_args, ids_text,
+from front.server import (PARALLEL_MAX, ByteTokenizer, ConvCacheLog, Service, StrataEngine, Waits, engine_args, ids_text,
                           parallel_args, serve)
 
 # The fake engine: one token every STEP seconds per active slot (a "window" serves every active slot at once);
@@ -45,7 +45,7 @@ def reader():
     lines.put(None)
 threading.Thread(target=reader, daemon=True).start()
 print("INFO engine=0.1.39" + (f" batch_slots={fit}" if fit >= 2 else "") +
-      (" slot_cache=1" if "--slotcache" in args else "") + (" solo=0" if "--nosolo" in args else "") +
+      (" slot_cache=1" if "--slotcache" in args else "") + (" solo=0" if "--nosolo" in args else "") + (" waits=1" if "--waits" in args else "") +
       (" conversation_cache_mib=1024" if "--convcache" in args else ""), flush=True)
 print("READY 4096 stop", flush=True)
 LONG = list(b"LONGREPLY")
@@ -70,6 +70,8 @@ stopped = set()      # BSTOPped slots: they end "cancel"
 late = "--late" in args   # it takes its time to say that a request is over which was stopped: up to a second and a half, while the others go on
 import random
 waits = {}           # slot -> windows until it says so
+hung = set()         # slots of requests with HANG in them, and deaf to a BSTOP for one with --deaf
+deaf = "--deaf" in args
 fired = set()
 def window():        # one batch window: every active slot one token
     if len(active) >= 2 and all(produced > 2 for _, _, produced in active.values()):
@@ -83,6 +85,8 @@ def window():        # one batch window: every active slot one token
             waits[b] -= 1
             continue
         waits.pop(b, None)
+        if b in hung and produced >= 3 and (b not in stopped or deaf):       # it gets nothing more, and the others go on
+            continue
         t = left.pop(0) if left else 257
         produced += 1
         print(f"BT {b} {t}", flush=True)
@@ -150,19 +154,33 @@ while True:
             log.write(f"{f[0]} {slot} {len(ids)} {max(len(active), 0)}\n"); log.flush()
         if (ev := pbx.find(b"EVICT=")) >= 0:        # room made in its conversation cache, as src/session.cpp says it
             print(f"conversation cache: evicted {int(pbx[ev + 6:ev + 11])} tokens", file=sys.stderr, flush=True)
+        if b"NOPAGES" in pbx and "nopages" not in fired:     # no room for its prompt at first: it waits for pages, and gives way before it has read anything
+            fired.add("nopages")
+            while not (l2 := lines.get()).startswith("BYIELD "):
+                pass
+            print(f"YIELDED {slot} 0 {number}", flush=True)
+            print("DONE 0 0 0.0 0.0 cancel 0 0 0", flush=True)
+            print(f"BADM {slot} 0", flush=True)
+            continue
         toks = reply(ids)
+        if slot is not None:
+            (hung.add if b"HANG" in pbx else hung.discard)(slot)
         stop.clear()
         # the prompt read: CH tokens a chunk, a PP line each; a BYIELD <s> gives way at a chunk boundary
         given, at = None, HELD
-        part = kept.pop(slot, None)
+        part, own = kept.pop(slot, None), 0
         if part and ids[:len(part)] == part:
-            at = len(part)
+            at = own = len(part)              # (own: what this request had read before it gave way; DONE calls it reused, as the engine does)
         for q in range(at + CH, len(ids) - 1, CH):
             time.sleep(PACE)
             if ((q - at) // CH) % PPK:   # --pp-every K: a PP line and a boundary every K chunks
                 continue
             print(f"PP {q} {len(ids)} 1 1", flush=True)
             hush("read")
+            while b"NOWHERE" in pbx and (deaf or not stop.is_set()):        # its read gets nowhere, and the others go on
+                time.sleep(STEP)
+                if active:
+                    window()
             held = []
             while True:
                 try:
@@ -191,14 +209,14 @@ while True:
             if log:
                 log.write(f"YIELD {given[0]} {given[1]}\n"); log.flush()
             print(f"YIELDED {given[0]} {given[1]} {number}", flush=True)
-            print(f"DONE 0 {len(ids)} 5.0 0.0 cancel 0 0 {reused(ids)}", flush=True)
+            print(f"DONE 0 {given[1]} 5.0 0.0 cancel 0 0 {own or reused(ids)}", flush=True)     # (as far as it got, as the engine)
             if slot is not None:
                 print(f"BADM {slot} 0", flush=True)
             if b"SQUAT" in pbx:               # ... and the slot has a stream nobody knows of when it comes back (#1994)
                 active[given[0]] = [list(b"z" * 60) + [257], 200, 0]
             continue
         if slot is not None and joined and not stop.is_set():
-            print(f"DONE 0 {len(ids)} 5.0 0.0 length 0 0 {reused(ids)}", flush=True)
+            print(f"DONE 0 {len(ids)} 5.0 0.0 length 0 0 {own or reused(ids)}", flush=True)
             active[slot] = [toks, max_new, 0]
             print(f"BADM {slot} 1", flush=True)
             continue
@@ -220,7 +238,7 @@ while True:
             if any(x and x.startswith(("GEN ", "BGEN ")) for x in list(lines.queue)):
                 print("ERR a request came before the last one's end", flush=True)      # its slot and its turn are nobody else's yet
                 sys.exit(1)
-        print(f"DONE {out} {len(ids)} 5.0 {out * STEP * 1000:.1f} {fin} 0 0 {reused(ids)}", flush=True)
+        print(f"DONE {out} {len(ids)} 5.0 {out * STEP * 1000:.1f} {fin} 0 0 {own or reused(ids)}", flush=True)
         if slot is not None:
             cont = fin == "length" and max_new > 1
             if cont:
@@ -550,6 +568,29 @@ class PickSlot(unittest.TestCase):
         self.assertEqual(v[0]["state"], "decoding")
         self.assertEqual(v[0]["generated"], 4)
         self.assertEqual(v[1], {"slot": 1, "state": "idle", "held_tokens": 2})
+
+
+def in_line(engine, prompt, looked, turns=0, has_slot=False):
+    """Somebody among those who wait for the engine, of whom nothing else is there: when it last looked, how many turns it has waited, and whether it can go on without a free slot (that
+    matters with reads_in_order alone)."""
+    entry = [prompt, object(), (), engine.ctl_epoch - turns, looked]
+    if engine.in_order:
+        client = threading.Event()
+        client._ticket = next(engine.tickets)
+        entry = Waits(entry, client, -1 if has_slot else None)
+    engine.wait_lens.append(entry)
+    engine.waiting += 1
+    return entry
+
+
+class InOrder:
+    """For a class of tests once more with reads_in_order on: the rules of who gives way to whom stay as they are."""
+
+    def setUp(self):
+        on = mock.patch.object(StrataEngine, "in_order", True)
+        on.start()
+        self.addCleanup(on.stop)
+        super().setUp()
 
 
 class FakeEngineCase(unittest.TestCase):

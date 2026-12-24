@@ -178,6 +178,21 @@ class Written(unittest.TestCase):
         write(messages[:3], None, {}, store=False)          # (a token count is no turn)
         self.assertEqual(len(write.kept), 2)
 
+    def test_a_refused_prompt_is_not_kept(self):
+        """Neither its text nor its tokens, whether nothing fits behind the prompt or only not so long an answer.  What others have stays."""
+        with mock.patch.dict("os.environ", FNX_DS41_PROMPT_KEPT="1"):
+            svc = Service(MockEngine(self.tok, "ok", max_context=4096), self.tok, self.template)
+        other = [{"role": "user", "content": "another"}]
+        svc.prepare(other, None, {}, 16)
+        for words, fits, max_new in ((9000, True, None), (9000, False, 16), (9, False, 1 << 20)):
+            with self.subTest(words=words, fits=fits):
+                svc.fit_max_tokens = fits
+                asks = [{"role": "user", "content": "word " * words}, {"role": "assistant", "content": ""}, {"role": "user", "content": "and?"}]    # (the empty turn is left out)
+                with self.assertRaisesRegex(ValueError, "exceeds the context"):
+                    svc.prepare(asks, None, {}, max_new)
+                self.assertEqual([k[0] for k in svc.written.kept], [other])
+                self.assertEqual([e[2] for e in svc.prompts.entries], [svc.encode_prompt(other, None, {}, store=False)])
+
     def test_what_is_left_to_the_template(self):
         write, user = Ds41Prompt(self.tags), {"role": "user", "content": "q"}
         call = {"id": "c", "function": {"name": "f", "arguments": {}}}
