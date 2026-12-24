@@ -302,6 +302,24 @@ One agent alone gets 83 tokens a second with every read and pause in it, 124 whi
 A window takes 24.3 ms alone and 13.3 ms more for each other stream that writes at the same time (12.3 to 14.5); while others are read, a writer stands still for 0.51 s of each second. What the 13.3 ms are made of (`window_bill.py`, from the engine's own accounts every five seconds): 2.7 the cards' own rows, 2.6 waiting for the CPU's experts,
 0.4 the draft; the remaining 7.7 a window waits for the other group's window to leave the stage. That last part is a difference between two accounts, not measured by itself.
 
+## Reads handed over from stage to stage (#75)
+
+A read begins on the first stage as soon as the one before has left it (`FNX_DS41_READ_LINE=2`), and whoever writes stands still for 150 ms at most before a window gets in between. On and off every 40 s within one run (`FNX_DS41_READ_LINE_IN_TURN=40`), all-3-8615b020, profile 256 without the night's winners; judged by the prefill
+agent's `verdict_line.py`, whose limits were written down before any run.
+
+| | Four agents, 907 s (`1224-153140-arm8-line-four2`) | Six agents, 489 s (`1224-151450-arm8-line-six2`) |
+|---|---|---|
+| Turns an hour at equal work | **+6.5%** (0.3 to 12.7), +2% asked for | +2.3% (-7 to +10), +4% asked for: **missed** |
+| Longest pause inside a reply, off and on | 0.65, 0.80 s (1.0 allowed) | 0.78, 0.90 s |
+| 19 in 20 first words within | 3.4 to 2.5 s (-28%, -41 to -17) | 4.3 to 3.0 s (-31%, -45 to -3) |
+| A stream waits before its own read, a turn | 0.74 to 0.36 s | 1.04 to 0.55 s |
+| Tokens/s a stream, waits in it | 24.7 to 26.3 (+6%, -8 to +27) | 17.6 to 18.9 (+8%, -11 to +30) |
+
+- `window_rate.py`, which leaves five seconds out behind each switch, says +5% (0 to 11) and +6% (0 to 11). One such run is exact to 3 to 4%.
+- With six agents the pool of 983,040 positions ran short in the last 31 s, and seven conversations were parked, all while it was on. A second run ends before that; both are to be judged together.
+- The first form failed in the morning on a pause of 1.30 s. In the lab the second gives the same bits and first words as one read after another.
+- It can't run together with `FNX_DS41_ADAPT_PAUSE`, which moves experts in the pauses it does away with.
+
 ## Do the CPUs sleep between two jobs?
 
 No (2026-12-24, four agents at work, three times ten seconds, `idle_states.py`). The pool's cores are awake 97 to 100% of the time; they go into C6, out of which a core comes after 133 us, 1 to 8 times a second and then stay there for
