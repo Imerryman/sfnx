@@ -25,6 +25,7 @@ constexpr Meets MEETS[] = {
     {"FNX_DS41_BULK_FETCH", "4", "FNX_DS41_BULK_ROWS", "512", false, "it is a bulk read's"},
     {"FNX_DS41_BULK_FETCH", "4", "FNX_DS41_PIN", "1", false, "the cards fetch the experts from RAM themselves"},
     {"FNX_DS41_BULK_FETCH", "4", "FNX_DS41_ADAPT", "1", false, "a read's first chunk guesses by what the exchange has counted"},
+    {"FNX_DS41_ADAPT_PAUSE", "1", "FNX_DS41_BULK_ROWS", "512", false, "it is in a bulk read that a stage waits"},
     {"FNX_DS41_ADAPT_PAUSE", "1", "FNX_DS41_ADAPT", "1", false, "it is the exchange that moves experts"},
     {"FNX_DS41_ADAPT_PAUSE", "1", "FNX_DS41_PIN", "1", false, "the cards fetch the experts from RAM themselves"},
     {"FNX_DS41_ANSWER_HALVES", "1", "FNX_DS41_ANSWER_QUADS", "1", true, "the answer in words of four has no halves to add"},
