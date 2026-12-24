@@ -187,15 +187,12 @@ bin/ds41_merge_test: build/tool_ds41_merge_test.o build/ds41_attn.o build/ds41_k
 	@mkdir -p bin
 	$(NVCC) $(NVFLAGS) -o $@ $^
 
-# the kernels behind src/ds41_tries.hpp against the ones they stand in for: every byte, and times by turns (one card, the sums on four; no model file). Each has its kernels' source inside
-DS41_BIN += bin/ds41_tries_attn_test bin/ds41_tries_kern_test bin/ds41_tries_bulk_test
-DS41_GOALS += bin/ds41_tries_attn_test bin/ds41_tries_kern_test bin/ds41_tries_bulk_test
+# the kernels behind src/ds41_tries.hpp against the ones they stand in for: every byte, and times by turns (one card, no model file). Each has its kernels' source inside
+DS41_BIN += bin/ds41_tries_attn_test bin/ds41_tries_bulk_test
+DS41_GOALS += bin/ds41_tries_attn_test bin/ds41_tries_bulk_test
 bin/ds41_tries_bulk_test: build/tool_ds41_tries_bulk_test.o build/ds41_attn.o build/ds41_kernels.o build/ds41_model.o build/gguf.o
 	@mkdir -p bin
 	$(NVCC) $(NVFLAGS) -o $@ $^ -lcublas -lcuda
-bin/ds41_tries_kern_test: build/tool_ds41_tries_kern_test.o build/ds41_model.o build/gguf.o
-	@mkdir -p bin
-	$(NVCC) $(NVFLAGS) -o $@ $^
 
 # what a kernel costs for coming after others (prints; no model file)
 DS41_GOALS += bin/ds41_code_test

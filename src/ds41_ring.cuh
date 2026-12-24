@@ -12,7 +12,6 @@
 #pragma once
 #include "ds41_combine.cuh"
 #include "ds41_model.hpp"
-#include "ds41_tries.hpp"
 #include "ds41_window_option.hpp"
 #include "ds41_words.cuh"
 #include "model.hpp"
@@ -148,9 +147,7 @@ static __global__ void direct(StageRing r, float* x, int T, const unsigned* tagp
 }
 // direct's sum, in its order, with a pair of columns a word (ds41_words.cuh has the rules).
 // FROM: this card's values are not in x yet but as moe_combine finds them
-// LOOKS (FNX_DS41_THREE_LOOKS), with the witness apart: a thread's words of its chunk are all looked at first, on their way together, and then taken one after the other as before. Each word that was
-// whole is taken as it was seen (nobody else writes it again before a later launch's witness), and one that was not is waited for in its turn
-template <int COUNT, bool FROM = false, bool LOOKS = false>
+template <int COUNT, bool FROM = false>
 static __global__ void pairs(StageRing r, float* x, int T, int call, Combine f) {
     constexpr int WORDS = N / 2, LEN = WORDS / COUNT, STEPS = COUNT - 1;
     static_assert(N % (2 * COUNT) == 0, "a chunk is whole words");
@@ -166,22 +163,12 @@ static __global__ void pairs(StageRing r, float* x, int T, int call, Combine f) 
     for (int e = tid; e < STEPS * T * LEN; e += nt) {   // my part of the others' chunks
         const int row = e / LEN, j = e - row * LEN, s = row / T, t = row - s * T, c = (r.card + STEPS - s) % COUNT;
         const float2 mine = own(t, c * LEN + j);
-        put_pair<LOOKS ? PLAIN : AT_SUM>(r.peer_in[c] + in0 + (size_t(s) * r.pitch + t) * LEN + j, mine.x, mine.y, r.err, !r.apart && !t && !j);   // (the first word of each part is the witness, ds41_words.cuh)
+        put_pair<AT_SUM>(r.peer_in[c] + in0 + (size_t(s) * r.pitch + t) * LEN + j, mine.x, mine.y, r.err, !r.apart && !t && !j);   // (the first word of each part is the witness, ds41_words.cuh)
     }
     for (int e = tid; e < T * LEN; e += nt) {   // my chunk, for everybody
         const int t = e / LEN, j = e - t * LEN;
         const size_t at = size_t(t) * WORDS + lo + j;
         float2 sum = own(t, lo + j);
-        if constexpr (LOOKS) {
-            unsigned long long *from[STEPS], seen[STEPS];
-#pragma unroll
-            for (int s = 0; s < STEPS; ++s) from[s] = r.in + in0 + (size_t(s) * r.pitch + t) * LEN + j, seen[s] = look(from[s]);
-#pragma unroll
-            for (int s = 0; s < STEPS; ++s) {
-                const float2 other = pair_of(take_seen(from[s], seen[s], patience));
-                sum.x += other.x, sum.y += other.y;
-            }
-        } else
 #pragma unroll
         for (int s = 0; s < STEPS; ++s) {
             const float2 other = take_pair<AT_SUM>(r.in + in0 + (size_t(s) * r.pitch + t) * LEN + j, patience, !r.apart && !t && !j);
@@ -218,10 +205,7 @@ inline void stage_sum(const StageRing& r, float* x, int T, const unsigned* tag, 
             StageRing q = r;
             q.turns.tag = tag;
             const Combine f = from ? *from : Combine{};
-            if (r.count == 4 && r.apart && tried(TRY_THREE_LOOKS)) {
-                if (from) ring_detail::pairs<4, true, true><<<blocks,256,0,st>>>(q, x, T, call, f);
-                else ring_detail::pairs<4, false, true><<<blocks,256,0,st>>>(q, x, T, call, f);
-            } else if (r.count == 2 && from) ring_detail::pairs<2, true><<<blocks,256,0,st>>>(q, x, T, call, f);
+            if (r.count == 2 && from) ring_detail::pairs<2, true><<<blocks,256,0,st>>>(q, x, T, call, f);
             else if (r.count == 2) ring_detail::pairs<2><<<blocks,256,0,st>>>(q, x, T, call, f);
             else if (from) ring_detail::pairs<4, true><<<blocks,256,0,st>>>(q, x, T, call, f);
             else ring_detail::pairs<4><<<blocks,256,0,st>>>(q, x, T, call, f);
