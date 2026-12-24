@@ -1,5 +1,6 @@
 // The checked loader and the native copy cache shared by the Engine and prefix checker.
 #pragma once
+#include "ds41_attn_range.hpp"
 #include "ds41_model.hpp"
 #include "model.hpp"
 #include "ds41_adapt.hpp"
@@ -32,6 +33,7 @@ struct Runtime {
     int prompt_rows = MAXT;
     bool prompt_pipeline = false;
     BulkOption bulk, bulk_now;   // FNX_DS41_BULK_ROWS: what the plan and the pool have room for; the present Engine's, as much or less
+    Fp16Range fp16;        // what the present Engine's weights allow at most in fp16 (need_fp16, wherever a path that reads it is switched on)
     int routed_tile = 0;   // captured with this Model's target graphs
     bool sum_first = false;  // FNX_DS41_SUM_FIRST: the cards' experts are summed before the CPU's answer; the present Engine's
     bool dense_fast = false; // FNX_DS41_DENSE_FAST: a layer's projections by dense_rows; the present Engine's

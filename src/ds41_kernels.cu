@@ -1805,4 +1805,42 @@ void q81_f16(const void* q, int n, int T, uint16_t* y, cudaStream_t st) {
     ck("q81_f16");
 }
 
+// ---- a matrix's longest row and largest element (ds41_attn_range.hpp)
+__global__ void k_matrix_most(const int8_t* q, const uint16_t* d, int kb, int rows, unsigned* words) {   // a warp a row in turn, a lane a block
+    const int lane = threadIdx.x & 31, warps = blockDim.x / 32;
+    float longest = 0.0f, most = 0.0f;
+    const auto more = [](float a, float b) { return isfinite(b) ? fmaxf(a, b) : INFINITY; };   // (what is not finite stays)
+    for (int r = blockIdx.x * warps + (threadIdx.x >> 5); r < rows; r += gridDim.x * warps) {
+        float sum = 0.0f;
+        for (int b = lane; b < kb; b += 32) {
+            const int4* v = reinterpret_cast<const int4*>(q + ((size_t) r * kb + b) * 32);
+            int s = 0, top = 0;
+#pragma unroll
+            for (int i = 0; i < 2; ++i) {
+                const int w[4] = {v[i].x, v[i].y, v[i].z, v[i].w};
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    s = __dp4a(w[j], w[j], s);
+#pragma unroll
+                    for (int k = 0; k < 32; k += 8) top = max(top, abs((int) (int8_t) (w[j] >> k)));
+                }
+            }
+            const float scale = fabsf(__half2float(__ushort_as_half(d[(size_t) r * kb + b])));
+            sum += scale * scale * (float) s, most = more(most, scale * (float) top);
+        }
+        longest = more(longest, wsum(sum));
+    }
+    atomicMax(words, __float_as_uint(longest)), atomicMax(words + 1, __float_as_uint(most));   // (floats that are not negative lie in the order of their bits)
+}
+MatrixMost matrix_most(const Q8S& w, int K, int rows, unsigned* words, cudaStream_t st) {
+    need(w.q && w.d && words && K >= 32 && K % 32 == 0 && rows >= 1 && (size_t) w.q % 16 == 0, "matrix_most: Q8_0 rows in the split layout and two words");
+    bool ok = cudaMemsetAsync(words, 0, 8, st) == cudaSuccess;
+    k_matrix_most<<<std::min(640, (rows + 7) / 8), 256, 0, st>>>(w.q, w.d, K / 32, rows, words);
+    ck("matrix_most");
+    float got[2];
+    ok = ok && cudaMemcpyAsync(got, words, 8, cudaMemcpyDeviceToHost, st) == cudaSuccess && cudaStreamSynchronize(st) == cudaSuccess;
+    need(ok, "matrix_most: its answer did not come back");
+    return {std::sqrt(got[0]), got[1]};
+}
+
 }  // namespace fnx::ds41
