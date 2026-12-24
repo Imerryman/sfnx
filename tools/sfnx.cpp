@@ -1374,6 +1374,15 @@ struct Server {
         sl.t0 = std::chrono::steady_clock::now();
         finish_slot(i, fnx::Finish::cancel);
     }
+    // While there is one, the reads in line hold back: for every window that whoever writes stands still for, be it theirs or not. Beside two reads a window waited in every
+    // layer for a piece of theirs on the CPU, and whoever wrote for over a second
+    struct Held {
+        fnx::Engine& e;
+        const bool on;
+        Held(fnx::Engine& engine, bool hold) : e(engine), on(hold) { if (on) e.line_hold(true); }
+        ~Held() { if (on) e.line_hold(false); }
+        Held(const Held&) = delete;
+    };
     // The oldest is through both stages: its lane is a lane again, and its first word comes, or its end if nobody wants it any more
     void book_read() {
         drain_pipe();
@@ -1384,6 +1393,7 @@ struct Server {
         sl.on_way = false;
         sl.read_ms = f.st.prompt_ms;
         if (slot_stopped(f.slot)) return said_nothing(f.slot);   // (too late for its piece)
+        const Held held(e, !line.empty());   // (the word has a window of its own)
         first_word(f.r, f.st, true);
     }
     // FNX_BATCH_TRACE=1: a line for every window beside reads in line, by the clock of `prompts go in line`: how long after the last one it began and what this thread did
@@ -1414,14 +1424,7 @@ struct Server {
         const auto spent = [&] { return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - from).count(); };
         switch (next.what) {
             case sfnx::ReadsNext::window: {
-                // The reads hold back meanwhile: beside two of them a window waited in every layer for a piece of theirs on the CPU, and whoever writes for over a second.
-                // Not one long read alone, beside which they go on all the time: it would never get anywhere
-                struct Held {
-                    fnx::Engine& e;
-                    const bool on;
-                    explicit Held(fnx::Engine& engine, bool hold) : e(engine), on(hold) { if (on) e.line_hold(true); }
-                    ~Held() { if (on) e.line_hold(false); }
-                } held(e, !now.shared);
+                const Held held(e, !now.shared);   // (one long read alone goes on beside them: they have windows all the time then, and it would never get anywhere)
                 bool ran = false;
                 try {
                     ran = decode_step();
@@ -1495,6 +1498,9 @@ struct Server {
             decode_step();
             drain_pipe();
         }
+#if READS_IN_LINE
+        const Held held(e, !line.empty());   // (so short that it is read in windows, whoever is on their way)
+#endif
         const auto [donor, clone_n, donor_tokens, donor_shared] = donor_for(r);
         double clone_ms = 0;
         fnx::GenStats st;
