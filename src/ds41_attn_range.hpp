@@ -22,6 +22,12 @@ inline float largest(const float* w, int n) {   // of the absolute values; infin
 }
 inline float normed_most(const float* norm, int n) { return largest(norm, n) * std::sqrt(float(n)); }                              // a value, and the length, of a row of rms 1 times these weights
 inline float query_most(float row, const float* norm, int n) { return row * normed_most(norm, n) * std::sqrt(2.f) * 1.2f; }      // row: the length of the matrix's longest
+// Of a layer's own query matrix, "blk.7.attn_q_b.weight", what its norms' names begin with, "blk.7"; nothing for any other tensor (the indexer has a matrix of that name too, "blk.14.indexer.attn_q_b.weight",
+// and makes its queries from the layer's normed ones: no norm of its own)
+inline std::string query_layer(const std::string& name) {
+    const auto at = name.find('.', 4);
+    return name.compare(0, 4, "blk.") || at == std::string::npos || name.compare(at, std::string::npos, ".attn_q_b.weight") ? std::string() : name.substr(0, at);
+}
 struct Fp16Most {   // and the tensor that allows it
     float most = 0;
     std::string tensor;
