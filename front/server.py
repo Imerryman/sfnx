@@ -465,6 +465,7 @@ SLOT_GONE = object()
 # Any other stream ends at once, as if it had been closed. Only an engine whose streams know the word says so (`hands_over`).
 ENOUGH = object()
 END = object()   # (what next() gives at a stream's end)
+WAKE = "WAKE"   # put among the engine's lines for whoever reads there: somebody has come and waits (giveway_wake)
 
 
 def rest_of(stream):
@@ -808,6 +809,7 @@ class StrataEngine:
     last_err = None                      # #997: an ERR that was its last stdout line (death_note says it)
     batch = 0                            # --batch: the engine's batch slots (0: one request at a time)
     giveway_new = False                  # config "giveway_new_tokens": a read gives way by the tokens left to read (#656)
+    giveway_wake = False                 # config "giveway_wake": who comes to wait has the read under way look at once
 
     # `last`: the figures of the engine's last DONE line.  With batch slots several requests run at once, each on its
     # own thread, so each one reads its own request's figures (Service.run records them); one at a time, the one dict.
@@ -1221,6 +1223,8 @@ class StrataEngine:
                 # A client can leave before the first PP/token.  Poll its Event as often as _take_control does;
                 # the ten-second HTTP heartbeat is independent of how promptly STOP reaches the engine.
                 line = run.lines.get(timeout=0.5)
+                if line is WAKE:                         # (it looks now as after half a second of silence)
+                    raise queue.Empty
             except queue.Empty:
                 if cancel.is_set() and not stopped:
                     self._send("STOP", run)
@@ -1470,6 +1474,8 @@ class StrataEngine:
             entry = [prompt, who, let_in, self.ctl_epoch, time.monotonic()]
             self.waiting += 1
             self.wait_lens.append(entry)
+        if self.giveway_wake and (of := run or self.run).slot_q and of.ctl.locked():
+            of.lines.put(WAKE)                          # (its next look may be after the piece's end, and then the next piece is read as well)
         beat, alone = time.monotonic(), None            # alone: since when nobody else looks
         try:
             while True:
@@ -1672,6 +1678,8 @@ class StrataEngine:
                                     run.slot_claims.add(reserved)
                             if reserved is not None:
                                 self._send(f"BYIELD {reserved}", run)
+                    if self.giveway_wake:
+                        give_way()                          # (for whoever came while the lines were free, and did not get them: nobody was there to be woken)
                     for x in self._control(cancel, pending.append, stop_when=others, on_quiet=give_way, run=run):
                         while pending:
                             t = pending.pop(0)
@@ -1802,6 +1810,8 @@ class StrataEngine:
                             live["prompt_read"] = self.progress[0]
                             live["read_tok_s"] = self.read_meter.rate()
                     try:
+                        if self.giveway_wake:
+                            ask()                           # (as above)
                         for x in self._control(cancel, pending.append, on_quiet=lambda: (ask(), note_progress()), run=run):
                             while pending:
                                 t = pending.pop(0)
@@ -5645,7 +5655,7 @@ CONFIG_KEYS = frozenset((
     "sampling", "reasoning_effort", "reasoning_budget_tokens", "reasoning_close_retry", "answer_room", "kept_texts",
     "fit_max_tokens", "repeat_stop_tokens", "anthropic_thinking", "keep_past_reasoning",
     # admission
-    "giveway_new_tokens", "giveway_times",
+    "giveway_new_tokens", "giveway_times", "giveway_wake",
     # offline: each finished request's prompt and output tokens to a directory (front/capture.py)
     "capture"))
 # the "vision" section's keys (Vision.reader_args, vision_env and the CPU fallback read them)
@@ -6203,6 +6213,7 @@ def main(argv=None) -> int:
     if svc.capture is not None:
         print(f"[sfnx] capture: each finished request's prompt and output tokens go to {svc.capture.dir} "
               f"(at most {svc.capture.max_bytes / (1 << 30):g} GiB; the oldest hours go first)", flush=True)
+    StrataEngine.giveway_wake = cfg.get("giveway_wake") is True
     times = cfg.get("giveway_times", StrataEngine.YIELDS_MAX)
     if not isinstance(times, int) or isinstance(times, bool) or times < 0:
         raise SystemExit(f"[sfnx] config giveway_times: a count, not {times!r}")
