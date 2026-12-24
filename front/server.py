@@ -1926,9 +1926,11 @@ class StrataEngine:
             except EngineDied:
                 pass
             bdone_in = False
-            if phase == "slot" and slot is not None and out and out[-1] in self.eos_ids and self.gen == run.gen:
+            if phase == "slot" and slot is not None and out and out[-1] in self.eos_ids:
                 try:
-                    bd = self._bdone_after_eos(slot, sq)    # (#1869) the slot's figures, not the admission's
+                    # (#1869) the slot's figures, not the admission's.  With another engine running by now as well: what
+                    # this one had said is in the request's own queue, and its end mark behind it.
+                    bd = self._bdone_after_eos(slot, sq)
                     if bd is not None:
                         self._apply_bdone(self._parse_bdone(bd, run))
                         bdone_in = True
