@@ -635,10 +635,12 @@ struct BulkStage {
     struct Packed {
         size_t count, gu, dn, w, row, at, item;
         int jobs, picks, rows;
+        int longs, middle, shorts;   // of the jobs, in this order: those that k_moe_mma has, of 9 to 16 rows and of up to 8 (FNX_DS41_SHORT_JOBS; else all are longs)
     };
-    Packed pack(const BulkLaunch& j) {
+    Packed pack(BulkLaunch j) {
         const size_t jobs = j.gu.size() * sizeof(BigJob), P = size_t(j.picks());
-        const int count = int(j.gu.size());
+        const BulkSizes sizes = tried(TRY_SHORT_JOBS) && rt.mx_split ? bulk_by_size(j) : BulkSizes{int(j.gu.size()), 0, 0};
+        const int count = sizes.longs;
         const auto put = [&](const void* from, size_t bytes) {
             const size_t o = blob_at;
             blob_at = (blob_at + bytes + 255) / 256 * 256;
@@ -647,7 +649,7 @@ struct BulkStage {
             return o;
         };
         Packed k;
-        k.jobs = count, k.picks = int(P), k.rows = int(j.row.size());
+        k.jobs = int(j.gu.size()), k.longs = sizes.longs, k.middle = sizes.middle, k.shorts = sizes.shorts, k.picks = int(P), k.rows = int(j.row.size());
         k.count = put(&count, 4), k.gu = put(j.gu.data(), jobs), k.dn = put(j.dn.data(), jobs), k.w = put(j.w.data(), P * 4);
         k.row = put(j.row.data(), j.row.size() * 4), k.at = put(j.at.data(), j.at.size() * 4), k.item = put(j.item.data(), P * 4);
         return k;
@@ -664,9 +666,15 @@ struct BulkStage {
     template <class Gu, class Dn, class Ff> void launch(const Packed& j, float lim, Gu gu, Dn dn, Ff ff) {
         each([&](int c, CardBuf& q, BulkCard& w) {
             const auto ints = [&](size_t o) { return reinterpret_cast<const int*>(w.blob + o); };
-            bulk::experts(gu(c, q, w), reinterpret_cast<const BigJob*>(w.blob + j.gu), ints(j.count), j.jobs, w.x16, w.gu, w.st);
+            const auto products = [&](const bulk::Experts& e, size_t at, const uint16_t* x, float* y) {
+                const auto* jobs = reinterpret_cast<const BigJob*>(w.blob + at);
+                if (j.longs) bulk::experts(e, jobs, ints(j.count), j.longs, x, y, w.st);
+                if (j.middle) bulk::experts_short(e, jobs + j.longs, j.middle, 2, x, y, w.st);
+                if (j.shorts) bulk::experts_short(e, jobs + j.longs + j.middle, j.shorts, 1, x, y, w.st);
+            };
+            products(gu(c, q, w), j.gu, w.x16, w.gu);
             bulk::swiglu(w.gu, ff(c), j.picks, reinterpret_cast<const float*>(w.blob + j.w), lim, w.h16, w.st);
-            bulk::experts(dn(c, q, w), reinterpret_cast<const BigJob*>(w.blob + j.dn), ints(j.count), j.jobs, w.h16, w.part, w.st);
+            products(dn(c, q, w), j.dn, w.h16, w.part);
             bulk::add_items(w.bo, w.part, ints(j.row), ints(j.at), ints(j.item), j.rows, w.st);
         });
     }

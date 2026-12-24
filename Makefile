@@ -190,6 +190,13 @@ bin/ds41_merge_test: build/tool_ds41_merge_test.o build/ds41_attn.o build/ds41_k
 	@mkdir -p bin
 	$(NVCC) $(NVFLAGS) -o $@ $^
 
+# the kernels behind src/ds41_tries.hpp against the ones they stand in for: every byte, and times by turns (one card, no model file). Each has its kernels' source inside
+DS41_BIN += bin/ds41_tries_attn_test bin/ds41_tries_bulk_test
+DS41_GOALS += bin/ds41_tries_attn_test bin/ds41_tries_bulk_test
+bin/ds41_tries_bulk_test: build/tool_ds41_tries_bulk_test.o build/ds41_attn.o build/ds41_kernels.o build/ds41_model.o build/gguf.o
+	@mkdir -p bin
+	$(NVCC) $(NVFLAGS) -o $@ $^ -lcublas -lcuda
+
 # how fast the CPU pool's answer reaches a stage's cards, by where the mailbox lies and how it is written and read (two or four cards of one socket; no model file)
 DS41_BIN += bin/ds41_answer_test
 DS41_GOALS += bin/ds41_answer_test
@@ -595,6 +602,9 @@ build/ds41_attn.o: src/ds41_attn.cu src/ds41_attn.hpp src/ds41_index_warp.hpp sr
 bin/ds41_top_test bin/ds41_attn_test: bin/%: tools/%.cu tools/ds41_attn_test_util.hpp src/ds41_attn.hpp src/ds41_ref.hpp build/ds41_attn.o $(STAMPS)
 	mkdir -p bin
 	$(NVCC) $(DS41_ATTN_FLAGS) -o $@ $< build/ds41_attn.o
+bin/ds41_tries_attn_test: tools/ds41_tries_attn_test.cu tools/ds41_tries_test.hpp $(wildcard src/ds41_attn*) src/ds41_small.cuh src/ds41_pick.cuh src/ds41_pick_share.cuh src/ds41_tries.hpp $(STAMPS)
+	mkdir -p bin
+	$(NVCC) $(DS41_ATTN_FLAGS) -o $@ $<
 # ds41 WP8 attention rules end
 
 # ---- ds41 WP11b
