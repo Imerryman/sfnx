@@ -1,6 +1,6 @@
 // How fast does the CPU pool's answer reach a stage's cards, and does it arrive whole? Without a model: threads on both sockets write their parts into a mailbox as the pool does (cpu_mailbox.hpp), the cards
 // of one stage wait for the number and add the parts up, all at the same time. Every row is compared, bit for bit, with (x + part 0) + part 1.
-//   ds41_answer_test     two or four visible cards of one socket, those behind one switch side by side
+//   ds41_answer_test [busy]     two or four visible cards of one socket, those behind one switch side by side; busy: ten more threads a node read the RAM all the time, as the pool does for the next request
 // By turns: where the mailbox lies (the cards' own node or the other), how the writers store (through their caches, as the pool does, or streaming), and how the cards read:
 //   today      tier::k_tier_wait_add's way: four blocks, uncached loads of 16 bytes, one part after the other
 //   lines      plain loads behind the acquire of the number (whole lines), a few places' two parts on their way together, in so many blocks
@@ -12,6 +12,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <functional>
@@ -163,6 +164,45 @@ public:
         while (done_.load(std::memory_order_acquire) != threads_.size()) _mm_pause();
     }
 };
+// The RAM as busy as when the pool reads experts: threads that stream over memory of their own node
+class Load {
+    std::vector<std::thread> threads_;
+    std::atomic<bool> stop_{false};
+    std::atomic<long long> read_{0};
+
+public:
+    static constexpr int THREADS = 10;
+    explicit Load(bool on) {
+        for (int p = 0; on && p < NODES; ++p) {
+            const auto cpus = cpus_of(p);
+            for (int w = 0; w < THREADS; ++w)
+                threads_.emplace_back([this, cpu = cpus[size_t(w + 2 + WRITERS) % cpus.size()]] {
+                    cpu_set_t set;
+                    CPU_ZERO(&set);
+                    CPU_SET(cpu, &set);
+                    sched_setaffinity(0, sizeof set, &set);
+                    constexpr size_t FLOATS = size_t(64) << 20;
+                    std::unique_ptr<float, void (*)(void*)> mem(static_cast<float*>(std::aligned_alloc(4096, FLOATS * 4)), std::free);
+                    std::memset(mem.get(), 1, FLOATS * 4);
+                    __m128 keep = _mm_setzero_ps();
+                    while (!stop_.load(std::memory_order_relaxed))
+                        for (size_t at = 0; at < FLOATS && !stop_.load(std::memory_order_relaxed); at += 1 << 18) {
+                            for (size_t i = at; i < at + (1 << 18); i += 16) keep = _mm_add_ps(keep, _mm_load_ps(mem.get() + i));
+                            read_.fetch_add(1 << 20, std::memory_order_relaxed);
+                        }
+                    volatile float sink = _mm_cvtss_f32(keep);
+                    (void) sink;
+                });
+        }
+    }
+    ~Load() { stop_ = true; for (auto& t : threads_) t.join(); }
+    double gbs() {   // over a tenth of a second
+        const long long a = read_.load();
+        const double t0 = now_us();
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        return double(read_.load() - a) / (now_us() - t0) / 1000;
+    }
+};
 struct Card {
     float *x = nullptr, *out = nullptr;
     unsigned* words = nullptr;             // [4][MOST_BLOCKS], by who writes them
@@ -172,7 +212,7 @@ struct Card {
 struct Way { const char* name; int blocks, share; void (*launch)(const Read&, int, cudaStream_t); };   // share: cards that divide the columns among them
 template <bool LINES, int U> void launch(const Read& r, int blocks, cudaStream_t st) { k_read<LINES, U><<<blocks, 256, 0, st>>>(r); }
 
-void run() {
+void run(bool busy) {
     int n = 0;
     ck(cudaGetDeviceCount(&n));
     if (n != 2 && n != 4) throw std::runtime_error("two or four visible cards of one socket");
@@ -193,6 +233,8 @@ void run() {
     }
     std::printf("\n");
     Pool pool;
+    Load load(busy);
+    if (busy) std::this_thread::sleep_for(std::chrono::seconds(2)), std::printf(" the RAM is read at %.0f GB/s meanwhile\n", load.gbs());
     const Way ways[] = {{"today", 4, 1, launch<false, 1>},       {"uncached, 16 blocks", 16, 1, launch<false, 1>}, {"lines, 4 blocks", 4, 1, launch<true, 1>},      {"lines, 4 blocks, 2 places", 4, 1, launch<true, 2>},
                         {"lines, 16 blocks", 16, 1, launch<true, 1>}, {"lines, 16 blocks, 2 places", 16, 1, launch<true, 2>}, {"halves, today's loads", 4, 2, launch<false, 1>}, {"halves, lines, 16 x 2", 16, 2, launch<true, 2>},
                         {"quarters, today's loads", 4, 4, launch<false, 1>}, {"quarters, lines, 16 x 2", 16, 4, launch<true, 2>}};
@@ -263,9 +305,9 @@ void run() {
     std::printf("ds41_answer_test: PASS (%ld checks)\n", rows);
 }
 }  // namespace
-int main() {
+int main(int argc, char** argv) {
     try {
-        run();
+        run(argc > 1 && !std::strcmp(argv[1], "busy"));
         return 0;
     } catch (const std::exception& e) {
         std::printf("ds41_answer_test: FAILED: %s\n", e.what());
