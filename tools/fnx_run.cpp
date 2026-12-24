@@ -30,6 +30,8 @@
 // fnx_run MODEL.gguf park REF.bin C N DRAFT VOCAB OTHER.bin  windows ahead (FNX_AHEAD=1): a conversation parked after a reply that
 //                                             ended over a guess, brought back and gone on with: the plain windows' reply,
 //                                             rounds and drafts
+// fnx_run MODEL.gguf agent REF.bin C R DRAFT VOCAB N [N...]  an agent's turns behind C tokens, R of N new ones each: the time to the
+//                                             first word, and of it the read's, the checkpoint's and the n-gram table's
 // fnx_run MODEL.gguf drop REF.bin C           two processes: a saved state that cannot be dropped, the last stage's process held
 //                                             still with the command ring full, stops the pair: this process says so at once,
 //                                             the other ends (exit code 1) without what was sent before (a short FNX_PIPE_REPLY_S)
@@ -2800,8 +2802,8 @@ extern "C" int fnx_run_cmd(fnx::Model* model, int argc, char** argv) {
         return bad || !over ? 1 : 0;
     } else if (mode == "agent") {
         // an agent's turns one behind the other, as a server reads them: N tokens of REF that nobody has read before, R times for each N, then a checkpoint, then the first word (a
-        // window of one row). REF's first C tokens come before all that. `reads` has every read's text again from the second time on, and with FNX_NGRAM=disk its table rows
-        // then come from the cache: here they are as new as an agent's. The table's reads, and a number over the words' logits for runs of other settings to compare
+        // window of one row). REF's first C tokens come before all that. Text read a second time has its table rows from the cache (FNX_NGRAM=disk): here they are as new as an
+        // agent's. The table's reads, and a number over the words' logits for runs of other settings to compare
         if (argc < 9) { std::fprintf(stderr, "agent needs C R DRAFT VOCAB N [N...]\n"); return 2; }
         const int C = std::atoi(argv[4]), R = std::atoi(argv[5]);
         long all = C;
