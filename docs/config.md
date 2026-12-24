@@ -46,7 +46,7 @@ The front end reads these keys and stops at start on any other, naming it: `exe`
 `log`, `gpu` (the cards, as `CUDA_VISIBLE_DEVICES`), `parallel`, `engine_silence_s`, `vision`, `stage`, `tokenizer`, `kept_texts`,
 `model_name`, `host`, `port`, `api_key`, `allowed_hosts`, `api_monitor`, `sampling`, `reasoning_effort`,
 `reasoning_budget_tokens`, `reasoning_close_retry`, `answer_room`, `fit_max_tokens`, `repeat_stop_tokens`,
-`anthropic_thinking`, `keep_past_reasoning`, `giveway_new_tokens`, `giveway_times`, `capture`. The `vision` section takes `exe`, `cpu_exe`, `mmproj`, `model`, `gpu`, `threads`, `max_tokens`,
+`anthropic_thinking`, `keep_past_reasoning`, `giveway_new_tokens`, `giveway_times`, `reads_in_order`, `capture`. The `vision` section takes `exe`, `cpu_exe`, `mmproj`, `model`, `gpu`, `threads`, `max_tokens`,
 `min_tokens`, `cuda_device`, and needs `--vision` in `args`. Unknown `sampling` keys stop the start too.
 
 `kept_texts: N` (default 4): how many conversations' prompts the front end keeps as text and tokens. A returning conversation that is among them has only its new turn written and
@@ -65,6 +65,12 @@ and waits out any shorter cold read.
 
 `giveway_times: N` (default 2): how often one read gives way. Beside a read of a minute, agents ask for dozens of short turns, and from the third on
 they waited for its end. A request that has seen about eight others go first since it began to wait is the next one, so a long read among short ones comes to its end.
+
+`reads_in_order: true` (default off): requests that wait to be read get their turn in the order they came. Without it whoever wakes first has it, which is close to chance,
+for everybody who waits lines up anew every half second. The rules above come first: a read that gave way lets somebody else go before it, and lines up at the end. One whose
+client takes nothing any more is passed over after two seconds, and keeps its place for when it goes on.
+Beside a long read, with two streams that write and three conversations of short turns (DeepSeek, eight V100s), 19 in 20 first words came within 2.5 s and not 5.8, the mean was
+1.8 s and not 2.5, and the long read took 6% longer, for more of the short ones got in.
 
 A read that gave way leaves its part in its lane, and nobody else's prompt is read there until it is back, or has gone. Only when the K/V pool runs short is such a
 lane parked like any idle one: the part then comes back from the conversation cache. With the cache off (`--conversation-cache-mib 0`) the read begins anew.
