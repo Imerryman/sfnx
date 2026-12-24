@@ -567,8 +567,7 @@ struct Server {
     // slot i's request is ended by BSTOP <i>, or by a STOP that came while it was the latest request line (STOP acts on
     // the latest request, which here decodes in a slot)
     bool slot_stopped(int i) const {
-        const long n = slots[(size_t) i].seq;
-        return in.bstopped(i, n) || in.stop_upto.load() == n;
+        return in.stopped(i, slots[(size_t) i].seq);
     }
 
     // free pool pages until `need` are free: the idle lanes' conversations to host memory, least recently used first
@@ -1377,6 +1376,7 @@ struct Server {
         auto hints = r.hints;
         hints.before_copy = [this] { writers_first(); };
         hints.unless_stopped = [this, i, n = r.seq](const std::function<void()>& post) { return in.unless_stopped(i, n, post); };
+        hints.unwanted = [&in = in, i, n = r.seq] { return in.stopped(i, n); };   // (from then on until a stage begins it)
 #if FNX_DS41
         hints.under_way = say_progress;
 #endif
@@ -1489,7 +1489,7 @@ struct Server {
         const auto at = e.line_look();   // (all from this one: a read that began and got through between two looks would be booked without its answer)
         if (InLine& last = line.back(); !last.answered) {
             if (at.line.back().begun) answer(last);
-            else if (slot_stopped(last.slot) && withdraw(last)) return line.pop_back(), no_page.reset(), true;
+            else if ((at.line.back().unwanted || slot_stopped(last.slot)) && withdraw(last)) return line.pop_back(), no_page.reset(), true;
         }
         bool paused = false;
         for (const Slot& s : slots) paused = paused || s.paused;

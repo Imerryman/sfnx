@@ -1158,7 +1158,7 @@ long Bulk::post(const Prompt& p) {
     while (taken(f->hand)) ++f->hand;   // (one that has been collected is through, and so are the cards with its place)
     auto& h = I.hand.at(f->hand);
     VisitLine::Piece piece;
-    piece.lane = p.lane, piece.size = p.chunk.rows;
+    piece.lane = p.lane, piece.size = p.chunk.rows, piece.unwanted = p.unwanted;
     piece.visits = {{0, I.first[0]->sp.lo, I.first[0]->sp.hi}, {1, I.second->sp.lo, I.second->sp.hi}};
     piece.before = I.second->quick & 1 ? 1 : 1 + size_t(EG_LAYERS);
     piece.rows.push_back([&h, f] { f->prompt.embed(h.emb); });

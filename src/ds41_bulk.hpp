@@ -52,6 +52,7 @@ public:
         // as in Read, for all of its rows, and on another thread
         std::function<void(float* emb)> embed;
         std::function<void(int table, float* ple)> engram;
+        std::function<bool()> unwanted;   // VisitLine::Piece
     };
     void line(size_t most, int together);   // before the first of them, for so many at once. 0: the end, once what has begun is over
     long post(const Prompt&);             // its number in line

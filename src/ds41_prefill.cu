@@ -256,7 +256,7 @@ int Engine::prompt_bulk(const std::vector<int>& tokens) {
 
 int Engine::line_least() const { return std::max(2, m_.ds41_rt->bulk_now.least); }
 int Engine::line_most() const { return m_.ds41_rt->bulk_now.rows; }
-long Engine::line_post(const std::vector<int>& tokens) {
+long Engine::line_post(const std::vector<int>& tokens, std::function<bool()> unwanted) {
     const auto& rt = *m_.ds41_rt;
     const int n = int(tokens.size()), pos0 = pos_;
     if (!bulk_ || !read_line_.how) throw std::logic_error("ds41 read line: FNX_DS41_READ_LINE is off");
@@ -272,7 +272,7 @@ long Engine::line_post(const std::vector<int>& tokens) {
     all->assign(history_.begin(), history_.end());
     all->insert(all->end(), tokens.begin(), tokens.end());
     ds41::Bulk::Prompt p;
-    p.lane = cur_, p.pos0 = pos0;
+    p.lane = cur_, p.pos0 = pos0, p.unwanted = std::move(unwanted);
     p.chunk = {n, 0, rt.bulk_now.skip != 1};
     p.embed = [this, all, pos0, n](float* emb) {
         for (int t = 0; t < n; ++t) embed_token((*all)[size_t(pos0 + t)], pos0 + t, emb + size_t(t) * N);

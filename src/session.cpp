@@ -174,18 +174,6 @@ Session::Session(Engine& e, int K, int lookup_k, std::vector<int> eos, int turn,
 
 bool Session::is_eos(int t) const { return std::find(eos_.begin(), eos_.end(), t) != eos_.end(); }
 
-// A read that is stopped on its way, or fails, leaves by a throw. What it has put into the cache by then takes of the budget like everything else
-void Session::read(const std::vector<int>& prompt, GenStats& st, const std::function<void(int, int)>& progress, const ReadHints& hints) {
-    const auto t0 = std::chrono::steady_clock::now();
-    try {
-        read_prompt_(prompt, st, progress, hints);
-    } catch (...) {
-        st.prompt_ms = ms_since(t0);   // (a read that is stopped or gives way took its time as well, and its DONE says so)
-        evict(0);
-        throw;
-    }
-}
-
 struct Session::Begun {
     size_t at = 0, body = 0;   // what the lane holds of the prompt, and what it is to hold
     Stops stops;
@@ -196,6 +184,18 @@ struct Session::Begun {
     GenStats st;
     long id = 0;
 };
+
+// A read that is stopped on its way, or fails, leaves by a throw. What it has put into the cache by then takes of the budget like everything else
+void Session::read(const std::vector<int>& prompt, GenStats& st, const std::function<void(int, int)>& progress, const ReadHints& hints) {
+    const auto t0 = begun_ && begun_->prompt == prompt ? begun_->t0 : std::chrono::steady_clock::now();   // (what line_begin() has got ready for it is part of its time)
+    try {
+        read_prompt_(prompt, st, progress, hints);
+    } catch (...) {
+        st.prompt_ms = ms_since(t0);   // (a read that is stopped or gives way took its time as well, and its DONE says so)
+        evict(0);
+        throw;
+    }
+}
 
 void Session::read_prompt_(const std::vector<int>& prompt, GenStats& st, const std::function<void(int, int)>& progress, const ReadHints& hints) {
     Begun b;
@@ -222,7 +222,7 @@ long Session::line_begin(const std::vector<int>& prompt, GenStats& st, const Rea
             return alone ? ALONE : IN_WINDOWS;
         }
         if (b->near) checkpoint(live_, st);
-        const auto post = [&] { b->id = e_.line_post(std::vector<int>(prompt.begin() + (long) b->at, prompt.begin() + (long) b->body)); };
+        const auto post = [&] { b->id = e_.line_post(std::vector<int>(prompt.begin() + (long) b->at, prompt.begin() + (long) b->body), hints.unwanted); };
         if (!hints.unless_stopped) post();
         else if (!hints.unless_stopped(post)) return evict(0), STOPPED;
         line_ = std::move(b);

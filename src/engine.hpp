@@ -253,7 +253,7 @@ public:
     const ds41::ReadLine& read_line() const { return read_line_; }
     int line_least() const;
     int line_most() const;
-    long line_post(const std::vector<int>& tokens);
+    long line_post(const std::vector<int>& tokens, std::function<bool()> unwanted = {});   // unwanted: ds41::VisitLine::Piece
     bool line_drop(long id);
     void line_book(long id);   // it is through; its lane is the current one then
     ds41::LineLook line_look() const;            // how all of them stand, in one look

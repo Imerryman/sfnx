@@ -190,10 +190,11 @@ struct Input {
     // f(), unless request n in this slot has been stopped. Looked at and done under the lock that a STOP and a BSTOP are noted under: each comes before it, and is heard, or behind it. false: stopped, no f()
     template <class F> bool unless_stopped(int slot, long n, F f) {
         std::lock_guard<std::mutex> lk(mu);
-        if (bstopped(slot, n) || stop_upto == n) return false;
+        if (stopped(slot, n)) return false;
         f();
         return true;
     }
+    bool stopped(int slot, long n) const { return bstopped(slot, n) || stop_upto == n; }   // by either of them. From any thread, and without waiting for one
     bool bstopped(int slot, long n) const { return bstop_upto[slot] >= n; }
     bool yielded(int slot, long n) const { return yield_upto[slot] >= n; }
     // the slot a BYIELD named for solo request n, -1: none came for it

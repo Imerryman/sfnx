@@ -90,6 +90,7 @@ struct OnWay {
     int lane = 0, from = 0;
     std::vector<int> tokens;
     bool begun = false, through = false;
+    std::function<bool()> unwanted;
 };
 std::map<long, OnWay> on_way;
 long posted = 0;
@@ -280,7 +281,7 @@ void Engine::commit(int n) {
 
 int Engine::line_least() const { return 33; }
 int Engine::line_most() const { return 4096; }
-long Engine::line_post(const std::vector<int>& tokens) {
+long Engine::line_post(const std::vector<int>& tokens, std::function<bool()> unwanted) {
     const auto& p = prompt_test.prompt;
     require(std::equal(tokens.begin(), tokens.end(), p.begin() + pos_) && pos_ + tokens.size() + 1 == p.size(), "a piece in line is all that is left of its prompt");
     require(ring_holds(cur_, history_), "a read goes on behind rows that are not the lane's own");
@@ -289,6 +290,7 @@ long Engine::line_post(const std::vector<int>& tokens) {
     return line_lend(tokens, false, [&] {
         if (prompt_test.no_memory) throw std::bad_alloc();
         on_way[++posted] = {cur_, pos_, tokens};
+        on_way[posted].unwanted = unwanted;
         return posted;
     });
 }
@@ -1226,9 +1228,9 @@ void test_reads_in_line() {
         }
 
     // What line_begin() has got ready read() goes on from: nothing is done twice, and its time counts from there. But only for the same prompt, on a lane that nothing has become of. lone: too long for the line, else too
-    // short. then: 0 at once, 1 the lane's conversation goes to the cache in between, 2 another prompt is read, 3 the same one with no checkpoints wanted
+    // short. then: 0 at once, 1 the lane's conversation goes to the cache in between, 2 another prompt is read, 3 the same one with no checkpoints wanted, 4 at once, and it gives way
     for (const bool lone : {false, true})
-        for (const int then : {0, 1, 2, 3}) {
+        for (const int then : {0, 1, 2, 3, 4}) {
             begin();
             read(0, prompt(1, {2000}, 3000)), lane[0]->park();
             const auto last = prompt(1, {2000}, lone ? 8000 : 3015), now = then == 2 ? prompt(3, {}, 500) : last;
@@ -1240,8 +1242,15 @@ void test_reads_in_line() {
             std::this_thread::sleep_for(std::chrono::milliseconds(5));
             if (then == 1) lane[1]->park();
             prompt_test.prompt = now, hints.cache = then != 3;
-            lane[1]->read(now, got, [](int, int) {}, hints);
+            bool gave_way = false;
+            try {
+                lane[1]->read(now, got, [&](int, int) { if (then == 4) throw 4; }, hints);
+            } catch (int) {
+                gave_way = true;
+            }
             hints.cache = true, hints.under_way = nullptr;
+            require(gave_way == (then == 4) && (then != 4 || got.prompt_ms >= 5), "what it took to get it ready is part of its time when it gives way, too");
+            if (gave_way) continue;
             require(engine.lane() == 1 && engine.history() == Tokens(now.begin(), now.end() - 1) && ring_holds(1, engine.history()), "the lane holds what was read, whatever became of it before");
             require(got.prompt_tokens == int(now.size()) && got.reused == (then == 2 ? 0 : 2999), "from where it was read");
             if (then == 0) require(prompt_test.loaded.size() == 1 && std::count(told.begin(), told.end(), 2999) == 1 && got.prompt_ms >= 5, "it was got ready once, and that is part of its time");
@@ -1256,8 +1265,11 @@ void test_reads_in_line() {
         hints.unless_stopped = [&](const std::function<void()>&) { return asked = true, false; };
         require(lane[0]->line_begin(last, st, hints, 2048) == Session::STOPPED && asked && on_way.empty() && !engine.lane_lost(0), "in line, though nobody wants it any more");
         hints.unless_stopped = [&](const std::function<void()>& post) { return post(), true; };
+        bool wanted = true;
+        hints.unwanted = [&] { return !wanted; };
         const long id = lane[0]->line_begin(last, st, hints, 2048);
-        hints.unless_stopped = nullptr;
+        require(!on_way.at(id).unwanted() && !(wanted = false) && on_way.at(id).unwanted(), "whoever is about to begin it can ask whether anybody still wants it");
+        hints.unless_stopped = nullptr, hints.unwanted = nullptr;
         require(id > 0 && on_way.count(id), "one that is wanted goes in line");
         cards(id), lane[0]->line_end(st);
         require(engine.history() == Tokens(last.begin(), last.end() - 1), "and is read");

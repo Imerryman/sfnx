@@ -120,6 +120,7 @@ struct LineLook {
     struct One {
         long id = 0;
         bool begun = false, through = false;   // through: of every stage
+        bool unwanted = false;                 // a stage was about to begin it, and nobody wanted it any more (Piece::unwanted): it never begins, and waits for drop()
     };
     std::vector<One> line;   // the oldest first
 };
@@ -132,6 +133,7 @@ public:
         std::vector<std::function<void()>> rows;         // its rows in the host's tables, a step at a time, in order, on a thread of the line's
         size_t before = 1;                               // so many of the steps before its first visit begins
         std::function<void(long id, size_t n)> visit;    // its n-th visit, on that stage's thread. The stage is free again when it returns; when it throws no other visit begins
+        std::function<bool()> unwanted;                  // nobody wants it any more. Asked by a stage that is about to begin it, under the lock it is taken up with, so it may wait for nothing. Null: somebody does
     };
 
     // broken: of whoever has the rooms the pieces work in, as BulkFlow has it: set for good once anything has failed here, and then nobody is taken any more.
@@ -181,7 +183,7 @@ public:
         std::lock_guard<std::mutex> l(m_);
         check();
         LineLook now{news_, {}};
-        for (const auto& o : line_) now.line.push_back({o->id, o->at.on_cards || o->at.next, o->at.through()});
+        for (const auto& o : line_) now.line.push_back({o->id, o->at.on_cards || o->at.next, o->at.through(), o->dropped});
         return now;
     }
     // It is through, and its place is somebody else's.
@@ -277,8 +279,10 @@ private:
             cv_.wait(l, [&] {
                 std::vector<InLine> all;
                 std::vector<Ref> who;
-                for (const auto& x : line_)
+                for (const auto& x : line_) {
+                    if (!x->dropped && !x->at.next && !x->at.on_cards && x->piece.unwanted && x->piece.unwanted()) x->dropped = true, ++news_, told_.notify_all();
                     if (!x->dropped) all.push_back(x->at), who.push_back(x);
+                }
                 const int i = next_visit(all, stage, together_);
                 o = i < 0 ? nullptr : who[size_t(i)];
                 return stop_ || broken_ || o;

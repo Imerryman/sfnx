@@ -97,7 +97,8 @@ struct Engine {
     std::vector<std::vector<std::pair<float,int>>> top_tokens(int n,const Penalties&) { idle("top"); return std::vector<std::vector<std::pair<float,int>>>(n,{{1,17}}); }
     // Prompts one behind the other on their way through the stages (FNX_DS41_READ_LINE). Nothing moves by itself: the test's `meanwhile` is called wherever the server waits, and sees to what happens then
     static inline ReadLine line_option;
-    struct Read { int lane=0; size_t tokens=0; bool begun=false, through=false; };
+    struct Read { int lane=0; size_t tokens=0; bool begun=false, through=false, refused=false; std::function<bool()> unwanted; };   // refused: a stage was about to begin it, and nobody wanted it any more
+    bool claim(Read& r) { if(!r.begun && !r.refused && r.unwanted && r.unwanted()) r.refused=true, actions.push_back("not-begun"); return r.begun=r.begun || !r.refused; }   // a stage begins it, as VisitLine does
     std::map<long,Read> in_line; long posted=0; std::vector<double> waits;
     std::function<void(int)> meanwhile;   // (how many waits there were before this one)
     std::atomic<int> pokes{0}; std::string broken;   // broken: a stage's thread failed, and every call says so
@@ -106,9 +107,9 @@ struct Engine {
     int bulk_beside_from() const { return 256; }
     void line_well() const { if(!broken.empty()) throw std::runtime_error(broken); }
     bool lane_in_line(int lane) const { for(const auto& [id,r]:in_line) if(r.lane==lane) return true; return false; }
-    struct Look { uint64_t news=0; struct One { long id=0; bool begun=false, through=false; }; std::vector<One> line; };
+    struct Look { uint64_t news=0; struct One { long id=0; bool begun=false, through=false, unwanted=false; }; std::vector<One> line; };
     int moved=0, rounds=0; std::function<void()> after_look;   // after_look: what happens right behind the next look at the line, once
-    Look line_look() { line_well(); if(++rounds>10000) throw std::runtime_error("the server goes round and round"); Look now{uint64_t(moved+pokes),{}}; for(const auto& [id,r]:in_line) now.line.push_back({id,r.begun,r.through}); if(after_look) std::exchange(after_look,nullptr)(), ++moved; return now; }
+    Look line_look() { line_well(); if(++rounds>10000) throw std::runtime_error("the server goes round and round"); Look now{uint64_t(moved+pokes),{}}; for(const auto& [id,r]:in_line) now.line.push_back({id,r.begun,r.through,r.refused}); if(after_look) std::exchange(after_look,nullptr)(), ++moved; return now; }
     void line_wait(uint64_t seen,double ms) {
         if(held) throw std::logic_error("the reads hold back, and nobody lets them go");
         if(seen!=uint64_t(moved+pokes)) return;
@@ -124,7 +125,7 @@ inline bool penalizes(const Sampling&) { return false; }
 inline void check_sampling(const Sampling&) {}
 inline Engine::Penalties::Row penalty_row(const std::vector<int>&,const Sampling&) { return {}; }
 inline int sample_token(const std::vector<std::pair<float,int>>& v,const Sampling&,std::mt19937_64&) { return v.front().second; }
-struct ReadHints { int keep=-1; bool cache=true; std::vector<Engine::Image> images; std::function<void(int,int)> under_way; std::function<void()> before_copy; std::function<bool(const std::function<void()>&)> unless_stopped; };
+struct ReadHints { int keep=-1; bool cache=true; std::vector<Engine::Image> images; std::function<void(int,int)> under_way; std::function<void()> before_copy; std::function<bool(const std::function<void()>&)> unless_stopped; std::function<bool()> unwanted; };
 struct CacheStats { int checkpoints=0,parked=0; size_t bytes=0; long evictions=0; };
 struct ConvCache { size_t budget=0; struct Talk { std::vector<int> tokens; std::vector<size_t> at; size_t half=0; }; std::vector<Talk> parked; };   // (parked: with Engine::real)
 struct Session {
@@ -190,7 +191,7 @@ struct Session {
         e.current=id; prompt=ids; st.prompt_tokens=int(ids.size()), st.reused=int(from);
         if(alone || n<LEAST) { ready.emplace(ids,from); return alone ? ALONE : IN_WINDOWS; }
         if(e.refuses(id,ids.size())) throw Refused("no pages");
-        const auto post=[&] { if(e.posting) e.posting(); e.take(id,ids.size()); line=++e.posted; e.in_line[line].lane=id; e.in_line[line].tokens=n; };
+        const auto post=[&] { if(e.posting) e.posting(); e.take(id,ids.size()); line=++e.posted; e.in_line[line].lane=id; e.in_line[line].tokens=n; e.in_line[line].unwanted=hints.unwanted; };
         if(!hints.unless_stopped) post(); else if(!hints.unless_stopped(post)) return e.actions.push_back("stopped-first"), STOPPED;
         return line;
     }
@@ -224,12 +225,12 @@ struct Session {
         e.current=id; st.prompt_tokens=ids.size(); st.reused=std::min(e.histories[id].size(),ids.size()-1);
         const size_t n=ids.size()-1-size_t(st.reused); if(n>size_t(most)) return ALONE; if(n<33) return IN_WINDOWS;
         if(refused || e.refuses(id,ids.size())) throw Refused("no pages");
-        const auto post=[&] { e.take(id,ids.size()); prompt=ids; line=++e.posted; e.in_line[line].lane=id; e.in_line[line].tokens=n; };
+        const auto post=[&] { e.take(id,ids.size()); prompt=ids; line=++e.posted; e.in_line[line].lane=id; e.in_line[line].tokens=n; e.in_line[line].unwanted=hints.unwanted; };
         if(!hints.unless_stopped) post(); else if(!hints.unless_stopped(post)) return STOPPED;
         return line;
     }
     void line_end(GenStats& st) { e.idle("line-end"); if(!e.in_line.at(line).through) throw std::logic_error("booked before it is through"); e.in_line.erase(line); line=0; e.current=id; e.histories[id].assign(prompt.begin(),prompt.end()-1); st.prompt_ms=5; }
-    bool line_drop() { if(e.in_line.at(line).begun) return false; e.in_line.erase(line); line=0; return true; }
+    bool line_drop() { if(e.in_line.at(line).begun) return false; e.actions.push_back("line-drop"); e.in_line.erase(line); line=0; return true; }
     Finish generate(int,const Sampling&,const std::function<void(int)>&,const std::atomic<bool>*,GenStats&) { e.idle("generate"); return Finish::length; }
 };
 struct BatchLane {

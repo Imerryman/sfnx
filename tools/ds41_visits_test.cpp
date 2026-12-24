@@ -68,7 +68,8 @@ void rule() {
 }
 
 // Prompts come at random times and are taken away once they are through, by one thread, as in the server. A stage has one visit at a time, every piece makes all of its own in
-// their order, and begins with its rows there; everybody comes to an end.
+// their order, and begins with its rows there; everybody comes to an end. Some are stopped by another thread at any time: a stage that has been told so does not begin it, and one that has begun goes on.
+long told_unwanted = 0;   // so many were
 void random_lines(unsigned seed) {
     std::mt19937 r(seed);
     const auto up_to = [&](double t) { return std::uniform_real_distribution<double>(0, t)(r); };
@@ -79,6 +80,8 @@ void random_lines(unsigned seed) {
     std::mutex m;
     std::map<long, size_t> made;
     std::vector<long> begun;
+    struct Mark { std::atomic<bool> stopped{false}, said{false}; };   // said: a stage has been told
+    std::vector<std::thread> front;
     {
         VisitLine line(broken, 2, most, together);
         std::deque<long> there;
@@ -88,7 +91,12 @@ void random_lines(unsigned seed) {
         while (left || !there.empty()) {
             const auto now = line.look();
             const auto seen = now.news;
-            for (const auto& o : now.line) wrong = wrong || (o.through && !o.begun);
+            for (const auto& o : now.line) {
+                wrong = wrong || (o.through && !o.begun) || (o.unwanted && o.begun);
+                if (!o.unwanted) continue;
+                expect(line.drop(o.id), "a stage has not begun it, and yet it can not be dropped");
+                there.erase(std::find(there.begin(), there.end(), o.id)), gone[o.id] = true, ++told_unwanted;
+            }
             if (left && there.size() < most && up_to(1) < .7) {
                 VisitLine::Piece p;
                 p.lane = int(r() % 6);
@@ -99,8 +107,12 @@ void random_lines(unsigned seed) {
                 const double t = up_to(1.5), look = up_to(.6);
                 const auto visits = p.visits;
                 for (size_t e = 0; e < steps; ++e) p.rows.push_back([look] { nap(look); });
-                p.visit = [&, visits, t, steps, size = p.size](long id, size_t n) {
+                const auto mark = std::make_shared<Mark>();
+                if (up_to(1) < .4) front.emplace_back([mark, after = up_to(4)] { nap(after), mark->stopped = true; });
+                p.unwanted = [mark] { return mark->stopped && (mark->said = true); };
+                p.visit = [&, mark, visits, t, steps, size = p.size](long id, size_t n) {
                     const int s = visits[n].stage;
+                    if (mark->said) wrong = true;
                     if (on[s]++) overlap = true;
                     if (!n) {
                         const int with = tokens += size;
@@ -134,6 +146,7 @@ void random_lines(unsigned seed) {
         for (const auto& [id, n] : all) expect(gone.count(id) ? !made.count(id) : made[id] == n.first, "a prompt has not made all of its visits, or one that was dropped has made one");
         expect(std::is_sorted(begun.begin(), begun.end()), "a prompt began before one that came earlier");
     }
+    for (auto& t : front) t.join();
     expect(!overlap, "two visits on a stage at once");
     expect(!crowd, "more tokens on their way together than there may be");
     expect(!two || together, "two on their way where one has to wait for the other");
@@ -328,6 +341,24 @@ void dropped() {
         line.collect(id);
     }
     expect(!second && line.size() == 0, "a dropped prompt made a visit");
+    // Nobody wants it any more by the time a stage could begin it: it does not begin, whoever is behind it goes on, and it waits for drop(). late: a stage has begun it by then, and it goes on
+    for (const bool late : {false, true}) {
+        VisitLine of(broken, 2, 3, 2048);
+        std::atomic<bool> stop{false}, on{false}, made{false};
+        const auto through = [&](long id) { while (!stands(of, id).through) of.wait(of.look().news, 1); };
+        const long x = of.post(piece(0, [&](long, size_t) { while (!on) nap(.1); }));
+        while (!stands(of, x).begun) of.wait(of.look().news, 1);
+        auto p = piece(1, [&](long, size_t) { made = true; });
+        p.unwanted = [&] { return stop.load(); };
+        const long y = of.post(std::move(p)), z = of.post(piece(2, [](long, size_t) {}));
+        stop = !late, on = true;
+        through(z), stop = true;
+        const auto at = stands(of, y);
+        expect(at.begun == late && at.unwanted == !late && made == late && of.drop(y) == !late, "a stop before a stage has begun it is heard, and one behind that is not");
+        if (late) through(y), of.collect(y);
+        of.collect(x), of.collect(z);
+        expect(of.size() == 0, "somebody is left in line");
+    }
     // the end of a line with one on the cards that waits for the rest of its rows, and one behind it that has not begun
     std::atomic<int> ended{0}, begun{0};
     {
@@ -497,6 +528,7 @@ int main() {
     one_flag();
     for (const bool errand : {false, true}) failed_while_held(errand);
     for (unsigned seed = 1; seed <= 60; ++seed) random_lines(seed);
+    expect(told_unwanted > 0, "no stage ever asked for one that was stopped");
     expect(!broken, "nothing has failed, and the rooms are broken");
     if (failures) return std::printf("ds41_visits_test: %ld of %ld checks failed\n", failures, checks), 1;
     std::printf("ds41_visits_test: ok (%ld checks)\n", checks);

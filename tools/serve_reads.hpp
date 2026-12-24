@@ -12,6 +12,7 @@
 // A window is due when whoever writes has stood still for `stand_ms`; if that comes to be behind something else that has begun by then (a first word, a request let in, a copy), it is next behind that.
 // Where the thread waits for the next line, another request is let in ahead of the sleep, and of the windows beside a long read: when the youngest on its way has its answer, there is room for one more
 // (`most`) and nobody is paused. Where idle lanes have no page left to give to the only one who writes, with nobody on the way, their conversation has outgrown the pool and the engine ends, as it always did.
+// A stop is heard until a stage has begun the prompt: the stage asks as it is about to (VisitLine), and this thread takes the prompt out of the line. Behind that the read ends, and the request with it, cancelled.
 // News is a visit that began or ended, or a line from the front end; a window that found no page is not tried again before there is some. Every field ends: a read gets through without this thread, its end
 // makes a writer or an end, a writer has max_new, and an end frees pages. Nobody joins those on their way while the thread waits for something else or somebody is paused, so their line gets empty.
 // Host arithmetic: tools/ds41_visits_test.cpp. The whole of it: any_order() in tools/sfnx_server_test.cpp.

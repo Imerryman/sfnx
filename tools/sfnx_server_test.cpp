@@ -101,6 +101,10 @@ void reads_in_line() {
         InLine t; t.bgen(0,300);
         t.steps={[&] { t.ask(stop); t.bgen(0,200); }, [&] { check(t.s.slots[0].on_way && t.e.in_line.count(2),"the next one in its place"); t.e.in_line.at(2).begun=t.e.in_line.at(2).through=true; t.ask("QUIT"); }};
         t.run(); t.expect("DONE 0 cancel; BADM 0 0; DONE 200 length; BADM 0 1; BT 0 17","ended before it began"); }
+    for(const int later:{0,1,2}) {   // The stop is noted behind the posting, and a stage would begin it before the server has looked again: it does not, and nothing is read. 1: by BSTOP. 2: the STOP is the next request's by the time the server looks
+        InLine t; auto& e=t.e; t.bgen(0,300);
+        t.steps={[&] { t.ask(later==1 ? "BSTOP 0" : "STOP"); check(!e.claim(e.in_line.at(1)),"a stage begins what nobody wants any more"); if(later==2) t.bgen(1,200), t.ask("STOP"); t.ask("QUIT"); }};
+        t.run(); t.expect(later==2 ? "DONE 0 cancel; BADM 0 0; DONE 0 cancel; BADM 1 0" : "DONE 0 cancel; BADM 0 0","stopped between its posting and its beginning"); check(e.in_line.empty() && e.histories[0].empty(),"nothing of it was read"); }
     for(const int when:{0,1}) {   // After it has begun, with the other read on its way: it goes through, and all there is to say is that it is over. 0: before its answer went out, 1: long after
         InLine t; t.bgen(0,300);
         t.steps={[&] { t.e.in_line.at(1).begun=true; if(!when) t.ask("BSTOP 0"); }, [&] { t.bgen(1,200); }, [&] { t.e.in_line.at(2).begun=true; if(when) t.ask("BSTOP 0"); }, [&] { t.e.in_line.at(1).through=true; },
@@ -216,12 +220,12 @@ void reads_in_line() {
 }
 // Any order of things, by chance: a front end that asks, stops, makes others give way and quits when it likes, reads that get on when they like, and a pool so small that somebody is short of pages most of the time.
 // It asks as clients do: conversations of which some begin alike, and some branch off from another; the next turn goes on from all that was said or from most of it; and whoever gave way comes back. The lanes are got
-// ready as the real session does it (Engine::real). Whatever is asked for has one answer, no word before it, and one end; who fits is not refused; nobody goes in line whom nobody wants any more; and the server hears a QUIT or the end of its input. So
+// ready as the real session does it (Engine::real). Whatever is asked for has one answer, no word before it, and one end; who fits is not refused; nobody goes in line whom nobody wants any more, nor does a stage begin them there; and the server hears a QUIT or the end of its input. So
 // it does in each state that it can wait in: with reads on their way or none, one of them through or not, nobody who writes, one or more, with a page or without, or put aside. how: FNX_DS41_READ_LINE
 struct AnyOrder {
     struct On { explicit On(int how) { fnx::Engine::line_option.how=how; } ~On() { fnx::Engine::line_option.how=0; } } on;
     const int how; const bool roomy, lonely; std::mt19937 r; Capture output; Fixture f; fnx::Engine& e=f.engine; Server& s=*f.server; const int most; const bool early, numbers=up(4)>0;   // roomy: six agents or seven with one system message, and a pool that holds them all: who comes finds its beginning on several lanes. lonely: one who writes for long in a small pool, and others who come for a word or two. early: QUIT or the end of the input whenever it likes
-    int asked=0, sent=0, ended=0, control=-1, total=0, rested=0; bool answered=false, unwanted=false, quit=false, closed=false; long heard=0, gave=0; std::string all;   // control: the slot that is being asked for. unwanted: and it was stopped
+    int asked=0, sent=0, ended=0, control=-1, total=0, rested=0; bool answered=false, quit=false, closed=false; int unwanted=0; long heard=0, gave=0; std::string all;   // control: the slot that is being asked for. unwanted: and it was stopped, 1 before it was in line, 2 there, before a stage had begun it
     struct Talk { std::vector<int> told; bool idle=true; }; std::vector<Talk> talks; std::vector<std::vector<int>> systems, endings;   // what was said in each conversation, what some begin with, and all that branches go on from
     struct Turn { int talk=-1; std::vector<int> ids; std::string head; size_t whole=0; long number=0; int words=0; bool busy=false, live=false; }; std::vector<Turn> turns; std::vector<int> owed;   // by slot. whole: the prompt and all that may come. owed: who gave way there and comes back
     std::map<std::string,long> seen;   // how often each state came up
@@ -271,6 +275,7 @@ struct AnyOrder {
             if(kind=="BADM") {
                 need(a==control && answered,"BADM for another slot, or before DONE"); control=-1, answered=false;
                 const long n=std::exchange(gave,0); need(!n || !b,"it gave way, and goes on");
+                need(!b || unwanted!=2,"it was stopped before a stage had begun it, and goes on"); if(unwanted==2) ++seen["stopped in line, before a stage begins it"];
                 if(b) t->live=true;
                 else if(n && up(3)) ++seen["gave way"], owed.push_back(a);
                 else { over(a); if(n) tell("BGONE "+std::to_string(a)+" "+std::to_string(n)); }   // (its client has gone: nobody comes for what it had read)
@@ -279,19 +284,21 @@ struct AnyOrder {
             if(kind=="BDONE") need(t->live && b==t->words,"an end for nobody, or words that got lost"), over(a);
         }
     }
-    bool get_on() {   // the oldest read that is not through gets further, or the one behind it begins
+    bool its(const fnx::Engine::Read& x) const { return control>=0 && s.slots[size_t(control)].on_way && s.slots[size_t(control)].lane==x.lane; }   // whoever is being asked for is in line, and this is it
+    bool begin(fnx::Engine::Read& x) { const bool b=e.claim(x); need(!b || !unwanted || !its(x),"a stage begins a prompt that nobody wants any more"); return b; }
+    bool get_on() {   // the oldest read that is not through gets further, or the one behind it begins. One that is stopped by then doesn't, and waits for the server
         if(e.held) return false;   // (they hold back)
         fnx::Engine::Read *first=nullptr,*second=nullptr;
-        for(auto& [id,x]:e.in_line) if(!x.through) { if(!first) first=&x; else if(!second) second=&x; }
+        for(auto& [id,x]:e.in_line) if(!x.through && !x.refused) { if(!first) first=&x; else if(!second) second=&x; }
         if(!first) return false;
-        if(!first->begun && !up(4)) { e.after_look=[first] { first->begun=first->through=true; }; ++e.moved; return true; }   // (all of it behind the server's next look at the line, before it does anything)
+        if(!first->begun && !up(4)) { e.after_look=[this,first] { if(begin(*first)) first->through=true; }; ++e.moved; return true; }   // (all of it behind the server's next look at the line, before it does anything)
         ++e.moved;
-        if(!first->begun) return first->begun=true, first->through=!up(4), true;
-        if(second && !second->begun && how==2 && up(2)) return second->begun=true;
+        if(!first->begun) { if(begin(*first)) first->through=!up(4); return true; }
+        if(second && !second->begun && how==2 && up(2)) return begin(*second), true;
         return first->through=true;
     }
     bool send(int i) {
-        Turn& t=turns[size_t(i)]; t.number=numbers ? 1000+ ++sent : 0; t.words=0; control=i; unwanted=false;
+        Turn& t=turns[size_t(i)]; t.number=numbers ? 1000+ ++sent : 0; t.words=0; control=i; unwanted=0;
         std::string l=t.head+(numbers ? "number="+std::to_string(t.number)+" " : ""); for(size_t k=0;k<t.ids.size();++k) l+=(k ? "," : "")+std::to_string(t.ids[k]);
         tell(l); if(!up(40)) stop(i);   // (its line is still in the queue)
         return true;
@@ -318,8 +325,8 @@ struct AnyOrder {
         talks[size_t(t.talk)].idle=false; turns[size_t(i)]=std::move(t); ++asked; return send(i);
     }
     void leave() { quit=true; if(up(2)) return tell("QUIT"); closed=true; { std::lock_guard<std::mutex> lk(f.input.mu); f.input.eof=true; } e.line_poke(); }
-    void stop(int i) {   // whoever is being asked for by STOP or BSTOP, the others by BSTOP. From here on it is not to go in line, if it isn't yet
-        if(i==control && !s.slots[size_t(i)].on_way) unwanted=true;
+    void stop(int i) {   // whoever is being asked for by STOP or BSTOP, the others by BSTOP. From here on it is not to go in line, and if it is there, no stage is to begin it that has not yet
+        if(i==control) { unwanted=s.slots[size_t(i)].on_way ? 2 : 1; for(const auto& [id,x]:e.in_line) if(its(x) && x.begun) unwanted=0; }
         tell(i==control && up(2) ? "STOP" : "BSTOP "+std::to_string(i));
     }
     bool act() {
@@ -353,7 +360,7 @@ struct AnyOrder {
         try { s.run(); hear(); } catch(const std::exception& ex) { return ex.what(); }
         if(!quit) return "the server ended by itself";
         if(!early && (ended!=asked || control>=0)) return "it ended before the last of them had their end";
-        for(const auto& what:e.actions) if(what=="unload" || what=="reload" || what=="park" || what=="restore" || what=="rewind" || what=="clone" || what=="windows-beside" || what=="stopped-first") ++seen[what];
+        for(const auto& what:e.actions) if(what=="unload" || what=="reload" || what=="park" || what=="restore" || what=="rewind" || what=="clone" || what=="windows-beside" || what=="stopped-first" || what=="not-begun" || what=="line-drop") ++seen[what];
         return pages()==total ? "" : "pages that nobody has";
     }
 };
@@ -369,7 +376,7 @@ void any_order() {
     std::string all; for(const auto& [w,n]:seen) all+="; "+w+": "+std::to_string(n);
     std::fprintf(stderr,"sfnx_server_test: any order, %ld requests%s\n",requests,all.c_str());
     for(const char* what:{"sleeps, 1 on their way, some write, no page","sleeps, 2 on their way, some write","sleeps, 1 on their way, nobody writes","sleeps, and somebody waits for a page","sleeps, and an admission waits","unload","reload",
-                          "park","gave way","came back","restore","rewind","windows-beside","another idle lane holds more of it by then, and would begin anew","stopped-first"})
+                          "park","gave way","came back","restore","rewind","windows-beside","another idle lane holds more of it by then, and would begin anew","stopped-first","stopped in line, before a stage begins it","not-begun"})
         if(!seen[what]) throw std::runtime_error(std::string("any order never came to: ")+what);
 }
 int main() {

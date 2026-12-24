@@ -85,6 +85,8 @@ struct ReadHints {
     std::function<void()> before_copy;
     // line_begin()'s last step: calls what it is given, which puts the prompt in line, or returns false without that, as nobody wants it any more. Null: it is put in line
     std::function<bool(const std::function<void()>&)> unless_stopped;
+    // and behind that: nobody wants it any more. Asked by the stage that is about to begin it, on its own thread, and it may wait for nothing. It does not begin then, line_look() says so, and line_drop() is next
+    std::function<bool()> unwanted;
 #endif
 };
 
