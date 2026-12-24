@@ -22,6 +22,12 @@ inline bool draft_ahead() {
     if (v != 0 && v != 1) throw std::runtime_error("FNX_DS41_DRAFT_AHEAD: 0 or 1");
     return v == 1;
 }
+// FNX_DS41_DRAFT_TILES=1: a pass's attention on the tensor cores, in half precision as the trunk's: another draft now and then, never another text
+inline bool draft_tiles() {
+    const auto v = env_int("FNX_DS41_DRAFT_TILES", 0);
+    if (v != 0 && v != 1) throw std::runtime_error("FNX_DS41_DRAFT_TILES: 0 or 1");
+    return v == 1;
+}
 // FNX_DS41_SEED_BEHIND=1: a window's results leave the head's card before the drafter's rings are seeded from it, not after
 inline bool seed_behind_option() {
     const auto v = env_int("FNX_DS41_SEED_BEHIND", 0);

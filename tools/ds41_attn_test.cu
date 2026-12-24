@@ -576,7 +576,8 @@ void wrap_and_replay() {
     close(std::vector<float>(got.begin() + 512, got.begin() + 1024), last, 2e-6, 2e-6, "rejected half-group replay");
 }
 // DSpark's window: rows ahead of each query's position in the ring, seen by all; and a row's bits alone and in a window
-void rows_ahead() {
+int tile_checks = 0, tile_failures = 0;
+void rows_ahead(bool tiles) {
     constexpr int P = 400, S = 256, A = 5, G = 8, H = G * 8;
     auto w = randoms(P * 512);
     Buf<da::Window> ring(S);
@@ -614,6 +615,13 @@ void rows_ahead() {
         da::attention_window(dq.p + 3 * H * 512, ds.p, rq.p + 3, S, A, part.p, one.p, G, 1, 0);
         const auto alone = one.get();
         require(!std::memcmp(alone.data(), got.data() + 3 * H * 512, alone.size() * 4), "a row alone and in a window");
+        if (!tiles) continue;   // the same on the tensor cores (FNX_DS41_DRAFT_TILES): half precision in the products, so held to the reference as the bulk reader's is
+        da::attention_window(dq.p, ds.p, rq.p, S, A, part.p, out.p, G, A, 0, true);
+        const auto half = out.get();
+        double off = 0, all_of_it = 0;
+        for (size_t i = 0; i < want.size(); ++i) off += (double(half[i]) - want[i]) * (double(half[i]) - want[i]), all_of_it += double(want[i]) * want[i];
+        std::printf("the window and the rows ahead of it on the tensor cores: %.2g apart\n", std::sqrt(off / all_of_it));
+        ++tile_checks, tile_failures += !(std::sqrt(off / all_of_it) < 3e-3);
     }
 }
 template <class F> double graph_us(F body) {
@@ -739,7 +747,8 @@ int main() {
             grids_boundaries();
             projections();
             wrap_and_replay();
-            rows_ahead();
+            rows_ahead(fast);
+            if (fast && (tile_failures || !tile_checks)) throw std::runtime_error("the window and the rows ahead of it on the tensor cores: too far from the reference");
             caches_and_attention(1);
             caches_and_attention(2);
             stale_selection(1);

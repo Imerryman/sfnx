@@ -727,14 +727,18 @@ void attention(const float* q, const float* sink, const Row* r, int slots, int r
 }
 // ds41 WP11 (DSpark): the window ending at each row's pos plus `ahead` ring rows after it, no compressed rows
 void attention_window(const float* q, const float* sink, const Row* r, int slots, int ahead, float* part, float* out, int groups,
-                      int T, cudaStream_t s) {
+                      int T, cudaStream_t s, bool tiles) {
     shape(T);
     groups_ok(groups);
     need(ahead >= 0 && slots >= 256 && 128 + ahead <= slots, "ds41 attention_window: the window and its rows ahead in the ring");
     if (fast()) {
         const int w = af_window(ahead);
         need(w <= PARTS, "ds41 attention_window: rows ahead past the splits' room");
-        k_attn_fast<<<dim3(T, groups, w), AF_THREADS, 0, s>>>(q, r, slots, 0, nullptr, part, groups * 8, ahead, w);
+        if (tiles) {
+            ready();
+            need(groups * 8 % BA_HEADS == 0, "ds41 attention_window: sixteen heads a tile");
+            k_attn_tiles<true><<<dim3(T, groups * 8 / BA_HEADS, w), BA_THREADS, BA_SMEM, s>>>(q, r, slots, 0, nullptr, nullptr, part, groups * 8, w, ahead);
+        } else k_attn_fast<<<dim3(T, groups, w), AF_THREADS, 0, s>>>(q, r, slots, 0, nullptr, part, groups * 8, ahead, w);
         k_merge_fast<<<dim3(T, groups * 8), 128, 0, s>>>(part, sink, out, groups * 8, w);
         return launched();
     }

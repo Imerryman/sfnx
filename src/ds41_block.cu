@@ -61,7 +61,7 @@ void DsBlockSource::init(){
     check(cudaMemcpy(lanes,host.data(),n*sizeof(DsLane),cudaMemcpyHostToDevice),"DSpark lanes");
     check(cudaMemset(rings,0,size_t(n)*DS_BLOCKS*DS_RING*sizeof(*rings)),"DSpark clear");
     scratch_=dspark_scratch(alloc<char>(dspark_scratch_bytes()));dspark_prepare(scratch_);
-    scratch_.ahead=scratch_.once=draft_ahead();
+    scratch_.ahead=scratch_.once=draft_ahead(),scratch_.tiles=draft_tiles();
     taps=alloc<float>(DS_SEED_ROWS*DS_TAP_W);tap=alloc<float>(DS_SEED_ROWS*N);
     seed_rows=alloc<DsSeedRow>(DS_SEED_ROWS);reqs_=alloc<DsReq>(DS_LANES);
     tokens_=alloc<int>(DS_ROWS);confidence_=alloc<float>(DS_ROWS);
