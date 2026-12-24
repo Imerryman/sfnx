@@ -1211,6 +1211,46 @@ void bulk_plan() {
         const auto longer = with("2048", nullptr, nullptr);
         expect(bulk_prices(longer, 1600).cpu_us(2) == 141 && bulk_prices(longer, 1601).least_us == 0, "for chunks as long as one says");
         for (const char* v : {"", "1,2", "1,2,3,4", "1,2,3,9000", "1,2,3,", "1,2,3,600x", "1,2,0", "1,2,0,600", "a,b,c", "1,2,3x", "inf,65,22.5", "141,inf,22.5", "141,65,inf", "nan,65,22.5", "141,65,nan"}) setenv("FNX_DS41_BULK_CPU_US", v, 1), refuse([&] { with("2048", nullptr, nullptr); });
+        // FNX_DS41_BULK_SPLIT_LOADS: the three examples of its card, by the prices of round two's parent; then against a walk over everything it may choose from
+        const auto cold_of = [](std::initializer_list<std::pair<int, int>> kinds) {   // {how many experts, rows of each}
+            std::vector<int> n(NEXP, 0);
+            size_t e = 0;
+            for (const auto& [many, rows] : kinds)
+                for (int i = 0; i < many; ++i) n[e++] = rows;
+            return n;
+        };
+        BulkCost low, high;
+        low.cpu_share = high.cpu_share = 1, low.copy_us = high.copy_us = 3.0 * 72 * 87040 / 23600, low.least_us = 141, low.each_us = 65, low.row_us = 22.5;
+        for (const auto& [kinds, prices, was, now] : {std::tuple{cold_of({{10, 12}, {30, 7}, {45, 3}, {35, 1}}), low, 15, 17}, {cold_of({{10, 48}, {40, 24}, {50, 12}, {30, 6}}), high, 33, 39},
+                                                      {cold_of({{10, 25}, {40, 12}, {40, 6}, {40, 2}}), high, 26, 26}}) {
+            const auto a = bulk_split(kinds, none, prices, 1), b = bulk_split(kinds, none, prices, 1, true);
+            expect(int(a.copied.size()) == was && int(b.copied.size()) == now, "how many are copied for several loads of the pool: its card's examples");
+            expect(std::is_sorted(b.cpu.begin(), b.cpu.end()) && std::equal(a.copied.begin(), a.copied.begin() + long(std::min(a.copied.size(), b.copied.size())), b.copied.begin()) && a.copied.size() + a.cpu.size() == b.copied.size() + b.cpu.size() &&
+                       b.copy_us == double(b.copied.size()) * prices.copy_us, "the same experts in the same order, a few more or fewer");
+        }
+        std::mt19937 loads(5);
+        for (int round = 0; round < 3000; ++round) {
+            std::vector<int> rows(loads() % 160);
+            const unsigned most = 1 + loads() % 60;
+            for (int& n : rows) n = int(1 + loads() % most);
+            std::sort(rows.rbegin(), rows.rend());
+            const long all = long(rows.size()), was = all ? long(loads() % unsigned(all + 1)) : 0;
+            const auto end = [&](long k, long share) {   // of the later of both sides, by hand
+                long cpu = 0;
+                for (long i = k; i < all; ++i) cpu += std::max(141, 63 + 28 * rows[size_t(i)]);
+                const long ram = 141 * all, links = k ? 2200 + 930 * k : 0;
+                return std::max(links, long(std::ceil(double(std::max(cpu, ram)) * 100 / double(share) - 1e-9)));
+            };
+            const auto weighed = [&](long k) { return 30 * end(k, 100) + 45 * end(k, 77) + 25 * end(k, 60); };
+            const long got = long(bulk_copies_for_loads(rows, size_t(was)));
+            bool ok = std::labs(got - was) <= 6 && got >= 0 && got <= all && 100 * end(got, 100) <= 101 * end(was, 100) && (got == was || 100 * weighed(got) <= 98 * weighed(was));
+            for (long k = std::max(0l, was - 6); k <= std::min(all, was + 6); ++k)
+                if (100 * end(k, 100) <= 101 * end(was, 100) && 100 * weighed(k) <= 98 * weighed(was)) ok = ok && weighed(got) <= weighed(k) && (weighed(got) < weighed(k) || std::labs(got - was) <= std::labs(k - was));
+            expect(ok, "how many are copied for several loads of the pool");
+        }
+        unsetenv("FNX_DS41_BULK_CPU_US");
+        for (const char* v : {"-1", "2", "x"}) setenv("FNX_DS41_BULK_SPLIT_LOADS", v, 1), refuse([&] { with("4096", nullptr, nullptr); });
+        setenv("FNX_DS41_BULK_SPLIT_LOADS", "1", 1), expect(with("4096", nullptr, nullptr).split_loads, "on"), unsetenv("FNX_DS41_BULK_SPLIT_LOADS"), expect(!with("4096", nullptr, nullptr).split_loads, "and off, if nothing is said");
         // FNX_DS41_BULK_CPU_US_MID: above those, for a read of one chunk alone. Without it everything is as it was
         setenv("FNX_DS41_BULK_CPU_US", "141,65,22.5,1024", 1);
         const auto parent = with("4096", nullptr, nullptr);

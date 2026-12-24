@@ -877,7 +877,8 @@ struct BulkStage {
         BulkCost cost = bulk_prices(option, chunk.rows, chunk.alone);
         cost.copy_us = pool.pinned ? 3.0 * FFB * UNIT / (double(G) / 2 * 11.8e3) : 1e12;   // two cards share a link of 11.8 GB/s
         cost.cpu_share = cpu_share;
-        auto split = bulk_split(picks.count, in_vram, cost, pool.pinned ? copying : 0);
+        const bool loads = option.split_loads && G == 4 && C >= BULK_LOADS_FROM && cpu_share == 1;
+        auto split = bulk_split(picks.count, in_vram, cost, pool.pinned ? copying : 0, loads);
         if (ordered) std::sort(split.copied.begin(), split.copied.end());
         std::vector<int> hot;
         for (int e = 0; e < NEXP; ++e)

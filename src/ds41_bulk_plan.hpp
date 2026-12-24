@@ -57,6 +57,7 @@ struct BulkOption {
     // on the same links are another matter.) Not set: such a read has those too
     double mid_least = 0, mid_each = 0, mid_row = 0;
     int mid_rows = 0;
+    bool split_loads = false;   // FNX_DS41_BULK_SPLIT_LOADS=1: bulk_copies_for_loads
 };
 constexpr int BULK_RAW_EXPERTS = 4;   // experts a buffer for copies from RAM holds, and a launch of them takes
 // Such buffers a card, of `each` bytes: three at least, and up to six in the `room` that a layer's attention half has taken there anyway, behind the `taken` bytes of the
@@ -95,6 +96,9 @@ inline BulkOption bulk_option(bool staged_pool, bool compact) {
         if (char end; std::sscanf(us, "%lf,%lf,%lf,%d%c", &o.mid_least, &o.mid_each, &o.mid_row, &o.mid_rows, &end) != 4 ||
                       !(o.mid_least >= 0 && o.mid_least <= 1e6 && o.mid_each >= 0 && o.mid_each <= 1e6 && o.mid_row > 0 && o.mid_row <= 1e6) || o.mid_rows <= o.cpu_rows || o.mid_rows > 8192)
             throw std::runtime_error("FNX_DS41_BULK_CPU_US_MID: LEAST,EACH,ROW us, and up to how many rows a read of one chunk (more than FNX_DS41_BULK_CPU_US's " + std::to_string(o.cpu_rows) + ", to 8192)");
+    const auto loads = env_int("FNX_DS41_BULK_SPLIT_LOADS", 0);
+    if (loads < 0 || loads > 1) throw std::runtime_error("FNX_DS41_BULK_SPLIT_LOADS: 0 or 1");
+    o.split_loads = loads;
     if (!rows) return {};   // (the others are in their ranges, too)
     if (!staged_pool || !compact) throw std::runtime_error("FNX_DS41_BULK_ROWS needs two stages, the full CPU pool and FNX_DS41_COMPACT=1 (the plan makes room for it)");
     o.rows = int(rows), o.least = int(least), o.copy = int(copy), o.skip = int(skip), o.at_once = int(at_once), o.beside = int(beside), o.quick = int(quick);
@@ -225,11 +229,33 @@ struct BulkSplit {
     std::vector<int> copied, cpu;        // copied: the most rows first; cpu: ascending
     double copy_us = 0, cpu_us = 0;
 };
+// FNX_DS41_BULK_SPLIT_LOADS=1: how many of a layer's cold experts are copied is weighed for a pool that has all of its time for the read, 77% of it and 60%, as others' windows leave it: for these three whatever
+// goes on at the moment, so that a read has the same split, and the same bits, whoever else is there. rows: of each cold expert, the most first. at: as many as bulk_split copies for an idle pool. The answer lies
+// within six of that, is at most 1% later for an idle pool, and is another one only where the weighed end comes 2% sooner. In whole us: an expert costs the CPU 63 and 28 a row, 141 at least, and RAM 141 whoever
+// reads it; a copy takes 930, behind 2,200 for the first. For a layer of so many rows and more that has the pool to itself, on four cards
+constexpr int BULK_LOADS_FROM = 384;
+inline size_t bulk_copies_for_loads(const std::vector<int>& rows, size_t at) {
+    const long n = long(rows.size()), was = long(at);
+    std::vector<long> rest(rows.size() + 1, 0);   // [k]: the CPU's, with k copied
+    for (size_t i = rows.size(); i-- > 0;) rest[i] = rest[i + 1] + std::max(141, 63 + 28 * rows[i]);
+    const auto end = [&](long k, long share) {
+        const auto takes = [&](long us) { return (100 * us + share - 1) / share; };
+        return std::max({k ? 2200 + 930 * k : 0, takes(rest[size_t(k)]), takes(141 * n)});
+    };
+    const auto weighed = [&](long k) { return 30 * end(k, 100) + 45 * end(k, 77) + 25 * end(k, 60); };
+    long best = was;
+    for (long k = std::max(0l, was - 6); k <= std::min(n, was + 6); ++k) {
+        if (100 * end(k, 100) > 101 * end(was, 100)) continue;
+        const long a = weighed(k), b = weighed(best), far = std::labs(k - was), near = std::labs(best - was);
+        if (a < b || (a == b && (far < near || (far == near && k < best)))) best = k;
+    }
+    return size_t(100 * weighed(best) <= 98 * weighed(was) ? best : was);
+}
 // count[NEXP]: the rows that picked each expert. The experts with the most rows are copied, as many as bring the later of the two sides'
 // ends down, and none beyond the time RAM needs for all of them, whoever reads them. By counts and constants alone, never by how fast
 // anything ran: the two sides round differently, and a prompt read twice must leave the same bits.
 template <class InVram>
-BulkSplit bulk_split(const std::vector<int>& count, InVram in_vram, const BulkCost& c, int copy) {
+BulkSplit bulk_split(const std::vector<int>& count, InVram in_vram, const BulkCost& c, int copy, bool loads = false) {
     std::vector<int> cold;
     for (int e = 0; e < int(count.size()); ++e)
         if (count[size_t(e)] && !in_vram(e)) cold.push_back(e);
@@ -246,6 +272,11 @@ BulkSplit bulk_split(const std::vector<int>& count, InVram in_vram, const BulkCo
             const double t = std::max({double(k) * c.copy_us, rest, least});
             if (t < end) end = t, best = k;
         }
+    if (copy == 1 && loads) {
+        std::vector<int> rows;
+        for (int e : cold) rows.push_back(count[size_t(e)]);
+        best = bulk_copies_for_loads(rows, best);
+    }
     if (copy == 2) best = cold.size();
     BulkSplit s;
     s.copied.assign(cold.begin(), cold.begin() + long(best));

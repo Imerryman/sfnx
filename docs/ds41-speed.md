@@ -210,6 +210,9 @@ through the model that many rows at a time, a layer at a time, one chunk on each
   2026-12-24), nothing for shorter and longer ones, and as far from a read without the CPU as moved experts are. It passed, and is a value of this setting alone.
 - `FNX_DS41_BULK_CPU_US_MID=0,80,10,4096` (off by default): the same prices for a read with more rows than that, up to 4,096, that is one chunk. The chunks of a longer prompt keep the prices
   above, whatever their size: two of them are on the links at once.
+- `FNX_DS41_BULK_SPLIT_LOADS=1` (off by default): how many of a layer's cold experts are copied is weighed for a pool that has all, 77% or 60% of its time for the read, as others' windows leave it, and not for an idle one
+  alone: up to six more or fewer, where that brings the weighed end 2% nearer, and never over 1% later for an idle pool. By the same three shares whatever goes on, so a read has the same split whoever else is there. For layers
+  of 384 rows and more on four cards, and a read that has the pool to itself by the plan. Other experts on the CPU round differently: the gate below has to pass it.
 - `FNX_DS41_BULK_ROW_LIST=1` (off by default): what the CPU computed of a layer goes into the rows by a list of those that have anything, made while the cards still compute, and not by a launch for each of the
   CPU's pieces and sockets that asks every row. The same bits. For chunks of up to 2,048 rows. `FNX_DS41_BULK_ROWS_ONCE=1`: by one launch that asks every row, to compare it with.
 - `FNX_DS41_BULK_UNPACK=1`: a layer's Q8_0 matrices become fp16 one layer earlier, behind the present one's shared expert, while the cards wait for the host to
