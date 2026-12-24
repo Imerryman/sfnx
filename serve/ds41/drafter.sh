@@ -17,7 +17,7 @@ h() { local r="" x; for x; do r+=",$H/h_$x.bin"; done; echo "${r#,}"; }
 arm() { echo "@FNX_DS41_DRAFT_FAST=$([[ $1 == R14 ]] && echo 3 || echo 2) @FNX_DS41_DRAFT_PLANES=$([[ $1 == R07 ]] && echo 3 || echo 0) @FNX_DS41_DRAFT_HEADS=$([[ $1 == R22 ]] && echo 2 || echo 0)"; }
 solo="$(h story) $(h rust) $(h review)"
 writes="@FNX_PIPE_GROUPS=1 $(h lru rust) $(h review plan) $(h lru rust review) @FNX_PIPE_GROUPS=2 $(h lru rust review plan) $(h story lru plan rust) @FNX_PIPE_GROUPS=1"
-runs="@FNX_DS41_DRAFT_RECORD=/out/drafts.bin $(arm record) $solo $(h plan) $(h lru) $writes $(h story review plan) $(h plan story) @FNX_DS41_DRAFT_RECORD="
+runs="@FNX_DS41_DRAFT_RECORD=/out/drafts.bin $(arm record) $solo $writes $(h story review plan) $(h rust plan lru) $(h review story rust) @FNX_DS41_DRAFT_RECORD="
 for x in off R14 R07 R22 R22 R07 R14 off; do runs+=" $(arm $x) $writes"; done
 [[ -z ${REHEARSAL:-} ]] || : > /out/drafts.bin   # (the stand-in drafts nothing)
 LAB_LIMIT=$((${HOLD:-900} - SECONDS - ${REPLAY_S:-330})) lab drafter 192 $runs; rc=$?

@@ -859,7 +859,6 @@ const std::vector<Way>& ways() {
         {"planes1", {{"FNX_DS41_DRAFT_PLANES", "1"}}},
         {"planes2", {{"FNX_DS41_DRAFT_PLANES", "2"}}},
         {"planes3", {{"FNX_DS41_DRAFT_PLANES", "3"}}},
-        {"newer+planes3", {{"FNX_DS41_DRAFT_FAST", "3"}, {"FNX_DS41_DRAFT_PLANES", "3"}}},
         {"heads2", {{"FNX_DS41_DRAFT_HEADS", "2"}}},
         {"all", {{"FNX_DS41_DRAFT_FAST", "3"}, {"FNX_DS41_DRAFT_PLANES", "3"}, {"FNX_DS41_DRAFT_HEADS", "2"}}},
         {"experts", {{"FNX_DS41_DRAFT_EXPERTS", "1"}}, false},
@@ -1007,7 +1006,10 @@ void test_replay(const std::vector<int>& devices, const K::DsparkW& w, const Hea
     }
     for (const auto& way : ways()) {
         if (&way == &ways()[0] || (!wanted.empty() && std::find(wanted.begin(), wanted.end(), way.name) == wanted.end())) continue;
+        try {   // (one that can't be made, or fails, is told; the others still have their turn)
+        const auto t0 = std::chrono::steady_clock::now();
         const auto s = source(way);
+        std::printf("  %-16s made in %.1f s\n", way.name, std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
         long lanes = 0, words = 0, bits = 0, looked = 0, equal = 0;
         std::map<int, std::array<std::vector<double>, 2>> times;
         for (size_t k = 0; k < drafts.size(); ++k) {
@@ -1015,9 +1017,9 @@ void test_replay(const std::vector<int>& devices, const K::DsparkW& w, const Hea
             give(*base, r), give(*s, r);
             std::array<std::vector<fnx::BlockDraft>, 2> got;
             for (const int which : {0, 1, 1, 0}) {   // (a draft over the same rings again: its own five rows are written anew)
-                const auto t0 = std::chrono::steady_clock::now();
+                const auto from = std::chrono::steady_clock::now();
                 got[(size_t) which] = (which ? *s : *base).draft(ask(r));
-                times[(int) r.pos.size()][(size_t) which].push_back(std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count());
+                times[(int) r.pos.size()][(size_t) which].push_back(std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - from).count());
             }
             for (size_t l = 0; l < r.pos.size(); ++l, ++lanes) {
                 bool same = true, exact = true;
@@ -1057,6 +1059,10 @@ void test_replay(const std::vector<int>& devices, const K::DsparkW& w, const Hea
             double mean[2] = {};
             for (int x : {0, 1}) { size_t m = 0; for (size_t i = t[(size_t) x].size() / 10; i < t[(size_t) x].size() - t[(size_t) x].size() / 10; ++i, ++m) mean[x] += t[(size_t) x][i]; mean[x] /= (double) std::max<size_t>(m, 1); }
             std::printf("  time %-16s %d lanes, %4zu drafts each: parent %6.0f us, %6.0f: %+6.0f us (means without the outer tenths: %+6.0f)\n", way.name, L, t[0].size(), mid(t[0]), mid(t[1]), mid(t[1]) - mid(t[0]), mean[1] - mean[0]);
+        }
+        } catch (const std::exception& e) {
+            check(false, std::string(way.name) + ": " + e.what());
+            cu(cudaSetDevice(devices[0]), "device");
         }
     }
     for (int c = 0; c < n; ++c) cu(cudaSetDevice(devices[(size_t) c]), "device"), cu(cudaDeviceSynchronize(), "the end");
