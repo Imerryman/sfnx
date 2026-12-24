@@ -423,7 +423,7 @@ void faults(Cards& c, unsigned tag) {
     // one card flagged, the one that asks, and the older kernels: it writes nothing and waits for nothing; the others wait their two seconds once for the answer, and are flagged then, too
     each(c, [](Card& b, int k) { b.err.put({k ? 0u : 2u}); });
     const auto t3 = std::chrono::steady_clock::now();
-    each(c, [&](Card& b, int k) { for (int l = 7; l < 9; ++l) ffn_old(b, 2, {l, k == 0, &box}), cpu_part(b, b.old, 2, l, box, false); });
+    each(c, [&](Card& b, int k) { for (int l = 7; l < 9; ++l) ffn_old(b, 2, {l, k == 0, &box}), attention_old(b, 2, l, &box); });   // (whole layers: the two sums of a layer take turns with the ring's words)
     const auto alone = flags();
     const double once = since(t3);
     checks += 3;
