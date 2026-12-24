@@ -1003,11 +1003,20 @@ void Engine::prefill(const std::vector<int>& tokens, int after) {
         ensure_pages(pos_ + (int) nt);
     }
     PassSteps steps;
+    static const bool timing = env_flag("FNX_PF_TIMING");
     steps.embed = [&](size_t i, const std::vector<PfChunk>& ch) {
+        const bool first = timing && !i;   // nothing runs on the cards meanwhile: the later passes' rows are read beside the pass before
+        const auto t0 = std::chrono::steady_clock::now();
+        const PleRows::Stats was = first ? m_.ple_rows->stats() : PleRows::Stats{};
         for (const PfChunk& c : ch) {
             embed_rows(h0 + (int) i, (int) c.tokens.size(), tok_at, pf_emb_[c.set], pf_ple_[c.set]);
             i += c.tokens.size();
         }
+        if (!first) return;
+        const PleRows::Stats is = m_.ple_rows->stats();
+        std::fprintf(stderr, "prefill at %d: the first pass's rows on the host in %.1f ms (%zu tokens, %llu of %llu table rows read from the disk in %.1f ms)\n", h0,
+                     std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count(), i, (unsigned long long) (is.reads - was.reads),
+                     (unsigned long long) (is.lookups - was.lookups), (double) (is.read_ns - was.read_ns) / 1e6);
     };
     if (remote_next()) {
         steps.tell = [&](const PipeMsg& m) { remote_->post(PK_PREFILL, m); };

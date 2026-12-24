@@ -1155,7 +1155,7 @@ static bool args_ok(int argc, char** argv) {
     const std::string mode = argc >= 3 ? argv[2] : "";
     const bool plain = mode == "check" || mode == "gen" || mode == "rows" || mode == "bench" || mode == "bench_step" || mode == "mtp" ||
                        mode == "spec" || mode == "logits" || mode == "lanes_greedy" || mode == "prompt" || mode == "lanes_decode" || mode == "ahead" ||
-                       mode == "arena" || mode == "stopped" || mode == "park" || mode == "drop" || mode == "kld";
+                       mode == "arena" || mode == "stopped" || mode == "park" || mode == "drop" || mode == "kld" || mode == "agent";
 #if FNX_NANO || FNX_DS41
     // the lab modes read Flash-Next's prompts, draft vocabulary, stop tokens and references
     if (lab_mode(mode) && mode != "compare") {
@@ -1183,6 +1183,7 @@ static bool args_ok(int argc, char** argv) {
                "  mtp RT_DIR REF.bin N K [VOCAB [LK]] | spec REF.bin GEN.txt K [BAD%] | logits PROMPT.bin CONT.lgr T OUT.lgr\n"
                "  lanes_greedy REF.bin L N | prompt REF.bin N [N...] | lanes_decode DRAFT N RUN [RUN...] | ahead REF.bin C N [SEED]\n"
                "  arena REF.bin N [DRAFT VOCAB] | stopped REF.bin C N | park REF.bin C N DRAFT VOCAB OTHER.bin | drop REF.bin C\n"
+               "  agent REF.bin C R DRAFT VOCAB N [N...]\n"
 #if FNX_DS41 && !defined(FNX_LAB_LIB)
                "  lanes_decode_sequence lookup,block[,lookup...] N RUN (DS41, FNX_DSPARK=GGUF, FNX_TIER_ADMIT=0)\n"
 #endif
@@ -2151,6 +2152,7 @@ extern "C" int fnx_run_cmd(fnx::Model* model, int argc, char** argv) {
     if (mode == "mtp" && argc >= 7) mtp_mode.emplace(m, argv[3], argc > 7 ? argv[7] : "");
     if (mode == "arena" && argc >= 7) mtp_mode.emplace(m, argv[5], argv[6]);
     if (mode == "park" && argc >= 9) mtp_mode.emplace(m, argv[6], argv[7]);
+    if (mode == "agent" && argc >= 9) mtp_mode.emplace(m, argv[6], argv[7]);
     if (mode == "lanes_decode") {
         if (argc < 6) { std::fprintf(stderr, "lanes_decode needs DRAFT N RUN [RUN...]\n"); return 2; }
         const fnx::Mtp* mtp = nullptr;
@@ -2796,6 +2798,62 @@ extern "C" int fnx_run_cmd(fnx::Model* model, int argc, char** argv) {
         }
         std::printf("park: %d of 8 replies ended over a guess\n", over);
         return bad || !over ? 1 : 0;
+    } else if (mode == "agent") {
+        // an agent's turns one behind the other, as a server reads them: N tokens of REF that nobody has read before, R times for each N, then a checkpoint, then the first word (a
+        // window of one row). REF's first C tokens come before all that. `reads` has every read's text again from the second time on, and with FNX_NGRAM=disk its table rows
+        // then come from the cache: here they are as new as an agent's. The table's reads, and a number over the words' logits for runs of other settings to compare
+        if (argc < 9) { std::fprintf(stderr, "agent needs C R DRAFT VOCAB N [N...]\n"); return 2; }
+        const int C = std::atoi(argv[4]), R = std::atoi(argv[5]);
+        long all = C;
+        bool ok = C > 0 && R > 0;
+        for (int a = 8; a < argc; ++a) ok = ok && std::atoi(argv[a]) > 0, all += (long) R * (std::atoi(argv[a]) + 1);
+        if (!ok || all + 1 > (long) toks.size() || all + fnx::MAXT > e.max_ctx()) {
+            std::fprintf(stderr, "agent: C, R and N of 1 or more, and REF (%zu tokens) and FNX_MAX_CTX hold them all: %ld\n", toks.size(), all);
+            return 2;
+        }
+        e.mtp_attach(*mtp_mode);
+        const auto now = [] { return std::chrono::steady_clock::now(); };
+        const auto ms = [](auto a, auto b) { return std::chrono::duration<double, std::milli>(b - a).count(); };
+        std::deque<std::shared_ptr<fnx::Engine::SeqState>> kept;   // (as many as a conversation keeps)
+        size_t at = 0;
+        const auto next = [&](int n) {
+            std::vector<int> t(toks.begin() + (long) at, toks.begin() + (long) at + n);
+            at += (size_t) n;
+            return t;
+        };
+        const auto c0 = now();
+        { const std::vector<int> t = next(C); e.prefill(t, toks[at]); }
+        kept.push_back(e.save_state(false));
+        std::printf("agent: %d tokens read in %.1f s\n", C, ms(c0, now()) / 1e3);
+        for (int a = 8; a < argc; ++a) {
+            const int n = std::atoi(argv[a]);
+            std::vector<double> word, read, save;
+            uint64_t h = 14695981039346656037ull;   // FNV-1a
+            const auto was = m.ple_rows ? m.ple_rows->stats() : fnx::PleRows::Stats{};
+            for (int r = 0; r < R; ++r) {
+                const std::vector<int> t = next(n), first = {toks[at]};
+                const auto t0 = now();
+                e.prefill(t, first[0]);
+                const auto t1 = now();
+                kept.push_back(e.save_state(false));
+                if (kept.size() > 6) kept.pop_front();
+                const auto t2 = now();
+                e.verify(first);
+                const std::vector<float> l = e.last_logits(1);
+                const auto t3 = now();
+                e.commit(1);
+                ++at;
+                read.push_back(ms(t0, t1)), save.push_back(ms(t1, t2)), word.push_back(ms(t0, t3));
+                for (size_t i = 0; i < l.size() * sizeof(float); ++i) h = (h ^ ((const unsigned char*) l.data())[i]) * 1099511628211ull;
+            }
+            const auto is = m.ple_rows ? m.ple_rows->stats() : fnx::PleRows::Stats{};
+            const double k = (double) R;
+            std::printf("agent: %d new tokens behind %d: first word %.1f ms (%.1f to %.1f): the read %.1f, the checkpoint %.1f; table rows a turn: %.0f, %.0f of them read from the disk in %.1f ms; logits %016llx\n",
+                        n, e.pos(), median(word), *std::min_element(word.begin(), word.end()), *std::max_element(word.begin(), word.end()), median(read), median(save),
+                        (double) (is.lookups - was.lookups) / k, (double) (is.reads - was.reads) / k, (double) (is.read_ns - was.read_ns) / 1e6 / k, (unsigned long long) h);
+            std::fflush(stdout);
+        }
+        return 0;
     } else if (mode == "drop") {
         // what a process does with a saved state whose drop finds no room: the last stage's process hangs, stopped here by a
         // signal, with the command ring full. The pair ends there. This process says why at its next call and where it only looks,
