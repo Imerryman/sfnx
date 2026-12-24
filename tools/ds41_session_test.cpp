@@ -1614,11 +1614,11 @@ void rows_behind_the_block() {
     require(unsetenv("FNX_BATCH_FIXED") == 0 && setenv("FNX_BLOCK_CONF", "0.7", 1) == 0, "could not leave the choice to the planner");
     Model model("");
     std::mt19937 r(23);
-    long cases = 0, more = 0, added = 0, full = 0, no_block = 0, by_output = 0, by_context = 0, two = 0, alone = 0;
+    long cases = 0, more = 0, added = 0, full = 0, no_block = 0, by_output = 0, by_context = 0, two = 0, alone = 0, lookups = 0;
     for (; cases < 6000; ++cases) {
         const int lanes = 1 + int(r() % 4), prompt = 30 + int(r() % 300);
         const Writers w(r, lanes, prompt, prompt + 40, 1);
-        const bool clip = r() % 2, tight = r() % 4 == 0;
+        const bool clip = r() % 2, tight = r() % 4 == 0, trusted = r() % 4 == 0;   // trusted: the lanes' lookups have always stood, so they win over a block and offer many
         const int context = tight ? prompt + 1 + int(r() % 14) : 4096;
         std::vector<int> limit;
         for (int i = 0; i < lanes; ++i) limit.push_back(clip ? 2 + int(r() % 16) : 1000);
@@ -1632,6 +1632,8 @@ void rows_behind_the_block() {
             BatchDecoder dec(e, 5, 15, {eos}, BatchDrafts::block);
             std::vector<BatchLane> b;
             w.begin(e, b);
+            for (auto& L : b)
+                if (trusted) L.lk_tried.assign(MAXT, 50.), L.lk_stood = L.lk_tried;
             dec.window(all_of(b), limit, [](int, int) {});
             for (const auto& L : b) drafts[on].push_back(L.drafts), ctx_size.push_back((int) L.ctx.size()), from_block.push_back(L.block);
             for (const auto& L : b) require(L.qs.size() == L.drafts.size() && std::all_of(L.qs.begin(), L.qs.end(), [](const Dist& q) { return q.ids.empty(); }), "a word behind the block is not a fixed draft");
@@ -1641,6 +1643,7 @@ void rows_behind_the_block() {
             const auto &off = drafts[0][(size_t) i], &on = drafts[1][(size_t) i];
             rows += (int) on.size(), was += (int) off.size();
             require(on.size() >= off.size() && std::equal(off.begin(), off.end(), on.begin()), "a lane has lost a draft, or has another");
+            lookups += !from_block[(size_t) i] && off.size() >= 5;
             require(ctx_size[(size_t) i] == prompt + 1 && ctx_size[size_t(lanes + i)] == prompt + 1, "the drafts stayed in the lane's text");
             const int room = std::min(clip ? limit[(size_t) i] - 2 : MAXT - 1, context - prompt - 1);   // (one token is out, the window makes one more than its drafts)
             require((int) on.size() <= std::max(0, room), "more drafts than the lane may write or the context holds");
@@ -1663,10 +1666,10 @@ void rows_behind_the_block() {
         require(rows <= MAXT, "more rows than a window has");
         more += gained > 0, two += gained > 1, full += gained && rows == MAXT, no_block += !gained;
     }
-    require(more > cases / 10 && two > 50 && full > 50 && by_output > 20 && by_context > 20 && no_block > cases / 10 && alone > 100, "the texts did not try it");
+    require(more > cases / 10 && two > 50 && full > 50 && by_output > 20 && by_context > 20 && no_block > cases / 10 && alone > 100 && lookups > 100, "the texts did not try it");
     set_batch_clip(false);
-    std::printf("rows behind the block: %ld plans, %ld with %ld more drafts, two lanes in %ld, %ld full windows, %ld lanes at their output's end and %ld at the context's: PASS\n", cases, more, added, two,
-                full, by_output, by_context);
+    std::printf("rows behind the block: %ld plans, %ld with %ld more drafts, two lanes in %ld, %ld full windows, %ld lanes at their output's end and %ld at the context's, %ld with a lookup of five and more: PASS\n", cases, more, added,
+                two, full, by_output, by_context, lookups);
 }
 
 // Greedy text is the model's, with it as without, in one group of streams or two; it takes fewer windows.

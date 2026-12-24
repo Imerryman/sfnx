@@ -337,7 +337,8 @@ pool's own benchmark; they are not used, since that leaves the engine no core at
   stream has a draft less for them, and a wrong one costs its row. As every lookup's they are fixed drafts: greedy text is the same, and with a temperature its law is; the same seed then
   gives another text than without the setting, as it does with any other choice of drafts. Host code only; `--lookup 0` turns it off too. Not measured on the cards yet. Replayed on 127
   recorded Polyglot replies, today's own lookups counted in: 17% less time a token in answers at the price of a row in code (2.6 ms), 11% at that of an agent's 130,000 tokens (4.6 ms);
-  thinking 0.6 to 1.2% less. An agent's short tool calls: 1 to 3% less, from a small sample.
+  thinking 0.6 to 1.2% less. For agents it is open: their tool calls offer five words in 28% of the windows, not 78%. That allows 13% less there if calls copy as much as those answers do, and
+  1 to 3% in the very short calls of two recorded conversations.
 - **`FNX_DS41_SUM_FIRST=1`**: the cards sum their own experts while the CPU still computes; then each adds the CPU's part.
 - **`FNX_DS41_WARM=K`** (0 to 8; 3 is best here): while the cards compute a layer's attention, RAM is idle; the K cold experts the next
   request will likely ask for are read into the CPUs' L3 then. A wrong guess costs nothing else.
