@@ -375,7 +375,11 @@ One conversation by itself is at +0.0014 +- 0.0006, the other at -0.0004 +- 0.00
 
 Two hours and forty minutes of somebody else's agents on one load (`1224-172334-serve8`, 1,649 requests, none lost by the server): after 34 minutes the engine stood still for 3 seconds with two streams writing and nobody reading. The container had come to its limit of 228 GB. The engine has 160 GiB of its own; what filled the rest are the pages of the two Engram
 files, which are mapped (161 GB; a row of 210 bytes brings a page of 4,096). From then on the kernel made room inside the engine's own page faults: 40,833 times at the limit, 19.9 s in which everybody waited. A load reads the model through the same memory and always comes to the limit, but by the time it serves there is room again, so runs of 20 minutes do not show it. What a
-service should have instead, and whether it holds, `hour.sh` measures: no limit that counts file pages, and a guard on the engine's own memory.
+service should have instead: no limit that counts file pages, and a guard on the engine's own memory.
+
+**An hour of four agents with those settings, on the build meant for daily use** (`hour.sh`, `1224-213325-hour`: `main` 1d993151 with the served profile, its own front end with the clock per request; container 250 GB, 176 GiB for a process): 2,103 of 2,104 requests, no pause inside a reply over 1.0 s (longest 0.86), no stop, no word of any clock, nobody waited
+for memory, 1,891 of 1,891 calls right; 2,701, 2,748, 3,082 and 2,042 turns an hour by quarters, the last with the read lengths of real agents. The rule written before it says "not good" all the same, for two things of the test's own: its client let a conversation grow past 262,144 tokens, which the server refused, and it had not thought of the store of parked
+conversations, 2.82 of the 2.88 GiB by which the engine's memory grew. That store stops at its budget: in the run above it was full after 75 minutes, at 6.1 GiB, and stayed there for two hours. The box's memory was completely full only for the last 11 minutes. A second run, with the client repaired and real read lengths throughout, is prepared.
 
 ## Do the CPUs sleep between two jobs?
 

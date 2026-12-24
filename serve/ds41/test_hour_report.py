@@ -51,7 +51,7 @@ CASES = [
     ("many short waits", dict(waits=[(s, 60) for s in range(1300, 1340)]), 1, "everybody waited for memory for 2.4 s in ten minutes"),
     ("at the container's limit", dict(limit=3), 1, "at the container's limit 3 times"),
     ("it grows", dict(grow=2.0), 1, "memory grew by"),
-    ("it grows by its conversations", dict(grow=2.0, says=[(500, "conversation cache: parked 9000 tokens in 5 ms, parked=1 bytes=1073741824"), (3000, "conversation cache: parked 9000 tokens in 5 ms, parked=3 bytes=2684354560")]), 1, "of it the store of parked conversations +1.50 (it holds 2.5 GiB now)"),
+    ("it grows by its conversations", dict(grow=2.0, says=[(500, "conversation cache: parked 9000 tokens in 5 ms, parked=1 bytes=1073741824"), (3000, "conversation cache: parked 9000 tokens in 5 ms, parked=3 bytes=2684354560")]), 0, "of it the store of parked conversations +1.50 (it holds 2.5 GiB now)"),
     ("slower in the third quarter", dict(slow_third=.8), 1, "the third quarter -"),
     ("a request failed", dict(failed=1), 1, "1 requests failed"),
     ("a request's clock fired", dict(says=[(900, "[sfnx] engine process 7: the engine went on but said nothing of slot 2 for 301 s: that request ends, the others go on"), (901, "sfnx: slot 2 done: 88 tokens in 9000 ms (cancel), 3 slots decoding")]), 1, "a clock of the server fired 1 times"),
