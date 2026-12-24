@@ -38,6 +38,7 @@ public:
         // The second stage has launched the last of its rows up to here: told on the caller's thread at every chunk's end but the last's, for whoever watches a
         // long read. Nothing is committed yet. (null: nobody)
         std::function<void(int rows)> through;
+        std::vector<float> heat;    // [NL * NEXP]: what was asked for before the read, for experts fetched ahead (FNX_DS41_BULK_FETCH); empty: not known
     };
     void settings(const BulkOption&);   // for the reads to come: all but the rows and the chunks at once, which have their room
     // The lane's state is then what the same rows leave through windows (to rounding), on the cards when this returns. How many rows. When

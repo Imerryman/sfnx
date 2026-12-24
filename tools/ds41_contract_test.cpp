@@ -913,7 +913,7 @@ void bulk_plan() {
     unsetenv("FNX_DS41_BULK_BESIDE");
     // a value out of its range is refused where what it belongs to is off, too
     const std::pair<const char*, const char*> wrongs[] = {{"FNX_DS41_BULK_BESIDE_FROM", "-1"}, {"FNX_DS41_BULK_BESIDE", "385"}, {"FNX_DS41_BULK_QUICK", "8"}, {"FNX_DS41_BULK_SKIP", "3"},
-                                                          {"FNX_DS41_BULK_AT_ONCE", "3"}, {"FNX_DS41_BULK_CPU_US", "x"}, {"FNX_DS41_BULK_SHARED_PCT", "0"}, {"FNX_DS41_ADAPT_LEAD", "65"},
+                                                          {"FNX_DS41_BULK_AT_ONCE", "3"}, {"FNX_DS41_BULK_CPU_US", "x"}, {"FNX_DS41_BULK_COPY_US", "800"}, {"FNX_DS41_BULK_FETCH", "6"}, {"FNX_DS41_BULK_FETCH", "36"}, {"FNX_DS41_BULK_RAWS", "2"}, {"FNX_DS41_BULK_SHARED_PCT", "0"}, {"FNX_DS41_ADAPT_LEAD", "65"},
                                                           {"FNX_DS41_ADAPT_SWAPS", "0"}, {"FNX_DS41_ADAPT_BACKED", "385"}};
     const auto off = [&] { with(nullptr, nullptr, nullptr), bulk_share_option(false), adapt_option(true, true, true); };
     off();
@@ -1146,6 +1146,63 @@ void bulk_plan() {
         const auto odd = bulk_places({300, 1000}, {100, 200, 0, 128, 900, 1});
         expect(odd == std::vector<std::pair<int, size_t>>{{0, 0}, {1, 0}, {-1, 0}, {0, 128}, {-1, 0}, {1, 256}}, "places in whole pages of 128");
         for (int e = 0; e < 6; ++e) count[size_t(e) * 7] = 40;
+        {   // the links' real price: a start and an amount for each. None there, the old split; and never a side that ends later than the CPU alone would
+            std::vector<int> many(NEXP, 0);
+            for (int e = 0; e < 150; ++e) many[size_t(e) * 2] = 1 + (e * e) % 61;
+            BulkCost now;
+            now.cpu_share = 1, now.copy_us = 797;
+            const auto old = bulk_split(many, none, now, 1);
+            auto real = now;
+            real.copy_start_us = 2200, real.copy_us = 930;
+            const auto fewer = bulk_split(many, none, real, 1);
+            double alone = 0;
+            for (int n : many)
+                if (n) alone += now.cpu_us(n);
+            expect(!fewer.copied.empty() && fewer.copied.size() < old.copied.size() && fewer.copied.size() + fewer.cpu.size() == 150, "dearer copies, fewer of them");
+            expect(std::max(fewer.copy_us, fewer.cpu_us) < alone && fewer.copy_us == 2200 + 930. * double(fewer.copied.size()), "and still sooner than the CPU alone");
+            real.copy_start_us = 1e6;
+            expect(bulk_split(many, none, real, 1).copied.empty() && bulk_split(many, none, real, 1).copy_us == 0, "copies that would come too late");
+        }
+        {   // the experts fetched before a layer's picks are known: cold ones, the most picked first, none without a pick, as many as the chunk leaves time for
+            std::vector<uint32_t> seen(NEXP, 0);
+            for (int e = 0; e < NEXP; ++e) seen[size_t(e)] = uint32_t(e % 5 == 0 ? 0 : (e * 37) % 101);
+            const auto in = [](int e) { return e % 3 == 0; };
+            for (const int most : {0, 4, 16, 32}) {
+                const auto got = bulk_guess(seen.data(), in, most);
+                expect(int(got.size()) == most, "as many as asked for");
+                for (size_t i = 0; i < got.size(); ++i) {
+                    expect(!in(got[i]) && seen[size_t(got[i])] > 0, "a cold expert with a pick");
+                    expect(!i || seen[size_t(got[i - 1])] > seen[size_t(got[i])] || (seen[size_t(got[i - 1])] == seen[size_t(got[i])] && got[i - 1] < got[i]), "the most picked first");
+                }
+                for (int e = 0; e < NEXP && !got.empty(); ++e)
+                    expect(in(e) || std::find(got.begin(), got.end(), e) != got.end() || seen[size_t(e)] <= seen[size_t(got.back())], "a busier one left out");
+            }
+            std::fill(seen.begin(), seen.end(), 0u);
+            expect(bulk_guess(seen.data(), in, 16).empty(), "nobody, at a read's start");
+            seen[7] = 3, seen[8] = 3, seen[9] = 90;
+            expect(bulk_guess(seen.data(), in, 16) == std::vector<int>{7, 8}, "only those that were picked");
+            const std::vector<float> heat{0.f, 2.5f, 7.f, .25f, 0.f};   // (as heat, too)
+            std::vector<float> warm(NEXP, 0.f);
+            std::copy(heat.begin(), heat.end(), warm.begin());
+            expect(bulk_guess(warm.data(), [](int e) { return e == 2; }, 16) == std::vector<int>{1, 3}, "by heat");
+            expect(bulk_guesses(16, 4096) == 16 && bulk_guesses(16, 1024) == 8 && bulk_guesses(16, 540) == 4 && bulk_guesses(16, 256) == 2 && !bulk_guesses(16, 255) && !bulk_guesses(0, 4096), "by the rows");
+            for (int rows = 1, last = 0; rows <= 8192; ++rows) {
+                const int n = bulk_guesses(BULK_FETCH, rows);
+                expect(n >= last && n <= BULK_FETCH, "more rows, no fewer experts");
+                last = n;
+            }
+            setenv("FNX_DS41_BULK_FETCH", "16", 1), setenv("FNX_DS41_BULK_COPY_US", "2200,930", 1), setenv("FNX_DS41_BULK_RAWS", "3", 1);
+            const auto f = with("4096", nullptr, nullptr);
+            expect(f.fetch == 16 && f.copy_start == 2200 && f.copy_each == 930 && f.raws == 3, "the settings of the copies");
+            for (const char* v : {"-4", "3", "36", "x"}) setenv("FNX_DS41_BULK_FETCH", v, 1), refuse([&] { with("4096", nullptr, nullptr); });
+            unsetenv("FNX_DS41_BULK_FETCH");
+            for (const char* v : {"", "1", "1,2,3", "-1,2", "1,0", "inf,1", "1,nan", "a,b", "1,2x"}) setenv("FNX_DS41_BULK_COPY_US", v, 1), refuse([&] { with("4096", nullptr, nullptr); });
+            unsetenv("FNX_DS41_BULK_COPY_US");
+            for (const char* v : {"2", "7", "x"}) setenv("FNX_DS41_BULK_RAWS", v, 1), refuse([&] { with("4096", nullptr, nullptr); });
+            unsetenv("FNX_DS41_BULK_RAWS");
+            const auto plain = with("4096", nullptr, nullptr);
+            expect(plain.fetch == 0 && plain.copy_start == 0 && plain.copy_each == 0 && plain.raws == BULK_RAWS, "off unless asked for");
+        }
         const auto d = bulk_split(count, none, c, 1);
         const double all = double(d.copied.size() + d.cpu.size()) * c.least_us;
         expect(d.copied.size() >= 4 && d.copied.size() <= 6 && d.copied[0] == 0 && std::max(d.copy_us, d.cpu_us) <= std::max(all, 6 * c.copy_us), "the busy experts copied");

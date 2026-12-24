@@ -137,6 +137,13 @@ through the model that many rows at a time, a layer at a time, one chunk on each
   from RAM at least, or a part and so much a row. With the first above 0 nothing is copied to the cards that RAM has no time for: an expert is read from there once whoever computes
   it. A short read then copies 116 experts to the first stage's cards and not 330, which had them wait for each other. Longer chunks are dealt out
   as before: 2,300 rows gained nothing by these prices, 64,000 took 8% longer.
+- `FNX_DS41_BULK_COPY_US=START,EACH`: what copies over the links take, in us. Unset, an expert takes what 11.8 GB/s a link make of it (797) and nothing to begin with.
+  On eight cards, with the CPU pool reading the same RAM, they took 810 + 1,013 in reads of 48 to 240 rows and 2,240 + 932 in reads of 512 to 1,100. `1000,1000`
+  goes with `_BULK_CPU_US=130,80,29,8192`, for reads of any length.
+- `FNX_DS41_BULK_FETCH=N` (0; to 32 by 4): up to N cold experts of a layer are copied while the cards do its attention, one for 128 rows and none under 256: those the
+  read's chunks so far picked most there, in the first chunk those asked for most before the read. Room of their own on every card, 18 MiB for four; the Model has to
+  be loaded with the most any read uses. Other bits: more experts on the cards. Not run on cards yet.
+- `FNX_DS41_BULK_RAWS=N` (6; 3 to 6): no more buffers than that for copies behind the picks, to compare in one load.
 
   | about 190 rows behind 133,000, 19 reads a setting | ms | against before |
   |---|---:|---:|

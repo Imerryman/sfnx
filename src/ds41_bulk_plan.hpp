@@ -31,6 +31,9 @@ namespace fnx::ds41 {
 
 constexpr int BULK_WATCHED = 2048;    // rows of a chunk: FNX_DS41_BULK_QUICK's second bit
 constexpr int BULK_PRICED = 512;      // and FNX_DS41_BULK_CPU_US, unless it says otherwise
+constexpr int BULK_RAW_EXPERTS = 4;   // experts a buffer for copies from RAM holds, and a launch of them takes
+constexpr int BULK_RAWS_LEAST = 3, BULK_RAWS = 6;
+constexpr int BULK_FETCH = 32;        // FNX_DS41_BULK_FETCH at most
 struct BulkOption {
     int rows = 0;     // a chunk's, at most; 0: off
     int least = 0;    // FNX_DS41_BULK_LEAST: shorter reads go in windows
@@ -53,12 +56,18 @@ struct BulkOption {
     // read from RAM, or EACH and ROW a row where that is more. cpu_pool_bench on a chunk's calls says 141,65,22.5
     double cpu_least = 0, cpu_each = 145, cpu_row = 10;
     int cpu_rows = BULK_PRICED;
+    // FNX_DS41_BULK_COPY_US=START,EACH: what copies over the links take, us: START until the first expert is there, and EACH an expert. Unset: no start, and 11.8 GB/s
+    // a link. While the CPU pool reads the same RAM they took 2200,930 (reads of 512 to 1,100 rows on eight cards), and ended after the CPU in nine layers of ten.
+    double copy_start = 0, copy_each = 0;
+    // FNX_DS41_BULK_FETCH=N: up to N cold experts of a layer go to the cards while those are at its attention, and links and RAM idle: the ones that the read's chunks so
+    // far picked most there, or, where it has no pick yet, those that windows and reads before it did (the exchange's heat). One for 128 rows: a short read leaves little
+    // time, and few of its rows want what is guessed. By counts alone: the same bits whenever they arrive. They have room of their own on every card, 18 MiB for four.
+    int fetch = 0;
+    int raws = BULK_RAWS;   // FNX_DS41_BULK_RAWS: no more buffers than that for copies behind the picks (to hold three to six in one load)
 };
-constexpr int BULK_RAW_EXPERTS = 4;   // experts a buffer for copies from RAM holds, and a launch of them takes
 // Such buffers a card, of `each` bytes: three at least, and up to six in the `room` that a layer's attention half has taken there anyway, behind the `taken` bytes of the
 // experts' half, which lies in the same place. A buffer is free once its experts are computed, and the first are computed behind all those in VRAM: with three the
 // fourth copy waited for them, and a layer of 4,000 rows copies seven buffers' worth on eight cards.
-constexpr int BULK_RAWS_LEAST = 3, BULK_RAWS = 6;
 constexpr int bulk_raws(size_t room, size_t taken, size_t each) {
     return int(std::clamp(room > taken ? (room - taken) / each : size_t(0), size_t(BULK_RAWS_LEAST), size_t(BULK_RAWS)));
 }
@@ -87,6 +96,13 @@ inline BulkOption bulk_option(bool staged_pool, bool compact) {
                       !(o.cpu_least >= 0 && o.cpu_least <= 1e6 && o.cpu_each >= 0 && o.cpu_each <= 1e6 && o.cpu_row > 0 && o.cpu_row <= 1e6) ||   // (nor inf, nor nan)
                       o.cpu_rows < 64 || o.cpu_rows > 8192)
             throw std::runtime_error("FNX_DS41_BULK_CPU_US: LEAST,EACH,ROW us, and up to how many rows a chunk (64 to 8192)");
+    if (const char* us = std::getenv("FNX_DS41_BULK_COPY_US"))
+        if (char end; std::sscanf(us, "%lf,%lf%c", &o.copy_start, &o.copy_each, &end) != 2 || !(o.copy_start >= 0 && o.copy_start <= 1e6 && o.copy_each > 0 && o.copy_each <= 1e6))
+            throw std::runtime_error("FNX_DS41_BULK_COPY_US: START,EACH us");
+    const auto fetch = env_int("FNX_DS41_BULK_FETCH", 0), raws = env_int("FNX_DS41_BULK_RAWS", BULK_RAWS);
+    if (fetch < 0 || fetch > BULK_FETCH || fetch % BULK_RAW_EXPERTS) throw std::runtime_error("FNX_DS41_BULK_FETCH: 0 to 32 by 4");
+    if (raws < BULK_RAWS_LEAST || raws > BULK_RAWS) throw std::runtime_error("FNX_DS41_BULK_RAWS: 3 to 6");
+    o.fetch = int(fetch), o.raws = int(raws);
     if (!rows) return {};   // (the others are in their ranges, too)
     if (!staged_pool || !compact) throw std::runtime_error("FNX_DS41_BULK_ROWS needs two stages, the full CPU pool and FNX_DS41_COMPACT=1 (the plan makes room for it)");
     o.rows = int(rows), o.least = int(least), o.copy = int(copy), o.skip = int(skip), o.at_once = int(at_once), o.beside = int(beside), o.quick = int(quick);
@@ -150,6 +166,7 @@ inline int bulk_lo(int C, int G, int p) { return int((long long) C * p / G); }
 struct BulkCost {
     double least_us = 0, each_us = 145, row_us = 10;   // BulkOption's cpu_*
     double copy_us = 780;                // an expert over the stage's links
+    double copy_start_us = 0;            // and before the first is there
     double cpu_share = 0.5;              // of the pool's time that is this stage's: the other one works on its own chunk meanwhile
     double cpu_us(int rows) const { return std::max(least_us, each_us + row_us * rows); }
 };
@@ -179,6 +196,17 @@ inline std::vector<std::pair<int, size_t>> bulk_places(std::array<size_t, 2> roo
     }
     return at;
 }
+// FNX_DS41_BULK_FETCH: of the cold experts those with the most picks before (seen[NEXP]: counts, or heat), `most` of them and nobody who had none, the most first.
+template <class Seen, class InVram> std::vector<int> bulk_guess(const Seen* seen, InVram in_vram, int most) {
+    std::vector<int> cold;
+    for (int e = 0; e < NEXP; ++e)
+        if (seen[e] > 0 && !in_vram(e)) cold.push_back(e);
+    std::stable_sort(cold.begin(), cold.end(), [&](int a, int b) { return seen[a] > seen[b]; });
+    if (cold.size() > size_t(most)) cold.resize(size_t(most));
+    return cold;
+}
+// As many of them where so many rows go through a layer's experts: eight cards are 4 ms at the attention of 512 rows and 18 ms at that of 4,096, and one expert takes 0.8.
+constexpr int bulk_guesses(int fetch, int rows) { return rows < 256 ? 0 : std::min(fetch, (rows + 64) / 128); }
 struct BulkSplit {
     std::vector<int> copied, cpu;        // copied: the most rows first; cpu: ascending
     double copy_us = 0, cpu_us = 0;
@@ -201,7 +229,7 @@ BulkSplit bulk_split(const std::vector<int>& count, InVram in_vram, const BulkCo
     if (copy == 1)
         for (size_t k = 1; k <= cold.size() && end > least; ++k) {
             rest -= cpu_of(cold[k - 1]);
-            const double t = std::max({double(k) * c.copy_us, rest, least});
+            const double t = std::max({c.copy_start_us + double(k) * c.copy_us, rest, least});
             if (t < end) end = t, best = k;
         }
     if (copy == 2) best = cold.size();
@@ -209,7 +237,7 @@ BulkSplit bulk_split(const std::vector<int>& count, InVram in_vram, const BulkCo
     s.copied.assign(cold.begin(), cold.begin() + long(best));
     s.cpu.assign(cold.begin() + long(best), cold.end());
     for (int e : s.cpu) s.cpu_us += cpu_of(e) * c.cpu_share;
-    s.copy_us = double(best) * c.copy_us;
+    s.copy_us = best ? c.copy_start_us + double(best) * c.copy_us : 0;
     std::sort(s.cpu.begin(), s.cpu.end());
     return s;
 }

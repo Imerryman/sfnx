@@ -843,6 +843,10 @@ void adapt_decide(Runtime& rt, unsigned launched, unsigned oldest, int slot, boo
 void adapt_read(Runtime& rt, const uint32_t* picks) {
     if (rt.cpu_tier && rt.cpu_tier->adapting && !rt.cpu_tier->held) rt.cpu_tier->residency->settled(picks);
 }
+std::vector<float> adapt_heat(const Runtime& rt) {
+    if (!rt.cpu_tier || !rt.cpu_tier->adapting || !rt.cpu_tier->residency) return {};
+    return rt.cpu_tier->residency->heat();
+}
 void adapt_hold(Runtime& rt, bool on) {
     if (rt.cpu_tier) rt.cpu_tier->held = on;
 }

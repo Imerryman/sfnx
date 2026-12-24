@@ -36,6 +36,7 @@ constexpr int PART_ROWS = 64;                 // sums are 330 KB a row and card
 constexpr int EG_ROWS = 256;                  // rows of an Engram projection (100 KB each)
 constexpr int LAUNCH_PICKS = 2048;            // picks an expert launch takes: 20 KB of output each
 constexpr int RAW = BULK_RAWS, RAW_EXPERTS = BULK_RAW_EXPERTS;   // buffers for experts copied once their picks are known, at most (bulk_raws), and how many one holds
+constexpr int GUESSED = BULK_FETCH / RAW_EXPERTS;                 // and behind them those for experts fetched before (FNX_DS41_BULK_FETCH), at most
 constexpr size_t HALVES = size_t(16) << 20;   // a matrix as fp16, in slices of so many values
 constexpr size_t UNIT = size_t(N) * 17;       // 32 rows (gate, up) or 32 columns (down) of an expert
 constexpr size_t BLOB = size_t(6) << 20;      // a layer's jobs and lists on a card
@@ -48,6 +49,7 @@ struct Shape {
     int stride = 0, tile = 0;       // index keys a query may see; queries scored in a launch
     int ring = 0;                   // rows of the chunk's own K/V rings
     int raws = 0;                   // buffers for experts from RAM, at most
+    int guessed = 0;                // and for experts fetched before a layer's picks are known
     bool engram = false, taps = false;
 };
 Shape shape_of(const BulkOption& o, const CardPlan& c, const StagePlan& st, int context) {
@@ -56,6 +58,7 @@ Shape shape_of(const BulkOption& o, const CardPlan& c, const StagePlan& st, int 
     q.groups = c.g1 - c.g0, q.ffs = (c.fb1 - c.fb0) * 32, q.blocks = o.copy ? FFB / st.ncard : 0;
     q.stride = std::max(context, 16384), q.tile = std::clamp((8 << 20) / q.stride, 16, 256);
     q.ring = (o.rows + 511) / 256 * 256, q.raws = o.copy ? RAW : 0;
+    q.guessed = o.copy == 1 ? o.fetch / RAW_EXPERTS : 0;
     q.engram = st.lo == 0, q.taps = st.head;
     return q;
 }
@@ -87,7 +90,7 @@ struct BulkCard {
     float *lg = nullptr, *topw = nullptr, *shgu = nullptr, *gu = nullptr, *part = nullptr;
     int* topi = nullptr;
     uint16_t *shh = nullptr, *h16 = nullptr;
-    char *blob = nullptr, *raw[RAW] = {};
+    char *blob = nullptr, *raw[RAW + GUESSED] = {};
     int raws = 0;   // of raw[]
     float *ple = nullptr, *egkv = nullptr;
     uint16_t* ple16 = nullptr;
@@ -99,7 +102,7 @@ struct BulkCard {
     cudaStream_t st = nullptr;                                     // the chunk's launches
     cudaStream_t up = nullptr, down = nullptr, lists = nullptr;    // experts from RAM; picks and rows to the host; the launches' lists
     cudaEvent_t passed[8] = {}, shared[8] = {};   // by hop: a sum's rows, an input's, have gone to the next card
-    cudaEvent_t routed = nullptr, picked = nullptr, sent_x = nullptr, listed = nullptr, ready[RAW] = {}, unused[RAW] = {};
+    cudaEvent_t routed = nullptr, picked = nullptr, sent_x = nullptr, listed = nullptr, ready[RAW + GUESSED] = {}, unused[RAW + GUESSED] = {}, shared_in = nullptr;
     cudaEvent_t kept[NL] = {};                    // by layer: the lane's rings and pages have the chunk's rows
     // Two chunks at once: the boundaries of both, one after another. Their kernel waits for all of its blocks on a barrier and one fills an
     // SM, so two of them side by side could each hold half the card and wait for the rest.
@@ -117,6 +120,7 @@ size_t carve(BulkCard& k, const Shape& s, char* base) {
     k.at = c.take<ds41_attn::Row>(C), k.visible = c.take<int>(C);
     k.hc = c.take<float>(hc_scratch_floats(TMAX)), k.wh = c.take<uint16_t>(HALVES);
     k.blob = c.take<char>(BLOB);
+    for (int i = 0; i < s.guessed; ++i) k.raw[RAW + i] = c.take<char>(size_t(RAW_EXPERTS) * 3 * size_t(s.blocks) * UNIT);   // (they arrive during the attention half)
     if (s.taps) k.taps = c.take<float>(size_t(BULK_TAPS) * DS_TAP_W), k.tap = c.take<float>(size_t(WIDE_PROMPT) * N), k.seeds = c.take<DsSeedRow>(BULK_TAPS);
     const size_t common = c.at;
     size_t end = common;
@@ -246,6 +250,8 @@ struct BulkStage {
     bool ordered = false;
     size_t turn = 0;                    // copies of experts from RAM go round their buffers,
     int raws = RAW;                     // as many as every card has
+    std::vector<int> guess;             // the layer's experts fetched before its picks were known: four a buffer, from raw[RAW] on
+    const float* heat = nullptr;        // [NL * NEXP]: what was asked for before the read, or null
     // where the time went (FNX_DS41_BULK_TIMING=1; 2: a line for every layer too), on the stage's first card and on the host
     int timing = 0;
     bool tensor_attention = true, sum32 = false;   // (FNX_DS41_BULK_ATTN=0: the windows' kernel)
@@ -253,7 +259,7 @@ struct BulkStage {
     std::vector<const char*> names;
     std::vector<int> mark_layer;
     struct Layer {
-        int l = 0, rows = 0, vram = 0, copied = 0, cpu = 0, cpu_rows = 0;
+        int l = 0, rows = 0, vram = 0, copied = 0, cpu = 0, cpu_rows = 0, guessed = 0, used = 0;
         std::vector<std::pair<const char*, double>> host;   // ms, in the order it came to them
         void add(const char* what, double ms) {
             for (auto& [k, v] : host)
@@ -270,7 +276,7 @@ struct BulkStage {
         host_at = now;
     }
     struct Count {
-        long copied = 0, cpu = 0, cpu_rows = 0, vram_picks = 0, copied_picks = 0;
+        long copied = 0, cpu = 0, cpu_rows = 0, vram_picks = 0, copied_picks = 0, guessed = 0, used = 0;   // (copied_picks: of those fetched before, too)
         double cpu_ms = 0, wait_ms = 0;
     } tally;
 
@@ -340,9 +346,14 @@ struct BulkStage {
     // they have.
     std::function<void(int)> before_rows, rows_in_place;
 
+    // Room for as many experts fetched before their picks as the Model was loaded for, however many the Engine starts with
+    static BulkOption roomy(BulkOption o, const Runtime& r) {
+        o.fetch = r.bulk.fetch;
+        return o;
+    }
     // slot: which of the stage's chunks at once. The first has the engine's streams, the other its own, and the room behind the first's.
     BulkStage(Runtime& r, const BulkOption& o, const std::vector<CardBuf*>& all, int si, int slot)
-        : rt(r), p(r.plan.model), sp(r.plan.model.stages[size_t(si)]), s(shape_of(o, r.plan.model.cards[size_t(sp.card0)], sp, r.plan.context)), G(sp.ncard),
+        : rt(r), p(r.plan.model), sp(r.plan.model.stages[size_t(si)]), s(shape_of(roomy(o, r), r.plan.model.cards[size_t(sp.card0)], sp, r.plan.context)), G(sp.ncard),
           // the draft's rows, a prompt's last, mostly on the card that feeds it
           shift(sp.head && r.plan.draft.enabled() ? (2 * sp.ncard - 1 - (r.plan.draft.tap_card - sp.card0)) % sp.ncard : 0), pool(pool_direct(r)),
           all_picks(size_t(NL) * NEXP) {
@@ -350,7 +361,7 @@ struct BulkStage {
         for (int c = 0; c < G; ++c) {
             auto* q = all[size_t(sp.card0 + c)];
             b.push_back(q);
-            shapes.push_back(shape_of(o, p.cards[size_t(q->logical)], sp, r.plan.context));
+            shapes.push_back(shape_of(roomy(o, r), p.cards[size_t(q->logical)], sp, r.plan.context));
             k.emplace_back();
             auto& w = k.back();
             const size_t room = (carve(w, shapes.back(), nullptr) + 255) / 256 * 256;
@@ -369,7 +380,8 @@ struct BulkStage {
             for (int h = 0; h + 1 < G; ++h) w.passed[h] = new_event(cudaEventDisableTiming), w.shared[h] = new_event(cudaEventDisableTiming);
             w.routed = new_event(cudaEventDisableTiming);
             w.picked = new_event(cudaEventDisableTiming | cudaEventBlockingSync), w.sent_x = new_event(cudaEventDisableTiming | cudaEventBlockingSync);
-            for (int i = 0; i < RAW; ++i) w.ready[i] = new_event(cudaEventDisableTiming), w.unused[i] = new_event(cudaEventDisableTiming);
+            w.shared_in = new_event(cudaEventDisableTiming);
+            for (int i = 0; i < RAW + GUESSED; ++i) w.ready[i] = new_event(cudaEventDisableTiming), w.unused[i] = new_event(cudaEventDisableTiming);
             if (cublasCreate(&w.blas) != CUBLAS_STATUS_SUCCESS || cublasSetStream(w.blas, w.st) != CUBLAS_STATUS_SUCCESS ||
                 cublasSetMathMode(w.blas, CUBLAS_TENSOR_OP_MATH) != CUBLAS_STATUS_SUCCESS)
                 throw std::runtime_error("ds41 bulk: a cuBLAS handle");
@@ -631,6 +643,7 @@ struct BulkStage {
         mark("streams");
         share([](BulkCard& w) { return reinterpret_cast<char*>(w.x16); }, N * sizeof(uint16_t));
         mark("share");
+        fetch_ahead(l);
         if (before_rows) host("launch"), before_rows(l), host("the chunk before");
         const int last = std::min(C, 256), row = sizeof(ds41_attn::Window);
         each([&](int, CardBuf& q, BulkCard& w) {
@@ -758,33 +771,51 @@ struct BulkStage {
             record(w.ready[i], w.up);
         });
     }
+    // The cold experts of the layer that the read's chunks before this one picked most there (its first chunk: that were asked for most before the read), to every card its
+    // share, once the cards have passed their rows round: from there to the picks they compute, and links and RAM have nothing to do.
+    void fetch_ahead(int l) {
+        guess.clear();
+        const int most = bulk_guesses(std::min(option.fetch, s.guessed * RAW_EXPERTS), chunk.kept(l + 1));
+        if (!most || copying != 1 || !pool.pinned) return;
+        const auto in_vram = [&](int e) { return pool_has(rt, l, e); };
+        const auto* seen = &all_picks[size_t(l) * NEXP];
+        if (std::any_of(seen, seen + NEXP, [](uint32_t n) { return n > 0; })) guess = bulk_guess(seen, in_vram, most);
+        else if (heat) guess = bulk_guess(heat + size_t(l) * NEXP, in_vram, most);
+        if (guess.empty()) return;
+        each([&](int, CardBuf&, BulkCard& w) { record(w.shared_in, w.st), after(w.up, w.shared_in); });
+        for (size_t from = 0; from < guess.size(); from += RAW_EXPERTS)
+            upload(l, {guess.begin() + long(from), guess.begin() + long(std::min(guess.size(), from + RAW_EXPERTS))}, size_t(RAW) + from / RAW_EXPERTS);
+    }
+    // Experts of one buffer and the launches that compute them, once they are there
+    struct Group {
+        size_t buffer;
+        std::vector<int> experts;
+        std::vector<Packed> launches;
+    };
+    void launch_copies(int l, const Group& g) {
+        const int sn = s.blocks;
+        const size_t slice = 3 * size_t(sn) * UNIT, i = g.buffer;
+        stamp('w');
+        each([&](int, CardBuf& q, BulkCard& w) { after(w.st, w.ready[i]); });
+        stamp('r');
+        for (const auto& j : g.launches)
+            launch(j, p.clamp_exp[size_t(l)],
+                   [&](int, CardBuf&, BulkCard& w) { return bulk::Experts{w.raw[i], slice, nullptr, 2 * sn * 32, N, bulk::ExpertForm::PACKED_ROWS}; },
+                   [&](int, CardBuf&, BulkCard& w) { return bulk::Experts{w.raw[i] + 2 * size_t(sn) * UNIT, slice, nullptr, N, sn * 32, bulk::ExpertForm::PACKED_COLS}; },
+                   [&](int) { return sn * 32; });
+        each([&](int, CardBuf& q, BulkCard& w) { record(w.unused[i], w.st); });
+    }
     // Copied experts a buffer's worth at a time: the next ones are on their way while the cards compute with these.
     void copied(int l, const BulkSplit& split) {
-        const int sn = s.blocks;
-        const size_t slice = 3 * size_t(sn) * UNIT;
-        struct Group {
-            size_t buffer;
-            std::vector<int> experts;
-            std::vector<Packed> launches;
-        };
         std::vector<Group> groups;
         for (size_t from = 0; from < split.copied.size(); from += RAW_EXPERTS)
-            groups.push_back({turn++ % size_t(raws), {split.copied.begin() + long(from), split.copied.begin() + long(std::min(split.copied.size(), from + RAW_EXPERTS))}, {}});
+            groups.push_back({turn++ % size_t(std::min(raws, option.raws)), {split.copied.begin() + long(from), split.copied.begin() + long(std::min(split.copied.size(), from + RAW_EXPERTS))}, {}});
         for (auto& g : groups)
             for (const auto& j : bulk_launches(picks, topw, g.experts, LAUNCH_PICKS, [](int e) { return e; })) g.launches.push_back(pack(j));
         send_lists();
         for (const auto& g : groups) {
-            const size_t i = g.buffer;
-            upload(l, g.experts, i);
-            stamp('w');
-            each([&](int, CardBuf& q, BulkCard& w) { after(w.st, w.ready[i]); });
-            stamp('r');
-            for (const auto& j : g.launches)
-                launch(j, p.clamp_exp[size_t(l)],
-                       [&](int, CardBuf&, BulkCard& w) { return bulk::Experts{w.raw[i], slice, nullptr, 2 * sn * 32, N, bulk::ExpertForm::PACKED_ROWS}; },
-                       [&](int, CardBuf&, BulkCard& w) { return bulk::Experts{w.raw[i] + 2 * size_t(sn) * UNIT, slice, nullptr, N, sn * 32, bulk::ExpertForm::PACKED_COLS}; },
-                       [&](int) { return sn * 32; });
-            each([&](int, CardBuf& q, BulkCard& w) { record(w.unused[i], w.st); });
+            upload(l, g.experts, g.buffer);
+            launch_copies(l, g);
         }
     }
     void run_cpu(int l, const std::vector<BulkCpu>& works) {   // piece i's rows go to out[part] + i * C rows
@@ -859,10 +890,14 @@ struct BulkStage {
         for (int e = 0; e < NEXP; ++e) all_picks[size_t(l) * NEXP + size_t(e)] += uint32_t(picks.count[size_t(e)]);
         const auto in_vram = [&](int e) { return pool_has(rt, l, e); };
         log_picks(l, pos0, C, topi, in_vram);
+        // (one that was on its way into VRAM when the read began may have come there since: it is computed there)
+        std::vector<char> fetched(NEXP, 0);
+        for (int e : guess) fetched[size_t(e)] = !in_vram(e);
         BulkCost cost = bulk_prices(option, chunk.rows);
-        cost.copy_us = pool.pinned ? 3.0 * FFB * UNIT / (double(G) / 2 * 11.8e3) : 1e12;   // two cards share a link of 11.8 GB/s
+        cost.copy_us = !pool.pinned ? 1e12 : option.copy_each ? option.copy_each : 3.0 * FFB * UNIT / (double(G) / 2 * 11.8e3);   // two cards share a link of 11.8 GB/s
+        cost.copy_start_us = option.copy_start;
         cost.cpu_share = cpu_share;
-        auto split = bulk_split(picks.count, in_vram, cost, pool.pinned ? copying : 0);
+        auto split = bulk_split(picks.count, [&](int e) { return fetched[size_t(e)] || in_vram(e); }, cost, pool.pinned ? copying : 0);
         if (ordered) std::sort(split.copied.begin(), split.copied.end());
         std::vector<int> hot;
         for (int e = 0; e < NEXP; ++e)
@@ -870,10 +905,14 @@ struct BulkStage {
         std::vector<BulkCpu> works;
         for (const auto& some : bulk_pieces(split.cpu, piece, s.C / C)) works.push_back(bulk_cpu(picks, topw, some, [&](int e) { return pool.arena->slot_of(l, e); }));
         for (int e : split.copied) tally.copied_picks += picks.count[size_t(e)];
+        int used = 0;
+        for (int e : guess)
+            if (fetched[size_t(e)] && picks.count[size_t(e)]) ++used, tally.copied_picks += picks.count[size_t(e)];
+        tally.guessed += long(guess.size()), tally.used += used;
         tally.copied += long(split.copied.size()), tally.cpu += long(split.cpu.size()), tally.cpu_rows += [&] { long n = 0; for (const auto& w : works) n += w.entry_rows; return n; }();
         if (timing) {
             auto& y = layers.back();
-            y.vram = int(hot.size()), y.copied = int(split.copied.size()), y.cpu = int(split.cpu.size());
+            y.vram = int(hot.size()), y.copied = int(split.copied.size()), y.cpu = int(split.cpu.size()), y.guessed = int(guess.size()), y.used = used;
             for (const auto& w : works) y.cpu_rows += w.entry_rows;
         }
         std::future<void> computed;
@@ -883,9 +922,18 @@ struct BulkStage {
         else if (!split.cpu.empty()) computed = std::async(std::launch::async, [&] { run_cpu(l, works); });
         host("deal");
         const auto form = rt.mx_split ? bulk::ExpertForm::PLANES : bulk::ExpertForm::BLOCKS;
+        std::vector<Group> before;   // (of the experts fetched)
+        for (size_t from = 0; from < guess.size(); from += RAW_EXPERTS) {
+            std::vector<int> place;
+            before.push_back({size_t(RAW) + from / RAW_EXPERTS, {}, {}});
+            for (size_t i = from; i < std::min(guess.size(), from + RAW_EXPERTS); ++i)
+                if (fetched[size_t(guess[i])]) before.back().experts.push_back(guess[i]), place.push_back(int(i - from));
+            for (const auto& j : bulk_launches(picks, topw, before.back().experts, LAUNCH_PICKS, [&](int i) { return place[size_t(i)]; })) before.back().launches.push_back(pack(j));
+        }
         std::vector<Packed> launches;
         for (const auto& j : bulk_launches(picks, topw, hot, LAUNCH_PICKS, [&](int i) { return hot[size_t(i)]; })) launches.push_back(pack(j));
         send_lists();
+        for (const auto& g : before) launch_copies(l, g);
         for (const auto& j : launches)
             launch(j, p.clamp_exp[size_t(l)],
                    [&](int c, CardBuf& q, BulkCard&) { return bulk::Experts{nullptr, 0, q.ec.ep_gu + l * NEXP, 2 * shapes[size_t(c)].ffs, N, form}; },
@@ -1052,6 +1100,7 @@ struct BulkStage {
                       deep, ms, tally.vram_picks, tally.copied_picks, tally.copied, double(tally.copied) * 3 * FFB * UNIT / 1e9,
                       tally.cpu_rows, tally.cpu, tally.cpu_ms, tally.wait_ms);
         std::string line = text;
+        if (tally.guessed) line += "; fetched ahead " + std::to_string(tally.guessed) + ", used " + std::to_string(tally.used);
         if (names.size() < 2) return line;
         std::map<std::string, double> sums;
         for (size_t i = 1; i < names.size(); ++i) {
@@ -1067,8 +1116,10 @@ struct BulkStage {
         for (const auto& [what, t] : all.host) std::snprintf(text, sizeof text, " %s %.1f", what, t), line += text;
         if (timing < 2) return line;
         for (const auto& y : layers) {
-            std::snprintf(text, sizeof text, "\nds41 bulk layer %d, %d rows, experts %d in VRAM, %d copied, %d on the CPU (%d rows); cards:", y.l, y.rows, y.vram, y.copied, y.cpu, y.cpu_rows);
+            std::snprintf(text, sizeof text, "\nds41 bulk layer %d, %d rows, experts %d in VRAM, %d copied, %d on the CPU (%d rows)", y.l, y.rows, y.vram, y.copied, y.cpu, y.cpu_rows);
             line += text;
+            if (y.guessed) std::snprintf(text, sizeof text, ", %d of %d fetched before", y.used, y.guessed), line += text;
+            line += "; cards:";
             for (size_t i = 1; i < names.size(); ++i) {
                 float t = 0;
                 if (mark_layer[i] != y.l) continue;
@@ -1189,6 +1240,7 @@ int Bulk::read(const Read& r) {
     for (auto* S : I.all()) {
         S->stamping = busy != nullptr, S->stamped.clear();
         std::fill(S->all_picks.begin(), S->all_picks.end(), 0u);
+        S->heat = r.heat.size() == S->all_picks.size() ? r.heat.data() : nullptr;
         S->each([&](int, CardBuf& q, BulkCard& w) {
             w.lane = q.active;
             ck(cudaMemsetAsync(w.err, 0, 4, w.st), "ds41 bulk error word");

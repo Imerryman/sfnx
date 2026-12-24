@@ -54,6 +54,7 @@ Engine::Engine(Model& m,int max_ctx,int lanes):m_(m),max_ctx_(max_ctx){
     m.ds41_rt->sum_first=sums!=0;
     m.ds41_rt->bulk_now=ds41::bulk_option(true,rt.compact);
     if(rt.bulk_now.rows>rt.bulk.rows)throw std::runtime_error("FNX_DS41_BULK_ROWS: more than the Model was loaded with");
+    if(rt.bulk_now.fetch>rt.bulk.fetch)throw std::runtime_error("FNX_DS41_BULK_FETCH: more than the Model was loaded with");
     std::fprintf(stderr,"ds41 engine: ring %d, fast attention %d, experts in planes %d, fast draft %d, fused projections %d, sum first %d\n",
                  ds41::ring_mode_option(),int(fast),int(rt.mx_split),int(ds41::draft_fast_option()),int(dense),int(sums));
     graphs_by_rows_=staged()&&ds41::graph_by_rows_option(stage_slots());
@@ -223,6 +224,7 @@ int Engine::prompt_bulk(const std::vector<int>& tokens) {
     r.engram = [&](int row0, int n, int table, float* ple) { ds41::engram_table(rt, m_.g, table, r.pos0 + row0, n, token, ple); };
     r.go_on = bulk_go_on;
     r.through = bulk_through;
+    if (o.fetch) r.heat = ds41::adapt_heat(rt);
     bulk_->lane = cur_;
     const int rows = bulk_on_lane(tokens, r.chunks[0].whole, o.beside ? bulk_beside : nullptr, [&](const std::function<bool()>& beside) {
         r.beside = beside;
@@ -238,6 +240,7 @@ void Engine::bulk_settings() {
     if (!bulk_) throw std::runtime_error("ds41 bulk: an Engine without FNX_DS41_BULK_ROWS");
     auto o = ds41::bulk_option(true, rt.compact);
     if (!o.rows || o.rows > rt.bulk_now.rows) throw std::runtime_error("ds41 bulk: more rows than the Engine has room for");
+    if (o.fetch > rt.bulk.fetch) throw std::runtime_error("FNX_DS41_BULK_FETCH: more than the Model was loaded with");
     o.at_once = rt.bulk_now.at_once;
     rt.bulk_now = o;
     bulk_->settings(o);

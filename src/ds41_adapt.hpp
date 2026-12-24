@@ -123,6 +123,7 @@ public:
     void wait_copies();
 
     const Stats& stats() const { return stats_; }
+    const std::vector<float>& heat() const { return heat_; }   // [NL * NEXP]
     const std::set<std::pair<int, int>>& moved() const { return moved_; }   // every (layer, expert) a swap has touched
 
 private:
