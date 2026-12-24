@@ -30,6 +30,7 @@ def settings(names):
 def lab():   # fnx_run MODEL lanes_decode block N RUN...
     if args[1:3] != ["lanes_decode", "block"] or not args[3].isdigit(): fail("only `lanes_decode block N RUN...` is rehearsed: " + " ".join(args)[:200])
     n, seen, now = int(args[3]), set(os.environ), dict(os.environ)
+    swaps, away = 0, 0   # experts swapped so far, and how many lie elsewhere than where the load put them
     prompt = lambda p: [f for f in (p, f"ref/{p}.bin", f"ref/{p}") if (root / f).is_file() or pathlib.Path(f).is_file()] or fail(f"no prompt {p}")
     window = [f"FNX_DS41_{k}" for k in "RING ROUTER16 SMALL_CODE MERGE ENGRAM_SHARE SHARE SCORE_SHARE SUM_HALVES WITNESS_APART SHARED_PLANES LOADS_FIRST WEIGHTS_ONCE SHARE_ONE LEAN_ATTENTION ASK_NARROW ONE_FENCE SUM_QUADS".split()]   # (src/ds41_window_option.hpp)
     for run in args[4:]:
@@ -39,6 +40,9 @@ def lab():   # fnx_run MODEL lanes_decode block N RUN...
             asks = f"3 {cards - 1}" if "FNX_DS41_ASK_NARROW" in on else "0 4"   # (32/32/16/16 GB and what is left)
             print(f"ds41 window settings: {', '.join(on) or 'none'}; ring {now.get('FNX_DS41_RING') or 0}; cards {asks} ask the CPU", file=sys.stderr, flush=True)
             one = now.get("FNX_DS41_ANSWER_SUM") == "1"
+            if now.get("FNX_DS41_ADAPT_RESET") == "1": swaps, away = swaps + away, 0
+            if now.get("FNX_DS41_ADAPT") == "1" and "=" not in run: swaps, away = swaps + 100, away + 100
+            if "=" not in run: print(f"ds41_adapt_v1 on={int(now.get('FNX_DS41_ADAPT') == '1')} started={swaps} flipped={swaps} late=0 late_ms=0.0 copy_thread_ms=0", file=sys.stderr, flush=True)   # (only runs that write say it)
             print(f"ds41 pool: answers in {1 if one else 2} part{'' if one else 's'}, {now.get('FNX_DS41_WARM') or 0} experts read ahead a layer", file=sys.stderr, flush=True)
             if now.get("FNX_DS41_LATE_CARD"):
                 settings(seen)
@@ -60,7 +64,7 @@ def lab():   # fnx_run MODEL lanes_decode block N RUN...
             if not pathlib.Path(a[3]).parent.is_dir(): fail("no folder for " + a[3])
             if not re.fullmatch(r"\d+", a[2]) or int(a[2]) > 16 or a[1].startswith("last:") and not re.fullmatch(r"last:[1-9]\d*", a[1]): fail("logits= takes whole numbers: " + run)
             places = int(a[1][5:]) if a[1].startswith("last:") else 128   # (a file as fnx_run writes them: 64 scores for each place)
-            pathlib.Path(a[3]).write_bytes(b"LGR1" + struct.pack("<Iiii", 64, 1, 7, places) + bytes(520 * places - 1) + bytes([one]))   # (a sum in another order: other last bits)
+            pathlib.Path(a[3]).write_bytes(b"LGR1" + struct.pack("<Iiii", 64, 1, 7, places) + bytes(520 * places - 4) + (struct.pack("<f", -.0002 * away) if away else bytes([0, 0, 0, one])))   # (experts elsewhere: a little further off; a sum in another order: other last bits)
             sizes = [t for t in range(1, 17) for _ in range(5)] if a[2] == "0" else [int(a[2])] * 12
             print(f"lanes_decode logits {a[3]}: {places} places, windows" + "".join(f" {t}:{sizes.count(t)}" for t in sorted(set(sizes))), flush=True)
         elif run.startswith("states="):

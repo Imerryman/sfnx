@@ -55,31 +55,35 @@ def against(a, b):
     return f"KL mean {mean:.1e} max {most:.1e}, first choice agrees {first} of {n}, the other tokens' share differs by {other:.1e}, {lone:.1e} stand among one's 64 best alone"
 
 
-args = sys.argv[1:]
-limit = [float(x) for x in args[1].split(",")] if args[0] == "--limit" else None
-if limit: args = args[2:]
-files = args[1:]
-runs = [load(f) for f in files]
-ref = None if args[0] == "-" else load(args[0])
-for f, r in zip(files[1:] + ([args[0]] if ref else []), runs[1:] + ([ref] if ref else [])):
-    if limit and len(r[1]) != len(runs[0][1]): raise SystemExit(f"{f}: {len(r[1])} places, not {len(runs[0][1])}")
-    n = min(len(r[1]), len(runs[0][1]))
-    if r[0] != runs[0][0] or [s[0] for s in r[1][:n]] != [s[0] for s in runs[0][1][:n]]:
-        raise SystemExit(f"{f}: another text")
-if ref:
-    for f, r in zip(files, runs):
-        print(f"reference vs {f}: {against(ref[1], r[1])}")
-for f, r in zip(files[1:], runs[1:]):
-    print(f"{files[0]} vs {f}: {against(runs[0][1], r[1])}")
-    for i, (a, b) in enumerate(zip(runs[0][1], r[1])):
-        if a[2][0] != b[2][0]:
-            best = lambda s: f"{word(s[2][0])} {s[3][0]:.3f}, {word(s[2][1])} {s[3][1]:.3f}"
-            print(f"   at {i}: {best(a)} | {best(b)}" + (f" | reference {best(ref[1][i])}" if ref and i < len(ref[1]) else ""))
-def within(a, b):
+def within(a, b, limit):
     mean, _, first, n, other, lone = distance(a, b)
     return mean <= limit[0] and first >= limit[1] * n and other <= limit[0] and lone <= limit[0]
 
 
-far = [f for f, r in zip(files[1:], runs[1:]) if limit and not within(runs[0][1], r[1])]
-for f in far: print(f"{f}: further from {files[0]} than {limit[0]} nats a place, that much out of sight, or {limit[1]:.1%} of its first choices")
-sys.exit(bool(far))
+def main():
+    args = sys.argv[1:]
+    limit = [float(x) for x in args[1].split(",")] if args[0] == "--limit" else None
+    if limit: args = args[2:]
+    files = args[1:]
+    runs = [load(f) for f in files]
+    ref = None if args[0] == "-" else load(args[0])
+    for f, r in zip(files[1:] + ([args[0]] if ref else []), runs[1:] + ([ref] if ref else [])):
+        if limit and len(r[1]) != len(runs[0][1]): raise SystemExit(f"{f}: {len(r[1])} places, not {len(runs[0][1])}")
+        n = min(len(r[1]), len(runs[0][1]))
+        if r[0] != runs[0][0] or [s[0] for s in r[1][:n]] != [s[0] for s in runs[0][1][:n]]:
+            raise SystemExit(f"{f}: another text")
+    if ref:
+        for f, r in zip(files, runs):
+            print(f"reference vs {f}: {against(ref[1], r[1])}")
+    for f, r in zip(files[1:], runs[1:]):
+        print(f"{files[0]} vs {f}: {against(runs[0][1], r[1])}")
+        for i, (a, b) in enumerate(zip(runs[0][1], r[1])):
+            if a[2][0] != b[2][0]:
+                best = lambda s: f"{word(s[2][0])} {s[3][0]:.3f}, {word(s[2][1])} {s[3][1]:.3f}"
+                print(f"   at {i}: {best(a)} | {best(b)}" + (f" | reference {best(ref[1][i])}" if ref and i < len(ref[1]) else ""))
+    far = [f for f, r in zip(files[1:], runs[1:]) if limit and not within(runs[0][1], r[1], limit)]
+    for f in far: print(f"{f}: further from {files[0]} than {limit[0]} nats a place, that much out of sight, or {limit[1]:.1%} of its first choices")
+    sys.exit(bool(far))
+
+
+if __name__ == "__main__": main()
