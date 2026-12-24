@@ -221,14 +221,27 @@ int stops_fail(int& cases) {
     for (int it = 0; it < 3000; ++it) {
         const size_t n = 2 + size_t(draw(20000)), first = 2 + size_t(draw(it % 2 ? 1500 : 15000));
         const std::vector<size_t> turns{first + size_t(draw(6000)), first + size_t(draw(6000)), n - 1 - size_t(draw(int(std::min<size_t>(n - 1, 60))))};
-        const size_t at = draw(3) ? size_t(draw(int(n))) : 0;
+        const size_t at = it % 40 == 7 ? 1 : draw(3) ? size_t(draw(int(n))) : 0;
         const int keep = draw(3) ? -1 : draw(int(n) + 5);
         const auto p = prompt(qwen, draw(3) ? 8678 : draw(2) ? 33259 : 5, first, turns, n);
         size_t root = 0;
         const auto want = plain_stops(p, at, keep, qwen.turn, root);
         const auto got = fnx::read_stops(p, at, keep, 0, true, qwen);
         expect(got.at == want && got.root == root, "Flash-Next's are no longer what they were");
+        if (at) {   // from a place whose state nobody holds: as from the token before it (from the first one on: inside the first message, as a read of all of it is)
+            auto from = qwen;
+            from.here = true, from.inside = at == 1;
+            const auto here = fnx::read_stops(p, at, keep, 0, true, from), before = fnx::read_stops(p, at - 1, keep, 0, true, qwen);
+            expect(here.at == before.at && here.root == before.root, "the place a read goes on from");
+        }
         const auto q = prompt(ds, 128799, first, turns, n);
+        if (const size_t end = size_t(std::find(q.begin() + 1, q.end(), ds.turn) - q.begin()); end >= fnx::ROOT_MIN && end < n - 1) {
+            auto from = ds;
+            const auto past = fnx::read_stops(q, end, -1, 0, true, from);
+            from.here = true;
+            const auto here = fnx::read_stops(q, end, -1, 0, true, from);
+            expect(!past.root && here.root == end && here.at.front() == end, "a read in bulk stopped right at its first message's end");
+        }
         const int unfinished = draw(2) ? int(at) + draw(int(n - at)) : 0;
         const auto s = fnx::read_stops(q, at, keep, unfinished, true, ds);
         expect(s.at.back() == n - 1 && std::is_sorted(s.at.begin(), s.at.end()) && std::adjacent_find(s.at.begin(), s.at.end()) == s.at.end(), "in order, the end last");
@@ -312,6 +325,34 @@ static int groups_together() {
         pipe.start(lanes, [&](const std::vector<int>& g) { launched.push_back(g); return int(launched.size()); });
         for (const auto& g : groups) got.insert(got.end(), g.begin(), g.end());
         if (groups != launched || got != lanes || groups.size() != size_t(n > 1 ? 2 : 1) || groups[0].size() != size_t(n + 1) / 2) std::printf("FAIL two groups of %d lanes\n", n), ++fails;
+        // one of them has just joined (FNX_JOIN_AT_ONCE): it is in the first window, and the groups are as large as ever. Two have one window at first, and then one each
+        for (int who = 0; who < n && n > 1; ++who) {
+            const auto launch = [&](const std::vector<int>& g) { launched.push_back(g); return int(launched.size()); };
+            const auto pass = [](int, const std::vector<int>&) {};
+            const auto go = [](const auto&) { return true; };
+            sfnx::ServeSched<int> q;
+            launched.clear();
+            q.start(lanes, launch, 10 + who);
+            auto first = launched;
+            std::vector<int> all;
+            for (const auto& g : first) all.insert(all.end(), g.begin(), g.end());
+            std::sort(all.begin(), all.end());
+            bool ok = all == lanes && std::count(first[0].begin(), first[0].end(), 10 + who) == 1 && first.size() == size_t(n > 2 ? 2 : 1);
+            for (size_t g = 0; g < first.size(); ++g) ok = ok && std::is_sorted(first[g].begin(), first[g].end()) && (n == 2 || first[g].size() == groups[g].size());
+            launched.clear();
+            q.step(pass, go, launch), q.step(pass, go, launch);
+            ok = ok && launched == (n == 2 ? std::vector<std::vector<int>>{{10}, {11}, {10}} : first);
+            q.drain(pass), launched.clear();
+            q.start(lanes, launch);
+            ok = ok && launched == groups;
+            q.drain(pass), launched.clear();
+            q.start(lanes, launch, 10 + who), launched.clear(), q.step(pass, [](const auto&) { return false; }, launch);   // (no page for them)
+            if (!ok || !launched.empty()) std::printf("FAIL %d lanes, one of them new\n", n), ++fails;
+        }
+        launched.clear();
+        sfnx::ServeSched<int> r;
+        r.start(lanes, [&](const std::vector<int>& g) { launched.push_back(g); return 0; }, 99);
+        if (launched != groups) std::printf("FAIL a new one that has no window\n"), ++fails;
     }
     return fails;
 }
