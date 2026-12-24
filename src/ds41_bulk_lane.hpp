@@ -34,6 +34,7 @@ template <class Read> int Engine::bulk_on_lane(const std::vector<int>& tokens, b
     };
     const int rows = read(beside);
     if (stuck) std::rethrow_exception(stuck);
+    fault_check();   // (a card flagged a neighbour's window beside it: this Engine is done, and the lane has read nothing)
     history_.insert(history_.end(), tokens.begin(), tokens.begin() + rows);
     pos_ += rows;
     to() = cut;   // (last: until its tokens are in the history the lane is lost, if only for want of memory)

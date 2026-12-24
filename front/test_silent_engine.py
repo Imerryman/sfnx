@@ -6,6 +6,7 @@ import contextlib
 import io
 import json
 import os
+import socket
 import sys
 import tempfile
 import threading
@@ -17,7 +18,7 @@ from unittest import mock
 
 import front.server as server
 from front.frontend import ChatTemplate
-from front.server import ByteTokenizer, EngineWork, Service, StrataEngine, serve
+from front.server import ByteTokenizer, EngineWork, MockEngine, Service, StrataEngine, serve
 from front.test_parallel import FAKE_BATCH, FakeEngineCase
 
 
@@ -111,7 +112,8 @@ class Work(unittest.TestCase):
             self.assertEqual((self.stuck(), self.work.look().quiet), ([], 0.0))
         self.after(1, "BT 0 7")
         self.assertEqual(self.stuck(), [("slot 1", 1, 300.0)])
-        self.assertEqual(self.stuck(), [])                          # told once
+        self.after(0, sent="BSTOP 1")
+        self.assertEqual((self.stuck(), self.work.unended(0.0), self.work.unended(1.0)), ([], "slot 1", ""))       # (told: now it is the end that is owed)
         self.after(1, "BT 1 7")
         for i in range(300):
             self.after(1, "BT 0 7")
@@ -129,7 +131,7 @@ class Work(unittest.TestCase):
             self.after(1, "BT 0 7")
             self.assertEqual(self.stuck(), [])
         self.after(1, "BT 0 7")
-        self.assertEqual(self.stuck(), [("slot 1's prompt", None, 350.0)])
+        self.assertEqual(self.stuck(), [("the prompt it reads", None, 350.0)])
 
     def test_who_waits_for_a_reason_is_not_stuck(self):
         """Three long prompts are read one behind another, at 600 tokens a second and with no window in between, so slot 0 stands still for eleven minutes.  Or the engine
@@ -158,7 +160,21 @@ class Work(unittest.TestCase):
             self.assertEqual(self.stuck(), [])
         for i in range(31):                                         # (and when it says so no more)
             self.after(10, "BT 1 7")
-        self.assertEqual(self.stuck(), [("slot 0's prompt", None, 310.0)])
+        self.assertEqual(self.stuck(), [("the prompt it reads", None, 310.0)])
+
+    def test_prompts_without_an_end_are_no_reason(self):
+        """One of them can be read before a stream has its next word, the longest there is.  With one behind another for hours it is told all the same."""
+        self.two_slots()
+        self.work.most = 100_000
+        self.after(0, "BDONE 1 2 stop 1.0 0 0 2")
+        for n in range(100):
+            self.after(0, sent="BGEN 1 9 " + ",".join(["7"] * 50_000))
+            self.after(25, "PP 50000 50000")
+            for x in ("DONE 1 50000 5.0 0.0 length 0 0 0", "BADM 1 1", "BDONE 1 1 stop 1.0 0 0 1"):
+                self.after(0, x)
+            if stuck := self.stuck():
+                break
+        self.assertEqual(stuck, [("slot 0", 0, 500.0)])             # 300 s, and 200 for as many tokens as one prompt can have
 
     def test_nobody_is_stuck_when_the_engine_is_silent(self):
         """That is the other limit's business, or nobody's where there is none."""
@@ -168,32 +184,6 @@ class Work(unittest.TestCase):
         self.after(0, "BT 0 7")
         self.assertEqual(self.stuck(0), [])                         # no limit
         self.assertEqual(self.stuck(), [("slot 1", 1, 1000.0)])
-
-    def test_what_it_was_told_to_end_it_owes_the_end_of(self):
-        """However much it says of others, and of that one too: from the first BSTOP or STOP on, and a second more for every 500 tokens read since then or still to be read."""
-        self.two_slots()
-        self.after(50, "BT 0 7")
-        self.after(0, sent="BSTOP 1")
-        for i in range(100):
-            self.after(1, "BT 0 7")
-            self.after(0, "BT 1 7")
-        self.after(0, sent="BSTOP 1")
-        look = self.work.look()
-        self.assertEqual((look.quiet, look.to_read, look.of, self.stuck()), (100.0, 0, " of the end of slot 1", []))
-        self.after(20, "BT 0 7")
-        self.assertTrue(self.work.look().overdue(120.0))
-        self.after(0, "BDONE 1 9 cancel 1.0 0 0 9")
-        self.assertEqual((self.work.look().quiet, self.work.look().of), (0.0, ""))
-        self.after(0, sent="BGEN 1 9 " + ",".join(["7"] * 50_000))
-        self.after(0, sent="STOP")
-        for i in range(120):
-            self.after(1, "BT 0 7")
-        look = self.work.look()
-        self.assertEqual((look.quiet, look.to_read, look.of), (120.0, 50_000, " of the end of slot 1's prompt"))
-        self.assertEqual((look.overdue(120.0), look.overdue(20.0)), (False, True))
-        for x in ("DONE 0 20000 5.0 0.0 cancel 0 0 0", "BADM 1 0"):
-            self.after(0, x)
-        self.assertEqual(self.work.look().of, "")
 
     def test_how_long_it_may_take(self):
         """A second more for every 500 tokens left to read; a read that gave way is one of its whole prompt again, until the
@@ -251,10 +241,10 @@ class Silent(FakeEngineCase):
 
     def ended_and_back(self, *owed):
         """The silent process is gone, its log says what was open and what it was at, and the next request has another."""
-        self.journal(f"engine process {self.pid} said nothing ")
+        self.journal(f"engine process {self.pid} said nothing for ")
         self.journal("the server ended it.  The next request starts the engine again. Its log: ")
         log = self.log.read_text()
-        for x in (*owed, f"engine process {self.pid} said nothing ", " thread(s) 'python"):
+        for x in (*owed, f"engine process {self.pid} said nothing for ", " thread(s) 'python"):
             self.assertIn(x, log)
         self.assertEqual(self.chat("again")["choices"][0]["message"]["content"], "ok, done.")
         self.assertFalse(Path(f"/proc/{self.pid}").exists())
@@ -317,32 +307,53 @@ class Silent(FakeEngineCase):
         """It writes three tokens and then none, or its prompt is read to the first chunk and no further, while two others write on: it ends with an error that says so, they
         have every word of theirs, the engine stays, and its slot is somebody else's at once."""
         self.enterContext(mock.patch.object(StrataEngine, "stream_silence_s", 0.6))
-        for sick, what in (("HANG here", r"slot \d"), ("NOWHERE " + "x" * 200, r"slot \d's prompt")):
+        for sick, what in (("HANG here", r"slot \d"), ("NOWHERE " + "x" * 200, "the prompt it reads")):
             with self.subTest(sick=sick[:7]):
-                self.up(slots=3)
+                self.up("--waits", slots=3)
                 a, b, c = self.at_once("TAG=a", "TAG=b", sick)
                 self.assertEqual([a, b], [(200, self.code("a")), (200, self.code("b"))])
                 self.assertEqual(c[0], 500)
                 self.assertRegex(c[1], f"^the engine went on but said nothing of {what} for \\d+ s$")
-                self.assertEqual(self.at_once("TAG=d", "TAG=e", "TAG=f"), [(200, self.code(x)) for x in "def"])
-                self.assertEqual((self.engine.proc.pid, self.engine.alive(), any(self.engine.slot_busy)), (self.pid, True, False))
-                self.assertIn("that request ends, the others go on (slot ", self.said.getvalue())
+                e, w = self.engine, self.engine.run.work
+
+                def clean():
+                    """Nothing is left of it, in the front end's books nor in what the engine owes."""
+                    return (e.slot_busy, e.slot_claims, e.slot_releasing, e.slot_live, e.ctl.locked(), e.waiting, w.slots, w.command) == ([False] * 3, set(), set(), [None] * 3, False, 0, {}, None)
+                for _ in range(100):
+                    if clean():
+                        break
+                    time.sleep(0.05)
+                self.assertTrue(clean())
+                self.assertEqual(self.at_once("TAG=d", "TAG=e", "TAG=f"), [(200, self.code(x)) for x in "def"])      # (all three slots, its own as well)
+                self.assertEqual((e.proc.pid, e.alive()), (self.pid, True))
+                self.journal("that request ends, the others go on")
                 self.tearDown()
 
     def test_an_engine_that_cannot_even_end_it_is_ended(self):
         """It goes on with the others and does not hear that one is to stop."""
         self.enterContext(mock.patch.object(StrataEngine, "stream_silence_s", 0.6))
-        self.up("--deaf", slots=3)
+        self.enterContext(mock.patch.object(StrataEngine, "END_LINE_S", 1.0))
+        self.up("--deaf", "--waits", slots=3)
         a, b = self.at_once("TAG=a", "HANG here")
         self.assertEqual((a[0], b[0]), (503, 500), (a, b))
-        self.assertRegex(a[1], r"^the engine said nothing of the end of slot \d for \d+ s while it owed an answer; the server ended it")
+        self.assertRegex(a[1], r"^the engine did not say in 1 s that slot \d is over, which it was told to stop; the server ended it")
         self.assertRegex(b[1], r"^the engine went on but said nothing of slot \d for \d+ s$")
-        self.ended_and_back("of the end of slot ")
+        self.assertEqual(self.chat("again")["choices"][0]["message"]["content"], "ok, done.")
+        self.assertNotEqual(self.engine.proc.pid, self.pid)
+
+    def test_an_older_engine_that_does_not_say_who_waits(self):
+        """A stream of its that has nothing for long may wait for pages: it is left alone while the others write, and the engine's own silence is looked at as ever."""
+        self.enterContext(mock.patch.object(StrataEngine, "stream_silence_s", 0.6))
+        self.up(slots=3)
+        a, b, c = self.at_once("TAG=a", "TAG=b", "HANG here")
+        self.assertEqual([a, b, c[0]], [(200, self.code("a")), (200, self.code("b")), 503])
+        self.assertRegex(c[1], r"^the engine said nothing for \d+ s while it owed an answer; the server ended it")
+        self.assertNotIn("that request ends", self.said.getvalue())
 
     def test_who_waits_in_line_is_no_reason(self):
         """A read of several times the limit, and three behind it that hear nothing all the while: nobody is ended, and all have their answers."""
         self.enterContext(mock.patch.object(StrataEngine, "stream_silence_s", 1.0))
-        self.up("--pace", "0.3", slots=2)
+        self.up("--pace", "0.3", "--waits", slots=2)
         t0 = time.monotonic()
         out = self.at_once("x" * 400, "y" * 400, "z" * 400, "TAG=a")
         self.assertGreater(time.monotonic() - t0, 5 * self.LIMIT)
@@ -361,6 +372,30 @@ class Silent(FakeEngineCase):
         time.sleep(2 * self.LIMIT)
         self.assertEqual((self.engine.proc.pid, self.engine.alive()), (self.pid, True))
         self.assertNotIn("said nothing", self.said.getvalue())
+
+
+class SlowClient(unittest.TestCase):
+    def test_one_that_takes_nothing_is_gone(self):
+        """Its connection stands, but the server's writes to it do not go through: after a while its request is over, and its thread free."""
+        self.enterContext(contextlib.redirect_stdout(io.StringIO()))
+        self.enterContext(mock.patch.object(server, "CLIENT_TAKES_S", 0.5))
+        tok = ByteTokenizer()
+        svc = Service(MockEngine(tok, "word " * 40_000, max_context=1 << 20), tok, ChatTemplate(Path(__file__).parent / "chat_template.jinja"))
+        httpd = serve(svc, port=0)
+        self.addCleanup(httpd.server_close)
+        self.addCleanup(httpd.shutdown)
+        body = json.dumps({"messages": [{"role": "user", "content": "go"}], "max_tokens": 1 << 19, "stream": True, "reasoning_effort": "none"}).encode()
+        with socket.socket() as c:
+            c.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+            c.connect(httpd.server_address)
+            c.sendall(b"POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: %d\r\n\r\n" % len(body) + body)
+            self.assertTrue(c.recv(1))
+            for _ in range(600):                            # (it takes no more from here on)
+                if svc.history:
+                    break
+                time.sleep(0.05)
+            self.assertTrue(svc.history, "its request goes on")
+        self.assertLess(svc.history[-1]["output_tokens"], 200_000)
 
 
 class Setting(unittest.TestCase):

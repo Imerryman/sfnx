@@ -309,7 +309,7 @@ def test_failed_deliberate_reload_is_fatal_for_pair(setup):
 
 def test_auto_ff_budget_uses_effective_engine_context_and_lanes(setup):
     root, port, cfg = setup
-    cfg['args'] += ['--max-context', '8192']
+    cfg['args'] += ['--max-context', '4096', '--max-context', '8192']      # (the last one counts, as in the engine)
     cfg['parallel'] = 6
     cfg['stage']['env'].update(FNX_MAX_CTX='1', FNX_LANES='1')
     engine = launch(cfg, port)
