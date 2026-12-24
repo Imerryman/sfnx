@@ -61,6 +61,8 @@ they waited for its end. A request that has seen about eight others go first sin
 
 `giveway_wake: true` (default off): a request that comes to wait has the one that reads look at it at once. Else that one looks at the read's progress lines and after every half second
 without one, and a read gives way only between two pieces: who came in the last half second of a piece waited for the next one as well, 1.2 s on eight V100s.
+There, with one short turn at a time behind a long read and two streams that write, 19 in 20 first words came within 1.90 s and not 2.22, and those sent in a piece's last 0.7 s within
+0.95 s in the mean and not 1.50 (24 turns a side).
 
 A read that gave way leaves its part in its lane, and nobody else's prompt is read there until it is back, or has gone. Only when the K/V pool runs short is such a
 lane parked like any idle one: the part then comes back from the conversation cache. With the cache off (`--conversation-cache-mib 0`) the read begins anew.
