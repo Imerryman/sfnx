@@ -39,6 +39,7 @@ constexpr int RAW = 3, RAW_EXPERTS = BULK_RAW_EXPERTS;   // buffers for experts 
 constexpr size_t HALVES = size_t(16) << 20;   // a matrix as fp16, in slices of so many values
 constexpr size_t UNIT = size_t(N) * 17;       // 32 rows (gate, up) or 32 columns (down) of an expert
 constexpr size_t BLOB = size_t(6) << 20;      // a layer's jobs and lists on a card
+static_assert(bulk::CpuRows::PARTS >= cpu::MB_MAX_PARTS, "a place for the rows of every part of the pool");
 constexpr int EG_COLS_IN = 6144, RECORD = sizeof(ds41_attn::Compressed) + sizeof(ds41_attn::IndexKey);
 
 struct Shape {
@@ -845,8 +846,11 @@ struct BulkStage {
             const size_t r0 = size_t(lo(c)), m = size_t(own(c));
             // (from where the pool left them: a third of a chunk's rows have a part there, and only those cross. By the kernel's own loads,
             // the marks too)
-            for (size_t i = 0; i < works.size() && m; ++i)
-                for (const float* o : out) bulk::add_rows(w.bo_own, o + (i * size_t(C) + r0) * N, on + i * size_t(C) + r0, int(m), w.st);
+            if (!m) return;
+            bulk::CpuRows from;
+            for (const float* o : out) from.out[from.parts++] = o + r0 * N;
+            from.on = on + r0, from.pieces = int(works.size()), from.apart = C;
+            bulk::add_rows(w.bo_own, from, int(m), w.st);
         });
         mark("cpu");
     }
