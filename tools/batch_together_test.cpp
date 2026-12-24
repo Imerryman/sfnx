@@ -180,6 +180,8 @@ void Engine::commit_rows(Ticket, const std::vector<int>&) { unused(); }
 void Engine::set_images(const std::vector<Image>&) { unused(); }
 std::shared_ptr<Engine::SeqState> Engine::save_state(bool) { unused(); }
 void Engine::load_state(const SeqState&) { unused(); }
+void Engine::ensure_pages(int) { unused(); }
+void Engine::trim_pages() { unused(); }
 bool Engine::ngram_reads_ahead() const { unused(); }
 void Engine::ngram_prefetch(const std::vector<int>&) const { unused(); }
 bool Engine::can_ahead() const { unused(); }
