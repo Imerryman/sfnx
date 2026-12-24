@@ -139,7 +139,7 @@ if [[ $PARTS == rest ]]; then   # what PARTS=alone does with the eight, with all
 fi
 if [[ $PARTS == store ]]; then
     X="$R $P $G $three $mixed"; kl() { echo "logits=ref/ds41_code2048.bin,last:680,0,/out/kl-$1.lgr"; }
-    runs="$(arm) $R $P $L $(arm $all $more)$with @FNX_DS41_ADAPT=1 $X $(kl base) @FNX_DS41_STORE=${STORE:-520} $X $(kl store) @FNX_DS41_SHARED_FIRST=1 $X @FNX_DS41_STORE= $X @FNX_DS41_SHARED_FIRST= $X"
+    runs="$(arm) $R $P $L $(scores today) $(arm $all $more)$with @FNX_DS41_ADAPT=1 $X $(kl base) @FNX_DS41_STORE=${STORE:-520} $X $(kl store) @FNX_DS41_SHARED_FIRST=1 $X $(kl both) @FNX_DS41_STORE= $X @FNX_DS41_SHARED_FIRST= $X"
 fi
 export FNX_MAX_CTX=262144 FNX_DS41_POOL_POSITIONS=${POSITIONS:-262144}
 python3 serve/ds41/window_check.py list 192 $runs > /out/asked.txt; say "$(wc -l < /out/asked.txt) runs asked for (asked.txt)"
