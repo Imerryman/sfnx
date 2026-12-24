@@ -38,6 +38,10 @@ public:
         // The second stage has launched the last of its rows up to here: told on the caller's thread at every chunk's end but the last's, for whoever watches a
         // long read. Nothing is committed yet. (null: nobody)
         std::function<void(int rows)> through;
+        // The first chunk is on its way, and the second stage waits for it until this returns: on the caller's thread (null: nobody asks)
+        std::function<void()> begun;
+        // The first stage has launched all it does of the read, its picks are in first_picks(): on the caller's thread, no window under way. (null: nobody asks)
+        std::function<void()> first_over;
         std::vector<float> heat;    // [NL * NEXP]: what was asked for before the read, for experts fetched ahead (FNX_DS41_BULK_FETCH); empty: not known
     };
     void settings(const BulkOption&);   // for the reads to come: all but the rows and the chunks at once, which have their room
@@ -47,6 +51,7 @@ public:
     // Whoever launches on a stage's cards holds its gate, for all of them together: a window's cards wait for each other inside their kernels,
     // and must find the read's launches before or after them alike.
     std::mutex& gate(int stage);
+    const std::vector<uint32_t>& first_picks();   // [NL * NEXP]: the running read's in the first stage's layers (Read::first_over)
     std::exception_ptr beside_failed;   // what the last read's `beside` threw. The read was finished all the same.
     bool reading() const;
     int lane = 0;                   // the current lane's number, for the draft

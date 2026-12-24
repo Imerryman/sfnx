@@ -315,6 +315,36 @@ struct Fixture {
         }
         while (!windows.empty()) settle();
     }
+    // A prompt is read and stage s waits for the other's half of it: no window under way, experts move at once, round after round, each into places the round before left.
+    // read: what the prompt asks for on the stage comes first, a hot set of its own. How many moved.
+    static constexpr int ASKED = 3;   // experts a layer that a read wants: one more than may leave
+    int pause(int s, long last, float plus, int rounds, int read) {
+        const auto& st = plan.model.stages[size_t(s)];
+        require(windows.empty(), "a stage does not wait while a window is under way");
+        if (read >= 0) {
+            std::vector<uint32_t> counts(size_t(NL) * NEXP);
+            for (int l : layers)   // (of the other stage's layers, too: they must not count)
+                for (int i = 0; i < 900; ++i) ++counts[size_t(l) * NEXP + size_t((read + l + int(g() % ASKED)) % live)];
+            residency->settled(counts.data(), st.lo, st.hi);
+        }
+        copies.now = 0;
+        for (auto& d : copies.due)
+            for (auto& [slot, at] : d) at = 0;   // (before any window)
+        residency->hasten(s, last);
+        Window under_way{last, {}, std::vector<std::vector<int>>(card_count)};
+        part(under_way, s);
+        int moved = 0;
+        for (int r = 0; r < rounds; ++r) {
+            const int n = residency->pause(s, last, plus);
+            Window w{last, {}, std::vector<std::vector<int>>(card_count)};
+            const size_t had = history.size();
+            part(w, s);   // (the flips, the cards' tables, and that each place holds the expert they name)
+            require(int(history.size() - had) == n, "a move that did not take place at once");
+            moved += n;
+            if (n < spares) break;
+        }
+        return moved;
+    }
     // At rest: each expert in VRAM or not, those that are not in RAM, and as many residents there as at first; every copy whole.
     void check_all() {
         residency->restart();
@@ -422,7 +452,17 @@ void options() {
     require(with("1", "8", "24", "0").lead == 3, "a newcomer's lead");
     setenv("FNX_DS41_ADAPT_LEAD", "65", 1);
     require(refused("1", "16", "32", "0"), "a lead nothing ever has was taken");
-    for (const char* k : {"FNX_DS41_ADAPT", "FNX_DS41_ADAPT_SWAPS", "FNX_DS41_ADAPT_BACKED", "FNX_DS41_ADAPT_LEAD", "FNX_TIER_ADMIT"}) unsetenv(k);
+    unsetenv("FNX_DS41_ADAPT_LEAD");
+    require(!with("1", "8", "24", "0").pause && with("1", "8", "24", "0").pause_lead == 1, "no moves in a read's pauses unless asked for");
+    setenv("FNX_DS41_ADAPT_PAUSE", "4", 1);
+    require(with("1", "8", "24", "0").pause == 4 && with("1", "8", "24", "0").pause_lead == 1, "rounds in a pause");
+    setenv("FNX_DS41_ADAPT_PAUSE", "6,2", 1);
+    require(with("1", "8", "24", "0").pause == 6 && with("1", "8", "24", "0").pause_lead == 2, "rounds in a pause, and their lead");
+    for (const char* v : {"", "x", "-1", "17", "4,", "4,-1", "4,65", "4,1,2", "4,1x"}) {
+        setenv("FNX_DS41_ADAPT_PAUSE", v, 1);
+        require(refused("1", "16", "32", "0"), std::string("FNX_DS41_ADAPT_PAUSE=") + v + " was taken");
+    }
+    for (const char* k : {"FNX_DS41_ADAPT", "FNX_DS41_ADAPT_SWAPS", "FNX_DS41_ADAPT_BACKED", "FNX_DS41_ADAPT_LEAD", "FNX_DS41_ADAPT_PAUSE", "FNX_TIER_ADMIT"}) unsetenv(k);
     // Backed: the last residents in rank order, no more than asked for, none where nothing is cold.
     std::vector<std::vector<char>> resident(3, std::vector<char>(6, 1));
     resident[0] = {1, 0, 1, 1, 0, 1}, resident[2] = {0, 1, 0, 0, 0, 0};
@@ -496,12 +536,52 @@ void rules() {
     require(refused, "a rule of more swaps at once than the load has free slots");
     std::printf("rules of an Engine's own: %zu experts moved, %zu one at a time PASS\n", all.size(), one.size());
 }
+// A stage that waits for the other's half of a read moves experts meanwhile
+void pauses() {
+    for (const bool delays : {false, true}) {
+        Fixture f({2, delays ? 1u : 0u, -1, true});
+        long last = 0;
+        int moved = 0, over = 0;
+        for (int turn = 0; turn < 12; ++turn) {
+            f.run(20, 2, last + 1), last += 20;
+            const auto flipped = f.residency->stats().by_stage;
+            const int second = f.pause(1, last, 1, 4, -1), first = f.pause(0, last, 0, 8, turn * 5);
+            require(f.residency->stats().by_stage[0] - flipped[0] >= uint64_t(first) && f.residency->stats().by_stage[1] - flipped[1] >= uint64_t(second), "moves of a pause that are not counted");
+            moved += first + second, over += first > spares;
+            // what the read asked for is there now, as far as residents of the layer may leave for it
+            for (int l : layers) {
+                const auto& st = f.stage(l);
+                if (st.lo) continue;
+                int there = 0;
+                for (int i = 0; i < Fixture::ASKED; ++i) there += f.plan.resident[l][size_t((turn * 5 + l + i) % live)] != 0;
+                require(there >= backed, "a read's experts are still cold behind the pause: " + std::to_string(there));
+            }
+        }
+        require(moved > 12 && over > 0, "the pauses moved too few experts to test anything: " + std::to_string(moved) + ", " + std::to_string(over) + " with a second round");
+        require(f.pause(0, last, 0, 8, -1) == 0, "a second pause found something the first had left");
+        f.run(20, 2, last + 1);
+        f.check_all();
+        std::printf("moves while a stage pauses in a read, %s: %d experts, %d times in more rounds than one PASS\n", delays ? "late copies" : "copies at once", moved, over);
+    }
+    // the picks of the other stage's layers do not count, and one stage's heat is what a whole read would have left there
+    Fixture a({1, 0, -1, true}), b({1, 0, -1, true});
+    std::vector<uint32_t> counts(size_t(NL) * NEXP);
+    for (int l = 0; l < NL; ++l)
+        for (int e = 0; e < 60; ++e) counts[size_t(l) * NEXP + size_t(e)] = 32;   // (ten windows of 32 rows)
+    const auto& st = a.plan.model.stages[0];
+    a.residency->settled(counts.data()), b.residency->settled(counts.data(), st.lo, st.hi);
+    for (size_t i = 0; i < counts.size(); ++i) {
+        const bool own = i < size_t(st.hi) * NEXP;
+        require(b.residency->heat()[i] == (own ? a.residency->heat()[i] : 0.f), "a stage's part of a read's picks");
+    }
+}
 }  // namespace
 
 int main() try {
     options();
     conversions();
     rules();
+    pauses();
     for (int depth : {1, 2}) {
         const auto a = traffic({depth, 0}, 80), b = traffic({depth, 1}, 80), c = traffic({depth, 2}, 80);
         require(a == b && a == c, "the copies' timing changed when an expert moved");

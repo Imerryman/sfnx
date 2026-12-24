@@ -24,6 +24,9 @@ struct BulkWork {
     std::function<void(int c)> second;             // and through the second
     std::function<bool()> go_on;                   // whether another chunk is wanted, asked before each after the first, and once more to look its rows up ahead (null: yes)
     std::function<bool()> beside;                  // something else for the cards while there is nothing to do here; false: nothing just now (null: never)
+    std::function<void()> begun;                   // the first chunk is on its way through the first stage, and the second waits for it: once, on the caller's thread. The
+                                                   // second stage gets nothing before this has returned (null: nobody asks)
+    std::function<void()> first_over;              // the first stage has launched all of the read it gets: once, on the caller's thread (null: nobody asks)
     std::function<void(int rows)> through;         // the second stage has launched the last of the read's rows up to here: at every chunk's end, in order, but the
                                                    // last's (null: nobody asks). How far the read is, for whoever looks on; what is on the cards still, their events say
 };
@@ -39,6 +42,7 @@ class BulkFlow {
     int told_ = 0;                                           // and those `through` knows of
     std::vector<int> there_, in_place_;                   // [chunk]: 1 the host has its embeddings, 2 and the first table's rows, ..; the first stage's layers whose rings have its rows
     std::vector<char> sent_;                              // [chunk]: it is through the first stage
+    bool begun_ = false;                                  // BulkWork::begun has returned
     std::exception_ptr failed_;
 
     template <class Ready> void until(Ready ready) {
@@ -91,7 +95,7 @@ class BulkFlow {
     void second(const BulkWork& w) {
         for (int c = 0; c < n_; ++c) {
             bool here = false;
-            until([&] { return (here = sent_[size_t(c)]) || c >= chunks_; });
+            until([&] { return (here = sent_[size_t(c)] && begun_) || c >= chunks_; });
             if (!here) return;
             w.second(c);
             tell([&] { launched_ = c + 1; });
@@ -137,8 +141,16 @@ class BulkFlow {
             tell([&] { wanted_ = std::max(wanted_, c + 1); });
             idle(w, false, [&] { return there_[size_t(c)] >= (late_ ? 1 : 1 + tables_); });   // (a moment, where a window would take longer)
             tell([&] { started_ = c + 1; });
+            if (!c) {
+                if (w.begun) w.begun();
+                tell([&] { begun_ = true; });
+            }
             // (where the read is to stop after this one, as it stands, nothing is looked up in vain)
             if (c + 1 < n_ && (!w.go_on || w.go_on())) tell([&] { wanted_ = c + 2; });
+        }
+        if (w.first_over) {
+            idle(w, true, [&] { return sent_[size_t(chunks_) - 1] != 0; });
+            w.first_over();
         }
         idle(w, true, [&] { return launched_ >= chunks_; });
     }

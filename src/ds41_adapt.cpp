@@ -226,15 +226,31 @@ void Residency::wait_copies() {
     copies_.settle();
 }
 
-void Residency::settled(const uint32_t* counts) {
+void Residency::settled(const uint32_t* counts, int lo, int hi) {
     // A prompt read in chunks settles all at once: its picks weigh what they would have, 32 rows a window.
     uint64_t picks = 0;
-    for (size_t i = 0; i < heat_.size(); ++i) picks += counts[i];
-    const auto windows = std::max<uint64_t>(1, picks / (uint64_t(TOPK) * NL * 32));
+    const size_t from = size_t(lo) * NEXP, to = size_t(hi) * NEXP;
+    for (size_t i = from; i < to; ++i) picks += counts[i];
+    const auto windows = std::max<uint64_t>(1, picks / (uint64_t(TOPK) * uint64_t(hi - lo) * 32));
     const float keep = std::pow(o_.decay, float(windows));
     const float each = windows == 1 ? 1.f : (1.f - keep) / (float(windows) * (1.f - o_.decay));
-    for (size_t i = 0; i < heat_.size(); ++i) heat_[i] = heat_[i] * keep + float(counts[i]) * each;
-    std::fill(fresh_.begin(), fresh_.end(), char(1));
+    for (size_t i = from; i < to; ++i) heat_[i] = heat_[i] * keep + float(counts[i]) * each;
+    const auto& stages = plan_.model.stages;
+    for (size_t s = 0; s < stages.size(); ++s)
+        if (stages[s].lo < hi && stages[s].hi > lo) fresh_[s] = 1;
+}
+void Residency::hasten(int stage, long last) {
+    for (auto& sw : swaps_)
+        if (sw.stage == stage && sw.at < 0) sw.due = std::min(sw.due, last);
+}
+int Residency::pause(int stage, long last, float plus) {
+    retire(last);
+    const auto before = stats_.started;
+    fresh_[size_t(stage)] = 1;
+    const float was = std::exchange(plus_, plus);
+    decide(last - 1, last - 1, stage);
+    plus_ = was;
+    return int(stats_.started - before);
 }
 
 // The hottest cold expert of a layer and the coldest resident that may go, if the first is that much hotter.

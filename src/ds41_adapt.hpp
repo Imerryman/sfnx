@@ -41,16 +41,24 @@ struct AdaptOption {
     int swaps = 0;    // FNX_DS41_ADAPT_SWAPS: at once, and the free slots every card of a stage keeps for them; 0: a fixed placement
     int backed = 0;   // FNX_DS41_ADAPT_BACKED: residents a layer that are in RAM too
     int lead = 1;     // FNX_DS41_ADAPT_LEAD: Residency::Options::plus
+    // FNX_DS41_ADAPT_PAUSE=ROUNDS[,LEAD]: a read of a prompt has a stage wait for the other's half of it, the second at its beginning and the first at its end. Up to ROUNDS
+    // times as many experts as there are free slots move there meanwhile, those with this LEAD (1) over the resident they replace: beside windows a move costs them
+    // 0.3 to 0.45 ms, here nothing. 0: experts move beside windows only.
+    int pause = 0, pause_lead = 1;
 };
 inline AdaptOption adapt_option(bool full_pool, bool split, bool pack8) {
     const auto on = env_int("FNX_DS41_ADAPT", 0), swaps = env_int("FNX_DS41_ADAPT_SWAPS", 16), backed = env_int("FNX_DS41_ADAPT_BACKED", 32), lead = env_int("FNX_DS41_ADAPT_LEAD", 1);
+    int pause = 0, pause_lead = 1;
+    if (const char* p = std::getenv("FNX_DS41_ADAPT_PAUSE"))
+        if (char end; (std::sscanf(p, "%d,%d%c", &pause, &pause_lead, &end) != 2 && std::sscanf(p, "%d%c", &pause, &end) != 1) || pause < 0 || pause > 16 || pause_lead < 0 || pause_lead > 64)
+            throw std::runtime_error("FNX_DS41_ADAPT_PAUSE: 0 to 16 rounds, and a lead of 0 to 64");
     if (on != 0 && on != 1) throw std::runtime_error("FNX_DS41_ADAPT: 0 or 1");
     if (swaps < 1 || swaps > 64 || backed < 1 || backed > NEXP || lead < 0 || lead > 64)
         throw std::runtime_error("FNX_DS41_ADAPT_SWAPS: 1 to 64, FNX_DS41_ADAPT_BACKED: 1 to 384, FNX_DS41_ADAPT_LEAD: 0 to 64");
     if (!on) return {};
     if (!full_pool || !split || !pack8 || tier_admit_option())
         throw std::runtime_error("FNX_DS41_ADAPT=1 needs the full CPU pool, FNX_DS41_MX_SPLIT=1, packed CPU experts and FNX_TIER_ADMIT=0");
-    return {int(swaps), int(backed), int(lead)};
+    return {int(swaps), int(backed), int(lead), pause, pause_lead};
 }
 // The residents of each layer that keep a place in RAM: the `backed` last of them in `rank` (best first), in layers with cold experts.
 std::vector<std::vector<int>> backed_residents(const std::vector<std::vector<char>>& resident, const std::vector<ExpertId>& rank, int backed);
@@ -107,7 +115,13 @@ public:
     // All below on the engine's thread.
     // One load can do for Engines with other rules: fewer swaps at once than it left free slots for, and another `plus`.
     void rule(int swaps, float plus);
-    void settled(const uint32_t* counts);    // a settled window's picks [NL * NEXP]
+    void settled(const uint32_t* counts) { settled(counts, 0, NL); }   // a settled window's picks [NL * NEXP]
+    void settled(const uint32_t* counts, int lo, int hi);              // or only what it asked for in layers [lo, hi), whole stages
+    // For a stage with no window under way that nothing else runs on either, `last` being the last window's ticket. The swaps that windows had started are due now: flips(stage,
+    // last) has them. Then, as often as one likes: those asked for by another `plus` start, as many as there are free slots, and flips(stage, last) has these; the next call
+    // takes the slots they left. How many started: fewer than the slots, and nobody else is asked for.
+    void hasten(int stage, long last);
+    int pause(int stage, long last, float plus);
     // After window `launched` was launched, `oldest` being the oldest one not settled: free what no window reads any more
     // and start the swaps the settled picks ask for, on one stage or (-1) on all.
     void decide(long launched, long oldest, int stage = -1);

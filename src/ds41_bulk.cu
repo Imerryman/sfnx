@@ -1158,6 +1158,13 @@ struct Bulk::Impl {
     }
 };
 const std::vector<uint32_t>& Bulk::picks() const { return impl_->picks; }
+const std::vector<uint32_t>& Bulk::first_picks() {
+    auto& all = impl_->picks;   // (the read makes it anew at its end)
+    std::fill(all.begin(), all.end(), 0u);
+    for (const auto& S : impl_->first)
+        for (size_t i = 0; i < all.size(); ++i) all[i] += S->all_picks[i];
+    return all;
+}
 std::mutex& Bulk::gate(int stage) { return impl_->gate[stage]; }
 bool Bulk::reading() const { return impl_->reading; }
 
@@ -1212,7 +1219,16 @@ int Bulk::read(const Read& r) {
     const bool late = I.second->quick & 1;
     BulkFlow flow(of, ways, hands, EG_LAYERS, late);
     BulkWork work;
-    work.go_on = r.go_on, work.through = r.through;
+    work.go_on = r.go_on, work.through = r.through, work.begun = r.begun;
+    if (r.first_over) work.first_over = [&] {   // (what comes next on the engine's streams comes behind the chunks that had streams of their own, too)
+        for (int way = 1; way < ways; ++way)
+            for (size_t c = 0; c < I.first[size_t(way)]->b.size(); ++c) {
+                auto& S = *I.first[size_t(way)];
+                ck(cudaSetDevice(S.b[c]->dev), "ds41 bulk device");
+                record(S.k[c].listed, S.k[c].st), after(S.b[c]->st, S.k[c].listed);
+            }
+        r.first_over();
+    };
     if (r.beside) work.beside = [&] {
         const bool worked = r.beside();
         return worked;

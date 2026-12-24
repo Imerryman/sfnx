@@ -348,6 +348,9 @@ pool's own benchmark; they are not used, since that leaves the engine no core at
   fewer at once than its load left free slots for: one load compares the two settings, and the lab says how many moved a window. The same requests in the
   same order give the same tokens, but a request can answer otherwise after other traffic: the experts on the CPU round differently. And with two groups of
   streams it depends on which window ends first before which one an expert moves: two runs of one setting parted at token 133.
+- `FNX_DS41_ADAPT_PAUSE=ROUNDS[,LEAD]` (0): beside windows a move costs them 0.3 to 0.45 ms. While a prompt is read each stage waits for the other's half of it, the second at
+  its beginning and the first at its end, and experts move there for nothing: up to ROUNDS times as many as there are free slots, those with this LEAD (1). Not where
+  windows of other lanes run beside the read. Replayed on agents' recorded turns: about 1 ms less a window, with `_ADAPT_LEAD=5` beside windows. Not run on cards yet.
 
   | two streams, two groups, six cards | experts a window on the CPU | that moved | code | prose |
   |---|---|---|---|---|

@@ -1285,6 +1285,8 @@ struct FlowCards {
     std::vector<std::atomic<int>> layers, first_done, second_done;   // [chunk]
     std::atomic<int> told{0}, wrong{0};
     int reports = 0, throw_at = -1;               // (throw_at: the chunk where the one named by `fails` does)
+    int overs = 0;                                // how often it was told that the first stage has launched all of the read
+    std::atomic<int> begun{0};                    // and that the first chunk is under way: 1 when it is told, 2 when it has done something with that
     std::string fails;
     BulkWork work;
     FlowCards(int n_, int ways_, bool late_, uint32_t seed)
@@ -1314,13 +1316,24 @@ struct FlowCards {
             first_done[size_t(c)] = 1;
         };
         work.second = [=](int c) {
-            may_fail("second", c);
+            may_fail("second", c), look(begun == 2);
             look(first_done[size_t(c)] && (!c || second_done[size_t(c) - 1]) && all(emb[size_t(c % hands)].data(), float(c)));
             for (int ms = 0; c && told < ends[size_t(c) - 1] && fails.empty(); ++ms) {   // it is not through before the caller has been told of the one before it
                 if (ms == 3000) { look(false); break; }
                 std::this_thread::sleep_for(std::chrono::milliseconds(1));
             }
             nap(c, 11), second_done[size_t(c)] = 1;
+        };
+        work.begun = [=] {
+            look(!begun), begun = 1;
+            nap(0, 3), std::this_thread::sleep_for(std::chrono::microseconds(400)), look(!second_done[0]), begun = 2;
+        };
+        work.first_over = [=] {
+            ++overs;
+            int done = 0;
+            for (const auto& c : first_done) done += c != 0;
+            for (int c = 0; c < done; ++c) look(first_done[size_t(c)] != 0);   // (the first so many: none is still to come)
+            std::this_thread::sleep_for(std::chrono::microseconds(300)), look(done == int(std::count_if(first_done.begin(), first_done.end(), [](const auto& c) { return c != 0; })));
         };
         work.through = [=](int r) {
             may_fail("through", reports);
@@ -1351,7 +1364,7 @@ void bulk_flow() {
             for (int n = 1; n <= 6; ++n) {
                 for (int round = 0; round < 6; ++round) {
                     FlowCards cards(n, ways, late, ++seed);
-                    expect(run(cards) == n && !cards.wrong && cards.reports == n - 1, "a bulk read's order, and a word after every chunk but the last");
+                    expect(run(cards) == n && !cards.wrong && cards.reports == n - 1 && cards.overs == 1, "a bulk read's order, a word after every chunk but the last, and one when the first stage has done its part");
                     if (cards.wrong) return;   // (one is enough: each that waits for a word in vain takes seconds)
                 }
                 for (int stop = 1; stop < n; ++stop) {   // it is asked twice a chunk: whether to go on, and before that whether to look the next one's rows up
@@ -1359,14 +1372,14 @@ void bulk_flow() {
                     int asked = 0;
                     cards.work.go_on = [&] { return ++asked != 2 * stop; };
                     // (its last chunk may have been told of while it was still to go on)
-                    expect(run(cards) == stop && !cards.wrong && (cards.reports == stop - 1 || cards.reports == stop), "a bulk read stopped between two chunks");
+                    expect(run(cards) == stop && !cards.wrong && (cards.reports == stop - 1 || cards.reports == stop) && cards.overs == 1, "a bulk read stopped between two chunks");
                 }
                 {   // others at the cards meanwhile; and when they fail the read is finished first
                     FlowCards cards(n, ways, late, ++seed);
                     int turns = 0;
                     std::string why;
                     cards.work.beside = [&] { if (++turns == 3) throw std::runtime_error("theirs"); return turns & 1; };
-                    expect(run(cards, &why) == n && !cards.wrong && why == (turns >= 3 ? "beside" : ""), "what runs beside a read");
+                    expect(run(cards, &why) == n && !cards.wrong && why == (turns >= 3 ? "beside" : "") && cards.overs == 1, "what runs beside a read");
                 }
                 for (const char* who : {"free", "embed", "engram", "first", "second", "through"})
                     for (int at = 0; at < n; ++at) {
