@@ -435,8 +435,33 @@ void any_order() {
                           "park","gave way","came back","restore","rewind","windows-beside","another idle lane holds more of it by then, and would begin anew","stopped-first","stopped in line, before a stage begins it","not-begun","named: read, and answered","named: in line","named: without a page","named: let in","nobody is named, the line stands still"})
         if(!seen[what]) throw std::runtime_error(std::string("any order never came to: ")+what);
 }
+// A writer that was paused for want of pages goes on, though others come without end: each while the one before it still writes. A pool of 30 pages, 8 of them for its text: beside anybody it takes 16
+// more for each of the two, which is more than there are. (Codex's finding of 24 December 2026: with every page that came free the next request was let in.)
+void paused_goes_on() {
+    for(const int how:{0,2}) for(const bool stopped:{false,true}) {
+        InLine t(4); fnx::Engine::line_option.how=how; auto& e=t.e; auto& p=t.s.slots[1]; e.paged=true; e.available=30-4;     // (each lane has one page from the start)
+        t.writes(0); t.s.slots[0].max_new=6; t.aside(1); p.held->tokens.assign(1500,5); p.seq=2; p.max_new=3; p.produced=1;
+        int asked=0, before=-1;
+        const auto answered=[&] { const std::string said=t.output.read(); int n=0; for(size_t at=0;(at=said.find("BADM ",at))!=std::string::npos;++at) ++n; return n; };
+        e.after_settle=[&] {                                                    // (as the front end: one at a time, and the next as soon as only one writes)
+            if(before<0 && !p.paused) before=asked, t.f.input.eof=true;
+            int writes=0, slot=-1; for(int i=0;i<4;++i) { const auto& sl=t.s.slots[(size_t)i]; writes+=sl.decoding; if(i!=1 && sl.free()) slot=i; }
+            if(before<0 && asked==60) t.f.input.eof=true;
+            if(before<0 && asked<60 && writes<2 && slot>=0 && answered()==asked) ++asked, t.bgen(slot,4,6);
+            if(stopped && asked==1) t.f.input.bstop_upto[1]=2;
+        };
+        e.meanwhile=[&](int) { for(auto& [id,x]:e.in_line) x.begun=x.through=true; };
+        std::string failed; try { t.s.run(); } catch(const std::exception& ex) { failed=ex.what(); }
+        e.after_settle=nullptr;
+        if(!failed.empty() || before<0 || before>1) throw std::runtime_error("a paused writer waits behind "+std::to_string(asked)+" requests that came later ("+failed+")"+(how ? ", prompts in line" : ""));
+        const std::string said=t.output.read(); const size_t its=said.find("BT 1 "), next=said.find("BADM ");
+        check(stopped ? its==std::string::npos : its!=std::string::npos && (next==std::string::npos || its<next),"who was paused goes on before the next one is let in, or it was told to stop");
+    }
+}
+
 int main() {
     try {
+        paused_goes_on();
         { Fixture f; f.launch(); check(f.server->best_slot({11,12,13},2)==2,"prefix selection"); f.idle(); }
         { Fixture f; f.launch(); f.engine.available=0; check(f.server->make_room(1,-1),"park did not make room"); f.idle(); check(f.engine.parks==1,"real idle session not parked"); }
         { Fixture f; f.launch(); f.engine.lent=true; f.server->slots[2].idle_since=std::chrono::steady_clock::now()-IDLE_PARK;
