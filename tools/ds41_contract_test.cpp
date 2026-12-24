@@ -1166,7 +1166,7 @@ void bulk_plan() {
                 expect(at[i].second == next[a] && at[i].second % 128 == 0 && at[i].second + layer[i] <= room[a], "a matrix over another, or past the array's end");
                 next[a] = at[i].second + layer[i], ++in;
             }
-            expect(in == places, "a layer's matrices behind " + std::to_string(rows) + " rows: " + std::to_string(in));
+            expect(in == places, "how many of a layer's matrices find a place behind a chunk's rows");
         }
         const auto odd = bulk_places({300, 1000}, {100, 200, 0, 128, 900, 1});
         expect(odd == std::vector<std::pair<int, size_t>>{{0, 0}, {1, 0}, {-1, 0}, {0, 128}, {-1, 0}, {1, 256}}, "places in whole pages of 128");
