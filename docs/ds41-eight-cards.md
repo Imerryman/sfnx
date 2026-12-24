@@ -156,3 +156,17 @@ form of this table had no gain at all from four agents on: it took the reads tha
 
 In every run above a window brings 2.3 to 2.7 tokens while the model thinks and 4.7 to 5.3 while it answers (`draft_windows.sh`): the profiles change when a window runs, not what is guessed. While thinking 1.8 to 2.2 drafts are offered and 1.3 to 1.7
 kept; in answers 4.1 to 4.7 and 3.7 to 4.3, and in 78 to 87% of those windows every draft offered was kept, so more than five might pay there.
+
+## Somebody else's agents: the run in omnigent
+
+23:50 to 00:42 UTC, sharing from 256 tokens, 983,040 positions, #52's front end (`first_hour8.sh serve`; `serve_report.py` from a record without any text). **223 requests, all completed, no error in either log.** Two sessions worked at once 92% of
+the time, never more; contexts grew to 53,000 tokens.
+
+| | Requests | First word: half within | 19 in 20 within | The longest | Written (median) | Tokens a second while writing (median) |
+|---|---|---|---|---|---|---|
+| read under 256 tokens | 81 | 0.3 s | 0.5 s | 3.1 s | 467 | 71 |
+| 256 to 3,999 | 138 | 1.7 s | 3.7 s | 4.6 s | 235 | 67 |
+| 4,000 and more | 4 | 5.8 s | 15.1 s | 15.1 s | 557 | 89 |
+
+Both together wrote 109 tokens a second while somebody was served. With two at once the stages computed 56 and 55% of the time, waited for the CPU 7 and 6%, drafted 0 and 21%, waited for each other 13 and 12% and stood idle 24 and 7%: more
+computing than in the agents' benchmark at 133,000 tokens (54 and 51%), with less to wait for from the CPU. 2.8 million of the 3.0 million prompt tokens were known from the turns before.
