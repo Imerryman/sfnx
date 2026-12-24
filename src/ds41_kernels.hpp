@@ -286,7 +286,8 @@ void moe_combine(const float* part, int ps, const unsigned* gmask, const float* 
 // launches, the routed experts' kernels on the split layout (run it on the card's second stream beside the router:
 // then its scratch is its own, not the routed experts' gu_f32 / hq)
 void shared_expert(const Q8S& gu, const Q8S& dn, int ffs, const void* xq, float lim, float* gu_f32, void* hq, float* out, int os, int T,
-                   cudaStream_t st, bool halves = false);
+                   cudaStream_t st, bool halves = false,
+                   const int8_t* tq = nullptr, const float* td = nullptr);   // tq, td: x as split rows, which are read in its place (FNX_DS41_SHARED_PLANES)
 
 // ---------------------------------------------------------------- ds41 WP11: dense Q8_0 projections
 // y[t][g nout + o] = W[g nout + o] . x[t][g K .. (g + 1) K) for groups g (a block-diagonal matrix: the output LoRA's

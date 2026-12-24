@@ -154,6 +154,42 @@ __global__ void __launch_bounds__(GU_THREADS) k_mxs_gu(MxsArgs a) {
     }
 }
 
+// The shared expert's gate and up over x's split rows (FNX_DS41_SHARED_PLANES): k_ffn_gu's sums, lane for lane, the same bits. There an activation block comes in nine loads of four
+// bytes, each row's by turns with its sums: 24 round trips one after another a step at eight rows. Here in three, and all of a step's loads before its sums
+template <int TT>
+__global__ void __launch_bounds__(GU_THREADS) k_shared_gu(const int8_t* wq, const uint16_t* wd, int ffs, const int8_t* xq, const float* xd, float* gu, int T) {
+    const int lane = threadIdx.x & 31, r0 = blockIdx.x * GU_ROWS + (threadIdx.x >> 5) * GU_RPW;
+#pragma unroll 1
+    for (int first = 0; first < T; first += TT) {
+        float acc[GU_RPW][TT];
+#pragma unroll
+        for (int r = 0; r < GU_RPW; ++r)
+#pragma unroll
+            for (int j = 0; j < TT; ++j) acc[r][j] = 0.0f;
+#pragma unroll 1
+        for (int b = lane; b < GU_KB; b += 32) {
+            WBlk w[GU_RPW];
+            YBlk y[TT];
+#pragma unroll
+            for (int r = 0; r < GU_RPW; ++r) w[r] = q8_blk(wq + (size_t) (r0 + r) * N + b * 32, wd + (size_t) (r0 + r) * GU_KB + b);
+#pragma unroll
+            for (int j = 0; j < TT; ++j) {
+                const size_t at = (size_t) min(first + j, T - 1) * GU_KB + b;
+                const int4 lo = reinterpret_cast<const int4*>(xq)[2 * at], hi = reinterpret_cast<const int4*>(xq)[2 * at + 1];
+                y[j].v[0] = lo.x, y[j].v[1] = lo.y, y[j].v[2] = lo.z, y[j].v[3] = lo.w;
+                y[j].v[4] = hi.x, y[j].v[5] = hi.y, y[j].v[6] = hi.z, y[j].v[7] = hi.w;
+                y[j].d = xd[at];
+            }
+            __syncwarp();
+#pragma unroll
+            for (int j = 0; j < TT; ++j)
+#pragma unroll
+                for (int r = 0; r < GU_RPW; ++r) acc[r][j] += blk_dot(w[r], y[j]);
+        }
+        each_sum(acc, lane, [&](int r, int j, float v) { if (first + j < T) gu[(size_t) (first + j) * 2 * ffs + r0 + r] = v; });
+    }
+}
+
 // h as k_ffn_h's, a warp a (row, FF block) of the job in turn, into the two planes the down products read
 constexpr int MXS_H_BLOCKS = 4;
 __global__ void __launch_bounds__(256) k_mxs_h(MxsArgs a) {
@@ -252,6 +288,71 @@ __global__ void __launch_bounds__(DN_THREADS) k_mxs_down(MxsArgs a, int gs, int 
     }
 }
 inline size_t mxs_down_smem(int rows, int nb) { return (size_t) rows * nb * (2 * sizeof(int4) + sizeof(float) + sizeof(int)); }
+
+// The shared expert behind k_shared_gu: its h into two planes like the routed experts' ([T][ffs] int8, [T][ffs / 32] scales) and its down product over them, k_ffn_h's and k_ffn_down's sums.
+// There a block copies its rows in words of four bytes, one round trip for each 256 of them, and then takes four a step at one row
+__global__ void __launch_bounds__(256) k_shared_h(const float* gu, int ffs, float lim, int8_t* h, float* hd, int T) {
+    const int nb = ffs / 32, lane = threadIdx.x & 31, i = blockIdx.x * 8 + (threadIdx.x >> 5);   // a warp a (row, FF block)
+    if (i >= T * nb) return;
+    const float* g = gu + (size_t) (i / nb) * 2 * ffs + 32 * (i % nb) + lane;
+    const float gv = fminf(g[0], lim), uv = fminf(fmaxf(g[ffs], -lim), lim);
+    q8_put(gv * sigm(gv) * uv * 1.0f, nullptr, h + (size_t) i * 32, hd + i);
+}
+template <int TT>
+__global__ void __launch_bounds__(DN_THREADS) k_shared_down(const int8_t* wq, const uint16_t* wd, int ffs, const int8_t* h, const float* hd, float* out, int os, int T, int gs, int rpb) {
+    extern __shared__ int4 shared_hs[];   // this block's rows (JOB_ROWS of the T at most): [n][nb][2], then their scales
+    const int tid = threadIdx.x, nb = ffs / 32, t0 = blockIdx.y * JOB_ROWS, n = min(JOB_ROWS, T - t0);
+    float* sd = reinterpret_cast<float*>(shared_hs + 2 * n * nb);
+#pragma unroll 1
+    for (int i = tid; i < 2 * n * nb; i += DN_THREADS) {
+        const bool scale = i < n * nb;
+        const int4 q = reinterpret_cast<const int4*>(h + (size_t) t0 * ffs)[i];
+        const float d = hd[(size_t) t0 * nb + (scale ? i : 0)];
+        shared_hs[i] = q;   // (no barrier of the warp: its lanes have not all a piece)
+        if (scale) sd[i] = d;
+    }
+    __syncthreads();
+    const int lane = tid & 31, gpw = 32 / gs, gl = lane % gs;
+#pragma unroll 1
+    for (int rr = ((tid >> 5) * gpw + lane / gs) * DN_RPG; rr < rpb; rr += DN_WARPS * gpw * DN_RPG) {
+        const int row = blockIdx.x * rpb + rr;
+#pragma unroll 1
+        for (int first = 0; first < n; first += TT) {
+            float acc[DN_RPG][TT];
+#pragma unroll
+            for (int r = 0; r < DN_RPG; ++r)
+#pragma unroll
+                for (int j = 0; j < TT; ++j) acc[r][j] = 0.0f;
+#pragma unroll 1
+            for (int first_u = 0; first_u < nb; first_u += gs) {   // as many steps for every lane
+                const int u = first_u + gl, at = min(u, nb - 1);
+                int4 lo[DN_RPG], hi[DN_RPG];
+                unsigned short e[DN_RPG];
+#pragma unroll
+                for (int r = 0; r < DN_RPG; ++r) {
+                    const int8_t* p = wq + (size_t) (row + r) * ffs + at * 32;
+                    lo[r] = reinterpret_cast<const int4*>(p)[0], hi[r] = reinterpret_cast<const int4*>(p)[1], e[r] = wd[(size_t) (row + r) * nb + at];
+                }
+                __syncwarp();
+                if (u >= nb) continue;
+#pragma unroll
+                for (int r = 0; r < DN_RPG; ++r) {
+                    const WBlk w{{lo[r].x, lo[r].y, lo[r].z, lo[r].w, hi[r].x, hi[r].y, hi[r].z, hi[r].w}, __half2float(__ushort_as_half(e[r]))};
+#pragma unroll
+                    for (int j = 0; j < TT; ++j)
+                        if (first + j < n) {
+                            const int4 a = shared_hs[2 * ((first + j) * nb + u)], b = shared_hs[2 * ((first + j) * nb + u) + 1];
+                            acc[r][j] += blk_dot(w, YBlk{{a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w}, sd[(first + j) * nb + u]});
+                        }
+                }
+            }
+            const auto put = [&](int r, int j, float v) { if (first + j < n) out[(size_t) (t0 + first + j) * os + row + r] = v; };
+            if (gs == 32) each_sum(acc, gl, put);
+            else if (gs == 16) each_sum<16>(acc, gl, put);
+            else each_sum<8>(acc, gl, put);
+        }
+    }
+}
 
 // the GGUF's 17-byte blocks (the scale, then value j and j + 16 in byte j's nibbles) to the two planes, and back
 __global__ void k_mxs_split(const uint8_t* src, uint8_t* dst, size_t blocks) {

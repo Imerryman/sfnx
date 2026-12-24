@@ -1451,13 +1451,37 @@ void moe_combine(const float* part, int ps, const unsigned* gmask, const float* 
 }
 
 void shared_expert(const Q8S& gu, const Q8S& dn, int ffs, const void* xq, float lim, float* gu_f32, void* hq, float* out, int os, int T,
-                   cudaStream_t st, bool halves) {
+                   cudaStream_t st, bool halves, const int8_t* tq, const float* td) {
     need_rows(T, "shared_expert");
     need_ffs(ffs, "shared_expert");
     need(gu.q && gu.d && dn.q && dn.d && xq && gu_f32 && hq && out && os >= N, "shared_expert: Q8_0 matrices in the split layout, rows and outputs");
     const int njobs = (T + JOB_ROWS - 1) / JOB_ROWS;
     FfnArgs a{nullptr, 0, nullptr, gu.q, gu.d, ffs, nullptr, nullptr, T, (const block_q8_1*) xq, gu_f32, nullptr, lim, (block_q8_1*) hq, out, os};
     a.halves = halves;
+    if (tq) {   // (x as split rows: FNX_DS41_SHARED_PLANES)
+        need(td && (size_t) tq % 16 == 0 && (size_t) hq % 16 == 0, "shared_expert: split rows with their scales, 16-byte aligned");
+        const int grid = 2 * ffs / GU_ROWS;   // (up to 116 blocks, and an SM has room for two at six rows: more go through in several turns)
+        switch (T <= 2 ? T : T <= 4 || T == 7 || T == 8 ? 4 : 6) {
+            case 1: k_shared_gu<1><<<grid, GU_THREADS, 0, st>>>(gu.q, gu.d, ffs, tq, td, gu_f32, T); break;
+            case 2: k_shared_gu<2><<<grid, GU_THREADS, 0, st>>>(gu.q, gu.d, ffs, tq, td, gu_f32, T); break;
+            case 4: k_shared_gu<4><<<grid, GU_THREADS, 0, st>>>(gu.q, gu.d, ffs, tq, td, gu_f32, T); break;
+            default: k_shared_gu<6><<<grid, GU_THREADS, 0, st>>>(gu.q, gu.d, ffs, tq, td, gu_f32, T);
+        }
+        const int nb = ffs / 32, gs = nb <= 8 ? 8 : nb <= 16 ? 16 : 32, rpb = 32;   // (at most 160 blocks a job: room for two an SM is enough)
+        int8_t* h = static_cast<int8_t*>(hq);
+        float* hd = reinterpret_cast<float*>(h + (size_t) T * ffs);
+        k_shared_h<<<(T * nb + 7) / 8, 256, 0, st>>>(gu_f32, ffs, lim, h, hd, T);
+        const dim3 blocks(N / rpb, njobs);
+        const size_t smem = (size_t) std::min(T, JOB_ROWS) * nb * (2 * sizeof(int4) + sizeof(float));
+        switch (T <= 2 ? T : T <= 4 ? 4 : T <= 6 ? 6 : 8) {
+            case 1: k_shared_down<1><<<blocks, DN_THREADS, smem, st>>>(dn.q, dn.d, ffs, h, hd, out, os, T, gs, rpb); break;
+            case 2: k_shared_down<2><<<blocks, DN_THREADS, smem, st>>>(dn.q, dn.d, ffs, h, hd, out, os, T, gs, rpb); break;
+            case 4: k_shared_down<4><<<blocks, DN_THREADS, smem, st>>>(dn.q, dn.d, ffs, h, hd, out, os, T, gs, rpb); break;
+            case 6: k_shared_down<6><<<blocks, DN_THREADS, smem, st>>>(dn.q, dn.d, ffs, h, hd, out, os, T, gs, rpb); break;
+            default: k_shared_down<8><<<blocks, DN_THREADS, smem, st>>>(dn.q, dn.d, ffs, h, hd, out, os, T, gs, rpb);
+        }
+        return ck("shared_expert");
+    }
     ffn_launch<W_Q8>(false, a, njobs, st);
     a.q = dn.q;
     a.qd = dn.d;
