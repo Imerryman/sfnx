@@ -289,9 +289,10 @@ long engine_launches(std::vector<Card>& c, const std::vector<float>& x, int home
     long rows = 0;
     int tag = 100;
     const auto value_at = [](int l, int p, int t, int j, int tag) { return value(p, t, j, tag * LAYERS + l); };
-    enum { WHOLE = 0, HALVES = 1, WORDS = 2 };
+    enum { WHOLE = 0, HALVES = 1, WORDS = 2, OWN = 3, OWN_WORDS = 4 };   // OWN: each card its own columns alone, as the shared layers have it at one and two rows
     const auto window = [&](int way, int parts, int T, int late, int empty, bool abort, bool torn = false) {   // torn: a word of the second layer's answer that is none
-        const bool halves = way == HALVES, words = way == WORDS;
+        const bool halves = way == HALVES, words = way == WORDS || way == OWN_WORDS, own_columns = way == OWN || way == OWN_WORDS;
+        const int columns = N / n;
         ++tag;
         const uint32_t mask = T > 2 ? ~2u : ~0u;   // (row 1 has nothing from the CPU)
         for (int k = 0; k < n; ++k) {
@@ -306,9 +307,9 @@ long engine_launches(std::vector<Card>& c, const std::vector<float>& x, int home
                 k_sum<<<20, 256, 0, c[size_t(k)].st>>>(c[size_t(k)].x, c[size_t(k)].out, T, float(l), late == k ? 200u : 0u);
                 tier::CallDev call;
                 call.box = m.base, call.L = m.L, call.ctl = q.ctl, call.call = l, call.layer = l, call.nent = q.nent + l, call.parts = parts == 1 ? 1 : 0;
-                if (words) ds41::answer_words(call, T, c[size_t(k)].out, q.err, 2000000000ull, c[size_t(k)].st);
+                if (words) ds41::answer_words(call, T, c[size_t(k)].out, q.err, 2000000000ull, c[size_t(k)].st, own_columns ? k * columns : 0, own_columns ? columns : 0);
                 else if (halves) ds41::answer_halves(call, T, c[size_t(k)].out, c[size_t(k ^ 1)].out, q.err, 2000000000ull, turns, k, k ^ 1, l, c[size_t(k)].st);
-                else tier::wait_add(call, T, c[size_t(k)].out, N, q.err, 2000000000ull, c[size_t(k)].st);
+                else tier::wait_add(call, T, c[size_t(k)].out, N, q.err, 2000000000ull, c[size_t(k)].st, own_columns ? k * columns : 0, own_columns ? columns : 0);
                 ck(cudaGetLastError()), ck(cudaMemcpyAsync(q.kept + size_t(l) * cpu::MB_ROWS * N, c[size_t(k)].out, size_t(T) * N * 4, cudaMemcpyDeviceToDevice, c[size_t(k)].st));
             }
         }
@@ -331,7 +332,7 @@ long engine_launches(std::vector<Card>& c, const std::vector<float>& x, int home
             a->rows = mask, a->err = cpu::MB_ERR_LIMIT;
             __atomic_store_n(&a->seq, abort && l == 1 ? seq ^ cpu::MB_ABORT : seq, __ATOMIC_RELEASE);
         }
-        const std::string what = std::string(halves ? "halves" : words ? "rounded words" : "whole rows") + ", " + std::to_string(parts) + " parts, T=" + std::to_string(T) + ", card " + std::to_string(late) + " late, layer " + std::to_string(empty) + " empty";
+        const std::string what = std::string(halves ? "halves" : words ? "rounded words" : "whole rows") + (own_columns ? " of its own columns, " : ", ") + std::to_string(parts) + " parts, T=" + std::to_string(T) + ", card " + std::to_string(late) + " late, layer " + std::to_string(empty) + " empty";
         for (int k = 0; k < n; ++k) {
             unsigned err = 0;
             ck(cudaSetDevice(k)), ck(cudaStreamSynchronize(c[size_t(k)].st)), ck(cudaMemcpy(&err, d[size_t(k)].err, 4, cudaMemcpyDeviceToHost));
@@ -358,14 +359,14 @@ long engine_launches(std::vector<Card>& c, const std::vector<float>& x, int home
                             const unsigned long long bits = ds41::quad_word(x4[0], x4[1], x4[2], x4[3]);
                             all = ds41::quad_value(bits, j & 3, ds41::quad_step(bits));
                         }
-                        const float want = l == empty || !(mask >> t & 1u) ? own : parts == 1 ? own + all : (own + v0) + v1, is = got[(size_t(l) * cpu::MB_ROWS + size_t(t)) * N + size_t(j)];
+                        const float want = l == empty || !(mask >> t & 1u) || (own_columns && j / columns != k) ? own : parts == 1 ? own + all : (own + v0) + v1, is = got[(size_t(l) * cpu::MB_ROWS + size_t(t)) * N + size_t(j)];
                         if (std::memcmp(&want, &is, 4)) throw std::runtime_error("engine's launches, " + what + ": card " + std::to_string(k) + ", layer " + std::to_string(l) + ", row " + std::to_string(t) + ", column " + std::to_string(j) + " is " + std::to_string(is) + ", not " + std::to_string(want));
                     }
         }
     };
-    for (const int way : {WHOLE, HALVES, WORDS})
+    for (const int way : {WHOLE, HALVES, WORDS, OWN, OWN_WORDS})
         for (const int parts : {2, 1}) {
-            if (way == WORDS && parts == 2) continue;
+            if ((way == WORDS || way == OWN_WORDS) && parts == 2) continue;
             for (const int T : {1, 2, 3, 6, 10, cpu::MB_ROWS})
                 for (int late = -1; late < n; ++late) window(way, parts, T, late, late < 0 ? -1 : late % LAYERS, false);
         }
