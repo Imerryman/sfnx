@@ -781,6 +781,7 @@ struct Server {
     // one window for every decoding slot: a row each
     // The decoding slots' next window, or one of theirs already on its way. false: none ran, every one of them waits for a page.
     bool decode_step() {
+        window_at = std::chrono::steady_clock::now();
         if (!pipe.empty()) {
             bool stopped = false;
             for (int i = 0; i < (int) slots.size(); ++i)
@@ -876,7 +877,7 @@ struct Server {
                 limit.push_back(slots[(size_t) i].max_new - slots[(size_t) i].produced);
             }
             if (pipe_on && ls.size() >= 2) {
-                pipe.start(rows, [&](const auto& group) { return launch_pipe(group); });
+                pipe.start(rows, [&](const auto& group) { return launch_pipe(group); }, newcomer);
                 return true;
             }
             for (int i : rows) ++slots[(size_t) i].rounds;
@@ -928,6 +929,22 @@ struct Server {
         }
         return true;
     }
+
+    // FNX_JOIN_AT_ONCE=MS (0, off): behind a read's last piece the others get no window of their own any more, and its first token is next, unless they have had none for so long.
+    // That window and the wait until nothing is on its way took 53 ms with one other writing and 83 to 116 with two to four, on eight V100s with DeepSeek, behind 257 of 273
+    // reads of four to six agents. (Astra's idea) With two groups (DeepSeek's) its first token comes out of the others' next window, in which it has one row: nobody waits for
+    // anything more. A window of its own in front of theirs brought it 59 ms sooner, but made their longest pause 7 to 45 ms longer.
+    int join_at_once = [] {
+        const long long v = fnx::env_int("FNX_JOIN_AT_ONCE", 0);
+        if (v < 0 || v > 60000) throw std::runtime_error("FNX_JOIN_AT_ONCE: milliseconds, 0 to 60000, got " + std::to_string(v));
+        return (int) v;
+    }();
+    std::chrono::steady_clock::time_point window_at = std::chrono::steady_clock::now();   // when the decoding slots last had one
+    bool joins_now(int done, int total) const {
+        return join_at_once && total - done <= fnx::MAXT && std::chrono::steady_clock::now() - window_at <= std::chrono::milliseconds(join_at_once);
+    }
+
+    int newcomer = -1;   // in a decode_step: the slot of a stream that has had no window yet, and goes with the first one now (admit)
 
     static void say_progress(int done, int total) { say("PP " + std::to_string(done) + " " + std::to_string(total)); }
 
@@ -1003,6 +1020,10 @@ struct Server {
             const double budget_s = read < total - fnx::MAXT ? pass.count() * read_share / (1.0 - read_share) : 0.0;
 #endif
             try {
+                if (joins_now(done, total)) {
+                    drain_pipe();
+                    return;
+                }
 #if FNX_DS41
                 decode_step();
                 if (paced) pace.served(std::chrono::steady_clock::now());
@@ -1326,8 +1347,8 @@ struct Server {
         sl.s = r.s;
         sl.rng.seed(r.s.seed ? *r.s.seed : std::random_device{}());
         sl.recent = tail(r.ids, std::max(1, r.s.pen_last_n));
-        const auto join = [&](std::optional<int> first, bool drafted = false) {   // the slot decodes from here on. drafted: its lane has begun in the batch decoder
-            sfnx::start_decoding(sl, drafted ? nullptr : dec.get(), r.s, r.max_new, r.ids, first);
+        const auto join = [&](std::optional<int> first, bool drafted = false, bool drafts = true) {   // the slot decodes from here on. drafted: its lane has begun in the batch decoder
+            sfnx::start_decoding(sl, drafted ? nullptr : dec.get(), r.s, r.max_new, r.ids, first, drafts);
 #if FNX_DS41
             sl.paired_rounds = 0;
 #endif
@@ -1350,6 +1371,19 @@ struct Server {
 #endif
         // the first token: the prompt's last through a window of this lane alone, with what the read left before it
         const std::vector<int> first = s.unread();
+#if FNX_DS41 || defined(SFNX_SERVER_TEST)
+        if (join_at_once && pipe_on && dec && first.size() == 1 && any_decoding()) {   // ... or as one row of the others' next, which is on its way before the next request comes
+            st.generated = 0;
+            st.decode_ms = 0;
+            done_line(st, fnx::Finish::length);
+            say("BADM " + std::to_string(i) + " 1");
+            join(std::nullopt, false, false);
+            newcomer = i;
+            decode_step();
+            newcomer = -1;
+            return;
+        }
+#endif
         const int rows = (int) first.size(), p0 = e.lane_pos(sl.lane);
         std::vector<int> o;
         try {

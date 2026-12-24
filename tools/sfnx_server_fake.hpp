@@ -36,6 +36,7 @@ struct Engine {
     std::vector<int> pages{1};
     std::deque<int> tickets;
     std::vector<int> commits, queried_pending;
+    std::vector<std::vector<int>> groups;   // the lanes of every window that was launched
     std::vector<std::string> actions;
     std::function<void()> after_settle;
     int current=0, available=100, serial=0, parks=0, reclaims=0;
@@ -119,9 +120,10 @@ struct BatchDecoder {
     struct Pending { int ticket; std::vector<BatchLane*> lanes; };
     struct Emitted { int n; bool eos; };
     static void fit(const std::vector<BatchLane*>&) {}
-    void join(BatchLane& l,int id,const Sampling& s,const std::mt19937_64& rng,std::vector<int> ctx,int) { l.start(id,s,rng,std::move(ctx)); }
+    void join(BatchLane& l,int id,const Sampling& s,const std::mt19937_64& rng,std::vector<int> ctx,int first) { l.start(id,s,rng,std::move(ctx)); l.drafts.assign(first>1 ? 2 : 0,0); }
     Pending launch(const std::vector<BatchLane*>& lanes,const std::vector<int>& ={}) {
         if(e.tickets.size()==2) throw std::runtime_error("too many pending groups");
+        e.groups.emplace_back(); for(const auto* l:lanes) e.groups.back().push_back(l->lane);
         int id=++e.serial; e.tickets.push_back(id); return {id,lanes};
     }
     std::vector<Emitted> settle(Pending& p,const std::vector<int>&,const std::function<void(int,int)>& emit) {
