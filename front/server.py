@@ -926,7 +926,7 @@ class StrataEngine:
         self.lines: queue.Queue = queue.Queue()
         # --batch: concurrent requests in the engine's batch slots (see generate_batched).  The engine says how many
         # it runs (INFO batch_slots=N: it may have fewer than asked, or none, when they do not fit)
-        asked = int(args[args.index("--batch") + 1]) if "--batch" in args else 0
+        asked = int(last_arg(args, "--batch", 0))
         self.batch = int(self.info.get("batch_slots") or 0)
         if asked and self.batch != asked:
             print(f"[sfnx] parallel requests: {asked} asked, the engine runs {self.batch or 'one at a time'} "
@@ -2348,7 +2348,7 @@ class StagedEngine(StrataEngine):
             last_env = child_env({**stage, "lib_dirs": lib_dirs})
             # The stage loads its weights before PK_ENGINE supplies these settings. Its auto FF planner needs
             # the same page/state budget as sfnx's Args (262144 positions, one lane when flags are absent).
-            budget = {name: str(args[args.index(flag) + 1]) if flag in args else default
+            budget = {name: str(last_arg(args, flag, default))
                       for name, flag, default in (("FNX_MAX_CTX", "--max-context", "262144"),
                                                   ("FNX_LANES", "--batch", "1"))}
             last_env.update(pair_env, **budget, FNX_LAYERS=f"{stage['split']},48")
@@ -2802,6 +2802,21 @@ def engine_silence_s(cfg: dict, default: float = ENGINE_SILENCE_S) -> float:
     if isinstance(v, bool) or not isinstance(v, (int, float)) or v < 0:
         raise ValueError(f'"engine_silence_s" must be a number of seconds >= 0 (0 = no limit), not {v!r}')
     return float(v)
+
+
+def last_arg(args: list, name: str, default=None):
+    """The value of `name` among the engine's arguments: given twice the last one counts, as it does for the engine."""
+    at = max((i for i, a in enumerate(args[:-1]) if a == name), default=None)
+    return default if at is None else args[at + 1]
+
+
+def kept_texts(cfg: dict, slots: int = 1) -> int:
+    """How many conversations' prompts stay as text and tokens: the config's kept_texts, or else as many as there are
+    slots, as many again that wait for one or have just left it, and 4 at least."""
+    kept = cfg.get("kept_texts", max(4, 2 * slots))
+    if not isinstance(kept, int) or isinstance(kept, bool) or not 1 <= kept <= 1000:
+        raise SystemExit(f"[sfnx] config kept_texts: 1 to 1000 conversations, not {kept!r}")
+    return kept
 
 
 def engine_args(cfg: dict) -> list[str]:
@@ -3507,9 +3522,11 @@ class Service:
                     content[n] = {"type": "text", "text": f"[image omitted: {why}]"}
         return fetched
 
-    def forget_prompt(self, ids):
+    def forget_prompt(self, ids, messages):
         if self.prompts is not None:
             self.prompts.forget(ids)
+        if self.written is not None:
+            self.written.forget(messages)
 
     def note_past(self, past: Past, messages, tools, kwargs) -> None:
         """The earlier replies in the request's record, in numbers: how many there are, how many came with reasoning, how many
@@ -3608,14 +3625,14 @@ class Service:
             if room < 1:
                 # A prompt refused for the context is not kept (#567): the client cannot resend it unchanged.  The
                 # other refusals (engine starting, images) keep it: the same prompt comes back and its encode is reused.
-                self.forget_prompt(encoded_ids)
+                self.forget_prompt(encoded_ids, messages)
                 raise ContextOverflow("request exceeds the context window: "
                                       f"prompt ({len(ids)} tokens) leaves no room to answer in the context "
                                       f"({ctx}); requests are never truncated", too_long)
             max_new = room
         elif max_new > room:
             if not self.fit_max_tokens:
-                self.forget_prompt(encoded_ids)
+                self.forget_prompt(encoded_ids, messages)
                 raise ContextOverflow("request exceeds the context window: "
                                       f"prompt ({len(ids)} tokens) + max tokens ({max_new}) exceeds the context "
                                       f"({ctx}); requests are never truncated. Send a smaller "
@@ -5608,7 +5625,7 @@ CONFIG_KEYS = frozenset((
     # the server
     "tokenizer", "model_name", "host", "port", "api_key", "allowed_hosts", "api_monitor",
     # requests
-    "sampling", "reasoning_effort", "reasoning_budget_tokens", "reasoning_close_retry", "answer_room",
+    "sampling", "reasoning_effort", "reasoning_budget_tokens", "reasoning_close_retry", "answer_room", "kept_texts",
     "fit_max_tokens", "repeat_stop_tokens", "anthropic_thinking", "keep_past_reasoning",
     # admission
     "giveway_new_tokens", "giveway_times",
@@ -5750,6 +5767,7 @@ def check_config(path) -> None:
     if not isinstance(cfg, dict):
         raise SystemExit(f"[sfnx] {path}: a config is a JSON object, not {type(cfg).__name__}")
     check_config_keys(cfg, path)
+    kept_texts(cfg)
     checkout_paths(cfg)
     for k in ("exe", "args"):
         if k not in cfg:
@@ -5763,7 +5781,7 @@ def check_config(path) -> None:
         raise SystemExit(f"[sfnx] {path}: {e}") from None
 
     def arg(name):
-        return args[args.index(name) + 1] if name in args and args.index(name) + 1 < len(args) else None
+        return last_arg(args, name)
 
     ctx = arg("--max-context")
     if ctx is not None and not (ctx.isdigit() and int(ctx) > 0):
@@ -6147,17 +6165,19 @@ def main(argv=None) -> int:
     svc = Service(engine, tok, template, model_name=default_model_name(cfg), vision=vision,
                   sampling_defaults=sampling_defaults,
                   fit_max_tokens=a.fit_max_tokens or (not a.no_fit_max_tokens and cfg.get("fit_max_tokens") is not False))
+    requested = cfg.get("parallel")                     # the slots asked for, there or among the engine's arguments
+    if requested is None:
+        requested = int(last_arg(cfg.get("args", []), "--batch", 1))
+    slots = requested if isinstance(requested, int) and not isinstance(requested, bool) and requested > 0 else 1
     if a.engine == "sfnx":                            # the model card's sampling when nothing else is said (see MODEL_CARD_SAMPLING)
         svc.model_arch = svc.profile.model_card
-        requested = cfg.get("parallel")
-        if requested is None:
-            args = cfg.get("args", [])
-            if "--batch" in args:
-                requested = int(args[args.index("--batch") + 1])
-        svc.requested_slots = requested if isinstance(requested, int) and not isinstance(requested, bool) \
-            and requested > 0 else 1
+        svc.requested_slots = slots
     svc.answer_room = cfg.get("answer_room") is not False
     svc.reasoning_close_retry = cfg.get("reasoning_close_retry") is True    # #1053: opt-in, off by default
+    kept = kept_texts(cfg, slots)
+    for texts in (svc.prompts, svc.written):            # (each keeps the last so many conversations, whole)
+        if texts is not None:
+            texts.keep = kept
     StrataEngine.giveway_new = cfg.get("giveway_new_tokens") is True          # #656 by tokens to read: opt-in, off by default
     try:                                                # each finished request's tokens to a directory: opt-in
         svc.capture = RequestCapture.from_config(cfg.get("capture"))

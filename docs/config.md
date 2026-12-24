@@ -48,6 +48,7 @@ Engine arguments in the JSON: `--native` (the model's first shard), `--mtp` (the
 The front end reads these keys and stops at start on any other, naming it: `exe`, `args`, `cwd`, `env`, `lib_dirs`,
 `log`, `gpu` (the cards, as `CUDA_VISIBLE_DEVICES`), `gpu_uuids`, `parallel`, `engine_silence_s`, `vision`, `stage`, `tokenizer`,
 `model_name`, `host`, `port`, `api_key`, `allowed_hosts`, `api_monitor`, `sampling`, `reasoning_effort`,
+`kept_texts`,
 `reasoning_budget_tokens`, `reasoning_close_retry`, `answer_room`, `fit_max_tokens`, `repeat_stop_tokens`,
 `anthropic_thinking`, `keep_past_reasoning`, `giveway_new_tokens`, `giveway_times`, `capture`. The `vision` section takes `exe`, `cpu_exe`, `mmproj`, `model`, `gpu`, `threads`, `max_tokens`,
 `min_tokens`, `cuda_device`, and needs `--vision` in `args`. Unknown `sampling` keys stop the start too.
@@ -78,6 +79,12 @@ again from its beginning in another lane: slower, never wrong.
 
 Without a conversation cache only what a slot holds is known. A conversation that had the engine to itself ran outside the slots, so its next turn then counts whole:
 one waited 67 s for another's read of 120,000 tokens. DeepSeek's `FNX_DS41_SERVER_SLOTS=1` keeps every request in a slot.
+
+`kept_texts: N` (default twice the slots, and 4 at least): how many conversations' prompts the front end keeps as text and tokens. A returning conversation that is among them has only its new turn written and
+tokenized, any other all of it again. With more agents than that taking turns it is always the one that comes back which has just been dropped: of the recorded turns of five agents one in
+eight, of six one in three. With six conversations of 133,000 tokens on the server's own CPUs, preparing a turn takes 31 ms and not 196 (19 in 20) with 12 kept,
+and 7 MiB more for all six. Agents with one long system prompt still take each other's place while it is more than half of each conversation, however many are kept. Then all that follows
+the system prompt is done again: with one of 18,609 tokens 6 to 8 ms a turn and 26 at most (calculated from recorded turns).
 
 `engine_silence_s` (seconds; 0: never): an engine that owes a request something and prints nothing for this long is ended, its
 requests end with an error, and the next one starts it again, as after a crash (a `stage` pair ends the front end, whose unit
