@@ -139,3 +139,7 @@ place is paid for in the next.
   activations in shared memory spread over all eight groups of banks (70 / 23 / 0 less of 3,113 to 6,120); a sum that looks for its three words before it waits for the first (39 / 38 / 32 less of 2,044 to
   5,413); the attention's tiles by key in a window (15 and 12 more, 23 less). The argument was right each time, the loads and stores did what it said, and the time went elsewhere.
 - Two matrix rows a warp for the narrow projections at 9 to 12 rows: 13 to 20% longer.
+- Attention's last projection sending its results straight to the cards that add them up (the same review's B9, branch `ds41/astra-send-early-20261224`), so that the sum need not read and send them: the
+  same bits, but projection and sum together took 77 us and not 44 at four rows, 235 and not 70 at eight. A lane there has 8 bytes for one place on another card, and they go over PCIe by themselves; the sum's
+  32 lanes have 256 bytes side by side.
+- The offset of the experts' 4-bit products worked out once at the quantisation (its B7), on paper: for a job of one row, 57 to 70% of a window's, it saves 16 instructions a step and costs 16.
