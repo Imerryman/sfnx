@@ -315,6 +315,97 @@ Head and chain are now at the memory's limit. Only fewer bytes make them faster.
 
 Two fifths of the time go into experts that aren't on the cards, and the same ones are fetched again for the next chunk.
 
+## Part 3: what follows
+
+**How gains are counted.** Finished turns an hour at equal work with two or three agents. One ms less in the row check, draft, host of the second stage has been worth 2 to 3% in the replay (0.9 ms off the draft: +2.0, +2.8 and +2.9% for 2, 3 and 4 agents). The gains don't add up fully.
+None of the items changes what the model computes, but three of them add in another order. Those are marked.
+
+| # | What | Less a window | Turns an hour | Output | Effort | Risk |
+|---:|---|---|---|---|---|---|
+| 1 | The drafter scores a short word list | 1.0 ms (d) | **+2 to 3%** (d) | text identical | 2 to 3 days (g) | low |
+| 2 | Boundaries shared by the cards from three rows on, with one trip less | up to 1.2 to 1.8 ms (g) | +0 to 4% (g) | same model, other rounding | 1 to 2 weeks (g) | high: the first form lost |
+| 3 | The shared expert goes to the narrow cards | 0.2 to 0.4 ms (d) | +0.5 to 1% (d) | same model, other rounding | 3 to 5 days (g) | medium |
+| 4 | Three launches a layer less | 0.3 to 0.4 ms (d) | +0.7 to 1% (d) | bit-identical | 3 to 4 days (g) | low |
+| 5 | The seed goes behind the head | 0.20 to 0.26 ms (m, as delay) | about +0.5% (d) | bit-identical | 1 day (g) | low |
+| 6 | Shared boundaries in layers 37-39 and at the Engram layers | 0.2 to 0.4 ms, windows of 1 or 2 rows only (d) | +0.2 to 0.5% (d) | bit-identical | 3 days (g) | low |
+| 7 | Long prompts: a cold expert copied once for several chunks | nothing in a window | about 0; first word of a new 133,000-token conversation 48 → 33 to 40 s (d) | same model, other rounding | first a setting, then 1 to 2 weeks (g) | medium |
+
+### 1. The drafter scores a short word list
+
+- **Why this model:** the drafter shares the trunk's head, 129,280 words, and its chain walks the same list five times. But in 1.76 million tokens of its own replies DeepSeek used only 15,660 different ones (m).
+- **What a list misses (m),** built on two thirds of 225 coding exercises, tested on the rest; the conversation's own tokens added:
+
+| List | Thinking | Answers | A programming language never seen: thinking, answers |
+|---:|---:|---:|---:|
+| 16,384 | 0.35% | 0.08% | 0.47%, 0.24% |
+| 24,576 | 0.28% | 0.06% | 0.39%, 0.18% |
+| 32,768 | 0.23% | 0.06% | 0.33%, 0.15% |
+
+  Without the conversation's tokens 1.2 to 2.4% are missed. The first N numbers of the vocabulary are no substitute: 32,768 of them miss 10%.
+- **Mechanism:** the head and the chain read rows through a list of row numbers; no weight is copied. The host adds a conversation's tokens to it. `dspark_head`, `k_ds_markov` / `k_draft_step`, `k_ds_pick`.
+- **Gain:** at 24,576 rows the head falls from 886 to about 180 us and the chain from 445 to about 125 (d, by bytes).
+- **Text:** a draft only proposes, the trunk decides. Greedy text stays the same; sampled text keeps its distribution.
+- **Kill test:** the drafter's own test on one card with a list of 24,576, five minutes: stop if a pass takes more than 2.8 ms. Then replies in German and prose, which the count above doesn't have: stop over 1%.
+
+### 2. Boundaries shared from three rows on
+
+- **Today** two boundaries, two sums and the router take 148 us a layer at four rows and 167 at six. #48's shared form takes 157 and 195, so it is used up to two rows only (m).
+- **The bytes don't explain that:** at 9 GB/s four rows need 22 to 29 us. The rest is trips between cards that wait for each other: seven a layer in the shared form.
+- **What the model allows:** the norm before each sublayer is one number a row. A card can send its columns *before* it knows that number, with its share of the squares in the same message, and the receiver scales afterwards. For attention's 8-bit input only the
+  scale changes, not the codes. Two trips of seven go. If each card also sends one partial sum for the mixing numbers and not twenty, 12 of 65 KB a row go, too.
+- **Kill test:** the shared boundary's test on four cards in that form, 2 days of work and 5 minutes of cards: stop unless it is under 120 us at four rows and 140 at six.
+
+### 3. The shared expert goes to the narrow cards
+
+- It is cut like the routed experts, by memory. So the wide cards have most of both, and end last: with all fourteen settings the shared expert is behind the routed ones by 10 us a layer at 3-4 rows, 15 at 5-6 and 18 to 20 from 7 on (m). At one and two rows it no longer matters.
+  The narrow cards are through 70 to 200 us earlier from three rows on.
+- It counts only in layers where the CPU isn't later. I assume half of them for agents (g).
+- **Kill test:** a trace of agents' windows: stop if the cards end last in fewer than a third of the layers.
+
+### 4. Three launches a layer less
+
+- The rounding between the two output projections (3.8 us and a gap) belongs into the end of the first one. The routes' bookkeeping (3.9 and a gap, first stage's lead card) can run beside the experts. Attention's last kernel (7.6 and a gap) can be its tiles' last block, as the kernels'
+  author has noted.
+- **Kill test:** one lab arm: stop under 0.2 ms a window.
+
+### 5. The seed goes behind the head
+
+- `ds41_layers` seeds before `head_collapse`. On the card that has both, the head waits for it. Behind the head the seed runs while the host settles the window; the draft pass waits for it as it does now.
+- The seed has to leave the window's graph, or the results have to be copied inside it.
+- **Kill test:** swap the two calls and compare the time to the results, one load: stop if the host waits for the seed instead.
+
+### 6. Shared boundaries where the streams are wanted whole
+
+- Layers 37 to 39 take 60 us more than their neighbours, since the drafter wants the mean of the streams there, and the layers around Engram 20 to 100 more. A mean can be taken by columns, each card its own, and collected once behind layer 39.
+- **Kill test:** switch the drafter's taps off in the lab: the three layers have to come down to their neighbours' time.
+
+### 7. Long prompts
+
+- Up to layer 20 a chunk needs from the chunk before it only what that left in the same layer. So several chunks can go through a layer one after another before the next layer begins, and an expert copied for the first is still there for the last.
+- With four chunks at a time up to three quarters of the 567 + 223 ms a chunk could go (d, on six cards' shares). It takes about 0.7 GB more on each card (d), some 2% of the resident experts, unless the room is lent.
+- **Kill test, no code:** the same prompt with `FNX_DS41_BULK_ROWS=8192`, which exists: two loads of 133,000 tokens. An earlier estimate expected 8% at most. Stop if it is under 10%.
+
+### Looked at, and out
+
+| Idea | Why not |
+|---|---|
+| One sum a layer and not two, or a late one | each half layer reads the whole result of the one before; anything else is another model |
+| Attention or the index dealt to the cards by layer kind | before the request for the CPU all cards have the same work and no room to take more |
+| Another order of layers, or stages by kind | layers are a chain; the cut at 20 already hands over the least, and moving it is worth under 2% (r) |
+| Room for experts by layer heat | no layer stands out: the five dearest hold 16 to 18% of the cold picks (r); the start file already ranks over all layers |
+| Naming cold experts from the token or an earlier layer | right in 22% of cases at layers 2-19 and 12% above (m); RAM is what is short |
+| The router's picks before the sum, from attention's low-rank output | possible, some 70 us earlier; but all hints right bring 1 to 3% (r) |
+| Reusing rows over tokens | no row that stood is computed twice |
+| Keeping a conversation's Engram rows | half of the look-ups repeat (m); the rows' time is only part of the 0.5 to 1 ms at a window's start |
+
+**Still open, not mine:** asking for a drafted token's Engram rows while the drafter runs is known and unbuilt. The rows are known a whole draft pass before they are needed; earlier estimate 0.2 to 0.6 ms on new text.
+
+**Notes only, since they change the model:** sums in fp16, picks kept for several rows or windows, fewer Sinkhorn rounds, experts left out when cold.
+
+### Order
+
+5 and 1 first: a day and three days, no risk for the text. 7's setting costs nothing but two loads. Then 4 and 6. 3 needs a trace of agents' windows. 2 is the largest and the least certain; its test comes before any building.
+
 ## Part 4: how it behaves on real text
 
 m = measured on recorded picks, r = replayed by the engine's own placement rule, d = derived. 2026-12-24. This chapter is a study of its own and still grows: the hyper-connections, the index picks and the sink are not recorded yet.
