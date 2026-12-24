@@ -444,6 +444,7 @@ void Engine::window_errors(unsigned err, const char* what, const StageWin* w) {
     const char* e = window_error(err, false);
     if (!e) return;
     fault_ = std::string(what) + ": " + e;
+    ds41::pool_failed(*m_.ds41_rt);
     if (w && cb_[0]->win.lab) {   // for the lab in which a card comes late (serve/ds41/window_check.py): a card that has flagged this window may not lose that to one behind it
         std::string then, after;
         stage_drain();

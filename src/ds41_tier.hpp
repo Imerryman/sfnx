@@ -20,6 +20,7 @@ std::shared_ptr<CpuTier> pool_load(Runtime&, const Gguf&, bool pack8);
 size_t pool_mailbox_bytes(const Runtime&);
 size_t pool_locked_bytes(const Runtime&);   // of the cold experts' RAM, page-locked for the cards (FNX_DS41_PIN)
 void pool_attach(CardBuf&);
+void pool_failed(Runtime&);   // an Engine has failed: what its last windows picked is not counted for the next one on this model
 Publish pool_publish(CardBuf&, int layer);
 void pool_record(CardBuf&, int layer, int rows);
 // Waits for the CPU's answer and adds it to the card's experts: on the stage's lead, before the ring sum, or with

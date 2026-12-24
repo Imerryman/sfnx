@@ -595,8 +595,14 @@ private:
     std::unique_ptr<PipeSched> sched_;         // tickets, their lanes and slots (null without stages)
     std::vector<StageWin> wins_;               // [stage_slots()]: the window in each slot
 #if FNX_DS41
-    // Once a card has flagged an error in a window, nothing between the cards is right any more (ds41_words.cuh), whatever a caller makes of the exception: this Engine gives out
-    // nothing further. Everything that takes or keeps a window's result asks fault_check first, and so does what would launch another.
+    // Once a card has flagged an error in a window, nothing between the cards is right any more (ds41_words.cuh), whatever a caller makes of the exception. From then on this Engine gives
+    // out no result and starts no new decode window: what takes or keeps a window's result, saves a lane or would launch a window asks fault_check first. What is on its way may run to its
+    // end all the same, and nothing of it gets anywhere:
+    //   - the second stage's part of younger windows (stage_drain): finish and commit refuse; picks count for moving experts only as their window settles, behind its error words
+    //     (adapt_settled), and what lies in the cards' counters goes before the next Engine on this model counts (pool_failed);
+    //   - the chunks of a long read beside them: its lane is lost from the first one on, and its history, position and picks come behind fault_check (bulk_on_lane, prompt_bulk). How far
+    //     the read has come is still told;
+    //   - page tables for a prompt whose window is then refused: room that the lane has, with nothing in it.
     std::string fault_;
     void fault_check() const { if (!fault_.empty()) throw std::runtime_error(fault_); }
     void window_errors(unsigned err, const char* what, const StageWin* w = nullptr);   // the cards' error words behind a window, before anything of it is taken: throws, and from then on fault_check does

@@ -2744,8 +2744,9 @@ void test_window_option() {
     }
     clear();
 }
-// Once a card has flagged an error nothing more goes to the cards (Engine::fault_), whoever asks and however many stages there are: every function of an Engine that launches a window asks fault_check before it
-// moves an expert, writes to a card or launches. Read in the sources, since an Engine needs cards.
+// Once a card has flagged an error the Engine starts no new decode window (Engine::fault_), however many stages it has: every function that launches a window's graph asks fault_check before it moves an expert,
+// writes to a card or launches. Read in the sources, comments left out, since an Engine needs cards. What this cannot see: whether the call is reached, launches through anything but cudaGraphLaunch or
+// stage_launch, kernels launched one by one, and what else goes to a card, like page tables or a long read's chunks (engine.hpp says why those may).
 void test_faulted_engine() {
     const std::set<std::string> others = {"stage_pieces", "draft_rows"};   // (for the one stage_launch has asked; the other this model refuses)
     std::set<std::string> seen;
@@ -2753,12 +2754,14 @@ void test_faulted_engine() {
         std::ifstream in(std::string(FNX_DIR) + "/src/" + file);
         std::string line, name, body;
         while (std::getline(in, line)) {
+            line.erase(std::min(line.find("//"), line.size()));
             std::smatch m;
             if (static const std::regex head(R"(^[A-Za-z].*\bEngine::(\w+)\(.*)"); name.empty() && std::regex_match(line, m, head) && line.find(';') == std::string::npos) name = m[1], body.clear();
             if (name.empty()) continue;
             body += line + "\n";
             const auto braces = [&](char c) { return std::count(line.begin(), line.end(), c); };
             if (line != "}" && !(body.find('\n') + 1 == body.size() && braces('{') && braces('{') == braces('}'))) continue;   // (the function goes on; some are one line)
+            for (size_t from; (from = body.find("/*")) != std::string::npos;) body.erase(from, body.find("*/", from) - from + 2);
             const size_t launch = body.find("cudaGraphLaunch(");
             if (launch != std::string::npos || name == "stage_launch") {
                 ++checks, seen.insert(name);
