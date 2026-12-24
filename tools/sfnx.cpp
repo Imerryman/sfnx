@@ -948,7 +948,8 @@ struct Server {
         }
         auto rows_of = [&](int i) { return dec ? slots[(size_t) i].bl.rows() : 1; };
         // a lane that crosses into a new page needs one free: idle lanes are parked for it, else it sits this window out;
-        // when that leaves no lane to run, a decoding slot is paused (its conversation parked) for the others' pages
+        // when that leaves no lane to run, a decoding slot is paused (its conversation parked) for the others' pages.
+        // (also in a window that a request under way has while it is let in: that one goes on, serve_reads.hpp)
         for (;;) {
             if (rows.empty()) return true;
             int grow = 0;
@@ -1403,11 +1404,9 @@ struct Server {
         hints.under_way = say_progress;
 #endif
         try {
-            reading = i;   // (in the window before copies its lane is nobody's to take either)
+            const While<int> now(reading, i);   // (in the window before copies its lane is nobody's to take either. That window may put a writer aside: serve_reads.hpp)
             f.id = s.line_begin(r.ids, f.st, hints, line_most);
-            reading = -1;
         } catch (const fnx::Refused& ex) {
-            reading = -1;
             read_refused(i, ex, "BGEN");
             return Way::over;
         }
@@ -1522,7 +1521,7 @@ struct Server {
         now.on_way = (int) line.size();
         now.through = at.line.front().through;
         now.answered = line.back().answered;
-        now.asked = more && !paused && in.next_is("BGEN");   // (one that is paused has its pages back once no prompt is on its way, so nobody joins these before that: run())
+        now.asked = more && !paused && in.next_is("BGEN");   // (one that is paused has its pages back once no prompt is on its way, so the next request is not let in before that: run())
         now.writers = std::any_of(slots.begin(), slots.end(), [](const Slot& s) { return s.decoding; });
         now.no_page = no_page == at.news;
         now.stood_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - wrote).count();

@@ -18,7 +18,9 @@
 // idle lanes, the longest unused first, and after that the table above holds: they wait for a read's end, or one of them is put aside.
 // A stop is heard until a stage has begun the prompt: the stage asks as it is about to (VisitLine), and this thread takes the prompt out of the line. Behind that the read ends, and the request with it, cancelled.
 // News is a visit that began or ended, or a line from the front end; a window that found no page is not tried again before there is some. Every field ends: a read gets through without this thread, its end
-// makes a writer or an end, a writer has max_new, and an end frees pages. Nobody joins those on their way while the thread waits for something else or somebody is paused, so their line gets empty.
+// makes a writer or an end, a writer has max_new, and an end frees pages. The next request is not let in while the thread waits for something else or somebody is paused, so their line gets empty.
+// One that is being let in already is another matter: in a window of its own, before an idle conversation makes room for it or before its copies, those who write may find no page, and one of them is put aside. The
+// request goes on all the same, in line too. Whoever was put aside waits until that line is empty, and it gets empty, as nobody comes behind this one.
 // Host arithmetic: tools/ds41_visits_test.cpp. The whole of it: any_order() in tools/sfnx_server_test.cpp.
 #pragma once
 

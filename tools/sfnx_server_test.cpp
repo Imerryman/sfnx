@@ -132,6 +132,10 @@ void reads_in_line() {
         const std::string answer="DONE "+std::to_string(n)+" length; BADM 0 1";
         t.steps={[&] { e.in_line.at(1).begun=true; due(); }, due, [&] { check(t.said()==answer && e.waits.back()>=1000,"nobody had a window, and the server waits for something to happen"); due(); e.in_line.at(1).through=true; t.ask("QUIT"); }};
         t.run(); t.expect(answer+"; BT 0 17","a writer without a page beside a read"); check(t.s.slots[2].decoding && t.s.slots[2].sat_out>0,"it still waits for one"); }
+    {   // A window that fails while a prompt is let in ends the engine, and leaves nobody as the one that is read
+        InLine t; auto& e=t.e; t.writes(2); t.bgen(0,200); int as=-1;
+        t.steps={[&] { e.in_line.at(1).begun=true; e.restores=true; e.after_settle=[&] { as=t.s.reading; throw std::runtime_error("the cards"); }; t.bgen(1,200); }};
+        t.run(); e.after_settle=nullptr; check(t.failed.find("the cards")!=std::string::npos && as==1 && t.s.reading==-1,"a window that fails while a prompt is let in"); }
     {   // BWAIT beside reads in line: a request that waits for pages says so whenever ten seconds are over, though a window of whoever writes comes first by then. One in line does not wait, and never says it
         InLine t; auto& e=t.e; t.writes(2); t.bgen(0,200,1); const auto ten=[&] { t.s.waits_said={}; };
         t.steps={[&] { e.in_line.at(1).begun=true; e.available=e.pages[1]=0; t.bgen(1,20); }, ten, ten, [&] { e.in_line.at(1).through=true; t.ask("QUIT"); }};
