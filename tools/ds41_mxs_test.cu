@@ -16,6 +16,7 @@
 #include <vector>
 
 #include "../src/ds41_kernels.hpp"
+#include "../src/ds41_tries.hpp"
 
 namespace {
 using namespace fnx::ds41;
@@ -162,7 +163,8 @@ void run(int ffs, Rng& g, cudaStream_t st) {
     cudaStream_t side;
     cudaEvent_t fork, join;
     cu(cudaStreamCreateWithFlags(&side, cudaStreamNonBlocking)), cu(cudaEventCreate(&fork)), cu(cudaEventCreate(&join));
-    for (int T : {1, 2, 3, 4, 5, 6, 8, 11, 16, 32}) {
+    const Dev<const char*> NONE(std::vector<const char*>(size_t(n), nullptr));   // every expert cold: a launch whose blocks have no work
+    for (int T : {1, 2, 3, 4, 5, 6, 8, 11, 12, 16, 32}) {
         for (int hot : {0, 7}) {
             const Picks p = picks(T, n, hot, g);
             const int cap = route_jobs_cap(T), np = T * TOPK;
@@ -213,6 +215,15 @@ void run(int ffs, Rng& g, cudaStream_t st) {
             Dev<float> GU7(GU.n), P7(P.n);
             Dev<Q81> HQ7(HQ.n);
             experts_split({nullptr, 0, gu.ep_planes->p}, {nullptr, 0, dn.ep_planes->p}, ffs, J.p, NJ.p, cap, np, Q.p, D.p, W.p, LIM, GU7.p, HQ7.p, P7.p, N, T, st, true, true, true);
+            // that launch adding up only the rows that a job has (FNX_DS41_LIVE_SUMS), the down product with a lone row's h in registers (FNX_DS41_DOWN_REGS), and both
+            std::vector<std::unique_ptr<Dev<float>>> P8;
+            std::vector<std::unique_ptr<Dev<Q81>>> HQ8;
+            for (const unsigned t : {unsigned(TRY_LIVE_SUMS), unsigned(TRY_DOWN_REGS), unsigned(TRY_LIVE_SUMS | TRY_DOWN_REGS)}) {
+                P8.push_back(std::make_unique<Dev<float>>(P.n)), HQ8.push_back(std::make_unique<Dev<Q81>>(HQ.n));
+                set_tries(t);
+                experts_split({nullptr, 0, gu.ep_planes->p}, {nullptr, 0, dn.ep_planes->p}, ffs, J.p, NJ.p, cap, np, Q.p, D.p, W.p, LIM, GU7.p, HQ8.back()->p, P8.back()->p, N, T, st, true, true, true);
+                set_tries(0);
+            }
             cu(cudaStreamSynchronize(st));
             const std::string tag = "ffs " + std::to_string(ffs) + " T=" + std::to_string(T) + (hot ? " hot" : "");
             const auto h = HQ.get();
@@ -233,6 +244,10 @@ void run(int ffs, Rng& g, cudaStream_t st) {
             check(same(GU.get(), GU6.get()) && same(P.get(), P6.get()) && same(SG.get(), SG6.get()) && same(SO.get(), SO6.get()), tag + ": weights read once");
             const auto h6 = HQ6.get(), h7 = HQ7.get();   // (compared as bytes: a block's two parts lie apart, and nobody writes the end)
             check(!std::memcmp(h6.data(), h7.data(), h6.size() * sizeof(Q81)) && same(P.get(), P7.get()), tag + ": gate, up and h in one launch");
+            for (size_t i = 0; i < P8.size(); ++i) {
+                const auto h8 = HQ8[i]->get();
+                check(!std::memcmp(h6.data(), h8.data(), h6.size() * sizeof(Q81)) && same(P.get(), P8[i]->get()), tag + ": " + (i == 0 ? "only the sums that are there" : i == 1 ? "a lone row's h in registers" : "both of these"));
+            }
             const auto g7 = GU7.get();
             check(std::all_of(g7.begin(), g7.end(), [](float v) { return std::isnan(v); }), tag + ": g and u's place left alone");
             if (!hot && T <= 8) {
@@ -246,6 +261,26 @@ void run(int ffs, Rng& g, cudaStream_t st) {
                 };
                 std::printf("  ffs %4d T=%-2d %3d experts, behind other reads: %.1f us, read once %.1f, h inside %.1f; the shared expert %.1f, over split rows %.1f, read once %.1f\n", ffs, T, p.distinct, routed(false), routed(true), routed(true, true), one(false, false),
                             one(true, false), one(true, true));
+            }
+            if (!hot && T >= 3 && T <= 12 && ffs < FF) {   // each of the two launches with the other's experts cold, without what two launches with no work take; off, on, on, off
+                Dev<int4> O(OTHER / 16);
+                cu(cudaMemset(O.p, 1, OTHER)), cu(cudaDeviceSynchronize());
+                const auto us = [&](unsigned tries, bool up, bool down) {
+                    set_tries(tries);
+                    const double v = behind_us(st, O.p, [&] { experts_split({nullptr, 0, up ? gu.ep_planes->p : NONE.p}, {nullptr, 0, down ? dn.ep_planes->p : NONE.p}, ffs, J.p, NJ.p, cap, np, Q.p, D.p, W.p, LIM, GU6.p, HQ6.p, P6.p, N, T, st, true, true, true); });
+                    set_tries(0);
+                    return v;
+                };
+                const auto both = [&](unsigned t, bool up, bool down, double& was, double& is) {
+                    const double a = us(0, up, down), b = us(t, up, down), c = us(t, up, down), d = us(0, up, down);
+                    was = (a + d) / 2, is = (b + c) / 2;
+                };
+                double none, none8, up, up8, down, down8, all, all8;
+                both(TRY_LIVE_SUMS | TRY_DOWN_REGS, false, false, none, none8), both(TRY_LIVE_SUMS, true, false, up, up8), both(TRY_DOWN_REGS, false, true, down, down8), both(TRY_LIVE_SUMS | TRY_DOWN_REGS, true, true, all, all8);
+                int one = 0;
+                for (const auto& j : p.jobs) one += j.n == 1;
+                std::printf("  ffs %4d T=%-2d %3zu jobs, %3d of one row: gate, up and h %.1f us, only the sums that are there %.1f (%+.1f%%); down %.1f, a lone row's h in registers %.1f (%+.1f%%); all %.1f, both %.1f (%+.1f%%)\n", ffs, T, p.jobs.size(), one, up - none, up8 - none8,
+                            100 * ((up8 - none8) / (up - none) - 1), down - none, down8 - none8, 100 * ((down8 - none8) / (down - none) - 1), all, all8, 100 * (all8 / all - 1));
             }
             if (!hot && (T == 1 || T == 5 || T == 6 || T == 16 || T == 32)) {
                 const double a = graph_us(st, 40, old), b = graph_us(st, 40, split);

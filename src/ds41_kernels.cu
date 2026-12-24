@@ -1568,7 +1568,10 @@ static void mxs_launch(const MxsArgs& g, const MxsArgs& d, dim3 gu, dim3 dn, int
         default: k_mxs_gu<8, HALVES><<<gu, GU_THREADS, 0, st>>>(g);
     }
     if (!inside) k_mxs_h<<<dim3(MXS_H_BLOCKS, jobs), 256, 0, st>>>(g);
-    switch (cap) {
+    if (HALVES && tried(TRY_DOWN_REGS) && down_wide(d.ffs / 32, rpb, cap)) {
+        if (cap == 4) k_mxs_down_wide<4><<<dn, DN_THREADS, smem, st>>>(d);
+        else k_mxs_down_wide<8><<<dn, DN_THREADS, smem, st>>>(d);
+    } else switch (cap) {
         case 1: k_mxs_down<1, HALVES><<<dn, DN_THREADS, smem, st>>>(d, gs, rpb); break;
         case 2: k_mxs_down<2, HALVES><<<dn, DN_THREADS, smem, st>>>(d, gs, rpb); break;
         case 4: k_mxs_down<4, HALVES><<<dn, DN_THREADS, smem, st>>>(d, gs, rpb); break;
