@@ -2778,11 +2778,15 @@ void test_window_option() {
     ++checks;
     if (every != (WIN_ALL | WIN_MORE | WIN_LAB) || (WIN_ALL & WIN_MORE) || ((WIN_ALL | WIN_MORE) & WIN_LAB) || int(std::size(WINDOW_SWITCHES)) != __builtin_popcount(every)) failed("window option: the switches, WIN_ALL, WIN_MORE and WIN_LAB");
     for (const auto& w : WINDOW_SWITCHES)
-        if (w.bit & WIN_LAB) {   // (none of them has run in a server, not even over all the others)
-            const unsigned on = WIN_ALL | WIN_MORE | w.bit;
-            untried(each(on, "0")), untried(each(on, "1")), expect(each(on, "2"), says(on) + " lab");
+        if (w.bit & WIN_LAB) {   // (this branch lets the bench's server have them, over all the others and over nothing less)
+            const unsigned on = WIN_ALL | WIN_MORE | w.bit, less = (WIN_ALL ^ WIN_SMALL_CODE) | w.needs | w.bit;
+            if (w.bit & WIN_BENCH) expect(each(on, "0"), says(on)), expect(each(on, "1"), says(on));
+            else untried(each(on, "0")), untried(each(on, "1"));
+            untried(each(less, "0")), untried(each(less, "1"));
+            expect(each(on, "2"), says(on) + " lab");
         }
     for (const unsigned on : WINDOW_TRIED) if (++checks; on & WIN_LAB) failed("window option: a server may have " + window_names(on & WIN_LAB));
+    expect(each(WIN_ALL | WIN_MORE | WIN_BENCH, "1"), says(WIN_ALL | WIN_MORE | WIN_BENCH)), untried(each(WIN_ALL | WIN_MORE | WIN_LAB, "1"));
     expect(got({{"FNX_DS41_H_INSIDE", "1"}}), "FNX_DS41_H_INSIDE needs FNX_DS41_SUM_HALVES");
     expect(got({}), "0 ring 0");
     for (const char* mode : {"0", "1", "2"}) expect(got({{ring, mode}}), std::string("0 ring ") + mode);

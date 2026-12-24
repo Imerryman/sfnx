@@ -51,6 +51,9 @@ constexpr unsigned WINDOW_TRIED[] = {   // one by one on top of what each needs,
     WIN_ALL ^ (WIN_ROUTER16 | WIN_SHARE), WIN_ALL ^ (WIN_MERGE | WIN_SHARE | WIN_SCORE_SHARE),
     WIN_ALL | WIN_MORE,   // eight cards, 2026-12-24
 };
+// This branch alone, which is for the bench's served loads and merges nowhere: over all of the served set a server may have any of these, so one can be left out without another build. The bench runs the
+// set that it serves in a lab first, all at once and token for token. Not WIN_SUM_QUADS, which has other bits.
+constexpr unsigned WIN_BENCH = WIN_LAB ^ WIN_SUM_QUADS;
 struct WindowOption {
     unsigned on = 0;
     int ring = 0;       // RingMode
@@ -110,7 +113,8 @@ inline WindowOption window_option() {
             throw std::runtime_error(std::string(w.name) + " needs " + window_names(w.needs) + (w.needs & WIN_RING ? " (the ring's 3)" : ""));
     if (o.lab || !o.on) return o;
     bool tried = o.ring == 1 || o.ring == 3;
-    if (tried) tried = std::find(std::begin(WINDOW_TRIED), std::end(WINDOW_TRIED), o.on) != std::end(WINDOW_TRIED);
+    const unsigned held = (o.on & ~WIN_BENCH) == (WIN_ALL | WIN_MORE) ? WIN_ALL | WIN_MORE : o.on;
+    if (tried) tried = std::find(std::begin(WINDOW_TRIED), std::end(WINDOW_TRIED), held) != std::end(WINDOW_TRIED);
     if (!tried)
         throw std::runtime_error("FNX_DS41_RING=" + std::to_string(o.ring) + " with " + window_names(o.on & ~WIN_RING) + ": never run together (FNX_DS41_WINDOW_FAST=2 takes it, for a lab)");
     return o;
