@@ -77,6 +77,18 @@ class Window(unittest.TestCase):
         for more in ("h_long_py +today's; .*BULK_ROWS=0", "h_long_py +all; .*BULK_ROWS=0", "h_rust>l_13584 +all; .*BULK_BESIDE=8", "h_rust +all; .*ADAPT=1", "h_rust +today's; .*ADAPT=1"): self.assertRegex(self.asked, more)
         for one in ("RING", "ROUTER16", "SMALL_CODE", "MERGE", "ENGRAM_SHARE", "RING, ROUTER16, MERGE, SHARE", "MERGE, SCORE_SHARE", "SUM_HALVES"): self.assertRegex(self.asked, re.compile(rf" {one}(;|$)", re.MULTILINE))
 
+    def test_the_six_behind_them(self):
+        self.right(PARTS="more", SKIP="none", WITH="FNX_DS41_DRAFT_FAST=2")
+        for arm in ("today's", "all", "all and more", "all and more; .*DRAFT_FAST=2", "all and more but WITNESS_APART", "all and more but SHARED_PLANES, WEIGHTS_ONCE", "all and more but LOADS_FIRST, WEIGHTS_ONCE", "all and more but WEIGHTS_ONCE",
+                    "all and more but SHARE_ONE", "all and more but LEAN_ATTENTION"): self.assertRegex(self.asked, re.compile(rf" {arm}($|;)", re.MULTILINE))
+        self.assertNotRegex(self.asked, "[ ,]all; .*DRAFT_FAST"), self.assertNotRegex(self.asked, "but .*DRAFT_FAST")   # (it is set back)
+        self.right(PARTS="more", SKIP="none", BUT="none")
+        self.assertNotIn("but", self.asked)
+        self.right(PARTS="more", SKIP="SHARED_PLANES", BUT="SHARE_ONE")
+        self.assertIn("all and more but SHARED_PLANES, WEIGHTS_ONCE;", self.asked), self.assertIn("all and WITNESS_APART, LOADS_FIRST, LEAN_ATTENTION;", self.asked), self.assertNotIn("all and LOADS_FIRST", self.asked)
+        said = self.broken("SHARE_ONE failed its test: not in the lab", "if me == 'ds41_share_test' and args[1:] == ['more']: code = 1", PARTS="more")
+        self.assertRegex(self.asked, "all and SHARED_PLANES, LOADS_FIRST, LEAN_ATTENTION")
+
     def test_the_tests_alone(self):
         self.right(ONLY="tests")
         self.assertEqual(self.asked, "")
