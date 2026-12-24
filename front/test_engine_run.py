@@ -324,7 +324,8 @@ class Watch(Scripted):
             for _ in range(n):
                 self.silent_for(60)
                 p.out("BT 1 7")
-        return self.request([1] * 5, 50), passes
+        self.kept = self.request([1] * 5, 50)               # (until the engine is gone: closed before that, by a test that fails, it would wait for its end)
+        return self.kept, passes
 
     def test_a_request_told_that_it_is_stuck(self):
         """It ends with an error, and the engine is told once to stop it.  A word meant for another request is nobody's: neither the one that had the lines or the slot before, nor the next."""
