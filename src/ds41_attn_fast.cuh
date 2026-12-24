@@ -124,6 +124,7 @@ __device__ __forceinline__ int fp4_pick(unsigned lo, unsigned hi, unsigned sel) 
     return r;
 }
 // 12 + 2 v for four packed codes (their low 16 bits): 12 + |2v| where the sign bit is clear, 12 - |2v| where it is set
+// (Project Maya's MXFP4 kernels, https://github.com/mw00/project-maya, shift their table the same way. The idea is shared, no code is.)
 __device__ __forceinline__ int fp4_biased(unsigned c) {
     return fp4_pick(0x0f0e0d0cu, 0x18141210u, c) | fp4_pick(0x090a0b0cu, 0x00040608u, c ^ 0x8888u);
 }
