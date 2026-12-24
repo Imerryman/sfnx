@@ -2,18 +2,21 @@
 // sums by every card for itself (stage_sum, hc_boundary, route) and by the cards together (share_*), from the same rows, for several layers and windows on
 // end, one layer among them with the streams whole on every card as Engram layers want them. The CPU's answer is added as the engine adds it: to every card's whole rows, or to its
 // own columns. Every byte, the CPU's mailbox too. Then requests taken by a host thread the moment their number shows, and answered; the times; and what must not go on: a row that is
-// not finite, a card that does not come.
+// not finite, a card that does not come. With "fence" all of it again with the last card asking (FNX_DS41_ASK_NARROW), from zeroed lists and mailboxes, so that every byte can be compared there, too; and
+// faults put into what the shared way has made, each of which has to be called by its name.
 //   ds41_share_test 2|4     that many visible cards of one socket
 #include "../src/ds41_kernels.hpp"
 #include "../src/ds41_words.cuh"
 #include "../src/ds41_ring.cuh"
 #include "../src/tier_kernels.cuh"
+#include "ds41_request_diff.hpp"
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <memory>
 #include <set>
 #include <random>
@@ -46,6 +49,11 @@ struct Side {
     Buf<int> topi{size_t(ROWS) * TOPK}, njobs{1}, ncpu{1};
     Buf<Job> jobs{size_t(ROWS) * TOPK};
     Buf<unsigned> gmask{size_t(ROWS)}, counter{1};
+    void zero() {
+        const auto clear = [](auto& b) { ck(cudaMemset(b.p, 0, b.n * sizeof *b.p)); };
+        clear(R), clear(mix), clear(y), clear(x), clear(td), clear(logits), clear(soft), clear(topw), clear(z), clear(xq), clear(tq), clear(topi), clear(njobs), clear(ncpu), clear(jobs), clear(gmask), clear(counter);
+        ck(cudaDeviceSynchronize());
+    }
     ds41::HcRead read(const float* norm) { return {norm, x.p, xq.p, tq.p, td.p}; }
     ds41::RouteOut out(bool compact) { return {logits.p, topi.p, topw.p, jobs.p, njobs.p, gmask.p, ncpu.p, counter.p, compact ? soft.p : nullptr}; }
 };
@@ -97,6 +105,7 @@ struct Mailbox {
         __atomic_store_n(&a->seq, seq, __ATOMIC_RELEASE);
     }
 };
+std::vector<std::unique_ptr<Mailbox>> elsewhere;   // a mailbox for each card that is not to ask: nothing may come there
 template <class T> void same(const Buf<T>& a, const Buf<T>& b, size_t n, const std::string& what) {
     const auto x = a.get(n), y = b.get(n);
     ++checks;
@@ -159,7 +168,8 @@ void attention_now(Card& b, int T, int l, bool whole, const Mailbox* box) {
     ds41::dense_rows_mixing(&p, 1, T, b.share, after_attn, b.st);
 }
 // late: in the first layer every card begins so many seconds after the one before it
-void window(Cards& c, int T, const Mailbox& old_box, const Mailbox& now_box, unsigned tag, double late = 0) {
+// spoil, lead: a fault put into what the shared way has made of layer l, and another card than `asker` that asks there (caught())
+void window(Cards& c, int T, const Mailbox& old_box, const Mailbox& now_box, unsigned tag, double late = 0, const std::function<void(int l)>& spoil = {}, int lead = -1) {
     constexpr int LAYERS = 4, WHOLE = 1;
     const auto R = normals(size_t(T) * D), mix = normals(size_t(T) * ds41::HC_MIX, .3f);
     each(c, [&](Card& b, int) { for (Side* s : {&b.old, &b.now}) s->R.put(R), s->mix.put(mix); b.tag.put({tag}), b.ctl.put({0, int(tag)}); });
@@ -173,19 +183,26 @@ void window(Cards& c, int T, const Mailbox& old_box, const Mailbox& now_box, uns
         idle();
         each(c, [&](Card& b, int k) {
             if (late > 0 && !l && k) std::this_thread::sleep_for(std::chrono::duration<double>(late));
-            ffn_now(b, T, {l, k == asker, &now_box});
+            ffn_now(b, T, {l, k == (lead < 0 ? asker : lead), k == asker ? &now_box : elsewhere[size_t(k)].get()});
         });
+        if (spoil) idle(), spoil(l);
         each(c, [&](Card& b, int k) {
             const std::string at = head + ", FFN, card " + std::to_string(k) + ": ";
             errors(b, at);
             same(b.old.x, b.now.x, size_t(T) * N, at + "the row"), same(b.old.xq, b.now.xq, size_t(T) * ds41::Q8_ROW, at + "its q8_1 blocks");
             same(b.old.tq, b.now.tq, size_t(T) * N, at + "codes"), same(b.old.td, b.now.td, size_t(T) * N / 32, at + "scales");
             same(b.old.logits, b.now.logits, size_t(T) * NEXP, at + "logits"), same(b.old.topi, b.now.topi, size_t(T) * TOPK, at + "picks"), same(b.old.topw, b.now.topw, size_t(T) * TOPK, at + "weights");
-            same(b.old.gmask, b.now.gmask, T, at + "whose picks"), same(b.old.njobs, b.now.njobs, 1, at + "jobs"), same(b.old.jobs, b.now.jobs, size_t(b.old.njobs.get(1)[0]), at + "the jobs");
+            same(b.old.gmask, b.now.gmask, T, at + "whose picks"), same(b.old.njobs, b.now.njobs, 1, at + "jobs");
+            const size_t jobs = size_t(b.old.njobs.get(1)[0]);
+            const auto was = b.old.jobs.get(jobs), is = b.now.jobs.get(jobs);
+            if (const auto d = jobs_unlike(was.data(), is.data(), jobs); ++checks, d) throw std::runtime_error(at + d.text());
             same(b.old.ncpu, b.now.ncpu, 1, at + "cold experts"), same(b.old.counter, b.now.counter, 1, at + "the counter");
         });
-        ++checks;
-        if (std::memcmp(old_box.base, now_box.base, old_box.L.bytes())) throw std::runtime_error(head + ": the CPU's requests differ");
+        checks += 2;
+        for (int k = 0; k < int(c.size()); ++k)
+            for (int s = 0; s < now_box.L.slots; ++s)
+                if (k != asker && elsewhere[size_t(k)]->L.req(elsewhere[size_t(k)]->base, s)->seq) throw std::runtime_error(head + ": card " + std::to_string(k) + " asked the CPU, and card " + std::to_string(asker) + " was to");
+        if (const auto d = requests_unlike(old_box.L, old_box.base, now_box.base)) throw std::runtime_error(head + ": the CPU's requests differ: " + d.text());
         each(c, [&](Card& b, int) {
             std::vector<unsigned> has;
             for (int t = 0; t < T; ++t) has.push_back(rng() % (1u << TOPK));
@@ -384,7 +401,7 @@ void barrier(Cards& c, unsigned tag, int ahead) {
     std::set<int> waited;   // the blocks whose rows of logits are zero, all of them
     for (int b = 0; b < BLOCKS; ++b) {
         int zeros = 0, all = 0;
-        for (int x = b; x < NEXP / int(c.size()); x += BLOCKS) for (int row = 0; row < T; ++row) ++all, zeros += z[size_t(row) * NEXP + x] == 0.f;
+        for (int x = b; x < NEXP / int(c.size()); x += BLOCKS) for (int row = 0; row < T; ++row) ++all, zeros += z[size_t(row) * NEXP + asker * (NEXP / int(c.size())) + x] == 0.f;   // (its own experts' part)
         if (zeros == all) waited.insert(b);
         else if (zeros) throw std::runtime_error("a barrier that runs out: block " + std::to_string(b) + " has zeros for " + std::to_string(zeros) + " of its " + std::to_string(all) + " logits");
     }
@@ -428,7 +445,7 @@ void faults(Cards& c, unsigned tag) {
     const auto R = normals(size_t(2) * D), mix = normals(size_t(2) * ds41::HC_MIX, .3f);
     each(c, [&](Card& b, int k) {
         auto y = normals(size_t(2) * N, .5f);
-        if (k == odd) y[size_t(N) + 7] = INFINITY;
+        if (k == odd) y[size_t(N) + (odd ? 0 : size_t(N) / c.size()) + 7] = INFINITY;   // (in another card's columns: a value is looked at where it is sent)
         b.now.R.put(R), b.now.mix.put(mix), b.now.y.put(y), b.tag.put({tag}), b.ctl.put({0, int(tag)}), b.w.slot.put(std::vector<int>(size_t(NEXP), -1));   // (all experts cold: every layer asks)
     });
     each(c, [&](Card& b, int k) { layer(b, k, 0, false); });
@@ -477,6 +494,62 @@ void faults(Cards& c, unsigned tag) {
     std::printf("  %d cards: one that never comes ends three layers after %.1f s, the others stay flagged and ask the CPU for nothing; cards flagged before it are through in %.0f ms; a value that is not "
                 "finite flags its card\n", int(c.size()), s, at_once * 1e3);
 }
+// Both ways from zeros again. The parts between two rounds of comparisons run one way only and leave other rows in the lists and other requests in the mailboxes: said here, before it goes. Then nothing has to be left
+// out of a comparison.
+void afresh(Cards& c, const Mailbox& old_box, const Mailbox& now_box, bool say) {
+    clean(c);
+    if (say) {
+        ck(cudaSetDevice(0));
+        const auto was = c[0]->old.jobs.get(4), is = c[0]->now.jobs.get(4);
+        int other = 0, first = -1;
+        for (int i = 0; i < 4; ++i)
+            if (std::memcmp(was[size_t(i)].y + 1, is[size_t(i)].y + 1, sizeof(int) * (MAXT - 1)) || std::memcmp(was[size_t(i)].out + 1, is[size_t(i)].out + 1, sizeof(int) * (MAXT - 1))) first = other++ ? first : i;
+        std::string slots;
+        for (int s = 0; s < old_box.L.slots; ++s) if (std::memcmp(old_box.L.req(old_box.base, s), now_box.L.req(now_box.base, s), old_box.L.slot_bytes())) slots += " " + std::to_string(s);
+        std::printf("  left by the parts that ran one way only: behind the first row of card 0's jobs 0 to 3, %d of 4 differ, the first at %d; the mailboxes' slots%s differ. All of it is zeroed now\n", other, first, slots.empty() ? " none" : slots.c_str());
+    }
+    each(c, [](Card& b, int) { b.old.zero(), b.now.zero(); });
+    for (const Mailbox* m : {&old_box, &now_box}) std::memset(m->base, 0, m->L.bytes());
+    for (const auto& m : elsewhere) std::memset(m->base, 0, m->L.bytes());
+}
+// The comparisons' own test: each of these faults is put into what the shared way has just made, on the cards and in the mailbox, and window() has to call it by its name
+void caught(Cards& c, const Mailbox& old_box, const Mailbox& now_box, unsigned& tag) {
+    constexpr int T = 6;
+    const int other = asker ? asker - 1 : 1;   // a card that is not to ask
+    const auto request = [&] { return now_box.L.req(now_box.base, 0); };   // (layer 0's, whose slot is the first)
+    const auto entry = [&](int i) -> cpu::MbEnt& { return now_box.L.ent(request())[i]; };
+    const auto list = [&](const std::function<void(Job&)>& f) {
+        ck(cudaSetDevice(other));
+        auto j = c[size_t(other)]->now.jobs.get(1);
+        f(j[0]), c[size_t(other)]->now.jobs.put(j);
+    };
+    window(c, T, old_box, now_box, tag++);
+    const cpu::MbEnt before = entry(1);
+    const std::string job = "FFN, card " + std::to_string(other) + ": job 0 of ";
+    struct Fault { const char* what; std::string name, kind; std::function<void()> put; int lead; };
+    const std::vector<Fault> faults = {
+        {"an entry's row is another one", "slot 0: entry 0: its row 0 is the window's", "", [&] { entry(0).row[0] = uint8_t((entry(0).row[0] + 1) % T); }, -1},
+        {"an entry's expert is another one", "slot 0: entry 1: expert", "", [&] { entry(1).expert ^= 1; }, -1},
+        {"an entry is an earlier window's", "slot 0: entry 1: ", "", [&] { entry(1) = before; }, -1},
+        {"a weight's last bit", "slot 0: entry 0: its row 0 has another weight", "", [&] { unsigned w; std::memcpy(&w, &entry(0).w[0], 4), w ^= 1u, std::memcpy(&entry(0).w[0], &w, 4); }, -1},
+        {"the sequence number of the window before", "slot 0: sequence number", "", [&] { request()->seq -= tier::CALLS; }, -1},
+        {"an entry too few", "slot 0: entries", "", [&] { --request()->nent; }, -1},
+        {"a byte of the last row", "slot 0: row 5 of the input", "", [&] { now_box.L.q8(request())[size_t(T) * now_box.L.q8_row() - 1] ^= 1; }, -1},
+        {"a byte that nobody reads", "slot 0: behind the window's last row, row 6 of the input", "", [&] { now_box.L.q8(request())[size_t(T) * now_box.L.q8_row()] ^= 1; }, -1},
+        {"another card asks", "card " + std::to_string(other) + " asked the CPU, and card " + std::to_string(asker) + " was to", "", {}, other},
+        {"a card computes another expert", job, ": expert ", [&] { list([](Job& j) { j.w ^= 1; }); }, -1},
+        {"a card computes another row", job, ": its row 0 is the window's ", [&] { list([](Job& j) { j.y[0] = (j.y[0] + 1) % T; }); }, -1},
+        {"a card computes a row that an earlier window left", job, ": its number of rows ", [&] { list([](Job& j) { ++j.n; }); }, -1},
+    };
+    for (const auto& f : faults) {
+        std::string said = "nothing";
+        try { window(c, T, old_box, now_box, tag++, 0, [&](int l) { if (!l && f.put) f.put(); }, f.lead); } catch (const std::runtime_error& e) { said = e.what(); }
+        ++checks;
+        if (said.find(f.name) == std::string::npos || said.find(f.kind) == std::string::npos) throw std::runtime_error(std::string("a deliberate fault, ") + f.what + ", is not called '" + f.name + f.kind + "' but: " + said);
+        std::printf("  a deliberate fault, %s: %s\n", f.what, said.c_str());
+        afresh(c, old_box, now_box, false);
+    }
+}
 void run(int cards) {
     Cards c;
     for (int k = 0; k < cards; ++k) {
@@ -509,6 +582,7 @@ void run(int cards) {
         r.next_in = next.in.p, r.next_ag = next.ag.p;
     });
     const Mailbox old_box, now_box;
+    for (int k = 0; k < cards; ++k) elsewhere.push_back(std::make_unique<Mailbox>());
     {   // the blocks that write a request's rows and the one that releases its number have to ask the same error word
         Card& b = *c[0];
         Side& s = b.now;
@@ -537,15 +611,19 @@ void run(int cards) {
     faults(c, tag + 3);
     if (one_fence) {   // the last card asks: FNX_DS41_ASK_NARROW on a stage of 32/32/16/16 GB. (Its requests are the same bytes as the first one's, whoever makes them: window() compares with the older kernels)
         asker = cards - 1, tag += 4;
-        clean(c), each(c, [&](Card& b, int) { b.w.slot.put(slot); });
+        afresh(c, old_box, now_box, true), each(c, [&](Card& b, int) { b.w.slot.put(slot); });
+        const int until = checks;
         for (const int T : {1, 2, 3, 6, 16}) window(c, T, old_box, now_box, tag++);
         window(c, 2, old_box, now_box, tag++, 2.5);
+        std::printf("  %d cards, card %d asking the CPU: %d comparisons, every byte the same\n", cards, asker, checks - until);
+        caught(c, old_box, now_box, tag);
         for (const int T : {1, 2, 6}) live(c, T, tag);
         barrier(c, tag + 1, 1);
         faults(c, tag + 2);
         std::printf("  %d cards: the same with card %d asking the CPU\n", cards, asker);
     }
     each(c, [](Card& b, int) { cudaStreamDestroy(b.st); });
+    elsewhere.clear();
 }
 }  // namespace
 int main(int argc, char** argv) {
