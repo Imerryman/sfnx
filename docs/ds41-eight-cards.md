@@ -178,6 +178,22 @@ kernels: a read waits for the one before it.
 **The gain fades with the agents because the cards then wait for the CPU:** with six the first stage computes 43% of the time instead of 48 and waits 22% for the CPU instead of 18, the second 41 for 46 and 18 for 16; the CPU pool is busy 53% of the
 time (49). Two loads of the same profile agree within 2% on the turns with four and six agents; their waits do not (19 in 20 within 6.6 s in one, 4.7 in the other, the longest 13.2 and 9.3).
 
+## Another starting placement: own2 (#64)
+
+`placement8.sh` on 5c41e89, four loads in the order today, own2, own2, today; two streams in two groups write seven pairs of texts (thinking, prose, code, tool calls). Time between two windows, own2 against the file served until now:
+
+| | Difference | Range over the pairs |
+|---|---|---|
+| Experts stay where the load put them | -8.7% (+-2.4) | -15.7 to -1.4% |
+| From the start, experts move | **-3.7% (+-2.0)** | -12.6 to +4.5% |
+| After the other texts | **-2.2% (+-1.5)** | -9.5 to +1.5% |
+
+The CPU is asked for 17 to 27% fewer experts a window from the start (both stages together: thinking 58.5 to 46.9, prose 51.1 to 37.3, code 48.5 to 36.3, calls 75.1 to 62.7). Code gains no time, for there the CPU was hardly waited for. Two loads of one start ask for exactly the same experts and agree within
+0.6% in time: this lab is exact to well under one percent, a served load only to about 4%.
+
+Served (`arm 256`, two and three agents, one load against two with today's file): turns an hour level (two agents +1% by windows and -2% by tokens, three +1% and 0%); 147 of 147 tool calls right, 91 of 91 files asked for exist, 304 of 307 names in the replies stand in the
+conversation; the first stage waits for the CPU 9% of the time instead of 12 to 16, the pool is busy 30 to 34% instead of 37 to 44; a new conversation of 133,000 tokens is read 2 to 4% faster.
+
 ## Do the CPUs sleep between two jobs?
 
 No (2026-12-24, four agents at work, three times ten seconds, `idle_states.py`). The pool's cores are awake 97 to 100% of the time; they go into C6, out of which a core comes after 133 us, 1 to 8 times a second and then stay there for
