@@ -872,6 +872,7 @@ class StrataEngine:
         self.info = {}                   # the INFO line's key=value facts: engine, batch slots, ... (Monitor tab)
         self.prefill_tok_s_mean = None
         self.progress = None             # (read, total) prompt tokens while a prompt is read, from PP lines
+        self.asked_for = None            # with slots: the request (its id) that the last GEN or BGEN was for, so whose progress it is
         self.progress_ms = 0             # PP's own milliseconds since the prompt started (its third field)
         self.reused = 0                  # RESUME: prompt tokens not read again (a client takes them out of the work)
         self.silent_note = None
@@ -1255,6 +1256,7 @@ class StrataEngine:
         true sends STOP once (the request is then read to its DONE).  `on_quiet()` runs whenever the engine has been
         quiet for half a second: between two PP lines of a read whose chunks take longer than that."""
         run = self._at(run)
+        self.asked_for = getattr(cancel, "_strata_request_id", None)
         stopped = False
         beat = time.monotonic()
         while True:
@@ -1649,8 +1651,8 @@ class StrataEngine:
 
     def _read_left(self, prompt: list[int], seen, to_read: int | None = None) -> int:
         """The reading side of #656: its prompt's length, or with giveway_new what is left of this read by its last PP
-        line (`seen`: (read, total) as this request last saw it; the shared self.progress is reset when a request
-        arrives). Before the first one `to_read`, what it would register if it waited: by its whole length every read
+        line (`seen`: (read, total) as this request last saw it; the shared self.progress is that of the read under
+        way). Before the first one `to_read`, what it would register if it waited: by its whole length every read
         looked long then, and two of 602 and 554 tokens behind 18,609 held ones gave way to each other 100 times."""
         if not self.giveway_new or not seen or seen[1] != len(prompt) or not 0 <= seen[0] <= seen[1]:
             return len(prompt) if to_read is None else to_read
@@ -2121,7 +2123,6 @@ class StrataEngine:
         if self.run is None:                            # (an engine put together by a test)
             yield from self._generate_alone(self, ids, max_new, sampling, cancel, embeddings)
             return
-        self.progress, self.progress_ms, self.reused = None, 0, 0
         me = object()                                   # this request among those that wait (_take_control)
         run = yield from self._take_control(cancel, list(ids), who=me)
         if run is None:
@@ -3418,9 +3419,10 @@ class Service:
         """GET /metrics: what the Monitor tab shows - the engine's facts, what it is doing, the last requests, and
         the hardware (with a minute of history per series)."""
         with self.status_lock:
-            s = dict(self.status)
-            if self.live_reqs:                          # parallel requests: the newest one's status
-                s = {**s, **dict(list(self.live_reqs.values())[-1][0]), "queued": s.get("queued", 0)}
+            s, of = dict(self.status), getattr(self.engine, "asked_for", None)
+            if self.live_reqs:                          # parallel requests: the status of the one the engine was asked for last, as long as it is there, else the newest one's
+                many = [st for st, _ in self.live_reqs.values()]
+                s = {**s, **next((st for st in many if st.get("request_id") == of), many[-1]), "queued": s.get("queued", 0)}
             hist = list(self.history)
             totals = dict(self.totals)
         now = time.time()
@@ -3442,7 +3444,7 @@ class Service:
                 "tok_s_mean": round(self._tok_s_mean(), 1) if state == "generating" else None,
                 "prefill_tok_s_mean": self._prefill_now() if self._reading_now() else None,
                 "tok_s_window_s": RATE_WINDOW_S if state == "generating" else None}
-        if state == "reading" and progress:
+        if state == "reading" and progress and of in (None, s.get("request_id")):
             live["prompt_read"], live["prompt_total"] = progress
         par = int(getattr(self.engine, "batch", 0) or 0)
         if par:                                         # #465: the requests running together, slot by slot
@@ -3460,11 +3462,11 @@ class Service:
                     x["tok_s_mean"], x["tok_s"] = x["tok_s"], round(self._rate_of(*mine), 1)
             # the requests in flight that are not in a slot: the one alone on the solo path, or waiting their turn
             in_slots = sum(1 for x in slots if x["state"] != "idle")
-            # the newest of those is whose figures live shows, and the page's "Main" chip (shown while no slot works)
-            # opens its record like a slot's does: without this the lone request was the only one with nothing to click
+            # the one of those whose figures live shows, and the page's "Main" chip (shown while no slot works) opens
+            # its record like a slot's does: without this the lone request was the only one with nothing to click
             in_slot_ids = {x.get("request_id") for x in slots if x["state"] != "idle"}
             outside = [st for rid, (st, _) in by_id.items() if rid not in in_slot_ids]
-            live["record"] = outside[-1].get("record") if outside else None
+            live["record"] = next((st for st in outside if st.get("request_id") == of), (outside or [{}])[-1]).get("record")
             live.update(parallel=par, running=running, slots=slots, outside_slots=max(0, running - in_slots),
                         waiting=int(getattr(self.engine, "waiting", 0) or 0),
                         admitting=int(getattr(self.engine, "admitting", 0) or 0))
@@ -3790,6 +3792,9 @@ class Service:
         el = now - s.get("started", now)
         if s.get("first_token") is None:
             pr = getattr(self.engine, "progress", None)   # (position reached, prompt tokens): a reused prefix counts
+            if getattr(self.engine, "asked_for", None) not in (None, s.get("request_id")):      # that is somebody else's
+                print(f"[sfnx] waiting for the engine: a prompt of {s.get('prompt_tokens', 0):,} tokens, {el:.0f} s so far", flush=True)
+                return now
             done = f"{pr[0]:,} of {pr[1]:,}" if pr and pr[1] else f"{s.get('prompt_tokens', 0):,}"   # as read (#29)
             print(f"[sfnx] reading the prompt: {done} tokens, {el:.0f} s so far", flush=True)
         else:
