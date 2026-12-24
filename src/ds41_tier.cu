@@ -576,12 +576,16 @@ void pool_attach(CardBuf& b){auto& t=*b.runtime->cpu_tier;
     }
 }
 Publish pool_publish(CardBuf& b,int l){auto& t=*b.runtime->cpu_tier;auto& s=t.stage[t.rt.plan.model.cards[b.logical].stage];return {s.gpu,s.L,b.xq,(unsigned*)(b.ctl+1),l,l,b.err,b.win.has(WIN_ONE_FENCE)};}
-int pool_asker(const CardBuf& b){
-    const auto& m=b.runtime->plan.model;const auto& st=m.stages[size_t(m.cards[size_t(b.logical)].stage)];int best=st.card0;
-    const auto wide=[&](int k){return m.cards[size_t(k)].fb1-m.cards[size_t(k)].fb0;};
-    if(b.win.has(WIN_ASK_NARROW))for(int k=st.card0+1;k<st.card0+st.ncard;++k)if(wide(k)<=wide(best)&&wide(k)<wide(st.card0))best=k;
-    return best;
+std::vector<int> pool_askers(const Runtime& rt,const WindowOption& win){
+    std::vector<int> cards;
+    for(const auto& st:rt.plan.model.stages){
+        std::vector<int> wide;
+        for(int k=st.card0;k<st.card0+st.ncard;++k)wide.push_back(rt.plan.model.cards[size_t(k)].fb1-rt.plan.model.cards[size_t(k)].fb0);
+        cards.push_back(st.card0+asking_card(wide,win.has(WIN_ASK_NARROW)));
+    }
+    return cards;
 }
+int pool_asker(const CardBuf& b){return pool_askers(*b.runtime,b.win)[size_t(b.runtime->plan.model.cards[size_t(b.logical)].stage)];}
 void pool_record(CardBuf& b,int l,int T){auto& t=*b.runtime->cpu_tier;auto& s=t.stage[t.rt.plan.model.cards[b.logical].stage];if(s.lead==&b)record_routes<TOPK><<<1,1,0,b.st>>>(b.topi,b.ec.slot_of+l*NEXP,s.heat+l*NEXP,s.paused,s.stats,s.ls+l*tier::L_N,T);}
 void pool_wait(CardBuf& b,int l,int T,int first,int columns){auto& t=*b.runtime->cpu_tier;auto& s=t.stage[t.rt.plan.model.cards[b.logical].stage];const bool lead=s.lead==&b;if(!lead&&!t.rt.sum_first)return;
     tier::CallDev c;c.box=s.gpu;c.L=s.L;c.ctl=b.ctl;c.call=l;c.layer=l;c.nent=b.ncpu;if(lead){c.stats=s.stats;c.lstats=s.ls+l*tier::L_N;}   // counted once

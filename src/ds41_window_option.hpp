@@ -37,7 +37,7 @@ constexpr WindowSwitch WINDOW_SWITCHES[] = {
     {WIN_WEIGHTS_ONCE, "FNX_DS41_WEIGHTS_ONCE", WIN_ROUTER16 | WIN_SMALL_CODE | WIN_LOADS_FIRST | WIN_SHARED_PLANES},   // weights leave the L2 first (ds41_weights.cuh)
     {WIN_SHARE_ONE, "FNX_DS41_SHARE_ONE", WIN_SHARE},               // one program for a layer's two boundaries (ds41_share.cuh)
     {WIN_LEAN_ATTENTION, "FNX_DS41_LEAN_ATTENTION", WIN_MERGE},     // the attention's tiles in less code, its inputs all at once (ds41_attn_mma.cuh)
-    {WIN_ASK_NARROW, "FNX_DS41_ASK_NARROW", 0},                    // a narrow card asks the CPU, counts and guesses, not the first one, which the others wait for (ds41_tier.cu, pool_asker)
+    {WIN_ASK_NARROW, "FNX_DS41_ASK_NARROW", 0},                    // a narrow card asks the CPU, counts and guesses, not the first one, which the others wait for (asking_card; needs FNX_DS41_SUM_FIRST)
     {WIN_ONE_FENCE, "FNX_DS41_ONE_FENCE", 0},                      // a request to the CPU behind one release (ds41_kernels.hpp, Publish; docs/ds41-one-fence.md)
 };
 constexpr const char* WINDOW_FAST = "FNX_DS41_WINDOW_FAST";
@@ -126,6 +126,21 @@ inline std::vector<int> rows_graph_key(int slot, const WindowOption& o) {
 inline void window_stage(const WindowOption& o, int cards) {
     if (o.on && cards != 1 && cards != 2 && cards != 4)
         throw std::runtime_error(window_names(o.on) + ": for stages of two or four cards, not " + std::to_string(cards));
+}
+// What they need of the engine's other settings. pool: the CPU pool; sum_first: FNX_DS41_SUM_FIRST; fast: FNX_DS41_DENSE_FAST, _ATTN_FAST and _ATTN_MMA
+inline void window_fits(const WindowOption& o, bool pool, bool sum_first, bool fast) {
+    if (o.has(WIN_SHARE) && !(pool && sum_first)) throw std::runtime_error("FNX_DS41_SHARE=1 needs FNX_DS41_SUM_FIRST=1 and the CPU pool");
+    if (o.has(WIN_MERGE) && !fast) throw std::runtime_error("FNX_DS41_MERGE=1 needs FNX_DS41_DENSE_FAST, _ATTN_FAST and _ATTN_MMA=1");
+    // Without it the card that asks adds the CPU's part to its own before the stage's sum: on another card, another order and other last bits
+    if (o.has(WIN_ASK_NARROW) && pool && !sum_first) throw std::runtime_error("FNX_DS41_ASK_NARROW=1 needs FNX_DS41_SUM_FIRST=1");
+}
+// Which card of a stage asks the CPU, counts the picks and guesses (FNX_DS41_ASK_NARROW): the last of the narrowest, if they are narrower than the first. If not, the first, as without the setting: none of
+// them would have more time for it. wide: the width of each one's slice of the experts
+inline int asking_card(const std::vector<int>& wide, bool narrow) {
+    int best = 0;
+    for (int k = 1; narrow && k < int(wide.size()); ++k)
+        if (wide[size_t(k)] < wide[0] && wide[size_t(k)] <= wide[size_t(best)]) best = k;
+    return best;
 }
 // FNX_DS41_LATE_CARD=CARD,WINDOW, the lab's alone: that card begins its part of that window (a ticket, from 1) 12 s after the others. They have given up by then, and the windows
 // behind it are queued: none of them may give a token. 0: this card is never late.

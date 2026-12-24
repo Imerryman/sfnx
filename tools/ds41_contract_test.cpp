@@ -2741,6 +2741,37 @@ void test_window_option() {
     }
     clear();
 }
+// FNX_DS41_ASK_NARROW: which card asks, what the setting needs, and the pick counts that go with the role
+void test_asking_card() {
+    const std::pair<std::vector<int>, int> stages[] = {   // the slices of a stage's cards, in blocks; who asks
+        {{26, 26, 10, 10}, 3}, {{19, 29, 12, 12}, 3}, {{27, 27, 9, 9}, 3}, {{29, 12, 19, 12}, 3}, {{29, 12, 19, 13}, 1}, {{20, 16}, 1},   // the last of the narrowest
+        {{36, 36}, 0}, {{18, 18, 18, 18}, 0}, {{12, 12, 29, 19}, 0}, {{16, 20}, 0}, {{12, 29, 12, 19}, 0}, {{72}, 0},                    // nobody is narrower than the first
+    };
+    for (const auto& [wide, who] : stages) {
+        checks += 2;
+        std::string cut;
+        for (const int w : wide) cut += (cut.empty() ? "" : "/") + std::to_string(w);
+        if (asking_card(wide, true) != who) failed("asking card: " + cut + ": card " + std::to_string(asking_card(wide, true)) + ", not " + std::to_string(who));
+        if (asking_card(wide, false)) failed("asking card: " + cut + ": another than the first without the setting");
+    }
+    const auto fits = [](unsigned on, bool pool, bool first, bool fast) {
+        WindowOption o;
+        o.on = on;
+        try { window_fits(o, pool, first, fast); } catch (const std::runtime_error& e) { return std::string(e.what()); }
+        return std::string();
+    };
+    const auto expect = [&](const std::string& got, const std::string& want) { if (++checks; got != want) failed("window settings: '" + got + "', not '" + want + "'"); };
+    // without SUM_FIRST the asking card alone adds the CPU's part, before the stage's sum: then it matters which card that is, down to the bits
+    expect(fits(WIN_ASK_NARROW, true, false, true), "FNX_DS41_ASK_NARROW=1 needs FNX_DS41_SUM_FIRST=1"), expect(fits(WIN_ASK_NARROW, true, true, true), ""), expect(fits(WIN_ASK_NARROW, false, false, true), "");
+    {
+        const float cards[2] = {0, -1}, cpu[2] = {1, std::ldexp(1.f, -24)};
+        const auto sum = [&](int asker) { float s[2]; for (int k = 0; k < 2; ++k) s[k] = k == asker ? (cards[k] + cpu[0]) + cpu[1] : cards[k]; volatile float all = s[0] + s[1]; return float(all); };
+        if (++checks; sum(0) == sum(1)) failed("asking card: the example whose bits depend on the card that adds does not");
+    }
+    expect(fits(WIN_SHARE, true, false, true), "FNX_DS41_SHARE=1 needs FNX_DS41_SUM_FIRST=1 and the CPU pool"), expect(fits(WIN_SHARE, false, true, true), "FNX_DS41_SHARE=1 needs FNX_DS41_SUM_FIRST=1 and the CPU pool");
+    expect(fits(WIN_SHARE, true, true, true), ""), expect(fits(WIN_MERGE, true, true, false), "FNX_DS41_MERGE=1 needs FNX_DS41_DENSE_FAST, _ATTN_FAST and _ATTN_MMA=1"), expect(fits(WIN_MERGE, false, false, true), "");
+    expect(fits(WIN_ALL | WIN_MORE | WIN_ASK_NARROW | WIN_ONE_FENCE, true, true, true), ""), expect(fits(0, false, false, false), "");
+}
 // what a run that scores a text is asked for: whole numbers or nothing ("wide" as atoi reads it, 0, is every width by turns)
 void test_score_args() {
     const auto rows = [](const char* s) { try { return score_rows(s, 16); } catch (const std::runtime_error&) { return -1; } };
@@ -2785,6 +2816,7 @@ int main() {
         test_admission_progress();
         test_admit_overlap();
         test_window_option();
+        test_asking_card();
         if (fnx::NCARD == 8) test_eight(us, me, ds);
         else test_device_staging(fnx::NCARD == 4 ? p4 : p6, us);
         test_draft_placement(p6, us, plan(us, &me, nullptr, two));
