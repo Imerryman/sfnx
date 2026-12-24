@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
-# FNX_DS41_SUM_QUADS, four rounded values a word in the sums between the cards: how far its answers are from today's, whether that grows with the layers, and what it saves. One load, 14 minutes, eight cards; all of
+# FNX_DS41_SUM_QUADS, four rounded values a word in the sums between the cards: how far its answers are from today's, whether that grows with the layers, and what it saves. One load, 15 minutes, eight cards; all of
 # the window's settings on (and WITH), experts stay where they are.
 #   Scores: the last 680 tokens of each text in /bench/quality (code, thinking, prose, an agent's conversation) and of a long one (LONG), in windows of 1, 2 .. 16 rows by turns. As today; rounded; and, for a measure,
-#   the CPU's answer in one part (FNX_DS41_ANSWER_SUM), which only adds the same numbers in another order. score-TEXT-ARM.lgr, compared by judge.py. The limit: a KL of 0.003 nats a place.
+#   the CPU's answer in one part (FNX_DS41_ANSWER_SUM), which only adds the same numbers in another order; last all together, that answer rounded as well (FNX_DS41_ANSWER_QUADS). score-TEXT-ARM.lgr, compared by
+#   judge.py. The limit: a KL of 0.003 nats a place.
 #   Hidden streams behind layers 10, 20, 30 and 40 of three texts, 240 tokens in windows of 6 rows: states-TEXT-ARM.bin.
-#   Times: Rust, two writers in one group and in two, three writers: as today and rounded, three times by turns; window.log.
+#   Times: Rust, two writers in one group and in two, three writers: as today, the sums rounded, with the answer in one part, that rounded too; twice by turns; window.log.
 # SCORES=0: only the times. It ends with 0 if all of it ran and today's scores have the same bits the second time.
 source /out/lib.sh
 fast_engine; fast_load; pre=FNX; pre+=_DS41_   # (hold.sh looks up every whole name that it finds in here)
@@ -18,16 +19,17 @@ states() { local t; for t in code think prose; do [[ " $texts " == *" $t "* ]] &
 P="$H/h_lru.bin,$H/h_rust.bin" X="$H/h_rust.bin $H/h_lru.bin,$H/h_rust.bin @FNX_PIPE_GROUPS=2 $H/h_lru.bin,$H/h_rust.bin @FNX_PIPE_GROUPS=1 $P,$H/h_rust.bin"
 runs="$H/h_rust.bin $P"   # (their Engram rows come from the disk the first time)
 if [[ ${SCORES:-1} == 1 ]]; then
-    runs+=" $(scores today) $(states today) @FNX_DS41_SUM_QUADS=1 $(scores rounded) $(states rounded) @FNX_DS41_SUM_QUADS= @FNX_DS41_ANSWER_SUM=1 $(scores order) $(states order) @FNX_DS41_ANSWER_SUM="
+    runs+=" $(scores today) $(states today) @FNX_DS41_SUM_QUADS=1 $(scores rounded) $(states rounded) @FNX_DS41_SUM_QUADS= @FNX_DS41_ANSWER_SUM=1 $(scores order) $(states order)"
+    runs+=" @FNX_DS41_SUM_QUADS=1 @FNX_DS41_ANSWER_QUADS=1 $(scores all) $(states all) @FNX_DS41_SUM_QUADS= @FNX_DS41_ANSWER_QUADS= @FNX_DS41_ANSWER_SUM="
     runs+=" logits=/bench/quality/code.bin,last:680,0,/out/score-code-again.lgr"
 fi
-for turn in 1 2 3; do runs+=" $X @FNX_DS41_SUM_QUADS=1 $X @FNX_DS41_SUM_QUADS="; done
+for turn in 1 2; do runs+=" $X @FNX_DS41_SUM_QUADS=1 $X @FNX_DS41_ANSWER_SUM=1 $X @FNX_DS41_ANSWER_QUADS=1 $X @FNX_DS41_SUM_QUADS= @FNX_DS41_ANSWER_SUM= @FNX_DS41_ANSWER_QUADS="; done
 LAB_LIMIT=$((${HOLD:-1000} - SECONDS - 30)) lab window 192 $runs || miss "the lab ended with an error, or out of time"
 if [[ ${SCORES:-1} == 1 ]]; then
     cmp -s /out/score-code-today.lgr /out/score-code-again.lgr || miss "today's scores differ from themselves"
     for t in $texts long; do
         [[ $t == long && $LONG == - ]] && continue
-        python3 serve/ds41/judge.py - /out/score-$t-{today,rounded,order}.lgr > /out/judge-$t.txt 2>&1 || miss "judge.py on $t"
+        python3 serve/ds41/judge.py - /out/score-$t-{today,rounded,order,all}.lgr > /out/judge-$t.txt 2>&1 || miss "judge.py on $t"
         grep " vs " /out/judge-$t.txt | sed -e 's#/out/score-##g' -e 's#\.lgr##g' | cut -c1-200 >> /out/summary.txt
     done
 fi

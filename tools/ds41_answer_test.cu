@@ -8,6 +8,7 @@
 //   quarters   each reads a quarter and stores its sums on all four (O3 of the anatomy's second round)
 //   one sum    the writers add the two parts up, whoever of the two sockets comes second to a band; a card reads one part. x + (part 0 + part 1), so the last bit may differ from today's; what that costs the
 //              writers is printed beside it
+//   ... rounded   the same with four rounded values a word (ds41_quads.hpp, FNX_DS41_ANSWER_QUADS), 10 KB a row: x + what the word carries
 #include "../src/cpu_mailbox.hpp"
 #include "../src/ds41_answer.cuh"
 #include "../src/model.hpp"
@@ -87,6 +88,27 @@ __global__ void __launch_bounds__(256) k_read(Read a) {
         __syncthreads();
         if (tid < a.peers) asm volatile("st.release.sys.u32 [%0], %1;" ::"l"(a.there[tid + 1] + b), "r"(a.seq) : "memory");
         if (tid < a.peers) while (acquire(a.mine[tid + 1] + b) != a.seq);
+    }
+    __syncthreads();
+    if (!tid) a.t[2 * b + 1] = card_ns();
+}
+
+// tier's four blocks over rounded words, two of them a load (k_answer_words, with the times that k_read takes)
+__global__ void __launch_bounds__(256) k_read_words(Read a) {
+    const int tid = threadIdx.x, b = blockIdx.x, nq = a.columns / 8, all = a.T * nq;
+    if (!tid) {
+        while (acquire(&a.a->seq) != a.seq) __nanosleep(64);
+        a.t[2 * b] = card_ns();
+    }
+    __syncthreads();
+    for (int at = b * 256 + tid; at < all; at += gridDim.x * 256) {
+        const int t = at / nq, j = a.first / 8 + at - t * nq;
+        const ulonglong2 q = __ldcv(reinterpret_cast<const ulonglong2*>(a.part + t * a.row) + j);
+        const float4 x = ds41::quad_of(q.x), y = ds41::quad_of(q.y), *from = reinterpret_cast<const float4*>(a.x + (size_t) t * N) + 2 * j;
+        float4 v = from[0], w = from[1];
+        v.x += x.x, v.y += x.y, v.z += x.z, v.w += x.w, w.x += y.x, w.y += y.y, w.z += y.z, w.w += y.w;
+        float4* to = reinterpret_cast<float4*>(a.out[0] + (size_t) t * N) + 2 * j;
+        to[0] = v, to[1] = w;
     }
     __syncthreads();
     if (!tid) a.t[2 * b + 1] = card_ns();
@@ -213,6 +235,7 @@ struct Card {
     cudaStream_t st = nullptr;
 };
 struct Way { const char* name; int blocks, share, parts; void (*launch)(const Read&, int, cudaStream_t); };   // share: cards that divide the columns among them; parts: 1 if the writers add them up
+void launch_words(const Read& r, int blocks, cudaStream_t st) { k_read_words<<<blocks, 256, 0, st>>>(r); }
 template <bool LINES, int U, int PARTS = 2> void launch(const Read& r, int blocks, cudaStream_t st) { k_read<LINES, U, PARTS><<<blocks, 256, 0, st>>>(r); }
 // The writers' work on one request: every band of a node's part, T rows. joined[band]: how many nodes are done with it. Returns through ns what the stores took, the values being ready before
 struct Writers {
@@ -266,7 +289,9 @@ long engine_launches(std::vector<Card>& c, const std::vector<float>& x, int home
     long rows = 0;
     int tag = 100;
     const auto value_at = [](int l, int p, int t, int j, int tag) { return value(p, t, j, tag * LAYERS + l); };
-    const auto window = [&](bool halves, int parts, int T, int late, int empty, bool abort) {
+    enum { WHOLE = 0, HALVES = 1, WORDS = 2 };
+    const auto window = [&](int way, int parts, int T, int late, int empty, bool abort, bool torn = false) {   // torn: a word of the second layer's answer that is none
+        const bool halves = way == HALVES, words = way == WORDS;
         ++tag;
         const uint32_t mask = T > 2 ? ~2u : ~0u;   // (row 1 has nothing from the CPU)
         for (int k = 0; k < n; ++k) {
@@ -281,7 +306,8 @@ long engine_launches(std::vector<Card>& c, const std::vector<float>& x, int home
                 k_sum<<<20, 256, 0, c[size_t(k)].st>>>(c[size_t(k)].x, c[size_t(k)].out, T, float(l), late == k ? 200u : 0u);
                 tier::CallDev call;
                 call.box = m.base, call.L = m.L, call.ctl = q.ctl, call.call = l, call.layer = l, call.nent = q.nent + l, call.parts = parts == 1 ? 1 : 0;
-                if (halves) ds41::answer_halves(call, T, c[size_t(k)].out, c[size_t(k ^ 1)].out, q.err, 2000000000ull, turns, k, k ^ 1, l, c[size_t(k)].st);
+                if (words) ds41::answer_words(call, T, c[size_t(k)].out, q.err, 2000000000ull, c[size_t(k)].st);
+                else if (halves) ds41::answer_halves(call, T, c[size_t(k)].out, c[size_t(k ^ 1)].out, q.err, 2000000000ull, turns, k, k ^ 1, l, c[size_t(k)].st);
                 else tier::wait_add(call, T, c[size_t(k)].out, N, q.err, 2000000000ull, c[size_t(k)].st);
                 ck(cudaGetLastError()), ck(cudaMemcpyAsync(q.kept + size_t(l) * cpu::MB_ROWS * N, c[size_t(k)].out, size_t(T) * N * 4, cudaMemcpyDeviceToDevice, c[size_t(k)].st));
             }
@@ -295,15 +321,27 @@ long engine_launches(std::vector<Card>& c, const std::vector<float>& x, int home
                     const float v0 = value_at(l, 0, t, j, tag), v1 = value_at(l, 1, t, j, tag);
                     m.L.part(a, 0, t)[j] = parts == 1 ? v0 + v1 : v0, m.L.part(a, 1, t)[j] = parts == 1 ? 1e9f : v1;
                 }
+            for (int t = 0; words && t < T; ++t) {   // (in place: a word is half of its values)
+                std::vector<unsigned long long> w(N / 4);
+                const float* v = m.L.part(a, 0, t);
+                for (int j = 0; j < N; j += 4) w[size_t(j / 4)] = ds41::quad_word(v[j], v[j + 1], v[j + 2], v[j + 3]);
+                if (torn && l == 1 && t == 0) w[77] = 0;
+                std::memcpy(m.L.part(a, 0, t), w.data(), N * 2);
+            }
             a->rows = mask, a->err = cpu::MB_ERR_LIMIT;
             __atomic_store_n(&a->seq, abort && l == 1 ? seq ^ cpu::MB_ABORT : seq, __ATOMIC_RELEASE);
         }
-        const std::string what = std::string(halves ? "halves" : "whole rows") + ", " + std::to_string(parts) + " parts, T=" + std::to_string(T) + ", card " + std::to_string(late) + " late, layer " + std::to_string(empty) + " empty";
+        const std::string what = std::string(halves ? "halves" : words ? "rounded words" : "whole rows") + ", " + std::to_string(parts) + " parts, T=" + std::to_string(T) + ", card " + std::to_string(late) + " late, layer " + std::to_string(empty) + " empty";
         for (int k = 0; k < n; ++k) {
             unsigned err = 0;
             ck(cudaSetDevice(k)), ck(cudaStreamSynchronize(c[size_t(k)].st)), ck(cudaMemcpy(&err, d[size_t(k)].err, 4, cudaMemcpyDeviceToHost));
             if (abort) {
                 if (!(err & unsigned(tier::ERR_ABORT))) throw std::runtime_error("engine's launches, " + what + ": card " + std::to_string(k) + " did not see the abort");
+                continue;
+            }
+            if (torn) {
+                if (err != 2u) throw std::runtime_error("engine's launches, " + what + ": a word that is none: card " + std::to_string(k) + " flagged " + std::to_string(err));
+                ck(cudaMemset(d[size_t(k)].err, 0, 4)), ck(cudaDeviceSynchronize());
                 continue;
             }
             if (err) throw std::runtime_error("engine's launches, " + what + ": card " + std::to_string(k) + " flagged " + std::to_string(err));
@@ -313,17 +351,27 @@ long engine_launches(std::vector<Card>& c, const std::vector<float>& x, int home
                 for (int t = 0; t < T; ++t, ++rows)
                     for (int j = 0; j < N; ++j) {
                         const float own = x[size_t(t) * N + size_t(j)] + float(l), v0 = value_at(l, 0, t, j, tag), v1 = value_at(l, 1, t, j, tag);
-                        const float want = l == empty || !(mask >> t & 1u) ? own : parts == 1 ? own + (v0 + v1) : (own + v0) + v1, is = got[(size_t(l) * cpu::MB_ROWS + size_t(t)) * N + size_t(j)];
+                        float all = v0 + v1;
+                        if (words) {
+                            float x4[4];
+                            for (int i = 0; i < 4; ++i) x4[i] = value_at(l, 0, t, (j & ~3) + i, tag) + value_at(l, 1, t, (j & ~3) + i, tag);
+                            const unsigned long long bits = ds41::quad_word(x4[0], x4[1], x4[2], x4[3]);
+                            all = ds41::quad_value(bits, j & 3, ds41::quad_step(bits));
+                        }
+                        const float want = l == empty || !(mask >> t & 1u) ? own : parts == 1 ? own + all : (own + v0) + v1, is = got[(size_t(l) * cpu::MB_ROWS + size_t(t)) * N + size_t(j)];
                         if (std::memcmp(&want, &is, 4)) throw std::runtime_error("engine's launches, " + what + ": card " + std::to_string(k) + ", layer " + std::to_string(l) + ", row " + std::to_string(t) + ", column " + std::to_string(j) + " is " + std::to_string(is) + ", not " + std::to_string(want));
                     }
         }
     };
-    for (const bool halves : {false, true})
-        for (const int parts : {2, 1})
+    for (const int way : {WHOLE, HALVES, WORDS})
+        for (const int parts : {2, 1}) {
+            if (way == WORDS && parts == 2) continue;
             for (const int T : {1, 2, 3, 6, 10, cpu::MB_ROWS})
-                for (int late = -1; late < n; ++late) window(halves, parts, T, late, late < 0 ? -1 : late % LAYERS, false);
-    for (int k = 0; k < 40; ++k) window(true, 1, 6, -1, -1, false);
-    window(true, 2, 6, -1, -1, true);   // (the last: it leaves the cards flagged)
+                for (int late = -1; late < n; ++late) window(way, parts, T, late, late < 0 ? -1 : late % LAYERS, false);
+        }
+    for (int k = 0; k < 40; ++k) window(HALVES, 1, 6, -1, -1, false);
+    window(WORDS, 1, 6, -1, -1, false, true);
+    window(HALVES, 2, 6, -1, -1, true);   // (the last: it leaves the cards flagged)
     return rows;
 }
 
@@ -355,7 +403,7 @@ void run(bool busy) {
     const Way ways[] = {{"today", 4, 1, 2, launch<false, 1>},       {"uncached, 16 blocks", 16, 1, 2, launch<false, 1>}, {"lines, 4 blocks", 4, 1, 2, launch<true, 1>},      {"lines, 4 blocks, 2 places", 4, 1, 2, launch<true, 2>},
                         {"lines, 16 blocks", 16, 1, 2, launch<true, 1>}, {"lines, 16 blocks, 2 places", 16, 1, 2, launch<true, 2>}, {"halves, today's loads", 4, 2, 2, launch<false, 1>}, {"halves, lines, 16 x 2", 16, 2, 2, launch<true, 2>},
                         {"quarters, today's loads", 4, 4, 2, launch<false, 1>}, {"quarters, lines, 16 x 2", 16, 4, 2, launch<true, 2>},
-                        {"one sum, today's loads", 4, 1, 1, launch<false, 1, 1>}, {"one sum, halves", 4, 2, 1, launch<false, 1, 1>}, {"one sum, quarters", 4, 4, 1, launch<false, 1, 1>}};
+                        {"one sum, today's loads", 4, 1, 1, launch<false, 1, 1>}, {"one sum, halves", 4, 2, 1, launch<false, 1, 1>}, {"one sum, quarters", 4, 4, 1, launch<false, 1, 1>}, {"one sum, rounded words", 4, 1, 1, launch_words}};
     static Writers writers;
     unsigned seq = 0;
     long rows = 0;
@@ -376,6 +424,13 @@ void run(bool busy) {
                         cpu::MbRespHead* a = m.L.resp(m.base, m.L.slot_of(seq));
                         writers.begin();
                         pool.run([&](int p, int w) { writers.write(m.L, a, p, w, T, rep, stream, way.parts == 1); });
+                        const bool words = way.launch == launch_words;
+                        for (int t = 0; words && t < T; ++t) {   // (outside the clock: the pool's own way to write them is cpu_pool.cpp's)
+                            std::vector<unsigned long long> w(N / 4);
+                            const float* v = m.L.part(a, 0, t);
+                            for (int j = 0; j < N; j += 4) w[size_t(j / 4)] = ds41::quad_word(v[j], v[j + 1], v[j + 2], v[j + 3]);
+                            std::memcpy(m.L.part(a, 0, t), w.data(), N * 2);
+                        }
                         const int cols = N / way.share;
                         for (int k = 0; k < n; ++k) {
                             auto& d = c[size_t(k)];
@@ -399,7 +454,15 @@ void run(bool busy) {
                             for (int b = 0; b < way.blocks; ++b) a0 = std::min(a0, t[2 * b]), z = std::max(z, t[2 * b + 1]);
                             most = std::max(most, double(z - a0) / 1000);
                             for (int i = 0; i < T * N; ++i) {
-                                const float v0 = value(0, i / N, i % N, rep), v1 = value(1, i / N, i % N, rep), want = way.parts == 1 ? x[size_t(i)] + (v0 + v1) : (x[size_t(i)] + v0) + v1;
+                                const float v0 = value(0, i / N, i % N, rep), v1 = value(1, i / N, i % N, rep);
+                                float all = v0 + v1;
+                                if (words) {
+                                    float x4[4];
+                                    for (int q = 0; q < 4; ++q) x4[q] = value(0, i / N, (i % N & ~3) + q, rep) + value(1, i / N, (i % N & ~3) + q, rep);
+                                    const unsigned long long bits = ds41::quad_word(x4[0], x4[1], x4[2], x4[3]);
+                                    all = ds41::quad_value(bits, i & 3, ds41::quad_step(bits));
+                                }
+                                const float want = way.parts == 1 ? x[size_t(i)] + all : (x[size_t(i)] + v0) + v1;
                                 if (std::memcmp(&want, &got[size_t(i)], 4))
                                     throw std::runtime_error(std::string(way.name) + ", T=" + std::to_string(T) + ", card " + std::to_string(k) + ": row " + std::to_string(i / N) + ", column " + std::to_string(i % N) + " is " + std::to_string(got[size_t(i)]) + ", not " + std::to_string(want));
                             }

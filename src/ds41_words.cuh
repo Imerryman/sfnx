@@ -29,9 +29,8 @@
 //
 // Values that are not finite cannot travel: the writer flags them (error bit 2) and sends zeros. That ends the Engine in the same way; no bits are promised there.
 #pragma once
+#include "ds41_quads.hpp"
 #include "ds41_turns.hpp"
-#include <cmath>
-#include <cstring>
 #include <cuda_runtime.h>
 #include <stdexcept>
 
@@ -135,42 +134,13 @@ __device__ __forceinline__ float2 pair_of(unsigned long long bits) {   // (0: ze
 }
 template <Site AT = PLAIN>
 __device__ __forceinline__ float2 take_pair(unsigned long long* p, Patience& patience, bool witness = false) { return pair_of(take_word<AT>(p, patience, witness)); }
-// Four fp32 values a word, rounded (FNX_DS41_SUM_QUADS): each a whole number of 14 bits with its sign, counted in steps of 2^-13 of the power of two above the largest of the four. So the error is half a step at
-// most (a whole one where rounding up would leave the range), 2^-13 of that largest value or less. The power is 2^-32 to 2^31, in six bits; the top bit of either half is always set, so no word has a half of
-// zeros. The same numbers on the host (ds41_ring_test).
-__host__ __device__ __forceinline__ float quad_power(int e) {   // 2^e, -126 <= e <= 127
-#ifdef __CUDA_ARCH__
-    return __uint_as_float(unsigned(e + 127) << 23);
-#else
-    const unsigned bits = unsigned(e + 127) << 23;
-    float f;
-    std::memcpy(&f, &bits, 4);
-    return f;
-#endif
-}
-constexpr float QUAD_LIMIT = 2147483648.f;
-__host__ __device__ __forceinline__ bool quad_holds(float4 v) { return fabsf(v.x) < QUAD_LIMIT && fabsf(v.y) < QUAD_LIMIT && fabsf(v.z) < QUAD_LIMIT && fabsf(v.w) < QUAD_LIMIT; }   // (no for what is not finite)
-__host__ __device__ __forceinline__ unsigned long long quad_bits(float4 v) {   // of values that it holds
-    const float most = fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w)));
-#ifdef __CUDA_ARCH__
-    int e = int(__float_as_uint(most) >> 23) - 126;
-#else
-    unsigned bits;
-    std::memcpy(&bits, &most, 4);
-    int e = int(bits >> 23) - 126;
-#endif
-    if (e < -32) e = -32;   // most < 2^e
-    const float up = quad_power(13 - e);
-    const auto whole = [&](float f) { const int q = int(rintf(f * up)); return unsigned(q > 8191 ? 8191 : q < -8191 ? -8191 : q) & 0x3fffu; };   // (so a word that is read and written again stays as it is)
-    const unsigned p = unsigned(e + 32), lo = whole(v.x) | whole(v.y) << 14 | (p & 7u) << 28 | 1u << 31, hi = whole(v.z) | whole(v.w) << 14 | (p >> 3) << 28 | 1u << 31;
-    return static_cast<unsigned long long>(hi) << 32 | lo;
-}
+// Four fp32 values a word, rounded (ds41_quads.hpp; FNX_DS41_SUM_QUADS)
+__host__ __device__ __forceinline__ bool quad_holds(float4 v) { return quad_holds(v.x, v.y, v.z, v.w); }
+__host__ __device__ __forceinline__ unsigned long long quad_bits(float4 v) { return quad_word(v.x, v.y, v.z, v.w); }
 __host__ __device__ __forceinline__ float4 quad_of(unsigned long long bits) {   // (0: zeros)
-    const unsigned lo = unsigned(bits), hi = unsigned(bits >> 32);
-    const float step = quad_power(int((lo >> 28 & 7u) + (hi >> 28 & 7u) * 8u) - 45);
-    const auto value = [&](unsigned half, int left) { return float(int(half << left) >> 18) * step; };
+    const float step = quad_step(bits);
     float4 v;
-    v.x = value(lo, 18), v.y = value(lo, 4), v.z = value(hi, 18), v.w = value(hi, 4);
+    v.x = quad_value(bits, 0, step), v.y = quad_value(bits, 1, step), v.z = quad_value(bits, 2, step), v.w = quad_value(bits, 3, step);
     return v;
 }
 // what a word can carry of v, as every card will read it
