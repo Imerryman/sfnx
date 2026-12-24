@@ -2539,7 +2539,7 @@ void test_eight(const Layout& main, const Layout& eg, const Layout& draft) {
                 const auto shared = with();
                 size_t experts = 0;
                 for (const auto& [name, t] : draft.tensors)
-                    if (name.find("_exps.") != std::string::npos) experts += nbytes(t);
+                    if (name.find("_exps.") != std::string::npos) experts += size_t(t.ne[0] / 32) * t.ne[1] * t.ne[2] * 17;
                     else if (name.find("shexp") != std::string::npos) experts += size_t(t.ne[0] / 32) * t.ne[1] * 34;
                 expect(draft_slice_bytes(FFB) == experts, "all columns of the drafter's experts are its experts");
                 setenv("FNX_DS41_DRAFT_EXPERTS", "1", 1);
