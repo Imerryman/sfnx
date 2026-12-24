@@ -149,6 +149,17 @@ Four to six had about twice as much to read a second as two and three (247 to 29
 It is faster in the server too; by how much one load can't say (two loads of one profile are up to 4% apart). The lab had 6 to 14%: the set shortens windows, not reads nor what the stages wait for each other. The least free card memory
 falls from 390 to 364 MiB.
 
+**With the kernels agent's second package on top** (`arm package`: `FNX_DS41_WITNESS_APART`, `_SHARED_PLANES`, `_LOADS_FIRST`, `_WEIGHTS_ONCE`, `_SHARE_ONE`, `_LEAN_ATTENTION`, `_DRAFT_AHEAD`), a third load of the same build, all three
+held against the first:
+
+| Turns an hour at equal work against neither | Two agents: by windows, by the clients' tokens | Three agents |
+|---|---|---|
+| #48 | +7% (+2 to +11), +6% (+2 to +10) | +5% (+1 to +9), +6% (+2 to +10) |
+| #48 and the package | **+10% (+7 to +13), +14% (+7 to +20)** | **+15% (+12 to +18), +17% (+15 to +20)** |
+
+The longest wait is 2.4 s with two and 6.5 s with three agents (one turn; 19 in 20 within 2.8 s). The stages compute 46 and 44% of the time then and wait for each other 25 and 29%: faster kernels meet the reads and the hand-over between
+the stages.
+
 ## Thinking and answers apart
 
 In every run above a window brings 2.3 to 2.7 tokens while the model thinks and 4.7 to 5.3 while it answers (`draft_windows.sh`): the profiles change when a window runs, not what is guessed. While thinking 1.8 to 2.2 drafts are offered and 1.3 to 1.7
