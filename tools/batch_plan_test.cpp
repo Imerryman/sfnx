@@ -325,6 +325,34 @@ static int groups_together() {
         pipe.start(lanes, [&](const std::vector<int>& g) { launched.push_back(g); return int(launched.size()); });
         for (const auto& g : groups) got.insert(got.end(), g.begin(), g.end());
         if (groups != launched || got != lanes || groups.size() != size_t(n > 1 ? 2 : 1) || groups[0].size() != size_t(n + 1) / 2) std::printf("FAIL two groups of %d lanes\n", n), ++fails;
+        // one of them has just joined (FNX_JOIN_AT_ONCE): it is in the first window, and the groups are as large as ever. Two have one window at first, and then one each
+        for (int who = 0; who < n && n > 1; ++who) {
+            const auto launch = [&](const std::vector<int>& g) { launched.push_back(g); return int(launched.size()); };
+            const auto pass = [](int, const std::vector<int>&) {};
+            const auto go = [](const auto&) { return true; };
+            sfnx::ServeSched<int> q;
+            launched.clear();
+            q.start(lanes, launch, 10 + who);
+            auto first = launched;
+            std::vector<int> all;
+            for (const auto& g : first) all.insert(all.end(), g.begin(), g.end());
+            std::sort(all.begin(), all.end());
+            bool ok = all == lanes && std::count(first[0].begin(), first[0].end(), 10 + who) == 1 && first.size() == size_t(n > 2 ? 2 : 1);
+            for (size_t g = 0; g < first.size(); ++g) ok = ok && std::is_sorted(first[g].begin(), first[g].end()) && (n == 2 || first[g].size() == groups[g].size());
+            launched.clear();
+            q.step(pass, go, launch), q.step(pass, go, launch);
+            ok = ok && launched == (n == 2 ? std::vector<std::vector<int>>{{10}, {11}, {10}} : first);
+            q.drain(pass), launched.clear();
+            q.start(lanes, launch);
+            ok = ok && launched == groups;
+            q.drain(pass), launched.clear();
+            q.start(lanes, launch, 10 + who), launched.clear(), q.step(pass, [](const auto&) { return false; }, launch);   // (no page for them)
+            if (!ok || !launched.empty()) std::printf("FAIL %d lanes, one of them new\n", n), ++fails;
+        }
+        launched.clear();
+        sfnx::ServeSched<int> r;
+        r.start(lanes, [&](const std::vector<int>& g) { launched.push_back(g); return 0; }, 99);
+        if (launched != groups) std::printf("FAIL a new one that has no window\n"), ++fails;
     }
     return fails;
 }
