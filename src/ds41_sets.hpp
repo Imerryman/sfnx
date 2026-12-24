@@ -39,7 +39,6 @@ inline void settings_fit(unsigned tries, int tile_rows, const Stands& s) {
     needs(tile, s.bulk_tiles, "FNX_DS41_TILE_BY_KEY: not with FNX_DS41_BULK_ATTN=0, which has no tiles");
     needs(tile, tile_rows <= s.bulk_rows, "FNX_DS41_TILE_BY_KEY: from more rows on than a chunk has (FNX_DS41_BULK_ROWS), so in none");
     needs(s.unpack, s.bulk_rows > 0, "FNX_DS41_BULK_UNPACK=1 needs FNX_DS41_BULK_ROWS: it is a bulk read's");
-    needs(tries & TRY_LIVE_SUMS, inside, "FNX_DS41_LIVE_SUMS=1 needs FNX_DS41_H_INSIDE=1: it is that kernel's");
     needs(tries & TRY_DOWN_REGS, s.planes && s.win.has(WIN_SUM_HALVES), "FNX_DS41_DOWN_REGS=1 needs FNX_DS41_MX_SPLIT=1 and FNX_DS41_SUM_HALVES=1");
     if (s.win.lab) return;
     for (const auto& t : WINDOW_TRIES) tries &= ~unsigned(t.bit);

@@ -125,7 +125,7 @@ struct Test {
         for (int rep = 0; rep < 44; ++rep) {
             ++tag, begin(nent), write(0, T, ~0u);
             if (early) show(0);
-            if (early) for (int k = 0; k < CARDS; ++k) ck(cudaSetDevice(k)), k_part<<<20, 256, 0, c[size_t(k)].st>>>(c[size_t(k)].x, c[size_t(k)].out, T, 0.f, 150u);   // (every launch is in before the first begins)
+            for (int k = 0; k < CARDS; ++k) ck(cudaSetDevice(k)), k_part<<<20, 256, 0, c[size_t(k)].st>>>(c[size_t(k)].x, c[size_t(k)].out, T, 0.f, early ? 150u : 0u);   // (a sum of its own sum grows past all numbers. early: every launch is in before the first begins)
             for (int k = 0; k < CARDS; ++k) {
                 const Card& d = c[size_t(k)];
                 const unsigned* tags = reinterpret_cast<const unsigned*>(d.ctl + 1);
@@ -134,7 +134,7 @@ struct Test {
                 else ds41::stage_sum(d.ring, d.out, T, tags, 1, d.st), tier::wait_add(call(k, 0), T, d.out, N, d.err, LIMIT, d.st);
                 ck(cudaGetLastError());
             }
-            if (!early) for (const double t0 = now_us(); now_us() - t0 < 150;);
+            if (!early) for (const double t0 = now_us(); now_us() - t0 < 250;);
             const double t0 = now_us();
             if (!early) show(0);
             for (const Card& d : c) while (cudaStreamQuery(d.st) == cudaErrorNotReady);
