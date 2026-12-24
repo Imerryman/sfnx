@@ -1,7 +1,7 @@
 # DeepSeek V4.1 Flash: the card time of a decode window
 
 `FNX_DS41_WINDOW_FAST=1` turns on eight settings that take time off the cards in every decode window. The results are the same bits. Off by default, read once as an Engine is made and kept
-by it. It needs `FNX_DS41_DENSE_FAST`, `_ATTN_FAST`, `_ATTN_MMA` and `_SUM_FIRST=1`, the CPU pool, stages of two or four cards, and about 115 MB more on each card.
+by it. Over the served profile it also needs `FNX_DS41_RING=3`, since `serve/sfnx-ds41.json` says 1 itself. It needs `FNX_DS41_DENSE_FAST`, `_ATTN_FAST`, `_ATTN_MMA` and `_SUM_FIRST=1`, the CPU pool, stages of two or four cards, and about 115 MB more on each card.
 
 Eight V100s (20 + 20 layers, the drafter on the second stage's first card), 192 tokens a stream, temperature 0, experts that stay where they are, 2026-12-24. One run each; today's settings as each
 text's second run, since its first reads Engram rows from the disk:

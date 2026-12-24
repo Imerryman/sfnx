@@ -31,11 +31,13 @@ def lab():   # fnx_run MODEL lanes_decode block N RUN...
     if args[1:3] != ["lanes_decode", "block"] or not args[3].isdigit(): fail("only `lanes_decode block N RUN...` is rehearsed: " + " ".join(args)[:200])
     n, seen, now = int(args[3]), set(os.environ), dict(os.environ)
     prompt = lambda p: [f for f in (p, f"ref/{p}.bin", f"ref/{p}") if (root / f).is_file() or pathlib.Path(f).is_file()] or fail(f"no prompt {p}")
-    window = [f"FNX_DS41_{k}" for k in "RING ROUTER16 SMALL_CODE MERGE ENGRAM_SHARE SHARE SCORE_SHARE SUM_HALVES WITNESS_APART SHARED_PLANES LOADS_FIRST WEIGHTS_ONCE SHARE_ONE LEAN_ATTENTION ASK_NARROW ONE_FENCE".split()]   # (src/ds41_window_option.hpp)
+    window = [f"FNX_DS41_{k}" for k in "RING ROUTER16 SMALL_CODE MERGE ENGRAM_SHARE SHARE SCORE_SHARE SUM_HALVES WITNESS_APART SHARED_PLANES LOADS_FIRST WEIGHTS_ONCE SHARE_ONE LEAN_ATTENTION ASK_NARROW ONE_FENCE SUM_QUADS".split()]   # (src/ds41_window_option.hpp)
     for run in args[4:]:
         if not run.startswith("@"):   # what each Engine says of itself, and how a window ends that a card came to 12 s late
             on = [k for k in window if now.get(k) == ("3" if k == "FNX_DS41_RING" else "1")]
-            print(f"ds41 window settings: {', '.join(on) or 'none'}; ring {now.get('FNX_DS41_RING') or 0}", file=sys.stderr, flush=True)
+            cards = len(os.environ.get("CUDA_VISIBLE_DEVICES", "0,1,2,3,4,5").split(","))
+            asks = f"3 {cards - 1}" if "FNX_DS41_ASK_NARROW" in on else "0 4"   # (32/32/16/16 GB and what is left)
+            print(f"ds41 window settings: {', '.join(on) or 'none'}; ring {now.get('FNX_DS41_RING') or 0}; cards {asks} ask the CPU", file=sys.stderr, flush=True)
             if now.get("FNX_DS41_LATE_CARD"):
                 settings(seen)
                 words = " ".join("1 0 1 1 0 0 0 0".split()[:len(os.environ.get("CUDA_VISIBLE_DEVICES", "0,1,2,3,4,5").split(","))])

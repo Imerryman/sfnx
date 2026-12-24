@@ -130,7 +130,7 @@ void Engine::clear_rings(){
     for(auto* b:cb_){ck(cudaSetDevice(b->dev),"ds41 device");ck(cudaDeviceSynchronize(),"ds41 clear sync");}
     for(auto* b:cb_){
         ck(cudaSetDevice(b->dev),"ds41 device");ds41::ring_clear(b->ring);
-        for(const auto& [words,sets]:b->turn_words){ds41::Turns t;t.in=words;ds41::turns_clear(t,sets);}   // (they say the tag, too)
+        for(const auto& [words,sets]:b->turn_words)if(words!=b->ring.turns.in){ds41::Turns t;t.in=words;ds41::turns_clear(t,sets);}   // (they say the tag, too; ring_clear has seen to its own)
         if(tag_end_!=TAG_END)turns_gone(*b);
     }
 }
@@ -140,6 +140,7 @@ void Engine::pf_seq_reset(unsigned){}
 void Engine::prefill_alloc(){}
 void Engine::arena_reclaim(double){}
 void Engine::arena_churn(){
+    fault_check();   // (what a failed window picked is no reason to move an expert, whoever asks)
     // Apply residency changes only after every stage has committed its windows.
     ds41::pool_tick(*m_.ds41_rt, admission_prefill_ ? ds41::AdmissionPhase::prefill : ds41::AdmissionPhase::window, stage_busy());
 }

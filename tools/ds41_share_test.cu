@@ -56,6 +56,7 @@ struct Weights {   // every card's alike
     Buf<int> slot{size_t(NEXP)};
 };
 bool more = false;   // "more" behind the number of cards: both boundaries from one program (FNX_DS41_SHARE_ONE), the witnesses in blocks of their own (_WITNESS_APART), the matrices read once (_WEIGHTS_ONCE)
+int asker = 0;            // the card that asks the CPU: a stage's first, or with FNX_DS41_ASK_NARROW its last narrow one
 bool one_fence = false;   // "fence": all of "more", and the requests behind one release (FNX_DS41_ONE_FENCE)
 struct Card {
     Side old, now;
@@ -168,11 +169,11 @@ void window(Cards& c, int T, const Mailbox& old_box, const Mailbox& now_box, uns
     for (int l = 0; l < LAYERS; ++l) {
         const std::string head = std::to_string(c.size()) + " cards, T=" + std::to_string(T) + ", layer " + std::to_string(l);
         draw();
-        each(c, [&](Card& b, int k) { ffn_old(b, T, {l, k == 0, &old_box}); });
+        each(c, [&](Card& b, int k) { ffn_old(b, T, {l, k == asker, &old_box}); });
         idle();
         each(c, [&](Card& b, int k) {
             if (late > 0 && !l && k) std::this_thread::sleep_for(std::chrono::duration<double>(late));
-            ffn_now(b, T, {l, k == 0, &now_box});
+            ffn_now(b, T, {l, k == asker, &now_box});
         });
         each(c, [&](Card& b, int k) {
             const std::string at = head + ", FFN, card " + std::to_string(k) + ": ";
@@ -248,8 +249,8 @@ double layer_us(Cards& c, int T, bool now, const Mailbox& box, bool witness = mo
         ck(cudaStreamBeginCapture(b.st, cudaStreamCaptureModeThreadLocal));
         k_next<<<1, 32, 0, b.st>>>(b.tag.p, b.ctl.p);   // (each time another window: a turn of the one before is not this one's)
         for (int l = 0; l < LAYERS; ++l) {
-            if (now) ffn_now(b, T, {l, k == 0, &box}), attention_now(b, T, l, false, nullptr);
-            else ffn_old(b, T, {l, k == 0, &box}), attention_old(b, T, l, nullptr);
+            if (now) ffn_now(b, T, {l, k == asker, &box}), attention_now(b, T, l, false, nullptr);
+            else ffn_old(b, T, {l, k == asker, &box}), attention_old(b, T, l, nullptr);
         }
         ck(cudaStreamEndCapture(b.st, &g)), ck(cudaGraphInstantiate(&x[size_t(k)], g, 0)), ck(cudaGraphDestroy(g));
         ck(cudaEventCreate(&a[size_t(k)])), ck(cudaEventCreate(&z[size_t(k)]));
@@ -288,7 +289,7 @@ void live(Cards& c, int T, unsigned& tag) {
     std::unique_ptr<Buf<unsigned long long>> seen;
     each(c, [&](Card& b, int k) {
         from.push_back(std::make_unique<Buf<float>>(size_t(T) * N)), from.back()->put(normals(size_t(T) * N, .5f));
-        if (!k) seen = std::make_unique<Buf<unsigned long long>>(size_t(REQUESTS));
+        if (k == asker) seen = std::make_unique<Buf<unsigned long long>>(size_t(REQUESTS));
         b.now.R.put(normals(size_t(T) * D)), b.now.mix.put(normals(size_t(T) * ds41::HC_MIX, .3f)), b.part.put(normals(size_t(T) * TOPK * N, .3f)), b.sh.put(normals(size_t(T) * N, .3f));
         b.has.put(std::vector<unsigned>(size_t(T), 1u)), b.tag.put({first - 1u}), b.ctl.put({0, int(first) - 1}), b.w.slot.put(std::vector<int>(size_t(NEXP), -1));
     });
@@ -303,8 +304,8 @@ void live(Cards& c, int T, unsigned& tag) {
         k_next<<<1, 32, 0, b.st>>>(b.tag.p, b.ctl.p);
         for (int l = 0; l < LAYERS; ++l) {
             k_stir<<<80, 256, 0, b.st>>>(from[size_t(k)]->p, b.now.y.p, T * N, b.ctl.p, l);
-            ffn_now(b, T, {l, k == 0, &box});
-            if (!k) k_weigh<<<80, 256, 0, b.st>>>(reinterpret_cast<const unsigned*>(b.now.xq.p), words, b.ctl.p, l, seen->p, int(first));
+            ffn_now(b, T, {l, k == asker, &box});
+            if (k == asker) k_weigh<<<80, 256, 0, b.st>>>(reinterpret_cast<const unsigned*>(b.now.xq.p), words, b.ctl.p, l, seen->p, int(first));
             attention_now(b, T, l, false, &box);
         }
         ck(cudaGetLastError()), ck(cudaStreamEndCapture(b.st, &g)), ck(cudaGraphInstantiate(&x[size_t(k)], g, 0)), ck(cudaGraphDestroy(g));
@@ -338,7 +339,7 @@ void live(Cards& c, int T, unsigned& tag) {
     host.join();
     each(c, [&](Card& b, int k) { ck(cudaStreamSynchronize(b.st)), ck(cudaGraphExecDestroy(x[size_t(k)])); });
     const double us = 1e6 * std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count() / REQUESTS;
-    ck(cudaSetDevice(0));
+    ck(cudaSetDevice(asker));
     const auto card = seen->get(size_t(REQUESTS));
     // off: the rows that the host took against the card's own, each request's. An early look finds zeros in the slot, which the host left there after the last request in it, or some of them
     // still: the card's own rows against its own of the layer before. None of what the host took is in this: rows that are the same twice could not tell an old one
@@ -364,20 +365,22 @@ void barrier(Cards& c, unsigned tag, int ahead) {
     std::memset(rows, 0xa5, bytes);
     each(c, [&](Card& b, int k) {
         b.now.R.put(R), b.now.mix.put(mix), b.now.y.put(normals(size_t(T) * N, .5f)), b.tag.put({tag}), b.ctl.put({0, int(tag)}), b.w.slot.put(std::vector<int>(size_t(NEXP), -1)), b.err.put({0u});
-        b.bar.put({k ? 0u : unsigned(ahead)});
+        b.bar.put({k == asker ? unsigned(ahead) : 0u});
     });
     const auto t0 = std::chrono::steady_clock::now();
-    each(c, [&](Card& b, int k) { ffn_now(b, T, {0, k == 0, &box}); });
+    each(c, [&](Card& b, int k) { ffn_now(b, T, {0, k == asker, &box}); });
     std::vector<unsigned> e;
     each(c, [&](Card& b, int) { ck(cudaStreamSynchronize(b.st)), e.push_back(b.err.get(1)[0]); });
     const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     checks += 4;
     std::string bits;
     for (const unsigned x : e) bits += " " + std::to_string(x);
-    if (!(e[0] & 4u) || std::any_of(e.begin() + 1, e.end(), [](unsigned x) { return x != 1u; }) || s < 9 || s > 14) throw std::runtime_error("a barrier that runs out: error bits" + bits + ", after " + std::to_string(s) + " s");
+    bool flags = e[size_t(asker)] & 4u;
+    for (size_t k = 0; k < e.size(); ++k) flags &= int(k) == asker || e[k] == 1u;
+    if (!flags || s < 9 || s > 14) throw std::runtime_error("a barrier that runs out: error bits" + bits + ", after " + std::to_string(s) + " s");
     if (__atomic_load_n(&box.L.req(box.base, box.L.slot_of(seq))->seq, __ATOMIC_ACQUIRE) == seq) throw std::runtime_error("a barrier that runs out: the CPU was asked all the same");
-    ck(cudaSetDevice(0));
-    const auto z = c[0]->now.logits.get(size_t(T) * NEXP);
+    ck(cudaSetDevice(asker));
+    const auto z = c[size_t(asker)]->now.logits.get(size_t(T) * NEXP);
     std::set<int> waited;   // the blocks whose rows of logits are zero, all of them
     for (int b = 0; b < BLOCKS; ++b) {
         int zeros = 0, all = 0;
@@ -405,32 +408,41 @@ void barrier(Cards& c, unsigned tag, int ahead) {
         b.err.put({0u}), b.bar.put({0u});
     });
 }
-// ---- what must not go on. Last: nothing between the cards is right afterwards
+// behind something that has failed: as if nothing had been, for the next one
+void clean(Cards& c) {
+    each(c, [](Card& b, int) {
+        ck(cudaStreamSynchronize(b.st));
+        for (auto* w : {&b.words, &b.streams, &b.in, &b.ag, &b.turns}) w->put(std::vector<unsigned long long>(w->n, 0ull));
+        b.err.put({0u}), b.bar.put({0u});
+    });
+}
+// ---- what must not go on. Nothing between the cards is right afterwards, until clean()
 void faults(Cards& c, unsigned tag) {
     const Mailbox box;
+    const int last = int(c.size()) - 1, odd = asker ? 0 : 1, away = asker == last ? last - 1 : last;   // (of two cards the same one)
     const auto flags = [&] { std::vector<unsigned> e; each(c, [&](Card& b, int) { ck(cudaStreamSynchronize(b.st)), e.push_back(b.err.get(1)[0]); }); return e; };
     // cpu: the wait for its answer too, which never comes
-    const auto layer = [&](Card& b, int k, int l, bool cpu) { ffn_now(b, 2, {l, k == 0, &box}), attention_now(b, 2, l, false, cpu ? &box : nullptr); };
+    const auto layer = [&](Card& b, int k, int l, bool cpu) { ffn_now(b, 2, {l, k == asker, &box}), attention_now(b, 2, l, false, cpu ? &box : nullptr); };
     const auto asked = [&](int l) { const uint32_t seq = tier::call_seq(tag, l); return __atomic_load_n(&box.L.req(box.base, box.L.slot_of(seq))->seq, __ATOMIC_ACQUIRE) == seq; };
     const auto since = [](std::chrono::steady_clock::time_point t) { return std::chrono::duration<double>(std::chrono::steady_clock::now() - t).count(); };
     const auto R = normals(size_t(2) * D), mix = normals(size_t(2) * ds41::HC_MIX, .3f);
     each(c, [&](Card& b, int k) {
         auto y = normals(size_t(2) * N, .5f);
-        if (k == 1) y[size_t(N) + 7] = INFINITY;
+        if (k == odd) y[size_t(N) + 7] = INFINITY;
         b.now.R.put(R), b.now.mix.put(mix), b.now.y.put(y), b.tag.put({tag}), b.ctl.put({0, int(tag)}), b.w.slot.put(std::vector<int>(size_t(NEXP), -1));   // (all experts cold: every layer asks)
     });
     each(c, [&](Card& b, int k) { layer(b, k, 0, false); });
     const auto bad = flags();
     ++checks;
-    if (!(bad[1] & 2u) || std::any_of(bad.begin(), bad.end(), [](unsigned e) { return e & 1u; })) throw std::runtime_error("a value that is not finite: its card has to say so, and nobody waits for it");
-    if (!asked(0)) throw std::runtime_error("the first card had every logit and asked the CPU for nothing");
-    // the last card stays away: the others give up once, not once a word or a launch, and stay flagged; none asks the CPU for a row without all of its logits, or waits for the answer
+    if (!(bad[size_t(odd)] & 2u) || std::any_of(bad.begin(), bad.end(), [](unsigned e) { return e & 1u; })) throw std::runtime_error("a value that is not finite: its card has to say so, and nobody waits for it");
+    if (!asked(0)) throw std::runtime_error("the card that asks had every logit and asked the CPU for nothing");
+    // one card stays away: the others give up once, not once a word or a launch, and stay flagged; none asks the CPU for a row without all of its logits, or waits for the answer
     const auto t0 = std::chrono::steady_clock::now();
-    each(c, [&](Card& b, int k) { for (int l = 1; l < 4 && k + 1 < int(c.size()); ++l) layer(b, k, l, true); });
+    each(c, [&](Card& b, int k) { for (int l = 1; l < 4 && k != away; ++l) layer(b, k, l, true); });
     const auto gone = flags();
     const double s = since(t0);
     checks += 3;
-    for (size_t k = 0; k + 1 < gone.size(); ++k) if (k != 1 && !(gone[k] & 1u)) throw std::runtime_error("card " + std::to_string(k) + " did not notice that one never came");   // (card 1 is flagged already, and waits for nobody)
+    for (int k = 0; k <= last; ++k) if (k != away && k != odd && !(gone[size_t(k)] & 1u)) throw std::runtime_error("card " + std::to_string(k) + " did not notice that one never came");   // (odd is flagged already, and waits for nobody)
     for (int l = 1; l < 4; ++l) if (asked(l)) throw std::runtime_error("layer " + std::to_string(l) + ": a request to the CPU from a row whose logits had not all come");
     if (s < 8 || s > 13) throw std::runtime_error("three layers without one card took " + std::to_string(s) + " s, not the 10 of one wait");
     // flagged for something else before it: nobody waits at all, and the host's side is left alone, rows and all
@@ -440,7 +452,7 @@ void faults(Cards& c, unsigned tag) {
     const auto touched = [&](int l) { size_t n = 0; for (size_t i = 0; i < box.L.req_bytes(); ++i) n += slot(l)[i] != 0xa5; return n; };
     for (int l = 4; l < 9; ++l) spoil(l);
     const auto t1 = std::chrono::steady_clock::now();
-    each(c, [&](Card& b, int k) { for (int l = 4; l < 7 && k + 1 < int(c.size()); ++l) layer(b, k, l, true); });
+    each(c, [&](Card& b, int k) { for (int l = 4; l < 7 && k != away; ++l) layer(b, k, l, true); });
     const auto known = flags();
     const double at_once = since(t1);
     checks += 2;
@@ -453,9 +465,9 @@ void faults(Cards& c, unsigned tag) {
     ++checks;
     if (since(t2) > 1) throw std::runtime_error("flagged cards waited " + std::to_string(since(t2)) + " s for answers that nobody had asked for");
     // one card flagged, the one that asks, and the older kernels: it writes nothing and waits for nothing; the others wait their two seconds once for the answer, and are flagged then, too
-    each(c, [](Card& b, int k) { b.err.put({k ? 0u : 2u}); });
+    each(c, [](Card& b, int k) { b.err.put({k == asker ? 2u : 0u}); });
     const auto t3 = std::chrono::steady_clock::now();
-    each(c, [&](Card& b, int k) { for (int l = 7; l < 9; ++l) ffn_old(b, 2, {l, k == 0, &box}), attention_old(b, 2, l, &box); });   // (whole layers: the two sums of a layer take turns with the ring's words)
+    each(c, [&](Card& b, int k) { for (int l = 7; l < 9; ++l) ffn_old(b, 2, {l, k == asker, &box}), attention_old(b, 2, l, &box); });   // (whole layers: the two sums of a layer take turns with the ring's words)
     const auto alone = flags();
     const double once = since(t3);
     checks += 3;
@@ -513,6 +525,16 @@ void run(int cards) {
     barrier(c, tag + 1, 1);
     barrier(c, tag + 2, 95);
     faults(c, tag + 3);
+    if (one_fence) {   // the last card asks: FNX_DS41_ASK_NARROW on a stage of 32/32/16/16 GB. (Its requests are the same bytes as the first one's, whoever makes them: window() compares with the older kernels)
+        asker = cards - 1, tag += 4;
+        clean(c), each(c, [&](Card& b, int) { b.w.slot.put(slot); });
+        for (const int T : {1, 2, 3, 6, 16}) window(c, T, old_box, now_box, tag++);
+        window(c, 2, old_box, now_box, tag++, 2.5);
+        for (const int T : {1, 2, 6}) live(c, T, tag);
+        barrier(c, tag + 1, 1);
+        faults(c, tag + 2);
+        std::printf("  %d cards: the same with card %d asking the CPU\n", cards, asker);
+    }
     each(c, [](Card& b, int) { cudaStreamDestroy(b.st); });
 }
 }  // namespace

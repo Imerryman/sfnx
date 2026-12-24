@@ -1614,7 +1614,7 @@ static void ask_after_fault(fnx::Engine& e, const std::string& fault) {
     const std::pair<const char*, std::function<void()>> ways[] = {
         {"last_logits", [&] { e.last_logits(1); }}, {"top_tokens", [&] { e.top_tokens(1, {}); }}, {"draft_block", [&] { e.draft_block({0}, {1}); }}, {"commit", [&] { e.commit(1); }},
         {"commit_rows", [&] { e.commit_rows({1}); }}, {"its commit_rows", [&] { e.commit_rows(late, {1}); }}, {"the next one's finish", [&] { e.finish(late + 1); }},
-        {"launch_rows", [&] { e.launch_rows({0}, {1}, {1}); }}};
+        {"launch_rows", [&] { e.launch_rows({0}, {1}, {1}); }}, {"verify", [&] { e.verify({1}); }}, {"step", [&] { e.step({0}, {1}); }}, {"verify_rows", [&] { e.verify_rows({0}, {1}, {1}); }}};
     std::string said;
     for (const auto& [name, ask] : ways) {
         std::string why = "gives";

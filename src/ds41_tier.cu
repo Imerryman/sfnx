@@ -6,6 +6,7 @@
 #include "ds41_phase_report.hpp"
 #include "ds41_migration_cuda.cuh"
 #include "ds41_adapt.hpp"
+#include "ds41_counts.hpp"
 #include "ds41_guess.hpp"
 #include "cpu_pool.hpp"
 #include "expert_tier.hpp"
@@ -228,6 +229,7 @@ struct CpuTier {
         CardBuf* lead = nullptr;
         int heat_dev = -1;
         unsigned* heat = nullptr;      // Model-owned, including pending real picks between Engines
+        bool stale = false;            // but the last Engine's end was a window that failed: its picks are none (pool_failed)
         unsigned* paused = nullptr;    // Engine-owned, read by the captured record nodes
         unsigned long long *stats = nullptr, *ls = nullptr;
         std::vector<unsigned long long> last;
@@ -543,30 +545,31 @@ void pool_attach(CardBuf& b){auto& t=*b.runtime->cpu_tier;
             before = norm;
         }
     }
-    std::vector<unsigned> counted;
-    if (s.heat && s.heat_dev != b.dev) {   // another card asks than in the Engine before: the counts move with it
-        counted.resize(heat_bytes / sizeof(unsigned));
-        ck(cudaSetDevice(s.heat_dev), "ds41 pool heat device");
-        ck(cudaMemcpy(counted.data(), s.heat, heat_bytes, cudaMemcpyDeviceToHost), "ds41 pool heat moves"), ck(cudaFree(s.heat), "ds41 pool heat moves");
-        ck(cudaSetDevice(b.dev), "ds41 pool attach device");
-        s.heat = nullptr;
-    }
-    if (!s.heat) {
-        unsigned* heat = nullptr;
-        ck(cudaMalloc(&heat, heat_bytes), "ds41 pool heat allocation");
-        try {
-            if (counted.empty()) ck(cudaMemsetAsync(heat, 0, heat_bytes, b.st), "ds41 pool heat init");
-            else ck(cudaMemcpyAsync(heat, counted.data(), heat_bytes, cudaMemcpyHostToDevice, b.st), "ds41 pool heat moved");
-            ck(cudaStreamSynchronize(b.st), "ds41 pool heat init sync");
-        } catch (...) {
-            const auto released = cudaFree(heat);
-            if (released != cudaSuccess)
-                std::fprintf(stderr, "ds41 pool heat cleanup: %s\n", cudaGetErrorString(released));
-            throw;
+    struct Cards {
+        unsigned* make(int card) const { unsigned* p = nullptr; ck(cudaSetDevice(card), "ds41 pool heat device"), ck(cudaMalloc(&p, heat_bytes), "ds41 pool heat allocation"); return p; }
+        void zero(int card, unsigned* p) const { ck(cudaSetDevice(card), "ds41 pool heat device"), ck(cudaMemset(p, 0, heat_bytes), "ds41 pool heat init"), ck(cudaStreamSynchronize(0), "ds41 pool heat init sync"); }
+        std::vector<unsigned> read(int card, const unsigned* p) const {
+            std::vector<unsigned> v(heat_bytes / sizeof(unsigned));
+            ck(cudaSetDevice(card), "ds41 pool heat device"), ck(cudaMemcpy(v.data(), p, heat_bytes, cudaMemcpyDeviceToHost), "ds41 pool heat moves");
+            return v;
         }
-        s.heat_dev = b.dev;
-        s.heat = heat;
+        void write(int card, unsigned* p, const std::vector<unsigned>& v) const {
+            ck(cudaSetDevice(card), "ds41 pool heat device"), ck(cudaMemcpy(p, v.data(), heat_bytes, cudaMemcpyHostToDevice), "ds41 pool heat moves"), ck(cudaStreamSynchronize(0), "ds41 pool heat moves");
+        }
+        void drop(int card, unsigned* p) const noexcept {
+            auto gone = cudaSetDevice(card);
+            if (gone == cudaSuccess) gone = cudaFree(p);
+            if (gone != cudaSuccess) std::fprintf(stderr, "ds41 pool heat cleanup: %s\n", cudaGetErrorString(gone));
+        }
+    };
+    counts_to(Cards{}, s.heat, s.heat_dev, b.dev);
+    if (s.stale) {   // with what the route log has read of them (heat_sum), or it would write how far they went back
+        const auto& st = t.rt.plan.model.stages[si];
+        Cards{}.zero(b.dev, s.heat);
+        if (!t.heat_sum.empty()) std::fill_n(t.heat_sum.begin() + size_t(st.lo) * NEXP, size_t(st.hi - st.lo) * NEXP, 0u);
+        s.stale = false;
     }
+    ck(cudaSetDevice(b.dev), "ds41 pool attach device");
     adapt_attach(t, size_t(si));
     s.paused = dalloc<unsigned>(1);
     ck(set_heat_pause(s.paused, false, b.st), "ds41 pool heat gate init");
@@ -581,12 +584,16 @@ void pool_attach(CardBuf& b){auto& t=*b.runtime->cpu_tier;
     }
 }
 Publish pool_publish(CardBuf& b,int l){auto& t=*b.runtime->cpu_tier;auto& s=t.stage[t.rt.plan.model.cards[b.logical].stage];return {s.gpu,s.L,b.xq,(unsigned*)(b.ctl+1),l,l,b.err,b.win.has(WIN_ONE_FENCE)};}
-int pool_asker(const CardBuf& b){
-    const auto& m=b.runtime->plan.model;const auto& st=m.stages[size_t(m.cards[size_t(b.logical)].stage)];int best=st.card0;
-    const auto wide=[&](int k){return m.cards[size_t(k)].fb1-m.cards[size_t(k)].fb0;};
-    if(b.win.has(WIN_ASK_NARROW))for(int k=st.card0+1;k<st.card0+st.ncard;++k)if(wide(k)<=wide(best)&&wide(k)<wide(st.card0))best=k;
-    return best;
+std::vector<int> pool_askers(const Runtime& rt,const WindowOption& win){
+    std::vector<int> cards;
+    for(const auto& st:rt.plan.model.stages){
+        std::vector<int> wide;
+        for(int k=st.card0;k<st.card0+st.ncard;++k)wide.push_back(rt.plan.model.cards[size_t(k)].fb1-rt.plan.model.cards[size_t(k)].fb0);
+        cards.push_back(st.card0+asking_card(wide,win.has(WIN_ASK_NARROW)));
+    }
+    return cards;
 }
+int pool_asker(const CardBuf& b){return pool_askers(*b.runtime,b.win)[size_t(b.runtime->plan.model.cards[size_t(b.logical)].stage)];}
 void pool_record(CardBuf& b,int l,int T){auto& t=*b.runtime->cpu_tier;auto& s=t.stage[t.rt.plan.model.cards[b.logical].stage];if(s.lead==&b)record_routes<TOPK><<<1,1,0,b.st>>>(b.topi,b.ec.slot_of+l*NEXP,s.heat+l*NEXP,s.paused,s.stats,s.ls+l*tier::L_N,T);}
 void pool_wait(CardBuf& b,int l,int T,int first,int columns){auto& t=*b.runtime->cpu_tier;auto& s=t.stage[t.rt.plan.model.cards[b.logical].stage];const bool lead=s.lead==&b;if(!lead&&!t.rt.sum_first)return;
     tier::CallDev c;c.box=s.gpu;c.L=s.L;c.ctl=b.ctl;c.call=l;c.layer=l;c.nent=b.ncpu;if(lead){c.stats=s.stats;c.lstats=s.ls+l*tier::L_N;}   // counted once
@@ -715,6 +722,9 @@ void pool_tick(Runtime& rt, AdmissionPhase phase, bool busy) {
                      },
                      [&](TickPart part) { timer.mark(part); });
     if (stats) stats->swaps += t.swaps.size();
+}
+void pool_failed(Runtime& rt) {
+    if (rt.cpu_tier) for (auto& s : rt.cpu_tier->stage) s.stale = true;
 }
 void pool_restart(Runtime& rt) {
     if (!rt.cpu_tier) return;

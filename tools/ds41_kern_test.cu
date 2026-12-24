@@ -846,8 +846,8 @@ void test_request_order(Rng& g, const RouterW& rw, int form) {
             K::route(K::RouteW{W.p, B.p, SCALE, SL.p, form ? W16.p : nullptr, form != 0}, X.p, ro, &pub, T, st);
             cu(cudaStreamEndCapture(st, &graph), "capture"), cu(cudaGraphInstantiate(&exec, graph, 0), "graph");
             std::vector<MbEnt> want, seen;   // the same picks every time: as they lie there once the card is through with the first request, and as its number showed them
-            std::atomic<int> taken{0};
-            std::atomic<bool> known{false};
+            std::atomic<int> taken{0};   // so many are read and their slot is empty again: the next may be written there
+            std::atomic<bool> showed{false}, known{false};   // the first one's number; the pattern
             std::vector<double> at(MANY + ONE + 1);
             const auto now = [] { return std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now().time_since_epoch()).count(); };
             std::thread host([&] {
@@ -856,7 +856,7 @@ void test_request_order(Rng& g, const RouterW& rw, int form) {
                     MbReqHead* r = mb.L.req(mb.base, mb.L.slot_of(seq));
                     const double t0 = now();
                     while (__atomic_load_n(&r->seq, __ATOMIC_ACQUIRE) != seq)
-                        if (now() - t0 > 5e6) { wrong += 1000000, taken = MANY + ONE; return; }
+                        if (now() - t0 > 5e6) { wrong += 1000000, showed = true, taken = MANY + ONE; return; }
                     at[(size_t) i] = now();
                     const unsigned* q = (const unsigned*) mb.L.q8(r);
                     bool ok = r->layer == LAYER && r->nrows == T && r->nent > 0 && r->flags == 0;
@@ -864,7 +864,7 @@ void test_request_order(Rng& g, const RouterW& rw, int form) {
                     const MbEnt* en = mb.L.ent(r);
                     if (i == 1) {
                         seen.assign(en, en + r->nent);
-                        taken.store(1, std::memory_order_release);
+                        showed.store(true, std::memory_order_release);
                         while (!known.load(std::memory_order_acquire)) std::this_thread::yield();
                     }
                     ok &= (size_t) r->nent == want.size() && !std::memcmp(i == 1 ? seen.data() : en, want.data(), want.size() * sizeof(MbEnt));
@@ -880,7 +880,7 @@ void test_request_order(Rng& g, const RouterW& rw, int form) {
                 const double t0 = now();
                 cu(cudaGraphLaunch(exec, st), "launch");
                 if (i == 1) {
-                    while (taken.load(std::memory_order_acquire) < 1) std::this_thread::yield();
+                    while (!showed.load(std::memory_order_acquire)) std::this_thread::yield();
                     cu(cudaStreamSynchronize(st), "the first request");
                     MbReqHead* r = mb.L.req(mb.base, mb.L.slot_of(64u + CALL));
                     want.assign(mb.L.ent(r), mb.L.ent(r) + r->nent);
