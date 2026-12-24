@@ -571,6 +571,7 @@ void CpuPool::run(const Batch* bs, int nb, uint32_t* masks, Last* dispatch) {
             if (!b.out[p]) bad("no output rows for part " + std::to_string(p));
         if (b.out_stride < (size_t) s.n_out) bad("output stride " + std::to_string(b.out_stride));
         if (b.sum && parts() != 2) bad("a sum of " + std::to_string(parts()) + " parts");
+        if (b.words && (!b.sum || b.words_stride < (size_t) s.n_out / 4)) bad("words of a sum, " + std::to_string(b.words_stride) + " a row");
         ++P.stamp;
         for (int i = 0; i < b.nent; ++i) {
             const MbEnt& e = b.ent[i];
@@ -782,6 +783,26 @@ void CpuPool::job_gu(int p, int ei, int b, int hh) {
     Q.gu_done[e].fetch_add(1, std::memory_order_release);
 }
 
+// quad_word (ds41_quads.hpp) of eight values, two words. What does not fit a word (not finite, or 2^31 and more) leaves zeros: no word, and the card that reads it flags the window
+static inline void quads8(__m256 x, uint64_t* to) {
+    const __m256 size = _mm256_andnot_ps(_mm256_set1_ps(-0.0f), x);
+    __m256 most = _mm256_max_ps(size, _mm256_permute_ps(size, _MM_SHUFFLE(1, 0, 3, 2)));
+    most = _mm256_max_ps(most, _mm256_permute_ps(most, _MM_SHUFFLE(2, 3, 0, 1)));   // of each half's four
+    const __m256i e = _mm256_max_epi32(_mm256_sub_epi32(_mm256_srli_epi32(_mm256_castps_si256(most), 23), _mm256_set1_epi32(126)), _mm256_set1_epi32(-32));
+    const __m256 up = _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_sub_epi32(_mm256_set1_epi32(140), e), 23));
+    __m256i q = _mm256_cvtps_epi32(_mm256_mul_ps(x, up));   // (to nearest, ties to even: fp_default)
+    q = _mm256_and_si256(_mm256_max_epi32(_mm256_min_epi32(q, _mm256_set1_epi32(8191)), _mm256_set1_epi32(-8191)), _mm256_set1_epi32(0x3fff));
+    q = _mm256_sllv_epi32(q, _mm256_setr_epi32(0, 14, 0, 14, 0, 14, 0, 14));
+    q = _mm256_or_si256(q, _mm256_shuffle_epi32(q, _MM_SHUFFLE(2, 3, 0, 1)));   // both of a pair, in lanes 0 and 2 (and once more in 1 and 3)
+    const __m256i p = _mm256_add_epi32(e, _mm256_set1_epi32(32)), top = _mm256_set1_epi32(int(1u << 31));
+    const __m256i low = _mm256_slli_epi32(_mm256_and_si256(p, _mm256_set1_epi32(7)), 28), high = _mm256_slli_epi32(_mm256_srli_epi32(p, 3), 28);
+    q = _mm256_or_si256(_mm256_or_si256(q, top), _mm256_blend_epi32(low, high, 0xcc));
+    const __m256i fits = _mm256_castps_si256(_mm256_cmp_ps(size, _mm256_set1_ps(2147483648.0f), _CMP_LT_OQ));   // (all four of a half, or none)
+    const __m256i all = _mm256_and_si256(fits, _mm256_shuffle_epi32(fits, _MM_SHUFFLE(2, 3, 0, 1)));
+    q = _mm256_and_si256(q, _mm256_and_si256(all, _mm256_shuffle_epi32(all, _MM_SHUFFLE(1, 0, 3, 2))));
+    _mm_storeu_si128((__m128i*) to, _mm256_castsi256_si128(_mm256_permute4x64_epi64(_mm256_shuffle_epi32(q, _MM_SHUFFLE(3, 1, 2, 0)), _MM_SHUFFLE(3, 1, 2, 0))));
+}
+
 void CpuPool::job_dn(int p, int ei, int band) {
     Part& Q = *part_[(size_t) p];
     const Plan& P = *plan_;
@@ -825,7 +846,9 @@ void CpuPool::job_dn(int p, int ei, int band) {
             __m256 acc = _mm256_setzero_ps();
             for (int k = 0; k < cnt; ++k)
                 acc = _mm256_fmadd_ps(_mm256_set1_ps(rw[k]), _mm256_loadu_ps(Q.y + (size_t) rs[k] * s.n_out + n0 + v), acc);
-            _mm256_storeu_ps(out + v, other ? _mm256_add_ps(acc, _mm256_loadu_ps(other + v)) : acc);
+            if (other) acc = _mm256_add_ps(acc, _mm256_loadu_ps(other + v));
+            if (other && B.words) quads8(acc, B.words + (size_t) P.t0(t) * B.words_stride + (n0 + v) / 4);
+            else _mm256_storeu_ps(out + v, acc);
         }
     }
     if (!P.sum || second || joined_[(size_t) band].run.exchange(P.run, std::memory_order_acq_rel) != P.run) return;
@@ -833,7 +856,11 @@ void CpuPool::job_dn(int p, int ei, int band) {
         const Batch& B = P.b[P.of[(size_t) t]];
         if (!B.sum || P.rl_at[(size_t) t] == P.rl_at[(size_t) t + 1]) continue;
         float *to = B.out[0] + (size_t) P.t0(t) * B.out_stride + n0, *from = B.out[1] + (size_t) P.t0(t) * B.out_stride + n0;
-        for (int v = 0; v < nr; v += 8) _mm256_storeu_ps(to + v, _mm256_add_ps(_mm256_loadu_ps(to + v), _mm256_loadu_ps(from + v)));
+        for (int v = 0; v < nr; v += 8) {
+            const __m256 sum = _mm256_add_ps(_mm256_loadu_ps(to + v), _mm256_loadu_ps(from + v));
+            if (B.words) quads8(sum, B.words + (size_t) P.t0(t) * B.words_stride + (n0 + v) / 4);
+            else _mm256_storeu_ps(to + v, sum);
+        }
     }
 }
 
@@ -998,6 +1025,7 @@ MbService::MbService(CpuPool& pool, const std::vector<Box>& boxes, const SvcOpts
     // the per-request tables at their largest now: serve() allocates nothing
     slots_.resize(std::max<size_t>(1, ent_copy_.size()));
     seen_exp_.assign((size_t) s.nexp, 0);
+    if (o_.words && pool.parts() == 2) for (int p = 0; p < 2; ++p) mid_[p] = node_alloc((size_t) MB_ROWS * (size_t) s.n_out * sizeof(float), A.node(p));
     if (o_.lim.size() != 1 && o_.lim.size() != (size_t) A.layers())
         throw std::runtime_error("MbService: the activation's clamp for one layer or every layer (" + std::to_string(o_.lim.size()) + " given)");
     if (o_.idle_us < 0 || o_.nap_us < 1) throw std::runtime_error("MbService: idle_us / nap_us");
@@ -1015,6 +1043,7 @@ MbService::MbService(CpuPool& pool, const std::vector<Box>& boxes, const SvcOpts
 
 MbService::~MbService() {
     stop();
+    for (NodeMem& m : mid_) if (m.p) node_free(m);
     pool_.release_service();
 }
 
@@ -1190,6 +1219,10 @@ bool MbService::serve(int bi, int s, uint32_t seq) {
         for (int p = 0; p < pool_.parts(); ++p) b.out[p] = L.part(a, p, 0);
         b.out_stride = L.part_row();
         b.sum = pool_.parts() == 2 && o_.sum && o_.sum->load(std::memory_order_relaxed);
+        if (b.sum && o_.words && o_.words->load(std::memory_order_relaxed)) {
+            b.words = (uint64_t*) b.out[0], b.words_stride = L.part_row() / 2, b.out_stride = (size_t) sh.n_out;
+            for (int p = 0; p < 2; ++p) b.out[p] = (float*) mid_[p].p;
+        }
         try {
             const auto turn = pool_.turn(true);
             // Stopped, or its card's window given up, while it waited for the pool: like a request that nobody has begun with.
@@ -1302,6 +1335,9 @@ namespace kern {
 void packed_scales(const uint8_t* src, float* out) { _mm256_storeu_ps(out, mx::packed_scales(src)); }
 void exp(const float* x, float* y, int n) {
     for (int i = 0; i < n; i += 8) _mm256_storeu_ps(y + i, mx::exp8(_mm256_loadu_ps(x + i)));
+}
+void quads(const float* x, uint64_t* words, int n) {
+    for (int i = 0; i < n; i += 8) quads8(_mm256_loadu_ps(x + i), words + i / 4);
 }
 void act(Act a, float lim, const float* g, const float* u, float* h, int n) {
     for (int i = 0; i < n; i += 8)

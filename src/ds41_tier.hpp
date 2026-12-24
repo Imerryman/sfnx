@@ -30,6 +30,7 @@ void pool_record(CardBuf&, int layer, int rows);
 void pool_wait(CardBuf&, int layer, int rows, int first = 0, int columns = 0);   // columns: of the CPU's part only those from first on
 // FNX_DS41_ANSWER_SUM=1, read as an Engine is made: the pool adds up what its two NUMA nodes computed, whoever of them comes second to a job's columns, and the cards fetch one part, 20 KB a row, not two.
 // The same three values as before in another order: the last bit of a sum may differ.
+// FNX_DS41_ANSWER_QUADS=1 with it: and writes the sums four rounded values a word (ds41_quads.hpp), 10 KB a row. Off by 2^-13 of the largest of the four at most.
 // The pool without a mailbox, for a prompt read in bulk (ds41_bulk.cu): its caller has the picks on the host and deals them out itself.
 struct PoolDirect {
     const cpu::NumaArena* arena = nullptr;

@@ -46,6 +46,7 @@
 #include "../src/ds41_guess.hpp"
 #include "../src/ds41_cold_alloc.hpp"
 #include "../src/ds41_tier_report.hpp"
+#include "../src/ds41_quads.hpp"
 #include "../src/ds41_phase_report.hpp"
 #include "../src/numa_arena.hpp"
 
@@ -546,7 +547,7 @@ Out reference(const Model& M, const NumaArena& A, const TB& b) {
     return o;
 }
 
-Out run_pool(CpuPool& pool, const Model& M, const TB& b, const std::vector<int>& order, bool sum = false) {
+Out run_pool(CpuPool& pool, const Model& M, const TB& b, const std::vector<int>& order, bool sum = false, std::vector<uint64_t>* words = nullptr) {
     Out o;
     const size_t no = (size_t) M.s.n_out;
     float sv;
@@ -570,6 +571,7 @@ Out run_pool(CpuPool& pool, const Model& M, const TB& b, const std::vector<int>&
     for (int p = 0; p < pool.parts(); ++p) bt.out[p] = o.v.data() + (size_t) p * MB_ROWS * no;
     bt.out_stride = no;
     bt.sum = sum;
+    if (words) words->assign((size_t) MB_ROWS * no / 4, 0), bt.words = words->data(), bt.words_stride = no / 4;
     o.mask = pool.run(bt);
     return o;
 }
@@ -811,6 +813,30 @@ void test_back_to_back(const Model& M, NumaArena& A, const std::vector<TB>& bs, 
     }
 }
 
+// The pool's rounded words against the scalar ones that the cards compile, too: values of every size, ties, the range's ends, and what no word holds
+void test_quads() {
+    Rng r(4711);
+    std::vector<float> x;
+    for (int k = 0; k < 200000; ++k) x.push_back(std::ldexp(r.normal(), k / 4 % 70 - 40));
+    for (const float big : {8191.0f, 8191.4f, 8191.5f, 8191.6f, 8192.0f, 1.0f, 0.99999f, 2147483520.0f, 1e-9f, 1e-38f, 1e-45f, 0.0f})
+        for (const float small : {0.0f, -0.0f, 0.5f, 1.5f, 2.5f, -big, big * 0.49999f, -big * 1e-4f, 1e-30f}) x.insert(x.end(), {big, small, -small, small, small, -small, small, -big});
+    const float inf = std::numeric_limits<float>::infinity(), nan = std::numeric_limits<float>::quiet_NaN();
+    for (const float no : {inf, -inf, nan, -nan, 2147483648.0f, -2147483648.0f, 1e30f})
+        for (int at = 0; at < 8; ++at) for (int i = 0; i < 8; ++i) x.push_back(i == at ? no : float(i) - 3.5f);
+    while (x.size() % 8) x.push_back(0.0f);
+    std::vector<uint64_t> w(x.size() / 4);
+    fnx::cpu::kern::quads(x.data(), w.data(), (int) x.size());
+    size_t none = 0;
+    for (size_t i = 0; i < w.size(); ++i) {
+        const float* v = &x[4 * i];
+        const bool holds = fnx::ds41::quad_holds(v[0], v[1], v[2], v[3]);
+        if (w[i] != (holds ? fnx::ds41::quad_word(v[0], v[1], v[2], v[3]) : 0)) return fail("rounded words: " + std::to_string(v[0]) + ", " + std::to_string(v[1]) + ", " + std::to_string(v[2]) + ", " + std::to_string(v[3]));
+        none += !holds;
+    }
+    if (none != 56) return fail("rounded words: " + std::to_string(none) + " refused");
+    ok("rounded words: " + std::to_string(w.size()) + " as the scalar ones, " + std::to_string(none) + " with a value that no word holds left empty");
+}
+
 // Batch::sum: the first part's rows are the two parts' sums, whichever of them came last to a band; nothing where no row has an entry. Alone, and beside a batch that wants its parts by themselves
 void test_sum(const Model& M, NumaArena& A, const std::vector<TB>& bs, const std::vector<Out>& want, int rounds) {
     const size_t no = (size_t) M.s.n_out, half = (size_t) MB_ROWS * no;
@@ -833,6 +859,15 @@ void test_sum(const Model& M, NumaArena& A, const std::vector<TB>& bs, const std
             std::vector<int> id(bs[i].ent.size());
             for (size_t q = 0; q < id.size(); ++q) id[q] = (int) q;
             check(run_pool(pool, M, bs[i], id, true), sums[i], 1, std::to_string(threads) + " threads, batch " + std::to_string(k));
+            std::vector<uint64_t> words;   // the same sums, four rounded values a word; nothing in a row without an entry
+            const uint32_t mask = run_pool(pool, M, bs[i], id, true, &words).mask;
+            for (int t = 0, wrong = 0; t < MB_ROWS && !wrong; ++t)
+                for (size_t w = 0; w < no / 4 && !wrong; ++w) {
+                    const float* x = sums[i].v.data() + (size_t) t * no + 4 * w;
+                    const uint64_t want = mask >> t & 1 ? fnx::ds41::quad_word(x[0], x[1], x[2], x[3]) : 0;
+                    if (words[(size_t) t * no / 4 + w] != want && ++wrong && bad++ < 3) fail(tag + ", as words, batch " + std::to_string(k) + ": row " + std::to_string(t) + ", word " + std::to_string(w));
+                }
+            ++runs;
         }
         // two batches of a layer in one run, one of them with the sum
         for (const bool first : {true, false}) {
@@ -2127,6 +2162,7 @@ int main(int argc, char** argv) {
         }
         if (argc == 2 && std::strcmp(argv[1], "--warm") == 0) {
             test_guess();
+            test_quads();
             const Model m = make_model("DeepSeek 5120-2304-5120", ExpertShape{5120, 2304, 5120, 384}, 10.0f, 2, 8, 11);
             const auto bs = batches(m, 21);
             const auto A = make_arena(m, std::vector<int>(2, node));
