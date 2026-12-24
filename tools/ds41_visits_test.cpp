@@ -237,6 +237,33 @@ void flagged_at_once() {
     expect(heard && !next && !other, "a visit after one that a card flagged");
 }
 
+// One stage fails just as the prompt behind it has its rows and could begin on the other: whoever can know of the failure begins nothing any more. Some threads look at the line all the time, so that whoever
+// needs its lock has to wait for it.
+void one_flag() {
+    int late = 0;
+    for (int k = 0; k < 400; ++k) {
+        std::atomic<bool> rooms{false}, stop{false}, began{false};
+        {
+            VisitLine line(rooms, 2, 2, 2048);
+            std::vector<std::thread> busy;
+            for (int i = 0; i < 3; ++i) busy.emplace_back([&] { while (!stop) throws([&] { line.look(); }); });
+            VisitLine::Piece a, b;
+            a.visits = {{1, 20, 40}}, a.rows = {[] {}}, a.visit = [&](long, size_t) {
+                nap(.1);
+                throw std::runtime_error("a card is lost");
+            };
+            b.lane = 1, b.visits = TODAY, b.visit = [&](long, size_t) { began = true; };
+            b.rows = {[&] { while (!rooms) std::this_thread::yield(); }};   // (there as soon as the failure is known)
+            throws([&] { line.post(a), line.post(b); });
+            while (!throws([&] { line.look(); })) std::this_thread::yield();
+            nap(.1), stop = true;
+            for (auto& t : busy) t.join();
+        }
+        late += began;
+    }
+    expect(!late, "a prompt began though a stage was known to have failed");
+}
+
 // A stage fails with the CPU's part of a layer under way, while a window that is due holds the reads back and waits for the stage's gate: its failure gets out all the same,
 // and the window gets in. errand: the part has the thread that stays, or one of its own.
 void failed_while_held(bool errand) {
@@ -467,6 +494,7 @@ int main() {
     for (const bool rows : {false, true})
         for (const int where : {0, 1}) failures_heard(rows, where);
     flagged_at_once();
+    one_flag();
     for (const bool errand : {false, true}) failed_while_held(errand);
     for (unsigned seed = 1; seed <= 60; ++seed) random_lines(seed);
     expect(!broken, "nothing has failed, and the rooms are broken");

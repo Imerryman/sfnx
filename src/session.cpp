@@ -308,9 +308,13 @@ void Session::begin_(Begun& b, const std::vector<int>& prompt, GenStats& st, con
     const bool leaves = from_live * 2 < hist.size() || hist.size() - from_live >= DROP_PARK_MIN;   // the lane holds much that the prompt does not go on from
 #if FNX_DS41
     if (hints.before_copy && (from_parked > from_live || (caching && leaves))) {
-        ReadHints then = hints;
-        then.before_copy = nullptr;
+        if (from_parked > from_live) cache_->parked[(size_t) best_parked].used = ++cache_->clock;   // (nobody who needs room meanwhile puts out the one it is to begin from)
         hints.before_copy();
+        e_.use_lane(lane_);
+        ReadHints then = hints;
+        // Where one from the cache takes the place of the lane's own, that one goes out now, by itself: the lane is empty then, and there is another call before the other one comes in
+        if (from_parked > from_live && caching && e_.history().size() >= PARK_MIN) park_live_(), e_.reset(), live_ = Conv{};
+        else then.before_copy = nullptr;
         return begin_(b, prompt, st, then);   // (from the start: the cache may hold others by now, and this lane may have gone into it)
     }
 #endif

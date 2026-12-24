@@ -146,7 +146,7 @@ through the model that many rows at a time, a layer at a time, one chunk on each
     `FNX_BATCH_TRACE=1` has a line for each such window: when it began, how long after the last one and why, and how long it took.
     Beside a single read of `_BULK_BESIDE_FROM` rows or more they go on all the time, as without.
   - A request that is let in may have a conversation copied to host memory, for room or for its lane, and its own copied back. Whoever writes has a window right before each time,
-    so they stand still for that alone: 0.14 s there for 174,701 tokens and 0.10 s back for 180,603, the longest measured, and so about 0.35 s for both with 262,144.
+    so they stand still for one copy at a time: 0.14 s there for 174,701 tokens and 0.10 s back for 180,603, the longest measured, and so about 0.2 s with 262,144.
     (Without that window the three longest stands of six agents were 209, 286 and 310 ms, 180 to 223 of them such copies.)
   - The same bits as reads one after the other, as long as no expert changes its place: none does while a read is on its way, and the CPU's part of a read does not
     depend on who else reads. `lanes_decode line=A.bin,B.bin` compares them; on eight cards they were the same in every lane, also beside one that writes. Prompts of 2,048,
@@ -155,7 +155,8 @@ through the model that many rows at a time, a layer at a time, one chunk on each
     one server differ by a few percent, more than some of the limits it is judged by.
   - The answer comes too early for the read's time: `DONE` says 0 ms, and `BDONE` has the milliseconds as one word more.
   - Where the K/V pool has no page left for the only one who writes, they wait until something has moved, a read's end at the latest. A stream that was paused for want of pages
-    comes back once no read is on its way, and until then no other request joins those that are.
+    comes back once no read is on its way, and until then no other request joins those that are. A request is refused for want of pages only where nobody writes or is being read.
+  - A request that turns out not to go in line says twice how much there is to read (`PP`), with the same numbers.
   - A request that nobody wants any more leaves the line if its read has not begun. Otherwise the read ends, as nothing stops a chunk, and its lane keeps the tokens.
 - **Tried and dropped: a read with streams of its own on the cards** (#57, closed; the code is on the branch `ds41/read-track-20261223`). With `_BULK_BESIDE` the read's kernels stand in the
   windows' stream, behind each whole pass. On streams of their own they would compute while a window waits for the CPU, was the idea. But on eight cards a stage waits for it only 2 to 9% of the

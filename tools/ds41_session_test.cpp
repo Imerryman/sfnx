@@ -1189,7 +1189,7 @@ void test_reads_in_line() {
         }
     }
 
-    // before_copy: called once before a conversation is copied, and never where none is: 0 a first prompt, 1 the next turn, 2 a turn that came back otherwise, 3 one that comes out of the cache, 4 another
+    // before_copy: called before each copy of a conversation, and never where there is none: 0 a first prompt, 1 the next turn, 2 a turn that came back otherwise, 3 one that comes out of the cache, 4 another
     // conversation in the place of a long one, 5 one out of the cache in the place of another. `then`, what whoever was let in there has left: 0 another lane the current one, 1 this lane's own conversation in
     // the cache, 2 another order in the cache, 3 a cache that holds nothing any more
     for (const int kind : {0, 1, 2, 3, 4, 5})
@@ -1205,8 +1205,9 @@ void test_reads_in_line() {
             int asked = 0;
             size_t parked = 0;
             hints.before_copy = [&] {
+                require(prompt_test.loaded.empty() && prompt_test.parked.size() == size_t(asked), "more than one copy behind a call, or one out of the cache before the lane's own has gone");
                 ++asked, others(2);
-                if (then == 1) lane[size_t(l)]->park();
+                if (then == 1 && asked == 1) lane[size_t(l)]->park(), prompt_test.parked = {};
                 if (then == 2) std::reverse(cache->parked.begin(), cache->parked.end());
                 if (then == 3) cache->parked.clear();
                 parked = prompt_test.parked.size() + prompt_test.loaded.size();
@@ -1215,7 +1216,8 @@ void test_reads_in_line() {
             GenStats st;
             const long id = lane[size_t(l)]->line_begin(last, st, hints, 2048);
             hints.before_copy = nullptr;
-            require(asked == (kind >= 3), "asked before a conversation is copied, once, and only then");
+            const bool gone = then == 1 || then == 3;   // (what was to go out, or to come in, was gone by the second time)
+            require(asked == (kind == 5 && !gone ? 2 : kind >= 3 ? 1 : 0), "asked before each copy of a conversation, and only then");
             require(asked || prompt_test.parked.empty(), "a conversation went to the cache unannounced");
             require(!asked || then || prompt_test.parked.size() + prompt_test.loaded.size() > parked, "the copy comes behind it");
             if (id) cards(id), lane[size_t(l)]->line_end(st);

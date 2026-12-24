@@ -155,7 +155,6 @@ public:
     long post(Piece p) {
         std::unique_lock<std::mutex> l(m_);
         check();
-        if (broken_) throw std::runtime_error("ds41 bulk: a read has failed before, and its buffers may still be written to: no other is made with them");
         if (p.visits.empty() || !p.visit || p.size < 1) throw std::logic_error("ds41 read line: a piece without a visit, or of no tokens");
         if (line_.size() >= most_) throw std::logic_error("ds41 read line: more than " + std::to_string(most_) + " prompts on their way");
         auto o = std::make_shared<One>();
@@ -173,7 +172,7 @@ public:
         const auto o = find(id);
         if (o->at.next || o->at.on_cards) return false;
         o->dropped = true;
-        cv_.wait(l, [&] { return failed_ || !o->looking; });   // (its rows go where the next one's will)
+        cv_.wait(l, [&] { return broken_ || !o->looking; });   // (its rows go where the next one's will)
         check();
         line_.erase(std::find(line_.begin(), line_.end(), o));
         return true;
@@ -201,7 +200,7 @@ public:
     }
     void wait(uint64_t seen, double ms) {   // until something is new since the look that said `seen`, `ms` at most
         std::unique_lock<std::mutex> l(m_);
-        told_.wait_for(l, std::chrono::duration<double, std::milli>(std::clamp(ms, 0., 1000.)), [&] { return failed_ || news_ != seen; });
+        told_.wait_for(l, std::chrono::duration<double, std::milli>(std::clamp(ms, 0., 1000.)), [&] { return broken_ || news_ != seen; });
         check();
     }
     void poke() {   // from any thread: there is something else to look at
@@ -216,8 +215,8 @@ public:
     void rows_there(long id, size_t steps) {
         std::unique_lock<std::mutex> l(m_);
         const auto o = find(id);
-        cv_.wait(l, [&] { return failed_ || o->steps >= steps; });
-        if (failed_) throw std::runtime_error("ds41 read line: another thread failed");
+        cv_.wait(l, [&] { return broken_ || o->steps >= steps; });
+        if (broken_) throw std::runtime_error("ds41 read line: another thread failed");
     }
 
 private:
@@ -230,7 +229,10 @@ private:
     };
     using Ref = std::shared_ptr<One>;
 
-    void check() const { if (failed_) std::rethrow_exception(failed_); }
+    void check() const {
+        if (failed_) std::rethrow_exception(failed_);
+        if (broken_) throw std::runtime_error("ds41 bulk: a read has failed before, and its buffers may still be written to: no other is made with them");
+    }
     Ref find(long id) const {
         for (const auto& o : line_)
             if (o->id == id) return o;
@@ -240,9 +242,9 @@ private:
         try {
             f();
         } catch (...) {
-            broken_ = true;   // (before anything that takes a lock or memory)
             {
-                std::lock_guard<std::mutex> l(m_);
+                std::lock_guard<std::mutex> l(m_);   // (the flag and what failed at once: whoever is about to begin something here asks for the flag under this lock)
+                broken_ = true;
                 if (!failed_) failed_ = std::current_exception();
             }
             cv_.notify_all(), told_.notify_all();
@@ -255,10 +257,10 @@ private:
             cv_.wait(l, [&] {
                 for (const auto& x : line_)
                     if (!o && !x->dropped && x->steps < x->piece.rows.size()) o = x;
-                return stop_ || failed_ || o;
+                return stop_ || broken_ || o;
             });
             // (where the line ends, a visit that has begun may still wait for its rows)
-            if (failed_ || (stop_ && (!o || !(o->at.on_cards || o->at.next)))) return;
+            if (broken_ || (stop_ && (!o || !(o->at.on_cards || o->at.next)))) return;
             o->looking = true;
             l.unlock();
             o->piece.rows[o->steps]();
@@ -279,9 +281,9 @@ private:
                     if (!x->dropped) all.push_back(x->at), who.push_back(x);
                 const int i = next_visit(all, stage, together_);
                 o = i < 0 ? nullptr : who[size_t(i)];
-                return stop_ || failed_ || o;
+                return stop_ || broken_ || o;
             });
-            if (stop_ || failed_) return;
+            if (stop_ || broken_) return;
             o->at.on_cards = true, ++news_;
             const size_t n = o->at.next;
             l.unlock();
@@ -302,7 +304,7 @@ private:
     long ids_ = 0;
     uint64_t news_ = 0;
     bool stop_ = false;
-    std::exception_ptr failed_;
+    std::exception_ptr failed_;           // what failed first, for whoever has the line. That something has is broken_'s to say
     std::vector<std::thread> threads_;
 };
 
