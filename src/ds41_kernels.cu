@@ -495,7 +495,8 @@ struct RouteArgs {
     const unsigned* err;   // Publish::err
 };
 
-__device__ __forceinline__ bool in_vram(const int* slot_of, int e) { return !slot_of || slot_of[e] >= 0; }
+__device__ __forceinline__ bool in_vram(const int* slot_of, int e) { return !slot_of || slot_of[e] != SLOT_CPU; }          // of some card of the stage: no work for the CPU
+__device__ __forceinline__ bool has_part(const int* slot_of, int e) { return !slot_of || (slot_of[e] >= 0 || slot_of[e] == SLOT_STORE); }   // of this one
 __device__ __forceinline__ float sqrt_softplus(float l) { return __fsqrt_rn(l > 20.0f ? l : log1pf(expf(l))); }
 
 // a row's K best experts by sqrt(softplus(logit)) + bias, a warp's work: their ids, the first term (their weight) and the sum
@@ -649,7 +650,7 @@ __device__ void route_block(const RouteArgs& a) {
     steps<SMALL>(tid, T, RT_THREADS, [&](int t) {
         unsigned m = 0;
         for (int k = 0; k < TK; ++k)
-            if (in_vram(a.slot_of, ex[t * TK + k])) m |= 1u << k;
+            if (has_part(a.slot_of, ex[t * TK + k])) m |= 1u << k;
         a.gmask[t] = m;
     });
     if (tid == 0) {
@@ -826,7 +827,7 @@ __global__ void __launch_bounds__(RT_THREADS) k_hint(HintArgs a) {
         int ids[TOPK + 1];
         float sv[TOPK + 1], vv[TOPK + 1];
         route_top<NEXP, TOPK + 1>(a.logits + (size_t) t * NEXP, a.bias, lane, ids, sv, vv);
-        if (lane < TOPK && a.slot_of[ids[lane]] < 0) atomicAdd(&sure[ids[lane]], vv[lane] - vv[TOPK] + 1e-6f);
+        if (lane < TOPK && a.slot_of[ids[lane]] == SLOT_CPU) atomicAdd(&sure[ids[lane]], vv[lane] - vv[TOPK] + 1e-6f);
     }
     __syncthreads();
     if (warp == 0) {

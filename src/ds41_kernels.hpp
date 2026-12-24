@@ -137,11 +137,13 @@ void engram_ahead(const EngramTask* tasks, int n, int lo, int l, int T, cudaStre
 // head (layer, nrows T, nent), the entries (expert, rows, weights), a system fence and a release store of req.seq.
 // With none nothing is published: the wait and its self-answer are WP6's (ncpu says which). One launch: the logits by
 // the grid, the routing by its last block; counter: one word, zeroed once, left at zero.
+// slot_of's values that are no slot: the CPU's; and FNX_DS41_STORE's (ds41_store.cuh), a job on every card of the stage, with the slices on others or on this one. The pick's bit in gmask is set where its part is
+constexpr int SLOT_CPU = -1, SLOT_ELSEWHERE = -2, SLOT_STORE = -3;
 struct RouteW {
     const float* W = nullptr;       // [NEXP][N]: ffn_gate_inp
     const float* bias = nullptr;    // [NEXP]: exp_probs_b
     float scale = 1.5f;             // expert_weights_scale
-    const int* slot_of = nullptr;   // [NEXP]: this layer's VRAM slots (ExpertCache::slot_of + layer * NEXP); null: all in VRAM
+    const int* slot_of = nullptr;   // [NEXP]: this layer's VRAM slots (ExpertCache::slot_of + layer * NEXP), or one of the three above; null: all in VRAM
     const uint16_t* W16 = nullptr;  // W's values by their high halves, when that is all of them (narrow_router): read in W's place, the same bits
     bool once = false;              // with W16 and RouteOut::soft: loads that leave the L2 first (ds41_weights.cuh, FNX_DS41_WEIGHTS_ONCE; once below, too)
 };

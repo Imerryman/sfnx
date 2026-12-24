@@ -582,6 +582,7 @@ PoolDirect pool_direct(Runtime& rt) {
     auto& t = *rt.cpu_tier;
     return {t.arena.get(), t.pool->max_batches(), t.pool->max_rows(), t.pinned};
 }
+void adapt_leave(Runtime& rt, int l, int e, bool alone) { if (rt.cpu_tier && rt.cpu_tier->residency) rt.cpu_tier->residency->leave(l, e, alone); }
 bool pool_has(Runtime& rt, int l, int e) { return rt.cpu_tier->in_vram[size_t(l) * NEXP + size_t(e)].load(std::memory_order_relaxed) != 0; }
 void pool_run(Runtime& rt, const cpu::Batch* b, int n) {
     std::vector<uint32_t> masks(size_t(n), 0u);

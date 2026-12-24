@@ -291,6 +291,9 @@ void layer_experts(CardBuf& b,int l,int T,bool combine=true){   // combine: else
     if(b.runtime->mx_split)ds41::experts_split(gu,dn,b.ffs,b.jobs,b.njobs,T*TOPK,T*TOPK,b.tq,b.td,b.topw,p.clamp_exp[l],b.gu,b.ehq,b.part,N,T,b.st,b.win.has(ds41::WIN_SUM_HALVES),b.win.has(ds41::WIN_WEIGHTS_ONCE));
     else{ds41::experts_gu(gu,b.ffs,b.jobs,b.njobs,T*TOPK,b.xq,b.topw,p.clamp_exp[l],b.gu,b.ehq,T,b.st,b.runtime->routed_tile);
         ds41::experts_down(dn,b.ffs,b.jobs,b.njobs,T*TOPK,b.ehq,b.part,N,T,b.st,b.runtime->routed_tile);}
+    if(b.store.gu&&b.store.layers[size_t(l)])   // the same jobs: each of them has its slices in one of the two tables, or on other cards
+        ds41::experts_split({nullptr,0,b.store.gu+l*NEXP},{nullptr,0,b.store.dn+l*NEXP},b.store.ffs,b.jobs,b.njobs,T*TOPK,T*TOPK,b.tq,b.td,b.topw,p.clamp_exp[l],b.store.f32,b.store.h,b.part,N,T,b.st,
+                            b.win.has(ds41::WIN_SUM_HALVES),b.win.has(ds41::WIN_WEIGHTS_ONCE));
     ck(cudaStreamWaitEvent(b.st,b.join,0),"ds41 shared join");
     if(combine)ds41::moe_combine(b.part,N,b.gmask,b.shout,N,b.bo,N,T,b.st);
 }

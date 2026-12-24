@@ -13,6 +13,7 @@
 #include "ds41_route_report.hpp"
 #include "quant_host.hpp"
 #include "pipe.cuh"
+#include "ds41_store.cuh"
 #include <algorithm>
 #include <climits>
 #include <cmath>
@@ -115,8 +116,12 @@ Engine::Engine(Model& m,int max_ctx,int lanes):m_(m),max_ctx_(max_ctx){
         if(bulk_)bulk_->busy=busy_.get();
         busy_start();
     }
+    const auto spare=env_int("FNX_DS41_STORE",0);
+    if(spare&&(spare<256||spare>16384))throw std::runtime_error("FNX_DS41_STORE: 0, or 256 to 16384 MiB that stay free on a card");
+    const auto store=spare?store_plan(cb_,*m.ds41_rt,size_t(spare)<<20):std::vector<StoreStage>{};
     if(staged())stage_capture_rows();
     for(auto* b:cb_){ck(cudaSetDevice(b->dev),"ds41 device");ck(cudaDeviceSynchronize(),"ds41 init sync");}
+    if(spare)store_fill(cb_,*m.ds41_rt,m.g,store,size_t(spare)<<20);
 }
 // Where a lab has the tags begin again (FNX_DS41_RING_TAGS): is an old turn left in anything that this card's kernels are given? Asked of those, not of the list that was cleared
 static void turns_gone(const CardBuf& b){

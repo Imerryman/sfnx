@@ -33,6 +33,7 @@ struct PoolDirect {
 };
 PoolDirect pool_direct(Runtime&);
 bool pool_has(Runtime&, int layer, int expert);              // in VRAM
+void adapt_leave(Runtime&, int layer, int expert, bool alone);  // the exchange of experts passes it over (Residency::leave), where there is one
 void pool_run(Runtime&, const cpu::Batch*, int n);           // when the windows' requests leave the pool free
 BusyCounts pool_busy(Runtime&);                              // so far; no window in flight
 void pool_tick(Runtime&);

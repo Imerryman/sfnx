@@ -101,6 +101,7 @@ public:
     // arena that holds every cold expert and the backed residents.
     Residency(LoadPlan&, std::vector<LoadedCard>&, const cpu::NumaArena&, CardCopies&, const Options&);
     ~Residency();
+    void leave(int layer, int expert, bool alone) { held_[size_t(layer) * NEXP + size_t(expert)] = char(alone); }   // no swap takes it while that is so (FNX_DS41_STORE's: they stay where they are)
     Residency(const Residency&) = delete;
     Residency& operator=(const Residency&) = delete;
 
@@ -145,7 +146,7 @@ private:
     std::list<Swap> swaps_;
     std::vector<std::vector<int>> free_slots_;   // by stage
     std::vector<float> heat_;                    // [NL * NEXP]
-    std::vector<char> held_;                     // [NL * NEXP]: in a swap under way
+    std::vector<char> held_;                     // [NL * NEXP]: in a swap under way, or not to be touched (leave)
     std::vector<Flip> flips_;
     std::set<std::pair<int, int>> moved_;
     Stats stats_;

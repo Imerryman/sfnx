@@ -836,6 +836,49 @@ void test_flagged(Rng& g, const RouterW& rw) {
             }
 }
 
+// FNX_DS41_STORE's experts in a window's router: a job on every card of the stage and no work for the CPU, like one that has a slot; the pick's bit in gmask only on a card that has the slices
+void test_store_route(Rng& g, const RouterW& rw) {
+    for (const int T : {1, 6, 16})
+        for (const int form : {0, 1, 2, 3}) {
+            std::vector<int> slot(NEXP), here, elsewhere;
+            std::vector<char> extra(NEXP);
+            for (int e = 0; e < NEXP; ++e) { const float u = g.uni(0, 1); slot[e] = u < .3f ? K::SLOT_CPU : e, extra[e] = u > .6f; }
+            here = elsewhere = slot;
+            for (int e = 0; e < NEXP; ++e) if (extra[e]) here[e] = K::SLOT_STORE, elsewhere[e] = K::SLOT_ELSEWHERE;
+            std::vector<float> x((size_t) T * N);
+            for (float& v : x) v = g.normal();
+            RouteRun o[3];
+            Mailbox ma(64), mb(64), mc(64);
+            Mailbox* box[3] = {&ma, &mb, &mc};
+            const std::vector<int>* slots[3] = {&slot, &here, &elsewhere};
+            for (int i = 0; i < 3; ++i) o[i] = route_run(rw, x, T, slots[i], box[i], 5u, 9, 4, nullptr, form & 1, form & 2);
+            int picks = 0;
+            for (int i = 1; i < 3; ++i) {
+                const std::string what = "T=" + std::to_string(T) + (form & 1 ? ", BF16" : "") + (form & 2 ? ", compact" : "") + (i == 1 ? ", the store's experts here" : ", the store's experts elsewhere");
+                bool jobs = o[i].njobs == o[0].njobs && o[i].ncpu == o[0].ncpu;
+                for (int j = 0; jobs && j < o[0].njobs; ++j) {
+                    const fnx::Job &a = o[0].jobs[(size_t) j], &b = o[i].jobs[(size_t) j];
+                    jobs = a.w == b.w && a.n == b.n;
+                    for (int k = 0; jobs && k < a.n; ++k) jobs = a.y[k] == b.y[k] && a.out[k] == b.out[k];
+                }
+                check(jobs && o[i].topi == o[0].topi && o[i].topw == o[0].topw, what + ": other picks or jobs than with slots");
+                check(!std::memcmp(box[i]->base, box[0]->base, box[0]->L.bytes()), what + ": another request to the CPU");
+                bool mask = true;
+                for (int t = 0; t < T; ++t) {
+                    unsigned want = o[0].gmask[(size_t) t];
+                    for (int k = 0; k < TOPK; ++k)
+                        if (extra[(size_t) o[0].topi[(size_t) t * TOPK + k]]) {
+                            ++picks;
+                            if (i == 2) want &= ~(1u << k);
+                        }
+                    mask = mask && o[i].gmask[(size_t) t] == want;
+                }
+                check(mask, what + ": the picks that have their parts on this card");
+            }
+            check(picks > 0, "T=" + std::to_string(T) + ": no pick of the store's");
+        }
+}
+
 void test_request_order(Rng& g, const RouterW& rw) {
     using namespace fnx::cpu;
     constexpr int CALL = 7, LAYER = 3, MANY = 20000, ONE = 400;
@@ -926,6 +969,7 @@ void test_route(Rng& g) {
     }
     test_hint(g, rw);
     test_flagged(g, half);
+    test_store_route(g, half);
     Mailbox mb(64);
     for (int T : ROWS) {
         std::vector<float> x((size_t) T * N);

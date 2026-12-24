@@ -50,7 +50,7 @@ __global__ void record_routes(const int* picks, const int* slots, unsigned* heat
     for (int i = 0; i < rows * K; ++i) {
         const int e = picks[i];
         if (track_heat) atomicAdd(heat + e, 1u);
-        cold += slots[e] < 0;
+        cold += slots[e] == ds41::SLOT_CPU;
     }
     atomicAdd(stats + tier::S_CALLS, 1ull);
     atomicAdd(stats + tier::S_PICKS, (unsigned long long) rows * K);
@@ -102,6 +102,12 @@ struct CardBuf {
     ds41::StageShare share;   // FNX_DS41_SHARE
     ds41_attn::PickShare picks;   // FNX_DS41_SCORE_SHARE
     float* soft=nullptr;   // FNX_DS41_SMALL_CODE: RouteOut::soft
+    struct {   // FNX_DS41_STORE: more experts here, in slices of their own (ds41_store.cuh)
+        const char **gu=nullptr,**dn=nullptr;   // [NL * NEXP]: null where there is none
+        int ffs=0;
+        float* f32=nullptr;void* h=nullptr;     // their launches' room
+        std::vector<char> layers;               // which have one: a launch
+    } store;
     uint16_t* router16=nullptr;   // FNX_DS41_ROUTER16: the stage's routers as BF16, NEXP * N a layer
     std::vector<ds41::EngramTask> engram;   // FNX_DS41_ENGRAM_SHARE: the projections this stage's cards make together
     DsLane* current=nullptr; DsLane active;
