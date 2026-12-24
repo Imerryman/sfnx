@@ -147,7 +147,7 @@ struct CardBuf {
 inline const ds41::DeviceTensor& weight(CardBuf& b,const std::string& name){auto i=b.weights.find(name);if(i==b.weights.end())throw std::runtime_error("ds41: missing device tensor "+name);return *i->second;}
 inline const float* fweight(CardBuf& b,const std::string& name){const auto& w=weight(b,name);if(w.type!=T_F32)throw std::runtime_error("ds41: expected F32 "+name);return (const float*)w.p;}
 inline Q8S qweight(const ds41::DeviceTensor& w){if(w.type!=T_Q8_0)throw std::runtime_error("ds41: expected Q8_0 "+w.slice.name);return {(int8_t*)w.q,(uint16_t*)w.d};}
-inline ds41::HcMix mixw(CardBuf& b,const std::string& base,const char* kind){std::string n=base+"hc_"+kind;return {fweight(b,n+"_fn.weight"),fweight(b,n+"_scale.weight"),fweight(b,n+"_base.weight")};}
+inline ds41::HcMix mixw(CardBuf& b,const std::string& base,const char* kind){std::string n=base+"hc_"+kind;return {fweight(b,n+"_fn.weight"),fweight(b,n+"_scale.weight"),fweight(b,n+"_base.weight"),b.win.has(ds41::WIN_WEIGHTS_ONCE)};}
 constexpr int ROW_W=N,LANE_ROW_COLS=3,HIST_JOBS=0;
 // HC streams + lagged pre[4] + candidate blocks + latest picks + packed source-20 row/key, padded.
 constexpr int PIPE_ROW_BYTES=D*4+16+2048*4+512*4+368;

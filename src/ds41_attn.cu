@@ -575,6 +575,7 @@ void init() {
     ck(cudaFuncSetAttribute(k_attn_tiles<false>, cudaFuncAttributeMaxDynamicSharedMemorySize, int(BA_SMEM)));
     ck(cudaFuncSetAttribute(k_attn_tiles<true>, cudaFuncAttributeMaxDynamicSharedMemorySize, int(BA_SMEM)));
     ck(cudaFuncSetAttribute((k_attn_tiles<true, true>), cudaFuncAttributeMaxDynamicSharedMemorySize, int(BA_SMEM)));
+    ck(cudaFuncSetAttribute((k_attn_tiles<true, true, true>), cudaFuncAttributeMaxDynamicSharedMemorySize, int(BA_SMEM)));
     initialized[d].store(true, std::memory_order_release);
 }
 void linear(const float* x, const float* w, float* y, int in, int out, int T, cudaStream_t s) {
@@ -801,18 +802,21 @@ void candidate_expand_wide(const int* blocks, const Row* r, int* ids, int* n, in
     k_expand_wide<<<dim3(16, T), 256, 0, s>>>(blocks, r, ids, n);
     launched();
 }
-void attention_rows(float* q, const float* sink, const Row* r, int slots, int ratio, const int* sel, float* part, int8_t* tq, float* td, int groups, int T, cudaStream_t s) {
+void attention_rows(float* q, const float* sink, const Row* r, int slots, int ratio, const int* sel, float* part, int8_t* tq, float* td, int groups, int T, cudaStream_t s, bool lean) {
     shape(T);
     groups_ok(groups);
     ready();
     need(slots >= 256 && ratio >= 0 && ratio <= 2 && (!ratio || sel) && q && sink && r && part && tq && td, "ds41 attention_rows storage/ratio");
     const int w = af_window(0), splits = w + (ratio ? AF_PICKS : 0), heads = groups * 8;
-    if (heads % BA_HEADS == 0) k_attn_tiles<true, true><<<dim3(T, heads / BA_HEADS, splits), BA_THREADS, BA_SMEM, s>>>(q, r, slots, ratio, sel, nullptr, part, heads, w);
+    const dim3 blocks(T, heads / BA_HEADS, splits);
+    if (heads % BA_HEADS == 0 && lean) k_attn_tiles<true, true, true><<<blocks, BA_THREADS, BA_SMEM, s>>>(q, r, slots, ratio, sel, nullptr, part, heads, w);
+    else if (heads % BA_HEADS == 0) k_attn_tiles<true, true><<<blocks, BA_THREADS, BA_SMEM, s>>>(q, r, slots, ratio, sel, nullptr, part, heads, w);
     else {   // an odd group of eight heads: the tiles take sixteen
         rope(q, r, HD, heads, T, ratio != 0, false, s);
         k_attn_fast<<<dim3(T, groups, splits), AF_THREADS, 0, s>>>(q, r, slots, ratio, sel, part, heads, 0, w);
     }
-    k_attn_out<<<dim3(T, heads), HD, 0, s>>>(part, sink, r, heads, splits, ratio != 0, tq, td);
+    if (lean) k_attn_out<true><<<dim3(T, heads), HD, 0, s>>>(part, sink, r, heads, splits, ratio != 0, tq, td);
+    else k_attn_out<false><<<dim3(T, heads), HD, 0, s>>>(part, sink, r, heads, splits, ratio != 0, tq, td);
     launched();
 }
 void output_input(float* out, const Row* r, int groups, int T, bool yarn, cudaStream_t s) {

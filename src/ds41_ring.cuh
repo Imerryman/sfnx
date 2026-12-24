@@ -30,6 +30,8 @@ struct StageRing {
     int pitch = MAXT;
     int mode = RING_ORDERED;
     unsigned long long *peer_in[RING_PEERS] = {}, *peer_ag[RING_PEERS] = {};   // RING_DIRECT, RING_PAIRS: every card's, this one's too
+    Turns turns;          // RING_PAIRS with apart: [2][TURN_PEERS] words, by the parity of the call
+    bool apart = false;   // the witness in a block of its own
 };
 inline size_t ring_in_words(int count, int pitch = MAXT) { return size_t(2) * (count - 1) * pitch * ((N + count - 1) / count); }
 inline size_t ring_ag_words(int pitch = MAXT) { return size_t(2) * pitch * N; }
@@ -147,13 +149,14 @@ static __global__ void pairs(StageRing r, float* x, int T, int call) {
     constexpr int WORDS = N / 2, LEN = WORDS / COUNT, STEPS = COUNT - 1;
     static_assert(N % (2 * COUNT) == 0, "a chunk is whole words");
     const size_t in0 = size_t(call & 1) * STEPS * r.pitch * LEN, ag0 = size_t(call & 1) * r.pitch * WORDS;
-    const int tid = blockIdx.x * blockDim.x + threadIdx.x, nt = gridDim.x * blockDim.x, lo = r.card * LEN;
+    const int data = gridDim.x - r.apart, tid = blockIdx.x * blockDim.x + threadIdx.x, nt = data * blockDim.x, lo = r.card * LEN;
     float2* v = reinterpret_cast<float2*>(x);
     Patience patience(r.err);
+    if ((int) blockIdx.x == data) return witness_apart(r.turns, r.card, COUNT, call & 1, call, patience);
     for (int e = tid; e < STEPS * T * LEN; e += nt) {   // my part of the others' chunks
         const int row = e / LEN, j = e - row * LEN, s = row / T, t = row - s * T, c = (r.card + STEPS - s) % COUNT;
         const float2 mine = v[size_t(t) * WORDS + c * LEN + j];
-        put_pair<AT_SUM>(r.peer_in[c] + in0 + (size_t(s) * r.pitch + t) * LEN + j, mine.x, mine.y, r.err, !t && !j);   // (the first word of each part is the witness, ds41_words.cuh)
+        put_pair<AT_SUM>(r.peer_in[c] + in0 + (size_t(s) * r.pitch + t) * LEN + j, mine.x, mine.y, r.err, !r.apart && !t && !j);   // (the first word of each part is the witness, ds41_words.cuh)
     }
     for (int e = tid; e < T * LEN; e += nt) {   // my chunk, for everybody
         const int t = e / LEN, j = e - t * LEN;
@@ -161,7 +164,7 @@ static __global__ void pairs(StageRing r, float* x, int T, int call) {
         float2 sum = v[at];
 #pragma unroll
         for (int s = 0; s < STEPS; ++s) {
-            const float2 other = take_pair<AT_SUM>(r.in + in0 + (size_t(s) * r.pitch + t) * LEN + j, patience, !t && !j);
+            const float2 other = take_pair<AT_SUM>(r.in + in0 + (size_t(s) * r.pitch + t) * LEN + j, patience, !r.apart && !t && !j);
             sum.x += other.x, sum.y += other.y;
         }
         v[at] = sum;
@@ -188,9 +191,11 @@ inline void stage_sum(const StageRing& r, float* x, int T, const unsigned* tag, 
             if (!r.peer_in[c] || !r.peer_ag[c]) throw std::runtime_error("ds41 stage ring: a peer's buffers missing");
         if (r.mode == RING_DIRECT) ring_detail::direct<<<40,256,0,st>>>(r, x, T, tag, call);
         else {
-            const int blocks = std::min(40, T * (N / 2) / 256);
-            if (r.count == 2) ring_detail::pairs<2><<<blocks,256,0,st>>>(r, x, T, call);
-            else ring_detail::pairs<4><<<blocks,256,0,st>>>(r, x, T, call);
+            const int blocks = std::min(40, T * (N / 2) / 256) + r.apart;
+            StageRing q = r;
+            q.turns.tag = tag;
+            if (r.count == 2) ring_detail::pairs<2><<<blocks,256,0,st>>>(q, x, T, call);
+            else ring_detail::pairs<4><<<blocks,256,0,st>>>(q, x, T, call);
         }
     } else if (r.mode == RING_VOLATILE) ring_detail::sum<false><<<40,256,0,st>>>(r, x, T, tag, call);
     else ring_detail::sum<true><<<40,256,0,st>>>(r, x, T, tag, call);

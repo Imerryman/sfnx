@@ -1,6 +1,6 @@
 // The settings that cut the card time of a decode window (docs/ds41-window.md), read in one place as an Engine is made and kept by its cards (CardBuf::win): a later
-// change of the environment touches no Engine that is there. FNX_DS41_WINDOW_FAST=1 turns all of them on, as they are to be served. Each has a switch of its own beside it,
-// to take it back out (0, the ring's 1) or to try it alone.
+// change of the environment touches no Engine that is there. FNX_DS41_WINDOW_FAST=1 turns the first eight on (WIN_ALL), as they are to be served. Each has a switch of its own beside
+// it, to take it back out (0, the ring's 1) or to try it alone. The six behind them (WIN_MORE) go with all eight, and are off unless their own switches say otherwise.
 //
 // They meet in the same kernels and launches, so only sets that have run together on the cards are let in, with today's tokens and scores: WINDOW_TRIED.
 // FNX_DS41_WINDOW_FAST=2 is the lab's: it turns nothing on and takes any set that can work, and the server refuses it.
@@ -17,7 +17,8 @@
 
 namespace fnx::ds41 {
 enum WindowBit : unsigned {
-    WIN_RING = 1, WIN_ROUTER16 = 2, WIN_SMALL_CODE = 4, WIN_MERGE = 8, WIN_ENGRAM_SHARE = 16, WIN_SHARE = 32, WIN_SCORE_SHARE = 64, WIN_SUM_HALVES = 128, WIN_ALL = 255
+    WIN_RING = 1, WIN_ROUTER16 = 2, WIN_SMALL_CODE = 4, WIN_MERGE = 8, WIN_ENGRAM_SHARE = 16, WIN_SHARE = 32, WIN_SCORE_SHARE = 64, WIN_SUM_HALVES = 128, WIN_ALL = 255,
+    WIN_WITNESS_APART = 256, WIN_SHARED_PLANES = 512, WIN_LOADS_FIRST = 1024, WIN_WEIGHTS_ONCE = 2048, WIN_SHARE_ONE = 4096, WIN_LEAN_ATTENTION = 8192, WIN_MORE = 16128
 };
 struct WindowSwitch { unsigned bit; const char* name; unsigned needs; };
 constexpr WindowSwitch WINDOW_SWITCHES[] = {
@@ -29,12 +30,19 @@ constexpr WindowSwitch WINDOW_SWITCHES[] = {
     {WIN_SHARE, "FNX_DS41_SHARE", WIN_RING | WIN_MERGE | WIN_ROUTER16},
     {WIN_SCORE_SHARE, "FNX_DS41_SCORE_SHARE", WIN_MERGE},
     {WIN_SUM_HALVES, "FNX_DS41_SUM_HALVES", 0},
+    {WIN_WITNESS_APART, "FNX_DS41_WITNESS_APART", WIN_RING},       // the word that a launch releases and acquires in a block of its own (ds41_words.cuh)
+    {WIN_SHARED_PLANES, "FNX_DS41_SHARED_PLANES", WIN_SUM_HALVES},  // the shared expert over split rows, a step's loads before its sums (ds41_mxs.cuh)
+    {WIN_LOADS_FIRST, "FNX_DS41_LOADS_FIRST", WIN_SUM_HALVES},      // the projections the same way (ds41_dense.cuh)
+    {WIN_WEIGHTS_ONCE, "FNX_DS41_WEIGHTS_ONCE", WIN_ROUTER16 | WIN_SMALL_CODE | WIN_LOADS_FIRST | WIN_SHARED_PLANES},   // weights leave the L2 first (ds41_weights.cuh)
+    {WIN_SHARE_ONE, "FNX_DS41_SHARE_ONE", WIN_SHARE},               // one program for a layer's two boundaries (ds41_share.cuh)
+    {WIN_LEAN_ATTENTION, "FNX_DS41_LEAN_ATTENTION", WIN_MERGE},     // the attention's tiles in less code, its inputs all at once (ds41_attn_mma.cuh)
 };
 constexpr const char* WINDOW_FAST = "FNX_DS41_WINDOW_FAST";
 constexpr unsigned WINDOW_TRIED[] = {   // one by one on top of what each needs, on six cards and on eight; all, on both; all but one with what stands on it, on six (2026-12-23 and 24)
     0, WIN_RING, WIN_ROUTER16, WIN_SMALL_CODE, WIN_MERGE, WIN_ENGRAM_SHARE, WIN_SUM_HALVES, WIN_RING | WIN_MERGE | WIN_ROUTER16, WIN_RING | WIN_MERGE | WIN_ROUTER16 | WIN_SHARE, WIN_MERGE | WIN_SCORE_SHARE,
     WIN_ALL, WIN_ALL ^ WIN_SMALL_CODE, WIN_ALL ^ WIN_ENGRAM_SHARE, WIN_ALL ^ WIN_SHARE, WIN_ALL ^ WIN_SCORE_SHARE, WIN_ALL ^ WIN_SUM_HALVES, WIN_ALL ^ (WIN_RING | WIN_SHARE),
     WIN_ALL ^ (WIN_ROUTER16 | WIN_SHARE), WIN_ALL ^ (WIN_MERGE | WIN_SHARE | WIN_SCORE_SHARE),
+    WIN_ALL | WIN_MORE,   // eight cards, 2026-12-24
 };
 struct WindowOption {
     unsigned on = 0;
@@ -85,7 +93,7 @@ inline WindowOption window_option() {
     o.lab = fast == 2;
     for (const auto& w : WINDOW_SWITCHES) {
         const bool ring = w.bit == WIN_RING;
-        const long long most = ring ? 3 : 1, v = env_int(w.name, fast == 1 ? most : 0);
+        const long long most = ring ? 3 : 1, v = env_int(w.name, fast == 1 && (w.bit & WIN_ALL) ? most : 0);
         if (v < 0 || v > most) throw std::runtime_error(std::string(w.name) + (ring ? ": 0 to 3" : ": 0 or 1"));
         if (v == most) o.on |= w.bit;
         if (ring) o.ring = int(v);

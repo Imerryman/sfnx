@@ -107,6 +107,13 @@ __device__ __forceinline__ void take_turns(const Turns& t, int card, int count, 
         } while (look<AT_TURN, true>(t.in + c, true) != turn_of(t, use));
     __syncthreads();
 }
+// A launch's witness (2. above) in a block of its own (FNX_DS41_WITNESS_APART): released and acquired beside the data's words, not before the first of them. which: the kind of launch, each
+// with words of its own, so that none is written over while it is still looked for (between two of a kind lies another whose data the other card sends only when it is through with the first)
+__device__ __forceinline__ void witness_apart(Turns t, int card, int count, int which, int use, Patience& patience) {
+    t.in += which * TURN_PEERS;
+    for (int c = 0; c < count; ++c) t.peer[c] += which * TURN_PEERS;
+    put_turns(t, card, count, use), take_turns(t, card, count, use, patience);
+}
 // two fp32 values a word
 template <Site AT = PLAIN>
 __device__ __forceinline__ void put_pair(unsigned long long* p, float a, float b, unsigned* err, bool witness = false) {

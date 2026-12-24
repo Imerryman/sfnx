@@ -686,7 +686,7 @@ RouteRun route_run(const RouterW& rw, const std::vector<float>& x, int T, const 
         Dev<unsigned> lost(1);
         K::narrow_router(W.p, rw.W.size(), W16.p, lost.p, 0);
         if (lost.get()[0]) throw std::runtime_error("route_run: weights that are not BF16");
-        w.W16 = W16.p, w.W = nullptr;
+        w.W16 = W16.p, w.W = nullptr, w.once = compact && T % 2;   // (RouteW::once, at odd numbers of rows)
     }
     K::RouteOut o{L.p, TI.p, TW.p, J.p, NJ.p, GM.p, NC.p, CT.p};
     Dev<float> soft(compact ? L.n : 0);

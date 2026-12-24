@@ -3,6 +3,7 @@
 // weights a layer reads pass the rest out of the L2: alone in a loop a kernel finds its code there, in a window it may not. Prints, checks nothing.
 #include "../src/ds41_attn.hpp"
 #include "../src/ds41_kernels.hpp"
+#include "../src/ds41_weights.cuh"
 #include <cstdio>
 #include <cstring>
 #include <functional>
@@ -65,6 +66,15 @@ __global__ void k_reads(const float* p, int n, float* out) {
     float s = 0.f;
     for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += gridDim.x * blockDim.x) s += p[i];
     if (s == 12345.f) *out = s;
+}
+// the same 16 bytes at a time, as the weights are read, and as lines that the L2 may give up first (ds41_weights.cuh, FNX_DS41_WEIGHTS_ONCE)
+__global__ void k_reads16(const float* p, int n, float* out, bool once) {
+    int s = 0;
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n / 4; i += gridDim.x * blockDim.x) {
+        const int4 v = ds41::weight16<int4>(p + size_t(4) * i, once);
+        s += v.x ^ v.y ^ v.z ^ v.w;
+    }
+    if (s == 0x7fffff01) *out = 1.f;
 }
 // the SM a block runs on
 __global__ void k_where(int* out) {
@@ -151,10 +161,14 @@ void run() {
         const double alone2 = graph_us(st, 12, [&] { for (int l = 0; l < LAYERS; ++l) compact(); }) / LAYERS;
         const double all2 = graph_us(st, 12, [&] { for (int l = 0; l < LAYERS; ++l) { for (int i = 0; i < 4; ++i) steps[i].second(); compact(); } }) / LAYERS;
         // how much code may pass before the next launch of a boundary finds its own gone: at once at some length, or little by little
-        for (const bool reads : {false, true}) {
+        for (const int reads : {0, 1, 2, 3}) {
             line.clear();
             const auto behind_code = [&](auto filler) {
-                const auto between = [&] { filler(); if (reads) k_reads<<<640, 256, 0, st>>>(W.p, NEXP * N, logits.p); };
+                const auto between = [&] {
+                    filler();
+                    if (reads == 1) k_reads<<<640, 256, 0, st>>>(W.p, NEXP * N, logits.p);
+                    if (reads == 2 || reads == 3) k_reads16<<<640, 256, 0, st>>>(W.p, NEXP * N, logits.p, reads == 3);
+                };
                 const double both = graph_us(st, 12, [&] { for (int l = 0; l < LAYERS; ++l) steps[0].second(), between(); }), only = graph_us(st, 12, [&] { for (int l = 0; l < LAYERS; ++l) between(); });
                 char t[40];
                 std::snprintf(t, sizeof t, " %.1f", (both - only) / LAYERS);
@@ -163,7 +177,7 @@ void run() {
             behind_code([&] { k_filler<1><<<160, 32, 0, st>>>(1.0001f, .001f, logits.p); }), behind_code([&] { k_filler<16><<<160, 32, 0, st>>>(1.0001f, .001f, logits.p); });
             behind_code([&] { k_filler<32><<<160, 32, 0, st>>>(1.0001f, .001f, logits.p); }), behind_code([&] { k_filler<64><<<160, 32, 0, st>>>(1.0001f, .001f, logits.p); });
             behind_code([&] { k_filler<96><<<160, 32, 0, st>>>(1.0001f, .001f, logits.p); }), behind_code([&] { k_filler<128><<<160, 32, 0, st>>>(1.0001f, .001f, logits.p); });
-            std::printf("  T=%d, the compact boundary behind 1, 16, 32, 64, 96 and 128 KB of other code%s, us:%s\n", T, reads ? " and 7.9 MB of reads" : "", line.c_str());
+            std::printf("  T=%d, the compact boundary behind 1, 16, 32, 64, 96 and 128 KB of other code%s, us:%s\n", T, reads == 0 ? "" : reads == 1 ? " and 7.9 MB of reads" : reads == 2 ? " and 7.9 MB of 16-byte reads" : " and 7.9 MB of them read once (.cs)", line.c_str());
         }
         // the same code in six blocks only: on the SMs that the boundary's own first blocks run on, one of which makes the mixing numbers, or on others
         {

@@ -138,5 +138,5 @@ void candidate_scores_share(const float* scores, const Row*, float* bs, int* n, 
 void top_share(const float* scores, const int* ids, const int* n, int stride, int k, int* out, int T, const PickShare&, int set, int use, bool blocks, cudaStream_t);   // blocks: the list is of blocks of eight
 // attention of queries as projected, by the tensor cores where a card has whole sixteens of heads, then output_input and the split rows of its output:
 // rope, attention, output_input, ds41::quantize_rows. q may be turned in place
-void attention_rows(float* q, const float* sinks, const Row*, int ring_slots, int ratio, const int* selected, float* part, int8_t* tq, float* td, int groups, int T, cudaStream_t);
+void attention_rows(float* q, const float* sinks, const Row*, int ring_slots, int ratio, const int* selected, float* part, int8_t* tq, float* td, int groups, int T, cudaStream_t, bool lean = false);   // lean: FNX_DS41_LEAN_ATTENTION
 } // namespace fnx::ds41_attn

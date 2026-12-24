@@ -53,12 +53,13 @@ struct Weights {   // every card's alike
     Buf<int8_t> pq{size_t(PROJ) * N};
     Buf<int> slot{size_t(NEXP)};
 };
+bool more = false;   // "more" behind the number of cards: both boundaries from one program (FNX_DS41_SHARE_ONE), the witnesses in blocks of their own (_WITNESS_APART), the matrices read once (_WEIGHTS_ONCE)
 struct Card {
     Side old, now;
     Weights w;
     ds41::StageRing ring;
     ds41::StageShare share;
-    Buf<unsigned long long> in, ag, words, streams;
+    Buf<unsigned long long> in, ag, words, streams, turns{size_t(ds41::SHARE_WITNESSES) * ds41::TURN_PEERS};
     Buf<unsigned> err{1}, bar{1}, tag{1};
     Buf<float> scratch{ds41::hc_scratch_floats(ROWS)}, part{size_t(ROWS) * TOPK * N}, sh{size_t(ROWS) * N};   // the experts' rows and the shared one's: this card's part of the FFN's output
     Buf<unsigned> has{size_t(ROWS)};
@@ -68,9 +69,9 @@ struct Card {
         ck(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking));
         ds41::hc_prepare(scratch.p);
     }
-    ds41::HcMix attn() const { return {w.fn_a.p, w.scale.p, w.base.p}; }
-    ds41::HcMix ffn() const { return {w.fn_f.p, w.scale.p, w.base.p}; }
-    ds41::RouteW router() const { return {nullptr, w.bias.p, SCALE, w.slot.p, w.W16.p}; }
+    ds41::HcMix attn() const { return {w.fn_a.p, w.scale.p, w.base.p, more}; }
+    ds41::HcMix ffn() const { return {w.fn_f.p, w.scale.p, w.base.p, more}; }
+    ds41::RouteW router(bool once = false) const { return {nullptr, w.bias.p, SCALE, w.slot.p, w.W16.p, once}; }
     ds41::DenseSeg projection(Side& s) const { return {Q8S{w.pq.p, w.pd.p, nullptr}, s.tq.p, s.td.p, s.z.p, PROJ, N, N, PROJ}; }
 };
 struct Mailbox {
@@ -115,7 +116,8 @@ void ffn_old(Card& b, int T, const Call& a) {
 void ffn_now(Card& b, int T, const Call& a) {
     Side& s = b.now;
     const ds41::Publish pub{a.box->base, a.box->L, s.xq.p, b.tag.p, a.l, a.l};
-    ds41::share_ffn(b.share, s.R.p, s.mix.p, {s.y.p, N}, b.ffn(), s.read(b.w.norm_f.p), b.router(), s.out(true), a.lead ? &pub : nullptr, T, EPS, HC_EPS, b.st);
+    b.share.use = a.l;
+    ds41::share_ffn(b.share, s.R.p, s.mix.p, {s.y.p, N}, b.ffn(), s.read(b.w.norm_f.p), b.router(more), s.out(true), a.lead ? &pub : nullptr, T, EPS, HC_EPS, b.st, more);
 }
 // the CPU's part of layer l, as ds41::pool_wait adds it: to the whole rows, or to this card's columns
 void cpu_part(Card& b, Side& s, int T, int l, const Mailbox& box, bool own) {
@@ -149,7 +151,7 @@ void attention_now(Card& b, int T, int l, bool whole, const Mailbox* box) {
     const ds41::Combine from{b.part.p, N, b.has.p, b.sh.p, N};
     ds41::share_sum(b.share, s.y.p, T, after_ffn, b.st, &from);
     if (box) cpu_part(b, s, T, l, *box, true);
-    ds41::share_attention(b.share, s.R.p, s.mix.p, {s.y.p, N}, b.attn(), {b.w.norm_a.p, nullptr, nullptr, s.tq.p, s.td.p}, T, EPS, HC_EPS, b.st);
+    ds41::share_attention(b.share, s.R.p, s.mix.p, {s.y.p, N}, b.attn(), {b.w.norm_a.p, nullptr, nullptr, s.tq.p, s.td.p}, T, EPS, HC_EPS, b.st, more);
     ds41::dense_rows_mixing(&p, 1, T, b.share, after_attn, b.st);
 }
 // late: in the first layer every card begins so many seconds after the one before it
@@ -206,13 +208,16 @@ void window(Cards& c, int T, const Mailbox& old_box, const Mailbox& now_box, uns
     });
 }
 // us a layer (an FFN's boundary with the router and the request, the two sums, an attention's boundary and the small projection), the slowest card's, in a graph
-double layer_us(Cards& c, int T, bool now, const Mailbox& box) {
+__global__ void k_next(unsigned* tag, int* ctl) { if (!threadIdx.x) ++*tag, ++ctl[1]; }
+double layer_us(Cards& c, int T, bool now, const Mailbox& box, bool witness = more) {   // witness: in a block of its own
     constexpr int LAYERS = 16, REPS = 20;
+    for (auto& b : c) b->share.apart = witness;
     std::vector<cudaGraphExec_t> x(c.size());
     std::vector<cudaEvent_t> a(c.size()), z(c.size());
     each(c, [&](Card& b, int k) {
         cudaGraph_t g;
         ck(cudaStreamBeginCapture(b.st, cudaStreamCaptureModeThreadLocal));
+        k_next<<<1, 32, 0, b.st>>>(b.tag.p, b.ctl.p);   // (each time another window: a turn of the one before is not this one's)
         for (int l = 0; l < LAYERS; ++l) {
             if (now) ffn_now(b, T, {l, k == 0, &box}), attention_now(b, T, l, false, nullptr);
             else ffn_old(b, T, {l, k == 0, &box}), attention_old(b, T, l, nullptr);
@@ -239,7 +244,6 @@ __global__ void k_stir(const float* from, float* y, int n, const int* ctl, int l
     const int by = int((unsigned(ctl[1]) * 4u + unsigned(l)) * 2654435761u >> 8) % n;
     for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += gridDim.x * blockDim.x) y[i] = from[(i + by) % n];
 }
-__global__ void k_next(unsigned* tag, int* ctl) { if (!threadIdx.x) ++*tag, ++ctl[1]; }
 unsigned long long weigh(unsigned w, int i) { return (unsigned long long) w * (2u * unsigned(i) + 1u); }
 __global__ void k_weigh(const unsigned* rows, int n, const int* ctl, int l, unsigned long long* out, int first) {
     unsigned long long sum = 0;
@@ -421,9 +425,10 @@ void run(int cards) {
         auto &s = b.share;
         r.card = s.card = k, r.count = s.count = cards, r.pitch = s.rows = s.in_rows = ROWS, r.mode = ds41::RING_PAIRS;
         r.in = s.in = b.in.p, r.ag = b.ag.p, r.err = s.err = b.err.p, s.bar = b.bar.p, s.words = b.words.p, s.streams = b.streams.p;
+        s.turns.in = b.turns.p, s.turns.tag = b.tag.p, s.apart = more;
         for (int p = 0; p < cards; ++p) {
             const Card& o = *c[size_t(p)];
-            r.peer_in[p] = s.peer_in[p] = o.in.p, r.peer_ag[p] = o.ag.p, s.peer[p] = o.words.p, s.peer_streams[p] = o.streams.p;
+            r.peer_in[p] = s.peer_in[p] = o.in.p, r.peer_ag[p] = o.ag.p, s.peer[p] = o.words.p, s.peer_streams[p] = o.streams.p, s.turns.peer[p] = o.turns.p;
         }
         const Card& next = *c[size_t((k + 1) % cards)];
         r.next_in = next.in.p, r.next_ag = next.ag.p;
@@ -437,9 +442,10 @@ void run(int cards) {
     each(c, [&](Card& b, int) { b.w.slot.put(slot); });
     each(c, [](Card& b, int) { for (Side* s : {&b.old, &b.now}) s->y.put(std::vector<float>(s->y.n)); });   // (the attention's is added up in place, layer after layer)
     for (const int T : {1, 2, 4, 6, 12, 16}) {
-        const double a = layer_us(c, T, false, old_box), b = layer_us(c, T, true, now_box);
-        std::printf("  %d cards, T=%-2d: the boundaries, sums and router of a layer %.1f us, together %.1f\n", cards, T, a, b);
+        const double a = layer_us(c, T, false, old_box), b = layer_us(c, T, true, now_box), w = layer_us(c, T, true, now_box, !more);
+        std::printf("  %d cards, T=%-2d: the boundaries, sums and router of a layer %.1f us, together%s %.1f; with the witnesses %s %.1f\n", cards, T, a, more ? " from one program" : "", b, more ? "before the data" : "apart", w);
     }
+    each(c, [](Card& b, int) { b.share.apart = more; });
     barrier(c, tag + 1);
     faults(c, tag + 2);
     each(c, [](Card& b, int) { cudaStreamDestroy(b.st); });
@@ -449,8 +455,9 @@ int main(int argc, char** argv) {
     try {
         int devices = 0;
         ck(cudaGetDeviceCount(&devices));
-        const int cards = argc == 2 ? std::atoi(argv[1]) : 0;
-        if ((cards != 2 && cards != 4) || devices != cards) throw std::runtime_error("ds41_share_test 2|4, with that many visible cards");
+        const int cards = argc >= 2 ? std::atoi(argv[1]) : 0;
+        more = argc == 3 && std::string(argv[2]) == "more";
+        if ((cards != 2 && cards != 4) || devices != cards || argc > 2 + more) throw std::runtime_error("ds41_share_test 2|4 [more], with that many visible cards");
         run(cards);
         std::printf("ds41_share_test: PASS (%d checks)\n", checks);
         return 0;

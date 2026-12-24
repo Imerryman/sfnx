@@ -132,6 +132,18 @@ template <class F> double graph_us(cudaStream_t st, int reps, F body) {
     cudaEventDestroy(a), cudaEventDestroy(b), cudaGraphExecDestroy(x), cudaGraphDestroy(g);
     return 1000. * ms / reps;
 }
+// What comes before a launch in a window: megabytes of other weights, so that nothing of its own lies in the L2 (6 MB)
+constexpr size_t OTHER = size_t(14) << 20;
+__global__ void k_other(const int4* p, size_t n, int* out) {
+    int4 a{0, 0, 0, 0};
+    for (size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x; i < n; i += size_t(gridDim.x) * blockDim.x) { const int4 v = __ldg(p + i); a.x ^= v.x, a.y ^= v.y, a.z ^= v.z, a.w ^= v.w; }
+    if ((a.x ^ a.y ^ a.z ^ a.w) == 0x7fffffff) *out = 1;
+}
+// us of body behind those reads
+template <class F> double behind_us(cudaStream_t st, int4* other, F body) {
+    const auto read = [&] { k_other<<<160, 256, 0, st>>>(other, OTHER / 16 - 1, reinterpret_cast<int*>(other + OTHER / 16 - 1)); };
+    return (graph_us(st, 6, [&] { for (int i = 0; i < 8; ++i) read(), body(); }) - graph_us(st, 6, [&] { for (int i = 0; i < 8; ++i) read(); })) / 8;
+}
 
 void run(int ffs, Rng& g, cudaStream_t st) {
     const int nb = ffs / 32, n = ffs == FF ? 24 : 48;
@@ -187,6 +199,16 @@ void run(int ffs, Rng& g, cudaStream_t st) {
                 experts_split({nullptr, 0, gu.ep_planes->p}, {nullptr, 0, dn.ep_planes->p}, ffs, J.p, NJ.p, cap, np, Q.p, D.p, W.p, LIM, GU4.p, HQ4.p, P4.p, N, T, st, true);
             };
             halves();
+            // and the shared one over x's split rows (FNX_DS41_SHARED_PLANES)
+            Dev<float> SG5(SG.n), SO5(SO.n);
+            Dev<Q81> SH5(SH.n);
+            auto shared5 = [&] { shared_expert(sgu, sdn, ffs, XQ.p, LIM, SG5.p, SH5.p, SO5.p, N, T, st, true, Q.p, D.p); };
+            shared5();
+            // both with weights that leave the L2 first (FNX_DS41_WEIGHTS_ONCE)
+            Dev<float> GU6(GU.n), P6(P.n), SG6(SG.n), SO6(SO.n);
+            Dev<Q81> HQ6(HQ.n), SH6(SH.n);
+            experts_split({nullptr, 0, gu.ep_planes->p}, {nullptr, 0, dn.ep_planes->p}, ffs, J.p, NJ.p, cap, np, Q.p, D.p, W.p, LIM, GU6.p, HQ6.p, P6.p, N, T, st, true, true);
+            shared_expert(sgu, sdn, ffs, XQ.p, LIM, SG6.p, SH6.p, SO6.p, N, T, st, true, Q.p, D.p, true);
             cu(cudaStreamSynchronize(st));
             const std::string tag = "ffs " + std::to_string(ffs) + " T=" + std::to_string(T) + (hot ? " hot" : "");
             const auto h = HQ.get();
@@ -203,6 +225,20 @@ void run(int ffs, Rng& g, cudaStream_t st) {
             check(hs, tag + ": h");
             check(same(P.get(), P2.get()), tag + ": down");
             check(same(GU.get(), GU4.get()) && same(P.get(), P4.get()) && same(SO.get(), SO3.get()), tag + ": the experts and the shared one, sums by halves");
+            check(same(SG.get(), SG5.get()) && same(SO.get(), SO5.get()), tag + ": the shared expert over split rows");
+            check(same(GU.get(), GU6.get()) && same(P.get(), P6.get()) && same(SG.get(), SG6.get()) && same(SO.get(), SO6.get()), tag + ": weights read once");
+            if (!hot && T <= 8) {
+                Dev<int4> O(OTHER / 16);
+                cu(cudaMemset(O.p, 1, OTHER)), cu(cudaDeviceSynchronize());
+                const auto routed = [&](bool once) {
+                    return behind_us(st, O.p, [&] { experts_split({nullptr, 0, gu.ep_planes->p}, {nullptr, 0, dn.ep_planes->p}, ffs, J.p, NJ.p, cap, np, Q.p, D.p, W.p, LIM, GU6.p, HQ6.p, P6.p, N, T, st, true, once); });
+                };
+                const auto one = [&](bool planes, bool once) {
+                    return behind_us(st, O.p, [&] { shared_expert(sgu, sdn, ffs, XQ.p, LIM, SG5.p, SH5.p, SO5.p, N, T, st, true, planes ? Q.p : nullptr, D.p, once); });
+                };
+                std::printf("  ffs %4d T=%-2d %3d experts, behind other reads: %.1f us, read once %.1f; the shared expert %.1f, over split rows %.1f, read once %.1f\n", ffs, T, p.distinct, routed(false), routed(true), one(false, false),
+                            one(true, false), one(true, true));
+            }
             if (!hot && (T == 1 || T == 5 || T == 6 || T == 16 || T == 32)) {
                 const double a = graph_us(st, 40, old), b = graph_us(st, 40, split);
                 const double bytes = double(p.distinct) * 3 * N * ffs / 32 * 17;
@@ -229,7 +265,7 @@ int main() {
         cudaStream_t st;
         cu(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking));
         Rng g;
-        for (int ffs : {384, 576, 608, 928, 1152, FF}) run(ffs, g, st);
+        for (int ffs : {320, 384, 576, 608, 832, 928, 1152, FF}) run(ffs, g, st);
         cu(cudaStreamDestroy(st));
         std::printf("ds41_mxs_test: %d checks, %d failed\n", checks, fails);
         return fails ? 1 : 0;

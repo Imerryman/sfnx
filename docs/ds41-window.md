@@ -57,6 +57,31 @@ without the eight settings, too.
 there is always a whole launch in which every card releases to every other and acquires from it. Which one, for every kind of word: `src/ds41_words.cuh`. No test can show that (a lost word is
 a matter of luck). `tools/ds41_words_ptx.py` looks that the compiler made one whole 64-bit operation of every word, and that every hand-over has its own release and its own acquire.
 
+## Six more, on top of the eight
+
+Off unless set, each by its own switch, and only with all eight. The same bits, too.
+
+Eight V100s, one load on 2026-12-24, 192 tokens a stream, temperature 0. A range is two runs, everything else one:
+
+| ms a window, tok/s | Rows a window | The eight | And the six |
+|---|---|---|---|
+| a story | 1.4 | 35.0 to 35.1, 37.0 | 34.5, 37.6 |
+| Rust | 3.9 | 28.5 to 28.6, 124.3 to 124.8 | 27.5, 129.3 |
+| two writers of code | 6.9 | 39.8 to 39.9, 160.3 to 160.8 | 38.7, 165.5 |
+
+With the drafter's `FNX_DS41_DRAFT_AHEAD` (#66) on as well, three writers take 41.9 ms a window and not 48.9, 222 tokens a second and not 190.
+
+What each of them gives was measured one by one in a lab's build, one run each (story, Rust, two writers; 0.2 ms are noise). An engine takes the six only all together.
+
+| Setting | What it does | Less |
+|---|---|---|
+| `FNX_DS41_WITNESS_APART` | the word that a launch releases and acquires, so that no other word is lost, in a block of its own beside the data and not before it; needs `_RING=3` | a sum 3.1 to 3.4 us less: 11.6 to 8.5 at one row; a window 0.1, 0.3, 0.4 ms |
+| `FNX_DS41_SHARE_ONE` | one program for a layer's two shared boundaries: what they have in common is in the SM already when the second one comes; needs `_SHARE` | a window of one row 0.35 ms, wider ones nothing |
+| `FNX_DS41_SHARED_PLANES` | the shared expert over split rows, a step's loads before its sums; needs `_SUM_HALVES` | 26 to 18 us at four rows, 18 to 15 at one; a window 0.1, 0.5, 0.5 ms |
+| `FNX_DS41_LOADS_FIRST` | the projections the same way; needs `_SUM_HALVES` | windows of four rows 0.9 ms, others nothing (29 to 17 us for a layer's first projections at four) |
+| `FNX_DS41_WEIGHTS_ONCE` | weights are loaded as what nobody reads twice, so that the L2 gives them up first and keeps the kernels' code; needs the two above, `_ROUTER16` and `_SMALL_CODE` | a window 0.3, 0.2, 0.1 ms |
+| `FNX_DS41_LEAN_ATTENTION` | the attention's tiles in less code, its inputs all at once; needs `_MERGE` | a window 0.0, 0.2, 0.3 ms |
+
 ## What it has been held to
 
 - **Whole windows of 1 to 16 rows** against today's settings, on six cards and on eight: a story, Rust, two and three writers of code, two windows on their way, 128,000 tokens alone and beside a
@@ -64,6 +89,8 @@ a matter of luck). `tools/ds41_words_ptx.py` looks that the compiler made one wh
   answered with first, but for two. Those are the same stream with experts that move, once with today's settings and once with the eight: from its 44th token on it writes something else, in both alike.
   (Experts move by a window's rejected rows as well. One of the moved ones was compared with the file in each of these runs; `window.sh` takes 40 since.)
 - **The scores of 680 tokens** in windows of 1 to 16 rows: the 64 best of every place, bit for bit, with all eight, all but one (six cards) and each alone (eight).
+- **The six** with all eight, on eight cards: 10 runs, 15 streams, the same text; the scores of those 680 tokens, the same bits. Not yet: experts that move, a read beside a stream, a card that comes late in a
+  whole window (the kernels' tests have it).
 - **The kernels' own tests** compare every byte against the kernels they stand for: the sums, the merged kernels, the shared boundaries and picks, the router and the experts, at up to 16 rows
   and more. Lanes of different lengths in one window: three for the merged kernels, sixteen between 3 and 262,100 rows for the picks. 24,000 requests on each stage, taken by a host thread the
   moment their number shows: all whole.

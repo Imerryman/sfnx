@@ -63,6 +63,7 @@ struct HcMix {
     const float* fn = nullptr;      // [HC_MIX][D]: hc_{attn,ffn}_fn
     const float* scale = nullptr;   // [3]
     const float* base = nullptr;    // [HC_MIX]
+    bool once = false;              // fn read as RouteW::once has the router
 };
 struct HcRead {
     const float* norm = nullptr;    // [N]: attn_norm, ffn_norm or output_norm
@@ -142,6 +143,7 @@ struct RouteW {
     float scale = 1.5f;             // expert_weights_scale
     const int* slot_of = nullptr;   // [NEXP]: this layer's VRAM slots (ExpertCache::slot_of + layer * NEXP); null: all in VRAM
     const uint16_t* W16 = nullptr;  // W's values by their high halves, when that is all of them (narrow_router): read in W's place, the same bits
+    bool once = false;              // with W16 and RouteOut::soft: loads that leave the L2 first (ds41_weights.cuh, FNX_DS41_WEIGHTS_ONCE; once below, too)
 };
 // W of n values as BF16 into to; adds to *lost the values that are none. V4.1 Flash's routers (7.9 MB each) are BF16 throughout
 void narrow_router(const float* W, size_t n, uint16_t* to, unsigned* lost, cudaStream_t st);
@@ -197,7 +199,11 @@ struct StageShare {
     unsigned long long *in = nullptr, *words = nullptr, *streams = nullptr;      // StageRing::in; share_words(rows) and share_stream_words(rows), cleared once
     unsigned long long *peer_in[4] = {}, *peer[4] = {}, *peer_streams[4] = {};   // every card's
     unsigned *err = nullptr, *bar = nullptr;                                     // StageRing::err; one word, cleared once
+    Turns turns;                                                                 // with apart: [SHARE_WITNESSES][TURN_PEERS] words
+    bool apart = false;                                                          // each launch's witness in a block of its own (FNX_DS41_WITNESS_APART)
+    int use = 0;                                                                 // ... and what tells this layer's from the last one's
 };
+enum ShareWitness : int { WITNESS_ATTENTION = 0, WITNESS_FFN = 1, WITNESS_SUM = 2, WITNESS_STREAMS = 3, SHARE_WITNESSES = 4 };
 // Rows of a window up to which it pays (ds41_share_test): what the cards tell each other grows with the rows, and four of them have two uplinks. Four cards, a layer's boundaries, sums
 // and router: 96 -> 80 us at one row, 104 -> 90 at two, the same at four, 161 -> 184 at six. Two cards: 88 -> 76, 128 -> 117 at six, the same at twelve
 constexpr int share_rows(int count) { return count > 2 ? 2 : 8; }
@@ -211,9 +217,9 @@ struct ShareMixing {   // the mixing numbers still to be made of the last FFN bo
     int set = 0;
     float eps = 0, hc_eps = 0;
 };
-// w.y: this card's part of the output, not summed; rw: W16; o (with soft) and pub as route()'s
+// w.y: this card's part of the output, not summed; rw: W16; o (with soft) and pub as route()'s. one: the program that makes a layer's other boundary too (FNX_DS41_SHARE_ONE)
 void share_ffn(const StageShare& s, float* R, const float* mix, const HcWrite& w, const HcMix& m, const HcRead& r, const RouteW& rw, const RouteOut& o,
-               const Publish* pub, int T, float eps, float hc_eps, cudaStream_t st);
+               const Publish* pub, int T, float eps, float hc_eps, cudaStream_t st, bool one = false);
 // from: what moe_combine would put into y first (its rows, masks and the shared expert's), added up as the sum reads it: a launch less behind the experts
 struct Combine {
     const float* part = nullptr;
@@ -224,7 +230,7 @@ struct Combine {
 };
 void share_sum(const StageShare& s, float* y, int T, const ShareMixing& before, cudaStream_t st, const Combine* from = nullptr);
 // w.y: summed on this card's columns (null: nothing pending); r: norm, tq, td
-void share_attention(const StageShare& s, float* R, const float* mix, const HcWrite& w, const HcMix& m, const HcRead& r, int T, float eps, float hc_eps, cudaStream_t st);
+void share_attention(const StageShare& s, float* R, const float* mix, const HcWrite& w, const HcMix& m, const HcRead& r, int T, float eps, float hc_eps, cudaStream_t st, bool one = false);
 void share_mixes(const StageShare& s, const ShareMixing& m, int T, cudaStream_t st);
 void share_streams(const StageShare& s, float* R, int T, cudaStream_t st);
 
@@ -270,7 +276,7 @@ void mx_join_planes(const void* src, void* dst, size_t blocks, cudaStream_t st);
 void mx_unpack_planes(const void* packed, int blocks, void* gu, void* down, cudaStream_t st);
 void experts_split(const MxExperts& gu, const MxExperts& dn, int ffs, const Job* jobs, const int* njobs, int njobs_cap, int picks,
                    const int8_t* xq, const float* xd, const float* topw, float lim, float* gu_f32, void* hq, float* part, int ps, int T,
-                   cudaStream_t st, bool halves = false);   // halves: a warp's sums by halves, all at once in the same trees (FNX_DS41_SUM_HALVES; below too)
+                   cudaStream_t st, bool halves = false, bool once = false);   // halves: a warp's sums by halves, all at once in the same trees (FNX_DS41_SUM_HALVES; below too). once: RouteW's
 // out[t] = sh[t] + sum over row t's picks on the cards (gmask), in pick order (sh null: 0). Rows at their strides
 void moe_combine(const float* part, int ps, const unsigned* gmask, const float* sh, int shs, float* out, int os, int T, cudaStream_t st,
                  int topk = TOPK);   // ds41 WP11: topk 6 (the trunk's) or 3 (DSpark's)
@@ -282,7 +288,8 @@ void moe_combine(const float* part, int ps, const unsigned* gmask, const float* 
 // launches, the routed experts' kernels on the split layout (run it on the card's second stream beside the router:
 // then its scratch is its own, not the routed experts' gu_f32 / hq)
 void shared_expert(const Q8S& gu, const Q8S& dn, int ffs, const void* xq, float lim, float* gu_f32, void* hq, float* out, int os, int T,
-                   cudaStream_t st, bool halves = false);
+                   cudaStream_t st, bool halves = false,
+                   const int8_t* tq = nullptr, const float* td = nullptr, bool once = false);   // tq, td: x as split rows, which are read in its place (FNX_DS41_SHARED_PLANES); once: with them
 
 // ---------------------------------------------------------------- ds41 WP11: dense Q8_0 projections
 // y[t][g nout + o] = W[g nout + o] . x[t][g K .. (g + 1) K) for groups g (a block-diagonal matrix: the output LoRA's
@@ -304,9 +311,9 @@ struct DenseSeg {
 };
 constexpr int DENSE_SEGS = 6;
 // up to DENSE_SEGS of them in one launch, per_warp (1, 2, 4; 0: by their size) rows a warp: q8s_gemv's bits for each
-void dense_rows(const DenseSeg* s, int n, int T, cudaStream_t st, int per_warp = 0, bool halves = false);
+void dense_rows(const DenseSeg* s, int n, int T, cudaStream_t st, int per_warp = 0, bool halves = false, bool ahead = false, bool once = false);   // ahead: with halves (FNX_DS41_LOADS_FIRST); once: with ahead
 // and in spare blocks of the same launch a boundary's mixing numbers (T <= MAXT)
-void dense_rows_mixing(const DenseSeg* s, int n, int T, const StageShare& share, const ShareMixing& m, cudaStream_t st, bool halves = false);
+void dense_rows_mixing(const DenseSeg* s, int n, int T, const StageShare& share, const ShareMixing& m, cudaStream_t st, bool halves = false, bool ahead = false, bool once = false);
 
 // ---------------------------------------------------------------- q8_1 rows
 // q8_1 rows of n (a multiple of 32) from f32 rows at stride xs (and the split twin when tq is not null; q null: it alone)

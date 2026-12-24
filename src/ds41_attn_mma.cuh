@@ -17,6 +17,18 @@ __device__ __forceinline__ __half2 e4_pair(unsigned b, __half2 by) {
     return __hmul2(*reinterpret_cast<const __half2*>(&h), by);
 }
 __device__ __forceinline__ float two_to(int k) { return __uint_as_float(unsigned(k + 127) << 23); }
+// f(0) .. f(N - 1), side by side; ONCE: one copy of the code gone through N times. A tile's loop is 19 KB of straight code, and a window of one row has ten blocks of it, each on an SM of its own
+// that fetches all of it again in every layer (FNX_DS41_LEAN_ATTENTION, k_attn_tiles' SMALL)
+template <bool ONCE, int N, class F>
+__device__ __forceinline__ void tile_steps(F f) {
+    if constexpr (ONCE) {
+#pragma unroll 1
+        for (int i = 0; i < N; ++i) f(i);
+    } else {
+#pragma unroll
+        for (int i = 0; i < N; ++i) f(i);
+    }
+}
 struct KeySeg {
     uint4 c[4];      // the window's 64 codes, or a picked row's in the first two
     unsigned scale;  // the window's two exponents, or the row's four scales
@@ -43,37 +55,36 @@ struct KeySeg {
             kind = 2;
         }
     }
+    template <bool ONCE>
     __device__ __forceinline__ void put(__half* kv) const {
         const int k = threadIdx.x / BA_SEGS, seg = threadIdx.x % BA_SEGS;
         uint4* to = reinterpret_cast<uint4*>(kv + k * BA_LD + seg * BA_SEG);
-        if (kind == 0) {
-#pragma unroll
-            for (int i = 0; i < BA_SEG / 8; ++i) to[i] = make_uint4(0, 0, 0, 0);
-            return;
-        }
-        __half2 h[4];
-#pragma unroll
-        for (int i = 0; i < BA_SEG / 8; ++i) {   // eight values a store
+        if (kind == 0) return tile_steps<ONCE, BA_SEG / 8>([&](int i) { to[i] = make_uint4(0, 0, 0, 0); });
+        uint4 next[4] = {c[0], c[1], c[2], c[3]};   // (ONCE: moved down as they are used up; by an index known only as it runs they would lie in memory)
+        tile_steps<ONCE, BA_SEG / 8>([&](int i) {   // eight values a store
+            __half2 h[4];
             if (kind == 1) {
-                const uint4& q = c[i >> 1];
+                const uint4 q = ONCE ? next[0] : c[i >> 1];
+                if (ONCE && (i & 1)) next[0] = next[1], next[1] = next[2], next[2] = next[3];
                 const unsigned a = i & 1 ? q.z : q.x, b = i & 1 ? q.w : q.y;
                 const __half2 by = __float2half2_rn(two_to(int(short(scale >> (i >= 4 ? 16 : 0))) + 8));
                 h[0] = e4_pair(__byte_perm(a, 0, 0x4140), by), h[1] = e4_pair(__byte_perm(a, 0, 0x4342), by);
                 h[2] = e4_pair(__byte_perm(b, 0, 0x4140), by), h[3] = e4_pair(__byte_perm(b, 0, 0x4342), by);
             } else {   // E2M1 codes, two a byte, and an E4M3 scale for sixteen
-                const uint4& q = c[i >> 2];
+                const uint4 q = ONCE ? next[0] : c[i >> 2];
+                if (ONCE && (i & 3) == 3) next[0] = next[1];
                 const unsigned x = (i & 3) == 0 ? q.x : (i & 3) == 1 ? q.y : (i & 3) == 2 ? q.z : q.w, e = scale >> (i >> 1) * 8 & 255u;
                 const unsigned d = (e & 127u) << 7 | (e & 128u) << 8;
                 const __half2 by = __hmul2(__half2half2(__ushort_as_half((unsigned short) d)), __float2half2_rn(256.f));
                 mx_put4<false>(x, by, h), mx_put4<false>(x >> 16, by, h + 2);
             }
             to[i] = *reinterpret_cast<const uint4*>(h);
-        }
+        });
     }
 };
 // PART: two tiles of the keys a block (blockIdx.z; the first wsplits blocks have the window's), and out is attention()'s part, for k_merge_fast.
 // TURN: the queries come as they were projected, and rope() is done here (FNX_DS41_MERGE)
-template <bool PART, bool TURN = false>
+template <bool PART, bool TURN = false, bool SMALL = false>
 __global__ void __launch_bounds__(BA_THREADS) k_attn_tiles(const float* __restrict__ q, const Row* __restrict__ rows, int slots, int ratio,
                                                           const int* __restrict__ picks, const float* __restrict__ sinks, float* __restrict__ out, int heads, int wsplits) {
     using namespace nvcuda;
@@ -92,13 +103,29 @@ __global__ void __launch_bounds__(BA_THREADS) k_attn_tiles(const float* __restri
     const int from = PART ? int(blockIdx.z) * BA_SPLIT : 0, tiles = PART ? from + BA_SPLIT : wtiles + (ratio ? TOP / BA_KEYS : 0);
     if (picks) picks += (size_t) t * TOP;
     q += ((size_t) t * heads + h0) * BA_DIM;
-    if constexpr (TURN) {   // a head's last 64 columns are the last threads' second ones
-        const bool last = tid >= BA_THREADS - 64;
+    if constexpr (TURN || SMALL) {   // a head's last 64 columns are the last threads' second ones
+        const bool last = TURN && tid >= BA_THREADS - 64;
         float c = 1.f, s = 0.f;
         if (last) {
             const float angle = float(r.pos) * frequencies[(ratio ? 32 : 0) + (tid - (BA_THREADS - 64)) / 2];
             c = cosf(angle), s = sinf(angle);
         }
+        if constexpr (SMALL) {   // all 32 of a thread's values on their way together (the loop below waits for each: 32 round trips one after another), and a rotated one's partner is its neighbour's
+            constexpr int VALUES = BA_HEADS * BA_DIM / BA_THREADS;
+            static_assert(BA_DIM == 2 * BA_THREADS, "a head's row in two steps, the rotated columns in the second");
+            float v[VALUES];
+#pragma unroll
+            for (int i = 0; i < VALUES; ++i) v[i] = q[tid + i * BA_THREADS];
+            __syncwarp();
+#pragma unroll
+            for (int i = 0; i < VALUES; ++i) {
+                if (last && (i & 1)) {
+                    const float o = __shfl_xor_sync(0xffffffffu, v[i], 1);
+                    v[i] = tid & 1 ? o * s + v[i] * c : v[i] * c - o * s;
+                }
+                qh[i / 2 * BA_LD + tid + (i & 1) * BA_THREADS] = __float2half_rn(v[i]);
+            }
+        } else
         for (int e = tid; e < BA_HEADS * BA_DIM; e += BA_THREADS) {
             float v = q[e];
             if (last && e % BA_DIM >= BA_DIM - 64) {
@@ -122,14 +149,13 @@ __global__ void __launch_bounds__(BA_THREADS) k_attn_tiles(const float* __restri
 #pragma unroll
     for (int k = 0; k < 4; ++k) wmma::load_matrix_sync(fq[k], qh + warp * 64 + k * 16, BA_LD);
     for (int i = from; i < tiles; ++i) {
-        seg.put(kv);
+        seg.put<SMALL>(kv);
         if (i + 1 < tiles) seg.fetch(r, slots, picks, vis, first, nw, i + 1, wtiles);
         __syncthreads();   // (and the tile before is out of st)
         {   // warp w: columns 64 w .. 64 w + 63 of q K^T, for two tiles of 16 keys
-            wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::col_major> fk;
-            wmma::fragment<wmma::accumulator, 16, 16, 16, float> fs;
-#pragma unroll
-            for (int u = 0; u < 2; ++u) {
+            tile_steps<SMALL, 2>([&](int u) {
+                wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::col_major> fk;
+                wmma::fragment<wmma::accumulator, 16, 16, 16, float> fs;
                 wmma::fill_fragment(fs, 0.f);
 #pragma unroll
                 for (int k = 0; k < 4; ++k) {
@@ -137,7 +163,7 @@ __global__ void __launch_bounds__(BA_THREADS) k_attn_tiles(const float* __restri
                     wmma::mma_sync(fs, fq[k], fk, fs);
                 }
                 wmma::store_matrix_sync(st + warp * BA_KEYS + u * 16, fs, BA_LDF, wmma::mem_row_major);
-            }
+            });
         }
         __syncthreads();
         {   // the softmax so far, 16 lanes a head
@@ -178,12 +204,11 @@ __global__ void __launch_bounds__(BA_THREADS) k_attn_tiles(const float* __restri
         __syncthreads();
         {   // P V, the same rows as values: warp w's four tiles of 16 columns
             wmma::fragment<wmma::matrix_a, 16, 16, 16, __half, wmma::row_major> fp[2];
-            wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::row_major> fv;
-            wmma::fragment<wmma::accumulator, 16, 16, 16, float> fo;
 #pragma unroll
             for (int k = 0; k < 2; ++k) wmma::load_matrix_sync(fp[k], ph + k * 16, BA_PLD);
-#pragma unroll
-            for (int c = 0; c < 4; ++c) {
+            tile_steps<SMALL, 4>([&](int c) {
+                wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::row_major> fv;
+                wmma::fragment<wmma::accumulator, 16, 16, 16, float> fo;
                 const int d = warp * 64 + c * 16;
                 wmma::fill_fragment(fo, 0.f);
 #pragma unroll
@@ -192,7 +217,7 @@ __global__ void __launch_bounds__(BA_THREADS) k_attn_tiles(const float* __restri
                     wmma::mma_sync(fo, fp[k], fv, fo);
                 }
                 wmma::store_matrix_sync(st + d, fo, BA_LDF, wmma::mem_row_major);
-            }
+            });
         }
         __syncthreads();
         const float by = ssc[row];
