@@ -94,6 +94,9 @@ class Window(unittest.TestCase):
         for run in ("h_long_py +today's; .*BULK_ROWS=0", "h_long_py +all and more; .*BULK_ROWS=0", "h_rust>l_13584 +all and more; .*BULK_BESIDE=8.*DRAFT_FAST=2", "h_rust +all and more; .*ADAPT=1", "h_rust +today's; .*ADAPT=1",
                     "h_story +all and more; .*RING_TAGS=64"): self.assertRegex(self.asked, run)
         self.broken("the lab ended with 0, not with 1", "if me == 'fnx_run': code = 0", PARTS="rest", SKIP="none")
+        # the sampled pair with all fourteen writes what it writes with today's settings
+        self.broken("writes something else", "if me == 'fnx_run':\n t = 0\n for i, x in enumerate(lines):\n  if x.startswith('lanes_decode set FNX_BDECODE_TEMP='): t += x.endswith('0.6')\n"
+                                             "  if t == 2 and ' ids lane=1' in x: lines[i] = re.sub(r' \\d+$', ' 1000', x); break", PARTS="rest", SKIP="none")
 
     def test_the_tests_alone(self):
         self.right(ONLY="tests")

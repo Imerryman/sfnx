@@ -7,6 +7,7 @@
 #include "../src/ds41_kernels.hpp"
 #include "../src/ds41_ring.cuh"
 #include "../src/kernels.hpp"
+#include "ds41_turns_again.cuh"
 #include <cuda_fp16.h>
 #include <algorithm>
 #include <cstdio>
@@ -368,9 +369,14 @@ void engram(int cards) {
     for (const int T : {1, 2, 5, 6, 12, 16}) {
         double whole = 0, ahead = 0, gated = 0;
         for (const bool pending : {false, true})
-            for (int window = 0; window < WINDOWS; ++window) {   // the same words again and again
+            for (int window = 0; window < WINDOWS; ++window) {   // the same words again and again; the last window has the tag of the one before it, as where the tags begin again
                 const auto ple = normals(size_t(T) * 2 * IN), R = normals(size_t(T) * D), mix = normals(size_t(T) * ds41::HC_MIX, .3f), y = normals(size_t(T) * N);
-                ++tag;   // a window of its own
+                if (window + 1 < WINDOWS) ++tag;
+                else {
+                    std::vector<turns_test::Peer> peers;
+                    for (auto& b : c) peers.push_back({b->s.turns, b->err.p, b->side});
+                    turns_test::again(peers, 0, "Engram share"), ++checks;
+                }
                 for (auto& b : c) ck(cudaSetDevice(b->gate.dev)), b->ple.put(ple), b->R.put(R), b->mix.put(mix), b->y.put(y), b->tag.put({tag});
                 Card& one = *c[0];
                 ck(cudaSetDevice(0));
