@@ -1,6 +1,7 @@
 // The settings that cut the card time of a decode window (docs/ds41-window.md), read in one place as an Engine is made and kept by its cards (CardBuf::win): a later
 // change of the environment touches no Engine that is there. FNX_DS41_WINDOW_FAST=1 turns the first eight on (WIN_ALL), as they are to be served. Each has a switch of its own beside
 // it, to take it back out (0, the ring's 1) or to try it alone. The six behind them (WIN_MORE) go with all eight, and are off unless their own switches say otherwise.
+// The two about the way to the CPU (WIN_ASK) go with all fourteen, the same way.
 //
 // They meet in the same kernels and launches, so only sets that have run together on the cards are let in, with today's tokens and scores: WINDOW_TRIED.
 // FNX_DS41_WINDOW_FAST=2 is the lab's: it turns nothing on and takes any set that can work, and the server refuses it.
@@ -19,7 +20,8 @@ namespace fnx::ds41 {
 enum WindowBit : unsigned {
     WIN_RING = 1, WIN_ROUTER16 = 2, WIN_SMALL_CODE = 4, WIN_MERGE = 8, WIN_ENGRAM_SHARE = 16, WIN_SHARE = 32, WIN_SCORE_SHARE = 64, WIN_SUM_HALVES = 128, WIN_ALL = 255,
     WIN_WITNESS_APART = 256, WIN_SHARED_PLANES = 512, WIN_LOADS_FIRST = 1024, WIN_WEIGHTS_ONCE = 2048, WIN_SHARE_ONE = 4096, WIN_LEAN_ATTENTION = 8192, WIN_MORE = 16128,
-    WIN_ASK_NARROW = 262144, WIN_ONE_FENCE = 524288, WIN_LAB = 786432   // (a lab's: in no set that a server may have; 16384 to 131072 are taken on other branches)
+    WIN_ASK_NARROW = 262144, WIN_ONE_FENCE = 524288, WIN_ASK = 786432,
+    WIN_LAB = 0   // (a lab's alone, in no set that a server may have: none here. 16384 to 131072 are taken on other branches)
 };
 struct WindowSwitch { unsigned bit; const char* name; unsigned needs; };
 constexpr WindowSwitch WINDOW_SWITCHES[] = {
@@ -45,7 +47,8 @@ constexpr unsigned WINDOW_TRIED[] = {   // one by one on top of what each needs,
     0, WIN_RING, WIN_ROUTER16, WIN_SMALL_CODE, WIN_MERGE, WIN_ENGRAM_SHARE, WIN_SUM_HALVES, WIN_RING | WIN_MERGE | WIN_ROUTER16, WIN_RING | WIN_MERGE | WIN_ROUTER16 | WIN_SHARE, WIN_MERGE | WIN_SCORE_SHARE,
     WIN_ALL, WIN_ALL ^ WIN_SMALL_CODE, WIN_ALL ^ WIN_ENGRAM_SHARE, WIN_ALL ^ WIN_SHARE, WIN_ALL ^ WIN_SCORE_SHARE, WIN_ALL ^ WIN_SUM_HALVES, WIN_ALL ^ (WIN_RING | WIN_SHARE),
     WIN_ALL ^ (WIN_ROUTER16 | WIN_SHARE), WIN_ALL ^ (WIN_MERGE | WIN_SHARE | WIN_SCORE_SHARE),
-    WIN_ALL | WIN_MORE,   // eight cards, 2026-12-24
+    WIN_ALL | WIN_MORE,             // eight cards, 2026-12-24
+    WIN_ALL | WIN_MORE | WIN_ASK,   // eight cards, 2026-12-24 (the closing run 1224-130741-rest)
 };
 struct WindowOption {
     unsigned on = 0;

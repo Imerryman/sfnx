@@ -2715,7 +2715,9 @@ void test_window_option() {
     unsigned every = 0;
     for (const auto& w : WINDOW_SWITCHES) every |= w.bit;
     ++checks;
-    if (every != (WIN_ALL | WIN_MORE | WIN_LAB) || (WIN_ALL & WIN_MORE) || ((WIN_ALL | WIN_MORE) & WIN_LAB) || int(std::size(WINDOW_SWITCHES)) != __builtin_popcount(every)) failed("window option: the switches, WIN_ALL, WIN_MORE and WIN_LAB");
+    if (every != (WIN_ALL | WIN_MORE | WIN_ASK | WIN_LAB) || __builtin_popcount(WIN_ALL) + __builtin_popcount(WIN_MORE) + __builtin_popcount(WIN_ASK) + __builtin_popcount(WIN_LAB) != __builtin_popcount(every) ||
+        int(std::size(WINDOW_SWITCHES)) != __builtin_popcount(every))
+        failed("window option: the switches, WIN_ALL, WIN_MORE, WIN_ASK and WIN_LAB");
     for (const auto& w : WINDOW_SWITCHES)
         if (w.bit & WIN_LAB) {   // (none of them has run in a server, not even over all the others)
             const unsigned on = WIN_ALL | WIN_MORE | w.bit;
@@ -2742,6 +2744,14 @@ void test_window_option() {
         else untried(each(on, "0")), untried(each(on, "1"));
         expect(each(on, "2"), says(on) + " lab"), ++lab;
     }
+    // the two about the way to the CPU: they have run together over all fourteen, and only so
+    for (const unsigned under : {0u, unsigned(WIN_ALL), unsigned(WIN_ALL | WIN_MORE)})
+        for (const unsigned two : {unsigned(WIN_ASK_NARROW), unsigned(WIN_ONE_FENCE), unsigned(WIN_ASK)}) {
+            const unsigned on = under | two;
+            if (under == (WIN_ALL | WIN_MORE) && two == WIN_ASK) expect(each(on, "0"), says(on)), expect(each(on, "1"), says(on)), ++in;
+            else untried(each(on, "0")), untried(each(on, "1"));
+            expect(each(on, "2"), says(on) + " lab");
+        }
     ++checks;
     if (in != int(std::size(WINDOW_TRIED)) || broken + lab != int(sets.size())) failed("window option: " + std::to_string(in) + " sets let in, " + std::to_string(broken) + " that cannot work, " + std::to_string(lab) + " for a lab");
     // all of them have run together: the one switch turns them on, and takes what is left out. What has not is refused by its names
@@ -2749,6 +2759,11 @@ void test_window_option() {
     Env six{{all, "1"}};   // and the six behind them by their own switches
     for (const auto& w : WINDOW_SWITCHES) if (w.bit & WIN_MORE) six.emplace_back(w.name, "1");
     expect(got(six), says(WIN_ALL | WIN_MORE));
+    Env eight{six};   // the closing run's own set, as a server would name it
+    eight.emplace_back(name(WIN_ASK_NARROW), "1");
+    untried(got(eight));
+    eight.emplace_back(name(WIN_ONE_FENCE), "1");
+    expect(got(eight), says(WIN_ALL | WIN_MORE | WIN_ASK));
     untried(got({{all, "1"}, {name(WIN_WITNESS_APART), "1"}}));   // (one of them alone has not run)
     expect(got({{ring, "3"}, {name(WIN_SMALL_CODE), "1"}}), "FNX_DS41_RING=3 with FNX_DS41_SMALL_CODE: never run together (FNX_DS41_WINDOW_FAST=2 takes it, for a lab)");
     expect(got({{all, "1"}, {ring, "1"}}), "FNX_DS41_SHARE needs FNX_DS41_RING, FNX_DS41_ROUTER16, FNX_DS41_MERGE (the ring's 3)");   // (a profile that names an older ring)
