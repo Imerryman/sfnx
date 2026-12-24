@@ -50,7 +50,7 @@ The front end reads these keys and stops at start on any other, naming it: `exe`
 `model_name`, `host`, `port`, `api_key`, `allowed_hosts`, `api_monitor`, `sampling`, `reasoning_effort`,
 `kept_texts`,
 `reasoning_budget_tokens`, `reasoning_close_retry`, `answer_room`, `fit_max_tokens`, `repeat_stop_tokens`,
-`anthropic_thinking`, `keep_past_reasoning`, `giveway_new_tokens`, `giveway_times`, `capture`. The `vision` section takes `exe`, `cpu_exe`, `mmproj`, `model`, `gpu`, `threads`, `max_tokens`,
+`anthropic_thinking`, `keep_past_reasoning`, `giveway_new_tokens`, `giveway_times`, `giveway_wake`, `capture`. The `vision` section takes `exe`, `cpu_exe`, `mmproj`, `model`, `gpu`, `threads`, `max_tokens`,
 `min_tokens`, `cuda_device`, and needs `--vision` in `args`. Unknown `sampling` keys stop the start too.
 
 `gpu_uuids: true` (default off): the engine gets the cards of `gpu` by their UUIDs, which the front end asks nvidia-smi for at the start, and not by number. DeepSeek's
@@ -69,6 +69,11 @@ and waits out any shorter cold read.
 
 `giveway_times: N` (default 2): how often one read gives way. Beside a read of a minute, agents ask for dozens of short turns, and from the third on
 they waited for its end. A request that has seen about eight others go first since it began to wait is the next one, so a long read among short ones comes to its end.
+
+`giveway_wake: true` (default off): a request that comes to wait has the one that reads look at it at once, and one that begins to read looks for who waits already. Else that one looks at the read's progress lines and after every half second
+without one, and a read gives way only between two pieces: who came in the last half second of a piece waited for the next one as well, 1.2 s on eight V100s.
+There, with one short turn at a time behind a long read and two streams that write, 19 in 20 first words came within 1.90 s and not 2.22, and those sent in a piece's last 0.7 s within
+0.95 s in the mean and not 1.50 (24 turns a side).
 
 With `FNX_DS41_READ_LINE` a DeepSeek read that has only its last few tokens to go keeps its turn, whatever the settings here say: all it still waits for is its first token.
 
@@ -411,6 +416,7 @@ The ones that change results or are worth knowing. The rest are kernel-level tun
 | `FNX_PF_PASS=N` | chunks of 1,024 rows through each layer before the next: default 4 with an expert cache, 2 without, at most 8 |
 | `FNX_PF_STAGE_MIB=N` | each of the two VRAM stages that hold a layer's experts not in a slot while the layer before computes (default 384) |
 | `FNX_PF_STAGE_ROWS=N` | reads shorter than this take the experts in place instead of staging them (default 2,048). The last of two processes goes by each pass's rows and not the whole prompt's; it matters only with experts of its own in RAM |
+| `FNX_JOIN_AT_ONCE=MS` | (default 0: off; DeepSeek with `FNX_DS41_SERVER_PIPE=1` and drafts, the server does not start with it otherwise) once all of a prompt is read the others get no window of their own any more, and its first token is next, unless they have had no window for so many milliseconds. That window and the wait until nothing is on its way took DeepSeek on eight V100s 53 ms with one other writing and 83 to 116 with two to four. The new stream is one row of the others' next window then, and has no window of its own. Its first token comes by the slot. Not together with `FNX_DS41_DRAFT_FIRST=1`: the server refuses both. With `FNX_PROMPT_CHECKPOINT=1` the others wait longer by the copy of that checkpoint, 5 to 7 ms at 130,000 tokens. With 500, beside one, two and four who write (120 answers of 16 tokens): 32, 34 and 45 ms from a read's end to its first word and not 60, 87 and 114, and the others' longest pause the same in the median |
 | `FNX_READ_DECODE_SHARE=S` | 0 to 0.5 (default 0): while a long prompt is read, the lanes that decode get about this share of the time: windows after each prompt pass (`FNX_PF_PASS` chunks) but the last, at least one; the read takes longer by about as much. After the last pass, and with 0 after every pass, one window a chunk |
 | `FNX_READ_TAIL=N` | (not DeepSeek; with `FNX_PROMPT_CHECKPOINT=1` the tail is read all the same, for the state behind it, where the request uses the conversation cache: one is set, and the request does not say `strata_checkpoint: false`) the last N tokens of a prompt at most (0 to 15; default 0) go in its first window, before its last token, when they would be a prompt pass of their own: a chat turn's end past the checkpoint at its last message (the assistant's opening, 3 to 9 tokens) |
 

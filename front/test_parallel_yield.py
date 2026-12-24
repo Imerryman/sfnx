@@ -4,6 +4,7 @@ The same fake engine and helpers as front/test_parallel.py (FakeEngineCase); spl
 about two minutes in one piece."""
 import json
 import sys
+import tempfile
 import threading
 import time
 import unittest
@@ -13,7 +14,7 @@ from dataclasses import replace
 from pathlib import Path
 from unittest import mock
 from front import test_parallel as tp
-from front.server import EngineDied, StrataEngine, rest_of
+from front.server import EngineDied, StrataEngine, main, rest_of
 
 
 class ParallelServiceYield(tp.FakeEngineCase):
@@ -182,6 +183,27 @@ class ParallelServiceYield(tp.FakeEngineCase):
         yields = [x.split()[1:] for x in log if x.startswith("YIELD ")]
         self.assertEqual(yields[:1], [[admitted[0][1], str(80 * 32)]], log)
         self.assertFalse(any(self.engine.slot_busy))
+
+    def test_nobody_is_woken_for_whom_nothing_changes(self):
+        """giveway_wake with the engine free, with one that is as long, and beside a request that writes alone: the words are the same and no read gives way."""
+        self.start(2)
+        self.engine.giveway_wake = True
+        for first, second in (("LONGREPLY one", "short"), ("long " * 200, "lung " * 200)):
+            with self.subTest(second=second[:9]):
+                self.assertTrue(all(r[0] for r in self.race(first, second).values()))
+        self.assertEqual(self.chat("alone")["choices"][0]["message"]["content"], "ok, done.")
+        self.assertFalse(any(x.startswith("YIELD ") for x in self.log.read_text().splitlines()))
+        self.assertFalse(any(self.engine.slot_busy))
+
+    def test_the_wakes_setting(self):
+        for cfg, on in (({}, False), ({"giveway_wake": True}, True), ({"giveway_wake": 1}, False)):
+            with self.subTest(cfg=cfg), mock.patch.object(StrataEngine, "giveway_wake", None), tempfile.TemporaryDirectory() as d, \
+                    mock.patch("front.server.serve", side_effect=InterruptedError), mock.patch("front.server.lifeline.install_stop_handlers"):
+                path = Path(d) / "run.json"
+                path.write_text(json.dumps(cfg))
+                with self.assertRaises(InterruptedError):
+                    main(["--engine", "mock", "--config", str(path), "--port", "0"])
+                self.assertIs(StrataEngine.giveway_wake, on)
 
     def shorts_beside_a_long_read(self, times):
         """Four short requests, one after another, while a prompt of about a second is read: how often that gave way."""

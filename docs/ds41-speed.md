@@ -143,20 +143,19 @@ through the model that many rows at a time, a layer at a time, one chunk on each
     six agents. Then everybody has a window between two of the reads' layers, whatever else waits, and the reads hold back until it is through. They do so too while a finished
     read has its first word, or a prompt of under 33 tokens is read: those are windows of their own, for which whoever writes stands still as well. (At first nobody held back,
     and the limit was 250. With six agents the longest pause in a reply went from 0.8 to 1.3 s.)
+    `FNX_BATCH_TRACE=1` has a line for each such window: when it began, how long after the last one and why, and how long it took.
+    Beside a single read of `_BULK_BESIDE_FROM` rows or more they go on all the time, as without.
   - A request that is let in may have a conversation copied to host memory, for room or for its lane, and its own copied back. Whoever writes has a window right before each time,
     so they stand still for that alone: 0.14 s there for 174,701 tokens and 0.10 s back for 180,603, the longest measured, and so about 0.35 s for both with 262,144.
     (Without that window the three longest stands of six agents were 209, 286 and 310 ms, 180 to 223 of them such copies.)
-  - Where the K/V pool has no page left for the only one who writes, they wait until something has moved, a read's end at the latest. Whoever was put aside for want of pages is
-    back before another request joins those on their way.
-    `FNX_BATCH_TRACE=1` has a line for each such window: when it began, how long after the last one and why, and how long it took.
-    Beside a single read of `_BULK_BESIDE_FROM` rows or more they go on all the time, as without.
   - The same bits as reads one after the other, as long as no expert changes its place: none does while a read is on its way, and the CPU's part of a read does not
     depend on who else reads. `lanes_decode line=A.bin,B.bin` compares them; on eight cards they were the same in every lane, also beside one that writes. Prompts of 2,048,
     1,000, 500 and 200 tokens took 2.9 s there with their first words, the reads alone one after another 3.6 s.
   - `_READ_LINE_IN_TURN=60`, for measuring: on for a minute and off for a minute, over and over, and the log says when (`sfnx: 1234.567 s: prompts go in line from here on`). Two loads of
     one server differ by a few percent, more than some of the limits it is judged by.
   - The answer comes too early for the read's time: `DONE` says 0 ms, and `BDONE` has the milliseconds as one word more.
-  - A stream that was paused for want of pages comes back once no read is on its way, which can take longer than without.
+  - Where the K/V pool has no page left for the only one who writes, they wait until something has moved, a read's end at the latest. A stream that was paused for want of pages
+    comes back once no read is on its way, and until then no other request joins those that are.
   - A request that nobody wants any more leaves the line if its read has not begun. Otherwise the read ends, as nothing stops a chunk, and its lane keeps the tokens.
 - **Tried and dropped: a read with streams of its own on the cards** (#57, closed; the code is on the branch `ds41/read-track-20261223`). With `_BULK_BESIDE` the read's kernels stand in the
   windows' stream, behind each whole pass. On streams of their own they would compute while a window waits for the CPU, was the idea. But on eight cards a stage waits for it only 2 to 9% of the
@@ -201,7 +200,7 @@ through the model that many rows at a time, a layer at a time, one chunk on each
   25 ms for them, which `QUICK=1` saves on top. Logits after two forced texts read with both: every first choice that of a read in windows (451 of
   451), KL 7e-5 and 1e-3 on average, where the old ones have 2e-4 and 8e-4.
 - `FNX_DS41_BULK_TIMING=1` says where the cards' and the host's time in a read goes, `2` a line a layer. `FNX_DS41_BULK_PICKS=FILE` writes every layer's
-  picks and which experts were in VRAM. `lanes_decode turns=` (`serve/ds41/turn_ids.py`) reads an agent's turns over and over, setting by setting.
+  picks and which experts were in VRAM, also of a read that is thrown away because a window beside it failed. `lanes_decode turns=` (`serve/ds41/turn_ids.py`) reads an agent's turns over and over, setting by setting.
 - **What a change of how prompts are read has to pass**: `serve/ds41/read_gate.sh`. It reads up to where one of the model's replies begins, 50 times, 170 to 9,000
   rows: as the engine is, the same with some experts elsewhere, and with the change. All are held to a read with every cold expert on the cards
   (`FNX_DS41_BULK_COPY=2`: no row is rounded to 8 bits for the CPU), and the short ones to one in decode windows, over 32 tokens of the reply. A sum that is

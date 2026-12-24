@@ -462,7 +462,7 @@ struct Server {
 #else
     static constexpr bool reads_on_way() { return false; }
 #endif
-    std::chrono::steady_clock::time_point wrote;   // when whoever decodes had the last window
+    std::chrono::steady_clock::time_point wrote = std::chrono::steady_clock::now();   // when whoever decodes had the last window
     std::unique_ptr<fnx::BatchDecoder> dec;   // FNX_BATCH_DRAFTS: the batched windows carry drafts
 #if FNX_DS41
     const bool pair_windows = fnx::ds41::paired_server_option();
@@ -630,6 +630,15 @@ struct Server {
         for (int i = 1; i < a.batch; ++i) lane_for(i);
         if (a.batch > 1 && fnx::batch_drafts() != fnx::BatchDrafts::off)
             dec = std::make_unique<fnx::BatchDecoder>(e, a.K, a.lookup, EOS, fnx::batch_drafts());
+#if FNX_DS41 || defined(SFNX_SERVER_TEST)
+        const bool joins = pipe_on && dec;
+#else
+        const bool joins = false;
+#endif
+        if (join_at_once && !joins)
+            throw std::runtime_error("FNX_JOIN_AT_ONCE needs DeepSeek's two groups of streams: FNX_DS41_SERVER_PIPE=1, FNX_BATCH_DRAFTS and --batch 2 or more");
+        if (join_at_once && fnx::env_int("FNX_DS41_DRAFT_FIRST", 0))   // (that one admits without a window, and the next request's first piece would come before the others')
+            throw std::runtime_error("FNX_JOIN_AT_ONCE and FNX_DS41_DRAFT_FIRST=1: one or the other");
         e.prefill_windows = [this] { return any_decoding(); };   // progress() below runs their windows
 #if !FNX_DS41
         e.warm_graphs();
@@ -930,7 +939,7 @@ struct Server {
                 limit.push_back(slots[(size_t) i].max_new - slots[(size_t) i].produced);
             }
             if (pipe_on && ls.size() >= 2) {
-                pipe.start(rows, [&](const auto& group) { return launch_pipe(group); });
+                pipe.start(rows, [&](const auto& group) { return launch_pipe(group); }, newcomer);
                 return true;
             }
             for (int i : rows) ++slots[(size_t) i].rounds;
@@ -992,6 +1001,22 @@ struct Server {
         if (through_keeps_turn && total - done <= fnx::MAXT) return false;
         return slot >= 0 ? in.yielded(slot, seq) : solo_yield_to(seq) >= 0;
     }
+
+    // FNX_JOIN_AT_ONCE=MS (0, off): behind a slot's read, when nothing of it is left but the first window's row, the others get no window of their own any more, and its first
+    // token is next, unless they have had none for so long. (A stop for a checkpoint a few rows before the end is not the end: another piece comes behind it.)
+    // That window and the wait until nothing is on its way took 53 ms with one other writing and 83 to 116 with two to four, on eight V100s with DeepSeek, behind 257 of 273
+    // reads of four to six agents. (Astra's idea) With two groups (DeepSeek's) its first token comes out of the others' next window, in which it has one row: nobody waits for
+    // anything more. A window of its own in front of theirs brought it 59 ms sooner, but made their longest pause 7 to 45 ms longer.
+    int join_at_once = [] {
+        const long long v = fnx::env_int("FNX_JOIN_AT_ONCE", 0);
+        if (v < 0 || v > 60000) throw std::runtime_error("FNX_JOIN_AT_ONCE: milliseconds, 0 to 60000, got " + std::to_string(v));
+        return (int) v;
+    }();
+    bool joins_now(int slot, int done, int total) const {
+        return join_at_once && slot >= 0 && total - done <= 1 && std::chrono::steady_clock::now() - wrote <= std::chrono::milliseconds(join_at_once);
+    }
+
+    int newcomer = -1;   // in a decode_step: the slot of a stream that has had no window yet, and goes with the first one now (admit)
 
     static void say_progress(int done, int total) { say("PP " + std::to_string(done) + " " + std::to_string(total)); }
 
@@ -1067,6 +1092,10 @@ struct Server {
             const double budget_s = read < total - fnx::MAXT ? pass.count() * read_share / (1.0 - read_share) : 0.0;
 #endif
             try {
+                if (joins_now(slot, done, total)) {
+                    drain_pipe();
+                    return;
+                }
 #if FNX_DS41
                 decode_step();
                 if (paced) pace.served(std::chrono::steady_clock::now());
@@ -1594,8 +1623,8 @@ struct Server {
         sl.s = r.s;
         sl.rng.seed(r.s.seed ? *r.s.seed : std::random_device{}());
         sl.recent = tail(r.ids, std::max(1, r.s.pen_last_n));
-        const auto join = [&](std::optional<int> first, bool drafted = false) {   // the slot decodes from here on. drafted: its lane has begun in the batch decoder
-            sfnx::start_decoding(sl, drafted ? nullptr : dec.get(), r.s, r.max_new, r.ids, first);
+        const auto join = [&](std::optional<int> first, bool drafted = false, bool drafts = true) {   // the slot decodes from here on. drafted: its lane has begun in the batch decoder
+            sfnx::start_decoding(sl, drafted ? nullptr : dec.get(), r.s, r.max_new, r.ids, first, drafts);
 #if FNX_DS41
             sl.paired_rounds = 0;
 #endif
@@ -1621,6 +1650,25 @@ struct Server {
 #endif
         // the first token: the prompt's last through a window of this lane alone, with what the read left before it
         const std::vector<int> first = s.unread();
+#if FNX_DS41 || defined(SFNX_SERVER_TEST)
+        if (join_at_once && pipe_on && dec && first.size() == 1 && any_decoding()) {   // ... or as one row of the others' next, which is on its way before the next request comes
+            st.generated = 0;
+            st.decode_ms = 0;
+            if (!answered) {
+                done_line(st, fnx::Finish::length);
+                say("BADM " + std::to_string(i) + " 1");
+            }
+            join(std::nullopt, false, false);
+            newcomer = i;
+            decode_step();
+            newcomer = -1;
+            if (reads_on_way()) {   // (no lane goes on or is read into beside a window, and nobody else would settle these before the next one is due)
+                drain_pipe();
+                wrote = std::chrono::steady_clock::now();
+            }
+            return;
+        }
+#endif
         const int rows = (int) first.size(), p0 = e.lane_pos(sl.lane);
         std::vector<int> o;
         try {
