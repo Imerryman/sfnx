@@ -921,6 +921,8 @@ void Engine::stage_part(StageWin& w, int s) {
     };
 #if FNX_DS41
     if (w.plain) {   // no graph: its kernels one by one, on all of the stage's cards together
+        for (int c = st.c0; c < st.c0 + st.nc; ++c)
+            if (cb_[(size_t) c]->late == w.id) throw std::runtime_error("FNX_DS41_LATE_CARD: window " + std::to_string(w.id) + " runs without a graph, and none of its cards can come late");
         std::vector<CardBuf*> cards(cb_.begin() + st.c0, cb_.begin() + st.c0 + st.nc);
         for (int c = st.c0; c < st.c0 + st.nc; ++c) in(c);
         ds41_layers(cards, T, w.kind != SW_VERIFY || w.by_rows, w.gi, {}, &links_, w.slot);

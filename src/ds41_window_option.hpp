@@ -125,8 +125,8 @@ inline void window_stage(const WindowOption& o, int cards) {
         throw std::runtime_error(window_names(o.on) + ": for stages of two or four cards, not " + std::to_string(cards));
 }
 // FNX_DS41_LATE_CARD=CARD,WINDOW, the lab's alone: that card begins its part of that window (a ticket, from 1) 12 s after the others. They have given up by then, and the windows
-// behind it are queued: none of them may give a token. 0: this card is never late.
-inline unsigned late_window(const WindowOption& o, int card) {
+// behind it are queued: none of them may give a token. 0: this card is never late. It is held back where a thread launches a card's graph, so there has to be one, and stages, which number their windows.
+inline unsigned late_window(const WindowOption& o, int card, int stages) {
     const char* v = std::getenv("FNX_DS41_LATE_CARD");
     if (!v || !*v) return 0;
     const char* comma = std::strchr(v, ',');
@@ -134,6 +134,8 @@ inline unsigned late_window(const WindowOption& o, int card) {
     if (!comma || !parse_whole(std::string(v, comma).c_str(), who) || !parse_whole(comma + 1, window) || who < 0 || window < 1 || window > 1000000)
         throw std::runtime_error("FNX_DS41_LATE_CARD: CARD,WINDOW");
     if (!o.lab) throw std::runtime_error("FNX_DS41_LATE_CARD needs FNX_DS41_WINDOW_FAST=2: it makes a window fail");
+    if (stages < 2) throw std::runtime_error("FNX_DS41_LATE_CARD needs an engine in stages (FNX_STAGES)");
+    if (env_int("FNX_DS41_GRAPH_LIMIT", -1) >= 0) throw std::runtime_error("FNX_DS41_LATE_CARD: not with FNX_DS41_GRAPH_LIMIT, a window without a graph has no late card");
     return who == card ? unsigned(window) : 0u;
 }
 }  // namespace fnx::ds41
