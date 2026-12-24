@@ -79,9 +79,10 @@ There, with one short turn at a time behind a long read and two streams that wri
 A read that gave way leaves its part in its lane, and nobody else's prompt is read there until it is back, or has gone. Only when the K/V pool runs short is such a
 lane parked like any idle one: the part then comes back from the conversation cache. With the cache off (`--conversation-cache-mib 0`) the read begins anew.
 
-`reads_in_order: true` (default off): requests that wait to be read get their turn in the order they came. Without it whoever wakes first has it, which is close to chance,
-for everybody who waits lines up anew every half second. The rules of who gives way come first: a read that gave way lets somebody else go before it, and lines up at the end. One whose
-client takes nothing any more is passed over after two seconds, and keeps its place for when it goes on. One that finds every slot taken keeps its place too while it waits for one.
+`reads_in_order: true` (default off): requests that wait get their turn at the engine in the order they came. Without it whoever wakes first has it, which is close to chance, for everybody who
+waits lines up anew every half second. Everybody stands in one line, whatever they wait for, and keeps that place when the engine is started again. Nobody has a turn who would find no free slot:
+then a read that gave way, which has its slot, goes on. Such a read lets somebody else go first and lines up behind all who were there. One whose client takes nothing any more is passed over
+after two seconds, and keeps its place for when it goes on.
 Beside a long read, with two streams that write and three conversations of short turns (DeepSeek, eight V100s), 19 in 20 first words came within 2.5 s and not 5.8, the mean was
 1.8 s and not 2.5, and the long read took 6% more time per prompt token, for more of the short ones got in.
 

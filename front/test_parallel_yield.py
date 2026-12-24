@@ -727,8 +727,7 @@ class OwedLanes(tp.FakeEngineCase):
     def shorter_one_waits(self):
         """It comes while the read is under way, looks all the time and never takes the lines."""
         with self.engine.slot_cv:
-            self.engine.wait_lens.append([[0] * 100, object(), (), self.engine.ctl_epoch, time.monotonic() + 3600, None, next(self.engine.arrivals)])
-            self.engine.waiting += 1
+            tp.in_line(self.engine, [0] * 100, time.monotonic() + 3600)
 
     def gives_way(self, text=b"x" * 4000):
         """A long read that has a shorter one waiting (the test itself): -> its thread, its cancel event. Nobody has the control lines."""
@@ -950,8 +949,7 @@ class OwedLanes(tp.FakeEngineCase):
         self.start(2, more=["--nosolo"])
         e = self.engine
         with e.slot_cv:
-            e.wait_lens.append([[0] * 100, object(), (), e.ctl_epoch - e.TURNS_MAX, time.monotonic() - 2.5, None, next(e.arrivals)])
-            e.waiting += 1
+            tp.in_line(e, [0] * 100, time.monotonic() - 2.5, turns=e.TURNS_MAX)
         t0 = time.time()
         self.assertTrue([t for t in e.generate(list(b"another"), 60, {}, threading.Event()) if t is not None])
         self.assertLess(time.time() - t0, 2.0)
@@ -1083,7 +1081,38 @@ class EnoughThinking(tp.FakeEngineCase):
 
 
 class OwedLanesInOrder(tp.InOrder, OwedLanes):
-    pass
+    def test_nobody_waits_for_ever(self):
+        """Nobody has to have seen others go: they have the control lines as they came (front/test_waiting_line.py has the rules)."""
+        self.start(2, more=["--nosolo"])
+        e, order = self.engine, []
+
+        def wait(name):
+            for _ in e._take_control(threading.Event(), [0] * 10, who=name):
+                pass
+            order.append(name)
+            e.ctl.release()
+        e.ctl.acquire()
+        threads = [threading.Thread(target=wait, args=(k,)) for k in range(21)]
+        for k, t in enumerate(threads):
+            t.start()
+            self.until(lambda: len(e.wait_lens) == k + 1)
+        e.ctl.release()
+        for t in threads:
+            t.join(20)
+        self.assertEqual(order, list(range(21)))
+
+    def test_nor_overtakes_one_that_looks(self):
+        """It waits as long as the other one looks, and goes on once that has not for two seconds."""
+        read, _ = self.gives_way()
+        self.until(lambda: self.engine.slot_owed)
+        time.sleep(3.0)
+        self.assertEqual([x[0] for x in self.logged()], ["BGEN", "YIELD"])
+        self.engine.wait_lens[0][4] = time.monotonic() - 1.2
+        self.until(lambda: len(self.logged()) > 2)
+        self.assertGreater(time.monotonic() - self.engine.wait_lens[0][4], 2.0)
+        self.comes_back()
+        read.join(20)
+        self.assertEqual([x[0] for x in self.logged()][:3], ["BGEN", "YIELD", "BGEN"])
 
 
 class GiveWayByNewTokensInOrder(tp.InOrder, GiveWayByNewTokens):

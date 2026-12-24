@@ -23,7 +23,7 @@ from unittest import mock
 import front.server as server
 from front.frontend import ChatTemplate
 from front.server import ByteTokenizer, EngineDied, Service, StrataEngine
-from front.test_parallel import InOrder
+from front.test_parallel import InOrder, in_line
 
 LONG = 20.0         # s: what must happen is waited for this long; nothing here is expected to take any of it
 SECRET = "hunter2"
@@ -457,8 +457,7 @@ class Requests(Scripted):
     def a_short_one_waits(self):
         """Another request at the control lines, with ten tokens to read."""
         with self.engine.slot_cv:
-            self.engine.waiting += 1
-            self.engine.wait_lens.append([[0] * 10, object(), (), self.engine.ctl_epoch, time.monotonic() + 3600, None, next(self.engine.arrivals)])   # (it looks all the time)
+            in_line(self.engine, [0] * 10, time.monotonic() + 3600, has_slot=True)      # (it looks all the time)
 
     def test_what_has_begun_ends_with_its_engine(self):
         """Also while nothing of it is on its way: a reply that waits for a slot, a read that gave way."""
@@ -640,6 +639,8 @@ class Requests(Scripted):
         """giveway_wake.  The engine says nothing, and here no half a second of silence ever passes, after which a read looks by itself: it asks the engine for the way because
         somebody has come, after its command went out, or before it had the lines itself.  Alone on the solo path, or in a slot.  Without the setting it looks at the next
         line of its progress."""
+        self.slots = 3                                  # (one is free for who comes: with reads_in_order no read gives way to somebody who would find none)
+        self.restart()
         e = self.engine
         for alone, before, wake in itertools.product((False, True), repeat=3):
             with self.subTest(alone=alone, before=before, wake=wake), mock.patch.object(e, "giveway_wake", wake):

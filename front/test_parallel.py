@@ -4,7 +4,6 @@ A fake engine (a Python script speaking the engine's GEN / BGEN / BT / BDONE / B
 real StrataEngine and Service, so the server's side is tested without a GPU: requests up to N run at once, more
 wait for a slot, /metrics shows the slots, each request's history row is its own, and a conversation's next turn
 goes back to the slot that holds it."""
-import itertools
 import json
 import random
 import sys
@@ -19,7 +18,7 @@ from types import SimpleNamespace
 from unittest import mock
 
 from front.frontend import ChatTemplate
-from front.server import (PARALLEL_MAX, ByteTokenizer, ConvCacheLog, Service, StrataEngine, engine_args, ids_text,
+from front.server import (PARALLEL_MAX, ByteTokenizer, ConvCacheLog, Service, StrataEngine, Waits, engine_args, ids_text,
                           parallel_args, serve)
 
 # The fake engine: one token every STEP seconds per active slot (a "window" serves every active slot at once);
@@ -500,11 +499,9 @@ class PickSlot(unittest.TestCase):
         """The clock by hand, and every look: a read that gave way finds the other's last look old and begins to count. The other looks again, then the whole server
         stands still, and the read is the first to go on. It has not looked for as long itself: it counts from the beginning, and the other one gets the lines."""
         import front.server as server
-        for pause, looks, in_order in ((3.0, True, False), (0.0, False, False), (3.0, True, True), (0.0, False, True)):
+        for pause, looks in ((3.0, True), (0.0, False)):
             e = self.engine(2)
-            e.in_order = in_order
             e.slot_cv, e.waiting, e.wait_lens, e.ctl_epoch, e.BEAT_S = threading.Condition(), 0, [], 0, 0.0   # (a heartbeat a look)
-            e.slotless, e.arrivals = {}, itertools.count()
             e.slot_cv.wait = lambda timeout=None: None
             e.gen, e.run, e.alive = 1, SimpleNamespace(ctl=threading.Lock(), gen=1), lambda: True
             clock = [1_000.0]
@@ -545,6 +542,19 @@ class PickSlot(unittest.TestCase):
         self.assertEqual(v[0]["state"], "decoding")
         self.assertEqual(v[0]["generated"], 4)
         self.assertEqual(v[1], {"slot": 1, "state": "idle", "held_tokens": 2})
+
+
+def in_line(engine, prompt, looked, turns=0, has_slot=False):
+    """Somebody among those who wait for the engine, of whom nothing else is there: when it last looked, how many turns it has waited, and whether it can go on without a free slot (that
+    matters with reads_in_order alone)."""
+    entry = [prompt, object(), (), engine.ctl_epoch - turns, looked]
+    if engine.in_order:
+        client = threading.Event()
+        client._ticket = next(engine.tickets)
+        entry = Waits(entry, client, -1 if has_slot else None)
+    engine.wait_lens.append(entry)
+    engine.waiting += 1
+    return entry
 
 
 class InOrder:
