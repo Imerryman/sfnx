@@ -7,7 +7,7 @@
 #   in a window, traced (BENCH/libtracer.so, where there is one); and last a card that begins a window 12 s after the others: the lab has to end there, without a token of that window;
 #   PARTS=more, 22 minutes: the six settings behind the eight (WIN_MORE), all on top of all eight, and all but one; two groups, the long text and three writers with and without them.
 #   BUT=NAME,NAME: which to leave out one at a time; none: 16 minutes. WITH=FNX_NAME=VALUE,...: settings of another part of the engine that one arm more has on top of them.
-#   PARTS=rest, 13 minutes: with all fourteen (and WITH) what PARTS=alone does with the eight: a prompt in windows of 32 rows, one read in bulk beside a stream, experts that move, the ring's tags
+#   PARTS=rest, 13 minutes: with all fourteen (and WITH) what PARTS=alone does with the eight, and a temperature of 0.6: a prompt in windows of 32 rows, one read in bulk beside a stream, experts that move, the ring's tags
 #   beginning again, no graphs, and the card that comes late.
 # It ends with 0 only if every test passed and every run came, with the settings, tokens, scores and sizes it was asked for. Where a test fails its setting stays out of the lab, with
 # what needs it, and the end is 1 all the same. So is a lab that ran out of time (HOLD: the seconds there are).
@@ -132,7 +132,7 @@ if [[ $PARTS == more ]]; then
     runs+=" $(arm) $Q $G $L $three"   # (today's times: its runs at the beginning read their texts' Engram rows from the disk)
 fi
 if [[ $PARTS == rest ]]; then   # what PARTS=alone does with the eight, with all fourteen
-    runs="$(arm) $Q $(scores today) $other $(arm $all $more)$with $Q $(scores with) $other $rare"
+    runs="$(arm) $Q $warm $(scores today) $other $(arm $all $more)$with $Q $warm $(scores with) $other $rare"
     who=1,40 late="$(arm $all $more)$with @FNX_DS41_LATE_CARD=1,40 @FNX_PIPE_GROUPS=2 $P"
 fi
 export FNX_MAX_CTX=262144 FNX_DS41_POOL_POSITIONS=262144

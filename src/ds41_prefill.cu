@@ -118,7 +118,10 @@ Engine::Engine(Model& m,int max_ctx,int lanes):m_(m),max_ctx_(max_ctx){
 void Engine::clear_rings(){
     stage_drain();
     for(auto* b:cb_){ck(cudaSetDevice(b->dev),"ds41 device");ck(cudaDeviceSynchronize(),"ds41 clear sync");}
-    for(auto* b:cb_){ck(cudaSetDevice(b->dev),"ds41 device");ds41::ring_clear(b->ring);}
+    for(auto* b:cb_){
+        ck(cudaSetDevice(b->dev),"ds41 device");ds41::ring_clear(b->ring);
+        ds41::turns_clear(b->share.turns,ds41::SHARE_WITNESSES);ds41::turns_clear(b->picks.turns,1);for(const auto& t:b->engram)ds41::turns_clear(t.share.turns,1);   // (they carry the tag, too)
+    }
 }
 void Engine::tags_room(unsigned n){if(tag_max_+n+1>=tag_end_){clear_rings();ds41::pool_restart(*m_.ds41_rt);tag_max_=1;++ring_restarts;}}
 void Engine::pf_clear_ring(int){}

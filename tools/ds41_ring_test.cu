@@ -29,6 +29,11 @@ struct Locked {
     void to(float* d, cudaStream_t st) const { ck(cudaMemcpyAsync(d, p, bytes, cudaMemcpyHostToDevice, st)); }
 };
 }
+// a launch's witness and nothing else (StageRing::turns, StageShare::turns)
+__global__ void k_witness(fnx::ds41::Turns t, int card, int count, int which, int use, unsigned* err) {
+    fnx::ds41::Patience patience(err);
+    fnx::ds41::witness_apart(t, card, count, which, use, patience);
+}
 constexpr int RING_APART = fnx::ds41::RING_PAIRS + 1;   // in this test alone: the pairs with their witness in a block of its own (StageRing::apart)
 int main(int argc, char** argv) {
     using namespace fnx::ds41;
@@ -218,6 +223,51 @@ int main(int argc, char** argv) {
             const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
             std::printf("%d peers mode %d: with one that never comes the others' %d sums end after %.1f s\n", peers, mode, CALLS, s);
             if (s > 20) throw std::runtime_error("a card that never comes holds up the others for too long");
+        }
+        {   // The rings are cleared and the tags begin again: the same sums with the same tag. What the others released before that must not stand for this time's release; three sums a clear, so that
+            // the third writes where the first was cleared, and only the second lies between
+            constexpr int T = 2, SUMS = 3;
+            const unsigned again = 5;
+            const auto values = [&](int c, int call) { std::vector<float> v(size_t(T) * N); for (size_t i = 0; i < v.size(); ++i) v[i] = (c + 1) * (call + 1) * (float((i * 7919 + 13) % 2003) - 1001.f) / 64; return v; };
+            const auto sums = [&](const char* when) {
+                std::vector<std::vector<float*>> got(static_cast<size_t>(peers));
+                for (int call = 0; call < SUMS; ++call)
+                    for (int c = 0; c < peers; ++c) {
+                        ck(cudaSetDevice(c));
+                        const auto v = values(c, call);
+                        ck(cudaMemcpy(x[c], v.data(), v.size() * 4, cudaMemcpyHostToDevice)), ck(cudaDeviceSynchronize());
+                        if (c + 1 == peers)   // all cards' values are there: the sum, on every card
+                            for (int d = 0; d < peers; ++d) ck(cudaSetDevice(d)), stage_sum(ring[d], x[d], T, tag[d], call, st[d]);
+                        if (c + 1 < peers) continue;
+                        for (int d = 0; d < peers; ++d) {
+                            std::vector<float> s(size_t(T) * N);
+                            unsigned e = 0;
+                            ck(cudaSetDevice(d)), ck(cudaStreamSynchronize(st[d])), ck(cudaMemcpy(s.data(), x[d], s.size() * 4, cudaMemcpyDeviceToHost)), ck(cudaMemcpy(&e, ring[d].err, 4, cudaMemcpyDeviceToHost));
+                            ++checks;
+                            bool right = !e;
+                            for (size_t i = 0; right && i < s.size(); ++i) { double w = 0; for (int k = 0; k < peers; ++k) w += double((k + 1) * (call + 1)) * (float((i * 7919 + 13) % 2003) - 1001.f) / 64; right = std::fabs(s[i] - w) <= 1e-4 * (1 + std::fabs(w)); }
+                            if (!right) throw std::runtime_error(std::string("tags that begin again, ") + when + ": sum " + std::to_string(call) + " on card " + std::to_string(d) + ", error bits " + std::to_string(e));
+                        }
+                    }
+            };
+            // the witness of the second sum on the first card alone, while the others do nothing: does it wait for them?
+            const auto waits = [&] {
+                Turns t = ring[0].turns;
+                t.tag = tag[0];
+                ck(cudaSetDevice(0)), k_witness<<<1, 256, 0, st[0]>>>(t, 0, peers, 1, 1, ring[0].err), ck(cudaGetLastError());
+                std::this_thread::sleep_for(std::chrono::milliseconds(100));
+                return cudaStreamQuery(st[0]) == cudaErrorNotReady;
+            };
+            for (int c = 0; c < peers; ++c) way(c, RING_APART), ck(cudaSetDevice(c)), ck(cudaDeviceSynchronize()), ring_clear(ring[c]), ck(cudaMemset(ring[c].err, 0, 4)), ck(cudaMemcpy(tag[c], &again, 4, cudaMemcpyHostToDevice));
+            sums("first");
+            if (waits()) throw std::runtime_error("tags that begin again: the witness of a sum that has been made is not there any more, so this test shows nothing");
+            for (int c = 0; c < peers; ++c) ck(cudaSetDevice(c)), ck(cudaDeviceSynchronize()), ring_clear(ring[c]);
+            checks += 2;
+            if (!waits()) throw std::runtime_error("tags that begin again: a card took a release from before the rings were cleared for the one it waits for");
+            for (int c = 1; c < peers; ++c) { Turns t = ring[c].turns; t.tag = tag[c]; ck(cudaSetDevice(c)), k_witness<<<1, 256, 0, st[c]>>>(t, c, peers, 1, 1, ring[c].err), ck(cudaGetLastError()); }   // (now they come)
+            for (int c = 0; c < peers; ++c) ck(cudaSetDevice(c)), ck(cudaDeviceSynchronize()), ring_clear(ring[c]);
+            sums("again");
+            std::printf("%d peers mode %d: the rings cleared and the same tag again: three sums right each time, and no release from before the clear is taken for a new one\n", peers, RING_APART);
         }
         for (const int late_mode : {int(RING_PAIRS), RING_APART}) {
             // Words without a tag (mode 3, and 4 with the witness apart): a card that comes after the others have given up leaves its old words behind, and a later sum may take them for its own. So the error has to stay

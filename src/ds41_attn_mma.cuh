@@ -50,7 +50,7 @@ struct KeySeg {
             if (id < 0 || id >= vis) return;
             const Compressed* y = r.compressed[id / PAGE] + id % PAGE;
             const uint4* q = reinterpret_cast<const uint4*>(y->code + seg * BA_SEG / 2);
-            c[0] = q[0], c[1] = q[1];
+            c[0] = q[0], c[1] = q[1], c[2] = c[3] = make_uint4(0, 0, 0, 0);   // (put() moves all four down)
             scale = reinterpret_cast<const unsigned*>(y->scale)[seg];
             kind = 2;
         }

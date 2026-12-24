@@ -19,7 +19,8 @@ import sys
 
 log, asked = sys.argv[1], sys.argv[2:]
 FREE = {"FNX_DS41_RING_TAGS", "FNX_DS41_GRAPH_LIMIT", "FNX_BDECODE_LEAVE_MIB"}
-EXACT = {"FNX_DS41_" + k for k in "WINDOW_FAST RING ROUTER16 SMALL_CODE MERGE SHARE SUM_HALVES SCORE_SHARE ENGRAM_SHARE".split()}   # no bit may hang on these either
+EXACT = {"FNX_DS41_" + k for k in "WINDOW_FAST RING ROUTER16 SMALL_CODE MERGE SHARE SUM_HALVES SCORE_SHARE ENGRAM_SHARE "
+         "WITNESS_APART SHARED_PLANES LOADS_FIRST WEIGHTS_ONCE SHARE_ONE LEAN_ATTENTION".split()}   # no bit may hang on these either
 COMPARED = {"1": "rows shed against none", "2": "whole chunks against", "3": "stopped, parked and read on", "0": "against windows", "": "against windows"}
 PIECES = ("FNX_DS41_BULK_BESIDE", "FNX_DS41_BULK_ROWS", "FNX_DS41_BULK_LEAST", "FNX_DS41_BULK_COPY", "FNX_DS41_BULK_CPU_US")
 missing, runs, changed, full, bits = [], [], {}, None, {}   # runs: what the log has, in order; changed: what the log itself has set by then
