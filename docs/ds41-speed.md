@@ -222,8 +222,6 @@ through the model that many rows at a time, a layer at a time, one chunk on each
   gets it only with the set in [ds41-window.md](ds41-window.md), "Kernels in another shape".
 - `FNX_DS41_BULK_TIMING=1` says where the cards' and the host's time in a read goes, `2` a line a layer. `FNX_DS41_BULK_PICKS=FILE` writes every layer's
   picks and which experts were in VRAM, also of a read that is thrown away because a window beside it failed. `lanes_decode turns=` (`serve/ds41/turn_ids.py`) reads an agent's turns over and over, setting by setting.
-- `FNX_DS41_ARENA_RUNS=1` (off by default, at the load; needs `FNX_DS41_CPU_PACK8=1` and four cards a stage): what a card copies of a cold expert lies in one run of the arena and one copy takes it, where three gather 54 pieces
-  of 87,040 bytes otherwise. The same bytes in other places: nothing else changes. `bin/ds41_copy_bench` measures both ways without a model.
 - For measuring one setting against another on one load, beside whatever else is going on: `FNX_LAB_SET=1` lets the engine take the line `SET NAME=VALUE`, and
   `FNX_LAB_TURNS=40,NAME=VALUE+NAME=VALUE` (a value's commas as colons) has them hold for the second and third of every four times 40 seconds; the log says when. That goes for `FNX_DS41_BULK_...` and for
   `_READ_LINE_STAND_MS` and `_BESIDE_TO`. `serve/ds41/line_lab.sh`: three streams write and a prompt comes every three seconds, the same work in every phase. `serve/ds41/read_arms.sh`: reads alone.

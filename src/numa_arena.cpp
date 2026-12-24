@@ -399,14 +399,12 @@ void ExpertShape::check() const {
 // ---------------------------------------------------------------- the arena
 NumaArena::NumaArena(const ExpertShape& s, const std::vector<int>& part_nodes, const std::vector<int>& slots,
                      const AllocOpts& o)
-    : s_(s), pack8_(o.pack8), runs_(o.runs), slots_(slots) {
+    : s_(s), pack8_(o.pack8), slots_(slots) {
     s_.check();
     const int P = (int) part_nodes.size(), nb = s_.nb();
     if (P < 1 || P > 4) throw std::runtime_error("NumaArena: 1 to 4 parts, not " + std::to_string(P));
     if (nb < P) throw std::runtime_error("NumaArena: " + std::to_string(nb) + " FF blocks over " + std::to_string(P) + " parts");
     if (slots_.empty()) throw std::runtime_error("NumaArena: no layers");
-    if (runs_ && (!pack8_ || !s_.gated || P != 2 || nb != 4 * RUN || unit_bytes(UP) != unit_bytes(DOWN)))
-        throw std::runtime_error("NumaArena: runs are for packed experts with " + std::to_string(4 * RUN) + " FF blocks over two parts");
     for (size_t l = 0; l < slots_.size(); ++l)
         if (slots_[l] < 0 || slots_[l] > 65535)
             throw std::runtime_error("NumaArena: layer " + std::to_string(l) + " has " + std::to_string(slots_[l]) + " slots");
@@ -488,10 +486,6 @@ size_t NumaArena::mat_off(int p, int l, int m) const {
 
 const uint8_t* NumaArena::unit(int p, int l, int m, int b, int s) const {
     const Part& pt = part_[(size_t) p];
-    if (runs_) {
-        static constexpr int AT[3][2] = {{0, 4}, {1, 5}, {2, 3}};   // [matrix][half]: which 18 of a slot's 108
-        return (const uint8_t*) pt.mem.p + pt.layer_off[(size_t) l] + ((size_t) s * 6 * RUN + (size_t) AT[m][b / RUN] * RUN + (size_t) (b % RUN)) * unit_bytes(m);
-    }
     return (const uint8_t*) pt.mem.p + pt.layer_off[(size_t) l] + mat_off(p, l, m) +
            ((size_t) b * (size_t) slots_[(size_t) l] + (size_t) s) * unit_bytes(m);
 }

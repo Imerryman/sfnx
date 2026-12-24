@@ -162,7 +162,6 @@ struct HostCards final : CardCopies {   // cards in host memory
     }
 };
 
-bool arena_runs = false;   // the arena's units as FNX_DS41_ARENA_RUNS has them
 struct Fixture {
     LoadPlan plan;
     std::vector<LoadedCard> cards{card_count};
@@ -186,7 +185,6 @@ struct Fixture {
         opts.hugetlb = opts.thp = false;
         opts.touch_threads = 1;
         opts.pack8 = true;
-        opts.runs = arena_runs;
         const int node = cpu::topology().nodes.at(0);
         arena = std::make_unique<cpu::NumaArena>(cpu::ExpertShape{N, FF, N, NEXP}, std::vector<int>{node, node}, slots, opts);
         for (int k = 0; k < card_count; ++k) {
@@ -509,10 +507,6 @@ int main() try {
         require(a == b && a == c, "the copies' timing changed when an expert moved");
         const auto d = traffic({depth, 0, -1, true}, 80), e = traffic({depth, 1, -1, true}, 80);
         require(d == e && a == d, "copies queued on the cards moved other experts");
-        arena_runs = true;
-        const auto r = traffic({depth, 1}, 80), q = traffic({depth, 1, -1, true}, 80);
-        arena_runs = false;
-        require(r == a && q == a, "with the arena's units in runs other experts moved");
     }
     require(unfinished > 0, "no Engine left a swap under way: nothing tested");
     {

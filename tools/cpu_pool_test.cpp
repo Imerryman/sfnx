@@ -746,33 +746,6 @@ void test_pack8_layout(const NumaArena& old, const NumaArena& packed) {
     if (!fails) ok("all G/U/D packed blocks match native bytes, same sizes");
 }
 
-// AllocOpts::runs: every unit has the bytes it has without, and a place of its own; a half is one run, gate, up and down of the first and down, gate and up of the second; down goes on over both
-void test_runs(const NumaArena& packed, const NumaArena& runs) {
-    constexpr int R = NumaArena::RUN;
-    bool same = runs.runs() && !packed.runs(), apart = true, order = true;
-    for (int p = 0; p < packed.parts(); ++p) {
-        same = same && runs.part_bytes(p) == packed.part_bytes(p);
-        std::vector<const uint8_t*> at;
-        for (int l = 0; l < packed.layers(); ++l)
-            for (int sl = 0; sl < packed.slots(l); ++sl) {
-                for (int m = NumaArena::GATE; m <= NumaArena::DOWN; ++m)
-                    for (int b = 0; b < packed.nbp(p); ++b) same = same && !std::memcmp(packed.unit(p, l, m, b, sl), runs.unit(p, l, m, b, sl), packed.unit_bytes(m)), at.push_back(runs.unit(p, l, m, b, sl));
-                const size_t u = runs.unit_bytes(NumaArena::UP);
-                for (int h = 0; h < 2; ++h)
-                    for (int m = NumaArena::GATE; m <= NumaArena::DOWN; ++m)
-                        for (int b = 0; b < R; ++b) order = order && runs.unit(p, l, m, h * R + b, sl) == runs.half(p, l, h, sl) + size_t((h ? (m + 1) % 3 : m) * R + b) * u;
-                for (int b = 1; b < 2 * R; ++b) order = order && runs.unit(p, l, NumaArena::DOWN, b, sl) == runs.unit(p, l, NumaArena::DOWN, 0, sl) + size_t(b) * runs.block_stride(l, NumaArena::DOWN);
-            }
-        std::sort(at.begin(), at.end());
-        const auto* const base = static_cast<const uint8_t*>(runs.mem(p).p);
-        for (size_t i = 0; i < at.size(); ++i) apart = apart && at[i] >= base && at[i] + runs.unit_bytes(0) <= (i + 1 < at.size() ? at[i + 1] : base + runs.part_bytes(p));
-    }
-    if (!same) fail("a unit in a run has other bytes");
-    if (!apart) fail("two units in one place, or one outside of its part");
-    if (!order) fail("a half is not one run");
-    if (!fails) ok("experts in runs: the same units, each half in one piece");
-}
-
 void test_pack8(int node, const ExpertShape& ds) {
     test_pack8_config();
     auto M = make_model("DS41 packed CPU", ds, 10.f, 2, 8, 51);
@@ -794,15 +767,6 @@ void test_pack8(int node, const ExpertShape& ds) {
         std::vector<Out> want;
         for (const auto& b : bs) want.push_back(reference(M, *plain, b));
         test_batches(M, *packed, bs, want, {1, 2});
-        opts.runs = true;
-        if (n != 2 || ds.nb() != 4 * NumaArena::RUN) {
-            bool refused = false;
-            try { (void) make_arena(M, nodes, opts); } catch (const std::runtime_error&) { refused = true; }
-            if (!refused) fail("runs where they do not go");
-        } else {
-            test_runs(*packed, *make_arena(M, nodes, opts));
-            test_batches(M, *make_arena(M, nodes, opts), bs, want, {1, 2});
-        }
         for (auto* a : {plain.get(), packed.get()}) {
             PoolOpts po;
             po.threads = 2;

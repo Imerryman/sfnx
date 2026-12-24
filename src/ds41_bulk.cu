@@ -759,13 +759,8 @@ struct BulkStage {
         const auto& a = *pool.arena;
         const int sn = s.blocks;
         const size_t slice = 3 * size_t(sn) * UNIT;
-        if (a.runs() && (G != 4 || sn != cpu::NumaArena::RUN || a.parts() != 2)) throw std::runtime_error("FNX_DS41_ARENA_RUNS needs four cards a stage");
         each([&](int c, CardBuf&, BulkCard& w) {
             after(w.up, w.unused[i]);
-            if (a.runs()) {
-                for (size_t e = 0; e < some.size(); ++e) copy(w.raw[i] + e * slice, a.half(c / 2, l, c % 2, a.slot_of(l, some[e])), slice, cudaMemcpyHostToDevice, w.up);
-                return record(w.ready[i], w.up);
-            }
             for (size_t e = 0; e < some.size(); ++e)
                 for (int m = cpu::NumaArena::GATE; m <= cpu::NumaArena::DOWN; ++m)
                     for (int q = 0; q < a.parts(); ++q) {
@@ -788,7 +783,6 @@ struct BulkStage {
             std::vector<Packed> launches;
         };
         std::vector<Group> groups;
-        const auto down_first = [&](int c) { return pool.arena->runs() && c % 2; };   // (NumaArena::half)
         for (size_t from = 0; from < split.copied.size(); from += RAW_EXPERTS)
             groups.push_back({turn++ % size_t(raws), {split.copied.begin() + long(from), split.copied.begin() + long(std::min(split.copied.size(), from + RAW_EXPERTS))}, {}});
         for (auto& g : groups)
@@ -802,8 +796,8 @@ struct BulkStage {
             stamp('r');
             for (const auto& j : g.launches)
                 launch(j, p.clamp_exp[size_t(l)],
-                       [&](int c, CardBuf&, BulkCard& w) { return bulk::Experts{w.raw[i] + (down_first(c) ? size_t(sn) * UNIT : 0), slice, nullptr, 2 * sn * 32, N, bulk::ExpertForm::PACKED_ROWS}; },
-                       [&](int c, CardBuf&, BulkCard& w) { return bulk::Experts{w.raw[i] + (down_first(c) ? 0 : 2 * size_t(sn) * UNIT), slice, nullptr, N, sn * 32, bulk::ExpertForm::PACKED_COLS}; },
+                       [&](int, CardBuf&, BulkCard& w) { return bulk::Experts{w.raw[i], slice, nullptr, 2 * sn * 32, N, bulk::ExpertForm::PACKED_ROWS}; },
+                       [&](int, CardBuf&, BulkCard& w) { return bulk::Experts{w.raw[i] + 2 * size_t(sn) * UNIT, slice, nullptr, N, sn * 32, bulk::ExpertForm::PACKED_COLS}; },
                        [&](int) { return sn * 32; });
             each([&](int, CardBuf& q, BulkCard& w) { record(w.unused[i], w.st); });
         }
