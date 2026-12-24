@@ -228,6 +228,7 @@ DS41_BIN += bin/ds41_admission_graph_test bin/ds41_migration_test bin/ds41_migra
 DS41_GOALS += bin/ds41_admission_graph_test bin/ds41_migration_test bin/ds41_migration_gpu_test
 DS41_BIN += bin/ds41_adapt_test
 DS41_GOALS += bin/ds41_adapt_test
+DS41_GOALS += bin/ds41_visits_test
 bin/ds41_admission_graph_test: build/tool_ds41_admission_graph_test.o
 	@mkdir -p bin
 	$(NVCC) $(NVFLAGS) -o $@ $^
@@ -315,6 +316,9 @@ build/ds41_adapt.o: src/ds41_adapt.cpp src/ds41_adapt.hpp $(STAMPS)
 	g++-14 $(CPU_POOL_FLAGS) $(CPU_DEFS) -fPIC -MD -MF build/ds41_adapt.d -c -o $@ src/ds41_adapt.cpp
 bin/ds41_adapt_test: tools/ds41_adapt_test.cpp src/ds41_adapt.hpp $(DS41_SRC) build/ds41_adapt.o build/expert_tier.o build/numa_arena.o $(wildcard data/ds41-layout/*.txt)
 	mkdir -p bin && g++-14 $(CPU_POOL_FLAGS) $(CPU_DEFS) -DFNX_DIR='"$(CURDIR)"' -o $@ $(filter %.cpp %.o,$^)
+# prompts read one behind the other: who has a stage's cards when (src/ds41_visits.hpp), on the CPU alone
+bin/ds41_visits_test: tools/ds41_visits_test.cpp src/ds41_visits.hpp src/ds41_crew.hpp tools/serve_reads.hpp src/env.hpp
+	mkdir -p bin && g++-14 -O2 -std=c++17 -Wall -Wextra -pthread -o $@ tools/ds41_visits_test.cpp
 build/tool_ds41_migration_gpu_test.o: tools/ds41_migration_test.cpp src/ds41_migration.hpp src/ds41_migration_cuda.cuh $(STAMPS)
 	@mkdir -p build
 	$(NVCC) $(NVFLAGS) -x cu -DFNX_DS41_MIGRATION_GPU -MD -MF build/tool_ds41_migration_gpu_test.d -c -o $@ $<
@@ -346,7 +350,7 @@ bin/pipe_chan_test: tools/pipe_chan_test.cpp src/prompt_passes.hpp src/pipe_chan
 	mkdir -p bin && g++-14 -O2 -std=c++17 -Wall $(CPU_DEFS) -o $@ tools/pipe_chan_test.cpp -lpthread
 
 # Real served control flow with instrumented Engine/Session operations; no CUDA headers or model (the row plan it includes asks which: not the 27B).
-bin/sfnx_server_test: tools/sfnx_server_test.cpp tools/sfnx.cpp tools/sfnx_server_fake.hpp tools/sfnx_input.hpp tools/serve_sched.hpp src/batch_plan.hpp src/env.hpp
+bin/sfnx_server_test: tools/sfnx_server_test.cpp tools/sfnx.cpp tools/sfnx_server_fake.hpp tools/sfnx_input.hpp tools/serve_sched.hpp tools/serve_reads.hpp src/batch_plan.hpp src/env.hpp
 	mkdir -p bin && g++-14 -O2 -std=c++17 -Wall -DFNX_27B=0 -DFNX_DS41=0 -pthread -o $@ tools/sfnx_server_test.cpp
 bin/pipe_state_test: tools/pipe_state_test.cpp src/seq_state.cpp src/engine.hpp src/pipe_state.hpp src/pipe_chan.hpp src/pipe_remote.hpp build/ncard build/model
 	mkdir -p bin && g++-14 -O2 -std=c++17 -Wall -I$(CUDA)/include $(CPU_DEFS) -pthread -o $@ tools/pipe_state_test.cpp src/seq_state.cpp

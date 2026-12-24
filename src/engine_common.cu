@@ -4,6 +4,7 @@
 #include "env.hpp"
 #include "graph_capture.hpp"
 #if FNX_DS41
+#include "ds41_bulk.hpp"
 #include "ds41_busy_clock.hpp"
 #include "ds41_prompt_pipeline.hpp"
 #include "ds41_verify_timing.hpp"
@@ -460,6 +461,9 @@ std::vector<BlockDraft> Engine::draft_block(const std::vector<int>& lanes,const 
 // ---- end ds41 WP11b
 // Every card idle before releasing graphs, block source and owned allocations.
 Engine::~Engine() {
+#if FNX_DS41
+    if (bulk_) bulk_->line(0, 0);   // (its threads launch on the cards)
+#endif
     if (remote_ && remote_next()) {   // ds41 WP5b: the last stage's process lets its engine go too
         try {
             remote_post(PK_END);
@@ -674,6 +678,7 @@ std::shared_ptr<Engine::SeqState> Engine::save_state(bool kv) {
 #if FNX_DS41
     // A parked lane takes the mark of a stopped read along, and whoever loads it reads on. A checkpoint is for going on from as it is.
     if (!kv) refuse_half_read(cur_, "save_state");
+    refuse_in_line("save_state");
 #endif
     auto s = std::make_shared<SeqState>();
     s->tokens = history_;
@@ -715,6 +720,7 @@ std::shared_ptr<Engine::SeqState> Engine::save_state(bool kv) {
 void Engine::load_state(const SeqState& s) {
     if (rec_on()) rec_line("Y");
     if (!pending_.empty() || !rows_pending_.lanes.empty() || sync_rows_ || stage_busy()) throw std::runtime_error("load_state: a window is not committed");
+    refuse_in_line("load_state");
     if ((int) s.tokens.size() + 1 > max_ctx_) throw std::runtime_error("load_state: the state does not fit the context");
     if (!s.kv && (history_.size() < s.tokens.size() || !std::equal(s.tokens.begin(), s.tokens.end(), history_.begin())))
         throw std::runtime_error("load_state: a checkpoint of another sequence (the engine does not hold its K/V)");
@@ -767,6 +773,7 @@ void Engine::pages_told(int pages) {
 void Engine::reset() {
     if (rec_on()) rec_line("Z");
     if (!pending_.empty() || !rows_pending_.lanes.empty() || sync_rows_ || stage_busy()) throw std::runtime_error("reset: a window is not committed");
+    refuse_in_line("reset");
     for (int c = 0; c < NCARD; ++c) {
         CardBuf& b = *cb_[c];
         const CardW& w = m_.cards[c];
