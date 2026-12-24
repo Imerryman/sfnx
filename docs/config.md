@@ -50,7 +50,7 @@ The front end reads these keys and stops at start on any other, naming it: `exe`
 `model_name`, `host`, `port`, `api_key`, `allowed_hosts`, `api_monitor`, `sampling`, `reasoning_effort`,
 `kept_texts`,
 `reasoning_budget_tokens`, `reasoning_close_retry`, `answer_room`, `fit_max_tokens`, `repeat_stop_tokens`,
-`anthropic_thinking`, `keep_past_reasoning`, `giveway_new_tokens`, `giveway_times`, `giveway_patience_s`, `capture`. The `vision` section takes `exe`, `cpu_exe`, `mmproj`, `model`, `gpu`, `threads`, `max_tokens`,
+`anthropic_thinking`, `keep_past_reasoning`, `giveway_new_tokens`, `giveway_times`, `capture`. The `vision` section takes `exe`, `cpu_exe`, `mmproj`, `model`, `gpu`, `threads`, `max_tokens`,
 `min_tokens`, `cuda_device`, and needs `--vision` in `args`. Unknown `sampling` keys stop the start too.
 
 `gpu_uuids: true` (default off): the engine gets the cards of `gpu` by their UUIDs, which the front end asks nvidia-smi for at the start, and not by number. DeepSeek's
@@ -69,12 +69,6 @@ and waits out any shorter cold read.
 
 `giveway_times: N` (default 2): how often one read gives way. Beside a read of a minute, agents ask for dozens of short turns, and from the third on
 they waited for its end. A request that has seen about eight others go first since it began to wait is the next one, so a long read among short ones comes to its end.
-
-`giveway_patience_s: N` (default 0: never; with `giveway_new_tokens`): a read that has stood in line for N seconds in all gives way no more, if it had at most 20,000
-tokens to read at first and has at most 8,192 left. Without it several short reads can go first between any two pieces of a middling one. A longer read gives way to its
-end as before, for whoever comes during its rest would wait for all of that. Replayed for DeepSeek on eight V100s, with the pauses of six recorded agents and read sizes
-from production, 5 seconds bring reads of 2,048 to 20,000 tokens from 12.9 to 11.8 s in the mean and 19 in 20 of them from 33 to 26 s; the short ones wait 0.1 s longer.
-With two or three agents it changes nothing.
 
 With `FNX_DS41_READ_LINE` a DeepSeek read that has only its last few tokens to go keeps its turn, whatever the settings here say: all it still waits for is its first token.
 
