@@ -1676,6 +1676,8 @@ class StrataEngine:
                                     run.slot_claims.add(reserved)
                             if reserved is not None:
                                 self._send(f"BYIELD {reserved}", run)
+                    if self.giveway_wake:
+                        give_way()                          # (for whoever came while the lines were free, and did not get them: nobody was there to be woken)
                     for x in self._control(cancel, pending.append, stop_when=others, on_quiet=give_way, run=run):
                         while pending:
                             t = pending.pop(0)
@@ -1801,6 +1803,8 @@ class StrataEngine:
                             live["prompt_read"] = self.progress[0]
                             live["read_tok_s"] = self.read_meter.rate()
                     try:
+                        if self.giveway_wake:
+                            ask()                           # (as above)
                         for x in self._control(cancel, pending.append, on_quiet=lambda: (ask(), note_progress()), run=run):
                             while pending:
                                 t = pending.pop(0)
