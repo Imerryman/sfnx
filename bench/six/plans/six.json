@@ -1,0 +1,45 @@
+{
+ "about": "the service's six cards (serve/sfnx-6card.json as it is) against the four-card service, ABBA: every test on the first pair of loads, all but the longest on the second; then six 200k conversations at once, past what the K/V pools hold before they lend",
+ "order": [
+  "six",
+  "four",
+  "four:solo,turn,short,lanes,long1,beside",
+  "six:solo,turn,short,lanes,long1,beside",
+  "six-full"
+ ],
+ "tests": [
+  "solo",
+  "swap",
+  "switch",
+  "turn",
+  "short",
+  "lanes",
+  "deep",
+  "long1",
+  "beside",
+  "long6"
+ ],
+ "layouts": {
+  "six": {
+   "serve": "sfnx-6card.json",
+   "env": {
+    "FNX_DECODE_TIMING": "1"
+   }
+  },
+  "four": {
+   "cards": 4,
+   "env": {
+    "FNX_DECODE_TIMING": "1"
+   }
+  },
+  "six-full": {
+   "serve": "sfnx-6card.json",
+   "tests": [
+    "full"
+   ],
+   "env": {
+    "FNX_DECODE_TIMING": "1"
+   }
+  }
+ }
+}

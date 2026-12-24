@@ -133,8 +133,8 @@ int main() {
         const long first = f.q[0].second;
         const auto hears = [&](const std::string& line) { std::istringstream is(line + "\n"); f.in.run(is); };
         f.in.owed[2] = f.in.owed[4] = first;   // (as the server notes it: 4 for the number alone)
-        hears("BGONE 2 " + std::to_string(first + 1)), hears("BGONE 2"), hears("BGONE 9 " + std::to_string(first));
-        expect(f.in.owed[2] == first, "BGONE under another number, without one or for no slot ends no claim");
+        hears("BGONE 2 " + std::to_string(first + 1)), hears("BGONE 2"), hears("BGONE 9 " + std::to_string(first)), hears("BGONE 2 " + std::to_string(first) + "x");
+        expect(f.in.owed[2] == first, "BGONE under another number, without one, for no slot or with more behind it ends no claim");
         hears("BGONE 2 " + std::to_string(first));
         expect(f.in.owed[2] == 0 && f.in.owed[4] == first, "BGONE ends the claim on its slot's lane");
         // the next one in the slot gives way as well, and the first one's line comes late, or twice

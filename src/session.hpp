@@ -60,6 +60,7 @@ struct GenStats {
     // layer's calls, wall and GPU; commits. The rest of decode_ms is the session's own host work
     double verify_ms = 0, verify_gpu_ms = 0, launch_ms = 0, draft_ms = 0, draft_gpu_ms = 0, commit_ms = 0;
     int draft_calls = 0;
+    int ahead = 0, ahead_kept = 0;   // windows started behind another on a guess (Engine::ahead), and those that stood
     // the conversation cache's part in a read: tokens of the prompt that some conversation held (more than reused: the rest had to be read
     // again), and the checkpoints made
     int matched = 0, saved = 0;
@@ -81,6 +82,11 @@ struct ReadHints {
     std::function<void(int, int)> under_way;
 #endif
 };
+
+// whether the draft layer reads the rows no draft is wanted after: a reply's last window, and an admission's one row. With two
+// processes, and with FNX_READ_TAIL, which leaves a prompt's last tokens to such a window; else, one process as it always
+// was, those cells of the draft layer stay unread
+bool reads_last_rows();
 
 struct CacheStats {   // of the whole cache, whichever of its sessions is asked: what they have on their lanes and what is parked, a state shared by several once
     int checkpoints = 0, parked = 0;
@@ -120,10 +126,14 @@ public:
     int lane() const { return lane_; }
     // the prompt (at least one token): every token but the last is read, starting from the longest usable cached state
     // (the live sequence when the prompt extends it, else a checkpoint at a message boundary, of the live sequence or
-    // of a parked one); the last goes through generate()'s first window. progress(done, total) after each read chunk.
+    // of a parked one); the last goes through generate()'s first window, and before it up to FNX_READ_TAIL tokens that
+    // would be a prompt pass of their own (unread()). progress(done, total) after each read chunk.
     // Refused (no pool pages or context for it): the engine holds the rows read so far, as after a progress that throws
     void read(const std::vector<int>& prompt, GenStats& st, const std::function<void(int, int)>& progress = {},
               const ReadHints& hints = {});
+    // the prompt's tokens the engine does not hold after a read(), its last always among them: the first window's rows,
+    // for a caller that runs that window itself in place of generate()
+    std::vector<int> unread() const { return std::vector<int>(prompt_.begin() + (long) e_.lane_pos(lane_), prompt_.end()); }
     CacheStats cache_stats() const;
     // the conversation to host memory (when the cache has room and it is long enough) and the lane emptied: its K/V
     // pages go back to the pool
@@ -157,6 +167,7 @@ public:
     bool prompt_checkpoint = false;
     bool shared_checkpoint = false;   // FNX_SHARED_CHECKPOINT=1: and one where a prompt parts from a conversation the cache holds (session_stops.hpp)
     bool speculate = true;   // false: one row a window, no drafts (the reference the speculative sampler must match)
+    bool ahead = true;       // false: no windows ahead (FNX_AHEAD), whatever the engine can (the reference for those)
     // up to max_new tokens after the prompt; emit(token) for each, in order (the stopping token included); stop: checked
     // between windows. The engine keeps every emitted token but the last
     Finish generate(int max_new, const Sampling& s, const std::function<void(int)>& emit, const std::atomic<bool>* stop,

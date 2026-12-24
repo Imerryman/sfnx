@@ -47,7 +47,8 @@ MAKEFLAGS += --no-builtin-rules
 .SUFFIXES:
 build: bin/sfnx bin/sfnx-vision
 test-bin: bin/fnx_run bin/batch_test bin/cache_test bin/sample_test bin/gguf_test bin/topk_test bin/qsa_split_test bin/sfnx_input_test bin/batch_plan_test \
-          bin/stage_test bin/pf_ring_plan_test bin/rope_test bin/card_check_test bin/ple_test bin/ff_split_test bin/split_plan
+          bin/stage_test bin/pf_ring_plan_test bin/rope_test bin/card_check_test bin/ple_test bin/ff_split_test bin/split_plan bin/kv_layout_test bin/lane_tables_test bin/graph_capture_test \
+          bin/xfer_bench bin/sum_direct_test
 CONFIG ?= serve/sfnx.json
 # The config is checked as the front end checks it before loading anything (front.check_config), so a config it would
 # refuse stops the install rather than a boot; what needs the model (the context against its trained length) the engine
@@ -138,6 +139,7 @@ NANO_GOALS += bin/cpu_pool_test bin/cpu_pool_bench
 # ds41 (WP5): the pipeline stages' CPU checks (src/pipe.hpp, src/pipe_sched.hpp, the prompt ring per stage) and their GPU
 # check without a model (tools/pipe_gpu_test.cu: the hand-off and a stage's ring on two cards)
 NANO_GOALS += bin/pipe_sched_test bin/pf_ring_plan_test bin/pipe_gpu_test
+NANO_GOALS += bin/kv_layout_test bin/lane_tables_test bin/graph_capture_test bin/sfnx_server_test
 # ds41 (WP6): the expert tier's CPU test, model-free as the pool's, and its kernels' test on a card (no model file)
 NANO_GOALS += bin/tier_test bin/tier_kern_test
 $(if $(and $(filter 0,$(FNX_NANO)),$(filter $(NANO_BIN),$(MAKECMDGOALS))),$(error $(filter $(NANO_BIN),$(MAKECMDGOALS)): make FNX_MODEL=nano))
@@ -151,6 +153,7 @@ nano: $(NANO_BIN) bin/sfnx bin/sfnx-vision bin/fnx_run
 # The stage-only GPU load tool accepts arbitrary ordinals. Eight cards require the full engine preflight.
 DS41_BIN := bin/ds41_probe bin/ds41_contract_test $(if $(and $(filter 1,$(FNX_DS41)),$(filter 8,$(FNX_NCARD))),,bin/ds41_load_test)
 DS41_GOALS := ds41 $(DS41_BIN) bin/gguf_test bin/sfnx_input_test bin/rope_test
+DS41_GOALS += bin/kv_layout_test bin/lane_tables_test bin/graph_capture_test bin/sfnx_server_test
 # ds41 WP8 attention goals begin
 DS41_BIN += bin/ds41_top_test bin/ds41_attn_test
 DS41_GOALS += bin/ds41_top_test bin/ds41_attn_test
@@ -280,7 +283,7 @@ bin/pf_ring_plan_test: tools/pf_ring_plan_test.cpp src/pf_ring_plan.hpp src/pipe
 	mkdir -p bin && g++-14 -O2 -std=c++17 -Wall $(CPU_DEFS) -o $@ tools/pf_ring_plan_test.cpp
 # ---- ds41 (WP5): the pipeline stages' table and their windows' scheduling (tickets, lane groups, slots, tag and commit
 # order) on the CPU alone
-bin/pipe_sched_test: tools/pipe_sched_test.cpp src/pipe.hpp src/pipe_sched.hpp src/model.hpp src/card_split.hpp src/gguf.hpp build/ncard build/model
+bin/pipe_sched_test: tools/serve_sched.hpp tools/pipe_sched_test.cpp src/pipe.hpp src/pipe_sched.hpp src/model.hpp src/card_split.hpp src/gguf.hpp build/ncard build/model
 	mkdir -p bin && g++-14 -O2 -std=c++17 -Wall $(CPU_DEFS) -o $@ tools/pipe_sched_test.cpp
 test-bin: bin/pipe_sched_test
 # the stages' hand-off and a stage's ring on real cards without a model (make FNX_MODEL=nano; NCARD cards, pair3's two)
@@ -288,6 +291,33 @@ bin/pipe_gpu_test: build/tool_pipe_gpu_test.o
 	@mkdir -p bin
 	$(NVCC) $(NVFLAGS) -o $@ $^
 # ---- end ds41 (WP5)
+# ---- ds41 (WP5b): two processes (src/pipe.hpp FNX_LAYERS): the last stage's process (Flash-Next's engine, a build of
+# its own card count), the channel between the processes on the CPU (two processes, no cards), and the hand-off and
+# channel between two processes on real cards without a model (pair3's two: one card each)
+bin/pipe_chan_test: tools/pipe_chan_test.cpp src/prompt_passes.hpp src/pipe_chan.hpp src/pipe_remote.hpp src/pipe.hpp src/model.hpp src/card_split.hpp src/gguf.hpp build/ncard build/model
+	mkdir -p bin && g++-14 -O2 -std=c++17 -Wall $(CPU_DEFS) -o $@ tools/pipe_chan_test.cpp -lpthread
+
+# Real served control flow with instrumented Engine/Session operations; no CUDA headers or model (the row plan it includes asks which: not the 27B).
+bin/sfnx_server_test: tools/sfnx_server_test.cpp tools/sfnx.cpp tools/sfnx_server_fake.hpp tools/sfnx_input.hpp tools/serve_sched.hpp src/batch_plan.hpp src/env.hpp
+	mkdir -p bin && g++-14 -O2 -std=c++17 -Wall -DFNX_27B=0 -DFNX_DS41=0 -pthread -o $@ tools/sfnx_server_test.cpp
+bin/pipe_state_test: tools/pipe_state_test.cpp src/seq_state.cpp src/engine.hpp src/pipe_state.hpp src/pipe_chan.hpp src/pipe_remote.hpp build/ncard build/model
+	mkdir -p bin && g++-14 -O2 -std=c++17 -Wall -I$(CUDA)/include $(CPU_DEFS) -pthread -o $@ tools/pipe_state_test.cpp src/seq_state.cpp
+# a lone lane's reply with windows ahead (FNX_AHEAD): the real session over an engine made of two small tables
+bin/session_ahead_test: tools/session_ahead_test.cpp src/session.cpp src/seq_state.cpp src/session.hpp src/engine.hpp src/env.hpp build/ncard build/model
+	mkdir -p bin && g++-14 -O2 -std=c++17 -Wall -I$(CUDA)/include $(CPU_DEFS) -pthread -o $@ tools/session_ahead_test.cpp src/session.cpp src/seq_state.cpp
+test-bin: bin/sfnx_server_test bin/pipe_state_test bin/session_ahead_test
+bin/batch_together_test: tools/batch_together_test.cpp src/batch.cpp src/session.cpp src/seq_state.cpp src/batch.hpp src/batch_plan.hpp src/session.hpp src/engine.hpp src/env.hpp build/ncard build/model
+	mkdir -p bin && g++-14 -O2 -std=c++17 -Wall -I$(CUDA)/include $(CPU_DEFS) -pthread -o $@ tools/batch_together_test.cpp src/batch.cpp src/session.cpp src/seq_state.cpp
+test-bin: bin/batch_together_test
+
+bin/pipe2_gpu_test: build/tool_pipe2_gpu_test.o
+	@mkdir -p bin
+	$(NVCC) $(NVFLAGS) -o $@ $^
+test-bin: bin/pipe_chan_test
+ifeq ($(FNX_27B)$(FNX_NANO)$(FNX_DS41),000)
+test-bin: bin/sfnx_stage
+endif
+# ---- end ds41 (WP5b)
 # YaRN's band, angles and magnitude against ggml's, on the CPU alone
 bin/rope_test: tools/rope_test.cpp src/rope.hpp
 	mkdir -p bin && g++-14 -O2 -std=c++17 -Wall -o $@ tools/rope_test.cpp
@@ -296,10 +326,20 @@ bin/card_check_test: tools/card_check_test.cpp src/card_check.hpp src/peer_probe
 	mkdir -p bin && g++-14 -O2 -std=c++17 -Wall $(CPU_DEFS) -o $@ tools/card_check_test.cpp
 # the FF split's rule (src/ff_split.hpp) against the V100 box's numbers, and the split a GGUF would get on given cards
 # (bin/split_plan MODEL.gguf FREE_MIB,...: the budget src/ff_split_gguf.hpp reads, no CUDA), on the CPU alone
-bin/ff_split_test: tools/ff_split_test.cpp src/ff_split.hpp src/card_split.hpp src/model.hpp build/ncard build/model
-	mkdir -p bin && g++-14 -O2 -std=c++17 -Wall $(CPU_DEFS) -o $@ tools/ff_split_test.cpp
-bin/split_plan: tools/split_plan.cpp src/ff_split.hpp src/ff_split_gguf.hpp src/card_split.hpp src/model.hpp src/gguf.cpp src/gguf.hpp src/ple_io.hpp build/ncard build/model
+bin/ff_split_test: tools/ff_split_test.cpp src/gguf.cpp src/ff_split_gguf.hpp src/kv_capacity.hpp src/pipe.hpp src/ff_split.hpp src/card_split.hpp src/model.hpp build/ncard build/model
+	mkdir -p bin && g++-14 -O2 -std=c++17 -Wall $(CPU_DEFS) -o $@ tools/ff_split_test.cpp src/gguf.cpp
+bin/split_plan: tools/split_plan.cpp src/ff_split.hpp src/ff_split_gguf.hpp src/kv_capacity.hpp src/pipe.hpp src/card_split.hpp src/model.hpp src/gguf.cpp src/gguf.hpp src/ple_io.hpp build/ncard build/model
 	mkdir -p bin && g++-14 -O2 -std=c++17 -Wall $(CPU_DEFS) -o $@ tools/split_plan.cpp src/gguf.cpp
+bin/kv_capacity: tools/kv_capacity.cpp src/kv_capacity.hpp src/kernels.hpp src/model.hpp src/card_split.hpp build/ncard build/model
+	mkdir -p bin && g++-14 -O2 -std=c++17 -Wall -I$(CUDA)/include $(CPU_DEFS) -o $@ tools/kv_capacity.cpp
+bin/kv_layout_test: tools/kv_layout_test.cpp src/kv_capacity.hpp src/kernels.hpp src/model.hpp src/card_split.hpp build/ncard build/model
+	mkdir -p bin && g++-14 -O2 -std=c++17 -Wall -I$(CUDA)/include $(CPU_DEFS) -o $@ tools/kv_layout_test.cpp
+# the tables a batched window's graph finds its lanes by, for every model that runs in stages: no address in them without room behind it
+bin/lane_tables_test: tools/lane_tables_test.cpp src/lane_tables.hpp src/model.hpp src/card_split.hpp src/gguf.hpp build/ncard build/model
+	mkdir -p bin && g++-14 -O2 -std=c++17 -Wall $(CPU_DEFS) -o $@ tools/lane_tables_test.cpp
+# a window's graph on every card, recorded over a stand-in for CUDA that fails at each of its calls in turn
+bin/graph_capture_test: tools/graph_capture_test.cpp src/graph_capture.hpp build/ncard build/model
+	mkdir -p bin && g++-14 -O2 -std=c++17 -Wall -I$(CUDA)/include -pthread -o $@ tools/graph_capture_test.cpp
 # ---- ds41 (WP3): the CPU expert pool on the CPU alone (g++, no CUDA): src/cpu_pool.*, src/numa_arena.*. Its kernels are
 # Broadwell's AVX2 tier; fp-contract off keeps every product and sum where src/cpu_mx_ref.hpp states them (the test holds
 # the kernels to it bit for bit). The test's dequant reference is ggml's MXFP4 to_float, compiled from $(LLAMA)'s
@@ -317,9 +357,9 @@ bin/cpu_pool_bench: tools/cpu_pool_bench.cpp $(CPU_POOL_DEP)
 # ---- end ds41 (WP3)
 # ---- ds41 (WP6): the expert tier. Its policy (src/expert_tier.*: placement by route share per byte, heat admission) and
 # the cards' side of the mailbox (src/tier_dev.hpp, the kernels' own functions), tested on the CPU with the pool and
-# Maya's profiles (data/expert-routes-ds41*.bin); Nano's engine links them with the pool (src/nano_tier.cu, FNX_CPU_POOL=1)
+# DeepSeek's start (data/expert-routes-ds41.bin); Nano's engine links them with the pool (src/nano_tier.cu, FNX_CPU_POOL=1)
 TIER_DEP := src/expert_tier.cpp src/expert_tier.hpp src/tier_dev.hpp src/env.hpp
-bin/tier_test: tools/tier_test.cpp tools/ref_tokens.hpp $(TIER_DEP) $(CPU_POOL_DEP) data/expert-routes-ds41.bin data/expert-routes-ds41-seed.bin
+bin/tier_test: tools/tier_test.cpp tools/ref_tokens.hpp $(TIER_DEP) $(CPU_POOL_DEP) data/expert-routes-ds41.bin
 	mkdir -p bin && g++-14 $(CPU_POOL_FLAGS) -DFNX_DIR='"$(CURDIR)"' -o $@ tools/tier_test.cpp src/expert_tier.cpp src/cpu_pool.cpp src/numa_arena.cpp
 # the engine's objects of the pool and the policy: g++ with the pool's own flags (its AVX2 kernels, no contraction)
 build/cpu_pool.o: src/cpu_pool.cpp $(CPU_POOL_DEP) $(STAMPS)
@@ -354,6 +394,8 @@ ENG_EXTRA += $(if $(filter 1,$(FNX_DS41)),build/ds41_tier.o build/ds41_adapt.o b
 # ds41 (WP6): Nano's engine with its CPU expert tier (src/nano_tier.cu; off unless FNX_CPU_POOL=1) and the pool it drives
 ENG_EXTRA += $(if $(filter 1,$(FNX_NANO)),build/nano_tier.o build/cpu_pool.o build/numa_arena.o build/expert_tier.o,)
 ENG_OBJ := build/gguf.o $(if $(filter 1,$(FNX_DS41)),build/ds41_engine_model.o,build/model.o) build/ple_io.o build/store.o $(KERN_OBJ) build/moe_mma.o build/$(ENG_MODEL)engine.o build/engine_common.o build/peer_probe.o build/$(ENG_MODEL)prefill.o build/session.o build/batch.o $(ENG_EXTRA)
+ENG_OBJ += build/seq_state.o
+ENG_OBJ += $(if $(ENG_MODEL),,build/sum_direct.o)   # FNX_RING_DIRECT, engine.cu's windows
 ENG_OBJ += build/engine_stages.o   # ds41 (WP5): the pipeline stages' windows (a model without stages compiles its stubs)
 PIC := -Xcompiler -fPIC
 build/ds41_model_loader.o: src/ds41_model.cpp $(STAMPS)
@@ -385,10 +427,18 @@ bin/s27_run: build/tool_s27_run.o $(ENG_OBJ)
 bin/s27_bw_probe: build/tool_s27_bw_probe.o
 	@mkdir -p bin
 	$(NVCC) $(NVFLAGS) -o $@ $^
-bin/kbench bin/s27_probe bin/s27_ring_test bin/moe_mma_bench bin/topk_test bin/qsa_split_test: bin/%: build/tool_%.o $(KERN_OBJ) build/moe_mma.o
+bin/kbench bin/s27_probe bin/s27_ring_test bin/moe_mma_bench bin/topk_test bin/qsa_split_test bin/kv_page_test: bin/%: build/tool_%.o $(KERN_OBJ) build/moe_mma.o
+	@mkdir -p bin
+	$(NVCC) $(NVFLAGS) -o $@ $^
+# the sums straight to every card (src/sum_direct.cu) on the cards: values, their range, a card that never comes
+bin/xfer_bench bin/sum_direct_test: bin/%: build/tool_%.o build/sum_direct.o $(KERN_OBJ) build/moe_mma.o
 	@mkdir -p bin
 	$(NVCC) $(NVFLAGS) -o $@ $^
 bin/sfnx: build/tool_sfnx.o $(ENG_OBJ)
+	@mkdir -p bin
+	$(NVCC) $(NVFLAGS) -o $@ $^ -lcublas -lcuda -lpthread
+# ds41 (WP5b): the last stage's process of two (tools/sfnx_stage.cpp; Flash-Next's engine)
+bin/sfnx_stage: build/tool_sfnx_stage.o $(ENG_OBJ)
 	@mkdir -p bin
 	$(NVCC) $(NVFLAGS) -o $@ $^ -lcublas -lcuda -lpthread
 bin/fnx_run bin/sample_test bin/cache_test bin/lanes_test bin/batch_test bin/nano_top_test: bin/%: build/tool_%.o $(ENG_OBJ)
@@ -400,6 +450,8 @@ bin/fnx_run bin/sample_test bin/cache_test bin/lanes_test bin/batch_test bin/nan
 # model's code (gguf, model) to the library
 LAB_OBJ := $(KERN_OBJ) build/moe_mma.o build/engine.o build/engine_common.o build/peer_probe.o build/prefill.o build/session.o build/batch.o build/pic/tool_fnx_run.o
 LAB_OBJ += build/engine_stages.o   # ds41 (WP5)
+LAB_OBJ += build/sum_direct.o
+LAB_OBJ += build/seq_state.o       # shared host state accounting/destruction must resolve inside the lab too
 build/pic/tool_fnx_run.o: tools/fnx_run.cpp $(STAMPS)
 	@mkdir -p build/pic
 	$(NVCC) $(NVFLAGS) -Xcompiler -fPIC -DFNX_LAB_LIB -MD -MF build/pic/tool_fnx_run.d -c -o $@ $<
@@ -419,7 +471,7 @@ lab: bin/fnx_lab bin/fnx_hold build/libfnx_lab.so
 # (tools/lab_proto.hpp). A new hash names a new stamp file, which rebuilds both objects. A count other than 3 joins the
 # hash (a two-card worker refuses a three-card holder); three cards' hash is the sources' alone, so prod's holder
 # stamp follows only the loader's code
-LOADER_SRC := src/model.cpp src/model.hpp src/ple_io.cpp src/ple_io.hpp src/card_split.hpp src/ff_split.hpp src/ff_split_gguf.hpp src/gguf.cpp src/gguf.hpp src/store.cpp src/store.hpp tools/lab_proto.hpp
+LOADER_SRC := src/model.cpp src/model.hpp src/ple_io.cpp src/ple_io.hpp src/card_split.hpp src/ff_split.hpp src/ff_split_gguf.hpp src/kv_capacity.hpp src/pipe_chan.hpp src/pipe_state.hpp src/gguf.cpp src/gguf.hpp src/store.cpp src/store.hpp tools/lab_proto.hpp
 $(if $(filter-out $(wildcard $(LOADER_SRC)),$(LOADER_SRC)),$(error loader sources missing: $(filter-out $(wildcard $(LOADER_SRC)),$(LOADER_SRC))))
 LOADER_REV := $(shell { cat $(LOADER_SRC); [ $(FNX_NCARD) = 3 ] || echo ncard $(FNX_NCARD); } | sha1sum | cut -c1-16)
 build/loader_rev.$(LOADER_REV):
@@ -516,7 +568,7 @@ bin/block_source_test: tools/block_source_test.cpp src/block_source.hpp
 	mkdir -p bin
 	g++-14 -O2 -std=c++17 -Wall -Wextra -o $@ $<
 # The real Session and BatchDecoder with a deterministic Engine, using CUDA headers for types only.
-bin/ds41_session_test: tools/ds41_session_test.cpp tools/lanes_decode_report.hpp src/session.cpp src/batch.cpp $(wildcard src/*.hpp) $(STAMPS)
+bin/ds41_session_test: tools/ds41_session_test.cpp tools/lanes_decode_report.hpp tools/serve_sched.hpp src/session.cpp src/batch.cpp $(wildcard src/*.hpp) $(STAMPS)
 	mkdir -p bin
 	g++-14 -O1 -std=c++17 -Wall -Wextra -pthread $(CPU_DEFS) -I$(CUDA)/include -o $@ $(filter %.cpp,$^)
 # ---- end ds41 WP11b

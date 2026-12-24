@@ -3,12 +3,15 @@
 // must equal its conversation's alone. For 1, 2, 3 and 6 lanes (prompts reused round-robin): the window time and the
 // total tokens a second. With FNX_BATCH_DRAFTS (lookup or 1) the same again with drafts in the batched windows
 // (BatchDecoder: several rows a lane, each lane cut back to what it accepts, lanes leaving as they finish), greedy and
-// equal to alone; then a sampled run at 3 lanes, which must only run (its tokens differ by chance). bin/batch_test and
-// the lab's "batch" command.
+// equal to alone; then a sampled run at 3 lanes, which must only run (its tokens differ by chance). Then lanes that sample
+// with penalties of their own, decoding together and each alone, with as many drafts a window: the same drafts stand and the
+// same tokens come, so no lane drafts by another's (FNX_DRAFT_LANES=1 has them in one call). bin/batch_test and the lab's
+// "batch" command.
 #pragma once
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <random>
 #include <vector>
 
@@ -94,6 +97,7 @@ inline int batch_check(const fnx::Model& m, fnx::Engine& e, const fnx::Mtp& mtp,
         }
     };
     // windows until every lane has gen tokens or ended its reply: the tokens per lane, windows, rows, ms
+    fnx::BatchDecoder* with = &dec;
     auto run = [&](std::vector<fnx::BatchLane>& bl, std::vector<std::vector<int>>& got, int& windows, int& rows, double& ms) {
         const int n = (int) bl.size();
         got.assign((size_t) n, {});
@@ -112,10 +116,10 @@ inline int batch_check(const fnx::Model& m, fnx::Engine& e, const fnx::Mtp& mtp,
             if (ls.empty()) break;
             fnx::BatchDecoder::fit(ls);
             const auto t0 = std::chrono::steady_clock::now();
-            const auto out = dec.window(ls, limit, [&](int i, int t) { got[(size_t) idx[(size_t) i]].push_back(t); });
+            const auto out = with->window(ls, limit, [&](int i, int t) { got[(size_t) idx[(size_t) i]].push_back(t); });
             ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
             ++windows;
-            rows += dec.last_rows;
+            rows += with->last_rows;
             for (size_t i = 0; i < out.size(); ++i)
                 if (out[i].eos) ended[(size_t) idx[i]] = true;
         }
@@ -162,6 +166,45 @@ inline int batch_check(const fnx::Model& m, fnx::Engine& e, const fnx::Mtp& mtp,
         std::printf("3 lanes sampled (temperature 0.6, top_p 0.95, presence 1.0): %d windows, %.1f rows a window, %.1f tokens/s in all%s\n",
                     windows, (double) rows / windows, tokens * 1000.0 / ms, in_vocab ? "" : ": A TOKEN OUT OF THE VOCABULARY");
         dok = dok && in_vocab;
+    }
+    if (fnx::batch_drafts() == fnx::BatchDrafts::mtp) {   // each lane its own penalties, or none
+        setenv("FNX_BATCH_FIXED", "3", 1);   // the row plan aside: it shares a window's rows out over the lanes there are
+        fnx::BatchDecoder fixed(e, 4, 0, eos, fnx::batch_drafts());
+        unsetenv("FNX_BATCH_FIXED");
+        with = &fixed;
+        std::vector<fnx::Sampling> own(4);
+        for (fnx::Sampling& s : own) s.temperature = 0.8f, s.top_p = 0.95f;
+        own[1].pen_present = 1.5f, own[1].pen_last_n = 64;
+        own[2].pen_repeat = 1.3f, own[2].pen_freq = 0.4f, own[2].pen_last_n = 256;
+        own[3].pen_present = -1.0f, own[3].pen_last_n = 32;
+        const int n = (int) own.size();
+        struct Said { std::vector<int> tokens; long offered = 0, accepted = 0; };
+        std::vector<Said> together((size_t) n), alone((size_t) n);
+        for (int only = -1; only < n; ++only) {   // all of them, then each by itself on the same lane, with the same draws
+            std::vector<fnx::BatchLane> all, bl;
+            start(n, own[0], all);
+            for (int r = 0; r < n; ++r) {
+                all[(size_t) r].s = own[(size_t) r];
+                if (only < 0 || only == r) bl.push_back(all[(size_t) r]);
+            }
+            std::vector<std::vector<int>> got;
+            int windows = 0, rows = 0;
+            double ms = 0;
+            run(bl, got, windows, rows, ms);
+            for (size_t i = 0; i < bl.size(); ++i)
+                (only < 0 ? together : alone)[only < 0 ? i : (size_t) only] = {got[i], bl[i].offered, bl[i].accepted};
+        }
+        with = &dec;
+        int same = 0;
+        long offered = 0, accepted = 0;
+        for (int r = 0; r < n; ++r) {
+            const Said &t = together[(size_t) r], &a = alone[(size_t) r];
+            same += t.tokens == a.tokens && t.offered == a.offered && t.accepted == a.accepted;
+            offered += t.offered, accepted += t.accepted;
+        }
+        std::printf("%d lanes sampled, each with penalties of its own or none, 3 drafts a window: drafts %ld of %ld; %d of %d lanes as alone, drafts and tokens\n",
+                    n, accepted, offered, same, n);
+        dok = dok && same == n && accepted > 0;
     }
     for (int i : lanes) {
         e.use_lane(i);

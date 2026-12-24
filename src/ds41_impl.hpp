@@ -125,7 +125,7 @@ struct CardBuf {
     CopyJob *commit_jobs=nullptr,*rows_commit_jobs=nullptr;
     float *mtp_emb=nullptr,*mtp_src=nullptr,*mtp_logits=nullptr,*mtp_bv=nullptr,*mtp_pen_par=nullptr,*mtp_tk_v=nullptr;
     int *mtp_bi=nullptr,*mtp_ctl=nullptr,*mtp_pen=nullptr,*mtp_tk_i=nullptr,*mtp_zero=nullptr;unsigned* mtp_tk_err=nullptr;
-    struct GraphSlot {cudaGraphExec_t exec=nullptr;std::vector<int> key;unsigned long long used=0;};
+    struct GraphSlot {cudaGraphExec_t exec=nullptr;std::vector<cudaGraphExec_t> rest;std::vector<int> key;unsigned long long used=0;};   // rest: none here (engine_impl.hpp)
     static constexpr int GSLOTS=4;
     std::vector<GraphSlot> win_graphs=std::vector<GraphSlot>((MAXT+1)*GSLOTS),mtp_graphs=win_graphs,batch_graphs=win_graphs;
     std::vector<std::vector<GraphSlot>> mtp_lane_graphs;

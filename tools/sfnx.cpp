@@ -42,10 +42,14 @@
 #include <thread>
 #include <vector>
 
+#ifdef SFNX_SERVER_TEST
+#include "sfnx_server_fake.hpp"
+#else
 #include "../src/batch.hpp"
 #include "../src/engine.hpp"
-#include "../src/env.hpp"
 #include "../src/session.hpp"
+#endif
+#include "../src/env.hpp"
 #include "sfnx_input.hpp"
 #include "serve_clone.hpp"
 #include "serve_pages.hpp"
@@ -417,6 +421,14 @@ struct Server {
     std::shared_ptr<fnx::ConvCache> cache;
     std::vector<Slot> slots;
     long clock = 0;
+    // FNX_READ_DECODE_SHARE=s (0 to 0.5; default 0, one window after each chunk): while a long prompt is read, the decoding
+    // lanes get about s of the time: after each pass but the last, windows until they have run s / (1 - s) of the pass's
+    const double read_share = [] {
+        const double v = fnx::env_num("FNX_READ_DECODE_SHARE", 0.0);
+        if (!(v >= 0.0 && v <= 0.5)) throw std::runtime_error("FNX_READ_DECODE_SHARE: 0 to 0.5");
+        if (FNX_DS41 && v > 0.0) throw std::runtime_error("FNX_READ_DECODE_SHARE: DeepSeek's reads have FNX_DS41_BULK_SHARED_PCT");
+        return v;
+    }();
     int reading = -1;   // the slot whose prompt is being read (its lane is never parked for room)
     std::unique_ptr<fnx::BatchDecoder> dec;   // FNX_BATCH_DRAFTS: the batched windows carry drafts
 #if FNX_DS41
@@ -441,7 +453,7 @@ struct Server {
 #if FNX_DS41
     const bool pipe_on = fnx::ds41::server_pipe_option(pair_windows, fnx::nstages(), fnx::windows_at_once());
 #else
-    static constexpr bool pipe_on = false;
+    const bool pipe_on = fnx::staged() && fnx::stage_slots() >= 2;
 #endif
 
     void settle_pipe(fnx::BatchDecoder::Pending& p, const std::vector<int>& rows) {
@@ -568,6 +580,7 @@ struct Server {
         for (int i = 1; i < a.batch; ++i) lane_for(i);
         if (a.batch > 1 && fnx::batch_drafts() != fnx::BatchDrafts::off)
             dec = std::make_unique<fnx::BatchDecoder>(e, a.K, a.lookup, EOS, fnx::batch_drafts());
+        e.prefill_windows = [this] { return any_decoding(); };   // progress() below runs their windows
 #if !FNX_DS41
         e.warm_graphs();
 #else
@@ -853,10 +866,12 @@ struct Server {
                 return true;
             }
             for (int i : rows) ++slots[(size_t) i].rounds;
-            const auto got = dec->window(ls, limit, [&](int r, int tok) {
+            auto emit = [&](int r, int tok) {
                 say("BT " + std::to_string(rows[(size_t) r]) + " " + std::to_string(tok));
                 ++slots[(size_t) rows[(size_t) r]].produced;
-            });
+            };
+            std::vector<fnx::BatchDecoder::Emitted> got;
+            got = dec->window(ls, limit, emit);
             for (size_t r = 0; r < rows.size(); ++r) {
                 const int i = rows[r];
                 if (got[r].eos) finish_slot(i, fnx::Finish::stop);
@@ -920,7 +935,8 @@ struct Server {
                 ~Since() { at = std::chrono::steady_clock::now(); }
             } mark{since};
 #else
-        return [this, slot, seq](int done, int total) {
+        auto since = std::make_shared<std::chrono::steady_clock::time_point>(std::chrono::steady_clock::now());
+        return [this, slot, seq, since](int done, int total) {
 #endif
             say_progress(done, total);
 #if FNX_DS41
@@ -963,20 +979,35 @@ struct Server {
                 std::fprintf(stderr, "sfnx: slot %d deferred decode at prompt row %d of %d\n", slot, done, total);
                 return;
             }
+#else
+            const auto t0 = std::chrono::steady_clock::now();
+            const std::chrono::duration<double> pass = t0 - *since;
+            // nothing after the last pass (at most a first window's rows left): the read's first token is next, and then its
+            // lane decodes with the others. A prompt of one pass reads as fast as without a share. A pass's chunks are
+            // reported one by one once all of it is read: what the lane holds by now says whether it was the last
+            const int read = std::max(done, e.lane_pos(e.lane()));
+            const double budget_s = read < total - fnx::MAXT ? pass.count() * read_share / (1.0 - read_share) : 0.0;
 #endif
             try {
-                decode_step();
 #if FNX_DS41
+                decode_step();
                 if (paced) pace.served(std::chrono::steady_clock::now());
                 while (turn && any_decoding() && std::chrono::steady_clock::now() - now < took * shared.part) {
                     if (in.stop_now || (slot >= 0 ? in.yielded(slot, seq) || in.bstopped(slot, seq) : solo_yield_to(seq) >= 0)) throw Interrupted{done};
                     if (!decode_step()) break;
                 }
+#else
+                do {
+                    if (!decode_step()) break;
+                } while (any_decoding() && !in.stop_now && std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count() < budget_s);
 #endif
                 drain_pipe();   // (the next chunk, or a checkpoint, needs the engine)
             } catch (const fnx::Refused& ex) {
                 throw std::runtime_error(std::string("a decoding window during a prompt read: ") + ex.what());
             }
+#if !FNX_DS41
+            *since = std::chrono::steady_clock::now();
+#endif
         };
     }
 
@@ -1024,7 +1055,7 @@ struct Server {
         return -1;
     }
 
-    void solo(const GenReq& r, [[maybe_unused]] bool images) {
+    void solo(const GenReq& r, [[maybe_unused]] bool images = false) {
         drain_pipe();
         const Running running(in, r.seq);
         yield_said = false;
@@ -1113,6 +1144,15 @@ struct Server {
                      slot, st.prompt_tokens, st.reused, st.prompt_tokens - st.reused, st.prompt_ms, st.generated, st.decode_ms,
                      st.generated * 1000.0 / std::max(1.0, st.decode_ms), st.drafts_accepted, st.drafts_offered, st.rounds, st.lookup_rounds,
                      st.decode_ms / std::max(1, st.rounds), e.captures_solo, e.captures_batched, e.captures_draft, e.captures_ms);
+        // FNX_DECODE_TIMING=1: where its rounds went (with two processes the windows' card time is the first stage's)
+        static const bool timing = fnx::env_flag("FNX_DECODE_TIMING");
+        if (timing && st.rounds)
+            std::fprintf(stderr, "sfnx: slot %d: a round: verify %.2f ms (cards %.2f, launch %.2f), %.2f draft calls %.2f ms (cards %.2f), commit %.2f, "
+                                 "the rest %.2f; %.2f rows a window; %d windows started ahead, %d kept\n",
+                         slot, st.verify_ms / st.rounds, st.verify_gpu_ms / st.rounds, st.launch_ms / st.rounds, (double) st.draft_calls / st.rounds,
+                         st.draft_ms / st.rounds, st.draft_gpu_ms / st.rounds, st.commit_ms / st.rounds,
+                         (st.decode_ms - st.verify_ms - st.draft_ms - st.commit_ms) / st.rounds, 1.0 + (double) st.drafts_offered / st.rounds,
+                         st.ahead, st.ahead_kept);
 #if FNX_NANO || FNX_DS41   // ds41 WP6: the CPU expert tier's hit rate and exposed time over this request (its prompt windows and decode)
         if (const std::string t = e.tier_line(true); !t.empty()) std::fprintf(stderr, "sfnx: slot %d: %s\n", slot, t.c_str());
 #endif
@@ -1121,7 +1161,7 @@ struct Server {
         save_routes();
     }
 
-    void admit(const GenReq& r, bool images) {
+    void admit(const GenReq& r, bool images = false) {
         drain_pipe();
         if (r.slot < 0 || r.slot >= (int) slots.size() || !slots[(size_t) r.slot].free()) {
             say("ERR BGEN: no such free slot " + std::to_string(r.slot) + " (--batch " + std::to_string(slots.size()) + ")");
@@ -1272,8 +1312,8 @@ struct Server {
         sl.s = r.s;
         sl.rng.seed(r.s.seed ? *r.s.seed : std::random_device{}());
         sl.recent = tail(r.ids, std::max(1, r.s.pen_last_n));
-        const auto join = [&](std::optional<int> first) {   // the slot decodes from here on
-            fnx::start_decoding(sl, dec.get(), r.s, r.max_new, r.ids, first);
+        const auto join = [&](std::optional<int> first, bool drafted = false) {   // the slot decodes from here on. drafted: its lane has begun in the batch decoder
+            sfnx::start_decoding(sl, drafted ? nullptr : dec.get(), r.s, r.max_new, r.ids, first);
 #if FNX_DS41
             sl.paired_rounds = 0;
 #endif
@@ -1294,24 +1334,40 @@ struct Server {
             return;
         }
 #endif
-        // the first token: the prompt's last through a window of this lane alone
+        // the first token: the prompt's last through a window of this lane alone, with what the read left before it
+        const std::vector<int> first = s.unread();
+        const int rows = (int) first.size(), p0 = e.lane_pos(sl.lane);
         std::vector<int> o;
         try {
-            o = e.step({sl.lane}, {r.ids.back()});
+            o = rows == 1 ? e.step({sl.lane}, first) : e.verify_rows({sl.lane}, {rows}, first);
         } catch (const fnx::Refused& ex) {   // (no page for it: DeepSeek's reads take that one along) this request fails, and nobody else's
             read_refused(i, ex, "BGEN");
             return;
         }
-        int tok = o[0];
+        int tok = o.back();
         if (r.s.temperature > 0.f) {
             fnx::Engine::Penalties pen;
-            if (fnx::penalizes(r.s)) pen.rows.push_back(fnx::penalty_row(sl.recent, r.s));
-            tok = fnx::sample_token(e.top_tokens(1, pen)[0], r.s, sl.rng);
+            if (fnx::penalizes(r.s)) {
+                pen.rows.resize((size_t) rows);   // only the last row picks
+                pen.rows.back() = fnx::penalty_row(sl.recent, r.s);
+            }
+            tok = fnx::sample_token(e.top_tokens(rows, pen).back(), r.s, sl.rng);
         }
+        if (rows > 1) e.commit_rows({rows});
         say("T " + std::to_string(tok));
         st.generated = 1;
         st.decode_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t1).count();
         const bool more = !is_eos(tok) && r.max_new > 1;
+        // the draft layer over the window's rows, where it reads them, before the admission is answered: should the last stage's
+        // process fail there, no request was told that it succeeded. Else the answer comes first, and the reply's state after it
+        const bool drafts = dec && fnx::batch_drafts() == fnx::BatchDrafts::mtp && (rows > 1 || fnx::reads_last_rows());
+        const auto start = [&] {
+            std::vector<int> ctx(r.ids);
+            ctx.push_back(tok);
+            sl.bl.start(sl.lane, r.s, sl.rng, std::move(ctx));
+        };
+        if (drafts && more) start(), dec->open(sl.bl, first, p0);
+        else if (drafts) dec->read(sl.lane, first, p0, tok);
         done_line(st, is_eos(tok) ? fnx::Finish::stop : fnx::Finish::length);
         say("BADM " + std::to_string(i) + (more ? " 1" : " 0"));
         if (!more) {
@@ -1319,16 +1375,18 @@ struct Server {
             return;
         }
         sl.recent.push_back(tok);
-        join(tok);
+        join(tok, drafts);
     }
 
+    std::chrono::milliseconds look_every = UPKEEP;   // run(), with nothing asked and nothing decoding (sfnx_server_test: sooner)
     void run() {
         std::string line;
         long seq = 0;
         for (;;) {
             // requests first; the decoding slots' window when none is waiting
             upkeep();
-            if (!in.next(line, seq, !any_decoding(), std::chrono::duration_cast<std::chrono::milliseconds>(UPKEEP))) {
+            if (!any_decoding()) e.check_pair();   // idle: no call finds out that the two processes' pair was stopped
+            if (!in.next(line, seq, !any_decoding(), look_every)) {
                 if (in.closed()) { drain_pipe(); return; }
                 decode_step();
                 continue;
@@ -1401,6 +1459,7 @@ void check_test_prompt() {
 
 }  // namespace
 
+#ifndef SFNX_SERVER_TEST
 int main(int argc, char** argv) {
     std::ios::sync_with_stdio(false);   // std::cin is the request lines' alone: with C's stdin behind it each character is a locked call
     Args a;
@@ -1440,7 +1499,7 @@ int main(int argc, char** argv) {
                      "sfnx: loaded in %.1f s, context %d, MTP K=%d, lookup %d, %d slot(s); %d cards, sums between them %s; K/V pool "
                      "(%s) %d positions free; VRAM free %s MiB\n",
                      std::chrono::duration<double>(std::chrono::steady_clock::now() - t_load).count(), a.max_ctx, a.K, a.lookup, a.batch,
-                     fnx::NCARD, fnx::ring_f32() ? "fp32" : "fp16",
+                     fnx::NCARD, fnx::ring_f32() ? "fp32" : fnx::ring_direct() ? "fp16, straight to every card" : "fp16",
 #if FNX_27B
                      "f16", e->free_pages() * fnx::S27_PP, vfree.c_str());
 #else
@@ -1467,6 +1526,15 @@ int main(int argc, char** argv) {
     } catch (const std::exception& ex) {
         fail(ex);
     }
+    // _Exit skips PipeFirst's destructor. Stop its worker explicitly after sessions
+    // have dropped their saved states and run() has drained every window.
+    if (fnx::remote_next()) try {
+        e->stop_remote();
+    } catch (const std::exception& ex) {
+        fail(ex);
+    }
     std::fflush(stdout);
     std::_Exit(0);
 }
+
+#endif

@@ -1,0 +1,142 @@
+{
+ "about": "windows ahead against plain ones, every row's logits byte for byte: experts all in VRAM, then some in RAM; a conversation parked after a reply that ended over a guess, against plain windows all along; a prompt's read stopped after each pass, and one of no tokens; a saved state that cannot be dropped, which ends both processes; the first window and draft on K/V pages just lent (one process on four cards)",
+ "order": [
+  "vram",
+  "ram",
+  "park",
+  "stopped",
+  "drop",
+  "lent-first"
+ ],
+ "tests": [],
+ "layouts": {
+  "vram": {
+   "cards": 6,
+   "split": 36,
+   "env": {
+    "FNX_ARENA": "1",
+    "FNX_READ_TAIL": "15",
+    "FNX_DECODE_TIMING": "1",
+    "FNX_AHEAD": "1",
+    "FNX_PAR_CAPTURE": "1",
+    "FNX_RING_DIRECT": "1"
+   },
+   "env2": {
+    "FNX_ARENA": "1",
+    "FNX_PAR_CAPTURE": "1",
+    "FNX_RING_DIRECT": "1"
+   },
+   "tool": "bin/fnx_run MODEL ahead ref/long2.bin 700 1500 1",
+   "args": {
+    "--max-context": "8192",
+    "--batch": "1"
+   }
+  },
+  "ram": {
+   "cards": 6,
+   "split": 36,
+   "env": {
+    "FNX_ARENA": "1",
+    "FNX_READ_TAIL": "15",
+    "FNX_DECODE_TIMING": "1",
+    "FNX_AHEAD": "1",
+    "FNX_EXPERT_RAM_GIB": "3",
+    "FNX_PAR_CAPTURE": "1",
+    "FNX_RING_DIRECT": "1"
+   },
+   "env2": {
+    "FNX_ARENA": "1",
+    "FNX_PAR_CAPTURE": "1",
+    "FNX_RING_DIRECT": "1"
+   },
+   "tool": "bin/fnx_run MODEL ahead ref/code1.bin 40 1500 2",
+   "args": {
+    "--max-context": "8192",
+    "--batch": "1"
+   }
+  },
+  "park": {
+   "cards": 6,
+   "split": 36,
+   "env": {
+    "FNX_ARENA": "1",
+    "FNX_AHEAD": "1",
+    "FNX_PAR_CAPTURE": "1",
+    "FNX_RING_DIRECT": "1",
+    "FNX_AHEAD_MIN": "0",
+    "FNX_READ_TAIL": "15"
+   },
+   "env2": {
+    "FNX_ARENA": "1",
+    "FNX_PAR_CAPTURE": "1",
+    "FNX_RING_DIRECT": "1"
+   },
+   "args": {
+    "--max-context": "16384",
+    "--batch": "1"
+   },
+   "tool": "bin/fnx_run MODEL park ref/long1.bin 40 64 DRAFT VOCAB ref/open1.bin"
+  },
+  "stopped": {
+   "cards": 6,
+   "split": 36,
+   "env": {
+    "FNX_ARENA": "1",
+    "FNX_AHEAD": "1",
+    "FNX_PAR_CAPTURE": "1",
+    "FNX_RING_DIRECT": "1",
+    "FNX_PF_ROWS": "1024",
+    "FNX_PF_PASS": "1"
+   },
+   "env2": {
+    "FNX_ARENA": "1",
+    "FNX_PAR_CAPTURE": "1",
+    "FNX_RING_DIRECT": "1",
+    "FNX_PF_ROWS": "1024",
+    "FNX_PF_PASS": "1"
+   },
+   "args": {
+    "--max-context": "16384",
+    "--batch": "2"
+   },
+   "tool": "bin/fnx_run MODEL stopped ref/long2.bin 5000 48"
+  },
+  "drop": {
+   "cards": 6,
+   "split": 36,
+   "env": {
+    "FNX_ARENA": "1",
+    "FNX_AHEAD": "1",
+    "FNX_PAR_CAPTURE": "1",
+    "FNX_RING_DIRECT": "1",
+    "FNX_PIPE_REPLY_S": "5"
+   },
+   "env2": {
+    "FNX_ARENA": "1",
+    "FNX_PAR_CAPTURE": "1",
+    "FNX_RING_DIRECT": "1"
+   },
+   "args": {
+    "--max-context": "16384",
+    "--batch": "2"
+   },
+   "tool": "bin/fnx_run MODEL drop ref/long2.bin 2000",
+   "ends": {
+    "last": 1
+   }
+  },
+  "lent-first": {
+   "cards": 4,
+   "env": {
+    "FNX_ARENA": "1",
+    "FNX_PAR_CAPTURE": "1",
+    "FNX_ARENA_BASE_PAGES": "2"
+   },
+   "args": {
+    "--max-context": "16384",
+    "--batch": "1"
+   },
+   "tool": "bin/fnx_run MODEL arena ref/long2.bin 48 DRAFT VOCAB"
+  }
+ }
+}

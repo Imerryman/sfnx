@@ -28,7 +28,8 @@ count does not divide 20; the query heads and K/V blocks 1/n each, the vocabular
 and three cards have run.
 
 Between the cards: two sums per layer, 96 per window, passed around a ring as fp16 pairs. On n cards a sum takes n - 1 hops
-to reduce and n - 1 to spread. A value past fp16's range is an error, never a silent overflow. `FNX_RING_F32=1` sends
+to reduce and n - 1 to spread; `FNX_RING_DIRECT=1` sends each part straight to where it is needed, two hops on any count
+(`src/sum_direct.cu`). A value past fp16's range is an error, never a silent overflow. `FNX_RING_F32=1` sends
 decode's sums as fp32, at ~30% of one request's decode: KL 5.75e-4 → 4.38e-4 on the code prompt on three cards, and on
 two it is what brings code and edit within the exactness bar.
 

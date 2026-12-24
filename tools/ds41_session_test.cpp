@@ -6,6 +6,7 @@
 #include "../src/ds41_prompt_pipeline.hpp"
 #include "../src/ds41_verify_timing.hpp"
 #include "lanes_decode_report.hpp"
+#include "serve_sched.hpp"
 
 #include <atomic>
 #include <chrono>
@@ -264,6 +265,16 @@ void Engine::commit(int n) {
     pos_ += n;
     pending_.clear();
 }
+
+// Windows ahead of a lone reply's, and one draft call for several lanes: this engine says it has neither, and nobody may ask for one.
+bool Engine::can_ahead() const { return false; }
+bool Engine::drafts_lanes() { return false; }
+bool Engine::ahead_fits(int) const { throw std::logic_error("unexpected window ahead"); }
+bool Engine::ahead(const std::vector<int>&) { throw std::logic_error("unexpected window ahead"); }
+void Engine::verify_launch(const std::vector<int>&) { throw std::logic_error("unexpected window in two parts"); }
+std::vector<int> Engine::verify_finish() { throw std::logic_error("unexpected window in two parts"); }
+void Engine::commit(int, bool) { throw std::logic_error("unexpected window in two parts"); }
+std::vector<Engine::Drafted> Engine::draft_lanes(const std::vector<DraftAsk>&, bool, bool) { throw std::logic_error("unexpected shared draft"); }
 
 BatchDrafts batch_drafts() { return script.block ? BatchDrafts::block : BatchDrafts::lookup; }
 std::vector<BlockDraft> Engine::draft_block(const std::vector<int>& lanes, const std::vector<int>& anchors) {
@@ -1038,6 +1049,23 @@ void test_reads_cut_short() {
     std::puts("DS41 reads that fail or are stopped: the lane begins again, others' lanes stay theirs, the cache within its budget: PASS");
 }
 
+// FNX_READ_TAIL leaves a prompt's last tokens to the first window. DeepSeek's takes the last one alone, at the lane's position: the others would never be read.
+// To be asked before any session is made here: the setting is read once, and a value that is refused is asked for again.
+void test_no_prompt_tail() {
+    Model model("");
+    Engine engine(model, 64);
+    std::string said;
+    require(setenv("FNX_READ_TAIL", "4", 1) == 0, "could not set the prompt's tail");
+    try {
+        Session session(engine, 3, 3, {eos});
+    } catch (const std::runtime_error& e) {
+        said = e.what();
+    }
+    require(unsetenv("FNX_READ_TAIL") == 0, "could not unset the prompt's tail");
+    require(said.find("FNX_READ_TAIL: not with DeepSeek") == 0, "a session that leaves tokens unread was made");
+    std::puts("DS41 refuses to leave a prompt's tail to its first window: PASS");
+}
+
 void test_declined_prompt_submission() {
     script.name = "submission hook without user progress";
     for (const char* name : {"FNX_GRAPH_SLOTS", "FNX_DS41_PREFILL", "FNX_DS41_ADMIT_OVERLAP"})
@@ -1173,7 +1201,7 @@ void slot_starts() {
         if (!first) held.pop_back();
         engine.use_lane(2);
         if (!held.empty()) engine.prefill(held, 0);
-        start_decoding(slot, &dec, {}, max_new, prompt, first);
+        sfnx::start_decoding(slot, &dec, Sampling{}, max_new, prompt, first);
         require(slot.decoding && slot.max_new == max_new && slot.produced == (first ? 1 : 0) && !slot.rounds && slot.x == (first ? *first : prompt.back()), "what the slot knows of its reply");
         std::vector<int> out;
         dec.window({&slot.bl}, {max_new - slot.produced}, [&](int, int t) { out.push_back(t); });
@@ -1184,7 +1212,7 @@ void slot_starts() {
     from({40, 41, 100}, 1, std::nullopt, {101});
     from({123}, 2, std::nullopt, {124});   // a prompt of one token: nothing was read, so there is nothing to draft from, and the window makes the first token as ever
     Slot alone;
-    start_decoding(alone, nullptr, {}, 3, {5, 6}, 7);   // (a server without batched drafts)
+    sfnx::start_decoding(alone, (BatchDecoder*) nullptr, Sampling{}, 3, {5, 6}, 7);   // (a server without batched drafts)
     require(alone.decoding && alone.x == 7 && alone.produced == 1 && alone.bl.lane == -1, "a slot without a decoder");
 }
 
@@ -1457,6 +1485,7 @@ void batch_verify_profile() {
 int main() {
     try {
         if (setenv("FNX_BLOCK_CONF", "0.7", 1) != 0) throw std::runtime_error("cannot set test block threshold");
+        test_no_prompt_tail();
         test_declined_prompt_submission();
         test_idle_prompt_pairs();
         test_reads_cut_short();

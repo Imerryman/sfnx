@@ -27,7 +27,8 @@ import json
 import time
 import uuid
 
-from front.frontend import Event, _late_system_to_user, _parts_of, effort_kwargs
+from front import past_reasoning
+from front.frontend import Event, _late_system_to_user, _parts_of, drop_kwargs, effort_kwargs
 from front.structured import StructuredOutputError, jsonschema_modules, prepare_format, validated_json
 
 ENCRYPTED_PREFIX = "strata.r1:"                   # our own reasoning replay strings; others' are ignored
@@ -55,8 +56,9 @@ def new_id(prefix: str) -> str:
 
 
 # ------------------------------------------------------------------------------------------------ request -> chat
-def _content(content, param):
-    """A message's (or a tool output's) content -> the template's form: a string, or text and image parts."""
+def _content(content, param, thought: list | None = None):
+    """A message's (or a tool output's) content -> the template's form: a string, or text and image parts.  `thought`: a
+    reply's, which gets the text of its reasoning_text parts; they are no text of the message, and nobody else has any."""
     if content is None:
         return ""
     if isinstance(content, str):
@@ -71,8 +73,10 @@ def _content(content, param):
         if not isinstance(part, dict):
             raise ResponsesError("expected a content part object", f"{param}[{j}]")
         kind = part.get("type")
-        if kind in ("input_text", "output_text", "text", "summary_text", "reasoning_text"):
+        if kind in ("input_text", "output_text", "text", "summary_text"):
             parts.append({"type": "text", "text": part.get("text") or ""})
+        elif kind == "reasoning_text" and thought is not None:
+            thought.append(part.get("text") or "")
         elif kind == "refusal":
             parts.append({"type": "text", "text": part.get("refusal") or ""})
         elif kind in ("input_image", "image_url"):
@@ -86,21 +90,24 @@ def _content(content, param):
     return _parts_of(parts)
 
 
-def _reasoning_text(item, param) -> str:
-    """The thinking a reasoning item carries: its reasoning_text content, else our own encrypted_content.  A summary
-    alone, or another server's encrypted_content, carries none that can go back into the prompt."""
-    texts = [p.get("text") or "" for p in item.get("content") or [] if isinstance(p, dict)
-             and p.get("type") in ("reasoning_text", "text")]
-    if texts:
-        return "".join(texts)
+def _reasoning_text(item, param, past=None) -> str:
+    """The thinking a reasoning item carries: its reasoning_text content, else (that missing or blank) our own encrypted_content.  A summary
+    alone, or another server's encrypted_content, carries none that can go back into the prompt: `past` counts it."""
+    content = item.get("content") or []
+    texts = [content] if isinstance(content, str) else [p.get("text") or "" for p in content if isinstance(p, dict)
+                                                        and p.get("type") in ("reasoning_text", "text")]
+    text = "".join(texts)
+    if past_reasoning.more_than_blanks(text):
+        return text
     enc = item.get("encrypted_content")
     if isinstance(enc, str) and enc.startswith(ENCRYPTED_PREFIX):
         try:
-            return json.loads(base64.b64decode(enc[len(ENCRYPTED_PREFIX):], validate=True).decode("utf-8"))["text"]
+            return json.loads(base64.b64decode(enc[len(ENCRYPTED_PREFIX):], validate=True).decode("utf-8"))["text"] or text
         except (ValueError, KeyError, TypeError, UnicodeError):
             raise ResponsesError("this reasoning item's encrypted_content is damaged", param + ".encrypted_content",
                                  "invalid_encrypted_content") from None
-    return ""
+    return past_reasoning.nothing_in(["encrypted_content of another server"] if enc else
+                                     ["a summary alone"] if item.get("summary") else [], past) or text
 
 
 def _arguments(raw, param) -> dict:
@@ -126,8 +133,9 @@ def _tool_output(item, param):
     return out if isinstance(out, str) else _content(out, param + ".output")
 
 
-def input_messages(req: dict) -> list[dict]:
-    """`instructions` + `input` -> the chat template's messages."""
+def input_messages(req: dict, past: past_reasoning.Past | None = None, thoughts: bool = False) -> list[dict]:
+    """`instructions` + `input` -> the chat template's messages.  `past`: gets what the earlier replies came back with.
+    `thoughts`: the loaded template's keeps_thoughts, for a turn that was cut while it thought and is the input's last."""
     messages = []
     instructions = req.get("instructions")
     if instructions not in (None, ""):
@@ -140,17 +148,28 @@ def input_messages(req: dict) -> list[dict]:
         items = [{"type": "message", "role": "user", "content": items}]
     if not isinstance(items, list):
         raise ResponsesError("input must be a string or an array of input items", "input")
-    thinking = []                                    # reasoning waiting for the assistant turn it belongs to
-    open_turn = None                                 # the assistant message the next function_call joins
+    open_turn = None                                 # the assistant message that the items of one reply make
+    thoughts_as = {"item": [], "part": []}           # its reasoning so far, by the form it came in
 
-    def turn(content=""):
+    def turn():
+        """A reply is one message, however its items are split: the templates write its reasoning, its text and its
+        calls in this order, and DeepSeek's and Nano's give a second message behind the first no opening of its own."""
         nonlocal open_turn
-        open_turn = {"role": "assistant", "content": content}
-        if thinking:
-            open_turn["reasoning_content"] = "".join(thinking)
-            thinking.clear()
-        messages.append(open_turn)
+        if open_turn is None:
+            open_turn = {"role": "assistant", "content": ""}
+            messages.append(open_turn)
+            for pieces in thoughts_as.values():
+                pieces.clear()
         return open_turn
+
+    def think(form, pieces):
+        """Reasoning of the open turn.  A client may send one thought twice, as an item of its own and as a part of the
+        message: what the other form holds exactly, piece by piece or all of it, is not written again.  Any other piece is."""
+        t, other = turn(), thoughts_as["part" if form == "item" else "item"]
+        for piece in pieces if "".join(pieces) != "".join(other) else ():
+            if piece not in other:
+                t["reasoning_content"] = t.get("reasoning_content", "") + piece
+                thoughts_as[form].append(piece)
 
     for i, item in enumerate(items):
         param = f"input[{i}]"
@@ -161,20 +180,20 @@ def input_messages(req: dict) -> list[dict]:
             role = item.get("role")
             if role not in ("user", "assistant", "system", "developer"):
                 raise ResponsesError(f"unknown message role {role!r}", param + ".role")
-            content = _content(item.get("content"), param + ".content")
+            thought = [] if role == "assistant" else None
+            content = _content(item.get("content"), param + ".content", thought)
             if role == "assistant":
-                turn(content if isinstance(content, str) else "".join(
-                    p.get("text", "") for p in content if p.get("type") == "text"))
+                turn()["content"] += content if isinstance(content, str) else "".join(
+                    p.get("text", "") for p in content if p.get("type") == "text")
+                if any(thought):
+                    think("part", [x for x in thought if x])
             else:
                 open_turn = None
-                thinking.clear()
                 messages.append({"role": "system" if role == "developer" else role, "content": content})
         elif kind == "reasoning":
-            text = _reasoning_text(item, param)
+            text = _reasoning_text(item, param, past)
             if text:
-                if open_turn is not None and (open_turn.get("tool_calls") or open_turn["content"]):
-                    open_turn = None                 # thinking starts a new model turn
-                thinking.append(text)
+                think("item", [text])
         elif kind in ("function_call", "custom_tool_call"):
             name = item.get("name")
             if not isinstance(name, str) or not name:
@@ -185,13 +204,11 @@ def input_messages(req: dict) -> list[dict]:
                 args = _arguments(item.get("arguments"), param + ".arguments")
             else:
                 args = {"input": item.get("input") if isinstance(item.get("input"), str) else ""}
-            target = open_turn if open_turn is not None and not thinking else turn()
-            target.setdefault("tool_calls", []).append({"function": {"name": name, "arguments": args},
+            turn().setdefault("tool_calls", []).append({"function": {"name": name, "arguments": args},
                                                         "_call_id": item.get("call_id")})
         elif kind in ("function_call_output", "custom_tool_call_output"):
             messages.append({"role": "tool", "content": _tool_output(item, param), "_call_id": item.get("call_id")})
             open_turn = None
-            thinking.clear()
         elif kind == "additional_tools":
             continue                                 # #782 (Codex): tools the client adds as an input item; see request_tools
         elif kind == "item_reference":
@@ -200,6 +217,13 @@ def input_messages(req: dict) -> list[dict]:
         else:
             raise ResponsesError(f"input items of type {kind!r} are not supported", param + ".type",
                                  "unsupported_parameter")
+    if past is not None:
+        past.saw(messages, "_call_id")
+    if open_turn is not None and open_turn.get("reasoning_content") and not open_turn["content"] and not open_turn.get("tool_calls"):
+        thought = past_reasoning.has_reasoning(open_turn)
+        if not (thought and thoughts):               # as ever for the other models: the last question is answered anew
+            messages.pop()
+            past_reasoning.nothing_in(["alone at the end of the input"] if thought else [], past)
     _order_tool_results(messages)
     # leading system/developer messages (Codex: instructions, then its developer message) become one system message
     # at the start; later ones become user messages in place, as on the chat path
@@ -366,23 +390,26 @@ def check_request(req: dict) -> None:
         raise ResponsesError("reasoning must be an object", "reasoning")
 
 
-def template_kwargs(req: dict, shared: dict) -> dict:
-    """The thinking settings, read as on the chat path: Responses' reasoning.effort, and the vLLM extensions clients
+def template_kwargs(req: dict, shared: dict, minimal: str | None = None) -> dict:
+    """The thinking settings, read as on the chat path (`minimal` too): Responses' reasoning.effort, and the vLLM extensions clients
     written for vLLM send here too - a flat "reasoning_effort" (which wins) and "chat_template_kwargs"."""
     effort = req.get("reasoning_effort") or (req.get("reasoning") or {}).get("effort")
     if effort is None:
         effort = shared.get("reasoning_effort")      # the Chat settings shared with apps, as on the chat path
     try:
-        kwargs = dict(effort_kwargs(effort))
+        kwargs = dict(effort_kwargs(effort, minimal))
         ctk = req.get("chat_template_kwargs")
         for k, v in (ctk if isinstance(ctk, dict) else {}).items():
             if k == "enable_thinking" and not v:
                 kwargs = {"enable_thinking": False}
             elif k == "reasoning_effort" and "enable_thinking" not in kwargs:
-                kwargs.update(effort_kwargs(v))
-        return kwargs
+                kwargs.update(effort_kwargs(v, minimal))
     except ValueError as e:
         raise ResponsesError(str(e), "reasoning.effort") from None
+    try:
+        return {**kwargs, **drop_kwargs(req)}
+    except ValueError as e:
+        raise ResponsesError(str(e), "chat_template_kwargs") from None
 
 
 # ------------------------------------------------------------------------------------------------ output
