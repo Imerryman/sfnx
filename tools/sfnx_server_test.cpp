@@ -78,13 +78,12 @@ void reads_in_line() {
         t.run(); t.expect("DONE 200 length; BADM 0 1; BT 2 17; BT 0 17; DONE 100 length; BADM 1 1; BT 0 17; BT 2 17; BT 1 17","those who write are not kept waiting"); }
     for(const bool on:{false,true}) for(const bool another:{false,true}) {   // FNX_JOIN_AT_ONCE: whose prompt was in line has its first word out of a window with those who write. another: a read is still on its way then
         if(on) setenv("FNX_JOIN_AT_ONCE","60000",1); InLine t; unsetenv("FNX_JOIN_AT_ONCE"); t.writes(2); t.bgen(0,200); std::string words;
-        t.steps={[&] { t.e.in_line.at(1).begun=true; }, [&] { if(another) t.bgen(1,100); t.e.in_line.at(1).through=true; if(!another) t.ask("QUIT"); }};
-        if(another) t.steps.push_back([&] { t.e.in_line.at(2).begun=true; words=t.said(); t.e.in_line.at(2).through=true; t.ask("QUIT"); });
-        t.run(); check(t.failed.empty(),"a stream that joins those who write"); const std::string all=t.said();
-        const std::string head="DONE 200 length; BADM 0 1; ", together=t.e.groups.empty() ? "" : std::to_string(t.e.groups[0].size());
-        if(another && words!=head+(on ? "BT 0 17; BT 2 17" : "BT 0 17")) throw std::runtime_error("its first word, with another read on its way: \""+words+"\"");
+        if(another) t.steps={[&] { t.e.in_line.at(1).begun=true; t.bgen(1,100); }, [&] { t.e.in_line.at(2).begun=t.e.in_line.at(1).through=true; }, [&] { words=t.said(); t.e.in_line.at(2).through=true; t.ask("QUIT"); }};
+        else t.steps={[&] { t.e.in_line.at(1).begun=t.e.in_line.at(1).through=true; t.ask("QUIT"); }};
+        t.run(); check(t.failed.empty(),"a stream that joins those who write"); const std::string all=t.said(), head="DONE 200 length; BADM 0 1; ";
+        if(another && words!=head+"DONE 100 length; BADM 1 1; "+(on ? "BT 0 17; BT 2 17" : "BT 0 17")) throw std::runtime_error("its first word, with another read on its way: \""+words+"\"");
         check(all.rfind(head,0)==0 && all.find("BT 0 17")!=std::string::npos && all.find("DONE 0")==std::string::npos,"answered once, and its word by the slot");
-        check(on ? together=="2" : t.e.groups.empty() || t.e.groups[0].size()==1,on ? "one window for both" : "off, a window of its own"); }
+        check(on ? !t.e.groups.empty() && t.e.groups[0].size()==2 : t.e.groups.empty() || t.e.groups[0].size()==1,on ? "one window for both" : "off, a window of its own"); }
     {   // One who has just come and is without a word yet has a window at once, and one who had theirs waits like the others
         for(const bool word:{false,true}) {
             InLine t; t.writes(2); auto& sl=t.s.slots[2]; sl.produced=word; t.s.wrote=sl.t0-std::chrono::milliseconds(1); t.bgen(0,200);
