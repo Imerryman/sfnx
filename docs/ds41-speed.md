@@ -335,10 +335,13 @@ pool's own benchmark; they are not used, since that leaves the engine no core at
   five, the conversation and those five are held to the conversation's earlier text; if eight tokens or more agree (the value: 8 to 64), what followed there is offered too, the longest
   match's words, ten at most, each while the chance to reach and keep it is 0.5 or more (by the match's length, `behind_stands`). They get rows the plan has left over and no others, so no
   stream has a draft less for them, and a wrong one costs its row. As every lookup's they are fixed drafts: greedy text is the same, and with a temperature its law is; the same seed then
-  gives another text than without the setting, as it does with any other choice of drafts. Host code only; `--lookup 0` turns it off too. Not measured on the cards yet. Replayed on 127
-  recorded Polyglot replies, today's own lookups counted in: 17% less time a token in answers at the price of a row in code (2.6 ms), 11% at that of an agent's 130,000 tokens (4.6 ms);
-  thinking 0.6 to 1.2% less. For agents it is open: their tool calls offer five words in 28% of the windows, not 78%. That allows 13% less there if calls copy as much as those answers do, and
-  1 to 3% in the very short calls of two recorded conversations.
+  gives another text than without the setting, as it does with any other choice of drafts. Host code only; `--lookup 0` turns it off too.
+  **Not for serving agents.** Measured on eight cards (2026-12-24; two streams side by side, off / on / on / off in one load, the same tokens): while both streams wrote, six answers took 9%
+  less time a token, thinking the same, and four turns of agents 1% more. Over the whole runs nothing was left for the answers (-0.4%; the rule had asked for -5%), because the stream that
+  gained was done early and the other one ran on alone. Two streams take turns on the two stages, so the wide windows of one hold the other one up: in one pair the stream with the lookups
+  went from 119 to 167 tokens a second and its neighbour from 49 to 32. A timing model fitted to that run (every stream's end within 4%) gives, for streams that never stop: these answers 7
+  to 8% less time with two and 13% less with one alone; agents' recorded turns 0 to 2% more with two and 0.4 to 1.3% less with one. Of the added words 87% stood in answers, 46% in the
+  agents' turns.
 - **`FNX_DS41_SUM_FIRST=1`**: the cards sum their own experts while the CPU still computes; then each adds the CPU's part.
 - **`FNX_DS41_WARM=K`** (0 to 8; 3 is best here): while the cards compute a layer's attention, RAM is idle; the K cold experts the next
   request will likely ask for are read into the CPUs' L3 then. A wrong guess costs nothing else.

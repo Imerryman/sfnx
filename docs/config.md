@@ -454,8 +454,8 @@ For the optional DeepSeek block draft, see [DS41 DSpark placement](ds41-opt-dspa
   all proposed rows. `serve/ds41/row_prices.py` makes the list from a lab log. Use values from 0.001 to 60000 ms inclusive. A missing width or invalid value fails
   decoder setup. Unset the variable for the existing planner. `FNX_BATCH_FIXED` bypasses dynamic planning.
 - `FNX_BLOCK_LOOKUP=N` (0, the default: off; 8 to 64, 8 is best in the replay) lets a lookup go on behind a block that is offered whole, where at least N tokens agree with an
-  earlier place of the conversation. See [ds41-speed.md](ds41-speed.md). `FNX_BATCH_FIXED` leaves it out. In `FNX_BATCH_TRACE`'s plan a lane's `d` counts its words too, with their number and
-  the match's length in brackets behind the chances.
+  earlier place of the conversation. It makes long answers that repeat earlier text faster and costs two agents side by side about 1% ([ds41-speed.md](ds41-speed.md)).
+  `FNX_BATCH_FIXED` leaves it out. In `FNX_BATCH_TRACE`'s plan a lane's `d` counts its words too, with their number and the match's length in brackets behind the chances.
 - `FNX_DS41_BATCH_CLIP_OUTPUT=1` bounds greedy block and lookup offers by the lane's remaining output after
   reserving an anchor row. The grouped lab driver supplies each active lane's own remaining output at launch.
   A launch with unknown limits keeps its original proposals until settlement. Leave the variable unset to
