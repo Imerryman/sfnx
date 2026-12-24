@@ -51,7 +51,6 @@ some 360 new tokens and 86 written. Three agents get 5,763 turns an hour done, s
 
 ## Not run on the cards
 
-- Eight cards (`serve/sfnx-8card.json`).
 - `tools/lab.sh exact` on long64, `bin/topk_test`.
 - The silence limit has only ended stand-ins, never an engine that really hung.
 

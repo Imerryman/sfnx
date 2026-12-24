@@ -49,6 +49,7 @@ struct Toy {
     std::map<std::vector<int>, std::vector<bool>> saved;   // the same of the states saved, by their tokens
     int after = 0;                                  // draft calls since the last commit
     size_t room = 0, held = 0;                      // the positions there are pages for (0: enough), and those taken ahead of a load
+    bool no_memory = false;                         // for the copy of a whole state
     long aheads = 0, kept = 0, dropped = 0, asked = 0;
 
     void make(int v, uint64_t seed, float noise) {
@@ -101,6 +102,7 @@ void Engine::use_lane(int i) { check(i == 0, "one lane"); }
 void Engine::set_images(const std::vector<Image>& images) { check(images.empty(), "no images"); }
 std::shared_ptr<Engine::SeqState> Engine::save_state(bool kv) {
     check(!toy.launched && !toy.finished, "a state saved with a window on its way");
+    if (kv && toy.no_memory) throw std::bad_alloc();
     auto s = std::make_shared<SeqState>();
     s->tokens = history_, s->kv = kv, s->bytes = {1};
     toy.saved[history_] = toy.read;
@@ -112,6 +114,7 @@ void Engine::ensure_pages(int n_pos) {
     if (toy.room && (size_t) n_pos > toy.room) throw Refused("no pages for " + std::to_string(n_pos));
     toy.held = (size_t) n_pos;
 }
+void Engine::trim_pages() { toy.held = 0; }
 void Engine::load_state(const SeqState& s) {
     check(s.kv || (s.tokens.size() <= history_.size() && std::equal(s.tokens.begin(), s.tokens.end(), history_.begin())), "a checkpoint of another sequence");
     if (s.kv) ensure_pages((int) s.tokens.size());
@@ -487,6 +490,19 @@ void first_message() {
     toy.room = 3500;
     check(read(second(5, 3200)) == MESSAGE && find(second(4, 5500)) != parked.end(), "the one that found no room was put out by a copy made for nothing");
     toy.room = 0;
+    // nor can it be copied: the pages taken for the other one go back, the lane is as it was, and the next try brings the other one
+    anew();
+    read(chat(4, 3000)), s.park(), read(other(6));
+    toy.no_memory = true;
+    bool failed = false;
+    try {
+        read(chat(4, 3100));
+    } catch (const std::bad_alloc&) {
+        failed = true;
+    }
+    toy.no_memory = false;
+    check(failed && toy.held == 0 && e.history().size() == other(6).size() - 1, "a copy that failed kept the pages of the one that was to come");
+    check(read(chat(4, 3100)) == MESSAGE + 3000, "and that one comes now");
     // a long system message has checkpoints inside it, which are the first conversation's too: three states are held then, not four
     anew();
     check(read(chat(1, 3, 5000)) == 0 && parked.size() == 1 && parked[0].ckpts.size() == 1, "a long system message with a checkpoint inside");

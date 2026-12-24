@@ -267,11 +267,22 @@ void Session::read_prompt_(const std::vector<int>& prompt, GenStats& st, const s
             e_.take_pages((int) c.kv->tokens.size());
         } catch (const Refused& x) {
             std::fprintf(stderr, "conversation cache: %zu tokens cannot come back for the first %zu: %s\n", c.kv->tokens.size(), from_parked, x.what());
+            // (another lane's was parked to make room, and this one put out for it: it is the one that was asked for, so the oldest goes in its place)
+            if (std::none_of(cache_->parked.begin(), cache_->parked.end(), [&](const Conv& p) { return p.kv == c.kv; })) {
+                c.used = ++cache_->clock;
+                cache_->parked.push_back(c);
+                evict(0);
+            }
             no_room.push_back(c.kv);
             choose();
             continue;
         }
-        park_live();
+        try {
+            park_live();
+        } catch (...) {
+            e_.give_pages_back();
+            throw;
+        }
         const auto t_load = std::chrono::steady_clock::now();
         e_.load_state(*c.kv);
         if (ck_parked >= 0) e_.load_state(*c.ckpts[(size_t) ck_parked]);
