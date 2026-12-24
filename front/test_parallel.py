@@ -143,13 +143,21 @@ while True:
             log.write(f"{f[0]} {slot} {len(ids)} {max(len(active), 0)}\n"); log.flush()
         if (ev := pbx.find(b"EVICT=")) >= 0:        # room made in its conversation cache, as src/session.cpp says it
             print(f"conversation cache: evicted {int(pbx[ev + 6:ev + 11])} tokens", file=sys.stderr, flush=True)
+        if b"NOPAGES" in pbx and "nopages" not in fired:     # no room for its prompt at first: it waits for pages, and gives way before it has read anything
+            fired.add("nopages")
+            while not (l2 := lines.get()).startswith("BYIELD "):
+                pass
+            print(f"YIELDED {slot} 0 {number}", flush=True)
+            print("DONE 0 0 0.0 0.0 cancel 0 0 0", flush=True)
+            print(f"BADM {slot} 0", flush=True)
+            continue
         toks = reply(ids)
         stop.clear()
         # the prompt read: CH tokens a chunk, a PP line each; a BYIELD <s> gives way at a chunk boundary
         given, at = None, HELD
-        part = kept.pop(slot, None)
+        part, own = kept.pop(slot, None), 0
         if part and ids[:len(part)] == part:
-            at = len(part)
+            at = own = len(part)              # (own: what this request had read before it gave way; DONE calls it reused, as the engine does)
         for q in range(at + CH, len(ids) - 1, CH):
             time.sleep(PACE)
             if ((q - at) // CH) % PPK:   # --pp-every K: a PP line and a boundary every K chunks
@@ -184,14 +192,14 @@ while True:
             if log:
                 log.write(f"YIELD {given[0]} {given[1]}\n"); log.flush()
             print(f"YIELDED {given[0]} {given[1]} {number}", flush=True)
-            print(f"DONE 0 {len(ids)} 5.0 0.0 cancel 0 0 {reused(ids)}", flush=True)
+            print(f"DONE 0 {len(ids)} 5.0 0.0 cancel 0 0 {own or reused(ids)}", flush=True)
             if slot is not None:
                 print(f"BADM {slot} 0", flush=True)
             if b"SQUAT" in pbx:               # ... and the slot has a stream nobody knows of when it comes back (#1994)
                 active[given[0]] = [list(b"z" * 60) + [257], 200, 0]
             continue
         if slot is not None and joined and not stop.is_set():
-            print(f"DONE 0 {len(ids)} 5.0 0.0 length 0 0 {reused(ids)}", flush=True)
+            print(f"DONE 0 {len(ids)} 5.0 0.0 length 0 0 {own or reused(ids)}", flush=True)
             active[slot] = [toks, max_new, 0]
             print(f"BADM {slot} 1", flush=True)
             continue
@@ -204,7 +212,7 @@ while True:
             out += 1
             time.sleep(STEP)
         fin = "stop" if out and toks[out - 1] == 257 else ("cancel" if stop.is_set() else "length")
-        print(f"DONE {out} {len(ids)} 5.0 {out * STEP * 1000:.1f} {fin} 0 0 {reused(ids)}", flush=True)
+        print(f"DONE {out} {len(ids)} 5.0 {out * STEP * 1000:.1f} {fin} 0 0 {own or reused(ids)}", flush=True)
         if slot is not None:
             cont = fin == "length" and max_new > 1
             if cont:

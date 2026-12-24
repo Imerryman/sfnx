@@ -471,7 +471,7 @@ void test_idle_prompt_pairs() {
         const auto progress = [&](int done, int) {
             require(engine.pos() == done && std::vector<int>(input.begin(), input.begin() + done) == engine.history(), "progress is not what was read");
             seen.push_back(done);
-            if (scenario == 2 && seen.size() == 1) throw Interrupt{};
+            if (scenario == 2 && seen.size() == 1) std::this_thread::sleep_for(std::chrono::milliseconds(3)), throw Interrupt{};
         };
         bool ended = false, fatal = false;
         try { session.read(input, stats, progress, hints); }
@@ -485,6 +485,7 @@ void test_idle_prompt_pairs() {
         if (scenario == 3) continue;
         if (scenario == 2) {
             require(engine.pos() == 50 && seen == std::vector<int>({50}), "a stopped bulk read keeps its first chunk");
+            require(stats.prompt_ms >= 3, "a stopped read says how long it took");
             told.clear();   // (the first may have said that its chunk was through before it was to stop, or not)
             session.read(input, stats, progress, hints);
             require(stats.reused == 50 && told == std::vector<int>({50, 100, 150}), "what a stopped bulk read left is used again, and the read says so");
