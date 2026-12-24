@@ -1,0 +1,43 @@
+"""python3 -m pytest -q serve/ds41/test_read_arms.py"""
+import read_arms
+
+
+def log(tmp_path, sizes, arms, kl="0e+00", n=8):
+    """A lab's lines: each size's time in ms for the first arm and what the others take of it"""
+    text = ["turns /bench/turns/a.bin: 118000 tokens read in 44.0 s"]
+    for t, (rows, base) in enumerate(sizes.items(), 1):
+        mine = [[base * a[rows] * (1 + .002 * (i % 3)) for i in range(n)] for a in arms]
+        text.append(f"turns {t}: {rows} rows at 118000, ms: " + " | ".join(" ".join(f"{x:.0f}" for x in m) for m in mine) + "; KL: " + " ".join([kl] * len(arms)))
+    path = tmp_path / "reads.log"
+    path.write_text("\n".join(text) + "\nturns arm 0 -: 100 rows a read\n")
+    return str(path)
+
+
+LONG = {1100: 10350, 1500: 12000, 2000: 14000, 3000: 19000, 4000: 24000}
+SHORT = {48: 20000, 96: 25000, 190: 31000, 240: 35000, 512: 60000, 960: 90000}
+
+
+def run(monkeypatch, capsys, rule, path):
+    monkeypatch.setattr("sys.argv", ["read_arms.py", rule, path])
+    return read_arms.main(), capsys.readouterr().out
+
+
+def test_r10(tmp_path, monkeypatch, capsys):
+    one = dict.fromkeys(LONG, 1.0)
+    for less, code in ((dict.fromkeys(LONG, .95), 0), (dict.fromkeys(LONG, .975), 1), ({**dict.fromkeys(LONG, .93), 4000: 1.02}, 1), ({**dict.fromkeys(LONG, .95), 4000: 1.005}, 0)):
+        rc, said = run(monkeypatch, capsys, "r10", log(tmp_path, LONG, (one, less), kl="3e-04"))
+        assert (rc, "r10: " + ("PASSED" if not code else "NOT PASSED") in said) == (code, True), said
+
+
+def test_r17(tmp_path, monkeypatch, capsys):
+    one = dict.fromkeys(SHORT, 1.0)
+    for once, mine, kl, code in ((.98, .97, "0e+00", 0), (.98, .985, "0e+00", 1), (.972, .97, "0e+00", 1), (.98, .97, "1e-09", 1), (1.0, .99, "0e+00", 1)):
+        rc, said = run(monkeypatch, capsys, "r17", log(tmp_path, SHORT, (one, dict.fromkeys(SHORT, once), dict.fromkeys(SHORT, mine)), kl))
+        assert rc == code, said
+
+
+def test_nothing_to_judge(tmp_path, monkeypatch, capsys):
+    one = dict.fromkeys(LONG, 1.0)
+    assert run(monkeypatch, capsys, "r10", log(tmp_path, {1100: 10350}, (one, one)))[0] == 3      # a size only
+    assert run(monkeypatch, capsys, "r10", log(tmp_path, LONG, (one, one, one)))[0] == 3          # an arm too many
+    assert run(monkeypatch, capsys, "r10", log(tmp_path, LONG, (one, one), n=3))[0] == 3

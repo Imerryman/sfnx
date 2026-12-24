@@ -1837,7 +1837,7 @@ static int turns_run(fnx::Model& m, const std::string& run) {
         rows += read - held;
         e.load_state(*state);
         e.hold_experts(false);
-        e.prefill(part(held, read));
+        if (t + 1 == cuts.size() || cuts[t + 1].first != held) e.prefill(part(held, read));   // (the next turn begins here as well: nothing goes on)
     }
     if (const auto fresh = far_turn ? fnx::env_int("FNX_TURNS_FRESH", 0) : 0; fresh > 0) {
         const auto [held, read] = cuts[far_turn];

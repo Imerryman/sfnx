@@ -219,6 +219,12 @@ build/tool_ds41_bulk_test.o: NVFLAGS += -Xcompiler -fopenmp
 bin/ds41_bulk_test: build/tool_ds41_bulk_test.o build/ds41_bulk_kernels.o build/ds41_attn.o build/ds41_kernels.o build/ds41_model.o build/gguf.o build/numa_arena.o
 	@mkdir -p bin
 	$(NVCC) $(NVFLAGS) -Xcompiler -fopenmp -o $@ $^ -lgomp -lcublas -lcuda -lpthread
+# how a cold expert's layout in RAM tells on its copy to a stage's cards, without a model
+DS41_BIN += bin/ds41_copy_bench
+DS41_GOALS += bin/ds41_copy_bench
+bin/ds41_copy_bench: build/tool_ds41_copy_bench.o build/numa_arena.o
+	@mkdir -p bin
+	$(NVCC) $(NVFLAGS) -o $@ $^ -lcuda -lpthread
 # ds41 WP6b: model-free bounds on the device publisher/wait.
 bin/ds41_pool_bounds_test: build/tool_ds41_pool_bounds_test.o
 	@mkdir -p bin

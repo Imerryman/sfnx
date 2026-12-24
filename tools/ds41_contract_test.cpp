@@ -1504,6 +1504,9 @@ void turns_lists() {
     expect(refused("0 100\n150 499\n", 500, "nothing to hold an answer to") && of("0 100\n150 499\n", 500, false).behind == std::vector<int>{0}, "a read with nothing behind it");
     expect(refused("0 100\n150 500\n", 500, "reads to 500 of 500") && refused("0 100\n150 150\n", 500, "reads to 150"), "a read past the text, or of nothing");
     expect(refused("5 100\n150 200\n", 500, "begins at 0") && refused("0 100\n100 200\n", 500, "before the one above"), "reads out of order");
+    expect(of("0 100\n150 300\n150 200\n150 480\n482 490\n", 500).reads == Reads{{0, 100}, {150, 300}, {150, 200}, {150, 480}, {482, 490}}, "several from the same place");
+    expect(refused("0 100\n150 300\n151 200\n", 500, "before the one above") && refused("0 100\n0 50\n", 500, "before the one above") && refused("0 100\n150 300\n150 400\n400 450\n", 500, "before the one above"),
+           "but none from the middle of another");
     for (const char* last : {"150 x\n", "x 200\n", "150 200\n300", "150 200\n99999999999999999999", "150 200\n99999999999999999999 300", "150 200\n300 99999999999999999999", "150 200 7\n", "150 20.5\n"})
         expect(refused(("0 100\n" + std::string(last)).c_str(), 500, "not two numbers"), "a line that is no read, the last one too");
     // an arm that has experts change places goes over other text of the conversation first, all of it before the turn

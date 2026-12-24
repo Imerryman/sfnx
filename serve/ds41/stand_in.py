@@ -83,6 +83,10 @@ def lab():   # fnx_run MODEL lanes_decode block N RUN...
             if len(a) < 4 or not a[2].isdigit(): fail("turns= takes tokens, cuts, a count and arms: " + run)
             prompt(a[0])
             if not pathlib.Path(a[1]).is_file(): fail("no cuts " + a[1])
+            reads = [[int(x) for x in line.split()] for line in pathlib.Path(a[1]).read_text().splitlines() if line.strip()]
+            print(f"turns {a[0]}: {reads[0][1]} tokens read in 1.0 s")
+            for t, (held, to) in enumerate(reads[1:], 1):   # (each arm 5% shorter than the one before it)
+                print(f"turns {t}: {to - held} rows at {held}, ms: " + " | ".join(" ".join([f"{1000 * (1 - .05 * i):.0f}"] * int(a[2])) for i in range(len(a[3:]))) + "; KL:" + " 0e+00" * len(a[3:]))
             for i, arm in enumerate(a[3:]):
                 for x in arm.split("+") if arm != "-" else []:
                     if x == "moved" and arm.startswith(x) or arm == "direct": continue
@@ -161,7 +165,8 @@ def serve():
         except queue.Empty: line = ""
         if line is None or line == "QUIT": return
         f = line.split()
-        if f and f[0] == "BSTOP" and int(f[1]) in active: active[int(f[1])][1] = 0
+        if f and f[0] == "SET": say(line)   # (a lab's word between two phases)
+        elif f and f[0] == "BSTOP" and int(f[1]) in active: active[int(f[1])][1] = 0
         elif f and f[0] in ("GEN", "BGEN"):
             slot, cap, ids = (int(f[1]) if f[0] == "BGEN" else None), int(f[2 if f[0] == "BGEN" else 1]), [int(i) for i in f[-1].split(",")]
             held, left = begin(ids), text + [1]

@@ -151,6 +151,8 @@ through the model that many rows at a time, a layer at a time, one chunk on each
   - The same bits as reads one after the other, as long as no expert changes its place: none does while a read is on its way, and the CPU's part of a read does not
     depend on who else reads. `lanes_decode line=A.bin,B.bin` compares them; on eight cards they were the same in every lane, also beside one that writes. Prompts of 2,048,
     1,000, 500 and 200 tokens took 2.9 s there with their first words, the reads alone one after another 3.6 s.
+  - `_READ_LINE_BESIDE_TO=1024` (off by default): one read alone in line shares the cards with whoever writes, window by window, from `_BULK_BESIDE_FROM` tokens on, but only below 1,024. A larger one has them
+    to itself, as a short one has, and whoever writes gets a window once they have stood still for `_STAND_MS`.
   - `_READ_LINE_IN_TURN=60`, for measuring: on for a minute and off for a minute, over and over, and the log says when (`sfnx: 1234.567 s: prompts go in line from here on`). Two loads of
     one server differ by a few percent, more than some of the limits it is judged by.
   - The answer comes too early for the read's time: `DONE` says 0 ms, and `BDONE` has the milliseconds as one word more.
@@ -206,6 +208,10 @@ through the model that many rows at a time, a layer at a time, one chunk on each
   451), KL 7e-5 and 1e-3 on average, where the old ones have 2e-4 and 8e-4.
   With a fourth number of 1024, chunks of 513 to 1,024 rows go by the prices, too: 11.9% less for reads of so many tokens in the gate below (18 of 18 shorter,
   2026-12-24), nothing for shorter and longer ones, and as far from a read without the CPU as moved experts are. It passed, and is a value of this setting alone.
+- `FNX_DS41_BULK_CPU_US_MID=0,80,10,4096` (off by default): the same prices for a read with more rows than that, up to 4,096, that is one chunk. The chunks of a longer prompt keep the prices
+  above, whatever their size: two of them are on the links at once.
+- `FNX_DS41_BULK_ROW_LIST=1` (off by default): what the CPU computed of a layer goes into the rows by a list of those that have anything, made while the cards still compute, and not by a launch for each of the
+  CPU's pieces and sockets that asks every row. The same bits. For chunks of up to 2,048 rows. `FNX_DS41_BULK_ROWS_ONCE=1`: by one launch that asks every row, to compare it with.
 - `FNX_DS41_BULK_UNPACK=1`: a layer's Q8_0 matrices become fp16 one layer earlier, behind the present one's shared expert, while the cards wait for the host to
   deal out the picks. They lie behind the chunk's rows in arrays that have room for the longest one: all of them up to 512 rows, half at 2,048, none at 4,096.
   The same bits. Reads of 96 to 540 tokens behind 118,000 take 7.3 ms less on the mean, 640 to 1,100 tokens 9 to 14 (eight cards, 48 reads an arm,
@@ -213,6 +219,9 @@ through the model that many rows at a time, a layer at a time, one chunk on each
   gets it only with the set in [ds41-window.md](ds41-window.md), "Kernels in another shape".
 - `FNX_DS41_BULK_TIMING=1` says where the cards' and the host's time in a read goes, `2` a line a layer. `FNX_DS41_BULK_PICKS=FILE` writes every layer's
   picks and which experts were in VRAM, also of a read that is thrown away because a window beside it failed. `lanes_decode turns=` (`serve/ds41/turn_ids.py`) reads an agent's turns over and over, setting by setting.
+- For measuring one setting against another on one load, beside whatever else is going on: `FNX_LAB_SET=1` lets the engine take the line `SET NAME=VALUE`, and
+  `FNX_LAB_TURNS=40,NAME=VALUE+NAME=VALUE` (a value's commas as colons) has them hold for the second and third of every four times 40 seconds; the log says when. That goes for `FNX_DS41_BULK_...` and for
+  `_READ_LINE_STAND_MS` and `_BESIDE_TO`. `serve/ds41/line_lab.sh`: three streams write and a prompt comes every three seconds, the same work in every phase. `serve/ds41/read_arms.sh`: reads alone.
 - **What a change of how prompts are read has to pass**: `serve/ds41/read_gate.sh`. It reads up to where one of the model's replies begins, 50 times, 170 to 9,000
   rows: as the engine is, the same with some experts elsewhere, and with the change. All are held to a read with every cold expert on the cards
   (`FNX_DS41_BULK_COPY=2`: no row is rounded to 8 bits for the CPU), and the short ones to one in decode windows, over 32 tokens of the reply. A sum that is
