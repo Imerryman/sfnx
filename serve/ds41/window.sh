@@ -12,6 +12,7 @@
 #   SAME=NAME,NAME: window settings on top that may change nothing: not a bit of the scores, not a token of the greedy texts, and not a token of a sampled pair, which draws by its windows. WITH's come behind
 #   them, everything once more with those on; there the sampled pair is held to nothing (another draft pass, another plan), it only has to come to its end.
 #   ROUNDED=1: WITH has a setting that adds in another order (FNX_DS41_ANSWER_SUM). Then its scores are judged by their distance from today's: KL (0.0003 nats a place) and FIRST (0.995 of the first choices). They may not be the same bits: that setting would not have been on.
+#   OLD=1: a build from before the log said in how many parts the CPU answers (FNX_DS41_ANSWER_SUM). The lab passes without that, and its summary says that it is not proven.
 # It ends with 0 only if every test passed and every run came, with the settings, tokens, scores and sizes it was asked for. Where a test fails its setting stays out of the lab, with
 # what needs it, and the end is 1 all the same. So is a lab that ran out of time (HOLD: the seconds there are).
 # ONLY=tests: the first part alone; another lab can ask that before it turns the settings on. SKIP=NAME,NAME (or SKIP=none): no tests, the lab without those settings.
@@ -172,7 +173,7 @@ if [[ ${ROUNDED:-0} != 0 ]]; then
     python3 serve/ds41/judge.py --limit ${KL:-0.0003},${FIRST:-0.995} - /out/scores-today.lgr /out/kl-with.lgr > /out/judge.txt 2>&1 || miss "the scores with WITH's settings are too far from today's, or not there"
     sed -e 's#/out/##g' -e 's#\.lgr##g' /out/judge.txt | cut -c1-200 >> /out/summary.txt
 fi
-python3 serve/ds41/window_check.py /out window 192 ${who:+late=$who} $runs ${late:-} >> /out/summary.txt || miss "the settings or the windows of the lab"
+python3 serve/ds41/window_check.py /out window 192 ${OLD:+old} ${who:+late=$who} $runs ${late:-} >> /out/summary.txt || miss "the settings or the windows of the lab"
 python3 serve/ds41/same_tokens.py /out/window.log 192 $runs >> /out/summary.txt || miss "the lab's runs: what of them stands above"
 say "window: $([[ $bad == 0 ]] && echo "all as it should be" || echo "NOT AS IT SHOULD BE")"
 exit $bad

@@ -126,9 +126,18 @@ class Window(unittest.TestCase):
             self.broken(f"{name}={value} is set around the lab", "", **{**served, name: value})
             self.assertEqual(self.asked, "")   # (nothing has been run)
         for at, was, now, says in ((0, "answers in 2 parts", "answers in 1 part", "h_story, today's: the CPU's answers came in 1 parts, not 2"),
-                                   (-1, "answers in 1 part", "answers in 2 parts", "a card that is late: the CPU's answers came in 2 parts"),
+                                   (-1, "answers in 1 part", "answers in 2 parts", "a card that is late: the CPU's answers came in 2 parts, not 1"),
                                    (-2, "answers in 1 part", "answers in 2 parts", "h_rust, all and more and ASK_NARROW, ONE_FENCE: the CPU's answers came in 2 parts, not 1")):
             self.broken(says, f"if me == 'fnx_run':\n k = [i for i, x in enumerate(errors) if 'ds41 pool: answers' in x][{at}]; errors[k] = errors[k].replace('{was}', '{now}')", **served)
+        # a log that says nothing of the parts proves nothing: a fault, unless the lab is told that the build is an old one, and then the summary says so. What it does say has to be right all the same
+        silent = "if me == 'fnx_run': errors[:] = [x for x in errors if 'ds41 pool: answers' not in x]"
+        self.broken("h_story, today's: its Engine did not say in how many parts the CPU answers", silent, **served)
+        self.broken("a card that is late: its Engine did not say in how many parts the CPU answers", silent, **served)
+        self.broken("its Engine did not say in how many parts the CPU answers", silent, PARTS="rest", SKIP="none")   # (also where nobody asks for the sum)
+        said = self.right(**served, OLD="1", fault=silent)
+        self.assertRegex(said, r"NOT PROVEN: in how many parts the CPU answered in (\d+) of \1 Engines")
+        self.assertNotIn("NOT PROVEN", self.right(**served, OLD="1"))
+        self.broken("the CPU's answers came in 1 parts, not 2", "if me == 'fnx_run': errors[:] = [x.replace('answers in 2 parts', 'answers in 1 part') for x in errors]", **served, OLD="1")
         # each scored text has every size by itself: another arm's do not stand for it
         sizes = "if me == 'fnx_run':\n k = [i for i, x in enumerate(lines) if 'decode logits' in x][{}]; lines[k] = re.sub(r' 1[3-6]:\\S+', '', lines[k])"
         for at, arm in ((0, "today's"), (1, "all and more and ASK_NARROW, ONE_FENCE"), (2, "all and more and ASK_NARROW, ONE_FENCE")): self.broken(f"scores, {arm}: no window of 13, 14, 15, 16 rows", sizes.format(at), **served)

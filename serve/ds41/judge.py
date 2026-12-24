@@ -5,7 +5,7 @@
 A, B, ...: .lgr files of the same text; the first is what the others are compared with. REF: bin/ds41_ref's logits for it, or - for none.
 --limit: exit 1 if one of them is further from A than KL nats a place in the mean, or has less than this share of its first choices, or if more than KL of the whole
 in the mean is out of sight: the share of the tokens outside the 64 best differs by that much, or that much stands among the 64 best of one alone.
-KL over both sides' top 64, the others together; every position where a file's first choice is not A's, with each side's two best and the reference's."""
+KL over the tokens that both have among their 64 best, and one bin for all the others; every position where a file's first choice is not A's, with each side's two best and the reference's."""
 import json
 import math
 import struct
