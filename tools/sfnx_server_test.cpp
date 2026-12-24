@@ -142,6 +142,10 @@ void reads_in_line() {
                  [&] { check(e.in_line.size()==2 && windows==(copies==3 ? 2 : copies>0),"a window before each copy, and none without"); e.in_line.at(1).through=e.in_line.at(2).begun=e.in_line.at(2).through=true; t.ask("QUIT"); }};
         t.run(); e.after_settle=nullptr;
         check(t.failed.empty() && e.parks==(copies&1) && stood.size()==size_t((copies&1)+(copies>>1)) && std::all_of(stood.begin(),stood.end(),[](double s) { return s<1; }),("who writes stood still for a copy, and for what was before it "+t.failed).c_str()); }
+    {   // With FNX_JOIN_AT_ONCE its first word comes out of the others' next window: its answer has gone out long before and does not again, and that window is taken in at once where another read is on its way
+        setenv("FNX_JOIN_AT_ONCE","500",1); InLine t; unsetenv("FNX_JOIN_AT_ONCE"); t.writes(2); t.bgen(0,200); const std::string both="DONE 200 length; BADM 0 1; BT 0 17; BT 2 17";
+        t.steps={[&] { t.e.in_line.at(1).begun=true; t.bgen(1,100); }, [&] { t.e.in_line.at(1).through=true; }, [&] { check(t.said()==both && t.e.tickets.empty(),"a first word in the others' window, beside a read"); t.e.in_line.at(2).begun=t.e.in_line.at(2).through=true; t.ask("QUIT"); }};
+        t.run(); const std::string all=t.said(); check(t.failed.empty() && all.rfind(both+"; DONE 100 length; BADM 1 1; BT ",0)==0 && all.find("BT 1 17")!=std::string::npos && all.find("DONE",all.find("BADM 1"))==std::string::npos,("each has its answer once "+all+t.failed).c_str()); }
     {   // What it takes to find out that a prompt does not go in line is part of its reading time
         InLine t; t.e.look_ms=30; t.ask("BGEN 0 9 "+t.ids(3000,1)); t.ask("QUIT"); t.run();
         std::istringstream is(t.output.read()); std::string l; double ms=-1; while(std::getline(is,l)) if(l.rfind("DONE ",0)==0) { std::istringstream w(l); std::string x; w>>x>>x>>x>>ms; }
