@@ -31,6 +31,9 @@ struct BatchLane {
     // per draft position, decayed: how often a draft got there and how often it stood, for chains and for lookups
     std::vector<double> tried, stood, lk_tried, lk_stood;
     long offered = 0, accepted = 0;   // drafts over its reply
+    // a lab's (given_replies.hpp): the reply's words, given beforehand, the first of them at ctx[given_from]; null: the engine's own. Whoever starts the lane sets them
+    const std::vector<int>* given = nullptr;
+    size_t given_from = 0;
     // a reply from its next window on: ctx the conversation so far, the next row's token last; no drafts yet
     void start(int lane, const Sampling& s, const std::mt19937_64& rng, std::vector<int> ctx);
     int rows() const { return 1 + (int) drafts.size(); }
