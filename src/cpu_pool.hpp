@@ -145,12 +145,14 @@ private:
     struct Part;
     struct Plan;
     struct Dispatch;
+    // Every job reads these, and nobody writes them
     const NumaArena& a_;
     PoolOpts o_;
-    std::vector<std::unique_ptr<Part>> part_;
+    LineVector<std::unique_ptr<Part>> part_;
     std::unique_ptr<Plan> plan_;
     std::unique_ptr<Dispatch> dispatch_;
-    Last last_;
+    // Every call writes these: on lines of their own (128: the processor fetches lines in pairs), or all threads would have to fetch plan_ anew for every call
+    alignas(128) Last last_;
     std::atomic<bool> busy_{false};   // run() in progress
     std::mutex turn_;
     std::atomic<int> waiting_{0};     // of those who go first
@@ -162,8 +164,9 @@ private:
     void run_jobs(const int* jobs);
     void job(int p, int j);
     void job_prep(int p, int t);
-    void job_gu(int p, int ei, int b, int hh);
-    void job_dn(int p, int ei, int band);
+    // IQ: gate and up (down) are i-quants. Two versions, so that MXFP4's is the code that it would be without the others
+    template <bool IQ> void job_gu(int p, int ei, int b, int hh);
+    template <bool IQ> void job_dn(int p, int ei, int band);
 };
 
 // ---------------------------------------------------------------- calibration (WP6's placement: CPU against PCIe)

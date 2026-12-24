@@ -26,6 +26,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <new>
 #include <string>
 #include <vector>
 
@@ -114,13 +115,26 @@ struct ExpertShape {
     void check() const;   // throws naming every problem: widths in whole blocks, n_out in 8-row groups, ...
 };
 
+// A vector on cache lines of its own. The pool's threads, on both sockets, read the ones below for every job. If something lies on the same line that is written meanwhile, each of them has to
+// fetch it anew, and what the heap puts beside a small block is chance
+template <class T> struct OwnLines {
+    using value_type = T;
+    OwnLines() = default;
+    template <class U> OwnLines(const OwnLines<U>&) {}
+    T* allocate(size_t n) { return static_cast<T*>(::operator new((n * sizeof(T) + 63) / 64 * 64, std::align_val_t(64))); }
+    void deallocate(T* p, size_t) { ::operator delete(p, std::align_val_t(64)); }
+    template <class U> bool operator==(const OwnLines<U>&) const { return true; }
+    template <class U> bool operator!=(const OwnLines<U>&) const { return false; }
+};
+template <class T> using LineVector = std::vector<T, OwnLines<T>>;
+
 // ---------------------------------------------------------------- the arena
 struct LayerKinds {   // a layer's matrices: gate and up of one kind, down of its own
     iq::Kind gu = iq::Kind::MXFP4, dn = iq::Kind::MXFP4;
     bool mx() const { return gu == iq::Kind::MXFP4 && dn == iq::Kind::MXFP4; }
     bool operator==(const LayerKinds& o) const { return gu == o.gu && dn == o.dn; }
 };
-class NumaArena {
+class alignas(64) NumaArena {   // (as OwnLines)
 public:
     static constexpr int GATE = 0, UP = 1, DOWN = 2, DBLK = 3;
     // part_nodes: each part's NUMA node (a node may repeat, to run the parts' code on a box or container with one
@@ -150,6 +164,15 @@ public:
         const LayerKinds& k = kinds(l);
         return m == DBLK ? iq::d_block(k.dn, s_.n_out) : m == DOWN ? iq::dn_unit(k.dn, s_.n_out) : iq::gu_unit(k.gu, s_.k_in);
     }
+    // Where a layer's units lie in a part: all that a job needs to find its weights, on one cache line (measured on the server: 0.5 us less in the fixed part of a call)
+    struct alignas(64) Where {
+        uint8_t* at[4] = {};     // matrix m's unit of block 0, slot 0
+        uint32_t unit[4] = {};   // its units' bytes (0: the layer has none)
+        uint32_t slots = 0;
+        uint8_t* of(int m, int b, int s) const { return at[m] + ((size_t) b * slots + (size_t) s) * unit[m]; }
+        size_t stride(int m) const { return (size_t) slots * unit[m]; }   // from a slot's block b to its block b + 1
+    };
+    const Where* where(int p) const { return where_.data() + (size_t) p * slots_.size(); }   // [layer]
     // the unit of matrix m, part p's local FF block b (0 .. nbp(p) - 1; DBLK: block d0(p) + b), cold slot s of layer l
     const uint8_t* unit(int p, int l, int m, int b, int s) const;
     uint8_t* unit(int p, int l, int m, int b, int s);
@@ -193,13 +216,14 @@ private:
         NodeMem mem;
         int b0 = 0, b1 = 0;
         size_t used = 0;
-        std::vector<size_t> layer_off;   // [layer]
+        LineVector<size_t> layer_off;   // [layer]
     };
     ExpertShape s_;
     bool pack8_;
-    std::vector<int> slots_;
-    std::vector<LayerKinds> kinds_;   // [layer]
-    std::vector<Part> part_;
+    LineVector<int> slots_;
+    LineVector<LayerKinds> kinds_;   // [layer]
+    LineVector<Part> part_;
+    LineVector<Where> where_;   // [part][layer]
     std::vector<std::vector<int>> slot_of_, expert_of_;
     size_t mat_off(int p, int l, int m) const;
 };
