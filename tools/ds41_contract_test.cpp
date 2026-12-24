@@ -3207,13 +3207,14 @@ void test_settings_fit() {
         }
         // a server gets what has been served, whole, and nothing beside it: not a part of it, no other number of rows, no other chunks
         Env whole = both(all, {{"FNX_DS41_BULK_UNPACK", "1"}, {"FNX_DS41_WINDOW_FAST", "1"}, {"FNX_DS41_RING", "3"}, {"FNX_DS41_ASK_NARROW", "1"}, {"FNX_DS41_ONE_FENCE", "1"}, {"FNX_DS41_MX_SPLIT", "1"},
-                               {"FNX_DS41_BULK_ROWS", "4096"}, {"FNX_DS41_BULK_SHARED", "2048"}});
+                               {"FNX_DS41_BULK_ROWS", "4096"}, {"FNX_DS41_BULK_SHARED", "2048"}, {"FNX_DS41_BULK_LEAST", "32"}});
         for (const auto& w : WINDOW_SWITCHES) if (w.bit & WIN_MORE) whole.emplace_back(w.name, "1");
         expect(taken_or(whole, "") == 0, "a server is refused the set that has been served");
         for (const auto& [change, why] : std::vector<std::pair<Env, std::string>>{
                  {{{"FNX_DS41_H_INSIDE", "0"}}, "or not at all"}, {{{"FNX_DS41_GRID_CARRY", "0"}}, "or not at all"}, {{{"FNX_DS41_QUERY_ONCE", "0"}}, "or not at all"}, {{{"FNX_DS41_SHORT_JOBS", "0"}}, "or not at all"},
                  {{{"FNX_DS41_BULK_UNPACK", "0"}}, "or not at all"}, {{{"FNX_DS41_TILE_BY_KEY", "0"}}, "or not at all"}, {{{"FNX_DS41_TILE_BY_KEY", "512"}}, "or not at all"}, {{{"FNX_DS41_TILE_BY_KEY", "4096"}}, "or not at all"},
                  {{{"FNX_DS41_BULK_ROWS", "8192"}}, "or not at all"}, {{{"FNX_DS41_BULK_ROWS", "2048"}}, "or not at all"}, {{{"FNX_DS41_BULK_SHARED", "1024"}}, "or not at all"}, {{{"FNX_DS41_BULK_SHARED", ""}}, "or not at all"},
+                 {{{"FNX_DS41_BULK_LEAST", "1048576"}}, "or not at all"}, {{{"FNX_DS41_BULK_LEAST", "64"}}, "or not at all"}, {{{"FNX_DS41_BULK_LEAST", ""}}, "or not at all"},
                  {{{"FNX_DS41_ONE_FENCE", "0"}}, "never run together"}, {{{"FNX_DS41_LEAN_ATTENTION", "0"}}, "never run together"}, {{{"FNX_DS41_BULK_ATTN", "0"}}, "not with FNX_DS41_BULK_ATTN=0"},
                  {off, "FNX_DS41_H_INSIDE=1 needs FNX_DS41_MX_SPLIT=1"}})
             expect(taken_or(both(whole, change), why) == 1, "a server gets the set with " + change[0].first + "=" + change[0].second);

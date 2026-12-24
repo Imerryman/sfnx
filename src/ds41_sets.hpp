@@ -16,15 +16,16 @@ struct Stands {
     bool fast = false;         // FNX_DS41_ATTN_FAST
     WindowOption win;
     int bulk_shared = 0;       // a chunk's rows beside somebody who writes (FNX_DS41_BULK_SHARED); 0: as long as alone
+    int bulk_least = 0;        // shorter prompts are read in windows (FNX_DS41_BULK_LEAST)
     bool unpack = false;       // FNX_DS41_BULK_UNPACK
 };
-inline Stands stands(bool planes, int bulk_rows) { return {planes, bulk_rows, env_int("FNX_DS41_BULK_ATTN", 1) != 0, env_int("FNX_DS41_ATTN_FAST", 0) == 1, window_option(), int(env_int("FNX_DS41_BULK_SHARED", 0)), bulk_unpack_option()}; }
-// What a server may have of all these: this, whole, or none. It is what has been served together (1224-164528-arm8-best); a part of it, other chunks or another number of rows have not
-constexpr int SERVED_CHUNK = 4096, SERVED_BESIDE = 2048, SERVED_TILE_ROWS = 2048;
+inline Stands stands(bool planes, int bulk_rows) { return {planes, bulk_rows, env_int("FNX_DS41_BULK_ATTN", 1) != 0, env_int("FNX_DS41_ATTN_FAST", 0) == 1, window_option(), int(env_int("FNX_DS41_BULK_SHARED", 0)), int(env_int("FNX_DS41_BULK_LEAST", BULK_LEAST)), bulk_unpack_option()}; }
+// What a server may have of all these: this, whole, or none. It is what has been served together (1224-164528-arm8-best); a part of it, other chunks, other prompts in bulk or another number of rows have not
+constexpr int SERVED_CHUNK = 4096, SERVED_BESIDE = 2048, SERVED_LEAST = 32, SERVED_TILE_ROWS = 2048;
 inline bool served_whole(unsigned tries, int tile_rows, const Stands& s) {
     unsigned all = 0;
     for (const auto& t : TRIES) all |= t.bit;
-    return tries == all && tile_rows == SERVED_TILE_ROWS && s.unpack && s.win.on == WIN_WHOLE && s.bulk_rows == SERVED_CHUNK && s.bulk_shared == SERVED_BESIDE;
+    return tries == all && tile_rows == SERVED_TILE_ROWS && s.unpack && s.win.on == WIN_WHOLE && s.bulk_rows == SERVED_CHUNK && s.bulk_shared == SERVED_BESIDE && s.bulk_least == SERVED_LEAST;
 }
 inline void settings_fit(unsigned tries, int tile_rows, const Stands& s) {
     const auto needs = [](bool on, bool has, const char* what) { if (on && !has) throw std::runtime_error(what); };
@@ -41,7 +42,7 @@ inline void settings_fit(unsigned tries, int tile_rows, const Stands& s) {
     if (s.win.lab) return;
     needs(tries || s.unpack || inside, served_whole(tries, tile_rows, s),
           "FNX_DS41_H_INSIDE, _GRID_CARRY, _QUERY_ONCE, _SHORT_JOBS, _BULK_UNPACK and _TILE_BY_KEY=2048 have run all together, over FNX_DS41_WINDOW_FAST=1 with the eight settings behind it, in chunks of "
-          "FNX_DS41_BULK_ROWS=4096 and FNX_DS41_BULK_SHARED=2048: a server gets them so or not at all (FNX_DS41_WINDOW_FAST=2 takes others, for a lab)");
+          "FNX_DS41_BULK_ROWS=4096 and FNX_DS41_BULK_SHARED=2048 with FNX_DS41_BULK_LEAST=32: a server gets them so or not at all (FNX_DS41_WINDOW_FAST=2 takes others, for a lab)");
 }
 inline std::string settings_told(unsigned tries, int tile_rows, const Stands& s) {
     std::string on = s.win.has(WIN_H_INSIDE) ? "FNX_DS41_H_INSIDE" : "";
