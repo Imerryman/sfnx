@@ -194,6 +194,10 @@ The CPU is asked for 17 to 27% fewer experts a window from the start (both stage
 Served (`arm 256`, two and three agents, one load against two with today's file): turns an hour level (two agents +1% by windows and -2% by tokens, three +1% and 0%); 147 of 147 tool calls right, 91 of 91 files asked for exist, 304 of 307 names in the replies stand in the
 conversation; the first stage waits for the CPU 9% of the time instead of 12 to 16, the pool is busy 30 to 34% instead of 37 to 44; a new conversation of 133,000 tokens is read 2 to 4% faster.
 
+**The agent benchmark flatters own2** (seen by Opus's third pass, 24 December): two of the file's sources are agent conversations with the benchmark's own tasks a and b on the same repository, and four of six agents play those. Replayed on them own2 asks the CPU for 25 to 34% fewer experts than the
+old file; made without the agents' conversations it would ask for 8 to 23% more. On texts that were in no file the lab above measured 17 to 27% fewer. So a served figure with own2 holds for this benchmark; comparisons of two arms that both have it stay fair, and DeepSeek's half against Qwen
+below ran with the old file. A set from another repository is to show what remains for other work.
+
 ## Against Qwen Flash-Next on the same eight cards
 
 24 December 2026, `agent_bench.py --turns 15 --secs 130 --even --most 4000`, both with their six conversations in one pool. DeepSeek: the kernels' package, effort high, 20 + 20 (`1224-044925-arm8-package`). Qwen: 26 + 22 layers,
