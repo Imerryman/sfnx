@@ -49,3 +49,20 @@ __global__ void __launch_bounds__(MEET_ROW) k_ds_meet(DsMeet m, const unsigned l
     reinterpret_cast<unsigned*>(row)[tid] = win == m.card ? mine : take_tagged(m.box + meet_at(i, l, win) + 3 + tid, tag, patience);
     if (tid == 0 && drafts) drafts[l * DS_BLOCK + i] = draft_word(b);
 }
+// Behind the last step, one block on every card: the others are through and say so to the drafter's card, with their error word as their last step has left it; that one waits for them all. A launch of its own, so all that the
+// steps wrote on that card comes before the word (the stream's order, and the fence), and what the drafter's card sends to it in a later launch comes behind
+__global__ void k_ds_meet_end(DsMeet m) {
+    const int c = threadIdx.x;
+    const unsigned tag = meet_tag(*m.pass, DS_BLOCK);
+    if (m.card) {
+        if (c) return;
+        const unsigned err = *static_cast<const volatile unsigned*>(m.err);
+        __threadfence_system();
+        *static_cast<volatile unsigned long long*>(m.peer[0] + meet_end_at(m.card)) = (unsigned long long) tag << 32 | err;
+        return;
+    }
+    if (!c || c >= m.count) return;
+    Patience patience(m.err);
+    if (take_tagged(m.box + meet_end_at(c), tag, patience)) atomicOr(m.err, 1u);
+    __threadfence_system();
+}

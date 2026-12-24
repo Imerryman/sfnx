@@ -765,8 +765,33 @@ void test_cards(const std::vector<int>& devices, const HeadTables& h, const std:
         for (int c = 0; c < n; ++c) cudaSetDevice(devices[(size_t) c]), cudaEventDestroy(ready[(size_t) c]);
         cu(cudaSetDevice(devices[0]), "device");
         const auto a = median(t[0]), b = median(t[1]), m = median(meets);
-        std::printf("  %d lanes, head and chain with launch and results: one card %.0f us (90%%: %.0f), over %d cards %.0f (%.0f), %.0f less; the five comparisons alone %.1f us (%.1f)\n", L, a.first, a.second, n, b.first, b.second,
+        std::printf("  %d lanes, head and chain with launch and results: one card %.0f us (90%%: %.0f), over %d cards %.0f (%.0f), %.0f less; the five comparisons and the draft's end alone %.1f us (%.1f)\n", L, a.first, a.second, n, b.first, b.second,
                     a.first - b.first, m.first, m.second);
+    }
+    // A card whose earlier work does not end: nobody's kernel begins, so nobody's patience runs, and the host has to give up by itself. The last card, then the drafter's own
+    for (const int c : {n - 1, 0}) {
+        auto few = source(st[0]);
+        few->attach_cards(first, others, h.w1.data(), h.w2.data()), few->record();
+        few->patience_s = 1.5;
+        give(any_rows(1), {5});
+        cu(cudaSetDevice(devices[(size_t) c]), "device"), cu(cudaGetDeviceProperties(&prop, devices[(size_t) c]), "properties");
+        std::string said, then;
+        double s = 0;
+        {
+            BusyTarget busy(devices[(size_t) c], st[(size_t) c]);
+            busy.start(prop.clockRate);
+            const auto t0 = std::chrono::steady_clock::now();
+            try { few->draft(ask(1)); } catch (const std::exception& e) { said = e.what(); }
+            s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+            try { few->draft(ask(1)); } catch (const std::exception& e) { then = e.what(); }
+            check(cudaEventQuery(busy.done) == cudaErrorNotReady, "the card that is held was let go before the host gave up");
+        }   // (let go: what was launched runs to its end, and into room that is still there)
+        std::printf("  card %d never through with its earlier work: after %.1f s \"%s\"\n", c, s, said.c_str());
+        check(said.find("did not come to the draft in 2 s") != std::string::npos && s >= 1.4 && s < 4 && few->lost(), "a card whose earlier work does not end is given up by the host");
+        check(then.find("can be trusted") != std::string::npos, "and nobody drafts over the cards after that");
+        for (int o = 0; o < n; ++o) cu(cudaSetDevice(devices[(size_t) o]), "device"), cu(cudaStreamSynchronize(st[(size_t) o]), "what was left");
+        few.reset(), cu(cudaSetDevice(devices[0]), "device");
+        give(any_rows(1), {5}), same(1, "behind a draft that was given up, by a source of its own", false);
     }
     // Last, since nothing works after it: a card that never comes
     all->leave_out = n - 1;

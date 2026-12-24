@@ -50,6 +50,7 @@ public:
     };
     void attach_cards(const Card& first, const std::vector<Card>& others, const uint16_t* w1, const uint16_t* w2);
     bool lost() const override { return lost_; }
+    double patience_s = 30;            // of the host with a draft over the cards: longer than a kernel's own, 10 s at full clock and twice that at the worst (a test's is shorter)
     unsigned pass_end = MEET_PASSES;   // (a test has them begin again sooner)
     int leave_out = -1;                // (a test's: this card of the stage gets nothing of the next draft)
     // (a test's: rows to score as the blocks would leave them, [L][5][Q8_ROW], and the words before, on this card; the blocks are left out then. Set before the first draft)
@@ -88,8 +89,12 @@ private:
     };
     std::vector<Part> parts_;
     cudaGraphExec_t front_[DS_LANES + 1] = {};
-    unsigned pass_ = 0, *pass_host_ = nullptr;   // page-locked
-    bool lost_ = false;
+    unsigned pass_ = 0, *pass_host_ = nullptr;   // page-locked, as what comes back: a draft that is given up may still write there
+    struct Got { int tokens[DS_ROWS]; float confidence[DS_ROWS]; unsigned err; } *got_ = nullptr;
+    cudaEvent_t end_ = nullptr;
+    bool lost_ = false;                          // from a draft's first launch over the cards until its results are there and right
+    void wait_cards(cudaEvent_t) const;           // patience_s at the most
+    void drain_card(size_t card);                 // what its stream has so far, waited for the same way
     void front(int lanes);
     void take_given(int lanes, cudaStream_t st);
     void part(size_t card, int lanes);

@@ -55,6 +55,7 @@ unsigned long long shuffled(unsigned long long v, int with) {
     return w.out[with];
 }
 unsigned long long __shfl_xor_sync(unsigned, unsigned long long v, int o) { return shuffled(v, (me->tid & 31) ^ o); }
+void __threadfence_system() {}   // (one thread of the host's runs them all: everything is in order)
 void __syncthreads() {
     auto& b = *me->block;
     const int turn = b.turn;
@@ -130,9 +131,12 @@ struct Card {
     int left = 0;
 };
 struct Stage { std::vector<Card> cards = std::vector<Card>(4); };
-enum How { TOGETHER, ONE_LATE, ONE_SLOW, ONE_LOST };
+enum How { TOGETHER, ONE_LATE, ONE_SLOW, ONE_LOST, ONE_CUT };
+constexpr int STEPS = 5, ALL_STEPS = STEPS + 1;   // (behind the five, the draft's end)
 // a pass over the cards; who: the late, slow or lost one. The slow one goes on by a few threads while the others do a whole step, so theirs are ahead of what it still has to read. false: nobody could go on
-bool cards(const Case& c, Stage& s, unsigned pass, std::mt19937& rng, How how, int who, Out& o) {
+// ONE_CUT: the row of the last step's winner, card `from`, does not reach card `who`; its three words before that do. early: at the moment the drafter's card was through, another card was not (the next draft may write there then)
+bool cards(const Case& c, Stage& s, unsigned pass, std::mt19937& rng, How how, int who, Out& o, bool* early = nullptr, int from = -1) {
+    std::vector<unsigned long long> aside(MEET_BOX);
     constexpr int KEYS = 7;   // blocks of keys a lane
     o = {std::vector<int>(size_t(c.L) * 5, -1), std::vector<float>(size_t(c.L) * 5, -1)};
     for (int k = 0; k < c.count; ++k) {
@@ -144,18 +148,19 @@ bool cards(const Case& c, Stage& s, unsigned pass, std::mt19937& rng, How how, i
     }
     const auto begin = [&](int k) {   // card k's next step: its scores, which wait for nobody, and the comparison's fibers
         auto& q = s.cards[size_t(k)];
+        const bool end = q.step == STEPS;
         std::fill(q.best.begin(), q.best.end(), 0ull);
-        for (int l = 0; l < c.L; ++l)
+        for (int l = 0; l < c.L && !end; ++l)
             for (int v = c.from[size_t(k)]; v < c.from[size_t(k) + 1]; ++v) {
                 auto& b = q.best[size_t(l) * KEYS + size_t(v % KEYS)];
                 b = std::max(b, draft_key(ubits(score(c, l, q.step, v, &q.e[size_t(l) * 256])), v));
             }
         q.fibers.clear(), q.blocks.clear();
-        for (int l = 0; l < c.L; ++l) {
+        for (int l = 0; l < (end ? 1 : c.L); ++l) {
             q.blocks.push_back(std::make_unique<Block>());
             auto* b = q.blocks.back().get();
-            b->card = k, b->x = l, b->n = b->left = MEET_ROW, b->warps.resize(MEET_ROW / 32), b->shared.resize(size_t(__stop_on_block - __start_on_block), char(0x7e));
-            for (int t = 0; t < MEET_ROW; ++t) {
+            b->card = k, b->x = l, b->n = b->left = end ? 32 : MEET_ROW, b->warps.resize(size_t(b->n) / 32), b->shared.resize(size_t(__stop_on_block - __start_on_block), char(0x7e));
+            for (int t = 0; t < b->n; ++t) {
                 q.fibers.push_back(std::make_unique<Fiber>());
                 auto& f = *q.fibers.back();
                 f.block = b, f.tid = t, f.done = false, f.stack.resize(24 << 10);
@@ -170,13 +175,15 @@ bool cards(const Case& c, Stage& s, unsigned pass, std::mt19937& rng, How how, i
         DsMeet m;
         m.card = k, m.count = c.count, m.v0 = c.from[size_t(k)], m.w1 = &c.w1[size_t(m.v0) * 256], m.e = q.e.data(), m.box = q.box.data(), m.pass = &q.pass, m.err = &q.err;
         for (int j = 0; j < c.count; ++j) m.peer[j] = s.cards[size_t(j)].box.data();
+        if (q.step == STEPS) return k_ds_meet_end(m);
+        if (how == ONE_CUT && k == from && q.step == STEPS - 1) m.peer[who] = aside.data();
         k_ds_meet(m, q.best.data(), KEYS, q.step, k ? nullptr : c.conf.data(), k ? nullptr : c.conf_h.data(), k ? nullptr : o.drafts.data(), k ? nullptr : o.conf.data());
     };
     for (long turn = 0;; ++turn) {
         std::vector<int> can;
         for (int k = 0; k < c.count; ++k) {
             auto& q = s.cards[size_t(k)];
-            if (q.step == 5 || (how == ONE_LOST && k == who) || (how == ONE_LATE && k == who && turn < 400)) continue;
+            if (q.step == ALL_STEPS || (how == ONE_LOST && k == who) || (how == ONE_LATE && k == who && turn < 400)) continue;
             can.push_back(k);
         }
         if (how == ONE_SLOW && can.size() > 1 && rng() % 6) can.erase(std::remove(can.begin(), can.end(), who), can.end());
@@ -197,7 +204,13 @@ bool cards(const Case& c, Stage& s, unsigned pass, std::mt19937& rng, How how, i
             swapcontext(&home, &f.at);
             if (f.done) --q.left;
         }
-        if (!q.left) loaded = nullptr, q.fibers.clear(), q.blocks.clear(), ++q.step;
+        if (!q.left) {
+            loaded = nullptr, q.fibers.clear(), q.blocks.clear(), ++q.step;
+            if (early && !k && q.step == ALL_STEPS) for (int o2 = 1; o2 < c.count; ++o2) *early = *early || s.cards[size_t(o2)].step < STEPS;   // (its row, its number and its anchor may be written again)
+        }
+        if (how == ONE_CUT)
+            for (int l = 0; l < c.L; ++l)
+                for (size_t w = 0; w < 3; ++w) if (const size_t at = meet_at(STEPS - 1, l, from) + w; aside[at]) s.cards[size_t(who)].box[at] = aside[at];
     }
 }
 Case make(std::mt19937& rng, int kind) {
@@ -258,9 +271,11 @@ int main(int argc, char** argv) {
             if (how == ONE_SLOW && c.L > 1) continue;   // (one lane shows it, and it takes the most turns)
             Out got;
             const int who = int(rng() % unsigned(c.count));
-            const bool ended = cards(c, kept, ++pass, rng, how, who, got);
+            bool early = false;
+            const bool ended = cards(c, kept, ++pass, rng, how, who, got, &early);
             const std::string what = "case " + std::to_string(n) + (how == TOGETHER ? "" : ", card " + std::to_string(who) + (how == ONE_LATE ? " late" : " slow"));
             expect(ended, what + ": nobody goes on");
+            expect(!early, what + ": the drafter's card is through before another one, and the next draft would write under its hands");
             expect(got.drafts == want.drafts, what + ": other words than one card's");
             expect(!std::memcmp(got.conf.data(), want.conf.data(), want.conf.size() * 4), what + ": other confidences");
             for (int k = 0; k < c.count; ++k) expect(kept.cards[size_t(k)].err == 0, what + ": an error flagged");
@@ -283,6 +298,26 @@ int main(int argc, char** argv) {
         expect(cards(c, s, 2, rng, TOGETHER, 0, got) && (s.cards[0].err & 1u), "behind a lost card: a draft that nobody calls wrong");
         expect(clock_now < Patience::ALL, "behind a lost card: waited for once more");
     }
+    // the last step's row does not reach a card, which has already sent its three words and no error among them: nobody asks it again but the draft's end
+    int cut = 0;
+    for (int n = 0; n < 400 && cut < 6; ++n) {
+        const Case c = make(rng, 1 + 3 * n);
+        if (c.count != 4 || c.L != 1) continue;
+        const Out want = alone(c);
+        int from = 0;
+        while (want.drafts[4] >= c.from[size_t(from) + 1]) ++from;
+        if (!from) continue;
+        const int who = from % 3 + 1;
+        Stage s;
+        Out got;
+        clock_now = 0, tick = 100000;
+        expect(cards(c, s, 1, rng, ONE_CUT, who, got, nullptr, from), "a row that does not come: the cards hang");
+        expect(s.cards[size_t(who)].err & 1u, "a row that does not come: its card has not noticed");
+        expect(!s.cards[size_t(6 - from - who)].err && !s.cards[size_t(from)].err, "a row that does not come: another card has flagged something, so this shows nothing");
+        expect(s.cards[0].err & 1u, "a row that does not come to another card in the last step: the drafter's card returns the draft as if nothing were");
+        ++cut;
+    }
+    expect(cut == 6, "too few last steps that a card other than the drafter's wins");
     std::printf("ds41_meet_test: %d steps with a best score on several cards, %ld turns of threads; %ld checks, %d failed\n", ties, loads, checks, fails);
     return fails != 0;
 }

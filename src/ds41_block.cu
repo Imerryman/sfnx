@@ -3,6 +3,8 @@
 #include "graph_capture.hpp"
 #include "kernels.hpp"
 #include <algorithm>
+#include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <set>
 #include <string>
@@ -104,11 +106,9 @@ DsBlockSource::~DsBlockSource() {
                 const auto gone = destroy_graph_exec(graph);
                 if (status == cudaSuccess) status = gone;
             }
-        if (status == cudaSuccess && q.ready) cudaEventDestroy(q.ready);
         if (owner_status == cudaSuccess) owner_status = status;
     }
     if (!parts_.empty()) cudaSetDevice(device_);
-    if (pass_host_) cudaFreeHost(pass_host_);
     if (tap_status != cudaSuccess) cuda_cleanup_fatal("cannot drain DSpark tap stream", tap_status);
     if (owner_status != cudaSuccess) cuda_cleanup_fatal("cannot retire DSpark graphs", owner_status);
     if (remote_draft_stream_) cudaStreamDestroy(remote_draft_stream_);
@@ -203,7 +203,19 @@ void DsBlockSource::attach_cards(const Card& first, const std::vector<Card>& oth
     for (int c = 0, v = 0; c < count; v = cards[size_t(c++)].v1)
         if (cards[size_t(c)].v0 != v || cards[size_t(c)].v1 <= v || (c + 1 == count && cards[size_t(c)].v1 != VOCAB) || !cards[size_t(c)].stream || (c && !cards[size_t(c)].head.q))
             throw std::runtime_error("FNX_DS41_DRAFT_CARDS: the cards' words of the head have to follow each other and be all of them");
-    std::vector<Part> made(static_cast<size_t>(count));   // (nothing is kept unless all of it is there; what was allocated goes with this object)
+    std::vector<Part> made(static_cast<size_t>(count));   // (nothing is kept unless all of it is there; what was made, events too, goes with this object)
+    const auto event = [&](int device) {   // on the current card, which is `device`
+        cudaEvent_t e = nullptr;
+        check(cudaEventCreateWithFlags(&e, cudaEventDisableTiming), "DSpark card's event");
+        allocations_.push_back(std::shared_ptr<void>(static_cast<void*>(e), [device](void* q) { if (cudaSetDevice(device) == cudaSuccess) cudaEventDestroy(static_cast<cudaEvent_t>(q)); }));
+        return e;
+    };
+    const auto locked = [&](size_t bytes) {
+        void* p = nullptr;
+        check(cudaHostAlloc(&p, bytes, cudaHostAllocPortable), "DSpark cards' staging");
+        allocations_.push_back(std::shared_ptr<void>(p, [](void* q) { cudaFreeHost(q); }));
+        return p;
+    };
     for (int c = 0; c < count; ++c) {
         auto& q = made[size_t(c)];
         q.at = cards[size_t(c)];
@@ -237,7 +249,7 @@ void DsBlockSource::attach_cards(const Card& first, const std::vector<Card>& oth
         check(cudaMemcpy(p.ids, ids, sizeof ids, cudaMemcpyHostToDevice), "DSpark card's lanes");
         check(cudaMemset(p.meet.box, 0, MEET_BOX * 8), "DSpark card's box");
         check(cudaStreamSynchronize(0), "DSpark card's memory in place");
-        check(cudaEventCreateWithFlags(&q.ready, cudaEventDisableTiming), "DSpark card's event");
+        q.ready = event(dev);
     }
     for (int c = 0; c < count; ++c) {
         check(cudaSetDevice(made[size_t(c)].at.device), "DSpark card");
@@ -250,7 +262,7 @@ void DsBlockSource::attach_cards(const Card& first, const std::vector<Card>& oth
         }
     }
     check(cudaSetDevice(device_), "DSpark device");
-    check(cudaHostAlloc(&pass_host_, sizeof(unsigned), cudaHostAllocPortable), "DSpark pass staging");
+    pass_host_ = static_cast<unsigned*>(locked(sizeof(unsigned))), got_ = static_cast<Got*>(locked(sizeof(Got))), end_ = event(device_);
     parts_ = std::move(made);
 }
 void DsBlockSource::take_given(int L, cudaStream_t st) {
@@ -274,25 +286,21 @@ void DsBlockSource::part(size_t card, int lanes) {
     else dspark_part(q.p, lanes, w_.conf, scratch_.conf_h, tokens_, confidence_, stream_);
 }
 void DsBlockSource::record_cards(int lanes) {
-    const auto one = [&](int device, cudaStream_t st, cudaGraphExec_t& graph, auto&& kernels) {
+    const auto one = [&](size_t c, cudaGraphExec_t& graph, auto&& kernels) {
         if (graph) return;
-        check(cudaSetDevice(device), "DSpark card");
-        check(cudaStreamSynchronize(st), "DSpark capture sync");
+        drain_card(c);
         GraphCapture<1> capture;
-        capture.begin(0, device, st, cudaStreamCaptureModeThreadLocal);
+        capture.begin(0, parts_[c].at.device, parts_[c].at.stream, cudaStreamCaptureModeThreadLocal);
         kernels();
         capture.install(0, graph);
     };
-    one(device_, stream_, front_[lanes], [&] { front(lanes); });
-    for (size_t c = 0; c < parts_.size(); ++c) one(parts_[c].at.device, parts_[c].at.stream, parts_[c].graphs[lanes], [&] { part(c, lanes); });
+    one(0, front_[lanes], [&] { front(lanes); });
+    for (size_t c = 0; c < parts_.size(); ++c) one(c, parts_[c].graphs[lanes], [&] { part(c, lanes); });
     check(cudaSetDevice(device_), "DSpark device");
 }
 // The passes begin again: no card has a word left that would say the same
 void DsBlockSource::begin_passes() {
-    for (auto& q : parts_) {
-        check(cudaSetDevice(q.at.device), "DSpark card");
-        check(cudaStreamSynchronize(q.at.stream), "DSpark passes begin again");
-    }
+    for (size_t c = 0; c < parts_.size(); ++c) drain_card(c);
     for (auto& q : parts_) {
         check(cudaSetDevice(q.at.device), "DSpark card");
         check(cudaMemset(q.p.meet.box, 0, MEET_BOX * 8), "DSpark card's box");
@@ -309,7 +317,6 @@ void DsBlockSource::launch_cards(int L) {
         if (graph) check(cudaGraphLaunch(graph, st), "DSpark launch");
         else kernels();   // (no room for the graph)
     };
-    lost_ = true;   // (until all is launched: a card that lacks its part would let the others wait)
     const Fetch number{parts_[0].p.pass, pass_host_, 4};
     if (fetch_) fetch(&number, 1, stream_);   // (a copy would stand behind an expert on its way to this card)
     else check(cudaMemcpyAsync(number.dst, number.host, number.bytes, cudaMemcpyHostToDevice, stream_), "DSpark pass");
@@ -329,7 +336,28 @@ void DsBlockSource::launch_cards(int L) {
         if (int(c) != leave_out) run(q.graphs[L], q.at.stream, [&] { part(c, L); });
     }
     check(cudaSetDevice(device_), "DSpark device");
-    lost_ = false;
+    check(cudaMemcpyAsync(got_->tokens, tokens_, size_t(L) * DS_BLOCK * 4, cudaMemcpyDeviceToHost, stream_), "DSpark tokens");
+    check(cudaMemcpyAsync(got_->confidence, confidence_, size_t(L) * DS_BLOCK * 4, cudaMemcpyDeviceToHost, stream_), "DSpark confidence");
+    check(cudaMemcpyAsync(&got_->err, scratch_.err, 4, cudaMemcpyDeviceToHost, stream_), "DSpark error");
+    check(cudaEventRecord(end_, stream_), "DSpark end");
+}
+// Not cudaStreamSynchronize: a card whose earlier work never ends holds all of them in an event, where no kernel's patience runs
+void DsBlockSource::wait_cards(cudaEvent_t end) const {
+    const auto until = std::chrono::steady_clock::now() + std::chrono::duration<double>(patience_s);
+    for (;;) {
+        const auto e = cudaEventQuery(end);
+        if (e == cudaSuccess) return;
+        if (e != cudaErrorNotReady) check(e, "DSpark finish");
+        if (std::chrono::steady_clock::now() > until)
+            throw std::runtime_error("DSpark: a card of the stage did not come to the draft in " + std::to_string(int(std::ceil(patience_s))) + " s: its earlier work, or the drafter's, is not over");
+        __asm__ volatile("pause");
+    }
+}
+void DsBlockSource::drain_card(size_t card) {   // (`ready` is free between two drafts)
+    auto& q = parts_[card];
+    check(cudaSetDevice(q.at.device), "DSpark card");
+    check(cudaEventRecord(q.ready, q.at.stream), "DSpark card's stream");
+    wait_cards(q.ready);
 }
 
 // The kernels of a draft for the first `lanes` requests.
@@ -380,7 +408,9 @@ std::vector<BlockDraft> DsBlockSource::draft(const std::vector<BlockRequest>& re
     for(auto r:requests){if(r.lane<0||r.lane>=nlanes_||r.pos<0||r.anchor<0||r.anchor>=VOCAB||!seen.insert(r.lane).second)throw std::runtime_error("DSpark: invalid request");rq.push_back({r.lane,r.pos,r.anchor});}
     const auto draft_stream = remote_draft_stream_ ? remote_draft_stream_ : stream_;
     std::vector<int> ids(L*DS_BLOCK),idx(L*DS_BLOCK*TOPK_N);std::vector<float> cf(ids.size()),v(idx.size());unsigned err=0;
-    DrainOnError drain{draft_stream};  // keep request/result storage alive if a later CUDA call fails
+    const bool cards = !parts_.empty();
+    DrainOnError drain{cards ? nullptr : draft_stream};  // keep request/result storage alive if a later CUDA call fails (over the cards all of it is this object's: nobody waits there for a card that may never come)
+    if (cards) lost_ = true;   // (whatever throws from here on: it is taken back once the results are there, and no card has flagged anything)
     std::copy(rq.begin(),rq.end(),reqs_host_);
     const Fetch asked{reqs_,reqs_host_,L*sizeof(DsReq)};
     if(fetch_)fetch(&asked,1,draft_stream);
@@ -388,30 +418,32 @@ std::vector<BlockDraft> DsBlockSource::draft(const std::vector<BlockRequest>& re
     // Local drafting shares the head's stream, where nothing else runs beside it: its scratch has the whole grid already.
     const bool solo = fast_ == 1 && alone_ && remote_draft_stream_;
     auto& graph = graphs_[solo][L];
-    const bool first = parts_.empty() ? !graph : !front_[L];
-    if (!parts_.empty()) {
+    const bool first = cards ? !front_[L] : !graph;
+    if (cards) {
         try {
             record_cards(L);
         } catch (const NoGraphRoom&) {}   // (that card's kernels one by one then)
         launch_cards(L);
+        wait_cards(end_);
+        std::copy_n(got_->tokens, ids.size(), ids.begin()), std::copy_n(got_->confidence, cf.size(), cf.begin()), err = got_->err;
     } else {
         if (first) try {
             record(L, solo);
         } catch (const NoGraphRoom&) {}   // (its kernels one by one then)
         if (graph) check(cudaGraphLaunch(graph, draft_stream), "DSpark launch");
         else pass(L, solo);
+        check(cudaMemcpyAsync(ids.data(),tokens_,ids.size()*4,cudaMemcpyDeviceToHost,draft_stream),"DSpark tokens");
+        check(cudaMemcpyAsync(cf.data(),confidence_,cf.size()*4,cudaMemcpyDeviceToHost,draft_stream),"DSpark confidence");
+        if (!fast_) {
+            check(cudaMemcpyAsync(idx.data(),indices_,idx.size()*4,cudaMemcpyDeviceToHost,draft_stream),"DSpark candidates");
+            check(cudaMemcpyAsync(v.data(),values_,v.size()*4,cudaMemcpyDeviceToHost,draft_stream),"DSpark logits");
+        }
+        check(cudaMemcpyAsync(&err,scratch_.err,4,cudaMemcpyDeviceToHost,draft_stream),"DSpark error");
+        check(cudaStreamSynchronize(draft_stream),"DSpark finish");
+        drain.stream = nullptr;
     }
-    check(cudaMemcpyAsync(ids.data(),tokens_,ids.size()*4,cudaMemcpyDeviceToHost,draft_stream),"DSpark tokens");
-    check(cudaMemcpyAsync(cf.data(),confidence_,cf.size()*4,cudaMemcpyDeviceToHost,draft_stream),"DSpark confidence");
-    if (!fast_) {
-        check(cudaMemcpyAsync(idx.data(),indices_,idx.size()*4,cudaMemcpyDeviceToHost,draft_stream),"DSpark candidates");
-        check(cudaMemcpyAsync(v.data(),values_,v.size()*4,cudaMemcpyDeviceToHost,draft_stream),"DSpark logits");
-    }
-    check(cudaMemcpyAsync(&err,scratch_.err,4,cudaMemcpyDeviceToHost,draft_stream),"DSpark error");
-    check(cudaStreamSynchronize(draft_stream),"DSpark finish");
-    drain.stream = nullptr;
-    if (err && !parts_.empty()) lost_ = true;
-    if (err & 1u && !parts_.empty()) throw std::runtime_error("DSpark: a card did not come to the draft in 10 s, or gave another one up (device error " + std::to_string(err) + ")");
+    if (cards && !err) lost_ = false;
+    if (err & 1u && cards) throw std::runtime_error("DSpark: a card did not come to the draft in 10 s, or gave another one up (device error " + std::to_string(err) + ")");
     if(err)throw std::runtime_error("DSpark: device error "+std::to_string(err));
     if (first && weights_) {
         size_t free = 0, total = 0;

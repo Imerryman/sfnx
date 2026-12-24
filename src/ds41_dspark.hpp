@@ -168,7 +168,7 @@ void dspark_front(const DsparkW& w, const DsLane* lanes, const DsReq* reqs, int 
 void dspark_share(const DsparkW& w, const DsPart* parts, int count, int L, const unsigned* pass, const DsScratch& s, cudaStream_t st);   // parts[0]: this card's
 void dspark_part(const DsPart& p, int L, const float* conf, const float* conf_h, int* drafts, float* confo, cudaStream_t st);              // conf .. confo: null but on the drafter's card
 
-void dspark_meets(const DsPart& p, int L, cudaStream_t st);   // the five comparisons alone, over whatever keys there are: for their time
+void dspark_meets(const DsPart& p, int L, cudaStream_t st);   // the five comparisons and the draft's end alone, over whatever keys there are: for their time
 
 // Host: f32 rows to Q8_0 as ggml quantizes them (d = amax / 127 rounded to f16, q = round(x / d)), the GGUF's blocks
 void quantize_q8_0(const float* x, int64_t n, uint8_t* out);
