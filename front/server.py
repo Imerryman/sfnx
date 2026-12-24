@@ -317,7 +317,7 @@ class EngineWork:
                     cmd["written"] += 1
                 elif line.startswith("ERR") and (number is not None or not self.numbers) or (kind == "DONE" and cmd and cmd["slot"] is None):
                     self.command = None
-                elif kind == "DONE" and cmd and self.in_line and f[1] == "0" and line.split()[5] != "cancel":      # it has no word yet, and its read may only have begun: from where, the last field says
+                elif kind == "DONE" and cmd and self.in_line and f[1] == "0":      # no word yet: its read may only have begun, or was cut short.  What was read the PP lines have told, and from where it goes on the last field says
                     cmd["read"] = max(cmd["read"], int(line.split()[8]))
                 elif kind == "DONE" and cmd:            # a BGEN's read is over, its BADM still to come
                     self.read += self._rest()
@@ -345,11 +345,8 @@ class EngineWork:
     def stuck(self, limit: float) -> list[tuple]:
         """[(what it is called, its slot or None for the GEN or BGEN under way, its number, seconds)] of those it has said
         nothing of for `limit` seconds and the time of the tokens read meanwhile or still to be read, while it goes on with
-        others.  One that it was told to stop is no such one, and nobody is when the engine itself has said nothing for half as long.
-        While a prompt is read in line the limit is the default at least, whatever is set: before it has got through a stage the engine may say nothing of it, nor of those who wait beside it, and a slow one is not stuck."""
+        others.  One that it was told to stop is no such one, and nobody is when the engine itself has said nothing for half as long."""
         with self.lock:
-            if limit > 0 and any(s["left"] for s in self.slots.values()):
-                limit = max(limit, STREAM_SILENCE_S)
             if limit <= 0 or self.clock() - self.heard >= limit / 2:
                 return []
             c, out = self.command, []
@@ -2504,6 +2501,14 @@ class StrataEngine:
                       "limit is engine_silence_s). If it is stuck, \"engine_silence_s\" can be set lower.", flush=True)
         else:
             state["next"] = float("inf")   # no reading (the process gone): nothing to decide on
+
+    def limit_of_one(self, seconds: float) -> None:
+        """The config's stream_silence_s, once at the start.  An engine that may read prompts in line (INFO line=1) may say nothing of one, nor of those who wait beside it, for as long as it takes to get through a
+        stage, and a slow one is not stuck: with it the value counts as the default at least.  (0 stays: never)"""
+        if self.info.get("line") == 1 and 0 < seconds < STREAM_SILENCE_S:
+            print(f'[sfnx] "stream_silence_s": {seconds:g} counts as {STREAM_SILENCE_S:g}: this engine may read prompts in line (FNX_DS41_READ_LINE)', flush=True)
+            seconds = STREAM_SILENCE_S
+        self.stream_silence_s = seconds                 # an attribute of its own: restart() keeps it
 
     def _watch_requests(self, run) -> None:
         """Each request that the engine has said nothing of for stream_silence_s, while it goes on with others: the engine is
@@ -6504,7 +6509,8 @@ def main(argv=None) -> int:
             raise SystemExit(f"[sfnx] the engine ends a turn at {engine.info.get('turn')!r}, the tokenizer pack's "
                              f"{profile.output} format at {engine.TURN_ID}: build the engine for the pack's model (FNX_MODEL)")
         engine.silence_s = silence                      # an attribute of its own: restart() keeps it
-        engine.batch_silence_s, engine.stream_silence_s = engine_silence_s(cfg, BATCH_SILENCE_S), of_one
+        engine.batch_silence_s = engine_silence_s(cfg, BATCH_SILENCE_S)
+        engine.limit_of_one(of_one)
     else:
         engine, vision, sampling_defaults = MockEngine(tok, a.script or [
             "[THINK]Thinking about it.[/THINK]Hello from the mock engine." if profile.output == "mistral" else

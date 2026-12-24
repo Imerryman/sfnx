@@ -23,6 +23,15 @@ from front.server import ByteTokenizer, EngineWork, MockEngine, Service, StrataE
 from front.test_parallel import FAKE_BATCH, FakeEngineCase
 
 
+def limit_with(info, seconds):
+    """What "stream_silence_s" comes to with an engine that says this of itself, and what the log says of it."""
+    engine, said = StrataEngine.__new__(StrataEngine), io.StringIO()
+    engine.info = info
+    with contextlib.redirect_stdout(said):
+        engine.limit_of_one(seconds)
+    return engine.stream_silence_s, said.getvalue()
+
+
 class Work(unittest.TestCase):
     def setUp(self):
         self.now = 100.0
@@ -246,18 +255,34 @@ class Work(unittest.TestCase):
         self.after(1, "BWAIT 1")
         self.assertTrue(self.work.look().overdue(120.0))
 
-    def test_a_slow_visit_is_not_stuck(self):
-        """Nothing may be said while a prompt in line is on its way through a stage, neither of it nor of those who wait beside it.  With 30 s set they have the default's time all the same, and 30 s when nobody is in line."""
-        for limit, after in ((30.0, 301.0), (400.0, 401.0)):        # (a second for 500 tokens)
-            with self.subTest(limit=limit):
+    def test_one_that_is_cut_short_counts_as_far_as_it_was_read(self):
+        """Stopped while it waits for pages, or gives way there: nothing was read of its 100,000 tokens.  Or in the middle of its read."""
+        for lines, read in ((["DONE 0 0 0.0 0.0 cancel 0 0 0"], 0), (["YIELDED 1 0 5", "DONE 0 0 0.0 0.0 cancel 0 0 0"], 0),
+                            (["PP 40000 100000", "PP 50000 100000", "DONE 0 50000 5.0 0.0 cancel 0 0 40000"], 10_000)):
+            with self.subTest(lines=lines):
                 self.setUp()
-                self.two_slots()
                 self.work.in_line = True
-                self.begins(2, 500)
-                self.assertEqual(self.until_stuck(limit, slot=0), [("slot 1", 1, after), ("slot 2", 2, after)])
-                self.after(0, "BT 2 7")                             # its first word: the read is through
-                self.after(0, "BT 1 7")
-                self.assertEqual(self.until_stuck(limit, slot=0), [("slot 1", 1, limit), ("slot 2", 2, limit)])
+                self.after(0, sent="BGEN 1 9 " + ",".join(["7"] * 100_000))
+                for x in (*lines, "BADM 1 0"):
+                    self.after(0, x)
+                self.assertEqual((self.to_read(), self.work.read, self.owed()), (0, read, ""))
+
+    def test_the_line_clears_behind_a_slow_visit(self):
+        """A visit of a minute.  For thirty seconds the engine names the stream that waits for pages beside it, then nobody.  When the read's first word comes that one has been silent for forty seconds, and is still
+        rightly so: with "stream_silence_s": 30 it would be stopped now.  With an engine that reads in line that counts as 300."""
+        limit, _ = limit_with({"line": 1}, 30.0)
+        self.two_slots()
+        self.work.in_line = True
+        self.begins(2, 500)
+        for i in range(60):
+            if i in (10, 20):
+                self.after(0, "BWAIT 1")
+                self.after(0, "BWAIT 2")
+            self.after(1, "BT 0 7")
+            self.assertEqual(self.stuck(limit), [])
+        self.after(0, "BT 2 7")
+        self.assertEqual((self.stuck(limit), self.stuck(30.0)), ([], [("slot 1", 1, 40.0)]))
+        self.assertEqual(self.until_stuck(limit, slot=0), [("slot 1", 1, 301.0)])           # (300 s, and one for 500 tokens)
 
     def test_an_engine_in_which_all_wait_is_silent(self):
         """It says of each every ten seconds that it has to wait, and nothing else any more: its limit is the one of an engine that says nothing at all."""
@@ -575,6 +600,11 @@ class Setting(unittest.TestCase):
         self.assertEqual((read({"stream_silence_s": 30}, 300.0, "stream_silence_s"), read({"engine_silence_s": 5})), (30.0, 5.0))
         with self.assertRaisesRegex(ValueError, '"stream_silence_s" must be 30 seconds or more, or 0 for no limit, not 29.5'):      # (who waits is said every ten seconds)
             read({"stream_silence_s": 29.5}, 300.0, "stream_silence_s")
+
+    def test_no_less_than_the_default_with_reads_in_line(self):
+        self.assertEqual(limit_with({"line": 1}, 30.0), (300.0, '[sfnx] "stream_silence_s": 30 counts as 300: this engine may read prompts in line (FNX_DS41_READ_LINE)\n'))
+        for info, seconds in (({"line": 1}, 300.0), ({"line": 1}, 400.0), ({"line": 1}, 0.0), ({}, 30.0), ({"line": 0}, 30.0)):
+            self.assertEqual(limit_with(info, seconds), (seconds, ""), info)
 
 
 if __name__ == "__main__":
