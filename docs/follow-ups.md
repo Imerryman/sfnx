@@ -1,7 +1,7 @@
 # Known and not done yet
 
 What the pull requests that came into main with #54 (2026-12-23) left open: #35, #36, #38, #42, #45 and #50; and #41 and #51 after them. A
-line goes when its work is in main.
+line goes when its work is in main; three went with #62.
 
 ## In a pull request already
 
@@ -10,14 +10,13 @@ line goes when its work is in main.
 | A start-up can hang: a kernel file is loaded for the first time while another card waits for this one. Likely cause of the hang of 2026-12-18 | rare. The silence limit does not see it, as no request is waiting yet | #51 |
 | A lost word between two cards: every further wait of that window runs into its own time limit of about 2.9 s | some 40 minutes until such a window fails, by count, never seen | #51 |
 | The lane's own conversation goes into the cache before there is room for the one that comes back | one conversation read again, now and then | #56 |
+| A read that was stopped and goes on later leaves less in the conversation cache than one in one go: no checkpoint where it was stopped, no system message of its own | the turn before it read again, or a system message by the next conversation | #91 |
+| A front end remembers the tokens of four conversations | 0.2 s a turn from five agents on | #78 |
 
 ## The front end
 
 | What | What it costs today | From |
 | --- | --- | --- |
-| The give-way estimate (`"giveway_new_tokens"`) counts a beginning that another stream still uses as already read | waiting time: a request may step back for one that then has a long read of its own. #44 changes this for DeepSeek | #54 |
-| Until its first progress line a read counts by its whole prompt for the give-way, so a short one can give way to another. #44 has the fuller rule for DeepSeek (67caad5) | a turn a little later, twice at most | #41 |
-| How often a read gives way is a fixed number, two. #44 makes it a setting (`giveway_times`) | the third turn of a chat waits for the rest of a long read, 13 s in a replayed session | #41 |
 | What counts as held although it is gone: a chat under 1,024 tokens, which the engine drops without saying so; one evicted just before its answer is noted; one whose eviction stood in a log that was cut and had grown past the reader's place again by the next look (an inode or a generation would tell); and what a request reckoned before the engine was started again | one needless give-way, two at most | #41 |
 | Two requests of one chat that end at the same moment can push another chat out of the list of those held | that chat's next turn waits for a long read, as before #41 | #41 |
 | A tool call cut in the middle by the model's own stop token ends like a whole reply, its arguments left open | open question: what should a client get for half a tool call? | #45 |
