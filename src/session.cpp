@@ -263,19 +263,32 @@ void Session::read_prompt_(const std::vector<int>& prompt, GenStats& st, const s
     };
     bool restored = false;
     while (from_parked > from_live && !restored) {
-        park_live();
         Conv c = cache_->parked[(size_t) best_parked];   // (its states are shared, not copied)
-        const auto t_load = std::chrono::steady_clock::now();
         // All of it comes back, be it for a checkpoint near its beginning, and the pool may have no pages for that though the prompt fits. The lane
-        // holds what it held then, and the conversation stays parked: on with the next best start, another parked one, the lane's own beginning or none
+        // holds what it held then, and the conversation stays parked: on with the next best start, another parked one, the lane's own beginning or none.
+        // (Before the lane's own is parked: a copy made for nothing could push this one out)
         try {
-            e_.load_state(*c.kv);
+            e_.take_pages((int) c.kv->tokens.size());
         } catch (const Refused& x) {
             std::fprintf(stderr, "conversation cache: %zu tokens cannot come back for the first %zu: %s\n", c.kv->tokens.size(), from_parked, x.what());
+            // (another lane's was parked to make room, and this one put out for it: it is the one that was asked for, so the oldest goes in its place)
+            if (std::none_of(cache_->parked.begin(), cache_->parked.end(), [&](const Conv& p) { return p.kv == c.kv; })) {
+                c.used = ++cache_->clock;
+                cache_->parked.push_back(c);
+                evict(0);
+            }
             no_room.push_back(c.kv);
             choose();
             continue;
         }
+        try {
+            park_live();
+        } catch (...) {
+            e_.give_pages_back();
+            throw;
+        }
+        const auto t_load = std::chrono::steady_clock::now();
+        e_.load_state(*c.kv);
         if (ck_parked >= 0) e_.load_state(*c.ckpts[(size_t) ck_parked]);
         // A first message is for every conversation that starts with it. Taken along by the first, the one after read it all again.
         // And one that this only shares a beginning with, down to a checkpoint of it, may be somebody else's: it stays whole too, but is the first to go

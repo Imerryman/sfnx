@@ -136,6 +136,8 @@ jobs:
         if: matrix.model == 'nano'
       - run: bin/ds41_contract_test
         if: matrix.model == 'ds41'
+      - run: tools/lab_start_test.sh   # a lab looks at all of its runs before it loads a model
+        if: matrix.model == 'ds41' && matrix.ncard == 8
       - run: bin/ds41_migration_test
         if: matrix.model == 'ds41'
       - run: bin/ds41_adapt_test
