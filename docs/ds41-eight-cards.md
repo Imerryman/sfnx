@@ -228,6 +228,28 @@ repository for three tasks, with made-up thoughts; four to six play the same thr
 - Qwen's agents had done their 30 turns after 43 and 62 s with two and three of them, so those two leads are rougher than the one with six. `--timed` lets them go on for `--secs`.
 - With six agents the front end encoded every prompt anew, 0.2 s a turn, for both: it kept the ids of four prompts only. #78 mends that.
 
+### Once more in the afternoon, both at their best
+
+24 December 2026, 16:24 to 17:19, `--turns 15 --secs 130 --even --most 4000 --timed`, one load for each model and set of tasks. DeepSeek: all-3-8615b020 with everything that had passed by then (the kernels' package, own2, the night's winners without `FNX_DS41_ANSWER_SUM`, the hand-over of reads in place of
+`FNX_DS41_ADAPT_PAUSE`; 1,179,648 positions), effort high (`1224-164528-arm8-best`, `1224-170244-arm8-best-omni`). Qwen: its newest tree, 26 + 22 layers, effort medium (`1224-162433-qwen8-best`, `1224-163515-qwen8-best-omni`). The second set is built the same way from another repository, which DeepSeek's start file has
+never seen. `best_table.py`, `turns_equal.py`:
+
+| | Usual tasks: DeepSeek | Qwen | Another repository: DeepSeek | Qwen |
+|---|---|---|---|---|
+| **Turns an hour with equal turns** (150 written, 350 read), two agents | 2,712 | 3,410 (+26%, 19 to 43) | 2,546 | 4,112 (+61%, 54 to 69) |
+| Four agents | 3,248 | 4,654 (+43%, 37 to 65) | 2,924 | 4,915 (+68%, 50 to 79) |
+| Six agents | 3,413 | 4,937 (+45%, 20 to 67) | 3,133 | 4,915 (+57%, 35 to 64) |
+| The same as tokens/s a stream with its waits: two, four, six | 56, 34, 24 | 71, 48, 34 | 53, 30, 22 | 86, 51, 34 |
+| Tokens/s a stream as it ran: one, two, four, six | 85, 57, 37, 23 | 99, 47, 40, 32 | 99, 58, 34, 25 | 114, 90, 59, 38 |
+| First word, s: 19 in 20 within, two, four, six | 1.9, 2.2, 3.2 | 0.9, 1.2, 1.6 | 1.5, 1.8, 2.4 | 0.7, 1.1, 1.1 |
+| Longest pause in a reply, s: two, four, six | 0.45, 0.59, 0.71 | 0.60, 1.05, 1.91 | 0.33, 0.62, 0.76 | 0.69, 0.78, 1.02 |
+| New conversation of 114,000 tokens | 38.9 s | 19.3 s | 39.3 s | 19.1 s |
+| Calls right | 278 of 278 | 544 of 544 | 353 of 353 | 447 of 447 |
+
+- In the morning Qwen was 59, 86 (three agents) and 96% ahead on the usual tasks. On tasks from another repository it is further ahead than on the usual ones, which DeepSeek's start file knows in part; for everyday work those are the more honest figures.
+- Tokens a second as they ran don't compare models or loads: a few replies of thousands of tokens raise them (six of 95 with four agents on the usual tasks). Loads before these cut replies at 1,000 tokens.
+- DeepSeek's stages compute 50 to 53 and 48 to 50% of the time with four and six agents and wait for the CPU 15 to 25 and 13 to 22%.
+
 ## Settings and builds held against each other in the night of 24 December
 
 Thresholds were written down before each run (the referee's sheet of the count "Opus against Astra"). Labs compare on one load or against loads that agree within 0.6%; served loads of one profile differ by up to 4%.
