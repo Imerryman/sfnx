@@ -331,10 +331,8 @@ static bool pin_option() {
 }
 std::shared_ptr<CpuTier> pool_load(Runtime& rt,const Gguf& g,bool pack8){
     auto t=std::make_shared<CpuTier>(rt);
-    const auto trace_calls = env_int("FNX_DS41_CPU_TRACE_CALLS", 0);
-    if (trace_calls < 0 || trace_calls > static_cast<long long>(cpu::SvcOpts::max_trace_calls))
-        throw std::runtime_error("FNX_DS41_CPU_TRACE_CALLS: 0..4096");
-    t->so.trace_calls = size_t(trace_calls);
+    static_assert(cpu::SvcOpts::max_trace_calls == 4096 && cpu::CpuPool::WARM_MAX == 8, "ds41_pool_option.hpp's limits");
+    t->so.trace_calls = trace_calls_option();
     auto ho = tier::HeatOpts::from_env();
     if (!std::getenv("FNX_TIER_MARGIN")) ho.margin = 2;
     if (!std::getenv("FNX_TIER_PLUS")) ho.plus = 4;
@@ -477,9 +475,7 @@ size_t pool_locked_bytes(const Runtime& rt) {
 // A new Engine: its tickets start at 1 and nothing runs. What the counters hold already is not news.
 static void adapt_attach(CpuTier& t, size_t stage) {
     if (!stage) {
-        const auto on = env_int("FNX_DS41_ADAPT", 0);
-        if ((on != 0 && on != 1) || (on && !t.residency)) throw std::runtime_error("FNX_DS41_ADAPT=1: the Model was loaded without it");
-        t.adapting = on != 0, t.held = false;
+        t.adapting = adapting_option(bool(t.residency)), t.held = false;
         const auto idle = env_int("FNX_DS41_ADAPT_IDLE", 1);
         if (idle != 0 && idle != 1) throw std::runtime_error("FNX_DS41_ADAPT_IDLE: 0 or 1");
         t.swap_idle = idle == 1;
@@ -506,17 +502,12 @@ void pool_attach(CardBuf& b){auto& t=*b.runtime->cpu_tier;
         if (t.request_log) std::fclose(t.request_log);
         t.request_log = path ? std::fopen(path, "a") : nullptr;
         if (path && !t.request_log) throw std::runtime_error(std::string("FNX_DS41_REQUEST_LOG: cannot write ") + path);
-        const auto warm = env_int("FNX_DS41_WARM", 0);
-        if (warm < 0 || warm > cpu::CpuPool::WARM_MAX) throw std::runtime_error("FNX_DS41_WARM: 0 to 8 experts a layer");
-        const auto hint = env_int("FNX_DS41_HINT", 0);
-        if (hint < 0 || hint > 2) throw std::runtime_error("FNX_DS41_HINT: 0, 1 or 2");
-        const auto sum = env_int("FNX_DS41_ANSWER_SUM", 0);
-        if (sum < 0 || sum > 1 || (sum && t.arena->parts() != 2)) throw std::runtime_error("FNX_DS41_ANSWER_SUM: 0 or 1, for a pool on two NUMA nodes");
+        const auto [warm, hint, sum] = service_option(t.arena->parts());
         t.guess->restart();
-        t.answer_sum = sum != 0;
-        t.warm = int(warm);
-        t.hint = int(hint);
-        std::fprintf(stderr, "ds41 pool: answers in %s, %d experts read ahead a layer\n", sum || t.arena->parts() == 1 ? "1 part" : (std::to_string(t.arena->parts()) + " parts").c_str(), int(warm));
+        t.answer_sum = sum;
+        t.warm = warm;
+        t.hint = hint;
+        std::fprintf(stderr, "ds41 pool: answers in %s, %d experts read ahead a layer\n", sum || t.arena->parts() == 1 ? "1 part" : (std::to_string(t.arena->parts()) + " parts").c_str(), warm);
         t.score.calls = t.score.asked = t.score.named = 0;
         for (auto& r : t.score.right) r = 0;
     }
@@ -809,8 +800,7 @@ std::array<uint64_t, 3> adapt_moves(const Runtime& rt) {
     return {s.by_stage[0], s.by_stage[1], s.late};
 }
 void adapt_reset(Runtime& rt) {
-    const auto on = env_int("FNX_DS41_ADAPT_RESET", 0);
-    if (on != 0 && on != 1) throw std::runtime_error("FNX_DS41_ADAPT_RESET: 0 or 1");
+    const bool on = adapt_reset_option();
     if (!rt.cpu_tier || !rt.cpu_tier->residency) return;
     auto& t = *rt.cpu_tier;
     if (on) t.residency->reset();

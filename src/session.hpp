@@ -102,6 +102,7 @@ struct CachedConv {
     size_t len = 0;   // its tokens
     long used = 0;    // last use, for eviction
     bool first = false;   // a first message (system prompt, tools) on its own: it stays parked when a conversation starts from it
+    bool opening = false;   // a read that began at its beginning has not come to its first message's end yet: whoever goes on with it parks that message
 };
 // the parked conversations of one engine, shared by its sessions: a conversation parked from one lane can come back on
 // another. All of them, and the sessions, belong to the thread that calls the engine: nothing here is locked, and a session makes room in another's checkpoints

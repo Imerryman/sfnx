@@ -52,6 +52,17 @@ inline AdaptOption adapt_option(bool full_pool, bool split, bool pack8) {
         throw std::runtime_error("FNX_DS41_ADAPT=1 needs the full CPU pool, FNX_DS41_MX_SPLIT=1, packed CPU experts and FNX_TIER_ADMIT=0");
     return {int(swaps), int(backed), int(lead)};
 }
+// As an Engine is made: whether it moves experts, on a Model that was loaded for it, and whether it starts from the placement of the load.
+inline bool adapting_option(bool loaded) {
+    const auto on = env_int("FNX_DS41_ADAPT", 0);
+    if ((on != 0 && on != 1) || (on && !loaded)) throw std::runtime_error("FNX_DS41_ADAPT=1: the Model was loaded without it");
+    return on != 0;
+}
+inline bool adapt_reset_option() {
+    const auto on = env_int("FNX_DS41_ADAPT_RESET", 0);
+    if (on != 0 && on != 1) throw std::runtime_error("FNX_DS41_ADAPT_RESET: 0 or 1");
+    return on != 0;
+}
 // The residents of each layer that keep a place in RAM: the `backed` last of them in `rank` (best first), in layers with cold experts.
 std::vector<std::vector<int>> backed_residents(const std::vector<std::vector<char>>& resident, const std::vector<ExpertId>& rank, int backed);
 
