@@ -463,9 +463,12 @@ void dspark_part(const DsPart& p, int L, const float* conf, const float* conf_h,
         k_ds_meet<<<L, MEET_ROW, 0, st>>>(p.meet, p.best, DS_MK_BLOCKS, i, conf, conf_h, drafts, confo);
         ck("meet");
     }
+    k_ds_meet_end<<<1, 32, 0, st>>>(p.meet);
+    ck("the draft's end");
 }
 void dspark_meets(const DsPart& p, int L, cudaStream_t st) {
     for (int i = 0; i < DS_BLOCK; ++i) k_ds_meet<<<L, MEET_ROW, 0, st>>>(p.meet, p.best, DS_MK_BLOCKS, i, nullptr, nullptr, nullptr, nullptr);
+    k_ds_meet_end<<<1, 32, 0, st>>>(p.meet);
     ck("meets");
 }
 

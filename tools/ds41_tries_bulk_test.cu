@@ -1,4 +1,4 @@
-// FNX_DS41_SHORT_JOBS (src/ds41_moe_short.cuh) against k_moe_mma, on one card and without a model: every byte (check), then times by turns (time) for the jobs of recorded reads.
+// FNX_DS41_SHORT_JOBS (src/ds41_moe_short.cuh) against k_moe_mma, on one card and without a model: the same bytes as the parent's kernel (check; there is no other reference), then times by turns (time) for the jobs of recorded reads.
 #include "../src/ds41_bulk_kernels.cu"
 #include "../src/ds41_bulk_plan.hpp"
 #include "ds41_tries_test.hpp"
@@ -44,8 +44,16 @@ struct Jobs {
         }
         return v;
     }
-    static K::BulkLaunch sorted(std::vector<BigJob> v, K::BulkSizes& s) { K::BulkLaunch l; l.gu = v, l.dn = std::move(v), s = K::bulk_by_size(l); return l; }
-    Jobs(const std::vector<BigJob>& v, K::BulkSizes s = {}) : all(v), count(std::vector<int>{int(v.size())}), longs(std::vector<int>{s.longs}), size(s), n(int(v.size())) { for (const auto& j : v) picks += j.n; }
+    struct Sorted { std::vector<BigJob> v; K::BulkSizes size; };
+    static Sorted sorted(const std::vector<BigJob>& v) {   // as a bulk read's launch has them (BulkStage::pack), and every job in one of the three
+        K::BulkLaunch l;
+        l.gu = v, l.dn = v;
+        const K::BulkSizes s = K::bulk_by_size(l);
+        if (s.longs < 0 || s.middle < 0 || s.shorts < 0 || s.longs + s.middle + s.shorts != int(v.size())) throw std::logic_error("the sizes are not all of the jobs");
+        return {l.gu, s};
+    }
+    explicit Jobs(const std::vector<BigJob>& v, const K::BulkSizes& s = {}) : all(v), count(std::vector<int>{int(v.size())}), longs(std::vector<int>{s.longs}), size(s), n(int(v.size())) { for (const auto& j : v) picks += j.n; }
+    explicit Jobs(const Sorted& s) : Jobs(s.v, s.size) {}   // (one argument: its list and its sizes cannot be of two moments)
 };
 void today(const Slab& w, const Jobs& j, const Buf<uint16_t>& x, Buf<float>& out, cudaStream_t st) { B::experts(w.experts(), j.all.p, j.count.p, j.n, x.p, out.p, st); }
 void by_size(const Slab& w, const Jobs& j, const Buf<uint16_t>& x, Buf<float>& out, cudaStream_t st) {   // (Bulk's launch)
@@ -62,6 +70,7 @@ std::vector<uint16_t> rows_f16(int rows, int cols) {
 }
 void bytes_same(cudaStream_t st) {
     constexpr int ROWS = 64, EXPERTS = 5;
+    long by_new = 0, by_old = 0;   // jobs that the new kernels computed, and those that stayed with k_moe_mma beside them
     for (const auto form : {B::ExpertForm::PLANES, B::ExpertForm::PACKED_ROWS, B::ExpertForm::PACKED_COLS})
         for (const int nb : {10, 12, 18, 19, 26, 29, 72})
             for (const bool down : {false, true}) {
@@ -71,14 +80,19 @@ void bytes_same(cudaStream_t st) {
                 const Buf<uint16_t> x(rows_f16(ROWS, cols));
                 const std::string at = "layout " + std::to_string(int(form)) + ", " + std::to_string(nb) + " blocks, " + (down ? "down" : "gate and up");
                 const auto compare_jobs = [&](const std::vector<int>& of, int tiles, const std::string& what) {
-                    K::BulkSizes s;
                     const auto v = Jobs::make(of, EXPERTS, ROWS);
-                    const Jobs a(v), b(Jobs::sorted(v, s).gu, s);
+                    const Jobs a(v), b(Jobs::sorted(v));
                     Buf<float> o0(size_t(a.picks + 2) * rows), o1(o0.n);
                     today(w, a, x, o0, st);
                     if (tiles) B::experts_short(w.experts(), a.all.p, a.n, tiles, x.p, o1.p, st);
                     else by_size(w, b, x, o1, st);
                     ck(cudaStreamSynchronize(st)), same(o0, o1, at + ", " + what);
+                    // (that there is something to compare: numbers in every place that a job writes, the new kernels for the short jobs, none for the end of the room)
+                    const auto was = o0.get();
+                    const size_t written = size_t(a.picks) * rows, zeros = size_t(std::count(was.begin(), was.begin() + long(written), 0.f));
+                    if (zeros * 100 > written) throw std::runtime_error(at + ", " + what + ": next to nothing was computed");
+                    if (std::any_of(was.begin() + long(written), was.end(), [](float f) { return f != 0.f; })) throw std::runtime_error(at + ", " + what + ": past the jobs' places");
+                    by_new += tiles ? a.n : b.size.middle + b.size.shorts, by_old += tiles ? 0 : b.size.longs;
                 };
                 compare_jobs({1, 2, 3, 4, 5, 6, 7, 8}, 1, "jobs of 1 to 8 rows");
                 compare_jobs({1, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16}, 2, "jobs of up to 16 rows by two tiles");
@@ -86,6 +100,8 @@ void bytes_same(cudaStream_t st) {
                 compare_jobs({64, 40, 2, 20, 8}, 0, "two short ones, which stay with the others");
                 compare_jobs({9, 2, 13, 30, 8, 16}, 0, "short ones by two tiles");
             }
+    std::printf("  jobs by the new kernels: %ld; beside them by k_moe_mma: %ld\n", by_new, by_old);
+    if (by_new != 28 * (8 + 11 + 14 + 0 + 5) || by_old != 28 * (6 + 5 + 1)) throw std::runtime_error("not the jobs that were to be compared");
 }
 // the jobs that the experts in VRAM have in a layer of a read, by their rows: 1, 2 .. 8, then 9 to 16, 17 to 32, 33 to 63 and 64 (means over two recorded sessions; longer reads are neighbouring ones together)
 struct Mix { int rows; double n[12]; };
@@ -122,8 +138,7 @@ void times(cudaStream_t st) {
         for (const Mix& m : MIXES)
             for (const bool alone : {true, false}) {   // the short jobs of a layer, up to 8 rows; then all of its jobs, by size
                 const auto v = Jobs::make(draw(m, alone ? 8 : 64), EXPERTS, std::min(ROWS, m.rows));
-                K::BulkSizes s;
-                const Jobs a(v), b(Jobs::sorted(v, s).gu, s);
+                const Jobs a(v), b(Jobs::sorted(v));
                 Buf<float> o(size_t(a.picks) * std::max(N, 2 * ffs));
                 const std::string name = std::string(alone ? "short jobs of " : "all jobs of ") + std::to_string(m.rows) + " rows, " + std::to_string(a.n) + " jobs";
                 Pair both;
@@ -136,9 +151,8 @@ void times(cudaStream_t st) {
     const Slab gu(2 * 18 * 32, N, B::ExpertForm::PACKED_ROWS, 4), dn(N, 18 * 32, B::ExpertForm::PACKED_COLS, 4);
     const Buf<uint16_t> x(rows_f16(512, N)), h(rows_f16(512, 18 * 32));
     for (const int n : {2, 8, 16}) {
-        K::BulkSizes s;
         const auto v = Jobs::make(std::vector<int>(4, n), 4, 512);
-        const Jobs a(v), b(Jobs::sorted(v, s).gu, s);
+        const Jobs a(v), b(Jobs::sorted(v));
         Buf<float> o(size_t(a.picks) * N);
         compare(st, other, "4 copied experts, gate and up", n, [&](bool fresh) { fresh ? by_size(gu, b, x, o, st) : today(gu, a, x, o, st); });
         compare(st, other, "4 copied experts, down", n, [&](bool fresh) { fresh ? by_size(dn, b, h, o, st) : today(dn, a, h, o, st); });

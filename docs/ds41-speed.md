@@ -179,7 +179,8 @@ through the model that many rows at a time, a layer at a time, one chunk on each
 - `FNX_DS41_BULK_UNPACK=1`: a layer's Q8_0 matrices become fp16 one layer earlier, behind the present one's shared expert, while the cards wait for the host to
   deal out the picks. They lie behind the chunk's rows in arrays that have room for the longest one: all of them up to 512 rows, half at 2,048, none at 4,096.
   The same bits. Reads of 96 to 540 tokens behind 118,000 take 7.3 ms less on the mean, 640 to 1,100 tokens 9 to 14 (eight cards, 48 reads an arm,
-  2026-12-24); a read of 118,000 tokens takes as long as before. Off by default.
+  2026-12-24); a read of 118,000 tokens takes as long as before. Off by default; a server
+  gets it only with the set in [ds41-window.md](ds41-window.md), "Kernels in another shape".
 - `FNX_DS41_BULK_TIMING=1` says where the cards' and the host's time in a read goes, `2` a line a layer. `FNX_DS41_BULK_PICKS=FILE` writes every layer's
   picks and which experts were in VRAM, also of a read that is thrown away because a window beside it failed. `lanes_decode turns=` (`serve/ds41/turn_ids.py`) reads an agent's turns over and over, setting by setting.
 - **What a change of how prompts are read has to pass**: `serve/ds41/read_gate.sh`. It reads up to where one of the model's replies begins, 50 times, 170 to 9,000
@@ -308,7 +309,8 @@ five seconds in the server's log.
   0.09. Whole windows take 1.0 to 1.5 ms less, which is 0.7 to 3.6% more tokens a second. As with `FNX_DS41_DRAFT_AHEAD`, which drafts a window takes may differ
   between several streams, since the planner counts what the last draft took. It keeps 52 MiB of each of the other three cards at the load, which costs the last
   stage a few experts, and needs `FNX_DS41_DRAFT_AHEAD=1` and `FNX_DS41_DRAFT_FAST`. A draft waits until all four cards are through with what came before it, and
-  no kernel of it stands waiting for a card that still has other work. A card that never comes ends the draft after some 10 s, and the engine with it. Off by default.
+  no kernel of it stands waiting for a card that still has other work. It is over when every card has said that it is through, with no error on any of them. A card
+  that never comes ends the draft after some 10 s, one whose earlier work never ends after 30, and the engine with it. Off by default.
 - **`FNX_DS41_SERVER_SLOTS=1`**: a stream stays in its slot. Without it one whose neighbour has ended leaves it, and stands still while the next
   prompt is read. `FNX_DS41_BULK_BESIDE` needs it to have anybody beside the read.
 - **The planner's row prices** are DeepSeek's: 29 ms for a window of one row, 4.6 for each more, 7 past the sixth (Flash-Next's: 10.8, 1.5, 1.8). For

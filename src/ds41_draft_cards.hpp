@@ -8,8 +8,12 @@
 // before a draft at different times, but never in another order. Before the shared part each card's stream waits for all the others' to have come so far (DsBlockSource::launch_cards): events, no kernel. So from then on a card
 // waits for nothing but this draft on the others. Beside it run at most experts on their way into free slots, on streams of their own, for which nothing here waits.
 //
-// IF A CARD DOES NOT COME, a thread waits about 10 s (Patience, ds41_words.cuh), flags its card and goes on with zeros; a flagged card tells the others so with its next word, and nobody on a flagged card waits again. The
-// draft fails, and with it the Engine (BlockSource::lost): what the cards tell each other can't be trusted any more.
+// WHEN A DRAFT IS OVER. Behind its last step each card has a launch of its own that tells the drafter's card so, with its error word (k_ds_meet_end), and the drafter's card waits for all of these before its results go to the
+// host. So a draft that has been returned has left nothing running on any card: the next one may write its rows, its anchors and its number to all of them at once. And no error stays on the card that has it.
+//
+// IF A CARD DOES NOT COME, a thread waits about 10 s (Patience, ds41_words.cuh), flags its card and goes on with zeros; a flagged card tells the others so with its next word, the last one at the draft's end, and nobody on a
+// flagged card waits again. A card whose EARLIER work does not end never lets the others begin, and no kernel's patience runs then: the host gives the draft up after 30 s (DsBlockSource::patience_s). Either way the draft
+// fails, and with it the Engine (BlockSource::lost): what the cards tell each other can't be trusted any more. The same holds for a call to CUDA that fails anywhere between a draft's first launch and its results.
 #pragma once
 #include "ds41_model.hpp"
 #include "env.hpp"
@@ -42,10 +46,12 @@ DS_HOST_DEVICE int draft_word(unsigned long long key) { return (int) (0xffffffff
 constexpr int MEET_CARDS = 4, MEET_ROW = 256 / 2, MEET_WORDS = 3 + MEET_ROW;
 // A step has words of its own. With one set for all, a fast card's next step could take the place of a word that a slow card has not read yet.
 DS_HOST_DEVICE size_t meet_at(int step, int lane, int from) { return ((size_t) step * DS_LANES + (size_t) lane) * MEET_CARDS * MEET_WORDS + (size_t) from * MEET_WORDS; }
-constexpr size_t MEET_BOX = (size_t) DS_BLOCK * DS_LANES * MEET_CARDS * MEET_WORDS;
+constexpr size_t MEET_STEPS = (size_t) DS_BLOCK * DS_LANES * MEET_CARDS * MEET_WORDS;
+DS_HOST_DEVICE size_t meet_end_at(int from) { return MEET_STEPS + (size_t) from; }   // on the drafter's card: card `from` is through with the draft
+constexpr size_t MEET_BOX = MEET_STEPS + MEET_CARDS;
 constexpr unsigned MEET_PASSES = 1u << 29;   // then the boxes are cleared and the passes begin again
 DS_HOST_DEVICE unsigned meet_tag(unsigned pass, int step) { return pass * 8u + (unsigned) step + 1u; }
-static_assert(DS_BLOCK < 8 && (unsigned long long) MEET_PASSES * 8 == 1ull << 32, "every step of every pass has a tag, and none is 0");   // (passes 0 .. MEET_PASSES - 1; the last one's last tag is below 2^32)
+static_assert(DS_BLOCK + 1 < 8 && (unsigned long long) MEET_PASSES * 8 == 1ull << 32, "every step of every pass has a tag, its end one more, and none is 0");   // (passes 0 .. MEET_PASSES - 1; the last one's last tag is below 2^32)
 
 // A card's side of the comparison (k_ds_meet, ds41_meet.cuh)
 struct DsMeet {

@@ -1,7 +1,11 @@
 // FNX_DS41_TILE_BY_KEY, _GRID_CARRY and _QUERY_ONCE (src/ds41_tries.hpp) against the kernels they stand in for, on one card and without a model: every byte (check), then times by turns (time).
+// The grids are held to a calculation on the host, too, which shares nothing with the kernels (Reference). The scores and the tiles have no other reference than the parent's kernels.
 // The kernels' own source is part of this program, so that each can be launched alone, compiled as the engine's object is (no fast math: the grids' division is one that rounds right).
 #include "../src/ds41_attn.cu"
 #include "ds41_tries_test.hpp"
+#include <atomic>
+#include <cmath>
+#include <thread>
 
 using namespace tries;
 namespace da = fnx::ds41_attn;
@@ -34,6 +38,119 @@ void every(cudaStream_t st) {
     ++checks;
     std::printf("  every number from the floor to infinity: %u for FP8, %u for FP4; other exponents, scales or quotients: %llu, %llu\n", 0x7f800001u - f8, 0x7f800001u - f4, w[0], w[1]);
     if (w[0] || w[1]) throw std::runtime_error("the carry's exponent is another");
+}
+// ---- the grids once more, worked out on the host from what they are, in doubles, which hold all of this exactly: a scale 2^k, the least one whose largest code reaches a group's largest number (or the
+// floor), and for each value the nearest code of value / 2^k, of two as near the even one
+struct Reference {
+    bool fp8;
+    std::vector<double> codes;   // the magnitudes by their code
+    explicit Reference(da::Grid g) : fp8(g == da::Grid::WindowFP8) {
+        if (fp8) for (int c = 0; c < 127; ++c) codes.push_back(c < 8 ? c * 0x1p-9 : std::ldexp(1. + c % 8 / 8., c / 8 - 7));   // E4M3, up to 448
+        else codes = {0, .5, 1, 1.5, 2, 3, 4, 6};                                                                             // E2M1
+    }
+    int exponent(float largest) const {
+        const double a = std::max(double(std::fabs(largest)), fp8 ? double(1e-4f) : 6 * 0x1p-126), most = codes.back();
+        int k = std::ilogb(a / most) - 1;
+        while (std::ldexp(most, k) < a) ++k;
+        return k;
+    }
+    unsigned code(float v, int k) const {
+        const double u = std::ldexp(std::fabs(double(v)), -k), q = double(float(u));   // (the quotient is a float to them: below the normal numbers it is rounded, once)
+        const size_t up = size_t(std::lower_bound(codes.begin(), codes.end(), q) - codes.begin());
+        size_t c = std::min(up, codes.size() - 1);
+        if (up && up < codes.size()) {
+            const double below = q - codes[up - 1], above = codes[up] - q;
+            if (below < above || (below == above && (up - 1) % 2 == 0)) c = up - 1;
+        }
+        return unsigned(c) | (std::signbit(v) ? fp8 ? 128u : 8u : 0u);
+    }
+    float value(unsigned c, int k) const {
+        const unsigned sign = fp8 ? 128u : 8u;
+        const float f = float(std::ldexp(codes[c & (sign - 1)], k));
+        return c & sign ? -f : f;
+    }
+};
+// what round_lane makes of groups: a warp a group. x: null, and group g's largest number is the one with the bits from + g, the others of its 32 are zeros
+template <da::Grid G, bool CARRY>
+__global__ void k_grid(const float* x, unsigned from, long n, short* k_of, unsigned char* codes, float* values) {
+    for (long g = long(blockIdx.x) * (blockDim.x / 32) + (threadIdx.x >> 5); g < n; g += long(gridDim.x) * (blockDim.x / 32)) {
+        const int lane = threadIdx.x & 31;
+        int k;
+        unsigned c;
+        const float v = da::round_lane<G, CARRY>(x ? x[g * 32 + lane] : lane == int(g & 31) ? __uint_as_float(from + unsigned(g)) : 0.f, k, c);
+        if (x) codes[g * 32 + lane] = (unsigned char) c, values[g * 32 + lane] = v;
+        else if (lane == int(g & 31)) codes[g] = (unsigned char) c;
+        if (lane == 0) k_of[g] = short(k);
+    }
+}
+std::vector<float> groups(size_t n, bool wild);
+template <class F> long in_parallel(long n, F wrong) {   // how many of 0 .. n - 1 are wrong
+    std::vector<std::thread> all;
+    std::atomic<long> bad{0}, next{0};
+    for (int t = 0; t < 12; ++t)
+        all.emplace_back([&] { for (long at; (at = next.fetch_add(1 << 16)) < n;) { long b = 0; for (long i = at; i < std::min(n, at + (1 << 16)); ++i) b += wrong(i); bad += b; } });
+    for (auto& t : all) t.join();
+    return bad;
+}
+template <da::Grid G, bool CARRY> void against_host(cudaStream_t st, bool every_number) {
+    const Reference host(G);
+    const std::string name = std::string(host.fp8 ? "FP8" : "FP4") + (CARRY ? ", by the carry" : ", the parent's");
+    // every finite number as a group's largest: its scale and its own code. From one binade to the next the reference's exponent changes once, and is asked for each number all the same
+    constexpr long PIECE = 1l << 26;
+    Buf<short> k{size_t(PIECE)};
+    Buf<unsigned char> c{size_t(PIECE)};
+    long bad = 0, all = 0;
+    for (long from = 0; every_number && from < 0x7f800000l; from += PIECE) {
+        const long n = std::min(PIECE, 0x7f800000l - from);
+        k_grid<G, CARRY><<<1280, 256, 0, st>>>(nullptr, unsigned(from), n, k.p, c.p, nullptr);
+        ck(cudaGetLastError()), ck(cudaStreamSynchronize(st));
+        const auto ks = k.get();
+        const auto cs = c.get();
+        bad += in_parallel(n, [&](long i) {
+            const unsigned b = unsigned(from + i);
+            float v;
+            std::memcpy(&v, &b, 4);
+            const int want = host.exponent(v);
+            return ks[size_t(i)] != want || cs[size_t(i)] != host.code(v, want);
+        });
+        all += n;
+    }
+    if (every_number) ++checks, std::printf("  %s: %ld numbers as a group's largest, %ld with another scale or code than the host's\n", name.c_str(), all, bad);
+    if (bad || (every_number && all != 0x7f800000l)) throw std::runtime_error(name + ": another scale or code than the host's");
+    long values = 0;
+    for (int again = 0; again < 12; ++again) {
+        const size_t n = 1 << 14;
+        const auto x = again % 3 ? groups(n * 32, false) : normals(n * 32, std::ldexp(1.f, 10 * again - 60));
+        const Buf<float> in(x);
+        Buf<short> kk(n);
+        Buf<unsigned char> cc(n * 32);
+        Buf<float> vv(n * 32);
+        k_grid<G, CARRY><<<256, 256, 0, st>>>(in.p, 0, long(n), kk.p, cc.p, vv.p);
+        ck(cudaGetLastError()), ck(cudaStreamSynchronize(st));
+        const auto ks = kk.get();
+        const auto cs = cc.get();
+        const auto vs = vv.get();
+        const long wrong = in_parallel(long(n), [&](long g) {
+            const float* p = &x[size_t(g) * 32];
+            float top = 0;
+            for (int i = 0; i < 32; ++i) top = std::max(top, std::fabs(p[i]));
+            const int want = host.exponent(top);
+            bool same = ks[size_t(g)] == want;
+            for (int i = 0; i < 32; ++i) {
+                const unsigned code = host.code(p[i], want);
+                const float value = host.value(code, want);
+                same = same && cs[size_t(g) * 32 + size_t(i)] == code && !std::memcmp(&vs[size_t(g) * 32 + size_t(i)], &value, 4);
+            }
+            return !same;
+        });
+        ++checks, values += long(n) * 32;
+        if (wrong) throw std::runtime_error(name + ", draw " + std::to_string(again) + ": " + std::to_string(wrong) + " groups are not the host's");
+    }
+    std::printf("  %s: %ld values in drawn groups, all with the host's code, scale and value\n", name.c_str(), values);
+}
+void host_grids(cudaStream_t st) {
+    against_host<da::Grid::WindowFP8, true>(st, true), against_host<da::Grid::IndexFP4, true>(st, true);
+    against_host<da::Grid::WindowFP8, false>(st, false), against_host<da::Grid::IndexFP4, false>(st, false);   // (of every number the part above knows that the two agree)
 }
 // rows of 32-value groups that try the grids: their largest at the thresholds and beside them, at every exponent, both signs; zeros of both signs, numbers below the floors, infinities, NaN
 std::vector<float> groups(size_t n, bool wild) {
@@ -241,6 +358,62 @@ void score_bytes(cudaStream_t st, bool once) {
     std::printf("  scores that are finite and not zero, in the draws with ordinary queries: %zu (%zu with those that see nothing)\n", kept, scored);
     if (kept < 1000000) throw std::runtime_error("next to no scores to compare: this part shows nothing");
 }
+// The launch by which each card of a stage scores its own keys alone (FNX_DS41_SCORE_SHARE), with queries that are made once and as projected: a card writes to nobody there, so one card plays them all, one after
+// the other. The same bytes as the parent's kernel for every card's part, and the parts together are what one card scores
+void shared_score_bytes(cudaStream_t st) {
+    using namespace fnx::ds41;
+    Caches c(true);
+    Buf<int4> room(size_t(ROWS) * da::INDEX_QUERY_BYTES / 16);
+    Buf<unsigned long long> words(1);   // (nobody writes there: the scores alone)
+    Buf<unsigned> err(1);
+    Buf<float> s0(size_t(ROWS) * STRIDE), s1(s0.n), whole(s0.n);
+    const int ids = STRIDE / 4;
+    std::vector<int> entries(size_t(ROWS) * ids, -1);
+    Buf<int> E(entries.size()), N(std::vector<int>(ROWS, ids));
+    size_t shared = 0;
+    for (int again = 0; again < 4; ++again)
+        for (const int T : {1, 5, 16})
+            for (const int pos : {300, 4090, 9000, 40000}) {   // (a list of up to 4,096 is scored whole by every card)
+                const int ratio = 1 + again % 2;
+                c.at(pos, T);
+                for (int t = 0; t < T; ++t) for (int j = 0, id = 0; j < ids; ++j, id += 1 + int(rng() % 4)) entries[size_t(t) * ids + j] = j % 11 == 3 ? -1 : id;
+                E.put(entries);
+                Buf<float> iq(again < 2 ? uneven(size_t(ROWS) * 4096) : groups(size_t(ROWS) * 4096, false)), iw(normals(size_t(ROWS) * 32));
+                for (const bool among : {false, true})
+                    for (const int cards : {2, 4}) {
+                        const int stride = among ? ids : STRIDE;
+                        const std::string at = std::string(among ? " of candidates" : "") + " from " + std::to_string(pos) + " at T=" + std::to_string(T) + ", draw " + std::to_string(again) + ", " + std::to_string(cards) + " cards";
+                        whole.zero(), set_tries(0), da::index_scores_raw(iq.p, iw.p, c.rows.p, ratio, among ? E.p : nullptr, among ? N.p : nullptr, whole.p, stride, T, st, false);
+                        const auto want = whole.get();
+                        std::vector<char> covered(want.size(), 0);
+                        for (int card = 0; card < cards; ++card) {
+                            da::PickShare share;
+                            share.card = card, share.count = cards, share.rows = ROWS, share.in = share.local = words.p, share.err = err.p;
+                            for (int o = 0; o < cards; ++o) share.peer[o] = words.p;
+                            const auto run = [&](unsigned way, bool made, Buf<float>& s) {
+                                s.zero(), set_tries(way);
+                                if (made) da::index_query(iq.p, c.rows.p, room.p, T, st);
+                                da::index_scores_share(made ? reinterpret_cast<const float*>(room.p) : iq.p, iw.p, c.rows.p, ratio, among ? E.p : nullptr, among ? N.p : nullptr, s.p, stride, T, share, st, made);
+                                set_tries(0), ck(cudaStreamSynchronize(st));
+                            };
+                            run(0, false, s0);
+                            const auto was = s0.get();
+                            for (size_t i = 0; i < was.size(); ++i)
+                                if (was[i] != 0.f) {
+                                    if (std::memcmp(&was[i], &want[i], 4)) throw std::runtime_error("shared scores" + at + ": a card's part is not what one card scores");
+                                    covered[i] = 1, shared += std::isfinite(was[i]);
+                                }
+                            run(0, true, s1), same(s0, s1, "shared scores, queries made once" + at);
+                            run(TRY_GRID_CARRY, true, s1), same(s0, s1, "shared scores, queries made once by the carry" + at);
+                            run(TRY_GRID_CARRY, false, s1), same(s0, s1, "shared scores by the carry" + at);
+                        }
+                        for (size_t i = 0; i < want.size(); ++i)
+                            if (std::isfinite(want[i]) && want[i] != 0.f && !covered[i]) throw std::runtime_error("shared scores" + at + ": a key that no card has scored");
+                    }
+            }
+    std::printf("  finite scores that the cards shared: %zu\n", shared);
+    if (shared < 1000000) throw std::runtime_error("next to no scores to compare: this part shows nothing");
+}
 void times(cudaStream_t st) {
     using namespace fnx::ds41;
     Other other;
@@ -329,11 +502,13 @@ int main(int argc, char** argv) {
         Parts part;
         if (what == "check") {
             part("every exponent", [&] { every(st); });
+            part("the grids against the host", [&] { host_grids(st); });
             part("tiles by key", [&] { tile_bytes(st); });
             part("grids by a carry", [&] { grid_bytes(st); });
             part("grids by a carry: rows and outputs", [&] { row_bytes(st); });
             part("grids by a carry: scores", [&] { score_bytes(st, false); });
             part("queries made once: scores", [&] { score_bytes(st, true); });
+            part("queries made once: a card's own part of the scores", [&] { shared_score_bytes(st); });
         } else part("times", [&] { times(st); });
         ck(cudaStreamDestroy(st));
         std::printf("ds41_tries_attn_test %s: %s\n", what.c_str(), part.failed ? "FAILED" : "PASS");

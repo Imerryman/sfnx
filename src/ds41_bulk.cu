@@ -326,9 +326,7 @@ struct BulkStage {
     void set(const BulkOption& o) {     // what may differ from one read to the next
         copying = o.copy, ordered = o.ordered, piece = o.beside, quick = o.quick;
         option = o;
-        const auto ahead = env_int("FNX_DS41_BULK_UNPACK", 0);
-        if (ahead != 0 && ahead != 1) throw std::runtime_error("FNX_DS41_BULK_UNPACK: 0 or 1");
-        unpack = ahead == 1;
+        unpack = bulk_unpack_option();
         timing = int(env_int("FNX_DS41_BULK_TIMING", 0)), tensor_attention = env_int("FNX_DS41_BULK_ATTN", 1) != 0, sum32 = env_int("FNX_DS41_BULK_SUM32", 0) != 0;
     }
     std::function<const float*(int)> table_rows;   // the chunk's rows of an Engram table, once the host has them all (BulkFlow::table)

@@ -1,5 +1,6 @@
 // Settings of a lab's: kernels in another shape, one by one, each with the bits of the one it stands in for (tools/ds41_tries_attn_test.cu). Off, and a launch takes the kernel that it always took,
-// whose code is what it was. Process-wide like ds41_attn::set_fast, read where an Engine is made (ds41_prefill.cu); a graph keeps the kernels that it was recorded with.
+// whose code is what it was. Process-wide like ds41_attn::set_fast, read where an Engine is made (ds41_prefill.cu), which refuses
+// them where they would do nothing (ds41_sets.hpp); a graph keeps the kernels that it was recorded with. "The bits of the one it stands in for": for finite numbers; what an infinity gives is as undefined as there.
 //   FNX_DS41_TILE_BY_KEY    a bulk read's attention alone: the lanes that fill its tile of keys dealt out key by key, so neighbours store to eight groups of banks, not to one (ds41_attn_mma.cuh).
 //                           A window's tiles got no shorter by it, and short reads got longer (48 rows 10 ms, 96 rows 6; up to 1,100 nothing gained; chunks of 4,096 rows -1.2%,
 //                           2026-12-24). So it is =ROWS, 512 to 8192: in chunks of so many rows and more, and in no shorter one
@@ -10,8 +11,11 @@
 #include "env.hpp"
 #include <algorithm>
 #include <atomic>
+#include <memory>
+#include <mutex>
 #include <stdexcept>
 #include <string>
+#include <utility>
 
 namespace fnx::ds41 {
 enum Try : unsigned { TRY_TILE_BY_KEY = 1, TRY_GRID_CARRY = 2, TRY_QUERY_ONCE = 32, TRY_SHORT_JOBS = 64 };
@@ -22,6 +26,17 @@ inline std::atomic<unsigned> tries_on{0};
 constexpr int TILE_ROWS_LEAST = 512;
 inline std::atomic<int> tile_from{1};   // rows of a chunk from which on TRY_TILE_BY_KEY counts (1: in all, for the kernels' own test alone)
 inline void set_tries(unsigned bits, int tile_rows = 1) { tile_from.store(tile_rows, std::memory_order_relaxed), tries_on.store(bits, std::memory_order_release); }
+// They are the process's, not an Engine's: a launch that is in no graph looks here. So two Engines that are alive at once have the same ones, or the second is refused. What this returns, an Engine keeps
+inline std::shared_ptr<const std::pair<unsigned, int>> hold_tries(unsigned bits, int tile_rows) {
+    static std::mutex mu;
+    static std::weak_ptr<const std::pair<unsigned, int>> now;
+    std::lock_guard<std::mutex> l(mu);
+    auto held = now.lock();
+    if (held && *held != std::pair(bits, tile_rows)) throw std::runtime_error("ds41: an Engine is alive with other settings of ds41_tries.hpp, and they are the whole process's");
+    if (!held) now = held = std::make_shared<const std::pair<unsigned, int>>(bits, tile_rows);
+    set_tries(bits, tile_rows);
+    return held;
+}
 inline bool tried(Try t) { return (tries_on.load(std::memory_order_acquire) & t) != 0; }
 inline bool tile_by_key(int rows) { return tried(TRY_TILE_BY_KEY) && rows >= tile_from.load(std::memory_order_relaxed); }
 inline int tile_rows_option() {   // from how many rows on; 1 where it is off, too

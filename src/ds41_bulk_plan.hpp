@@ -206,6 +206,11 @@ inline std::vector<std::pair<int, size_t>> bulk_places(std::array<size_t, 2> roo
     }
     return at;
 }
+inline bool bulk_unpack_option() {
+    const auto v = env_int("FNX_DS41_BULK_UNPACK", 0);
+    if (v != 0 && v != 1) throw std::runtime_error("FNX_DS41_BULK_UNPACK: 0 or 1");
+    return v == 1;
+}
 struct BulkSplit {
     std::vector<int> copied, cpu;        // copied: the most rows first; cpu: ascending
     double copy_us = 0, cpu_us = 0;
