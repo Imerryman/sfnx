@@ -331,6 +331,13 @@ pool's own benchmark; they are not used, since that leaves the engine no core at
 - **`FNX_DS41_MX_SPLIT=1`**: the experts in VRAM as two planes, codes and scales: 1.5 times the speed at 5-6 rows, 1.8 at 16. The same bits.
   Needs the full CPU pool, and not `FNX_TIER_ADMIT=1`.
 - **`FNX_DS41_DRAFT_FAST=1`**: DSpark's pass uses its whole card when no window is in flight: 9.5 to 4.6 ms.
+- **`FNX_BLOCK_LOOKUP=8`**: a lookup goes on where the drafter's five words end. DSpark drafts five words and no more, and in answers all five nearly always stand. Where the plan takes all
+  five, the conversation and those five are held to the conversation's earlier text; if eight tokens or more agree (the value: 8 to 64), what followed there is offered too, the longest
+  match's words, ten at most, each while the chance to reach and keep it is 0.5 or more (by the match's length, `behind_stands`). They get rows the plan has left over and no others, so no
+  stream has a draft less for them, and a wrong one costs its row. As every lookup's they are fixed drafts: greedy text is the same, and with a temperature its law is; the same seed then
+  gives another text than without the setting, as it does with any other choice of drafts. Host code only; `--lookup 0` turns it off too. Not measured on the cards yet. Replayed on 127
+  recorded Polyglot replies, today's own lookups counted in: 17% less time a token in answers at the price of a row in code (2.6 ms), 11% at that of an agent's 130,000 tokens (4.6 ms);
+  thinking 0.6 to 1.2% less. An agent's short tool calls: 1 to 3% less, from a small sample.
 - **`FNX_DS41_SUM_FIRST=1`**: the cards sum their own experts while the CPU still computes; then each adds the CPU's part.
 - **`FNX_DS41_WARM=K`** (0 to 8; 3 is best here): while the cards compute a layer's attention, RAM is idle; the K cold experts the next
   request will likely ask for are read into the CPUs' L3 then. A wrong guess costs nothing else.

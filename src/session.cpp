@@ -547,6 +547,23 @@ std::vector<int> lookup_drafts(const std::vector<int>& ctx, int lk, int d1) {
     return r;
 }
 
+WordsBehind lookup_behind(const std::vector<int>& text, int least, int most) {
+    constexpr int ENOUGH = 64;
+    WordsBehind r;
+    const int n = (int) text.size();
+    const int* t = text.data();
+    int at = 0;   // the place's end
+    for (int e = n - 1; e >= least && r.match < ENOUGH; --e) {
+        if (t[e - 1] != t[n - 1]) continue;
+        int m = 1;
+        while (m < ENOUGH && m < e && t[e - 1 - m] == t[n - 1 - m]) ++m;
+        if (m > r.match) r.match = m, at = e;
+    }
+    if (r.match < least) return {};
+    for (int i = at; i < std::min(n, at + most) && t[i] < Engine::IMAGE_TOK; ++i) r.words.push_back(t[i]);
+    return r;
+}
+
 Finish Session::generate(int max_new, const Sampling& s, const std::function<void(int)>& emit, const std::atomic<bool>* stop,
                          GenStats& st) {
     if (prompt_.empty()) throw std::runtime_error("session: generate without a prompt read");

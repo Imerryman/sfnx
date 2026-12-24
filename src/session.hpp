@@ -50,6 +50,13 @@ int draw(const Dist& d, double u);
 // (d1 < 0: whatever it is), as many as the match is long (the 3 tokens and how far before them the two places still
 // agree), 3 to lk; none when lk is 0. Never an image cell
 std::vector<int> lookup_drafts(const std::vector<int>& ctx, int lk, int d1);
+// A lookup behind words that are drafts themselves (FNX_BLOCK_LOOKUP): text ends with them. The earlier place that agrees with its end for the most tokens, the latest of several, and what stood
+// there next, `most` tokens at most; nothing if fewer than `least` agree. match: how many do, up to 64, past which a longer one is not looked for. Never an image cell
+struct WordsBehind {
+    std::vector<int> words;
+    int match = 0;
+};
+WordsBehind lookup_behind(const std::vector<int>& text, int least, int most);
 
 struct GenStats {
     int prompt_tokens = 0, reused = 0, generated = 0;
