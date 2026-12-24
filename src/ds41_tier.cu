@@ -143,6 +143,14 @@ struct SwapCopies final : CardCopies {
         for (int q = 0; q < 3; ++q)
             for (int p = 0; p < arena->parts(); ++p) {
                 const int first = std::max(c.fb0, arena->b0(p)), end = std::min(c.fb1, arena->b1(p));
+                if (arena->runs()) {   // (a matrix is in two pieces there)
+                    for (int from = first, to = 0; from < end; from = to) {
+                        to = std::min(end, arena->b0(p) + ((from - arena->b0(p)) / cpu::NumaArena::RUN + 1) * cpu::NumaArena::RUN);
+                        ck(cudaMemcpyAsync(static_cast<char*>(r.p) + size_t(q * nb + from - c.fb0) * unit, arena->unit(p, layer, q, from - arena->b0(p), ram), size_t(to - from) * unit, cudaMemcpyHostToDevice, r.st),
+                           "expert swap copy");
+                    }
+                    continue;
+                }
                 if (first < end)
                     ck(cudaMemcpy2DAsync(static_cast<char*>(r.p) + size_t(q * nb + first - c.fb0) * unit, unit, arena->unit(p, layer, q, first - arena->b0(p), ram), arena->block_stride(layer, q),
                                          unit, size_t(end - first), cudaMemcpyHostToDevice, r.st),
@@ -359,6 +367,7 @@ std::shared_ptr<CpuTier> pool_load(Runtime& rt,const Gguf& g,bool pack8){
     t->in_vram=std::vector<std::atomic<char>>(size_t(NL)*NEXP);
     for(int l=0;l<NL;++l)for(int e=0;e<NEXP;++e)t->in_vram[size_t(l)*NEXP+e]=char(rt.plan.resident[l][e]!=0);
     std::fprintf(stderr,"ds41 pool: CPU MXFP4 packed8=%d\n",int(t->arena->packed8()));
+    if (t->arena->runs()) std::fprintf(stderr, "ds41 pool: what a card copies of an expert lies in one run (FNX_DS41_ARENA_RUNS)\n");
     std::fprintf(stderr,"ds41 pool: %s\n",t->arena->describe().c_str());
     auto po=cpu::PoolOpts::from_env();po.caller_cpu=topo.node_cores(nodes[0])[0].cpus[0];
     if(!std::getenv("FNX_CPU_POOL_THREADS"))po.threads=std::max(1,int(topo.node_cores(nodes[0]).size())-1);

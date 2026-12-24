@@ -21,6 +21,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -51,6 +52,7 @@ struct AllocOpts {
     int touch_threads = 0;    // first-touch threads on the node's CPUs (0: one a core, at most 16)
     bool paced_parts = false; // NumaArena only: one pinned helper alternates parts in 64 MiB steps
     bool pack8 = false;       // NumaArena only, frozen CPU experts
+    bool runs = false;        // NumaArena only, with pack8: what a node's two cards take of an expert lies in one run for each (NumaArena::half)
     // Take the pages from the node alone (MPOL_BIND), where it can spare them: the kernel then drops the node's page
     // cache for them. Preferred, it takes the other node's memory while this one's is full of cache.
     bool bind = false;
@@ -134,7 +136,16 @@ public:
     const uint8_t* unit(int p, int l, int m, int b, int s) const;
     uint8_t* unit(int p, int l, int m, int b, int s);
     // bytes from a slot's block b to its block b + 1 in part p (slots(l) units)
-    size_t block_stride(int l, int m) const { return (size_t) slots_[(size_t) l] * unit_bytes(m); }
+    size_t block_stride(int l, int m) const {
+        if (!runs_) return (size_t) slots_[(size_t) l] * unit_bytes(m);
+        if (m != DOWN) throw std::logic_error("NumaArena: gate and up in runs have no one stride");
+        return unit_bytes(m);
+    }
+    // AllocOpts::runs: a slot is 108 units one behind the other, 18 blocks of each: gate, up and down of the part's first half, then down, gate and up of its second. So one copy takes a half, and down
+    // is still one block behind the next over all 36. The same units, elsewhere: whoever asks unit() need not know
+    static constexpr int RUN = 18;
+    bool runs() const { return runs_; }
+    const uint8_t* half(int p, int l, int h, int s) const { return unit(p, l, h ? DOWN : GATE, h * RUN, s); }   // 3 * RUN units
     // a layer's span of matrix m in part p: blocks [0, nbp(p)) of every slot (the prompt path's copies)
     const uint8_t* span(int p, int l, int m) const { return unit(p, l, m, 0, 0); }
     size_t span_bytes(int p, int l, int m) const { return (size_t) nbp(p) * block_stride(l, m); }
@@ -164,7 +175,7 @@ private:
         std::vector<size_t> layer_off;   // [layer]
     };
     ExpertShape s_;
-    bool pack8_;
+    bool pack8_, runs_;
     std::vector<int> slots_;
     std::vector<Part> part_;
     std::vector<std::vector<int>> slot_of_, expert_of_;

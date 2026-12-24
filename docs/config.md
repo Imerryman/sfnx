@@ -608,7 +608,7 @@ time (`serve/ds41/row_prices.py`); `FNX_BDECODE_BITS=1`, a number for all that a
 For an agent's turns: `_BULK_QUICK`, `_BULK_CPU_US`, `_READ_LINE` (`_ROWS`, `_STAND_MS`; `_IN_TURN`, for measuring), `_PROMPT_KEPT`, `_DRAFT_FIRST`; `_BULK_PICKS` writes a read's picks to a file. And for
 any model `FNX_PROMPT_CHECKPOINT=1`, with which the log says for every prompt how much of it the conversation cache held (`FNX_CACHE_TRACE=1`: that alone),
 and `FNX_SHARED_CHECKPOINT=1` (`docs/ds41-speed.md`).
-For how a prompt is read beside others: `_BULK_CPU_US_MID`, `_BULK_ROW_LIST`, `_BULK_ROWS_ONCE`, `_READ_LINE_BESIDE_TO`; and to change settings between two phases of a lab `FNX_LAB_SET`, `FNX_LAB_TURNS`.
+For how a prompt is read beside others: `_BULK_CPU_US_MID`, `_BULK_SPLIT_LOADS`, `_BULK_ROW_LIST`, `_BULK_ROWS_ONCE`, `_READ_LINE_BESIDE_TO`; for how cold experts lie in RAM `_ARENA_RUNS`; and to change settings between two phases of a lab `FNX_LAB_SET`, `FNX_LAB_TURNS`.
 
 See [DS41 CPU service timing](ds41-cpu-service.md) for the optional
 `FNX_DS41_CPU_TRACE_CALLS` mailbox trace.

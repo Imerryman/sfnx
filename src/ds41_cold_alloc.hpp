@@ -23,7 +23,11 @@ inline cpu::AllocOpts cold_alloc_options() {
     if (v != 0 && v != 1) throw std::runtime_error("FNX_DS41_PACED_TOUCH: expected 0 or 1");
     const auto bind = env_int("FNX_DS41_ARENA_BIND", 0);
     if (bind != 0 && bind != 1) throw std::runtime_error("FNX_DS41_ARENA_BIND: expected 0 or 1");
+    // R11: what a card copies of a cold expert lies in one run, and one copy takes it, where it gathers 54 pieces otherwise. For four cards a stage (Bulk) and FNX_DS41_CPU_PACK8=1 (NumaArena)
+    const auto runs = env_int("FNX_DS41_ARENA_RUNS", 0);
+    if (runs != 0 && runs != 1) throw std::runtime_error("FNX_DS41_ARENA_RUNS: expected 0 or 1");
     cpu::AllocOpts options;
+    options.runs = runs == 1;
     options.paced_parts = v == 1;
     options.bind = bind == 1;
     return options;
