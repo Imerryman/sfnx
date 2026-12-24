@@ -67,6 +67,9 @@ def reply(ids):            # the rest of the reply after what the prompt already
 number = 0           # the engine's of the last request line
 active = {}          # slot -> [tokens left, max_new, produced]
 stopped = set()      # BSTOPped slots: they end "cancel"
+late = "--late" in args   # it takes its time to say that a request is over which was stopped: up to a second and a half, while the others go on
+import random
+waits = {}           # slot -> windows until it says so
 fired = set()
 def window():        # one batch window: every active slot one token
     if len(active) >= 2 and all(produced > 2 for _, _, produced in active.values()):
@@ -76,6 +79,10 @@ def window():        # one batch window: every active slot one token
         sys.exit(1)
     for b in sorted(active):
         left, max_new, produced = active[b]
+        if late and b in stopped and waits.setdefault(b, random.randrange(75)) > 0:
+            waits[b] -= 1
+            continue
+        waits.pop(b, None)
         t = left.pop(0) if left else 257
         produced += 1
         print(f"BT {b} {t}", flush=True)
@@ -206,6 +213,13 @@ while True:
             out += 1
             time.sleep(STEP)
         fin = "stop" if out and toks[out - 1] == 257 else ("cancel" if stop.is_set() else "length")
+        for _ in range(random.randrange(75) if late and stop.is_set() else 0):
+            time.sleep(STEP)
+            if active:
+                window()
+            if any(x and x.startswith(("GEN ", "BGEN ")) for x in list(lines.queue)):
+                print("ERR a request came before the last one's end", flush=True)      # its slot and its turn are nobody else's yet
+                sys.exit(1)
         print(f"DONE {out} {len(ids)} 5.0 {out * STEP * 1000:.1f} {fin} 0 0 {reused(ids)}", flush=True)
         if slot is not None:
             cont = fin == "length" and max_new > 1

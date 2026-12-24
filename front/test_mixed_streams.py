@@ -119,10 +119,10 @@ class Mixed(tp.FakeEngineCase):
 
     def test_streams_at_random(self):
         """Eight clients on four slots, and on six: whole answers, cut ones, answers of one token, long prompts that give way, and clients that leave at any point.  All that anybody gets is the
-        beginning of its own."""
-        for slots, seed in ((4, 1), (6, 2)):
-            with self.subTest(slots=slots):
-                self.up(slots, reuse=True, slot_cache=seed == 2, more=["--pace", "0.004"])
+        beginning of its own.  Also with an engine that takes a while to say that a stopped request is over: nobody else has its slot or its turn before."""
+        for slots, seed, late in ((4, 1, False), (6, 2, False), (4, 3, True)):
+            with self.subTest(slots=slots, late=late):
+                self.up(slots, reuse=True, slot_cache=seed == 2, more=["--pace", "0.004", *["--late"] * late])
                 kinds, lock = {}, threading.Lock()
 
                 def client(k):
@@ -144,6 +144,7 @@ class Mixed(tp.FakeEngineCase):
                 self.in_threads(*(client(k) for k in range(8)))()
                 self.assertEqual((sum(kinds.values()), len(kinds)), (8 * 14, 6), kinds)
                 self.at_rest()
+                self.assertNotIn("REFUSED", self.log.read_text())       # (a request for a slot that is not free yet)
                 self.assertEqual(self.ask("TAG=q"), (words("q"), True))
                 self.tearDown()
 
