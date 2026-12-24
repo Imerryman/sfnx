@@ -41,7 +41,6 @@ void init();
 void set_fast(bool on);
 bool fast();
 void set_mma(bool on);   // FNX_DS41_ATTN_MMA, on top of FNX_DS41_ATTN_FAST: attention() by the tensor cores, its rows and the stored ones as fp16
-bool mma();
 void set_pick(bool on);   // FNX_DS41_TOP_FAST: top launches the kernels of ds41_pick.cuh, for the same answer
 // F32 row-major weight interfaces: WP9 may instead use WP7's quantized GEMMs,
 // then rms/rope/round below. b is the card's consecutive output groups.

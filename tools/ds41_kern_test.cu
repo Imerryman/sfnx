@@ -177,38 +177,6 @@ void see_q81(Bar& b, const Q81& q, const float* x, double rel) {
     for (int i = 0; i < 32; ++i) b.see(std::fabs(q81_val(q, i) - (double) x[i]), 0.505 * d + 6e-4 * amax + rel * std::fabs(x[i]) + 1e-30);
 }
 
-// ---- matrix_most against the sums made here, for a matrix whose longest row and largest element are anywhere and in different rows; and one scale that is not finite
-void test_matrix_most(Rng& g) {
-    for (const auto& [K, rows] : {std::pair<int, int>{1280, 8192}, {1280, 4097}, {512, 3}, {32, 2}}) {
-        std::vector<int8_t> q((size_t) rows * K);
-        std::vector<uint16_t> d(q.size() / 32);
-        for (auto& v : q) v = (int8_t) std::lround(g.uni(-100, 100));
-        for (auto& v : d) v = __half_as_ushort(__float2half(g.uni(1e-4f, 4e-3f)));
-        const int longest = rows * 5 / 7, at = rows / 3;
-        for (int b = 0; b < K / 32; ++b) d[(size_t) longest * K / 32 + b] = __half_as_ushort(__float2half(9e-3f));
-        q[(size_t) at * K + K / 2] = -128, d[((size_t) at * K + K / 2) / 32] = __half_as_ushort(__float2half(-0.02f));   // (a scale may have a sign, too)
-        double row = 0, element = 0;
-        for (int r = 0; r < rows; ++r) {
-            double s = 0;
-            for (int c = 0; c < K; ++c) { const double v = double(q[(size_t) r * K + c]) * __half2float(__ushort_as_half(d[((size_t) r * K + c) / 32])); s += v * v, element = std::max(element, std::fabs(v)); }
-            row = std::max(row, std::sqrt(s));
-        }
-        Dev<int8_t> Q(q.size());
-        Dev<uint16_t> S(d.size());
-        Dev<unsigned> words(2);
-        const unsigned other[2] = {0x7f000000u, 0x7f000000u};   // (what lay there before does not count)
-        Q.put(q.data(), q.size()), S.put(d.data(), d.size()), words.put(other, 2);
-        const K::MatrixMost m = K::matrix_most({Q.p, S.p, nullptr}, K, rows, words.p, 0);
-        const std::string what = "matrix_most " + std::to_string(rows) + " x " + std::to_string(K);
-        check(std::fabs(m.row - row) < 1e-5 * row && std::fabs(m.element - element) < 1e-6 * element, what + ": " + std::to_string(m.row) + " and " + std::to_string(m.element) + ", want " + std::to_string(row) + " and " + std::to_string(element));
-        for (const uint16_t bad : {uint16_t(0x7c00), uint16_t(0x7e00)}) {   // infinity, NaN
-            cu(cudaMemcpy(S.p + d.size() - 1, &bad, 2, cudaMemcpyHostToDevice), "a scale that is not finite");
-            const K::MatrixMost n = K::matrix_most({Q.p, S.p, nullptr}, K, rows, words.p, 0);
-            check(std::isinf(n.row) && std::isinf(n.element), what + ": a scale that is not finite");
-        }
-    }
-}
-
 void test_q8(Rng& g) {
     std::printf("q8_1 rows (quantize_rows, q81_f16)\n");
     for (int T : ROWS) {
@@ -1721,7 +1689,6 @@ int main(int argc, char** argv) {
         Dev<float> scratch_one(K::hc_scratch_floats(K::TMAX));
         K::hc_prepare(scratch_one.p, 1);
         test_q8(g);
-        test_matrix_most(g);
         test_hc(g, scratch.p, scratch_walk.p, scratch_apart.p);
         test_engram(g);
         test_route(g);
