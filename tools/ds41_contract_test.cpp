@@ -2721,12 +2721,13 @@ void test_window_option() {
         if (count("rows_key(slot)") != 2 || count("key{-1") || count("key = {-1")) failed("engine_stages.cu: a row count's graph is recorded or looked for under a key of its own");
     }
     {   // the card that is late on purpose, for a lab
-        const auto late = [&](const char* v, bool lab, int card, int stages = 2, const char* graphs = "") {
-            setenv("FNX_DS41_LATE_CARD", v, 1), setenv("FNX_DS41_GRAPH_LIMIT", graphs, 1);
+        const auto late = [&](const char* v, bool lab, int card, int stages = 2, const char* graphs = nullptr, bool par = true) {
+            setenv("FNX_DS41_LATE_CARD", v, 1);
+            if (graphs) setenv("FNX_DS41_GRAPH_LIMIT", graphs, 1);
             WindowOption o;
             o.lab = lab;
             std::string said;
-            try { said = std::to_string(late_window(o, card, stages)); } catch (const std::runtime_error& e) { said = e.what(); }
+            try { said = std::to_string(late_window(o, card, 8, stages, par)); } catch (const std::runtime_error& e) { said = e.what(); }
             unsetenv("FNX_DS41_LATE_CARD"), unsetenv("FNX_DS41_GRAPH_LIMIT");
             return said;
         };
@@ -2736,8 +2737,10 @@ void test_window_option() {
         for (const int card : {0, 1}) {
             expect(late("1,40", true, card, 1), "FNX_DS41_LATE_CARD needs an engine in stages (FNX_STAGES)");
             for (const char* graphs : {"0", "3"}) expect(late("1,40", true, card, 2, graphs), "FNX_DS41_LATE_CARD: not with FNX_DS41_GRAPH_LIMIT, a window without a graph has no late card");
+            expect(late("1,40", true, card, 2, nullptr, false), "FNX_DS41_LATE_CARD needs FNX_PAR_LAUNCH=1: one thread for all cards would hold back several");
+            expect(late("8,40", true, card), "FNX_DS41_LATE_CARD: card 8 of 8, from 0");
         }
-        expect(late("", true, 1, 1, "0"), "0");
+        expect(late("7,40", true, 7), "40"), expect(late("", true, 1, 1, "0", false), "0");
     }
     clear();
 }

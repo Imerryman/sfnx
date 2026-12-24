@@ -697,6 +697,10 @@ Engine::StageWin& Engine::stage_launch(StageKind kind, const std::vector<int>& l
     if (dump && win && procs()) throw std::runtime_error("FNX_DUMP: not with two processes (FNX_LAYERS): dump a one-process build");
     if (dump && win) {
         // dumping waits on the cards between layers: every stage's part at once, uncaptured
+#if FNX_DS41
+        for (const CardBuf* b : cb_)
+            if (b->late) throw std::runtime_error("FNX_DS41_LATE_CARD: not with a dump, which runs without graphs: none of its cards can come late");
+#endif
         stage_select(slot);
         for (int c = 0; c < NCARD; ++c) {
             CardBuf& b = *cb_[c];
