@@ -342,6 +342,29 @@ agent's `verdict_line.py`, whose limits were written down before any run.
 - The first form failed in the morning on a pause of 1.30 s. In the lab the second gives the same bits and first words as one read after another.
 - It can't run together with `FNX_DS41_ADAPT_PAUSE`, which moves experts in the pauses it does away with.
 
+## The first served profile, from its own file
+
+`serve/sfnx-ds41-8card.json` as it stands in the tree (`profile_agents.sh`: nothing of this bench's settings gets in; the running engine's own process had its 63 settings), one load, 24 December 21:06 (`1224-205026-profile8`). 349 of 349 requests ended, 325 of 325 calls right, the longest pause inside a reply 0.64 s, the page store never short.
+
+| | Two agents | Four | Six |
+|---|---:|---:|---:|
+| Turns an hour with equal turns (150 written, 350 read) | 2,473 (2,355 to 2,679) | 2,852 (2,702 to 3,043) | 3,169 (2,997 to 3,343) |
+| Qwen Flash-Next at its best, the same day | 3,410 (+38%) | 4,654 (+63%) | 4,937 (+56%) |
+| By the engine's windows, against the plain engine | +9% (4 to 12) | - | +8% (6 to 11) |
+| By the engine's windows, against all winners of the night | not told apart | -5% (-8 to -1) | not told apart |
+| Tokens a second a stream, its waits included | 59 | 32 | 22 |
+| First word, s: half within, 19 in 20 within, longest | 0.55, 1.8, 2.3 | 0.92, 3.6, 6.6 | 1.55, 4.7, 10.3 |
+
+A new conversation of 114,000 tokens takes 39 s. Against the DeepSeek of round two's parent it lacks the hand-over of reads and the kernels that were not in `main` yet.
+
+**Do streams that share this engine get each other's words? No** (`mixed.py` on the same build): not one in 193,055 characters of answers, thinking and tool calls from 124 requests, and 96 of 96 judged answers are the ones the request gets by itself.
+
+## A service comes to its container's memory limit
+
+Two hours and forty minutes of somebody else's agents on one load (`1224-172334-serve8`, 1,649 requests, none lost by the server): after 34 minutes the engine stood still for 3 seconds with two streams writing and nobody reading. The container had come to its limit of 228 GB. The engine has 160 GiB of its own; what filled the rest are the pages of the two Engram
+files, which are mapped (161 GB; a row of 210 bytes brings a page of 4,096). From then on the kernel made room inside the engine's own page faults: 40,833 times at the limit, 19.9 s in which everybody waited. A load reads the model through the same memory and always comes to the limit, but by the time it serves there is room again, so runs of 20 minutes do not show it. What a
+service should have instead, and whether it holds, `hour.sh` measures: no limit that counts file pages, and a guard on the engine's own memory.
+
 ## Do the CPUs sleep between two jobs?
 
 No (2026-12-24, four agents at work, three times ten seconds, `idle_states.py`). The pool's cores are awake 97 to 100% of the time; they go into C6, out of which a core comes after 133 us, 1 to 8 times a second and then stay there for
