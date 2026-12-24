@@ -3,8 +3,9 @@
     python3 judge.py [--limit KL,FIRST] REF.lgr|- A.lgr B.lgr [C.lgr ...]
 
 A, B, ...: .lgr files of the same text; the first is what the others are compared with. REF: bin/ds41_ref's logits for it, or - for none.
---limit: exit 1 if one of them is further from A than KL nats a place in the mean, or has less than this share of its first choices.
-KL over both sides' top 64; every position where a file's first choice is not A's, with each side's two best and the reference's."""
+--limit: exit 1 if one of them is further from A than KL nats a place in the mean, or has less than this share of its first choices, or if the share of the tokens outside the 64 best
+differs by more than KL in the mean (what goes on among those is not seen).
+KL over both sides' top 64, the others together; every position where a file's first choice is not A's, with each side's two best and the reference's."""
 import json
 import math
 import struct
@@ -33,18 +34,23 @@ def load(path):
     return prompt, steps
 
 
-def kl(a, b):   # a token outside a side's 64 has that side's 64th logit: an upper bound
+def kl(a, b):
+    """KL from a to b over the tokens that both have among their 64 and one bin for all the others, and how much more or less b has in that bin. (A place's logits come with the logsumexp over the whole
+    vocabulary, so these are true probabilities. One bin for many tokens can only make the KL smaller: what the others do among themselves is not in it, no more than their share of the whole.)"""
     am, bm = dict(zip(a[2], a[3])), dict(zip(b[2], b[3]))
-    return sum(math.exp(p) * (p - q) for t in set(am) | set(bm) for p, q in ((am.get(t, a[3][-1]) - a[1], bm.get(t, b[3][-1]) - b[1]),))
+    p, q = zip(*((math.exp(am[t] - a[1]), math.exp(bm[t] - b[1])) for t in am if t in bm)) if set(am) & set(bm) else ((), ())
+    p, q = [*p, max(1 - sum(p), 1e-9)], [*q, max(1 - sum(q), 1e-9)]   # (fp32 leaves up to 1e-6 of the whole uncertain)
+    return sum(x * math.log(x / y) for x, y in zip(p, q) if x), abs(p[-1] - q[-1])
 
 
 def distance(a, b):
-    k = [kl(x, y) for x, y in zip(a, b)]
-    return sum(k) / len(k), max(k), sum(x[2][0] == y[2][0] for x, y in zip(a, b)), len(k)
+    k, bins = zip(*(kl(x, y) for x, y in zip(a, b)))
+    return sum(k) / len(k), max(k), sum(x[2][0] == y[2][0] for x, y in zip(a, b)), len(k), sum(bins) / len(bins)
 
 
 def against(a, b):
-    return "KL mean {:.1e} max {:.1e}, first choice agrees {} of {}".format(*distance(a, b))
+    mean, most, first, n, other = distance(a, b)
+    return f"KL mean {mean:.1e} max {most:.1e}, first choice agrees {first} of {n}, the other tokens' share differs by {other:.1e}"
 
 
 args = sys.argv[1:]
@@ -67,6 +73,11 @@ for f, r in zip(files[1:], runs[1:]):
         if a[2][0] != b[2][0]:
             best = lambda s: f"{word(s[2][0])} {s[3][0]:.3f}, {word(s[2][1])} {s[3][1]:.3f}"
             print(f"   at {i}: {best(a)} | {best(b)}" + (f" | reference {best(ref[1][i])}" if ref and i < len(ref[1]) else ""))
-far = [f for f, r in zip(files[1:], runs[1:]) if limit and not (distance(runs[0][1], r[1])[0] <= limit[0] and distance(runs[0][1], r[1])[2] >= limit[1] * len(r[1]))]
-for f in far: print(f"{f}: further from {files[0]} than {limit[0]} nats a place or {limit[1]:.1%} of its first choices")
+def within(a, b):
+    mean, _, first, n, other = distance(a, b)
+    return mean <= limit[0] and first >= limit[1] * n and other <= limit[0]
+
+
+far = [f for f, r in zip(files[1:], runs[1:]) if limit and not within(runs[0][1], r[1])]
+for f in far: print(f"{f}: further from {files[0]} than {limit[0]} nats a place, that much in the other tokens' share, or {limit[1]:.1%} of its first choices")
 sys.exit(bool(far))

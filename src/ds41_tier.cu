@@ -507,6 +507,7 @@ void pool_attach(CardBuf& b){auto& t=*b.runtime->cpu_tier;
         t.answer_sum = sum != 0;
         t.warm = int(warm);
         t.hint = int(hint);
+        std::fprintf(stderr, "ds41 pool: answers in %s, %d experts read ahead a layer\n", sum || t.arena->parts() == 1 ? "1 part" : (std::to_string(t.arena->parts()) + " parts").c_str(), int(warm));
         t.score.calls = t.score.asked = t.score.named = 0;
         for (auto& r : t.score.right) r = 0;
     }

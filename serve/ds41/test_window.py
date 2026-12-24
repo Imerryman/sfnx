@@ -112,12 +112,22 @@ class Window(unittest.TestCase):
         scores = "if me == 'fnx_run':\n f = pathlib.Path([x.split(',')[-1] for x in args if x.startswith('logits=') and '{}' in x][0]); d = bytearray(f.read_bytes()); {}; f.write_bytes(d)"
         self.broken("a given text's scores, same.lgr: not today's", scores.format("scores-same", "d[-1] ^= 1"), **served)
         self.broken("too far from today's", scores.format("kl-with", "[d.__setitem__(slice(28 + 520 * i, 32 + 520 * i), bytes([9, 0, 0, 0])) for i in range(4)]"), **served)   # (four other first choices in 680)
+        self.broken("today's to the last bit: what should add in another order was not on", scores.format("kl-with", "d[-1] = 0"), **served)
         self.broken("too far from today's, or not there", "if me == 'fnx_run':\n pathlib.Path([x.split(',')[-1] for x in args if 'kl-with' in x][0]).unlink()", **served)
         for fault, says in (("lines[:] = [x.replace('LATE_CARD=3,40', 'LATE_CARD=1,40') for x in lines]", "the runner was given 1,40, not 3,40"),
                             ("errors[:] = [x.replace('cards 3 7 ask', 'cards 0 4 ask') for x in errors]", "card 3 asks the CPU for nothing, 0 and 4 do"),
                             ("errors[:] = [x.replace('; cards 3 7 ask the CPU', '') for x in errors]", "card 3 asks the CPU for nothing, nobody knows which do"),
                             ("k = [i for i, x in enumerate(errors) if 'window settings' in x][-1]; errors[k] = errors[k].replace(', FNX_DS41_ASK_NARROW', '')", "a card that is late: its Engine had all and more and ONE_FENCE on")):
             self.broken(says, "if me == 'fnx_run':\n " + fault, **served)
+        # what the lab was started with is off again in the arms that are to be without it
+        self.right(**served, FNX_DS41_ASK_NARROW="1", FNX_DS41_ONE_FENCE="1", FNX_DS41_ANSWER_SUM="1")
+        for at, was, now, says in ((0, "answers in 2 parts", "answers in 1 part", "h_story, today's: the CPU's answers came in 1 parts, not 2"),
+                                   (-1, "answers in 1 part", "answers in 2 parts", "a card that is late: the CPU's answers came in 2 parts"),
+                                   (-2, "answers in 1 part", "answers in 2 parts", "h_rust, all and more and ASK_NARROW, ONE_FENCE: the CPU's answers came in 2 parts, not 1")):
+            self.broken(says, f"if me == 'fnx_run':\n k = [i for i, x in enumerate(errors) if 'ds41 pool: answers' in x][{at}]; errors[k] = errors[k].replace('{was}', '{now}')", **served)
+        # each scored text has every size by itself: another arm's do not stand for it
+        sizes = "if me == 'fnx_run':\n k = [i for i, x in enumerate(lines) if 'decode logits' in x][{}]; lines[k] = re.sub(r' 1[3-6]:\\S+', '', lines[k])"
+        for at, arm in ((0, "today's"), (1, "all and more and ASK_NARROW, ONE_FENCE"), (2, "all and more and ASK_NARROW, ONE_FENCE")): self.broken(f"scores, {arm}: no window of 13, 14, 15, 16 rows", sizes.format(at), **served)
         code, said = self.window(**{**served, "PARTS": "more"})
         self.assertNotEqual(code, 0, said)
 
@@ -167,7 +177,7 @@ class Window(unittest.TestCase):
         self.broken("its Engine had .* on", "if me == 'fnx_run': errors[:] = [x.replace(', FNX_DS41_SUM_HALVES', '') for x in errors]", SKIP="none")
         self.broken("its Engine did not say", "if me == 'fnx_run': errors[:] = []", SKIP="none")
         # one arm alone without the widest windows: the others' do not make up for it
-        self.broken("no window of 13, 14, 15, 16 rows with all but SUM_HALVES$", "k = [i for i, x in enumerate(lines) if 'decode logits' in x]\nif k: lines[k[-1]] = re.sub(r' 1[3-6]:\\S+', '', lines[k[-1]])", SKIP="none")
+        self.broken("scores, all but SUM_HALVES: no window of 13, 14, 15, 16 rows$", "k = [i for i, x in enumerate(lines) if 'decode logits' in x]\nif k: lines[k[-1]] = re.sub(r' 1[3-6]:\\S+', '', lines[k[-1]])", SKIP="none")
         self.broken("does not say how many rows", "lines[:] = [x for x in lines if ' times ' not in x]", SKIP="none")
         # the graphs recorded before the first request are the ones that the windows look for; streams that take turns
         self.broken("7 windows did not find the graph recorded for them", "k = [i for i, x in enumerate(lines) if ': 0 graphs captured' in x]\nif k: lines[k[4]] = lines[k[4]].replace(' 0 ', ' 7 ')", SKIP="none")

@@ -38,6 +38,8 @@ def lab():   # fnx_run MODEL lanes_decode block N RUN...
             cards = len(os.environ.get("CUDA_VISIBLE_DEVICES", "0,1,2,3,4,5").split(","))
             asks = f"3 {cards - 1}" if "FNX_DS41_ASK_NARROW" in on else "0 4"   # (32/32/16/16 GB and what is left)
             print(f"ds41 window settings: {', '.join(on) or 'none'}; ring {now.get('FNX_DS41_RING') or 0}; cards {asks} ask the CPU", file=sys.stderr, flush=True)
+            one = now.get("FNX_DS41_ANSWER_SUM") == "1"
+            print(f"ds41 pool: answers in {1 if one else 2} part{'' if one else 's'}, {now.get('FNX_DS41_WARM') or 0} experts read ahead a layer", file=sys.stderr, flush=True)
             if now.get("FNX_DS41_LATE_CARD"):
                 settings(seen)
                 words = " ".join("1 0 1 1 0 0 0 0".split()[:len(os.environ.get("CUDA_VISIBLE_DEVICES", "0,1,2,3,4,5").split(","))])
@@ -58,7 +60,7 @@ def lab():   # fnx_run MODEL lanes_decode block N RUN...
             if not pathlib.Path(a[3]).parent.is_dir(): fail("no folder for " + a[3])
             if not re.fullmatch(r"\d+", a[2]) or int(a[2]) > 16 or a[1].startswith("last:") and not re.fullmatch(r"last:[1-9]\d*", a[1]): fail("logits= takes whole numbers: " + run)
             places = int(a[1][5:]) if a[1].startswith("last:") else 128   # (a file as fnx_run writes them: 64 scores for each place)
-            pathlib.Path(a[3]).write_bytes(b"LGR1" + struct.pack("<Iiii", 64, 1, 7, places) + bytes(520 * places))
+            pathlib.Path(a[3]).write_bytes(b"LGR1" + struct.pack("<Iiii", 64, 1, 7, places) + bytes(520 * places - 1) + bytes([one]))   # (a sum in another order: other last bits)
             sizes = [t for t in range(1, 17) for _ in range(5)] if a[2] == "0" else [int(a[2])] * 12
             print(f"lanes_decode logits {a[3]}: {places} places, windows" + "".join(f" {t}:{sizes.count(t)}" for t in sorted(set(sizes))), flush=True)
         elif run.startswith("bulk="):

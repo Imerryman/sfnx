@@ -11,7 +11,7 @@
 #   beginning again, no graphs, and the card that comes late (LATE=CARD,WINDOW: another than 1,40; with ASK_NARROW it has to be one that asks the CPU, 3 on 32/32/16/16 GB).
 #   SAME=NAME,NAME: window settings on top that may change nothing: not a bit of the scores, not a token of the greedy texts, and not a token of a sampled pair, which draws by its windows. WITH's come behind
 #   them, everything once more with those on; there the sampled pair is held to nothing (another draft pass, another plan), it only has to come to its end.
-#   ROUNDED=1: WITH has a setting that adds in another order (FNX_DS41_ANSWER_SUM). Then its scores are judged by their distance from today's: KL (0.0003 nats a place) and FIRST (0.995 of the first choices).
+#   ROUNDED=1: WITH has a setting that adds in another order (FNX_DS41_ANSWER_SUM). Then its scores are judged by their distance from today's: KL (0.0003 nats a place) and FIRST (0.995 of the first choices). They may not be the same bits: that setting would not have been on.
 # It ends with 0 only if every test passed and every run came, with the settings, tokens, scores and sizes it was asked for. Where a test fails its setting stays out of the lab, with
 # what needs it, and the end is 1 all the same. So is a lab that ran out of time (HOLD: the seconds there are).
 # ONLY=tests: the first part alone; another lab can ask that before it turns the settings on. SKIP=NAME,NAME (or SKIP=none): no tests, the lab without those settings.
@@ -74,8 +74,10 @@ all=; for k in $settings; do [[ $off == *" $k "* ]] || all+=" $k"; done
 say "settings in the lab:$all"; [[ -n $all ]] || { miss "no setting is left"; exit 1; }
 fast_engine; fast_load
 export FNX_DS41_ADAPT=$([[ $PARTS == *alone || $PARTS == rest ]] && echo 1 || echo 0) FNX_BDECODE_IDS=1 FNX_BDECODE_TIMES=1 FNX_DS41_PHASE_TIMING=1 FNX_DS41_CPU_TRACE_CALLS=4096 FNX_DS41_BUSY=1
+# off in every arm that does not turn them on again, whatever the lab was started with: the settings around the window's own, and all that SAME and WITH name
+apart="@${pre}ASK_NARROW=0 @${pre}ONE_FENCE=0 @${pre}ANSWER_SUM="; for x in ${SAME//,/ }; do apart+=" @$pre$x=0"; done; for x in ${WITH//,/ }; do apart+=" @${x%%=*}="; done
 arm() {   # these settings on, the others off
-    local k v; echo "@FNX_DS41_ADAPT=0 @FNX_DS41_ADAPT_RESET=1 @${pre}WINDOW_FAST=2"   # (any set that can work: which ones an engine takes without it is what this lab is to say)
+    local k v; echo "@FNX_DS41_ADAPT=0 @FNX_DS41_ADAPT_RESET=1 @${pre}WINDOW_FAST=2 $apart"   # (any set that can work: which ones an engine takes without it is what this lab is to say)
     for k in $settings $extras; do [[ " $* " == *" $k "* ]] && v=1 || v=0; [[ $k == RING ]] && v=$((v ? 3 : 1)); echo "@$pre$k=$v"; done
 }
 has() { [[ " $all " == *" $1 "* ]]; }
@@ -157,6 +159,7 @@ say "a given text's scores: the same bits in $same arms, today's among them"
 python3 serve/ds41/table.py /out window >> /out/summary.txt
 grep busy /out/window.log | cut -c1-260 >> /out/summary.txt
 if [[ ${ROUNDED:-0} != 0 ]]; then
+    if cmp -s /out/scores-today.lgr /out/kl-with.lgr; then miss "the scores with WITH's settings are today's to the last bit: what should add in another order was not on, or was on for both"; fi
     python3 serve/ds41/judge.py --limit ${KL:-0.0003},${FIRST:-0.995} - /out/scores-today.lgr /out/kl-with.lgr > /out/judge.txt 2>&1 || miss "the scores with WITH's settings are too far from today's, or not there"
     sed -e 's#/out/##g' -e 's#\.lgr##g' /out/judge.txt | cut -c1-200 >> /out/summary.txt
 fi
