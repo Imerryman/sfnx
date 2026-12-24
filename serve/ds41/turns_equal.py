@@ -1,4 +1,4 @@
-"""turns_equal.py LABEL=RUN LABEL=RUN [WRITTEN READ [PHASE...]]: turns an hour if every turn wrote and read as much, whichever model: from the clients' records, turn by turn.
+"""turns_equal.py LABEL=RUN[,RUN] LABEL=RUN[,RUN] [WRITTEN READ [PHASE...]]: turns an hour if every turn wrote and read as much, whichever model: from the clients' records, turn by turn.
 A turn: first words after F = a[phase] + b * its new tokens; then its reply at v0[phase] tokens a second, and c seconds longer for each token OTHERS read meanwhile (their request to their first word, shared out evenly);
 then the pause to the agent's next request. Least squares, b and c one a model, a and v0 one a phase. For equal turns the others read (N - 1) * READ tokens a cycle, the part of it that falls into the writing counts:
 solved by going round. Intervals: whole turns drawn anew, 1,000 times. The last lines check it: the same sum at each arm's own mean turn, against the turns that were counted.
@@ -9,7 +9,7 @@ import json, random, statistics as st, sys
 from pathlib import Path
 arms = [a.split("=", 1) for a in sys.argv[1:] if "=" in a]; rest = [a for a in sys.argv[1:] if "=" not in a]; nums = [float(x) for x in rest if x.replace(".", "").isdigit()]; W, R = nums or (150, 350)
 phases = [x for x in rest if not x.replace(".", "").isdigit()] or ["two", "three", "six"]; N = dict(two=2, three=3, four=4, five=5, six=6)
-there = [{json.loads(l)["phase"] for f in Path(r).glob("*.turns.jsonl") for l in open(f)} for _, r in arms]; phases = [p for p in phases if all(p in t for t in there)]
+there = [{json.loads(l)["phase"] for f in Path(r).glob("*.turns.jsonl") for l in open(f)} for _, rs in arms for r in rs.split(",")]; phases = [p for p in phases if all(p in t for t in there)]
 if not phases: sys.exit("no phase that every arm has")
 def solve(A, y):   # least squares by the normal equations
     n = len(A[0]); M = [[sum(r[i] * r[j] for r in A) + (1e-9 if i == j else 0) for j in range(n)] + [sum(r[i] * t for r, t in zip(A, y))] for i in range(n)]
@@ -18,7 +18,10 @@ def solve(A, y):   # least squares by the normal equations
         for j in range(n):
             if j != i: f = M[j][i] / M[i][i]; M[j] = [x - f * z for x, z in zip(M[j], M[i])]
     return [M[i][n] / M[i][i] for i in range(n)]
-def load(run):
+def load(runs):   # RUN or RUN,RUN: several loads of one arm, each looked at by itself and then put together
+    parts = [one_load(r) for r in runs.split(",")]
+    return {p: [t for x in parts for t in x[p]] for p in phases}
+def one_load(run):
     T = [t for f in sorted(Path(run).glob("*.turns.jsonl")) for t in map(json.loads, open(f)) if t["phase"] in phases and "error" not in t]; out = {p: [] for p in phases}
     for p in phases:
         X = [t for t in T if t["phase"] == p]; end = min(max(t["last"] for t in X if t["who"] == w) for w in {t["who"] for t in X})   # while everybody is at it
