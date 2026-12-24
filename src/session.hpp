@@ -85,6 +85,7 @@ struct CachedConv {
     std::weak_ptr<Engine::SeqState> rolling;  // prompt-end checkpoint among ckpts; replaced independently of message boundaries
     size_t len = 0;   // its tokens
     long used = 0;    // last use, for eviction
+    bool first = false;   // a first message (system prompt and tools) parked on its own: it stays when a conversation begins with it
 };
 // the parked conversations of one engine, shared by its sessions: a conversation parked from one lane can come back on
 // another

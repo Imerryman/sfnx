@@ -107,6 +107,8 @@ jobs:
       - run: bin/rope_test
       - run: bin/card_check_test
         if: matrix.model != 'nano'
+      - run: bin/conv_cache_test
+        if: matrix.model != 'nano'
       - run: bin/nano_contract_test
         if: matrix.model == 'nano'
       - run: tools/build_guards_check.sh
