@@ -39,7 +39,7 @@ DsBlockSource::DsBlockSource(const Gguf& ds,const Gguf& main,const DraftPlacemen
     size_t free_before = 0, total = 0;
     check(cudaMemGetInfo(&free_before, &total), "DSpark free before upload");
     if (free_before < placement.reserve()) throw std::runtime_error("DSpark: reserved VRAM unavailable after target setup");
-    weights_=std::make_unique<DsparkDev>(ds,main,false,mx_split);
+    weights_=std::make_unique<DsparkDev>(ds,main,false,mx_split,placement.own_head);
     w_=weights_->w;init();
     if (weights_->bytes != placement.weights || buffer_bytes_ != placement.buffers)
         throw std::runtime_error("DSpark: planned and requested allocation sizes differ");
@@ -243,15 +243,15 @@ void DsBlockSource::join_seed() {
 void DsBlockSource::attach_cards(const Card& first, const std::vector<Card>& others, const uint16_t* w1, const uint16_t* w2) {
     const int count = 1 + int(others.size());
     if (!parts_.empty() || count < 2 || count > MEET_CARDS || !w1 || !w2) throw std::runtime_error("FNX_DS41_DRAFT_CARDS: two to four cards of a stage, once");
-    if (first.device != device_ || remote_draft_stream_) throw std::runtime_error("FNX_DS41_DRAFT_CARDS=1 needs the drafter on its stage's first card");
-    if (!fast_ || !scratch_.ahead) throw std::runtime_error("FNX_DS41_DRAFT_CARDS=1 needs FNX_DS41_DRAFT_AHEAD=1 and FNX_DS41_DRAFT_FAST=1 or 2");
+    if (first.device != device_ || remote_draft_stream_) throw std::runtime_error("FNX_DS41_DRAFT_CARDS needs the drafter on its stage's first card");
+    if (!fast_ || !scratch_.ahead) throw std::runtime_error("FNX_DS41_DRAFT_CARDS needs FNX_DS41_DRAFT_AHEAD=1 and FNX_DS41_DRAFT_FAST=1 or 2");
     int caller = -1;
     check(cudaGetDevice(&caller), "DSpark cards caller");
     RestoreDevice restore{caller};
     std::vector<Card> cards{first};
     cards.insert(cards.end(), others.begin(), others.end());
     for (int c = 0, v = 0; c < count; v = cards[size_t(c++)].v1)
-        if (cards[size_t(c)].v0 != v || cards[size_t(c)].v1 <= v || (c + 1 == count && cards[size_t(c)].v1 != VOCAB) || !cards[size_t(c)].stream || (c && !cards[size_t(c)].head.q))
+        if (cards[size_t(c)].v0 != v || cards[size_t(c)].v1 <= v || (c + 1 == count && cards[size_t(c)].v1 != VOCAB) || !cards[size_t(c)].stream || ((c || !w_.head.q) && !cards[size_t(c)].head.q))
             throw std::runtime_error("FNX_DS41_DRAFT_CARDS: the cards' words of the head have to follow each other and be all of them");
     std::vector<Part> made(static_cast<size_t>(count));   // (nothing is kept unless all of it is there; what was allocated goes with this object)
     for (int c = 0; c < count; ++c) {
@@ -262,8 +262,8 @@ void DsBlockSource::attach_cards(const Card& first, const std::vector<Card>& oth
         check(cudaSetDevice(dev), "DSpark card");
         p.v0 = q.at.v0, p.nv = q.at.v1 - q.at.v0;
         const size_t rows = size_t(p.nv) * DS_MARKOV;
-        if (!c) {   // this card has all of the tables and of the head, and the scratch's room
-            p.head = {w_.head.q + size_t(p.v0) * N, w_.head.d + size_t(p.v0) * (N / 32)};
+        if (!c) {   // this card has all of the tables, and the scratch's room; of the head all, or the trunk's words as the others
+            p.head = w_.head.q ? Q8S{w_.head.q + size_t(p.v0) * N, w_.head.d + size_t(p.v0) * (N / 32)} : q.at.head;
             p.w2 = w_.markov_w2 + size_t(p.v0) * DS_MARKOV, p.meet.w1 = w_.markov_w1 + size_t(p.v0) * DS_MARKOV;
             p.xq = scratch_.xq, p.logits = scratch_.logits, p.best = scratch_.best, p.meet.err = scratch_.err;
         } else {
@@ -400,7 +400,11 @@ void DsBlockSource::record(int lanes, bool solo) {
     pass(lanes, solo);
     capture.install(0, graphs_[solo][lanes]);
 }
+void DsBlockSource::whole() const {
+    if (parts_.empty() && !w_.head.q) throw std::runtime_error("DSpark: a drafter without a head of its own (FNX_DS41_DRAFT_CARDS=2) drafts over the cards only");
+}
 void DsBlockSource::record() {
+    whole();
     int caller = -1;
     check(cudaGetDevice(&caller), "DSpark record caller");
     RestoreDevice restore{caller};
@@ -417,6 +421,7 @@ void DsBlockSource::record() {
 std::vector<BlockDraft> DsBlockSource::draft(const std::vector<BlockRequest>& requests){
     const int L=int(requests.size());if(L<1||L>DS_LANES)throw std::runtime_error("DSpark: 1..6 requests");
     if (lost_) throw std::runtime_error("DSpark: a draft over the stage's cards has failed, and none after it can be trusted");
+    whole();
     const auto held = lock();
     int caller = -1;
     check(cudaGetDevice(&caller), "DSpark draft caller");

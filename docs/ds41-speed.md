@@ -285,6 +285,9 @@ five seconds in the server's log.
   between several streams, since the planner counts what the last draft took. It keeps 52 MiB of each of the other three cards at the load, which costs the last
   stage a few experts, and needs `FNX_DS41_DRAFT_AHEAD=1` and `FNX_DS41_DRAFT_FAST`. A draft waits until all four cards are through with what came before it, and
   no kernel of it stands waiting for a card that still has other work. A card that never comes ends the draft after some 10 s, and the engine with it. Off by default.
+  **`=2`** does the same and doesn't load the drafter's own copy of the head, 703 MB on the drafter's card: all four cards score with the trunk's. The planner has
+  that room for experts, 47 more in the last stage as served (4,018, not 3,971; by its arithmetic, not run on the cards yet). A model loaded so can't draft without the other cards any more, so an engine with `FNX_DS41_DRAFT_CARDS=0` is refused, and a comparison
+  with 0 or 1 takes two loads.
 - **`FNX_DS41_SERVER_SLOTS=1`**: a stream stays in its slot. Without it one whose neighbour has ended leaves it, and stands still while the next
   prompt is read. `FNX_DS41_BULK_BESIDE` needs it to have anybody beside the read.
 - **The planner's row prices** are DeepSeek's: 29 ms for a window of one row, 4.6 for each more, 7 past the sixth (Flash-Next's: 10.8, 1.5, 1.8). For
