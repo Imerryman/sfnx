@@ -27,6 +27,17 @@ line goes when its work is in main.
 | A clean-up that fails with something unexpected keeps the control lines. It should end the engine, then give them back in a `finally` | none known: nothing that can raise there is known | #45 |
 | A prompt that the engine holds whole in its cache counts in full for the silence limit, until a progress line comes | an engine that hangs right then is noticed late: 386 s for 133,000 tokens | #45 |
 
+## Speed with several agents
+
+From Flash-Next on eight V100s (two processes of four cards, 26/22) under an agents' benchmark on 2026-12-24: conversations of 135,000 tokens, turns of
+some 360 new tokens and 86 written. Three agents get 5,763 turns an hour done, six no more than 6,200.
+
+| What | What it costs today | A way |
+| --- | --- | --- |
+| A short read stands alone on the cards, and they compute only 19 to 28% of its time: the host's launches and the ways between the cards are the rest | 331 ms a turn, 57% of the time with six agents. The others wait meanwhile | such a read as one recorded graph, a few sizes, its sums straight to every card (`FNX_PF_SUM`); or the next agent's read on the first stage while this one is on the last |
+| A window whose lanes and rows had no graph lately records one | 35% of the windows with six agents, 6 ms each in either process | the graph's few addresses of a lane changed in place (`cudaGraphExecKernelNodeSetParams`) when only the lanes differ: about 14% by a replay of the log. Or eight graphs a size, about half, for some 240 MiB a card |
+| The first window after a read runs for its lane alone | about 20 ms a turn | its rows in the next window of all |
+
 ## Settings
 
 | What | What it costs today | From |
