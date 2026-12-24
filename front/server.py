@@ -6126,18 +6126,18 @@ def main(argv=None) -> int:
     svc = Service(engine, tok, template, model_name=default_model_name(cfg), vision=vision,
                   sampling_defaults=sampling_defaults,
                   fit_max_tokens=a.fit_max_tokens or (not a.no_fit_max_tokens and cfg.get("fit_max_tokens") is not False))
+    requested = cfg.get("parallel")                     # the slots asked for, there or among the engine's arguments
+    if requested is None:
+        args = cfg.get("args", [])
+        if "--batch" in args:
+            requested = int(args[args.index("--batch") + 1])
+    slots = requested if isinstance(requested, int) and not isinstance(requested, bool) and requested > 0 else 1
     if a.engine == "sfnx":                            # the model card's sampling when nothing else is said (see MODEL_CARD_SAMPLING)
         svc.model_arch = svc.profile.model_card
-        requested = cfg.get("parallel")
-        if requested is None:
-            args = cfg.get("args", [])
-            if "--batch" in args:
-                requested = int(args[args.index("--batch") + 1])
-        svc.requested_slots = requested if isinstance(requested, int) and not isinstance(requested, bool) \
-            and requested > 0 else 1
+        svc.requested_slots = slots
     svc.answer_room = cfg.get("answer_room") is not False
     svc.reasoning_close_retry = cfg.get("reasoning_close_retry") is True    # #1053: opt-in, off by default
-    kept = cfg.get("kept_texts", 4)
+    kept = cfg.get("kept_texts", max(4, 2 * slots))     # (as many agents as slots, and as many again that wait for one or have just left it)
     if not isinstance(kept, int) or isinstance(kept, bool) or not 1 <= kept <= 1000:
         raise SystemExit(f"[sfnx] config kept_texts: 1 to 1000 conversations, not {kept!r}")
     for texts in (svc.prompts, svc.written):            # (each keeps the last so many conversations, whole)
