@@ -180,6 +180,16 @@ class Bits(unittest.TestCase):
             self.assertIn("nothing to compare", out)
         self.assertEqual(self.said(({}, None), ({}, None))[0], 0)
 
+    def test_two_lanes_of_one_run_are_no_comparison(self):
+        with tempfile.TemporaryDirectory() as d:
+            log = Path(d) / "lab.log"
+            run = "lanes_decode J.bin,J.bin (2 lanes): prompts read in 0.4 s\nlanes_decode ids lane=0: 1 2 3\nlanes_decode ids lane=1: 1 2 3\n"
+            env = {**{k: v for k, v in os.environ.items() if not k.startswith("FNX_")}, "FNX_BDECODE_TEMP": "0"}
+            for text, code in (run, 1), (run * 2, 0):
+                log.write_text(text)
+                r = subprocess.run([sys.executable, HERE / "same_tokens.py", str(log)], env=env, capture_output=True, text=True)
+                self.assertEqual(r.returncode, code, r.stdout)
+
     def test_a_run_without_a_token(self):
         """Nothing is not the same as nothing: a lane that wrote none has not been compared."""
         for last in ("", None):

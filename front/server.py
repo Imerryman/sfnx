@@ -1272,9 +1272,8 @@ class StrataEngine:
 
     def _note_yield(self, line: str, run) -> None:
         """The read gave way (BYIELD): YIELDED <slot> <tokens read> <the request's number in the engine>."""
-        f = line.split()
-        if len(f) >= 3 and f[1].lstrip("-").isdigit() and f[2].isdigit():
-            run._yielded = (int(f[1]), int(f[2]), int(f[3]) if len(f) > 3 and f[3].isdigit() else None)
+        if m := re.fullmatch(r"YIELDED (-?[0-9]+) ([0-9]+)(?: ([0-9]+))?", line.strip()):
+            run._yielded = (int(m[1]), int(m[2]), int(m[3]) if m[3] else None)
 
     def _drain_control(self, until: str, run, timeout: float = 300.0):
         """After a consumer left early: read the control lines up to the next `until` line (DONE or BADM) so the next

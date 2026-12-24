@@ -518,6 +518,13 @@ class PickSlot(unittest.TestCase):
                     clock[0] += 0.5
                 self.assertLess(k, 3)
 
+    def test_a_yield_is_a_whole_line(self):
+        e = self.engine(1)
+        for line, says in (("YIELDED 2 4096 17\n", (2, 4096, 17)), ("YIELDED -1 0", (-1, 0, None)), ("YIELDED 2 4096 17x", None), ("YIELDED 2 4\u00b2 17", None), ("YIELDED 2", None)):
+            e._yielded = None
+            e._note_yield(line, e)
+            self.assertEqual(e._yielded, says, line)
+
     def test_slots_view(self):
         e = self.engine(2)
         e.slot_held[1] = [1, 2]
