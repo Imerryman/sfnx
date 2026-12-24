@@ -223,12 +223,15 @@ WindowBytes window_bytes(const CardPlan& c,const StagePlan& st,int rows,int cont
 static void need_attention_range(CardBuf& b,const Gguf& g,int lo,int hi){
     if(!ds41_attn::mma()&&env_int("FNX_DS41_BULK_ATTN",1)==0)return;
     const auto norm=[&](const std::string& name){return reinterpret_cast<const float*>(g.t(name).data);};
+    float keys=0,queries=0;
     for(int l=lo;l<hi;++l){
         const std::string at="blk."+std::to_string(l)+".attn_";
-        ds41::need_fp16(at+"kv_a_norm.weight",ds41::normed_most(norm(at+"kv_a_norm.weight"),ds41::HD),ds41::WINDOW_FP16);
-        const float row=ds41::longest_row(qweight(weight(b,at+"q_b.weight")),ds41::QLR,b.groups*ds41::GRP_H*ds41::HD,b.counter,b.st);
-        ds41::need_fp16(at+"q_b.weight",ds41::query_most(row,norm(at+"q_a_norm.weight"),ds41::QLR),ds41::QUERY_FP16);
+        const float k=ds41::normed_most(norm(at+"kv_a_norm.weight"),ds41::HD),row=ds41::longest_row(qweight(weight(b,at+"q_b.weight")),ds41::QLR,b.groups*ds41::GRP_H*ds41::HD,b.counter,b.st);
+        const float q=ds41::query_most(row,norm(at+"q_a_norm.weight"),ds41::QLR);
+        ds41::need_fp16(at+"kv_a_norm.weight",k,ds41::WINDOW_FP16);ds41::need_fp16(at+"q_b.weight",q,ds41::QUERY_FP16);
+        keys=std::max(keys,k);queries=std::max(queries,q);
     }
+    std::fprintf(stderr,"ds41 card %d: as fp16 the attention can meet K = V of %.0f at most (%.0f fit) and queries of %.0f (%.0f)\n",b.logical,keys,ds41::WINDOW_FP16,queries,ds41::QUERY_FP16);
 }
 void ds41_buffers(CardBuf& b,ds41::Runtime& rt,const Gguf& g,int k){
     auto& lc=rt.loader->cards.at(k);const auto& cp=rt.plan.model.cards.at(k);const auto& sp=rt.plan.model.stages.at(cp.stage);
