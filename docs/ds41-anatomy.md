@@ -1,0 +1,273 @@
+# DeepSeek V4.1 Flash 1214: the model taken apart
+
+What one token goes through, what it costs on our eight V100s, and which speed-ups follow from how this model is built.
+
+- **Part 1** is the model and how the engine runs it. **Part 2** is the bill: bytes, arithmetic and time per operation. **Part 3** ranks what to change.
+- **Marks:** **m** measured, **r** replayed on recordings, **d** derived by arithmetic from code or measurements, **g** guess. Part 1 is read from the code, the file's headers and the public
+  configuration unless marked.
+- **State:** branch `ds41/main-20261223` (c48df96), with #48, #66 and #70 where named; file UD-Q4_K_XL; eight V100s in two stages of four cards, layers 0-19 and 20-39; 2026-12-24.
+- **Words:** a *row* is one token of a window. A *window* is one pass over the last token and its drafts. A *cold* expert is one that lies in RAM and is computed by the CPU. A *stage* is four cards that share every one of their layers.
+
+## In plain words
+
+1. **The model is wide, not deep.** 40 layers, each with attention and a choice of 6 out of 384 experts. One token reads about 12 GB of weights, over a third of it routed experts.
+2. **Attention is cheap here, by design.** Each token leaves one row of 512 numbers that serves as key and value for all 64 heads. A layer looks at the last 128 tokens in full and at no more than 512 older places, which a small
+   index picks. Only the index grows with the length of the conversation.
+3. **Only four layers write the long memory:** 2, 8, 14 and 20. After layer 20 nothing is added to it. So most of a long prompt is finished half way up; only its last 2,414 tokens go on, fewer with every layer.
+4. **Four copies of the token's state travel side by side** (hyper-connections). Each half layer reads a mix of them and writes back to all four. That mixing costs little arithmetic, but it needs whole rows on every card.
+5. **Each layer is a chain:** attention needs what the layer before has finished, the experts need what attention has finished. The cards must add up their parts twice a layer, 80 times a token. The model leaves no way around that.
+6. **For one to four tokens at a time the cards are mostly not limited by arithmetic or memory** but by starting some 20 small programs a layer and by waiting for each other. From about six tokens on, the experts' bytes dominate.
+
+## Part 1: the anatomy
+
+### 1.1 One token's way
+
+```mermaid
+flowchart TD
+  T[token number] --> E[embedding, 5120 numbers]
+  E --> S[copied into 4 streams]
+  S --> A1
+  subgraph L [one layer, 40 times]
+    A1[boundary: mix the streams, read x] --> AT[attention: window of 128 rows + up to 512 picked rows]
+    AT --> SA((sum over 4 cards))
+    SA --> B2[boundary: write back, mix, read x]
+    B2 --> R[router: 6 of 384]
+    R --> G[experts on the cards]
+    R --> C[cold experts on the CPU]
+    B2 --> SH[shared expert]
+    G --> SF((sum over 4 cards))
+    SH --> SF
+    SF --> ADD[add the CPU's part]
+    C --> ADD
+  end
+  ADD --> A1
+  ADD --> H[head: collapse the streams, 129280 scores]
+  H --> N[next token]
+  EN[Engram rows from the last 4 tokens] --> A1
+```
+
+Engram enters before layers 1 and 14 only.
+
+**Start.** The token's embedding (5,120 values, `token_embd`, Q8_0) is copied into four streams: the state X is 4 x 5,120 fp32 values, 80 KB a row. A mixing vector `pre` starts as (1, 0, 0, 0).
+
+**Each layer** has two halves, attention and experts, with the same frame. y is what the half before has produced:
+
+| Step | Formula | Weights read |
+|---|---|---|
+| write | X'[k] = post[k] y + sum over j of comb[j][k] X[j] | none |
+| mix | m = W_hc X' / rms(X'), 24 numbers; from them, scaled and shifted by learned numbers, the *next* `pre` (4, sigmoid), `post` (4, 2 x sigmoid), `comb` (4 x 4, softmax, then 20 Sinkhorn rounds until rows and columns sum to 1) | 24 x 20,480 fp32, 2.0 MB |
+| read | x = norm * rmsnorm(sum over k of pre_before[k] X'[k]) | 5,120 fp32 |
+
+`pre_before` is the one computed a half layer *earlier*. The mixing numbers made at a boundary are therefore not needed for its own read, only for the next write.
+
+**Attention** (sizes of the whole layer; a card has two of the eight output groups, 16 heads):
+
+| Step | Formula | Tensor, Q8_0 | MB | Split over cards |
+|---|---|---|---:|---|
+| query down | r = rmsnorm(q_a x) | 5,120 → 1,280 | 7.0 | every card all |
+| query up | q = rope(q_b r), 64 heads x 512 | 1,280 → 32,768 | 44.6 | by heads |
+| the row | kv = fp8(rope(rmsnorm(kv x))) | 5,120 → 512 | 2.8 | every card all |
+| attend | per head: weights exp(q.row / sqrt 512) over the rows and one learned sink; o = weighted sum of the *same* rows | sinks, 64 | - | by heads |
+| output down | z = o_a fp8(rope back(o)), 8 groups of 8 heads | 4,096 → 1,024 a group | 35.7 | by groups |
+| output up | y = o_b z | 8,192 → 5,120 | 44.6 | by columns, so the cards' parts are added |
+
+Only 64 of the 512 dimensions are rotary. Rotary base 10,000 without YaRN in layers 0 and 1; 160,000 with YaRN x16 in the others.
+
+**Experts:**
+
+| Step | Formula | Tensor | MB | Split |
+|---|---|---|---:|---|
+| router | s = sqrt(softplus(W x)); the 6 largest of s + bias; weights s / sum x 1.5 | 384 x 5,120 fp32 | 7.9 | every card all (#48 shares it) |
+| routed expert, six a row | down(silu(min(g, 10)) * clamp(u, 10) * weight), g = gate x, u = up x | 3 x 5,120 x 2,304 MXFP4 | 18.8 each | by FF rows |
+| shared expert | the same with weight 1 | 3 x 5,120 x 2,304 Q8_0 | 37.6 | by FF rows |
+
+The FF rows are dealt by memory: 832 / 832 / 320 / 320 on the first stage, 608 / 928 / 384 / 384 on the second, where the drafter takes 9.9 GB of the first card.
+
+**End.** After layer 39 the last write is folded in, the streams collapse with the last `pre`, one norm, and the head (129,280 x 5,120 Q8_0, 703 MB, a quarter a card) scores every token.
+
+A token reads 40 x (134.6 + 37.6 + 7.9 + 3.9 + 112.8) MB, about 11.9 GB, plus 0.7 GB for the head (d).
+
+### 1.2 Attention, exactly
+
+- **Window:** every layer keeps its own last 128 rows, each 544 bytes (512 fp8 codes and 16 scales). The engine's ring has 256 places, so that drafted rows do not push out rows still needed.
+- **Long memory:** compressed rows of 288 bytes (fp4 in groups of 16) with an index key of 68 bytes. They are written at four *source* layers and read by the layers behind:
+
+| Layers | Read the rows of | Ratio | Rows for 133,000 tokens |
+|---|---|---|---:|
+| 0-1 | none, window only | - | 0 |
+| 2-7 | 2 | two tokens to one, a learned softmax a channel | 66,500 |
+| 8-13 | 8 | two to one | 66,500 |
+| 14-19 | 14 | two to one | 66,500 |
+| 20-39 | 20 | one to one | 133,000 |
+
+- **Picks:** the *index sources* 2, 8, 14, 20, 24, 28, 32 and 36 score rows: score(j) = sum over 32 heads of w_h max(0, q_h . key_j) / 64. The best 512 are taken, and all layers up to the next index source attend to those same 512.
+  Each index source has its own query and weights, the keys are those of the K/V source.
+- **Two steps from layer 20 on:** 20 also keeps its best 2,048 blocks of 8 rows (the newest block always). 24, 28, 32 and 36 score only inside those, 16,384 rows at the most, whatever the context.
+- **What grows with the context:** the scores of 2, 8, 14 (half a key a token) and 20 (one key a token). Everything else is constant: at most 640 rows and a sink a query.
+- **Memory a token:** 534 bytes on each card of the first stage, 356 on each of the second. A conversation's other state has a fixed size: 40 windows of 128 rows are 2.8 MB. A point to return to costs that much and no copy of the
+  long memory, which is only ever added to.
+
+**Why a long prompt is mostly done at layer 20.** Above it no layer writes compressed rows, so rows meet only in the windows of 128. What comes after a prompt sees 128 rows of layer 39, those need 127 more of layer 38, and so on: layer l
+needs the last 128 + 127 (39 - l) rows: 2,414 at layer 21. A row further back leaves its row and key at layer 20 and stops. For a prompt of 133,000 tokens 98% of the rows go through 21 layers and not 40. A read of 190 tokens saves
+almost nothing by this. DeepSeek's public pages give no reason for the choice of layer 20.
+
+### 1.3 The layers aren't alike
+
+Dense weights without routed experts, all cards together. "On the cards" is the start file's choice at 4,392 + 3,961 experts. Card time: critical path over the four cards with #48's eight settings, short context (m).
+
+| Layer | Kind | Ratio | Compressed rows from | Picks from | Also | Dense weights, MB | On the cards, of 384 | Card time without the CPU, us: 1 row / 5-6 rows |
+|---:|---|---:|---:|---:|---|---:|---:|---:|
+| 0 | window only | - | - | - |  | 172 | 251 | 389 / 673 |
+| 1 | window only | - | - | - | Engram before it | 339 | 300 | 384 / 752 |
+| 2 | source of K/V and picks | 2 | 2 | 2 |  | 184 | 231 | 385 / 660 |
+| 3 | reader | 2 | 2 | 2 |  | 172 | 222 | 294 / 555 |
+| 4 | reader | 2 | 2 | 2 |  | 172 | 238 | 304 / 566 |
+| 5 | reader | 2 | 2 | 2 |  | 172 | 238 | 289 / 545 |
+| 6 | reader | 2 | 2 | 2 |  | 172 | 192 | 283 / 541 |
+| 7 | reader | 2 | 2 | 2 |  | 172 | 242 | 290 / 532 |
+| 8 | source of K/V and picks | 2 | 8 | 8 |  | 184 | 185 | 361 / 636 |
+| 9 | reader | 2 | 8 | 8 |  | 172 | 211 | 284 / 538 |
+| 10 | reader | 2 | 8 | 8 |  | 172 | 169 | 272 / 536 |
+| 11 | reader | 2 | 8 | 8 |  | 172 | 213 | 278 / 560 |
+| 12 | reader | 2 | 8 | 8 |  | 172 | 209 | 306 / 625 |
+| 13 | reader | 2 | 8 | 8 |  | 172 | 221 | 291 / 570 |
+| 14 | source of K/V and picks | 2 | 14 | 14 | Engram before it | 351 | 189 | 431 / 684 |
+| 15 | reader | 2 | 14 | 14 |  | 172 | 234 | 299 / 569 |
+| 16 | reader | 2 | 14 | 14 |  | 172 | 190 | 270 / 547 |
+| 17 | reader | 2 | 14 | 14 |  | 172 | 207 | 272 / 557 |
+| 18 | reader | 2 | 14 | 14 |  | 172 | 200 | 273 / 534 |
+| 19 | reader | 2 | 14 | 14 |  | 172 | 250 | 300 / 589 |
+| 20 | source of K/V and picks | 1 | 20 | 20 | keeps 2,048 candidate blocks | 181 | 199 | 388 / 640 |
+| 21 | reader | 1 | 20 | 20 |  | 172 | 190 | 277 / 544 |
+| 22 | reader | 1 | 20 | 20 |  | 172 | 198 | 273 / 539 |
+| 23 | reader | 1 | 20 | 20 |  | 172 | 237 | 286 / 551 |
+| 24 | source of picks | 1 | 20 | 24 | picks within 20's blocks | 178 | 184 | 365 / 629 |
+| 25 | reader | 1 | 20 | 24 |  | 172 | 192 | 268 / 555 |
+| 26 | reader | 1 | 20 | 24 |  | 172 | 197 | 276 / 557 |
+| 27 | reader | 1 | 20 | 24 |  | 172 | 213 | 275 / 540 |
+| 28 | source of picks | 1 | 20 | 28 | picks within 20's blocks | 178 | 182 | 368 / 656 |
+| 29 | reader | 1 | 20 | 28 |  | 172 | 200 | 278 / 564 |
+| 30 | reader | 1 | 20 | 28 |  | 172 | 187 | 274 / 540 |
+| 31 | reader | 1 | 20 | 28 |  | 172 | 201 | 274 / 562 |
+| 32 | source of picks | 1 | 20 | 32 | picks within 20's blocks | 178 | 173 | 367 / 642 |
+| 33 | reader | 1 | 20 | 32 |  | 172 | 200 | 275 / 564 |
+| 34 | reader | 1 | 20 | 32 |  | 172 | 199 | 279 / 561 |
+| 35 | reader | 1 | 20 | 32 |  | 172 | 191 | 280 / 571 |
+| 36 | source of picks | 1 | 20 | 36 | picks within 20's blocks | 178 | 193 | 394 / 667 |
+| 37 | reader | 1 | 20 | 36 | its input feeds the drafter | 172 | 199 | 332 / 565 |
+| 38 | reader | 1 | 20 | 36 | its input feeds the drafter | 172 | 211 | 338 / 587 |
+| 39 | reader | 1 | 20 | 36 | its input feeds the drafter | 172 | 215 | 340 / 600 |
+
+- **Three costs by kind (m, one row):** a reader takes 270 to 305 us, a source of picks about 90 more, an Engram layer 80 to 140 more. Layers 37 to 39 take 60 more, since the drafter wants their streams whole. From five rows on the experts level it out.
+- The start file's residents cover 95 to 98% of the picks *it was made from* in every layer. On other text the share is far lower: 15 to 72% by layer in the lab's story with experts that stay (m).
+
+### 1.4 What crosses, and how often
+
+```mermaid
+flowchart LR
+  subgraph S1 [stage 1, layers 0-19, socket 0]
+    c0[card 0] --- c1[card 1] --- c2[card 2] --- c3[card 3]
+  end
+  subgraph S2 [stage 2, layers 20-39, socket 1]
+    c4[card 4 + drafter] --- c5[card 5] --- c6[card 6] --- c7[card 7]
+  end
+  S1 -- "92.5 KB a row, through RAM" --> S2
+  S1 <-- "5.8 KB a row out, 41 KB back, a layer" --> CPU[CPU pool, both sockets]
+  S2 <-- "the same" --> CPU
+```
+
+| What | From, to | Bytes a row | How often | Link |
+|---|---|---:|---|---|
+| a sublayer's parts, then the sum | card to card in a stage | 30.7 KB sent by each card (15.4 for the parts, 15.4 for the sums) | twice a layer, 80 a window | PCIe between cards, 7.2 to 10.0 GB/s by kernel stores (m) |
+| a request | lead card to CPU | 5.8 KB (x as 8-bit) and a few bytes an expert | a layer with cold experts | PCIe, RAM |
+| the answer | CPU to each card | 2 x 20.5 KB (one part a socket) | the same | RAM, PCIe |
+| the state | stage 1 to stage 2 | 92,544: streams 81,920, `pre` 16, layer 20's blocks 8,192, picks 2,048, a compressed row 368 | once a window | RAM, across the sockets |
+| stream means of 37-39 | last stage to the drafter | 61,440 | once a window | none, the drafter sits on that stage's first card |
+| tokens and scores | head cards to host | 8 a card | once a window | PCIe |
+
+From layer to layer *on* a card only the four streams, `pre`, `post`, `comb` and the shared picks go on. Cut at layer 20, the blocks, picks and compressed row in the hand-over are not used: the second stage makes them itself. They are 11% of it.
+
+**The chain that can't be cut:** x of the experts contains attention's whole output, x of the next attention contains the experts' whole output. So each half layer needs its sum before the next begins. What the lag of `pre` does allow is to compute the mixing
+numbers beside other work; #48 does that.
+
+### 1.5 Engram
+
+- Two tables of 384 million rows x 256 values. For each token 24 rows a table: hashes of the last 2, 3 and 4 tokens, eight of each, after case and accents are folded (99,092 ids left).
+- They depend on the token numbers *alone*. They are known as soon as a token is drafted, a whole draft pass before layer 1 wants them.
+- The 24 rows (6,144 values) go through one matrix (6,144 → 25,600, 167 MB) to four keys and a value. Each stream k gets X[k] += sigmoid(signed root of its match with key k) x value.
+- The rows lie on disk behind the page cache, 210 bytes each (Q6_K).
+
+### 1.6 The loop across tokens
+
+```mermaid
+sequenceDiagram
+  participant H as Host
+  participant A as Stage 1
+  participant B as Stage 2
+  participant D as Drafter (card 4)
+  H->>A: last token + drafts, their Engram rows
+  A->>B: streams after layer 19
+  B->>D: stream means of layers 37-39 (seed)
+  B->>H: best token of every row
+  H->>H: keep drafts up to the first wrong one, one more token is free
+  H->>D: draft from the new last token
+  D->>H: 5 tokens and their chances
+  H->>H: cut where the chance falls under 0.7
+```
+
+1. **Check.** The window holds the last sure token and up to five drafts. All its rows go through all 40 layers. Row i sees the rows before it in the window through the rings.
+2. **Settle.** A draft stands if it is what the model itself chose (or passes the sampling test). The row behind the last one that stands gives a token for nothing.
+3. **Commit.** Only the position moves. The K/V rows of wrong drafts stay in the ring and are written over; that is what the ring's other 128 places are for. Compressed rows of wrong drafts are written over in the same way.
+4. **Draft.** DSpark: three small layers (window only, 128 experts, 3 a row) over the last sure token and four noise tokens, all five places at once. Then its head, and a chain of five steps: each adds a bias that depends on the token chosen before it.
+   It reads the trunk only through the seed: one row a position and block, made from the inputs of layers 37 to 39.
+
+**Computed again although it was known:** nothing for rows that stood. Rows of wrong drafts are thrown away whole (16% of the rows in thinking, 4% in answers, m). The head's and drafter's work on a row the planner cuts off is lost, too.
+**Same for several rows of one window:** weights are read once for all rows of a launch, and an expert once for all rows that picked it. The index scores, picks and gathered rows are each row's own.
+
+## How it behaves on real text
+
+m = measured on recorded picks, r = replayed by the engine's own placement rule, d = derived. 2026-12-24. This chapter is a study of its own and still grows: the hyper-connections, the index picks and the sink are not recorded yet.
+Per-row figures come from the reads of two agent conversations of our own, 133,000 tokens each, about the same repository. **Layers 20 to 38 rest on the last 1,500 to 6,000 rows of each read only (one stretch of text), so their skew and
+likeness are too high and must not be compared with layers 0 to 19. Layer 39 was never recorded by row.**
+
+### 2 · Experts
+
+| layers | picks in the hottest 64 / 128 of 384 (m) | of a row's six, also in the row before / 64 rows before (m) | distinct experts of 2 / 4 / 6 rows (m) |
+|---|---|---|---|
+| 0 | 38 / 62% | 0.4 / 0.3 | 11.6 / 22.0 / 31.5 |
+| 1-5 | 52 / 75% | 1.6 / 0.7 | 10.5 / 18.4 / 25.4 |
+| 6-14 | 59 / 82% | 1.7 / 0.8 | 10.4 / 17.5 / 23.5 |
+| 15 | 51 / 72% | 1.0 / 0.5 | 11.0 / 19.5 / 26.9 |
+| 16-19 | 62 / 83% | 1.3 / 0.7 | 10.8 / 18.8 / 25.6 |
+
+- **Rows of one window share little.** Six rows ask for 23 to 32 experts a layer instead of 36, so a further row still brings three to five new ones. Consecutive windows share 34 to 38% of theirs (m).
+- **The token foretells the early layers.** Six guesses hit 3.4 of 6 at layer 0, 2.7 at layers 1 to 5, 3.0 at layer 15 (right behind the second Engram table), 2.1 at layers 6 to 14; with the token before it 3.8, 3.2, 3.2, 2.4 (m,
+  trained on one conversation, scored on the other; 64% of the token pairs occur in both, which flatters the pair).
+- **An earlier layer foretells about as well**, and little is lost with distance: 24 names hold 4.0 of 6 from the layer before, 3.5 to 3.9 from six layers before (m).
+- **But what matters are the cold ones, and there most names are wrong.** With token and layer l-2 together, one name a row and layer finds 26% of the cold picks of layers 2 to 19 and is right 22% of the time (3.5 wrong reads
+  for a right one); in layers 20 to 38 24% and 12% (7 wrong ones). Eight cards at 20+20, today's start file, no moves (r). A name was always given; naming only when sure is not tested.
+- **No layer stands out as the source of cold experts** (r, eight cards, 20+20, own2 start): 25 a window for two streams that think, 34 for code and for prose, 22 for an agent's replies. The five dearest layers hold 16 to 18%, 27% for agents
+  (5, 7 to 10). Cheapest are layers 0, 19 and 39. The texts were among own2's sources, so these counts are on the low side.
+
+**For the engine:** reading cold experts ahead by token or earlier layer costs 3.5 to 7 useless reads from RAM for each useful one, and RAM is what is short: not worth building as it stands (exact, but no gain).
+
+### 5 · Drafter (Polyglot, temperature 1.0; m)
+
+| | tokens a window | drafted | kept | kept at place 1 / 2 / 3 / 4 / 5 | rows thrown away |
+|---|---|---|---|---|---|
+| thinking (469,635 windows) | 2.43 | 1.90 | 76% | 78 / 86 / 90 / 92 / 93% | 16% |
+| answers (26,379) | 5.29 | 4.49 | 95% | 98 / 98 / 98 / 98 / 97% | 4% |
+
+- In thinking the first place is the weak one; a quarter of the windows offers nothing. It gets easier along the reply: 2.18 tokens a window in the first 250 tokens, 2.50 after 4,000. Languages lie between 2.37 and 2.56.
+- **For the engine:** thrown-away rows cost a thinking stream about 1.0 ms a window without their cold experts (d: 0.46 rows at the 2.2 ms of the row-price study).
+- Not recorded: prose, and which of the three taps matters.
+
+### 6 · Engram (m, by token ids; the table merges some ids, so real repeats are at least these)
+
+- Of the 24 rows a token looks up in each table, 48 to 50% were looked up before in the same conversation: 68 to 69% of the pairs, 45 to 47% of the threes, 32 to 35% of the fours. In the last 10,000 tokens 58 to 60%. Within the last 1,000 tokens 31 to 33%.
+- All 48 rows depend on the last four token ids alone, so they are known as soon as a token is drafted, a whole draft pass before layer 1 wants them, and layer 14's thirteen layers earlier still.
+- **For the engine:** a cache of a conversation's own rows would save at most half of the look-ups (exact). What a look-up costs in decode was not measured here.
+
+### 1, 3, 4 · Attention, streams, convergence
+
+No recording has them yet. A recorder in the CPU reference is planned.
