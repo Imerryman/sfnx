@@ -69,6 +69,10 @@ def lab():   # fnx_run MODEL lanes_decode block N RUN...
             prompt(run[5:])
             what = {"1": ", rows shed against none", "2": ", whole chunks against whole ones", "3": ", stopped, parked and read on against at once"}.get(now.get("FNX_DS41_BULK_AGAINST"), " against windows")
             print(f"ds41 bulk{what}, 1 rows: a rehearsal", flush=True)
+        elif run.startswith("line="):
+            for p in run[5:].split(","): prompt(p)
+            if now.get("FNX_DS41_READ_LINE") not in ("1", "2"): fail("line= without FNX_DS41_READ_LINE=1 or 2")
+            print(f"lanes_decode {run}: in line, 1 of them behind another: 1 ms with their first words, 0 windows beside them, the longest 0 ms; the same bits and first words", flush=True)
         elif run.startswith("parked="):
             prompt(run[7:])
             print("lanes_decode ds41 parked and brought back, 1 rows, the draft's on card 0: the same bits", flush=True)

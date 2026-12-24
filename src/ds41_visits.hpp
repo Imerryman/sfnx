@@ -1,0 +1,274 @@
+// FNX_DS41_READ_LINE: prompts read one behind the other. While one is on the second stage the next begins on the first, where nothing would have to do otherwise.
+//
+// A piece of a prompt visits the stages in an order of its own, each for some layers: today the first four cards and then the others. This file is who has a stage's
+// cards when, and who waits for whom. One thread a stage makes the visits there one after another, and one more looks up the pieces' rows in the host's tables. A
+// visit that has begun ends, and nobody who has a stage waits for another one: whatever the order of a piece's visits, the line goes on.
+//
+// No CUDA in here: what a visit does on the cards is the caller's (ds41_bulk.cu), and tools/ds41_visits_test.cpp has visits without any.
+#pragma once
+
+#include "env.hpp"
+
+#include <algorithm>
+#include <chrono>
+#include <condition_variable>
+#include <cstdint>
+#include <deque>
+#include <exception>
+#include <functional>
+#include <memory>
+#include <mutex>
+#include <stdexcept>
+#include <string>
+#include <thread>
+#include <utility>
+#include <vector>
+
+namespace fnx::ds41 {
+
+// FNX_DS41_READ_LINE=1: the next prompt is made ready while one is being read. 2: and it begins on the first stage as soon as that is free. 0: neither.
+// FNX_DS41_READ_LINE_ROWS: tokens of two prompts on their way together, at most; a larger second one waits until the first is through. A window that gets in between
+// waits for the CPU's part in a layer of each, and so for no more than beside one chunk of so many rows.
+// FNX_DS41_READ_LINE_STAND_MS: how long whoever writes stands still at most for reads that have the cards to themselves; then everybody has a window between a read's
+// layers.
+// FNX_DS41_READ_LINE_IN_TURN=S, for measuring: for S seconds of the box's monotonic clock the server reads so and for as many as without, over and over, and the log
+// says when. Two loads of one setting differ by as much as this is to be judged by.
+struct ReadLine {
+    int how = 0;
+    int stand_ms = 250;
+    int in_turn_s = 0;
+    int rows = 2048;
+    int together() const { return how == 2 ? rows : 0; }
+    bool on(double clock_s) const { return how && (!in_turn_s || (long long) (clock_s / in_turn_s) % 2 == 0); }
+};
+inline ReadLine read_line_option(bool bulk) {
+    const auto how = env_int("FNX_DS41_READ_LINE", 0), stand = env_int("FNX_DS41_READ_LINE_STAND_MS", 250), turn = env_int("FNX_DS41_READ_LINE_IN_TURN", 0),
+               rows = env_int("FNX_DS41_READ_LINE_ROWS", 2048);
+    if (how < 0 || how > 2) throw std::runtime_error("FNX_DS41_READ_LINE: 0, 1 or 2");
+    if (stand < 20 || stand > 10000) throw std::runtime_error("FNX_DS41_READ_LINE_STAND_MS: 20 to 10000");
+    if (turn < 0 || turn > 3600) throw std::runtime_error("FNX_DS41_READ_LINE_IN_TURN: 0 to 3600 seconds");
+    if (rows < 64 || rows > 65536) throw std::runtime_error("FNX_DS41_READ_LINE_ROWS: 64 to 65536");
+    if (how && !bulk)
+        throw std::runtime_error("FNX_DS41_READ_LINE needs FNX_DS41_BULK_ROWS, _BULK_SHARED and _BULK_BESIDE: such reads go in bulk, and whoever writes gets in between their layers");
+    return {int(how), int(stand), int(turn), int(rows)};
+}
+
+struct Visit {
+    int stage = 0, lo = 0, hi = 0;   // layers [lo, hi) on that stage's cards
+};
+struct InLine {   // a piece on its way, as the rule below sees it
+    const std::vector<Visit>* visits = nullptr;
+    int lane = 0, size = 0;  // size: its tokens
+    size_t next = 0;         // its visits before this one have ended
+    bool on_cards = false;   // this one has begun
+    bool ready = false;      // its rows are there: the first may begin
+    bool through() const { return next >= visits->size(); }
+};
+// Which of the pieces, the oldest first, a free stage takes; -1: none now. The oldest that needs it, and so one that has begun before a new one. Two pieces of a lane
+// keep their order at every visit, as the rows of the later one go into the lane's rings behind the other's. A new one begins beside others as long as it and all before
+// it that are not through have no more tokens than `together`, so that none goes before one that waits for room; 0: when all before it are through.
+inline int next_visit(const std::vector<InLine>& line, int stage, int together) {
+    int on_way = 0;   // tokens of those before this one that are not through
+    for (size_t i = 0; i < line.size(); ++i) {
+        const auto& p = line[i];
+        if (p.through()) continue;
+        const bool room = p.next || p.on_cards || !on_way || on_way + p.size <= together;
+        on_way += p.size;
+        if (!room || p.on_cards || (*p.visits)[p.next].stage != stage || (!p.next && !p.ready)) continue;
+        bool waits = false;
+        for (size_t k = 0; k < i; ++k) waits = waits || (line[k].lane == p.lane && line[k].next <= p.next);
+        if (!waits) return int(i);
+    }
+    return -1;
+}
+
+class VisitLine {
+public:
+    struct Piece {
+        int lane = 0, size = 1;                          // its tokens
+        std::vector<Visit> visits;
+        std::vector<std::function<void()>> rows;         // its rows in the host's tables, a step at a time, in order, on a thread of the line's
+        size_t before = 1;                               // so many of the steps before its first visit begins
+        std::function<void(long id, size_t n)> visit;    // its n-th visit, on that stage's thread. The stage is free again when it returns
+    };
+
+    // most: pieces on their way at once, from post() to collect(); together: next_visit's
+    VisitLine(int stages, size_t most, int together) : most_(most), together_(together) {
+        threads_.push_back(std::thread([this] { guarded([this] { look_up(); }); }));
+        for (int s = 0; s < stages; ++s) threads_.push_back(std::thread([this, s] { guarded([this, s] { visits(s); }); }));
+    }
+    ~VisitLine() {   // (what has begun ends first)
+        {
+            std::lock_guard<std::mutex> l(m_);
+            stop_ = true;
+        }
+        cv_.notify_all();
+        for (auto& t : threads_) t.join();
+    }
+    VisitLine(const VisitLine&) = delete;
+    VisitLine& operator=(const VisitLine&) = delete;
+
+    // All below on the thread of whoever has the line. What failed on one of its own is thrown by the next of these calls, and the line is of no more use.
+    long post(Piece p) {
+        std::unique_lock<std::mutex> l(m_);
+        check();
+        if (p.visits.empty() || !p.visit || p.size < 1) throw std::logic_error("ds41 read line: a piece without a visit, or of no tokens");
+        if (line_.size() >= most_) throw std::logic_error("ds41 read line: more than " + std::to_string(most_) + " prompts on their way");
+        auto o = std::make_shared<One>();
+        o->piece = std::move(p), o->id = ++ids_;
+        o->at.visits = &o->piece.visits, o->at.lane = o->piece.lane, o->at.size = o->piece.size, o->at.ready = !o->piece.before;
+        line_.push_back(o);
+        l.unlock();
+        cv_.notify_all();
+        return ids_;
+    }
+    // A piece that has not begun leaves the line as if it had never been there; false: it has begun, and goes on.
+    bool drop(long id) {
+        std::unique_lock<std::mutex> l(m_);
+        check();
+        const auto o = find(id);
+        if (o->at.next || o->at.on_cards) return false;
+        o->dropped = true;
+        cv_.wait(l, [&] { return failed_ || !o->looking; });   // (its rows go where the next one's will)
+        check();
+        line_.erase(std::find(line_.begin(), line_.end(), o));
+        return true;
+    }
+    bool begun(long id) const {
+        std::lock_guard<std::mutex> l(m_);
+        check();
+        const auto o = find(id);
+        return o->at.on_cards || o->at.next;
+    }
+    bool through(long id) const {
+        std::lock_guard<std::mutex> l(m_);
+        check();
+        return find(id)->at.through();
+    }
+    // It is through, and its place is somebody else's.
+    void collect(long id) {
+        std::unique_lock<std::mutex> l(m_);
+        check();
+        const auto o = find(id);
+        if (!o->at.through()) throw std::logic_error("ds41 read line: prompt " + std::to_string(id) + " is still on its way");
+        line_.erase(std::find(line_.begin(), line_.end(), o));
+        l.unlock();
+        cv_.notify_all();
+    }
+    size_t size() const {
+        std::lock_guard<std::mutex> l(m_);
+        return line_.size();
+    }
+    // How often something was new: a visit has begun or ended, or poke(). Whoever wants to wait for the next asks first, looks at how things stand, and then waits
+    // behind that number: nothing gets lost in between.
+    uint64_t news() const {
+        std::lock_guard<std::mutex> l(m_);
+        check();
+        return news_;
+    }
+    void wait(uint64_t seen, double ms) {
+        std::unique_lock<std::mutex> l(m_);
+        told_.wait_for(l, std::chrono::duration<double, std::milli>(std::clamp(ms, 0., 1000.)), [&] { return failed_ || news_ != seen; });
+        check();
+    }
+    void poke() {   // from any thread: there is something else to look at
+        {
+            std::lock_guard<std::mutex> l(m_);
+            ++news_;
+        }
+        told_.notify_all();
+    }
+
+    // Within a visit: until so many steps of the piece's rows have been made.
+    void rows_there(long id, size_t steps) {
+        std::unique_lock<std::mutex> l(m_);
+        const auto o = find(id);
+        cv_.wait(l, [&] { return failed_ || o->steps >= steps; });
+        if (failed_) throw std::runtime_error("ds41 read line: another thread failed");
+    }
+
+private:
+    struct One {
+        Piece piece;
+        long id = 0;
+        InLine at;
+        size_t steps = 0;       // of its rows
+        bool looking = false, dropped = false;
+    };
+    using Ref = std::shared_ptr<One>;
+
+    void check() const { if (failed_) std::rethrow_exception(failed_); }
+    Ref find(long id) const {
+        for (const auto& o : line_)
+            if (o->id == id) return o;
+        throw std::logic_error("ds41 read line: no prompt " + std::to_string(id));
+    }
+    template <class F> void guarded(F f) {
+        try {
+            f();
+        } catch (...) {
+            {
+                std::lock_guard<std::mutex> l(m_);
+                if (!failed_) failed_ = std::current_exception();
+            }
+            cv_.notify_all(), told_.notify_all();
+        }
+    }
+    void look_up() {
+        std::unique_lock<std::mutex> l(m_);
+        for (;;) {
+            Ref o;
+            cv_.wait(l, [&] {
+                for (const auto& x : line_)
+                    if (!o && !x->dropped && x->steps < x->piece.rows.size()) o = x;
+                return stop_ || failed_ || o;
+            });
+            // (where the line ends, a visit that has begun may still wait for its rows)
+            if (failed_ || (stop_ && (!o || !(o->at.on_cards || o->at.next)))) return;
+            o->looking = true;
+            l.unlock();
+            o->piece.rows[o->steps]();
+            l.lock();
+            o->looking = false;
+            if (++o->steps >= o->piece.before) o->at.ready = true;
+            cv_.notify_all();
+        }
+    }
+    void visits(int stage) {
+        std::unique_lock<std::mutex> l(m_);
+        for (;;) {
+            Ref o;
+            cv_.wait(l, [&] {
+                std::vector<InLine> all;
+                std::vector<Ref> who;
+                for (const auto& x : line_)
+                    if (!x->dropped) all.push_back(x->at), who.push_back(x);
+                const int i = next_visit(all, stage, together_);
+                o = i < 0 ? nullptr : who[size_t(i)];
+                return stop_ || failed_ || o;
+            });
+            if (stop_ || failed_) return;
+            o->at.on_cards = true, ++news_;
+            const size_t n = o->at.next;
+            l.unlock();
+            told_.notify_all();
+            o->piece.visit(o->id, n);
+            l.lock();
+            o->at.on_cards = false, ++o->at.next, ++news_;
+            cv_.notify_all(), told_.notify_all();
+        }
+    }
+
+    const size_t most_;
+    const int together_;
+    mutable std::mutex m_;
+    std::condition_variable cv_, told_;   // for the line's own threads and whoever waits on them; for whoever has the line
+    std::deque<Ref> line_;                // the oldest first
+    long ids_ = 0;
+    uint64_t news_ = 0;
+    bool stop_ = false;
+    std::exception_ptr failed_;
+    std::vector<std::thread> threads_;
+};
+
+}  // namespace fnx::ds41

@@ -1890,6 +1890,95 @@ static int turns_run(fnx::Model& m, const std::string& run) {
 }
 #endif
 
+#if FNX_DS41
+// "line=PROMPT.bin,PROMPT.bin[,PROMPT.bin...]", a lane each (FNX_DS41_READ_LINE has to be on): the last tokens of every prompt, 2,048, 1,000, 500, 200 and 20 in turn, read
+// one after another as ever, then in line one behind the other, and in line while one more lane goes on writing. (20 are too few for the line: they are read in windows,
+// between the others' layers.) What each way leaves in the lanes, bit for bit on every card, and the first word behind it. The experts stay where they are.
+static bool line_run(fnx::Model& m, const std::string& run) {
+    using Clock = std::chrono::steady_clock;
+    const auto since = [](Clock::time_point t) { return std::chrono::duration<double, std::milli>(Clock::now() - t).count(); };
+    const auto prompts = lane_prompts(run.substr(5));
+    const int nl = (int) prompts.size(), room = 2048;
+    fnx::Engine e(m, lane_context(prompts, room), nl + 1);
+    if (!e.read_line().how) throw std::runtime_error("FNX_DS41_READ_LINE=1 or 2");
+    while (e.lanes() < nl + 1) e.add_lane();
+    std::vector<std::vector<int>> tail;
+    std::vector<int> last;
+    std::vector<std::shared_ptr<fnx::Engine::SeqState>> held;
+    for (int r = 0; r < nl; ++r) {
+        const auto& p = prompts[(size_t) r];
+        const int sizes[] = {2048, 1000, 500, 200, 20}, n = std::min({sizes[r % 5], e.line_most(), (int) p.size() - 2});
+        e.use_lane(r), e.reset();
+        e.prefill(std::vector<int>(p.begin(), p.end() - n - 1));
+        tail.emplace_back(p.end() - n - 1, p.end() - 1), last.push_back(p.back());
+    }
+    int said = prompts[0][1], windows = 0;
+    const auto write = [&] {   // the lane that goes on, a word a window
+        if (e.lane_pos(nl) + 1 < room) said = e.step({nl}, {said})[0], ++windows;
+    };
+    e.use_lane(nl), e.reset();
+    e.prefill(std::vector<int>(prompts[0].begin(), prompts[0].begin() + std::min<long>(300, (long) prompts[0].size() - 1)));
+    struct Loose {
+        fnx::Engine& e;
+        ~Loose() { e.hold_experts(false); }
+    } loose{e};
+    e.hold_experts(true);
+    for (int i = 0; i < 16; ++i) write();   // (the swaps under way end in these)
+    for (int r = 0; r < nl; ++r) e.use_lane(r), held.push_back(e.save_state(true));
+    struct Left {
+        uint64_t bits;
+        int word;
+        bool operator==(const Left& o) const { return bits == o.bits && word == o.word; }
+    };
+    const auto left = [&](int r) {
+        const auto bits = e.lane_bits();
+        return Left{bits, e.step({r}, {last[(size_t) r]})[0]};
+    };
+    const auto anew = [&] { for (int r = 0; r < nl; ++r) e.use_lane(r), e.load_state(*held[(size_t) r]); };
+    std::vector<Left> want;
+    auto t0 = Clock::now();
+    double ms = 0;
+    for (int r = 0; r < nl; ++r) {
+        e.use_lane(r), t0 = Clock::now();
+        e.prefill(tail[(size_t) r]);
+        ms += since(t0), want.push_back(left(r));
+    }
+    std::printf("lanes_decode %s: %d prompts one after another, %.0f ms\n", run.c_str(), nl, ms);
+    bool same = true;
+    for (const bool writes : {false, true}) {
+        anew();
+        std::vector<Left> got((size_t) nl);
+        std::deque<std::pair<int, long>> line;
+        int next = 0, both = 0;
+        double wrote = 0, longest = 0;
+        windows = 0, t0 = Clock::now();
+        while (next < nl || !line.empty()) {
+            const auto seen = e.line_news();
+            if (!line.empty() && e.line_through(line.front().second)) {
+                const auto [r, id] = line.front();
+                line.pop_front();
+                e.line_book(id), got[(size_t) r] = left(r);
+            } else if (next < nl && line.size() < 2 && (line.empty() || e.line_begun(line.back().second))) {
+                e.use_lane(next);
+                if ((int) tail[(size_t) next].size() < e.line_least()) e.prefill(tail[(size_t) next]), got[(size_t) next] = left(next), both += !line.empty();
+                else line.push_back({next, e.line_post(tail[(size_t) next])}), both += line.size() == 2;
+                ++next;
+            } else if (writes) write(), longest = std::max(longest, since(t0) - wrote), wrote = since(t0);
+            else e.line_wait(seen, 1000);
+        }
+        ms = since(t0);
+        std::string other;
+        for (int r = 0; r < nl; ++r)
+            if (!(got[(size_t) r] == want[(size_t) r])) other += " lane " + std::to_string(r) + " (" + std::to_string(tail[(size_t) r].size()) + " tokens" + (got[(size_t) r].bits == want[(size_t) r].bits ? ", the word)" : ")");
+        same = same && other.empty();
+        std::printf("lanes_decode %s: in line%s, %d of them behind another: %.0f ms with their first words, %d windows beside them, the longest %.0f ms; %s%s\n", run.c_str(), writes ? " while one writes" : "", both, ms, windows,
+                    longest, other.empty() ? "the same bits and first words" : "FAILED: not the same:", other.c_str());
+        std::fflush(stdout);
+    }
+    return same;
+}
+#endif
+
 static int lanes_decode(fnx::Model& m, const fnx::Mtp* mtp, int n, const std::vector<std::string>& runs, bool require_block) {
     const int K = (int) fnx::env_int("FNX_BDECODE_K", require_block ? 5 : 3);
     const int LK = (int) fnx::env_int("FNX_BDECODE_LK", 15);
@@ -1994,6 +2083,16 @@ static int lanes_decode(fnx::Model& m, const fnx::Mtp* mtp, int n, const std::ve
         }
 #endif
 #if FNX_DS41
+        if (run.rfind("line=", 0) == 0) {
+            try {   // (as above)
+                if (!line_run(m, run)) failed = true;
+            } catch (const std::exception& ex) {
+                std::printf("lanes_decode %s FAILED: %s\n", run.c_str(), ex.what());
+                std::fflush(stdout);
+                failed = true;
+            }
+            continue;
+        }
         if (run.rfind("turns=", 0) == 0) {
             try {   // (as above)
                 if (const int rc = turns_run(m, run)) return rc;

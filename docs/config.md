@@ -18,6 +18,8 @@ lands off by default until the GPU checks pass ([docs/verification.md](verificat
 | `serve/sfnx-6card.json` | six cards as two processes (`stage`, below): layers 0 to 35 on `"gpu": [0, 1, 2, 3]` (`make FNX_MODEL=fnx FNX_NCARD=4 bin/sfnx`), the rest, the head and the draft layer on 4 and 5 (`make FNX_MODEL=fnx FNX_NCARD=2 bin/sfnx_stage`, copied to `bin/sfnx_stage_f2`); no vision, a 24 GiB conversation cache, port 8095. For 2 x 32 + 2 x 16 GB V100s and 2 x 16 GB ones on the other socket (`stage.cpus` is its cores), measured with [bench/six](../bench/six/README.md) |
 | `serve/sfnx-8card.json` | eight cards as two equal stages of four, a socket each: layers 0 to 25 on cards 0 to 3, the rest, the head and the draft layer on 4 to 7 (`make FNX_MODEL=fnx FNX_NCARD=4 bin/sfnx bin/sfnx_stage`, the second copied to `bin/sfnx_stage_f4`) and `FNX_DRAFT_LANES=1`, else as the six cards'. For 2 x 32 + 2 x 16 GB V100s on both sockets; not run yet (its last stage's program has, on six cards) |
 | `serve/sfnx-27b.json` | Qwen3.8-27B (dense) Q8_0, for an engine built with `make FNX_MODEL=27b` ([Model](#model)): 262,144 context, 6 lanes, f16 K/V, its own draft layer (`--mtp nextn`), `--spec 4`, vision on card 2 with 2.5 GiB a card kept from the K/V pool for it (`FNX_KV_RESERVE_MIB`), port 8096. `models` must point at the folder holding `Q8_0/Qwen3.8-27B-Q8_0.gguf` and its `mmproj-F16.gguf` |
+| `serve/sfnx-ds41.json` | the same model on six cards (`FNX_NCARD=6`): layers 0 to 26 on cards 0 to 3, the rest on 4 and 5, the drafter on card 0 |
+| `serve/sfnx-ds41-8card.json` | DeepSeek V4.1 Flash 1214 (UD-Q4_K_XL) on eight cards, for an engine built with `make FNX_MODEL=ds41 FNX_NCARD=8`: two stages of four, layers 0 to 19 and 20 to 39, a socket each, the drafter on the second stage's first card; 262,144 context, 6 lanes, a 6 GiB conversation cache, port 8097. For 2 x 32 + 2 x 16 GB V100s on both sockets, the 32 GB cards first in each half of `"gpu"` (the numbers are PCI order, so with the box's cards 6 and 7 come before 4 and 5). A prompt of 256 tokens or more shares the cards with whoever writes (`FNX_DS41_BULK_BESIDE_FROM`) |
 | `serve/sfnx.service.in` | the systemd unit's template: `make install` fills in the checkout (`@ROOT@`), the config (`@CONFIG@`: `serve/sfnx.json`, or `make install CONFIG=path`) and whoever runs it (`@USER@`, `@GROUP@`) and writes `/etc/systemd/system/sfnx.service`. It overrides the config's port with `--port 8080` |
 | `serve/run.sh [CONFIG]` | the same as a transient unit on the config's own port (8095 for `sfnx.json`), with `LimitMEMLOCK` raised |
 
@@ -41,11 +43,16 @@ Engine arguments in the JSON: `--native` (the model's first shard), `--mtp` (the
 (lanes), `--conversation-cache-mib`, `--vision`.
 
 The front end reads these keys and stops at start on any other, naming it: `exe`, `args`, `cwd`, `env`, `lib_dirs`,
-`log`, `gpu` (the cards, as `CUDA_VISIBLE_DEVICES`), `parallel`, `engine_silence_s`, `vision`, `stage`, `tokenizer`,
+`log`, `gpu` (the cards, as `CUDA_VISIBLE_DEVICES`), `parallel`, `engine_silence_s`, `vision`, `stage`, `tokenizer`, `kept_texts`,
 `model_name`, `host`, `port`, `api_key`, `allowed_hosts`, `api_monitor`, `sampling`, `reasoning_effort`,
 `reasoning_budget_tokens`, `reasoning_close_retry`, `answer_room`, `fit_max_tokens`, `repeat_stop_tokens`,
-`anthropic_thinking`, `keep_past_reasoning`, `giveway_new_tokens`, `giveway_times`, `capture`. The `vision` section takes `exe`, `cpu_exe`, `mmproj`, `model`, `gpu`, `threads`, `max_tokens`,
+`anthropic_thinking`, `keep_past_reasoning`, `giveway_new_tokens`, `giveway_times`, `giveway_patience_s`, `reads_in_order`, `capture`. The `vision` section takes `exe`, `cpu_exe`, `mmproj`, `model`, `gpu`, `threads`, `max_tokens`,
 `min_tokens`, `cuda_device`, and needs `--vision` in `args`. Unknown `sampling` keys stop the start too.
+
+`kept_texts: N` (default 4; `FNX_KEPT_TEXTS` in the environment where the config has no such key): how many conversations' prompts the front end keeps as text and tokens. A returning conversation that is among them has only its new turn written and
+tokenized, any other all of it again. With more agents than that taking turns it is always the one that comes back which has just been dropped: of the recorded turns of five agents one in
+eight, of six one in three. Twice the slots is a good number. With six conversations of 133,000 tokens on the server's own CPUs, preparing a turn takes 31 ms and not 196 (19 in 20) with 12 kept,
+and 7 MiB more for all of them.
 
 `giveway_new_tokens: true` (default off): a long prompt read gives way to a waiting request (#656) by the tokens each
 would read, not their prompts' lengths: the waiter's prompt less the longest start of it the engine holds (a
@@ -58,6 +65,21 @@ and waits out any shorter cold read.
 
 `giveway_times: N` (default 2): how often one read gives way. Beside a read of a minute, agents ask for dozens of short turns, and from the third on
 they waited for its end. A request that has seen about eight others go first since it began to wait is the next one, so a long read among short ones comes to its end.
+
+`reads_in_order: true` (default off; `FNX_READS_IN_ORDER=1` in the environment where the config has no such key): requests that wait to be read get their turn in the order they came. Without it whoever wakes first has it, which is close to chance,
+for everybody who waits lines up anew every half second. The rules above come first: a read that gave way lets somebody else go before it, and lines up at the end. One whose
+client takes nothing any more is passed over after two seconds, and keeps its place for when it goes on.
+Beside a long read, with two streams that write and three conversations of short turns (DeepSeek, eight V100s), 19 in 20 first words came within 2.5 s and not 5.8, the mean was
+1.8 s and not 2.5, and the long read took 6% longer, for more of the short ones got in.
+
+`giveway_patience_s: N` (default 0: never; with `giveway_new_tokens`): a read that has stood in line for N seconds in all gives way no more, if it had at most 20,000
+tokens to read at first and has at most 8,192 left. Without it several short reads can go first between any two pieces of a middling one. A longer read gives way to its
+end as before, for whoever comes during its rest would wait for all of that. Replayed for DeepSeek on eight V100s, with the pauses of six recorded agents and read sizes
+from production, 5 seconds bring reads of 2,048 to 20,000 tokens from 12.9 to 11.8 s in the mean and 19 in 20 of them from 33 to 26 s; the short ones wait 0.1 s longer.
+With two or three agents it changes nothing.
+
+With `FNX_READ_KEEPS_TURN=1` (and with `FNX_DS41_READ_LINE`) a DeepSeek read that has only its last few tokens to go keeps its turn, whatever the settings here say: all it
+still waits for is its first token.
 
 A read that gave way leaves its part in its lane, and nobody else's prompt is read there until it is back, or has gone. Only when the K/V pool runs short is such a
 lane parked like any idle one: the part then comes back from the conversation cache. With the cache off (`--conversation-cache-mib 0`) the read begins anew.
@@ -388,9 +410,11 @@ The ones that change results or are worth knowing. The rest are kernel-level tun
 | `FNX_PAR_LAUNCH=0` or `1` | batched windows (`step`, `verify_rows`: two lanes or more) upload, launch and download on every card at once (1), as one request's windows always do, the graph captured before the uploads when its layout has none; or one card after another (0, the default), which started the last card ~2.3 ms after the first on three cards while the rest waited at their first ring sum. The same graphs and inputs: byte for byte the same windows. Measured (code1, every lane decoding): +2.3, +4.5 and +2.4% at 2, 4 and 6 lanes on four V100s (2x32 + 2x16 GB, PCIe gen3); within run-to-run noise on two V100-PCIE-32GB, where one card follows another by less |
 | `FNX_PAR_CAPTURE=0` or `1` | a window's graph captured on every card at once, a thread a card (1), or one card after another (0, the default). A window whose size, lanes or rows a lane have no graph held waits for its capture, ~10 ms on four V100s; six lanes with drafts capture one every few windows (4 + 2 V100s: 419 → 446 tok/s, two and four lanes within 4% either way). The same graphs either way. Flash-Next's engine only |
 | `FNX_DRAFT_LANES=1` | after a batched window its lanes draft together: one draft-layer call for every lane's first draft, one for every lane's second, and so on, in place of a lane's calls one after another (0, the default). The same drafts; a chain's draft then costs its share of a call, and the row plan prices it so. Flash-Next's engine only; set on the process the server drives |
+| `FNX_DONE_EARLY=1` | (default 0) with two groups of streams, a stream's end is reported once its own last window has settled, and not after the other group's as well: 18 ms sooner in the median on eight V100s with DeepSeek. The slot is taken back as before |
 | `FNX_PF_PASS=N` | chunks of 1,024 rows through each layer before the next: default 4 with an expert cache, 2 without, at most 8 |
 | `FNX_PF_STAGE_MIB=N` | each of the two VRAM stages that hold a layer's experts not in a slot while the layer before computes (default 384) |
 | `FNX_PF_STAGE_ROWS=N` | reads shorter than this take the experts in place instead of staging them (default 2,048). The last of two processes goes by each pass's rows and not the whole prompt's; it matters only with experts of its own in RAM |
+| `FNX_JOIN_AT_ONCE=MS` | (default 0: off) behind a read's last piece the others get no window of their own any more, and the read's first token is next, unless they have had no window for so many milliseconds. That window and the wait until nothing is on its way took DeepSeek on eight V100s 53 ms with one other writing and 83 to 116 with two to four. With DeepSeek the new stream is one row of the others' next window then, and has no window of its own. Its first token comes by the slot, as with `FNX_DS41_DRAFT_FIRST=1`, which goes before this one |
 | `FNX_READ_DECODE_SHARE=S` | 0 to 0.5 (default 0): while a long prompt is read, the lanes that decode get about this share of the time: windows after each prompt pass (`FNX_PF_PASS` chunks) but the last, at least one; the read takes longer by about as much. After the last pass, and with 0 after every pass, one window a chunk |
 | `FNX_READ_TAIL=N` | (not DeepSeek; with `FNX_PROMPT_CHECKPOINT=1` the tail is read all the same, for the state behind it, where the request uses the conversation cache: one is set, and the request does not say `strata_checkpoint: false`) the last N tokens of a prompt at most (0 to 15; default 0) go in its first window, before its last token, when they would be a prompt pass of their own: a chat turn's end past the checkpoint at its last message (the assistant's opening, 3 to 9 tokens) |
 
@@ -553,7 +577,7 @@ DeepSeek's speed settings, what they need and what they measured: [ds41-speed.md
 the requests to the CPU `_REQUEST_LOG=FILE`, and the lab's: `FNX_BDECODE_LEAVE_MIB=N`, a run on cards with N MiB left; `FNX_BDECODE_TIMES=1`, every window's rows and
 time (`serve/ds41/row_prices.py`); `FNX_BDECODE_BITS=1`, a number for all that a lane's prompt left on the cards: equal numbers are equal bits
 (`serve/ds41/same_tokens.py`).
-For an agent's turns: `_BULK_QUICK`, `_BULK_CPU_US`, `_BULK_COPY_US`, `_BULK_FETCH`, `_PROMPT_KEPT`, `_DRAFT_FIRST`; `_BULK_PICKS` writes a read's picks to a file. And for
+For an agent's turns: `_BULK_QUICK`, `_BULK_CPU_US`, `_BULK_COPY_US`, `_BULK_FETCH`, `_READ_LINE` (`_ROWS`, `_STAND_MS`; `_IN_TURN`, for measuring), `_PROMPT_KEPT`, `_DRAFT_FIRST`; `_BULK_PICKS` writes a read's picks to a file. And for
 any model `FNX_PROMPT_CHECKPOINT=1`, with which the log says for every prompt how much of it the conversation cache held (`FNX_CACHE_TRACE=1`: that alone),
 and `FNX_SHARED_CHECKPOINT=1` (`docs/ds41-speed.md`).
 

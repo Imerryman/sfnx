@@ -19,11 +19,12 @@ from unittest import mock
 
 from front.frontend import ChatTemplate
 from front.server import (PARALLEL_MAX, ByteTokenizer, ConvCacheLog, Service, StrataEngine, engine_args, ids_text,
-                          parallel_args, serve)
+                          main, parallel_args, serve)
 
 # The fake engine: one token every STEP seconds per active slot (a "window" serves every active slot at once);
 # GEN (solo) streams T lines; BGEN reads the prompt (one T line, DONE), answers BADM and continues in the slot. With --joined the
-# admission brings no token: the first one comes with the slot's others (FNX_DS41_DRAFT_FIRST).
+# admission brings no token: the first one comes with the slot's others (FNX_DS41_DRAFT_FIRST). With --early the answer comes as the
+# read begins and its first token when it is through, two of them on their way at most (FNX_DS41_READ_LINE).
 # Every reply is the bytes of "ok, done." then <|im_end|> (ByteTokenizer: 257).
 FAKE_BATCH = r'''import queue, sys, threading, time
 args = sys.argv[1:]
@@ -31,6 +32,8 @@ slots = int(args[args.index("--batch") + 1]) if "--batch" in args else 0
 fit = int(args[args.index("--fit") + 1]) if "--fit" in args else slots
 fail = "--fail-window" in args          # #997: the first window over two slots fails
 joined = "--joined" in args
+early = "--early" in args
+coming = []          # --early: [when it is through, slot, tokens, max_new], the oldest first
 
 STEP = 0.02
 CH = 32
@@ -82,7 +85,7 @@ def window():        # one batch window: every active slot one token
         if t == 257 or produced >= max_new:
             fin = 'stop' if t == 257 else 'cancel' if b in stopped else 'length'
             stopped.discard(b)
-            print(f"BDONE {b} {produced} {fin} 1.0 0 0 {produced}", flush=True)
+            print(f"BDONE {b} {produced} {fin} 1.0 0 0 {produced}" + (" 480.5" if early else ""), flush=True)
             if "--log-done" in args:
                 log.write(f"BDONE {b} {produced}\n"); log.flush()
             del active[b]
@@ -104,8 +107,19 @@ def hush(at):                 # --hush read|window: silent there once in all its
         open(opt("--mark", ""), "w").close()
         time.sleep(1e6)
 while True:
+    while coming and coming[0][0] <= time.time():
+        _, b, toks, most = coming.pop(0)
+        if b in stopped:
+            stopped.discard(b)
+            print(f"BDONE {b} 0 cancel 1.0 0 0 0 480.5", flush=True)
+        else:
+            active[b] = [toks, most, 0]
+    if len(coming) >= 2:                      # (no room for a third: its line stays where it is)
+        time.sleep(STEP / 4)
+        window()
+        continue
     try:
-        line = lines.get(timeout=STEP if active else None)
+        line = lines.get(timeout=STEP if active or coming else None)
     except queue.Empty:
         line = ""
     if line is None or line == "QUIT":
@@ -116,6 +130,8 @@ while True:
         b = int(line.split()[1])
         if b in active:
             active[b][1] = 0
+            stopped.add(b)
+        elif any(c[1] == b for c in coming):
             stopped.add(b)
         continue
     if line.startswith("BGONE "):             # whoever a lane waits for is not coming
@@ -145,6 +161,13 @@ while True:
             print(f"conversation cache: evicted {int(pbx[ev + 6:ev + 11])} tokens", file=sys.stderr, flush=True)
         toks = reply(ids)
         stop.clear()
+        if early and slot is not None:
+            if log:
+                log.write(f"EARLY {slot} {len(coming)}\n"); log.flush()
+            coming.append([max(time.time(), coming[-1][0] if coming else 0) + PACE * (len(ids) // CH + 1), slot, toks, max_new])
+            print(f"DONE 0 {len(ids)} 0.0 0.0 length 0 0 {reused(ids)}", flush=True)
+            print(f"BADM {slot} 1", flush=True)
+            continue
         # the prompt read: CH tokens a chunk, a PP line each; a BYIELD <s> gives way at a chunk boundary
         given, at = None, HELD
         part = kept.pop(slot, None)
@@ -233,6 +256,26 @@ class ParallelArgs(unittest.TestCase):
             self.assertIn(f"1..{PARALLEL_MAX}", str(cm.exception))
         with self.assertRaises(SystemExit):                     # the args' own --batch beside it: which one?
             parallel_args({"parallel": 2}, ["--batch", "3"])
+
+
+class GiveWayPatience(unittest.TestCase):
+    def test_the_configs_key(self):
+        """main() with a run config, up to the service it starts to serve (mock engine)."""
+        class Started(Exception):
+            pass
+
+        def start(**cfg):
+            with tempfile.TemporaryDirectory() as d, mock.patch.object(StrataEngine, "giveway_patience", 0), \
+                    mock.patch("front.server.serve", side_effect=Started), mock.patch("front.server.lifeline.install_stop_handlers"):
+                path = Path(d) / "run.json"
+                path.write_text(json.dumps(cfg))
+                with self.assertRaises(Started):
+                    main(["--engine", "mock", "--config", str(path), "--port", "0"])
+                return StrataEngine.giveway_patience
+        self.assertEqual([start(), start(giveway_patience_s=0), start(giveway_patience_s=5), start(giveway_patience_s=2.5)], [0, 0, 5, 2.5])
+        for bad in ("5", -1, True, None, float("nan"), float("inf")):
+            with self.subTest(bad=bad), self.assertRaisesRegex(SystemExit, "giveway_patience_s"):
+                start(giveway_patience_s=bad)
 
 
 class PickSlot(unittest.TestCase):
@@ -366,6 +409,19 @@ class PickSlot(unittest.TestCase):
         self.assertFalse(e._shorter_waiting(5_000, me))
         self.assertTrue(e._shorter_waiting(5_000, object()))
 
+    def test_when_a_read_has_stood_in_line_for_long_enough(self):
+        e, cancel = self.engine(3), threading.Event()
+        e.giveway_new, e.giveway_patience = True, 5
+        soon, long = e.GIVEWAY_SOON, e.GIVEWAY_LONG
+        self.assertFalse(e._stood_enough(soon, long, cancel))      # it has not stood in line at all
+        for stood, togo, whole, enough in ((5.0, soon, long, True), (4.9, soon, long, False), (99.0, soon + 1, long, False), (99.0, soon, long + 1, False), (99.0, 1, 1, True)):
+            cancel._stood = stood
+            with self.subTest(stood=stood, togo=togo, whole=whole):
+                self.assertEqual(e._stood_enough(togo, whole, cancel), enough)
+        for off in (dict(giveway_patience=0), dict(giveway_new=False)):
+            with self.subTest(**off), mock.patch.multiple(e, **off):
+                self.assertFalse(e._stood_enough(1, 1, cancel))
+
     def test_give_way_counts_what_no_slot_holds(self):
         # the engine also keeps a conversation that ran on the solo path, or whose slot another request has taken since
         T = StrataEngine.TURN_ID
@@ -491,8 +547,9 @@ class PickSlot(unittest.TestCase):
         """The clock by hand, and every look: a read that gave way finds the other's last look old and begins to count. The other looks again, then the whole server
         stands still, and the read is the first to go on. It has not looked for as long itself: it counts from the beginning, and the other one gets the lines."""
         import front.server as server
-        for pause, looks in ((3.0, True), (0.0, False)):
+        for pause, looks, in_order in ((3.0, True, False), (0.0, False, False), (3.0, True, True), (0.0, False, True)):
             e = self.engine(2)
+            e.in_order = in_order
             e.slot_cv, e.waiting, e.wait_lens, e.ctl_epoch, e.BEAT_S = threading.Condition(), 0, [], 0, 0.0   # (a heartbeat a look)
             e.slot_cv.wait = lambda timeout=None: None
             e.gen, e.run, e.alive = 1, SimpleNamespace(ctl=threading.Lock(), gen=1), lambda: True
@@ -534,6 +591,16 @@ class PickSlot(unittest.TestCase):
         self.assertEqual(v[0]["state"], "decoding")
         self.assertEqual(v[0]["generated"], 4)
         self.assertEqual(v[1], {"slot": 1, "state": "idle", "held_tokens": 2})
+
+
+class InOrder:
+    """For a class of tests once more with reads_in_order on: the rules of who gives way to whom stay as they are."""
+
+    def setUp(self):
+        on = mock.patch.object(StrataEngine, "in_order", True)
+        on.start()
+        self.addCleanup(on.stop)
+        super().setUp()
 
 
 class FakeEngineCase(unittest.TestCase):

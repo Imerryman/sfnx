@@ -200,7 +200,59 @@ void Session::read(const std::vector<int>& prompt, GenStats& st, const std::func
     }
 }
 
+struct Session::Begun {
+    size_t at = 0, body = 0;   // what the lane holds of the prompt, and what it is to hold
+    Stops stops;
+    bool caching = false, near = false;   // near: a message begins so soon that no stop is made for it, and the state at `at` is kept in its place
+    std::chrono::steady_clock::time_point t0;
+    std::vector<int> prompt;   // (for one in line)
+    long id = 0;
+};
+
 void Session::read_prompt_(const std::vector<int>& prompt, GenStats& st, const std::function<void(int, int)>& progress, const ReadHints& hints) {
+    Begun b;
+    begin_(b, prompt, st, hints);
+    pieces_(b, prompt, st, progress, hints);
+    end_(b, prompt, st);
+}
+
+#if FNX_DS41
+long Session::line_begin(const std::vector<int>& prompt, GenStats& st, const ReadHints& hints, int most) {
+    try {
+        auto b = std::make_unique<Begun>();
+        begin_(*b, prompt, st, hints);
+        const size_t n = b->body - b->at;
+        if (b->stops.at.size() > 1 || e_.read_to() || n > (size_t) std::min(most, e_.line_most()) || !hints.images.empty() ||
+            std::any_of(prompt.begin() + (long) b->at, prompt.end(), [](int t) { return t >= Engine::IMAGE_TOK; }))
+            return ALONE;
+        if (n < (size_t) e_.line_least()) return IN_WINDOWS;
+        if (b->near) checkpoint(live_, st);
+        b->prompt = prompt;
+        b->id = e_.line_post(std::vector<int>(prompt.begin() + (long) b->at, prompt.begin() + (long) b->body));
+        line_ = std::move(b);
+        return line_->id;
+    } catch (...) {
+        evict(0);
+        throw;
+    }
+}
+void Session::line_end(GenStats& st) {
+    if (!line_) throw std::logic_error("session: nothing of this conversation is in line");
+    const auto b = std::move(line_);
+    e_.line_book(b->id);
+    end_(*b, b->prompt, st);
+}
+bool Session::line_drop() {
+    if (!line_) throw std::logic_error("session: nothing of this conversation is in line");
+    if (!e_.line_drop(line_->id)) return false;
+    line_.reset();
+    evict(0);
+    return true;
+}
+#endif
+
+// The lane gets what the prompt can start from, and the read its stops.
+void Session::begin_(Begun& b, const std::vector<int>& prompt, GenStats& st, const ReadHints& hints) {
     if (prompt.empty()) throw std::runtime_error("session: an empty prompt");
     e_.use_lane(lane_);
     if ((int) prompt.size() + 1 > e_.max_ctx()) throw Refused("session: the prompt does not fit the context");
@@ -335,10 +387,20 @@ void Session::read_prompt_(const std::vector<int>& prompt, GenStats& st, const s
             while (l != lane_ && c < h.size() && c < body && h[c] == prompt[c]) ++c;
             rules.shared.push_back(c);
         }
-    const auto [cps, root, shared] = read_stops(prompt, at, hints.keep, e_.read_to(), caching, rules);
+    b.stops = read_stops(prompt, at, hints.keep, e_.read_to(), caching, rules);
     if (in_bulk && caching && at && !e_.read_to() && !prompt_checkpoint)   // (no stop for a boundary that near: read_stops)
-        if (const size_t i = last_turn(prompt, turn_, at, body); i && i <= at + STOP_NEAR) checkpoint(live_, st);
-    size_t pos = at;
+        if (const size_t i = last_turn(prompt, turn_, at, body); i && i <= at + STOP_NEAR) b.near = true;
+    b.at = at, b.body = body, b.caching = caching, b.t0 = t0;
+}
+
+// From where the lane is to the prompt's end, stop by stop.
+void Session::pieces_(const Begun& b, const std::vector<int>& prompt, GenStats& st, const std::function<void(int, int)>& progress, const ReadHints& hints) {
+    const auto& [cps, root, shared] = b.stops;
+    const int n = (int) prompt.size();
+    const size_t body = b.body;
+    const bool caching = b.caching;
+    if (b.near) checkpoint(live_, st);
+    size_t pos = b.at;
     for (size_t end : cps) {
         if (end == body && end - pos <= (size_t) read_tail() && !(prompt_checkpoint && caching) &&   // (that one keeps the state behind all of the prompt)
             std::none_of(prompt.begin() + (long) pos, prompt.end(), [](int t) { return t >= Engine::IMAGE_TOK; }))
@@ -357,7 +419,7 @@ void Session::read_prompt_(const std::vector<int>& prompt, GenStats& st, const s
                 ~GoOn() { e.bulk_go_on = nullptr, e.bulk_beside = nullptr, e.bulk_most = 0; }
             } asked{e_};
             e_.bulk_go_on = hints.go_on;
-            if (int(body - at) >= hints.beside_from) e_.bulk_beside = hints.beside;
+            if (int(body - b.at) >= hints.beside_from) e_.bulk_beside = hints.beside;
             e_.bulk_most = hints.chunk_rows ? hints.chunk_rows() : 0;
             struct Told {
                 Engine& e;
@@ -413,12 +475,17 @@ void Session::read_prompt_(const std::vector<int>& prompt, GenStats& st, const s
         checkpoint(live_, st);
     }
     // (a read that was stopped on its way has left by a throw: what it left is no state to go on from)
+}
+
+void Session::end_(const Begun& b, const std::vector<int>& prompt, GenStats& st) {
+    const int n = (int) prompt.size();
+    const size_t body = b.body;
     // Nothing may have been read at all: the lane held the prompt, as a reply's end, and there is no checkpoint yet.
-    if (prompt_checkpoint && caching && (live_.ckpts.empty() || live_.ckpts.back()->tokens.size() != body)) checkpoint(live_, st);
+    if (prompt_checkpoint && b.caching && (live_.ckpts.empty() || live_.ckpts.back()->tokens.size() != body)) checkpoint(live_, st);
     live_.len = body;
     evict(0);
     prompt_ = prompt;
-    st.prompt_ms = ms_since(t0);
+    st.prompt_ms = ms_since(b.t0);
     if (st.matched > st.reused || prompt_checkpoint || env_flag("FNX_CACHE_TRACE"))
         std::fprintf(stderr, "conversation cache: lane %d prompt %d matched %d reused %d reread %d saved %d in %.2f ms restored in %.2f ms\n", lane_, n,
                      st.matched, st.reused, std::max(0, st.matched - st.reused), st.saved, st.save_ms, st.restore_ms);

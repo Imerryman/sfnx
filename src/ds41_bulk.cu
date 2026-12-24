@@ -13,6 +13,7 @@
 #include "ds41_crew.hpp"
 #include "ds41_tier.hpp"
 #include "ds41_tries.hpp"
+#include "ds41_visits.hpp"
 #include "engine_parts.hpp"
 #include "env.hpp"
 
@@ -990,6 +991,32 @@ struct BulkStage {
         mark("cpu");
     }
 
+    // A prompt in line (Bulk::Impl::visit): the read's own error word cleared behind the gate, as whoever records a window's graph has these streams to itself, and the
+    // chunk's last work on every card, with what the cards say went wrong by then.
+    bool in_line = false;
+    std::vector<cudaEvent_t> ends;
+    unsigned* end_err = nullptr;
+    void make_ends() {   // (on the engine's thread, as all that it owns)
+        if (!ends.empty()) return;
+        each([&](int, CardBuf&, BulkCard&) { ends.push_back(new_event(cudaEventDisableTiming | cudaEventBlockingSync)); });
+        end_err = halloc<unsigned>(size_t(G));
+    }
+    void clear_err() {
+        each([&](int, CardBuf&, BulkCard& w) { ck(cudaMemsetAsync(w.err, 0, 4, w.st), "ds41 bulk error word"); });
+    }
+    void mark_end() {
+        each([&](int c, CardBuf&, BulkCard& w) { copy(end_err + c, w.err, sizeof(unsigned), cudaMemcpyDeviceToHost, w.st), record(ends[size_t(c)], w.st); });
+    }
+    unsigned ended() {
+        unsigned err = 0;
+        for (int c = 0; c < G; ++c) {
+            ck(cudaSetDevice(b[size_t(c)]->dev), "ds41 bulk device");
+            wait_for(ends[size_t(c)], "ds41 bulk: a prompt's end on a stage");
+            err |= end_err[c];
+        }
+        return err;
+    }
+
     // ---- a chunk
     void run(const Hand& h, bool first_stage) {
         held = std::unique_lock<std::mutex>(*gate);
@@ -997,6 +1024,11 @@ struct BulkStage {
             std::unique_lock<std::mutex>& l;
             ~Leave() { if (l.owns_lock()) l.unlock(); }
         } leave{held};
+        if (in_line) clear_err();
+        layers_of(h, first_stage);
+        if (in_line) mark_end();   // (before the gate opens: a window's part behind it is not the prompt's to wait for)
+    }
+    void layers_of(const Hand& h, bool first_stage) {
         begin(chunk.kept(sp.lo));
         errand->watch_us = chunk.rows <= BULK_WATCHED ? 20000 : 100;   // (idle, it waits for the cards' part of a layer: the pool has nothing to do then)
         tally = {};
@@ -1163,6 +1195,20 @@ size_t bulk_bytes(const BulkOption& o, const CardPlan& c, const StagePlan& st, i
     return (carve(k, shape_of(o, c, st, context), nullptr) + 255) / 256 * 256 * size_t(bulk_at_once(o, st)) + 256;
 }
 
+// A prompt in line, from post() to collect()
+struct Flight {
+    Bulk::Prompt prompt;
+    std::vector<fnx::DsLane> lane[2];   // by stage and card, as post() found it: the stages' threads read nothing of the engine's that changes
+    BusyClock* clock = nullptr;
+    size_t hand = 0;
+    bool behind = false;     // another one was on its way when it came
+    std::vector<uint32_t> picks;
+    unsigned err = 0;
+    BusyLog::Stage busy[2];
+    std::string report[2];
+    std::chrono::steady_clock::time_point from, to;   // its first visit began, its last one was over
+};
+
 struct Bulk::Impl {
     Runtime& rt;
     std::vector<std::unique_ptr<BulkStage>> first;   // the first stage's chunks at once
@@ -1171,12 +1217,16 @@ struct Bulk::Impl {
     std::vector<uint32_t> picks;
     std::mutex gate[2];                              // by stage
     std::atomic<bool> reading{false};
+    std::map<long, std::shared_ptr<Flight>> flights;
+    std::chrono::steady_clock::time_point last;      // the last prompt in line was through
+    void visit(Flight& f, long id, size_t n);
     std::vector<BulkStage*> all() const {
         std::vector<BulkStage*> v;
         for (const auto& s : first) v.push_back(s.get());
         v.push_back(second.get());
         return v;
     }
+    std::unique_ptr<VisitLine> line;   // (the last one here: its threads end before anything they use)
 };
 const std::vector<uint32_t>& Bulk::picks() const { return impl_->picks; }
 const std::vector<uint32_t>& Bulk::first_picks() {
@@ -1223,8 +1273,112 @@ void Bulk::settings(const BulkOption& o) {
     for (auto* s : impl_->all()) s->set(o);
 }
 
+void Bulk::line(size_t most, int together) {
+    auto& I = *impl_;
+    I.line.reset(), I.flights.clear(), I.reading = false;
+    if (most > I.hand.size()) throw std::logic_error("ds41 bulk: a place in the host's memory for each prompt in line");
+    if (!most) return;
+    I.first[0]->make_ends(), I.second->make_ends();
+    I.line = std::make_unique<VisitLine>(2, most, together);
+}
+VisitLine& Bulk::in_line() const {
+    if (!impl_->line) throw std::logic_error("ds41 bulk: there is no line");
+    return *impl_->line;
+}
+long Bulk::post(const Prompt& p) {
+    auto& I = *impl_;
+    auto& line = in_line();
+    if (I.reading && I.flights.empty()) throw std::logic_error("ds41 bulk: a prompt in line while another one is read");
+    if (p.chunk.rows < 1 || p.chunk.behind || p.chunk.rows > I.first[0]->s.C) throw std::logic_error("ds41 bulk: a prompt in line is one chunk");
+    auto f = std::make_shared<Flight>();
+    f->prompt = p, f->clock = busy, f->behind = !I.flights.empty();
+    for (int s = 0; s < 2; ++s)
+        for (const auto* q : (s ? *I.second : *I.first[0]).b) f->lane[s].push_back(q->lanes.at(size_t(p.lane)).meta);
+    const auto taken = [&](size_t hand) { return std::any_of(I.flights.begin(), I.flights.end(), [&](const auto& x) { return x.second->hand == hand; }); };
+    while (taken(f->hand)) ++f->hand;   // (one that has been collected is through, and so are the cards with its place)
+    auto& h = I.hand.at(f->hand);
+    VisitLine::Piece piece;
+    piece.lane = p.lane, piece.size = p.chunk.rows;
+    piece.visits = {{0, I.first[0]->sp.lo, I.first[0]->sp.hi}, {1, I.second->sp.lo, I.second->sp.hi}};
+    piece.before = I.second->quick & 1 ? 1 : 1 + size_t(EG_LAYERS);
+    piece.rows.push_back([&h, f] { f->prompt.embed(h.emb); });
+    for (int e = 0; e < EG_LAYERS; ++e) piece.rows.push_back([&h, f, e] { f->prompt.engram(e, h.ple); });
+    piece.visit = [&I, f](long id, size_t n) { I.visit(*f, id, n); };
+    I.reading = true;   // (before the first visit can begin)
+    long id = 0;
+    try {
+        id = line.post(std::move(piece));
+    } catch (...) {
+        I.reading = !I.flights.empty();
+        throw;
+    }
+    I.flights[id] = std::move(f);
+    return id;
+}
+bool Bulk::drop(long id) {
+    auto& I = *impl_;
+    if (!in_line().drop(id)) return false;
+    I.flights.erase(id);
+    I.reading = !I.flights.empty();
+    return true;
+}
+// One visit, on its stage's thread. Over when the cards are through with it, not when they have it all: the next one finds them free, and whoever books the prompt
+// has nothing left to wait for.
+void Bulk::Impl::visit(Flight& f, long id, size_t n) {
+    using Clock = std::chrono::steady_clock;
+    auto& S = n ? *second : *first[0];
+    const auto begin = Clock::now();
+    if (!n) f.from = begin;
+    S.stamping = f.clock != nullptr, S.stamped.clear();
+    std::fill(S.all_picks.begin(), S.all_picks.end(), 0u);
+    for (size_t c = 0; c < S.k.size(); ++c) S.k[c].lane = f.lane[n].at(c);
+    S.chunk = f.prompt.chunk, S.first = f.prompt.pos0, S.lane = f.prompt.lane;
+    S.cpu_share = 1;   // whoever is on the other stage: else what the CPU computes of a prompt, and so its bits, would depend on its neighbours
+    S.seed = S.s.taps && rt.plan.draft.enabled() && S.chunk.kept(NL - 1) && S.chunk.seeds(true);
+    float* const ple = hand[f.hand].ple;
+    S.table_rows = [&](int table) -> const float* {
+        line->rows_there(id, size_t(table) + 2);
+        return ple;
+    };
+    struct Own {   // what only a prompt in line has set, whatever becomes of it
+        BulkStage& s;
+        ~Own() { s.in_line = false, s.table_rows = nullptr, s.heat = nullptr; }
+    } own{S};
+    S.in_line = true;
+    S.heat = f.prompt.heat.size() == S.all_picks.size() ? f.prompt.heat.data() : nullptr;   // (FNX_DS41_BULK_FETCH; never the last read's, whose counts are gone)
+    S.run(hand[f.hand], !n);
+    f.err |= S.ended();
+    f.to = Clock::now();
+    if (n) for (size_t i = 0; i < f.picks.size(); ++i) f.picks[i] += S.all_picks[i];
+    else f.picks = S.all_picks;
+    if (f.clock) S.stamps_to(f.busy[n], *f.clock, int(n));
+    if (S.timing) f.report[n] = S.report(std::chrono::duration<double, std::milli>(f.to - begin).count());
+}
+void Bulk::collect(long id) {
+    auto& I = *impl_;
+    in_line().collect(id);
+    const auto f = I.flights.at(id);
+    I.flights.erase(id);
+    I.reading = !I.flights.empty();
+    if (const char* e = window_error(f->err, false)) throw std::runtime_error(std::string("ds41 bulk: ") + e);
+    I.picks = f->picks;
+    if (busy)
+        for (int s = 0; s < 2; ++s) {
+            auto& to = busy->log.stage[s];
+            to.works.insert(to.works.end(), f->busy[s].works.begin(), f->busy[s].works.end()), to.reads.insert(to.reads.end(), f->busy[s].reads.begin(), f->busy[s].reads.end());
+        }
+    const auto since = [](auto from, auto to) { return std::chrono::duration<double, std::milli>(to - from).count(); };
+    const double ms = since(f->from, f->to), beside = f->behind ? std::max(0., since(f->from, I.last)) : 0;
+    I.last = f->to;
+    std::fprintf(stderr, "ds41 bulk: %d rows at %d in 1 chunks, %.0f ms, %.0f rows/s (in line%s, %.0f ms of it beside the last one)\n", f->prompt.chunk.rows, f->prompt.pos0, ms,
+                 f->prompt.chunk.rows / ms * 1e3, f->behind ? " behind another" : "", beside);
+    for (const auto& line : f->report)
+        if (!line.empty()) std::fprintf(stderr, "ds41 bulk chunk 0, %s\n", line.c_str());
+}
+
 int Bulk::read(const Read& r) {
     auto& I = *impl_;
+    if (!I.flights.empty()) throw std::logic_error("ds41 bulk: a read while prompts are in line");
     // (beside windows one chunk at a time: the other's boundaries would not keep out of theirs)
     const int n = int(r.chunks.size()), ways = r.beside ? 1 : int(I.first.size()), hands = int(I.hand.size());
     if (!n) return 0;
