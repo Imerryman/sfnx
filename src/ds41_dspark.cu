@@ -371,6 +371,102 @@ void dspark_attention(const DsparkW& w, int b, int L, const DsScratch& s, cudaSt
     // (WP11b, split by output group: the stage's ring sums y here)
 }
 
+// ---- by groups of heads
+namespace {
+// rows of `width` 16-byte words, whole words a thread and neighbours side by side: what goes to another card goes in full packets
+__global__ void k_ds_rows_over(uint4* to, int to_pitch, const uint4* from, int from_pitch, int width, int rows) {
+    for (int k = blockIdx.x * blockDim.x + threadIdx.x; k < width * rows; k += gridDim.x * blockDim.x) {
+        const int t = k / width, j = k % width;
+        to[(size_t) t * to_pitch + j] = from[(size_t) t * from_pitch + j];
+    }
+}
+void rows_over(void* to, size_t to_bytes, const void* from, size_t from_bytes, size_t bytes, int rows, cudaStream_t st) {
+    need(to && from && !((size_t) to % 16 || (size_t) from % 16 || to_bytes % 16 || from_bytes % 16 || bytes % 16) && bytes && rows >= 1, "rows to another card: whole 16 bytes");
+    const size_t words = bytes / 16 * (size_t) rows;
+    k_ds_rows_over<<<(int) std::min<size_t>(80, (words + 255) / 256), 256, 0, st>>>(static_cast<uint4*>(to), (int) (to_bytes / 16), static_cast<const uint4*>(from), (int) (from_bytes / 16), (int) (bytes / 16), rows);
+    ck("rows to another card");
+}
+// A block's ring rows max(0, p - 127) .. p + 5 of every lane into the same slots over there, and the rows' descriptors as k_ds_rows makes them, with that card's rings
+constexpr int WINDOW_WORDS = sizeof(ds41_attn::Window) / 16;
+static_assert(sizeof(ds41_attn::Window) % 16 == 0);
+__global__ void k_ds_rings_over(const DsReq* reqs, const Row* arow, int L, ds41_attn::Window* rings, Row* qrow_to, Row* arow_to) {
+    const int id = blockIdx.x * blockDim.x + threadIdx.x;
+    if (id < L * DS_BLOCK) {
+        const int l = id / DS_BLOCK, i = id % DS_BLOCK;
+        Row r{};
+        r.ring = rings + (size_t) l * DS_RING;
+        r.pos = reqs[l].pos + 1 + i;
+        qrow_to[id] = r;
+        r.pos = reqs[l].pos;
+        arow_to[id] = r;
+    }
+    for (int k = id; k < L * HELP_WINDOW * WINDOW_WORDS; k += gridDim.x * blockDim.x) {
+        const int row = k / WINDOW_WORDS, j = k % WINDOW_WORDS, l = row / HELP_WINDOW, at = reqs[l].pos - 127 + row % HELP_WINDOW;
+        if (at < 0) continue;
+        const int slot = at % DS_RING;
+        reinterpret_cast<uint4*>(rings + (size_t) l * DS_RING + slot)[j] = reinterpret_cast<const uint4*>(arow[l * DS_BLOCK].ring + slot)[j];
+    }
+}
+}  // namespace
+DsHeads dspark_heads_of(const DsparkW& w, int g0, int g1, const DsScratch& s) {
+    need(g0 >= 0 && g0 < g1 && g1 <= NGRP, "dspark_heads_of: groups");
+    DsHeads h;
+    h.g0 = g0, h.g1 = g1;
+    for (int b = 0; b < DS_BLOCKS; ++b) {
+        const auto& B = w.blk[b];
+        const size_t r = (size_t) g0 * GRP_H * HD, a = (size_t) g0 * OLR, K = NQH * HD / NGRP;
+        h.blk[b].q_b = {B.q_b.q + r * QLR, B.q_b.d + r * (QLR / 32)};
+        h.blk[b].o_a = {B.o_a.q + a * K, B.o_a.d + a * (K / 32)};
+        h.blk[b].sinks = B.sinks + g0 * GRP_H;
+    }
+    h.q = s.q, h.o = s.o, h.part = s.part, h.oq = s.oq, h.planes = s.planes, h.once = s.once;
+    return h;
+}
+void dspark_heads(const DsHeads& h, int b, int T, const void* qrq, const Row* qr, const Row* ar, float* z, int zs, cudaStream_t st) {
+    const int groups = h.g1 - h.g0, width = groups * GRP_H * HD;
+    need(b >= 0 && b < DS_BLOCKS && groups >= 1 && h.q && h.o && h.part && h.oq && qrq && z && zs >= groups * OLR, "dspark_heads: its share");
+    const auto& B = h.blk[b];
+    dense(B.q_b, QLR, width, 1, qrq, QLR / 32, h.q, width, T, st, true, h.once, h.planes);
+    ds41_attn::rope(h.q, qr, HD, groups * GRP_H, T, false, false, st);
+    ds41_attn::attention_window(h.q, B.sinks, ar, DS_RING, DS_BLOCK, h.part, h.o, groups, T, st);
+    ds41_attn::output_input(h.o, qr, groups, T, false, st);
+    if (h.planes) pack_rows(h.o, width, width, h.oq, T, st);
+    else quantize_rows(h.o, width, width, h.oq, nullptr, nullptr, T, st);
+    dense(B.o_a, GRP_H * HD, OLR, groups, h.oq, width / 32, z, zs, T, st, true, h.once, h.planes);
+}
+void dspark_attention_in(const DsparkW& w, int b, int L, const DsReq* reqs, const DsHelp& to, const DsScratch& s, cudaStream_t st) {
+    need_lanes(L, "dspark_attention_in");
+    const int T = L * DS_BLOCK;
+    need(b >= 0 && b < DS_BLOCKS && T <= HELP_ROWS && s.ahead && reqs && to.qrq && to.rings && to.qrow && to.arow, "dspark_attention_in: two or three lanes, and the other card's room");
+    const DsBlockW& B = w.blk[b];
+    const Row *qr = s.qrow + b * DS_ROWS, *ar = s.arow + b * DS_ROWS;
+    HcWrite wa;
+    if (b > 0) wa.y = s.y;
+    HcRead ra;
+    ra.norm = B.attn_norm;
+    ra.xq = s.xq;
+    hc_boundary(s.R, s.mix, wa, B.hc_attn, ra, nullptr, s.hc, s.err, T, w.eps, w.hc_eps, st, s.newer);
+    dense(B.q_a, N, QLR, 1, s.xq, N / 32, s.qr, QLR, T, st, s.ahead, s.once);
+    ds41_attn::rms(s.qr, B.q_a_norm, QLR, T, w.eps, st);
+    pack(s.qr, QLR, s.qrq, s, T, st);
+    rows_over(to.qrq, q8_1_bytes(QLR), s.qrq, q8_1_bytes(QLR), q8_1_bytes(QLR), T, st);
+    dense(B.kv, N, HD, 1, s.xq, N / 32, s.kv, HD, T, st, s.ahead, s.once);
+    ds41_attn::rms(s.kv, B.kv_norm, HD, T, w.eps, st);
+    ds41_attn::window_store(s.kv, qr, DS_RING, T, false, st);
+    k_ds_rings_over<<<(L * HELP_WINDOW * WINDOW_WORDS + 255) / 256, 256, 0, st>>>(reqs, ar, L, to.rings, to.qrow, to.arow);
+    ck("rings to another card");
+}
+void dspark_attention_help(const DsHelp& h, int b, int L, float* z, cudaStream_t st) {
+    const int width = (h.heads.g1 - h.heads.g0) * OLR;
+    dspark_heads(h.heads, b, L * DS_BLOCK, h.qrq, h.qrow, h.arow, h.z, width, st);
+    rows_over(z + h.heads.g0 * OLR, NGRP * OLR * sizeof(float), h.z, width * sizeof(float), width * sizeof(float), L * DS_BLOCK, st);
+}
+void dspark_attention_out(const DsparkW& w, int b, int L, const DsScratch& s, cudaStream_t st) {
+    const int T = L * DS_BLOCK;
+    pack(s.z, NGRP * OLR, s.zq, s, T, st);
+    dense(w.blk[b].o_b, NGRP * OLR, N, 1, s.zq, NGRP * OLR / 32, s.y, N, T, st, s.ahead, s.once, s.planes);
+}
+
 void dspark_ffn(const DsparkW& w, int b, int L, const DsScratch& s, cudaStream_t st) {
     need_lanes(L, "dspark_ffn");
     need(b >= 0 && b < DS_BLOCKS, "dspark_ffn: block " + std::to_string(b));
@@ -460,6 +556,7 @@ void dspark_draft(const DsparkW& w, const DsLane* lanes, const DsReq* reqs, int 
 }
 
 // ---------------------------------------------------------------- the head and the chain over the stage's cards
+void dspark_end(const DsparkW& w, int L, const DsScratch& s, cudaStream_t st) { before_head(w, L, s, st); }
 void dspark_front(const DsparkW& w, const DsLane* lanes, const DsReq* reqs, int L, const DsScratch& s, cudaStream_t st) {
     dspark_rows(w, lanes, reqs, L, s, st);
     for (int b = 0; b < DS_BLOCKS; ++b) dspark_block(w, b, L, s, st);

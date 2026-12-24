@@ -120,7 +120,9 @@ Engine::Engine(Model& m,int max_ctx,int lanes):m_(m),max_ctx_(max_ctx){
                 return reinterpret_cast<const uint16_t*>(t.data);
             };
             source->attach_cards(card(d.owner), others, table("markov_w1.weight"), table("markov_w2.weight"));
+            if (ds41::draft_heads_option() == 2) source->attach_help();
         }
+        else if (ds41::draft_heads_option()) throw std::runtime_error("FNX_DS41_DRAFT_HEADS needs FNX_DS41_DRAFT_CARDS=1: it is the stage's other cards that take the heads");
         else if (ds41::draft_planes_option() & 2) throw std::runtime_error("FNX_DS41_DRAFT_PLANES=2 and 3 need FNX_DS41_DRAFT_CARDS=1: they pack the rows that the cards share");
         source->exclusive([this, s = stage_of(d.owner)] { return bulk_gate(s); });
         owner.draft_state = head.draft_seed = source.get();

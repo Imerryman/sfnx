@@ -858,6 +858,8 @@ const std::vector<Way>& ways() {
         {"planes2", {{"FNX_DS41_DRAFT_PLANES", "2"}}},
         {"planes3", {{"FNX_DS41_DRAFT_PLANES", "3"}}},
         {"newer+planes3", {{"FNX_DS41_DRAFT_FAST", "3"}, {"FNX_DS41_DRAFT_PLANES", "3"}}},
+        {"heads2", {{"FNX_DS41_DRAFT_HEADS", "2"}}},
+        {"all", {{"FNX_DS41_DRAFT_FAST", "3"}, {"FNX_DS41_DRAFT_PLANES", "3"}, {"FNX_DS41_DRAFT_HEADS", "2"}}},
     };
     return all;
 }
@@ -898,11 +900,13 @@ void test_replay(const std::vector<int>& devices, const K::DsparkW& w, const Hea
     cu(cudaSetDevice(devices[0]), "device");
     const K::DsBlockSource::Card first{devices[0], st[0], {}, 0, border(1)};
     const auto source = [&](const Way& way) {
-        for (const char* k : {"FNX_DS41_DRAFT_PLANES"}) unsetenv(k);
+        for (const char* k : {"FNX_DS41_DRAFT_PLANES", "FNX_DS41_DRAFT_HEADS"}) unsetenv(k);
         setenv("FNX_DS41_DRAFT_AHEAD", "1", 1), setenv("FNX_DS41_DRAFT_FAST", "2", 1), setenv("FNX_DS41_FETCH", "1", 1);   // (as they are served)
         for (const auto& [k, v] : way.set) setenv(k, v, 1);
         auto s = std::make_unique<K::DsBlockSource>(w, devices[0], K::DS_LANES, st[0]);
-        s->attach_cards(first, others, h.w1.data(), h.w2.data()), s->record();
+        s->attach_cards(first, others, h.w1.data(), h.w2.data());
+        if (K::draft_heads_option() == 2) s->attach_help();
+        s->record();
         return s;
     };
     const auto give = [&](K::DsBlockSource& s, const K::DraftRecord& r) {   // the lanes' rings as they were

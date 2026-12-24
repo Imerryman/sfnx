@@ -29,6 +29,13 @@ inline int draft_planes_option() {
     if (v < 0 || v > 3) throw std::runtime_error("FNX_DS41_DRAFT_PLANES: 0, 1, 2 or 3");
     return int(v);
 }
+// FNX_DS41_DRAFT_HEADS=2: the drafter's attention for two or three lanes with half of its heads on another card of the stage (DsHelp), the same drafts. Needs FNX_DS41_DRAFT_CARDS=1
+inline int draft_heads_option() {
+    const auto v = env_int("FNX_DS41_DRAFT_HEADS", 0);
+    if (v != 0 && v != 2) throw std::runtime_error("FNX_DS41_DRAFT_HEADS: 0 or 2");
+    return int(v);
+}
+constexpr size_t DRAFT_FREE = size_t(128) << 20;   // what a card keeps free behind all that a draft puts there
 class DsBlockSource : public BlockSource {
 public:
     DsBlockSource(const Gguf& ds, const Gguf& main, const DraftPlacement&, int lanes, cudaStream_t stream, bool mx_split = false);
@@ -56,6 +63,7 @@ public:
         Q8S head;
         int v0 = 0, v1 = 0;
     };
+    void attach_help();   // FNX_DS41_DRAFT_HEADS=2, once the cards are there: the stage's third card (of two: the second) takes its half
     void attach_cards(const Card& first, const std::vector<Card>& others, const uint16_t* w1, const uint16_t* w2);
     bool lost() const override { return lost_; }
     double patience_s = 30;            // of the host with a draft over the cards: longer than a kernel's own, 10 s at full clock and twice that at the worst (a test's is shorter)
@@ -69,7 +77,7 @@ public:
     const float* all_scores() const { return scratch_.logits; }   // (of a draft on one card)
 private:
     int device_, nlanes_;
-    const int fast_ = draft_fast_option(), planes_ = draft_planes_option();
+    const int fast_ = draft_fast_option(), planes_ = draft_planes_option(), heads_ = draft_heads_option();
     bool alone_ = false, seed_open_ = false;
     cudaStream_t stream_;
     int tap_device_ = -1;
@@ -97,6 +105,17 @@ private:
     };
     std::vector<Part> parts_;
     cudaGraphExec_t front_[DS_LANES + 1] = {};
+    struct Help {   // the half of the attention on another card (attach_help); a draft's front in pieces then, since events between the cards stand outside of graphs
+        size_t card = 0;   // 0: nobody helps
+        DsHelp to;
+        DsHeads own;
+        cudaEvent_t in[DS_BLOCKS] = {}, out[DS_BLOCKS] = {};   // the drafter's card: a block's rows are over there; the other: its half is back
+        cudaGraphExec_t mine[4][2 * DS_BLOCKS + 1] = {}, theirs[4][DS_BLOCKS] = {};   // [lanes]
+    } help_;
+    bool helped(int lanes) const { return help_.card && (lanes == 2 || lanes == 3) && !given_rows; }
+    void front_piece(int lanes, int piece);       // 0: up to block 0's rows; 1, 3, 5: this card's half of a block; 2, 4, 6: behind both halves up to the next block's rows, or to the end
+    void help_piece(int lanes, int block);
+    template <class Run> void front_helped(int lanes, Run&& run);
     unsigned pass_ = 0, *pass_host_ = nullptr;   // page-locked, as what comes back: a draft that is given up may still write there
     struct Got { int tokens[DS_ROWS]; float confidence[DS_ROWS]; unsigned err; } *got_ = nullptr;
     cudaEvent_t end_ = nullptr;
@@ -106,6 +125,8 @@ private:
     void wait_cards(cudaEvent_t) const;           // patience_s at the most
     void drain_card(size_t card);                 // what its stream has so far, waited for the same way
     void front(int lanes);
+    void share(int lanes);
+    cudaEvent_t event(int device);
     void take_given(int lanes, cudaStream_t st);
     void part(size_t card, int lanes);
     void record_cards(int lanes);
