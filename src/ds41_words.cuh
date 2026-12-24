@@ -30,6 +30,7 @@
 // Values that are not finite cannot travel: the writer flags them (error bit 2) and sends zeros. That ends the Engine in the same way; no bits are promised there.
 #pragma once
 #include "ds41_turns.hpp"
+#include <stdexcept>
 #include <cuda_runtime.h>
 
 namespace fnx::ds41 {
@@ -106,6 +107,11 @@ __device__ __forceinline__ void take_turns(const Turns& t, int card, int count, 
             if (patience.out()) break;
         } while (look<AT_TURN, true>(t.in + c, true) != turn_of(t, use));
     __syncthreads();
+}
+// The tags come round (Engine::tags_room), and a turn from before says the same then as the one that is waited for: a card would go on before the other has released. All cards' are cleared there with
+// the rings (ring_clear), with nothing running. kinds: sets of TURN_PEERS words. On the card that has them; nothing if it has none
+inline void turns_clear(const Turns& t, int kinds) {
+    if (t.in && (cudaMemset(t.in, 0, size_t(kinds) * TURN_PEERS * 8) != cudaSuccess || cudaStreamSynchronize(0) != cudaSuccess)) throw std::runtime_error("ds41 turns: clear");
 }
 // A launch's witness (2. above) in a block of its own (FNX_DS41_WITNESS_APART): released and acquired beside the data's words, not before the first of them. which: the kind of launch, each
 // with words of its own, so that none is written over while it is still looked for (between two of a kind lies another whose data the other card sends only when it is through with the first)

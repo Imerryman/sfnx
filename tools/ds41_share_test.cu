@@ -5,6 +5,7 @@
 // not finite, a card that does not come.
 //   ds41_share_test 2|4     that many visible cards of one socket
 #include "../src/ds41_kernels.hpp"
+#include "../src/ds41_words.cuh"
 #include "../src/ds41_ring.cuh"
 #include "../src/tier_kernels.cuh"
 #include <algorithm>
@@ -206,6 +207,32 @@ void window(Cards& c, int T, const Mailbox& old_box, const Mailbox& now_box, uns
         for (const auto* w : {&b.words, &b.streams, &b.in, &b.ag})
             for (const auto x : w->get(w->n)) if (x) throw std::runtime_error(at + "a word was left behind");
     });
+}
+// The tags begin again (Engine::clear_rings): what was released for a layer before that says the same as what is waited for then. After a window each kind of launch's witness lies there for the layer that
+// had it last: a card that looks for it goes on at once. Once the turns are cleared it has to wait for the others, for every kind
+__global__ void k_witness(ds41::Turns t, int card, int count, int which, int use, unsigned* err) {
+    ds41::Patience patience(err);
+    ds41::witness_apart(t, card, count, which, use, patience);
+}
+void tags_again(Cards& c, const Mailbox& old_box, const Mailbox& now_box, unsigned& tag) {
+    window(c, 2, old_box, now_box, tag);   // (its layers: 0 to 3; behind the last, the streams whole on every card)
+    const auto look = [&](Card& b, int k, int kind) { k_witness<<<1, 256, 0, b.st>>>(b.share.turns, k, int(c.size()), kind, 3, b.err.p), ck(cudaGetLastError()); };
+    for (int kind = 0; kind < ds41::SHARE_WITNESSES; ++kind) {
+        const auto waits = [&] {
+            ck(cudaSetDevice(0)), look(*c[0], 0, kind);
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            return cudaStreamQuery(c[0]->st) == cudaErrorNotReady;
+        };
+        if (waits()) throw std::runtime_error("tags that begin again: no witness of kind " + std::to_string(kind) + " is left from the window, so this test shows nothing");
+        each(c, [&](Card& b, int) { ck(cudaDeviceSynchronize()), ds41::turns_clear(b.share.turns, ds41::SHARE_WITNESSES); });
+        checks += 2;
+        if (!waits()) throw std::runtime_error("tags that begin again: a card took a release of kind " + std::to_string(kind) + " from before the clear for the one it waits for");
+        each(c, [&](Card& b, int k) { if (k) look(b, k, kind); });   // (now they come)
+        each(c, [&](Card& b, int) { ck(cudaStreamSynchronize(b.st)); if (b.err.get(1)[0]) throw std::runtime_error("tags that begin again: error bits"); });
+        if (kind + 1 < ds41::SHARE_WITNESSES) window(c, 2, old_box, now_box, tag);   // (all kinds' again, with the same tag)
+    }
+    ++tag;
+    std::printf("  %d cards: the same tag again after a clear: no release of the four kinds from before it is taken for a new one\n", int(c.size()));
 }
 // us a layer (an FFN's boundary with the router and the request, the two sums, an attention's boundary and the small projection), the slowest card's, in a graph
 __global__ void k_next(unsigned* tag, int* ctl) { if (!threadIdx.x) ++*tag, ++ctl[1]; }
@@ -438,6 +465,7 @@ void run(int cards) {
     for (const int T : {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 1, 16}) for (int again = 0; again < 2; ++again) window(c, T, old_box, now_box, tag++);
     window(c, 6, old_box, now_box, tag++, 2.5);
     std::printf("%d cards: %d comparisons, every byte the same, in a window too for which each card came 2.5 s after the one before it\n", cards, checks);
+    if (more) tags_again(c, old_box, now_box, tag);
     for (const int T : cards == 4 ? std::vector<int>{1, 2, 5, 16} : std::vector<int>{1, 2, 8, 16}) live(c, T, tag);
     each(c, [&](Card& b, int) { b.w.slot.put(slot); });
     each(c, [](Card& b, int) { for (Side* s : {&b.old, &b.now}) s->y.put(std::vector<float>(s->y.n)); });   // (the attention's is added up in place, layer after layer)

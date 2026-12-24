@@ -42,6 +42,7 @@ inline void ring_clear(const StageRing& r) {
     if (cudaMemset(r.in, 0, ring_in_words(r.count, r.pitch) * 8) != cudaSuccess || cudaMemset(r.ag, 0, ring_ag_words(r.pitch) * 8) != cudaSuccess ||
         cudaStreamSynchronize(0) != cudaSuccess)
         throw std::runtime_error("ds41 ring: clear");
+    turns_clear(r.turns, 2);
 }
 
 namespace ring_detail {
