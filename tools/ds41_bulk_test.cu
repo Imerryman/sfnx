@@ -300,16 +300,26 @@ void sums(Rng& g) {
         on[size_t(t)] = (unsigned char) (t % 3 == 1);
         for (int i = 0; i < N; ++i) host[size_t(t) * N + size_t(i)] = on[size_t(t)] ? g.uni(-1.f, 1.f) : NAN;   // (what is not marked is not read)
     }
-    Dev<float> rows(base);
-    bulk::add_rows(rows.p, host, on, T, 0);
-    const auto got = rows.get();
-    bool ok = true;
-    for (int t = 0; t < T; ++t)
-        for (int i = 0; i < N; ++i) {
-            const size_t at = size_t(t) * N + size_t(i);
-            ok &= got[at] == (on[size_t(t)] ? base[at] + host[at] : base[at]);
-        }
-    check(ok, "the CPU's rows from where they lie");
+    {   // three pieces of 11 rows, 12 apart, out of two parts: what one launch leaves is to the bit what a sum in that order makes
+        constexpr int R = 11, APART = 12;
+        Dev<float> rows(std::vector<float>(base.begin(), base.begin() + long(size_t(R) * N)));
+        bulk::CpuRows from;
+        from.out[0] = host, from.out[1] = host + size_t(N) * 1, from.parts = 2, from.pieces = 3, from.apart = APART, from.on = on;
+        // (the second part's rows are the first's, one further on: marked are rows 1, 4, 7 ..., so those behind them are NAN where nobody may read)
+        for (int t = 0; t < T; ++t)
+            for (int i = 0; i < N; ++i) if (t % 3 == 2) host[size_t(t) * N + size_t(i)] = g.uni(-1.f, 1.f);
+        bulk::add_rows(rows.p, from, R, 0);
+        const auto got = rows.get();
+        bool ok = true;
+        for (int t = 0; t < R; ++t)
+            for (int i = 0; i < N; ++i) {
+                float want = base[size_t(t) * N + size_t(i)];
+                for (int p = 0; p < 3; ++p)
+                    if (const size_t row = size_t(p * APART + t); on[row]) want += host[row * N + size_t(i)], want += host[(row + 1) * N + size_t(i)];
+                ok &= got[size_t(t) * N + size_t(i)] == want;
+            }
+        check(ok, "the CPU's rows from where they lie, every piece's and part's");
+    }
     {   // all of it, then 9 rows of 1,000 words, 3,000 apart, and nothing written past them
         Dev<float> whole(size_t(T) * N), some(size_t(9) * 1000 + 1);
         cu(cudaMemset(some.p + 9000, 0, 4));
