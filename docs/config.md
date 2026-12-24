@@ -41,11 +41,16 @@ Engine arguments in the JSON: `--native` (the model's first shard), `--mtp` (the
 (lanes), `--conversation-cache-mib`, `--vision`.
 
 The front end reads these keys and stops at start on any other, naming it: `exe`, `args`, `cwd`, `env`, `lib_dirs`,
-`log`, `gpu` (the cards, as `CUDA_VISIBLE_DEVICES`), `parallel`, `engine_silence_s`, `vision`, `stage`, `tokenizer`,
+`log`, `gpu` (the cards, as `CUDA_VISIBLE_DEVICES`), `parallel`, `engine_silence_s`, `vision`, `stage`, `tokenizer`, `kept_texts`,
 `model_name`, `host`, `port`, `api_key`, `allowed_hosts`, `api_monitor`, `sampling`, `reasoning_effort`,
 `reasoning_budget_tokens`, `reasoning_close_retry`, `answer_room`, `fit_max_tokens`, `repeat_stop_tokens`,
 `anthropic_thinking`, `keep_past_reasoning`, `giveway_new_tokens`, `giveway_times`, `capture`. The `vision` section takes `exe`, `cpu_exe`, `mmproj`, `model`, `gpu`, `threads`, `max_tokens`,
 `min_tokens`, `cuda_device`, and needs `--vision` in `args`. Unknown `sampling` keys stop the start too.
+
+`kept_texts: N` (default 4): how many conversations' prompts the front end keeps as text and tokens. A returning conversation that is among them has only its new turn written and
+tokenized, any other all of it again. With more agents than that taking turns it is always the one that comes back which has just been dropped: of the recorded turns of five agents one in
+eight, of six one in three. Twice the slots is a good number. With six conversations of 133,000 tokens on the server's own CPUs, preparing a turn takes 31 ms and not 196 (19 in 20) with 12 kept,
+and 7 MiB more for all of them.
 
 `giveway_new_tokens: true` (default off): a long prompt read gives way to a waiting request (#656) by the tokens each
 would read, not their prompts' lengths: the waiter's prompt less the longest start of it the engine holds (a

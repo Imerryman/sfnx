@@ -5594,7 +5594,7 @@ CONFIG_KEYS = frozenset((
     # the server
     "tokenizer", "model_name", "host", "port", "api_key", "allowed_hosts", "api_monitor",
     # requests
-    "sampling", "reasoning_effort", "reasoning_budget_tokens", "reasoning_close_retry", "answer_room",
+    "sampling", "reasoning_effort", "reasoning_budget_tokens", "reasoning_close_retry", "answer_room", "kept_texts",
     "fit_max_tokens", "repeat_stop_tokens", "anthropic_thinking", "keep_past_reasoning",
     # admission
     "giveway_new_tokens", "giveway_times",
@@ -6137,6 +6137,12 @@ def main(argv=None) -> int:
             and requested > 0 else 1
     svc.answer_room = cfg.get("answer_room") is not False
     svc.reasoning_close_retry = cfg.get("reasoning_close_retry") is True    # #1053: opt-in, off by default
+    kept = cfg.get("kept_texts", 4)
+    if not isinstance(kept, int) or isinstance(kept, bool) or not 1 <= kept <= 1000:
+        raise SystemExit(f"[sfnx] config kept_texts: 1 to 1000 conversations, not {kept!r}")
+    for texts in (svc.prompts, svc.written):            # (each keeps the last so many conversations, whole)
+        if texts is not None:
+            texts.keep = kept
     StrataEngine.giveway_new = cfg.get("giveway_new_tokens") is True          # #656 by tokens to read: opt-in, off by default
     try:                                                # each finished request's tokens to a directory: opt-in
         svc.capture = RequestCapture.from_config(cfg.get("capture"))
