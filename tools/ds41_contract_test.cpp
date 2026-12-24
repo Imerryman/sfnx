@@ -1678,8 +1678,21 @@ void test_prompt_width() {
 }
 
 // ds41_attn_range.hpp: what fits into fp16 and what does not, to the last weight that does; and only for the paths that are on
-void test_fp16_range() {
+void test_fp16_range(const Layout& file) {
     const auto expect = [&](bool ok, const std::string& what) { ++checks; if (!ok) failed("fp16 range: " + what); };
+    // the real file's names: every layer's own query matrix is found, nothing else is, and its two norms are there, as long as they are read
+    int layers = 0;
+    for (const auto& [name, t] : file.tensors) {
+        const std::string layer = query_layer(name);
+        if (layer.empty()) continue;
+        ++layers;
+        for (const auto& [norm, n] : {std::pair<const char*, int64_t>{".attn_q_a_norm.weight", QLR}, {".attn_kv_a_norm.weight", HD}}) {
+            const auto it = file.tensors.find(layer + norm);
+            expect(it != file.tensors.end() && it->second.type == fnx::T_F32 && it->second.ne[0] == n, name + ": no norm " + layer + norm + " of " + std::to_string(n) + " values");
+        }
+    }
+    expect(layers == NL && file.tensors.count("blk.14.indexer.attn_q_b.weight") && query_layer("blk.14.indexer.attn_q_b.weight").empty() && query_layer("blk.14.attn_q_b.weight") == "blk.14" && query_layer("output.weight").empty(),
+           std::to_string(layers) + " query matrices found, not one for each layer");
     enum { WINDOW = 1, BULK = 2, ATTENTION = 4 };
     // the paths, of the eight ways to have them on, that refuse r; and each refusal names the tensor and a setting that leads around it
     const auto refused = [&](const Fp16Range& r, const std::string& tensor) {
@@ -2790,6 +2803,7 @@ int main() {
         test_score_args();
         test_frozen_routes();
         const Layout us = read_layout(DIR + "unsloth-UD-Q4_K_XL.txt");
+        test_fp16_range(us);
         const Layout me = read_layout(DIR + "maya-engram-Q6_K.txt");
         const Layout ds = read_layout(DIR + "dspark-BF16.txt");
         shard8 = read_layout(DIR + "unsloth-UD-Q4_K_XL-shard8.txt");
@@ -2812,7 +2826,6 @@ int main() {
         test_prompt_width();
         test_prompt_pipeline();
         test_attn_tree();
-        test_fp16_range();
         test_paired_server();
         test_admission_progress();
         test_admit_overlap();
