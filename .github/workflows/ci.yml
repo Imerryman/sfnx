@@ -60,11 +60,11 @@ jobs:
           - model: ds41
             arch: 70
             ncard: 6
-            targets: bin/ds41_probe bin/ds41_contract_test bin/gguf_test bin/sfnx_input_test bin/rope_test bin/pipe_sched_test bin/ds41_session_test bin/ds41_admission_graph_test bin/ds41_migration_test bin/ds41_adapt_test bin/ds41_migration_gpu_test build/ds41_tier.o build/tool_fnx_run.o bin/cpu_pool_test bin/batch_plan_test
+            targets: bin/ds41_probe bin/ds41_contract_test bin/gguf_test bin/sfnx_input_test bin/rope_test bin/pipe_sched_test bin/ds41_session_test bin/ds41_admission_graph_test bin/ds41_migration_test bin/ds41_adapt_test bin/ds41_migration_gpu_test build/ds41_tier.o build/tool_fnx_run.o bin/cpu_pool_test bin/cpu_pool_order_test bin/batch_plan_test bin/block_source_test bin/tier_test
           - model: ds41
             arch: 70
             ncard: 8
-            targets: bin/sfnx bin/fnx_run bin/ds41_probe bin/ds41_contract_test bin/ds41_migration_test bin/ds41_adapt_test bin/ds41_session_test bin/gguf_test bin/sfnx_input_test bin/rope_test bin/pipe_sched_test
+            targets: bin/sfnx bin/fnx_run bin/ds41_probe bin/ds41_contract_test bin/ds41_migration_test bin/ds41_adapt_test bin/ds41_session_test bin/gguf_test bin/sfnx_input_test bin/rope_test bin/pipe_sched_test bin/ds41_dense_test bin/ds41_dspark_test bin/ds41_attn_test
           - model: 35b
             arch: 70
             ncard: 2
@@ -130,6 +130,8 @@ jobs:
       - run: bin/rope_test
       - run: bin/card_check_test
         if: matrix.model != 'nano' && matrix.model != 'ds41'
+      - run: bin/ff_split_test   # how the experts' blocks are cut for this build's cards
+        if: matrix.model != 'nano' && matrix.model != 'ds41'
       - run: bin/nano_contract_test
         if: matrix.model == 'nano'
       - run: bin/ds41_contract_test
@@ -140,7 +142,11 @@ jobs:
         if: matrix.model == 'ds41'
       - run: bin/ds41_session_test
         if: matrix.model == 'ds41' && matrix.ncard >= 6
-      - run: bin/cpu_pool_test --service-trace && bin/cpu_pool_test --warm
+      - run: bin/cpu_pool_test && bin/cpu_pool_test --service-trace && bin/cpu_pool_test --warm && bin/cpu_pool_order_test --sum   # all of it, the two parts that it leaves out, and the orders in which two parts meet
+        if: matrix.model == 'ds41' && matrix.ncard == 6
+      - run: bin/block_source_test
+        if: matrix.model == 'ds41' && matrix.ncard == 6
+      - run: bin/tier_test placement admission replay   # DeepSeek's start is whole and the one that was judged (data/ds41-start)
         if: matrix.model == 'ds41' && matrix.ncard == 6
       - run: bin/gguf_test
         if: matrix.model == 'ds41'

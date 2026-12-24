@@ -494,7 +494,7 @@ uint8_t* NumaArena::unit(int p, int l, int m, int b, int s) {
 }
 
 // Eight 17-byte MXFP4 blocks. Keep the exponents in row order, followed by four contiguous
-// 32-byte vectors with rows p and p+4 in opposite halves, as consumed by mx::tot8.
+// 32-byte pieces with rows p and p+4 in opposite halves.
 static void pack_mx8(uint8_t* dst, const uint8_t* src, size_t stride) {
     for (int r = 0; r < 8; ++r) {
         const uint8_t* block = src + r * stride;

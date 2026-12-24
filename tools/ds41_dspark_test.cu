@@ -704,6 +704,14 @@ void test_attention(cudaStream_t st) {
 
 // the chain alone: random logits, Markov matrices and confidences; drafts exact (but at a top-2 gap below 1e-4),
 // confidences to 1e-5 of their terms
+// NaN over some of the shared memory of every SM: a kernel does not find it cleared
+__global__ void k_spoil(unsigned long long* out) {
+    __shared__ unsigned m[8192];   // 32 KB, four blocks an SM
+#pragma unroll 1
+    for (int i = threadIdx.x; i < 8192; i += blockDim.x) m[i] = 0x7fc00000u;
+    __syncthreads();
+    if (m[(threadIdx.x + blockIdx.x) & 8191] == 1u) *out = 1ull;   // (so that it is not left out)
+}
 void test_chain(cudaStream_t st) {
     std::printf("the Markov chain: bias, argmax and confidence, 5 steps a lane\n");
     Rng rng(14);
@@ -737,6 +745,36 @@ void test_chain(cudaStream_t st) {
     cu(cudaStreamSynchronize(st), "chain");
     const auto drafts = dd.get((size_t) T);
     const auto cf = dcf.get((size_t) T);
+    // the same with four rows of the table on their way together (DsScratch::ahead): every logit, draft and confidence the same bits, for one to all lanes, and nothing written for a lane that is not
+    // there. Three to five run in the room for six. The missing ones' logits are NaN and their tokens no row of the table, so that using one shows or faults. The shared memory is filled with NaN
+    // before, which is a try at best: the kernel may be given another part of it, and what it reads there and throws away does not show in any output
+    for (int lanes = 1; lanes <= L; ++lanes) {
+        std::vector<float> z[2];
+        std::vector<int> o[2];
+        std::vector<float> c[2];
+        auto from = logits;
+        auto first = tok;
+        for (size_t i = (size_t) lanes * BLK * VOCAB; i < from.size(); ++i) from[i] = NAN;
+        for (size_t l = (size_t) lanes; l < first.size(); ++l) first[l] = 0x7fffffff;
+        for (const int way : {0, 1}) {
+            cu(cudaMemcpy(s.logits, from.data(), from.size() * 4, cudaMemcpyHostToDevice), "logits");
+            cu(cudaMemcpy(s.tok, first.data(), first.size() * 4, cudaMemcpyHostToDevice), "tok");
+            cu(cudaDeviceSynchronize(), "chain, both ways");
+            s.ahead = way, s.once = way && lanes % 3 != 1;   // (the hint: two, three, five and six lanes)
+            k_spoil<<<640, 256, 0, st>>>(s.best);
+            K::dspark_chain(w, lanes, dd.p, dcf.p, s, st);
+            cu(cudaStreamSynchronize(st), "chain, both ways");
+            z[way].resize(from.size());
+            cu(cudaMemcpy(z[way].data(), s.logits, z[way].size() * 4, cudaMemcpyDeviceToHost), "logits back");
+            o[way] = dd.get((size_t) lanes * BLK), c[way] = dcf.get((size_t) lanes * BLK);
+        }
+        s.ahead = s.once = false;
+        const size_t used = (size_t) lanes * BLK * VOCAB;
+        const std::string what = "chain with loads ahead, " + std::to_string(lanes) + " lanes: ";
+        check(!std::memcmp(z[0].data(), z[1].data(), used * 4) && o[0] == o[1] && !std::memcmp(c[0].data(), c[1].data(), c[0].size() * 4), what + "other bits");
+        check(!std::memcmp(from.data() + used, z[1].data() + used, (from.size() - used) * 4), what + "wrote the logits of a lane that is not there");
+        check(std::all_of(z[1].begin(), z[1].begin() + (ptrdiff_t) used, [](float v) { return std::isfinite(v); }), what + "something that is not finite");
+    }
     Bar cb("chain confidence (h part given)");
     int ties = 0;
     for (int l = 0; l < L; ++l) {

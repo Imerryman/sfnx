@@ -5,17 +5,20 @@ are those of a full encode, and a turn reuses the previous one's.
 """
 from __future__ import annotations
 
+import json
 import random
 import re
 import sys
+import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "front" / "vendor"))
 from front.frontend import ChatTemplate  # noqa: E402
-from front.server import ByteTokenizer, MockEngine, Service  # noqa: E402
+from front.server import ByteTokenizer, MockEngine, Service, main  # noqa: E402
 from strata_tokenizer import PromptEncoder, plain_agree_until  # noqa: E402
 
 
@@ -62,6 +65,20 @@ class Units(unittest.TestCase):
                     cut = rng.randrange(len(text))
                     text = text[:cut]
                     plain = tuple((a, b) for a, b in plain if b <= cut)
+
+    def test_more_conversations_than_are_kept(self):
+        """They take turns, and the one that comes back is just the one that was dropped. With as many kept as there are conversations none is."""
+        for keep, found in ((4, 0), (6, 18)):
+            tok = ThinkTokenizer()
+            enc, n = PromptEncoder(tok), 0
+            enc.keep = keep
+            texts = [f"<|im_start|>system\nconversation {k}: " + "words and more words " * 100 + "<|im_end|>\n<|im_start|>user\nbegin<|im_end|>\n" for k in range(6)]
+            for turn in range(4):
+                for k in range(6):
+                    self.assertEqual(enc.encode(texts[k]), tok.encode(texts[k], True))
+                    n += enc.last_reused > len(texts[k]) // 2
+                    texts[k] += f"<|im_start|>assistant\nanswer {turn}<|im_end|>\n<|im_start|>user\nturn {turn}<|im_end|>\n"
+            self.assertEqual(n, found, keep)
 
     def test_a_turn_reuses_the_previous_one(self):
         tok = ThinkTokenizer()
@@ -157,6 +174,34 @@ class Served(unittest.TestCase):
                 reused += svc.prompts.last_reused > 0
                 msgs.append({"role": "assistant", "content": text()})
         self.assertGreater(reused, 1000)
+
+
+class KeptTexts(unittest.TestCase):
+    def test_the_configs_key(self):
+        """main() with a run config, up to the service it starts to serve (mock engine)."""
+        class Started(Exception):
+            pass
+
+        def start(**cfg):
+            made = []
+
+            def stop(svc, **_):
+                made.append(svc)
+                raise Started
+            with tempfile.TemporaryDirectory() as d, mock.patch("front.server.serve", stop), mock.patch("front.server.lifeline.install_stop_handlers"):
+                path = Path(d) / "run.json"
+                path.write_text(json.dumps(cfg))
+                with self.assertRaises(Started):
+                    main(["--engine", "mock", "--config", str(path), "--port", "0"])
+            return made[0].prompts.keep
+        self.assertEqual([start(), start(kept_texts=12)], [4, 12])
+        # nothing said: twice the slots, and 4 at least
+        six = ["--native", "m.gguf", "--batch", "6"]
+        self.assertEqual([start(args=six), start(args=six, parallel=8), start(parallel=1), start(args=["--native", "m.gguf"]), start(args=six, kept_texts=5)], [12, 16, 4, 4, 5])
+        self.assertEqual(start(args=[*six, "--batch", "8"]), 16)       # (the engine takes the last)
+        for bad in (0, -1, "12", True, None, 1.5):
+            with self.subTest(bad=bad), self.assertRaisesRegex(SystemExit, "kept_texts"):
+                start(kept_texts=bad)
 
 
 if __name__ == "__main__":

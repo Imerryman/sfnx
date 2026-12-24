@@ -14,6 +14,7 @@ import unittest
 import urllib.error
 import urllib.request
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 
 from front.frontend import ChatTemplate
@@ -142,13 +143,21 @@ while True:
             log.write(f"{f[0]} {slot} {len(ids)} {max(len(active), 0)}\n"); log.flush()
         if (ev := pbx.find(b"EVICT=")) >= 0:        # room made in its conversation cache, as src/session.cpp says it
             print(f"conversation cache: evicted {int(pbx[ev + 6:ev + 11])} tokens", file=sys.stderr, flush=True)
+        if b"NOPAGES" in pbx and "nopages" not in fired:     # no room for its prompt at first: it waits for pages, and gives way before it has read anything
+            fired.add("nopages")
+            while not (l2 := lines.get()).startswith("BYIELD "):
+                pass
+            print(f"YIELDED {slot} 0 {number}", flush=True)
+            print("DONE 0 0 0.0 0.0 cancel 0 0 0", flush=True)
+            print(f"BADM {slot} 0", flush=True)
+            continue
         toks = reply(ids)
         stop.clear()
         # the prompt read: CH tokens a chunk, a PP line each; a BYIELD <s> gives way at a chunk boundary
         given, at = None, HELD
-        part = kept.pop(slot, None)
+        part, own = kept.pop(slot, None), 0
         if part and ids[:len(part)] == part:
-            at = len(part)
+            at = own = len(part)              # (own: what this request had read before it gave way; DONE calls it reused, as the engine does)
         for q in range(at + CH, len(ids) - 1, CH):
             time.sleep(PACE)
             if ((q - at) // CH) % PPK:   # --pp-every K: a PP line and a boundary every K chunks
@@ -183,14 +192,14 @@ while True:
             if log:
                 log.write(f"YIELD {given[0]} {given[1]}\n"); log.flush()
             print(f"YIELDED {given[0]} {given[1]} {number}", flush=True)
-            print(f"DONE 0 {len(ids)} 5.0 0.0 cancel 0 0 {reused(ids)}", flush=True)
+            print(f"DONE 0 {given[1]} 5.0 0.0 cancel 0 0 {own or reused(ids)}", flush=True)     # (as far as it got, as the engine)
             if slot is not None:
                 print(f"BADM {slot} 0", flush=True)
             if b"SQUAT" in pbx:               # ... and the slot has a stream nobody knows of when it comes back (#1994)
                 active[given[0]] = [list(b"z" * 60) + [257], 200, 0]
             continue
         if slot is not None and joined and not stop.is_set():
-            print(f"DONE 0 {len(ids)} 5.0 0.0 length 0 0 {reused(ids)}", flush=True)
+            print(f"DONE 0 {len(ids)} 5.0 0.0 length 0 0 {own or reused(ids)}", flush=True)
             active[slot] = [toks, max_new, 0]
             print(f"BADM {slot} 1", flush=True)
             continue
@@ -203,7 +212,7 @@ while True:
             out += 1
             time.sleep(STEP)
         fin = "stop" if out and toks[out - 1] == 257 else ("cancel" if stop.is_set() else "length")
-        print(f"DONE {out} {len(ids)} 5.0 {out * STEP * 1000:.1f} {fin} 0 0 {reused(ids)}", flush=True)
+        print(f"DONE {out} {len(ids)} 5.0 {out * STEP * 1000:.1f} {fin} 0 0 {own or reused(ids)}", flush=True)
         if slot is not None:
             cont = fin == "length" and max_new > 1
             if cont:
@@ -485,6 +494,44 @@ class PickSlot(unittest.TestCase):
             self.assertTrue(e._shorter_waiting(5_000))
         self.assertEqual({name for name, _ in others_get_it}, {"poll", "_held_start"})
         self.assertTrue(all(got for _, got in others_get_it), others_get_it)
+
+    def test_one_that_looks_is_not_overtaken_when_all_stand_still(self):
+        """The clock by hand, and every look: a read that gave way finds the other's last look old and begins to count. The other looks again, then the whole server
+        stands still, and the read is the first to go on. It has not looked for as long itself: it counts from the beginning, and the other one gets the lines."""
+        import front.server as server
+        for pause, looks in ((3.0, True), (0.0, False)):
+            e = self.engine(2)
+            e.slot_cv, e.waiting, e.wait_lens, e.ctl_epoch, e.BEAT_S = threading.Condition(), 0, [], 0, 0.0   # (a heartbeat a look)
+            e.slot_cv.wait = lambda timeout=None: None
+            e.gen, e.run, e.alive = 1, SimpleNamespace(ctl=threading.Lock(), gen=1), lambda: True
+            clock = [1_000.0]
+            with mock.patch.object(server.time, "monotonic", lambda: clock[0]):
+                other = e._take_control(threading.Event(), [0] * 10, who="other")
+                read = e._take_control(threading.Event(), [0] * 1_000, after_epoch=0, who="read")
+                with e.run.ctl:                         # (somebody else has them, so the other only looks)
+                    self.assertIsNone(next(other))
+                for _ in range(5):                      # 2.5 s in which only the read looks
+                    self.assertIsNone(next(read))
+                    clock[0] += 0.5
+                if looks:
+                    with e.run.ctl:
+                        self.assertIsNone(next(other))
+                    clock[0] += pause
+                    self.assertIsNone(next(read), "it takes the lines before one that looks")
+                    self.assertEqual(next(other, "has them"), "has them")
+                    continue
+                for k in range(10):                     # nobody has looked but the read: it goes on by itself, and soon
+                    if next(read, "has them") == "has them":
+                        break
+                    clock[0] += 0.5
+                self.assertLess(k, 3)
+
+    def test_a_yield_is_a_whole_line(self):
+        e = self.engine(1)
+        for line, says in (("YIELDED 2 4096 17\n", (2, 4096, 17)), ("YIELDED -1 0", (-1, 0, None)), ("YIELDED 2 4096 17x", None), ("YIELDED 2 4\u00b2 17", None), ("YIELDED 2", None)):
+            e._yielded = None
+            e._note_yield(line, e)
+            self.assertEqual(e._yielded, says, line)
 
     def test_slots_view(self):
         e = self.engine(2)
