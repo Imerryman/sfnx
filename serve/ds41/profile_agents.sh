@@ -1,5 +1,5 @@
 # The standard agent benchmark on a service's own config, exactly as the tree has it: none of this bench's settings get in, only the two that make the engine say what it did (FNX_BATCH_TRACE, FNX_DS41_BUSY), and the log's place.
-# PROFILE=serve/sfnx-ds41-8card.json (the default); PHASES and ARGS as for std_agents.sh. 15 minutes with the load.
+# PROFILE=serve/sfnx-ds41-8card.json (the default); PHASES and ARGS as for std_agents.sh. 15 minutes with the load. LABEL.engine-env.txt: the settings the running engine really has, from its own process.
 source /out/lib.sh
 L=${LABEL:-profile}
 if [[ -n ${REHEARSAL:-} ]]; then   # (no cards there: eight that nvidia-smi would name, as in the engine's mixed.sh)
@@ -8,5 +8,6 @@ if [[ -n ${REHEARSAL:-} ]]; then   # (no cards there: eight that nvidia-smi woul
     chmod +x /tmp/fake/nvidia-smi; export PATH=/tmp/fake:$PATH PHASES="open-a open-b two open-c open-d four open-e open-f six" ARGS="--turns 2 --secs 2 --even"
 fi
 env -i PATH="$PATH" HOME="$HOME" LANG="${LANG:-C.UTF-8}" ${REHEARSAL:+REHEARSAL="$REHEARSAL"} CONFIG="$PWD/${PROFILE:-serve/sfnx-ds41-8card.json}" FNX_BATCH_TRACE=1 FNX_DS41_BUSY=1 SERVE_LIMIT=900 \
-    python3 /bench/served_steps.py "$L" "1700:python3 /bench/agent_bench.py --label $L ${ARGS:-} ${PHASES:-}"
+    python3 /bench/served_steps.py "$L" "60:touch /out/$L.engine-env.txt; for p in /proc/[0-9]*; do case \$(readlink \$p/exe 2>/dev/null) in */bin/sfnx*) tr '\\0' '\\n' < \$p/environ | grep -E '^(FNX_|CUDA_|CONV)' | sort > /out/$L.engine-env.txt;; esac; done; wc -l < /out/$L.engine-env.txt" \
+        "1700:python3 /bench/agent_bench.py --label $L ${ARGS:-} ${PHASES:-}"
 say "$L rc=$? $(tail -1 /bench/agent/set.txt)"
