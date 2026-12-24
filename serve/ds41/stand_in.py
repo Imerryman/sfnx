@@ -75,6 +75,9 @@ def lab():   # fnx_run MODEL lanes_decode block N RUN...
             print(f"lanes_decode {run} ({len(lanes)} lanes): prompts read in 1.0 s; every lane in: 50.0 tok/s, 3.00 rows and 50.00 ms a window (10 windows); overall {n * len(lanes)} tokens, 50.0 tok/s, 10 windows, "
                   "50.00 ms a window (verify 45.00), 2.50 tokens a lane a window, drafts 1 of 2", flush=True)
             print(f"lanes_decode {run} ({len(lanes)} lanes): every lane in, a window: verify 45.00 ms, drafting 5.00 ms (1.00 draft-layer calls), the rest 0.00 ms; graph captures in 0 of 10 windows, 0.00 ms each", flush=True)
+            if now.get("FNX_BDECODE_TIMES") == "1": print(f"lanes_decode times {run}:" + " 3:50.00" * 10, flush=True)
+            if now.get("FNX_DS41_BUSY") == "1": print(f"lanes_decode busy {run}: stage 0 compute 38% wait-cpu 4% draft 0% wait-other-stage 40% idle 18%; stage 1 compute 38% wait-cpu 3% draft 15% wait-other-stage 41% idle 3%; "
+                                                     "cpu pool busy 28% of 500 ms; windows 10, a pass 18.0 and 18.0 ms", flush=True)
             limit = now.get("FNX_DS41_GRAPH_LIMIT")
             print(f"lanes_decode {run}: {int(bool(limit))} graphs refused on a card behind the first, {int(limit not in (None, '', '0'))} dropped for room, {int(limit == '0')} windows without one, "
                   f"ring tags begun again {int(bool(now.get('FNX_DS41_RING_TAGS')))} times", flush=True)
