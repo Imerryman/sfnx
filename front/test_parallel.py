@@ -56,7 +56,7 @@ def reader():
     lines.put(None)
 threading.Thread(target=reader, daemon=True).start()
 print("INFO engine=0.1.39" + (f" batch_slots={fit}" if fit >= 2 else "") +
-      (" slot_cache=1" if "--slotcache" in args else "") + (" solo=0" if "--nosolo" in args else "") + (" waits=1" if "--waits" in args else "") +
+      (" slot_cache=1" if "--slotcache" in args else "") + (" solo=0" if "--nosolo" in args else "") + (" waits=1" if "--waits" in args else "") + (" line=1" if "--early" in args else "") +
       (" conversation_cache_mib=1024" if "--convcache" in args else "") + (" numbers=1" if numbers else ""), flush=True)
 print("READY 4096 stop", flush=True)
 LONG = list(b"LONGREPLY")
@@ -191,6 +191,7 @@ while True:
             if log:
                 log.write(f"EARLY {slot} {len(coming)}\n"); log.flush()
             coming.append([max(time.time(), coming[-1][0] if coming else 0) + PACE * (len(ids) // CH + 1), slot, toks, max_new])
+            print(f"PP {reused(ids)} {len(ids)}", flush=True)
             print(f"DONE 0 {len(ids)} 0.0 0.0 length 0 0 {reused(ids)}", flush=True)
             print(f"BADM {slot} 1", flush=True)
             continue

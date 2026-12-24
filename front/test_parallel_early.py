@@ -44,6 +44,9 @@ class AnsweredEarly(FakeEngineCase):
         with self.svc.status_lock:
             self.assertEqual(self.svc.live_reqs, {})
             self.assertTrue(all(r["first_engine_token_s"] > 0.2 for r in self.svc.history), self.svc.history)
+            new = sum(r["prompt_tokens"] - (r.get("reused") or 0) for r in self.svc.history)
+        work = self.svc.engine.run.work                    # what was new in each counts as read, once, and nothing is left to be read
+        self.assertEqual((work.in_line, work.look().to_read, work.read), (True, 0, new))
 
     def test_the_reads_time_comes_with_the_end(self):
         """The DONE said 0 ms. A reply that is cut, and one that ends by its stop token (which the consumer leaves at, #1869)."""

@@ -259,7 +259,7 @@ void reads_in_line() {
         t.e.after_settle=[&] { if(p.decoding && t.f.input.lines.empty()) t.ask("QUIT"); };
         t.run(); t.e.after_settle=nullptr; check(t.failed.empty() && p.decoding && !p.held && t.e.waits.size()==1 && t.said().rfind("DONE 300 length; BADM 0 1; BT 0 17; ",0)==0,"a paused slot beside a prompt in line"); }
     for(const bool turn:{false,true}) {   // and with the setting off nothing of it: a read as ever. turn: it goes off (to measure it) with one on its way, which is through first
-        InLine t; if(!turn) { t.s.line_most=0; t.bgen(0,300); t.ask("QUIT"); t.run(); t.expect("PP 300 300; T 17; DONE 300 length; BADM 0 1","the setting off"); continue; }
+        InLine t; check(std::string(t.s.announces())==" line=1","the front end is told that prompts may be read in line"); if(!turn) { t.s.line_most=0; check(!*t.s.announces(),"and not with the setting off"); t.bgen(0,300); t.ask("QUIT"); t.run(); t.expect("PP 300 300; T 17; DONE 300 length; BADM 0 1","the setting off"); continue; }
         t.bgen(0,300); t.steps={[&] { t.e.in_line.at(1).begun=true; fnx::Engine::line_option.off=true; t.bgen(1,200); }, [&] { t.e.in_line.at(1).through=true; t.ask("QUIT"); }};
         t.run(); fnx::Engine::line_option.off=false; t.expect("DONE 300 length; BADM 0 1; BT 0 17; PP 200 200; BT 0 17; T 17; DONE 200 length; BADM 1 1","turned off with one on its way"); }
 }

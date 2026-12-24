@@ -118,9 +118,11 @@ of it could reach the next request. An engine that doesn't say so within ten min
 that gets nothing more would wait for good, for every line of the engine counts for the limit above. That request ends with an error, the engine is told to stop it, and nobody else
 notices. What is no silence: somebody's prompt, a second more for every 500 tokens read since the stream's last word or still to be read, though never more than for one prompt of full
 length. And a wait that the engine knows of: with the K/V pool full, or prompts in line one behind the other (`FNX_DS41_READ_LINE`), it says every ten seconds who has to wait or is
-being read there (`BWAIT`). Once such a line has stood still for thirty seconds it names nobody any more: a prompt that is stuck in it ends after 330 seconds at most, and a second for
-every 500 tokens still to be read. That line counts for those requests only, not as a sign that the engine goes on. An older engine that doesn't announce this (`INFO waits=1`) is not
-looked at request by request. In 8,479 turns that were recorded no stream stood still for more than 1.6 s.
+being read there (`BWAIT`). Once such a line has stood still for thirty seconds it names nobody any more: with the default, a prompt that is stuck in it ends after 330 seconds at most,
+and a second for every 500 tokens still to be read. The value must not be shorter than one visit of such a prompt to a stage's cards, for nothing is said before that ends, and the
+thirty seconds don't cover a slow one. So while a prompt is read in line it counts as 300 at least, whatever is set. (On eight V100s the longest of 1,709 reads in line took 2.9 seconds
+for both stages.) That line counts for those requests only, not as a sign that the engine goes on. An older engine that doesn't announce this (`INFO waits=1`) is not looked at request
+by request. In 8,479 turns that were recorded no stream stood still for more than 1.6 s.
 
 A client that takes not one byte for two minutes while there is something for it is treated as gone, though its connection stands: its request ends, and its slot is free. One that takes a
 long answer slowly keeps it.

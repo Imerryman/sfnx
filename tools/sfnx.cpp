@@ -16,7 +16,8 @@
 // each and their drafts: src/batch.hpp; one row each with FNX_BATCH_DRAFTS=0) and stream BT <slot> <id> ... BDONE <slot>
 // <produced> <finish> <ms> <drafts_accepted> <drafts_offered> <rounds> (the batched windows after its first token;
 // drafts 0 with FNX_BATCH_DRAFTS=0). BWAIT <slot>, every ten seconds: the one in that slot has to wait, for the K/V pool is
-// full or its prompt is in line (INFO waits=1; Server::may_be_silent). BSTOP <slot> ends a decoding slot, or its prompt read at the next chunk (DONE ...
+// full or its prompt is in line (INFO waits=1; Server::may_be_silent). INFO line=1: prompts may be read in line (FNX_DS41_READ_LINE). A
+// request may then have DONE 0 and BADM 1 as its read begins, and its first PP says from where that goes on. BSTOP <slot> ends a decoding slot, or its prompt read at the next chunk (DONE ...
 // cancel, then BADM <slot> 0), and so does a STOP for the request decoding in a slot; BYIELD <slot> ends its prompt
 // read at the next chunk (YIELDED <slot> <read> <number>). Its lane is then nobody else's until its next BGEN, or until
 // BGONE <slot> <number> says that it does not come. STOP, BSTOP and BYIELD act on the requests whose lines came before
@@ -487,8 +488,10 @@ struct Server {
     int line_most = 0;      // tokens of a prompt that goes this way, at most; 0: none does
     sfnx::ReadsRule line_rule;
     bool reads_on_way() const { return !line.empty(); }
+    const char* announces() const { return line_most ? " line=1" : ""; }   // (INFO)
 #else
     static constexpr bool reads_on_way() { return false; }
+    static constexpr const char* announces() { return ""; }
     static constexpr bool line_now() { return false; }
 #endif
     std::chrono::steady_clock::time_point wrote = std::chrono::steady_clock::now();   // when the last window of whoever decodes was over: for reads in line alone
@@ -1965,7 +1968,7 @@ int main(int argc, char** argv) {
         const char* solo = "";
 #endif
         say("INFO engine=sfnx version=0.2 numbers=1 waits=1 spec=" + std::to_string(a.K) + " conversation_cache_mib=" + std::to_string(a.cache_mib) + " turn=" + std::to_string(TURN) +
-            (a.batch > 1 ? " batch_slots=" + std::to_string(a.batch) + " slot_cache=1" + solo : ""));
+            (a.batch > 1 ? " batch_slots=" + std::to_string(a.batch) + " slot_cache=1" + solo + srv.announces() : ""));
         say("READY " + std::to_string(a.max_ctx) + " stop");
         std::thread reader([&] { in.run(); });
         reader.detach();
