@@ -706,10 +706,10 @@ void candidate_expand(const int* blocks, const Row* r, int* ids, int* n, int T, 
     else k_expand<false><<<T, 128, 0, s>>>(blocks, r, ids, n);
     launched();
 }
-void attention_many(const float* q, const float* sinks, const Row* rows, int slots, int ratio, const int* picks, float* out, int heads, int T, cudaStream_t s) {
+void attention_many(const float* q, const float* sinks, const Row* rows, int slots, int ratio, const int* picks, float* out, int heads, int T, cudaStream_t s, int chunk) {
     need(q && sinks && rows && out && slots >= 256 && ratio >= 0 && ratio <= 2 && (!ratio || picks) && heads > 0 && heads % BA_HEADS == 0 && T > 0 && T <= 4096, "ds41 attention_many");
     const dim3 grid(T, heads / BA_HEADS);
-    if (ds41::tried(ds41::TRY_TILE_BY_KEY)) k_attn_tiles<false, false, false, true><<<grid, BA_THREADS, BA_SMEM, s>>>(q, rows, slots, ratio, picks, sinks, out, heads, 0);
+    if (ds41::tile_by_key(chunk ? chunk : T)) k_attn_tiles<false, false, false, true><<<grid, BA_THREADS, BA_SMEM, s>>>(q, rows, slots, ratio, picks, sinks, out, heads, 0);
     else k_attn_tiles<false><<<grid, BA_THREADS, BA_SMEM, s>>>(q, rows, slots, ratio, picks, sinks, out, heads, 0);
     launched();
 }
