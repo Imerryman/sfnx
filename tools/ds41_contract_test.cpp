@@ -3156,11 +3156,18 @@ void test_settings_fit() {
     using Env = std::vector<std::pair<std::string, std::string>>;
     const auto both = [](Env a, const Env& b) { a.insert(a.end(), b.begin(), b.end()); return a; };
     if (fnx::NCARD >= 6) {   // (four cards have no pool to serve from)
-        const Env lab{{"FNX_DS41_WINDOW_FAST", "2"}, {"FNX_DS41_RING", "3"}, {"FNX_DS41_ROUTER16", "1"}, {"FNX_DS41_MERGE", "1"}, {"FNX_DS41_SUM_HALVES", "1"}};
+        // The window's settings are this test's own, none is left over from the profile: one that is on there may need others that are not on here
+        Env lab, served{{"FNX_DS41_WINDOW_FAST", "2"}};   // served: the profile's window for a lab, whose 2 turns none of the first eight on, so they are named
+        for (const auto& w : WINDOW_SWITCHES) {
+            lab.emplace_back(w.name, "");
+            if (w.bit & WIN_ALL) served.emplace_back(w.name, w.bit == WIN_RING ? "3" : "1");
+        }
+        lab = both(lab, {{"FNX_DS41_WINDOW_FAST", "2"}, {"FNX_DS41_RING", "3"}, {"FNX_DS41_ROUTER16", "1"}, {"FNX_DS41_MERGE", "1"}, {"FNX_DS41_SUM_HALVES", "1"}});
         const Env off{{"FNX_DS41_MX_SPLIT", "0"}, {"FNX_DS41_ADAPT", "0"}};   // (experts that move need the planes themselves)
         const Env all{{"FNX_DS41_H_INSIDE", "1"}, {"FNX_DS41_GRID_CARRY", "1"}, {"FNX_DS41_QUERY_ONCE", "1"}, {"FNX_DS41_SHORT_JOBS", "1"}, {"FNX_DS41_TILE_BY_KEY", "2048"}};
         expect(taken_or({}, "") == 0, "the served profile is refused");
         expect(taken_or(both(lab, all), "") == 0, "a lab does not get all of them");
+        expect(taken_or(both(served, all), "") == 0, "a lab does not get all of them in the window as it is served");
         expect(taken_or(both(lab, off), "") == 0, "a lab without the planes and without these settings is refused");
         for (const auto& [set, needs, why] : std::vector<std::tuple<Env, Env, std::string>>{
                  {{{"FNX_DS41_H_INSIDE", "1"}}, off, "FNX_DS41_H_INSIDE=1 needs FNX_DS41_MX_SPLIT=1"},
