@@ -570,7 +570,7 @@ void pool_attach(CardBuf& b){auto& t=*b.runtime->cpu_tier;
         s.ls = dalloc<unsigned long long>(NL*tier::L_N);
     }
 }
-Publish pool_publish(CardBuf& b,int l){auto& t=*b.runtime->cpu_tier;auto& s=t.stage[t.rt.plan.model.cards[b.logical].stage];return {s.gpu,s.L,b.xq,(unsigned*)(b.ctl+1),l,l,b.err};}
+Publish pool_publish(CardBuf& b,int l){auto& t=*b.runtime->cpu_tier;auto& s=t.stage[t.rt.plan.model.cards[b.logical].stage];return {s.gpu,s.L,b.xq,(unsigned*)(b.ctl+1),l,l,b.err,b.win.has(WIN_ONE_FENCE)};}
 int pool_asker(const CardBuf& b){
     const auto& m=b.runtime->plan.model;const auto& st=m.stages[size_t(m.cards[size_t(b.logical)].stage)];int best=st.card0;
     const auto wide=[&](int k){return m.cards[size_t(k)].fb1-m.cards[size_t(k)].fb0;};

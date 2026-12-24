@@ -804,7 +804,8 @@ void test_flagged(Rng& g, const RouterW& rw) {
             }
 }
 
-void test_request_order(Rng& g, const RouterW& rw) {
+// form 0: the router without any of the window's settings; 1: as it is served (short, BF16); 2: that with FNX_DS41_ONE_FENCE
+void test_request_order(Rng& g, const RouterW& rw, int form) {
     using namespace fnx::cpu;
     constexpr int CALL = 7, LAYER = 3, MANY = 20000, ONE = 400;
     cudaStream_t st;
@@ -821,20 +822,26 @@ void test_request_order(Rng& g, const RouterW& rw) {
             Dev<float> W(rw.W.size()), B(NEXP), X(x.size()), L((size_t) T * NEXP), TW((size_t) T * TOPK);
             Dev<int> TI((size_t) T * TOPK), NJ(1), NC(1), SL(NEXP);
             Dev<fnx::Job> J(K::route_jobs_cap(T));
-            Dev<unsigned> GM(T), CT(1), TG(1);
+            Dev<unsigned> GM(T), CT(1), TG(1), ER(1);
             const int words = T * (int) (mb.L.q8_row() / 4);
             Dev<unsigned> XQ(words);
             W.put(rw.W), B.put(rw.bias), X.put(x), SL.put(slot);
             const unsigned zero = 0;
-            TG.put(&zero, 1), CT.put(&zero, 1);
-            K::Publish pub{mb.base, mb.L, XQ.p, TG.p, CALL, LAYER};
-            const K::RouteOut ro{L.p, TI.p, TW.p, J.p, NJ.p, GM.p, NC.p, CT.p};
+            TG.put(&zero, 1), CT.put(&zero, 1), ER.put(&zero, 1);
+            K::Publish pub{mb.base, mb.L, XQ.p, TG.p, CALL, LAYER, ER.p};
+            Dev<float> SF((size_t) T * NEXP);
+            Dev<uint16_t> W16(rw.W.size());
+            std::vector<uint16_t> high(rw.W.size());
+            for (size_t i = 0; i < high.size(); ++i) { uint32_t bits; std::memcpy(&bits, &rw.W[i], 4); high[i] = uint16_t(bits >> 16); }
+            W16.put(high);
+            pub.one_fence = form == 2;
+            const K::RouteOut ro{L.p, TI.p, TW.p, J.p, NJ.p, GM.p, NC.p, CT.p, form ? SF.p : nullptr};
             cudaGraph_t graph;
             cudaGraphExec_t exec;
             cu(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal), "capture");
             k_next_rows<<<16, 256, 0, st>>>(XQ.p, words, TG.p);
             k_next_tag<<<1, 32, 0, st>>>(TG.p);
-            K::route(K::RouteW{W.p, B.p, SCALE, SL.p}, X.p, ro, &pub, T, st);
+            K::route(K::RouteW{W.p, B.p, SCALE, SL.p, form ? W16.p : nullptr, form != 0}, X.p, ro, &pub, T, st);
             cu(cudaStreamEndCapture(st, &graph), "capture"), cu(cudaGraphInstantiate(&exec, graph, 0), "graph");
             std::vector<MbEnt> want;
             std::atomic<int> taken{0};
@@ -874,10 +881,10 @@ void test_request_order(Rng& g, const RouterW& rw) {
             cu(cudaStreamSynchronize(st), "requests");
             std::sort(waits.begin(), waits.end());
             us = waits[waits.size() / 2];
-            check(!wrong, "T=" + std::to_string(T) + ": requests: " + std::to_string(wrong) + " of " + std::to_string(MANY + ONE) + " were not whole when their number showed");
+            check(!wrong, std::string(form == 2 ? "one fence, " : form ? "short form, " : "") + "T=" + std::to_string(T) + ": requests: " + std::to_string(wrong) + " of " + std::to_string(MANY + ONE) + " were not whole when their number showed");
             cudaGraphExecDestroy(exec), cudaGraphDestroy(graph);
         }
-        std::printf("  T=%-2d %d requests taken as their number showed; %.1f us from a launch to its number\n", T, MANY + ONE, us);
+        std::printf("  T=%-2d %-38s %d requests taken as their number showed; %.1f us from a launch to its number\n", T, form == 2 ? "short form, one fence" : form ? "short form (as served)" : "without the window's settings", MANY + ONE, us);
     }
     cudaStreamDestroy(st);
 }
@@ -1657,7 +1664,22 @@ int main(int argc, char** argv) {
     try {
         if (argc == 2 && std::string(argv[1]) == "order") {
             Rng g(0xd5417ull);
-            test_request_order(g, router_w(g));
+            RouterW rw = router_w(g);
+            for (float& v : rw.W) { uint32_t bits; std::memcpy(&bits, &v, 4), bits &= 0xffff0000u, std::memcpy(&v, &bits, 4); }   // (exact as BF16)
+            for (const int form : {0, 1, 2}) test_request_order(g, rw, form);
+            {   // without the card's error word there is no such request (docs/ds41-one-fence.md)
+                Mailbox mb(16, 1);
+                Dev<float> f(NEXP * 2);
+                Dev<int> i(NEXP);
+                Dev<unsigned> u(8);
+                Dev<fnx::Job> J(K::route_jobs_cap(1));
+                K::Publish pub{mb.base, mb.L, mb.base, u.p, 1, 1};
+                pub.one_fence = true;
+                bool refused = false;
+                try { K::route(K::RouteW{f.p, f.p, SCALE, i.p}, f.p, {f.p, i.p, f.p, J.p, i.p, u.p, i.p, u.p}, &pub, 1, 0); }
+                catch (const std::runtime_error& e) { refused = std::string(e.what()).find("error word") != std::string::npos; }
+                check(refused, "one fence without the card's error word is refused");
+            }
             std::printf("ds41_kern_test: %d checks, %d failed\n", checks, fails);
             return fails ? 1 : 0;
         }
