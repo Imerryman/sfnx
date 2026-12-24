@@ -8,7 +8,7 @@ constexpr int BA_LD = BA_DIM + 8, BA_LDF = BA_DIM + 4, BA_PLD = BA_KEYS + 8;   /
 constexpr size_t BA_SMEM = sizeof(__half) * (BA_HEADS * BA_LD + BA_KEYS * BA_LD + BA_HEADS * BA_PLD) + sizeof(float) * (BA_HEADS * BA_LDF + 3 * BA_HEADS);
 constexpr int BA_SEG = BA_KEYS * BA_DIM / BA_THREADS, BA_SEGS = BA_DIM / BA_SEG;   // a thread's values of a tile, 64 of one row
 constexpr int BA_SPLIT = AF_KEYS / BA_KEYS;   // tiles a split block takes
-static_assert(BA_SEG == 64 && BA_SMEM <= 96 * 1024 && sizeof(Window) % 16 == 0 && sizeof(Compressed) % 16 == 0, "a tile's loads");
+static_assert(BA_SEG == 64 && BA_SEGS == 8 && BA_SMEM <= 96 * 1024 && sizeof(Window) % 16 == 0 && sizeof(Compressed) % 16 == 0, "a tile's loads");
 
 // E4M3's magnitude bits moved to fp16's exponent and mantissa are its value over 2^8, subnormals too; b: two codes in the low bytes
 // of two halves
@@ -33,8 +33,13 @@ struct KeySeg {
     uint4 c[4];      // the window's 64 codes, or a picked row's in the first two
     unsigned scale;  // the window's two exponents, or the row's four scales
     int kind;        // 0: no key, 1: of the window, 2: picked
+    // Which key and which 64 of its values a thread has. BY_KEY (FNX_DS41_TILE_BY_KEY): eight neighbours have eight keys. Store i of segment s of key k lies at 16 bytes x (65 k + 8 s + i), and
+    // shared memory has eight groups of banks of that width: the eight segments of one key are all in one of them, the same segment of eight keys is in all eight
+    template <bool BY_KEY> __device__ __forceinline__ static int key_of(unsigned tid) { return BY_KEY ? (tid >> 6) * 8 + (tid & 7) : tid / BA_SEGS; }
+    template <bool BY_KEY> __device__ __forceinline__ static int seg_of(unsigned tid) { return BY_KEY ? tid >> 3 & 7 : tid % BA_SEGS; }
+    template <bool BY_KEY>
     __device__ __forceinline__ void fetch(const Row& r, int slots, const int* picks, int vis, int first, int nw, int tile, int wtiles) {
-        const int k = threadIdx.x / BA_SEGS, seg = threadIdx.x % BA_SEGS;
+        const int k = key_of<BY_KEY>(threadIdx.x), seg = seg_of<BY_KEY>(threadIdx.x);
         kind = 0;
         if (tile < wtiles) {
             const int j = tile * BA_KEYS + k;
@@ -55,9 +60,9 @@ struct KeySeg {
             kind = 2;
         }
     }
-    template <bool ONCE>
+    template <bool ONCE, bool BY_KEY>
     __device__ __forceinline__ void put(__half* kv) const {
-        const int k = threadIdx.x / BA_SEGS, seg = threadIdx.x % BA_SEGS;
+        const int k = key_of<BY_KEY>(threadIdx.x), seg = seg_of<BY_KEY>(threadIdx.x);
         uint4* to = reinterpret_cast<uint4*>(kv + k * BA_LD + seg * BA_SEG);
         if (kind == 0) return tile_steps<ONCE, BA_SEG / 8>([&](int i) { to[i] = make_uint4(0, 0, 0, 0); });
         uint4 next[4] = {c[0], c[1], c[2], c[3]};   // (ONCE: moved down as they are used up; by an index known only as it runs they would lie in memory)
@@ -84,7 +89,7 @@ struct KeySeg {
 };
 // PART: two tiles of the keys a block (blockIdx.z; the first wsplits blocks have the window's), and out is attention()'s part, for k_merge_fast.
 // TURN: the queries come as they were projected, and rope() is done here (FNX_DS41_MERGE)
-template <bool PART, bool TURN = false, bool SMALL = false>
+template <bool PART, bool TURN = false, bool SMALL = false, bool BY_KEY = false>
 __global__ void __launch_bounds__(BA_THREADS) k_attn_tiles(const float* __restrict__ q, const Row* __restrict__ rows, int slots, int ratio,
                                                           const int* __restrict__ picks, const float* __restrict__ sinks, float* __restrict__ out, int heads, int wsplits) {
     using namespace nvcuda;
@@ -143,14 +148,14 @@ __global__ void __launch_bounds__(BA_THREADS) k_attn_tiles(const float* __restri
 #pragma unroll
     for (int j = 0; j < BA_DIM / 16; ++j) o[j] = 0.f;
     KeySeg seg;
-    seg.fetch(r, slots, picks, vis, first, nw, from, wtiles);
+    seg.fetch<BY_KEY>(r, slots, picks, vis, first, nw, from, wtiles);
     __syncthreads();
     wmma::fragment<wmma::matrix_a, 16, 16, 16, __half, wmma::row_major> fq[4];
 #pragma unroll
     for (int k = 0; k < 4; ++k) wmma::load_matrix_sync(fq[k], qh + warp * 64 + k * 16, BA_LD);
     for (int i = from; i < tiles; ++i) {
-        seg.put<SMALL>(kv);
-        if (i + 1 < tiles) seg.fetch(r, slots, picks, vis, first, nw, i + 1, wtiles);
+        seg.put<SMALL, BY_KEY>(kv);
+        if (i + 1 < tiles) seg.fetch<BY_KEY>(r, slots, picks, vis, first, nw, i + 1, wtiles);
         __syncthreads();   // (and the tile before is out of st)
         {   // warp w: columns 64 w .. 64 w + 63 of q K^T, for two tiles of 16 keys
             tile_steps<SMALL, 2>([&](int u) {
