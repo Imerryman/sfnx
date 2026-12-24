@@ -2637,7 +2637,13 @@ void test_window_option() {
     unsigned every = 0;
     for (const auto& w : WINDOW_SWITCHES) every |= w.bit;
     ++checks;
-    if (every != (WIN_ALL | WIN_MORE) || (WIN_ALL & WIN_MORE) || int(std::size(WINDOW_SWITCHES)) != __builtin_popcount(every)) failed("window option: the switches, WIN_ALL and WIN_MORE");
+    if (every != (WIN_ALL | WIN_MORE | WIN_LAB) || (WIN_ALL & WIN_MORE) || ((WIN_ALL | WIN_MORE) & WIN_LAB) || int(std::size(WINDOW_SWITCHES)) != __builtin_popcount(every)) failed("window option: the switches, WIN_ALL, WIN_MORE and WIN_LAB");
+    for (const auto& w : WINDOW_SWITCHES)
+        if (w.bit & WIN_LAB) {   // (none of them has run in a server, not even over all the others)
+            const unsigned on = WIN_ALL | WIN_MORE | w.bit;
+            untried(each(on, "0")), untried(each(on, "1")), expect(each(on, "2"), says(on) + " lab");
+        }
+    for (const unsigned on : WINDOW_TRIED) if (++checks; on & WIN_LAB) failed("window option: a server may have " + window_names(on & WIN_LAB));
     expect(got({}), "0 ring 0");
     for (const char* mode : {"0", "1", "2"}) expect(got({{ring, mode}}), std::string("0 ring ") + mode);
     expect(got({{all, "0"}, {ring, "3"}}), "1 ring 3");
