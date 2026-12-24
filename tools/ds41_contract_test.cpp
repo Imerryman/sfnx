@@ -32,6 +32,7 @@
 #include "../src/gguf_layout.hpp"
 #include "turns.hpp"
 #include "../src/model.hpp"
+#include "ds41_request_diff.hpp"
 #include "score_args.hpp"
 
 #include <algorithm>
@@ -2752,6 +2753,72 @@ void test_window_option() {
     clear();
 }
 // FNX_DS41_ASK_NARROW: which card asks, what the setting needs, and the pick counts that go with the role
+// tools/ds41_request_diff.hpp, by which ds41_share_test compares on the cards: a request to the pool and a card's list of experts, spoilt one way at a time. Each fault gets its own name, and what nobody reads is
+// counted apart from it.
+struct ListedJob { int w, n, y[16], out[16]; };   // (src/kernels.hpp's Job, which needs CUDA's headers)
+void test_request_diff() {
+    namespace cpu = fnx::cpu;
+    cpu::MbLayout L;
+    L.k_in = 64, L.n_out = 64, L.parts = 2, L.max_ent = 8, L.slots = 4;
+    std::vector<uint64_t> was(L.bytes() / 8), is;
+    for (size_t i = 0; i < was.size(); ++i) was[i] = (i + 1) * 0x9e3779b97f4a7c15ull;   // (what earlier windows left)
+    {
+        auto* r = L.req(was.data(), 2);
+        r->seq = 450, r->layer = 2, r->nrows = 5, r->nent = 3, r->flags = 0;
+        for (int e = 0; e < 3; ++e) {
+            auto& m = L.ent(r)[e];
+            m.expert = 10 + e, m.n = e + 1;
+            for (int k = 0; k <= e; ++k) m.row[k] = uint8_t(2 * k), m.w[k] = .25f * float(k + 1);
+        }
+    }
+    using Spoil = std::function<void(cpu::MbReqHead*, cpu::MbEnt*, uint8_t*)>;
+    const auto named = [&](const std::string& want, size_t read, size_t left, const Spoil& spoil) {
+        is = was;
+        auto* r = L.req(is.data(), 2);
+        spoil(r, L.ent(r), L.q8(r));
+        const auto d = fnx::requests_unlike(L, was.data(), is.data());
+        const std::string all = want + " (" + std::to_string(read) + " bytes that somebody reads, " + std::to_string(left) + " behind them)";
+        if (++checks; !d || d.text() != all) failed("requests: '" + d.text() + "', not '" + all + "'");
+    };
+    const size_t row = L.q8_row();
+    is = was;
+    if (++checks; fnx::requests_unlike(L, was.data(), is.data())) failed("requests: a copy differs");
+    named("slot 2: sequence number 386, not 450", 1, 0, [](auto* r, auto*, auto*) { r->seq -= 64; });
+    named("slot 2: layer 3, not 2", 1, 0, [](auto* r, auto*, auto*) { ++r->layer; });
+    named("slot 2: rows of the window 4, not 5", 1, 0, [](auto* r, auto*, auto*) { --r->nrows; });
+    named("slot 2: entries 2, not 3", 1, 0, [](auto* r, auto*, auto*) { --r->nent; });
+    named("slot 2: flags 1, not 0", 1, 0, [](auto* r, auto*, auto*) { ++r->flags; });
+    named("slot 2: entry 1: expert 12, not 11", 1, 0, [](auto*, auto* e, auto*) { ++e[1].expert; });
+    named("slot 2: entry 1: its number of rows 3, not 2", 1, 0, [](auto*, auto* e, auto*) { ++e[1].n; });
+    named("slot 2: entry 2: its row 1 is the window's 3, not 2", 1, 0, [](auto*, auto* e, auto*) { ++e[2].row[1]; });
+    named("slot 2: entry 2: its row 2 has another weight", 1, 0, [](auto*, auto* e, auto*) { e[2].w[2] = std::nextafter(e[2].w[2], 2.f); });
+    named("slot 2: row 4 of the input", 1, 0, [&](auto*, auto*, auto* q) { q[4 * row] ^= 1; });
+    named("slot 2: the CPU's answer", 1, 0, [&](auto* r, auto*, auto*) { reinterpret_cast<char*>(r)[L.req_bytes()] ^= 1; });
+    named("slot 2: entry 0: expert 11, not 10", 4, 0, [](auto*, auto* e, auto*) { const auto old = e[1]; e[0].expert = old.expert, e[0].n = 1, e[0].row[0] = 4, e[0].w[0] = .5f; });   // (an entry of another window within the count)
+    named("slot 2: the head's unused words", 0, 1, [](auto* r, auto*, auto*) { r->pad[3] ^= 1; });
+    named("slot 2: behind the last entry, 5: behind its last row, 7 has another weight", 0, 1, [](auto*, auto* e, auto*) { reinterpret_cast<char*>(&e[5].w[7])[0] ^= 1; });
+    named("slot 2: entry 0: behind its last row, 1 has another weight", 0, 1, [](auto*, auto* e, auto*) { reinterpret_cast<char*>(&e[0].w[1])[0] ^= 1; });
+    named("slot 2: behind the window's last row, row 5 of the input", 0, 1, [&](auto*, auto*, auto* q) { q[5 * row] ^= 1; });
+    named("slot 2: entry 2: expert 13, not 12", 1, 1, [](auto* r, auto* e, auto*) { r->pad[0] ^= 1, ++e[2].expert; });   // (what is read comes first)
+
+    std::vector<ListedJob> list(3), now;
+    for (int i = 0; i < 3; ++i) {
+        list[size_t(i)].w = 20 + i, list[size_t(i)].n = i + 1;
+        for (int r = 0; r < 16; ++r) list[size_t(i)].y[r] = r, list[size_t(i)].out[r] = 16 * i + r;
+    }
+    const auto job = [&](const std::string& want, size_t read, size_t left, const std::function<void()>& spoil) {
+        now = list, spoil();
+        const auto d = fnx::jobs_unlike(list.data(), now.data(), list.size());
+        const std::string all = want + " (" + std::to_string(read) + " bytes that somebody reads, " + std::to_string(left) + " behind them)";
+        if (++checks; !d || d.text() != all) failed("jobs: '" + d.text() + "', not '" + all + "'");
+    };
+    if (++checks; fnx::jobs_unlike(list.data(), list.data(), list.size())) failed("jobs: a list differs from itself");
+    job("job 1 of 3: expert 22, not 21", 1, 0, [&] { ++now[1].w; });
+    job("job 1 of 3: its number of rows 3, not 2", 1, 0, [&] { ++now[1].n; });
+    job("job 2 of 3: its row 2 is the window's 3, not 2", 1, 0, [&] { ++now[2].y[2]; });
+    job("job 2 of 3: its row 0 goes to 33, not 32", 1, 0, [&] { ++now[2].out[0]; });
+    job("job 0 of 3: behind its last row, 1 is the window's 2, not 1", 0, 1, [&] { ++now[0].y[1]; });
+}
 void test_asking_card() {
     const std::pair<std::vector<int>, int> stages[] = {   // the slices of a stage's cards, in blocks; who asks
         {{26, 26, 10, 10}, 3}, {{19, 29, 12, 12}, 3}, {{27, 27, 9, 9}, 3}, {{29, 12, 19, 12}, 3}, {{29, 12, 19, 13}, 1}, {{20, 16}, 1},   // the last of the narrowest
@@ -2898,6 +2965,7 @@ int main() {
         test_admit_overlap();
         test_window_option();
         test_asking_card();
+        test_request_diff();
         test_faulted_engine();
         if (fnx::NCARD == 8) test_eight(us, me, ds);
         else test_device_staging(fnx::NCARD == 4 ? p4 : p6, us);

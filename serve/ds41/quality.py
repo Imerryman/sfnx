@@ -16,7 +16,8 @@ Why the code does not count for 2: whoever wrote this rule knew its figures for 
 Why 2 is not about the mean of the KL: a few undecided places make that up. Today's own scores of the code are 0.00002 to 0.00033 apart, and a harmless setting would miss a comparison of means 47 times in 100.
 That comparison is shown, without a verdict.
 
-Exit code: 0 ANSWER_SUM passed, 1 it did not, 2 cannot be judged: a file is missing or not the same places, the experts did not move, or a control is itself too far off for 1 or 3."""
+Exit code: 0 ANSWER_SUM passed, 1 it did not, 2 cannot be judged: a file is missing or not the same places, the experts did not move, or a control is itself too far off for 1 or 3.
+The rounded sums, which run behind everything that ANSWER_SUM is judged by, have verdicts of their own: without their files they cannot be judged, and ANSWER_SUM can. (Changed at 16:40 UTC, before there was a score.)"""
 import math
 import re
 import statistics
@@ -86,9 +87,13 @@ def main():
     folder, arms = Path(sys.argv[1]), {}
     for arm, name in ARMS.items():
         texts = {}
+        missing = [f"score-{text}-{a}.lgr" for text in TEXTS for a in ("today", arm) if not (folder / f"score-{text}-{a}.lgr").exists()]
+        if missing and arm in ("rounded", "all"):
+            print(f"{name}: CANNOT BE JUDGED: no {', '.join(missing)}")
+            continue
+        if missing: cannot("no " + ", ".join(missing))
         for text in TEXTS:
             files = [folder / f"score-{text}-{a}.lgr" for a in ("today", arm)]
-            if missing := [f.name for f in files if not f.exists()]: cannot("no " + ", ".join(missing))
             (pa, a), (pb, b) = map(load, files)
             if pa != pb or len(a) != 680 or [s[0] for s in a] != [s[0] for s in b]: cannot(f"{files[1].name}: not the same 680 places as today's")
             texts[text] = Places(list(zip(a, b)))
@@ -106,7 +111,7 @@ def main():
         if c["five"].mean > MOST or c["five"].same < FIRST: cannot(f"a control is itself too far off: {c['five'].mean:.1e} nats a place, first choice the same at {c['five'].same:.2%}")
     theirs, most_far = sum(c["four"].loud for c in controls) / 2, max(c["five"].far for c in controls)
     passed = {}
-    for arm in ("order", "rounded", "all"):
+    for arm in (a for a in ("order", "rounded", "all") if a in arms):
         five, four = arms[arm]["five"], arms[arm]["four"]
         rule = [(f"at most {MOST} nats a place: {five.mean:.2e}", five.mean <= MOST),
                 (f"noise without the code at most {LOUDER} times the controls': {four.loud:.4f} against {theirs:.4f}, {four.loud / theirs if theirs else 0:.3f} times", four.loud <= LOUDER * theirs),

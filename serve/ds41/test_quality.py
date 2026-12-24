@@ -73,6 +73,12 @@ class Quality(unittest.TestCase):
     def test_the_rounded_sums_own_limit(self):   # each text by itself; it says nothing about ANSWER_SUM
         self.wants(0, ["yes", "yes", "yes", "NO", "NO"], name="rounded sums", rounded_prose={"shift": .15})
 
+    def test_without_the_rounded_scores(self):   # they run behind all that ANSWER_SUM is judged by: if they end the lab, its verdict stands
+        said = self.wants(0, ["yes"] * 4, without={("prose", "rounded"), ("long", "all")})
+        self.assertIn("rounded sums: CANNOT BE JUDGED: no score-prose-rounded.lgr\n", said)
+        self.assertIn("rounded, all: CANNOT BE JUDGED: no score-long-all.lgr\n", said)
+        self.wants(1, ["yes", "NO", "yes", "yes"], order={"shift": .0223}, without={("code", "rounded")})
+
     def test_what_cannot_be_judged(self):
         for how in ({"swaps": ()}, {"swaps": (300,)}, {"swaps": (300, 300)}, {"without": {("prose", "moved2")}}, {"without": {("long", "today")}}, {"order_agent": {"first": 8}}, {"moved1_think": {"shift": 0}},
                     {"moved1": {"shift": .09}}, {"moved2": {"turned": 4}}):

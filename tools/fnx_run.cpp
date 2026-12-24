@@ -59,6 +59,7 @@
 #include <cuda_runtime.h>
 #include <dlfcn.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <unistd.h>
 #include <iterator>
 #include <stdexcept>
@@ -68,7 +69,9 @@
 #include "../src/pipe_chan.hpp"
 #if FNX_DS41
 #include "../src/ds41_runtime.hpp"
+#include "../src/ds41_load_options.hpp"
 #include "../src/ds41_phase_report.hpp"
+#include "../src/ds41_window_option.hpp"
 #include "../src/ds41_verify_timing.hpp"
 #include <iomanip>
 #include <sstream>
@@ -1137,6 +1140,7 @@ static bool args_ok(int argc, char** argv) {
 static bool lane_phase_timing() {
     const auto value = fnx::env_int("FNX_DS41_PHASE_TIMING", 0);
     if (value != 0 && value != 1) throw std::runtime_error("FNX_DS41_PHASE_TIMING: 0 or 1");
+    if (value && !(fnx::ds41::pool_enabled() && fnx::ds41::trace_calls_option())) throw std::runtime_error("FNX_DS41_PHASE_TIMING=1 needs the DS41 CPU pool and FNX_DS41_CPU_TRACE_CALLS=1..4096");
     return value != 0;
 }
 
@@ -1890,6 +1894,78 @@ static int turns_run(fnx::Model& m, const std::string& run) {
 }
 #endif
 
+// "@FNX_NAME=VALUE": the setting for the runs after it ("@FNX_NAME=": unset). False: the run is none of these.
+static bool lab_set(const std::string& run) {
+    if (run.empty() || run[0] != '@') return false;
+    const size_t eq = run.find('=');
+    if (eq == std::string::npos || eq < 5 || run.compare(1, 4, "FNX_")) throw std::runtime_error("lanes_decode: @FNX_NAME=VALUE, not '" + run + "'");
+    const std::string name = run.substr(1, eq - 1), value = run.substr(eq + 1);
+    if ((value.empty() ? unsetenv(name.c_str()) : setenv(name.c_str(), value.c_str(), 1)) != 0) throw std::runtime_error("lanes_decode: " + run + ": " + std::strerror(errno));
+    return true;
+}
+#if FNX_DS41
+// The files that a run names, and how much it asks of them
+static void lab_files(const std::string& run) {
+    const size_t eq = run.find('=');
+    const std::string kind = eq == std::string::npos ? "" : run.substr(0, eq);
+    if (kind == "turns") return;   // (its table is the run's own to look at)
+    if (kind == "bulk" || kind == "parked") { (void) ref_tokens(run.c_str() + eq + 1); return; }
+    if (kind != "logits" && kind != "states") {
+        const auto lanes = lane_prompts(run).size();
+        if (lanes < 1 || lanes > size_t(fnx::MAXT)) throw std::runtime_error("a run of 1.." + std::to_string(fnx::MAXT) + " prompts");
+        return;
+    }
+    std::vector<std::string> a;
+    std::istringstream in(run.substr(eq + 1));
+    for (std::string x; std::getline(in, x, ',');) a.push_back(x);
+    if (a.size() != 4) throw std::runtime_error(kind == "logits" ? "logits=PROMPT.bin,CONT.lgr|last:N,T,OUT.lgr" : "states=PROMPT.bin,last:N,T,OUT.bin");
+    const size_t tokens = ref_tokens(a[0].c_str()).size(), last = size_t(score_last(a[1]));
+    if (const int rows = score_rows(a[2], fnx::MAXT); kind == "states" && (!last || rows < 1 || last + 1 >= tokens)) throw std::runtime_error("states=PROMPT.bin,last:N,T,OUT.bin with fewer tokens than the prompt has");
+    if (last ? last >= tokens : access(a[1].c_str(), R_OK) != 0) throw std::runtime_error(last ? "the prompt has " + std::to_string(tokens) + " tokens" : a[1] + ": " + std::strerror(errno));
+    const size_t slash = a[3].rfind('/');
+    if (const std::string folder = slash == std::string::npos ? "." : a[3].substr(0, slash + 1); access(folder.c_str(), W_OK)) throw std::runtime_error(folder + ": " + std::strerror(errno));
+}
+// All runs of a lab, before the model is loaded: a line that could not work ends here after a second, and not behind minutes of loading. Each run's settings are as the "@FNX_NAME=VALUE"s before it leave them, read by
+// the functions that its Engine and the lab read them with later. Not looked at: what the file, the cards or the load decide, and settings that are a plain 0 or 1. In a process of its own, since some are read once.
+// Returns 0, or the exit code; what is wrong goes to stderr.
+static int lab_starts(const std::vector<std::string>& runs) {
+    std::fflush(stdout), std::fflush(stderr);
+    const pid_t child = fork();
+    if (child < 0) throw std::runtime_error(std::string("lanes_decode: fork: ") + std::strerror(errno));
+    if (!child) {
+        std::string at = "what the load reads";
+        int answer = 0;
+        try {
+            const auto load = fnx::ds41::load_options(0);
+            const char* nodes = std::getenv("FNX_CPU_POOL_NODES");
+            const int parts = nodes ? 1 + int(std::count(nodes, nodes + std::strlen(nodes), ',')) : 2;   // (not named: as many as the box has, which nobody knows here)
+            (void) fnx::ds41::trace_calls_option();
+            for (const auto& run : runs) {
+                at = run;
+                if (lab_set(run)) continue;
+                lab_files(run);
+                const auto on = [](const char* name) { return fnx::env_int(name, 0) == 1; };
+                try {
+                    fnx::ds41::window_fits(fnx::ds41::window_option(), load.cpu_pool, on("FNX_DS41_SUM_FIRST"), on("FNX_DS41_DENSE_FAST") && on("FNX_DS41_ATTN_FAST") && on("FNX_DS41_ATTN_MMA"));
+                    if (load.cpu_pool) (void) fnx::ds41::service_option(parts), (void) fnx::ds41::adapting_option(load.adapt.swaps > 0);
+                    (void) fnx::ds41::adapt_reset_option();
+                } catch (const std::exception&) {
+                    if (run.rfind("bulk=", 0) && run.rfind("turns=", 0)) throw;   // (those say that they failed, and the lab goes on)
+                }
+                (void) lane_phase_timing();
+            }
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "lanes_decode: before the model is loaded: %s: %s\n", at.c_str(), e.what());
+            answer = 2;
+        }
+        std::fflush(stderr), _exit(answer);
+    }
+    int status = 0;
+    while (waitpid(child, &status, 0) < 0) if (errno != EINTR) throw std::runtime_error(std::string("lanes_decode: waitpid: ") + std::strerror(errno));
+    return WIFEXITED(status) ? WEXITSTATUS(status) : 2;
+}
+#endif
+
 static int lanes_decode(fnx::Model& m, const fnx::Mtp* mtp, int n, const std::vector<std::string>& runs, bool require_block) {
     const int K = (int) fnx::env_int("FNX_BDECODE_K", require_block ? 5 : 3);
     const int LK = (int) fnx::env_int("FNX_BDECODE_LK", 15);
@@ -1904,15 +1980,8 @@ static int lanes_decode(fnx::Model& m, const fnx::Mtp* mtp, int n, const std::ve
     for (const auto& run : runs) {
         // "@NAME=VALUE" sets a setting for the runs after it ("@NAME=" unsets it): what an Engine reads when it is made can
         // be compared on one loaded model. What the model's load read stays as it was.
-        if (!run.empty() && run[0] == '@') {
-            const size_t eq = run.find('=');
-            if (eq == std::string::npos || eq < 5 || run.compare(1, 4, "FNX_")) {
-                std::fprintf(stderr, "lanes_decode: @FNX_NAME=VALUE, not '%s'\n", run.c_str());
-                return 2;
-            }
-            const std::string name = run.substr(1, eq - 1), value = run.substr(eq + 1);
-            if ((value.empty() ? unsetenv(name.c_str()) : setenv(name.c_str(), value.c_str(), 1)) != 0) { std::perror("lanes_decode"); return 1; }
-            std::printf("lanes_decode set %s=%s\n", name.c_str(), value.c_str());
+        if (lab_set(run)) {
+            std::printf("lanes_decode set %s\n", run.c_str() + 1);
             std::fflush(stdout);
             continue;
         }
@@ -3134,6 +3203,12 @@ int main(int argc, char** argv) {
         }
 #endif
         if (!args_ok(argc, argv)) return 2;   // before the model's minutes of loading
+#if FNX_DS41
+        if (mode == "lanes_decode" && argc >= 6) {
+            if (const int rc = lab_starts({argv + 5, argv + argc})) return rc;
+            if (fnx::env_int("FNX_BDECODE_CHECK", 0) == 1) return std::printf("lanes_decode: every run could start\n"), 0;   // (serve/ds41/rehearse.sh: no model and no card)
+        }
+#endif
         fnx::set_split_context((int) fnx::env_int("FNX_MAX_CTX", 4096), (int) fnx::env_int("FNX_LANES", 1), !FNX_DS41);
         fnx::Model m(argv[1]);
         return fnx_run_cmd(&m, argc, argv);
