@@ -26,6 +26,14 @@ struct Case {
         for (size_t q = 0; q < id.size(); ++q) id[q] = (int) q;
         return compare(run_pool(pool, M, bs[i], id), want[i], A->parts(), (size_t) M.s.n_out, why);
     }
+    bool run_sum(CpuPool& pool, size_t i, std::string& why) const {   // of two parts, added up by the pool (Batch::sum)
+        std::vector<int> id(bs[i].ent.size());
+        for (size_t q = 0; q < id.size(); ++q) id[q] = (int) q;
+        Out sum = want[i];
+        const size_t half = (size_t) MB_ROWS * (size_t) M.s.n_out;
+        for (size_t v = 0; v < half; ++v) sum.v[v] += sum.v[half + v];
+        return compare(run_pool(pool, M, bs[i], id, true), sum, 1, (size_t) M.s.n_out, why);
+    }
 };
 // a down that waits block by block for its activations, and one of MXFP4 behind i-quants
 const std::vector<LayerKinds> IQ_KINDS{{iq::Kind::IQ2_XXS, iq::Kind::IQ3_XXS}, {iq::Kind::IQ2_S, iq::Kind::MXFP4}};

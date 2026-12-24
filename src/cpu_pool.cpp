@@ -294,12 +294,17 @@ struct alignas(64) CpuPool::Dispatch {
 };
 
 // A run's batches as one: its window rows in the batches' order, an entry a distinct expert.
-struct alignas(64) CpuPool::Plan {
-    // (these 64 bytes are one line, written for every run and read by every job; what stays the same between runs begins behind them)
+struct alignas(64) PlanHead {   // written for every run, read by every job
     const Batch* b = nullptr;
-    LayerKinds kinds;   // of its layer
-    int T = 0, ne = 0, split = 1, dn_rows = 64, nbands = 0;
+    LayerKinds kinds;    // of its layer
+    bool sum = false;    // one of the batches wants it
+    uint8_t split = 1;   // a block's gate / up jobs
+    uint32_t run = 0;    // the runs with a sum are counted, for joined_
+    int T = 0, ne = 0, dn_rows = 64, nbands = 0;
     int jobs[MB_MAX_PARTS] = {}, gu_e[MB_MAX_PARTS] = {};   // a part's jobs; its gate / up jobs an entry
+};
+static_assert(sizeof(PlanHead) == 64, "one cache line: every thread fetches it anew for every run");
+struct CpuPool::Plan : PlanHead {
     // [entry]: its expert, arena slot and rows, and its first row slot (slots numbered by ascending expert id)
     LineVector<int> id, slot, n, slot0;
     LineVector<int> lpt;      // the run order: entries, most rows first, ties by expert id
@@ -439,6 +444,7 @@ CpuPool::CpuPool(const NumaArena& a, const PoolOpts& o) : a_(a), o_(o), plan_(st
         for (size_t i = 0; i < E * nb; ++i) new (&pt->blk_cnt[i]) std::atomic<uint8_t>(0);
         part_.push_back(std::move(pt));
     }
+    joined_ = std::vector<Joined>((size_t) s.n_out / 8);
     // where each part's arena pages are, once: a part read across QPI loses about half its bandwidth, and nothing else
     // would show it (mbind refused, a first touch that could not pin, memory the node could not give)
     for (int p = 0; p < P; ++p) {
@@ -609,6 +615,7 @@ void CpuPool::run(const Batch* bs, int nb, uint32_t* masks, Last* dispatch) {
         for (int p = 0; p < parts(); ++p)
             if (!b.out[p]) bad("no output rows for part " + std::to_string(p));
         if (b.out_stride < (size_t) s.n_out) bad("output stride " + std::to_string(b.out_stride));
+        if (b.sum && parts() != 2) bad("a sum of " + std::to_string(parts()) + " parts");
         ++P.stamp;
         for (int i = 0; i < b.nent; ++i) {
             const MbEnt& e = b.ent[i];
@@ -697,7 +704,7 @@ void CpuPool::run(const Batch* bs, int nb, uint32_t* masks, Last* dispatch) {
                 P.forms[(size_t) P.row[(size_t) (P.slot0[(size_t) e] + f)]] |= with <= iqk::FEW ? 1 : 2;
             }
     }
-    P.split = o_.gu_split ? o_.gu_split : P.ne <= 2 ? 2 : 1;
+    P.split = (uint8_t) (o_.gu_split ? o_.gu_split : P.ne <= 2 ? 2 : 1);
     P.dn_rows = o_.dn_rows ? o_.dn_rows : std::max(64, (s.n_out / 32 + 7) / 8 * 8);
     P.dn_rows = std::min(P.dn_rows, s.n_out);
     P.nbands = (s.n_out + P.dn_rows - 1) / P.dn_rows;
@@ -705,6 +712,10 @@ void CpuPool::run(const Batch* bs, int nb, uint32_t* masks, Last* dispatch) {
         P.gu_e[p] = part_[(size_t) p]->nbp * P.split;
         P.jobs[p] = 1 + P.T + P.ne * P.gu_e[p] + P.ne * P.nbands;
     }
+
+    P.sum = false;
+    for (int m = 0; m < nb; ++m) P.sum |= bs[m].sum;
+    if (P.sum && ++P.run == 0) P.run = 1;   // (0: never one)
 
     const double t0 = now_us();
     for (int p = 0; p < parts(); ++p) part_[(size_t) p]->prep.store(0, std::memory_order_relaxed);
@@ -883,19 +894,34 @@ template <bool IQ> void CpuPool::job_dn(int p, int ei, int band) {
     }
     // the band's last job (of every entry): each window row's entries, weighted, by ascending expert id
     if (Q.band_cnt[band].fetch_add(1, std::memory_order_acq_rel) + 1 != P.ne) return;
+    // Batch::sum: the part that comes second to a band has the other's there, and writes the two together. Both at once: each writes its own, and the later of them adds the two up. a + b is b + a, so the
+    // bits are the same whoever it was
+    if (P.sum) FNX_POOL_AT(join, p, band);
+    const bool second = P.sum && joined_[(size_t) band].run.load(std::memory_order_acquire) == P.run;
     for (int t = 0; t < P.T; ++t) {
         const int at = P.rl_at[(size_t) t], cnt = P.rl_at[(size_t) t + 1] - at;
         if (!cnt) continue;
         const Batch& B = P.b[P.of[(size_t) t]];
-        float* out = B.out[p] + (size_t) P.t0(t) * B.out_stride + n0;
+        const size_t place = (size_t) P.t0(t) * B.out_stride + n0;
+        const float* other = second && B.sum ? B.out[1 - p] + place : nullptr;
+        float* out = B.out[other ? 0 : p] + place;
         const int* rs = &P.rl_s[(size_t) at];
         const float* rw = &P.rl_w[(size_t) at];
         for (int v = 0; v < nr; v += 8) {
             __m256 acc = _mm256_setzero_ps();
             for (int k = 0; k < cnt; ++k)
                 acc = _mm256_fmadd_ps(_mm256_set1_ps(rw[k]), _mm256_loadu_ps(Q.y + (size_t) rs[k] * s.n_out + n0 + v), acc);
-            _mm256_storeu_ps(out + v, acc);
+            _mm256_storeu_ps(out + v, other ? _mm256_add_ps(acc, _mm256_loadu_ps(other + v)) : acc);
         }
+    }
+    if (!P.sum || second) return;
+    FNX_POOL_AT(alone, p, band);
+    if (joined_[(size_t) band].run.exchange(P.run, std::memory_order_acq_rel) != P.run) return;
+    for (int t = 0; t < P.T; ++t) {
+        const Batch& B = P.b[P.of[(size_t) t]];
+        if (!B.sum || P.rl_at[(size_t) t] == P.rl_at[(size_t) t + 1]) continue;
+        float *to = B.out[0] + (size_t) P.t0(t) * B.out_stride + n0, *from = B.out[1] + (size_t) P.t0(t) * B.out_stride + n0;
+        for (int v = 0; v < nr; v += 8) _mm256_storeu_ps(to + v, _mm256_add_ps(_mm256_loadu_ps(to + v), _mm256_loadu_ps(from + v)));
     }
 }
 
@@ -1240,6 +1266,7 @@ bool MbService::serve(int bi, int s, uint32_t seq) {
     if (rows > pool_.max_rows()) return refuse(MB_ERR_LIMIT);   // its own reason: the entry count itself was legal
     MbRespHead* a = L.resp(base, s);
     uint32_t mask = 0;
+    int parts = pool_.parts();   // that a reader has to add up
     const bool tracing = !trace_.empty();
     CpuPool::Last dispatch;
     if (nent > 0) {
@@ -1254,6 +1281,8 @@ bool MbService::serve(int bi, int s, uint32_t seq) {
         b.lim = o_.lim.size() == 1 ? o_.lim[0] : o_.lim[(size_t) layer];
         for (int p = 0; p < pool_.parts(); ++p) b.out[p] = L.part(a, p, 0);
         b.out_stride = L.part_row();
+        b.sum = pool_.parts() == 2 && o_.sum && o_.sum->load(std::memory_order_relaxed);
+        if (b.sum) parts = 1;
         try {
             const auto turn = pool_.turn(true);
             // Stopped, or its card's window given up, while it waited for the pool: like a request that nobody has begun with.
@@ -1267,7 +1296,7 @@ bool MbService::serve(int bi, int s, uint32_t seq) {
     }
     a->rows = mask;
     a->err = MB_OK;
-    a->parts = (uint32_t) pool_.parts();
+    a->parts = (uint32_t) parts;
     // With tracing, a reader that saw the answer must see its record in the next snapshot too.
     std::unique_lock<std::mutex> lk(mu_, std::defer_lock);
     if (tracing) lk.lock();

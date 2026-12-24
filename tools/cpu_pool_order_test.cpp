@@ -1,6 +1,6 @@
 // The pool's dispatch with the orders forced that nobody can wait for: src/cpu_pool.cpp compiled in here, so that threads can be
 // stopped at the points it names (FNX_POOL_AT) and its state read and set by hand.
-//   no argument: all; --callers: the one that is for ThreadSanitizer above all (the others are fit for it too)
+//   no argument: all; --callers: the one that is for ThreadSanitizer above all (the others are fit for it too); --sum: the two parts' sum alone, a few seconds
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -26,7 +26,7 @@
 #include <vector>
 
 namespace orders {
-enum Point { take, job, report, claim, piece, look, wait, idle };
+enum Point { take, job, report, claim, piece, look, wait, idle, join, alone };
 void at(Point, int part, long what);
 }
 #define FNX_POOL_AT(point, part, what) ::orders::at(::orders::point, part, (long) (what))
@@ -69,6 +69,8 @@ std::atomic<bool> log_pieces{false}, jitter{false}, counting{false};
 std::mutex log_mu;
 std::vector<long> pieces;                       // read, in order (one worker)
 std::array<std::array<std::atomic<int>, 4096>, 2> ran;   // [part][job]
+std::atomic<long> watched{-1};                           // a band: how often each part wrote its own rows of it by themselves
+std::array<std::atomic<int>, 2> wrote_alone;
 
 void at(Point p, int part, long what) {
     if (p == piece && log_pieces.load(std::memory_order_relaxed)) {
@@ -76,6 +78,7 @@ void at(Point p, int part, long what) {
         pieces.push_back(what);
     }
     if (p == job && counting.load(std::memory_order_relaxed)) ran[(size_t) part][(size_t) what].fetch_add(1);
+    if (p == alone && what == watched.load(std::memory_order_relaxed)) wrote_alone[(size_t) part].fetch_add(1);
     one.pass(p, what), two.pass(p, what);
     if (jitter.load(std::memory_order_relaxed)) {
         static std::atomic<unsigned> seed{1};
@@ -419,6 +422,52 @@ void test_whole(const Case& c) {
     if (fails == fails0) ok("a guess after " + std::to_string(guesses) + " others that came on top of one another: read whole each time, and no more");
 }
 
+// Batch::sum: the part that comes second to a band of columns adds the other's rows to its own. Every order in which the two can meet there, with one thread a part (part 0's is the caller): one is through before
+// the other looks, either way round; or both look before either has said that it is through, and then either is the first to say so. And many threads held at random
+void test_sum(const Case& c) {
+    const int fails0 = fails;
+    std::string why;
+    int met = 0;
+    const char* const names[] = {"part 0 through before part 1 looks", "part 1 through before part 0 looks", "both look first, part 0 done first", "both look first, part 1 done first"};
+    for (size_t i = 0; i < c.bs.size(); ++i)
+        for (const long band : {0L, 5L})
+            for (int order = 0; order < 4; ++order) {
+                CpuPool pool(*c.A, opts(1, LONG));
+                watched.store(band), wrote_alone[0].store(0), wrote_alone[1].store(0);
+                const Point where = order < 2 ? join : alone;
+                const bool zero_last = order % 2;   // (part 0 comes, or adds up, last)
+                Hold &last = one, &first = two;
+                last.arm(where, band, zero_last);
+                if (order >= 2) first.arm(where, band, !zero_last);
+                bool right = false;
+                std::thread runner([&] {
+                    caller = true;
+                    right = c.run_sum(pool, i, why);
+                });
+                const bool there = last.held(names[order]) && (order < 2 || first.held(names[order]));
+                if (there) {
+                    first.go();
+                    if (!settles([&] { return pool.joined_[(size_t) band].run.load() == 1; })) fail(std::string("a sum, ") + names[order] + ": the first of them never said that it was through");   // (the pool's first run)
+                }
+                first.go(), last.go();
+                runner.join();
+                const int w0 = wrote_alone[0].load(), w1 = wrote_alone[1].load();
+                if (!right) fail(std::string("a sum, ") + names[order] + ", batch " + std::to_string(i) + ", band " + std::to_string(band) + ": " + why);
+                if (there && (w0 != (order != 1) || w1 != (order != 0))) fail(std::string("a sum, ") + names[order] + ": the parts wrote rows of their own " + std::to_string(w0) + " and " + std::to_string(w1) + " times");
+                met += there;
+            }
+    watched.store(-1);
+    int runs = 0;
+    {
+        CpuPool pool(*c.A, opts(4, LONG));
+        caller = true, jitter.store(true);
+        for (const uint64_t t0 = now_ns(); now_ns() - t0 < 2000000000ull && fails == fails0; ++runs)
+            if (!c.run_sum(pool, (size_t) runs % c.bs.size(), why)) fail("a sum, threads held at random: " + why);
+        caller = false, jitter.store(false);
+    }
+    if (fails == fails0) ok("the two parts' sum: the four orders in which they meet at a band, " + std::to_string(met) + " times, and " + std::to_string(runs) + " batches with threads held at random, bit for bit");
+}
+
 }  // namespace orders
 
 int main(int argc, char** argv) {
@@ -431,9 +480,9 @@ int main(int argc, char** argv) {
     }).detach();
     try {
         const Case single(topology().nodes[0], 1), pair(topology().nodes[0], 2), iq_pair(topology().nodes[0], 2, IQ_KINDS);
-        orders::test_callers(pair);
-        orders::test_callers(iq_pair);
-        if (only != "--callers") {
+        if (only != "--sum") orders::test_callers(pair), orders::test_callers(iq_pair);
+        if (only != "--callers") orders::test_sum(pair), orders::test_sum(iq_pair);
+        if (only != "--callers" && only != "--sum") {
             orders::test_bell(single);
             orders::test_dropped(single);
             orders::test_first_first(single);

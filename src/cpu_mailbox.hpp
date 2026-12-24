@@ -93,7 +93,7 @@ struct MbRespHead {   // a response's first 64 bytes
     uint32_t seq;     // written last by the host: the request's seq, or seq ^ MB_ABORT
     uint32_t rows;    // bit t: part[p][t] holds window row t's partial output for every part p
     uint32_t err;     // MbErr: 0 when answered
-    uint32_t parts;   // the pool's NUMA parts (every one's partial is summed by the card)
+    uint32_t parts;   // how many there are for the card to add up: one for each of the pool's NUMA nodes, or 1 if the pool has done it (SvcOpts::sum)
     uint32_t pad[12];
 };
 static_assert(sizeof(MbRespHead) == 64, "MbRespHead: one cache line");
