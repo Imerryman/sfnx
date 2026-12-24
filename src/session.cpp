@@ -176,9 +176,11 @@ bool Session::is_eos(int t) const { return std::find(eos_.begin(), eos_.end(), t
 
 // A read that is stopped on its way, or fails, leaves by a throw. What it has put into the cache by then takes of the budget like everything else
 void Session::read(const std::vector<int>& prompt, GenStats& st, const std::function<void(int, int)>& progress, const ReadHints& hints) {
+    const auto t0 = std::chrono::steady_clock::now();
     try {
         read_prompt_(prompt, st, progress, hints);
     } catch (...) {
+        st.prompt_ms = ms_since(t0);   // (a read that is stopped or gives way took its time as well, and its DONE says so)
         evict(0);
         throw;
     }
