@@ -1,8 +1,9 @@
 """One forced text scored by several settings (the lab's logits= runs), against each other and against the CPU reference.
 
-    python3 judge.py REF.lgr|- A.lgr B.lgr [C.lgr ...]
+    python3 judge.py [--limit KL,FIRST] REF.lgr|- A.lgr B.lgr [C.lgr ...]
 
 A, B, ...: .lgr files of the same text; the first is what the others are compared with. REF: bin/ds41_ref's logits for it, or - for none.
+--limit: exit 1 if one of them is further from A than KL nats a place in the mean, or has less than this share of its first choices.
 KL over both sides' top 64; every position where a file's first choice is not A's, with each side's two best and the reference's."""
 import json
 import math
@@ -37,15 +38,23 @@ def kl(a, b):   # a token outside a side's 64 has that side's 64th logit: an upp
     return sum(math.exp(p) * (p - q) for t in set(am) | set(bm) for p, q in ((am.get(t, a[3][-1]) - a[1], bm.get(t, b[3][-1]) - b[1]),))
 
 
-def against(a, b):
+def distance(a, b):
     k = [kl(x, y) for x, y in zip(a, b)]
-    return f"KL mean {sum(k) / len(k):.1e} max {max(k):.1e}, first choice agrees {sum(x[2][0] == y[2][0] for x, y in zip(a, b))} of {len(k)}"
+    return sum(k) / len(k), max(k), sum(x[2][0] == y[2][0] for x, y in zip(a, b)), len(k)
 
 
-files = sys.argv[2:]
+def against(a, b):
+    return "KL mean {:.1e} max {:.1e}, first choice agrees {} of {}".format(*distance(a, b))
+
+
+args = sys.argv[1:]
+limit = [float(x) for x in args[1].split(",")] if args[0] == "--limit" else None
+if limit: args = args[2:]
+files = args[1:]
 runs = [load(f) for f in files]
-ref = None if sys.argv[1] == "-" else load(sys.argv[1])
-for f, r in zip(files[1:] + ([sys.argv[1]] if ref else []), runs[1:] + ([ref] if ref else [])):
+ref = None if args[0] == "-" else load(args[0])
+for f, r in zip(files[1:] + ([args[0]] if ref else []), runs[1:] + ([ref] if ref else [])):
+    if limit and len(r[1]) != len(runs[0][1]): raise SystemExit(f"{f}: {len(r[1])} places, not {len(runs[0][1])}")
     n = min(len(r[1]), len(runs[0][1]))
     if r[0] != runs[0][0] or [s[0] for s in r[1][:n]] != [s[0] for s in runs[0][1][:n]]:
         raise SystemExit(f"{f}: another text")
@@ -58,3 +67,6 @@ for f, r in zip(files[1:], runs[1:]):
         if a[2][0] != b[2][0]:
             best = lambda s: f"{word(s[2][0])} {s[3][0]:.3f}, {word(s[2][1])} {s[3][1]:.3f}"
             print(f"   at {i}: {best(a)} | {best(b)}" + (f" | reference {best(ref[1][i])}" if ref and i < len(ref[1]) else ""))
+far = [f for f, r in zip(files[1:], runs[1:]) if limit and not (distance(runs[0][1], r[1])[0] <= limit[0] and distance(runs[0][1], r[1])[2] >= limit[1] * len(r[1]))]
+for f in far: print(f"{f}: further from {files[0]} than {limit[0]} nats a place or {limit[1]:.1%} of its first choices")
+sys.exit(bool(far))

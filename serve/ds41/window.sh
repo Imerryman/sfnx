@@ -8,8 +8,10 @@
 #   PARTS=more, 22 minutes: the six settings behind the eight (WIN_MORE), all on top of all eight, and all but one; two groups, the long text and three writers with and without them.
 #   BUT=NAME,NAME: which to leave out one at a time; none: 16 minutes. WITH=FNX_NAME=VALUE,...: settings of another part of the engine that one arm more has on top of them.
 #   PARTS=rest, 13 minutes: with all fourteen (and WITH) what PARTS=alone does with the eight, and a temperature of 0.6: a prompt in windows of 32 rows, one read in bulk beside a stream, experts that move, the ring's tags
-#   beginning again, no graphs, and the card that comes late (LATE=CARD,WINDOW: another than 1,40; with FNX_DS41_ASK_NARROW 3 is the one that asks the CPU).
-#   ROUNDED=1 with it: WITH has a setting that adds in another order (FNX_DS41_ANSWER_SUM). Its scores are then for a comparison by their distance (kl-with.lgr against scores-today.lgr).
+#   beginning again, no graphs, and the card that comes late (LATE=CARD,WINDOW: another than 1,40; with ASK_NARROW it has to be one that asks the CPU, 3 on 32/32/16/16 GB).
+#   SAME=NAME,NAME: window settings on top that may change nothing: not a bit of the scores, not a token of the greedy texts, and not a token of a sampled pair, which draws by its windows. WITH's come behind
+#   them, everything once more with those on; there the sampled pair is held to nothing (another draft pass, another plan), it only has to come to its end.
+#   ROUNDED=1: WITH has a setting that adds in another order (FNX_DS41_ANSWER_SUM). Then its scores are judged by their distance from today's: KL (0.0003 nats a place) and FIRST (0.995 of the first choices).
 # It ends with 0 only if every test passed and every run came, with the settings, tokens, scores and sizes it was asked for. Where a test fails its setting stays out of the lab, with
 # what needs it, and the end is 1 all the same. So is a lab that ran out of time (HOLD: the seconds there are).
 # ONLY=tests: the first part alone; another lab can ask that before it turns the settings on. SKIP=NAME,NAME (or SKIP=none): no tests, the lab without those settings.
@@ -122,6 +124,7 @@ if [[ $PARTS == *alone ]]; then
 fi
 more=; for k in $extras; do [[ $off == *" $k "* ]] || more+=" $k"; done
 with=; without=; for x in ${WITH//,/ }; do with+=" @$x"; without+=" @${x%%=*}="; done
+same=; for x in ${SAME//,/ }; do same+=" @$pre$x=1"; done; [[ -z $same || $PARTS == rest ]] || { miss "SAME is for PARTS=rest"; exit 2; }
 if [[ $PARTS == more ]]; then
     runs="$(arm) $Q $L $(scores today) $(arm $all) $Q $(scores all) $(arm $all $more) $Q $(scores more)${with:+$with $Q $(scores with)} $G $L $three$without $(arm $all) $G $L $three"
     [[ -n ${BUT:-} ]] || BUT=$more
@@ -134,8 +137,8 @@ if [[ $PARTS == more ]]; then
 fi
 if [[ $PARTS == rest ]]; then   # what PARTS=alone does with the eight, with all fourteen
     with_scores=$(scores with); [[ ${ROUNDED:-0} == 0 ]] || with_scores=${with_scores/scores-with/kl-with}
-    runs="$(arm) $Q $warm $(scores today) $other $(arm $all $more) $warm$with $Q $with_scores $other $rare"   # (the sampled pair before WITH: such a stream draws by its windows, and the planner cuts them by the time of a draft pass)
-    who=${LATE:-1,40} late="$(arm $all $more)$with @FNX_DS41_LATE_CARD=${LATE:-1,40} @FNX_PIPE_GROUPS=2 $P"
+    runs="$(arm) $Q $warm $(scores today) $other $(arm $all $more) $warm${same:+$same $Q $warm $(scores same)}$with $Q${with:+ $warm} $with_scores $other $rare"
+    who=${LATE:-1,40} late="$(arm $all $more)$same$with @FNX_DS41_LATE_CARD=${LATE:-1,40} @FNX_PIPE_GROUPS=2 $P"
 fi
 export FNX_MAX_CTX=262144 FNX_DS41_POOL_POSITIONS=${POSITIONS:-262144}
 python3 serve/ds41/window_check.py list 192 $runs > /out/asked.txt; say "$(wc -l < /out/asked.txt) runs asked for (asked.txt)"
@@ -153,7 +156,11 @@ done
 say "a given text's scores: the same bits in $same arms, today's among them"
 python3 serve/ds41/table.py /out window >> /out/summary.txt
 grep busy /out/window.log | cut -c1-260 >> /out/summary.txt
-python3 serve/ds41/window_check.py /out window 192 ${who:+late=$who} $runs >> /out/summary.txt || miss "the settings or the windows of the lab"
+if [[ ${ROUNDED:-0} != 0 ]]; then
+    python3 serve/ds41/judge.py --limit ${KL:-0.0003},${FIRST:-0.995} - /out/scores-today.lgr /out/kl-with.lgr > /out/judge.txt 2>&1 || miss "the scores with WITH's settings are too far from today's, or not there"
+    sed -e 's#/out/##g' -e 's#\.lgr##g' /out/judge.txt | cut -c1-200 >> /out/summary.txt
+fi
+python3 serve/ds41/window_check.py /out window 192 ${who:+late=$who} $runs ${late:-} >> /out/summary.txt || miss "the settings or the windows of the lab"
 python3 serve/ds41/same_tokens.py /out/window.log 192 $runs >> /out/summary.txt || miss "the lab's runs: what of them stands above"
 say "window: $([[ $bad == 0 ]] && echo "all as it should be" || echo "NOT AS IT SHOULD BE")"
 exit $bad

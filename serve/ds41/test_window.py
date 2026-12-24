@@ -94,14 +94,32 @@ class Window(unittest.TestCase):
         for run in ("h_long_py +today's; .*BULK_ROWS=0", "h_long_py +all and more; .*BULK_ROWS=0", "h_rust>l_13584 +all and more; .*BULK_BESIDE=8.*DRAFT_FAST=2", "h_rust +all and more; .*ADAPT=1", "h_rust +today's; .*ADAPT=1",
                     "h_story +all and more; .*RING_TAGS=64"): self.assertRegex(self.asked, run)
         self.broken("the lab ended with 0, not with 1", "if me == 'fnx_run': code = 0", PARTS="rest", SKIP="none")
-        served = dict(PARTS="rest", SKIP="none", LATE="3,40", WITH="FNX_DS41_ASK_NARROW=1,FNX_DS41_ONE_FENCE=1,FNX_DS41_ANSWER_SUM=1")
-        self.right(ROUNDED="1", **served)
-        self.assertRegex(self.asked, "h_rust +all and more and ASK_NARROW, ONE_FENCE; .*ANSWER_SUM=1")
-        late = "if me == 'fnx_run':\n lines[:] = [x.replace('LATE_CARD=3,40', 'LATE_CARD=1,40') for x in lines]"
-        self.broken("the runner was given 1,40, not 3,40", late, ROUNDED="1", **served)
         # the sampled pair with all fourteen writes what it writes with today's settings
         self.broken("writes something else", "if me == 'fnx_run':\n t = 0\n for i, x in enumerate(lines):\n  if x.startswith('lanes_decode set FNX_BDECODE_TEMP='): t += x.endswith('0.6')\n"
                                              "  if t == 2 and ' ids lane=1' in x: lines[i] = re.sub(r' \\d+$', ' 1000', x); break", PARTS="rest", SKIP="none")
+
+    def test_settings_on_top_of_the_rest(self):
+        """window.sh's closing run for three settings: two that may change nothing, one that adds in another order, and the card that asks the CPU comes late"""
+        served = dict(PARTS="rest", SKIP="none", LATE="3,40", SAME="ASK_NARROW,ONE_FENCE", WITH="FNX_DS41_ANSWER_SUM=1", ROUNDED="1")
+        said = self.right(**served)
+        self.assertRegex(said, "scores-today vs kl-with: KL mean .* first choice agrees 680 of 680")
+        two = "all and more and ASK_NARROW, ONE_FENCE"
+        for run in (rf"h_lru,h_rust +{two}; BDECODE_TEMP=0.6; [^A]*ADAPT=0; ADAPT_RESET=1; BULK_ROWS=4096$", rf"scores +{two}; ADAPT=0; ADAPT_RESET=1; BULK_ROWS=4096$", rf"h_rust +{two}; ADAPT=0; ADAPT_RESET=1; BULK_ROWS=4096$",
+                    rf"h_lru,h_rust +{two}; BDECODE_TEMP=0.6; .*ANSWER_SUM=1", rf"scores +{two}; .*ANSWER_SUM=1", rf"h_story +{two}; .*ANSWER_SUM=1.*RING_TAGS=64"): self.assertRegex(self.asked, re.compile(run, re.MULTILINE))
+        third = "if me == 'fnx_run':\n t = 0\n for i, x in enumerate(lines):\n  if x.startswith('lanes_decode set FNX_BDECODE_TEMP='): t += x.endswith('0.6')\n  if t == {} and ' ids lane=1' in x: lines[i] = re.sub(r' \\d+$', ' 1000', x); break"
+        self.broken("writes something else", third.format(3), **served)   # the sampled pair with the two that may change nothing
+        self.right(**{**served, "fault": third.format(4)})                # and with the sum, too: that one is of its own kind, and may write what it likes
+        scores = "if me == 'fnx_run':\n f = pathlib.Path([x.split(',')[-1] for x in args if x.startswith('logits=') and '{}' in x][0]); d = bytearray(f.read_bytes()); {}; f.write_bytes(d)"
+        self.broken("a given text's scores, same.lgr: not today's", scores.format("scores-same", "d[-1] ^= 1"), **served)
+        self.broken("too far from today's", scores.format("kl-with", "[d.__setitem__(slice(28 + 520 * i, 32 + 520 * i), bytes([9, 0, 0, 0])) for i in range(4)]"), **served)   # (four other first choices in 680)
+        self.broken("too far from today's, or not there", "if me == 'fnx_run':\n pathlib.Path([x.split(',')[-1] for x in args if 'kl-with' in x][0]).unlink()", **served)
+        for fault, says in (("lines[:] = [x.replace('LATE_CARD=3,40', 'LATE_CARD=1,40') for x in lines]", "the runner was given 1,40, not 3,40"),
+                            ("errors[:] = [x.replace('cards 3 7 ask', 'cards 0 4 ask') for x in errors]", "card 3 asks the CPU for nothing, 0 and 4 do"),
+                            ("errors[:] = [x.replace('; cards 3 7 ask the CPU', '') for x in errors]", "card 3 asks the CPU for nothing, nobody knows which do"),
+                            ("k = [i for i, x in enumerate(errors) if 'window settings' in x][-1]; errors[k] = errors[k].replace(', FNX_DS41_ASK_NARROW', '')", "a card that is late: its Engine had all and more and ONE_FENCE on")):
+            self.broken(says, "if me == 'fnx_run':\n " + fault, **served)
+        code, said = self.window(**{**served, "PARTS": "more"})
+        self.assertNotEqual(code, 0, said)
 
     def test_the_tests_alone(self):
         self.right(ONLY="tests")
