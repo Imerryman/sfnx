@@ -22,6 +22,7 @@
 #                                                          what the engine says about its pages: the fewest free, who was parked, paused or waited for one (18 min)
 #   first_hour8.sh placement BUILD8 CUT [START...]         placement8.sh, a load a start: today, half, half, today (8 min each); after two it says what they differ by. Under 1% in every kind
 #                                                          of text: that is enough
+#   first_hour8.sh script PROFILE BUILD8 CUT [VAR=...]     agents that play a recorded script (script_agents.sh; a lab build with fixed replies): WHAT=record once a set, then WHAT=play SCRIPT=... for every arm
 #   first_hour8.sh serve BUILD8 CUT [VAR=...]              the served profile on this box's 127.0.0.1:8097 for somebody else's clients (relay.py), the recorder beside it without texts, 90 minutes or until runs/TIME-serve8/enough
 #                                                          is there; MINUTES=
 #   first_hour8.sh poly BUILD8 CUT [VAR=...]               Polyglot runs with the served profile, POLY_RUNS="ds41-low:low:80" (polyglot_side.sh says what else), WORKERS=2, MINUTES=120 until no
@@ -189,6 +190,8 @@ case ${1:-} in
     arms) arms "${@:2}";;
     arm) one_arm "${@:2}";;
     room) room "${@:2}";;
+    script) profile "$2"   # script PROFILE BUILD CUT [VAR=...]: WHAT=record|play, AS=NAME, SCRIPT=, PARTS="four six two one", MORE="--set ... --lengths real"
+        held "script$N-${AS:-${WHAT:?record or play}}" "$3" "${LIMIT:-2700}" script_agents.sh "$4" LABEL=script "WHAT=${WHAT:?record or play}" "SCRIPT=${SCRIPT:-}" "PARTS=${PARTS:-}" "ARGS=${MORE:-}" POOL="$POOL" "${how[@]}" "SET=$set" "${@:5}";;
     serve) profile "${FROM:-1024}"
         SIDE="$here/serve_side.sh" YIELD='' held "serve$N" "$2" "$((60 * ${MINUTES:-90} + 1500))" polyglot.sh "$3" "STEP_LIMIT=$((60 * ${MINUTES:-90} + 600))" "${how[@]}" "SET=${set:+$set }FNX_DS41_POOL_POSITIONS=$POOL" "${@:4}";;
     poly) profile "${FROM:-1024}"; : "${POLY_RUNS:?which runs: NAME:EFFORT:MOST or NAME:EFFORT::OTHER}"; export POLY_RUNS WORKERS=${WORKERS:-2} RESTARTS=${RESTARTS:-3} MINUTES=${MINUTES:-120}
