@@ -897,6 +897,15 @@ Calib calibrate(CpuPool& pool, int layer, float lim, const CalibOpts& o) {
     return c;
 }
 
+void CpuPool::near(std::vector<Near>& v) const {
+    const Plan& P = *plan_;
+    const auto add = [&](const auto& x, size_t most) { v.push_back({(const char*) x.data(), std::min(x.size(), most) * sizeof x[0]}); };
+    v.push_back({(const char*) &P, sizeof P});
+    for (const auto* x : {&P.id, &P.slot, &P.n, &P.slot0, &P.lpt, &P.order, &P.canon, &P.of, &P.rl_at}) add(*x, 48);   // by entry, or by window row
+    add(P.row, 96), add(P.w, 96), add(P.rl_s, 96), add(P.rl_w, 96);                                                        // by pick
+    add(P.entry, P.entry.size()), add(P.mark, P.mark.size()), add(P.seen, P.seen.size());                                  // by expert
+}
+
 // ---------------------------------------------------------------- the mailbox service
 namespace {
 constexpr int STOP_QUIET_US = 20000;   // stop()'s last sweeps end after this long with nothing found
@@ -920,6 +929,12 @@ MbService::MbService(CpuPool& pool, const std::vector<Box>& boxes, const SvcOpts
     // the per-request tables at their largest now: serve() allocates nothing
     slots_.resize(std::max<size_t>(1, ent_copy_.size()));
     seen_exp_.assign((size_t) s.nexp, 0);
+    const auto add = [&](const void* p, size_t bytes) { near_.push_back({(const char*) p, bytes}); };
+    pool.near(near_);
+    add(slots_.data(), std::min<size_t>(slots_.size(), 64) * sizeof slots_[0]), add(seen_exp_.data(), seen_exp_.size()), add(ent_copy_.data(), std::min<size_t>(ent_copy_.size(), 24) * sizeof ent_copy_[0]);
+    for (int l = 0; l < A.layers(); ++l) add(A.slots_at(l), (size_t) s.nexp * sizeof(int));
+    add(q8_copy_.data(), std::min(q8_copy_.size(), (size_t) 12 * box_[0].layout.q8_row()));   // (a window's usual rows)
+    near_i_ = near_.size();
     if (o_.lim.size() != 1 && o_.lim.size() != (size_t) A.layers())
         throw std::runtime_error("MbService: the activation's clamp for one layer or every layer (" + std::to_string(o_.lim.size()) + " given)");
     if (o_.idle_us < 0 || o_.nap_us < 1) throw std::runtime_error("MbService: idle_us / nap_us");
@@ -1141,6 +1156,22 @@ bool MbService::serve(int bi, int s, uint32_t seq) {
     return true;
 }
 
+// A run streams tens of megabytes of weights through the L3, and what leaves the L3 leaves the cores' own caches too. So the few KB that this thread needs for the next request were gone with every run, and
+// a request began with a hundred trips to RAM, 10 us and more with the cards waiting. While there is nothing to do they are fetched again (to be written, most of them), a little between two looks at the
+// mailboxes: right behind a run, and then every NEAR_US, a fraction of the time in which the weights read ahead go once through the L3
+void MbService::keep_near() {
+    constexpr int NEAR_US = 150, LINES = 64;
+    if (near_i_ == near_.size()) {
+        const auto now = std::chrono::steady_clock::now();
+        if (now < near_next_) return;
+        near_next_ = now + std::chrono::microseconds(NEAR_US), near_i_ = near_at_ = 0;
+    }
+    for (int n = LINES; n-- && near_i_ < near_.size();) {
+        const Near& r = near_[near_i_];
+        asm volatile("prefetchw %0" :: "m"(r.p[near_at_]));
+        if ((near_at_ += 64) >= r.bytes) ++near_i_, near_at_ = 0;
+    }
+}
 void MbService::loop() {
     if (o_.cpu >= 0 && !pin_self(o_.cpu)) std::fprintf(stderr, "cpu pool: the mailbox service could not pin itself to CPU %d\n", o_.cpu);
     fp_default();
@@ -1174,8 +1205,10 @@ void MbService::loop() {
         if (any) {
             last = std::chrono::steady_clock::now();
             polls = 0;
+            near_i_ = near_.size(), near_next_ = last;
             continue;
         }
+        if (o_.near && o_.near->load(std::memory_order_relaxed)) keep_near();
         if (o_.idle) try {
             o_.idle();
         } catch (const std::exception& ex) {

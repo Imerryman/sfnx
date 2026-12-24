@@ -77,6 +77,7 @@ inline std::pair<int, int> part_cores(int nc, int k, int idx, int spare) {
     return {from, std::max(std::min(from + 1, to), to - spare)};
 }
 
+struct Near { const char* p = nullptr; size_t bytes = 0; };   // memory that a request needs before the pool's threads have anything to do
 class CpuPool {
 public:
     struct Last {
@@ -125,6 +126,7 @@ public:
     static constexpr int WARM_MAX = 8;
     void warm(int layer, const int* slots, int n);
     uint64_t warmed() const { return warmed_.load(std::memory_order_relaxed); }   // bytes read so
+    void near(std::vector<Near>& v) const;   // adds what run() reads and writes of its own for a window's few rows and experts
     const NumaArena& arena() const { return a_; }
     int parts() const { return (int) part_.size(); }
     int max_rows() const { return o_.max_rows; }
@@ -203,6 +205,7 @@ struct SvcOpts {
     std::vector<float> lim;  // the activation's clamp by layer (one value: every layer)
     static constexpr size_t max_trace_calls = 4096;
     size_t trace_calls = 0;  // keep this many recent successful dispatches; zero disables the trace
+    const std::atomic<bool>* near = nullptr;  // keep the service's own memory in the caches while it waits (MbService::keep_near) while it says so. Null: never
     const std::atomic<bool>* sum = nullptr;   // answers in one part (Batch::sum) while it says so; the readers have to know. Null: never
     // On the service's thread, each empty by default: `after` with a request once it is answered (what to expect next:
     // CpuPool::warm), `idle` at every poll that finds none.
@@ -283,6 +286,11 @@ private:
     // call may write that slot's next call while this one is computed), sized at start for every box's largest
     std::vector<MbEnt> ent_copy_;
     std::vector<uint8_t> q8_copy_;
+    // keep_near: what is fetched again, how far it has come, and when it begins anew
+    std::vector<Near> near_;
+    size_t near_i_ = 0, near_at_ = 0;
+    std::chrono::steady_clock::time_point near_next_{};
+    void keep_near();
     void loop();
     bool serve(int bi, int s, uint32_t seq);
     void answer_abort(int bi, int s, uint32_t seq, uint32_t err);

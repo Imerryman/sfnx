@@ -526,6 +526,7 @@ TB make_batch(const Model& M, Rng& r, int layer, int T, const std::vector<int>& 
 }
 
 constexpr uint32_t SENTINEL = 0x7fc0deadu;
+const std::atomic<bool> always{true};
 
 struct Out {
     std::vector<float> v;   // [parts][MB_ROWS][n_out]
@@ -1444,6 +1445,7 @@ void test_service_trace(int node) {
     CpuPool pool(*arena, po);
     const MbLayout layout{shape.k_in, shape.n_out, 1, 8, 8};
     SvcOpts so;
+    so.near = &always;   // (a service that keeps its memory near gives the same answers)
     so.lim = {model.lim};
     Rng r(49);
     const TB small = make_batch(model, r, 0, 1, {1}, "width 1");
@@ -1609,6 +1611,7 @@ void test_mailbox(const Model& M, NumaArena& A, const std::vector<TB>& bs, const
     L.max_ent = 64;
     L.slots = 8;
     SvcOpts so;
+    so.near = &always;   // (a service that keeps its memory near gives the same answers)
     so.lim = {M.lim};
     so.idle_us = 20000;
     {   // sequence: two stages' mailboxes, one service; tags and calls over the slots, a quarter of the calls answered

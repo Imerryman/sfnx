@@ -271,6 +271,7 @@ struct CpuTier {
     std::atomic<std::FILE*> request_log{nullptr};
     std::unique_ptr<ExpertGuess> guess;   // FNX_DS41_WARM; the service's callbacks use it
     std::atomic<int> warm{0};             // the present Engine's: experts guessed a layer
+    std::atomic<bool> near{false};        // the present Engine's FNX_DS41_POOL_NEAR: the service keeps what the next request needs in its caches
     std::atomic<bool> answer_sum{false};  // the present Engine's FNX_DS41_ANSWER_SUM: the pool adds its two parts up, and the cards read one
     std::atomic<int> hint{0};             // the present Engine's
     std::array<Hint, NL> hinted{};        // the service's: the last one it read, by layer
@@ -418,7 +419,7 @@ std::shared_ptr<CpuTier> pool_load(Runtime& rt,const Gguf& g,bool pack8){
             warm_layer(seq / 64, layer, &h);
         }
     };
-    t->so.sum = &t->answer_sum;
+    t->so.sum = &t->answer_sum, t->so.near = &t->near;
     t->so.idle = [p = t.get(), warm_layer, read_hints] {
         if (p->hint.load(std::memory_order_relaxed)) read_hints();
         if (!p->warm.load(std::memory_order_relaxed)) return;
@@ -504,6 +505,9 @@ void pool_attach(CardBuf& b){auto& t=*b.runtime->cpu_tier;
         if (sum < 0 || sum > 1 || (sum && t.arena->parts() != 2)) throw std::runtime_error("FNX_DS41_ANSWER_SUM: 0 or 1, for a pool on two NUMA nodes");
         t.guess->restart();
         t.answer_sum = sum != 0;
+        const auto near = env_int("FNX_DS41_POOL_NEAR", 0);
+        if (near < 0 || near > 1) throw std::runtime_error("FNX_DS41_POOL_NEAR: 0 or 1");
+        t.near = near != 0;
         t.warm = int(warm);
         t.hint = int(hint);
         t.score.calls = t.score.asked = t.score.named = 0;
