@@ -18,6 +18,7 @@ from unittest import mock
 import urllib.request
 
 from front import server
+from front.test_engine_run import Scripted
 
 
 FAKE = r'''import json, queue, sys, threading, time
@@ -222,6 +223,19 @@ class QuietWaitPolicy(unittest.TestCase):
                 self.assertTrue(all(0 < wait <= .5 for wait in waits), 'cancellation uses bounded blocking waits')
                 engine._send.assert_not_called()
                 self.assertNotIn('STOP', engine.proc.stdin.getvalue())
+
+
+class GoneBeforeItsTurn(Scripted):
+    def test_one_whose_client_goes_while_it_gets_the_control_lines(self):
+        """In the moment in which its turn comes: nothing of it is sent to the engine, and the lines are the next one's."""
+        e, gone = self.engine, threading.Event()
+        lines = e.run.ctl
+        self.script = lambda c: ["T 7", "DONE 1 5 5.0 1.0 stop 0 0 0"] if c.startswith("GEN") else []
+        e.run.ctl = mock.Mock(release=lines.release, locked=lines.locked, acquire=lambda timeout: (lines.acquire(timeout=timeout), gone.set())[0])
+        self.assertEqual(self.go(self.tokens, self.request([1] * 5, 9, gone))(), [])
+        self.assertEqual((self.procs[0].sent, lines.locked(), e.waiting, e.wait_lens), ([], False, 0, []))
+        self.assertEqual(self.go(self.tokens, self.request([2] * 5, 9))(), [7])
+        self.assertEqual(self.procs[0].sent, ["GEN 9 2,2,2,2,2"])
 
 
 if __name__ == '__main__':

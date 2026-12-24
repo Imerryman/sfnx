@@ -15,7 +15,8 @@
 // windows, answers its first token as T + DONE, then BADM <slot> 1 if it goes on; decoding slots share windows (a row
 // each and their drafts: src/batch.hpp; one row each with FNX_BATCH_DRAFTS=0) and stream BT <slot> <id> ... BDONE <slot>
 // <produced> <finish> <ms> <drafts_accepted> <drafts_offered> <rounds> (the batched windows after its first token;
-// drafts 0 with FNX_BATCH_DRAFTS=0). BSTOP <slot> ends a decoding slot, or its prompt read at the next chunk (DONE ...
+// drafts 0 with FNX_BATCH_DRAFTS=0). BWAIT <slot>, every ten seconds: the one in that slot has to wait, for the K/V pool is
+// full (INFO waits=1). BSTOP <slot> ends a decoding slot, or its prompt read at the next chunk (DONE ...
 // cancel, then BADM <slot> 0), and so does a STOP for the request decoding in a slot; BYIELD <slot> ends its prompt
 // read at the next chunk (YIELDED <slot> <read> <number>). Its lane is then nobody else's until its next BGEN, or until
 // BGONE <slot> <number> says that it does not come. STOP, BSTOP and BYIELD act on the requests whose lines came before
@@ -587,7 +588,7 @@ struct Server {
     Server(const Args& args, fnx::Model& model, fnx::Engine& eng, Input& input) : a(args), m(model), e(eng), in(input) {
         number_of = [this](const std::string& line) {
             const std::string what = line.substr(0, line.find(' '));
-            if (what == "BT" || what == "BDONE") return slots[(size_t) std::atoi(line.c_str() + what.size())].number;
+            if (what == "BT" || what == "BDONE" || what == "BWAIT") return slots[(size_t) std::atoi(line.c_str() + what.size())].number;
             return what == "PP" || what == "T" || what == "DONE" || what == "BADM" || what == "YIELDED" || what == "RESUME" || what == "ERR" ? about : 0;
         };
 #if FNX_DS41
@@ -814,9 +815,22 @@ struct Server {
         save_routes();
     }
 
+    // BWAIT <slot>, every ten seconds: a stream that has no window because the K/V pool is full, or a request that is let in once there are pages for its
+    // prompt. The front end stops one of which it hears nothing while the others write (stream_silence_s): these two only wait.
+    std::chrono::milliseconds wait_word{10000};
+    std::chrono::steady_clock::time_point waits_said{};
+    void say_waits(int let_in = -1) {
+        const auto now = std::chrono::steady_clock::now();
+        if (now - waits_said < wait_word) return;
+        waits_said = now;
+        for (int i = 0; i < (int) slots.size(); ++i)
+            if (i == let_in || slots[(size_t) i].paused || slots[(size_t) i].sat_out > 0) say("BWAIT " + std::to_string(i));
+    }
+
     // one window for every decoding slot: a row each
     // The decoding slots' next window, or one of theirs already on its way. false: none ran, every one of them waits for a page.
     bool decode_step() {
+        say_waits();
         window_at = std::chrono::steady_clock::now();
         if (!pipe.empty()) {
             bool stopped = false;
@@ -1037,8 +1051,15 @@ struct Server {
                              e.last_capture_ms, prompt_cards.c_str(), spans().c_str());
             }
 #endif
-            if (in.stop_now) throw Interrupted{done};
-            if (slot >= 0 ? in.yielded(slot, seq) || in.bstopped(slot, seq) : solo_yield_to(seq) >= 0) throw Interrupted{done};
+            if (in.stop_now || (slot >= 0 && in.bstopped(slot, seq))) throw Interrupted{done};
+#if FNX_DS41
+            constexpr bool last = false;
+#else
+            // At most a first window's rows left: the read's first token is next, sooner than the way could be given. A pass's chunks are
+            // reported one by one once all of it is read: what the lane holds by now says whether it was the last
+            const bool last = std::max(done, e.lane_pos(e.lane())) >= total - fnx::MAXT;
+#endif
+            if (!last && (slot >= 0 ? in.yielded(slot, seq) : solo_yield_to(seq) >= 0)) throw Interrupted{done};
             if (!any_decoding()) return;
 #if FNX_DS41
             if (served) return;
@@ -1050,11 +1071,8 @@ struct Server {
 #else
             const auto t0 = std::chrono::steady_clock::now();
             const std::chrono::duration<double> pass = t0 - *since;
-            // nothing after the last pass (at most a first window's rows left): the read's first token is next, and then its
-            // lane decodes with the others. A prompt of one pass reads as fast as without a share. A pass's chunks are
-            // reported one by one once all of it is read: what the lane holds by now says whether it was the last
-            const int read = std::max(done, e.lane_pos(e.lane()));
-            const double budget_s = read < total - fnx::MAXT ? pass.count() * read_share / (1.0 - read_share) : 0.0;
+            // nothing after the last pass: then the read's lane decodes with the others. A prompt of one pass reads as fast as without a share
+            const double budget_s = last ? 0.0 : pass.count() * read_share / (1.0 - read_share);
 #endif
             try {
                 if (joins_now(slot, done, total)) {
@@ -1281,6 +1299,7 @@ struct Server {
                 say("BADM " + std::to_string(i) + " 0");
                 return;
             }
+            say_waits(i);
             decode_step();
             drain_pipe();
         }
@@ -1605,7 +1624,7 @@ int main(int argc, char** argv) {
 #else
         const char* solo = "";
 #endif
-        say("INFO engine=sfnx version=0.2 numbers=1 spec=" + std::to_string(a.K) + " conversation_cache_mib=" + std::to_string(a.cache_mib) + " turn=" + std::to_string(TURN) +
+        say("INFO engine=sfnx version=0.2 numbers=1 waits=1 spec=" + std::to_string(a.K) + " conversation_cache_mib=" + std::to_string(a.cache_mib) + " turn=" + std::to_string(TURN) +
             (a.batch > 1 ? " batch_slots=" + std::to_string(a.batch) + " slot_cache=1" + solo : ""));
         say("READY " + std::to_string(a.max_ctx) + " stop");
         std::thread reader([&] { in.run(); });

@@ -190,6 +190,13 @@ bin/ds41_merge_test: build/tool_ds41_merge_test.o build/ds41_attn.o build/ds41_k
 	@mkdir -p bin
 	$(NVCC) $(NVFLAGS) -o $@ $^
 
+# the kernels behind src/ds41_tries.hpp against the ones they stand in for: every byte, and times by turns (one card, no model file). Each has its kernels' source inside
+DS41_BIN += bin/ds41_tries_attn_test bin/ds41_tries_bulk_test
+DS41_GOALS += bin/ds41_tries_attn_test bin/ds41_tries_bulk_test
+bin/ds41_tries_bulk_test: build/tool_ds41_tries_bulk_test.o build/ds41_attn.o build/ds41_kernels.o build/ds41_model.o build/gguf.o
+	@mkdir -p bin
+	$(NVCC) $(NVFLAGS) -o $@ $^ -lcublas -lcuda
+
 # the CPU pool's answer on its way to a stage's cards, in two parts and in one (two or four cards of one socket; no model file)
 DS41_BIN += bin/ds41_answer_test
 DS41_GOALS += bin/ds41_answer_test
@@ -204,6 +211,7 @@ bin/ds41_code_test: build/tool_ds41_code_test.o build/ds41_attn.o build/ds41_ker
 	$(NVCC) $(NVFLAGS) -o $@ $^
 bin/ds41_contract_test: src/ds41_window_option.hpp tools/score_args.hpp   # (which of these settings run together; what a scoring run is asked for: checks without a card)
 bin/ds41_contract_test: tools/ds41_request_diff.hpp src/cpu_mailbox.hpp   # (what ds41_share_test compares by)
+bin/ds41_contract_test: src/ds41_tries.hpp src/ds41_sets.hpp
 # the bulk read's kernels against sums on the host, the CPU arena's experts among them (one card, no model file)
 DS41_BIN += bin/ds41_bulk_test
 DS41_GOALS += bin/ds41_bulk_test
@@ -367,6 +375,10 @@ bin/split_plan: tools/split_plan.cpp src/ff_split.hpp src/ff_split_gguf.hpp src/
 	mkdir -p bin && g++-14 -O2 -std=c++17 -Wall $(CPU_DEFS) -o $@ tools/split_plan.cpp src/gguf.cpp
 bin/kv_capacity: tools/kv_capacity.cpp src/kv_capacity.hpp src/kernels.hpp src/model.hpp src/card_split.hpp build/ncard build/model
 	mkdir -p bin && g++-14 -O2 -std=c++17 -Wall -I$(CUDA)/include $(CPU_DEFS) -o $@ tools/kv_capacity.cpp
+# an 8-bit activation block's sum, held to fp16's range
+bin/q8_sum_test: tools/q8_sum_test.cpp src/q8_sum.hpp
+	mkdir -p bin && g++-14 -O2 -std=c++17 -Wall -I$(CUDA)/include -o $@ tools/q8_sum_test.cpp
+test-bin: bin/q8_sum_test
 bin/kv_layout_test: tools/kv_layout_test.cpp src/kv_capacity.hpp src/kernels.hpp src/model.hpp src/card_split.hpp build/ncard build/model
 	mkdir -p bin && g++-14 -O2 -std=c++17 -Wall -I$(CUDA)/include $(CPU_DEFS) -o $@ tools/kv_layout_test.cpp
 # the tables a batched window's graph finds its lanes by, for every model that runs in stages: no address in them without room behind it
@@ -599,6 +611,9 @@ build/ds41_attn.o: src/ds41_attn.cu src/ds41_attn.hpp src/ds41_index_warp.hpp sr
 bin/ds41_top_test bin/ds41_attn_test: bin/%: tools/%.cu tools/ds41_attn_test_util.hpp src/ds41_attn.hpp src/ds41_ref.hpp build/ds41_attn.o $(STAMPS)
 	mkdir -p bin
 	$(NVCC) $(DS41_ATTN_FLAGS) -o $@ $< build/ds41_attn.o
+bin/ds41_tries_attn_test: tools/ds41_tries_attn_test.cu tools/ds41_tries_test.hpp $(wildcard src/ds41_attn*) src/ds41_small.cuh src/ds41_pick.cuh src/ds41_pick_share.cuh src/ds41_tries.hpp $(STAMPS)
+	mkdir -p bin
+	$(NVCC) $(DS41_ATTN_FLAGS) -o $@ $<
 # ds41 WP8 attention rules end
 
 # ---- ds41 WP11b

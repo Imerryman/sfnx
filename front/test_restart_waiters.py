@@ -205,5 +205,9 @@ class RestartWaiters(unittest.TestCase):
         self.assertEqual(self.chat("hi")["choices"][0]["message"]["content"], "ok, done.")
 
 
+class RestartWaitersInOrder(test_parallel.InOrder, RestartWaiters):
+    pass
+
+
 if __name__ == "__main__":
     unittest.main()
