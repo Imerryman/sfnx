@@ -404,11 +404,11 @@ void Session::read_prompt_(const std::vector<int>& prompt, GenStats& st, const s
             }
             if (end == root) live_.opening = false;
         }
-        if (live_.ckpts.empty() || live_.ckpts.back()->tokens.size() != end) checkpoint(live_, st);   // (one for the turn close behind it may be there)
+        checkpoint(live_, st);
     }
     // (a read that was stopped on its way has left by a throw: what it left is no state to go on from)
     // Nothing may have been read at all: the lane held the prompt, as a reply's end, and there is no checkpoint yet.
-    if (prompt_checkpoint && caching && (live_.ckpts.empty() || live_.ckpts.back()->tokens.size() != body)) checkpoint(live_, st);
+    if (prompt_checkpoint && caching) checkpoint(live_, st);
     live_.len = body;
     evict(0);
     prompt_ = prompt;
@@ -418,7 +418,10 @@ void Session::read_prompt_(const std::vector<int>& prompt, GenStats& st, const s
                      st.matched, st.reused, std::max(0, st.matched - st.reused), st.saved, st.save_ms, st.restore_ms);
 }
 
+// The state where the lane stands, once: what is left of the conversation's checkpoints begins the lane's text (read_prompt_ lets the others go), so one of that length is
+// this state. Copies would fill the MAX_CKPTS places of a conversation whose last turn is edited again and again.
 void Session::checkpoint(Conv& c, GenStats& st) {
+    if (!c.ckpts.empty() && c.ckpts.back()->tokens.size() == (size_t) e_.pos()) return;
     const auto t0 = std::chrono::steady_clock::now();
     c.ckpts.push_back(e_.save_state(false));
     while (c.ckpts.size() > MAX_CKPTS) c.ckpts.erase(c.ckpts.begin());

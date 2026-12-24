@@ -221,16 +221,16 @@ int stops_fail(int& cases) {
     for (int it = 0; it < 3000; ++it) {
         const size_t n = 2 + size_t(draw(20000)), first = 2 + size_t(draw(it % 2 ? 1500 : 15000));
         const std::vector<size_t> turns{first + size_t(draw(6000)), first + size_t(draw(6000)), n - 1 - size_t(draw(int(std::min<size_t>(n - 1, 60))))};
-        const size_t at = draw(3) ? size_t(draw(int(n))) : 0;
+        const size_t at = it % 40 == 7 ? 1 : draw(3) ? size_t(draw(int(n))) : 0;
         const int keep = draw(3) ? -1 : draw(int(n) + 5);
         const auto p = prompt(qwen, draw(3) ? 8678 : draw(2) ? 33259 : 5, first, turns, n);
         size_t root = 0;
         const auto want = plain_stops(p, at, keep, qwen.turn, root);
         const auto got = fnx::read_stops(p, at, keep, 0, true, qwen);
         expect(got.at == want && got.root == root, "Flash-Next's are no longer what they were");
-        if (at > 1) {   // from a place whose state nobody holds: as from the token before it
+        if (at) {   // from a place whose state nobody holds: as from the token before it (from the first one on: inside the first message, as a read of all of it is)
             auto from = qwen;
-            from.here = true;
+            from.here = true, from.inside = at == 1;
             const auto here = fnx::read_stops(p, at, keep, 0, true, from), before = fnx::read_stops(p, at - 1, keep, 0, true, qwen);
             expect(here.at == before.at && here.root == before.root, "the place a read goes on from");
         }

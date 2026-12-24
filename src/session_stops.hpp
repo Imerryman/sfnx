@@ -37,7 +37,7 @@ struct Stops {
     size_t root = 0;            // of these, where the first message ends that is to be parked as a conversation of its own (0: none is)
     size_t shared = 0;          // and where what it has in common with another conversation ends (0: no stop for that)
 };
-// the last user's turn past at + 1 that begins before `body`; 0: none
+// the last user's turn that begins at token at + 1 or later and before `body`; 0: none
 inline size_t last_turn(const std::vector<int>& prompt, int turn, size_t at, size_t body) {
     for (size_t i = body; i-- > at + 1;)
         if (prompt[i] == turn) return i;
