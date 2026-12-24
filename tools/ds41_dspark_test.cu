@@ -638,13 +638,23 @@ void test_cards(const std::vector<int>& devices, const HeadTables& h, const std:
     const int LANES = K::DS_LANES;
     Dev<char> rows((size_t) K::DS_ROWS * K::Q8_ROW);
     Dev<int> words((size_t) LANES);
-    const auto source = [&](cudaStream_t s) {
-        auto x = std::make_unique<K::DsBlockSource>(w, devices[0], LANES, s);
+    K::DsparkW lean = w;   // (FNX_DS41_DRAFT_CARDS=2: the drafter has no head of its own)
+    lean.head = {};
+    const auto source = [&](cudaStream_t s, bool own_head = true) {
+        auto x = std::make_unique<K::DsBlockSource>(own_head ? w : lean, devices[0], LANES, s);
         x->given_rows = rows.p, x->given_words = words.p;
         return x;
     };
-    auto one = source(alone), all = source(st[0]);
-    const K::DsBlockSource::Card first{devices[0], st[0], {}, 0, border(1)};
+    // `all` scores with the trunk's words on every card, `few` below with the drafter's own on the first
+    auto one = source(alone), all = source(st[0], false);
+    const K::DsBlockSource::Card first{devices[0], st[0], {q.p, d.p}, 0, border(1)}, bare{devices[0], st[0], {}, 0, border(1)};
+    const auto refused = [&](const auto& f, const char* why) {
+        std::string said;
+        try { f(); } catch (const std::exception& e) { said = e.what(); }
+        check(said.find(why) != std::string::npos, std::string("a drafter without a head: not refused, but \"") + said + "\"");
+    };
+    refused([&] { all->attach_cards(bare, others, h.w1.data(), h.w2.data()); }, "have to follow each other");
+    refused([&] { source(st[0], false)->record(); }, "over the cards only");
     all->attach_cards(first, others, h.w1.data(), h.w2.data());
     all->record();
     const auto ask = [&](int L) {
@@ -767,7 +777,7 @@ void test_cards(const std::vector<int>& devices, const HeadTables& h, const std:
     // the tags' numbers begin again
     {
         auto few = source(st[0]);
-        few->attach_cards(first, others, h.w1.data(), h.w2.data());
+        few->attach_cards(bare, others, h.w1.data(), h.w2.data());
         few->pass_end = 4;
         std::swap(few, all);
         for (int k = 0; k < 11; ++k) give(any_rows(2), {rng.below(VOCAB), rng.below(VOCAB)}), same(2, "passes that begin again, " + std::to_string(k), false);

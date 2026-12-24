@@ -256,7 +256,7 @@ void need_whole(const DsparkW& w, const char* who) {
     // WP11a runs the draft whole on one card; the split over a stage's cards (attention groups, FF slices, the
     // vocabulary) and the sums between them are WP11b's
     need(w.ffs == FF && w.v0 == 0 && w.v1 == VOCAB, std::string(who) + ": DSpark whole on the card (its split across a stage is WP11b's)");
-    need(w.embd && w.markov_w1 && w.markov_w2 && w.conf && w.out_norm && w.enc_norm && w.head.q && w.fc.q, std::string(who) + ": its weights");
+    need(w.embd && w.markov_w1 && w.markov_w2 && w.conf && w.out_norm && w.enc_norm && w.fc.q, std::string(who) + ": its weights");
 }
 
 }  // namespace
@@ -412,6 +412,7 @@ void dspark_head(const DsparkW& w, int L, int* drafts, float* conf, const DsScra
     dspark_score(w, L, drafts, conf, s, st);
 }
 void dspark_score(const DsparkW& w, int L, int* drafts, float* conf, const DsScratch& s, cudaStream_t st) {
+    need(w.head.q && w.head.d, "dspark_score: a drafter without a head of its own (FNX_DS41_DRAFT_CARDS=2) drafts over the cards only");
     const int T = L * DS_BLOCK, nv = w.v1 - w.v0;
     dense(w.head, N, nv, 1, s.xq, N / 32, s.logits, nv, T, st, s.ahead, s.once);
     dspark_chain(w, L, drafts, conf, s, st);
@@ -536,7 +537,7 @@ void* DsparkDev::dev(size_t b) {
 
 DsparkDev::~DsparkDev() = default;
 
-DsparkDev::DsparkDev(const Gguf& ds, const Gguf& main, bool keep_q8, bool mx_split) {
+DsparkDev::DsparkDev(const Gguf& ds, const Gguf& main, bool keep_q8, bool mx_split, bool own_head) {
     cu(cudaGetDevice(&device_), "selecting DSpark weight owner");
     auto shape_is = [&](const Tensor& t, int64_t a, int64_t b, int64_t c) {
         need(t.ne[0] == a && t.ne[1] == b && t.ne[2] == c && t.ne[3] == 1, t.name + ": not the shape DSpark's loader is written for");
@@ -687,7 +688,8 @@ DsparkDev::DsparkDev(const Gguf& ds, const Gguf& main, bool keep_q8, bool mx_spl
     const Tensor& emb = main.t("token_embd.weight");
     need(out.type == T_Q8_0 && emb.type == T_Q8_0, "the trunk's head and embedding: Q8_0");
     shape_is(emb, N, VOCAB, 1);
-    w.head = q8s(main, "output.weight", VOCAB, N, false);
+    if (own_head) w.head = q8s(main, "output.weight", VOCAB, N, false);
+    else shape_is(out, N, VOCAB, 1);
     w.v0 = 0;
     w.v1 = VOCAB;
     w.embd = raw(emb);

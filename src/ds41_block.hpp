@@ -113,6 +113,7 @@ private:
     void take_given(int lanes, cudaStream_t st);
     void part(size_t card, int lanes);
     void record_cards(int lanes);
+    void whole() const;   // throws where there is nothing to score with: no head of its own, and no cards attached
     void launch_cards(int lanes);
     void begin_passes();
     void pass(int lanes, bool solo);

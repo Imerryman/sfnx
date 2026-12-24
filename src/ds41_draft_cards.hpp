@@ -1,4 +1,4 @@
-// The drafter's head and its chain over all cards of its stage (FNX_DS41_DRAFT_CARDS=1): the rules and sizes. No CUDA in here.
+// The drafter's head and its chain over all cards of its stage (FNX_DS41_DRAFT_CARDS): the rules and sizes. No CUDA in here.
 //
 // The drafter's blocks run on the stage's first card as before. Then every card scores its own words of the vocabulary, as it holds them of the trunk's head, and in each of the chain's five steps the cards tell each
 // other their best word. THE DRAFTS ARE THE SAME BITS AS ONE CARD'S: no sum goes over the cards. A word's score is one row of the head times the same 8-bit input, and one row of the chain's table times the row of the word
@@ -23,10 +23,12 @@
 #endif
 
 namespace fnx::ds41 {
-inline bool draft_cards_option() {
+// 0: off. 1: on; the drafter keeps its own copy of the head, so an Engine of the same load may do without the other cards. 2: on, and that copy (DRAFT_HEAD) is not loaded: every card scores with its words of the trunk's
+// head, the drafter's card too, and an Engine with 0 is refused.
+inline int draft_cards_option() {
     const auto v = env_int("FNX_DS41_DRAFT_CARDS", 0);
-    if (v != 0 && v != 1) throw std::runtime_error("FNX_DS41_DRAFT_CARDS: 0 or 1");
-    return v == 1;
+    if (v < 0 || v > 2) throw std::runtime_error("FNX_DS41_DRAFT_CARDS: 0, 1 or 2");
+    return int(v);
 }
 
 // WHICH WORD WINS, on one card and on four: the one with the largest score, and of equal scores the one with the LOWEST NUMBER. A score's bits and its word as one number: a larger score is a larger number (-0 is below +0, a
@@ -64,5 +66,6 @@ constexpr size_t draft_card_weights(int words) { return size_t(2) * size_t(words
 constexpr size_t draft_card_buffers(int words) {
     return size_t(DS_ROWS) * (N / 32 * 36) + size_t(DS_ROWS) * size_t(words) * 4 + size_t(DS_LANES) * 160 * 8 + MEET_BOX * 8 + size_t(DS_LANES) * (256 * 2 + 4) + 8;
 }
+constexpr size_t DRAFT_HEAD = size_t(VOCAB) * (N / 32) * 34;   // the drafter's own copy of the head, Q8_0
 constexpr size_t DRAFT_CARD_MARGIN = size_t(16) << 20;   // its graphs, a lane count each, and what the allocator rounds up
 }  // namespace fnx::ds41

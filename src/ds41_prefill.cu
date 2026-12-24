@@ -91,6 +91,7 @@ Engine::Engine(Model& m,int max_ctx,int lanes):m_(m),max_ctx_(max_ctx){
         auto& head = *cb_.at(d.tap_card);
         if (owner.dev != d.owner || !rt.draft_model) throw std::runtime_error("ds41: draft upload disagrees with placement");
         if (ds41::seed_behind_option() && !staged()) throw std::runtime_error("FNX_DS41_SEED_BEHIND=1 needs the layers in two stages");   // (engine_stages.cu launches the seed)
+        if (!d.own_head && !ds41::draft_cards_option()) throw std::runtime_error("FNX_DS41_DRAFT_CARDS=0: the model was loaded with 2, without the drafter's own head");
         auto source = std::make_shared<ds41::DsBlockSource>(*rt.draft_model, m.g, d, rt.plan.lanes, owner.st, rt.mx_split);
         source->attach_taps(head.dev, head.st);
         if (d.owner == d.tap_card) {
@@ -99,7 +100,7 @@ Engine::Engine(Model& m,int max_ctx,int lanes):m_(m),max_ctx_(max_ctx){
             head.draft_rows = source->seed_rows;
         }
         if (ds41::draft_cards_option()) {
-            if (!d.part) throw std::runtime_error("FNX_DS41_DRAFT_CARDS=1 has to be set when the model is loaded, too: the stage's other cards keep room for it");
+            if (!d.part) throw std::runtime_error("FNX_DS41_DRAFT_CARDS has to be set when the model is loaded, too: the stage's other cards keep room for it");
             const Stage& sd = stage(stage_of(d.owner));
             const auto card = [&](int c) {
                 auto& b = *cb_[(size_t) c];

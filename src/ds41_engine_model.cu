@@ -490,7 +490,8 @@ std::shared_ptr<Runtime> make_runtime(const Gguf& g, int prefix) {
         std::fprintf(stderr, "ds41 DSpark plan: CUDA %d, taps CUDA %d, weights %zu B, buffers %zu B, graph/allocator allowance %zu B, reserve %zu B\n",
                      d.owner, d.tap_card, d.weights, d.buffers, DS_GRAPH_MARGIN, d.reserve());
     if (const auto& d = r->plan.draft; d.part)
-        std::fprintf(stderr, "ds41 DSpark plan: its head and chain over the last stage's cards, each other one keeps %zu B free for its part\n", d.part);
+        std::fprintf(stderr, "ds41 DSpark plan: its head and chain over the last stage's cards, each other one keeps %zu B free for its part%s\n", d.part,
+                     d.own_head ? "" : "; the drafter has no head of its own");
     r->engram=std::make_unique<EngramView>(r->plan.model,g,r->donor.get());
     if (const auto bytes = advise_engram(o.engram, r->plan.model, *r->engram, *r->donor))
         std::fprintf(stderr, "ds41 Engram: MADV_RANDOM on %d donor tables, %zu interior bytes\n", EG_LAYERS, bytes);

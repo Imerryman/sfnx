@@ -2412,7 +2412,35 @@ void test_eight(const Layout& main, const Layout& eg, const Layout& draft) {
                 std::printf("synthetic mixed=%d split=%d the draft's head and chain over four cards: %zu MiB each, %lld experts fewer\n", mixed, cut, shared.draft.part >> 20, (long long) lost);
             }
             setenv("FNX_DS41_DRAFT_CARDS", "2", 1);
-            reject(with, "0 or 1");
+            if (owner != 4) reject(with, "the drafter on the last stage's first card");
+            else {   // 2: the drafter's own copy of the head is not loaded either, and its card has that much more room
+                setenv("FNX_DS41_DRAFT_CARDS", "1", 1);
+                const auto shared = with();
+                setenv("FNX_DS41_DRAFT_CARDS", "2", 1);
+                const auto lean = with();
+                expect(load.draft.own_head && shared.draft.own_head && !lean.draft.own_head, "who has a head of its own");
+                expect(DRAFT_HEAD == 703283200u && lean.draft.weights + DRAFT_HEAD == shared.draft.weights && lean.draft.part == shared.draft.part &&
+                       lean.draft.buffers == shared.draft.buffers, "the drafter's weights without its head");
+                for (int k = 0; k < 8; ++k) {
+                    expect(lean.model.cards[k].usable == shared.model.cards[k].usable + (k == 4 ? DRAFT_HEAD : 0), "the head's room on the drafter's card alone");
+                    expect(lean.memory[k].total() <= lean.model.cards[k].usable, "the plan without the drafter's head fits");
+                }
+                expect(lean.model.stages[0].resident == shared.model.stages[0].resident && lean.model.stages[1].resident >= shared.model.stages[1].resident, "no expert lost for it");
+                // The same with the served load's own buffers, where the cut is refined: the card with the room takes a block of the fullest one's, and the stage holds more experts
+                const WindowNeed served = [](const CardPlan& c, const StagePlan&) {
+                    WindowBytes w;
+                    w.ring = size_t(23) << 20, w.scratch = (size_t(640) << 20) + size_t(c.fb1 - c.fb0) * 4096 * 32;
+                    return w;
+                };
+                const auto fine = [&](const char* v) { setenv("FNX_DS41_DRAFT_CARDS", v, 1); return load_plan(p,main,4096,6,{},owner,scratch,DeviceStaging::keep,served); };
+                const auto one = fine("1"), two = fine("2");
+                const auto cut_of = [](const LoadPlan& l) { std::string t; for (int k = 4; k < 8; ++k) t += (k > 4 ? "/" : "") + std::to_string(l.model.cards[k].fb1 - l.model.cards[k].fb0); return t; };
+                const auto won = two.model.stages[1].resident - one.model.stages[1].resident;
+                expect(two.model.stages[0].resident == one.model.stages[0].resident && won >= 40, "the drafter's head makes room for some fifty experts");
+                std::printf("synthetic mixed=%d split=%d without the drafter's own head: %lld experts more, FF blocks %s (with it %s)\n", mixed, cut, (long long) won, cut_of(two).c_str(), cut_of(one).c_str());
+            }
+            setenv("FNX_DS41_DRAFT_CARDS", "3", 1);
+            reject(with, "0, 1 or 2");
             for (const char* v : {"FNX_DS41_DRAFT_CARDS", "FNX_DS41_DRAFT_AHEAD", "FNX_DS41_DRAFT_FAST"}) unsetenv(v);
         }
         p.cards[owner].usable = load.draft.reserve();

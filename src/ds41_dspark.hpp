@@ -182,7 +182,7 @@ struct DsparkDev {
     DsparkW w;
     size_t bytes = 0;
     std::map<std::string, std::vector<uint8_t>> q8_host;
-    DsparkDev(const Gguf& dspark, const Gguf& main, bool keep_q8 = false, bool mx_split = false);
+    DsparkDev(const Gguf& dspark, const Gguf& main, bool keep_q8 = false, bool mx_split = false, bool own_head = true);   // own_head false: w.head stays empty, the cards score (FNX_DS41_DRAFT_CARDS=2)
     ~DsparkDev();
     DsparkDev(const DsparkDev&) = delete;
     DsparkDev& operator=(const DsparkDev&) = delete;
