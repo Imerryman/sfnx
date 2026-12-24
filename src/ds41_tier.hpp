@@ -28,6 +28,8 @@ void pool_record(CardBuf&, int layer, int rows);
 // Waits for the CPU's answer and adds it to the card's experts: on the stage's lead, before the ring sum, or with
 // FNX_DS41_SUM_FIRST on every card of the stage, after it.
 void pool_wait(CardBuf&, int layer, int rows, int first = 0, int columns = 0);   // columns: of the CPU's part only those from first on
+// FNX_DS41_ANSWER_SUM=1, read as an Engine is made: the pool adds up what its two NUMA nodes computed, whoever of them comes second to a job's columns, and the cards fetch one part, 20 KB a row, not two.
+// The same three values as before in another order: the last bit of a sum may differ.
 // The pool without a mailbox, for a prompt read in bulk (ds41_bulk.cu): its caller has the picks on the host and deals them out itself.
 struct PoolDirect {
     const cpu::NumaArena* arena = nullptr;
