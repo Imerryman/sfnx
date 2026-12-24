@@ -200,7 +200,8 @@ class Session:
             self.messages.append(dict(role="user", content="Go on: take the next file or question that is still open, one short step at a time." if row["finish"] == "stop"
                                       else "Your reply was cut off. Go on with one short step."))
         if getattr(self.c.args, "even", False):   # (soak.py has none)
-            for i, m in enumerate(self.messages[-max(1, len(calls)):]): m["content"] = self.even(m["content"], EVEN[(self.at + 7 * self.seed) % len(EVEN)] if i == 0 else 0)
+            k = (self.at + 7 * self.seed) % len(EVEN)
+            for i, m in enumerate(self.messages[-max(1, len(calls)):]): m["content"] = self.even(m["content"], (LARGE.get(k) if self.c.args.large else None) or EVEN[k] if i == 0 else 0)
         return row
 
     def even(self, text, size):   # cut to so many characters, or gone on with pieces of other files until there are so many
@@ -254,6 +255,7 @@ def tier(text, stages):
 
 
 EVEN = 0, 330, 0, 1900, 450, 0, 3400, 0, 420, 1700, 0, 2450, 500, 0, 4700, 300, 0, 2050, 750, 1500   # --even: characters a turn has to read, in turn: spread as in the first arms on eight cards, 300 tokens on the mean
+LARGE = {6: 17500, 11: 42000}   # --large: two of the twenty have about 5,000 and 12,000 tokens instead
 MANY = dict(four=4, five=5, six=6)   # phases of as many long sessions at once
 
 
@@ -269,6 +271,7 @@ def main():
     ap.add_argument("--turns", type=int, default=12, help="of an agent alone; where several work, of the first to end twice as many")
     ap.add_argument("--secs", type=float, help="four, five, six: everybody goes on this long, instead of --turns")
     ap.add_argument("--even", action="store_true", help="what a turn adds to read is as long in every run, whatever the model asked for (EVEN)")
+    ap.add_argument("--large", action="store_true", help="with --even: one answer in ten is long, 5,000 or 12,000 tokens (LARGE)")
     ap.add_argument("--every", type=float, default=4.0, help="returns1, returns2: seconds from one of a's requests to its next, if the one before is through")
     ap.add_argument("--returns", type=int, default=15, help="returns1, returns2: how many of them")
     ap.add_argument("--most", type=int, default=1000, help="tokens a reply may have")
@@ -280,7 +283,7 @@ def main():
     folder, out = Path(a.set), Path(a.out)
     every = ["open-a", "one-a", "open-b", "one-b", "two", "beside", "one-c", "three", "fan3", "fan5"]
     phases = a.phases or every
-    if bad := [p for p in phases if p not in every + ["open-d", "open-e", "open-f", *MANY, "returns1", "returns2"]]: sys.exit(f"no such phase: {bad}")
+    if bad := [p for p in phases if p not in every + ["open-c", "open-d", "open-e", "open-f", *MANY, "returns1", "returns2"]]: sys.exit(f"no such phase: {bad}")
     c, repo = Client(a), Repo(json.loads((folder / "repo.json").read_text()))
     subs = json.loads((folder / "subs.json").read_text())
     s = {n: Session(c, n, json.loads((folder / f"{n}.json").read_text()), repo, i + 1) for i, n in enumerate("abc")}

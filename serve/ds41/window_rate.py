@@ -49,7 +49,7 @@ def really_new(T):   # a read that gave way to a shorter one comes back as "1 ne
 
 def stretches(run, phase):   # -> ([(windows a second, tokens read a second)], [(windows, new tokens) a turn], [seconds to a first word])
     for t in Path(run).glob("*.turns.jsonl"):
-        log, T = t.with_name(t.name[:-len(".turns.jsonl")] + ".engine.log"), [r for r in really_new([r for r in map(json.loads, open(t)) if "error" not in r]) if r["phase"] == phase and r["new"] < 4000]
+        log, T = t.with_name(t.name[:-len(".turns.jsonl")] + ".engine.log"), [r for r in really_new([r for r in map(json.loads, open(t)) if "error" not in r]) if r["phase"] == phase]
         who = sorted({r["who"] for r in T})
         if not log.exists() or not who or not (x := both(T, who)): continue
         reads, out, n = [(r["sent"] + r["first"] - max(1.0, r.get("prompt_ms") or 0) / 1e3, r["sent"] + r["first"], r["new"]) for r in T], [], 0
