@@ -2,7 +2,6 @@
 // q8_1 rows are made as kernels.cu's k_quantize makes them.
 #include "ds41_combine.cuh"
 #include "ds41_kernels.hpp"
-#include "ds41_tries.hpp"
 #include "ds41_weights.cuh"
 #include "ds41_routed_tiles.hpp"
 #include "ds41_words.cuh"
@@ -155,8 +154,6 @@ struct HcArgs {
     bool once;       // fn as ds41_weights.cuh's matrix() reads it
 };
 
-// k_hc's PLANE: behind the rest of the scratch, from a sector's first byte on (hc_scratch_floats has the room)
-__host__ __device__ inline float* hc_plane(float* end) { return reinterpret_cast<float*>(((size_t) end + 31) / 32 * 32); }
 // the barrier's counter runs modulo bar_mod(g), a multiple of the grid size g, so every barrier's g arrivals stay in one
 // generation across the wrap (as hc.cuh's grid_sync: the same protocol, its own counter). False: it ran out, and some block may still be at what it was to have done by now (err: bit 4)
 __host__ __device__ constexpr unsigned bar_mod(unsigned g) { return 0xffffffffu / g * g; }
@@ -239,9 +236,7 @@ __device__ __forceinline__ float hc_split(float mv, const float* scale, const fl
 // barrier, 2 from there on (HC_APART): what the second needs of the first is in memory, the rows' old pre behind the sums (the mixes are
 // written over it while other blocks still read)
 // LOOP: the 20 rounds of the mixes as a loop, not one after the other in the code, and fn's addresses not worked out number by number (FNX_DS41_SMALL_CODE)
-// PLANE: a share's z^2 also goes to a plane of its own, [T][HC_SHARES], and the read takes it from there: a warp adds up 32 neighbours instead of 32 numbers 104 bytes apart, each in a sector of
-// its own (FNX_DS41_NORM_PLANE)
-template <bool WALK, int PART = 0, bool LOOP = false, bool PLANE = false>
+template <bool WALK, int PART = 0, bool LOOP = false>
 __global__ void __launch_bounds__(HC_THREADS, 1) k_hc(HcArgs a) {
     __shared__ float fs[HC_MIX * HC * HC_COLS];   // the share's columns of fn: [mix][stream][column]
     __shared__ float red[TMAX][2][HC_V];          // a row's sums from each of its two warps
@@ -252,7 +247,6 @@ __global__ void __launch_bounds__(HC_THREADS, 1) k_hc(HcArgs a) {
     const bool mixing = a.fn != nullptr, reading = a.norm != nullptr, writing = a.y != nullptr;
     const unsigned grid = WALK ? gridDim.x : (unsigned) HC_SHARES;
     float* kept = a.part + (size_t) T * HC_SHARES * HC_V;   // [T][HC]
-    float* plane = PLANE ? hc_plane(kept + (size_t) T * HC) : nullptr;
     if (reading)
         for (int i = tid; i < T * HC; i += HC_THREADS) {
             const float v = PART == 2 ? kept[i] : a.mix[(size_t) (i / HC) * HC_MIX + MIX_PRE + i % HC];
@@ -318,11 +312,6 @@ __global__ void __launch_bounds__(HC_THREADS, 1) k_hc(HcArgs a) {
         __syncthreads();
         for (int i = tid; i < T * HC_V; i += HC_THREADS) {
             const int t = i / HC_V, j = i % HC_V;
-            if constexpr (PLANE) {
-                const float v = red[t][0][j] + red[t][1][j];
-                a.part[((size_t) t * HC_SHARES + s) * HC_V + j] = v;
-                if (j == HC_ZSQ && reading) plane[t * HC_SHARES + s] = v;
-            } else
             a.part[((size_t) t * HC_SHARES + s) * HC_V + j] = red[t][0][j] + red[t][1][j];
         }
     }
@@ -336,9 +325,6 @@ __global__ void __launch_bounds__(HC_THREADS, 1) k_hc(HcArgs a) {
             for (int it = warp; it < T * 2; it += HC_THREADS / 32) {
                 const int t = it >> 1, b = it & 1;
                 float zs = 0.0f;
-                if constexpr (PLANE) {
-                    for (int q = lane; q < HC_SHARES; q += 32) zs += __ldcg(plane + t * HC_SHARES + q);
-                } else
                 for (int q = lane; q < HC_SHARES; q += 32) zs += __ldcg(a.part + ((size_t) t * HC_SHARES + q) * HC_V + HC_ZSQ);
                 zs = wsum(zs);
                 const float rs = rsqrtf(zs / (float) N + a.eps);
@@ -1337,7 +1323,7 @@ void need_ffs(int ffs, const char* who) {
 }  // namespace
 
 // ---------------------------------------------------------------- launchers
-size_t hc_scratch_floats(int T) { return HC_PART0 + (size_t) T * (HC_SHARES * HC_V + HC + HC_SHARES) + 8; }   // (the last 80 a row: k_hc's PLANE)
+size_t hc_scratch_floats(int T) { return HC_PART0 + (size_t) T * (HC_SHARES * HC_V + HC); }
 
 void hc_prepare(float* scratch, int cap) {
     need(scratch && (cap >= 0 || cap == HC_APART), "hc_prepare: no scratch");
@@ -1375,13 +1361,7 @@ void hc_boundary(float* R, float* mix, const HcWrite& w, const HcMix& m, const H
     const int grid = hc_grid_of(scratch);
     HcArgs a{R,   mix,  w.y,   w.ys, m.fn, m.scale, m.base, r.norm, r.x, (block_q8_1*) r.xq, r.tq, r.td, tap,
              scratch + HC_PART0, (unsigned*) scratch, err, T, eps, hc_eps, m.once};
-    if (tried(TRY_NORM_PLANE) && a.norm && grid == HC_APART) {
-        k_hc<false, 1, false, true><<<HC_SHARES, HC_THREADS, 0, st>>>(a);
-        k_hc<false, 2, false, true><<<HC_SHARES, HC_THREADS, 0, st>>>(a);
-    } else if (tried(TRY_NORM_PLANE) && a.norm && grid == HC_SHARES) {
-        if (small) k_hc<false, 0, true, true><<<HC_SHARES, HC_THREADS, 0, st>>>(a);
-        else k_hc<false, 0, false, true><<<HC_SHARES, HC_THREADS, 0, st>>>(a);
-    } else if (grid == HC_APART) {
+    if (grid == HC_APART) {
         k_hc<false, 1><<<HC_SHARES, HC_THREADS, 0, st>>>(a);
         if (a.fn || a.norm) k_hc<false, 2><<<HC_SHARES, HC_THREADS, 0, st>>>(a);
     } else if (grid < HC_SHARES) k_hc<true><<<grid, HC_THREADS, 0, st>>>(a);
@@ -1554,7 +1534,7 @@ void mx_unpack_planes(const void* packed, int nb, void* gu, void* down, cudaStre
     k_mxs_unpack<<<640, 256, 0, st>>>(from + (size_t) 2 * nb * N * 17, (uint8_t*) down, N, nb, true);
     ck("mx_unpack_planes");
 }
-template <bool HALVES, bool TURN = false>
+template <bool HALVES>
 static void mxs_launch(const MxsArgs& g, const MxsArgs& d, dim3 gu, dim3 dn, int jobs, int cap, int gs, int rpb, size_t smem, cudaStream_t st) {
     switch (cap) {
         case 1: k_mxs_gu<1, HALVES><<<gu, GU_THREADS, 0, st>>>(g); break;
@@ -1564,10 +1544,10 @@ static void mxs_launch(const MxsArgs& g, const MxsArgs& d, dim3 gu, dim3 dn, int
     }
     k_mxs_h<<<dim3(MXS_H_BLOCKS, jobs), 256, 0, st>>>(g);
     switch (cap) {
-        case 1: k_mxs_down<1, HALVES, TURN><<<dn, DN_THREADS, smem, st>>>(d, gs, rpb); break;
-        case 2: k_mxs_down<2, HALVES, TURN><<<dn, DN_THREADS, smem, st>>>(d, gs, rpb); break;
-        case 4: k_mxs_down<4, HALVES, TURN><<<dn, DN_THREADS, smem, st>>>(d, gs, rpb); break;
-        default: k_mxs_down<8, HALVES, TURN><<<dn, DN_THREADS, smem, st>>>(d, gs, rpb);
+        case 1: k_mxs_down<1, HALVES><<<dn, DN_THREADS, smem, st>>>(d, gs, rpb); break;
+        case 2: k_mxs_down<2, HALVES><<<dn, DN_THREADS, smem, st>>>(d, gs, rpb); break;
+        case 4: k_mxs_down<4, HALVES><<<dn, DN_THREADS, smem, st>>>(d, gs, rpb); break;
+        default: k_mxs_down<8, HALVES><<<dn, DN_THREADS, smem, st>>>(d, gs, rpb);
     }
 }
 void experts_split(const MxExperts& gu, const MxExperts& dn, int ffs, const Job* jobs, const int* njobs, int njobs_cap, int picks,
@@ -1587,8 +1567,7 @@ void experts_split(const MxExperts& gu, const MxExperts& dn, int ffs, const Job*
     const int gs = nb <= 8 ? 8 : nb <= 16 ? 16 : 32, rpb = njobs_cap >= 24 ? 128 : njobs_cap >= 8 ? 64 : 32;
     const dim3 dn_grid(N / rpb, njobs_cap);
     const size_t smem = mxs_down_smem(std::min(T, JOB_ROWS), nb);
-    if (halves && tried(TRY_HALF_TURN)) mxs_launch<true, true>(g, d, gu_grid, dn_grid, njobs_cap, cap, gs, rpb, smem, st);
-    else if (halves) mxs_launch<true>(g, d, gu_grid, dn_grid, njobs_cap, cap, gs, rpb, smem, st);
+    if (halves) mxs_launch<true>(g, d, gu_grid, dn_grid, njobs_cap, cap, gs, rpb, smem, st);
     else mxs_launch<false>(g, d, gu_grid, dn_grid, njobs_cap, cap, gs, rpb, smem, st);
     ck("experts_split");
 }
@@ -1602,16 +1581,6 @@ void moe_combine(const float* part, int ps, const unsigned* gmask, const float* 
     ck("moe_combine");
 }
 
-template <bool TURN>
-static void shared_down(const Q8S& dn, int ffs, const int8_t* h, const float* hd, float* out, int os, int T, int gs, int rpb, bool once, dim3 blocks, size_t smem, cudaStream_t st) {
-    switch (T <= 2 ? T : T <= 4 ? 4 : T <= 6 ? 6 : 8) {
-        case 1: k_shared_down<1, TURN><<<blocks, DN_THREADS, smem, st>>>(dn.q, dn.d, ffs, h, hd, out, os, T, gs, rpb, once); break;
-        case 2: k_shared_down<2, TURN><<<blocks, DN_THREADS, smem, st>>>(dn.q, dn.d, ffs, h, hd, out, os, T, gs, rpb, once); break;
-        case 4: k_shared_down<4, TURN><<<blocks, DN_THREADS, smem, st>>>(dn.q, dn.d, ffs, h, hd, out, os, T, gs, rpb, once); break;
-        case 6: k_shared_down<6, TURN><<<blocks, DN_THREADS, smem, st>>>(dn.q, dn.d, ffs, h, hd, out, os, T, gs, rpb, once); break;
-        default: k_shared_down<8, TURN><<<blocks, DN_THREADS, smem, st>>>(dn.q, dn.d, ffs, h, hd, out, os, T, gs, rpb, once && T <= 8);
-    }
-}
 void shared_expert(const Q8S& gu, const Q8S& dn, int ffs, const void* xq, float lim, float* gu_f32, void* hq, float* out, int os, int T,
                    cudaStream_t st, bool halves, const int8_t* tq, const float* td, bool once) {
     need_rows(T, "shared_expert");
@@ -1636,8 +1605,13 @@ void shared_expert(const Q8S& gu, const Q8S& dn, int ffs, const void* xq, float 
         k_shared_h<<<(T * nb + 7) / 8, 256, 0, st>>>(gu_f32, ffs, lim, h, hd, T);
         const dim3 blocks(N / rpb, njobs);
         const size_t smem = (size_t) std::min(T, JOB_ROWS) * nb * (2 * sizeof(int4) + sizeof(float));
-        if (tried(TRY_HALF_TURN)) shared_down<true>(dn, ffs, h, hd, out, os, T, gs, rpb, once, blocks, smem, st);
-        else shared_down<false>(dn, ffs, h, hd, out, os, T, gs, rpb, once, blocks, smem, st);
+        switch (T <= 2 ? T : T <= 4 ? 4 : T <= 6 ? 6 : 8) {
+            case 1: k_shared_down<1><<<blocks, DN_THREADS, smem, st>>>(dn.q, dn.d, ffs, h, hd, out, os, T, gs, rpb, once); break;
+            case 2: k_shared_down<2><<<blocks, DN_THREADS, smem, st>>>(dn.q, dn.d, ffs, h, hd, out, os, T, gs, rpb, once); break;
+            case 4: k_shared_down<4><<<blocks, DN_THREADS, smem, st>>>(dn.q, dn.d, ffs, h, hd, out, os, T, gs, rpb, once); break;
+            case 6: k_shared_down<6><<<blocks, DN_THREADS, smem, st>>>(dn.q, dn.d, ffs, h, hd, out, os, T, gs, rpb, once); break;
+            default: k_shared_down<8><<<blocks, DN_THREADS, smem, st>>>(dn.q, dn.d, ffs, h, hd, out, os, T, gs, rpb, once && T <= 8);
+        }
         return ck("shared_expert");
     }
     ffn_launch<W_Q8>(false, a, njobs, st);

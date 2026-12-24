@@ -92,15 +92,6 @@ __device__ __forceinline__ unsigned long long take_word(unsigned long long* p, P
     if (bits) *static_cast<volatile unsigned long long*>(p) = 0ull;
     return bits;
 }
-// take_word from a first look that is already made
-__device__ __forceinline__ unsigned long long take_seen(unsigned long long* p, unsigned long long bits, Patience& patience) {
-    while (!whole_word(bits)) {
-        if (patience.out()) return 0ull;
-        bits = look(p);
-    }
-    *static_cast<volatile unsigned long long*>(p) = 0ull;
-    return bits;
-}
 // Turns: words that stand for "I have done all that came before", one for each pair of cards. use: other in every launch that has them, so none is mistaken for the one before
 __device__ __forceinline__ unsigned long long turn_of(const Turns& t, int use) { return static_cast<unsigned long long>(*t.tag) << 32 | unsigned(use + 1); }
 // by one block of the launch, before anything else: thread c for card c

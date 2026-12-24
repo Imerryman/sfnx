@@ -88,35 +88,19 @@ What each of them gives was measured one by one in a lab's build, one run each (
 
 ## Kernels in another shape, for a lab
 
-Six ideas of a review by Astra 6.3 (2026-12-24), each with the bits of the kernel it stands in for and a setting of its own: `src/ds41_tries.hpp`. Off, a launch takes the kernel that it always took,
-with the same machine code (but for `k_norms`, whose registers nvcc deals out otherwise as soon as there is more beside it). None is part of a served set.
+From a review by Astra 6.3 (2026-12-24), each with the bits of the kernel it stands in for and a setting of its own: `src/ds41_tries.hpp`. Off, a launch takes the kernel that it always took, with the same
+machine code (but for `k_norms`, whose registers nvcc deals out otherwise as soon as there is more beside it). None is part of a served set: whole windows have not been measured yet.
 
-**Two of them pay in a window, `_GRID_CARRY` and `_QUERY_ONCE`.** Whole windows have not been measured yet. The kernels alone, on four V100s on 2026-12-24, every byte the same; us over all launches of a check through the 40
-layers, behind 96 KB of other code and 14 MB of other reads, at 4 / 8 / 12 rows:
+The kernels alone, on V100s on 2026-12-24, every byte the same; us over all launches of a check through the 40 layers, behind 96 KB of other code and 14 MB of other reads:
 
-| | Today | New | Asked for beforehand |
-|---|---|---|---|
-| `_GRID_CARRY` | 1,126 / 1,562 / 2,002 | 886 / 1,212 / 1,536 | 80 us, 8%: passed |
-| `_QUERY_ONCE` behind it, the scores alone | 368 / 577 / 786 | 227 / 357 / 478 | 70 us: passed |
-| both | 1,126 / 1,561 / 2,002 | 742 / 991 / 1,224 | |
-| `_NORM_PLANE` | 1,571 / 1,891 / 2,255 | 1,576 / 1,836 / 2,212 | 80 us, 5%: missed |
-| `_HALF_TURN`, 26 blocks | 3,113 / 4,866 / 6,120 | 3,042 / 4,844 / 6,120 | 60 us, 4%: missed |
-| `_THREE_LOOKS` | 2,044 / 3,630 / 5,413 | 2,005 / 3,592 / 5,381 | 72 us: missed |
-| the tiles by key in a window | 975 / 1,140 / 1,752 | 990 / 1,152 / 1,729 | 80 us, 7%: missed |
-
-`_TILE_BY_KEY` makes the attention of a bulk read 10 to 12% shorter (512 rows with picks: 817 to 723 us), and acts there alone; what a read as a whole gains is open. `_HALF_TURN` makes the shared expert's down product 6 to
-10% shorter at 4 to 12 rows (26 blocks), the routed ones' not. Two rows a warp for the narrow projections at 9 and 12 rows: 13 to 20% longer, not built.
-
-| Setting | What it does | Where |
+| Setting | What it does | 4 / 8 / 12 rows |
 |---|---|---|
-| `FNX_DS41_TILE_BY_KEY` | the attention's tile of keys is filled by lanes that lie key by key. Today eight neighbours store into one of shared memory's eight groups of banks, 32 turns for a store of 4 | a bulk read's attention |
-| `FNX_DS41_GRID_CARRY` | a scale's exponent from the largest value's bits by one addition, for a division and `ilogbf`; index queries go straight from their codes to int8 | the fp8 and fp4 grids |
-| `FNX_DS41_QUERY_ONCE` | an index query is turned, rounded and packed by one launch, not again by every block of 256 keys | the eight index sources; needs `_MERGE` |
-| `FNX_DS41_NORM_PLANE` | the 80 parts of a boundary's z^2 side by side for the read, not 104 bytes apart; 320 bytes a row more of scratch | boundaries of more than two rows |
-| `FNX_DS41_HALF_TURN` | the experts' activations in shared memory with the halves of every other four blocks changed over, so that eight lanes read from eight groups of banks and not from four; needs `_SUM_HALVES` | the down products, the shared expert's with `_SHARED_PLANES` |
-| `FNX_DS41_THREE_LOOKS` | a sum of four cards looks for its three words at once and then takes them in their order | sums of more than two rows, with `_WITNESS_APART` |
+| `FNX_DS41_GRID_CARRY` | a scale's exponent from the largest value's bits by one addition, for a division and `ilogbf`; index queries go straight from their codes to int8 | 1,126 / 1,562 / 2,002 to 886 / 1,212 / 1,536 |
+| `FNX_DS41_QUERY_ONCE` | an index query is turned, rounded and packed by one launch, not again by every block of 256 keys; needs `_MERGE` | the scores alone, behind the one above: 368 / 577 / 786 to 227 / 357 / 478 |
+| both | | 1,126 / 1,561 / 2,002 to 742 / 991 / 1,224 |
+| `FNX_DS41_TILE_BY_KEY` | a bulk read's attention: its tile of keys is filled by lanes that lie key by key. Today eight neighbours store into one of shared memory's eight groups of banks | 512 rows with picks: 817 to 723 us a launch |
 
-`bin/ds41_tries_attn_test` and `bin/ds41_tries_kern_test` compare every byte with today's kernels (`check`) and time both by turns behind other code and reads (`time`); no model, the sums on four cards.
+`bin/ds41_tries_attn_test` compares every byte with today's kernels (`check`) and times both by turns (`time`); one card, no model.
 
 ## What it has been held to
 
@@ -151,3 +135,7 @@ place is paid for in the next.
 - The experts' down products with a row over four lanes, for narrow slices: 7 to 18% less for a layer's experts at one row, 0.3 ms a window, near the noise; 90 lines.
 - All three parts of a layer's experts in one launch: 2.4 times as long.
 - Blocks moved so that short kernels do not all start on the same SMs: no effect.
+- From the same review, built and measured on 2026-12-24, us a check at 4 / 8 / 12 rows: a boundary's 80 parts of z^2 side by side for its read (5 more / 54 / 43 less of 1,571 to 2,255); the experts'
+  activations in shared memory spread over all eight groups of banks (70 / 23 / 0 less of 3,113 to 6,120); a sum that looks for its three words before it waits for the first (39 / 38 / 32 less of 2,044 to
+  5,413); the attention's tiles by key in a window (15 and 12 more, 23 less). The argument was right each time, the loads and stores did what it said, and the time went elsewhere.
+- Two matrix rows a warp for the narrow projections at 9 to 12 rows: 13 to 20% longer.
