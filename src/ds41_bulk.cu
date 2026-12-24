@@ -288,10 +288,12 @@ struct BulkStage {
     // between two of the chunk's, the same two on every card.
     std::mutex* gate = nullptr;
     std::unique_lock<std::mutex> held;
+    HoldBack* back = nullptr;   // Bulk::hold
     template <class F> void aside(F wait) {
         stamp('w');
         held.unlock();
         wait();
+        back->pass();
         held.lock();
         stamp('r');
     }
@@ -841,7 +843,7 @@ struct BulkStage {
         std::vector<cpu::Batch> run;
         int rows = 0;
         const auto go = [&] {
-            if (!run.empty()) pool_run(rt, run.data(), int(run.size()));
+            if (!run.empty()) back->pass(), pool_run(rt, run.data(), int(run.size()));
             run.clear(), rows = 0;
         };
         for (size_t i = 0; i < works.size(); ++i) {
@@ -1019,6 +1021,7 @@ struct BulkStage {
 
     // ---- a chunk
     void run(const Hand& h, bool first_stage) {
+        back->pass();
         held = std::unique_lock<std::mutex>(*gate);
         struct Leave {
             std::unique_lock<std::mutex>& l;
@@ -1216,6 +1219,7 @@ struct Bulk::Impl {
     std::vector<Hand> hand;                          // chunk c's is c's rest by their number
     std::vector<uint32_t> picks;
     std::mutex gate[2];                              // by stage
+    HoldBack back;
     std::atomic<bool> reading{false};
     std::map<long, std::shared_ptr<Flight>> flights;
     std::chrono::steady_clock::time_point last;      // the last prompt in line was through
@@ -1250,7 +1254,7 @@ Bulk::Bulk(Runtime& rt, const BulkOption& o, const std::vector<CardBuf*>& cards)
             for (auto& f : impl_->first) f->k[c].boundaries = s;
         }
     impl_->picks.resize(size_t(NL) * NEXP);
-    for (auto* s : impl_->all()) s->gate = &impl_->gate[s == impl_->second.get()];
+    for (auto* s : impl_->all()) s->gate = &impl_->gate[s == impl_->second.get()], s->back = &impl_->back;
     const size_t C = size_t(o.rows);
     impl_->hand.resize(impl_->first.size() + 1);
     for (auto& h : impl_->hand) {
@@ -1281,6 +1285,7 @@ void Bulk::line(size_t most, int together) {
     I.first[0]->make_ends(), I.second->make_ends();
     I.line = std::make_unique<VisitLine>(2, most, together);
 }
+void Bulk::hold(bool on) { impl_->back.set(on); }
 VisitLine& Bulk::in_line() const {
     if (!impl_->line) throw std::logic_error("ds41 bulk: there is no line");
     return *impl_->line;

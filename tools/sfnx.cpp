@@ -1374,6 +1374,15 @@ struct Server {
         sl.t0 = std::chrono::steady_clock::now();
         finish_slot(i, fnx::Finish::cancel);
     }
+    // While there is one, the reads in line hold back: for every window that whoever writes stands still for, be it theirs or not. Beside two reads a window waited in every
+    // layer for a piece of theirs on the CPU, and whoever wrote for over a second
+    struct Held {
+        fnx::Engine& e;
+        const bool on;
+        Held(fnx::Engine& engine, bool hold) : e(engine), on(hold) { if (on) e.line_hold(true); }
+        ~Held() { if (on) e.line_hold(false); }
+        Held(const Held&) = delete;
+    };
     // The oldest is through both stages: its lane is a lane again, and its first word comes, or its end if nobody wants it any more
     void book_read() {
         drain_pipe();
@@ -1384,8 +1393,15 @@ struct Server {
         sl.on_way = false;
         sl.read_ms = f.st.prompt_ms;
         if (slot_stopped(f.slot)) return said_nothing(f.slot);   // (too late for its piece)
+        const Held held(e, !line.empty());   // (the word has a window of its own)
         first_word(f.r, f.st, true);
     }
+    // FNX_BATCH_TRACE=1: a line for every window beside reads in line, by the clock of `prompts go in line`: how long after the last one it began and what this thread did
+    // in between, and its own time. Whoever writes stands still for the sum of both.
+    struct Between {
+        double waited = 0, let_in = 0, booked = 0;   // ms
+    } between;
+    const bool line_trace = fnx::env_flag("FNX_BATCH_TRACE");
     // One thing of what there is to do while reads are on their way (serve_reads.hpp). false: none is. more: others may join them
     bool reads_step(bool more = true) {
         if (line.empty()) return false;
@@ -1404,8 +1420,11 @@ struct Server {
         now.fresh = std::any_of(slots.begin(), slots.end(), [&](const Slot& s) { return s.decoding && !s.produced && s.t0 > wrote; });
         now.shared = line.size() == 1 && line.front().tokens >= e.bulk_beside_from();
         const auto next = sfnx::reads_next(now, line_rule);
+        const auto from = std::chrono::steady_clock::now();
+        const auto spent = [&] { return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - from).count(); };
         switch (next.what) {
             case sfnx::ReadsNext::window: {
+                const Held held(e, !now.shared);   // (one long read alone goes on beside them: they have windows all the time then, and it would never get anywhere)
                 bool ran = false;
                 try {
                     ran = decode_step();
@@ -1415,16 +1434,22 @@ struct Server {
                 }
                 if (ran) wrote = std::chrono::steady_clock::now();   // (its tokens are out)
                 else e.line_wait(seen, 1);   // (they all wait for a page)
+                if (line_trace)
+                    std::fprintf(stderr, "sfnx line: %.3f s: a window %.0f ms after the last (waited %.0f, let in %.0f, booked %.0f), its own time %.0f ms%s; %d on their way\n",
+                                 std::chrono::duration<double>(from.time_since_epoch()).count(), now.stood_ms, between.waited, between.let_in, between.booked, spent(),
+                                 held.on ? ", the reads held back" : "", now.on_way);
+                between = {};
                 break;
             }
-            case sfnx::ReadsNext::book: book_read(); break;
+            case sfnx::ReadsNext::book: book_read(), between.booked += spent(); break;
             case sfnx::ReadsNext::take: {
                 std::string next_line;
                 long seq = 0;
                 if (in.next(next_line, seq, false)) request(next_line, seq);
+                between.let_in += spent();
                 break;
             }
-            case sfnx::ReadsNext::wait: e.line_wait(seen, next.ms); break;
+            case sfnx::ReadsNext::wait: e.line_wait(seen, next.ms), between.waited += spent(); break;
         }
         return true;
     }
@@ -1473,6 +1498,9 @@ struct Server {
             decode_step();
             drain_pipe();
         }
+#if READS_IN_LINE
+        const Held held(e, !line.empty());   // (so short that it is read in windows, whoever is on their way)
+#endif
         const auto [donor, clone_n, donor_tokens, donor_shared] = donor_for(r);
         double clone_ms = 0;
         fnx::GenStats st;
