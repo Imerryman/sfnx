@@ -255,7 +255,7 @@ First stage, a layer without index or Engram work, on the widest card (832 of 2,
 - **The largest gaps at one row:** the experts' boundary with the router (47 us), routed experts (37), attention (33), the experts' sum (20).
 - **Attention takes 34 us whatever the rows up to 8,** and its arithmetic 1 to 12. It is a matter of latency, not of work.
 - **From four rows on the routed experts lead,** and they run at 79% of what memory allows.
-- With all fourteen settings (#70) the four columns are 256, 305, 437 and 590 us.
+- **#70's six settings are not in this table.** Without a tracer they take another 2 to 4% off a window (m, #70). The trace also has runs of an older lab build with more settings, but five of those were dropped later. Where a number below comes from that build, it says so.
 
 ### 2.2 A whole window
 
@@ -277,16 +277,17 @@ ms, critical path over both stages, 40 layers:
 
 - **The CPU's part says more about the text than about the rows:** the narrow windows here are mostly a story with 40% of its picks on the cards, the wide ones code with 90% (m). In agents' work the stages wait for the CPU about a fifth of their time (m, earlier study).
 - **A cold expert costs the CPU 150 us,** nearly in a straight line: 120 us for one a layer, 300 for three, 566 for five, 1,016 for eight (m, 201,000 calls). That is its 18.8 MB at the RAM's 125 to 130 GB/s. The cards' own work behind the request hides about 110 us of it at one row (d).
+- **The answer's way back:** from the CPU's last expert until the last card has added the answer 34 us pass at three rows, 46 at six and 57 at ten (m, medians, 1,481 layers): in code about 21 us and 4 more a row. Only rows with a CPU expert cross the bus; each of those costs about 6.6 us.
 - **Not in this trace: long contexts.** There the index grows: sharing its scores and picks between the cards alone brought 2.0 ms a window at 128,000 tokens (m, six cards, #48).
 - **Starting a window** takes the host 0.54 ms at 1.4 rows and 0.98 at 6.9: Engram rows, embeddings and the graph's launch (m, without the tracer).
 - **From stage to stage** 0.17 to 0.27 ms pass between the end of the send and the rows' arrival, whatever their number (m). The traced build still had 64 blocks waiting for the flag. Main has one (4d996bd), which should take about 0.12 ms off.
-- **The drafter holds up the results.** Its seed runs before the head on the same card, so that card's results come 0.19 to 0.36 ms after the others' (m; 0.20 to 0.26 with #66 and #70).
+- **The drafter holds up the results.** Its seed runs before the head on the same card, so that card's results come 0.19 to 0.36 ms after the others' (m; 0.20 to 0.26 in the older lab build, whose draft kernels are faster).
 
 ### 2.3 The draft pass
 
 One stream, five rows, us (m):
 
-| | Before #66 | With it | Least by bytes |
+| | Before #66 | Older lab build, #66 and more | Least by bytes |
 |---|---:|---:|---:|
 | head, 129,280 rows | 1,276 | 886 | 852 |
 | chain, five steps over 129,280 rows | 674 | 445 | 401 |
@@ -297,6 +298,7 @@ One stream, five rows, us (m):
 | **the pass** | **4,602** | **3,470** | |
 
 Head and chain are now at the memory's limit. Only fewer bytes make them faster.
+**The middle column is not what is served.** 186 us of its gain are the drafter's attention on the tensor cores, which is no longer part of #66: without that the pass takes about 3.66 ms (d). The experts' gains there come from other settings of that build, some of them dropped. #66 by itself takes 0.7 to 0.8 ms off a draft with one stream (m, #66).
 
 ### 2.4 A prompt chunk
 
@@ -327,7 +329,7 @@ None of the items changes what the model computes, but two of them, 2 and 3, add
 | 2 | Boundaries shared by the cards from three rows on, with two trips less | up to 1.2 to 1.8 ms (g) | +0 to 4% (g) | same model, other rounding | 1 to 2 weeks (g) | high: the first form lost |
 | 3 | The shared expert goes to the narrow cards | 0.2 to 0.4 ms (d) | +0.5 to 1% (d) | same model, other rounding | 3 to 5 days (g) | medium |
 | 4 | Three launches a layer less | 0.3 to 0.4 ms (d) | +0.7 to 1% (d) | bit-identical | 3 to 4 days (g) | low |
-| 5 | The seed goes behind the head | 0.20 to 0.26 ms (m, as delay) | about +0.5% (d) | bit-identical | 1 day (g) | low |
+| 5 | The seed goes behind the head | 0.20 to 0.26 ms (m, as delay, older lab build) | about +0.5% (d) | bit-identical | 1 day (g) | low |
 | 6 | Shared boundaries in layers 37-39 and at the Engram layers | 0.2 to 0.4 ms, windows of 1 or 2 rows only (d) | +0.2 to 0.5% (d) | bit-identical | 3 days (g) | low |
 | 7 | Long prompts: six upload buffers and not three | nothing in a window | about 0; first word of a new 133,000-token conversation 48 → 43 to 44 s (r) | bit-identical | one constant, being built | low |
 
@@ -359,7 +361,7 @@ None of the items changes what the model computes, but two of them, 2 and 3, add
 
 ### 3. The shared expert goes to the narrow cards
 
-- It is cut like the routed experts, by memory. So the wide cards have most of both, and end last: with all fourteen settings the shared expert is behind the routed ones by 10 us a layer at 3-4 rows, 15 at 5-6 and 18 to 20 from 7 on (m). At one and two rows it no longer matters.
+- It is cut like the routed experts, by memory. So the wide cards have most of both, and end last: with #48 alone the shared expert is behind the routed ones by 17 us a layer at 3-4 rows, 20 at 5-6 and 24 from 7 on (m). In the older lab build it was 10, 15 and 18 to 20 (m). #70 makes the shared expert faster, so I expect less than #48's figures there (g); its own set has not been traced.
   The narrow cards are through 70 to 200 us earlier from three rows on.
 - It counts only in layers where the CPU isn't later. I assume half of them for agents (g).
 - **Kill test:** a trace of agents' windows: stop if the cards end last in fewer than a third of the layers.
