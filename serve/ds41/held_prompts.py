@@ -40,14 +40,17 @@ long = {
  'long_doc': "Summarise the following settings reference for an operator who has five minutes. Group the settings by purpose.\n\n" + (R / "docs/config.md").read_text()[:9000],
  'long_py': "Review this Python code. List the three riskiest parts, with the line that worries you and a safer version.\n\n" + (R / "front/server.py").read_text()[60000:69000],
 }
+thinking = {   # (these begin their answer with a thought)
+ 'think': "Three friends share a flat. Rent is 1,410 a month and is split by the size of the rooms: 14, 17 and 22 square metres. The one with the smallest room pays the 63 a month for internet alone, and the other two settle their share of it with him every quarter. What does each pay in a quarter, and who owes whom how much? Check your result.",
+}
 out, man = Path(sys.argv[1]), {}
 out.mkdir(parents=True, exist_ok=True)
-for group, items in (("code", code), ("other", other), ("long", long)):
+for group, items in (("code", code), ("other", other), ("long", long), ("thinking", thinking)):
     for name, text in items.items():
-        ids = tok.encode("<｜begin▁of▁sentence｜><｜User｜>" + text + "<｜Assistant｜></think>", parse_special=True)
+        ids = tok.encode("<｜begin▁of▁sentence｜><｜User｜>" + text + ("<｜Assistant｜><think>" if group == "thinking" else "<｜Assistant｜></think>"), parse_special=True)
         b = struct.pack("<I6sIq", 6, b"tokens", 1, len(ids)) + struct.pack(f"<{len(ids)}f", *ids)
         (out / f"h_{name}.bin").write_bytes(b)
         man[name] = {"group": group, "ids": len(ids), "sha256": hashlib.sha256(b).hexdigest()}
 (out / "manifest.json").write_text(json.dumps(man, indent=1))
-(out / "texts.json").write_text(json.dumps({**code, **other, **long}, indent=1))
+(out / "texts.json").write_text(json.dumps({**code, **other, **long, **thinking}, indent=1))
 print({k: v["ids"] for k, v in man.items()})

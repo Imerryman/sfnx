@@ -274,7 +274,7 @@ five seconds in the server's log.
 - **`FNX_DS41_SEED_BEHIND=1`**: a window's results leave the drafter's card before the drafter's rings are seeded from it. Without it the head there waits for
   the seed, and the results come 0.20 to 0.36 ms after the other cards' (eight cards, a kernel trace, 2026-12-24). The seed runs behind the results on a stream
   of its own, beside the sampler; the next draft and the card's next window wait for it. What is won is the part of the seed that the host's own work
-  covers, so at most those 0.20 to 0.36 ms a window; not measured yet. The same bits. Needs two stages and the drafter on the head's first card. Off by default.
+  covers, so at most those 0.20 to 0.36 ms a window; not measured yet (`serve/ds41/seed.sh` is for that). The same bits. Needs two stages and the drafter on the head's first card. Off by default.
 - **`FNX_DS41_SERVER_SLOTS=1`**: a stream stays in its slot. Without it one whose neighbour has ended leaves it, and stands still while the next
   prompt is read. `FNX_DS41_BULK_BESIDE` needs it to have anybody beside the read.
 - **The planner's row prices** are DeepSeek's: 29 ms for a window of one row, 4.6 for each more, 7 past the sixth (Flash-Next's: 10.8, 1.5, 1.8). For
