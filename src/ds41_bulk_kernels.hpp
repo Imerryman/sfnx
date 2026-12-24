@@ -39,6 +39,8 @@ struct Experts {
 };
 // out[job.out[j]][0 .. rows) = expert x x[job.y[j]]; njobs: how many there are, on the card too
 void experts(const Experts& w, const BigJob* jobs, const int* njobs_dev, int njobs, const uint16_t* x, float* out, cudaStream_t);
+// the same for jobs of up to 8 rows (tiles 1) or 16 (2), in a quarter or half of the tensor cores' instructions (ds41_moe_short.cuh; FNX_DS41_SHORT_JOBS): the same bits. Not for BLOCKS
+void experts_short(const Experts& w, const BigJob* jobs, int njobs, int tiles, const uint16_t* x, float* out, cudaStream_t);
 // h = silu(min(g, lim)) clamp(u, -lim, lim) times the pick's weight (pw null: 1), from rows of gate then up
 void swiglu(const float* gu, int ffs, int P, const float* pw, float lim, uint16_t* h, cudaStream_t);
 // row[i] of bo takes the outputs item[at[i] .. at[i + 1])
