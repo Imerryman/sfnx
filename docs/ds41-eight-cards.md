@@ -265,11 +265,11 @@ engine's windows (`window_rate.py --arms`) / by the agents' turns, 150 tokens wr
 
 | | Nothing on, 1 and 2 | A: moves, requests, reads, drafts | B: kernels, queue, front end | **Both** |
 |---|---|---|---|---|
-| Two agents, turns an hour | 2,559, 2,531 / 2,276, 2,299 | +8% (4 to 12) / +15% (9 to 22) | +4% (0 to 7) / +4% (-3 to 14) | **+14% (10 to 19) / +13% (6 to 24)** |
-| Six agents | 3,630, 3,569 / 2,715, 2,662 | +5% (2 to 8) / +10% (4 to 14) | +9% (6 to 12) / +11% (6 to 19) | **+12% (8 to 16) / +19% (12 to 25)** |
-| 19 in 20 first words within, two / six | 2.0 / 5.7 s | 1.7 / 5.0 | 2.2 / 5.2 | 2.0 / **4.7** |
+| Two agents, turns an hour | 2,559, 2,531 / 2,276, 2,299 | +8% (4 to 12) / +15% (9 to 22) | +4% (0 to 7) / +4% (-3 to 14) | **+14% (9 to 19) / +23% (16 to 31)** |
+| Six agents | 3,630, 3,569 / 2,715, 2,662 | +5% (2 to 8) / +10% (4 to 14) | +9% (6 to 12) / +11% (6 to 19) | **+12% (9 to 15) / +14% (8 to 20)** |
+| 19 in 20 first words within, two / six | 2.0 / 5.7 s | 1.7 / 5.0 | 2.2 / 5.2 | 1.9 / **4.7** |
 | New conversation of 114,000 tokens | 43.2 s | 38.2 | 42.5 | 38.6 |
-| Loads | 2 | 2 | 2 | 1 |
+| Loads | 2 | 2 | 2 | 2 (`1224-120918`, `1224-135009`) |
 
 - **A:** `FNX_DS41_ADAPT_LEAD=5 FNX_DS41_ADAPT_PAUSE=4,1 FNX_DS41_BULK_UNPACK=1 FNX_READS_IN_ORDER=1 FNX_DS41_DRAFT_CARDS=1 FNX_DS41_ANSWER_SUM=1 FNX_DS41_ASK_NARROW=1 FNX_DS41_ONE_FENCE=1 FNX_DS41_BULK_RAWS=6 FNX_DS41_BULK_CPU_US=0,80,10,8192`
 - **B:** `FNX_DS41_GRID_CARRY=1 FNX_DS41_QUERY_ONCE=1 FNX_KEPT_TEXTS=12 FNX_DONE_EARLY=1 FNX_JOIN_AT_ONCE=500 FNX_GIVEWAY_WAKE=1 FNX_DS41_H_INSIDE=1 FNX_DS41_TILE_BY_KEY=1 FNX_DS41_SHORT_JOBS=1 FNX_DS41_BULK_CPU_US=141,65,22.5,1024`; both together with B's prices.
@@ -277,6 +277,26 @@ engine's windows (`window_rate.py --arms`) / by the agents' turns, 150 tokens wr
 - A shortens the window and long reads, which two agents feel; B works where requests stand in line, which six agents feel. Together they add up.
 - With six agents the CPU pool is busy 51% of the time and the stages wait for it 18 and 16%: that is where more would have to come from.
 - The prices of reads change the rounding; before they serve for good they go through a second read gate with moved experts.
+
+**Four agents,** both together (`1224-135009-arm8-one-both2`), beside the kernels' package of the morning with the old start file (`1224-043604-room8`): 143 tokens a second in all, reads and waits included (118); an agent writes at 68 a second (median); a new conversation of 114,000 tokens is read in 38.5 s, a turn's read of
+100 to 511 tokens in 0.33 s, of 512 to 4,095 in 1.32; the first word comes after 1.2 s (19 in 20 within 3.7, the longest 4.8), a turn takes 3.1 s. Turns an hour at equal work +22% by windows (18 to 26), +24% by turns.
+
+## Where a stream's time goes
+
+One agent alone gets 83 tokens a second with every read and pause in it, 124 while it writes; with four agents a stream gets 35, with six 23 (`stream_bill.py`; one agent `1224-143630-arm8-solo`, the others `1224-135009`, same settings). A turn, with ranges by drawing the turns anew:
+
+| | Four agents: s | of the time | tokens/s lost | Six agents: s | of the time | tokens/s lost |
+|---|---|---|---|---|---|---|
+| windows take longer because others write too | 1.24 | **27%** (24 to 31) | 23 | 1.50 | 26% (23 to 30) | 22 |
+| waits before its own read | 0.78 | **17%** (13 to 22) | 14 | 1.48 | 26% (22 to 30) | 22 |
+| stands still while others are read | 0.56 | **12%** (10 to 15) | 10 | 0.79 | 14% (11 to 17) | 11 |
+| its own read, its first word | 0.58 | 13% | | 0.55 | 10% | |
+| writes, as if alone | 1.10 | 24% | | 0.86 | 15% | |
+| the client's pause, the rest | 0.25 | 6% | 0 | 0.50 | 9% | 5 |
+| **a turn** | **4.52** | | **47 of 83** | **5.68** | | **60 of 83** |
+
+A window takes 24.3 ms alone and 13.3 ms more for each other stream that writes at the same time (12.3 to 14.5); while others are read, a writer stands still for 0.51 s of each second. What the 13.3 ms are made of (`window_bill.py`, from the engine's own accounts every five seconds): 2.7 the cards' own rows, 2.6 waiting for the CPU's experts,
+0.4 the draft; the remaining 7.7 a window waits for the other group's window to leave the stage. That last part is a difference between two accounts, not measured by itself.
 
 ## Do the CPUs sleep between two jobs?
 
