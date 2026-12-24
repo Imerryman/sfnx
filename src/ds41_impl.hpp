@@ -78,7 +78,8 @@ struct LaneDev {
 };
 struct CardBuf {
     // ds41 WP11b: head card only; Engine owns the lifetime.
-    ds41::DsBlockSource* draft_state = nullptr;  // owner card only, for reset and state copies on this card's stream
+    ds41::DsBlockSource* draft_state = nullptr;  // owner card only, for reset and state copies on this card's stream; with FNX_DS41_DRAFT_HEADS=4 every card of its stage
+    int draft_card = 0;                          // ... and which of them this is (0: the owner)
     ds41::DsBlockSource* draft_seed = nullptr;   // head lead only, for the graph's tap capture and seed
     float *draft_taps = nullptr, *draft_tap = nullptr;
     ds41::DsSeedRow* draft_rows = nullptr;

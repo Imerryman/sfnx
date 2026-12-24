@@ -663,7 +663,7 @@ static void* state_alloc(size_t n) {
 // The card whose copy of a lane's state card c takes: its own, but for ds41 (state_holder).
 int Engine::state_card(int c) const {
 #if FNX_DS41
-    return ds41::state_holder(c, stage(stage_of(c)).c0, cb_[(size_t) c]->draft_state ? c : -1);
+    return ds41::state_holder(c, stage(stage_of(c)).c0, cb_[(size_t) c]->draft_state && !cb_[(size_t) c]->draft_card ? c : -1);
 #else
     return c;
 #endif

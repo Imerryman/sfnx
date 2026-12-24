@@ -121,7 +121,16 @@ Engine::Engine(Model& m,int max_ctx,int lanes):m_(m),max_ctx_(max_ctx){
             };
             source->attach_cards(card(d.owner), others, table("markov_w1.weight"), table("markov_w2.weight"));
             if (ds41::draft_heads_option() == 2) source->attach_help();
+            if (d.split() != (ds41::draft_experts_option()[ds41::MEET_CARDS] != 0)) throw std::runtime_error("FNX_DS41_DRAFT_EXPERTS has to be the same as when the model was loaded: the cards keep room for it");
+            if (d.split()) {
+                std::vector<ds41::StageRing> rings;   // (of the stage's sums, whose turns the draft's follow: ds41_draft_cards.hpp)
+                for (int c = sd.c0; c < sd.c0 + sd.nc; ++c) rings.push_back(cb_[(size_t) c]->ring);
+                source->attach_split(rings, *rt.draft_model, m.g);
+                for (int c = 1; c < sd.nc; ++c)
+                    if (source->rings_on(c)) cb_[(size_t) (sd.c0 + c)]->draft_state = source.get(), cb_[(size_t) (sd.c0 + c)]->draft_card = c;
+            }
         }
+        else if (d.split() || ds41::draft_experts_option()[ds41::MEET_CARDS]) throw std::runtime_error("FNX_DS41_DRAFT_EXPERTS needs FNX_DS41_DRAFT_CARDS=1: it is the stage's cards that take them");
         else if (ds41::draft_heads_option()) throw std::runtime_error("FNX_DS41_DRAFT_HEADS needs FNX_DS41_DRAFT_CARDS=1: it is the stage's other cards that take the heads");
         else if (ds41::draft_planes_option() & 2) throw std::runtime_error("FNX_DS41_DRAFT_PLANES=2 and 3 need FNX_DS41_DRAFT_CARDS=1: they pack the rows that the cards share");
         source->exclusive([this, s = stage_of(d.owner)] { return bulk_gate(s); });
@@ -356,7 +365,7 @@ std::vector<Engine::LaneCopy> Engine::lane_copy(size_t rows) const {
         ck(cudaDeviceSynchronize(), "ds41 compare sync");
         const auto get = [&](auto& to, const auto* from, size_t n) { to.resize(n); ck(cudaMemcpy(to.data(), from, n * sizeof(to[0]), cudaMemcpyDeviceToHost), "ds41 compare"); };
         if (const auto* d = cb_[c]->draft_state) {
-            const auto [p, bytes] = d->lane_state(cur_);
+            const auto [p, bytes] = d->lane_state(cur_, cb_[c]->draft_card);
             get(out[c].draft, reinterpret_cast<const ds41_attn::Window*>(p), bytes / sizeof(ds41_attn::Window));
         }
         for (int l = 0; l < NL; ++l) {
@@ -372,6 +381,14 @@ std::vector<Engine::LaneCopy> Engine::lane_copy(size_t rows) const {
                 out[c].rows[l].insert(out[c].rows[l].end(), v.begin(), v.end()), out[c].keys[l].insert(out[c].keys[l].end(), k.begin(), k.end());
             }
         }
+    }
+    // FNX_DS41_DRAFT_HEADS=4: a place that writes one card's rings alone would show as fewer drafts kept, and as nothing else
+    const LaneCopy* first = nullptr;
+    for (size_t c = 0; c < out.size(); ++c) {
+        if (out[c].draft.empty()) continue;
+        if (first && (first->draft.size() != out[c].draft.size() || std::memcmp(first->draft.data(), out[c].draft.data(), out[c].draft.size() * sizeof(ds41_attn::Window))))
+            throw std::runtime_error("ds41 compare: the drafter's rings on card " + std::to_string(c) + " are not those of its first card");
+        if (!first) first = &out[c];
     }
     return out;
 }
@@ -414,7 +431,8 @@ std::string Engine::park_compare(const std::vector<int>& prompt, bool* same) {
     const auto b = lane_copy(prompt.size());
     const auto differ = [](const auto& x, const auto& y) { return x.size() != y.size() || std::memcmp(x.data(), y.data(), x.size() * sizeof(x[0])) != 0; };
     std::string out;
-    size_t drafts = 0;
+    size_t drafts = 0, kept = 0;
+    for (const auto* q : cb_) kept += q->draft_state != nullptr;
     for (size_t c = 0; c < a.size(); ++c) {
         int layers = 0;
         for (int l = 0; l < NL; ++l) layers += differ(a[c].window[l], b[c].window[l]) || differ(a[c].rows[l], b[c].rows[l]) || differ(a[c].keys[l], b[c].keys[l]);
@@ -422,7 +440,7 @@ std::string Engine::park_compare(const std::vector<int>& prompt, bool* same) {
         drafts += !a[c].draft.empty();
         if (layers || draft) out += "  card " + std::to_string(c) + ": " + std::to_string(layers) + " layers" + (draft ? " and the draft's rows" : "") + " came back with other bits\n";
     }
-    *same = out.empty() && (drafts == 1) == bool(block_source_);
+    *same = out.empty() && drafts == kept && (kept != 0) == bool(block_source_);
     return "ds41 parked and brought back, " + std::to_string(prompt.size()) + " rows, the draft's on card " + (block_source_ ? std::to_string(m_.ds41_rt->plan.draft.owner) : "none") + ": " +
            (*same ? "the same bits\n" : "FAILED\n" + out);
 }
@@ -626,7 +644,7 @@ std::vector<std::pair<char*,size_t>> state_pieces(CardBuf& b,const CardW&,bool m
         }
     }
     // Rings belong to the owner's state pieces, so the existing checkpoint and parked-lane copy runs on their device.
-    if (b.draft_state) out.push_back(b.draft_state->lane_state(b.active.index));
+    if (b.draft_state) out.push_back(b.draft_state->lane_state(b.active.index, b.draft_card));
     return out;
 }
 }

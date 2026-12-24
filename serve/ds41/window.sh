@@ -75,7 +75,7 @@ all=; for k in $settings; do [[ $off == *" $k "* ]] || all+=" $k"; done
 say "settings in the lab:$all"; [[ -n $all ]] || { miss "no setting is left"; exit 1; }
 # A clean start. What a run depends on stands in here, in lib.sh and in env.sh, or is given for the whole load by one of these names. Anything else that is set around the lab would be in every arm, and none would
 # say so: a temperature, and the runs that are to be greedy have nothing greedy before them to be held to
-load="FNX_STAGES FNX_DSPARK_DEVICE FNX_EXPERT_ROUTES ${pre}DRAFT_CARDS" foreign=0
+load="FNX_STAGES FNX_DSPARK_DEVICE FNX_EXPERT_ROUTES ${pre}DRAFT_CARDS ${pre}DRAFT_EXPERTS" foreign=0
 plain=$(env -i PATH="$PATH" PREFIX="${PREFIX:-}" MODELS="${MODELS:-}" bash -c '. /out/env.sh; env' | grep '^FNX_')
 while IFS= read -r v; do
     grep -qxF -- "$v" <<< "$plain" && continue

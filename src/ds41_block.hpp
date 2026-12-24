@@ -7,6 +7,7 @@
 #include "env.hpp"
 #include <memory>
 namespace fnx::ds41 {
+struct StageRing;   // ds41_ring.cuh
 // FNX_DS41_DRAFT_FAST=1: a remote draft with no target window in flight runs its boundaries on the whole card (3.6 ms of
 // a 9.7 ms pass went to walking them through one block, which only an occupied card needs), the head no longer waits for
 // the rings' seed, and the 64 best logits a position, which no caller reads, are left out. 2: the same, and a boundary is two launches
@@ -30,9 +31,10 @@ inline int draft_planes_option() {
     return int(v);
 }
 // FNX_DS41_DRAFT_HEADS=2: the drafter's attention for two or three lanes with half of its heads on another card of the stage (DsHelp), the same drafts. Needs FNX_DS41_DRAFT_CARDS=1
+// 4: every card of the stage has a quarter of them, for any number of lanes; stands in the sums of FNX_DS41_DRAFT_EXPERTS and needs it (ds41_draft_cards.hpp). 2 has no place there
 inline int draft_heads_option() {
     const auto v = env_int("FNX_DS41_DRAFT_HEADS", 0);
-    if (v != 0 && v != 2) throw std::runtime_error("FNX_DS41_DRAFT_HEADS: 0 or 2");
+    if (v != 0 && v != 2 && v != 4) throw std::runtime_error("FNX_DS41_DRAFT_HEADS: 0, 2 or 4");
     return int(v);
 }
 constexpr size_t DRAFT_FREE = size_t(128) << 20;   // what a card keeps free behind all that a draft puts there
@@ -53,8 +55,9 @@ public:
     DsSeedRow* seed_rows=nullptr;
     DsLane* lanes=nullptr;
     ds41_attn::Window* rings=nullptr;
-    void reset(int lane, cudaStream_t owner_stream);
-    std::pair<char*, size_t> lane_state(int lane) const;
+    void reset(int lane, cudaStream_t stream, int card = 0);        // card, stream: of the stage's (0: the drafter's own), where the others keep the lanes' rings, too (rings_on)
+    std::pair<char*, size_t> lane_state(int lane, int card = 0) const;
+    bool rings_on(int card) const;                                   // FNX_DS41_DRAFT_HEADS=4: on all of the stage's cards, equal byte for byte
     // FNX_DS41_DRAFT_CARDS (ds41_draft_cards.hpp): the head and the chain over this card and the others of its stage. first: this card's words of the head; others in the stage's order, each with its stream for windows and its
     // words of the trunk's head as it holds them. w1, w2: the chain's tables on the host (BF16, [VOCAB][256])
     struct Card {
@@ -63,6 +66,9 @@ public:
         Q8S head;
         int v0 = 0, v1 = 0;
     };
+    // FNX_DS41_DRAFT_EXPERTS, and FNX_DS41_DRAFT_HEADS=4 with it: the drafter's blocks over the stage's cards, once attach_cards has them. rings: each card's side of the stage's sums, in attach_cards' order; the files as this
+    // object was made from. The placement has kept room for it (DraftPlacement::more)
+    void attach_split(const std::vector<StageRing>& rings, const Gguf& ds, const Gguf& main);
     void attach_help();   // FNX_DS41_DRAFT_HEADS=2, once the cards are there: the stage's third card (of two: the second) takes its half
     void attach_cards(const Card& first, const std::vector<Card>& others, const uint16_t* w1, const uint16_t* w2);
     bool lost() const override { return lost_; }
@@ -113,6 +119,10 @@ private:
         cudaGraphExec_t mine[4][2 * DS_BLOCKS + 1] = {}, theirs[4][DS_BLOCKS] = {};   // [lanes]
     } help_;
     bool helped(int lanes) const { return help_.card && (lanes == 2 || lanes == 3) && !given_rows; }
+    struct Split;
+    std::unique_ptr<Split> split_;
+    void split_piece(size_t card, int lanes);
+    void split_inputs(int lanes);
     void front_piece(int lanes, int piece);       // 0: up to block 0's rows; 1, 3, 5: this card's half of a block; 2, 4, 6: behind both halves up to the next block's rows, or to the end
     void help_piece(int lanes, int block);
     template <class Run> void front_helped(int lanes, Run&& run);
@@ -127,6 +137,8 @@ private:
     void front(int lanes);
     void share(int lanes);
     cudaEvent_t event(int device);
+    void* locked(size_t bytes);   // page-locked, as long as this object
+    void spread(const DsSeedRow* rows, int count);
     void take_given(int lanes, cudaStream_t st);
     void part(size_t card, int lanes);
     void record_cards(int lanes);

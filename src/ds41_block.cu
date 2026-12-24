@@ -1,11 +1,13 @@
 #include "ds41_block.hpp"
 #include "ds41_prefill_plan.hpp"
+#include "ds41_ring.cuh"
 #include "graph_capture.hpp"
 #include "kernels.hpp"
 #include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <set>
 #include <string>
 namespace fnx::ds41 {
@@ -41,7 +43,7 @@ DsBlockSource::DsBlockSource(const Gguf& ds,const Gguf& main,const DraftPlacemen
     size_t free_before = 0, total = 0;
     check(cudaMemGetInfo(&free_before, &total), "DSpark free before upload");
     if (free_before < placement.reserve()) throw std::runtime_error("DSpark: reserved VRAM unavailable after target setup");
-    weights_=std::make_unique<DsparkDev>(ds,main,false,mx_split);
+    weights_=std::make_unique<DsparkDev>(ds,main,false,mx_split,placement.split()?DsCut{0,placement.cuts[1],true}:DsCut{});
     w_=weights_->w;init();
     if (weights_->bytes != placement.weights || buffer_bytes_ != placement.buffers)
         throw std::runtime_error("DSpark: planned and requested allocation sizes differ");
@@ -131,21 +133,51 @@ DsBlockSource::~DsBlockSource() {
     if (seed_stream_) cudaStreamDestroy(seed_stream_);
     if (pinned_) cudaFreeHost(pinned_);
     if (reqs_host_) cudaFreeHost(reqs_host_);
+    split_.reset();
     allocations_.clear();
     weights_.reset();
 }
 
-std::pair<char*, size_t> DsBlockSource::lane_state(int lane) const {
-    if (lane < 0 || lane >= nlanes_) throw std::runtime_error("DSpark: invalid state lane");
-    return {reinterpret_cast<char*>(rings + lane * DS_BLOCKS * DS_RING), DS_BLOCKS * DS_RING * sizeof(*rings)};
+// What one card has of a draft over all of them, blocks and all
+struct DsBlockSource::Split {
+    struct One {
+        std::unique_ptr<DsparkDev> dev;       // its columns of the experts and the small weights ([0]: of the drafter's own only where that one has the experts whole, in a test)
+        DsparkW w;
+        DsScratch s;
+        StageRing ring;
+        DsLane* lanes = nullptr;
+        ds41_attn::Window* rings = nullptr;   // null: it has no attention
+        DsReq* reqs = nullptr;
+        char* rows = nullptr;                 // [DS_LANES + 1][DS_EMBD_ROW]
+        DsHeads heads;
+    };
+    std::vector<One> card;
+    bool heads = false;
+    const uint8_t* embd = nullptr;            // in the files: the embedding, and the chain's first table
+    const uint16_t* w1 = nullptr;
+    char* rows_host = nullptr;                // page-locked: what of them a draft needs
+    uint16_t* e_host = nullptr;
+};
+bool DsBlockSource::rings_on(int card) const { return card == 0 || (split_ && split_->heads && size_t(card) < split_->card.size()); }
+std::pair<char*, size_t> DsBlockSource::lane_state(int lane, int card) const {
+    if (lane < 0 || lane >= nlanes_ || card < 0 || !rings_on(card)) throw std::runtime_error("DSpark: invalid state lane");
+    auto* const here = card ? split_->card[size_t(card)].rings : rings;
+    return {reinterpret_cast<char*>(here + lane * DS_BLOCKS * DS_RING), DS_BLOCKS * DS_RING * sizeof(*rings)};
 }
 
-void DsBlockSource::reset(int lane, cudaStream_t owner_stream) {
-    const auto [p, bytes] = lane_state(lane);
-    check(cudaMemsetAsync(p, 0, bytes, owner_stream), "DSpark reset");
+void DsBlockSource::reset(int lane, cudaStream_t stream, int card) {
+    const auto [p, bytes] = lane_state(lane, card);
+    check(cudaMemsetAsync(p, 0, bytes, stream), "DSpark reset");
 }
 
-void DsBlockSource::seed(int T){dspark_seed(w_,lanes,seed_rows,T,taps,scratch_,stream_);}
+void DsBlockSource::seed(int T){dspark_seed(w_,lanes,seed_rows,T,taps,scratch_,stream_);spread(seed_rows,T);}
+// The rows just seeded, on the other cards that keep the rings: on this card's stream, behind which every card's next draft stands
+void DsBlockSource::spread(const DsSeedRow* rows, int T) {
+    if (!split_ || !split_->heads) return;
+    ds41_attn::Window* to[MEET_CARDS] = {};
+    for (size_t c = 1; c < split_->card.size(); ++c) to[c - 1] = split_->card[c].rings;
+    dspark_spread(rings, to, int(split_->card.size()) - 1, rows, T, stream_);
+}
 
 void DsBlockSource::attach_taps(int device, cudaStream_t stream) {
     if (tap_stream_) throw std::runtime_error("DSpark: taps already attached");
@@ -174,6 +206,7 @@ void DsBlockSource::seed_from_trunk(int rows, const float* trunk_taps, const DsS
         RestoreDevice restore{device_};
         check(cudaSetDevice(device_), "DSpark seed device");
         dspark_seed(w_, lanes, trunk_rows, rows, trunk_taps, scratch_, stream_);
+        spread(trunk_rows, rows);
         return;
     }
     // Fork the head capture onto a dedicated owner stream. Its join is on the head stream before any following
@@ -210,6 +243,12 @@ cudaEvent_t DsBlockSource::event(int device) {   // on the current card, which i
     allocations_.push_back(std::shared_ptr<void>(static_cast<void*>(e), [device](void* q) { if (cudaSetDevice(device) == cudaSuccess) cudaEventDestroy(static_cast<cudaEvent_t>(q)); }));
     return e;
 }
+void* DsBlockSource::locked(size_t bytes) {
+    void* p = nullptr;
+    check(cudaHostAlloc(&p, bytes, cudaHostAllocPortable), "DSpark cards' staging");
+    allocations_.push_back(std::shared_ptr<void>(p, [](void* q) { cudaFreeHost(q); }));
+    return p;
+}
 // ---- the head and the chain over the stage's cards (ds41_draft_cards.hpp)
 void DsBlockSource::attach_cards(const Card& first, const std::vector<Card>& others, const uint16_t* w1, const uint16_t* w2) {
     const int count = 1 + int(others.size());
@@ -225,12 +264,6 @@ void DsBlockSource::attach_cards(const Card& first, const std::vector<Card>& oth
         if (cards[size_t(c)].v0 != v || cards[size_t(c)].v1 <= v || (c + 1 == count && cards[size_t(c)].v1 != VOCAB) || !cards[size_t(c)].stream || (c && !cards[size_t(c)].head.q))
             throw std::runtime_error("FNX_DS41_DRAFT_CARDS: the cards' words of the head have to follow each other and be all of them");
     std::vector<Part> made(static_cast<size_t>(count));   // (nothing is kept unless all of it is there; what was made, events too, goes with this object)
-    const auto locked = [&](size_t bytes) {
-        void* p = nullptr;
-        check(cudaHostAlloc(&p, bytes, cudaHostAllocPortable), "DSpark cards' staging");
-        allocations_.push_back(std::shared_ptr<void>(p, [](void* q) { cudaFreeHost(q); }));
-        return p;
-    };
     for (int c = 0; c < count; ++c) {
         auto& q = made[size_t(c)];
         q.at = cards[size_t(c)];
@@ -281,8 +314,129 @@ void DsBlockSource::attach_cards(const Card& first, const std::vector<Card>& oth
     pass_host_ = static_cast<unsigned*>(locked(sizeof(unsigned))), got_ = static_cast<Got*>(locked(sizeof(Got))), end_ = event(device_);
     parts_ = std::move(made);
 }
+void DsBlockSource::attach_split(const std::vector<StageRing>& stage, const Gguf& ds, const Gguf& main) {
+    const auto cuts = draft_experts_option();
+    if (parts_.size() != MEET_CARDS || stage.size() != parts_.size() || split_ || help_.card || given_rows || !cuts[MEET_CARDS]) throw std::runtime_error("FNX_DS41_DRAFT_EXPERTS needs FNX_DS41_DRAFT_CARDS=1 and four cards on the last stage");
+    if (w_.ffs != FF && w_.ffs != cuts[1] * 32) throw std::runtime_error("FNX_DS41_DRAFT_EXPERTS has to be the same as when the model was loaded: the cards keep room for it");
+    int caller = -1;
+    check(cudaGetDevice(&caller), "DSpark split caller");
+    RestoreDevice restore{caller};
+    auto made = std::make_unique<Split>();
+    made->heads = heads_ == 4, made->card.resize(parts_.size());
+    for (size_t c = 0; c < parts_.size(); ++c) {
+        auto& x = made->card[c];
+        auto& p = parts_[c].p;
+        const int dev = parts_[c].at.device;
+        check(cudaSetDevice(dev), "DSpark card");
+        size_t before = 0, after = 0, total = 0;
+        check(cudaMemGetInfo(&before, &total), "DSpark card's room");
+        if (c || w_.ffs == FF) x.dev = std::make_unique<DsparkDev>(ds, main, false, w_.mx_split, DsCut{cuts[c], cuts[c + 1], false});
+        if (c) {
+            if (x.dev->bytes != draft_slice_bytes(cuts[c + 1] - cuts[c]) + draft_copy_bytes()) throw std::runtime_error("DSpark: a card's part takes " + std::to_string(x.dev->bytes) + " bytes, other than planned");
+            x.w = x.dev->w;
+            x.s = dspark_scratch(alloc_on<char>(dev, dspark_scratch_bytes(p.nv)), p.nv);
+            dspark_prepare(x.s);
+            x.s.ahead = scratch_.ahead, x.s.once = scratch_.once, x.s.newer = scratch_.newer, x.s.planes = scratch_.planes;
+            x.s.err = p.meet.err;                // one word for all that can go wrong on this card in a draft: the draft's end tells the drafter's card
+            if (!p.planes) p.xq = x.s.xq;        // (its blocks leave the rows to score there)
+            x.reqs = alloc_on<DsReq>(dev, DS_LANES);
+        } else {
+            x.w = w_, x.s = scratch_, x.lanes = lanes, x.rings = rings, x.reqs = reqs_;
+            if (x.dev) {
+                x.w.ffs = x.dev->w.ffs;
+                for (int b = 0; b < DS_BLOCKS; ++b) x.w.blk[b].gu = x.dev->w.blk[b].gu, x.w.blk[b].dn = x.dev->w.blk[b].dn, x.w.blk[b].sh_gu = x.dev->w.blk[b].sh_gu, x.w.blk[b].sh_dn = x.dev->w.blk[b].sh_dn;
+            }
+        }
+        x.rows = alloc_on<char>(dev, (DS_LANES + 1) * DS_EMBD_ROW);
+        x.ring = stage[c], x.ring.err = x.s.err;
+        if (x.ring.mode != RING_PAIRS || x.ring.card != int(c) || x.ring.count != int(parts_.size()) || x.ring.pitch < nlanes_ * DS_BLOCK)
+            throw std::runtime_error("FNX_DS41_DRAFT_EXPERTS needs FNX_DS41_RING=3, and rows for all lanes' drafts in it (FNX_DS41_PROMPT_ROWS)");
+        if (made->heads) {
+            const int groups = NGRP / MEET_CARDS, g0 = int(c) * groups;
+            const auto over = [&](const Q8S& from, size_t rows, size_t K, size_t from_K) {   // rows of K out of rows of from_K
+                Q8S to{alloc_on<int8_t>(dev, rows * K), alloc_on<uint16_t>(dev, rows * K / 32)};
+                check(cudaMemcpy2D(to.q, K, from.q, from_K, K, rows, cudaMemcpyDefault), "DSpark heads"), check(cudaMemcpy2D(to.d, K / 16, from.d, from_K / 16, K / 16, rows, cudaMemcpyDefault), "DSpark heads");
+                return to;
+            };
+            const auto floats = [&](const float* from, size_t n) {
+                auto* to = alloc_on<float>(dev, n);
+                check(cudaMemcpy(to, from, n * 4, cudaMemcpyDefault), "DSpark heads");
+                return to;
+            };
+            x.heads = dspark_heads_of(w_, g0, g0 + groups, x.s);
+            for (int b = 0; b < DS_BLOCKS; ++b) {
+                auto& B = x.heads.blk[b];
+                const auto& W = w_.blk[b];
+                const size_t col = size_t(g0) * OLR, K = size_t(groups) * OLR;
+                B.o_b = over({W.o_b.q + col, W.o_b.d + col / 32}, N, K, size_t(NGRP) * OLR);
+                if (!c) continue;
+                B.q_b = over(B.q_b, size_t(groups) * GRP_H * HD, QLR, QLR), B.o_a = over(B.o_a, size_t(groups) * OLR, GRP_H * HD, GRP_H * HD), B.sinks = floats(B.sinks, size_t(groups) * GRP_H);
+                x.w.blk[b].q_a = over(W.q_a, QLR, N, N), x.w.blk[b].kv = over(W.kv, HD, N, N), x.w.blk[b].q_a_norm = floats(W.q_a_norm, QLR), x.w.blk[b].kv_norm = floats(W.kv_norm, HD);
+            }
+            if (c) {
+                x.rings = alloc_on<ds41_attn::Window>(dev, size_t(nlanes_) * DS_BLOCKS * DS_RING), x.lanes = alloc_on<DsLane>(dev, size_t(nlanes_));
+                std::vector<DsLane> host(static_cast<size_t>(nlanes_));
+                for (int l = 0; l < nlanes_; ++l)
+                    for (int b = 0; b < DS_BLOCKS; ++b) host[size_t(l)].ring[b] = x.rings + (l * DS_BLOCKS + b) * DS_RING;
+                check(cudaMemcpy(x.lanes, host.data(), host.size() * sizeof(DsLane), cudaMemcpyHostToDevice), "DSpark lanes");
+                check(cudaMemset(x.rings, 0, size_t(nlanes_) * DS_BLOCKS * DS_RING * sizeof *x.rings), "DSpark clear");
+            }
+        }
+        check(cudaDeviceSynchronize(), "DSpark card's part in place");
+        check(cudaMemGetInfo(&after, &total), "DSpark card's room");
+        if (after < DRAFT_FREE) throw std::runtime_error("FNX_DS41_DRAFT_EXPERTS: no room on CUDA " + std::to_string(dev) + ", " + std::to_string(after >> 20) + " MiB would be left");
+        std::fprintf(stderr, "ds41 DSpark: %d columns of its experts%s on CUDA %d, %zu MiB for it there, %zu MiB left\n", x.w.ffs, made->heads ? " and a quarter of its heads" : "", dev, (before - after) >> 20, after >> 20);
+    }
+    check(cudaSetDevice(device_), "DSpark device");
+    const auto& emb = main.t("token_embd.weight");
+    const auto& w1 = ds.t("markov_w1.weight");
+    if (emb.type != T_Q8_0 || emb.row_bytes() != DS_EMBD_ROW || w1.type != T_BF16 || w1.ne[0] != DS_MARKOV) throw std::runtime_error("DSpark: the embedding's or the chain's rows are not as expected");
+    made->embd = emb.data, made->w1 = reinterpret_cast<const uint16_t*>(w1.data);
+    made->rows_host = static_cast<char*>(locked((DS_LANES + 1) * DS_EMBD_ROW)), made->e_host = static_cast<uint16_t*>(locked(size_t(DS_LANES) * DS_MARKOV * 2));
+    split_ = std::move(made);
+}
+// A card's whole draft: everybody has the same streams and mixes, bit for bit, since everybody adds the same sums to them
+void DsBlockSource::split_piece(size_t c, int L) {
+    const auto& x = split_->card[c];
+    const auto& p = parts_[c].p;
+    const auto st = parts_[c].at.stream;
+    if (!c) check(cudaMemsetAsync(x.s.err, 0, 4, st), "DSpark errors");
+    dspark_rows_given(x.lanes, x.reqs, L, x.rows, x.s, st);
+    for (int b = 0; b < DS_BLOCKS; ++b) {
+        if (split_->heads) dspark_attention_share(x.w, x.heads, b, L, x.s, st);
+        else if (!c) dspark_attention(x.w, b, L, x.s, st);
+        else dspark_attention_none(x.w, b, L, x.s, st);
+        stage_sum(x.ring, x.s.y, L * DS_BLOCK, p.pass, DRAFT_CALL + 2 * b, st);
+        dspark_ffn(x.w, b, L, x.s, st);
+        stage_sum(x.ring, x.s.y, L * DS_BLOCK, p.pass, DRAFT_CALL + 2 * b + 1, st);
+    }
+    dspark_end(x.w, L, x.s, st);
+    if (p.planes) dspark_repack(p.xq, x.s, L, st);
+    part(c, L);
+}
+// What a draft starts from, to every card from the host: nobody hands anything round before the first sum. (reqs_host_ is filled; this card's requests are on their way to it already)
+void DsBlockSource::split_inputs(int L) {
+    auto& s = *split_;
+    for (int l = 0; l <= L; ++l) {
+        const int token = l < L ? reqs_host_[l].anchor : DS_NOISE;
+        std::memcpy(s.rows_host + size_t(l) * DS_EMBD_ROW, s.embd + size_t(token) * DS_EMBD_ROW, DS_EMBD_ROW);
+        if (l < L) std::memcpy(s.e_host + size_t(l) * DS_MARKOV, s.w1 + size_t(token) * DS_MARKOV, DS_MARKOV * 2);
+    }
+    for (size_t c = 0; c < parts_.size(); ++c) {
+        const auto& x = s.card[c];
+        const auto& q = parts_[c];
+        const Fetch in[] = {{q.p.pass, pass_host_, 4}, {x.rows, s.rows_host, size_t(L + 1) * DS_EMBD_ROW}, {q.p.meet.e, s.e_host, size_t(L) * DS_MARKOV * 2}, {x.reqs, reqs_host_, size_t(L) * sizeof(DsReq)}};
+        const int n = c ? 4 : 3;
+        check(cudaSetDevice(q.at.device), "DSpark card");
+        if (fetch_) fetch(in, n, q.at.stream);
+        else
+            for (int k = 0; k < n; ++k) check(cudaMemcpyAsync(in[k].dst, in[k].host, in[k].bytes, cudaMemcpyHostToDevice, q.at.stream), "DSpark draft's inputs");
+    }
+    check(cudaSetDevice(device_), "DSpark device");
+}
 void DsBlockSource::attach_help() {
     if (parts_.empty() || help_.card) throw std::runtime_error("FNX_DS41_DRAFT_HEADS=2 needs FNX_DS41_DRAFT_CARDS=1");
+    if (split_ || w_.ffs != FF) throw std::runtime_error("FNX_DS41_DRAFT_HEADS=2: not with FNX_DS41_DRAFT_EXPERTS, whose sums it would have to wait for; 4 goes with that");
     Help h;
     h.card = parts_.size() > 2 ? 2 : 1;
     const int dev = parts_[h.card].at.device, groups = NGRP - HELP_G0, heads = groups * GRP_H;
@@ -387,6 +541,11 @@ void DsBlockSource::record_cards(int lanes) {
         kernels();
         capture.install(0, graph);
     };
+    if (split_) {
+        for (size_t c = 0; c < parts_.size(); ++c) one(c, parts_[c].graphs[lanes], [&] { split_piece(c, lanes); });
+        check(cudaSetDevice(device_), "DSpark device");
+        return;
+    }
     if (helped(lanes)) {
         for (int k = 0; k <= 2 * DS_BLOCKS; ++k) one(0, help_.mine[lanes][k], [&] { front_piece(lanes, k); });
         for (int b = 0; b < DS_BLOCKS; ++b) one(help_.card, help_.theirs[lanes][b], [&] { help_piece(lanes, b); });
@@ -414,9 +573,11 @@ void DsBlockSource::launch_cards(int L) {
         else kernels();   // (no room for the graph)
     };
     const Fetch number{parts_[0].p.pass, pass_host_, 4};
-    if (fetch_) fetch(&number, 1, stream_);   // (a copy would stand behind an expert on its way to this card)
+    if (split_) split_inputs(L);
+    else if (fetch_) fetch(&number, 1, stream_);   // (a copy would stand behind an expert on its way to this card)
     else check(cudaMemcpyAsync(number.dst, number.host, number.bytes, cudaMemcpyHostToDevice, stream_), "DSpark pass");
-    if (helped(L)) front_helped(L, run);
+    if (split_) {}   // (all of it is in the cards' own pieces)
+    else if (helped(L)) front_helped(L, run);
     else run(front_[L], stream_, [&] { front(L); });
     check(cudaEventRecord(parts_[0].ready, stream_), "DSpark shared");
     for (size_t c = 1; c < parts_.size(); ++c) {
@@ -430,7 +591,7 @@ void DsBlockSource::launch_cards(int L) {
         check(cudaSetDevice(q.at.device), "DSpark card");
         for (size_t o = 0; o < parts_.size(); ++o)
             if (o != c) check(cudaStreamWaitEvent(q.at.stream, parts_[o].ready, 0), "DSpark waits for the cards");
-        if (int(c) != leave_out) run(q.graphs[L], q.at.stream, [&] { part(c, L); });
+        if (int(c) != leave_out) run(q.graphs[L], q.at.stream, [&] { split_ ? split_piece(c, L) : part(c, L); });
     }
     check(cudaSetDevice(device_), "DSpark device");
     check(cudaMemcpyAsync(got_->tokens, tokens_, size_t(L) * DS_BLOCK * 4, cudaMemcpyDeviceToHost, stream_), "DSpark tokens");
@@ -509,6 +670,7 @@ void DsBlockSource::keep(const std::vector<DsReq>& rq, const std::vector<int>& w
 
 std::vector<BlockDraft> DsBlockSource::draft(const std::vector<BlockRequest>& requests){
     const int L=int(requests.size());if(L<1||L>DS_LANES)throw std::runtime_error("DSpark: 1..6 requests");
+    if (split_ && given_rows) throw std::runtime_error("DSpark: given rows go with the blocks on one card");
     if (lost_) throw std::runtime_error("DSpark: a draft over the stage's cards has failed, and none after it can be trusted");
     const auto held = lock();
     int caller = -1;
@@ -535,7 +697,7 @@ std::vector<BlockDraft> DsBlockSource::draft(const std::vector<BlockRequest>& re
     // Local drafting shares the head's stream, where nothing else runs beside it: its scratch has the whole grid already.
     const bool solo = fast_ == 1 && alone_ && remote_draft_stream_;
     auto& graph = graphs_[solo][L];
-    const bool first = cards ? !(helped(L) ? help_.mine[L][0] : front_[L]) : !graph;
+    const bool first = split_ ? !parts_[0].graphs[L] : cards ? !(helped(L) ? help_.mine[L][0] : front_[L]) : !graph;
     if (cards) {
         try {
             record_cards(L);

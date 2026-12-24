@@ -438,7 +438,7 @@ void ds41_connect(std::vector<CardBuf*>& b){
     }
 }
 cudaError_t reset_hists(CardBuf& b){
-    if (b.draft_state) b.draft_state->reset(b.active.index, b.st);
+    if (b.draft_state) b.draft_state->reset(b.active.index, b.st, b.draft_card);
     for(int l=0;l<NL;++l){
         if(b.active.window[l]){auto e=cudaMemsetAsync(b.active.window[l],0,256*sizeof(ds41_attn::Window),b.st);if(e!=cudaSuccess)return e;}
         if(b.active.raw_a[l]){auto e=cudaMemsetAsync(b.active.raw_a[l],0,256*512*4,b.st);if(e!=cudaSuccess)return e;}
