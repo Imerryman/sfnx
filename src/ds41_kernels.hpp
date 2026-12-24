@@ -176,6 +176,7 @@ struct Publish {
     const unsigned* tag = nullptr;   // the window's tag (ctl + 1)
     int call = 0;                    // 0 .. 63: this FFN's call in the window
     int layer = 0;
+    const unsigned* err = nullptr;   // StageRing::err: a card that has flagged anything asks for nothing (null: nobody looks)
 };
 inline int route_jobs_cap(int T, int topk = TOPK) { return T * topk; }
 // ds41 WP11: nexp / topk 384 / 6 (the trunk's) or 128 / 3 (DSpark's, ds41::DS_NEXP / DS_TOPK): the same kernels, templated;
