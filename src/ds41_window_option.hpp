@@ -19,7 +19,7 @@ namespace fnx::ds41 {
 enum WindowBit : unsigned {
     WIN_RING = 1, WIN_ROUTER16 = 2, WIN_SMALL_CODE = 4, WIN_MERGE = 8, WIN_ENGRAM_SHARE = 16, WIN_SHARE = 32, WIN_SCORE_SHARE = 64, WIN_SUM_HALVES = 128, WIN_ALL = 255,
     WIN_WITNESS_APART = 256, WIN_SHARED_PLANES = 512, WIN_LOADS_FIRST = 1024, WIN_WEIGHTS_ONCE = 2048, WIN_SHARE_ONE = 4096, WIN_LEAN_ATTENTION = 8192, WIN_MORE = 16128,
-    WIN_ASK_NARROW = 262144, WIN_ONE_FENCE = 524288, WIN_LAB = 786432   // (a lab's: in no set that a server may have; 16384 to 131072 are taken on other branches)
+    WIN_SUM_QUADS = 65536, WIN_ASK_NARROW = 262144, WIN_ONE_FENCE = 524288, WIN_LAB = 851968   // (a lab's: in no set that a server may have; 16384, 32768 and 131072 are taken on other branches)
 };
 struct WindowSwitch { unsigned bit; const char* name; unsigned needs; };
 constexpr WindowSwitch WINDOW_SWITCHES[] = {
@@ -37,6 +37,7 @@ constexpr WindowSwitch WINDOW_SWITCHES[] = {
     {WIN_WEIGHTS_ONCE, "FNX_DS41_WEIGHTS_ONCE", WIN_ROUTER16 | WIN_SMALL_CODE | WIN_LOADS_FIRST | WIN_SHARED_PLANES},   // weights leave the L2 first (ds41_weights.cuh)
     {WIN_SHARE_ONE, "FNX_DS41_SHARE_ONE", WIN_SHARE},               // one program for a layer's two boundaries (ds41_share.cuh)
     {WIN_LEAN_ATTENTION, "FNX_DS41_LEAN_ATTENTION", WIN_MERGE},     // the attention's tiles in less code, its inputs all at once (ds41_attn_mma.cuh)
+    {WIN_SUM_QUADS, "FNX_DS41_SUM_QUADS", WIN_RING},               // four rounded values a word between the cards, not two exact ones (ds41_ring.cuh, quads): other bits
     {WIN_ASK_NARROW, "FNX_DS41_ASK_NARROW", 0},                    // a narrow card asks the CPU, counts and guesses, not the first one, which the others wait for (ds41_tier.cu, pool_asker)
     {WIN_ONE_FENCE, "FNX_DS41_ONE_FENCE", 0},                      // a request to the CPU behind one release (ds41_kernels.hpp, Publish; docs/ds41-one-fence.md)
 };
