@@ -69,7 +69,10 @@ void adapt_settled(Runtime&, int slot);
 void adapt_reset(Runtime&);                                   // FNX_DS41_ADAPT_RESET=1, as an Engine is made: the placement of the load
 // As window `launched` has been launched (slot: its), and as the last stage's part of `oldest` has been queued (settling; slot: its)
 void adapt_decide(Runtime&, unsigned launched, unsigned oldest, int slot, bool settling);
-void adapt_read(Runtime&, const uint32_t* picks);              // a prompt read in bulk, no window in flight: its picks [NL * NEXP]
+void adapt_read(Runtime&, const uint32_t* picks, int from = 0);   // a prompt read in bulk, no window in flight: its picks [NL * NEXP], those of layers `from` and up
+// FNX_DS41_ADAPT_PAUSE: a stage waits for the other's half of a read, and experts move there. picks: the read's on it, or null. How many; -1: the setting is off, nothing was done.
+int adapt_pause(Runtime&, int stage, const uint32_t* picks, unsigned last);
+std::vector<float> adapt_heat(const Runtime&);                 // [NL * NEXP] what was asked for lately, on the engine's thread; empty where nothing moves
 void adapt_hold(Runtime&, bool on);                            // the placement stays, whatever is asked for; swaps under way still end
 std::array<uint64_t, 3> adapt_moves(const Runtime&);           // experts that have changed places since the load, by stage, and those of them a window had to wait for
 }

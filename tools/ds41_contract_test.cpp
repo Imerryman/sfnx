@@ -922,7 +922,7 @@ void bulk_plan() {
     unsetenv("FNX_DS41_BULK_BESIDE");
     // a value out of its range is refused where what it belongs to is off, too
     const std::pair<const char*, const char*> wrongs[] = {{"FNX_DS41_BULK_BESIDE_FROM", "-1"}, {"FNX_DS41_BULK_BESIDE", "385"}, {"FNX_DS41_BULK_QUICK", "8"}, {"FNX_DS41_BULK_SKIP", "3"},
-                                                          {"FNX_DS41_BULK_AT_ONCE", "3"}, {"FNX_DS41_BULK_CPU_US", "x"}, {"FNX_DS41_BULK_SHARED_PCT", "0"}, {"FNX_DS41_ADAPT_LEAD", "65"},
+                                                          {"FNX_DS41_BULK_AT_ONCE", "3"}, {"FNX_DS41_BULK_CPU_US", "x"}, {"FNX_DS41_BULK_COPY_US", "800"}, {"FNX_DS41_BULK_FETCH", "6"}, {"FNX_DS41_BULK_FETCH", "36"}, {"FNX_DS41_BULK_RAWS", "2"}, {"FNX_DS41_BULK_SHARED_PCT", "0"}, {"FNX_DS41_ADAPT_LEAD", "65"},
                                                           {"FNX_DS41_ADAPT_SWAPS", "0"}, {"FNX_DS41_ADAPT_BACKED", "385"}};
     const auto off = [&] { with(nullptr, nullptr, nullptr), bulk_share_option(false), adapt_option(true, true, true); };
     off();
@@ -1127,6 +1127,15 @@ void bulk_plan() {
             expect(std::all_of(got.begin(), got.end(), [](int n) { return n == 1; }), "every pick once");
         }
     }
+    // The buffers for copied experts: three, and up to six as long as a card's room is not a byte larger for them than with three; and none left out that fits
+    for (const size_t each : {size_t(1) << 20, size_t(4 * 3 * 18 * 17) * N, size_t(4 * 3 * 36 * 17) * N})
+        for (const size_t taken : {size_t(0), each / 2, 5 * each, 9 * each + 256})
+            for (size_t room = 0; room <= 20 * each; room += each / 4) {
+                const int n = bulk_raws(room, taken, each);
+                const auto end = [&, base = taken](int k) { return std::max(room, base + size_t(k) * each); };
+                expect(n >= 3 && n <= 6 && end(n) == end(3), "more room for copied experts than three buffers take");
+                expect(n == 6 || end(n + 1) > end(3), "a buffer for copied experts that would have cost nothing");
+            }
     {   // an expert of a row or three costs its read whoever has it: none of those are copied, and of the busy ones as many as shorten the wait
         std::vector<int> count(NEXP, 0);
         const auto none = [](int) { return false; };
@@ -1134,7 +1143,86 @@ void bulk_plan() {
         c.cpu_share = 1, c.least_us = 141, c.each_us = 65, c.row_us = 22.5;
         for (int e = 0; e < 80; ++e) count[size_t(e)] = 1 + e % 3;
         expect(bulk_split(count, none, c, 1).copied.empty(), "a copy that RAM has no time for");
+        // where the next layer's matrices go as fp16: in order, none over another or past an array's end, and what fits nowhere is left out
+        const size_t N_ = N, kv = N_ * 512, qa = N_ * 1280, qb = size_t(2) * 4096 * 1280, oa = size_t(2) * 1024 * 4096, ob = N_ * 2048, gu = N_ * 2 * 832, dn = N_ * 832;
+        const std::vector<size_t> layer{kv, qa, qb, oa, ob, gu, dn};
+        for (const int rows : {32, 100, 190, 512, 1024, 2048, 3000, 4000, 4096}) {
+            const size_t left = size_t(4096 - rows) * N_;
+            const std::array<size_t, 2> room{2 * left, left};
+            const auto at = bulk_places(room, layer);
+            std::array<size_t, 2> next{};
+            size_t in = 0;
+            for (size_t i = 0; i < layer.size(); ++i) {
+                if (at[i].first < 0) {
+                    expect(next[0] + layer[i] > room[0] && next[1] + layer[i] > room[1], "a matrix left out that would have fitted");
+                    continue;
+                }
+                const auto a = size_t(at[i].first);
+                expect(at[i].second == next[a] && at[i].second % 128 == 0 && at[i].second + layer[i] <= room[a], "a matrix over another, or past the array's end");
+                next[a] = at[i].second + layer[i], ++in;
+            }
+            expect(in == (rows <= 512 ? layer.size() : rows >= 4096 ? 0 : in), "a layer's matrices behind a short read, or behind a full one");
+        }
+        const auto odd = bulk_places({300, 1000}, {100, 200, 0, 128, 900, 1});
+        expect(odd == std::vector<std::pair<int, size_t>>{{0, 0}, {1, 0}, {-1, 0}, {0, 128}, {-1, 0}, {1, 256}}, "places in whole pages of 128");
         for (int e = 0; e < 6; ++e) count[size_t(e) * 7] = 40;
+        {   // the links' real price: a start and an amount for each. None there, the old split; and never a side that ends later than the CPU alone would
+            std::vector<int> many(NEXP, 0);
+            for (int e = 0; e < 150; ++e) many[size_t(e) * 2] = 1 + (e * e) % 61;
+            BulkCost now;
+            now.cpu_share = 1, now.copy_us = 797;
+            const auto old = bulk_split(many, none, now, 1);
+            auto real = now;
+            real.copy_start_us = 2200, real.copy_us = 930;
+            const auto fewer = bulk_split(many, none, real, 1);
+            double alone = 0;
+            for (int n : many)
+                if (n) alone += now.cpu_us(n);
+            expect(!fewer.copied.empty() && fewer.copied.size() < old.copied.size() && fewer.copied.size() + fewer.cpu.size() == 150, "dearer copies, fewer of them");
+            expect(std::max(fewer.copy_us, fewer.cpu_us) < alone && fewer.copy_us == 2200 + 930. * double(fewer.copied.size()), "and still sooner than the CPU alone");
+            real.copy_start_us = 1e6;
+            expect(bulk_split(many, none, real, 1).copied.empty() && bulk_split(many, none, real, 1).copy_us == 0, "copies that would come too late");
+        }
+        {   // the experts fetched before a layer's picks are known: cold ones, the most picked first, none without a pick, as many as the chunk leaves time for
+            std::vector<uint32_t> seen(NEXP, 0);
+            for (int e = 0; e < NEXP; ++e) seen[size_t(e)] = uint32_t(e % 5 == 0 ? 0 : (e * 37) % 101);
+            const auto in = [](int e) { return e % 3 == 0; };
+            for (const int most : {0, 4, 16, 32}) {
+                const auto got = bulk_guess(seen.data(), in, most);
+                expect(int(got.size()) == most, "as many as asked for");
+                for (size_t i = 0; i < got.size(); ++i) {
+                    expect(!in(got[i]) && seen[size_t(got[i])] > 0, "a cold expert with a pick");
+                    expect(!i || seen[size_t(got[i - 1])] > seen[size_t(got[i])] || (seen[size_t(got[i - 1])] == seen[size_t(got[i])] && got[i - 1] < got[i]), "the most picked first");
+                }
+                for (int e = 0; e < NEXP && !got.empty(); ++e)
+                    expect(in(e) || std::find(got.begin(), got.end(), e) != got.end() || seen[size_t(e)] <= seen[size_t(got.back())], "a busier one left out");
+            }
+            std::fill(seen.begin(), seen.end(), 0u);
+            expect(bulk_guess(seen.data(), in, 16).empty(), "nobody, at a read's start");
+            seen[7] = 3, seen[8] = 3, seen[9] = 90;
+            expect(bulk_guess(seen.data(), in, 16) == std::vector<int>{7, 8}, "only those that were picked");
+            const std::vector<float> heat{0.f, 2.5f, 7.f, .25f, 0.f};   // (as heat, too)
+            std::vector<float> warm(NEXP, 0.f);
+            std::copy(heat.begin(), heat.end(), warm.begin());
+            expect(bulk_guess(warm.data(), [](int e) { return e == 2; }, 16) == std::vector<int>{1, 3}, "by heat");
+            expect(bulk_guesses(16, 4096) == 16 && bulk_guesses(16, 1024) == 8 && bulk_guesses(16, 540) == 4 && bulk_guesses(16, 256) == 2 && !bulk_guesses(16, 255) && !bulk_guesses(0, 4096), "by the rows");
+            for (int rows = 1, last = 0; rows <= 8192; ++rows) {
+                const int n = bulk_guesses(BULK_FETCH, rows);
+                expect(n >= last && n <= BULK_FETCH, "more rows, no fewer experts");
+                last = n;
+            }
+            setenv("FNX_DS41_BULK_FETCH", "16", 1), setenv("FNX_DS41_BULK_COPY_US", "2200,930", 1), setenv("FNX_DS41_BULK_RAWS", "3", 1);
+            const auto f = with("4096", nullptr, nullptr);
+            expect(f.fetch == 16 && f.copy_start == 2200 && f.copy_each == 930 && f.raws == 3, "the settings of the copies");
+            for (const char* v : {"-4", "3", "36", "x"}) setenv("FNX_DS41_BULK_FETCH", v, 1), refuse([&] { with("4096", nullptr, nullptr); });
+            unsetenv("FNX_DS41_BULK_FETCH");
+            for (const char* v : {"", "1", "1,2,3", "-1,2", "1,0", "inf,1", "1,nan", "a,b", "1,2x"}) setenv("FNX_DS41_BULK_COPY_US", v, 1), refuse([&] { with("4096", nullptr, nullptr); });
+            unsetenv("FNX_DS41_BULK_COPY_US");
+            for (const char* v : {"2", "7", "x"}) setenv("FNX_DS41_BULK_RAWS", v, 1), refuse([&] { with("4096", nullptr, nullptr); });
+            unsetenv("FNX_DS41_BULK_RAWS");
+            const auto plain = with("4096", nullptr, nullptr);
+            expect(plain.fetch == 0 && plain.copy_start == 0 && plain.copy_each == 0 && plain.raws == BULK_RAWS, "off unless asked for");
+        }
         const auto d = bulk_split(count, none, c, 1);
         const double all = double(d.copied.size() + d.cpu.size()) * c.least_us;
         expect(d.copied.size() >= 4 && d.copied.size() <= 6 && d.copied[0] == 0 && std::max(d.copy_us, d.cpu_us) <= std::max(all, 6 * c.copy_us), "the busy experts copied");
@@ -1217,6 +1305,8 @@ struct FlowCards {
     std::vector<std::atomic<int>> layers, first_done, second_done;   // [chunk]
     std::atomic<int> told{0}, wrong{0};
     int reports = 0, throw_at = -1;               // (throw_at: the chunk where the one named by `fails` does)
+    int overs = 0;                                // how often it was told that the first stage has launched all of the read
+    std::atomic<int> begun{0};                    // and that the first chunk is under way: 1 when it is told, 2 when it has done something with that
     std::string fails;
     BulkWork work;
     FlowCards(int n_, int ways_, bool late_, uint32_t seed)
@@ -1246,13 +1336,24 @@ struct FlowCards {
             first_done[size_t(c)] = 1;
         };
         work.second = [=](int c) {
-            may_fail("second", c);
+            may_fail("second", c), look(begun == 2);
             look(first_done[size_t(c)] && (!c || second_done[size_t(c) - 1]) && all(emb[size_t(c % hands)].data(), float(c)));
             for (int ms = 0; c && told < ends[size_t(c) - 1] && fails.empty(); ++ms) {   // it is not through before the caller has been told of the one before it
                 if (ms == 3000) { look(false); break; }
                 std::this_thread::sleep_for(std::chrono::milliseconds(1));
             }
             nap(c, 11), second_done[size_t(c)] = 1;
+        };
+        work.begun = [=] {
+            look(!begun), begun = 1;
+            nap(0, 3), std::this_thread::sleep_for(std::chrono::microseconds(400)), look(!second_done[0]), begun = 2;
+        };
+        work.first_over = [=] {
+            ++overs;
+            int done = 0;
+            for (const auto& c : first_done) done += c != 0;
+            for (int c = 0; c < done; ++c) look(first_done[size_t(c)] != 0);   // (the first so many: none is still to come)
+            std::this_thread::sleep_for(std::chrono::microseconds(300)), look(done == int(std::count_if(first_done.begin(), first_done.end(), [](const auto& c) { return c != 0; })));
         };
         work.through = [=](int r) {
             may_fail("through", reports);
@@ -1283,7 +1384,7 @@ void bulk_flow() {
             for (int n = 1; n <= 6; ++n) {
                 for (int round = 0; round < 6; ++round) {
                     FlowCards cards(n, ways, late, ++seed);
-                    expect(run(cards) == n && !cards.wrong && cards.reports == n - 1, "a bulk read's order, and a word after every chunk but the last");
+                    expect(run(cards) == n && !cards.wrong && cards.reports == n - 1 && cards.overs == 1, "a bulk read's order, a word after every chunk but the last, and one when the first stage has done its part");
                     if (cards.wrong) return;   // (one is enough: each that waits for a word in vain takes seconds)
                 }
                 for (int stop = 1; stop < n; ++stop) {   // it is asked twice a chunk: whether to go on, and before that whether to look the next one's rows up
@@ -1291,14 +1392,14 @@ void bulk_flow() {
                     int asked = 0;
                     cards.work.go_on = [&] { return ++asked != 2 * stop; };
                     // (its last chunk may have been told of while it was still to go on)
-                    expect(run(cards) == stop && !cards.wrong && (cards.reports == stop - 1 || cards.reports == stop), "a bulk read stopped between two chunks");
+                    expect(run(cards) == stop && !cards.wrong && (cards.reports == stop - 1 || cards.reports == stop) && cards.overs == 1, "a bulk read stopped between two chunks");
                 }
                 {   // others at the cards meanwhile; and when they fail the read is finished first
                     FlowCards cards(n, ways, late, ++seed);
                     int turns = 0;
                     std::string why;
                     cards.work.beside = [&] { if (++turns == 3) throw std::runtime_error("theirs"); return turns & 1; };
-                    expect(run(cards, &why) == n && !cards.wrong && why == (turns >= 3 ? "beside" : ""), "what runs beside a read");
+                    expect(run(cards, &why) == n && !cards.wrong && why == (turns >= 3 ? "beside" : "") && cards.overs == 1, "what runs beside a read");
                 }
                 for (const char* who : {"free", "embed", "engram", "first", "second", "through"})
                     for (int at = 0; at < n; ++at) {

@@ -73,6 +73,7 @@ struct SwapCopies final : CardCopies {
         int fb0 = 0, fb1 = 0, turn = 0;
         std::vector<cudaEvent_t> there;    // by the card's slot: the last copy into it is whole
         cudaEvent_t behind = nullptr;      // what the next copies wait for: the stage's part of a window; null: nothing
+        cudaEvent_t launched = nullptr;    // (adapt_pause) all that was launched on the card before
     };
     std::vector<Card> cards;
     std::vector<Lane> lanes;
@@ -124,6 +125,7 @@ struct SwapCopies final : CardCopies {
             }
             for (auto e : c.there)
                 if (e) cudaEventDestroy(e);
+            if (c.launched) cudaEventDestroy(c.launched);
         }
         for (auto& l : lanes)
             if (l.host) cudaFreeHost(l.host);
@@ -261,6 +263,7 @@ struct CpuTier {
     bool adapting = false;                  // the present Engine moves experts
     bool held = false;                      // (adapt_hold)
     bool swap_idle = true;                  // (FNX_DS41_ADAPT_IDLE=0: copies queued on the cards start at once)
+    int pause = 0, pause_lead = 1, at_once = 0;   // AdaptOption's, swaps the last
     bool warming = false, timing = false;
     PhaseStats ticks{}, last_ticks{};
     cpu::MbService::Stats last_service{};
@@ -479,6 +482,7 @@ static void adapt_attach(CpuTier& t, size_t stage) {
         if (t.adapting) {
             const auto now = adapt_option(true, true, true);   // (what else it needs the load has seen to)
             t.residency->rule(now.swaps, float(now.lead));
+            t.pause = now.pause, t.pause_lead = now.pause_lead, t.at_once = now.swaps;
         }
     }
     if (!t.adapting) return;
@@ -790,6 +794,9 @@ void adapt_load(Runtime& rt) {
     t.residency = std::make_unique<Residency>(rt.plan, rt.loader->cards, *t.arena, *t.swap_copies, o);
     std::fprintf(stderr, "ds41 adapt: %d free expert slots a card, %s, in over %.2f x heat + %.1f, heat x %.2f a window\n",
                  swaps, t.pinned ? "copies queued on the cards" : (std::to_string(o.threads) + " copy threads").c_str(), o.margin, o.plus, o.decay);
+    if (rt.adapt.pause)
+        std::fprintf(stderr, "ds41 adapt: while a stage waits for the other's half of a read up to %d experts move there, in over %.2f x heat + %d%s\n", rt.adapt.pause * swaps, o.margin,
+                     rt.adapt.pause_lead, t.pinned ? "" : " (not without page-locked RAM: off)");
 }
 std::array<uint64_t, 3> adapt_moves(const Runtime& rt) {
     if (!rt.cpu_tier || !rt.cpu_tier->residency) return {};
@@ -874,8 +881,39 @@ void adapt_decide(Runtime& rt, unsigned launched, unsigned oldest, int slot, boo
         if (behind) wait_for(false);
     }
 }
-void adapt_read(Runtime& rt, const uint32_t* picks) {
-    if (rt.cpu_tier && rt.cpu_tier->adapting && !rt.cpu_tier->held) rt.cpu_tier->residency->settled(picks);
+// While a prompt is read. Nothing but this read has been launched on the stage since window `last`, which is settled, and nothing of it is still to come. The host's tables
+// change here, the cards' behind the copies and behind all that was launched there before; whatever is launched next comes behind that. So an expert may go where one has just
+// left, round after round.
+int adapt_pause(Runtime& rt, int stage, const uint32_t* picks, unsigned last) {
+    if (!rt.cpu_tier || !rt.cpu_tier->adapting || rt.cpu_tier->warming || rt.cpu_tier->held || !rt.cpu_tier->pause || !rt.cpu_tier->swap_copies->queued()) return -1;
+    auto& t = *rt.cpu_tier;
+    const auto& st = rt.plan.model.stages.at(size_t(stage));
+    if (picks) t.residency->settled(picks, st.lo, st.hi);
+    t.residency->hasten(stage, last);   // (what windows had started; those would take the first round's places)
+    adapt_flip(rt, stage, last);
+    int moved = 0;
+    for (int round = 0; round < t.pause; ++round) {
+        for (int k = st.card0; k < st.card0 + st.ncard; ++k) {
+            auto& c = t.swap_copies->cards[size_t(k)];
+            ck(cudaSetDevice(c.device), "expert pause device");
+            if (!c.launched) ck(cudaEventCreateWithFlags(&c.launched, cudaEventDisableTiming), "expert pause event");
+            ck(cudaEventRecord(c.launched, t.cards.at(size_t(k))->st), "expert pause event");
+            c.behind = c.launched;
+        }
+        const int n = t.residency->pause(stage, last, float(t.pause_lead));
+        for (int k = st.card0; k < st.card0 + st.ncard; ++k) t.swap_copies->cards[size_t(k)].behind = nullptr;
+        adapt_flip(rt, stage, last);
+        moved += n;
+        if (n < t.at_once) break;   // (nobody else is asked for)
+    }
+    return moved;
+}
+void adapt_read(Runtime& rt, const uint32_t* picks, int from) {
+    if (rt.cpu_tier && rt.cpu_tier->adapting && !rt.cpu_tier->held) rt.cpu_tier->residency->settled(picks, from, NL);
+}
+std::vector<float> adapt_heat(const Runtime& rt) {
+    if (!rt.cpu_tier || !rt.cpu_tier->adapting || !rt.cpu_tier->residency) return {};
+    return rt.cpu_tier->residency->heat();
 }
 void adapt_hold(Runtime& rt, bool on) {
     if (rt.cpu_tier) rt.cpu_tier->held = on;

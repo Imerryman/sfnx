@@ -60,6 +60,7 @@ Engine::Engine(Model& m,int max_ctx,int lanes):m_(m),max_ctx_(max_ctx){
     m.ds41_rt->sum_first=sums!=0;
     m.ds41_rt->bulk_now=ds41::bulk_option(true,rt.compact);
     if(rt.bulk_now.rows>rt.bulk.rows)throw std::runtime_error("FNX_DS41_BULK_ROWS: more than the Model was loaded with");
+    if(rt.bulk_now.fetch>rt.bulk.fetch)throw std::runtime_error("FNX_DS41_BULK_FETCH: more than the Model was loaded with");
     std::fprintf(stderr,"ds41 engine: ring %d, fast attention %d, experts in planes %d, fast draft %d, fused projections %d, sum first %d\n",
                  ds41::ring_mode_option(),int(fast),int(rt.mx_split),int(ds41::draft_fast_option()),int(dense),int(sums));
     graphs_by_rows_=staged()&&ds41::graph_by_rows_option(stage_slots());
@@ -269,13 +270,36 @@ int Engine::prompt_bulk(const std::vector<int>& tokens) {
     r.engram = [&](int row0, int n, int table, float* ple) { ds41::engram_table(rt, m_.g, table, r.pos0 + row0, n, token, ple); };
     r.go_on = bulk_go_on;
     r.through = bulk_through;
+    if (o.fetch) r.heat = ds41::adapt_heat(rt);
     bulk_->lane = cur_;
+    // Experts move where a stage waits for the other's half of the read, unless windows of other lanes run there meanwhile (FNX_DS41_ADAPT_PAUSE)
+    const unsigned last = sched_->last();
+    bool others = false;
+    int late = -1, early = -1;
+    double late_ms = 0, early_ms = 0;   // (to queue them: this thread's time, the cards go on meanwhile)
+    const auto pause = [&](int stage, const uint32_t* picks, double& ms) {
+        const auto t0 = std::chrono::steady_clock::now();
+        const int n = ds41::adapt_pause(rt, stage, picks, last);
+        ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        return n;
+    };
     const int rows = bulk_on_lane(tokens, r.chunks[0].whole, o.beside ? bulk_beside : nullptr, [&](const std::function<bool()>& beside) {
-        r.beside = beside;
+        if (beside)
+            r.beside = [&] {
+                const bool worked = beside();
+                others = others || worked;
+                return worked;
+            };
+        else r.begun = [&] { early = pause(1, nullptr, early_ms); };
+        r.first_over = [&] {
+            if (!others) late = pause(0, bulk_->first_picks().data(), late_ms);
+        };
         return bulk_->read(r);
     });
+    if (late > 0 || early > 0) std::fprintf(stderr, "ds41 adapt: %d and %d experts moved while the stages paused in a read of %d rows (queued in %.1f and %.1f ms)\n", std::max(late, 0), std::max(early, 0), rows,
+                                                late_ms, early_ms);
     if (bulk_->beside_failed) std::rethrow_exception(std::exchange(bulk_->beside_failed, nullptr));
-    ds41::adapt_read(rt, bulk_->picks().data());   // what the prompt asked for, its answer will
+    ds41::adapt_read(rt, bulk_->picks().data(), late < 0 ? 0 : rt.plan.model.stages[1].lo);   // what the prompt asked for, its answer will (the first stage's have been seen to)
     return rows;
 }
 
@@ -284,6 +308,7 @@ void Engine::bulk_settings() {
     if (!bulk_) throw std::runtime_error("ds41 bulk: an Engine without FNX_DS41_BULK_ROWS");
     auto o = ds41::bulk_option(true, rt.compact);
     if (!o.rows || o.rows > rt.bulk_now.rows) throw std::runtime_error("ds41 bulk: more rows than the Engine has room for");
+    if (o.fetch > rt.bulk.fetch) throw std::runtime_error("FNX_DS41_BULK_FETCH: more than the Model was loaded with");
     o.at_once = rt.bulk_now.at_once;
     rt.bulk_now = o;
     bulk_->settings(o);
