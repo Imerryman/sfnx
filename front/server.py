@@ -1623,6 +1623,7 @@ class StrataEngine:
         pending: list[int] = []
         reused0 = None      # the first read's reused tokens: a continued leg's count includes this request's own output
         carry = {}          # #1869: the figures of the legs that ended in a hand-back to the solo path (the final DONE adds to them)
+        sent_at, before_ms = 0.0, 0.0   # when this leg was sent, and how long the legs that gave way had read
         holding, me = True, who or object()             # me: this request among those that wait (_take_control)
         slot, gen0, reserved = None, None, None
         claim = None      # (_yielded) the lane the engine keeps for this request, whose read gave way
@@ -1648,6 +1649,7 @@ class StrataEngine:
                     cancel._strata_run = run
                     to_read = self._wait_len(prompt, me)    # (_read_left)
                     self._send(f"{head} {ids_text(prompt)}", run)
+                    sent_at = time.monotonic()
                     phase = "solo"
                     run._ctl_mode, run._ctl_result, run._yielded = "solo", None, None
                     run._ctl_erred = False
@@ -1753,6 +1755,10 @@ class StrataEngine:
                         run.slot_held[slot] = list(prompt[:run._yielded[1]])
                         claim, run._yielded = run._yielded, None
                         yields += 1
+                        # what it has read by now is what the next leg finds held: read by this request all the same
+                        before_ms += (time.monotonic() - sent_at) * 1000
+                        if reused0 is None:
+                            reused0 = (self.last or {}).get("reused")
                         with self.slot_cv:              # (the turn is counted while it is still this one's: whoever takes the
                             run.slot_owed[slot] = me    # lines next counts as gone first, however late this thread runs on)
                             let_in = {e[1] for e in self.wait_lens}
@@ -1772,6 +1778,7 @@ class StrataEngine:
                     cancel._strata_run = run
                     to_read = self._wait_len(prompt, me)    # (_read_left; while the slot still says what it holds)
                     self._send(f"{head} {ids_text(prompt)}", run)
+                    sent_at = time.monotonic()
                     run.slot_owed.pop(slot, None)           # it is back
                     run.slot_held[slot] = []                # the admission overwrites what the slot held
                     phase = "admit"
@@ -1847,7 +1854,7 @@ class StrataEngine:
                 # (the admission brings the first token, or none: then the slot's own window does)
                 live.update(state="decoding", first_token=time.time() if len(out) > gen0 else None, generated=len(out))
                 if run._last_done is not None:         # the admission's read, for the Monitor's slot view
-                    live.update(reused=run._last_done.reused, read_ms=run._last_done.prompt_ms)
+                    live.update(reused=reused0 if before_ms else run._last_done.reused, read_ms=run._last_done.prompt_ms + before_ms)
                 going_solo = False
                 while True:
                     try:
@@ -1943,6 +1950,8 @@ class StrataEngine:
                 self.last = {**self.last, "reused": reused0}
             if carry and isinstance(self.last, dict):
                 self.last = add_carry(carry, self.last)
+            if before_ms and isinstance(self.last, dict):
+                self.last = {**self.last, "prompt_ms": float(self.last.get("prompt_ms") or 0.0) + before_ms}
             if holding:
                 claim, run._yielded = run._yielded or claim, None
                 run.ctl.release()

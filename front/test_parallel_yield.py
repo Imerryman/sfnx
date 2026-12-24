@@ -492,6 +492,47 @@ class ParallelServiceYield(tp.FakeEngineCase):
         self.assertEqual(u["input_tokens"] + u["cache_creation_input_tokens"] + u["cache_read_input_tokens"], prompt, u)
         self.assertEqual(u["cache_read_input_tokens"], 3, u)    # the first read's reuse, not the continuation's
 
+    def test_a_read_that_gave_way_reports_what_it_read(self):
+        """Not as cached what it had read itself before it gave way, and not its last leg's time alone."""
+        self.start(2, reuse=True, more=["--held", "64"])
+        said = {}
+        long, t0 = threading.Thread(target=lambda: said.setdefault("long", self.chat("long " * 600))), time.monotonic()
+        long.start()
+        time.sleep(0.15)
+        self.chat("short")
+        long.join(30)
+        whole_ms = (time.monotonic() - t0) * 1000
+        read = [int(x.split()[2]) for x in self.log.read_text().splitlines() if x.startswith("YIELD ")]
+        self.assertEqual(len(read), 1, read)                         # (else nothing is tested)
+        u, t = said["long"]["usage"], said["long"]["timings"]
+        self.assertEqual(u["prompt_tokens_details"]["cached_tokens"], 3, (u, read))     # what the engine held when the request came
+        self.assertEqual(t["prompt_n"] + t["cache_n"], u["prompt_tokens"], t)
+        self.assertGreaterEqual(t["prompt_ms"], (read[0] - 64) // 32 * 10, (t, read))   # 32 tokens take the fake engine 10 ms; its lines say 5 ms a leg
+        self.assertLess(t["prompt_ms"], whole_ms, t)
+
+    def test_and_so_does_the_view_of_its_slot(self):
+        """While it decodes there. One that only moved into a slot shows that move, tokens and time: what it held already is not what it read in 5 ms."""
+        self.start(3, reuse=True, more=["--held", "64"])
+        for text, other in (("LONGREPLY " + "long " * 600, "short"), ("LONGREPLY please", "short")):
+            asked = threading.Thread(target=self.chat, args=(text,))
+            asked.start()
+            time.sleep(0.15)
+            shorter = threading.Thread(target=self.chat, args=(other,))
+            shorter.start()
+            seen = []
+            while asked.is_alive():
+                seen += [v for v in self.engine.slots_view() if v["state"] == "decoding" and v["prompt_tokens"] > len("LONGREPLY")]
+                time.sleep(0.01)
+            shorter.join(30)
+            view = max(seen, key=lambda v: v["prompt_tokens"])
+            with self.subTest(text=text[:20]):
+                if "long " in text:
+                    self.assertEqual(view["reused"], 3, view)
+                    self.assertGreater(view["read_ms"], 50, view)
+                else:
+                    self.assertGreater(view["reused"], 3, view)                  # all but its last token: the copy
+                    self.assertEqual(view["read_ms"], 5.0, view)
+
     def test_a_slot_request_ended_by_its_stop_token_reports_the_slot_leg(self):
         """#1869: the consumer leaves at the stop token, before the BDONE: the request kept the admission's one token and
         its few ms.  Its figures are the slot leg's now (finish=stop was the broken case, finish=length read the BDONE)."""
