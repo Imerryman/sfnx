@@ -42,22 +42,10 @@ int sample_token(const std::vector<std::pair<float, int>>& cand, const Sampling&
 struct Dist {
     std::vector<int> ids;
     std::vector<double> p;
-    // a drawn draft's (FNX_DS41_DRAW): ids is the draft alone, and what it was drawn from lies with the engine's block source, for that place of the lane's drafts, until their window is judged
-    Engine* from = nullptr;
-    int lane = 0, place = 0;
     double prob(int id) const;
 };
 Dist make_dist(const std::vector<std::pair<float, int>>& cand, const Sampling& s);
 int draw(const Dist& d, double u);
-// Drawn drafts (FNX_DS41_DRAW, FNX_BLOCK_REACH; drawn_drafts.hpp): whether a sampled request's block drafts are drawn, from which chance on a place is offered, and what goes along with
-// a draft from then on, so that whoever judges it needs to know neither its place nor its row
-bool draws_drafts(BatchDrafts mode);
-double drawn_least();
-inline Dist drawn_from(Engine& e, int lane, int place, int token) {
-    Dist q;
-    q.ids.push_back(token), q.from = &e, q.lane = lane, q.place = place;
-    return q;
-}
 // n-gram lookup drafts: the tokens after the latest earlier place of ctx's last 3 tokens, if the first of them is d1
 // (d1 < 0: whatever it is), as many as the match is long (the 3 tokens and how far before them the two places still
 // agree), 3 to lk; none when lk is 0. Never an image cell

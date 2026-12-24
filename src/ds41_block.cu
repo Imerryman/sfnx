@@ -72,19 +72,6 @@ void DsBlockSource::init(){
     check(cudaMemcpy(pen_,pen.data(),pen.size()*4,cudaMemcpyHostToDevice),"DSpark penalties");
     check(cudaStreamSynchronize(0),"DSpark tables");   // (the drafts' streams do not wait for the default one, these came by it)
     check(cudaHostAlloc(&reqs_host_,DS_LANES*sizeof(DsReq),cudaHostAllocPortable),"DSpark request staging");
-    if (draw_) draw_init();
-}
-void DsBlockSource::draw_init() {
-    draws_ = alloc<Draw>(DS_LANES);
-    mass_ = alloc<Mass>(size_t(DS_ROWS) * DS_MK_BLOCKS);
-    static_assert(DS_DRAW_ROOM == DS_LANES * sizeof(Draw) + size_t(DS_ROWS) * DS_MK_BLOCKS * sizeof(Mass));   // (what the load plan counts, dspark_buffer_bytes)
-    check(cudaMemset(draws_, 0, DS_LANES * sizeof(Draw)), "DSpark draws");
-    check(cudaStreamSynchronize(0), "DSpark draws");
-    check(cudaHostAlloc(&draws_host_, DS_LANES * sizeof(Draw), cudaHostAllocPortable), "DSpark draw staging");
-    check(cudaHostAlloc(&rows_host_, size_t(nlanes_) * DS_BLOCK * VOCAB * sizeof(float), cudaHostAllocPortable), "DSpark rows' staging");
-    check(cudaStreamCreateWithFlags(&rows_stream_, cudaStreamNonBlocking), "DSpark rows' stream");
-    drawn_.resize(size_t(nlanes_));
-    for (Drawn& d : drawn_) check(cudaEventCreateWithFlags(&d.copied, cudaEventDisableTiming), "DSpark rows' event");
 }
 DsBlockSource::~DsBlockSource() {
     int caller = device_;
@@ -132,14 +119,6 @@ DsBlockSource::~DsBlockSource() {
     if (pass_host_) cudaFreeHost(pass_host_);
     if (tap_status != cudaSuccess) cuda_cleanup_fatal("cannot drain DSpark tap stream", tap_status);
     if (owner_status != cudaSuccess) cuda_cleanup_fatal("cannot retire DSpark graphs", owner_status);
-    if (rows_stream_) {
-        const auto status = cudaStreamSynchronize(rows_stream_);
-        if (owner_status == cudaSuccess) owner_status = status;
-        cudaStreamDestroy(rows_stream_);
-    }
-    for (Drawn& d : drawn_) if (d.copied) cudaEventDestroy(d.copied);
-    if (draws_host_) cudaFreeHost(draws_host_);
-    if (rows_host_) cudaFreeHost(rows_host_);
     if (remote_draft_stream_) cudaStreamDestroy(remote_draft_stream_);
     if (seed_done_) cudaEventDestroy(seed_done_);
     if (seed_stream_) cudaStreamDestroy(seed_stream_);
@@ -409,10 +388,9 @@ void DsBlockSource::pass(int lanes, bool solo) {
     check(cudaMemsetAsync(scratch_.err, 0, 4, st), "DSpark errors");
     DsScratch work = scratch_;
     if (solo) work.hc = scratch_.hc_solo;
-    if (draw_) work.draws = draws_, work.mass = mass_;
     if (given_rows) take_given(lanes, st), dspark_score(w_, lanes, tokens_, confidence_, work, st);
     else dspark_draft(w_, this->lanes, reqs_, lanes, tokens_, confidence_, work, st);
-    if (ranked_) top_tokens(scratch_.logits, VOCAB, lanes * DS_BLOCK, 0, zero_, zero_, zero_, 1, pen_, values_, indices_, scratch_.err, st);
+    if (!fast_) top_tokens(scratch_.logits, VOCAB, lanes * DS_BLOCK, 0, zero_, zero_, zero_, 1, pen_, values_, indices_, scratch_.err, st);
 }
 void DsBlockSource::record(int lanes, bool solo) {
     const auto st = remote_draft_stream_ ? remote_draft_stream_ : stream_;
@@ -460,24 +438,6 @@ std::vector<BlockDraft> DsBlockSource::draft(const std::vector<BlockRequest>& re
     const Fetch asked{reqs_,reqs_host_,L*sizeof(DsReq)};
     if(fetch_)fetch(&asked,1,draft_stream);
     else check(cudaMemcpyAsync(asked.dst,asked.host,asked.bytes,cudaMemcpyHostToDevice,draft_stream),"DSpark requests");
-    bool draws = false;
-    for (int l = 0; l < L; ++l) {
-        const BlockDraw& d = requests[size_t(l)].draw;
-        if (!(d.temperature >= 0) || !std::isfinite(d.temperature)) throw std::runtime_error("DSpark: a temperature that is none");
-        if (d.temperature > 0 && !draw_) throw std::runtime_error("DSpark: drawn drafts need FNX_DS41_DRAW=1");
-        draws = draws || d.temperature > 0;
-        if (draw_) draws_host_[l] = {d.temperature > 0 ? 1 / d.temperature : 0.f, {uint32_t(d.key), uint32_t(d.key >> 32)}};
-    }
-    if (draw_) {
-        const Fetch how{draws_, draws_host_, L * sizeof(Draw)};
-        if (fetch_) fetch(&how, 1, draft_stream);
-        else check(cudaMemcpyAsync(how.dst, how.host, how.bytes, cudaMemcpyHostToDevice, draft_stream), "DSpark draws");
-        // The rows of the pass before are on their way to the host: this one writes over them.
-        for (Drawn& d : drawn_) {
-            if (d.kept) check(cudaStreamWaitEvent(draft_stream, d.copied, 0), "DSpark rows before the next pass");
-            d.request = -1;
-        }
-    }
     // Local drafting shares the head's stream, where nothing else runs beside it: its scratch has the whole grid already.
     const bool solo = fast_ == 1 && alone_ && remote_draft_stream_;
     auto& graph = graphs_[solo][L];
@@ -496,12 +456,10 @@ std::vector<BlockDraft> DsBlockSource::draft(const std::vector<BlockRequest>& re
     }
     check(cudaMemcpyAsync(ids.data(),tokens_,ids.size()*4,cudaMemcpyDeviceToHost,draft_stream),"DSpark tokens");
     check(cudaMemcpyAsync(cf.data(),confidence_,cf.size()*4,cudaMemcpyDeviceToHost,draft_stream),"DSpark confidence");
-    if (ranked_) {
+    if (!fast_) {
         check(cudaMemcpyAsync(idx.data(),indices_,idx.size()*4,cudaMemcpyDeviceToHost,draft_stream),"DSpark candidates");
         check(cudaMemcpyAsync(v.data(),values_,v.size()*4,cudaMemcpyDeviceToHost,draft_stream),"DSpark logits");
     }
-    std::vector<Mass> mass(draws ? size_t(L) * DS_BLOCK * DS_MK_BLOCKS : 0);
-    if (draws) check(cudaMemcpyAsync(mass.data(), mass_, mass.size() * sizeof(Mass), cudaMemcpyDeviceToHost, draft_stream), "DSpark normalizers");
     check(cudaMemcpyAsync(&err,scratch_.err,4,cudaMemcpyDeviceToHost,draft_stream),"DSpark error");
     check(cudaStreamSynchronize(draft_stream),"DSpark finish");
     drain.stream = nullptr;
@@ -513,44 +471,8 @@ std::vector<BlockDraft> DsBlockSource::draft(const std::vector<BlockRequest>& re
         check(cudaMemGetInfo(&free, &total), "DSpark free after graph warmup");
         std::fprintf(stderr, "ds41 DSpark CUDA %d: observed free %zu B after first %d-lane draft graph replay\n", device_, free, L);
     }
-    for (int l = 0; l < L && draws; ++l) {
-        if (!(requests[size_t(l)].draw.temperature > 0)) continue;
-        Drawn& d = drawn_[size_t(requests[size_t(l)].lane)];
-        d.request = l, d.kept = 0, d.here = false, d.heat = draws_host_[l].heat;
-        for (int j = 0; j < DS_BLOCK; ++j) d.log_mass[j] = log_mass(mass.data() + size_t(l * DS_BLOCK + j) * DS_MK_BLOCKS, DS_MK_BLOCKS);
-    }
     std::vector<BlockDraft> out(L);
-    for(int l=0;l<L;++l)for(int j=0;j<DS_BLOCK;++j){int row=l*DS_BLOCK+j;BlockPosition p;p.token=ids[row];p.acceptance=block_acceptance(cf[row]);if(ranked_)for(int k=0;k<TOPK_N;++k)p.candidates.emplace_back(v[row*TOPK_N+k],idx[row*TOPK_N+k]);out[l].push_back(std::move(p));}
+    for(int l=0;l<L;++l)for(int j=0;j<DS_BLOCK;++j){int row=l*DS_BLOCK+j;BlockPosition p;p.token=ids[row];p.acceptance=block_acceptance(cf[row]);if(!fast_)for(int k=0;k<TOPK_N;++k)p.candidates.emplace_back(v[row*TOPK_N+k],idx[row*TOPK_N+k]);out[l].push_back(std::move(p));}
     return out;
-}
-
-void DsBlockSource::keep(int lane, int places) {
-    if (!draw_ || lane < 0 || lane >= nlanes_ || places < 0 || places > DS_BLOCK) throw std::runtime_error("DSpark: rows to keep of no drawn draft");
-    Drawn& d = drawn_[size_t(lane)];
-    if (d.request < 0) throw std::logic_error("DSpark: rows to keep of a pass that is gone");
-    if (places) {
-        int caller = -1;
-        check(cudaGetDevice(&caller), "DSpark rows' caller");
-        RestoreDevice restore{caller};
-        check(cudaSetDevice(device_), "DSpark device");
-        // (draft() has waited for its pass, so the rows are there: nothing for this stream to wait for)
-        check(cudaMemcpyAsync(rows_host_ + size_t(lane) * DS_BLOCK * VOCAB, scratch_.logits + size_t(d.request) * DS_BLOCK * VOCAB, size_t(places) * VOCAB * sizeof(float),
-                              cudaMemcpyDeviceToHost, rows_stream_), "DSpark rows to the host");
-        check(cudaEventRecord(d.copied, rows_stream_), "DSpark rows on their way");
-    }
-    d.kept = places, d.request = -1;
-}
-std::vector<double> DsBlockSource::chances(int lane, int place, const std::vector<int>& tokens) {
-    if (lane < 0 || lane >= nlanes_ || place < 0 || drawn_.empty() || place >= drawn_[size_t(lane)].kept) throw std::logic_error("DSpark: chances of a draft nobody kept");
-    Drawn& d = drawn_[size_t(lane)];
-    if (!d.here) check(cudaEventSynchronize(d.copied), "DSpark rows on the host");
-    d.here = true;
-    const float* row = rows_host_ + (size_t(lane) * DS_BLOCK + size_t(place)) * VOCAB;
-    std::vector<double> q;
-    for (int t : tokens) {
-        if (t < 0 || t >= VOCAB) throw std::runtime_error("DSpark: a token outside the vocabulary");
-        q.push_back(chance(row[t], d.heat, d.log_mass[place]));
-    }
-    return q;
 }
 }

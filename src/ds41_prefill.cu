@@ -109,7 +109,6 @@ Engine::Engine(Model& m,int max_ctx,int lanes):m_(m),max_ctx_(max_ctx){
             head.draft_rows = source->seed_rows;
         }
         if (ds41::draft_cards_option()) {
-            if (ds41::draw_option() || wants_candidates()) throw std::runtime_error("FNX_DS41_DRAFT_CARDS=1 has no whole rows of scores: not with FNX_DS41_DRAW=1 or FNX_DRAFT_ODDS");
             if (!d.part) throw std::runtime_error("FNX_DS41_DRAFT_CARDS=1 has to be set when the model is loaded, too: the stage's other cards keep room for it");
             const Stage& sd = stage(stage_of(d.owner));
             const auto card = [&](int c) {

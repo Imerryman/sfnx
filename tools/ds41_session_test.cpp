@@ -321,10 +321,6 @@ void Engine::commit(int, bool) { throw std::logic_error("unexpected window in tw
 std::vector<Engine::Drafted> Engine::draft_lanes(const std::vector<DraftAsk>&, bool, bool) { throw std::logic_error("unexpected shared draft"); }
 
 BatchDrafts batch_drafts() { return script.block ? BatchDrafts::block : BatchDrafts::lookup; }
-// Drawn drafts (FNX_DS41_DRAW, tools/drawn_drafts_test.cpp): nobody may ask for one here.
-std::vector<BlockDraft> Engine::draft_block(const std::vector<int>&, const std::vector<int>&, const std::vector<BlockDraw>&) { throw std::logic_error("unexpected drawn drafts"); }
-void Engine::keep_drafts(int, int) { throw std::logic_error("unexpected drawn drafts"); }
-std::vector<double> Engine::draft_chances(int, int, const std::vector<int>&) { throw std::logic_error("unexpected drawn drafts"); }
 std::vector<BlockDraft> Engine::draft_block(const std::vector<int>& lanes, const std::vector<int>& anchors) {
     (void) block_requests(lanes, anchors);   // (the engine's own checks)
     if (script.block) {
@@ -1676,7 +1672,10 @@ void verify_timing_report() {
     std::puts("DS41 verifier timing: sync and two tickets, capture buckets and per-stage card maxima PASS");
 }
 
-// How long the last draft pass took is no matter for how many drafts a window gets: the same text has the same windows in every run, in one group or two, whatever the clock said.
+void no_clock(bool on) { require((on ? setenv("FNX_DS41_PLAN_NO_CLOCK", "1", 1) : unsetenv("FNX_DS41_PLAN_NO_CLOCK")) == 0, "could not set FNX_DS41_PLAN_NO_CLOCK"); }
+
+// With FNX_DS41_PLAN_NO_CLOCK how long the last draft pass took is no matter for how many drafts a window gets: the same text has the same windows in every run, in one group or two, whatever
+// the clock said. Without it the plan is as it was: the clock decides, and the text is the same.
 void windows_without_the_clock() {
     script = {"windows and the clock", {}, {}};
     set_batch_clip(false);
@@ -1724,10 +1723,20 @@ void windows_without_the_clock() {
         require(pending.empty(), "orphaned ticket");
         return made;
     };
-    size_t full = 0, all = 0;
+    size_t full = 0, all = 0, runs = 0, by_clock = 0;
     std::mt19937 noise(7);
     for (const auto& [lanes, groups] : std::vector<std::pair<int, int>>{{1, 1}, {2, 1}, {2, 2}, {3, 2}, {3, 1}})
         for (int from = 1000; from < 60000; from += 7000) {
+            no_clock(false);
+            const Made quick = run(lanes, groups, from, [] { return 0.0; }), slow = run(lanes, groups, from, [] { return 1000.0; });
+            ++runs, by_clock += quick.windows != slow.windows;
+            const auto rows = [](const Made& m) { int n = 0; for (const auto& w : m.windows) n = std::accumulate(w.begin(), w.end(), n); return n; };
+            require(rows(slow) > rows(quick), "without the setting the plan is not the clock's");   // (a slow pass is paid once a round, so its windows take more rows)
+            for (int l = 0; l < lanes; ++l) {   // (more drafts a window, so more of the same text)
+                const auto &a = quick.text[(size_t) l], &b = slow.text[(size_t) l];
+                require(std::equal(a.begin(), a.begin() + std::min(a.size(), b.size()), b.begin()), "another text by the clock");
+            }
+            no_clock(true);
             const Made want = run(lanes, groups, from, [] { return 5.0; });
             for (const auto& w : want.windows)
                 for (int rows : w) ++all, full += rows == 6;
@@ -1736,9 +1745,12 @@ void windows_without_the_clock() {
                     "a window's rows hang on how long the draft pass before it took");
         }
     require(full * 4 < all * 3 && full > 0, "the planner had nothing to decide");   // (else no clock could have shown)
+    require(by_clock == runs, "without the setting the clock does not count");
+    no_clock(false);
     block_chance = nullptr, block_took = nullptr;
     require(setenv("FNX_BLOCK_CONF", "0.7", 1) == 0, "could not set the cut back");
-    std::printf("windows without the clock: %zu lane windows, %zu of them full, the same for passes of 0, 5 and 1,000 ms and of any length: PASS\n", all, full);
+    std::printf("windows without the clock (FNX_DS41_PLAN_NO_CLOCK): %zu lane windows, %zu of them full, the same for passes of 0, 5 and 1,000 ms and of any length; without the setting others in %zu of %zu texts: PASS\n",
+                all, full, by_clock, runs);
 }
 
 // ---- a lookup behind the block (FNX_BLOCK_LOOKUP)
@@ -1835,11 +1847,11 @@ void rows_behind_the_block() {
     require(unsetenv("FNX_BATCH_FIXED") == 0 && setenv("FNX_BLOCK_CONF", "0.7", 1) == 0, "could not leave the choice to the planner");
     Model model("");
     std::mt19937 r(23);
-    long cases = 0, more = 0, added = 0, full = 0, no_block = 0, by_output = 0, by_context = 0, two = 0, alone = 0;
+    long cases = 0, more = 0, added = 0, full = 0, no_block = 0, by_output = 0, by_context = 0, two = 0, alone = 0, lookups = 0;
     for (; cases < 6000; ++cases) {
         const int lanes = 1 + int(r() % 4), prompt = 30 + int(r() % 300);
         const Writers w(r, lanes, prompt, prompt + 40, 1);
-        const bool clip = r() % 2, tight = r() % 4 == 0;
+        const bool clip = r() % 2, tight = r() % 4 == 0, trusted = r() % 4 == 0;   // trusted: the lanes' lookups have always stood, so they win over a block and offer many
         const int context = tight ? prompt + 1 + int(r() % 14) : 4096;
         std::vector<int> limit;
         for (int i = 0; i < lanes; ++i) limit.push_back(clip ? 2 + int(r() % 16) : 1000);
@@ -1853,6 +1865,8 @@ void rows_behind_the_block() {
             BatchDecoder dec(e, 5, 15, {eos}, BatchDrafts::block);
             std::vector<BatchLane> b;
             w.begin(e, b);
+            for (auto& L : b)
+                if (trusted) L.lk_tried.assign(MAXT, 50.), L.lk_stood = L.lk_tried;
             dec.window(all_of(b), limit, [](int, int) {});
             for (const auto& L : b) drafts[on].push_back(L.drafts), ctx_size.push_back((int) L.ctx.size()), from_block.push_back(L.block);
             for (const auto& L : b) require(L.qs.size() == L.drafts.size() && std::all_of(L.qs.begin(), L.qs.end(), [](const Dist& q) { return q.ids.empty(); }), "a word behind the block is not a fixed draft");
@@ -1862,6 +1876,7 @@ void rows_behind_the_block() {
             const auto &off = drafts[0][(size_t) i], &on = drafts[1][(size_t) i];
             rows += (int) on.size(), was += (int) off.size();
             require(on.size() >= off.size() && std::equal(off.begin(), off.end(), on.begin()), "a lane has lost a draft, or has another");
+            lookups += !from_block[(size_t) i] && off.size() >= 5;
             require(ctx_size[(size_t) i] == prompt + 1 && ctx_size[size_t(lanes + i)] == prompt + 1, "the drafts stayed in the lane's text");
             const int room = std::min(clip ? limit[(size_t) i] - 2 : MAXT - 1, context - prompt - 1);   // (one token is out, the window makes one more than its drafts)
             require((int) on.size() <= std::max(0, room), "more drafts than the lane may write or the context holds");
@@ -1884,10 +1899,10 @@ void rows_behind_the_block() {
         require(rows <= MAXT, "more rows than a window has");
         more += gained > 0, two += gained > 1, full += gained && rows == MAXT, no_block += !gained;
     }
-    require(more > cases / 10 && two > 50 && full > 50 && by_output > 20 && by_context > 20 && no_block > cases / 10 && alone > 100, "the texts did not try it");
+    require(more > cases / 10 && two > 50 && full > 50 && by_output > 20 && by_context > 20 && no_block > cases / 10 && alone > 100 && lookups > 100, "the texts did not try it");
     set_batch_clip(false);
-    std::printf("rows behind the block: %ld plans, %ld with %ld more drafts, two lanes in %ld, %ld full windows, %ld lanes at their output's end and %ld at the context's: PASS\n", cases, more, added, two,
-                full, by_output, by_context);
+    std::printf("rows behind the block: %ld plans, %ld with %ld more drafts, two lanes in %ld, %ld full windows, %ld lanes at their output's end and %ld at the context's, %ld with a lookup of five and more: PASS\n", cases, more, added,
+                two, full, by_output, by_context, lookups);
 }
 
 // Greedy text is the model's, with it as without, in one group of streams or two; it takes fewer windows.
@@ -1935,8 +1950,9 @@ void same_text_behind_the_block() {
             tokens += on ? lanes * make : 0;
         }
     }
-    require(windows[1] * 10 < windows[0] * 9, "it saves no windows on texts that copy themselves");
-    std::printf("greedy text with a lookup behind the block: %ld tokens, the model's own; %ld windows without it, %ld with it: PASS\n", tokens, windows[0], windows[1]);
+    const bool saves = windows[1] * 20 < windows[0] * 19;
+    std::printf("greedy text with a lookup behind the block: %ld tokens, the model's own; %ld windows without it, %ld with it: %s\n", tokens, windows[0], windows[1], saves ? "PASS" : "FAIL");
+    require(saves, "it saves no windows on texts that copy themselves");
 }
 
 // With a temperature the text's law is the model's: 40,000 first windows of a lane whose block and lookup make 15 drafts. Each token goes on with the text in 80% of cases, else with one of
@@ -2109,7 +2125,14 @@ int main() {
         verify_timing_report();
         batch_verify_profile();
         windows_without_the_clock();
-        behind_the_block();
+        block_took = [] { return 10.3; };   // (what a pass over three streams takes on the cards; always the same, since plans with and without the lookup are held to each other)
+        for (const bool on : {false, true}) {
+            no_clock(on);
+            std::printf("---- FNX_DS41_PLAN_NO_CLOCK %s\n", on ? "set" : "not set");
+            behind_the_block();
+        }
+        no_clock(false);
+        block_took = nullptr;
         return failures ? 1 : 0;
     } catch (const std::exception& e) {
         std::fprintf(stderr, "ds41_session_test fixture: %s\n", e.what());

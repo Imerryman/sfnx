@@ -9,8 +9,6 @@
 #include <vector>
 
 #include "batch_plan.hpp"
-#include "draft_odds.hpp"
-#include "drawn_drafts.hpp"
 #include "session.hpp"
 
 namespace fnx {
@@ -23,7 +21,7 @@ struct BatchLane {
     std::vector<int> ctx;      // every token so far; the last is the next window's first row (not in the engine yet)
     std::vector<int> drafts;   // the next window's rows after its first
     std::vector<Dist> qs;      // per draft, the distribution it was drawn from; empty: a fixed draft (a lookup, an argmax)
-    bool block = false;        // ds41 WP11b: a block source's drafts
+    bool block = false;        // ds41 WP11b: a deterministic block proposal
     bool chain = false;        // the drafts are a draft-layer chain (else lookups)
     int chains = 0;            // chains drafted so far (every 4th explores one draft further where that is free)
     // with no drafts planned, the draft layer's first draft for the next window and its distribution, not verified but
@@ -33,7 +31,6 @@ struct BatchLane {
     // per draft position, decayed: how often a draft got there and how often it stood, for chains and for lookups
     std::vector<double> tried, stood, lk_tried, lk_stood;
     long offered = 0, accepted = 0;   // drafts over its reply
-    BlockDraft said;   // FNX_DRAFT_ODDS: what the block source said of the drafts of a sampled lane, its candidates included
     // a reply from its next window on: ctx the conversation so far, the next row's token last; no drafts yet
     void start(int lane, const Sampling& s, const std::mt19937_64& rng, std::vector<int> ctx);
     int rows() const { return 1 + (int) drafts.size(); }
@@ -100,9 +97,7 @@ private:
     double horizon_ = 4.0;       // FNX_BATCH_HORIZON: the windows a new layout is expected to serve (its capture shared)
     int fixed_ = -1;   // FNX_BATCH_FIXED: drafts a lane, -1: the plan's
     bool trace_ = false;   // FNX_BATCH_TRACE: each window's offers and plan to stderr
-    std::unique_ptr<DraftOdds> odds_;   // FNX_DRAFT_ODDS: null unless asked for
-    bool draw_ = false;                 // FNX_DS41_DRAW: a sampled lane's block drafts are drawn, not the source's best tokens (drawn_drafts.hpp)
-    double least_ = 0.35;               // FNX_BLOCK_REACH: a drawn draft is offered while the chance that it is reached and kept is that much
+    bool no_clock_ = false;   // FNX_DS41_PLAN_NO_CLOCK: the plan counts a draft pass as RowCost::draft_ms has it, not as long as the last one took
     static constexpr int SWITCH_AFTER = 3;   // windows a capture-blocked plan must persist before it is taken
     int behind_ = 0;   // FNX_BLOCK_LOOKUP: the shortest match with which a lookup goes on behind a block that is offered whole; 0: none does
     static constexpr int BEHIND_MOST = 10;             // words behind a block at most

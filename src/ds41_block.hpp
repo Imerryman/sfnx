@@ -2,7 +2,6 @@
 #pragma once
 #include "block_source.hpp"
 #include "ds41_draft_cards.hpp"
-#include "ds41_draw.hpp"
 #include "ds41_dspark.hpp"
 #include "ds41_seed_turn.hpp"
 #include "env.hpp"
@@ -29,13 +28,6 @@ inline bool seed_behind_option() {
     if (v != 0 && v != 1) throw std::runtime_error("FNX_DS41_SEED_BEHIND: 0 or 1");
     return v == 1;
 }
-// FNX_DS41_DRAW=1: a request with a temperature gets drafts drawn from DSpark's own distribution, which is what its chances were trained on. Off, nothing of it is there: no memory,
-// no kernel in the recorded pass.
-inline bool draw_option() {
-    const auto v = env_int("FNX_DS41_DRAW", 0);
-    if (v < 0 || v > 1) throw std::runtime_error("FNX_DS41_DRAW: 0 or 1");
-    return v == 1;
-}
 class DsBlockSource : public BlockSource {
 public:
     DsBlockSource(const Gguf& ds, const Gguf& main, const DraftPlacement&, int lanes, cudaStream_t stream, bool mx_split = false);
@@ -45,8 +37,6 @@ public:
     void alone(bool yes) override { alone_ = yes; }
     void exclusive(std::function<std::unique_lock<std::mutex>()> lock) override { lock_ = std::move(lock); }
     void record() override;
-    void keep(int lane, int places) override;
-    std::vector<double> chances(int lane, int place, const std::vector<int>& tokens) override;
     void seed(int T); // taps/seed_rows already filled on stream
     void attach_taps(int device, cudaStream_t stream);
     void seed_from_trunk(int rows, const float*, const DsSeedRow*);
@@ -102,25 +92,6 @@ private:
     DsReq *reqs_=nullptr, *reqs_host_=nullptr;               // the latter page-locked
     int *tokens_=nullptr, *indices_=nullptr, *zero_=nullptr;
     float *confidence_=nullptr, *values_=nullptr, *pen_=nullptr;
-    const bool ranked_ = !fast_ || wants_candidates();       // the 64 best logits a position come along
-    // ---- drawn drafts (FNX_DS41_DRAW=1). A drawn draft is judged with its place's whole distribution, which the next pass writes over: the rows of the places offered go to
-    // page-locked memory on a stream of their own, and nobody waits for them before the window that judges the drafts has come back.
-    const bool draw_ = draw_option();
-    Draw *draws_ = nullptr, *draws_host_ = nullptr;   // [DS_LANES], by request; the latter page-locked
-    Mass* mass_ = nullptr;                            // [DS_ROWS][DS_MK_BLOCKS]
-    float* rows_host_ = nullptr;                      // [lanes][DS_BLOCK][VOCAB], page-locked
-    cudaStream_t rows_stream_ = nullptr;
-    struct Drawn {
-        cudaEvent_t copied = nullptr;
-        int request = -1;                             // its place in the last pass, while its rows are still there
-        int kept = 0;                                 // places whose rows are on their way
-        bool here = false;                            // and have arrived
-        float heat = 0;
-        double log_mass[DS_BLOCK] = {};
-    };
-    std::vector<Drawn> drawn_;                        // [lanes]
-    void draw_init();
-    // ---- end drawn drafts
     std::vector<std::shared_ptr<void>> allocations_;
     size_t buffer_bytes_ = 0;
     cudaGraphExec_t graphs_[2][DS_LANES+1]={};   // [on the whole card][lanes]
