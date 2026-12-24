@@ -449,7 +449,7 @@ std::vector<BlockDraft> Engine::draft_block(const std::vector<int>& lanes,const 
 // Every card idle before releasing graphs, block source and owned allocations.
 Engine::~Engine() {
 #if FNX_DS41
-    if (bulk_) bulk_->line(0, false);   // (its threads launch on the cards)
+    if (bulk_) bulk_->line(0, 0);   // (its threads launch on the cards)
 #endif
     if (remote_ && remote_next()) {   // ds41 WP5b: the last stage's process lets its engine go too
         try {

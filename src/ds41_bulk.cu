@@ -1076,6 +1076,7 @@ struct Bulk::Impl {
     std::mutex gate[2];                              // by stage
     std::atomic<bool> reading{false};
     std::map<long, std::shared_ptr<Flight>> flights;
+    std::chrono::steady_clock::time_point last;      // the last prompt in line was through
     void visit(Flight& f, long id, size_t n);
     std::vector<BulkStage*> all() const {
         std::vector<BulkStage*> v;
@@ -1123,13 +1124,13 @@ void Bulk::settings(const BulkOption& o) {
     for (auto* s : impl_->all()) s->set(o);
 }
 
-void Bulk::line(size_t most, bool ahead) {
+void Bulk::line(size_t most, int together) {
     auto& I = *impl_;
     I.line.reset(), I.flights.clear(), I.reading = false;
     if (most > I.hand.size()) throw std::logic_error("ds41 bulk: a place in the host's memory for each prompt in line");
     if (!most) return;
     I.first[0]->make_ends(), I.second->make_ends();
-    I.line = std::make_unique<VisitLine>(2, most, ahead);
+    I.line = std::make_unique<VisitLine>(2, most, together);
 }
 VisitLine& Bulk::in_line() const {
     if (!impl_->line) throw std::logic_error("ds41 bulk: there is no line");
@@ -1148,7 +1149,7 @@ long Bulk::post(const Prompt& p) {
     while (taken(f->hand)) ++f->hand;   // (one that has been collected is through, and so are the cards with its place)
     auto& h = I.hand.at(f->hand);
     VisitLine::Piece piece;
-    piece.lane = p.lane;
+    piece.lane = p.lane, piece.size = p.chunk.rows;
     piece.visits = {{0, I.first[0]->sp.lo, I.first[0]->sp.hi}, {1, I.second->sp.lo, I.second->sp.hi}};
     piece.before = I.second->quick & 1 ? 1 : 1 + size_t(EG_LAYERS);
     piece.rows.push_back([&h, f] { f->prompt.embed(h.emb); });
@@ -1216,9 +1217,11 @@ void Bulk::collect(long id) {
             auto& to = busy->log.stage[s];
             to.works.insert(to.works.end(), f->busy[s].works.begin(), f->busy[s].works.end()), to.reads.insert(to.reads.end(), f->busy[s].reads.begin(), f->busy[s].reads.end());
         }
-    const double ms = std::chrono::duration<double, std::milli>(f->to - f->from).count();
-    std::fprintf(stderr, "ds41 bulk: %d rows at %d in 1 chunks, %.0f ms, %.0f rows/s (in line%s)\n", f->prompt.chunk.rows, f->prompt.pos0, ms, f->prompt.chunk.rows / ms * 1e3,
-                 f->behind ? " behind another" : "");
+    const auto since = [](auto from, auto to) { return std::chrono::duration<double, std::milli>(to - from).count(); };
+    const double ms = since(f->from, f->to), beside = f->behind ? std::max(0., since(f->from, I.last)) : 0;
+    I.last = f->to;
+    std::fprintf(stderr, "ds41 bulk: %d rows at %d in 1 chunks, %.0f ms, %.0f rows/s (in line%s, %.0f ms of it beside the last one)\n", f->prompt.chunk.rows, f->prompt.pos0, ms,
+                 f->prompt.chunk.rows / ms * 1e3, f->behind ? " behind another" : "", beside);
     for (const auto& line : f->report)
         if (!line.empty()) std::fprintf(stderr, "ds41 bulk chunk 0, %s\n", line.c_str());
 }

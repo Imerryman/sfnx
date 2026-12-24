@@ -130,7 +130,8 @@ through the model that many rows at a time, a layer at a time, one chunk on each
   The same bits as without. Not measured with agents yet.
 - **`FNX_DS41_READ_LINE=2`** (off by default; needs `_BULK_BESIDE` and `_BULK_SHARED`): short reads one behind the other. A read has one stage at a time, and the other
   four cards stand still; with six agents some read or other is waiting most of the time. So a request is answered as soon as its read has begun, the front end sends
-  the next one, and that begins on the first stage while the last is on the second. At most two are on their way.
+  the next one, and that begins on the first stage while the last is on the second. At most two are on their way, with `FNX_DS41_READ_LINE_ROWS` (2,048) tokens together: a window
+  that gets in between waits for the CPU's part in a layer of both. A larger second one waits until the first is through.
   - It is for text of one piece, `_BULK_LEAST` to `_BULK_SHARED` tokens, with no stop to keep a state at on the way. A shorter one is read in windows, between the others' layers.
     Everything else is read as before, once those on their way are through.
   - `=1` only has the next request ready, which then begins when the last one is through.

@@ -104,7 +104,7 @@ Engine::Engine(Model& m,int max_ctx,int lanes):m_(m),max_ctx_(max_ctx){
     for(int i=cb_[0]->n_pages;i-->0;)free_pages_.push_back(i);
     if(rt.bulk_now.rows)bulk_=std::make_shared<ds41::Bulk>(*m.ds41_rt,rt.bulk_now,cb_);
     read_line_=ds41::read_line_option(bulk_&&rt.bulk_now.beside);
-    if(read_line_.how)bulk_->line(2,read_line_.ahead());
+    if(read_line_.how)bulk_->line(2,read_line_.together());
     const auto busy=env_int("FNX_DS41_BUSY",0);
     if(busy!=0&&busy!=1)throw std::runtime_error("FNX_DS41_BUSY: 0 or 1");
     if(busy){

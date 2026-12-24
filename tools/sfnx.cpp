@@ -611,8 +611,8 @@ struct Server {
 #endif
             line_rule.stand_ms = e.read_line().stand_ms;
             in.hear([this] { e.line_poke(); });
-            std::fprintf(stderr, "sfnx: prompts of up to %d tokens in line for the stages, the next one %s; whoever writes stands still for %d ms at most\n", line_most,
-                         e.read_line().ahead() ? "on the first while the last is on the second" : "ready when the last is through", e.read_line().stand_ms);
+            std::fprintf(stderr, "sfnx: prompts of up to %d tokens in line for the stages, the next one ready when the last is through%s; whoever writes stands still for %d ms at most\n",
+                         line_most, e.read_line().together() ? (", or beside it up to " + std::to_string(e.read_line().together()) + " tokens of both").c_str() : "", e.read_line().stand_ms);
         }
 #endif
         cache = std::make_shared<fnx::ConvCache>();

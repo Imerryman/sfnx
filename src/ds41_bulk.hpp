@@ -53,7 +53,7 @@ public:
         std::function<void(float* emb)> embed;
         std::function<void(int table, float* ple)> engram;
     };
-    void line(size_t most, bool ahead);   // before the first of them, for so many at once. 0: the end, once what has begun is over
+    void line(size_t most, int together);   // before the first of them, for so many at once. 0: the end, once what has begun is over
     long post(const Prompt&);             // its number in line
     bool drop(long id);                   // it had not begun, and its lane's state is what it was
     // It is through both stages: its lane's state is what read() would have left, and picks() are its own.

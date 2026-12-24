@@ -30,28 +30,34 @@ void nap(double t) { std::this_thread::sleep_for(ms(t)); }
 
 const std::vector<Visit> TODAY{{0, 0, 20}, {1, 20, 40}}, FOLDED{{0, 0, 10}, {1, 10, 30}, {0, 30, 40}};
 
-InLine at(const std::vector<Visit>& v, size_t next, bool on = false, int lane = 0, bool ready = true) {
+InLine at(const std::vector<Visit>& v, size_t next, bool on = false, int lane = 0, bool ready = true, int size = 100) {
     InLine p;
-    p.visits = &v, p.next = next, p.on_cards = on, p.lane = lane, p.ready = ready;
+    p.visits = &v, p.next = next, p.on_cards = on, p.lane = lane, p.ready = ready, p.size = size;
     return p;
 }
 
 void rule() {
     // the first on the second stage: the next one begins, unless it has to wait for the first's end
-    expect(next_visit({at(TODAY, 1, true, 0), at(TODAY, 0, false, 1)}, 0, true) == 1, "the next prompt has the first stage once the last one has left it");
-    expect(next_visit({at(TODAY, 1, true, 0), at(TODAY, 0, false, 1)}, 0, false) == -1, "or waits until that is through, if asked to");
-    expect(next_visit({at(TODAY, 2, false, 0), at(TODAY, 0, false, 1)}, 0, false) == 1, "one that is through keeps nobody waiting");
-    expect(next_visit({at(TODAY, 0, true, 0), at(TODAY, 0, false, 1)}, 0, true) == 1, "(whether the stage is free is its thread's to know)");
-    expect(next_visit({at(TODAY, 0, false, 0, false), at(TODAY, 0, false, 1)}, 0, true) == 1, "one whose rows are not there keeps nobody waiting");
-    expect(next_visit({at(TODAY, 1, false, 0), at(TODAY, 1, false, 1)}, 1, true) == 0, "the oldest first");
+    expect(next_visit({at(TODAY, 1, true, 0), at(TODAY, 0, false, 1)}, 0, 2048) == 1, "the next prompt has the first stage once the last one has left it");
+    expect(next_visit({at(TODAY, 1, true, 0), at(TODAY, 0, false, 1)}, 0, 0) == -1, "or waits until that is through, if asked to");
+    expect(next_visit({at(TODAY, 2, false, 0), at(TODAY, 0, false, 1)}, 0, 0) == 1, "one that is through keeps nobody waiting");
+    expect(next_visit({at(TODAY, 0, true, 0), at(TODAY, 0, false, 1)}, 0, 2048) == 1, "(whether the stage is free is its thread's to know)");
+    expect(next_visit({at(TODAY, 0, false, 0, false), at(TODAY, 0, false, 1)}, 0, 2048) == 1, "one whose rows are not there keeps nobody waiting");
+    expect(next_visit({at(TODAY, 1, false, 0), at(TODAY, 1, false, 1)}, 1, 2048) == 0, "the oldest first");
+    // together they have only so many tokens, but one alone may have more, and those that have begun go on
+    for (const int size : {1548, 1549})
+        expect(next_visit({at(TODAY, 1, true, 0, true, 500), at(TODAY, 0, false, 1, true, size)}, 0, 2048) == (size == 1548 ? 1 : -1), "a second one as long as there is room for both");
+    expect(next_visit({at(TODAY, 0, false, 0, true, 5000)}, 0, 2048) == 0 && next_visit({at(TODAY, 2, false, 0, true, 2000), at(TODAY, 0, false, 1, true, 2000)}, 0, 2048) == 1, "a large one by itself");
+    expect(next_visit({at(TODAY, 1, true, 0, true, 2000), at(TODAY, 1, false, 1, true, 2000)}, 1, 2048) == 1, "one that has begun is not held up");
+    expect(next_visit({at(TODAY, 1, true, 0, true, 1500), at(TODAY, 0, false, 1, true, 1000), at(TODAY, 0, false, 2, true, 100)}, 0, 2048) == -1, "a small one does not go before a larger one that waits for room");
     // folded: a prompt that comes back to the first cards goes before a new one, and a new one may use them while it is away
-    expect(next_visit({at(FOLDED, 2, false, 0), at(FOLDED, 0, false, 1)}, 0, true) == 0, "one that has begun goes before a new one");
-    expect(next_visit({at(FOLDED, 1, true, 0), at(FOLDED, 0, false, 1)}, 0, true) == 1, "a new one while it is on the other cards");
+    expect(next_visit({at(FOLDED, 2, false, 0), at(FOLDED, 0, false, 1)}, 0, 2048) == 0, "one that has begun goes before a new one");
+    expect(next_visit({at(FOLDED, 1, true, 0), at(FOLDED, 0, false, 1)}, 0, 2048) == 1, "a new one while it is on the other cards");
     // two pieces of one lane keep their order at every visit
-    expect(next_visit({at(TODAY, 0, true, 3), at(TODAY, 0, false, 3)}, 0, true) == -1, "a lane's next piece before the one in front has left these layers");
-    expect(next_visit({at(TODAY, 1, true, 3), at(TODAY, 0, false, 3)}, 0, true) == 1, "and behind it");
-    expect(next_visit({at(TODAY, 1, true, 3), at(TODAY, 1, false, 3)}, 1, true) == -1, "on the second stage as well");
-    expect(next_visit({}, 0, true) == -1, "nobody there");
+    expect(next_visit({at(TODAY, 0, true, 3), at(TODAY, 0, false, 3)}, 0, 2048) == -1, "a lane's next piece before the one in front has left these layers");
+    expect(next_visit({at(TODAY, 1, true, 3), at(TODAY, 0, false, 3)}, 0, 2048) == 1, "and behind it");
+    expect(next_visit({at(TODAY, 1, true, 3), at(TODAY, 1, false, 3)}, 1, 2048) == -1, "on the second stage as well");
+    expect(next_visit({}, 0, 2048) == -1, "nobody there");
 }
 
 // Prompts come at random times and are taken away once they are through, by one thread, as in the server. A stage has one visit at a time, every piece makes all of its own in
@@ -59,15 +65,15 @@ void rule() {
 void random_lines(unsigned seed) {
     std::mt19937 r(seed);
     const auto up_to = [&](double t) { return std::uniform_real_distribution<double>(0, t)(r); };
-    const bool ahead = r() % 4 != 0;
+    const int together = r() % 4 ? 1000 : 0;
     const size_t most = 2 + r() % 2;
-    std::atomic<int> on[2] = {{0}, {0}};
-    std::atomic<bool> overlap{false}, wrong{false};
+    std::atomic<int> on[2] = {{0}, {0}}, tokens{0}, many{0};   // tokens, many: of those that have begun and are not through
+    std::atomic<bool> overlap{false}, wrong{false}, crowd{false}, two{false};
     std::mutex m;
     std::map<long, size_t> made;
     std::vector<long> begun;
     {
-        VisitLine line(2, most, ahead);
+        VisitLine line(2, most, together);
         std::deque<long> there;
         std::map<long, std::pair<size_t, size_t>> all;   // visits, steps
         int left = 14;
@@ -78,14 +84,19 @@ void random_lines(unsigned seed) {
                 VisitLine::Piece p;
                 p.lane = int(r() % 6);
                 p.visits = r() % 2 ? TODAY : FOLDED;
+                p.size = 1 + int(r() % 900);
                 const size_t steps = 1 + r() % 3;
                 p.before = r() % 2 ? 1 : steps;
                 const double t = up_to(1.5), look = up_to(.6);
                 const auto visits = p.visits;
                 for (size_t e = 0; e < steps; ++e) p.rows.push_back([look] { nap(look); });
-                p.visit = [&, visits, t, steps](long id, size_t n) {
+                p.visit = [&, visits, t, steps, size = p.size](long id, size_t n) {
                     const int s = visits[n].stage;
                     if (on[s]++) overlap = true;
+                    if (!n) {
+                        const int with = tokens += size;
+                        if (++many > 1) two = true, crowd = crowd || with > together;
+                    }
                     {
                         std::lock_guard<std::mutex> l(m);
                         if (made[id]++ != n) wrong = true;
@@ -93,6 +104,7 @@ void random_lines(unsigned seed) {
                     }
                     if (!n) line.rows_there(id, steps);
                     nap(t);
+                    if (n + 1 == visits.size()) tokens -= size, --many;   // (before its last visit is over: the next one may begin then)
                     --on[s];
                 };
                 const long id = line.post(std::move(p));
@@ -114,6 +126,8 @@ void random_lines(unsigned seed) {
         expect(std::is_sorted(begun.begin(), begun.end()), "a prompt began before one that came earlier");
     }
     expect(!overlap, "two visits on a stage at once");
+    expect(!crowd, "more tokens on their way together than there may be");
+    expect(!two || together, "two on their way where one has to wait for the other");
     expect(!wrong, "a prompt's visits out of order");
 }
 
@@ -121,7 +135,7 @@ void random_lines(unsigned seed) {
 void one_by_one() {
     std::atomic<int> on{0};
     std::atomic<bool> two{false};
-    VisitLine line(2, 2, false);
+    VisitLine line(2, 2, 0);
     std::deque<long> there;
     for (int left = 12; left || !there.empty();) {
         const auto seen = line.news();
@@ -149,7 +163,7 @@ void failures_heard(bool in_rows, int where) {
     bool heard = false;
     const auto from = std::chrono::steady_clock::now();
     {
-        VisitLine line(2, 2, true);
+        VisitLine line(2, 2, 2048);
         const auto piece = [&](int lane, bool bad) {
             VisitLine::Piece p;
             p.lane = lane, p.visits = TODAY, p.before = 1;
@@ -187,7 +201,7 @@ void failures_heard(bool in_rows, int where) {
 }
 
 void dropped() {
-    VisitLine line(2, 2, true);
+    VisitLine line(2, 2, 2048);
     std::atomic<bool> go{false}, second{false};
     const auto piece = [&](int lane, std::function<void(long, size_t)> visit) {
         VisitLine::Piece p;
@@ -212,7 +226,7 @@ void dropped() {
     // the end of a line with one on the cards that waits for the rest of its rows, and one behind it that has not begun
     std::atomic<int> ended{0}, begun{0};
     {
-        VisitLine end(2, 2, true);
+        VisitLine end(2, 2, 2048);
         VisitLine::Piece p;
         p.visits = TODAY, p.before = 1, p.rows = {[] {}, [] { nap(5); }};
         p.visit = [&](long id, size_t) { ++begun, end.rows_there(id, 2), nap(1), ++ended; };
@@ -225,7 +239,7 @@ void dropped() {
 
 // Nobody who asks for news first and then waits misses any; and poke() wakes who waits.
 void news() {
-    VisitLine line(1, 1, true);
+    VisitLine line(1, 1, 2048);
     const auto seen = line.news();
     const auto from = std::chrono::steady_clock::now();
     line.wait(seen, 20);
@@ -247,7 +261,7 @@ void options() {
         return read_line_option(bulk);
     };
     expect(!with(nullptr, nullptr).how && !with(nullptr, nullptr, false).how && with(nullptr, nullptr).stand_ms == 250, "off if nothing is said");
-    expect(!with("1", nullptr).ahead() && with("2", "400").ahead() && with("2", "400").stand_ms == 400, "both steps and the limit");
+    expect(!with("1", nullptr).together() && with("2", "400").together() == 2048 && with("2", "400").stand_ms == 400, "both steps and the limit");
     for (const char* v : {"3", "-1", "x"}) expect(throws([&] { with(v, nullptr); }), "another value");
     for (const char* v : {"19", "10001", ""}) expect(throws([&] { with("2", v); }) || !*v, "a limit out of its range");
     for (const auto& [turn, clock, on] : {std::tuple{"0", 1e6, true}, {"60", 59.9, true}, {"60", 60.1, false}, {"60", 123.4, true}}) {

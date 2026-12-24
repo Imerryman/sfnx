@@ -27,7 +27,7 @@ struct GenStats {
     int draft_calls=0, ahead=0, ahead_kept=0;
     long drafts_accepted=0, drafts_offered=0;
 };
-struct ReadLine { int how=0, stand_ms=250; bool off=false; bool ahead() const { return how==2; } bool on(double) const { return how && !off; } };
+struct ReadLine { int how=0, stand_ms=250; bool off=false; int together() const { return how==2 ? 2048 : 0; } bool on(double) const { return how && !off; } };
 struct Engine {
     static constexpr int PEN_CAP=4096, IMAGE_TOK=1<<30;
     struct Image { int cell,n,nx,ny; const float* rows; };
