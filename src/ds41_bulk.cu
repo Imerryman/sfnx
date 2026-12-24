@@ -701,7 +701,7 @@ struct BulkStage {
                 bulk::gemm(w.blas, wq, Q, 1280, w.qr16 + size_t(t) * 1280, 1280, T, w.q, Q);
                 ds41_attn::rope(w.q, at, 512, gr * 8, T, bl.ratio != 0, false, st);
                 const int* picked = bl.ratio ? w.sel + size_t(t) * ds41_attn::TOP : nullptr;
-                if (tensor_attention) ds41_attn::attention_many(w.q, sinks, at, s.ring, bl.ratio, picked, w.att, gr * 8, T, st);
+                if (tensor_attention) ds41_attn::attention_many(w.q, sinks, at, s.ring, bl.ratio, picked, w.att, gr * 8, T, st, C);
                 else ds41_attn::attention(w.q, sinks, at, s.ring, bl.ratio, picked, w.apart, w.att, gr, T, st, rt.attn_tree);
                 ds41_attn::output_input(w.att, at, gr, T, bl.ratio != 0, st);
                 bulk::to_f16(w.att, Q, Q, T, w.att16, w.err, st);

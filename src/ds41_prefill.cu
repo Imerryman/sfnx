@@ -53,7 +53,7 @@ Engine::Engine(Model& m,int max_ctx,int lanes):m_(m),max_ctx_(max_ctx){
     ds41::settings_meet();
     const unsigned tries=ds41::tries_option();
     if((tries&ds41::TRY_QUERY_ONCE)&&!ds41::window_option().has(ds41::WIN_MERGE))throw std::runtime_error("FNX_DS41_QUERY_ONCE=1 needs FNX_DS41_MERGE=1 (FNX_DS41_WINDOW_FAST=1 has it)");
-    ds41::set_tries(tries);
+    ds41::set_tries(tries,ds41::tile_rows_option());
     if(tries)std::fprintf(stderr,"ds41 engine: a lab's kernels, settings %u (ds41_tries.hpp)\n",tries);
     const auto dense=env_int("FNX_DS41_DENSE_FAST",0);
     if(dense!=0&&dense!=1)throw std::runtime_error("FNX_DS41_DENSE_FAST: 0 or 1");

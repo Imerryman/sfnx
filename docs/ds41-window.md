@@ -89,7 +89,7 @@ What each of them gives was measured one by one in a lab's build, one run each (
 ## Kernels in another shape, for a lab
 
 From a review by Astra 6.3 (2026-12-24), each with the bits of the kernel it stands in for and a setting of its own: `src/ds41_tries.hpp`. Off, a launch takes the kernel that it always took, with the same
-machine code (but for `k_norms`, whose registers nvcc deals out otherwise as soon as there is more beside it). None is part of a served set: whole windows have not been measured yet.
+machine code (but for `k_norms`, whose registers nvcc deals out otherwise as soon as there is more beside it). None is part of a served set yet.
 
 The kernels alone, on V100s on 2026-12-24, every byte the same; us over all launches of a check through the 40 layers, behind 96 KB of other code and 14 MB of other reads:
 
@@ -98,7 +98,13 @@ The kernels alone, on V100s on 2026-12-24, every byte the same; us over all laun
 | `FNX_DS41_GRID_CARRY` | a scale's exponent from the largest value's bits by one addition, for a division and `ilogbf`; index queries go straight from their codes to int8 | 1,126 / 1,562 / 2,002 to 886 / 1,212 / 1,536 |
 | `FNX_DS41_QUERY_ONCE` | an index query is turned, rounded and packed by one launch, not again by every block of 256 keys; needs `_MERGE` | the scores alone, behind the one above: 368 / 577 / 786 to 227 / 357 / 478 |
 | both | | 1,126 / 1,561 / 2,002 to 742 / 991 / 1,224 |
-| `FNX_DS41_TILE_BY_KEY` | a bulk read's attention: its tile of keys is filled by lanes that lie key by key. Today eight neighbours store into one of shared memory's eight groups of banks | 512 rows with picks: 817 to 723 us a launch |
+| `FNX_DS41_TILE_BY_KEY` | a bulk read's attention: its tile of keys is filled by lanes that lie key by key. Today eight neighbours store into one of shared memory's eight groups of banks. `=1`: in every chunk; `=ROWS`, 64 to 8192: in chunks of so many rows and more | 512 rows with picks: 817 to 723 us a launch |
+
+In the engine, on eight cards on 2026-12-24, off / on / on / off on one load:
+
+- **Whole windows, the first two together:** 0.11 to 0.94 ms less a window in six sets of one to three writers, 0.5 on the mean, with the same tokens. (The last pass with both off is missing: the run's time was up.)
+- **Reads, the last one in every chunk:** 118,000 tokens in chunks of 4,096 rows take 1.2% less. Short reads gain nothing up to 1,100 rows, and the shortest lose: 10 ms at 48 rows, 6 at 96, 2 at 128. Between 1,100
+  and 4,096 rows nothing has been measured; a value of 2048 leaves the short ones alone.
 
 `bin/ds41_tries_attn_test` compares every byte with today's kernels (`check`) and times both by turns (`time`); one card, no model.
 
