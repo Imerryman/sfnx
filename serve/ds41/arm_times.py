@@ -7,7 +7,9 @@ largest and the smallest tenth, and its standard error. Otherwise by what a wind
 same way: a gain that is no larger than they are apart is none. A cycle is two windows, one of each group.
 
 counts: the lab has FNX_DS41_CARD_DRAFT among its switches. LOG's .err has a line behind every run with it on: what the cards counted otherwise than the host. One stream in a thousand at the most, or it ends with 1; where that
-is made on purpose (FNX_DS41_CARD_DRAFT_WRONG) it has to be there. And where experts stay and the words are given beforehand, a run with it has as many windows and kept drafts as one without."""
+is made on purpose (FNX_DS41_CARD_DRAFT_WRONG) it has to be there. And where experts stay and the words are given beforehand, a run with it has as many windows and kept drafts as one without.
+
+pool: and from LOG's .err how long the cards waited for the CPU pool in each arm, and how much that has read ahead, a window."""
 import re, statistics as st, sys
 
 log, names = sys.argv[1], sys.argv[2].split(",")
@@ -45,6 +47,14 @@ def line_of(offs):   # ms = c + d * rows
 
 short = lambda arm: " + ".join(n.removeprefix("FNX_DS41_") for n in arm) or "off"
 bad = 0
+if "pool" in sys.argv[3:]:   # a report behind every run: the cards' waits since its Engine began, and all that the pool has read ahead since the load
+    waits, read = [], []
+    for line in open(re.sub(r"log$", "err", log), errors="replace"):
+        if line.startswith("ds41 cpu tier"): waits.append(sum(map(float, re.findall(r"cpu_exposed_ms=([\d.]+)", line))))
+        elif m := re.search(r"ds41_warm_v1 .*read_mib=(\d+)", line): read.append(int(m[1]))
+    if len(waits) != len(runs) or len(read) != len(runs): bad += 1; print(f"the pool's reports: {len(waits)} and {len(read)} for {len(runs)} runs")
+    else:
+        for i, r in enumerate(runs): r["wait"], r["ahead"] = waits[i] / len(r["w"]), (read[i] - (read[i - 1] if i else 0)) / len(r["w"])
 for key in dict.fromkeys(r["key"] for r in runs):
     of = [r for r in runs if r["key"] == key]
     offs, ons = [r for r in of if not r["arm"]], [r for r in of if r["arm"]]
@@ -73,6 +83,9 @@ for key in dict.fromkeys(r["key"] for r in runs):
     for arm in dict.fromkeys(r["arm"] for r in ons):
         g = [against(r) for r in ons if r["arm"] == arm]
         m = st.mean(x[0] for x in g)
+        if "wait" in offs[0]:
+            w0, w1, a0, a1 = (st.mean(r[k] for r in x) for k, x in (("wait", offs), ("wait", [r for r in ons if r["arm"] == arm]), ("ahead", offs[1:] or offs), ("ahead", [r for r in ons if r["arm"] == arm])))
+            print(f"  {short(arm)}: the cards wait {w1:.3f} ms a window for the CPU, off {w0:.3f} ({100 * (w1 / w0 - 1) if w0 else 0:+.1f}%); read ahead {a1:.0f} MiB a window, off {a0:.0f} ({100 * (a1 / a0 - 1) if a0 else 0:+.1f}%)")
         print(f"  {short(arm)}: {m:+.3f} ms a window, {2 * m:+.3f} a cycle ({', '.join(f'{x[0]:+.3f} +- {x[1]:.3f} {x[2]}' for x in g)})" + ("" if not apart or abs(m) > max(map(abs, apart)) else "; no more than the off runs are apart"))
 if "counts" in sys.argv[3:]:
     said = [dict((k, int(v)) for k, v in re.findall(r"(\w+)=(\d+)", line)) for line in open(re.sub(r"log$", "err", log), errors="replace") if "ds41_card_draft_v1" in line]
