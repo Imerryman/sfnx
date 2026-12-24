@@ -35,7 +35,7 @@ def tokens(path):
 class Request:
     def __init__(self, slot, ids, most):
         self.slot, self.ids, self.most, self.asked = slot, ids, most, time.monotonic()
-        self.words, self.at, self.over, self.admitted = [], [], threading.Event(), threading.Event()
+        self.words, self.at, self.over, self.admitted, self.reused = [], [], threading.Event(), threading.Event(), 0
 
 
 class Engine:
@@ -44,7 +44,7 @@ class Engine:
     def __init__(self, cmd, env, log):
         self.p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=open(log, "a"), text=True, bufsize=1, env=env)
         self.lock, self.turn, self.asked, self.slots = threading.Lock(), threading.Lock(), None, {}
-        self.ready, self.answered, self.answer, self.broken = threading.Event(), threading.Event(), "", None
+        self.ready, self.answered, self.answer, self.broken, self.info = threading.Event(), threading.Event(), "", None, {}
         threading.Thread(target=self.take, daemon=True).start()
 
     def take(self):
@@ -54,6 +54,10 @@ class Engine:
             with self.lock:
                 if kind == "READY":
                     self.ready.set()
+                elif kind == "INFO":
+                    self.info = dict(x.split("=", 1) for x in f[1:] if "=" in x)
+                elif kind == "DONE":
+                    self.asked.reused = int(f[8])
                 elif kind == "SET" or line.startswith("ERR SET"):
                     self.answer = line.strip()
                     self.answered.set()
@@ -147,10 +151,13 @@ def part(engine, name, kind, texts, plan, every, words, out):
     reads = []
     for k, (rows, start) in enumerate(plan):
         time.sleep(max(0.0, began + 2 + k * every - time.monotonic()))
-        r = engine.ask(len(texts["writers"]), texts["held"] + texts["tail"][start: start + rows], 1)
+        r = engine.ask(len(texts["writers"]), texts["held"] + texts["tail"][start: start + rows - 1], 1)
         r.over.wait()
         if engine.broken or not r.words or errors:
             errors.append(engine.broken or "a prompt without a word")
+            break
+        if r.reused != len(texts["held"]) - 1 and "REHEARSAL" not in os.environ:        # (else it would have been another read than the one that is timed here)
+            errors.append(f"a prompt of {rows} new tokens went on from {r.reused}, not from {len(texts['held']) - 1}")
             break
         reads.append((rows, r.asked, r.at[0]))
     if not words or errors:
@@ -184,18 +191,23 @@ def main():
     a, b = tokens(bench / "turns/a.bin"), tokens(bench / "turns/b.bin")
     of = dict(a=a, b=b)
     r = random.Random(1224)
+    engine = Engine([cfg["exe"], *server.engine_args(cfg)], env, out / "engine.log")
+    engine.ready.wait()
+    if engine.broken:
+        raise SystemExit(engine.broken)
+    # A conversation as the engine sees one: a first message, and a last one that begins behind `n` tokens. There it keeps the state, and the next prompt with the same beginning goes on from there
+    turn = int(engine.info["turn"])
+
+    def talk(ids, n):
+        return ids[:n // 50] + [turn] + ids[n // 50: n] + [turn]
     tail, plans = a[HELD:] + b[60_000:], {}
     for kind, sizes in PARTS.items():        # a prompt's new tokens: out of the sessions' text behind what they share, from another place each time, and the same ones in every phase
         plans[kind] = [n for n in sizes for _ in range(max(1, 3 * times // len(sizes)))]
         r.shuffle(plans[kind])
         plans[kind] = [(n, r.randrange(0, len(tail) - n)) for n in plans[kind]]
-    texts = dict(held=a[:int(HELD * part_of)], tail=tail, writers=[(of[which][:int(n * part_of)], b[100_000:]) for which, n in WRITERS])
-    engine = Engine([cfg["exe"], *server.engine_args(cfg)], env, out / "engine.log")
-    engine.ready.wait()
-    if engine.broken:
-        raise SystemExit(engine.broken)
+    texts = dict(held=talk(a, int(HELD * part_of)), tail=tail, writers=[(talk(of[which], int(n * part_of)) + b[95_000:95_040], b[100_000:]) for which, n in WRITERS])
     print(f"loaded; {3 * times} reads a part, one every {every:g} s", flush=True)
-    for slot, ids in [*enumerate(t for t, _ in texts["writers"]), (3, texts["held"])]:       # what the lanes hold before the first phase
+    for slot, ids in [*enumerate(t for t, _ in texts["writers"]), (3, texts["held"] + tail[:200])]:       # what the lanes hold before the first phase
         engine.ask(slot, ids, 2).over.wait()
     names = sorted({n for x in arms.values() for n, _ in x})
     def settle(name):
