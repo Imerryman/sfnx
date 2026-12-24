@@ -16,6 +16,7 @@
 #include "cpu_mailbox.hpp"
 #include "env.hpp"
 #include "model.hpp"
+#include "numa_arena.hpp"
 
 #include <algorithm>
 #include <cstdint>
@@ -302,6 +303,25 @@ std::vector<BulkLaunch> bulk_launches(const BulkPicks& p, const float* weight, c
     }
     close();
     return out;
+}
+
+// A launch's jobs put in the order of their kernels: more than 16 rows, 9 to 16, up to 8, each as they came. A job names its rows' places, so nothing else of the launch changes.
+// A kernel gets a launch of its own from so many jobs on; fewer go with the longer ones
+struct BulkSizes {
+    int longs = 0, middle = 0, shorts = 0;
+};
+constexpr int SHORT_JOBS_FROM = 4;
+// kinds: the layer's, and who calls has to say them. The two kernels of few rows read MXFP4 alone (bulk::short_form): with an i-quant in the layer its jobs stay as they came, all of them longs
+inline BulkSizes bulk_by_size(BulkLaunch& l, const cpu::LayerKinds& kinds) {
+    if (!kinds.mx()) return {int(l.gu.size()), 0, 0};
+    int few = 0, some = 0;
+    for (const auto& g : l.gu) few += g.n <= 8, some += g.n > 8 && g.n <= 16;
+    if (few < SHORT_JOBS_FROM) some += few, few = 0;
+    if (some < SHORT_JOBS_FROM) some = 0;
+    const auto kind = [&](const BigJob& g) { return g.n <= 8 && few ? 2 : g.n <= 16 && some ? 1 : 0; };
+    const auto before = [&](const BigJob& a, const BigJob& b) { return kind(a) < kind(b); };
+    std::stable_sort(l.gu.begin(), l.gu.end(), before), std::stable_sort(l.dn.begin(), l.dn.end(), before);
+    return {int(l.gu.size()) - few - some, some, few};
 }
 
 // The CPU's experts as the pool takes them: a batch of up to MB_ROWS rows, each expert's rows in it one entry.

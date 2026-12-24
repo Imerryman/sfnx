@@ -18,7 +18,7 @@ from types import SimpleNamespace
 from unittest import mock
 
 from front.frontend import ChatTemplate
-from front.server import (PARALLEL_MAX, ByteTokenizer, ConvCacheLog, Service, StrataEngine, engine_args, ids_text,
+from front.server import (PARALLEL_MAX, ByteTokenizer, ConvCacheLog, Service, StrataEngine, Waits, engine_args, ids_text,
                           parallel_args, serve)
 
 # The fake engine: one token every STEP seconds per active slot (a "window" serves every active slot at once);
@@ -67,6 +67,9 @@ def reply(ids):            # the rest of the reply after what the prompt already
 number = 0           # the engine's of the last request line
 active = {}          # slot -> [tokens left, max_new, produced]
 stopped = set()      # BSTOPped slots: they end "cancel"
+late = "--late" in args   # it takes its time to say that a request is over which was stopped: up to a second and a half, while the others go on
+import random
+waits = {}           # slot -> windows until it says so
 hung = set()         # slots of requests with HANG in them, and deaf to a BSTOP for one with --deaf
 deaf = "--deaf" in args
 fired = set()
@@ -78,6 +81,10 @@ def window():        # one batch window: every active slot one token
         sys.exit(1)
     for b in sorted(active):
         left, max_new, produced = active[b]
+        if late and b in stopped and waits.setdefault(b, random.randrange(75)) > 0:
+            waits[b] -= 1
+            continue
+        waits.pop(b, None)
         if b in hung and produced >= 3 and (b not in stopped or deaf):       # it gets nothing more, and the others go on
             continue
         t = left.pop(0) if left else 257
@@ -213,6 +220,8 @@ while True:
             active[slot] = [toks, max_new, 0]
             print(f"BADM {slot} 1", flush=True)
             continue
+        if slot is not None and active and not stop.is_set():       # a window for the others at a read's end, however short it was: requests one behind another hold nobody up
+            window()
         n = 1 if slot is not None else max_new
         out = 0
         for t in toks[:n]:
@@ -222,6 +231,13 @@ while True:
             out += 1
             time.sleep(STEP)
         fin = "stop" if out and toks[out - 1] == 257 else ("cancel" if stop.is_set() else "length")
+        for _ in range(random.randrange(75) if late and stop.is_set() else 0):
+            time.sleep(STEP)
+            if active:
+                window()
+            if any(x and x.startswith(("GEN ", "BGEN ")) for x in list(lines.queue)):
+                print("ERR a request came before the last one's end", flush=True)      # its slot and its turn are nobody else's yet
+                sys.exit(1)
         print(f"DONE {out} {len(ids)} 5.0 {out * STEP * 1000:.1f} {fin} 0 0 {own or reused(ids)}", flush=True)
         if slot is not None:
             cont = fin == "length" and max_new > 1
@@ -552,6 +568,29 @@ class PickSlot(unittest.TestCase):
         self.assertEqual(v[0]["state"], "decoding")
         self.assertEqual(v[0]["generated"], 4)
         self.assertEqual(v[1], {"slot": 1, "state": "idle", "held_tokens": 2})
+
+
+def in_line(engine, prompt, looked, turns=0, has_slot=False):
+    """Somebody among those who wait for the engine, of whom nothing else is there: when it last looked, how many turns it has waited, and whether it can go on without a free slot (that
+    matters with reads_in_order alone)."""
+    entry = [prompt, object(), (), engine.ctl_epoch - turns, looked]
+    if engine.in_order:
+        client = threading.Event()
+        client._ticket = next(engine.tickets)
+        entry = Waits(entry, client, -1 if has_slot else None)
+    engine.wait_lens.append(entry)
+    engine.waiting += 1
+    return entry
+
+
+class InOrder:
+    """For a class of tests once more with reads_in_order on: the rules of who gives way to whom stay as they are."""
+
+    def setUp(self):
+        on = mock.patch.object(StrataEngine, "in_order", True)
+        on.start()
+        self.addCleanup(on.stop)
+        super().setUp()
 
 
 class FakeEngineCase(unittest.TestCase):

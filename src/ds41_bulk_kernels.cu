@@ -117,6 +117,8 @@ template <> struct MmTile<T_MX_PACKED_COLS> : MxPacked {   // all of the rows fo
     }
 };
 
+#include "ds41_moe_short.cuh"
+
 __device__ __forceinline__ bool past_f16(float v) { return !(fabsf(v) <= 65504.f); }
 __global__ void k_to_f16(const float* __restrict__ x, int xs, int n, size_t all, __half* __restrict__ y, unsigned* err) {
     bool bad = false;
@@ -230,6 +232,19 @@ void iq_launch(iq::Kind k, const MoeW& w, const BigJob* jobs, const int* njobs_d
     }
     throw std::logic_error("ds41 bulk experts: MXFP4 has forms of its own");
 }
+// Four blocks an SM, by the shared memory that a launch asks for. A block goes along 64 rows of a matrix that lie up to 2,560 bytes apart, and k_moe_short needs so few registers that nine would fit: they
+// read by turns from twice as many places, and the memory gives less for it (60 jobs' gate and up, 32 bytes a row and step: 851 us with two blocks, 1,007 with four, 1,535 with eight). Whole lines at
+// once, STEPS 4, make four blocks the best: 586 (2026-12-24)
+constexpr int SHORT_BLOCKS = 4;
+template <int TYPE>
+void short_launch(const MoeW& w, const BigJob* jobs, int njobs, int tiles, const __half* x, float* out, cudaStream_t s) {
+    constexpr size_t room = 96 * 1024 / SHORT_BLOCKS - 1024;
+    static_assert(short_smem<2>() <= room && room % 16 == 0);
+    static_assert(TYPE == T_MX_PLANES || TYPE == T_MX_PACKED_ROWS || TYPE == T_MX_PACKED_COLS, "k_moe_short has been held against k_moe_mma with MXFP4 alone (ds41_tries_bulk_test)");
+    const dim3 grid((w.nrows + MM_BM - 1) / MM_BM, njobs);
+    if (tiles == 1) k_moe_short<TYPE, 1, 4><<<grid, MM_THREADS, room, s>>>(w, jobs, x, w.ncols, out);
+    else k_moe_short<TYPE, 2, 4><<<grid, MM_THREADS, room, s>>>(w, jobs, x, w.ncols, out);
+}
 }  // namespace
 
 namespace ds41::bulk {
@@ -288,6 +303,21 @@ void experts(const Experts& w, const BigJob* jobs, const int* njobs_dev, int njo
         }
     }
     done("experts");
+}
+
+void experts_short(const Experts& w, const BigJob* jobs, int njobs, int tiles, const uint16_t* x, float* out, cudaStream_t st) {
+    need((w.base || w.ep) && w.rows > 0 && w.rows % 8 == 0 && w.cols > 0 && w.cols % 32 == 0 && jobs && njobs > 0 && (tiles == 1 || tiles == 2) && x && out, "experts_short");
+    const MoeW m{(const char*) w.base, w.stride, (size_t) w.cols / 32 * (w.form == ExpertForm::PLANES ? 16 : 17), w.rows, w.cols, w.ep};
+    const __half* xh = reinterpret_cast<const __half*>(x);
+    switch (short_form(w.form, w.kind)) {
+        case ShortForm::PLANES: short_launch<T_MX_PLANES>(m, jobs, njobs, tiles, xh, out, st); break;
+        case ShortForm::PACKED_ROWS:
+            need(w.cols == N, "experts_short (packed rows)");
+            short_launch<T_MX_PACKED_ROWS>(m, jobs, njobs, tiles, xh, out, st);
+            break;
+        case ShortForm::PACKED_COLS: short_launch<T_MX_PACKED_COLS>(m, jobs, njobs, tiles, xh, out, st); break;
+    }
+    done("experts_short");
 }
 
 void swiglu(const float* gu, int ffs, int P, const float* pw, float lim, uint16_t* h, cudaStream_t st) {
