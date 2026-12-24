@@ -558,7 +558,12 @@ void pool_attach(CardBuf& b){auto& t=*b.runtime->cpu_tier;
         }
     };
     counts_to(Cards{}, s.heat, s.heat_dev, b.dev);
-    if (s.stale) Cards{}.zero(b.dev, s.heat), s.stale = false;
+    if (s.stale) {   // with what the route log has read of them (heat_sum), or it would write how far they went back
+        const auto& st = t.rt.plan.model.stages[si];
+        Cards{}.zero(b.dev, s.heat);
+        if (!t.heat_sum.empty()) std::fill_n(t.heat_sum.begin() + size_t(st.lo) * NEXP, size_t(st.hi - st.lo) * NEXP, 0u);
+        s.stale = false;
+    }
     ck(cudaSetDevice(b.dev), "ds41 pool attach device");
     adapt_attach(t, size_t(si));
     s.paused = dalloc<unsigned>(1);
