@@ -210,12 +210,22 @@ __global__ void __launch_bounds__(256) k_mxs_h(MxsArgs a) {
 
 // down: k_ffn_down's groups of gs lanes, four output rows at a time. The job's h rows in shared memory: [n][nb][2] int4,
 // then their scales and (more than two rows) their -12 x sums
+// Where the two 16-byte halves of an FF block lie in there. Shared memory has eight groups of banks of that width: in plain order four neighbouring lanes' low halves are in groups 0, 2, 4, 6 and the
+// next four's in the same again. TURN (FNX_DS41_HALF_TURN): every other four blocks have theirs changed over, so eight lanes meet all eight. A pair stays a pair: its sum is what it was
+__device__ __forceinline__ int half_at(int i) { return i ^ (i >> 3 & 1); }
+template <bool TURN>
+__device__ __forceinline__ void two_halves(const int4* hs, int at, int4& lo, int4& hi) {   // block at's
+    if constexpr (TURN) {
+        const int other = at >> 2 & 1, i = 2 * at + other;
+        lo = hs[i], hi = hs[i + 1 - 2 * other];
+    } else lo = hs[2 * at], hi = hs[2 * at + 1];
+}
 struct MxsH {
     const int4* q;
     const float* d;
     const int* c;
 };
-template <int TT, bool HALVES>
+template <int TT, bool HALVES, bool TURN>
 __device__ __forceinline__ void mxs_down_rows(const MxsArgs& a, const Job& jb, const uint8_t* m, const MxsH& h, int row, int gl, int gs, int first) {
     constexpr bool BIAS = TT > 2;
     const int nb = a.ffs / 32, n = jb.n;
@@ -236,6 +246,13 @@ __device__ __forceinline__ void mxs_down_rows(const MxsArgs& a, const Job& jb, c
         for (int j = 0; j < TT; ++j)
             if (first + j < n) {
                 const int at = (first + j) * nb + u;
+                if constexpr (TURN) {
+                    MxsY y;
+                    two_halves<true>(h.q, at, y.a, y.b), y.d = h.d[at], y.c = BIAS ? h.c[at] : 0;
+#pragma unroll
+                    for (int r = 0; r < DN_RPG; ++r) acc[r][j] += mxs_dot<BIAS>(w[r], y);
+                    continue;
+                }
                 const MxsY y{h.q[2 * at], h.q[2 * at + 1], h.d[at], BIAS ? h.c[at] : 0};
 #pragma unroll
                 for (int r = 0; r < DN_RPG; ++r) acc[r][j] += mxs_dot<BIAS>(w[r], y);
@@ -257,7 +274,7 @@ __device__ __forceinline__ void mxs_down_rows(const MxsArgs& a, const Job& jb, c
                 if (gl == 0) a.out[(size_t) jb.out[first + j] * a.os + row + r] = v;
             }
 }
-template <int CAP, bool HALVES>
+template <int CAP, bool HALVES, bool TURN = false>
 __global__ void __launch_bounds__(DN_THREADS) k_mxs_down(MxsArgs a, int gs, int rpb) {
     __shared__ Job jb;
     extern __shared__ int4 mxs_hs[];
@@ -266,7 +283,7 @@ __global__ void __launch_bounds__(DN_THREADS) k_mxs_down(MxsArgs a, int gs, int 
     const int tid = threadIdx.x, nb = a.ffs / 32, n = jb.n;
     float* hd = reinterpret_cast<float*>(mxs_hs + 2 * n * nb);
     int* hc = reinterpret_cast<int*>(hd + n * nb);
-    for (int i = tid; i < 2 * n * nb; i += DN_THREADS) mxs_hs[i] = reinterpret_cast<const int4*>(a.h + (size_t) jb.out[i / (2 * nb)] * a.ffs)[i % (2 * nb)];
+    for (int i = tid; i < 2 * n * nb; i += DN_THREADS) mxs_hs[TURN ? half_at(i) : i] = reinterpret_cast<const int4*>(a.h + (size_t) jb.out[i / (2 * nb)] * a.ffs)[i % (2 * nb)];
     for (int i = tid; i < n * nb; i += DN_THREADS) hd[i] = a.hd[(size_t) jb.out[i / nb] * nb + i % nb];
     __syncthreads();
     if (n > 2) {
@@ -277,13 +294,13 @@ __global__ void __launch_bounds__(DN_THREADS) k_mxs_down(MxsArgs a, int gs, int 
     const int lane = tid & 31, gpw = 32 / gs, gl = lane % gs;
     for (int rr = ((tid >> 5) * gpw + lane / gs) * DN_RPG; rr < rpb; rr += DN_WARPS * gpw * DN_RPG) {
         const int row = blockIdx.x * rpb + rr;
-        if (n == 1) mxs_down_rows<1, HALVES>(a, jb, m, h, row, gl, gs, 0);
+        if (n == 1) mxs_down_rows<1, HALVES, TURN>(a, jb, m, h, row, gl, gs, 0);
         else if constexpr (CAP > 1) {
-            if (n == 2) mxs_down_rows<2, HALVES>(a, jb, m, h, row, gl, gs, 0);
+            if (n == 2) mxs_down_rows<2, HALVES, TURN>(a, jb, m, h, row, gl, gs, 0);
             else if constexpr (CAP > 2) {
-                if (n <= 4) mxs_down_rows<4, HALVES>(a, jb, m, h, row, gl, gs, 0);
+                if (n <= 4) mxs_down_rows<4, HALVES, TURN>(a, jb, m, h, row, gl, gs, 0);
                 else if constexpr (CAP > 4)
-                    for (int first = 0; first < n; first += 8) mxs_down_rows<8, HALVES>(a, jb, m, h, row, gl, gs, first);
+                    for (int first = 0; first < n; first += 8) mxs_down_rows<8, HALVES, TURN>(a, jb, m, h, row, gl, gs, first);
             }
         }
     }
@@ -299,7 +316,7 @@ __global__ void __launch_bounds__(256) k_shared_h(const float* gu, int ffs, floa
     const float gv = fminf(g[0], lim), uv = fminf(fmaxf(g[ffs], -lim), lim);
     q8_put(gv * sigm(gv) * uv * 1.0f, nullptr, h + (size_t) i * 32, hd + i);
 }
-template <int TT>
+template <int TT, bool TURN = false>
 __global__ void __launch_bounds__(DN_THREADS) k_shared_down(const int8_t* wq, const uint16_t* wd, int ffs, const int8_t* h, const float* hd, float* out, int os, int T, int gs, int rpb, bool once) {
     extern __shared__ int4 shared_hs[];   // this block's rows (JOB_ROWS of the T at most): [n][nb][2], then their scales
     const int tid = threadIdx.x, nb = ffs / 32, t0 = blockIdx.y * JOB_ROWS, n = min(JOB_ROWS, T - t0);
@@ -309,7 +326,7 @@ __global__ void __launch_bounds__(DN_THREADS) k_shared_down(const int8_t* wq, co
         const bool scale = i < n * nb;
         const int4 q = reinterpret_cast<const int4*>(h + (size_t) t0 * ffs)[i];
         const float d = hd[(size_t) t0 * nb + (scale ? i : 0)];
-        shared_hs[i] = q;   // (no barrier of the warp: its lanes have not all a piece)
+        shared_hs[TURN ? half_at(i) : i] = q;   // (no barrier of the warp: its lanes have not all a piece)
         if (scale) sd[i] = d;
     }
     __syncthreads();
@@ -342,6 +359,12 @@ __global__ void __launch_bounds__(DN_THREADS) k_shared_down(const int8_t* wq, co
 #pragma unroll
                     for (int j = 0; j < TT; ++j)
                         if (first + j < n) {
+                            if constexpr (TURN) {
+                                int4 a, b;
+                                two_halves<true>(shared_hs, (first + j) * nb + u, a, b);
+                                acc[r][j] += blk_dot(w, YBlk{{a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w}, sd[(first + j) * nb + u]});
+                                continue;
+                            }
                             const int4 a = shared_hs[2 * ((first + j) * nb + u)], b = shared_hs[2 * ((first + j) * nb + u) + 1];
                             acc[r][j] += blk_dot(w, YBlk{{a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w}, sd[(first + j) * nb + u]});
                         }

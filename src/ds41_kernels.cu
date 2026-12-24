@@ -1554,7 +1554,7 @@ void mx_unpack_planes(const void* packed, int nb, void* gu, void* down, cudaStre
     k_mxs_unpack<<<640, 256, 0, st>>>(from + (size_t) 2 * nb * N * 17, (uint8_t*) down, N, nb, true);
     ck("mx_unpack_planes");
 }
-template <bool HALVES>
+template <bool HALVES, bool TURN = false>
 static void mxs_launch(const MxsArgs& g, const MxsArgs& d, dim3 gu, dim3 dn, int jobs, int cap, int gs, int rpb, size_t smem, cudaStream_t st) {
     switch (cap) {
         case 1: k_mxs_gu<1, HALVES><<<gu, GU_THREADS, 0, st>>>(g); break;
@@ -1564,10 +1564,10 @@ static void mxs_launch(const MxsArgs& g, const MxsArgs& d, dim3 gu, dim3 dn, int
     }
     k_mxs_h<<<dim3(MXS_H_BLOCKS, jobs), 256, 0, st>>>(g);
     switch (cap) {
-        case 1: k_mxs_down<1, HALVES><<<dn, DN_THREADS, smem, st>>>(d, gs, rpb); break;
-        case 2: k_mxs_down<2, HALVES><<<dn, DN_THREADS, smem, st>>>(d, gs, rpb); break;
-        case 4: k_mxs_down<4, HALVES><<<dn, DN_THREADS, smem, st>>>(d, gs, rpb); break;
-        default: k_mxs_down<8, HALVES><<<dn, DN_THREADS, smem, st>>>(d, gs, rpb);
+        case 1: k_mxs_down<1, HALVES, TURN><<<dn, DN_THREADS, smem, st>>>(d, gs, rpb); break;
+        case 2: k_mxs_down<2, HALVES, TURN><<<dn, DN_THREADS, smem, st>>>(d, gs, rpb); break;
+        case 4: k_mxs_down<4, HALVES, TURN><<<dn, DN_THREADS, smem, st>>>(d, gs, rpb); break;
+        default: k_mxs_down<8, HALVES, TURN><<<dn, DN_THREADS, smem, st>>>(d, gs, rpb);
     }
 }
 void experts_split(const MxExperts& gu, const MxExperts& dn, int ffs, const Job* jobs, const int* njobs, int njobs_cap, int picks,
@@ -1587,7 +1587,8 @@ void experts_split(const MxExperts& gu, const MxExperts& dn, int ffs, const Job*
     const int gs = nb <= 8 ? 8 : nb <= 16 ? 16 : 32, rpb = njobs_cap >= 24 ? 128 : njobs_cap >= 8 ? 64 : 32;
     const dim3 dn_grid(N / rpb, njobs_cap);
     const size_t smem = mxs_down_smem(std::min(T, JOB_ROWS), nb);
-    if (halves) mxs_launch<true>(g, d, gu_grid, dn_grid, njobs_cap, cap, gs, rpb, smem, st);
+    if (halves && tried(TRY_HALF_TURN)) mxs_launch<true, true>(g, d, gu_grid, dn_grid, njobs_cap, cap, gs, rpb, smem, st);
+    else if (halves) mxs_launch<true>(g, d, gu_grid, dn_grid, njobs_cap, cap, gs, rpb, smem, st);
     else mxs_launch<false>(g, d, gu_grid, dn_grid, njobs_cap, cap, gs, rpb, smem, st);
     ck("experts_split");
 }
@@ -1601,6 +1602,16 @@ void moe_combine(const float* part, int ps, const unsigned* gmask, const float* 
     ck("moe_combine");
 }
 
+template <bool TURN>
+static void shared_down(const Q8S& dn, int ffs, const int8_t* h, const float* hd, float* out, int os, int T, int gs, int rpb, bool once, dim3 blocks, size_t smem, cudaStream_t st) {
+    switch (T <= 2 ? T : T <= 4 ? 4 : T <= 6 ? 6 : 8) {
+        case 1: k_shared_down<1, TURN><<<blocks, DN_THREADS, smem, st>>>(dn.q, dn.d, ffs, h, hd, out, os, T, gs, rpb, once); break;
+        case 2: k_shared_down<2, TURN><<<blocks, DN_THREADS, smem, st>>>(dn.q, dn.d, ffs, h, hd, out, os, T, gs, rpb, once); break;
+        case 4: k_shared_down<4, TURN><<<blocks, DN_THREADS, smem, st>>>(dn.q, dn.d, ffs, h, hd, out, os, T, gs, rpb, once); break;
+        case 6: k_shared_down<6, TURN><<<blocks, DN_THREADS, smem, st>>>(dn.q, dn.d, ffs, h, hd, out, os, T, gs, rpb, once); break;
+        default: k_shared_down<8, TURN><<<blocks, DN_THREADS, smem, st>>>(dn.q, dn.d, ffs, h, hd, out, os, T, gs, rpb, once && T <= 8);
+    }
+}
 void shared_expert(const Q8S& gu, const Q8S& dn, int ffs, const void* xq, float lim, float* gu_f32, void* hq, float* out, int os, int T,
                    cudaStream_t st, bool halves, const int8_t* tq, const float* td, bool once) {
     need_rows(T, "shared_expert");
@@ -1625,13 +1636,8 @@ void shared_expert(const Q8S& gu, const Q8S& dn, int ffs, const void* xq, float 
         k_shared_h<<<(T * nb + 7) / 8, 256, 0, st>>>(gu_f32, ffs, lim, h, hd, T);
         const dim3 blocks(N / rpb, njobs);
         const size_t smem = (size_t) std::min(T, JOB_ROWS) * nb * (2 * sizeof(int4) + sizeof(float));
-        switch (T <= 2 ? T : T <= 4 ? 4 : T <= 6 ? 6 : 8) {
-            case 1: k_shared_down<1><<<blocks, DN_THREADS, smem, st>>>(dn.q, dn.d, ffs, h, hd, out, os, T, gs, rpb, once); break;
-            case 2: k_shared_down<2><<<blocks, DN_THREADS, smem, st>>>(dn.q, dn.d, ffs, h, hd, out, os, T, gs, rpb, once); break;
-            case 4: k_shared_down<4><<<blocks, DN_THREADS, smem, st>>>(dn.q, dn.d, ffs, h, hd, out, os, T, gs, rpb, once); break;
-            case 6: k_shared_down<6><<<blocks, DN_THREADS, smem, st>>>(dn.q, dn.d, ffs, h, hd, out, os, T, gs, rpb, once); break;
-            default: k_shared_down<8><<<blocks, DN_THREADS, smem, st>>>(dn.q, dn.d, ffs, h, hd, out, os, T, gs, rpb, once && T <= 8);
-        }
+        if (tried(TRY_HALF_TURN)) shared_down<true>(dn, ffs, h, hd, out, os, T, gs, rpb, once, blocks, smem, st);
+        else shared_down<false>(dn, ffs, h, hd, out, os, T, gs, rpb, once, blocks, smem, st);
         return ck("shared_expert");
     }
     ffn_launch<W_Q8>(false, a, njobs, st);
