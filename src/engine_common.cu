@@ -1338,7 +1338,6 @@ int hc_share_rows() {
     static const int rows = [] {
         const long long v = env_int("FNX_HC_SHARE", 0);
         if (v < 0 || v > MAXT) throw std::runtime_error("FNX_HC_SHARE: 0 (off) to " + std::to_string(MAXT) + " rows, got " + std::to_string(v));
-        if (v && (FNX_27B || FNX_NANO || FNX_DS41)) throw std::runtime_error("FNX_HC_SHARE: Flash-Next's engine only");
         return (int) v;
     }();
     return rows;
