@@ -132,6 +132,36 @@ through the model that many rows at a time, a layer at a time, one chunk on each
 - `FNX_DS41_BULK_BESIDE_FROM=N`: only beside a read with N rows to go or more; a shorter one has the cards to itself. In the table's last column the read takes 1.15 s
   longer, and the two streams get 0.13 s of writing more than if they had waited for it. So sharing is for long reads, beside which they would stand still for a minute.
   The same bits as without. Not measured with agents yet.
+- **`FNX_DS41_READ_LINE=2`** (off by default; needs `_BULK_BESIDE` and `_BULK_SHARED`): short reads one behind the other. A read has one stage at a time, and the other
+  four cards stand still; with six agents some read or other is waiting most of the time. So a request is answered as soon as its read has begun, the front end sends
+  the next one, and that begins on the first stage while the last is on the second. At most two are on their way, with `FNX_DS41_READ_LINE_ROWS` (2,048) tokens together: a window
+  that gets in between waits for the CPU's part in a layer of both. A larger second one waits until the first is through.
+  - It is for text of one piece, `_BULK_LEAST` to `_BULK_SHARED` tokens, with no stop to keep a state at on the way. A shorter one is read in windows, between the others' layers.
+    Everything else is read as before, once those on their way are through.
+  - `=1` only has the next request ready, which then begins when the last one is through.
+  - Whoever writes stands still for `FNX_DS41_READ_LINE_STAND_MS` (150), and then for the one thing that was begun by then: 189 ms at the longest in 2,488 windows with four and
+    six agents. Then everybody has a window between two of the reads' layers, whatever else waits, and the reads hold back until it is through. They do so too while a finished
+    read has its first word, or a prompt of under 33 tokens is read: those are windows of their own, for which whoever writes stands still as well. (At first nobody held back,
+    and the limit was 250. With six agents the longest pause in a reply went from 0.8 to 1.3 s.)
+    `FNX_BATCH_TRACE=1` has a line for each such window: when it began, how long after the last one and why, and how long it took.
+    Beside a single read of `_BULK_BESIDE_FROM` rows or more they go on all the time, as without.
+  - A request that is let in may have a conversation copied to host memory, for room or for its lane, and its own copied back. Whoever writes has a window right before each time,
+    so they stand still for one copy at a time: 0.14 s there for 174,701 tokens and 0.10 s back for 180,603, the longest measured, and so about 0.2 s with 262,144.
+    (Without that window the three longest stands of six agents were 209, 286 and 310 ms, 180 to 223 of them such copies.)
+  - The same bits as reads one after the other, as long as no expert changes its place: none does while a read is on its way, and the CPU's part of a read does not
+    depend on who else reads. `lanes_decode line=A.bin,B.bin` compares them; on eight cards they were the same in every lane, also beside one that writes. Prompts of 2,048,
+    1,000, 500 and 200 tokens took 2.9 s there with their first words, the reads alone one after another 3.6 s.
+  - `_READ_LINE_IN_TURN=60`, for measuring: on for a minute and off for a minute, over and over, and the log says when (`sfnx: 1234.567 s: prompts go in line from here on`). Two loads of
+    one server differ by a few percent, more than some of the limits it is judged by.
+  - The answer comes too early for the read's time: `DONE` says 0 ms, and `BDONE` has the milliseconds as one word more.
+  - Where the K/V pool has no page left for the only one who writes, they wait until something has moved, a read's end at the latest. A stream that was paused for want of pages
+    comes back once no read is on its way, and until then no other request joins those that are. A request is refused for want of pages only where nobody writes or is being read.
+  - A request has its lane chosen once, and is read there. How (in line, in windows, or with the stages to itself) is decided when its pages are there, and done at once.
+  - Where conversations are copied for a prompt, the lane's own to host memory or another one back from there, whoever writes has a window right before, and then none until both copies are done:
+    0.22 s with the longest conversations measured (155,000 tokens out, 181,000 in), 0.32 s at the worst of 205 times, about 0.35 s with two full contexts. With a window between them a prompt held pages
+    for a conversation that was not there yet, and a writer who needed one had the prompt's lane emptied for it.
+  - A stop that comes before a stage has begun the prompt is heard: nothing is read. The stage asks as it is about to begin it, and the request leaves the line. A stop
+    behind that is too late for the read, as nothing stops a chunk: it ends, the request ends with it, cancelled, and its lane keeps the tokens.
 - **Tried and dropped: a read with streams of its own on the cards** (#57, closed; the code is on the branch `ds41/read-track-20261223`). With `_BULK_BESIDE` the read's kernels stand in the
   windows' stream, behind each whole pass. On streams of their own they would compute while a window waits for the CPU, was the idea. But on eight cards a stage waits for it only 2 to 9% of the
   time; mostly both want the cards, and there they slow each other down more than taking turns would: a window beside the read takes twice as long as alone.

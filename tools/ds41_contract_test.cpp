@@ -1490,9 +1490,10 @@ void errand() {
     try { thread.start([] {}); } catch (const std::logic_error&) { threw = true; }
     thread.join(), thread.join();
     expect(threw && done == 1, "the job after a failure, and one job at a time");
+    HoldBack back;
     try {
-        thread.start([&] { std::this_thread::sleep_for(std::chrono::milliseconds(3)); done = 10; });
-        ErrandJoined joined{thread};
+        CpuPart part(&thread, back);
+        part.start([&] { std::this_thread::sleep_for(std::chrono::milliseconds(3)); done = 10; });
         throw 1;
     } catch (int) {}
     expect(done == 10, "joined on the way out of a scope that failed");
@@ -3010,6 +3011,14 @@ void test_faulted_engine() {
     const std::set<std::string> want = {"verify", "step", "verify_rows", "stage_launch", "stage_pieces", "draft_rows"};
     ++checks;
     if (seen != want) { std::string s; for (const auto& n : seen) s += " " + n; failed("the functions that launch are others than this test knows:" + s); }
+    // and no read leaves its tokens in a lane then, be it a long one or a prompt in line
+    std::ifstream in(std::string(FNX_DIR) + "/src/ds41_bulk_lane.hpp");
+    const std::string lanes{std::istreambuf_iterator<char>(in), {}};
+    int ends = 0;
+    for (size_t keeps = 0; (keeps = lanes.find("history_.insert(", keeps + 1)) != std::string::npos; ++ends, ++checks)
+        if (const size_t asks = lanes.rfind("fault_check();", keeps); asks == std::string::npos || asks < lanes.rfind(" Engine::", keeps)) failed("a read keeps its tokens without asking fault_check first");
+    ++checks;
+    if (ends != 2) failed("reads come to their end in " + std::to_string(ends) + " places, not in two");
 }
 // what a run that scores a text is asked for: whole numbers or nothing ("wide" as atoi reads it, 0, is every width by turns)
 void test_score_args() {

@@ -43,7 +43,10 @@ class DoneLine(unittest.TestCase):
     def test_bdone(self):
         self.assertEqual(BatchDone.parse("BDONE 2 17 length 412.5 9 14 5"),
                          BatchDone(slot=2, produced=17, finish="length", ms=412.5, drafts_accepted=9, drafts_offered=14, rounds=5))
-        for line, what in (("BDONE 2 17 length 1.0", "not 7"), ("BDONE 2 17 length 1.0 0 0 1 x", "not 7"),
+        # one that was answered as its read began has the read's time here
+        self.assertEqual(BatchDone.parse("BDONE 2 17 length 412.5 9 14 5 480.5").read_ms, 480.5)
+        for line, what in (("BDONE 2 17 length 1.0", "not 7"), ("BDONE 2 17 length 1.0 0 0 1 x", "read_ms="),
+                           ("BDONE 2 17 length 1.0 0 0 1 480.5 1", "not 7"),
                            ("BDONE x 17 length 1.0 0 0 1", "slot="), ("BDONE 2 -1 length 1.0 0 0 1", "produced="),
                            ("BDONE 2 17 0 1.0 0 0 1", "finish="), ("BDONE 2 17 stop inf 0 0 1", "ms="),
                            ("BDONE 2 17 stop 1.0 -1 0 1", "drafts_accepted="), ("BDONE 2 17 stop 1.0 0 0 x", "rounds=")):
@@ -70,6 +73,15 @@ class DoneLine(unittest.TestCase):
         with self.assertRaises(EngineDied):
             StrataEngine._parse_bdone(e, "BDONE 0 1 error 1.0 0 0 1")
         self.assertEqual(StrataEngine._parse_bdone(e, "BDONE 0 1 stop 1.0 0 0 1").produced, 1)
+
+    def test_a_read_whose_done_went_out_as_it_began(self):
+        """Its DONE says 0 ms, and the BDONE how long it took. Any other BDONE leaves the read's time alone."""
+        for last, line, ms in (({"prompt_ms": 0.0}, "BDONE 0 9 stop 80.0 0 0 5 231.5", 231.5),
+                               ({"prompt_ms": 40.0}, "BDONE 0 9 stop 80.0 0 0 5", 40.0), ({}, "BDONE 0 9 stop 80.0 0 0 5", None)):
+            with self.subTest(line=line, last=last):
+                e = SimpleNamespace(last=last)
+                StrataEngine._apply_bdone(e, BatchDone.parse(line))
+                self.assertEqual((e.last.get("prompt_ms"), e.last["decode_ms"]), (ms, 80.0))
 
 
 if __name__ == "__main__":
