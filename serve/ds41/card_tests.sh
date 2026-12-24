@@ -1,5 +1,5 @@
 # Every test program that needs a card, each on cards of its own: CI has none and can only compile them. To be run before a merge into main, once for each model's
-# build that the change reaches. DeepSeek's on eight cards take about 3 minutes; no model but the drafter's is loaded.
+# build that the change reaches. DeepSeek's on eight cards take about a minute; no model but the drafter's is loaded (from DS41_MODELS, or else /mnt/qwen-test/maya-models-2026-12-15).
 #
 #   make -j18 ARCH=70 FNX_MODEL=ds41 FNX_NCARD=8 card-tests        # or fnx, nano, 27b, 35b, each with its own card count
 #   serve/ds41/hold.sh cards BUILD 900 BUILD/serve/ds41/card_tests.sh
@@ -37,6 +37,9 @@ if (( n >= 4 )) && has ring-a bin/ds41_ring_test; then   # each way of summing: 
     wait
 fi
 if (( n >= 5 )) && has draft bin/ds41_dspark_test; then t draft "${C[0]},${C[4]}" bin/ds41_dspark_test --placement 0 1; fi   # the drafter on another card than the head
+# ... and with its real weights, 9.4 GB of them (without --no-model): among the rest a draft recorded for some lanes and replayed for others, each with its own words. Without the
+# model's files it fails, and is not left out.
+if has weights bin/ds41_dspark_test; then t weights "${C[0]}" bin/ds41_dspark_test; fi
 cards=${NCARD:-$((n < 4 ? n : 4))}     # of the build: these want exactly so many
 some qsa 1 bin/qsa_split_test
 some sums "$cards" bin/sum_direct_test
