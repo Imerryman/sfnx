@@ -169,12 +169,19 @@ void BatchDecoder::prepare(const std::vector<BatchLane*>& lanes, const std::vect
     }
 }
 
+// Whether settle_rows will ask for the candidates of these lanes' rows, and with no penalties.
+static bool plain_sampling(const std::vector<BatchLane*>& lanes) {
+    const auto draws = [](const BatchLane* L) { return L->s.temperature > 0.f; };
+    return std::any_of(lanes.begin(), lanes.end(), draws) && std::none_of(lanes.begin(), lanes.end(), [](const BatchLane* L) { return penalizes(L->s); });
+}
+
 std::vector<BatchDecoder::Emitted> BatchDecoder::window(const std::vector<BatchLane*>& lanes, const std::vector<int>& limit,
                                                         const std::function<void(int, int)>& emit) {
     Pending p;
     p.t0 = std::chrono::steady_clock::now();
     prepare(lanes, &limit, p);
     const int T = (int) p.rows.size();
+    e_.want_top(plain_sampling(lanes));
     const auto tv = std::chrono::steady_clock::now();
     const std::vector<int> o = e_.verify_rows(p.ids, p.counts, p.rows);
     last_verify_ms = ms_since(tv);
@@ -188,6 +195,7 @@ BatchDecoder::Pending BatchDecoder::launch(const std::vector<BatchLane*>& lanes,
     Pending p;
     p.t0 = std::chrono::steady_clock::now();
     prepare(lanes, remaining.empty() ? nullptr : &remaining, p);
+    e_.want_top(plain_sampling(lanes));
     p.t = e_.launch_rows(p.ids, p.counts, p.rows);
     return p;
 }

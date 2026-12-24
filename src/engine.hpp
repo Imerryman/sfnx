@@ -139,6 +139,12 @@ public:
               bool cands = false);
     // ds41 WP11b: one block pass for several conversations; deterministic proposals.
     std::vector<BlockDraft> draft_block(const std::vector<int>& lanes, const std::vector<int>& anchors);
+    // Whether whoever launches the next window will ask top_tokens for all of its rows, without penalties: FNX_DS41_TOP_BEHIND=1 has them fetched behind it then.
+#if FNX_DS41
+    void want_top(bool yes) { want_top_ = yes && top_behind_; }
+#else
+    void want_top(bool) {}
+#endif
     // What such a draft starts from: each lane's last position and the token behind it, for lanes that have one and hold all of their prompt.
     std::vector<BlockRequest> block_requests(const std::vector<int>& lanes, const std::vector<int>& anchors) const {
         if (lanes.empty() || lanes.size() != anchors.size()) throw std::runtime_error("draft_block: lanes and anchors differ");
@@ -521,6 +527,8 @@ private:
         unsigned* err = nullptr;
         float* par = nullptr;   // per row: repeat, freq, present
     } tk_;
+    void top_buffers();          // the sampler's, on every card and here
+    std::vector<std::vector<std::pair<float, int>>> top_merged(int T, const float* v, const int* i, const unsigned* err) const;   // from [NCARD][MAXT][TOPK_N]
     // a window's rows r .. r + k - 1 in its page-locked inputs (h_.R0, and what else the model reads), for positions
     // p0 .. p0 + k - 1 (tok_at: the token at a position); batched: the caller's name when the rows are a batched
     // window's (null for one lane's), which a model refuses rows in by that name. rows_upload: a window's T rows to b
@@ -599,6 +607,7 @@ private:
         std::chrono::steady_clock::time_point verify_submitted;
         double verify_submit_us = 0;
         bool new_table = false;                // its graph's table of rows and lanes holds another split (graphs_by_rows)
+        bool top = false;                      // its rows' best words come behind it (FNX_DS41_TOP_BEHIND)
 #endif
     };
     struct SlotHost {                          // a slot's page-locked inputs and results
@@ -611,6 +620,9 @@ private:
 #if FNX_DS41
         const int** tables = nullptr;          // by card: the rows' lanes, on their way to a graph's table
         int* at = nullptr;                     // [2 * MAXT] the lanes' positions and tags, [MAXT] the rows' positions
+        float* top_v = nullptr;                // [NCARD][MAXT][TOPK_N] FNX_DS41_TOP_BEHIND: as TopHost's v, i, err
+        int* top_i = nullptr;
+        unsigned* top_err = nullptr;
 #endif
         int* ctl = nullptr;                    // [2]
         int* seq = nullptr;                    // its hand-off number
@@ -638,7 +650,9 @@ private:
     void fault_check() const { if (!fault_.empty()) throw std::runtime_error(fault_); }
     void window_errors(unsigned err, const char* what, const StageWin* w = nullptr);   // the cards' error words behind a window, before anything of it is taken: throws, and from then on fault_check does
     bool graphs_by_rows_ = false, fetch_ = false, next_first_ = false;
-    bool next_behind_ = false;   // (ds41_behind.hpp)
+    bool next_behind_ = false, top_behind_ = false;   // (ds41_behind.hpp)
+    bool want_top_ = false;                    // of the next window launched
+    int top_rows_ = 0;                         // the window finished last brought its rows' best words: so many rows, until its commit
     std::vector<int> rows_key(int slot) const;   // of the graph for a row count in a slot, recorded ahead or when it first comes up (FNX_DS41_GRAPH_BY_ROWS)
     struct LaneCopy;
     std::vector<LaneCopy> lane_copy(size_t rows) const;

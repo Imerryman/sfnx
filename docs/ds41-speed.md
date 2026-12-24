@@ -326,6 +326,8 @@ five seconds in the server's log.
   The same tokens. No gain on six cards, whose first stage is the one that is full; it is for a second stage with the drafter and as much to do.
 - **`FNX_DS41_NEXT_BEHIND=1`**: the other group's window goes on to the second stage right behind this one's draft, before the host has the draft's words. Needs `FNX_DS41_NEXT_FIRST=1`
   and `FNX_DS41_DRAFT_CARDS=1`. The same tokens. Off by default.
+- **`FNX_DS41_TOP_BEHIND=1`**: where a window's streams draw their words at a temperature and without penalties, each row's 64 best words are looked for behind the window and come with
+  its results. Without it the host asks for them once it has seen the window's end, and the copies stand behind an expert on its way to that card. The same candidates. Off by default.
 - **`FNX_DS41_FETCH=1`**: what a window and a draft get from the host is fetched by a kernel. A card takes copies from the host through one engine
   in their order, so those few hundred KB waited behind an expert on its way. 0 to 1%.
 - **`FNX_DS41_DRAFT_FAST=2`**: a draft beside a window no longer walks its boundaries through one block, which makes it 9.5 ms and not 4.9. 6% for two streams

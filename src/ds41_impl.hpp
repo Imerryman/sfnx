@@ -131,6 +131,7 @@ struct CardBuf {
     std::vector<float*> S=std::vector<float*>(NL),chist=std::vector<float*>(NL),snap=std::vector<float*>(NL),hsnap=std::vector<float*>(NL);
     float *head_logits=nullptr,*best_v=nullptr;int* best_i=nullptr;unsigned long long* am_keys=nullptr;
     int *tk_pen_tok=nullptr,*tk_pen_cnt=nullptr,*tk_pen_n=nullptr,*tk_i=nullptr;
+    int* tk_none=nullptr;float* tk_none_par=nullptr;   // [MAXT] zeros and [MAXT][3] neutral parameters: no penalties, written once (FNX_DS41_TOP_BEHIND)
     float *tk_v=nullptr,*tk_par=nullptr;unsigned* tk_err=nullptr;
     char* stage[2]={};cudaEvent_t stage_ev[2]={};
     CopyJob *commit_jobs=nullptr,*rows_commit_jobs=nullptr;

@@ -144,6 +144,7 @@ void Engine::stages_init() {
         h.ple = halloc<float>((size_t) capacity * 2 * 6144); // ds41 WP9d
         h.tables = halloc<const int*>((size_t) NCARD * LANE_ROW_COLS * MAXT);
         h.at = halloc<int>((size_t) 3 * MAXT);
+        if (top_behind_) h.top_v = halloc<float>((size_t) NCARD * MAXT * TOPK_N), h.top_i = halloc<int>((size_t) NCARD * MAXT * TOPK_N), h.top_err = halloc<unsigned>(NCARD);
 #else
         h.ple = halloc<float>((size_t) MAXT * N);
 #endif
@@ -591,6 +592,10 @@ Engine::StageWin& Engine::stage_launch(StageKind kind, const std::vector<int>& l
     stage_inputs(slot);   // the model's embed_into writes the rows here; stage 0's part uploads them
     StageWin w;
     w.kind = kind, w.slot = slot, w.lanes = lanes, w.counts = counts, w.tokens = tokens, w.t0 = t0;
+#if FNX_DS41
+    w.top = kind == SW_ROWS && want_top_, want_top_ = false;
+    if (w.top) top_buffers();
+#endif
     if (kind == SW_VERIFY) {
 #if FNX_DS41
         const int begin = base + (previous ? T : 0);
@@ -968,6 +973,15 @@ void Engine::stage_results(const StageWin& w, int c) {
         ck(cudaMemcpyAsync(H.bi + (size_t) c * H.pitch, b.best_i, (size_t) T * 4, cudaMemcpyDeviceToHost, b.st), "best i");
     }
 #if FNX_DS41
+    if (w.top && card_head(c)) {   // each row's best words, as top_tokens without penalties; the slot's logits are b's now
+        const CardW& cw = m_.cards[c];
+        ck(cudaMemsetAsync(b.tk_err, 0, 4, b.st), "top err");
+        fnx::top_tokens(b.head_logits, cw.v1 - cw.v0, T, cw.v0, b.tk_none, b.tk_none, b.tk_none, 1, b.tk_none_par, b.tk_v, b.tk_i, b.tk_err, b.st);
+        const size_t at = (size_t) c * MAXT * TOPK_N, bytes = (size_t) T * TOPK_N * 4;
+        ck(cudaMemcpyAsync(H.top_v + at, b.tk_v, bytes, cudaMemcpyDeviceToHost, b.st), "top v");
+        ck(cudaMemcpyAsync(H.top_i + at, b.tk_i, bytes, cudaMemcpyDeviceToHost, b.st), "top i");
+        ck(cudaMemcpyAsync(H.top_err + c, b.tk_err, 4, cudaMemcpyDeviceToHost, b.st), "top err");
+    }
     ds41::adapt_heat(b, w.slot);
 #endif
     ck(cudaMemcpyAsync(H.err + c, err_word(b), 4, cudaMemcpyDeviceToHost, b.st), "window err");
@@ -1065,6 +1079,9 @@ std::vector<int> Engine::stage_finish(StageWin& w) {
     sched_->finished(w.id);
     w.finished = true;
     out_slot_ = w.slot;
+#if FNX_DS41
+    top_rows_ = w.top ? (int) w.tokens.size() : 0;
+#endif
     stage_select(w.slot);
     if (w.late_err) {   // the host's n-gram rows failed after the launch: that failure, with what the cards said besides
         const std::exception_ptr le = w.late_err;
@@ -1190,6 +1207,7 @@ void Engine::stage_commit(StageWin& w, const std::vector<int>& keep) {
     bool cut = false;
     for (int i = 0; i < nl; ++i) cut = cut || keep[(size_t) i] < w.counts[(size_t) i];
 #if FNX_DS41
+    top_rows_ = 0;   // (its slot may be another window's soon)
     cut = cut && !next_behind_;   // (no block of this model has a state or a history to take back: hist_jobs and state_floats are 0, so nothing below would be copied)
 #endif
     if (cut) {
