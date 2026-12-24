@@ -611,7 +611,7 @@ struct Server {
 #else
             line_most = e.line_most();
 #endif
-            line_rule.stand_ms = e.read_line().stand_ms;
+            line_rule.stand_ms = e.read_line().stand_ms, through_keeps_turn = true;
             in.hear([this] { e.line_poke(); });
             std::fprintf(stderr, "sfnx: prompts of up to %d tokens in line for the stages, the next one ready when the last is through%s; whoever writes stands still for %d ms at most\n",
                          line_most, e.read_line().together() ? (", or beside it up to " + std::to_string(e.read_line().together()) + " tokens of both").c_str() : "", e.read_line().stand_ms);
@@ -970,8 +970,9 @@ struct Server {
 
     // A read that is asked to give way does so at the end of a piece, as long as more is left than its first window takes in. One that is through keeps its turn: all it
     // still waits for is its own first token. With pieces of 2,048 rows the only end that a read of 1,024 to 2,047 tokens has is its last one: with six agents on eight
-    // V100s 10 of 15 such reads gave way there and stood in line again for one token (7.5 s to the first word in the mean, the others 3.0). Qwen's and Nano's do as before
-    bool through_keeps_turn = FNX_DS41;
+    // V100s 10 of 15 such reads gave way there and stood in line again for one token (7.5 s to the first word in the mean, the others 3.0). Qwen's and Nano's do as before,
+    // and so does DeepSeek's without FNX_DS41_READ_LINE: by itself it shortened nobody's wait (#65: 19 in 20 first words 5.4 -> 6.5 s), prompts in line need it
+    bool through_keeps_turn = false;
     bool yields_now(int slot, long seq, int done, int total) {
         if (through_keeps_turn && total - done <= fnx::MAXT) return false;
         return slot >= 0 ? in.yielded(slot, seq) : solo_yield_to(seq) >= 0;

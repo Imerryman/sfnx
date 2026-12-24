@@ -75,7 +75,7 @@ end as before, for whoever comes during its rest would wait for all of that. Rep
 from production, 5 seconds bring reads of 2,048 to 20,000 tokens from 12.9 to 11.8 s in the mean and 19 in 20 of them from 33 to 26 s; the short ones wait 0.1 s longer.
 With two or three agents it changes nothing.
 
-A DeepSeek read that has only its last few tokens to go keeps its turn, whatever the settings say: all it still waits for is its first token.
+With `FNX_DS41_READ_LINE` a DeepSeek read that has only its last few tokens to go keeps its turn, whatever the settings here say: all it still waits for is its first token.
 
 A read that gave way leaves its part in its lane, and nobody else's prompt is read there until it is back, or has gone. Only when the K/V pool runs short is such a
 lane parked like any idle one: the part then comes back from the conversation cache. With the cache off (`--conversation-cache-mib 0`) the read begins anew.

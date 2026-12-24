@@ -204,6 +204,7 @@ int main() {
             const auto& dec=*f.server->dec;
             check(!f.server->slots[2].decoding && dec.read_rows==std::vector<int>({12,13,14}) && dec.read_at==0 && dec.read_next==17 && dec.read_lane==f.server->slots[2].lane,
                   "a one-token reply's prompt tail never reached the draft layer"); }
+        check(!Fixture().server->through_keeps_turn && InLine().s.through_keeps_turn,"a read that is through keeps its turn with prompts in line, and only then");
         for(bool keeps:{false,true}) {   // a read that is asked to give way: in its middle it does. Once it is through it keeps its turn where the model says so; a BSTOP ends it all the same
             Fixture f; f.server->through_keeps_turn=keeps; f.input.yield_upto[2]=3;
             const auto ends=[&](int done) { try { f.server->progress(2,3)(done,1200); } catch(const Interrupted& it) { check(it.read==done,"where the read ended"); return true; } f.idle(); return false; };
