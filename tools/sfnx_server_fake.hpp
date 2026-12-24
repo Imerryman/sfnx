@@ -71,7 +71,9 @@ struct Engine {
     const std::vector<int>& lane_history(int i) { idle("lane_history"); return histories.at(i); }
     int lane_pos(int i) const { return histories.at(i).size(); }
     int lane_pages(int i) const { return pages.at(i); }
-    int free_pages() { queried_pending.push_back(tickets.size()); if(queried_pending.size()>200000) throw std::runtime_error("the server asks for pages for ever"); return available; }
+    std::function<void()> counting, refusing;   // called where the server counts the free pages, and before a prompt is refused for want of them
+    bool refuses(int lane,size_t tokens) { if(!fits(lane,tokens) && refusing) refusing(); return !fits(lane,tokens); }
+    int free_pages() { if(counting) counting(); queried_pending.push_back(tickets.size()); if(queried_pending.size()>200000) throw std::runtime_error("the server asks for pages for ever"); return available; }
     std::vector<int> arena_lent() const { return {lent ? 1 : 0}; }
     void arena_reclaim() { idle("arena_reclaim"); ++reclaims; }
     void warm_graphs() { idle("warm"); }
@@ -133,7 +135,7 @@ struct Session {
     std::vector<int> prompt; int held=0;   // held: the tail a read leaves to the first window (FNX_READ_TAIL)
     std::vector<int> unread() const { return std::vector<int>(prompt.end()-1-held,prompt.end()); }
     void read(const std::vector<int>& ids,GenStats& st,const std::function<void(int,int)>& progress,const ReadHints&) {
-        prompt=ids; e.idle("read-start"); e.ran(); if(!e.fits(id,ids.size())) throw Refused("no pages"); e.take(id,ids.size());
+        prompt=ids; e.idle("read-start"); e.ran(); if(e.refuses(id,ids.size())) throw Refused("no pages"); e.take(id,ids.size());
         if(e.telling || e.paged) e.histories[id].assign(ids.begin(),ids.end()-1);
         if(progress && e.paged) progress(ids.size()/2,ids.size());
         if(progress) progress(ids.size(),ids.size()); e.idle("read-checkpoint"); st.prompt_tokens=ids.size();
@@ -143,11 +145,11 @@ struct Session {
     long line_begin(const std::vector<int>& ids,GenStats& st,const ReadHints& hints,int most) {
         e.idle("line-begin"); if(line) throw std::logic_error("two prompts in one lane");
         if(e.look_ms) std::this_thread::sleep_for(std::chrono::duration<double,std::milli>(e.look_ms));
-        if(std::exchange(e.restores,false)) { if(hints.before_copy) hints.before_copy(); e.idle("restore"); if(e.copying) e.copying(); }
+        if(std::exchange(e.restores,false)) { if(hints.before_copy) { hints.before_copy(); if(e.paged) hints.before_copy(); } e.idle("restore"); if(e.copying) e.copying(); }
         if(e.paged) { auto& h=e.histories[id]; size_t k=0; while(k<h.size() && k+1<ids.size() && h[k]==ids[k]) ++k; h.resize(k); }   // (it goes on from what the two share)
         e.current=id; st.prompt_tokens=ids.size(); st.reused=std::min(e.histories[id].size(),ids.size()-1);
         const size_t n=ids.size()-1-size_t(st.reused); if(n>size_t(most)) return ALONE; if(n<33) return IN_WINDOWS;
-        if(refused || !e.fits(id,ids.size())) throw Refused("no pages");
+        if(refused || e.refuses(id,ids.size())) throw Refused("no pages");
         e.take(id,ids.size()); prompt=ids; line=++e.posted; e.in_line[line].lane=id; e.in_line[line].tokens=n; return line;
     }
     void line_end(GenStats& st) { e.idle("line-end"); if(!e.in_line.at(line).through) throw std::logic_error("booked before it is through"); e.in_line.erase(line); line=0; e.current=id; e.histories[id].assign(prompt.begin(),prompt.end()-1); st.prompt_ms=5; }

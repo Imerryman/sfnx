@@ -24,10 +24,18 @@ from front.server import (PARALLEL_MAX, ByteTokenizer, ConvCacheLog, Service, St
 # The fake engine: one token every STEP seconds per active slot (a "window" serves every active slot at once);
 # GEN (solo) streams T lines; BGEN reads the prompt (one T line, DONE), answers BADM and continues in the slot. With --joined the
 # admission brings no token: the first one comes with the slot's others (FNX_DS41_DRAFT_FIRST). With --early the answer comes as the
-# read begins and its first token when it is through, two of them on their way at most (FNX_DS41_READ_LINE).
+# read begins and its first token when it is through, two of them on their way at most (FNX_DS41_READ_LINE). With --numbers every line about
+# a request ends with the number it was sent with (INFO numbers=1), as tools/sfnx.cpp has it: a slot's lines by the slot, the others by the request being looked at.
 # Every reply is the bytes of "ok, done." then <|im_end|> (ByteTokenizer: 257).
-FAKE_BATCH = r'''import queue, sys, threading, time
+FAKE_BATCH = r'''import queue, re, sys, threading, time
 args = sys.argv[1:]
+numbers, looked_at, in_slot = "--numbers" in args, 0, {}
+if numbers:
+    plain = print
+    def print(text, file=None, flush=False):
+        kind = text.split(" ", 1)[0]
+        n = 0 if file else in_slot.get(int(text.split()[1]), 0) if kind in ("BT", "BDONE") else looked_at if kind in ("PP", "T", "DONE", "BADM", "YIELDED", "RESUME", "ERR") else 0
+        plain(text + (f" #{n}" if n else ""), file=file, flush=flush)
 slots = int(args[args.index("--batch") + 1]) if "--batch" in args else 0
 fit = int(args[args.index("--fit") + 1]) if "--fit" in args else slots
 fail = "--fail-window" in args          # #997: the first window over two slots fails
@@ -49,7 +57,7 @@ def reader():
 threading.Thread(target=reader, daemon=True).start()
 print("INFO engine=0.1.39" + (f" batch_slots={fit}" if fit >= 2 else "") +
       (" slot_cache=1" if "--slotcache" in args else "") + (" solo=0" if "--nosolo" in args else "") +
-      (" conversation_cache_mib=1024" if "--convcache" in args else ""), flush=True)
+      (" conversation_cache_mib=1024" if "--convcache" in args else "") + (" numbers=1" if numbers else ""), flush=True)
 print("READY 4096 stop", flush=True)
 LONG = list(b"LONGREPLY")
 def continued(ids):        # (the whole reply, how much of it the prompt already ends with: a request continued)
@@ -142,6 +150,10 @@ while True:
         f = line.split()
         number += 1
         slot = int(f[1]) if f[0] == "BGEN" else None
+        if numbers:
+            looked_at = int(re.search(" number=([0-9]+) ", line)[1])
+            if slot is not None and slot not in active:
+                in_slot[slot] = looked_at
         max_new = int(f[2] if f[0] == "BGEN" else f[1])
         ids = f[-1].split(",")
         if bytes(int(x) & 255 for x in ids).find(b"REFUSEME") >= 0:   # #1059: refused up front, then idle (no DONE)

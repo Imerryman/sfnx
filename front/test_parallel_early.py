@@ -70,5 +70,19 @@ class AnsweredEarly(FakeEngineCase):
         self.assertEqual(self.svc.live_reqs, {})
 
 
+class AnsweredEarlyByNumber(AnsweredEarly):
+    """The same with every line about a request ending with its number (INFO numbers=1). Two requests are on their way at once, and the front end takes
+    a line only for the one whose number it has: an answer, a word or an end with the other's would end the engine."""
+    def start(self, slots, more=(), **how):
+        return super().start(slots, more=(*more, "--numbers"), **how)
+
+    def test_the_engine_was_spoken_to_with_numbers(self):
+        self.start(4, more=("--nosolo", "--early", "--pace", "0.03"))
+        engine = self.svc.engine
+        self.assertTrue(engine.run.numbers)
+        self.go([f"{self.TEXT}{k}" for k in ("one", "two", "three")])
+        self.assertIsNone(engine.run.why)      # (nothing ended it)
+
+
 if __name__ == "__main__":
     unittest.main()
