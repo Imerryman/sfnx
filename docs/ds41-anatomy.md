@@ -331,7 +331,7 @@ None of the items changes what the model computes, but two of them, 2 and 3, add
 | 4 | Three launches a layer less | 0.3 to 0.4 ms (d) | +0.7 to 1% (d) | bit-identical | 3 to 4 days (g) | low |
 | 5 | The seed goes behind the head | 0.20 to 0.26 ms (m, as delay, older lab build) | about +0.5% (d) | bit-identical | 1 day (g) | low |
 | 6 | Shared boundaries in layers 37-39 and at the Engram layers | 0.2 to 0.4 ms, windows of 1 or 2 rows only (d) | +0.2 to 0.5% (d) | bit-identical | 3 days (g) | low |
-| 7 | Long prompts: six upload buffers and not three | nothing in a window | about 0; first word of a new 133,000-token conversation 48 → 43 to 44 s (r) | bit-identical | one constant, being built | low |
+| 7 | Long prompts: six upload buffers and not three | nothing in a window | about 0; a first read of 111,553 tokens 43.6 → 40.3 s (m) | bit-identical | built, #73 | **passed on the cards** |
 
 ### 1. The drafter scores a short word list
 
@@ -385,12 +385,21 @@ None of the items changes what the model computes, but two of them, 2 and 3, add
 
 ### 7. Long prompts
 
-*Corrected on 2026-12-24 with the prompt reader's own replay. The first version applied six cards' shares to eight and promised 33 to 40 s.*
+*Corrected on 2026-12-24 with the prompt reader's own replay, and measured on the cards the same day. The first version applied six cards' shares to eight and promised 33 to 40 s.*
 
 - **The brake is three buffers for experts on their way to a card** (`RAW` in `src/ds41_bulk.cu`, four experts each). A layer of a 4,000-token chunk copies about 29 experts. From the fourth group on a copy waits until the card has computed its resident
   experts. Six buffers make a long read 8 to 10% shorter (r), with the same launches in the same order and no more card memory. Then the CPU is the next limit: were it a fifth slower than assumed, 3 to 7% would be left (r).
 - **How good the replay is:** 1.45 s a chunk on eight cards against 1.52 measured. On six cards it gives the measured effect of longer chunks exactly, 17.8% less time a row from 1,940 to 3,396 rows.
-- **Kill test:** the 111,553-token first read of the agent benchmark, alone, in 41.4 s or less, with the same replies. Today it takes 43.5 to 43.8 s (m, five runs).
+- **Kill test, passed:** the 111,553-token first read of the agent benchmark, alone, in 41.4 s or less, with the same replies. With three buffers it took 43.5 to 43.8 s (m, five runs). Measured with six by the prompt reader's author (#73), one run each way:
+
+  | | Three buffers | Six | |
+  |---|---:|---:|---:|
+  | first conversation, 111,553 tokens read | 43.62 s | 40.28 s | -7.7% |
+  | second conversation, 112,513 tokens read | 43.08 s | 38.92 s | -9.7% |
+  | first word at the client, first / second | 54.6 / 44.8 s | 50.9 / 40.6 s | |
+  | the writers' longest pause | 0.58 s | 0.55 s | |
+
+  Both replies are the same word for word, and no expert lost its place on the cards. The replay was slightly too kind. Reads under about 2,000 tokens gain nothing.
 - **Several chunks a layer:** up to layer 20 a chunk needs from the one before it only what that left in the same layer. So several can go through a layer one after another, and an expert copied for the first is still there for the last. Four at a time bring 8 to 10%
   with three buffers and about 17% with twelve (r), some 8 points more than six buffers alone. That takes about 0.7 GB more on each card (d) and 1 to 2 weeks (g).
 - **`FNX_DS41_BULK_ROWS=8192` isn't worth a test:** 4 to 5% (r), for 470 MiB a card taken from the resident experts (d).
@@ -414,7 +423,7 @@ None of the items changes what the model computes, but two of them, 2 and 3, add
 
 ### Order
 
-5 and 1 first: a day and three days, no risk for the text. 7 is one constant and already being built. Then 4 and 6. 3 needs a trace of agents' windows. 2 is the largest and the least certain; its test comes before any building.
+5 and 1 first: a day and three days, no risk for the text. 7 is built and has passed (#73). Then 4 and 6. 3 needs a trace of agents' windows. 2 is the largest and the least certain; its test comes before any building.
 
 ## Part 4: how it behaves on real text
 
