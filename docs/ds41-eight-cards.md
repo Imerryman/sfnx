@@ -194,6 +194,19 @@ The CPU is asked for 17 to 27% fewer experts a window from the start (both stage
 Served (`arm 256`, two and three agents, one load against two with today's file): turns an hour level (two agents +1% by windows and -2% by tokens, three +1% and 0%); 147 of 147 tool calls right, 91 of 91 files asked for exist, 304 of 307 names in the replies stand in the
 conversation; the first stage waits for the CPU 9% of the time instead of 12 to 16, the pool is busy 30 to 34% instead of 37 to 44; a new conversation of 133,000 tokens is read 2 to 4% faster.
 
+## Settings and builds held against each other in the night of 24 December
+
+Thresholds were written down before each run (the referee's sheet of the count "Opus against Astra"). Labs compare on one load or against loads that agree within 0.6%; served loads of one profile differ by up to 4%.
+
+| What | Lab or run | Result | |
+|---|---|---|---|
+| `FNX_DS41_ADAPT_LEAD=5`: an expert moves in only when it is clearly hotter (served: 1) | `placement8.sh`, own2, against two own2 loads | a window -0.86 ms (-4.0%) on the mean of four kinds of text, shorter in all eight cases; moves 9.4 to 4.3 a window, cold experts +13% | passed |
+| `FNX_DS41_BULK_CPU_US=141,65,22.5,1024`: the short reads' prices up to 1,024 rows (served: 512) | `short_reads.sh`, twelve sizes, four repeats | reads of 540 to 1,024 tokens -10.3% (84 ms), 512 and 1,100 unchanged; another rounding | time passed, read gate to come |
+| `FNX_DS41_BULK_BESIDE=32` | same | -1.5% on 48 to 240 tokens (wanted 4) | not passed |
+| A read that is through keeps its turn (#65) | six agents, seven minutes an arm | no read gives way any more (21 of 298 before), but 19 in 20 first words within 6.5 s instead of 5.4; turns +1% | not passed |
+| 304 columns a job in the CPU pool; both threads of its cores | `cpu_pool_bench` | -0.1 to -0.5% (wanted 3); -3.4% on a 512-row call (wanted 5), small calls up to +2.5% | not passed |
+| `FNX_CPU_POOL_MIX=2`, not served so far | same | a 512-row call -9%; decoding and real reads to be measured | open |
+
 ## Do the CPUs sleep between two jobs?
 
 No (2026-12-24, four agents at work, three times ten seconds, `idle_states.py`). The pool's cores are awake 97 to 100% of the time; they go into C6, out of which a core comes after 133 us, 1 to 8 times a second and then stay there for
