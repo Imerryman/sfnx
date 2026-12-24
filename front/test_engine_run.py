@@ -654,22 +654,6 @@ class Requests(Scripted):
                 self.assertEqual((looked, old.kills), ([old.pid] * looks, kills))
                 self.assertEqual((new[0].sent, new[0].kills, self.engine.alive()), ([], 0, True))
 
-    def test_a_slot_is_given_back_though_its_end_mark_is_read(self):
-        """The engine is ended while a reply that has its stop token waits for its BDONE: that reads the one mark there is, as
-        the process stays in its driver."""
-        run, end = self.engine.run, min(self.engine.eos_ids)
-        self.procs[0].unkillable = True
-        self.reports()
-        self.taken(1)
-        self.script = lambda c: [*ADMITTED, "BT 0 9", f"BT 0 {end}"] if c.startswith("BGEN") else []
-        a = self.request([1] * 5, 50)
-        self.assertEqual(self.take(a, 3), [7, 9, end])
-        out = self.go(a.close)
-        self.silent_for(1000)
-        out()
-        self.assertEqual((run.why is None, run.slot_busy, run.slot_claims, run.slot_releasing), (False, [False, True], {1}, set()))
-
-
     def test_the_end_that_was_said_counts_with_another_engine_running(self):
         """A reply has its stop token, and before it leaves its engine is replaced.  Had that one said the slot's end, the request's figures are the slot's; if not, nobody waits."""
         end = min(self.engine.eos_ids)
@@ -697,6 +681,21 @@ class Requests(Scripted):
                 self.assertLess(took, 1)
                 self.untouched(self.procs[-1])
                 self.restart()
+
+    def test_a_slot_is_given_back_though_its_end_mark_is_read(self):
+        """The engine is ended while a reply that has its stop token waits for its BDONE: that reads the one mark there is, as
+        the process stays in its driver."""
+        run, end = self.engine.run, min(self.engine.eos_ids)
+        self.procs[0].unkillable = True
+        self.reports()
+        self.taken(1)
+        self.script = lambda c: [*ADMITTED, "BT 0 9", f"BT 0 {end}"] if c.startswith("BGEN") else []
+        a = self.request([1] * 5, 50)
+        self.assertEqual(self.take(a, 3), [7, 9, end])
+        out = self.go(a.close)
+        self.silent_for(1000)
+        out()
+        self.assertEqual((run.why is None, run.slot_busy, run.slot_claims, run.slot_releasing), (False, [False, True], {1}, set()))
 
 
 class Replies(Scripted):
