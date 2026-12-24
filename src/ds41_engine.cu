@@ -259,6 +259,12 @@ void layer_attention(CardBuf& b,int l,int T,const int*const* rows,bool pending,b
     }
     ds41::stage_sum(b.ring,b.bo,T,(unsigned*)(b.ctl+1),2*l,b.st);
 }
+// On the side stream, behind the layer's experts: the hint for the next layer, that nothing waits for, and an Engram layer's projection ahead of its time
+void layer_beside(CardBuf& b,int l,int T){
+    const auto& p=b.runtime->plan.model;
+    if(b.runtime->cpu_tier)ds41::pool_hint(b,l,T);
+    if(!b.engram.empty()&&T<=MAXT)ds41::engram_ahead(b.engram.data(),int(b.engram.size()),p.stages[p.cards[b.logical].stage].lo,l,T,b.st2,b.win.has(ds41::WIN_SUM_HALVES));   // (it depends on the window's tokens alone)
+}
 void layer_route(CardBuf& b,int l,int T,const ds41::Publish& pub,const LayerShare& share={}){
     const auto& p=b.runtime->plan.model;const std::string base="blk."+std::to_string(l)+".";
     if(!share.on)boundary(b,base,"ffn",true,T);
@@ -275,12 +281,14 @@ void layer_route(CardBuf& b,int l,int T,const ds41::Publish& pub,const LayerShar
     };
     // ds41 WP6b: publish before shared work can occupy the SMs; overlap the CPU with both GPU experts.
     if(pool)route_experts();
-    ck(cudaEventRecord(b.fork,b.st),"ds41 fork");ck(cudaStreamWaitEvent(b.st2,b.fork,0),"ds41 fork wait");
+    // FNX_DS41_SHARED_FIRST: on a stream of its own, whose blocks go to the next free SMs. The routed experts' first launch fills the card for as long as it takes, and what stands behind it in the queue starts
+    // when it is through: so the shared expert's three short launches, each waiting for the one before, ended a layer alone on a nearly empty card. Now they run while the card is full anyway
+    const bool first=b.win.has(ds41::WIN_SHARED_FIRST);const auto side=first?b.st3:b.st2;
+    ck(cudaEventRecord(b.fork,b.st),"ds41 fork");ck(cudaStreamWaitEvent(side,b.fork,0),"ds41 fork wait");
     // The gate view starts the loader's gate | up planes.
-    ds41::shared_expert(qweight(weight(b,base+"ffn_gate_shexp.weight")),qweight(weight(b,base+"ffn_down_shexp.weight")),b.ffs,b.xq,p.clamp_shexp[l],b.shgu,b.shhq,b.shout,N,T,b.st2,b.win.has(ds41::WIN_SUM_HALVES),
-                        b.win.has(ds41::WIN_SHARED_PLANES)?b.tq:nullptr,b.td,b.win.has(ds41::WIN_WEIGHTS_ONCE));ck(cudaEventRecord(b.join,b.st2),"ds41 shared done");
-    if(pool)ds41::pool_hint(b,l,T);   // on the side stream too, and nothing waits for it
-    if(!b.engram.empty()&&T<=MAXT)ds41::engram_ahead(b.engram.data(),int(b.engram.size()),p.stages[p.cards[b.logical].stage].lo,l,T,b.st2,b.win.has(ds41::WIN_SUM_HALVES));   // (it depends on the window's tokens alone)
+    ds41::shared_expert(qweight(weight(b,base+"ffn_gate_shexp.weight")),qweight(weight(b,base+"ffn_down_shexp.weight")),b.ffs,b.xq,p.clamp_shexp[l],b.shgu,b.shhq,b.shout,N,T,side,b.win.has(ds41::WIN_SUM_HALVES),
+                        b.win.has(ds41::WIN_SHARED_PLANES)?b.tq:nullptr,b.td,b.win.has(ds41::WIN_WEIGHTS_ONCE));ck(cudaEventRecord(b.join,side),"ds41 shared done");
+    if(!first)layer_beside(b,l,T);
     if(!pool)route_experts();
 }
 void layer_experts(CardBuf& b,int l,int T,bool combine=true){   // combine: else the sum behind it does (share_sum's `from`)
@@ -294,6 +302,7 @@ void layer_experts(CardBuf& b,int l,int T,bool combine=true){   // combine: else
     if(b.store.gu&&b.store.layers[size_t(l)])   // the same jobs: each of them has its slices in one of the two tables, or on other cards
         ds41::experts_split({nullptr,0,b.store.gu+l*NEXP},{nullptr,0,b.store.dn+l*NEXP},b.store.ffs,b.jobs,b.njobs,T*TOPK,T*TOPK,b.tq,b.td,b.topw,p.clamp_exp[l],b.store.f32,b.store.h,b.part,N,T,b.st,
                             b.win.has(ds41::WIN_SUM_HALVES),b.win.has(ds41::WIN_WEIGHTS_ONCE));
+    if(b.win.has(ds41::WIN_SHARED_FIRST)){ck(cudaEventRecord(b.behind,b.st),"ds41 experts done");ck(cudaStreamWaitEvent(b.st2,b.behind,0),"ds41 side wait");layer_beside(b,l,T);}
     ck(cudaStreamWaitEvent(b.st,b.join,0),"ds41 shared join");
     if(combine)ds41::moe_combine(b.part,N,b.gmask,b.shout,N,b.bo,N,T,b.st);
 }
@@ -351,7 +360,12 @@ void ds41_buffers(CardBuf& b,ds41::Runtime& rt,const Gguf& g,int k){
     ck(cudaSetDevice(b.dev),"ds41 device");ds41_attn::init();
     ck(cudaStreamCreateWithFlags(&b.st,cudaStreamNonBlocking),"ds41 stream");own_stream(b.st);
     ck(cudaStreamCreateWithFlags(&b.st2,cudaStreamNonBlocking),"ds41 side stream");own_stream(b.st2);
-    for(auto e:{&b.ev0,&b.ev1,&b.fork,&b.join}){ck(cudaEventCreate(e),"ds41 event");own_event(*e);}
+    if(win.has(ds41::WIN_SHARED_FIRST)){
+        int least=0,greatest=0;ck(cudaDeviceGetStreamPriorityRange(&least,&greatest),"ds41 priorities");
+        if(greatest>=0)throw std::runtime_error("FNX_DS41_SHARED_FIRST=1: this card knows no higher priority than a stream has anyway");
+        ck(cudaStreamCreateWithPriority(&b.st3,cudaStreamNonBlocking,greatest),"ds41 shared expert's stream");own_stream(b.st3);
+    }
+    for(auto e:{&b.ev0,&b.ev1,&b.fork,&b.join,&b.behind,&b.side}){ck(cudaEventCreate(e),"ds41 event");own_event(*e);}
     Bump scratch{(char*)lc.scratch,lc.memory.scratch},rings{(char*)lc.rings,lc.memory.rings},pages{(char*)lc.pages,lc.memory.pages};
     const int rows=rt.prompt_rows;
     const auto& draft = rt.plan.draft;
@@ -527,6 +541,7 @@ void ds41_layers(std::vector<CardBuf*>& cards,int T,bool batched,size_t table,co
         });pending=true;
         if(dump){each([&](CardBuf& b){ds41::hc_boundary(b.res,b.mix,{b.bo,N},{},{},nullptr,b.hc_scratch,b.err,T,p.eps,p.hc_eps,b.st,b.win.has(ds41::WIN_SMALL_CODE));});pending=false;dump(l,cards[0]->res,D);}
     }
+    each([&](CardBuf& b){if(b.win.has(ds41::WIN_SHARED_FIRST)){ck(cudaEventRecord(b.side,b.st2),"ds41 side done");ck(cudaStreamWaitEvent(b.st,b.side,0),"ds41 side join");}});   // (a recording ends with all of it joined)
     // ds41 WP11b: all rows, including rejected verify rows, reseed their positions.
     each([&](CardBuf& b){if(b.draft_seed){
         seed_descriptors<<<1,ds41::WIDE_PROMPT,0,b.st>>>(b.draft_rows,b.ctl,b.current,batched?b.lane_rows[table]:nullptr,T);

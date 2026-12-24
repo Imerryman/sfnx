@@ -9,6 +9,8 @@
 #   BUT=NAME,NAME: which to leave out one at a time; none: 16 minutes. WITH=FNX_NAME=VALUE,...: settings of another part of the engine that one arm more has on top of them.
 #   PARTS=rest, 13 minutes: with all fourteen (and WITH) what PARTS=alone does with the eight, and a temperature of 0.6: a prompt in windows of 32 rows, one read in bulk beside a stream, experts that move, the ring's tags
 #   beginning again, no graphs, and the card that comes late.
+#   PARTS=store, 11 minutes: experts that move, all fourteen (and WITH) in every arm: FNX_DS41_STORE, FNX_DS41_SHARED_FIRST, both and neither, neither at both ends. Rust, two writers in one group and in two, three
+#   writers, Rust beside a long prompt; the texts once with today's settings before them. The store has other sums than the CPU: its texts may differ, and its scores (kl-store.lgr against kl-base.lgr) are for a comparison by their distance.
 # It ends with 0 only if every test passed and every run came, with the settings, tokens, scores and sizes it was asked for. Where a test fails its setting stays out of the lab, with
 # what needs it, and the end is 1 all the same. So is a lab that ran out of time (HOLD: the seconds there are).
 # ONLY=tests: the first part alone; another lab can ask that before it turns the settings on. SKIP=NAME,NAME (or SKIP=none): no tests, the lab without those settings.
@@ -17,7 +19,7 @@
 source /out/lib.sh
 bad=0; miss() { say "NOT AS IT SHOULD BE: $*"; bad=1; }
 [[ -n ${SKIP:-} && ${ONLY:-} == tests ]] && { miss "SKIP leaves the tests out, ONLY=tests asks for nothing else"; exit 2; }
-[[ ${PARTS:=sets} =~ ^(sets|alone|sets,alone|more|rest)$ ]] || { miss "PARTS=$PARTS"; exit 2; }
+[[ ${PARTS:=sets} =~ ^(sets|alone|sets,alone|more|rest|store)$ ]] || { miss "PARTS=$PARTS"; exit 2; }
 IFS=, read -ra C <<< "$CUDA_VISIBLE_DEVICES"; echo "$CUDA_VISIBLE_DEVICES" > /out/cards.txt; n=${#C[@]} four=$(IFS=,; echo "${C[*]:0:4}") rest=$(IFS=,; echo "${C[*]:4}")
 pre=FNX; pre+=_DS41_   # (hold.sh looks up every whole name it finds in here; the ones put together below are the sources' own)
 settings="RING ROUTER16 SMALL_CODE MERGE ENGRAM_SHARE SHARE SCORE_SHARE SUM_HALVES"
@@ -70,7 +72,7 @@ for turn in 1 2 3; do for k in "${!needs[@]}"; do for x in ${needs[$k]}; do [[ $
 all=; for k in $settings; do [[ $off == *" $k "* ]] || all+=" $k"; done
 say "settings in the lab:$all"; [[ -n $all ]] || { miss "no setting is left"; exit 1; }
 fast_engine; fast_load
-export FNX_DS41_ADAPT=$([[ $PARTS == *alone || $PARTS == rest ]] && echo 1 || echo 0) FNX_BDECODE_IDS=1 FNX_BDECODE_TIMES=1 FNX_DS41_PHASE_TIMING=1 FNX_DS41_CPU_TRACE_CALLS=4096 FNX_DS41_BUSY=1
+export FNX_DS41_ADAPT=$([[ $PARTS == *alone || $PARTS == rest || $PARTS == store ]] && echo 1 || echo 0) FNX_BDECODE_IDS=1 FNX_BDECODE_TIMES=1 FNX_DS41_PHASE_TIMING=1 FNX_DS41_CPU_TRACE_CALLS=4096 FNX_DS41_BUSY=1
 arm() {   # these settings on, the others off
     local k v; echo "@FNX_DS41_ADAPT=0 @FNX_DS41_ADAPT_RESET=1 @${pre}WINDOW_FAST=2"   # (any set that can work: which ones an engine takes without it is what this lab is to say)
     for k in $settings $extras; do [[ " $* " == *" $k "* ]] && v=1 || v=0; [[ $k == RING ]] && v=$((v ? 3 : 1)); echo "@$pre$k=$v"; done
@@ -135,7 +137,11 @@ if [[ $PARTS == rest ]]; then   # what PARTS=alone does with the eight, with all
     runs="$(arm) $Q $warm $(scores today) $other $(arm $all $more) $warm$with $Q $(scores with) $other $rare"   # (the sampled pair before WITH: such a stream draws by its windows, and the planner cuts them by the time of a draft pass)
     who=1,40 late="$(arm $all $more)$with @FNX_DS41_LATE_CARD=1,40 @FNX_PIPE_GROUPS=2 $P"
 fi
-export FNX_MAX_CTX=262144 FNX_DS41_POOL_POSITIONS=262144
+if [[ $PARTS == store ]]; then
+    X="$R $P $G $three $mixed"; kl() { echo "logits=ref/ds41_code2048.bin,last:680,0,/out/kl-$1.lgr"; }
+    runs="$(arm) $R $P $L $(arm $all $more)$with @FNX_DS41_ADAPT=1 $X $(kl base) @FNX_DS41_STORE=${STORE:-520} $X $(kl store) @FNX_DS41_SHARED_FIRST=1 $X @FNX_DS41_STORE= $X @FNX_DS41_SHARED_FIRST= $X"
+fi
+export FNX_MAX_CTX=262144 FNX_DS41_POOL_POSITIONS=${POSITIONS:-262144}
 python3 serve/ds41/window_check.py list 192 $runs > /out/asked.txt; say "$(wc -l < /out/asked.txt) runs asked for (asked.txt)"
 LAB_LIMIT=$((${HOLD:-1680} - SECONDS - 40)) watched window 192 $runs ${late:-}; rc=$?
 if [[ -z ${late:-} ]]; then [[ $rc == 0 ]] || miss "the lab ended with $rc (124: out of time)"
@@ -148,7 +154,7 @@ same=0
 for f in $(tr ' ' '\n' <<< "$runs" | grep -oE '/out/scores-[^ ]*' | sort -u); do
     if [[ -s /out/scores-today.lgr ]] && cmp -s /out/scores-today.lgr "$f"; then same=$((same + 1)); else miss "a given text's scores, ${f##*/scores-}: not today's, or not there"; fi
 done
-say "a given text's scores: the same bits in $same arms, today's among them"
+[[ $PARTS == store ]] || say "a given text's scores: the same bits in $same arms, today's among them"
 python3 serve/ds41/table.py /out window >> /out/summary.txt
 grep busy /out/window.log | cut -c1-260 >> /out/summary.txt
 python3 serve/ds41/window_check.py /out window 192 ${who:+late=$who} $runs >> /out/summary.txt || miss "the settings or the windows of the lab"

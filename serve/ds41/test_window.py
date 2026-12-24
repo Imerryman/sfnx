@@ -98,6 +98,13 @@ class Window(unittest.TestCase):
         self.broken("writes something else", "if me == 'fnx_run':\n t = 0\n for i, x in enumerate(lines):\n  if x.startswith('lanes_decode set FNX_BDECODE_TEMP='): t += x.endswith('0.6')\n"
                                              "  if t == 2 and ' ids lane=1' in x: lines[i] = re.sub(r' \\d+$', ' 1000', x); break", PARTS="rest", SKIP="none")
 
+    def test_the_store(self):
+        self.right(PARTS="store", SKIP="none", WITH="FNX_DS41_DRAFT_FAST=2")
+        for run in (r"h_rust +all and more; ADAPT=1; ADAPT_RESET=1; DRAFT_FAST=2$", r"h_lru.h_rust +all and more; ADAPT=1; ADAPT_RESET=1; DRAFT_FAST=2; STORE=520; PIPE_GROUPS=2$",
+                    r"h_lru.h_rust.h_rust +all and more and SHARED_FIRST; .*STORE=520$", r"h_rust,l_128k +all and more and SHARED_FIRST; ADAPT=1; ADAPT_RESET=1; DRAFT_FAST=2$"):
+            self.assertRegex(self.asked, re.compile(run, re.MULTILINE))
+        self.broken("its Engine had .* on", "if me == 'fnx_run': errors[:] = [x.replace(', FNX_DS41_SHARED_FIRST', '') for x in errors]", PARTS="store", SKIP="none")
+
     def test_the_tests_alone(self):
         self.right(ONLY="tests")
         self.assertEqual(self.asked, "")

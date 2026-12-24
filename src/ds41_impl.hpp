@@ -83,8 +83,8 @@ struct CardBuf {
     float *draft_taps = nullptr, *draft_tap = nullptr;
     ds41::DsSeedRow* draft_rows = nullptr;
     int dev=0,n_pages=0;
-    cudaStream_t st=nullptr,st2=nullptr;
-    cudaEvent_t ev0=nullptr,ev1=nullptr,fork=nullptr,join=nullptr,commit_ev=nullptr,rows_commit_ev=nullptr;
+    cudaStream_t st=nullptr,st2=nullptr,st3=nullptr;   // the window's; what runs beside it; FNX_DS41_SHARED_FIRST: the shared expert's, of higher priority
+    cudaEvent_t ev0=nullptr,ev1=nullptr,fork=nullptr,join=nullptr,behind=nullptr,side=nullptr,commit_ev=nullptr,rows_commit_ev=nullptr;
     float *R=nullptr,*res=nullptr,*mix=nullptr,*x=nullptr,*bo=nullptr,*hfin=nullptr,*ple_rows=nullptr;
     void *xq=nullptr,*tmpq=nullptr;
     int8_t *tq=nullptr,*tmp_tq=nullptr;float *td=nullptr,*tmp_td=nullptr;

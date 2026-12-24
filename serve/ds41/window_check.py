@@ -13,8 +13,8 @@ import re
 import struct
 import sys
 
-SETTINGS = "RING ROUTER16 SMALL_CODE MERGE ENGRAM_SHARE SHARE SCORE_SHARE SUM_HALVES WITNESS_APART SHARED_PLANES LOADS_FIRST WEIGHTS_ONCE SHARE_ONE LEAN_ATTENTION".split()
-EIGHT = SETTINGS[:8]   # (WIN_ALL; the others are WIN_MORE)
+SETTINGS = "RING ROUTER16 SMALL_CODE MERGE ENGRAM_SHARE SHARE SCORE_SHARE SUM_HALVES WITNESS_APART SHARED_PLANES LOADS_FIRST WEIGHTS_ONCE SHARE_ONE LEAN_ATTENTION SHARED_FIRST".split()
+EIGHT, SIX = SETTINGS[:8], SETTINGS[8:14]   # (WIN_ALL and WIN_MORE; what is behind them, a lab alone lets in)
 short = lambda run: "scores" if run.startswith("logits=") else re.sub(r"[^,>]*/|\.bin(?=[,>]|$)", "", run)
 
 
@@ -38,7 +38,7 @@ def told(on):
     def part(names, whole):
         some, none = [s for s in names if s in on], [s for s in names if s not in on]
         return whole if not none else f"{whole} but {', '.join(none)}" if len(some) > len(names) / 2 else ", ".join(some)
-    return " and ".join(x for x in (part(EIGHT, "all"), part(SETTINGS[8:], "more")) if x) or "today's"
+    return " and ".join(x for x in (part(EIGHT, "all"), part(SIX, "more"), ", ".join(s for s in SETTINGS[14:] if s in on)) if x) or "today's"
 
 
 def read(out, name):

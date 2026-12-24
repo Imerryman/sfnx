@@ -31,6 +31,9 @@ struct NoGraphRoom : std::runtime_error {
 
 // Own the independent capture origins and raw graphs until installation. An early card can fail while later cards
 // still have open captures. Discard those captures on their own devices before their caller attempts any GPU fence.
+// Of every graph made from here on. cudaGraphInstantiateFlagUseNodePriority: its kernels keep the priorities of the streams they were recorded on; without it they all have that of the stream it is launched in
+inline unsigned graph_flags = 0;
+
 template <std::size_t N>
 class GraphCapture {
     struct Origin {
@@ -93,7 +96,7 @@ public:
                 destroy_error_ = destroy_graph_exec(exec);
                 ck(destroy_error_, "graph exec destroy");
             }
-            const auto made = full ? cudaErrorMemoryAllocation : cudaGraphInstantiate(&exec, origin.graph, 0);
+            const auto made = full ? cudaErrorMemoryAllocation : cudaGraphInstantiate(&exec, origin.graph, graph_flags);
             if (made != cudaSuccess) exec = nullptr;
             if (made == cudaErrorMemoryAllocation) {
                 cudaGetLastError();
