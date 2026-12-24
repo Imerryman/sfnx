@@ -29,7 +29,7 @@ q95 = lambda v: sorted(v)[min(len(v) - 1, int(.95 * len(v)))]; sha = lambda b: h
 # what the engine says of its fixed replies (the lab build's own lines)
 FILE_LINE, SUM_LINE = r"fixed replies: .*?checksum ([0-9a-f]{16})", r"replies from the file: (\d+) of (\d+) requests.*?not in it: (\d+)"
 HIT_LINE, WRITTEN_LINE = (rf"slot \d+ {x}: (\d+) tokens, prompt (\d+) tokens, key ([0-9a-f]{{16}})" for x in ("reply from the file", "reply written"))
-LOCAL = {"HOSTNAME", "PWD", "OLDPWD", "SHLVL", "_", "SET", "FNX_REPLIES_IN", "FNX_REPLIES_OUT"}   # what may differ in the engine's environment from run to run. SET: the names in it stand there one by one as well; the replies' file is told by its checksum, and that the engine sees no other by the mounts
+LOCAL = {"HOSTNAME", "PWD", "OLDPWD", "SHLVL", "_", "SET", "CFG", "FNX_REPLIES_IN", "FNX_REPLIES_OUT"}   # what may differ in the engine's environment from run to run. CFG: its keys are held against the config; SET: the names in it stand there one by one as well; the replies' file is told by its checksum, and that the engine sees no other by the mounts
 pairs = lambda s: dict(x.split("=", 1) for x in s.split())
 
 
@@ -82,7 +82,7 @@ def plan(src, dest):
         try: exe, common = really(run)
         except (OSError, ValueError, KeyError) as e: sys.exit(f"{s}: its recording {run.name} doesn't say what ran: {e}")
         if exe != M["builds"]["parent"]["sfnx"]: sys.exit(f"{s}: recorded by another build than the parent")
-        if any(common["env"].get(k) != v for k, v in M["builds"]["parent"]["set"].items()): sys.exit(f"{s}: recorded with other settings than the parent's")
+        if any(common["env"].get(k) != v for k, v in M["builds"]["parent"]["set"].items()) or any(common["config"].get(k) != v for k, v in M["builds"]["parent"]["config"].items()): sys.exit(f"{s}: recorded with other settings than the parent's")
         common["env"] = {k: v for k, v in common["env"].items() if k not in own}; common["mounts"] = [m for m in common["mounts"] if m[1] != "/out" and m[0] != M["builds"]["parent"]["path"]]
         if M["common"] not in (None, common): sys.exit("the sets were recorded under different conditions: " + ", ".join(k for k in common if common[k] != M["common"][k]))
         M["common"] = common
@@ -122,7 +122,8 @@ def check(run, M):   # -> dict(id, set, who, n, faults, phases, rows, free, env,
     if (head.get("client"), head.get("asks")) != (M["client"], S["asks"]): bad.append("another client than planned, or it asks otherwise")
     try: exe, was = really(d)
     except (OSError, ValueError, KeyError) as e: bad.append(f"what ran isn't written down: {e}"); return out
-    want = dict(M["common"], env={**M["common"]["env"], **M["builds"]["parent"]["set"], **b["set"]}, config={**M["common"]["config"], **b["config"]}); names = lambda x, y: ", ".join(sorted(k for k in {*x, *y} if x.get(k) != y.get(k)))[:200]
+    want = dict(M["common"], env={**M["common"]["env"], **M["builds"]["parent"]["set"], **b["set"]}, config={**M["common"]["config"], **b["config"]});   # (the parent's own keys stand in what is common: its recording had them)
+    names = lambda x, y: ", ".join(sorted(k for k in {*x, *y} if x.get(k) != y.get(k)))[:200]
     if exe != b["sfnx"]: bad.append("the engine that ran is another build than planned")
     if was["env"] != want["env"]: bad.append("other settings than planned: " + names(was["env"], want["env"]))
     if was["config"] != want["config"]: bad.append("the front end's config is another: " + names(was["config"], want["config"]))
