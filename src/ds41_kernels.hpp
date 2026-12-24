@@ -297,7 +297,9 @@ void shared_expert(const Q8S& gu, const Q8S& dn, int ffs, const void* xq, float 
 // Q8_0), x a window's q8_1 rows (row t's blocks at stride xs), y f32 rows at stride ys. Each weight row is read once
 // for up to 32 rows (more: once a chunk of 32); a row's result does not depend on T. DSpark's projections and the
 // trunk's head on its rows (src/ds41_dspark.cu)
-void dense(const Q8S& w, int K, int nout, int groups, const void* xq, int xs, float* y, int ys, int T, cudaStream_t st);
+void dense(const Q8S& w, int K, int nout, int groups, const void* xq, int xs, float* y, int ys, int T, cudaStream_t st, bool ahead = false, bool once = false);   // ahead: a step's loads before its sums, the same bits; once: ds41_weights.cuh
+// a step of the drafter's chain as k_ds_markov has it (ds41_dspark.cu), four rows of the table at a time (DsScratch::ahead); best: [lanes][blocks]
+void draft_step(const uint16_t* w1, const uint16_t* w2, float* logits, int v0, int nv, const int* tok, int L, int i, unsigned long long* best, int blocks, cudaStream_t st, bool once = false);
 
 // ---------------------------------------------------------------- dense projections
 // Rows [0, rows) of a Q8_0 matrix over split q8 rows (quantize_rows' twin: row t at xq + t * xs, its scales at

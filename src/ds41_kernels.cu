@@ -1103,6 +1103,118 @@ __global__ void __launch_bounds__(DE_THREADS) k_dense(const int8_t* wq, const ui
             }
 }
 
+// The same sums in the same order with a step's loads ahead of them (FNX_DS41_DRAFT_AHEAD): the weights of a warp's two rows and the blocks of five activation rows on their way together, then
+// the next five rows. Above, each of a block's nine words waits in turn with its sums: 25 round trips one after another a step at five to eight rows, 17 at ten. As many steps for every lane
+constexpr int DE_AT = 5;   // (a draft has five rows for each stream)
+template <int TT>
+__global__ void __launch_bounds__(DE_THREADS) k_dense_ahead(const int8_t* wq, const uint16_t* wd, int kb, int nout, const block_q8_1* x, int xs, float* y, int ys, int T, bool once) {
+    constexpr int AT = TT < DE_AT ? TT : DE_AT;
+    static_assert(TT % AT == 0, "the rows in whole fives");
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = blockIdx.y, t0 = blockIdx.z * TT, n = min(TT, T - t0);
+    const int o0 = blockIdx.x * DE_ROWS + warp * DE_RPW;
+    if (o0 >= nout) return;
+    const int nr = min(DE_RPW, nout - o0);
+    float acc[DE_RPW][TT];
+#pragma unroll
+    for (int r = 0; r < DE_RPW; ++r)
+#pragma unroll
+        for (int j = 0; j < TT; ++j) acc[r][j] = 0.0f;
+    const size_t K = (size_t) kb * 32, row0 = (size_t) g * nout + o0;
+#pragma unroll 1
+    for (int first = 0; first < kb; first += 32) {
+        const int b = first + lane, at = min(b, kb - 1);
+        int4 lo[DE_RPW], hi[DE_RPW];
+        unsigned short e[DE_RPW];
+#pragma unroll
+        for (int r = 0; r < DE_RPW; ++r) {
+            const size_t row = row0 + (r < nr ? r : 0);
+            const int8_t* p = wq + row * K + (size_t) at * 32;
+            lo[r] = weight16<int4>(p, once), hi[r] = weight16<int4>(p + 16, once), e[r] = scale16(wd + row * kb + at, once);
+        }
+#pragma unroll
+        for (int j0 = 0; j0 < TT; j0 += AT) {
+            YBlk v[AT];
+#pragma unroll
+            for (int j = 0; j < AT; ++j) v[j] = y_blk(x + (size_t) (t0 + min(j0 + j, n - 1)) * xs + (size_t) g * kb + at);
+            __syncwarp();
+            if (b < kb)
+#pragma unroll
+                for (int r = 0; r < DE_RPW; ++r) {
+                    const WBlk w{{lo[r].x, lo[r].y, lo[r].z, lo[r].w, hi[r].x, hi[r].y, hi[r].z, hi[r].w}, __half2float(__ushort_as_half(e[r]))};
+#pragma unroll
+                    for (int j = 0; j < AT; ++j) if (j0 + j < n) acc[r][j0 + j] += blk_dot(w, v[j]);
+                }
+        }
+    }
+    each_sum(acc, lane, [&](int r, int j, float s) { if (r < nr && j < n) y[(size_t) (t0 + j) * ys + (size_t) g * nout + o0 + r] = s; });
+}
+
+// The drafter's chain, a step of it (ds41_dspark.cu, k_ds_markov): over the vocabulary slice logits[5 l + i][v] += W2[v0 + v] . e for every lane l, e = W1[tok[l]], and each block's best key a
+// lane. There a warp fetches a row of W2 and then its logit, 101 rows and 202 round trips one after another; here four rows and their logits together, their sums by halves: the same bits.
+// LM: the lanes there is room for
+constexpr int MK_ROWS = 4;
+__device__ __forceinline__ unsigned long long mk_key(float v, int idx) {   // (ds41_dspark.cu's pick_key: a larger value is a larger key, of equal ones the lower index)
+    unsigned u = __float_as_uint(v);
+    u = (u & 0x80000000u) ? ~u : (u | 0x80000000u);
+    return ((unsigned long long) u << 32) | (unsigned long long) (0xffffffffu - (unsigned) idx);
+}
+template <int LM>
+__global__ void __launch_bounds__(256) k_draft_step(const uint16_t* w1, const uint16_t* w2, float* logits, int v0, int nv, const int* tok, int L, int i, unsigned long long* best, bool once) {
+    constexpr int ALL = MK_ROWS * LM, SH = 5 - two_log(two_up(ALL));   // (each_sum's: value k of the ALL ends with lane k << SH)
+    static_assert(ALL <= 32 && DS_MARKOV == 256, "a warp's sums in one go; a lane eight of a row's 256");
+    __shared__ float e[LM][DS_MARKOV];
+    __shared__ unsigned long long keys[256];
+    const int tid = threadIdx.x, lane = tid & 31, step = gridDim.x * 8, k = lane >> SH, r0 = k / LM, l0 = k % LM;
+    const bool mine = !(lane & ((1 << SH) - 1)) && k < ALL && l0 < L;   // this lane has row r0's sum for lane l0 of the drafter
+#pragma unroll 1
+    for (int j = tid; j < LM * DS_MARKOV; j += 256) {   // (three to five lanes in the room for six: zeros for the ones that are not there. Their sums go nowhere)
+        const int l = j / DS_MARKOV, k = j % DS_MARKOV;
+        e[l][k] = l < L ? __uint_as_float((unsigned) w1[(size_t) tok[l] * DS_MARKOV + k] << 16) : 0.0f;
+    }
+    __syncthreads();
+    unsigned long long top = 0ull;
+#pragma unroll 1
+    for (int at = blockIdx.x * 8 + (tid >> 5); at < nv; at += MK_ROWS * step) {   // (the same rows for all lanes of the warp)
+        uint4 raw[MK_ROWS];
+#pragma unroll
+        for (int r = 0; r < MK_ROWS; ++r) raw[r] = weight16<uint4>(w2 + (size_t) (v0 + (at + r * step < nv ? at + r * step : at)) * DS_MARKOV + lane * 8, once);
+        const int v = at + r0 * step;
+        float* z = logits + (size_t) (l0 * DS_BLOCK + i) * nv + v;
+        const bool on = mine && v < nv;
+        const float was = on ? *z : 0.0f;
+        __syncwarp();
+        float p[MK_ROWS][LM];
+#pragma unroll
+        for (int r = 0; r < MK_ROWS; ++r) {
+            const uint32_t u[4] = {raw[r].x, raw[r].y, raw[r].z, raw[r].w};
+            float w[8];
+#pragma unroll
+            for (int j = 0; j < 4; ++j) w[2 * j] = __uint_as_float(u[j] << 16), w[2 * j + 1] = __uint_as_float(u[j] & 0xffff0000u);
+#pragma unroll
+            for (int l = 0; l < LM; ++l) {
+                float s = 0.0f;
+#pragma unroll
+                for (int j = 0; j < 8; ++j) s += w[j] * e[l][lane * 8 + j];
+                p[r][l] = s;
+            }
+        }
+        each_sum(p, lane, [&](int, int, float s) {
+            if (!on) return;
+            const float zv = was + s;
+            *z = zv;
+            top = max(top, mk_key(zv, v0 + v));
+        });
+    }
+    keys[tid] = mine ? top : 0ull;
+    __syncthreads();
+    if (tid < L) {
+        unsigned long long b = 0ull;
+        for (int w = 0; w < 8; ++w)
+            for (int r = 0; r < MK_ROWS; ++r) b = max(b, keys[w * 32 + ((r * LM + tid) << SH)]);
+        best[(size_t) tid * gridDim.x + blockIdx.x] = b;
+    }
+}
+
 template <int TK>   // ds41 WP11: the picks a row (the trunk's 6, DSpark's 3)
 __global__ void k_combine(const float* part, int ps, const unsigned* gmask, const float* sh, int shs, float* out, int os) {
     const int t = blockIdx.y;
@@ -1498,14 +1610,28 @@ void shared_expert(const Q8S& gu, const Q8S& dn, int ffs, const void* xq, float 
     ck("shared_expert");
 }
 
-void dense(const Q8S& w, int K, int nout, int groups, const void* xq, int xs, float* y, int ys, int T, cudaStream_t st) {
+void dense(const Q8S& w, int K, int nout, int groups, const void* xq, int xs, float* y, int ys, int T, cudaStream_t st, bool ahead, bool once) {
     need_rows(T, "dense");
     need(w.q && w.d && xq && y && K >= 32 && K % 32 == 0 && nout >= 1 && groups >= 1, "dense: Q8_0 rows in the split layout, rows and outputs");
     need(xs >= groups * (K / 32) && ys >= groups * nout, "dense: the rows' strides");
     need((size_t) w.q % 16 == 0, "dense: the int8 rows 16-byte aligned");
+    const block_q8_1* x = (const block_q8_1*) xq;
+    if (ahead) {   // (more than twenty rows: their weights are read again)
+        const int tt = T <= 2 ? T : T <= 20 ? (T + DE_AT - 1) / DE_AT * DE_AT : 20;
+        const dim3 grid((nout + DE_ROWS - 1) / DE_ROWS, groups, (T + tt - 1) / tt);
+        once = once && T <= tt;
+        switch (tt) {
+            case 1: k_dense_ahead<1><<<grid, DE_THREADS, 0, st>>>(w.q, w.d, K / 32, nout, x, xs, y, ys, T, once); break;
+            case 2: k_dense_ahead<2><<<grid, DE_THREADS, 0, st>>>(w.q, w.d, K / 32, nout, x, xs, y, ys, T, once); break;
+            case 5: k_dense_ahead<5><<<grid, DE_THREADS, 0, st>>>(w.q, w.d, K / 32, nout, x, xs, y, ys, T, once); break;
+            case 10: k_dense_ahead<10><<<grid, DE_THREADS, 0, st>>>(w.q, w.d, K / 32, nout, x, xs, y, ys, T, once); break;
+            case 15: k_dense_ahead<15><<<grid, DE_THREADS, 0, st>>>(w.q, w.d, K / 32, nout, x, xs, y, ys, T, once); break;
+            default: k_dense_ahead<20><<<grid, DE_THREADS, 0, st>>>(w.q, w.d, K / 32, nout, x, xs, y, ys, T, once); break;
+        }
+        return ck("dense");
+    }
     const int tt = T <= 1 ? 1 : T <= 2 ? 2 : T <= 4 ? 4 : T <= 8 ? 8 : T <= 16 ? 16 : 32;
     const dim3 grid((nout + DE_ROWS - 1) / DE_ROWS, groups, (T + tt - 1) / tt);
-    const block_q8_1* x = (const block_q8_1*) xq;
     switch (tt) {
         case 1: k_dense<1><<<grid, DE_THREADS, 0, st>>>(w.q, w.d, K / 32, nout, x, xs, y, ys, T); break;
         case 2: k_dense<2><<<grid, DE_THREADS, 0, st>>>(w.q, w.d, K / 32, nout, x, xs, y, ys, T); break;
@@ -1515,6 +1641,13 @@ void dense(const Q8S& w, int K, int nout, int groups, const void* xq, int xs, fl
         default: k_dense<32><<<grid, DE_THREADS, 0, st>>>(w.q, w.d, K / 32, nout, x, xs, y, ys, T); break;
     }
     ck("dense");
+}
+void draft_step(const uint16_t* w1, const uint16_t* w2, float* logits, int v0, int nv, const int* tok, int L, int i, unsigned long long* best, int blocks, cudaStream_t st, bool once) {
+    need(w1 && w2 && logits && tok && best && nv >= 1 && L >= 1 && L <= DS_LANES && i >= 0 && i < DS_BLOCK && blocks >= 1 && (size_t) w2 % 16 == 0, "draft_step: its arguments");
+    if (L == 1) k_draft_step<1><<<blocks, 256, 0, st>>>(w1, w2, logits, v0, nv, tok, L, i, best, once);
+    else if (L == 2) k_draft_step<2><<<blocks, 256, 0, st>>>(w1, w2, logits, v0, nv, tok, L, i, best, once);
+    else k_draft_step<DS_LANES><<<blocks, 256, 0, st>>>(w1, w2, logits, v0, nv, tok, L, i, best, once);
+    ck("draft_step");
 }
 
 // ---- FNX_DS41_SHARE

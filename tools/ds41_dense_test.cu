@@ -272,9 +272,58 @@ void fused(const char* name, const std::vector<Shape>& set, const std::vector<in
     }
     cudaStreamDestroy(st);
 }
+// The drafter's matrices (ds41::dense) with a step's loads by turns with its sums and ahead of them (FNX_DS41_DRAFT_AHEAD): the same bits, and us behind other reads. A draft has five rows a stream
+void drafts() {
+    const struct { const char* name; int K, nout, groups; } of[] = {{"taps", 15360, 5120, 1}, {"queries, down", 5120, 1280, 1}, {"queries, up", 1280, 32768, 1}, {"keys and values", 5120, 512, 1},
+                                                                    {"outputs, down", 4096, 1024, 8}, {"outputs, up", 8192, 5120, 1}, {"a quarter of the head", 5120, 32320, 1}, {"an odd end", 5120, 1001, 1}};
+    cudaStream_t st;
+    ck(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking));
+    for (const auto& m : of) {
+        Memory mem;
+        auto* other = mem.alloc<int4>(OTHER / 16);
+        ck(cudaMemset(other, 1, OTHER));
+        const size_t cells = size_t(m.groups) * m.nout * m.K;
+        std::vector<int8_t> q(cells);
+        std::vector<__half> d(cells / 32);
+        unsigned s = 17;
+        const auto next = [&] { return s = s * 1664525u + 1013904223u; };
+        for (auto& v : q) v = int8_t(int(next() >> 24) % 255 - 127);
+        for (auto& v : d) v = __float2half((int(next() >> 16 & 1023) - 512) / 65536.f);
+        constexpr int MOST = 30;
+        const int ys = m.groups * m.nout;
+        std::vector<float> x(size_t(MOST) * m.groups * m.K);
+        for (size_t i = 0; i < x.size(); ++i) x[i] = (i / 32 % 11 ? 1 : 0) * (int(next() >> 16 & 4095) - 2048) / 1024.f;
+        auto *dq = mem.alloc<int8_t>(cells), *xq = mem.alloc<int8_t>(size_t(MOST) * q8_1_bytes(m.groups * m.K));
+        auto* dd = mem.alloc<__half>(d.size());
+        auto *dx = mem.alloc<float>(x.size()), *y0 = mem.alloc<float>(size_t(MOST) * ys), *y1 = mem.alloc<float>(size_t(MOST) * ys);
+        ck(cudaMemcpy(dq, q.data(), q.size(), cudaMemcpyHostToDevice)), ck(cudaMemcpy(dd, d.data(), d.size() * 2, cudaMemcpyHostToDevice)), ck(cudaMemcpy(dx, x.data(), x.size() * 4, cudaMemcpyHostToDevice));
+        ck(cudaDeviceSynchronize());
+        ds41::quantize_rows(dx, m.groups * m.K, m.groups * m.K, xq, nullptr, nullptr, MOST, st);
+        const Q8S w{dq, reinterpret_cast<uint16_t*>(dd), nullptr};
+        const auto go = [&](float* y, int T, bool ahead, bool once) { ds41::dense(w, m.K, m.nout, m.groups, xq, m.groups * m.K / 32, y, ys, T, st, ahead, once); };
+        for (const int T : {1, 2, 3, 5, 7, 10, 15, 20, 25, 30}) for (const bool once : {false, true}) {
+            ck(cudaMemsetAsync(y0, 0x5a, size_t(MOST) * ys * 4, st)), ck(cudaMemsetAsync(y1, 0x5a, size_t(MOST) * ys * 4, st));
+            go(y0, T, false, false), go(y1, T, true, once);
+            std::vector<float> a(size_t(MOST) * ys), b(a.size());
+            ck(cudaStreamSynchronize(st)), ck(cudaMemcpy(a.data(), y0, a.size() * 4, cudaMemcpyDeviceToHost)), ck(cudaMemcpy(b.data(), y1, b.size() * 4, cudaMemcpyDeviceToHost));
+            ++checks;
+            if (std::memcmp(a.data(), b.data(), a.size() * 4)) throw std::runtime_error(std::string("the drafter's ") + m.name + " at T=" + std::to_string(T) + (once ? ", read once" : "") + ": other bits");
+        }
+        for (const int T : {5, 10})
+            std::printf("  the drafter's %-22s T=%-2d behind other reads, us: %.1f, loads ahead %.1f, read once %.1f\n", m.name, T, behind_us(st, other, [&] { go(y0, T, false, false); }),
+                        behind_us(st, other, [&] { go(y1, T, true, false); }), behind_us(st, other, [&] { go(y1, T, true, true); }));
+    }
+    cudaStreamDestroy(st);
+}
 } // namespace
-int main() {
+int main(int argc, char** argv) {   // drafts: the drafter's matrices alone
     try {
+        if (argc > 1) {
+            if (argc > 2 || std::string(argv[1]) != "drafts") throw std::runtime_error("ds41_dense_test [drafts]");
+            drafts();
+            std::printf("ds41_dense_test: PASS (%d checks)\n", checks);
+            return 0;
+        }
         // q_a / q_b, grouped o_a / o_b, compressor, Engram and output head
         // widths; a row tail exercises non-tile-aligned output slices.
         for (auto shape : {std::pair<int,int>{5120,1280}, {1280,8192}, {4096,1024}, {2048,5120}, {5120,512}, {6144,257}, {5120,32320}})
