@@ -1,6 +1,17 @@
 // While prompts are on their way through the stages one behind the other (FNX_DS41_READ_LINE, tools/sfnx.cpp): what the server's thread does next. It is the one thread
 // that calls the engine, and so has everything between two pieces of a read to do: windows for whoever writes, a read's end and its first word, and the next request.
-// Host arithmetic: tools/ds41_visits_test.cpp.
+//
+// So wherever it waits, what only it can bring about has to happen, or the wait has no end. It waits for the next line, for those on their way to be through, and for pages (Server::run, admit):
+//
+//   on their way       | nobody writes            | somebody can write            | the only writer has no page | several write, no page     | only paused ones
+//   the oldest through | its end                  | a window if due, else its end | its end                     | a window: one is put aside | its end
+//   none through       | sleep until news         | a window if due, else sleep   | sleep until news            | a window: one is put aside | sleep until news
+//   nobody             | the next line, or refuse | a window                      | a window: idle lanes give   | a window: one is put aside | one comes back
+//
+// (reads_next() below has the first two rows, Server::decode_step the last one, and Server::go_on and run() see to it that whoever waits asks the right one.)
+// News is a visit that began or ended, or a line from the front end; a window that found no page is not tried again before there is some. Every field ends: a read gets through without this thread, its end
+// makes a writer or an end, a writer has max_new, and an end frees pages. Nobody joins those on their way while the thread waits for something else or somebody is paused, so their line gets empty.
+// Host arithmetic: tools/ds41_visits_test.cpp. The whole of it: any_order() in tools/sfnx_server_test.cpp.
 #pragma once
 
 #include <algorithm>

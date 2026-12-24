@@ -87,8 +87,8 @@ struct ReadHints {
     std::function<int()> chunk_rows;   // how many rows its next chunks may have (Engine::bulk_most); null: 0, as configured
     // read's progress, tokens of all: only to be told. Where it begins, then between a bulk read's chunks, where the lane is not there yet; null: nobody asks
     std::function<void(int, int)> under_way;
-    // called once, before the lane's conversation goes to the cache or another one comes out of it (0.14 and 0.10 s with 180,000 tokens): other lanes' windows may run
-    // in it, and conversations be parked. Null: nobody has to wait for that
+    // called before each copy: of the lane's conversation to the cache, and of the one that comes out of it (0.14 and 0.10 s with 180,000 tokens). Other lanes' windows may
+    // run in it, and conversations be parked. Null: nobody has to wait for that
     std::function<void()> before_copy;
 #endif
 };

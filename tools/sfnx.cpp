@@ -461,8 +461,9 @@ struct Server {
     bool reads_on_way() const { return !line.empty(); }
 #else
     static constexpr bool reads_on_way() { return false; }
+    static constexpr bool line_now() { return false; }
 #endif
-    std::chrono::steady_clock::time_point wrote = std::chrono::steady_clock::now();   // when whoever decodes had the last window
+    std::chrono::steady_clock::time_point wrote = std::chrono::steady_clock::now();   // when the last window of whoever decodes was over: for reads in line alone
     std::unique_ptr<fnx::BatchDecoder> dec;   // FNX_BATCH_DRAFTS: the batched windows carry drafts
 #if FNX_DS41
     const bool pair_windows = fnx::ds41::paired_server_option();
@@ -594,6 +595,7 @@ struct Server {
         e.arena_reclaim();
     }
 
+    ~Server() { in.hear(nullptr); }   // (the input's thread goes on without it. Under the input's lock: a call that has begun is over by then, and there is no other)
     Server(const Args& args, fnx::Model& model, fnx::Engine& eng, Input& input) : a(args), m(model), e(eng), in(input) {
 #if FNX_DS41
         if (solo_routes) std::fprintf(stderr, "sfnx: DS41 frozen solo route snapshots enabled, prompt and verify\n");
@@ -830,6 +832,7 @@ struct Server {
     // one window for every decoding slot: a row each
     // The decoding slots' next window, or one of theirs already on its way. false: none ran, every one of them waits for a page.
     bool decode_step() {
+        window_at = std::chrono::steady_clock::now();
         const bool ran = next_window();
         if (ran) wrote = std::chrono::steady_clock::now();
         return ran;
@@ -992,8 +995,9 @@ struct Server {
         if (v < 0 || v > 60000) throw std::runtime_error("FNX_JOIN_AT_ONCE: milliseconds, 0 to 60000, got " + std::to_string(v));
         return (int) v;
     }();
+    std::chrono::steady_clock::time_point window_at = std::chrono::steady_clock::now();   // when the decoding slots last had one
     bool joins_now(int done, int total) const {
-        return join_at_once && total - done <= fnx::MAXT && std::chrono::steady_clock::now() - wrote <= std::chrono::milliseconds(join_at_once);
+        return join_at_once && total - done <= fnx::MAXT && std::chrono::steady_clock::now() - window_at <= std::chrono::milliseconds(join_at_once);
     }
 
     int newcomer = -1;   // in a decode_step: the slot of a stream that has had no window yet, and goes with the first one now (admit)
@@ -1004,7 +1008,7 @@ struct Server {
     // (FNX_READ_KEEPS_TURN=1, or with FNX_DS41_READ_LINE)
     bool through_keeps_turn = FNX_DS41 && fnx::env_int("FNX_READ_KEEPS_TURN", fnx::env_int("FNX_DS41_READ_LINE", 0) != 0) != 0;
     bool yields_now(int slot, long seq, int done, int total) {
-        if (through_keeps_turn && total - done <= fnx::MAXT) return false;
+        if (through_keeps_turn && total - done <= fnx::MAXT && (!line_most || line_now())) return false;   // (off in turn is off)
         return slot >= 0 ? in.yielded(slot, seq) : solo_yield_to(seq) >= 0;
     }
 
@@ -1311,8 +1315,10 @@ struct Server {
 
 #if READS_IN_LINE
     bool line_was = true;   // (when it goes on and off in turn: FNX_DS41_READ_LINE_IN_TURN)
+    static double clock_s() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
+    bool line_now() const { return line_most && e.read_line().on(clock_s()); }
     bool line_on() {
-        const double now = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+        const double now = clock_s();
         const bool on = e.read_line().on(now);
         if (on != line_was) std::fprintf(stderr, "sfnx: %.3f s: prompts go %s from here on\n", now, on ? "in line" : "one at a time");
         return line_was = on;
@@ -1346,7 +1352,7 @@ struct Server {
         if (f.id <= 0) {
             r.begun_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - from).count();
             in.end();
-            return f.id == fnx::Session::IN_WINDOWS ? Way::in_windows : Way::alone;
+            return f.id == fnx::Session::IN_WINDOWS ? Way::in_windows : Way::alone;   // (admit() reads it as ever, and says once more how much there is to read: a second PP, the same as the first)
         }
         f.r = std::move(r);
         f.tokens = f.st.prompt_tokens - 1 - f.st.reused;
@@ -1480,6 +1486,15 @@ struct Server {
         return true;
     }
 #endif
+    // An admission that waits, for those on their way to be through or for pages, does so here: one thing of what there is to do. Never by decode_step() alone where a read may be on its way: beside one it
+    // finds no page for the only one who writes for as long as nobody books that read, and nobody but this thread does
+    void go_on() {
+#if READS_IN_LINE
+        if (reads_step(false)) return;
+#endif
+        decode_step();
+        drain_pipe();
+    }
 
     void admit(GenReq& r, bool images = false) {
         drain_pipe();
@@ -1491,7 +1506,7 @@ struct Server {
         if (line_most) {
             const Way way = images || !line_on() ? Way::alone : admit_in_line(r);
             if (way == Way::in_line) return;
-            while (way == Way::alone && reads_step(false)) {}   // (once those on their way are through)
+            while (way == Way::alone && reads_on_way()) go_on();
             drain_pipe();
         }
 #endif
@@ -1509,7 +1524,7 @@ struct Server {
         for (;;) {
             const int need = pages_to_admit(r);
             if (make_room(need, i)) break;
-            if (!any_decoding()) {
+            if (!any_decoding() && !reads_on_way()) {   // (one on its way writes soon, or is over, and has pages to give either way)
                 say("ERR BGEN: the K/V pool is full: the prompt needs " + std::to_string(need) + " more pages, " +
                     std::to_string(e.free_pages()) + " are free");
                 return;
@@ -1521,8 +1536,7 @@ struct Server {
                 say("BADM " + std::to_string(i) + " 0");
                 return;
             }
-            decode_step();
-            drain_pipe();
+            go_on();
         }
 #if READS_IN_LINE
         const Held held(e, !line.empty());   // (so short that it is read in windows, whoever is on their way)
