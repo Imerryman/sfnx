@@ -540,9 +540,24 @@ struct Server {
         }
     }
 
+    // FNX_DS41_BALANCE (serve_sched.hpp): who begins together with whom
+#if FNX_DS41 || defined(SFNX_SERVER_TEST)
+    sfnx::BalanceOption balance{pipe_on};
+#else
+    sfnx::BalanceOption balance;
+#endif
+    std::string began;     // FNX_DS41_BALANCE_LOG: the rows of the windows since the last start, and when each began
+    int began_left = 0;
+    std::chrono::steady_clock::time_point began_at{};
+    void say_began() {
+        if (!began.empty()) std::fprintf(stderr, "sfnx: two windows went on:%s\n", began.c_str());
+        began.clear(), began_left = 0;
+    }
+
     long drains = 0;   // that found a window on its way (busy_line)
     void drain_pipe() {
         drains += !pipe.empty();
+        say_began();
         pipe.drain([&](auto& p, const auto& rows) { settle_pipe(p, rows); });
         // finish_slot reads the tier's counters too: only after every window is committed.
         const auto done = std::move(pipe_done);
@@ -560,6 +575,14 @@ struct Server {
             ++sl.rounds;
         }
         fnx::BatchDecoder::fit(ls);   // (where a lane sat out for want of a page the others may be in other groups than they were fitted in)
+        if (began_left > 0) {
+            int all = 0;
+            for (const fnx::BatchLane* l : ls) all += l->rows();
+            char t[48];
+            std::snprintf(t, sizeof t, " %d@%.1f", all, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - began_at).count());
+            began += t;
+            if (--began_left == 0) say_began();
+        }
         return dec->launch(ls, left);
     }
 
@@ -947,6 +970,22 @@ struct Server {
 #endif
         // with drafts, a lane's rows: within the window's MAXT, then their pages if idle lanes can give them, else its
         // drafts cut to the pages it holds (at least its first row, which the loop below sees to as without drafts)
+        std::vector<int> order = rows;   // who begins together: the first half and the rest
+        bool pressed = false;            // idle lanes had no room for all of their drafts
+        if (dec && rows.size() >= 3 && balance.any()) {
+            std::vector<int> have;
+            for (int i : rows) have.push_back(slots[(size_t) i].bl.rows());
+            const sfnx::Balance b = sfnx::balance_groups(rows, have, fnx::MAXT, newcomer);
+            const bool on = balance.now();
+            if (on) order = b.order;
+            if (balance.log) {
+                std::string s;
+                for (size_t k = 0; k < rows.size(); ++k) s += " " + std::to_string(rows[k]) + ":" + std::to_string(have[k]);
+                std::fprintf(stderr, "sfnx: two windows begin:%s, new %d, halves %d+%d, shared out %d+%d%s, %d change sides; %s\n", s.c_str(), newcomer, b.before[0], b.before[1], b.after[0], b.after[1],
+                             b.other ? "" : " as ever", b.moved, on ? "on" : "off");
+            }
+        }
+        const std::vector<int> fitted = rows;
         if (dec && !rows.empty()) {
             struct Window {   // a lane's part in what begins now
                 fnx::BatchLane& bl;
@@ -955,8 +994,8 @@ struct Server {
                 void cut(int n) { bl.cut(n); }
             };
             std::vector<Window> now;
-            for (int i : rows) now.push_back({slots[(size_t) i].bl, e.lane_pos(slots[(size_t) i].lane), e.lane_pages(slots[(size_t) i].lane)});
-            sfnx::fit_windows(now, pipe_on, fnx::MAXT, fnx::KVP_POS, pages_for, [&](int want) { return make_room(want, -1); });
+            for (int i : order) now.push_back({slots[(size_t) i].bl, e.lane_pos(slots[(size_t) i].lane), e.lane_pages(slots[(size_t) i].lane)});
+            sfnx::fit_windows(now, pipe_on, fnx::MAXT, fnx::KVP_POS, pages_for, [&](int want) { return !(pressed = !make_room(want, -1)); });
         }
         auto rows_of = [&](int i) { return dec ? slots[(size_t) i].bl.rows() : 1; };
         // a lane that crosses into a new page needs one free: idle lanes are parked for it, else it sits this window out;
@@ -1001,7 +1040,8 @@ struct Server {
                 limit.push_back(slots[(size_t) i].max_new - slots[(size_t) i].produced);
             }
             if (pipe_on && ls.size() >= 2) {
-                pipe.start(rows, [&](const auto& group) { return launch_pipe(group); }, newcomer);
+                if (balance.log && rows.size() >= 3) began_left = 8, began_at = std::chrono::steady_clock::now();   // (nothing is on its way: the last ones have been said)
+                pipe.start(pressed || rows != fitted ? rows : order, [&](const auto& group) { return launch_pipe(group); }, newcomer);
                 return true;
             }
             for (int i : rows) ++slots[(size_t) i].rounds;

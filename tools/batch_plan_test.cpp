@@ -4,11 +4,13 @@
 //
 //   batch_plan_test   (make bin/batch_plan_test; no card, no model)
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdio>
 #include <functional>
 #include <random>
 #include <stdexcept>
+#include <tuple>
 #include <vector>
 
 #include "../src/batch_drafts.hpp"
@@ -357,6 +359,50 @@ static int groups_together() {
     return fails;
 }
 
+// FNX_DS41_BALANCE (sfnx::balance_groups) against a search through all orders of the lanes
+static int shared_out() {
+    int fails = 0, others = 0, over = 0, news = 0;
+    std::mt19937 rng(6);
+    for (int k = 0; k < 4000; ++k) {
+        const int n = 1 + (int) (rng() % 8), most = 16;
+        std::vector<int> slots, have;
+        for (int i = 0; i < n; ++i) slots.push_back(2 * i + (int) (rng() % 2)), have.push_back(1 + (int) (rng() % (k % 5 ? 7 : 14)));
+        const int fresh = rng() % 3 ? -1 : rng() % 4 ? slots[rng() % (size_t) n] : 99;   // (99: one that has no window)
+        const auto rows_of = [&](const std::vector<int>& g) { int r = 0; for (int s : g) r += have[size_t(std::find(slots.begin(), slots.end(), s) - slots.begin())]; return r; };
+        const auto today = sfnx::first_groups(slots, fresh);
+        const auto is_in = [](const std::vector<int>& v, int s) { return std::find(v.begin(), v.end(), s) != v.end(); };
+        // each half that the first window can be, and what it is worth: rows over, the difference, who has changed sides, the slots
+        using Worth = std::tuple<int, int, int, std::vector<int>>;
+        const auto worth = [&](const std::vector<int>& a, const std::vector<int>& b) {
+            int moved = 0;
+            for (int s : a) moved += !is_in(today[0], s);
+            return Worth(std::max(0, rows_of(a) - most) + std::max(0, rows_of(b) - most), std::abs(rows_of(a) - rows_of(b)), moved, a);
+        };
+        const auto b = sfnx::balance_groups(slots, have, most, fresh);
+        bool ok = true;
+        if (n < 3 || n > 6) ok = !b.other && b.order == slots;
+        else {
+            const Worth base = worth(today[0], today[1]);
+            Worth best = base;
+            std::vector<int> order = slots;
+            do {
+                const auto g = sfnx::two_groups(order);
+                if (std::is_sorted(g[0].begin(), g[0].end()) && std::is_sorted(g[1].begin(), g[1].end()) && (!is_in(slots, fresh) || is_in(g[0], fresh))) best = std::min(best, worth(g[0], g[1]));
+            } while (std::next_permutation(order.begin(), order.end()));
+            const bool other = std::get<0>(best) < std::get<0>(base) || (std::get<0>(best) == std::get<0>(base) && std::get<1>(base) - std::get<1>(best) >= 2);
+            const auto got = sfnx::two_groups(b.order);
+            ok = b.other == other && b.before == std::array<int, 2>{rows_of(today[0]), rows_of(today[1])};
+            if (!other) ok = ok && b.order == slots && b.after == b.before && b.moved == 0;
+            else ok = ok && got[0] == std::get<3>(best) && b.moved == std::get<2>(best) && b.after == std::array<int, 2>{rows_of(got[0]), rows_of(got[1])} && sfnx::first_groups(b.order, fresh) == got &&
+                      std::is_sorted(got[1].begin(), got[1].end()) && got[0].size() + got[1].size() == slots.size();
+            others += other, over += std::get<0>(best) < std::get<0>(base), news += other && is_in(slots, fresh);
+        }
+        if (!ok) std::printf("FAIL %d streams shared out by their rows\n", n), ++fails;
+    }
+    if (others < 500 || over < 100 || news < 100) std::printf("FAIL shared out: %d, %d over, %d with a new one\n", others, over, news), ++fails;
+    return fails;
+}
+
 // The rows and pages of what begins now (sfnx::fit_windows), as the server has them. A lane that offers `drafts`, at a position, with pages of 256.
 static int windows_fit() {
     struct Lane {
@@ -400,7 +446,7 @@ int main() {
     std::mt19937_64 rng(12345);
     std::uniform_real_distribution<double> u(0.0, 1.0);
     const fnx::RowCost c;
-    int fails = draft_modes() + groups_together() + windows_fit(), cases = 7 + 6 + 9;
+    int fails = draft_modes() + groups_together() + shared_out() + windows_fit(), cases = 7 + 6 + 4000 + 9;
     for (int it = 0; it < 4000; ++it) {
         const int n = 1 + (int) (rng() % 6);
         std::vector<fnx::RowOffer> L((size_t) n);
