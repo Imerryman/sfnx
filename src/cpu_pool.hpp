@@ -10,8 +10,9 @@
 //   2. gate / up: an entry's FF block (or half / quarter of it, gu_split), both matrices, the activation, and the
 //      block's int8 h once its rows are all done;
 //   3. down: an entry's band of output rows over the part's blocks, once the entry's gate / up jobs are done (flow:
-//      an entry's down starts while other entries' gate / up still run); the band's last job sums each window row's
-//      entries, weighted, by ascending expert id, into the row's partial output.
+//      an entry's down starts while other entries' gate / up still run; an i-quant's, src/cpu_iq.inc, waits for them
+//      block by block); the band's last job sums each window row's entries, weighted, by ascending expert id, into the
+//      row's partial output.
 // Entries go longest first (most rows; ties by expert id). Every output value is one job's sum in one fixed order,
 // so a batch gives the same bits at any thread count and any entry order (src/cpu_mx_ref.hpp states them).
 #pragma once
@@ -293,6 +294,7 @@ void exp(const float* x, float* y, int n);                                      
 void act(Act a, float lim, const float* g, const float* u, float* h, int n);        // n a multiple of 8
 void quant32(const float* h, int8_t* q, float* d, int32_t* c);                      // one h block
 void prep_row(const uint8_t* q81, int kb, float* d, int32_t* c);                    // one q8_1 row's scales, -12 x sums
+const iq::Tabs& iq_tabs();                                                          // ggml's grids, which the pool is built with
 }  // namespace kern
 
 }  // namespace fnx::cpu

@@ -128,7 +128,7 @@ jobs:
         if: matrix.model == 'ds41' && matrix.ncard >= 6
       - run: bin/cpu_pool_test --service-trace && bin/cpu_pool_test --warm
         if: matrix.model == 'ds41' && matrix.ncard == 6
-      - run: make -j"$(nproc)" FNX_MODEL=ds41 ARCH=70 FNX_NCARD=6 bin/iq_units_test && bin/iq_units_test   # the i-quant experts' layout against ggml's decoders
+      - run: make -j"$(nproc)" FNX_MODEL=ds41 ARCH=70 FNX_NCARD=6 bin/iq_units_test bin/cpu_iq_test && bin/iq_units_test && bin/cpu_iq_test && bin/cpu_pool_test --iq   # the i-quant experts' layout against ggml's decoders, then the CPU pool's kernels and calls for them
         if: matrix.model == 'ds41' && matrix.ncard == 6
       - run: bin/gguf_test
         if: matrix.model == 'ds41'

@@ -198,7 +198,7 @@ bin/ds41_admission_graph_test: build/tool_ds41_admission_graph_test.o
 DS41_GOALS += bin/ds41_dense_test bin/ds41_ring_test bin/topk_test
 DS41_GOALS += bin/ds41_ref bin/ds41_ref_test bin/cpu_pool_test bin/cpu_pool_bench
 DS41_GOALS += bin/fnx_run bin/sfnx bin/sample_test bin/block_source_test bin/ds41_session_test
-DS41_GOALS += bin/iq_units_test
+DS41_GOALS += bin/iq_units_test bin/cpu_iq_test
 $(if $(and $(filter 0,$(FNX_DS41)),$(filter bin/ds41_dense_test bin/ds41_ring_test,$(MAKECMDGOALS))),$(error ds41 engine checks: make FNX_MODEL=ds41))
 bin/ds41_ring_test: build/tool_ds41_ring_test.o build/peer_probe.o
 	@mkdir -p bin
@@ -312,16 +312,19 @@ bin/split_plan: tools/split_plan.cpp src/ff_split.hpp src/ff_split_gguf.hpp src/
 # the kernels to it bit for bit). The test's dequant reference is ggml's MXFP4 to_float, compiled from $(LLAMA)'s
 # ggml-quants.c. bin/cpu_pool_bench loads both sockets' memory bandwidth: a test window's, never beside prod
 CPU_POOL_DEP := src/cpu_pool.cpp src/cpu_pool.hpp src/cpu_mx.inc src/cpu_mx_ref.hpp src/cpu_mailbox.hpp src/numa_arena.cpp \
-                src/numa_arena.hpp src/iq_units.hpp src/xs_units.hpp src/env.hpp
-CPU_POOL_FLAGS := -O2 -std=c++17 -Wall -mavx2 -mfma -mf16c -ffp-contract=off -pthread
+                src/numa_arena.hpp src/iq_units.hpp src/xs_units.hpp src/iq_tabs.hpp src/cpu_iq.inc src/env.hpp
+CPU_POOL_FLAGS := -O2 -std=c++17 -Wall -mavx2 -mfma -mf16c -ffp-contract=off -pthread -I$(GG)/include -I$(GG)/src
 build/ggml_quants_ref.o: $(GG)/src/ggml-quants.c
 	@mkdir -p build
 	gcc-14 -O2 -std=c11 -c -o $@ $< -I$(GG)/include -I$(GG)/src -I$(GG)/src/ggml-cpu
-bin/cpu_pool_test: tools/cpu_pool_test.cpp $(CPU_POOL_DEP) build/ggml_quants_ref.o src/ds41_tier_report.hpp src/ds41_phase_report.hpp src/ds41_migration.hpp src/ds41_model.hpp src/tier_dev.hpp src/ds41_cold_alloc.hpp src/ds41_guess.hpp
+bin/cpu_pool_test: tools/cpu_pool_test.cpp $(CPU_POOL_DEP) src/cpu_iq_ref.hpp build/ggml_quants_ref.o src/ds41_tier_report.hpp src/ds41_phase_report.hpp src/ds41_migration.hpp src/ds41_model.hpp src/tier_dev.hpp src/ds41_cold_alloc.hpp src/ds41_guess.hpp
 	mkdir -p bin && g++-14 $(CPU_POOL_FLAGS) $(MODEL_DEFS) -o $@ tools/cpu_pool_test.cpp src/cpu_pool.cpp src/numa_arena.cpp build/ggml_quants_ref.o
 # the i-quant experts' layout (src/iq_units.hpp) against ggml's own decoders, on the CPU alone; with a model file its experts too
 bin/iq_units_test: tools/iq_units_test.cpp src/iq_units.hpp src/xs_units.hpp src/numa_arena.cpp src/numa_arena.hpp src/gguf.cpp src/gguf.hpp build/ggml_quants_ref.o build/model
 	mkdir -p bin && g++-14 -O2 -std=c++17 -Wall -Wextra -mfma -mf16c -ffp-contract=off -pthread $(MODEL_DEFS) -I$(GG)/include -I$(GG)/src -o $@ tools/iq_units_test.cpp src/gguf.cpp src/numa_arena.cpp build/ggml_quants_ref.o -lm
+# the pool's i-quant kernels (src/cpu_iq.inc) against their scalar statement (src/cpu_iq_ref.hpp), and with --speed against MXFP4's
+bin/cpu_iq_test: tools/cpu_iq_test.cpp src/cpu_iq.inc src/cpu_iq_ref.hpp src/iq_tabs.hpp src/cpu_mx.inc src/cpu_mx_ref.hpp src/cpu_mailbox.hpp src/numa_arena.hpp src/iq_units.hpp src/xs_units.hpp
+	mkdir -p bin && g++-14 $(CPU_POOL_FLAGS) -o $@ tools/cpu_iq_test.cpp
 bin/cpu_pool_bench: tools/cpu_pool_bench.cpp $(CPU_POOL_DEP)
 	mkdir -p bin && g++-14 $(CPU_POOL_FLAGS) -o $@ tools/cpu_pool_bench.cpp src/cpu_pool.cpp src/numa_arena.cpp
 # ---- end ds41 (WP3)

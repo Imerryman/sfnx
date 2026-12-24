@@ -243,10 +243,10 @@ inline void expert_part(const ExpertShape& s, float lim, const Expert& ex, const
     }
 }
 
-// a whole request: out[p] + t * stride for every part p (FF blocks [b0[p], b1[p])) and every row t with an entry;
-// returns those rows' mask. ex[i] is entry i's expert
-inline uint32_t batch(const ExpertShape& s, float lim, int parts, const int* b0, const int* b1, const uint8_t* xq,
-                      size_t xq_row, const MbEnt* ent, int nent, const Expert* ex, float* const* out, size_t stride) {
+// a whole request: out[p] + t * stride for every part p and every row t with an entry; returns those rows' mask.
+// part(p, i, t, y): entry i's partial output y[n_out] on part p for window row t
+template <class Part>
+uint32_t batch_of(int n_out, int parts, const MbEnt* ent, int nent, float* const* out, size_t stride, Part&& part) {
     std::vector<int> ord((size_t) nent);
     for (int i = 0; i < nent; ++i) ord[(size_t) i] = i;
     for (int i = 1; i < nent; ++i)   // by expert id (insertion sort: a handful of entries)
@@ -254,22 +254,28 @@ inline uint32_t batch(const ExpertShape& s, float lim, int parts, const int* b0,
     uint32_t mask = 0;
     for (int i = 0; i < nent; ++i)
         for (int k = 0; k < ent[i].n; ++k) mask |= 1u << ent[i].row[k];
-    std::vector<float> y((size_t) s.n_out);
+    std::vector<float> y((size_t) n_out);
     for (int p = 0; p < parts; ++p)
         for (int t = 0; t < MB_ROWS; ++t) {
             if (!(mask >> t & 1)) continue;
             float* o = out[p] + (size_t) t * stride;
-            for (int n = 0; n < s.n_out; ++n) o[n] = 0.0f;
+            for (int n = 0; n < n_out; ++n) o[n] = 0.0f;
             for (int oi = 0; oi < nent; ++oi) {
                 const MbEnt& e = ent[ord[(size_t) oi]];
                 for (int k = 0; k < e.n; ++k) {
                     if (e.row[k] != t) continue;
-                    expert_part(s, lim, ex[ord[(size_t) oi]], xq + (size_t) t * xq_row, b0[p], b1[p], y.data());
-                    for (int n = 0; n < s.n_out; ++n) o[n] = std::fma(e.w[k], y[(size_t) n], o[n]);
+                    part(p, ord[(size_t) oi], t, y.data());
+                    for (int n = 0; n < n_out; ++n) o[n] = std::fma(e.w[k], y[(size_t) n], o[n]);
                 }
             }
         }
     return mask;
+}
+// the parts' FF blocks [b0[p], b1[p]); ex[i] is entry i's expert
+inline uint32_t batch(const ExpertShape& s, float lim, int parts, const int* b0, const int* b1, const uint8_t* xq,
+                      size_t xq_row, const MbEnt* ent, int nent, const Expert* ex, float* const* out, size_t stride) {
+    return batch_of(s.n_out, parts, ent, nent, out, stride,
+                    [&](int p, int i, int t, float* y) { expert_part(s, lim, ex[i], xq + (size_t) t * xq_row, b0[p], b1[p], y); });
 }
 
 }  // namespace fnx::cpu::ref
