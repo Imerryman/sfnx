@@ -271,7 +271,7 @@ def main():
     ap.add_argument("--turns", type=int, default=12, help="of an agent alone; where several work, of the first to end twice as many")
     ap.add_argument("--secs", type=float, help="four, five, six: everybody goes on this long, instead of --turns")
     ap.add_argument("--timed", action="store_true", help="two and three go on for --secs as well: a fast model had its turns done in 43 s, too short to judge it by")
-    ap.add_argument("--even", action="store_true", help="what a turn adds to read is as long in every run, whatever the model asked for (EVEN)")
+    ap.add_argument("--even", action="store_true", help="what a turn adds to read is as long in every run, whatever the model asked for (EVEN, or the set's own lengths.json: characters)")
     ap.add_argument("--large", action="store_true", help="with --even: one answer in ten is long, 5,000 or 12,000 tokens (LARGE)")
     ap.add_argument("--every", type=float, default=4.0, help="returns1, returns2: seconds from one of a's requests to its next, if the one before is through")
     ap.add_argument("--returns", type=int, default=15, help="returns1, returns2: how many of them")
@@ -282,6 +282,8 @@ def main():
     ap.add_argument("--engine-log", default=os.environ.get("SERVER_LOG"))
     a = ap.parse_args()
     folder, out = Path(a.set), Path(a.out)
+    global EVEN
+    if (own := folder / "lengths.json").exists(): EVEN = tuple(json.loads(own.read_text()))   # a set's own lengths for --even (round two's second set: those of a real session)
     every = ["open-a", "one-a", "open-b", "one-b", "two", "beside", "one-c", "three", "fan3", "fan5"]
     phases = a.phases or every
     if bad := [p for p in phases if p not in every + ["open-c", "open-d", "open-e", "open-f", *MANY, "returns1", "returns2"]]: sys.exit(f"no such phase: {bad}")
