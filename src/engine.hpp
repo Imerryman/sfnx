@@ -595,7 +595,13 @@ private:
     std::unique_ptr<PipeSched> sched_;         // tickets, their lanes and slots (null without stages)
     std::vector<StageWin> wins_;               // [stage_slots()]: the window in each slot
 #if FNX_DS41
+    // Once a card has flagged an error in a window, nothing between the cards is right any more (ds41_words.cuh), whatever a caller makes of the exception: this Engine gives out
+    // nothing further. Everything that takes or keeps a window's result asks fault_check first, and so does what would launch another.
+    std::string fault_;
+    void fault_check() const { if (!fault_.empty()) throw std::runtime_error(fault_); }
+    void window_errors(unsigned err, const char* what, const StageWin* w = nullptr);   // the cards' error words behind a window, before anything of it is taken: throws, and from then on fault_check does
     bool graphs_by_rows_ = false, fetch_ = false, next_first_ = false;
+    std::vector<int> rows_key(int slot) const;   // of the graph for a row count in a slot, recorded ahead or when it first comes up (FNX_DS41_GRAPH_BY_ROWS)
     struct LaneCopy;
     std::vector<LaneCopy> lane_copy(size_t rows) const;
     unsigned tag_end_ = TAG_END;               // FNX_DS41_RING_TAGS: the rings are cleared after so many, to have it happen in a short run

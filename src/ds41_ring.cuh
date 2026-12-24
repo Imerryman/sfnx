@@ -8,21 +8,21 @@
 //   1  the same ring with plain volatile words, as the other models' rings (s27_ring3.cuh)
 //   2  volatile words, each part sent straight to its chunk's card and the sums straight back: two hops instead of
 //      2 (count - 1), for a third more traffic between the switches of a four-card stage
+//   3  the way of 2 with two values a word and no tag, half its bytes (the other models' sum_direct, in fp32)
 #pragma once
+#include "ds41_combine.cuh"
 #include "ds41_model.hpp"
-#include "env.hpp"
+#include "ds41_window_option.hpp"
+#include "ds41_words.cuh"
 #include "model.hpp"
+#include <algorithm>
 #include <cuda_runtime.h>
 #include <stdexcept>
 
 namespace fnx::ds41 {
-enum RingMode : int { RING_ORDERED = 0, RING_VOLATILE = 1, RING_DIRECT = 2 };
+enum RingMode : int { RING_ORDERED = 0, RING_VOLATILE = 1, RING_DIRECT = 2, RING_PAIRS = 3 };
 constexpr int RING_PEERS = 4;
-inline int ring_mode_option() {
-    const auto v = env_int("FNX_DS41_RING", RING_ORDERED);
-    if (v < RING_ORDERED || v > RING_DIRECT) throw std::runtime_error("FNX_DS41_RING: 0, 1 or 2");
-    return int(v);
-}
+inline int ring_mode_option() { return window_option().ring; }
 struct StageRing {
     int card = 0, count = 0;
     unsigned long long *in = nullptr, *ag = nullptr;
@@ -30,7 +30,10 @@ struct StageRing {
     unsigned* err = nullptr;
     int pitch = MAXT;
     int mode = RING_ORDERED;
-    unsigned long long *peer_in[RING_PEERS] = {}, *peer_ag[RING_PEERS] = {};   // RING_DIRECT: every card's, this one's too
+    unsigned long long *peer_in[RING_PEERS] = {}, *peer_ag[RING_PEERS] = {};   // RING_DIRECT, RING_PAIRS: every card's, this one's too
+    Turns turns;          // RING_PAIRS with apart: [2][TURN_PEERS] words, by the parity of the call
+    bool apart = false;   // the witness in a block of its own
+    bool quads = false;   // RING_PAIRS: four rounded values a word (FNX_DS41_SUM_QUADS)
 };
 inline size_t ring_in_words(int count, int pitch = MAXT) { return size_t(2) * (count - 1) * pitch * ((N + count - 1) / count); }
 inline size_t ring_ag_words(int pitch = MAXT) { return size_t(2) * pitch * N; }
@@ -41,6 +44,7 @@ inline void ring_clear(const StageRing& r) {
     if (cudaMemset(r.in, 0, ring_in_words(r.count, r.pitch) * 8) != cudaSuccess || cudaMemset(r.ag, 0, ring_ag_words(r.pitch) * 8) != cudaSuccess ||
         cudaStreamSynchronize(0) != cudaSuccess)
         throw std::runtime_error("ds41 ring: clear");
+    turns_clear(r.turns, 2);
 }
 
 namespace ring_detail {
@@ -142,20 +146,114 @@ static __global__ void direct(StageRing r, float* x, int T, const unsigned* tagp
     }
     for (int e = tid; e < T * N; e += nt) x[e] = take<false>(r.ag + ag0 + e, tag, r.err);
 }
+// direct's sum, in its order, with a pair of columns a word (ds41_words.cuh has the rules).
+// FROM: this card's values are not in x yet but as moe_combine finds them
+template <int COUNT, bool FROM = false>
+static __global__ void pairs(StageRing r, float* x, int T, int call, Combine f) {
+    constexpr int WORDS = N / 2, LEN = WORDS / COUNT, STEPS = COUNT - 1;
+    static_assert(N % (2 * COUNT) == 0, "a chunk is whole words");
+    const size_t in0 = size_t(call & 1) * STEPS * r.pitch * LEN, ag0 = size_t(call & 1) * r.pitch * WORDS;
+    const int data = gridDim.x - r.apart, tid = blockIdx.x * blockDim.x + threadIdx.x, nt = data * blockDim.x, lo = r.card * LEN;
+    float2* v = reinterpret_cast<float2*>(x);
+    const auto own = [&](int t, int w) {
+        if constexpr (!FROM) return v[size_t(t) * WORDS + w];
+        else return combined(f, t, w);
+    };
+    Patience patience(r.err);
+    if ((int) blockIdx.x == data) return witness_apart(r.turns, r.card, COUNT, call & 1, call, patience);
+    for (int e = tid; e < STEPS * T * LEN; e += nt) {   // my part of the others' chunks
+        const int row = e / LEN, j = e - row * LEN, s = row / T, t = row - s * T, c = (r.card + STEPS - s) % COUNT;
+        const float2 mine = own(t, c * LEN + j);
+        put_pair<AT_SUM>(r.peer_in[c] + in0 + (size_t(s) * r.pitch + t) * LEN + j, mine.x, mine.y, r.err, !r.apart && !t && !j);   // (the first word of each part is the witness, ds41_words.cuh)
+    }
+    for (int e = tid; e < T * LEN; e += nt) {   // my chunk, for everybody
+        const int t = e / LEN, j = e - t * LEN;
+        const size_t at = size_t(t) * WORDS + lo + j;
+        float2 sum = own(t, lo + j);
+#pragma unroll
+        for (int s = 0; s < STEPS; ++s) {
+            const float2 other = take_pair<AT_SUM>(r.in + in0 + (size_t(s) * r.pitch + t) * LEN + j, patience, !r.apart && !t && !j);
+            sum.x += other.x, sum.y += other.y;
+        }
+        v[at] = sum;
+#pragma unroll
+        for (int k = 1; k < COUNT; ++k) put_pair(r.peer_ag[(r.card + k) % COUNT] + ag0 + at, sum.x, sum.y, r.err);
+    }
+    for (int e = tid; e < T * WORDS; e += nt) {   // a word is here once its card has had my part of it: x is free to take it
+        const int j = e % WORDS;
+        if (j < lo || j >= lo + LEN) v[e] = take_pair(r.ag + ag0 + e, patience);
+    }
+}
+// The same exchange with four columns a word, rounded (ds41_words.cuh, quad_bits): half the bytes. A card's own part of its chunk is added as it is, the others' as they came; the sum is rounded once more, and
+// every card takes that one, its owner too, so they all go on with the same numbers. The words of a set lie where pairs would have them, so a launch of the one kind may follow one of the other
+template <int COUNT, bool FROM = false>
+static __global__ void quads(StageRing r, float* x, int T, int call, Combine f) {
+    constexpr int WORDS = N / 4, LEN = WORDS / COUNT, STEPS = COUNT - 1;
+    static_assert(N % (4 * COUNT) == 0, "a chunk is whole words");
+    const size_t in0 = size_t(call & 1) * STEPS * r.pitch * (2 * LEN), ag0 = size_t(call & 1) * r.pitch * (2 * WORDS);
+    const int data = gridDim.x - r.apart, tid = blockIdx.x * blockDim.x + threadIdx.x, nt = data * blockDim.x, lo = r.card * LEN;
+    float4* v = reinterpret_cast<float4*>(x);
+    const auto own = [&](int t, int w) {
+        if constexpr (!FROM) return v[size_t(t) * WORDS + w];
+        else { const float2 a = combined(f, t, 2 * w), b = combined(f, t, 2 * w + 1); return make_float4(a.x, a.y, b.x, b.y); }
+    };
+    Patience patience(r.err);
+    if ((int) blockIdx.x == data) return witness_apart(r.turns, r.card, COUNT, call & 1, call, patience);
+    for (int e = tid; e < STEPS * T * LEN; e += nt) {   // my part of the others' chunks
+        const int row = e / LEN, j = e - row * LEN, s = row / T, t = row - s * T, c = (r.card + STEPS - s) % COUNT;
+        put_quad<AT_SUM>(r.peer_in[c] + in0 + (size_t(s) * r.pitch + t) * LEN + j, own(t, c * LEN + j), r.err, !r.apart && !t && !j);
+    }
+    for (int e = tid; e < T * LEN; e += nt) {   // my chunk, for everybody
+        const int t = e / LEN, j = e - t * LEN;
+        const size_t at = size_t(t) * WORDS + lo + j;
+        float4 sum = own(t, lo + j);
+#pragma unroll
+        for (int s = 0; s < STEPS; ++s) {
+            const float4 other = take_quad<AT_SUM>(r.in + in0 + (size_t(s) * r.pitch + t) * LEN + j, patience, !r.apart && !t && !j);
+            sum.x += other.x, sum.y += other.y, sum.z += other.z, sum.w += other.w;
+        }
+        unsigned long long bits = 0;
+#pragma unroll
+        for (int k = 1; k < COUNT; ++k) bits = put_quad(r.peer_ag[(r.card + k) % COUNT] + ag0 + at, sum, r.err);
+        v[at] = quad_of(bits);
+    }
+    for (int e = tid; e < T * WORDS; e += nt) {   // a word is here once its card has had my part of it: x is free to take it
+        const int j = e % WORDS;
+        if (j < lo || j >= lo + LEN) v[e] = take_quad(r.ag + ag0 + e, patience);
+    }
+}
 } // namespace ring_detail
 
-// Call numbers are the layer's 2*l and 2*l+1. Tags are nonzero and <=
+// Call numbers are the layer's 2*l and 2*l+1: a stage's sums alternate between the two sets of buffers. Tags are nonzero and <=
 // 0xffffff; clear both sets with all peers idle before restarting the tag.
-inline void stage_sum(const StageRing& r, float* x, int T, const unsigned* tag, int call, cudaStream_t st) {
+// from: what moe_combine would have put into x first, for RING_PAIRS
+inline void stage_sum(const StageRing& r, float* x, int T, const unsigned* tag, int call, cudaStream_t st, const Combine* from = nullptr) {
+    if (from && (r.mode != RING_PAIRS || r.count < 2 || !from->part || !from->gmask || !from->sh || from->ps < N || from->ps % 2 || from->shs < N || from->shs % 2))
+        throw std::runtime_error("ds41 stage ring: parts to add up on the way, with pairs of columns alone");
     // ds41 WP9d: one-card stages need no collective (pair3 range check).
     if(r.count==1 && r.card==0 && T>=1 && T<=r.pitch)return;
     if ((r.count != 2 && r.count != 4) || r.card < 0 || r.card >= r.count || T < 1 || T > r.pitch ||
         call < 0 || call >= 255 || !r.in || !r.ag || !r.next_in || !r.next_ag || !r.err || !tag || !x)
         throw std::runtime_error("ds41 stage ring: invalid geometry or buffers");
-    if (r.mode == RING_DIRECT) {
+    if (r.mode == RING_DIRECT || r.mode == RING_PAIRS) {
         for (int c = 0; c < r.count; ++c)
             if (!r.peer_in[c] || !r.peer_ag[c]) throw std::runtime_error("ds41 stage ring: a peer's buffers missing");
-        ring_detail::direct<<<40,256,0,st>>>(r, x, T, tag, call);
+        if (r.mode == RING_DIRECT) ring_detail::direct<<<40,256,0,st>>>(r, x, T, tag, call);
+        else {
+            const int blocks = std::min(40, T * (r.quads ? N / 4 : N / 2) / 256) + r.apart;
+            StageRing q = r;
+            q.turns.tag = tag;
+            const Combine f = from ? *from : Combine{};
+            if (r.quads) {
+                if (r.count == 2 && from) ring_detail::quads<2, true><<<blocks,256,0,st>>>(q, x, T, call, f);
+                else if (r.count == 2) ring_detail::quads<2><<<blocks,256,0,st>>>(q, x, T, call, f);
+                else if (from) ring_detail::quads<4, true><<<blocks,256,0,st>>>(q, x, T, call, f);
+                else ring_detail::quads<4><<<blocks,256,0,st>>>(q, x, T, call, f);
+            } else if (r.count == 2 && from) ring_detail::pairs<2, true><<<blocks,256,0,st>>>(q, x, T, call, f);
+            else if (r.count == 2) ring_detail::pairs<2><<<blocks,256,0,st>>>(q, x, T, call, f);
+            else if (from) ring_detail::pairs<4, true><<<blocks,256,0,st>>>(q, x, T, call, f);
+            else ring_detail::pairs<4><<<blocks,256,0,st>>>(q, x, T, call, f);
+        }
     } else if (r.mode == RING_VOLATILE) ring_detail::sum<false><<<40,256,0,st>>>(r, x, T, tag, call);
     else ring_detail::sum<true><<<40,256,0,st>>>(r, x, T, tag, call);
     const auto e = cudaGetLastError();

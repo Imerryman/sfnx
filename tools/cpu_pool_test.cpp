@@ -46,6 +46,7 @@
 #include "../src/ds41_guess.hpp"
 #include "../src/ds41_cold_alloc.hpp"
 #include "../src/ds41_tier_report.hpp"
+#include "../src/ds41_quads.hpp"
 #include "../src/ds41_phase_report.hpp"
 #include "../src/numa_arena.hpp"
 
@@ -520,6 +521,7 @@ TB make_batch(const Model& M, Rng& r, int layer, int T, const std::vector<int>& 
 }
 
 constexpr uint32_t SENTINEL = 0x7fc0deadu;
+const std::atomic<bool> always{true};
 
 struct Out {
     std::vector<float> v;   // [parts][MB_ROWS][n_out]
@@ -546,7 +548,7 @@ Out reference(const Model& M, const NumaArena& A, const TB& b) {
     return o;
 }
 
-Out run_pool(CpuPool& pool, const Model& M, const TB& b, const std::vector<int>& order) {
+Out run_pool(CpuPool& pool, const Model& M, const TB& b, const std::vector<int>& order, bool sum = false, std::vector<uint64_t>* words = nullptr) {
     Out o;
     const size_t no = (size_t) M.s.n_out;
     float sv;
@@ -569,6 +571,8 @@ Out run_pool(CpuPool& pool, const Model& M, const TB& b, const std::vector<int>&
     bt.lim = M.lim;
     for (int p = 0; p < pool.parts(); ++p) bt.out[p] = o.v.data() + (size_t) p * MB_ROWS * no;
     bt.out_stride = no;
+    bt.sum = sum;
+    if (words) words->assign((size_t) MB_ROWS * no / 4, 0), bt.words = words->data(), bt.words_stride = no / 4;
     o.mask = pool.run(bt);
     return o;
 }
@@ -808,6 +812,83 @@ void test_back_to_back(const Model& M, NumaArena& A, const std::vector<TB>& bs, 
         if (!bad)
             ok(tag + ": " + std::to_string(runs) + " batches bit for bit, 18 threads a part, workers spinning " + std::to_string(spin) + " us");
     }
+}
+
+// The pool's rounded words against the scalar ones that the cards compile, too: values of every size, ties, the range's ends, and what no word holds
+void test_quads() {
+    Rng r(4711);
+    std::vector<float> x;
+    for (int k = 0; k < 200000; ++k) x.push_back(std::ldexp(r.normal(), k / 4 % 70 - 40));
+    for (const float big : {8191.0f, 8191.4f, 8191.5f, 8191.6f, 8192.0f, 1.0f, 0.99999f, 2147483520.0f, 1e-9f, 1e-38f, 1e-45f, 0.0f})
+        for (const float small : {0.0f, -0.0f, 0.5f, 1.5f, 2.5f, -big, big * 0.49999f, -big * 1e-4f, 1e-30f}) x.insert(x.end(), {big, small, -small, small, small, -small, small, -big});
+    const float inf = std::numeric_limits<float>::infinity(), nan = std::numeric_limits<float>::quiet_NaN();
+    for (const float no : {inf, -inf, nan, -nan, 2147483648.0f, -2147483648.0f, 1e30f})
+        for (int at = 0; at < 8; ++at) for (int i = 0; i < 8; ++i) x.push_back(i == at ? no : float(i) - 3.5f);
+    while (x.size() % 8) x.push_back(0.0f);
+    std::vector<uint64_t> w(x.size() / 4);
+    fnx::cpu::kern::quads(x.data(), w.data(), (int) x.size());
+    size_t none = 0;
+    for (size_t i = 0; i < w.size(); ++i) {
+        const float* v = &x[4 * i];
+        const bool holds = fnx::ds41::quad_holds(v[0], v[1], v[2], v[3]);
+        if (w[i] != (holds ? fnx::ds41::quad_word(v[0], v[1], v[2], v[3]) : 0)) return fail("rounded words: " + std::to_string(v[0]) + ", " + std::to_string(v[1]) + ", " + std::to_string(v[2]) + ", " + std::to_string(v[3]));
+        none += !holds;
+    }
+    if (none != 56) return fail("rounded words: " + std::to_string(none) + " refused");
+    ok("rounded words: " + std::to_string(w.size()) + " as the scalar ones, " + std::to_string(none) + " with a value that no word holds left empty");
+}
+
+// Batch::sum: the first part's rows are the two parts' sums, whichever of them came last to a band; nothing where no row has an entry. Alone, and beside a batch that wants its parts by themselves
+void test_sum(const Model& M, NumaArena& A, const std::vector<TB>& bs, const std::vector<Out>& want, int rounds) {
+    const size_t no = (size_t) M.s.n_out, half = (size_t) MB_ROWS * no;
+    const std::string tag = std::string(M.name) + ", two parts, their sum";
+    std::vector<Out> sums = want;
+    for (Out& o : sums)
+        for (size_t i = 0; i < half; ++i) o.v[i] += o.v[half + i];
+    int bad = 0, runs = 0;
+    const auto check = [&](const Out& got, const Out& w, int parts, const std::string& what) {
+        std::string why;
+        ++runs;
+        if (!compare(got, w, parts, no, why) && bad++ < 3) fail(tag + ", " + what + ": " + why);
+    };
+    for (const auto& [threads, bands] : {std::pair<int, int>{1, 0}, {4, 0}, {9, 8}, {18, 0}, {18, M.s.n_out}}) {
+        PoolOpts po;
+        po.threads = threads, po.dn_rows = bands, po.max_batches = 2;
+        CpuPool pool(A, po);
+        for (int k = 0; k < rounds; ++k) {
+            const size_t i = (size_t) k % bs.size();
+            std::vector<int> id(bs[i].ent.size());
+            for (size_t q = 0; q < id.size(); ++q) id[q] = (int) q;
+            check(run_pool(pool, M, bs[i], id, true), sums[i], 1, std::to_string(threads) + " threads, batch " + std::to_string(k));
+            std::vector<uint64_t> words;   // the same sums, four rounded values a word; nothing in a row without an entry
+            const uint32_t mask = run_pool(pool, M, bs[i], id, true, &words).mask;
+            for (int t = 0, wrong = 0; t < MB_ROWS && !wrong; ++t)
+                for (size_t w = 0; w < no / 4 && !wrong; ++w) {
+                    const float* x = sums[i].v.data() + (size_t) t * no + 4 * w;
+                    const uint64_t want = mask >> t & 1 ? fnx::ds41::quad_word(x[0], x[1], x[2], x[3]) : 0;
+                    if (words[(size_t) t * no / 4 + w] != want && ++wrong && bad++ < 3) fail(tag + ", as words, batch " + std::to_string(k) + ": row " + std::to_string(t) + ", word " + std::to_string(w));
+                }
+            ++runs;
+        }
+        // two batches of a layer in one run, one of them with the sum
+        for (const bool first : {true, false}) {
+            Out got[2];
+            Batch b[2];
+            const size_t which[2] = {0, 2};
+            float sv;
+            std::memcpy(&sv, &SENTINEL, 4);
+            for (int q = 0; q < 2; ++q) {
+                const TB& t = bs[which[q]];
+                got[q].v.assign(2 * half, sv);
+                b[q].layer = t.layer, b[q].nrows = t.T, b[q].xq = t.xq.data(), b[q].xq_row = (size_t) M.s.kb() * 36, b[q].ent = t.ent.data(), b[q].slot = t.slot.data(), b[q].nent = (int) t.ent.size(), b[q].lim = M.lim;
+                b[q].out[0] = got[q].v.data(), b[q].out[1] = got[q].v.data() + half, b[q].out_stride = no, b[q].sum = first == (q == 0);
+            }
+            uint32_t masks[2];
+            pool.run(b, 2, masks);
+            for (int q = 0; q < 2; ++q) got[q].mask = masks[q], check(got[q], b[q].sum ? sums[which[q]] : want[which[q]], b[q].sum ? 1 : 2, "beside another batch");
+        }
+    }
+    if (!bad) ok(tag + ": " + std::to_string(runs) + " batches bit for bit");
 }
 
 // CpuPool::warm: guesses, good, bad and out of range, before and between batches change no bit of them; one left alone reads
@@ -1393,6 +1474,7 @@ void test_service_trace(int node) {
     CpuPool pool(*arena, po);
     const MbLayout layout{shape.k_in, shape.n_out, 1, 8, 8};
     SvcOpts so;
+    so.near = &always;   // (a service that keeps its memory near gives the same answers)
     so.lim = {model.lim};
     Rng r(49);
     const TB small = make_batch(model, r, 0, 1, {1}, "width 1");
@@ -1558,6 +1640,7 @@ void test_mailbox(const Model& M, NumaArena& A, const std::vector<TB>& bs, const
     L.max_ent = 64;
     L.slots = 8;
     SvcOpts so;
+    so.near = &always;   // (a service that keeps its memory near gives the same answers)
     so.lim = {M.lim};
     so.idle_us = 20000;
     {   // sequence: two stages' mailboxes, one service; tags and calls over the slots, a quarter of the calls answered
@@ -2082,12 +2165,14 @@ int main(int argc, char** argv) {
         }
         if (argc == 2 && std::strcmp(argv[1], "--warm") == 0) {
             test_guess();
+            test_quads();
             const Model m = make_model("DeepSeek 5120-2304-5120", ExpertShape{5120, 2304, 5120, 384}, 10.0f, 2, 8, 11);
             const auto bs = batches(m, 21);
             const auto A = make_arena(m, std::vector<int>(2, node));
             std::vector<Out> want;
             for (const TB& b : bs) want.push_back(reference(m, *A, b));
             test_warm(m, *A, bs, want, 150);
+            test_sum(m, *A, bs, want, 60);
             test_joint(m, *A, bs, want, 40);
             return fails ? 1 : 0;
         }
@@ -2130,7 +2215,7 @@ int main(int argc, char** argv) {
                 test_pool_cpus(*M, *A, bs, want);   // PoolOpts::cpus and caller_cpu, the knobs WP6 pins by hand
                 if (parts == 2)   // DeepSeek's too: its job counts are ~10x Nano's, so a far wider stall for the handoff race
                     test_back_to_back(*M, *A, bs, want, M == &mds ? 200 : 600);
-                if (parts == 2) test_warm(*M, *A, bs, want, M == &mds ? 100 : 300);
+                if (parts == 2) test_warm(*M, *A, bs, want, M == &mds ? 100 : 300), test_sum(*M, *A, bs, want, M == &mds ? 60 : 300);
                 test_joint(*M, *A, bs, want, M == &mds ? 20 : 100);
                 if (M == &mds) test_turns(*A);
                 if (parts == 2) {

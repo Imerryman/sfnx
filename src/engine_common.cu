@@ -430,6 +430,9 @@ std::vector<std::function<void()>> take_owned() {
 // ---- ds41 WP11b: model-independent block-source dispatch
 std::vector<BlockDraft> Engine::draft_block(const std::vector<int>& lanes,const std::vector<int>& anchors) {
     if(!block_source_)throw std::runtime_error("draft_block: no block source attached");
+#if FNX_DS41
+    fault_check();
+#endif
     const auto rq=block_requests(lanes,anchors);
     const auto t0=std::chrono::steady_clock::now();
 #if FNX_DS41
@@ -774,6 +777,9 @@ void Engine::reset() {
 void Engine::commit(int n) { commit(n, false); }
 
 void Engine::commit(int n, bool keep_ahead) {
+#if FNX_DS41
+    fault_check();
+#endif
     const int T = (int) pending_.size();
     if (T == 0) throw std::runtime_error("commit: no window to commit");
     if (n < 1 || n > T) throw std::runtime_error("commit: keep 1..T rows");
@@ -862,6 +868,9 @@ void Engine::commit(int n, bool keep_ahead) {
 }
 
 std::vector<float> Engine::last_logits(int T) const {
+#if FNX_DS41
+    fault_check();
+#endif
     if (remote_next()) {   // ds41 WP5b: the head is the last stage's process's
         PipeMsg m;
         m.put(T);
@@ -885,6 +894,9 @@ std::vector<float> Engine::last_logits(int T) const {
 }
 
 std::vector<std::vector<std::pair<float, int>>> Engine::top_tokens(int T, const Penalties& pen) {
+#if FNX_DS41
+    fault_check();
+#endif
     if (rec_on()) rec_line("P " + std::to_string(T));
     if (T < 1 || T > MAXT) throw std::runtime_error("top_tokens: 1..MAXT rows");
     if (!pen.rows.empty() && (int) pen.rows.size() != T) throw std::runtime_error("top_tokens: one penalty list per row");
@@ -1108,7 +1120,11 @@ std::vector<int> Engine::verify(const std::vector<int>& tokens) {
         gpu_ms = std::max(gpu_ms, ms);
         last_card_ms[c] = ms;
     });
+#if FNX_DS41
+    window_errors(err, "window");
+#else
     if (const char* e = window_error(err, false)) throw std::runtime_error(std::string("window: ") + e);
+#endif
     std::vector<int> out(T);
     for (int t = 0; t < T; ++t) {
         int best = 0;
@@ -1255,7 +1271,11 @@ std::vector<int> Engine::step(const std::vector<int>& lanes, const std::vector<i
         ck(cudaEventElapsedTime(&ms, b.ev0, b.ev1), "event time");
         gpu_ms = std::max(gpu_ms, ms);
     });
+#if FNX_DS41
+    window_errors(err, "step");
+#else
     if (const char* e = window_error(err, false)) throw std::runtime_error(std::string("step: ") + e);
+#endif
     std::vector<int> out(T);
     for (int r = 0; r < T; ++r) {
         int best = 0;
@@ -1510,7 +1530,11 @@ std::vector<int> Engine::verify_rows(const std::vector<int>& lanes, const std::v
     cur.history.clear();
     // the window ran: its rows wait for commit_rows even when an error below ends the caller (the lanes' states moved)
     rows_pending_ = RowsWindow{lanes, counts, tokens};
+#if FNX_DS41
+    window_errors(err, "verify_rows");
+#else
     if (const char* e = window_error(err, false)) throw std::runtime_error(std::string("verify_rows: ") + e);
+#endif
     std::vector<int> out(T);
     for (int r = 0; r < T; ++r) {
         int best = 0;
@@ -1558,6 +1582,9 @@ std::vector<std::vector<int>> Engine::held_layouts(const std::vector<int>& lanes
 }
 
 void Engine::commit_rows(const std::vector<int>& keep) {
+#if FNX_DS41
+    fault_check();
+#endif
     if (staged()) {   // pipeline stages: verify_rows' window
         if (!sync_rows_) throw std::runtime_error("commit_rows: no window to commit");
         stage_commit(stage_win(sync_rows_), keep);

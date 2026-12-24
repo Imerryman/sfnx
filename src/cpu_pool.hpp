@@ -46,6 +46,9 @@ struct Batch {
     float lim = 0;                    // the activation's clamp (ExpertShape::act)
     float* out[MB_MAX_PARTS] = {};    // part p's partial of window row t at out[p] + t * out_stride
     size_t out_stride = 0;            // floats
+    uint64_t* words = nullptr;        // with sum: it goes here, four rounded values a word (ds41_quads.hpp), window row t at words + t * words_stride; out[0] and out[1] are both scratch then
+    size_t words_stride = 0;
+    bool sum = false;                 // of a pool of two parts: out[0] gets the two partials' sum, out[1] is scratch (each part by itself: whoever reads them adds them up)
 };
 
 struct PoolOpts {
@@ -76,6 +79,7 @@ inline std::pair<int, int> part_cores(int nc, int k, int idx, int spare) {
     return {from, std::max(std::min(from + 1, to), to - spare)};
 }
 
+struct Near { const char* p = nullptr; size_t bytes = 0; };   // memory that a request needs before the pool's threads have anything to do
 class CpuPool {
 public:
     struct Last {
@@ -124,6 +128,7 @@ public:
     static constexpr int WARM_MAX = 8;
     void warm(int layer, const int* slots, int n);
     uint64_t warmed() const { return warmed_.load(std::memory_order_relaxed); }   // bytes read so
+    void near(std::vector<Near>& v) const;   // adds what run() reads and writes of its own for a window's few rows and experts
     const NumaArena& arena() const { return a_; }
     int parts() const { return (int) part_.size(); }
     int max_rows() const { return o_.max_rows; }
@@ -155,6 +160,8 @@ private:
     std::atomic<int> waiting_{0};     // of those who go first
     std::atomic<uint64_t> busy_ns_{0};
     std::atomic<bool> svc_claimed_{false};   // an MbService owns this pool
+    struct alignas(64) Joined { std::atomic<uint32_t> run{0}; };   // (a line each: both nodes' cores write them)
+    std::vector<Joined> joined_;   // [n_out / 8] Batch::sum: the last run in which a part was through with this band before the other
     std::atomic<uint64_t> warmed_{0};
     void start_workers();
     void stop_workers() noexcept;
@@ -193,6 +200,9 @@ struct SvcOpts {
     std::vector<float> lim;  // the activation's clamp by layer (one value: every layer)
     static constexpr size_t max_trace_calls = 4096;
     size_t trace_calls = 0;  // keep this many recent successful dispatches; zero disables the trace
+    const std::atomic<bool>* near = nullptr;  // keep the service's own memory in the caches while it waits (MbService::keep_near) while it says so. Null: never
+    const std::atomic<bool>* words = nullptr; // with sum: that part as rounded words (Batch::words)
+    const std::atomic<bool>* sum = nullptr;   // answers in one part (Batch::sum) while it says so; the readers have to know. Null: never
     // On the service's thread, each empty by default: `after` with a request once it is answered (what to expect next:
     // CpuPool::warm), `idle` at every poll that finds none.
     std::function<void(uint32_t seq, int layer, const MbEnt* ent, int nent)> after;
@@ -274,6 +284,12 @@ private:
     // call may write that slot's next call while this one is computed), sized at start for every box's largest
     std::vector<MbEnt> ent_copy_;
     std::vector<uint8_t> q8_copy_;
+    NodeMem mid_[2];   // the two parts of an answer that goes out as words, each on its part's node
+    // keep_near: what is fetched again, how far it has come, and when it begins anew
+    std::vector<Near> near_;
+    size_t near_i_ = 0, near_at_ = 0;
+    std::chrono::steady_clock::time_point near_next_{};
+    void keep_near();
     void loop();
     bool serve(int bi, int s, uint32_t seq);
     void answer_abort(int bi, int s, uint32_t seq, uint32_t err);
@@ -289,6 +305,7 @@ void exp(const float* x, float* y, int n);                                      
 void act(Act a, float lim, const float* g, const float* u, float* h, int n);        // n a multiple of 8
 void quant32(const float* h, int8_t* q, float* d);                                  // one h block
 void prep_row(const uint8_t* q81, int kb, float* d);                                // one q8_1 row's scales
+void quads(const float* x, uint64_t* words, int n);                                  // four values a word (ds41_quads.hpp), n a multiple of 8
 }  // namespace kern
 
 }  // namespace fnx::cpu

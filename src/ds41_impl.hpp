@@ -3,6 +3,7 @@
 #pragma once
 #include "ds41_copy_list.hpp"
 #include "ds41_runtime.hpp"
+#include "ds41_window_option.hpp"
 #include "ds41_kernels.hpp"
 #include "ds41_attn.hpp"
 #include "ds41_ring.cuh"
@@ -49,7 +50,7 @@ __global__ void record_routes(const int* picks, const int* slots, unsigned* heat
     for (int i = 0; i < rows * K; ++i) {
         const int e = picks[i];
         if (track_heat) atomicAdd(heat + e, 1u);
-        cold += slots[e] < 0;
+        cold += slots[e] == ds41::SLOT_CPU;
     }
     atomicAdd(stats + tier::S_CALLS, 1ull);
     atomicAdd(stats + tier::S_PICKS, (unsigned long long) rows * K);
@@ -82,8 +83,8 @@ struct CardBuf {
     float *draft_taps = nullptr, *draft_tap = nullptr;
     ds41::DsSeedRow* draft_rows = nullptr;
     int dev=0,n_pages=0;
-    cudaStream_t st=nullptr,st2=nullptr;
-    cudaEvent_t ev0=nullptr,ev1=nullptr,fork=nullptr,join=nullptr,commit_ev=nullptr,rows_commit_ev=nullptr;
+    cudaStream_t st=nullptr,st2=nullptr,st3=nullptr;   // the window's; what runs beside it; FNX_DS41_SHARED_FIRST: the shared expert's, of higher priority
+    cudaEvent_t ev0=nullptr,ev1=nullptr,fork=nullptr,join=nullptr,behind=nullptr,side=nullptr,commit_ev=nullptr,rows_commit_ev=nullptr;
     float *R=nullptr,*res=nullptr,*mix=nullptr,*x=nullptr,*bo=nullptr,*hfin=nullptr,*ple_rows=nullptr;
     void *xq=nullptr,*tmpq=nullptr;
     int8_t *tq=nullptr,*tmp_tq=nullptr;float *td=nullptr,*tmp_td=nullptr;
@@ -97,11 +98,27 @@ struct CardBuf {
     unsigned *gmask=nullptr,*counter=nullptr,*err=nullptr;
     Job* jobs=nullptr;
     ds41_attn::Row* desc=nullptr;
+    ds41_attn::Row* all_desc=nullptr;int *row_counts=nullptr;   // FNX_DS41_MERGE: every layer's rows (layer - the stage's first, row), and what each row sees at ratio 1, 2
+    ds41::StageShare share;   // FNX_DS41_SHARE
+    ds41::AnswerHalves halves;   // FNX_DS41_ANSWER_HALVES
+    ds41_attn::PickShare picks;   // FNX_DS41_SCORE_SHARE
+    float* soft=nullptr;   // FNX_DS41_SMALL_CODE: RouteOut::soft
+    struct {   // FNX_DS41_STORE: more experts here, in slices of their own (ds41_store.cuh)
+        const char **gu=nullptr,**dn=nullptr;   // [NL * NEXP]: null where there is none
+        int ffs=0;
+        float* f32=nullptr;void* h=nullptr;     // their launches' room
+        std::vector<char> layers;               // which have one: a launch
+    } store;
+    uint16_t* router16=nullptr;   // FNX_DS41_ROUTER16: the stage's routers as BF16, NEXP * N a layer
+    std::vector<ds41::EngramTask> engram;   // FNX_DS41_ENGRAM_SHARE: the projections this stage's cards make together
     DsLane* current=nullptr; DsLane active;
     int *ctl=nullptr,*pt=nullptr,*mrope=nullptr,*row_pos=nullptr,*pipe_seq=nullptr;
     ds41::StageRing ring;
+    std::vector<std::pair<unsigned long long*,int>> turn_words;   // all the turns of this card (ds41_turns.hpp), whoever takes them, and how many sets: cleared where the tags begin again
     ExpertCache ec;
     ds41::Runtime* runtime=nullptr; const Gguf* mapping=nullptr;
+    ds41::WindowOption win;   // this Engine's settings for the card time of a window, as they were when it was made
+    unsigned late=0;          // FNX_DS41_LATE_CARD: the window (its ticket) whose part this card begins 12 s after the others; 0: none
     int logical=0,groups=0,ffs=0,stride=0;
     unsigned* pipe_cnt=nullptr;
     char* pipe_records=nullptr;
@@ -138,7 +155,7 @@ struct CardBuf {
 inline const ds41::DeviceTensor& weight(CardBuf& b,const std::string& name){auto i=b.weights.find(name);if(i==b.weights.end())throw std::runtime_error("ds41: missing device tensor "+name);return *i->second;}
 inline const float* fweight(CardBuf& b,const std::string& name){const auto& w=weight(b,name);if(w.type!=T_F32)throw std::runtime_error("ds41: expected F32 "+name);return (const float*)w.p;}
 inline Q8S qweight(const ds41::DeviceTensor& w){if(w.type!=T_Q8_0)throw std::runtime_error("ds41: expected Q8_0 "+w.slice.name);return {(int8_t*)w.q,(uint16_t*)w.d};}
-inline ds41::HcMix mixw(CardBuf& b,const std::string& base,const char* kind){std::string n=base+"hc_"+kind;return {fweight(b,n+"_fn.weight"),fweight(b,n+"_scale.weight"),fweight(b,n+"_base.weight")};}
+inline ds41::HcMix mixw(CardBuf& b,const std::string& base,const char* kind){std::string n=base+"hc_"+kind;return {fweight(b,n+"_fn.weight"),fweight(b,n+"_scale.weight"),fweight(b,n+"_base.weight"),b.win.has(ds41::WIN_WEIGHTS_ONCE)};}
 constexpr int ROW_W=N,LANE_ROW_COLS=3,HIST_JOBS=0;
 // HC streams + lagged pre[4] + candidate blocks + latest picks + packed source-20 row/key, padded.
 constexpr int PIPE_ROW_BYTES=D*4+16+2048*4+512*4+368;

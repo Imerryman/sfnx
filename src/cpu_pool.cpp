@@ -270,6 +270,8 @@ struct CpuPool::Plan {
     const Batch* b = nullptr;
     int nb = 0;
     int T = 0, ne = 0, split = 1, dn_rows = 64, nbands = 0;
+    bool sum = false;    // one of the batches wants it
+    uint32_t run = 0;    // the runs with a sum are counted, for joined_
     int jobs[MB_MAX_PARTS] = {}, gu_e[MB_MAX_PARTS] = {};   // a part's jobs; its gate / up jobs an entry
     // [entry]: its expert, arena slot and rows, and its first row slot (slots numbered by ascending expert id)
     std::vector<int> id, slot, n, slot0;
@@ -398,6 +400,7 @@ CpuPool::CpuPool(const NumaArena& a, const PoolOpts& o) : a_(a), o_(o), plan_(st
         for (size_t i = 0; i < E * nb; ++i) new (&pt->blk_cnt[i]) std::atomic<uint8_t>(0);
         part_.push_back(std::move(pt));
     }
+    joined_ = std::vector<Joined>((size_t) s.n_out / 8);
     // where each part's arena pages are, once: a part read across QPI loses about half its bandwidth, and nothing else
     // would show it (mbind refused, a first touch that could not pin, memory the node could not give)
     for (int p = 0; p < P; ++p) {
@@ -567,6 +570,8 @@ void CpuPool::run(const Batch* bs, int nb, uint32_t* masks, Last* dispatch) {
         for (int p = 0; p < parts(); ++p)
             if (!b.out[p]) bad("no output rows for part " + std::to_string(p));
         if (b.out_stride < (size_t) s.n_out) bad("output stride " + std::to_string(b.out_stride));
+        if (b.sum && parts() != 2) bad("a sum of " + std::to_string(parts()) + " parts");
+        if (b.words && (!b.sum || b.words_stride < (size_t) s.n_out / 4)) bad("words of a sum, " + std::to_string(b.words_stride) + " a row");
         ++P.stamp;
         for (int i = 0; i < b.nent; ++i) {
             const MbEnt& e = b.ent[i];
@@ -653,6 +658,10 @@ void CpuPool::run(const Batch* bs, int nb, uint32_t* masks, Last* dispatch) {
         P.gu_e[p] = part_[(size_t) p]->nbp * P.split;
         P.jobs[p] = 1 + P.T + P.ne * P.gu_e[p] + P.ne * P.nbands;
     }
+
+    P.sum = false;
+    for (int m = 0; m < nb; ++m) P.sum |= bs[m].sum;
+    if (P.sum && ++P.run == 0) P.run = 1;   // (0: never one)
 
     const double t0 = now_us();
     for (int p = 0; p < parts(); ++p) part_[(size_t) p]->prep.store(0, std::memory_order_relaxed);
@@ -774,6 +783,26 @@ void CpuPool::job_gu(int p, int ei, int b, int hh) {
     Q.gu_done[e].fetch_add(1, std::memory_order_release);
 }
 
+// quad_word (ds41_quads.hpp) of eight values, two words. What does not fit a word (not finite, or 2^31 and more) leaves zeros: no word, and the card that reads it flags the window
+static inline void quads8(__m256 x, uint64_t* to) {
+    const __m256 size = _mm256_andnot_ps(_mm256_set1_ps(-0.0f), x);
+    __m256 most = _mm256_max_ps(size, _mm256_permute_ps(size, _MM_SHUFFLE(1, 0, 3, 2)));
+    most = _mm256_max_ps(most, _mm256_permute_ps(most, _MM_SHUFFLE(2, 3, 0, 1)));   // of each half's four
+    const __m256i e = _mm256_max_epi32(_mm256_sub_epi32(_mm256_srli_epi32(_mm256_castps_si256(most), 23), _mm256_set1_epi32(126)), _mm256_set1_epi32(-32));
+    const __m256 up = _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_sub_epi32(_mm256_set1_epi32(140), e), 23));
+    __m256i q = _mm256_cvtps_epi32(_mm256_mul_ps(x, up));   // (to nearest, ties to even: fp_default)
+    q = _mm256_and_si256(_mm256_max_epi32(_mm256_min_epi32(q, _mm256_set1_epi32(8191)), _mm256_set1_epi32(-8191)), _mm256_set1_epi32(0x3fff));
+    q = _mm256_sllv_epi32(q, _mm256_setr_epi32(0, 14, 0, 14, 0, 14, 0, 14));
+    q = _mm256_or_si256(q, _mm256_shuffle_epi32(q, _MM_SHUFFLE(2, 3, 0, 1)));   // both of a pair, in lanes 0 and 2 (and once more in 1 and 3)
+    const __m256i p = _mm256_add_epi32(e, _mm256_set1_epi32(32)), top = _mm256_set1_epi32(int(1u << 31));
+    const __m256i low = _mm256_slli_epi32(_mm256_and_si256(p, _mm256_set1_epi32(7)), 28), high = _mm256_slli_epi32(_mm256_srli_epi32(p, 3), 28);
+    q = _mm256_or_si256(_mm256_or_si256(q, top), _mm256_blend_epi32(low, high, 0xcc));
+    const __m256i fits = _mm256_castps_si256(_mm256_cmp_ps(size, _mm256_set1_ps(2147483648.0f), _CMP_LT_OQ));   // (all four of a half, or none)
+    const __m256i all = _mm256_and_si256(fits, _mm256_shuffle_epi32(fits, _MM_SHUFFLE(2, 3, 0, 1)));
+    q = _mm256_and_si256(q, _mm256_and_si256(all, _mm256_shuffle_epi32(all, _MM_SHUFFLE(1, 0, 3, 2))));
+    _mm_storeu_si128((__m128i*) to, _mm256_castsi256_si128(_mm256_permute4x64_epi64(_mm256_shuffle_epi32(q, _MM_SHUFFLE(3, 1, 2, 0)), _MM_SHUFFLE(3, 1, 2, 0))));
+}
+
 void CpuPool::job_dn(int p, int ei, int band) {
     Part& Q = *part_[(size_t) p];
     const Plan& P = *plan_;
@@ -801,18 +830,36 @@ void CpuPool::job_dn(int p, int ei, int band) {
     }
     // the band's last job (of every entry): each window row's entries, weighted, by ascending expert id
     if (Q.band_cnt[band].fetch_add(1, std::memory_order_acq_rel) + 1 != P.ne) return;
+    // Batch::sum: the part that comes second to a band has the other's there, and writes the two together. Both at once: each writes its own, and the later of them adds the two up. a + b is b + a, so the
+    // bits are the same whoever it was
+    const bool second = P.sum && joined_[(size_t) band].run.load(std::memory_order_acquire) == P.run;
     for (int t = 0; t < P.T; ++t) {
         const int at = P.rl_at[(size_t) t], cnt = P.rl_at[(size_t) t + 1] - at;
         if (!cnt) continue;
         const Batch& B = P.b[P.of[(size_t) t]];
-        float* out = B.out[p] + (size_t) P.t0(t) * B.out_stride + n0;
+        const size_t place = (size_t) P.t0(t) * B.out_stride + n0;
+        const float* other = second && B.sum ? B.out[1 - p] + place : nullptr;
+        float* out = B.out[other ? 0 : p] + place;
         const int* rs = &P.rl_s[(size_t) at];
         const float* rw = &P.rl_w[(size_t) at];
         for (int v = 0; v < nr; v += 8) {
             __m256 acc = _mm256_setzero_ps();
             for (int k = 0; k < cnt; ++k)
                 acc = _mm256_fmadd_ps(_mm256_set1_ps(rw[k]), _mm256_loadu_ps(Q.y + (size_t) rs[k] * s.n_out + n0 + v), acc);
-            _mm256_storeu_ps(out + v, acc);
+            if (other) acc = _mm256_add_ps(acc, _mm256_loadu_ps(other + v));
+            if (other && B.words) quads8(acc, B.words + (size_t) P.t0(t) * B.words_stride + (n0 + v) / 4);
+            else _mm256_storeu_ps(out + v, acc);
+        }
+    }
+    if (!P.sum || second || joined_[(size_t) band].run.exchange(P.run, std::memory_order_acq_rel) != P.run) return;
+    for (int t = 0; t < P.T; ++t) {
+        const Batch& B = P.b[P.of[(size_t) t]];
+        if (!B.sum || P.rl_at[(size_t) t] == P.rl_at[(size_t) t + 1]) continue;
+        float *to = B.out[0] + (size_t) P.t0(t) * B.out_stride + n0, *from = B.out[1] + (size_t) P.t0(t) * B.out_stride + n0;
+        for (int v = 0; v < nr; v += 8) {
+            const __m256 sum = _mm256_add_ps(_mm256_loadu_ps(to + v), _mm256_loadu_ps(from + v));
+            if (B.words) quads8(sum, B.words + (size_t) P.t0(t) * B.words_stride + (n0 + v) / 4);
+            else _mm256_storeu_ps(to + v, sum);
         }
     }
 }
@@ -954,6 +1001,15 @@ Calib calibrate(CpuPool& pool, int layer, float lim, const CalibOpts& o) {
     return c;
 }
 
+void CpuPool::near(std::vector<Near>& v) const {
+    const Plan& P = *plan_;
+    const auto add = [&](const auto& x, size_t most) { v.push_back({(const char*) x.data(), std::min(x.size(), most) * sizeof x[0]}); };
+    v.push_back({(const char*) &P, sizeof P});
+    for (const auto* x : {&P.id, &P.slot, &P.n, &P.slot0, &P.lpt, &P.order, &P.canon, &P.of, &P.rl_at}) add(*x, 48);   // by entry, or by window row
+    add(P.row, 96), add(P.w, 96), add(P.rl_s, 96), add(P.rl_w, 96);                                                        // by pick
+    add(P.entry, P.entry.size()), add(P.mark, P.mark.size()), add(P.seen, P.seen.size());                                  // by expert
+}
+
 // ---------------------------------------------------------------- the mailbox service
 namespace {
 constexpr int STOP_QUIET_US = 20000;   // stop()'s last sweeps end after this long with nothing found
@@ -978,6 +1034,13 @@ MbService::MbService(CpuPool& pool, const std::vector<Box>& boxes, const SvcOpts
     // the per-request tables at their largest now: serve() allocates nothing
     slots_.resize(std::max<size_t>(1, ent_copy_.size()));
     seen_exp_.assign((size_t) s.nexp, 0);
+    const auto add = [&](const void* p, size_t bytes) { near_.push_back({(const char*) p, bytes}); };
+    pool.near(near_);
+    add(slots_.data(), std::min<size_t>(slots_.size(), 64) * sizeof slots_[0]), add(seen_exp_.data(), seen_exp_.size()), add(ent_copy_.data(), std::min<size_t>(ent_copy_.size(), 24) * sizeof ent_copy_[0]);
+    for (int l = 0; l < A.layers(); ++l) add(A.slots_at(l), (size_t) s.nexp * sizeof(int));
+    add(q8_copy_.data(), std::min(q8_copy_.size(), (size_t) 12 * box_[0].layout.q8_row()));   // (a window's usual rows)
+    near_i_ = near_.size();
+    if (o_.words && pool.parts() == 2) for (int p = 0; p < 2; ++p) mid_[p] = node_alloc((size_t) MB_ROWS * (size_t) s.n_out * sizeof(float), A.node(p));
     if (o_.lim.size() != 1 && o_.lim.size() != (size_t) A.layers())
         throw std::runtime_error("MbService: the activation's clamp for one layer or every layer (" + std::to_string(o_.lim.size()) + " given)");
     if (o_.idle_us < 0 || o_.nap_us < 1) throw std::runtime_error("MbService: idle_us / nap_us");
@@ -995,6 +1058,7 @@ MbService::MbService(CpuPool& pool, const std::vector<Box>& boxes, const SvcOpts
 
 MbService::~MbService() {
     stop();
+    for (NodeMem& m : mid_) if (m.p) node_free(m);
     pool_.release_service();
 }
 
@@ -1169,6 +1233,11 @@ bool MbService::serve(int bi, int s, uint32_t seq) {
         b.lim = o_.lim.size() == 1 ? o_.lim[0] : o_.lim[(size_t) layer];
         for (int p = 0; p < pool_.parts(); ++p) b.out[p] = L.part(a, p, 0);
         b.out_stride = L.part_row();
+        b.sum = pool_.parts() == 2 && o_.sum && o_.sum->load(std::memory_order_relaxed);
+        if (b.sum && o_.words && o_.words->load(std::memory_order_relaxed)) {
+            b.words = (uint64_t*) b.out[0], b.words_stride = L.part_row() / 2, b.out_stride = (size_t) sh.n_out;
+            for (int p = 0; p < 2; ++p) b.out[p] = (float*) mid_[p].p;
+        }
         try {
             const auto turn = pool_.turn(true);
             // Stopped, or its card's window given up, while it waited for the pool: like a request that nobody has begun with.
@@ -1209,6 +1278,22 @@ bool MbService::serve(int bi, int s, uint32_t seq) {
     return true;
 }
 
+// A run streams tens of megabytes of weights through the L3, and what leaves the L3 leaves the cores' own caches too. So the few KB that this thread needs for the next request were gone with every run, and
+// a request began with a hundred trips to RAM, 10 us and more with the cards waiting. While there is nothing to do they are fetched again (to be written, most of them), a little between two looks at the
+// mailboxes: right behind a run, and then every NEAR_US, a fraction of the time in which the weights read ahead go once through the L3
+void MbService::keep_near() {
+    constexpr int NEAR_US = 150, LINES = 64;
+    if (near_i_ == near_.size()) {
+        const auto now = std::chrono::steady_clock::now();
+        if (now < near_next_) return;
+        near_next_ = now + std::chrono::microseconds(NEAR_US), near_i_ = near_at_ = 0;
+    }
+    for (int n = LINES; n-- && near_i_ < near_.size();) {
+        const Near& r = near_[near_i_];
+        asm volatile("prefetchw %0" :: "m"(r.p[near_at_]));
+        if ((near_at_ += 64) >= r.bytes) ++near_i_, near_at_ = 0;
+    }
+}
 void MbService::loop() {
     if (o_.cpu >= 0 && !pin_self(o_.cpu)) std::fprintf(stderr, "cpu pool: the mailbox service could not pin itself to CPU %d\n", o_.cpu);
     fp_default();
@@ -1247,8 +1332,10 @@ void MbService::loop() {
         if (any) {
             last = std::chrono::steady_clock::now();
             polls = 0;
+            near_i_ = near_.size(), near_next_ = last;
             continue;
         }
+        if (o_.near && o_.near->load(std::memory_order_relaxed)) keep_near();
         if (o_.idle) try {
             o_.idle();
         } catch (const std::exception& ex) {
@@ -1281,6 +1368,9 @@ namespace kern {
 void packed_scales(const uint8_t* src, float* out) { _mm256_storeu_ps(out, mx::packed_scales(src)); }
 void exp(const float* x, float* y, int n) {
     for (int i = 0; i < n; i += 8) _mm256_storeu_ps(y + i, mx::exp8(_mm256_loadu_ps(x + i)));
+}
+void quads(const float* x, uint64_t* words, int n) {
+    for (int i = 0; i < n; i += 8) quads8(_mm256_loadu_ps(x + i), words + i / 4);
 }
 void act(Act a, float lim, const float* g, const float* u, float* h, int n) {
     for (int i = 0; i < n; i += 8)

@@ -118,6 +118,8 @@ struct DsScratch {
     // the seed
     void *tq = nullptr, *mq = nullptr;
     float *m = nullptr, *skv = nullptr;
+    bool ahead = false;   // the matrices and the chain with a step's loads ahead of its sums (FNX_DS41_DRAFT_AHEAD): the same bits
+    bool once = false;    // ... and their weights read once (ds41_weights.cuh)
 };
 size_t dspark_scratch_bytes(int nvocab = VOCAB);
 DsScratch dspark_scratch(void* base, int nvocab = VOCAB);
