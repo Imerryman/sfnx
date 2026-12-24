@@ -190,8 +190,8 @@ case ${1:-} in
     arms) arms "${@:2}";;
     arm) one_arm "${@:2}";;
     room) room "${@:2}";;
-    script) profile "$2"   # script PROFILE BUILD CUT [VAR=...]: WHAT=record|play, AS=NAME, SCRIPT=, PARTS="four six two one", MORE="--set ... --lengths real"
-        held "script$N-${AS:-${WHAT:?record or play}}" "$3" "${LIMIT:-2700}" script_agents.sh "$4" LABEL=script "WHAT=${WHAT:?record or play}" "SCRIPT=${SCRIPT:-}" "PARTS=${PARTS:-}" "ARGS=${MORE:-}" POOL="$POOL" "${how[@]}" "SET=$set" "${@:5}";;
+    script) profile "$2"   # script PROFILE BUILD CUT [VAR=...]: WHAT=record|play, AS=NAME, SCRIPT=, LOAD=, PARTS="four six two one", MORE="--set ... --lengths real"
+        held "script$N-${AS:-${WHAT:?record or play}}" "$3" "${LIMIT:-2700}" script_agents.sh "$4" LABEL=script "WHAT=${WHAT:?record or play}" "SCRIPT=${SCRIPT:-}" "LOAD=${LOAD:-}" "PARTS=${PARTS:-}" "ARGS=${MORE:-}" POOL="$POOL" "${how[@]}" "SET=$set" "${@:5}";;
     serve) profile "${FROM:-1024}"
         SIDE="$here/serve_side.sh" YIELD='' held "serve$N" "$2" "$((60 * ${MINUTES:-90} + 1500))" polyglot.sh "$3" "STEP_LIMIT=$((60 * ${MINUTES:-90} + 600))" "${how[@]}" "SET=${set:+$set }FNX_DS41_POOL_POSITIONS=$POOL" "${@:4}";;
     poly) profile "${FROM:-1024}"; : "${POLY_RUNS:?which runs: NAME:EFFORT:MOST or NAME:EFFORT::OTHER}"; export POLY_RUNS WORKERS=${WORKERS:-2} RESTARTS=${RESTARTS:-3} MINUTES=${MINUTES:-120}

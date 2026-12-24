@@ -55,11 +55,11 @@ class Writer(B.Session):   # an agent as agent_bench.py has them, whose replies 
         return row
 
 
-class Client(B.Client):   # the same, but a reply's own fingerprint goes into its row, and when the request was over (the server's last line read, not the last word)
+class Client(B.Client):   # the same, but a reply's own fingerprint goes into its row (`done`, when the server's last line had been read, and `ended`, that it was [DONE], are agent_bench.py's)
     def ask(self, who, messages, tools, seed, phase, most=None):
         row, reply, calls = super().ask(who, messages, tools, seed, phase, most)
         row["said"] = hashlib.sha256(json.dumps([reply.get("reasoning_content"), reply.get("content"), [[c["function"]["name"], c["function"]["arguments"]] for c in reply.get("tool_calls") or []]]).encode()).hexdigest()[:16]
-        row["done"] = time.monotonic(); return row, reply, calls
+        return row, reply, calls
 
 
 def load(a):   # the set's six conversations, as agent_bench.py plays them
@@ -104,11 +104,11 @@ def play(a):
 
     def note(x):
         with lock: out.write(json.dumps(x) + "\n"), out.flush()
-    note(dict(run=a.label, script=key, set=d["set"], piece=piece, behind=behind, phases=a.phases)); say(a, f"{a.label}: script {key}, set {d['set']}, {piece} turns an agent count")
+    note(dict(run=a.label, load=a.load, script=key, set=d["set"], piece=piece, behind=behind, phases=a.phases, at=time.time())); say(a, f"{a.label}: load {a.load}, script {key}, set {d['set']}, {piece} turns an agent count")
 
     def turn(w, k, phase, kind):   # turn k of w's conversation, word for word as recorded, and held against the recording; kind: open, before, counted, behind
-        t = A[w]["turns"][k]; row, _, _ = c.ask(w, A[w]["messages"][:t["upto"]], A[w]["tools"], t["seed"], phase, t["most"]); why = row.get("error") or ", ".join(f"{x}: {row.get(x)} for {t[x]}" for x in ("prompt", "n", "finish", "said") if row.get(x) != t[x])
-        x = {y: row.get(y) for y in ("sent", "first", "last", "done", "n", "new", "prompt", "finish", "pause", "prompt_ms", "at")}; x.update(phase=phase, who=w, k=k, kind=kind, same=not why, why=why or None); note(x)
+        t = A[w]["turns"][k]; row, _, _ = c.ask(w, A[w]["messages"][:t["upto"]], A[w]["tools"], t["seed"], phase, t["most"]); why = row.get("error") or ("" if row.get("ended") else "the server's last line is missing") or ", ".join(f"{x}: {row.get(x)} for {t[x]}" for x in ("prompt", "n", "finish", "said") if row.get(x) != t[x])
+        x = {y: row.get(y) for y in ("sent", "first", "last", "done", "ended", "n", "new", "prompt", "finish", "pause", "prompt_ms", "at")}; x.update(phase=phase, who=w, k=k, kind=kind, same=not why, why=why or None); note(x)
         if why: faults.append(f"{phase} {w} turn {k}: {why[:200]}")
         return x
 
@@ -143,13 +143,13 @@ def play(a):
                + "; a piece took " + ", ".join(f"{w} {through[w]:.1f}" for w in sorted(through)) + f" s; {len(rows) + len(who)} requests, read {sum(r['new'] for r in C)}, written {sum(r['n'] for r in C)}; first word {q([r['first'] for r in C], .5):.2f} s, 19 in 20 within {q([r['first'] for r in C], .95):.2f}, "
                f"the longest {max((r['first'] for r in C), default=0):.2f}; a writer stood still {max((r['pause'] for r in C), default=0):.2f} s at most")
         if not whole: break
-    note(dict(run=a.label, end=True, faults=faults, phases_asked=a.phases)); say(a, f"{a.label}: " + ("the whole run counts" if not faults else "THE RUN DOES NOT COUNT"))
+    note(dict(run=a.label, end=True, faults=faults, phases_asked=a.phases, at=time.time())); say(a, f"{a.label}: " + ("the whole run counts" if not faults else "THE RUN DOES NOT COUNT"))
     return 1 if faults else 0
 
 
 def main():
     ap = argparse.ArgumentParser(); ap.add_argument("what", choices=("record", "play")); ap.add_argument("phases", nargs="*", default=[])
-    ap.add_argument("--url", default=os.environ.get("SERVER_URL", "http://127.0.0.1:8097")); ap.add_argument("--set", default="/bench/agent"); ap.add_argument("--script"); ap.add_argument("--out", default="/out"); ap.add_argument("--label", default="script")
+    ap.add_argument("--url", default=os.environ.get("SERVER_URL", "http://127.0.0.1:8097")); ap.add_argument("--set", default="/bench/agent"); ap.add_argument("--script"); ap.add_argument("--load", default="none", help="play: the load's number in the referee's manifest"); ap.add_argument("--out", default="/out"); ap.add_argument("--label", default="script")
     ap.add_argument("--lengths", choices=tuple(SIZES), default="short", help="record: replies as they come (pieces of 40 turns), as long as real agents wrote (10 turns), or a rehearsal's (2)")
     ap.add_argument("--model"); ap.add_argument("--think", default="high"); ap.add_argument("--most", type=int, default=1000); ap.add_argument("--temp", type=float, default=0.6); ap.add_argument("--top-p", type=float, default=0.95); ap.add_argument("--limit", type=float, default=600)
     a = ap.parse_args(); a.even, a.large = True, False; a.phases = a.phases or list(ORDER)

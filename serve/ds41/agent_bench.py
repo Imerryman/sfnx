@@ -139,7 +139,8 @@ class Client:
             if r.status != 200: raise RuntimeError(f"HTTP {r.status}: {r.read(400)!r}")
             while line := r.readline():
                 now = time.monotonic()
-                if not line.startswith(b"data:") or b"[DONE]" in line: continue
+                if b"[DONE]" in line: row["ended"] = True; continue   # (the server's own last word: the reply is whole)
+                if not line.startswith(b"data:"): continue
                 f = json.loads(line[5:])
                 if "error" in f: raise RuntimeError(str(f["error"])[:400])
                 usage, timings = f.get("usage") or usage, f.get("timings") or timings
@@ -153,6 +154,7 @@ class Client:
                         for k in ("name", "arguments"): call["function"][k] += (x.get("function") or {}).get(k) or ""
                     if d.get("content") or d.get("tool_calls"): seen = seen or now
                     if d.get("reasoning_content") or d.get("content") or d.get("tool_calls"): t.append(now)
+            row["done"] = time.monotonic()   # (before anything is written down)
             if not usage or not t: raise RuntimeError(f"no {'usage' if t else 'reply'} (finish {fin})")
         except Exception as e:
             row["error"] = repr(e)[:500]
