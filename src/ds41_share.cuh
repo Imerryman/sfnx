@@ -199,8 +199,9 @@ __global__ void __launch_bounds__(SH_THREADS) k_share(ShareArgs a) {
         // logits go out as zeros (the other cards have given up on them by then and flagged themselves), and the router's last block finds this card flagged and asks the CPU for nothing
         const bool whole = grid_sync(s.bar, s.err, SH_WORKERS, Patience::ALL + 2000000000LL);
         const RouteArgs& r = a.r;
-        // the request's rows on their way to the host; fenced below, before a word that the router's last block waits for
-        if (r.base && whole) {
+        // the request's rows on their way to the host; fenced below, before a word that the router's last block waits for. Not from a card that has flagged anything: the host may still be at a request
+        // that this card has given up on, in the same slot (k_route has the same)
+        if (r.base && whole && !*static_cast<const volatile unsigned*>(s.err)) {
             const uint32_t seq = *r.tag * 64u + (uint32_t) r.call;
             int4* to = reinterpret_cast<int4*>(r.L.q8(r.L.req(r.base, r.L.slot_of(seq))));
             for (int i = b * SH_THREADS + tid; i < T * (int) (r.L.q8_row() / 16); i += nt) to[i] = __ldcg(r.xq + i);
