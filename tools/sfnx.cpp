@@ -15,7 +15,8 @@
 // windows, answers its first token as T + DONE, then BADM <slot> 1 if it goes on; decoding slots share windows (a row
 // each and their drafts: src/batch.hpp; one row each with FNX_BATCH_DRAFTS=0) and stream BT <slot> <id> ... BDONE <slot>
 // <produced> <finish> <ms> <drafts_accepted> <drafts_offered> <rounds> (the batched windows after its first token;
-// drafts 0 with FNX_BATCH_DRAFTS=0). BSTOP <slot> ends a decoding slot, or its prompt read at the next chunk (DONE ...
+// drafts 0 with FNX_BATCH_DRAFTS=0). BWAIT <slot>, every ten seconds: the one in that slot has to wait, for the K/V pool is
+// full (INFO waits=1). BSTOP <slot> ends a decoding slot, or its prompt read at the next chunk (DONE ...
 // cancel, then BADM <slot> 0), and so does a STOP for the request decoding in a slot; BYIELD <slot> ends its prompt
 // read at the next chunk (YIELDED <slot> <read> <number>). Its lane is then nobody else's until its next BGEN, or until
 // BGONE <slot> <number> says that it does not come. STOP, BSTOP and BYIELD act on the requests whose lines came before
@@ -462,6 +463,14 @@ struct Server {
         return v;
     }();
     int reading = -1;   // the slot whose prompt is being read (its lane is never parked for room)
+    // A value for as long as this is there, however that ends
+    template <class T> struct While {
+        T& at;
+        const T was;
+        While(T& a, T v) : at(a), was(std::exchange(a, v)) {}
+        ~While() { at = was; }
+        While(const While&) = delete;
+    };
 #if READS_IN_LINE
     // FNX_DS41_READ_LINE: prompts of one piece, one behind the other on their way through the stages. Nothing stops a piece that has begun, and it ends where its
     // prompt does: its request can have no better answer later on, and has it then (DONE, BADM), so that the front end sends the next one. All that follows goes by the
@@ -617,7 +626,7 @@ struct Server {
     Server(const Args& args, fnx::Model& model, fnx::Engine& eng, Input& input) : a(args), m(model), e(eng), in(input) {
         number_of = [this](const std::string& line) {
             const std::string what = line.substr(0, line.find(' '));
-            if (what == "BT" || what == "BDONE") return slots[(size_t) std::atoi(line.c_str() + what.size())].number;
+            if (what == "BT" || what == "BDONE" || what == "BWAIT") return slots[(size_t) std::atoi(line.c_str() + what.size())].number;
             return what == "PP" || what == "T" || what == "DONE" || what == "BADM" || what == "YIELDED" || what == "RESUME" || what == "ERR" ? about : 0;
         };
 #if FNX_DS41
@@ -861,9 +870,23 @@ struct Server {
         save_routes();
     }
 
+    // BWAIT <slot>, every ten seconds: a stream that has no window because the K/V pool is full, or a request that is let in once there are pages for its
+    // prompt. The front end stops one of which it hears nothing while the others write (stream_silence_s): these two only wait.
+    std::chrono::milliseconds wait_word{10000};
+    std::chrono::steady_clock::time_point waits_said{};
+    int let_in = -1;   // that request's slot. (Beside reads in line a window may come before the word: all who wait are in it, whoever says it. One in line does not wait: its read gets on)
+    void say_waits() {
+        const auto now = std::chrono::steady_clock::now();
+        if (now - waits_said < wait_word) return;
+        waits_said = now;
+        for (int i = 0; i < (int) slots.size(); ++i)
+            if (i == let_in || slots[(size_t) i].paused || slots[(size_t) i].sat_out > 0) say("BWAIT " + std::to_string(i));
+    }
+
     // one window for every decoding slot: a row each
     // The decoding slots' next window, or one of theirs already on its way. false: none ran, every one of them waits for a page.
     bool decode_step() {
+        say_waits();
         window_at = std::chrono::steady_clock::now();
         const bool ran = next_window();
         if (ran) wrote = std::chrono::steady_clock::now();
@@ -1556,6 +1579,7 @@ struct Server {
         // room for the decoding slots to grow while it reads; short of that, the decoding slots go on until enough of
         // them end. false: it is refused, or nobody wants it any more, and it has its answer
         const auto room = [&] {
+            const While<int> waits(let_in, i);
             while (!room_for(r)) {
                 if (!any_decoding() && !reads_on_way()) {   // (one on its way writes soon, or is over, and has pages to give either way)
                     say("ERR BGEN: the K/V pool is full: the prompt needs " + std::to_string(pages_to_admit(r)) + " more pages, " +
@@ -1569,6 +1593,7 @@ struct Server {
                     say("BADM " + std::to_string(i) + " 0");
                     return false;
                 }
+                say_waits();
                 go_on();
             }
             return true;
@@ -1930,7 +1955,7 @@ int main(int argc, char** argv) {
 #else
         const char* solo = "";
 #endif
-        say("INFO engine=sfnx version=0.2 numbers=1 spec=" + std::to_string(a.K) + " conversation_cache_mib=" + std::to_string(a.cache_mib) + " turn=" + std::to_string(TURN) +
+        say("INFO engine=sfnx version=0.2 numbers=1 waits=1 spec=" + std::to_string(a.K) + " conversation_cache_mib=" + std::to_string(a.cache_mib) + " turn=" + std::to_string(TURN) +
             (a.batch > 1 ? " batch_slots=" + std::to_string(a.batch) + " slot_cache=1" + solo : ""));
         say("READY " + std::to_string(a.max_ctx) + " stop");
         std::thread reader([&] { in.run(); });

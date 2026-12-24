@@ -47,14 +47,14 @@ struct InLine {
     void overdue() { s.wrote-=std::chrono::hours(1); }
     void aside(int slot) { auto& sl=s.slots[(size_t)slot]; sl.decoding=false; sl.paused=true; sl.held=std::make_shared<fnx::Engine::SeqState>(); sl.held->tokens={5,6}; }   // it wrote, and has no pages any more
     static void own(const std::string& kind,const std::string& a,const std::string& b,const std::string& finish,long of,long& answer,const std::string& l) {   // a line's number is its request's
-        const long slot=kind=="BT" || kind=="BDONE" || kind=="BADM" ? std::stol(a) : -1, n=kind=="PP" || (kind=="DONE" && finish!="cancel") ? std::stol(b) : -1;
+        const long slot=kind=="BT" || kind=="BDONE" || kind=="BADM" || kind=="BWAIT" ? std::stol(a) : -1, n=kind=="PP" || (kind=="DONE" && finish!="cancel") ? std::stol(b) : -1;
         if(numbers ? !of || (slot>=0 && of/100000!=slot+1) || (n>=0 && of%100000!=n) || (kind=="BADM" && of!=answer) : of!=0) throw std::runtime_error("another request's number, or none: "+l+" #"+std::to_string(of));
         if(kind=="DONE") answer=of;
     }
     std::string said() {   // DONE and BDONE without their figures, and every line without its number once that is found right
         std::istringstream is(output.read()); std::string out,l; long answer=0;
         while(std::getline(is,l)) { long of=0; if(const size_t at=l.rfind(" #"); at!=std::string::npos) of=std::stol(l.substr(at+2)),l.erase(at);
-            std::istringstream w(l); std::string a,b,c,d,e,f; w>>a>>b>>c>>d>>e>>f; own(a,b,c,f,of,answer,l); out+=(out.empty()?"":"; ")+(a=="DONE" ? "DONE "+c+" "+f : a=="BDONE" ? "BDONE "+b+" "+c+" "+d+(w>>a>>e>>f ? " read "+f : "") : l); }
+            std::istringstream w(l); std::string a,b,c,d,e,f; w>>a>>b>>c>>d>>e>>f; own(a,b,c,f,of,answer,l); if(a=="BWAIT") continue; out+=(out.empty()?"":"; ")+(a=="DONE" ? "DONE "+c+" "+f : a=="BDONE" ? "BDONE "+b+" "+c+" "+d+(w>>a>>e>>f ? " read "+f : "") : l); }
         return out;
     }
     void run() {
@@ -132,6 +132,11 @@ void reads_in_line() {
         const std::string answer="DONE "+std::to_string(n)+" length; BADM 0 1";
         t.steps={[&] { e.in_line.at(1).begun=true; due(); }, due, [&] { check(t.said()==answer && e.waits.back()>=1000,"nobody had a window, and the server waits for something to happen"); due(); e.in_line.at(1).through=true; t.ask("QUIT"); }};
         t.run(); t.expect(answer+"; BT 0 17","a writer without a page beside a read"); check(t.s.slots[2].decoding && t.s.slots[2].sat_out>0,"it still waits for one"); }
+    {   // BWAIT beside reads in line: a request that waits for pages says so whenever ten seconds are over, though a window of whoever writes comes first by then. One in line does not wait, and never says it
+        InLine t; auto& e=t.e; t.writes(2); t.bgen(0,200,1); const auto ten=[&] { t.s.waits_said={}; };
+        t.steps={[&] { e.in_line.at(1).begun=true; e.available=e.pages[1]=0; t.bgen(1,20); }, ten, ten, [&] { e.in_line.at(1).through=true; t.ask("QUIT"); }};
+        t.run(); const std::string all=t.output.read(); const auto says=[&](const std::string& what) { int n=0; for(size_t at=0;(at=all.find(what,at))!=std::string::npos;++at) ++n; return n; };
+        check(t.failed.empty() && says("BWAIT 1")==3 && !says("BWAIT 0") && !says("BWAIT 2") && says("BADM 1 1")==1,("a request that waits for pages beside a read: "+t.failed+" "+all).c_str()); }
     for(const bool enough:{true,false}) {   // A prompt of a few tokens out of the cache, beside a read on its way. There is just enough room for it: whoever writes takes a page before it is read, and that was set aside for them; it is read at once.
         // Or a page less: it waits, as nobody has any to give but the one that is being read. That one is booked and its reply ends, there is room, and the prompt is read. (Behind it the end of the input is heard as well)
         InLine t; auto& e=t.e; e.paged=true; e.available=enough ? 5 : 4; t.writes(2); e.histories[2].assign(fnx::KVP_POS-1,7); t.bgen(0,200,1);
@@ -242,7 +247,7 @@ struct AnyOrder {
     const int slow=up(2) ? 1 : roomy || up(2) ? 60 : 500;   // a read may take so long that whoever writes beside it runs out of pages
     AnyOrder(unsigned seed,int how) : on(how), how(how), roomy(seed%7<2), lonely(seed%7>4), r(seed), f(roomy ? 6+int(seed%7) : 3+int(seed%4)), most(roomy ? 40+up(60) : 4+up(9)), early(up(4)==0), turns(s.slots.size()) {
         for(auto& sl:s.slots) sl.decoding=false;
-        e.histories[2].clear(); e.paged=e.real=true; e.available=roomy ? 40+up(60) : !lonely && up(3) ? 16+up(16) : 5+up(14); total=pages(); e.keeps=size_t(up(2) ? 0 : 1+up(5)), e.marks=size_t(1+up(roomy ? 2 : 4)); s.look_every=std::chrono::milliseconds(1); s.line_rule.stand_ms=10000; s.keeps_end=false;   // (DeepSeek's)
+        e.histories[2].clear(); e.paged=e.real=true; e.available=roomy ? 40+up(60) : !lonely && up(3) ? 16+up(16) : 5+up(14); total=pages(); e.keeps=size_t(up(2) ? 0 : 1+up(5)), e.marks=size_t(1+up(roomy ? 2 : 4)); s.look_every=std::chrono::milliseconds(1); s.line_rule.stand_ms=10000; s.keeps_end=false; if(!up(3)) s.wait_word=std::chrono::milliseconds(0);   // (DeepSeek's)
         for(int k=0;k<2;++k) systems.push_back(some(!roomy && e.available>=28 && up(3)==0 ? 1100+up(200) : 40+up(400)));
         e.after_settle=[this] { hear(); grows(); if(control>=0 && !up(40)) stop(control); if(!up(3)) act(); };
         e.meanwhile=[this](int) { hear(); sleeps(); };
@@ -274,9 +279,10 @@ struct AnyOrder {
         const std::string more=output.read(heard); heard+=long(more.size()); all+=more; std::istringstream is(more);
         for(std::string l; std::getline(is,l);) {
             long of=0; if(const size_t n=l.rfind(" #"); n!=std::string::npos) of=std::stol(l.substr(n+2)), l.erase(n);
-            std::istringstream w(l); std::string kind; int a=-1,b=-1; w>>kind>>a>>b; const int whose=kind=="BT" || kind=="BDONE" ? a : control; Turn* const t=whose<0 ? nullptr : &turns.at(size_t(whose));
+            std::istringstream w(l); std::string kind; int a=-1,b=-1; w>>kind>>a>>b; const int whose=kind=="BT" || kind=="BDONE" || kind=="BWAIT" ? a : control; Turn* const t=whose<0 ? nullptr : &turns.at(size_t(whose));
             need(of==(t ? t->number : 0),"another request's number: "+l+" #"+std::to_string(of));
             need(kind!="ERR","somebody who fits was refused: "+l);
+            if(kind=="BWAIT") { need(turns.at(size_t(a)).live ? !s.slots[size_t(a)].on_way : a==control && !answered,"it says of one that it waits who does not, or is in line"); ++seen["BWAIT"]; }   // (by the order of the lines: it may have its page by now)
             if(kind=="YIELDED") need(control==a && !answered,"somebody else gave way"), w>>gave;
             if(kind=="T") need(t && !answered,"a first word behind its answer"), t->words=1, t->ids.push_back(a);
             if(kind=="DONE") need(t && !answered,"an answer for nobody, or a second one"), answered=true;
@@ -384,7 +390,7 @@ void any_order() {
     std::string all; for(const auto& [w,n]:seen) all+="; "+w+": "+std::to_string(n);
     std::fprintf(stderr,"sfnx_server_test: any order, %ld requests%s\n",requests,all.c_str());
     for(const char* what:{"sleeps, 1 on their way, some write, no page","sleeps, 2 on their way, some write","sleeps, 1 on their way, nobody writes","sleeps, and somebody waits for a page","sleeps, and an admission waits","unload","reload",
-                          "park","gave way","came back","restore","rewind","windows-beside","another idle lane holds more of it by then, and would begin anew","stopped-first","stopped in line, before a stage begins it","not-begun"})
+                          "park","gave way","came back","restore","rewind","windows-beside","another idle lane holds more of it by then, and would begin anew","stopped-first","stopped in line, before a stage begins it","not-begun","BWAIT"})
         if(!seen[what]) throw std::runtime_error(std::string("any order never came to: ")+what);
 }
 int main() {
@@ -560,6 +566,20 @@ int main() {
           f.engine.available=0; f.launch(); f.engine.queried_pending.clear(); f.server->decode_step(); f.idle();
           check(std::find(f.engine.queried_pending.begin(),f.engine.queried_pending.end(),1)!=f.engine.queried_pending.end(),"shortage not tested with other group in flight");
           check(f.engine.commits==std::vector<int>({1,2}),"shortage relaunched or failed to drain other group"); }
+        for(const int every:{0,10000}) {   // BWAIT: whoever has to wait for pages says so, once in a while, and nobody else does
+            Capture output; Fixture f; auto& s=f.server->slots; f.server->wait_word=std::chrono::milliseconds(every);
+            s[1].decoding=false; s[1].paused=true; s[1].held=std::make_shared<fnx::Engine::SeqState>(); s[1].held->tokens={1,2,3}; s[1].number=5; f.engine.available=0;
+            for(int i=0;i<3;++i) f.server->decode_step();
+            const std::string said=output.read(); int n=0; for(size_t at=0;(at=said.find("BWAIT 1 #5\n",at))!=std::string::npos;++at) ++n;
+            check(s[1].paused && n==(every ? 1 : 3),"a paused stream says that it waits, no more often than it is to");
+            check(said.find("BWAIT 0")==std::string::npos && said.find("BWAIT 2")==std::string::npos,"one that writes does not, nor does an empty slot"); }
+        {   // ... and a request that is let in once there are pages for its prompt, until there are
+            Capture output; Fixture f; f.server->wait_word=std::chrono::milliseconds(0); f.engine.histories[2]={}; f.engine.pages[2]=0; f.engine.available=0;
+            int windows=0; f.engine.after_settle=[&]{ if(++windows==3) f.engine.available=100; };
+            GenReq r; r.slot=2; r.seq=3; r.number=7; r.max_new=9; r.ids={11,12,13,14}; f.server->admit(r);
+            const std::string said=output.read(); const size_t waits=said.find("BWAIT 2 #7\n"), in=said.find("BADM 2 1");
+            check(waits!=std::string::npos && in!=std::string::npos && waits<in && said.find("BWAIT",in)==std::string::npos && said.find("BWAIT 0")==std::string::npos,
+                  "a request that waits for pages says so until it is let in"); }
         { Capture output; Fixture f; f.launch(); f.engine.eos=true; f.engine.after_settle=[&]{f.input.bstop_upto[0]=1;};
           f.server->decode_step(); f.idle(); check(!f.server->slots[0].decoding,"terminal group not finished");
           check(output.read().find("BDONE 0 2 stop ")!=std::string::npos,"EOS must precede concurrent cancellation as on sequential path"); }
