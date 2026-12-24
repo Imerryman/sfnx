@@ -6,8 +6,9 @@ busy report (five seconds) that lie wholly inside a phase count. A stream alone 
     window_rate.py --arms [--phases two,three] LABEL=RUN_DIR[,RUN_DIR...] ...      turns an hour AT EQUAL WORK by all the engine did, the first LABEL is what the others are held against
 
 agent_arms.py puts each turn's own first word at the common number of new tokens, but a read also holds up everybody else, and agents that happen to read less look faster by that: 91 to 129 tokens a second in the first
-arms on eight cards. So here: over the stretches in which all agents were at it, windows a second = W0 - s * tokens read a second (least squares, an arm at a time), and a turn of w windows and r new tokens, the common
-means, then comes 3600 * W0 / (w + s * r) times an hour, whoever does it. The intervals (95%) draw blocks of four stretches (20 s) anew, 2,000 times; what differs from load to load is not in them."""
+arms on eight cards. And a text that is easier to guess gives its windows more rows, which take longer. So here: over the stretches in which all agents were at it, windows a second = W0 - s * tokens read a second
+- q * (rows a window - the common mean), q from all arms together, W0 and s an arm at a time (least squares), and a turn of w windows and r new tokens, the common means, then comes 3600 * W0 / (w + s * r) times an
+hour, whoever does it. The intervals (95%) draw blocks of four stretches (20 s) anew, 2,000 times; what differs from load to load is not in them."""
 import json, random, re, statistics as st, sys
 from pathlib import Path
 
@@ -47,26 +48,36 @@ def really_new(T):   # a read that gave way to a shorter one comes back as "1 ne
     return T
 
 
-def stretches(run, phase):   # -> ([(windows a second, tokens read a second)], [(windows, new tokens) a turn], [seconds to a first word])
+def stretches(run, phase):   # -> ([(windows a second, tokens read a second, rows a window)], [(windows, new tokens) a turn], [seconds to a first word])
     for t in Path(run).glob("*.turns.jsonl"):
         log, T = t.with_name(t.name[:-len(".turns.jsonl")] + ".engine.log"), [r for r in really_new([r for r in map(json.loads, open(t)) if "error" not in r]) if r["phase"] == phase]
         who = sorted({r["who"] for r in T})
         if not log.exists() or not who or not (x := both(T, who)): continue
         reads, out, n = [(r["sent"] + r["first"] - max(1.0, r.get("prompt_ms") or 0) / 1e3, r["sent"] + r["first"], r["new"]) for r in T], [], 0
+        rows = 0
         for l in open(log, errors="replace"):
-            if l.startswith("batch acceptance: lane"): n += 1
+            if m := LANE.match(l): n += 1; rows += 1 + int(m[1])
             elif m := BUSY.match(l):
                 a, b = float(m[1]), float(m[2])
-                if x[0] <= a and b <= x[1]: out.append((n / (b - a), sum(new * max(0.0, min(b, hi) - max(a, lo)) / (hi - lo) for lo, hi, new in reads) / (b - a)))
-                n = 0
+                if x[0] <= a and b <= x[1] and n: out.append((n / (b - a), sum(new * max(0.0, min(b, hi) - max(a, lo)) / (hi - lo) for lo, hi, new in reads) / (b - a), rows / n))
+                n = rows = 0
         return out, [(r["bursts"], r["new"]) for r in T if r.get("bursts") and r["sent"] >= x[0] and r["last"] <= x[1]], [r["first"] for r in T]
     return [], [], []
 
 
-def line(x):   # windows a second = W0 - s * tokens read a second
-    w, r = st.fmean(a for a, _ in x), st.fmean(b for _, b in x)
-    d = sum((b - r) ** 2 for _, b in x)
-    s = max(0.0, -sum((a - w) * (b - r) for a, b in x) / d) if d else 0.0
+def row_cost(X):   # windows a second that one more row a window costs, the reads held still: from the ups and downs inside every arm, all arms together
+    a = b = c = d = e = 0.0
+    for x in X:
+        m = [st.fmean(y[i] for y in x) for i in range(3)]
+        for w, r, k in x: w, r, k = w - m[0], r - m[1], k - m[2]; a += r * r; b += r * k; c += k * k; d += r * w; e += k * w
+    det = a * c - b * b
+    return max(0.0, -(a * e - b * d) / det) if det > 1e-9 else 0.0
+
+
+def line(x, q, rows):   # windows a second = W0 - s * tokens read a second, at `rows` rows a window
+    v = [(w + q * (k - rows), r) for w, r, k in x]; w, r = st.fmean(a for a, _ in v), st.fmean(b for _, b in v)
+    d = sum((b - r) ** 2 for _, b in v)
+    s = max(0.0, -sum((a - w) * (b - r) for a, b in v) / d) if d else 0.0
     return w + s * r, s
 
 
@@ -80,22 +91,25 @@ def arms(args):
         X = {k: x for k, x in X.items() if len(x) >= 8}
         if not X: continue
         w, r = (st.fmean(t[i] for t in turns) for i in (0, 1))
-        hour = lambda x: (lambda W0, s: 3600 * W0 / (w + s * r))(*line(x))
-        print(f"\n{p}: a turn of {w:.0f} windows and {r:.0f} new tokens\n\n| | Stretches of 5 s | Windows a second | Tokens read a second | Turns an hour at equal work (95%) | Against the first | First word: 19 in 20 within, the longest |\n|---|---|---|---|---|---|---|")
-        base = None
+        rows = st.fmean(y[2] for x in X.values() for y in x)
+        hour = lambda x, q: (lambda W0, s: 3600 * W0 / (w + s * r))(*line(x, q, rows))
+        q0, blocks, drawn = row_cost(X.values()), {k: [x[i:i + 4] for i in range(0, len(x), 4)] for k, x in X.items()}, {k: [] for k in X}
+        for _ in range(2000):
+            Y = {k: [y for _ in b for y in b[rnd.randrange(len(b))]] for k, b in blocks.items()}; q = row_cost(Y.values())
+            for k, y in Y.items(): drawn[k].append(hour(y, q))
+        print(f"\n{p}: a turn of {w:.0f} windows and {r:.0f} new tokens, {rows:.2f} rows a window; one row more costs {q0:.1f} windows a second\n\n| | Stretches of 5 s | Windows a second | Tokens read a second | Rows a window "
+              "| Turns an hour at equal work (95%) | Against the first | First word: 19 in 20 within, the longest |\n|---|---|---|---|---|---|---|---|")
+        ends, base = lambda v: (lambda v: (v[50], v[1949]))(sorted(v)), next(iter(X))
         for k, x in X.items():
-            blocks = [x[i:i + 4] for i in range(0, len(x), 4)]
-            drawn = [hour([y for _ in blocks for y in blocks[rnd.randrange(len(blocks))]]) for _ in range(2000)]
-            q = lambda v: (lambda s: (s[50], s[1949]))(sorted(v))
-            if base is None: base, told = (hour(x), drawn), "-"
-            else: lo, hi = q([100 * (a / b - 1) for a, b in zip(drawn, base[1])]); told = f"{100 * (hour(x) / base[0] - 1):+.0f}% ({lo:+.0f} to {hi:+.0f})"
-            lo, hi = q(drawn); f = sorted(y for _, _, z in got[k] for y in z)
-            print(f"| {k} | {len(x)} | {st.fmean(a for a, _ in x):.1f} | {st.fmean(b for _, b in x):.0f} | {hour(x):.0f} ({lo:.0f} to {hi:.0f}) | {told} | {f[int(.95 * (len(f) - 1))]:.1f}, {f[-1]:.1f} s |")
-        edges, every = (0, 40, 110, 200, 330, 1e9), [r for x in X.values() for _, r in x]   # the same without a straight line: stretches with about as much read, held against each other
+            f, h = sorted(y for _, _, z in got[k] for y in z), hour(x, q0); lo, hi = ends(drawn[k])
+            if k == base: told = "-"
+            else: a, b = ends([100 * (i / j - 1) for i, j in zip(drawn[k], drawn[base])]); told = f"{100 * (h / hour(X[base], q0) - 1):+.0f}% ({a:+.0f} to {b:+.0f})"
+            print(f"| {k} | {len(x)} | {st.fmean(y[0] for y in x):.1f} | {st.fmean(y[1] for y in x):.0f} | {st.fmean(y[2] for y in x):.2f} | {h:.0f} ({lo:.0f} to {hi:.0f}) | {told} | {f[int(.95 * (len(f) - 1))]:.1f}, {f[-1]:.1f} s |")
+        edges, every = (0, 40, 110, 200, 330, 1e9), [r for x in X.values() for _, r, _ in x]   # the same without a straight line: stretches with about as much read, held against each other
         spans = list(zip(edges, edges[1:])); part = [sum(a <= r < b for r in every) / len(every) for a, b in spans]
-        print("\nWindows a second in stretches with about as much read, and at the mix all arms have together\n\n| | " + " | ".join(f"{a} to {b:.0f} tokens a second" if b < 1e9 else f"{a} and more" for a, b in spans) + " | at the common mix |\n|---|" + "---|" * (len(spans) + 1))
+        print("\nWindows a second in stretches with about as much read (at the common rows a window), and at the mix all arms have together\n\n| | " + " | ".join(f"{a} to {b:.0f} tokens a second" if b < 1e9 else f"{a} and more" for a, b in spans) + " | at the common mix |\n|---|" + "---|" * (len(spans) + 1))
         for k, x in X.items():
-            m = [[w_ for w_, r_ in x if a <= r_ < b] for a, b in spans]; got_ = [(q_, st.fmean(y)) for q_, y in zip(part, m) if y]
+            m = [[w_ + q0 * (k_ - rows) for w_, r_, k_ in x if a <= r_ < b] for a, b in spans]; got_ = [(q_, st.fmean(y)) for q_, y in zip(part, m) if y]
             print(f"| {k} | " + " | ".join(f"{st.fmean(y):.1f} ({len(y)})" if y else "-" for y in m) + f" | {sum(a * b for a, b in got_) / sum(a for a, _ in got_):.1f} |")
 
 
