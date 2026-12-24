@@ -275,6 +275,12 @@ five seconds in the server's log.
   the seed, and the results come 0.20 to 0.36 ms after the other cards' (eight cards, a kernel trace, 2026-12-24). The seed runs behind the results on a stream
   of its own, beside the sampler; the next draft and the card's next window wait for it. What is won is the part of the seed that the host's own work
   covers, so at most those 0.20 to 0.36 ms a window; not measured yet (`serve/ds41/seed.sh` is for that). The same bits. Needs two stages and the drafter on the head's first card. Off by default.
+- **`FNX_DS41_DRAFT_CARDS=1`**: the drafter's head and its chain of five steps run on all four cards of the last stage, each with its own words; behind every step the
+  cards tell each other their best. The drafter's blocks stay on the first card. **The same drafts, bit for bit:** no sum goes over the cards, and the largest score
+  wins wherever it lies, of equal ones the lowest word number, as on one card. It takes 52 MiB of each of the other three cards at the load, which costs the last
+  stage a few experts, and needs `FNX_DS41_DRAFT_AHEAD=1` and `FNX_DS41_DRAFT_FAST`. Expected 0.95 ms off a draft for one stream and 1.07 for two (derived, not
+  measured yet; `serve/ds41/draft_cards.sh` is for that). A draft waits until all four cards are through with what came before it, and no kernel of it stands
+  waiting for a card that still has other work. A card that never comes ends the draft after some 10 s, and the engine with it. Off by default.
 - **`FNX_DS41_SERVER_SLOTS=1`**: a stream stays in its slot. Without it one whose neighbour has ended leaves it, and stands still while the next
   prompt is read. `FNX_DS41_BULK_BESIDE` needs it to have anybody beside the read.
 - **The planner's row prices** are DeepSeek's: 29 ms for a window of one row, 4.6 for each more, 7 past the sixth (Flash-Next's: 10.8, 1.5, 1.8). For

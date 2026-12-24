@@ -98,6 +98,23 @@ Engine::Engine(Model& m,int max_ctx,int lanes):m_(m),max_ctx_(max_ctx){
             head.draft_tap = source->tap;
             head.draft_rows = source->seed_rows;
         }
+        if (ds41::draft_cards_option()) {
+            if (!d.part) throw std::runtime_error("FNX_DS41_DRAFT_CARDS=1 has to be set when the model is loaded, too: the stage's other cards keep room for it");
+            const Stage& sd = stage(stage_of(d.owner));
+            const auto card = [&](int c) {
+                auto& b = *cb_[(size_t) c];
+                return ds41::DsBlockSource::Card{b.dev, b.st, qweight(weight(b, "output.weight")), m.cards[c].v0, m.cards[c].v1};
+            };
+            std::vector<ds41::DsBlockSource::Card> others;
+            for (int c = sd.c0; c < sd.c0 + sd.nc; ++c)
+                if (c != d.owner) others.push_back(card(c));
+            const auto table = [&](const char* name) {
+                const auto& t = rt.draft_model->t(name);
+                if (t.type != T_BF16 || t.ne[0] != ds41::DS_MARKOV || t.ne[1] != ds41::VOCAB) throw std::runtime_error(std::string("FNX_DS41_DRAFT_CARDS: ") + name + " is not BF16 [129280][256]");
+                return reinterpret_cast<const uint16_t*>(t.data);
+            };
+            source->attach_cards(card(d.owner), others, table("markov_w1.weight"), table("markov_w2.weight"));
+        }
         source->exclusive([this, s = stage_of(d.owner)] { return bulk_gate(s); });
         owner.draft_state = head.draft_seed = source.get();
         block_source_ = std::move(source);

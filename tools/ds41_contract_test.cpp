@@ -27,6 +27,7 @@
 #include "../src/ds41_server_pair.hpp"
 #include "../src/ds41_admit_overlap.hpp"
 #include "../src/ds41_seed_turn.hpp"
+#include "../src/ds41_draft_cards.hpp"
 #include "../src/pipe.hpp"
 #include "../src/pipe_sched.hpp"
 #include "../src/gguf_layout.hpp"
@@ -2392,6 +2393,28 @@ void test_eight(const Layout& main, const Layout& eg, const Layout& draft) {
         reject([&] { reserve_eight(limited,tight); }, "VRAM");
         tight.available[7] = tight.props[7].bytes+1;
         reject([&] { reserve_eight(limited,tight); }, "VRAM");
+        {   // FNX_DS41_DRAFT_CARDS=1: the last stage's other cards keep room for their part of the drafter's head and chain, and nothing else changes
+            const auto with = [&] { return load_plan(p,main,4096,6,{},owner,scratch); };
+            setenv("FNX_DS41_DRAFT_CARDS", "1", 1);
+            reject(with, "FNX_DS41_DRAFT_AHEAD=1");
+            setenv("FNX_DS41_DRAFT_AHEAD", "1", 1), setenv("FNX_DS41_DRAFT_FAST", "2", 1);
+            if (owner != 4) reject(with, "the drafter on the last stage's first card");
+            else {
+                const auto shared = with();
+                expect(load.draft.part == 0 && shared.draft.part == draft_card_weights(VOCAB / 4) + draft_card_buffers(VOCAB / 4) + DRAFT_CARD_MARGIN && shared.draft.part < (size_t(56) << 20) &&
+                       shared.draft.reserve() == load.draft.reserve(), "what a card's part of the draft takes");
+                for (int k = 0; k < 8; ++k) {
+                    expect(shared.model.cards[k].usable == q.cards[k].usable - (k > 4 ? shared.draft.part : 0), "room kept on the last stage's other cards alone");
+                    expect(shared.memory[k].total() <= shared.model.cards[k].usable, "the shared draft's plan fits");
+                }
+                const auto lost = q.stages[1].resident - shared.model.stages[1].resident;
+                expect(shared.model.stages[0].resident == q.stages[0].resident && lost >= 0 && lost <= 24, "a few experts of the last stage at most");
+                std::printf("synthetic mixed=%d split=%d the draft's head and chain over four cards: %zu MiB each, %lld experts fewer\n", mixed, cut, shared.draft.part >> 20, (long long) lost);
+            }
+            setenv("FNX_DS41_DRAFT_CARDS", "2", 1);
+            reject(with, "0 or 1");
+            for (const char* v : {"FNX_DS41_DRAFT_CARDS", "FNX_DS41_DRAFT_AHEAD", "FNX_DS41_DRAFT_FAST"}) unsetenv(v);
+        }
         p.cards[owner].usable = load.draft.reserve();
         reject([&] { load_plan(p,main,4096,6,{},owner,scratch); }, "reserve exceeds");
     }

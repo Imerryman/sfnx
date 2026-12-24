@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
-"""seed_times.py LOG [SETTING]: a lab's runs with a setting off and on (FNX_DS41_SEED_BEHIND), run by run in the order they came: ms a window, of it the check and the draft, windows and drafts kept.
-Then what each kind of run takes less with it on, and how far two runs of the same arm lie apart: a difference no larger than that says nothing. Exit 1: a run has no partner."""
+"""seed_times.py LOG [SETTING [LANES:MS]]: a lab's runs with a setting off and on (FNX_DS41_SEED_BEHIND), run by run in the order they came: ms a window, of it the check and the draft, windows and drafts kept.
+Then what each kind of run takes less with it on, and how far two runs of the same arm lie apart: a difference no larger than that says nothing. Exit 1: a run has no
+partner, or with it on a draft for LANES streams does not take MS less (2:-0.7)."""
 import re
 import sys
 
@@ -15,7 +16,9 @@ def read(lines, setting):
     return runs
 
 
-def main(log, setting="FNX_DS41_SEED_BEHIND"):
+def main(log, setting="FNX_DS41_SEED_BEHIND", limit=""):
+    lanes, least = (int(limit.split(":")[0]), float(limit.split(":")[1])) if limit else (0, 0.0)
+    asked = not limit
     runs = read(open(log, errors="replace"), setting)
     print(f"  {setting.replace('FNX_DS41_', '')}  {'streams':22s} {'tok/s':>6s} {'ms a window':>11s} {'check':>6s} {'draft':>6s} {'windows':>7s} {'drafts kept':>12s}")
     for r in runs: print(f"  {r['on']:>{len(setting) - 9}s}  {r['name']:22s} {r['tps']:6.1f} {r['ms']:11.2f} {r['check']:6.2f} {r['draft'] or 0:6.2f} {r['windows']:7d} {r['kept']:5d} of {r['offered']:4d}")
@@ -27,7 +30,13 @@ def main(log, setting="FNX_DS41_SEED_BEHIND"):
         apart = max(max(r["ms"] for r in rs) - min(r["ms"] for r in rs) for rs in (off, on))
         rows = "" if len({r["windows"] for r in off + on}) == 1 else " (not the same number of windows in every run)"
         print(f"  {name}: with it a window {mean(on, 'ms') - mean(off, 'ms'):+.2f} ms (check {mean(on, 'check') - mean(off, 'check'):+.2f}, draft {mean(on, 'draft') - mean(off, 'draft'):+.2f}); two runs of an arm lie up to {apart:.2f} apart{rows}")
-    return int(lost)
+        if on[0]["lanes"] == lanes:
+            less = mean(on, "draft") - mean(off, "draft")
+            asked, ok = True, all(r["draft"] for r in off + on) and less <= least
+            lost |= not ok
+            print(f"  {name}: a draft for {lanes} streams has to take {-least:.2f} ms less and takes {-less:.2f}: {'yes' if ok else 'NO'}")
+    if not asked: print(f"  no run with {lanes} streams to judge by")
+    return int(lost or not asked)
 
 
 if __name__ == "__main__": sys.exit(main(*sys.argv[1:]))

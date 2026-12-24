@@ -1,6 +1,7 @@
 // Whole DSpark weights, work buffers and persistent rings on one target device.
 #pragma once
 #include "block_source.hpp"
+#include "ds41_draft_cards.hpp"
 #include "ds41_dspark.hpp"
 #include "ds41_seed_turn.hpp"
 #include "env.hpp"
@@ -50,6 +51,24 @@ public:
     ds41_attn::Window* rings=nullptr;
     void reset(int lane, cudaStream_t owner_stream);
     std::pair<char*, size_t> lane_state(int lane) const;
+    // FNX_DS41_DRAFT_CARDS (ds41_draft_cards.hpp): the head and the chain over this card and the others of its stage. first: this card's words of the head; others in the stage's order, each with its stream for windows and its
+    // words of the trunk's head as it holds them. w1, w2: the chain's tables on the host (BF16, [VOCAB][256])
+    struct Card {
+        int device = -1;
+        cudaStream_t stream = nullptr;
+        Q8S head;
+        int v0 = 0, v1 = 0;
+    };
+    void attach_cards(const Card& first, const std::vector<Card>& others, const uint16_t* w1, const uint16_t* w2);
+    bool lost() const override { return lost_; }
+    unsigned pass_end = MEET_PASSES;   // (a test has them begin again sooner)
+    int leave_out = -1;                // (a test's: this card of the stage gets nothing of the next draft)
+    // (a test's: rows to score as the blocks would leave them, [L][5][Q8_ROW], and the words before, on this card; the blocks are left out then. Set before the first draft)
+    const void* given_rows = nullptr;
+    const int* given_words = nullptr;
+    // (a test's: a card's part and its stream; [0] this one's)
+    std::pair<const DsPart*, cudaStream_t> card_part(size_t c) const { return {&parts_.at(c).p, parts_.at(c).at.stream}; }
+    const float* all_scores() const { return scratch_.logits; }   // (of a draft on one card)
 private:
     int device_, nlanes_;
     const int fast_ = draft_fast_option();
@@ -80,9 +99,26 @@ private:
     cudaGraphExec_t seed_graphs_[SEED_GRAPHS+1]={};
     std::function<std::unique_lock<std::mutex>()> lock_;
     std::unique_lock<std::mutex> lock() const { return lock_ && !remote_draft_stream_ ? lock_() : std::unique_lock<std::mutex>{}; }
+    struct Part {   // a card's side of the shared head and chain; [0] this one's
+        Card at;
+        DsPart p;
+        cudaEvent_t ready = nullptr;   // through with all that came before the draft; [0]: with the drafter's blocks and what they share
+        cudaGraphExec_t graphs[DS_LANES + 1] = {};
+    };
+    std::vector<Part> parts_;
+    cudaGraphExec_t front_[DS_LANES + 1] = {};
+    unsigned pass_ = 0, *pass_host_ = nullptr;   // page-locked
+    bool lost_ = false;
+    void front(int lanes);
+    void take_given(int lanes, cudaStream_t st);
+    void part(size_t card, int lanes);
+    void record_cards(int lanes);
+    void launch_cards(int lanes);
+    void begin_passes();
     void pass(int lanes, bool solo);
     void record(int lanes, bool solo);
     void record_seed(int rows);
     template<class T>T* alloc(size_t n);
+    template<class T>T* alloc_on(int device, size_t n);
 };
 }
