@@ -47,6 +47,14 @@ inline void ring_clear(const StageRing& r) {
     turns_clear(r.turns, 2);
 }
 
+// the slots that a sum's parts go to (dense_rows_send)
+inline SumSlots sum_slots(const StageRing& r, int call) {
+    SumSlots s;
+    for (int c = 0; c < r.count && c < 4; ++c) s.peer_in[c] = r.peer_in[c];
+    s.in0 = size_t(call & 1) * 3 * r.pitch * (N / 2 / 4), s.pitch = r.pitch, s.card = r.card, s.err = r.err;
+    return s;
+}
+
 namespace ring_detail {
 template <bool Ordered>
 __device__ inline void put(unsigned long long* p, float x, unsigned tag, unsigned* err) {
@@ -150,7 +158,8 @@ static __global__ void direct(StageRing r, float* x, int T, const unsigned* tagp
 // FROM: this card's values are not in x yet but as moe_combine finds them
 // LOOKS (FNX_DS41_THREE_LOOKS), with the witness apart: a thread's words of its chunk are all looked at first, on their way together, and then taken one after the other as before. Each word that was
 // whole is taken as it was seen (nobody else writes it again before a later launch's witness), and one that was not is waited for in its turn
-template <int COUNT, bool FROM = false, bool LOOKS = false>
+// SENT (FNX_DS41_SEND_EARLY): the parts for the others are on their way since the launch before (dense_rows_send); x has this card's chunk alone
+template <int COUNT, bool FROM = false, bool LOOKS = false, bool SENT = false>
 static __global__ void pairs(StageRing r, float* x, int T, int call, Combine f) {
     constexpr int WORDS = N / 2, LEN = WORDS / COUNT, STEPS = COUNT - 1;
     static_assert(N % (2 * COUNT) == 0, "a chunk is whole words");
@@ -163,6 +172,7 @@ static __global__ void pairs(StageRing r, float* x, int T, int call, Combine f) 
     };
     Patience patience(r.err);
     if ((int) blockIdx.x == data) return witness_apart(r.turns, r.card, COUNT, call & 1, call, patience);
+    if constexpr (!SENT)
     for (int e = tid; e < STEPS * T * LEN; e += nt) {   // my part of the others' chunks
         const int row = e / LEN, j = e - row * LEN, s = row / T, t = row - s * T, c = (r.card + STEPS - s) % COUNT;
         const float2 mine = own(t, c * LEN + j);
@@ -201,7 +211,8 @@ static __global__ void pairs(StageRing r, float* x, int T, int call, Combine f) 
 // Call numbers are the layer's 2*l and 2*l+1: a stage's sums alternate between the two sets of buffers. Tags are nonzero and <=
 // 0xffffff; clear both sets with all peers idle before restarting the tag.
 // from: what moe_combine would have put into x first, for RING_PAIRS
-inline void stage_sum(const StageRing& r, float* x, int T, const unsigned* tag, int call, cudaStream_t st, const Combine* from = nullptr) {
+inline void stage_sum(const StageRing& r, float* x, int T, const unsigned* tag, int call, cudaStream_t st, const Combine* from = nullptr, bool sent = false) {
+    if (sent && (r.mode != RING_PAIRS || r.count != 4 || !r.apart || from)) throw std::runtime_error("ds41 stage ring: parts that are sent already go with four cards, pairs of columns and the witness apart");
     if (from && (r.mode != RING_PAIRS || r.count < 2 || !from->part || !from->gmask || !from->sh || from->ps < N || from->ps % 2 || from->shs < N || from->shs % 2))
         throw std::runtime_error("ds41 stage ring: parts to add up on the way, with pairs of columns alone");
     // ds41 WP9d: one-card stages need no collective (pair3 range check).
@@ -218,7 +229,8 @@ inline void stage_sum(const StageRing& r, float* x, int T, const unsigned* tag, 
             StageRing q = r;
             q.turns.tag = tag;
             const Combine f = from ? *from : Combine{};
-            if (r.count == 4 && r.apart && tried(TRY_THREE_LOOKS)) {
+            if (sent) ring_detail::pairs<4, false, false, true><<<blocks,256,0,st>>>(q, x, T, call, f);
+            else if (r.count == 4 && r.apart && tried(TRY_THREE_LOOKS)) {
                 if (from) ring_detail::pairs<4, true, true><<<blocks,256,0,st>>>(q, x, T, call, f);
                 else ring_detail::pairs<4, false, true><<<blocks,256,0,st>>>(q, x, T, call, f);
             } else if (r.count == 2 && from) ring_detail::pairs<2, true><<<blocks,256,0,st>>>(q, x, T, call, f);

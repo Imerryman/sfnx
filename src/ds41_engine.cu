@@ -151,7 +151,8 @@ void layer_input(CardBuf& b,int l,int T,bool pending,bool taps){
     if(tap)ck(cudaMemcpy2DAsync(b.draft_taps+(l-ds41::DS_TARGET0)*N,ds41::DS_TAP_W*4,tap,N*4,N*4,T,cudaMemcpyDeviceToDevice,b.st),"DSpark taps");
 }
 // The attention's two output projections, from the split rows b.atq, b.atd into b.bo.
-void output_projections(CardBuf& b,const std::string& base,int T,DenseSet& dense){
+// call: the sum behind them, if the last one is to send its results straight to the cards that add them up (FNX_DS41_SEND_EARLY); -1: they are left in b.bo
+void output_projections(CardBuf& b,const std::string& base,int T,DenseSet& dense,int call=-1){
     const int cols=b.groups*4096;
     for(int g=0;g<b.groups;++g){
         dense.add(b,base+"attn_output_a.weight",b.atq+g*4096,b.atd+g*128,cols,b.z+g*1024,b.groups*1024,g*1024,1024);
@@ -159,7 +160,9 @@ void output_projections(CardBuf& b,const std::string& base,int T,DenseSet& dense
     }
     if(dense.n)dense.run(b,T);
     ds41::quantize_rows(b.z,b.groups*1024,b.groups*1024,nullptr,b.tmp_tq,b.tmp_td,T,b.st);
-    dense.add(b,base+"attn_output_b.weight",b.tmp_tq,b.tmp_td,b.groups*1024,b.bo);dense.run(b,T);
+    dense.add(b,base+"attn_output_b.weight",b.tmp_tq,b.tmp_td,b.groups*1024,b.bo);
+    if(call>=0){ds41::dense_rows_send(dense.s[0],T,ds41::sum_slots(b.ring,call),b.st,b.win.has(ds41::WIN_WEIGHTS_ONCE));dense.n=0;}
+    else dense.run(b,T);
 }
 // layer_attention with FNX_DS41_MERGE: the same numbers from half the launches. The projections wait for nothing but each other's inputs.
 void layer_attention_merged(CardBuf& b,int l,int T,bool pending,bool taps,const LayerShare& share){
@@ -209,8 +212,9 @@ void layer_attention_merged(CardBuf& b,int l,int T,bool pending,bool taps,const 
         }
     }
     ds41_attn::attention_rows(b.q,fweight(b,base+"attn_sinks.weight")+p.cards[b.logical].g0*8,at,256,bl.ratio,bl.ratio?b.sel:nullptr,b.apart,b.atq,b.atd,b.groups,T,b.st,b.win.has(ds41::WIN_LEAN_ATTENTION));
-    output_projections(b,base,T,dense);
-    if(!share.on)ds41::stage_sum(b.ring,b.bo,T,(unsigned*)(b.ctl+1),2*l,b.st);   // (else the FFN's boundary adds the parts up)
+    const bool early=ds41::tried(ds41::TRY_SEND_EARLY)&&!share.on&&T<=MAXT&&b.ring.count==4&&b.ring.mode==ds41::RING_PAIRS&&b.ring.apart&&b.win.has(ds41::WIN_LOADS_FIRST);
+    output_projections(b,base,T,dense,early?2*l:-1);
+    if(!share.on)ds41::stage_sum(b.ring,b.bo,T,(unsigned*)(b.ctl+1),2*l,b.st,nullptr,early);   // (else the FFN's boundary adds the parts up)
 }
 // A layer on one card in three parts, each launched on every card of the stage before the next. rows: a batch's lane table
 // (null: the card's own lane); pending: the layer before left its output in b.bo; taps: keep the draft's.

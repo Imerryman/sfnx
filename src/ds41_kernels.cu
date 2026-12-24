@@ -124,6 +124,21 @@ __device__ __forceinline__ void each_sum(const float (&a)[A][B], int lane, Put p
     if constexpr (FROM + G < ALL) each_sum<G, FROM + G>(a, lane, put);
 }
 
+// each_sum for neighbours: put(i, j, sum of a[i][j], sum of a[i][j + 1]) for even j, by one lane each. B even
+template <int FROM = 0, int A, int B, class Put>
+__device__ __forceinline__ void each_pair(const float (&a)[A][B], int lane, Put put) {
+    constexpr int ALL = A * B, LEFT = ALL - FROM < 32 ? ALL - FROM : 32, V = two_up(LEFT), SH = 5 - two_log(V);
+    static_assert(B % 2 == 0 && V >= 2, "whole pairs");
+    float v[V];
+#pragma unroll
+    for (int i = 0; i < V; ++i) v[i] = i < LEFT ? a[(FROM + i) / B][(FROM + i) % B] : 0.0f;
+    sum_halves<V, 16>(v, lane);
+    const float next = __shfl_xor_sync(FULL, v[0], 1 << SH);
+    const int at = FROM + (lane >> SH);
+    if (!(lane & ((2 << SH) - 1)) && at < ALL) put(at / B, at % B, v[0], next);
+    if constexpr (FROM + 32 < ALL) each_pair<FROM + 32>(a, lane, put);
+}
+
 // ---------------------------------------------------------------- the hyper-connections
 constexpr int HC_THREADS = 512, HC_SLOTS = HC_THREADS / 64;   // rows side by side in a share: two warps (64 columns) a row
 constexpr int HC_V = 2 + HC_MIX;                              // a (share, row)'s sums: X'^2, z^2, the 24 dots
@@ -1762,6 +1777,18 @@ static int dense_layout(int T, int rows, bool ahead) {
     if (ahead && T == 1) return 1;
     if (ahead && T > 2 && T <= 8 && (rows < 3072 || T >= 6)) return 2;
     return T > 2 || rows >= 8192 ? 4 : rows >= 3072 ? 2 : 1;
+}
+void dense_rows_send(const DenseSeg& s, int T, const SumSlots& to, cudaStream_t st, bool once, int per_warp) {
+    need(T >= 1 && T <= DR_ROWS && T <= to.pitch && s.w.q && s.w.d && s.xq && s.xd && s.y && s.rows == N && s.cols > 0 && s.cols % 32 == 0 && s.xs >= s.cols && s.xs % 32 == 0 && s.ys >= N && s.ys % 2 == 0 &&
+             (size_t) s.w.q % 16 == 0 && (size_t) s.xq % 16 == 0 && (size_t) s.y % 8 == 0 && to.card >= 0 && to.card < 4 && to.err && (per_warp == 0 || per_warp == 2 || per_warp == 4), "dense_rows_send: its arguments");
+    for (int c = 0; c < 4; ++c) need(c == to.card || to.peer_in[c], "dense_rows_send: a card's slots");
+    const int R = per_warp ? per_warp : std::max(2, dense_layout(T, N, true)), blocks = N / (R * (DR_THREADS / 32));
+    DenseArgs a{};
+    a.T = T, a.once = once, a.to = to;
+    for (int i = 0; i < DENSE_SEGS; ++i) a.s[i] = s, a.end[i] = blocks;
+    if (R == 2) dense_launch_as<2, false, true, true, true>(a, blocks, st);
+    else dense_launch_as<4, false, true, true, true>(a, blocks, st);
+    ck("dense_rows_send");
 }
 void dense_rows(const DenseSeg* s, int n, int T, cudaStream_t st, int per_warp, bool halves, bool ahead, bool once) {
     need_rows(T, "dense_rows");

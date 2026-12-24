@@ -316,6 +316,15 @@ struct DenseSeg {
 };
 constexpr int DENSE_SEGS = 6;
 // up to DENSE_SEGS of them in one launch, per_warp (1, 2, 4; 0: by their size) rows a warp: q8s_gemv's bits for each
+// Where a stage's four cards want the parts of a sum (ds41_ring.cuh, pairs): a card's words of set `call & 1`, from in0 on
+struct SumSlots {
+    unsigned long long* peer_in[4] = {};
+    size_t in0 = 0;
+    int pitch = 0, card = 0;
+    unsigned* err = nullptr;
+};
+// one matrix of N rows whose results go into those slots, the card's own quarter of each row into s.y; the others' columns there are left as they were (FNX_DS41_SEND_EARLY). T <= 16, with loads ahead
+void dense_rows_send(const DenseSeg& s, int T, const SumSlots& to, cudaStream_t st, bool once = false, int per_warp = 0);
 void dense_rows(const DenseSeg* s, int n, int T, cudaStream_t st, int per_warp = 0, bool halves = false, bool ahead = false, bool once = false);   // ahead: with halves (FNX_DS41_LOADS_FIRST); once: with ahead
 // and in spare blocks of the same launch a boundary's mixing numbers (T <= MAXT)
 void dense_rows_mixing(const DenseSeg* s, int n, int T, const StageShare& share, const ShareMixing& m, cudaStream_t st, bool halves = false, bool ahead = false, bool once = false);

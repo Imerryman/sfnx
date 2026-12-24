@@ -13,11 +13,14 @@ struct DenseArgs {
     int end[DENSE_SEGS];   // each segment's blocks end here
     int T;
     bool once;             // the weights as weight16 has them (with AHEAD)
+    SumSlots to;           // SEND
     ShareMix mix;          // MIX: the blocks from there on, one a row, make a boundary's mixing numbers (ds41_share.cuh)
 };
 // AHEAD (FNX_DS41_LOADS_FIRST): all of a step's loads before its sums, held there by a warp's barrier. Else as the compiler puts them, by turns with the sums that they are for: up to six
 // round trips to the memory one after another for each 512 columns (4 x 4 rows; 5 x 4 have one). The same sums in the same order
-template <int TM, int R, bool MIX = false, bool HALVES = false, bool AHEAD = false>
+// SEND (FNX_DS41_SEND_EARLY): attention's last projection. Two neighbouring rows are two columns of its output, a word of the sum between the four cards: the lanes that hold them put them together and
+// write them where pairs would have put them in its first loop, from a row that it read again. The idea is Astra's (B9, 2026-12-24)
+template <int TM, int R, bool MIX = false, bool HALVES = false, bool AHEAD = false, bool SEND = false>
 __global__ void __launch_bounds__(DR_THREADS) k_dense_rows(DenseArgs a) {
     const int bx = blockIdx.x;
     if constexpr (MIX)
@@ -122,6 +125,21 @@ __global__ void __launch_bounds__(DR_THREADS) k_dense_rows(DenseArgs a) {
                 }
         }
     }
+    if constexpr (SEND) {
+        static_assert(HALVES && AHEAD && R % 2 == 0, "whole pairs a warp");
+        float by_row[TM][R];   // (a value and its neighbour's then lie side by side: their sums are made in the same tree wherever they lie)
+#pragma unroll
+        for (int t = 0; t < TM; ++t)
+#pragma unroll
+            for (int r = 0; r < R; ++r) by_row[t][r] = acc[r][t];
+        return each_pair(by_row, lane, [&](int t, int r, float x, float y) {
+            constexpr int LEN = N / 2 / 4;
+            if (t >= T) return;
+            const int w = (row0 + r) / 2, c = w / LEN, k = a.to.card + 3 - c & 3;
+            if (c == a.to.card) *reinterpret_cast<float2*>(s.y + (size_t) t * s.ys + row0 + r) = make_float2(x, y);
+            else put_pair(a.to.peer_in[c] + a.to.in0 + ((size_t) k * a.to.pitch + t) * LEN + w % LEN, x, y, a.to.err);
+        });
+    }
     if constexpr (HALVES && R * TM > 1)
         return each_sum(acc, lane, [&](int r, int t, float x) { if (r < live && t < T) s.y[(size_t) t * s.ys + row0 + r] = x; });
 #pragma unroll
@@ -134,16 +152,16 @@ __global__ void __launch_bounds__(DR_THREADS) k_dense_rows(DenseArgs a) {
             if (lane == 0 && r < live && t < T) s.y[(size_t) t * s.ys + row0 + r] = x;
         }
 }
-template <int R, bool MIX, bool HALVES, bool AHEAD>
+template <int R, bool MIX, bool HALVES, bool AHEAD, bool SEND = false>
 void dense_launch_as(const DenseArgs& a, int blocks, cudaStream_t st) {
-#define ROWS(n) case n: k_dense_rows<n, R, MIX, HALVES, AHEAD><<<blocks, DR_THREADS, 0, st>>>(a); break;
+#define ROWS(n) case n: k_dense_rows<n, R, MIX, HALVES, AHEAD, SEND><<<blocks, DR_THREADS, 0, st>>>(a); break;
     switch (a.T) {
         ROWS(1) ROWS(2) ROWS(3) ROWS(4) ROWS(5) ROWS(6)
 #undef ROWS
-        case 7: case 8: k_dense_rows<8, R, MIX, HALVES, AHEAD><<<blocks, DR_THREADS, 0, st>>>(a); break;
+        case 7: case 8: k_dense_rows<8, R, MIX, HALVES, AHEAD, SEND><<<blocks, DR_THREADS, 0, st>>>(a); break;
         default:
-            if (a.T <= 12) k_dense_rows<12, R, MIX, HALVES, AHEAD><<<blocks, DR_THREADS, 0, st>>>(a);
-            else k_dense_rows<DR_ROWS, R, MIX, HALVES, AHEAD><<<blocks, DR_THREADS, 0, st>>>(a);
+            if (a.T <= 12) k_dense_rows<12, R, MIX, HALVES, AHEAD, SEND><<<blocks, DR_THREADS, 0, st>>>(a);
+            else k_dense_rows<DR_ROWS, R, MIX, HALVES, AHEAD, SEND><<<blocks, DR_THREADS, 0, st>>>(a);
     }
 }
 template <int R, bool MIX = false>

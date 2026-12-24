@@ -237,6 +237,105 @@ void sum_bytes() {
     s.wait(), with(0, false);
     s.each([&](Stage::Card& a, int k) { ++checks; if (k + 1 < Stage::CARDS && !(a.err.get()[0] & 1u)) throw std::runtime_error("a card that never came was not noticed"); });
 }
+// Attention's last projection and the sum behind it, for one card: 5,120 rows of Q8_0 over 2,048 columns (a card's two groups of eight heads), as output_projections and layer_attention_merged launch them
+struct LastProjection {
+    static constexpr int COLS = 2048;
+    Buf<int8_t> q{any_bytes<int8_t>(size_t(N) * COLS)}, xq{any_bytes<int8_t>(size_t(Stage::ROWS) * COLS)};
+    Buf<uint16_t> d{Experts::halves(size_t(N) * COLS / 32)};
+    Buf<float> xd;
+    static std::vector<float> scales() { auto v = normals(size_t(Stage::ROWS) * COLS / 32, .01f); for (auto& x : v) x = std::fabs(x); return v; }
+    LastProjection() : xd(scales()) {}
+    void run(Stage::Card& a, int T, int call, bool early, int per_warp) {
+        const K::DenseSeg seg{{q.p, d.p, nullptr}, xq.p, xd.p, a.x.p, N, COLS, COLS, N};
+        if (early) K::dense_rows_send(seg, T, K::sum_slots(a.ring, call), a.st, true, per_warp);
+        else K::dense_rows(&seg, 1, T, a.st, per_warp, true, true, true);
+        K::stage_sum(a.ring, a.x.p, T, a.tag.p, call, a.st, nullptr, early);
+    }
+};
+void early_bytes() {
+    Stage s;
+    std::vector<std::unique_ptr<LastProjection>> w;
+    s.each([&](Stage::Card&, int) { w.push_back(std::make_unique<LastProjection>()); });
+    constexpr int CALLS = 6;   // attention's sums with a projection before them, the FFN's between them: as in a window's layers
+    std::vector<std::vector<float>> ffn;
+    for (int k = 0; k < Stage::CARDS; ++k) ffn.push_back(normals(size_t(Stage::ROWS) * N));
+    for (int again = 0; again < 6; ++again)
+        for (const int T : {1, 2, 3, 4, 5, 6, 7, 8, 11, 12, 16})
+            for (const int per_warp : {0, 2, 4}) {
+                std::vector<std::vector<float>> got[2];
+                for (const bool early : {false, true}) {
+                    s.next_tag();
+                    std::vector<std::unique_ptr<Buf<float>>> kept, in;
+                    s.each([&](Stage::Card&, int k) { kept.push_back(std::make_unique<Buf<float>>(size_t(CALLS) * T * N)), in.push_back(std::make_unique<Buf<float>>(ffn[size_t(k)])); });
+                    s.each([&](Stage::Card& a, int k) {
+                        for (int call = 0; call < CALLS; ++call) {
+                            if (again && (call + k + again) % 4 == 0) k_late<<<1, 1, 0, a.st>>>(again % 2 ? 20 : 250 * (k + 1));
+                            if (call % 2) ck(cudaMemcpyAsync(a.x.p, in[size_t(k)]->p, size_t(T) * N * 4, cudaMemcpyDeviceToDevice, a.st)), K::stage_sum(a.ring, a.x.p, T, a.tag.p, call, a.st);
+                            else w[size_t(k)]->run(a, T, call, early, per_warp);
+                            ck(cudaMemcpyAsync(kept[size_t(k)]->p + size_t(call) * T * N, a.x.p, size_t(T) * N * 4, cudaMemcpyDeviceToDevice, a.st));
+                        }
+                    });
+                    s.wait();
+                    s.each([&](Stage::Card& a, int k) {
+                        got[early].push_back(kept[size_t(k)]->get());
+                        if (a.err.get()[0]) throw std::runtime_error("a projection that sends: error bits " + std::to_string(a.err.get()[0]));
+                        for (const auto x : a.in.get()) if (x) throw std::runtime_error("a projection that sends: a word that nobody cleared");
+                    });
+                    s.each([&](Stage::Card&, int k) { kept[size_t(k)].reset(), in[size_t(k)].reset(); });
+                }
+                for (int k = 0; k < Stage::CARDS; ++k) {
+                    same(got[0][size_t(k)], got[1][size_t(k)], "the projection and its sum, T=" + std::to_string(T) + ", " + std::to_string(per_warp) + " rows a warp, card " + std::to_string(k));
+                    if (std::none_of(got[0][size_t(k)].begin(), got[0][size_t(k)].begin() + N, [](float v) { return v != 0.f; })) throw std::runtime_error("a projection of zeros shows nothing");
+                }
+            }
+    s.each([&](Stage::Card&, int k) { w[size_t(k)].reset(); });
+}
+// us of `body(card, k, call, fresh)`, today's and the new way: the slowest of the four cards; what: the setting. launches: of it in a check through 40 layers
+template <class F> void on_four(Stage& s, const std::string& what, const std::string& name, int T, int launches, F body) {
+    constexpr int CALLS = 40, REPS = 3;
+    for (const bool alone : {false, true}) {
+        std::vector<cudaGraphExec_t> x[3];
+        for (int w = 0; w < 3; ++w)
+            if (w || !alone) s.each([&](Stage::Card& a, int k) {
+                cudaGraph_t g;
+                cudaGraphExec_t e;
+                ck(cudaStreamBeginCapture(a.st, cudaStreamCaptureModeThreadLocal));
+                for (int call = 0; call < CALLS; ++call) { if (!alone) a.other(a.st); if (w) body(a, k, call, w == 2); }
+                ck(cudaGetLastError()), ck(cudaStreamEndCapture(a.st, &g)), ck(cudaGraphInstantiate(&e, g, 0)), ck(cudaGraphDestroy(g)), x[w].push_back(e);
+            });
+        const auto us = [&](int w) {
+            std::vector<double> took;
+            for (int r = 0; r < REPS; ++r) {
+                s.next_tag();
+                cudaEvent_t e0[Stage::CARDS], e1[Stage::CARDS];
+                s.each([&](Stage::Card&, int k) { ck(cudaEventCreate(&e0[k])), ck(cudaEventCreate(&e1[k])); });
+                s.each([&](Stage::Card& a, int k) { ck(cudaEventRecord(e0[k], a.st)), ck(cudaGraphLaunch(x[w][size_t(k)], a.st)), ck(cudaEventRecord(e1[k], a.st)); });
+                double most = 0;
+                s.each([&](Stage::Card&, int k) { float ms; ck(cudaEventSynchronize(e1[k])), ck(cudaEventElapsedTime(&ms, e0[k], e1[k])), most = std::max(most, 1000. * ms / CALLS), cudaEventDestroy(e0[k]), cudaEventDestroy(e1[k]); });
+                took.push_back(most);
+            }
+            std::sort(took.begin(), took.end());
+            return took[REPS / 2];
+        };
+        for (int w = 0; w < 3; ++w) if (!x[w].empty()) (void) us(w);   // (thrown away)
+        const double base = alone ? 0 : us(0);
+        const auto t = by_turns([&] { return us(1); }, [&] { return us(2); });
+        if (!alone) { Pair all; all.add({t.today - base, t.fresh - base}, launches), a_check(what.c_str(), T, all); }
+        std::printf("  %s, T=%-2d %-18s %7.2f -> %7.2f us (%+6.2f, %+5.1f%%, apart %.2f)\n", name.c_str(), T, alone ? "in a loop" : "behind other code", t.today - base, t.fresh - base, t.fresh - t.today, 100 * (t.fresh - t.today) / (t.today - base), t.apart);
+        std::fflush(stdout);
+        for (auto& v : x) for (auto e : v) cudaGraphExecDestroy(e);
+    }
+}
+void early_times() {
+    Stage s;
+    std::vector<std::unique_ptr<LastProjection>> w;
+    s.each([&](Stage::Card&, int) { w.push_back(std::make_unique<LastProjection>()); });
+    std::puts("FNX_DS41_SEND_EARLY, the slowest of four cards");
+    for (const int T : {3, 4, 6, 8, 12, 16})
+        on_four(s, "SEND_EARLY", "the last projection and its sum", T, 40, [&](Stage::Card& a, int k, int call, bool early) { w[size_t(k)]->run(a, T, call, early, 0); });
+    s.each([&](Stage::Card&, int k) { w[size_t(k)].reset(); });
+    s.each([](Stage::Card& a, int) { if (a.err.get()[0]) throw std::runtime_error("a sum's error bits"); });
+}
 void sum_times() {
     Stage s;
     constexpr int CALLS = 40, REPS = 3;
@@ -334,19 +433,23 @@ void times(cudaStream_t st) {
 int main(int argc, char** argv) {
     try {
         const std::string what = argc > 1 ? argv[1] : "check";
-        if (argc > 2 || (what != "check" && what != "time")) throw std::runtime_error("usage: ds41_tries_kern_test [check|time]");
+        if (argc > 2 || (what != "check" && what != "time" && what != "early-check" && what != "early-time")) throw std::runtime_error("usage: ds41_tries_kern_test [check|time|early-check|early-time]");
         int cards = 0;
         ck(cudaGetDeviceCount(&cards));
         cudaStream_t st;
         ck(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking));
         Parts part;
-        if (what == "check") {
+        if (what == "early-check" || what == "early-time") {   // (B9 alone)
+            if (cards != 4) throw std::runtime_error("four cards");
+            if (what == "early-check") part("a projection that sends", [&] { early_bytes(); });
+            else part("times of a projection that sends", [&] { early_times(); });
+        } else if (what == "check") {
             part("boundaries", [&] { boundary_bytes(st); });
             part("experts", [&] { expert_bytes(st); });
-            if (cards == 4) part("sums of four cards", [&] { sum_bytes(); });
+            if (cards == 4) part("a projection that sends", [&] { early_bytes(); }), part("sums of four cards", [&] { sum_bytes(); });
         } else {
             part("times", [&] { times(st); });
-            if (cards == 4) part("times of four cards", [&] { sum_times(); });
+            if (cards == 4) part("times of a projection that sends", [&] { early_times(); }), part("times of four cards", [&] { sum_times(); });
         }
         if (cards != 4) std::printf("the sums of four cards: NOT RUN, %d visible\n", cards);
         ck(cudaSetDevice(0)), ck(cudaStreamDestroy(st));
