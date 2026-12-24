@@ -112,11 +112,16 @@ struct CpuPool::Dispatch {
 
     static constexpr size_t PIECE = 16384;   // bytes: 4 us at a thread's share of the memory's speed, so `piece` is no crowd
     static constexpr size_t LOOK = 2048;     // bytes between two looks whether the guess still stands, half a microsecond
-    // A ring wakes so many, and each of those as many again while there are jobs: each wake-up costs the one who gives it, and
-    // the caller has jobs of its own. With 4 threads a part on a virtual machine, a call after 3 ms / 200 ms of sleep took
-    // 763 / 890 us with 1, 711 / 818 with 2, 708 / 791 with 4 and 692 / 767 with all at once (awake: about 580)
+    // A ring wakes so many, and each of those as many again while there are jobs. 64: all at once, up to 64 threads a part.
+    // Measured with tools/cpu_pool_wake_bench.cpp on two E5-2697 v4, 17 threads a part: a small call after so long asleep, the
+    // mean of the runs' medians in us (4 and 64: 8 and 7 runs; 2: one run)
+    //                            awake    3 ms   30 ms  200 ms
+    //     2                        152     392     491     537
+    //     4                        148     330     421     466
+    //     64                       149     290     381     420
+    //     the pool before this     152     325     414     468
 #ifndef FNX_WAKE_FAN
-#define FNX_WAKE_FAN 4
+#define FNX_WAKE_FAN 64
 #endif
     static constexpr int FAN = FNX_WAKE_FAN;
 
