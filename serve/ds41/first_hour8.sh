@@ -10,7 +10,7 @@
 #                                                          experts on the cards, free memory (17 min a load). Turns an hour at equal work decide: another cut than 20 has to bring 3%
 #                                                          and more than two loads of one cut differ by, and nothing else may get clearly worse (first word, long reads, free memory). EXTRA="VAR=... ...": more settings
 #   first_hour8.sh turns BUILD8 CUT [VAR=...]              those turns with another setting: FNX_DS41_ADAPT_BACKED=100, once the box has 202 GB for it (10 min)
-#   first_hour8.sh writers BUILD8 CUT                      only writing, one and two, with the phase counters: the planner's prices for this cut (row_prices.py, 10 min)
+#   first_hour8.sh writers BUILD8 CUT [VAR=...]            only writing, one and two, with the phase counters: the planner's prices for this cut (row_prices.py, 10 min)
 #   first_hour8.sh candidate BUILD8 CUT [VAR=...]          the server as it would serve: every phase, then the captured sessions with whole replies (30 min)
 #   first_hour8.sh arms BUILD8 CUT [VAR=...]               does the served profile beat the plain engine? Plain (no slots for a lone one, no sharing, the old give-way rule), then the
 #                                                          profile with reads of 256 tokens and more sharing the cards with writers, then of 1,024 and more; plain again if that does not
@@ -183,7 +183,7 @@ case ${1:-} in
         mapfile -t runs < <(newest "cut$N-*" "${#list[@]}"); beside "${runs[@]}"; facts "${runs[@]}"
         declare -A of; for k in "${!list[@]}"; do of[${list[k]}]+=",${runs[k]}"; done; sides=(); for cut in $(printf '%s\n' "${list[@]}" | awk '!s[$0]++'); do sides+=("cut$cut=${of[$cut]#,}"); done
         judge --phases two,three "${sides[@]}"; fair "${sides[@]}";;
-    writers) held "writers8-$3" "$2" 1000 writers8.sh "$3";;
+    writers) held "writers8-${AS:-$3}" "$2" 1000 writers8.sh "$3" "${@:4}";;
     turns) turns "${@:2}";;
     candidate) profile "${FROM:-1024}"; held "candidate$N-${3:-22}" "$2" 3000 candidate.sh "${3:-22}" LABEL=eight "POOL=$POOL" "${clean[@]}" "${@:4}";;
     arms) arms "${@:2}";;
