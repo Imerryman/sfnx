@@ -102,6 +102,9 @@ through the model that many rows at a time, a layer at a time, one chunk on each
 - A layer's cold experts are wanted once for the whole chunk, not once for every 32 rows of it. Either the CPU computes one (a read from RAM and
   a little for every row) or the stage's cards get a copy (0.8 ms of the links two cards share, whatever its rows). `FNX_DS41_BULK_COPY=1` deals
   them out so that both sides end together; 0 copies none, 2 all.
+- The copies go through buffers of four experts, up to six a card: as many as fit into room that the attention half of the same layer takes there anyway, and three at
+  least. With three the fourth copy waited for all the layer's experts in VRAM. Six buffers read the first 132,000 tokens of a conversation in 50.9 s, not 54.6, and 114,000
+  behind a shared beginning in 40.6 s, not 44.8 (eight cards). The same bits, and no expert less in VRAM. Reads under about 2,000 tokens gain nothing.
 - **Rows nobody will read again are left out** (`FNX_DS41_BULK_SKIP=1`). Above layer 20 a row is seen only by the 127 behind it, so a layer needs a
   prompt's last 128 rows and 127 more for every layer above it: all of them up to layer 20, 2,414 at layer 21, 128 at layer 39. What is
   kept does not change by a bit; the contract test walks what reads what and holds the rule to it. The draft begins from the last 128 rows,
