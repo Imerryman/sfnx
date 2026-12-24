@@ -263,6 +263,45 @@ void reads_in_line() {
         t.bgen(0,300); t.steps={[&] { t.e.in_line.at(1).begun=true; fnx::Engine::line_option.off=true; t.bgen(1,200); }, [&] { t.e.in_line.at(1).through=true; t.ask("QUIT"); }};
         t.run(); fnx::Engine::line_option.off=false; t.expect("DONE 300 length; BADM 0 1; BT 0 17; PP 200 200; BT 0 17; T 17; DONE 200 length; BADM 1 1","turned off with one on its way"); }
 }
+// FNX_DS41_BALANCE: who begins together goes by the rows that each has in hand
+void shared_out() {
+    struct Err { FILE* file=std::tmpfile(); int saved=dup(STDERR_FILENO); Err() { std::fflush(stderr); dup2(fileno(file),STDERR_FILENO); }
+        std::string end() { std::fflush(stderr); dup2(saved,STDERR_FILENO); std::rewind(file); std::string out; char b[512]; while(std::fgets(b,sizeof b,file)) out+=b; return out; }
+        ~Err() { dup2(saved,STDERR_FILENO); close(saved); std::fclose(file); } };
+    using Groups=std::vector<std::vector<int>>;
+    const auto writes=[](Fixture& f,const std::vector<int>& have) { for(size_t i=0;i<have.size();++i) { auto& sl=f.server->slots[i]; sl.decoding=true; sl.seq=long(i)+1; sl.max_new=1<<30; sl.produced=1; sl.bl.lane=sl.lane;
+        sl.bl.ctx={int(41+i)}; sl.bl.drafts.assign(size_t(have[i]-1),0); sl.t0=std::chrono::steady_clock::now(); f.engine.histories[size_t(sl.lane)]={1,2}; } };
+    struct Set { explicit Set(const char* how) { if(how) setenv("FNX_DS41_BALANCE",how,1); } ~Set() { unsetenv("FNX_DS41_BALANCE"); } };
+    const auto make=[](const char* how) { const Set set(how); return std::make_unique<Fixture>(4); };
+    const Groups ever={{0,1},{2,3}}, evened={{0,2},{1,3}};
+    for(const char* how:{"1","0",(const char*)nullptr}) {
+        auto f=make(how); writes(*f,{7,6,1,2}); f->engine.telling=true; Capture output; f->server->decode_step(); const bool on=how && *how=='1';
+        check(f->engine.groups==(on ? evened : ever),"7 6 1 2 rows: 8 and 8, or as ever 13 and 3");
+        f->engine.groups.clear(); for(int k=0;k<4;++k) f->server->decode_step();
+        const auto& g=on ? evened : ever; check(f->engine.groups==Groups({g[0],g[1],g[0],g[1]}),"the two groups stay as they began");
+        f->server->drain_pipe(); std::istringstream all(output.read()); int n=0; for(std::string w,slot,token; all>>w;) if(w=="BT") { all>>slot>>token; ++n; check(std::stoi(token)/1000==std::stoi(slot)+1,"a word went to another stream"); }
+        check(n==12,"every window's words"); f->idle(); }
+    {   auto f=make("1"); writes(*f,{10,9,1,1}); f->server->decode_step(); check(f->engine.groups==evened && f->server->slots[0].bl.rows()==10 && f->server->slots[1].bl.rows()==9,"no draft is cut where the other window has room");
+        f->server->drain_pipe(); auto o=make("0"); writes(*o,{10,9,1,1}); o->server->decode_step(); check(o->engine.groups==ever && o->server->slots[0].bl.rows()+o->server->slots[1].bl.rows()==fnx::MAXT,"as ever they are cut"); o->server->drain_pipe(); }
+    {   auto f=make("1"); writes(*f,{3,3,2,3}); f->server->decode_step(); check(f->engine.groups==ever,"a difference of one row is left as it is"); f->server->drain_pipe(); }
+    {   auto f=make("1"); writes(*f,{2,2,6,1}); f->server->newcomer=3; f->server->decode_step(); f->server->newcomer=-1; check(f->engine.groups==Groups({{2,3},{0,1}}),"a new one goes with the first window");
+        f->server->drain_pipe(); auto o=make("0"); writes(*o,{2,2,6,1}); o->server->newcomer=3; o->server->decode_step(); check(o->engine.groups==Groups({{0,3},{1,2}}),"as ever"); o->server->newcomer=-1; o->server->drain_pipe(); }
+    {   // nobody has room to give: their drafts end with their pages, and they begin as ever
+        auto f=make("1"); writes(*f,{7,6,1,2}); f->engine.paged=true; f->engine.available=0; for(int i=0;i<4;++i) f->engine.histories[size_t(i)].assign(fnx::KVP_POS-3,7);
+        f->server->decode_step(); check(f->engine.groups==ever && f->server->slots[0].bl.rows()==2,"short of pages"); f->server->drain_pipe(); }
+    {   auto f=make("1"); writes(*f,{7,6}); f->server->decode_step(); check(f->engine.groups==Groups({{0},{1}}),"two streams"); f->server->drain_pipe(); }
+    {   // a lab's file, looked at whenever two windows begin, and the lines about it
+        const std::string file="/tmp/sfnx_server_test.balance."+std::to_string(getpid()); const auto put=[&](const char* s) { FILE* x=std::fopen(file.c_str(),"w"); std::fputs(s,x); std::fclose(x); };
+        put("0\n"); setenv("FNX_DS41_BALANCE_LOG","1",1); auto f=make(file.c_str()); unsetenv("FNX_DS41_BALANCE_LOG"); Err err;
+        for(const char* s:{"0\n","1\n","","0"}) { put(s); f->engine.groups.clear(); writes(*f,{7,6,1,2}); f->server->decode_step(); f->server->drain_pipe(); check(f->engine.groups[1]==(*s=='0' ? ever : evened)[1],"the file says it, and an empty one nothing new"); }
+        writes(*f,{7,6,1,2}); f->server->decode_step(); for(int k=0;k<8;++k) f->server->decode_step(); f->server->drain_pipe();
+        const std::string said=err.end(); int begin=0,went=0; std::istringstream is(said); std::string last; for(std::string l; std::getline(is,l);) if(l.rfind("sfnx: two windows begin:",0)==0) ++begin; else if(l.rfind("sfnx: two windows went on:",0)==0) ++went,last=l;
+        check(said.find("sfnx: two windows begin: 0:7 1:6 2:1 3:2, new -1, halves 13+3, shared out 8+8, 1 change sides; on\n")!=std::string::npos && begin==5 && went==5,"a line for every start, and one for its windows");
+        check(std::count(last.begin(),last.end(),'@')==8 && last.rfind("sfnx: two windows went on: 13@",0)==0,"the rows of eight windows"); std::remove(file.c_str());
+        std::string why; try { make("/tmp/there/is/none"); } catch(const std::exception& ex) { why=ex.what(); } check(why.find("does not begin with 0 or 1")!=std::string::npos,"no such file"); why.clear();
+        try { make("2"); } catch(const std::exception& ex) { why=ex.what(); } check(why.find("0, 1 or a file's path")!=std::string::npos,"another value"); why.clear();
+        fnx::two_groups=false; try { make("1"); } catch(const std::exception& ex) { why=ex.what(); } fnx::two_groups=true; check(why.find("two windows on their way")!=std::string::npos,"a server with one window at a time"); }
+}
 // Any order of things, by chance: a front end that asks, stops, makes others give way and quits when it likes, reads that get on when they like, and a pool so small that somebody is short of pages most of the time.
 // It asks as clients do: conversations of which some begin alike, and some branch off from another; the next turn goes on from all that was said or from most of it; and whoever gave way comes back. The lanes are got
 // ready as the real session does it (Engine::real). Whatever is asked for has one answer, no word before it, and one end; who fits is not refused; nobody goes in line whom nobody wants any more, nor does a stage begin them there; and the server hears a QUIT or the end of its input. So
@@ -437,6 +476,7 @@ void any_order() {
 }
 int main() {
     try {
+        shared_out();
         { Fixture f; f.launch(); check(f.server->best_slot({11,12,13},2)==2,"prefix selection"); f.idle(); }
         { Fixture f; f.launch(); f.engine.available=0; check(f.server->make_room(1,-1),"park did not make room"); f.idle(); check(f.engine.parks==1,"real idle session not parked"); }
         { Fixture f; f.launch(); f.engine.lent=true; f.server->slots[2].idle_since=std::chrono::steady_clock::now()-IDLE_PARK;
