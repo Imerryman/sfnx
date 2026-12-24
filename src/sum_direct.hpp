@@ -16,6 +16,7 @@ struct SumDirect {
     int rows = MAXT;   // what its buffers hold: a window's, or SUM_PF_ROWS
     unsigned long long *in = nullptr, *ag = nullptr;                  // this card's (sum_direct_in_words, _ag_words)
     unsigned long long *peer_in[NCARD] = {}, *peer_ag[NCARD] = {};    // every card's
+    unsigned long long *pick = nullptr, *peer_pick[NCARD] = {};       // rows_gather's picks (rows_pick_words); null: it takes none along
     unsigned* err = nullptr;   // the ring's bits: 1, a card's words never came; 2, a value past fp16's range
 };
 size_t sum_direct_in_words(int rows = MAXT);
@@ -24,6 +25,20 @@ size_t sum_direct_ag_words(int rows = MAXT);
 // up on another's words (err's bit 1, which stays) finds them in its buffers when they come after all: no sum is right on
 // them before a clear. By the default stream: a stream that does not wait for that one needs the card synchronized after
 void sum_direct_clear(const SumDirect& s);
+
+// The same sum in its two hops, for rows dealt out between the cards (FNX_PF_HC_ROWS): what a layer does with a row alone goes in between, on one card instead of on all of
+// them. Card c has rows [row_lo(T, c), row_lo(T, c + 1)), at least one (T >= NCARD). Each of the two is a call of its own and takes the next number.
+inline int row_lo(int T, int c) { return (int) ((long long) T * c / NCARD); }
+size_t rows_pick_words(int rows);
+// x's rows of this card become the sum of every card's; the others' are left as they are
+void rows_reduce(const SumDirect& s, float* x, int T, int call, void* st, const RingMoe& m = {});
+// xh, T rows of N as fp16: every card gets the rows it does not have from the card that has them. pick: the rows' experts too (their ids and weights, TOPK a row, and the last
+// logit, the shared one's gate)
+struct RowPicks {
+    int* topi = nullptr;
+    float *topw = nullptr, *logits = nullptr;
+};
+void rows_gather(const SumDirect& s, void* xh, int T, int call, void* st, const RowPicks& pick = {});
 
 // x, T rows of N (at most s.rows), becomes the sum of every card's x (with m.part set, of their routed experts' weighted
 // rows, as ring_sum's). call: the sum's number in its window. Its parity picks the buffer set, so consecutive sums must
