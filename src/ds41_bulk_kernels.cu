@@ -1,6 +1,7 @@
 // ds41_bulk_kernels.hpp's kernels and launchers. The experts' products are moe_mma.cuh's (the prompt path of the other models), with
 // tiles for the two places DeepSeek's MXFP4 comes from: the planes in VRAM and the CPU arena's packed groups.
 #include "ds41_bulk_kernels.hpp"
+#include "ds41_tries.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -212,16 +213,34 @@ void need(bool ok, const char* what) {
 }
 unsigned blocks_for(size_t n, int threads) { return (unsigned) std::min<size_t>(4096, std::max<size_t>(1, (n + threads - 1) / threads)); }
 
+// How a launch of experts reads its weights: a block goes along 64 rows of a matrix, 32 bytes of each a step of 64 columns. steps: how many of those it fetches together, one or four (a line of 128 bytes);
+// blocks: how many an SM works on at a time, by the shared memory asked for (0: as many as fit). Gate and up have rows of 2,560 bytes, down of 160 to 464
+struct Reading { int steps, blocks; };
+Reading SHORT_ROWS{4, 4}, SHORT_COLS{1, 0}, LONG_ROWS{4, 0}, LONG_COLS{1, 0};   // (tools/ds41_tries_bulk_test.cu tries others)
+constexpr size_t reading_smem(size_t least, int blocks) { return blocks ? std::max(least, size_t(96 * 1024 / blocks - 1024) / 256 * 256) : least; }
 template <int TYPE>
 void mma_launch(const MoeW& w, const BigJob* jobs, const int* njobs_dev, int njobs, const __half* x, float* out, cudaStream_t s) {
     constexpr size_t sm = mm_smem<MM_BM>();
+    if constexpr (TYPE != T_MXFP4)
+        if (ds41::tried(ds41::TRY_WHOLE_LINES)) {
+            const Reading r = w.ncols == N ? LONG_ROWS : LONG_COLS;
+            const dim3 grid((w.nrows + MM_BM - 1) / MM_BM, njobs);
+            const size_t room = reading_smem(sm, r.blocks);
+            if (r.steps == 4) k_moe_mma<TYPE, MM_BM, 4><<<grid, MM_THREADS, room, s>>>(w, jobs, njobs_dev, x, w.ncols, out);
+            else k_moe_mma<TYPE, MM_BM><<<grid, MM_THREADS, room, s>>>(w, jobs, njobs_dev, x, w.ncols, out);
+            return;
+        }
     k_moe_mma<TYPE, MM_BM><<<dim3((w.nrows + MM_BM - 1) / MM_BM, njobs), MM_THREADS, sm, s>>>(w, jobs, njobs_dev, x, w.ncols, out);
 }
 template <int TYPE>
 void short_launch(const MoeW& w, const BigJob* jobs, int njobs, int tiles, const __half* x, float* out, cudaStream_t s) {
     const dim3 grid((w.nrows + MM_BM - 1) / MM_BM, njobs);
-    if (tiles == 1) k_moe_short<TYPE, 1><<<grid, MM_THREADS, short_smem<1>(), s>>>(w, jobs, x, w.ncols, out);
-    else k_moe_short<TYPE, 2><<<grid, MM_THREADS, short_smem<2>(), s>>>(w, jobs, x, w.ncols, out);
+    const Reading r = w.ncols == N ? SHORT_ROWS : SHORT_COLS;
+    const size_t sm = reading_smem(tiles == 1 ? short_smem<1>() : short_smem<2>(), r.blocks);
+    if (r.steps == 4 && tiles == 1) k_moe_short<TYPE, 1, 4><<<grid, MM_THREADS, sm, s>>>(w, jobs, x, w.ncols, out);
+    else if (r.steps == 4) k_moe_short<TYPE, 2, 4><<<grid, MM_THREADS, sm, s>>>(w, jobs, x, w.ncols, out);
+    else if (tiles == 1) k_moe_short<TYPE, 1><<<grid, MM_THREADS, sm, s>>>(w, jobs, x, w.ncols, out);
+    else k_moe_short<TYPE, 2><<<grid, MM_THREADS, sm, s>>>(w, jobs, x, w.ncols, out);
 }
 }  // namespace
 
