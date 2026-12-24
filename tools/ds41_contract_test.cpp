@@ -2250,6 +2250,10 @@ void test_window_option() {
     if (in != int(std::size(WINDOW_TRIED)) || broken + lab != int(sets.size())) failed("window option: " + std::to_string(in) + " sets let in, " + std::to_string(broken) + " that cannot work, " + std::to_string(lab) + " for a lab");
     // all of them have run together: the one switch turns them on, and takes what is left out. What has not is refused by its names
     expect(got({{all, "1"}}), says(WIN_ALL)), expect(got({{all, "1"}, {name(WIN_SUM_HALVES), "0"}}), says(WIN_ALL ^ WIN_SUM_HALVES));
+    Env six{{all, "1"}};   // and the six behind them by their own switches
+    for (const auto& w : WINDOW_SWITCHES) if (w.bit & WIN_MORE) six.emplace_back(w.name, "1");
+    expect(got(six), says(WIN_ALL | WIN_MORE));
+    untried(got({{all, "1"}, {name(WIN_WITNESS_APART), "1"}}));   // (one of them alone has not run)
     expect(got({{ring, "3"}, {name(WIN_SMALL_CODE), "1"}}), "FNX_DS41_RING=3 with FNX_DS41_SMALL_CODE: never run together (FNX_DS41_WINDOW_FAST=2 takes it, for a lab)");
     expect(got({{all, "1"}, {ring, "1"}}), "FNX_DS41_SHARE needs FNX_DS41_RING, FNX_DS41_ROUTER16, FNX_DS41_MERGE (the ring's 3)");   // (a profile that names an older ring)
     expect(got({{all, "1"}, {merge, "0"}}), "FNX_DS41_SHARE needs FNX_DS41_RING, FNX_DS41_ROUTER16, FNX_DS41_MERGE (the ring's 3)");

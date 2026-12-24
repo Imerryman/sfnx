@@ -5,8 +5,8 @@
 #   the way, no graphs;
 #   PARTS=alone, 20 minutes: one setting at a time, the text scored with each; rings cleared on the way, no graphs; a prompt read in windows of 32 rows, one read in bulk beside a stream, experts that move; every kernel's times
 #   in a window, traced (BENCH/libtracer.so, where there is one); and last a card that begins a window 12 s after the others: the lab has to end there, without a token of that window;
-#   PARTS=more, twelve minutes: the six settings behind the eight (WIN_MORE), all on top of all eight, and all but one; two groups, the long text and three writers with and without them.
-#   BUT=NAME,NAME: which to leave out one at a time; none: eight minutes. WITH=FNX_NAME=VALUE,...: settings of another part of the engine that one arm more has on top of them.
+#   PARTS=more, 22 minutes: the six settings behind the eight (WIN_MORE), all on top of all eight, and all but one; two groups, the long text and three writers with and without them.
+#   BUT=NAME,NAME: which to leave out one at a time; none: 16 minutes. WITH=FNX_NAME=VALUE,...: settings of another part of the engine that one arm more has on top of them.
 # It ends with 0 only if every test passed and every run came, with the settings, tokens, scores and sizes it was asked for. Where a test fails its setting stays out of the lab, with
 # what needs it, and the end is 1 all the same. So is a lab that ran out of time (HOLD: the seconds there are).
 # ONLY=tests: the first part alone; another lab can ask that before it turns the settings on. SKIP=NAME,NAME (or SKIP=none): no tests, the lab without those settings.
