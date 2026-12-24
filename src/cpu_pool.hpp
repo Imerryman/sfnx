@@ -156,7 +156,8 @@ private:
     std::atomic<int> waiting_{0};     // of those who go first
     std::atomic<uint64_t> busy_ns_{0};
     std::atomic<bool> svc_claimed_{false};   // an MbService owns this pool
-    std::vector<std::atomic<int>> joined_;   // [n_out / 8] Batch::sum: how many parts are through with a band
+    struct alignas(64) Joined { std::atomic<uint32_t> run{0}; };   // (a line each: both nodes' cores write them)
+    std::vector<Joined> joined_;   // [n_out / 8] Batch::sum: the last run in which a part was through with this band before the other
     // The last guesses. A worker late for one finds its number gone from here or from the tickets, and takes nothing.
     struct Warm {
         std::atomic<uint32_t> gen{0};

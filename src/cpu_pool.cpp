@@ -124,7 +124,8 @@ struct CpuPool::Plan {
     const Batch* b = nullptr;
     int nb = 0;
     int T = 0, ne = 0, split = 1, dn_rows = 64, nbands = 0;
-    bool sum = false;   // one of the batches wants it
+    bool sum = false;    // one of the batches wants it
+    uint32_t run = 0;    // its number (gen_)
     int jobs[MB_MAX_PARTS] = {}, gu_e[MB_MAX_PARTS] = {};   // a part's jobs; its gate / up jobs an entry
     // [entry]: its expert, arena slot and rows, and its first row slot (slots numbered by ascending expert id)
     std::vector<int> id, slot, n, slot0;
@@ -253,7 +254,7 @@ CpuPool::CpuPool(const NumaArena& a, const PoolOpts& o) : a_(a), o_(o), plan_(st
         for (size_t i = 0; i < E * nb; ++i) new (&pt->blk_cnt[i]) std::atomic<uint8_t>(0);
         part_.push_back(std::move(pt));
     }
-    joined_ = std::vector<std::atomic<int>>((size_t) s.n_out / 8);
+    joined_ = std::vector<Joined>((size_t) s.n_out / 8);
     // where each part's arena pages are, once: a part read across QPI loses about half its bandwidth, and nothing else
     // would show it (mbind refused, a first touch that could not pin, memory the node could not give)
     for (int p = 0; p < P; ++p) {
@@ -555,11 +556,10 @@ void CpuPool::run(const Batch* bs, int nb, uint32_t* masks, Last* dispatch) {
 
     P.sum = false;
     for (int m = 0; m < nb; ++m) P.sum |= bs[m].sum;
-    for (int k = 0; P.sum && k < P.nbands; ++k) joined_[(size_t) k].store(0, std::memory_order_relaxed);   // (nobody has a job yet)
 
     const double t0 = now_us();
     if (++gen_ == 0) gen_ = 1;
-    const uint32_t g = gen_;
+    const uint32_t g = P.run = gen_;
     for (int p = 0; p < parts(); ++p) {
         Part& Q = *part_[(size_t) p];
         // the ticket first, to this generation with no job left (Maya's ds4_pool.hpp start(), MIT): a worker that woke
@@ -733,7 +733,7 @@ void CpuPool::job_dn(int p, int ei, int band) {
     if (Q.band_cnt[band].fetch_add(1, std::memory_order_acq_rel) + 1 != P.ne) return;
     // Batch::sum: the part that comes second to a band has the other's there, and writes the two together. Both at once: each writes its own, and the later of them adds the two up. a + b is b + a, so the
     // bits are the same whoever it was
-    const bool second = P.sum && joined_[(size_t) band].load(std::memory_order_acquire);
+    const bool second = P.sum && joined_[(size_t) band].run.load(std::memory_order_acquire) == P.run;
     for (int t = 0; t < P.T; ++t) {
         const int at = P.rl_at[(size_t) t], cnt = P.rl_at[(size_t) t + 1] - at;
         if (!cnt) continue;
@@ -750,7 +750,7 @@ void CpuPool::job_dn(int p, int ei, int band) {
             _mm256_storeu_ps(out + v, other ? _mm256_add_ps(acc, _mm256_loadu_ps(other + v)) : acc);
         }
     }
-    if (!P.sum || second || !joined_[(size_t) band].fetch_add(1, std::memory_order_acq_rel)) return;
+    if (!P.sum || second || joined_[(size_t) band].run.exchange(P.run, std::memory_order_acq_rel) != P.run) return;
     for (int t = 0; t < P.T; ++t) {
         const Batch& B = P.b[P.of[(size_t) t]];
         if (!B.sum || P.rl_at[(size_t) t] == P.rl_at[(size_t) t + 1]) continue;

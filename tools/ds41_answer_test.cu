@@ -216,9 +216,10 @@ struct Way { const char* name; int blocks, share, parts; void (*launch)(const Re
 template <bool LINES, int U, int PARTS = 2> void launch(const Read& r, int blocks, cudaStream_t st) { k_read<LINES, U, PARTS><<<blocks, 256, 0, st>>>(r); }
 // The writers' work on one request: every band of a node's part, T rows. joined[band]: how many nodes are done with it. Returns through ns what the stores took, the values being ready before
 struct Writers {
-    std::atomic<int> joined[N / BAND];
+    struct alignas(64) Line { std::atomic<int> nodes; };   // (a line each, as in the pool)
+    Line joined[N / BAND];
     std::atomic<long long> ns{0};
-    void begin() { for (auto& j : joined) j.store(0, std::memory_order_relaxed); }
+    void begin() { for (auto& j : joined) j.nodes.store(0, std::memory_order_relaxed); }
     void write(const cpu::MbLayout& L, cpu::MbRespHead* a, int p, int w, int T, int rep, bool stream, bool one) {
         const auto put = [](float* to, __m128 v, bool past) { if (past) _mm_stream_ps(to, v); else _mm_store_ps(to, v); };
         alignas(64) float own[cpu::MB_ROWS][BAND];
@@ -233,10 +234,10 @@ struct Writers {
                     for (int j = 0; j < BAND; j += 4) put(to + j, _mm_add_ps(_mm_load_ps(mine + size_t(t) * pitch + j), _mm_load_ps(from + j)), stream);
                 }
             };
-            if (one && joined[k].load(std::memory_order_acquire)) add(own[0], BAND, 1 - p);
+            if (one && joined[k].nodes.load(std::memory_order_acquire)) add(own[0], BAND, 1 - p);
             else {
                 for (int t = 0; t < T; ++t) for (int j = 0; j < BAND; j += 4) put(L.part(a, p, t) + lo + j, _mm_load_ps(own[t] + j), stream && !one);
-                if (one && joined[k].fetch_add(1, std::memory_order_acq_rel)) add(L.part(a, p, 0) + lo, L.part_row(), 1 - p);   // (both at once)
+                if (one && joined[k].nodes.fetch_add(1, std::memory_order_acq_rel)) add(L.part(a, p, 0) + lo, L.part_row(), 1 - p);   // (both at once)
             }
             _mm_sfence();
             spent += (long long) ((now_us() - t0) * 1000);
