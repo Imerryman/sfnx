@@ -1114,6 +1114,15 @@ void bulk_plan() {
             expect(std::all_of(got.begin(), got.end(), [](int n) { return n == 1; }), "every pick once");
         }
     }
+    // The buffers for copied experts: three, and up to six as long as a card's room is not a byte larger for them than with three; and none left out that fits
+    for (const size_t each : {size_t(1) << 20, size_t(4 * 3 * 18 * 17) * N, size_t(4 * 3 * 36 * 17) * N})
+        for (const size_t taken : {size_t(0), each / 2, 5 * each, 9 * each + 256})
+            for (size_t room = 0; room <= 20 * each; room += each / 4) {
+                const int n = bulk_raws(room, taken, each);
+                const auto end = [&, base = taken](int k) { return std::max(room, base + size_t(k) * each); };
+                expect(n >= 3 && n <= 6 && end(n) == end(3), "more room for copied experts than three buffers take");
+                expect(n == 6 || end(n + 1) > end(3), "a buffer for copied experts that would have cost nothing");
+            }
     {   // an expert of a row or three costs its read whoever has it: none of those are copied, and of the busy ones as many as shorten the wait
         std::vector<int> count(NEXP, 0);
         const auto none = [](int) { return false; };
@@ -1247,11 +1256,12 @@ struct FlowCards {
         };
     }
     BulkFlow* flow = nullptr;
+    std::atomic<bool> broken{false};
 };
 void bulk_flow() {
     const auto expect = [](bool ok, const char* what) { ++checks; if (!ok) failed(what); };
-    const auto run = [](FlowCards& cards, std::string* why = nullptr, int no_thread = -1) {   // how many chunks; why: what failed
-        BulkFlow flow(cards.rows, cards.ways, cards.hands, 2, cards.late);
+    const auto run = [&](FlowCards& cards, std::string* why = nullptr, int no_thread = -1) {   // how many chunks; why: what failed
+        BulkFlow flow(cards.broken, cards.rows, cards.ways, cards.hands, 2, cards.late);
         cards.flow = &flow;
         if (no_thread >= 0)
             flow.thread = [no_thread](std::function<void()> f) mutable {
@@ -1262,6 +1272,9 @@ void bulk_flow() {
         if (why && flow.failed()) try { std::rethrow_exception(flow.failed()); } catch (const std::exception& e) { *why = e.what(); }
         else if (flow.failed()) ++cards.wrong;
         if (why && flow.beside_failed) *why += "beside";
+        bool refused = false;
+        try { BulkFlow next(cards.broken, cards.rows, cards.ways, cards.hands, 2, cards.late); } catch (const std::runtime_error&) { refused = true; }
+        expect(cards.broken == bool(flow.failed()) && refused == cards.broken, "a read that failed is the last one; one that was stopped, or beside which something failed, is not");
         return n;
     };
     uint32_t seed = 0;
@@ -1318,17 +1331,21 @@ void bulk_flow() {
         work.second = [&](int) { until(busy); };
         work.beside = [&] { busy = true, until(over); return false; };
         work.through = [&](int rows) { heard.push_back(rows); };
-        BulkFlow flow(std::vector<int>(size_t(n), 10), n, n + 1, 2, false);   // (all of them at once: nothing to wait for before the last is given out)
+        std::atomic<bool> broken{false};
+        BulkFlow flow(broken, std::vector<int>(size_t(n), 10), n, n + 1, 2, false);   // (all of them at once: nothing to wait for before the last is given out)
         int threads = 0;
         flow.thread = [&](std::function<void()> f) {
             const bool second = ++threads == n + 2;
             return std::thread([&over, second, f] { f(); if (second) over = true; });
         };
         expect(flow.run(work) == n && !flow.failed() && busy && heard == ends, "chunks that end together are told of one by one");
+        try { BulkFlow late(broken, {5}, 1, 2, 2, false); throw std::runtime_error("a card, behind the last chunk"); } catch (const std::runtime_error&) {}
+        expect(broken, "what fails where the cards are waited for ends it, too");
     }
     for (const auto& w : std::vector<std::pair<int, int>>{{0, 1}, {1, 1}, {2, 2}}) {
         bool refused = false;
-        try { BulkFlow bad({5}, w.first, w.second, 2, false); } catch (const std::logic_error&) { refused = true; }
+        std::atomic<bool> broken{false};
+        try { BulkFlow bad(broken, {5}, w.first, w.second, 2, false); } catch (const std::logic_error&) { refused = true; }
         expect(refused, "a bulk read without a hand to spare");
     }
 }
