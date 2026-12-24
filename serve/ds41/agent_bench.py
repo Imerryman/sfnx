@@ -139,7 +139,7 @@ class Client:
             if r.status != 200: raise RuntimeError(f"HTTP {r.status}: {r.read(400)!r}")
             while line := r.readline():
                 now = time.monotonic()
-                if b"[DONE]" in line: row["ended"] = True; continue   # (the server's own last word: the reply is whole)
+                if line.strip() == b"data: [DONE]": row["ended"] = True; continue   # (the server's own last word: the reply is whole)
                 if not line.startswith(b"data:"): continue
                 f = json.loads(line[5:])
                 if "error" in f: raise RuntimeError(str(f["error"])[:400])

@@ -2,7 +2,7 @@
 """stand_in.py: what rehearse.sh puts in the place of every program in bin/. No model and no card: it takes the same arguments, opens every file
 they name, wants every FNX_ setting to be one the sources know, and says what the scripts and the front end read. As sfnx it speaks the front
 end's protocol (front/test_parallel.py): six slots, a sentence and a tool call a request, a token every 10 ms."""
-import os, pathlib, queue, re, signal, sys, threading, time
+import hashlib, os, pathlib, queue, re, signal, sys, threading, time
 
 me, args = pathlib.Path(sys.argv[0]).name, sys.argv[1:]
 root = pathlib.Path(sys.argv[0]).absolute().parent.parent
@@ -64,8 +64,9 @@ def lab():   # fnx_run MODEL lanes_decode block N RUN...
                     with open(now["FNX_TURNS_TABLE"], "a") as t:
                         if not i: print("# a rehearsal", *(f"# arm {k} {x}" for k, x in enumerate(a[3:])), "# reads 3 3", sep="\n", file=t)
                         for turn, rows in (1, 190), (2, 2300):
-                            for j in range(3): print(turn, rows, 1000, j, i, 0, 1.0, 0.5, 7, 1.0, *(1e-3 * (k != i and {arm, x} != {"-", "direct"}) for k, x in enumerate(a[3:])), file=t)
+                            for j in range(3): print(turn, rows, 1000, j, i, 0, 1.0 + 1e-3 * j * (now.get("FNX_DS41_BULK_SUM32") == "1"), 0.5, 7, 1.0, *(1e-3 * (k != i and {arm, x} != {"-", "direct"}) for k, x in enumerate(a[3:])), file=t)
                 print(f"turns arm 0 {arm}: 190.0 rows a read, median 600.0 ms, mean 600.0", flush=True)
+            print("turns 1: 190 rows at 1000, ms: 600\nturns 2: 2300 rows at 2000, ms: 1800", flush=True)
             if now.get("FNX_TURNS_TABLE"):
                 with open(now["FNX_TURNS_TABLE"], "a") as t: print("# end", file=t)
         else:
@@ -90,6 +91,31 @@ def lab():   # fnx_run MODEL lanes_decode block N RUN...
 THOUGHT = [43, 759, 1733, 270, 108639, 2894, 339, 128822]   # a sentence, </think>
 
 
+class Fixed:   # fixed replies as the lab build has them (FNX_REPLIES_OUT writes them, FNX_REPLIES_IN plays them), with its five log lines. Here every prompt gets the same reply anyway: what counts is the file, its checksum, and a line a request
+    def __init__(self):
+        self.out, src = os.environ.get("FNX_REPLIES_OUT"), os.environ.get("FNX_REPLIES_IN"); self.file, self.of, self.hits, self.tokens, self.lost = {}, src, 0, 0, 0
+        if src:
+            raw = pathlib.Path(src).read_bytes(); self.file = {l.split()[0]: int(l.split()[1]) for l in raw.decode().splitlines()}
+            self.log(f"fixed replies: {len(self.file)} replies, {sum(self.file.values())} tokens, checksum {hashlib.sha256(raw).hexdigest()[:16]}")
+
+    def log(self, line): print("sfnx:", line, file=sys.stderr, flush=True)
+
+    def reply(self, slot, ids, n, how="stop"):
+        if not (self.out or self.of): return
+        h = 0xcbf29ce484222325
+        for t in ids:
+            for b in t.to_bytes(4, "little"): h = ((h ^ b) * 0x100000001b3) & (2**64 - 1)
+        key = f"{h:016x}"; self.tokens += n
+        if self.out: self.file[key] = n; self.log(f"slot {slot} reply written: {n} tokens, prompt {len(ids)} tokens, key {key}")
+        elif self.file.get(key) == n: self.hits += 1; self.log(f"slot {slot} reply from the file: {n} tokens, prompt {len(ids)} tokens, key {key}")
+        else: self.lost += 1
+
+    def end(self):
+        n = len(os.environ.get("CUDA_VISIBLE_DEVICES", "0").split(",")); self.log("VRAM free at its lowest " + " / ".join(["420"] * n) + " MiB")
+        if self.out: pathlib.Path(self.out).write_text("".join(f"{k} {n} stop {','.join(['7'] * n)}\n" for k, n in self.file.items())); self.log(f"fixed replies written: {len(self.file)} replies, {self.tokens} tokens; cancelled: 0")
+        elif self.of: self.log(f"replies from the file: {self.hits} of {self.hits + self.lost} requests, {self.tokens} tokens; not in it: {self.lost}")
+
+
 def serve():
     for a in ("--batch", "--native", "--max-context"):
         if a not in args: fail("started without " + a)
@@ -107,7 +133,8 @@ def serve():
     say("READY 262144 stop")
     text = [43, 759, 1733, 270, 108639, 2894, 339, 30, 128825, 10699, 1018, 30, 128825, 34756, 2329, 1281, 1795, 19086, 3816, 30, 128825, 10767, 2329, 1281, 9860, 4, 3418, 1281, 11476, 3320, 24483, 17, 63063, 4731, 3234,
             47197, 1718, 128825, 10767, 1018, 30, 128825, 10767, 2329, 1281, 39673, 4, 3418, 1281, 19836, 3320, 4870, 1718, 128825, 10767, 1018, 1718, 128825, 34756, 1018, 1718, 128825, 10699, 32]
-    lanes, active = [], {}   # what each lane holds: a prompt and the reply to it but its last token
+    lanes, active, fixed = [], {}, Fixed()   # what each lane holds: a prompt and the reply to it but its last token
+    signal.signal(signal.SIGTERM, lambda *_: (fixed.end(), os._exit(0)))
     shared = lambda a, b: next((i for i, (x, y) in enumerate(zip(a, b)) if x != y), min(len(a), len(b)))
 
     def begin(ids):   # how many of its tokens a lane held already: all of the lane, or none
@@ -120,7 +147,7 @@ def serve():
     while True:
         try: line = lines.get(timeout=step if active else None)
         except queue.Empty: line = ""
-        if line is None or line == "QUIT": return
+        if line is None or line == "QUIT": fixed.end(); return
         f = line.split()
         if f and f[0] == "BSTOP" and int(f[1]) in active: active[int(f[1])][1] = 0
         elif f and f[0] in ("GEN", "BGEN"):
@@ -131,20 +158,20 @@ def serve():
                 for t in left:
                     time.sleep(step)
                     say(f"T {t}")
-                say(f"DONE {1 + len(left)} {len(ids)} 5.0 400.0 stop 0 0 {held}")
+                say(f"DONE {1 + len(left)} {len(ids)} 5.0 400.0 stop 0 0 {held}"); fixed.reply(0, ids, 1 + len(left))
             else:
                 say(f"DONE 1 {len(ids)} 5.0 10.0 length 0 0 {held}")
                 say(f"BADM {slot} 1")
-                active[slot] = [left, cap, 1]
+                active[slot] = [left, cap, 1, ids]
         if active:
             time.sleep(step)
             for b in sorted(active):
-                left, cap, n = active[b]
+                left, cap, n, ids = active[b]
                 t, n = left.pop(0) if left else 1, n + 1
                 say(f"BT {b} {t}")
-                if t != 1 and n < cap: active[b] = [left, cap, n]
+                if t != 1 and n < cap: active[b] = [left, cap, n, ids]
                 else:
-                    say(f"BDONE {b} {n} {'stop' if t == 1 else 'length'} 1.0 0 0 {n}")
+                    say(f"BDONE {b} {n} {'stop' if t == 1 else 'length'} 1.0 0 0 {n}"); fixed.reply(b, ids, n, "stop" if t == 1 else "length")
                     del active[b]
 
 

@@ -37,7 +37,7 @@ def layout(piece, behind):   # -> {phase: {agent: its first counted turn}}, {age
     return first, at
 
 
-SIZES = dict(real=(10, 6), short=(40, 20), tiny=(2, 6))   # turns that count, turns behind them; tiny: a rehearsal's
+SIZES = dict(real=(10, 6), short=(40, 20), tiny=(2, 6), check=(2, 2))   # turns that count, turns behind them; tiny: a rehearsal's; check: a first try of a build on the cards
 
 
 class Writer(B.Session):   # an agent as agent_bench.py has them, whose replies are as long as real ones were
@@ -66,9 +66,15 @@ def load(a):   # the set's six conversations, as agent_bench.py plays them
     folder = Path(a.set); own = folder / "lengths.json"
     if own.exists(): B.EVEN = tuple(json.loads(own.read_text()))
     c, repo = Client(a), B.Repo(json.loads((folder / "repo.json").read_text())); D = {n: json.loads((folder / f"{n}.json").read_text()) for n in "abc"}
-    s = {n: Writer(c, n, D[n], repo, i + 1, real=a.lengths != "short") for i, n in enumerate("abc")}
-    s.update({n: Writer(c, n, B.moved_on(D[of]), repo, i + 4, real=a.lengths != "short") for i, (n, of) in enumerate(zip("def", "abc"))})
+    s = {n: Writer(c, n, D[n], repo, i + 1, real=a.lengths in ("real", "tiny")) for i, n in enumerate("abc")}
+    s.update({n: Writer(c, n, B.moved_on(D[of]), repo, i + 4, real=a.lengths in ("real", "tiny")) for i, (n, of) in enumerate(zip("def", "abc"))})
     return s
+
+
+def code(): return hashlib.sha256(b"".join(Path(m.__file__).read_bytes() for m in (B, sys.modules[__name__]))).hexdigest()[:16]   # which client this is
+
+
+def asks(a): return dict(think=a.think, temp=a.temp, top_p=a.top_p, most=a.most, limit=a.limit)   # and how it asks
 
 
 def say(a, line):
@@ -88,7 +94,7 @@ def record(a):
     ts = [threading.Thread(target=go, args=(w,)) for w in need]
     for x in ts: x.start()
     for x in ts: x.join()
-    out = dict(set=str(a.set), lengths=a.lengths, sizes=SIZES[a.lengths], agents={w: dict(messages=s[w].messages, tools=s[w].tools, turns=s[w].turns) for w in need}); text = json.dumps(out)
+    out = dict(set=str(a.set), lengths=a.lengths, sizes=SIZES[a.lengths], asks=asks(a), agents={w: dict(messages=s[w].messages, tools=s[w].tools, turns=s[w].turns) for w in need}); text = json.dumps(out)
     (Path(a.out) / "script.json").write_text(text)
     n = [t["n"] for w in need for t in s[w].turns[1:]] or [0]; r = [t["new"] for w in need for t in s[w].turns[1:]] or [0]; q = lambda v, p: sorted(v)[min(len(v) - 1, int(p * len(v)))]
     say(a, f"{a.label} recorded: {sum(len(s[w].turns) for w in need)} of {sum(need.values())} turns of {len(need)} agents in {time.monotonic() - t0:.0f} s, script {hashlib.sha256(text.encode()).hexdigest()[:16]}; read a turn: middle {q(r, .5)}, mean {st.fmean(r):.0f}, 9 in 10 under {q(r, .9)}; "
@@ -104,7 +110,7 @@ def play(a):
 
     def note(x):
         with lock: out.write(json.dumps(x) + "\n"), out.flush()
-    note(dict(run=a.label, load=a.load, script=key, set=d["set"], piece=piece, behind=behind, phases=a.phases, at=time.time())); say(a, f"{a.label}: load {a.load}, script {key}, set {d['set']}, {piece} turns an agent count")
+    note(dict(run=a.label, load=a.load, script=key, set=d["set"], piece=piece, behind=behind, phases=a.phases, at=time.time(), client=code(), asks=asks(a))); say(a, f"{a.label}: load {a.load}, script {key}, set {d['set']}, {piece} turns an agent count")
 
     def turn(w, k, phase, kind):   # turn k of w's conversation, word for word as recorded, and held against the recording; kind: open, before, counted, behind
         t = A[w]["turns"][k]; row, _, _ = c.ask(w, A[w]["messages"][:t["upto"]], A[w]["tools"], t["seed"], phase, t["most"]); why = row.get("error") or ("" if row.get("ended") else "the server's last line is missing") or ", ".join(f"{x}: {row.get(x)} for {t[x]}" for x in ("prompt", "n", "finish", "said") if row.get(x) != t[x])
@@ -150,7 +156,7 @@ def play(a):
 def main():
     ap = argparse.ArgumentParser(); ap.add_argument("what", choices=("record", "play")); ap.add_argument("phases", nargs="*", default=[])
     ap.add_argument("--url", default=os.environ.get("SERVER_URL", "http://127.0.0.1:8097")); ap.add_argument("--set", default="/bench/agent"); ap.add_argument("--script"); ap.add_argument("--load", default="none", help="play: the load's number in the referee's manifest"); ap.add_argument("--out", default="/out"); ap.add_argument("--label", default="script")
-    ap.add_argument("--lengths", choices=tuple(SIZES), default="short", help="record: replies as they come (pieces of 40 turns), as long as real agents wrote (10 turns), or a rehearsal's (2)")
+    ap.add_argument("--lengths", choices=tuple(SIZES), default="short", help="record: replies as they come (short: pieces of 40 turns; check: of 2), as long as real agents wrote (real: 10 turns; tiny: 2)")
     ap.add_argument("--model"); ap.add_argument("--think", default="high"); ap.add_argument("--most", type=int, default=1000); ap.add_argument("--temp", type=float, default=0.6); ap.add_argument("--top-p", type=float, default=0.95); ap.add_argument("--limit", type=float, default=600)
     a = ap.parse_args(); a.even, a.large = True, False; a.phases = a.phases or list(ORDER)
     if bad := [p for p in a.phases if p not in ORDER]: sys.exit(f"no such phase: {bad}")

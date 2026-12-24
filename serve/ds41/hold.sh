@@ -23,6 +23,7 @@ IFS=, read -ra cards <<< "$CARDS"; ncard=${#cards[@]}
 out=$BASE/runs/$(date -u +%m%d-%H%M%S)-$name cname=ds41-hold-$$
 if flock -n "$LOCK" true; then echo "hold: run me under flock $LOCK"; exit 2; fi
 mkdir -p "$out" || exit 2
+echo "start $(date +%s.%N)" > "$out/launcher.txt"   # (and its end, with the cards given back: when this run had the box)
 say() { printf '%s %s\n' "$(date -u +%T)" "$*" | tee -a "$out/hold.log"; }
 smi() { timeout 8 nvidia-smi -i "$CARDS" --query-gpu="$1" --format=csv,noheader,nounits; }
 used() { smi memory.used | awk -v n="$ncard" '{s+=$1} END {print NR==n ? s : -1}'; }
@@ -88,6 +89,6 @@ wait $dpid; rc=$?
 for _ in $(seq 30); do u=$(used); [[ $u == 0 ]] && break; sleep 2; done
 rm -f "$out/ctl"
 say "done rc=$rc stop='${stop}' after $((SECONDS - t0))s; $ncard cards ${u} MiB; host $(avail_gib) GiB available, disk $(disk_gib) GiB"
-echo "$rc" > "$out/rc"
+echo "$rc" > "$out/rc"; echo "end $(date +%s.%N)" >> "$out/launcher.txt"
 [[ $u == 0 ]] || exit 4
 exit $rc
