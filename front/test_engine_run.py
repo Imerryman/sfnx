@@ -520,6 +520,45 @@ class Requests(Scripted):
         self.restart()
         self.assertIsInstance(self.go(self.tokens, a)(), EngineDied)
 
+    def test_what_was_never_sent_goes_to_the_new_engine(self):
+        """As if it came now: alone there, whether that one has slots or takes one request at a time."""
+        e = self.engine
+        for self.slots, at_the_lines in itertools.product((2, 0), (True, False)):
+            with self.subTest(slots=self.slots, at_the_lines=at_the_lines):
+                if at_the_lines:                        # they are another request's, which does not give them back
+                    self.assertTrue(e.ctl.acquire(timeout=LONG))
+                else:
+                    self.taken(0, 1)
+                out = self.go(self.tokens, self.request([1] * 5))
+                until(lambda: e.waiting == 1 if at_the_lines else e.admitting == 1 and not e.ctl.locked(), "that it waits")
+                new, slots = self.restart(), self.slots
+                until(lambda: new.sent, "its command")
+                later = self.go(self.tokens, self.request([2, 2, 2]))
+                until(lambda: e.waiting == 1, "a later one, behind it")
+                self.assertEqual((new.sent, e.admitting), (["GEN 9 1,1,1,1,1"], 0))
+                self.script = lambda c: ["T 9", "DONE 1 3 5.0 1.0 stop 0 0 0", *(["BADM 0 0"] if c[0] == "B" else [])] if "GEN" in c else []
+                new.out(*WHOLE)
+                self.assertEqual((out(), later()), ([8], [9]))
+                self.assertEqual("STOP" in new.sent, bool(slots))   # for the one that waits, where the first can go on in a slot
+                self.script, self.slots = lambda c: [], 2
+                self.restart()
+
+    def test_the_engine_whose_lines_it_gets_says_which_way_it_goes(self):
+        """Not the one it came to: that one takes one request at a time, and it waits there.  The next one has slots, so it goes by
+        that one's books, and a silence ends it."""
+        self.reports()
+        self.slots = 0
+        self.restart()
+        self.assertTrue(self.engine.ctl.acquire(timeout=LONG))      # another request's, which does not give them back
+        out = self.go(self.tokens, self.request([1] * 5))
+        until(lambda: self.engine.waiting == 1, "that it waits")
+        self.slots = 2
+        new = self.restart()
+        until(lambda: new.sent, "its command")
+        self.silent_for(1000)
+        self.assertEqual(str(out()), "the engine said nothing for 1000 s while it owed an answer; the server ended it")
+        self.assertEqual((new.sent, new.kills), (["GEN 9 1,1,1,1,1"], 1))
+
     def test_who_comes_has_the_read_look_at_once(self):
         """giveway_wake.  The engine says nothing, and here no half a second of silence ever passes, after which a read looks by itself: it asks the engine for the way because
         somebody has come, after its command went out, or before it had the lines itself.  Alone on the solo path, or in a slot.  Without the setting it looks at the next
@@ -571,45 +610,6 @@ class Requests(Scripted):
         e = self.engine
         self.go(lambda: (list(e._take_control(threading.Event(), [0] * 10, who="short")), e.ctl.release()))
         until(lambda: e.waiting, "that it waits")
-
-    def test_what_was_never_sent_goes_to_the_new_engine(self):
-        """As if it came now: alone there, whether that one has slots or takes one request at a time."""
-        e = self.engine
-        for self.slots, at_the_lines in itertools.product((2, 0), (True, False)):
-            with self.subTest(slots=self.slots, at_the_lines=at_the_lines):
-                if at_the_lines:                        # they are another request's, which does not give them back
-                    self.assertTrue(e.ctl.acquire(timeout=LONG))
-                else:
-                    self.taken(0, 1)
-                out = self.go(self.tokens, self.request([1] * 5))
-                until(lambda: e.waiting == 1 if at_the_lines else e.admitting == 1 and not e.ctl.locked(), "that it waits")
-                new, slots = self.restart(), self.slots
-                until(lambda: new.sent, "its command")
-                later = self.go(self.tokens, self.request([2, 2, 2]))
-                until(lambda: e.waiting == 1, "a later one, behind it")
-                self.assertEqual((new.sent, e.admitting), (["GEN 9 1,1,1,1,1"], 0))
-                self.script = lambda c: ["T 9", "DONE 1 3 5.0 1.0 stop 0 0 0", *(["BADM 0 0"] if c[0] == "B" else [])] if "GEN" in c else []
-                new.out(*WHOLE)
-                self.assertEqual((out(), later()), ([8], [9]))
-                self.assertEqual("STOP" in new.sent, bool(slots))   # for the one that waits, where the first can go on in a slot
-                self.script, self.slots = lambda c: [], 2
-                self.restart()
-
-    def test_the_engine_whose_lines_it_gets_says_which_way_it_goes(self):
-        """Not the one it came to: that one takes one request at a time, and it waits there.  The next one has slots, so it goes by
-        that one's books, and a silence ends it."""
-        self.reports()
-        self.slots = 0
-        self.restart()
-        self.assertTrue(self.engine.ctl.acquire(timeout=LONG))      # another request's, which does not give them back
-        out = self.go(self.tokens, self.request([1] * 5))
-        until(lambda: self.engine.waiting == 1, "that it waits")
-        self.slots = 2
-        new = self.restart()
-        until(lambda: new.sent, "its command")
-        self.silent_for(1000)
-        self.assertEqual(str(out()), "the engine said nothing for 1000 s while it owed an answer; the server ended it")
-        self.assertEqual((new.sent, new.kills), (["GEN 9 1,1,1,1,1"], 1))
 
     def test_a_request_that_fails_before_its_command_leaves_the_lines_free(self):
         """By a number too large for a float, a length without an end, or a trace that raises whenever it is asked for."""
