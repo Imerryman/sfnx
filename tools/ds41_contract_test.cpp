@@ -2655,6 +2655,7 @@ void test_window_option() {
             untried(each(on, "0")), untried(each(on, "1")), expect(each(on, "2"), says(on) + " lab");
         }
     for (const unsigned on : WINDOW_TRIED) if (++checks; on & WIN_LAB) failed("window option: a server may have " + window_names(on & WIN_LAB));
+    expect(got({{"FNX_DS41_H_INSIDE", "1"}}), "FNX_DS41_H_INSIDE needs FNX_DS41_SUM_HALVES");
     expect(got({}), "0 ring 0");
     for (const char* mode : {"0", "1", "2"}) expect(got({{ring, mode}}), std::string("0 ring ") + mode);
     expect(got({{all, "0"}, {ring, "3"}}), "1 ring 3");
