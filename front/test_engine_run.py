@@ -146,6 +146,14 @@ class Scripted(unittest.TestCase):
         if (work := self.engine.run.work) is not None:
             work.clock, work.heard = (lambda: self.now), self.now
 
+    def test_of_two_slot_counts_the_last_one_is_asked_for(self):
+        for args, said in ((["--batch", "3", "--batch", "2"], False), (["--batch", "2", "--batch", "3"], True)):
+            with self.subTest(args=args):
+                self.said.seek(self.said.truncate(0))
+                engine = StrataEngine("engine", args, log=str(self.log))
+                self.addCleanup(engine.close)
+                self.assertEqual("3 asked, the engine runs 2" in self.said.getvalue(), said, self.said.getvalue())
+
     def restart(self):
         """The engine's process has ended and another one is up."""
         self.engine.starting = True                     # as the restart marks it: who waits goes on waiting

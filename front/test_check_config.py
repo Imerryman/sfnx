@@ -48,6 +48,7 @@ class CheckConfig(unittest.TestCase):
         self.run_check()
         self.run_check(args=self.engine_args + ["--max-context", "524288", "--rope-scale", "2"])
         self.run_check(env={"FNX_ROPE_SCALE": "1"})
+        self.run_check(args=self.engine_args + ["--max-context", "none", "--max-context", "4096"], kept_texts=12)      # (the last one counts)
         self.run_check(args=["--native", str(self.tmp / "model.gguf"), "--mtp", "nextn"])
         (self.tmp / "tok" / "chat_template.jinja").write_text(
             (ROOT / "data/tokenizer-35b/chat_template.jinja").read_text(encoding="utf-8"), encoding="utf-8")
@@ -65,6 +66,7 @@ class CheckConfig(unittest.TestCase):
         self.refused("--draft-vocab", args=["--draft-vocab", str(self.tmp / "gone.bin")])
         self.refused('needs "--vision"', vision={"exe": str(self.tmp / "engine")})
         self.refused("temperature", sampling={"temperature": "hot"})
+        self.refused("kept_texts", kept_texts=0)
         (self.tmp / "tok" / "chat_template.jinja").write_text("{{ messages[0].content }}")
         self.refused("none this server knows")
         (self.tmp / "tok" / "chat_template.jinja").unlink()

@@ -198,6 +198,7 @@ class KeptTexts(unittest.TestCase):
         # nothing said: twice the slots, and 4 at least
         six = ["--native", "m.gguf", "--batch", "6"]
         self.assertEqual([start(args=six), start(args=six, parallel=8), start(parallel=1), start(args=["--native", "m.gguf"]), start(args=six, kept_texts=5)], [12, 16, 4, 4, 5])
+        self.assertEqual(start(args=[*six, "--batch", "8"]), 16)       # (the engine takes the last)
         for bad in (0, -1, "12", True, None, 1.5):
             with self.subTest(bad=bad), self.assertRaisesRegex(SystemExit, "kept_texts"):
                 start(kept_texts=bad)
