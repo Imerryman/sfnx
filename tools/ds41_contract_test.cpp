@@ -2728,17 +2728,26 @@ void test_window_option() {
         if (count("rows_key(slot)") != 2 || count("key{-1") || count("key = {-1")) failed("engine_stages.cu: a row count's graph is recorded or looked for under a key of its own");
     }
     {   // the card that is late on purpose, for a lab
-        const auto late = [&](const char* v, bool lab, int card) {
+        const auto late = [&](const char* v, bool lab, int card, int stages = 2, const char* graphs = nullptr, bool par = true) {
             setenv("FNX_DS41_LATE_CARD", v, 1);
+            if (graphs) setenv("FNX_DS41_GRAPH_LIMIT", graphs, 1);
             WindowOption o;
             o.lab = lab;
             std::string said;
-            try { said = std::to_string(late_window(o, card)); } catch (const std::runtime_error& e) { said = e.what(); }
-            unsetenv("FNX_DS41_LATE_CARD");
+            try { said = std::to_string(late_window(o, card, 8, stages, par)); } catch (const std::runtime_error& e) { said = e.what(); }
+            unsetenv("FNX_DS41_LATE_CARD"), unsetenv("FNX_DS41_GRAPH_LIMIT");
             return said;
         };
         expect(late("1,40", true, 1), "40"), expect(late("1,40", true, 0), "0"), expect(late("", false, 1), "0"), expect(late("1,40", false, 0), "FNX_DS41_LATE_CARD needs FNX_DS41_WINDOW_FAST=2: it makes a window fail");
         for (const char* v : {"1", "1,", ",4", "1,0", "-1,4", "1,2,3", "a,b"}) expect(late(v, true, 1), "FNX_DS41_LATE_CARD: CARD,WINDOW");
+        // where nobody would be late, for whichever card: a lab that asked for one would pass without it
+        for (const int card : {0, 1}) {
+            expect(late("1,40", true, card, 1), "FNX_DS41_LATE_CARD needs an engine in stages (FNX_STAGES)");
+            for (const char* graphs : {"0", "3"}) expect(late("1,40", true, card, 2, graphs), "FNX_DS41_LATE_CARD: not with FNX_DS41_GRAPH_LIMIT, a window without a graph has no late card");
+            expect(late("1,40", true, card, 2, nullptr, false), "FNX_DS41_LATE_CARD needs FNX_PAR_LAUNCH=1: one thread for all cards would hold back several");
+            expect(late("8,40", true, card), "FNX_DS41_LATE_CARD: card 8 of 8, from 0");
+        }
+        expect(late("7,40", true, 7), "40"), expect(late("", true, 1, 1, "0", false), "0");
     }
     clear();
 }
@@ -2811,6 +2820,39 @@ void test_asking_card() {
             cards.drop(on, at);
         }
 }
+// Once a card has flagged an error the Engine starts no new decode window (Engine::fault_), however many stages it has: every function that launches a window's graph asks fault_check before it moves an expert,
+// writes to a card or launches. Read in the sources, comments left out, since an Engine needs cards. What this cannot see: whether the call is reached, launches through anything but cudaGraphLaunch or
+// stage_launch, kernels launched one by one, and what else goes to a card, like page tables or a long read's chunks (engine.hpp says why those may).
+void test_faulted_engine() {
+    const std::set<std::string> others = {"stage_pieces", "draft_rows"};   // (for the one stage_launch has asked; the other this model refuses)
+    std::set<std::string> seen;
+    for (const char* file : {"engine_common.cu", "engine_stages.cu"}) {
+        std::ifstream in(std::string(FNX_DIR) + "/src/" + file);
+        std::string line, name, body;
+        while (std::getline(in, line)) {
+            line.erase(std::min(line.find("//"), line.size()));
+            std::smatch m;
+            if (static const std::regex head(R"(^[A-Za-z].*\bEngine::(\w+)\(.*)"); name.empty() && std::regex_match(line, m, head) && line.find(';') == std::string::npos) name = m[1], body.clear();
+            if (name.empty()) continue;
+            body += line + "\n";
+            const auto braces = [&](char c) { return std::count(line.begin(), line.end(), c); };
+            if (line != "}" && !(body.find('\n') + 1 == body.size() && braces('{') && braces('{') == braces('}'))) continue;   // (the function goes on; some are one line)
+            for (size_t from; (from = body.find("/*")) != std::string::npos;) body.erase(from, body.find("*/", from) - from + 2);
+            const size_t launch = body.find("cudaGraphLaunch(");
+            if (launch != std::string::npos || name == "stage_launch") {
+                ++checks, seen.insert(name);
+                size_t first = std::min(launch, body.size());
+                for (const char* goes : {"arena_churn()", "cudaMemcpyAsync(", "capture(", "sched_->"}) first = std::min(first, body.find(goes));
+                const size_t asks = body.find("fault_check()");
+                if (!others.count(name) && (asks == std::string::npos || asks > first)) failed(std::string(file) + ": Engine::" + name + " sends to the cards without asking fault_check first");
+            }
+            name.clear();
+        }
+    }
+    const std::set<std::string> want = {"verify", "step", "verify_rows", "stage_launch", "stage_pieces", "draft_rows"};
+    ++checks;
+    if (seen != want) { std::string s; for (const auto& n : seen) s += " " + n; failed("the functions that launch are others than this test knows:" + s); }
+}
 // what a run that scores a text is asked for: whole numbers or nothing ("wide" as atoi reads it, 0, is every width by turns)
 void test_score_args() {
     const auto rows = [](const char* s) { try { return score_rows(s, 16); } catch (const std::runtime_error&) { return -1; } };
@@ -2856,6 +2898,7 @@ int main() {
         test_admit_overlap();
         test_window_option();
         test_asking_card();
+        test_faulted_engine();
         if (fnx::NCARD == 8) test_eight(us, me, ds);
         else test_device_staging(fnx::NCARD == 4 ? p4 : p6, us);
         test_draft_placement(p6, us, plan(us, &me, nullptr, two));

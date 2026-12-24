@@ -228,6 +228,7 @@ struct CpuTier {
         CardBuf* lead = nullptr;
         int heat_dev = -1;
         unsigned* heat = nullptr;      // Model-owned, including pending real picks between Engines
+        bool stale = false;            // but the last Engine's end was a window that failed: its picks are none (pool_failed)
         unsigned* paused = nullptr;    // Engine-owned, read by the captured record nodes
         unsigned long long *stats = nullptr, *ls = nullptr;
         std::vector<unsigned long long> last;
@@ -557,6 +558,7 @@ void pool_attach(CardBuf& b){auto& t=*b.runtime->cpu_tier;
         }
     };
     counts_to(Cards{}, s.heat, s.heat_dev, b.dev);
+    if (s.stale) Cards{}.zero(b.dev, s.heat), s.stale = false;
     ck(cudaSetDevice(b.dev), "ds41 pool attach device");
     adapt_attach(t, size_t(si));
     s.paused = dalloc<unsigned>(1);
@@ -709,6 +711,9 @@ void pool_tick(Runtime& rt, AdmissionPhase phase, bool busy) {
                      },
                      [&](TickPart part) { timer.mark(part); });
     if (stats) stats->swaps += t.swaps.size();
+}
+void pool_failed(Runtime& rt) {
+    if (rt.cpu_tier) for (auto& s : rt.cpu_tier->stage) s.stale = true;
 }
 void pool_restart(Runtime& rt) {
     if (!rt.cpu_tier) return;

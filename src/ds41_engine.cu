@@ -13,6 +13,7 @@
 #include <cstdio>
 
 namespace fnx {
+bool par_launch();   // engine_common.cu: FNX_PAR_LAUNCH
 namespace {
 struct Bump {
     char* p;size_t left;
@@ -313,7 +314,7 @@ WindowBytes window_bytes(const CardPlan& c,const StagePlan& st,int rows,int cont
 void ds41_buffers(CardBuf& b,ds41::Runtime& rt,const Gguf& g,int k){
     auto& lc=rt.loader->cards.at(k);const auto& cp=rt.plan.model.cards.at(k);const auto& sp=rt.plan.model.stages.at(cp.stage);
     const auto win=b.win=ds41::window_option();ds41::window_stage(win,sp.ncard);
-    b.late=ds41::late_window(win,k);
+    b.late=ds41::late_window(win,k,NCARD,int(rt.plan.model.stages.size()),par_launch());
     if(!k){
         std::string asks;for(const int c:ds41::pool_askers(rt,win))asks+=(asks.empty()?"":" ")+std::to_string(c);
         std::fprintf(stderr,"ds41 window settings: %s; ring %d%s\n",ds41::window_names(win.on).c_str(),win.ring,rt.cpu_tier?("; cards "+asks+" ask the CPU").c_str():"");

@@ -20,6 +20,7 @@ std::shared_ptr<CpuTier> pool_load(Runtime&, const Gguf&, bool pack8);
 size_t pool_mailbox_bytes(const Runtime&);
 size_t pool_locked_bytes(const Runtime&);   // of the cold experts' RAM, page-locked for the cards (FNX_DS41_PIN)
 void pool_attach(CardBuf&);
+void pool_failed(Runtime&);   // an Engine has failed: what its last windows picked is not counted for the next one on this model
 Publish pool_publish(CardBuf&, int layer);
 // The card of a stage (its logical number) that asks the CPU, counts the picks and names the next layer's experts: its first. With FNX_DS41_ASK_NARROW the last of its narrowest, if they are narrower than the
 // first (asking_card): that takes 12 us in the router and 6 to 8 behind it, and on a card with a wide slice of the experts all the others wait for them at the sum; a narrow one would have waited itself
