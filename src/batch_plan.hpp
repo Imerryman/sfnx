@@ -48,9 +48,6 @@ struct RowCost {
 #elif FNX_DS41
     double round_ms = 29, row_lo = 4.6, row_hi = 7, call_ms = 0.7, chain_ms = 0.6, group_ms = 0;
     int knee = 6;
-    // What a round pays for the block source's pass over so many lanes (eight V100s, 2026-12-23: 5.1 / 7.8 / 10.3 ms with one, two and three). A constant and not what the last pass
-    // took: with the clock in the plan the same text got other windows from one run to the next, and with a temperature above 0 other random numbers with them.
-    double draft_ms(int lanes) const { return 2.5 + 2.6 * lanes; }
 #else
     double round_ms = 10.8, row_lo = 1.5, row_hi = 1.8, call_ms = 0.7, chain_ms = 0.6, group_ms = 0.8;
     int knee = 8;
@@ -175,23 +172,6 @@ inline std::vector<int> explore_rows(const std::vector<RowOffer>& lanes, std::ve
     for (size_t i = 0; i < lanes.size() && rows < max_rows; ++i)
         if (lanes[i].explore && d[i] < lanes[i].avail) ++d[i], ++rows;
     return d;
-}
-
-// Rows for drafts that go on behind a lane's planned ones (d drafts a lane; more[i]: the reach of those that would follow lane i's, falling): what the plan has left of the window and no
-// other lane's row, the likeliest first, the first lane where two are alike, while the chance is `least` or more. Returns how many each lane gets
-inline std::vector<int> behind_rows(const std::vector<int>& d, const std::vector<std::vector<double>>& more, int max_rows, double least) {
-    if (more.size() != d.size()) throw std::runtime_error("behind_rows: a lane without its further drafts");
-    int left = max_rows - (int) d.size();
-    for (int x : d) left -= x;
-    std::vector<int> got(d.size(), 0);
-    for (; left > 0; --left) {
-        int best = -1;
-        for (size_t i = 0; i < more.size(); ++i)
-            if (got[i] < (int) more[i].size() && more[i][(size_t) got[i]] >= least && (best < 0 || more[i][(size_t) got[i]] > more[(size_t) best][(size_t) got[(size_t) best]])) best = (int) i;
-        if (best < 0) break;
-        ++got[(size_t) best];
-    }
-    return got;
 }
 
 // a window's expected tokens per ms with d drafts a lane (capture_ms more when its layout has no graph held)

@@ -152,12 +152,6 @@ jobs:
         if: matrix.model == 'ds41' && matrix.ncard == 6
       - run: bin/gguf_test
         if: matrix.model == 'ds41'
-      - name: drawn drafts and their odds, on a made-up model
-        run: |
-          make -j2 FNX_MODEL=ds41 ARCH=70 FNX_NCARD=6 bin/draft_odds_test bin/drawn_drafts_test
-          bin/draft_odds_test
-          bin/drawn_drafts_test --parts | xargs -P "$(nproc)" -n 1 bin/drawn_drafts_test
-        if: matrix.model == 'ds41' && matrix.ncard == 6
       - run: tools/build_guards_check.sh
 
   front:

@@ -44,9 +44,7 @@ public:
             total += row.offered;
             complete = complete && row.settled && !row.pending;
             std::fprintf(out, "DSpark lane %zu: %d proposals verified; committed prefix histogram", i, row.offered);
-            int last = MAXT - 1;   // (a lookup behind the block takes a window past max_drafts_)
-            while (last > max_drafts_ && !row.prefixes[(size_t) last]) --last;
-            for (int k = 0; k <= last; ++k) std::fprintf(out, " %d=%ld", k, row.prefixes[(size_t) k]);
+            for (int k = 0; k <= max_drafts_; ++k) std::fprintf(out, " %d=%ld", k, row.prefixes[(size_t) k]);
             std::fputc('\n', out);
         }
         if (!complete || (!total && proposal_required_))

@@ -28,7 +28,6 @@ constexpr Meets MEETS[] = {
     {"FNX_DS41_ADAPT_PAUSE", "1", "FNX_DS41_ADAPT", "1", false, "it is the exchange that moves experts"},
     {"FNX_DS41_ADAPT_PAUSE", "1", "FNX_DS41_PIN", "1", false, "the cards fetch the experts from RAM themselves"},
     {"FNX_DS41_ANSWER_HALVES", "1", "FNX_DS41_ANSWER_QUADS", "1", true, "the answer in words of four has no halves to add"},
-    {"FNX_DS41_DRAFT_CARDS", "1", "FNX_DS41_DRAW", "1", true, "no card has a whole row of scores to draw from"},
 };
 // A setting's number, or its first one ("4,1"); 0 where it is not set
 inline double first_number(const char* name) {

@@ -590,21 +590,10 @@ For the optional DeepSeek block draft, see [DS41 DSpark placement](ds41-opt-dspa
 
 ### DS41 batched draft experiments
 
-- `FNX_DS41_DRAW=1` (default 0) draws the DSpark drafts of a request with a temperature from the drafter's own
-  distribution, instead of offering its best token at every place; the replies keep the model's distribution, greedy
-  requests run as before. It needs `FNX_BATCH_DRAFTS=block`. `FNX_BLOCK_REACH` (default 0.35, above 0 and up to 1) is the
-  product of stated chances down to which such a place is offered; `FNX_BLOCK_CONF` stays the limit for best tokens.
-  Why, how, and what was measured: [ds41-drawn-drafts.md](ds41-drawn-drafts.md).
-- `FNX_DRAFT_ODDS=FILE` writes a line of numbers a window and sampled stream: what DSpark said of each draft, how likely
-  the model held it, how often a drawn one would stand. No token and no text. With `FNX_BLOCK_CONF=0 FNX_BATCH_FIXED=5`
-  every place is seen. `serve/ds41/draft_odds.py FILE` makes the tables.
 - `FNX_DS41_BATCH_VERIFY_MS` accepts 16 comma-separated decimal numbers for total warm target verification
   wall time in milliseconds, ordered by window width 1 through 16. A width counts every lane's anchor and
   all proposed rows. `serve/ds41/row_prices.py` makes the list from a lab log. Use values from 0.001 to 60000 ms inclusive. A missing width or invalid value fails
   decoder setup. Unset the variable for the existing planner. `FNX_BATCH_FIXED` bypasses dynamic planning.
-- `FNX_BLOCK_LOOKUP=N` (0, the default: off; 8 to 64, 8 is best in the replay) lets a lookup go on behind a block that is offered whole, where at least N tokens agree with an
-  earlier place of the conversation. See [ds41-speed.md](ds41-speed.md). `FNX_BATCH_FIXED` leaves it out. In `FNX_BATCH_TRACE`'s plan a lane's `d` counts its words too, with their number and
-  the match's length in brackets behind the chances.
 - `FNX_DS41_BATCH_CLIP_OUTPUT=1` bounds greedy block and lookup offers by the lane's remaining output after
   reserving an anchor row. The grouped lab driver supplies each active lane's own remaining output at launch.
   A launch with unknown limits keeps its original proposals until settlement. Leave the variable unset to

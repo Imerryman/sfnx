@@ -53,7 +53,7 @@ One verify window per round checks up to 16 rows. Drafts come from two places:
   BF16 checkpoint (`tools/mtp_experts.py`); Strata's Q2_0 build (`FNX_MTP_EXPERTS=q2_0`) gets 59% of new code's drafts
   accepted against 63%.
 - **N-gram lookup** in the context drafts as many tokens as the match is long, 3 to 15. It pays on text that repeats:
-  code edits. DeepSeek's can also go on behind the drafter's five words (`FNX_BLOCK_LOOKUP`, off; [docs/ds41-speed.md](ds41-speed.md)).
+  code edits.
 
 A window costs about the same however many drafts survive — ~13 ms at 3 rows, ~16 at 5, ~28 with 16 — so acceptance
 sets the speed. Code and edits draft well; prose drafts poorly: 47% of drafts accepted at prod's sampling (temperature

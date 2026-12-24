@@ -234,7 +234,7 @@ bin/ds41_admission_graph_test: build/tool_ds41_admission_graph_test.o
 # ds41 WP9: shared dense projections and sampler, independent of the model load.
 DS41_GOALS += bin/ds41_dense_test bin/ds41_ring_test bin/topk_test
 DS41_GOALS += bin/ds41_ref bin/ds41_ref_test bin/cpu_pool_test bin/cpu_pool_bench
-DS41_GOALS += bin/fnx_run bin/sfnx bin/sample_test bin/block_source_test bin/ds41_session_test bin/draft_odds_test bin/drawn_drafts_test
+DS41_GOALS += bin/fnx_run bin/sfnx bin/sample_test bin/block_source_test bin/ds41_session_test
 $(if $(and $(filter 0,$(FNX_DS41)),$(filter bin/ds41_dense_test bin/ds41_ring_test,$(MAKECMDGOALS))),$(error ds41 engine checks: make FNX_MODEL=ds41))
 bin/ds41_ring_test: build/tool_ds41_ring_test.o build/peer_probe.o
 	@mkdir -p bin
@@ -624,8 +624,4 @@ bin/block_source_test: tools/block_source_test.cpp src/block_source.hpp
 bin/ds41_session_test: tools/ds41_session_test.cpp tools/lanes_decode_report.hpp tools/serve_sched.hpp src/session.cpp src/batch.cpp $(wildcard src/*.hpp) $(STAMPS)
 	mkdir -p bin
 	g++-14 -O1 -std=c++17 -Wall -Wextra -pthread $(CPU_DEFS) -I$(CUDA)/include -o $@ $(filter %.cpp,$^)
-# The odds of a block source's drafts, and drawn drafts, on a made-up model: the same two behind tools/draft_stand_in.hpp.
-bin/draft_odds_test bin/drawn_drafts_test: bin/%: tools/%.cpp tools/draft_stand_in.hpp src/session.cpp src/batch.cpp $(wildcard src/*.hpp) $(STAMPS)
-	mkdir -p bin
-	g++-14 -O2 -std=c++17 -Wall -Wextra -pthread $(CPU_DEFS) -I$(CUDA)/include -o $@ $(filter %.cpp,$^)
 # ---- end ds41 WP11b

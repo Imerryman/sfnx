@@ -154,11 +154,6 @@ public:
         }
         return out;
     }
-    // Drawn drafts (FNX_DS41_DRAW): the same pass with each lane's drafts chosen as `draws` says (block_source.hpp). Then the first `places` of a lane whose drafts were drawn go into its next
-    // window (called before the next pass), and the source's probability of tokens at one of them.
-    std::vector<BlockDraft> draft_block(const std::vector<int>& lanes, const std::vector<int>& anchors, const std::vector<BlockDraw>& draws);
-    void keep_drafts(int lane, int places);
-    std::vector<double> draft_chances(int lane, int place, const std::vector<int>& tokens);
     std::vector<std::pair<float, int>> last_draft_cands;
     // the same for several lanes in one draft-layer window (FNX_DRAFT_LANES=1, Flash-Next's engine): each lane's rows as
     // draft()'s, src its first source row in the last batched window (from_main) or in the last call, whose rows are its
