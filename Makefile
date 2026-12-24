@@ -203,6 +203,12 @@ DS41_GOALS += bin/ds41_answer_test
 bin/ds41_answer_test: build/tool_ds41_answer_test.o
 	@mkdir -p bin
 	$(NVCC) $(NVFLAGS) -o $@ $^
+# a layer's sum over a stage's cards with the CPU's part in it, against the two launches it stands for (four cards of one socket; no model file)
+DS41_BIN += bin/ds41_answer_ring_test
+DS41_GOALS += bin/ds41_answer_ring_test
+bin/ds41_answer_ring_test: build/tool_ds41_answer_ring_test.o
+	@mkdir -p bin
+	$(NVCC) $(NVFLAGS) -o $@ $^
 
 # what a kernel costs for coming after others (prints; no model file)
 DS41_GOALS += bin/ds41_code_test

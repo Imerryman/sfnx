@@ -95,6 +95,7 @@ struct CardBuf {
     float *egkv=nullptr,*lg=nullptr,*topw=nullptr,*gu=nullptr,*part=nullptr,*shgu=nullptr,*shout=nullptr;
     void *ehq=nullptr,*shhq=nullptr;
     int *topi=nullptr,*njobs=nullptr,*ncpu=nullptr,*cache_list=nullptr;
+    unsigned* answer_seen=nullptr;   // [1] FNX_DS41_ANSWER_SHARE: what the first block has seen of the CPU's answer; null without it
     unsigned *gmask=nullptr,*counter=nullptr,*err=nullptr;
     Job* jobs=nullptr;
     ds41_attn::Row* desc=nullptr;

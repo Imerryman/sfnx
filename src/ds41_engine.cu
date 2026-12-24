@@ -388,6 +388,7 @@ void ds41_buffers(CardBuf& b,ds41::Runtime& rt,const Gguf& g,int k){
     card_lane(b,b.lanes[0]);
     b.ring.card=k-sp.card0;b.ring.count=sp.ncard;b.ring.err=b.err;b.ring.pitch=rows;
     if(win.has(ds41::WIN_WITNESS_APART)&&sp.ncard>1)b.ring.apart=true,turns(b.ring.turns,2);
+    if(ds41::answer_share_option(bool(rt.cpu_tier),rt.sum_first,win.ring,win.has(ds41::WIN_WITNESS_APART)))b.answer_seen=dalloc<unsigned>(1),ck(cudaMemset(b.answer_seen,0,4),"ds41 answer");
     b.ring.in=rings.take<unsigned long long>(ds41::ring_in_words(sp.ncard,rows));b.ring.ag=rings.take<unsigned long long>(ds41::ring_ag_words(rows));
     if(win.has(ds41::WIN_SCORE_SHARE)&&sp.ncard>1){   // 3.1 MB
         auto& q=b.picks;q.card=b.ring.card;q.count=b.ring.count;q.rows=MAXT;q.err=b.err;
@@ -507,6 +508,7 @@ void ds41_layers(std::vector<CardBuf*>& cards,int T,bool batched,size_t table,co
                 if(cpu){const auto own=ds41::share_columns(b.share);ds41::pool_wait(b,l,T,own.first,own.count);}
                 return;
             }
+            if(cpu&&ds41::pool_sum(b,l,T))return;   // (FNX_DS41_ANSWER_SHARE: both of the next two in one launch; not where the layers are shared, those windows have fewer rows)
             if(cpu&&!first)ds41::pool_wait(b,l,T);
             ds41::stage_sum(b.ring,b.bo,T,(unsigned*)(b.ctl+1),2*l+1,b.st);
             if(cpu&&first)ds41::pool_wait(b,l,T);

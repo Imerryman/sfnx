@@ -417,6 +417,8 @@ pool's own benchmark; they are not used, since that leaves the engine no core at
   Needs the full CPU pool, and not `FNX_TIER_ADMIT=1`.
 - **`FNX_DS41_DRAFT_FAST=1`**: DSpark's pass uses its whole card when no window is in flight: 9.5 to 4.6 ms.
 - **`FNX_DS41_SUM_FIRST=1`**: the cards sum their own experts while the CPU still computes; then each adds the CPU's part.
+- **`FNX_DS41_ANSWER_SHARE=1`**: in windows of three rows and more, on a stage of four cards, each adds the CPU's part to the quarter of the sum that it makes for all, and so takes a quarter
+  of the CPU's answer over its line to the host, not all of it. One launch for two. The same bits. Needs `_SUM_FIRST`, `FNX_DS41_RING=3` and `FNX_DS41_WITNESS_APART=1`. Off by default.
 - **`FNX_DS41_WARM=K`** (0 to 8; 3 is best here): while the cards compute a layer's attention, RAM is idle; the K cold experts the next
   request will likely ask for are read into the CPUs' L3 then. A wrong guess costs nothing else.
 - **`FNX_DS41_HINT=1|2`** (with `_WARM`): the guesses come from the next layer's router, run over this layer's rows on the stage's first card

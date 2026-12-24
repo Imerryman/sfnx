@@ -2066,7 +2066,9 @@ static int lab_starts(const std::vector<std::string>& runs) {
                 lab_files(run);
                 const auto on = [](const char* name) { return fnx::env_int(name, 0) == 1; };
                 try {
-                    fnx::ds41::window_fits(fnx::ds41::window_option(), load.cpu_pool, on("FNX_DS41_SUM_FIRST"), on("FNX_DS41_DENSE_FAST") && on("FNX_DS41_ATTN_FAST") && on("FNX_DS41_ATTN_MMA"));
+                    const auto win = fnx::ds41::window_option();
+                    (void) fnx::ds41::answer_share_option(load.cpu_pool, on("FNX_DS41_SUM_FIRST"), win.ring, win.has(fnx::ds41::WIN_WITNESS_APART));
+                    fnx::ds41::window_fits(win, load.cpu_pool, on("FNX_DS41_SUM_FIRST"), on("FNX_DS41_DENSE_FAST") && on("FNX_DS41_ATTN_FAST") && on("FNX_DS41_ATTN_MMA"));
                     if (load.cpu_pool) (void) fnx::ds41::service_option(parts), (void) fnx::ds41::adapting_option(load.adapt.swaps > 0);
                     (void) fnx::ds41::read_line_option(true);   // (whether its reads go in bulk is the Engine's to say)
                     (void) fnx::ds41::adapt_reset_option(), (void) fnx::ds41::behind_option();

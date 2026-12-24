@@ -11,6 +11,7 @@
 #include "cpu_pool.hpp"
 #include "expert_tier.hpp"
 #include "tier_kernels.cuh"
+#include "ds41_answer_ring.cuh"
 #include "ds41_tier_admit.hpp"
 #include "env.hpp"
 #include <algorithm>
@@ -581,10 +582,16 @@ std::vector<int> pool_askers(const Runtime& rt,const WindowOption& win){
     return cards;
 }
 void pool_record(CardBuf& b,int l,int T){auto& t=*b.runtime->cpu_tier;auto& s=t.stage[t.rt.plan.model.cards[b.logical].stage];if(s.lead==&b)record_routes<TOPK><<<1,1,0,b.st>>>(b.topi,b.ec.slot_of+l*NEXP,s.heat+l*NEXP,s.paused,s.stats,s.ls+l*tier::L_N,T);}
-void pool_wait(CardBuf& b,int l,int T,int first,int columns){auto& t=*b.runtime->cpu_tier;auto& s=t.stage[t.rt.plan.model.cards[b.logical].stage];const bool lead=s.lead==&b;if(!lead&&!t.rt.sum_first)return;
-    tier::CallDev c;c.box=s.gpu;c.L=s.L;c.ctl=b.ctl;c.call=l;c.layer=l;c.nent=b.ncpu;if(lead){c.stats=s.stats;c.lstats=s.ls+l*tier::L_N;}   // counted once
+static tier::CallDev pool_call(CardBuf& b,int l){auto& t=*b.runtime->cpu_tier;auto& s=t.stage[t.rt.plan.model.cards[b.logical].stage];
+    tier::CallDev c;c.box=s.gpu;c.L=s.L;c.ctl=b.ctl;c.call=l;c.layer=l;c.nent=b.ncpu;if(s.lead==&b){c.stats=s.stats;c.lstats=s.ls+l*tier::L_N;}   // counted once
     if(t.answer_sum)c.parts=1;
-    tier::wait_add(c,T,b.bo,N,b.err,t.limit,b.st,first,columns);}
+    return c;}
+void pool_wait(CardBuf& b,int l,int T,int first,int columns){auto& t=*b.runtime->cpu_tier;auto& s=t.stage[t.rt.plan.model.cards[b.logical].stage];if(s.lead!=&b&&!t.rt.sum_first)return;
+    tier::wait_add(pool_call(b,l),T,b.bo,N,b.err,t.limit,b.st,first,columns);}
+bool pool_sum(CardBuf& b,int l,int T){
+    if(!b.answer_seen||!answer_shared(b.ring,T))return false;
+    stage_sum_answer(b.ring,b.bo,T,(const unsigned*)(b.ctl+1),2*l+1,pool_call(b,l),b.runtime->cpu_tier->limit,b.answer_seen,b.st);
+    return true;}
 void pool_hint(CardBuf& b, int l, int T) {
     auto& t = *b.runtime->cpu_tier;
     const auto& p = t.rt.plan.model;

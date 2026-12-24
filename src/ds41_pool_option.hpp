@@ -27,6 +27,16 @@ inline ServiceOption service_option(int nodes) {
     if (sum < 0 || sum > 1 || (sum && nodes != 2)) throw std::runtime_error("FNX_DS41_ANSWER_SUM: 0 or 1, for a pool on two NUMA nodes");
     return {int(warm), int(hint), sum != 0};
 }
+// FNX_DS41_ANSWER_SHARE=1: on a stage of four cards, in windows of three rows and more, each card fetches a quarter of the CPU's answer and hands it on with its quarter of the cards' sum
+// (ds41_answer_ring.cuh). ring, apart: FNX_DS41_RING and FNX_DS41_WITNESS_APART as the window's settings have them.
+inline bool answer_share_option(bool pool, bool sum_first, int ring, bool apart) {
+    const auto v = env_int("FNX_DS41_ANSWER_SHARE", 0);
+    if (v != 0 && v != 1) throw std::runtime_error("FNX_DS41_ANSWER_SHARE: 0 or 1");
+    if (!v) return false;
+    if (!pool || !sum_first || ring != 3 || !apart) throw std::runtime_error("FNX_DS41_ANSWER_SHARE=1 needs the CPU pool, FNX_DS41_SUM_FIRST=1, FNX_DS41_RING=3 and FNX_DS41_WITNESS_APART=1");
+    if (env_int("FNX_DS41_ANSWER_SUM", 0)) throw std::runtime_error("FNX_DS41_ANSWER_SHARE=1 adds the answer's two parts one after the other: not with FNX_DS41_ANSWER_SUM=1");
+    return true;
+}
 inline bool pool_enabled() {
     const auto on=env_int("FNX_CPU_POOL",0);
     if(on!=0&&on!=1)throw std::runtime_error("FNX_CPU_POOL: 0 or 1");
