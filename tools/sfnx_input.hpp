@@ -8,6 +8,7 @@
 #include <condition_variable>
 #include <cstdio>
 #include <deque>
+#include <functional>
 #include <iostream>
 #include <mutex>
 #include <string>
@@ -75,6 +76,15 @@ struct Input {
     std::atomic<long> stop_upto{0}, solo_yield_upto{0}, bstop_upto[MAX_SLOTS], yield_upto[MAX_SLOTS];
     std::atomic<long> owed[MAX_SLOTS];   // the number of the request that gave way and comes back for its part in the slot's lane, 0: nobody does
     std::atomic<int> solo_yield_slot{-1};
+    // told of every line once it is dealt with, on the reader's thread: for a server's thread that waits for other things as well (under mu; null: nobody)
+    std::function<void()> heard;
+    struct Told {
+        Input& in;
+        ~Told() {
+            std::lock_guard<std::mutex> lk(in.mu);
+            if (in.heard) in.heard();
+        }
+    };
     // STOP for the running request, as Session::generate takes it: set by begin() and by a STOP while it runs
     std::atomic<bool> stop_now{false};
     Input() {
@@ -87,6 +97,7 @@ struct Input {
     void run(std::istream& is = std::cin) {
         std::string line;
         while (std::getline(is, line)) {
+            const Told told{*this};
             if (!line.empty() && line.back() == '\r') line.pop_back();
             if (line == "STOP") {
                 std::lock_guard<std::mutex> lk(mu);
@@ -129,9 +140,14 @@ struct Input {
             lines.emplace_back(line, n);
             cv.notify_one();
         }
+        const Told told{*this};
         std::lock_guard<std::mutex> lk(mu);
         eof = true;
         cv.notify_one();
+    }
+    void hear(std::function<void()> f) {
+        std::lock_guard<std::mutex> lk(mu);
+        heard = std::move(f);
     }
     // the next queued line and its request number (0: not a request): waiting for one (at most `most`) when wait, else
     // only if one is there
@@ -144,6 +160,11 @@ struct Input {
         n = lines.front().second;
         lines.pop_front();
         return true;
+    }
+    // whether the next one is that command
+    bool next_is(const std::string& command) {
+        std::lock_guard<std::mutex> lk(mu);
+        return !lines.empty() && lines.front().first.compare(0, command.size() + 1, command + " ") == 0;
     }
     bool closed() {
         std::lock_guard<std::mutex> lk(mu);

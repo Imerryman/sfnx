@@ -29,6 +29,105 @@ struct Fixture {
     void launch() { server->decode_step(); check(engine.tickets.size()==2,"real Server did not launch both groups"); }
     void idle() { engine.idle("test: state/checkpoint after Server boundary"); check(server->pipe.empty(),"Server left FIFO pending"); }
 };
+// Prompts in line for the stages (FNX_DS41_READ_LINE). Both ends of the server's pipe and the cards are in `steps`: what happens at each of its waits, one after another. No clock: who writes has
+// stood still for a long time where a step says so (overdue)
+struct InLine {
+    struct On { On() { fnx::Engine::line_option.how=2; } ~On() { fnx::Engine::line_option.how=0; } } on;
+    Capture output; Fixture f; fnx::Engine& e=f.engine; Server& s=*f.server; std::vector<std::function<void()>> steps; std::string failed;
+    InLine() {
+        for(auto& sl:s.slots) sl.decoding=false;
+        e.histories[2]={}; s.wrote=std::chrono::steady_clock::now(); s.line_rule.stand_ms=10000;
+    }
+    static std::string ids(int n,int salt) { std::string out; for(int i=0;i<n;++i) out+=(i?",":"")+std::to_string(1000*salt+i%900+100); return out; }
+    void ask(const std::string& lines) { std::istringstream is(lines+"\n"); f.input.run(is); std::lock_guard<std::mutex> lk(f.input.mu); f.input.eof=false; }
+    void bgen(int slot,int n,int max_new=9) { ask("BGEN "+std::to_string(slot)+" "+std::to_string(max_new)+" "+ids(n,slot+1)); }
+    void writes(int slot) { auto& sl=s.slots[(size_t)slot]; sl.decoding=true; sl.seq=1000000; sl.max_new=1000; sl.produced=1; sl.bl.lane=sl.lane; sl.t0=std::chrono::steady_clock::now(); }
+    void overdue() { s.wrote-=std::chrono::hours(1); }
+    std::string said() {   // DONE and BDONE without their figures
+        std::istringstream is(output.read()); std::string out,l;
+        while(std::getline(is,l)) { std::istringstream w(l); std::string a,b,c,d,e,f; w>>a>>b>>c>>d>>e>>f; out+=(out.empty()?"":"; ")+(a=="DONE" ? "DONE "+c+" "+f : a=="BDONE" ? "BDONE "+b+" "+c+" "+d : l); }
+        return out;
+    }
+    void run() {
+        e.meanwhile=[this](int i) { if(size_t(i)>=steps.size()) throw std::runtime_error("the server waits, and nothing is left to happen"); steps[(size_t)i](); };
+        try { s.run(); } catch(const std::exception& ex) { failed=ex.what(); }
+    }
+    void expect(const std::string& want,const char* what) {
+        const std::string got=said();
+        if(got!=want || !failed.empty()) throw std::runtime_error(std::string(what)+": \""+got+"\", not \""+want+"\""+(failed.empty()?"":" ("+failed+")"));
+        check(e.in_line.empty() && s.line.empty() && e.waits.size()==steps.size(),what);
+    }
+};
+void reads_in_line() {
+    {   // The next request is let in once the first one's piece has begun, and begins while that is on its way. Each is answered as it begins, and all that follows goes by the slot
+        InLine t; t.bgen(0,300);
+        t.steps={[&] { check(t.said().empty() && !t.s.slots[0].free(),"an answer before the piece has begun, or a slot that looks idle"); t.e.in_line.at(1).begun=true; },
+                 [&] { check(t.said()=="DONE 300 length; BADM 0 1","the answer as the piece begins"); t.bgen(1,200); },
+                 [&] { check(t.e.in_line.size()==2 && t.said()=="DONE 300 length; BADM 0 1","the second in line, not answered yet"); t.e.in_line.at(2).begun=true; },
+                 [&] { t.e.in_line.at(1).through=true; },
+                 [&] { check(t.s.slots[0].decoding && t.e.waits.back()>0 && t.e.waits.back()<=1000,"the first one writes, while the other is read"); t.e.in_line.at(2).through=true; t.ask("QUIT"); }};
+        t.run(); t.expect("DONE 300 length; BADM 0 1; DONE 200 length; BADM 1 1; BT 0 17; BT 1 17","two reads one behind the other");
+        check(t.e.pokes>=3 && t.e.histories[t.s.slots[1].lane].size()==200 && t.s.slots[1].decoding,"a line is heard of, and the second lane holds its prompt"); }
+    {   // Who writes has a window once they have stood still for long enough, whatever else there is to do: a read's end, or another request
+        InLine t; t.writes(2); t.bgen(0,200);
+        t.steps={[&] { t.e.in_line.at(1).begun=true; }, [&] { t.e.in_line.at(1).through=true; t.bgen(1,100); t.overdue(); }, [&] { t.e.in_line.at(2).begun=true; t.overdue(); }, [&] { t.e.in_line.at(2).through=true; t.ask("QUIT"); }};
+        t.run(); t.expect("DONE 200 length; BADM 0 1; BT 2 17; BT 0 17; DONE 100 length; BADM 1 1; BT 0 17; BT 2 17; BT 1 17","those who write are not kept waiting"); }
+    {   // Beside one long read they go on all the time, and no longer when another request is there
+        InLine t; t.writes(2); t.bgen(0,600); int windows=0;
+        t.e.after_settle=[&] { if(++windows==2) t.e.in_line.at(1).begun=true; if(windows==4) t.bgen(1,100); };
+        t.steps={[&] { check(windows==4 && t.e.in_line.size()==2,"four windows beside the long read, none beside two"); t.e.in_line.at(2).begun=t.e.in_line.at(1).through=true; }, [&] { t.e.in_line.at(2).through=true; t.ask("QUIT"); }};
+        t.run(); t.e.after_settle=nullptr; t.expect("BT 2 17; BT 2 17; DONE 600 length; BADM 0 1; BT 2 17; BT 2 17; DONE 100 length; BADM 1 1; BT 0 17; BT 1 17","windows beside a long read"); }
+    for(const char* stop:{"BSTOP 0","STOP"}) {   // Nobody wants it before it has begun: it leaves the line, and another one takes its slot
+        InLine t; t.bgen(0,300);
+        t.steps={[&] { t.ask(stop); t.bgen(0,200); }, [&] { check(t.s.slots[0].on_way && t.e.in_line.count(2),"the next one in its place"); t.e.in_line.at(2).begun=t.e.in_line.at(2).through=true; t.ask("QUIT"); }};
+        t.run(); t.expect("DONE 0 cancel; BADM 0 0; DONE 200 length; BADM 0 1; BT 0 17","ended before it began"); }
+    for(const int when:{0,1}) {   // After it has begun, with the other read on its way: it goes through, and all there is to say is that it is over. 0: before its answer went out, 1: long after
+        InLine t; t.bgen(0,300);
+        t.steps={[&] { t.e.in_line.at(1).begun=true; if(!when) t.ask("BSTOP 0"); }, [&] { t.bgen(1,200); }, [&] { t.e.in_line.at(2).begun=true; if(when) t.ask("BSTOP 0"); }, [&] { t.e.in_line.at(1).through=true; },
+                 [&] { check(t.s.slots[0].free() && t.e.histories[t.s.slots[0].lane].size()==299,"its lane is idle, and holds what was read"); t.e.in_line.at(2).through=true; t.ask("QUIT"); }};
+        t.run(); t.expect("DONE 300 length; BADM 0 1; DONE 200 length; BADM 1 1; BDONE 0 0 cancel; BT 1 17","ended after it began"); }
+    {   // a STOP is for the latest request: too late for its piece, it ends it all the same, and not the one before
+        InLine t; t.bgen(0,300);
+        t.steps={[&] { t.e.in_line.at(1).begun=true; }, [&] { t.bgen(1,200); }, [&] { t.e.in_line.at(2).begun=true; t.ask("STOP"); }, [&] { t.e.in_line.at(1).through=true; }, [&] { t.e.in_line.at(2).through=true; t.ask("QUIT"); }};
+        t.run(); t.expect("DONE 300 length; BADM 0 1; DONE 200 length; BADM 1 1; BT 0 17; BDONE 1 0 cancel","a STOP for the later one"); }
+    {   // A stage fails with both on their way: the engine is through, and says it once (main has the last word)
+        InLine t; t.bgen(0,300);
+        t.steps={[&] { t.e.in_line.at(1).begun=true; }, [&] { t.bgen(1,200); }, [&] { t.e.in_line.at(2).begun=true; }, [&] { t.e.broken="a stage failed"; }};
+        t.run(); check(t.failed=="a stage failed" && t.said()=="DONE 300 length; BADM 0 1; DONE 200 length; BADM 1 1","an engine that fails between the two"); }
+    {   // One with no pages for it fails by itself, and the one before it goes on
+        InLine t; t.bgen(0,300); t.s.slots[1].sess->refused=true;
+        t.steps={[&] { t.e.in_line.at(1).begun=true; }, [&] { t.bgen(1,200); }, [&] { check(t.e.in_line.size()==1 && t.s.slots[1].free(),"it is not in line"); t.e.in_line.at(1).through=true; t.ask("QUIT"); }};
+        t.run(); t.expect("DONE 300 length; BADM 0 1; ERR prompt read (BGEN slot 1): no pages; BT 0 17","no pages for the second"); }
+    for(const char* other:{"BGEN 1 9 ","GEN 9 "}) {   // Whatever is no prompt of one piece has the stages to itself: those on their way are through before it begins, and have their first words
+        InLine t; t.bgen(0,300);
+        t.steps={[&] { t.e.in_line.at(1).begun=true; }, [&] { t.ask(other+t.ids(3000,5)); }, [&] { check(t.said()=="DONE 300 length; BADM 0 1","nothing of the other yet"); t.e.in_line.at(1).through=true; t.ask("QUIT"); }};
+        t.run(); const std::string all=t.said();
+        const auto at=[&](const char* what) { const auto& a=t.e.actions; return std::find(a.begin(),a.end(),what)-a.begin(); };
+        check(t.failed.empty() && all.rfind("DONE 300 length; BADM 0 1; BT 0 17; ",0)==0 && at("line-end")<at("read-start") && at("read-start")<(long)t.e.actions.size() && t.e.waits.size()==3,"a prompt of more pieces waits for those in line"); }
+    {   // The lane of one on its way is nobody's: not for a prompt that begins as it does, nor to be parked
+        InLine t; auto& s=t.s; const auto mine=[&](int n) { std::vector<int> v; std::istringstream is(t.ids(n,1)); for(std::string x; std::getline(is,x,',');) v.push_back(std::stoi(x)); return v; };
+        t.e.histories[0]=mine(120); t.bgen(0,300);
+        t.steps={[&] { check(s.best_slot(mine(200),1)==1 && s.slots[0].on_way,"another prompt that begins as its lane does"); t.e.lent=true; for(auto& sl:s.slots) sl.idle_since-=std::chrono::hours(1); s.last_upkeep={}; s.upkeep();
+                       check(t.e.parks==2 && t.e.histories[0].size()==120,"the idle lanes parked, not this one"); check(!s.make_room(1000,-1),"nor for room"); t.e.in_line.at(1).begun=t.e.in_line.at(1).through=true; t.ask("QUIT"); }};
+        t.run(); t.expect("DONE 300 length; BADM 0 1; BT 0 17","a lane whose prompt is on its way"); check(t.e.histories[0].size()==300,"it goes on from what it held"); }
+    for(const bool eos:{false,true}) {   // a reply that is over with its first word: BT, then BDONE
+        InLine t; t.bgen(0,300,eos ? 9 : 1); if(eos) t.e.word=EOS[0];
+        t.steps={[&] { t.e.in_line.at(1).begun=t.e.in_line.at(1).through=true; t.ask("QUIT"); }};
+        t.run(); t.expect(eos ? "DONE 300 length; BADM 0 1; BT 0 "+std::to_string(EOS[0])+"; BDONE 0 1 stop" : "DONE 300 length; BADM 0 1; BT 0 17; BDONE 0 1 length","a reply of one token"); check(t.s.slots[0].free(),"its slot is free"); }
+    {   // asked to give way it does not: it has begun, or is about to
+        InLine t; t.bgen(0,300);
+        t.steps={[&] { t.ask("BYIELD 0"); }, [&] { t.e.in_line.at(1).begun=true; t.ask("BYIELD 0"); }, [&] { t.e.in_line.at(1).through=true; t.ask("QUIT"); }};
+        t.run(); t.expect("DONE 300 length; BADM 0 1; BT 0 17","a BYIELD for one in line"); }
+    {   // A slot that waits for pages has its conversation back once no prompt is on its way, and nobody waits for it meanwhile
+        InLine t; auto& p=t.s.slots[2]; t.writes(2); p.decoding=false; p.paused=true; p.held=std::make_shared<fnx::Engine::SeqState>(); p.held->tokens={5,6}; t.bgen(0,300); t.overdue();
+        t.steps={[&] { check(!t.s.decode_step() || p.paused,"it came back beside a prompt"); t.e.in_line.at(1).begun=t.e.in_line.at(1).through=true; }};
+        t.e.after_settle=[&] { if(p.decoding && t.f.input.lines.empty()) t.ask("QUIT"); };
+        t.run(); t.e.after_settle=nullptr; check(t.failed.empty() && p.decoding && !p.held && t.e.waits.size()==1 && t.said().rfind("DONE 300 length; BADM 0 1; BT 0 17; ",0)==0,"a paused slot beside a prompt in line"); }
+    for(const bool turn:{false,true}) {   // and with the setting off nothing of it: a read as ever. turn: it goes off (to measure it) with one on its way, which is through first
+        InLine t; if(!turn) { t.s.line_most=0; t.bgen(0,300); t.ask("QUIT"); t.run(); t.expect("PP 300 300; T 17; DONE 300 length; BADM 0 1","the setting off"); continue; }
+        t.bgen(0,300); t.steps={[&] { t.e.in_line.at(1).begun=true; fnx::Engine::line_option.off=true; t.bgen(1,200); }, [&] { t.e.in_line.at(1).through=true; t.ask("QUIT"); }};
+        t.run(); fnx::Engine::line_option.off=false; t.expect("DONE 300 length; BADM 0 1; BT 0 17; PP 200 200; BT 0 17; T 17; DONE 200 length; BADM 1 1","turned off with one on its way"); }
+}
 int main() {
     try {
         { Fixture f; f.launch(); check(f.server->best_slot({11,12,13},2)==2,"prefix selection"); f.idle(); }
@@ -121,6 +220,7 @@ int main() {
         { Capture output; Fixture f; f.launch(); f.engine.eos=true; f.engine.after_settle=[&]{f.input.bstop_upto[0]=1;};
           f.server->decode_step(); f.idle(); check(!f.server->slots[0].decoding,"terminal group not finished");
           check(output.read().find("BDONE 0 2 stop ")!=std::string::npos,"EOS must precede concurrent cancellation as on sequential path"); }
+        reads_in_line();
         std::puts("sfnx_server_test: real Server prefix/park/arena/prompt/admission/solo/BSTOP/QUIT/EOF and shortage-with-peer barriers: ok");
     } catch(const std::exception& ex) { std::fprintf(stderr,"sfnx_server_test: %s\n",ex.what()); return 1; }
 }

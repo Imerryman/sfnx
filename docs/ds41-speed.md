@@ -128,6 +128,18 @@ through the model that many rows at a time, a layer at a time, one chunk on each
 - `FNX_DS41_BULK_BESIDE_FROM=N`: only beside a read with N rows to go or more; a shorter one has the cards to itself. In the table's last column the read takes 1.15 s
   longer, and the two streams get 0.13 s of writing more than if they had waited for it. So sharing is for long reads, beside which they would stand still for a minute.
   The same bits as without. Not measured with agents yet.
+- **`FNX_DS41_READ_LINE=2`** (off by default; needs `_BULK_BESIDE` and `_BULK_SHARED`): short reads one behind the other. A read has one stage at a time, and the other
+  four cards stand still; with six agents some read or other is waiting most of the time. So a request is answered as soon as its read has begun, the front end sends
+  the next one, and that begins on the first stage while the last is on the second. At most two are on their way.
+  - It is for text of one piece, up to `_BULK_SHARED` tokens, with no stop to keep a state at on the way. Everything else is read as before, once those on their way are through.
+  - `=1` only has the next request ready, which then begins when the last one is through.
+  - Whoever writes stands still for `FNX_DS41_READ_LINE_STAND_MS` (250) at most. Then everybody has a window between two of the reads' layers, whatever else waits.
+    Beside a single read of `_BULK_BESIDE_FROM` rows or more they go on all the time, as without.
+  - The same bits as reads one after the other, as long as no expert changes its place: none does while a read is on its way, and the CPU's part of a read does not
+    depend on who else reads. `lanes_decode line=A.bin,B.bin` compares them.
+  - `_READ_LINE_IN_TURN=60`, for measuring: on for a minute and off for a minute, over and over, and the log says when (`sfnx: 1234.567 s: prompts go in line from here on`). Two loads of
+    one server differ by a few percent, more than some of the limits it is judged by.
+  - A request that nobody wants any more leaves the line if its read has not begun. Otherwise the read ends, as nothing stops a chunk, and its lane keeps the tokens.
 - `FNX_DS41_BULK_QUICK=7`, a sum of bits: what a short read loses between the cards and the host. 1: the cards start before a chunk's Engram rows are
   there and wait for each table where it is read. 2: a chunk of up to 2,048 rows is watched, not slept on: a thread takes 50 us to wake, five times a
   layer. 4: the CPU's part of a layer has a thread that stays. All three leave the same bits. Two more did not pay and are gone: such a chunk's rows from
