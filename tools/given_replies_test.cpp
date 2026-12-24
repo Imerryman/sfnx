@@ -135,6 +135,9 @@ void file() {
     check(ka != kb && ka != kl && kb != kl, "a key for each prompt");
     const std::vector<int> big{248046, 7};
     check(LabReplies::hex(ka) == "fd1f0f4381eb0395" && LabReplies::hex(fnv(big.begin(), big.end())) == "b633c44600a7930f", "the key as a script would make it");
+    for (const auto& [text, sum] : {std::pair<std::string, const char*>{"", "e3b0c44298fc1c14"}, {"abc", "ba7816bf8f01cfea"}, {std::string(1000, 'a'), "41edece42d63e8d9"}, {std::string(55, 'b'), "eb2c86e932179f4b"}, {std::string(56, 'b'), "a5fc6e203a4c2b65"}, {std::string(64, '\xff'), "8667e718294e9e0d"}})
+        check(sha256_16(text) == sum, "the file's checksum, as sha256sum has it");
+    const auto lines = [](const std::vector<std::string>& v) { std::string s; for (const auto& x : v) s += (s.empty() ? "" : "\n") + x; return s; };
     settings(nullptr, nullptr, nullptr);
     check(!LabReplies::from_env(100, ends), "nothing is set");
     // written down: each prompt's reply once, one that comes again has what it had, and a cancelled one may be the beginning of a longer one
@@ -142,17 +145,20 @@ void file() {
     {
         const auto r = LabReplies::from_env(100, ends);
         check(!r->gives() && !r->reply_to(ka, 9), "a prompt's first reply is its own");
-        check(r->ended(ka, {5, 6, EOS}, Finish::stop, nullptr).empty(), "nothing to say of it");
+        const std::string end = " tokens, prompt 7 tokens, key ";
+        check(lines(r->ended(ka, 7, {5, 6, EOS}, Finish::stop, nullptr)) == "reply written: 3" + end + LabReplies::hex(ka), "which one it was");
         const GivenReply* it = r->reply_to(ka, 9);
         check(it && it->words == std::vector<int>{5, 6, EOS}, "the second time it has the same");
-        check(r->ended(ka, {5, 6, EOS}, Finish::stop, it).empty() && !r->reply_to(ka, 2), "but not where that would not fit its limit");
-        r->ended(kb, {}, Finish::cancel, nullptr), r->ended(kb, {7}, Finish::cancel, nullptr), r->ended(kb, {7, 8}, Finish::length, nullptr), r->ended(kb, {7}, Finish::cancel, nullptr);
-        check(r->summary() == "replies written: 2 prompts", r->summary());
-        check(r->ended(kl, {9}, Finish::length, nullptr).empty() && r->ended(kl, {8}, Finish::length, nullptr).find("THIS FILE IS OF NO USE") != std::string::npos, "two at once that differ");
-        check(r->summary().find("1 WITH TWO DIFFERENT ONES") != std::string::npos, r->summary());
+        check(lines(r->ended(ka, 7, {5, 6, EOS}, Finish::stop, it)) == "fixed replies: this prompt came before and has the reply it had then, 3 tokens\nreply written: 3" + end + LabReplies::hex(ka) && !r->reply_to(ka, 2), "but not where that would not fit its limit");
+        r->ended(kb, 7, {}, Finish::cancel, nullptr), r->ended(kb, 7, {7}, Finish::cancel, nullptr), r->ended(kb, 7, {7, 8}, Finish::length, nullptr), r->ended(kb, 7, {7}, Finish::cancel, nullptr);
+        check(lines(r->summary()) == "fixed replies written: 2 replies, 5 tokens; cancelled: 0", lines(r->summary()));
+        r->ended(kl, 7, {9}, Finish::length, nullptr);
+        check(lines(r->ended(kl, 7, {8}, Finish::length, nullptr)).find("THIS FILE IS OF NO USE") != std::string::npos, "two at once that differ");
+        r->ended(1, 7, {3}, Finish::cancel, nullptr);
+        check(lines(r->summary()) == "fixed replies written: 4 replies, 7 tokens; cancelled: 1\nfixed replies: 1 came twice and differ: THIS FILE IS OF NO USE", lines(r->summary()));
     }
     const std::string all = read(path), ha = LabReplies::hex(ka), hb = LabReplies::hex(kb), hl = LabReplies::hex(kl);
-    check(all == ha + " 3 stop 5,6,0\n" + hb + " 0 cancel -\n" + hb + " 1 cancel 7\n" + hb + " 2 length 7,8\n" + hl + " 1 length 9\n" + hl + " 1 length 8\n", all);
+    check(all == ha + " 3 stop 5,6,0\n" + hb + " 0 cancel -\n" + hb + " 1 cancel 7\n" + hb + " 2 length 7,8\n" + hl + " 1 length 9\n" + hl + " 1 length 8\n0000000000000001 1 cancel 3\n", all);
     check(fails([&] { LabReplies::from_env(100, ends); }).find("it must not be there yet") != std::string::npos, "a file is not written over");
     settings(path.c_str(), nullptr, "1");
     check(fails([&] { LabReplies::from_env(100, ends); }).find("has another reply already") != std::string::npos, "two replies to one prompt");
@@ -161,21 +167,22 @@ void file() {
     settings(path.c_str(), again.c_str(), "1");
     {
         const auto r = LabReplies::from_env(100, ends);
-        check(r->gives() && r->loaded().rfind("2 replies with 5 tokens in " + path + ", checksum ", 0) == 0, r->loaded());
+        check(r->gives() && r->loaded() == "fixed replies: 2 replies, 5 tokens, checksum " + sha256_16(read(path)), r->loaded());
         const GivenReply* it = r->reply_to(ka, 3);
-        check(it && r->ended(ka, it->words, it->end, it) == "reply from the file: 3 tokens", "a reply that was given");
+        check(it && lines(r->ended(ka, 7, it->words, it->end, it)) == "reply from the file: 3 tokens, prompt 7 tokens, key " + ha + "\nreply written: 3 tokens, prompt 7 tokens, key " + ha, "a reply that was given");
         check(fails([&] { r->reply_to(kl, 9); }).find("is not in FNX_REPLIES_IN: this load is void") != std::string::npos, "a prompt that is not there");
         check(fails([&] { r->reply_to(ka, 2); }).find("the request's limit is 2") != std::string::npos && fails([&] { r->reply_to(kb, 9); }).find("the request's limit is 9") != std::string::npos,
               "a limit with which it would end elsewhere");
-        check(r->summary() == "replies from the file: 1 of 4 requests, 3 tokens; not in it: 3; never asked for: 1; words of the engine's own behind a cancelled reply: 0; replies written: 1 prompts", r->summary());
+        check(lines(r->summary()) == "replies from the file: 1 of 4 requests, 3 tokens; not in it: 3\nfixed replies never asked for: 1; tokens of the engine's own behind cancelled ones: 0\n"
+                                     "fixed replies written: 1 replies, 3 tokens; cancelled: 0", lines(r->summary()));
     }
     write(ha + " 2 cancel 5,6\n" + hb + " 0 cancel -\n");
     settings(path.c_str(), nullptr, "1");
     {
         const auto r = LabReplies::from_env(100, ends);
         const GivenReply* it = r->reply_to(ka, 9);
-        check(r->ended(ka, {5, 6, 8}, Finish::cancel, it) == "reply from the file: 2 tokens and 1 of its own behind them, where its client left", "a client that leaves later");
-        check(r->ended(ka, {5}, Finish::cancel, it) == "reply from the file: 1 tokens of 2 (cut)", "and sooner");
+        check(lines(r->ended(ka, 7, {5, 6, 8}, Finish::cancel, it)) == "reply from the file: 3 tokens, prompt 7 tokens, key " + ha + "\nfixed reply was a cancelled one, and its client left later this time: the last 1 tokens are the engine's own", "a client that leaves later");
+        check(lines(r->ended(ka, 7, {5}, Finish::cancel, it)) == "reply from the file: 1 tokens, prompt 7 tokens, key " + ha + "\nfixed reply cut short, its client left: it has 2 tokens", "and sooner");
         std::vector<int> oi{70, 71, 72};
         const int rows[] = {5, 6, 71};
         check(give_words(it->words, 0, rows, 3, oi) == 1 && oi[0] == 5, "its first word; the draft behind it is another one");
