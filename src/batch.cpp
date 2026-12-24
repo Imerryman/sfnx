@@ -377,7 +377,12 @@ void BatchDecoder::draft_next(const std::vector<BatchLane*>& lanes, const std::v
         }
     }
     const int ng = (int) going.size();
-    const double base = cost_.round_ms + cost_.rows_ms(ng) + (mtp ? cost_.call_ms * ng : blocks.empty() ? 0.0 : e_.last_draft_ms);
+#if FNX_DS41
+    const double drafting = cost_.draft_ms(ng);
+#else
+    const double drafting = e_.last_draft_ms;
+#endif
+    const double base = cost_.round_ms + cost_.rows_ms(ng) + (mtp ? cost_.call_ms * ng : blocks.empty() ? 0.0 : drafting);
     std::vector<int> plan;
     if (fixed_ >= 0) {
         for (const RowOffer& of : offers) plan.push_back(std::min(fixed_, of.avail));

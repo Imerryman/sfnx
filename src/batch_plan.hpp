@@ -48,6 +48,9 @@ struct RowCost {
 #elif FNX_DS41
     double round_ms = 29, row_lo = 4.6, row_hi = 7, call_ms = 0.7, chain_ms = 0.6, group_ms = 0;
     int knee = 6;
+    // What a round pays for the block source's pass over so many lanes (eight V100s, 2026-12-23: 5.1 / 7.8 / 10.3 ms with one, two and three). A constant and not what the last pass
+    // took: with the clock in the plan the same text got other windows from one run to the next, and with a temperature above 0 other random numbers with them.
+    double draft_ms(int lanes) const { return 2.5 + 2.6 * lanes; }
 #else
     double round_ms = 10.8, row_lo = 1.5, row_hi = 1.8, call_ms = 0.7, chain_ms = 0.6, group_ms = 0.8;
     int knee = 8;
