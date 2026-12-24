@@ -292,6 +292,7 @@ int main(int argc, char** argv) {
                 ck(cudaSetDevice(c));
                 ring_clear(ring[c]);
                 ck(cudaMemset(ring[c].err, 0, 4));
+                ck(cudaMemset(x[c], 0, size_t(ROWS) * N * 4));   // (sums of sums of the round before: a rounded word holds less than 2^31, and a card that has flagged a value waits for nobody)
                 ck(cudaMemcpy(tag[c], &seq, 4, cudaMemcpyHostToDevice));
                 ck(cudaDeviceSynchronize());
             }
@@ -305,7 +306,7 @@ int main(int argc, char** argv) {
                 ck(cudaStreamSynchronize(st[c]));
                 unsigned err;
                 ck(cudaMemcpy(&err, ring[c].err, 4, cudaMemcpyDeviceToHost));
-                if (!(err & 1u)) throw std::runtime_error("a card that never came was not noticed");
+                if (err != 1u) throw std::runtime_error("mode " + std::to_string(mode) + ": a card that never came: card " + std::to_string(c) + " says " + std::to_string(err) + ", not 1");
             }
             const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
             std::printf("%d peers mode %d: with one that never comes the others' %d sums end after %.1f s\n", peers, mode, CALLS, s);
