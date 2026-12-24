@@ -65,16 +65,15 @@ struct InLine {   // a piece on its way, as the rule below sees it
     bool through() const { return next >= visits->size(); }
 };
 // Which of the pieces, the oldest first, a free stage takes; -1: none now. The oldest that needs it, and so one that has begun before a new one. Two pieces of a lane
-// keep their order at every visit, as the rows of the later one go into the lane's rings behind the other's. A new one begins beside others as long as all of them have
-// no more tokens than `together`, and none behind it does before; 0: when all before it are through.
+// keep their order at every visit, as the rows of the later one go into the lane's rings behind the other's. A new one begins beside others as long as it and all before
+// it that are not through have no more tokens than `together`, so that none goes before one that waits for room; 0: when all before it are through.
 inline int next_visit(const std::vector<InLine>& line, int stage, int together) {
-    int on_way = 0;       // tokens of those before this one that are not through
-    bool full = false;    // one before it waits for room
+    int on_way = 0;   // tokens of those before this one that are not through
     for (size_t i = 0; i < line.size(); ++i) {
         const auto& p = line[i];
         if (p.through()) continue;
-        const bool room = p.next || p.on_cards || (!full && (!on_way || on_way + p.size <= together));
-        full = full || !room, on_way += p.size;
+        const bool room = p.next || p.on_cards || !on_way || on_way + p.size <= together;
+        on_way += p.size;
         if (!room || p.on_cards || (*p.visits)[p.next].stage != stage || (!p.next && !p.ready)) continue;
         bool waits = false;
         for (size_t k = 0; k < i; ++k) waits = waits || (line[k].lane == p.lane && line[k].next <= p.next);

@@ -45,7 +45,7 @@ struct InLine {
     void overdue() { s.wrote-=std::chrono::hours(1); }
     std::string said() {   // DONE and BDONE without their figures
         std::istringstream is(output.read()); std::string out,l;
-        while(std::getline(is,l)) { std::istringstream w(l); std::string a,b,c,d,e,f; w>>a>>b>>c>>d>>e>>f; out+=(out.empty()?"":"; ")+(a=="DONE" ? "DONE "+c+" "+f : a=="BDONE" ? "BDONE "+b+" "+c+" "+d : l); }
+        while(std::getline(is,l)) { std::istringstream w(l); std::string a,b,c,d,e,f; w>>a>>b>>c>>d>>e>>f; out+=(out.empty()?"":"; ")+(a=="DONE" ? "DONE "+c+" "+f : a=="BDONE" ? "BDONE "+b+" "+c+" "+d+(w>>a>>e>>f ? " read "+f : "") : l); }
         return out;
     }
     void run() {
@@ -76,6 +76,11 @@ void reads_in_line() {
         InLine t; t.writes(2); t.bgen(0,200);
         t.steps={[&] { t.e.in_line.at(1).begun=true; }, [&] { t.e.in_line.at(1).through=true; t.bgen(1,100); t.overdue(); }, [&] { t.e.in_line.at(2).begun=true; t.overdue(); }, [&] { t.e.in_line.at(2).through=true; t.ask("QUIT"); }};
         t.run(); t.expect("DONE 200 length; BADM 0 1; BT 2 17; BT 0 17; DONE 100 length; BADM 1 1; BT 0 17; BT 2 17; BT 1 17","those who write are not kept waiting"); }
+    {   // One who has just come and is without a word yet has a window at once, and one who had theirs waits like the others
+        for(const bool word:{false,true}) {
+            InLine t; t.writes(2); auto& sl=t.s.slots[2]; sl.produced=word; t.s.wrote=sl.t0-std::chrono::milliseconds(1); t.bgen(0,200);
+            t.steps={[&] { t.e.in_line.at(1).begun=t.e.in_line.at(1).through=true; t.ask("QUIT"); }};
+            t.run(); t.expect(word ? "DONE 200 length; BADM 0 1; BT 0 17" : "BT 2 17; DONE 200 length; BADM 0 1; BT 0 17","a first word out of a window for all"); } }
     {   // Beside one long read they go on all the time, and no longer when another request is there
         InLine t; t.writes(2); t.bgen(0,600); int windows=0;
         t.e.after_settle=[&] { if(++windows==2) t.e.in_line.at(1).begun=true; if(windows==4) t.bgen(1,100); };
@@ -89,11 +94,11 @@ void reads_in_line() {
         InLine t; t.bgen(0,300);
         t.steps={[&] { t.e.in_line.at(1).begun=true; if(!when) t.ask("BSTOP 0"); }, [&] { t.bgen(1,200); }, [&] { t.e.in_line.at(2).begun=true; if(when) t.ask("BSTOP 0"); }, [&] { t.e.in_line.at(1).through=true; },
                  [&] { check(t.s.slots[0].free() && t.e.histories[t.s.slots[0].lane].size()==299,"its lane is idle, and holds what was read"); t.e.in_line.at(2).through=true; t.ask("QUIT"); }};
-        t.run(); t.expect("DONE 300 length; BADM 0 1; DONE 200 length; BADM 1 1; BDONE 0 0 cancel; BT 1 17","ended after it began"); }
+        t.run(); t.expect("DONE 300 length; BADM 0 1; DONE 200 length; BADM 1 1; BDONE 0 0 cancel read 5.0; BT 1 17","ended after it began"); }
     {   // a STOP is for the latest request: too late for its piece, it ends it all the same, and not the one before
         InLine t; t.bgen(0,300);
         t.steps={[&] { t.e.in_line.at(1).begun=true; }, [&] { t.bgen(1,200); }, [&] { t.e.in_line.at(2).begun=true; t.ask("STOP"); }, [&] { t.e.in_line.at(1).through=true; }, [&] { t.e.in_line.at(2).through=true; t.ask("QUIT"); }};
-        t.run(); t.expect("DONE 300 length; BADM 0 1; DONE 200 length; BADM 1 1; BT 0 17; BDONE 1 0 cancel","a STOP for the later one"); }
+        t.run(); t.expect("DONE 300 length; BADM 0 1; DONE 200 length; BADM 1 1; BT 0 17; BDONE 1 0 cancel read 5.0","a STOP for the later one"); }
     {   // A stage fails with both on their way: the engine is through, and says it once (main has the last word)
         InLine t; t.bgen(0,300);
         t.steps={[&] { t.e.in_line.at(1).begun=true; }, [&] { t.bgen(1,200); }, [&] { t.e.in_line.at(2).begun=true; }, [&] { t.e.broken="a stage failed"; }};
@@ -121,7 +126,7 @@ void reads_in_line() {
     for(const bool eos:{false,true}) {   // a reply that is over with its first word: BT, then BDONE
         InLine t; t.bgen(0,300,eos ? 9 : 1); if(eos) t.e.word=EOS[0];
         t.steps={[&] { t.e.in_line.at(1).begun=t.e.in_line.at(1).through=true; t.ask("QUIT"); }};
-        t.run(); t.expect(eos ? "DONE 300 length; BADM 0 1; BT 0 "+std::to_string(EOS[0])+"; BDONE 0 1 stop" : "DONE 300 length; BADM 0 1; BT 0 17; BDONE 0 1 length","a reply of one token"); check(t.s.slots[0].free(),"its slot is free"); }
+        t.run(); t.expect(eos ? "DONE 300 length; BADM 0 1; BT 0 "+std::to_string(EOS[0])+"; BDONE 0 1 stop read 5.0" : "DONE 300 length; BADM 0 1; BT 0 17; BDONE 0 1 length read 5.0","a reply of one token"); check(t.s.slots[0].free(),"its slot is free"); }
     {   // asked to give way it does not: it has begun, or is about to
         InLine t; t.bgen(0,300);
         t.steps={[&] { t.ask("BYIELD 0"); }, [&] { t.e.in_line.at(1).begun=true; t.ask("BYIELD 0"); }, [&] { t.e.in_line.at(1).through=true; t.ask("QUIT"); }};

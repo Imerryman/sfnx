@@ -566,8 +566,9 @@ class EngineDone:
 @dataclass(frozen=True)
 class BatchDone:
     """bin/sfnx's end of a batch slot's decode (tools/sfnx.cpp): `BDONE <slot> <produced> <finish> <ms>
-    <drafts_accepted> <drafts_offered> <rounds>` (rounds: the batched windows after its first token; the drafts 0
-    with FNX_BATCH_DRAFTS=0)."""
+    <drafts_accepted> <drafts_offered> <rounds> [<read_ms>]` (rounds: the batched windows after its first token; the drafts 0
+    with FNX_BATCH_DRAFTS=0; read_ms: of a request that was answered as its read began, FNX_DS41_READ_LINE, whose DONE had no
+    time yet)."""
     slot: int
     produced: int
     finish: str
@@ -575,16 +576,17 @@ class BatchDone:
     drafts_accepted: int
     drafts_offered: int
     rounds: int
+    read_ms: float | None = None
 
     @classmethod
     def parse(cls, line: str) -> BatchDone:
         """ValueError, naming the field, for a line of another shape."""
         f = line.split()
-        if not f or f[0] != "BDONE" or len(f) != 8:
-            raise ValueError(f"the engine's BDONE line has {len(f) - 1} fields, not 7: {line.strip()[:200]!r}")
+        if not f or f[0] != "BDONE" or len(f) not in (8, 9):
+            raise ValueError(f"the engine's BDONE line has {len(f) - 1} fields, not 7 or 8: {line.strip()[:200]!r}")
         return cls(*(_done_field(line, name, text, kind) for (name, kind), text in zip(
             (("slot", int), ("produced", int), ("finish", str), ("ms", float), ("drafts_accepted", int),
-             ("drafts_offered", int), ("rounds", int)), f[1:])))
+             ("drafts_offered", int), ("rounds", int), ("read_ms", float)), f[1:])))
 
 
 class EngineStuck(RuntimeError):

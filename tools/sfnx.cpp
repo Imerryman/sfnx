@@ -405,6 +405,7 @@ struct Slot {
     std::shared_ptr<fnx::Engine::SeqState> held;
     int sat_out = 0;   // windows in a row it was left out of for want of a free page
     fnx::BatchLane bl;   // with FNX_BATCH_DRAFTS: its next row, drafts and sampler (x and recent are not used)
+    double read_ms = 0;    // of a request that was answered as its read began: its DONE had no time yet, and its BDONE has it as one word more
     bool on_way = false;   // its prompt is in line for the stages or on one of them (FNX_DS41_READ_LINE): the lane is not idle, though nobody decodes on it yet
     bool free() const { return !decoding && !paused && !on_way; }
 };
@@ -785,7 +786,9 @@ struct Server {
         char buf[128];
         std::snprintf(buf, sizeof buf, "BDONE %d %d %s %.1f %ld %ld %d", i, sl.produced, fnx::finish_name(f), ms, dec ? sl.bl.accepted : 0L,
                       dec ? sl.bl.offered : 0L, sl.rounds);
-        say(buf);
+        std::string end = buf;
+        if (sl.read_ms > 0) std::snprintf(buf, sizeof buf, " %.1f", sl.read_ms), end += buf;
+        say(end);
         sl.decoding = false;
 #if FNX_DS41
         if (pair_windows)
@@ -1260,6 +1263,7 @@ struct Server {
         fnx::Session& s = lane_for(i);
         slots[(size_t) i].used = ++clock;
         slots[(size_t) i].seq = r.seq;
+        slots[(size_t) i].read_ms = 0;
         return s;
     }
     // the pool pages its lane still needs for the prompt and the first ADMIT_REPLY tokens of its reply, and what whoever decodes, or is about to, may need meanwhile
@@ -1343,6 +1347,7 @@ struct Server {
         Slot& sl = slots[(size_t) f.slot];
         sl.sess->line_end(f.st);
         sl.on_way = false;
+        sl.read_ms = f.st.prompt_ms;
         if (slot_stopped(f.slot)) return said_nothing(f.slot);   // (too late for its piece)
         first_word(f.r, f.st, true);
     }
@@ -1361,6 +1366,7 @@ struct Server {
         now.asked = more && in.next_is("BGEN");
         now.writers = std::any_of(slots.begin(), slots.end(), [](const Slot& s) { return s.decoding; });   // (one that is paused has its pages back once no prompt is read)
         now.stood_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - wrote).count();
+        now.fresh = std::any_of(slots.begin(), slots.end(), [&](const Slot& s) { return s.decoding && !s.produced && s.t0 > wrote; });
         now.shared = line.size() == 1 && line.front().tokens >= e.bulk_beside_from();
         const auto next = sfnx::reads_next(now, line_rule);
         switch (next.what) {
@@ -1526,7 +1532,7 @@ struct Server {
             sl.t0 = t1;
             int busy = 0;
             for (const Slot& o : slots) busy += o.decoding;
-            if (busy == 1) wrote = std::chrono::steady_clock::now();   // (nobody else has been waiting for one)
+            if (busy == 1 && first) wrote = std::chrono::steady_clock::now();   // (it has had a word, and nobody else has been waiting for one)
             std::fprintf(stderr, "sfnx: slot %d (lane %d) admitted: prompt %d = %d reused + %d read in %.0f ms; %d slots decoding\n", i, sl.lane,
                          st.prompt_tokens, st.reused, st.prompt_tokens - st.reused, st.prompt_ms, busy);
             busy_line();

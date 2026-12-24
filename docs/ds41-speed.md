@@ -141,6 +141,8 @@ through the model that many rows at a time, a layer at a time, one chunk on each
     depend on who else reads. `lanes_decode line=A.bin,B.bin` compares them.
   - `_READ_LINE_IN_TURN=60`, for measuring: on for a minute and off for a minute, over and over, and the log says when (`sfnx: 1234.567 s: prompts go in line from here on`). Two loads of
     one server differ by a few percent, more than some of the limits it is judged by.
+  - The answer comes too early for the read's time: `DONE` says 0 ms, and `BDONE` has the milliseconds as one word more.
+  - A stream that was paused for want of pages comes back once no read is on its way, which can take longer than without.
   - A request that nobody wants any more leaves the line if its read has not begun. Otherwise the read ends, as nothing stops a chunk, and its lane keeps the tokens.
 - `FNX_DS41_BULK_QUICK=7`, a sum of bits: what a short read loses between the cards and the host. 1: the cards start before a chunk's Engram rows are
   there and wait for each table where it is read. 2: a chunk of up to 2,048 rows is watched, not slept on: a thread takes 50 us to wake, five times a

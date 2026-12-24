@@ -279,14 +279,14 @@ void options() {
 void next_thing() {
     using sfnx::ReadsNext;
     const sfnx::ReadsRule rule{2, 250};
-    for (int bits = 0; bits < 32; ++bits)
+    for (int bits = 0; bits < 64; ++bits)
         for (const int on_way : {1, 2})
             for (const double stood : {0., 249., 250., 5000.}) {
                 sfnx::ReadsNow n;
                 n.on_way = on_way, n.stood_ms = stood;
-                n.through = bits & 1, n.answered = bits & 2, n.asked = bits & 4, n.writers = bits & 8, n.shared = bits & 16;
+                n.through = bits & 1, n.answered = bits & 2, n.asked = bits & 4, n.writers = bits & 8, n.shared = bits & 16, n.fresh = bits & 32;
                 const auto next = sfnx::reads_next(n, rule);
-                const bool overdue = n.writers && stood >= 250, may_take = n.asked && n.answered && on_way < 2;
+                const bool overdue = n.writers && (stood >= 250 || n.fresh), may_take = n.asked && n.answered && on_way < 2;
                 expect((next.what == ReadsNext::window) == (overdue || (n.writers && n.shared && !n.through && !may_take)), "a window for who writes: when it is due, or beside a long read with nothing else to do");
                 expect((next.what == ReadsNext::book) == (n.through && !overdue), "a read's end as soon as it is there");
                 expect((next.what == ReadsNext::take) == (may_take && !n.through && !overdue), "another request, once the last one has its answer and there is room");

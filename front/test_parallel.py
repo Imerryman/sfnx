@@ -84,7 +84,7 @@ def window():        # one batch window: every active slot one token
         if t == 257 or produced >= max_new:
             fin = 'stop' if t == 257 else 'cancel' if b in stopped else 'length'
             stopped.discard(b)
-            print(f"BDONE {b} {produced} {fin} 1.0 0 0 {produced}", flush=True)
+            print(f"BDONE {b} {produced} {fin} 1.0 0 0 {produced}" + (" 480.5" if early else ""), flush=True)
             if "--log-done" in args:
                 log.write(f"BDONE {b} {produced}\n"); log.flush()
             del active[b]
@@ -110,7 +110,7 @@ while True:
         _, b, toks, most = coming.pop(0)
         if b in stopped:
             stopped.discard(b)
-            print(f"BDONE {b} 0 cancel 1.0 0 0 0", flush=True)
+            print(f"BDONE {b} 0 cancel 1.0 0 0 0 480.5", flush=True)
         else:
             active[b] = [toks, most, 0]
     if len(coming) >= 2:                      # (no room for a third: its line stays where it is)
