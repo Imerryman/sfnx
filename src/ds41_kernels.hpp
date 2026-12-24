@@ -324,4 +324,8 @@ void quantize_rows(const float* x, int xs, int n, void* q, int8_t* tq, float* td
 // q8_1 rows of n to f16 (d * q), [T][n]: a prompt chunk's rows for the tensor cores
 void q81_f16(const void* q, int n, int T, uint16_t* y, cudaStream_t st);
 
+// ---------------------------------------------------------------- what a file holds
+// the length (the root of its squares' sum) of w's longest row, of rows of K values; infinite where one is not finite. word: a cleared one on the card, left cleared. Waits for the card
+float longest_row(const Q8S& w, int K, int rows, unsigned* word, cudaStream_t st);
+
 }  // namespace fnx::ds41

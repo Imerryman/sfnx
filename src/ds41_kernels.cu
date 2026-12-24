@@ -1805,4 +1805,35 @@ void q81_f16(const void* q, int n, int T, uint16_t* y, cudaStream_t st) {
     ck("q81_f16");
 }
 
+// ---- the longest row of a matrix (ds41_attn_range.hpp)
+__global__ void k_longest_row(const int8_t* q, const uint16_t* d, int kb, int rows, unsigned* word) {   // a warp a row in turn, a lane a block
+    const int lane = threadIdx.x & 31, warps = blockDim.x / 32;
+    float most = 0.0f;
+    for (int r = blockIdx.x * warps + (threadIdx.x >> 5); r < rows; r += gridDim.x * warps) {
+        float sum = 0.0f;
+        for (int b = lane; b < kb; b += 32) {
+            const int4* v = reinterpret_cast<const int4*>(q + ((size_t) r * kb + b) * 32);
+            int s = 0;
+#pragma unroll
+            for (int i = 0; i < 2; ++i) s = __dp4a(v[i].x, v[i].x, s), s = __dp4a(v[i].y, v[i].y, s), s = __dp4a(v[i].z, v[i].z, s), s = __dp4a(v[i].w, v[i].w, s);
+            const float scale = __half2float(__ushort_as_half(d[(size_t) r * kb + b]));
+            sum += scale * scale * (float) s;
+        }
+        sum = wsum(sum);
+        most = isfinite(sum) ? fmaxf(most, sum) : INFINITY;
+    }
+    atomicMax(word, __float_as_uint(most));   // (floats that are not negative lie in the order of their bits)
+}
+float longest_row(const Q8S& w, int K, int rows, unsigned* word, cudaStream_t st) {
+    need(w.q && w.d && word && K >= 32 && K % 32 == 0 && rows >= 1 && (size_t) w.q % 16 == 0, "longest_row: Q8_0 rows in the split layout and a word");
+    k_longest_row<<<std::min(640, (rows + 7) / 8), 256, 0, st>>>(w.q, w.d, K / 32, rows, word);
+    ck("longest_row");
+    unsigned bits = 0;
+    const bool ok = cudaMemcpyAsync(&bits, word, 4, cudaMemcpyDeviceToHost, st) == cudaSuccess && cudaMemsetAsync(word, 0, 4, st) == cudaSuccess && cudaStreamSynchronize(st) == cudaSuccess;
+    need(ok, "longest_row: its answer did not come back");
+    float square;
+    std::memcpy(&square, &bits, 4);
+    return std::sqrt(square);
+}
+
 }  // namespace fnx::ds41
