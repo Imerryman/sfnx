@@ -137,21 +137,49 @@ __global__ void __launch_bounds__(128) k_key_row(const float* key, const float* 
     if (d % 2 == 0) y->code[d / 2] = uint8_t(c | o << 4);
     if (d % 32 == 0) y->scale[d / 32] = uint8_t(k + 127);
 }
-// a head's splits to the split q8 row of the output's projection: k_merge_fast, k_output_fast, quantize_rows
+// a head's splits to the split q8 row of the output's projection: k_merge_fast, k_output_fast, quantize_rows. AHEAD (FNX_DS41_LEAN_ATTENTION): what it reads of all its splits on the way
+// together, the same sums behind it; the two loops go to memory a dozen times one after another for ten splits
+template <bool AHEAD = false>
 __global__ void __launch_bounds__(HD) k_attn_out(const float* part, const float* sinks, const Row* rows, int heads, int splits, bool yarn, int8_t* tq, float* td) {
     const int t = blockIdx.x, h = blockIdx.y, d = threadIdx.x;
     const float* p = part + (size_t(t) * heads + h) * PARTS * (HD + 2);
-    float m = sinks[h];
-    for (int j = 0; j < splits; ++j) m = fmaxf(m, p[j * (HD + 2) + HD]);
-    float den = expf(sinks[h] - m), acc = 0.f;
-    for (int j = 0; j < splits; ++j) {
-        const float* s = p + j * (HD + 2);
-        const float w = expf(s[HD] - m);
-        den = fmaf(w, s[HD + 1], den);
-        acc = fmaf(w, s[d], acc);
+    float m, den, acc = 0.f;
+    int pos;
+    if constexpr (AHEAD) {
+        float top[PARTS], sum[PARTS], val[PARTS];
+        const float sink = sinks[h];
+        pos = rows[t].pos;
+#pragma unroll
+        for (int j = 0; j < PARTS; ++j) {
+            const float* s = p + min(j, splits - 1) * (HD + 2);
+            top[j] = s[HD], sum[j] = s[HD + 1], val[j] = s[d];
+        }
+        __syncwarp();
+        m = sink;
+#pragma unroll
+        for (int j = 0; j < PARTS; ++j) if (j < splits) m = fmaxf(m, top[j]);
+        den = expf(sink - m);
+#pragma unroll
+        for (int j = 0; j < PARTS; ++j)
+            if (j < splits) {
+                const float w = expf(top[j] - m);
+                den = fmaf(w, sum[j], den);
+                acc = fmaf(w, val[j], acc);
+            }
+    } else {
+        m = sinks[h];
+        for (int j = 0; j < splits; ++j) m = fmaxf(m, p[j * (HD + 2) + HD]);
+        den = expf(sinks[h] - m);
+        for (int j = 0; j < splits; ++j) {
+            const float* s = p + j * (HD + 2);
+            const float w = expf(s[HD] - m);
+            den = fmaf(w, s[HD + 1], den);
+            acc = fmaf(w, s[d], acc);
+        }
+        pos = d >= 448 ? rows[t].pos : 0;
     }
     float v = acc / den;
-    if (d >= 448) v = rotate_lane(v, d - 448, rows[t].pos, yarn, true);
+    if (d >= 448) v = rotate_lane(v, d - 448, pos, yarn, true);
     int k;
     unsigned c;
     v = round_lane<Grid::WindowFP8>(v, k, c);

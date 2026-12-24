@@ -205,7 +205,7 @@ void layer_attention_merged(CardBuf& b,int l,int T,bool pending,bool taps,const 
             ds41_attn::candidate_expand_wide(b.blocks,at,b.entries,b.nblocks,T,b.st);
         }
     }
-    ds41_attn::attention_rows(b.q,fweight(b,base+"attn_sinks.weight")+p.cards[b.logical].g0*8,at,256,bl.ratio,bl.ratio?b.sel:nullptr,b.apart,b.atq,b.atd,b.groups,T,b.st);
+    ds41_attn::attention_rows(b.q,fweight(b,base+"attn_sinks.weight")+p.cards[b.logical].g0*8,at,256,bl.ratio,bl.ratio?b.sel:nullptr,b.apart,b.atq,b.atd,b.groups,T,b.st,b.win.has(ds41::WIN_LEAN_ATTENTION));
     output_projections(b,base,T,dense);
     if(!share.on)ds41::stage_sum(b.ring,b.bo,T,(unsigned*)(b.ctl+1),2*l,b.st);   // (else the FFN's boundary adds the parts up)
 }

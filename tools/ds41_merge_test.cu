@@ -170,6 +170,7 @@ void apart(Side& s, const Weights& w, const Kind& k, int T, cudaStream_t st, int
         ds41::quantize_rows(s.att.p, heads * 512, heads * 512, nullptr, s.att_q.p, s.att_d.p, T, st);
     }
 }
+bool lean = false;   // attention_rows' (part lean: all of layers once more with it)
 void merged(Side& s, const Weights& w, const Kind& k, int T, cudaStream_t st, int steps = ALL) {
     const bool yarn = k.ratio != 0;
     if (steps & NORMS) {
@@ -188,7 +189,7 @@ void merged(Side& s, const Weights& w, const Kind& k, int T, cudaStream_t st, in
             da::candidate_expand_wide(s.blocks.p, s.rows.p, s.entries.p, s.counts.p, T, st);
         }
     }
-    if (steps & ATTENTION) da::attention_rows(s.q.p, w.sinks.p, s.rows.p, SLOTS, k.ratio, k.ratio ? s.picks.p : nullptr, s.part.p, s.att_q.p, s.att_d.p, heads / 8, T, st);
+    if (steps & ATTENTION) da::attention_rows(s.q.p, w.sinks.p, s.rows.p, SLOTS, k.ratio, k.ratio ? s.picks.p : nullptr, s.part.p, s.att_q.p, s.att_d.p, heads / 8, T, st, lean);
 }
 // The same draw for both ways: caches when `fresh`, a window's inputs always. T rows over the lanes, each lane's side by side from its position on
 void draw(Side& a, Side& b, const Kind& k, int T, int lanes, const std::vector<int>& pos, bool fresh) {
@@ -573,6 +574,7 @@ int main() {
             }
         };
         part("layers", [&] { layers(st); });
+        part("lean", [&] { struct Back { ~Back() { lean = false; } } back; lean = true, layers(st); });
         part("small", [&] { small_code(st); });
         if (cards == 2 || cards == 4) {
             part("engram", [&] { engram(cards), engram_in_layers(cards); });
