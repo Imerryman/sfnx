@@ -727,7 +727,7 @@ class OwedLanes(tp.FakeEngineCase):
     def shorter_one_waits(self):
         """It comes while the read is under way, looks all the time and never takes the lines."""
         with self.engine.slot_cv:
-            self.engine.wait_lens.append([[0] * 100, object(), (), self.engine.ctl_epoch, time.monotonic() + 3600, None])
+            self.engine.wait_lens.append([[0] * 100, object(), (), self.engine.ctl_epoch, time.monotonic() + 3600, None, next(self.engine.arrivals)])
             self.engine.waiting += 1
 
     def gives_way(self, text=b"x" * 4000):
@@ -950,7 +950,7 @@ class OwedLanes(tp.FakeEngineCase):
         self.start(2, more=["--nosolo"])
         e = self.engine
         with e.slot_cv:
-            e.wait_lens.append([[0] * 100, object(), (), e.ctl_epoch - e.TURNS_MAX, time.monotonic() - 2.5, None])
+            e.wait_lens.append([[0] * 100, object(), (), e.ctl_epoch - e.TURNS_MAX, time.monotonic() - 2.5, None, next(e.arrivals)])
             e.waiting += 1
         t0 = time.time()
         self.assertTrue([t for t in e.generate(list(b"another"), 60, {}, threading.Event()) if t is not None])

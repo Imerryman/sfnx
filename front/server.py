@@ -27,6 +27,7 @@ import argparse
 import contextlib
 import collections
 import base64
+import bisect
 import functools
 import hashlib
 import hmac
@@ -840,7 +841,7 @@ class StrataEngine:
     giveway_new = False                  # config "giveway_new_tokens": a read gives way by the tokens left to read (#656)
     giveway_wake = False                 # config "giveway_wake": who comes to wait has the read under way look at once
 
-    in_order = False                     # config "reads_in_order": who waits for the control lines gets them in the order they came (_next)
+    in_order = False                     # config "reads_in_order": who waits for the control lines gets them in the order they came (_before)
     # `last`: the figures of the engine's last DONE line.  With batch slots several requests run at once, each on its
     # own thread, so each one reads its own request's figures (Service.run records them); one at a time, the one dict.
     @property
@@ -992,7 +993,10 @@ class StrataEngine:
             self.slot_cv = threading.Condition()
             self.waiting = 0                            # requests waiting for the control lines (ctl)
             self.admitting = 0                          # #1603: ... and those that gave the lines back to wait for a slot
-            self.wait_lens: list[list] = []             # ... their prompts (a long read gives way to short ones)
+            self.wait_lens: list[list] = []             # ... their prompts (a long read gives way to short ones), as they came
+            self.slotless: dict[object, list] = {}      # those in `admitting`, by request: they keep their place in that line
+            self.arrivals = itertools.count()
+            self.taker: list | None = None              # ... and whoever has the control lines
             self.ctl_epoch = 0                          # how often the control lines were taken
         self.gen = self.__dict__.get("gen", 0) + 1      # which engine process this is (a request notes its own)
         self.ctl = threading.Lock()                     # one admission or solo request on the control lines at a time
@@ -1499,16 +1503,21 @@ class StrataEngine:
         """Whether that request, one of wait_lens, would take the control lines if they were free."""
         return time.monotonic() - entry[4] < self.LOOKS_S
 
-    def _next(self, entry: list) -> list:
-        """Whose turn at the control lines it is (the caller holds slot_cv): `entry`'s own as much as anybody's, for the
-        lock takes whoever comes - unless one has seen TURNS_MAX others go first: a long read among short ones could wait
-        for ever.  Not one that stands still.
-        With in_order it is the first's that came (wait_lens is in that order).  Not a read's that gave way before somebody else
-        has had them, and it lines up at the end; nor one's that stands still, but that one keeps its place for when it looks again."""
-        late = next((e for e in self.wait_lens if self.ctl_epoch - e[3] >= self.TURNS_MAX and self._looks(e)), None)
-        if late is not None or not self.in_order:
-            return late or entry
-        return next((e for e in self.wait_lens if e is entry or (self._looks(e) and (e[5] is None or self.ctl_epoch > e[5]))), entry)
+    def _before(self, e: list, entry: list) -> bool:
+        """Whether e, which waits too, has its turn at the control lines, or a slot that comes free, before `entry` (the caller
+        holds slot_cv).  One that has let TURNS_MAX others go first is before all others: a long read among short ones could
+        wait for ever.  Then with in_order as they came; without, nobody: the lock takes whoever comes.  Not one that stands
+        still (it keeps its place for when it looks again), nor a read that gave way before somebody else has had the lines."""
+        def place(e):
+            late = self.ctl_epoch - e[3] >= self.TURNS_MAX
+            return not late, e[6] if late or self.in_order else 0
+        return e is not entry and self._looks(e) and (e[5] is None or self.ctl_epoch > e[5]) and place(e) < place(entry)
+
+    def _its_turn(self, entry: list) -> bool:
+        """... whether nobody is before it.  Who found no free slot waits for that and not for the lines, but comes for them as
+        soon as there is one."""
+        free = self.slotless and self.pick_slot(entry[0]) is not None
+        return not any(self._before(e, entry) for e in (*self.wait_lens, *(self.slotless.values() if free else ())))
 
     def _take_control(self, cancel, prompt: list[int], after_epoch: int | None = None, who=None, let_in=()):
         """Waits for the control lines (one prompt read at a time), yielding None heartbeats.  -> the engine process they
@@ -1517,12 +1526,13 @@ class StrataEngine:
         stand still; `let_in`: those (each is some object, `who`), none of which gives way to it in turn.
         `cancel._strata_run`: the process that this request was first sent to, in this pass or an earlier one.  It has only
         that one's lines and ends with it; without one any process will do."""
-        run = getattr(cancel, "_strata_run", None)
+        run, got = getattr(cancel, "_strata_run", None), False
         with self.slot_cv:
-            # (since which turn it waits, when it last looked, and which turn it lets go by: _next)
-            entry = [prompt, who, let_in, self.ctl_epoch, time.monotonic(), after_epoch]
+            # (since which turn it waits, when it last looked, which turn it lets go by, and after whom it came: _before)
+            entry = self.slotless.pop(who, None) or [prompt, who, let_in, self.ctl_epoch, 0.0, after_epoch, next(self.arrivals)]
+            entry[4] = time.monotonic()
             self.waiting += 1
-            self.wait_lens.append(entry)
+            bisect.insort(self.wait_lens, entry, key=lambda e: e[6])
         if self.giveway_wake and (of := run or self.run).slot_q and of.ctl.locked():
             of.lines.put(WAKE)                          # (its next look may be after the piece's end, and then the next piece is read as well)
         beat, alone = time.monotonic(), None            # alone: since when nobody else looks
@@ -1546,13 +1556,18 @@ class StrataEngine:
                         alone = now
                     turn = (after_epoch is None or self.ctl_epoch > after_epoch or self.waiting <= 1 or
                             (alone is not None and now - alone >= 1.0))
-                    turn = turn and self._next(entry) is entry
+                    turn = turn and self._its_turn(entry)
                 of = run or self.run
                 if turn and of.ctl.acquire(timeout=0.5):
-                    if not self._gone(of):
-                        break
-                    of.ctl.release()                    # it died (or is being restarted) while this one was getting
-                    turn = False                        # the lines: not the engine this request was meant for
+                    # what has come about while it was getting them: the engine died (or is being restarted) and is not the one
+                    # it was meant for, its client has gone, or others have come and gone and it is somebody else's turn now
+                    with self.slot_cv:
+                        got = not self._gone(of) and not cancel.is_set() and (not self.in_order or self._its_turn(entry))
+                        if got:
+                            break
+                        of.ctl.release()
+                        self.slot_cv.notify_all()
+                    turn = False
                 if not turn:
                     with self.slot_cv:
                         self.slot_cv.wait(timeout=0.5)
@@ -1562,13 +1577,14 @@ class StrataEngine:
                     beat = time.monotonic()
                     yield None
         finally:
-            with self.slot_cv:
-                self.waiting = max(0, self.waiting - 1)
+            with self.slot_cv:                          # (one step: with it out of the line and its turn not counted yet, one
+                self.waiting = max(0, self.waiting - 1)     # behind a read that let it go first would think itself the next)
                 if entry in self.wait_lens:
                     self.wait_lens.remove(entry)
-        with self.slot_cv:
-            self.ctl_epoch += 1
-            self.slot_cv.notify_all()
+                if got:
+                    self.ctl_epoch += 1
+                    self.taker = entry
+                    self.slot_cv.notify_all()
         return of
 
     SOLO_AGAIN_MAX = 2      # how often a request left alone in a slot goes back to the solo path
@@ -1771,7 +1787,8 @@ class StrataEngine:
                         # long, short at 0.25 s steps under parallel: 2 (ENGINE_REVIEW finding 1, reproduced in 0.1.41).
                         while True:
                             with self.slot_cv:
-                                slot = self.pick_slot(prompt, run)
+                                if not any(self._before(e, self.taker) for e in self.slotless.values()):
+                                    slot = self.pick_slot(prompt, run)
                                 if slot is not None:
                                     run.slot_busy[slot] = True
                                     run.slot_claims.add(slot)
@@ -1782,6 +1799,7 @@ class StrataEngine:
                                 if not admit_wait:          # #1603: counted while it waits for a slot (it holds no
                                     admit_wait, admit_since = True, time.monotonic()   # control lines then)
                                     self.admitting += 1
+                                self.slotless[me] = self.taker
                             if holding:
                                 run.ctl.release()
                                 holding = False
@@ -2024,6 +2042,7 @@ class StrataEngine:
             if admit_wait:
                 with self.slot_cv:
                     self.admitting = max(0, self.admitting - 1)
+                    self.slotless.pop(me, None)
             # after a restart what this request held went with its engine: it frees, stops and sends nothing
             same_engine = self.gen == run.gen
             if claim and same_engine:

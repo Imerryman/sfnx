@@ -4,6 +4,7 @@ A fake engine (a Python script speaking the engine's GEN / BGEN / BT / BDONE / B
 real StrataEngine and Service, so the server's side is tested without a GPU: requests up to N run at once, more
 wait for a slot, /metrics shows the slots, each request's history row is its own, and a conversation's next turn
 goes back to the slot that holds it."""
+import itertools
 import json
 import random
 import sys
@@ -503,6 +504,7 @@ class PickSlot(unittest.TestCase):
             e = self.engine(2)
             e.in_order = in_order
             e.slot_cv, e.waiting, e.wait_lens, e.ctl_epoch, e.BEAT_S = threading.Condition(), 0, [], 0, 0.0   # (a heartbeat a look)
+            e.slotless, e.arrivals = {}, itertools.count()
             e.slot_cv.wait = lambda timeout=None: None
             e.gen, e.run, e.alive = 1, SimpleNamespace(ctl=threading.Lock(), gen=1), lambda: True
             clock = [1_000.0]

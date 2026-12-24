@@ -81,9 +81,9 @@ lane parked like any idle one: the part then comes back from the conversation ca
 
 `reads_in_order: true` (default off): requests that wait to be read get their turn in the order they came. Without it whoever wakes first has it, which is close to chance,
 for everybody who waits lines up anew every half second. The rules of who gives way come first: a read that gave way lets somebody else go before it, and lines up at the end. One whose
-client takes nothing any more is passed over after two seconds, and keeps its place for when it goes on.
+client takes nothing any more is passed over after two seconds, and keeps its place for when it goes on. One that finds every slot taken keeps its place too while it waits for one.
 Beside a long read, with two streams that write and three conversations of short turns (DeepSeek, eight V100s), 19 in 20 first words came within 2.5 s and not 5.8, the mean was
-1.8 s and not 2.5, and the long read took 6% longer, for more of the short ones got in.
+1.8 s and not 2.5, and the long read took 6% more time per prompt token, for more of the short ones got in.
 
 A DeepSeek request that reaches its thinking budget stops and goes on with a second prompt: its first one, all it has written, and a closing sentence. Its lane has
 everything but that sentence, so there is next to nothing to read. Seldom, a request that waited for a slot takes this one in between. The second prompt is then read
