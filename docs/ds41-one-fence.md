@@ -81,3 +81,16 @@ The host's second look at the number behind its copies (`MbService::serve`) is o
 ## What the compiler made of it
 
 `k_route<384, 6, true, true>` and `k_share<4, 2>` in the `.ptx`: the barriers, `membar.gl`, the counter's `atom.global.add.u32` and `st.release.sys.u32` stand in the order of the tables. Both ways are in the code, and a flag in the kernel's arguments chooses.
+
+## A false alarm, and what the test does now
+
+On 24 December the order test reported 20,399 of 20,400 requests as incomplete, at one row behind one fence. It had taken the picks of the first request as the pattern for the others, and that first request really had other picks: it was launched right behind the upload of the router's weights, and a `cudaMemcpy` from pageable memory may come back before the last piece has reached the card.
+
+`ds41_kern_test first` tells the two apart. It reads the first request of a new mailbox when its number shows and again when the card is through. On all eight cards, 7,108 mailboxes, half of them behind one fence:
+
+| | in parts when the number showed | other picks than the second request |
+|---|---:|---:|
+| launched right behind the upload | 0 of 3,578 | 3,361, both forms alike |
+| launched after it | 0 of 3,530 | 0 |
+
+The order test now waits for the upload, and its pattern is a request of a card that is through. The engine has always waited.
