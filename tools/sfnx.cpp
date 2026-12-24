@@ -19,7 +19,8 @@
 // cancel, then BADM <slot> 0), and so does a STOP for the request decoding in a slot; BYIELD <slot> ends its prompt
 // read at the next chunk (YIELDED <slot> <read> <number>). Its lane is then nobody else's until its next BGEN, or until
 // BGONE <slot> <number> says that it does not come. STOP, BSTOP and BYIELD act on the requests whose lines came before
-// them (sfnx_input.hpp). A request sent with number=N (INFO numbers=1) has " #N" at the end of every line about it.
+// them (sfnx_input.hpp). A request sent with number=N (INFO numbers=1) has " #N" at the end of every line about it, an ERR too. An ERR without one is the engine's
+// own: it ends.
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -420,11 +421,17 @@ constexpr int ADMIT_REPLY = 2048;
 // the slots go back to the experts; the upkeep runs at most this often
 constexpr std::chrono::seconds IDLE_PARK{120}, UPKEEP{5};
 
-struct About {   // while a prompt is read, or a request runs alone: the number that its lines have at their end (number_of)
+struct About {   // while a request is looked at, its prompt is read or it runs alone: the number that its lines have at their end (number_of)
     long& now;
-    About(long& at, long number) : now(at) { now = number; }
-    ~About() { now = 0; }
+    const long was;
+    About(long& at, long number) : now(at), was(at) { now = number; }
+    ~About() { now = was; }
 };
+// a request line's number=N before anything of it has been read, for what is wrong with it. 0: it has none
+long number_in(const std::string& line) {
+    const size_t at = line.find(" number=");
+    return at == std::string::npos ? 0 : std::atol(line.c_str() + at + 8);
+}
 
 struct Server {
     Args a;
@@ -578,7 +585,7 @@ struct Server {
         number_of = [this](const std::string& line) {
             const std::string what = line.substr(0, line.find(' '));
             if (what == "BT" || what == "BDONE") return slots[(size_t) std::atoi(line.c_str() + what.size())].number;
-            return what == "PP" || what == "T" || what == "DONE" || what == "BADM" || what == "YIELDED" || what == "RESUME" ? about : 0;
+            return what == "PP" || what == "T" || what == "DONE" || what == "BADM" || what == "YIELDED" || what == "RESUME" || what == "ERR" ? about : 0;
         };
 #if FNX_DS41
         if (solo_routes) std::fprintf(stderr, "sfnx: DS41 frozen solo route snapshots enabled, prompt and verify\n");
@@ -1184,12 +1191,12 @@ struct Server {
 
     void admit(const GenReq& r, bool images = false) {
         drain_pipe();
+        const About whose(about, r.number);
         if (r.slot < 0 || r.slot >= (int) slots.size() || !slots[(size_t) r.slot].free()) {
             say("ERR BGEN: no such free slot " + std::to_string(r.slot) + " (--batch " + std::to_string(slots.size()) + ")");
             return;
         }
         const Running running(in, r.seq);
-        const About whose(about, r.number);
         const int i = r.slot;
         in.owed[i] = 0;   // (whoever it was owed to has come for it, or never will)
         // the slot takes the idle lane that holds most of the prompt (the front end picks slots by what it believes they
@@ -1421,6 +1428,7 @@ struct Server {
                 say("ERR " + cmd + ": not supported by sfnx");
                 continue;
             }
+            const About whose(about, number_in(line));
             const bool batch = cmd[0] == 'B', images = cmd.back() == 'I';
             if (batch && a.batch < 2) {
                 say("ERR " + cmd + ": sfnx runs without --batch");

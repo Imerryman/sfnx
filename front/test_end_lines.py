@@ -1,10 +1,11 @@
 """A slot and the turn at the engine belong to a request until the engine has said that it is over: whoever comes next never has a line of the one before.
 
 The engine here is one that is late: a request's client leaves, and the engine says for a long time nothing of its end while another slot goes on.  Then it says it after all, or lets the
-request in.  Step by step, with the engine of front/test_engine_run.py.
+request in.  Step by step, with the engine of front/test_engine_run.py and every clock set by hand.
 
     python -m pytest -q front/test_end_lines.py
 """
+import re
 import threading
 import time
 from unittest import mock
@@ -17,43 +18,47 @@ READ, IN = ["PP 2 5"], ["DONE 1 5 5.0 1.0 length 0 0 0", "BADM 0 1"]
 
 
 class EndLines(Scripted):
+    LATE = {"its end": ["DONE 0 2 5.0 0.0 cancel 0 0 0", "BADM 0 0"], "it is let in after all": ["T 97", *IN, "BT 0 98"]}
+    OWN = ["T 8", *IN, "BT 0 9", "BDONE 0 2 stop 1.0 0 0 2"]
+    LIMIT = 600.0
+
     def setUp(self):
         super().setUp()
         self.shift, clock = 0.0, time.monotonic
-        # (what only the front end's own waits look at; a queue's time-out has a clock of its own)
+        # (whatever has a limit of its own in the front end; a queue's time-out goes by another clock)
         self.enterContext(mock.patch.object(server.time, "monotonic", lambda: clock() + self.shift))
-        self.enterContext(mock.patch.object(StrataEngine, "batch_silence_s", 0))       # (the watch is not what is looked at here)
+        self.enterContext(mock.patch.object(StrataEngine, "batch_silence_s", 1e6))      # (the engine's silence is not what is looked at here)
         self.taken(1)
         self.decoding(1)
-        self.p = self.procs[0]
-        self.answers = {}
+        self.p, self.answers = self.procs[0], {}
         self.script = lambda c: self.answers.pop(c.split()[0], [])
 
-    def later(self, seconds=1000.0):
-        """All waits that have a limit are over it, and have looked."""
+    def passes(self, seconds):
+        """By every clock, and the engine writes on in slot 1."""
         self.shift += seconds
+        self.silent_for(seconds)
         self.p.out("BT 1 7")
-        time.sleep(1.5)
+
+    def looks(self):
+        """The watch and everybody who waits have looked twice (they do so every second)."""
+        time.sleep(2.2)
+
+    def sent(self, what):
+        return [x for x in self.p.sent if x.startswith(what)]
 
     def one_leaves(self, *lines):
         """A request whose prompt is read in slot 0, and whose client has gone -> itself, closing."""
         self.answers["BGEN"] = [*READ, *lines]
         a = self.request([1] * 5, 50)
         self.assertIsNone(next(a))                          # its reader has the progress line
-        return self.go(a.close)
+        closing = self.go(a.close)
+        until(lambda: self.engine.run.lines.empty(), "that it waits for its end")
+        return closing
 
     def next_one(self, *lines):
         """Another request -> what it gets.  `lines`: the engine's to its command."""
         self.answers["BGEN"] = list(lines)
-        cancel = threading.Event()
-        self.addCleanup(cancel.set)
-        return self.go(self.tokens, self.request([2] * 5, 9, cancel))
-
-    def sent(self, what):
-        return [x for x in self.p.sent if x.startswith(what)]
-
-    LATE = {"its end": ["DONE 0 2 5.0 0.0 cancel 0 0 0", "BADM 0 0"], "it is let in after all": ["T 97", *IN, "BT 0 98"]}
-    OWN = ["T 8", *IN, "BT 0 9", "BDONE 0 2 stop 1.0 0 0 2"]
+        return self.go(self.tokens, self.request([2] * 5, 9))
 
     def test_late_but_in_time(self):
         """The next request is not sent before the other one's end is there, and has its own words then."""
@@ -62,7 +67,8 @@ class EndLines(Scripted):
                 left = self.one_leaves()
                 b, sent = self.next_one(*self.OWN), len(self.sent("BGEN"))
                 self.answers["BSTOP"] = ["BDONE 0 2 cancel 1.0 0 0 2"]
-                time.sleep(1)
+                self.passes(self.LIMIT - 10)
+                self.looks()
                 self.assertEqual(len(self.sent("BGEN")), sent, "it was sent before the other one's end")
                 self.p.out(*late)
                 left()
@@ -74,8 +80,9 @@ class EndLines(Scripted):
     def later_than_anybody_waits(self, *late):
         """What the engine says of the one that has gone comes right before what it says to the next one, to whom the slot would have been given: that one has none of it."""
         self.one_leaves()
-        b = self.next_one(*late, *self.OWN)
-        self.later()
+        b, sent = self.next_one(*late, *self.OWN), len(self.sent("BGEN"))
+        self.passes(self.LIMIT)
+        until(lambda: self.p.kills or len(self.sent("BGEN")) > sent, "the engine's end, or the next one's command")
         got = b()
         self.assertTrue(isinstance(got, EngineDied) or got == [8, 9], got)
 
@@ -85,11 +92,59 @@ class EndLines(Scripted):
     def test_an_admission_later_than_anybody_waits(self):
         self.later_than_anybody_waits(*self.LATE["it is let in after all"], "BDONE 0 2 cancel 1.0 0 0 2")
 
+    def test_a_reader_that_reads_on(self):
+        """A reply that is not streamed is read to its end, also when its client has gone: in its read or in its slot, the time counts from the stop all the same."""
+        for lines, stop, what in ((READ, "STOP", "the prompt it reads"), (["T 7", *IN, "BT 0 9"], "BSTOP 0", "slot 0")):
+            with self.subTest(what=what), mock.patch.object(server.queue.Queue, "get", self.short(server.queue.Queue.get)):
+                cancel = threading.Event()
+                self.answers["BGEN"] = list(lines)
+                a, stops = self.go(self.tokens, self.request([1] * 5, 50, cancel)), len(self.sent(stop))
+                until(lambda: self.engine.run.work.command and self.engine.run.work.command["read"] if stop == "STOP" else 0 in self.engine.run.work.slots, "its lines")
+                cancel.set()
+                until(lambda: len(self.sent(stop)) > stops, "its stop")
+                self.passes(self.LIMIT - 10)
+                self.looks()
+                self.assertEqual(self.p.kills, 0)
+                self.engine._send(stop)                     # (told again, which puts nothing off)
+                self.passes(10)
+                until(lambda: self.p.kills, "the engine's end")
+                self.assertIsInstance(a(), EngineDied)
+                self.assertEqual(self.engine.run.why, f"the engine did not say in 600 s that {what} is over, which it was told to stop; the server ended it")
+                self.restart()
+                self.taken(1)
+                self.decoding(1)
+                self.p = self.procs[-1]
+
+    @staticmethod
+    def short(get):
+        return lambda q, block=True, timeout=None: get(q, block, timeout and min(timeout, 0.2))
+
+    def test_an_end_at_the_last_moment(self):
+        """It is in the books, though nobody has read it yet: the engine is not ended for it.  And what is in the books cannot change while it is ended."""
+        run = self.engine.run
+        a = self.request([1] * 5, 50)
+        self.answers["BGEN"] = list(READ)
+        self.assertIsNone(next(a))
+        self.engine._send("STOP", run)
+        self.passes(self.LIMIT - 1)
+        self.p.out(*self.LATE["its end"])
+        self.passes(self.LIMIT)
+        self.looks()
+        self.assertEqual((self.p.kills, run.why), (0, None))
+        self.go(a.close)()
+        self.assertFalse(run.ctl.locked())
+        held, end = [], run.end
+        run.end = lambda why: (held.append(run.work.lock._is_owned()), end(why))
+        self.one_leaves()
+        self.passes(self.LIMIT)
+        until(lambda: self.p.kills, "the engine's end")
+        self.assertEqual(held, [True])
+
     def test_whoever_leaves_has_it_stopped(self):
         """Its client goes in the middle of a heartbeat, which its reader hears of by the failing write alone: the engine is told all the same, and does not read to the end for nobody."""
         left = self.one_leaves()
         until(lambda: self.sent("STOP"), "its stop")
-        self.p.out("DONE 0 2 5.0 0.0 cancel 0 0 0", "BADM 0 0")
+        self.p.out(*self.LATE["its end"])
         left()
         until(lambda: not self.engine.run.slot_busy[0], "its slot given back")
         self.assertFalse(self.engine.run.ctl.locked())
@@ -104,13 +159,13 @@ class EndLines(Scripted):
                 stops = len(self.sent("BSTOP 0"))
                 self.go(a.close)()
                 until(lambda: len(self.sent("BSTOP 0")) > stops, "its stop")
-                self.later(StrataEngine.END_LINE_S - 10 if in_time else StrataEngine.END_LINE_S)
-                time.sleep(5)                               # (it looks every five seconds)
-                self.assertEqual((self.p.kills, run.slot_busy[0]), (0, True) if in_time else (1, False))
+                self.passes(self.LIMIT - 10 if in_time else self.LIMIT)
                 if in_time:
+                    self.looks()
+                    self.assertEqual((self.p.kills, run.slot_busy[0]), (0, True))
                     self.p.out("BDONE 0 2 cancel 1.0 0 0 2")
-                    until(lambda: not run.slot_busy[0], "its slot given back")
-        self.assertIn("the engine did not say in 600 s that slot 0 is over, which it was told to stop; the server ended the engine", self.said.getvalue())
+                until(lambda: not run.slot_busy[0], "its slot given back")
+                self.assertEqual(self.p.kills, 0 if in_time else 1)
 
     def test_nor_by_a_flag(self):
         """Whatever the front end's own flags say of a slot in which the engine still writes: it is not picked, and not freed for want of an owner."""
@@ -135,30 +190,61 @@ class Numbers(Scripted):
     def setUp(self):
         super().setUp()
         self.slots = "2 numbers=1"
+        self.enterContext(mock.patch.object(StrataEngine, "batch_silence_s", 1e6))
         self.restart()
 
     def ask(self, *lines, after=()):
-        """A request in slot 0 that gets `lines`, and then `after` -> what comes of it."""
+        """A request in slot 0 that gets `lines`, and then `after` -> what comes of it, and its number.  "#": that number, "#!": another one."""
         self.taken(1)
-        p, self.script = self.procs[-1], lambda c: list(lines) if c.startswith("BGEN") else []
+        p = self.procs[-1]
+
+        def number(x, n):
+            return x.replace("#!", f"#{n + 1000}").replace("# ", f"#{n} ") if "#!" in x else re.sub("#$", f"#{n}", x)
+        said = []
+
+        def script(c):
+            if not c.startswith("BGEN"):
+                return []
+            said.append(int(re.search(" number=([0-9]+) ", c)[1]))
+            return [number(x, said[0]) for x in lines]
+        self.script = script
         a = self.go(self.tokens, self.request([1] * 5, 50))
-        until(lambda: any(x.startswith("BGEN") for x in p.sent), "its command")
-        p.out(*after)
-        return a(), p
+        until(lambda: said, "its command")
+        p.out(*(number(x, said[0]) for x in after))
+        return a, p, said[0]
+
+    MINE = ("T 7 #", *(f"{x} #" for x in IN))
 
     def test_lines_that_are_its_own(self):
-        got, p = self.ask("PP 2 5 #1", "T 7 #1", *(f"{x} #1" for x in IN), "BT 0 9 #1", "BDONE 0 2 stop 1.0 0 0 2 #1")
-        self.assertEqual((got, p.kills), ([7, 9], 0))
-        self.assertEqual([x for x in p.sent if x.startswith("BGEN")], ["BGEN 0 50 number=1 1,1,1,1,1"])
+        a, p, n = self.ask("PP 2 5 #", *self.MINE, "BT 0 9 #", "BDONE 0 2 stop 1.0 0 0 2 #")
+        self.assertEqual((a(), p.kills), ([7, 9], 0))
+        self.assertEqual([x for x in p.sent if x.startswith("BGEN")], [f"BGEN 0 50 number={n} 1,1,1,1,1"])
+        self.restart()                                      # (another engine does not begin anew with the numbers)
+        b, _, m = self.ask(*self.MINE, "BDONE 0 2 stop 1.0 0 0 2 #")
+        self.assertEqual((b(), m > n), ([7], True))
 
-    def test_a_line_of_another_request_ends_the_engine(self):
-        """It would be somebody else's word, or somebody else's end."""
-        mine = ("T 7 #1", *(f"{x} #1" for x in IN))
-        for lines in (("T 7 #9",), ("PP 2 5 #9",), ("DONE 0 2 5.0 0.0 cancel 0 0 0 #9",), ("T 7 #1", "DONE 1 5 5.0 1.0 length 0 0 0 #1", "BADM 0 1 #9"), (*mine, "BT 0 9 #9"),
-                      (*mine, "BDONE 0 2 stop 1.0 0 0 2 #9")):
-            with self.subTest(line=lines[-1]):
-                got, p = self.ask(*lines[:-1], after=lines[-1:])
-                self.assertIsInstance(got, EngineDied)
-                self.assertRegex(str(got), "^the engine sent a [A-Z]+ line for request 9, which is over; the server ended the engine$")
-                self.assertEqual(p.kills, 1)
-                self.restart()
+    def test_a_line_of_another_request_or_of_nobody_ends_the_engine(self):
+        """It would be somebody else's word, somebody else's end or somebody else's error."""
+        for lines in (("T 7",), ("PP 2 5",), ("DONE 0 2 5.0 0.0 cancel 0 0 0",), ("T 7 #", "DONE 1 5 5.0 1.0 length 0 0 0 #", "BADM 0 1"), (*self.MINE, "BT 0 9"),
+                      (*self.MINE, "BDONE 0 2 stop 1.0 0 0 2"), ("ERR prompt read (BGEN slot 0): no pages",)):
+            for last in (" #!", "") if not lines[-1].startswith("ERR") else (" #!",):
+                with self.subTest(line=lines[-1] + last):
+                    a, p, _ = self.ask(*lines[:-1], after=[lines[-1] + last])
+                    self.assertIsInstance(a(), EngineDied)
+                    self.assertRegex(str(a()), "^the engine sent an? [A-Z]+ line (for request [0-9]+, which is over|that does not say for which request); the server ended the engine$")
+                    self.assertEqual(p.kills, 1)
+                    self.restart()
+
+    def test_whose_error_it_is(self):
+        """A request's own is its answer, and the engine goes on.  One without a number is why the engine ends: no request takes it for its own."""
+        a, p, _ = self.ask("ERR prompt read (BGEN slot 0): no pages #")
+        self.assertIsInstance(a(), ValueError)
+        self.assertEqual((str(a()), p.kills, self.engine.alive(), self.engine.run.work.command), ("prompt read (BGEN slot 0): no pages", 0, True, None))
+        until(lambda: not self.engine.run.slot_busy[0], "its slot given back")
+        a, p, _ = self.ask("PP 2 5 #", "ERR verify: layer 31 never rang")
+        time.sleep(0.2)
+        self.assertIsNotNone(self.engine.run.work.command)  # (its prompt is read as far as the books know)
+        p.end(1)
+        self.assertIsInstance(a(), EngineDied)
+        self.assertNotIn("layer 31", str(a()))
+        until(lambda: self.engine.last_err == "verify: layer 31 never rang", "why it ended")

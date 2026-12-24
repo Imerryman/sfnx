@@ -30,6 +30,7 @@ import base64
 import functools
 import hashlib
 import hmac
+import itertools
 import codecs
 import json
 import math
@@ -226,25 +227,29 @@ class EngineWork:
         self.command: dict | None = None    # the GEN or BGEN under way
         self.slots: dict[int, dict] = {}    # the slots that decode: nobody else's before their BDONE, whatever became of the request
         self.lines, self.heard = 0, clock()
-        self.count = 0                      # the GENs and BGENs so far: each has its number
+        self.numbers = False                # the engine says of every line which request it is about
 
     def sent(self, text: str) -> int | None:
-        """-> the number of the request that the command is."""
+        """-> the number of the request that the command is.  From its STOP or BSTOP on the engine owes a request's end (unended)."""
         f = text.split(None, 2)
+        if text == "STOP" or len(f) == 2 and f[0] == "BSTOP":
+            with self.lock:
+                owes = self.command if text == "STOP" else self.slots.get(int(f[1]))
+                if owes and owes["stop"] is None:
+                    owes["stop"] = self.clock()
         if len(f) < 3 or f[0] not in ("GEN", "GENI", "BGEN", "BGENI"):
             return None
         with self.lock:
             if self.command is None and not self.slots:
                 self.heard = self.clock()
-            self.count += 1
-            self.command = {"slot": int(f[1]) if f[0][0] == "B" else None, "written": 0, "read": 0, "number": self.count,
-                            "prompt": text.rpartition(" ")[2].count(",") + 1}
-            return self.count
+            self.command = {"slot": int(f[1]) if f[0][0] == "B" else None, "written": 0, "read": 0, "number": next(REQUEST_NUMBERS),
+                            "prompt": text.rpartition(" ")[2].count(",") + 1, "stop": None}
+            return self.command["number"]
 
     def line(self, line: str, number: int | None = None) -> int | None:
         """A line of the engine's, before anyone else has it.  -> the slot in which a BADM lets its request go on; ValueError
         for a BADM that is not the answer to the BGEN under way, and for any line that is about another request (`number`,
-        where the engine says it) than the one that has the slot or the turn at the engine."""
+        where the engine says it) than the one that has the slot or the turn at the engine, or does not say about which."""
         f = line.split(None, 3)
         kind = f[0] if f else ""
         with self.lock:
@@ -254,6 +259,8 @@ class EngineWork:
                 whose = self.slots.get(int(f[1])) if kind in ("BT", "BDONE") else cmd
                 if whose is None or whose["number"] != number:
                     raise ValueError(f"the engine sent a {kind} line for request {number}, which is over")
+            elif self.numbers and kind in ("PP", "T", "BT", "DONE", "BADM", "BDONE", "YIELDED", "RESUME"):
+                raise ValueError(f"the engine sent a {kind} line that does not say for which request")
             if line.lstrip().startswith("BADM"):
                 m = re.fullmatch(r"BADM (\d+) ([01])\s*", line)
                 if m is None or cmd is None or cmd["slot"] != int(m[1]):
@@ -261,7 +268,7 @@ class EngineWork:
                 self.command = None
                 if m[2] == "0":
                     return None
-                self.slots[cmd["slot"]] = {"written": 1, "number": cmd["number"]}
+                self.slots[cmd["slot"]] = {"written": 1, "number": cmd["number"], "stop": None}
                 return cmd["slot"]
             try:
                 if kind == "BT" and int(f[1]) in self.slots:
@@ -272,13 +279,19 @@ class EngineWork:
                     cmd["read"] = int(f[1])
                 elif kind == "T" and cmd:
                     cmd["written"] += 1
-                elif line.startswith("ERR") or (kind == "DONE" and cmd and cmd["slot"] is None):
+                elif line.startswith("ERR") and (number is not None or not self.numbers) or (kind == "DONE" and cmd and cmd["slot"] is None):
                     self.command = None
                 elif kind == "DONE" and cmd:            # a BGEN's read is over, its BADM still to come
                     cmd["read"] = cmd["prompt"]
             except (IndexError, ValueError):
                 pass                                    # a malformed line is its reader's to refuse; it was a line
         return None
+
+    def unended(self, limit: float) -> str:
+        """What the engine was told to stop `limit` seconds ago or more and has not said the end of; "": nothing."""
+        with self.lock:
+            owed = [(f"slot {b}", s) for b, s in sorted(self.slots.items())] + ([("the prompt it reads", self.command)] if self.command else [])
+            return next((what for what, s in owed if s["stop"] is not None and self.clock() - s["stop"] >= limit), "")
 
     def look(self) -> Look:
         with self.lock:
@@ -303,7 +316,7 @@ class EngineRun:
             setattr(self, name, getattr(engine, name))
         self.procs = [p for p in (self.proc, getattr(engine, "stage_proc", None)) if p is not None]
         self.work = EngineWork()
-        self.numbers = (engine.info or {}).get("numbers") == 1       # it says of each line which request it is about
+        self.work.numbers = self.numbers = (engine.info or {}).get("numbers") == 1       # it says of each line which request it is about
         # the request at the control lines, how far it is (_control); `_yielded`: (slot, tokens read, its number in
         # the engine), it gave way
         self._ctl_mode, self._ctl_result, self._ctl_erred, self._yielded, self._last_done = "", None, False, None, None
@@ -465,8 +478,10 @@ class SlotLost(RuntimeError):
     its tokens, so this one ends with an error instead."""
 
 
-# An engine that says INFO numbers=1 has the number a request was sent with (number=N) at the end of every line about it
-NUMBERED = re.compile(r"((?:PP|T|BT|DONE|BADM|BDONE|YIELDED|RESUME) .*) #([0-9]+)\s*")
+# An engine that says INFO numbers=1 has the number a request was sent with (number=N) at the end of every line about it, an ERR
+# too.  One without is about the engine itself, which ends then.  A restart does not begin anew with the numbers
+NUMBERED = re.compile(r"((?:PP|T|BT|DONE|BADM|BDONE|YIELDED|RESUME|ERR) .*) #([0-9]+)\s*")
+REQUEST_NUMBERS = itertools.count(1)
 
 # put on a slot's queue when the engine admits a new request to that slot (BADM <slot> 1): whoever still reads the old
 # queue was its last occupant and is not to read on
@@ -993,13 +1008,15 @@ class StrataEngine:
         line = None
         for line in proc.stdout:
             number = None
-            if m := NUMBERED.fullmatch(line):
+            if run.numbers and (m := NUMBERED.fullmatch(line)):
                 line, number = m[1] + "\n", int(m[2])
             try:
                 admitted = run.work.line(line, number)
             except ValueError as e:                     # the two sides do not agree about a slot
                 run.end(f"{e}; the server ended the engine")
                 return
+            if run.numbers and number is None and line.startswith("ERR"):       # why it ends: no request's error, whoever is at the lines
+                continue
             if line.startswith(("BT ", "BDONE ")) and slot_q:   # --batch: a batch slot's own lines
                 try:
                     slot_q[int(line.split()[1])].put(line)
@@ -1220,6 +1237,8 @@ class StrataEngine:
                 if number and run.numbers:
                     head, _, ids = text.rpartition(" ")
                     text = f"{head} number={number} {ids}"
+        elif text.startswith(("STOP", "BSTOP")) and getattr(run, "work", None) is not None:
+            run.work.sent(text)
         try:
             with run.wlock:
                 run.proc.stdin.write(text + "\n")
@@ -1296,22 +1315,18 @@ class StrataEngine:
 
     # How long the engine may go without the end line of a request that it was told to stop.  Until that line the request has
     # its slot and its turn at the engine, whoever waits for them: with either in other hands the engine's next words of it would
-    # be somebody else's.  After it the engine is ended.  (It stops between two chunks, and the slowest ones take minutes.)
+    # be somebody else's.  After it the engine is ended (_watch_silence).  It stops between two chunks, and the slowest ones take minutes.
     END_LINE_S = 600.0
 
     def _drain_control(self, until: str, run):
         """After a consumer left early: read the control lines up to the next `until` line (DONE or BADM) so the next
-        request does not read this one's leftovers.  Returns that line (None: the engine ended); EngineSilent when it does not
-        come in END_LINE_S.
+        request does not read this one's leftovers.  Returns that line (None: the engine ended).
         `run`: the engine process the request was sent to; once that one is gone there is nothing to
         drain - its end line was read already (by the request's own EngineDied), and waiting for another one held
         a request that had failed for the whole 300 s (#1012)."""
-        end = time.monotonic() + self.END_LINE_S
-        while time.monotonic() < end:
-            if self._gone(run):
-                return None
+        while not self._gone(run):
             try:
-                line = run.lines.get(timeout=max(0.1, min(1.0, end - time.monotonic())))
+                line = run.lines.get(timeout=1.0)
             except queue.Empty:
                 continue
             if line is None:
@@ -1322,7 +1337,7 @@ class StrataEngine:
                 self._note_yield(line, run)
             if line.startswith(until) or line.startswith("ERR"):
                 return line
-        raise self._silent(f"the engine did not say in {self.END_LINE_S:.0f} s that a request is over which it was told to stop", run)
+        return None
 
     def _gone(self, run) -> bool:
         """The engine process a request was sent to has ended (another one may have taken its place, also just now)."""
@@ -1374,16 +1389,9 @@ class StrataEngine:
             run.slot_claims.discard(slot)
 
         def wait():
-            end = time.monotonic() + self.END_LINE_S
             tail = list(stream or [])
             while True:
-                try:
-                    line = q.get(timeout=5.0)
-                except queue.Empty:
-                    if time.monotonic() >= end and not run.over.is_set():   # (its end mark comes then)
-                        print("[sfnx] parallel: " + str(self._silent(f"the engine did not say in {self.END_LINE_S:.0f} s that slot {slot} is over, which it "
-                                                                     "was told to stop", run)), flush=True)
-                    continue
+                line = q.get()                          # its BDONE, or the engine's end mark (_watch_silence)
                 if line is SLOT_GONE:                   # admitted to by another request: the slot is not ours to free
                     print(f"[sfnx] parallel: slot {slot} went to another request before the BDONE its last one was "
                           "waiting for; that request's state is not kept", flush=True)
@@ -2266,6 +2274,11 @@ class StrataEngine:
             limit = float(self.batch_silence_s or 0)
             if run.over.wait(min(1.0, limit / 4) if limit > 0 else 1.0):
                 return
+            with run.work.lock:                         # (no line is booked in between: its end is in the books by now, or it has none)
+                if limit > 0 and (what := run.work.unended(self.END_LINE_S)):
+                    run.end(f"the engine did not say in {self.END_LINE_S:.0f} s that {what} is over, which it was told to stop; the server ended it")
+                    print(f"[sfnx] engine process {run.proc.pid}: {run.why}", flush=True)
+                    return
             look = run.work.look()
             if not look.overdue(limit):
                 continue
