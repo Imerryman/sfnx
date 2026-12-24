@@ -365,6 +365,10 @@ test-bin: bin/batch_together_test
 bin/given_replies_test: tools/given_replies_test.cpp tools/batch_together_test.cpp src/given_replies.hpp src/batch.cpp src/session.cpp src/seq_state.cpp src/batch.hpp src/batch_plan.hpp src/session.hpp src/engine.hpp src/env.hpp build/ncard build/model
 	mkdir -p bin && g++-14 -O2 -std=c++17 -Wall -I$(CUDA)/include $(CPU_DEFS) -pthread -o $@ tools/given_replies_test.cpp src/batch.cpp src/session.cpp src/seq_state.cpp
 test-bin: bin/given_replies_test
+# the lab's run under several settings in turn (tools/arms_run.hpp), likewise
+bin/arms_run_test: tools/arms_run_test.cpp tools/arms_run.hpp tools/batch_together_test.cpp src/lookup_index.hpp src/lookup_choice.hpp src/given_replies.hpp src/batch.cpp src/session.cpp src/seq_state.cpp src/batch.hpp src/batch_plan.hpp src/session.hpp src/engine.hpp src/env.hpp build/ncard build/model
+	mkdir -p bin && g++-14 -O2 -std=c++17 -Wall -I$(CUDA)/include $(CPU_DEFS) -pthread -o $@ tools/arms_run_test.cpp src/batch.cpp src/session.cpp src/seq_state.cpp
+test-bin: bin/arms_run_test
 # what a lookup finds and what it is trusted with beside a block source (src/lookup_index.hpp, src/lookup_choice.hpp), in the same decoder over the same engine
 bin/lookup_choice_test: tools/lookup_choice_test.cpp tools/batch_together_test.cpp src/lookup_index.hpp src/lookup_choice.hpp src/batch.cpp src/session.cpp src/seq_state.cpp src/batch.hpp src/batch_plan.hpp src/session.hpp src/engine.hpp src/env.hpp build/ncard build/model
 	mkdir -p bin && g++-14 -O2 -std=c++17 -Wall -I$(CUDA)/include $(CPU_DEFS) -pthread -o $@ tools/lookup_choice_test.cpp src/batch.cpp src/session.cpp src/seq_state.cpp

@@ -79,6 +79,7 @@
 namespace fnx::ds41 { bool pool_has(Runtime&, int layer, int expert); }   // ds41_tier.hpp's
 #endif
 #include "batch_check.hpp"
+#include "arms_run.hpp"
 #include "lanes_decode_report.hpp"
 #include "ref_tokens.hpp"
 #include "score_args.hpp"
@@ -1203,7 +1204,8 @@ static void fence_lane_cards(const fnx::ds41::Plan& plan, const char* what) {
 // (default 2 with stages and two lanes or more, else 1; the run's lanes dealt in order), each group's windows launched and settled apart
 // (BatchDecoder::launch / settle) in turn, so one group's window runs on a later stage while the next group's runs on the
 // stage before. A run "@FNX_NAME=VALUE" sets that setting for the runs after it, "logits=PROMPT.bin,CONT.lgr|last:N,T,OUT.lgr"
-// scores forced text (mode logits), "bulk=PROMPT.bin" holds a bulk read to windows (ds41), "turns=.." times an agent's short reads (turns_run);
+// scores forced text (mode logits), "bulk=PROMPT.bin" holds a bulk read to windows (ds41), "turns=.." times an agent's short reads (turns_run),
+// "arms=PLAN,ARM,ARM.." the same words written under several settings in turn (arms_run.hpp);
 // FNX_BDECODE_IDS=1 prints each lane's tokens.
 // "A.bin>B.bin": B is read when A's lane has made FNX_BDECODE_LATE (40) tokens, A's windows going on beside the read if the engine lets
 // them (FNX_DS41_BULK_BESIDE): A's tokens are those it makes alone. "A.bin,B.bin>C.bin" with FNX_PIPE_GROUPS=2: A's and B's windows are apart and go on so
@@ -2027,6 +2029,11 @@ static void lab_files(const std::string& run) {
     const size_t eq = run.find('=');
     const std::string kind = eq == std::string::npos ? "" : run.substr(0, eq);
     if (kind == "turns") return;   // (its table is the run's own to look at)
+    if (kind == "arms") {
+        const auto p = fnx::arms_plan(run.substr(eq + 1), [](const std::string& f) { return ref_tokens(f.c_str()); });
+        if (p.text.size() > size_t(fnx::MAXT)) throw std::runtime_error("arms: " + std::to_string(p.text.size()) + " lanes");
+        return;
+    }
     if (kind == "bulk" || kind == "parked") { (void) ref_tokens(run.c_str() + eq + 1); return; }
     if (kind == "line" && !fnx::ds41::read_line_option(true).how) throw std::runtime_error("FNX_DS41_READ_LINE=1 or 2");
     if (kind != "logits") {
@@ -2159,6 +2166,21 @@ static int lanes_decode(fnx::Model& m, const fnx::Mtp* mtp, int n, const std::ve
         if (run.rfind("line=", 0) == 0) {
             try {   // (as above)
                 if (!line_run(m, run)) failed = true;
+            } catch (const std::exception& ex) {
+                std::printf("lanes_decode %s FAILED: %s\n", run.c_str(), ex.what());
+                std::fflush(stdout);
+                failed = true;
+            }
+            continue;
+        }
+        if (run.rfind("arms=", 0) == 0) {
+            try {   // (as above)
+                if (!require_block) throw std::runtime_error("arms: DRAFT=block");
+                const auto plan = fnx::arms_plan(run.substr(5), [](const std::string& f) { return ref_tokens(f.c_str()); });
+                fnx::Engine e(m, env_ctx(plan.longest() + 256), (int) plan.text.size());
+                fnx::Sampling s;
+                s.temperature = float(fnx::env_num("FNX_BDECODE_TEMP", 0.6)), s.top_p = 0.95f;
+                fnx::arms_run(e, plan, K, LK, s, (int) fnx::env_int("FNX_BDECODE_SEED", 1000), std::min((int) fnx::env_int("FNX_PIPE_GROUPS", fnx::staged() ? 2 : 1), fnx::stage_slots()));
             } catch (const std::exception& ex) {
                 std::printf("lanes_decode %s FAILED: %s\n", run.c_str(), ex.what());
                 std::fflush(stdout);

@@ -78,6 +78,21 @@ def lab():   # fnx_run MODEL lanes_decode block N RUN...
         elif run.startswith("parked="):
             prompt(run[7:])
             print("lanes_decode ds41 parked and brought back, 1 rows, the draft's on card 0: the same bits", flush=True)
+        elif run.startswith("arms="):   # (tools/arms_run.hpp's lines, each pass as long as the other)
+            a = run[5:].split(",")
+            if len(a) < 2: fail("arms= takes a plan and arms: " + run)
+            prompt(a[0]); plan = [l.split() for l in open(a[0])]; folder = pathlib.Path(a[0]).parent
+            for l in plan: l[:1] == ["lane"] and prompt(str(folder / l[1]))
+            for arm in a[1:]:
+                for x in arm.split("+") if arm != "-" else []:
+                    if not re.fullmatch(r"FNX_[A-Z0-9_]+=[^=]*", x): fail("no arm: " + arm)
+                    seen.add(x.split("=")[0])
+            rounds, times = [l for l in plan if l[:1] == ["round"]], next((int(l[1]) for l in plan if l[:1] == ["times"]), 1)
+            for i, (_, kind, words, *at) in enumerate(rounds):
+                there = [(k + i) % (len(a) - 1) for k in range(len(a) - 1)]; L = sum(x != "-" for x in at)
+                for k, arm in enumerate((there + there[::-1]) * times):
+                    print(f"arms pass {i} {kind} {L} {words} {k} {a[1 + arm]} ms={','.join([str(5.0 * int(words))] * L)} got={','.join([words] * L)} windows=9 rows=50 look=20,60,40,5 block=10,30,20 wait=1.0 draft=1.0", flush=True)
+            print(f"arms: {len(rounds)} rounds of {2 * times * (len(a) - 1)} passes, all of their text", flush=True)
         elif run.startswith("turns="):
             a = run[6:].split(",")
             if len(a) < 4 or not a[2].isdigit(): fail("turns= takes tokens, cuts, a count and arms: " + run)
